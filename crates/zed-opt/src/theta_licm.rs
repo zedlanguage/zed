@@ -74,6 +74,8 @@ pub(crate) fn hoist_pure_theta_invariants_validated(module: &mut ZirModule) -> T
                 if in_crypto[parent_rid.index()] || in_crypto[body.index()] {
                     report.cryptosafe_skipped += 1;
                     Vec::new()
+                } else if theta_contains_direct_apply(module, body) {
+                    Vec::new()
                 } else {
                     report.thetas_inspected += 1;
                     hoist_single_theta(module, parent_rid, theta_nid, body, &mut report)
@@ -417,4 +419,26 @@ fn outputs_are_pure_non_state(module: &ZirModule, outputs: &[ValueId]) -> bool {
             .edge_fact(v)
             .is_some_and(|f| f.purity == Purity::Pure && !matches!(f.ty, ZirType::State(_)))
     })
+}
+
+fn theta_contains_direct_apply(module: &ZirModule, root: RegionId) -> bool {
+    let mut stack = vec![(root, false)];
+    while let Some((rid, _)) = stack.pop() {
+        for reg in module.regions.get(rid).as_slice() {
+            for &nid in &reg.nodes {
+                if let Some(kind) = module.nodes.get(nid).map(|n| n.kind) {
+                    if matches!(
+                        kind,
+                        NodeKind::Apply {
+                            target: zed_zir::ApplyTarget::Direct(_),
+                        }
+                    ) {
+                        return true;
+                    }
+                    crate::wave_o8_util::push_child_regions(module, kind, false, &mut stack);
+                }
+            }
+        }
+    }
+    false
 }

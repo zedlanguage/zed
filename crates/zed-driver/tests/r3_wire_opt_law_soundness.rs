@@ -362,21 +362,38 @@ fn cryptosafe_blocks_and_methods_skip_middle_end_with_zero_rewrites() -> TestRes
             "[{tag}] cryptosafe_funcs was empty"
         );
         let rep = rel.middle_end.ok_or("missing middle_end report")?;
-        assert!(!rep.applied, "[{tag}] expected skipped, got {rep}");
-        assert_eq!(rep.skipped, Some("cryptosafe_funcs"), "[{tag}] {rep}");
         assert_eq!(rep.rewrites(), 0, "[{tag}] {rep}");
-        assert_eq!(rep.nodes_before, rep.nodes_after, "[{tag}] {rep}");
-        let off_nodes = off
-            .residual()
-            .ok_or("missing off")?
-            .residual_module
-            .nodes
-            .len();
-        assert_eq!(
-            res.residual_module.nodes.len(),
-            off_nodes,
-            "[{tag}] node count changed"
-        );
+        assert_eq!(rep.egraph_merges, 0, "[{tag}] {rep}");
+        let off_mod = &off.residual().ok_or("missing off")?.residual_module;
+        let all_cs = res.residual_module.cryptosafe_funcs.len() == res.residual_module.funcs.len();
+        if all_cs {
+            assert!(!rep.applied, "[{tag}] expected skipped, got {rep}");
+            assert_eq!(rep.skipped, Some("cryptosafe_funcs"), "[{tag}] {rep}");
+            assert_eq!(rep.nodes_before, rep.nodes_after, "[{tag}] {rep}");
+            assert_eq!(
+                res.residual_module.nodes.len(),
+                off_mod.nodes.len(),
+                "[{tag}] node count"
+            );
+        } else {
+            assert!(
+                rep.applied && rep.skipped.is_none(),
+                "[{tag}] expected Wave O1-B per-fn: {rep}"
+            );
+            for &fid in &res.residual_module.cryptosafe_funcs {
+                let r_rel = res.residual_module.funcs.get(fid).ok_or("rel fn")?.body;
+                let r_off = off_mod.funcs.get(fid).ok_or("off fn")?.body;
+                let n_rel = res
+                    .residual_module
+                    .regions
+                    .get(r_rel)
+                    .ok_or("rel reg")?
+                    .nodes
+                    .len();
+                let n_off = off_mod.regions.get(r_off).ok_or("off reg")?.nodes.len();
+                assert_eq!(n_rel, n_off, "[{tag}] @cryptosafe fn {fid:?} mutated");
+            }
+        }
         if has_main_decl {
             assert_four_way_all_levels(tag, src, expected)?;
         } else {

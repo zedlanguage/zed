@@ -93,7 +93,7 @@ fn host_c_abi_target() -> CAbiTarget {
 
 /// Builds a shared diamond DAG of `depth` layers (`2^depth` logical paths, `depth + 1` unique heap nodes).
 fn build_shared_diamond_dag(heap: &mut RtHeap, depth: usize) -> Result<OwnedWord, Box<dyn Error>> {
-    let mut cur = heap.alloc_bytes_owned(b"zed-dag-leaf")?;
+    let mut cur = heap.alloc_bytes_owned(b"zed-dag-leaf-heap-payload")?;
     for _ in 0..depth {
         let next = heap.alloc_tuple_owned(&[&cur, &cur])?;
         heap.release(cur)?;
@@ -590,7 +590,7 @@ fn shared_dag_arena_and_readonly_dlpack_roundtrips_zero_leaks() -> TestRes {
     assert_eq!(buf40.stats().shared_edges, 40);
     assert_eq!(
         buf40.as_bytes().len(),
-        ARENA_HEADER_BYTES + 41 * ARENA_NODE_BYTES + b"zed-dag-leaf".len() + 40 * 8
+        ARENA_HEADER_BYTES + 41 * ARENA_NODE_BYTES + b"zed-dag-leaf-heap-payload".len() + 40 * 8
     );
 
     let mut dst_heap = RtHeap::new();
@@ -614,7 +614,7 @@ fn shared_dag_arena_and_readonly_dlpack_roundtrips_zero_leaks() -> TestRes {
         assert!(elems[0].is_heap_ptr() && elems[1].is_heap_ptr());
         cur = elems[0];
     }
-    assert_eq!(dst_heap.inspect_bytes(cur)?, b"zed-dag-leaf");
+    assert_eq!(dst_heap.inspect_bytes(cur)?, b"zed-dag-leaf-heap-payload");
 
     // Tampered BLAKE3 hash inside arena buffer MUST fail closed with zero leaks on `dst_heap`.
     let mut tampered = buf40.as_bytes().to_vec();

@@ -16,7 +16,7 @@ import codegen.proof_fold.{
   static_gamma_choice,
 };
 
-import codegen.proof_fold_cfg.{compute_region_has_calls, region_preorder};
+import codegen.proof_fold_cfg.{region_preorder};
 
 import codegen.proof_opts_prim.{OptPassState, analyze_prim_node, opt_dec_use};
 
@@ -346,11 +346,8 @@ local cascade_pure_dce(m: ZirModule, rc: ModuleRcPlan, order: [RegionId], st0: O
 /// Computes a deterministic `O(V + E)` [ModuleOptPlan] for [m] and [rc].
 analyze_module_opts(m: ZirModule, rc: ModuleRcPlan, enabled: bool) -> ModuleOptPlan {
   order = region_preorder(m);
-  empty_b: [bool] = [];
-  (forced, reg_calls) = if enabled {
-    ta = analyze_taint_and_calls(m, rc, order);
-    (ta.forced_boxed, ta.region_has_calls)
-  } else { (empty_b, compute_region_has_calls(m, order)) };
+  ta = analyze_taint_and_calls(m, rc, order);
+  (forced, reg_calls) = (ta.forced_boxed, ta.region_has_calls);
   vr_st = loop vid {
     initial .vr: [ValRepr] = [];
     initial .unb = 0;
@@ -359,7 +356,8 @@ analyze_module_opts(m: ZirModule, rc: ModuleRcPlan, enabled: bool) -> ModuleOptP
       #some(f) -> match f.ty { #state(_) -> true, _ -> false },
       #none -> false,
     };
-    r = if is_state { #unboxedUnit } else if enabled && !(forced[vid] else #outOfBounds -> false) {
+    is_forced = forced[vid] else #outOfBounds -> false;
+    r = if is_forced { #boxedWord } else if is_state { #unboxedUnit } else if enabled {
       if is_pure_array_len_val(m, vid) { #unboxedI64 } else { select_val_repr(zir_edge_fact(m, vid)) }
     } else { #boxedWord };
     vr' = vr.push(r);

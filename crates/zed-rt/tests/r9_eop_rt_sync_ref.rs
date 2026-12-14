@@ -458,9 +458,21 @@ fn race_serial_virtual_parallel_tiebreak_errors_and_zero_leaks() -> TestRes {
     ));
     let g_ow = CancelGroup::new(4);
     let ow = race_owned_words::<&str, _>(&mut heap, &g_ow, |h, idx, _| match idx {
-        0 => RaceBranchResult::ok_at(h.alloc_rope_str_owned("slow_0").expect("alloc"), 30),
-        1 => RaceBranchResult::ok_at(h.alloc_rope_str_owned("win_1").expect("alloc"), 10),
-        2 => RaceBranchResult::ok_at(h.alloc_rope_str_owned("tie_2").expect("alloc"), 10),
+        0 => RaceBranchResult::ok_at(
+            h.alloc_rope_str_owned("slow_0_heap_payload")
+                .expect("alloc"),
+            30,
+        ),
+        1 => RaceBranchResult::ok_at(
+            h.alloc_rope_str_owned("win_1_heap_payload_")
+                .expect("alloc"),
+            10,
+        ),
+        2 => RaceBranchResult::ok_at(
+            h.alloc_rope_str_owned("tie_2_heap_payload_")
+                .expect("alloc"),
+            10,
+        ),
         _ => RaceBranchResult::err("e3"),
     });
     match ow {

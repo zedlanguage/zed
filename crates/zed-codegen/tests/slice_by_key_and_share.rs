@@ -460,7 +460,7 @@ fn build_port_escape_module() -> Result<(ZirModule, ModuleRcPlan, AtomTable), Bo
     let (_, st0) = b.emit_const(root, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp)?;
     let (_, msg) = b.emit_const(
         root,
-        ConstVal::Str("hi".into()),
+        ConstVal::Str("port-escape-heap-str".into()),
         EdgeFact::typed(ZirType::Str),
         sp,
     )?;

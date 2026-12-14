@@ -484,7 +484,7 @@ fn origin_seq_patch_splice_wb_invariants_and_oom() -> TestResult {
     sq_abs_del.release(&mut h2)?;
 
     let mut other_h = RtHeap::new();
-    let f_key = other_h.alloc_rope_str_owned("fk")?;
+    let f_key = other_h.alloc_rope_str_owned("foreign_heap_key_payload")?;
     let bad_key = h2.alloc_closure_owned(1, 0, &[])?;
     assert!(sq.verify_wb_invariants(&other_h).is_err());
     assert!(sq.len(&other_h).is_err());

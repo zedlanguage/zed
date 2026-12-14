@@ -75,7 +75,11 @@ local seed_all_taint(m: ZirModule, region_calls: [bool], func_guarded: [bool], p
           initial .w0 = work;
           while ri < reg.results.len;
           rv = reg.results[ri] else #outOfBounds -> -1;
-          if is_atom_union(m, rv) {
+          if is_untyped_any(m, rv) {
+            (m2, w2) = mark_taint(rv, untracked_bit(), m0, w0);
+            m0' = m2;
+            w0' = w2;
+          } else if is_atom_union(m, rv) {
             (a2, bits) = match zir_edge_fact(m, rv) {
               #none -> (a0, untracked_bit()),
               #some(f) -> atom_bits_mask_for_type(a0, f.ty),
@@ -444,11 +448,24 @@ analyze_taint_and_calls(m: ZirModule, rc: ModuleRcPlan, order: [RegionId]) -> Ta
   forced = loop i {
     initial .out: [bool] = [];
     while i < final_masks.len;
-    is_st = match zir_edge_fact(m, i) {
-      #some(f) -> match f.ty { #state(_) -> true, _ -> false },
-      #none -> false,
-    };
-    out' = out.push((final_masks[i] else #outOfBounds -> 0) != 0 && !is_st);
+    out' = out.push((final_masks[i] else #outOfBounds -> 0) != 0 && !is_phantom_state_val(m, i));
   }.out;
   TaintAnalysis(forced_boxed: forced, region_has_calls:)
+}
+
+/// Returns `true` iff [vid] is a phantom `State(_)` param or multi-output companion token.
+local is_phantom_state_val(m: ZirModule, vid: ValueId) -> bool {
+  is_st = match zir_edge_fact(m, vid) {
+    #some(f) -> match f.ty { #state(_) -> true, _ -> false },
+    #none -> false,
+  };
+  if !is_st { false } else {
+    match m.values[vid] {
+      #outOfBounds -> true,
+      vd -> match vd.origin {
+        #nodeOutput(nid, _) -> match zir_node_outputs(m, nid) { #some(outs) -> outs.len != 1, #none -> true },
+        #regionParam(rid, _) -> match m.regions[rid] { #outOfBounds -> true, r -> r.kind != #elseBody },
+      },
+    }
+  }
 }

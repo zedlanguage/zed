@@ -1753,12 +1753,12 @@ main() -> int = add1(41);
     let (ad_opt, ad_rep) = optimize_residual(&ad_mod, &ad_unit.interner, MiddleEndLevel::Release)?;
     assert!(ad_opt.is_some() && ad_rep.applied);
 
-    // Unsupported table (`cpu_tiers`) in Release mode (lines 396-413 of middle_end.rs).
+    // `cpu_tiers` is supported in Release mode since Wave O1-B (not skipped).
     res_mod
         .cpu_tiers
         .push(CpuTierSpec::baseline(TargetArch::X86_64));
-    let (_opt2, rep2) = optimize_residual(&res_mod, &unit.interner, MiddleEndLevel::Release)?;
-    assert_eq!(rep2.skipped, Some("cpu_tiers"));
+    let (opt2, rep2) = optimize_residual(&res_mod, &unit.interner, MiddleEndLevel::Release)?;
+    assert!(opt2.is_some() && rep2.applied && rep2.skipped.is_none());
 
     // Pipeline: `run_zir_recorded`, `replay_zir`, `verify_compiled_trace_order`, `emit_aot_object` on error,
     // and `link_aot_object` hygiene error cleanup!

@@ -287,7 +287,9 @@ fn recoverable_wrong_heap_release_and_rejected_updater_output() -> TestResult {
             _heap: &mut RtHeap,
             _cur: &OwnedWord,
         ) -> Result<OwnedWord, RtError> {
-            self.foreign.borrow_mut().alloc_rope_str_owned("foreign")
+            self.foreign
+                .borrow_mut()
+                .alloc_rope_str_owned("foreign_heap_update_val")
         }
 
         fn on_rejected_output(&self, rejected: OwnedWord) -> Option<OwnedWord> {

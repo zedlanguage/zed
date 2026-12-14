@@ -16,7 +16,7 @@ use crate::proof_fold::{
 };
 use crate::proof_niche_pair::promote_niched_pair_components;
 use crate::proof_opts_bce::{BceContext, BceView, build_param_aliases};
-use crate::proof_taint::{analyze_taint_and_calls, compute_region_has_calls};
+use crate::proof_taint::analyze_taint_and_calls;
 use crate::ssa_loop_prealloc::propagate_theta_loop_bounds;
 use crate::strategy::analyze_host_strategy_and_niches;
 /// Scalar constant known statically during lowering.
@@ -139,12 +139,8 @@ pub fn analyze_module_opts(
     let mut stats = OptStats::default();
     let order = region_preorder(module);
 
-    let (forced_boxed, region_calls) = if enabled {
-        let taint = analyze_taint_and_calls(module, rc_plan, &order);
-        (taint.forced_boxed, taint.region_has_calls)
-    } else {
-        (Vec::new(), compute_region_has_calls(module, &order))
-    };
+    let taint = analyze_taint_and_calls(module, rc_plan, &order);
+    let (forced_boxed, region_calls) = (taint.forced_boxed, taint.region_has_calls);
 
     let aliases = if enabled {
         build_param_aliases(module)
@@ -213,12 +209,15 @@ fn init_val_reprs(
 ) -> DenseMap<ValueId, ValRepr> {
     let mut val_reprs = DenseMap::with_capacity(module.values.len());
     for (vid, _) in module.values.iter_enumerated() {
+        let is_forced = forced_boxed.get(vid.index()).copied().unwrap_or(false);
         let is_state = module
             .edge_fact(vid)
             .is_some_and(|f| matches!(f.ty, ZirType::State(_)));
-        let repr = if is_state {
+        let repr = if is_forced {
+            ValRepr::BoxedWord
+        } else if is_state {
             ValRepr::UnboxedUnit
-        } else if !enabled || forced_boxed.get(vid.index()).copied().unwrap_or(false) {
+        } else if !enabled {
             ValRepr::BoxedWord
         } else {
             let base = select_val_repr(module.edge_fact(vid));

@@ -508,7 +508,7 @@ unsafe extern "C" fn stub_atom_payload(
 )]
 unsafe extern "C" fn stub_leak(ctx: *mut RtContext, _args: *const Word, _len: usize) -> Word {
     // SAFETY: `ctx` is a valid live `RtContext` provided by `zed_rt_export_invoke`.
-    let _ = unsafe { (*ctx).heap.alloc_rope_str("leaked") };
+    let _ = unsafe { (*ctx).heap.alloc_rope_str("leaked-heap-rope-payload") };
     Word::int(0)
 }
 
@@ -657,7 +657,7 @@ fn ffi_runtime_export_invoke_covers_all_marshaling_and_arena_paths() {
     );
 
     // 5. Valid lent UTF-8 string with arena_mode=1 -> returns malloc'd ZEDARNA1 buffer!
-    let msg = b"hello-rt-arena";
+    let msg = b"hello-rt-arena-heap-payload";
     let str_arg = ExportInvokeArg {
         kind: 1,
         a: msg.as_ptr() as usize as u64,

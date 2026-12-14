@@ -7,8 +7,8 @@ mod refine;
 use refine::{
     AtomBits, UNTRACKED_BIT, compute_func_needs_stack_guard, compute_native_intrinsic_calls,
     compute_par_bool_inline, else_body_uncaught_fact_mask, else_slot0_escape_mask, is_atom_union,
-    is_static_bool, is_static_gamma_selector, is_untyped_any, mark, mark_region_param, mark_slice,
-    seed_lambda_taint,
+    is_phantom_state_value, is_static_bool, is_static_gamma_selector, is_untyped_any, mark,
+    mark_region_param, mark_slice, seed_lambda_taint,
 };
 use zed_ds::Id;
 use zed_zir::{
@@ -205,7 +205,9 @@ fn seed_tainted_values(
                 mark_slice(&reg.results, UNTRACKED_BIT, masks, work);
             } else {
                 for &rvid in &reg.results {
-                    if is_atom_union(module, rvid) {
+                    if is_untyped_any(module, rvid) {
+                        mark(rvid, UNTRACKED_BIT, masks, work);
+                    } else if is_atom_union(module, rvid) {
                         let bits = module
                             .edge_fact(rvid)
                             .map_or(UNTRACKED_BIT, |f| atom_bits.mask_for_type(&f.ty));
@@ -476,10 +478,8 @@ pub(crate) fn analyze_taint_and_calls(
         .into_iter()
         .enumerate()
         .map(|(i, m)| {
-            m != 0
-                && !module
-                    .edge_fact(ValueId(u32::try_from(i).unwrap_or(u32::MAX)))
-                    .is_some_and(|f| matches!(f.ty, ZirType::State(_)))
+            let vid = ValueId(u32::try_from(i).unwrap_or(u32::MAX));
+            m != 0 && !is_phantom_state_value(module, vid)
         })
         .collect();
     TaintAnalysis {

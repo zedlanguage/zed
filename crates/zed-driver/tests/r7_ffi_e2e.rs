@@ -687,7 +687,7 @@ int main(void) {
     struct zdemo_check_tag_result r5 = zdemo_check_tag(bad_s);
     if (r5.tag != zdemo_check_tag_result_invalidArgument || r5.invalid_param_index != 1U) return 8;
 
-    struct zdemo_echo_dag_result r6 = zdemo_echo_dag(zdemo_str_of("hello-c11-dag"));
+    struct zdemo_echo_dag_result r6 = zdemo_echo_dag(zdemo_str_of("hello-c11-dag-heap-payload"));
     if (r6.tag != zdemo_echo_dag_result_ok || r6.arena_root == NULL || r6.arena_bytes < 64U) return 9;
     if (memcmp(r6.arena_root, "ZEDARNA1", 8U) != 0) return 10;
     zdemo_echo_dag_result_free(&r6);

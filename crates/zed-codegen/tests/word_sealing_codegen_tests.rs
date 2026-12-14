@@ -148,7 +148,9 @@ fn rt_owned_covers_arith_atoms_compare_format_oom_and_cross_heap_guards() -> Tes
     assert_eq!(rt_m.heap.live_objects(), 0);
 
     // 4. Safe surface_eq, ieee_order, format_word_ref_canonical + cross-heap rejection!
-    let sb = rt_b.heap.alloc_rope_str_owned("foreign")?;
+    let sb = rt_b
+        .heap
+        .alloc_rope_str_owned("foreign_heap_string_payload")?;
     let sa = rt_a.heap.alloc_rope_str_owned("alpha")?;
     let sa2 = rt_a.heap.alloc_rope_str_owned("beta")?;
     {
@@ -257,7 +259,9 @@ fn jit_owned_calls_cover_zero_alloc_stack_buf_heap_buf_and_cross_heap_rejection(
 
     // Valid heap string call on `rt_a`, and cross-heap string from `rt_b` rejected before native call!
     let s_a = rt_a.heap.alloc_rope_str_owned("mine")?;
-    let s_b = rt_b.heap.alloc_rope_str_owned("foreign")?;
+    let s_b = rt_b
+        .heap
+        .alloc_rope_str_owned("foreign_heap_string_payload")?;
     let echoed = jit.call_by_name_owned(f_id_str, &mut rt_a, &[&s_a])?;
     assert_eq!(
         rt_a.heap

@@ -310,21 +310,30 @@ fn strict_ieee_float_and_cryptosafe_isolation_end_to_end() -> TestRes {
         SyntaxMode::DotAssign,
     )?;
     let cs_rep = report_of(&cs_unit)?;
-    assert_eq!(
-        (cs_rep.applied, cs_rep.skipped),
-        (false, Some("cryptosafe_funcs"))
-    );
+    let cs_mod = &cs_unit.residual().ok_or("cs res")?.residual_module;
+    let all_cs = cs_mod.cryptosafe_funcs.len() == cs_mod.funcs.len();
+    assert_eq!(cs_rep.applied, !all_cs);
+    assert_eq!(cs_rep.skipped, all_cs.then_some("cryptosafe_funcs"));
     assert_ne!(cs_rep.strategy_digest, [0u8; 32]);
     assert_ne!(cs_rep.codegen_strategy_digest, [0u8; 32]);
     assert!(cs_rep.proof_unlocks > 0);
-    assert!(cs_rep.to_string().ends_with(" skipped=cryptosafe_funcs"));
 
-    let expected_cs_opt = validate_opt_strategy_plan(
-        OptStrategyMode::Cryptosafe,
-        opt_pipeline_for_mode(OptStrategyMode::Cryptosafe),
-        &[AlgebraicRewriteKind::StrictIeeeMatmul],
-    )?;
-    assert_eq!(cs_rep.strategy_digest, expected_cs_opt.plan_digest);
+    if all_cs {
+        let expected_cs_opt = validate_opt_strategy_plan(
+            OptStrategyMode::Cryptosafe,
+            opt_pipeline_for_mode(OptStrategyMode::Cryptosafe),
+            &[AlgebraicRewriteKind::StrictIeeeMatmul],
+        )?;
+        assert_eq!(cs_rep.strategy_digest, expected_cs_opt.plan_digest);
+    } else {
+        let expected_sched =
+            select_and_validate_strategy(MiddleEndLevel::Release, false, host_target_kind())?
+                .ok_or("missing release strategy schedule")?;
+        assert_eq!(
+            cs_rep.codegen_strategy_digest,
+            expected_sched.codegen_plan_digest
+        );
+    }
 
     // 3. Direct egraph_pass on @cryptosafe scalar function:
     //    SecretSafe `(k + 0) * 1 -> k` is allowed, PublicOnly `k * 0` is forbidden!

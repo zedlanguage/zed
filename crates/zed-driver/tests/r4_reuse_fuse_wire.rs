@@ -587,7 +587,9 @@ main() -> IntList = build_list(4);
 
     // Leak detection under FullTeardownVerify vs O(1) skip under ExitNoFreePure.
     let mut ctx_leak = RtContext::default();
-    let leaked = ctx_leak.heap.alloc_rope_str_owned("leaked_obj")?;
+    let leaked = ctx_leak
+        .heap
+        .alloc_rope_str_owned("leaked_heap_rope_object")?;
     let mut empty_roots = Vec::new();
     let mut empty_reg = ResourceFinalizerRegistry::<()>::new();
     let err = finish_owned_exit_reclaim(

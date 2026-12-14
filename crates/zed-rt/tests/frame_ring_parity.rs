@@ -264,8 +264,8 @@ fn negative_sentinels_and_frame_bank_independent_windows() -> TestResult {
     let mut ring = FrameRing::new(FrameRetention::FixedRing(2), 1)?;
 
     // Preload sentinels in chronological order: frames[-2] = "s-2", frames[-1] = "s-1".
-    let s_m2 = vec![heap.alloc_rope_str_owned("s-2")?];
-    let s_m1 = vec![heap.alloc_rope_str_owned("s-1")?];
+    let s_m2 = vec![heap.alloc_rope_str_owned("sentinel_heap_rope_m2")?];
+    let s_m1 = vec![heap.alloc_rope_str_owned("sentinel_heap_rope_m1")?];
     ring.push_sentinel(&mut heap, &s_m2)?;
     ring.push_sentinel(&mut heap, &s_m1)?;
     release_all(&mut heap, s_m2)?;
@@ -470,7 +470,7 @@ fn oom_budget_sweep_and_negative_controls() -> TestResult {
         })
     ));
 
-    let s1 = h1.alloc_rope_str_owned("h1-str")?;
+    let s1 = h1.alloc_rope_str_owned("h1-heap-string-payload")?;
     let raw_ptr = s1.as_raw_word();
     assert!(matches!(
         ring.push_scalars(&mut h1, &[raw_ptr, Word::int(0)]),
@@ -486,7 +486,7 @@ fn oom_budget_sweep_and_negative_controls() -> TestResult {
     release_all(&mut h1, f1)?;
 
     // Cross-heap rejection on push, lookup, snapshot, clear, plus scalar & OOB edge coverage.
-    let s2 = h2.alloc_rope_str_owned("h2-str")?;
+    let s2 = h2.alloc_rope_str_owned("h2-heap-string-payload")?;
     let f2 = vec![s2, OwnedWord::int(2)];
     assert!(matches!(
         ring.push_frame(&mut h2, &f2),
@@ -598,7 +598,7 @@ fn oom_budget_sweep_and_negative_controls() -> TestResult {
     // Wide (> 8 slots) cross-heap error path.
     let mut wide_err = FrameRing::new(FrameRetention::FixedRing(2), 10)?;
     let mut bad_wide: Vec<OwnedWord> = (0..9).map(OwnedWord::int).collect();
-    bad_wide.push(h2.alloc_rope_str_owned("wrong-heap")?);
+    bad_wide.push(h2.alloc_rope_str_owned("wrong-heap-rope-payload")?);
     assert!(matches!(
         wide_err.push_frame(&mut h1, &bad_wide),
         Err(FrameRingError::Rt(RtError::RefCount { .. }))
@@ -652,7 +652,7 @@ fn oom_budget_sweep_and_negative_controls() -> TestResult {
             actual: 1
         })
     ));
-    let b1 = h1.alloc_rope_str_owned("bank-h1")?;
+    let b1 = h1.alloc_rope_str_owned("bank-h1-heap-payload")?;
     let b_raw = b1.as_raw_word();
     assert!(matches!(
         bank.push_step_scalars(&mut h1, &[b_raw, Word::int(0)]),
@@ -668,7 +668,7 @@ fn oom_budget_sweep_and_negative_controls() -> TestResult {
     ));
     bank.push_step(&mut h1, &brow)?;
     release_all(&mut h1, brow)?;
-    let b2 = h2.alloc_rope_str_owned("bank-h2")?;
+    let b2 = h2.alloc_rope_str_owned("bank-h2-heap-payload")?;
     let brow2 = vec![b2, OwnedWord::int(9)];
     assert!(matches!(
         bank.push_step(&mut h2, &brow2),

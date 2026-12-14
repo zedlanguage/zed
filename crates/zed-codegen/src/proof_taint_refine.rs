@@ -11,7 +11,7 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_zir::{
     ApplyTarget, EdgeFact, FuncId, IdSpan, IntrinsicId, ModuleRcPlan, NodeId, NodeKind, Purity,
-    RegionId, ValueId, ZirModule, ZirType,
+    RegionId, RegionKind, ValueId, ValueOrigin, ZirModule, ZirType,
 };
 
 use crate::intrinsics::{TargetIntrinsicLowering, effective_intrinsic_lowering, host_active_tier};
@@ -476,4 +476,21 @@ pub(super) fn seed_lambda_taint(
             }
         }
     }
+}
+
+pub(super) fn is_phantom_state_value(module: &ZirModule, vid: ValueId) -> bool {
+    let is_st = module
+        .edge_fact(vid)
+        .is_some_and(|f| matches!(f.ty, ZirType::State(_)));
+    is_st
+        && match module.values.get(vid).map(|v| v.origin) {
+            Some(ValueOrigin::NodeOutput { node, .. }) => {
+                module.node_outputs(node).is_none_or(|o| o.len() != 1)
+            }
+            Some(ValueOrigin::RegionParam { region, .. }) => module
+                .regions
+                .get(region)
+                .is_none_or(|r| r.kind != RegionKind::ElseBody),
+            _ => true,
+        }
 }

@@ -453,7 +453,7 @@ fn pvec_patch_and_atomic_splice_canonical_and_oom() -> TestResult {
 
     // Cross-heap & wrong-tag negative controls on PVec + splice fold_heap_edits OOM cleanup!
     let mut foreign = RtHeap::new();
-    let f_val = foreign.alloc_rope_str_owned("foreign")?;
+    let f_val = foreign.alloc_rope_str_owned("foreign_heap_val_payload")?;
     let mut h3 = RtHeap::new();
     let r1 = h3.alloc_rope_str_owned("aa")?;
     let r2 = h3.alloc_rope_str_owned("bb")?;

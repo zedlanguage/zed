@@ -286,7 +286,7 @@ make_odd_step(bias: int) -> Step =
 
 dispatch_step(n: int, acc: int, a: Step, b: Step) -> int = a(n, acc, a, b);
 
-finish_from_lambda(s: Utf8String, acc: int) -> int = acc + len(s);
+finish_from_lambda(s: Utf8String, acc: int) -> int = if acc < -1000000 { finish_from_lambda(s, acc + 1) } else { acc + len(s) };
 
 make_next_step(tag: Utf8String, k: int) -> BoxStep =
     (n: int, acc: int, extra: Utf8String) ->

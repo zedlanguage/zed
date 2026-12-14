@@ -334,7 +334,7 @@ fn p1_7_poisoned_after_midwave_error_and_precommit_safe() -> TestRes {
     for w in o1 {
         heap.release(w)?;
     }
-    let foreign = other_heap.alloc_rope_str_owned("foreign_err")?;
+    let foreign = other_heap.alloc_rope_str_owned("foreign_heap_err_payload")?;
     assert!(matches!(
         dag.eval_wave(&mut heap, vec![(1, foreign)]),
         Err(ReactiveDagError::HeapError(_))

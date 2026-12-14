@@ -2132,12 +2132,14 @@ fn ssa_gen_obj_emit_ssa_rt_compile_tail_join_and_str_cover_all_gaps() -> TestRes
     // 6c. `tail_lower.rs`: stack-guarded function returning unboxed I64 -> lines 443-445!
     {
         let mut mb_t = ModuleBuilder::new();
-        let (f_leaf, r_leaf, _) = mb_t.begin_function(interner.intern("t_leaf"), &[], true, sp)?;
-        let (_, z_l) = mb_t.emit_const(r_leaf, ConstVal::Int(1.into()), int_f(), sp)?;
-        mb_t.set_region_results(r_leaf, &[z_l])?;
         let (f_top, r_top, _) = mb_t.begin_function(interner.intern("t_top"), &[], true, sp)?;
-        let (_, c_res) =
-            mb_t.emit_apply(r_top, ApplyTarget::Direct(f_leaf), &[], &[int_f()], sp)?;
+        let (_, c_res) = mb_t.emit_apply(
+            r_top,
+            ApplyTarget::Direct(f_top),
+            &[],
+            &[int_f(), int_f()],
+            sp,
+        )?;
         let (_, one) = mb_t.emit_const(r_top, ConstVal::Int(1.into()), int_f(), sp)?;
         let (_, sum) = mb_t.emit_prim(r_top, PrimOp::Add, &[c_res[0], one], int_f(), sp)?;
         mb_t.set_region_results(r_top, &[sum, one])?;

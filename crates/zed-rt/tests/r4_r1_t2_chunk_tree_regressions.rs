@@ -885,7 +885,7 @@ fn patch_vec_and_origin_seq_edge_and_oom_paths() -> TestResult {
         ),
         Err(PatchError::DuplicateEditRank)
     ));
-    let bad_k = heap_b.alloc_rope_str_owned("foreign")?;
+    let bad_k = heap_b.alloc_rope_str_owned("foreign_heap_key_payload")?;
     assert!(appended.get_by_origin(&heap_a, &bad_k).is_err());
     assert!(HeapOriginSeq::from_entries(&mut heap_a, &[(&bad_k, &v1)]).is_err());
     heap_b.release(bad_k)?;
