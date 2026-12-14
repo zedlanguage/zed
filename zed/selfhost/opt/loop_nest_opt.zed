@@ -134,7 +134,7 @@ wrap_mod_step(rem: int, u: int) -> int {
 eval_wrap_mod_sum(base: int, n: int, u: int) -> int | #divByZero {
   if n <= 0 { 0 } else {
     if u <= 0 { #divByZero } else {
-      rem0 = base mod u else #divByZero -> 0;
+      rem0 = base mod u;
       res = loop j {
         initial .acc: int = 0;
         initial .rem: int = rem0;

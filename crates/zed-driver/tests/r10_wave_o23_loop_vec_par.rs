@@ -136,7 +136,7 @@ loops_prog(n: int, u: int, r: int) -> int | #divByZero =
       outer = loop i {
         initial .a: [int] = make_zeros(n); while i < n;
         cur = a[i] else #outOfBounds -> 0;
-        s = loop j { initial .q: int = cur; while j < n; q' = q + (j mod u else #divByZero -> 0); }.q;
+        s = loop j { initial .q: int = cur; while j < n; q' = q + (j mod u); }.q;
         na: [int] = a.set(i, s + r) else #outOfBounds -> a;
         a' = na;
       };
@@ -150,7 +150,7 @@ dep_loops_prog(n: int, m: int, u: int, r: int) -> int | #divByZero =
       outer = loop i {
         initial .a: [int] = make_zeros(n); while i < n;
         cur = a[i] else #outOfBounds -> 0;
-        s = loop j { initial .q: int = cur; while j < m; q' = q + ((i + j) mod u else #divByZero -> 0); }.q;
+        s = loop j { initial .q: int = cur; while j < m; q' = q + ((i + j) mod u); }.q;
         na: [int] = a.set(i, s + r) else #outOfBounds -> a;
         a' = na;
       };
@@ -211,10 +211,21 @@ fn wave_o23_clif_simd_ir_hoisting_and_zero_inner_div_verification() -> Res {
     assert_eq!(inner_mod_count(rel_m), 0);
     assert_ne!(dump_unit_clif(&u_off)?, dump_unit_clif(&u_rel)?);
 
-    let src_d = format!(
-        "{LOOPS_ZED_LIBRARY}\nmain() -> int = dep_loops_prog(16, 16, 7, 3) else #divByZero -> -1;\n"
-    );
-    let u_dep = compile_dot("o23_dep.zed", &src_d, MiddleEndLevel::Release)?;
+    let src_d = r#"
+make_zeros(n: int) -> [int] = loop i { initial .a: [int] = []; while i < n; a' = a.push(0); }.a;
+dep_only(n: int, m: int, u: int[1..=100000], r: int) -> int {
+  outer = loop i {
+    initial .a: [int] = make_zeros(n); while i < n;
+    cur = a[i] else #outOfBounds -> 0;
+    s = loop j { initial .q: int = cur; while j < m; q' = q + ((i + j) mod u); }.q;
+    na: [int] = a.set(i, s + r) else #outOfBounds -> a;
+    a' = na;
+  };
+  outer.a[r] else #outOfBounds -> -1
+}
+main() -> int = dep_only(16, 16, 7, 3);
+"#;
+    let u_dep = compile_dot("o23_dep.zed", src_d, MiddleEndLevel::Release)?;
     let d_me = u_dep.middle_end.ok_or("missing dep middle_end")?;
     assert!(d_me.nested_reductions_hoisted == 0 && d_me.iv_mod_strength_reduced >= 1);
     let dep_m = &u_dep.residual().ok_or("dep")?.residual_module;
@@ -292,11 +303,11 @@ fn wave_o23_negative_controls_traps_deps_crypto_and_float() -> Res {
     assert_eq!(exec_wrap_mod_sum(&k_mod, 0, 0, 0), Ok(0));
     let trap_src = format!(
         "{LOOPS_ZED_LIBRARY}\n\
-         main() -> (int | #divByZero, int | #divByZero) = (loops_prog(4, 0, 0), loops_prog(0, 0, 0));\n"
+         main() -> (int, int) = (loops_prog(4, 0, 0) else #divByZero -> -77, loops_prog(0, 0, 0) else #divByZero -> -88);\n"
     );
     let oc = OracleConfig::default();
     let rep = verify_differential_with_mode("o23_trap", &trap_src, &oc, SyntaxMode::DotAssign)?;
-    assert!(rep.kernel_canonical.contains("divByZero") && rep.kernel_canonical.contains("int:0"));
+    assert_eq!(rep.kernel_canonical, "tuple:(int:-77,int:0)");
     assert_eq!(rep.kernel_canonical, rep.aot_canonical);
 
     let neg_zed = r#"
