@@ -174,6 +174,7 @@ export function attachHoverInspector(container, { preEl, getSymbols, isShowValue
 
   function hide() {
     clearActiveSpan();
+    overTooltip = false;
     tooltip.hidden = true;
   }
 
@@ -292,8 +293,10 @@ function computeLineOffsets(rawLines) {
 
 export function renderUnfoldedLinesView(
   container,
-  { source = '', symbols = [], lines = [], onChange, onRun } = {},
+  { source = '', symbols = [], lines = [], onChange, onRun, readOnly = false } = {},
 ) {
+  const isReadOnly = Boolean(readOnly) || typeof onChange !== 'function';
+  if (isReadOnly) container.classList?.add('zed-unfolded-readonly');
   let curSource = source;
   let curSymbols = Array.isArray(symbols) ? symbols : [];
   let curLines = Array.isArray(lines) ? lines : [];
@@ -464,6 +467,7 @@ export function renderUnfoldedLinesView(
   }
 
   container.onclick = (ev) => {
+    if (isReadOnly) return;
     const row = ev.target?.closest?.('[data-code-row]');
     if (!row || ev.target?.classList?.contains('unfolded-line-input')) return;
     startLineEdit(Number(row.getAttribute('data-code-row')));
@@ -488,7 +492,7 @@ export function renderUnfoldedLinesView(
       refreshBoxesAndNonFocusedCode();
     },
     focus() {
-      startLineEdit(1);
+      if (!isReadOnly) startLineEdit(1);
     },
   };
 }

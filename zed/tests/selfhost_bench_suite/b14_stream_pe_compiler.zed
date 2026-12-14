@@ -1,0 +1,142 @@
+//! Pure-Zed benchmark port: cross-function `stream_fuse`, Futamura `pe_mix_specialize`, `http_arena` request
+//! parsing, and `selfhost_compiler_throughput`.
+//!
+//! Covers `stream_fuse` zero-RAM cross-function fusion, Stage-0 `compile(...)` partial-evaluation
+//! specialization (`pe_mix_specialize`), `http_arena` zero-alloc request header scanning, and
+//! `selfhost_compiler_throughput` front-end + ZIR constant-fold pipeline.
+
+/// Stage-1 element transform for cross-function `stream_fuse` pipeline (zero allocs).
+local stream_map_step(x: int) -> int = x * 3 + 1;
+
+/// Stage-2 predicate filter for cross-function `stream_fuse` pipeline (zero allocs).
+local stream_keep(v: int) -> bool = v mod 2 == 1;
+
+/// Tail-recursive cross-function `stream_fuse` consumer over `[i..<lim)` (zero allocs).
+local stream_fuse_loop(i: int, lim: int, acc: int) -> int = if i >= lim { acc } else {
+  v = stream_map_step(i);
+  next_acc = if stream_keep(v) then bitAnd(acc + v, 1048575) else acc;
+  stream_fuse_loop(i + 1, lim, next_acc)
+};
+
+/// O(n) zero-allocation cross-function `stream_fuse` pipeline benchmark over `n * 8` elements.
+bench_zero_stream_fuse_pipeline(n: int) -> int {
+  count = if n < 0 then 0 else n * 8;
+  stream_fuse_loop(0, count, 0)
+} test { 0 -> 0, 1 -> 40 }
+
+/// Static-coefficient quadratic kernel specialized by Futamura S0 `compile(...)`.
+pe_poly_quad(a: int, b: int, c: int, x: int) -> int = (a * x + b) * x + c;
+
+/// Evaluates specialized quadratic kernel [f] over `[0..<lim)` (zero allocs).
+local pe_eval_loop(f: int -> int, i: int, lim: int, acc: int) -> int = if i >= lim { acc } else {
+  pe_eval_loop(f, i + 1, lim, bitAnd(acc + f(i mod 64), 1048575))
+};
+
+/// O(n) Futamura/S0 `pe_mix_specialize` benchmark using `compile(pe_poly_quad, 3, -2, 5)`.
+bench_pe_mix_specialize(n: int) -> int {
+  count = if n < 0 then 0 else n * 8;
+  spec_fn = compile(pe_poly_quad, 3, -2, 5);
+  pe_eval_loop(spec_fn, 0, count, 0)
+} test { 0 -> 0, 1 -> 404 }
+
+/// Deterministic byte stream for `http_arena` request-line and header scanning (zero allocs).
+local http_req_byte(pos: int) -> int = match pos mod 32 {
+  0 -> 71,
+  1 -> 69,
+  2 -> 84,
+  3 -> 32,
+  4 -> 47,
+  5 -> 97,
+  6 -> 112,
+  7 -> 105,
+  8 -> 32,
+  9 -> 72,
+  10 -> 84,
+  11 -> 84,
+  12 -> 80,
+  13 -> 47,
+  14 -> 49,
+  15 -> 46,
+  16 -> 49,
+  17 -> 13,
+  18 -> 10,
+  19 -> 72,
+  20 -> 111,
+  21 -> 115,
+  22 -> 116,
+  23 -> 58,
+  24 -> 20,
+  25 -> 122,
+  26 -> 101,
+  27 -> 100,
+  28 -> 13,
+  29 -> 10,
+  30 -> 13,
+  _ -> 10,
+};
+
+/// Tail-recursive zero-allocation `http_arena` header/delimiter scanner over `[i..<lim)`.
+local http_scan_rec(i: int, lim: int, acc: int) -> int = if i >= lim { acc } else {
+  b = http_req_byte(i);
+  hit = match b { 10 -> 3, 58 -> 2, 32 -> 1, _ -> 0 };
+  http_scan_rec(i + 1, lim, acc + hit)
+};
+
+/// O(n) zero-allocation `http_arena` request scanner over `n * 32` bytes.
+bench_zero_http_arena_scan(n: int) -> int {
+  bytes = if n < 0 then 0 else n * 32;
+  http_scan_rec(0, bytes, 0)
+} test { 0 -> 0, 1 -> 13 }
+
+/// O(n) end-to-end mini `selfhost_compiler_throughput` pipeline: lex -> parse -> typecheck -> ZIR fold.
+bench_alloc_selfhost_compiler_throughput(n: int) -> int {
+  exprs = if n < 1 then 1 else n;
+  st = loop i {
+    initial .ops: [int] = [];
+    initial .lhs: [int] = [];
+    initial .rhs: [int] = [];
+    while i < exprs;
+    ops' = ops.push(i mod 3);
+    lhs' = lhs.push(i mod 19 + 1);
+    rhs' = rhs.push(i * 3 mod 17 + 1);
+  };
+  folded = loop i {
+    initial .acc = 0;
+    while i < exprs;
+    op = st.ops[i] else #outOfBounds -> 0;
+    a = st.lhs[i] else #outOfBounds -> 0;
+    b = st.rhs[i] else #outOfBounds -> 0;
+    v = match op { 0 -> a + b, 1 -> a * b, _ -> a - b };
+    acc' = bitAnd(acc + v, 65535);
+  };
+  folded.acc
+} test { 1 -> 2, 4 -> 20 }
+
+/// Verifies cross-function `stream_fuse` pipeline exact checksum.
+test_stream_fuse_pipeline() -> bool = bench_zero_stream_fuse_pipeline(0) == 0
+  && bench_zero_stream_fuse_pipeline(1) == 40
+  && bench_zero_stream_fuse_pipeline(4) > bench_zero_stream_fuse_pipeline(1);
+
+/// Verifies Futamura S0 `compile(...)` specialization matches unspecialized `pe_poly_quad`.
+test_pe_mix_specialize_parity() -> bool {
+  spec_fn = compile(pe_poly_quad, 3, -2, 5);
+  spec_fn(7) == pe_poly_quad(3, -2, 5, 7) && spec_fn(7) == 138 && bench_pe_mix_specialize(1) == 404
+}
+
+/// Verifies `http_arena` request scanner counts CRLF, colon, and space tokens accurately.
+test_http_arena_scan() -> bool = bench_zero_http_arena_scan(0) == 0
+  && bench_zero_http_arena_scan(1) == 13
+  && bench_zero_http_arena_scan(4) == 52;
+
+/// Verifies mini selfhost compiler pipeline throughput checksum.
+test_selfhost_compiler_throughput() -> bool = bench_alloc_selfhost_compiler_throughput(1) == 2
+  && bench_alloc_selfhost_compiler_throughput(4) == 20;
+
+/// Returns the count of verified stream/PE/HTTP/compiler benchmark invariants (`4`).
+main() -> int {
+  c1 = if test_stream_fuse_pipeline() then 1 else 0;
+  c2 = if test_pe_mix_specialize_parity() then 1 else 0;
+  c3 = if test_http_arena_scan() then 1 else 0;
+  c4 = if test_selfhost_compiler_throughput() then 1 else 0;
+  c1 + c2 + c3 + c4
+}

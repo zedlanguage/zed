@@ -122,6 +122,9 @@ fn collect_eligible_leaves(zir: &ZirModule) -> FastHashMap<FuncId, usize> {
 }
 
 fn measure_leaf_body(zir: &ZirModule, root: RegionId) -> Option<usize> {
+    if zir.regions.get(root)?.params.len() >= 64 {
+        return None;
+    }
     let mut stack = vec![root];
     let (mut regions_seen, mut nodes_seen) = (0usize, 0usize);
     while let Some(rid) = stack.pop() {

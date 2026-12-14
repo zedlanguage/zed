@@ -131,7 +131,7 @@ The following settled corner cases are normative across all implementations:
 15. **Division, modulus, and NaN ordering:**
     - Integer `div` and `rat` `/` by zero yield `#divByZero` (static error if the divisor is proved zero).
     - Standard IEEE float division by `±0.0` yields signed infinity with `divByZero()`, and `0.0 / 0.0` yields canonical NaN with `nan()` (`@checked` float types turn these into loose `#divByZero`/`#NaN` atoms).
-    - `mod` requires a divisor statically proved in `int[1..]`, and `floatMod` requires a finite divisor statically proved `> 0.0` (so neither returns `#divByZero`).
+    - `mod` requires a strictly positive modulus (`m : int[1..]`, returning `#divByZero` if `m <= 0` is not statically ruled out), and `floatMod` requires a finite divisor statically proved `> 0.0`.
     - Floats whose domain may contain `NaN` or carry `inexact()` trigger a static warning as map keys and are rejected as IEEE `<` ranking comparators unless narrowed (`.where(x -> !x.isNaN)`). At runtime, float map keys use IEEE 754 `totalOrder` with canonical quiet `NaN` (`{NaN -> 1} == {NaN -> 1}` is `true`, `{-0.0 -> 1} == {0.0 -> 1}` is `false`).
 16. **Empty ranges:** `0..<0`, `a..=b` with `a > b`, and `a..<b` with `a >= b` are valid empty domains.
 17. **Shadowing vs. reassignment:** Rebinding a name in a nested scope shadows the outer binding; same-scope reassignment is forbidden (generations with `x'` are the sole indexed state-transition form).

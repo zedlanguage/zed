@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <vector>
 using I = long long;

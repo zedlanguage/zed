@@ -1,12 +1,7 @@
 //! Naive recursion -> bottom-up affine-wavefront DP lowering (`Wave O22A`) in pure `DotAssign` Zed.
 //!
-//! Mirrors: crates/zed-opt/src/rec_dp/mod.rs, crates/zed-opt/src/rec_dp/analyze.rs
-//!
-//! Mirrors: crates/zed-opt/src/rec_dp/analyze_domain.rs, crates/zed-opt/src/rec_dp/guard.rs
-//!
-//! Mirrors: crates/zed-opt/src/rec_dp/emit.rs, crates/zed-opt/src/rec_dp/lower_1d.rs
-//!
-//! Mirrors: crates/zed-opt/src/rec_dp/lower_matrix.rs, crates/zed-opt/src/rec_dp/lower_nd.rs
+//! Mirrors:
+//! crates/zed-opt/src/rec_dp/{mod,analyze,analyze_domain,guard,emit,lower_1d,lower_matrix,lower_nd}.rs
 
 import opt.rec_dp_affine.{AffineWavefrontShape, solve_affine_wavefront};
 
@@ -51,39 +46,24 @@ rec_dp_config_default() -> RecDpConfig = RecDpConfig(
 
 /// Counters returned by [rec_dp_module] (`zed_opt::RecDpStats`).
 struct RecDpStats {
-  funcs_considered: int,
-  funcs_lowered: int,
-  matrix_lowered: int,
-  rolling_lowered: int,
-  wavefront_lowered: int,
-  plans_attached: int,
-  fallback_guards: int,
-  rejected_special: int,
-  rejected_shape: int,
-  rejected_not_recursive: int,
-  rejected_params: int,
-  rejected_deps: int,
-  rejected_domain: int,
-  rejected_config: int,
+  funcs_considered: int = 0,
+  funcs_lowered: int = 0,
+  matrix_lowered: int = 0,
+  rolling_lowered: int = 0,
+  wavefront_lowered: int = 0,
+  plans_attached: int = 0,
+  fallback_guards: int = 0,
+  rejected_special: int = 0,
+  rejected_shape: int = 0,
+  rejected_not_recursive: int = 0,
+  rejected_params: int = 0,
+  rejected_deps: int = 0,
+  rejected_domain: int = 0,
+  rejected_config: int = 0,
 }
 
 /// Zero-initialized [RecDpStats].
-rec_dp_stats_default() -> RecDpStats = RecDpStats(
-  funcs_considered: 0,
-  funcs_lowered: 0,
-  matrix_lowered: 0,
-  rolling_lowered: 0,
-  wavefront_lowered: 0,
-  plans_attached: 0,
-  fallback_guards: 0,
-  rejected_special: 0,
-  rejected_shape: 0,
-  rejected_not_recursive: 0,
-  rejected_params: 0,
-  rejected_deps: 0,
-  rejected_domain: 0,
-  rejected_config: 0,
-);
+rec_dp_stats_default() -> RecDpStats = RecDpStats();
 
 /// Errors returned by [rec_dp_module] (`zed_opt::RecDpError`).
 type RecDpError = #invalidZir(ZirError) | #malformed;
@@ -201,12 +181,15 @@ is_special_rec_dp_func(m: ZirModule, fid: FuncId) -> bool = zir_is_cryptosafe_fu
       || match m.tier_variants[i] { #outOfBounds -> false, t -> t.base_func == fid || t.variant_func == fid };
   }.hit;
 
-/// Pure, effect-free primitives admitted in a lowered body (`prim_allowed`).
+/// Pure, effect-free primitives admitted in a lowered body (allowlist matching Rust `prim_allowed`).
 rec_dp_prim_allowed(op: PrimOp) -> bool = match op {
-  (#pow | #shl | #arrayPush | #arrayPop | #arraySet | #arrayConcat) -> false,
-  (#mapMake | #mapSet | #mapRemove | #setMake | #setInsert | #setRemove) -> false,
-  (#bytesMake | #bytesConcat | #rangeSlice | #boxAllocZeroed | #writeHoleSlot) -> false,
-  _ -> true,
+  (#add | #sub | #mul | #div | #mod | #neg | #abs | #eq | #ne | #lt | #le | #gt | #ge) -> true,
+  (#and | #or | #not | #xor | #bitAnd | #bitOr | #bitXor | #bitNot | #shr) -> true,
+  (#tupleMake | #tupleGet(_) | #arrayMake | #arrayGet | #arrayLen) -> true,
+  (#atomTag | #atomPayload | #atomIs(_) | #isAnyAtom | #recordMake | #recordGet(_)) -> true,
+  (#mapGet | #mapLen | #mapContains | #setContains | #setLen | #bytesLen | #bytesGet) -> true,
+  (#strCharAt | #strByteAt | #strLen | #strByteLen | #castToInt | #castToF64) -> true,
+  _ -> false,
 };
 
 /// Inspects a single node inside `scan_self_calls`, updating the region stack and call list.
@@ -387,22 +370,37 @@ local build_rec_dp_plan(fid: FuncId, body: RegionId, n_params: int, rows: [[int]
     match solve_affine_wavefront(rec_pos.len, deps) {
       #err(_) -> #err(#deps),
       #ok(shape) -> {
-        dims = loop ri {
+        dst = loop ri {
           initial .ds: [DimPlan] = [];
-          while ri < rec_pos.len;
-          lag = loop ci {
+          initial .ok = true;
+          while ri < rec_pos.len && ok;
+          ax = loop ci {
             initial .mx = 0;
+            initial .nn = true;
+            initial .np = true;
             while ci < deps.len;
             x = at_i(at_row(deps, ci), ri, 0);
             c = if x < 0 { -x } else { x };
             mx' = if c > mx { c } else { mx };
-          }.mx;
-          ds' = ds.push(
-            DimPlan(param: at_i(rec_pos, ri, 0), sigma: 1, has_anchor: true, anchor: 0, max_lag: lag),
-          );
-        }.ds;
-        mode: DpMode = if rec_pos.len == 1 { #rolling } else { #slab };
-        #ok(RecDpPlan(func: fid, body:, deps:, dims:, shape:, mode:))
+            nn' = nn && x >= 0;
+            np' = np && x <= 0;
+          };
+          if ax.nn && !ax.np {
+            ds' = ds.push(
+              DimPlan(param: at_i(rec_pos, ri, 0), sigma: 1, has_anchor: true, anchor: 0, max_lag: ax.mx),
+            );
+          } else if ax.np && !ax.nn {
+            ds' = ds.push(
+              DimPlan(param: at_i(rec_pos, ri, 0), sigma: -1, has_anchor: true, anchor: 0, max_lag: ax.mx),
+            );
+          } else {
+            ok' = false;
+          };
+        };
+        if !dst.ok { #err(#deps) } else {
+          mode: DpMode = if rec_pos.len == 1 { #rolling } else { #slab };
+          #ok(RecDpPlan(func: fid, body:, deps:, dims: dst.ds, shape:, mode:))
+        }
       },
     }
   }

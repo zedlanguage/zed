@@ -1,0 +1,96 @@
+//! Pre-retirement parity suite 14: dimensional unit algebra, affine offset units, `IntervalSet` Boolean
+//! algebra (`union`/`intersect`/`diff`/complement), range refinements, and congruence proofs.
+
+/// Absolute floating-point closeness helper.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Extensionally compares two `IntervalSet` values via symmetric difference emptiness.
+local iset_eq(a: IntervalSet, b: IntervalSet) -> bool = a.diff(b).is_empty && b.diff(a).is_empty;
+
+/// Refined positive multiple of 4 (`n > 0 && n mod 4 == 0`).
+type PosMul4 = (n: int where n > 0 && n mod 4 == 0);
+
+/// Refined byte range (`0..=255`).
+type ByteRange = int[0..=255];
+
+/// Computes kinetic energy `0.5 * m * v^2` preserving SI dimensional units (`kg * (m/s)^2 == J`).
+kinetic_energy(mass: f64 with units("kg"), vel: f64 with units("m s^-1")) -> f64 with units("J") {
+  0.5 * mass * vel * vel
+}
+
+/// Computes mechanical power `F * v` (`N * m/s == W`).
+mech_power(force: f64 with units("N"), vel: f64 with units("m s^-1")) -> f64 with units("W") {
+  force * vel
+}
+
+/// Converts an absolute Celsius reading to Kelvin (`K = degC + 273.15`).
+celsius_to_kelvin(tc: f64 with units("degC")) -> f64 with units("K") {
+  (tc without units("degC")) + 273.15 with units("K")
+}
+
+/// Computes temperature difference between two Celsius readings in Kelvin-equivalent delta.
+celsius_delta(t_hi: f64 with units("degC"), t_lo: f64 with units("degC")) -> f64 {
+  (t_hi without units("degC")) - (t_lo without units("degC"))
+}
+
+/// Preserves `mod 4 == 0` congruence across addition of two refined `PosMul4` values.
+add_mul4(a: PosMul4, b: PosMul4) -> PosMul4 = a + b;
+
+/// Computes `x mod 6` for a value congruent to `2 (mod 6)` and `3 (mod 6)` product (`6 mod 6 == 0`).
+congruence_product_mod6(k: int[0..=1000], m: int[0..=1000]) -> int[0..=5] {
+  a = 6 * k + 2;
+  b = 6 * m + 3;
+  a * b mod 6
+} test { (0, 0) -> 0, (7, 13) -> 0, (99, 42) -> 0 }
+
+/// Clamps an arbitrary integer into `ByteRange` (`0..=255`).
+clamp_byte(x: int) -> ByteRange {
+  y = if x < 0 then 0 else x;
+  if y > 255 then 255 else y
+} test { -50 -> 0, 0 -> 0, 128 -> 128, 255 -> 255, 999 -> 255 }
+
+/// Verifies SI dimensional unit algebra (`kg`, `m/s`, `N`, `J`, `W`).
+test_dimensional_unit_algebra() -> bool {
+  ke = kinetic_energy(2.0 with units("kg"), 3.0 with units("m s^-1"));
+  pw = mech_power(10.0 with units("N"), 4.5 with units("m s^-1"));
+  close(ke without units("J"), 9.0, 1.0e-12) && close(pw without units("W"), 45.0, 1.0e-12)
+}
+
+/// Verifies affine offset unit conversions (`degC <-> K`) and translation-invariant deltas.
+test_affine_offset_units() -> bool {
+  k0 = celsius_to_kelvin(0.0 with units("degC")) without units("K");
+  k100 = celsius_to_kelvin(100.0 with units("degC")) without units("K");
+  dt = celsius_delta(100.0 with units("degC"), 0.0 with units("degC"));
+  close(k0, 273.15, 1.0e-12) && close(k100, 373.15, 1.0e-12) && close(dt, k100 - k0, 1.0e-12)
+}
+
+/// Verifies `IntervalSet` Boolean algebra: union, intersect, diff, De Morgan's law, and boundaries.
+test_interval_set_boolean_algebra() -> bool {
+  u = IntervalSet([0..=100]);
+  a = IntervalSet([10..=30, 50..=70]);
+  b = IntervalSet([20..=60]);
+  au = a.union(b);
+  ai = a.intersect(b);
+  ad = a.diff(b);
+  // De Morgan within universe U: U \ (A U B) == (U \ A) ^ (U \ B)
+  lhs = u.diff(au);
+  rhs = u.diff(a).intersect(u.diff(b));
+  // Disjointness negative control
+  disj = IntervalSet([0..=5]).intersect(IntervalSet([6..=10]));
+  iset_eq(au, IntervalSet([10..=70]))
+    && iset_eq(ai, IntervalSet([20..=30, 50..=60]))
+    && iset_eq(ad, IntervalSet([10..=19, 61..=70]))
+    && iset_eq(lhs, rhs)
+    && disj.is_empty
+    && au.contains(10)
+    && au.contains(70)
+    && !au.contains(9)
+    && !au.contains(71)
+}
+
+/// Verifies `where` refinements and congruence preservation under `add_mul4`.
+test_refinements_and_congruence() -> bool {
+  s = add_mul4(8, 12);
+  s2 = add_mul4(s, 16);
+  s == 20 && s2 == 36 && s2 mod 4 == 0
+}

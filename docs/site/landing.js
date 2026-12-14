@@ -237,6 +237,7 @@ export function initLandingShowcase(getPlayground) {
         source: SHOWCASE_EXAMPLES[0].code,
         symbols: [],
         lines: [],
+        readOnly: true,
       })
     : null;
 

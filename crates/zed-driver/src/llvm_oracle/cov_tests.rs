@@ -320,3 +320,16 @@ fn llvm_oracle_surface_bundle_and_elf_hygiene_coverage() {
         let _ = std::fs::remove_file(&non_utf8_sh);
     }
 }
+
+#[test]
+fn parse_oracle_stdout_preserves_leading_and_trailing_spaces() {
+    assert_eq!(
+        super::strip_single_trailing_newline("  hello  \n"),
+        "  hello  "
+    );
+    assert_eq!(
+        super::strip_single_trailing_newline("  hello  \r\n"),
+        "  hello  "
+    );
+    assert_eq!(super::strip_single_trailing_newline("  "), "  ");
+}

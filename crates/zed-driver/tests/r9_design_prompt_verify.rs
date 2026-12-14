@@ -940,7 +940,7 @@ fn check_cited_repo_paths(root: &Path) -> TestRes {
 fn t05_design_spec_impl_facts_match_crates() -> TestRes {
     let root = repo_root()?;
     let rule_count = all_rules().len();
-    if rule_count != 386 || lookup_rule("E_TYPED_HOLE").is_none() {
+    if rule_count != 387 || lookup_rule("E_TYPED_HOLE").is_none() {
         return Err(format!(
             "diag catalog mismatch: count={rule_count}, E_TYPED_HOLE={}",
             lookup_rule("E_TYPED_HOLE").is_some()

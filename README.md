@@ -59,17 +59,6 @@ rate_or_code(divisors: [int], slot: int, stale: bool) -> int {
 // Zero-cost affine & SI physical units (`degC - degC -> K`, erased at S0 before codegen).
 temp_delta(t1: f64 with units("degC"), t0: f64 with units("degC")) -> f64 with units("K") = t1 - t0;
 
-// Built-in forward & reverse automatic differentiation (`grad`, `jvp`, `vjp`, `hvp`).
-cubic(x: f64) -> f64 = x * x * x - 3.0 * x;
-
-ad_totals(x: f64) -> f64 {
-  g = grad(cubic, x);
-  (_, dy_fwd) = jvp(cubic, x, 1.0);
-  (y_rev, pullback) = vjp(cubic, x);
-  h = hvp(cubic, x, 1.0);
-  g + dy_fwd + y_rev + pullback(1.0) + h
-}
-
 // End-to-end `@cryptosafe` constant-time secret byte equality (branchless + return wiping).
 @cryptosafe
 ct_eq_byte(x: int[0..=255] with taint(#secret), y: int[0..=255] with taint(#secret)) -> int {
@@ -99,9 +88,26 @@ main() -> int {
   dt = temp_delta(25.0 with units("degC"), 20.0 with units("degC")) without units("K");
   stats = summarize([1, 2, 3, 4]);
   _ = hex_digit(10);
-  _ = ad_totals(2.0) + dt;
+  _ = dt;
   stats.count + stats.sum + rate_or_code([6, 0], 0, false) + ct_eq_byte(42, 42)
 }
+```
+
+Built-in forward and reverse automatic differentiation (`grad`, `jvp`, `vjp`, `hvp`) differentiate Zed functions directly with functorial unit propagation:
+
+```zed
+// Built-in forward & reverse automatic differentiation (`grad`, `jvp`, `vjp`, `hvp`).
+cubic(x: f64) -> f64 = x * x * x - 3.0 * x;
+
+ad_totals(x: f64) -> f64 {
+  g = grad(cubic, x);
+  (_, dy_fwd) = jvp(cubic, x, 1.0);
+  (y_rev, pullback) = vjp(cubic, x);
+  h = hvp(cubic, x, 1.0);
+  g + dy_fwd + y_rev + pullback(1.0) + h
+}
+
+main() -> bool = ad_totals(2.0) == 41.0;
 ```
 
 ---
@@ -113,7 +119,7 @@ main() -> int {
 - **4-Way Differential Oracle & Lean 4 Soundness:** Across 22 modular Rust bootstrap crates in a strictly acyclic DAG (Layers 0–4 compiler/runtime + Layer 5 tooling; [`RUST_STANDARDS.md`](RUST_STANDARDS.md)), all 31/31 falsification corpus programs pass 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == standalone stripped AOT ELF < 1 MB`, `0` leaked compiler symbols, `0` host RPATHs, `live_objects() == 0`), `O(n log n)` hardware-PMU scaling (`zed-benchkit`), and **`374` Lean 4 (`--trust=0`) verified proof-kernel soundness theorems** (`186` `#print axioms` guards, `0` `sorry`/`admit`; [`verify/lean/ZedVerify.lean`](verify/lean/ZedVerify.lean)).
 - **Authoring Specification & Prompt:** The complete 7-part, 34-chapter language specification lives in [`design/README.md`](design/README.md), paired with the dense, copy-paste-ready authoring reference in **[`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md)** (also embedded verbatim in `zedc skill --full`).
 - **Active vs. Planned Targets:** Active (`release`) targets cover all **7 zero-external-SDK distribution targets** (`{linux, macos, windows} x {x86_64, aarch64}` + `wasm32-wasip1` / `wasm32-wasi` via built-in pure-Zed linkers in `zed/backend/link/`), **`cpu`** (`cranelift` + `pthreads` multicore work-stealing, `--backend pure-zed`, and $`\mathbf{S}_0`$ runtime pruning via `--single-core`, `--no-threads`, and `--freestanding`), **`wasm`** (`wami`, `--wasi` / `--standalone`), **`gpu`** (`mlir-llvm` with `--gpu-backend cuda|spirv` for CUDA PTX & Vulkan SPIR-V), **`c-library`** (`--c-library`), and **`--backend mlir-llvm`**. Targets **`mcu`**, **`hdl`**, and **`cluster`** remain planned (failing closed via `TargetBlocker`).
-- **`zedc` CLI Surface:** Supports `check`, `run` (including binary `readBytes`/`writeBytes`), `build`, `test` (`--no-cache`, `--distrust`, `--hostile`, `--fault-all`, `--mutate`, `--replay-only`, `--bench`), `bench` (`--require-pmu`), `fmt` (`110`-col `CanonFmt(DotAssign)`), `doc` (`--out`, `--test`, `--strict-links`), `explain --json` (`386`-code offline catalog), `skill --full`, `skills`, `spec --json`, `context --budget`, `check-exe`, `diff --json --dry-run` (`capability_escalation`), `query` (`--holes --json`, `--type`, `--refs`, `--calls`, `--by-hash`, `--duplicates`), `view`, `edit`, `dev`, `rewrite`, `targets`, `inspect`, `mem`, `size`, `cover`, `ports`, `proof`, `abi`, `lsp`, `mcp`, `repl` (lexically hardened `MultiLineBuffer`), `live-debug`, `merge-driver`, `replay`, `pin`, `kernel`, and `info`.
+- **`zedc` CLI Surface:** Supports `check`, `run` (including binary `readBytes`/`writeBytes`), `build`, `test` (`--no-cache`, `--distrust`, `--hostile`, `--fault-all`, `--mutate`, `--replay-only`, `--bench`), `bench` (`--require-pmu`), `fmt` (`110`-col `CanonFmt(DotAssign)`), `doc` (`--out`, `--test`, `--strict-links`), `explain --json` (`387`-code offline catalog), `skill --full`, `skills`, `spec --json`, `context --budget`, `check-exe`, `diff --json --dry-run` (`capability_escalation`), `query` (`--holes --json`, `--type`, `--refs`, `--calls`, `--by-hash`, `--duplicates`), `view`, `edit`, `dev`, `rewrite`, `targets`, `inspect`, `mem`, `size`, `cover`, `ports`, `proof`, `abi`, `lsp`, `mcp`, `repl` (lexically hardened `MultiLineBuffer`), `live-debug`, `merge-driver`, `replay`, `pin`, `kernel`, and `info`.
 
 ---
 

@@ -1,0 +1,121 @@
+//! Pure-Zed benchmark port: forward/reverse AD (`ad_vjp_jvp`), `ml_torch_autograd`, `ml_jax_vmap_scan`, and
+//! quantized `ml_llama_q4_gemv`.
+//!
+//! Uses pure-Zed zero-allocation dual-number JVP and reverse-mode adjoint VJP kernels so every benchmark
+//! executes across Cranelift, pure-Zed native, WASI, and hardware-PMU `zedc bench`.
+
+/// Smooth cubic kernel `f(x) = x^3 + 2x`; analytic derivative `f'(x) = 3x^2 + 2`.
+smooth_cubic(x: f64) -> f64 = x * x * x + 2.0 * x;
+
+/// Forward-mode JVP (dual-number propagation) for `smooth_cubic` with tangent [dx] (zero allocs).
+local jvp_smooth_cubic(x: f64, dx: f64) -> f64 {
+  x2 = x * x;
+  dx2 = 2.0 * x * dx;
+  dx3 = dx2 * x + x2 * dx;
+  dx3 + 2.0 * dx
+}
+
+/// Reverse-mode VJP (adjoint backprop) for `smooth_cubic` with cotangent [dy] (zero allocs).
+local vjp_smooth_cubic(x: f64, dy: f64) -> f64 {
+  x2 = x * x;
+  d_x2 = dy * x;
+  d_x_from_mul = dy * x2;
+  d_x_from_sq = 2.0 * x * d_x2;
+  d_x_from_sq + d_x_from_mul + 2.0 * dy
+}
+
+/// Tail-recursive zero-allocation `ad_vjp_jvp` forward + reverse parity sweep over `[i..<lim)`.
+local ad_vjp_jvp_rec(i: int, lim: int, acc: f64) -> f64 = if i >= lim { acc } else {
+  x = f64(i mod 16 + 1) * 0.125;
+  dj = jvp_smooth_cubic(x, 1.0);
+  dv = vjp_smooth_cubic(x, 1.0);
+  ad_vjp_jvp_rec(i + 1, lim, acc + (dj + dv) * 0.5)
+};
+
+/// O(n) zero-allocation `ad_vjp_jvp` benchmark combining forward-mode JVP and reverse-mode VJP.
+bench_zero_ad_vjp_jvp(n: int) -> int {
+  steps = if n < 0 then 0 else n * 8;
+  total = ad_vjp_jvp_rec(0, steps, 0.0);
+  int(total * 1000.0) else #notFinite -> -1
+} test { 0 -> 0, 1 -> 25562 }
+
+/// Reverse-mode VJP for 1D MSE loss `L(w) = (2w - 1)^2` (`dL/dw = 4(2w - 1)`).
+local vjp_mse_loss(w: f64) -> f64 {
+  err = 2.0 * w - 1.0;
+  d_err = 2.0 * err;
+  2.0 * d_err
+}
+
+/// Tail-recursive zero-allocation `ml_torch_autograd` reverse-mode SGD loop over `[i..<lim)`.
+local torch_sgd_rec(i: int, lim: int, w: f64, acc: f64) -> f64 = if i >= lim { acc } else {
+  g = vjp_mse_loss(w);
+  next_w = w - 0.05 * g;
+  torch_sgd_rec(i + 1, lim, next_w, acc + next_w)
+};
+
+/// O(n) zero-allocation `ml_torch_autograd` reverse-mode autograd SGD sweep over `n * 8` steps.
+bench_zero_ml_torch_autograd(n: int) -> int {
+  steps = if n < 0 then 0 else n * 8;
+  total = torch_sgd_rec(0, steps, 2.0, 0.0);
+  int(total * 1000.0) else #notFinite -> -1
+} test { 0 -> 0, 1 -> 6212 }
+
+/// Tail-recursive zero-allocation `ml_jax_vmap_scan` batched forward-mode JVP scan over `[i..<lim)`.
+local jax_vmap_scan_rec(i: int, lim: int, carry: f64) -> f64 = if i >= lim { carry } else {
+  x = f64(i mod 8 + 1) * 0.25;
+  y = smooth_cubic(x);
+  dy = jvp_smooth_cubic(x, 0.5);
+  jax_vmap_scan_rec(i + 1, lim, carry + y * 0.125 + dy * 0.25)
+};
+
+/// O(n) zero-allocation `ml_jax_vmap_scan` forward-mode JVP scan benchmark over `n * 8` steps.
+bench_zero_ml_jax_vmap_scan(n: int) -> int {
+  steps = if n < 0 then 0 else n * 8;
+  total = jax_vmap_scan_rec(0, steps, 0.0);
+  int(total * 1000.0) else #notFinite -> -1
+} test { 0 -> 0, 1 -> 11562 }
+
+/// Tail-recursive zero-allocation `ml_llama_q4_gemv` 4-bit quantized dot-product sweep.
+local q4_gemv_rec(i: int, lim: int, acc: f64) -> f64 = if i >= lim { acc } else {
+  q0 = f64((i * 5 + 3) mod 15 - 7);
+  q1 = f64((i * 7 + 1) mod 15 - 7);
+  q2 = f64((i * 11 + 5) mod 15 - 7);
+  q3 = f64((i * 13 + 2) mod 15 - 7);
+  scale = 0.0625;
+  x = f64(i mod 16 + 1) * 0.125;
+  dot = (q0 + q1 + q2 + q3) * scale * x;
+  q4_gemv_rec(i + 1, lim, acc + dot)
+};
+
+/// O(n) zero-allocation `ml_llama_q4_gemv` quantized matrix-vector sweep over `n * 8` groups.
+bench_zero_ml_llama_q4_gemv(n: int) -> int {
+  groups = if n < 0 then 0 else n * 8;
+  total = q4_gemv_rec(0, groups, 0.0);
+  int(total * 1000.0) else #notFinite -> -1
+} test { 0 -> 0, 1 -> 46 }
+
+/// Verifies JVP == VJP == analytic derivative `5.0` at `x = 1.0` and sweep checksum.
+test_ad_vjp_jvp_parity() -> bool {
+  dj = jvp_smooth_cubic(1.0, 1.0);
+  dv = vjp_smooth_cubic(1.0, 1.0);
+  fabs(dj - 5.0) <= 1.0e-12
+    && fabs(dv - 5.0) <= 1.0e-12
+    && fabs(dj - dv) <= 1.0e-12
+    && bench_zero_ad_vjp_jvp(1) == 25562
+}
+
+/// Verifies `ml_torch_autograd` SGD gradient (`12.0` at `w = 2.0`) and convergence checksum.
+test_ml_torch_autograd() -> bool = fabs(vjp_mse_loss(2.0) - 12.0) <= 1.0e-12
+  && bench_zero_ml_torch_autograd(1) == 6212;
+
+/// Verifies `ml_jax_vmap_scan` and `ml_llama_q4_gemv` deterministic checksums.
+test_ml_jax_and_q4_gemv() -> bool = bench_zero_ml_jax_vmap_scan(1) == 11562
+  && bench_zero_ml_llama_q4_gemv(1) == 46;
+
+/// Returns the count of verified AD/ML benchmark invariants (`3`).
+main() -> int {
+  c1 = if test_ad_vjp_jvp_parity() then 1 else 0;
+  c2 = if test_ml_torch_autograd() then 1 else 0;
+  c3 = if test_ml_jax_and_q4_gemv() then 1 else 0;
+  c1 + c2 + c3
+}
