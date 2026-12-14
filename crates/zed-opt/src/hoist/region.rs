@@ -36,12 +36,12 @@ pub(super) fn build_region_tree(module: &ZirModule) -> RegionTree {
     let mut in_crypto = vec![false; r_len];
     let mut preorder = Vec::with_capacity(r_len);
 
-    let crypto_par_forks: zed_hash::FastHashSet<NodeId> = module
-        .par_fork_plans
-        .iter()
-        .filter(|p| p.cryptosafe)
-        .map(|p| p.node)
-        .collect();
+    let mut crypto_par_forks = zed_hash::FastHashSet::default();
+    for plan in &module.par_fork_plans {
+        if plan.cryptosafe {
+            crypto_par_forks.insert(plan.node);
+        }
+    }
     let mut stack: Vec<WalkFrame> = Vec::new();
     for (fid, func) in module.funcs.iter_enumerated() {
         stack.push(WalkFrame {

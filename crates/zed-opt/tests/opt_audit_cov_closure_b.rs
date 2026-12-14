@@ -13,6 +13,7 @@ use zed_num::Int;
 use zed_opt::fold_plan::Determinism;
 use zed_opt::fold_plan_lower::apply_fold_plans;
 use zed_opt::rec_fuse::{RecFuseConfig, optimize_rec_fuse};
+use zed_opt::vmap_batch_lift::{BatchLiftConfig, LiftDecision, plan_batch_lifts};
 use zed_span::Span;
 use zed_zir::{
     ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, ParamSpec, PrimOp, RegionKind, ZirType,
@@ -136,4 +137,118 @@ fn fold_plan_lower_three_param_theta_and_rec_fuse_outer_nil_const() {
     let m2 = b2.finish();
     let r2 = optimize_rec_fuse(&m2, &intern, &RecFuseConfig::default()).expect("ok2");
     assert_eq!(r2.stats.steps_applied, 0);
+}
+
+fn build_vmap_nest(mode: u8) -> zed_zir::ZirModule {
+    let mut b = ModuleBuilder::new();
+    let mut intern = Interner::new();
+    let (_, fb, fp) = b
+        .begin_function(
+            intern.intern("vmap_cov"),
+            &[
+                ParamSpec::new(arr_i_f()),
+                ParamSpec::new(int_f()),
+                ParamSpec::new(int_f()),
+            ],
+            true,
+            sp(),
+        )
+        .expect("fn");
+    let (_, z0) = b
+        .emit_const(fb, ConstVal::Int(Int::from(0_i64)), int_f(), sp())
+        .expect("z0");
+    let (_, one) = b
+        .emit_const(fb, ConstVal::Int(Int::from(1_i64)), int_f(), sp())
+        .expect("one");
+    let (_, two) = b
+        .emit_const(fb, ConstVal::Int(Int::from(2_i64)), int_f(), sp())
+        .expect("two");
+    let (_, empty_arr) = b
+        .emit_prim(fb, PrimOp::ArrayMake, &[], arr_i_f(), sp())
+        .expect("ea");
+
+    let (ob, op) = b
+        .create_region(RegionKind::ThetaBody, &[int_f(), arr_i_f()])
+        .expect("ob");
+    let (ib, ip) = b
+        .create_region(RegionKind::ThetaBody, &[int_f(), int_f()])
+        .expect("ib");
+    let idx = match mode {
+        0 => {
+            let (_, sh) = b
+                .emit_prim(ib, PrimOp::Shl, &[op[0], two], int_f(), sp())
+                .expect("sh");
+            b.emit_prim(ib, PrimOp::Add, &[sh, ip[0]], int_f(), sp())
+                .expect("add")
+                .1
+        }
+        1 => {
+            let (_, mul) = b
+                .emit_prim(ib, PrimOp::Mul, &[fp[2], op[0]], int_f(), sp())
+                .expect("mul");
+            b.emit_prim(ib, PrimOp::Add, &[mul, ip[0]], int_f(), sp())
+                .expect("add")
+                .1
+        }
+        _ => {
+            let (_, mb) = b
+                .emit_prim(ib, PrimOp::Mul, &[two, op[0]], int_f(), sp())
+                .expect("mb");
+            let (_, mj) = b
+                .emit_prim(ib, PrimOp::Mul, &[ip[0], two], int_f(), sp())
+                .expect("mj");
+            b.emit_prim(ib, PrimOp::Add, &[mb, mj], int_f(), sp())
+                .expect("add")
+                .1
+        }
+    };
+    let (_, elem) = b
+        .emit_prim(ib, PrimOp::ArrayGet, &[fp[0], idx], int_f(), sp())
+        .expect("get");
+    let (_, nacc) = b
+        .emit_prim(ib, PrimOp::Add, &[ip[1], elem], int_f(), sp())
+        .expect("nacc");
+    let (_, nj) = b
+        .emit_prim(ib, PrimOp::Add, &[ip[0], one], int_f(), sp())
+        .expect("nj");
+    let (_, jcond) = b
+        .emit_prim(ib, PrimOp::Lt, &[nj, fp[1]], bool_f(), sp())
+        .expect("jc");
+    b.set_region_results(ib, &[jcond, nj, nacc]).expect("ir");
+    let (_, iout) = b
+        .emit_theta(ob, ib, &[z0, z0], &[int_f(), int_f()], sp())
+        .expect("it");
+    let (_, pushed) = b
+        .emit_prim(ob, PrimOp::ArrayPush, &[op[1], iout[1]], arr_i_f(), sp())
+        .expect("push");
+    let (_, nb) = b
+        .emit_prim(ob, PrimOp::Add, &[op[0], one], int_f(), sp())
+        .expect("nb");
+    let (_, bcond) = b
+        .emit_prim(ob, PrimOp::Lt, &[nb, fp[1]], bool_f(), sp())
+        .expect("bc");
+    b.set_region_results(ob, &[bcond, nb, pushed]).expect("or");
+    let (_, oout) = b
+        .emit_theta(fb, ob, &[z0, empty_arr], &[int_f(), arr_i_f()], sp())
+        .expect("ot");
+    b.set_region_results(fb, &[oout[1]]).expect("fr");
+    b.finish()
+}
+
+#[test]
+fn vmap_batch_lift_covers_shl_runtime_mul_and_non_unit_strides() {
+    let cfg = BatchLiftConfig::default();
+    let r_shl = plan_batch_lifts(&build_vmap_nest(0), &cfg).expect("shl");
+    assert_eq!(r_shl.plans.len(), 1);
+    assert_eq!(r_shl.plans[0].batch_stride, 4);
+    assert_eq!(r_shl.plans[0].inner_stride, 1);
+    assert_eq!(r_shl.plans[0].decision, LiftDecision::KeepContiguous);
+
+    let r_mul = plan_batch_lifts(&build_vmap_nest(1), &cfg).expect("mul");
+    assert_eq!(r_mul.plans.len(), 1);
+    assert_eq!(r_mul.plans[0].batch_stride, 0);
+    assert_eq!(r_mul.plans[0].inner_stride, 1);
+
+    let r_nonunit = plan_batch_lifts(&build_vmap_nest(2), &cfg).expect("nonunit");
+    assert!(r_nonunit.plans.is_empty());
 }
