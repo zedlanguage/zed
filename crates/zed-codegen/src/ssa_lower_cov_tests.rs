@@ -321,74 +321,92 @@ fn nest_select_br(
     Ok(r)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_nested_select_ops(
+    b: &mut ModuleBuilder,
+    r: RegionId,
+    sels: [ValueId; 2],
+    ops: [PrimOp; 3],
+    args: [ValueId; 2],
+    fact: &EdgeFact,
+    sp: Span,
+) -> Res<ValueId> {
+    let a0 = add_select_arm(b, ops[0], args[0], args[1], fact, sp)?;
+    let a1 = add_select_arm(b, ops[1], args[0], args[1], fact, sp)?;
+    let inner = nest_select_br(b, sels[1], a0, a1, fact, sp)?;
+    let a2 = add_select_arm(b, ops[2], args[0], args[1], fact, sp)?;
+    let (_, out) = b.emit_gamma(
+        r,
+        sels[0],
+        &[],
+        &[inner, a2],
+        std::slice::from_ref(fact),
+        sp,
+    )?;
+    Ok(out[0])
+}
+
 #[test]
 fn select_opt_covers_f64_f32_bool_atom_shr_shl_and_reject_guards() -> Res<()> {
     let (mut int, sp) = (Interner::new(), Span::synthetic());
     let (a_ok, a_no) = (int.intern("ok"), int.intern("no"));
     let atoms = AtomTable::from_interner(&mut int);
-    let bf = EdgeFact::typed(ZirType::Bool);
-    let f64_f = EdgeFact::typed(ZirType::F64);
-    let f32_f = EdgeFact::typed(ZirType::F32);
-    let atom_f = EdgeFact::typed(ZirType::Atom(None));
+    let (bf, f64_f, f32_f, atom_f) = (
+        EdgeFact::typed(ZirType::Bool),
+        EdgeFact::typed(ZirType::F64),
+        EdgeFact::typed(ZirType::F32),
+        EdgeFact::typed(ZirType::Atom(None)),
+    );
     let small_i = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
         IntInterval::closed(Int::from(0), Int::from(15)),
     ));
-    let p = ParamSpec::new;
     let mut b = ModuleBuilder::new();
     let p_s = [
-        p(bf.clone()),
-        p(f64_f.clone()),
-        p(f32_f.clone()),
-        p(small_i.clone()),
-        p(bf.clone()),
+        ParamSpec::new(bf.clone()),
+        ParamSpec::new(f64_f.clone()),
+        ParamSpec::new(f32_f.clone()),
+        ParamSpec::new(small_i.clone()),
+        ParamSpec::new(bf.clone()),
     ];
     let (fid, r, ps) = b.begin_function(int.intern("sel_edges"), &p_s, true, sp)?;
     b.set_entry(fid);
-    let c2 = c_int(&mut b, r, 2, sp)?;
-    let f64_in = nest_select_br(
+    let (c2, sels) = (c_int(&mut b, r, 2, sp)?, [ps[0], ps[4]]);
+    let g_f64 = emit_nested_select_ops(
         &mut b,
-        ps[4],
-        add_select_arm(&mut b, PrimOp::Add, ps[1], ps[1], &f64_f, sp)?,
-        add_select_arm(&mut b, PrimOp::Sub, ps[1], ps[1], &f64_f, sp)?,
+        r,
+        sels,
+        [PrimOp::Add, PrimOp::Sub, PrimOp::Mul],
+        [ps[1], ps[1]],
         &f64_f,
         sp,
     )?;
-    let f64_f1 = add_select_arm(&mut b, PrimOp::Mul, ps[1], ps[1], &f64_f, sp)?;
-    let (_, g_f64) = b.emit_gamma(
-        r,
-        ps[0],
-        &[],
-        &[f64_in, f64_f1],
-        std::slice::from_ref(&f64_f),
-        sp,
-    )?;
-    let f32_in = nest_select_br(
+    let g_f32 = emit_nested_select_ops(
         &mut b,
-        ps[4],
-        add_select_arm(&mut b, PrimOp::Add, ps[2], ps[2], &f32_f, sp)?,
-        add_select_arm(&mut b, PrimOp::Mul, ps[2], ps[2], &f32_f, sp)?,
+        r,
+        sels,
+        [PrimOp::Add, PrimOp::Mul, PrimOp::Sub],
+        [ps[2], ps[2]],
         &f32_f,
         sp,
     )?;
-    let f32_f1 = add_select_arm(&mut b, PrimOp::Sub, ps[2], ps[2], &f32_f, sp)?;
-    let (_, g_f32) = b.emit_gamma(
-        r,
-        ps[0],
-        &[],
-        &[f32_in, f32_f1],
-        std::slice::from_ref(&f32_f),
-        sp,
-    )?;
-    let b_in = nest_select_br(
+    let g_bool = emit_nested_select_ops(
         &mut b,
-        ps[4],
-        add_select_arm(&mut b, PrimOp::And, ps[0], ps[4], &bf, sp)?,
-        add_select_arm(&mut b, PrimOp::Or, ps[0], ps[4], &bf, sp)?,
+        r,
+        sels,
+        [PrimOp::And, PrimOp::Or, PrimOp::Xor],
+        [ps[0], ps[4]],
         &bf,
         sp,
     )?;
-    let b1 = add_select_arm(&mut b, PrimOp::Xor, ps[0], ps[4], &bf, sp)?;
-    let (_, g_bool) = b.emit_gamma(r, ps[0], &[], &[b_in, b1], std::slice::from_ref(&bf), sp)?;
+    let n_out = emit_nested_select_ops(
+        &mut b,
+        r,
+        sels,
+        [PrimOp::BitAnd, PrimOp::BitOr, PrimOp::BitXor],
+        [ps[3], c2],
+        &small_i,
+        sp,
+    )?;
     let (at0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
     let (_, av0) = b.emit_const(at0, ConstVal::Atom(a_ok), atom_f.clone(), sp)?;
     b.set_region_results(at0, &[av0])?;
@@ -407,26 +425,13 @@ fn select_opt_covers_f64_f32_bool_atom_shr_shl_and_reject_guards() -> Res<()> {
         std::slice::from_ref(&atom_f),
         sp,
     )?;
-    let (sh0, sh1) = (
-        add_select_arm(&mut b, PrimOp::Shr, ps[3], c2, &small_i, sp)?,
-        add_select_arm(&mut b, PrimOp::Shl, ps[3], c2, &i64_f(), sp)?,
-    );
+    let sh0 = add_select_arm(&mut b, PrimOp::Shr, ps[3], c2, &small_i, sp)?;
+    let sh1 = add_select_arm(&mut b, PrimOp::Shl, ps[3], c2, &i64_f(), sp)?;
     let (_, sh_out) = b.emit_gamma(r, ps[0], &[], &[sh0, sh1], &[i64_f()], sp)?;
-    let (in0, in1) = (
-        add_select_arm(&mut b, PrimOp::BitAnd, ps[3], c2, &small_i, sp)?,
-        add_select_arm(&mut b, PrimOp::BitOr, ps[3], c2, &small_i, sp)?,
-    );
-    let (nf0, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-    let (_, n_in) = b.emit_gamma(nf0, ps[4], &[], &[in0, in1], &[small_i.clone()], sp)?;
-    b.set_region_results(nf0, &[n_in[0]])?;
-    let nf1 = add_select_arm(&mut b, PrimOp::BitXor, ps[3], c2, &small_i, sp)?;
-    let (_, n_out) = b.emit_gamma(r, ps[0], &[], &[nf0, nf1], &[small_i.clone()], sp)?;
-    let (dv0, dv1) = (
-        add_select_arm(&mut b, PrimOp::Div, ps[3], c2, &i64_f(), sp)?,
-        add_select_arm(&mut b, PrimOp::BitXor, ps[3], c2, &i64_f(), sp)?,
-    );
+    let dv0 = add_select_arm(&mut b, PrimOp::Div, ps[3], c2, &i64_f(), sp)?;
+    let dv1 = add_select_arm(&mut b, PrimOp::BitXor, ps[3], c2, &i64_f(), sp)?;
     let (_, dv_out) = b.emit_gamma(r, ps[0], &[], &[dv0, dv1], &[i64_f()], sp)?;
-    let (_, s0) = b.emit_prim(r, PrimOp::Add, &[sh_out[0], n_out[0]], i64_f(), sp)?;
+    let (_, s0) = b.emit_prim(r, PrimOp::Add, &[sh_out[0], n_out], i64_f(), sp)?;
     let (_, sum) = b.emit_prim(r, PrimOp::Add, &[s0, dv_out[0]], i64_f(), sp)?;
     let tup_f = EdgeFact::typed(ZirType::Tuple(vec![
         ZirType::Int,
@@ -438,7 +443,7 @@ fn select_opt_covers_f64_f32_bool_atom_shr_shl_and_reject_guards() -> Res<()> {
     let (_, packed) = b.emit_prim(
         r,
         PrimOp::TupleMake,
-        &[sum, g_f64[0], g_f32[0], g_bool[0], g_atom[0]],
+        &[sum, g_f64, g_f32, g_bool, g_atom[0]],
         tup_f,
         sp,
     )?;
