@@ -57,6 +57,31 @@ fn classify_cg_node(zir: &ZirModule, nid: NodeId, repr: ValRepr) -> Option<(SlpC
     Some((op, carrier))
 }
 
+fn visit_node_uses(zir: &ZirModule, nid: NodeId, mut f: impl FnMut(ValueId)) {
+    for &iv in zir.node_inputs(nid).unwrap_or(&[]) {
+        f(iv);
+    }
+    let mut stack = Vec::new();
+    if let Some(node) = zir.nodes.get(nid) {
+        crate::ssa_lower_frame::push_child_regions(zir, node.kind, &mut stack);
+    }
+    while let Some(child_rid) = stack.pop() {
+        if let Some(reg) = zir.regions.get(child_rid) {
+            for &rv in &reg.results {
+                f(rv);
+            }
+            for &cnid in &reg.nodes {
+                for &iv in zir.node_inputs(cnid).unwrap_or(&[]) {
+                    f(iv);
+                }
+                if let Some(cnode) = zir.nodes.get(cnid) {
+                    crate::ssa_lower_frame::push_child_regions(zir, cnode.kind, &mut stack);
+                }
+            }
+        }
+    }
+}
+
 fn compute_depths_and_pos(
     zir: &ZirModule,
     rid: RegionId,
@@ -71,7 +96,7 @@ fn compute_depths_and_pos(
     let mut depths = vec![0u32; k];
     for (dst, &nid) in node_order.iter().enumerate() {
         let mut d = 0u32;
-        for &iv in zir.node_inputs(nid).unwrap_or(&[]) {
+        visit_node_uses(zir, nid, |iv| {
             if let Some(vd) = zir.values.get(iv)
                 && vd.region == rid
                 && let ValueOrigin::NodeOutput { node: src_n, .. } = vd.origin
@@ -80,7 +105,7 @@ fn compute_depths_and_pos(
             {
                 d = d.max(depths[src].saturating_add(1));
             }
-        }
+        });
         depths[dst] = d;
     }
     (pos_map, depths)
@@ -252,7 +277,7 @@ fn schedule_profitable_cands(
     }
     for (pos, &nid) in node_order.iter().enumerate() {
         let is_packed = cand_nodes.contains(&nid);
-        for &iv in zir.node_inputs(nid).unwrap_or(&[]) {
+        visit_node_uses(zir, nid, |iv| {
             if !is_packed {
                 scalar_uses.insert(iv);
             }
@@ -260,7 +285,7 @@ fn schedule_profitable_cands(
                 .entry(iv)
                 .and_modify(|p| *p = (*p).min(pos))
                 .or_insert(pos);
-        }
+        });
     }
     let mut parent: Vec<usize> = (0..cands.len()).collect();
     let mut sums: FastHashMap<usize, (u32, u32)> = FastHashMap::default();

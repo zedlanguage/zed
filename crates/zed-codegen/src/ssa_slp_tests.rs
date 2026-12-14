@@ -129,3 +129,65 @@ fn ssa_slp_enums_helpers_and_disabled_states_cover_all_branches() {
     assert!(st_on.enabled && st_on.crypto_regions.contains(&rid));
     assert!(!RegionSlpPlan::default().is_packed_node(zed_zir::NodeId(0)));
 }
+
+#[test]
+fn ssa_slp_does_not_sink_div_past_gamma_capturing_it() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::{AtomTable, EmitKind, InspectConfig, OptLevel, inspect_module_codegen};
+    use zed_zir::{PrimOp, plan_module_rc};
+
+    let mut interner = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let sp = Span::synthetic();
+    let f_f64 = EdgeFact::typed(ZirType::F64);
+    let f_bool = EdgeFact::typed(ZirType::Bool);
+    let (_fid, rid, params) = b.begin_function(
+        interner.intern("div_across_gamma"),
+        &[
+            ParamSpec::new(f_f64.clone()),
+            ParamSpec::new(f_f64.clone()),
+            ParamSpec::new(f_bool.clone()),
+        ],
+        true,
+        sp,
+    )?;
+    // mean = p0 / p1
+    let (_, mean) = b.emit_prim(rid, PrimOp::Div, &[params[0], params[1]], f_f64.clone(), sp)?;
+    // Gamma branch captures `mean` directly from outer region (not a direct node input of Gamma).
+    let (b_t, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, diff_t) = b.emit_prim(b_t, PrimOp::Sub, &[params[0], mean], f_f64.clone(), sp)?;
+    b.set_region_results(b_t, &[diff_t])?;
+    let (b_f, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(b_f, &[mean])?;
+    let (_, g_out) = b.emit_gamma(
+        rid,
+        params[2],
+        &[],
+        &[b_t, b_f],
+        std::slice::from_ref(&f_f64),
+        sp,
+    )?;
+    // Second div: g_out / p1
+    let (_, final_div) = b.emit_prim(rid, PrimOp::Div, &[g_out[0], params[1]], f_f64, sp)?;
+    b.set_region_results(rid, &[final_div])?;
+    let zir = b.finish();
+    let rc = plan_module_rc(&zir)?;
+    let clifs = inspect_module_codegen(
+        &zir,
+        &rc,
+        AtomTable::default(),
+        None,
+        InspectConfig {
+            opt_level: OptLevel::Speed,
+            emit: EmitKind::Clif,
+            enable_proof_opts: true,
+        },
+    )?;
+    assert!(!clifs.is_empty());
+    // Must NOT emit splat.f64x2 pairing `mean` with `final_div` across the Gamma that captures `mean`.
+    assert!(
+        !clifs[0].clif.contains("splat.f64x2"),
+        "SLP illegally paired divisions across capturing Gamma:\n{}",
+        clifs[0].clif
+    );
+    Ok(())
+}

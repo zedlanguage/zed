@@ -11,8 +11,7 @@ use cranelift_jit::JITBuilder;
 use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
 use zed_rt::{abi, tag};
 use zed_zir::{
-    ApplyTarget, ConstVal, FuncId, IntrinsicId, NodeId, NodeKind, RegionId, ValueId, ZirModule,
-    ZirType,
+    ApplyTarget, ConstVal, FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule, ZirType,
 };
 
 use crate::CodegenError;
@@ -171,27 +170,28 @@ pub(crate) fn classify_prelude_math_func(zir: &ZirModule, fid: FuncId) -> Option
         && scan.callees.contains(&fid)
         && any_callee_has_all(zir, &scan.callees, fid, &[core::f64::consts::TAU]);
     if is_trig {
-        let calls_fabs = scan
-            .callees
-            .iter()
-            .any(|&c| zir.intrinsic_of(c) == Some(IntrinsicId::MathAbs));
-        return Some(if calls_fabs {
-            FastMathOp::Cos
-        } else {
-            FastMathOp::Sin
-        });
+        return match scan.callees.iter().filter(|&&c| c == fid).count() {
+            1 => Some(FastMathOp::Cos),
+            2 => Some(FastMathOp::Sin),
+            _ => None,
+        };
     }
-    if any_callee_has_all(
-        zir,
-        &scan.callees,
-        fid,
-        &[
-            16_777_216.0,
-            core::f64::consts::SQRT_2,
-            core::f64::consts::FRAC_1_SQRT_2,
-            core::f64::consts::LN_2,
-        ],
-    ) {
+    if scan.callees.len() == 1
+        && !scan.callees.contains(&fid)
+        && has_f64(&scan, 0.0)
+        && !has_f64(&scan, core::f64::consts::LN_2)
+        && any_callee_has_all(
+            zir,
+            &scan.callees,
+            fid,
+            &[
+                16_777_216.0,
+                core::f64::consts::SQRT_2,
+                core::f64::consts::FRAC_1_SQRT_2,
+                core::f64::consts::LN_2,
+            ],
+        )
+    {
         return Some(FastMathOp::Ln);
     }
     None

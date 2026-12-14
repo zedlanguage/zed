@@ -232,6 +232,9 @@ jobs:
             bench_matched=$((bench_matched + 1))
           done
           test "$bench_matched" -eq 8 || { echo "expected 8 pure-Zed bench modules, ran $bench_matched"; exit 1; }
+          "$BIN" check --deny-warnings --dot-assign zed/tests/part16_waves_o8_o17_audit_test.zed
+          "$BIN" test --no-cache --dot-assign zed/tests/part16_waves_o8_o17_audit_test.zed
+          ran_suites=$((ran_suites + 1))
           test "$ran_suites" -gt 0 || { echo "no pure-Zed test suites ran under zed/tests/"; exit 1; }
           rm -f "$SELF_TEST"
 
@@ -299,6 +302,9 @@ jobs:
             done
             test "$dir_matched" -gt 0 || { echo "no pure-Zed test files ran in $selfhost_dir"; exit 1; }
           done
+          "$HOST_ZEDC" check --deny-warnings --dot-assign zed/tests/part16_waves_o8_o17_audit_test.zed
+          "$HOST_ZEDC" test --no-cache --dot-assign zed/tests/part16_waves_o8_o17_audit_test.zed
+          wasi_suites=$((wasi_suites + 1))
           wasi_bench_matched=0
           for suite in zed/tests/selfhost_bench_suite/b0[1-8]_*.zed; do
             [ -f "$suite" ] || continue

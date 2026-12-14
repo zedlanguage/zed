@@ -214,3 +214,141 @@ fn math_fast_covers_f32_promote_nonfloat_fallback_and_malformed_ir()
     assert_eq!(classify_prelude_math_func(zir, h_fid), None);
     Ok(())
 }
+
+#[test]
+fn math_fast_classifies_trig_by_self_call_count_and_rejects_pe_ln_spec()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut intern = Interner::new();
+    let sp = Span::synthetic();
+    let f64_f = EdgeFact::typed(ZirType::F64);
+    let mut b = ModuleBuilder::new();
+
+    // Helper with TAU for trig recognition.
+    let (tau_fid, tau_reg, tau_p) = b.begin_function(
+        intern.intern("wrap_tau"),
+        &[ParamSpec::new(f64_f.clone())],
+        true,
+        sp,
+    )?;
+    let _ = b.emit_const(
+        tau_reg,
+        ConstVal::F64(CanonF64::new(core::f64::consts::TAU)),
+        f64_f.clone(),
+        sp,
+    )?;
+    b.set_region_results(tau_reg, &[tau_p[0]])?;
+
+    let mut make_trig =
+        |name: &str, self_calls: usize| -> Result<FuncId, Box<dyn std::error::Error>> {
+            let (fid, reg, p) = b.begin_function(
+                intern.intern(name),
+                &[ParamSpec::new(f64_f.clone())],
+                true,
+                sp,
+            )?;
+            for c in [
+                core::f64::consts::FRAC_PI_2,
+                core::f64::consts::PI,
+                core::f64::consts::FRAC_PI_4,
+            ] {
+                let _ = b.emit_const(reg, ConstVal::F64(CanonF64::new(c)), f64_f.clone(), sp)?;
+            }
+            let (_, w) = b.emit_apply(
+                reg,
+                ApplyTarget::Direct(tau_fid),
+                &[p[0]],
+                std::slice::from_ref(&f64_f),
+                sp,
+            )?;
+            let mut last = w[0];
+            for _ in 0..self_calls {
+                let (_, r) = b.emit_apply(
+                    reg,
+                    ApplyTarget::Direct(fid),
+                    &[last],
+                    std::slice::from_ref(&f64_f),
+                    sp,
+                )?;
+                last = r[0];
+            }
+            b.set_region_results(reg, &[last])?;
+            Ok(fid)
+        };
+    let cos_fid = make_trig("syn_cos_no_fabs_intr", 1)?;
+    let sin_fid = make_trig("syn_sin", 2)?;
+    let bad_trig_fid = make_trig("syn_trig_3", 3)?;
+
+    // Helper with alg_ln_r constants.
+    let (ln_h, ln_h_reg, ln_h_p) = b.begin_function(
+        intern.intern("alg_ln_r"),
+        &[ParamSpec::new(f64_f.clone())],
+        true,
+        sp,
+    )?;
+    for c in [
+        16_777_216.0,
+        core::f64::consts::SQRT_2,
+        core::f64::consts::FRAC_1_SQRT_2,
+        core::f64::consts::LN_2,
+    ] {
+        let _ = b.emit_const(ln_h_reg, ConstVal::F64(CanonF64::new(c)), f64_f.clone(), sp)?;
+    }
+    b.set_region_results(ln_h_reg, &[ln_h_p[0]])?;
+
+    // True prelude `log(x)`: has 0.0, no LN_2, single callee `alg_ln_r`.
+    let (ln_fid, ln_reg, ln_p) = b.begin_function(
+        intern.intern("syn_log"),
+        &[ParamSpec::new(f64_f.clone())],
+        true,
+        sp,
+    )?;
+    let _ = b.emit_const(ln_reg, ConstVal::F64(CanonF64::new(0.0)), f64_f.clone(), sp)?;
+    let (_, lr) = b.emit_apply(
+        ln_reg,
+        ApplyTarget::Direct(ln_h),
+        &[ln_p[0]],
+        std::slice::from_ref(&f64_f),
+        sp,
+    )?;
+    b.set_region_results(ln_reg, &[lr[0]])?;
+
+    // PE-specialized `alg_ln_r(2.0, acc)`: contains LN_2, must NOT be hijacked as FastMathOp::Ln.
+    let (pe_fid, pe_reg, pe_p) = b.begin_function(
+        intern.intern("alg_ln_r_spec"),
+        &[ParamSpec::new(f64_f.clone())],
+        true,
+        sp,
+    )?;
+    let _ = b.emit_const(pe_reg, ConstVal::F64(CanonF64::new(0.0)), f64_f.clone(), sp)?;
+    let _ = b.emit_const(
+        pe_reg,
+        ConstVal::F64(CanonF64::new(core::f64::consts::LN_2)),
+        f64_f.clone(),
+        sp,
+    )?;
+    let (_, pr) = b.emit_apply(
+        pe_reg,
+        ApplyTarget::Direct(ln_h),
+        &[pe_p[0]],
+        std::slice::from_ref(&f64_f),
+        sp,
+    )?;
+    b.set_region_results(pe_reg, &[pr[0]])?;
+
+    let zir = b.finish();
+    assert_eq!(
+        classify_prelude_math_func(&zir, cos_fid),
+        Some(FastMathOp::Cos)
+    );
+    assert_eq!(
+        classify_prelude_math_func(&zir, sin_fid),
+        Some(FastMathOp::Sin)
+    );
+    assert_eq!(classify_prelude_math_func(&zir, bad_trig_fid), None);
+    assert_eq!(
+        classify_prelude_math_func(&zir, ln_fid),
+        Some(FastMathOp::Ln)
+    );
+    assert_eq!(classify_prelude_math_func(&zir, pe_fid), None);
+    Ok(())
+}

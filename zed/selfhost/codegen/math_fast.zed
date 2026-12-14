@@ -11,8 +11,6 @@ import zir.ir_ids.{FuncId, RegionId};
 
 import zir.ir_ops.{NodeKind};
 
-import codegen.intrinsics_emit.{zir_intrinsic_of};
-
 /// Scalar `f64 -> f64` transcendental fast-call kind mirroring `math_fast::FastMathOp`.
 type FastMathOp = #fastExp | #fastSin | #fastCos | #fastLn;
 
@@ -157,19 +155,23 @@ classify_prelude_math_func(zir: ZirModule, fid: FuncId) -> FastMathOp | #none = 
               && has_int(scan.consts, b(0.7853981633974483))
               && has_int(scan.callees, fid)
               && any_callee_has_all(zir, scan.callees, fid, [b(6.283185307179586)]) {
-              calls_fabs = loop k {
-                initial .hit = false;
-                while !hit && k < scan.callees.len;
+              self_calls = loop k {
+                initial .cnt = 0;
+                while k < scan.callees.len;
                 c = scan.callees[k] else #outOfBounds -> -1;
-                hit' = match zir_intrinsic_of(zir, c) { #mathAbs -> true, _ -> false };
-              }.hit;
-              if calls_fabs then #fastCos else #fastSin
-            } else if any_callee_has_all(
-              zir,
-              scan.callees,
-              fid,
-              [b(16777216.0), b(1.4142135623730951), b(0.7071067811865476), b(0.6931471805599453)],
-            ) { #fastLn } else { #none }
+                cnt' = if c == fid then cnt + 1 else cnt;
+              }.cnt;
+              match self_calls { 1 -> #fastCos, 2 -> #fastSin, _ -> #none }
+            } else if scan.callees.len == 1
+              && !has_int(scan.callees, fid)
+              && has_int(scan.consts, b(0.0))
+              && !has_int(scan.consts, b(0.6931471805599453))
+              && any_callee_has_all(
+                zir,
+                scan.callees,
+                fid,
+                [b(16777216.0), b(1.4142135623730951), b(0.7071067811865476), b(0.6931471805599453)],
+              ) { #fastLn } else { #none }
           },
         }
       }
