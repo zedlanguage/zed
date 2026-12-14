@@ -331,16 +331,17 @@ fn handle_inlay_hints(
         Err(resp) => return resp,
     };
     let hints = session.inlay_facts(&uri);
+    let lines: Vec<&str> = src.lines().collect();
     let mut w = begin_rpc_response(128 + hints.len() * 96, id);
     w.begin_field_arr("result");
     for h in &hints {
         w.begin_obj();
         w.begin_field_obj("position");
         w.field_usize("line", h.line);
-        w.field_usize(
-            "character",
-            scalar_col_on_line_to_utf16(&src, h.line, h.col),
-        );
+        let utf16_col = lines
+            .get(h.line)
+            .map_or(h.col, |line| scalar_col_to_utf16_col(line, h.col));
+        w.field_usize("character", utf16_col);
         w.end_obj();
         w.field_str("label", &h.label);
         w.field_str("kind", h.kind.as_str());

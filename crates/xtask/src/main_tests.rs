@@ -902,3 +902,43 @@ fn check_interior_mutability_unicode_xid_continue_and_pattern_whitespace() {
         None
     );
 }
+
+#[test]
+fn run_cli_dispatches_lean_baseline_check_and_update() {
+    let tmp = std::env::temp_dir().join("zed_xtask_cli_lean_baseline_cov");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("verify/lean")).unwrap();
+    std::fs::write(
+        tmp.join("verify/lean/ZedVerify.lean"),
+        "def inc (n : Nat) : Nat := n + 1\ntheorem inc_eq (n : Nat) : inc n = n + 1 := rfl\n#print axioms inc_eq\n",
+    )
+    .unwrap();
+    let upd = Cli::try_parse_from(["xtask", "update-lean-baseline"]).unwrap();
+    assert!(crate::run_cli(&tmp, upd).is_ok());
+    let chk = Cli::try_parse_from(["xtask", "check-lean-gate"]).unwrap();
+    assert!(crate::run_cli(&tmp, chk).is_ok());
+    let _ = std::fs::remove_dir_all(&tmp);
+    // Error paths for check-lean-gate, update-lean-baseline, and check-mathjax.
+    let missing = tmp.join("does_not_exist");
+    assert!(
+        crate::run_cli(
+            &missing,
+            Cli::try_parse_from(["xtask", "check-lean-gate"]).unwrap()
+        )
+        .is_err()
+    );
+    assert!(
+        crate::run_cli(
+            &missing,
+            Cli::try_parse_from(["xtask", "update-lean-baseline"]).unwrap()
+        )
+        .is_err()
+    );
+    assert!(
+        crate::run_cli(
+            &missing,
+            Cli::try_parse_from(["xtask", "check-mathjax"]).unwrap()
+        )
+        .is_err()
+    );
+}

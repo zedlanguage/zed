@@ -754,3 +754,46 @@ fn optimization_barriers_and_throughput_report_unit_coverage() {
         None
     );
 }
+
+#[test]
+fn non_finite_tolerance_and_zero_large_work_fail_closed() {
+    // Non-finite tolerance (`INFINITY`, `NAN`) fails closed to `0.0` (never disables check).
+    assert_eq!(
+        nlogn_ratio_limit(64, f64::INFINITY),
+        nlogn_ratio_limit(64, 0.0)
+    );
+    assert_eq!(nlogn_ratio_limit(64, f64::NAN), nlogn_ratio_limit(64, 0.0));
+    let inf_err = evaluate_three_point(
+        "inf_tol",
+        100,
+        WorkMetric::RetiredInstructions,
+        (1_000, 0),
+        (8_000, 0),
+        (80_000, 0),
+        f64::INFINITY,
+    );
+    assert!(matches!(
+        inf_err,
+        Err(BenchError::SuperlinearAcceleration { .. })
+    ));
+
+    // Fabricated zero `work_large` in `ThroughputReport::from_scaling` returns `ZeroMeasurement`.
+    let mut rep = evaluate_measurements(
+        "zero_large_tp",
+        100,
+        800,
+        WorkMetric::RetiredInstructions,
+        (1_000, 0),
+        (8_000, 0),
+    )
+    .unwrap();
+    rep.work_large = 0;
+    assert_eq!(
+        ThroughputReport::from_scaling(&rep, ThroughputUnit::Elements, 100, 800),
+        Err(BenchError::ZeroMeasurement {
+            name: "zero_large_tp".to_owned(),
+            work_small: 1_000,
+            work_large: 0,
+        })
+    );
+}

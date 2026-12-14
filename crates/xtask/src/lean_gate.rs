@@ -143,21 +143,7 @@ pub(crate) fn scan_forbidden_constructs(stripped: &str) -> Vec<ForbiddenHit> {
             continue;
         }
         if bytes.get(i..i + 2) == Some(b"@[") {
-            let mut j = i + 2;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if starts_ident_at(bytes, j, b"implemented_by") {
-                hits.push(ForbiddenHit {
-                    line,
-                    construct: "@[implemented_by",
-                });
-            } else if starts_ident_at(bytes, j, b"extern") {
-                hits.push(ForbiddenHit {
-                    line,
-                    construct: "@[extern",
-                });
-            }
+            scan_attr_bracket_block(bytes, i + 2, line, &mut hits);
             i += 2;
             continue;
         }
@@ -172,17 +158,16 @@ pub(crate) fn scan_forbidden_constructs(stripped: &str) -> Vec<ForbiddenHit> {
                     line,
                     construct: label,
                 });
-            } else if tok == "partial" {
-                let mut j = i;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
+            } else if tok == "attribute" {
+                let j = skip_ascii_ws(bytes, i);
+                if bytes.get(j) == Some(&b'[') {
+                    scan_attr_bracket_block(bytes, j + 1, line, &mut hits);
                 }
-                if starts_ident_at(bytes, j, b"def") {
-                    hits.push(ForbiddenHit {
-                        line,
-                        construct: "partial def",
-                    });
-                }
+            } else if tok == "partial" && follows_partial_def(stripped, bytes, i) {
+                hits.push(ForbiddenHit {
+                    line,
+                    construct: "partial def",
+                });
             }
             continue;
         }
@@ -191,9 +176,69 @@ pub(crate) fn scan_forbidden_constructs(stripped: &str) -> Vec<ForbiddenHit> {
     hits
 }
 
-fn starts_ident_at(bytes: &[u8], pos: usize, kw: &[u8]) -> bool {
-    bytes.get(pos..pos + kw.len()) == Some(kw)
-        && bytes.get(pos + kw.len()).is_none_or(|&n| !is_ident_byte(n))
+fn skip_ascii_ws(bytes: &[u8], mut j: usize) -> usize {
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    j
+}
+
+fn scan_attr_bracket_block(
+    bytes: &[u8],
+    mut j: usize,
+    mut line: usize,
+    hits: &mut Vec<ForbiddenHit>,
+) {
+    let mut depth = 1usize;
+    while j < bytes.len() && depth > 0 {
+        match bytes[j] {
+            b'\n' => {
+                line += 1;
+                j += 1;
+            }
+            b'[' => {
+                depth += 1;
+                j += 1;
+            }
+            b']' => {
+                depth -= 1;
+                j += 1;
+            }
+            b if is_ident_byte(b) => {
+                let start = j;
+                while j < bytes.len() && is_ident_byte(bytes[j]) {
+                    j += 1;
+                }
+                match &bytes[start..j] {
+                    b"implemented_by" => hits.push(ForbiddenHit {
+                        line,
+                        construct: "@[implemented_by",
+                    }),
+                    b"extern" => hits.push(ForbiddenHit {
+                        line,
+                        construct: "@[extern",
+                    }),
+                    _ => {}
+                }
+            }
+            _ => j += 1,
+        }
+    }
+}
+
+fn follows_partial_def(stripped: &str, bytes: &[u8], mut j: usize) -> bool {
+    loop {
+        j = skip_ascii_ws(bytes, j);
+        let start = j;
+        while j < bytes.len() && is_ident_byte(bytes[j]) {
+            j += 1;
+        }
+        match &stripped[start..j] {
+            "def" => return true,
+            "private" | "protected" | "noncomputable" => continue,
+            _ => return false,
+        }
+    }
 }
 
 fn classify_forbidden_token(tok: &str) -> Option<&'static str> {

@@ -321,3 +321,13 @@ fn measure_once_with<I, R>(
         bytes,
     }
 }
+
+/// Clamps negative or non-finite tolerances (`NaN`, `Inf`) to `0.0` (fail-closed).
+#[must_use]
+pub(crate) fn sanitize_tolerance(tolerance: f64) -> f64 {
+    if tolerance.is_finite() {
+        tolerance.max(0.0)
+    } else {
+        0.0
+    }
+}

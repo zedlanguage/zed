@@ -207,9 +207,9 @@ impl PmuSession {
     #[cfg(target_os = "linux")]
     pub(crate) fn stop_and_read(&mut self) -> Option<u64> {
         let self_counter = self.self_counter.as_mut()?;
-        let disabled_ok = self_counter.disable().is_ok();
+        let mut disabled_ok = self_counter.disable().is_ok();
         for counter in &mut self.sibling_counters {
-            let _ = counter.disable();
+            disabled_ok &= counter.disable().is_ok();
         }
         let self_sample = disabled_ok.then(|| {
             validate_counter_read(

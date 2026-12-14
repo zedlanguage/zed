@@ -15,7 +15,7 @@ mod throughput;
 
 pub use error::BenchError;
 use measure::{
-    MeasurementGuard, best_sample_fresh, best_sample_shared, require_pmu_env,
+    MeasurementGuard, best_sample_fresh, best_sample_shared, require_pmu_env, sanitize_tolerance,
     select_coupled_metric, select_coupled_metric_3, validate_scale_size,
     validate_three_point_sizes,
 };
@@ -213,7 +213,7 @@ pub struct ThreePointReport {
 pub fn nlogn_ratio_limit(n: usize, tolerance: f64) -> f64 {
     let log2_n = (n.max(2) as f64).log2();
     let exact_ratio = (FACTOR as f64) * (1.0 + (FACTOR as f64).log2() / log2_n);
-    exact_ratio * (1.0 + tolerance.max(0.0))
+    exact_ratio * (1.0 + sanitize_tolerance(tolerance))
 }
 
 /// Verifies that `report` satisfies the caller's [`BytesExpectation`].
@@ -366,7 +366,7 @@ pub fn evaluate_three_point(
     let second = evaluate_measurements(name, n2, n3, metric, s2, s3)?;
     let baseline = first.work_ratio.max(FACTOR as f64);
     let acceleration = second.work_ratio / baseline;
-    let max_acceleration = 1.0 + tolerance.max(0.0);
+    let max_acceleration = 1.0 + sanitize_tolerance(tolerance);
     if acceleration > max_acceleration {
         return Err(BenchError::SuperlinearAcceleration {
             name: name.to_owned(),

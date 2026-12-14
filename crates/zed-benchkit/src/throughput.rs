@@ -94,7 +94,7 @@ impl ThroughputReport {
                 count_large,
             });
         }
-        if report.work_small == 0 {
+        if report.work_small == 0 || report.work_large == 0 {
             return Err(BenchError::ZeroMeasurement {
                 name: report.name.clone(),
                 work_small: report.work_small,

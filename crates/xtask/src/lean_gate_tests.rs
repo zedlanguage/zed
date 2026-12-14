@@ -163,3 +163,36 @@ def s : String := \"line1\\\nline2\nline3\"\n\
     assert!(tmp.join(LEAN_LOCK_REL).exists());
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn catches_multi_attr_attribute_cmd_and_partial_modifier_bypasses() {
+    for (snippet, expected) in [
+        (
+            "@[inline, implemented_by evil] def f : Nat := 0\n",
+            "@[implemented_by",
+        ),
+        ("@[simp, extern \"c_fn\"] def f : Nat := 0\n", "@[extern"),
+        (
+            "@[local [nested], implemented_by evil]\ndef f : Nat := 0\n",
+            "@[implemented_by",
+        ),
+        ("attribute [implemented_by evil] f\n", "@[implemented_by"),
+        ("attribute [simp, extern \"c_fn\"] f\n", "@[extern"),
+        ("partial private def f : Nat := f\n", "partial def"),
+        (
+            "partial protected noncomputable def f : Nat := f\n",
+            "partial def",
+        ),
+    ] {
+        let full = format!("{CLEAN_SAMPLE}\n{snippet}");
+        let err = compute_lean_baseline(&full).unwrap_err();
+        assert!(
+            err.contains(expected),
+            "expected `{expected}` for `{snippet}`, got: {err}"
+        );
+    }
+    // Benign `partial` identifier not followed by `def` and benign multi-attr pass.
+    let benign =
+        format!("{CLEAN_SAMPLE}\n@[inline, simp] def helper (partial : Nat) : Nat := partial\n");
+    assert!(compute_lean_baseline(&benign).is_ok());
+}
