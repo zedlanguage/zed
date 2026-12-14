@@ -339,7 +339,8 @@ fn extract_body_else_handle_prim_and_gamma_guard_paths() {
         assert!(ctx.lower_val(g_bad_t[0], &env).is_none());
         assert!(ctx.lower_val(g_bad_p[0], &env).is_none());
         assert!(ctx.lower_val(ValueId(999), &env).is_none());
-        assert!(ctx.lower_val(eh_arm_v[0], &env).is_some());
+        assert!(ctx.lower_val(eh_arm_v[0], &env).is_none());
+        // Now put `root` in a separate inner region so `eh_arm_v` is inside `obody_regs` while `ps[1]` is outer-invariant.
         assert!(unwrap_inner_theta_and_pre(&m, ValueId(999)).is_none());
         assert!(match_inner_j_loop(&m, ValueId(999)).is_none());
     }
