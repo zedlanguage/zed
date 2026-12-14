@@ -74,9 +74,10 @@ pub(crate) fn discover_pure_zed_root_ordered(
         }
         return Err(PureZedBeError::CompilerNotFound(format!(
             concat!(
-                "{ENV_PURE_ZED_ROOT} `{}` does not contain `zed/selfhost/stage1_driver/main.zed` ",
+                "{} `{}` does not contain `zed/selfhost/stage1_driver/main.zed` ",
                 "and `zed/backend/x64_full/elf64.zed`"
             ),
+            ENV_PURE_ZED_ROOT,
             cand.display()
         )));
     }
