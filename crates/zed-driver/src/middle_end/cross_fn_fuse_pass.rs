@@ -36,7 +36,7 @@ pub(super) fn run_cross_fn_fuse_pass(
             let had_ddg = !opt.ddg_ranks.is_empty();
             *opt = out.module;
             let ddg_res = if had_ddg {
-                crate::ddg_emit::emit_module_ddg_ranks(opt, interner)
+                crate::ddg_emit::emit_module_ddg_ranks(opt, interner).map(|_| ())
             } else {
                 Ok(())
             };
