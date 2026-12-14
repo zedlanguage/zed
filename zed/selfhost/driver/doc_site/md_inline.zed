@@ -187,8 +187,8 @@ inlines_plain_text(inlines: [MdInline]) -> Utf8String {
     slice: [MdInline] = stk[top_n] else #outOfBounds -> empty_inls;
     i = cur_idx[top_n] else #outOfBounds -> 0;
     if i >= slice.len {
-      stk' = stk.slice(0, top_n);
-      cur_idx' = cur_idx.slice(0, top_n);
+      stk' = match stk.pop() { #empty -> [], (r, _) -> r };
+      cur_idx' = match cur_idx.pop() { #empty -> [], (r, _) -> r };
     } else {
       node = slice[i] else #outOfBounds -> #softBreak;
       ci1: [int] = if top_n >= 0 && top_n < cur_idx.len then (cur_idx.set(top_n, i + 1)

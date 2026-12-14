@@ -358,8 +358,8 @@ local collect_block_metadata(blocks: [MdBlock], doc0: ParsedDoc) -> ParsedDoc {
     sl: [MdBlock] = stk[top] else #outOfBounds -> empty_blks;
     i = cur_idx[top] else #outOfBounds -> 0;
     if i >= sl.len {
-      stk' = stk.slice(0, top);
-      cur_idx' = cur_idx.slice(0, top);
+      stk' = match stk.pop() { #empty -> [], (r, _) -> r };
+      cur_idx' = match cur_idx.pop() { #empty -> [], (r, _) -> r };
     } else {
       blk = sl[i] else #outOfBounds -> #thematicBreak;
       ci1: [int] = if top >= 0 && top < cur_idx.len then (cur_idx.set(top, i + 1)
@@ -444,8 +444,8 @@ local collect_inline_metadata(inlines: [MdInline], doc0: ParsedDoc) -> ParsedDoc
     sl: [MdInline] = stk[top] else #outOfBounds -> empty_inls;
     i = cur_idx[top] else #outOfBounds -> 0;
     if i >= sl.len {
-      stk' = stk.slice(0, top);
-      cur_idx' = cur_idx.slice(0, top);
+      stk' = match stk.pop() { #empty -> [], (r, _) -> r };
+      cur_idx' = match cur_idx.pop() { #empty -> [], (r, _) -> r };
     } else {
       node = sl[i] else #outOfBounds -> #softBreak;
       ci1: [int] = if top >= 0 && top < cur_idx.len then (cur_idx.set(top, i + 1)
