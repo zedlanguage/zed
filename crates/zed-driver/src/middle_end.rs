@@ -1,6 +1,4 @@
-//! Driver middle end: strategy-driven `zed_opt::strategy` + `proof_catalog`
-//! scheduling, certified algebraic laws + Weld fusion, fold-plan extraction,
-//! e-graph saturation + Newtonian extraction + `zed-verify` replay.
+//! Driver middle end: strategy scheduling, algebraic laws + Weld/cross-fn fusion, e-graph + verify.
 
 #![forbid(unsafe_code)]
 
