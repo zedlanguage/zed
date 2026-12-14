@@ -1,0 +1,476 @@
+//! Preheader-unswitched zero-call fast-path `Theta` loop versioning (`0` `unsafe`).
+//!
+//! For small, pure, simple-induction `Theta` loops (`j = iv0; j' = j + 1; while j < bound`
+//! or `j <= bound`) with pre-verified `FastPushGuard`s and/or loop-invariant
+//! `HoistedFlatArray` reads at `j + c` (`0 <= c <= 8`), emits a single preheader
+//! guard branching to a call-free fast loop where:
+//! - Every verified `ArrayGet` omits per-iteration bounds checks and cold slow blocks.
+//! - Every verified `ArrayPush` omits per-iteration guard branches, cold slow calls,
+//!   and per-iteration `len` stores (writing the final `len = base_off + j_exit` once
+//!   on the fast-loop exit edge).
+//!
+//! Failing any preheader check falls back to the exact general loop with full
+//! `#outOfBounds`, COW, and arbitrary-precision semantics.
+
+#![forbid(unsafe_code)]
+
+#[path = "ssa_min_reassoc.rs"]
+pub(crate) mod ssa_min_reassoc;
+
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value, types};
+use cranelift_module::Module;
+use zed_hash::{FastHashMap, FastHashSet};
+use zed_zir::{ConstVal, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
+
+use crate::CodegenError;
+use crate::abi_map::{SsaVal, ValRepr, box_to_word};
+use crate::match_plan::is_cryptosafe_switch_scope;
+use crate::ssa_ctrl::ssa_lower_par_bool;
+use crate::ssa_flat_vec::FLAT_LEN_OFF;
+use crate::ssa_lower::{FuncLowerCtx, lower_region};
+use crate::ssa_lower_ext::emit_theta_branch_with_fuel;
+use crate::ssa_lower_frame::push_child_regions;
+use crate::ssa_o15b_push::{FastPushGuard, detect_simple_induction, resolve_bound_i64};
+use crate::tail_lower::{append_merge_params, jump_with_results, unpack_block_results};
+
+const MAX_FAST_LOOP_NODES: usize = 64;
+const MAX_CONST_IDX_OFFSET: i64 = 8;
+
+/// Preheader-verified fast-loop plan for a single `Theta` body.
+type FastArrMap = FastHashMap<Value, (Value, Value, i64)>;
+
+struct FastLoopPlan {
+    iv_idx: usize,
+    iv0: Value,
+    bound_v: Value,
+    inclusive: bool,
+    /// `(slot_idx, push_pvid, guard)` for each pre-verified `FastPushGuard` in this `Theta`.
+    pushes: Vec<(usize, ValueId, FastPushGuard)>,
+    /// `(arr_ptr, eff_len, max_const_offset)` for each hoisted flat array whose every
+    /// `ArrayGet` in `body` uses `j + c` (`0 <= c <= MAX_CONST_IDX_OFFSET`).
+    arrays: Vec<(Value, Value, i64)>,
+}
+
+/// Attempts to emit a preheader-unswitched fast-path loop before the general
+/// `header_blk`, jumping to `exit_blk` on fast-path completion or falling through
+/// to `header_blk` if any preheader check fails.
+///
+/// Returns `Ok(true)` if the preheader branch to `header_blk` was already emitted
+/// (so the caller should switch directly to `header_blk` without another entry jump).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Fast-loop versioning threads Theta body, params, reprs, and entry/exit blocks"
+)]
+pub(crate) fn try_emit_unswitched_fast_theta<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
+    body_params: &[ValueId],
+    init_vals: &[SsaVal],
+    param_reprs: &[ValRepr],
+    out_reprs: &[ValRepr],
+    header_blk: Block,
+    exit_blk: Block,
+) -> Result<bool, CodegenError> {
+    let Some(plan) = analyze_fast_loop(fl, body, body_params, init_vals) else {
+        return Ok(false);
+    };
+    let all_fast = emit_preheader_check(fl, &plan);
+    let fast_header = fl.builder.create_block();
+    append_merge_params(&mut fl.builder, fast_header, param_reprs);
+    let fast_exit = fl.builder.create_block();
+    append_merge_params(&mut fl.builder, fast_exit, out_reprs);
+    let slow_entry = fl.builder.create_block();
+    fl.builder.set_cold_block(slow_entry);
+
+    let fast_entry = fl.builder.create_block();
+    fl.builder
+        .ins()
+        .brif(all_fast, fast_entry, &[], slow_entry, &[]);
+
+    fl.builder.switch_to_block(fast_entry);
+    fl.builder.seal_block(fast_entry);
+    jump_with_results(&mut fl.builder, fast_header, init_vals, param_reprs);
+
+    fl.builder.switch_to_block(fast_header);
+    let carried = unpack_block_results(&fl.builder, fast_header, param_reprs)?;
+    for (&pvid, val) in body_params.iter().zip(carried) {
+        fl.set_val(pvid, val);
+    }
+    let body_res = lower_fast_theta_body(fl, body, &plan);
+
+    let body_res = body_res?;
+    let (&cond_val, next_carried) =
+        crate::need(body_res.split_first(), "fast theta missing continue pred")?;
+    let cond_val = ssa_lower_par_bool::mask_theta_cond_for_cancel(fl, cond_val);
+    emit_theta_branch_with_fuel(
+        fl,
+        body,
+        cond_val,
+        next_carried,
+        body_params,
+        param_reprs,
+        out_reprs,
+        fast_header,
+        fast_exit,
+    )?;
+    fl.builder.seal_block(fast_header);
+
+    fl.builder.switch_to_block(fast_exit);
+    fl.builder.seal_block(fast_exit);
+    let exit_vals = unpack_block_results(&fl.builder, fast_exit, out_reprs)?;
+    commit_fast_push_lengths(fl, &plan, &exit_vals);
+    jump_with_results(&mut fl.builder, exit_blk, &exit_vals, out_reprs);
+
+    fl.builder.switch_to_block(slow_entry);
+    fl.builder.seal_block(slow_entry);
+    jump_with_results(&mut fl.builder, header_blk, init_vals, param_reprs);
+    Ok(true)
+}
+
+fn lower_fast_theta_body<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
+    plan: &FastLoopPlan,
+) -> Result<Vec<SsaVal>, CodegenError> {
+    let prev_arrs = std::mem::take(&mut fl.mctx.ext.o15b.fast_loop_arrs);
+    let prev_pushes = std::mem::take(&mut fl.mctx.ext.o15b.fast_loop_pushes);
+    fl.mctx
+        .ext
+        .o15b
+        .fast_loop_arrs
+        .extend(plan.arrays.iter().map(|&(p, _, _)| p));
+    fl.mctx
+        .ext
+        .o15b
+        .fast_loop_pushes
+        .extend(plan.pushes.iter().map(|&(_, v, _)| v));
+    fl.mctx
+        .ext
+        .active_frame_slots
+        .init_scope_slots(&mut fl.builder, body);
+    fl.mctx.ext.theta_depth += 1;
+    let res = lower_region(fl, body);
+    fl.mctx.ext.theta_depth -= 1;
+    fl.mctx.ext.o15b.fast_loop_arrs = prev_arrs;
+    fl.mctx.ext.o15b.fast_loop_pushes = prev_pushes;
+    res
+}
+
+fn commit_fast_push_lengths<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    plan: &FastLoopPlan,
+    exit_vals: &[SsaVal],
+) {
+    if let Some(SsaVal::I64(iv_exit)) = exit_vals.get(plan.iv_idx).copied() {
+        let mf = MachMemFlags::trusted();
+        for &(slot_idx, _, guard) in &plan.pushes {
+            if let Some(arr_v) = exit_vals.get(slot_idx).copied() {
+                let (_, ap) = box_to_word(&mut fl.builder, arr_v);
+                let final_len64 = fl.builder.ins().iadd(guard.base_off, iv_exit);
+                let final_len32 = fl.builder.ins().ireduce(types::I32, final_len64);
+                fl.builder.ins().store(mf, final_len32, ap, FLAT_LEN_OFF);
+            }
+        }
+    }
+}
+
+fn emit_preheader_check<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, plan: &FastLoopPlan) -> Value {
+    let b = &mut fl.builder;
+    let mut ok = b.ins().iconst(types::I8, 1);
+    for &(_, _, guard) in &plan.pushes {
+        ok = b.ins().band(ok, guard.fast_ok);
+    }
+    if !plan.arrays.is_empty() {
+        let iv_nonneg = b
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, plan.iv0, 0);
+        let b_safe_hi =
+            b.ins()
+                .icmp_imm_s(IntCC::SignedLessThanOrEqual, plan.bound_v, i64::MAX - 32);
+        let iv_safe_hi = b
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThanOrEqual, plan.iv0, i64::MAX - 32);
+        ok = b.ins().band(ok, iv_nonneg);
+        ok = b.ins().band(ok, b_safe_hi);
+        ok = b.ins().band(ok, iv_safe_hi);
+
+        let bound_excl = if plan.inclusive {
+            b.ins().iadd_imm_s(plan.bound_v, 1)
+        } else {
+            plan.bound_v
+        };
+        let iv_p1 = b.ins().iadd_imm_s(plan.iv0, 1);
+        let b_gt = b.ins().icmp(IntCC::SignedGreaterThan, bound_excl, iv_p1);
+        let max_j_p1 = b.ins().select(b_gt, bound_excl, iv_p1);
+
+        for &(_, eff_len, max_off) in &plan.arrays {
+            let need_len = if max_off > 0 {
+                b.ins().iadd_imm_s(max_j_p1, max_off)
+            } else {
+                max_j_p1
+            };
+            let arr_ok = b
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, need_len, eff_len);
+            ok = b.ins().band(ok, arr_ok);
+        }
+    }
+    ok
+}
+
+fn analyze_fast_loop<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
+    body_params: &[ValueId],
+    init_vals: &[SsaVal],
+) -> Option<FastLoopPlan> {
+    let zir = fl.mctx.zir;
+    if !fl.mctx.opt.enabled || is_cryptosafe_switch_scope(zir, body) {
+        return None;
+    }
+    let (iv_idx, bound_vid, inclusive, next_vids) =
+        detect_simple_induction(zir, body, body_params)?;
+    let SsaVal::I64(iv0) = init_vals.get(iv_idx).copied()? else {
+        return None;
+    };
+    let bound_v = resolve_bound_i64(fl, body, body_params, &next_vids, init_vals, bound_vid)?;
+    let iv_pvid = body_params[iv_idx];
+
+    let mut pushes = Vec::new();
+    for (slot, &pvid) in body_params.iter().enumerate() {
+        if let Some(&g) = fl.mctx.ext.o15b.fast_push_guards.get(&pvid)
+            && g.iv_pvid == iv_pvid
+        {
+            pushes.push((slot, pvid, g));
+        }
+    }
+
+    let (ok_body, arr_offsets) = scan_body_for_fast_arrays(fl, body, iv_pvid)?;
+    if !ok_body || (pushes.is_empty() && arr_offsets.is_empty()) {
+        return None;
+    }
+    let arrays = arr_offsets.into_values().collect();
+    Some(FastLoopPlan {
+        iv_idx,
+        iv0,
+        bound_v,
+        inclusive,
+        pushes,
+        arrays,
+    })
+}
+
+/// Scans `body` (and nested `Gamma`/`ElseHandle` regions) to verify it is a small
+/// call-free inner loop and collects hoisted `FlatI64`/`FlatF64` arrays whose every
+/// `ArrayGet` index is `iv_pvid + c` (`0 <= c <= MAX_CONST_IDX_OFFSET`).
+fn scan_body_for_fast_arrays<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
+    iv_pvid: ValueId,
+) -> Option<(bool, FastArrMap)> {
+    let zir = fl.mctx.zir;
+    let mut stack = vec![body];
+    let mut node_count = 0usize;
+    let mut best: FastHashMap<Value, (Value, Value, i64)> = FastHashMap::default();
+    let mut disqualified: FastHashSet<Value> = FastHashSet::default();
+    let mut aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
+
+    while let Some(rid) = stack.pop() {
+        let reg = zir.regions.get(rid)?;
+        for &nid in &reg.nodes {
+            node_count += 1;
+            if node_count > MAX_FAST_LOOP_NODES {
+                return None;
+            }
+            let node = zir.nodes.get(nid)?;
+            match node.kind {
+                NodeKind::Theta { .. }
+                | NodeKind::Apply { .. }
+                | NodeKind::PortCall { .. }
+                | NodeKind::ParBool { .. } => return None,
+                NodeKind::Gamma { branches } => {
+                    let ins = zir.node_inputs(nid).unwrap_or(&[]);
+                    let fwd = ins.get(1..).unwrap_or(&[]);
+                    for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
+                        record_param_aliases(zir, br, fwd, &mut aliases);
+                    }
+                    push_child_regions(zir, node.kind, &mut stack);
+                }
+                NodeKind::ElseHandle {
+                    body: eb,
+                    arms,
+                    default_arm,
+                } => {
+                    let ins = zir.node_inputs(nid).unwrap_or(&[]);
+                    record_param_aliases(zir, eb, ins, &mut aliases);
+                    for a in zir.else_arms(arms).unwrap_or(&[]) {
+                        record_param_aliases(zir, a.handler, ins, &mut aliases);
+                    }
+                    if let Some(da) = default_arm {
+                        record_param_aliases(zir, da, ins, &mut aliases);
+                    }
+                    push_child_regions(zir, node.kind, &mut stack);
+                }
+                NodeKind::Prim(PrimOp::ArrayGet) => {
+                    record_fast_array_get(fl, nid, iv_pvid, &aliases, &mut best, &mut disqualified);
+                }
+                _ => {}
+            }
+        }
+    }
+    for ptr in disqualified {
+        best.remove(&ptr);
+    }
+    Some((true, best))
+}
+
+fn record_fast_array_get<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    nid: zed_zir::NodeId,
+    iv_pvid: ValueId,
+    aliases: &FastHashMap<ValueId, ValueId>,
+    best: &mut FastArrMap,
+    disqualified: &mut FastHashSet<Value>,
+) {
+    let zir = fl.mctx.zir;
+    let ins = zir.node_inputs(nid).unwrap_or(&[]);
+    let outs = zir.node_outputs(nid).unwrap_or(&[]);
+    let (Some(&arr_v), Some(&idx_v), Some(&out_v)) = (ins.first(), ins.get(1), outs.first()) else {
+        return;
+    };
+    let Some(h) = fl
+        .mctx
+        .ext
+        .active_frame_slots
+        .flat_licm
+        .lookup(arr_v, fl.mctx.opt.repr(out_v))
+    else {
+        return;
+    };
+    if fl.mctx.opt.repr(idx_v) != ValRepr::UnboxedI64 {
+        disqualified.insert(h.ptr);
+    } else if let Some(off) = match_iv_plus_const(zir, idx_v, iv_pvid, aliases) {
+        best.entry(h.ptr)
+            .and_modify(|e| e.2 = e.2.max(off))
+            .or_insert((h.ptr, h.eff_len, off));
+    } else {
+        disqualified.insert(h.ptr);
+    }
+}
+
+fn record_param_aliases(
+    zir: &ZirModule,
+    rid: RegionId,
+    fwd: &[ValueId],
+    aliases: &mut FastHashMap<ValueId, ValueId>,
+) {
+    for (&pvid, &outer) in zir
+        .regions
+        .get(rid)
+        .map_or(&[][..], |r| &r.params)
+        .iter()
+        .zip(fwd.iter())
+    {
+        let root = resolve_alias(outer, aliases);
+        aliases.insert(pvid, root);
+    }
+}
+
+fn resolve_alias(mut vid: ValueId, aliases: &FastHashMap<ValueId, ValueId>) -> ValueId {
+    for _ in 0..8 {
+        match aliases.get(&vid) {
+            Some(&next) if next != vid => vid = next,
+            _ => break,
+        }
+    }
+    vid
+}
+
+fn match_iv_plus_const(
+    zir: &ZirModule,
+    vid: ValueId,
+    iv_pvid: ValueId,
+    aliases: &FastHashMap<ValueId, ValueId>,
+) -> Option<i64> {
+    let v = resolve_alias(vid, aliases);
+    if v == iv_pvid {
+        return Some(0);
+    }
+    let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(v).map(|d| d.origin) else {
+        return None;
+    };
+    let (Some(NodeKind::Prim(PrimOp::Add)), [a, b]) = (
+        zir.nodes.get(node).map(|n| n.kind),
+        zir.node_inputs(node).unwrap_or(&[]),
+    ) else {
+        return None;
+    };
+    let ra = resolve_alias(*a, aliases);
+    let rb = resolve_alias(*b, aliases);
+    if ra == iv_pvid {
+        const_small_offset(zir, rb)
+    } else if rb == iv_pvid {
+        const_small_offset(zir, ra)
+    } else {
+        None
+    }
+}
+
+fn const_small_offset(zir: &ZirModule, vid: ValueId) -> Option<i64> {
+    let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(vid).map(|d| d.origin) else {
+        return None;
+    };
+    let Some(NodeKind::Const(cid)) = zir.nodes.get(node).map(|n| n.kind) else {
+        return None;
+    };
+    let Some(ConstVal::Int(n)) = zir.const_val(cid) else {
+        return None;
+    };
+    n.to_i64()
+        .filter(|k| (0..=MAX_CONST_IDX_OFFSET).contains(k))
+}
+
+/// Emits either the preheader-unswitched fast `Theta` loop or delegates to
+/// `wavefront_tiled::emit_theta_entry_or_wf_fast_path`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Theta entry dispatch threads node, body, params, reprs, and entry/exit blocks"
+)]
+pub(crate) fn emit_theta_entry_or_fast_path<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    nid: zed_zir::NodeId,
+    body: RegionId,
+    body_params: &[ValueId],
+    init_vals: &[SsaVal],
+    param_reprs: &[ValRepr],
+    out_reprs: &[ValRepr],
+    header_blk: Block,
+    exit_blk: Block,
+) -> Result<(), CodegenError> {
+    if !try_emit_unswitched_fast_theta(
+        fl,
+        body,
+        body_params,
+        init_vals,
+        param_reprs,
+        out_reprs,
+        header_blk,
+        exit_blk,
+    )? {
+        crate::wavefront_tiled::emit_theta_entry_or_wf_fast_path(
+            fl,
+            nid,
+            init_vals,
+            param_reprs,
+            out_reprs,
+            header_blk,
+            exit_blk,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "theta_fast_loop_tests.rs"]
+mod theta_fast_loop_tests;
