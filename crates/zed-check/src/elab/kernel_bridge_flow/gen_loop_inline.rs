@@ -13,7 +13,8 @@ use crate::atom_bubble::AtomBubblePolicy;
 use crate::elab::kernel_bridge::{KernelLowerer, THIS_SYM};
 use crate::elab::{ArgSource, ElabError, match_call_args};
 
-use super::gen_loop::{LoopDefs, kint, klet, kprim, kvar, lower_block_tail_loop_tuple};
+use super::gen_loop::{kint, klet, kprim, kvar, lower_block_tail_loop_tuple};
+use super::gen_loop_step_ops::LoopDefs;
 
 pub(super) fn record_kloop_trace_syms(
     ctx: &mut KernelLowerer<'_>,

@@ -197,11 +197,12 @@ fn traces_match_else_and_fold_callbacks() {
     let c0 = arena.alloc(Term::Lit(int_val(0)));
     let fold_term = arena.alloc(Term::Fold {
         source: rng,
-        init: c0,
         op: FoldOp::Func {
             func: fold_fn,
             consumes_atoms: false,
         },
+        identity: Some(c0),
+        depth: 1,
         policy: FoldPolicy::Default,
     });
     let root = prim2(&mut arena, Prim::Add, match_term, fold_term);

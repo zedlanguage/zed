@@ -155,7 +155,7 @@ fn check_body(
         known.insert(def, sym);
     }
     let low = Walker::new(sh, known, f.ret.clone()).run(f.body);
-    for (span, what) in low.unknown_recv {
+    for &(span, what) in &low.unknown_recv {
         out.diags.push(unknown_recv_diag(span, what));
     }
     let mode = match f.ret.filter(|_| !low.root.unknown) {
