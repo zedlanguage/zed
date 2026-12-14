@@ -47,8 +47,12 @@ impl DiagnosticFixPlan {
     /// with `repair.safety <= max_safety`.
     #[must_use]
     pub fn from_diagnostics(diags: &[DiagDoc], max_safety: RepairSafety) -> Self {
-        let mut entries = Vec::new();
-        let mut headlines = Vec::new();
+        let mut total_repairs = 0usize;
+        for diag in diags {
+            total_repairs += diag.repairs.len();
+        }
+        let mut entries = Vec::with_capacity(total_repairs);
+        let mut headlines = Vec::with_capacity(diags.len());
         let mut skipped_repairs = 0usize;
         let mut diagnostics_without_repairs = 0usize;
 

@@ -301,7 +301,7 @@ local rules_part3_c6() -> [RuleExplain] = [
 /// Builds catalog rules `E_AMBIGUOUS_OVERLOAD` through `E_HALF_NAMED_ARROW`.
 ///
 /// ## Returns
-/// 3-element array of [RuleExplain] entries.
+/// 4-element array of [RuleExplain] entries.
 local rules_part3_c7() -> [RuleExplain] = [
   // Permanent rule `E_AMBIGUOUS_OVERLOAD`.
   rule_explain_new(
@@ -383,12 +383,25 @@ local rules_part3_c8() -> [RuleExplain] = [
     "sub(a: int, b: int) -> int = a - b; main() -> int = sub(a: 1, b: 2);",
     #localControlOrFallback,
   ),
+  // Permanent rule `E_BLACK_BOX_PRIVATE_ACCESS`.
+  rule_explain_new(
+    "E_BLACK_BOX_PRIVATE_ACCESS",
+    "Black-box test accesses a private `local` declaration or struct field",
+    #error,
+    "Under `zedc test --black-box`, inline `test { ... }` tables, `test_*`, and `prop_*` functio"
+      ++ "ns may reference only public/exported bindings and fields of the target module, never `lo"
+      ++ "cal` private helpers or `local` struct fields.",
+    "design/04-type-system-and-verification/07-diagnostics-and-repairs.md \u{00a7}6",
+    "local helper(x: int) -> int = x + 1; test_priv() -> int = helper(1);",
+    "pub_api(x: int) -> int = helper(x); test_pub() -> int = pub_api(1);",
+    #localControlOrFallback,
+  ),
 ];
 
-/// Returns all 27 offline [RuleExplain] entries in this catalog shard.
+/// Returns all 28 offline [RuleExplain] entries in this catalog shard.
 ///
 /// ## Returns
-/// 27-element array of [RuleExplain] records.
+/// 28-element array of [RuleExplain] records.
 rules_part3() -> [RuleExplain] = rules_part3_c1()
   ++ rules_part3_c2()
   ++ rules_part3_c3()

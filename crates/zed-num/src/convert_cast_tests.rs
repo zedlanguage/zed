@@ -58,44 +58,44 @@ fn int_to_float_round_covers_small_bigint_ties_and_overflow() {
 
 #[test]
 fn rat_casts_and_canonical_float_formatting() {
-    if let Ok(r) = Rat::new(Int::from(-7), Int::from(2)) {
-        assert_eq!(rat_to_int_trunc(&r), Int::from(-3));
-        assert_eq!(rat_to_f64_round(&r), -3.5);
-        assert_eq!(rat_to_f32_round(&r), -3.5_f32);
-    }
+    let r = Rat::new(Int::from(-7), Int::from(2)).unwrap_or_default();
+    assert_eq!(rat_to_int_trunc(&r), Int::from(-3));
+    assert_eq!(rat_to_f64_round(&r), -3.5);
+    assert_eq!(rat_to_f32_round(&r), -3.5_f32);
     assert_eq!(rat_to_f64_round(&Rat::zero()), 0.0);
     // Subnormal, underflow, promotion to min-normal, and overflow.
     let tiny_den = Int::from_bigint(BigInt::from(1u8) << 1074usize);
-    if let Ok(sub) = Rat::new(Int::one(), tiny_den) {
-        assert_eq!(rat_to_f64_round(&sub), f64::from_bits(1));
-    }
+    let sub = Rat::new(Int::one(), tiny_den).unwrap_or_default();
+    assert_eq!(rat_to_f64_round(&sub), f64::from_bits(1));
+
     let under_den = Int::from_bigint(BigInt::from(1u8) << 1080usize);
-    if let Ok(u) = Rat::new(Int::one(), under_den) {
-        assert_eq!(rat_to_f64_round(&u), 0.0);
-    }
+    let u = Rat::new(Int::one(), under_den).unwrap_or_default();
+    assert_eq!(rat_to_f64_round(&u), 0.0);
+
     let promo_num = Int::from_bigint((BigInt::from(1u64 << 53) - 1u8) << 1usize);
     let promo_den = Int::from_bigint(BigInt::from(1u8) << 1076usize);
-    if let Ok(p) = Rat::new(promo_num, promo_den) {
-        assert_eq!(rat_to_f64_round(&p), f64::MIN_POSITIVE);
-    }
+    let p = Rat::new(promo_num, promo_den).unwrap_or_default();
+    assert_eq!(rat_to_f64_round(&p), f64::MIN_POSITIVE);
+
     let huge_num = Int::from_bigint(BigInt::from(1u8) << 1025usize);
-    if let Ok(h) = Rat::new(huge_num, Int::one()) {
-        assert_eq!(rat_to_f64_round(&h), f64::INFINITY);
-    }
+    let h = Rat::new(huge_num, Int::one()).unwrap_or_default();
+    assert_eq!(rat_to_f64_round(&h), f64::INFINITY);
+
     let carry_num = Int::from_bigint((BigInt::from(1u64 << 54) - 1u8) << (1023 - 53));
-    if let Ok(c) = Rat::new(carry_num, Int::one()) {
-        assert_eq!(rat_to_f64_round(&c), f64::INFINITY);
-    }
+    let c = Rat::new(carry_num, Int::one()).unwrap_or_default();
+    assert_eq!(rat_to_f64_round(&c), f64::INFINITY);
+
     let big_int_rat = Int::from_bigint(BigInt::from(1u8) << 80usize);
-    if let Ok(br) = Rat::new(big_int_rat, Int::one()) {
-        assert_eq!(rat_to_f64_round(&br), 2.0_f64.powi(80));
-    }
+    let br = Rat::new(big_int_rat, Int::one()).unwrap_or_default();
+    assert_eq!(rat_to_f64_round(&br), 2.0_f64.powi(80));
+
     let t1 = Int::from((1i64 << 53) + 1);
     let t2 = Int::from((1i64 << 53) + 3);
-    if let (Ok(r1), Ok(r2)) = (Rat::new(t1, Int::from(2)), Rat::new(t2, Int::from(2))) {
-        assert_eq!(rat_to_f64_round(&r1), (1u64 << 52) as f64);
-        assert_eq!(rat_to_f64_round(&r2), ((1u64 << 52) + 2) as f64);
-    }
+    let r1 = Rat::new(t1, Int::from(2)).unwrap_or_default();
+    let r2 = Rat::new(t2, Int::from(2)).unwrap_or_default();
+    assert_eq!(rat_to_f64_round(&r1), (1u64 << 52) as f64);
+    assert_eq!(rat_to_f64_round(&r2), ((1u64 << 52) + 2) as f64);
+
     assert_eq!(format_f64_canonical(f64::NAN), "NaN");
     assert_eq!(format_f64_canonical(f64::INFINITY), "inf");
     assert_eq!(format_f64_canonical(f64::NEG_INFINITY), "-inf");
@@ -160,20 +160,19 @@ fn parse_int_and_f64_str_enforce_strict_spec_rules() {
 #[test]
 fn rat_to_float_round_huge_exponents_exit_without_shifting() {
     let huge_pow = Int::from_bigint(BigInt::from(1u8) << 200_000usize);
-    if let Ok(tiny_pos) = Rat::new(Int::one(), huge_pow.clone()) {
-        assert_eq!(rat_to_f64_round(&tiny_pos).to_bits(), 0.0_f64.to_bits());
-        assert_eq!(rat_to_f32_round(&tiny_pos).to_bits(), 0.0_f32.to_bits());
-    }
-    if let Ok(tiny_neg) = Rat::new(Int::from(-1), huge_pow.clone()) {
-        assert_eq!(rat_to_f64_round(&tiny_neg).to_bits(), (-0.0_f64).to_bits());
-        assert_eq!(rat_to_f32_round(&tiny_neg).to_bits(), (-0.0_f32).to_bits());
-    }
-    if let Ok(giant_pos) = Rat::new(huge_pow.clone(), Int::one()) {
-        assert_eq!(rat_to_f64_round(&giant_pos), f64::INFINITY);
-        assert_eq!(rat_to_f32_round(&giant_pos), f32::INFINITY);
-    }
-    if let Ok(giant_neg) = Rat::new(huge_pow.neg(), Int::one()) {
-        assert_eq!(rat_to_f64_round(&giant_neg), f64::NEG_INFINITY);
-        assert_eq!(rat_to_f32_round(&giant_neg), f32::NEG_INFINITY);
-    }
+    let tiny_pos = Rat::new(Int::one(), huge_pow.clone()).unwrap_or_default();
+    assert_eq!(rat_to_f64_round(&tiny_pos).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(rat_to_f32_round(&tiny_pos).to_bits(), 0.0_f32.to_bits());
+
+    let tiny_neg = Rat::new(Int::from(-1), huge_pow.clone()).unwrap_or_default();
+    assert_eq!(rat_to_f64_round(&tiny_neg).to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(rat_to_f32_round(&tiny_neg).to_bits(), (-0.0_f32).to_bits());
+
+    let giant_pos = Rat::new(huge_pow.clone(), Int::one()).unwrap_or_default();
+    assert_eq!(rat_to_f64_round(&giant_pos), f64::INFINITY);
+    assert_eq!(rat_to_f32_round(&giant_pos), f32::INFINITY);
+
+    let giant_neg = Rat::new(huge_pow.neg(), Int::one()).unwrap_or_default();
+    assert_eq!(rat_to_f64_round(&giant_neg), f64::NEG_INFINITY);
+    assert_eq!(rat_to_f32_round(&giant_neg), f32::NEG_INFINITY);
 }

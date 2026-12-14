@@ -37,7 +37,20 @@ const SPEC_GEN_4_1: &str =
 const SPEC_GEN_4_3: &str =
     "design/03-core-calculus-and-semantics/04-generations-and-recursion.md §4.3";
 
+const SPEC_BLACK_BOX: &str =
+    "design/04-type-system-and-verification/07-diagnostics-and-repairs.md §6";
+
 pub(crate) const RULES_PART3: &[RuleExplain] = &[
+    RuleExplain {
+        code: "E_BLACK_BOX_PRIVATE_ACCESS",
+        title: "Black-box test accesses a private `local` declaration or struct field",
+        severity: ERR,
+        summary: "Under `zedc test --black-box`, inline `test { ... }` tables, `test_*`, and `prop_*` functions may reference only public/exported bindings and fields of the target module, never `local` private helpers or `local` struct fields.",
+        spec_ref: SPEC_BLACK_BOX,
+        bad_example: "local helper(x: int) -> int = x + 1; test_priv() -> int = helper(1);",
+        good_example: "pub_api(x: int) -> int = helper(x); test_pub() -> int = pub_api(1);",
+        typical_safety: LOCAL,
+    },
     RuleExplain {
         code: "E_BLOCK_BARE_WITH_EXPOSED",
         title: "Block mixes dot-exposed field bindings with a bare return expression",
