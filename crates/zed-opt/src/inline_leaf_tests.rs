@@ -223,13 +223,48 @@ fn inline_leaf_covers_arity_mismatch_invalid_regions_and_rollback() -> TRes {
         sp(),
     )?;
     let (_, go) = b2.emit_gamma(mr2, gc, &[], &[pf_r, pf_r], &[fi()], sp())?;
+    let (eb_r, ebp) = b2.create_region(RegionKind::ElseBody, &[ps()])?;
+    b2.set_region_results(eb_r, &[ebp[0]])?;
+    let (ea_r, _) = b2.create_region(RegionKind::ElseHandler, &[ps(), ps()])?;
+    let (_, ea_c) = b2.emit_const(ea_r, ConstVal::Int(Int::from(2)), fi(), sp())?;
+    b2.set_region_results(ea_r, &[ea_c])?;
+    let (ed_r, _) = b2.create_region(RegionKind::ElseHandler, &[ps(), ps()])?;
+    let (_, ed_c) = b2.emit_const(ed_r, ConstVal::Int(Int::from(3)), fi(), sp())?;
+    b2.set_region_results(ed_r, &[ed_c])?;
+    let (_, eo) = b2.emit_else_handle(
+        mr2,
+        eb_r,
+        &[ElseArm {
+            atom: intr2.intern("err"),
+            handler: ea_r,
+        }],
+        Some(ed_r),
+        &[mp2[0]],
+        &[fi()],
+        sp(),
+    )?;
+    let (ok_lf, ok_lr, ok_lp) = b2.begin_function(intr2.intern("ok_leaf"), &[ps()], false, sp())?;
+    b2.set_region_results(ok_lr, &[ok_lp[0]])?;
+    // Mismatched arity (2 args to 1-param leaf) hits inputs.len() != callee_reg.params.len() continue.
+    let (_, mis_o) = b2.emit_apply(
+        mr2,
+        ApplyTarget::Direct(ok_lf),
+        &[mp2[0], mp2[0]],
+        &[fi()],
+        sp(),
+    )?;
     let (_, sum2) = b2.emit_prim(mr2, PrimOp::Add, &[pf_o[0], go[0]], fi(), sp())?;
-    let (_, sum3) = b2.emit_prim(mr2, PrimOp::Add, &[sum2, mp2[0]], fi(), sp())?;
-    b2.set_region_results(mr2, &[sum3])?;
+    let (_, sum3) = b2.emit_prim(mr2, PrimOp::Add, &[sum2, eo[0]], fi(), sp())?;
+    let (_, sum4) = b2.emit_prim(mr2, PrimOp::Add, &[sum3, mis_o[0]], fi(), sp())?;
+    b2.set_region_results(mr2, &[sum4])?;
     b2.set_entry(mf2);
     let mut m2 = b2.finish();
-    assert!(collect_func_regions(&m2, mr2).len() >= 3);
+    assert!(collect_func_regions(&m2, mr2).len() >= 6);
     assert_eq!(inline_small_leaf_calls(&mut m2).calls_inlined, 0);
+    // Invalid entry causes validate_module(compacted) to fail and roll back cleanly (`None => (0, 0)`).
+    let mut m_bad_val = build_leaf(false, false)?.0;
+    m_bad_val.entry = Some(FuncId(999));
+    assert_eq!(inline_small_leaf_calls(&mut m_bad_val).calls_inlined, 0);
     // Invalid nested Gamma branch inside leaf -> leaf_inline_cost hits `module.regions.get(rid)?` None.
     let mut m3 = build_leaf(true, false)?.0;
     let lbody = m3.funcs.get(FuncId(0)).unwrap().body;
