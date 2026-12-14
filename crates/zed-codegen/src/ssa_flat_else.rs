@@ -3,10 +3,7 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value};
 use cranelift_module::Module;
-use zed_ds::Id;
-use zed_zir::{
-    ModuleRcPlan, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
-};
+use zed_zir::{ModuleRcPlan, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
@@ -22,6 +19,7 @@ use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_prim::{emit_const, emit_const_scalar, emit_prim};
 use crate::ssa_restitute::compute_call_restitute_mask;
 use crate::ssa_share::ShareLowerIndex;
+use crate::tail_lower::append_merge_params;
 
 #[derive(Clone, Copy)]
 enum FusedKind {
@@ -42,8 +40,10 @@ fn is_pure_unboxed_prefix_node(ctx: AnalysisCtx<'_>, nid: NodeId) -> bool {
     let Some(node) = ctx.zir.nodes.get(nid) else {
         return false;
     };
-    let nops = ctx.rc.node(nid);
-    if nops.is_some_and(|o| !o.pre.is_empty() || !o.post.is_empty())
+    if ctx
+        .rc
+        .node(nid)
+        .is_some_and(|o| !o.pre.is_empty() || !o.post.is_empty())
         || ctx.share.has_node_promotions(nid)
     {
         return false;
@@ -95,7 +95,7 @@ fn eval_pure_prefix_nodes<M: Module>(
     fwd_vals: &[SsaVal],
     nodes: &[NodeId],
 ) -> Result<(), CodegenError> {
-    let reg_params: Vec<ValueId> = fl
+    let reg_params = fl
         .mctx
         .zir
         .regions
@@ -201,18 +201,6 @@ fn find_flat_body_tail_node(
     Some((prefix.to_vec(), last_nid, kind))
 }
 
-fn append_merge_params(
-    b: &mut cranelift_frontend::FunctionBuilder<'_>,
-    blk: Block,
-    reprs: &[ValRepr],
-) {
-    let mut tys = Vec::with_capacity(reprs.len() * 2);
-    reprs.iter().for_each(|&r| r.push_block_types(&mut tys));
-    tys.into_iter().for_each(|ty| {
-        b.append_block_param(blk, ty);
-    });
-}
-
 /// Attempts to fuse an `ElseHandle` whose body ends in `ArrayGet` or `ArraySet`
 /// (with optional pure scalar prefix ops like `j - 1`) so the inline `FlatI64`/`FlatF64`
 /// fast path jumps directly to `merge_blk` with zero atom-dispatch checks.
@@ -229,10 +217,10 @@ pub(crate) fn try_emit_fused_else_flat_op<M: Module>(
         opt: fl.mctx.opt,
         share: &fl.mctx.share,
     };
-    let (Some((prefix, nid, kind)), Some(&out_repr)) = (
-        find_flat_body_tail_node(actx, body, outputs),
-        out_reprs.first(),
-    ) else {
+    let Some((prefix, nid, kind)) = find_flat_body_tail_node(actx, body, outputs) else {
+        return Ok(None);
+    };
+    let Some(&out_repr) = out_reprs.first() else {
         return Ok(None);
     };
     if matches!(kind, FusedKind::Get | FusedKind::BytesGet)
@@ -251,41 +239,6 @@ pub(crate) fn try_emit_fused_else_flat_op<M: Module>(
         FusedKind::Set => emit_fused_set(fl, nid, &inputs, out_repr, out_reprs, elide_bounds),
         FusedKind::BytesGet => emit_fused_bytes_get(fl, &inputs, out_repr, out_reprs, elide_bounds),
     }))
-}
-
-fn extract_fused_index(
-    b: &mut cranelift_frontend::FunctionBuilder<'_>,
-    idx_v: SsaVal,
-    elide_bounds: bool,
-) -> (Option<Value>, Value, bool) {
-    match idx_v {
-        SsaVal::I64(i) => (None, i, elide_bounds),
-        _ => {
-            let (it, ip) = box_to_word(b, idx_v);
-            (
-                Some(
-                    b.ins()
-                        .icmp_imm_s(IntCC::Equal, it, zed_rt::tag::INT as i64),
-                ),
-                ip,
-                false,
-            )
-        }
-    }
-}
-
-fn extract_fused_elem(
-    b: &mut cranelift_frontend::FunctionBuilder<'_>,
-    val_v: SsaVal,
-) -> FlatElemSsa {
-    match val_v {
-        SsaVal::I64(x) => FlatElemSsa::I64(x),
-        SsaVal::F64(x) => FlatElemSsa::F64(x),
-        _ => {
-            let (vt, vp) = box_to_word(b, val_v);
-            FlatElemSsa::Word(vt, vp)
-        }
-    }
 }
 
 fn emit_fused_get<M: Module>(
@@ -309,6 +262,14 @@ fn emit_fused_get<M: Module>(
         .and_then(|&v| fl.mctx.ext.active_frame_slots.flat_licm.lookup(v, out_repr));
     let fast_val = if let Some(h) = hoisted_arr {
         crate::ssa_flat_licm::emit_hoisted_flat_get(fl, h, idx_ok, idx_reg, out_repr, slow_blk)
+    } else if let Some(mh) = inputs
+        .first()
+        .and_then(|&v| fl.mctx.ext.hoisted_mut_flat_vecs.get(v))
+    {
+        crate::ssa_flat_mut_licm::guard_mut_flat_get(
+            fl, cp, mh, idx_ok, idx_reg, out_repr, elide, slow_blk,
+        );
+        emit_flat_get_load(&mut fl.builder, cp, idx_reg, mh.obj_tag, out_repr)
     } else {
         let hoisted = fl.mctx.ext.hoisted_flat_vecs.get(cp);
         if hoisted.is_none() {
@@ -343,9 +304,11 @@ fn emit_fused_set<M: Module>(
     out_reprs: &[ValRepr],
     elide_bounds: bool,
 ) -> (Block, Value, Value) {
-    let arr_v = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
-    let idx_v = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
-    let val_v = inputs.get(2).map_or(SsaVal::Unit, |&v| fl.val(v));
+    let (arr_v, idx_v, val_v) = (
+        inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v)),
+        inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v)),
+        inputs.get(2).map_or(SsaVal::Unit, |&v| fl.val(v)),
+    );
     let (idx_ok, idx_reg, elide) = extract_fused_index(&mut fl.builder, idx_v, elide_bounds);
     let elem = extract_fused_elem(&mut fl.builder, val_v);
     let mask = compute_call_restitute_mask(fl, nid);
@@ -355,20 +318,34 @@ fn emit_fused_set<M: Module>(
     let slow_blk = fl.builder.create_block();
     fl.builder.set_cold_block(slow_blk);
 
-    guard_heap_pre(&mut fl.builder, at, idx_ok, slow_blk);
-    guard_uniq_and_tag(&mut fl.builder, ap, elem, slow_blk);
-    let mf = MachMemFlags::trusted();
-    if !elide {
-        let len = fl.builder.ins().uload32(mf, ap, FLAT_LEN_OFF);
-        let in_b = fl.builder.ins().icmp(IntCC::UnsignedLessThan, idx_reg, len);
-        guard_step(&mut fl.builder, in_b, slow_blk);
+    let mut_h = matches!(elem, FlatElemSsa::I64(_) | FlatElemSsa::F64(_))
+        .then(|| {
+            inputs
+                .first()
+                .and_then(|&v| fl.mctx.ext.hoisted_mut_flat_vecs.get(v))
+        })
+        .flatten();
+    if let Some(mh) = mut_h {
+        crate::ssa_flat_mut_licm::guard_mut_flat_set(
+            fl, ap, mh, idx_ok, idx_reg, elem, elide, slow_blk,
+        );
+    } else {
+        guard_heap_pre(&mut fl.builder, at, idx_ok, slow_blk);
+        guard_uniq_and_tag(&mut fl.builder, ap, elem, slow_blk);
+        if !elide {
+            let len = fl
+                .builder
+                .ins()
+                .uload32(MachMemFlags::trusted(), ap, FLAT_LEN_OFF);
+            let in_b = fl.builder.ins().icmp(IntCC::UnsignedLessThan, idx_reg, len);
+            guard_step(&mut fl.builder, in_b, slow_blk);
+        }
     }
     let off = fl.builder.ins().ishl_imm_s(idx_reg, 3);
     let ptr = fl.builder.ins().iadd(ap, off);
     emit_flat_elem_store(&mut fl.builder, ptr, elem);
     let fast_out = convert_repr(&mut fl.builder, SsaVal::Word(at, ap), out_repr);
     jump_ssa(&mut fl.builder, merge_blk, fast_out);
-
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
     let (bt, bp) = call_array_set_slow_word(fl, mask, at, ap, idx_v, val_v);
@@ -390,11 +367,10 @@ fn trivial_select_branch_result(ctx: AnalysisCtx<'_>, rid: RegionId) -> Option<V
         if !is_pure_unboxed_prefix_node(ctx, nid) {
             return None;
         }
-        let is_lp = matches!(
+        non_load += usize::from(!matches!(
             ctx.zir.nodes.get(nid).map(|n| n.kind),
             Some(NodeKind::LoadParam { .. })
-        );
-        non_load += usize::from(!is_lp);
+        ));
         if non_load > 3 {
             return None;
         }
@@ -468,32 +444,8 @@ pub(crate) fn try_emit_select_gamma<M: Module>(
     }))
 }
 
-/// Returns `true` when `vid` is a non-tainted, non-fresh-alloc `ZirType::Array(_)`.
-#[must_use]
-pub(crate) fn is_guaranteed_heap_array(
-    opt: &crate::proof_opts::ModuleOptPlan,
-    zir: &ZirModule,
-    vid: ValueId,
-) -> bool {
-    let ok = opt.enabled
-        && !opt.atom_tainted.get(vid.index()).copied().unwrap_or(true)
-        && matches!(zir.edge_fact(vid).map(|f| &f.ty), Some(ZirType::Array(_)));
-    if !ok {
-        return false;
-    }
-    if let Some(d) = zir.values.get(vid)
-        && let ValueOrigin::NodeOutput { node, .. } = d.origin
-        && let Some(n) = zir.nodes.get(node)
-    {
-        return !matches!(
-            n.kind,
-            NodeKind::Prim(
-                PrimOp::ArrayMake | PrimOp::ArrayPush | PrimOp::ArraySlice | PrimOp::ArrayConcat
-            )
-        );
-    }
-    true
-}
+pub(crate) use crate::ssa_flat_push::is_guaranteed_heap_array;
+use crate::ssa_flat_push::{extract_fused_elem, extract_fused_index};
 
 #[cfg(test)]
 #[path = "ssa_flat_else_tests.rs"]

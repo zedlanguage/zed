@@ -207,6 +207,52 @@ fn alias_params(
     }
 }
 
+pub(crate) fn is_gamma_invariant_carried(zir: &ZirModule, pvid: ValueId, start: ValueId) -> bool {
+    let mut stack = vec![start];
+    let mut visited: FastHashSet<ValueId> = FastHashSet::default();
+    while let Some(v) = stack.pop() {
+        if v == pvid {
+            continue;
+        }
+        if !visited.insert(v) {
+            continue;
+        }
+        let Some(def) = zir.values.get(v) else {
+            return false;
+        };
+        let zed_zir::ValueOrigin::NodeOutput {
+            node,
+            index: output_index,
+        } = def.origin
+        else {
+            return false;
+        };
+        let Some(n) = zir.nodes.get(node) else {
+            return false;
+        };
+        let NodeKind::Gamma { branches } = n.kind else {
+            return false;
+        };
+        let Some(brs) = zir.gamma_branches(branches) else {
+            return false;
+        };
+        if brs.is_empty() {
+            return false;
+        }
+        let slot = output_index as usize;
+        for &br in brs {
+            let Some(breg) = zir.regions.get(br) else {
+                return false;
+            };
+            let Some(&br_res) = breg.results.get(slot) else {
+                return false;
+            };
+            stack.push(br_res);
+        }
+    }
+    true
+}
+
 fn collect_theta_hoist_candidates(
     zir: &ZirModule,
     body: RegionId,
@@ -221,7 +267,7 @@ fn collect_theta_hoist_candidates(
     for (k, ((&pvid, &init_v), &next_v)) in
         body_params.iter().zip(inputs).zip(next_carried).enumerate()
     {
-        if next_v == pvid {
+        if is_gamma_invariant_carried(zir, pvid, next_v) {
             inv_params.insert(pvid, (init_v, k));
         }
     }
@@ -251,7 +297,7 @@ fn collect_theta_hoist_candidates(
         };
         if !zir
             .edge_fact(pre_vid)
-            .is_some_and(|f| matches!(f.ty, ZirType::Array(_)))
+            .is_some_and(|f| matches!(&f.ty, ZirType::Array(_)) || matches!(&f.ty, ZirType::Union(arms) if arms.iter().any(|a| matches!(a, ZirType::Array(_)))))
         {
             continue;
         }

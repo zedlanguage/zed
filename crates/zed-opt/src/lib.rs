@@ -23,6 +23,8 @@ pub mod bv_peephole;
 pub mod contify_scc;
 mod contify_scc_analyze;
 mod contify_scc_clone;
+#[cfg(test)]
+mod contify_scc_cov_tests;
 mod contify_scc_lower;
 mod contify_scc_lower_sm;
 mod contify_scc_slots;
@@ -56,6 +58,8 @@ mod inline_small_clone;
 mod inline_small_else;
 #[cfg(test)]
 mod inline_small_tests;
+/// Forward `O(V + E)` integer-interval `EdgeFact` tightening (`Wave O21`).
+pub mod int_interval_prop;
 pub use inline_small::{
     DEFAULT_MAX_GAMMA_PER_CALLEE, DEFAULT_MAX_INLINE_NODES, InlineSmallConfig, InlineSmallStats,
     inline_small_helpers,

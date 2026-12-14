@@ -327,14 +327,30 @@ where
 {
     let slp_plan = build_region_slp_plan(fl.mctx, rid, node_order, tail_nid);
     let mut slp_state = RegionSlpState::default();
-    for (pos, &nid) in node_order.iter().enumerate() {
+    let mut pos = 0;
+    while pos < node_order.len() {
+        let nid = node_order[pos];
         emit_scheduled_slp_packs(fl, &slp_plan, &mut slp_state, pos);
         if slp_plan.is_packed_node(nid) {
+            pos += 1;
             continue;
+        }
+        if pos + 1 < node_order.len() {
+            let next_nid = node_order[pos + 1];
+            if tail_nid != Some(nid)
+                && tail_nid != Some(next_nid)
+                && !slp_plan.is_packed_node(next_nid)
+                && crate::ssa_gamma_fuse::try_emit_fused_same_cond_gammas(fl, rid, nid, next_nid)?
+            {
+                emit_scheduled_slp_packs(fl, &slp_plan, &mut slp_state, pos + 1);
+                pos += 2;
+                continue;
+            }
         }
         if lower_one(fl, nid)? {
             return Ok(true);
         }
+        pos += 1;
     }
     emit_scheduled_slp_packs(fl, &slp_plan, &mut slp_state, node_order.len());
     Ok(false)

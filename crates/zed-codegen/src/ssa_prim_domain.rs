@@ -174,10 +174,20 @@ pub(crate) fn try_emit_domain_div_mod<M: Module>(
         return None;
     }
     if a_lo.is_some_and(|al| al >= 0) && b_lo.is_some_and(|bl| bl > 0) {
+        if let Some(d) = const_i64_value(fl, b_vid)
+            && d > 0
+            && let Some(v) = if is_div {
+                crate::ssa_fast_div::emit_const_euclid_div(fl, a, d, true)
+            } else {
+                crate::ssa_fast_div::emit_const_euclid_mod_pos(fl, a, d, true)
+            }
+        {
+            return Some(SsaVal::I64(v));
+        }
         return Some(SsaVal::I64(if is_div {
-            fl.builder.ins().sdiv(a, b)
+            fl.builder.ins().udiv(a, b)
         } else {
-            fl.builder.ins().srem(a, b)
+            fl.builder.ins().urem(a, b)
         }));
     }
     None

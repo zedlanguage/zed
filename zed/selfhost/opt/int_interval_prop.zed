@@ -1,0 +1,60 @@
+//! Closed `i64` integer interval propagation across ZIR `Const`, `Prim`, `Gamma`, and `ElseHandle` nodes
+//! (`Wave O21`).
+//!
+//! Mirrors: `crates/zed-opt/src/int_interval_prop.rs` in pure `SyntaxMode::DotAssign` Zed.
+
+import zir.ir_ops.{PrimOp};
+
+/// Inclusive signed `i64` interval `[lo, hi]`.
+struct IntInterval { lo: int, hi: int }
+
+/// Signed `i64` minimum (`-2^63`).
+i64_min_bound() -> int = -9223372036854775808;
+
+/// Signed `i64` maximum (`2^63 - 1`).
+i64_max_bound() -> int = 9223372036854775807;
+
+/// Returns `true` when [iv] fits completely inside signed 64-bit integer range.
+interval_fits_i64(iv: IntInterval) -> bool = iv.lo >= i64_min_bound()
+  && iv.hi <= i64_max_bound()
+  && iv.lo <= iv.hi;
+
+/// Returns the tightest closed join of two non-empty intervals [a] and [b].
+interval_join(a: IntInterval, b: IntInterval) -> IntInterval = IntInterval(
+  lo: if a.lo < b.lo then a.lo else b.lo,
+  hi: if a.hi > b.hi then a.hi else b.hi,
+);
+
+/// Computes sound closed `i64` interval bounds for binary [op] applied to [a] and [b].
+prim_binary_interval(op: PrimOp, a: IntInterval, b: IntInterval) -> #none | #some(IntInterval) {
+  cand = match op {
+    #add -> #some(IntInterval(lo: a.lo + b.lo, hi: a.hi + b.hi)),
+    #sub -> #some(IntInterval(lo: a.lo - b.hi, hi: a.hi - b.lo)),
+    #mul -> {
+      p0 = a.lo * b.lo;
+      p1 = a.lo * b.hi;
+      p2 = a.hi * b.lo;
+      p3 = a.hi * b.hi;
+      lo01 = if p0 < p1 then p0 else p1;
+      lo23 = if p2 < p3 then p2 else p3;
+      hi01 = if p0 > p1 then p0 else p1;
+      hi23 = if p2 > p3 then p2 else p3;
+      #some(IntInterval(lo: if lo01 < lo23 then lo01 else lo23, hi: if hi01 > hi23 then hi01 else hi23))
+    },
+    #div -> if b.lo > 0 && b.hi > 0 {
+      d_lo = if a.lo >= 0 then b.hi else b.lo;
+      d_hi = if a.hi >= 0 then b.lo else b.hi;
+      q_lo = a.lo div d_lo else #divByZero -> 0;
+      q_hi = a.hi div d_hi else #divByZero -> 0;
+      #some(IntInterval(lo: q_lo, hi: q_hi))
+    } else { #none },
+    #mod -> if b.lo > 0 then #some(IntInterval(lo: 0, hi: b.hi - 1)) else #none,
+    #bitAnd -> if a.lo >= 0 && b.lo >= 0 {
+      #some(IntInterval(lo: 0, hi: if a.hi < b.hi then a.hi else b.hi))
+    } else if b.lo >= 0 { #some(IntInterval(lo: 0, hi: b.hi)) } else if a.lo >= 0 {
+      #some(IntInterval(lo: 0, hi: a.hi))
+    } else { #none },
+    _ -> #none,
+  };
+  match cand { #some(iv) -> if interval_fits_i64(iv) then #some(iv) else #none, #none -> #none }
+}

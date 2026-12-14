@@ -370,7 +370,7 @@ pub(crate) fn lower_region_outcome<M: Module>(
     Ok(RegionOutcome::Value(fl.vals(&region_results)))
 }
 
-fn lower_node<M: Module>(
+pub(crate) fn lower_node<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     rid: RegionId,
     nid: NodeId,

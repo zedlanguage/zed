@@ -7,8 +7,9 @@ use zed_ds::DenseMap;
 use zed_num::{CanonF32, CanonF64, Int};
 use zed_span::Span;
 use zed_zir::{
-    AliasClass, ConstVal, EdgeFact, ElseArm, FuncDef, FuncId, ModuleBuilder, Node, NodeId,
-    NodeKind, ParamSpec, Region, RegionId, ValueId, ValueRepr, ZirError, ZirModule, ZirType,
+    AliasClass, ConstVal, DomainSummary, EdgeFact, ElseArm, FuncDef, FuncId, IntInterval,
+    ModuleBuilder, Node, NodeId, NodeKind, ParamSpec, Region, RegionId, ValueId, ValueRepr,
+    ZirError, ZirModule, ZirType,
 };
 
 pub(crate) fn get_region(module: &ZirModule, rid: RegionId) -> Result<&Region, ZirError> {
@@ -286,7 +287,10 @@ pub(crate) fn state_tag_fact(member_count: usize) -> EdgeFact {
     if member_count == 2 {
         EdgeFact::typed(ZirType::Bool)
     } else {
-        EdgeFact::typed(ZirType::Int)
+        let hi = i64::try_from(member_count.saturating_sub(1)).unwrap_or(i64::MAX);
+        EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+            IntInterval::closed(Int::from(0), Int::from(hi)),
+        ))
     }
 }
 
@@ -303,9 +307,11 @@ pub(crate) fn emit_state_const(
             EdgeFact::typed(ZirType::Bool),
         )
     } else {
+        let k = i64::try_from(state_idx).unwrap_or(0);
+        let iv = IntInterval::closed(Int::from(k), Int::from(k));
         (
-            ConstVal::Int(Int::from(i64::try_from(state_idx).unwrap_or(0))),
-            EdgeFact::typed(ZirType::Int),
+            ConstVal::Int(Int::from(k)),
+            EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(iv)),
         )
     };
     Ok(b.emit_const(rid, cv, fact, span)?.1)
@@ -316,7 +322,7 @@ pub(crate) fn widened_exit_facts(res_facts: &[EdgeFact]) -> Vec<EdgeFact> {
         .iter()
         .map(|f| {
             if f.value_repr() == ValueRepr::UnboxedScalar {
-                EdgeFact::typed(f.ty.clone())
+                crate::contify_scc_slots::clean_slot_fact(Some(f))
             } else {
                 EdgeFact::typed(ZirType::Union(vec![f.ty.clone(), ZirType::Unit]))
             }
@@ -333,7 +339,23 @@ pub(crate) fn emit_sentinel(
     let (cv, cf) = match &fact.ty {
         ZirType::Unit => (ConstVal::Unit, EdgeFact::typed(ZirType::Unit)),
         ZirType::Bool => (ConstVal::Bool(false), EdgeFact::typed(ZirType::Bool)),
-        ZirType::Int => (ConstVal::Int(Int::from(0)), EdgeFact::typed(ZirType::Int)),
+        ZirType::Int => {
+            if fact.value_repr() == ValueRepr::UnboxedScalar {
+                let k = fact
+                    .domain
+                    .as_ref()
+                    .and_then(|d| d.interval.as_ref())
+                    .and_then(|iv| iv.lo.as_ref()?.to_i64())
+                    .unwrap_or(0);
+                let iv = IntInterval::closed(Int::from(k), Int::from(k));
+                (
+                    ConstVal::Int(Int::from(k)),
+                    EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(iv)),
+                )
+            } else {
+                (ConstVal::Int(Int::from(0)), EdgeFact::typed(ZirType::Int))
+            }
+        }
         ZirType::F64 => (
             ConstVal::F64(CanonF64::new(0.0)),
             EdgeFact::typed(ZirType::F64),

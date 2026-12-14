@@ -73,7 +73,8 @@ pub(crate) fn try_emit_word_small_int_binop<M: Module>(
     let (a, b) = match vals {
         [a @ SsaVal::Word(_, _), b @ SsaVal::I64(_)]
         | [a @ SsaVal::I64(_), b @ SsaVal::Word(_, _)]
-        | [a @ SsaVal::Word(_, _), b @ SsaVal::Word(_, _)] => (*a, *b),
+        | [a @ SsaVal::Word(_, _), b @ SsaVal::Word(_, _)]
+        | [a @ SsaVal::I64(_), b @ SsaVal::I64(_)] => (*a, *b),
         _ => return None,
     };
     let raw_op = prim_opcode(op).ok()?;
@@ -81,16 +82,18 @@ pub(crate) fn try_emit_word_small_int_binop<M: Module>(
     let (bt, bp) = box_to_word(&mut fl.builder, b);
     let fast_ok = emit_small_int_tag_guard(fl, a, b)?;
 
-    let fast_blk = fl.builder.create_block();
     let slow_blk = fl.builder.create_block();
     let join_blk = fl.builder.create_block();
     fl.builder.set_cold_block(slow_blk);
     fl.builder.append_block_param(join_blk, types::I64);
     fl.builder.append_block_param(join_blk, types::I64);
 
-    fl.builder.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
-    fl.builder.switch_to_block(fast_blk);
-    fl.builder.seal_block(fast_blk);
+    if let Some(cond) = fast_ok {
+        let fast_blk = fl.builder.create_block();
+        fl.builder.ins().brif(cond, fast_blk, &[], slow_blk, &[]);
+        fl.builder.switch_to_block(fast_blk);
+        fl.builder.seal_block(fast_blk);
+    }
     emit_fast_body(fl, op, ap, bp, slow_blk, join_blk);
 
     fl.builder.switch_to_block(slow_blk);
@@ -193,20 +196,21 @@ fn emit_small_int_tag_guard<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     a: SsaVal,
     b: SsaVal,
-) -> Option<Value> {
+) -> Option<Option<Value>> {
     let i_tag = tag::INT as i64;
     match (a, b) {
+        (SsaVal::I64(_), SsaVal::I64(_)) => Some(None),
         (SsaVal::Word(ta, _), SsaVal::I64(_)) => {
-            Some(fl.builder.ins().icmp_imm_s(IntCC::Equal, ta, i_tag))
+            Some(Some(fl.builder.ins().icmp_imm_s(IntCC::Equal, ta, i_tag)))
         }
         (SsaVal::I64(_), SsaVal::Word(tb, _)) => {
-            Some(fl.builder.ins().icmp_imm_s(IntCC::Equal, tb, i_tag))
+            Some(Some(fl.builder.ins().icmp_imm_s(IntCC::Equal, tb, i_tag)))
         }
         (SsaVal::Word(ta, _), SsaVal::Word(tb, _)) => {
             let da = fl.builder.ins().bxor_imm_u(ta, i_tag);
             let db = fl.builder.ins().bxor_imm_u(tb, i_tag);
             let both = fl.builder.ins().bor(da, db);
-            Some(fl.builder.ins().icmp_imm_s(IntCC::Equal, both, 0))
+            Some(Some(fl.builder.ins().icmp_imm_s(IntCC::Equal, both, 0)))
         }
         _ => None,
     }

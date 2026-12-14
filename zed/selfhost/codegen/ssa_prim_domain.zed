@@ -183,16 +183,19 @@ try_emit_domain_div_mod_ir(
       _ -> #none,
     }
   } else if a_nonneg && b_pos {
-    match op {
-      #div -> {
-        (f1, q) = ir_emit1(f, "sdiv", #i64, [a_reg, b_reg], 0, "");
-        #some(convert_repr_ir(f1, #i64Reg(q), out_repr))
-      },
-      #mod -> {
-        (f1, r) = ir_emit1(f, "srem", #i64, [a_reg, b_reg], 0, "");
-        #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
-      },
-      _ -> #none,
+    has_pos_const = match const_d { #some(d) -> d > 0, #none -> false };
+    if has_pos_const { #none } else {
+      match op {
+        #div -> {
+          (f1, q) = ir_emit1(f, "udiv", #i64, [a_reg, b_reg], 0, "");
+          #some(convert_repr_ir(f1, #i64Reg(q), out_repr))
+        },
+        #mod -> {
+          (f1, r) = ir_emit1(f, "urem", #i64, [a_reg, b_reg], 0, "");
+          #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+        },
+        _ -> #none,
+      }
     }
   } else {
     exact_div = match const_d {

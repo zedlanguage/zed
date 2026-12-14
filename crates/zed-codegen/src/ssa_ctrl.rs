@@ -67,7 +67,6 @@ pub(crate) fn emit_gamma_outcome<M: Module>(
     let (&sel_vid, fwd_vids) = crate::need(inputs.split_first(), "gamma missing selector")?;
     let fwd_vals = fl.vals(fwd_vids);
     let out_reprs: Vec<ValRepr> = outputs.iter().map(|&v| fl.mctx.opt.repr(v)).collect();
-
     if let Some(chosen) = opt.static_gamma_branch
         && let Some(&br_rid) = br_ids.get(chosen)
     {
@@ -82,7 +81,6 @@ pub(crate) fn emit_gamma_outcome<M: Module>(
             )),
         };
     }
-
     if br_ids.len() == 2
         && let Some(res) = crate::match_gen::try_emit_gamma_switch_chain(
             fl, sel_vid, fwd_vids, br_ids[0], br_ids[1], outputs, &out_reprs, in_tail,
@@ -146,6 +144,11 @@ pub fn emit_theta<M: Module>(
     inputs: &[ValueId],
     outputs: &[ValueId],
 ) -> Result<Vec<SsaVal>, CodegenError> {
+    if let Some(res) =
+        crate::ssa_theta_dispatch::try_emit_state_machine_theta(fl, body, inputs, outputs)?
+    {
+        return Ok(res);
+    }
     let body_params = fl
         .mctx
         .zir
@@ -158,6 +161,8 @@ pub fn emit_theta<M: Module>(
     let fp_scope =
         crate::ssa_o15b_push::setup_theta_prealloc(fl, body, inputs, &body_params, &mut init_vals);
     let licm_arr = crate::ssa_flat_licm::hoist_theta_flat_arrays(fl, body);
+    let mut_licm =
+        crate::ssa_flat_mut_licm::hoist_theta_mut_flat_headers(fl, body, &body_params, &init_vals);
     let mut licm = hoist_theta_flat_headers(fl, body, &body_params, inputs, &init_vals);
     let header_blk = fl.builder.create_block();
     append_merge_params(&mut fl.builder, header_blk, &param_reprs);
@@ -186,6 +191,7 @@ pub fn emit_theta<M: Module>(
     let body_res = crate::ssa_gen::try_lower_theta_gen(fl, body, &body_params)
         .map_or_else(|| lower_region(fl, body), Ok);
     fl.mctx.ext.theta_depth -= 1;
+    mut_licm.restore(fl);
     licm.restore(fl);
     crate::ssa_o15b_push::restore_theta_scopes(fl, licm_arr, fp_scope);
     let body_res = body_res?;
@@ -210,9 +216,7 @@ pub fn emit_theta<M: Module>(
     unpack_block_results(&fl.builder, exit_blk, &out_reprs)
 }
 
-/// Lowers `NodeKind::ElseHandle` by evaluating `body`, inspecting whether its
-/// result is a user/failure atom, and dispatching to the matching handler arm or
-/// `default_arm` (passing the caught failure atom owned as `params[0]`).
+/// Lowers `NodeKind::ElseHandle` with atom-tag dispatch to handler arms or `default_arm`.
 pub fn emit_else_handle<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     parent_rid: RegionId,
@@ -463,12 +467,10 @@ pub fn emit_direct_apply<M: Module>(
     inputs: &[ValueId],
     outputs: &[ValueId],
 ) -> Result<Vec<SsaVal>, CodegenError> {
-    if let Some(res) =
-        crate::intrinsics_emit::try_emit_intrinsic_apply(fl, nid, fid, inputs, outputs)?
-    {
-        return Ok(res);
+    match crate::intrinsics_emit::try_emit_intrinsic_apply(fl, nid, fid, inputs, outputs)? {
+        Some(res) => Ok(res),
+        None => emit_direct_apply_call(fl, nid, fid, inputs, outputs),
     }
-    emit_direct_apply_call(fl, nid, fid, inputs, outputs)
 }
 
 pub(crate) fn emit_direct_apply_call<M: Module>(

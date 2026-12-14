@@ -10,8 +10,6 @@ pub mod closure_gen;
 mod closure_gen_entry;
 pub mod code_inspect;
 pub mod coll_ops;
-#[cfg(test)]
-mod coll_ops_o15c_tests;
 pub mod dwarf5;
 mod dwarf5_read;
 pub mod ffi_call;
@@ -140,9 +138,12 @@ mod ssa_flat_header_licm;
 mod ssa_flat_licm;
 mod ssa_flat_map;
 mod ssa_flat_mut;
+mod ssa_flat_mut_licm;
+mod ssa_flat_push;
 mod ssa_flat_vec;
 #[cfg(test)]
 mod ssa_flat_vec_tests;
+mod ssa_gamma_fuse;
 pub mod ssa_gen;
 mod ssa_loop_prealloc;
 /// Native Cranelift SIMD (`I64X2` / `I32X4`) and `HeartbeatScheduler` parallel
@@ -192,6 +193,8 @@ mod ssa_slp;
 mod ssa_small_inline;
 mod ssa_stack_fast;
 mod ssa_str_fast;
+mod ssa_theta_dispatch;
+mod ssa_theta_thread;
 mod ssa_user_grammar;
 pub mod ssa_vec_backends;
 mod str_ops;
@@ -495,12 +498,5 @@ pub(crate) fn invoke_simd_jit_6(
         entry(in0, in1, out0, out1, arg0, arg1)
     }
 }
-
 #[cfg(test)]
-mod wave_o15_cov_tests;
-#[cfg(test)]
-mod wave_o15_cov_tests_b;
-#[cfg(test)]
-mod wave_o15_cov_tests_c;
-#[cfg(test)]
-mod wave_o15_cov_tests_d;
+mod wave_o21_cov_tests_a;

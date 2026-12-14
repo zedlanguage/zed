@@ -1,0 +1,60 @@
+//! State-machine `Theta` direct CFG jump threading, 1-register static-array `HeapPtr` carrying,
+//! same-condition adjacent `Gamma` fusion, and preheader mutable flat-vector guard descriptors (`Wave O21`).
+//!
+//! Mirrors: `crates/zed-codegen/src/ssa_theta_dispatch.rs`, `ssa_theta_thread.rs`, `ssa_gamma_fuse.rs`,
+//! `ssa_flat_mut_licm.rs`, and `ssa_flat_push.rs`.
+
+import codegen.abi_map.{ValRepr};
+
+/// Maximum carried parameter count eligible for preheader mutable flat-vector header hoisting (avoids
+/// introducing stack spills in high-register-pressure state machines).
+mut_flat_licm_max_params() -> int = 8;
+
+/// Sentinel odd pointer (`1`) recorded by `emit_preheader_mut_flat_guard` when uniqueness/flat check fails
+/// (never equals any 8-byte-aligned heap pointer).
+mut_flat_fail_sentinel() -> int = 1;
+
+/// Classification of one carried slot in a state-machine `Theta` loop.
+type SmSlotKind = #stateTag | #invariant | #exitOnly | #active | #activeHeapOnly;
+
+/// Classifies a carried `Theta` parameter slot [slot_idx] into its Wave O21 state-machine carrying mode.
+classify_sm_slot(
+  slot_idx: int,
+  is_inv: bool,
+  is_exit_only: bool,
+  repr: ValRepr,
+  guaranteed_heap_array: bool,
+) -> SmSlotKind = if slot_idx == 0 { #stateTag } else if is_inv { #invariant } else if is_exit_only {
+  #exitOnly
+} else if guaranteed_heap_array { match repr { #boxedWord -> #activeHeapOnly, _ -> #active } } else {
+  #active
+};
+
+/// Returns the number of Cranelift SSA registers carried across state-machine block headers for [kind].
+sm_slot_reg_count(kind: SmSlotKind, repr: ValRepr) -> int = match kind {
+  #stateTag -> 0,
+  #invariant -> 0,
+  #exitOnly -> 0,
+  #activeHeapOnly -> 1,
+  #active -> match repr { #boxedWord -> 2, #unboxedUnit -> 0, _ -> 1 },
+};
+
+/// Returns `true` when two adjacent binary `Gamma` nodes sharing selector IDs [sel1] and [sel2] with
+/// intervening RC op counts [post1_ops] and [pre2_ops] qualify for same-condition `Gamma` fusion.
+can_fuse_same_cond_gammas(
+  opt_enabled: bool,
+  sel1: int,
+  sel2: int,
+  sel_is_bool: bool,
+  post1_ops: int,
+  pre2_ops: int,
+) -> bool = opt_enabled && sel1 == sel2 && sel_is_bool && post1_ops == 0 && pre2_ops == 0;
+
+/// Returns `true` when a `Theta` loop with [param_count] carried parameters and [has_set] in-place `ArraySet`
+/// sites qualifies for preheader mutable flat-vector uniqueness/header hoisting.
+mut_flat_licm_eligible(
+  opt_enabled: bool,
+  param_count: int,
+  has_set: bool,
+  disqualified: bool,
+) -> bool = opt_enabled && param_count <= mut_flat_licm_max_params() && has_set && !disqualified;

@@ -2,7 +2,8 @@
 
 use zed_ds::Id;
 use zed_hash::FastHashSet;
-use zed_zir::{EdgeFact, FuncId, ValueRepr, ZirModule, ZirType};
+use zed_num::Int;
+use zed_zir::{DomainSummary, EdgeFact, FuncId, IntInterval, ValueRepr, ZirModule, ZirType};
 
 use crate::contify_scc_analyze::FuncTailInfo;
 
@@ -117,11 +118,13 @@ pub(crate) fn build_shared_slots(
         let mut mapping = Vec::with_capacity(reg.params.len());
         for &pv in &reg.params {
             let fact = clean_slot_fact(module.edge_fact(pv));
+            let repr = fact.value_repr();
             let reuse = slots
                 .iter()
                 .enumerate()
-                .position(|(idx, sf)| !used[idx] && sf.ty == fact.ty);
+                .position(|(idx, sf)| !used[idx] && sf.ty == fact.ty && sf.value_repr() == repr);
             if let Some(slot_idx) = reuse {
+                slots[slot_idx] = join_slot_fact(&slots[slot_idx], &fact);
                 used[slot_idx] = true;
                 mapping.push(slot_idx);
             } else {
@@ -148,5 +151,49 @@ pub(crate) fn build_shared_slots(
 }
 
 pub(crate) fn clean_slot_fact(fact: Option<&EdgeFact>) -> EdgeFact {
-    EdgeFact::typed(fact.map_or(ZirType::Unknown, |f| f.ty.clone()))
+    let Some(f) = fact else {
+        return EdgeFact::typed(ZirType::Unknown);
+    };
+    let mut out = EdgeFact::typed(f.ty.clone());
+    if f.ty == ZirType::Int
+        && let Some((lo, hi)) = closed_i64_interval(f)
+    {
+        out = out.with_domain(DomainSummary::from_interval(IntInterval::closed(
+            Int::from(lo),
+            Int::from(hi),
+        )));
+    }
+    out
+}
+
+fn closed_i64_interval(f: &EdgeFact) -> Option<(i64, i64)> {
+    let dom = f.domain.as_ref()?;
+    if let Some(iv) = dom.interval.as_ref()
+        && let (Some(lo), Some(hi)) = (iv.lo.as_ref()?.to_i64(), iv.hi.as_ref()?.to_i64())
+    {
+        return Some((lo, hi));
+    }
+    if let Some(fs) = dom.finite_set.as_ref()
+        && let (Some(lo), Some(hi)) = (
+            fs.first().and_then(Int::to_i64),
+            fs.last().and_then(Int::to_i64),
+        )
+    {
+        return Some((lo, hi));
+    }
+    None
+}
+
+fn join_slot_fact(a: &EdgeFact, b: &EdgeFact) -> EdgeFact {
+    let mut out = EdgeFact::typed(a.ty.clone());
+    if a.ty == ZirType::Int
+        && let (Some((alo, ahi)), Some((blo, bhi))) =
+            (closed_i64_interval(a), closed_i64_interval(b))
+    {
+        out = out.with_domain(DomainSummary::from_interval(IntInterval::closed(
+            Int::from(alo.min(blo)),
+            Int::from(ahi.max(bhi)),
+        )));
+    }
+    out
 }
