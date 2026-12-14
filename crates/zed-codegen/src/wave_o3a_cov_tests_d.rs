@@ -11,7 +11,7 @@ use zed_span::Span;
 use zed_zir::{
     ApplyTarget, ConstVal, DomainSummary, EdgeFact, FuncId, IntInterval, ModuleBuilder, ParamSpec,
     PrimOp, RegionId, RegionKind, TYPE_TEST_SPEC_MAGIC, TypeTestCarrier, TypeTestNode,
-    TypeTestSpec, ValueId, ZirError, ZirModule, ZirType, plan_module_rc,
+    TypeTestSpec, ValueId, ZirError, ZirType, plan_module_rc,
 };
 
 use crate::abi_map::{AtomTable, ValRepr};
@@ -159,7 +159,7 @@ fn ssa_niche_pair_covers_get_reuse_tail_rc_stack_guard_aot_and_is_node() -> Test
     let raw = bdr.ins().iconst(types::I64, 16);
     let _ = emit_niched_is_node(&mut bdr, raw);
     bdr.ins().return_(&[]);
-    bdr.finalize();
+    bdr.finalize(crate::host_isa(OptLevel::Fast).unwrap().frontend_config());
 
     let mut names = Interner::new();
     let leaf = names.intern("leaf");
@@ -192,7 +192,7 @@ fn ssa_niche_pair_covers_get_reuse_tail_rc_stack_guard_aot_and_is_node() -> Test
     let opt = analyze_module_opts(&zir, &rc, true);
     assert!(
         opt.val_reprs
-            .iter_enumerated()
+            .iter()
             .any(|(_, r)| matches!(r, ValRepr::NichedPtr(_)))
     );
     let clif = dump_module_clif(&zir, &rc, atoms, OptLevel::Speed, true)?;
