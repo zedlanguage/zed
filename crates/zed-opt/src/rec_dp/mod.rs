@@ -5,16 +5,16 @@
 //! parameters forwarded unchanged) into loops, fail-closed:
 //!
 //! - **Mode 1** (`d == 1`, linear constant-coefficient, `L <= 4`): exact
-//!   `O(L^3 log n)` companion-matrix squaring ([`lower_matrix`]).
+//!   `O(L^3 log n)` companion-matrix squaring (`lower_matrix`).
 //! - **Mode 2** (`d == 1`, general, `L <= 8`): `O(n)`-time `L`-register rolling
-//!   `Theta` ([`lower_1d`]).
+//!   `Theta` (`lower_1d`).
 //! - **Mode 3** (`d >= 2`): lexicographic nested `Theta` over the reachable box
 //!   with an outer-axis slab ring and a certified `d`-dimensional
-//!   `ThetaWavefrontSpec` ([`lower_nd`]).
+//!   `ThetaWavefrontSpec` (`lower_nd`).
 //!
 //! The dependence cone is certified by [`affine_wf`] (primitive separating
 //! normal + unimodular non-negative shear). Base-case anchors are proven by an
-//! exact decision procedure over guard atoms ([`guard`]); inputs outside the
+//! exact decision procedure over guard atoms (`guard`); inputs outside the
 //! anchored domain take either a provable base path or the original recursion
 //! (exact semantics for every input, including negative coordinates).
 

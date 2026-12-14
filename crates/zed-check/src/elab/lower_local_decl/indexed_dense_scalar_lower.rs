@@ -51,7 +51,7 @@ pub(super) fn lower_scalar_ring_1d(
             .iter()
             .find(|&&(c, _)| Some(c) == at)
             .map(|&(_, v)| v)
-            .ok_or_else(|| ElabError::UnsupportedExpr {
+            .ok_or(ElabError::UnsupportedExpr {
                 kind: "scalar ring register without base clause",
                 span,
             })?;

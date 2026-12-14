@@ -98,7 +98,8 @@ fn affine_wavefront_1d_and_2d_cones_and_det_pm1() {
         &[2, 1],
     );
     assert_certified_shape(2, &[vec![1, 1], vec![0, 1], vec![1, -1]], &[2, 1]);
-    assert_certified_shape(2, &[vec![1, 2], vec![2, 1], vec![-1, 3]], &[2, 3]);
+    assert_certified_shape(2, &[vec![1, 2], vec![2, 1], vec![-1, 3]], &[0, 1]);
+    assert_certified_shape(2, &[vec![2, -1], vec![-1, 1]], &[2, 3]);
 }
 
 #[test]
@@ -149,6 +150,16 @@ fn affine_wavefront_3d_4d_sum_and_simplex_and_box_slices() {
             vec![1, -1, 0, 0],
             vec![0, 1, -1, 0],
             vec![0, 0, 1, 0],
+            vec![0, 0, 0, 1],
+        ],
+        &[3, 2, 1, 1],
+    );
+    assert_certified_shape(
+        4,
+        &[
+            vec![1, -1, 0, 0],
+            vec![0, 1, -1, 0],
+            vec![0, 0, 1, -1],
             vec![0, 0, 0, 1],
         ],
         &[4, 3, 2, 1],
