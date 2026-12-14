@@ -393,10 +393,8 @@ fn run_unsupported_table_path(
     interner: &Interner,
     table: &'static str,
     level: MiddleEndLevel,
-    early_opt: Option<ZirModule>,
     mut report: MiddleEndReport,
 ) -> Result<MiddleEndOutput, DriverError> {
-    let _ = early_opt;
     if table == "cryptosafe_funcs" {
         validate_cryptosafe_entries(module)?;
         let fast = validate_cryptosafe_fast_path(host_target_kind())?;
