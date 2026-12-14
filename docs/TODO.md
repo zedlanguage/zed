@@ -270,3 +270,43 @@ Curated external software systems and architectures to consult for `libzed` desi
   - **XLA-class whole-graph fusion with `< 1 MB` AOT footprint:** Zero interpreter/tracer overhead, Ozaki II high-precision Tensor Core GEMM lowering, exact balanced-tree reductions, and certified `FPTaylor` numerical error bounds.
 - **CPU & GPU benchmark targets (`ZedPL/zed-benchmarks`):**
   - Staged ODE/PDE stencils, batched `vmap(grad(f))` per-example gradients, `scan`-based RNN/state-space models (Mamba/SSM), batched linear algebra (Cholesky/QR/SVD/GEMM), compile-plus-run cold start vs steady-state throughput, `1..16`-core CPU hardware-PMU scaling, and CUDA/Vulkan GPU speedups directly against JAX/XLA.
+
+---
+
+## 12. Post-`v0.0.1` Pure-Zed Scientific, DataFrame, ML & Charting Stack (`libzed.tensor`, `libzed.ml`, `libzed.charting`)
+
+Scheduled **strictly after `v0.0.1` bootstrap & Rust retirement** (pure-Zed library work built on the self-hosted `zedc` compiler, architected cleanly so application-level packages can later be split out of `ZedPL/libzed` into dedicated repositories without breaking imports).
+
+### 12.1 `libzed.tensor` — Pure Reusable Core Tensor, Linear Algebra & Built-In AD Foundation
+- **Scope (zero ML-application layers):** Unify the fragmented tensor & numeric code across `libzed/src/math/{tensor_ad*,num/tensor_ops.zed}`, `libzed/src/ml/torch_tensor.zed`, and `zed/lib/ml/{torch/tensor.zed,jax/linalg.zed}` into one cohesive, Zed-idiomatic **`libzed.tensor`** core layered directly over `zed/prelude/linalg.zed` and `zedc`'s compiler pushdown (`ZirLinalgOp`, `ml_view`, `online_reduce_fuse`, `vmap_batch_lift`, `quant_gemm_fuse`, `ZirLayout` GF(2) swizzles, DLPack v1.0).
+- **100% Built-In Compiler AD (Zero Manual Wengert Tape / Zero FD Fallbacks):**
+  - Wire all differentiation directly through `zedc`'s built-in forward + reverse AD (`jvp`, `vjp`, `grad`, `hvp` + Griewank–Walther Revolve checkpointing + `#notDifferentiable` kink policies).
+  - Delete the manual software Wengert tape (`tensor_ad/vjp.zed`), hand-derived layer backprops (`LinearGrad`/`SdpaGrad`), and finite-difference `grad_fd` runtime fallbacks (retaining finite differences solely inside test suites as differential oracles).
+  - Push any missing custom linalg VJP/JVP rules (e.g., adjoint `MatmulDense` / fused softmax / reductions) directly into `zedc` so every Zed program benefits automatically.
+- **Core primitives:** Dependent-shape tensors (`[T; d1, ..., dk]`), zero-copy views/broadcast/einsum/reductions, dense & structured matrix decompositions (LU/QR/Cholesky/SVD/Eigen), low-bit & quantized dtype kernels (`bf16`/`f16`/`f8*`/`f6*`/`f4*`/`i4`/`Q4_0`/`Q4_K`/`Q8_0`), and physical-unit-preserving linear algebra.
+
+### 12.2 Zed-Idiomatic DataFrames (Pandas / Polars-Class, on `libzed.tensor` + Zed Morphisms)
+- **Status confirmed:** Not yet present in `ZedPL/libzed` (`libzed/src/` currently has DBSP `algo/incremental.zed` only).
+- **Architecture:** Build columnar, schema-typed DataFrames directly on **`libzed.tensor`** columns and Zed's native morphism & relational operators (`fam`, `rekey`, `revalue`, `join`, `fold`, DBSP incremental deltas), using explicit failure/missing unions (`T | #missing`) instead of sentinel `NaN` hacks:
+  - Lazy query fusion & zero-intermediate deforestation via `zedc` (filter pushdown, projection pruning, fused group-by aggregations).
+  - Full core ergonomics: `select`, `filter`, `with_col`, `groupby`/`agg`, `inner`/`left`/`outer`/`asof` joins, `pivot`/`melt`, `sort`, `rolling`/`expanding`/windowed time-series ops, categorical/dictionary encoding, and declarative lossless CSV/TSV/JSON/Parquet/Arrow codecs.
+  - Deterministic `1-core == N-core` parallel execution over columnar partitions.
+
+### 12.3 `libzed.ml` — Unified Zed-Idiomatic Machine Learning Suite (Calling `libzed.tensor`)
+Move all ML-specific layers and models out of the fragmented `llama`/`torch`/`jax` modules (and retire duplicate `zed/lib/ml/*` inside `zedc`) into one clean **`libzed.ml`** package calling `libzed.tensor`:
+- **Deep Learning, LLM Inference & Transforms (`nn`, `optim`, `llama`, `gguf`, `scan`, `ode`):**
+  - Pure forward-only layers (`Linear`, `Conv2D`, `LayerNorm`, `RMSNorm`, `RoPE`, `Attention`/`SDPA`, `MLP`, `TransformerBlock`) + `AdamW`/`SGD`/`CosineLR` differentiated automatically via `zedc` built-in `vjp`/`grad`/`hvp` and Revolve checkpointing.
+  - Declarative lossless GGUF codec & quantized Llama inference built directly on `libzed.tensor` + `libzed.ml.nn`.
+  - Composable `vmap`, `scan`, and differentiable ODE/PDE integrators with compile-time physical units.
+- **Scikit-Learn Port (`libzed.ml.sklearn` — Thin Zed-Idiomatic Classical ML Layer):**
+  - Thin, zero-boilerplate layer atop `libzed.tensor`, DataFrames, and Zed's built-in math/solvers/AD:
+  - Linear & generalized linear models (OLS, Ridge, Lasso, ElasticNet, LogisticRegression), decomposition (PCA, TruncatedSVD, NMF), clustering (k-Means++, DBSCAN, GMM, hierarchical), neighbors (k-NN, KD-tree/Ball-tree), SVM, Naive Bayes, Decision Trees & Random Forests, preprocessing/scalers/encoders, composable pipelines, stratified k-fold cross-validation, and metrics (ROC-AUC, PR-AUC, F1, confusion matrix, $`R^2`$, log-loss).
+- **XGBoost Port (`libzed.ml.xgboost` — Gradient-Boosted Decision Trees):**
+  - Exact, approximate quantile-sketch, and histogram (`hist`) split finding over columnar `libzed.tensor`/DataFrame features.
+  - Second-order Newton leaf weights & split gain (`L1` $`\alpha`$, `L2` $`\lambda`$, pruning $`\gamma`$) with first/second derivatives ($`g_i, h_i`$) automatically derived via Zed's built-in `grad`/`hvp` for **any** user-supplied smooth loss function!
+  - Native missing-value (`#missing`) optimal default-direction routing, feature/row subsampling (`seededRandom`), monotonic/interaction constraints, regression/binary/multiclass/ranking objectives, and deterministic `1-core == N-core` parallel histogram building.
+
+### 12.4 `libzed.charting` — Zed-Idiomatic Seaborn Port (SVG Backend Now, Live 2D/3D Views Ready)
+- **Declarative, renderer-agnostic Scene IR:** Separate statistical specification & layout (`Scale`, `Facet`, `Stat`, `Geom`, `Theme`, automatic tick/label/legend collision avoidance) from a clean scene graph IR (`Scene2D` + future `Scene3D` reactive scene nodes) so **live interactive views** plug in cleanly once Zed gains native 2D and 3D renderers.
+- **SVG backend (Phase 1):** Pure-Zed, zero-dependency, publication-grade SVG renderer with colorblind-safe palettes and crisp typography (capable of dogfooding directly inside `ZedPL/zed-benchmarks` to render benchmark charts in pure Zed).
+- **Seaborn-idiomatic statistical API:** Relational (`relplot`, `lineplot`, `scatterplot`), distributional (`displot`, `histplot`, `kdeplot`, `ecdfplot`), categorical (`catplot`, `barplot`, `boxplot`, `violinplot`, `stripplot`), matrix/regression (`heatmap`, `clustermap`, `regplot`, `lmplot`), and multi-panel grids (`FacetGrid`, `PairGrid`) consuming DataFrames and `libzed.tensor` directly.
