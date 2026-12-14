@@ -78,23 +78,10 @@ pub fn prim_opcode(op: PrimOp) -> Result<u32, CodegenError> {
         P::StrFromCodepoint | P::StrCharAt | P::StrSlice | P::StrByteAt | P::StrLen => None,
         P::StrByteLen | P::StrBytes | P::StrFromBytes | P::StrCodepoints | P::StrSplit => None,
         P::StrLower | P::StrUpper | P::StrTrim | P::CastToInt | P::CastToF64 | P::CastToF32 => None,
-        P::CastFloatFormat
-        | P::CastToStr
-        | P::CastF32ToStr
-        | P::CodecApply
-        | P::ParFold
-        | P::DbspApply
-        | P::CollPatch
-        | P::KeypathShow
-        | P::KeypathOrigin
-        | P::KeypathOriginShow
-        | P::KeypathShard
-        | P::KeypathEntries
-        | P::RtCompile
-        | P::GrammarParse
-        | P::GrammarSerialize
-        | P::GrammarParseRecover
-        | P::StoreOp => None,
+        P::CastFloatFormat | P::CastToStr | P::CastF32ToStr | P::CodecApply | P::ParFold => None,
+        P::DbspApply | P::CollPatch | P::KeypathShow | P::KeypathOrigin | P::KeypathShard => None,
+        P::KeypathOriginShow | P::KeypathEntries | P::RtCompile | P::GrammarParse => None,
+        P::GrammarSerialize | P::GrammarParseRecover | P::StoreOp => None,
     };
     code.ok_or_else(|| CodegenError::Backend(format!("unhandled non-scalar PrimOp: {op:?}")))
 }
@@ -447,15 +434,15 @@ fn try_fast_i64_binop<M: Module>(
 }
 
 fn float_cmp_cc(op: PrimOp) -> Option<FloatCC> {
-    Some(match op {
-        PrimOp::Eq => FloatCC::Equal,
-        PrimOp::Ne => FloatCC::NotEqual,
-        PrimOp::Lt => FloatCC::LessThan,
-        PrimOp::Le => FloatCC::LessThanOrEqual,
-        PrimOp::Gt => FloatCC::GreaterThan,
-        PrimOp::Ge => FloatCC::GreaterThanOrEqual,
-        _ => return None,
-    })
+    match op {
+        PrimOp::Eq => Some(FloatCC::Equal),
+        PrimOp::Ne => Some(FloatCC::NotEqual),
+        PrimOp::Lt => Some(FloatCC::LessThan),
+        PrimOp::Le => Some(FloatCC::LessThanOrEqual),
+        PrimOp::Gt => Some(FloatCC::GreaterThan),
+        PrimOp::Ge => Some(FloatCC::GreaterThanOrEqual),
+        _ => None,
+    }
 }
 
 fn try_fast_float_binop<M: Module>(
@@ -465,12 +452,13 @@ fn try_fast_float_binop<M: Module>(
     b: Value,
     wrap: fn(Value) -> SsaVal,
 ) -> Option<SsaVal> {
+    let ins = fl.builder.ins();
     let raw = match op {
-        PrimOp::Add => fl.builder.ins().fadd(a, b),
-        PrimOp::Sub => fl.builder.ins().fsub(a, b),
-        PrimOp::Mul => fl.builder.ins().fmul(a, b),
-        PrimOp::Div => fl.builder.ins().fdiv(a, b),
-        _ => return Some(SsaVal::Bool(fl.builder.ins().fcmp(float_cmp_cc(op)?, a, b))),
+        PrimOp::Add => ins.fadd(a, b),
+        PrimOp::Sub => ins.fsub(a, b),
+        PrimOp::Mul => ins.fmul(a, b),
+        PrimOp::Div => ins.fdiv(a, b),
+        _ => return Some(SsaVal::Bool(ins.fcmp(float_cmp_cc(op)?, a, b))),
     };
     Some(wrap(raw))
 }
