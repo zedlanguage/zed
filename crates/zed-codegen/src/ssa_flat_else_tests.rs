@@ -437,7 +437,7 @@ fn pure_prefix_covers_float_add_cmp_and_div_reject() -> Result<(), Box<dyn std::
     let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
     let mut it = Interner::new();
     let atoms = AtomTable::from_interner(&mut it);
-    let oob = atoms.out_of_bounds;
+    let oob = it.intern("outOfBounds");
     let mut b = ModuleBuilder::new();
     let ps_def = [
         ParamSpec::new(arr_f),
