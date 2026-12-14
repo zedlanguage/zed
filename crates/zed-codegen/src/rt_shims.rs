@@ -348,7 +348,35 @@ unsafe fn reuse_pvec_slots_inplace(
     }
 }
 
-/// Indexes a persistent vector, flat array, or tuple by a [`Word`] integer index
+#[expect(
+    unsafe_code,
+    reason = "raw heap element read for array/tuple/bytes shims"
+)]
+unsafe fn array_get_elem_raw(heap: &zed_rt::RtHeap, coll: Word, idx: usize) -> Option<Word> {
+    // SAFETY: Caller passes a valid live `coll` word belonging to `heap`.
+    unsafe {
+        if coll.is_small_bytes() {
+            return heap
+                .bytes_get(coll, idx)
+                .ok()
+                .map(|b| Word::int(i64::from(b)));
+        }
+        match heap.header(coll).map(|h| h.tag) {
+            Ok(ObjTag::FlatI64 | ObjTag::FlatF64) => heap.flat_get(coll, idx as u64).ok(),
+            Ok(ObjTag::BytesBuf | ObjTag::BytesSlice) => heap
+                .bytes_get(coll, idx)
+                .ok()
+                .map(|b| Word::int(i64::from(b))),
+            Ok(ObjTag::PVecRoot) => heap.pvec_get(coll, idx as u64).ok(),
+            Ok(ObjTag::PamSeq) => heap.pam_seq_get(coll, idx as u64).ok(),
+            Ok(ObjTag::Array) => heap.array_get(coll, idx).ok(),
+            Ok(ObjTag::Tuple) => heap.tuple_get(coll, idx).ok(),
+            _ => None,
+        }
+    }
+}
+
+/// Indexes a persistent vector, flat array, tuple, or bytes by a [`Word`] integer index
 /// and retains the result.
 #[expect(
     unsafe_code,
@@ -375,21 +403,11 @@ pub(crate) unsafe extern "C" fn zed_jit_array_get_owned(
         let Some(idx) = index.as_int().and_then(|n| usize::try_from(n).ok()) else {
             return Word::atom(at.out_of_bounds);
         };
-        let elem = match c.heap.header(coll).map(|h| h.tag) {
-            Ok(ObjTag::FlatI64 | ObjTag::FlatF64) => c.heap.flat_get(coll, idx as u64),
-            Ok(ObjTag::PVecRoot) => c.heap.pvec_get(coll, idx as u64),
-            Ok(ObjTag::PamSeq) => c.heap.pam_seq_get(coll, idx as u64),
-            Ok(ObjTag::Array) => c.heap.array_get(coll, idx),
-            Ok(ObjTag::Tuple) => c.heap.tuple_get(coll, idx),
-            _ => return Word::atom(at.out_of_bounds),
+        let Some(w) = array_get_elem_raw(&c.heap, coll, idx) else {
+            return Word::atom(at.out_of_bounds);
         };
-        match elem {
-            Ok(w) => {
-                let _ = c.heap.inc_rc(w);
-                w
-            }
-            Err(_) => Word::atom(at.out_of_bounds),
-        }
+        let _ = c.heap.inc_rc(w);
+        w
     }
 }
 
@@ -411,15 +429,7 @@ pub(crate) unsafe extern "C" fn zed_jit_array_get_unchecked_owned(
         let Some(c) = ctx_mut(ctx) else {
             return Word::atom(builtin_atom::TYPE_MISMATCH);
         };
-        let elem = match c.heap.header(arr).map(|h| h.tag) {
-            Ok(ObjTag::FlatI64 | ObjTag::FlatF64) => c.heap.flat_get(arr, idx as u64),
-            Ok(ObjTag::PVecRoot) => c.heap.pvec_get(arr, idx as u64),
-            Ok(ObjTag::PamSeq) => c.heap.pam_seq_get(arr, idx as u64),
-            Ok(ObjTag::Array) => c.heap.array_get(arr, idx as usize),
-            Ok(ObjTag::Tuple) => c.heap.tuple_get(arr, idx as usize),
-            _ => return Word::atom(builtin_atom::OUT_OF_BOUNDS),
-        };
-        let Ok(w) = elem else {
+        let Some(w) = array_get_elem_raw(&c.heap, arr, idx as usize) else {
             return Word::atom(builtin_atom::OUT_OF_BOUNDS);
         };
         let _ = c.heap.inc_rc(w);
