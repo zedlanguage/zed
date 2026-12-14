@@ -84,7 +84,7 @@ impl RtHeap {
         check_rc_live(rc, "incremented niched pair with zero refcount")?;
         if rc_is_atomic(rc) {
             let prev = node.refcount.fetch_add(1, Ordering::Relaxed);
-            if rc_count_of(prev) >= RC_COUNT_MASK {
+            if rc_count_of(prev) >= RC_COUNT_MASK - 1 {
                 return Err(RtError::RefCount {
                     reason: "niched pair refcount overflowed",
                 });
@@ -208,7 +208,7 @@ mod tests {
             // 2. Atomic RC overflow error branch.
             ptr.as_ref()
                 .refcount
-                .store(RC_ATOMIC_BIT | RC_COUNT_MASK, Ordering::Relaxed);
+                .store(RC_ATOMIC_BIT | (RC_COUNT_MASK - 1), Ordering::Relaxed);
             assert!(heap.inc_rc_niched_pair(raw).is_err());
             // 3. Non-atomic RC overflow error branch.
             ptr.as_ref()

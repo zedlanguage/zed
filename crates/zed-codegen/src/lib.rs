@@ -185,6 +185,10 @@ mod wave1b_cov_tests;
 mod wave_o3a_cov_tests;
 #[cfg(test)]
 mod wave_o3a_cov_tests_b;
+#[cfg(test)]
+mod wave_o3a_cov_tests_c;
+#[cfg(test)]
+mod wave_o3a_cov_tests_d;
 pub mod wavefront_tiled;
 mod wavefront_tiled_ir;
 

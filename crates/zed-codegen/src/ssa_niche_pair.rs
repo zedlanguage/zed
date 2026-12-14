@@ -267,12 +267,9 @@ fn entry_atoms_ptr<M: Module>(
 }
 
 /// Returns `I64` (`1` if `raw != 0`, else `0`) for gamma selector lowering on a `NichedPtr`.
-pub(crate) fn emit_niched_is_node<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    raw: Value,
-) -> Value {
-    let nz = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, raw, 0);
-    fl.builder.ins().uextend(types::I64, nz)
+pub(crate) fn emit_niched_is_node(builder: &mut FunctionBuilder<'_>, raw: Value) -> Value {
+    let nz = builder.ins().icmp_imm_s(IntCC::NotEqual, raw, 0);
+    builder.ins().uextend(types::I64, nz)
 }
 
 /// Decrements `val` using the specialized niched-pair path or boxed `Word` RC helper.

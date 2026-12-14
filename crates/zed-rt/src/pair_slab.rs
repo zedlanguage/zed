@@ -51,6 +51,15 @@ const _: () = {
     assert!(std::mem::offset_of!(NichedPairNode, left) == 8);
     assert!(std::mem::offset_of!(NichedPairNode, right) == 16);
     assert!(TUPLE2_SLOT_BYTES == 56);
+    assert!(
+        std::mem::size_of::<[NichedPairNode; NICHED_CHUNK_CAP]>()
+            == NICHED_CHUNK_CAP * NICHED_PAIR_NODE_BYTES
+    );
+    assert!(std::mem::align_of::<[NichedPairNode; NICHED_CHUNK_CAP]>() == HEADER_ALIGN);
+    assert!(
+        std::mem::size_of::<[[u64; 7]; TUPLE2_CHUNK_CAP]>() == TUPLE2_CHUNK_CAP * TUPLE2_SLOT_BYTES
+    );
+    assert!(std::mem::align_of::<[[u64; 7]; TUPLE2_CHUNK_CAP]>() == HEADER_ALIGN);
 };
 
 /// Returns `true` iff `raw` is a `NichedPtr` sentinel (`0` or non-8-byte-aligned) that skips RC.
@@ -97,18 +106,16 @@ impl PairSlab {
         }
     }
 
-    fn niched_chunk_layout() -> Result<Layout, RtError> {
-        let bytes = NICHED_CHUNK_CAP * NICHED_PAIR_NODE_BYTES;
-        Layout::from_size_align(bytes, HEADER_ALIGN).map_err(|_| RtError::OutOfMemory { bytes })
+    const fn niched_chunk_layout() -> Layout {
+        Layout::new::<[NichedPairNode; NICHED_CHUNK_CAP]>()
     }
 
-    fn tuple2_chunk_layout() -> Result<Layout, RtError> {
-        let bytes = TUPLE2_CHUNK_CAP * TUPLE2_SLOT_BYTES;
-        Layout::from_size_align(bytes, HEADER_ALIGN).map_err(|_| RtError::OutOfMemory { bytes })
+    const fn tuple2_chunk_layout() -> Layout {
+        Layout::new::<[[u64; 7]; TUPLE2_CHUNK_CAP]>()
     }
 
     fn grow_niched_chunk(&mut self) -> Result<(), RtError> {
-        let layout = Self::niched_chunk_layout()?;
+        let layout = Self::niched_chunk_layout();
         #[expect(
             unsafe_code,
             reason = "allocating fixed-size 24-byte NichedPairNode slab chunk"
@@ -156,7 +163,7 @@ impl PairSlab {
     }
 
     fn grow_tuple2_chunk(&mut self) -> Result<(), RtError> {
-        let layout = Self::tuple2_chunk_layout()?;
+        let layout = Self::tuple2_chunk_layout();
         #[expect(
             unsafe_code,
             reason = "allocating fixed-size 56-byte Tuple2 slab chunk"
@@ -247,25 +254,23 @@ impl PairSlab {
 
 impl Drop for PairSlab {
     fn drop(&mut self) {
-        if let Ok(layout) = Self::niched_chunk_layout() {
-            for chunk in self.niched_chunks.drain(..) {
-                #[expect(
-                    unsafe_code,
-                    reason = "freeing owned NichedPairNode slab chunk on RtHeap drop"
-                )]
-                // SAFETY: `chunk` was allocated with `Self::niched_chunk_layout()`.
-                unsafe {
-                    dealloc(chunk.as_ptr(), layout);
-                }
+        let niched_layout = Self::niched_chunk_layout();
+        for chunk in self.niched_chunks.drain(..) {
+            #[expect(
+                unsafe_code,
+                reason = "freeing owned NichedPairNode slab chunk on RtHeap drop"
+            )]
+            // SAFETY: `chunk` was allocated with `Self::niched_chunk_layout()`.
+            unsafe {
+                dealloc(chunk.as_ptr(), niched_layout);
             }
         }
-        if let Ok(layout) = Self::tuple2_chunk_layout() {
-            for chunk in self.tuple2_chunks.drain(..) {
-                #[expect(unsafe_code, reason = "freeing owned Tuple2 slab chunk on RtHeap drop")]
-                // SAFETY: `chunk` was allocated with `Self::tuple2_chunk_layout()`.
-                unsafe {
-                    dealloc(chunk.as_ptr(), layout);
-                }
+        let tuple2_layout = Self::tuple2_chunk_layout();
+        for chunk in self.tuple2_chunks.drain(..) {
+            #[expect(unsafe_code, reason = "freeing owned Tuple2 slab chunk on RtHeap drop")]
+            // SAFETY: `chunk` was allocated with `Self::tuple2_chunk_layout()`.
+            unsafe {
+                dealloc(chunk.as_ptr(), tuple2_layout);
             }
         }
     }

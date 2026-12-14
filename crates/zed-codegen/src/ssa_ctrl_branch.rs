@@ -1,6 +1,5 @@
 //! Tag-checked boxed `Gamma` selector short-circuiting and `Theta` boxed
 //! condition failure-atom propagation helpers for [`crate::ssa_ctrl`].
-
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, Value, types};
 use cranelift_module::Module;
@@ -10,6 +9,7 @@ use zed_zir::{NodeId, OwnershipMode, ValueId, ValueOrigin};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
+use crate::ssa_niche_pair::emit_niched_is_node;
 use crate::tail_lower::jump_to_lazy_merge;
 use crate::tail_lower::tail_return_indirect::{emit_conditional_clo_drop, emit_direct_word_drops};
 
@@ -161,7 +161,7 @@ pub(crate) fn lower_gamma_selector<M: Module>(
     match fl.val(sel_vid) {
         SsaVal::Bool(b) => Some(fl.builder.ins().uextend(types::I64, b)),
         SsaVal::I64(v) => Some(v),
-        SsaVal::NichedPtr(raw, _) => Some(crate::ssa_niche_pair::emit_niched_is_node(fl, raw)),
+        SsaVal::NichedPtr(raw, _) => Some(emit_niched_is_node(&mut fl.builder, raw)),
         SsaVal::Atom(aid) => {
             let wt = fl.builder.ins().iconst(types::I64, tag::ATOM as i64);
             jump_gamma_short_circuit(fl, &g, merge_blk, (wt, aid), false);
