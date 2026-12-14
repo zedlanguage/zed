@@ -4,7 +4,7 @@
 //! Uses iterative `O(V log V)` bottom-up merge sort with deterministic smallest-index tie-breaking so token
 //! selection is bit-identical across runs and targets.
 
-import num.{get_f64, get_int, softmax_f64};
+import num.{get_f64, get_int, is_finite_f64, softmax_f64};
 
 // --- 1. Keyed SplitMix64 PRNG ---
 
@@ -106,7 +106,7 @@ local sort_indices_desc(probs: [f64]) -> [int] {
 /// keyed [rng]. Falls back to [sample_greedy] when `temp <= 0.0`.
 sample_top_p(logits: [f64], temp: f64, top_p: f64, rng: SamplerRng) -> (int, SamplerRng) {
   n = logits.len;
-  if n == 0 { (0, rng) } else if temp <= 0.0 { (sample_greedy(logits), rng) } else {
+  if n == 0 { (0, rng) } else if !(temp > 0.0) || !is_finite_f64(temp) { (sample_greedy(logits), rng) } else {
     inv_t = 1.0 / temp;
     scaled = loop i {
       initial .out: [f64] = [];
@@ -115,7 +115,7 @@ sample_top_p(logits: [f64], temp: f64, top_p: f64, rng: SamplerRng) -> (int, Sam
     }.out;
     probs = softmax_f64(scaled);
     order = sort_indices_desc(probs);
-    p_lim = if top_p <= 0.0 then 0.0 else if top_p > 1.0 then 1.0 else top_p;
+    p_lim = if !(top_p > 0.0) then 0.0 else if top_p > 1.0 then 1.0 else top_p;
     cut = loop i {
       initial .cum = 0.0;
       initial .cnt = 0;

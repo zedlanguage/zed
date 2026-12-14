@@ -1,0 +1,26 @@
+//! Adversarial audit regression tests for `zed/lib/dataframe/` and `zed/lib/math.zed` (`PortCaps = []`).
+
+import dataframe.io_tensor.{IotMatrix, iot_cov_or_corr, iot_ols_fit, iot_zscore};
+
+import math.{abs_f64};
+
+/// Audit: `iot_zscore`, `iot_cov_or_corr`, and `iot_ols_fit` must fail closed on `NaN` and `+Inf` inputs.
+test_audit_io_tensor_nan_and_inf_fail_closed() -> bool {
+  nan = 0.0 / 0.0;
+  pinf = 1.0 / 0.0;
+  m_nan = IotMatrix(status: 0, rows: 3, cols: 2, data: [1.0, 2.0, nan, 4.0, 5.0, 6.0]);
+  m_inf = IotMatrix(status: 0, rows: 3, cols: 2, data: [1.0, 2.0, pinf, 4.0, 5.0, 6.0]);
+  ok_z = iot_zscore(m_nan).status == -2 && iot_zscore(m_inf).status == -2;
+  ok_corr = iot_cov_or_corr(m_nan, true).status == -2 && iot_cov_or_corr(m_inf, true).status == -2;
+  ok_ols = iot_ols_fit(m_nan, [1.0, 2.0, 3.0]).status == -3
+    && iot_ols_fit(m_inf, [1.0, 2.0, 3.0]).status == -3;
+  ok_z && ok_corr && ok_ols
+}
+
+/// Audit: `abs_f64(-0.0)` must canonicalize to `+0.0` (matching `prelude/math.zed:fabs`) and preserve `NaN`.
+test_audit_math_abs_f64_neg_zero() -> bool {
+  nan = 0.0 / 0.0;
+  pinf = 1.0 / 0.0;
+  pos_zero = abs_f64(-0.0);
+  pos_zero == 0.0 && 1.0 / pos_zero == pinf && abs_f64(nan) != abs_f64(nan) && abs_f64(-3.5) == 3.5
+}

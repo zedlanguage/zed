@@ -14,11 +14,20 @@ import gguf_wire.{
 
 import model.{LlamaConfig, LlamaLayerWeights, LlamaModel, llama_model_from_gguf, llama_model_to_gguf};
 
-import num.{f64_to_e8m0, f64_to_f16_bits, f64_to_f32_bits, get_f64, pow2_f64};
+import num.{
+  f16_bits_to_f64,
+  f32_bits_to_f64,
+  f64_to_e8m0,
+  f64_to_f16_bits,
+  f64_to_f32_bits,
+  get_f64,
+  pow2_f64,
+  softmax_f64,
+};
 
-import ops.{gqa_attention, kv_cache_init, kv_cache_update};
+import ops.{gqa_attention, kv_cache_init, kv_cache_update, rms_norm};
 
-import sampler.{sample_greedy};
+import sampler.{SamplerRng, sample_greedy, sample_top_p};
 
 /// BUG-01: `GGUF_TYPE_INT64` must sign-extend at bit 63 (64-bit two's complement), not bit 62.
 test_bug01_gguf_int64_sign_extension() -> bool {
@@ -200,4 +209,65 @@ test_bug07_kv_cache_oob_no_cross_layer_aliasing() -> bool {
 test_bug08_sample_greedy_leading_nan() -> bool {
   nan = 0.0 / 0.0;
   sample_greedy([nan, 1.0, 5.0, 2.0]) == 2
+}
+
+/// Audit: `softmax_f64` must propagate non-first `NaN` across all outputs, map all-`-Inf` to `0.0`, and split
+/// mass uniformly across `+Inf` entries.
+test_audit_softmax_nan_and_inf() -> bool {
+  nan = 0.0 / 0.0;
+  pinf = 1.0 / 0.0;
+  ninf = -1.0 / 0.0;
+  s_nan = softmax_f64([1.0, nan, 2.0]);
+  ok_nan = get_f64(s_nan, 0, 0.0) != get_f64(s_nan, 0, 0.0)
+    && get_f64(s_nan, 1, 0.0) != get_f64(s_nan, 1, 0.0)
+    && get_f64(s_nan, 2, 0.0) != get_f64(s_nan, 2, 0.0);
+  s_ninf = softmax_f64([ninf, ninf, ninf]);
+  ok_ninf = get_f64(s_ninf, 0, 1.0) == 0.0
+    && get_f64(s_ninf, 1, 1.0) == 0.0
+    && get_f64(s_ninf, 2, 1.0) == 0.0;
+  s_pinf = softmax_f64([pinf, 1.0, pinf]);
+  ok_pinf = fabs(get_f64(s_pinf, 0, 0.0) - 0.5) < 1e-12
+    && get_f64(s_pinf, 1, 1.0) == 0.0
+    && fabs(get_f64(s_pinf, 2, 0.0) - 0.5) < 1e-12;
+  ok_nan && ok_ninf && ok_pinf
+}
+
+/// Audit: `f64_to_f16_bits` and `f64_to_f32_bits` must encode `+-Inf` as IEEE-754 Infinity, not max finite.
+test_audit_f16_f32_inf_bits() -> bool {
+  pinf = 1.0 / 0.0;
+  ninf = -1.0 / 0.0;
+  h_pos = f64_to_f16_bits(pinf);
+  h_neg = f64_to_f16_bits(ninf);
+  h_sat = f64_to_f16_bits(65504.0);
+  f_pos = f64_to_f32_bits(pinf);
+  f_neg = f64_to_f32_bits(ninf);
+  h_pos == 0x7C00
+    && h_neg == 0xFC00
+    && h_sat == 0x7BFF
+    && f16_bits_to_f64(h_pos) == pinf
+    && f16_bits_to_f64(h_neg) == ninf
+    && f_pos == 0x7F800000
+    && f_neg == 0xFF800000
+    && f32_bits_to_f64(f_pos) == pinf
+    && f32_bits_to_f64(f_neg) == ninf
+}
+
+/// Audit: `rms_norm` with all-zero input and `eps = 0.0` must avoid `0.0 * +Inf = NaN`, and `sample_top_p`
+/// must fall back to greedy on `NaN`/`+Inf` temperature and clamp `NaN` `top_p`.
+test_audit_rms_norm_and_sampler_edge_cases() -> bool {
+  nan = 0.0 / 0.0;
+  pinf = 1.0 / 0.0;
+  y_zero = rms_norm([0.0, 0.0, 0.0], [1.0, 2.0, 3.0], 0.0);
+  ok_zero = get_f64(y_zero, 0, 1.0) == 0.0
+    && get_f64(y_zero, 1, 1.0) == 0.0
+    && get_f64(y_zero, 2, 1.0) == 0.0;
+  y_nan = rms_norm([1.0, 1.0], [1.0, 1.0], nan);
+  ok_nan = get_f64(y_nan, 0, 0.0) != get_f64(y_nan, 0, 0.0);
+  logits = [0.5, 2.5, 1.0];
+  g = sample_greedy(logits);
+  rng = SamplerRng(state: 42);
+  (t_nan, _) = sample_top_p(logits, nan, 0.9, rng);
+  (t_inf, _) = sample_top_p(logits, pinf, 0.9, rng);
+  (t_top_nan, _) = sample_top_p(logits, 1.0, nan, rng);
+  ok_zero && ok_nan && t_nan == g && t_inf == g && t_top_nan == g
 }

@@ -72,7 +72,9 @@ adamw_step(params: Tensor, grad: Tensor, st: AdamWState, cfg: AdamWConfig) -> (T
       v_next = cfg.beta2 * get_f64(st.v, i) + one_m_b2 * g * g;
       m_hat = m_next / bc1;
       v_hat = v_next / bc2;
-      p_next = p * decay - cfg.lr * m_hat / (sqrt(v_hat) + cfg.eps);
+      denom = sqrt(v_hat) + cfg.eps;
+      step_delta = if denom != denom then 0.0 / 0.0 else if denom > 0.0 then cfg.lr * m_hat / denom else 0.0;
+      p_next = p * decay - step_delta;
       p_out' = p_out.push(p_next);
       m_out' = m_out.push(m_next);
       v_out' = v_out.push(v_next);

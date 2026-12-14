@@ -31,3 +31,11 @@ test_bug16_grad_max_error_nan_and_len() -> bool {
   e_len = grad_max_error([], [1.0, 2.0]);
   !(e_nan == e_nan) && e_len > 1.0
 }
+
+/// Audit: `cholesky_2d` and `qr_mgs` must reject `+Inf` pivots/norms fail-closed.
+test_audit_linalg_inf_rejection() -> bool {
+  pinf = 1.0 / 0.0;
+  ok_chol = match cholesky_2d([[pinf, 0.0], [0.0, 1.0]]) { #notPositiveDefinite -> true, _ -> false };
+  ok_qr = match qr_mgs([[pinf, 0.0], [0.0, 1.0]]) { #singularMatrix -> true, _ -> false };
+  ok_chol && ok_qr
+}

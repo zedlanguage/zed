@@ -17,7 +17,7 @@ import gguf_wire.{
   gguf_zero_pad,
 };
 
-import num.{f32_bits_to_f64, f64_to_f32_bits, get_f64, get_int};
+import num.{f32_bits_to_f64, f64_to_f32_bits, get_f64, get_int, is_finite_f64};
 
 import ops.{
   KvCache,
@@ -168,7 +168,7 @@ llama_generate(
     initial .rng = SamplerRng(state: seed);
     initial .out: [int] = [];
     while step < gen_steps && prompt_tokens.len + step < cfg.max_seq;
-    (tok, nrng) = if temp <= 0.0 { (sample_greedy(logits), rng) } else {
+    (tok, nrng) = if !(temp > 0.0) || !is_finite_f64(temp) { (sample_greedy(logits), rng) } else {
       sample_top_p(logits, temp, top_p, rng)
     };
     out' = out.push(tok);

@@ -16,7 +16,7 @@ two_sum_f64(a: f64, b: f64) -> TwoSum {
 }
 
 /// Returns the non-negative magnitude of [x].
-abs_f64(x: f64) -> f64 = if x < 0.0 then 0.0 - x else x;
+abs_f64(x: f64) -> f64 = if x != x then x else if x == 0.0 then 0.0 else if x < 0.0 then 0.0 - x else x;
 
 /// Kahan-Babuska-Neumaier compensated sum over [xs] (`[1e16, 1.0, -1e16, 2.0] -> exact 3.0`).
 neumaier_sum_f64(xs: [f64]) -> f64 {

@@ -261,7 +261,8 @@ layernorm_vjp(x: Tensor, p: LayerNormParams, dy: Tensor) -> LayerNormGrad | #sha
           s' = s + diff * diff;
         }.s
           / df;
-        inv_std = 1.0 / sqrt(var + p.eps);
+        denom = var + p.eps;
+        inv_std = if denom != denom then 0.0 / 0.0 else if denom > 0.0 then 1.0 / sqrt(denom) else 0.0;
         sums = loop j {
           initial .s1 = 0.0;
           initial .s2 = 0.0;

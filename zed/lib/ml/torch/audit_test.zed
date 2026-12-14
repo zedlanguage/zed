@@ -2,7 +2,14 @@
 
 import autograd.{gelu_vjp, layernorm_vjp, linear_vjp, sdpa_vjp, silu_vjp, vec_max_abs_diff};
 
-import nn.{LayerNormParams, LinearParams, online_softmax_rows, scaled_dot_product_attention};
+import nn.{
+  LayerNormParams,
+  LinearParams,
+  layernorm_forward,
+  online_softmax_rows,
+  scaled_dot_product_attention,
+  softmax_rows,
+};
 
 import optim.{AdamWConfig, AdamWState, adamw_step};
 
@@ -99,4 +106,57 @@ test_bug13_adamw_negative_step_no_nan() -> bool {
       v0 == v0 && v1 == v1 && st2.step >= 1
     },
   }
+}
+
+/// Audit: `softmax_rows` must match `online_softmax_rows` on non-first `NaN`, all-`-Inf`, and `+Inf` rows.
+test_audit_softmax_rows_nan_and_inf() -> bool {
+  nan = 0.0 / 0.0;
+  pinf = 1.0 / 0.0;
+  ninf = -1.0 / 0.0;
+  t = tensor_from_data([3, 3], [1.0, nan, 2.0, ninf, ninf, ninf, pinf, 0.0, pinf])
+    else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  match softmax_rows(t) {
+    #shapeMismatch -> false,
+    out -> {
+      ok_r0 = get_f64(out.data, 0) != get_f64(out.data, 0)
+        && get_f64(out.data, 1) != get_f64(out.data, 1)
+        && get_f64(out.data, 2) != get_f64(out.data, 2);
+      ok_r1 = get_f64(out.data, 3) == 0.0 && get_f64(out.data, 4) == 0.0 && get_f64(out.data, 5) == 0.0;
+      ok_r2 = fabs(get_f64(out.data, 6) - 0.5) < 1e-12
+        && get_f64(out.data, 7) == 0.0
+        && fabs(get_f64(out.data, 8) - 0.5) < 1e-12;
+      ok_r0 && ok_r1 && ok_r2
+    },
+  }
+}
+
+/// Audit: `layernorm_forward`, `layernorm_vjp`, and `adamw_step` must not emit `NaN` when variance/v_hat and
+/// `eps` are both `0.0`.
+test_audit_layernorm_and_adamw_zero_eps() -> bool {
+  x = tensor_from_data([1, 3], [3.0, 3.0, 3.0])
+    else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  gamma = tensor_from_data([3], [1.0, 1.0, 1.0])
+    else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  beta = tensor_from_data([3], [0.5, 0.5, 0.5])
+    else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  ln = LayerNormParams(gamma:, beta:, eps: 0.0);
+  ok_fwd = match layernorm_forward(x, ln) {
+    #shapeMismatch -> false,
+    y -> fabs(get_f64(y.data, 0) - 0.5) < 1e-12 && fabs(get_f64(y.data, 2) - 0.5) < 1e-12,
+  };
+  dy = tensor_from_data([1, 3], [1.0, 2.0, 3.0])
+    else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  ok_bwd = match layernorm_vjp(x, ln, dy) {
+    #shapeMismatch -> false,
+    g -> get_f64(g.dx.data, 0) == 0.0 && get_f64(g.dgamma.data, 0) == 0.0 && get_f64(g.dbeta.data, 1) == 2.0,
+  };
+  zgrad = tensor_from_data([3], [0.0, 0.0, 0.0])
+    else #shapeMismatch -> Tensor(shape: [], strides: [], offset: 0, data: []);
+  st0 = AdamWState(step: 0, m: [0.0, 0.0, 0.0], v: [0.0, 0.0, 0.0]);
+  cfg = AdamWConfig(lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 0.0, weight_decay: 0.0);
+  ok_opt = match adamw_step(gamma, zgrad, st0, cfg) {
+    #shapeMismatch -> false,
+    (p1, _) -> fabs(get_f64(p1.data, 0) - 1.0) < 1e-12 && fabs(get_f64(p1.data, 2) - 1.0) < 1e-12,
+  };
+  ok_fwd && ok_bwd && ok_opt
 }

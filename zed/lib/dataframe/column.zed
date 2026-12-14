@@ -36,7 +36,9 @@ local col_si(v: Vec(int), i: int, x: int) -> Vec(int) = if i >= 0 && i < v.len {
 
 local col_gf(v: Vec(f64), i: int, d: f64) -> f64 = v[i] else #outOfBounds -> d;
 
-local col_abs_f(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+local col_abs_f(x: f64) -> f64 = if x != x { x } else if x == 0.0 { 0.0 } else if x < 0.0 { 0.0 - x } else {
+  x
+};
 
 local col_is_nan(x: f64) -> bool = x != x;
 

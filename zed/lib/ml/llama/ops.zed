@@ -27,7 +27,8 @@ rms_norm(x: [f64], weight: [f64], eps: f64) -> [f64] {
   n = x.len;
   if n == 0 { [] } else {
     ss = neumaier_dot(x, 0, x, 0, n);
-    inv_rms = 1.0 / sqrt(ss / f64(n) + eps);
+    denom = ss / f64(n) + eps;
+    inv_rms = if denom != denom then 0.0 / 0.0 else if denom > 0.0 then 1.0 / sqrt(denom) else 0.0;
     loop i {
       initial .out: [f64] = [];
       while i < n;

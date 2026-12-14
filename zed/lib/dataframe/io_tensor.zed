@@ -23,7 +23,9 @@ local iot_sf(v: Vec(f64), i: int, x: f64) -> Vec(f64) = if i >= 0 && i < v.len {
   v.set(i, x) else #outOfBounds -> []
 } else { v };
 
-local iot_abs_f(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+local iot_abs_f(x: f64) -> f64 = if x != x { x } else if x == 0.0 { 0.0 } else if x < 0.0 { 0.0 - x } else {
+  x
+};
 
 local iot_is_finite(x: f64) -> bool = !(x != x) && !(x - x != x - x);
 
@@ -168,7 +170,7 @@ iot_zscore(m: IotMatrix) -> IotMatrix {
       while c < nc;
       mn = iot_col_mean(m.data, nr, nc, c);
       sd = iot_sqrt_f64(iot_neumaier_dot(m.data, c, nc, mn, m.data, c, nc, mn, nr) / iot_int_to_f64(nr - 1));
-      ok' = if ok == 0 || sd <= 1e-12 { 0 } else { 1 };
+      ok' = if ok == 0 || !iot_is_finite(sd) || !(sd > 1e-12) { 0 } else { 1 };
       ms' = ms.push(mn);
       sds' = sds.push(sd);
     };
@@ -216,7 +218,7 @@ iot_cov_or_corr(m: IotMatrix, normalize_corr: bool) -> IotMatrix {
         cj = idx mod nc;
         d = iot_sqrt_f64(iot_gf(cov_raw, ci * nc + ci, 0.0))
           * iot_sqrt_f64(iot_gf(cov_raw, cj * nc + cj, 0.0));
-        ok' = if ok == 0 || d <= 1e-12 { 0 } else { 1 };
+        ok' = if ok == 0 || !iot_is_finite(d) || !(d > 1e-12) { 0 } else { 1 };
         o' = o.push(if d > 1e-12 { iot_gf(cov_raw, idx, 0.0) / d } else { 0.0 });
       };
       if corr.ok == 0 { iot_err_mat(-2) } else { IotMatrix(status: 0, rows: nc, cols: nc, data: corr.o) }
@@ -254,13 +256,13 @@ local iot_cholesky_factor(xtx: Vec(f64), p: int) -> (Vec(f64), int) {
       while j <= i && rok != 0;
       diff = iot_gf(xtx, i * p + j, 0.0) - iot_neumaier_dot(ll, i * p, 1, 0.0, ll, j * p, 1, 0.0, j);
       if i == j {
-        rok' = if diff <= 1e-12 then 0 else 1;
+        rok' = if !iot_is_finite(diff) || !(diff > 1e-12) then 0 else 1;
         if diff > 1e-12 {
           ll' = iot_sf(ll, i * p + j, iot_sqrt_f64(diff));
         };
       } else {
         dg = iot_gf(ll, j * p + j, 0.0);
-        rok' = if dg <= 1e-12 then 0 else 1;
+        rok' = if !iot_is_finite(dg) || !(dg > 1e-12) then 0 else 1;
         if dg > 1e-12 {
           ll' = iot_sf(ll, i * p + j, diff / dg);
         };

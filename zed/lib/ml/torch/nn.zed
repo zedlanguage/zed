@@ -174,7 +174,8 @@ layernorm_forward(x: Tensor, p: LayerNormParams) -> Tensor | #shapeMismatch {
           s' = s + diff * diff;
         }.s
           / df;
-        inv_std = 1.0 / sqrt(var + p.eps);
+        denom = var + p.eps;
+        inv_std = if denom != denom then 0.0 / 0.0 else if denom > 0.0 then 1.0 / sqrt(denom) else 0.0;
         out' = loop j {
           initial .acc = out;
           while j < d;
@@ -197,27 +198,52 @@ softmax_rows(x: Tensor) -> Tensor | #shapeMismatch {
       initial .out: [f64] = [];
       while r < rows;
       base = r * cols;
-      m = loop j {
-        initial .mx = get_f64(xc.data, base);
+      pos_inf = 1.0 / 0.0;
+      neg_inf = -1.0 / 0.0;
+      st = loop j {
+        initial .mx = neg_inf;
+        initial .has_nan = false;
+        initial .inf_cnt = 0;
         while j < cols;
         v = get_f64(xc.data, base + j);
-        if v > mx {
-          mx' = v;
-        };
-      }.mx;
-      exps = loop j {
-        initial .es: [f64] = [];
-        initial .denom = 0.0;
-        while j < cols;
-        e = exp(get_f64(xc.data, base + j) - m);
-        es' = es.push(e);
-        denom' = denom + e;
+        has_nan' = has_nan || v != v;
+        inf_cnt' = if v == pos_inf then inf_cnt + 1 else inf_cnt;
+        mx' = if v > mx then v else mx;
       };
-      out' = loop j {
-        initial .acc = out;
-        while j < cols;
-        acc' = acc.push(get_f64(exps.es, j) / exps.denom);
-      }.acc;
+      out' = if st.has_nan {
+        loop j {
+          initial .acc = out;
+          while j < cols;
+          acc' = acc.push(0.0 / 0.0);
+        }.acc
+      } else if st.inf_cnt > 0 {
+        w = 1.0 / f64(st.inf_cnt);
+        loop j {
+          initial .acc = out;
+          while j < cols;
+          acc' = acc.push(if get_f64(xc.data, base + j) == pos_inf then w else 0.0);
+        }.acc
+      } else if st.mx == neg_inf {
+        loop j {
+          initial .acc = out;
+          while j < cols;
+          acc' = acc.push(0.0);
+        }.acc
+      } else {
+        exps = loop j {
+          initial .es: [f64] = [];
+          initial .denom = 0.0;
+          while j < cols;
+          e = exp(get_f64(xc.data, base + j) - st.mx);
+          es' = es.push(e);
+          denom' = denom + e;
+        };
+        loop j {
+          initial .acc = out;
+          while j < cols;
+          acc' = acc.push(get_f64(exps.es, j) / exps.denom);
+        }.acc
+      };
     }.out;
     Tensor(shape: [rows, cols], strides: [cols, 1], offset: 0, data: buf)
   }

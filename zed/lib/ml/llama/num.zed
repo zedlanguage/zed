@@ -255,26 +255,41 @@ neumaier_dot(a: [f64], a_off: int, b: [f64], b_off: int, n: int[0..]) -> f64 {
 softmax_f64(xs: [f64]) -> [f64] {
   n = xs.len;
   if n == 0 { [] } else {
-    mx = loop i {
-      initial .m = get_f64(xs, 0, 0.0);
+    pos_inf = 1.0 / 0.0;
+    neg_inf = -1.0 / 0.0;
+    st = loop i {
+      initial .m = neg_inf;
+      initial .has_nan = false;
+      initial .inf_cnt = 0;
       while i < n;
       v = get_f64(xs, i, 0.0);
+      has_nan' = has_nan || v != v;
+      inf_cnt' = if v == pos_inf then inf_cnt + 1 else inf_cnt;
       m' = if v > m then v else m;
-    }.m;
-    ex = loop i {
-      initial .out: [f64] = [];
-      initial .sum = 0.0;
-      while i < n;
-      e = exp_f64(get_f64(xs, i, 0.0) - mx);
-      out' = out.push(e);
-      sum' = sum + e;
     };
-    inv = if ex.sum > 0.0 then 1.0 / ex.sum else 0.0;
-    loop i {
-      initial .out: [f64] = [];
-      while i < n;
-      out' = out.push(get_f64(ex.out, i, 0.0) * inv);
-    }.out
+    if st.has_nan { fill_f64(n, 0.0 / 0.0) } else if st.inf_cnt > 0 {
+      w = 1.0 / f64(st.inf_cnt);
+      loop i {
+        initial .out: [f64] = [];
+        while i < n;
+        out' = out.push(if get_f64(xs, i, 0.0) == pos_inf then w else 0.0);
+      }.out
+    } else if st.m == neg_inf { fill_f64(n, 0.0) } else {
+      ex = loop i {
+        initial .out: [f64] = [];
+        initial .sum = 0.0;
+        while i < n;
+        e = exp_f64(get_f64(xs, i, 0.0) - st.m);
+        out' = out.push(e);
+        sum' = sum + e;
+      };
+      inv = if ex.sum > 0.0 then 1.0 / ex.sum else 0.0;
+      loop i {
+        initial .out: [f64] = [];
+        while i < n;
+        out' = out.push(get_f64(ex.out, i, 0.0) * inv);
+      }.out
+    }
   }
 }
 
@@ -314,7 +329,8 @@ f64_to_f16_bits(x: f64) -> int[0..=65535] {
   raw = if !(x == x) { 0x7E00 } else if x == 0.0 { 0 } else {
     sign = if x < 0.0 then 0x8000 else 0;
     mag = fabs(x);
-    if mag >= 65504.0 { bitOr(sign, 0x7BFF) } else if mag < pow2_f64(-14) {
+    if !is_finite_f64(mag) { bitOr(sign, 0x7C00) } else if mag >= 65504.0 { bitOr(sign, 0x7BFF) } else if mag
+      < pow2_f64(-14) {
       sub = round_clamp_int(mag * pow2_f64(24), 0, 1024);
       if sub == 1024 then bitOr(sign, 0x0400) else bitOr(sign, sub)
     } else {
@@ -344,7 +360,9 @@ f64_to_f32_bits(x: f64) -> int {
   if !(x == x) { 0x7FC00000 } else if x == 0.0 { 0 } else {
     sign = if x < 0.0 then 0x80000000 else 0;
     mag = fabs(x);
-    if mag >= 3.4028234663852886e38 { bitOr(sign, 0x7F7FFFFF) } else if mag < pow2_f64(-126) {
+    if !is_finite_f64(mag) { bitOr(sign, 0x7F800000) } else if mag >= 3.4028234663852886e38 {
+      bitOr(sign, 0x7F7FFFFF)
+    } else if mag < pow2_f64(-126) {
       sub = round_clamp_int(mag * pow2_f64(149), 0, 0x800000);
       if sub == 0x800000 then bitOr(sign, 0x00800000) else bitOr(sign, sub)
     } else {
