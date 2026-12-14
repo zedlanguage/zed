@@ -307,3 +307,50 @@ fn wave_family_abi_covers_seq_kinds_defaults_bounds_and_null_guards() -> Result<
     assert_eq!(ctx.heap.live_objects(), 0);
     Ok(())
 }
+
+#[test]
+fn abi_gen_wave_null_and_invalid_input_guards() {
+    use zed_rt::abi::{zed_rt_wavefront_edit_distance, zed_rt_wavefront_stencil_1d_run};
+    let w = [1_i64, 2, 1];
+    let mut buf = [0_i64; 4];
+    // SAFETY: Null and invalid-arg sentinel calls are explicitly guarded to return -2.
+    unsafe {
+        assert_eq!(
+            zed_rt_wavefront_stencil_1d_run(4, 1, ptr::null(), 4, 1, 1, buf.as_mut_ptr(), 1),
+            -2
+        );
+        assert_eq!(
+            zed_rt_wavefront_stencil_1d_run(0, 1, w.as_ptr(), 4, 1, 1, buf.as_mut_ptr(), 1),
+            -2
+        );
+        assert_eq!(
+            zed_rt_wavefront_stencil_1d_run(4, 1, w.as_ptr(), 0, 1, 1, buf.as_mut_ptr(), 1),
+            -2
+        );
+        assert_eq!(
+            zed_rt_wavefront_stencil_1d_run(
+                4,
+                1,
+                w.as_ptr(),
+                4,
+                usize::MAX,
+                1,
+                buf.as_mut_ptr(),
+                1
+            ),
+            -2
+        );
+        assert_eq!(
+            zed_rt_wavefront_stencil_1d_run(4, 1, w.as_ptr(), 4, 1, 1, ptr::null_mut(), 1),
+            -2
+        );
+        assert_eq!(
+            zed_rt_wavefront_edit_distance(ptr::null(), 3, b"abc".as_ptr(), 3, 1),
+            -2
+        );
+        assert_eq!(
+            zed_rt_wavefront_edit_distance(b"abc".as_ptr(), 3, ptr::null(), 3, 1),
+            -2
+        );
+    }
+}

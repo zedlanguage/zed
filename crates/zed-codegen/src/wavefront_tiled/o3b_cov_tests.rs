@@ -437,10 +437,18 @@ fn detect_and_extract_fail_closed_on_conflicting_theta_plan() {
         wavefront_tiled_plans: vec![par_plan],
         ..crate::BackendKernelBundle::default()
     };
+    let isa2 = crate::host_isa(OptLevel::Speed).expect("isa2");
+    let ob2 = cranelift_object::ObjectBuilder::new(
+        isa2,
+        "o3b_bundle_par_cov",
+        cranelift_module::default_libcall_names(),
+    )
+    .expect("ob2");
+    let mut om2 = cranelift_object::ObjectModule::new(ob2);
     let (_, lowered_par, _) = crate::wavefront_tiled::emit_wavefront_tiled_kernels(
         &m_hyp2,
         &opt2,
-        &mut om,
+        &mut om2,
         None,
         crate::wavefront_tiled::TargetKind::X86_64Avx2,
         Some(&par_bundle),
