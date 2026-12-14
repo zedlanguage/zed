@@ -28,44 +28,35 @@ fn extract_and_body_negative_guard_branches() {
     let bool_f = EdgeFact::typed(ZirType::Bool);
     let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
     let str_arr = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Str)));
-    let p_i = ParamSpec {
-        name: it.intern("i"),
-        fact: int_f.clone(),
-    };
-    let p_a = ParamSpec {
-        name: it.intern("a"),
-        fact: arr_f.clone(),
-    };
-    let p_s = ParamSpec {
-        name: it.intern("s"),
-        fact: str_arr.clone(),
-    };
-    let (_fid, root, fps) = b
+    let p_i = ParamSpec::new(int_f.clone());
+    let p_a = ParamSpec::new(arr_f.clone());
+    let p_s = ParamSpec::new(str_arr);
+    let (_, root, fps) = b
         .begin_function(
             it.intern("g"),
             &[p_i.clone(), p_a.clone(), p_s],
             false,
             sp(),
         )
-        .unwrap();
+        .expect("fn");
     let (_, c1) = b
         .emit_const(root, ConstVal::Int(Int::from(1)), int_f.clone(), sp())
-        .unwrap();
+        .expect("c1");
     let (_, c2) = b
         .emit_const(root, ConstVal::Int(Int::from(2)), int_f.clone(), sp())
-        .unwrap();
+        .expect("c2");
     let (_, c1_p_i) = b
         .emit_prim(root, PrimOp::Add, &[c1, fps[0]], int_f.clone(), sp())
-        .unwrap();
+        .expect("c1pi");
     let (_, mul_v) = b
         .emit_prim(root, PrimOp::Mul, &[fps[0], c1], int_f.clone(), sp())
-        .unwrap();
+        .expect("mul");
     let (_, bad_unary) = b
         .emit_prim(root, PrimOp::Neg, &[fps[0], c1], int_f.clone(), sp())
-        .unwrap();
+        .expect("bu");
     let (_, bad_bin) = b
         .emit_prim(root, PrimOp::Add, &[fps[0]], int_f.clone(), sp())
-        .unwrap();
+        .expect("bb");
     let (_, bad_arr_get) = b
         .emit_prim(
             root,
@@ -74,13 +65,13 @@ fn extract_and_body_negative_guard_branches() {
             int_f.clone(),
             sp(),
         )
-        .unwrap();
+        .expect("bag");
     let (_, bad_idx_get) = b
         .emit_prim(root, PrimOp::ArrayGet, &[fps[1], c2], int_f.clone(), sp())
-        .unwrap();
+        .expect("big");
     let (_, arr_in_body) = b
         .emit_prim(root, PrimOp::ArrayMake, &[c1], arr_f.clone(), sp())
-        .unwrap();
+        .expect("aib");
     let (_, local_get) = b
         .emit_prim(
             root,
@@ -89,17 +80,16 @@ fn extract_and_body_negative_guard_branches() {
             int_f.clone(),
             sp(),
         )
-        .unwrap();
-    // Unwrapped inner Theta (output index 1 -> unwrap_inner_theta_and_pre Theta branch).
+        .expect("lg");
     let (tb, tps) = b
-        .begin_region(RegionKind::ThetaBody, &[p_i.clone(), p_a.clone()], sp())
-        .unwrap();
+        .create_region(RegionKind::ThetaBody, &[p_i.clone(), p_a.clone()])
+        .expect("tb");
     let (_, tj1) = b
         .emit_prim(tb, PrimOp::Add, &[c1, tps[0]], int_f.clone(), sp())
-        .unwrap();
+        .expect("tj1");
     let (_, tcond) = b
-        .emit_prim(tb, PrimOp::Le, &[tj1, c2], bool_f.clone(), sp())
-        .unwrap();
+        .emit_prim(tb, PrimOp::Le, &[tj1, c2], bool_f, sp())
+        .expect("tc");
     let (_, tset) = b
         .emit_prim(
             tb,
@@ -108,24 +98,17 @@ fn extract_and_body_negative_guard_branches() {
             arr_f.clone(),
             sp(),
         )
-        .unwrap();
-    b.set_region_results(tb, &[tcond, tj1, tset]).unwrap();
+        .expect("ts");
+    b.set_region_results(tb, &[tcond, tj1, tset]).expect("tbr");
     let (_, t_outs) = b
-        .emit_theta(
-            root,
-            tb,
-            &[c1, fps[1]],
-            &[int_f.clone(), arr_f.clone()],
-            sp(),
-        )
-        .unwrap();
-    // 3-branch Gamma -> lower_gamma & unwrap_inner_theta_and_pre arity rejections.
-    let (g0, _) = b.begin_region(RegionKind::GammaBranch, &[], sp()).unwrap();
-    b.set_region_results(g0, &[c1]).unwrap();
-    let (g1, _) = b.begin_region(RegionKind::GammaBranch, &[], sp()).unwrap();
-    b.set_region_results(g1, &[c2]).unwrap();
-    let (g2, _) = b.begin_region(RegionKind::GammaBranch, &[], sp()).unwrap();
-    b.set_region_results(g2, &[c1]).unwrap();
+        .emit_theta(root, tb, &[c1, fps[1]], &[int_f.clone(), arr_f], sp())
+        .expect("th");
+    let (g0, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("g0");
+    b.set_region_results(g0, &[c1]).expect("g0r");
+    let (g1, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("g1");
+    b.set_region_results(g1, &[c2]).expect("g1r");
+    let (g2, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("g2");
+    b.set_region_results(g2, &[c1]).expect("g2r");
     let (_, g3_out) = b
         .emit_gamma(
             root,
@@ -135,19 +118,18 @@ fn extract_and_body_negative_guard_branches() {
             std::slice::from_ref(&int_f),
             sp(),
         )
-        .unwrap();
-    // ElseHandle with 2 arms -> try_else_seq_get rejection, plus non-ArrayGet body & 0-result fallback.
+        .expect("g3");
     let (eb, eps) = b
-        .begin_region(RegionKind::ElseBody, &[p_a, p_i], sp())
-        .unwrap();
+        .create_region(RegionKind::ElseBody, &[p_a, p_i])
+        .expect("eb");
     let (_, eget) = b
         .emit_prim(eb, PrimOp::ArrayGet, &[eps[0], eps[1]], int_f.clone(), sp())
-        .unwrap();
-    b.set_region_results(eb, &[eget]).unwrap();
-    let (eh1, _) = b.begin_region(RegionKind::ElseHandler, &[], sp()).unwrap();
-    b.set_region_results(eh1, &[c1]).unwrap();
-    let (eh2, _) = b.begin_region(RegionKind::ElseHandler, &[], sp()).unwrap();
-    b.set_region_results(eh2, &[c2]).unwrap();
+        .expect("eg");
+    b.set_region_results(eb, &[eget]).expect("ebr");
+    let (eh1, _) = b.create_region(RegionKind::ElseHandler, &[]).expect("eh1");
+    b.set_region_results(eh1, &[c1]).expect("eh1r");
+    let (eh2, _) = b.create_region(RegionKind::ElseHandler, &[]).expect("eh2");
+    b.set_region_results(eh2, &[c2]).expect("eh2r");
     let (_, e2_out) = b
         .emit_else_handle(
             root,
@@ -167,9 +149,9 @@ fn extract_and_body_negative_guard_branches() {
             std::slice::from_ref(&int_f),
             sp(),
         )
-        .unwrap();
-    let (eb_bad, _) = b.begin_region(RegionKind::ElseBody, &[], sp()).unwrap();
-    b.set_region_results(eb_bad, &[mul_v]).unwrap();
+        .expect("e2");
+    let (eb_bad, _) = b.create_region(RegionKind::ElseBody, &[]).expect("ebb");
+    b.set_region_results(eb_bad, &[mul_v]).expect("ebbr");
     let (_, ebad_out) = b
         .emit_else_handle(
             root,
@@ -180,8 +162,8 @@ fn extract_and_body_negative_guard_branches() {
             std::slice::from_ref(&int_f),
             sp(),
         )
-        .unwrap();
-    b.set_region_results(root, &[c1_p_i]).unwrap();
+        .expect("ebad");
+    b.set_region_results(root, &[c1_p_i]).expect("rr");
     let m = b.finish();
     assert!(is_var_plus_one(&m, c1_p_i, fps[0]));
     assert!(!is_var_plus_one(&m, mul_v, fps[0]));
@@ -193,8 +175,7 @@ fn extract_and_body_negative_guard_branches() {
     assert!(unwrap_inner_theta_and_pre(&m, t_outs[0]).is_none());
     assert!(unwrap_inner_theta_and_pre(&m, t_outs[1]).is_some());
     assert!(match_inner_j_loop(&m, t_outs[1]).is_some());
-    let rc = ModuleRcPlan { funcs: Vec::new() };
-    let opt = analyze_module_opts(&m, &rc, false);
+    let opt = analyze_module_opts(&m, &ModuleRcPlan::default(), false);
     let mut ob = FastHashSet::default();
     ob.insert(root);
     let mut extras = Vec::new();
@@ -217,14 +198,18 @@ fn extract_and_body_negative_guard_branches() {
         dp_tainted: Vec::new(),
     };
     let env = FastHashMap::default();
-    assert!(ctx.lower_val(zed_zir::ValueId(9999), &env).is_none());
-    assert!(ctx.lower_val(bad_unary, &env).is_none());
-    assert!(ctx.lower_val(bad_bin, &env).is_none());
-    assert!(ctx.lower_val(bad_arr_get, &env).is_none());
-    assert!(ctx.lower_val(bad_idx_get, &env).is_none());
-    assert!(ctx.lower_val(local_get, &env).is_none());
-    assert!(ctx.lower_val(g3_out[0], &env).is_none());
-    assert!(ctx.lower_val(e2_out[0], &env).is_none());
-    assert!(ctx.lower_val(ebad_out[0], &env).is_none());
-    assert!(ctx.lower_val(t_outs[1], &env).is_none());
+    for v in [
+        zed_zir::ValueId(9999),
+        bad_unary,
+        bad_bin,
+        bad_arr_get,
+        bad_idx_get,
+        local_get,
+        g3_out[0],
+        e2_out[0],
+        ebad_out[0],
+        t_outs[1],
+    ] {
+        assert!(ctx.lower_val(v, &env).is_none());
+    }
 }
