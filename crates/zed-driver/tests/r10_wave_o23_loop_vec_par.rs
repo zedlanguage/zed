@@ -88,6 +88,7 @@ fn inner_mod_count(m: &ZirModule) -> usize {
             .is_some_and(|nd| nd.kind == NodeKind::Prim(PrimOp::Mod))
     };
     m.regions
+        .as_slice()
         .iter()
         .filter(|r| r.kind == RegionKind::ThetaBody)
         .flat_map(|r| r.nodes.iter())
