@@ -37,10 +37,10 @@
       "id": "ad-builtin-vs-dual",
       "title": "Built-in derivative",
       "description": "Evaluates f(x) = 3x² + 2x + 1 and its exact slope with the built-in `derivative`.",
-      "code": "//@control x slider min=-5 max=10 step=1 label=\"Evaluation point x\"\n//@output value number label=\"f(x) = 3x² + 2x + 1\"\n//@output slope number label=\"f'(x) from derivative(f)\"\n//@output byHand number label=\"6x + 2, worked out by hand\"\nf(x: f64) -> f64 = 3.0 * x * x + 2.0 * x + 1.0;\n\nmain() = {\n  x = 3;\n  .value = f(f64(x));\n  // No step size, no approximation: `derivative` returns the exact derivative function.\n  .slope = derivative(f)(f64(x));\n  .byHand = 6 * x + 2;\n};",
+      "code": "//@control x slider min=-5 max=10 step=1 label=\"Evaluation point x\"\n//@output value number label=\"f(x) = 3x² + 2x + 1\"\n//@output slope number label=\"f'(x) from derivative(f)\"\n//@output byHand number label=\"6x + 2, worked out by hand\"\nf(x: f64) -> f64 = 3.0 * x * x + 2.0 * x + 1.0;\n\nx = 3;\n.value = f(f64(x));\n// No step size, no approximation: `derivative` returns the exact derivative function.\n.slope = derivative(f)(f64(x));\n.byHand = 6 * x + 2;",
       "expectedOutput": "record:{value=f64:0x4041000000000000,slope=f64:0x4034000000000000,byHand=int:20}",
       "expectedTypes": [
-        "main: () -> {| byHand: 20, slope: f64, value: f64 |}"
+        "result: {| byHand: 20, slope: f64, value: f64 |}"
       ]
     },
     {
@@ -49,10 +49,10 @@
       "id": "ad-dual-number-jvp",
       "title": "Dual numbers by hand",
       "description": "The same slope computed with hand-written dual numbers — the idea inside automatic differentiation.",
-      "code": "//@control x slider min=0 max=10 step=1 label=\"Evaluation point x\"\n//@control returnSlope checkbox label=\"Show the slope f'(x) instead of f(x)\"\n//@output result number label=\"Evaluated value\"\n// Forward-mode automatic differentiation by hand: carry a slope (tan) next to every value.\ndualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  .val = aVal * bVal;\n  .tan = aVal * bTan + aTan * bVal;\n}\n\nevalQuadratic(x: int) {\n  sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  .val = 3 * sq.val + 2 * x + 1;\n  .tan = 3 * sq.tan + 2;\n}\n\nmain() -> int = {\n  x = 3;\n  returnSlope = true;\n  d = evalQuadratic(x:);\n  if returnSlope then d.tan else d.val\n};",
+      "code": "//@control x slider min=0 max=10 step=1 label=\"Evaluation point x\"\n//@control returnSlope checkbox label=\"Show the slope f'(x) instead of f(x)\"\n//@output result number label=\"Evaluated value\"\n// Forward-mode automatic differentiation by hand: carry a slope (tan) next to every value.\ndualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  .val = aVal * bVal;\n  .tan = aVal * bTan + aTan * bVal;\n}\n\nevalQuadratic(x: int) {\n  sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  .val = 3 * sq.val + 2 * x + 1;\n  .tan = 3 * sq.tan + 2;\n}\n\nx = 3;\nreturnSlope = true;\nd = evalQuadratic(x:);\nif returnSlope then d.tan else d.val",
       "expectedOutput": "int:20",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     }
   ],
@@ -63,7 +63,7 @@
       "prompt": "Move `x` to 5 and confirm that `derivative(f)` and the hand-derived formula both give `6 × 5 + 2 = 32`.",
       "hint": "The value is f(5) = 75 + 10 + 1 = 86.",
       "mode": "executable",
-      "tryCode": "//@control x slider min=-5 max=10 step=1 label=\"Evaluation point x\"\n//@output value number label=\"f(x) = 3x² + 2x + 1\"\n//@output slope number label=\"f'(x) from derivative(f)\"\n//@output byHand number label=\"6x + 2, worked out by hand\"\nf(x: f64) -> f64 = 3.0 * x * x + 2.0 * x + 1.0;\n\nmain() = {\n  x = 5;\n  .value = f(f64(x));\n  // No step size, no approximation: `derivative` returns the exact derivative function.\n  .slope = derivative(f)(f64(x));\n  .byHand = 6 * x + 2;\n};",
+      "tryCode": "//@control x slider min=-5 max=10 step=1 label=\"Evaluation point x\"\n//@output value number label=\"f(x) = 3x² + 2x + 1\"\n//@output slope number label=\"f'(x) from derivative(f)\"\n//@output byHand number label=\"6x + 2, worked out by hand\"\nf(x: f64) -> f64 = 3.0 * x * x + 2.0 * x + 1.0;\n\nx = 5;\n.value = f(f64(x));\n// No step size, no approximation: `derivative` returns the exact derivative function.\n.slope = derivative(f)(f64(x));\n.byHand = 6 * x + 2;",
       "expectedOutput": "record:{value=f64:0x4055800000000000,slope=f64:0x4040000000000000,byHand=int:32}"
     }
   ],

@@ -5,9 +5,17 @@
 //! dependencies, returning `(ptr << 32) | len` pointing to a UTF-8 JSON buffer.
 
 mod ad;
+mod inspect;
+mod inspect_ast;
+mod inspect_meta;
+mod inspect_walk;
 mod json;
 mod prelude;
+mod script_wrap;
+mod span_map;
 
+#[cfg(test)]
+mod inspect_tests;
 #[cfg(test)]
 mod lib_tests;
 
@@ -19,24 +27,62 @@ use zed_check::erased::check_unit_erased;
 use zed_check::intrinsics::IntrinsicCheckConfig;
 use zed_diag::{DiagBag, DiagDoc, Label, Severity, render_plain_batch};
 use zed_intern::Interner;
-use zed_kernel::{BuiltinAtoms, EvalConfig, EvalSession, FixSchedule, MemoryPorts, Term, Value};
+use zed_kernel::{
+    BuiltinAtoms, DEFAULT_MAX_TRACE_STAGES, EvalConfig, EvalSession, FixSchedule, MemoryPorts,
+    Term, Value,
+};
 use zed_resolve::ResolveError;
 use zed_span::{FileId, SourceMap, Span};
 use zed_stage::{StageLimits, StagedUnit, compile_unit_interleaved_with_mode};
 use zed_syntax::SyntaxMode;
 use zed_syntax::diag::{SyntaxSeverity, syntax_errors_to_diags};
 use zed_syntax::format::format_source_canonical_with_mode;
-use zed_types::format_type;
+
+pub(crate) use crate::inspect_ast::collect_top_inlays;
+use crate::span_map::SpanMapper;
 
 const PLAYGROUND_FUEL_BUDGET: u64 = 300_000;
+
+pub(crate) struct UserInspectInput<'a> {
+    pub(crate) user_source: &'a str,
+    pub(crate) user_sources: &'a SourceMap,
+    pub(crate) user_file: FileId,
+    pub(crate) effective_src: &'a str,
+    pub(crate) mapper: &'a SpanMapper,
+}
+
+impl UserInspectInput<'_> {
+    fn inspect(
+        &self,
+        staged: &StagedUnit,
+        interner: &Interner,
+        trace: Option<&zed_kernel::EvalValueTrace>,
+        main_result: Option<&Value>,
+    ) -> inspect::InspectionReport {
+        inspect::build_inspection_report(
+            self.user_source,
+            self.user_sources,
+            self.user_file,
+            self.effective_src,
+            self.mapper,
+            staged,
+            interner,
+            trace,
+            main_result,
+        )
+    }
+}
 
 /// Evaluates arbitrary Zed source code (`SyntaxMode::DotAssign`) using the real
 /// Zed parser, resolver, type/unit/refinement checker, AD lowerer, and kernel.
 pub fn evaluate_source(source: &str, execute: bool) -> String {
     let prepared = prelude::prepare_with_prelude(source);
-    let user_len = source.len();
-    let mut sources = SourceMap::new();
-    let Ok(file_id) = sources.add_file_raw("playground.zed", &prepared.effective) else {
+    let mut user_sources = SourceMap::new();
+    let Ok(user_file) = user_sources.add_file_raw("playground.zed", source) else {
+        return json::encode_error("Source file exceeds playground size limit", &[], None);
+    };
+    let mut eff_sources = SourceMap::new();
+    let Ok(eff_file) = eff_sources.add_file_raw("playground.zed", &prepared.effective) else {
         return json::encode_error("Source file exceeds playground size limit", &[], None);
     };
     let mut interner = Interner::new();
@@ -46,7 +92,7 @@ pub fn evaluate_source(source: &str, execute: bool) -> String {
         trusted_prelude_start: prepared.trusted_prelude_start,
     };
     let mut staged = match compile_unit_interleaved_with_mode(
-        file_id,
+        eff_file,
         &prepared.effective,
         icfg,
         &mut interner,
@@ -54,33 +100,44 @@ pub fn evaluate_source(source: &str, execute: bool) -> String {
         SyntaxMode::DotAssign,
     ) {
         Ok(s) => s,
-        Err(e) => return json::encode_error(&format!("Stage error: {e}"), &[], Some(&sources)),
+        Err(e) => {
+            return json::encode_error(&format!("Stage error: {e}"), &[], Some(&user_sources));
+        }
     };
-    let mut diags = collect_diagnostics(&staged, &interner, user_len);
+    let mut diags = collect_diagnostics(&staged, &interner, &prepared.mapper, user_file);
     append_erased_diags(source, &staged, &interner, &mut diags);
     if diags.has_errors() {
-        let rendered = render_plain_batch(diags.as_slice(), &sources);
-        return json::encode_error(&rendered, diags.as_slice(), Some(&sources));
+        let rendered = render_plain_batch(diags.as_slice(), &user_sources);
+        return json::encode_error(&rendered, diags.as_slice(), Some(&user_sources));
     }
     if let Err(e) = ad::lower_staged_ad(&mut staged, &interner) {
         return json::encode_error(
             &format!("AD lowering error: {e}"),
             diags.as_slice(),
-            Some(&sources),
+            Some(&user_sources),
         );
     }
-    let inlays = collect_top_inlays(&staged, &interner, user_len);
+    let inlays = collect_top_inlays(&staged, &interner, &prepared.mapper, prepared.was_wrapped);
+    let input = UserInspectInput {
+        user_source: source,
+        user_sources: &user_sources,
+        user_file,
+        effective_src: &prepared.effective,
+        mapper: &prepared.mapper,
+    };
     if !execute {
+        let inspection = input.inspect(&staged, &interner, None, None);
         return json::encode_success(
             &Value::Unit,
             "",
             &inlays,
             diags.as_slice(),
-            &sources,
+            &user_sources,
             &interner,
+            &inspection,
         );
     }
-    execute_staged_main(&staged, &mut interner, &inlays, &diags, &sources)
+    execute_staged_main(&staged, &mut interner, &inlays, &diags, &input)
 }
 
 fn append_erased_diags(
@@ -121,8 +178,9 @@ fn execute_staged_main(
     interner: &mut Interner,
     inlays: &[String],
     diags: &DiagBag,
-    sources: &SourceMap,
+    input: &UserInspectInput<'_>,
 ) -> String {
+    let sources = input.user_sources;
     let Some(main_sym) = interner.get("main") else {
         return json::encode_error(
             "Define a `main() { ... }` function to run this program.",
@@ -153,10 +211,10 @@ fn execute_staged_main(
         fuel: Some(PLAYGROUND_FUEL_BUDGET),
         fix_schedule: FixSchedule::Pull,
     };
-    let val = match EvalSession::new(&arena, BTreeMap::new(), &mut ports, atoms, cfg)
+    let mut session = EvalSession::new(&arena, BTreeMap::new(), &mut ports, atoms, cfg)
         .with_interner(interner)
-        .eval(body)
-    {
+        .with_value_trace(DEFAULT_MAX_TRACE_STAGES);
+    let val = match session.eval(body) {
         Ok(v) => v,
         Err(e) => {
             return json::encode_error(
@@ -166,6 +224,7 @@ fn execute_staged_main(
             );
         }
     };
+    let trace = session.take_value_trace();
     let mut stdout = String::new();
     for entry in ports.output_entries(stdout_sym) {
         match &entry.value {
@@ -173,7 +232,16 @@ fn execute_staged_main(
             other => stdout.push_str(&json::format_surface(other, interner)),
         }
     }
-    json::encode_success(&val, &stdout, inlays, diags.as_slice(), sources, interner)
+    let inspection = input.inspect(staged, interner, trace.as_ref(), Some(&val));
+    json::encode_success(
+        &val,
+        &stdout,
+        inlays,
+        diags.as_slice(),
+        sources,
+        interner,
+        &inspection,
+    )
 }
 
 fn resolve_main_entry(
@@ -218,13 +286,24 @@ fn build_main_call_term(
     (arena, body)
 }
 
-/// Formats arbitrary Zed source code canonically (`SyntaxMode::DotAssign`).
+/// Formats arbitrary Zed source code canonically (`SyntaxMode::DotAssign`),
+/// preserving unwrapped script mode without injecting a synthetic `main()` wrapper.
 pub fn format_source_json(source: &str) -> String {
-    match format_source_canonical_with_mode(FileId(0), source, SyntaxMode::DotAssign) {
+    let wrapped = script_wrap::wrap_script_if_needed(source);
+    match format_source_canonical_with_mode(
+        FileId(0),
+        &wrapped.effective_user,
+        SyntaxMode::DotAssign,
+    ) {
         Ok(out) => {
-            let mut s = String::with_capacity(out.formatted.len() + 32);
+            let formatted = if wrapped.was_wrapped {
+                script_wrap::unwrap_formatted_script(&out.formatted)
+            } else {
+                out.formatted
+            };
+            let mut s = String::with_capacity(formatted.len() + 32);
             s.push_str("{\"ok\":true,\"formatted\":");
-            json::push_json_str(&mut s, &out.formatted);
+            json::push_json_str(&mut s, &formatted);
             s.push('}');
             s
         }
@@ -232,7 +311,12 @@ pub fn format_source_json(source: &str) -> String {
     }
 }
 
-fn collect_diagnostics(staged: &StagedUnit, interner: &Interner, user_len: usize) -> DiagBag {
+fn collect_diagnostics(
+    staged: &StagedUnit,
+    interner: &Interner,
+    mapper: &SpanMapper,
+    user_file: FileId,
+) -> DiagBag {
     let mut bag = DiagBag::new();
     for sd in syntax_errors_to_diags(&staged.parsed.errors) {
         let sev = match sd.severity {
@@ -240,42 +324,54 @@ fn collect_diagnostics(staged: &StagedUnit, interner: &Interner, user_len: usize
             SyntaxSeverity::Warning => Severity::Warning,
             SyntaxSeverity::Note => Severity::Note,
         };
-        let labels = sd
+        let had_labels = !sd.labels.is_empty();
+        let labels: Vec<Label> = sd
             .labels
             .into_iter()
-            .filter(|l| l.span.start.as_usize() <= user_len)
-            .map(|l| Label {
-                span: l.span,
-                message: l.message,
-                primary: l.primary,
+            .filter_map(|l| {
+                Some(Label {
+                    span: mapper.map_diagnostic_span(l.span, user_file)?,
+                    message: l.message,
+                    primary: l.primary,
+                })
             })
             .collect();
-        bag.push(DiagDoc {
-            code: sd.code.into(),
-            severity: sev,
-            headline: sd.headline,
-            labels,
-            derivation: Vec::new(),
-            notes: sd.notes,
-            repairs: Vec::new(),
-            active_constraints: Vec::new(),
-            target_blocker: None,
-        });
+        if !had_labels || !labels.is_empty() {
+            bag.push(DiagDoc {
+                code: sd.code.into(),
+                severity: sev,
+                headline: sd.headline,
+                labels,
+                derivation: Vec::new(),
+                notes: sd.notes,
+                repairs: Vec::new(),
+                active_constraints: Vec::new(),
+                target_blocker: None,
+            });
+        }
     }
     for err in &staged.resolved.errors {
         let (code, msg, span) = resolve_error_summary(err, interner);
-        if span.start.as_usize() <= user_len {
-            bag.push(DiagDoc::error(code, span, msg));
+        if let Some(user_sp) = mapper.map_diagnostic_span(span, user_file) {
+            bag.push(DiagDoc::error(code, user_sp, msg));
         }
     }
     for doc in staged.typed.diags.as_slice() {
-        let in_user = doc.labels.is_empty()
-            || doc
-                .labels
-                .iter()
-                .any(|l| l.span.start.as_usize() <= user_len);
-        if in_user {
-            bag.push(doc.clone());
+        let labels: Vec<Label> = doc
+            .labels
+            .iter()
+            .filter_map(|l| {
+                Some(Label {
+                    span: mapper.map_diagnostic_span(l.span, user_file)?,
+                    message: l.message.clone(),
+                    primary: l.primary,
+                })
+            })
+            .collect();
+        if doc.labels.is_empty() || !labels.is_empty() {
+            let mut mapped = doc.clone();
+            mapped.labels = labels;
+            bag.push(mapped);
         }
     }
     bag.sort_and_dedup();
@@ -304,24 +400,6 @@ fn resolve_error_summary(err: &ResolveError, interner: &Interner) -> (&'static s
         ),
         other => ("E_RESOLVE", format!("{other:?}"), Span::synthetic()),
     }
-}
-
-fn collect_top_inlays(staged: &StagedUnit, interner: &Interner, user_len: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    for (def_id, info) in staged.resolved.defs.iter_enumerated() {
-        if !info.is_top || info.span.is_synthetic() || info.span.start.as_usize() >= user_len {
-            continue;
-        }
-        let name = interner.resolve_or_empty(info.name);
-        if name.starts_with("__zed_") {
-            continue;
-        }
-        if let Some(ty) = staged.typed.def_type(def_id) {
-            let rendered = format_type(&staged.typed.arena, interner, ty);
-            out.push(format!("{name}: {rendered}"));
-        }
-    }
-    out
 }
 
 // --- Raw WASM C-ABI (zero JS framework deps) ---

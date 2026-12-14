@@ -48,10 +48,10 @@
       "id": "pe-one-function-three-ways",
       "title": "One function: folded, tabled, or live",
       "description": "The same pure `brighten` function as a compile-time constant, a compiler-built lookup table, and a live call.",
-      "code": "//@control reading slider min=0 max=255 step=1 label=\"Live sensor reading\"\n//@output folded number label=\"brighten(160), folded while compiling\"\n//@output fromTable number label=\"TABLE[reading]: one memory load\"\n//@output direct number label=\"brighten(reading), computed directly\"\n//@output agree badge label=\"Table and direct call agree?\"\n// ONE ordinary pure function. No const-fn dialect, no macros, no build scripts.\nbrighten(x: int[0..=255]) -> int = (x * x) div 255;\n\n// Every input is known here, so the compiler simply runs it: KNOWN is the constant 100.\nKNOWN = brighten(160);\n\n// A 256-entry lookup table, built by the compiler and stored in the read-only\n// data of the binary: zero heap allocation, zero startup cost.\nTABLE = for i in 0..<256 { brighten(i) };\n\nmain() = {\n  reading = 200;\n  .folded = KNOWN;\n  .fromTable = TABLE[reading] else #outOfBounds -> 0;\n  .direct = brighten(reading);\n  .agree = fromTable == direct;\n};",
+      "code": "//@control reading slider min=0 max=255 step=1 label=\"Live sensor reading\"\n//@output folded number label=\"brighten(160), folded while compiling\"\n//@output fromTable number label=\"TABLE[reading]: one memory load\"\n//@output direct number label=\"brighten(reading), computed directly\"\n//@output agree badge label=\"Table and direct call agree?\"\n// ONE ordinary pure function. No const-fn dialect, no macros, no build scripts.\nbrighten(x: int[0..=255]) -> int = (x * x) div 255;\n\n// Every input is known here, so the compiler simply runs it: KNOWN is the constant 100.\nKNOWN = brighten(160);\n\n// A 256-entry lookup table, built by the compiler and stored in the read-only\n// data of the binary: zero heap allocation, zero startup cost.\nTABLE = for i in 0..<256 { brighten(i) };\n\nreading = 200;\n.folded = KNOWN;\n.fromTable = TABLE[reading] else #outOfBounds -> 0;\n.direct = brighten(reading);\n.agree = fromTable == direct;",
       "expectedOutput": "record:{folded=int:100,fromTable=int:156,direct=int:156,agree=bool:true}",
       "expectedTypes": [
-        "main: () -> {| agree: bool, direct: int, folded: 100, fromTable: int |}"
+        "result: {| agree: bool, direct: int, folded: 100, fromTable: int |}"
       ]
     },
     {
@@ -60,10 +60,10 @@
       "id": "pe-target-specialization",
       "title": "Specialize for the target",
       "description": "Two equivalent implementations; the build target picks one while compiling, and the other disappears.",
-      "code": "//@control byte slider min=0 max=255 step=1 label=\"Byte value\"\n//@output result number label=\"Number of 1 bits\"\n// Two implementations of the same function: a branch-free bit trick...\npopcountSwar(x: int[0..=255]) -> int {\n  a = x - bitAnd(shr(x, 1), 85);\n  b = bitAnd(a, 51) + bitAnd(shr(a, 2), 51);\n  bitAnd(b + shr(b, 4), 15)\n}\n\n// ...and a plain, portable loop.\npopcountLoop(x: int[0..=255]) -> int = loop i {\n  initial acc = 0;\n  while i < 8;\n  acc' = acc + bitAnd(shr(x, i), 1);\n  acc'\n};\n\n// The target is known while compiling, so only ONE branch survives in each binary.\n// `@equivalent` asks Zed to check that both branches always give the same answer.\nbitCount(x: int[0..=255]) -> int = @equivalent if target::has_intrinsic(\"bit.popcount\") {\n  popcountSwar(x)\n} else { popcountLoop(x) };\n\nmain() -> int = {\n  byte = 181;\n  bitCount(byte)\n};",
+      "code": "//@control byte slider min=0 max=255 step=1 label=\"Byte value\"\n//@output result number label=\"Number of 1 bits\"\n// Two implementations of the same function: a branch-free bit trick...\npopcountSwar(x: int[0..=255]) -> int {\n  a = x - bitAnd(shr(x, 1), 85);\n  b = bitAnd(a, 51) + bitAnd(shr(a, 2), 51);\n  bitAnd(b + shr(b, 4), 15)\n}\n\n// ...and a plain, portable loop.\npopcountLoop(x: int[0..=255]) -> int = loop i {\n  initial acc = 0;\n  while i < 8;\n  acc' = acc + bitAnd(shr(x, i), 1);\n  acc'\n};\n\n// The target is known while compiling, so only ONE branch survives in each binary.\n// `@equivalent` asks Zed to check that both branches always give the same answer.\nbitCount(x: int[0..=255]) -> int = @equivalent if target::has_intrinsic(\"bit.popcount\") {\n  popcountSwar(x)\n} else { popcountLoop(x) };\n\nbyte = 181;\nbitCount(byte)",
       "expectedOutput": "int:5",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     }
   ],
@@ -74,7 +74,7 @@
       "prompt": "Set `reading` to 255. Do the lookup table and the direct call still agree?",
       "hint": "255 × 255 div 255 = 255, and the table entry is exactly the same number — computed long before the program ran.",
       "mode": "executable",
-      "tryCode": "//@control reading slider min=0 max=255 step=1 label=\"Live sensor reading\"\n//@output folded number label=\"brighten(160), folded while compiling\"\n//@output fromTable number label=\"TABLE[reading]: one memory load\"\n//@output direct number label=\"brighten(reading), computed directly\"\n//@output agree badge label=\"Table and direct call agree?\"\n// ONE ordinary pure function. No const-fn dialect, no macros, no build scripts.\nbrighten(x: int[0..=255]) -> int = (x * x) div 255;\n\n// Every input is known here, so the compiler simply runs it: KNOWN is the constant 100.\nKNOWN = brighten(160);\n\n// A 256-entry lookup table, built by the compiler and stored in the read-only\n// data of the binary: zero heap allocation, zero startup cost.\nTABLE = for i in 0..<256 { brighten(i) };\n\nmain() = {\n  reading = 255;\n  .folded = KNOWN;\n  .fromTable = TABLE[reading] else #outOfBounds -> 0;\n  .direct = brighten(reading);\n  .agree = fromTable == direct;\n};",
+      "tryCode": "//@control reading slider min=0 max=255 step=1 label=\"Live sensor reading\"\n//@output folded number label=\"brighten(160), folded while compiling\"\n//@output fromTable number label=\"TABLE[reading]: one memory load\"\n//@output direct number label=\"brighten(reading), computed directly\"\n//@output agree badge label=\"Table and direct call agree?\"\n// ONE ordinary pure function. No const-fn dialect, no macros, no build scripts.\nbrighten(x: int[0..=255]) -> int = (x * x) div 255;\n\n// Every input is known here, so the compiler simply runs it: KNOWN is the constant 100.\nKNOWN = brighten(160);\n\n// A 256-entry lookup table, built by the compiler and stored in the read-only\n// data of the binary: zero heap allocation, zero startup cost.\nTABLE = for i in 0..<256 { brighten(i) };\n\nreading = 255;\n.folded = KNOWN;\n.fromTable = TABLE[reading] else #outOfBounds -> 0;\n.direct = brighten(reading);\n.agree = fromTable == direct;",
       "expectedOutput": "record:{folded=int:100,fromTable=int:255,direct=int:255,agree=bool:true}"
     },
     {
@@ -83,7 +83,7 @@
       "prompt": "`brighten` accepts `int[0..=255]`. Calling it with 300 is evaluated early — and rejected before the program ever runs.",
       "hint": "The same range check that would guard a runtime input is simply run at compile time when the input is known.",
       "mode": "expected_error",
-      "tryCode": "brighten(x: int[0..=255]) -> int = (x * x) div 255;\n\nmain() -> int = brighten(300);",
+      "tryCode": "brighten(x: int[0..=255]) -> int = (x * x) div 255;\n\nbrighten(300)",
       "expectedErrorCode": "E_TYPE_MISMATCH"
     }
   ]

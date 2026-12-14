@@ -47,10 +47,10 @@
       "id": "numbers-euclidean-div-mod",
       "title": "24-hour clock with Euclidean mod",
       "description": "Adds a positive or negative hour shift; Euclidean `mod` keeps the result in 0..23.",
-      "code": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  (hour + delta) mod 24;\n\nmain() -> int = {\n  startHour = 2;\n  shiftHours = -5;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
+      "code": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  (hour + delta) mod 24;\n\nstartHour = 2;\nshiftHours = -5;\nwrapHour(hour: startHour, delta: shiftHours)",
       "expectedOutput": "int:21",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     },
     {
@@ -59,11 +59,11 @@
       "id": "numbers-exact-vs-float",
       "title": "Floats vs. exact fractions",
       "description": "IEEE floats round 0.1 + 0.2 to 0.30000000000000004; exact `rat` fractions do not.",
-      "code": "//@control pair radio options=\"1:0.1 + 0.2|2:0.2 + 0.4|3:0.1 + 0.7\" label=\"Pair to compare\"\n//@output floatSum number label=\"Sum with floats (f64)\"\n//@output floatsEqual badge label=\"Floats exact?\"\n//@output exactEqual badge label=\"Exact fractions (rat)?\"\ncomparePair(pair: int) = {\n  // f64 follows the IEEE 754 standard, exactly like C, Rust, or JavaScript...\n  .floatSum = match pair { 1 -> 0.1 + 0.2, 2 -> 0.2 + 0.4, _ -> 0.1 + 0.7 };\n  .floatsEqual = match pair { 1 -> 0.1 + 0.2 == 0.3, 2 -> 0.2 + 0.4 == 0.6, _ -> 0.1 + 0.7 == 0.8 };\n  // ...while `rat` values (written with an `r` suffix) are exact fractions.\n  .exactEqual = match pair {\n    1 -> 1r / 10r + 2r / 10r == 3r / 10r,\n    2 -> 2r / 10r + 4r / 10r == 6r / 10r,\n    _ -> 1r / 10r + 7r / 10r == 8r / 10r,\n  };\n};\n\nmain() = {\n  pair = 1;\n  comparePair(pair:)\n};",
+      "code": "//@control pair radio options=\"1:0.1 + 0.2|2:0.2 + 0.4|3:0.1 + 0.7\" label=\"Pair to compare\"\n//@output floatSum number label=\"Sum with floats (f64)\"\n//@output floatsEqual badge label=\"Floats exact?\"\n//@output exactEqual badge label=\"Exact fractions (rat)?\"\ncomparePair(pair: int) = {\n  // f64 follows the IEEE 754 standard, exactly like C, Rust, or JavaScript...\n  .floatSum = match pair { 1 -> 0.1 + 0.2, 2 -> 0.2 + 0.4, _ -> 0.1 + 0.7 };\n  .floatsEqual = match pair { 1 -> 0.1 + 0.2 == 0.3, 2 -> 0.2 + 0.4 == 0.6, _ -> 0.1 + 0.7 == 0.8 };\n  // ...while `rat` values (written with an `r` suffix) are exact fractions.\n  .exactEqual = match pair {\n    1 -> 1r / 10r + 2r / 10r == 3r / 10r,\n    2 -> 2r / 10r + 4r / 10r == 6r / 10r,\n    _ -> 1r / 10r + 7r / 10r == 8r / 10r,\n  };\n};\n\npair = 1;\ncomparePair(pair:)",
       "expectedOutput": "record:{floatSum=f64:0x3fd3333333333334,floatsEqual=bool:false,exactEqual=bool:true}",
       "expectedTypes": [
         "comparePair: (int) -> {| exactEqual: bool, floatSum: f64[0.3..=0.30000000000000004] | f64[0.6..=0.6000000000000001] | f64[0.7999999999999999..=0.8], floatsEqual: bool |}",
-        "main: () -> {| exactEqual: bool, floatSum: f64[0.3..=0.30000000000000004] | f64[0.6..=0.6000000000000001] | f64[0.7999999999999999..=0.8], floatsEqual: bool |}"
+        "result: {| exactEqual: bool, floatSum: f64[0.3..=0.30000000000000004] | f64[0.6..=0.6000000000000001] | f64[0.7999999999999999..=0.8], floatsEqual: bool |}"
       ]
     },
     {
@@ -72,10 +72,10 @@
       "id": "numbers-utf8-text",
       "title": "UTF-8 text: bytes vs. characters",
       "description": "Strings are immutable UTF-8; `++` joins them, `.byte_len` and `.count` measure them.",
-      "code": "//@control name select options='\"Zed\":Zed|\"Zoë\":Zoë|\"José\":José' label=\"Name\"\n//@output text text label=\"Greeting\"\n//@output bytes number label=\"UTF-8 bytes (.byte_len)\"\n//@output chars number label=\"Characters (.count)\"\n//@output shout text label=\"Upper case (.upper)\"\nmain() = {\n  name = \"Zoë\";\n  greeting = \"Hello, \" ++ name ++ \"!\";\n  .text = greeting;\n  .bytes = greeting.byte_len;\n  .chars = greeting.count;\n  .shout = greeting.upper;\n};",
+      "code": "//@control name select options='\"Zed\":Zed|\"Zoë\":Zoë|\"José\":José' label=\"Name\"\n//@output text text label=\"Greeting\"\n//@output bytes number label=\"UTF-8 bytes (.byte_len)\"\n//@output chars number label=\"Characters (.count)\"\n//@output shout text label=\"Upper case (.upper)\"\nname = \"Zoë\";\ngreeting = \"Hello, \" ++ name ++ \"!\";\n.text = greeting;\n.bytes = greeting.byte_len;\n.chars = greeting.count;\n.shout = greeting.upper;",
       "expectedOutput": "record:{text=str:\"Hello, Zoë!\",bytes=int:12,chars=int:11,shout=str:\"HELLO, ZOË!\"}",
       "expectedTypes": [
-        "main: () -> {| bytes: int[0..], chars: int[0..], shout: Utf8String, text: Utf8String |}"
+        "result: {| bytes: int[0..], chars: int[0..], shout: Utf8String, text: Utf8String |}"
       ]
     },
     {
@@ -84,10 +84,10 @@
       "id": "numbers-subbyte-targets",
       "title": "Sub-byte ranges & target dispatch",
       "description": "Model 4-bit nibbles and 1.58-bit ternary weights as exact integer ranges alongside target-specialized `@equivalent` intrinsics.",
-      "code": "//@control nibble slider min=0 max=15 step=1 label=\"4-bit unsigned value (0..15)\"\n//@control trit radio options=\"-1:-1 (negative)|0:0 (zero)|1:+1 (positive)\" label=\"1.58-bit ternary weight\"\n//@output weighted number label=\"Quantized nibble × weight\"\n//@output exactRat status label=\"1/10 + 2/10 == 3/10 (exact rat)\"\n//@output popBits number label=\"Target-specialized popcount\"\ntype Nibble = int[0..=15];\ntype Trit = int[-1..=1];\n\npopFast(x: Nibble) -> int =\n  bitAnd(x, 1) + bitAnd(shr(x, 1), 1) + bitAnd(shr(x, 2), 1) + bitAnd(shr(x, 3), 1);\n\npopLoop(x: Nibble) -> int = loop i {\n  initial acc = 0;\n  while i < 4;\n  acc' = acc + bitAnd(shr(x, i), 1);\n  acc'\n};\n\nmain() = {\n  nibble = 11;\n  trit = 1;\n  .weighted = nibble * trit;\n  .exactRat = (1r / 10r + 2r / 10r) == (3r / 10r);\n  .popBits = @equivalent if target::has_intrinsic(\"bit.popcount\") {\n    popFast(nibble)\n  } else {\n    popLoop(nibble)\n  };\n};",
+      "code": "//@control nibble slider min=0 max=15 step=1 label=\"4-bit unsigned value (0..15)\"\n//@control trit radio options=\"-1:-1 (negative)|0:0 (zero)|1:+1 (positive)\" label=\"1.58-bit ternary weight\"\n//@output weighted number label=\"Quantized nibble × weight\"\n//@output exactRat status label=\"1/10 + 2/10 == 3/10 (exact rat)\"\n//@output popBits number label=\"Target-specialized popcount\"\ntype Nibble = int[0..=15];\ntype Trit = int[-1..=1];\n\npopFast(x: Nibble) -> int =\n  bitAnd(x, 1) + bitAnd(shr(x, 1), 1) + bitAnd(shr(x, 2), 1) + bitAnd(shr(x, 3), 1);\n\npopLoop(x: Nibble) -> int = loop i {\n  initial acc = 0;\n  while i < 4;\n  acc' = acc + bitAnd(shr(x, i), 1);\n  acc'\n};\n\nnibble = 11;\ntrit = 1;\n.weighted = nibble * trit;\n.exactRat = (1r / 10r + 2r / 10r) == (3r / 10r);\n.popBits = @equivalent if target::has_intrinsic(\"bit.popcount\") {\n  popFast(nibble)\n} else {\n  popLoop(nibble)\n};",
       "expectedOutput": "record:{weighted=int:11,exactRat=bool:true,popBits=int:3}",
       "expectedTypes": [
-        "main: () -> {| exactRat: bool, popBits: int, weighted: int |}"
+        "result: {| exactRat: bool, popBits: int, weighted: int |}"
       ]
     }
   ],
@@ -98,7 +98,7 @@
       "prompt": "Set `startHour` to 22 and `shiftHours` to 7 to cross midnight.",
       "hint": "(22 + 7) mod 24 = 29 mod 24 = 5, so the clock shows 5:00.",
       "mode": "executable",
-      "tryCode": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  (hour + delta) mod 24;\n\nmain() -> int = {\n  startHour = 22;\n  shiftHours = 7;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
+      "tryCode": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  (hour + delta) mod 24;\n\nstartHour = 22;\nshiftHours = 7;\nwrapHour(hour: startHour, delta: shiftHours)",
       "expectedOutput": "int:5"
     }
   ]

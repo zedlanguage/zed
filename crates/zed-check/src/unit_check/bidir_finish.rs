@@ -228,12 +228,13 @@ fn finish_scope_or_meta_step(
             } else {
                 init_q
             };
+            st.out.bound_vars.insert(name, bound.clone());
             let prev = st.scope.insert(name, bound);
-            st.work.push(WorkItem::PopLetScope { name, prev });
+            st.work.push(WorkItem::PopLetScope { id, name, prev });
             st.work.push(WorkItem::Enter(body));
             Ok(())
         }
-        WorkItem::PopLetScope { name, prev } => {
+        WorkItem::PopLetScope { name, prev, .. } => {
             if let Some(old) = prev {
                 st.scope.insert(name, old);
             } else {
@@ -257,7 +258,7 @@ fn finish_scope_or_meta_step(
             st.vals.push(QuantityType::unitless(NumericKind::Int));
             Ok(())
         }
-        WorkItem::FinishOpaque { argc, result } => {
+        WorkItem::FinishOpaque { argc, result, .. } => {
             pop_n(&mut st.vals, argc);
             st.vals.push(result);
             Ok(())

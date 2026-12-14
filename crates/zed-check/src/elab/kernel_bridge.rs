@@ -48,6 +48,7 @@ pub fn lower_unit_to_kernel(
         functions: ctx.functions,
         preamble: ctx.preamble,
         def_terms: ctx.def_terms,
+        def_trace_syms: ctx.def_trace_syms,
     })
 }
 
@@ -82,6 +83,7 @@ pub(crate) struct KernelLowerer<'a> {
     pub(crate) functions: Vec<(SymId, DefId, SymId)>,
     pub(crate) preamble: Vec<(SymId, TermId)>,
     pub(crate) def_terms: DenseMap<DefId, TermId>,
+    pub(crate) def_trace_syms: FastHashMap<DefId, Vec<SymId>>,
     pub(crate) scope_syms: FastHashMap<SymId, SymId>,
     pub(crate) sym_undo: Vec<(SymId, Option<SymId>)>,
     pub(crate) scope_marks: Vec<usize>,
@@ -112,6 +114,7 @@ impl<'a> KernelLowerer<'a> {
             functions: Vec::new(),
             preamble: Vec::new(),
             def_terms: DenseMap::with_capacity(resolved.defs.len()),
+            def_trace_syms: FastHashMap::default(),
             scope_syms: FastHashMap::default(),
             sym_undo: Vec::new(),
             scope_marks: Vec::new(),
@@ -127,6 +130,10 @@ impl<'a> KernelLowerer<'a> {
         let s = SymId(self.next_fresh);
         self.next_fresh = self.next_fresh.wrapping_add(1);
         s
+    }
+
+    pub(crate) fn record_def_trace_sym(&mut self, def_id: DefId, sym: SymId) {
+        self.def_trace_syms.entry(def_id).or_default().push(sym);
     }
 
     pub(crate) fn binder_or_fresh(&mut self, name: SymId, span: Span) -> SymId {

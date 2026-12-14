@@ -36,10 +36,10 @@
       "id": "structs-with-and-match",
       "title": "Move a 2D point using `with` and `match`",
       "description": "Applies a chosen movement command to an immutable Point struct and computes its distance from (0, 0).",
-      "code": "//@control stepSize slider min=1 max=10 step=1 label=\"Step size\"\n//@control moveDir radio options=\"#east:East (+x)|#north:North (+y)|#diag:Diagonal (+x,+y)\" label=\"Direction\"\n//@output result number label=\"Manhattan distance from origin\"\nstruct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\ntype Move = #east | #north | #diag;\n\nstep(p: Point, dir: Move, dist: int) -> Point = match dir {\n  #east -> p with { x = p.x + dist },\n  #north -> p with { y = p.y + dist },\n  #diag -> p with { x = p.x + dist, y = p.y + dist },\n};\n\nmain() -> int = {\n  origin = Point(x: 3, y: 4);\n  stepSize = 5;\n  moveDir = #east;\n  moved = step(p: origin, dir: moveDir, dist: stepSize);\n  moved.manhattan()\n};",
+      "code": "//@control stepSize slider min=1 max=10 step=1 label=\"Step size\"\n//@control moveDir radio options=\"#east:East (+x)|#north:North (+y)|#diag:Diagonal (+x,+y)\" label=\"Direction\"\n//@output result number label=\"Manhattan distance from origin\"\nstruct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\ntype Move = #east | #north | #diag;\n\nstep(p: Point, dir: Move, dist: int) -> Point = match dir {\n  #east -> p with { x = p.x + dist },\n  #north -> p with { y = p.y + dist },\n  #diag -> p with { x = p.x + dist, y = p.y + dist },\n};\n\norigin = Point(x: 3, y: 4);\nstepSize = 5;\nmoveDir = #east;\nmoved = step(p: origin, dir: moveDir, dist: stepSize);\nmoved.manhattan()",
       "expectedOutput": "int:12",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     }
   ],
@@ -50,7 +50,7 @@
       "prompt": "Switch `moveDir` to `#diag` and `stepSize` to `6`, updating both `x` and `y` at once.",
       "hint": "Origin (3, 4) shifted diagonally by 6 becomes (9, 10), giving `9 + 10 = 19`.",
       "mode": "executable",
-      "tryCode": "//@control stepSize slider min=1 max=10 step=1 label=\"Step size\"\n//@control moveDir radio options=\"#east:East (+x)|#north:North (+y)|#diag:Diagonal (+x,+y)\" label=\"Direction\"\n//@output result number label=\"Manhattan distance from origin\"\nstruct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\ntype Move = #east | #north | #diag;\n\nstep(p: Point, dir: Move, dist: int) -> Point = match dir {\n  #east -> p with { x = p.x + dist },\n  #north -> p with { y = p.y + dist },\n  #diag -> p with { x = p.x + dist, y = p.y + dist },\n};\n\nmain() -> int = {\n  origin = Point(x: 3, y: 4);\n  stepSize = 6;\n  moveDir = #diag;\n  moved = step(p: origin, dir: moveDir, dist: stepSize);\n  moved.manhattan()\n};",
+      "tryCode": "//@control stepSize slider min=1 max=10 step=1 label=\"Step size\"\n//@control moveDir radio options=\"#east:East (+x)|#north:North (+y)|#diag:Diagonal (+x,+y)\" label=\"Direction\"\n//@output result number label=\"Manhattan distance from origin\"\nstruct Point { x: int, y: int }\nPoint.manhattan() -> int = this.x + this.y;\ntype Move = #east | #north | #diag;\n\nstep(p: Point, dir: Move, dist: int) -> Point = match dir {\n  #east -> p with { x = p.x + dist },\n  #north -> p with { y = p.y + dist },\n  #diag -> p with { x = p.x + dist, y = p.y + dist },\n};\n\norigin = Point(x: 3, y: 4);\nstepSize = 6;\nmoveDir = #diag;\nmoved = step(p: origin, dir: moveDir, dist: stepSize);\nmoved.manhattan()",
       "expectedOutput": "int:19"
     }
   ]

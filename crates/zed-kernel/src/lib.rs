@@ -13,6 +13,8 @@
 //! 6. `Gen` — generation sequence over steps with before/after guards
 //! 7. `Port` — sole boundary to the outside world
 
+#![forbid(unsafe_code)]
+
 pub mod analysis;
 mod analysis_ports;
 mod coll_prims;
@@ -28,6 +30,9 @@ pub mod eval_fuel;
 mod eval_gen;
 pub mod eval_memo;
 mod eval_par_fork;
+pub mod eval_trace;
+#[cfg(test)]
+mod eval_trace_tests;
 mod eval_trampoline;
 pub mod family;
 mod family_demand;
@@ -88,6 +93,7 @@ pub use crate::error::{BuiltinAtoms, KernelError};
 pub use crate::eval::{EvalConfig, EvalSession};
 pub use crate::eval_fuel::{FuncFuelEntry, FuncFuelTable};
 pub use crate::eval_memo::FuncMemoTable;
+pub use crate::eval_trace::{DEFAULT_MAX_TRACE_STAGES, EvalValueTrace, StageValue, VarValueTrace};
 pub use crate::family::{FamilyArena, LazyFamilyNode};
 pub use crate::fix::FixSchedule;
 pub use crate::keypath::{FactAddr, KeyPath, KeyStep, Origin, OriginKind};

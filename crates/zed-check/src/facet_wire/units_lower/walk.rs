@@ -108,6 +108,8 @@ pub(super) struct Lowered {
     pub(super) arena: UnitArena,
     pub(super) root: V,
     pub(super) sites: FastHashMap<u32, Site>,
+    pub(super) expr_nodes: Vec<(ExprId, UnitExprId)>,
+    pub(super) sym_defs: Vec<(DefId, SymId)>,
     /// `.to` calls and `::units` reads whose receiver unit is unknown: the
     /// span and the construct.
     pub(super) unknown_recv: Vec<(Span, &'static str)>,
@@ -128,6 +130,8 @@ pub(super) struct Walker<'s, 'a> {
     pub(super) work: Vec<Step>,
     pub(super) lets: Vec<LetEntry>,
     pub(super) sites: FastHashMap<u32, Site>,
+    pub(super) expr_nodes: Vec<(ExprId, UnitExprId)>,
+    pub(super) sym_defs: Vec<(DefId, SymId)>,
     pub(super) unknown_recv: Vec<(Span, &'static str)>,
 }
 
@@ -149,6 +153,8 @@ impl<'s, 'a> Walker<'s, 'a> {
             work: Vec::new(),
             lets: Vec::new(),
             sites: FastHashMap::default(),
+            expr_nodes: Vec::new(),
+            sym_defs: Vec::new(),
             unknown_recv: Vec::new(),
         }
     }
@@ -177,6 +183,7 @@ impl<'s, 'a> Walker<'s, 'a> {
                 Step::PushLambdaParam { eid, def, qty } => {
                     let sym = self.sh.def_sym(def);
                     self.known.insert(def, sym);
+                    self.sym_defs.push((def, sym));
                     let sp = self.span(eid);
                     let init = self.arena.alloc(
                         UnitExpr::Opaque {
@@ -194,6 +201,8 @@ impl<'s, 'a> Walker<'s, 'a> {
             arena: self.arena,
             root,
             sites: self.sites,
+            expr_nodes: self.expr_nodes,
+            sym_defs: self.sym_defs,
             unknown_recv: self.unknown_recv,
         }
     }
@@ -229,6 +238,9 @@ impl<'s, 'a> Walker<'s, 'a> {
             id: self.arena.alloc(node, self.span(e)),
             unknown,
         };
+        if !unknown {
+            self.expr_nodes.push((e, v.id));
+        }
         self.vals.push(v);
         v
     }
@@ -444,6 +456,7 @@ impl<'s, 'a> Walker<'s, 'a> {
         };
         if let Some(d) = known_def {
             self.known.insert(d, name);
+            self.sym_defs.push((d, name));
         }
         self.lets.push(LetEntry {
             name,

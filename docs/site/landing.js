@@ -31,10 +31,8 @@ tally(n: int[1..]) = loop i {
   .count' = count + 1;
 };
 
-main() -> int {
-  stats = tally(5);
-  sumTriples(4) + stats.total + stats.count
-}`,
+stats = tally(5);
+sumTriples(4) + stats.total + stats.count`,
   },
   {
     id: 'calculus',
@@ -51,11 +49,9 @@ main() -> int {
 fall(t: f64 with units("s")) -> f64 with units("m") =
   0.5 * (9.81 with units("m s^-2")) * t * t;
 
-main() -> f64 {
-  // Exact symbolic derivative; Zed infers its unit as m s^-1.
-  velocity = derivative(fall);
-  velocity(3.0 with units("s"))
-}`,
+// Exact symbolic derivative; Zed infers its unit as m s^-1.
+velocity = derivative(fall);
+velocity(3.0 with units("s"))`,
   },
   {
     id: 'binary-codecs',
@@ -74,12 +70,10 @@ packTcp(src: int[0..=65535], dst: int[0..=65535], syn: bool, ack: bool) -> int {
   shl(src, 24) + shl(dst, 8) + flags
 }
 
-main() -> int {
-  wire = packTcp(443, 8080, true, true);
-  src = bitAnd(shr(wire, 24), 65535);
-  dst = bitAnd(shr(wire, 8), 65535);
-  src + dst
-}`,
+wire = packTcp(443, 8080, true, true);
+src = bitAnd(shr(wire, 24), 65535);
+dst = bitAnd(shr(wire, 8), 65535);
+src + dst`,
   },
   {
     id: 'parallel-wavefronts',
@@ -100,7 +94,7 @@ countPaths(rows: int[1..=8], cols: int[1..=8]) -> int {
   paths[rows][cols] else #notFound -> 0
 }
 
-main() -> int = countPaths(rows: 4, cols: 4);`,
+countPaths(rows: 4, cols: 4)`,
   },
   {
     id: 'partial-evaluation',
@@ -121,10 +115,8 @@ KNOWN = brighten(160);
 // A 256-entry table, built while compiling and stored in the binary.
 TABLE = for i in 0..<256 { brighten(i) };
 
-main() -> int {
-  reading = 200;  // in a real program: from a sensor or a file
-  (TABLE[reading] else #outOfBounds -> 0) + KNOWN
-}`,
+reading = 200;  // in a real program: from a sensor or a file
+(TABLE[reading] else #outOfBounds -> 0) + KNOWN`,
   },
   {
     id: 'ports-security',
@@ -142,11 +134,9 @@ main() -> int {
 selectShare(secretBit: bool with taint(#secret), a: int[0..=255], b: int[0..=255]) -> int =
   if secretBit then a else b;
 
-main(m: MainArgs) -> int {
-  share = selectShare(true, 42, 7) + selectShare(false, 42, 7);
-  m.stdout <- "deterministic replay ok\\n";
-  share
-}`,
+share = selectShare(true, 42, 7) + selectShare(false, 42, 7);
+m.stdout <- "deterministic replay ok\\n";
+share`,
   },
   {
     id: 'numerics-targets',
@@ -165,11 +155,9 @@ type Trit = int[-1..=1];
 
 scaleWeight(x: Nibble, w: Trit) -> int = x * w;
 
-main() -> int {
-  exact = (1r / 10r + 2r / 10r) == (3r / 10r);
-  bonus = @equivalent if target::has_intrinsic("bit.popcount") { 10 } else { 10 };
-  scaleWeight(15, 1) + (if exact then bonus else 0)
-}`,
+exact = (1r / 10r + 2r / 10r) == (3r / 10r);
+bonus = @equivalent if target::has_intrinsic("bit.popcount") { 10 } else { 10 };
+scaleWeight(15, 1) + (if exact then bonus else 0)`,
   },
 ];
 

@@ -38,10 +38,10 @@
       "id": "morphisms-comprehension-sum",
       "title": "Filter and total a shopping cart",
       "description": "Keeps prices at or above a threshold, optionally adds tax, and adds them up.",
-      "code": "//@control minPrice slider min=0 max=50 step=10 label=\"Minimum item price\"\n//@control includeTax checkbox label=\"Add 10% tax\"\n//@output result number label=\"Filtered cart total\" unit=\"credits\"\nmain() -> int = {\n  prices = [10, 20, 30, 40, 50];\n  minPrice = 20;\n  includeTax = false;\n  prices\n    .where(p -> p >= minPrice)\n    .map(p -> if includeTax then p + p div 10 else p)\n    .orderedValues\n    .foldl(0, (total, p) -> total + p)\n};",
+      "code": "//@control minPrice slider min=0 max=50 step=10 label=\"Minimum item price\"\n//@control includeTax checkbox label=\"Add 10% tax\"\n//@output result number label=\"Filtered cart total\" unit=\"credits\"\nprices = [10, 20, 30, 40, 50];\nminPrice = 20;\nincludeTax = false;\nprices\n  .where(p -> p >= minPrice)\n  .map(p -> if includeTax then p + p div 10 else p)\n  .orderedValues\n  .foldl(0, (total, p) -> total + p)",
       "expectedOutput": "int:140",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     },
     {
@@ -50,10 +50,10 @@
       "id": "morphisms-map-lookup",
       "title": "Look up prices in a map",
       "description": "A `Utf8String ->? int` map: lookups can miss, and Zed makes you say what happens then.",
-      "code": "//@control item select options='\"apple\":Apple|\"bread\":Bread|\"cheese\":Cheese|\"durian\":Durian (not stocked)' label=\"Look up an item\"\n//@output result badge label=\"Price\"\nmain() -> int | #notStocked = {\n  prices: Utf8String ->? int = Map();\n  shop = prices.set(\"apple\", 3).set(\"bread\", 4).set(\"cheese\", 9);\n  item = \"bread\";\n  // A map lookup can miss, so `.get` returns `int | #notFound` — handle it!\n  shop.get(item) else #notFound -> #notStocked\n};",
+      "code": "//@control item select options='\"apple\":Apple|\"bread\":Bread|\"cheese\":Cheese|\"durian\":Durian (not stocked)' label=\"Look up an item\"\n//@output result badge label=\"Price\"\nprices: Utf8String ->? int = Map();\nshop = prices.set(\"apple\", 3).set(\"bread\", 4).set(\"cheese\", 9);\nitem = \"bread\";\n// A map lookup can miss, so `.get` returns `int | #notFound` — handle it!\nshop.get(item) else #notFound -> #notStocked",
       "expectedOutput": "int:4",
       "expectedTypes": [
-        "main: () -> int | #notStocked"
+        "result: int | #notStocked"
       ]
     }
   ],
@@ -64,7 +64,7 @@
       "prompt": "Set `minPrice` to 30 and `includeTax` to `true`.",
       "hint": "Only 30, 40, and 50 qualify; with tax they become 33 + 44 + 55 = 132.",
       "mode": "executable",
-      "tryCode": "//@control minPrice slider min=0 max=50 step=10 label=\"Minimum item price\"\n//@control includeTax checkbox label=\"Add 10% tax\"\n//@output result number label=\"Filtered cart total\" unit=\"credits\"\nmain() -> int = {\n  prices = [10, 20, 30, 40, 50];\n  minPrice = 30;\n  includeTax = true;\n  prices\n    .where(p -> p >= minPrice)\n    .map(p -> if includeTax then p + p div 10 else p)\n    .orderedValues\n    .foldl(0, (total, p) -> total + p)\n};",
+      "tryCode": "//@control minPrice slider min=0 max=50 step=10 label=\"Minimum item price\"\n//@control includeTax checkbox label=\"Add 10% tax\"\n//@output result number label=\"Filtered cart total\" unit=\"credits\"\nprices = [10, 20, 30, 40, 50];\nminPrice = 30;\nincludeTax = true;\nprices\n  .where(p -> p >= minPrice)\n  .map(p -> if includeTax then p + p div 10 else p)\n  .orderedValues\n  .foldl(0, (total, p) -> total + p)",
       "expectedOutput": "int:132"
     }
   ]

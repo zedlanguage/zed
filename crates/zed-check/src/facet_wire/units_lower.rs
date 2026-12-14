@@ -34,7 +34,7 @@ use zed_types::{TypeId as TyId, TypeNode};
 
 use self::ho_fn::{HoFnUnits, HoParamUnit};
 use self::ho_fn_sub::tuple_has_units;
-use self::rewrites::{Outcome, translate};
+use self::rewrites::{Outcome, record_body_units, record_shared_units, translate};
 use self::sigs::{
     FnBody, Shared, TupleElemUnit, all_fn_decls, callee_sig, carrier_ty, declared, facet_texts,
     grade, numeric_of_ty, register_fn, register_lambdas, register_value,
@@ -103,6 +103,7 @@ pub fn check_unit_bodies(
         }
         ad_units::register_ad_unit_callees(&mut sh, env, &mut ctx, &mut out.diags);
         ho_fn::check_ho_fn_call_sites(&mut sh, env, &mut ctx, &mut out.diags);
+        record_shared_units(&sh, env, &mut out);
         for f in fns {
             check_body(&mut sh, env, &mut ctx, f, &mut out);
         }
@@ -120,6 +121,8 @@ pub fn check_unit_bodies(
         typed.expr_types.insert(eid.0, ty);
     }
     typed.unit_rewrites.extend(out.rewrites);
+    typed.def_units = out.def_units;
+    typed.expr_units = out.expr_units;
     out.diags
 }
 
@@ -164,7 +167,10 @@ fn check_body(
         None => UnitCheckMode::Synth,
     };
     match check_unit_expr(env, &low.arena, ctx, low.root.id, &mode, sh.interner) {
-        Ok(checked) => translate(sh.ast, &sh.typed.arena, &low.sites, &checked, out),
+        Ok(checked) => {
+            translate(sh.ast, &sh.typed.arena, &low.sites, &checked, out);
+            record_body_units(env, sh.interner, &low, &checked, out);
+        }
         Err(d) => out.diags.push(*d),
     }
 }

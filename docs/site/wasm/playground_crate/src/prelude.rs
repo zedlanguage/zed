@@ -1,5 +1,7 @@
 //! Demand-driven hygienic prelude linker for the browser playground.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 
 use zed_hash::FastHashSet;
@@ -12,36 +14,48 @@ use zed_span::FileId;
 use zed_syntax::ast::{BindTarget, Decl};
 use zed_syntax::{SyntaxMode, parse_module_with_mode};
 
+use crate::script_wrap::wrap_script_if_needed;
+use crate::span_map::SpanMapper;
+
 const PRELUDE_MANGLE_PREFIX: &str = "__zed_prel_";
 
-/// Prepared playground source with optional demand-driven embedded prelude appended.
+/// Prepared playground source with optional script wrapper and embedded prelude appended.
 pub struct PreparedSource {
     pub effective: String,
     pub trusted_prelude_start: Option<u32>,
+    pub was_wrapped: bool,
+    pub mapper: SpanMapper,
 }
 
-fn unlinked(source: &str) -> PreparedSource {
+fn finish_unlinked(effective: String, was_wrapped: bool, mapper: SpanMapper) -> PreparedSource {
     PreparedSource {
-        effective: source.to_owned(),
+        effective,
         trusted_prelude_start: None,
+        was_wrapped,
+        mapper,
     }
 }
 
-/// Appends only the transitively referenced embedded prelude declarations after
-/// `source` so user byte spans, line numbers, and diagnostics never shift.
+/// Auto-wraps unwrapped scripts when needed and appends only transitively referenced
+/// embedded prelude declarations while recording exact span mapping back to `source`.
 pub fn prepare_with_prelude(source: &str) -> PreparedSource {
+    let wrapped = wrap_script_if_needed(source);
+    let user_eff = wrapped.effective_user;
+    let was_wrapped = wrapped.was_wrapped;
+    let mut mapper = wrapped.mapper;
+
     let mut seeds = BTreeSet::new();
-    visit_code_ident_tokens(source, |ident, _, _| {
+    visit_code_ident_tokens(&user_eff, |ident, _, _| {
         if is_embedded_prelude_export(ident) {
             seeds.insert(ident.to_owned());
         }
     });
     if seeds.is_empty() {
-        return unlinked(source);
+        return finish_unlinked(user_eff, was_wrapped, mapper);
     }
 
     let mut interner = Interner::new();
-    let parsed = parse_module_with_mode(FileId(0), source, &mut interner, SyntaxMode::DotAssign);
+    let parsed = parse_module_with_mode(FileId(0), &user_eff, &mut interner, SyntaxMode::DotAssign);
     let (user_vals, user_types) =
         collect_user_top_names(&parsed.arena, &parsed.top_decls, &interner);
 
@@ -74,20 +88,23 @@ pub fn prepare_with_prelude(source: &str) -> PreparedSource {
     }
 
     if appended.is_empty() {
-        return unlinked(source);
+        return finish_unlinked(user_eff, was_wrapped, mapper);
     }
 
-    let mut effective = String::with_capacity(source.len() + appended.len() + 2);
-    effective.push_str(source);
+    let mut effective = String::with_capacity(user_eff.len() + appended.len() + 2);
+    effective.push_str(&user_eff);
     if !effective.ends_with('\n') {
         effective.push('\n');
     }
     let prelude_start = u32::try_from(effective.len()).unwrap_or(u32::MAX);
     effective.push_str(&appended);
     effective.push('\n');
+    mapper.set_prelude_start(Some(prelude_start));
     PreparedSource {
         effective,
         trusted_prelude_start: Some(prelude_start),
+        was_wrapped,
+        mapper,
     }
 }
 

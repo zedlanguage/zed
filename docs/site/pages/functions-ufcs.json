@@ -36,10 +36,10 @@
       "id": "ufcs-chain-clamp",
       "title": "Left-to-right signal scaling and clamping pipeline",
       "description": "Chains ordinary functions with dot syntax and named arguments to boost and clamp a sensor level.",
-      "code": "//@control level slider min=-20 max=80 step=5 label=\"Raw sensor level\"\n//@control gain radio options=\"1:1x|2:2x|3:3x\" label=\"Gain multiplier\"\n//@control ceiling select options=\"50:Cap at 50|100:Cap at 100|150:Cap at 150\" label=\"Upper cap\"\n//@output result meter label=\"Clamped output\" min=0 max=150\nscale(x: int, factor: int) -> int = x * factor;\naddOffset(x: int, bias: int) -> int = x + bias;\nclampRange(x: int, lo: int, hi: int) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\nmain() -> int = {\n  level = 25;\n  gain = 2;\n  ceiling = 100;\n  level\n    .scale(factor: gain)\n    .addOffset(bias: 10)\n    .clampRange(lo: 0, hi: ceiling)\n};",
+      "code": "//@control level slider min=-20 max=80 step=5 label=\"Raw sensor level\"\n//@control gain radio options=\"1:1x|2:2x|3:3x\" label=\"Gain multiplier\"\n//@control ceiling select options=\"50:Cap at 50|100:Cap at 100|150:Cap at 150\" label=\"Upper cap\"\n//@output result meter label=\"Clamped output\" min=0 max=150\nscale(x: int, factor: int) -> int = x * factor;\naddOffset(x: int, bias: int) -> int = x + bias;\nclampRange(x: int, lo: int, hi: int) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\nlevel = 25;\ngain = 2;\nceiling = 100;\nlevel\n  .scale(factor: gain)\n  .addOffset(bias: 10)\n  .clampRange(lo: 0, hi: ceiling)",
       "expectedOutput": "int:60",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     }
   ],
@@ -50,7 +50,7 @@
       "prompt": "Switch `gain` to `3` and `ceiling` to `100` so `45 * 3 + 10 = 145` clamps cleanly down to `100`.",
       "hint": "Notice how every stage of the pipeline reads from top to bottom.",
       "mode": "executable",
-      "tryCode": "//@control level slider min=-20 max=80 step=5 label=\"Raw sensor level\"\n//@control gain radio options=\"1:1x|2:2x|3:3x\" label=\"Gain multiplier\"\n//@control ceiling select options=\"50:Cap at 50|100:Cap at 100|150:Cap at 150\" label=\"Upper cap\"\n//@output result meter label=\"Clamped output\" min=0 max=150\nscale(x: int, factor: int) -> int = x * factor;\naddOffset(x: int, bias: int) -> int = x + bias;\nclampRange(x: int, lo: int, hi: int) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\nmain() -> int = {\n  level = 45;\n  gain = 3;\n  ceiling = 100;\n  level\n    .scale(factor: gain)\n    .addOffset(bias: 10)\n    .clampRange(lo: 0, hi: ceiling)\n};",
+      "tryCode": "//@control level slider min=-20 max=80 step=5 label=\"Raw sensor level\"\n//@control gain radio options=\"1:1x|2:2x|3:3x\" label=\"Gain multiplier\"\n//@control ceiling select options=\"50:Cap at 50|100:Cap at 100|150:Cap at 150\" label=\"Upper cap\"\n//@output result meter label=\"Clamped output\" min=0 max=150\nscale(x: int, factor: int) -> int = x * factor;\naddOffset(x: int, bias: int) -> int = x + bias;\nclampRange(x: int, lo: int, hi: int) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\nlevel = 45;\ngain = 3;\nceiling = 100;\nlevel\n  .scale(factor: gain)\n  .addOffset(bias: 10)\n  .clampRange(lo: 0, hi: ceiling)",
       "expectedOutput": "int:100"
     }
   ]

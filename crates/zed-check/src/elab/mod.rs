@@ -216,6 +216,8 @@ pub struct KernelOracle {
     pub preamble: Vec<(SymId, TermId)>,
     /// Map from function/binding [`DefId`] to its translated [`TermId`].
     pub def_terms: DenseMap<DefId, TermId>,
+    /// Loop step/local/primed [`DefId`] -> synthetic [`SymId`] trace bindings.
+    pub def_trace_syms: FastHashMap<DefId, Vec<SymId>>,
 }
 
 impl KernelOracle {

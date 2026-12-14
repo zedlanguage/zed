@@ -37,10 +37,10 @@
       "id": "egraph-certified-identity",
       "title": "Test an algebraic identity across a range",
       "description": "Compares `(x + x) + (x * 0)` with `2 * x` for every x in a range you choose.",
-      "code": "//@control lo slider min=-1000 max=0 step=100 label=\"Test from\"\n//@control hi slider min=0 max=1000 step=100 label=\"Test up to\"\n//@output agree number label=\"Inputs where both forms agree\"\n//@output total number label=\"Inputs tested\"\n//@output identityHolds status label=\"(x + x) + (x * 0) == 2x everywhere tested?\"\nunsimplified(x: int) -> int = (x + x) + (x * 0);\nsimplified(x: int) -> int = x * 2;\n\nmain() = {\n  lo = -100;\n  hi = 100;\n  checked = loop i {\n    initial .agree = 0;\n    initial .total = 0;\n    while lo + i <= hi;\n    x = lo + i;\n    agree' = if unsimplified(x) == simplified(x) then agree + 1 else agree;\n    total' = total + 1;\n  };\n  .agree = checked.agree;\n  .total = checked.total;\n  .identityHolds = checked.agree == checked.total;\n};",
+      "code": "//@control lo slider min=-1000 max=0 step=100 label=\"Test from\"\n//@control hi slider min=0 max=1000 step=100 label=\"Test up to\"\n//@output agree number label=\"Inputs where both forms agree\"\n//@output total number label=\"Inputs tested\"\n//@output identityHolds status label=\"(x + x) + (x * 0) == 2x everywhere tested?\"\nunsimplified(x: int) -> int = (x + x) + (x * 0);\nsimplified(x: int) -> int = x * 2;\n\nlo = -100;\nhi = 100;\nchecked = loop i {\n  initial .agree = 0;\n  initial .total = 0;\n  while lo + i <= hi;\n  x = lo + i;\n  agree' = if unsimplified(x) == simplified(x) then agree + 1 else agree;\n  total' = total + 1;\n};\n.agree = checked.agree;\n.total = checked.total;\n.identityHolds = checked.agree == checked.total;",
       "expectedOutput": "record:{agree=int:201,total=int:201,identityHolds=bool:true}",
       "expectedTypes": [
-        "main: () -> {| agree: int, identityHolds: bool, total: int |}"
+        "result: {| agree: int, identityHolds: bool, total: int |}"
       ]
     }
   ],
@@ -51,7 +51,7 @@
       "prompt": "Set `lo` to -500 and `hi` to 500 and confirm the identity still holds for all 1,001 inputs.",
       "hint": "Then try breaking `simplified` on purpose and watch the agreement count drop.",
       "mode": "executable",
-      "tryCode": "//@control lo slider min=-1000 max=0 step=100 label=\"Test from\"\n//@control hi slider min=0 max=1000 step=100 label=\"Test up to\"\n//@output agree number label=\"Inputs where both forms agree\"\n//@output total number label=\"Inputs tested\"\n//@output identityHolds status label=\"(x + x) + (x * 0) == 2x everywhere tested?\"\nunsimplified(x: int) -> int = (x + x) + (x * 0);\nsimplified(x: int) -> int = x * 2;\n\nmain() = {\n  lo = -500;\n  hi = 500;\n  checked = loop i {\n    initial .agree = 0;\n    initial .total = 0;\n    while lo + i <= hi;\n    x = lo + i;\n    agree' = if unsimplified(x) == simplified(x) then agree + 1 else agree;\n    total' = total + 1;\n  };\n  .agree = checked.agree;\n  .total = checked.total;\n  .identityHolds = checked.agree == checked.total;\n};",
+      "tryCode": "//@control lo slider min=-1000 max=0 step=100 label=\"Test from\"\n//@control hi slider min=0 max=1000 step=100 label=\"Test up to\"\n//@output agree number label=\"Inputs where both forms agree\"\n//@output total number label=\"Inputs tested\"\n//@output identityHolds status label=\"(x + x) + (x * 0) == 2x everywhere tested?\"\nunsimplified(x: int) -> int = (x + x) + (x * 0);\nsimplified(x: int) -> int = x * 2;\n\nlo = -500;\nhi = 500;\nchecked = loop i {\n  initial .agree = 0;\n  initial .total = 0;\n  while lo + i <= hi;\n  x = lo + i;\n  agree' = if unsimplified(x) == simplified(x) then agree + 1 else agree;\n  total' = total + 1;\n};\n.agree = checked.agree;\n.total = checked.total;\n.identityHolds = checked.agree == checked.total;",
       "expectedOutput": "record:{agree=int:1001,total=int:1001,identityHolds=bool:true}"
     }
   ]

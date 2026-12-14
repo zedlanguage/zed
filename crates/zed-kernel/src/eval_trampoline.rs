@@ -314,6 +314,9 @@ impl EvalSession<'_, '_> {
     ) -> Result<FrameResult, EvalBreak> {
         self.consume_fuel()?;
         let current = self.materialize_finite_lazy_deep(init_val)?;
+        if self.value_trace.is_some() {
+            self.trace_var_bind(self_var, &current);
+        }
         self.push_pure_ctx(PureRegionKind::Fix, Vec::new(), false);
         frames.push(Frame::PopPureCtx);
         let prev = self.env.insert(self_var, current.clone());
@@ -353,6 +356,9 @@ impl EvalSession<'_, '_> {
             return Ok(FrameResult::Next(StepTarget::Apply(st.current)));
         }
         self.consume_fuel()?;
+        if self.value_trace.is_some() {
+            self.trace_var_bind(st.self_var, &joined);
+        }
         st.current = joined.clone();
         let prev = self.env.insert(st.self_var, joined);
         let step = st.step;

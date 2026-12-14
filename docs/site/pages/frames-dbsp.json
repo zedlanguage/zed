@@ -37,10 +37,10 @@
       "id": "frames-fib-window",
       "title": "Constant-memory Fibonacci sliding window",
       "description": "Advances a two-slot window across N steps using unambiguous primed updates.",
-      "code": "//@control steps slider min=0 max=20 step=1 label=\"Fibonacci step N\"\n//@output result number label=\"Fib(N)\"\nfib(n: int) -> int = {\n  r = loop i {\n    initial .prev = 0;\n    initial .curr = 1;\n    while i < n;\n    prev' = curr;\n    curr' = prev + curr;\n  };\n  r.prev\n};\n\nmain() -> int = {\n  steps = 10;\n  fib(n: steps)\n};",
+      "code": "//@control steps slider min=0 max=20 step=1 label=\"Fibonacci step N\"\n//@output result number label=\"Fib(N)\"\nfib(n: int) -> int = {\n  r = loop i {\n    initial .prev = 0;\n    initial .curr = 1;\n    while i < n;\n    prev' = curr;\n    curr' = prev + curr;\n  };\n  r.prev\n};\n\nsteps = 10;\nfib(n: steps)",
       "expectedOutput": "int:55",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     },
     {
@@ -49,10 +49,10 @@
       "id": "reactive-incremental-dag",
       "title": "Incremental Change Propagation",
       "description": "Slide the raw sensor reading within the same bucket (40..49) and notice how the downstream band and total stay unchanged.",
-      "code": "//@control raw slider min=0 max=100 step=1 label=\"Raw sensor reading\"\n//@control baseline slider min=100 max=1000 step=50 label=\"Cached baseline\"\n//@output band number label=\"Bucketed band (raw div 10)\"\n//@output scaled number label=\"Scaled band\"\n//@output total number label=\"Final total\"\nbucket(v: int) -> int = v div 10;\n\nmain() = {\n  raw = 42;\n  baseline = 700;\n  .band = bucket(raw);\n  .scaled = band * 15;\n  .total = baseline + scaled;\n};",
+      "code": "//@control raw slider min=0 max=100 step=1 label=\"Raw sensor reading\"\n//@control baseline slider min=100 max=1000 step=50 label=\"Cached baseline\"\n//@output band number label=\"Bucketed band (raw div 10)\"\n//@output scaled number label=\"Scaled band\"\n//@output total number label=\"Final total\"\nbucket(v: int) -> int = v div 10;\n\nraw = 42;\nbaseline = 700;\n.band = bucket(raw);\n.scaled = band * 15;\n.total = baseline + scaled;",
       "expectedOutput": "record:{band=int:4,scaled=int:60,total=int:760}",
       "expectedTypes": [
-        "main: () -> { band: int, scaled: int, total: int }"
+        "result: { band: int, scaled: int, total: int }"
       ]
     }
   ],
@@ -63,7 +63,7 @@
       "prompt": "Slide `steps` to 15 to compute `Fib(15) = 610` in constant memory.",
       "hint": "Try starting with `.prev = 2; .curr = 1;` in the editor to switch to Lucas numbers!",
       "mode": "executable",
-      "tryCode": "//@control steps slider min=0 max=20 step=1 label=\"Fibonacci step N\"\n//@output result number label=\"Fib(N)\"\nfib(n: int) -> int = {\n  r = loop i {\n    initial .prev = 0;\n    initial .curr = 1;\n    while i < n;\n    prev' = curr;\n    curr' = prev + curr;\n  };\n  r.prev\n};\n\nmain() -> int = {\n  steps = 15;\n  fib(n: steps)\n};",
+      "tryCode": "//@control steps slider min=0 max=20 step=1 label=\"Fibonacci step N\"\n//@output result number label=\"Fib(N)\"\nfib(n: int) -> int = {\n  r = loop i {\n    initial .prev = 0;\n    initial .curr = 1;\n    while i < n;\n    prev' = curr;\n    curr' = prev + curr;\n  };\n  r.prev\n};\n\nsteps = 15;\nfib(n: steps)",
       "expectedOutput": "int:610"
     }
   ],

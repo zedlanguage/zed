@@ -93,6 +93,10 @@ pub struct TypedUnit {
     pub(crate) remaps: FastHashMap<ExprId, RemapPlan>,
     pub(crate) remap_wire: crate::keypath_check::RemapWireTable,
     pub(crate) unit_rewrites: FastHashMap<ExprId, crate::unit_rewrite::UnitRewrite>,
+    /// Inferred/checked physical unit display strings keyed by [`DefId`].
+    pub def_units: FastHashMap<DefId, String>,
+    /// Inferred/checked physical unit display strings keyed by [`ExprId`].
+    pub expr_units: FastHashMap<ExprId, String>,
     pub(crate) user_facets: FastHashSet<SymId>,
     /// Checked `R7` `rt-compile`, `user-grammar`, and `persist-store` tables.
     pub r7: crate::r7_env::R7TypedState,
@@ -129,12 +133,6 @@ impl TypedUnit {
     pub fn remap_plan(&self, eid: ExprId) -> Option<&RemapPlan> {
         self.remaps.get(&eid)
     }
-    pub(crate) fn ctor_arg_bubble(&self, call_id: ExprId, field: SymId) -> AtomBubblePolicy {
-        self.ctor_arg_bubbles
-            .get(&(call_id, field))
-            .cloned()
-            .unwrap_or(AtomBubblePolicy::None)
-    }
     /// Returns per-parameter-slot runtime atom-bubbling policies for call `call_id`, if any.
     #[must_use]
     pub fn call_arg_bubbles(&self, call_id: ExprId) -> Option<&[AtomBubblePolicy]> {
@@ -166,9 +164,6 @@ impl TypedUnit {
     #[must_use]
     pub fn member_resolution(&self, expr: ExprId) -> Option<&crate::member_res::MemberResolution> {
         self.member_resolutions.get(expr)
-    }
-    pub(crate) fn selected_pun_entry(&self, site: PunSite) -> Option<Option<DefId>> {
-        self.selected_puns.get(&site).copied()
     }
     /// Returns `true` when checking emitted at least one error-severity diagnostic.
     #[must_use]
@@ -473,6 +468,8 @@ impl TypeEnv {
             remaps: self.remaps.plans,
             remap_wire: self.remaps.wire,
             unit_rewrites: FastHashMap::default(),
+            def_units: FastHashMap::default(),
+            expr_units: FastHashMap::default(),
             user_facets: FastHashSet::default(),
             r7: self.r7.into_typed(),
             orders: self.orders,

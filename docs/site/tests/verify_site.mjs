@@ -8,6 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { PROFILES, createReactiveRunner } from '../runtime/reactive_runner.js';
 import { loadPlaygroundCompiler } from '../runtime/playground_wasm.js';
 import { parseDirectives, readBindingValue, snapNumericLiteral, writeBindingValue } from '../runtime/directives.js';
+import { highlightZed, highlightZedWithSymbols } from '../highlight.js';
+import {
+  attachHoverInspector,
+  renderInspectorCard,
+  renderLineValuesBox,
+  renderUnfoldedLinesView,
+} from '../runtime/inspector_ui.js';
 import { siteSources } from './site_sources.mjs';
 import { SHOWCASE_EXAMPLES } from '../landing.js';
 import * as zed0Entry from '../runtime/zed0_runner.js';
@@ -186,8 +193,20 @@ function verifyTocPagesAndAnchors() {
     /https:\/\/zedlang\.org\/?/g,
     /https:\/\/marketplace\.visualstudio\.com\/items\?itemName=zedlang\.zed/g,
   ];
-  for (const rel of ['index.html', 'styles.css', 'app.js', 'landing.js', 'highlight.js', 'toc.json']) {
+  for (const rel of [
+    'index.html',
+    'styles.css',
+    'app.js',
+    'landing.js',
+    'highlight.js',
+    'runtime/inspector_ui.js',
+    'runtime/code_editor.js',
+    'toc.json',
+  ]) {
     const raw = fs.readFileSync(path.join(siteDir, rel), 'utf8');
+    if (rel.startsWith('runtime/')) {
+      assert.ok(raw.split('\n').length <= 500, `${rel} exceeds 500 LOC budget`);
+    }
     let cleaned = raw.replace(/xmlns="[^"]*w3\.org\/2000\/svg"/g, '');
     if (rel === 'index.html') {
       assert.ok(!/<(?:script|link|img|iframe)\b[^>]*https?:\/\//i.test(raw), 'External CDN/asset URL in index.html');
@@ -231,6 +250,22 @@ function verifyTocPagesAndAnchors() {
       appSrc.includes('${hasMultipleExamples ? `<div class="example-tabs"'),
     'app.js must hide the example switcher on single-example pages',
   );
+  assert.ok(
+    appSrc.includes('data-show-values') && appSrc.includes('Show values') && appSrc.includes('aria-pressed='),
+    'app.js must wire the Show values toolbar toggle button with aria-pressed',
+  );
+  // Verify all 26 curriculum pages, toc.json, and landing showcase examples are unwrapped (no main() boilerplate).
+  for (const page of pageRecords) {
+    for (const ex of page.examples) {
+      assert.ok(!/\bmain\s*\(/.test(ex.code), `${page.id}/${ex.id}: example still contains main(...) boilerplate`);
+    }
+    for (const exp of page.experiments) {
+      assert.ok(!/\bmain\s*\(/.test(exp.tryCode), `${page.id}/${exp.id}: experiment still contains main(...) boilerplate`);
+    }
+  }
+  for (const ex of SHOWCASE_EXAMPLES) {
+    assert.ok(!/\bmain\s*\(/.test(ex.code), `landing/${ex.id}: showcase still contains main(...) boilerplate`);
+  }
   assert.ok(pageRecords.some((p) => p.examples.length === 1), 'Expected single-example pages');
   assert.ok(pageRecords.some((p) => p.examples.length > 1), 'Expected multi-example pages');
 
@@ -441,15 +476,88 @@ async function verifyReactivePlaygroundAndWasm() {
     }
   }
 
-  // Arbitrary live edits (new functions, live type diagnostics, and canonical formatting) must work in-browser.
-  const customEdit = compiler.evaluate('triple(n: int) -> int = n * 3;\nmain() -> int = triple(n: 14);\n');
-  assert.equal(customEdit.ok, true);
-  assert.equal(customEdit.canonical, 'int:42');
-  const liveErr = compiler.evaluate('main() -> int = 1 + "oops";\n');
+  // Arbitrary live edits (unwrapped scripts + backwards-compatible main(), diagnostics, formatting, and inspector JSON).
+  const unwrappedEdit = compiler.evaluate('triple(n: int) -> int = n * 3;\ntriple(n: 14)\n');
+  assert.equal(unwrappedEdit.ok, true);
+  assert.equal(unwrappedEdit.canonical, 'int:42');
+  assert.ok(Array.isArray(unwrappedEdit.symbols) && unwrappedEdit.symbols.length >= 3);
+  assert.ok(Array.isArray(unwrappedEdit.lines) && unwrappedEdit.lines.length >= 2);
+
+  const compatMain = compiler.evaluate('main() -> int = 40 + 2;\n');
+  assert.equal(compatMain.ok, true);
+  assert.equal(compatMain.canonical, 'int:42');
+
+  const liveErr = compiler.evaluate('x = 1;\n1 + "oops"\n');
   assert.equal(liveErr.ok, false);
-  assert.ok(liveErr.diagnostics.some((d) => d.code === 'E_INVALID_OPERATOR'));
-  const formatted = compiler.format('main() -> int = 1 + 2;');
-  assert.equal(formatted.ok, true);
+  assert.ok(liveErr.diagnostics.some((d) => d.code === 'E_INVALID_OPERATOR' && d.line === 2));
+
+  const formattedUnwrapped = compiler.format('triple(n:int)->int=n*3;\na=14;\ntriple(a)');
+  assert.equal(formattedUnwrapped.ok, true);
+  assert.ok(!/\bmain\s*\(/.test(formattedUnwrapped.formatted), 'format must not inject main() into unwrapped script');
+  const formattedMain = compiler.format('main() -> int = 1 + 2;');
+  assert.equal(formattedMain.ok, true);
+
+  // Verify rich checker + runtime value + loop stage inspector fields from zed_playground.wasm.
+  const richUnitsSrc = [
+    'pos(t: f64 with units("s")) -> f64 with units("m") = (3.0 with units("m s^-2")) * t * t;',
+    'mass = 2.0 with units("kg");',
+    'vel = derivative(pos)(2.0 with units("s"));',
+    'energy = 0.5 * mass * vel * vel;',
+    'room = 20.0 with units("degC");',
+    '.ke = energy;',
+    '.temp = room + (5.0 with units("K"));',
+  ].join('\n');
+  const richUnits = compiler.evaluate(richUnitsSrc);
+  assert.equal(richUnits.ok, true, richUnits.error);
+  for (let i = 0; i < richUnits.symbols.length; i += 1) {
+    const s = richUnits.symbols[i];
+    assert.equal(richUnitsSrc.slice(s.start, s.end), s.name, `UTF-16 slice mismatch on ${s.name}`);
+    if (i > 0) assert.ok(richUnits.symbols[i - 1].end <= s.start, 'overlapping symbol spans');
+  }
+  assert.ok(richUnits.symbols.some((s) => s.name === 'vel' && s.units === 'm/s'));
+  assert.ok(richUnits.symbols.some((s) => s.name === 'energy' && s.units && s.units.includes('(J)')));
+  assert.ok(richUnits.symbols.some((s) => s.name === 'room' && s.units && s.units.includes('(affine)')));
+  assert.ok(richUnits.symbols.some((s) => Array.isArray(s.traits) && s.traits.includes('inexact')));
+
+  const checkOnlyUnits = compiler.check(richUnitsSrc);
+  assert.equal(checkOnlyUnits.ok, true);
+  assert.ok(checkOnlyUnits.symbols.some((s) => s.name === 'vel' && s.units === 'm/s'));
+
+  const richSecSrc = [
+    '@associative',
+    '@commutative',
+    'combine(a: int, b: int) -> int = a + b;',
+    '@cryptosafe',
+    'selectShare(take: bool with taint(#secret), a: int[0..=255], b: int[0..=255]) -> int = if take then a else b;',
+    'secretBit = true with taint(#secret);',
+    'chosen = selectShare(secretBit, 40, 90);',
+    '.out = combine(chosen, 2);',
+  ].join('\n');
+  const richSec = compiler.evaluate(richSecSrc);
+  assert.equal(richSec.ok, true, richSec.error);
+  assert.ok(richSec.symbols.some((s) => s.taints.includes('#secret')));
+  assert.ok(richSec.symbols.some((s) => s.taints.includes('@cryptosafe')));
+  assert.ok(richSec.symbols.some((s) => s.traits.includes('associative') && s.traits.includes('commutative')));
+  assert.ok(richSec.symbols.some((s) => s.effects.includes('pure')));
+
+  const loopTraceSrc = [
+    'total = loop {',
+    '  initial .i = 0;',
+    '  initial .acc = 0;',
+    '  while i < 120;',
+    "  i' = i + 1;",
+    "  acc' = acc + i';",
+    '}.acc;',
+    'total',
+  ].join('\n');
+  const loopTrace = compiler.evaluate(loopTraceSrc);
+  assert.equal(loopTrace.ok, true, loopTrace.error);
+  const accLoopSym = loopTrace.symbols.find((s) => s.kind === 'loopVar' && (s.name === 'acc' || s.name === "acc'") && Array.isArray(s.stages));
+  assert.ok(accLoopSym, 'expected loopVar symbol with stage table');
+  assert.ok(accLoopSym.totalStages >= 120, `expected capped totalStages >= 120, got ${accLoopSym.totalStages}`);
+  assert.ok(accLoopSym.stages.length <= 65, `expected capped stages <= 65, got ${accLoopSym.stages.length}`);
+  assert.equal(accLoopSym.stages[accLoopSym.stages.length - 1].value, '7260');
+  assert.ok(loopTrace.lines.some((l) => l.entries.some((e) => e.name === 'result' && e.value === '7260')));
 
   // Verify app.js hides Example tabs when only 1 example exists and omits internal reactive clutter.
   const appSrc = fs.readFileSync(path.join(siteDir, 'app.js'), 'utf8');
@@ -601,7 +709,7 @@ async function verifyLandingAndControls(siteInfo) {
     }
   }
   // Both `// @control` / `// @output` (spaced) and `//@control` / `//@output` must parse identically.
-  const spaced = parseDirectives('// @control n slider min=1 max=5 step=1 label="Count"\n// @output result number label="Total"\nmain() -> int = { n = 3; n * 2 };');
+  const spaced = parseDirectives('// @control n slider min=1 max=5 step=1 label="Count"\n// @output result number label="Total"\nn = 3;\nn * 2');
   assert.equal(spaced.controls.length, 1);
   assert.equal(spaced.controls[0].name, 'n');
   assert.equal(spaced.controls[0].initialValue, '3');
@@ -613,10 +721,176 @@ async function verifyLandingAndControls(siteInfo) {
   return { landingExamples: SHOWCASE_EXAMPLES.length, controlsChecked, variantsRun };
 }
 
+function createMockElement(tagName, ownerDocument) {
+  const listeners = new Map();
+  const classSet = new Set();
+  const attrs = new Map();
+  const el = {
+    tagName: tagName.toUpperCase(),
+    ownerDocument,
+    hidden: false,
+    style: {},
+    children: [],
+    innerHTML: '',
+    value: '',
+    isConnected: true,
+    rect: { left: 20, top: 20, right: 80, bottom: 40, width: 260, height: 120 },
+    classList: {
+      add(c) { classSet.add(c); },
+      remove(c) { classSet.delete(c); },
+      toggle(c, f) {
+        const on = f === undefined ? !classSet.has(c) : Boolean(f);
+        if (on) classSet.add(c); else classSet.delete(c);
+        return on;
+      },
+      contains(c) { return classSet.has(c); },
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.get(k) ?? null; },
+    appendChild(child) { this.children.push(child); return child; },
+    remove() { this.isConnected = false; },
+    contains(other) { return other === this || this.children.includes(other); },
+    getBoundingClientRect() { return this.rect; },
+    querySelectorAll(sel) {
+      if (sel.includes('sym-inspectable')) return this.children.filter((c) => c.classList.contains('sym-inspectable'));
+      return [];
+    },
+    querySelector() { return null; },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatch(type, eventObj = {}) {
+      for (const fn of listeners.get(type) || []) fn(eventObj);
+    },
+  };
+  return el;
+}
+
+function verifyInspectorUi() {
+  // 1. highlightZedWithSymbols splits tokens (including `.speed` dotfields + non-ASCII `°C`) cleanly.
+  const src = '// 20 °C\n.speed = dist / time;';
+  const speedStart = src.indexOf('speed');
+  const distStart = src.indexOf('dist');
+  const syms = [
+    {
+      start: speedStart,
+      end: speedStart + 5,
+      line: 2,
+      col: 2,
+      name: 'speed',
+      kind: 'binding',
+      type: 'f64',
+      units: 'm/s',
+      taints: ['#secret'],
+      traits: ['inexact'],
+      effects: ['pure'],
+      annotations: ['@cryptosafe'],
+      value: '10.438',
+    },
+    {
+      start: distStart,
+      end: distStart + 4,
+      line: 2,
+      col: 11,
+      name: 'dist',
+      kind: 'ref',
+      type: 'f64',
+      units: 'm',
+      taints: [],
+      traits: [],
+      effects: ['pure'],
+      annotations: [],
+      value: '100.0',
+    },
+  ];
+  assert.ok(highlightZed(src).includes('tok-dotfield'));
+  const wrappedHtml = highlightZedWithSymbols(src, syms);
+  assert.ok(wrappedHtml.includes('<span class="tok-dotfield">.</span><span class="sym-inspectable" data-sym-idx="0"><span class="tok-dotfield">speed</span></span>'));
+  assert.ok(wrappedHtml.includes('<span class="sym-inspectable" data-sym-idx="1">dist</span>'));
+
+  // 2. renderInspectorCard + truncated stage table + multi-column renderLineValuesBox.
+  const loopSymA = {
+    name: 'i',
+    kind: 'loopVar',
+    type: 'int[0..=10]',
+    units: null,
+    taints: [],
+    traits: [],
+    effects: ['pure'],
+    annotations: [],
+    value: '10',
+    stages: [{ step: 0, value: '0' }, { step: 1, value: '1' }, { step: 10, value: '10' }],
+    totalStages: 11,
+  };
+  const loopSymB = {
+    ...loopSymA,
+    name: 'acc',
+    value: '55',
+    stages: [{ step: 0, value: '0' }, { step: 1, value: '1' }, { step: 10, value: '55' }],
+  };
+  const singleCard = renderInspectorCard(syms[0]);
+  assert.ok(singleCard.includes('m/s') && singleCard.includes('#secret') && singleCard.includes('10.438'));
+  const loopCard = renderInspectorCard(loopSymB);
+  assert.ok(loopCard.includes('loop var') && loopCard.includes('Stage') && loopCard.includes('(8 more)'));
+  const multiBox = renderLineValuesBox([loopSymA, loopSymB]);
+  assert.ok(multiBox.includes('insp-stage-multi') && multiBox.includes('<th><code>i</code></th><th><code>acc</code></th>'));
+
+  // 3. attachHoverInspector shows tooltip on token hover and suppresses/hides when showValues === true.
+  const doc = {
+    defaultView: { innerWidth: 1200, innerHeight: 800 },
+    body: null,
+    createElement(tag) { return createMockElement(tag, doc); },
+    querySelectorAll() { return []; },
+  };
+  doc.body = createMockElement('body', doc);
+  const container = createMockElement('div', doc);
+  const preEl = createMockElement('pre', doc);
+  const tokenSpan = createMockElement('span', doc);
+  tokenSpan.classList.add('sym-inspectable');
+  tokenSpan.setAttribute('data-sym-idx', '0');
+  tokenSpan.rect = { left: 40, top: 60, right: 95, bottom: 80, width: 55, height: 20 };
+  preEl.appendChild(tokenSpan);
+  container.appendChild(preEl);
+
+  let showValuesFlag = false;
+  const hover = attachHoverInspector(container, {
+    preEl,
+    getSymbols: () => syms,
+    isShowValues: () => showValuesFlag,
+  });
+  container.dispatch('mousemove', { clientX: 55, clientY: 70, target: container });
+  assert.equal(hover.isVisible(), true, 'tooltip must open over inspectable token');
+  assert.equal(tokenSpan.classList.contains('sym-hovered'), true);
+  assert.ok(hover.tooltipEl.innerHTML.includes('10.438'));
+
+  // Toggling Show values ON must immediately hide and suppress hover tooltips!
+  showValuesFlag = true;
+  hover.setShowValues(true);
+  assert.equal(hover.isVisible(), false, 'tooltip must hide immediately when Show values is ON');
+  assert.equal(tokenSpan.classList.contains('sym-hovered'), false);
+  container.dispatch('mousemove', { clientX: 55, clientY: 70, target: container });
+  assert.equal(hover.isVisible(), false, 'tooltip must remain suppressed while Show values is ON');
+  hover.destroy();
+
+  // 4. renderUnfoldedLinesView renders per-line unfolded `.line-values-box` drawers.
+  const unfoldedHost = createMockElement('div', doc);
+  renderUnfoldedLinesView(unfoldedHost, {
+    source: src,
+    symbols: syms,
+    lines: [{ line: 2, entries: [syms[0]] }],
+  });
+  assert.ok(unfoldedHost.innerHTML.includes('data-line-num="1"'));
+  assert.ok(unfoldedHost.innerHTML.includes('data-line-num="2"'));
+  assert.ok(unfoldedHost.innerHTML.includes('class="line-values-box"'));
+  assert.ok(unfoldedHost.innerHTML.includes('10.438'));
+}
+
 async function main() {
   const siteInfo = verifyTocPagesAndAnchors();
   const dirInfo = verifyDocDirectives(siteInfo);
   const vizInfo = verifyAllVisualizersAndMapTables(siteInfo.pageRecords);
+  verifyInspectorUi();
   const pgInfo = await verifyReactivePlaygroundAndWasm();
   const uiInfo = await verifyLandingAndControls(siteInfo);
   const summary = {

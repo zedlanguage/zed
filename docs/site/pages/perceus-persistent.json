@@ -37,10 +37,10 @@
       "id": "perceus-persistent-snapshot",
       "title": "Immutable snapshot vs. updated collection",
       "description": "Appends a new value to produce `next` while keeping the original `base` snapshot completely intact.",
-      "code": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  base = [10, 20, 30];\n  newItem = 15;\n  keepSnapshot = true;\n  next = base ++ [newItem];\n  if keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)\n};",
+      "code": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nbase = [10, 20, 30];\nnewItem = 15;\nkeepSnapshot = true;\nnext = base ++ [newItem];\nif keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)",
       "expectedOutput": "int:135",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     }
   ],
@@ -51,7 +51,7 @@
       "prompt": "Set `newItem` to 40 and `keepSnapshot` to `false` so only `next` (`10 + 20 + 30 + 40 = 100`) is summed.",
       "hint": "When `base` is no longer used after `next` is built, Zed reuses its storage in place instead of copying it.",
       "mode": "executable",
-      "tryCode": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  base = [10, 20, 30];\n  newItem = 40;\n  keepSnapshot = false;\n  next = base ++ [newItem];\n  if keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)\n};",
+      "tryCode": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nbase = [10, 20, 30];\nnewItem = 40;\nkeepSnapshot = false;\nnext = base ++ [newItem];\nif keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)",
       "expectedOutput": "int:100"
     }
   ],

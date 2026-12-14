@@ -34,6 +34,7 @@ const state = {
   flatTopics: [],
   activeIndex: 0,
   expandedTiers: new Set(),
+  showValues: false,
 };
 
 function getPlayground() {
@@ -348,6 +349,7 @@ function renderTopic(index) {
         <h2>Interactive Playground</h2>
         <div class="viz-toolbar">
           <button class="mini-btn" type="button" data-run>Run</button>
+          <button class="mini-btn${state.showValues ? ' is-active' : ''}" type="button" data-show-values aria-pressed="${state.showValues}">Show values</button>
           <button class="mini-btn" type="button" data-format>Format</button>
           <button class="mini-btn" type="button" data-reset>Reset</button>
         </div>
@@ -392,6 +394,7 @@ function renderTopic(index) {
 
   const editor = mountCodeEditor(editorHost, activeSpec.visibleCode, {
     ariaLabel: 'Editable Zed code example',
+    showValues: state.showValues,
     onChange(code) {
       activeCtrlHandle.syncFromCode(code);
       clearTimeout(debounceTimer);
@@ -408,6 +411,11 @@ function renderTopic(index) {
       const res = await getPlayground().evaluate(sourceCode);
       if (ticket !== requestSeq) return;
       renderOutputPanel(outputPanel, res, activeSpec.outputs);
+      if (res.ok) {
+        editor.setInspection(res.symbols || [], res.lines || []);
+      } else {
+        editor.setInspection([], []);
+      }
       const inlays = Array.isArray(res.inlays) ? res.inlays : [];
       if (res.ok && inlays.length > 0) {
         typesWrap.hidden = false;
@@ -418,6 +426,7 @@ function renderTopic(index) {
       }
     } catch (err) {
       if (ticket !== requestSeq) return;
+      editor.setInspection([], []);
       renderOutputPanel(outputPanel, { ok: false, error: String(err?.message || err) }, []);
       typesWrap.hidden = true;
     }
@@ -453,6 +462,13 @@ function renderTopic(index) {
     btn.addEventListener('click', () => selectExample(Number(btn.getAttribute('data-example-idx'))));
   }
   view.querySelector('[data-run]')?.addEventListener('click', () => runEval(editor.getValue()));
+  const showValuesBtn = view.querySelector('[data-show-values]');
+  showValuesBtn?.addEventListener('click', () => {
+    state.showValues = !state.showValues;
+    showValuesBtn.setAttribute('aria-pressed', String(state.showValues));
+    showValuesBtn.classList.toggle('is-active', state.showValues);
+    editor.setShowValues(state.showValues);
+  });
   view.querySelector('[data-format]')?.addEventListener('click', async () => {
     try {
       const res = await getPlayground().format(editor.getValue());

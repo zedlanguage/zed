@@ -5,7 +5,7 @@
   "bfsLevel": 2,
   "anchor": "#indexed-families",
   "title": "Tables from One Equation (Dynamic Programming)",
-  "summary": "Define a whole table with a single equation \u2014 like `paths[r][c] = paths[r - 1][c] + paths[r][c - 1]` \u2014 and let Zed fill it in the right order, computing independent cells in parallel.",
+  "summary": "Define a whole table with a single equation — like `paths[r][c] = paths[r - 1][c] + paths[r][c - 1]` — and let Zed fill it in the right order, computing independent cells in parallel.",
   "highlights": [
     "Write the recurrence exactly as it appears in a textbook; Zed works out a safe order to compute the cells.",
     "Starting values go in a `with` clause, right next to the equation they belong to.",
@@ -23,8 +23,8 @@
       "heading": "Counting Routes Across a Grid",
       "body": "A robot starts in the top-left corner of a grid and may only move right or down. How many different routes reach each cell? Exactly the routes arriving from above plus the routes arriving from the left. That sentence is the whole program: `paths[r][c] = paths[r - 1][c] + paths[r][c - 1]`, with the first row and column set to 1. There are no loops, no manual table allocation, and no off-by-one indexing.",
       "keyPoints": [
-        "Drag the rows and columns sliders: an 8 \u00d7 8 grid already has 12,870 routes.",
-        "The second tab uses the same idea to compute edit distance \u2014 the number of single-letter changes between two words (kitten \u2192 sitting takes 3).",
+        "Drag the rows and columns sliders: an 8 × 8 grid already has 12,870 routes.",
+        "The second tab uses the same idea to compute edit distance — the number of single-letter changes between two words (kitten → sitting takes 3).",
         "The wavefront visualizer below shows which cells can be computed together, one diagonal at a time."
       ]
     }
@@ -36,10 +36,10 @@
       "id": "families-binomial-grid",
       "title": "Grid route counter",
       "description": "Counts every right-and-down route through an adjustable grid using a 2D indexed family.",
-      "code": "//@control rows slider min=1 max=8 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=8 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\n// A 2D \"indexed family\": one equation defines every cell of the table.\ncountPaths(rows: int[1..=8], cols: int[1..=8]) -> int {\n  paths[r in 1..=rows][c in 1..=cols] = paths[r - 1][c] + paths[r][c - 1]\n    with paths[0][c in 0..=cols] = 1,\n    paths[r in 1..=rows][0] = 1;\n  paths[rows][cols] else #notFound -> 0\n}\n\nmain() -> int = {\n  rows = 3;\n  cols = 3;\n  countPaths(rows:, cols:)\n};",
+      "code": "//@control rows slider min=1 max=8 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=8 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\n// A 2D \"indexed family\": one equation defines every cell of the table.\ncountPaths(rows: int[1..=8], cols: int[1..=8]) -> int {\n  paths[r in 1..=rows][c in 1..=cols] = paths[r - 1][c] + paths[r][c - 1]\n    with paths[0][c in 0..=cols] = 1,\n    paths[r in 1..=rows][0] = 1;\n  paths[rows][cols] else #notFound -> 0\n}\n\nrows = 3;\ncols = 3;\ncountPaths(rows:, cols:)",
       "expectedOutput": "int:20",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     },
     {
@@ -48,21 +48,21 @@
       "id": "families-edit-distance",
       "title": "Edit distance between two words",
       "description": "The classic dynamic-programming table, written as one equation plus its starting row and column.",
-      "code": "//@control left select options='\"kitten\":kitten|\"flaw\":flaw|\"zed\":zed' label=\"First word\"\n//@control right select options='\"sitting\":sitting|\"lawn\":lawn|\"zen\":zen' label=\"Second word\"\n//@output result number label=\"Edit distance (insertions, deletions, substitutions)\"\neditDistance(a: Utf8String, b: Utf8String) -> int {\n  ac = a::codepoints;\n  bc = b::codepoints;\n  m = ac::len;\n  n = bc::len;\n  // d[i][j] = cheapest way to turn the first i letters of a into the first j letters of b.\n  d[i in 1..=m][j in 1..=n] = min(\n    min(d[i - 1][j] + 1, d[i][j - 1] + 1),\n    d[i - 1][j - 1] + (if (ac[i - 1] else #outOfBounds -> 0) == (bc[j - 1] else #outOfBounds -> 0) then 0 else 1)\n  )\n    with d[0][j in 0..=n] = j,\n    d[i in 1..=m][0] = i;\n  d[m][n] else #notFound -> 0\n}\n\nmain() -> int = {\n  left = \"kitten\";\n  right = \"sitting\";\n  editDistance(left, right)\n};",
+      "code": "//@control left select options='\"kitten\":kitten|\"flaw\":flaw|\"zed\":zed' label=\"First word\"\n//@control right select options='\"sitting\":sitting|\"lawn\":lawn|\"zen\":zen' label=\"Second word\"\n//@output result number label=\"Edit distance (insertions, deletions, substitutions)\"\neditDistance(a: Utf8String, b: Utf8String) -> int {\n  ac = a::codepoints;\n  bc = b::codepoints;\n  m = ac::len;\n  n = bc::len;\n  // d[i][j] = cheapest way to turn the first i letters of a into the first j letters of b.\n  d[i in 1..=m][j in 1..=n] = min(\n    min(d[i - 1][j] + 1, d[i][j - 1] + 1),\n    d[i - 1][j - 1] + (if (ac[i - 1] else #outOfBounds -> 0) == (bc[j - 1] else #outOfBounds -> 0) then 0 else 1)\n  )\n    with d[0][j in 0..=n] = j,\n    d[i in 1..=m][0] = i;\n  d[m][n] else #notFound -> 0\n}\n\nleft = \"kitten\";\nright = \"sitting\";\neditDistance(left, right)",
       "expectedOutput": "int:3",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     }
   ],
   "experiments": [
     {
       "id": "indexed-families-change-input",
-      "title": "Expand to a 4 \u00d7 3 grid",
+      "title": "Expand to a 4 × 3 grid",
       "prompt": "Increase `rows` to 4 while keeping `cols` at 3.",
-      "hint": "The answer is 35 \u2014 and a 3 \u00d7 4 grid gives exactly the same count. Can you see why?",
+      "hint": "The answer is 35 — and a 3 × 4 grid gives exactly the same count. Can you see why?",
       "mode": "executable",
-      "tryCode": "//@control rows slider min=1 max=8 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=8 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\n// A 2D \"indexed family\": one equation defines every cell of the table.\ncountPaths(rows: int[1..=8], cols: int[1..=8]) -> int {\n  paths[r in 1..=rows][c in 1..=cols] = paths[r - 1][c] + paths[r][c - 1]\n    with paths[0][c in 0..=cols] = 1,\n    paths[r in 1..=rows][0] = 1;\n  paths[rows][cols] else #notFound -> 0\n}\n\nmain() -> int = {\n  rows = 4;\n  cols = 3;\n  countPaths(rows:, cols:)\n};",
+      "tryCode": "//@control rows slider min=1 max=8 step=1 label=\"Grid rows\"\n//@control cols slider min=1 max=8 step=1 label=\"Grid columns\"\n//@output result number label=\"Distinct paths\" unit=\"routes\"\n// A 2D \"indexed family\": one equation defines every cell of the table.\ncountPaths(rows: int[1..=8], cols: int[1..=8]) -> int {\n  paths[r in 1..=rows][c in 1..=cols] = paths[r - 1][c] + paths[r][c - 1]\n    with paths[0][c in 0..=cols] = 1,\n    paths[r in 1..=rows][0] = 1;\n  paths[rows][cols] else #notFound -> 0\n}\n\nrows = 4;\ncols = 3;\ncountPaths(rows:, cols:)",
       "expectedOutput": "int:35"
     }
   ],

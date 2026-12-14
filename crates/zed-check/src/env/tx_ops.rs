@@ -4,6 +4,7 @@
 
 use zed_diag::DiagDoc;
 use zed_domains::ScalarDomain;
+use zed_intern::SymId;
 use zed_resolve::DefId;
 use zed_syntax::ast::{ExprId, PatId};
 use zed_types::TypeId;
@@ -11,6 +12,7 @@ use zed_types::TypeId;
 use crate::atom_bubble::AtomBubblePolicy;
 use crate::coll_ops::CollectionOp;
 use crate::effects::DeadBranchReason;
+use crate::infer_step::PunSite;
 use crate::match_sound::PatGuardPlan;
 use crate::ops_num::type_to_scalar_domain;
 use crate::tx::{TxMark, TxTables, UndoEntry};
@@ -36,6 +38,17 @@ impl TypedUnit {
 
     pub(crate) fn pat_guard_plan(&self, pid: PatId) -> Option<&PatGuardPlan> {
         self.pat_guard_plans.get(&pid)
+    }
+
+    pub(crate) fn ctor_arg_bubble(&self, call_id: ExprId, field: SymId) -> AtomBubblePolicy {
+        self.ctor_arg_bubbles
+            .get(&(call_id, field))
+            .cloned()
+            .unwrap_or(AtomBubblePolicy::None)
+    }
+
+    pub(crate) fn selected_pun_entry(&self, site: PunSite) -> Option<Option<DefId>> {
+        self.selected_puns.get(&site).copied()
     }
 }
 

@@ -35,6 +35,8 @@ export function createLessonRunner(profiles, loader = loadPlaygroundCompiler) {
       stdout: res.stdout || '',
       fields: res.fields || {},
       inlays: res.inlays || [],
+      symbols: res.symbols || [],
+      lines: res.lines || [],
       repairs: [],
     };
   }

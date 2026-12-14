@@ -281,6 +281,10 @@ pub struct CheckedUnitExpr {
     pub unit_reads: Vec<(UnitExprId, String)>,
     /// String interpolation `"${x}"` outputs recorded when constant.
     pub interpolations: Vec<(UnitExprId, String)>,
+    /// Synthesized/checked quantity types per lowered [`UnitExprId`] node.
+    pub node_quantities: FastHashMap<UnitExprId, QuantityType>,
+    /// Checked local `Let` binding quantities keyed by IR binder [`SymId`].
+    pub bound_vars: FastHashMap<SymId, QuantityType>,
 }
 
 /// Single parameter declaration inside a [`UnitFnDecl`].
