@@ -356,4 +356,60 @@ fn analyze_evaluate_scc_unify_and_slot_cap_guards() {
         };
     }
     assert!(!node_or_children_use_any(&m4, g_miss, &[p4[0]]));
+
+    // Cover all 5 remaining protected-func tables (memoized_funcs, intrinsics, c_exports,
+    // linalg_tags, ad_sites) + ElseHandle with Some(default_arm) in collect_lambda_called_funcs
+    // and analyze_func.
+    let mut b5 = ModuleBuilder::new();
+    let (f_cal, r_cal, p_cal) = b5
+        .begin_function(i.intern("cal"), &[ps.clone()], false, sp)
+        .unwrap();
+    b5.set_region_results(r_cal, &[p_cal[0]]).unwrap();
+    let (f_ent, r_ent, p_ent) = b5
+        .begin_function(i.intern("ent"), &[ps], false, sp)
+        .unwrap();
+    let (eb, _) = b5.begin_region(RegionKind::ElseBody, &[], sp).unwrap();
+    b5.set_region_results(eb, &[p_ent[0]]).unwrap();
+    let (ed, _) = b5.begin_region(RegionKind::ElseHandler, &[], sp).unwrap();
+    let (_, ed_call) = b5
+        .emit_apply(
+            ed,
+            ApplyTarget::Direct(f_cal),
+            &[p_ent[0]],
+            std::slice::from_ref(&it),
+            sp,
+        )
+        .unwrap();
+    b5.set_region_results(ed, &[ed_call[0]]).unwrap();
+    let (_, eh_out) = b5
+        .emit_else_handle(r_ent, eb, &[], Some(ed), &[], std::slice::from_ref(&it), sp)
+        .unwrap();
+    b5.set_region_results(r_ent, &[eh_out[0]]).unwrap();
+    b5.set_entry(f_ent);
+    let mut m5 = b5.finish();
+    m5.memoized_funcs.push(f_cal);
+    m5.intrinsics.push(zed_zir::IntrinsicTag {
+        func: f_cal,
+        id: zed_zir::IntrinsicId::BitPopcount,
+    });
+    m5.c_exports.push(zed_zir::CExportDecl {
+        func: f_cal,
+        symbol: i.intern("c_cal"),
+        header_only: false,
+        abi_sig: None,
+    });
+    m5.linalg_tags.push(zed_zir::LinalgTag {
+        func: f_cal,
+        op: zed_zir::LinalgOpKind::MatMul,
+    });
+    m5.ad_sites.push(zed_zir::AdSite {
+        func: f_cal,
+        primal_func: f_ent,
+        mode: zed_zir::AdMode::ForwardJvp,
+        param_index: 0,
+        order: 1,
+        checkpoint_steps: None,
+    });
+    let plan5 = analyze_contify_sccs(&m5);
+    assert!(plan5.groups.is_empty());
 }
