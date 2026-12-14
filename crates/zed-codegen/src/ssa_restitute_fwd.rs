@@ -221,6 +221,9 @@ mod tests {
             crate::LinkerKind::detect_in_paths(None),
             crate::LinkerKind::SystemDriver
         );
+        let empty_g = zed_zir::ZirGraph { regions: vec![] };
+        assert!(crate::eval_i64_jit(&empty_g, crate::OptLevel::None).is_err());
+        assert!(crate::emit_object(&empty_g, crate::OptLevel::None).is_err());
     }
 
     #[test]
@@ -319,7 +322,12 @@ mod tests {
             )
             .expect("call_rest");
         mb.set_region_results(eb, &call_rest).expect("reb");
-        let (eh, _) = mb.create_region(RegionKind::ElseHandler, &[]).expect("eh");
+        let (eh, _) = mb
+            .create_region(
+                RegionKind::ElseHandler,
+                std::slice::from_ref(&ParamSpec::new(err_f)),
+            )
+            .expect("eh");
         mb.set_region_results(eh, &[xs]).expect("reh");
         let (_, eo) = mb
             .emit_else_handle(
