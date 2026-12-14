@@ -208,7 +208,7 @@ probe_port(n: int[0..=8]) -> int {
   if n == 0 {
     0
   } else {
-    r = readFile("/nonexistent/sandbox.txt") else #permissionDenied -> "denied" else _ -> "other";
+    r = readFile("/nonexistent/sandbox.txt") else #permissionDenied -> "denied", _ -> "other";
     step = if r == "denied" { 1 } else { 0 };
     step + probe_port(n - 1)
   }
@@ -219,7 +219,7 @@ fueled_port(n: int[0..=8]) -> int | #fuelExhausted {
   if n == 0 {
     0
   } else {
-    r = now() else #permissionDenied -> 2 else _ -> 0;
+    r = now() else #permissionDenied -> 2, _ -> 0;
     r + fueled_port(n - 1)
   }
 }

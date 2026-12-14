@@ -21,13 +21,14 @@ use zed_syntax::{SyntaxMode, parse_module_with_mode};
 
 pub type Res<T> = Result<T, Box<dyn Error>>;
 
-pub const ALL_NEW_NET_FILES: [&str; 14] = [
+pub const ALL_NEW_NET_FILES: [&str; 15] = [
     "zed/lib/net/http_types.zed",
     "zed/lib/net/http1.zed",
     "zed/lib/net/http1_multipart.zed",
     "zed/lib/net/router.zed",
     "zed/lib/net/hpack_huffman.zed",
     "zed/lib/net/hpack.zed",
+    "zed/lib/net/http2_helpers.zed",
     "zed/lib/net/http2.zed",
     "zed/lib/net/quic_frame.zed",
     "zed/lib/net/qpack_static.zed",
@@ -68,6 +69,7 @@ impl TempWork {
             "net/router.zed",
             "net/hpack_huffman.zed",
             "net/hpack.zed",
+            "net/http2_helpers.zed",
             "net/http2.zed",
             "net/quic_frame.zed",
             "net/qpack_static.zed",

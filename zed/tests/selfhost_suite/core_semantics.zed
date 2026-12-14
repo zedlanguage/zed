@@ -224,7 +224,7 @@ test_exhaustive_union_matching() -> bool {
 test_failure_handlers_and_comprehensions() -> bool {
   h0 = safe_indexed_div([15, 30], 1, 3) else (#outOfBounds | #divByZero) -> -1;
   h1 = safe_indexed_div([15, 30], 9, 3) else (#outOfBounds | #divByZero) -> -1;
-  h2 = safe_indexed_div([15, 30], 0, 0) else #outOfBounds -> -2 else #divByZero -> -3;
+  h2 = safe_indexed_div([15, 30], 0, 0) else #outOfBounds -> -2, #divByZero -> -3;
   evens_sq = for x in [1, 2, 3, 4, 5, 6] where x mod 2 == 0 { x * x };
   h0 == 10 && h1 == -1 && h2 == -3 && evens_sq == [4, 16, 36]
 }

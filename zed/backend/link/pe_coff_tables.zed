@@ -239,15 +239,18 @@ pe_unwind_valid(img: UnitImage, gc: GcResult) -> bool = loop u {
     if img.isa == #aarch64 {
       sz = gb(img.atom_size, at);
       min_f = if fp == 1 then 16 else 0;
-      ok' = sz > 0
+      ok' = (fp == 0 || fp == 1)
+        && sz > 0
         && sz <= 1048572
         && bitAnd(sz, 3) == 0
         && frame >= min_f
         && frame - min_f < 268435456
         && bitAnd(frame, 15) == 0;
     } else {
-      ok' = prolog >= 0
+      ok' = (fp == 0 || fp == 1)
+        && prolog >= 0
         && prolog <= 255
+        && (fp == 0 && frame == 0 || prolog >= 1)
         && frame >= 0
         && frame <= 4294967288
         && (frame == 0 || frame >= 8 && bitAnd(frame, 7) == 0);

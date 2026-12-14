@@ -5,7 +5,7 @@
   "bfsLevel": 4,
   "anchor": "#contracts-erased",
   "title": "Contracts That Are Proved, Then Erased",
-  "summary": "State facts about your functions with `@ensure`, and the compiler must prove them for every possible call. Proved contracts \u2014 and `@erased` specification-only declarations \u2014 cost nothing at runtime.",
+  "summary": "State facts about your functions with `@ensure`, and the compiler must prove them for every possible call. Proved contracts — and `@erased` specification-only declarations — cost nothing at runtime.",
   "highlights": [
     "`@ensure(...)` is checked by the compiler for every possible input, not just the ones your tests try.",
     "A contract that cannot be proved stops the build, with a clear explanation.",
@@ -22,7 +22,7 @@
   "sections": [
     {
       "heading": "Promises the Compiler Holds You To",
-      "body": "Comments like \"lo is always at most hi\" go stale. In Zed you write `@ensure(lo <= hi)` instead, and the compiler proves it. Here the proof is easy \u2014 `lo` can be at most 50 and `hi` at least 50 \u2014 so the contract is discharged while compiling and no runtime check is emitted. Try the error example below: `lo < hi` is false when both are 50, so the compiler refuses.",
+      "body": "Comments like \"lo is always at most hi\" go stale. In Zed you write `@ensure(lo <= hi)` instead, and the compiler proves it. Here the proof is easy — `lo` can be at most 50 and `hi` at least 50 — so the contract is discharged while compiling and no runtime check is emitted. Try the error example below: `lo < hi` is false when both are 50, so the compiler refuses.",
       "keyPoints": [
         "Move the sliders: `clampTo` always keeps the value between the two bounds.",
         "Change the contract to `@ensure(lo < hi)` and watch the build stop with `E_OBLIGATION_UNPROVED`.",
@@ -37,10 +37,10 @@
       "id": "contracts-proved-clamp",
       "title": "A proved contract on a clamp function",
       "description": "The compiler proves `lo <= hi` for every call, then removes the check entirely.",
-      "code": "//@control x slider min=-50 max=150 step=10 label=\"Input value\"\n//@control lo slider min=0 max=50 step=5 label=\"Lower bound\"\n//@control hi slider min=50 max=100 step=5 label=\"Upper bound\"\n//@output result number label=\"Clamped value\"\n// `@ensure` states a fact the compiler must PROVE for every possible call.\n// Here it follows from the parameter ranges (lo is at most 50, hi at least 50),\n// so the check is discharged while compiling and costs nothing at runtime.\n@ensure(lo <= hi)\nclampTo(x: int, lo: int[0..=50], hi: int[50..=100]) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\n// `@erased` declarations are for specifications only: 0 bytes in the binary.\n@erased\nstruct AuditTrail { checks: int = 0 }\n\nmain() -> int = {\n  x = 140;\n  lo = 10;\n  hi = 90;\n  clampTo(x:, lo:, hi:)\n};",
+      "code": "//@control x slider min=-50 max=150 step=10 label=\"Input value\"\n//@control lo slider min=0 max=50 step=5 label=\"Lower bound\"\n//@control hi slider min=50 max=100 step=5 label=\"Upper bound\"\n//@output result number label=\"Clamped value\"\n// `@ensure` states a fact the compiler must PROVE for every possible call.\n// Here it follows from the parameter ranges (lo is at most 50, hi at least 50),\n// so the check is discharged while compiling and costs nothing at runtime.\n@ensure(lo <= hi)\nclampTo(x: int, lo: int[0..=50], hi: int[50..=100]) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\n// `@erased` declarations are for specifications only: 0 bytes in the binary.\n@erased\nstruct AuditTrail { checks: int = 0 }\n\nx = 140;\nlo = 10;\nhi = 90;\nclampTo(x:, lo:, hi:)",
       "expectedOutput": "int:90",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     }
   ],
@@ -51,7 +51,7 @@
       "prompt": "Set `x` to -30 and `lo` to 25. What does `clampTo` return?",
       "hint": "-30 is below the lower bound, so the result is 25.",
       "mode": "executable",
-      "tryCode": "//@control x slider min=-50 max=150 step=10 label=\"Input value\"\n//@control lo slider min=0 max=50 step=5 label=\"Lower bound\"\n//@control hi slider min=50 max=100 step=5 label=\"Upper bound\"\n//@output result number label=\"Clamped value\"\n// `@ensure` states a fact the compiler must PROVE for every possible call.\n// Here it follows from the parameter ranges (lo is at most 50, hi at least 50),\n// so the check is discharged while compiling and costs nothing at runtime.\n@ensure(lo <= hi)\nclampTo(x: int, lo: int[0..=50], hi: int[50..=100]) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\n// `@erased` declarations are for specifications only: 0 bytes in the binary.\n@erased\nstruct AuditTrail { checks: int = 0 }\n\nmain() -> int = {\n  x = -30;\n  lo = 25;\n  hi = 90;\n  clampTo(x:, lo:, hi:)\n};",
+      "tryCode": "//@control x slider min=-50 max=150 step=10 label=\"Input value\"\n//@control lo slider min=0 max=50 step=5 label=\"Lower bound\"\n//@control hi slider min=50 max=100 step=5 label=\"Upper bound\"\n//@output result number label=\"Clamped value\"\n// `@ensure` states a fact the compiler must PROVE for every possible call.\n// Here it follows from the parameter ranges (lo is at most 50, hi at least 50),\n// so the check is discharged while compiling and costs nothing at runtime.\n@ensure(lo <= hi)\nclampTo(x: int, lo: int[0..=50], hi: int[50..=100]) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\n// `@erased` declarations are for specifications only: 0 bytes in the binary.\n@erased\nstruct AuditTrail { checks: int = 0 }\n\nx = -30;\nlo = 25;\nhi = 90;\nclampTo(x:, lo:, hi:)",
       "expectedOutput": "int:25"
     },
     {
@@ -60,7 +60,7 @@
       "prompt": "`lo < hi` fails when both are 50, so the compiler cannot prove it and stops the build.",
       "hint": "Either relax the contract to `lo <= hi`, or narrow the ranges so they cannot meet (for example `hi: int[51..=100]`).",
       "mode": "expected_error",
-      "tryCode": "@ensure(lo < hi)\nclampTo(x: int, lo: int[0..=50], hi: int[50..=100]) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\nmain() -> int = clampTo(140, 10, 90);",
+      "tryCode": "@ensure(lo < hi)\nclampTo(x: int, lo: int[0..=50], hi: int[50..=100]) -> int =\n  if x < lo then lo else if x > hi then hi else x;\n\nclampTo(140, 10, 90)",
       "expectedErrorCode": "E_OBLIGATION_UNPROVED"
     },
     {
@@ -69,7 +69,7 @@
       "prompt": "`@erased` declarations compile to zero bytes, so running code cannot call them.",
       "hint": "Use erased helpers inside contracts and proofs; use ordinary functions in running code.",
       "mode": "expected_error",
-      "tryCode": "@erased\nordered(lo: int, hi: int) -> bool = lo <= hi;\n\nmain() -> bool = ordered(1, 2);",
+      "tryCode": "@erased\nordered(lo: int, hi: int) -> bool = lo <= hi;\n\nordered(1, 2)",
       "expectedErrorCode": "E_ERASED_RUNTIME_READ"
     }
   ]

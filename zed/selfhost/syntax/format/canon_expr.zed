@@ -416,11 +416,13 @@ canon_expand_expr(
   min_prec: int,
   in_head: bool,
   force_multiline_block: bool,
+  in_match_arm: bool,
 ) -> CanonFmt = match arena_expr(c.arena, id) {
   #none -> c,
   expr -> {
     prec = expr_prec_of(c.arena, id);
     needs_parens = prec < min_prec || in_head && head_unsafe_of(c.arena, id);
+    inner_match_arm = in_match_arm && !needs_parens;
     c1 = if needs_parens then canon_push_text(c, "(") else c;
     c2 = match expr {
       #int(s) -> canon_push_sym(c1, s),
@@ -449,7 +451,7 @@ canon_expand_expr(
       #safeField(_) -> canon_expand_postfix(c1, id, expr),
       #readFacet(_) -> canon_expand_postfix(c1, id, expr),
       #index(_) -> canon_expand_postfix(c1, id, expr),
-      _ -> canon_expand_expr_compound(c1, id, expr, force_multiline_block),
+      _ -> canon_expand_expr_compound(c1, id, expr, force_multiline_block, inner_match_arm),
     };
     if needs_parens then canon_push_text(c2, ")") else c2
   },

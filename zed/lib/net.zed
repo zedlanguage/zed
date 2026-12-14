@@ -467,11 +467,9 @@ http_self_check() -> int {
   req = http_parse_request(wire)
     else (#httpMalformed | #httpCrlfInjection | #httpSmuggling | #httpInvalidHeader) -> HttpRequest();
   crlf_rej = http_serialize_request([71, 69, 84], [47, 13, 10, 88], [101, 120], [])
-    else #httpCrlfInjection -> http_sentinel_bytes()
-    else #httpInvalidHeader -> [];
+    else #httpCrlfInjection -> http_sentinel_bytes(), #httpInvalidHeader -> [];
   bad_m = http_serialize_request([71, 69, 84, 47, 49], [47], [101, 120], [])
-    else #httpInvalidHeader -> http_sentinel_bytes()
-    else #httpCrlfInjection -> [];
+    else #httpInvalidHeader -> http_sentinel_bytes(), #httpCrlfInjection -> [];
   ok1 = if req.method_len == 3
     && req.target_len == 7
     && req.header_count == 2

@@ -63,8 +63,8 @@ big_closure_host(cap: int, k: int, unused: int, pair: (int, int)) -> int = {
         a = 0;
         pun_ind = id_lam(a:);
         handled = may_fail(x == 0)
-            else #e1(v) -> v + cap
-            else #e2(v) -> v;
+            else #e1(v) -> v + cap,
+              #e2(v) -> v;
         m_val = match pair {
             (p0, p1) -> p0 + p1 + cap,
         };
@@ -198,12 +198,12 @@ emit_err(k: int) -> int | #a | #b | #pair(int, int) | #other =
 
 handle_all(k: int) -> int =
     emit_err(k)
-        else (#a | #b) -> 100
-        else #pair(p) -> {
+        else (#a | #b) -> 100,
+          #pair(p) -> {
             x, y = p;
             x + y
-        }
-        else (e) -> if (e is #other) else _ -> false { 77 } else { 0 };
+        },
+          (e) -> if (e is #other) else _ -> false { 77 } else { 0 };
 
 ops_and_prelude(x: int, y: int) -> int = {
     a = (-x).abs();
@@ -433,7 +433,7 @@ run_rich(cap: int) -> int = {
     m1 = 10.mix(2, b: 5);
     m2 = 10.mix(b: 5);
     n1 = may_nested(true) else #outer(p) -> match p { #inner(v) -> v };
-    n2 = (10 div 0) else _ -> 3 else _ -> 4;
+    n2 = (10 div 0) else _ -> 3, _ -> 4;
     f(cap) + m1 + m2 + n1 + n2
 };
 

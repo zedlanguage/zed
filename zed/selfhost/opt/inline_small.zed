@@ -3,6 +3,8 @@
 //! Mirrors: crates/zed-opt/src/inline_small.rs, crates/zed-opt/src/inline_small_clone.rs
 //!
 //! Mirrors: crates/zed-opt/src/inline_small_else.rs, crates/zed-opt/src/inline_small_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/inline_restitute_guard.rs
 
 /// Configuration bounds for small pure helper inlining.
 struct InlineSmallConfig {
@@ -342,6 +344,96 @@ inline_push_else_handle_regions(
   match default_arm { #some(d) -> w1.push(d), #none -> w1 }
 }
 
+/// Restitution-sensitive call-site context (`#elseBodyRoot` = Shape 1, `#gammaTagGuard` = Shape 2).
+type InlineGuardSiteShape = #plain | #elseBodyRoot | #gammaTagGuard;
+
+/// Root producer of `callee_reg.results[0]` in `callee_body` for Criterion (4) pass-through detection.
+type InlineCalleeRootKind = #directApply | #primArraySet | #primArrayPop | #other;
+
+/// Direct call site annotated with the four `O(1)` restitution-preservation predicates.
+struct InlineRestituteCallSite {
+  site: InlineCallSite,
+  shape: InlineGuardSiteShape,
+  has_non_local_rc_arg: bool,
+  out_may_carry_atom: bool,
+  callee_root: InlineCalleeRootKind,
+}
+
+/// Returns `true` iff [root] is a thin restitutable pass-through (`Apply(Direct)` or `ArraySet`/`ArrayPop`).
+inline_is_restitutable_passthrough(root: InlineCalleeRootKind) -> bool = match root {
+  #directApply -> true,
+  #primArraySet -> true,
+  #primArrayPop -> true,
+  #other -> false,
+};
+
+/// Returns `true` iff inlining a call with [shape], [has_non_local_rc_arg], [out_may_carry_atom], and
+/// [callee_root] would destroy an eligible Shape 1 or Shape 2 restitution boundary.
+inline_breaks_call_restitution(
+  shape: InlineGuardSiteShape,
+  has_non_local_rc_arg: bool,
+  out_may_carry_atom: bool,
+  callee_root: InlineCalleeRootKind,
+) -> bool {
+  in_shape = match shape { #elseBodyRoot -> true, #gammaTagGuard -> true, #plain -> false };
+  in_shape && has_non_local_rc_arg && out_may_carry_atom && !inline_is_restitutable_passthrough(callee_root)
+}
+
+/// Constructs an [InlineRestituteCallSite] value.
+local mk_rs(
+  site: InlineCallSite,
+  shape: InlineGuardSiteShape,
+  has_non_local_rc_arg: bool,
+  out_may_carry_atom: bool,
+  callee_root: InlineCalleeRootKind,
+) -> InlineRestituteCallSite = InlineRestituteCallSite(
+  site:,
+  shape:,
+  has_non_local_rc_arg:,
+  out_may_carry_atom:,
+  callee_root:,
+);
+
+/// Filters restitution-breaking call sites before running [inline_plan_sweep].
+inline_plan_sweep_restitute(
+  funcs: [InlineFuncSummary],
+  sites: [InlineRestituteCallSite],
+  cfg: InlineSmallConfig,
+) -> InlineSmallStats {
+  def_s = InlineCallSite(caller_id: -1, callee_id: -1, in_theta: false, tuple_gets: 0, record_gets: 0);
+  def_rs = mk_rs(def_s, #plain, false, false, #other);
+  admitted = loop i {
+    initial .acc: [InlineCallSite] = [];
+    while i < sites.len;
+    rs = sites[i] else #outOfBounds -> def_rs;
+    skip = inline_breaks_call_restitution(
+      rs.shape,
+      rs.has_non_local_rc_arg,
+      rs.out_may_carry_atom,
+      rs.callee_root,
+    );
+    acc' = if skip then acc else acc.push(rs.site);
+  }.acc;
+  inline_plan_sweep(funcs, admitted, cfg)
+}
+
+/// Verifies every positive and negative branch of [inline_breaks_call_restitution].
+local check_restitute_guard_branches(funcs: [InlineFuncSummary], cfg: InlineSmallConfig) -> bool {
+  base_s = InlineCallSite(caller_id: 1, callee_id: 0, in_theta: true, tuple_gets: 0, record_gets: 0);
+  rs_list = [
+    mk_rs(base_s, #elseBodyRoot, true, true, #other),
+    mk_rs(base_s, #gammaTagGuard, true, true, #other),
+    mk_rs(base_s, #elseBodyRoot, true, true, #directApply),
+    mk_rs(base_s, #gammaTagGuard, false, true, #other),
+    mk_rs(base_s, #elseBodyRoot, true, false, #other),
+  ];
+  st = inline_plan_sweep_restitute(funcs, rs_list, cfg);
+  st.inlined_calls == 3
+    && !inline_breaks_call_restitution(#plain, true, true, #other)
+    && !inline_breaks_call_restitution(#elseBodyRoot, true, true, #primArraySet)
+    && !inline_breaks_call_restitution(#gammaTagGuard, true, true, #primArrayPop)
+}
+
 /// Self-check verifying small helper inlining, `@cryptosafe` boundary rejection, and cycle rejection.
 inline_small_self_check() -> int {
   cfg = inline_small_default_config();
@@ -399,5 +491,6 @@ inline_small_self_check() -> int {
     && st.skipped_recursive == 1
     && st.skipped_impure_or_ports == 1
     && else_some.len == 3
-    && else_none.len == 2 then 0 else 1
+    && else_none.len == 2
+    && check_restitute_guard_branches(masked_funcs, cfg) then 0 else 1
 }

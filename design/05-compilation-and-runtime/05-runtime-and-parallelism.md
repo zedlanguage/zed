@@ -217,7 +217,7 @@ table = @memoized for i in 0..<N { expensive(i) };
 ```
 
 1. **Key equality and hashing:**
-   - Float keys are **bit-exact** (canonical quiet NaN; distinct bit patterns never collide silently; `-0.0` and `+0.0` follow canonical key normalization).
+   - Float keys follow IEEE 754 `totalOrder` with **canonical quiet NaN** (`{NaN -> 1} == {NaN -> 1}` is `true`; `-0.0 < +0.0` remain distinct keys so `{-0.0 -> 1} == {0.0 -> 1}` is `false`).
    - Structural values cache per-cell content hashes (`O(1)` lookup and re-hash during table growth); sequence/origin-derived values rebuild stable `Seq` keys so structural identity survives incremental edits.
 2. **Automatic SCC-invariant recursive parameter factoring:**
    - **Normative optimization:** When a `@memoized` recursive function (or mutually recursive SCC) threads read-only parameters unchanged across every recursive self-call in the SCC (such as an input array `xs`, a graph `g`, or a configuration record `cfg`), the compiler **automatically factors those invariant parameters out of the memoization key** into the enclosing arena frame.

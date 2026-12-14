@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashSet;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
     ConstVal, IdSpan, ModuleRcPlan, NodeId, NodeKind, PrimOp, RcOp, RegionId, RegionKind, ValueId,
     ZirModule, ZirType,
@@ -32,6 +32,7 @@ fn extract_cmp_bound(
     region: RegionId,
     vid: ValueId,
     is_root: bool,
+    aliases: &FastHashMap<ValueId, ValueId>,
     nodes: &mut Vec<NodeId>,
 ) -> Option<(ScrutineeSource, IntBound)> {
     let zir = ctx.zir;
@@ -47,7 +48,7 @@ fn extract_cmp_bound(
     if inputs.len() != 2 {
         return None;
     }
-    let (scrut_vid, c_nid, bound) = match (
+    let (raw_scrut_vid, c_nid, bound) = match (
         const_i64_in_region(zir, region, inputs[1]),
         const_i64_in_region(zir, region, inputs[0]),
     ) {
@@ -73,6 +74,10 @@ fn extract_cmp_bound(
         }
         _ => return None,
     };
+    let scrut_vid = aliases
+        .get(&raw_scrut_vid)
+        .copied()
+        .unwrap_or(raw_scrut_vid);
     let is_static_int = matches!(ctx.val_map.get(scrut_vid), Some(SsaVal::I64(_)))
         || zir
             .edge_fact(scrut_vid)
@@ -95,10 +100,11 @@ pub(super) fn analyze_range_pred(
     lhs: ValueId,
     rhs: ValueId,
     is_root: bool,
+    aliases: &FastHashMap<ValueId, ValueId>,
     nodes: &mut Vec<NodeId>,
 ) -> Option<(ScrutineeSource, Vec<i64>)> {
-    let (s_lhs, b_lhs) = extract_cmp_bound(ctx, region, lhs, is_root, nodes)?;
-    let (s_rhs, b_rhs) = extract_cmp_bound(ctx, region, rhs, is_root, nodes)?;
+    let (s_lhs, b_lhs) = extract_cmp_bound(ctx, region, lhs, is_root, aliases, nodes)?;
+    let (s_rhs, b_rhs) = extract_cmp_bound(ctx, region, rhs, is_root, aliases, nodes)?;
     if s_lhs != s_rhs {
         return None;
     }
@@ -127,8 +133,9 @@ pub(super) fn analyze_interval_set_pred(
     ctx: &SwitchAnalysisCtx<'_>,
     region: RegionId,
     spec_vid: ValueId,
-    scrut_vid: ValueId,
+    raw_scrut_vid: ValueId,
     is_root: bool,
+    aliases: &FastHashMap<ValueId, ValueId>,
     nodes: &mut Vec<NodeId>,
 ) -> Option<(ScrutineeSource, Vec<i64>)> {
     let zir = ctx.zir;
@@ -136,6 +143,10 @@ pub(super) fn analyze_interval_set_pred(
     if spec.negated || spec.constant_time || spec.total_len() > MAX_RANGE_EXPAND_WIDTH as u128 {
         return None;
     }
+    let scrut_vid = aliases
+        .get(&raw_scrut_vid)
+        .copied()
+        .unwrap_or(raw_scrut_vid);
     let is_static_int = matches!(ctx.val_map.get(scrut_vid), Some(SsaVal::I64(_)))
         || zir
             .edge_fact(scrut_vid)

@@ -2,6 +2,7 @@
 //! helpers for [`crate::ops`].
 
 use zed_domains::{Bound, IntDomain, Interval};
+use zed_num::Int;
 use zed_syntax::ast::BinOp;
 use zed_types::{Carrier, FloatDomain, TypeArena, TypeId, TypeNode};
 
@@ -158,5 +159,98 @@ pub fn type_to_scalar_domain(arena: &TypeArena, ty: TypeId) -> zed_domains::Scal
             })
             .unwrap_or(ScalarDomain::Top),
         _ => ScalarDomain::Top,
+    }
+}
+
+/// Maximum intermediate integer bit length for constant/interval arithmetic (CHK-M-02).
+pub(crate) const MAX_CONST_INT_BITS: u64 = 4096;
+
+fn interval_max_bits(iv: &Interval) -> u64 {
+    let lo_bits = match iv.lo() {
+        Some(Bound::Finite(v)) => v.bit_len(),
+        _ => 0,
+    };
+    let hi_bits = match iv.hi() {
+        Some(Bound::Finite(v)) => v.bit_len(),
+        _ => 0,
+    };
+    lo_bits.max(hi_bits)
+}
+
+pub(crate) fn capped_int_add(dl: &IntDomain, dr: &IntDomain) -> IntDomain {
+    if interval_max_bits(dl.interval()).max(interval_max_bits(dr.interval())) >= MAX_CONST_INT_BITS
+    {
+        return IntDomain::top();
+    }
+    dl.add(dr)
+}
+
+pub(crate) fn capped_int_sub(dl: &IntDomain, dr: &IntDomain) -> IntDomain {
+    if interval_max_bits(dl.interval()).max(interval_max_bits(dr.interval())) >= MAX_CONST_INT_BITS
+    {
+        return IntDomain::top();
+    }
+    dl.sub(dr)
+}
+
+pub(crate) fn capped_int_mul(dl: &IntDomain, dr: &IntDomain) -> IntDomain {
+    if interval_max_bits(dl.interval()).saturating_add(interval_max_bits(dr.interval()))
+        > MAX_CONST_INT_BITS
+    {
+        return IntDomain::top();
+    }
+    dl.mul(dr)
+}
+
+/// Soundly types integer `a ^ e`:
+/// - Caps intermediate bigint growth (CHK-M-02).
+/// - Includes `#invalid` whenever `e` is not proven non-negative (CHK-M-01).
+pub(crate) fn synth_int_pow_checked(
+    env: &mut TypeEnv,
+    dl: &IntDomain,
+    dr: &IntDomain,
+    rhs: TypeId,
+) -> TypeId {
+    let nonneg_iv = Interval::at_least(zed_num::Int::zero());
+    let nonneg_ty = env.arena.int_interval(nonneg_iv.clone());
+    let proved_nonneg = zed_types::is_subtype(&env.arena, rhs, nonneg_ty).unwrap_or(false);
+    let nonneg_dr = dr.interval().meet(&nonneg_iv);
+    if nonneg_dr.is_empty() {
+        return env.remaps.invalid_ty;
+    }
+    let base = if let Some(exp) = nonneg_dr
+        .as_singleton()
+        .and_then(zed_num::Int::as_small)
+        .and_then(|v| u32::try_from(v).ok())
+        && exp <= 64
+        && interval_max_bits(dl.interval()).saturating_mul(u64::from(exp)) <= MAX_CONST_INT_BITS
+    {
+        env.arena.int_domain(dl.pow(exp))
+    } else {
+        synth_int_pow(env, dl.interval(), &nonneg_dr)
+    };
+    if proved_nonneg {
+        base
+    } else {
+        env.arena.union([base, env.remaps.invalid_ty])
+    }
+}
+
+/// Evaluates a constant integer `Add`, `Sub`, or `Mul` if the result stays within
+/// [`MAX_CONST_INT_BITS`]; returns `None` otherwise to prevent compile-time bigint DoS.
+pub(crate) fn eval_const_int_bin(op: zed_syntax::ast::BinOp, a: &Int, b: &Int) -> Option<Int> {
+    match op {
+        zed_syntax::ast::BinOp::Add if a.bit_len().max(b.bit_len()) < MAX_CONST_INT_BITS => {
+            Some(a.add(b))
+        }
+        zed_syntax::ast::BinOp::Sub if a.bit_len().max(b.bit_len()) < MAX_CONST_INT_BITS => {
+            Some(a.sub(b))
+        }
+        zed_syntax::ast::BinOp::Mul
+            if a.bit_len().saturating_add(b.bit_len()) <= MAX_CONST_INT_BITS =>
+        {
+            Some(a.mul(b))
+        }
+        _ => None,
     }
 }

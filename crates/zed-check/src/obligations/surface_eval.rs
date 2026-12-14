@@ -330,6 +330,11 @@ fn step_eval_else(
     for arm in arms {
         let matched = match arm.pat.and_then(|pid| ast.pat(pid)) {
             None | Some(Pat::Wild) => true,
+            Some(Pat::Is { binder: None, ty })
+                if matches!(ast.ty(*ty), Some(zed_syntax::ast::Type::AnyAtom)) =>
+            {
+                true
+            }
             Some(Pat::Atom { name, .. }) => *name == atom_sym,
             _ => false,
         };

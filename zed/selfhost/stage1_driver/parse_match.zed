@@ -8,9 +8,9 @@ import intern.interner.{SymId};
 
 import span.types.{Span};
 
-import syntax.ast.{arena_alloc_pat};
+import syntax.ast.{arena_alloc_pat, arena_alloc_type};
 
-import syntax.ast.expr.{ExprElse, ExprMatch};
+import syntax.ast.expr.{ExprMatch};
 
 import syntax.ast.expr_ops.{ElseArm, MatchArm, RangeKind};
 
@@ -31,7 +31,15 @@ import stage1_driver.parse_core.{
   fp_tok_at,
 };
 
-import stage1_driver.parse_frames.{PFrame, PMach, emit_expr, pop_expr};
+import stage1_driver.parse_frames.{
+  PFrame,
+  PMach,
+  emit_expr,
+  finish_else_clause,
+  fp_looks_like_else_arm,
+  pmach_in_match_arm,
+  pop_expr,
+};
 
 import stage1_driver.parse_types.{fp_parse_type};
 
@@ -158,6 +166,10 @@ local step_pat_start(pm: PatMach) -> PatMach | CompileErr {
   sp = fp_span(p);
   match fp_cur(p) {
     #underscore -> emit_pat(pm with { p = fp_bump(p) }, #wild, sp),
+    #wildAtom -> {
+      (a1, tid) = arena_alloc_type(p.arena, #anyAtom, sp);
+      emit_pat(pm with { p = fp_bump(p with { arena = a1 }) }, #is(PatIs(binder: #none, ty: tid)), sp)
+    },
     #kw(#is) -> match fp_parse_type(fp_bump(p)) {
       #err(e) -> #err(e),
       (p1, tid) -> emit_pat(
@@ -354,45 +366,64 @@ local step_match_arm_next(m: PMach, sp: Span, scrut: ExprId, arms: [MatchArm]) -
   },
 };
 
-/// Steps `#elseArmBody(sp, base, arms, pid, asp)` after parsing one `else #atom -> body` fallback.
-local step_else_arm_body(m: PMach, sp: Span, base: ExprId, arms: [ElseArm], pid: PatId, asp: Span) -> PMach
-  | CompileErr = match pop_expr(m) {
+/// Starts parsing a subsequent `pat -> body` arm inside a multi-arm `else` clause.
+local start_else_pat_arm(
+  m: PMach,
+  p_pat: FastP,
+  es: [ExprId],
+  sp: Span,
+  base: ExprId,
+  arms: [ElseArm],
+  asp: Span,
+  braced: bool,
+  stop_brace: bool,
+) -> PMach | CompileErr = match fp_parse_pat(p_pat) {
+  #err(e) -> #err(e),
+  (p2, pid) -> match fp_cur(p2) {
+    #arrow -> m with {
+      p = fp_bump(p2),
+      exprs = es,
+      frames = m.frames
+        .push(#elseArmBody(sp, base, arms, pid, asp, braced, stop_brace))
+        .push(#expr(1, if braced then false else stop_brace)),
+    },
+    k -> err_parse("expected `->` after `else` pattern, found `" ++ tok_describe(k) ++ "`"),
+  },
+};
+
+/// Steps `#elseArmBody` after parsing one `else` failure arm body.
+local step_else_arm_body(
+  m: PMach,
+  sp: Span,
+  base: ExprId,
+  arms: [ElseArm],
+  pid: PatId,
+  asp: Span,
+  braced: bool,
+  stop_brace: bool,
+) -> PMach | CompileErr = match pop_expr(m) {
   #err(e) -> #err(e),
   (es, body) -> {
     arm = ElseArm(pat: pid, body:, span: fp_merge(asp, fp_span(m.p)));
     arms2 = arms.push(arm);
-    match fp_cur(m.p) {
-      #kw(#else) -> {
-        p1 = fp_bump(m.p);
-        is_else_arm = match fp_cur(p1) { #atom(_) -> true, #underscore -> true, _ -> false };
-        if is_else_arm {
-          match fp_parse_pat(p1) {
-            #err(e) -> #err(e),
-            (p2, pid2) -> match fp_cur(p2) {
-              #arrow -> m with {
-                p = fp_bump(p2),
-                exprs = es,
-                frames = m.frames
-                  .push(#elseArmBody(sp, base, arms2, pid2, fp_span(m.p)))
-                  .push(#expr(1, false)),
-              },
-              k -> err_parse("expected `->` after `else` atom pattern, found `" ++ tok_describe(k) ++ "`"),
-            },
+    if braced {
+      match fp_cur(m.p) {
+        #comma -> {
+          p1 = fp_bump(m.p);
+          match fp_cur(p1) {
+            #rBrace -> finish_else_clause(m with { p = fp_bump(p1) }, es, sp, base, arms2, stop_brace),
+            _ -> start_else_pat_arm(m, p1, es, sp, base, arms2, fp_span(p1), true, stop_brace),
           }
-        } else {
-          emit_expr(
-            m with { exprs = es },
-            #else(ExprElse(expr: base, arms: arms2)),
-            fp_merge(sp, fp_span(m.p)),
-          )
-        }
-      },
-      _ -> emit_expr(
-        m with { exprs = es },
-        #else(ExprElse(expr: base, arms: arms2)),
-        fp_merge(sp, fp_span(m.p)),
-      ),
-    }
+        },
+        #rBrace -> finish_else_clause(m with { p = fp_bump(m.p) }, es, sp, base, arms2, stop_brace),
+        k -> err_parse("expected `,` or `}` after braced `else` arm, found `" ++ tok_describe(k) ++ "`"),
+      }
+    } else if !pmach_in_match_arm(m)
+      && match fp_cur(m.p) { #comma -> true, _ -> false }
+      && fp_looks_like_else_arm(m.p, 1) {
+      p1 = fp_bump(m.p);
+      start_else_pat_arm(m, p1, es, sp, base, arms2, fp_span(p1), false, stop_brace)
+    } else { finish_else_clause(m, es, sp, base, arms2, stop_brace) }
   },
 };
 
@@ -448,6 +479,15 @@ step_match_else_frames(m: PMach, frame: PFrame) -> PMach | CompileErr = match fr
       }
     },
   },
-  #elseArmBody(sp, base, arms, pid, asp) -> step_else_arm_body(m, sp, base, arms, pid, asp),
+  #elseArmBody(sp, base, arms, pid, asp, braced, sb) -> step_else_arm_body(
+    m,
+    sp,
+    base,
+    arms,
+    pid,
+    asp,
+    braced,
+    sb,
+  ),
   _ -> err_parse("internal parser match/else dispatch error"),
 };

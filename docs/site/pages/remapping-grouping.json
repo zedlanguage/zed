@@ -37,10 +37,10 @@
       "id": "grouping-bucket-count",
       "title": "Classify, count, and total latency buckets",
       "description": "Sorts request times into fast, normal, and slow tiers, then counts and totals your chosen tier.",
-      "code": "//@control fastLimit slider min=10 max=50 step=10 label=\"Fast tier limit\" unit=\"ms\"\n//@control tier radio options=\"#fast:Fast|#normal:Normal|#slow:Slow\" label=\"Tier to inspect\"\n//@output count meter label=\"Requests in this tier\" min=0 max=7\n//@output totalMs number label=\"Total time spent in this tier\" unit=\"ms\"\nclassify(ms: int, fastLimit: int) -> #fast | #normal | #slow =\n  if ms <= fastLimit then #fast else if ms <= fastLimit * 2 then #normal else #slow;\n\nmain() = {\n  samples = [8, 15, 22, 35, 48, 65, 90];\n  fastLimit = 20;\n  tier = #normal;\n  inTier = samples.where(ms -> classify(ms:, fastLimit:) == tier);\n  .count = inTier.len;\n  .totalMs = inTier.orderedValues.foldl(0, (a, b) -> a + b);\n};",
+      "code": "//@control fastLimit slider min=10 max=50 step=10 label=\"Fast tier limit\" unit=\"ms\"\n//@control tier radio options=\"#fast:Fast|#normal:Normal|#slow:Slow\" label=\"Tier to inspect\"\n//@output count meter label=\"Requests in this tier\" min=0 max=7\n//@output totalMs number label=\"Total time spent in this tier\" unit=\"ms\"\nclassify(ms: int, fastLimit: int) -> #fast | #normal | #slow =\n  if ms <= fastLimit then #fast else if ms <= fastLimit * 2 then #normal else #slow;\n\nsamples = [8, 15, 22, 35, 48, 65, 90];\nfastLimit = 20;\ntier = #normal;\ninTier = samples.where(ms -> classify(ms:, fastLimit:) == tier);\n.count = inTier.len;\n.totalMs = inTier.orderedValues.foldl(0, (a, b) -> a + b);",
       "expectedOutput": "record:{count=int:2,totalMs=int:57}",
       "expectedTypes": [
-        "main: () -> {| count: int[0..], totalMs: int |}"
+        "result: {| count: int[0..], totalMs: int |}"
       ]
     }
   ],
@@ -51,7 +51,7 @@
       "prompt": "Set `fastLimit` to 30 and `tier` to `#fast`. How many requests finished in 30 ms or less?",
       "hint": "8, 15, and 22 are at most 30, so the count is 3 and the total is 45 ms.",
       "mode": "executable",
-      "tryCode": "//@control fastLimit slider min=10 max=50 step=10 label=\"Fast tier limit\" unit=\"ms\"\n//@control tier radio options=\"#fast:Fast|#normal:Normal|#slow:Slow\" label=\"Tier to inspect\"\n//@output count meter label=\"Requests in this tier\" min=0 max=7\n//@output totalMs number label=\"Total time spent in this tier\" unit=\"ms\"\nclassify(ms: int, fastLimit: int) -> #fast | #normal | #slow =\n  if ms <= fastLimit then #fast else if ms <= fastLimit * 2 then #normal else #slow;\n\nmain() = {\n  samples = [8, 15, 22, 35, 48, 65, 90];\n  fastLimit = 30;\n  tier = #fast;\n  inTier = samples.where(ms -> classify(ms:, fastLimit:) == tier);\n  .count = inTier.len;\n  .totalMs = inTier.orderedValues.foldl(0, (a, b) -> a + b);\n};",
+      "tryCode": "//@control fastLimit slider min=10 max=50 step=10 label=\"Fast tier limit\" unit=\"ms\"\n//@control tier radio options=\"#fast:Fast|#normal:Normal|#slow:Slow\" label=\"Tier to inspect\"\n//@output count meter label=\"Requests in this tier\" min=0 max=7\n//@output totalMs number label=\"Total time spent in this tier\" unit=\"ms\"\nclassify(ms: int, fastLimit: int) -> #fast | #normal | #slow =\n  if ms <= fastLimit then #fast else if ms <= fastLimit * 2 then #normal else #slow;\n\nsamples = [8, 15, 22, 35, 48, 65, 90];\nfastLimit = 30;\ntier = #fast;\ninTier = samples.where(ms -> classify(ms:, fastLimit:) == tier);\n.count = inTier.len;\n.totalMs = inTier.orderedValues.foldl(0, (a, b) -> a + b);",
       "expectedOutput": "record:{count=int:3,totalMs=int:45}"
     }
   ]

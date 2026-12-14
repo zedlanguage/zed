@@ -468,16 +468,16 @@ mpcb_self_check() -> int {
     else (#mpTruncated | #mpInvalidByte | #mpLimitExceeded | #mpTrailingBytes) -> MpcbStats();
   mp_ok = if s_mp.items == 5 && s_mp.bytes_read == 18 { 1 } else { 0 };
   s_bad = mpcb_mp_validate([0xC1], 4, 8)
-    else #mpInvalidByte -> MpcbStats(items: 99)
-    else (#mpTruncated | #mpLimitExceeded | #mpTrailingBytes) -> MpcbStats();
+    else #mpInvalidByte -> MpcbStats(items: 99),
+      (#mpTruncated | #mpLimitExceeded | #mpTrailingBytes) -> MpcbStats();
   // RFC 8949 CBOR canonical vector: tag(1, -100) + non-canonical `0x18 0x05` rejected!
   c0 = mpcb_cbor_enc_int(mpcb_cbor_enc_tag([], 1), -100);
   s_cb = mpcb_cbor_validate(c0, true, 8, 32)
     else (#cborTruncated | #cborNonCanonical | #cborLimitExceeded | #cborTrailingBytes) -> MpcbStats();
   cb_ok = if s_cb.items == 2 && s_cb.bytes_read == 3 { 1 } else { 0 };
   s_nc = mpcb_cbor_validate([0x18, 5], true, 4, 8)
-    else #cborNonCanonical -> MpcbStats(items: 99)
-    else (#cborTruncated | #cborLimitExceeded | #cborTrailingBytes) -> MpcbStats();
+    else #cborNonCanonical -> MpcbStats(items: 99),
+      (#cborTruncated | #cborLimitExceeded | #cborTrailingBytes) -> MpcbStats();
   if mp_ok == 1 && s_bad.items == 99 && cb_ok == 1 && s_nc.items == 99 { 42 } else { 0 }
 }
 

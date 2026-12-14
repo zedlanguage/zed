@@ -265,7 +265,7 @@ fn r9_vfs_real_os_tempdircap_spill_io_4way_parity_and_negatives() -> TestRes {
            over_cap = vfs_os_check_spill_req(\"too_big.bin\", pl, 8);\n\
            pre = vfs_os_check_spill_req(\"spill_001.bin\", pl, 4096);\n\
            w_st = match writeBytes(\"{dir_str}/spill_001.bin\", pl) {{ #permissionDenied -> 3, #ioError -> 4, #timeout -> 4, _ -> 0 }};\n\
-           rd = readFileBytes(\"{dir_str}/spill_001.bin\") else #permissionDenied -> Bytes() else #notFound -> Bytes() else #ioError -> Bytes() else #timeout -> Bytes();\n\
+           rd = readFileBytes(\"{dir_str}/spill_001.bin\") else #permissionDenied -> Bytes(), #notFound -> Bytes(), #ioError -> Bytes(), #timeout -> Bytes();\n\
            ok = if pre != 0 then VfsOsSpillResult(status: pre, bytes_written: 0, crc32: 0) else if w_st != 0 then VfsOsSpillResult(status: w_st, bytes_written: 0, crc32: 0) else vfs_os_verify_spill_readback(pl, rd);\n\
            (ok.status, ok.bytes_written, ok.crc32, bad_leaf, over_cap)\n\
          }}\n"

@@ -236,13 +236,13 @@ main() -> int = {
     d = k_ok.x else #ok -> 11;
     k_err = KeepOk(x: mk_val(0), y: 10) else #divByZero -> KeepOk(x: 13, y: 0);
     e = k_err.x else #ok -> 0;
-    p_any = (Pure(x: mk_any(0)) else #boom -> Pure(x: 17) else _ -> { Pure(x: 0) }).x;
+    p_any = (Pure(x: mk_any(0)) else #boom -> Pure(x: 17), _ -> { Pure(x: 0) }).x;
     k_any_ok = KeepOkAny(x: mk_any(1), y: 1) else _ -> { KeepOkAny(x: 0, y: 0) };
     f = k_any_ok.x else #ok -> 19;
-    k_any_err = KeepOkAny(x: mk_any(0), y: 1) else #boom -> KeepOkAny(x: 23, y: 0) else _ -> { KeepOkAny(x: 0, y: 0) };
+    k_any_err = KeepOkAny(x: mk_any(0), y: 1) else #boom -> KeepOkAny(x: 23, y: 0), _ -> { KeepOkAny(x: 0, y: 0) };
     g = k_any_err.x else #ok -> 0;
     // Multi-tag `OnlyTags` (#e1 | #e2) bubbling + top-level punned field `y:`.
-    p_two = Point(x: two_err(0), y: 1) else #e1 -> Point(x: 29, y: 0) else #e2 -> Point(x: 0, y: 0);
+    p_two = Point(x: two_err(0), y: 1) else #e1 -> Point(x: 29, y: 0), #e2 -> Point(x: 0, y: 0);
     p_pun = Point(x: 3, y:);
     a + b + c + d + e + p_any + f + g + p_two.x + p_pun.y
 };

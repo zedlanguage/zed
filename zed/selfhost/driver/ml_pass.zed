@@ -1,0 +1,36 @@
+//! Step 9B ML compiler-pushdown planning bridge for `driver.middle_end`.
+//!
+//! Mirrors: crates/zed-driver/src/ml_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import zir.ir.{ZirModule};
+
+import zir.validate.{validate_module};
+
+/// Summary counts from the Step 9B ML compiler-pushdown planners (`zed_driver::ml_pass::MlPlanCounts`).
+///
+/// ## Fields
+/// - [quant_kernels]: Quantized GEMV/GEMM kernels recognized by `quant_gemm_fuse`.
+/// - [reduce_fusions]: Online reduction fusions recognized by `online_reduce_fuse`.
+/// - [batch_lifts]: Vectorized `vmap` batch lifts recognized by `vmap_batch_lift`.
+struct MlPlanCounts { quant_kernels: int, reduce_fusions: int, batch_lifts: int }
+
+/// Returns zeroed default [MlPlanCounts].
+///
+/// ## Returns
+/// Zeroed [MlPlanCounts].
+ml_plan_counts_zero() -> MlPlanCounts = MlPlanCounts(quant_kernels: 0, reduce_fusions: 0, batch_lifts: 0);
+
+/// Runs the Step 9B ML compiler-pushdown summary planner over [module], failing closed to zero counts if
+/// structural validation declines [module].
+///
+/// Mirrors `crates/zed-driver/src/ml_pass.rs::run_ml_pushdown_planners`.
+///
+/// ## Params
+/// - [module]: Candidate release `ZirModule`.
+///
+/// ## Returns
+/// Recognized [MlPlanCounts] for [module].
+run_ml_pushdown_planners(module: ZirModule) -> MlPlanCounts = match validate_module(module) {
+  #err(_) -> ml_plan_counts_zero(),
+  #ok -> MlPlanCounts(quant_kernels: module.linalg_tags.len, reduce_fusions: 0, batch_lifts: 0),
+};

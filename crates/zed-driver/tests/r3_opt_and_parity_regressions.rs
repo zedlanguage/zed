@@ -213,9 +213,9 @@ fn discard_per_key_failure_retention_and_top_down_4way_parity() -> TestRes {
 main() -> int = {
     m = Map((1, 10), (2, 0), (3, 2));
     f = m.where(v -> (10 div v) > 2);
-    k1 = f[1] else #notFound -> 0 else #divByZero -> -1;
-    k2 = f[2] else #notFound -> 0 else #divByZero -> 77;
-    k3 = f[3] else #notFound -> 0 else #divByZero -> -1;
+    k1 = f[1] else #notFound -> 0, #divByZero -> -1;
+    k2 = f[2] else #notFound -> 0, #divByZero -> 77;
+    k3 = f[3] else #notFound -> 0, #divByZero -> -1;
     k1 * 100 + k2 + k3
 };
 "#;
@@ -225,8 +225,8 @@ main() -> int = {
     let seq_retain_src = r#"
 main() -> int = {
     xs = [10, 0, 2].filter(v -> (10 div v) > 2);
-    e0 = xs[0] else #outOfBounds -> 0 else #divByZero -> 55;
-    e1 = xs[1] else #outOfBounds -> 0 else #divByZero -> 99;
+    e0 = xs[0] else #outOfBounds -> 0, #divByZero -> 55;
+    e1 = xs[1] else #outOfBounds -> 0, #divByZero -> 99;
     n = xs.len else #divByZero -> -1;
     n * 1000 + e0 * 10 + e1
 };
@@ -267,7 +267,7 @@ main() -> int = {
     m1 = out[1] else #notFound -> Map();
     m2 = out[2] else #notFound -> Map((0, 99));
     has2 = if 2 in out { 1 } else { 0 };
-    v10 = m1[10] else #notFound -> 0 else #err -> -1;
+    v10 = m1[10] else #notFound -> 0, #err -> -1;
     out.len * 1000 + has2 * 100 + m1.len * 10 + m2.len + v10
 };
 "#;

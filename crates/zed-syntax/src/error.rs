@@ -322,6 +322,16 @@ pub enum SyntaxError {
         /// Span covering the parenthesized arrow parameter list.
         span: Span,
     },
+    /// Chained `else ... else ...` failure clauses on a single expression (`E_SYNTAX_CHAINED_ELSE`).
+    #[error(
+        "only one `else` clause is allowed per expression; separate multiple failure arms with `,` (`else #a -> ..., #b -> ...`) or braces (`else {{ #a -> ..., #b -> ... }}`)"
+    )]
+    ChainedElse {
+        /// Span of the offending extra `else` keyword token.
+        else_span: Span,
+        /// Primary error span covering the chained `else` clause.
+        span: Span,
+    },
 }
 
 /// Repair strategy metadata for [`SyntaxError::MixedIfBranchForm`].
@@ -386,7 +396,8 @@ impl SyntaxError {
             | Self::IfThenMissingElse { span, .. }
             | Self::MissingSemiBeforeDotBind { span, .. }
             | Self::BareElse { span, .. }
-            | Self::HalfNamedArrow { span } => *span,
+            | Self::HalfNamedArrow { span }
+            | Self::ChainedElse { span, .. } => *span,
         }
     }
 }

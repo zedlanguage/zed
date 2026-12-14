@@ -24,6 +24,8 @@ import syntax.ast.ty_pat.{ArrowParam, PatField, ShapeDim, TypeBound, TypeFacet, 
 
 import syntax.ast.ty_pat_arena.{arena_type_bracket_refines, arena_type_where_refines};
 
+import syntax.format.canon_pat.{is_wild_atom_pat};
+
 import syntax.format.fmt_core.{
   Fmt,
   fmt_push_call_args_with,
@@ -356,7 +358,9 @@ local fmt_expand_pat_atom(f: Fmt, name: SymId, fields: [PatField], ordered: [Pat
   f1 = fmt_push_sym(fmt_push_str(f, "#"), name);
   direct_single: PatId | #none = if fields.len == 0 && ordered.len == 1 {
     s = ordered[0] else #outOfBounds -> -1;
-    match arena_pat(f1.arena, s) { #or(_) -> s, #is(_) -> s, #range(_) -> s, _ -> #none }
+    if is_wild_atom_pat(f1.arena, s) { #none } else {
+      match arena_pat(f1.arena, s) { #or(_) -> s, #is(_) -> s, #range(_) -> s, _ -> #none }
+    }
   } else { #none };
   match direct_single {
     #none -> if fields.len > 0 || ordered.len > 0 {
@@ -433,7 +437,7 @@ fmt_expand_pat(f: Fmt, id: PatId) -> Fmt = match arena_pat(f.arena, id) {
       }.cur;
       fmt_push_str(f1, ")")
     },
-    #is(pi) -> {
+    #is(pi) -> if is_wild_atom_pat(f.arena, id) { fmt_push_str(f, "#_") } else {
       f1 = fmt_push_str(f, "(");
       f2 = match pi.binder { #none -> f1, b -> fmt_push_str(fmt_push_sym(f1, b), " ") };
       fmt_push_str(fmt_push_ty(fmt_push_str(f2, "is "), pi.ty, tprec_union()), ")")

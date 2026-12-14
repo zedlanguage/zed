@@ -8,7 +8,7 @@
   "summary": "Chain steps that might fail without nested `if` ladders or hidden exceptions. Each failure is a named value: handle it, translate it, or pass it on — and the compiler checks that nothing slips through.",
   "highlights": [
     "A return type like `int | #outOfBounds | #divByZero` lists every way the function can fail.",
-    "Chained `else` clauses handle each failure separately — here they translate low-level failures into program-specific ones.",
+    "Multi-arm `else` clauses handle each failure separately — here they translate low-level failures into program-specific ones.",
     "Add a new failure to a function and every caller that must decide what to do is highlighted."
   ],
   "prerequisites": [
@@ -22,11 +22,11 @@
   "sections": [
     {
       "heading": "Readable Happy Paths With Guaranteed Error Handling",
-      "body": "`computeRate` looks up a divisor by position and divides 120 by it. Two things can go wrong: the slot might not exist (`#outOfBounds`), or it might hold 0 (`#divByZero`). Zed collects both into the return type automatically. In `main`, each one is translated into a message that makes sense for this program — and because `main` declares exactly which failures it can return, the result badge shows them as values, not crashes.",
+      "body": "`computeRate` looks up a divisor by position and divides 120 by it. Two things can go wrong: the slot might not exist (`#outOfBounds`), or it might hold 0 (`#divByZero`). Zed collects both into the return type automatically. At the call site, a single multi-arm `else` clause translates each failure into a message that makes sense for this program — and the result badge shows those named atoms as values, not crashes.",
       "keyPoints": [
         "Drag `slot` to 3 or 4 to see `#noSuchSlot`, or to 1 (which holds 0) to see `#emptySlot`.",
         "No `-1` or `null` placeholders: every outcome has its own clear name.",
-        "Delete one of the `else` lines and the compiler will show you exactly which failure is now unhandled."
+        "Delete one of the `else` arms and the compiler will show you exactly which failure is now unhandled."
       ]
     }
   ],
@@ -37,10 +37,10 @@
       "id": "failure-chained-else",
       "title": "Look up and divide, with named failures",
       "description": "Handles `#outOfBounds` and `#divByZero` separately, translating each into a program-specific result.",
-      "code": "//@control slot slider min=0 max=4 step=1 label=\"Table slot (0..2 exist; slot 1 holds 0)\"\n//@output result badge label=\"Result\"\ncomputeRate(divisors: [int], idx: int) -> int | #outOfBounds | #divByZero = {\n  d = divisors[idx];\n  120 div d\n};\n\n// Translate low-level failures into messages that make sense for *this* program.\nmain() -> int | #noSuchSlot | #emptySlot = {\n  divisors = [6, 0, 12];\n  slot = 0;\n  computeRate(divisors:, idx: slot)\n    else #outOfBounds -> #noSuchSlot\n    else #divByZero -> #emptySlot\n};",
+      "code": "//@control slot slider min=0 max=4 step=1 label=\"Table slot (0..2 exist; slot 1 holds 0)\"\n//@output result badge label=\"Result\"\ncomputeRate(divisors: [int], idx: int) -> int | #outOfBounds | #divByZero = {\n  d = divisors[idx];\n  120 div d\n};\n\n// Translate low-level failures into messages that make sense for *this* program.\ndivisors = [6, 0, 12];\nslot = 0;\ncomputeRate(divisors:, idx: slot)\n  else #outOfBounds -> #noSuchSlot,\n       #divByZero -> #emptySlot",
       "expectedOutput": "int:20",
       "expectedTypes": [
-        "main: () -> int | #emptySlot | #noSuchSlot"
+        "result: int | #emptySlot | #noSuchSlot"
       ]
     }
   ],
@@ -51,7 +51,7 @@
       "prompt": "Set `slot` to 4 (past the end of the 3-element list) and watch `#outOfBounds` turn into `#noSuchSlot`.",
       "hint": "Try `slot = 1` too — that slot holds 0, so you get `#emptySlot` instead.",
       "mode": "executable",
-      "tryCode": "//@control slot slider min=0 max=4 step=1 label=\"Table slot (0..2 exist; slot 1 holds 0)\"\n//@output result badge label=\"Result\"\ncomputeRate(divisors: [int], idx: int) -> int | #outOfBounds | #divByZero = {\n  d = divisors[idx];\n  120 div d\n};\n\n// Translate low-level failures into messages that make sense for *this* program.\nmain() -> int | #noSuchSlot | #emptySlot = {\n  divisors = [6, 0, 12];\n  slot = 4;\n  computeRate(divisors:, idx: slot)\n    else #outOfBounds -> #noSuchSlot\n    else #divByZero -> #emptySlot\n};",
+      "tryCode": "//@control slot slider min=0 max=4 step=1 label=\"Table slot (0..2 exist; slot 1 holds 0)\"\n//@output result badge label=\"Result\"\ncomputeRate(divisors: [int], idx: int) -> int | #outOfBounds | #divByZero = {\n  d = divisors[idx];\n  120 div d\n};\n\n// Translate low-level failures into messages that make sense for *this* program.\ndivisors = [6, 0, 12];\nslot = 4;\ncomputeRate(divisors:, idx: slot)\n  else #outOfBounds -> #noSuchSlot,\n       #divByZero -> #emptySlot",
       "expectedOutput": "atom:#noSuchSlot"
     }
   ]

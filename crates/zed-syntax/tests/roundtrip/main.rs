@@ -136,7 +136,7 @@ if ({ x = 1; x } ~cmp~ 2) {
     (0..<10) -> 10,
     (0..) -> 11,
   };
-  val = lookup(m) else #notFound -> 0 else (#a | #b) -> 1 else _ -> 2;
+  val = lookup(m) else #notFound -> 0, (#a | #b) -> 1, _ -> 2;
   val
 } else if !flag {
   (1,)
@@ -210,7 +210,7 @@ fn roundtrip_standalone_expr_type_pat_and_stmt() {
         "(if c { 1 }) else _ -> { 2 }",
         "(if a { 1 } else if b { 2 }) else _ -> { 3 }",
         "(a + if c { b }) else _ -> { d }",
-        "x else _ -> (if c { 1 }) else _ -> { 2 }",
+        "x else _ -> (if c { 1 }), _ -> { 2 }",
         "(a.f)(x)",
         "p with { x = 1 }.x",
         "(a, b) -> a + b",

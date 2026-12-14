@@ -288,7 +288,7 @@ impl<'a> RegionHasher<'a> {
             && let Some(kp) = self.module.keypaths.get(kp_idx)
         {
             self.check_keypath_scope(kp)?;
-            hash_value_keypath(h, self.module, kp, &self.value_digests, self.interner)?;
+            hash_value_keypath(h, kp, &self.value_digests, self.interner)?;
         }
         Ok(())
     }

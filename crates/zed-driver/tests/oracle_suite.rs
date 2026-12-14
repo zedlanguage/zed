@@ -431,7 +431,7 @@ fn oracle_r2_multi_atom_errs_map_ctor_eq_boundary_and_range_in_4way_parity() -> 
     // Full 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == AOT ELF`, 0 leaks).
     let src = r#"
 add_errs(a: int | #e1, b: int | #e2) -> int =
-    (a + b) else (#e1 | #e2) -> -1 else #errs(s) -> s.len;
+    (a + b) else (#e1 | #e2) -> -1, #errs(s) -> s.len;
 
 same_atom(x: int, y: int) -> int =
     ((10 div x) + (20 div y)) else #divByZero -> -7;
@@ -442,7 +442,7 @@ map_one(p: (int, int) | #err) -> int = {
 };
 
 map_two(p1: (int, int) | #e1, p2: (int, int) | #e2) -> int = {
-    m = Map(p1, p2) else (#e1 | #e2) -> ({ 0 -> -5 }) else #errs(s) -> ({ 0 -> s.len });
+    m = Map(p1, p2) else (#e1 | #e2) -> ({ 0 -> -5 }), #errs(s) -> ({ 0 -> s.len });
     m[0] else #notFound -> (m[2] else #notFound -> -9)
 };
 
@@ -462,7 +462,7 @@ rng_in(d: int) -> (bool, bool, bool) = (
 
 rng_both(k: int | #e1, lo: int | #e2) -> int = {
     r = (lo..=5);
-    b = (k in r) else (#e1 | #e2) -> false else #errs(s) -> (s.len == 2);
+    b = (k in r) else (#e1 | #e2) -> false, #errs(s) -> (s.len == 2);
     if b { 1 } else { 0 }
 };
 

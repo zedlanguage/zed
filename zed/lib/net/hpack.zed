@@ -20,6 +20,8 @@ struct HpackContext {
   dyn_head: int = 0,
   dyn: [HttpHeader] = [],
   huff: HpackHuffTable = HpackHuffTable(),
+  pending_size_update: int = -1,
+  pending_min_size: int = -1,
 }
 
 /// Output of HPACK header block encoding: updated [ctx] and encoded [wire] bytes.
@@ -153,10 +155,12 @@ hpack_dyn_insert(ctx: HpackContext, h: HttpHeader) -> HpackContext {
   }
 }
 
-/// Resizes [ctx]'s dynamic table limit to [new_size], evicting entries as required.
+/// Resizes [ctx]'s dynamic table limit to [new_size], evicting entries and queueing an RFC 7541 §6.3 update.
 hpack_set_max_size(ctx: HpackContext, new_size: int) -> HpackContext {
-  ev = hp_evict(ctx, new_size);
-  ev with { max_size = new_size }
+  sz = if new_size < 0 then 0 else new_size;
+  ev = hp_evict(ctx, sz);
+  min_sz = if ev.pending_min_size < 0 || sz < ev.pending_min_size then sz else ev.pending_min_size;
+  ev with { max_size = sz, pending_size_update = sz, pending_min_size = min_sz }
 }
 
 /// Resolves 1-based HPACK table index [idx] across static (`1..=61`) and dynamic (`>= 62`) tables.
@@ -232,9 +236,18 @@ local hp_decode_str(buf: [int], off: int, huff: HpackHuffTable) -> HpackStrOut |
 
 /// Encodes [headers] into an RFC 7541 HPACK header block, updating dynamic table in [ctx].
 hpack_encode(ctx: HpackContext, headers: [HttpHeader], use_huffman: bool) -> HpackEncodeOut {
+  init_out: [int] = if ctx.pending_size_update >= 0 {
+    p0 = if ctx.pending_min_size >= 0 && ctx.pending_min_size < ctx.pending_size_update {
+      hpack_encode_int([], 5, 32, ctx.pending_min_size)
+    } else { [] };
+    hpack_encode_int(p0, 5, 32, ctx.pending_size_update)
+  } else { [] };
+  c0 = if ctx.pending_size_update >= 0 { ctx with { pending_size_update = -1, pending_min_size = -1 } } else {
+    ctx
+  };
   lp = loop i {
-    initial .c = ctx;
-    initial .out: [int] = [];
+    initial .c = c0;
+    initial .out: [int] = init_out;
     while i < headers.len;
     h = headers[i] else #outOfBounds -> HttpHeader();
     hit = hp_find_header(c, h);
@@ -324,7 +337,7 @@ local hp_decode_step(
       match hpack_decode_int(block, pos, 5) {
         #hpackError -> #hpackError,
         io -> if io.value > c.max_protocol_size { #hpackError } else {
-          (hpack_set_max_size(c, io.value), headers, io.next_off, seen_hdr)
+          (hp_evict(c, io.value) with { max_size = io.value }, headers, io.next_off, seen_hdr)
         },
       }
     }

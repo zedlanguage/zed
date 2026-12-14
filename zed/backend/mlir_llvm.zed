@@ -319,9 +319,7 @@ mlir_emit_module_text(
   aux: Vec(int),
 ) -> Utf8String | #loweringRejected | #cryptosafeViolation | #targetBlocker {
   ok = mlir_validate_zir_ops(target_id, approx_mode, cryptosafe, ops, a0, a1, aux)
-    else #loweringRejected -> -1
-    else #cryptosafeViolation -> -2
-    else #targetBlocker -> -3;
+    else #loweringRejected -> -1, #cryptosafeViolation -> -2, #targetBlocker -> -3;
   match ok {
     -1 -> #loweringRejected,
     -2 -> #cryptosafeViolation,
@@ -368,9 +366,7 @@ mlir_lower_digest(
   aux: Vec(int),
 ) -> int | #loweringRejected | #cryptosafeViolation | #targetBlocker {
   ok = mlir_validate_zir_ops(target_id, approx_mode, cryptosafe, ops, a0, a1, aux)
-    else #loweringRejected -> -1
-    else #cryptosafeViolation -> -2
-    else #targetBlocker -> -3;
+    else #loweringRejected -> -1, #cryptosafeViolation -> -2, #targetBlocker -> -3;
   if ok == -1 { #loweringRejected } else if ok == -2 { #cryptosafeViolation } else if ok == -3 {
     #targetBlocker
   } else {
@@ -405,28 +401,18 @@ mlir_bench_emit_text_linear(n: int) -> Utf8String {
     aux' = aux.push(av);
   };
   mlir_emit_module_text(2, false, true, built.ops, built.a0, built.a1, built.aux)
-    else #loweringRejected -> ""
-    else #cryptosafeViolation -> ""
-    else #targetBlocker -> ""
+    else #loweringRejected -> "", #cryptosafeViolation -> "", #targetBlocker -> ""
 }
 
 /// Standalone deterministic self-check exercising strict IEEE, `@cryptosafe`, and MCU blocker.
 mlir_llvm_self_check() -> int {
   d_strict = mlir_lower_digest(2, false, false, [2, 2, 7, 8], [0, 0, 0, 2], [0, 0, 1, 1], [3, 4, 0, 0])
-    else #loweringRejected -> -1
-    else #cryptosafeViolation -> -2
-    else #targetBlocker -> -3;
+    else #loweringRejected -> -1, #cryptosafeViolation -> -2, #targetBlocker -> -3;
   d_ct = mlir_lower_digest(2, false, true, [1, 1, 11, 12], [0, 0, 0, 2], [0, 0, 1, 0], [7, 9, 0, 0])
-    else #loweringRejected -> -1
-    else #cryptosafeViolation -> -2
-    else #targetBlocker -> -3;
+    else #loweringRejected -> -1, #cryptosafeViolation -> -2, #targetBlocker -> -3;
   cs_rej = mlir_validate_zir_ops(2, false, true, [2, 2, 7], [0, 0, 0], [0, 0, 1], [1, 2, 0])
-    else #loweringRejected -> -10
-    else #cryptosafeViolation -> 77
-    else #targetBlocker -> -30;
+    else #loweringRejected -> -10, #cryptosafeViolation -> 77, #targetBlocker -> -30;
   mcu_rej = mlir_validate_zir_ops(7, false, false, [2], [0], [0], [1])
-    else #loweringRejected -> -10
-    else #cryptosafeViolation -> -20
-    else #targetBlocker -> 88;
+    else #loweringRejected -> -10, #cryptosafeViolation -> -20, #targetBlocker -> 88;
   (d_strict + d_ct + cs_rej + mcu_rej) mod 1000000007
 }

@@ -262,8 +262,10 @@ eval_call_bound(
               #top -> #top,
               #fin(mag, nn) -> match eval_const_int(ast, interner, a1) {
                 #none -> match b1 { #fin(_, nb1) -> if nb1 then #fin(mag, nn) else #top, #top -> #top },
-                k -> if k < 0 { #top } else if k >= 128 { #fin(0, nn) } else {
-                  #fin(mag div pow2_small(k) else #divByZero -> 0, nn)
+                k -> if k < 0 { #top } else if nn || mag == 0 {
+                  #fin(if k >= 128 { 0 } else { mag div pow2_small(k) else #divByZero -> 0 }, nn)
+                } else if k == 0 { #fin(mag, false) } else if k >= 128 { #fin(1, false) } else {
+                  #fin(((mag - 1) div pow2_small(k) else #divByZero -> 0) + 1, false)
                 },
               },
             }

@@ -4,6 +4,8 @@
 
 #[path = "../../zedc/tests/common/mod.rs"]
 mod json;
+#[path = "docs_support/script_wrap.rs"]
+mod script_wrap;
 
 use json::{JsonVal, parse_json};
 use std::{
@@ -128,7 +130,8 @@ fn curriculum() -> Result<BTreeSet<Example>> {
 
 fn native(ex: &Example, work: &Path, wasm_size: usize) -> Result<()> {
     let mode = SyntaxMode::DotAssign;
-    let report = verify_differential_with_mode(&ex.id, &ex.source, &OracleConfig::default(), mode)?;
+    let wrapped = script_wrap::wrap_script_for_native(&ex.source);
+    let report = verify_differential_with_mode(&ex.id, &wrapped, &OracleConfig::default(), mode)?;
     for canonical in [
         &report.kernel_canonical,
         &report.jit_pre_pe_canonical,
@@ -137,7 +140,7 @@ fn native(ex: &Example, work: &Path, wasm_size: usize) -> Result<()> {
     ] {
         assert_eq!(canonical, &ex.canonical);
     }
-    let unit = compile_source_with_mode("lesson.zed", &ex.source, CompileConfig::default(), mode)?;
+    let unit = compile_source_with_mode("lesson.zed", &wrapped, CompileConfig::default(), mode)?;
     assert!(
         !unit.has_errors(),
         "{}",
@@ -257,9 +260,10 @@ fn verifier_and_diagnostic_examples_use_the_published_dialect() -> Result<()> {
             if string(demo, "mode")? != "expected_error" {
                 continue;
             }
+            let wrapped = script_wrap::wrap_script_for_native(string(demo, "tryCode")?);
             let unit = compile_source_with_mode(
                 string(demo, "id")?,
-                string(demo, "tryCode")?,
+                &wrapped,
                 CompileConfig::default(),
                 mode,
             )?;

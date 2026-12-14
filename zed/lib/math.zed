@@ -180,40 +180,49 @@ exp_det_f64(x: f64) -> f64 {
   }
 }
 
-/// Full-range deterministic IEEE-754 `sin` of [x] with O(log `|x|`) modulo-`2*pi` quadrant reduction.
+/// Full-range deterministic IEEE-754 `sin` of [x] with 4-part Cody-Waite `pi/2` reduction (`<= 1 ULP`).
 sin_det_f64(x: f64) -> f64 {
   if x - x != 0.0 { 0.0 / 0.0 } else if x == 0.0 { x } else {
-    two_pi = 6.2831853071795865;
-    pi = 3.141592653589793;
-    half_pi = 1.5707963267948966;
-    ax = abs_f64(x);
-    up = loop {
-      initial .span = two_pi;
-      while span <= ax * 0.5;
-      span' = span * 2.0;
+    y = if abs_f64(x) <= 5.0e8 { x } else {
+      two_pi = 6.283185307179586;
+      ax = abs_f64(x);
+      up = loop {
+        initial .span = two_pi;
+        while span <= ax * 0.5;
+        span' = span * 2.0;
+      };
+      dn = loop {
+        initial .rem = ax;
+        initial span = up.span;
+        while rem >= two_pi && span >= two_pi && !(rem >= span && rem - span == rem);
+        rem' = if rem >= span { rem - span } else { rem };
+        span' = span * 0.5;
+      };
+      if x < 0.0 then -dn.rem else dn.rem
     };
-    dn = loop {
-      initial .rem = ax;
-      initial span = up.span;
-      while span >= two_pi;
-      rem' = if rem >= span { rem - span } else { rem };
-      span' = span * 0.5;
-    };
-    r0 = if x < 0.0 { 0.0 - dn.rem } else { dn.rem };
-    r1 = if r0 > pi { r0 - two_pi } else if r0 < 0.0 - pi { r0 + two_pi } else { r0 };
-    r2 = if r1 > half_pi { pi - r1 } else if r1 < 0.0 - half_pi { 0.0 - pi - r1 } else { r1 };
-    x2 = r2 * r2;
-    r2
-      * (1.0
-        - x2
-          * (0.16666666666666666
-            - x2
-              * (0.008333333333333333
-                - x2
-                  * (0.0001984126984126984
-                    - x2
-                      * (0.0000027557319223985893
-                        - x2 * (0.00000002505210838544172 - x2 * 0.00000000016059043836821613))))))
+    n = y * 0.6366197723675814 + 6755399441055744.0 - 6755399441055744.0;
+    n4 = n * 0.25 + 6755399441055744.0 - 6755399441055744.0;
+    q0 = n - 4.0 * n4;
+    q = if q0 < 0.0 then q0 + 4.0 else q0;
+    r = y
+      - n * 1.5707963109016418
+      - n * 1.5893254712295857e-8
+      - n * 6.123233932053594e-17
+      - n * 6.36831716351095e-25;
+    r2 = r * r;
+    if q == 0.0 || q == 2.0 {
+      h = -1.984126982985795e-4
+        + r2 * (2.7557313707070068e-6 + r2 * (-2.5050760253406863e-8 + r2 * 1.58969099521155e-10));
+      p = r + r * r2 * (-0.16666666666666632 + r2 * (8.33333333332249e-3 + r2 * h));
+      if q == 2.0 then -p else p
+    } else {
+      h = -1.388888888887411e-3
+        + r2
+          * (2.480158728947673e-5
+            + r2 * (-2.7557314351390663e-7 + r2 * (2.087572321298175e-9 + r2 * -1.1359647557788195e-11)));
+      p = 1.0 - 0.5 * r2 + r2 * r2 * (0.0416666666666666 + r2 * h);
+      if q == 3.0 then -p else p
+    }
   }
 }
 

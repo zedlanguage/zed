@@ -7,7 +7,7 @@ import syntax.ast.{arena_expr, arena_stmt_span};
 
 import syntax.ast.expr.{Expr};
 
-import syntax.ast.expr_ops.{DisplayExpr, ElseArm, FieldUpdate, MatchArm, Param, RecordField, bin_op_as_str};
+import syntax.ast.expr_ops.{DisplayExpr, FieldUpdate, MatchArm, Param, RecordField, bin_op_as_str};
 
 import syntax.ast.ids.{ExprId, StmtId};
 
@@ -42,6 +42,8 @@ import syntax.format.canon_decl_spec.{canon_expand_without};
 
 import syntax.format.canon_dot_assign.{canon_expand_if_with_style};
 
+import syntax.format.canon_else.{canon_expand_else};
+
 import syntax.format.canon_items.{
   canon_expand_annotated_expr,
   canon_expand_for,
@@ -51,7 +53,7 @@ import syntax.format.canon_items.{
 
 import syntax.format.canon_trivia.{canon_has_comments_in};
 
-import syntax.format.prec.{ends_with_open_if_of, expr_prec_of, needs_brace_body_parens_of};
+import syntax.format.prec.{comma_item_min_prec_of};
 
 import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, prec_reduce};
 
@@ -85,12 +87,11 @@ local canon_expand_expr_list(
         items[i + 1] else #outOfBounds -> -1,
       ) else end_pos;
       ca = if i > 0 then canon_push_line(cur) else cur;
-      cb = canon_push_expr(
-        canon_push_drain_leading(ca, istart, false, prev_end, true),
-        item,
-        item_prec,
-        false,
-      );
+      mp = if force_single_comma {
+        next_it: ExprId | #none = items[i + 1] else #outOfBounds -> #none;
+        comma_item_min_prec_of(ca.arena, item, next_it)
+      } else { item_prec };
+      cb = canon_push_expr(canon_push_drain_leading(ca, istart, false, prev_end, true), item, mp, false);
       cc = if force_single_comma && items.len == 1 || i + 1 < items.len { canon_push_text(cb, ",") } else {
         canon_push_trailing_comma(cb)
       };
@@ -162,7 +163,8 @@ local canon_expand_display(c: CanonFmt, display: DisplayExpr, end_pos: int) -> C
         prec_else(),
         false,
       );
-      cc = canon_push_expr(canon_push_text(cb, " -> "), v, prec_else(), false);
+      vp = if i + 1 < entries.len then prec_or() else prec_else();
+      cc = canon_push_expr(canon_push_text(cb, " -> "), v, vp, false);
       cd = if i + 1 < entries.len then canon_push_text(cc, ",") else canon_push_trailing_comma(cc);
       cur' = canon_push_drain_trailing(cd, vend, next_bound, false);
       prev_end' = vend;
@@ -241,7 +243,13 @@ local canon_expand_block(
 }
 
 /// Formats a lambda expression `x -> body` or `(a, b) -> body`.
-local canon_expand_lambda(c: CanonFmt, id: ExprId, params: [Param], body: ExprId) -> CanonFmt {
+local canon_expand_lambda(
+  c: CanonFmt,
+  id: ExprId,
+  params: [Param],
+  body: ExprId,
+  in_match_arm: bool,
+) -> CanonFmt {
   bare_single = if params.len == 1 {
     match params[0] else #outOfBounds -> #none {
       #none -> false,
@@ -256,35 +264,7 @@ local canon_expand_lambda(c: CanonFmt, id: ExprId, params: [Param], body: ExprId
   c1 = if bare_single {
     match params[0] else #outOfBounds -> #none { #none -> c, p -> canon_push_sym(c, p.name) }
   } else { canon_push_expr_params(c, id, params) };
-  canon_push_arrow_body(canon_push_text(c1, " -> "), body, prec_lambda())
-}
-
-/// Formats an `else` failure-handling chain.
-local canon_expand_else(c: CanonFmt, base: ExprId, arms: [ElseArm]) -> CanonFmt {
-  c0 = canon_begin_frame(c);
-  wrap_base = expr_prec_of(c0.arena, base) >= prec_or() && ends_with_open_if_of(c0.arena, base);
-  c1 = if wrap_base then canon_push_text(c0, "(") else c0;
-  c2 = canon_push_expr(c1, base, prec_or(), false);
-  c3 = if wrap_base then canon_push_text(c2, ")") else c2;
-  c4 = loop i {
-    initial .cur = canon_begin_frame(c3);
-    while i < arms.len;
-    cur' = match arms[i] else #outOfBounds -> #none {
-      #none -> cur,
-      arm -> {
-        ca = canon_push_text(canon_push_line(cur), "else ");
-        cb = match arm.pat { #none -> ca, pat -> canon_push_text(canon_push_pat(ca, pat), " -> ") };
-        prec_ok = expr_prec_of(cb.arena, arm.body) >= prec_or();
-        wrap_arm = prec_ok
-          && (i + 1 < arms.len && ends_with_open_if_of(cb.arena, arm.body)
-            || needs_brace_body_parens_of(cb.arena, arm.body));
-        if wrap_arm {
-          canon_push_text(canon_push_expr(canon_push_text(cb, "("), arm.body, prec_lambda(), false), ")")
-        } else { canon_push_expr(cb, arm.body, prec_or(), false) }
-      },
-    };
-  }.cur;
-  canon_end_group(canon_end_nest(c4))
+  canon_push_arrow_body(canon_push_text(c1, " -> "), body, prec_lambda(), in_match_arm)
 }
 
 /// Formats a `match` expression with comment-preserving arm layout.
@@ -310,7 +290,7 @@ local canon_expand_match(c: CanonFmt, scrutinee: ExprId, arms: [MatchArm], end_p
             #none -> cb,
             g -> canon_push_expr(canon_push_text(cb, " where "), g, prec_or(), false),
           };
-          cd = canon_push_arrow_body(canon_push_text(cc, " -> "), arm.body, prec_lambda());
+          cd = canon_push_arrow_body(canon_push_text(cc, " -> "), arm.body, prec_lambda(), true);
           ce = if i + 1 < arms.len then canon_push_text(cd, ",") else canon_push_trailing_comma(cd);
           cur' = canon_push_drain_trailing(ce, arm.span.end.raw, next_bound, false);
           prev_end' = arm.span.end.raw;
@@ -356,7 +336,13 @@ local canon_expand_with(c: CanonFmt, base: ExprId, updates: [FieldUpdate], end_p
 /// Dispatches compound expressions for [CanonFmt].
 ///
 /// Mirrors `CanonFmt::expand_expr_compound`.
-canon_expand_expr_compound(c: CanonFmt, id: ExprId, expr: Expr, force_multiline_block: bool) -> CanonFmt {
+canon_expand_expr_compound(
+  c: CanonFmt,
+  id: ExprId,
+  expr: Expr,
+  force_multiline_block: bool,
+  in_match_arm: bool,
+) -> CanonFmt {
   span_end = canon_expr_end(c, id);
   match expr {
     #tuple(items) -> canon_expand_expr_list(c, items, span_end, "(", ")", prec_lambda(), true, true),
@@ -364,9 +350,9 @@ canon_expand_expr_compound(c: CanonFmt, id: ExprId, expr: Expr, force_multiline_
     #record(fields) -> canon_expand_record(c, fields, span_end),
     #display(d) -> canon_expand_display(c, d, span_end),
     #block(blk) -> canon_expand_block(c, id, blk.stmts, blk.tail, force_multiline_block),
-    #lambda(lam) -> canon_expand_lambda(c, id, lam.params, lam.body),
+    #lambda(lam) -> canon_expand_lambda(c, id, lam.params, lam.body, in_match_arm),
     #if(ife) -> canon_expand_if_with_style(c, id, ife.cond, ife.then_branch, ife.else_branch),
-    #else(el) -> canon_expand_else(c, el.expr, el.arms),
+    #else(el) -> canon_expand_else(c, el.expr, el.arms, span_end, in_match_arm),
     #match(m) -> canon_expand_match(c, m.scrutinee, m.arms, span_end),
     #with(w) -> canon_expand_with(c, w.base, w.updates, span_end),
     #withFacet(wf) -> {

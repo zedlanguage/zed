@@ -176,6 +176,7 @@ pub fn zir_module_to_kernel_oracle(
         functions,
         preamble,
         def_terms,
+        def_trace_syms: FastHashMap::default(),
     })
 }
 

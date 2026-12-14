@@ -115,7 +115,7 @@ local build_x64_epilogue(
     ins' = ins.push(X64Inst(op: X64_MOVAPS_LOAD, dst: xr, src: 4, disp: base_out + i * 16, imm: 0, cc: 0));
   }.ins;
   e1a = push_x64_if(e0, cryptosafe, X64Inst(op: X64_XOR_RR, dst: 11, src: 11, disp: 0, imm: 0, cc: 0));
-  e1 = push_x64_if(e1a, cryptosafe, X64Inst(op: X64_XORPS_RR, dst: 0, src: 0, disp: 0, imm: 0, cc: 0));
+  e1 = push_x64_if(e1a, cryptosafe, X64Inst(op: X64_XORPS_RR, dst: 5, src: 5, disp: 0, imm: 0, cc: 0));
   e2 = push_x64_if(e1, sub_rsp > 0, X64Inst(op: X64_ADD_RI, dst: 4, src: 0, disp: 0, imm: sub_rsp, cc: 0));
   e3 = loop i {
     initial .ins = e2;

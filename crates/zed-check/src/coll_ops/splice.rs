@@ -6,10 +6,10 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_syntax::ast::ExprId;
-use zed_types::{TypeArena, TypeId, TypeNode, is_subtype};
+use zed_types::{TypeArena, TypeId, TypeNode, extract_atoms, is_subtype, without_atoms};
 
 use super::CollectionOp;
-use super::patch_splice::{analyze_edit_type, check_update_fn, unpack_delta_map};
+use super::patch_splice::{EditSummary, analyze_edit_type, unpack_delta_map};
 use crate::calls::ResolvedCallArg;
 use crate::coll_seq::{expect_arity, split_arg};
 use crate::diag::{E_TYPE_MISMATCH, MismatchDiag, invalid_op_diag, type_mismatch_diag};
@@ -38,11 +38,14 @@ pub(crate) fn check_array_splice(
     check_rank_int_keys(env, interner, "splice", shape.key_ty, args[0].span);
     let summary = analyze_edit_type(env, interner, shape.edit_ty, elem, args[0].span, "splice");
 
-    let mut out_elems = vec![elem];
-    out_elems.extend(summary.inserted_vals.iter().copied());
-    for &fn_ty in &summary.update_fns {
-        out_elems.push(check_update_fn(env, interner, fn_ty, elem, args[0].span));
-    }
+    let out_elems = collect_edit_out_vals(
+        env,
+        interner,
+        elem,
+        &summary,
+        shape.ranked || shape.array_edits,
+        args[0].span,
+    );
     let next_elem = env.arena.union(out_elems);
     let arr_ty = env.arena.array(next_elem);
     let allow_tail_gap = summary.has_insert;
@@ -185,5 +188,92 @@ fn extract_int_bounds(arena: &TypeArena, ty: TypeId) -> Option<(Option<Int>, Opt
             Some((lo, hi))
         }
         _ => None,
+    }
+}
+
+pub(super) fn collect_edit_out_vals(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    base_val: TypeId,
+    summary: &EditSummary,
+    sequential: bool,
+    span: Span,
+) -> Vec<TypeId> {
+    let mut out_vals = vec![base_val];
+    out_vals.extend(summary.inserted_vals.iter().copied());
+    let update_in = if sequential || summary.update_fns.len() > 1 {
+        let mut pool = out_vals.clone();
+        for &fn_ty in &summary.update_fns {
+            if let Some(TypeNode::Fn { params, ret }) = env.arena.get(fn_ty)
+                && params.len() == 1
+            {
+                pool.push(*ret);
+            }
+        }
+        env.arena.union(pool)
+    } else {
+        base_val
+    };
+    for &fn_ty in &summary.update_fns {
+        out_vals.push(check_update_fn(env, interner, fn_ty, update_in, span));
+    }
+    out_vals
+}
+
+pub(super) fn check_update_fn(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    fn_ty: TypeId,
+    val_ty: TypeId,
+    span: Span,
+) -> TypeId {
+    let pure_val = without_atoms(&mut env.arena, val_ty);
+    let pure_fn = without_atoms(&mut env.arena, fn_ty);
+    let fn_atoms = extract_atoms(&mut env.arena, fn_ty);
+    let ret = match env.arena.get(pure_fn).cloned() {
+        Some(TypeNode::Fn { params, ret }) if params.len() == 1 => {
+            if pure_val != env.arena.never
+                && !is_subtype(&env.arena, pure_val, params[0]).unwrap_or(false)
+            {
+                let d = type_mismatch_diag(
+                    &env.arena,
+                    interner,
+                    MismatchDiag {
+                        code: E_TYPE_MISMATCH,
+                        span,
+                        expected: params[0],
+                        found: pure_val,
+                        context: "`#update(f)` callback parameter does not accept collection element type",
+                        expected_span: None,
+                        repairs: Vec::new(),
+                    },
+                );
+                push_constrained_diag(env, interner, d);
+            }
+            ret
+        }
+        _ => {
+            let expected = env.arena.func([pure_val], env.arena.any);
+            let d = type_mismatch_diag(
+                &env.arena,
+                interner,
+                MismatchDiag {
+                    code: E_TYPE_MISMATCH,
+                    span,
+                    expected,
+                    found: pure_fn,
+                    context: "`#update(f)` payload must be a unary function `V -> V'`",
+                    expected_span: None,
+                    repairs: Vec::new(),
+                },
+            );
+            push_constrained_diag(env, interner, d);
+            env.arena.never
+        }
+    };
+    if fn_atoms == env.arena.never {
+        ret
+    } else {
+        env.arena.union([ret, fn_atoms])
     }
 }

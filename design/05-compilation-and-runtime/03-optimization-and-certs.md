@@ -8,7 +8,7 @@ This chapter specifies Zed's **proof-carrying optimization pipeline** (`zed-opt`
 
 **Normative:** Every optimization in `zed-opt` operates on validated ZIR (`ZirModule`) and obeys three inviolable invariants:
 
-1. **Semantic preservation under strict defaults:** Exact `Int`/`Rat` semantics, failure-atom semantics, DAG release ordering, and strict IEEE 754 `f64`/`f32` rounding (with canonical quiet NaN) are strictly preserved. Floating-point reassociation, contraction, or precision trade-offs are **forbidden** unless the expression explicitly carries `@approx(relErr:, absErr:)` or uses a canonical balanced-tree compensated reduction (see [05-numerics-and-approx.md](../04-type-system-and-verification/05-numerics-and-approx.md)).
+1. **Semantic preservation under strict defaults:** Exact `Int`/`Rat` and fixed-width/sub-byte integer (`i1..=i128`, `u1..=u128`, `t1_58`) semantics, single-`else` multi-arm failure-atom semantics, DAG release ordering, and strict IEEE 754 rounding across all 15 floating-point formats (`f128`..`f4e2m1` + `e8m0`, with canonical quiet NaN) are strictly preserved. Floating-point reassociation, contraction, or precision trade-offs are **forbidden** unless the expression explicitly carries `@approx(relErr:, absErr:)` or uses a canonical balanced-tree compensated reduction (see [05-numerics-and-approx.md](../04-type-system-and-verification/05-numerics-and-approx.md)).
 2. **Polynomial boundedness:** No optimization pass may exhibit exponential worst-case blowup. E-matching over associative-commutative operators uses `O(m log m)` flattened multisets; saturation and fusion run under explicit work/node limits with deterministic fallback.
 3. **Witness-carrying certificates:** Every transformation emits a machine-checkable `RewriteCertificate` verified independently by `zed-verify`, which has **zero dependency** on `zed-opt` or `zed-check`.
 
@@ -26,7 +26,7 @@ Built into the compiler and verified against the kernel semantics (`zed-kernel`)
 |---|---|---|
 | **Group A: Family Construction, Remapping, and Filtering (1–6)** | Identity Reindex (`1`), Reindex Fusion (`2`), Fam-Reindex Fusion (`3`), Discard Identity & Fusion (`4`), Discard-Reindex Commutation (`5`), Disjoint Union Distribution (`6`) | `reindex(reindex(m, f, w1), g, w2) -> reindex(m, g ∘ f, w2 ∘ w1)` |
 | **Group B: Reductions, Folds, and Dead Code (7–11)** | Empty Fold (`7`), Singleton Fold (`8`), Fold over Disjoint Union (`9`), Map-Reduce Fusion (`10`), Demand-Honest Dead Pruning (`11`) | `fold(reindex(m, (k, v) -> (k', g(k, v)), w), op, z, P) -> fold_fused(m, (acc, k, v) -> op(acc, g(k, v)), z, P)` |
-| **Group C: Fixpoints, Generations, and Failure Bubbling (12–18)** | Fix Unfolding (`12`), Fix Fusion / Rolling (`13`), Gen Unfolding & Boundary Peeling (`14`), Gen Key-Only Split (`15`), Failure Strictness & Bubbling (`16`), Explicit `else` Recovery (`17`), Conditional Commuting Conversion (`18`) | `else(#a, [#a, ...], d) -> d` (`#a` listed; non-atom values bypass `d`) |
+| **Group C: Fixpoints, Generations, and Failure Bubbling (12–18)** | Fix Unfolding (`12`), Fix Fusion / Rolling (`13`), Gen Unfolding & Boundary Peeling (`14`), Gen Key-Only Split (`15`), Failure Strictness & Bubbling (`16`), Explicit `else` Recovery (`17`), Conditional Commuting Conversion (`18`) | `else(#a, [#a -> d_a, #b -> d_b, ...]) -> d_a` (simultaneous single-`else` dispatch without re-catching `d_a`; non-atom values bypass recovery) |
 | **Group D: Domains, Joins, Ports, Lookups, and Order (19–28)** | Empty / Singleton Fam (`19`), Discard-Fam Fusion (`20`), Join Algebraic Equivalence (`21`), Predicate Pushdown (`22`), Port Commutation Barrier (`23`), Lookup Through Fam / Reindex / Discard (`24`), Lookup Through Reduce-by-Key (`25`), Order-Preserving Reindex (`26`), Rank-Pass Bijection & Sort Stability (`27`), Order Reversal & Dual Fold (`28`) | `discard(join(A, B), p_A, S) -> join(discard(A, p_A, S), B)` |
 
 ### 2.2 Domain-Fact Rewrites
@@ -34,7 +34,7 @@ Built into the compiler and verified against the kernel semantics (`zed-kernel`)
 Consuming `EdgeFact.domain` summaries computed by `zed-domains`:
 - **Check elimination:** Elides `#divByZero` checks when `0 ∉ interval`, `#outOfBounds` checks when `0 <= i < len`, and `#intOverflow` traps when exact `Int` intervals fit within machine `i64` / `u64`.
 - **Congruence strength reduction:** Replaces exact division/modulo by powers of two or known divisors (`x ≡ 0 (mod 2^k)`) with shifts and masks.
-- **Finite-set branch pruning:** Eliminates impossible `match` and `ElseHandle` arms when the scrutinee domain is disjoint from the arm's pattern set.
+- **Finite-set branch pruning:** Eliminates impossible `match` and single-`else` multi-arm `ElseHandle` arms when the scrutinee domain is disjoint from the arm's pattern set.
 
 ### 2.3 Proof-Grade User Laws (`@law`)
 
@@ -211,7 +211,7 @@ Each `RewriteStep` carries a compact rule identifier (`RewriteRule`) and minimal
 2. Verification outputs an explicit evidence grade: `Grade::{Assumed, Checked, Proved, Axiom}`.
 3. If any certificate fails verification (hash mismatch, broken chain, invalid witness, or semantic drift), compilation **aborts immediately** with an internal compiler error (`VerifyError`) rather than silently emitting unverified code.
 4. **Permanent 4-Way Differential Oracle:** Across the test suite and fuzz corpus, compiled outputs are cross-checked for exact bit-for-bit equality across four paths: `zed-kernel` evaluator == pre-opt ZIR == post-opt JIT == post-opt AOT.
-5. **Lean 4 Formal Audit & ISA-Generic `MOp` Verification Layer:** Core certificate replayer rules (`verify_hash_chain`, Farkas / Gomory–Chvátal replay, the 10-constructor `Proof` rules, `BilinearCert` exact replay, `FPTaylor` interval-bound checks) and the ISA-generic `MOp` machine-code verification layer (`verify/lean/ZedVerify.lean`, `mop_verify`, verified bitvector/domain peepholes, and boundary-only NaN canonicalization) are formally verified in Lean 4 under `lean --trust=0 -DwarningAsError=true` with `#guard_msgs in #print axioms` guards prohibiting `sorry` or hidden axioms, exporting canonical conformance vectors checked by `zed-verify`.
+5. **Lean 4 Formal Audit & ISA-Generic `MOp` Verification Layer:** Core certificate replayer rules (`verify_hash_chain`, Farkas / Gomory–Chvátal replay, the 10-constructor `Proof` rules, `BilinearCert` exact replay, `FPTaylor` interval-bound checks), pre-`v0.0.1` semantic soundness modules (`SingleElseSemantics` simultaneous multi-arm dispatch, `LrMemoGen` left-recursive PEG memo generation invariance, `Float15Overflow` 15-float saturation vs. IEEE clamping bounds, `TiledWavefront` anti-diagonal schedule equivalence), and the ISA-generic `MOp` machine-code verification layer (`verify/lean/ZedVerify.lean`: `374` theorems, `186` `#guard_msgs in #print axioms` guards, `385` definitions across `mop_verify`, verified bitvector/domain peepholes, and boundary-only NaN canonicalization) are formally verified in Lean 4 under `lean --trust=0 -DwarningAsError=true` prohibiting `sorryAx` or hidden axioms, exporting canonical conformance vectors checked by `zed-verify`.
 
 ---
 

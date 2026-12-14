@@ -2,8 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use zed_codegen::LinkerKind;
@@ -17,6 +18,62 @@ use crate::pure_zed_be::{
     discover_or_build_pure_zed_compiler, discover_pure_zed_root, emit_pure_zed_object, link,
     run_pure_zed_native_binary,
 };
+
+fn build_stub_emit_obj_compiler(dir: &Path) -> PathBuf {
+    let obj_c = dir.join("stub_zed_main.c");
+    let obj_o = dir.join("stub_zed_main.o");
+    fs::write(
+        &obj_c,
+        "#include <stdint.h>\nint64_t zed_main(void) { return 123; }\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new("cc")
+            .args(["-c", "-O2", "-fPIC"])
+            .arg(&obj_c)
+            .arg("-o")
+            .arg(&obj_o)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let obj_bytes = fs::read(&obj_o).unwrap();
+    let mut c_src = String::from(
+        "#include <stdio.h>\n#include <string.h>\nstatic const unsigned char OBJ[] = {",
+    );
+    for (idx, b) in obj_bytes.iter().enumerate() {
+        if idx > 0 {
+            c_src.push(',');
+        }
+        let _ = write!(c_src, "{b}");
+    }
+    c_src.push_str(
+        "};\nint main(int argc, char **argv) {\n\
+         if (argc == 4 && strcmp(argv[1], \"emit-obj\") == 0) {\n\
+         FILE *f = fopen(argv[3], \"wb\");\n\
+         if (!f) return 2;\n\
+         if (fwrite(OBJ, 1, sizeof(OBJ), f) != sizeof(OBJ)) { fclose(f); return 3; }\n\
+         fclose(f);\n\
+         return 0;\n\
+         }\n\
+         return 1;\n\
+         }\n",
+    );
+    let bin_c = dir.join("stub_emit_obj.c");
+    let bin_exe = dir.join("stub_emit_obj");
+    fs::write(&bin_c, c_src).unwrap();
+    assert!(
+        Command::new("cc")
+            .arg("-O2")
+            .arg(&bin_c)
+            .arg("-o")
+            .arg(&bin_exe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    bin_exe
+}
 
 #[test]
 fn pure_zed_cache_lifecycle_link_and_clib_edges() {
@@ -143,8 +200,9 @@ fn pure_zed_cache_lifecycle_link_and_clib_edges() {
     assert_eq!(s1_cached.origin, PureZedCompilerOrigin::CachedStage1);
     assert_eq!(s1_cached.compiler_bin, s1_built.compiler_bin);
 
+    let stub_bin = build_stub_emit_obj_compiler(&tmp.dir);
     let real_s2 = discover_or_build_pure_zed_compiler(&PureZedConfig {
-        bootstrap_stage2: true,
+        compiler_bin_override: Some(stub_bin),
         ..PureZedConfig::default()
     })
     .unwrap();

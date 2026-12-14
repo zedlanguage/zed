@@ -455,8 +455,8 @@ may_e2(flag: bool) -> int | #e2 = if flag { #e2 } else { 2 };
 g(a: int, x: int, b: int = x + 1) -> int = a + b + x;
 dep_pun(a: int, b: Boxed = Boxed(a:)) -> int = a + b.a;
 main() -> (Utf8String, Utf8String, Utf8String, int, int) = {
-    local o1 = Utf8String(g(a: may_e1(true), x: may_e2(true))) else #e1 -> "e1" else #e2 -> "e2";
-    local o2 = Utf8String(g(a: may_e1(true), x: may_e2(true), b: 0)) else #e1 -> "e1" else #e2 -> "e2";
+    local o1 = Utf8String(g(a: may_e1(true), x: may_e2(true))) else #e1 -> "e1", #e2 -> "e2";
+    local o2 = Utf8String(g(a: may_e1(true), x: may_e2(true), b: 0)) else #e1 -> "e1", #e2 -> "e2";
     local o3 = Utf8String(dep_pun(may_e1(true))) else #e1 -> "e1";
     local o4 = dep_pun(7);
     local lf(a: int = 1, b: Boxed = Boxed(a:)) -> int = b.a;

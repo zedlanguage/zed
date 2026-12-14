@@ -303,6 +303,11 @@ fn push_expr_kids(ast: &AstArena, eid: ExprId, stack: &mut Vec<WalkNode>) {
             receiver: head,
             args,
             ..
+        }
+        | Expr::MutMethodCall {
+            receiver: head,
+            args,
+            ..
         } => {
             stack.extend(
                 args.iter()
@@ -312,11 +317,17 @@ fn push_expr_kids(ast: &AstArena, eid: ExprId, stack: &mut Vec<WalkNode>) {
             );
             stack.push(WalkNode::Expr(*head));
         }
+        other => push_expr_kids_ext(other, stack),
+    }
+}
+
+fn push_expr_kids_ext(expr: &Expr, stack: &mut Vec<WalkNode>) {
+    match expr {
         Expr::Else { expr, arms } => {
             stack.extend(arms.iter().rev().map(|a| WalkNode::Expr(a.body)));
             stack.push(WalkNode::Expr(*expr));
         }
-        Expr::Tuple(xs) | Expr::Array(xs) => {
+        Expr::Tuple(xs) | Expr::Array(xs) | Expr::ParBool { operands: xs, .. } => {
             stack.extend(xs.iter().rev().copied().map(WalkNode::Expr));
         }
         Expr::With { base, updates } => {
@@ -332,15 +343,6 @@ fn push_expr_kids(ast: &AstArena, eid: ExprId, stack: &mut Vec<WalkNode>) {
             stack.push(WalkNode::Expr(*index));
             stack.push(WalkNode::Expr(*receiver));
         }
-        Expr::MutMethodCall { receiver, args, .. } => {
-            stack.extend(
-                args.iter()
-                    .rev()
-                    .filter_map(|a| a.value)
-                    .map(WalkNode::Expr),
-            );
-            stack.push(WalkNode::Expr(*receiver));
-        }
         Expr::Loop { body, .. }
         | Expr::Is { expr: body, .. }
         | Expr::ReadFacet { receiver: body, .. }
@@ -354,9 +356,6 @@ fn push_expr_kids(ast: &AstArena, eid: ExprId, stack: &mut Vec<WalkNode>) {
         Expr::Range { start, end, .. } => {
             stack.extend(end.iter().copied().map(WalkNode::Expr));
             stack.push(WalkNode::Expr(*start));
-        }
-        Expr::ParBool { operands, .. } => {
-            stack.extend(operands.iter().rev().copied().map(WalkNode::Expr));
         }
         Expr::Record(fields) => {
             stack.extend(
@@ -399,5 +398,89 @@ fn push_stmt_kids(ast: &AstArena, sid: StmtId, stack: &mut Vec<WalkNode>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_mutation_sites_covers_all_ops_exprs_and_exclusions() {
+        let src = r#"
+@foreign("c")
+ext(x: Int) -> Int = x;
+test_skip(x: Int) -> Int = x + 1;
+prop_skip(x: Int) -> Int = x + 1;
+main_skip(a: MainArgs) -> Int = 0;
+pure_all(x: Int, y: Int, b: Bool, arr: Array[Int]) -> Int = {
+    let a = if x < y && x <= y || x > y && x >= y { x + y - 1 * 0 } else { x / 2 };
+    let c = if x == y || x != y && !b { arr[0] } else { 1 };
+    let d = match c {
+        n if n > 0 => n + 1,
+        _ => 0,
+    };
+    let rec = { x: a + 1, y: c };
+    let tup = (rec.x, rec.y, d);
+    let f = |z: Int| z + 1;
+    let mut acc = f(tup.0);
+    for i in 0..3 { acc = acc + i; }
+    while acc < 10 { acc = acc + 1; }
+    acc
+};
+"#;
+        let sites = collect_mutation_sites(src, SyntaxMode::DotAssign);
+        assert!(
+            sites
+                .iter()
+                .any(|s| s.rule == "H1" && s.replacement == "<=")
+        );
+        assert!(sites.iter().any(|s| s.rule == "H1" && s.replacement == "<"));
+        assert!(
+            sites
+                .iter()
+                .any(|s| s.rule == "H1" && s.replacement == ">=")
+        );
+        assert!(sites.iter().any(|s| s.rule == "H1" && s.replacement == ">"));
+        assert!(
+            sites
+                .iter()
+                .any(|s| s.rule == "H1" && s.replacement == "!=")
+        );
+        assert!(
+            sites
+                .iter()
+                .any(|s| s.rule == "H1" && s.replacement == "==")
+        );
+        assert!(
+            sites
+                .iter()
+                .any(|s| s.rule == "H7" && s.replacement == "||")
+        );
+        assert!(
+            sites
+                .iter()
+                .any(|s| s.rule == "H7" && s.replacement == "&&")
+        );
+        assert!(
+            sites
+                .iter()
+                .any(|s| s.rule == "H10" && s.replacement == "-")
+        );
+        assert!(
+            sites
+                .iter()
+                .any(|s| s.rule == "H10" && s.replacement == "+")
+        );
+        assert!(binary_mutation(BinOp::Div).is_none());
+        assert_eq!(
+            find_binop_outside_comments(
+                " // +
+ /* /* + */ x */ + ",
+                "+"
+            ),
+            Some(23)
+        );
+        assert_eq!(find_binop_outside_comments("no op here", "+"), None);
     }
 }

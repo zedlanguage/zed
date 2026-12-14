@@ -281,7 +281,7 @@ type_test_spec_decode(bytes: [int]) -> #none | #some(TypeTestSpec) {
     negated = bitAnd(bytes[8] else #outOfBounds -> 0, 1) != 0;
     root = le_bytes_to_uint(bytes, 9, 4);
     count = le_bytes_to_uint(bytes, 13, 4);
-    if count == 0 || root >= count { #none } else {
+    if count == 0 || root >= count || bytes.len - 17 < count * 2 { #none } else {
       st = loop i {
         initial .pos = 17;
         initial .nodes: [TypeTestNode] = [];

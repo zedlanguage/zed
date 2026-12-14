@@ -311,28 +311,104 @@ main() -> int {
     _ -> false,
   };
 
-  if x18_ok && w64_ok && mo_ok && pe_reject then 1 else 0
+  // 5. PE unwind validation negative controls: reject fp=2, x64 prolog=0 with fp=1 or frame>0.
+  pe_base = ui_set_entry(
+    ui_add_atom(unit_image_new(#x86_64), "main", SEC_TEXT, [85, 72, 131, 236, 32, 195], 16, 0),
+    0,
+  );
+  pe_bad_fp = ui_add_unwind(pe_base, 0, 4, 32, 2);
+  pe_bad_p0_fp = ui_add_unwind(pe_base, 0, 0, 0, 1);
+  pe_bad_p0_fr = ui_add_unwind(pe_base, 0, 0, 16, 0);
+  pe_ok_leaf = ui_add_unwind(pe_base, 0, 0, 0, 0);
+  pe_unw_ok = match pe_coff_link(pe_bad_fp) { #linkError -> true, _ -> false }
+    && match pe_coff_link(pe_bad_p0_fp) { #linkError -> true, _ -> false }
+    && match pe_coff_link(pe_bad_p0_fr) { #linkError -> true, _ -> false }
+    && match pe_coff_link(pe_ok_leaf) { #linkError -> false, _ -> true };
+
+  if x18_ok && w64_ok && mo_ok && pe_reject && pe_unw_ok then 1 else 0
 }
 "#,
     )?;
-    let ws = load_workspace_from_file(
-        &drv,
-        &PackageConfig {
-            syntax_mode: DotAssign,
-            ..PackageConfig::default()
-        },
-    )?;
+    assert_eq!(run_jit_file("abi_link_drv", &drv)?, 1);
+    Ok(())
+}
+
+#[test]
+fn t05_release_v0_0_1_workflow_covers_all_top_level_part_suites_in_native_and_wasi() -> TestRes {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wf = fs::read_to_string(root.join(".github/workflows/release-v0.0.1.yml"))?;
+    let required = [
+        "zed/tests/part16_waves_o8_o17_audit_test.zed",
+        "zed/tests/part17_pre_retirement_closure_test.zed",
+        "zed/tests/part18_cli_flags_and_reject_parity_test.zed",
+        "zed/tests/part19_backend_adversarial_audit_test.zed",
+        "zed/tests/part19_wave_opts_and_runtime_parity_test.zed",
+        "zed/tests/part20_cross_target_and_intrinsics_test.zed",
+        "zed/tests/part20_lib_prelude_adversarial_audit_test.zed",
+        "zed/tests/part20_selfhost_fe_audit_test.zed",
+        "zed/tests/part21_selfhost_rt_arch_driver_audit_test.zed",
+    ];
+    for suite in required {
+        let count = wf.matches(suite).count();
+        assert!(
+            count >= 4,
+            "release-v0.0.1.yml must check+test {suite} in native and WASI jobs (found {count})"
+        );
+    }
+    assert!(wf.matches("zed/tests/pure_zed_gap_closure/*.zed").count() >= 2);
+    Ok(())
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(dst)?;
+    for e in fs::read_dir(src)? {
+        let p = e?.path();
+        let to = dst.join(p.file_name().ok_or("fname")?);
+        if p.is_dir() {
+            copy_tree(&p, &to)?;
+        } else {
+            fs::copy(&p, &to)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_jit_entry_in_dir(
+    tag: &str,
+    ws_dir: &Path,
+    subdirs: &[&str],
+    entry_src: &str,
+) -> Result<i64, Box<dyn Error>> {
+    let tmp = TempDirGuard::new(tag)?;
+    if subdirs.is_empty() {
+        copy_tree(ws_dir, tmp.path())?;
+    } else {
+        fs::copy(ws_dir.join("zed.manifest"), tmp.path().join("zed.manifest"))?;
+        for sub in subdirs {
+            copy_tree(&ws_dir.join(sub), &tmp.path().join(sub))?;
+        }
+    }
+    let entry = tmp.path().join("_entry.zed");
+    fs::write(&entry, entry_src)?;
+    run_jit_file(tag, &entry)
+}
+
+fn run_jit_file(tag: &str, entry: &Path) -> Result<i64, Box<dyn Error>> {
+    let cfg = PackageConfig {
+        syntax_mode: DotAssign,
+        ..PackageConfig::default()
+    };
+    let ws = load_workspace_from_file(entry, &cfg)?;
     assert!(
         !ws.has_errors(),
-        "{}",
+        "[{tag}] {}",
         render_diagnostics(ws.diagnostics.as_slice(), &ws.sources, DiagFormat::Plain)
     );
     let linked = link_workspace_to_source(&ws);
-    let unit =
-        compile_source_with_mode("abi_link_drv", &linked, CompileConfig::default(), DotAssign)?;
+    let unit = compile_source_with_mode(tag, &linked, CompileConfig::default(), DotAssign)?;
     assert!(
         !unit.has_errors(),
-        "{}",
+        "[{tag}] {}",
         unit.render_diagnostics(DiagFormat::Plain)
     );
     let res = unit.residual().ok_or("missing residual")?;
@@ -348,8 +424,76 @@ main() -> int {
     let main_sym = unit.interner.get("main").ok_or("missing main")?;
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
     let out = jit.call_by_name_owned(main_sym, &mut ctx, &[])?;
-    assert_eq!(out.as_int(), Some(1));
+    let val = out.as_int().ok_or("expected int")?;
     ctx.heap.release(out)?;
     assert_eq!(ctx.heap.live_objects(), 0);
+    Ok(val)
+}
+
+#[test]
+fn t06_arm64_dwarf_cfi_odd_gpr_alignment_and_selfhost_ffi_targets() -> TestRes {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cfi_src = r#"import seh_cfi.{DW_CFA_DEF_CFA, emit_dwarf_cfi_data};
+import spec.{TARGET_AARCH64_LINUX, TARGET_AARCH64_MACOS, abi_spec_for_target};
+import util.{gi};
+main() -> int {
+  ok_lin = match abi_spec_for_target(TARGET_AARCH64_LINUX) {
+    #invalidTarget -> false,
+    s -> {
+      cfi = emit_dwarf_cfi_data(s, [19, 20, 21], [8, 9], 160);
+      cfi.enabled && gi(cfi.saved_cfa_offs, 0, 0) == -160 && gi(cfi.saved_cfa_offs, 1, 0) == -152
+        && gi(cfi.saved_cfa_offs, 2, 0) == -144 && gi(cfi.saved_cfa_offs, 4, 0) == -128
+        && gi(cfi.saved_cfa_offs, 5, 0) == -112 && gi(cfi.saved_cfa_offs, 6, 0) == -104
+        && gi(cfi.cfa_bytes, 0, -1) == DW_CFA_DEF_CFA && gi(cfi.cfa_bytes, 6, -1) == 157
+        && gi(cfi.cfa_bytes, 7, -1) == 20 && gi(cfi.cfa_bytes, 8, -1) == 158
+        && gi(cfi.cfa_bytes, 9, -1) == 19 && gi(cfi.cfa_bytes, 16, -1) == 5
+        && gi(cfi.cfa_bytes, 17, -1) == 72 && gi(cfi.cfa_bytes, 18, -1) == 14
+        && gi(cfi.cfa_bytes, 21, -1) == 13
+    },
+  };
+  ok_mac = match abi_spec_for_target(TARGET_AARCH64_MACOS) {
+    #invalidTarget -> false,
+    s -> gi(emit_dwarf_cfi_data(s, [19], [8], 128).saved_cfa_offs, 3, 0) == -96,
+  };
+  if ok_lin && ok_mac then 1 else 0
+}"#;
+    assert_eq!(
+        run_jit_entry_in_dir("arm64_cfi_odd", &root.join("zed/backend/abi"), &[], cfi_src)?,
+        1
+    );
+
+    let ffi_src = r#"import codegen.ffi_call.lower_ssa.{c_abi_target_for_host, plan_foreign_import_for_target};
+import zir.ffi_meta.{ZirForeignImport};
+main() -> int {
+  imp = ZirForeignImport(
+    func: 0, library: "libm.so.6", symbol: "hypot8", isolated: false, commutes_all: true,
+    params: [#i64, #i64, #i64, #i64, #i64, #i64, #i64, #i64],
+    param_consumes: [false, false, false, false, false, false, false, false],
+    ret: #i64, ret_must_consume: false, release_symbol: #none,
+    lost_atom: 0, signal_atom: 1, exit_atom: 2, none_atom: 3,
+  );
+  t_win = c_abi_target_for_host("windows", "x86_64");
+  t_arm = c_abi_target_for_host("macos", "aarch64");
+  t_wasm = c_abi_target_for_host("wasi", "wasm32");
+  t_lin = c_abi_target_for_host("linux", "x86_64");
+  ok = t_win == #win64 && t_arm == #aarch64Aapcs64 && t_wasm == #wasm32 && t_lin == #sysVAmd64
+    && match plan_foreign_import_for_target(imp, t_win) { #ok(p) -> p.abi.target == #win64 && p.abi.shadow_space_bytes == 32, #err(_) -> false }
+    && match plan_foreign_import_for_target(imp, t_arm) { #ok(p) -> p.abi.target == #aarch64Aapcs64 && p.abi.stack_arg_bytes == 0, #err(_) -> false }
+    && match plan_foreign_import_for_target(imp, t_wasm) { #ok(p) -> p.abi.target == #wasm32, #err(_) -> false }
+    && match plan_foreign_import_for_target(imp, t_lin) { #ok(p) -> p.abi.target == #sysVAmd64 && p.abi.stack_arg_bytes == 16, #err(_) -> false };
+  if ok then 1 else 0
+}"#;
+    let subs = [
+        "ds", "hash", "intern", "num", "rt", "span", "zir", "codegen",
+    ];
+    assert_eq!(
+        run_jit_entry_in_dir(
+            "selfhost_ffi_tgts",
+            &root.join("zed/selfhost"),
+            &subs,
+            ffi_src
+        )?,
+        1
+    );
     Ok(())
 }

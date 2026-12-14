@@ -63,6 +63,9 @@ const EVALUATED_FIELDS: &[&str] = &[
 /// Sample integers for the `holds` soundness laws.
 const SAMPLES: RangeInclusive<i64> = -8..=8;
 
+/// Upper bound on user-declared facet lattice elements to prevent `O(n^2)` DoS (CHK-S-11).
+const MAX_USER_FACET_ELEMS: usize = 64;
+
 /// The parsed form of `name: Facet(E, V) = Facet(...)`.
 pub(super) struct DeclForm {
     pub(super) name: SymId,
@@ -145,6 +148,15 @@ pub(super) fn build_user_facet(
     form: &DeclForm,
 ) -> Result<UserFacet, Vec<DiagDoc>> {
     check_fields(form)?;
+    if form.atoms.len() > MAX_USER_FACET_ELEMS {
+        return Err(vec![*decl_err(
+            form.span,
+            format!(
+                "user facet lattice has {} elements, exceeding the limit of {MAX_USER_FACET_ELEMS}",
+                form.atoms.len()
+            ),
+        )]);
+    }
     let names: Vec<&str> = form
         .atoms
         .iter()

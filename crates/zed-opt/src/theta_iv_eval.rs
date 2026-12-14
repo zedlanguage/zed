@@ -8,7 +8,6 @@ use zed_zir::{NodeKind, PrimOp, ValueId, ValueOrigin, ZirModule};
 
 pub(crate) const I64_MIN_128: i128 = i64::MIN as i128;
 pub(crate) const I64_MAX_128: i128 = i64::MAX as i128;
-pub(crate) const U32_MAX_128: i128 = u32::MAX as i128;
 
 pub(crate) const fn fits_i64(lo: i128, hi: i128) -> bool {
     lo <= hi && lo >= I64_MIN_128 && hi <= I64_MAX_128
@@ -124,34 +123,48 @@ fn bound_from_lt(
     }
 }
 
-pub(crate) fn is_nonneg_shrinking(
+/// Whether a non-negative shrinking recurrence stays `>= 0` on loop exit too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NonNegShrinkKind {
+    /// `Shr` / `Div` on non-negative dividend: both body param and exit value stay `>= 0`.
+    AlwaysNonNeg,
+    /// `Sub` guarded by `next >= 0` continuation: body param stays `>= 0`, exit value may be `< 0`.
+    EntryOnly,
+}
+
+pub(crate) fn nonneg_shrink_kind(
     module: &ZirModule,
     pvid: ValueId,
     next_v: ValueId,
     cont_cond: Option<ValueId>,
     bounds: &[Option<(i128, i128)>],
-) -> bool {
-    let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(next_v).map(|d| d.origin)
-    else {
-        return false;
+) -> Option<NonNegShrinkKind> {
+    let ValueOrigin::NodeOutput { node, .. } = module.values.get(next_v)?.origin else {
+        return None;
     };
-    let Some(NodeKind::Prim(op)) = module.nodes.get(node).map(|n| n.kind) else {
-        return false;
+    let NodeKind::Prim(op) = module.nodes.get(node)?.kind else {
+        return None;
     };
     let [a, b] = module.node_inputs(node).unwrap_or(&[]) else {
-        return false;
+        return None;
     };
     if *a != pvid {
-        return false;
+        return None;
     }
     match op {
-        PrimOp::Shr => bounds[b.index()].is_some_and(|(lo, hi)| lo >= 0 && hi <= 62),
-        PrimOp::Div => bounds[b.index()].is_some_and(|(lo, _)| lo >= 1),
-        PrimOp::Sub => {
-            bounds[b.index()].is_some_and(|(lo, _)| lo >= 0)
-                && cont_cond.is_some_and(|c| cond_proves_nonneg(module, c, next_v, bounds))
+        PrimOp::Shr if bounds[b.index()].is_some_and(|(lo, hi)| lo >= 0 && hi <= 62) => {
+            Some(NonNegShrinkKind::AlwaysNonNeg)
         }
-        _ => false,
+        PrimOp::Div if bounds[b.index()].is_some_and(|(lo, _)| lo >= 1) => {
+            Some(NonNegShrinkKind::AlwaysNonNeg)
+        }
+        PrimOp::Sub
+            if bounds[b.index()].is_some_and(|(lo, _)| lo >= 0)
+                && cont_cond.is_some_and(|c| cond_proves_nonneg(module, c, next_v, bounds)) =>
+        {
+            Some(NonNegShrinkKind::EntryOnly)
+        }
+        _ => None,
     }
 }
 
@@ -191,7 +204,7 @@ pub(crate) fn eval_prim_interval(
         | P::StrByteLen
         | P::MapLen
         | P::SetLen
-        | P::RangeLen => Some((0, U32_MAX_128)),
+        | P::RangeLen => Some((0, I64_MAX_128)),
         P::BitAnd => {
             let [a, b] = inputs else { return None };
             let fb = bounds[b.index()]
@@ -258,7 +271,10 @@ fn eval_binary_interval(
             let (s0, s1) = (blo as u32, bhi as u32);
             ((alo >> s0).min(alo >> s1), (ahi >> s0).max(ahi >> s1))
         }
-        P::Shl if alo >= 0 && blo >= 0 && bhi <= 31 => (alo << (blo as u32), ahi << (bhi as u32)),
+        P::Shl if alo >= 0 && blo >= 0 && bhi <= 31 => (
+            alo.checked_mul(1i128 << (blo as u32))?,
+            ahi.checked_mul(1i128 << (bhi as u32))?,
+        ),
         P::BitOr | P::BitXor if alo >= 0 && blo >= 0 => {
             let bits = 128 - (ahi | bhi).leading_zeros();
             if bits > 62 {
@@ -269,4 +285,35 @@ fn eval_binary_interval(
         _ => return None,
     };
     fits_i64(lo, hi).then_some((lo, hi))
+}
+
+#[cfg(test)]
+pub(crate) fn is_nonneg_shrinking(
+    module: &ZirModule,
+    pvid: ValueId,
+    next_v: ValueId,
+    cont_cond: Option<ValueId>,
+    bounds: &[Option<(i128, i128)>],
+) -> bool {
+    nonneg_shrink_kind(module, pvid, next_v, cont_cond, bounds).is_some()
+}
+
+#[cfg(test)]
+mod theta_iv_eval_unit_tests {
+    use super::*;
+
+    #[test]
+    fn shl_large_i128_overflow_returns_none_instead_of_wrapping() {
+        let bounds = vec![Some((0_i128, 1_i128 << 97)), Some((31_i128, 31_i128))];
+        assert_eq!(
+            eval_prim_interval(PrimOp::Shl, &[ValueId(0), ValueId(1)], &bounds),
+            None
+        );
+
+        let valid = vec![Some((1_i128, 7_i128)), Some((2_i128, 3_i128))];
+        assert_eq!(
+            eval_prim_interval(PrimOp::Shl, &[ValueId(0), ValueId(1)], &valid),
+            Some((4_i128, 56_i128))
+        );
+    }
 }

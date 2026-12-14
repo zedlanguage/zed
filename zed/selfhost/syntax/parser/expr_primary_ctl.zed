@@ -127,9 +127,10 @@ parse_match_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
         ctl_alloc_expr(p5, #match(ExprMatch(scrutinee:, arms: [])), start.merge(prev_span(p5)))
       },
       open_tok -> {
+        prev_match = p4.in_match_arm;
         // Read arms until `}`, end of input, or a separator failure.
         r = loop {
-          initial .q: Parser = p4;
+          initial .q: Parser = p4 with { in_match_arm = false };
           initial .arms: [MatchArm] = [];
           initial .go: bool = true;
           while go && !at(q, #rBrace) && !at_eof(q);
@@ -140,7 +141,7 @@ parse_match_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
           arms' = arms2;
           go' = cont;
         };
-        (p5, _close) = expect_close(r.q, "{", open_tok.span, #rBrace);
+        (p5, _close) = expect_close(r.q with { in_match_arm = prev_match }, "{", open_tok.span, #rBrace);
         p6 = leave_depth(p5);
         ctl_alloc_expr(p6, #match(ExprMatch(scrutinee:, arms: r.arms)), start.merge(prev_span(p6)))
       },
@@ -174,9 +175,10 @@ parse_match_arm(p: Parser, h: ParseHooks, arms: [MatchArm]) -> (Parser, [MatchAr
     (p6, arms, cont)
   } else {
     f_body = h.expr.parse_lambda_body;
-    (p5, body) = f_body(p4, h);
-    span = arm_start.merge(prev_span(p5));
-    (p6, cont) = finish_delim_item(p5, #rBrace, err_before, "`,` or `}`");
+    (p5, body) = f_body(p4 with { in_match_arm = true }, h);
+    p5a = p5 with { in_match_arm = false };
+    span = arm_start.merge(prev_span(p5a));
+    (p6, cont) = finish_delim_item(p5a, #rBrace, err_before, "`,` or `}`");
     (p6, arms.push(MatchArm(pat:, guard:, body:, span:)), cont)
   }
 }

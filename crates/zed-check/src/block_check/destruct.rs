@@ -72,6 +72,14 @@ pub(crate) fn finish_bind_stmt(
     let bind_ex = env.bind_refined.remove(&stmt_span);
     let ann_shape = env.arrow_shapes.bind_shapes.remove(&stmt_span);
     crate::typed_holes::finish_bind_hole_if_any(env, inputs, stmt_span, val_ty);
+    let vspan_esc = inputs.ast.expr_span(val_expr).unwrap_or(stmt_span);
+    crate::where_refine::check_refined_fn_value_escape(
+        env,
+        inputs,
+        val_expr,
+        vspan_esc,
+        ann_ty.map(|(_, s)| s),
+    );
     if let Some((exp, ann_span)) = ann_ty {
         let vspan = inputs.ast.expr_span(val_expr).unwrap_or(stmt_span);
         let ctx = CheckExpectation {

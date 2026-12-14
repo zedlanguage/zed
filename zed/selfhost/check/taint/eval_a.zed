@@ -43,6 +43,8 @@ import syntax.ast.{arena_decl, arena_expr, arena_stmt};
 
 import syntax.ast.decl_annot.{BindTarget};
 
+import syntax.ast.remap.{remap_child_exprs};
+
 import syntax.ast.expr.{Expr, ForGen};
 
 import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm};
@@ -294,6 +296,7 @@ local eval_container_taint(
     u = w.updates[i] else #outOfBounds -> FieldUpdate(path: [], value: 0, span: span_synthetic());
     acc' = taint_val_join(acc, live_expr_val(b, u.value, expr_vals));
   }.acc,
+  #remap(r) -> join_expr_list_taint(b, remap_child_exprs(r), expr_vals),
   _ -> taint_val_clean(),
 };
 
@@ -346,6 +349,7 @@ eval_non_call_expr(
   #display(_) -> (b, eval_container_taint(b, expr, expr_vals)),
   #stringInterp(_) -> (b, eval_container_taint(b, expr, expr_vals)),
   #with(_) -> (b, eval_container_taint(b, expr, expr_vals)),
+  #remap(_) -> (b, eval_container_taint(b, expr, expr_vals)),
   #if(_) -> (b, eval_control_taint(b, expr, expr_vals)),
   #match(_) -> (b, eval_control_taint(b, expr, expr_vals)),
   #else(_) -> (b, eval_control_taint(b, expr, expr_vals)),

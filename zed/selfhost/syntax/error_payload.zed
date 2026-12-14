@@ -376,6 +376,15 @@ struct SyntaxErrorBareElse { else_span: Span, insert_pat_at: Span, span: Span }
 /// - [span]: Span covering the parenthesized arrow parameter list.
 struct SyntaxErrorHalfNamedArrow { span: Span }
 
+/// Extra `else` failure clause chained onto an expression that already has an `else` clause.
+///
+/// Payload of `SyntaxError::ChainedElse`.
+///
+/// ## Fields
+/// - [else_span]: Span of the offending extra `else` keyword token.
+/// - [span]: Primary error span covering the chained `else` clause.
+struct SyntaxErrorChainedElse { else_span: Span, span: Span }
+
 /// Wrap a bare expression `else` arm in `{ ... }` to match braced block form.
 ///
 /// Payload of `MixedIfRepair::WrapExprInBraces`.

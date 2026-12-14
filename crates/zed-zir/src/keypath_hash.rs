@@ -8,7 +8,7 @@ use zed_intern::Interner;
 
 use crate::error::ZirError;
 use crate::hash_facts::hash_const;
-use crate::ir::{ConstVal, ValueId, ValueOrigin, ZirModule};
+use crate::ir::{ConstVal, ValueId, ZirModule};
 use crate::keypath::{KeyStep, LineageTransform, ValueKeyPath};
 
 const TAG_VALUE_KEYPATH: u8 = 0x60;
@@ -146,7 +146,6 @@ pub(crate) fn hash_key_step<E>(
 /// Excludes `kp.origin` (`label` and `span`) so diagnostic metadata never perturbs hashes.
 pub(crate) fn hash_value_keypath(
     h: &mut Hasher,
-    module: &ZirModule,
     kp: &ValueKeyPath,
     value_digests: &DenseMap<ValueId, Digest>,
     interner: &Interner,
@@ -156,7 +155,7 @@ pub(crate) fn hash_value_keypath(
     match kp.source {
         None => h.write_tag(0),
         Some(src) => {
-            let src_digest = lookup_dep_digest(module, value_digests, kp.value, src)?;
+            let src_digest = value_digests.get(src).copied().unwrap_or(Digest::ZERO);
             h.write_variant(1, |h| h.write_digest(src_digest));
         }
     }
@@ -164,7 +163,7 @@ pub(crate) fn hash_value_keypath(
     h.write_u64(steps.len() as u64);
     for step in steps {
         hash_key_step(h, step, interner, |h, vid| {
-            let dep_digest = lookup_dep_digest(module, value_digests, kp.value, vid)?;
+            let dep_digest = value_digests.get(vid).copied().unwrap_or(Digest::ZERO);
             h.write_variant(1, |h| h.write_digest(dep_digest));
             Ok(())
         })?;
@@ -185,35 +184,6 @@ pub(crate) fn hash_transform(h: &mut Hasher, transform: &LineageTransform) {
         }
         LineageTransform::GenStep => h.write_tag(5),
     }
-}
-
-fn lookup_dep_digest(
-    module: &ZirModule,
-    value_digests: &DenseMap<ValueId, Digest>,
-    owner: ValueId,
-    dep: ValueId,
-) -> Result<Digest, ZirError> {
-    if let Some(&d) = value_digests.get(dep) {
-        return Ok(d);
-    }
-    let owner_def = module.values.get(owner).ok_or(ZirError::ValueOutOfBounds {
-        value: owner,
-        count: module.values.len(),
-    })?;
-    let dep_def = module.values.get(dep).ok_or(ZirError::ValueOutOfBounds {
-        value: dep,
-        count: module.values.len(),
-    })?;
-    let use_node = match owner_def.origin {
-        ValueOrigin::NodeOutput { node, .. } => Some(node),
-        ValueOrigin::RegionParam { .. } => None,
-    };
-    Err(ZirError::ScopeViolation {
-        value: dep,
-        def_region: dep_def.region,
-        use_region: owner_def.region,
-        use_node,
-    })
 }
 
 /// Formats a [`ConstVal`] for human-readable keypath diagnostic display.

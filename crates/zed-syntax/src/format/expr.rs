@@ -3,18 +3,25 @@
 #![forbid(unsafe_code)]
 
 use crate::ast::{
-    BinOp, BindTarget, DisplayExpr, ElseArm, Expr, ExprId, FieldUpdate, ForGen, MatchArm, Param,
+    BinOp, BindTarget, DisplayExpr, Expr, ExprId, FieldUpdate, ForGen, MatchArm, Param,
     RecordField, StmtId, StringPart, UnaryOp,
 };
 
-use super::prec::{bin_prec_bounds, infix_operand_needs_parens};
+use super::prec::{bin_prec_bounds, comma_item_min_prec_of, infix_operand_needs_parens};
 use super::{
     Fmt, PREC_ELSE, PREC_INFIX, PREC_LAMBDA, PREC_OR, PREC_POSTFIX, PREC_PREFIX, PREC_RANGE,
     PREC_REDUCE, PREC_REL, TPREC_UNION,
 };
 
 impl Fmt<'_> {
-    pub(super) fn expand_expr(&mut self, id: ExprId, min_prec: u8, ind: usize, in_head: bool) {
+    pub(super) fn expand_expr(
+        &mut self,
+        id: ExprId,
+        min_prec: u8,
+        ind: usize,
+        in_head: bool,
+        in_match_arm: bool,
+    ) {
         let Some(expr) = self.arena.expr(id) else {
             return;
         };
@@ -22,9 +29,17 @@ impl Fmt<'_> {
         // Once `head_unsafe(id)` is checked here, no descendant can be head-unsafe
         // when `needs_parens` is false, so children always receive `in_head = false`.
         let needs_parens = prec < min_prec || (in_head && self.head_unsafe(id));
+        let inner_match_arm = in_match_arm && !needs_parens;
         if needs_parens {
             self.push_char('(');
         }
+        self.expand_expr_body(id, expr, ind, inner_match_arm);
+        if needs_parens {
+            self.push_char(')');
+        }
+    }
+
+    fn expand_expr_body(&mut self, id: ExprId, expr: &Expr, ind: usize, inner_match_arm: bool) {
         match expr {
             Expr::Int(s) | Expr::Rat(s) | Expr::Float(s) | Expr::String(s) | Expr::Name(s) => {
                 self.push_sym(*s);
@@ -59,13 +74,17 @@ impl Fmt<'_> {
             Expr::Record(fields) => self.expand_record(fields, ind),
             Expr::Display(display) => self.expand_display(display, ind),
             Expr::Block { stmts, tail } => self.expand_block(stmts, *tail, ind),
-            Expr::Lambda { params, body } => self.expand_lambda(id, params, *body, ind),
+            Expr::Lambda { params, body } => {
+                self.expand_lambda(id, params, *body, ind, inner_match_arm);
+            }
             Expr::If {
                 cond,
                 then_branch,
                 else_branch,
             } => self.expand_if_with_style(id, *cond, *then_branch, *else_branch, ind),
-            Expr::Else { expr: base, arms } => self.expand_else(*base, arms, ind),
+            Expr::Else { expr: base, arms } => {
+                self.expand_else(*base, arms, ind, inner_match_arm);
+            }
             Expr::Match { scrutinee, arms } => self.expand_match(*scrutinee, arms, ind),
             Expr::With { base, updates } => self.expand_with(*base, updates, ind),
             Expr::WithFacet { base, facet, args } => {
@@ -86,9 +105,6 @@ impl Fmt<'_> {
             }
             Expr::Hole => self.push_char('?'),
             Expr::Error => self.push_str("/* error */"),
-        }
-        if needs_parens {
-            self.push_char(')');
         }
     }
 
@@ -141,18 +157,14 @@ impl Fmt<'_> {
         }
     }
 
-    fn needs_brace_body_parens(&self, body: ExprId) -> bool {
-        !matches!(self.arena.expr(body), Some(Expr::Block { .. })) && self.starts_with_block(body)
-    }
-
-    fn push_arrow_body(&mut self, body: ExprId, min_prec: u8, ind: usize) {
+    fn push_arrow_body(&mut self, body: ExprId, min_prec: u8, ind: usize, in_match_arm: bool) {
         let wrap = self.expr_prec(body) >= min_prec && self.needs_brace_body_parens(body);
         if wrap {
             self.push_char('(');
             self.push_expr(body, PREC_LAMBDA, ind, false);
             self.push_char(')');
         } else {
-            self.push_expr(body, min_prec, ind, false);
+            self.push_expr_ctx(body, min_prec, ind, false, in_match_arm);
         }
     }
 
@@ -231,7 +243,8 @@ impl Fmt<'_> {
             if i > 0 {
                 self.push_str(", ");
             }
-            self.push_expr(item, PREC_LAMBDA, ind, false);
+            let mp = comma_item_min_prec_of(self.arena, item, items.get(i + 1).copied());
+            self.push_expr(item, mp, ind, false);
         }
         if items.len() == 1 {
             self.push_char(',');
@@ -287,7 +300,12 @@ impl Fmt<'_> {
                     }
                     self.push_expr(k, PREC_ELSE, ind, false);
                     self.push_str(" -> ");
-                    self.push_expr(v, PREC_ELSE, ind, false);
+                    let vp = if i + 1 < entries.len() {
+                        PREC_OR
+                    } else {
+                        PREC_ELSE
+                    };
+                    self.push_expr(v, vp, ind, false);
                 }
                 self.push_str(" }");
             }
@@ -322,7 +340,14 @@ impl Fmt<'_> {
         self.push_char('}');
     }
 
-    fn expand_lambda(&mut self, id: ExprId, params: &[Param], body: ExprId, ind: usize) {
+    fn expand_lambda(
+        &mut self,
+        id: ExprId,
+        params: &[Param],
+        body: ExprId,
+        ind: usize,
+        in_match_arm: bool,
+    ) {
         if let [p] = params
             && p.ty.is_none()
             && p.default.is_none()
@@ -334,36 +359,7 @@ impl Fmt<'_> {
             self.push_expr_params(id, params, ind);
         }
         self.push_str(" -> ");
-        self.push_arrow_body(body, PREC_LAMBDA, ind);
-    }
-
-    fn expand_else(&mut self, base: ExprId, arms: &[ElseArm], ind: usize) {
-        let wrap_base = self.expr_prec(base) >= PREC_OR && self.ends_with_open_if(base);
-        if wrap_base {
-            self.push_char('(');
-        }
-        self.push_expr(base, PREC_OR, ind, false);
-        if wrap_base {
-            self.push_char(')');
-        }
-        for (i, arm) in arms.iter().enumerate() {
-            self.push_str(" else ");
-            if let Some(pat) = arm.pat {
-                self.push_pat(pat);
-                self.push_str(" -> ");
-            }
-            let prec_ok = self.expr_prec(arm.body) >= PREC_OR;
-            let wrap_arm = prec_ok
-                && ((i + 1 < arms.len() && self.ends_with_open_if(arm.body))
-                    || self.needs_brace_body_parens(arm.body));
-            if wrap_arm {
-                self.push_char('(');
-                self.push_expr(arm.body, PREC_LAMBDA, ind, false);
-                self.push_char(')');
-            } else {
-                self.push_expr(arm.body, PREC_OR, ind, false);
-            }
-        }
+        self.push_arrow_body(body, PREC_LAMBDA, ind, in_match_arm);
     }
 
     fn expand_match(&mut self, scrutinee: ExprId, arms: &[MatchArm], ind: usize) {
@@ -381,7 +377,7 @@ impl Fmt<'_> {
                 self.push_expr(g, PREC_OR, ind, false);
             }
             self.push_str(" -> ");
-            self.push_arrow_body(arm.body, PREC_LAMBDA, ind);
+            self.push_arrow_body(arm.body, PREC_LAMBDA, ind, true);
         }
         self.push_str(" }");
     }

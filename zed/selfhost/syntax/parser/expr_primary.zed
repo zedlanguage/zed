@@ -200,7 +200,8 @@ parse_paren_or_tuple_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
 parse_paren_items(p: Parser, h: ParseHooks, start: Span) -> (Parser, ExprId) {
   f_expr = h.expr.parse_expr;
   err_before = p.errors.len;
-  (p1, first) = f_expr(p, h);
+  prev_match = p.in_match_arm;
+  (p1, first) = f_expr(p with { in_match_arm = false }, h);
   (p2, is_tuple) = finish_delim_item(p1, #rParen, err_before, "`,` or `)`");
   if is_tuple {
     // Read further items until `)`, end of input, or a separator failure.
@@ -219,10 +220,10 @@ parse_paren_items(p: Parser, h: ParseHooks, start: Span) -> (Parser, ExprId) {
       items' = items.push(item);
       go' = cont;
     };
-    (p3, _close) = expect_close(r.q, "(", start, #rParen);
+    (p3, _close) = expect_close(r.q with { in_match_arm = prev_match }, "(", start, #rParen);
     primary_alloc_expr(p3, #tuple(r.items), start.merge(prev_span(p3)))
   } else {
-    (p3, _close) = expect_close(p2, "(", start, #rParen);
+    (p3, _close) = expect_close(p2 with { in_match_arm = prev_match }, "(", start, #rParen);
     (p3, first)
   }
 }
@@ -243,10 +244,11 @@ parse_array_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
   (p1, entered) = enter_depth(p);
   if !entered { primary_alloc_expr(p1, #error, start) } else {
     (p2, _open) = bump(p1);
+    prev_match = p2.in_match_arm;
     f_e12 = h.expr.parse_expr12;
     // Read items until `]`, end of input, or a separator failure.
     r = loop {
-      initial .q: Parser = p2;
+      initial .q: Parser = p2 with { in_match_arm = false };
       initial .items: [ExprId] = [];
       initial .go: bool = true;
       while go && !at(q, #rBracket) && !at_eof(q);
@@ -260,7 +262,7 @@ parse_array_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
       items' = items.push(item);
       go' = cont;
     };
-    (p3, _close) = expect_close(r.q, "[", start, #rBracket);
+    (p3, _close) = expect_close(r.q with { in_match_arm = prev_match }, "[", start, #rBracket);
     p4 = leave_depth(p3);
     primary_alloc_expr(p4, #array(r.items), start.merge(prev_span(p4)))
   }

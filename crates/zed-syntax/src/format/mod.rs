@@ -9,6 +9,7 @@
 mod canon;
 mod canon_decl;
 mod canon_dot_assign;
+mod canon_else;
 mod canon_error;
 mod canon_expr;
 mod canon_expr_ext;
@@ -23,6 +24,7 @@ mod decl;
 mod decl_spec;
 pub mod doc;
 mod dot_assign;
+mod else_fmt;
 mod expr;
 #[path = "gen.rs"]
 mod gen_fmt;
@@ -141,6 +143,7 @@ pub(super) enum FmtTask {
         min_prec: u8,
         ind: usize,
         in_head: bool,
+        in_match_arm: bool,
     },
     Type {
         id: TypeId,
@@ -203,7 +206,8 @@ impl<'a> Fmt<'a> {
                     min_prec,
                     ind,
                     in_head,
-                } => self.expand_expr(id, min_prec, ind, in_head),
+                    in_match_arm,
+                } => self.expand_expr(id, min_prec, ind, in_head, in_match_arm),
                 FmtTask::Type { id, min_prec } => self.expand_ty(id, min_prec),
                 FmtTask::Pat(id) => self.expand_pat(id),
                 FmtTask::Stmt { id, ind } => self.expand_stmt(id, ind),
@@ -234,11 +238,23 @@ impl<'a> Fmt<'a> {
     }
 
     pub(super) fn push_expr(&mut self, id: ExprId, min_prec: u8, ind: usize, in_head: bool) {
+        self.push_expr_ctx(id, min_prec, ind, in_head, false);
+    }
+
+    pub(super) fn push_expr_ctx(
+        &mut self,
+        id: ExprId,
+        min_prec: u8,
+        ind: usize,
+        in_head: bool,
+        in_match_arm: bool,
+    ) {
         self.work.push(FmtTask::Expr {
             id,
             min_prec,
             ind,
             in_head,
+            in_match_arm,
         });
     }
 
@@ -350,11 +366,18 @@ impl<'a> Fmt<'a> {
                 self.push_str(", ");
             }
             let idx = u32::try_from(i).unwrap_or(u32::MAX);
+            let next_plain = args
+                .get(i + 1)
+                .filter(|na| {
+                    na.label.is_none() && dir_at(self.arena, idx.saturating_add(1)).is_none()
+                })
+                .and_then(|na| na.value);
             if let Some(dir) = dir_at(self.arena, idx) {
                 self.push_str(dir.as_str());
                 if let Some(val) = arg.value {
+                    let vp = prec::comma_item_min_prec_of(self.arena, val, next_plain);
                     self.push_char(' ');
-                    self.push_expr(val, PREC_LAMBDA, ind, false);
+                    self.push_expr(val, vp, ind, false);
                 }
             } else if let Some(label) = arg.label {
                 self.push_sym(label);
@@ -363,11 +386,13 @@ impl<'a> Fmt<'a> {
                     && !(self.mode == SyntaxMode::DotAssign
                         && dot_assign::can_pun_call_arg(self.arena, self.interner, label, val))
                 {
+                    let vp = prec::comma_item_min_prec_of(self.arena, val, next_plain);
                     self.push_char(' ');
-                    self.push_expr(val, PREC_LAMBDA, ind, false);
+                    self.push_expr(val, vp, ind, false);
                 }
             } else if let Some(val) = arg.value {
-                self.push_expr(val, PREC_LAMBDA, ind, false);
+                let vp = prec::comma_item_min_prec_of(self.arena, val, next_plain);
+                self.push_expr(val, vp, ind, false);
             } else if arg.is_rest() {
                 self.push_str("...");
             }

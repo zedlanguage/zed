@@ -34,6 +34,72 @@ import syntax.ast.expr_ops.{CallArg};
 
 import syntax.ast.ids.{ExprId};
 
+/// Pushes all argument value expressions in [args] onto [stk] with loop flag [in_loop].
+local push_call_args_loop(stk: [(ExprId, bool)], args: [CallArg], in_loop: bool) -> [(
+  ExprId,
+  bool,
+)] = loop i {
+  initial .s = stk;
+  while i < args.len;
+  s' = match args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, v -> s.push((v, in_loop)) } };
+}.s;
+
+/// Pushes direct children of [eid] onto [stk] with loop flag [in_loop].
+local push_children_loop(ast: AstArena, stk: [(ExprId, bool)], eid: ExprId, in_loop: bool) -> [(
+  ExprId,
+  bool,
+)] {
+  kids = push_expr_children(ast, eid, []);
+  loop i {
+    initial .s = stk;
+    while i < kids.len;
+    s' = s.push((kids[i] else #outOfBounds -> -1, in_loop));
+  }.s
+}
+
+/// Steps one expression [eid] for [collect_self_calls], returning `(ok, next_stk, next_calls)`.
+local step_self_call_expr(
+  ast: AstArena,
+  self_name: SymId,
+  rest: [(ExprId, bool)],
+  calls: [[CallArg]],
+  eid: ExprId,
+  in_loop: bool,
+) -> (bool, [(ExprId, bool)], [[CallArg]]) = match arena_expr(ast, eid) {
+  #call(c) -> {
+    is_self = match arena_expr(ast, c.callee) { #name(s) -> s.raw == self_name.raw, _ -> false };
+    if is_self {
+      if in_loop { (false, rest, calls) } else {
+        (true, push_call_args_loop(rest, c.args, in_loop), calls.push(c.args))
+      }
+    } else { (true, push_children_loop(ast, rest, eid, in_loop), calls) }
+  },
+  #for(fe) -> {
+    s1 = rest.push((fe.body, true));
+    s2 = loop i {
+      initial .s = s1;
+      while i < fe.gens.len;
+      s' = match fe.gens[i] { #outOfBounds -> s, g -> s.push((g.iter, in_loop)) };
+    }.s;
+    (true, s2, calls)
+  },
+  #loop(lp) -> (true, rest.push((lp.body, true)), calls),
+  #lambda(lm) -> (true, rest.push((lm.body, true)), calls),
+  #methodCall(mc) -> if mc.method.raw == self_name.raw { (false, rest, calls) } else {
+    (true, push_call_args_loop(rest.push((mc.receiver, in_loop)), mc.args, true), calls)
+  },
+  #mutMethodCall(mc) -> if mc.method.raw == self_name.raw { (false, rest, calls) } else {
+    (true, push_call_args_loop(rest.push((mc.receiver, in_loop)), mc.args, true), calls)
+  },
+  #field(f) -> if f.field.raw == self_name.raw { (false, rest, calls) } else {
+    (true, rest.push((f.receiver, in_loop)), calls)
+  },
+  #safeField(f) -> if f.field.raw == self_name.raw { (false, rest, calls) } else {
+    (true, rest.push((f.receiver, in_loop)), calls)
+  },
+  _ -> (true, push_children_loop(ast, rest, eid, in_loop), calls),
+};
+
 /// Collects direct self-calls to [self_name] in [body], returning `(ok, call_arg_lists)`.
 local collect_self_calls(ast: AstArena, body: ExprId, self_name: SymId) -> (bool, [[CallArg]]) {
   res = loop {
@@ -46,54 +112,10 @@ local collect_self_calls(ast: AstArena, body: ExprId, self_name: SymId) -> (bool
         break;
       },
       (rest, item) -> {
-        eid = item[0];
-        in_loop = item[1];
-        match arena_expr(ast, eid) {
-          #call(c) -> {
-            is_self = match arena_expr(ast, c.callee) { #name(s) -> s.raw == self_name.raw, _ -> false };
-            if is_self {
-              if in_loop {
-                ok' = false;
-              } else {
-                calls' = calls.push(c.args);
-                stk' = loop i {
-                  initial .s = rest;
-                  while i < c.args.len;
-                  s' = match c.args[i] {
-                    #outOfBounds -> s,
-                    a -> match a.value { #none -> s, v -> s.push((v, in_loop)) },
-                  };
-                }.s;
-              };
-            } else {
-              kids = push_expr_children(ast, eid, []);
-              stk' = loop i {
-                initial .s = rest;
-                while i < kids.len;
-                s' = s.push((kids[i] else #outOfBounds -> -1, in_loop));
-              }.s;
-            };
-          },
-          #for(fe) -> {
-            s1 = rest.push((fe.body, true));
-            stk' = loop i {
-              initial .s = s1;
-              while i < fe.gens.len;
-              s' = match fe.gens[i] { #outOfBounds -> s, g -> s.push((g.iter, in_loop)) };
-            }.s;
-          },
-          #loop(lp) -> {
-            stk' = rest.push((lp.body, true));
-          },
-          _ -> {
-            kids = push_expr_children(ast, eid, []);
-            stk' = loop i {
-              initial .s = rest;
-              while i < kids.len;
-              s' = s.push((kids[i] else #outOfBounds -> -1, in_loop));
-            }.s;
-          },
-        };
+        (ok1, s1, c1) = step_self_call_expr(ast, self_name, rest, calls, item[0], item[1]);
+        ok' = ok1;
+        stk' = s1;
+        calls' = c1;
       },
     };
   };

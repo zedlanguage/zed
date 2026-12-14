@@ -180,10 +180,27 @@ fn run_interleaved_dag(
     let metrics = scheduler.run(&built.dag, &mut exec);
     check_stage_limit_errors(
         &built.dag,
-        exec.limit_error,
-        exec.deferred_limit_errors,
+        exec.limit_error.take(),
+        std::mem::take(&mut exec.deferred_limit_errors),
         &exec.errored_nodes,
     )?;
+    let out = finalize_interleaved_post_checks(&mut exec, parsed, fuel_exhaust_sym, metrics);
+    zed_check::codec::check_staged_port_views(
+        &mut env,
+        &parsed.arena,
+        &parsed.top_decls,
+        resolved,
+        interner,
+    );
+    Ok((env.into_typed_unit(), out))
+}
+
+fn finalize_interleaved_post_checks(
+    exec: &mut InterleavedExecutor<'_>,
+    parsed: &ParseOutput,
+    fuel_exhaust_sym: zed_intern::SymId,
+    metrics: crate::pe_barrier::ScheduleMetrics,
+) -> InterleavedDagOut {
     zed_check::typed_holes::finalize_unrecorded_type_holes(
         exec.env,
         &exec.inputs,
@@ -195,22 +212,14 @@ fn run_interleaved_dag(
         &exec.inputs,
         &parsed.top_decls,
     );
-    let out = InterleavedDagOut {
+    InterleavedDagOut {
         metrics,
-        known: exec.known,
-        pruned_if_arms: exec.pruned_if_arms,
-        pruned_dead_exprs: exec.pruned_dead_exprs,
+        known: std::mem::take(&mut exec.known),
+        pruned_if_arms: std::mem::take(&mut exec.pruned_if_arms),
+        pruned_dead_exprs: std::mem::take(&mut exec.pruned_dead_exprs),
         pe_cache_hits: exec.pe_cache.hits,
         pe_cache_misses: exec.pe_cache.misses,
-    };
-    zed_check::codec::check_staged_port_views(
-        &mut env,
-        &parsed.arena,
-        &parsed.top_decls,
-        resolved,
-        interner,
-    );
-    Ok((env.into_typed_unit(), out))
+    }
 }
 
 pub(crate) struct InterleavedExecutor<'a> {

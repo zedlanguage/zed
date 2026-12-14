@@ -8,8 +8,9 @@ use std::path::PathBuf;
 
 use zed_codegen::strategy::TargetSpec;
 use zed_codegen::{
-    AotObject, AotOutputMode, DwarfSummary, LinkConfig, LinkedBinary, LinkerKind, OptLevel,
-    OptStats, RuntimeArchiveConfig, link_executable,
+    AotObject, AotOutputMode, COMPILER_SYMBOL_DENYLIST, DwarfSummary, LinkConfig, LinkedBinary,
+    LinkerKind, OptLevel, OptStats, RuntimeArchiveConfig, StaticElfArch, check_standalone_elf,
+    detect_minimal_static_plan, emit_minimal_static_elf, link_executable,
 };
 use zed_rt::{DEFAULT_STACK_LIMIT, ExitReclaimPolicy, MainLimits, PortCaps};
 
@@ -129,7 +130,61 @@ pub fn link_aot_object(obj: &AotObject, config: &BuildConfig) -> Result<BuildOut
     })
 }
 
+fn try_build_minimal_static_elf(
+    unit: &CompiledUnit,
+    config: &BuildConfig,
+) -> Result<Option<BuildOutput>, DriverError> {
+    if !config.strip {
+        return Ok(None);
+    }
+    let Some(arch) = StaticElfArch::host_linux() else {
+        return Ok(None);
+    };
+    let (module, _) = unit.select_zir(true)?;
+    let Some(plan) = detect_minimal_static_plan(
+        module,
+        &unit.atoms,
+        &config.port_caps,
+        &config.main_limits,
+        config.output_mode,
+    ) else {
+        return Ok(None);
+    };
+    let bytes = emit_minimal_static_elf(&plan, arch);
+    let max_bytes = crate::oracle::MAX_STANDALONE_AOT_BYTES.saturating_sub(1);
+    check_standalone_elf(&bytes, COMPILER_SYMBOL_DENYLIST, Some(max_bytes))?;
+    if let Some(parent) = config
+        .output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(crate::io_err)?;
+    }
+    fs::write(&config.output_path, &bytes).map_err(crate::io_err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(&config.output_path, perms).map_err(crate::io_err)?;
+    }
+    Ok(Some(BuildOutput {
+        binary: LinkedBinary {
+            path: config.output_path.clone(),
+            size_bytes: bytes.len() as u64,
+            linker_used: config.linker,
+            stripped: true,
+            archive_cache_hit: true,
+        },
+        object_bytes: bytes.len(),
+        opt_stats: OptStats::default(),
+        debug_summary: DwarfSummary::default(),
+    }))
+}
+
 /// Emits a DWARF5 ELF object for `unit` and links a standalone executable (`< 1 MB`).
 pub fn build_aot(unit: &CompiledUnit, config: &BuildConfig) -> Result<BuildOutput, DriverError> {
+    if let Some(output) = try_build_minimal_static_elf(unit, config)? {
+        return Ok(output);
+    }
     link_aot_object(&emit_aot_object(unit, config)?, config)
 }

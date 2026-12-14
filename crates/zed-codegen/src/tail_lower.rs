@@ -422,22 +422,12 @@ pub(crate) fn define_top_function<M: Module>(
     meta: FuncMeta,
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<(), CodegenError> {
-    if crate::intrinsics_emit::try_define_tier_dispatcher(mctx, meta, fb_ctx)?
-        || crate::ffi_call::lower_ssa::try_define_foreign_stub(mctx, meta, fb_ctx)?
-        || crate::linalg::lower_bridge::try_define_linalg_func(mctx, meta, fb_ctx)?
-    {
+    if crate::ssa_restitute_fwd::try_define_special_top_func(mctx, meta, fb_ctx)? {
         return Ok(());
     }
-    let param_vids: Vec<ValueId> = mctx
-        .zir
-        .regions
-        .get(meta.body)
-        .map_or(&[][..], |r| &r.params)
-        .to_vec();
-    let result_reprs: Vec<ValRepr> = mctx
-        .zir
-        .regions
-        .get(meta.body)
+    let reg = mctx.zir.regions.get(meta.body);
+    let param_vids: Vec<ValueId> = reg.map_or(&[][..], |r| &r.params).to_vec();
+    let result_reprs: Vec<ValRepr> = reg
         .map_or(&[][..], |r| &r.results)
         .iter()
         .map(|&r| mctx.opt.repr(r))
@@ -454,6 +444,16 @@ pub(crate) fn define_top_function<M: Module>(
     let tail_count = tail_plan.tail_call_count();
     mctx.tail_calls_lowered += tail_count;
     let (sig, fuel_worker) = top_func_signature(mctx, meta);
+    if crate::ssa_restitute_fwd::try_define_rest_forwarder(
+        mctx,
+        meta,
+        &sig,
+        fuel_worker,
+        tail_count,
+        fb_ctx,
+    )? {
+        return Ok(());
+    }
     let needs_stack_guard = region_has_non_tail_calls_with_leaves(
         mctx.zir,
         (
@@ -495,3 +495,6 @@ pub(crate) fn define_top_function<M: Module>(
     finish_top_func_define(mctx, meta, fuel_worker, tail_count, &mut ctx, fb_ctx)
 }
 pub(crate) use crate::ssa_o15b_fast::is_single_boxed_word_return;
+#[cfg(test)]
+#[path = "tail_lower_cov_tests.rs"]
+mod cov_tests;

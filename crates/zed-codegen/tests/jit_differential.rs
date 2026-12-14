@@ -465,8 +465,8 @@ int.double() -> int = this + this;
 triple(x: int) -> int = x * 3;
 rat_div(x: rat, y: rat) -> rat | #divByZero = x / y;
 check_atom(flag: bool) -> (bool, bool) = {
-    a = (if flag { #ok } else { #err }) else #ok -> true else _ -> false;
-    b = (if flag { #ok } else { #err }) else #err -> true else _ -> false;
+    a = (if flag { #ok } else { #err }) else #ok -> true, _ -> false;
+    b = (if flag { #ok } else { #err }) else #err -> true, _ -> false;
     (a, b)
 };
 run_misc(n: int) -> (bool, int, int, int) =

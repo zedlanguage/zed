@@ -36,10 +36,10 @@
       "id": "blocks-form2-record-and-form3",
       "title": "Compute summary statistics from two measurements",
       "description": "Private helper values stay inside summarize(); only .total and .spread become fields of the returned record.",
-      "code": "//@control left slider min=0 max=20 step=1 label=\"First measurement\"\n//@control right slider min=0 max=20 step=1 label=\"Second measurement\"\n//@output result number label=\"Combined total + spread\"\nsummarize(a: int, b: int) {\n  sum = a + b;\n  diff = a - b;\n  .total = sum;\n  .spread = if diff < 0 then -diff else diff;\n}\n\nmain() -> int = {\n  left = 10;\n  right = 4;\n  stats = summarize(a: left, b: right);\n  stats.total + stats.spread\n};",
+      "code": "//@control left slider min=0 max=20 step=1 label=\"First measurement\"\n//@control right slider min=0 max=20 step=1 label=\"Second measurement\"\n//@output result number label=\"Combined total + spread\"\nsummarize(a: int, b: int) {\n  sum = a + b;\n  diff = a - b;\n  .total = sum;\n  .spread = if diff < 0 then -diff else diff;\n}\n\nleft = 10;\nright = 4;\nstats = summarize(a: left, b: right);\nstats.total + stats.spread",
       "expectedOutput": "int:20",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     }
   ],
@@ -50,7 +50,7 @@
       "prompt": "Set left to 15 and right to 3, then predict total (18) + spread (12) before running.",
       "hint": "Notice that when left >= right, total + spread always equals 2 * left!",
       "mode": "executable",
-      "tryCode": "//@control left slider min=0 max=20 step=1 label=\"First measurement\"\n//@control right slider min=0 max=20 step=1 label=\"Second measurement\"\n//@output result number label=\"Combined total + spread\"\nsummarize(a: int, b: int) {\n  sum = a + b;\n  diff = a - b;\n  .total = sum;\n  .spread = if diff < 0 then -diff else diff;\n}\n\nmain() -> int = {\n  left = 15;\n  right = 3;\n  stats = summarize(a: left, b: right);\n  stats.total + stats.spread\n};",
+      "tryCode": "//@control left slider min=0 max=20 step=1 label=\"First measurement\"\n//@control right slider min=0 max=20 step=1 label=\"Second measurement\"\n//@output result number label=\"Combined total + spread\"\nsummarize(a: int, b: int) {\n  sum = a + b;\n  diff = a - b;\n  .total = sum;\n  .spread = if diff < 0 then -diff else diff;\n}\n\nleft = 15;\nright = 3;\nstats = summarize(a: left, b: right);\nstats.total + stats.spread",
       "expectedOutput": "int:30"
     },
     {
@@ -59,7 +59,7 @@
       "prompt": "Only `.total` has a leading dot, so `sum` stays private inside `summarize`. Watch Zed catch `s.sum` before running.",
       "hint": "Adding a leading dot (`.sum = x + y;`) exposes the field to callers.",
       "mode": "expected_error",
-      "tryCode": "summarize(x: int, y: int) {\n  sum = x + y;\n  .total = sum;\n}\n\nmain() -> int {\n  s = summarize(x: 10, y: 4);\n  s.sum\n}",
+      "tryCode": "summarize(x: int, y: int) {\n  sum = x + y;\n  .total = sum;\n}\n\ns = summarize(x: 10, y: 4);\ns.sum",
       "expectedErrorCode": "E_UNKNOWN_FIELD"
     },
     {

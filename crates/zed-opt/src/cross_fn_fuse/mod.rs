@@ -14,8 +14,11 @@ mod clone;
 mod hoist;
 mod hoist_consumer;
 mod hoist_emit;
+mod hoist_parfold;
+mod hoist_parfold_emit;
 mod hoist_range;
 mod hoist_slice;
+mod hoist_zip;
 mod lower;
 mod role_scan;
 mod simplify;
@@ -58,6 +61,15 @@ mod tests_cov_k;
 #[cfg(test)]
 #[path = "cov_l_tests.rs"]
 mod tests_cov_l;
+#[cfg(test)]
+#[path = "cov_m_tests.rs"]
+mod tests_cov_m;
+#[cfg(test)]
+#[path = "cov_n_tests.rs"]
+mod tests_cov_n;
+#[cfg(test)]
+#[path = "cov_o_tests.rs"]
+mod tests_cov_o;
 #[cfg(test)]
 #[path = "guards_tests.rs"]
 mod tests_guards;

@@ -45,10 +45,10 @@
       "id": "units-affine-kelvin",
       "title": "Celsius readings, kelvin changes",
       "description": "Warm a °C reading by a K change, then convert the result exactly to kelvin.",
-      "code": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=100 step=5 label=\"Warming\" unit=\"K\"\n//@output result number label=\"Final temperature in kelvin\" unit=\"K\" digits=2\nmain() -> f64 = {\n  celsius = 20;\n  warming = 5;\n  start = f64(celsius) with units(\"degC\");\n  // A reading (°C) plus a change (K) gives a new reading...\n  warmed = start + (f64(warming) with units(\"K\"));\n  // ...which converts exactly to kelvin: 25 °C is 298.15 K.\n  warmed.to(\"K\")\n};",
+      "code": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=100 step=5 label=\"Warming\" unit=\"K\"\n//@output result number label=\"Final temperature in kelvin\" unit=\"K\" digits=2\ncelsius = 20;\nwarming = 5;\nstart = f64(celsius) with units(\"degC\");\n// A reading (°C) plus a change (K) gives a new reading...\nwarmed = start + (f64(warming) with units(\"K\"));\n// ...which converts exactly to kelvin: 25 °C is 298.15 K.\nwarmed.to(\"K\")",
       "expectedOutput": "f64:0x4072a26666666666",
       "expectedTypes": [
-        "main: () -> f64"
+        "result: f64"
       ]
     },
     {
@@ -57,10 +57,10 @@
       "id": "units-auto-conversion",
       "title": "Kilometers and minutes in, meters per second out",
       "description": "Compatible units convert automatically and exactly; the result converts back with `.to(...)`.",
-      "code": "//@control km slider min=1 max=42 step=1 label=\"Distance\" unit=\"km\"\n//@control minutes slider min=10 max=300 step=5 label=\"Time\" unit=\"min\"\n//@output mps number label=\"Speed\" unit=\"m/s\" digits=3\n//@output kmh number label=\"Speed\" unit=\"km/h\" digits=2\n// `pace` works in meters and seconds...\npace(d: f64 with units(\"m\"), t: f64 with units(\"s\")) -> f64 with units(\"m s^-1\") = d / t;\n\nmain() = {\n  km = 10;\n  minutes = 50;\n  // ...so kilometers and minutes are converted automatically (× 1000 and × 60),\n  // with the conversion factors folded in while compiling.\n  speed = pace(f64(km) with units(\"km\"), f64(minutes) with units(\"min\"));\n  .mps = speed;\n  .kmh = speed.to(\"km/h\");\n};",
+      "code": "//@control km slider min=1 max=42 step=1 label=\"Distance\" unit=\"km\"\n//@control minutes slider min=10 max=300 step=5 label=\"Time\" unit=\"min\"\n//@output mps number label=\"Speed\" unit=\"m/s\" digits=3\n//@output kmh number label=\"Speed\" unit=\"km/h\" digits=2\n// `pace` works in meters and seconds...\npace(d: f64 with units(\"m\"), t: f64 with units(\"s\")) -> f64 with units(\"m s^-1\") = d / t;\n\nkm = 10;\nminutes = 50;\n// ...so kilometers and minutes are converted automatically (× 1000 and × 60),\n// with the conversion factors folded in while compiling.\nspeed = pace(f64(km) with units(\"km\"), f64(minutes) with units(\"min\"));\n.mps = speed;\n.kmh = speed.to(\"km/h\");",
       "expectedOutput": "record:{mps=f64:0x400aaaaaaaaaaaab,kmh=f64:0x4028000000000000}",
       "expectedTypes": [
-        "main: () -> {| kmh: f64, mps: f64 |}"
+        "result: {| kmh: f64, mps: f64 |}"
       ]
     }
   ],
@@ -71,7 +71,7 @@
       "prompt": "Set `celsius` to 20 and `warming` to 80 to reach the boiling point of water.",
       "hint": "20 °C + 80 K = 100 °C, which is exactly 373.15 K.",
       "mode": "executable",
-      "tryCode": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=100 step=5 label=\"Warming\" unit=\"K\"\n//@output result number label=\"Final temperature in kelvin\" unit=\"K\" digits=2\nmain() -> f64 = {\n  celsius = 20;\n  warming = 80;\n  start = f64(celsius) with units(\"degC\");\n  // A reading (°C) plus a change (K) gives a new reading...\n  warmed = start + (f64(warming) with units(\"K\"));\n  // ...which converts exactly to kelvin: 100 °C is 373.15 K.\n  warmed.to(\"K\")\n};",
+      "tryCode": "//@control celsius slider min=-20 max=100 step=5 label=\"Starting temperature\" unit=\"°C\"\n//@control warming slider min=0 max=100 step=5 label=\"Warming\" unit=\"K\"\n//@output result number label=\"Final temperature in kelvin\" unit=\"K\" digits=2\ncelsius = 20;\nwarming = 80;\nstart = f64(celsius) with units(\"degC\");\n// A reading (°C) plus a change (K) gives a new reading...\nwarmed = start + (f64(warming) with units(\"K\"));\n// ...which converts exactly to kelvin: 100 °C is 373.15 K.\nwarmed.to(\"K\")",
       "expectedOutput": "f64:0x4077526666666666"
     },
     {
@@ -80,7 +80,7 @@
       "prompt": "Seconds and meters measure different things, so no conversion exists — Zed rejects the call before the program runs.",
       "hint": "Only units of the same dimension convert automatically (km ↔ m, min ↔ s, °C ↔ K).",
       "mode": "expected_error",
-      "tryCode": "pace(d: f64 with units(\"m\"), t: f64 with units(\"s\")) -> f64 with units(\"m s^-1\") = d / t;\n\nmain() -> f64 = pace(30.0 with units(\"s\"), 10.0 with units(\"s\"));",
+      "tryCode": "pace(d: f64 with units(\"m\"), t: f64 with units(\"s\")) -> f64 with units(\"m s^-1\") = d / t;\n\npace(30.0 with units(\"s\"), 10.0 with units(\"s\"))",
       "expectedErrorCode": "E_UNIT_RESCALE_REJECTED"
     }
   ],

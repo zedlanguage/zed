@@ -7,7 +7,7 @@
 
 import bytes_util.{gi};
 
-import inst.{CC_E, CC_GE, CC_L, CC_LE};
+import inst.{CC_E, CC_GE, CC_L, CC_LE, CC_NE};
 
 import ir.{IR_AND, IR_CMP, IR_FCMP, IR_OR, TY_I64};
 
@@ -228,6 +228,24 @@ emit_type_test(ro: LowerRo, b: IrBuilder, val: LowerVal, root_tid: TypeId) -> (I
     empty_stk: [TypeId] = [];
     (rest, tid) = match stk.pop() { #empty -> (empty_stk, -1), p -> p };
     match arena_ty(ro.arena, tid) {
+      #anyAtom -> {
+        (b1, pk) = match val {
+          #tagged(tv, _, _) -> {
+            (b0, z) = irb_const_i64(cb, 0);
+            irb_emit(b0, IR_CMP, TY_I64, tv, z, CC_NE, 0, 0)
+          },
+          _ -> irb_const_i64(cb, if s1_type_is_tagged(val_type_of(val)) then 1 else 0),
+        };
+        stk' = rest;
+        if pred < 0 {
+          cb' = b1;
+          pred' = pk;
+        } else {
+          (b2, ored) = irb_emit(b1, IR_OR, TY_I64, pred, pk, 0, 0, 0);
+          cb' = b2;
+          pred' = ored;
+        };
+      },
       #or(ms) -> {
         stk' = loop k {
           initial .s = rest;

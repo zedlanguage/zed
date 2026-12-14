@@ -18,6 +18,7 @@ import opt.ml_view.{
   ml_get_region,
   ml_view_binary,
   ml_view_const_int,
+  ml_view_in_cryptosafe,
   ml_view_invariant,
   ml_view_new,
   ml_view_owner,
@@ -39,7 +40,7 @@ import zir.arr.{OptInt, get_int};
 
 import zir.error.{ZirError};
 
-import zir.ir.{FuncDef, ZirModule, zir_node_outputs};
+import zir.ir.{zir_is_cryptosafe_func, FuncDef, ZirModule, zir_node_outputs};
 
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
@@ -313,23 +314,25 @@ plan_batch_lifts(module: ZirModule, config: BatchLiftConfig) -> #ok(BatchLiftRep
       initial .digests: [Digest] = [];
       while i < thetas.len;
       (inner, ibody) = thetas[i] else #outOfBounds -> (-1, -1);
-      (next_p, next_d) = match enclosing_theta(view, inner) {
-        #none -> (plans, digests),
-        #some((outer, obody)) -> {
-          accs = ml_view_accumulators(view, obody);
-          all_push = loop j {
-            initial .ok = true;
-            while j < accs.len && ok;
-            slot = accs[j] else #outOfBounds -> AccSlot(acc: -1, next: -1);
-            ok' = ml_view_is_push_builder(view, slot);
-          }.ok;
-          if all_push {
-            match lift_nest(view, outer, obody, inner, ibody, config) {
-              #none -> (plans, digests),
-              #some(p) -> (plans.push(p), digests.push(batch_lift_plan_digest(p))),
-            }
-          } else { (plans, digests) }
-        },
+      (next_p, next_d) = if ml_view_in_cryptosafe(view, ibody) { (plans, digests) } else {
+        match enclosing_theta(view, inner) {
+          #none -> (plans, digests),
+          #some((outer, obody)) -> {
+            accs = ml_view_accumulators(view, obody);
+            all_push = loop j {
+              initial .ok = true;
+              while j < accs.len && ok;
+              slot = accs[j] else #outOfBounds -> AccSlot(acc: -1, next: -1);
+              ok' = ml_view_is_push_builder(view, slot);
+            }.ok;
+            if all_push {
+              match lift_nest(view, outer, obody, inner, ibody, config) {
+                #none -> (plans, digests),
+                #some(p) -> (plans.push(p), digests.push(batch_lift_plan_digest(p))),
+              }
+            } else { (plans, digests) }
+          },
+        }
       };
       plans' = next_p;
       digests' = next_d;
@@ -411,7 +414,8 @@ local plan_one_site(view: MlView, site: ZirAdSite, config: BatchLiftConfig, unit
   | #ok(ScanCheckpointPlan)
   | #err(#unitMismatch(PhysDim, PhysDim)) {
   is_rev = match site.kind { #vjp -> true, #grad -> true, _ -> false };
-  if !is_rev || site.primal_func < 0 || site.primal_func >= view.m.funcs.len { #skip } else {
+  is_cs = zir_is_cryptosafe_func(view.m, site.func) || zir_is_cryptosafe_func(view.m, site.primal_func);
+  if !is_rev || is_cs || site.primal_func < 0 || site.primal_func >= view.m.funcs.len { #skip } else {
     fd = view.m.funcs[site.primal_func]
       else #outOfBounds -> FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
     match first_theta(view, fd.body) {

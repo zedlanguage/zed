@@ -345,6 +345,11 @@ fn collect_handled_pat_atoms(
     while let Some(pid) = stack.pop() {
         match ast.pat(pid) {
             Some(Pat::Wild) => catch_all = true,
+            Some(Pat::Is { binder: None, ty })
+                if matches!(ast.ty(*ty), Some(zed_syntax::ast::Type::AnyAtom)) =>
+            {
+                catch_all = true;
+            }
             Some(Pat::Atom { name, .. }) => {
                 out.insert(sym_name(interner, *name).to_owned());
             }

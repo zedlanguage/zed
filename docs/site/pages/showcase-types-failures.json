@@ -25,12 +25,12 @@
       "keyPoints": [
         "Drag the divisor all the way to 0 and watch `else #divByZero -> fallback` take over smoothly.",
         "Try deleting the `else #divByZero -> ...` part in the editor: Zed refuses to compile until the zero case is handled.",
-        "Once the failure is handled, the result is a plain `int` again \u2014 Zed tracks that for you."
+        "Once the failure is handled, the result is a plain `int` again — Zed tracks that for you."
       ]
     },
     {
       "heading": "Types Are Sets of Values",
-      "body": "The second tab defines `type Percent = int[0..=100];` \u2014 literally \"the integers from 0 to 100\". Any value outside that range is rejected before the program runs, so `discount` never has to check its input at runtime. And because `100` is obviously not zero, `div 100` needs no failure handling at all.",
+      "body": "The second tab defines `type Percent = int[0..=100];` — literally \"the integers from 0 to 100\". Any value outside that range is rejected before the program runs, so `discount` never has to check its input at runtime. And because `100` is obviously not zero, `div 100` needs no failure handling at all.",
       "keyPoints": [
         "Try calling `discount(price: 200, pct: 150)` in the editor and read the compile error.",
         "The same idea works for bytes (`int[0..=255]`), ports (`int[1..=65535]`), and any range you need."
@@ -43,11 +43,11 @@
       "parityCheck": true,
       "id": "types-safe-division",
       "title": "Safe division with a fallback",
-      "description": "Divide by an adjustable divisor \u2014 drag it to 0 to see safe recovery in action.",
-      "code": "//@control numerator slider min=10 max=120 step=10 label=\"Numerator\"\n//@control divisor slider min=0 max=10 step=1 label=\"Divisor (try 0!)\"\n//@control fallback number min=0 max=999 step=1 label=\"Fallback on zero\"\n//@output result number label=\"Safe quotient\"\nsafeDivide(a: int, b: int, fallback: int) -> int =\n  (a div b) else #divByZero -> fallback;\n\nmain() -> int = {\n  numerator = 80;\n  divisor = 4;\n  fallback = 0;\n  safeDivide(a: numerator, b: divisor, fallback:)\n};",
+      "description": "Divide by an adjustable divisor — drag it to 0 to see safe recovery in action.",
+      "code": "//@control numerator slider min=10 max=120 step=10 label=\"Numerator\"\n//@control divisor slider min=0 max=10 step=1 label=\"Divisor (try 0!)\"\n//@control fallback number min=0 max=999 step=1 label=\"Fallback on zero\"\n//@output result number label=\"Safe quotient\"\nsafeDivide(a: int, b: int, fallback: int) -> int =\n  (a div b) else #divByZero -> fallback;\n\nnumerator = 80;\ndivisor = 4;\nfallback = 0;\nsafeDivide(a: numerator, b: divisor, fallback:)",
       "expectedOutput": "int:20",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     },
     {
@@ -56,10 +56,10 @@
       "id": "types-percent-range",
       "title": "Ranges as types",
       "description": "A `Percent` can only ever hold 0..100, so `discount` needs no runtime checks.",
-      "code": "//@control price slider min=0 max=500 step=10 label=\"Price\"\n//@control pct slider min=0 max=100 step=5 label=\"Discount\" unit=\"%\"\n//@output result number label=\"Price after discount\"\n// A type is a set of values: `Percent` is exactly the integers 0 through 100.\ntype Percent = int[0..=100];\n\ndiscount(price: int[0..], pct: Percent) -> int = price - (price * pct) div 100;\n\nmain() -> int = {\n  price = 200;\n  pct = 25;\n  discount(price:, pct:)\n};",
+      "code": "//@control price slider min=0 max=500 step=10 label=\"Price\"\n//@control pct slider min=0 max=100 step=5 label=\"Discount\" unit=\"%\"\n//@output result number label=\"Price after discount\"\n// A type is a set of values: `Percent` is exactly the integers 0 through 100.\ntype Percent = int[0..=100];\n\ndiscount(price: int[0..], pct: Percent) -> int = price - (price * pct) div 100;\n\nprice = 200;\npct = 25;\ndiscount(price:, pct:)",
       "expectedOutput": "int:150",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     }
   ],
@@ -70,7 +70,7 @@
       "prompt": "Set the divisor to 0 and the fallback to 99, so the `#divByZero` case runs and returns your safe default.",
       "hint": "Because `#divByZero` is handled with `else`, the function still always returns an `int`.",
       "mode": "executable",
-      "tryCode": "//@control numerator slider min=10 max=120 step=10 label=\"Numerator\"\n//@control divisor slider min=0 max=10 step=1 label=\"Divisor (try 0!)\"\n//@control fallback number min=0 max=999 step=1 label=\"Fallback on zero\"\n//@output result number label=\"Safe quotient\"\nsafeDivide(a: int, b: int, fallback: int) -> int =\n  (a div b) else #divByZero -> fallback;\n\nmain() -> int = {\n  numerator = 80;\n  divisor = 0;\n  fallback = 99;\n  safeDivide(a: numerator, b: divisor, fallback:)\n};",
+      "tryCode": "//@control numerator slider min=10 max=120 step=10 label=\"Numerator\"\n//@control divisor slider min=0 max=10 step=1 label=\"Divisor (try 0!)\"\n//@control fallback number min=0 max=999 step=1 label=\"Fallback on zero\"\n//@output result number label=\"Safe quotient\"\nsafeDivide(a: int, b: int, fallback: int) -> int =\n  (a div b) else #divByZero -> fallback;\n\nnumerator = 80;\ndivisor = 0;\nfallback = 99;\nsafeDivide(a: numerator, b: divisor, fallback:)",
       "expectedOutput": "int:99"
     },
     {
@@ -79,16 +79,16 @@
       "prompt": "Here `unsafeRatio` promises to return a plain `int`, but `b` could be 0. Zed catches the unhandled `#divByZero` before the program runs.",
       "hint": "Add `else #divByZero -> 0`, or give `b` a type that excludes zero, like `int[1..]`.",
       "mode": "expected_error",
-      "tryCode": "unsafeRatio(a: int, b: int) -> int = a div b;\n\nmain() -> int = unsafeRatio(a: 10, b: 2);",
+      "tryCode": "unsafeRatio(a: int, b: int) -> int = a div b;\n\nunsafeRatio(a: 10, b: 2)",
       "expectedErrorCode": "E_UNHANDLED_FAILURE"
     },
     {
       "id": "types-out-of-range-percent",
       "title": "Try a 150% discount",
-      "prompt": "`Percent` only contains 0 through 100, so passing 150 is rejected at compile time \u2014 no runtime check needed.",
+      "prompt": "`Percent` only contains 0 through 100, so passing 150 is rejected at compile time — no runtime check needed.",
       "hint": "Bounded types turn \"please validate your input\" comments into guarantees the compiler enforces.",
       "mode": "expected_error",
-      "tryCode": "type Percent = int[0..=100];\n\ndiscount(price: int[0..], pct: Percent) -> int = price - (price * pct) div 100;\n\nmain() -> int = discount(price: 200, pct: 150);",
+      "tryCode": "type Percent = int[0..=100];\n\ndiscount(price: int[0..], pct: Percent) -> int = price - (price * pct) div 100;\n\ndiscount(price: 200, pct: 150)",
       "expectedErrorCode": "E_TYPE_MISMATCH"
     }
   ],

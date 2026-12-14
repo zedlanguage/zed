@@ -335,9 +335,9 @@ csvt_bind_header(buf: [int], mode: int, sep: int, expected_cols: int) -> CsvtHea
   | #headerMismatch {
   if expected_cols <= 0 { #invalidConfig } else {
     tbl = csvt_decode_table(buf, mode, sep)
-      else #tsvInvalidEscape -> CsvtTable(row_count: -1)
-      else #malformedCsv -> CsvtTable(row_count: -2)
-      else #invalidConfig -> CsvtTable(row_count: -3);
+      else #tsvInvalidEscape -> CsvtTable(row_count: -1),
+        #malformedCsv -> CsvtTable(row_count: -2),
+        #invalidConfig -> CsvtTable(row_count: -3);
     if tbl.row_count == -1 { #tsvInvalidEscape } else if tbl.row_count == -2 {
       #malformedCsv
     } else if tbl.row_count == -3 { #invalidConfig } else if tbl.row_count == 0
@@ -378,7 +378,7 @@ csvt_self_check() -> int {
     row_field_lens: [2],
     data: [97, 9, 98, 99, 10, 100, 92, 101],
   };
-  strict_probe = csvt_encode_table(tbl, 0, 9, false) else #tsvForbiddenChar -> [99] else #invalidConfig -> [];
+  strict_probe = csvt_encode_table(tbl, 0, 9, false) else #tsvForbiddenChar -> [99], #invalidConfig -> [];
   strict_forbid = if strict_probe.len() == 1 && ct_get(strict_probe, 0, 0) == 99 { 1 } else { 0 };
   esc_bytes = csvt_encode_table(tbl, 1, 9, false) else (#tsvForbiddenChar | #invalidConfig) -> [];
   dt = csvt_decode_table(esc_bytes, 1, 9)

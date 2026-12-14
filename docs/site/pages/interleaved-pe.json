@@ -5,11 +5,11 @@
   "bfsLevel": 5,
   "anchor": "#interleaved-pe",
   "title": "Universal Partial Evaluation",
-  "summary": "One ordinary pure function can run while compiling, once at startup, or every time at runtime — Zed picks the earliest moment its inputs are known. Checks vanish, tables get precomputed, and flags like `--single-core`, `--no-threads`, and `--freestanding` prune away unused runtime code.",
+  "summary": "One universal partial evaluator (`mix`) runs pure Zed code at the earliest moment its inputs are known — folding constants, specializing interpreters via Futamura's first projection, baking `.rodata` tables, and pruning unused runtime code (`--single-core`, `--no-threads`, `--freestanding`) all the way down to a 536 B static-syscall Linux ELF.",
   "highlights": [
-    "No separate compile-time dialect: the same `brighten` function folds to a constant, fills a lookup table, or runs live.",
-    "A 256-entry table is computed by the compiler and stored in the binary's read-only data — zero heap, zero startup cost.",
-    "Dead-runtime pruning via partial evaluation: `--single-core`, `--no-threads`, and `--freestanding` strip threads, schedulers, and OS hooks completely."
+    "No separate compile-time dialect: `mix(p, s)` folds constants, precomputes 256-entry `.rodata` tables, and specializes pure interpreters (Futamura's 1st projection).",
+    "536 B static-syscall Linux ELF: when PE folds a program to constant `stdout`/`stderr` writes, `zedc` emits a zero-`libc`, zero-linker 536-byte executable.",
+    "Dead-runtime pruning: `--single-core`, `--no-threads`, and `--freestanding` strip threads, schedulers, and OS hooks to 0 B while full multicore binaries stay `< 1 MB`."
   ],
   "prerequisites": [
     "type-lattice-domains"
@@ -31,12 +31,12 @@
       ]
     },
     {
-      "heading": "The Same Idea Replaces a Dozen Language Features",
-      "body": "Other languages invent a separate mechanism for each of these jobs: `constexpr` or `const fn` for compile-time code, build scripts for lookup tables, `#ifdef` for platforms, templates for specialization, and a fixed runtime library linked into every program. In Zed they are all one thing. Checks the compiler can prove disappear (calling `brighten(300)` is rejected outright because 300 is outside `int[0..=255]`). Units, ranges, and proofs are resolved and then erased. And Zed's own runtime is plain Zed code specialized for each target — so `--single-core`, `--no-threads`, and `--freestanding` drop unused concurrency and OS code automatically.",
+      "heading": "Unified `mix`, Futamura Projections & 536 B Static-Syscall ELFs",
+      "body": "Other languages invent a separate mechanism for each job: `constexpr` or `const fn` for compile-time code, macros or `protoc` for codecs, `#ifdef` for platforms, templates for specialization, and a `no_std` fork for small binaries. In Zed, one partial evaluator (`mix(program, earlyInputs)`) unifies all of them. Specializing a pure bytecode interpreter or binary grammar against a known program/schema is Futamura's first projection (try the third tab!). And specializing Zed's own pure-Zed runtime over `TargetSpec` prunes unused subsystems to `0 B` — shrinking constant-output Linux programs to a **536 B static-syscall ELF64** (zero `libc`, zero dynamic linker) and keeping full multicore executables under `1 MB`.",
       "keyPoints": [
-        "The second tab has two implementations of \"count the 1 bits\"; the build target decides which one is kept, and `@equivalent` asks Zed to check they always agree.",
-        "With `--single-core`, `--no-threads`, or `--freestanding` (and on Wasm or microcontroller targets), the branch below evaluates to `false` at compile time, so the work-stealing scheduler and thread pool are deleted from the binary — and reference counts use plain, non-atomic instructions.",
-        "Semantics never change: whatever is computed early gives exactly the same answer it would have given at runtime."
+        "The second tab has two implementations of \"count the 1 bits\"; the build target selects one at compile time while `@equivalent` verifies they always agree.",
+        "The third tab demonstrates Futamura's 1st projection: when `PROG = [1, 2, 3]` is known, `mix` unfolds `runInterpreter(PROG, x)` into `(x * 2 + 3)^2`.",
+        "With `--single-core`, `--no-threads`, or `--freestanding`, unused thread-pool and OS branches fold to `false` and vanish (`0 B`), and when `main` reduces to constant writes, `zedc` emits a 536 B raw-syscall Linux ELF."
       ],
       "surfaceCode": "// Zed's own runtime is ordinary Zed, specialized for each target while compiling.\n// Build flags (--single-core, --no-threads, --freestanding) prune dead runtime branches:\nrunForkJoin(target: TargetSpec, left: () -> A, right: () -> B) -> (A, B) =\n  if target.threadsAllowed && target.cores > 1 {\n    workStealingFork(left, right)  // multicore builds keep the scheduler\n  } else {\n    (left(), right())              // --single-core / --no-threads / --freestanding: zero thread code\n  };"
     }
@@ -48,10 +48,10 @@
       "id": "pe-one-function-three-ways",
       "title": "One function: folded, tabled, or live",
       "description": "The same pure `brighten` function as a compile-time constant, a compiler-built lookup table, and a live call.",
-      "code": "//@control reading slider min=0 max=255 step=1 label=\"Live sensor reading\"\n//@output folded number label=\"brighten(160), folded while compiling\"\n//@output fromTable number label=\"TABLE[reading]: one memory load\"\n//@output direct number label=\"brighten(reading), computed directly\"\n//@output agree badge label=\"Table and direct call agree?\"\n// ONE ordinary pure function. No const-fn dialect, no macros, no build scripts.\nbrighten(x: int[0..=255]) -> int = (x * x) div 255;\n\n// Every input is known here, so the compiler simply runs it: KNOWN is the constant 100.\nKNOWN = brighten(160);\n\n// A 256-entry lookup table, built by the compiler and stored in the read-only\n// data of the binary: zero heap allocation, zero startup cost.\nTABLE = for i in 0..<256 { brighten(i) };\n\nmain() = {\n  reading = 200;\n  .folded = KNOWN;\n  .fromTable = TABLE[reading] else #outOfBounds -> 0;\n  .direct = brighten(reading);\n  .agree = fromTable == direct;\n};",
+      "code": "//@control reading slider min=0 max=255 step=1 label=\"Live sensor reading\"\n//@output folded number label=\"brighten(160), folded while compiling\"\n//@output fromTable number label=\"TABLE[reading]: one memory load\"\n//@output direct number label=\"brighten(reading), computed directly\"\n//@output agree badge label=\"Table and direct call agree?\"\n// ONE ordinary pure function. No const-fn dialect, no macros, no build scripts.\nbrighten(x: int[0..=255]) -> int = (x * x) div 255;\n\n// Every input is known here, so the compiler simply runs it: KNOWN is the constant 100.\nKNOWN = brighten(160);\n\n// A 256-entry lookup table, built by the compiler and stored in the read-only\n// data of the binary: zero heap allocation, zero startup cost.\nTABLE = for i in 0..<256 { brighten(i) };\n\nreading = 200;\n.folded = KNOWN;\n.fromTable = TABLE[reading] else #outOfBounds -> 0;\n.direct = brighten(reading);\n.agree = fromTable == direct;",
       "expectedOutput": "record:{folded=int:100,fromTable=int:156,direct=int:156,agree=bool:true}",
       "expectedTypes": [
-        "main: () -> {| agree: bool, direct: int, folded: 100, fromTable: int |}"
+        "result: {| agree: bool, direct: int, folded: 100, fromTable: int |}"
       ]
     },
     {
@@ -60,10 +60,22 @@
       "id": "pe-target-specialization",
       "title": "Specialize for the target",
       "description": "Two equivalent implementations; the build target picks one while compiling, and the other disappears.",
-      "code": "//@control byte slider min=0 max=255 step=1 label=\"Byte value\"\n//@output result number label=\"Number of 1 bits\"\n// Two implementations of the same function: a branch-free bit trick...\npopcountSwar(x: int[0..=255]) -> int {\n  a = x - bitAnd(shr(x, 1), 85);\n  b = bitAnd(a, 51) + bitAnd(shr(a, 2), 51);\n  bitAnd(b + shr(b, 4), 15)\n}\n\n// ...and a plain, portable loop.\npopcountLoop(x: int[0..=255]) -> int = loop i {\n  initial acc = 0;\n  while i < 8;\n  acc' = acc + bitAnd(shr(x, i), 1);\n  acc'\n};\n\n// The target is known while compiling, so only ONE branch survives in each binary.\n// `@equivalent` asks Zed to check that both branches always give the same answer.\nbitCount(x: int[0..=255]) -> int = @equivalent if target::has_intrinsic(\"bit.popcount\") {\n  popcountSwar(x)\n} else { popcountLoop(x) };\n\nmain() -> int = {\n  byte = 181;\n  bitCount(byte)\n};",
+      "code": "//@control byte slider min=0 max=255 step=1 label=\"Byte value\"\n//@output result number label=\"Number of 1 bits\"\n// Two implementations of the same function: a branch-free bit trick...\npopcountSwar(x: int[0..=255]) -> int {\n  a = x - bitAnd(shr(x, 1), 85);\n  b = bitAnd(a, 51) + bitAnd(shr(a, 2), 51);\n  bitAnd(b + shr(b, 4), 15)\n}\n\n// ...and a plain, portable loop.\npopcountLoop(x: int[0..=255]) -> int = loop i {\n  initial acc = 0;\n  while i < 8;\n  acc' = acc + bitAnd(shr(x, i), 1);\n  acc'\n};\n\n// The target is known while compiling, so only ONE branch survives in each binary.\n// `@equivalent` asks Zed to check that both branches always give the same answer.\nbitCount(x: int[0..=255]) -> int = @equivalent if target::has_intrinsic(\"bit.popcount\") {\n  popcountSwar(x)\n} else { popcountLoop(x) };\n\nbyte = 181;\nbitCount(byte)",
       "expectedOutput": "int:5",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "pe-futamura-interpreter",
+      "title": "Futamura 1st projection (`mix`)",
+      "description": "Write a tiny opcode interpreter once; when `PROG` is known at compile time, `mix(runInterpreter, PROG)` unfolds it into straight-line `(x * 2 + 3)^2` arithmetic.",
+      "code": "//@control x slider min=0 max=15 step=1 label=\"Runtime input x\"\n//@output viaInterpreter number label=\"runInterpreter([1, 2, 3], x)\"\n//@output handCompiled number label=\"Specialized (x * 2 + 3)²\"\n//@output futamuraEq status label=\"mix(interp, PROG) == compiled?\"\n// Opcode 1 = double, 2 = add 3, 3 = square.\nstepOp(acc: int, op: int) -> int =\n  if op == 1 then acc * 2 else if op == 2 then acc + 3 else acc * acc;\n\nrunInterpreter(program: [int], x: int) -> int = loop i {\n  initial acc = x;\n  while i < program.len;\n  op = program[i] else #outOfBounds -> 0;\n  acc' = stepOp(acc, op);\n  acc'\n};\n\nPROG = [1, 2, 3];\nx = 4;\n.viaInterpreter = runInterpreter(PROG, x);\n.handCompiled = (x * 2 + 3) * (x * 2 + 3);\n.futamuraEq = viaInterpreter == handCompiled;",
+      "expectedOutput": "record:{viaInterpreter=int:121,handCompiled=int:121,futamuraEq=bool:true}",
+      "expectedTypes": [
+        "result: {| futamuraEq: bool, handCompiled: 121, viaInterpreter: int |}"
       ]
     }
   ],
@@ -74,7 +86,7 @@
       "prompt": "Set `reading` to 255. Do the lookup table and the direct call still agree?",
       "hint": "255 × 255 div 255 = 255, and the table entry is exactly the same number — computed long before the program ran.",
       "mode": "executable",
-      "tryCode": "//@control reading slider min=0 max=255 step=1 label=\"Live sensor reading\"\n//@output folded number label=\"brighten(160), folded while compiling\"\n//@output fromTable number label=\"TABLE[reading]: one memory load\"\n//@output direct number label=\"brighten(reading), computed directly\"\n//@output agree badge label=\"Table and direct call agree?\"\n// ONE ordinary pure function. No const-fn dialect, no macros, no build scripts.\nbrighten(x: int[0..=255]) -> int = (x * x) div 255;\n\n// Every input is known here, so the compiler simply runs it: KNOWN is the constant 100.\nKNOWN = brighten(160);\n\n// A 256-entry lookup table, built by the compiler and stored in the read-only\n// data of the binary: zero heap allocation, zero startup cost.\nTABLE = for i in 0..<256 { brighten(i) };\n\nmain() = {\n  reading = 255;\n  .folded = KNOWN;\n  .fromTable = TABLE[reading] else #outOfBounds -> 0;\n  .direct = brighten(reading);\n  .agree = fromTable == direct;\n};",
+      "tryCode": "//@control reading slider min=0 max=255 step=1 label=\"Live sensor reading\"\n//@output folded number label=\"brighten(160), folded while compiling\"\n//@output fromTable number label=\"TABLE[reading]: one memory load\"\n//@output direct number label=\"brighten(reading), computed directly\"\n//@output agree badge label=\"Table and direct call agree?\"\n// ONE ordinary pure function. No const-fn dialect, no macros, no build scripts.\nbrighten(x: int[0..=255]) -> int = (x * x) div 255;\n\n// Every input is known here, so the compiler simply runs it: KNOWN is the constant 100.\nKNOWN = brighten(160);\n\n// A 256-entry lookup table, built by the compiler and stored in the read-only\n// data of the binary: zero heap allocation, zero startup cost.\nTABLE = for i in 0..<256 { brighten(i) };\n\nreading = 255;\n.folded = KNOWN;\n.fromTable = TABLE[reading] else #outOfBounds -> 0;\n.direct = brighten(reading);\n.agree = fromTable == direct;",
       "expectedOutput": "record:{folded=int:100,fromTable=int:255,direct=int:255,agree=bool:true}"
     },
     {
@@ -83,7 +95,7 @@
       "prompt": "`brighten` accepts `int[0..=255]`. Calling it with 300 is evaluated early — and rejected before the program ever runs.",
       "hint": "The same range check that would guard a runtime input is simply run at compile time when the input is known.",
       "mode": "expected_error",
-      "tryCode": "brighten(x: int[0..=255]) -> int = (x * x) div 255;\n\nmain() -> int = brighten(300);",
+      "tryCode": "brighten(x: int[0..=255]) -> int = (x * x) div 255;\n\nbrighten(300)",
       "expectedErrorCode": "E_TYPE_MISMATCH"
     }
   ]

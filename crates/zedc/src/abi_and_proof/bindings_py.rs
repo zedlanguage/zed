@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use zed_codegen::c_abi::{CPrim, CType, CTypeArena, CTypeId};
 use zed_codegen::ffi_export::{
-    ExportManifest, ExportParamContract, ExportReturnMode, ExportedFnPlan,
+    ExportManifest, ExportParam, ExportParamContract, ExportReturnMode, ExportedFnPlan,
 };
 
 pub(super) fn emit_python_bindings(arena: &CTypeArena, manifest: &ExportManifest) -> String {
@@ -216,6 +216,34 @@ fn py_ident(raw: &str, escape_self: bool) -> String {
     }
 }
 
+fn emit_python_opts_args(
+    out: &mut String,
+    opts_name: &str,
+    params: &[ExportParam],
+    call_args: &mut Vec<String>,
+) {
+    let _ = writeln!(out, "        _opts = {}()", pascal_case(opts_name));
+    for p in params.iter().filter(|p| p.has_default) {
+        let pn = py_ident(&p.name, true);
+        let _ = writeln!(
+            out,
+            "        if {pn} is not None:\n            _opts.has_{} = True",
+            p.name
+        );
+        if matches!(p.contract, ExportParamContract::LentUtf8String) {
+            let _ = writeln!(out, "            _b_{pn} = {pn}.encode(\"utf-8\")");
+            let _ = writeln!(
+                out,
+                "            _opts.{} = ZedStr(len(_b_{pn}), _b_{pn})",
+                p.name
+            );
+        } else {
+            let _ = writeln!(out, "            _opts.{} = {pn}", p.name);
+        }
+    }
+    call_args.push("ctypes.byref(_opts)".to_owned());
+}
+
 fn emit_python_method(
     out: &mut String,
     arena: &CTypeArena,
@@ -264,26 +292,7 @@ fn emit_python_method(
         }
     }
     if let Some(opts_name) = &f.opts_struct_name {
-        let _ = writeln!(out, "        _opts = {}()", pascal_case(opts_name));
-        for p in f.spec.params.iter().filter(|p| p.has_default) {
-            let pn = py_ident(&p.name, true);
-            let _ = writeln!(
-                out,
-                "        if {pn} is not None:\n            _opts.has_{} = True",
-                p.name
-            );
-            if matches!(p.contract, ExportParamContract::LentUtf8String) {
-                let _ = writeln!(out, "            _b_{pn} = {pn}.encode(\"utf-8\")");
-                let _ = writeln!(
-                    out,
-                    "            _opts.{} = ZedStr(len(_b_{pn}), _b_{pn})",
-                    p.name
-                );
-            } else {
-                let _ = writeln!(out, "            _opts.{} = {pn}", p.name);
-            }
-        }
-        call_args.push("ctypes.byref(_opts)".to_owned());
+        emit_python_opts_args(out, opts_name, &f.spec.params, &mut call_args);
     }
     let _ = writeln!(
         out,
@@ -390,5 +399,68 @@ fn pascal_case(raw: &str) -> String {
         "ZedLib".to_owned()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_codegen::c_abi::{AbiStandard, CAbiTarget, CPrim, CTypeArena};
+    use zed_codegen::ffi_export::{
+        ExportFnSpec, ExportKind, ExportModuleSpec, ExportParam, ExportParamContract,
+        ExportReturnMode, plan_c_exports,
+    };
+
+    #[test]
+    fn python_bindings_emit_opts_struct_and_default_params() {
+        let mut arena = CTypeArena::new();
+        let t_i64 = arena.prim(CPrim::I64);
+        let t_void = arena.prim(CPrim::Void);
+        let t_ptr_void = arena.ptr(t_void, true, true);
+        let spec = ExportModuleSpec {
+            prefix: "pycov".to_owned(),
+            version: "0.1.0".to_owned(),
+            target: CAbiTarget::SysVAmd64,
+            standard: AbiStandard::C11,
+            exported_types: vec![],
+            functions: vec![ExportFnSpec {
+                zed_name: "with_opts".to_owned(),
+                c_symbol: "pycov_with_opts".to_owned(),
+                kind: ExportKind::C,
+                params: vec![
+                    ExportParam {
+                        name: "req_s".to_owned(),
+                        c_ty: t_ptr_void,
+                        contract: ExportParamContract::LentUtf8String,
+                        has_default: false,
+                    },
+                    ExportParam {
+                        name: "opt_s".to_owned(),
+                        c_ty: t_ptr_void,
+                        contract: ExportParamContract::LentUtf8String,
+                        has_default: true,
+                    },
+                    ExportParam {
+                        name: "opt_n".to_owned(),
+                        c_ty: t_i64,
+                        contract: ExportParamContract::ByValueScalarOrStruct,
+                        has_default: true,
+                    },
+                ],
+                ret_c_ty: t_i64,
+                ret_mode: ExportReturnMode::DirectValue,
+                failure_atoms: vec!["bad_arg".to_owned()],
+                monomorph_args: vec![],
+            }],
+        };
+        let planned = plan_c_exports(&arena, &spec).ok();
+        assert!(planned.is_some());
+        if let Some((_layouts, manifest)) = planned {
+            let py = emit_python_bindings(&arena, &manifest);
+            assert!(py.contains("has_opt_s"));
+            assert!(py.contains("has_opt_n"));
+            assert!(py.contains("ZedStr"));
+            assert!(py.contains("TAG_BAD_ARG"));
+        }
     }
 }

@@ -130,8 +130,9 @@ parse_record_display(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
   // Consume `{`; its span starts the record.
   (p1, open) = bump(p);
   start = open.span;
+  prev_match = p1.in_match_arm;
   r = loop {
-    initial .q: Parser = p1;
+    initial .q: Parser = p1 with { in_match_arm = false };
     initial .fields: [RecordField] = [];
     initial .go: bool = true;
     while go && !at(q, #rBrace) && !at_eof(q);
@@ -142,7 +143,7 @@ parse_record_display(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
     fields' = f2;
     go' = more;
   };
-  (p2, _close) = expect_close(r.q, "{", start, #rBrace);
+  (p2, _close) = expect_close(r.q with { in_match_arm = prev_match }, "{", start, #rBrace);
   (a, id) = arena_alloc_expr(p2.arena, #record(r.fields), start.merge(prev_span(p2)));
   (p2 with { arena = a }, id)
 }
@@ -238,8 +239,9 @@ parse_display_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
 /// ## Returns
 /// The parser and the `#display` expression.
 parse_display_entries(p: Parser, h: ParseHooks, start: Span) -> (Parser, ExprId) {
+  prev_match = p.in_match_arm;
   r = loop {
-    initial .q: Parser = p;
+    initial .q: Parser = p with { in_match_arm = false };
     initial .set_items: [ExprId] = [];
     initial .map_entries: [(ExprId, ExprId)] = [];
     initial .mixed: bool = false;
@@ -254,7 +256,7 @@ parse_display_entries(p: Parser, h: ParseHooks, start: Span) -> (Parser, ExprId)
     mixed' = x2;
     go' = more;
   };
-  (p1, _close) = expect_close(r.q, "{", start, #rBrace);
+  (p1, _close) = expect_close(r.q with { in_match_arm = prev_match }, "{", start, #rBrace);
   p2 = leave_depth(p1);
   span = start.merge(prev_span(p2));
   p3 = if r.mixed then push_error(p2, #mixedDisplayEntries(SyntaxErrorMixedDisplayEntries(span:))) else p2;
@@ -322,8 +324,9 @@ parse_block_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
       (p1 with { arena = a }, id)
     },
     _tok -> {
+      prev_match = p1.in_match_arm;
       r = loop {
-        initial .q: Parser = p1 with { in_block_depth = p1.in_block_depth + 1 };
+        initial .q: Parser = p1 with { in_block_depth = p1.in_block_depth + 1, in_match_arm = false };
         initial .stmts: [StmtId] = [];
         initial .tail: ExprId | #none = #none;
         initial .go: bool = true;
@@ -337,7 +340,8 @@ parse_block_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
         go' = more;
       };
       // Rust `saturating_sub(1)`.
-      p2 = r.q with { in_block_depth = if r.q.in_block_depth > 0 then r.q.in_block_depth - 1 else 0 };
+      next_depth = if r.q.in_block_depth > 0 then r.q.in_block_depth - 1 else 0;
+      p2 = r.q with { in_block_depth = next_depth, in_match_arm = prev_match };
       (p3, _close) = expect_close(p2, "{", start, #rBrace);
       (a, id) = arena_alloc_expr(
         p3.arena,

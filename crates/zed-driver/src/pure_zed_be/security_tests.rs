@@ -48,7 +48,18 @@ fn build_minimal_valid_root(base: &Path, marker: &str) {
     .unwrap();
     fs::write(
         base.join("zed/backend/arm64_full/suite.zed"),
-        "arm_stub() -> int = 1;\n",
+        concat!(
+            "emit_suite_elf64() -> [int] = [\n",
+            "  127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,\n",
+            "  1, 0, 183, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,\n",
+            "  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,\n",
+            "  0, 0, 0, 0, 64, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0, 0,\n",
+            "];\n",
+            "emit_suite_macho64() -> [int] = [\n",
+            "  207, 250, 237, 254, 12, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0,\n",
+            "  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,\n",
+            "];\n",
+        ),
     )
     .unwrap();
 }
@@ -245,8 +256,22 @@ fn pure_zed_error_helpers_elf_audits_and_arm64_extract() {
     corrupt_arm_macho[40..44].copy_from_slice(&9999u32.to_le_bytes());
     corrupt_arm_macho[44..48].copy_from_slice(&10u32.to_le_bytes());
     assert!(arm64::validate_arm64_object(corrupt_arm_macho, PureZedObjectFormat::MachO64).is_err());
-    assert!(arm64::emit_pure_zed_arm64_object(PureZedObjectFormat::Elf64).is_ok());
-    assert!(arm64::emit_pure_zed_arm64_object(PureZedObjectFormat::MachO64).is_ok());
+    let mini_arm_root = tmp.dir.join("mini_arm_root");
+    build_minimal_valid_root(&mini_arm_root, "arm64_fast");
+    assert!(
+        arm64::emit_pure_zed_arm64_object_with_env(
+            Some(mini_arm_root.as_os_str()),
+            PureZedObjectFormat::Elf64,
+        )
+        .is_ok()
+    );
+    assert!(
+        arm64::emit_pure_zed_arm64_object_with_env(
+            Some(mini_arm_root.as_os_str()),
+            PureZedObjectFormat::MachO64,
+        )
+        .is_ok()
+    );
 }
 
 #[test]

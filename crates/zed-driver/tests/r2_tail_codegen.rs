@@ -537,10 +537,10 @@ may_step(n: int) -> int | #retry | #done =
     if n <= 0 { #done } else { #retry };
 
 else_a(n: int, acc: int) -> int =
-    may_step(n) else #retry -> else_b(n - 1, acc + 3) else #done -> acc;
+    may_step(n) else #retry -> else_b(n - 1, acc + 3), #done -> acc;
 
 else_b(n: int, acc: int) -> int =
-    may_step(n) else #retry -> else_a(n - 1, acc + 5) else #done -> acc + 1;
+    may_step(n) else #retry -> else_a(n - 1, acc + 5), #done -> acc + 1;
 
 mk_ev(k: int) -> Step =
     (n: int, acc: int, e: Step, o: Step) ->

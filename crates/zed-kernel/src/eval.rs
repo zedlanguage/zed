@@ -13,6 +13,7 @@ use crate::eval_frames::{
 };
 use crate::eval_fuel::FuncFuelState;
 use crate::eval_memo::FuncMemoState;
+use crate::eval_trace::EvalValueTrace;
 use crate::family::FamilyArena;
 use crate::fix::FixSchedule;
 use crate::fix_tx::{
@@ -74,6 +75,7 @@ pub struct EvalSession<'a, 'p> {
     pub(crate) provenance: Option<Box<ProvenanceTracker>>,
     pub(crate) func_fuel: Option<Box<FuncFuelState>>,
     pub(crate) func_memo: Option<Box<FuncMemoState>>,
+    pub(crate) value_trace: Option<Box<EvalValueTrace>>,
     pub(crate) ext_store_state: Option<Box<dyn std::any::Any>>,
 }
 
@@ -124,6 +126,7 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             provenance: None,
             func_fuel: None,
             func_memo: None,
+            value_trace: None,
             ext_store_state: None,
         }
     }
@@ -321,6 +324,9 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             }
             Frame::ExitLoopScope { .. } => Ok(FrameResult::Next(StepTarget::Apply(val))),
             Frame::LetValue { name, body } => {
+                if self.value_trace.is_some() {
+                    self.trace_var_bind(name, &val);
+                }
                 let prev = self.env.insert(name, val);
                 frames.push(Frame::RestoreBind { name, prev });
                 Ok(FrameResult::Next(StepTarget::Eval(body)))
@@ -385,6 +391,9 @@ impl<'a, 'p> EvalSession<'a, 'p> {
             && atoms.contains(name)
         {
             if let Some(sym) = *bind {
+                if self.value_trace.is_some() {
+                    self.trace_var_bind(sym, &val);
+                }
                 let prev = self.env.insert(sym, val);
                 frames.push(Frame::RestoreBind { name: sym, prev });
             }
@@ -405,7 +414,12 @@ impl<'a, 'p> EvalSession<'a, 'p> {
         let Some(Term::Match { arms, .. }) = self.arena.get(tid) else {
             return Err(KernelError::InvalidTerm(tid));
         };
-        apply_match_arms(&mut self.env, &self.families, arms, val, frames)
+        let base = frames.len();
+        let res = apply_match_arms(&mut self.env, &self.families, arms, val, frames)?;
+        if self.value_trace.is_some() {
+            self.trace_restored_binds(&frames[base..]);
+        }
+        Ok(res)
     }
 
     fn apply_app_callee(

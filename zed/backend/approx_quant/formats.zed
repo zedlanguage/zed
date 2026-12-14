@@ -354,9 +354,9 @@ formats_bench_o1_lookup(n: int) -> int {
   bits = qfmt_bits(elem) else #unknownFormat -> 0;
   bias = qfmt_exp_bias(elem) else #unknownFormat -> 0;
   pol = qfmt_check_policy(elem, true, false, false)
-    else #unknownFormat -> 0
-    else #silentPrecisionDowngrade -> 0
-    else #storageOnlyCarrier -> 0
-    else #cryptosafeViolation -> 0;
+    else #unknownFormat -> 0,
+      #silentPrecisionDowngrade -> 0,
+      #storageOnlyCarrier -> 0,
+      #cryptosafeViolation -> 0;
   bits + bias + pol + (if qfmt_is_cdna3_fnuz(elem) then 100 else 0)
 }

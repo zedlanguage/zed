@@ -1,0 +1,118 @@
+//! Gap-closure suite 07: AD (`grad`, `jvp`, `vjp`, `hvp`), adjoint transpose law, kinks, and SI calculus.
+//!
+//! - Closes: crates/zed-check/tests/ad_jvp_check.rs
+//! - Closes: crates/zed-zir/tests/ad_jvp_zir.rs
+//! - Closes: crates/zed-zir/tests/ad_vjp_zir.rs
+//! - Closes: crates/zed-driver/tests/r6_ad_vjp_r2_regressions.rs
+//! - Closes: crates/zed-driver/tests/r9_symbolic_unit_calculus.rs
+
+/// Absolute floating-point closeness helper.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Smooth bivariate map `f(x, y) = sin(x) * exp(0.5 * y) + x^2 * y` for JVP/VJP/HVP verification.
+smooth_bivar(x: f64, y: f64) -> f64 = sin(x) * exp(0.5 * y) + x * x * y;
+
+/// Dynamic-trip smooth loop map `g(x, n)` exercising checkpointed reverse-mode AD across loops.
+loop_contraction(x: f64, n: int) -> f64 = loop k {
+  initial s = x;
+  while k < n;
+  s' = 0.6 * s + 0.15 * s * s + 0.25;
+  s'
+};
+
+/// Fixed-trip specialization of `loop_contraction` for forward/reverse AD parity.
+loop_contraction_6(x: f64) -> f64 = loop_contraction(x, 6);
+
+/// Exact rational polynomial `p(x, y) = x^3 y - 2 x y^2 + 5 x` for zero-rounding `rat` AD.
+exact_poly_rat(x: rat, y: rat) -> rat = x * x * x * y - 2r * x * y * y + 5r * x;
+
+/// Non-smooth absolute-value map with kink at `x == 0.0`.
+kink_l1(x: f64) -> f64 = abs(x);
+
+/// Non-smooth `min`/`max` hinge with kink along `x == y`.
+kink_hinge(x: f64, y: f64) -> f64 = max(x, y) - min(x, y);
+
+/// Dead-kink function where `abs(x)` is unused in the output `x^3`.
+dead_kink_cubic(x: f64) -> f64 {
+  _unused = abs(x);
+  x * x * x
+}
+
+/// SI kinematics position `s(t) = (3 m s^-2) * t^2` in meters.
+kinematics_pos(t: f64 with units("s")) -> f64 with units("m") = (3.0 with units("m s^-2")) * t * t;
+
+/// Returns `true` iff a derivative value is `#notDifferentiable`.
+local is_kink_atom(d: f64 | #notDifferentiable) -> bool = match d { #notDifferentiable -> true, _ -> false };
+
+/// Verifies `<JVP(f, x, v), u> == <v, VJP(f, x, u)>` and `grad` parity on smooth and loop functions.
+test_jvp_vjp_adjoint_and_loop_parity() -> bool {
+  x = 0.8;
+  y = -0.6;
+  vx = 1.3;
+  vy = -0.7;
+  u = 2.5;
+  p_j, dj = jvp(smooth_bivar, x, y, vx, vy);
+  p_v, g_pair = vjp(smooth_bivar, x, y, u);
+  gx_u, gy_u = g_pair;
+  gx, gy = grad(smooth_bivar, x, y);
+  lhs_adj = dj * u;
+  rhs_adj = vx * gx_u + vy * gy_u;
+  ok_bivar = close(p_j, p_v, 1.0e-12)
+    && close(lhs_adj, rhs_adj, 1.0e-11)
+    && close(gx_u, u * gx, 1.0e-11)
+    && close(gy_u, u * gy, 1.0e-11);
+  pl_j, d_loop = jvp(loop_contraction_6, 0.5, 1.0);
+  pl_v, g_loop = vjp(loop_contraction_6, 0.5, 1.0);
+  ok_loop = close(pl_j, pl_v, 1.0e-12) && close(d_loop, g_loop, 1.0e-12);
+  ok_bivar && ok_loop
+}
+
+/// Verifies 2nd-order `hvp` symmetry, `jvp(grad(f)) == hvp(f)`, and exact zero-error `rat` derivatives.
+test_hessian_symmetry_and_exact_rat_ad() -> bool {
+  x = 0.8;
+  y = -0.6;
+  hxx, hxy = hvp(smooth_bivar, x, y, 1.0, 0.0);
+  hyx, _hyy = hvp(smooth_bivar, x, y, 0.0, 1.0);
+  ok_sym = close(hxy, hyx, 1.0e-11) && close(hxx, -sin(x) * exp(0.5 * y) + 2.0 * y, 1.0e-11);
+  gx_r, gy_r = grad(exact_poly_rat, 2r, 3r);
+  hx_r, hy_r = hvp(exact_poly_rat, 2r, 3r, 1r, 0r);
+  ok_rat = gx_r == 23r && gy_r == -16r && hx_r == 36r && hy_r == 0r;
+  ok_sym && ok_rat
+}
+
+/// Verifies `#notDifferentiable` kink detection at `0.0` / ties, `kinks: #zero`, and dead-kink elision.
+test_kink_detection_zero_policy_and_dead_kink() -> bool {
+  _, jp0 = jvp(kink_l1, 0.0, 1.0);
+  _, vp0 = vjp(kink_l1, -0.0, 1.0);
+  g_pos = match grad(kink_l1, 2.5) { #notDifferentiable -> 0.0, v -> v };
+  g_zero_pol = grad(kink_l1, 0.0, kinks: #zero);
+  _, d_tie = jvp(kink_hinge, 3.0, 3.0, 1.0, 0.0);
+  d_dead = match grad(dead_kink_cubic, 0.0) { #notDifferentiable -> -1.0, v -> v };
+  d_dead2 = match grad(dead_kink_cubic, 2.0) { #notDifferentiable -> -1.0, v -> v };
+  is_kink_atom(jp0)
+    && is_kink_atom(vp0)
+    && is_kink_atom(d_tie)
+    && close(g_pos, 1.0, 1.0e-12)
+    && close(g_zero_pol, 0.0, 1.0e-12)
+    && close(d_dead, 0.0, 1.0e-12)
+    && close(d_dead2, 12.0, 1.0e-12)
+}
+
+/// Verifies symbolic `derivative` and `integral` propagation of physical SI units (`m`, `s`, `m s^-1`).
+test_symbolic_si_unit_calculus() -> bool {
+  vel_fn = derivative(kinematics_pos);
+  acc_fn = derivative(vel_fn);
+  v_at_4 = vel_fn(4.0 with units("s")) without units("m s^-1");
+  a_at_4 = acc_fn(4.0 with units("s")) without units("m s^-2");
+  pos_int = integral(vel_fn, 4.0 with units("s"), 2.0 with units("m")) without units("m");
+  close(v_at_4, 24.0, 1.0e-9) && close(a_at_4, 6.0, 1.0e-9) && close(pos_int, 50.0, 1.0e-9)
+}
+
+/// Runs all gap-closure 07 predicates and returns the count of passing suites.
+main() -> int {
+  b0 = if test_jvp_vjp_adjoint_and_loop_parity() then 1 else 0;
+  b1 = if test_hessian_symmetry_and_exact_rat_ad() then 1 else 0;
+  b2 = if test_kink_detection_zero_policy_and_dead_kink() then 1 else 0;
+  b3 = if test_symbolic_si_unit_calculus() then 1 else 0;
+  b0 + b1 + b2 + b3
+}

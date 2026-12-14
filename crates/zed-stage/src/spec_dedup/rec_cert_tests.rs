@@ -78,3 +78,35 @@ fn walk_else_default_propagate_fuel_and_corrupt_zir_fail_closed() {
         assert_eq!(bad, vec![7]);
     }
 }
+
+#[test]
+fn index_shared_entries_skips_none_zir_func() {
+    let mut entry = SpecDedupEntry {
+        id: CanonicalSpecId::Shared(0),
+        hash: CanonicalSpecHash(Digest::ZERO),
+        fact_digest: Digest::ZERO,
+        source_def: DefId(0),
+        zir_func: None,
+        surviving_params: vec![0],
+        effects: ExternalEffects::PURE,
+        facts: FactSummary::empty(),
+        is_cryptosafe: false,
+        is_sanitizer: false,
+        merged_keys: Vec::new(),
+        merged_clones: Vec::new(),
+    };
+    let mut table = crate::spec_dedup::SpecDedupTable::default();
+    table.shared_entries.push(entry.clone());
+    entry.zir_func = Some(FuncId(0));
+    table.shared_entries.push(entry);
+    let dedup = DeduplicatedSpecUnit {
+        table,
+        callsite_targets: FastHashMap::default(),
+        canonical_to_func: FastHashMap::default(),
+        clones_before: 0,
+        shared_after: 0,
+        duplicates_eliminated: 0,
+        dead_params_eliminated: 0,
+    };
+    assert_eq!(index_shared_entries(&dedup).len(), 1);
+}

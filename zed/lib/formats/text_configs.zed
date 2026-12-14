@@ -281,8 +281,7 @@ tcfg_self_check() -> int {
     [97, 44, 42, 97, 93, 10, 99, 58, 32, 91, 42, 98, 44, 42, 98, 93, 10],
   );
   s_bomb = tcfg_parse_yaml_safe(bomb, 3, 16)
-    else #yamlAliasBomb -> TcfgStats(records: 99)
-    else (#yamlSyntaxError | #yamlUnknownAlias) -> TcfgStats();
+    else #yamlAliasBomb -> TcfgStats(records: 99), (#yamlSyntaxError | #yamlUnknownAlias) -> TcfgStats();
   ini = [91, 115, 93, 13, 107, 32, 61, 32, 118, 10];
   s_ini = tcfg_parse_ini(ini) else #iniSyntaxError -> TcfgStats();
   if s_nd.records == 2 && s_bomb.records == 99 && s_ini.sections == 1 && s_ini.entries == 1 then 42 else 0

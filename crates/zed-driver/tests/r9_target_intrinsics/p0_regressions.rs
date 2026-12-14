@@ -666,8 +666,8 @@ main() -> (int, int, int, int) = {
     empty: [int] = [];
     a = pop_or_empty(xs, 255) else #empty -> xs.len();
     b = pop_or_empty(empty, 255) else #empty -> empty.len();
-    c = fueled_pop_or_empty(xs, 255) else #empty -> xs.len() else #fuelExhausted -> -1;
-    d = fueled_pop_or_empty(empty, 255) else #empty -> empty.len() else #fuelExhausted -> -1;
+    c = fueled_pop_or_empty(xs, 255) else #empty -> xs.len(), #fuelExhausted -> -1;
+    d = fueled_pop_or_empty(empty, 255) else #empty -> empty.len(), #fuelExhausted -> -1;
     (a, b, c, d)
 };
 "#;

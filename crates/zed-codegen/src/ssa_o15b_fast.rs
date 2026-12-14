@@ -341,10 +341,12 @@ fn tup_dropped_in_node(rc_plan: &ModuleRcPlan, regions: &[RegionId], tup: ValueI
         rc_plan.region(rid).is_some_and(|rp| {
             rp.node_order.iter().any(|&nid| {
                 rc_plan.node(nid).is_some_and(|nops| {
-                    nops.pre
-                        .iter()
-                        .chain(&nops.post)
-                        .any(|op| matches!(op, RcOp::Drop(v) if *v == tup))
+                    nops.pre.iter().chain(&nops.post).any(|op| match op {
+                        RcOp::Drop(v)
+                        | RcOp::TryReuse { from: v, .. }
+                        | RcOp::DropResidual { agg: v, .. } => *v == tup,
+                        _ => false,
+                    })
                 })
             })
         })

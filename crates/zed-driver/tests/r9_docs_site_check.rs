@@ -4,6 +4,9 @@
 //! embedded examples/experiments, offline/LOC hygiene, and headless Node.js
 //! verification of all interactive HTML/SVG visualizers.
 
+#[path = "docs_support/script_wrap.rs"]
+mod script_wrap;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +14,7 @@ use std::process::Command;
 
 use zed_intern::Interner;
 use zed_span::FileId;
-use zed_syntax::parse_module;
+use zed_syntax::{SyntaxMode, parse_module_with_mode};
 
 #[derive(Debug, Clone)]
 enum JsonVal {
@@ -31,35 +34,30 @@ impl JsonVal {
             _ => Err(format!("{ctx}: expected JSON object")),
         }
     }
-
     fn as_arr(&self, ctx: &str) -> Result<&[JsonVal], String> {
         match self {
             Self::Arr(items) => Ok(items),
             _ => Err(format!("{ctx}: expected JSON array")),
         }
     }
-
     fn as_str(&self, ctx: &str) -> Result<&str, String> {
         match self {
             Self::Str(s) => Ok(s),
             _ => Err(format!("{ctx}: expected JSON string")),
         }
     }
-
     fn as_num(&self, ctx: &str) -> Result<i64, String> {
         match self {
             Self::Num(n) => Ok(*n),
             _ => Err(format!("{ctx}: expected JSON integer")),
         }
     }
-
     fn as_bool(&self, ctx: &str) -> Result<bool, String> {
         match self {
             Self::Bool(b) => Ok(*b),
             _ => Err(format!("{ctx}: expected JSON boolean")),
         }
     }
-
     fn field(&self, key: &str, ctx: &str) -> Result<&JsonVal, String> {
         self.as_obj(ctx)?
             .get(key)
@@ -297,6 +295,7 @@ fn docs_site_files_exist_and_satisfy_hygiene_and_loc_budgets() -> Result<(), Str
         "https://github.com/ZedPL/zedc",
         "https://github.com/ZedPL/libzed",
         "https://github.com/ZedPL/zed-benchmarks",
+        "https://github.com/ZedPL/make-no-mistakes",
         "https://zedlang.org/",
         "https://marketplace.visualstudio.com/items?itemName=zedlang.zed",
     ];
@@ -442,8 +441,14 @@ fn docs_site_toc_bfs_curriculum_and_zed_examples_parse_cleanly() -> Result<(), S
                 .as_str("experiment.tryCode")?;
             if parse_check {
                 for (label, snippet) in [("example", ex_code), ("experiment", exp_code)] {
+                    let wrapped = script_wrap::wrap_script_for_native(snippet);
                     let mut interner = Interner::new();
-                    let out = parse_module(FileId(file_idx), snippet, &mut interner);
+                    let out = parse_module_with_mode(
+                        FileId(file_idx),
+                        &wrapped,
+                        &mut interner,
+                        SyntaxMode::DotAssign,
+                    );
                     file_idx = file_idx.saturating_add(1);
                     if !out.errors.is_empty() || out.top_decls.is_empty() {
                         parse_failures.push(format!("- `{id}` ({label}): {:?}", out.errors));

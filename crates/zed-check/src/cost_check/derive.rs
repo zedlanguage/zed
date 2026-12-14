@@ -9,7 +9,7 @@ use zed_resolve::{DefId, ResolvedUnit};
 use zed_syntax::ast::{AstArena, BinOp, DisplayExpr, Expr, ExprId, StringPart};
 
 use super::annot::SizeScope;
-use super::derive_call::{MethodDispatch, expand_method};
+use super::derive_call::{MethodDispatch, expand_method, has_user_method_candidate};
 use super::derive_finish::{
     combine_binop, expand_block, finish_arms, finish_loop, finish_seq, pop_val, push_seq,
     record_bind_step, step_compound_finish,
@@ -69,6 +69,10 @@ pub(super) enum Frame {
         call_eid: ExprId,
         lhs: ExprId,
         rhs: ExprId,
+    },
+    FinishFieldCall {
+        call_eid: ExprId,
+        receiver: ExprId,
     },
     FinishMethod {
         call_eid: ExprId,
@@ -211,16 +215,12 @@ fn expand_expr(ws: &mut WalkState<'_>, eid: ExprId) {
             }
         }
         Expr::WithFacet { base, .. } => ws.stack.push(Frame::Eval(*base)),
-        Expr::Unary { operand, .. }
-        | Expr::Is { expr: operand, .. }
-        | Expr::Field {
-            receiver: operand, ..
-        }
-        | Expr::SafeField {
-            receiver: operand, ..
-        } => {
+        Expr::Unary { operand, .. } | Expr::Is { expr: operand, .. } => {
             ws.stack.push(Frame::FinishUnary);
             ws.stack.push(Frame::Eval(*operand));
+        }
+        Expr::Field { receiver, .. } | Expr::SafeField { receiver, .. } => {
+            expand_field_expr(ws, eid, *receiver);
         }
         Expr::Binary { op, lhs, rhs } => {
             ws.stack.push(Frame::FinishBin(*op));
@@ -256,6 +256,23 @@ fn expand_expr(ws: &mut WalkState<'_>, eid: ExprId) {
         }
         other => expand_compound(ws, eid, other),
     }
+}
+
+fn expand_field_expr(ws: &mut WalkState<'_>, eid: ExprId, receiver: ExprId) {
+    let is_uq = matches!(
+        ws.resolved.expr_resolution(receiver),
+        Some(zed_resolve::Resolution::UnitQual(_))
+    );
+    let frame = if !is_uq && has_user_method_candidate(ws, eid) {
+        Frame::FinishFieldCall {
+            call_eid: eid,
+            receiver,
+        }
+    } else {
+        Frame::FinishUnary
+    };
+    ws.stack.push(frame);
+    ws.stack.push(Frame::Eval(receiver));
 }
 
 fn expand_compound(ws: &mut WalkState<'_>, eid: ExprId, expr: &Expr) {

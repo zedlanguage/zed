@@ -23,7 +23,7 @@ struct ConsumerLayout {
     idx_slot: Option<usize>,
 }
 
-fn splice_one_for_many<T: Clone>(slice: &[T], slot: usize, rep: &[T]) -> Vec<T> {
+pub(super) fn splice_one_for_many<T: Clone>(slice: &[T], slot: usize, rep: &[T]) -> Vec<T> {
     let mut out = Vec::with_capacity(slice.len().saturating_sub(1) + rep.len());
     out.extend_from_slice(&slice[..slot]);
     out.extend_from_slice(rep);
@@ -50,7 +50,7 @@ fn alloc_fresh_params(module: &mut ZirModule, rid: RegionId, facts: &[EdgeFact])
         .collect()
 }
 
-fn splice_region_params(
+pub(super) fn splice_region_params(
     module: &mut ZirModule,
     rid: RegionId,
     slot: usize,
@@ -73,7 +73,12 @@ fn splice_region_params(
     Some(fresh)
 }
 
-fn splice_node_inputs(module: &mut ZirModule, nid: NodeId, slot: usize, rep: &[ValueId]) {
+pub(super) fn splice_node_inputs(
+    module: &mut ZirModule,
+    nid: NodeId,
+    slot: usize,
+    rep: &[ValueId],
+) {
     let old = module.node_inputs(nid).unwrap_or(&[]).to_vec();
     let spliced = splice_one_for_many(&old, slot, rep);
     let span = push_value_slice(module, &spliced);
@@ -82,7 +87,7 @@ fn splice_node_inputs(module: &mut ZirModule, nid: NodeId, slot: usize, rep: &[V
     }
 }
 
-fn splice_node_outputs(
+pub(super) fn splice_node_outputs(
     module: &mut ZirModule,
     rid: RegionId,
     nid: NodeId,
@@ -279,7 +284,9 @@ pub(super) fn rewrite_producer_with_consumers(
     for (c, lay) in consumers.iter().zip(layouts.iter()) {
         dead_nodes.insert(c.outer_node);
         for (j, slot) in c.acc_slots.iter().enumerate() {
-            subst.insert(slot.caller_out, final_outs[lay.acc_start + j]);
+            if let Some(caller_out) = slot.caller_out {
+                subst.insert(caller_out, final_outs[lay.acc_start + j]);
+            }
         }
     }
     if let Some(reg) = module.regions.get_mut(prod.region) {
@@ -289,7 +296,7 @@ pub(super) fn rewrite_producer_with_consumers(
     true
 }
 
-fn rewrite_guarded_outer(
+pub(super) fn rewrite_guarded_outer(
     module: &mut ZirModule,
     rid: RegionId,
     prod_theta: NodeId,

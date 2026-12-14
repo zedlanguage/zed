@@ -1,0 +1,190 @@
+//! Single-`else` multi-arm canonical formatter Doc builders for [CanonFmt]
+//! (`zed/selfhost/syntax/format/canon_else.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/canon_else.rs
+
+import syntax.ast.{arena_pat_span};
+
+import syntax.ast.expr_ops.{ElseArm};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.format.canon_core.{
+  CanonFmt,
+  canon_begin_frame,
+  canon_end_group,
+  canon_end_nest,
+  canon_expr_end,
+  canon_expr_start,
+  canon_push_drain_between,
+  canon_push_drain_dangling,
+  canon_push_drain_leading,
+  canon_push_drain_trailing,
+  canon_push_expr,
+  canon_push_line,
+  canon_push_pat,
+  canon_push_text,
+  canon_push_trailing_comma,
+};
+
+import syntax.format.canon_trivia.{canon_has_comments_in};
+
+import syntax.format.prec.{ends_with_open_if_of, expr_prec_of, needs_brace_body_parens_of};
+
+import syntax.format.prec_const.{prec_lambda, prec_or};
+
+/// Returns the inner start byte offset of [arm] (after `else` on arm 0).
+local canon_else_arm_inner_start(c: CanonFmt, arm: ElseArm) -> int = match arm.pat {
+  #none -> canon_expr_start(c, arm.body),
+  p -> match arena_pat_span(c.arena, p) { #none -> canon_expr_start(c, arm.body), sp -> sp.start.raw },
+};
+
+/// Pushes the scrutinized base expression of an `else` clause, parenthesizing open `if` expressions.
+local canon_push_else_base(c: CanonFmt, base: ExprId) -> CanonFmt {
+  wrap_base = expr_prec_of(c.arena, base) >= prec_or() && ends_with_open_if_of(c.arena, base);
+  c1 = if wrap_base then canon_push_text(c, "(") else c;
+  c2 = canon_push_expr(c1, base, prec_or(), false);
+  if wrap_base then canon_push_text(c2, ")") else c2
+}
+
+/// Pushes one `pat -> body` `else` arm core.
+local canon_push_else_arm_core(c: CanonFmt, arm: ElseArm) -> CanonFmt {
+  c1 = match arm.pat { #none -> c, pat -> canon_push_text(canon_push_pat(c, pat), " -> ") };
+  wrap_arm = expr_prec_of(c1.arena, arm.body) >= prec_or() && needs_brace_body_parens_of(c1.arena, arm.body);
+  if wrap_arm {
+    canon_push_text(canon_push_expr(canon_push_text(c1, "("), arm.body, prec_lambda(), false), ")")
+  } else { canon_push_expr(c1, arm.body, prec_or(), false) }
+}
+
+/// Formats a braced multi-arm `else { pat1 -> body1, pat2 -> body2 }`.
+local canon_expand_else_braced(c: CanonFmt, base: ExprId, arms: [ElseArm], end_pos: int) -> CanonFmt {
+  else_start = match arms[0] else #outOfBounds -> #none { #none -> end_pos, a -> a.span.start.raw };
+  c1 = canon_push_else_base(canon_begin_frame(c), base);
+  c2 = canon_push_line(
+    canon_begin_frame(
+      canon_push_text(canon_push_drain_between(c1, canon_expr_end(c1, base), else_start), " else {"),
+    ),
+  );
+  st = loop i {
+    initial .cur = c2;
+    initial .prev_end: int | #none = #none;
+    while i < arms.len;
+    next_bound = match arms[i + 1] else #outOfBounds -> #none { #none -> end_pos, na -> na.span.start.raw };
+    ca = if i > 0 then canon_push_line(cur) else cur;
+    match arms[i] else #outOfBounds -> #none {
+      #none -> {
+        cur' = ca;
+      },
+      arm -> {
+        astart = if i == 0 then canon_else_arm_inner_start(ca, arm) else arm.span.start.raw;
+        aend = arm.span.end.raw;
+        cb = canon_push_else_arm_core(canon_push_drain_leading(ca, astart, false, prev_end, true), arm);
+        cc = if i + 1 < arms.len then canon_push_text(cb, ",") else canon_push_trailing_comma(cb);
+        cur' = canon_push_drain_trailing(cc, aend, next_bound, false);
+        prev_end' = aend;
+      },
+    };
+  };
+  c3 = canon_push_line(canon_end_nest(canon_push_drain_dangling(st.cur, end_pos, st.prev_end)));
+  canon_end_group(canon_push_text(c3, "}"))
+}
+
+/// Formats a comma-separated multi-arm `else pat1 -> body1, pat2 -> body2`.
+local canon_expand_else_comma(
+  c: CanonFmt,
+  base: ExprId,
+  arms: [ElseArm],
+  end_pos: int,
+) -> CanonFmt = match arms[0] else #outOfBounds -> #none {
+  #none -> canon_push_else_base(c, base),
+  first -> match arms[1] else #outOfBounds -> #none {
+    #none -> canon_push_else_base(c, base),
+    second -> {
+      else_start = first.span.start.raw;
+      first_start = canon_else_arm_inner_start(c, first);
+      first_end = first.span.end.raw;
+      second_start = second.span.start.raw;
+      c1 = canon_begin_frame(canon_push_else_base(canon_begin_frame(c), base));
+      c2 = canon_begin_frame(
+        canon_push_text(
+          canon_push_line(canon_push_drain_between(c1, canon_expr_end(c1, base), else_start)),
+          "else ",
+        ),
+      );
+      c3 = canon_push_text(
+        canon_push_else_arm_core(canon_push_drain_between(c2, else_start, first_start), first),
+        ",",
+      );
+      c4 = canon_begin_frame(canon_push_drain_trailing(c3, first_end, second_start, false));
+      c5 = loop {
+        initial i = 1;
+        initial .cur = c4;
+        initial prev_end: int | #none = first_end;
+        while i < arms.len;
+        next_bound = match arms[i + 1] else #outOfBounds -> #none {
+          #none -> end_pos,
+          na -> na.span.start.raw,
+        };
+        match arms[i] else #outOfBounds -> #none {
+          #none -> {
+            i' = i + 1;
+          },
+          arm -> {
+            astart = arm.span.start.raw;
+            aend = arm.span.end.raw;
+            ca = canon_push_else_arm_core(
+              canon_push_drain_leading(canon_push_line(cur), astart, false, prev_end, true),
+              arm,
+            );
+            cur' = if i + 1 < arms.len {
+              canon_push_drain_trailing(canon_push_text(ca, ","), aend, next_bound, false)
+            } else { ca };
+            prev_end' = aend;
+            i' = i + 1;
+          },
+        };
+      }.cur;
+      canon_end_group(canon_end_nest(canon_end_group(canon_end_nest(c5))))
+    },
+  },
+};
+
+/// Formats a single-`else` expression (single-arm, comma-separated multi-arm, or braced multi-arm).
+///
+/// Mirrors `CanonFmt::expand_else`.
+///
+/// ## Params
+/// - [c]: Canonical formatter state.
+/// - [base]: Scrutinized expression handle.
+/// - [arms]: Ordered failure-handler arms.
+/// - [end_pos]: End byte offset of the `else` expression span.
+/// - [in_match_arm]: `true` when directly inside an unparenthesized `match` arm body.
+///
+/// ## Returns
+/// Updated canonical formatter state.
+canon_expand_else(
+  c: CanonFmt,
+  base: ExprId,
+  arms: [ElseArm],
+  end_pos: int,
+  in_match_arm: bool,
+) -> CanonFmt = match arms[0] else #outOfBounds -> #none {
+  #none -> canon_push_else_base(c, base),
+  first -> {
+    last_end = match arms[arms.len - 1] else #outOfBounds -> #none { #none -> end_pos, a -> a.span.end.raw };
+    has_dangling = end_pos > last_end && canon_has_comments_in(c, last_end, end_pos);
+    if arms.len >= 2 && in_match_arm || has_dangling {
+      canon_expand_else_braced(c, base, arms, end_pos)
+    } else if arms.len == 1 {
+      else_start = first.span.start.raw;
+      inner_start = canon_else_arm_inner_start(c, first);
+      c1 = canon_begin_frame(canon_push_else_base(canon_begin_frame(c), base));
+      c2 = canon_push_text(
+        canon_push_line(canon_push_drain_between(c1, canon_expr_end(c1, base), else_start)),
+        "else ",
+      );
+      c3 = canon_push_else_arm_core(canon_push_drain_between(c2, else_start, inner_start), first);
+      canon_end_group(canon_end_nest(c3))
+    } else { canon_expand_else_comma(c, base, arms, end_pos) }
+  },
+};

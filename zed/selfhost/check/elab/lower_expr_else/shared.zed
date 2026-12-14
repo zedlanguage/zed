@@ -4,7 +4,7 @@
 
 import intern.interner.{SymId};
 
-import syntax.ast.{AstArena, arena_pat};
+import syntax.ast.{AstArena, arena_pat, arena_ty};
 
 import syntax.ast.expr_ops.{ElseArm};
 
@@ -63,5 +63,9 @@ local extract_atom_payload_binders(ast: AstArena, ordered: [PatId]) -> [(PatId, 
 /// Returns `true` when [arm] has a wildcard or missing failure pattern.
 else_arm_is_default(ast: AstArena, arm: ElseArm) -> bool = match arm.pat {
   #none -> true,
-  pid -> arena_pat(ast, pid) is #wild,
+  pid -> match arena_pat(ast, pid) {
+    #wild -> true,
+    #is(pi) -> pi.binder is #none && arena_ty(ast, pi.ty) is #anyAtom,
+    _ -> false,
+  },
 };

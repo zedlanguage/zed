@@ -35,7 +35,7 @@ import stage1_driver.parse_for_lam.{
   step_start_paren_lambda,
 };
 
-import stage1_driver.parse_frames.{PFrame, PMach, emit_expr, pop_expr};
+import stage1_driver.parse_frames.{PFrame, PMach, emit_expr, fp_looks_like_else_arm, pop_expr};
 
 import stage1_driver.parse_match.{fp_parse_pat, step_match_else_frames};
 
@@ -233,20 +233,18 @@ local step_dot_suffix(m: PMach, min_prec: int, stop_brace: bool) -> PMach | Comp
   }
 }
 
-/// Parses `else #atom -> fallback` or wildcard `else` fallback when at `min_prec == 0` in `#afterAtom`.
+/// Parses single-`else` failure arms (`else pat -> body, ...` or `else { pat -> body, ... }`).
 local step_else_tail(m: PMach, min_prec: int, stop_brace: bool) -> PMach | CompileErr {
   p = m.p;
   sp = fp_span(p);
-  k1 = fp_tok_at(p, 1).kind;
-  is_atom_or_wild = match k1 {
-    #atom(_) -> true,
-    #underscore -> match fp_tok_at(p, 2).kind { #arrow -> true, _ -> false },
-    _ -> false,
-  };
-  if min_prec == 0 && is_atom_or_wild {
+  is_braced = !stop_brace
+    && match fp_tok_at(p, 1).kind { #lBrace -> true, _ -> false }
+    && fp_looks_like_else_arm(p, 2);
+  if min_prec == 0 && (is_braced || fp_looks_like_else_arm(p, 1)) {
+    p_pat = if is_braced then fp_bump(fp_bump(p)) else fp_bump(p);
     match pop_expr(m) {
       #err(e) -> #err(e),
-      (es, base) -> match fp_parse_pat(fp_bump(p)) {
+      (es, base) -> match fp_parse_pat(p_pat) {
         #err(e) -> #err(e),
         (p2, pid) -> match fp_cur(p2) {
           #arrow -> m with {
@@ -254,10 +252,10 @@ local step_else_tail(m: PMach, min_prec: int, stop_brace: bool) -> PMach | Compi
             exprs = es,
             frames = m.frames
               .push(#afterAtom(min_prec, stop_brace))
-              .push(#elseArmBody(sp, base, [], pid, sp))
-              .push(#expr(1, stop_brace)),
+              .push(#elseArmBody(sp, base, [], pid, sp, is_braced, stop_brace))
+              .push(#expr(1, if is_braced then false else stop_brace)),
           },
-          k -> err_parse("expected `->` after `else` atom pattern, found `" ++ tok_describe(k) ++ "`"),
+          k -> err_parse("expected `->` after `else` pattern, found `" ++ tok_describe(k) ++ "`"),
         },
       },
     }
@@ -417,7 +415,7 @@ local step_pmach(m: PMach, frame: PFrame) -> PMach | CompileErr = match frame {
   #matchArmNext(_, _, _) -> step_match_else_frames(m, frame),
   #matchArmGuard(_, _, _, _, _) -> step_match_else_frames(m, frame),
   #matchArmBody(_, _, _, _, _, _) -> step_match_else_frames(m, frame),
-  #elseArmBody(_, _, _, _, _) -> step_match_else_frames(m, frame),
+  #elseArmBody(_, _, _, _, _, _, _) -> step_match_else_frames(m, frame),
   _ -> step_ctrl_frames(m, frame),
 };
 

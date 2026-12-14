@@ -2,7 +2,7 @@
 
 use zed_span::Span;
 
-use crate::ast::{Pat, PatField, PatId, RangeKind};
+use crate::ast::{Pat, PatField, PatId, RangeKind, Type};
 use crate::parser::{MAX_PAT_DEPTH, Parser};
 use crate::token::{Keyword, TokenKind};
 
@@ -18,6 +18,17 @@ impl Parser<'_> {
             TokenKind::Underscore => {
                 self.bump();
                 self.arena.alloc_pat(Pat::Wild, tok.span)
+            }
+            TokenKind::WildAtom => {
+                self.bump();
+                let any_atom = self.arena.alloc_type(Type::AnyAtom, tok.span);
+                self.arena.alloc_pat(
+                    Pat::Is {
+                        binder: None,
+                        ty: any_atom,
+                    },
+                    tok.span,
+                )
             }
             TokenKind::Kw(Keyword::True) => {
                 self.bump();

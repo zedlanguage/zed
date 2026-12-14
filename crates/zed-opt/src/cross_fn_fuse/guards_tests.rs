@@ -1,6 +1,6 @@
 //! Downstream High-ZIR Weld fallback, atomic rollback-on-miss, bare-`Theta`
-//! + `where`-filter hoisting, and fail-closed negative-control unit tests for
-//! [`super`] (`Wave O24`).
+//! with `where`-filter hoisting, and fail-closed negative-control unit tests
+//! for [`super`] (`Wave O24`).
 
 #![forbid(unsafe_code)]
 

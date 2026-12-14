@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 zed-check = { path = "../../../../crates/zed-check" }
 zed-diag = { path = "../../../../crates/zed-diag" }
+zed-ds = { path = "../../../../crates/zed-ds" }
 zed-hash = { path = "../../../../crates/zed-hash" }
 zed-intern = { path = "../../../../crates/zed-intern" }
 zed-kernel = { path = "../../../../crates/zed-kernel" }

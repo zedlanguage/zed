@@ -14,7 +14,7 @@ import ir.{IR_CMP, TY_I64};
 
 import span.types.{span_synthetic};
 
-import syntax.ast.{arena_pat};
+import syntax.ast.{arena_pat, arena_ty};
 
 import syntax.ast.expr_ops.{ElseArm, MatchArm};
 
@@ -173,8 +173,17 @@ local step_else_arm_start(ro: LowerRo, m: Machine, ef: ElseFrame) -> Machine
     #outOfBounds -> err_lower("else arm index out of bounds"),
     arm -> match arm.pat {
       #none -> err_lower("missing pattern in `else`"),
-      pid -> match arena_pat(ro.arena, pid) {
-        #wild -> {
+      pid -> {
+        pnode = arena_pat(ro.arena, pid);
+        is_wild = match pnode {
+          #wild -> true,
+          #is(pi) -> match pi.binder {
+            #none -> match arena_ty(ro.arena, pi.ty) { #anyAtom -> true, _ -> false },
+            _ -> false,
+          },
+          _ -> false,
+        };
+        if is_wild {
           (b0, z) = irb_const_i64(m.st.b, 0);
           (b1, hit) = irb_emit(b0, IR_CMP, TY_I64, tv, z, CC_NE, 0, 0);
           fb_blk = b1.block_start.len;
@@ -192,34 +201,44 @@ local step_else_arm_start(ro: LowerRo, m: Machine, ef: ElseFrame) -> Machine
             },
             frames = m.frames.push(#elseFbDone(ef2)).push(#eval(arm.body, ef.in_tail)),
           }
-        },
-        #atom(pa) -> {
-          anm = interner_resolve_or_empty(ro.it, pa.name);
-          (b0, tc) = irb_const_i64(m.st.b, atom_tag_id(anm));
-          (b1, hit) = irb_emit(b0, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
-          fb_blk = b1.block_start.len;
-          (b2, br_idx) = irb_emit_br_placeholder(b1, hit, fb_blk);
-          (b3, _fb) = irb_open_block(b2);
-          match bind_pat_vars_deep(ro, Emit(b: b3, exts: m.st.exts), ef.base_env, ef.cur_scrut, pid, Set()) {
-            #err(e) -> #err(e),
-            bvr -> {
-              ok_ty = strip_atom_from_type(ro, bty, anm);
-              ef2 = ef with { idx = ef.idx + 1, cur_scrut = #tagged(tv, pv, ok_ty), next_br = br_idx };
-              m with {
-                st = m.st with {
-                  b = bvr.em.b,
-                  exts = bvr.em.exts,
-                  env = bvr.env,
-                  primed = ef.base_primed,
-                  primed_written = ef.base_written,
-                  terminated = false,
+        } else {
+          match pnode {
+            #atom(pa) -> {
+              anm = interner_resolve_or_empty(ro.it, pa.name);
+              (b0, tc) = irb_const_i64(m.st.b, atom_tag_id(anm));
+              (b1, hit) = irb_emit(b0, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
+              fb_blk = b1.block_start.len;
+              (b2, br_idx) = irb_emit_br_placeholder(b1, hit, fb_blk);
+              (b3, _fb) = irb_open_block(b2);
+              match bind_pat_vars_deep(
+                ro,
+                Emit(b: b3, exts: m.st.exts),
+                ef.base_env,
+                ef.cur_scrut,
+                pid,
+                Set(),
+              ) {
+                #err(e) -> #err(e),
+                bvr -> {
+                  ok_ty = strip_atom_from_type(ro, bty, anm);
+                  ef2 = ef with { idx = ef.idx + 1, cur_scrut = #tagged(tv, pv, ok_ty), next_br = br_idx };
+                  m with {
+                    st = m.st with {
+                      b = bvr.em.b,
+                      exts = bvr.em.exts,
+                      env = bvr.env,
+                      primed = ef.base_primed,
+                      primed_written = ef.base_written,
+                      terminated = false,
+                    },
+                    frames = m.frames.push(#elseFbDone(ef2)).push(#eval(arm.body, ef.in_tail)),
+                  }
                 },
-                frames = m.frames.push(#elseFbDone(ef2)).push(#eval(arm.body, ef.in_tail)),
               }
             },
+            _ -> step_else_non_atom_pat(ro, m, ef, tv, pv, bty, pid, arm.body),
           }
-        },
-        _ -> step_else_non_atom_pat(ro, m, ef, tv, pv, bty, pid, arm.body),
+        }
       },
     },
   },

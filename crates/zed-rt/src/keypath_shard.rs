@@ -9,8 +9,7 @@ use crate::keypath_fmt::format_word_diag;
 use crate::memo::{FactAddr, FactDomain, FactHasher, canonical_f64_key_bits};
 use crate::word::Word;
 
-/// Computes the deterministic shard index matching `zed_kernel::KeyPath::shard_for_prefix`
-/// bit-for-bit using `FactHasher(FactDomain::Value)` and `0xA1` keypath framing.
+/// Computes deterministic `KeyPath::shard_for_prefix` via `FactHasher(Value)` (`0xA1`).
 pub(crate) fn compute_keypath_shard(
     heap: &RtHeap,
     kp: Word,
@@ -222,30 +221,7 @@ fn enter_hash_heap_word(
                 work.push(HashTask::Enter(item));
             }
         }
-        ObjTag::Range => {
-            let body = heap.range_body_inner(w)?;
-            let mut h = FactHasher::new(FactDomain::Value);
-            h.write_variant(11, |hh| {
-                if (body.flags & RANGE_FLAG_OPEN) != 0 {
-                    hh.write_tag(1);
-                    hash_i64_canon(hh, body.start);
-                } else {
-                    let last = if (body.flags & RANGE_FLAG_INCLUSIVE) != 0 {
-                        body.end
-                    } else {
-                        body.end.saturating_sub(1)
-                    };
-                    if body.start <= last {
-                        hh.write_tag(2);
-                        hash_i64_canon(hh, body.start);
-                        hash_i64_canon(hh, last);
-                    } else {
-                        hh.write_tag(0);
-                    }
-                }
-            });
-            results.push(h.finish());
-        }
+        ObjTag::Range => results.push(hash_range_word(heap, w)?),
         _ => {
             let mut h = FactHasher::new(FactDomain::Value);
             h.write_tag(14);
@@ -253,6 +229,31 @@ fn enter_hash_heap_word(
         }
     }
     Ok(())
+}
+
+fn hash_range_word(heap: &RtHeap, w: Word) -> Result<FactAddr, RtError> {
+    let body = heap.range_body_inner(w)?;
+    let mut h = FactHasher::new(FactDomain::Value);
+    h.write_variant(11, |hh| {
+        if (body.flags & RANGE_FLAG_OPEN) != 0 {
+            hh.write_tag(1);
+            hash_i64_canon(hh, body.start);
+        } else {
+            let last = if (body.flags & RANGE_FLAG_INCLUSIVE) != 0 {
+                body.end
+            } else {
+                body.end.saturating_sub(1)
+            };
+            if body.start <= last {
+                hh.write_tag(2);
+                hash_i64_canon(hh, body.start);
+                hash_i64_canon(hh, last);
+            } else {
+                hh.write_tag(0);
+            }
+        }
+    });
+    Ok(h.finish())
 }
 
 fn push_seq_hash(items: &[Word], work: &mut Vec<HashTask>) {
@@ -408,5 +409,91 @@ fn format_word_path(heap: &RtHeap, keys: &[Word]) -> Result<String, RtError> {
 }
 
 #[cfg(test)]
-#[path = "keypath_shard_tests.rs"]
-mod tests;
+mod closure_tests {
+    use super::*;
+    #[test]
+    fn compute_keypath_shard_covers_scalars_and_zero_shard_count() {
+        let heap = RtHeap::new();
+        assert_eq!(
+            compute_keypath_shard(&heap, Word::int(1), 1, 0).ok(),
+            Some(0)
+        );
+        assert!(compute_keypath_shard(&heap, Word::unit(), 1, 16).is_ok());
+        assert!(compute_keypath_shard(&heap, Word::bool(true), 1, 16).is_ok());
+        assert!(compute_keypath_shard(&heap, Word::bool(false), 1, 16).is_ok());
+        assert!(compute_keypath_shard(&heap, Word::int(-99), 1, 16).is_ok());
+        assert!(compute_keypath_shard(&heap, Word::int(0), 1, 16).is_ok());
+        assert!(compute_keypath_shard(&heap, Word::f64(0.0), 1, 16).is_ok());
+        assert!(compute_keypath_shard(&heap, Word::f64(-0.0), 1, 16).is_ok());
+        assert!(compute_keypath_shard(&heap, Word::f64(f64::NAN), 1, 16).is_ok());
+        assert!(compute_keypath_shard(&heap, Word::atom(12), 1, 16).is_ok());
+        assert!(compute_keypath_shard(&heap, Word::f64(0.0), 1, 64).is_ok());
+        assert!(compute_keypath_shard(&heap, Word::int(7), 0, 16).is_ok());
+        assert!(collect_keypath_entries(&heap, Word::int(7)).is_err());
+        let mut heap = RtHeap::new();
+        let s_sm = heap.alloc_rope_str("abc").ok().unwrap_or(Word::unit());
+        let b_sm = heap.alloc_bytes(b"xy").ok().unwrap_or(Word::unit());
+        let bi_p = heap
+            .alloc_bigint(1, &[123_456])
+            .ok()
+            .unwrap_or(Word::unit());
+        let bi_n = heap
+            .alloc_bigint(-1, &[123_456])
+            .ok()
+            .unwrap_or(Word::unit());
+        assert!(compute_keypath_shard(&heap, s_sm, 1, 32).is_ok());
+        assert!(compute_keypath_shard(&heap, b_sm, 1, 32).is_ok());
+        assert!(compute_keypath_shard(&heap, bi_p, 1, 32).is_ok());
+        assert!(compute_keypath_shard(&heap, bi_n, 1, 32).is_ok());
+        assert!(compute_keypath_shard(&heap, s_sm, 4, 32).is_ok());
+        assert!(compute_keypath_shard(&heap, b_sm, 4, 32).is_ok());
+        let fi = heap
+            .alloc_flat_i64(&[10, 20, 30], 4)
+            .ok()
+            .unwrap_or(Word::unit());
+        let ff = heap
+            .alloc_flat_f64(&[1.5, 2.5], 4)
+            .ok()
+            .unwrap_or(Word::unit());
+        let ls = heap
+            .alloc_rope_str("long-heap-rope-string-over-14-bytes")
+            .ok()
+            .unwrap_or(Word::unit());
+        let lb = heap
+            .alloc_bytes(b"long-heap-bytes-over-14-bytes")
+            .ok()
+            .unwrap_or(Word::unit());
+        assert!(compute_keypath_shard(&heap, fi, 2, 32).is_ok());
+        assert!(compute_keypath_shard(&heap, ff, 2, 32).is_ok());
+        assert!(compute_keypath_shard(&heap, ls, 1, 32).is_ok());
+        assert!(compute_keypath_shard(&heap, lb, 1, 32).is_ok());
+        assert!(compute_keypath_shard(&heap, fi, 0, 32).is_ok());
+        assert!(compute_keypath_shard(&heap, ff, 0, 32).is_ok());
+        assert_eq!(
+            collect_keypath_entries(&heap, fi).ok().map(|v| v.len()),
+            Some(3)
+        );
+        assert_eq!(
+            collect_keypath_entries(&heap, ff).ok().map(|v| v.len()),
+            Some(2)
+        );
+        let _ = collect_keypath_entries(&heap, ls);
+        let _ = collect_keypath_entries(&heap, lb);
+        assert_eq!(compute_keypath_shard(&heap, fi, 1, 1).ok(), Some(0));
+        assert_eq!(compute_keypath_shard(&heap, ff, 1, 1).ok(), Some(0));
+        assert_eq!(compute_keypath_shard(&heap, ls, 1, 1).ok(), Some(0));
+        assert_eq!(compute_keypath_shard(&heap, lb, 1, 1).ok(), Some(0));
+        assert_eq!(compute_keypath_shard(&heap, bi_p, 1, 1).ok(), Some(0));
+        assert_eq!(compute_keypath_shard(&heap, bi_n, 1, 1).ok(), Some(0));
+        assert_eq!(compute_keypath_shard(&heap, s_sm, 1, 1).ok(), Some(0));
+        assert_eq!(compute_keypath_shard(&heap, b_sm, 1, 1).ok(), Some(0));
+        assert_eq!(
+            compute_keypath_shard(&heap, Word::int(0), 1, 1).ok(),
+            Some(0)
+        );
+        assert_eq!(
+            compute_keypath_shard(&heap, Word::bool(true), 1, 1).ok(),
+            Some(0)
+        );
+    }
+}

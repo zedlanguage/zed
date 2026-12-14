@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod container;
 mod contract;
 mod normalize;
 mod normalize_cmp;
@@ -41,6 +42,9 @@ use crate::env::TypeEnv;
 use crate::infer::{CheckInputs, CheckMode, FnContext, check_expr_iter};
 use crate::lit::{RangeSpec, lower_range_refinement};
 
+pub(crate) use self::container::{
+    check_container_extra, check_refined_fn_value_escape, propagate_container_refinement,
+};
 pub use self::contract::{
     InterfaceContract, InterfaceFieldContract, ProviderField, ProviderModel,
     check_provider_conformance, validate_interface_defaults,
@@ -92,6 +96,8 @@ pub(crate) struct ExtraRefinement {
     pub(crate) den_domain: Option<IntDomain>,
     pub(crate) where_clauses: Vec<WhereClauseCheck>,
     pub(crate) field_refines: BTreeMap<Vec<SymId>, ExtraRefinement>,
+    pub(crate) elem_refine: Option<Box<ExtraRefinement>>,
+    pub(crate) tuple_refines: BTreeMap<usize, ExtraRefinement>,
 }
 
 impl ExtraRefinement {
@@ -103,6 +109,8 @@ impl ExtraRefinement {
             && self.den_domain.is_none()
             && self.where_clauses.is_empty()
             && self.field_refines.is_empty()
+            && self.elem_refine.is_none()
+            && self.tuple_refines.is_empty()
     }
 
     #[must_use]
@@ -114,6 +122,8 @@ impl ExtraRefinement {
             den_domain: self.den_domain.clone(),
             where_clauses: self.where_clauses.clone(),
             field_refines: BTreeMap::new(),
+            elem_refine: None,
+            tuple_refines: BTreeMap::new(),
         }
     }
 
@@ -135,21 +145,8 @@ impl ExtraRefinement {
         true
     }
 
-    pub(crate) fn merge(&mut self, mut other: Self) -> bool {
-        let other_fields = std::mem::take(&mut other.field_refines);
-        if !self.merge_scalar(other) {
-            return false;
-        }
-        for (path, fex) in other_fields {
-            if let Some(prev) = self.field_refines.get_mut(&path) {
-                if !prev.merge_scalar(fex) {
-                    return false;
-                }
-            } else {
-                self.field_refines.insert(path, fex);
-            }
-        }
-        true
+    pub(crate) fn merge(&mut self, other: Self) -> bool {
+        self::container::merge_extra_refinement(self, other)
     }
 }
 
@@ -416,6 +413,7 @@ pub fn check_bind_refinement(
     if let Some(ref ex) = ann_ex {
         check_extra_refinement(env, inputs, ex, val_expr, val_ty, vspan, ann_span);
     }
+    check_refined_fn_value_escape(env, inputs, val_expr, vspan, ann_span);
     if let Some(def_id) = bind_def
         && let Some(ex) = ann_ex.or_else(|| resolve_expr_extra_refinement(env, inputs, val_expr))
     {
@@ -455,6 +453,7 @@ pub fn check_fn_ret_refinement(
     {
         check_extra_refinement(env, inputs, &ex, body, body_ty, body_span, Some(ret_span));
     }
+    check_refined_fn_value_escape(env, inputs, body, body_span, Some(ret_span));
 }
 
 /// Propagates a lowered type-alias's [`ExtraRefinement`] to `alias_def` and `use_tid`,

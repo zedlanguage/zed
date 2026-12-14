@@ -1,12 +1,8 @@
-//! Native unit tests for `zed-playground-wasm` covering `lib.rs`, `json.rs`,
-//! `ad.rs`, and `prelude.rs`.
+//! Native unit tests for `zed-playground-wasm` covering `lib.rs`, `ad.rs`,
+//! and `prelude.rs`. (JSON + unwrapped script + inspector tests live in `inspect_tests.rs`.)
 
-use std::collections::BTreeMap;
-
-use zed_diag::{DiagDoc, Label, Severity};
 use zed_intern::Interner;
-use zed_kernel::{Closure, FamilyId, Value};
-use zed_span::{BytePos, FileId, SourceMap, Span};
+use zed_span::{FileId, SourceMap, Span};
 use zed_zir::{FuncId, ZirAdKind, ZirAdSite};
 
 use super::*;
@@ -160,15 +156,25 @@ main(m: MainArgs) -> { result: int, label: Utf8String } {
         &mut empty_bag,
     );
     assert!(empty_bag.has_errors(), "expected E_ERASED_FLOW refusal");
-    let inlays = collect_top_inlays(&e_staged, &e_int, 100);
+    let mapper = span_map::SpanMapper::identity(100);
+    let inlays = collect_top_inlays(&e_staged, &e_int, &mapper, false);
     assert!(
         inlays.iter().all(|s| !s.starts_with("__zed_")),
         "{inlays:?}"
     );
     let mut sm = SourceMap::new();
-    let _ = sm.add_file_raw("p.zed", "main() -> int = 1;\n");
+    let fid = sm
+        .add_file_raw("p.zed", "main() -> int = 1;\n")
+        .expect("file");
     e_staged.elaborated = None;
-    let no_elab = execute_staged_main(&e_staged, &mut e_int, &inlays, &empty_bag, &sm);
+    let inp = UserInspectInput {
+        user_source: "main() -> int = 1;\n",
+        user_sources: &sm,
+        user_file: fid,
+        effective_src: "main() -> int = 1;\n",
+        mapper: &mapper,
+    };
+    let no_elab = execute_staged_main(&e_staged, &mut e_int, &inlays, &empty_bag, &inp);
     assert!(no_elab.contains("no executable body"), "{no_elab}");
 
     // 6. Runtime evaluation error path (tight infinite loop hits fuel budget quickly).
@@ -477,132 +483,4 @@ main() -> int = popcount(7i64) + abs(val_bind);
     let iface = zed_resolve::build_embedded_prelude_interface();
     let empty_set = std::collections::BTreeSet::new();
     assert!(prelude::compute_mangled(&iface, &[u32::MAX], &empty_set, &empty_set).is_empty());
-}
-
-#[test]
-fn json_formatters_and_diagnostic_encoders_cover_all_value_variants_and_escapes() {
-    let mut interner = Interner::new();
-    let k_ok = interner.intern("ok");
-    let k_some = interner.intern("some");
-    let k_a = interner.intern("a");
-    let k_res = interner.intern("result");
-
-    // 1. JSON string escapes including control chars.
-    let mut esc = String::new();
-    json::push_json_str(&mut esc, "\"\\\n\r\t\x07abc");
-    assert_eq!(esc, "\"\\\"\\\\\\n\\r\\t\\u0007abc\"");
-
-    // 2. End-to-end evaluation covering Int, BigInt (`1 << 70`), Rat, F64 (whole, frac, 1e20, NaN,
-    //    +inf, -inf), Range, Closure, and Seq/Map Families through `format_surface`/`format_canonical`.
-    let val_progs = [
-        "main() = (42, 2 ^ 70, 1r / 3r, 2.0, 2.5, 1.0e20);",
-        "main() = (0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0);",
-        "f(x: int) -> int = x;\nmain() = (f, 0..<5, [1, 2], { \"a\" -> 1 });",
-    ];
-    for src in val_progs {
-        let out = evaluate_source(src, true);
-        assert!(out.contains("\"ok\":true"), "{src}\n=> {out}");
-    }
-
-    // 3. Direct `Value` variants covering every remaining branch in `json.rs`.
-    let empty_rec = BTreeMap::new();
-    let mut rec = BTreeMap::new();
-    rec.insert(k_res, Value::Bool(true));
-    rec.insert(k_a, Value::Str("txt".to_owned()));
-
-    let mut map_fam = BTreeMap::new();
-    map_fam.insert(Value::Str("k".to_owned()), Value::Bool(true));
-
-    let closure = Value::Closure(Closure {
-        params: Vec::new(),
-        body: zed_kernel::TermId(0),
-        captures: BTreeMap::new(),
-    });
-    let values = [
-        Value::Unit,
-        Value::Bool(true),
-        Value::Bool(false),
-        Value::Str("hi".to_owned()),
-        Value::Bytes(vec![1, 2, 3]),
-        Value::Atom {
-            name: k_ok,
-            payload: Vec::new(),
-        },
-        Value::Atom {
-            name: k_some,
-            payload: vec![Value::Bool(true)],
-        },
-        Value::Tuple(vec![Value::Bool(true), Value::Bool(false)]),
-        Value::Record(empty_rec),
-        Value::Record(rec),
-        Value::KeyPath(vec![Value::Str("x".to_owned())]),
-        Value::IntervalSet(vec![(3, 3), (5, 9)]),
-        Value::Family(BTreeMap::new()),
-        Value::Family(map_fam),
-        closure,
-        Value::Lazy(FamilyId(0)),
-        Value::UnboundKey,
-    ];
-    let mut sources = SourceMap::new();
-    let fid = sources
-        .add_file_raw("t.zed", "main() = 1;\n")
-        .expect("file");
-    let sp = Span::new(fid, BytePos(0), BytePos(4));
-
-    let diags = vec![
-        DiagDoc::error("E_TEST", sp, "err msg"),
-        DiagDoc::warning("W_TEST", sp, "warn msg"),
-        DiagDoc::remark("R_TEST", sp, "remark msg"),
-        DiagDoc {
-            code: "N_TEST".into(),
-            severity: Severity::Note,
-            headline: "note msg".to_owned(),
-            labels: vec![Label {
-                span: sp,
-                message: "sec".to_owned(),
-                primary: false,
-            }],
-            derivation: Vec::new(),
-            notes: Vec::new(),
-            repairs: Vec::new(),
-            active_constraints: Vec::new(),
-            target_blocker: None,
-        },
-        DiagDoc {
-            code: "E_NOLBL".into(),
-            severity: Severity::Error,
-            headline: "no label".to_owned(),
-            labels: Vec::new(),
-            derivation: Vec::new(),
-            notes: Vec::new(),
-            repairs: Vec::new(),
-            active_constraints: Vec::new(),
-            target_blocker: None,
-        },
-    ];
-    for v in &values {
-        let s = json::format_surface(v, &interner);
-        let c = json::format_canonical(v, &interner);
-        assert!(!s.is_empty() && !c.is_empty());
-        let enc = json::encode_success(
-            v,
-            "out",
-            &["a: int".to_owned(), "b: int".to_owned()],
-            &diags,
-            &sources,
-            &interner,
-        );
-        assert!(enc.contains("\"ok\":true"), "{enc}");
-    }
-    let err_with_src = json::encode_error("boom", &diags, Some(&sources));
-    assert!(
-        err_with_src.contains("\"severity\":\"warning\""),
-        "{err_with_src}"
-    );
-    assert!(
-        err_with_src.contains("\"severity\":\"note\""),
-        "{err_with_src}"
-    );
-    let err_no_src = json::encode_error("boom", &[], None);
-    assert!(err_no_src.contains("\"diagnostics\":[]"), "{err_no_src}");
 }

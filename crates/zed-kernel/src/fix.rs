@@ -220,12 +220,18 @@ impl EvalSession<'_, '_> {
     }
 
     pub(crate) fn insert_defined_entry(&mut self, fix_id: FamilyId, key: Value, val: Value) {
+        let mut inserted = false;
         if let Some(LazyFamilyNode::DefinednessFix { defined, .. }) = self.families.get_mut(fix_id)
-            && defined.insert(key.clone(), val).is_none()
-            && self.tx_journal_depth > 0
+            && defined.insert(key.clone(), val.clone()).is_none()
         {
-            self.cache_journal
-                .push(CacheUndo::FixDefinedInsert(fix_id, key));
+            inserted = true;
+            if self.tx_journal_depth > 0 {
+                self.cache_journal
+                    .push(CacheUndo::FixDefinedInsert(fix_id, key.clone()));
+            }
+        }
+        if inserted && self.value_trace.is_some() {
+            self.trace_definedness_commit(fix_id, &key, &val);
         }
     }
 

@@ -26,7 +26,7 @@ import domains.product.{
   idom_top,
 };
 
-import intern.interner.{StringInterner};
+import intern.interner.{StringInterner, interner_get};
 
 import span.types.{Span};
 
@@ -38,6 +38,7 @@ import types.arena_ctors.{
   arena_array,
   arena_array_len,
   arena_float,
+  arena_atom,
   arena_int_domain,
   arena_int_interval,
   arena_int_singleton,
@@ -248,7 +249,10 @@ local synth_int_mod(env: TypeEnv, input: BinOpInput, dl: IntDomain, dr: IntDomai
 }
 
 /// Synthesizes integer arithmetic (`+`, `-`, `*`, `/`, `div`, `mod`, `^`) with division-by-zero proofs.
-local synth_int_arith(env: TypeEnv, input: BinOpInput, lhs: TypeId, rhs: TypeId) -> (TypeEnv, TypeId) {
+local synth_int_arith(env: TypeEnv, it: StringInterner, input: BinOpInput, lhs: TypeId, rhs: TypeId) -> (
+  TypeEnv,
+  TypeId,
+) {
   dl = match extract_int_domain(env.arena, lhs) { #none -> idom_top(), d -> d };
   dr = match extract_int_domain(env.arena, rhs) { #none -> idom_top(), d -> d };
   match input.op {
@@ -267,18 +271,39 @@ local synth_int_arith(env: TypeEnv, input: BinOpInput, lhs: TypeId, rhs: TypeId)
     #div -> synth_int_div(env, input, dl, dr, rhs),
     #intDiv -> synth_int_div(env, input, dl, dr, rhs),
     #mod -> synth_int_mod(env, input, dl, dr, rhs),
-    #pow -> match iv_as_singleton(dr.interval) {
-      #none -> {
-        r = synth_int_pow_arena(env.arena, dl.interval, dr.interval);
-        (env with { arena = r.arena }, r.id)
-      },
-      ev -> if ev >= 0 && ev <= 256 {
-        r = arena_int_domain(env.arena, idom_pow(dl, ev));
-        (env with { arena = r.arena }, r.id)
-      } else {
-        r = synth_int_pow_arena(env.arena, dl.interval, dr.interval);
-        (env with { arena = r.arena }, r.id)
-      },
+    #pow -> {
+      nn_iv = iv_at_least(0);
+      nn_r = arena_int_interval(env.arena, nn_iv);
+      e0 = env with { arena = nn_r.arena };
+      proved_nn = env_is_subtype(e0, rhs, nn_r.id);
+      nn_dr = iv_meet(dr.interval, nn_iv);
+      (e1, base) = if iv_is_empty(nn_dr) { (e0, e0.arena.never) } else {
+        match iv_as_singleton(nn_dr) {
+          #none -> {
+            r = synth_int_pow_arena(e0.arena, dl.interval, nn_dr);
+            (e0 with { arena = r.arena }, r.id)
+          },
+          ev -> if ev >= 0 && ev <= 256 {
+            r = arena_int_domain(e0.arena, idom_pow(dl, ev));
+            (e0 with { arena = r.arena }, r.id)
+          } else {
+            r = synth_int_pow_arena(e0.arena, dl.interval, nn_dr);
+            (e0 with { arena = r.arena }, r.id)
+          },
+        }
+      };
+      if proved_nn { (e1, base) } else {
+        match interner_get(it, "invalid") {
+          #none -> (e1, base),
+          sym -> {
+            ia = arena_atom(e1.arena, sym.raw);
+            if iv_is_empty(nn_dr) { (e1 with { arena = ia.arena }, ia.id) } else {
+              u = ty_union(ia.arena, [base, ia.id]);
+              (e1 with { arena = u.arena }, u.id)
+            }
+          },
+        }
+      }
     },
     _ -> (env, env.arena.int_ty),
   }
@@ -290,7 +315,7 @@ synth_arith(env: TypeEnv, it: StringInterner, input: BinOpInput, lhs: TypeId, rh
   TypeId,
 ) {
   if env_is_subtype(env, lhs, env.arena.int_ty) && env_is_subtype(env, rhs, env.arena.int_ty) {
-    synth_int_arith(env, input, lhs, rhs)
+    synth_int_arith(env, it, input, lhs, rhs)
   } else {
     is_int_only = match input.op { #intDiv -> true, #mod -> true, _ -> false };
     float_hit = if is_int_only { #none } else {

@@ -1,0 +1,109 @@
+//! Pure-Zed end-to-end tests for cross-function producer-consumer collection fusion (Cases A-E). Verifies
+//! register-streamed pipelines across `for`, `.map`, `.where`, `>< (+)`, `f64`, 2-input zipped dot products,
+//! and escaping-collection negative controls.
+
+/// Case A producer: generates `[1, 4, 7, ...]`.
+local produce_a(n: int) -> [int] = for i in 0..<n { i * 3 + 1 };
+
+/// Case A transformer (`for` comprehension).
+local transform_a_for(xs: [int]) -> [int] = for x in xs { x * 2 + 5 };
+
+/// Case A transformer (`.map` combinator).
+local transform_a_map(xs: [int]) = xs.map(x -> x * 2 + 5);
+
+/// Case A `>< (+)` consumer for `[int]`.
+local consume_int(ys: [int]) -> int = ys >< (+) else #empty -> 0;
+
+/// Case A `>< (+)` consumer for `Map(int, int)`.
+local consume_map(ys: Map(int, int)) -> int = ys >< (+) else #empty -> 0;
+
+/// Case B producer: generates `1..=n`.
+local produce_b(n: int) -> [int] = for i in 0..<n { i + 1 };
+
+/// Case B filter-map (`for ... where`).
+local filter_map_for(xs: [int]) -> [int] = for x in xs where x mod 2 == 0 { x * x };
+
+/// Case B filter-map (`.where(...).map(...)`).
+local filter_map_comb(xs: [int]) = xs.where(x -> x mod 2 == 0).map(x -> x * x);
+
+/// Case C `f64` producer.
+local produce_f64(n: int) -> [f64] = for i in 0..<n { f64(i) * 0.5 + 1.0 };
+
+/// Case C `f64` affine scale-shift transformer.
+local scale_shift(xs: [f64], a: f64, b: f64) -> [f64] = for x in xs { x * a + b };
+
+/// Case C `f64` loop sum consumer.
+local sum_f64_loop(ys: [f64]) -> f64 = loop i {
+  initial acc: f64 = 0.0;
+  while i < ys.len;
+  acc' = acc + (ys[i] else #outOfBounds -> 0.0);
+  acc'
+};
+
+/// Case C `f64` `>< (+)` consumer (preserves CanonicalTreeReducer bit-identity).
+local sum_f64_parfold(ys: [f64]) -> f64 = ys >< (+) else #empty -> 0.0;
+
+/// Case D first producer.
+local make_a(n: int) -> [int] = for i in 0..<n { i * 2 + 1 };
+
+/// Case D second producer.
+local make_b(n: int) -> [int] = for i in 0..<n { i * 3 + 2 };
+
+/// Case D 2-input zipped dot-product consumer.
+local zip_dot(xs: [int], ys: [int]) -> int {
+  lim = if xs.len < ys.len then xs.len else ys.len;
+  loop i {
+    initial acc: int = 0;
+    while i < lim;
+    a = xs[i] else #outOfBounds -> 0;
+    b = ys[i] else #outOfBounds -> 0;
+    acc' = acc + a * b;
+    acc'
+  }
+}
+
+/// Case E escaping-intermediate negative control.
+local pipe_escape(n: int) -> int {
+  p = produce_a(n);
+  head = p[0] else #outOfBounds -> 0;
+  consume_int(p) + head + p.len
+}
+
+/// Verifies Case A (`for` and `.map` 3-stage pipelines with `>< (+)` and empty edge case).
+test_case_a_three_stage_parfold() -> bool {
+  r_for = consume_int(transform_a_for(produce_a(10)));
+  r_map = consume_map(transform_a_map(produce_a(10)));
+  r_empty = consume_int(transform_a_for(produce_a(0)));
+  r_map_empty = consume_map(transform_a_map(produce_a(0)));
+  r_for == 340 && r_map == 340 && r_empty == 0 && r_map_empty == 0
+}
+
+/// Verifies Case B (`for where` and `.where().map()` 3-stage filter-map pipelines).
+test_case_b_filter_map_parfold() -> bool {
+  r_for = consume_int(filter_map_for(produce_b(10)));
+  r_wm = consume_map(filter_map_comb(produce_b(10)));
+  r_none = consume_int(filter_map_for(produce_b(1)));
+  r_wm_none = consume_map(filter_map_comb(produce_b(1)));
+  r_for == 220 && r_wm == 220 && r_none == 0 && r_wm_none == 0
+}
+
+/// Verifies Case C (`f64` 3-stage pipeline via both loop and `>< (+)`).
+test_case_c_f64_pipeline() -> bool {
+  r_loop = sum_f64_loop(scale_shift(produce_f64(10), 2.5, -1.0));
+  r_fold = sum_f64_parfold(scale_shift(produce_f64(10), 2.5, -1.0));
+  r_zero = sum_f64_loop(scale_shift(produce_f64(0), 2.5, -1.0));
+  r_loop == 71.25 && r_fold == 71.25 && r_zero == 0.0
+}
+
+/// Verifies Case D (2-input zipped dot product across two separate producers).
+test_case_d_zip_dot_two_producers() -> bool {
+  r10 = zip_dot(make_a(10), make_b(10));
+  r0 = zip_dot(make_a(0), make_b(0));
+  r_asym = zip_dot(make_a(3), make_b(7));
+  r10 == 2045 && r0 == 0 && r_asym == 1 * 2 + 3 * 5 + 5 * 8
+}
+
+/// Verifies Case E (escaping multi-use intermediate preserves exact semantics).
+test_case_e_escaping_negative_control() -> bool {
+  pipe_escape(10) == 156 && pipe_escape(0) == 0 && pipe_escape(1) == 3
+}

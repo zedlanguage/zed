@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod arm64;
+#[cfg(test)]
+mod audit_cov_tests;
 pub(crate) mod cache;
 #[cfg(test)]
 mod cache_link_tests;

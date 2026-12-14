@@ -284,6 +284,9 @@ impl EvalSession<'_, '_> {
                 &val,
             );
         }
+        if self.value_trace.is_some() {
+            self.trace_var_bind(state_var, &val);
+        }
         let fam_id = self.families.alloc(LazyFamilyNode::Gen {
             state_var,
             step_var,

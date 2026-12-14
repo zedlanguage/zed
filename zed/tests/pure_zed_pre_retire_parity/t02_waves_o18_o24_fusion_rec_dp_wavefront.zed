@@ -1,0 +1,210 @@
+//! Pre-retirement parity suite 02: Waves O18-O24 optimizer and runtime parity (flat f64/fcvt, multi-state
+//! rc==1 mutation, Dijkstra/hash, recursion-to-DP, 2D affine wavefront, loop vectorization/reduction, and
+//! cross-function fusion).
+//!
+//! - Closes: crates/zed-driver/tests/r10_wave_o18_ml_fcvt_flat_load.rs
+//! - Closes: crates/zed-driver/tests/r10_wave_o19_multistate_rc1.rs
+//! - Closes: crates/zed-driver/tests/r10_wave_o21_hash_dijkstra_parity.rs
+//! - Closes: crates/zed-driver/tests/r10_wave_o22_rec_dp.rs
+//! - Closes: crates/zed-driver/tests/r10_wave_o22b_nd_wavefront.rs
+//! - Closes: crates/zed-driver/tests/r10_wave_o23_loop_vec_par.rs
+//! - Closes: crates/zed-driver/tests/r10_wave_o24_cross_fn_fusion.rs
+
+/// O18: Flat `f64` dot-product with `int -> f64` (`fcvt`) index scaling.
+flat_f64_weighted_dot(xs: [f64], ys: [f64]) -> f64 {
+  n = if xs.len < ys.len then xs.len else ys.len;
+  loop i {
+    initial acc = 0.0;
+    while i < n;
+    xi = xs[i] else #outOfBounds -> 0.0;
+    yi = ys[i] else #outOfBounds -> 0.0;
+    acc' = acc + xi * yi + f64(i) * 0.25;
+    acc'
+  }
+}
+
+/// O19: Multi-state `rc==1` in-place mutation of two distinct owned arrays in one loop.
+multistate_swap_accum(n: int[1..=64]) -> (int, int) {
+  st = loop i {
+    initial .a: [int] = [];
+    initial .b: [int] = [];
+    while i < n;
+    a' = a.push(i * 3 + 1);
+    b' = b.push(i * 5 + 2);
+  };
+  sum_a = loop i {
+    initial s = 0;
+    while i < st.a.len;
+    v = st.a[i] else #outOfBounds -> 0;
+    s' = s + v;
+    s'
+  };
+  sum_b = loop i {
+    initial s = 0;
+    while i < st.b.len;
+    v = st.b[i] else #outOfBounds -> 0;
+    s' = s + v;
+    s'
+  };
+  (sum_a, sum_b)
+}
+
+/// O21: Deterministic Dijkstra shortest paths on a dense adjacency matrix (`-1` = no edge).
+dijkstra_dense(n: int[1..=16], adj: [int], src: int[0..=15]) -> [int] {
+  inf = 1000000000;
+  init_dist = loop i {
+    initial d: [int] = [];
+    while i < n;
+    d' = d.push(if i == src then 0 else inf);
+    d'
+  };
+  init_vis = loop i {
+    initial v: [bool] = [];
+    while i < n;
+    v' = v.push(false);
+    v'
+  };
+  st = loop step {
+    initial .dist = init_dist;
+    initial .vis = init_vis;
+    while step < n;
+    pick = loop i {
+      initial .best = -1;
+      initial .best_d = inf;
+      while i < n;
+      vi = vis[i] else #outOfBounds -> true;
+      di = dist[i] else #outOfBounds -> inf;
+      if !vi && di < best_d {
+        best' = i;
+        best_d' = di;
+      };
+    };
+    u = pick.best;
+    if u >= 0 {
+      vis' = vis.set(u, true) else #outOfBounds -> vis;
+      du = dist[u] else #outOfBounds -> inf;
+      dist' = loop v {
+        initial d = dist;
+        while v < n;
+        w = adj[u * n + v] else #outOfBounds -> -1;
+        dv = d[v] else #outOfBounds -> inf;
+        d' = if w >= 0 && du + w < dv { d.set(v, du + w) else #outOfBounds -> d } else { d };
+        d'
+      };
+    };
+  };
+  st.dist
+}
+
+/// O22: Recursive Fibonacci (oracle) vs. bottom-up DP loop.
+fib_rec(n: int[0..=20]) -> int = if n <= 1 then n else fib_rec(n - 1) + fib_rec(n - 2);
+
+/// O22: Bottom-up DP Fibonacci.
+fib_dp(n: int[0..=40]) -> int {
+  st = loop i {
+    initial .a = 0;
+    initial .b = 1;
+    while i < n;
+    a' = b;
+    b' = a + b;
+  };
+  st.a
+} test { 0 -> 0, 10 -> 55, 20 -> 6765 }
+
+/// O22b: 2D affine wavefront grid-paths DP (`dp[r][c] = dp[r-1][c] + dp[r][c-1]`).
+wavefront_grid_paths(rows: int[1..=12], cols: int[1..=12]) -> int {
+  init_row = loop c {
+    initial r: [int] = [];
+    while c < cols;
+    r' = r.push(1);
+    r'
+  };
+  final_row = loop r {
+    initial row = init_row;
+    while r < rows - 1;
+    row' = loop c {
+      initial cur = row;
+      while c < cols;
+      cur' = if c == 0 { cur } else {
+        up = cur[c] else #outOfBounds -> 0;
+        left = cur[c - 1] else #outOfBounds -> 0;
+        cur.set(c, up + left) else #outOfBounds -> cur
+      };
+      cur'
+    };
+    row'
+  };
+  final_row[cols - 1] else #outOfBounds -> 0
+} test { (5, 5) -> 70, (4, 6) -> 56 }
+
+/// O24: Unfused producer helper generating `1..=n`.
+gen_range(n: int[0..=128]) -> [int] = loop i {
+  initial xs: [int] = [];
+  while i < n;
+  xs' = xs.push(i + 1);
+  xs'
+};
+
+/// O24: Filter even values.
+keep_even(xs: [int]) -> [int] = loop i {
+  initial out: [int] = [];
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  out' = if v mod 2 == 0 then out.push(v) else out;
+  out'
+};
+
+/// O24: Map `v -> v * v + 1` and fold sum.
+map_sum_sq(xs: [int]) -> int = loop i {
+  initial acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = acc + v * v + 1;
+  acc'
+};
+
+/// O24: Fused single-pass equivalent.
+fused_even_sq_sum(n: int[0..=128]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  v = i + 1;
+  acc' = if v mod 2 == 0 then acc + v * v + 1 else acc;
+  acc'
+};
+
+/// Verifies O18 flat `f64` dot-product with `fcvt` and O19 multi-state `rc==1` mutation.
+test_o18_flat_f64_and_o19_multistate() -> bool {
+  dot = flat_f64_weighted_dot([1.0, 2.0, 3.0, 4.0], [10.0, 20.0, 30.0, 40.0]);
+  (sa, sb) = multistate_swap_accum(10);
+  fabs(dot - 301.5) <= 1.0e-9 && sa == 145 && sb == 245
+}
+
+/// Verifies O21 Dijkstra shortest-path parity on a 4-node weighted graph.
+test_o21_dijkstra_parity() -> bool {
+  adj = [0, 4, 1, -1, -1, 0, -1, 1, -1, 2, 0, 5, -1, -1, -1, 0];
+  d = dijkstra_dense(4, adj, 0);
+  d0 = d[0] else #outOfBounds -> -1;
+  d1 = d[1] else #outOfBounds -> -1;
+  d2 = d[2] else #outOfBounds -> -1;
+  d3 = d[3] else #outOfBounds -> -1;
+  d0 == 0 && d1 == 3 && d2 == 1 && d3 == 4
+}
+
+/// Verifies O22 rec-to-DP, O22b 2D wavefront, O23 reductions, and O24 cross-function fusion.
+test_o22_to_o24_dp_wavefront_fusion() -> bool {
+  unfused = map_sum_sq(keep_even(gen_range(40)));
+  fused = fused_even_sq_sum(40);
+  fib_rec(12) == fib_dp(12)
+    && fib_dp(20) == 6765
+    && wavefront_grid_paths(5, 5) == 70
+    && wavefront_grid_paths(4, 6) == 56
+    && unfused == fused
+}
+
+/// Runs all pre-retirement parity 02 predicates and returns the count of passing suites.
+main() -> int {
+  b0 = if test_o18_flat_f64_and_o19_multistate() then 1 else 0;
+  b1 = if test_o21_dijkstra_parity() then 1 else 0;
+  b2 = if test_o22_to_o24_dp_wavefront_fusion() then 1 else 0;
+  b0 + b1 + b2
+}

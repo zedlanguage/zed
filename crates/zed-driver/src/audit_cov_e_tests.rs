@@ -66,8 +66,10 @@ fn cov_e_lsp_session_live_ops_and_features() {
     let no_cap_err = sess.live_patch_function("file:///a.zed", "main");
     assert!(no_cap_err.is_err());
 
-    let mut cfg = LspSessionConfig::default();
-    cfg.live_patch_cap = Some(LivePatchCap::new(PortCaps::deny_all(), true));
+    let cfg = LspSessionConfig {
+        live_patch_cap: Some(LivePatchCap::new(PortCaps::deny_all(), true)),
+        ..LspSessionConfig::default()
+    };
     let mut sess2 = LspWorkspaceSession::new(cfg);
     let unknown_err = sess2.live_patch_function("file:///missing.zed", "main");
     assert!(unknown_err.is_err());

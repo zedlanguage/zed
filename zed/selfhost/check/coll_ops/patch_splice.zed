@@ -77,7 +77,14 @@ check_map_patch(
       shape -> {
         env4 = check_key_type(env3, interner, shape.key_ty, a0.span);
         (env5, summary) = analyze_edit_type(env4, interner, shape.edit_ty, a0.span, "patch");
-        (env6, out0) = collect_edit_out_vals(env5, interner, val, summary, a0.span);
+        (env6, out0) = collect_edit_out_vals(
+          env5,
+          interner,
+          val,
+          summary,
+          shape.ranked || shape.array_edits,
+          a0.span,
+        );
         (ar_ov, key_disj) = if type_id_eq(shape.key_ty, env6.arena.never)
           || type_id_eq(perm, env6.arena.never) { (env6.arena, true) } else {
           ov = ty_inter(env6.arena, [shape.key_ty, perm]);
@@ -138,7 +145,14 @@ check_array_patch(
           );
           push_constrained_diag(env5, interner, d)
         } else { env5 };
-        (env7, out_elems) = collect_edit_out_vals(env6, interner, elem, summary, a0.span);
+        (env7, out_elems) = collect_edit_out_vals(
+          env6,
+          interner,
+          elem,
+          summary,
+          shape.ranked || shape.array_edits,
+          a0.span,
+        );
         eu = ty_union(env7.arena, out_elems);
         ar_r = match len { #none -> arena_array(eu.arena, eu.id), d -> arena_array_len(eu.arena, eu.id, d) };
         (env8, check_oob, res_ty) = prune_rank_oob(
@@ -199,7 +213,14 @@ check_fn_patch(
           push_constrained_diag(env4, interner, d)
         } else { env4 };
         (env6, summary) = analyze_edit_type(env5, interner, shape.edit_ty, a0.span, "patch");
-        (env7, out0) = collect_edit_out_vals(env6, interner, ret_ty, summary, a0.span);
+        (env7, out0) = collect_edit_out_vals(
+          env6,
+          interner,
+          ret_ty,
+          summary,
+          shape.ranked || shape.array_edits,
+          a0.span,
+        );
         (ar1, out1) = maybe_push_atom(env7.arena, interner, "exists", summary.has_insert, out0);
         (ar2, out2) = maybe_push_atom(ar1, interner, "missing", summary.has_delete, out1);
         ru = ty_union(ar2, out2);

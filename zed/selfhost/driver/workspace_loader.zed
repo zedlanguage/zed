@@ -39,6 +39,8 @@ import driver.workspace_fs.{
   join_unit_path,
 };
 
+import driver.workspace_loader.resolve_grants.{should_check_workspace_grants};
+
 import hash.digest.{Digest};
 
 import resolve.deps.sort.{sort_dedup_strs};
@@ -143,6 +145,15 @@ struct LoadedWorkspace {
   syntax_mode: SyntaxMode,
   diagnostics: DiagBag,
 }
+
+/// Returns `true` iff transitive capability grant verification applies to [ws].
+///
+/// ## Params
+/// - [ws]: Loaded workspace.
+///
+/// ## Returns
+/// `true` when `ws.package_root` is present.
+loaded_workspace_checks_grants(ws: LoadedWorkspace) -> bool = should_check_workspace_grants(ws.package_root);
 
 /// Returns `true` when any error diagnostic occurred in [ws].
 ///

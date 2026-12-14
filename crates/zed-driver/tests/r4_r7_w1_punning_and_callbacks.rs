@@ -566,7 +566,7 @@ fn r4_r8_u4_callback_join_prims_post_trip_early_exit_4way() -> TestRes {
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
         live = [n, n + 1, n + 2];
-        _ = Seq(n - 1, n).sortBy((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
+        _ = Seq(n - 1, n).sortBy((x: int) -> (g(x) else #fuelExhausted -> live[0], #outOfBounds -> 0));
         if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -579,7 +579,7 @@ main() -> int = g(5) else #fuelExhausted -> -2;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
         live = [n, n + 1];
-        _ = Seq(n - 1, n).chunkBy((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
+        _ = Seq(n - 1, n).chunkBy((x: int) -> (g(x) else #fuelExhausted -> live[0], #outOfBounds -> 0));
         if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -592,7 +592,7 @@ main() -> int = g(5) else #fuelExhausted -> -2;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
         live = [n, n + 1];
-        _ = [n - 1, n].scan(0, (a: int, x: int) -> a + (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0), #sequential);
+        _ = [n - 1, n].scan(0, (a: int, x: int) -> a + (g(x) else #fuelExhausted -> live[0], #outOfBounds -> 0), #sequential);
         if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -605,7 +605,7 @@ main() -> int = g(5) else #fuelExhausted -> -2;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
         live = [n, n + 1];
-        _ = [n - 1, n].group((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
+        _ = [n - 1, n].group((x: int) -> (g(x) else #fuelExhausted -> live[0], #outOfBounds -> 0));
         if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -618,7 +618,7 @@ main() -> int = g(5) else #fuelExhausted -> -2;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 { 0 } else {
         live = [n, n + 1];
-        _ = Set(n - 1, n).discardTopDown((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0) >= 0).len;
+        _ = Set(n - 1, n).discardTopDown((x: int) -> (g(x) else #fuelExhausted -> live[0], #outOfBounds -> 0) >= 0).len;
         if n > 2 { 999 + live.len } else { live.len }
     };
 main() -> int = g(5) else #fuelExhausted -> -2;

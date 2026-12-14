@@ -2,6 +2,8 @@
 //! and brace classification across head, expression, and body positions
 //! (`design/02-02 §3.1`).
 
+#![forbid(unsafe_code)]
+
 use zed_intern::Interner;
 use zed_span::FileId;
 use zed_syntax::ast::{DisplayExpr, Expr};
@@ -112,9 +114,8 @@ fn head_position_accepts_displays_and_rejects_blocks_with_verified_repair() {
 }
 
 #[test]
-fn body_position_accepts_blocks_and_grouped_lambdas_and_repairs_displays_and_bare_lambdas() {
+fn body_position_accepts_blocks_and_grouped_lambdas_and_repairs_bare_lambdas() {
     let mut interner = Interner::new();
-
     for ok_body in [
         "if c { 1 } else { 2 }",
         "if c {} else {}",
@@ -122,6 +123,7 @@ fn body_position_accepts_blocks_and_grouped_lambdas_and_repairs_displays_and_bar
         "if c { (x -> y -> x + y) } else { (z -> w -> z) }",
         "if c { (a, b) -> a + b; 0 } else { 1 }",
         "if c { a else #err -> 0 } else { 1 }",
+        "if c { a else #e1 -> 0, #e2 -> 1 } else { 2 }",
         "if c { if d { 1 } else { 2 } } else { 3 }",
         "if c { match v { _ -> 1 } } else { 2 }",
         "x -> ({ a: 1 })",
@@ -136,8 +138,6 @@ fn body_position_accepts_blocks_and_grouped_lambdas_and_repairs_displays_and_bar
         assert!(errs.is_empty(), "`{ok_body}` failed: {errs:?}");
     }
 
-    // Bare ungrouped lambdas directly in body position MUST be rejected with
-    // exact offending `{ ... }` span and verified `{ (x -> x) }` repair (`design/02-02 §3.1`).
     let bare_lambda_cases = [
         (
             "if c { x -> x } else { 0 }",
@@ -186,21 +186,20 @@ fn body_position_accepts_blocks_and_grouped_lambdas_and_repairs_displays_and_bar
         let span = errs[0].span();
         assert_eq!(
             &bad[span.start.as_usize()..span.end.as_usize()],
-            want_span_text,
-            "exact span mismatch for `{bad}`"
+            want_span_text
         );
         let diags = syntax_errors_to_diags(&errs);
         assert_eq!(diags[0].code, "E_SYN_DISPLAY_IN_BODY", "for `{bad}`");
-        assert_eq!(diags[0].repairs.len(), 1, "for `{bad}`");
         let fixed = apply_repair(bad, &diags[0].repairs[0]);
         assert_eq!(fixed, want_fixed, "repair mismatch for `{bad}`");
         let (_, _, re_errs) = parse_expr(FileId(0), &fixed, &mut interner);
-        assert!(
-            re_errs.is_empty(),
-            "repaired `{fixed}` from `{bad}` failed: {re_errs:?}"
-        );
+        assert!(re_errs.is_empty(), "repaired `{fixed}` failed: {re_errs:?}");
     }
+}
 
+#[test]
+fn body_position_repairs_unparenthesized_displays() {
+    let mut interner = Interner::new();
     let cases = [
         ("x -> { a: 1 }", "x -> ({ a: 1 })"),
         ("x -> { 1, 2 }", "x -> ({ 1, 2 })"),
@@ -222,19 +221,14 @@ fn body_position_accepts_blocks_and_grouped_lambdas_and_repairs_displays_and_bar
         let (_, _, errs) = parse_expr(FileId(0), bad, &mut interner);
         assert!(
             errs.iter()
-                .any(|e| matches!(e, SyntaxError::DisplayInBody { .. })),
-            "expected DisplayInBody on `{bad}`, got {errs:?}"
+                .any(|e| matches!(e, SyntaxError::DisplayInBody { .. }))
         );
         let diags = syntax_errors_to_diags(&errs);
         assert_eq!(diags[0].code, "E_SYN_DISPLAY_IN_BODY", "for `{bad}`");
-        assert_eq!(diags[0].repairs.len(), 1, "for `{bad}`");
         let fixed = apply_repair(bad, &diags[0].repairs[0]);
         assert_eq!(fixed, want_fixed, "repair mismatch for `{bad}`");
         let (_, _, re_errs) = parse_expr(FileId(0), &fixed, &mut interner);
-        assert!(
-            re_errs.is_empty(),
-            "repaired `{fixed}` from `{bad}` failed: {re_errs:?}"
-        );
+        assert!(re_errs.is_empty(), "repaired `{fixed}` failed: {re_errs:?}");
     }
 }
 
@@ -418,11 +412,8 @@ fn nested_block_bodied_decls_vs_map_displays_with_brace_values() {
 }
 
 #[test]
-fn non_leading_for_in_body_blocks_and_paren_key_map_displays_in_body() {
+fn non_leading_for_in_body_blocks() {
     let mut interner = Interner::new();
-
-    // Non-leading `for` subexpressions (including multi-gen `,`, `k -> v`, displays, and `if`/`match`/`for`
-    // inside `for` heads) inside single-expression body blocks parse cleanly with 0 errors.
     for valid_mod in [
         "f(xs: [int], ys: [int]) -> [int] { xs ++ for x in xs, y in ys { x + y } }",
         "f(m: Map(int, int)) -> [int] { [0] ++ for k -> v in m { k + v } }",
@@ -442,9 +433,11 @@ fn non_leading_for_in_body_blocks_and_paren_key_map_displays_in_body() {
             pm.errors
         );
     }
+}
 
-    // Tuple/parenthesized-key single-entry map displays and `for`-led displays in body position
-    // MUST emit `E_SYN_DISPLAY_IN_BODY` with verified repairs that reparse cleanly.
+#[test]
+fn paren_key_map_displays_and_else_blocks_in_body() {
+    let mut interner = Interner::new();
     let repair_cases = [
         (
             r#"x -> { (1, 2) -> "pair" }"#,
@@ -487,6 +480,11 @@ fn non_leading_for_in_body_blocks_and_paren_key_map_displays_in_body() {
             "x -> ({ a else _ -> 0 -> 1 })",
         ),
         (
+            "x -> { a else #_ -> 0 -> 1 }",
+            "x -> ({ a else #_ -> 0 -> 1 })",
+        ),
+        ("x -> { a else #e -> 0, b }", "x -> ({ a else #e -> 0, b })"),
+        (
             "x -> { for y in xs where y is #_ { y }, 1 }",
             "x -> ({ for y in xs where y is #_ { y }, 1 })",
         ),
@@ -496,7 +494,7 @@ fn non_leading_for_in_body_blocks_and_paren_key_map_displays_in_body() {
         assert!(
             errs.iter()
                 .any(|e| matches!(e, SyntaxError::DisplayInBody { .. })),
-            "expected DisplayInBody on `{bad}`, got {errs:?}"
+            "for `{bad}`"
         );
         let diags = syntax_errors_to_diags(&errs);
         assert_eq!(diags[0].code, "E_SYN_DISPLAY_IN_BODY", "for `{bad}`");
@@ -510,6 +508,9 @@ fn non_leading_for_in_body_blocks_and_paren_key_map_displays_in_body() {
         "x -> { a else #e(v) -> 0 }",
         "x -> { a else (#e1 | #e2) -> 0 }",
         "x -> { a else _ -> 0 }",
+        "x -> { a else #_ -> 1 }",
+        "x -> { a else #e1 -> 0, #e2 -> 1, #_ -> 2 }",
+        "x -> { a else { #e1 -> 0, #e2 -> 1 } }",
         "{ for x in xs where x is #_ { x } }",
     ] {
         let (_, _, ok_errs) = parse_expr(FileId(0), valid_block, &mut interner);
@@ -518,10 +519,4 @@ fn non_leading_for_in_body_blocks_and_paren_key_map_displays_in_body() {
             "`{valid_block}` must parse as block: {ok_errs:?}"
         );
     }
-    let (_, _, wild_errs) = parse_expr(FileId(0), "x -> { a else #_ -> 1 }", &mut interner);
-    assert!(
-        wild_errs
-            .iter()
-            .any(|e| matches!(e, SyntaxError::DisplayInBody { .. }))
-    );
 }

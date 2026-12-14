@@ -5,10 +5,10 @@
   "bfsLevel": 0,
   "anchor": "#showcase-units-security",
   "title": "Physical Units, Capability Ports & Constant-Time Security",
-  "summary": "Attach real physical units (meters, seconds, \u00b0C) or secrecy rules (`@cryptosafe`) to ordinary values, and isolate all I/O behind replayable capability ports. Zed checks everything before your program runs \u2014 and erases the annotations at runtime.",
+  "summary": "Attach real physical units (meters, seconds, °C) or secrecy rules (`@cryptosafe`) to ordinary values, and isolate all I/O behind replayable capability ports. Zed checks everything before your program runs — and erases the annotations at runtime.",
   "highlights": [
     "Divide meters by seconds and Zed knows the answer is a speed (`m s^-1`); add meters to seconds and it refuses.",
-    "Temperatures done right: a reading in \u00b0C plus a change in K is a new reading \u2014 but adding two readings is rejected.",
+    "Temperatures done right: a reading in °C plus a change in K is a new reading — but adding two readings is rejected.",
     "`@cryptosafe` guarantees secret values never steer a branch or a memory lookup, while capability ports keep I/O explicit and replayable."
   ],
   "prerequisites": [
@@ -22,18 +22,18 @@
   "sections": [
     {
       "heading": "Units: Catch Mix-Ups Before They Fly",
-      "body": "In most languages every number is just a number, so meters, feet, and seconds can be mixed by accident. In Zed you write `100.0 with units(\"m\")` and the compiler works out the unit of every calculation: distance \u00f7 time is `m s^-1`, 2 \u00d7 distance \u00f7 time\u00b2 is `m s^-2`. Move the sliders in the first tab and watch speed, acceleration, and temperature update together.",
+      "body": "In most languages every number is just a number, so meters, feet, and seconds can be mixed by accident. In Zed you write `100.0 with units(\"m\")` and the compiler works out the unit of every calculation: distance ÷ time is `m s^-1`, 2 × distance ÷ time² is `m s^-2`. Move the sliders in the first tab and watch speed, acceleration, and temperature update together.",
       "keyPoints": [
-        "\u00b0C is a point on a scale, not an amount. That is why `reading + 6 K` works (warming by 6 degrees), while `20 \u00b0C + 10 \u00b0C` is rejected \u2014 it has no physical meaning.",
-        "`.to(\"K\")` converts exactly: 24 \u00b0C becomes 297.15 K.",
+        "°C is a point on a scale, not an amount. That is why `reading + 6 K` works (warming by 6 degrees), while `20 °C + 10 °C` is rejected — it has no physical meaning.",
+        "`.to(\"K\")` converts exactly: 24 °C becomes 297.15 K.",
         "Units are checked while compiling and then erased: the running program is plain, fast floating-point math."
       ]
     },
     {
       "heading": "Security: Secrets That Cannot Leak Through Timing",
-      "body": "Attackers can learn secrets just by timing how long code takes \u2014 if a secret bit decides which branch runs or which memory address is read. Mark a function `@cryptosafe` and a value `with taint(#secret)`, and Zed guarantees the secret can never steer control flow or memory access. Combined with explicit capability ports (`MainArgs`) for deterministic replay, sensitive code stays both auditable and constant-time.",
+      "body": "Attackers can learn secrets just by timing how long code takes — if a secret bit decides which branch runs or which memory address is read. Mark a function `@cryptosafe` and a value `with taint(#secret)`, and Zed guarantees the secret can never steer control flow or memory access. Combined with explicit capability ports (`MainArgs`) for deterministic replay, sensitive code stays both auditable and constant-time.",
       "keyPoints": [
-        "Toggle the secret bit in the second tab \u2014 the result changes, but the machine code takes the same path every time.",
+        "Toggle the secret bit in the second tab — the result changes, but the machine code takes the same path every time.",
         "Using a secret as a table index is rejected at compile time (see the error example below), because cache timing would reveal it.",
         "Secret values are also never cached, memoized, or turned into lookup tables by the optimizer."
       ]
@@ -45,11 +45,11 @@
       "parityCheck": false,
       "id": "units-sprint-and-sun",
       "title": "Sprint speed, acceleration & track temperature",
-      "description": "Real units on ordinary numbers: m, s, m s^-1, m s^-2, and \u00b0C \u2194 K, all checked at compile time.",
-      "code": "//@control meters slider min=50 max=400 step=50 label=\"Sprint distance\" unit=\"m\"\n//@control seconds slider min=5 max=60 step=1 label=\"Finish time\" unit=\"s\"\n//@control celsius slider min=-10 max=40 step=1 label=\"Track temperature\" unit=\"\u00b0C\"\n//@output speed number label=\"Average speed\" unit=\"m/s\" digits=3\n//@output accel number label=\"Steady acceleration needed\" unit=\"m/s\u00b2\" digits=3\n//@output warmed number label=\"Track after the sun adds +6 K\" unit=\"\u00b0C\" digits=3\n//@output kelvin number label=\"Same temperature in kelvin\" unit=\"K\" digits=3\nmain() = {\n  meters = 100;\n  seconds = 10;\n  celsius = 18;\n  distance = f64(meters) with units(\"m\");\n  time = f64(seconds) with units(\"s\");\n  // m / s -> m s^-1, and 2 m / s^2 -> m s^-2: Zed derives every unit for you.\n  .speed = distance / time;\n  .accel = 2.0 * distance / (time * time);\n  // \u00b0C is a *reading* on a scale; +6 K is a *change*. Reading + change = reading.\n  track = f64(celsius) with units(\"degC\");\n  .warmed = track + (6.0 with units(\"K\"));\n  .kelvin = warmed.to(\"K\");\n};",
+      "description": "Real units on ordinary numbers: m, s, m s^-1, m s^-2, and °C ↔ K, all checked at compile time.",
+      "code": "//@control meters slider min=50 max=400 step=50 label=\"Sprint distance\" unit=\"m\"\n//@control seconds slider min=5 max=60 step=1 label=\"Finish time\" unit=\"s\"\n//@control celsius slider min=-10 max=40 step=1 label=\"Track temperature\" unit=\"°C\"\n//@output speed number label=\"Average speed\" unit=\"m/s\" digits=3\n//@output accel number label=\"Steady acceleration needed\" unit=\"m/s²\" digits=3\n//@output warmed number label=\"Track after the sun adds +6 K\" unit=\"°C\" digits=3\n//@output kelvin number label=\"Same temperature in kelvin\" unit=\"K\" digits=3\nmeters = 100;\nseconds = 10;\ncelsius = 18;\ndistance = f64(meters) with units(\"m\");\ntime = f64(seconds) with units(\"s\");\n// m / s -> m s^-1, and 2 m / s^2 -> m s^-2: Zed derives every unit for you.\n.speed = distance / time;\n.accel = 2.0 * distance / (time * time);\n// °C is a *reading* on a scale; +6 K is a *change*. Reading + change = reading.\ntrack = f64(celsius) with units(\"degC\");\n.warmed = track + (6.0 with units(\"K\"));\n.kelvin = warmed.to(\"K\");",
       "expectedOutput": "record:{speed=f64:0x4024000000000000,accel=f64:0x4000000000000000,warmed=f64:0x4038000000000000,kelvin=f64:0x4072926666666666}",
       "expectedTypes": [
-        "main: () -> {| accel: f64, kelvin: f64, speed: f64, warmed: f64 |}"
+        "result: {| accel: f64, kelvin: f64, speed: f64, warmed: f64 |}"
       ]
     },
     {
@@ -58,10 +58,10 @@
       "id": "security-cryptosafe-select",
       "title": "Constant-time secret key selection",
       "description": "Picks one of two key shares using a secret bit, without the bit ever controlling a branch.",
-      "code": "//@control usePrimary checkbox label=\"Secret bit: choose the primary key share\"\n//@control primaryKey slider min=0 max=250 step=10 label=\"Primary share\"\n//@control backupKey slider min=0 max=250 step=10 label=\"Backup share\"\n//@output result badge label=\"Selected key share\"\n// `@cryptosafe` + `taint(#secret)`: the secret bit may choose a value,\n// but it can never steer a branch, a loop, or a memory address.\n@cryptosafe\nselectShare(takePrimary: bool with taint(#secret), primary: int[0..=255], backup: int[0..=255]) -> int =\n  if takePrimary then primary else backup;\n\nmain() -> int = {\n  usePrimary = true;\n  primaryKey = 40;\n  backupKey = 90;\n  selectShare(takePrimary: usePrimary, primary: primaryKey, backup: backupKey)\n};",
+      "code": "//@control usePrimary checkbox label=\"Secret bit: choose the primary key share\"\n//@control primaryKey slider min=0 max=250 step=10 label=\"Primary share\"\n//@control backupKey slider min=0 max=250 step=10 label=\"Backup share\"\n//@output result badge label=\"Selected key share\"\n// `@cryptosafe` + `taint(#secret)`: the secret bit may choose a value,\n// but it can never steer a branch, a loop, or a memory address.\n@cryptosafe\nselectShare(takePrimary: bool with taint(#secret), primary: int[0..=255], backup: int[0..=255]) -> int =\n  if takePrimary then primary else backup;\n\nusePrimary = true;\nprimaryKey = 40;\nbackupKey = 90;\nselectShare(takePrimary: usePrimary, primary: primaryKey, backup: backupKey)",
       "expectedOutput": "int:40",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     }
   ],
@@ -70,36 +70,36 @@
       "id": "showcase-units-security-change-input",
       "title": "A 400 m race in 50 s on a cold day",
       "prompt": "Set `meters` to 400, `seconds` to 50, and `celsius` to -5, then predict the speed and the warmed track temperature before you look.",
-      "hint": "400 m \u00f7 50 s = 8 m/s, and -5 \u00b0C warmed by 6 K is 1 \u00b0C (274.15 K).",
+      "hint": "400 m ÷ 50 s = 8 m/s, and -5 °C warmed by 6 K is 1 °C (274.15 K).",
       "mode": "executable",
-      "tryCode": "//@control meters slider min=50 max=400 step=50 label=\"Sprint distance\" unit=\"m\"\n//@control seconds slider min=5 max=60 step=1 label=\"Finish time\" unit=\"s\"\n//@control celsius slider min=-10 max=40 step=1 label=\"Track temperature\" unit=\"\u00b0C\"\n//@output speed number label=\"Average speed\" unit=\"m/s\" digits=3\n//@output accel number label=\"Steady acceleration needed\" unit=\"m/s\u00b2\" digits=3\n//@output warmed number label=\"Track after the sun adds +6 K\" unit=\"\u00b0C\" digits=3\n//@output kelvin number label=\"Same temperature in kelvin\" unit=\"K\" digits=3\nmain() = {\n  meters = 400;\n  seconds = 50;\n  celsius = -5;\n  distance = f64(meters) with units(\"m\");\n  time = f64(seconds) with units(\"s\");\n  // m / s -> m s^-1, and 2 m / s^2 -> m s^-2: Zed derives every unit for you.\n  .speed = distance / time;\n  .accel = 2.0 * distance / (time * time);\n  // \u00b0C is a *reading* on a scale; +6 K is a *change*. Reading + change = reading.\n  track = f64(celsius) with units(\"degC\");\n  .warmed = track + (6.0 with units(\"K\"));\n  .kelvin = warmed.to(\"K\");\n};",
+      "tryCode": "//@control meters slider min=50 max=400 step=50 label=\"Sprint distance\" unit=\"m\"\n//@control seconds slider min=5 max=60 step=1 label=\"Finish time\" unit=\"s\"\n//@control celsius slider min=-10 max=40 step=1 label=\"Track temperature\" unit=\"°C\"\n//@output speed number label=\"Average speed\" unit=\"m/s\" digits=3\n//@output accel number label=\"Steady acceleration needed\" unit=\"m/s²\" digits=3\n//@output warmed number label=\"Track after the sun adds +6 K\" unit=\"°C\" digits=3\n//@output kelvin number label=\"Same temperature in kelvin\" unit=\"K\" digits=3\nmeters = 400;\nseconds = 50;\ncelsius = -5;\ndistance = f64(meters) with units(\"m\");\ntime = f64(seconds) with units(\"s\");\n// m / s -> m s^-1, and 2 m / s^2 -> m s^-2: Zed derives every unit for you.\n.speed = distance / time;\n.accel = 2.0 * distance / (time * time);\n// °C is a *reading* on a scale; +6 K is a *change*. Reading + change = reading.\ntrack = f64(celsius) with units(\"degC\");\n.warmed = track + (6.0 with units(\"K\"));\n.kelvin = warmed.to(\"K\");",
       "expectedOutput": "record:{speed=f64:0x4020000000000000,accel=f64:0x3fd47ae147ae147b,warmed=f64:0x3ff0000000000000,kelvin=f64:0x4071226666666666}"
     },
     {
       "id": "units-try-add-meters-seconds",
       "title": "Try adding meters to seconds",
       "prompt": "Distance plus time has no physical meaning, so Zed rejects it before the program can run.",
-      "hint": "Units must match to add or subtract. Multiplying or dividing is always fine \u2014 the units combine automatically.",
+      "hint": "Units must match to add or subtract. Multiplying or dividing is always fine — the units combine automatically.",
       "mode": "expected_error",
-      "tryCode": "main() -> f64 = {\n  distance = 100.0 with units(\"m\");\n  time = 9.58 with units(\"s\");\n  distance + time\n};",
+      "tryCode": "distance = 100.0 with units(\"m\");\ntime = 9.58 with units(\"s\");\ndistance + time",
       "expectedErrorCode": "E_UNIT_MISMATCH"
     },
     {
       "id": "units-try-add-two-temperatures",
       "title": "Try adding two Celsius readings",
-      "prompt": "Is 20 \u00b0C + 10 \u00b0C equal to 30 \u00b0C or 576.3 K? Neither makes sense, so Zed rejects adding two temperature readings.",
+      "prompt": "Is 20 °C + 10 °C equal to 30 °C or 576.3 K? Neither makes sense, so Zed rejects adding two temperature readings.",
       "hint": "Subtracting two readings is fine (it gives a difference in K), and so is adding a difference to a reading.",
       "mode": "expected_error",
-      "tryCode": "main() -> f64 = {\n  morning = 20.0 with units(\"degC\");\n  noon = 10.0 with units(\"degC\");\n  morning + noon\n};",
+      "tryCode": "morning = 20.0 with units(\"degC\");\nnoon = 10.0 with units(\"degC\");\nmorning + noon",
       "expectedErrorCode": "E_UNIT_MISMATCH"
     },
     {
       "id": "security-try-secret-index",
       "title": "Try using a secret as a table index",
-      "prompt": "Reading `table[secret]` would load a different memory address for each secret value \u2014 a classic cache-timing leak. `@cryptosafe` rejects it.",
+      "prompt": "Reading `table[secret]` would load a different memory address for each secret value — a classic cache-timing leak. `@cryptosafe` rejects it.",
       "hint": "Scan the whole table and pick the entry with a branch-free select instead, so every secret takes the same time.",
       "mode": "expected_error",
-      "tryCode": "@cryptosafe\nlookup(i: int[0..=3] with taint(#secret)) -> int = [10, 20, 30, 40][i] else #outOfBounds -> 0;\n\nmain() -> int = lookup(2);",
+      "tryCode": "@cryptosafe\nlookup(i: int[0..=3] with taint(#secret)) -> int = [10, 20, 30, 40][i] else #outOfBounds -> 0;\n\nlookup(2)",
       "expectedErrorCode": "E_CRYPTOSAFE_SECRET_INDEX"
     }
   ],
@@ -135,6 +135,6 @@
         }
       }
     ],
-    "guidance": "Compare `20 \u00b0C (reading) + 5 K (change)` against rejected `20 \u00b0C + 10 \u00b0C` and see how derived units combine into `9 J` of kinetic energy."
+    "guidance": "Compare `20 °C (reading) + 5 K (change)` against rejected `20 °C + 10 °C` and see how derived units combine into `9 J` of kinetic energy."
   }
 }

@@ -1,0 +1,109 @@
+//! Regression tests for `BE-1` (relocated position-independent ARM64 jump tables) and `BE-2` (shared AAPCS64
+//! overflow stack-parameter slot counter across `IR_PARAM` and `IR_FPARAM`).
+
+import ir.{IrFunc, vty_f64, vty_i64, vty_void};
+
+import isa_tiers.{fill_i, gi};
+
+import lower.{arm64_compile_cfg_fn, concat_unit_images};
+
+import lower_step.{reloc_page21, reloc_pageoff12, sym_rodata};
+
+import mop_verify.{verify_meets_with_relocs};
+
+import programs.{mk_base_fn, prog_gamma_abs_diff};
+
+import programs_ext.{prog_rodata_switch};
+
+/// Builds a 1-block function taking 9 `i64` params (`IR_PARAM 0..=8`) and 9 `f64` params (`IR_FPARAM 0..=8`).
+///
+/// Overflow params `IR_PARAM(8)` and `IR_FPARAM(8)` MUST occupy distinct stack slots (`frame + 0` and
+/// `frame + 8`) rather than colliding at `frame + 0`.
+local prog_9int_9f64_params() -> IrFunc {
+  i = vty_i64();
+  f = vty_f64();
+  v = vty_void();
+  e: [int] = [];
+  // ops: 9 IR_PARAM (op=2), 9 IR_FPARAM (op=3), 1 IR_F2I (op=34, a0=17), 1 IR_ADD (op=5, a0=8, a1=18), 1
+  // IR_RET (op=50, a0=19)
+  ops = [2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 34, 5, 50];
+  vty = [i, i, i, i, i, i, i, i, i, f, f, f, f, f, f, f, f, f, i, i, v];
+  blk = fill_i(21, 0);
+  a0 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17, 8, 19];
+  a1 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18, -1];
+  a2 = fill_i(21, 0);
+  imm = [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0];
+  mk_base_fn(1, ops, vty, blk, a0, a1, a2, imm, fill_i(21, -1), e, e, e, e)
+}
+
+/// Counts relocations in [kinds]/[syms]/[adds] matching `(want_kind, want_sym, want_add)`.
+local count_reloc(kinds: [int], syms: [int], adds: [int], want_k: int, want_s: int, want_a: int) -> int {
+  loop k {
+    initial .cnt = 0;
+    while k < kinds.len;
+    if gi(kinds, k, -1) == want_k && gi(syms, k, -1) == want_s && gi(adds, k, -1) == want_a {
+      cnt' = cnt + 1;
+    };
+  }.cnt
+}
+
+/// Counts occurrences of `LDR x16, [sp, #off]` (`0xF94003F0 | ((off/8) << 10)`) and `LDR d29, [sp, #off]`
+/// (`0xFD4003FD | ((off/8) << 10)`) in [words].
+local has_word(words: [int], target: int) -> bool {
+  loop k {
+    initial .hit = false;
+    while k < words.len && !hit;
+    if gi(words, k, -1) == target {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// BE-1a: status and relocations.
+test_be1_relocs() -> bool {
+  im = arm64_compile_cfg_fn(prog_rodata_switch());
+  has_p21 = count_reloc(im.reloc_kinds, im.reloc_syms, im.reloc_addends, reloc_page21(), sym_rodata(), 32)
+    == 1;
+  has_po12 = count_reloc(im.reloc_kinds, im.reloc_syms, im.reloc_addends, reloc_pageoff12(), sym_rodata(), 32)
+    == 1;
+  im.status == 0 && has_p21 && has_po12
+}
+
+/// BE-1b: meets verifier.
+test_be1_meets() -> bool {
+  im = arm64_compile_cfg_fn(prog_rodata_switch());
+  verify_meets_with_relocs(im.words, im.reloc_offs).ok
+}
+
+/// BE-1c: concat_unit_images.
+test_be1_concat() -> bool {
+  im = arm64_compile_cfg_fn(prog_rodata_switch());
+  comb = concat_unit_images(arm64_compile_cfg_fn(prog_gamma_abs_diff()), im);
+  comb_p21 = count_reloc(
+    comb.reloc_kinds,
+    comb.reloc_syms,
+    comb.reloc_addends,
+    reloc_page21(),
+    sym_rodata(),
+    32,
+  )
+    == 1;
+  comb.status == 0 && comb_p21
+}
+
+/// BE-2: ARM64 9 int + 9 f64 params use distinct monotonic stack slots.
+test_be2_arm64_mixed_9int_9f64_stack_slots() -> bool {
+  im = arm64_compile_cfg_fn(prog_9int_9f64_params());
+  meets_ok = verify_meets_with_relocs(im.words, im.reloc_offs).ok;
+  // `LDR x16, [sp, #frame + 0]` and `LDR d29, [sp, #frame + 8]` (distinct slots, no collision!).
+  slot0_imm12 = im.frame_bytes div 8;
+  slot1_imm12 = (im.frame_bytes + 8) div 8;
+  ldr_x16_slot0 = 4181722096 + slot0_imm12 * 1024;
+  ldr_d29_slot1 = 4248830973 + slot1_imm12 * 1024;
+  ldr_d29_slot0 = 4248830973 + slot0_imm12 * 1024;
+  im.status == 0
+    && meets_ok
+    && has_word(im.words, ldr_x16_slot0)
+    && has_word(im.words, ldr_d29_slot1)
+    && !has_word(im.words, ldr_d29_slot0)
+}

@@ -424,7 +424,8 @@ impl<'a> TaintBuilder<'a> {
             | Expr::ParBool { .. }
             | Expr::Display(DisplayExpr::Set(_) | DisplayExpr::Map(_))
             | Expr::StringInterp { .. }
-            | Expr::With { .. } => self.eval_container_taint(expr, expr_vals),
+            | Expr::With { .. }
+            | Expr::Remap(_) => self.eval_container_taint(expr, expr_vals),
             Expr::If { .. }
             | Expr::Match { .. }
             | Expr::Else { .. }
@@ -463,6 +464,9 @@ impl<'a> TaintBuilder<'a> {
                 for u in updates {
                     acc.join_in_place(&self.live_val(u.value, expr_vals));
                 }
+            }
+            Expr::Remap(r) => {
+                r.for_each_child_expr(|c| acc.join_in_place(&self.live_val(c, expr_vals)));
             }
             _ => {}
         }

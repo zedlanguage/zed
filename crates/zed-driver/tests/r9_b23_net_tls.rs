@@ -213,7 +213,7 @@ test_two_seals(key: [int], iv: [int], pt: [int]) -> [int] {
     r2: TlsSealed = tls_seal(r1.session, cap, key, iv, [23], pt) else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: s0, record: [] });
     o1: TlsOpened = tls_open(s0, cap, key, iv, [23], r1.record) else (#capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord | #tlsSeqOverflow | #tlsBadRecordMac) -> ({ session: s0, plaintext: [] });
     o2: TlsOpened = tls_open(o1.session, cap, key, iv, [23], r2.record) else (#capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord | #tlsSeqOverflow | #tlsBadRecordMac) -> ({ session: s0, plaintext: [] });
-    replay: TlsOpened = tls_open(o1.session, cap, key, iv, [23], r1.record) else #tlsBadRecordMac -> ({ session: s0, plaintext: [99] }) else (#capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord | #tlsSeqOverflow) -> ({ session: s0, plaintext: [] });
+    replay: TlsOpened = tls_open(o1.session, cap, key, iv, [23], r1.record) else #tlsBadRecordMac -> ({ session: s0, plaintext: [99] }), (#capabilityDenied | #tlsTruncated | #tlsInvalidContentType | #tlsInvalidVersion | #tlsRecordOverflow | #tlsEmptyRecord | #tlsSeqOverflow) -> ({ session: s0, plaintext: [] });
     [r1.session.send_seq, r2.session.send_seq, o2.session.recv_seq, if r1.record != r2.record { 1 } else { 0 }, if o1.plaintext == pt { 1 } else { 0 }, if o2.plaintext == pt { 1 } else { 0 }, if replay.plaintext.len() == 1 && (replay.plaintext[0] else #outOfBounds -> 0) == 99 { 1 } else { 0 }]
 }
 main() -> int = 0;

@@ -211,6 +211,10 @@ local step_ty_atom(m: TMach) -> TMach | CompileErr {
       (a2, tid) = arena_alloc_type(p.arena, #infer, sp);
       m with { p = fp_bump(p with { arena = a2 }), tys = m.tys.push(tid), frames = m.frames.push(#tyFacets) }
     },
+    #wildAtom -> {
+      (a2, tid) = arena_alloc_type(p.arena, #anyAtom, sp);
+      m with { p = fp_bump(p with { arena = a2 }), tys = m.tys.push(tid), frames = m.frames.push(#tyFacets) }
+    },
     #lBracket -> m with {
       p = fp_bump(p),
       frames = m.frames.push(#tyFacets).push(#tyArrClose(sp)).push(#tyUnion(fp_span(fp_bump(p)))),

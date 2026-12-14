@@ -402,3 +402,29 @@ fn materialize_tuple_domain(
     }
     Some(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expr_util_domain_edge_cases() {
+        let empty_range = BinderDomain::IntRange {
+            lo: Int::from(5),
+            hi: Int::from(1),
+        };
+        assert!(default_domain_val(&empty_range).is_none());
+        let mut next_idx = 0i64;
+        assert!(materialize_finite_domain(&BinderDomain::Int, 8, &mut next_idx).is_none());
+        let big = BinderDomain::IntRange {
+            lo: Int::from(0),
+            hi: Int::from(10),
+        };
+        assert!(materialize_finite_domain(&big, 4, &mut next_idx).is_none());
+        let tup = BinderDomain::Tuple(vec![BinderDomain::Bool, empty_range]);
+        assert_eq!(
+            materialize_finite_domain(&tup, 8, &mut next_idx),
+            Some(Vec::new())
+        );
+    }
+}

@@ -172,7 +172,7 @@ top_base = 40;
 safe_div(a: int, b: int) -> int = (a div b) else #divByZero -> 0;
 
 payload_else(x: int) -> int =
-    (if x < 0 { #bad(-x) } else { x }) else #bad(v) -> v + 100 else _ -> -1;
+    (if x < 0 { #bad(-x) } else { x }) else #bad(v) -> v + 100, _ -> -1;
 
 catch_all_else(b: int) -> int = (10 div b) else _ -> 999;
 

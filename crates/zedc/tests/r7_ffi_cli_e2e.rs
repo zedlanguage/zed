@@ -206,10 +206,10 @@ iso_exit: (x: i64) -> i64 | #signal | #exit | #lost;
 main() -> int = {{
     seed = {{ .a = 4; .b = 5; }};
     x = dir_ma(seed.a, seed.b, 2);
-    y = iso_crash(1) else #signal -> 100 else #exit -> -1 else #lost -> -2;
-    z = iso_exit(9) else #signal -> -1 else #exit -> 200 else #lost -> -2;
-    w = iso_ma(3, 6, 1) else #signal -> -1 else #exit -> -2 else #lost -> -3;
-    w2 = iso_ma(1, 2, 3) else #signal -> -1 else #exit -> -2 else #lost -> -3;
+    y = iso_crash(1) else #signal -> 100, #exit -> -1, #lost -> -2;
+    z = iso_exit(9) else #signal -> -1, #exit -> 200, #lost -> -2;
+    w = iso_ma(3, 6, 1) else #signal -> -1, #exit -> -2, #lost -> -3;
+    w2 = iso_ma(1, 2, 3) else #signal -> -1, #exit -> -2, #lost -> -3;
     x + y + z + w + w2
 }};
 "#

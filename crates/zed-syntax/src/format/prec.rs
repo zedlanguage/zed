@@ -135,6 +135,9 @@ pub(super) fn head_unsafe_of(arena: &AstArena, root: ExprId) -> bool {
                 }
             }
             Expr::Else { expr, arms } => {
+                if arms.len() >= 2 {
+                    return true;
+                }
                 stack.push(*expr);
                 for arm in arms {
                     stack.push(arm.body);
@@ -255,6 +258,32 @@ pub(super) fn binary_lhs_min_prec_of(arena: &AstArena, op: BinOp, lhs: ExprId, b
 
 pub(super) fn needs_brace_body_parens_of(arena: &AstArena, body: ExprId) -> bool {
     !matches!(arena.expr(body), Some(Expr::Block { .. })) && starts_with_block_of(arena, body)
+}
+
+/// True if `id` starts with a parenthesized `(params) -> ...` lambda head that
+/// `else_pattern_arrow_end_at` would mistake for an `else` arm after `,`.
+pub(super) fn starts_with_paren_lambda_of(arena: &AstArena, id: ExprId) -> bool {
+    let Some(Expr::Lambda { params, .. }) = arena.expr(id) else {
+        return false;
+    };
+    let [p] = params.as_slice() else {
+        return true;
+    };
+    p.ty.is_some()
+        || p.default.is_some()
+        || arena.is_erased_param(p)
+        || arena.expr_param_pat(id, 0).is_some()
+}
+
+/// Minimum precedence for `item` when followed by `, next` in a tuple or call.
+pub(super) fn comma_item_min_prec_of(arena: &AstArena, item: ExprId, next: Option<ExprId>) -> u8 {
+    if matches!(arena.expr(item), Some(Expr::Else { .. }))
+        && next.is_some_and(|n| starts_with_paren_lambda_of(arena, n))
+    {
+        PREC_OR
+    } else {
+        PREC_LAMBDA
+    }
 }
 
 impl Fmt<'_> {

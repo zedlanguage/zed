@@ -76,11 +76,10 @@ local decl_has_foreign_annot(arena: AstArena, did: DeclId, interner: StringInter
 }.hit;
 
 /// Indexes top-level pure `#function` declarations and `@foreign` declaration names for `O(1)` lookup.
-local index_top_callables(
-  arena: AstArena,
-  top_decls: [DeclId],
-  interner: StringInterner,
-) -> (Map(Utf8String, DeclFunction), Set(Utf8String)) {
+local index_top_callables(arena: AstArena, top_decls: [DeclId], interner: StringInterner) -> (
+  Map(Utf8String, DeclFunction),
+  Set(Utf8String),
+) {
   st = loop i {
     initial .m: Map(Utf8String, DeclFunction) = Map();
     initial .fs: Set(Utf8String) = Set();
@@ -93,9 +92,9 @@ local index_top_callables(
         nm = interner_resolve_or_empty(interner, f.name);
         if is_f then (m, fs.insert(nm)) else (m.set(nm, f), fs)
       },
-      #signature(sig) -> if is_f {
-        (m, fs.insert(interner_resolve_or_empty(interner, sig.name)))
-      } else { (m, fs) },
+      #signature(sig) -> if is_f { (m, fs.insert(interner_resolve_or_empty(interner, sig.name))) } else {
+        (m, fs)
+      },
       _ -> (m, fs),
     };
   };
@@ -240,34 +239,34 @@ local step_eval_call(
       #err("#capDenied: foreign calls are forbidden in pure watch probes")
     } else {
       match funcs.get(fname) {
-      #notFound -> #err("unknown pure function `" ++ fname ++ "`"),
-      fn_decl -> if fn_decl.params.len != c.args.len {
-        #err("arity mismatch calling `" ++ fname ++ "`")
-      } else {
-        arg_res = loop i {
-          initial .eids: [ExprId] = [];
-          initial .err: Utf8String | #none = #none;
-          while i < c.args.len && err is #none;
-          match c.args[i] {
-            #outOfBounds -> {
-              err' = "missing call argument";
-            },
-            arg -> match arg.value {
-              #none -> {
-                err' = "punned call argument unsupported in pure probe";
+        #notFound -> #err("unknown pure function `" ++ fname ++ "`"),
+        fn_decl -> if fn_decl.params.len != c.args.len {
+          #err("arity mismatch calling `" ++ fname ++ "`")
+        } else {
+          arg_res = loop i {
+            initial .eids: [ExprId] = [];
+            initial .err: Utf8String | #none = #none;
+            while i < c.args.len && err is #none;
+            match c.args[i] {
+              #outOfBounds -> {
+                err' = "missing call argument";
               },
-              v_eid -> {
-                eids' = eids.push(v_eid);
+              arg -> match arg.value {
+                #none -> {
+                  err' = "punned call argument unsupported in pure probe";
+                },
+                v_eid -> {
+                  eids' = eids.push(v_eid);
+                },
               },
-            },
+            };
           };
-        };
-        match arg_res.err {
-          #none -> push_seq_eval(arg_res.eids, env, frames.push(#efCallApply(fn_decl, c.args.len)), vals),
-          e -> #err(e),
-        }
-      },
-    }
+          match arg_res.err {
+            #none -> push_seq_eval(arg_res.eids, env, frames.push(#efCallApply(fn_decl, c.args.len)), vals),
+            e -> #err(e),
+          }
+        },
+      }
     }
   },
   _ -> #err("callee must be a direct top-level function name"),

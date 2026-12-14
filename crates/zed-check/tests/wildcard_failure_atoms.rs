@@ -114,7 +114,7 @@ fn discarded_failure_atoms_propagate_into_else_handlers_and_inferred_types() -> 
         eval_kernel(
             "main() -> int = \
              ({ a, _, _ = (1, 1 div 0, [1][9]); a }) \
-             else #divByZero -> 11 else #outOfBounds -> 22;"
+             else #divByZero -> 11, #outOfBounds -> 22;"
         )?,
         Some(Value::Int(Int::from(11)))
     );

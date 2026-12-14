@@ -127,39 +127,35 @@ fn push_joined(
     }
 }
 
+fn push_immediate_diag(out: &mut String, heap: &RtHeap, w: Word) -> Result<bool, RtError> {
+    if w.is_unit() {
+        out.push_str("()");
+    } else if let Some(b) = w.as_bool() {
+        out.push_str(if b { "true" } else { "false" });
+    } else if let Some(n) = w.as_int() {
+        let _ = write!(out, "{n}");
+    } else if let Some(f) = w.as_f64() {
+        let _ = write!(out, "{f}");
+    } else if let Some(id) = w.as_atom() {
+        let _ = write!(out, "#{id}");
+    } else if w.is_small_str() {
+        let s = heap.rope_to_string_inner(w)?;
+        let _ = write!(out, "{s:?}");
+    } else if w.is_small_bytes() {
+        let _ = write!(out, "bytes({})", w.small_len());
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 fn push_word_diag(
     out: &mut String,
     heap: &RtHeap,
     w: Word,
     stack: &mut Vec<FmtTask>,
 ) -> Result<(), RtError> {
-    if w.is_unit() {
-        out.push_str("()");
-        return Ok(());
-    }
-    if let Some(b) = w.as_bool() {
-        out.push_str(if b { "true" } else { "false" });
-        return Ok(());
-    }
-    if let Some(n) = w.as_int() {
-        let _ = write!(out, "{n}");
-        return Ok(());
-    }
-    if let Some(f) = w.as_f64() {
-        let _ = write!(out, "{f}");
-        return Ok(());
-    }
-    if let Some(id) = w.as_atom() {
-        let _ = write!(out, "#{id}");
-        return Ok(());
-    }
-    if w.is_small_str() {
-        let s = heap.rope_to_string_inner(w)?;
-        let _ = write!(out, "{s:?}");
-        return Ok(());
-    }
-    if w.is_small_bytes() {
-        let _ = write!(out, "bytes({})", w.small_len());
+    if push_immediate_diag(out, heap, w)? {
         return Ok(());
     }
     let hdr = heap.header_inner(w)?;
@@ -255,5 +251,56 @@ fn format_bigint_decimal(out: &mut String, sign: i8, limbs: &[u64]) {
         for &c in rest.iter().rev() {
             let _ = write!(out, "{c:09}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_keypath_steps_covers_all_step_kinds_and_errors() {
+        let heap = RtHeap::new();
+        assert!(format_keypath_steps(&heap, &[Word::int(0)]).is_err());
+        assert!(format_keypath_steps(&heap, &[Word::unit(), Word::int(0)]).is_err());
+        assert!(format_keypath_steps(&heap, &[Word::int(STEP_FIELD), Word::int(0)]).is_err());
+        let steps = [
+            Word::int(STEP_KEY),
+            Word::int(7),
+            Word::int(STEP_RANK),
+            Word::int(2),
+            Word::int(STEP_GEN),
+            Word::int(5),
+            Word::int(STEP_SITE_RANK),
+            Word::int(9),
+            Word::int(99),
+            Word::int(0),
+        ];
+        let rendered = format_keypath_steps(&heap, &steps).unwrap_or_default();
+        assert_eq!(rendered, "[7, @2, gen(5), site(9), 0]");
+        let mut out = String::new();
+        assert!(format_word_diag(&mut out, &heap, Word::unit()).is_ok());
+        assert!(format_word_diag(&mut out, &heap, Word::bool(true)).is_ok());
+        assert!(format_word_diag(&mut out, &heap, Word::bool(false)).is_ok());
+        assert!(format_word_diag(&mut out, &heap, Word::int(42)).is_ok());
+        assert!(format_word_diag(&mut out, &heap, Word::f64(1.5)).is_ok());
+        assert!(format_word_diag(&mut out, &heap, Word::atom(3)).is_ok());
+        assert_eq!(out, "()truefalse421.5#3");
+        let mut heap = RtHeap::new();
+        let s_small = heap.alloc_rope_str("hi").ok().unwrap_or(Word::unit());
+        let b_small = heap.alloc_bytes(b"ab").ok().unwrap_or(Word::unit());
+        let mut out2 = String::new();
+        assert!(format_word_diag(&mut out2, &heap, s_small).is_ok());
+        assert!(format_word_diag(&mut out2, &heap, b_small).is_ok());
+        assert_eq!(out2, "\"hi\"bytes(2)");
+        assert_eq!(format_keypath_steps(&heap, &[]).ok().as_deref(), Some("[]"));
+        let bi = heap.alloc_bigint(1, &[42]).ok().unwrap_or(Word::unit());
+        let bi_neg = heap.alloc_bigint(-1, &[7]).ok().unwrap_or(Word::unit());
+        let fi = heap.alloc_flat_i64(&[1, 2], 4).ok().unwrap_or(Word::unit());
+        let mut out3 = String::new();
+        assert!(format_word_diag(&mut out3, &heap, bi).is_ok());
+        assert!(format_word_diag(&mut out3, &heap, bi_neg).is_ok());
+        assert!(format_word_diag(&mut out3, &heap, fi).is_ok());
+        assert_eq!(out3, "42-7(1, 2)");
     }
 }

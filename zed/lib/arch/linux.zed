@@ -31,11 +31,12 @@ LINUX_O_CLOEXEC: int = 524288;
 linux_syscall_nr(isa: IsaKind, op: Utf8String) -> int = match isa {
   #x86_64 -> if op == "mmap" { 9 } else if op == "mprotect" { 10 } else if op == "munmap" { 11 } else if op
     == "openat2" { 437 } else if op == "epoll_create1" { 291 } else if op == "epoll_wait" { 232 } else if op
-    == "clock_gettime" { 228 } else if op == "getrandom" { 318 } else if op == "futex" { 202 } else if op
-    == "perf_event_open" { 298 } else { -1 },
+    == "epoll_pwait" { 281 } else if op == "clock_gettime" { 228 } else if op == "getrandom" {
+    318
+  } else if op == "futex" { 202 } else if op == "perf_event_open" { 298 } else { -1 },
   #aarch64 -> if op == "mmap" { 222 } else if op == "mprotect" { 226 } else if op == "munmap" {
     215
-  } else if op == "openat2" { 437 } else if op == "epoll_create1" { 20 } else if op == "epoll_wait" {
+  } else if op == "openat2" { 437 } else if op == "epoll_create1" { 20 } else if op == "epoll_pwait" {
     22
   } else if op == "clock_gettime" { 113 } else if op == "getrandom" { 278 } else if op == "futex" {
     98
@@ -147,7 +148,14 @@ linux_intrinsics(isa: IsaKind, profile: RuntimeProfile) -> [ForeignIntrinsicDesc
     lin_desc("proc_spawn", abi, "posix_spawn", -1, "proc", false),
     lin_desc("proc_wait", abi, "waitpid", -1, "proc", false),
     lin_desc("net_poll_create", abi, "epoll_create1", linux_syscall_nr(isa, "epoll_create1"), "net", true),
-    lin_desc("net_poll", abi, "epoll_wait", linux_syscall_nr(isa, "epoll_wait"), "net", true),
+    lin_desc(
+      "net_poll",
+      abi,
+      if isa == #aarch64 then "epoll_pwait" else "epoll_wait",
+      linux_syscall_nr(isa, if isa == #aarch64 then "epoll_pwait" else "epoll_wait"),
+      "net",
+      true,
+    ),
     lin_desc("clock_monotonic", abi, "clock_gettime", linux_syscall_nr(isa, "clock_gettime"), "clock", false),
     lin_desc("entropy_random", abi, "getrandom", linux_syscall_nr(isa, "getrandom"), "random", false),
   ];

@@ -144,7 +144,11 @@ fn zedc_run_prints_middle_end_line_only_with_opt_remarks() -> TestRes {
         &["run", "--dot-assign", "--remarks=opt"],
         &disk("lib/crypto/x25519.zed"),
     )?;
-    assert!(middle_end_line(&crypto.stderr).ends_with(" skipped=cryptosafe_funcs"));
+    let crypto_line = middle_end_line(&crypto.stderr);
+    assert!(
+        crypto_line.starts_with("middle-end: level=Release applied=true"),
+        "mixed @cryptosafe module optimizes non-secret code safely: {crypto_line}"
+    );
     Ok(())
 }
 
@@ -220,11 +224,11 @@ fn zedc_opt_flag_controls_middle_end_and_cpu_tiers_remarks_match_linked_unit() -
     )?;
     let tier_line = middle_end_line(&out_tier.stdout);
     assert!(
-        tier_line.starts_with("middle-end: level=Release applied=false")
-            && tier_line.ends_with(" skipped=cpu_tiers"),
-        "cpu-tiers release must report honest linked-unit skip: {tier_line}"
+        tier_line.starts_with("middle-end: level=Release applied=true")
+            && tier_line.contains("tier_vector_plans=1"),
+        "cpu-tiers release must report linked-unit middle-end metrics: {tier_line}"
     );
-    assert_eq!(law_rewrites(&tier_line)?, 0, "{tier_line}");
+    assert!(law_rewrites(&tier_line)? > 0, "{tier_line}");
     let run_tier = Command::new(&exe_tier).output()?;
     assert!(run_tier.status.success());
     assert_eq!(run_tier.stdout, run_off.stdout);
@@ -268,7 +272,8 @@ fn zedc_opt_flag_controls_middle_end_and_cpu_tiers_remarks_match_linked_unit() -
     )?;
     let tier_cs_line = middle_end_line(&out_tier_cs.stdout);
     assert!(
-        tier_cs_line.ends_with(" skipped=cryptosafe_funcs"),
+        tier_cs_line.starts_with("middle-end: level=Release applied=true")
+            && tier_cs_line.contains("tier_vector_plans=1"),
         "cpu-tiers cryptosafe: {tier_cs_line}"
     );
 

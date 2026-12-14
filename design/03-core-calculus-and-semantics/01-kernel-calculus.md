@@ -177,7 +177,7 @@ specified below.
 | Recursive function / mutual / multi-D recurrence | `fix(∅, step, Definedness { key_var, domain })` | Graph-inclusion lattice over keypaths |
 | `m with store(...)` | `port` (`Lookup` / `Push`) | Fusion and erasure stop at store boundary |
 | `s.via(c)` / `c1.then(c2)` | Composed stream `fam`/`gen` over `port` base bytes (`::bytes`) | Preserves base byte offset provenance |
-| `e else #a -> d` | `else(e, [#a], d)` | Explicit atom list only; bare `else d` is illegal |
+| `e else #a -> d1, #b -> d2` | `else(e, [#a -> d1, #b -> d2])` | Single `else` clause with explicit atom patterns or atom wildcard `#_`; bare `else d` (`E_SYN_BARE_ELSE`) and chained `else` (`E_SYNTAX_CHAINED_ELSE`) are illegal |
 
 ---
 
@@ -372,7 +372,7 @@ omitting a side condition admits a concrete counterexample.
 | **1** | Identity Reindex | `reindex(m, (k, v) -> (k, v), Identity) = m` | Unconditional. |
 | **2** | Reindex Fusion | `reindex(reindex(m, f, w1), g, w2) = reindex(m, g ∘ f, w2 ∘ w1)` | `f` and `g` pure (or order-independent with matching keypaths); witness composes. Eliminates intermediate collections. |
 | **3** | Fam-Reindex Fusion | `reindex(fam(D, k -> e), (k, v) -> (k', v'), w) = fam(D', ...)` when `k ↦ k'` is invertible with `inv` on `D' = image(k -> k', D)` | `inv` witnesses bijective domain transport; pure or order-independent bodies. |
-| **4** | Discard Identity & Fusion | `discard(m, _ -> true, M) = m`; `discard(discard(m, p, S), q, S) = discard(m, (k, v) -> p(k, v) && q(k, v), S)` | `p` fails-free or short-circuit `&&` preserves atom order (`p` evaluated before `q`). For `TopDown`, `p` and `q` operate at compatible depths. |
+| **4** | Discard Identity & Fusion | `discard(m, _ -> true, M) = m`; `discard(discard(m, p, S), q, S) = discard(m, (k, v) -> p(k, v) && q(k, v), S)` | Identity holds when `m` is non-failure (or `M` preserves `m`'s structure without demanding values). Fusion requires `p` pure with left-to-right short-circuit `&&` (so `q` is never evaluated on keys dropped or failed by `p`); for `TopDown`, `p` and `q` operate at compatible depths. |
 | **5** | Discard-Reindex Commutation | `discard(reindex(m, (k, v) -> (k', v'), w), q, S) = reindex(discard(m, (k, v) -> q(k', v'), S), (k, v) -> (k', v'), w)` | `v'` pure/total (otherwise dropping keys before computing `v'` could drop a failure atom that `q` would have seen); key-only `q` commutes unconditionally for pure `k'`. |
 | **6** | Disjoint Union Distribution | `op(a ⊎ b) = op(a) ⊎ op(b)` for `op ∈ { reindex(_, f, w), discard(_, p, S) }` | Target keys of `reindex(a)` and `reindex(b)` remain disjoint (preserved when `w` is injective on `dom(a) ∪ dom(b)`). |
 

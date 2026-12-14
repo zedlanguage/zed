@@ -47,21 +47,32 @@ emit_wipe_inst(ws: [int], ra: RegAllocResult, vid: int, u0: int) -> [int] {
 /// - [u0]: Operand 0 vreg.
 /// - [u1]: Operand 1 vreg.
 /// - [im]: Immediate / param index / memory offset.
+/// - [stack_slot]: Shared AAPCS64 overflow stack-parameter slot index (`0, 1, ...`) for
+///   `IR_PARAM`/`IR_FPARAM`.
 ///
 /// ## Returns
 /// Extended instruction word buffer.
-emit_simple_op(ws: [int], ra: RegAllocResult, i: int, op: int, u0: int, u1: int, im: int) -> [int] {
+emit_simple_op(
+  ws: [int],
+  ra: RegAllocResult,
+  i: int,
+  op: int,
+  u0: int,
+  u1: int,
+  im: int,
+  stack_slot: int,
+) -> [int] {
   if op == 0 { emit_store_vreg(emit_mov_imm64(ws, 16, im), ra, i, 16) } else if op == 1 {
     w1 = emit_w(emit_mov_imm64(ws, 16, im), mk_inst(50, 29, 16, 0, 0, 0, 0, 0));
     emit_store_vreg(w1, ra, i, 29)
   } else if op == 2 {
     w1 = if im < 8 { emit_w(ws, mk_inst(16, 16, 31, im, 0, 0, 0, 0)) } else {
-      emit_w(ws, mk_inst(28, 16, 31, 0, 0, ra.frame_bytes + (im - 8) * 8, 0, 0))
+      emit_w(ws, mk_inst(28, 16, 31, 0, 0, ra.frame_bytes + stack_slot * 8, 0, 0))
     };
     emit_store_vreg(w1, ra, i, 16)
   } else if op == 3 {
     w1 = if im < 8 { emit_w(ws, mk_inst(45, 29, im, 0, 0, 0, 0, 0)) } else {
-      emit_w(ws, mk_inst(52, 29, 31, 0, 0, ra.frame_bytes + (im - 8) * 8, 0, 0))
+      emit_w(ws, mk_inst(52, 29, 31, 0, 0, ra.frame_bytes + stack_slot * 8, 0, 0))
     };
     emit_store_vreg(w1, ra, i, 29)
   } else if op == 4 { ws } else if op == 36 {
@@ -140,11 +151,13 @@ apply_fixups(
       delta = (gi(blk_word_off, tgt, 0) - site) * 4;
       encode_inst(mk_inst(if kind == 2 then 68 else 69, aux, 0, 0, 0, delta, 0, 0))
     } else if kind == 4 {
+      rd = if aux == 0 then 16 else aux;
       page_delta = (rodata_base + tgt) div 4096 - site_byte div 4096;
-      encode_inst(mk_inst(27, 16, 0, 0, 0, page_delta, 0, 0))
-    } else if kind == 5 { encode_inst(mk_inst(0, 16, 16, 0, 0, (rodata_base + tgt) mod 4096, 0, 0)) } else {
-      encode_inst(mk_inst(26, 17, 0, 0, 0, rodata_base + tgt - site_byte, 0, 0))
-    };
+      encode_inst(mk_inst(27, rd, 0, 0, 0, page_delta, 0, 0))
+    } else if kind == 5 {
+      rd = if aux == 0 then 16 else aux;
+      encode_inst(mk_inst(0, rd, rd, 0, 0, (rodata_base + tgt) mod 4096, 0, 0))
+    } else { encode_inst(mk_inst(26, 17, 0, 0, 0, rodata_base + tgt - site_byte, 0, 0)) };
     if w_new < 0 {
       ok' = false;
     } else {
@@ -161,18 +174,18 @@ apply_fixups(
 /// - [jt_starts]: Starting index in [switch_targets] per jump table.
 /// - [jt_lens]: Entry count per jump table.
 /// - [switch_targets]: Flat switch target block table.
+/// - [jt_anchors]: Anchor word indices (`ADR x17, #0`) per jump table.
 /// - [blk_word_off]: Starting word index per basic block.
-/// - [rodata_base]: Page-aligned virtual byte offset of `.rodata`.
 ///
 /// ## Returns
-/// Flat little-endian `.rodata` byte array.
+/// Flat little-endian `.rodata` byte array with position-independent intra-`.text` jump-table offsets.
 build_rodata(
   rodata_words: [int],
   jt_starts: [int],
   jt_lens: [int],
+  jt_anchors: [int],
   switch_targets: [int],
   blk_word_off: [int],
-  rodata_base: int,
 ) -> [int] {
   b0 = loop k {
     initial .out: [int] = [];
@@ -182,14 +195,14 @@ build_rodata(
   loop t {
     initial .out = b0;
     while t < jt_starts.len;
-    tbl_addr = rodata_base + out.len;
+    anchor_byte = gi(jt_anchors, t, 0) * 4;
     st = gi(jt_starts, t, 0);
     ln = gi(jt_lens, t, 0);
     out' = loop j {
       initial .cur = out;
       while j < ln;
       blk_id = gi(switch_targets, st + j, 0);
-      cur' = push_u64(cur, gi(blk_word_off, blk_id, 0) * 4 - tbl_addr);
+      cur' = push_u64(cur, gi(blk_word_off, blk_id, 0) * 4 - anchor_byte);
     }.cur;
   }.out
 }

@@ -45,10 +45,10 @@
       "id": "ddg-independent-branches",
       "title": "Two independent branches",
       "description": "Two side-effect-free calculations that can run on separate cores, joined at the end.",
-      "code": "//@control seed slider min=1 max=12 step=1 label=\"Input seed\"\n//@control weight radio options=\"1:Light (1x)|2:Medium (2x)|4:Heavy (4x)\" label=\"Branch weight\"\n//@output branchA number label=\"Branch A (n² + 3w)\"\n//@output branchB number label=\"Branch B (5n + 7w)\"\n//@output total number label=\"Combined result\"\nworkA(n: int, w: int) -> int = n * n + w * 3;\nworkB(n: int, w: int) -> int = n * 5 + w * 7;\n\nmain() = {\n  seed = 4;\n  weight = 2;\n  // Neither branch reads the other, so Zed may run them on two cores at once.\n  .branchA = workA(n: seed, w: weight);\n  .branchB = workB(n: seed, w: weight);\n  .total = branchA + branchB;\n};",
+      "code": "//@control seed slider min=1 max=12 step=1 label=\"Input seed\"\n//@control weight radio options=\"1:Light (1x)|2:Medium (2x)|4:Heavy (4x)\" label=\"Branch weight\"\n//@output branchA number label=\"Branch A (n² + 3w)\"\n//@output branchB number label=\"Branch B (5n + 7w)\"\n//@output total number label=\"Combined result\"\nworkA(n: int, w: int) -> int = n * n + w * 3;\nworkB(n: int, w: int) -> int = n * 5 + w * 7;\n\nseed = 4;\nweight = 2;\n// Neither branch reads the other, so Zed may run them on two cores at once.\n.branchA = workA(n: seed, w: weight);\n.branchB = workB(n: seed, w: weight);\n.total = branchA + branchB;",
       "expectedOutput": "record:{branchA=int:22,branchB=int:34,total=int:56}",
       "expectedTypes": [
-        "main: () -> {| branchA: int, branchB: int, total: int |}"
+        "result: {| branchA: int, branchB: int, total: int |}"
       ]
     },
     {
@@ -57,10 +57,10 @@
       "id": "ddg-deterministic-reduce",
       "title": "Deterministic parallel totals",
       "description": "Sum and maximum with `><`, which always combines in the same tree shape.",
-      "code": "//@control scale slider min=1 max=10 step=1 label=\"Scale every reading by\"\n//@output sumOfSquares number label=\"Sum of squares (>< (+))\"\n//@output largest number label=\"Largest reading (>< max)\"\nmain() = {\n  readings = [3, 1, 4, 1, 5, 9, 2, 6];\n  scale = 1;\n  scaled = readings.map(v -> v * scale);\n  // `><` combines every element in a fixed balanced-tree order, so the result\n  // is bit-for-bit identical no matter how many cores share the work.\n  .sumOfSquares = scaled.map(v -> v * v) >< (+) else #empty -> 0;\n  .largest = scaled >< max else #empty -> 0;\n};",
+      "code": "//@control scale slider min=1 max=10 step=1 label=\"Scale every reading by\"\n//@output sumOfSquares number label=\"Sum of squares (>< (+))\"\n//@output largest number label=\"Largest reading (>< max)\"\nreadings = [3, 1, 4, 1, 5, 9, 2, 6];\nscale = 1;\nscaled = readings.map(v -> v * scale);\n// `><` combines every element in a fixed balanced-tree order, so the result\n// is bit-for-bit identical no matter how many cores share the work.\n.sumOfSquares = scaled.map(v -> v * v) >< (+) else #empty -> 0;\n.largest = scaled >< max else #empty -> 0;",
       "expectedOutput": "record:{sumOfSquares=int:173,largest=int:9}",
       "expectedTypes": [
-        "main: () -> {| largest: int, sumOfSquares: int |}"
+        "result: {| largest: int, sumOfSquares: int |}"
       ]
     }
   ],
@@ -71,7 +71,7 @@
       "prompt": "Set `seed` to 6 and `weight` to 4, then predict both branches before you look.",
       "hint": "Branch A = 36 + 12 = 48, branch B = 30 + 28 = 58, so the total is 106.",
       "mode": "executable",
-      "tryCode": "//@control seed slider min=1 max=12 step=1 label=\"Input seed\"\n//@control weight radio options=\"1:Light (1x)|2:Medium (2x)|4:Heavy (4x)\" label=\"Branch weight\"\n//@output branchA number label=\"Branch A (n² + 3w)\"\n//@output branchB number label=\"Branch B (5n + 7w)\"\n//@output total number label=\"Combined result\"\nworkA(n: int, w: int) -> int = n * n + w * 3;\nworkB(n: int, w: int) -> int = n * 5 + w * 7;\n\nmain() = {\n  seed = 6;\n  weight = 4;\n  // Neither branch reads the other, so Zed may run them on two cores at once.\n  .branchA = workA(n: seed, w: weight);\n  .branchB = workB(n: seed, w: weight);\n  .total = branchA + branchB;\n};",
+      "tryCode": "//@control seed slider min=1 max=12 step=1 label=\"Input seed\"\n//@control weight radio options=\"1:Light (1x)|2:Medium (2x)|4:Heavy (4x)\" label=\"Branch weight\"\n//@output branchA number label=\"Branch A (n² + 3w)\"\n//@output branchB number label=\"Branch B (5n + 7w)\"\n//@output total number label=\"Combined result\"\nworkA(n: int, w: int) -> int = n * n + w * 3;\nworkB(n: int, w: int) -> int = n * 5 + w * 7;\n\nseed = 6;\nweight = 4;\n// Neither branch reads the other, so Zed may run them on two cores at once.\n.branchA = workA(n: seed, w: weight);\n.branchB = workB(n: seed, w: weight);\n.total = branchA + branchB;",
       "expectedOutput": "record:{branchA=int:48,branchB=int:58,total=int:106}"
     }
   ],

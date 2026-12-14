@@ -3,7 +3,6 @@
 
 use crate::abi::{slice_from_raw, slice_from_raw_mut};
 use crate::abi_gen_wave::{SyncEnvPtr, map_wavefront_result};
-use crate::heartbeat::{HeartbeatConfig, HeartbeatScheduler};
 use crate::wavefront::{
     TileBounds, TileGridLayout, TileSpec, edit_distance_tiled, resolve_wavefront_workers,
     wavefront_tiled_2d_run,
@@ -125,30 +124,28 @@ pub unsafe extern "C" fn zed_rt_wavefront_tiled_2d_run(
         return -2;
     };
     let env = SyncEnvPtr(env_ptr);
-    let sched = if layout.should_parallelize(eff_workers) {
-        let Ok(s) = HeartbeatScheduler::new(HeartbeatConfig::with_workers(eff_workers)) else {
-            return -2;
-        };
-        Some(s)
+    let req_workers = if layout.should_parallelize(eff_workers) {
+        eff_workers
     } else {
-        None
+        1
     };
-    let res = wavefront_tiled_2d_run(
-        sched.as_ref(),
-        m,
-        n,
-        tile,
-        top_row,
-        left_col,
-        last_row,
-        last_col,
-        &|bounds, row_buf, left_in, right_out| {
-            invoke_tile_cb(tile_fn, n, bounds, row_buf, left_in, right_out, env)
-        },
-    );
-    if let Some(s) = sched {
-        s.shutdown();
-    }
+    let Ok(res) = crate::shared_pool::with_shared_pool(req_workers, |sched| {
+        wavefront_tiled_2d_run(
+            sched,
+            m,
+            n,
+            tile,
+            top_row,
+            left_col,
+            last_row,
+            last_col,
+            &|bounds, row_buf, left_in, right_out| {
+                invoke_tile_cb(tile_fn, n, bounds, row_buf, left_in, right_out, env)
+            },
+        )
+    }) else {
+        return -2;
+    };
     match res {
         Ok(corner) => {
             if !result_out.is_null() && result_out.is_aligned() {

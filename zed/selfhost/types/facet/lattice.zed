@@ -54,49 +54,54 @@ lattice_new(
     msg = "finite lattice with " ++ int_to_str(n) ++ " elements exceeds u16::MAX elements";
     #err(#malformedLatticeTable(msg))
   } else {
-    n_sq = n * n;
-    if top < 0 || top >= n {
-      msg = "top index " ++ int_to_str(top) ++ " out of range 0.." ++ int_to_str(n);
-      #err(#malformedLatticeTable(msg))
-    } else if le.len != n_sq || join.len != n_sq {
-      msg = "expected "
-        ++ int_to_str(n_sq)
-        ++ " entries for le/join, got "
-        ++ int_to_str(le.len)
-        ++ "/"
-        ++ int_to_str(join.len);
-      #err(#malformedLatticeTable(msg))
-    } else {
-      match lt.lattice_check_elem_table("join", join, n) {
-        #err(e) -> #err(e),
-        #ok -> {
-          meet_ok = match meet { #none -> #ok, #some(m) -> lt.lattice_validate_meet_table(m, n, n_sq) };
-          match meet_ok {
+    match lt.lattice_check_unique_names(elem_names) {
+      #err(e) -> #err(e),
+      #ok -> {
+        n_sq = n * n;
+        if top < 0 || top >= n {
+          msg = "top index " ++ int_to_str(top) ++ " out of range 0.." ++ int_to_str(n);
+          #err(#malformedLatticeTable(msg))
+        } else if le.len != n_sq || join.len != n_sq {
+          msg = "expected "
+            ++ int_to_str(n_sq)
+            ++ " entries for le/join, got "
+            ++ int_to_str(le.len)
+            ++ "/"
+            ++ int_to_str(join.len);
+          #err(#malformedLatticeTable(msg))
+        } else {
+          match lt.lattice_check_elem_table("join", join, n) {
             #err(e) -> #err(e),
             #ok -> {
-              widen_res = match widen {
-                #none -> #ok(join),
-                #some(wt) -> lt.lattice_validate_supplied("widen", wt, n, n_sq),
-              };
-              match widen_res {
+              meet_ok = match meet { #none -> #ok, #some(m) -> lt.lattice_validate_meet_table(m, n, n_sq) };
+              match meet_ok {
                 #err(e) -> #err(e),
-                #ok(w_tbl) -> {
-                  narrow_res = match narrow {
-                    #none -> #ok(lt.lattice_default_narrow(n)),
-                    #some(nt) -> lt.lattice_validate_supplied("narrow", nt, n, n_sq),
+                #ok -> {
+                  widen_res = match widen {
+                    #none -> #ok(join),
+                    #some(wt) -> lt.lattice_validate_supplied("widen", wt, n, n_sq),
                   };
-                  match narrow_res {
+                  match widen_res {
                     #err(e) -> #err(e),
-                    #ok(n_tbl) -> #ok(
-                      lt.FiniteLattice(elem_names:, top:, le:, join:, meet:, widen: w_tbl, narrow: n_tbl),
-                    ),
+                    #ok(w_tbl) -> {
+                      narrow_res = match narrow {
+                        #none -> #ok(lt.lattice_default_narrow(n)),
+                        #some(nt) -> lt.lattice_validate_supplied("narrow", nt, n, n_sq),
+                      };
+                      match narrow_res {
+                        #err(e) -> #err(e),
+                        #ok(n_tbl) -> #ok(
+                          lt.FiniteLattice(elem_names:, top:, le:, join:, meet:, widen: w_tbl, narrow: n_tbl),
+                        ),
+                      }
+                    },
                   }
                 },
               }
             },
           }
-        },
-      }
+        }
+      },
     }
   }
 }
@@ -136,7 +141,11 @@ lattice_flat(atoms: [Utf8String], top_name: Utf8String) -> #ok(FiniteLattice) | 
     #err(#malformedLatticeTable(msg))
   } else {
     top = atoms.len;
-    #ok(lt.lattice_build_flat_tables(atoms.push(top_name), top))
+    names = atoms.push(top_name);
+    match lt.lattice_check_unique_names(names) {
+      #err(e) -> #err(e),
+      #ok -> #ok(lt.lattice_build_flat_tables(names, top)),
+    }
   }
 }
 
@@ -164,7 +173,12 @@ lattice_chain(ascending_names: [Utf8String]) -> #ok(FiniteLattice) | #err(FacetE
   if ascending_names.len == 0 { #err(#emptyLattice) } else if ascending_names.len > 65535 {
     msg = "chain lattice with " ++ int_to_str(ascending_names.len) ++ " elements exceeds u16::MAX elements";
     #err(#malformedLatticeTable(msg))
-  } else { #ok(lt.lattice_build_chain_tables(ascending_names)) }
+  } else {
+    match lt.lattice_check_unique_names(ascending_names) {
+      #err(e) -> #err(e),
+      #ok -> #ok(lt.lattice_build_chain_tables(ascending_names)),
+    }
+  }
 }
 
 /// Infallible chain lattice builder for known-non-empty static prelude tables.

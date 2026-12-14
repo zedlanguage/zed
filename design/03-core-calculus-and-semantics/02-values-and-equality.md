@@ -271,7 +271,7 @@ both `bf16` (`24 >= 18`) and `f16` (`24 >= 24`) for `+`, `-`, `*`, `/`, and
 | Signed zero | Preserved faithfully (`+0.0 + (-0.0) == +0.0`, `(-0.0) + (-0.0) == -0.0`, `1.0 / (-0.0) == -Inf`). Additive identity of float `fold` is `-0.0` (see [Section 3.4](./03-collections-and-remapping.md#34-reductions-canonical-trees-and-scans)). |
 | Subnormals | Gradual underflow preserved (flush-to-zero and denormals-are-zero are forbidden under default IEEE semantics) |
 | NaN canonicalization | Every NaN-producing operation emits the format's single **canonical quiet NaN** bit pattern (sign 0, all-ones exponent, MSB significand 1, remaining payload bits 0). Signaling NaNs never trap; foreign sNaNs are quieted and canonicalized at the FFI boundary. |
-| NaN-in-NaN-out | Strict propagation across all numeric operations, including `min`, `max`, `pow(1.0, NaN) == NaN`, `pow(NaN, 0.0) == NaN`, `hypot(Inf, NaN) == NaN`, and elementwise numeric tuples/vectors. |
+| NaN-in-NaN-out | Strict propagation across numeric operations, including `min`, `max`, `pow(1.0, NaN) == NaN`, `pow(NaN, 0) == NaN`, and elementwise numeric tuples/vectors; `hypot(±Inf, NaN) == +Inf` follows IEEE 754-2019 / C99 (while `hypot` on finite + `NaN` yields canonical `NaN`). |
 | Contraction / FMA | Never silently contracted (`a * b + c` performs two roundings). Fused multiply-add is written explicitly as `fma(a, b, c)`. |
 | Reassociation | Forbidden on standard floats; reductions use the deterministic canonical balanced binary-decomposition tree ([Section 3.4](./03-collections-and-remapping.md#34-reductions-canonical-trees-and-scans)). |
 | Opt-in tradeoffs | Approximate math (`@approx`), fixed-point (`Fixed(m, n)`), and quantized (`Quant`) types are explicit opt-in annotations verified against error bounds in [Part IV](../04-type-system-and-verification/05-numerics-and-approx.md). |
@@ -287,7 +287,7 @@ static float hazard facts on every floating-point value:
 
 | Hazard Fact | Trigger Condition | Corresponding `@checked` Atom |
 |---|---|---|
-| `nan()` | Indeterminate form (`0.0 / 0.0`, `Inf - Inf`, `sqrt(-1.0)`, NaN operand) | `#nan` |
+| `nan()` | Indeterminate form (`0.0 / 0.0`, `Inf - Inf`, `sqrt(-1.0)`, NaN operand) | `#NaN` |
 | `overflow()` | Finite inputs whose rounded magnitude reaches `±Inf` | `#overflow` |
 | `divByZero()` | Non-zero finite dividend divided by `±0.0` | `#divByZero` |
 | `underflow()` | Non-zero exact result rounds into subnormal range or to `±0.0` | `#underflow` |
@@ -298,26 +298,26 @@ static float hazard facts on every floating-point value:
 
 When a computation requires floating-point hazards to surface as explicit data
 failures rather than `NaN`/`±Inf`, it uses a `@checked` float carrier (e.g.,
-`@checked f64`, or selective `@checked(#nan | #overflow) f64`):
+`@checked f64`, or selective `@checked(#NaN | #overflow) f64`):
 
-- Arithmetic on `@checked` floats produces `T | #nan | #overflow | #divByZero`
+- Arithmetic on `@checked` floats produces `T | #NaN | #overflow | #divByZero`
   (restricted to the hazards not statically proved impossible by interval
   arithmetic).
 - Where static domain proofs exclude a hazard (e.g., `x: f64[1.0..10.0]`
   divided by `y: f64[2.0..5.0]`), the corresponding failure atom is **deleted**
   from the result type at compile time with zero runtime check.
 - Where a hazard remains possible, the caller handles it explicitly with
-  `else #nan -> ...` or `match`.
+  `else #NaN -> ...` or `match` (whereas `FloatClass` classification returns `#nan`).
 
 ### Standard Library Float Functions
 
 | Function | Domain Notes & Special Values |
 |---|---|
-| `sqrt(x)` | `sqrt(-0.0) == -0.0`; `x < 0.0` yields canonical `NaN` (`nan()` / `#nan`) |
+| `sqrt(x)` | `sqrt(-0.0) == -0.0`; `x < 0.0` yields canonical `NaN` (`nan()` / `#NaN`) |
 | `log(x)`, `log2(x)`, `log10(x)` | `x == 0.0` yields `-Inf` (`divByZero()`); `x < 0.0` yields `NaN` (`nan()`) |
 | `asin(x)`, `acos(x)` | `abs(x) > 1.0` yields `NaN` (`nan()`) |
 | `pow(x, y)` | NaN-in-NaN-out (`pow(1.0, NaN) == NaN`, `pow(NaN, 0.0) == NaN`); `pow(x, 0) == 1.0` for non-NaN `x`; integer-exponent `f64 ^ Int` uses accurate double-double exponentiation |
-| `hypot(x, y)` | Overflow-free scaling; NaN-in-NaN-out (`hypot(Inf, NaN) == NaN`) |
+| `hypot(x, y)` | Overflow-free scaling; IEEE 754-2019 / C99 `hypot(±Inf, NaN) == +Inf`, finite + `NaN` yields canonical `NaN` |
 | `atan2(y, x)` | IEEE 754-2019 quadrant-preserving signed-zero semantics; NaN-in-NaN-out |
 | `fma(a, b, c)` | Single rounding of exact `a * b + c` |
 | `min(a, b)`, `max(a, b)` | IEEE 754-2019 `minimum`/`maximum` (`-0.0 < +0.0`, NaN-propagating) |
@@ -357,11 +357,14 @@ cfg = main::files["app.json"] else (#notFound | #ioError | #badEncoding) -> "{}"
 ```
 
 - Writing bare `e else d` without a pattern + `->` is a fail-closed parse
-  error (`E_SYN_BARE_ELSE`). Explicit wildcard `e else _ -> d` is accepted as
-  an explicit catch-all, while listing the exact failure atom(s) (`else #atom -> d`
-  or `else (#a | #b) -> d`) is strongly preferred (and mandatory in self-hosted
-  `zed/selfhost/` code) so adding a new failure mode upstream never disappears
-  silently into an unrelated fallback.
+  error (`E_SYN_BARE_ELSE`), and chaining `e else ... else ...` is rejected
+  (`E_SYNTAX_CHAINED_ELSE`); combine distinct atom fallbacks into one `else`
+  clause (`e else #a -> d1, #b -> d2` or braced `e else { #a -> d1, #b -> d2 }`).
+  Explicit wildcard `e else #_ -> d` (or `e else _ -> d`) is accepted as an
+  explicit catch-all, while listing the exact failure atom(s) (`else #atom -> d`,
+  `else (#a | #b) -> d`, or multi-arm `else #a -> d1, #b -> d2`) is strongly
+  preferred (and mandatory in self-hosted `zed/selfhost/` code) so adding a new
+  failure mode upstream never disappears silently into an unrelated fallback.
 - An `else` clause listing an atom statically proved absent from `e`'s type
   emits an **unreachable `else` diagnostic** (with repair removing the dead
   atom).

@@ -164,6 +164,26 @@ pub(crate) fn classify_prelude_math_func(zir: &ZirModule, fid: FuncId) -> Option
     {
         return Some(FastMathOp::Exp);
     }
+    if scan.callees.len() == 1
+        && !scan.callees.contains(&fid)
+        && any_callee_has_all(
+            zir,
+            &scan.callees,
+            fid,
+            &[
+                1.570_796_310_901_641_8,
+                1.589_325_471_229_585_7e-8,
+                6.123_233_932_053_594e-17,
+            ],
+        )
+    {
+        if has_f64(&scan, 0.0) && !has_f64(&scan, 1.0) {
+            return Some(FastMathOp::Sin);
+        }
+        if has_f64(&scan, 1.0) && !has_f64(&scan, 0.0) {
+            return Some(FastMathOp::Cos);
+        }
+    }
     let is_trig = has_f64(&scan, core::f64::consts::FRAC_PI_2)
         && has_f64(&scan, core::f64::consts::PI)
         && has_f64(&scan, core::f64::consts::FRAC_PI_4)

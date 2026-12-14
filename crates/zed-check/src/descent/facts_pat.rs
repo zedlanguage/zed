@@ -6,7 +6,7 @@ use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_syntax::ast::{
     AstArena, BoundaryItem, CallArg, ElseArm, Expr, ExprId, IndexKey, InitTarget, MatchArm, Pat,
-    PatId, RangeKind,
+    PatId, RangeKind, Stmt,
 };
 use zed_types::{TypeArena, TypeId, TypeNode, has_negative_recursive_occurrence, is_finite_type};
 
@@ -458,4 +458,29 @@ impl BodyWalker<'_> {
             }
         }
     }
+}
+
+pub(crate) fn collect_loop_shadow_names(
+    ast: &AstArena,
+    body: ExprId,
+    step_var: Option<SymId>,
+) -> Vec<SymId> {
+    let mut out = Vec::new();
+    if let Some(t) = step_var {
+        out.push(t);
+    }
+    if let Some(Expr::Block { stmts, .. }) = ast.expr(body) {
+        for &sid in stmts {
+            if let Some(Stmt::Initial { target, .. }) = ast.stmt(sid) {
+                match target {
+                    InitTarget::Typed { name, .. } | InitTarget::Indexed { name, .. } => {
+                        out.push(*name);
+                    }
+                    InitTarget::Names(names) => out.extend(names.iter().copied()),
+                    InitTarget::FrameBoundary { .. } => {}
+                }
+            }
+        }
+    }
+    out
 }

@@ -312,3 +312,19 @@ pub(crate) fn record_resolution_callees(
         crate::model::Resolution::UnitQual(_) | crate::model::Resolution::Error => {}
     }
 }
+
+pub(crate) fn maybe_record_builtin_cap(
+    sym: zed_intern::SymId,
+    shadowed_by_user: bool,
+    span: zed_span::Span,
+    interner: &zed_intern::StringInterner,
+    caps: &mut Vec<DirectCapabilityUse>,
+) {
+    if !shadowed_by_user && let Some(cap) = builtin_call_capability(interner.resolve_or_empty(sym))
+    {
+        caps.push(DirectCapabilityUse {
+            capability: cap,
+            span,
+        });
+    }
+}

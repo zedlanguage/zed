@@ -34,6 +34,7 @@ const state = {
   flatTopics: [],
   activeIndex: 0,
   expandedTiers: new Set(),
+  showValues: false,
 };
 
 function getPlayground() {
@@ -347,9 +348,10 @@ function renderTopic(index) {
       <div class="card-head">
         <h2>Interactive Playground</h2>
         <div class="viz-toolbar">
-          <button class="mini-btn" type="button" data-run>Run</button>
-          <button class="mini-btn" type="button" data-format>Format</button>
-          <button class="mini-btn" type="button" data-reset>Reset</button>
+          <button class="mini-btn" type="button" data-run title="Evaluate code (Ctrl+Enter)">Run</button>
+          <button class="mini-btn show-values-btn${state.showValues ? ' is-active' : ''}" type="button" data-show-values aria-pressed="${state.showValues}" title="Unfold computed values and checker types beneath each line">Show values</button>
+          <button class="mini-btn" type="button" data-format title="Format Zed code canonically">Format</button>
+          <button class="mini-btn" type="button" data-reset title="Reset example to initial code">Reset</button>
         </div>
       </div>
       ${hasMultipleExamples ? `<div class="example-tabs" role="tablist" aria-label="Examples" data-example-tabs>${examples.map((e, i) => `<button type="button" role="tab" class="example-tab${i === 0 ? ' is-active' : ''}" aria-selected="${i === 0}" data-example-idx="${i}">${escapeHtml(e.title)}</button>`).join('')}</div>` : ''}
@@ -392,6 +394,7 @@ function renderTopic(index) {
 
   const editor = mountCodeEditor(editorHost, activeSpec.visibleCode, {
     ariaLabel: 'Editable Zed code example',
+    showValues: state.showValues,
     onChange(code) {
       activeCtrlHandle.syncFromCode(code);
       clearTimeout(debounceTimer);
@@ -405,9 +408,22 @@ function renderTopic(index) {
   async function runEval(sourceCode = editor.getValue()) {
     const ticket = ++requestSeq;
     try {
-      const res = await getPlayground().evaluate(sourceCode);
+      const playground = getPlayground();
+      const res = await playground.evaluate(sourceCode);
       if (ticket !== requestSeq) return;
       renderOutputPanel(outputPanel, res, activeSpec.outputs);
+      if (res.ok) {
+        editor.setInspection(res.symbols || [], res.lines || []);
+      } else if (
+        (!Array.isArray(res.diagnostics) || res.diagnostics.length === 0) &&
+        typeof playground.check === 'function'
+      ) {
+        const chk = await playground.check(sourceCode);
+        if (ticket !== requestSeq) return;
+        editor.setInspection(chk.ok ? chk.symbols || [] : [], chk.ok ? chk.lines || [] : []);
+      } else {
+        editor.setInspection([], []);
+      }
       const inlays = Array.isArray(res.inlays) ? res.inlays : [];
       if (res.ok && inlays.length > 0) {
         typesWrap.hidden = false;
@@ -418,6 +434,7 @@ function renderTopic(index) {
       }
     } catch (err) {
       if (ticket !== requestSeq) return;
+      editor.setInspection([], []);
       renderOutputPanel(outputPanel, { ok: false, error: String(err?.message || err) }, []);
       typesWrap.hidden = true;
     }
@@ -453,6 +470,13 @@ function renderTopic(index) {
     btn.addEventListener('click', () => selectExample(Number(btn.getAttribute('data-example-idx'))));
   }
   view.querySelector('[data-run]')?.addEventListener('click', () => runEval(editor.getValue()));
+  const showValuesBtn = view.querySelector('[data-show-values]');
+  showValuesBtn?.addEventListener('click', () => {
+    state.showValues = !state.showValues;
+    showValuesBtn.setAttribute('aria-pressed', String(state.showValues));
+    showValuesBtn.classList.toggle('is-active', state.showValues);
+    editor.setShowValues(state.showValues);
+  });
   view.querySelector('[data-format]')?.addEventListener('click', async () => {
     try {
       const res = await getPlayground().format(editor.getValue());
@@ -498,6 +522,7 @@ function renderTopic(index) {
 
 function setViewMode(mode) {
   const isHome = mode === 'home';
+  for (const tip of document.querySelectorAll('.zed-hover-tooltip')) tip.hidden = true;
   const landing = document.getElementById('landing-view');
   const layout = document.getElementById('docs-layout');
   const sidebarToggle = document.getElementById('sidebar-toggle');
@@ -523,7 +548,7 @@ function selectByHash() {
 
 async function init() {
   updateRunnerBadge();
-  initLandingShowcase();
+  initLandingShowcase(getPlayground);
   try {
     const resp = await fetch('toc.json');
     if (!resp.ok) {

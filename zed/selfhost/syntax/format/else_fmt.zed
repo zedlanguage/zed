@@ -1,0 +1,59 @@
+//! Single-`else` multi-arm formatting helpers for [Fmt] (`zed/selfhost/syntax/format/else_fmt.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/format/else_fmt.rs
+
+import syntax.ast.expr_ops.{ElseArm};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.format.fmt_core.{Fmt, fmt_push_expr, fmt_push_pat, fmt_push_str};
+
+import syntax.format.prec.{ends_with_open_if_of, expr_prec_of, needs_brace_body_parens_of};
+
+import syntax.format.prec_const.{prec_lambda, prec_or};
+
+/// Pushes one `else` arm body expression, parenthesizing brace-starting non-block expressions.
+local fmt_push_else_arm_body(f: Fmt, body: ExprId, ind: int) -> Fmt {
+  wrap_arm = expr_prec_of(f.arena, body) >= prec_or() && needs_brace_body_parens_of(f.arena, body);
+  if wrap_arm {
+    fmt_push_str(fmt_push_expr(fmt_push_str(f, "("), body, prec_lambda(), ind, false), ")")
+  } else { fmt_push_expr(f, body, prec_or(), ind, false) }
+}
+
+/// Formats a single-`else` expression (single-arm, comma-separated multi-arm, or braced inside a `match`
+/// arm).
+///
+/// Mirrors `Fmt::expand_else`.
+///
+/// ## Params
+/// - [f]: Formatter state.
+/// - [base]: Scrutinized expression handle.
+/// - [arms]: Ordered failure-handler arms.
+/// - [ind]: Current block indentation level.
+/// - [in_match_arm]: `true` when directly inside an unparenthesized `match` arm body.
+///
+/// ## Returns
+/// Updated formatter state with the `else` expression tasks pushed.
+fmt_expand_else(f: Fmt, base: ExprId, arms: [ElseArm], ind: int, in_match_arm: bool) -> Fmt {
+  wrap_base = expr_prec_of(f.arena, base) >= prec_or() && ends_with_open_if_of(f.arena, base);
+  f0 = if wrap_base then fmt_push_str(f, "(") else f;
+  f1 = fmt_push_expr(f0, base, prec_or(), ind, false);
+  f2 = if wrap_base then fmt_push_str(f1, ")") else f1;
+  if arms.len == 0 { f2 } else {
+    braced = arms.len >= 2 && in_match_arm;
+    f3 = fmt_push_str(f2, if braced then " else { " else " else ");
+    f4 = loop i {
+      initial .cur = f3;
+      while i < arms.len;
+      cur' = match arms[i] else #outOfBounds -> #none {
+        #none -> cur,
+        arm -> {
+          c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
+          c2 = match arm.pat { #none -> c1, pat -> fmt_push_str(fmt_push_pat(c1, pat), " -> ") };
+          fmt_push_else_arm_body(c2, arm.body, ind)
+        },
+      };
+    }.cur;
+    if braced then fmt_push_str(f4, " }") else f4
+  }
+}

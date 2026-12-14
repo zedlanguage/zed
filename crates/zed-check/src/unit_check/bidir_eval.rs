@@ -85,6 +85,7 @@ pub(super) enum WorkItem {
         body: UnitExprId,
     },
     PopLetScope {
+        id: UnitExprId,
         name: SymId,
         prev: Option<QuantityType>,
     },
@@ -92,9 +93,37 @@ pub(super) enum WorkItem {
     FinishReadUnits(UnitExprId),
     FinishInterpolate(UnitExprId),
     FinishOpaque {
+        id: UnitExprId,
         argc: usize,
         result: QuantityType,
     },
+}
+
+impl WorkItem {
+    const fn finished_id(&self) -> Option<UnitExprId> {
+        match *self {
+            Self::Enter(_) | Self::BindLetInit { .. } => None,
+            Self::FinishWithUnits { id, .. }
+            | Self::FinishWithoutUnits { id, .. }
+            | Self::FinishTo { id, .. }
+            | Self::FinishUnary { id, .. }
+            | Self::FinishBinary { id, .. }
+            | Self::FinishCmp { id, .. }
+            | Self::FinishTernary { id, .. }
+            | Self::FinishRange(id)
+            | Self::FinishLenRef(id)
+            | Self::FinishCallConcrete { id, .. }
+            | Self::FinishCallPoly { id, .. }
+            | Self::FinishStructInit { id, .. }
+            | Self::FinishMorphismIndex { id, .. }
+            | Self::FinishAnnotArg { id, .. }
+            | Self::PopLetScope { id, .. }
+            | Self::FinishIf(id)
+            | Self::FinishReadUnits(id)
+            | Self::FinishInterpolate(id)
+            | Self::FinishOpaque { id, .. } => Some(id),
+        }
+    }
 }
 
 pub(super) struct EvalState<'a> {
@@ -132,12 +161,20 @@ pub fn check_unit_expr(
             poly_calls: Vec::new(),
             unit_reads: Vec::new(),
             interpolations: Vec::new(),
+            node_quantities: FastHashMap::default(),
+            bound_vars: FastHashMap::default(),
         },
     };
     while let Some(step) = st.work.pop() {
         match step {
             WorkItem::Enter(id) => enter_node(&mut st, id)?,
-            other => finish_step(&mut st, other, interner)?,
+            other => {
+                let fid = other.finished_id();
+                finish_step(&mut st, other, interner)?;
+                if let (Some(id), Some(q)) = (fid, st.vals.last()) {
+                    st.out.node_quantities.insert(id, q.clone());
+                }
+            }
         }
     }
     let synth = pop_qty(&mut st.vals);
@@ -151,6 +188,7 @@ pub fn check_unit_expr(
         interner,
         root_span,
     )?;
+    st.out.node_quantities.insert(root, st.out.ty.clone());
     Ok(st.out)
 }
 
@@ -216,7 +254,10 @@ fn enter_node(st: &mut EvalState<'_>, id: UnitExprId) -> Result<(), Box<DiagDoc>
         )));
     };
     match expr {
-        UnitExpr::Lit(q) => st.vals.push(q.clone()),
+        UnitExpr::Lit(q) => {
+            st.out.node_quantities.insert(id, q.clone());
+            st.vals.push(q.clone());
+        }
         UnitExpr::Var(sym) => {
             let Some(q) = st.scope.get(sym) else {
                 return Err(Box::new(DiagDoc::error(
@@ -225,6 +266,7 @@ fn enter_node(st: &mut EvalState<'_>, id: UnitExprId) -> Result<(), Box<DiagDoc>
                     "unbound variable in unit check scope",
                 )));
             };
+            st.out.node_quantities.insert(id, q.clone());
             st.vals.push(q.clone());
         }
         UnitExpr::WithUnits { inner, unit_text } => {
@@ -377,6 +419,7 @@ fn enter_bind_or_meta_node(st: &mut EvalState<'_>, id: UnitExprId, expr: &UnitEx
         UnitExpr::Interpolate(inner) => push_single(st, WorkItem::FinishInterpolate(id), *inner),
         UnitExpr::Opaque { result, parts } => {
             let w = WorkItem::FinishOpaque {
+                id,
                 argc: parts.len(),
                 result: result.clone(),
             };

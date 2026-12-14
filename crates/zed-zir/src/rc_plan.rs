@@ -214,65 +214,40 @@ fn lower_legacy_node(
 ) -> Result<ValueId, ZirError> {
     let span = Span::synthetic();
     match op {
-        ZirOp::ConstI64(v) => Ok(builder
-            .emit_const(
-                rid,
-                ConstVal::Int(Int::from(v)),
-                EdgeFact::typed(ZirType::Int),
-                span,
-            )?
-            .1),
-        ZirOp::ConstBool(b) => Ok(builder
-            .emit_const(rid, ConstVal::Bool(b), EdgeFact::typed(ZirType::Bool), span)?
-            .1),
-        ZirOp::AddI64 => Ok(builder
-            .emit_prim(
-                rid,
-                PrimOp::Add,
-                inputs,
-                EdgeFact::typed(ZirType::Int),
-                span,
-            )?
-            .1),
-        ZirOp::SubI64 => Ok(builder
-            .emit_prim(
-                rid,
-                PrimOp::Sub,
-                inputs,
-                EdgeFact::typed(ZirType::Int),
-                span,
-            )?
-            .1),
-        ZirOp::MulI64 => Ok(builder
-            .emit_prim(
-                rid,
-                PrimOp::Mul,
-                inputs,
-                EdgeFact::typed(ZirType::Int),
-                span,
-            )?
-            .1),
-        ZirOp::MakeTuple => {
-            let elem_tys: Vec<ZirType> = inputs
-                .iter()
-                .map(|&v| {
-                    builder
-                        .module()
-                        .edge_fact(v)
-                        .map_or(ZirType::Unknown, |f| f.ty.clone())
-                })
-                .collect();
-            Ok(builder
-                .emit_prim(
-                    rid,
-                    PrimOp::TupleMake,
-                    inputs,
-                    EdgeFact::typed(ZirType::Tuple(elem_tys)),
-                    span,
-                )?
-                .1)
+        ZirOp::ConstI64(_) | ZirOp::ConstBool(_) => {
+            let (cv, ty) = if let ZirOp::ConstI64(v) = op {
+                (ConstVal::Int(Int::from(v)), ZirType::Int)
+            } else {
+                (
+                    ConstVal::Bool(matches!(op, ZirOp::ConstBool(true))),
+                    ZirType::Bool,
+                )
+            };
+            Ok(builder.emit_const(rid, cv, EdgeFact::typed(ty), span)?.1)
         }
         ZirOp::Select => lower_legacy_select(builder, rid, inputs, span),
+        other => {
+            let (prim, ty) = match other {
+                ZirOp::AddI64 => (PrimOp::Add, ZirType::Int),
+                ZirOp::SubI64 => (PrimOp::Sub, ZirType::Int),
+                ZirOp::MulI64 => (PrimOp::Mul, ZirType::Int),
+                _ => {
+                    let elem_tys = inputs
+                        .iter()
+                        .map(|&v| {
+                            builder
+                                .module()
+                                .edge_fact(v)
+                                .map_or(ZirType::Unknown, |f| f.ty.clone())
+                        })
+                        .collect();
+                    (PrimOp::TupleMake, ZirType::Tuple(elem_tys))
+                }
+            };
+            Ok(builder
+                .emit_prim(rid, prim, inputs, EdgeFact::typed(ty), span)?
+                .1)
+        }
     }
 }
 
@@ -282,14 +257,7 @@ fn lower_legacy_select(
     inputs: &[ValueId],
     span: Span,
 ) -> Result<ValueId, ZirError> {
-    let [cond, then_val, else_val] = *inputs else {
-        return Err(ZirError::ArityMismatch {
-            region: rid,
-            node: NodeId(0),
-            expected: 3,
-            got: inputs.len(),
-        });
-    };
+    let [cond, then_val, else_val] = [inputs[0], inputs[1], inputs[2]];
     let then_fact = builder
         .module()
         .edge_fact(then_val)
@@ -301,18 +269,14 @@ fn lower_legacy_select(
         .cloned()
         .unwrap_or_else(EdgeFact::unknown);
     let specs = [ParamSpec::new(then_fact.clone()), ParamSpec::new(else_fact)];
-    let (r_false, p_false) = builder.create_region(RegionKind::GammaBranch, &specs)?;
-    builder.set_region_results(r_false, &[p_false[1]])?;
-    let (r_true, p_true) = builder.create_region(RegionKind::GammaBranch, &specs)?;
-    builder.set_region_results(r_true, &[p_true[0]])?;
-    let (_, outs) = builder.emit_gamma(
-        rid,
-        cond,
-        &[then_val, else_val],
-        &[r_false, r_true],
-        &[then_fact],
-        span,
-    )?;
+    let mut brs = [RegionId(0); 2];
+    for (slot, sel) in [(0, 1), (1, 0)] {
+        let (r, p) = builder.create_region(RegionKind::GammaBranch, &specs)?;
+        builder.set_region_results(r, &[p[sel]])?;
+        brs[slot] = r;
+    }
+    let (_, outs) =
+        builder.emit_gamma(rid, cond, &[then_val, else_val], &brs, &[then_fact], span)?;
     Ok(outs[0])
 }
 

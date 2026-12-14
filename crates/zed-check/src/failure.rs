@@ -69,6 +69,11 @@ pub fn classify_else_pat(ast: &AstArena, pat: Option<PatId>) -> ElsePatKind {
         let span = ast.pat_span(pid).unwrap_or_else(Span::synthetic);
         match node {
             Pat::Wild if !saw_or => return ElsePatKind::CatchAll { binder: None },
+            Pat::Is { binder: None, ty }
+                if !saw_or && matches!(ast.ty(*ty), Some(zed_syntax::ast::Type::AnyAtom)) =>
+            {
+                return ElsePatKind::CatchAll { binder: None };
+            }
             Pat::Name(sym) if !saw_or => {
                 return ElsePatKind::CatchAll {
                     binder: Some((pid, *sym)),
@@ -293,9 +298,20 @@ pub fn bind_pat_type(
                         stack.push((sub, elem_ty));
                     }
                 }
-                for f in fields.iter().rev() {
+                let slot_plan = env.atom_fields.pat_slot_plan(pid).cloned();
+                for (idx, f) in fields.iter().enumerate().rev() {
+                    let f_ty = crate::atom_fields::project_atom_field_ty(
+                        &mut env.arena,
+                        payload_ty,
+                        f.name,
+                        idx,
+                        slot_plan.as_ref(),
+                    );
                     if let Some(sub) = f.pat {
-                        stack.push((sub, payload_ty));
+                        stack.push((sub, f_ty));
+                    } else if let Some(&def_id) = env.binder_defs.get(&(f.name, f.span)) {
+                        env.set_def_type(def_id, f_ty);
+                        env.bind_scope_sym(f.name, def_id);
                     }
                 }
             }

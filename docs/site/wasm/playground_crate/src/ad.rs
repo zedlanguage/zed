@@ -1,5 +1,7 @@
 //! Symbolic and first/higher-order AD lowering for in-browser playground execution.
 
+#![forbid(unsafe_code)]
+
 use std::error::Error;
 
 use zed_intern::{Interner, SymId};
@@ -55,7 +57,9 @@ fn lower_staged_ad_inner(staged: &mut StagedUnit, interner: &Interner) -> AdRes 
     apply_alias_facts(&mut elab.module, &rc_plan);
     verify_rc_balance(&elab.module, &rc_plan)?;
     elab.rc_plan = rc_plan;
+    let prev_trace = std::mem::take(&mut elab.kernel.def_trace_syms);
     elab.kernel = zed_check::elab::zir_module_to_kernel_oracle(&elab.module, interner)?;
+    elab.kernel.def_trace_syms = prev_trace;
     Ok(())
 }
 

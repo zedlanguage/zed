@@ -374,6 +374,46 @@ fn ensure_arm_param(
     arm_param
 }
 
+fn apply_pred_constraint(
+    c: PredConstraint,
+    lo: &mut Option<i128>,
+    hi: &mut Option<i128>,
+    cong: &mut Option<Congruence>,
+    fset: &mut Option<Vec<Int>>,
+    non_zero: &mut bool,
+    empty_domain: &mut bool,
+) {
+    match c {
+        PredConstraint::Eq(k) => {
+            *lo = Some(lo.map_or(k, |cur| cur.max(k)));
+            *hi = Some(hi.map_or(k, |cur| cur.min(k)));
+            *cong = Congruence::new(Int::from(k), Int::zero());
+            *non_zero |= k != 0;
+        }
+        PredConstraint::Ge(k) => *lo = Some(lo.map_or(k, |cur| cur.max(k))),
+        PredConstraint::Le(k) => *hi = Some(hi.map_or(k, |cur| cur.min(k))),
+        PredConstraint::Ne(k) => {
+            if *lo == Some(k) {
+                match k.checked_add(1) {
+                    Some(n) => *lo = Some(n),
+                    None => *empty_domain = true,
+                }
+            }
+            if *hi == Some(k) {
+                match k.checked_sub(1) {
+                    Some(n) => *hi = Some(n),
+                    None => *empty_domain = true,
+                }
+            }
+            if let Some(vals) = fset {
+                let target = Int::from(k);
+                vals.retain(|v| v != &target);
+            }
+            *non_zero |= k == 0;
+        }
+    }
+}
+
 fn refine_domain(
     existing: Option<&DomainSummary>,
     constraints: &[PredConstraint],
@@ -395,37 +435,15 @@ fn refine_domain(
     let mut empty_domain = false;
 
     for &c in constraints {
-        match c {
-            PredConstraint::Eq(k) => {
-                lo = Some(lo.map_or(k, |cur| cur.max(k)));
-                hi = Some(hi.map_or(k, |cur| cur.min(k)));
-                cong = Congruence::new(Int::from(k), Int::zero());
-                non_zero |= k != 0;
-            }
-            PredConstraint::Ge(k) => lo = Some(lo.map_or(k, |cur| cur.max(k))),
-            PredConstraint::Le(k) => hi = Some(hi.map_or(k, |cur| cur.min(k))),
-            PredConstraint::Ne(k) => {
-                if lo == Some(k) {
-                    if let Some(n) = k.checked_add(1) {
-                        lo = Some(n);
-                    } else {
-                        empty_domain = true;
-                    }
-                }
-                if hi == Some(k) {
-                    if let Some(n) = k.checked_sub(1) {
-                        hi = Some(n);
-                    } else {
-                        empty_domain = true;
-                    }
-                }
-                if let Some(vals) = &mut fset {
-                    let target = Int::from(k);
-                    vals.retain(|v| v != &target);
-                }
-                non_zero |= k == 0;
-            }
-        }
+        apply_pred_constraint(
+            c,
+            &mut lo,
+            &mut hi,
+            &mut cong,
+            &mut fset,
+            &mut non_zero,
+            &mut empty_domain,
+        );
     }
     if let Some(vals) = &mut fset {
         vals.retain(|v| {

@@ -277,8 +277,8 @@ fn g05_rocm_pipeline_avoids_c0_ssa_type_conflict() -> TestRes {
 import pipeline.{GpuPipelinePlan, pipeline_emit_mlir_schedule, pipeline_verify_and_plan};
 main() -> Utf8String {
   pl = pipeline_verify_and_plan(11, 3, 4, 1, 1, 1, 4096, 0)
-    else #pipelineRejected -> GpuPipelinePlan(backend_kind: -1)
-    else #targetBlocker -> GpuPipelinePlan(backend_kind: -2);
+    else #pipelineRejected -> GpuPipelinePlan(backend_kind: -1),
+      #targetBlocker -> GpuPipelinePlan(backend_kind: -2);
   pipeline_emit_mlir_schedule(pl) else #targetBlocker -> "ERR"
 }
 "#;
@@ -297,8 +297,8 @@ fn g06_cuda_device_async_copy_respects_16_byte_limit() -> TestRes {
 import pipeline.{GpuPipelinePlan, pipeline_emit_mlir_schedule, pipeline_verify_and_plan};
 main() -> Utf8String {
   pl = pipeline_verify_and_plan(10, 3, 4, 1, 1, 1, 4096, 1024)
-    else #pipelineRejected -> GpuPipelinePlan(backend_kind: -1)
-    else #targetBlocker -> GpuPipelinePlan(backend_kind: -2);
+    else #pipelineRejected -> GpuPipelinePlan(backend_kind: -1),
+      #targetBlocker -> GpuPipelinePlan(backend_kind: -2);
   pipeline_emit_mlir_schedule(pl) else #targetBlocker -> "ERR"
 }
 "#;
@@ -317,8 +317,8 @@ fn g07_mma_plan_warp_tile_factors_num_warps() -> TestRes {
 import layout_gpu.{MmaTilePlan, mma_plan_warp_tile};
 main() -> int {
   p = mma_plan_warp_tile(10, 1, 64, 64, 32, 8)
-    else #invalidLayout -> MmaTilePlan(warps_m: -1, warps_n: -1)
-    else #targetBlocker -> MmaTilePlan(warps_m: -2, warps_n: -2);
+    else #invalidLayout -> MmaTilePlan(warps_m: -1, warps_n: -1),
+      #targetBlocker -> MmaTilePlan(warps_m: -2, warps_n: -2);
   p.warps_m * 100 + p.warps_n
 }
 "#;

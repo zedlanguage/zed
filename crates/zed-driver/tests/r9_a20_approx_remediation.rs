@@ -138,9 +138,9 @@ main() -> int = {
     };
     ctrl_v = shl(1, 52) - 1;
     o5_a = ozaki_dot_int8_exact([ctrl_v], [3], mods, invs)
-        else #invalidOzakiTable -> -1 else #ozakiInputOutOfRange -> -2;
+        else #invalidOzakiTable -> -1, #ozakiInputOutOfRange -> -2;
     o5_b = ozaki_dot_fp8_karatsuba_exact([ctrl_v], [3], mods, invs)
-        else #invalidOzakiTable -> -1 else #ozakiInputOutOfRange -> -2;
+        else #invalidOzakiTable -> -1, #ozakiInputOutOfRange -> -2;
     o5 = o5_a == 3 * ctrl_v && o5_b == 3 * ctrl_v;
 
     // 3. Fast-math GELU tier >= 2 rejected, no strategy tag 3.
@@ -198,7 +198,7 @@ probe_eval(op_id: int, tier: int, x: f64) -> f64 =
         #cryptosafeViolation -> -2.0,
         #budgetExceeded -> -3.0,
         #invalidApprox -> -4.0,
-        cert -> fast_math_eval(cert, x) else #domainError -> -5.0 else #invalidApprox -> -6.0,
+        cert -> fast_math_eval(cert, x) else { #domainError -> -5.0, #invalidApprox -> -6.0 },
     };
 probe_bound(op_id: int, tier: int) -> f64 =
     fast_math_cert_rel_err(op_id, tier) else #invalidApprox -> -1.0;

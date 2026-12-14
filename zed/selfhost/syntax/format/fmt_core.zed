@@ -31,10 +31,12 @@ import syntax.format.options.{
   lookup_sort_dir,
 };
 
+import syntax.format.prec.{comma_item_min_prec_of};
+
 import syntax.format.prec_const.{prec_lambda, tprec_bounds};
 
 /// Payload of `#expr` in [FmtTask].
-struct FmtTaskExpr { id: ExprId, min_prec: int, ind: int, in_head: bool }
+struct FmtTaskExpr { id: ExprId, min_prec: int, ind: int, in_head: bool, in_match_arm: bool }
 
 /// Payload of `#ty` in [FmtTask].
 struct FmtTaskType { id: TypeId, min_prec: int }
@@ -120,8 +122,25 @@ fmt_push_sym(f: Fmt, s: SymId) -> Fmt = f with { pending = f.pending.push(#sym(s
 fmt_push_indent(f: Fmt, level: int) -> Fmt = f with { pending = f.pending.push(#indent(level)) };
 
 /// Pushes an expression task onto `f.pending`.
-fmt_push_expr(f: Fmt, id: ExprId, min_prec: int, ind: int, in_head: bool) -> Fmt = f with {
-  pending = f.pending.push(#expr(FmtTaskExpr(id:, min_prec:, ind:, in_head:))),
+fmt_push_expr(f: Fmt, id: ExprId, min_prec: int, ind: int, in_head: bool) -> Fmt = fmt_push_expr_ctx(
+  f,
+  id,
+  min_prec,
+  ind,
+  in_head,
+  false,
+);
+
+/// Pushes an expression task with explicit [in_match_arm] context onto `f.pending`.
+fmt_push_expr_ctx(
+  f: Fmt,
+  id: ExprId,
+  min_prec: int,
+  ind: int,
+  in_head: bool,
+  in_match_arm: bool,
+) -> Fmt = f with {
+  pending = f.pending.push(#expr(FmtTaskExpr(id:, min_prec:, ind:, in_head:, in_match_arm:))),
 };
 
 /// Pushes a type task onto `f.pending`.
@@ -286,11 +305,18 @@ fmt_push_call_args_with(f: Fmt, args: [CallArg], ind: int, dir_src: SortDirSourc
         cur' = c1;
       },
       arg -> {
+        next_plain: ExprId | #none = match args[i + 1] else #outOfBounds -> #none {
+          #none -> #none,
+          na -> match na.label {
+            #none -> match lookup_sort_dir(c1.arena, dir_src, i + 1) { #none -> na.value, _ -> #none },
+            _ -> #none,
+          },
+        };
         cur' = match lookup_sort_dir(c1.arena, dir_src, i) {
           #none -> match arg.label {
             #none -> match arg.value {
               #none -> if call_arg_is_rest(arg) then fmt_push_str(c1, "...") else c1,
-              val -> fmt_push_expr(c1, val, prec_lambda(), ind, false),
+              val -> fmt_push_expr(c1, val, comma_item_min_prec_of(c1.arena, val, next_plain), ind, false),
             },
             label -> {
               c2 = fmt_push_str(fmt_push_sym(c1, label), ":");
@@ -298,7 +324,10 @@ fmt_push_call_args_with(f: Fmt, args: [CallArg], ind: int, dir_src: SortDirSourc
                 #none -> c2,
                 val -> if c2.mode == #dotAssign && can_pun_call_arg(c2.arena, c2.interner, label, val) {
                   c2
-                } else { fmt_push_expr(fmt_push_str(c2, " "), val, prec_lambda(), ind, false) },
+                } else {
+                  vp = comma_item_min_prec_of(c2.arena, val, next_plain);
+                  fmt_push_expr(fmt_push_str(c2, " "), val, vp, ind, false)
+                },
               }
             },
           },
@@ -306,7 +335,10 @@ fmt_push_call_args_with(f: Fmt, args: [CallArg], ind: int, dir_src: SortDirSourc
             c2 = fmt_push_str(c1, sort_dir_as_str(dir));
             match arg.value {
               #none -> c2,
-              val -> fmt_push_expr(fmt_push_str(c2, " "), val, prec_lambda(), ind, false),
+              val -> {
+                vp = comma_item_min_prec_of(c2.arena, val, next_plain);
+                fmt_push_expr(fmt_push_str(c2, " "), val, vp, ind, false)
+              },
             }
           },
         };

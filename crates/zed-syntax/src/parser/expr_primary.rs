@@ -83,23 +83,25 @@ impl Parser<'_> {
             return self.arena.alloc_expr(Expr::OpFunc(op), span);
         }
         let err_before = self.errors.len();
-        let first = self.parse_expr();
-        if self.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
-            let mut items = vec![first];
-            while !self.at(TokenKind::RParen) && !self.at_eof() {
-                let item_err = self.errors.len();
-                items.push(self.parse_expr());
-                if !self.finish_delim_item(TokenKind::RParen, item_err, "`,` or `)`") {
-                    break;
+        self.with_delim_match_arm(|this| {
+            let first = this.parse_expr();
+            if this.finish_delim_item(TokenKind::RParen, err_before, "`,` or `)`") {
+                let mut items = vec![first];
+                while !this.at(TokenKind::RParen) && !this.at_eof() {
+                    let item_err = this.errors.len();
+                    items.push(this.parse_expr());
+                    if !this.finish_delim_item(TokenKind::RParen, item_err, "`,` or `)`") {
+                        break;
+                    }
                 }
+                this.expect_close("(", start, TokenKind::RParen);
+                let span = start.merge(this.prev_span());
+                this.arena.alloc_expr(Expr::Tuple(items), span)
+            } else {
+                this.expect_close("(", start, TokenKind::RParen);
+                first
             }
-            self.expect_close("(", start, TokenKind::RParen);
-            let span = start.merge(self.prev_span());
-            self.arena.alloc_expr(Expr::Tuple(items), span)
-        } else {
-            self.expect_close("(", start, TokenKind::RParen);
-            first
-        }
+        })
     }
 
     fn parse_array_expr(&mut self) -> ExprId {
@@ -108,14 +110,17 @@ impl Parser<'_> {
             return self.arena.alloc_expr(Expr::Error, start);
         }
         self.bump(); // `[`
-        let mut items = Vec::new();
-        while !self.at(TokenKind::RBracket) && !self.at_eof() {
-            let err_before = self.errors.len();
-            items.push(self.parse_expr12(false));
-            if !self.finish_delim_item(TokenKind::RBracket, err_before, "`,` or `]`") {
-                break;
+        let items = self.with_delim_match_arm(|this| {
+            let mut items = Vec::new();
+            while !this.at(TokenKind::RBracket) && !this.at_eof() {
+                let err_before = this.errors.len();
+                items.push(this.parse_expr12(false));
+                if !this.finish_delim_item(TokenKind::RBracket, err_before, "`,` or `]`") {
+                    break;
+                }
             }
-        }
+            items
+        });
         self.expect_close("[", start, TokenKind::RBracket);
         self.leave_depth();
         let span = start.merge(self.prev_span());
@@ -142,44 +147,49 @@ impl Parser<'_> {
             );
         };
         let open_brace = open_tok.span;
-        let mut arms = Vec::new();
-        while !self.at(TokenKind::RBrace) && !self.at_eof() {
-            let err_before = self.errors.len();
-            let arm_start = self.current().span;
-            let pat = self.parse_pat();
-            let guard = if self.eat_ident_word("where") {
-                if !self.enter_depth() {
-                    Some(self.arena.alloc_expr(Expr::Error, self.current().span))
+        let arms = self.with_delim_match_arm(|this| {
+            let mut arms = Vec::new();
+            while !this.at(TokenKind::RBrace) && !this.at_eof() {
+                let err_before = this.errors.len();
+                let arm_start = this.current().span;
+                let pat = this.parse_pat();
+                let guard = if this.eat_ident_word("where") {
+                    if !this.enter_depth() {
+                        Some(this.arena.alloc_expr(Expr::Error, this.current().span))
+                    } else {
+                        let g = this.parse_expr12(false);
+                        this.leave_depth();
+                        Some(g)
+                    }
                 } else {
-                    let g = self.parse_expr12(false);
-                    self.leave_depth();
-                    Some(g)
+                    None
+                };
+                if this.eat(TokenKind::Arrow).is_none() {
+                    if this.errors.len() == err_before {
+                        let found = this.current();
+                        this.error_unexpected("`->`", found);
+                    }
+                    if !this.sync_to_delim_item(TokenKind::RBrace) {
+                        break;
+                    }
+                    continue;
                 }
-            } else {
-                None
-            };
-            if self.eat(TokenKind::Arrow).is_none() {
-                if self.errors.len() == err_before {
-                    let found = self.current();
-                    self.error_unexpected("`->`", found);
-                }
-                if !self.sync_to_delim_item(TokenKind::RBrace) {
+                this.in_match_arm = true;
+                let body = this.parse_lambda_body();
+                this.in_match_arm = false;
+                let span = arm_start.merge(this.prev_span());
+                arms.push(MatchArm {
+                    pat,
+                    guard,
+                    body,
+                    span,
+                });
+                if !this.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
                     break;
                 }
-                continue;
             }
-            let body = self.parse_lambda_body();
-            let span = arm_start.merge(self.prev_span());
-            arms.push(MatchArm {
-                pat,
-                guard,
-                body,
-                span,
-            });
-            if !self.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
-                break;
-            }
-        }
+            arms
+        });
         self.expect_close("{", open_brace, TokenKind::RBrace);
         self.leave_depth();
         let span = start.merge(self.prev_span());

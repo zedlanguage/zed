@@ -14,6 +14,41 @@ use crate::elab::kernel_bridge::{KernelLowerer, THIS_SYM};
 use crate::elab::{ArgSource, ElabError, match_call_args};
 
 use super::gen_loop::{kint, klet, kprim, kvar, lower_block_tail_loop_tuple};
+use super::gen_loop_step_ops::LoopDefs;
+
+pub(super) fn record_kloop_trace_syms(
+    ctx: &mut KernelLowerer<'_>,
+    loop_defs: &LoopDefs,
+    t_sym: SymId,
+    gv_syms: &[SymId],
+    sl_syms: &[SymId],
+    next_gv_syms: &[SymId],
+    computed_primed: &[bool],
+) {
+    if let Some(sv_def) = loop_defs.step_var {
+        ctx.record_def_trace_sym(sv_def, t_sym);
+    }
+    for (defs, &gv_sym) in loop_defs.gen_vars.iter().zip(gv_syms) {
+        for &d in defs {
+            ctx.record_def_trace_sym(d, gv_sym);
+        }
+    }
+    for (&opt_def, &sl_sym) in loop_defs.step_locals.iter().zip(sl_syms) {
+        if let Some(d) = opt_def {
+            ctx.record_def_trace_sym(d, sl_sym);
+        }
+    }
+    for ((&opt_p, &ns), &did_upd) in loop_defs
+        .primed_gen_vars
+        .iter()
+        .zip(next_gv_syms)
+        .zip(computed_primed)
+    {
+        if did_upd && let Some((_, pdef)) = opt_p {
+            ctx.record_def_trace_sym(pdef, ns);
+        }
+    }
+}
 
 pub(super) fn lower_inlined_call_loop_tuple(
     ctx: &mut KernelLowerer<'_>,

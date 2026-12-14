@@ -11,24 +11,27 @@ impl Parser<'_> {
     pub(crate) fn parse_with_tail(&mut self, start: Span, base: ExprId) -> ExprId {
         self.bump(); // `with`
         let open_span = self.bump().span; // `{`
-        let mut updates = Vec::new();
-        while !self.at(TokenKind::RBrace) && !self.at_eof() {
-            let err_before = self.errors.len();
-            let u_start = self.current().span;
-            let path = self.parse_path();
-            if path.is_empty() || self.expect(TokenKind::Eq).is_none() {
-                if !self.sync_to_delim_item(TokenKind::RBrace) {
+        let updates = self.with_delim_match_arm(|this| {
+            let mut updates = Vec::new();
+            while !this.at(TokenKind::RBrace) && !this.at_eof() {
+                let err_before = this.errors.len();
+                let u_start = this.current().span;
+                let path = this.parse_path();
+                if path.is_empty() || this.expect(TokenKind::Eq).is_none() {
+                    if !this.sync_to_delim_item(TokenKind::RBrace) {
+                        break;
+                    }
+                    continue;
+                }
+                let value = this.parse_expr();
+                let span = u_start.merge(this.prev_span());
+                updates.push(FieldUpdate { path, value, span });
+                if !this.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
                     break;
                 }
-                continue;
             }
-            let value = self.parse_expr();
-            let span = u_start.merge(self.prev_span());
-            updates.push(FieldUpdate { path, value, span });
-            if !self.finish_delim_item(TokenKind::RBrace, err_before, "`,` or `}`") {
-                break;
-            }
-        }
+            updates
+        });
         self.expect_close("{", open_span, TokenKind::RBrace);
         let span = start.merge(self.prev_span());
         let with_expr = self.arena.alloc_expr(Expr::With { base, updates }, span);
@@ -58,7 +61,7 @@ impl Parser<'_> {
                 }
                 TokenKind::LBracket => {
                     self.bump();
-                    let index = self.parse_expr();
+                    let index = self.with_delim_match_arm(|this| this.parse_expr());
                     self.expect(TokenKind::RBracket);
                     let span = start.merge(self.prev_span());
                     cur = self.arena.alloc_expr(

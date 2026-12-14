@@ -78,11 +78,11 @@ fn sequential_matches_touching_same_port_thread_linearly() -> TestRes {
     let src = r#"
 check_twice(a: #ok | #skip, b: #ok | #skip, p: Utf8String) -> bool {
   r1 = match a {
-    #ok -> fileExists(p) else #permissionDenied -> false else #ioError -> false else #timeout -> false,
+    #ok -> fileExists(p) else { #permissionDenied -> false, #ioError -> false, #timeout -> false },
     #skip -> false,
   };
   r2 = match b {
-    #ok -> fileExists(p) else #permissionDenied -> false else #ioError -> false else #timeout -> false,
+    #ok -> fileExists(p) else { #permissionDenied -> false, #ioError -> false, #timeout -> false },
     #skip -> true,
   };
   r1 || r2
@@ -98,11 +98,11 @@ fn match_guard_touching_port_threads_linearly() -> TestRes {
     let src = r#"
 guarded(x: int, p: Utf8String) -> int {
   a = match x {
-    n where (fileExists(p) else #permissionDenied -> false else #ioError -> false else #timeout -> false) -> n + 1,
+    n where (fileExists(p) else #permissionDenied -> false, #ioError -> false, #timeout -> false) -> n + 1,
     n -> n,
   };
   b = match x {
-    0 -> if (fileExists(p) else #permissionDenied -> false else #ioError -> false else #timeout -> false) then 1 else 0,
+    0 -> if (fileExists(p) else #permissionDenied -> false, #ioError -> false, #timeout -> false) then 1 else 0,
     _ -> a,
   };
   b
@@ -118,7 +118,7 @@ fn multi_arm_match_port_helper_with_main_threads_linearly() -> TestRes {
     let src = r#"
 read_or_write(op: #rd | #wr | #noop, p: Utf8String) -> bool {
   match op {
-    #rd -> fileExists(p) else #permissionDenied -> false else #ioError -> false else #timeout -> false,
+    #rd -> fileExists(p) else { #permissionDenied -> false, #ioError -> false, #timeout -> false },
     #wr -> match writeFile(p, "ok") {
       #permissionDenied -> false,
       #ioError -> false,
@@ -166,7 +166,7 @@ ct_nested(x: int) -> int {
 struct PBox { path: Utf8String }
 probe(self: PBox, cond: bool) -> bool {
   if cond {
-    fileExists(self.path) else #permissionDenied -> false else #ioError -> false else #timeout -> false
+    fileExists(self.path) else #permissionDenied -> false, #ioError -> false, #timeout -> false
   } else {
     false
   }

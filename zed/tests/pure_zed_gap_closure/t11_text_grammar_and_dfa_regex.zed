@@ -1,0 +1,60 @@
+//! Gap-closure suite 11: declarative text grammars (`parseText`, `parseTextRecovering`) and DFA regex.
+//!
+//! - Closes: crates/zed-syntax/tests/r7_user_grammar.rs (text grammar)
+//! - Closes: crates/zed-check/tests/regex_dfa_tests.rs
+
+/// Identifier token for declarative `KvPair` text grammar.
+type KvKey = Utf8String matching grammar { alpha (alpha | digit | "_")* };
+
+/// Signed integer literal token for declarative `KvPair` text grammar.
+type KvInt = Utf8String matching grammar { "-"? digit+ };
+
+/// Bijective `key=value` text grammar entry.
+struct KvPair grammar { key: KvKey "=" val: KvInt }
+
+/// Advances the identifier DFA state on byte [b].
+local dfa_step_ident(state: int, b: int) -> int {
+  is_low = b >= 97 && b <= 122;
+  is_dig = b >= 48 && b <= 57;
+  next0 = if is_low then 1 else -1;
+  next1 = if is_low || is_dig || b == 95 then 1 else -1;
+  if state == 0 then next0 else next1
+}
+
+/// Deterministic DFA recognizer for `[a-z][a-z0-9_]*` identifier strings.
+dfa_match_ident(s: Utf8String) -> bool {
+  n = s.byte_len;
+  end_st = loop i {
+    initial .state = if n == 0 then -1 else 0;
+    while i < n && state >= 0;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    state' = dfa_step_ident(state, b);
+  }.state;
+  end_st == 1
+}
+
+/// Verifies text `KvPair` grammar roundtrip and newline-recovering error reporting.
+test_text_grammar_and_recovery() -> bool {
+  ok_txt = match KvPair.parseText("port_limit=-42") {
+    #syntaxError(_) -> false,
+    kv -> kv.key == "port_limit" && kv.val == "-42" && kv.serializeText == "port_limit=-42",
+  };
+  recs = KvPair.parseTextRecovering("a=1\nbad line\nc=3", "\n");
+  r1 = recs[1] else #outOfBounds -> "x";
+  r1_err = match r1 { #syntaxError(_) -> true, _ -> false };
+  ok_txt && recs.len == 3 && r1_err
+}
+
+/// Verifies deterministic DFA regex recognizer on positive and negative identifier cases.
+test_dfa_regex_recognizer() -> bool {
+  ok_pos = dfa_match_ident("zed_v1") && dfa_match_ident("a");
+  ok_neg = !dfa_match_ident("") && !dfa_match_ident("9bad") && !dfa_match_ident("a-b");
+  ok_pos && ok_neg
+}
+
+/// Runs all gap-closure 11 predicates and returns the count of passing suites.
+main() -> int {
+  b0 = if test_text_grammar_and_recovery() then 1 else 0;
+  b1 = if test_dfa_regex_recognizer() then 1 else 0;
+  b0 + b1
+}

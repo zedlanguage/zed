@@ -187,17 +187,57 @@ fn signal_pgroup(pgid: c_int, sig: c_int) {
     }
 }
 
-/// Checks whether any process in process group `pgid` still exists (`kill(-pgid, 0)`).
-pub(super) fn pgroup_alive(pgid: c_int) -> bool {
-    pgid > 0 && {
-        #[expect(
-            unsafe_code,
-            reason = "probing process group existence with POSIX kill(-pgid, 0)"
-        )]
-        // SAFETY: `pgid > 0` targets only the child process group; signal 0 checks existence.
-        let rc = unsafe { kill(-pgid, 0) };
-        rc == 0 || io::Error::last_os_error().raw_os_error() != Some(ESRCH)
+#[cfg(target_os = "linux")]
+fn parse_proc_stat_pgrp(stat: &str) -> Option<(&str, c_int)> {
+    let rparen = stat.rfind(')')?;
+    let mut fields = stat[rparen + 1..].split_whitespace();
+    let state = fields.next()?;
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse::<c_int>().ok()?;
+    Some((state, pgrp))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pgroup_has_non_zombie(pgid: c_int) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|ns| ns.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        if let Ok(stat) = std::fs::read_to_string(ent.path().join("stat"))
+            && let Some((state, pgrp)) = parse_proc_stat_pgrp(&stat)
+            && pgrp == pgid
+            && !matches!(state, "Z" | "X" | "x")
+        {
+            return true;
+        }
     }
+    false
+}
+
+/// Checks whether any non-zombie process in process group `pgid` still exists.
+pub(super) fn pgroup_alive(pgid: c_int) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    #[expect(
+        unsafe_code,
+        reason = "probing process group existence with POSIX kill(-pgid, 0)"
+    )]
+    // SAFETY: `pgid > 0` targets only the child process group; signal 0 checks existence.
+    let rc = unsafe { kill(-pgid, 0) };
+    let exists = rc == 0 || io::Error::last_os_error().raw_os_error() != Some(ESRCH);
+    #[cfg(target_os = "linux")]
+    if exists {
+        return linux_pgroup_has_non_zombie(pgid);
+    }
+    exists
 }
 
 /// Non-reaping `waitid(P_PID, pid, ..., WEXITED | WNOHANG | WNOWAIT)` check so
@@ -267,4 +307,106 @@ pub(super) fn stop_pgroup_and_reap(pid: c_int, policy: KillPolicy) -> ProcStatus
     let status = wait_pid_blocking(pid);
     wait_pgroup_gone(pid);
     status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pgroup_alive_rejects_nonpositive_and_detects_live_process() {
+        assert!(!pgroup_alive(0));
+        assert!(!pgroup_alive(-1));
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(parse_proc_stat_pgrp("123 (sh) S 1 456 0"), Some(("S", 456)));
+            assert_eq!(parse_proc_stat_pgrp("123 (sh) Z 1 456 0"), Some(("Z", 456)));
+            assert_eq!(parse_proc_stat_pgrp("malformed"), None);
+            assert_eq!(parse_proc_stat_pgrp("123 (sh) S 1 nope"), None);
+            assert_eq!(parse_proc_stat_pgrp("123 (sh)"), None);
+            assert_eq!(parse_proc_stat_pgrp("123 (sh) S"), None);
+            assert_eq!(parse_proc_stat_pgrp("123 (sh) S 1"), None);
+            let self_stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+            if let Some((_, pgrp)) = parse_proc_stat_pgrp(&self_stat) {
+                assert!(pgroup_alive(pgrp));
+            }
+            assert!(!linux_pgroup_has_non_zombie(c_int::MAX));
+        }
+        assert!(set_fd_nonblocking(-1).is_err());
+        assert_eq!(decode_wait_status(0), ProcStatus::Ok);
+        assert_eq!(
+            decode_wait_status(7 << 8),
+            ProcStatus::Exit(ExitCode::from_u8(7))
+        );
+        assert_eq!(decode_wait_status(9), ProcStatus::Signal(9));
+        assert_eq!(compute_poll_timeout_ms(0, None), None);
+        assert_eq!(compute_poll_timeout_ms(0, Some(0)), Some(0));
+        assert!(compute_poll_timeout_ms(0, Some(u64::MAX)).is_some());
+        assert_eq!(remaining_deadline_ns(0, 0), None);
+        wait_pgroup_gone(0);
+        signal_pgroup(0, SIGTERM);
+        assert!(check_nonneg(0).is_ok());
+        assert_eq!(check_nonneg(42).ok(), Some(42));
+        assert!(check_nonneg(-1).is_err());
+        assert_eq!(
+            decode_wait_status(1 << 8),
+            ProcStatus::Exit(ExitCode::from_u8(1))
+        );
+        assert_eq!(decode_wait_status(15), ProcStatus::Signal(15));
+        assert_eq!(wait_pid_blocking(-1), ProcStatus::Signal(SIGKILL));
+        assert!(wait_pid_with_deadline(-1, 0, 0).is_err());
+        wait_for_grace_exit(0, 0);
+        assert!(!peek_pid_exited(c_int::MAX));
+        if let Ok(f) = std::fs::File::open("/dev/null") {
+            use std::os::fd::AsRawFd;
+            let _ = set_fd_nonblocking(f.as_raw_fd());
+        }
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("5");
+        configure_isolated_pgroup(&mut cmd);
+        if let Ok(child) = cmd.spawn() {
+            let pid = child.id() as c_int;
+            let start = read_linux_monotonic_ns().unwrap_or(0);
+            assert!(matches!(
+                wait_pid_with_deadline(pid, start, 3_000_000),
+                Ok(None)
+            ));
+            let st = stop_pgroup_and_reap(
+                pid,
+                KillPolicy::Term {
+                    grace_ns: 200_000_000,
+                    warn_after_ns: None,
+                },
+            );
+            assert!(!matches!(st, ProcStatus::Ok));
+            let _ = std::mem::ManuallyDrop::new(child);
+        }
+        let mut fast = Command::new("/bin/true");
+        configure_isolated_pgroup(&mut fast);
+        if let Ok(child) = fast.spawn() {
+            let pid = child.id() as c_int;
+            let start = read_linux_monotonic_ns().unwrap_or(0);
+            assert_eq!(
+                wait_pid_with_deadline(pid, start, 500_000_000).ok(),
+                Some(Some(ProcStatus::Ok))
+            );
+            let _ = std::mem::ManuallyDrop::new(child);
+        }
+        let mut quick = Command::new("/bin/sleep");
+        quick.arg("5");
+        configure_isolated_pgroup(&mut quick);
+        if let Ok(child) = quick.spawn() {
+            let pid = child.id() as c_int;
+            let st = stop_pgroup_and_reap(pid, KillPolicy::ImmediateKill);
+            assert!(!matches!(st, ProcStatus::Ok));
+            let _ = std::mem::ManuallyDrop::new(child);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let self_stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+            if let Some((_, pgrp)) = parse_proc_stat_pgrp(&self_stat) {
+                wait_pgroup_gone(pgrp);
+            }
+        }
+    }
 }

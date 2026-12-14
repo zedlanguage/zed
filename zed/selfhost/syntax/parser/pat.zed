@@ -15,9 +15,11 @@ import span.types.{Span};
 
 import syntax.token.{Token};
 
+import syntax.ast.{arena_alloc_type};
+
 import syntax.ast.ids.{PatId};
 
-import syntax.ast.ty_pat.{Pat, PatAtom, PatCtor, PatField};
+import syntax.ast.ty_pat.{Pat, PatAtom, PatCtor, PatField, PatIs};
 
 import syntax.parser.core.{Parser, max_pat_depth};
 
@@ -89,6 +91,11 @@ parse_pat(p: Parser, h: ParseHooks) -> (Parser, PatId) {
 /// The parser and the pattern.
 parse_pat_form(p: Parser, h: ParseHooks, tok: Token) -> (Parser, PatId) = match tok.kind {
   #underscore -> alloc_pat(bump_only(p), #wild, tok.span),
+  #wildAtom -> {
+    p1 = bump_only(p);
+    (a1, any_atom) = arena_alloc_type(p1.arena, #anyAtom, tok.span);
+    alloc_pat(p1 with { arena = a1 }, #is(PatIs(binder: #none, ty: any_atom)), tok.span)
+  },
   #kw(kw) -> if kw == #true { alloc_pat(bump_only(p), #bool(true), tok.span) } else if kw == #false {
     alloc_pat(bump_only(p), #bool(false), tok.span)
   } else { unexpected_pat(p, tok) },

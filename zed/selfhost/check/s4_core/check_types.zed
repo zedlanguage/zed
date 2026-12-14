@@ -10,7 +10,7 @@ import resolve.model.{DefId};
 
 import span.types.{Span};
 
-import syntax.ast.{AstArena, arena_pat};
+import syntax.ast.{AstArena, arena_pat, arena_ty};
 
 import syntax.ast.ids.{ExprId, PatId};
 
@@ -236,6 +236,14 @@ classify_else_pat(ast: AstArena, pat_id: PatId) -> ElsePatKind {
       #wild -> {
         stack' = rest;
         wild' = true;
+      },
+      #is(pi) -> {
+        stack' = rest;
+        if pi.binder is #none && arena_ty(ast, pi.ty) is #anyAtom {
+          wild' = true;
+        } else {
+          other' = true;
+        };
       },
       _ -> {
         stack' = rest;

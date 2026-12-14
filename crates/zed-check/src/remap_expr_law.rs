@@ -141,6 +141,7 @@ pub(crate) fn discharge_remap_law(
     }
     if out_exprs.len() < st.in_key_tys.len()
         && !uses_val_binder(inputs.ast, inputs.resolved, &out_exprs, st.val_def)
+        && is_literal_key_prefix(inputs.ast, inputs.resolved, &out_exprs, &st.key_defs)
     {
         return discharge_unreduced_truncate(env, inputs, st, out_exprs.len());
     }
@@ -184,6 +185,21 @@ fn discharge_reduced_remap(
         may_collide: false,
         residue_in_indices: all_in,
     }
+}
+
+fn is_literal_key_prefix(
+    ast: &zed_syntax::ast::AstArena,
+    resolved: &ResolvedUnit,
+    out_exprs: &[ExprId],
+    key_defs: &[Option<zed_resolve::DefId>],
+) -> bool {
+    out_exprs.len() <= key_defs.len()
+        && out_exprs.iter().zip(key_defs.iter()).all(|(&eid, &kdef)| {
+            kdef.is_some_and(|kd| {
+                matches!(ast.expr(eid), Some(zed_syntax::ast::Expr::Name(_)))
+                    && resolved.expr_resolution(eid) == Some(&Resolution::Single(kd))
+            })
+        })
 }
 
 fn discharge_unreduced_truncate(

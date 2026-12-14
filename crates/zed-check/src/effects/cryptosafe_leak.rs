@@ -92,7 +92,7 @@ fn collect_leaks(
             }
             Some(Expr::Block { stmts, .. }) => {
                 for &sid in stmts {
-                    if let Some(Stmt::While(cond)) = ast.stmt(sid)
+                    if let Some(Stmt::While(cond) | Stmt::Until(cond)) = ast.stmt(sid)
                         && !dead.is_branch_dead(*cond)
                         && expr_depends_on_secret(ast, resolved, scan, *cond, &mut memo)
                     {

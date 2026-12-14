@@ -78,6 +78,7 @@ struct LoopFrame { block_depth: int, inits: Map(int, Span), pending_primed_dots:
 /// - [interp_cursor]: Index of the next unread entry of [interp_plan].
 /// - [mode]: Syntax mode of this parse.
 /// - [in_block_depth]: Number of enclosing `{ ... }` blocks.
+/// - [in_match_arm]: Whether the cursor is directly inside an unparenthesized `match` arm body.
 /// - [loop_frames]: Stack of enclosing `loop` frames.
 /// - [last_error_pos]: Token index of the last recorded error, used to drop repeated errors at one position.
 /// - [depth]: Current recursion depth checked against [max_parse_depth] and [max_pat_depth].
@@ -94,6 +95,7 @@ struct Parser {
   interp_cursor: int,
   mode: SyntaxMode,
   in_block_depth: int,
+  in_match_arm: bool,
   loop_frames: [LoopFrame],
   last_error_pos: int | #none,
   depth: int,
@@ -203,6 +205,7 @@ parser_new_with_arena(
     interp_cursor: 0,
     mode:,
     in_block_depth: 0,
+    in_match_arm: false,
     loop_frames: [],
     last_error_pos: #none,
     depth:,

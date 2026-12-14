@@ -4,7 +4,7 @@
 
 import intern.interner.{SymId};
 
-import syntax.ast.{arena_pat};
+import syntax.ast.{AstArena, arena_pat, arena_ty};
 
 import syntax.ast.expr_ops.{range_kind_as_str};
 
@@ -29,6 +29,24 @@ import syntax.format.canon_core.{
 };
 
 import syntax.format.prec_const.{tprec_union};
+
+/// Returns `true` iff pattern [id] is the `#_` atom wildcard (`Pat::Is { binder: None, ty: AnyAtom }`).
+///
+/// Mirrors `is_wild_atom_pat`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [id]: Pattern handle.
+///
+/// ## Returns
+/// `true` iff [id] formats canonically as `#_`.
+is_wild_atom_pat(arena: AstArena, id: PatId) -> bool = match arena_pat(arena, id) {
+  #is(pi) -> match pi.binder {
+    #none -> match arena_ty(arena, pi.ty) { #anyAtom -> true, _ -> false },
+    _ -> false,
+  },
+  _ -> false,
+};
 
 /// Formats comma-separated pattern fields `x: p, y:` with breakable lines.
 local canon_push_pat_fields(c: CanonFmt, fields: [PatField]) -> CanonFmt {
@@ -73,7 +91,9 @@ local canon_expand_pat_atom(c: CanonFmt, name: SymId, fields: [PatField], ordere
   c1 = canon_push_sym(canon_push_text(c, "#"), name);
   direct_single: PatId | #none = if fields.len == 0 && ordered.len == 1 {
     s = ordered[0] else #outOfBounds -> -1;
-    match arena_pat(c1.arena, s) { #or(_) -> s, #is(_) -> s, #range(_) -> s, _ -> #none }
+    if is_wild_atom_pat(c1.arena, s) { #none } else {
+      match arena_pat(c1.arena, s) { #or(_) -> s, #is(_) -> s, #range(_) -> s, _ -> #none }
+    }
   } else { #none };
   match direct_single {
     #none -> if fields.len > 0 || ordered.len > 0 {
@@ -162,7 +182,7 @@ canon_expand_pat(c: CanonFmt, id: PatId) -> CanonFmt = match arena_pat(c.arena, 
       }.cur;
       canon_end_group(canon_push_text(c1, ")"))
     },
-    #is(pi) -> {
+    #is(pi) -> if is_wild_atom_pat(c.arena, id) { canon_push_text(c, "#_") } else {
       c1 = canon_push_text(c, "(");
       c2 = match pi.binder { #none -> c1, b -> canon_push_text(canon_push_sym(c1, b), " ") };
       canon_push_text(canon_push_ty(canon_push_text(c2, "is "), pi.ty, tprec_union()), ")")

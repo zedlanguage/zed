@@ -53,6 +53,8 @@ import syntax.format.options.{
   lookup_sort_dir,
 };
 
+import syntax.format.prec.{comma_item_min_prec_of};
+
 import syntax.format.prec_lead.{annot_operand_needs_parens};
 
 import syntax.format.prec_const.{prec_else, prec_lambda, prec_or, tprec_bounds};
@@ -156,11 +158,12 @@ local canon_push_one_call_arg(
   c: CanonFmt,
   arg: CallArg,
   sort_dir: SortDir | #none,
+  next_plain: ExprId | #none,
 ) -> CanonFmt = match sort_dir {
   #none -> match arg.label {
     #none -> match arg.value {
       #none -> if call_arg_is_rest(arg) then canon_push_text(c, "...") else c,
-      val -> canon_push_expr(c, val, prec_lambda(), false),
+      val -> canon_push_expr(c, val, comma_item_min_prec_of(c.arena, val, next_plain), false),
     },
     label -> {
       c1 = canon_push_text(canon_push_sym(c, label), ":");
@@ -175,7 +178,10 @@ local canon_push_one_call_arg(
               #none -> c1,
               sp -> c1 with { punned_val_starts = c1.punned_val_starts.push(sp.start.raw) },
             }
-          } else { canon_push_expr(canon_push_text(c1, " "), val, prec_lambda(), false) }
+          } else {
+            vp = comma_item_min_prec_of(c1.arena, val, next_plain);
+            canon_push_expr(canon_push_text(c1, " "), val, vp, false)
+          }
         },
       }
     },
@@ -184,7 +190,10 @@ local canon_push_one_call_arg(
     c1 = canon_push_text(c, sort_dir_as_str(dir));
     match arg.value {
       #none -> c1,
-      val -> canon_push_expr(canon_push_text(c1, " "), val, prec_lambda(), false),
+      val -> {
+        vp = comma_item_min_prec_of(c1.arena, val, next_plain);
+        canon_push_expr(canon_push_text(c1, " "), val, vp, false)
+      },
     }
   },
 };
@@ -208,7 +217,14 @@ canon_push_call_args_with(c: CanonFmt, args: [CallArg], close_end: int, dir_src:
         arg -> {
           cb = canon_push_drain_leading(ca, arg.span.start.raw, false, prev_end, true);
           sort_dir = lookup_sort_dir(cb.arena, dir_src, i);
-          cc = canon_push_one_call_arg(cb, arg, sort_dir);
+          next_plain: ExprId | #none = match args[i + 1] else #outOfBounds -> #none {
+            #none -> #none,
+            na -> match na.label {
+              #none -> match lookup_sort_dir(cb.arena, dir_src, i + 1) { #none -> na.value, _ -> #none },
+              _ -> #none,
+            },
+          };
+          cc = canon_push_one_call_arg(cb, arg, sort_dir, next_plain);
           has_dir = match sort_dir { #none -> false, _ -> true };
           cd = if i + 1 < args.len { canon_push_text(cc, ",") } else if has_dir || !call_arg_is_rest(arg) {
             canon_push_trailing_comma(cc)

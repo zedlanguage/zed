@@ -37,10 +37,10 @@
       "id": "blocks-shadowing-and-forms",
       "title": "Scoped shadowing inside a pricing block",
       "description": "Computes a discounted inner price without altering the outer base price, then returns both combined.",
-      "code": "//@control price slider min=10 max=100 step=5 label=\"Base price\"\n//@control discount slider min=0 max=25 step=5 label=\"Inner discount\"\n//@output result number label=\"Base + wrapped discounted price\"\nmain() -> int = {\n  price = 40;\n  discount = 10;\n  discounted = {\n    // Shadows `price` only inside this inner block\n    price = price - discount;\n    price * 2\n  };\n  // Outer `price` is still 40 here!\n  summary = { .finalPrice = discounted + price; };\n  summary.finalPrice\n};",
+      "code": "//@control price slider min=10 max=100 step=5 label=\"Base price\"\n//@control discount slider min=0 max=25 step=5 label=\"Inner discount\"\n//@output result number label=\"Base + wrapped discounted price\"\nprice = 40;\ndiscount = 10;\ndiscounted = {\n  // Shadows `price` only inside this inner block\n  price = price - discount;\n  price * 2\n};\n// Outer `price` is still 40 here!\nsummary = { .finalPrice = discounted + price; };\nsummary.finalPrice",
       "expectedOutput": "int:100",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     }
   ],
@@ -51,7 +51,7 @@
       "prompt": "Set `price` to 60 and `discount` to 15. Inner `discounted` becomes `(60 - 15) * 2 = 90`, plus outer `60` = `150`.",
       "hint": "Notice how the outer `price` stays 60 even though the inner block shadowed `price`.",
       "mode": "executable",
-      "tryCode": "//@control price slider min=10 max=100 step=5 label=\"Base price\"\n//@control discount slider min=0 max=25 step=5 label=\"Inner discount\"\n//@output result number label=\"Base + wrapped discounted price\"\nmain() -> int = {\n  price = 60;\n  discount = 15;\n  discounted = {\n    price = price - discount;\n    price * 2\n  };\n  summary = { .finalPrice = discounted + price; };\n  summary.finalPrice\n};",
+      "tryCode": "//@control price slider min=10 max=100 step=5 label=\"Base price\"\n//@control discount slider min=0 max=25 step=5 label=\"Inner discount\"\n//@output result number label=\"Base + wrapped discounted price\"\nprice = 60;\ndiscount = 15;\ndiscounted = {\n  price = price - discount;\n  price * 2\n};\nsummary = { .finalPrice = discounted + price; };\nsummary.finalPrice",
       "expectedOutput": "int:150"
     },
     {
@@ -60,7 +60,7 @@
       "prompt": "If a block has two loose expressions (`x + 1;` and `x + 2`), the first result would be silently thrown away. Zed catches this bug at compile time.",
       "hint": "Bind the first result (`a = x + 1;`) or remove the unused expression.",
       "mode": "expected_error",
-      "tryCode": "bad(x: int) -> int {\n  x + 1;\n  x + 2\n}\nmain() -> int = bad(x: 5);",
+      "tryCode": "bad(x: int) -> int {\n  x + 1;\n  x + 2\n}\nbad(x: 5)",
       "expectedErrorCode": "E_MULTIPLE_BARE_EXPRESSIONS"
     }
   ]

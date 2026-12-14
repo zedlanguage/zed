@@ -2,7 +2,7 @@
 //!
 //! Mirrors: crates/zed-codegen/src/match_plan/skip.rs
 
-import codegen.match_plan.{collect_switch_chain};
+import codegen.match_plan.{collect_switch_chain_with_fwd};
 
 import codegen.match_plan.range.{SwitchAnalysisCtx, def_node_of};
 
@@ -45,9 +45,12 @@ local gamma_root_skip_node(ctx: SwitchAnalysisCtx, opt: ModuleOptPlan, nid: Node
         brs = zir_region_pool_slice(ctx.zir, branches);
         ins: [ValueId] = match zir_node_inputs(ctx.zir, nid) { #none -> [], #some(xs) -> xs };
         outs: [ValueId] = match zir_node_outputs(ctx.zir, nid) { #none -> [], #some(xs) -> xs };
-        if brs.len == 2 && ins.len == 1 {
+        if brs.len == 2 && ins.len >= 1 {
           sel0 = get_int(ins, 0, -1);
-          match collect_switch_chain(ctx, sel0, get_int(brs, 0, -1), get_int(brs, 1, -1), outs.len) {
+          fwd0 = ins.slice(1, ins.len);
+          e0 = get_int(brs, 0, -1);
+          t0 = get_int(brs, 1, -1);
+          match collect_switch_chain_with_fwd(ctx, sel0, fwd0, e0, t0, outs.len) {
             #none -> -1,
             #some(_) -> {
               def_v = ValueDef(region: -1, origin: #regionParam(0, 0), name: #none);

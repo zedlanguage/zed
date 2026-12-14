@@ -331,7 +331,6 @@ ozaki_bench_dot_linear(n: int) -> int {
     vb' = vb.push((i * 97 - 29) * 1000003);
   };
   exact_dot = ozaki_dot_int8_exact(vecs.va, vecs.vb, moduli, invs)
-    else #invalidOzakiTable -> -1
-    else #ozakiInputOutOfRange -> -1;
+    else #invalidOzakiTable -> -1, #ozakiInputOutOfRange -> -1;
   if exact_dot == -1 then -1 else 1 + (exact_dot mod 1000000007 + 1000000007) mod 1000000007
 }

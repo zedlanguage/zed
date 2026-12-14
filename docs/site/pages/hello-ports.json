@@ -22,7 +22,7 @@
   "sections": [
     {
       "heading": "Explicit Capabilities & Deterministic Replay",
-      "body": "If a function signature has no port parameter, you know immediately that calling it cannot change files, read environment variables, or talk to the network. Only the entry point `main(m: MainArgs)` receives the system ports, and you pass on just the ones each helper really needs. Because every external input arrives through a port, capturing that port log lets you replay any production run deterministically bit-for-bit.",
+      "body": "If a function signature has no port parameter, you know immediately that calling it cannot change files, read environment variables, or talk to the network. In a standalone `.zed` file, only the entry point `main(m: MainArgs)` receives the system ports (and here in the playground, `m` is available directly at the top level without boilerplate), so you pass on just the ports each helper really needs. Because every external input arrives through a port, capturing that port log lets you replay any production run deterministically bit-for-bit.",
       "keyPoints": [
         "Use `m.stdout <- text;` to write UTF-8 text to standard output. Writes happen in exactly the order you wrote them.",
         "Pure helpers (like `estimateBytes` in the second tab) do not take `MainArgs` at all.",
@@ -37,11 +37,11 @@
       "id": "ports-stdout-push",
       "title": "Write a greeting to stdout",
       "description": "Prints a message through the explicit `m.stdout` port and returns how many bytes were written.",
-      "code": "//@control greeting select options='\"Hello, Zed!\\n\":Hello, Zed!|\"Ready to build!\\n\":Ready to build!|\"Ports keep I/O explicit.\\n\":Ports keep I/O explicit.' label=\"Message to print\"\n//@output stdout text label=\"Captured stdout\"\n//@output result number label=\"Bytes written\" unit=\"bytes\"\nmain(m: MainArgs) -> int = {\n  greeting = \"Hello, Zed!\\n\";\n  m.stdout <- greeting;\n  greeting.byte_len\n};",
+      "code": "//@control greeting select options='\"Hello, Zed!\\n\":Hello, Zed!|\"Ready to build!\\n\":Ready to build!|\"Ports keep I/O explicit.\\n\":Ports keep I/O explicit.' label=\"Message to print\"\n//@output stdout text label=\"Captured stdout\"\n//@output result number label=\"Bytes written\" unit=\"bytes\"\ngreeting = \"Hello, Zed!\\n\";\nm.stdout <- greeting;\ngreeting.byte_len",
       "expectedOutput": "int:12",
       "expectedStdout": "Hello, Zed!\n",
       "expectedTypes": [
-        "main: ({ args: [Utf8String], env: Map(Utf8String, Utf8String), stderr: [Utf8String], stdin: [Utf8String], stdout: [Utf8String] }) -> int"
+        "result: int"
       ]
     },
     {
@@ -50,10 +50,10 @@
       "id": "ports-pure-helper",
       "title": "Pure helper with no ports",
       "description": "Pure functions never see `MainArgs`, so the compiler guarantees they have no hidden side effects.",
-      "code": "//@control lines slider min=1 max=10 step=1 label=\"Lines to send\"\n//@output result number label=\"Estimated size\" unit=\"bytes\"\nestimateBytes(lines: int) -> int = lines * (\"ready\\n\".byte_len);\n\nmain() -> int = {\n  lines = 4;\n  estimateBytes(lines:)\n};",
+      "code": "//@control lines slider min=1 max=10 step=1 label=\"Lines to send\"\n//@output result number label=\"Estimated size\" unit=\"bytes\"\nestimateBytes(lines: int) -> int = lines * (\"ready\\n\".byte_len);\n\nlines = 4;\nestimateBytes(lines:)",
       "expectedOutput": "int:24",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     }
   ],
@@ -64,7 +64,7 @@
       "prompt": "Write two separate messages to `m.stdout` and return the combined byte length.",
       "hint": "Each `m.stdout <- ...;` appends to stdout in exact program order.",
       "mode": "executable",
-      "tryCode": "//@output stdout text label=\"Captured stdout\"\n//@output result number label=\"Total bytes\" unit=\"bytes\"\nmain(m: MainArgs) -> int = {\n  first = \"Step 1: ok\\n\";\n  second = \"Step 2: done\\n\";\n  m.stdout <- first;\n  m.stdout <- second;\n  first.byte_len + second.byte_len\n};",
+      "tryCode": "//@output stdout text label=\"Captured stdout\"\n//@output result number label=\"Total bytes\" unit=\"bytes\"\nfirst = \"Step 1: ok\\n\";\nsecond = \"Step 2: done\\n\";\nm.stdout <- first;\nm.stdout <- second;\nfirst.byte_len + second.byte_len",
       "expectedOutput": "int:24",
       "expectedStdout": "Step 1: ok\nStep 2: done\n"
     },

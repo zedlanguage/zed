@@ -93,6 +93,11 @@ pub(super) fn lower_kloop_tuple(
         span,
     )?;
     let_wraps.push((step_fn_sym, step_fn_term));
+    for (defs, &init_sym) in loop_defs.gen_vars.iter().zip(&init_gv_syms) {
+        for &d in defs {
+            ctx.record_def_trace_sym(d, init_sym);
+        }
+    }
     let core = build_kloop_entry_core(
         ctx,
         &plan,
@@ -261,6 +266,15 @@ fn build_kloop_step_fn(
     if pushed_act {
         let _ = ctx.gen_state.active_loops.pop();
     }
+    super::gen_loop_inline::record_kloop_trace_syms(
+        ctx,
+        loop_defs,
+        t_sym,
+        &gv_syms,
+        &sl_syms,
+        &next_gv_syms,
+        &computed_primed,
+    );
     let mut params = Vec::with_capacity(gv_syms.len() + 2);
     params.push(t_sym);
     params.extend_from_slice(&gv_syms);

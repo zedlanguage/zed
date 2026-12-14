@@ -5,7 +5,7 @@
 
 import intern.interner.{StringInterner, SymId, interner_resolve};
 
-import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat, arena_ty};
 
 import syntax.ast.decl.{PushTarget};
 
@@ -330,6 +330,21 @@ match_pat_const(ast: AstArena, interner: StringInterner, root_pat: PatId, val: C
         #name(_) -> {
           hit' = true;
           stk' = [];
+        },
+        #is(pi) -> if pi.binder is #none && arena_ty(ast, pi.ty) is #anyAtom {
+          stk' = rest;
+          match val {
+            #none -> {
+              saw_unk' = true;
+            },
+            #atom(_) -> {
+              hit' = true;
+            },
+            _ -> {},
+          };
+        } else {
+          stk' = rest;
+          saw_unk' = true;
         },
         #or(alts) -> {
           stk' = loop i {

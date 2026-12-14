@@ -104,55 +104,20 @@ impl EvalSession<'_, '_> {
                     }
                     _ => return Err(KernelError::InvalidCondition { context: "gen" }.into()),
                 }
-                if info.step_t > 0 {
-                    self.charge_active_scc_gen_step(info.step)?;
-                }
-                let next = self.eval_gen_expr(gen_id, info, &info.last_frame, info.step)?;
-                if self.provenance.is_some() && !self.in_fix_discovery() {
-                    let t = i64::try_from(info.step_t).unwrap_or(i64::MAX);
-                    self.record_entry_provenance(
-                        info.step,
-                        KeyPath::from_steps(vec![KeyStep::Gen(t)]),
-                        vec![KeyPath::from_steps(vec![KeyStep::Gen(t - 1)])],
-                        OriginKind::GenFrame,
-                        &next,
-                    );
-                }
+                let next = self.eval_and_trace_gen_next(gen_id, info)?;
+                self.record_gen_frame_prov(info, &next);
                 self.push_gen_frame(gen_id, next);
             }
             GuardPos::After => {
-                if info.step_t > 0 {
-                    self.charge_active_scc_gen_step(info.step)?;
-                }
-                let next = self.eval_gen_expr(gen_id, info, &info.last_frame, info.step)?;
+                let next = self.eval_and_trace_gen_next(gen_id, info)?;
                 let stop_cond = self.eval_gen_expr(gen_id, info, &next, info.guard)?;
                 match stop_cond {
-                    Value::Bool(true) => {
-                        if self.provenance.is_some() && !self.in_fix_discovery() {
-                            let t = i64::try_from(info.step_t).unwrap_or(i64::MAX);
-                            self.record_entry_provenance(
-                                info.step,
-                                KeyPath::from_steps(vec![KeyStep::Gen(t)]),
-                                vec![KeyPath::from_steps(vec![KeyStep::Gen(t - 1)])],
-                                OriginKind::GenFrame,
-                                &next,
-                            );
-                        }
+                    Value::Bool(stop) => {
+                        self.record_gen_frame_prov(info, &next);
                         self.push_gen_frame(gen_id, next);
-                        self.set_gen_finished(gen_id, GenEnd::Stopped);
-                    }
-                    Value::Bool(false) => {
-                        if self.provenance.is_some() && !self.in_fix_discovery() {
-                            let t = i64::try_from(info.step_t).unwrap_or(i64::MAX);
-                            self.record_entry_provenance(
-                                info.step,
-                                KeyPath::from_steps(vec![KeyStep::Gen(t)]),
-                                vec![KeyPath::from_steps(vec![KeyStep::Gen(t - 1)])],
-                                OriginKind::GenFrame,
-                                &next,
-                            );
+                        if stop {
+                            self.set_gen_finished(gen_id, GenEnd::Stopped);
                         }
-                        self.push_gen_frame(gen_id, next);
                     }
                     Value::Atom { .. } => {
                         self.set_gen_finished(gen_id, GenEnd::Atom(stop_cond.clone()));
@@ -163,6 +128,40 @@ impl EvalSession<'_, '_> {
             }
         }
         Ok(false)
+    }
+
+    fn eval_and_trace_gen_next(
+        &mut self,
+        gen_id: FamilyId,
+        info: &GenStepInfo,
+    ) -> Result<Value, EvalBreak> {
+        if info.step_t > 0 {
+            self.charge_active_scc_gen_step(info.step)?;
+        }
+        if let Some(sv) = info.step_var
+            && self.value_trace.is_some()
+        {
+            let t = i64::try_from(info.step_t).unwrap_or(i64::MAX);
+            self.trace_var_bind(sv, &Value::Int(Int::from(t)));
+        }
+        let next = self.eval_gen_expr(gen_id, info, &info.last_frame, info.step)?;
+        if self.value_trace.is_some() {
+            self.trace_var_bind(info.state_var, &next);
+        }
+        Ok(next)
+    }
+
+    fn record_gen_frame_prov(&mut self, info: &GenStepInfo, next: &Value) {
+        if self.provenance.is_some() && !self.in_fix_discovery() {
+            let t = i64::try_from(info.step_t).unwrap_or(i64::MAX);
+            self.record_entry_provenance(
+                info.step,
+                KeyPath::from_steps(vec![KeyStep::Gen(t)]),
+                vec![KeyPath::from_steps(vec![KeyStep::Gen(t - 1)])],
+                OriginKind::GenFrame,
+                next,
+            );
+        }
     }
 
     fn eval_gen_expr(

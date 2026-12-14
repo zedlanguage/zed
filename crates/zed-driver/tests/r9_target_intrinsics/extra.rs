@@ -44,7 +44,7 @@ compound_tier(x: i64, n: int) -> int = @equivalent if (!target::has_intrinsic("c
         i' = i + 1;
     };
     a = st.acc;
-    fallible_inc(a) else #neg -> 0 else _ -> 1
+    fallible_inc(a) else #neg -> 0, _ -> 1
 } else {
     inc = (v: int) -> v + 1;
     base = if n > 0 { inc(popcount(x)) } else { 0 };
@@ -56,7 +56,7 @@ compound_tier(x: i64, n: int) -> int = @equivalent if (!target::has_intrinsic("c
         i' = i + 1;
     };
     a = st.acc;
-    fallible_inc(a) else #neg -> 0 else _ -> 1
+    fallible_inc(a) else #neg -> 0, _ -> 1
 };
 
 main() -> (int, int) = (cs_tier_pop(15), compound_tier(255, 2));

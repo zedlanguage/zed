@@ -245,19 +245,7 @@ fn step_eval_work(
             let out = eval_unary_metered(op, operand, ctx.atoms, budget.remaining_kernel_limits())?;
             push_val(out, vals, budget)?;
         }
-        EvalStep::Binary(op) => {
-            let r = pop_val(vals, budget)?;
-            let l = pop_val(vals, budget)?;
-            let out = eval_binary_metered(
-                op,
-                l,
-                r,
-                ctx.atoms,
-                budget.remaining_kernel_limits(),
-                budget.max_pow_bits(),
-            )?;
-            push_val(out, vals, budget)?;
-        }
+        EvalStep::Binary(op) => step_eval_binary(ctx, op, vals, budget)?,
         EvalStep::ShortLhs(op, rhs) => {
             let b = pop_bool(vals, budget)?;
             if (op == BinOp::And && !b) || (op == BinOp::Or && b) {
@@ -305,6 +293,50 @@ fn step_eval_work(
         }
     }
     Ok(())
+}
+
+fn step_eval_binary(
+    ctx: &EvalCtx<'_>,
+    op: BinOp,
+    vals: &mut Vec<ConstVal>,
+    budget: &mut EvalBudget,
+) -> Result<(), ResidualReason> {
+    let r = pop_val(vals, budget)?;
+    let l = pop_val(vals, budget)?;
+    let lim = budget.remaining_kernel_limits();
+    let out = eval_binary_metered(op, l, r, ctx.atoms, lim, budget.max_pow_bits())?;
+    push_val(out, vals, budget)
+}
+
+pub(crate) fn try_eval_prelude_call(
+    ctx: &EvalCtx<'_>,
+    def_id: DefId,
+    ast_args: &[zed_syntax::ast::CallArg],
+    args: &[ConstVal],
+    vals: &mut Vec<ConstVal>,
+    budget: &mut EvalBudget,
+) -> Option<Result<(), ResidualReason>> {
+    let info = ctx.resolved.defs.get(def_id)?;
+    if !matches!(info.kind, zed_resolve::DefKind::Prelude { is_func: true }) {
+        return None;
+    }
+    let name = ctx.interner.resolve(info.name)?;
+    if ast_args.iter().any(|a| a.label.is_some()) {
+        return Some(Err(ResidualReason::NonStaticOperand));
+    }
+    let lim = budget.remaining_kernel_limits();
+    let out = match crate::eval_r1_kernel::eval_prelude_metered(
+        name,
+        args,
+        Some(ctx.interner),
+        ctx.atoms,
+        lim,
+        budget.max_pow_bits(),
+    ) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(push_val(out, vals, budget))
 }
 
 fn enter_eval_expr(

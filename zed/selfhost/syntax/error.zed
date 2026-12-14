@@ -44,6 +44,7 @@ import syntax.error_payload.{
   SyntaxErrorMissingSemiBeforeDotBind,
   SyntaxErrorBareElse,
   SyntaxErrorHalfNamedArrow,
+  SyntaxErrorChainedElse,
 };
 
 /// Lexical or syntactic error with an exact source span.
@@ -87,6 +88,7 @@ import syntax.error_payload.{
 /// - `#missingSemiBeforeDotBind`: `=` after member access where a `;` is missing.
 /// - `#bareElse`: `else` failure handler without an explicit pattern.
 /// - `#halfNamedArrow`: Arrow type mixing named and unnamed parameters.
+/// - `#chainedElse`: Extra `else` failure clause chained onto the same expression.
 type SyntaxError = #unexpectedChar(SyntaxErrorUnexpectedChar)
   | #forbiddenBidiChar(SyntaxErrorForbiddenBidiChar)
   | #forbiddenBom(SyntaxErrorForbiddenBom)
@@ -122,7 +124,8 @@ type SyntaxError = #unexpectedChar(SyntaxErrorUnexpectedChar)
   | #ifThenMissingElse(SyntaxErrorIfThenMissingElse)
   | #missingSemiBeforeDotBind(SyntaxErrorMissingSemiBeforeDotBind)
   | #bareElse(SyntaxErrorBareElse)
-  | #halfNamedArrow(SyntaxErrorHalfNamedArrow);
+  | #halfNamedArrow(SyntaxErrorHalfNamedArrow)
+  | #chainedElse(SyntaxErrorChainedElse);
 
 /// Returns the primary source span of a syntax error.
 ///
@@ -170,6 +173,7 @@ syntax_error_span(e: SyntaxError) -> Span = match e {
   #missingSemiBeforeDotBind(p) -> p.span,
   #bareElse(p) -> p.span,
   #halfNamedArrow(p) -> p.span,
+  #chainedElse(p) -> p.span,
 };
 
 /// Renders the diagnostic message of a syntax error.
@@ -226,6 +230,8 @@ syntax_error_display(e: SyntaxError) -> Utf8String = match e {
   ) -> "unexpected `=` after member access; missing `;` before dot-exposed binding",
   #bareElse(_) -> "bare `else` failure handler requires an explicit pattern (`#atom ->` or `_ ->`)",
   #halfNamedArrow(_) -> "arrow type parameters must be either all named or all unnamed",
+  #chainedElse(_) -> "only one `else` clause is allowed per expression; separate multiple failure arms "
+    ++ "with `,` (`else #a -> ..., #b -> ...`) or braces (`else { #a -> ..., #b -> ... }`)",
 };
 
 /// Formats a non-negative integer as uppercase hexadecimal padded with zeros to at least four digits.

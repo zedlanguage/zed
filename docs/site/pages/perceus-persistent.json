@@ -5,11 +5,11 @@
   "bfsLevel": 4,
   "anchor": "#perceus-persistent",
   "title": "Memory Reuse Without a Garbage Collector",
-  "summary": "Keep old versions of your data safely, without paying for full copies: Zed shares unchanged parts between versions, and reuses memory in place the moment the old version is no longer needed.",
+  "summary": "Stream multi-stage pipelines directly in CPU registers with Perceus zero-RAM producer-consumer fusion — and whenever data is stored, share unchanged structure across versions and reuse unique (`rc == 1`) memory in place with no garbage collector.",
   "highlights": [
-    "Keep an old snapshot while building a new version — no accidental sharing bugs, ever.",
-    "When nothing else refers to a value, Zed updates it in place automatically.",
-    "Memory is freed the instant its last use finishes: no garbage collector and no pauses."
+    "Perceus zero-RAM fusion: chained `produce -> filter -> reduce` pipelines stream elements in registers without allocating intermediate arrays in RAM.",
+    "When a value has no other readers (`rc == 1`), Perceus updates and recycles its memory in place at C speed.",
+    "Memory is freed the instant its last use finishes: no garbage collector, no lifetime annotations, and no pauses."
   ],
   "prerequisites": [
     "morphisms-maps",
@@ -21,12 +21,12 @@
   ],
   "sections": [
     {
-      "heading": "Best of Both Worlds: Safe Values, In-Place Speed",
-      "body": "Taking a snapshot in Zed is free, because values never change. When you append an item to make `next`, `base` stays exactly as it was, so you can compare before and after. Behind the scenes Zed counts how many places still use each value. If `base` is never used again, its memory is reused for `next` directly — the speed of mutation with the safety of immutability.",
+      "heading": "Perceus In-Place Reuse & Zero-RAM Producer-Consumer Fusion",
+      "body": "Modern RAM is far slower than CPU registers. Whenever one pure function produces a collection and passes it to a consumer (even across separate functions, as in the second tab), Zed fuses the producer and consumer so elements stream directly in registers with zero intermediate heap RAM. And when you do keep snapshots of data (as in the first tab), Perceus exact reference counting shares unchanged structure and mutates unique (`rc == 1`) buffers in place the instant the old snapshot is no longer needed.",
       "keyPoints": [
-        "Slide `newItem` to append a different number to `next` while `base` stays untouched.",
-        "Untick `keepSnapshot`: now `base` is not needed after `next` is built, so its storage can be reused in place.",
-        "The tree visualizer below shows how a new version copies only one path and shares everything else."
+        "In the first tab, untick `keepSnapshot`: once `base` is not read after `next` is built, Perceus can reuse its storage in place.",
+        "In the second tab, `keepAbove(produce(samples, gain), cutoff)` feeds `>< (+)` and `>< max` — fusing horizontally and vertically with zero intermediate arrays in RAM.",
+        "The tree visualizer below shows how persistent snapshots copy only one root-to-leaf path and share every untouched subtree."
       ]
     }
   ],
@@ -37,10 +37,22 @@
       "id": "perceus-persistent-snapshot",
       "title": "Immutable snapshot vs. updated collection",
       "description": "Appends a new value to produce `next` while keeping the original `base` snapshot completely intact.",
-      "code": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  base = [10, 20, 30];\n  newItem = 15;\n  keepSnapshot = true;\n  next = base ++ [newItem];\n  if keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)\n};",
+      "code": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nbase = [10, 20, 30];\nnewItem = 15;\nkeepSnapshot = true;\nnext = base ++ [newItem];\nif keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)",
       "expectedOutput": "int:135",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "perceus-zero-ram-fusion",
+      "title": "Zero-RAM producer-consumer fusion",
+      "description": "Cross-function `produce -> keepAbove -> ><` pipeline: elements stream through registers with zero intermediate heap allocation.",
+      "code": "//@control gain slider min=1 max=6 step=1 label=\"Gain factor\"\n//@control cutoff slider min=0 max=30 step=5 label=\"Keep values above\"\n//@output fusedSum number label=\"Fused sum (>< (+))\"\n//@output fusedPeak number label=\"Fused peak (>< max)\"\nproduce(xs: [int], gain: int) -> [int] = for x in xs { x * gain + 1 };\nkeepAbove(ys: [int], cutoff: int) -> [int] = ys.where(y -> y > cutoff).orderedValues;\n\nsamples = [2, 5, 8, 11, 14];\ngain = 2;\ncutoff = 10;\n// Cross-function deforestation + horizontal fusion: zero intermediate arrays in RAM.\nstreamed = keepAbove(produce(samples, gain), cutoff);\n.fusedSum = streamed >< (+) else #empty -> 0;\n.fusedPeak = streamed >< max else #empty -> 0;",
+      "expectedOutput": "record:{fusedSum=int:80,fusedPeak=int:29}",
+      "expectedTypes": [
+        "result: {| fusedPeak: int, fusedSum: int |}"
       ]
     }
   ],
@@ -51,7 +63,7 @@
       "prompt": "Set `newItem` to 40 and `keepSnapshot` to `false` so only `next` (`10 + 20 + 30 + 40 = 100`) is summed.",
       "hint": "When `base` is no longer used after `next` is built, Zed reuses its storage in place instead of copying it.",
       "mode": "executable",
-      "tryCode": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nmain() -> int = {\n  base = [10, 20, 30];\n  newItem = 40;\n  keepSnapshot = false;\n  next = base ++ [newItem];\n  if keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)\n};",
+      "tryCode": "//@control newItem slider min=5 max=50 step=5 label=\"Appended item\"\n//@control keepSnapshot checkbox label=\"Include original snapshot in total\"\n//@output result number label=\"Summed total\"\nsumList(xs: [int]) -> int = {\n  r = loop i {\n    initial .acc = 0;\n    while i < xs.len;\n    v = xs[i] else #outOfBounds -> 0;\n    acc' = acc + v;\n  };\n  r.acc\n};\n\nbase = [10, 20, 30];\nnewItem = 40;\nkeepSnapshot = false;\nnext = base ++ [newItem];\nif keepSnapshot then sumList(xs: base) + sumList(xs: next) else sumList(xs: next)",
       "expectedOutput": "int:100"
     }
   ],

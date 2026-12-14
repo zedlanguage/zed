@@ -74,11 +74,11 @@ main() -> int {
     l0 = heap_live_objects() else #pmuUnavailable -> -103;
     _ = pmu_start(h) else #pmuUnavailable -> ();
     s1 = sum_rec(0, 512, 0);
-    c1 = pmu_stop_read(h) else #pmuUnavailable -> -104 else #pmuMultiplexed -> -105;
+    c1 = pmu_stop_read(h) else #pmuUnavailable -> -104, #pmuMultiplexed -> -105;
     b1 = heap_alloc_bytes() else #pmuUnavailable -> -106;
     _ = pmu_start(h) else #pmuUnavailable -> ();
     s2 = sum_rec(0, 4096, 0);
-    c2 = pmu_stop_read(h) else #pmuUnavailable -> -107 else #pmuMultiplexed -> -108;
+    c2 = pmu_stop_read(h) else #pmuUnavailable -> -107, #pmuMultiplexed -> -108;
     arr = make_arr(64);
     b2 = heap_alloc_bytes() else #pmuUnavailable -> -109;
     l1 = heap_live_objects() else #pmuUnavailable -> -110;
@@ -95,7 +95,7 @@ const SURFACE_PMU_DENIED_SRC: &str = r#"
 main() -> int {
   r0 = pmu_open() else #pmuUnavailable -> 1;
   r1 = pmu_start(1) else #pmuUnavailable -> 1;
-  r2 = pmu_stop_read(1) else #pmuUnavailable -> 1 else #pmuMultiplexed -> 99;
+  r2 = pmu_stop_read(1) else #pmuUnavailable -> 1, #pmuMultiplexed -> 99;
   r3 = pmu_close(1) else #pmuUnavailable -> 1;
   r4 = heap_alloc_bytes() else #pmuUnavailable -> 1;
   r5 = heap_live_objects() else #pmuUnavailable -> 1;
@@ -113,7 +113,7 @@ main() -> int {
   local l0 = heap_live_objects() else #pmuUnavailable -> -3;
   _ = pmu_start(h) else #pmuUnavailable -> ();
   local s = sum_rec(0, 512, 0);
-  local c = pmu_stop_read(h) else #pmuUnavailable -> -4 else #pmuMultiplexed -> -5;
+  local c = pmu_stop_read(h) else #pmuUnavailable -> -4, #pmuMultiplexed -> -5;
   _ = pmu_close(h) else #pmuUnavailable -> ();
   if h > 0 && b0 >= 0 && l0 == 0 && s > 0 && c > 0 then 7 else 0
 }

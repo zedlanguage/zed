@@ -4,16 +4,20 @@
 #![forbid(unsafe_code)]
 
 use zed_diag::DiagDoc;
+use zed_domains::units::UnitForm;
 use zed_domains::units_affine::{CmpStrategy, NumericKind};
 use zed_hash::FastHashMap;
+use zed_intern::Interner;
+use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, ExprId};
 use zed_types::TypeArena;
 
 use super::plan::{cmp_prog, compose, conversion_prog, point_scale_prog};
-use super::sigs::carrier_ty;
-use super::walk::Site;
-use crate::unit_check::{CheckedUnitExpr, E_UNIT_COMPARISON_REJECTED};
+use super::sigs::{Shared, TupleElemUnit, UnitCallee, carrier_ty};
+use super::walk::{Lowered, Site};
+use crate::env::TypedUnit;
+use crate::unit_check::{CheckedUnitExpr, E_UNIT_COMPARISON_REJECTED, QuantityType, UnitCheckEnv};
 use crate::unit_rewrite::{RwConst, RwNode, RwProgram, UnitRewrite};
 
 /// Rewrites, carrier widenings, and diagnostics collected over all bodies.
@@ -23,6 +27,8 @@ pub(super) struct Outcome {
     pub(super) rewrites: FastHashMap<ExprId, UnitRewrite>,
     /// Expressions whose value a rewrite replaces, with the new carrier.
     pub(super) widen: Vec<(ExprId, NumericKind)>,
+    pub(super) def_units: FastHashMap<DefId, String>,
+    pub(super) expr_units: FastHashMap<ExprId, String>,
 }
 
 fn identity() -> RwProgram {
@@ -149,4 +155,158 @@ fn record_unit_read(types: &TypeArena, out: &mut Outcome, eid: ExprId, text: &st
     let carrier = types.str_ty;
     out.rewrites
         .insert(eid, UnitRewrite::Static { carrier, prog });
+}
+
+pub(super) fn format_qty_unit(
+    env: &UnitCheckEnv,
+    q: &QuantityType,
+    interner: &Interner,
+) -> Option<String> {
+    let u = q.effective_unit();
+    if u.is_dimensionless_unkinded() {
+        return None;
+    }
+    let base = env.format_unit_diag(&u, interner);
+    match u.form {
+        UnitForm::Point { .. } => Some(format!("{base} (affine)")),
+        UnitForm::Linear | UnitForm::Log { .. } => Some(base),
+    }
+}
+
+fn format_tuple_elem(
+    env: &UnitCheckEnv,
+    elem: &Option<TupleElemUnit>,
+    interner: &Interner,
+) -> (String, bool) {
+    match elem {
+        Some(TupleElemUnit::Scalar(q) | TupleElemUnit::CotangentScaled { base: q, .. }) => {
+            match format_qty_unit(env, q, interner) {
+                Some(s) => (s, true),
+                None => ("1".to_owned(), false),
+            }
+        }
+        Some(TupleElemUnit::Nested(inner)) => {
+            let mut any = false;
+            let parts: Vec<String> = inner
+                .iter()
+                .map(|e| {
+                    let (s, has) = format_tuple_elem(env, e, interner);
+                    any |= has;
+                    s
+                })
+                .collect();
+            (format!("({})", parts.join(", ")), any)
+        }
+        None => ("_".to_owned(), false),
+    }
+}
+
+fn format_callee_unit(env: &UnitCheckEnv, c: &UnitCallee, interner: &Interner) -> Option<String> {
+    let mut has_unit = false;
+    let params: Vec<String> = c
+        .slot_sig
+        .iter()
+        .map(|slot| {
+            let s = slot
+                .and_then(|idx| c.param_q.get(idx))
+                .and_then(|pq| format_qty_unit(env, pq, interner));
+            match s {
+                Some(u) => {
+                    has_unit = true;
+                    u
+                }
+                None => "_".to_owned(),
+            }
+        })
+        .collect();
+    let ret_s = if let Some(rq) = &c.ret {
+        match format_qty_unit(env, rq, interner) {
+            Some(u) => {
+                has_unit = true;
+                u
+            }
+            None => "1".to_owned(),
+        }
+    } else if let Some(tups) = &c.tuple_ret {
+        let mut tparts = Vec::with_capacity(tups.len());
+        for t in tups {
+            let (s, any) = format_tuple_elem(env, t, interner);
+            has_unit |= any;
+            tparts.push(s);
+        }
+        format!("({})", tparts.join(", "))
+    } else {
+        "1".to_owned()
+    };
+    has_unit.then(|| format!("({}) -> {ret_s}", params.join(", ")))
+}
+
+pub(super) fn record_shared_units(sh: &Shared<'_>, env: &UnitCheckEnv, out: &mut Outcome) {
+    for (&def_id, qty) in &sh.param_units {
+        if let Some(u) = format_qty_unit(env, qty, sh.interner) {
+            out.def_units.insert(def_id, u);
+        }
+    }
+    for (&def_id, qty) in &sh.values {
+        if let Some(u) = format_qty_unit(env, qty, sh.interner) {
+            out.def_units.insert(def_id, u);
+        }
+    }
+    for (&def_id, callee) in &sh.callees {
+        if let Some(u) = format_callee_unit(env, callee, sh.interner) {
+            out.def_units.insert(def_id, u);
+        }
+    }
+    for (&eid, callee) in &sh.ad_expr_callees {
+        if let Some(u) = format_callee_unit(env, callee, sh.interner) {
+            out.expr_units.insert(eid, u);
+        }
+    }
+    for (&def_id, &(init_eid, _, _)) in &sh.local_inits {
+        if let Some(u) = out.expr_units.get(&init_eid).cloned() {
+            out.def_units.entry(def_id).or_insert(u);
+        }
+    }
+    for &(def_id, init_eid) in &sh.top_fn_bindings {
+        if let Some(u) = out.expr_units.get(&init_eid).cloned() {
+            out.def_units.entry(def_id).or_insert(u);
+        }
+    }
+}
+
+pub(super) fn record_body_units(
+    env: &UnitCheckEnv,
+    interner: &Interner,
+    low: &Lowered,
+    c: &CheckedUnitExpr,
+    out: &mut Outcome,
+) {
+    for &(eid, uid) in &low.expr_nodes {
+        if let Some(q) = c.node_quantities.get(&uid)
+            && let Some(u) = format_qty_unit(env, q, interner)
+        {
+            out.expr_units.entry(eid).or_insert(u);
+        }
+    }
+    for &(def_id, sym) in &low.sym_defs {
+        if let Some(q) = c.bound_vars.get(&sym)
+            && let Some(u) = format_qty_unit(env, q, interner)
+        {
+            out.def_units.entry(def_id).or_insert(u);
+        }
+    }
+}
+
+impl TypedUnit {
+    /// Returns the checked physical unit display string for definition `def`, if non-unitless.
+    #[must_use]
+    pub fn def_unit(&self, def: DefId) -> Option<&str> {
+        self.def_units.get(&def).map(String::as_str)
+    }
+
+    /// Returns the checked physical unit display string for expression `expr`, if non-unitless.
+    #[must_use]
+    pub fn expr_unit(&self, expr: ExprId) -> Option<&str> {
+        self.expr_units.get(&expr).map(String::as_str)
+    }
 }

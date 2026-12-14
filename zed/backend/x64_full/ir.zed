@@ -95,7 +95,7 @@ IR_I2F = 24;
 /// Convert `f64` `a0` to signed `i64` truncating toward zero (`cvttsd2si`).
 IR_F2I = 25;
 
-/// Fused multiply-add `a0 * a1 + a2` (`vfmadd213sd` when `AVX+FMA`, else `mulsd + addsd`).
+/// Fused multiply-add `a0 * a1 + a2` (`vfmadd213sd` when `AVX+FMA`, else exact `zed_rt_fma_f64` call).
 IR_FMA = 26;
 
 /// Hardware 64-bit population count (`popcnt`, requires `FEAT_POPCNT`).

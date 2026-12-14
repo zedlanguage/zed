@@ -357,6 +357,18 @@ impl ResidualRewriter<'_> {
                 self.latch(res, ());
             }
         }
+        self.copy_keypaths();
+        let val_map = &self.val_map;
+        let func_map = &self.func_map;
+        zed_zir::copy_attached_plans_into_builder(
+            self.src,
+            &mut self.builder,
+            |v| val_map.get(v.index()).copied().flatten(),
+            |f| func_map.get(f.index()).copied(),
+        );
+    }
+
+    fn copy_keypaths(&mut self) {
         let mut seen_kp: FastHashSet<ValueId> = FastHashSet::default();
         for kp in &self.src.keypaths {
             let Some(new_vid) = self.val_map.get(kp.value.index()).copied().flatten() else {
@@ -401,13 +413,5 @@ impl ResidualRewriter<'_> {
                 self.latch(res, ());
             }
         }
-        let val_map = &self.val_map;
-        let func_map = &self.func_map;
-        zed_zir::copy_attached_plans_into_builder(
-            self.src,
-            &mut self.builder,
-            |v| val_map.get(v.index()).copied().flatten(),
-            |f| func_map.get(f.index()).copied(),
-        );
     }
 }

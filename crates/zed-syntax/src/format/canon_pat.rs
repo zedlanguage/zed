@@ -5,10 +5,17 @@
 
 use zed_intern::SymId;
 
-use crate::ast::{Pat, PatField, PatId};
+use crate::ast::{AstArena, Pat, PatField, PatId, Type};
 
 use super::TPREC_UNION;
 use super::canon::CanonFmt;
+
+pub(super) fn is_wild_atom_pat(arena: &AstArena, id: PatId) -> bool {
+    matches!(
+        arena.pat(id),
+        Some(Pat::Is { binder: None, ty }) if matches!(arena.ty(*ty), Some(Type::AnyAtom))
+    )
+}
 
 impl CanonFmt<'_> {
     pub(super) fn expand_pat(&mut self, id: PatId) {
@@ -43,6 +50,9 @@ impl CanonFmt<'_> {
                 }
                 self.push_char(')');
                 self.end_group();
+            }
+            Pat::Is { binder: None, ty } if matches!(self.arena.ty(*ty), Some(Type::AnyAtom)) => {
+                self.push_static("#_");
             }
             Pat::Is { binder, ty } => {
                 self.push_char('(');
@@ -103,6 +113,7 @@ impl CanonFmt<'_> {
         self.push_sym(name);
         if fields.is_empty()
             && let [single] = positional
+            && !is_wild_atom_pat(self.arena, *single)
             && matches!(
                 self.arena.pat(*single),
                 Some(Pat::Or(_) | Pat::Is { .. } | Pat::Range { .. })

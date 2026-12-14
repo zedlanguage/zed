@@ -59,11 +59,17 @@ pub(super) fn collect_fault_sites(module: &ZirModule, interner: &Interner) -> Ve
                 match &node.kind {
                     NodeKind::PortCall { op, .. } => {
                         let _ = port_op_label(*op);
-                        let eff = effective_handler_for_node(module, nid, &ctx, &sibling_handlers);
-                        let req = output_atom_syms(module, nid);
-                        sites.push(FaultSiteInfo {
-                            handled: eff.covers(&req),
-                        });
+                        let handled = if matches!(op, zed_zir::PortOp::Sync)
+                            && !any_output_may_emit_atom(module, nid)
+                        {
+                            true
+                        } else {
+                            let eff =
+                                effective_handler_for_node(module, nid, &ctx, &sibling_handlers);
+                            let req = output_atom_syms(module, nid);
+                            eff.covers(&req)
+                        };
+                        sites.push(FaultSiteInfo { handled });
                     }
                     NodeKind::Prim(op @ (PrimOp::Div | PrimOp::Mod | PrimOp::ArrayGet)) => {
                         let req_atom = if matches!(op, PrimOp::ArrayGet) {
@@ -178,6 +184,25 @@ fn collect_type_atoms(ty: &ZirType, out: &mut Vec<SymId>) {
     }
 }
 
+fn any_output_may_emit_atom(module: &ZirModule, nid: NodeId) -> bool {
+    let outputs = module.node_outputs(nid).unwrap_or(&[]);
+    if outputs.is_empty() {
+        return true;
+    }
+    outputs.iter().any(|&out| {
+        let Some(fact) = module.edge_fact(out) else {
+            return true;
+        };
+        match &fact.ty {
+            ZirType::Unknown | ZirType::Atom(_) => true,
+            ZirType::Union(members) => members
+                .iter()
+                .any(|m| matches!(m, ZirType::Unknown | ZirType::Atom(_))),
+            _ => false,
+        }
+    })
+}
+
 fn output_may_emit_atom(module: &ZirModule, nid: NodeId, atom: Option<SymId>) -> bool {
     let outputs = module.node_outputs(nid).unwrap_or(&[]);
     let Some(&out) = outputs.first() else {
@@ -241,5 +266,74 @@ fn push_child_regions_with_ctx(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_intern::Interner;
+    use zed_span::Span;
+    use zed_zir::{EdgeFact, ModuleBuilder, PortOp, RegionKind};
+
+    #[test]
+    fn any_output_may_emit_atom_covers_empty_unknown_atom_union_and_scalar() -> anyhow::Result<()> {
+        let mut it = Interner::new();
+        let p = it.intern("p");
+        let sp = Span::synthetic();
+        let mut b = ModuleBuilder::new();
+        let (r0, _) = b.create_region(RegionKind::Function, &[])?;
+        let (n_empty, _) = b.emit_port_call(r0, p, PortOp::Sync, &[], &[], sp)?;
+        let (n_unk, _) = b.emit_port_call(r0, p, PortOp::Sync, &[], &[EdgeFact::unknown()], sp)?;
+        let (n_atom, _) = b.emit_port_call(
+            r0,
+            p,
+            PortOp::Sync,
+            &[],
+            &[EdgeFact::typed(ZirType::Atom(None))],
+            sp,
+        )?;
+        let (n_u, _) = b.emit_port_call(
+            r0,
+            p,
+            PortOp::Sync,
+            &[],
+            &[EdgeFact::typed(ZirType::Union(vec![
+                ZirType::Int,
+                ZirType::Atom(None),
+            ]))],
+            sp,
+        )?;
+        let (n_int, _) = b.emit_port_call(
+            r0,
+            p,
+            PortOp::Sync,
+            &[],
+            &[EdgeFact::typed(ZirType::Int)],
+            sp,
+        )?;
+        let m = b.finish();
+        assert!(any_output_may_emit_atom(&m, n_empty));
+        assert!(any_output_may_emit_atom(&m, n_unk));
+        assert!(any_output_may_emit_atom(&m, n_atom));
+        assert!(any_output_may_emit_atom(&m, n_u));
+        assert!(!any_output_may_emit_atom(&m, n_int));
+        assert!(output_may_emit_atom(&m, n_empty, None));
+        assert!(output_may_emit_atom(&m, n_unk, None));
+        assert!(output_may_emit_atom(&m, n_atom, None));
+        assert!(output_may_emit_atom(&m, n_u, None));
+        assert!(!output_may_emit_atom(&m, n_int, None));
+        assert!(output_may_emit_atom(&m, n_atom, Some(p)));
+        assert!(output_may_emit_atom(&m, n_u, Some(p)));
+        assert!(!output_may_emit_atom(&m, n_int, Some(p)));
+        let mut atoms = Vec::new();
+        collect_type_atoms(&ZirType::Atom(Some(p)), &mut atoms);
+        collect_type_atoms(
+            &ZirType::Union(vec![ZirType::Int, ZirType::Atom(Some(p))]),
+            &mut atoms,
+        );
+        collect_type_atoms(&ZirType::Int, &mut atoms);
+        assert_eq!(atoms.len(), 2);
+        Ok(())
     }
 }

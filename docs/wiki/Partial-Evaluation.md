@@ -39,16 +39,16 @@ Because type checking and partial evaluation depend on each other (types can dep
 
 - **Unified static and dynamic checking (Domain PE):** Every partial operation (division, array indexing, narrowed contracts) obeys one pure `T | #failureAtom` semantics. Partially evaluating the check against `zed-domains` either proves it statically (pruning the failure atom and emitting zero runtime guard), refutes it statically (producing a concrete counterexample witness), or leaves it residual as an explicit runtime check.
 - **Constant folding and `S0` / `S1` staging (`mix`):** Any pure Zed function runs at compile time under explicit, deterministic resource caps (`StageLimits(W, M)`, defaulting to $W = 10^8$ abstract steps and $`M = 64\text{ MiB}`$). Call-site polyvariant specialization projects arguments onto a relevance mask (`SpecMask`) so irrelevant constants never cause code bloat, deduplicates folded clones by content hash (`CanonicalSpecHash`), and applies **Jones's "The Trick"** to turn small finite-domain dynamic lookups into `.rodata` tables.
-- **Runtime tree-shaking (`< 1 MB` standalone binaries):** Zed's pure-Zed runtime is ordinary library code parameterized by an `S0` `TargetSpec` record (`os`, `arch`, `cores`, `threads_allowed`, `freestanding`, `has_fpu`, `has_pmu`). Passing `--single-core`, `--no-threads`, or `--freestanding` specializes over `TargetSpec` and prunes unreachable arms, dropping unused subsystems (`pthreads`, work-stealing, `BigInt`, DBSP, hardware PMU) to `0 B`, downgrading single-core and WASI reference counting from atomic to non-atomic without maintaining a separate `no_std` fork, and keeping stripped standalone executables strictly under `1 MB`.
-- **Target, ISA, and OS specialization (`BuildEnv` / `TargetSpec`):** Platform configuration is an ordinary typed `S0` record. Every OS and ISA branch is parsed and type-checked on every build; `GuardSelect` evaluates the `S0` condition and erases non-matching target branches completely — eliminating `#ifdef` / `#[cfg]` bit-rot.
-- **Physical unit, taint, and contract erasure:** Physical units (`units("m s^-2")`), taint labels, `@erased` ghost proof fields, and symbolic/AD unit metadata sit at $`\mathbf{S}_0`$. Once verified and unit conversions are folded (`km -> m` folds to `* 1000.0`), projecting away $`\mathbf{S}_0`$ leaves raw unboxed registers with zero runtime overhead.
-- **Dual-strategy lowering and Futamura 1st-projection libraries:** One generic or shape-polymorphic function specializes via `mix` when type descriptors or matrix dimensions are $`\mathbf{S}_0`$, and lowers cleanly through witness/stride descriptors when dynamic. Likewise, declarative `struct ... grammar` codecs, format strings, regex matchers, HTTP/gRPC routers, and static bijective maps (`K <-> V`) are pure Zed interpreters that `mix` specializes into straight-line native loops and zero-heap `.rodata` tables.
+- **Runtime tree-shaking (`< 1 MB` standalone binaries & `536 B` static-syscall ELF64):** Zed's pure-Zed runtime is ordinary library code parameterized by an `S0` `TargetSpec` record (`os`, `arch`, `cores`, `threads_allowed`, `freestanding`, `has_fpu`, `has_pmu`). Passing `--single-core`, `--no-threads`, or `--freestanding` specializes over `TargetSpec` and prunes unreachable arms, dropping unused subsystems (`pthreads`, work-stealing, `BigInt`, DBSP, hardware PMU) to `0 B`, downgrading single-core and WASI reference counting from atomic to non-atomic without maintaining a separate `no_std` fork, and keeping stripped standalone executables strictly under `1 MB`. When $`\mathbf{S}_0`$ PE folds `main` all the way down to constant `stdout`/`stderr` writes and an exit code, Tier-0 static-syscall Linux ELF64 emission (`x86_64` / `aarch64`) elides `libc` and `zed-rt` completely to emit a **`536 B` zero-dependency static executable** (`Hello, World!`).
+- **Target, ISA, and OS specialization (`BuildEnv` / `TargetSpec`):** Build and platform configuration are ordinary typed `S0` records (`BuildEnv` and `TargetSpec`). Every OS and ISA branch is parsed and type-checked on every build; `GuardSelect` evaluates the `S0` condition and erases non-matching target branches completely — eliminating `#ifdef` / `#[cfg]` bit-rot.
+- **Physical unit, taint, and contract erasure:** Physical units (`units("m s^-2")`, affine `units("degC")`), taint labels, `@erased` ghost proof fields, and symbolic/AD unit metadata sit at $`\mathbf{S}_0`$. Once verified and unit conversions are folded (`km -> m` folds to `* 1000.0`), projecting away $`\mathbf{S}_0`$ leaves raw unboxed registers with zero runtime overhead.
+- **Futamura projections, dual-strategy lowering, and runtime staging:** One generic or shape-polymorphic function specializes via `mix` when type descriptors or matrix dimensions are $`\mathbf{S}_0`$, and lowers cleanly through witness/stride descriptors when dynamic. Declarative `struct ... grammar` codecs, format strings, regex matchers, HTTP/gRPC routers, and static bijective maps (`K <-> V`) are pure Zed interpreters that `mix` specializes via **Futamura's first projection** ($`\text{mix}(\text{interp}, \text{spec})`$) into straight-line native loops and zero-heap `.rodata` tables — while runtime `compile(...)` and Zed's **inverse-Futamura** shared `ZirModule` pipeline (`interpret_source`, `compile_source`, `interpret_zir`, `compile_zir_to_native`) reuse the exact same verified IR for dynamic staging and live binary evolution.
 
 ---
 
 ## 3. Concrete Before / After Examples
 
-### 3.1 Platform Specialization: `#ifdef` / `#[cfg]` vs. Typed `TargetSpec` PE
+### 3.1 Platform Specialization: `#ifdef` / `#[cfg]` vs. Typed `BuildEnv` / `TargetSpec` PE
 
 In **C/C++** and **Rust**, conditional compilation uses a separate preprocessor or attribute dialect that strips inactive tokens before type checking, so a typo in a non-host OS branch silently rots until CI runs on that OS.
 
@@ -123,15 +123,14 @@ def normalized_bucket(xs: list[int], idx: int, scale: int) -> int:
 type PositiveScale = int[1..=1000];
 
 // Caller with a statically bounded divisor: Domain PE proves `scale != 0` at S0.
-// `#divByZero` is pruned from the return union and zero runtime zero-check is emitted.
-scale_item(xs: [int], idx: int, scale: PositiveScale) -> int | #outOfBounds = match xs[idx] {
-  #outOfBounds -> #outOfBounds,
-  v -> v div scale,
-};
+// `#divByZero` is pruned from the return union (`#outOfBounds` bubbles automatically).
+scale_item(xs: [int], idx: int, scale: PositiveScale) -> int | #outOfBounds =
+  xs[idx] div scale;
 
-// Caller with an unrefined runtime divisor: the exact same `div` keeps `#divByZero`
-// residual in the return type and forces explicit handling.
-safe_div(a: int, b: int) -> int = a div b else #divByZero -> 0;
+// Caller with an unrefined runtime divisor: `#divByZero` stays residual alongside
+// `#outOfBounds`, handled cleanly in a single comma-separated multi-arm `else` clause.
+safe_bucket(xs: [int], idx: int, scale: int) -> int =
+  (xs[idx] div scale) else #outOfBounds -> -1, #divByZero -> 0;
 ```
 
 One semantics covers both ends of the scripting-to-systems spectrum: refine the domain and the check disappears statically; leave the input dynamic and the failure atom remains explicit and checked.
@@ -185,52 +184,59 @@ When `a` and `b` have small `S0`-known lengths (or literal arrays), `mix` specia
 
 ---
 
-### 3.4 External Parser Generators & Macros vs. Futamura 1st-Projection Codecs
+### 3.4 External Parser Generators, Macros & Runtime JITs vs. Futamura Staging (`mix` & `compile`)
 
-In **C/C++**, **Rust**, **Java**, and **Haskell**, zero-overhead binary parsers, serialization codecs, and static lookup tables usually require external code generators (`protoc`, `yacc`), fragile procedural macros, or complex type-level programming (`Template Haskell`, type families).
+In **C/C++**, **Rust**, **Java**, and **Haskell**, zero-overhead binary parsers, serialization codecs, and static lookup tables usually require external code generators (`protoc`, `yacc`), fragile procedural macros, or complex type-level programming (`Template Haskell`, type families), while runtime specialization of user queries or rules requires embedding a separate bytecode interpreter or JIT engine.
 
-**Before (External code generator or Rust `proc-macro` token-stream expansion):**
+**Before (External code generator, Rust `proc-macro` token-stream expansion, or hand-rolled runtime JIT):**
 
 ```text
 schema.proto  -->  protoc / #[derive(Decode)] proc-macro  -->  generated parser/serializer code
+runtime rule  -->  separate custom bytecode VM or ad-hoc JIT engine
 ```
 
-**After (Zed — declarative bijective `struct ... grammar`, specialized via `mix` into straight-line native code):**
+**After (Zed — one pure interpreter specialized at `S0` via `mix` or at runtime via `compile`):**
 
 ```zed
-// Ordinary pure-Zed declarative grammar: both parser and serializer are derived
-// and specialized by PE at S0 into zero-allocation native byte loads/stores.
+// 1. Build-time Futamura 1st projection: declarative pure-Zed grammar derives both
+//    parser and serializer, specialized at S0 into zero-allocation native byte loads/stores.
 struct GgufHeader grammar {
   bytes(0x47, 0x47, 0x55, 0x46)
   version: u32 with endian(#little)
   tensor_count: u64 with endian(#little)
   kv_count: u64 with endian(#little)
 }
+
+// 2. Runtime specialization: `compile(...)` invokes the exact same verified `mix` pipeline
+//    on a late-arriving `I1` rule or threshold, emitting content-hashed W^X native code.
+make_threshold_filter(cutoff: int) -> (int -> bool) =
+  compile((x: int) -> x >= cutoff);
 ```
 
 ---
 
-### 3.5 Monolithic Runtime & `no_std` Forks vs. Slim PE Runtime (`< 1 MB`)
+### 3.5 Monolithic Runtime & `no_std` Forks vs. Slim PE Runtime (`< 1 MB` Down to `536 B`)
 
 Traditional languages either link a large monolithic runtime archive (GC, thread pool, reflection, formatting tables) into every binary or force the ecosystem to maintain a parallel `no_std` / embedded fork.
 
-In Zed, the runtime is parameterized by `TargetSpec` at $`\mathbf{S}_0`$:
+In Zed, the runtime is parameterized by `BuildEnv` and `TargetSpec` at $`\mathbf{S}_0`$:
 
 - A `--single-core`, `--no-threads` (`#noThreads` single-core specialization), `--freestanding`, or `wasm32-wasip1` / `wasm32-wasi` build specializes with `threads_allowed = false`, pruning the work-stealing thread pool (`0 B`) and lowering reference-count updates to plain non-atomic increments/decrements.
 - A program that never uses `BigInt`, DBSP streams, or hardware PMU counters prunes those runtime modules completely (`0 B`), producing stripped standalone native executables strictly below `1 MB` with zero leaked compiler symbols.
+- When $`\mathbf{S}_0`$ PE folds `main(m: MainArgs)` down to constant `stdout`/`stderr` writes and a constant exit status (such as `m.stdout <- "Hello, World!\n";`), Tier-0 static-syscall Linux ELF64 emission (`x86_64` and `aarch64`) elides `PT_INTERP`, `libc`, and `zed-rt` altogether — emitting a **`536 B` zero-dependency static executable** backed directly by raw `SYS_write` (with `EINTR` + short-write retry) and `SYS_exit_group` syscalls.
 
 ---
 
-### 3.6 Symbolic Algebra & Physical Units at $`\mathbf{S}_0`$
+### 3.6 Symbolic Algebra, Automatic Differentiation, & Physical Units at $`\mathbf{S}_0`$
 
-In traditional ecosystems, symbolic differentiation, algebraic simplification, and dimensional analysis live in separate external libraries (SymPy, CasADi, Boost.Units) that either incur runtime AST overhead or rely on brittle C++ template metaprogramming. In Zed, `derivative`, `gradient`, `simplify`, and `integral` run directly at $`\mathbf{S}_0`$ alongside SI dimensional checking, then erase all unit metadata before machine code emission:
+In traditional ecosystems, symbolic differentiation, automatic differentiation, algebraic simplification, and dimensional analysis live in separate external libraries (SymPy, CasADi, Boost.Units) that either incur runtime AST overhead or rely on brittle C++ template metaprogramming. In Zed, `derivative`, `integral`, `simplify`, `grad`, `jvp`, `vjp`, and `hvp` operate over canonical hash-consed ZIR alongside SI and affine (`degC`) dimensional checking, then erase all unit metadata at $`\mathbf{S}_0`$ before machine code emission:
 
 ```zed
 fall(t: f64 with units("s")) -> f64 with units("m") =
   0.5 * (9.81 with units("m s^-2")) * t * t;
 
 // Specialized at S0: `derivative(fall)` simplifies to `9.81 * t` with unit `m s^-1`,
-// and unit metadata erases to a single native `fmul` instruction.
+// `grad`/`jvp` propagate units functorially, and unit metadata erases to a single `fmul`.
 speed_at(t: f64 with units("s")) -> f64 with units("m s^-1") = derivative(fall)(t);
 ```
 
@@ -300,13 +306,13 @@ Because `q8_dot_fused`, `online_softmax_denom`, and `vmap_f64` are ordinary pure
 | JIT tracing & inline caches | Java (HotSpot), Python, JS | Late dynamic specialization over hot runtime values | `ChangeStratum` hoisting (`I1`/`L_d`) + explicit `@reactive` / `mix` |
 | Proc-macros, `protoc`, `yacc`, regex JITs | Rust, C++, Java | Ad-hoc staging / Futamura 1st projection | Pure-Zed interpreters (`struct ... grammar`, codecs, routers) specialized by `mix` |
 | Type families, rewrite rules, phantom types | Haskell, Rust | Encoding `S0` metadata inside the type system | First-class `S0` facets (`units(...)`, taint, `@erased` proofs) erased after checking |
-| Monolithic runtime vs. `no_std` forks | Go, Java, Rust | Manually maintaining separate runtime builds per target | `TargetSpec`-parameterized pure-Zed Slim Runtime tree-shaken to `0 B` unused |
+| Monolithic runtime vs. `no_std` forks | Go, Java, Rust | Manually maintaining separate runtime builds per target | `TargetSpec`-parameterized pure-Zed Slim Runtime tree-shaken to `0 B` unused (`< 1 MB` stripped; `536 B` static-syscall Linux ELF64) |
 | Manual caches & reactive frameworks | JS, Java, Python | Ad-hoc memoization of partially invariant computations | Unified `ChangeStratum` (`S0` fold, `I1`/`L_d` hoist, `W_D` `@reactive` early cutoff) |
 | ML kernel fusion & tracing JITs | Python (PyTorch/JAX), C++/CUDA | Staging quantization, reduction, and batching loops into fused kernels | Pure-Zed loops (fused quant GEMM, online softmax, `vmap`) specialized by `S0` PE & compiler pushdown |
 
 ---
 
-## 5. Non-Negotiable PE Guardrails
+## 5. Non-Negotiable PE Invariants
 
 Zed's partial evaluator obeys five strict invariants verified continuously in CI:
 
@@ -320,6 +326,8 @@ Zed's partial evaluator obeys five strict invariants verified continuously in CI
 
 ## Further Reading
 
+- [Zed Features Catalog](Zed-Features.md)
+- [Motivations and Design Philosophy Behind Zed](Motivations-and-Design-Philosophy-Behind-Zed.md)
 - [Design Philosophy, Goals & Pillars](https://github.com/ZedPL/zedc/blob/main/design/01-philosophy-and-overview/01-design-philosophy.md)
 - [Interleaved Check–PE Compilation DAG, Staging & Totality](https://github.com/ZedPL/zedc/blob/main/design/05-compilation-and-runtime/02-interleaved-check-pe-dag.md)
 - [Universal Partial Evaluation, Reactivity & Multi-Axis Staging Theory](https://github.com/ZedPL/zedc/blob/main/design/05-compilation-and-runtime/07-reactivity-and-staging-theory.md)

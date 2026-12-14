@@ -1,0 +1,109 @@
+//! Regression test for `BE-3` (x64 `IR_FMA` exact `zed_rt_fma_f64` fallback without `AVX+FMA`)
+//! (`PortCaps = []`).
+
+import bytes_util.{gi};
+
+import elf64.{Elf64Input, elf64_emit_object};
+
+import ir.{IR_FMA, IR_PARAM, IR_RET, IrFunc, TY_F64};
+
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+
+import lower.{RELOC_PLT32, RELOC_SYM_FMA_F64};
+
+import pipeline.{compile_and_verify_fn};
+
+/// Builds a 3-`f64`-param `IR_FMA` function under [host_features].
+local mk_fma_fn(host_features: int) -> IrFunc = IrFunc(
+  cryptosafe: false,
+  host_features:,
+  num_blocks: 1,
+  block_start: [0],
+  block_len: [5],
+  ops: [IR_PARAM, IR_PARAM, IR_PARAM, IR_FMA, IR_RET],
+  types: [TY_F64, TY_F64, TY_F64, TY_F64, TY_F64],
+  a0: [0, 0, 0, 0, 3],
+  a1: [0, 0, 0, 1, 0],
+  a2: [0, 0, 0, 2, 0],
+  imm: [0, 1, 2, 0, 0],
+  secret: [0, 0, 0, 0, 0],
+  call_args: [],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// Returns `true` iff ASCII byte slice [needle] occurs inside [haystack].
+local bytes_contains_str(haystack: [int], needle: Utf8String) -> bool {
+  nb = needle.bytes();
+  n = nb.len;
+  if n == 0 || haystack.len < n { false } else {
+    loop i {
+      initial .found = false;
+      while i <= haystack.len - n && !found;
+      hit = loop j {
+        initial .eq = true;
+        while j < n && eq;
+        b = nb[j];
+        if gi(haystack, i + j, -2) != b {
+          eq' = false;
+        };
+      }.eq;
+      if hit {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// BE-3: x64 `IR_FMA` emits `vfmadd213sd` with `AVX+FMA` and exact `zed_rt_fma_f64` call without `FMA`.
+test_be3_x64_fma_exact_fallback_without_fma() -> bool {
+  // 1. With AVX+FMA (`TIER_V3_PLUS_MASK`): hardware single-rounding vfmadd213sd, zero external relocations.
+  fn_hw = mk_fma_fn(TIER_V3_PLUS_MASK);
+  hw_ok = match compile_and_verify_fn(fn_hw, 5, 4, 13, 0, 0) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    #decodeError -> false,
+    #isaViolation -> false,
+    #meetsViolation -> false,
+    #ctViolation -> false,
+    cu -> cu.unit.reloc_offs.len == 0 && cu.report.inst_count > 0,
+  };
+  // 2. Without FMA (`TIER_BASELINE_MASK`): exact single-rounding call to `zed_rt_fma_f64`.
+  fn_sw = mk_fma_fn(TIER_BASELINE_MASK);
+  sw_ok = match compile_and_verify_fn(fn_sw, 5, 4, 13, 0, 0) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    #decodeError -> false,
+    #isaViolation -> false,
+    #meetsViolation -> false,
+    #ctViolation -> false,
+    cu -> {
+      u = cu.unit;
+      rel_ok = u.reloc_offs.len == 1
+        && gi(u.reloc_kinds, 0, -1) == RELOC_PLT32
+        && gi(u.reloc_syms, 0, 0) == RELOC_SYM_FMA_F64;
+      elf_ok = match elf64_emit_object(
+        Elf64Input(
+          code: u.code,
+          rodata: [],
+          fn_offs: [0],
+          fn_lens: [u.code.len],
+          fn_names: ["fma_sw"],
+          ext_names: [],
+          ro_sym_names: [],
+          ro_sym_offs: [],
+          ro_sym_lens: [],
+          reloc_offs: u.reloc_offs,
+          reloc_kinds: u.reloc_kinds,
+          reloc_syms: u.reloc_syms,
+          reloc_addends: u.reloc_addends,
+        ),
+      ) {
+        #elfError -> false,
+        obj -> bytes_contains_str(obj, "zed_rt_fma_f64"),
+      };
+      rel_ok && cu.report.inst_count > 0 && elf_ok
+    },
+  };
+  hw_ok && sw_ok
+}

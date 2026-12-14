@@ -358,7 +358,14 @@ fn eval_call_bound(
         "shr" => match b0 {
             IntBound::Fin(mag, nonneg) => {
                 if let Some(k) = eval_const_int(ast, interner, a1).and_then(|v| v.to_u32()) {
-                    IntBound::Fin(if k >= 128 { 0 } else { mag >> k }, nonneg)
+                    let next = match (nonneg || mag == 0, k) {
+                        (true, 128..) => 0,
+                        (true, k) => mag >> k,
+                        (false, 0) => mag,
+                        (false, 128..) => 1,
+                        (false, k) => ((mag - 1) >> k) + 1,
+                    };
+                    IntBound::Fin(next, nonneg)
                 } else if matches!(b1, IntBound::Fin(_, true)) {
                     IntBound::Fin(mag, nonneg)
                 } else {

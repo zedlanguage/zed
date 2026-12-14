@@ -189,33 +189,31 @@ approx_quant_plan_dispatch(
 /// `@exactEmulate(#ozaki2)` dynamic-range widening.
 approx_quant_self_check() -> int {
   p_strict = approx_quant_plan_dispatch(0, 1, 1, false, false, 0.0, 256, 0)
-    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1)
-    else #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2)
-    else #targetBlocker -> ApproxQuantPlan(precision_level: -3)
-    else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
+    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1),
+      #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2),
+      #targetBlocker -> ApproxQuantPlan(precision_level: -3),
+      #invalidPlan -> ApproxQuantPlan(precision_level: -4);
   p_silent = approx_quant_plan_dispatch(1, 1, 1, false, false, 0.0001, 256, 0)
-    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: 10)
-    else #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2)
-    else #targetBlocker -> ApproxQuantPlan(precision_level: -3)
-    else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
+    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: 10),
+      #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2),
+      #targetBlocker -> ApproxQuantPlan(precision_level: -3),
+      #invalidPlan -> ApproxQuantPlan(precision_level: -4);
   p_cs = approx_quant_plan_dispatch(1, 1, 1, true, true, 0.0001, 256, 0)
-    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1)
-    else #cryptosafeViolation -> ApproxQuantPlan(precision_level: 20)
-    else #targetBlocker -> ApproxQuantPlan(precision_level: -3)
-    else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
+    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1),
+      #cryptosafeViolation -> ApproxQuantPlan(precision_level: 20),
+      #targetBlocker -> ApproxQuantPlan(precision_level: -3),
+      #invalidPlan -> ApproxQuantPlan(precision_level: -4);
   p_hop_fp8 = approx_quant_plan_dispatch(1, 2, 2, true, false, 0.0001, 256, 0)
-    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1)
-    else #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2)
-    else #targetBlocker -> ApproxQuantPlan(precision_level: 30)
-    else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
+    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1),
+      #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2),
+      #targetBlocker -> ApproxQuantPlan(precision_level: 30),
+      #invalidPlan -> ApproxQuantPlan(precision_level: -4);
   p_exact = approx_quant_plan_dispatch(2, 1, 1, true, false, 0.0, 1024, 16)
-    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1)
-    else #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2)
-    else #targetBlocker -> ApproxQuantPlan(precision_level: -3)
-    else #invalidPlan -> ApproxQuantPlan(precision_level: -4);
-  leak_rej = precision_check_flow(2, 1, false)
-    else #invalidPrecision -> -1
-    else #silentPrecisionDowngrade -> 40;
+    else #silentPrecisionDowngrade -> ApproxQuantPlan(precision_level: -1),
+      #cryptosafeViolation -> ApproxQuantPlan(precision_level: -2),
+      #targetBlocker -> ApproxQuantPlan(precision_level: -3),
+      #invalidPlan -> ApproxQuantPlan(precision_level: -4);
+  leak_rej = precision_check_flow(2, 1, false) else #invalidPrecision -> -1, #silentPrecisionDowngrade -> 40;
   p_strict.precision_level * 10000
     + p_silent.precision_level * 1000
     + p_cs.precision_level * 100

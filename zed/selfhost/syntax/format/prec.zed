@@ -13,6 +13,10 @@ import syntax.ast.ids.{ExprId};
 
 import syntax.ast.remap.{remap_child_exprs_rev};
 
+import syntax.ast.side.{arena_expr_param_pat};
+
+import syntax.ast.spec_meta_arena.{arena_is_erased_param};
+
 import syntax.format.prec_const.{
   bin_prec,
   bin_prec_bounds,
@@ -237,7 +241,7 @@ local head_unsafe_step(arena: AstArena, stack: [ExprId], id: ExprId) -> ([ExprId
     #none -> (stack.push(rg.start), false),
     hi -> (stack.push(rg.start).push(hi), false),
   },
-  #else(el) -> {
+  #else(el) -> if el.arms.len >= 2 { (stack, true) } else {
     s1 = loop k {
       initial .acc = stack.push(el.expr);
       while k < el.arms.len;
@@ -433,4 +437,42 @@ binary_lhs_min_prec_of(arena: AstArena, op: BinOp, lhs: ExprId, base_lp: int) ->
 needs_brace_body_parens_of(arena: AstArena, body: ExprId) -> bool = match arena_expr(arena, body) {
   #block(_) -> false,
   _ -> starts_with_block_of(arena, body),
+};
+
+/// Returns `true` if [id] starts with a parenthesized `(params) -> ...` lambda head.
+local starts_with_paren_lambda_of(arena: AstArena, id: ExprId) -> bool = match arena_expr(arena, id) {
+  #lambda(lam) -> if lam.params.len == 1 {
+    match lam.params[0] else #outOfBounds -> #none {
+      #none -> true,
+      p -> {
+        has_ty = match p.ty { #none -> false, _ -> true };
+        has_def = match p.default { #none -> false, _ -> true };
+        has_pat = match arena_expr_param_pat(arena, id, 0) { #none -> false, _ -> true };
+        has_ty || has_def || arena_is_erased_param(arena, p) || has_pat
+      },
+    }
+  } else { true },
+  _ -> false,
+};
+
+/// Returns minimum precedence for [item] when followed by `, [next]` in a tuple or call.
+///
+/// Mirrors `comma_item_min_prec_of`.
+///
+/// ## Params
+/// - [arena]: AST arena.
+/// - [item]: Current comma-separated expression handle.
+/// - [next]: Following expression handle, or `#none`.
+///
+/// ## Returns
+/// `prec_or()` when [item] is `#else` followed by a parenthesized lambda, else `prec_lambda()`.
+comma_item_min_prec_of(arena: AstArena, item: ExprId, next: ExprId | #none) -> int = match arena_expr(
+  arena,
+  item,
+) {
+  #else(_) -> match next {
+    #none -> prec_lambda(),
+    n -> if starts_with_paren_lambda_of(arena, n) then prec_or() else prec_lambda(),
+  },
+  _ -> prec_lambda(),
 };

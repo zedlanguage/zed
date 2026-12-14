@@ -114,8 +114,8 @@ pbw_dec_varint(buf: [int], off: int) -> PbwVarint | #pbwTruncated | #pbwVarintOv
 }
 
 local pw_dec_varint_raw(buf: [int], off: int) -> PbwVarint = pbw_dec_varint(buf, off)
-  else #pbwTruncated -> PbwVarint(val: -1, next_off: -1)
-  else #pbwVarintOverflow -> PbwVarint(val: -2, next_off: -2);
+  else #pbwTruncated -> PbwVarint(val: -1, next_off: -1),
+    #pbwVarintOverflow -> PbwVarint(val: -2, next_off: -2);
 
 local pw_enc_le(out: [int], v: int, w: int) -> [int] = loop i {
   initial .acc = out;

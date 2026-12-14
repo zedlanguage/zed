@@ -9,7 +9,7 @@
   "highlights": [
     "`i32` is literally the range `int[-2147483648..=2147483647]`, so it maps straight onto C's `int32_t`.",
     "Declarative binary grammars define a wire layout once and derive both `.parseBytes` and `.serializeBytes` with lossless round-trip guarantees.",
-    "Widening `a + b` to `i64` lets Zed prove the sum always fits \u2014 for every possible `i32` input."
+    "Widening `a + b` to `i64` lets Zed prove the sum always fits — for every possible `i32` input."
   ],
   "prerequisites": [
     "showcase-ad-proofs-ffi",
@@ -22,7 +22,7 @@
   "sections": [
     {
       "heading": "Safe Fixed-Width Math Across Language Boundaries",
-      "body": "In C, signed integer overflow is undefined behavior \u2014 a common source of security bugs. In Zed, `i32` and `i64` are simply ranges of the mathematical integers, and every operation is checked against them. Adding two `i32` values gives a result that needs 33 bits, so it fits in `i64` but not in `i32` \u2014 and the compiler knows it.",
+      "body": "In C, signed integer overflow is undefined behavior — a common source of security bugs. In Zed, `i32` and `i64` are simply ranges of the mathematical integers, and every operation is checked against them. Adding two `i32` values gives a result that needs 33 bits, so it fits in `i64` but not in `i32` — and the compiler knows it.",
       "keyPoints": [
         "Use the sliders to add two values; the `i64` result can never overflow.",
         "Open the error example below to see Zed refuse an unchecked `i32 + i32 -> i32`.",
@@ -31,7 +31,7 @@
     },
     {
       "heading": "Lossless Bidirectional Binary Grammars (TCP/IP Framing)",
-      "body": "Writing matching packet encoders and decoders by hand is a classic source of bit-shift bugs. In Zed, a declarative `grammar` struct specifies big-endian (`BE`) or little-endian (`LE`) fields and bit widths once, and the compiler generates both the parser and serializer automatically \u2014 guaranteeing that parsing and re-serializing preserve every bit. Try the second tab to pack and decode TCP ports and SYN/ACK flags live.",
+      "body": "Writing matching packet encoders and decoders by hand is a classic source of bit-shift bugs. In Zed, a declarative `grammar` struct specifies big-endian (`BE`) or little-endian (`LE`) fields and bit widths once, and the compiler generates both the parser and serializer automatically — guaranteeing that parsing and re-serializing preserve every bit. Try the second tab to pack and decode TCP ports and SYN/ACK flags live.",
       "keyPoints": [
         "In the second tab, adjust `srcPort`, `dstPort`, `syn`, and `ack` to watch the packed 40-bit wire word round-trip losslessly.",
         "In full `zedc`, `struct TcpHdr grammar { ... }` derives `TcpHdr.parseBytes(buf)` and `hdr.serializeBytes()` from one declaration, failing closed on truncated or corrupt input.",
@@ -47,10 +47,10 @@
       "id": "ffi-export-and-foreign-contract",
       "title": "Overflow-checked C-exportable addition",
       "description": "Adds two range-bounded values whose sum is statically guaranteed to fit in a 64-bit C integer.",
-      "code": "//@control left slider min=-100 max=100 step=1 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=1 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> int = {\n  left = 30;\n  right = 12;\n  addSafe(a: left, b: right)\n};",
+      "code": "//@control left slider min=-100 max=100 step=1 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=1 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nleft = 30;\nright = 12;\naddSafe(a: left, b: right)",
       "expectedOutput": "int:42",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     },
     {
@@ -59,10 +59,10 @@
       "id": "tcp-lossless-framing",
       "title": "Lossless TCP/IP Header Framing",
       "description": "Pack source port, destination port, and SYN/ACK flags into a compact binary wire word and decode them back losslessly.",
-      "code": "//@control srcPort slider min=80 max=8080 step=1 label=\"Source port\"\n//@control dstPort slider min=1024 max=65000 step=16 label=\"Destination port\"\n//@control syn checkbox label=\"SYN flag\"\n//@control ack checkbox label=\"ACK flag\"\n//@output wireWord number label=\"Packed 40-bit wire word\"\n//@output decodedSrc number label=\"Decoded source port\"\n//@output decodedDst number label=\"Decoded destination port\"\n//@output flags number label=\"TCP flags byte\"\n//@output lossless status label=\"Round-trip lossless?\"\npackHeader(srcPort: int[0..=65535], dstPort: int[0..=65535], syn: bool, ack: bool) -> int {\n  flags = (if syn then 2 else 0) + (if ack then 16 else 0);\n  shl(srcPort, 24) + shl(dstPort, 8) + flags\n}\n\ndecodeSrc(word: int) -> int = bitAnd(shr(word, 24), 65535);\ndecodeDst(word: int) -> int = bitAnd(shr(word, 8), 65535);\ndecodeFlags(word: int) -> int = bitAnd(word, 255);\n\nmain() = {\n  srcPort = 443;\n  dstPort = 51200;\n  syn = true;\n  ack = true;\n  wire = packHeader(srcPort:, dstPort:, syn:, ack:);\n  .wireWord = wire;\n  .decodedSrc = decodeSrc(wire);\n  .decodedDst = decodeDst(wire);\n  .flags = decodeFlags(wire);\n  .lossless = decodeSrc(wire) == srcPort && decodeDst(wire) == dstPort;\n};",
+      "code": "//@control srcPort slider min=80 max=8080 step=1 label=\"Source port\"\n//@control dstPort slider min=1024 max=65000 step=16 label=\"Destination port\"\n//@control syn checkbox label=\"SYN flag\"\n//@control ack checkbox label=\"ACK flag\"\n//@output wireWord number label=\"Packed 40-bit wire word\"\n//@output decodedSrc number label=\"Decoded source port\"\n//@output decodedDst number label=\"Decoded destination port\"\n//@output flags number label=\"TCP flags byte\"\n//@output lossless status label=\"Round-trip lossless?\"\npackHeader(srcPort: int[0..=65535], dstPort: int[0..=65535], syn: bool, ack: bool) -> int {\n  flags = (if syn then 2 else 0) + (if ack then 16 else 0);\n  shl(srcPort, 24) + shl(dstPort, 8) + flags\n}\n\ndecodeSrc(word: int) -> int = bitAnd(shr(word, 24), 65535);\ndecodeDst(word: int) -> int = bitAnd(shr(word, 8), 65535);\ndecodeFlags(word: int) -> int = bitAnd(word, 255);\n\nsrcPort = 443;\ndstPort = 51200;\nsyn = true;\nack = true;\nwire = packHeader(srcPort:, dstPort:, syn:, ack:);\n.wireWord = wire;\n.decodedSrc = decodeSrc(wire);\n.decodedDst = decodeDst(wire);\n.flags = decodeFlags(wire);\n.lossless = decodeSrc(wire) == srcPort && decodeDst(wire) == dstPort;",
       "expectedOutput": "record:{flags=int:18,wireWord=int:7445413906,decodedSrc=int:443,decodedDst=int:51200,lossless=bool:true}",
       "expectedTypes": [
-        "main: () -> { decodedDst: int, decodedSrc: int, flags: int, lossless: bool, wireWord: int }"
+        "result: { decodedDst: int, decodedSrc: int, flags: int, lossless: bool, wireWord: int }"
       ]
     }
   ],
@@ -70,10 +70,10 @@
     {
       "id": "c-ffi-dlpack-change-input",
       "title": "Add negative and positive bounded values",
-      "prompt": "Set `left = -40` and `right = 90` \u2014 widening to `i64` handles every `i32` pair cleanly, producing `50`.",
+      "prompt": "Set `left = -40` and `right = 90` — widening to `i64` handles every `i32` pair cleanly, producing `50`.",
       "hint": "Because every `i32 + i32` fits strictly inside `i64`, Zed proves zero overflow at compile time.",
       "mode": "executable",
-      "tryCode": "//@control left slider min=-100 max=100 step=1 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=1 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nmain() -> int = {\n  left = -40;\n  right = 90;\n  addSafe(a: left, b: right)\n};",
+      "tryCode": "//@control left slider min=-100 max=100 step=1 label=\"Left operand\"\n//@control right slider min=-100 max=100 step=1 label=\"Right operand\"\n//@output result number label=\"Overflow-free i64 sum\"\n@export(\"c\")\naddSafe(a: i32, b: i32) -> i64 = a + b;\n\nleft = -40;\nright = 90;\naddSafe(a: left, b: right)",
       "expectedOutput": "int:50"
     },
     {

@@ -21,7 +21,6 @@ import stage1_driver.cli_post_retire.{
   parse_check_args,
   parse_fmt_args,
   parse_single_source_args,
-  render_info_output,
   render_targets_json,
   render_targets_list,
 };
@@ -139,6 +138,19 @@ local run_wasi_emit_summary(in_path: Utf8String) -> WasiCliOutcome = match read_
 local render_wasi_ver(json_mode: bool) -> Utf8String = if json_mode then "{\"compiler\":\"zed-wasi\","
   ++ "\"version\":\"0.1.0\"}\n" else "zed-wasi 0.1.0 (pure-zed wasm32-wasip1)\n";
 
+/// Renders WASI compiler capability metadata (`info` / `info --json`) with `wasm32-wasip1` host.
+local render_wasi_info(json_mode: bool) -> Utf8String {
+  j = "{\"compiler\":\"zed-wasi\",\"version\":\"0.1.0\",\"self_hosted\":true,"
+    ++ "\"host_target\":\"wasm32-wasip1\",\"max_standalone_bytes\":1000000,"
+    ++ "\"supported_targets\":[\"x86_64-unknown-linux-gnu\",\"x86_64-unknown-linux-musl\","
+    ++ "\"aarch64-unknown-linux-gnu\",\"aarch64-unknown-linux-musl\",\"x86_64-apple-darwin\","
+    ++ "\"aarch64-apple-darwin\",\"x86_64-pc-windows-msvc\",\"aarch64-pc-windows-msvc\","
+    ++ "\"wasm32-wasip1\",\"wasm32-wasi\",\"wasm32-unknown-unknown\"]}\n";
+  t = "compiler: zed-wasi\nversion: 0.1.0\nself_hosted: true\n"
+    ++ "host_target: wasm32-wasip1\nmax_standalone_bytes: 1000000\ntargets: 7\n";
+  if json_mode { j } else { t }
+}
+
 /// Dispatches WASI CLI arguments [args] with full pure-Zed post-retirement CLI parity.
 local dispatch_wasi(args: [Utf8String]) -> WasiCliOutcome {
   raw_cmd = args[1] else #outOfBounds -> "";
@@ -156,7 +168,7 @@ local dispatch_wasi(args: [Utf8String]) -> WasiCliOutcome {
   } else if cmd == "info" {
     flag = args[2] else #outOfBounds -> "";
     if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
-      render_info_output(flag == "--json"),
+      render_wasi_info(flag == "--json"),
     ) else #fail(2, "usage: zedc-wasi info [--json]\n")
   } else if cmd == "check" {
     match parse_check_args(args) {

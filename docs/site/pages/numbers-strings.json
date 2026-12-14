@@ -5,11 +5,11 @@
   "bfsLevel": 1,
   "anchor": "#numbers-strings",
   "title": "Exact Integers, GPU/CPU Floats, Fractions & Text",
-  "summary": "Zed spans exact whole numbers (`int`), exact fractions (`rat`), sub-byte integer domains (`u1`, `i4`, `u4`), all 15 GPU/CPU floating-point formats (`f4e2m1` through `f128`), and UTF-8 text — compiling cleanly across 7 native & WASI targets with no external SDK.",
+  "summary": "Zed spans exact whole numbers (`int`), exact fractions (`rat`), sub-byte integer domains (`u1`, `t1_58`, `i4`, `u4`), all 15 GPU/CPU floating-point formats (`f4e2m1` through `f128`), and UTF-8 text — compiling cleanly across 6 native targets + WASI with no external SDK.",
   "highlights": [
     "`int` arithmetic never silently wraps around or loses precision, and exact `rat` fractions make `1/10 + 2/10 == 3/10` true.",
     "Euclidean `mod` always gives a non-negative remainder, so clock and ring-buffer math just works.",
-    "Native support for 15 GPU/CPU float formats (`f4e2m1`..`f128`), sub-byte ints, and zero-SDK cross-compilation to 7 targets."
+    "Native support for 15 GPU/CPU float formats (`f4e2m1`..`f128`), sub-byte ints, and zero-SDK cross-compilation to 6 native targets + WASI."
   ],
   "prerequisites": [
     "bindings-blocks"
@@ -30,14 +30,14 @@
       ]
     },
     {
-      "heading": "15-Float GPU/CPU Family, Sub-Byte Ints & 7 Native Targets",
-      "body": "Modern AI, signal processing, and embedded workloads need far more than `f32` and `f64`. Zed's numeric type family includes all 15 standard GPU/CPU float formats — from 4-bit MXFP4 (`f4e2m1`), 6-bit (`f6e2m3`, `f6e3m2`), and 8-bit (`f8e4m3`, `f8e5m2`, `f8e4m3fnuz`, `f8e5m2fnuz`, `f8e8m0`) up through `f16`, `bf16`, `tf32`, `f32`, `f64`, `f80`, and quad-precision `f128` — plus sub-byte integers (`u1`, `i1`, `t1_58`, `i4`, `u4`, `i7`, `u7`, `i12`, `u24`). Try the fourth tab to experiment with 4-bit nibbles, ternary weights, and target-specialized dispatch.",
+      "heading": "15-Float GPU/CPU Family, Sub-Byte Ints & 6 Native Targets + WASI",
+      "body": "Modern machine learning, signal processing, and embedded workloads need far more than `f32` and `f64`. Zed's numeric type family includes all 15 standard GPU/CPU float formats — from 4-bit MXFP4 (`f4e2m1`), 6-bit (`f6e2m3`, `f6e3m2`), and 8-bit (`f8e4m3`, `f8e5m2`, `f8e4m3fnuz`, `f8e5m2fnuz`, `f8e8m0`) up through `f16`, `bf16`, `tf32`, `f32`, `f64`, `f80`, and quad-precision `f128` — plus sub-byte integers (`u1`, `i1`, `t1_58`, `i4`, `u4`, `i7`, `u7`, `i12`, `u24`). Try the fourth tab to experiment with 4-bit nibbles, ternary weights, and target-specialized dispatch.",
       "keyPoints": [
         "Every sub-byte integer is a range of `int` (for example `u4 = int[0..=15]`, ternary `t1_58 = int[-1..=1]`), so overflow is caught statically.",
-        "`zedc` ships built-in native backends and linkers for all 7 targets: Linux, macOS, and Windows on both `x86_64` and `aarch64`, plus `wasm32-wasi` — no external toolchain or SDK required.",
+        "`zedc` ships built-in native backends and linkers for all 6 native targets — Linux, macOS, and Windows on both `x86_64` and `aarch64` — plus `wasm32-wasi`, with no external toolchain or SDK required.",
         "Use `@equivalent if target::has_intrinsic(...)` so fast hardware paths and portable fallbacks stay provably identical."
       ],
-      "surfaceCode": "// Full 15-float GPU/CPU family + sub-byte integers in zedc:\n//   Floats: f4e2m1, f6e2m3, f6e3m2, f8e4m3, f8e5m2, f8e4m3fnuz, f8e5m2fnuz,\n//           f8e8m0, f16, bf16, tf32, f32, f64, f80, f128\n//   Sub-byte ints: u1, i1, t1_58, i4, u4, i7, u7, i12, u24\nquantizedDot(w: f8e4m3, x: bf16, bias: f32) -> f32 = f32(w) * f32(x) + bias;\n\n// Cross-compile from any host to all 7 targets with zero external SDK:\n//   zedc build --release --target linux-x86_64   app.zed -o app-linux-x64\n//   zedc build --release --target macos-aarch64  app.zed -o app-macos-arm64\n//   zedc build --release --target windows-x86_64 app.zed -o app-win-x64.exe\n//   zedc build --release --target wasm32-wasi    app.zed -o app.wasm"
+      "surfaceCode": "// Full 15-float GPU/CPU family + sub-byte integers in zedc:\n//   Floats: f4e2m1, f6e2m3, f6e3m2, f8e4m3, f8e5m2, f8e4m3fnuz, f8e5m2fnuz,\n//           f8e8m0, f16, bf16, tf32, f32, f64, f80, f128\n//   Sub-byte ints: u1, i1, t1_58, i4, u4, i7, u7, i12, u24\nquantizedDot(w: f8e4m3, x: bf16, bias: f32) -> f32 = f32(w) * f32(x) + bias;\n\n// Cross-compile from any host to all 6 native targets + WASI with zero external SDK:\n//   zedc build --opt release --target x86_64-linux   app.zed -o app-linux-x64\n//   zedc build --opt release --target aarch64-macos  app.zed -o app-macos-arm64\n//   zedc build --opt release --target x86_64-windows app.zed -o app-win-x64.exe\n//   zedc build --opt release --target wasm32-wasi    app.zed -o app.wasm"
     }
   ],
   "examples": [
@@ -47,10 +47,10 @@
       "id": "numbers-euclidean-div-mod",
       "title": "24-hour clock with Euclidean mod",
       "description": "Adds a positive or negative hour shift; Euclidean `mod` keeps the result in 0..23.",
-      "code": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  (hour + delta) mod 24;\n\nmain() -> int = {\n  startHour = 2;\n  shiftHours = -5;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
+      "code": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  (hour + delta) mod 24;\n\nstartHour = 2;\nshiftHours = -5;\nwrapHour(hour: startHour, delta: shiftHours)",
       "expectedOutput": "int:21",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     },
     {
@@ -59,11 +59,11 @@
       "id": "numbers-exact-vs-float",
       "title": "Floats vs. exact fractions",
       "description": "IEEE floats round 0.1 + 0.2 to 0.30000000000000004; exact `rat` fractions do not.",
-      "code": "//@control pair radio options=\"1:0.1 + 0.2|2:0.2 + 0.4|3:0.1 + 0.7\" label=\"Pair to compare\"\n//@output floatSum number label=\"Sum with floats (f64)\"\n//@output floatsEqual badge label=\"Floats exact?\"\n//@output exactEqual badge label=\"Exact fractions (rat)?\"\ncomparePair(pair: int) = {\n  // f64 follows the IEEE 754 standard, exactly like C, Rust, or JavaScript...\n  .floatSum = match pair { 1 -> 0.1 + 0.2, 2 -> 0.2 + 0.4, _ -> 0.1 + 0.7 };\n  .floatsEqual = match pair { 1 -> 0.1 + 0.2 == 0.3, 2 -> 0.2 + 0.4 == 0.6, _ -> 0.1 + 0.7 == 0.8 };\n  // ...while `rat` values (written with an `r` suffix) are exact fractions.\n  .exactEqual = match pair {\n    1 -> 1r / 10r + 2r / 10r == 3r / 10r,\n    2 -> 2r / 10r + 4r / 10r == 6r / 10r,\n    _ -> 1r / 10r + 7r / 10r == 8r / 10r,\n  };\n};\n\nmain() = {\n  pair = 1;\n  comparePair(pair:)\n};",
+      "code": "//@control pair radio options=\"1:0.1 + 0.2|2:0.2 + 0.4|3:0.1 + 0.7\" label=\"Pair to compare\"\n//@output floatSum number label=\"Sum with floats (f64)\"\n//@output floatsEqual badge label=\"Floats exact?\"\n//@output exactEqual badge label=\"Exact fractions (rat)?\"\ncomparePair(pair: int) = {\n  // f64 follows the IEEE 754 standard, exactly like C, Rust, or JavaScript...\n  .floatSum = match pair { 1 -> 0.1 + 0.2, 2 -> 0.2 + 0.4, _ -> 0.1 + 0.7 };\n  .floatsEqual = match pair { 1 -> 0.1 + 0.2 == 0.3, 2 -> 0.2 + 0.4 == 0.6, _ -> 0.1 + 0.7 == 0.8 };\n  // ...while `rat` values (written with an `r` suffix) are exact fractions.\n  .exactEqual = match pair {\n    1 -> 1r / 10r + 2r / 10r == 3r / 10r,\n    2 -> 2r / 10r + 4r / 10r == 6r / 10r,\n    _ -> 1r / 10r + 7r / 10r == 8r / 10r,\n  };\n};\n\npair = 1;\ncomparePair(pair:)",
       "expectedOutput": "record:{floatSum=f64:0x3fd3333333333334,floatsEqual=bool:false,exactEqual=bool:true}",
       "expectedTypes": [
         "comparePair: (int) -> {| exactEqual: bool, floatSum: f64[0.3..=0.30000000000000004] | f64[0.6..=0.6000000000000001] | f64[0.7999999999999999..=0.8], floatsEqual: bool |}",
-        "main: () -> {| exactEqual: bool, floatSum: f64[0.3..=0.30000000000000004] | f64[0.6..=0.6000000000000001] | f64[0.7999999999999999..=0.8], floatsEqual: bool |}"
+        "result: {| exactEqual: bool, floatSum: f64[0.3..=0.30000000000000004] | f64[0.6..=0.6000000000000001] | f64[0.7999999999999999..=0.8], floatsEqual: bool |}"
       ]
     },
     {
@@ -72,10 +72,10 @@
       "id": "numbers-utf8-text",
       "title": "UTF-8 text: bytes vs. characters",
       "description": "Strings are immutable UTF-8; `++` joins them, `.byte_len` and `.count` measure them.",
-      "code": "//@control name select options='\"Zed\":Zed|\"Zoë\":Zoë|\"José\":José' label=\"Name\"\n//@output text text label=\"Greeting\"\n//@output bytes number label=\"UTF-8 bytes (.byte_len)\"\n//@output chars number label=\"Characters (.count)\"\n//@output shout text label=\"Upper case (.upper)\"\nmain() = {\n  name = \"Zoë\";\n  greeting = \"Hello, \" ++ name ++ \"!\";\n  .text = greeting;\n  .bytes = greeting.byte_len;\n  .chars = greeting.count;\n  .shout = greeting.upper;\n};",
+      "code": "//@control name select options='\"Zed\":Zed|\"Zoë\":Zoë|\"José\":José' label=\"Name\"\n//@output text text label=\"Greeting\"\n//@output bytes number label=\"UTF-8 bytes (.byte_len)\"\n//@output chars number label=\"Characters (.count)\"\n//@output shout text label=\"Upper case (.upper)\"\nname = \"Zoë\";\ngreeting = \"Hello, \" ++ name ++ \"!\";\n.text = greeting;\n.bytes = greeting.byte_len;\n.chars = greeting.count;\n.shout = greeting.upper;",
       "expectedOutput": "record:{text=str:\"Hello, Zoë!\",bytes=int:12,chars=int:11,shout=str:\"HELLO, ZOË!\"}",
       "expectedTypes": [
-        "main: () -> {| bytes: int[0..], chars: int[0..], shout: Utf8String, text: Utf8String |}"
+        "result: {| bytes: int[0..], chars: int[0..], shout: Utf8String, text: Utf8String |}"
       ]
     },
     {
@@ -84,10 +84,10 @@
       "id": "numbers-subbyte-targets",
       "title": "Sub-byte ranges & target dispatch",
       "description": "Model 4-bit nibbles and 1.58-bit ternary weights as exact integer ranges alongside target-specialized `@equivalent` intrinsics.",
-      "code": "//@control nibble slider min=0 max=15 step=1 label=\"4-bit unsigned value (0..15)\"\n//@control trit radio options=\"-1:-1 (negative)|0:0 (zero)|1:+1 (positive)\" label=\"1.58-bit ternary weight\"\n//@output weighted number label=\"Quantized nibble × weight\"\n//@output exactRat status label=\"1/10 + 2/10 == 3/10 (exact rat)\"\n//@output popBits number label=\"Target-specialized popcount\"\ntype Nibble = int[0..=15];\ntype Trit = int[-1..=1];\n\npopFast(x: Nibble) -> int =\n  bitAnd(x, 1) + bitAnd(shr(x, 1), 1) + bitAnd(shr(x, 2), 1) + bitAnd(shr(x, 3), 1);\n\npopLoop(x: Nibble) -> int = loop i {\n  initial acc = 0;\n  while i < 4;\n  acc' = acc + bitAnd(shr(x, i), 1);\n  acc'\n};\n\nmain() = {\n  nibble = 11;\n  trit = 1;\n  .weighted = nibble * trit;\n  .exactRat = (1r / 10r + 2r / 10r) == (3r / 10r);\n  .popBits = @equivalent if target::has_intrinsic(\"bit.popcount\") {\n    popFast(nibble)\n  } else {\n    popLoop(nibble)\n  };\n};",
+      "code": "//@control nibble slider min=0 max=15 step=1 label=\"4-bit unsigned value (0..15)\"\n//@control trit radio options=\"-1:-1 (negative)|0:0 (zero)|1:+1 (positive)\" label=\"1.58-bit ternary weight\"\n//@output weighted number label=\"Quantized nibble × weight\"\n//@output exactRat status label=\"1/10 + 2/10 == 3/10 (exact rat)\"\n//@output popBits number label=\"Target-specialized popcount\"\ntype Nibble = int[0..=15];\ntype Trit = int[-1..=1];\n\npopFast(x: Nibble) -> int =\n  bitAnd(x, 1) + bitAnd(shr(x, 1), 1) + bitAnd(shr(x, 2), 1) + bitAnd(shr(x, 3), 1);\n\npopLoop(x: Nibble) -> int = loop i {\n  initial acc = 0;\n  while i < 4;\n  acc' = acc + bitAnd(shr(x, i), 1);\n  acc'\n};\n\nnibble = 11;\ntrit = 1;\n.weighted = nibble * trit;\n.exactRat = (1r / 10r + 2r / 10r) == (3r / 10r);\n.popBits = @equivalent if target::has_intrinsic(\"bit.popcount\") {\n  popFast(nibble)\n} else {\n  popLoop(nibble)\n};",
       "expectedOutput": "record:{weighted=int:11,exactRat=bool:true,popBits=int:3}",
       "expectedTypes": [
-        "main: () -> {| exactRat: bool, popBits: int, weighted: int |}"
+        "result: {| exactRat: bool, popBits: int, weighted: int |}"
       ]
     }
   ],
@@ -98,7 +98,7 @@
       "prompt": "Set `startHour` to 22 and `shiftHours` to 7 to cross midnight.",
       "hint": "(22 + 7) mod 24 = 29 mod 24 = 5, so the clock shows 5:00.",
       "mode": "executable",
-      "tryCode": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  (hour + delta) mod 24;\n\nmain() -> int = {\n  startHour = 22;\n  shiftHours = 7;\n  wrapHour(hour: startHour, delta: shiftHours)\n};",
+      "tryCode": "//@control startHour slider min=0 max=23 step=1 label=\"Starting hour\" unit=\"h\"\n//@control shiftHours slider min=-24 max=24 step=1 label=\"Hour shift\" unit=\"h\"\n//@output result number label=\"Wrapped 24h clock time\" unit=\":00\"\nwrapHour(hour: int, delta: int) -> int =\n  (hour + delta) mod 24;\n\nstartHour = 22;\nshiftHours = 7;\nwrapHour(hour: startHour, delta: shiftHours)",
       "expectedOutput": "int:5"
     }
   ]

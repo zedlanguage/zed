@@ -132,9 +132,11 @@ local step_test(t: TestCliArgs, args: [Utf8String], i: int) -> #ok((TestCliArgs,
         #ok((t with { skip = v }, i + 2))
       } else {
         n = parse_uint_decimal(v);
-        if n < 0 { #err("invalid integer for `" ++ tok ++ "`") } else if tok == "--max-mutants" {
-          #ok((t with { max_mutants = n }, i + 2))
-        } else { #ok((t with { stack_limit = n }, i + 2)) }
+        if tok == "--max-mutants" {
+          if n < 0 { #err("invalid integer for `" ++ tok ++ "`") } else {
+            #ok((t with { max_mutants = n }, i + 2))
+          }
+        } else if n <= 0 { #err("invalid `--stack-limit`") } else { #ok((t with { stack_limit = n }, i + 2)) }
       },
     }
   } else if is_flag_token(tok) { #err("unknown flag `" ++ tok ++ "` for `zedc test`") } else {

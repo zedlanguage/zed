@@ -281,10 +281,12 @@ fn rar4_file_sizes(
         pack |= u64::from(u32_le(hdr, 32)) << 32;
         unp |= u64::from(u32_le(hdr, 36)) << 32;
     }
-    let pack_usize = usize::try_from(pack).map_err(|_| ArchiveError::Truncated {
-        layer: LAYER,
-        at: (pos + hdr.len()) as u64,
-    })?;
+    let Ok(pack_usize) = usize::try_from(pack) else {
+        return Err(ArchiveError::Truncated {
+            layer: LAYER,
+            at: (pos + hdr.len()) as u64,
+        });
+    };
     Ok((pack_usize, unp, name_off))
 }
 
@@ -471,11 +473,7 @@ pub fn rar5_encode(entries: &[ArchiveEntry], method: RarMethod) -> Result<Vec<u8
     for entry in entries {
         let norm = normalize_archive_path(&entry.path)?;
         let is_dir = entry.kind == EntryKind::Directory;
-        let raw = if is_dir {
-            &[][..]
-        } else {
-            entry.data.as_slice()
-        };
+        let raw: &[u8] = if is_dir { &[] } else { &entry.data };
         let (m_code, packed) = if is_dir || method == RarMethod::Stored || raw.is_empty() {
             (0_u64, raw.to_vec())
         } else {

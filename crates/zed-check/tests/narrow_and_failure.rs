@@ -2,9 +2,11 @@
 //! validation & narrowing, failure-atom bubbling, `else #atom -> handler`, and
 //! unreachable handler warnings.
 
+#![forbid(unsafe_code)]
+
 use zed_check::check_module_source;
 use zed_check::diag::{
-    E_TYPE_MISMATCH, E_UNHANDLED_FAILURE, E_UNKNOWN_TYPE, W_UNREACHABLE_HANDLER,
+    E_INVALID_ELSE_PAT, E_TYPE_MISMATCH, E_UNHANDLED_FAILURE, E_UNKNOWN_TYPE, W_UNREACHABLE_HANDLER,
 };
 use zed_intern::Interner;
 use zed_span::FileId;
@@ -160,8 +162,8 @@ may_fail(flag: bool) -> int | #err(Utf8String) | #empty =
 
 handle_payload(flag: bool) -> int | Utf8String =
     may_fail(flag)
-    else #err(msg) -> msg
-    else #empty -> 0;
+    else #err(msg) -> msg,
+      #empty -> 0;
 
 handle_or(flag: bool) -> int =
     may_fail(flag)
@@ -212,4 +214,73 @@ unreach_wrong_tag(x: int, y: int) -> int | #divByZero = x / y else #other -> 0;
         warn_count >= 3,
         "expected >= 3 W_UNREACHABLE_HANDLER warnings, got {codes:?}"
     );
+}
+
+#[test]
+fn wild_atom_and_multiarm_else_classification_and_diagnostics() {
+    let valid = r#"
+catch_wild_atom(x: int | #a | #b) -> int = x else #_ -> 0;
+catch_multi_wild_atom(x: int | #a | #b | #err(int)) -> int =
+    x else #a -> 1, #err(n) -> n, #_ -> 2;
+catch_open_any_atom(x: int | #_) -> int =
+    x else #a -> 1, #b -> 2, #_ -> 3;
+catch_braced_in_match(x: int, v: int | #a | #b) -> int =
+    match x { 0 -> v else { #a -> 1, #b -> 2 }, _ -> 3 };
+catch_tuple_payload(v: int | #pair(int, int)) -> int =
+    v else #pair(a, b) -> a + b;
+"#;
+    let (_i_ok, typed_ok) = check(valid);
+    assert!(
+        !typed_ok.has_errors(),
+        "expected zero errors on `#_` and multi-arm `else`, got: {:?}",
+        typed_ok
+            .diags
+            .as_slice()
+            .iter()
+            .map(|d| (&d.code, &d.headline))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(typed_ok.diags.warning_count(), 0);
+
+    // Exhausted union followed by `#_` or duplicate `#a` arm emits `W_UNREACHABLE_HANDLER`.
+    let unreach = r#"
+after_exhausted_wild_atom(x: int | #a | #b) -> int =
+    x else #a -> 1, #b -> 2, #_ -> 3;
+after_exhausted_tag(x: int | #a) -> int =
+    x else #a -> 1, #a -> 2;
+"#;
+    let (_i_w, typed_w) = check(unreach);
+    assert!(!typed_w.has_errors());
+    let warn_count = typed_w
+        .diags
+        .as_slice()
+        .iter()
+        .filter(|d| d.code == W_UNREACHABLE_HANDLER)
+        .count();
+    assert_eq!(warn_count, 2, "expected 2 unreachable handler warnings");
+
+    // `#_` inside an or-pattern `(#a | #_)`, `(is int)`, named-field atom `#a(k: x)`,
+    // duplicate tag `(#a | #a)`, and literal `0` in braced `else` all emit `E_INVALID_ELSE_PAT`.
+    for bad in [
+        "f(x: int | #a | #b) -> int = x else (#a | #_) -> 0;",
+        "f(x: int | #a | #b) -> int = x else (#a | _) -> 0;",
+        "f(x: int | #a) -> int = x else (is int) -> 0;",
+        "f(x: int | #a) -> int = x else (#a | #a) -> 0;",
+        "f(x: int | #a) -> int = x else #a(k: v) -> 0;",
+        "f(x: int | #a) -> int = x else { #a -> 1, 0 -> 2 };",
+    ] {
+        let (_ib, tb) = check(bad);
+        assert!(
+            tb.diags
+                .as_slice()
+                .iter()
+                .any(|d| d.code == E_INVALID_ELSE_PAT),
+            "expected E_INVALID_ELSE_PAT on `{bad}`, got: {:?}",
+            tb.diags
+                .as_slice()
+                .iter()
+                .map(|d| (&d.code, &d.headline))
+                .collect::<Vec<_>>()
+        );
+    }
 }

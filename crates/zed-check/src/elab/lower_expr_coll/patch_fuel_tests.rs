@@ -41,12 +41,12 @@ fn fueled_map_array_patch_and_splice_emit_valid_theta_loops_all_variants() {
     let src = r#"
 @fuel(20) fueled_map_unranked() -> int | #fuelExhausted = {
     m = Map((1, 10), (2, 20)).patch({ 1 -> #set(100), 2 -> #update((v: int) -> v + 1), 3 -> #insert(30), 4 -> #delete });
-    m[1] else #notFound -> 0 else #exists -> -1 else #missing -> -2
+    m[1] else #notFound -> 0, #exists -> -1, #missing -> -2
 };
 
 @fuel(20) fueled_map_ranked() -> int | #fuelExhausted = {
     m = Map((1, 10)).patch({ 1 -> { 0 -> #update((v: int) -> v + 5), 1 -> #set(99) } });
-    m[1] else #notFound -> 0 else #missing -> -2
+    m[1] else #notFound -> 0, #missing -> -2
 };
 
 @fuel(20) fueled_arr_patch_checked(k: int) -> int | #fuelExhausted = {

@@ -374,7 +374,5 @@ llvm_bench_emit_text_linear(n: int) -> Utf8String {
     aux' = aux.push(av);
   };
   llvm_emit_module_text(2, false, true, built.ops, built.a0, built.a1, built.aux)
-    else #loweringRejected -> ""
-    else #cryptosafeViolation -> ""
-    else #targetBlocker -> ""
+    else #loweringRejected -> "", #cryptosafeViolation -> "", #targetBlocker -> ""
 }

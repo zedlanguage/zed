@@ -192,30 +192,45 @@ impl RtHeap {
                 Ok(Ordering::Equal)
             }
             (10, Some(xa), Some(xb)) => {
-                let (px, py) = norm_ptr_pair(xa, xb);
-                work.push(CmpTask::MarkEqual(px, py));
-                let ta = ha.map(|x| x.1);
-                let tb = hb.map(|x| x.1);
-                if matches!(ta, Some(ObjTag::FlatMap)) || matches!(tb, Some(ObjTag::FlatMap)) {
-                    let ea = self.collect_map_like_sorted(a, ta)?;
-                    let eb = self.collect_map_like_sorted(b, tb)?;
-                    work.push(CmpTask::SortedPairs {
-                        a: ea,
-                        b: eb,
-                        idx: 0,
-                    });
-                    return Ok(Ordering::Equal);
-                }
-                let sets = (
-                    matches!(ta, Some(ObjTag::PSet)),
-                    matches!(tb, Some(ObjTag::PSet)),
-                );
-                Ok(self.enqueue_tree(xa, xb, sets, work))
+                self.enqueue_map_like(a, b, xa, xb, ha.map(|x| x.1), hb.map(|x| x.1), work)
             }
             (11, Some(xa), Some(xb)) => Ok(self.cmp_interval_sets(xa, xb)),
             (12, Some(xa), Some(xb)) => Ok(self.cmp_ranges(xa, xb)),
             _ => Ok(a.payload.cmp(&b.payload)),
         }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal map/set comparator helper"
+    )]
+    fn enqueue_map_like(
+        &self,
+        a: Word,
+        b: Word,
+        xa: NonNull<RcHeader>,
+        xb: NonNull<RcHeader>,
+        ta: Option<ObjTag>,
+        tb: Option<ObjTag>,
+        work: &mut Vec<CmpTask>,
+    ) -> Result<Ordering, RtError> {
+        let (px, py) = norm_ptr_pair(xa, xb);
+        work.push(CmpTask::MarkEqual(px, py));
+        if matches!(ta, Some(ObjTag::FlatMap)) || matches!(tb, Some(ObjTag::FlatMap)) {
+            let ea = self.collect_map_like_sorted(a, ta)?;
+            let eb = self.collect_map_like_sorted(b, tb)?;
+            work.push(CmpTask::SortedPairs {
+                a: ea,
+                b: eb,
+                idx: 0,
+            });
+            return Ok(Ordering::Equal);
+        }
+        let sets = (
+            matches!(ta, Some(ObjTag::PSet)),
+            matches!(tb, Some(ObjTag::PSet)),
+        );
+        Ok(self.enqueue_tree(xa, xb, sets, work))
     }
 
     fn bigint_parts_ptr(&self, ptr: NonNull<RcHeader>) -> (i8, &[u64]) {

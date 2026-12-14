@@ -156,11 +156,15 @@ Signature     = Name ':' Type ';'                                               
 Expr          = Lambda                                                             L1
               | Expr12                                                             L1
 Lambda        = (Name | '(' nest(Params?) ')') '->' (Block | !'{' Expr)            L1
-Expr12        = Expr12 ElseTail                                                    L1
+Expr12        = Or ElseTail                                                        L1
               | ~Or                                                                L1
-ElseTail      = 'else' AtomPattern '->' (!HEAD Block | !'{' Or)                    L1
-              | 'else' AtomUnion '->' (!HEAD Block | !'{' Or)                      L2
-              | 'else' WILD '->' (!HEAD Block | !'{' Or)                           L1
+ElseTail      = 'else' !HEAD '{' nest(ElseArm % ',' ','?) '}'                      L1
+              | 'else' (ElseArm % ',')                                             L1
+ElseArm       = ElsePat '->' (!HEAD Block | !'{' Or)                               L1
+ElsePat       = AtomPattern                                                        L1
+              | AtomUnion                                                          L2
+              | '#_'                                                               L1
+              | WILD                                                               L1
 AtomUnion     = '(' AtomPattern ('|' AtomPattern)+ ')'                             L2
 Or            = And ('||' And)+                                                    L1
               | And ('|||' And)+                                                   L1
@@ -282,7 +286,14 @@ IfThenElse    = 'if' head(Expr12) 'then' IfExprArm ('else' 'if' head(Expr12) 'th
 IfExprArm     = !(&('{' (Item | SingleBind))) Or                                   L1
 IfBlock       = 'if' head(Expr12) Block ('else' 'if' head(Expr12) Block)* 'else' Block L1
 Match         = 'match' head(Expr12) '{' nest(Arm % ',' ','?) '}'                  L2
-Arm           = Pattern ('where' Expr12)? '->' (Block | !'{' Expr)                 L2
+Arm           = Pattern ('where' Expr12)? '->' (Block | !'{' MatchBody)            L2
+MatchBody     = MatchLambda                                                        L2
+              | MatchExpr12                                                        L2
+MatchLambda   = (Name | '(' nest(Params?) ')') '->' (Block | !'{' MatchBody)       L2
+MatchExpr12   = Or MatchElse                                                       L2
+              | ~Or                                                                L2
+MatchElse     = 'else' !HEAD '{' nest(ElseArm % ',' ','?) '}'                      L2
+              | 'else' ElseArm                                                     L2
 For           = 'for' Generator MoreGen* ('where' head(Expr12))? Block             L3
 MoreGen       = ',' Generator                                                      L5
 Generator     = InPattern 'in' head(Expr12)                                        L3
@@ -292,6 +303,7 @@ Pattern       = ~OrPat                                                          
               | ~RangePat                                                          L3
               | ~IsPat                                                             L2
               | ~AtomPattern                                                       L1
+              | ~WildAtomPat                                                       L1
               | ~WildPat                                                           L2
               | ~CtorPat                                                           L2
               | ~TuplePat                                                          L2
@@ -302,6 +314,7 @@ Pattern       = ~OrPat                                                          
 OrPat         = '(' Pattern ('|' Pattern)+ ')'                                     L2
 RangePat      = '(' SignedLit ('..<' SignedLit | '..=' SignedLit | '..') ')'       L3
 IsPat         = '(' Name? 'is' TypeUnion ')'                                       L2
+WildAtomPat   = '#_'                                                               L1
 WildPat       = WILD                                                               L2
 CtorPat       = Path '(' FieldPat % ',' ','? ')'                                   L2
 TuplePat      = '(' Pattern ((',' Pattern)+ ','? | ',') ')'                        L2

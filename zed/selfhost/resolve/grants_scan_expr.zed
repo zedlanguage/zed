@@ -156,7 +156,7 @@ resolve_expr_shadowing(ctx: ScanCtx, id: int, expr: AstExpr, callees: [DefId]) -
   #none -> (false, callees),
   r -> {
     // Methods count as user shadows only at method-call sites.
-    allow_method = match expr { #exprMethodCall(_) -> true, _ -> false };
+    allow_method = match expr { #exprMethodCall(_) -> true, #exprMutMethodCall(_) -> true, _ -> false };
     // A UFCS set takes priority over the plain resolution when it is interned.
     ufcs = match lookup_expr_ufcs_set(r.ures.tables, id) {
       #none -> #none,

@@ -444,7 +444,7 @@ mod tests {
         let mut interner = Interner::new();
         let (p, r, t) = check_module_source(
             FileId(0),
-            "g() -> int | #a = #a;\nf() -> int = g() else #a -> 1 else #a -> 2;\n",
+            "g() -> int | #a = #a;\nf() -> int = g() else #a -> 1, #a -> 2;\n",
             &mut interner,
         );
         let oracle = lower_unit_to_kernel(&p.arena, &p.top_decls, &r, &t, &interner);

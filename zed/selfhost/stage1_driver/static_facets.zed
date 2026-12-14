@@ -483,3 +483,14 @@ collect_fn_facet_info(
 
 /// Returns `true` if taint facet [t] represents tainted/untrusted data (not empty and not `"clean"`).
 is_tainted(t: Utf8String) -> bool = t != "" && t != "clean";
+
+/// Returns `true` when [eid] is a variable already carrying `has_where` in [env0].
+expr_carries_where(
+  arena: AstArena,
+  it: StringInterner,
+  env0: Map(Utf8String, StaticTypeMeta),
+  eid: ExprId,
+) -> bool = match arena_expr(arena, eid) {
+  #name(sym) -> match env0.get(interner_resolve_or_empty(it, sym)) { #notFound -> false, rm -> rm.has_where },
+  _ -> false,
+};

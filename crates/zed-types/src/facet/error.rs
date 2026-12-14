@@ -124,3 +124,16 @@ pub enum FacetError {
         expected: FacetArg,
     },
 }
+
+/// Rejects duplicate element names in a finite lattice in `O(n)` time.
+pub(crate) fn check_unique_lattice_names(elem_names: &[String]) -> Result<(), FacetError> {
+    let mut seen = std::collections::HashSet::with_capacity(elem_names.len());
+    for name in elem_names {
+        if !seen.insert(name.as_str()) {
+            return Err(FacetError::MalformedLatticeTable {
+                detail: format!("duplicate lattice element name `{name}`"),
+            });
+        }
+    }
+    Ok(())
+}

@@ -199,11 +199,11 @@ maybe_fail(n: int, acc: int) -> int | #r0(Utf8String) | #r1 | #r2 | #r3 | #stop 
 
 retry_loop(n: int, acc: int) -> int {
     maybe_fail(n, acc)
-        else #r0(msg) -> retry_loop(n - 1, acc + len(msg))
-        else #r1 -> retry_loop(n - 1, acc + 1)
-        else #r2 -> retry_loop(n - 1, acc + 3)
-        else #stop -> 42
-        else _ -> retry_loop(n - 1, acc + 5)
+        else #r0(msg) -> retry_loop(n - 1, acc + len(msg)),
+          #r1 -> retry_loop(n - 1, acc + 1),
+          #r2 -> retry_loop(n - 1, acc + 3),
+          #stop -> 42,
+          _ -> retry_loop(n - 1, acc + 5)
 }
 
 else_body_rec(n: int) -> int | #boom {

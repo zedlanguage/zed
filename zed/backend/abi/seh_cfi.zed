@@ -7,7 +7,7 @@
 
 import spec.{ABI_WIN64_X64, ABI_WINDOWS_ARM64, AbiSpec, ISA_AARCH64, ISA_X86_64};
 
-import util.{gi, push_u16_le, push_u32_le, read_u16_le, read_u32_le};
+import util.{align_up, gi, push_u16_le, push_u32_le, read_u16_le, read_u32_le};
 
 // --- 1. Win64 x64 Unwind Operation Constants ---
 
@@ -193,7 +193,46 @@ local push_arm64_alloc_unwind(codes: [int], frame_bytes: int) -> [int] {
 /// - [has_chkstk]: `true` when frame `>= 4096 B` invokes `__chkstk` (forces full `.xdata`).
 ///
 /// ## Returns
-/// Populated [SehUnwindData] with packed 1-word `.pdata` or full `.pdata` + `.xdata`.
+/// Populated [SehUnwindData] with packed 1-word `.pdata` or full `.pdata` + `.xdata`. Builds full ARM64
+/// `.xdata` unwind codes in reverse prologue order: FP saves (`save_fregp`/`save_freg`) -> GPR saves
+/// (`save_regp`/`save_reg`) -> `set_fp (0xE1)` -> `save_fplr #0 (0x40)` + `alloc` (large/`__chkstk`) or
+/// `save_fplr_x` (small) -> `end (0xE4)`.
+local build_arm64_xdata_codes(
+  frame_bytes: int,
+  saved_gpr_cnt: int,
+  saved_fp_cnt: int,
+  has_chkstk: bool,
+) -> [int] {
+  gpr_steps = (saved_gpr_cnt + 1) div 2;
+  fp_steps = (saved_fp_cnt + 1) div 2;
+  fp_z0 = 2 + gpr_steps * 2;
+  c_fp = loop i {
+    initial .b: [int] = [];
+    while i < fp_steps;
+    k = fp_steps - 1 - i;
+    xr = k * 2;
+    z = bitAnd(fp_z0 + k * 2, 63);
+    opc = if xr + 1 < saved_fp_cnt then 216 else 220;
+    b' = b.push(bitOr(opc, bitAnd(shr(xr, 2), 1))).push(bitOr(shl(bitAnd(xr, 3), 6), z));
+  }.b;
+  c_gpr = loop i {
+    initial .b = c_fp;
+    while i < gpr_steps;
+    k = gpr_steps - 1 - i;
+    xr = k * 2;
+    z = bitAnd(k * 2 + 2, 63);
+    opc = if xr + 1 < saved_gpr_cnt then 200 else 208;
+    b' = b.push(bitOr(opc, bitAnd(shr(xr, 2), 3))).push(bitOr(shl(bitAnd(xr, 3), 6), z));
+  }.b;
+  c_setfp = c_gpr.push(225);
+  c_alloc = if has_chkstk || frame_bytes > 504 {
+    push_arm64_alloc_unwind(c_setfp.push(64), frame_bytes)
+  } else if frame_bytes >= 16 { c_setfp.push(bitOr(128, bitAnd(frame_bytes div 8 - 1, 63))) } else {
+    c_setfp
+  };
+  c_alloc.push(228)
+}
+
 emit_win_arm64_seh(
   begin_rva: int,
   code_bytes: int,
@@ -205,13 +244,19 @@ emit_win_arm64_seh(
 ) -> SehUnwindData {
   words = code_bytes div 4;
   f_units = frame_bytes div 16;
-  can_pack = !has_chkstk && words <= 2047 && f_units <= 511 && saved_gpr_cnt <= 10 && saved_fp_cnt <= 7;
+  can_pack = !has_chkstk
+    && words <= 2047
+    && f_units <= 511
+    && saved_gpr_cnt <= 10
+    && saved_fp_cnt != 1
+    && saved_fp_cnt <= 8;
   if can_pack {
+    reg_f = if saved_fp_cnt == 0 then 0 else saved_fp_cnt - 1;
     packed = bitOr(
       1,
       bitOr(
         shl(words, 2),
-        bitOr(shl(saved_fp_cnt, 13), bitOr(shl(saved_gpr_cnt, 16), bitOr(shl(3, 21), shl(f_units, 23)))),
+        bitOr(shl(reg_f, 13), bitOr(shl(saved_gpr_cnt, 16), bitOr(shl(3, 21), shl(f_units, 23)))),
       ),
     );
     pdata = push_u32_le(push_u32_le([], begin_rva), packed);
@@ -224,25 +269,7 @@ emit_win_arm64_seh(
       xdata: [],
     )
   } else {
-    // Full ARM64 `.xdata` unwind bytecodes: set_fp (0xE1), save_regp, save_fregp, alloc, save_fplr_x, end
-    // (0xE4).
-    c0 = [225];
-    c1 = loop k {
-      initial .b = c0;
-      while k * 2 < saved_gpr_cnt;
-      xr = k * 2;
-      z = bitAnd(k * 2 + 2, 63);
-      b' = b.push(bitOr(200, bitAnd(shr(xr, 2), 3))).push(bitOr(shl(bitAnd(xr, 3), 6), z));
-    }.b;
-    fp_z0 = 2 + (saved_gpr_cnt + 1) div 2 * 2;
-    c2 = loop k {
-      initial .b = c1;
-      while k * 2 < saved_fp_cnt;
-      xr = k * 2;
-      z = bitAnd(fp_z0 + k * 2, 63);
-      b' = b.push(bitOr(216, bitAnd(shr(xr, 2), 1))).push(bitOr(shl(bitAnd(xr, 3), 6), z));
-    }.b;
-    c3 = push_arm64_alloc_unwind(c2, frame_bytes).push(129).push(228);
+    c3 = build_arm64_xdata_codes(frame_bytes, saved_gpr_cnt, saved_fp_cnt, has_chkstk);
     pad_len = (c3.len + 3) div 4 * 4;
     padded = loop {
       initial .b = c3;
@@ -341,6 +368,49 @@ local push_uleb(buf: [int], val: int) -> [int] = if val <= 0 { buf.push(0) } els
   }.out
 };
 
+/// Synthesizes AArch64 DWARF CFI metadata with 16-byte aligned `fp_base` and exact factored offsets.
+local emit_dwarf_cfi_arm64(saved_gprs: [int], saved_vecs: [int], frame_bytes: int) -> CfiData {
+  cb_def = push_uleb([DW_CFA_DEF_CFA, 31], frame_bytes).push(DW_CFA_DEF_CFA_REGISTER).push(29);
+  cb_fp = push_uleb(cb_def.push(DW_CFA_OFFSET_BASE + 29), if frame_bytes >= 8 then frame_bytes div 8 else 0);
+  cb0 = push_uleb(
+    cb_fp.push(DW_CFA_OFFSET_BASE + 30),
+    if frame_bytes >= 16 then (frame_bytes - 8) div 8 else 0,
+  );
+  st = loop i {
+    initial .regs: [int] = [29, 30];
+    initial .offs: [int] = [-frame_bytes, -frame_bytes + 8];
+    initial .cb = cb0;
+    while i < saved_gprs.len;
+    r = gi(saved_gprs, i, 19);
+    slot_off = 16 + i * 8;
+    fac = if frame_bytes >= slot_off then (frame_bytes - slot_off) div 8 else 0;
+    regs' = regs.push(r);
+    offs' = offs.push(-frame_bytes + slot_off);
+    cb' = push_uleb(cb.push(DW_CFA_OFFSET_BASE + bitAnd(r, 63)), fac);
+  };
+  fp_base = 16 + align_up(saved_gprs.len * 8, 16);
+  st2 = loop i {
+    initial .regs = st.regs;
+    initial .offs = st.offs;
+    initial .cb = st.cb;
+    while i < saved_vecs.len;
+    vr = 64 + gi(saved_vecs, i, 8);
+    slot_off = fp_base + i * 8;
+    fac = if frame_bytes >= slot_off then (frame_bytes - slot_off) div 8 else 0;
+    regs' = regs.push(vr);
+    offs' = offs.push(-frame_bytes + slot_off);
+    cb' = push_uleb(push_uleb(cb.push(DW_CFA_OFFSET_EXTENDED), vr), fac);
+  };
+  CfiData(
+    enabled: true,
+    cfa_reg: 29,
+    cfa_offset: frame_bytes,
+    saved_dwarf_regs: st2.regs,
+    saved_cfa_offs: st2.offs,
+    cfa_bytes: st2.cb,
+  )
+}
+
 /// Synthesizes DWARF CFI metadata for ELF64 / Mach-O 64 targets (disabled on Windows and Wasm32).
 emit_dwarf_cfi_data(spec: AbiSpec, saved_gprs: [int], saved_vecs: [int], frame_bytes: int) -> CfiData {
   if !spec.emit_dwarf_cfi {
@@ -373,37 +443,7 @@ emit_dwarf_cfi_data(spec: AbiSpec, saved_gprs: [int], saved_vecs: [int], frame_b
       saved_cfa_offs: st.offs,
       cfa_bytes: st.cb,
     )
-  } else if spec.isa_id == ISA_AARCH64 {
-    cb0 = push_uleb([DW_CFA_DEF_CFA, 31], frame_bytes).push(DW_CFA_DEF_CFA_REGISTER).push(29);
-    st = loop i {
-      initial .regs: [int] = [29, 30];
-      initial .offs: [int] = [-frame_bytes, -frame_bytes + 8];
-      initial .cb = cb0;
-      while i < saved_gprs.len;
-      r = gi(saved_gprs, i, 19);
-      regs' = regs.push(r);
-      offs' = offs.push(-frame_bytes + 16 + i * 8);
-      cb' = push_uleb(cb.push(DW_CFA_OFFSET_BASE + bitAnd(r, 63)), 2 + i);
-    };
-    st2 = loop i {
-      initial .regs = st.regs;
-      initial .offs = st.offs;
-      initial .cb = st.cb;
-      while i < saved_vecs.len;
-      vr = 64 + gi(saved_vecs, i, 8);
-      regs' = regs.push(vr);
-      offs' = offs.push(-frame_bytes + 16 + saved_gprs.len * 8 + i * 8);
-      cb' = push_uleb(push_uleb(cb.push(DW_CFA_OFFSET_EXTENDED), vr), 2 + saved_gprs.len + i);
-    };
-    CfiData(
-      enabled: true,
-      cfa_reg: 29,
-      cfa_offset: frame_bytes,
-      saved_dwarf_regs: st2.regs,
-      saved_cfa_offs: st2.offs,
-      cfa_bytes: st2.cb,
-    )
-  } else {
+  } else if spec.isa_id == ISA_AARCH64 { emit_dwarf_cfi_arm64(saved_gprs, saved_vecs, frame_bytes) } else {
     CfiData(
       enabled: false,
       cfa_reg: -1,

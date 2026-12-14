@@ -276,6 +276,7 @@ fn push_ctrl_subexprs(ast: &AstArena, expr: &Expr, out: &mut Vec<(ExprId, Option
                 out.push((g.iter, None));
             }
         }
+        Expr::Remap(r) => r.for_each_child_expr_rev(|c| out.push((c, None))),
         _ => {}
     }
 }

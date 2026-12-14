@@ -5,10 +5,10 @@
   "bfsLevel": 3,
   "anchor": "#tensors-ad",
   "title": "Exact Calculus & Automatic Differentiation",
-  "summary": "Differentiate ordinary Zed functions with the built-in `derivative`, or carry slopes by hand with dual numbers — both give exact slopes with zero approximation error.",
+  "summary": "Differentiate ordinary Zed functions symbolically with `derivative` or use built-in first- and second-order automatic differentiation (`grad`, `jvp`, `vjp`, `hvp`) — exact slopes and curvature with zero approximation error.",
   "highlights": [
-    "`derivative(f)` produces the exact derivative function — no step size to tune, no rounding from finite differences.",
-    "Dual numbers carry a value and its slope together through every operation — the idea behind automatic differentiation.",
+    "`derivative(f)` differentiates symbolically at compile time, while `grad`, `jvp`, `vjp`, and `hvp` provide forward-, reverse-, and second-order automatic differentiation.",
+    "Zero step-size tuning and zero finite-difference rounding: forward tangents (`jvp`), reverse adjoints (`vjp` / `grad`), and Hessian-vector products (`hvp`) agree bit for bit.",
     "Explore the memory-layout visualizer below to see how Zed arranges tensors to avoid GPU memory-bank conflicts."
   ],
   "prerequisites": [
@@ -21,12 +21,12 @@
   ],
   "sections": [
     {
-      "heading": "Two Ways to Get an Exact Slope",
-      "body": "For `f(x) = 3x² + 2x + 1`, the derivative is `6x + 2`. The first tab uses Zed's built-in `derivative(f)`, which differentiates the function symbolically while compiling, and shows the hand-derived `6x + 2` next to it. The second tab carries a \"tangent\" next to every value and applies the product rule (`d(u × v) = u × dv + v × du`) step by step — that is how automatic differentiation works inside. All three always agree, exactly.",
+      "heading": "Symbolic Calculus plus Built-In `grad`, `jvp`, `vjp` & `hvp`",
+      "body": "For `f(x) = 3x² + 2x + 1`, the derivative is `6x + 2`. The first tab uses Zed's built-in symbolic `derivative(f)`. The second tab exercises Zed's built-in automatic differentiation operators directly on a two-parameter loss `L(w, b) = 3w² + b²`: reverse-mode `grad` and `vjp`, forward-mode `jvp` (Jacobian-vector product), and second-order `hvp` (Hessian-vector curvature). The third tab opens the hood to show forward-mode dual numbers written by hand.",
       "keyPoints": [
-        "Slide `x` and compare the slope outputs: they never differ.",
-        "Finite differences like `(f(x + h) - f(x)) / h` are only approximations; both methods here are exact.",
-        "Change `f` in the editor (for example, add `+ x * x * x`) and watch `derivative(f)` keep up — the hand-written dual version would need rewriting!"
+        "Slide `w` and `b` in the second tab: `grad` and `vjp` produce identical partial derivatives (`6w, 2b`), while `hvp` gives exact curvature (`6`) along `(1, 0)`.",
+        "Finite differences like `(f(x + h) - f(x)) / h` suffer from cancellation error; `derivative`, `grad`, `jvp`, `vjp`, and `hvp` are exact.",
+        "Change `f` or `loss` in the editor and watch every derivative and Hessian-vector product update live!"
       ]
     }
   ],
@@ -37,10 +37,22 @@
       "id": "ad-builtin-vs-dual",
       "title": "Built-in derivative",
       "description": "Evaluates f(x) = 3x² + 2x + 1 and its exact slope with the built-in `derivative`.",
-      "code": "//@control x slider min=-5 max=10 step=1 label=\"Evaluation point x\"\n//@output value number label=\"f(x) = 3x² + 2x + 1\"\n//@output slope number label=\"f'(x) from derivative(f)\"\n//@output byHand number label=\"6x + 2, worked out by hand\"\nf(x: f64) -> f64 = 3.0 * x * x + 2.0 * x + 1.0;\n\nmain() = {\n  x = 3;\n  .value = f(f64(x));\n  // No step size, no approximation: `derivative` returns the exact derivative function.\n  .slope = derivative(f)(f64(x));\n  .byHand = 6 * x + 2;\n};",
+      "code": "//@control x slider min=-5 max=10 step=1 label=\"Evaluation point x\"\n//@output value number label=\"f(x) = 3x² + 2x + 1\"\n//@output slope number label=\"f'(x) from derivative(f)\"\n//@output byHand number label=\"6x + 2, worked out by hand\"\nf(x: f64) -> f64 = 3.0 * x * x + 2.0 * x + 1.0;\n\nx = 3;\n.value = f(f64(x));\n// No step size, no approximation: `derivative` returns the exact derivative function.\n.slope = derivative(f)(f64(x));\n.byHand = 6 * x + 2;",
       "expectedOutput": "record:{value=f64:0x4041000000000000,slope=f64:0x4034000000000000,byHand=int:20}",
       "expectedTypes": [
-        "main: () -> {| byHand: 20, slope: f64, value: f64 |}"
+        "result: {| byHand: 20, slope: f64, value: f64 |}"
+      ]
+    },
+    {
+      "mode": "executable",
+      "parityCheck": false,
+      "id": "ad-grad-jvp-vjp-hvp",
+      "title": "Built-in grad, jvp, vjp & hvp",
+      "description": "First- and second-order automatic differentiation on `loss(w, b) = 3w² + b²`: reverse gradient (`grad`, `vjp`), forward tangent (`jvp`), and Hessian-vector curvature (`hvp`).",
+      "code": "//@control w slider min=-5 max=5 step=1 label=\"Weight w\"\n//@control b slider min=-5 max=5 step=1 label=\"Bias b\"\n//@output lossVal number label=\"loss(w, b) = 3w² + b²\" digits=2\n//@output gradW number label=\"grad(loss) ∂L/∂w\" digits=2\n//@output jvpSlope number label=\"jvp tangent along (1, 1)\" digits=2\n//@output vjpW number label=\"vjp adjoint ∂L/∂w\" digits=2\n//@output hvpCurv number label=\"hvp curvature along (1, 0)\" digits=2\nloss(w: f64, b: f64) -> f64 = 3.0 * w * w + b * b;\n\nw = 2;\nb = 5;\nwf = f64(w);\nbf = f64(b);\ng = grad(loss)(wf, bf);\nfwd = jvp(loss)(wf, bf, 1.0, 1.0);\nrev = vjp(loss)(wf, bf, 1.0);\nhess = hvp(loss)(wf, bf, 1.0, 0.0);\n.lossVal = fwd[0];\n.gradW = g[0];\n.jvpSlope = fwd[1];\n.vjpW = rev[1][0];\n.hvpCurv = hess[0];",
+      "expectedOutput": "record:{lossVal=f64:0x4042800000000000,gradW=f64:0x4028000000000000,jvpSlope=f64:0x4036000000000000,vjpW=f64:0x4028000000000000,hvpCurv=f64:0x4018000000000000}",
+      "expectedTypes": [
+        "result: {| gradW: f64, hvpCurv: f64, jvpSlope: f64, lossVal: f64, vjpW: f64 |}"
       ]
     },
     {
@@ -49,10 +61,10 @@
       "id": "ad-dual-number-jvp",
       "title": "Dual numbers by hand",
       "description": "The same slope computed with hand-written dual numbers — the idea inside automatic differentiation.",
-      "code": "//@control x slider min=0 max=10 step=1 label=\"Evaluation point x\"\n//@control returnSlope checkbox label=\"Show the slope f'(x) instead of f(x)\"\n//@output result number label=\"Evaluated value\"\n// Forward-mode automatic differentiation by hand: carry a slope (tan) next to every value.\ndualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  .val = aVal * bVal;\n  .tan = aVal * bTan + aTan * bVal;\n}\n\nevalQuadratic(x: int) {\n  sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  .val = 3 * sq.val + 2 * x + 1;\n  .tan = 3 * sq.tan + 2;\n}\n\nmain() -> int = {\n  x = 3;\n  returnSlope = true;\n  d = evalQuadratic(x:);\n  if returnSlope then d.tan else d.val\n};",
+      "code": "//@control x slider min=0 max=10 step=1 label=\"Evaluation point x\"\n//@control returnSlope checkbox label=\"Show the slope f'(x) instead of f(x)\"\n//@output result number label=\"Evaluated value\"\n// Forward-mode automatic differentiation by hand: carry a slope (tan) next to every value.\ndualMul(aVal: int, aTan: int, bVal: int, bTan: int) {\n  .val = aVal * bVal;\n  .tan = aVal * bTan + aTan * bVal;\n}\n\nevalQuadratic(x: int) {\n  sq = dualMul(aVal: x, aTan: 1, bVal: x, bTan: 1);\n  .val = 3 * sq.val + 2 * x + 1;\n  .tan = 3 * sq.tan + 2;\n}\n\nx = 3;\nreturnSlope = true;\nd = evalQuadratic(x:);\nif returnSlope then d.tan else d.val",
       "expectedOutput": "int:20",
       "expectedTypes": [
-        "main: () -> int"
+        "result: int"
       ]
     }
   ],
@@ -63,7 +75,7 @@
       "prompt": "Move `x` to 5 and confirm that `derivative(f)` and the hand-derived formula both give `6 × 5 + 2 = 32`.",
       "hint": "The value is f(5) = 75 + 10 + 1 = 86.",
       "mode": "executable",
-      "tryCode": "//@control x slider min=-5 max=10 step=1 label=\"Evaluation point x\"\n//@output value number label=\"f(x) = 3x² + 2x + 1\"\n//@output slope number label=\"f'(x) from derivative(f)\"\n//@output byHand number label=\"6x + 2, worked out by hand\"\nf(x: f64) -> f64 = 3.0 * x * x + 2.0 * x + 1.0;\n\nmain() = {\n  x = 5;\n  .value = f(f64(x));\n  // No step size, no approximation: `derivative` returns the exact derivative function.\n  .slope = derivative(f)(f64(x));\n  .byHand = 6 * x + 2;\n};",
+      "tryCode": "//@control x slider min=-5 max=10 step=1 label=\"Evaluation point x\"\n//@output value number label=\"f(x) = 3x² + 2x + 1\"\n//@output slope number label=\"f'(x) from derivative(f)\"\n//@output byHand number label=\"6x + 2, worked out by hand\"\nf(x: f64) -> f64 = 3.0 * x * x + 2.0 * x + 1.0;\n\nx = 5;\n.value = f(f64(x));\n// No step size, no approximation: `derivative` returns the exact derivative function.\n.slope = derivative(f)(f64(x));\n.byHand = 6 * x + 2;",
       "expectedOutput": "record:{value=f64:0x4055800000000000,slope=f64:0x4040000000000000,byHand=int:32}"
     }
   ],

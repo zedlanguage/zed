@@ -1,5 +1,7 @@
 //! Zero-dependency RFC 8259 JSON formatting and Zed value surface/canonical renderers.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -7,6 +9,8 @@ use zed_diag::{DiagDoc, Severity, render_plain_batch};
 use zed_intern::Interner;
 use zed_kernel::Value;
 use zed_span::SourceMap;
+
+use crate::inspect::{InspectionReport, push_inspection_fields};
 
 pub fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
@@ -254,8 +258,9 @@ pub fn encode_success(
     warnings: &[DiagDoc],
     sources: &SourceMap,
     interner: &Interner,
+    inspection: &InspectionReport,
 ) -> String {
-    let mut out = String::with_capacity(512);
+    let mut out = String::with_capacity(1024);
     out.push_str("{\"ok\":true,\"value\":");
     push_json_str(&mut out, &format_surface(val, interner));
     out.push_str(",\"canonical\":");
@@ -285,6 +290,7 @@ pub fn encode_success(
     }
     out.push_str("],\"diagnostics\":");
     push_diagnostics(&mut out, warnings, sources);
+    push_inspection_fields(&mut out, inspection);
     out.push('}');
     out
 }

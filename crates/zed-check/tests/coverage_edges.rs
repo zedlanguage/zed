@@ -137,7 +137,7 @@ bytes_cat(a: Bytes, b: Bytes) -> Bytes = a ++ b;
 arr_cat(a: [int], b: [bool]) -> [int | bool] = a ++ b;
 
 pow_const() -> 8 = 2 ^ 3;
-pow_unbounded(a: int, b: int) -> int = a ^ b;
+pow_unbounded(a: int, b: int) -> int | #invalid = a ^ b;
 
 range_bubble(x: int, y: int) -> Range(int) | #divByZero = (x / y)..=10;
 unary_only_atom() -> #err = -#err;

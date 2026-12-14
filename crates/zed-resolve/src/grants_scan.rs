@@ -1,6 +1,6 @@
 //! Iterative AST capability and call-edge scanner backing [`crate::grants`].
 
-use zed_intern::{StringInterner, SymId};
+use zed_intern::StringInterner;
 use zed_span::Span;
 use zed_syntax::ast::{
     AstArena, CallArg, Decl, DeclId, Expr, ExprId, IndexKey, InitTarget, RecordField, Stmt, StmtId,
@@ -9,9 +9,9 @@ use zed_syntax::ast::{
 
 use crate::grants::DirectCapabilityUse;
 use crate::grants_caps::{
-    are_all_user_defs, builtin_call_capability, check_push_target_cap, collect_annot_caps,
-    decl_display_name, facet_port_capability, has_any_user_def, is_shadowed_by_user,
-    is_zero_arg_pmu_builtin, port_member_capability, receiver_is_ambient_port,
+    are_all_user_defs, check_push_target_cap, collect_annot_caps, decl_display_name,
+    facet_port_capability, has_any_user_def, is_shadowed_by_user, is_zero_arg_pmu_builtin,
+    maybe_record_builtin_cap, port_member_capability, receiver_is_ambient_port,
     record_resolution_callees, record_with_facet_cap, unwrap_decl_annots,
 };
 use crate::lookup::{ResolvedWorkspace, UnitResolution};
@@ -236,7 +236,7 @@ fn resolve_expr_shadowing(
     let (Some(ures), Some(ws)) = (ctx.unit_res, ctx.workspace) else {
         return false;
     };
-    let allow_method = matches!(expr, Expr::MethodCall { .. });
+    let allow_method = matches!(expr, Expr::MethodCall { .. } | Expr::MutMethodCall { .. });
     if let Some(set_id) = ures.expr_ufcs_set(id)
         && let Some(set) = ws.overloads.get(set_id)
     {
@@ -267,16 +267,7 @@ fn step_scan_expr(
             maybe_record_builtin_cap(*sym, shadowed_by_user, span, ctx.interner, caps);
         }
         Expr::Call { callee: base, args } | Expr::WithFacet { base, args, .. } => {
-            if let Expr::WithFacet { facet, .. } = expr {
-                record_with_facet_cap(ctx.arena, *facet, args, span, ctx.interner, caps);
-            }
-            scan_call_args(ctx, id, args, caps, callees, work);
-            let skip_pmu = matches!(expr, Expr::Call { .. })
-                && !args.is_empty()
-                && skip_zero_arg_pmu_callee(ctx, *base, callees);
-            if !skip_pmu {
-                work.push(ScanWork::Expr(*base));
-            }
+            scan_call_or_facet(ctx, id, expr, *base, args, span, caps, callees, work);
         }
         Expr::MethodCall {
             receiver,
@@ -334,6 +325,33 @@ fn step_scan_expr(
         Expr::Remap(r) => r.for_each_child_expr_rev(|e| work.push(ScanWork::Expr(e))),
         Expr::Record(fields) => scan_record_fields(ctx, id, fields, caps, callees, work),
         other => push_expr_children(other, work),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "call/with-facet scanner records capability uses and enqueues args/callee"
+)]
+fn scan_call_or_facet(
+    ctx: &ScanCtx<'_>,
+    id: ExprId,
+    expr: &Expr,
+    base: ExprId,
+    args: &[CallArg],
+    span: Span,
+    caps: &mut Vec<DirectCapabilityUse>,
+    callees: &mut Vec<DefId>,
+    work: &mut Vec<ScanWork>,
+) {
+    if let Expr::WithFacet { facet, .. } = expr {
+        record_with_facet_cap(ctx.arena, *facet, args, span, ctx.interner, caps);
+    }
+    scan_call_args(ctx, id, args, caps, callees, work);
+    let skip_pmu = matches!(expr, Expr::Call { .. })
+        && !args.is_empty()
+        && skip_zero_arg_pmu_callee(ctx, base, callees);
+    if !skip_pmu {
+        work.push(ScanWork::Expr(base));
     }
 }
 
@@ -432,22 +450,6 @@ fn skip_zero_arg_pmu_callee(ctx: &ScanCtx<'_>, base: ExprId, callees: &mut Vec<D
         return true;
     }
     false
-}
-
-fn maybe_record_builtin_cap(
-    sym: SymId,
-    shadowed_by_user: bool,
-    span: Span,
-    interner: &StringInterner,
-    caps: &mut Vec<DirectCapabilityUse>,
-) {
-    if !shadowed_by_user && let Some(cap) = builtin_call_capability(interner.resolve_or_empty(sym))
-    {
-        caps.push(DirectCapabilityUse {
-            capability: cap,
-            span,
-        });
-    }
 }
 
 fn push_expr_children(expr: &Expr, work: &mut Vec<ScanWork>) {

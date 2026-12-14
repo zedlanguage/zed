@@ -1,6 +1,8 @@
 //! Import-graph population, prelude selection, multi-unit resolution, and
 //! transitive capability grant checking for [`super`].
 
+#![forbid(unsafe_code)]
+
 use zed_resolve::{
     GrantPolicy, PackageManifest, PreludeConfig, ResolvedWorkspace, UnitGraph, UnitId,
     WorkspaceUnitInput, extract_all_imports_from_ast, extract_imports_from_ast,

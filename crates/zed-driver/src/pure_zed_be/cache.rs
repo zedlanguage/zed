@@ -74,37 +74,30 @@ pub(crate) fn discover_pure_zed_root_ordered(
             return fs::canonicalize(&cand).map_err(be_io);
         }
         return Err(PureZedBeError::CompilerNotFound(format!(
-            concat!(
-                "{} `{}` does not contain `zed/selfhost/stage1_driver/main.zed` ",
-                "and `zed/backend/x64_full/elf64.zed`"
-            ),
-            ENV_PURE_ZED_ROOT,
+            "{ENV_PURE_ZED_ROOT} `{}` does not contain `zed/selfhost/stage1_driver/main.zed` and `zed/backend/x64_full/elf64.zed`",
             cand.display()
         )));
     }
-    if prefer_cwd_opt_in
-        && let Some(cwd) = cwd_fallback
-        && let Some(found) = find_root_in_ancestors(cwd)
-    {
-        return Ok(found);
-    }
-    for seed in trusted_seeds {
+    let ordered: Vec<&Path> = if prefer_cwd_opt_in {
+        cwd_fallback
+            .into_iter()
+            .chain(trusted_seeds.iter().map(PathBuf::as_path))
+            .collect()
+    } else {
+        trusted_seeds
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(cwd_fallback)
+            .collect()
+    };
+    for seed in ordered {
         if let Some(found) = find_root_in_ancestors(seed) {
             return Ok(found);
         }
     }
-    if !prefer_cwd_opt_in
-        && let Some(cwd) = cwd_fallback
-        && let Some(found) = find_root_in_ancestors(cwd)
-    {
-        return Ok(found);
-    }
     Err(PureZedBeError::CompilerNotFound(
-        concat!(
-            "could not locate `zed/selfhost/stage1_driver` root; ",
-            "set ZED_PURE_ZED_ROOT or ZED_PURE_ZED_BACKEND_BIN"
-        )
-        .to_owned(),
+        "could not locate `zed/selfhost/stage1_driver` root; set ZED_PURE_ZED_ROOT or ZED_PURE_ZED_BACKEND_BIN"
+            .to_owned(),
     ))
 }
 
@@ -217,34 +210,25 @@ pub(crate) fn discover_or_build_compiler_at_root(
     let stage2_bin = cache_dir.join(format!("stage2-{short}"));
     let stage1_bin = cache_dir.join(format!("stage1-{short}"));
 
+    let mk_info = |compiler_bin, origin| PureZedCompilerInfo {
+        compiler_bin,
+        origin,
+        fingerprint: fp.clone(),
+        rt_shim_path: rt_shim_path.clone(),
+    };
     if require_verified_or_absent(&stage2_bin)? {
-        return Ok(PureZedCompilerInfo {
-            compiler_bin: stage2_bin,
-            origin: PureZedCompilerOrigin::CachedStage2,
-            fingerprint: fp,
-            rt_shim_path,
-        });
+        return Ok(mk_info(stage2_bin, PureZedCompilerOrigin::CachedStage2));
     }
     let stage1_cached = require_verified_or_absent(&stage1_bin)?;
     if !config.bootstrap_stage2 && stage1_cached {
-        return Ok(PureZedCompilerInfo {
-            compiler_bin: stage1_bin,
-            origin: PureZedCompilerOrigin::CachedStage1,
-            fingerprint: fp,
-            rt_shim_path,
-        });
+        return Ok(mk_info(stage1_bin, PureZedCompilerOrigin::CachedStage1));
     }
     let ws_tmp = stage_combined_compiler_workspace(root)?;
     if !stage1_cached {
         build_and_install_stage1(&ws_tmp.dir, &cache_dir, &stage1_bin, config)?;
     }
     if !config.bootstrap_stage2 {
-        return Ok(PureZedCompilerInfo {
-            compiler_bin: stage1_bin,
-            origin: PureZedCompilerOrigin::BuiltStage1,
-            fingerprint: fp,
-            rt_shim_path,
-        });
+        return Ok(mk_info(stage1_bin, PureZedCompilerOrigin::BuiltStage1));
     }
     bootstrap_and_install_stage2(
         &stage1_bin,
@@ -254,12 +238,10 @@ pub(crate) fn discover_or_build_compiler_at_root(
         &stage2_bin,
         config,
     )?;
-    Ok(PureZedCompilerInfo {
-        compiler_bin: stage2_bin,
-        origin: PureZedCompilerOrigin::BootstrappedStage2,
-        fingerprint: fp,
-        rt_shim_path,
-    })
+    Ok(mk_info(
+        stage2_bin,
+        PureZedCompilerOrigin::BootstrappedStage2,
+    ))
 }
 
 fn require_verified_or_absent(bin_path: &Path) -> Result<bool, PureZedBeError> {
@@ -274,20 +256,25 @@ fn require_verified_or_absent(bin_path: &Path) -> Result<bool, PureZedBeError> {
 }
 
 fn resolve_explicit_override(path: PathBuf) -> Result<PureZedCompilerInfo, PureZedBeError> {
+    resolve_explicit_override_with(path, env_nonempty_path(ENV_PURE_ZED_RT_SHIM))
+}
+
+pub(crate) fn resolve_explicit_override_with(
+    path: PathBuf,
+    rt_shim_env: Option<PathBuf>,
+) -> Result<PureZedCompilerInfo, PureZedBeError> {
     if !is_executable_file(&path) {
         return Err(PureZedBeError::CompilerNotFound(format!(
             "explicit pure-zed compiler override `{}` does not exist or is not executable",
             path.display()
         )));
     }
-    let rt_shim_path = env_nonempty_path(ENV_PURE_ZED_RT_SHIM)
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            discover_pure_zed_root()
-                .ok()
-                .map(|r| r.join("zed/selfhost/stage1_driver/rt_shim.c"))
-                .filter(|p| p.is_file())
-        });
+    let rt_shim_path = rt_shim_env.filter(|p| p.is_file()).or_else(|| {
+        discover_pure_zed_root()
+            .ok()
+            .map(|r| r.join("zed/selfhost/stage1_driver/rt_shim.c"))
+            .filter(|p| p.is_file())
+    });
     Ok(PureZedCompilerInfo {
         compiler_bin: path,
         origin: PureZedCompilerOrigin::EnvOverride,
@@ -296,9 +283,26 @@ fn resolve_explicit_override(path: PathBuf) -> Result<PureZedCompilerInfo, PureZ
     })
 }
 
-fn env_nonempty_path(name: &str) -> Option<PathBuf> {
-    let v = std::env::var_os(name)?;
+pub(crate) fn nonempty_path_from_os(v: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let v = v?;
     (!v.is_empty()).then(|| PathBuf::from(v))
+}
+
+fn env_nonempty_path(name: &str) -> Option<PathBuf> {
+    nonempty_path_from_os(std::env::var_os(name))
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_cache_dir_with(
+    config: &PureZedConfig,
+    env_cache: Option<PathBuf>,
+) -> PathBuf {
+    config
+        .cache_dir
+        .clone()
+        .or(env_cache)
+        .or_else(|| resolve_default_private_dir(None, "pure-be", "zed-pure-be-cache").ok())
+        .unwrap_or_else(|| std::env::temp_dir().join("zed-pure-be-cache"))
 }
 
 pub(crate) fn resolve_and_ensure_cache_dir(
@@ -413,24 +417,24 @@ pub(crate) fn stage1_port_caps(roots: &[&str]) -> PortCaps {
 }
 
 pub(crate) fn stage1_port_caps_scoped(read_roots: &[&Path], write_roots: &[&Path]) -> PortCaps {
-    let mut caps = PortCaps::stdio();
-    for root in read_roots {
-        if let Some(s) = root.to_str()
-            && s != "/"
-            && let Ok(next) = caps.clone().allow_read(s)
+    let add = |mut caps: PortCaps, roots: &[&Path], write: bool| {
+        for s in roots
+            .iter()
+            .filter_map(|r| r.to_str())
+            .filter(|&s| s != "/")
         {
-            caps = next;
+            let res = if write {
+                caps.clone().allow_write(s)
+            } else {
+                caps.clone().allow_read(s)
+            };
+            if let Ok(c) = res {
+                caps = c;
+            }
         }
-    }
-    for root in write_roots {
-        if let Some(s) = root.to_str()
-            && s != "/"
-            && let Ok(next) = caps.clone().allow_write(s)
-        {
-            caps = next;
-        }
-    }
-    caps
+        caps
+    };
+    add(add(PortCaps::stdio(), read_roots, false), write_roots, true)
 }
 
 pub(crate) fn bootstrap_and_install_stage2(
@@ -449,12 +453,7 @@ pub(crate) fn bootstrap_and_install_stage2(
     let entry_c = stage_tmp.dir.join("s2_cli_entry.c");
     fs::write(
         &entry_c,
-        concat!(
-            "#include <stdint.h>\n",
-            "extern void s1_init_argv(int argc, char **argv);\n",
-            "extern int64_t zed_main(int64_t m);\n",
-            "int main(int argc, char **argv) { s1_init_argv(argc, argv); return (int)zed_main(0); }\n",
-        ),
+        "#include <stdint.h>\nextern void s1_init_argv(int argc, char **argv);\nextern int64_t zed_main(int64_t m);\nint main(int argc, char **argv) { s1_init_argv(argc, argv); return (int)zed_main(0); }\n",
     )
     .map_err(be_io)?;
     let tmp_exe = stage_tmp.dir.join("stage2");
@@ -469,9 +468,7 @@ pub(crate) fn bootstrap_and_install_stage2(
     if config.linker == zed_codegen::LinkerKind::Lld {
         cmd.arg("-fuse-ld=lld");
     }
-    cmd.arg(&entry_c)
-        .arg(rt_shim)
-        .arg(&s2_obj)
+    cmd.args([entry_c.as_path(), rt_shim, s2_obj.as_path()])
         .arg("-o")
         .arg(&tmp_exe);
     link::run_tool_checked(&mut cmd)?;

@@ -107,7 +107,7 @@ proto_encode_len_field(field_num: int, payload: [int]) -> [int]
   | #protoInvalidTag
   | #protoInvalidWireType
   | #protoVarintOverflow {
-  tag = proto_make_tag(field_num, 2) else #protoInvalidTag -> -1 else #protoInvalidWireType -> -2;
+  tag = proto_make_tag(field_num, 2) else #protoInvalidTag -> -1, #protoInvalidWireType -> -2;
   if tag == -1 { #protoInvalidTag } else if tag == -2 { #protoInvalidWireType } else {
     tb = proto_encode_varint(tag) else #protoVarintOverflow -> [];
     lb = proto_encode_varint(payload.len()) else #protoVarintOverflow -> [];
@@ -122,8 +122,8 @@ proto_encode_len_field(field_num: int, payload: [int]) -> [int]
 struct ProtoScanStep { next: int = 0, e: int = 0 }
 
 proto_decode_varint_tagged(buf: [int], off: int) -> ProtoVarint = proto_decode_varint(buf, off)
-  else #protoTruncated -> ProtoVarint(value: -1, next_off: -1)
-  else #protoVarintOverflow -> ProtoVarint(value: -2, next_off: -2);
+  else #protoTruncated -> ProtoVarint(value: -1, next_off: -1),
+    #protoVarintOverflow -> ProtoVarint(value: -2, next_off: -2);
 
 // Iteratively skips nested Protobuf groups (depth cap 64); returns `ProtoScanStep.e`:
 // `0=ok, 1=truncated, 2=invalid/mismatched tag, 3=bad wire type, 4=varint overflow, 5=depth exceeded`.

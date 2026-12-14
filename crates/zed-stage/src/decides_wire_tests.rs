@@ -273,3 +273,67 @@ main() -> int = 0;
     assert!(!is_left_identity_law(&non_bin, b));
     Ok(())
 }
+
+#[test]
+fn decides_wire_empty_summary_and_implicit_theory_reflect() -> TestRes {
+    let empty_src = r#"
+@theory
+interface EmptyT(T) {
+    op: (T, T) -> T,
+    law idem(a: T) = op(a, a) == a,
+}
+main() -> int = 1;
+"#;
+    let mut syms = Interner::new();
+    let unit = compile_unit_interleaved(FileId(0), empty_src, &mut syms, StageLimits::default())?;
+    assert!(unit.staging.decides.is_none());
+
+    let reflect_src = r#"
+@theory
+interface Semi2(T) {
+    op: (T, T) -> T,
+    law assoc(a: T, b: T, c: T) = op(op(a, b), c) == op(a, op(b, c)),
+}
+@decides(theory: "Semi2", strategy: #monoid_flatten)
+norm_s2(x: int) -> bool = x == x;
+op(a: int, b: int) -> int = a + b;
+law refl_implicit(a: int, b: int, c: int) = op(op(a, b), c) == op(a, op(b, c)) proof {
+    #reflect("norm_s2")
+}
+main() -> int = 1;
+"#;
+    let mut syms2 = Interner::new();
+    let mut unit2 =
+        compile_unit_interleaved(FileId(0), reflect_src, &mut syms2, StageLimits::default())?;
+    let dec = unit2
+        .staging
+        .decides
+        .as_deref()
+        .ok_or_else(|| format!("missing decides summary: {:?}", unit2.typed.diags))?;
+    assert!(!dec.reflection_verdicts.is_empty());
+    if let Some(th) = unit2.typed.theories.as_deref_mut()
+        && let Some(&(tname, tid, tdig)) = th.theories.first()
+    {
+        th.models.push(zed_check::theories_wire::WiredModelEntry {
+            model_name: syms2.intern("M"),
+            theory_name: tname,
+            theory_id: tid,
+            impl_digest: zed_hash::Digest::ZERO,
+            span: zed_span::Span::synthetic(),
+            report: zed_check::theories::ConformanceReport {
+                theory: tid,
+                caller_boundary: zed_check::theories::CallerProofBoundary {
+                    theory_interface_digest: tdig,
+                },
+                model_cache_key_digest: zed_hash::Digest::ZERO,
+                verified_ops: 0,
+                verified_erased_preds: 0,
+                verified_laws: 0,
+                min_law_grade: zed_check::theories::TheoryEvidenceGrade::Proved,
+                cache_hit: false,
+            },
+        });
+    }
+    run_unit_decides(&mut unit2, &mut syms2, StageLimits::default());
+    Ok(())
+}

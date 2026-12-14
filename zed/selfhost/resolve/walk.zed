@@ -7,7 +7,7 @@
 
 import resolve.deps.arr.{get_int};
 
-import resolve.deps.ast.{ast_decl, ast_decl_span};
+import resolve.deps.ast.{ast_decl, ast_decl_span, ast_expr};
 
 import resolve.deps.ast_decl.{AstDeclIndexedDef};
 
@@ -255,12 +255,21 @@ local step_work_item(ctx: WalkCtx, item: Work, work: [Work]) -> (WalkCtx, [Work]
     (c1, work)
   },
   #workPropagateCall(call_id, callee) -> {
-    c1 = match ctx.expr_res.get(callee) {
-      #notFound -> ctx,
-      res -> {
-        should_prop = match res { #resSingle(_) -> true, #resOverload(_) -> true, _ -> false };
-        if should_prop { ctx with { expr_res = ctx.expr_res.set(call_id, res) } } else { ctx }
-      },
+    is_call_callee = match ast_expr(ctx.arena, callee) {
+      #exprCall(_) -> true,
+      #exprMethodCall(_) -> true,
+      #exprMutMethodCall(_) -> true,
+      #exprInfixCall(_) -> true,
+      _ -> false,
+    };
+    c1 = if is_call_callee { ctx } else {
+      match ctx.expr_res.get(callee) {
+        #notFound -> ctx,
+        res -> {
+          should_prop = match res { #resSingle(_) -> true, #resOverload(_) -> true, _ -> false };
+          if should_prop { ctx with { expr_res = ctx.expr_res.set(call_id, res) } } else { ctx }
+        },
+      }
     };
     (c1, work)
   },

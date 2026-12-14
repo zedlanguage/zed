@@ -72,22 +72,11 @@ pub(crate) fn dot_assign_error_to_diag(err: &SyntaxError) -> Option<SyntaxDiag> 
             outer_dot_span,
             inner_dot_span,
             span,
-        } => Some(dot_err(
-            "E_REDUNDANT_DOT_EXPOSURE",
+        } => Some(redundant_dot_diag(
             err,
+            *outer_dot_span,
+            *inner_dot_span,
             *span,
-            "redundant inner `.` inside whole-group dot-exposed destructuring",
-            "keep either whole-group `.(...)` / `.{...}` or per-element `.` markers, not both",
-            vec![
-                SyntaxRepair::single("remove redundant inner `.`", *inner_dot_span, "")
-                    .with_safety(SyntaxRepairSafety::FormatOnly),
-                SyntaxRepair::single(
-                    "remove outer whole-group `.` and expose per element",
-                    *outer_dot_span,
-                    "",
-                )
-                .with_safety(SyntaxRepairSafety::FormatOnly),
-            ],
         )),
         SyntaxError::EmptyDotExposure { dot_span, span } => Some(dot_err(
             "E_EMPTY_DOT_EXPOSURE",
@@ -106,8 +95,36 @@ pub(crate) fn dot_assign_error_to_diag(err: &SyntaxError) -> Option<SyntaxDiag> 
             span,
         } => Some(bare_else_diag(err, *else_span, *insert_pat_at, *span)),
         SyntaxError::HalfNamedArrow { span } => Some(half_named_arrow_diag(err, *span)),
+        SyntaxError::ChainedElse { else_span, span } => {
+            Some(chained_else_diag(err, *else_span, *span))
+        }
         _ => dot_assign_error_to_diag_rest(err),
     }
+}
+
+fn redundant_dot_diag(
+    err: &SyntaxError,
+    outer_dot_span: Span,
+    inner_dot_span: Span,
+    span: Span,
+) -> SyntaxDiag {
+    dot_err(
+        "E_REDUNDANT_DOT_EXPOSURE",
+        err,
+        span,
+        "redundant inner `.` inside whole-group dot-exposed destructuring",
+        "keep either whole-group `.(...)` / `.{...}` or per-element `.` markers, not both",
+        vec![
+            SyntaxRepair::single("remove redundant inner `.`", inner_dot_span, "")
+                .with_safety(SyntaxRepairSafety::FormatOnly),
+            SyntaxRepair::single(
+                "remove outer whole-group `.` and expose per element",
+                outer_dot_span,
+                "",
+            )
+            .with_safety(SyntaxRepairSafety::FormatOnly),
+        ],
+    )
 }
 
 fn half_named_arrow_diag(err: &SyntaxError, span: Span) -> SyntaxDiag {
@@ -119,6 +136,24 @@ fn half_named_arrow_diag(err: &SyntaxError, span: Span) -> SyntaxDiag {
         "name every parameter `(a: T, b: U) -> R` or leave every parameter unnamed `(T, U) -> R`",
         Vec::new(),
     )
+}
+
+fn chained_else_diag(err: &SyntaxError, else_span: Span, span: Span) -> SyntaxDiag {
+    let mut diag = dot_err(
+        "E_SYNTAX_CHAINED_ELSE",
+        err,
+        span,
+        "extra `else` clause on the same expression; combine failure arms into one `else`",
+        "write `e else #a -> ..., #b -> ...` (or `e else { #a -> ..., #b -> ... }` inside a `match` arm)",
+        Vec::new(),
+    );
+    if else_span != span {
+        diag.labels.push(SyntaxLabel::secondary(
+            else_span,
+            "chained `else` keyword here",
+        ));
+    }
+    diag
 }
 
 fn dot_assign_error_to_diag_rest(err: &SyntaxError) -> Option<SyntaxDiag> {

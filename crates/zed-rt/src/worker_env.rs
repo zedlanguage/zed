@@ -114,16 +114,31 @@ pub fn resolve_executor_workers(
     default_min: usize,
     default_max: usize,
 ) -> usize {
+    if work_items <= 1 {
+        return 1;
+    }
+    if requested > 0 {
+        return requested.clamp(1, MAX_HEARTBEAT_WORKERS);
+    }
+    if let Some(w) = ctx_override.filter(|&w| w > 0) {
+        return (w as usize).clamp(1, MAX_HEARTBEAT_WORKERS);
+    }
     let zt = std::env::var(ZED_THREADS_ENV).ok();
     let zw = std::env::var(ZED_RT_WORKERS_ENV).ok();
+    if let Some(w) = resolve_env_workers_from(zt.as_deref(), zw.as_deref()) {
+        return w.clamp(1, MAX_HEARTBEAT_WORKERS);
+    }
+    if work_items < min_quantum {
+        return 1;
+    }
     let avail = std::thread::available_parallelism()
         .map_or(default_min, NonZeroUsize::get)
         .max(1);
     resolve_executor_workers_from(
-        requested,
-        ctx_override,
-        zt.as_deref(),
-        zw.as_deref(),
+        0,
+        None,
+        None,
+        None,
         avail,
         work_items,
         min_quantum,

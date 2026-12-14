@@ -202,6 +202,9 @@ impl EvalSession<'_, '_> {
         };
         let mut callee_env = closure.captures;
         for (param, arg) in closure.params.into_iter().zip(args) {
+            if self.value_trace.is_some() {
+                self.trace_var_bind(param, &arg);
+            }
             callee_env.insert(param, arg);
         }
         if boundary.is_none() && memo_store.is_none() && tail_reaches_restore_env(frames) {
@@ -255,6 +258,9 @@ impl EvalSession<'_, '_> {
         };
         let mut callee_env = closure.captures;
         for (param, arg) in closure.params.into_iter().zip(args) {
+            if self.value_trace.is_some() {
+                self.trace_var_bind(param, &arg);
+            }
             callee_env.insert(param, arg);
         }
         let saved = std::mem::replace(&mut self.env, callee_env);

@@ -325,9 +325,7 @@ local is_valid_foreign_library_spec(lib: Utf8String) -> bool {
     if sc.bad { false } else if sc.slashes == 0 { sc.colons == 0 } else if (lib.byte_at(0)
       else #outOfBounds -> 0)
       != 47
-      || (lib.byte_at(n - 1) else #outOfBounds -> 0) == 47 {
-      false
-    } else {
+      || (lib.byte_at(n - 1) else #outOfBounds -> 0) == 47 { false } else {
       st = loop i {
         initial .seg_start = 1;
         initial .ok = true;

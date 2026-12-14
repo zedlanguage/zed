@@ -261,36 +261,42 @@ pub(crate) fn dispatch_block(
 ) {
     let mut saved: Vec<(SymId, Option<KeyExpr>)> = Vec::new();
     let mut steps: Vec<BlockStep> = Vec::new();
+    let mut effective_tail = tail;
     for &sid in stmts {
         match ctx.ast.stmt(sid) {
-            Some(Stmt::Bind { targets, value, .. }) if targets.len() == 1 => {
-                if let BindTarget::Name(sym) = targets[0] {
-                    saved.push((sym, locals.get(&sym).cloned()));
-                    steps.push(BlockStep::Single(sym, *value));
-                } else {
-                    steps.push(BlockStep::Discard(*value));
+            Some(Stmt::Return(ret_es)) => {
+                if let [ret_e] = ret_es.as_slice()
+                    && !expr_contains_return(ctx.ast, *ret_e)
+                {
+                    effective_tail = Some(*ret_e);
+                    break;
                 }
+                vals.push(opaque_empty());
+                return;
             }
             Some(Stmt::Bind { targets, value, .. }) => {
-                let mut names = Vec::new();
-                for t in targets {
-                    if let BindTarget::Name(sym) = t {
-                        saved.push((*sym, locals.get(sym).cloned()));
-                        names.push(*sym);
-                    }
+                if expr_contains_return(ctx.ast, *value) {
+                    vals.push(opaque_empty());
+                    return;
                 }
-                if names.is_empty() {
-                    steps.push(BlockStep::Discard(*value));
-                } else {
-                    steps.push(BlockStep::Multi(names, *value));
-                }
+                push_bind_step(targets, *value, locals, &mut saved, &mut steps);
             }
-            Some(Stmt::Expr(e)) => steps.push(BlockStep::Discard(*e)),
+            Some(Stmt::Expr(e)) => {
+                if expr_contains_return(ctx.ast, *e) {
+                    vals.push(opaque_empty());
+                    return;
+                }
+                steps.push(BlockStep::Discard(*e));
+            }
             _ => {}
         }
     }
+    if effective_tail.is_some_and(|t| expr_contains_return(ctx.ast, t)) {
+        vals.push(opaque_empty());
+        return;
+    }
     work.push(Frame::BlockRestore(saved));
-    if let Some(t) = tail {
+    if let Some(t) = effective_tail {
         work.push(Frame::Eval(t));
     } else {
         vals.push(opaque_empty());
@@ -310,5 +316,89 @@ pub(crate) fn dispatch_block(
                 work.push(Frame::Eval(val_expr));
             }
         }
+    }
+}
+
+fn push_bind_step(
+    targets: &[BindTarget],
+    value: ExprId,
+    locals: &FastHashMap<SymId, KeyExpr>,
+    saved: &mut Vec<(SymId, Option<KeyExpr>)>,
+    steps: &mut Vec<BlockStep>,
+) {
+    if targets.len() == 1 {
+        if let BindTarget::Name(sym) = targets[0] {
+            saved.push((sym, locals.get(&sym).cloned()));
+            steps.push(BlockStep::Single(sym, value));
+        } else {
+            steps.push(BlockStep::Discard(value));
+        }
+        return;
+    }
+    let mut names = Vec::new();
+    for t in targets {
+        if let BindTarget::Name(sym) = t {
+            saved.push((*sym, locals.get(sym).cloned()));
+            names.push(*sym);
+        }
+    }
+    if names.is_empty() {
+        steps.push(BlockStep::Discard(value));
+    } else {
+        steps.push(BlockStep::Multi(names, value));
+    }
+}
+
+/// Returns `true` iff `root` contains any `Stmt::Return` outside nested lambdas.
+fn expr_contains_return(ast: &zed_syntax::ast::AstArena, root: ExprId) -> bool {
+    let mut stack = vec![root];
+    let mut kids = Vec::new();
+    while let Some(eid) = stack.pop() {
+        let Some(expr) = ast.expr(eid) else { continue };
+        match expr {
+            Expr::Lambda { .. } => {}
+            Expr::Block { stmts, tail } => {
+                if let Some(t) = tail {
+                    stack.push(*t);
+                }
+                for &sid in stmts {
+                    if push_stmt_return_check(ast, sid, &mut stack) {
+                        return true;
+                    }
+                }
+            }
+            _ => {
+                kids.clear();
+                crate::effects::walk::push_non_block_children(expr, &mut kids);
+                stack.extend(kids.iter().copied());
+            }
+        }
+    }
+    false
+}
+
+fn push_stmt_return_check(
+    ast: &zed_syntax::ast::AstArena,
+    sid: StmtId,
+    stack: &mut Vec<ExprId>,
+) -> bool {
+    match ast.stmt(sid) {
+        Some(Stmt::Return(_)) => true,
+        Some(
+            Stmt::Bind { value, .. }
+            | Stmt::Initial { value, .. }
+            | Stmt::While(value)
+            | Stmt::Until(value)
+            | Stmt::Push { value, .. }
+            | Stmt::Expr(value),
+        ) => {
+            stack.push(*value);
+            false
+        }
+        Some(Stmt::IndexedDef { value, .. }) => {
+            stack.push(*value);
+            false
+        }
+        _ => false,
     }
 }

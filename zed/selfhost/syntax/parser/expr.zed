@@ -8,19 +8,15 @@
 //! `syntax.parser.core_ops`. Every entry point is guarded by the parser's nesting limit; each `else` round
 //! consumes at least the `else` token.
 
-import span.types.{Span, span_new};
-
-import syntax.token.{TokenKind};
+import span.types.{Span};
 
 import syntax.token_eq.{tok_kind_eq};
 
-import syntax.error_payload.{SyntaxErrorBareElse};
-
 import syntax.ast.ids.{ExprId};
 
-import syntax.ast.expr.{ExprElse, ExprLambda};
+import syntax.ast.expr.{ExprLambda};
 
-import syntax.ast.expr_ops.{ElseArm, Param};
+import syntax.ast.expr_ops.{Param};
 
 import syntax.parser.core.{Parser};
 
@@ -30,14 +26,11 @@ import syntax.parser.core_cursor.{
   bump,
   current,
   enter_depth,
-  error_unexpected,
-  expect,
   find_matching_paren,
   leave_depth,
   peek,
   peek_at,
   prev_span,
-  push_error,
 };
 
 import syntax.parser.core_ops.{bp_add, bp_or};
@@ -45,6 +38,8 @@ import syntax.parser.core_ops.{bp_add, bp_or};
 import syntax.parser.hooks.{ParseHooks};
 
 import syntax.parser.display_lookahead.{kind_at, kind_at_is};
+
+import syntax.parser.else_expr.{parse_else_tails};
 
 import syntax.parser.expr_pratt.{parse_pratt};
 
@@ -119,7 +114,7 @@ parse_expr_ctx(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ExprId) {
   }
 }
 
-/// Parses `Expr12`: an `Or` expression with zero or more chained `else` failure tails.
+/// Parses `Expr12`: an `Or` expression with at most one `else` failure clause.
 ///
 /// Mirrors `Parser::parse_expr12`.
 ///
@@ -136,131 +131,10 @@ parse_expr12(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ExprId) {
   if at_kw(p1, #else) then parse_else_tails(p1, h, start, base, in_head) else (p1, base)
 }
 
-/// Parses the chained `else` failure arms after [base].
-///
-/// Mirrors `Parser::parse_else_tails`. The `#else` node is allocated only when at least one arm was parsed.
-///
-/// ## Params
-/// - [p]: Parser state at the first `else`.
-/// - [h]: Hook record.
-/// - [start]: Span of the expression's first token.
-/// - [base]: Expression the arms handle failures of.
-/// - [in_head]: Whether the expression is in head position.
-///
-/// ## Returns
-/// The parser and the expression.
-parse_else_tails(p: Parser, h: ParseHooks, start: Span, base: ExprId, in_head: bool) -> (Parser, ExprId) {
-  r = loop {
-    initial .q: Parser = p;
-    initial .arms: [ElseArm] = [];
-    initial .go: bool = true;
-    while go && at_kw(q, #else);
-    // Bind the tuple first: a destructuring call in a loop body runs once per binder.
-    q2_arm = parse_else_arm(q, h, in_head);
-    (q2, arm) = q2_arm;
-    q' = q2;
-    // `#none` is the Rust `break`.
-    arms' = match arm { #none -> arms, a -> arms.push(a) };
-    go' = match arm { #none -> false, _a -> true };
-  };
-  if r.arms.len == 0 { (r.q, base) } else {
-    alloc_expr(r.q, #else(ExprElse(expr: base, arms: r.arms)), start.merge(prev_span(r.q)))
-  }
-}
-
-/// Reports whether [kind] ends an `else` that has no arm after it.
-///
-/// Mirrors the `matches!(self.peek(), Eof | Semi | Comma | RParen | RBracket | RBrace)` test of
-/// `Parser::parse_else_tails`.
-///
-/// ## Params
-/// - [kind]: Token kind after `else`.
-///
-/// ## Returns
-/// `true` for end of input, `;`, `,`, or a closing bracket.
-is_else_arm_end(kind: TokenKind) -> bool = match kind {
-  #eof -> true,
-  #semi -> true,
-  #comma -> true,
-  #rParen -> true,
-  #rBracket -> true,
-  #rBrace -> true,
-  _ -> false,
-};
-
-/// Parses one `else` failure arm.
-///
-/// Mirrors one iteration of the `Parser::parse_else_tails` loop. In head position, `else {` ends the chain
-/// without consuming the `else`. A pattern arm is `else Pat -> Body`. An `else` followed by an end token
-/// records an error and ends the chain. Any other `else` is a bare arm.
-///
-/// ## Params
-/// - [p]: Parser state at `else`.
-/// - [h]: Hook record.
-/// - [in_head]: Whether the expression is in head position.
-///
-/// ## Returns
-/// The parser and the arm, or `#none` to end the chain.
-parse_else_arm(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ElseArm | #none) = if in_head
-  && tok_kind_eq(peek_at(p, 1), #lBrace) { (p, #none) } else {
-  (p1, else_tok) = bump(p);
-  arm_start = else_tok.span;
-  match else_pattern_arrow_end_at(p1, h, p1.pos) {
-    #none -> if is_else_arm_end(peek(p1)) {
-      (error_unexpected(p1, "failure pattern (`#atom ->` or `_ ->`)", current(p1)), #none)
-    } else { parse_bare_else_arm(p1, h, in_head, arm_start) },
-    _end -> {
-      f_pat = h.expr.parse_pat;
-      (p2, pat) = f_pat(p1, h);
-      (p3, _arrow) = expect(p2, #arrow);
-      (p4, body) = parse_else_body(p3, h, in_head);
-      (p4, ElseArm(pat:, body:, span: arm_start.merge(prev_span(p4))))
-    },
-  }
-};
-
-/// Parses a bare `else Body` arm and records the `#bareElse` error after its body.
-///
-/// Mirrors the last branch of the `Parser::parse_else_tails` loop body. The error carries an empty span at
-/// the body start where a pattern could be inserted.
-///
-/// ## Params
-/// - [p]: Parser state after `else`.
-/// - [h]: Hook record.
-/// - [in_head]: Whether the expression is in head position.
-/// - [arm_start]: Span of the `else` token.
-///
-/// ## Returns
-/// The parser and the arm with no pattern.
-parse_bare_else_arm(p: Parser, h: ParseHooks, in_head: bool, arm_start: Span) -> (Parser, ElseArm | #none) {
-  body_start = current(p).span;
-  insert_pat_at = span_new(body_start.file, body_start.start, body_start.start);
-  (p1, body) = parse_else_body(p, h, in_head);
-  err_span = arm_start.merge(prev_span(p1));
-  p2 = push_error(p1, #bareElse(SyntaxErrorBareElse(else_span: arm_start, insert_pat_at:, span: err_span)));
-  (p2, ElseArm(pat: #none, body:, span: arm_start.merge(prev_span(p2))))
-}
-
-/// Parses the body of an `else` arm.
-///
-/// Mirrors `Parser::parse_else_body`. Outside head position a `{` starts a block body.
-///
-/// ## Params
-/// - [p]: Parser state at the body.
-/// - [h]: Hook record.
-/// - [in_head]: Whether the expression is in head position.
-///
-/// ## Returns
-/// The parser and the body expression.
-parse_else_body(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ExprId) = if !in_head && at(p, #lBrace) {
-  f_block = h.expr.parse_body_block;
-  f_block(p, h, false)
-} else { parse_pratt(p, h, bp_or(), in_head) };
-
 /// Returns the token index right after the `->` of an `else` failure-arm pattern starting at [pos].
 ///
-/// Mirrors `Parser::else_pattern_arrow_end_at`. The accepted patterns are `_ ->`, `#tag ->`, `#tag(...) ->`,
-/// and `(...) ->`; parentheses are matched in `O(1)` through the bracket table.
+/// Mirrors `Parser::else_pattern_arrow_end_at`. The accepted patterns are `_ ->`, `#_ ->`, `#tag ->`,
+/// `#tag(...) ->`, and `(...) ->`; parentheses are matched in `O(1)` through the bracket table.
 ///
 /// ## Params
 /// - [p]: Parser state.
@@ -271,6 +145,7 @@ parse_else_body(p: Parser, h: ParseHooks, in_head: bool) -> (Parser, ExprId) = i
 /// The index after `->`, or `#none` when no such pattern starts at [pos].
 else_pattern_arrow_end_at(p: Parser, _h: ParseHooks, pos: int) -> int | #none = match kind_at(p, pos) {
   #underscore -> if kind_at_is(p, pos + 1, #arrow) then pos + 2 else #none,
+  #wildAtom -> if kind_at_is(p, pos + 1, #arrow) then pos + 2 else #none,
   #atom(_) -> if kind_at_is(p, pos + 1, #arrow) then pos + 2 else if kind_at_is(
     p,
     pos + 1,

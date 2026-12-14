@@ -8,7 +8,7 @@ import codegen.match_gen.lut.{max_lut_span, min_lut_cases, prepare_lut, sort_cas
 
 import codegen.match_gen.lut_emit.{emit_prepared_lut};
 
-import codegen.match_plan.{SwitchArm, SwitchPlan, collect_switch_chain};
+import codegen.match_plan.{SwitchArm, SwitchPlan, collect_switch_chain_with_fwd};
 
 import codegen.match_plan.range.{SwitchAnalysisCtx};
 
@@ -198,11 +198,12 @@ analyze_module_switch_plans(zir: ZirModule, rc: ModuleRcPlan, opt: ModuleOptPlan
             brs: [int] = match zir_region_pool_slice(zir, branches) { #none -> [], #some(xs) -> xs };
             ins: [int] = match zir_node_inputs(zir, nid) { #none -> [], #some(xs) -> xs };
             outs: [int] = match zir_node_outputs(zir, nid) { #none -> [], #some(xs) -> xs };
-            if brs.len == 2 && ins.len == 1 {
+            if brs.len == 2 && ins.len >= 1 {
               sel = ins[0] else #outOfBounds -> -1;
+              fwd = ins.slice(1, ins.len);
               e0 = brs[0] else #outOfBounds -> -1;
               t0 = brs[1] else #outOfBounds -> -1;
-              match collect_switch_chain(ctx, sel, e0, t0, outs.len) {
+              match collect_switch_chain_with_fwd(ctx, sel, fwd, e0, t0, outs.len) {
                 #none -> acc,
                 #some(plan) -> {
                   kcnt = loop ai {

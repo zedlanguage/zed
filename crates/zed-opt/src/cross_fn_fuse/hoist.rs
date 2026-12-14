@@ -12,7 +12,9 @@ use zed_zir::{
 
 use super::clone::{collect_subtree_regions, compute_subtree_uses, topo_reorder_region_nodes};
 use super::hoist_emit::rewrite_producer_with_consumers;
+use super::hoist_parfold::try_hoist_parfold_chain;
 use super::hoist_range::{collect_exclusive_consumers, scalarize_zero_based_for_ranges};
+use super::hoist_zip::try_deforest_indexable_producer;
 use super::simplify::simplify_region_tree;
 
 #[derive(Default)]
@@ -46,7 +48,7 @@ pub(super) struct ConsumerAccSlot {
     pub(super) init_val: ValueId,
     pub(super) body_param: ValueId,
     pub(super) body_next: ValueId,
-    pub(super) caller_out: ValueId,
+    pub(super) caller_out: Option<ValueId>,
     pub(super) fact: EdgeFact,
 }
 
@@ -86,6 +88,9 @@ pub(super) fn hoist_stream_producers_in_tree(
     pure_funcs: &[bool],
 ) -> HoistStats {
     let mut stats = HoistStats::default();
+    if enable_range_hoist {
+        scalarize_zero_based_for_ranges(module, root);
+    }
     for _ in 0..8 {
         simplify_region_tree(module, root);
         if !try_hoist_one_in_tree(
@@ -129,22 +134,36 @@ fn try_hoist_one_in_tree(
             if prod.is_source_free_or_range && !enable_range_hoist {
                 continue;
             }
-            let Some(consumers) = collect_exclusive_consumers(
+            let is_range = prod.is_source_free_or_range;
+            if let Some(consumers) = collect_exclusive_consumers(
                 module,
                 &regions,
                 &uses,
                 &prod,
                 enable_horizontal,
                 pure_funcs,
-            ) else {
+            ) {
+                let fan_out = consumers.len();
+                if rewrite_producer_with_consumers(module, root, prod, &consumers) {
+                    topo_reorder_region_nodes(module, rid);
+                    stats.intermediates_eliminated += 1;
+                    stats.horizontal_fusions += usize::from(fan_out >= 2);
+                    stats.range_stream_hoists += usize::from(is_range);
+                    return true;
+                }
                 continue;
-            };
-            let fan_out = consumers.len();
-            let is_range = prod.is_source_free_or_range;
-            if rewrite_producer_with_consumers(module, root, prod, &consumers) {
+            }
+            if try_hoist_parfold_chain(module, root, &uses, prod, pure_funcs) {
                 topo_reorder_region_nodes(module, rid);
                 stats.intermediates_eliminated += 1;
-                stats.horizontal_fusions += usize::from(fan_out >= 2);
+                stats.range_stream_hoists += usize::from(is_range);
+                return true;
+            }
+            if let Some(prod2) = match_array_push_producer(module, &uses, rid, nid, pure_funcs)
+                && try_deforest_indexable_producer(module, root, &regions, prod2, pure_funcs)
+            {
+                topo_reorder_region_nodes(module, rid);
+                stats.intermediates_eliminated += 1;
                 stats.range_stream_hoists += usize::from(is_range);
                 return true;
             }

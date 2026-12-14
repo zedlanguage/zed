@@ -23,6 +23,7 @@ import opt.ml_view.{
   ml_view_producer,
   ml_view_read,
   ml_view_theta_depth,
+  ml_view_in_cryptosafe,
   ml_view_thetas,
 };
 
@@ -373,7 +374,7 @@ plan_reduce_fusion(module: ZirModule, interner: OptInterner, config: ReduceFuseC
       initial .keys: [int] = [];
       while i < thetas.len;
       (theta, body) = thetas[i] else #outOfBounds -> (-1, -1);
-      bufs = indexed_buffers(view, body);
+      bufs: [ValueId] = if ml_view_in_cryptosafe(view, body) then [] else indexed_buffers(view, body);
       keys' = loop j {
         initial .ks = keys;
         while j < bufs.len;

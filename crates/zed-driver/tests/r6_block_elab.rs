@@ -574,7 +574,7 @@ main() -> int {
     after_brk = a + 1;
     s' = s + a;
   };
-  local av = r.after_brk else #skippedByBreak -> 55 else #outOfBounds -> 0;
+  local av = r.after_brk else #skippedByBreak -> 55, #outOfBounds -> 0;
   r.s * 100 + av
 }
 ";

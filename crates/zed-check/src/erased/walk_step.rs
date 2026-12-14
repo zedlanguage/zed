@@ -267,6 +267,7 @@ fn step_expr_control(
             push_annot_tasks(stack, annots, state.interner, ctx);
             push_expr_with_target(stack, *expr, inner_ctx, target);
         }
+        Expr::Remap(r) => r.for_each_child_expr_rev(|c| stack.push(WalkTask::Expr(c, ctx))),
         _ => {}
     }
 }

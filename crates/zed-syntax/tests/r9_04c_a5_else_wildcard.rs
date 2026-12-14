@@ -30,8 +30,8 @@ fn assert_roundtrip_both_modes(src: &str) -> TestRes {
         let fmt_canon = format_module_canonical_with_mode(&p1.arena, &i1, &p1.top_decls, mode);
         for (label, rendered) in [("Fmt", fmt_plain), ("CanonFmt", fmt_canon)] {
             assert!(
-                rendered.contains("else _ ->"),
-                "{label} ({mode:?}) lost `else _ ->` in `{rendered}`"
+                rendered.contains("else _ ->") || rendered.contains(", _ ->"),
+                "{label} ({mode:?}) lost wildcard `else` arm in `{rendered}`"
             );
             let mut i2 = Interner::new();
             let p2 = parse_module_with_mode(FileId(1), &rendered, &mut i2, mode);
@@ -64,7 +64,7 @@ fn wildcard_else_parses_formats_and_roundtrips_in_both_modes() -> TestRes {
     for src in [
         "f(x: int) -> int = (10 div x) else _ -> 0;\n",
         "f(x: int) -> int = (10 div x) else _ -> { x + 1 };\n",
-        "f(x: int | #a | #b) -> int = x else #a -> 1 else _ -> 2;\n",
+        "f(x: int | #a | #b) -> int = x else #a -> 1, _ -> 2;\n",
         "f(c: bool) -> int = if c { g() } else _ -> 0;\n",
         "f(c: bool) -> int = if c then g() else h() else _ -> 0;\n",
         "f(xs: [int]) -> [int] = xs.map(x -> { x div 0 else _ -> 0 });\n",

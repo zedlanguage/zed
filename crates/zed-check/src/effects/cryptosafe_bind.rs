@@ -3,12 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annot, AstArena, BindTarget, CallArg, Expr, ExprId, InitTarget, Param, Pat, PatField, PatId,
-    Type as AstType, TypeFacet, TypeId as AstTypeId,
+    Annot, AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, InitTarget, Param, Pat,
+    PatField, PatId, StructField, Type as AstType, TypeFacet, TypeId as AstTypeId,
 };
 
 use super::cryptosafe::{CryptoCtx, CryptoScan};
@@ -23,7 +24,7 @@ pub(super) fn scan_params_crypto(
 ) {
     for p in params {
         if let Some(tid) = p.ty
-            && ast_type_has_secret(ctx.ast, tid, ctx.interner)
+            && ast_type_has_secret(ctx, tid, scan)
             && let Some(pdef) = ctx.env.binder_def(p.name, p.span)
         {
             scan.secret_defs.insert(pdef);
@@ -43,7 +44,7 @@ pub(super) fn record_bind_secret(
     span: Option<Span>,
     scan: &mut CryptoScan,
 ) {
-    let type_is_secret = ty.is_some_and(|tid| ast_type_has_secret(ctx.ast, tid, ctx.interner));
+    let type_is_secret = ty.is_some_and(|tid| ast_type_has_secret(ctx, tid, scan));
     for (idx, target) in targets.iter().enumerate() {
         let BindTarget::Name(sym) = *target else {
             continue;
@@ -58,6 +59,16 @@ pub(super) fn record_bind_secret(
                 scan.secret_defs.insert(def_id);
             }
             scan.bind_rhss.push((def_id, value));
+        }
+        if let Some(base_name) = ctx.interner.resolve(sym).and_then(|n| n.strip_suffix('\''))
+            && let Some(init_defs) = scan.init_defs_by_name.get(base_name).cloned()
+        {
+            for init_def in init_defs {
+                if type_is_secret {
+                    scan.secret_defs.insert(init_def);
+                }
+                scan.bind_rhss.push((init_def, value));
+            }
         }
     }
 }
@@ -86,7 +97,7 @@ pub(super) fn record_init_secret(
     };
     let syms: &[SymId] = match target {
         InitTarget::Typed { name, ty } => {
-            if ast_type_has_secret(ctx.ast, *ty, ctx.interner)
+            if ast_type_has_secret(ctx, *ty, scan)
                 && let Some(def_id) = ctx.env.binder_def(*name, sp)
             {
                 scan.secret_defs.insert(def_id);
@@ -98,7 +109,15 @@ pub(super) fn record_init_secret(
         InitTarget::FrameBoundary { .. } => &[],
     };
     for &sym in syms {
-        push_binder_rhs(ctx, sym, sp, value, scan);
+        if let Some(def_id) = ctx.env.binder_def(sym, sp) {
+            if let Some(name) = ctx.interner.resolve(sym) {
+                scan.init_defs_by_name
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(def_id);
+            }
+            scan.bind_rhss.push((def_id, value));
+        }
     }
 }
 
@@ -177,19 +196,58 @@ pub(super) fn annots_have_secret(ast: &AstArena, annots: &[Annot], interner: &In
         .any(|a| facet_call_is_secret(ast, a.name, &a.args, interner))
 }
 
-pub(super) fn ast_type_has_secret(ast: &AstArena, root: AstTypeId, interner: &Interner) -> bool {
+pub(super) fn index_struct_field_types(
+    ctx: &CryptoCtx<'_>,
+    top_decls: &[DeclId],
+    scan: &mut CryptoScan,
+) {
+    for &raw_did in top_decls {
+        let mut did = raw_did;
+        while let Some(Decl::Annotated { decl, .. }) = ctx.ast.decl(did) {
+            did = *decl;
+        }
+        if let Some(Decl::Struct { fields, .. }) = ctx.ast.decl(did)
+            && let Some(def_id) = ctx.resolved.decl_def(did)
+        {
+            scan.struct_field_tids.insert(
+                def_id,
+                fields
+                    .iter()
+                    .filter_map(|f| match f {
+                        StructField::Typed { ty, .. } => Some(*ty),
+                        _ => None,
+                    })
+                    .collect(),
+            );
+        }
+    }
+}
+
+pub(super) fn ast_type_has_secret(ctx: &CryptoCtx<'_>, root: AstTypeId, scan: &CryptoScan) -> bool {
     let mut stack = vec![root];
+    let mut visited_defs: FastHashSet<DefId> = FastHashSet::default();
     while let Some(tid) = stack.pop() {
-        if let Some(facets) = ast.type_facets(tid)
+        if let Some(facets) = ctx.ast.type_facets(tid)
             && facets
                 .iter()
-                .any(|f: &TypeFacet| facet_call_is_secret(ast, f.facet, &f.args, interner))
+                .any(|f: &TypeFacet| facet_call_is_secret(ctx.ast, f.facet, &f.args, ctx.interner))
         {
             return true;
         }
-        let Some(ty) = ast.ty(tid) else {
+        let Some(ty) = ctx.ast.ty(tid) else {
             continue;
         };
+        if matches!(ty, AstType::Name(_) | AstType::Apply { .. })
+            && let Some(Resolution::Single(def_id)) = ctx.resolved.type_resolution(tid)
+            && visited_defs.insert(*def_id)
+        {
+            if let Some(&body_tid) = ctx.env.type_aliases.get(def_id) {
+                stack.push(body_tid);
+            }
+            if let Some(field_tids) = scan.struct_field_tids.get(def_id) {
+                stack.extend(field_tids.iter().copied());
+            }
+        }
         if let AstType::Arrow { ret, .. } = ty {
             stack.push(*ret);
         } else {

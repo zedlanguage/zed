@@ -1,0 +1,118 @@
+//! Internal RFC 9113 HTTP/2 binary helpers and padding/priority stripping shared by `zed/lib/net/http2.zed`
+//! (`PortCaps = []`).
+
+import net.http_types.{http_append_bytes};
+
+/// RFC 9113 frame flag bitmasks used by binary helpers.
+H2H_FLAG_PADDED = 8;
+
+H2H_FLAG_PRIORITY = 32;
+
+/// Reads an unsigned big-endian 32-bit integer at [off] in [buf].
+h2_u32be(buf: [int], off: int) -> int {
+  b0 = bitAnd(buf[off] else #outOfBounds -> 0, 255);
+  b1 = bitAnd(buf[off + 1] else #outOfBounds -> 0, 255);
+  b2 = bitAnd(buf[off + 2] else #outOfBounds -> 0, 255);
+  b3 = bitAnd(buf[off + 3] else #outOfBounds -> 0, 255);
+  shl(b0, 24) + shl(b1, 16) + shl(b2, 8) + b3
+}
+
+/// Appends unsigned big-endian 32-bit integer [v] onto [dst].
+h2_push_u32be(dst: [int], v: int) -> [int] = dst
+  .push(bitAnd(shr(v, 24), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(v, 255));
+
+/// Validates per-frame RFC 9113 stream-ID and payload-length invariants (`0=ok, 1=proto, 2=size`).
+h2_validate_frame_meta(ft: int, fl: int, sid: int, plen: int) -> int = match ft {
+  0 -> if sid == 0 then 1 else 0,
+  1 -> if sid == 0 then 1 else 0,
+  2 -> if sid == 0 then 1 else if plen != 5 then 2 else 0,
+  3 -> if sid == 0 then 1 else if plen != 4 then 2 else 0,
+  4 -> if sid != 0 then 1 else if bitAnd(fl, 1) != 0 && plen != 0 || plen mod 6 != 0 then 2 else 0,
+  5 -> if sid == 0 then 1 else if plen < 4 then 2 else 0,
+  6 -> if sid != 0 then 1 else if plen != 8 then 2 else 0,
+  7 -> if sid != 0 then 1 else if plen < 8 then 2 else 0,
+  8 -> if plen != 4 then 2 else 0,
+  9 -> if sid == 0 then 1 else 0,
+  _ -> 0,
+};
+
+/// Strips optional `PADDED` and `PRIORITY` fields from a `HEADERS` or `DATA` frame payload.
+h2_strip_pad_prio(pl: [int], flags: int, allow_prio: bool) -> [int] | #h2ProtocolError {
+  padded = bitAnd(flags, H2H_FLAG_PADDED) != 0;
+  has_prio = allow_prio && bitAnd(flags, H2H_FLAG_PRIORITY) != 0;
+  pad_len = if padded then if pl.len < 1 then -1 else bitAnd(pl[0] else #outOfBounds -> 0, 255) else 0;
+  start = (if padded then 1 else 0) + (if has_prio then 5 else 0);
+  if pad_len < 0 || start + pad_len > pl.len { #h2ProtocolError } else { pl.slice(start, pl.len - pad_len) }
+}
+
+/// Encodes one raw RFC 9113 frame header and payload without struct allocation overhead.
+h2_encode_raw_frame(ft: int, fl: int, sid: int, payload: [int], max_fs: int) -> [int]
+  | #h2FrameSizeError
+  | #h2ProtocolError {
+  plen = payload.len;
+  if plen > max_fs || plen > 16777215 { #h2FrameSizeError } else if sid < 0
+    || sid > 2147483647
+    || !(ft is int[0..=9]) { #h2ProtocolError } else {
+    hdr = [
+      bitAnd(shr(plen, 16), 255),
+      bitAnd(shr(plen, 8), 255),
+      bitAnd(plen, 255),
+      bitAnd(ft, 255),
+      bitAnd(fl, 255),
+    ];
+    http_append_bytes(h2_push_u32be(hdr, bitAnd(sid, 2147483647)), payload)
+  }
+}
+
+/// Appends one serialized HTTP/2 header block (splitting into `CONTINUATION` if > `max_fs`).
+h2_append_hblock(dst: [int], stream_id: int, block: [int], end_stream: bool, max_fs: int) -> [int] {
+  mfs = if max_fs < 16384 then 16384 else max_fs;
+  loop {
+    initial pos = 0;
+    initial first = true;
+    initial .out = dst;
+    while first || pos < block.len;
+    rem = block.len - pos;
+    take = if rem <= mfs then rem else mfs;
+    is_last = pos + take >= block.len;
+    ft = if first then 1 else 9;
+    fl = (if first && end_stream then 1 else 0) + (if is_last then 4 else 0);
+    enc = h2_encode_raw_frame(ft, fl, stream_id, block.slice(pos, pos + take), mfs)
+      else (#h2FrameSizeError | #h2ProtocolError) -> [];
+    out' = http_append_bytes(out, enc);
+    pos' = pos + take;
+    first' = false;
+  }.out
+}
+
+/// Appends flow-control-bounded `DATA` frames onto [dst], returning `(wire, bytes_sent)`.
+h2_append_data_windowed(
+  dst: [int],
+  stream_id: int,
+  body: [int],
+  has_trailers: bool,
+  max_fs: int,
+  avail: int,
+) -> ([int], int) {
+  mfs = if max_fs < 16384 then 16384 else max_fs;
+  lp = loop {
+    initial .pos = 0;
+    initial .win = if avail < 0 then 0 else avail;
+    initial .out = dst;
+    while pos < body.len && win > 0;
+    rem = body.len - pos;
+    cap = if rem <= mfs then rem else mfs;
+    take = if cap <= win then cap else win;
+    is_last = pos + take >= body.len && !has_trailers;
+    fl = if is_last then 1 else 0;
+    fr = h2_encode_raw_frame(0, fl, stream_id, body.slice(pos, pos + take), mfs)
+      else (#h2FrameSizeError | #h2ProtocolError) -> [];
+    out' = http_append_bytes(out, fr);
+    pos' = pos + take;
+    win' = win - take;
+  };
+  (lp.out, lp.pos)
+}

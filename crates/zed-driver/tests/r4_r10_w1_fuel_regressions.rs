@@ -411,10 +411,10 @@ main() -> int = g(5) else #fuelExhausted -> -2;
 @fuel(3) short_or_atom(flag: bool) -> bool | #boom | #fuelExhausted =
     (if flag { true } else { #boom }) ||| (if flag { false } else { short_or_atom(true) });
 main() -> int =
-    (if (with_closure_and_atom(1) else #boom -> false else #fuelExhausted -> false) { 1 } else { 0 })
-    + (if (with_closure_and_atom(2) else #boom -> true else #fuelExhausted -> false) { 10 } else { 0 })
-    + (if (with_closure_and_atom(5) else #boom -> false else #fuelExhausted -> true) { 100 } else { 0 })
-    + (if (short_or_atom(false) else #boom -> true else #fuelExhausted -> false) { 1000 } else { 0 });
+    (if (with_closure_and_atom(1) else #boom -> false, #fuelExhausted -> false) { 1 } else { 0 })
+    + (if (with_closure_and_atom(2) else #boom -> true, #fuelExhausted -> false) { 10 } else { 0 })
+    + (if (with_closure_and_atom(5) else #boom -> false, #fuelExhausted -> true) { 100 } else { 0 })
+    + (if (short_or_atom(false) else #boom -> true, #fuelExhausted -> false) { 1000 } else { 0 });
 "#;
     let _ = assert_4way(
         "fueled_par_bool_frame_callable_and_atoms",
@@ -469,7 +469,7 @@ main() -> int = g(5) else #fuelExhausted -> -2;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
         live = [n, n + 1, n + 2];
-        _ = Seq(n - 1, n).sortBy((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
+        _ = Seq(n - 1, n).sortBy((x: int) -> (g(x) else #fuelExhausted -> live[0], #outOfBounds -> 0));
         if n > 2 {{ burn_alloc(128) + live.len }} else {{ live.len }}
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -484,7 +484,7 @@ main() -> int = g(5) else #fuelExhausted -> -2;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
         live = [n, n + 1];
-        _ = Seq(n - 1, n).chunkBy((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
+        _ = Seq(n - 1, n).chunkBy((x: int) -> (g(x) else #fuelExhausted -> live[0], #outOfBounds -> 0));
         if n > 2 {{ burn_alloc(128) + live.len }} else {{ live.len }}
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -499,7 +499,7 @@ main() -> int = g(5) else #fuelExhausted -> -2;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
         live = [n, n + 1];
-        _ = [n - 1, n].scan(0, (a: int, x: int) -> a + (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0), #sequential);
+        _ = [n - 1, n].scan(0, (a: int, x: int) -> a + (g(x) else #fuelExhausted -> live[0], #outOfBounds -> 0), #sequential);
         if n > 2 {{ burn_alloc(128) + live.len }} else {{ live.len }}
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -514,7 +514,7 @@ main() -> int = g(5) else #fuelExhausted -> -2;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
         live = [n, n + 1];
-        _ = Set(n - 1, n).discardTopDown((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0) >= 0).len;
+        _ = Set(n - 1, n).discardTopDown((x: int) -> (g(x) else #fuelExhausted -> live[0], #outOfBounds -> 0) >= 0).len;
         if n > 2 {{ burn_alloc(128) + live.len }} else {{ live.len }}
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -529,7 +529,7 @@ main() -> int = g(5) else #fuelExhausted -> -2;
 @fuel(2) g(n: int) -> int | #fuelExhausted =
     if n <= 0 {{ 0 }} else {{
         live = [n, n + 1];
-        _ = [n - 1, n].group((x: int) -> (g(x) else #fuelExhausted -> live[0] else #outOfBounds -> 0));
+        _ = [n - 1, n].group((x: int) -> (g(x) else #fuelExhausted -> live[0], #outOfBounds -> 0));
         if n > 2 {{ burn_alloc(128) + live.len }} else {{ live.len }}
     }};
 main() -> int = g(5) else #fuelExhausted -> -2;
@@ -602,7 +602,7 @@ fn r4_r11_u1_cryptosafe_full_scan_fueled_heap_payload_zero_leak() -> TestRes {
     if n <= 0 { s } else {
         (if n == 5 { #badVec([n, n + 1, n + 2]) } else { s }) &&& f(n - 1, s)
     };
-main() -> int = match (f(5, true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+main() -> int = match (f(5, true) else #badVec(xs) -> xs.len, #fuelExhausted -> -1) {
     true -> 1,
     false -> 0,
     k -> k,
@@ -615,7 +615,7 @@ main() -> int = match (f(5, true) else #badVec(xs) -> xs.len else #fuelExhausted
         r = loop i { while i < 10; initial .acc = 0; acc' = acc + i; };
         r.acc >= 0
     }));
-main() -> int = match (g(true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+main() -> int = match (g(true) else #badVec(xs) -> xs.len, #fuelExhausted -> -1) {
     true -> 1,
     false -> 0,
     k -> k,
@@ -634,22 +634,22 @@ main() -> int = match (g(true) else #badVec(xs) -> xs.len else #fuelExhausted ->
         box_v &&& fwd_local(n - 1, s)
     };
 main() -> (int, int, int, int) = (
-    match (fwd_param(1, true, #badVec([7, 8, 9])) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+    match (fwd_param(1, true, #badVec([7, 8, 9])) else #badVec(xs) -> xs.len, #fuelExhausted -> -1) {
         true -> 1,
         false -> 0,
         k -> k,
     },
-    match (fwd_param(5, true, #badVec([7, 8, 9])) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+    match (fwd_param(5, true, #badVec([7, 8, 9])) else #badVec(xs) -> xs.len, #fuelExhausted -> -1) {
         true -> 1,
         false -> 0,
         k -> k,
     },
-    match (fwd_local(1, true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+    match (fwd_local(1, true) else #badVec(xs) -> xs.len, #fuelExhausted -> -1) {
         true -> 1,
         false -> 0,
         k -> k,
     },
-    match (fwd_local(5, true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+    match (fwd_local(5, true) else #badVec(xs) -> xs.len, #fuelExhausted -> -1) {
         true -> 1,
         false -> 0,
         k -> k,
@@ -747,12 +747,12 @@ fn r4_r12_u1_full_scan_ledger_scope_released_after_combine() -> TestRes {
         a &&& b
     };
 main() -> (int, int) = (
-    match (f(1, true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+    match (f(1, true) else #badVec(xs) -> xs.len, #fuelExhausted -> -1) {
         true -> 1,
         false -> 0,
         k -> k,
     },
-    match (f(5, true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+    match (f(5, true) else #badVec(xs) -> xs.len, #fuelExhausted -> -1) {
         true -> 1,
         false -> 0,
         k -> k,
@@ -766,7 +766,7 @@ main() -> (int, int) = (
         r = loop i { while i < 10; initial .acc = 0; acc' = acc + i; };
         r.acc >= 0
     }));
-main() -> int = match (g(true) else #badVec(xs) -> xs.len else #fuelExhausted -> -1) {
+main() -> int = match (g(true) else #badVec(xs) -> xs.len, #fuelExhausted -> -1) {
     true -> 1,
     false -> 0,
     k -> k,
