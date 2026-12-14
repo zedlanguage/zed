@@ -29,6 +29,7 @@ import stage1_driver.const_eval.{
   eval_f64_const_expr,
   eval_str_const_expr,
   extract_foreign_c_sym,
+  is_ctor_const_expr,
   is_f64_const_expr,
   is_str_const_expr,
   unwrap_decl_annots,
@@ -111,10 +112,14 @@ local register_fn_decl(
           prev_ovs: [int] = acc.fn_overloads.get(fname) else #notFound -> [];
           if has_duplicate_fn_sig(acc.fns, prev_ovs, ptys) {
             err_check("duplicate top-level symbol `" ++ fname ++ "`")
-          } else {
+          } else if is_ctor_const_expr(arena, it, db.value) {
+        acc with { aliases = acc.aliases.set(nm, #any), local_names = if db.is_local then acc.local_names.insert(nm) else acc.local_names }
+      } else {
             exp = if acc.exports.contains(base_exp) {
               base_exp ++ "__ov" ++ overload_idx_str(prev_ovs.len)
-            } else { base_exp };
+            } else if is_ctor_const_expr(arena, it, db.value) {
+        acc with { aliases = acc.aliases.set(nm, #any), local_names = if db.is_local then acc.local_names.insert(nm) else acc.local_names }
+      } else { base_exp };
             idx = acc.fns.len;
             sig = FnSig(
               sym_idx: idx,
@@ -275,6 +280,8 @@ local register_const_decl(arena: AstArena, it: StringInterner, acc: EnvAccum, db
             local_names = if db.is_local then acc.local_names.insert(nm) else acc.local_names,
           },
         }
+      } else if is_ctor_const_expr(arena, it, db.value) {
+        acc with { aliases = acc.aliases.set(nm, #any), local_names = if db.is_local then acc.local_names.insert(nm) else acc.local_names }
       } else {
         match eval_const_expr(arena, it, acc.consts, db.value) {
           #err(e) -> #err(e),
@@ -376,7 +383,9 @@ local pass1_types_and_structs(
           #err(e) -> (acc, #err(e)),
           sl -> if acc.struct_by_name.contains(sl.name) {
             (acc, err_check("duplicate struct `" ++ sl.name ++ "`"))
-          } else {
+          } else if is_ctor_const_expr(arena, it, db.value) {
+        acc with { aliases = acc.aliases.set(nm, #any), local_names = if db.is_local then acc.local_names.insert(nm) else acc.local_names }
+      } else {
             sidx = acc.structs.len;
             (
               acc with {

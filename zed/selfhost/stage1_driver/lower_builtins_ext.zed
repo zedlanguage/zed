@@ -331,7 +331,11 @@ try_lower_any_method(fn_cnt: int, em: Emit, ptr: int, method: Utf8String, avs: [
     || method == "zset_distinct"
     || method == "zset_join"
     || method == "zset_count"
-    || method == "wave_advance" { emit_ext_stub(fn_cnt, em, avs, #any) } else {
+    || method == "wave_advance"
+    || method == "empty"
+    || method == "fromRange"
+    || method == "is_empty"
+    || method == "interval_count" { emit_ext_stub(fn_cnt, em, avs, #any) } else {
     err_check("unknown method `" ++ method ++ "` on dynamic receiver")
   }
 }
