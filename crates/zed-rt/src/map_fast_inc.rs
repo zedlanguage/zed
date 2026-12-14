@@ -222,4 +222,120 @@ mod tests {
         h.dec_rc_inner(m10).unwrap();
         assert_eq!(h.live_objects(), 0);
     }
+
+    #[test]
+    fn inc_or_insert_covers_pmap_cow_missing_key_multilimb_and_errors() {
+        let mut h = RtHeap::new();
+        let k1 = Word::int(1);
+        let k2 = Word::int(2);
+
+        // Non-heap map -> NotHeapPtr; non-map heap object (Tuple) -> TagMismatch.
+        assert!(h.pmap_inc_or_insert(Word::int(0), k1, 1).is_err());
+        let tup = h.alloc_tuple_inner(&[Word::int(1)]).unwrap();
+        assert!(h.pmap_inc_or_insert(tup, k1, 1).is_err());
+        h.dec_rc_inner(tup).unwrap();
+
+        // PMap path (hdr.tag != ObjTag::FlatMap): missing key, existing int, BigInt promotion.
+        let pm0 = h.alloc_pmap_empty().unwrap();
+        let pm1 = h.pmap_inc_or_insert(pm0, k1, 10).unwrap();
+        let pm2 = h.pmap_inc_or_insert(pm1, k1, 5).unwrap();
+        assert_eq!(h.pmap_get_inner(pm2, k1).unwrap(), Some(Word::int(15)));
+        h.dec_rc_inner(pm2).unwrap();
+
+        // Shared FlatMap (rc > 1) with MISSING key exercises `existing == None` in fallback.
+        let fm0 = h.alloc_flat_map_empty().unwrap();
+        let fm1 = h.pmap_inc_or_insert(fm0, k1, 3).unwrap();
+        h.inc_rc_inner(fm1).unwrap();
+        let fm2 = h.pmap_inc_or_insert(fm1, k2, 9).unwrap();
+        assert_eq!(h.pmap_get_inner(fm1, k2).unwrap(), None);
+        assert_eq!(h.pmap_get_inner(fm2, k2).unwrap(), Some(Word::int(9)));
+        h.dec_rc_inner(fm1).unwrap();
+        h.dec_rc_inner(fm2).unwrap();
+
+        // Unhashable key (Closure) -> Err in fast_word_hash; non-BigInt value -> Err in fallback.
+        let fm3 = h.alloc_flat_map_empty().unwrap();
+        let cl = h.alloc_closure_inner(0x1000, 1, &[]).unwrap();
+        assert!(h.pmap_inc_or_insert(fm3, cl, 1).is_err());
+        h.dec_rc_inner(cl).unwrap();
+        let fm4 = h.flat_map_insert_inner(fm3, k1, Word::bool(true)).unwrap();
+        assert!(h.pmap_inc_or_insert(fm4, k1, 1).is_err());
+        h.dec_rc_inner(fm4).unwrap();
+
+        // 2-limb BigInt (i64::MIN + i64::MIN = -2^64, hi != 0), borrow + trailing-zero pop,
+        // and exact cancellation to 0 (2^63 + i64::MIN = 0).
+        let mut bm = h.alloc_flat_map_empty().unwrap();
+        bm = h.pmap_inc_or_insert(bm, k1, i64::MIN).unwrap();
+        bm = h.pmap_inc_or_insert(bm, k1, i64::MIN).unwrap();
+        let neg_2p64 = h.pmap_get_inner(bm, k1).unwrap().unwrap();
+        assert_eq!(
+            h.bigint_parts_inner(neg_2p64).unwrap(),
+            (-1, [0u64, 1u64].as_slice())
+        );
+        bm = h.pmap_inc_or_insert(bm, k1, 1).unwrap();
+        let neg_2p64_p1 = h.pmap_get_inner(bm, k1).unwrap().unwrap();
+        assert_eq!(
+            h.bigint_parts_inner(neg_2p64_p1).unwrap(),
+            (-1, [u64::MAX].as_slice())
+        );
+        bm = h.pmap_inc_or_insert(bm, k2, i64::MAX).unwrap();
+        bm = h.pmap_inc_or_insert(bm, k2, 1).unwrap();
+        bm = h.pmap_inc_or_insert(bm, k2, i64::MIN).unwrap();
+        assert_eq!(h.pmap_get_inner(bm, k2).unwrap(), Some(Word::int(0)));
+        h.dec_rc_inner(bm).unwrap();
+        assert_eq!(h.live_objects(), 0);
+    }
+
+    #[test]
+    fn bigint_helpers_and_oom_fallbacks_cover_all_branches() {
+        // add_bigint_i64: zero/empty, multi-limb carry + push, borrow, sign flip, cancel to 0.
+        assert_eq!(add_bigint_i64(0, &[], 5), (1, vec![5]));
+        assert_eq!(add_bigint_i64(1, &[], -3), (-1, vec![3]));
+        assert_eq!(add_bigint_i64(1, &[u64::MAX], 1), (1, vec![0, 1]));
+        assert_eq!(add_bigint_i64(-1, &[u64::MAX, 1], -1), (-1, vec![0, 2]));
+        assert_eq!(add_bigint_i64(1, &[5], -10), (-1, vec![5]));
+        assert_eq!(add_bigint_i64(-1, &[5], 10), (1, vec![5]));
+        assert_eq!(add_bigint_i64(1, &[10, 1], -3), (1, vec![7, 1]));
+        assert_eq!(add_bigint_i64(1, &[0, 1], -1), (1, vec![u64::MAX]));
+        assert_eq!(add_bigint_i64(1, &[7], -7), (0, vec![]));
+
+        let mut h = RtHeap::new();
+        assert_eq!(h.word_from_bigint_parts(0, &[1]).unwrap(), Word::int(0));
+        assert_eq!(h.word_from_bigint_parts(1, &[]).unwrap(), Word::int(0));
+        let pos_big = h
+            .word_from_bigint_parts(1, &[(i64::MAX as u64) + 1])
+            .unwrap();
+        assert_eq!(
+            h.bigint_parts_inner(pos_big).unwrap(),
+            (1, [(i64::MAX as u64) + 1].as_slice())
+        );
+        h.dec_rc_inner(pos_big).unwrap();
+        let neg_big = h
+            .word_from_bigint_parts(-1, &[(i64::MAX as u64) + 2])
+            .unwrap();
+        assert_eq!(
+            h.bigint_parts_inner(neg_big).unwrap(),
+            (-1, [(i64::MAX as u64) + 2].as_slice())
+        );
+        h.dec_rc_inner(neg_big).unwrap();
+        let hi_pos = h.word_from_i128(i128::MAX).unwrap();
+        h.dec_rc_inner(hi_pos).unwrap();
+
+        // OOM branches: grow_and_insert, word_from_i128, word_from_bigint_parts, pmap_insert_inner.
+        let m0 = h.alloc_flat_map_empty().unwrap();
+        h.max_live_bytes = Some(h.stats().live_bytes);
+        assert!(h.pmap_inc_or_insert(m0, Word::int(1), 1).is_err());
+        assert!(h.word_from_i128(i128::from(i64::MAX) + 1).is_err());
+        assert!(h.word_from_bigint_parts(1, &[0, 1]).is_err());
+        h.max_live_bytes = None;
+        let m1 = h.pmap_inc_or_insert(m0, Word::int(1), i64::MAX).unwrap();
+        h.max_live_bytes = Some(h.stats().live_bytes);
+        assert!(h.pmap_inc_or_insert(m1, Word::int(1), 1).is_err());
+        h.max_live_bytes = None;
+        let m2 = h.pmap_inc_or_insert(m1, Word::int(1), 1).unwrap();
+        h.max_live_bytes = Some(h.stats().live_bytes);
+        assert!(h.pmap_inc_or_insert(m2, Word::int(1), 1).is_err());
+        h.max_live_bytes = None;
+        h.dec_rc_inner(m2).unwrap();
+        assert_eq!(h.live_objects(), 0);
+    }
 }

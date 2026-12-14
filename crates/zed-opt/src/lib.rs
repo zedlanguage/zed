@@ -112,6 +112,8 @@ pub mod symbolic;
 /// General pure `Theta` Loop-Invariant Code Motion (`Wave O8`).
 pub(crate) mod theta_iv_eval;
 pub mod theta_iv_refine;
+#[cfg(test)]
+mod theta_iv_tests;
 pub mod theta_licm;
 /// Multi-state `Theta` aggregate-state unpacking pass (`Wave O19`).
 mod theta_unpack_rewrite;
@@ -122,6 +124,8 @@ mod theta_unpack_state_tests;
 pub mod vectorize;
 /// Pass 3: `vmap`-style batch lifting and Revolve scan checkpointing with physical-unit checks (`docs/TODO.md` §6.1).
 pub mod vmap_batch_lift;
+#[cfg(test)]
+mod wave_o15c_cov_tests;
 #[cfg(test)]
 mod wave_o8_tests;
 mod wave_o8_util;

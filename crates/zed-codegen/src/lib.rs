@@ -10,6 +10,8 @@ pub mod closure_gen;
 mod closure_gen_entry;
 pub mod code_inspect;
 pub mod coll_ops;
+#[cfg(test)]
+mod coll_ops_o15c_tests;
 pub mod dwarf5;
 mod dwarf5_read;
 pub mod ffi_call;
