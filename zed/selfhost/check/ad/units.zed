@@ -19,7 +19,7 @@ import domains.units.ext_rat.{rat_eq, rat_zero};
 
 import domains.units.registry.{UnitRegistry, reg_resolved_by_axis};
 
-import domains.units.types.{Unit, unit_linear, unit_one};
+import domains.units.types.{Unit, unit_is_dimensionless_unkinded, unit_linear, unit_one};
 
 import domains.units.vec.{uvec_div, uvec_eq, uvec_mul};
 
@@ -128,6 +128,29 @@ check_jvp_units(
   }
 }
 
+/// Returns the first present `NumericKind` across [primal_units] and [tangent_units], defaulting to `#f64`.
+local first_numeric_kind(
+  primal_units: [QuantityType | #none],
+  tangent_units: [QuantityType | #none],
+) -> NumericKind {
+  p_num = loop i {
+    initial .found: NumericKind | #none = #none;
+    while i < primal_units.len && found is #none;
+    found' = match primal_units[i] { #outOfBounds -> found, #none -> found, q -> q.numeric };
+  }.found;
+  match p_num {
+    #none -> {
+      t_num = loop i {
+        initial .found: NumericKind | #none = #none;
+        while i < tangent_units.len && found is #none;
+        found' = match tangent_units[i] { #outOfBounds -> found, #none -> found, q -> q.numeric };
+      }.found;
+      match t_num { #none -> #f64, k -> k }
+    },
+    k -> k,
+  }
+}
+
 /// Validates every primal/tangent unit slot pair and assembles the derived tangent return quantity.
 local check_jvp_unit_slots(
   reg: UnitRegistry,
@@ -157,7 +180,15 @@ local check_jvp_unit_slots(
   };
   match st.err {
     #none -> match y_delta {
-      #none -> #ok(#none),
+      #none -> match mode {
+        #directionalScale -> match st.derived_dy {
+          #none -> #ok(#none),
+          du -> if unit_is_dimensionless_unkinded(du) { #ok(#none) } else {
+            #ok(quantity_strict(first_numeric_kind(primal_units, tangent_units), du, #derived))
+          },
+        },
+        #strictSameUnit -> #ok(#none),
+      },
       (num, yu) -> match mode {
         #directionalScale -> match st.derived_dy {
           #none -> #ok(quantity_strict(num, yu, #derived)),

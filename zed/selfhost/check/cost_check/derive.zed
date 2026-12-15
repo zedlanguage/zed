@@ -198,6 +198,7 @@ local expand_eval(
 ) -> ([DeriveFrame], [DerivedCost]) = match arena_expr(ast, eid) {
   #unary(u) -> (rest.push(#finishUnary).push(#eval(u.operand)), vals),
   #binary(b) -> (rest.push(#finishBin(b.op)).push(#eval(b.rhs)).push(#eval(b.lhs)), vals),
+  #parBool(pb) -> (push_evals_rev(rest.push(#finishSeq(pb.operands.len, false, 0)), pb.operands), vals),
   #annotated(a) -> (rest.push(#eval(a.expr)), vals),
   #withFacet(wf) -> (rest.push(#eval(wf.base)), vals),
   #without(wo) -> (rest.push(#eval(wo.base)), vals),
