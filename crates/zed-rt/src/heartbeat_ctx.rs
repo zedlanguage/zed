@@ -442,7 +442,7 @@ mod tests {
         #[cfg(debug_assertions)]
         assert!(res.is_err());
         #[cfg(not(debug_assertions))]
-        assert_eq!(res.unwrap(), false);
+        assert!(!res.unwrap());
         assert_eq!(deque.pop(), Some(ptr_a.cast::<u8>()));
 
         // Full bounded deque fallback in `join_forced_promote_fallible` (left Ok & left Err).
