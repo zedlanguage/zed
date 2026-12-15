@@ -4,11 +4,13 @@
 //! point ceilings, active-hypothesis domain justification, free-variable completeness, and exact
 //! counterexample reporting.
 
-import verify.proof_kernel.context.{max_eval_points};
+import verify.proof_kernel.context.{max_eval_points, max_eval_steps};
 
 import verify.proof_kernel.error.{EvalTooLargeErr, ProofError};
 
-import verify.proof_kernel.eval.{eval_expr};
+import verify.proof_kernel.eval.{eval_expr_with_budget};
+
+import verify.proof_kernel.eval_ops.{check_int_bits, check_val_bits};
 
 import verify.proof_kernel.expr.{ProofExpr, ProofVal, expr_bool, expr_var};
 
@@ -56,6 +58,50 @@ local empty_domain_vals() -> DomainVals {
   DomainVals(var: SymId(raw: 0), vals: empty)
 }
 
+/// Checks that every element in [vals] fits within `max_proof_int_bits()`.
+local check_finite_domain_vals(vals: [ProofVal]) -> #ok | #err(ProofError) {
+  res = loop i {
+    initial .ok = true;
+    initial .err: ProofError = #evalFailed("integer bit length exceeds proof kernel ceiling");
+    while i < vals.len && ok;
+    v = vals[i] else #outOfBounds -> #bool(false);
+    chk = check_val_bits(v);
+    if !(chk is #ok) {
+      match chk {
+        #err(e) -> {
+          ok' = false;
+          err' = e;
+        },
+      };
+    };
+  };
+  if res.ok then #ok else #err(res.err)
+}
+
+/// Materializes `#intRange(lo, hi)` for [var] after checking integer bit budgets and [limit].
+local materialize_int_range(var: SymId, lo: int, hi: int, limit: int) -> #ok([ProofVal]) | #err(ProofError) {
+  if lo > hi { #err(#emptyEvalDomain(var)) } else {
+    chk = match check_int_bits(lo) { #err(e) -> #err(e), #ok -> check_int_bits(hi) };
+    match chk {
+      #err(e) -> #err(e),
+      #ok -> {
+        span = hi - lo + 1;
+        over_max = #evalDomainTooLarge(EvalTooLargeErr(points: U64_MAX, limit:));
+        over_lim = #evalDomainTooLarge(EvalTooLargeErr(points: span, limit:));
+        if span > I64_MAX { #err(over_max) } else if span > limit { #err(over_lim) } else {
+          out = loop i {
+            initial acc: [ProofVal] = [];
+            while i < span;
+            acc' = acc.push(#int(lo + i));
+            acc'
+          };
+          #ok(out)
+        }
+      },
+    }
+  }
+}
+
 /// Materializes one [EvalBinding] into its concrete value list, enforcing [limit].
 ///
 /// Mirrors `proof_kernel::eval::materialize_domain` including `i64::MAX` / `u64::MAX` overflow saturation on
@@ -70,20 +116,10 @@ local empty_domain_vals() -> DomainVals {
 local materialize_domain(binding: EvalBinding, limit: int) -> #ok([ProofVal])
   | #err(ProofError) = match binding.domain {
   #bool -> #ok([#bool(false), #bool(true)]),
-  #intRange(lo, hi) -> if lo > hi { #err(#emptyEvalDomain(binding.var)) } else {
-    span = hi - lo + 1;
-    if span > I64_MAX { #err(#evalDomainTooLarge(EvalTooLargeErr(points: U64_MAX, limit:))) } else if span
-      > limit { #err(#evalDomainTooLarge(EvalTooLargeErr(points: span, limit:))) } else {
-      out = loop i {
-        initial acc: [ProofVal] = [];
-        while i < span;
-        acc' = acc.push(#int(lo + i));
-        acc'
-      };
-      #ok(out)
-    }
+  #intRange(lo, hi) -> materialize_int_range(binding.var, lo, hi, limit),
+  #finiteVals(vals) -> if vals.len == 0 { #err(#emptyEvalDomain(binding.var)) } else {
+    match check_finite_domain_vals(vals) { #err(e) -> #err(e), #ok -> #ok(vals) }
   },
-  #finiteVals(vals) -> if vals.len == 0 { #err(#emptyEvalDomain(binding.var)) } else { #ok(vals) },
 };
 
 /// Verifies that [binding]'s finite domain is justified by active hypotheses [hyps].
@@ -163,52 +199,58 @@ local ensure_all_vars_bound(goal: ProofExpr, hyps: [ProofExpr], bound: Map(int, 
 /// - [env]: Concrete variable environment for this point.
 /// - [hyps]: Active scoped hypotheses.
 /// - [goal]: Target goal proposition.
+/// - [budget]: Remaining evaluator step budget.
 ///
 /// ## Returns
-/// `#ok` or `#err(ProofError)` (`#evalCounterexample` or `#evalFailed`).
+/// `#ok(remaining_budget)` or `#err(ProofError)` (`#evalCounterexample` or `#evalFailed`).
 local check_point(
   domain_vals: [DomainVals],
   indices: [int],
   env: Map(int, ProofVal),
   hyps: [ProofExpr],
   goal: ProofExpr,
-) -> #ok | #err(ProofError) {
+  budget: int,
+) -> #ok(int) | #err(ProofError) {
   // Evaluate all hypotheses first; any `false` hypothesis vacuously discharges this point.
   hyp_res = loop i {
     initial .active = true;
     initial .ok = true;
+    initial .rem = budget;
     initial .err: ProofError = #evalFailed("hypothesis did not evaluate to bool");
     while i < hyps.len && active && ok;
     h = hyps[i] else #outOfBounds -> expr_bool(false);
-    match eval_expr(h, env) {
+    match eval_expr_with_budget(h, env, rem) {
       #err(e) -> {
         ok' = false;
         err' = e;
       },
-      #ok(v) -> match v {
-        #bool(b) -> if !b {
-          active' = false;
-        },
-        _ -> {
-          ok' = false;
-          err' = #evalFailed("hypothesis did not evaluate to bool");
-        },
+      #ok(out) -> {
+        rem' = out.rem;
+        match out.val {
+          #bool(b) -> if !b {
+            active' = false;
+          },
+          _ -> {
+            ok' = false;
+            err' = #evalFailed("hypothesis did not evaluate to bool");
+          },
+        };
       },
     };
   };
-  if !hyp_res.ok { #err(hyp_res.err) } else if !hyp_res.active { #ok } else {
-    match eval_expr(goal, env) {
+  if !hyp_res.ok { #err(hyp_res.err) } else if !hyp_res.active { #ok(hyp_res.rem) } else {
+    match eval_expr_with_budget(goal, env, hyp_res.rem) {
       #err(e) -> #err(e),
-      #ok(v) -> match v {
-        #bool(b) -> if b { #ok } else {
+      #ok(out) -> match out.val {
+        #bool(b) -> if b { #ok(out.rem) } else {
           bindings = loop slot {
-            initial out: [SymValBind] = [];
+            initial acc: [SymValBind] = [];
             while slot < domain_vals.len;
             dv = domain_vals[slot] else #outOfBounds -> empty_domain_vals();
             idx = get_int(indices, slot, 0);
             val = dv.vals[idx] else #outOfBounds -> #bool(false);
-            out' = out.push(SymValBind(var: dv.var, val:));
-            out'
+            acc' = acc.push(SymValBind(var: dv.var, val:));
+            acc'
           };
           #err(#evalCounterexample(bindings))
         },
@@ -343,6 +385,7 @@ eval_exhaustive(domains: [EvalBinding], max_points: int, hyps: [ProofExpr], goal
             run = loop {
               initial indices = fill_ints(collected.domain_vals.len, 0);
               initial more = true;
+              initial rem = max_eval_steps();
               initial .ok = true;
               initial .err: ProofError = #evalFailed("eval loop");
               while more && ok;
@@ -355,13 +398,14 @@ eval_exhaustive(domains: [EvalBinding], max_points: int, hyps: [ProofExpr], goal
                 m' = m.set(dv.var.raw, val);
                 m'
               };
-              match check_point(collected.domain_vals, indices, env, hyps, goal) {
+              match check_point(collected.domain_vals, indices, env, hyps, goal, rem) {
                 #err(e) -> {
                   ok' = false;
                   err' = e;
                 },
-                #ok -> {
+                #ok(next_rem) -> {
                   step = advance_mixed_radix(indices, collected.domain_vals);
+                  rem' = next_rem;
                   indices' = step.indices;
                   more' = step.has_next;
                 },

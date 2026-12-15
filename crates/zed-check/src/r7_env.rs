@@ -50,6 +50,8 @@ pub struct R7EnvState {
     pub collision_ty: TypeId,
     /// Pre-interned `#ioError` atom type.
     pub io_error_ty: TypeId,
+    /// Pre-interned `#permissionDenied` atom type.
+    pub permission_denied_ty: TypeId,
     /// Pre-interned `#contractMismatch` atom type.
     pub contract_mismatch_ty: TypeId,
 }
@@ -66,6 +68,7 @@ impl R7EnvState {
         let invalid_sym = interner.intern("invalid");
         let collision_sym = interner.intern("collision");
         let io_error_sym = interner.intern("ioError");
+        let pd_sym = interner.intern("permissionDenied");
         let cm_sym = interner.intern("contractMismatch");
         Self {
             rt_compile_sites: FastHashMap::default(),
@@ -84,6 +87,7 @@ impl R7EnvState {
             invalid_ty: arena.atom(invalid_sym),
             collision_ty: arena.atom(collision_sym),
             io_error_ty: arena.atom(io_error_sym),
+            permission_denied_ty: arena.atom(pd_sym),
             contract_mismatch_ty: arena.atom(cm_sym),
         }
     }

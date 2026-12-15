@@ -21,6 +21,10 @@ use super::analyze::RecDpPlan;
 use super::emit::{CallImpl, Em, clone_body, dummy_value, int_fact, param_map, slab_fact};
 use super::lower_1d::attach_ring_plan;
 
+/// Maximum total cells evaluated across a `d >= 2` DP box before falling back
+/// to exact recursion (prevents unbounded slab prefill on huge box extents).
+pub(crate) const MAX_SLAB_TABLE_CELLS: i64 = 1 << 22;
+
 /// Runtime per-axis box `[lo_r, hi_r]` and flattened slab strides (axes `>= 1`).
 pub(crate) struct Bounds {
     pub(crate) lo: Vec<ValueId>,
@@ -126,7 +130,46 @@ pub(crate) fn lower_slab(
         return (ValueId(0), false);
     };
     let bounds = emit_bounds(em, dp_r, plan, p);
-    let deltas = emit_deltas(em, dp_r, plan, &bounds);
+    let one = em.int(dp_r, 1);
+    let outer_span = em.sub(dp_r, bounds.hi[0], bounds.lo[0]);
+    let outer_ext = em.add(dp_r, outer_span, one);
+    let total_cells = em.mul(dp_r, outer_ext, bounds.slab_len);
+    let budget = em.int(dp_r, MAX_SLAB_TABLE_CELLS);
+    let in_budget = em.cmp(dp_r, PrimOp::Le, total_cells, budget);
+    let (fb_r, _) = em.region(RegionKind::GammaBranch, &[]);
+    let fb_v = clone_body(src, em, plan, fb_r, fparams, &CallImpl::Recurse);
+    em.set_results(fb_r, &[fb_v]);
+    let (run_r, _) = em.region(RegionKind::GammaBranch, &[]);
+    let run_v = emit_slab_wavefront(src, em, plan, (run_r, fparams, p), &bounds, l0);
+    em.set_results(run_r, &[run_v]);
+    let outs = em.gamma(dp_r, in_budget, &[], &[fb_r, run_r], &[int_fact()], em.span);
+    let value = outs.first().copied().unwrap_or(ValueId(0));
+    let Some(fdef) = src.funcs.get(plan.func) else {
+        em.fail();
+        return (value, false);
+    };
+    let ring = u32::try_from(l0 + 1).unwrap_or(2);
+    let lag = u32::try_from(l0).unwrap_or(1);
+    let wf = ThetaWavefrontSpec {
+        normal: plan.shape.normal.clone(),
+        dependence_vectors: plan.deps.clone(),
+    };
+    let state_ty = ZirType::Array(Box::new(ZirType::Int));
+    let attached = attach_ring_plan(em, (fdef.name, state_ty), (ring, lag), Some(wf), interner);
+    (value, attached)
+}
+
+/// Emits the in-budget slab-ring `Theta` wavefront nest inside `run_r`.
+fn emit_slab_wavefront(
+    src: &ZirModule,
+    em: &mut Em<'_>,
+    plan: &RecDpPlan,
+    (run_r, fparams, p): (RegionId, &[ValueId], &[ValueId]),
+    bounds: &Bounds,
+    l0: usize,
+) -> ValueId {
+    let d0 = plan.dims[0];
+    let deltas = emit_deltas(em, run_r, plan, bounds);
     let dummy = dummy_value(plan);
     let mut init = Vec::with_capacity(l0 + 2);
     init.push(if d0.sigma > 0 {
@@ -135,7 +178,7 @@ pub(crate) fn lower_slab(
         bounds.hi[0]
     });
     for _ in 0..=l0 {
-        init.push(prefill_slab(em, dp_r, bounds.slab_len, dummy));
+        init.push(prefill_slab(em, run_r, bounds.slab_len, dummy));
     }
     let mut facts = vec![int_fact()];
     facts.extend(std::iter::repeat_n(slab_fact(), l0 + 1));
@@ -144,7 +187,7 @@ pub(crate) fn lower_slab(
         src,
         plan,
         fparams,
-        bounds: &bounds,
+        bounds,
         deltas: &deltas,
         prev: &op[1..=l0],
         dummy,
@@ -160,23 +203,10 @@ pub(crate) fn lower_slab(
     let mut res = vec![cont, next, cur];
     res.extend_from_slice(&op[1..=l0]);
     em.set_results(obody, &res);
-    let outs = em.theta(dp_r, obody, &init, &facts);
+    let outs = em.theta(run_r, obody, &init, &facts);
     let last = outs.get(1).copied().unwrap_or(ValueId(0));
-    let off_p = flat_offset(em, dp_r, &bounds, p);
-    let value = em.prim(dp_r, PrimOp::ArrayGet, &[last, off_p], int_fact());
-    let Some(fdef) = src.funcs.get(plan.func) else {
-        em.fail();
-        return (value, false);
-    };
-    let ring = u32::try_from(l0 + 1).unwrap_or(2);
-    let lag = u32::try_from(l0).unwrap_or(1);
-    let wf = ThetaWavefrontSpec {
-        normal: plan.shape.normal.clone(),
-        dependence_vectors: plan.deps.clone(),
-    };
-    let state_ty = ZirType::Array(Box::new(ZirType::Int));
-    let attached = attach_ring_plan(em, (fdef.name, state_ty), (ring, lag), Some(wf), interner);
-    (value, attached)
+    let off_p = flat_offset(em, run_r, bounds, p);
+    em.prim(run_r, PrimOp::ArrayGet, &[last, off_p], int_fact())
 }
 
 /// Emits one axis `Theta` (recursing inward) and returns the updated slab.

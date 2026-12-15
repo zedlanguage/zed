@@ -37,6 +37,11 @@ local pg_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds 
 
 local pg_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
 
+local pg_persist(v: Vec(int)) -> Vec(int) = if v.len < 16 { v } else {
+  p = pg_set(v, 0, pg_get(v, 0, 0));
+  if pg_get(v, v.len - 1, 0) == pg_get(p, p.len - 1, 0) then p else v
+};
+
 local pg_fill(n: int, val: int) -> Vec(int) = for i in 0..<n { val };
 
 local pg_prof(id: int) -> (int, int, int, int, int, int, int) = match id {
@@ -171,14 +176,8 @@ local pg_pass1(n: int, g: PgIn) -> (int, [int], [int], [int], [int], [int]) {
     vs' = vs.push(
       if bad then 0 else pg_eval_val(op, if o0 then pg_get(vs, u0, 0) else 0, v1, pg_get(g.v, i, 0)),
     );
-    es' = es.push(
-      if bad then 0 else pg_eval_err(
-        op,
-        if o0 then pg_get(es, u0, 0) else 0,
-        v1,
-        if o1 then pg_get(es, u1, 0) else 0,
-      ),
-    );
+    e0 = if o0 then pg_get(es, u0, 0) else 0;
+    es' = es.push(if bad then 0 else pg_eval_err(op, e0, v1, if o1 then pg_get(es, u1, 0) else 0));
   };
   (lp.ok, lp.st, lp.sc, lp.deg, lp.vs, lp.es)
 }
@@ -327,14 +326,14 @@ pg_init_state(
         ops:,
         a0:,
         a1:,
-        imm:,
+        imm: pg_persist(imm),
         strata:,
         actions:,
         adj_off:,
         adj_to:,
-        values:,
-        errs:,
-        mark_epoch: pg_fill(n, 0),
+        values: pg_persist(values),
+        errs: pg_persist(errs),
+        mark_epoch: [],
         epoch: 1,
         lut_bytes_used: lut_b,
         memo_bytes_used: mb,
@@ -377,7 +376,7 @@ local pg_heap_pop_fix(h: Vec(int), nlen: int) -> Vec(int) = if nlen <= 0 { h } e
   }.arr
 };
 
-local pg_enq(st: PgState, id: int, ep: int, h0: [int], hl0: int, mk0: [int]) -> ([int], int, [int]) {
+local pg_enq(st: PgState, id: int, h0: [int], hl0: int, mk0: Set(int)) -> ([int], int, Set(int)) {
   lo = pg_get(st.adj_off, id, 0);
   lp = loop e {
     while e < pg_get(st.adj_off, id + 1, lo) - lo;
@@ -385,10 +384,10 @@ local pg_enq(st: PgState, id: int, ep: int, h0: [int], hl0: int, mk0: [int]) -> 
     initial .ehl = hl0;
     initial .emk = mk0;
     nb = pg_get(st.adj_to, lo + e, 0);
-    fresh = pg_get(emk, nb, 0) != ep;
+    fresh = !emk.contains(nb);
     eh' = if fresh then pg_heap_push(eh, ehl, nb) else eh;
     ehl' = if fresh then ehl + 1 else ehl;
-    emk' = if fresh then pg_set(emk, nb, ep) else emk;
+    emk' = if fresh then emk.insert(nb) else emk;
   };
   (lp.eh, lp.ehl, lp.emk)
 }
@@ -403,11 +402,11 @@ pg_eval_wave(st: PgState, changed_id: int, new_val: int) -> PgState {
     ep = st.epoch + 1;
     im0 = pg_set(st.imm, changed_id, new_val);
     v0 = pg_set(st.values, changed_id, new_val);
-    (sh, shl, smk) = pg_enq(st, changed_id, ep, [], 0, pg_set(st.mark_epoch, changed_id, ep));
+    (sh, shl, smk) = pg_enq(st, changed_id, [], 0, Set(changed_id));
     run = loop step {
       initial h = sh;
       initial hlen = shl;
-      initial .mk = smk;
+      initial mk = smk;
       initial .vals = v0;
       initial .errs = st.errs;
       initial .evals = 1;
@@ -420,7 +419,7 @@ pg_eval_wave(st: PgState, changed_id: int, new_val: int) -> PgState {
       nv = pg_eval_val(pg_get(st.ops, id, 0), pg_get(vals, u0, 0), pg_get(vals, u1, 0), pg_get(im0, id, 0));
       ne = pg_eval_err(pg_get(st.ops, id, 0), pg_get(errs, u0, 0), pg_get(vals, u1, 0), pg_get(errs, u1, 0));
       cut = pg_get(st.actions, id, 5) == 4 && nv == pg_get(vals, id, 0) && ne == pg_get(errs, id, 0);
-      (nh, nhl, nmk) = if cut then (hp, hlen - 1, mk) else pg_enq(st, id, ep, hp, hlen - 1, mk);
+      (nh, nhl, nmk) = if cut then (hp, hlen - 1, mk) else pg_enq(st, id, hp, hlen - 1, mk);
       h' = nh;
       hlen' = nhl;
       mk' = nmk;
@@ -434,7 +433,6 @@ pg_eval_wave(st: PgState, changed_id: int, new_val: int) -> PgState {
       imm = im0,
       values = run.vals,
       errs = run.errs,
-      mark_epoch = run.mk,
       epoch = ep,
       last_eval_count = run.evals,
       last_cutoff_hits = run.cutoffs,
@@ -459,7 +457,7 @@ pg_build_scaling_state(n: int, profile_id: int) -> PgState {
   m = max(n, 16);
   c = m - 10;
   ops = for i in 0..<m {
-    if i < 2 { i } else if i < c { 4 + i mod 2 * 2 } else if i == c { 3 } else if i == c + 1 { 10 } else { 4 }
+    if i < 2 { i } else if i < c { 4 + i mod 2 } else if i == c { 3 } else if i == c + 1 { 10 } else { 4 }
   };
   a0 = for i in 0..<m { if i <= 1 || i == c { 0 } else if i == c + 1 { c } else { i - 1 } };
   a1 = for i in 0..<m { if i <= 1 || i == c || i == c + 1 { 0 } else if i < c { i mod 2 } else { 1 } };

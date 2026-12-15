@@ -116,7 +116,7 @@ hypot_scaled(x: f64, y: f64) -> f64 {
   ay = abs(y);
   hi = max(ax, ay);
   lo = min(ax, ay);
-  if hi == 0.0 then 0.0 else {
+  if hi == 0.0 { 0.0 } else {
     r = lo / hi;
     hi * sqrt(1.0 + r * r)
   }

@@ -4,10 +4,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use super::backend_sandbox::{
+    SandboxedStoreDir, no_follow_cleanup_tmp, no_follow_create_tmp, no_follow_open_read,
+    no_follow_open_wal,
+};
 use super::error::PersistError;
 
 const SNAPSHOT_FILE: &str = "snapshot.zdb";
@@ -125,6 +129,7 @@ impl MemoryJournal {
 #[derive(Clone, Debug)]
 pub(crate) struct FileJournal {
     dir: PathBuf,
+    sandbox: Option<SandboxedStoreDir>,
     sync_count: u64,
 }
 
@@ -133,70 +138,76 @@ impl FileJournal {
         map_io(fs::create_dir_all(dir), "create_dir_all", dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
+            sandbox: None,
             sync_count: 0,
         })
     }
 
+    pub(crate) fn from_sandbox(sandbox: SandboxedStoreDir) -> Self {
+        let dir = sandbox.canon_dir().to_path_buf();
+        Self {
+            dir,
+            sandbox: Some(sandbox),
+            sync_count: 0,
+        }
+    }
+
     pub(crate) fn cleanup_stale_temps(&self) -> Result<(), PersistError> {
         for name in [SNAPSHOT_TMP, WAL_TMP] {
-            let p = self.dir.join(name);
-            if p.exists() {
-                map_io(fs::remove_file(&p), "remove_stale_tmp", &p)?;
+            if let Some(sb) = &self.sandbox {
+                sb.cleanup_tmp(name)?;
+            } else {
+                no_follow_cleanup_tmp(&self.dir.join(name))?;
             }
         }
         Ok(())
     }
 
-    fn snapshot_path(&self) -> PathBuf {
-        self.dir.join(SNAPSHOT_FILE)
-    }
-
-    fn snapshot_tmp_path(&self) -> PathBuf {
-        self.dir.join(SNAPSHOT_TMP)
-    }
-
-    fn wal_path(&self) -> PathBuf {
-        self.dir.join(WAL_FILE)
-    }
-
-    fn wal_tmp_path(&self) -> PathBuf {
-        self.dir.join(WAL_TMP)
-    }
-
     fn read_snapshot(&self) -> Result<Option<Vec<u8>>, PersistError> {
-        let path = self.snapshot_path();
-        if !path.exists() {
-            return Ok(None);
+        match &self.sandbox {
+            Some(sb) => sb.read_file(SNAPSHOT_FILE),
+            None => no_follow_open_read(&self.dir.join(SNAPSHOT_FILE)),
         }
-        Ok(Some(map_io(fs::read(&path), "read_snapshot", &path)?))
     }
 
     fn read_wal(&self) -> Result<Option<Vec<u8>>, PersistError> {
-        let path = self.wal_path();
-        if !path.exists() {
-            return Ok(None);
+        match &self.sandbox {
+            Some(sb) => sb.read_file(WAL_FILE),
+            None => no_follow_open_read(&self.dir.join(WAL_FILE)),
         }
-        Ok(Some(map_io(fs::read(&path), "read_wal", &path)?))
     }
 
-    fn write_atomic(&mut self, tmp: &Path, dst: &Path, data: &[u8]) -> Result<(), PersistError> {
-        let write_res = write_and_rename(tmp, dst, data, &self.dir);
-        if write_res.is_err() && tmp.exists() {
-            let _ = fs::remove_file(tmp);
+    fn write_atomic(
+        &mut self,
+        tmp_name: &str,
+        dst_name: &str,
+        data: &[u8],
+    ) -> Result<(), PersistError> {
+        if let Some(sb) = &self.sandbox {
+            sb.write_atomic(tmp_name, dst_name, data)?;
+        } else {
+            let tmp = self.dir.join(tmp_name);
+            let dst = self.dir.join(dst_name);
+            let write_res = write_and_rename(&tmp, &dst, data, &self.dir);
+            if write_res.is_err() {
+                let _ = no_follow_cleanup_tmp(&tmp);
+            }
+            write_res?;
         }
-        write_res?;
         self.sync_count = self.sync_count.saturating_add(1);
         Ok(())
     }
 
+    fn wal_target_path(&self) -> Result<PathBuf, PersistError> {
+        if let Some(sb) = &self.sandbox {
+            sb.verify_dir()?;
+        }
+        Ok(self.dir.join(WAL_FILE))
+    }
+
     fn append_wal(&mut self, frame: &[u8]) -> Result<(), PersistError> {
-        let path = self.wal_path();
-        let mut file = map_io(
-            OpenOptions::new().append(true).open(&path),
-            "open_wal",
-            &path,
-        )?;
-        let prev_len = map_io(file.metadata(), "stat_wal", &path)?.len();
+        let path = self.wal_target_path()?;
+        let (mut file, prev_len) = no_follow_open_wal(&path, true)?;
         if let Err(e) = file.write_all(frame).and_then(|()| file.sync_all()) {
             let rb = file.set_len(prev_len).and_then(|()| file.sync_all());
             let op = rollback_append_op(rb.is_ok());
@@ -207,12 +218,8 @@ impl FileJournal {
     }
 
     fn truncate_wal(&mut self, valid_len: usize) -> Result<(), PersistError> {
-        let path = self.wal_path();
-        let file = map_io(
-            OpenOptions::new().write(true).open(&path),
-            "open_wal",
-            &path,
-        )?;
+        let path = self.wal_target_path()?;
+        let (file, _) = no_follow_open_wal(&path, false)?;
         map_io(
             file.set_len(valid_len as u64)
                 .and_then(|()| file.sync_all()),
@@ -228,7 +235,7 @@ impl FileJournal {
 #[derive(Clone, Debug)]
 pub(crate) enum StorageBackend {
     Memory(MemoryJournal),
-    File(FileJournal),
+    File(Box<FileJournal>),
 }
 
 impl StorageBackend {
@@ -275,12 +282,8 @@ impl StorageBackend {
                 Ok(())
             }
             Self::File(f) => {
-                let snap_tmp = f.snapshot_tmp_path();
-                let snap_dst = f.snapshot_path();
-                f.write_atomic(&snap_tmp, &snap_dst, &snapshot)?;
-                let wal_tmp = f.wal_tmp_path();
-                let wal_dst = f.wal_path();
-                f.write_atomic(&wal_tmp, &wal_dst, &wal_header)?;
+                f.write_atomic(SNAPSHOT_TMP, SNAPSHOT_FILE, &snapshot)?;
+                f.write_atomic(WAL_TMP, WAL_FILE, &wal_header)?;
                 Ok(())
             }
         }
@@ -294,11 +297,7 @@ impl StorageBackend {
                 m.sync_count = m.sync_count.saturating_add(1);
                 Ok(())
             }
-            Self::File(f) => {
-                let wal_tmp = f.wal_tmp_path();
-                let wal_dst = f.wal_path();
-                f.write_atomic(&wal_tmp, &wal_dst, &wal_header)
-            }
+            Self::File(f) => f.write_atomic(WAL_TMP, WAL_FILE, &wal_header),
         }
     }
 
@@ -341,7 +340,7 @@ impl StorageBackend {
 }
 
 fn write_and_rename(tmp: &Path, dst: &Path, data: &[u8], dir: &Path) -> Result<(), PersistError> {
-    let mut file = map_io(File::create(tmp), "create_tmp", tmp)?;
+    let mut file = no_follow_create_tmp(tmp)?;
     map_io(
         file.write_all(data).and_then(|()| file.sync_all()),
         "write_tmp",
@@ -355,7 +354,7 @@ fn write_and_rename(tmp: &Path, dst: &Path, data: &[u8], dir: &Path) -> Result<(
     Ok(())
 }
 
-fn map_io<T>(res: std::io::Result<T>, op: &str, path: &Path) -> Result<T, PersistError> {
+pub(super) fn map_io<T>(res: std::io::Result<T>, op: &str, path: &Path) -> Result<T, PersistError> {
     match res {
         Ok(v) => Ok(v),
         Err(e) => Err(io_err(op, path, &e)),
@@ -370,7 +369,7 @@ pub(super) const fn rollback_append_op(rollback_ok: bool) -> &'static str {
     }
 }
 
-fn io_err(op: &str, path: &Path, err: &std::io::Error) -> PersistError {
+pub(super) fn io_err(op: &str, path: &Path, err: &std::io::Error) -> PersistError {
     PersistError::Io {
         op: op.to_owned(),
         path: path.display().to_string(),

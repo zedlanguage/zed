@@ -739,7 +739,18 @@ main() -> int {{
         "{}",
         u1.render_diagnostics(DiagFormat::Plain)
     );
-    let r1 = run_jit(&u1, &RunConfig::default(), None)?;
+    let denied = run_jit(&u1, &RunConfig::default(), None)?;
+    assert_eq!(denied.canonical, "int:-1");
+    assert!(!tmp.path().join("snapshot.zdb").exists());
+    assert!(!tmp.path().join("wal.zdb").exists());
+
+    let store_cfg = RunConfig {
+        port_caps: zed_driver::PortCaps::deny_all()
+            .allow_read(&dir_s)?
+            .allow_write(&dir_s)?,
+        ..RunConfig::default()
+    };
+    let r1 = run_jit(&u1, &store_cfg, None)?;
     assert_eq!(r1.canonical, "int:2");
     assert_eq!(r1.live_objects, 0);
 
@@ -781,7 +792,7 @@ main() -> (int, int, int) {{
         "{}",
         u2.render_diagnostics(DiagFormat::Plain)
     );
-    let r2 = run_jit(&u2, &RunConfig::default(), None)?;
+    let r2 = run_jit(&u2, &store_cfg, None)?;
     assert_eq!(r2.canonical, "tuple:(int:1,int:62,int:2)");
     assert_eq!(r2.live_objects, 0);
     Ok(())

@@ -51,7 +51,7 @@
       "title": "Prefix scan & >< reductions",
       "description": "Compute running prefix totals with `.scan(0, (+))` alongside deterministic balanced-tree reductions `>< (+)` and `>< max`.",
       "code": "//@control scale slider min=1 max=5 step=1 label=\"Scale each step\"\n//@output running table label=\"Running prefix totals (.scan)\"\n//@output total number label=\"Balanced-tree sum (>< (+))\"\n//@output peak number label=\"Peak step (>< max)\"\nsteps = [3, 5, 2, 8];\nscale = 2;\nscaled = for x in steps { x * scale };\n.running = scaled.scan(0, (+));\n.total = scaled >< (+) else #empty -> 0;\n.peak = scaled >< max else #empty -> 0;",
-      "expectedOutput": "record:{running=tuple:(int:6,int:16,int:20,int:36),total=int:36,peak=int:16}",
+      "expectedOutput": "record:{running=array:[int:6,int:16,int:20,int:36],total=int:36,peak=int:16}",
       "expectedTypes": [
         "result: {| peak: int, running: [int], total: int |}"
       ]
