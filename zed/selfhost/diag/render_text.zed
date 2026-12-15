@@ -203,16 +203,40 @@ local render_doc_with_palette(diag: DiagDoc, sources: SourceMap, p: Palette) -> 
 /// - [style]: [RenderStyle] (`#plain` or `#ansi`).
 ///
 /// ## Returns
-/// Rendered diagnostic batch text.
+/// Rendered diagnostic batch text. Joins [parts] with [sep] via balanced pairwise reduction in `O(S log n)`
+/// bytes (no `O(n^2)` prefix copying).
+local join_chunks_balanced(parts: [Utf8String], sep: Utf8String) -> Utf8String = if parts.len == 0 {
+  ""
+} else {
+  loop {
+    initial .cur = parts;
+    while cur.len > 1;
+    cur' = loop {
+      initial idx = 0;
+      initial .nxt: [Utf8String] = [];
+      while idx < cur.len;
+      a = cur[idx] else #outOfBounds -> "";
+      if idx + 1 < cur.len {
+        b = cur[idx + 1] else #outOfBounds -> "";
+        nxt' = nxt.push(a ++ sep ++ b);
+      } else {
+        nxt' = nxt.push(a);
+      };
+      idx' = idx + 2;
+    }.nxt;
+  }.cur[0]
+    else #outOfBounds -> ""
+};
+
 local render_batch_with_style(diags: [DiagDoc], sources: SourceMap, style: RenderStyle) -> Utf8String {
   p = palette_for_style(style);
-  loop i {
-    initial .out = "";
+  chunks = loop i {
+    initial .out: [Utf8String] = [];
     while i < diags.len;
-    sep = if i > 0 then "\n" else "";
     chunk = match diags[i] { #outOfBounds -> "", d -> render_doc_with_palette(d, sources, p) };
-    out' = out ++ sep ++ chunk;
-  }.out
+    out' = out.push(chunk);
+  }.out;
+  join_chunks_balanced(chunks, "\n")
 }
 
 /// Renders a single [DiagDoc] in plain UTF-8 text against [sources].

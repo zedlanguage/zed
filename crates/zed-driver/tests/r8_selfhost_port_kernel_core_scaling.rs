@@ -214,12 +214,7 @@ fn pinned_kernel_core_scaling() -> TestRes {
             }
             1 => {
                 report.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })?;
-                report.assert_bytes(BytesExpectation::MustAllocate)?;
-                assert!(
-                    report.bytes_ratio.is_some_and(|r| r <= 2.0),
-                    "[{name}] bytes ratio {:?} > 2.0x",
-                    report.bytes_ratio
-                );
+                report.assert_bytes(BytesExpectation::ExpectZero)?;
             }
             _ => {
                 report.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;

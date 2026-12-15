@@ -1,9 +1,6 @@
-//! Arena-indexed persistent balanced AVL chunk-tree sequences (`zed/selfhost/kernel/pseq.zed`).
-//!
-//! Mirrors `crates/zed-kernel/src/pseq.rs` 1-to-1 with configurable leaf chunk capacity `chunk`: `pseq_len`
-//! is `O(1)`, `get`/`push`/`pop`/`set`/`concat`/`split`/`slice` are `O(log n)` worst-case, and
-//! `build_from_vec`/`to_vec` are `O(n)`. Stores integer handles so one shared engine backs both `PVec`
-//! (`ValId.raw`, chunk `32`) and `PBytes` (unsigned bytes `0..=255`, chunk `64`).
+//! Arena-indexed persistent balanced AVL chunk-tree sequences (`zed/selfhost/kernel/pseq.zed`). Mirrors
+//! `crates/zed-kernel/src/pseq.rs` 1-to-1 (`PVec` chunk `32`, `PBytes` chunk `64`): `O(1)` len, `O(log n)`
+//! get/push/pop/set/concat/split/slice, `O(n)` build_from_vec/to_vec.
 
 /// Empty persistent sequence sentinel handle (`u32::MAX`).
 EMPTY_SEQ = 4294967295;
@@ -14,18 +11,13 @@ PVEC_CHUNK = 32;
 /// Default leaf chunk capacity for `PBytes` byte sequences (`64`).
 PBYTES_CHUNK = 64;
 
-/// Persistent AVL sequence node (`Leaf` chunk or balanced binary `Branch`).
-///
-/// ## Variants
-/// - [#leaf]: Non-empty chunk of up to `chunk` integer items.
-/// - [#branch]: Balanced binary node `(left, right, total_len, height)`.
+/// Upper bound on preallocated flat sequence length (`1 << 30`).
+PSEQ_MAX_PREALLOC = 1073741824;
+
+/// Persistent AVL sequence node: `#leaf(items)` chunk or `#branch(left, right, len, height)`.
 type PSeqNode = #leaf([int]) | #branch(int, int, int, int);
 
-/// Arena-backed persistent sequence pool (`pseq.rs::PSeqArena`).
-///
-/// ## Fields
-/// - [chunk]: Maximum element count per leaf node (`>= 1`).
-/// - [nodes]: Flat arena of immutable [PSeqNode]s.
+/// Arena-backed persistent sequence pool (`chunk >= 1`, flat immutable `nodes` arena).
 struct PSeqArena { chunk: int, nodes: [PSeqNode] }
 
 /// Path step recorded during `pseq_set` descent.
@@ -190,8 +182,11 @@ pseq_build_from_vec(arena: PSeqArena, items: [int]) -> (PSeqArena, int) {
   }
 }
 
-/// Balances a saved left-sibling or right-sibling spine upward around [acc].
-pseq_fold_spine(arena: PSeqArena, spine: [int], acc: int, is_left: bool) -> (PSeqArena, int) {
+/// Folds a saved sibling spine upward around [acc] via balance or concat.
+local pseq_fold_with(arena: PSeqArena, spine: [int], acc: int, is_left: bool, use_concat: bool) -> (
+  PSeqArena,
+  int,
+) {
   empty_i: [int] = [];
   st = loop {
     initial .a = arena;
@@ -199,13 +194,23 @@ pseq_fold_spine(arena: PSeqArena, spine: [int], acc: int, is_left: bool) -> (PSe
     initial .cur = acc;
     while sp.len > 0;
     (rest, sib) = sp.pop() else #empty -> (empty_i, EMPTY_SEQ);
-    (a1, next_cur) = if is_left then pseq_balance(a, sib, cur) else pseq_balance(a, cur, sib);
+    (l, r) = if is_left then (sib, cur) else (cur, sib);
+    (a1, next_cur) = if use_concat then pseq_concat(a, l, r) else pseq_balance(a, l, r);
     a' = a1;
     sp' = rest;
     cur' = next_cur;
   };
   (st.a, st.cur)
 }
+
+/// Balances a saved left-sibling or right-sibling spine upward around [acc].
+pseq_fold_spine(arena: PSeqArena, spine: [int], acc: int, is_left: bool) -> (PSeqArena, int) = pseq_fold_with(
+  arena,
+  spine,
+  acc,
+  is_left,
+  false,
+);
 
 /// Appends all elements of [src] onto [dst] in place (`RC=1`).
 local append_ints(dst: [int], src: [int]) -> [int] = loop i {
@@ -226,42 +231,30 @@ pseq_concat(arena: PSeqArena, left: int, right: int) -> (PSeqArena, int) {
       #no -> {
         hl = pseq_height(arena, left);
         hr = pseq_height(arena, right);
-        if hl > hr + 1 {
+        if hl > hr + 1 || hr > hl + 1 {
+          left_deeper = hl > hr + 1;
+          limit_h = (if left_deeper then hr else hl) + 1;
           walk = loop {
-            initial .cur = left;
+            initial .cur = if left_deeper then left else right;
             initial .spine: [int] = [];
             initial .done = false;
-            while !done && pseq_height(arena, cur) > hr + 1;
+            while !done && pseq_height(arena, cur) > limit_h;
             match pseq_node(arena, cur) {
               #branch(cl, cr, _, _) -> {
-                spine' = spine.push(cl);
-                cur' = cr;
+                spine' = spine.push(if left_deeper then cl else cr);
+                cur' = if left_deeper then cr else cl;
               },
               #leaf(_) -> {
                 done' = true;
               },
             };
           };
-          (a1, mid) = pseq_balance(arena, walk.cur, right);
-          pseq_fold_spine(a1, walk.spine, mid, true)
-        } else if hr > hl + 1 {
-          walk = loop {
-            initial .cur = right;
-            initial .spine: [int] = [];
-            initial .done = false;
-            while !done && pseq_height(arena, cur) > hl + 1;
-            match pseq_node(arena, cur) {
-              #branch(cl, cr, _, _) -> {
-                spine' = spine.push(cr);
-                cur' = cl;
-              },
-              #leaf(_) -> {
-                done' = true;
-              },
-            };
-          };
-          (a1, mid) = pseq_balance(arena, left, walk.cur);
-          pseq_fold_spine(a1, walk.spine, mid, false)
+          (a1, mid) = if left_deeper then pseq_balance(arena, walk.cur, right) else pseq_balance(
+            arena,
+            left,
+            walk.cur,
+          );
+          pseq_fold_spine(a1, walk.spine, mid, left_deeper)
         } else { pseq_balance(arena, left, right) }
       },
     }
@@ -439,30 +432,9 @@ pseq_split(arena: PSeqArena, root: int, at: int) -> (PSeqArena, int, int) {
         #branch(_, _, _, _) -> (arena, EMPTY_SEQ, EMPTY_SEQ),
       }
     };
-    empty_i: [int] = [];
-    rl = loop {
-      initial .a = a1;
-      initial .ls = walk.lefts;
-      initial .acc = l0;
-      while ls.len > 0;
-      (rest, l) = ls.pop() else #empty -> (empty_i, EMPTY_SEQ);
-      (a2, j) = pseq_concat(a, l, acc);
-      a' = a2;
-      ls' = rest;
-      acc' = j;
-    };
-    rr = loop {
-      initial .a = rl.a;
-      initial .rs = walk.rights;
-      initial .acc = r0;
-      while rs.len > 0;
-      (rest, r) = rs.pop() else #empty -> (empty_i, EMPTY_SEQ);
-      (a2, j) = pseq_concat(a, acc, r);
-      a' = a2;
-      rs' = rest;
-      acc' = j;
-    };
-    (rr.a, rl.acc, rr.acc)
+    (a2, l_root) = pseq_fold_with(a1, walk.lefts, l0, true, true);
+    (a3, r_root) = pseq_fold_with(a2, walk.rights, r0, false, true);
+    (a3, l_root, r_root)
   }
 }
 
@@ -475,22 +447,51 @@ pseq_slice(arena: PSeqArena, root: int, lo: int, hi: int) -> (PSeqArena, int) {
   }
 }
 
-/// Flattens [root] into a contiguous `[int]` array in `O(n)` iterative time.
+/// Preallocates a zero-filled `[int]` array of bounded length [n] in one allocation.
+local pseq_alloc_zeros(n: int[0..=1073741824]) -> [int] = loop i {
+  initial .a: [int] = [];
+  while i < n;
+  a' = a.push(0);
+}.a;
+
+/// Flattens [root] into a contiguous `[int]` array in `O(n)` time and `O(n)` heap space.
 pseq_to_vec(arena: PSeqArena, root: int) -> [int] {
-  if root == EMPTY_SEQ { [] } else {
+  total = pseq_len(arena, root);
+  if total <= 0 { [] } else {
+    cap = pseq_height(arena, root) + 2;
+    stk0 = loop i {
+      initial .s: [int] = [];
+      while i < cap;
+      s' = s.push(if i == 0 then root else EMPTY_SEQ);
+    }.s;
+    clean = loop {
+      initial .k = 0;
+      while k != total && k < PSEQ_MAX_PREALLOC;
+      k' = k + 1;
+    }.k;
+    out0: [int] = if clean >= 0 && clean <= PSEQ_MAX_PREALLOC { pseq_alloc_zeros(clean) } else { [] };
     empty_i: [int] = [];
     loop {
-      initial .stack: [int] = [root];
-      initial .out: [int] = [];
-      while stack.len > 0;
-      (rest, id) = stack.pop() else #empty -> (empty_i, EMPTY_SEQ);
+      initial .stk = stk0;
+      initial top = 1;
+      initial .out = out0;
+      initial pos = 0;
+      while top > 0;
+      id = stk[top - 1] else #outOfBounds -> EMPTY_SEQ;
       match pseq_node(arena, id) {
         #leaf(xs) -> {
-          stack' = rest;
-          out' = append_ints(out, xs);
+          out' = loop j {
+            initial .a = out;
+            while j < xs.len;
+            a' = a.set(pos + j, xs[j] else #outOfBounds -> 0) else #outOfBounds -> empty_i;
+          }.a;
+          top' = top - 1;
+          pos' = pos + xs.len;
         },
         #branch(l, r, _, _) -> {
-          stack' = rest.push(r).push(l);
+          s1 = stk.set(top - 1, r) else #outOfBounds -> empty_i;
+          stk' = s1.set(top, l) else #outOfBounds -> empty_i;
+          top' = top + 1;
         },
       };
     }.out

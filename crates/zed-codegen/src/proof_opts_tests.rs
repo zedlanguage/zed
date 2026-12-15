@@ -428,3 +428,34 @@ fn analyze_region_gamma_static_and_dynamic_arms() -> TestRes {
     assert!(plan.stats.eliminated_branches >= 1);
     Ok(())
 }
+
+#[test]
+fn stack_empty_array_skips_promotion_when_reuse_from_is_present() -> TestRes {
+    let mut intr = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let (fid, root, _) = b.begin_function(intr.intern("reuse_empty_arr"), &[], true, sp())?;
+    b.set_entry(fid);
+    let (_, a0) = b.emit_prim(root, PrimOp::ArrayMake, &[], arr_f.clone(), sp())?;
+    let (_, l0) = b.emit_prim(root, PrimOp::ArrayLen, &[a0], i64_f(0, 10), sp())?;
+    let (a1_n, a1) = b.emit_prim(root, PrimOp::ArrayMake, &[], arr_f.clone(), sp())?;
+    let (_, l1) = b.emit_prim(root, PrimOp::ArrayLen, &[a1], i64_f(0, 10), sp())?;
+    let (a2_n, a2) = b.emit_prim(root, PrimOp::ArrayMake, &[], arr_f, sp())?;
+    let (_, l2) = b.emit_prim(root, PrimOp::ArrayLen, &[a2], i64_f(0, 10), sp())?;
+    let (_, s01) = b.emit_prim(root, PrimOp::Add, &[l0, l1], i64_f(0, 20), sp())?;
+    let (_, sum) = b.emit_prim(root, PrimOp::Add, &[s01, l2], i64_f(0, 30), sp())?;
+    b.set_region_results(root, &[sum])?;
+    let m = b.finish();
+
+    let rc = zed_zir::plan_module_rc(&m)?;
+    let opt = analyze_module_opts(&m, &rc, true);
+    assert_eq!(opt.node(a1_n).reuse_from, Some(a0));
+    assert_eq!(opt.node(a2_n).reuse_from, Some(a1));
+
+    let jit = crate::JitModule::compile(&m, &rc, crate::JitConfig::default())?;
+    let mut ctx = zed_rt::RtContext::new(64);
+    let out = jit.call_entry(&mut ctx)?;
+    assert_eq!(out.as_int(), Some(0));
+    assert_eq!(ctx.heap.live_objects(), 0);
+    Ok(())
+}

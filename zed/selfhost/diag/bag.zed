@@ -294,50 +294,7 @@ diag_bag_warning_count(bag: DiagBag) -> int = diag_bag_count_rank(bag, 1);
 /// Number of remark diagnostics.
 diag_bag_remark_count(bag: DiagBag) -> int = diag_bag_count_rank(bag, SEVERITY_RANK_REMARK);
 
-/// Merges two adjacent sorted runs of [DiagDoc] in canonical [diag_doc_cmp] order.
-///
-/// ## Params
-/// - [cur]: Source diagnostic array.
-/// - [out]: Output accumulator.
-/// - [start]: Start of left run.
-/// - [mid]: Boundary between runs.
-/// - [end]: End of right run.
-/// - [def]: Fallback element (never observed for in-bounds indices).
-///
-/// ## Returns
-/// Merged array segment appended to [out].
-local merge_doc_runs(
-  cur: [DiagDoc],
-  out: [DiagDoc],
-  start: int,
-  mid: int,
-  end: int,
-  def: DiagDoc,
-) -> [DiagDoc] = loop {
-  initial i = start;
-  initial j = mid;
-  initial .acc = out;
-  while i < mid || j < end;
-  if i >= mid {
-    acc' = acc.push(cur[j] else #outOfBounds -> def);
-    j' = j + 1;
-  } else if j >= end {
-    acc' = acc.push(cur[i] else #outOfBounds -> def);
-    i' = i + 1;
-  } else {
-    ai = cur[i] else #outOfBounds -> def;
-    bj = cur[j] else #outOfBounds -> def;
-    if diag_doc_cmp(ai, bj) > 0 {
-      acc' = acc.push(bj);
-      j' = j + 1;
-    } else {
-      acc' = acc.push(ai);
-      i' = i + 1;
-    };
-  };
-}.acc;
-
-/// Sorts [bag] deterministically and removes exact duplicates in `O(n log n)` time.
+/// Sorts [bag] deterministically and removes exact duplicates in `O(n log n)` time and `O(n)` space.
 ///
 /// ## Params
 /// - [bag]: Input [DiagBag].
@@ -348,19 +305,55 @@ diag_bag_into_sorted(bag: DiagBag) -> [DiagDoc] {
   n = bag.items.len;
   if n <= 1 { bag.items } else {
     def = diag_error("", span_synthetic(), "");
+    a0 = loop i {
+      initial .acc: [DiagDoc] = [];
+      while i < n;
+      acc' = acc.push(bag.items[i] else #outOfBounds -> def);
+    }.acc;
+    b0 = loop i {
+      initial .acc: [DiagDoc] = [];
+      while i < n;
+      acc' = acc.push(def);
+    }.acc;
     sorted = loop {
-      initial .cur = bag.items;
+      initial .cur = a0;
+      initial .buf = b0;
       initial width = 1;
       while width < n;
       nxt = loop {
         initial start = 0;
-        initial .out: [DiagDoc] = [];
+        initial .dst = buf;
         while start < n;
         mid = min(start + width, n);
         end = min(start + width * 2, n);
-        out' = merge_doc_runs(cur, out, start, mid, end, def);
+        dst' = loop {
+          initial i = start;
+          initial j = mid;
+          initial k = start;
+          initial .d = dst;
+          while k < end;
+          if i >= mid {
+            d' = d.set(k, cur[j] else #outOfBounds -> def) else #outOfBounds -> [];
+            j' = j + 1;
+          } else if j >= end {
+            d' = d.set(k, cur[i] else #outOfBounds -> def) else #outOfBounds -> [];
+            i' = i + 1;
+          } else {
+            ai = cur[i] else #outOfBounds -> def;
+            bj = cur[j] else #outOfBounds -> def;
+            if diag_doc_cmp(ai, bj) > 0 {
+              d' = d.set(k, bj) else #outOfBounds -> [];
+              j' = j + 1;
+            } else {
+              d' = d.set(k, ai) else #outOfBounds -> [];
+              i' = i + 1;
+            };
+          };
+          k' = k + 1;
+        }.d;
         start' = end;
-      }.out;
+      }.dst;
+      buf' = cur;
       cur' = nxt;
       width' = width * 2;
     }.cur;

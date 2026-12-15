@@ -204,6 +204,30 @@ render_json(diag: DiagDoc, sources: SourceMap) -> Utf8String {
     ++ "}"
 }
 
+/// Joins [parts] with [sep] via balanced pairwise reduction in `O(S log n)` bytes.
+local join_json_chunks_balanced(parts: [Utf8String], sep: Utf8String) -> Utf8String = if parts.len == 0 {
+  ""
+} else {
+  loop {
+    initial .cur = parts;
+    while cur.len > 1;
+    cur' = loop {
+      initial idx = 0;
+      initial .nxt: [Utf8String] = [];
+      while idx < cur.len;
+      a = cur[idx] else #outOfBounds -> "";
+      if idx + 1 < cur.len {
+        b = cur[idx + 1] else #outOfBounds -> "";
+        nxt' = nxt.push(a ++ sep ++ b);
+      } else {
+        nxt' = nxt.push(a);
+      };
+      idx' = idx + 2;
+    }.nxt;
+  }.cur[0]
+    else #outOfBounds -> ""
+};
+
 /// Renders a slice of [DiagDoc]s as a deterministic RFC 8259 JSON array.
 ///
 /// ## Params
@@ -213,12 +237,11 @@ render_json(diag: DiagDoc, sources: SourceMap) -> Utf8String {
 /// ## Returns
 /// Deterministic JSON array string `[...]`.
 render_json_batch(diags: [DiagDoc], sources: SourceMap) -> Utf8String {
-  inner = loop i {
-    initial .out = "";
+  chunks = loop i {
+    initial .out: [Utf8String] = [];
     while i < diags.len;
-    sep = if i > 0 then "," else "";
     piece = match diags[i] { #outOfBounds -> "", d -> render_json(d, sources) };
-    out' = out ++ sep ++ piece;
+    out' = out.push(piece);
   }.out;
-  "[" ++ inner ++ "]"
+  "[" ++ join_json_chunks_balanced(chunks, ",") ++ "]"
 }
