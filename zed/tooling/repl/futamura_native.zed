@@ -258,39 +258,23 @@ fzir_bench_compile_promote_batch(n: int) -> int {
 
 /// Linear O(N) scaling driver verifying an `n`-op SSA ZIR module via `fzir_verify_module`.
 fzir_bench_verify_linear(n: int) -> int {
-  b = loop i {
-    while i < n;
-    initial .ops: Vec(int) = [1];
-    initial .aa: Vec(int) = [0];
-    initial .ab: Vec(int) = [0];
-    initial .ranks: Vec(int) = [0];
-    initial .rf: Vec(int) = [];
-    initial .rt: Vec(int) = [];
-    initial .prev = 0;
-    c = ops.len;
-    s = c + 1;
-    ops' = ops.push(0).push(2);
-    aa' = aa.push(i + 1).push(prev);
-    ab' = ab.push(0).push(c);
-    ranks' = ranks.push(c).push(s);
-    rf' = rf.push(prev).push(c);
-    rt' = rt.push(s).push(s);
-    prev' = s;
+  total = n * 2 + 2;
+  edges = n * 2 + 1;
+  last_s = n * 2;
+  ops1 = for k in 0..<total {
+    if k == 0 then 1 else if k == total - 1 then 12 else if k mod 2 == 1 then 0 else 2
   };
-  b_ops = b.ops;
-  b_aa = b.aa;
-  b_ab = b.ab;
-  b_ranks = b.ranks;
-  b_rf = b.rf;
-  b_rt = b.rt;
-  b_prev = b.prev;
-  r = b_ops.len;
-  ops1 = b_ops.push(12);
-  aa1 = b_aa.push(b_prev);
-  ab1 = b_ab.push(0);
-  ranks1 = b_ranks.push(r);
-  rf1 = b_rf.push(b_prev);
-  rt1 = b_rt.push(r);
+  aa1 = for k in 0..<total {
+    if k == 0 then 0 else if k == total - 1 then last_s else if k mod 2 == 1 then k div 2 + 1 else k - 2
+  };
+  ab1 = for k in 0..<total {
+    if k == 0 || k == total - 1 || k mod 2 == 1 then 0 else k - 1
+  };
+  ranks1 = for k in 0..<total { k };
+  rf1 = for k in 0..<edges { k };
+  rt1 = for k in 0..<edges {
+    if k == edges - 1 then total - 1 else (k div 2 + 1) * 2
+  };
   ah = fzir_compute_alpha_hash(ops1, aa1, ab1, 1, 1);
   m = FzirModule(
     ops: ops1,
@@ -304,14 +288,14 @@ fzir_bench_verify_linear(n: int) -> int {
     taint_level: 0,
     reads_secret: false,
     cryptosafe: false,
-    rc_allocs: ops1.len,
+    rc_allocs: total,
     rc_dups: 0,
-    rc_drops: ops1.len - 1,
+    rc_drops: total - 1,
     rc_live_out: 1,
     node_ranks: ranks1,
     rank_from: rf1,
     rank_to: rt1,
     verified: false,
   );
-  match fzir_verify_module(m, 768) { #invalidZir -> -1, #capDenied -> -2, false -> -3, true -> ops1.len }
+  match fzir_verify_module(m, 768) { #invalidZir -> -1, #capDenied -> -2, false -> -3, true -> total }
 }

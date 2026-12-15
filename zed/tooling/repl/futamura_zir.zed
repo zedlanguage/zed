@@ -170,13 +170,14 @@ local fz_count_dups(u: Vec(int)) -> int = loop i {
 
 local fz_verify_ssa_and_ranks(m: FzirModule) -> FzVerifyScan {
   empty_fb: Vec(int) = [];
+  n = m.ops.len;
   st = loop i {
-    while i < m.ops.len;
+    while i < n;
     initial .ok = true;
     initial .has_vt = false;
     initial .edges = 0;
-    initial .tys: Vec(int) = [];
-    initial .u: Vec(int) = [];
+    initial .tys = for _ in 0..<n { 0 };
+    initial .u = for _ in 0..<n { 0 };
     op = fz_get(m.ops, i, -1);
     a = fz_get(m.arg_a, i, -1);
     b = fz_get(m.arg_b, i, -1);
@@ -185,18 +186,18 @@ local fz_verify_ssa_and_ranks(m: FzirModule) -> FzVerifyScan {
     ok' = ok && fz_step_ok(m, tys, i, op, a, b);
     has_vt' = has_vt || op is int[5..=6, 9];
     edges' = edges + fz_edge_cnt(op);
-    tys' = tys.push(fz_out_ty(op, fz_get(tys, ti, 0), m.ret_ty));
-    u0 = u.push(0);
-    do_a = op is int[2..=9, 11..=12] && a >= 0 && a < u0.len;
-    na = if do_a then fz_get(u0, a, 0) + 1 else 0;
-    u1 = if do_a then (u0.set(a, na) else #outOfBounds -> empty_fb) else u0;
-    do_b = op is int[2..=8] && b >= 0 && b < u1.len;
+    out_t = fz_out_ty(op, fz_get(tys, ti, 0), m.ret_ty);
+    tys' = tys.set(i, out_t) else #outOfBounds -> empty_fb;
+    do_a = op is int[2..=9, 11..=12] && a >= 0 && a <= i;
+    na = if do_a then fz_get(u, a, 0) + 1 else 0;
+    u1 = if do_a then (u.set(a, na) else #outOfBounds -> empty_fb) else u;
+    do_b = op is int[2..=8] && b >= 0 && b <= i;
     nb = if do_b then fz_get(u1, b, 0) + 1 else 0;
     u2 = if do_b then (u1.set(b, nb) else #outOfBounds -> empty_fb) else u1;
-    do_ti = op == 9 && b >= 0 && ti >= 0 && ti < u2.len;
+    do_ti = op == 9 && b >= 0 && ti >= 0 && ti <= i;
     nti = if do_ti then fz_get(u2, ti, 0) + 1 else 0;
     u3 = if do_ti then (u2.set(ti, nti) else #outOfBounds -> empty_fb) else u2;
-    do_fi = op == 9 && b >= 0 && fi >= 0 && fi < u3.len;
+    do_fi = op == 9 && b >= 0 && fi >= 0 && fi <= i;
     nfi = if do_fi then fz_get(u3, fi, 0) + 1 else 0;
     u' = if do_fi then (u3.set(fi, nfi) else #outOfBounds -> empty_fb) else u3;
   };

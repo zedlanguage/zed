@@ -96,8 +96,8 @@ ir_build_block_map(fn: IrFunc) -> [int] | #invalidIr {
             };
           };
         };
+        vblk' = inner.vm;
         if inner.iok {
-          vblk' = inner.vm;
           cur' = bs + bl;
         } else {
           ok' = false;
