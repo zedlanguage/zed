@@ -1,4 +1,4 @@
-//! Fused `ElseHandle(ArrayGet/Set)` fast-path and branchless `select` lowering.
+//! Fused `ElseHandle(ArrayGet/Set/StrByteAt)` fast-path and branchless `select` lowering.
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value};
@@ -19,6 +19,7 @@ use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_prim::{emit_const, emit_const_scalar, emit_prim};
 use crate::ssa_restitute::compute_call_restitute_mask;
 use crate::ssa_share::ShareLowerIndex;
+use crate::ssa_str_fast::ssa_str_licm::emit_fused_str_byte_at;
 use crate::tail_lower::append_merge_params;
 
 #[derive(Clone, Copy)]
@@ -26,6 +27,7 @@ enum FusedKind {
     Get,
     Set,
     BytesGet,
+    StrByteAt,
 }
 
 #[derive(Clone, Copy)]
@@ -148,8 +150,9 @@ fn find_flat_body_tail_node(
     body: RegionId,
     outputs: &[ValueId],
 ) -> Option<(Vec<NodeId>, NodeId, FusedKind)> {
-    let reg = ctx.zir.regions.get(body)?;
-    let rplan = ctx.rc.region(body)?;
+    let (Some(reg), Some(rplan)) = (ctx.zir.regions.get(body), ctx.rc.region(body)) else {
+        return None;
+    };
     if outputs.len() != 1
         || reg.results.len() != 1
         || !ctx.rc.region_refills(body).is_empty()
@@ -160,10 +163,11 @@ fn find_flat_body_tail_node(
         return None;
     }
     let (&last_nid, prefix) = rplan.node_order.split_last()?;
-    let kind = match ctx.zir.nodes.get(last_nid)?.kind {
-        NodeKind::Prim(PrimOp::ArrayGet) => FusedKind::Get,
-        NodeKind::Prim(PrimOp::ArraySet) => FusedKind::Set,
-        NodeKind::Prim(PrimOp::BytesGet) => FusedKind::BytesGet,
+    let kind = match ctx.zir.nodes.get(last_nid).map(|n| n.kind) {
+        Some(NodeKind::Prim(PrimOp::ArrayGet)) => FusedKind::Get,
+        Some(NodeKind::Prim(PrimOp::ArraySet)) => FusedKind::Set,
+        Some(NodeKind::Prim(PrimOp::BytesGet)) => FusedKind::BytesGet,
+        Some(NodeKind::Prim(PrimOp::StrByteAt)) => FusedKind::StrByteAt,
         _ => return None,
     };
     let nins = ctx.zir.node_inputs(last_nid).unwrap_or(&[]);
@@ -178,7 +182,7 @@ fn find_flat_body_tail_node(
             )
         });
     let opt = ctx.opt.node(last_nid);
-    let nouts = ctx.zir.node_outputs(last_nid)?;
+    let nouts = ctx.zir.node_outputs(last_nid).unwrap_or(&[]);
     let bad = !idx_ok
         || !val_ok
         || ctx
@@ -231,6 +235,11 @@ pub(crate) fn try_emit_fused_else_flat_op<M: Module>(
     {
         return Ok(None);
     }
+    if matches!(kind, FusedKind::StrByteAt)
+        && !matches!(out_repr, ValRepr::UnboxedI64 | ValRepr::BoxedWord)
+    {
+        return Ok(None);
+    }
     eval_pure_prefix_nodes(fl, body, fwd_vals, &prefix)?;
     let inputs = fl.mctx.zir.node_inputs(nid).unwrap_or(&[]).to_vec();
     let elide_bounds = fl.mctx.opt.node(nid).elide_bounds;
@@ -238,6 +247,7 @@ pub(crate) fn try_emit_fused_else_flat_op<M: Module>(
         FusedKind::Get => emit_fused_get(fl, &inputs, out_repr, out_reprs, elide_bounds),
         FusedKind::Set => emit_fused_set(fl, nid, &inputs, out_repr, out_reprs, elide_bounds),
         FusedKind::BytesGet => emit_fused_bytes_get(fl, &inputs, out_repr, out_reprs, elide_bounds),
+        FusedKind::StrByteAt => emit_fused_str_byte_at(fl, &inputs, out_repr, out_reprs),
     }))
 }
 
@@ -266,8 +276,14 @@ fn emit_fused_get<M: Module>(
         .first()
         .and_then(|&v| fl.mctx.ext.hoisted_mut_flat_vecs.get(v))
     {
+        let el = elide
+            || fl
+                .mctx
+                .ext
+                .hoisted_mut_flat_vecs
+                .proves_idx(inputs.get(1).copied(), mh);
         crate::ssa_flat_mut_licm::guard_mut_flat_get(
-            fl, cp, mh, idx_ok, idx_reg, out_repr, elide, slow_blk,
+            fl, cp, mh, idx_ok, idx_reg, out_repr, el, slow_blk,
         );
         emit_flat_get_load(&mut fl.builder, cp, idx_reg, mh.obj_tag, out_repr)
     } else {
@@ -326,8 +342,14 @@ fn emit_fused_set<M: Module>(
         })
         .flatten();
     if let Some(mh) = mut_h {
+        let el = elide
+            || fl
+                .mctx
+                .ext
+                .hoisted_mut_flat_vecs
+                .proves_idx(inputs.get(1).copied(), mh);
         crate::ssa_flat_mut_licm::guard_mut_flat_set(
-            fl, ap, mh, idx_ok, idx_reg, elem, elide, slow_blk,
+            fl, ap, mh, idx_ok, idx_reg, elem, el, slow_blk,
         );
     } else {
         guard_heap_pre(&mut fl.builder, at, idx_ok, slow_blk);
@@ -353,7 +375,9 @@ fn emit_fused_set<M: Module>(
 }
 
 fn trivial_select_branch_result(ctx: AnalysisCtx<'_>, rid: RegionId) -> Option<ValueId> {
-    let (reg, rplan) = (ctx.zir.regions.get(rid)?, ctx.rc.region(rid)?);
+    let (Some(reg), Some(rplan)) = (ctx.zir.regions.get(rid), ctx.rc.region(rid)) else {
+        return None;
+    };
     if reg.results.len() != 1
         || !rplan.entry_ops.is_empty()
         || !rplan.exit_ops.is_empty()
@@ -415,7 +439,12 @@ pub(crate) fn try_emit_select_gamma<M: Module>(
     else {
         return Ok(None);
     };
-    if matches!(out_repr, ValRepr::BoxedWord | ValRepr::UnboxedUnit) {
+    if out_repr == ValRepr::BoxedWord {
+        return ssa_select_boxed::try_emit_boxed_int_select(
+            fl, cond, *br_false, *br_true, fwd_vals,
+        );
+    }
+    if out_repr == ValRepr::UnboxedUnit {
         return Ok(None);
     }
     let actx = AnalysisCtx {
@@ -446,6 +475,9 @@ pub(crate) fn try_emit_select_gamma<M: Module>(
 
 pub(crate) use crate::ssa_flat_push::is_guaranteed_heap_array;
 use crate::ssa_flat_push::{extract_fused_elem, extract_fused_index};
+
+#[path = "ssa_select_boxed.rs"]
+mod ssa_select_boxed;
 
 #[cfg(test)]
 #[path = "ssa_flat_else_tests.rs"]

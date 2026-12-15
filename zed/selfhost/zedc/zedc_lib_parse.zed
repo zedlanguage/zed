@@ -286,6 +286,9 @@ local struct GlobalScan {
   backend: Utf8String | #none,
   gpu_be: DeviceKind | #none,
   nan: bool,
+  emit_obj: bool,
+  pgo_generate: Utf8String | #none,
+  pgo_use: Utf8String | #none,
   wasi: bool,
   standalone: bool,
   sub: Utf8String | #none,
@@ -318,22 +321,39 @@ local try_step_global_flag(g: GlobalScan, argv: [Utf8String], i: int, tok: Utf8S
 local step_global_tok(g: GlobalScan, argv: [Utf8String], i: int) -> #ok((GlobalScan, int))
   | #err(Utf8String) {
   tok = argv[i] else #outOfBounds -> "";
-  match g.sub {
-    #none -> match try_step_global_flag(g, argv, i, tok) {
-      #ok(p) -> #ok(p),
+  if g.in_tail { #ok((g with { sub_rest = g.sub_rest.push(tok) }, i + 1)) } else if tok == "--emit-obj" {
+    #ok((g with { emit_obj = true }, i + 1))
+  } else if tok == "--pgo-generate" {
+    next_tok = argv[i + 1] else #outOfBounds -> "";
+    has_val = i + 1 < argv.len
+      && next_tok.byte_len > 0
+      && !is_flag_tok(next_tok)
+      && match g.sub { #none -> false, _ -> true };
+    if has_val { #ok((g with { pgo_generate = next_tok }, i + 2)) } else {
+      #ok((g with { pgo_generate = "" }, i + 1))
+    }
+  } else if tok == "--pgo-use" {
+    match cli_need_val(argv, i + 1, tok) {
       #err(e) -> #err(e),
-      #miss -> #ok((g with { sub = tok }, i + 1)),
-    },
-    sub_name -> if g.in_tail { #ok((g with { sub_rest = g.sub_rest.push(tok) }, i + 1)) } else if tok
-      == "--" { #ok((g with { sub_rest = g.sub_rest.push(tok), in_tail = true }, i + 1)) } else if sub_name
-      == "build"
-      || sub_name == "run" {
-      match try_step_global_flag(g, argv, i, tok) {
+      #ok(v) -> #ok((g with { pgo_use = v }, i + 2)),
+    }
+  } else {
+    match g.sub {
+      #none -> match try_step_global_flag(g, argv, i, tok) {
         #ok(p) -> #ok(p),
         #err(e) -> #err(e),
-        #miss -> #ok((g with { sub_rest = g.sub_rest.push(tok) }, i + 1)),
-      }
-    } else { #ok((g with { sub_rest = g.sub_rest.push(tok) }, i + 1)) },
+        #miss -> #ok((g with { sub = tok }, i + 1)),
+      },
+      sub_name -> if tok == "--" {
+        #ok((g with { sub_rest = g.sub_rest.push(tok), in_tail = true }, i + 1))
+      } else if sub_name == "build" || sub_name == "run" {
+        match try_step_global_flag(g, argv, i, tok) {
+          #ok(p) -> #ok(p),
+          #err(e) -> #err(e),
+          #miss -> #ok((g with { sub_rest = g.sub_rest.push(tok) }, i + 1)),
+        }
+      } else { #ok((g with { sub_rest = g.sub_rest.push(tok) }, i + 1)) },
+    }
   }
 }
 
@@ -354,6 +374,9 @@ parse_cli_args(raw_argv: [Utf8String]) -> #ok(Cli) | #err(Utf8String) {
       backend: #none,
       gpu_be: #none,
       nan: false,
+      emit_obj: false,
+      pgo_generate: #none,
+      pgo_use: #none,
       wasi: false,
       standalone: false,
       sub: #none,
@@ -388,7 +411,14 @@ parse_cli_args(raw_argv: [Utf8String]) -> #ok(Cli) | #err(Utf8String) {
             #ok(cmd) -> #ok(
               Cli(
                 target: g.target,
-                device: DeviceArgs(backend: g.backend, gpu_backend: g.gpu_be, debug_nan_origin: g.nan),
+                device: DeviceArgs(
+                  backend: g.backend,
+                  gpu_backend: g.gpu_be,
+                  debug_nan_origin: g.nan,
+                  emit_obj: g.emit_obj,
+                  pgo_generate: g.pgo_generate,
+                  pgo_use: g.pgo_use,
+                ),
                 wasi: g.wasi,
                 standalone: g.standalone,
                 command: cmd,

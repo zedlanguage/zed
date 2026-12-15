@@ -21,6 +21,7 @@ type CompletionItemKind = #compFunction
   | #compMethod
   | #compField
   | #compVariable
+  | #compParameter
   | #compStruct
   | #compModule
   | #compTypeParam;
@@ -33,6 +34,7 @@ completion_kind_lsp_code(kind: CompletionItemKind) -> int = match kind {
   #compFunction -> 3,
   #compField -> 5,
   #compVariable -> 6,
+  #compParameter -> 6,
   #compModule -> 9,
   #compStruct -> 22,
   #compTypeParam -> 25,
@@ -46,6 +48,7 @@ completion_kind_as_str(kind: CompletionItemKind) -> Utf8String = match kind {
   #compFunction -> "function",
   #compField -> "field",
   #compVariable -> "variable",
+  #compParameter -> "parameter",
   #compModule -> "module",
   #compStruct -> "struct",
   #compTypeParam -> "type_parameter",

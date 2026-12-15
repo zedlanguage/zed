@@ -45,9 +45,9 @@ type FoldOp = #prim(Prim) | #func(TermId, bool);
 /// - [#canonicalTree]: Unit variant `#canonicalTree`.
 /// - [#compensated]: Unit variant `#compensated`.
 /// - [#unordered]: Unit variant `#unordered`.
-type FoldPolicy = #default | #canonicalTree | #compensated | #unordered;
+type FoldPolicy = #default | #canonicalTree | #compensated | #unordered | #exact;
 
-/// Returns the canonical hash tag byte (`0..=3`) for [policy] (`FoldPolicy::to_tag`).
+/// Returns the canonical hash tag byte (`0..=4`) for [policy] (`FoldPolicy::to_tag`).
 ///
 /// ## Params
 /// - [policy]: [FoldPolicy].
@@ -59,6 +59,7 @@ fold_policy_to_tag(policy: FoldPolicy) -> int = match policy {
   #canonicalTree -> 1,
   #compensated -> 2,
   #unordered -> 3,
+  #exact -> 4,
 };
 
 /// Kind of fixpoint represented by a `Fix` term (`term.rs::FixKind`).
@@ -91,7 +92,7 @@ type ParBoolOp = #and | #or;
 /// - [#speculativeSelect]: Unit variant `#speculativeSelect`.
 type ParForkJoinMode = #all | #cancelOnFalse | #cancelOnTrue | #speculativeSelect;
 
-/// Returns the canonical hash tag byte (`0..=3`) for [mode] (`ParForkJoinMode::to_tag`).
+/// Returns the canonical hash tag byte (`0..=4`) for [mode] (`ParForkJoinMode::to_tag`).
 ///
 /// ## Params
 /// - [mode]: [ParForkJoinMode].
