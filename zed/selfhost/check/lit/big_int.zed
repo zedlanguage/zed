@@ -1,4 +1,6 @@
 //! Balanced divide-and-conquer byte-slice radix parser (`O(n log n)`).
+//!
+//! Mirrors: crates/zed-check/src/lit.rs
 
 /// Converts one ASCII byte [b] to a digit value in [radix], or `-1` if invalid.
 local radix_digit_val(b: int, radix: int) -> int {
