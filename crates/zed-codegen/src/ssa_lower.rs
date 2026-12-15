@@ -28,7 +28,7 @@ use crate::ssa_ctrl::{
 };
 pub use crate::ssa_ctrl_branch::FuncValMap;
 pub use crate::ssa_entry::{FuncDebugInfo, FuncMeta};
-use crate::ssa_entry::{declare_top_funcs, define_entry_wrapper, emit_rc_ops};
+use crate::ssa_entry::{declare_top_funcs, define_entry_wrapper};
 use crate::ssa_lower_ext::{
     LowerExtState, enter_lambda_frame_scope, is_compound_node, lower_lambda_node,
 };
@@ -329,7 +329,7 @@ pub(crate) fn lower_region_outcome<M: Module>(
         .flatten();
     let is_lambda_root = enter_lambda_frame_scope(fl, rid);
     fl.rc_ledger.enter_region(fl.mctx.zir, fl.mctx.rc, rid);
-    emit_rc_ops(fl, rid, &entry_ops, None);
+    crate::ssa_lower_ext::ssa_theta_pingpong::emit_rc_ops_filtered(fl, rid, &entry_ops, None);
     emit_region_refills(fl, rid);
     let skip_sw = crate::match_plan::collect_region_switch_skip_nodes(fl.mctx, rid, &node_order);
     let filtered_order: Vec<NodeId>;
@@ -362,7 +362,7 @@ pub(crate) fn lower_region_outcome<M: Module>(
         }
     }
     emit_region_exit_promotions(fl, rid);
-    emit_rc_ops(fl, rid, &exit_ops, None);
+    crate::ssa_lower_ext::ssa_theta_pingpong::emit_rc_ops_filtered(fl, rid, &exit_ops, None);
     fl.rc_ledger.pop_scope();
     if is_lambda_root {
         drop_frame_scope_slots(fl, rid);
@@ -402,8 +402,12 @@ pub(crate) fn lower_node<M: Module>(
     let pre_reuse = opt
         .reuse_from
         .filter(|_| !fl.mctx.ext.scalar.plan.is_skipped_alloc(nid));
-    emit_rc_ops(fl, rid, &nops.pre, pre_reuse);
-    let out_vals = if let Some(v) = sr::try_lower_fast_node(fl, nid, &inputs, &outputs, opt) {
+    crate::ssa_lower_ext::ssa_theta_pingpong::emit_rc_ops_filtered(fl, rid, &nops.pre, pre_reuse);
+    let out_vals = if let Some(v) =
+        crate::ssa_lower_ext::ssa_theta_pingpong::try_lower_pingpong_seed(fl, nid)
+    {
+        v
+    } else if let Some(v) = sr::try_lower_fast_node(fl, nid, &inputs, &outputs, opt) {
         v
     } else if let Some(sc) = opt.const_fold {
         vec![emit_const_scalar(fl, sc, first_out_repr(fl, &outputs))]
@@ -411,7 +415,7 @@ pub(crate) fn lower_node<M: Module>(
         lower_node_kind(fl, rid, nid, kind, &inputs, &outputs, opt)?
     };
     sr::commit_node_outputs(fl, &outputs, out_vals);
-    emit_rc_ops(fl, rid, &nops.post, None);
+    crate::ssa_lower_ext::ssa_theta_pingpong::emit_rc_ops_filtered(fl, rid, &nops.post, None);
     fl.rc_ledger
         .after_node(fl.mctx.zir, fl.mctx.rc, rid, nid, is_compound);
     Ok(())

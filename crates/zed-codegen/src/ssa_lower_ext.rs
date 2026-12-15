@@ -8,6 +8,9 @@ use zed_hash::FastHashMap;
 use zed_span::Span;
 use zed_zir::{FuncId, ModuleRcPlan, NodeId, RegionId, RegionKind, ValueId, ZirModule};
 
+#[path = "ssa_theta_pingpong.rs"]
+pub(crate) mod ssa_theta_pingpong;
+
 use crate::scalar_ret_lower as sr;
 use crate::ssa_entry::{
     FuncDebugInfo, FuncMeta, PrologueGuardMask, emit_stack_guard_prologue, finish_top_func_body,
@@ -58,6 +61,7 @@ pub(crate) struct LowerExtState {
     pub(crate) o15b: crate::ssa_o15b_fast::O15bLowerState,
     pub(crate) hoisted_mut_flat_vecs: crate::ssa_flat_mut_licm::HoistedMutFlatTable,
     pub(crate) hoisted_strs: crate::ssa_str_fast::ssa_str_licm::HoistedStrTable,
+    pub(crate) pingpong: ssa_theta_pingpong::PingPongState,
 }
 
 impl LowerExtState {
@@ -95,6 +99,7 @@ impl LowerExtState {
         self.active_frame_slots.clear();
         self.scalar.clear();
         self.o15b.clear();
+        self.pingpong.clear();
     }
 
     pub(crate) fn prepare_root(
