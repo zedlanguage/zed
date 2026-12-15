@@ -501,7 +501,7 @@ fn r9_sketch_ide_vscode_manifest_and_tm_grammar_rfc8259_strict() -> TestRes {
     let allowed_pkg_urls = [
         "https://github.com/ZedPL/zedc.git",
         "https://github.com/ZedPL/zedc/issues",
-        "https://zedlang.org/",
+        "https://zedpl.org/",
         "https://zed-live-docs.web.app",
     ];
     for &rel in VSCODE_FILES {

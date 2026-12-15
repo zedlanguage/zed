@@ -408,7 +408,7 @@ fn derive_codesign_ident(entry_file: &Path) -> String {
         .chars()
         .map(|c| if is_ident_ch(c) { c } else { '_' })
         .collect();
-    format!("org.zedlang.{clean}")
+    format!("org.zedpl.{clean}")
 }
 
 fn write_cross_artifact(

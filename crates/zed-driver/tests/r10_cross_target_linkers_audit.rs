@@ -303,7 +303,7 @@ import macho64_link.{macho64_link};
 import unit_image.{SEC_TEXT, ui_add_atom, ui_set_entry, unit_image_new};
 main() -> [int] {
   img = ui_set_entry(ui_add_atom(unit_image_new(#aarch64), "e", SEC_TEXT, [192, 3, 95, 214], 4, 0), 0);
-  macho64_link(img, "org.zedlang.empty") else #linkError -> []
+  macho64_link(img, "org.zedpl.empty") else #linkError -> []
 }
 "#;
     let m = parse_bytes("l06", &jit_eval_surface("l06_macho_data_vm", src)?)?;
@@ -344,7 +344,7 @@ import unit_image.{SEC_BSS, SEC_TEXT, ui_add_atom, ui_add_root, ui_set_entry, un
 main() -> [int] {
   i0 = ui_set_entry(ui_add_atom(unit_image_new(#aarch64), "e", SEC_TEXT, [192, 3, 95, 214], 4, 0), 0);
   i1 = ui_add_root(ui_add_atom(i0, "bigbss", SEC_BSS, fill(16385, 0), 16, 0), 1);
-  macho64_link(i1, "org.zedlang.bss") else #linkError -> []
+  macho64_link(i1, "org.zedpl.bss") else #linkError -> []
 }
 "#;
     let m = parse_bytes("l07", &jit_eval_surface("l07_macho_linkedit", src)?)?;
@@ -390,11 +390,11 @@ main() -> [int] {
   i1 = ui_add_import(i0, LIB_LIBSYSTEM, "exit", 0);
   i2 = ui_add_root(ui_add_atom(i1, "p", SEC_DATA, [0, 0, 0, 0, 0, 0, 0, 0], 8, 0), 1);
   i3 = ui_add_reloc(i2, 1, 0, R_A64_ABS64, 0, TGT_IMPORT, 8);
-  m_ok = macho64_link(i3, "org.zedlang.bind") else #linkError -> [];
+  m_ok = macho64_link(i3, "org.zedpl.bind") else #linkError -> [];
 
   u0 = ui_add_root(ui_add_atom(i1, "unaligned", SEC_DATA, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 1, 0), 1);
   u1 = ui_add_reloc(u0, 1, 2, R_A64_ABS64, 0, TGT_IMPORT, 0);
-  m_bad = macho64_link(u1, "org.zedlang.bad") else #linkError -> [1];
+  m_bad = macho64_link(u1, "org.zedpl.bad") else #linkError -> [1];
   // Extract byte 3 (bits 24..31 = addend) of __DATA[0..8] at fileoff 0x8000
   [gb(m_ok, 32768 + 3), if m_bad.len == 1 then 1 else 0]
 }
