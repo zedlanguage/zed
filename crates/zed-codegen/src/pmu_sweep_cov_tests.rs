@@ -418,7 +418,7 @@ fn exercise_borrowed_shaken_and_call_scan(sr_r: &ShareRoots, f_em: &FuelLimits) 
     assert!(run_prepare_module(&m3, &rc3, true)?.shake_remap().is_some());
 
     let mut m3_dup = m3.clone();
-    for rid_slot in &mut m3_dup.region_lists {
+    for rid_slot in &mut m3_dup.region_pool {
         if *rid_slot == gb3b {
             *rid_slot = gb3a;
         }
