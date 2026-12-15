@@ -16,7 +16,8 @@ use zed_syntax::{CANON_LINE_WIDTH, SyntaxMode, format_source_canonical_with_mode
 
 use crate::commands::CliExitCode;
 use crate::lsp_json::{
-    JsonVal, RpcId, full_doc_end_position, parse_json, read_lsp_frame, write_lsp_frame,
+    JsonVal, RpcId, full_doc_end_position, lsp_pos_to_byte_offset, parse_json, read_lsp_frame,
+    write_lsp_frame,
 };
 use crate::lsp_session_rpc::{
     begin_rpc_response, dispatch_session_request, extract_position, json_rpc_error,
