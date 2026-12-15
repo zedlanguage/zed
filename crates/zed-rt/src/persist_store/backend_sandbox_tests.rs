@@ -275,3 +275,47 @@ fn sandboxed_io_operations_and_file_journal_error_edges() -> TestRes {
     assert_eq!(mem_be.sync_count(), 0);
     Ok(())
 }
+
+#[test]
+fn sandbox_grant_root_edges_and_debug_formats() -> TestRes {
+    let tmp = SbTmpDir::new("grant_edges")?;
+    let parent = tmp.path().join("parent");
+    fs::create_dir_all(&parent)?;
+    let pinned = vec![parent.clone()];
+
+    // 1. Auto-creating a missing grant root directly inside a pinned parent succeeds.
+    let fresh_grant = parent.join("auto_created");
+    let fg_s = fresh_grant.to_string_lossy().into_owned();
+    let fg_caps = PortCaps::deny_all().allow_write(&fg_s)?;
+    let sb = SandboxedStoreDir::open(&fg_s, &fg_caps, &pinned).map_err(|e| format!("{e:?}"))?;
+    assert!(format!("{sb:?}").contains("SandboxedStoreDir"));
+
+    // 2. Grant root that is a regular file returns `Persist`, and `file/sub` hits `ENOTDIR`.
+    let reg_grant = parent.join("reg_grant");
+    fs::write(&reg_grant, b"not-a-dir")?;
+    let rg_s = reg_grant.to_string_lossy().into_owned();
+    let rg_caps = PortCaps::deny_all().allow_write(&rg_s)?;
+    let err_reg = SandboxedStoreDir::open(&rg_s, &rg_caps, &pinned).unwrap_err();
+    assert!(matches!(err_reg, StoreOpenCapError::Persist(_)));
+    assert!(format!("{err_reg:?}").contains("Persist"));
+
+    let enotdir_s = reg_grant.join("child").to_string_lossy().into_owned();
+    let enotdir_caps = PortCaps::deny_all().allow_write(&enotdir_s)?;
+    let err_enotdir = SandboxedStoreDir::open(&enotdir_s, &enotdir_caps, &pinned).unwrap_err();
+    assert!(matches!(err_enotdir, StoreOpenCapError::Persist(_)));
+
+    // 3. Grant root that is itself a symlink is denied (`PermissionDenied`), and `Debug` works.
+    #[cfg(unix)]
+    {
+        let target_dir = parent.join("real_target");
+        fs::create_dir_all(&target_dir)?;
+        let sym_grant = parent.join("sym_grant");
+        std::os::unix::fs::symlink(&target_dir, &sym_grant)?;
+        let sg_s = sym_grant.to_string_lossy().into_owned();
+        let sg_caps = PortCaps::deny_all().allow_write(&sg_s)?;
+        let err_sym = SandboxedStoreDir::open(&sg_s, &sg_caps, &pinned).unwrap_err();
+        assert!(matches!(err_sym, StoreOpenCapError::PermissionDenied));
+        assert!(format!("{err_sym:?}").contains("PermissionDenied"));
+    }
+    Ok(())
+}
