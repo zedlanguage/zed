@@ -83,7 +83,7 @@ import util.{gi, si};
 
 import self_test_profiles.{verify_arm64_and_wasm_profiles, verify_x64_abi_profiles};
 
-local PASS_SCORE: int = 100;
+local PASS_SCORE = 100;
 
 /// Verifies all 6 normative ABI profiles and 7 release target invariants (`100` on full pass).
 verify_all_6_abi_profiles() -> int {

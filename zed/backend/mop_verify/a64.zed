@@ -137,16 +137,16 @@ A64_MOVZ = 13;
 A64_MSR_DIT = 14;
 
 /// Sample A64 `MOVZ` immediate (`0x1234`).
-local SAMPLE_MOVZ_IMM: int = 0x1234;
+local SAMPLE_MOVZ_IMM = 0x1234;
 
 /// Sample A64 condition code `LT` (`11`).
-local SAMPLE_COND_LT: int = 11;
+local SAMPLE_COND_LT = 11;
 
 /// Sample A64 condition code `NE` (`1`).
-local SAMPLE_COND_NE: int = 1;
+local SAMPLE_COND_NE = 1;
 
 /// Sample A64 condition code `LE` (`13`).
-local SAMPLE_COND_LE: int = 13;
+local SAMPLE_COND_LE = 13;
 
 /// Canonical decoded A64 instruction (unused fields are `0`).
 ///

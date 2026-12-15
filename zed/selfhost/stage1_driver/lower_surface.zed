@@ -375,7 +375,14 @@ try_lower_arr_hof_method(
           (em3, #arr(np, rty, -1))
         } else {
           (em3, res_w) = emit_rt_call(fn_cnt, em2, "s1_arr_foldl", [ptr, iw, cw]);
-          (em3, #val(res_w, rty))
+          lv = match rty {
+            #struct(_) -> #boxed(res_w, rty),
+            #record(_) -> #boxed(res_w, rty),
+            #tuple(_) -> #boxed(res_w, rty),
+            #array(et) -> #arr(res_w, et, -1),
+            _ -> #val(res_w, rty),
+          };
+          (em3, lv)
         },
       },
     }

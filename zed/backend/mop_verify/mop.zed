@@ -64,10 +64,10 @@ SYS_DIT = 4;
 SYS_FREE = 5;
 
 /// Sentinel invalid kind A for out-of-bounds comparison mismatch.
-local INVALID_KIND_A: int = -1;
+local INVALID_KIND_A = -1;
 
 /// Sentinel invalid kind B for out-of-bounds comparison mismatch.
-local INVALID_KIND_B: int = -2;
+local INVALID_KIND_B = -2;
 
 /// One ISA-generic micro-operation (register fields are `-1` when unused).
 ///

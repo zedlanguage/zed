@@ -14,51 +14,51 @@ import spec.{AbiSpec, ISA_WASM32};
 import util.{align_up, gi};
 
 /// External C / OS ABI calling convention (`@foreign` / `@export("c")`).
-CALL_CONV_C: int = 0;
+CALL_CONV_C = 0;
 
 /// Internal Zed calling convention (keeps `(rax, rdx)` 16-byte `Word` returns even on Win64!).
-CALL_CONV_FASTCC: int = 1;
+CALL_CONV_FASTCC = 1;
 
 /// 64-bit integer argument kind (`0`).
-ARG_I64: int = 0;
+ARG_I64 = 0;
 
 /// 64-bit floating-point argument kind (`1`).
-ARG_F64: int = 1;
+ARG_F64 = 1;
 
 /// 16-byte two-word aggregate argument kind (`2`).
-ARG_WORD16: int = 2;
+ARG_WORD16 = 2;
 
 /// 32-bit integer argument kind (`3`).
-ARG_I32: int = 3;
+ARG_I32 = 3;
 
 /// 16-bit integer argument kind (`4`).
-ARG_I16: int = 4;
+ARG_I16 = 4;
 
 /// 8-bit integer argument kind (`5`).
-ARG_I8: int = 5;
+ARG_I8 = 5;
 
 /// Void return kind (`6`).
-ARG_VOID: int = 6;
+ARG_VOID = 6;
 
 /// Argument/return passed in a single GPR (`0`).
-LOC_GPR: int = 0;
+LOC_GPR = 0;
 
 /// Argument/return passed in a vector/FP register (`1`).
-LOC_VEC: int = 1;
+LOC_VEC = 1;
 
 /// Argument/return passed in a GPR pair (`2`).
-LOC_GPR_PAIR: int = 2;
+LOC_GPR_PAIR = 2;
 
 /// Argument passed on the outgoing stack frame (`3`).
-LOC_STACK: int = 3;
+LOC_STACK = 3;
 
 /// Argument/return passed indirectly via pointer in a GPR (`4`).
-LOC_BY_PTR_GPR: int = 4;
+LOC_BY_PTR_GPR = 4;
 
 /// Argument/return passed on the Wasm typed value stack (`5`).
-LOC_WASM_VAL: int = 5;
+LOC_WASM_VAL = 5;
 
-local ARG_SIZE_I32: int = 4;
+local ARG_SIZE_I32 = 4;
 
 /// Lowered ABI placement for a single call argument.
 struct ArgLoc { kind: int, reg0: int, reg1: int, stack_off: int, size_bytes: int }

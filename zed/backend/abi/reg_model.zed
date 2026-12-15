@@ -29,28 +29,28 @@ import util.{gi, mask_diff, mask_has, mask_popcount, mask_set, mask_to_regs};
 // --- 1. Operation Classes for Fixed-Register Constraints & Two-Address Rules ---
 
 /// General ALU operation class (`0`).
-OP_CLASS_ALU: int = 0;
+OP_CLASS_ALU = 0;
 
 /// Signed integer division operation class (`1`, fixed `rax:rdx` on x86-64).
-OP_CLASS_IDIV: int = 1;
+OP_CLASS_IDIV = 1;
 
 /// Variable-amount shift operation class (`2`, fixed `rcx`/`cl` on x86-64).
-OP_CLASS_SHIFT_VAR: int = 2;
+OP_CLASS_SHIFT_VAR = 2;
 
 /// Function call operation class (`3`).
-OP_CLASS_CALL: int = 3;
+OP_CLASS_CALL = 3;
 
 /// Vector ALU operation class (`4`).
-OP_CLASS_VEC_ALU: int = 4;
+OP_CLASS_VEC_ALU = 4;
 
 /// Memory load operation class (`5`).
-OP_CLASS_LOAD: int = 5;
+OP_CLASS_LOAD = 5;
 
 /// Memory store operation class (`6`).
-OP_CLASS_STORE: int = 6;
+OP_CLASS_STORE = 6;
 
 /// Constant materialization operation class (`7`).
-OP_CLASS_CONST: int = 7;
+OP_CLASS_CONST = 7;
 
 /// Complete register-allocation model computed purely from an [AbiSpec].
 struct ArchRegModel {

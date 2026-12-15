@@ -25,6 +25,24 @@ function mapDiagnosticSeverity(vs, severity) {
   }
 }
 
+function mapCompletionKind(vs, lspKind) {
+  if (typeof lspKind !== "number" || lspKind < 1) {
+    return lspKind;
+  }
+  // LSP CompletionItemKind is 1-based; VS Code CompletionItemKind is 0-based.
+  return vs.CompletionItem ? lspKind - 1 : lspKind;
+}
+
+function toDocumentation(vs, doc) {
+  if (typeof doc === "string") {
+    return doc;
+  }
+  if (doc && typeof doc.value === "string") {
+    return vs.MarkdownString ? new vs.MarkdownString(doc.value) : doc.value;
+  }
+  return undefined;
+}
+
 function registerLspLanguageProviders(vs, context, getClient) {
   if (!vs.languages) {
     return null;
@@ -79,20 +97,29 @@ function registerLspLanguageProviders(vs, context, getClient) {
             const res = await getClient(vs).completion(doc.uri.toString(), pos.line, pos.character, txt);
             const items = Array.isArray(res) ? res : res && Array.isArray(res.items) ? res.items : [];
             return items.map((it) => {
+              const kind = mapCompletionKind(vs, it.kind);
               const item = vs.CompletionItem
-                ? new vs.CompletionItem(it.label, it.kind)
-                : { label: it.label, kind: it.kind };
+                ? new vs.CompletionItem(it.label, kind)
+                : { label: it.label, kind };
               if (it.detail) {
                 item.detail = it.detail;
               }
-              if (it.documentation) {
-                item.documentation = it.documentation;
+              if (typeof it.insertText === "string") {
+                item.insertText = it.insertText;
+              }
+              if (typeof it.sortText === "string") {
+                item.sortText = it.sortText;
+              }
+              const docVal = toDocumentation(vs, it.documentation);
+              if (docVal !== undefined) {
+                item.documentation = docVal;
               }
               return item;
             });
           },
         },
         ".",
+        "?",
         "#",
         "@"
       )
@@ -111,7 +138,9 @@ function applyPublishedDiagnostics(vs, diagCollection, params) {
     .map((d) => {
       const rng = toVsRange(vs, d.range);
       const sev = mapDiagnosticSeverity(vs, d.severity);
-      const diag = vs.Diagnostic ? new vs.Diagnostic(rng, d.message, sev) : { range: rng, message: d.message, severity: sev };
+      const diag = vs.Diagnostic
+        ? new vs.Diagnostic(rng, d.message, sev)
+        : { range: rng, message: d.message, severity: sev };
       if (d.code !== undefined) {
         diag.code = d.code;
       }
@@ -123,5 +152,6 @@ function applyPublishedDiagnostics(vs, diagCollection, params) {
 
 module.exports = {
   applyPublishedDiagnostics,
+  mapCompletionKind,
   registerLspLanguageProviders,
 };

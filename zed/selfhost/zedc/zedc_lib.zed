@@ -353,7 +353,7 @@ gardel_zedc_mirrors_ok() -> bool {
 /// Structured [CliRunOutcome].
 run_cli_pure(argv: [Utf8String], files: Map(Utf8String, Utf8String)) -> CliRunOutcome {
   match parse_cli_args(argv) {
-    #err(msg) -> finalize_cli_outcome(#err(msg), false),
+    #err(msg) -> CliRunOutcome(exit_code: 2, stdout: "", stderr: "Error: " ++ msg),
     #ok(cli) -> {
       wants_json = command_wants_json(cli.command);
       match execute_cli_pure(cli, files) {

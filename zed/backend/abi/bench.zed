@@ -83,39 +83,39 @@ import util.{append_i, gi};
 
 // --- 1. Private Benchmark Workload Shape Constants ---
 
-local BENCH_RA_WIN_SIZE: int = 8;
+local BENCH_RA_WIN_SIZE = 8;
 
-local BENCH_RA_SHUF_MUL: int = 5;
+local BENCH_RA_SHUF_MUL = 5;
 
-local BENCH_RA_SHUF_ADD: int = 3;
+local BENCH_RA_SHUF_ADD = 3;
 
-local BENCH_RA_WIN_MASK: int = 7;
+local BENCH_RA_WIN_MASK = 7;
 
-local BENCH_RA_SPAN_BASE: int = 4;
+local BENCH_RA_SPAN_BASE = 4;
 
-local BENCH_RA_SPAN_MASK: int = 15;
+local BENCH_RA_SPAN_MASK = 15;
 
-local BENCH_RA_VEC_MASK: int = 3;
+local BENCH_RA_VEC_MASK = 3;
 
-local BENCH_RA_REM_MASK: int = 15;
+local BENCH_RA_REM_MASK = 15;
 
-local BENCH_RA_REM_CALL: int = 7;
+local BENCH_RA_REM_CALL = 7;
 
-local BENCH_RA_REM_IDIV: int = 11;
+local BENCH_RA_REM_IDIV = 11;
 
-local BENCH_RA_REM_SHIFT: int = 13;
+local BENCH_RA_REM_SHIFT = 13;
 
-local BENCH_SCHED_GRP_SIZE: int = 8;
+local BENCH_SCHED_GRP_SIZE = 8;
 
-local BENCH_SCHED_GRP_MASK: int = 7;
+local BENCH_SCHED_GRP_MASK = 7;
 
-local BENCH_SCHED_STORE_BASE: int = 1024;
+local BENCH_SCHED_STORE_BASE = 1024;
 
-local BENCH_PRESSURE_LOADS: int = 18;
+local BENCH_PRESSURE_LOADS = 18;
 
-local BENCH_PRESSURE_TOTAL: int = 27;
+local BENCH_PRESSURE_TOTAL = 27;
 
-local BENCH_PRESSURE_SCORE_MUL: int = 100;
+local BENCH_PRESSURE_SCORE_MUL = 100;
 
 /// Pre-builds a realistic `n`-interval SSA `RaProgram` with mixed GPR/Vec intervals, periodic calls,
 /// `idiv`/`shift_var` fixed constraints, and live-through two-address operands (`O(n)`).

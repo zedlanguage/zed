@@ -20,7 +20,7 @@ import spec.{
 
 import util.{fill_i, gi};
 
-local WORKLOAD_VREGS: int = 10;
+local WORKLOAD_VREGS = 10;
 
 /// Builds a loop + 4-arg call + return workload for [target_id].
 local loop_call_workload(target_id: int) -> (ArchRegModel, RaProgram, RaMoveHints) | #invalidTarget {

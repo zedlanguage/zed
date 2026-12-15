@@ -88,67 +88,67 @@ import util.{push_u32_le, read_u32_le};
 // --- 1. AArch64 Frame / `__chkstk` Instruction Tags (`0..=20`) ---
 
 /// 64-bit add immediate (`add xd/sp, xn/sp, #imm{, lsl #12}`).
-ARM_ADD_IMM: int = 0;
+ARM_ADD_IMM = 0;
 
 /// 64-bit subtract immediate (`sub xd/sp, xn/sp, #imm{, lsl #12}`).
-ARM_SUB_IMM: int = 1;
+ARM_SUB_IMM = 1;
 
 /// 64-bit flag-setting subtract immediate (`subs xd, xn, #imm{, lsl #12}`).
-ARM_SUBS_IMM: int = 2;
+ARM_SUBS_IMM = 2;
 
 /// 64-bit subtract extended register (`sub sp, sp, xm, uxtx #shift`).
-ARM_SUB_EXT_SP: int = 3;
+ARM_SUB_EXT_SP = 3;
 
 /// Store GPR pair with pre-indexed writeback (`stp xt1, xt2, [xn, #imm]!`).
-ARM_STP_PRE: int = 4;
+ARM_STP_PRE = 4;
 
 /// Load GPR pair with post-indexed writeback (`ldp xt1, xt2, [xn], #imm`).
-ARM_LDP_POST: int = 5;
+ARM_LDP_POST = 5;
 
 /// Store GPR pair with signed offset (`stp xt1, xt2, [xn, #imm]`).
-ARM_STP_OFF: int = 6;
+ARM_STP_OFF = 6;
 
 /// Load GPR pair with signed offset (`ldp xt1, xt2, [xn, #imm]`).
-ARM_LDP_OFF: int = 7;
+ARM_LDP_OFF = 7;
 
 /// Store 64-bit FP pair with signed offset (`stp dt1, dt2, [xn, #imm]`).
-ARM_STP_D_OFF: int = 8;
+ARM_STP_D_OFF = 8;
 
 /// Load 64-bit FP pair with signed offset (`ldp dt1, dt2, [xn, #imm]`).
-ARM_LDP_D_OFF: int = 9;
+ARM_LDP_D_OFF = 9;
 
 /// Store 64-bit GPR with unsigned offset (`str xt, [xn, #imm]`).
-ARM_STR_OFF: int = 10;
+ARM_STR_OFF = 10;
 
 /// Load 64-bit GPR with unsigned offset (`ldr xt, [xn, #imm]`).
-ARM_LDR_OFF: int = 11;
+ARM_LDR_OFF = 11;
 
 /// Move wide with zero (`movz xd, #imm16, lsl #hw`).
-ARM_MOVZ: int = 12;
+ARM_MOVZ = 12;
 
 /// Move wide with keep (`movk xd, #imm16, lsl #hw`).
-ARM_MOVK: int = 13;
+ARM_MOVK = 13;
 
 /// Branch with link (`bl #imm26`).
-ARM_BL: int = 14;
+ARM_BL = 14;
 
 /// Conditional branch (`b.cond #imm19`).
-ARM_B_COND: int = 15;
+ARM_B_COND = 15;
 
 /// Bitwise exclusive OR (`eor xd, xn, xm`).
-ARM_EOR_RR: int = 16;
+ARM_EOR_RR = 16;
 
 /// Data Independent Timing state update (`msr dit, #imm1`).
-ARM_MSR_DIT: int = 17;
+ARM_MSR_DIT = 17;
 
 /// Subroutine return via link register (`ret x30`).
-ARM_RET: int = 18;
+ARM_RET = 18;
 
 /// Store 64-bit FP register with unsigned offset (`str dt, [xn, #imm]`).
-ARM_STR_D_OFF: int = 19;
+ARM_STR_D_OFF = 19;
 
 /// Load 64-bit FP register with unsigned offset (`ldr dt, [xn, #imm]`).
-ARM_LDR_D_OFF: int = 20;
+ARM_LDR_D_OFF = 20;
 
 /// Canonical 32-bit AArch64 instruction for prologue/epilogue/`__chkstk` synthesis and round-trip decode.
 struct ArmInst { op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int, shift: int }

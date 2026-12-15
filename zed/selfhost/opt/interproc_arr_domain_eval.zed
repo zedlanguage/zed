@@ -15,7 +15,7 @@ import opt.int_interval_prop.{IntInterval, interval_join};
 import zir.ir_ops.{PrimOp};
 
 /// Maximum `Theta` abstract-interpretation iterations before widening non-convergent slots to Top.
-MAX_THETA_ITERS: int = 4;
+MAX_THETA_ITERS = 4;
 
 /// Optional closed integer interval.
 type OptIntIv = #none | #some(IntInterval);

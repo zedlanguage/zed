@@ -101,7 +101,11 @@ fn root_uri_autoloads_siblings_and_resolves_cross_file_hover_and_definition() {
     );
     let init_resp = srv.handle_message(&init_req).expect("init response");
     assert!(init_resp.contains("\"hoverProvider\":true"));
-    assert!(srv.session().open_unit_count() >= 3);
+    assert_eq!(
+        srv.session().open_unit_count(),
+        0,
+        "initialize must not eagerly compile workspace files"
+    );
 
     let open_notif = format!(
         "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":{},\"languageId\":\"zed\",\"version\":1,\"text\":{}}}}}}}",

@@ -366,8 +366,41 @@ local route_subcommand(
   other -> #err("unknown subcommand `" ++ other ++ "`"),
 };
 
+/// Splits `--flag=value` tokens into `["--flag", "value"]` before subcommand dispatch.
+local expand_eq_argv(raw: [Utf8String]) -> [Utf8String] = loop i {
+  initial .out: [Utf8String] = [];
+  initial after_sep = false;
+  while i < raw.len;
+  tok = raw[i] else #outOfBounds -> "";
+  if after_sep || i == 0 {
+    out' = out.push(tok);
+  } else if tok == "--" {
+    after_sep' = true;
+    out' = out.push(tok);
+  } else {
+    bs = tok.bytes();
+    eq = if bs.len >= 4 && (bs[0] else #outOfBounds -> 0) == 45 && (bs[1] else #outOfBounds -> 0) == 45 {
+      loop j {
+        initial .pos = -1;
+        while j < bs.len && pos < 0;
+        if (bs[j] else #outOfBounds -> 0) == 61 {
+          pos' = j;
+        };
+      }.pos
+    } else { -1 };
+    if eq >= 3 {
+      k = str_from_bytes(bs.slice(0, eq)) else #badEncoding -> tok;
+      v = str_from_bytes(bs.slice(eq + 1, bs.len)) else #badEncoding -> "";
+      out' = out.push(k).push(v);
+    } else {
+      out' = out.push(tok);
+    };
+  };
+}.out;
+
 /// Parses a full `zedc` `argv` (starting at `argv[0] = "zedc"`) into a typed [CliCommand].
-parse_cli_argv(argv: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
+parse_cli_argv(raw_argv: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
+  argv = expand_eq_argv(raw_argv);
   if argv.len < 2 { #err("missing subcommand (try `zedc version` or `zedc check <FILE>`)") } else {
     st = loop {
       initial i = 1;
@@ -412,6 +445,9 @@ parse_cli_argv(argv: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
           i' = i + 1;
         } else if tok == "--version" || tok == "-V" {
           sub' = "version";
+          i' = i + 1;
+        } else if tok == "--help" || tok == "-h" {
+          sub' = "info";
           i' = i + 1;
         } else {
           sub' = tok;

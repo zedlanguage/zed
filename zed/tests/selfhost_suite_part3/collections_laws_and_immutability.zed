@@ -56,10 +56,10 @@ test_non_aliasing_persistence() -> bool {
   arr0 == [1, 2, 3, 4]
     && arr1 == [1, 99, 3, 4, 5]
     && arr2 == [-7, 2, 3, 4]
-    && (m0["a"] else #notFound -> 0) == 10
-    && (m0["b"] else #notFound -> 0) == 20
-    && (m1["a"] else #notFound -> 0) == 100
-    && (m1["c"] else #notFound -> 0) == 30
+    && m0["a"] == 10
+    && m0["b"] == 20
+    && m1["a"] == 100
+    && m1["c"] == 30
     && (m2["b"] else #notFound -> -1) == -1
     && s0.len == 3
     && 2 in s0

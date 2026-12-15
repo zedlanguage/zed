@@ -4,6 +4,8 @@
 // window's counts are final only when the frontier passes the window's end, so a window's line must come out
 // then: not before (it would miss words), and not only when the socket closes (frontier completion). The test
 // harness feeds `sock` from 18-socket-wordfreq.in in arrival order. `.window` as in 17.
+WINDOW_WIDTH = 5;
+
 sock: Stream(Utf8String);
 
 main(m: MainArgs) {
@@ -15,7 +17,7 @@ main(m: MainArgs) {
       },
     )
     .where(msg -> msg[0] >= 0);
-  wins = msgs.window(width: 5, time: msg -> msg[0]);
+  wins = msgs.window(width: WINDOW_WIDTH, time: msg -> msg[0]);
   m.stdout <- for w -> win in wins {
     counts = win.flatMap(msg -> msg[1]).where(x -> x != "").group(x -> x.lower).map(g -> g.count);
     "${w}: ${(for x -> n in counts { "${x}=${n}" }).concat(" ")}"

@@ -96,6 +96,12 @@ import mop.{
   mk_mop,
 };
 
+/// Instruction-stream byte offset 3 (fourth byte of an x86-64 encoding).
+local OFF_BYTE_3 = 3;
+
+/// Instruction-stream byte offset 4 (fifth byte of an x86-64 encoding).
+local OFF_BYTE_4 = 4;
+
 /// `mov r64, r64` (`REX.W 89 /r`).
 X64_MOV_RR = 0;
 
@@ -136,13 +142,13 @@ X64_RET = 11;
 X64_UD2 = 12;
 
 /// Sample x86-64 condition code `NE` (`5`).
-local SAMPLE_CC_NE: int = 5;
+local SAMPLE_CC_NE = 5;
 
 /// Sample x86-64 condition code `G` (`15`).
-local SAMPLE_CC_G: int = 15;
+local SAMPLE_CC_G = 15;
 
 /// Sample byte mismatch sentinel for canonical decode comparison.
-local BYTE_MISMATCH_SENTINEL: int = -2;
+local BYTE_MISMATCH_SENTINEL = -2;
 
 /// Canonical decoded x86-64 instruction (unused fields are `0`).
 ///
@@ -309,7 +315,7 @@ local read_rel32(buf: [int], off: int) -> int {
   u = byte(buf, off)
     + shl(byte(buf, off + 1), LE_SHIFT_B1)
     + shl(byte(buf, off + 2), LE_SHIFT_B2)
-    + shl(byte(buf, off + 3), LE_SHIFT_B3);
+    + shl(byte(buf, off + OFF_BYTE_3), LE_SHIFT_B3);
   if u >= I32_SIGN_BIT then u - U32_MOD else u
 }
 
@@ -321,7 +327,7 @@ local x64_decode_rex(buf: [int], off: int, rex: int) -> X64Dec | #decodeError {
   opc = byte(buf, off + 1);
   is_0f = opc == X64_OPC_ESC_0F;
   op2 = byte(buf, off + 2);
-  m = byte(buf, if is_0f then off + 3 else off + 2);
+  m = byte(buf, if is_0f then off + OFF_BYTE_3 else off + 2);
   reg = shr(bitAnd(m, X64_MODRM_REG_MASK), X64_MODRM_REG_SHIFT) + rr;
   rm = bitAnd(m, X64_REG_LO_MASK) + bb;
   if m < 0 || rex < X64_REX_W_MIN || rex > X64_REX_W_MAX { #decodeError } else if is_0f
@@ -338,8 +344,8 @@ local x64_decode_rex(buf: [int], off: int, rex: int) -> X64Dec | #decodeError {
       == X64_OPC_ADD_MR then X64_ADD_RR else X64_CMP_RR;
     X64Dec(inst: x64_inst(op, rm, reg, 0, 0, 0, 0), next: off + X64_LEN_RR)
   } else if opc == X64_OPC_LEA && bitAnd(m, X64_MODRM_MOD_RM_MASK) == X64_MODRM_DISP8_SIB {
-    sib = byte(buf, off + 3);
-    d = byte(buf, off + 4);
+    sib = byte(buf, off + OFF_BYTE_3);
+    d = byte(buf, off + OFF_BYTE_4);
     di = if d >= BYTE_SIGN_BIT then d - BYTE_MOD else d;
     bs = bitAnd(sib, X64_REG_LO_MASK) + bb;
     ix = bitAnd(shr(sib, X64_SIB_IDX_SHIFT), X64_REG_LO_MASK) + xx;

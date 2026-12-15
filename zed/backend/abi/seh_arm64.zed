@@ -18,100 +18,100 @@ import util.{gi, push_u32_le};
 // --- 1. Windows ARM64 SEH Unwind Opcode & Bitfield Constants ---
 
 /// ARM64 unwind `alloc_s` max 16-byte unit count (`31`).
-ARM64_UW_ALLOC_S_MAX: int = 31;
+ARM64_UW_ALLOC_S_MAX = 31;
 
 /// ARM64 unwind `alloc_m` max 16-byte unit count (`2047`).
-ARM64_UW_ALLOC_M_MAX: int = 2047;
+ARM64_UW_ALLOC_M_MAX = 2047;
 
 /// ARM64 unwind `alloc_m` lead-byte base (`0xC0`).
-ARM64_UW_ALLOC_M_BASE: int = 0xC0;
+ARM64_UW_ALLOC_M_BASE = 0xC0;
 
 /// ARM64 unwind `alloc_m` high-3-bit mask (`7`).
-ARM64_UW_ALLOC_M_HI_MASK: int = 7;
+ARM64_UW_ALLOC_M_HI_MASK = 7;
 
 /// ARM64 unwind `alloc_l` opcode (`0xE0`).
-ARM64_UW_ALLOC_L: int = 0xE0;
+ARM64_UW_ALLOC_L = 0xE0;
 
 /// ARM64 unwind `save_fplr` base (`0x40`).
-ARM64_UW_SAVE_FPLR: int = 0x40;
+ARM64_UW_SAVE_FPLR = 0x40;
 
 /// ARM64 unwind `save_fplr_x` base (`0x80`).
-ARM64_UW_SAVE_FPLR_X: int = 0x80;
+ARM64_UW_SAVE_FPLR_X = 0x80;
 
 /// ARM64 unwind `save_regp` base (`0xC8`).
-ARM64_UW_SAVE_REGP: int = 0xC8;
+ARM64_UW_SAVE_REGP = 0xC8;
 
 /// ARM64 unwind `save_reg` base (`0xD0`).
-ARM64_UW_SAVE_REG: int = 0xD0;
+ARM64_UW_SAVE_REG = 0xD0;
 
 /// ARM64 unwind `save_fregp` base (`0xD8`).
-ARM64_UW_SAVE_FREGP: int = 0xD8;
+ARM64_UW_SAVE_FREGP = 0xD8;
 
 /// ARM64 unwind `save_freg` base (`0xDC`).
-ARM64_UW_SAVE_FREG: int = 0xDC;
+ARM64_UW_SAVE_FREG = 0xDC;
 
 /// ARM64 unwind `set_fp` opcode (`0xE1`).
-ARM64_UW_SET_FP: int = 0xE1;
+ARM64_UW_SET_FP = 0xE1;
 
 /// ARM64 unwind `add_fp` opcode (`0xE2`).
-ARM64_UW_ADD_FP: int = 0xE2;
+ARM64_UW_ADD_FP = 0xE2;
 
 /// ARM64 unwind `nop` padding opcode (`0xE3`).
-ARM64_UW_NOP: int = 0xE3;
+ARM64_UW_NOP = 0xE3;
 
 /// ARM64 unwind `end` terminator opcode (`0xE4`).
-ARM64_UW_END: int = 0xE4;
+ARM64_UW_END = 0xE4;
 
 /// ARM64 unwind 6-bit scaled offset mask (`0x3F`).
-ARM64_UW_OFF6_MASK: int = 0x3F;
+ARM64_UW_OFF6_MASK = 0x3F;
 
 /// ARM64 unwind register low-2-bit shift (`6`).
-ARM64_UW_REG_LO_SH: int = 6;
+ARM64_UW_REG_LO_SH = 6;
 
 /// ARM64 unwind 2-bit field mask (`3`).
-ARM64_UW_REG_2BIT_MASK: int = 3;
+ARM64_UW_REG_2BIT_MASK = 3;
 
 /// ARM64 packed `.pdata` max function length in 4-byte words (`2047`).
-ARM64_PDATA_MAX_WORDS: int = 2047;
+ARM64_PDATA_MAX_WORDS = 2047;
 
 /// ARM64 packed `.pdata` max frame size in 16-byte units (`511`).
-ARM64_PDATA_MAX_FRAME_UNITS: int = 511;
+ARM64_PDATA_MAX_FRAME_UNITS = 511;
 
 /// ARM64 packed `.pdata` max saved GPR count (`10`).
-ARM64_PDATA_MAX_GPRS: int = 10;
+ARM64_PDATA_MAX_GPRS = 10;
 
 /// ARM64 packed `.pdata` max saved FP register count (`8`).
-ARM64_PDATA_MAX_FPS: int = 8;
+ARM64_PDATA_MAX_FPS = 8;
 
 /// ARM64 packed `.pdata` `CR` field for chained frame (`3`).
-ARM64_PDATA_CR_CHAINED: int = 3;
+ARM64_PDATA_CR_CHAINED = 3;
 
 /// ARM64 packed `.pdata` `FunctionLength` bit shift (`2`).
-ARM64_PDATA_SH_WORDS: int = 2;
+ARM64_PDATA_SH_WORDS = 2;
 
 /// ARM64 packed `.pdata` `RegF` bit shift (`13`).
-ARM64_PDATA_SH_REGF: int = 13;
+ARM64_PDATA_SH_REGF = 13;
 
 /// ARM64 packed `.pdata` `RegI` bit shift (`16`).
-ARM64_PDATA_SH_REGI: int = 16;
+ARM64_PDATA_SH_REGI = 16;
 
 /// ARM64 packed `.pdata` `CR` bit shift (`21`).
-ARM64_PDATA_SH_CR: int = 21;
+ARM64_PDATA_SH_CR = 21;
 
 /// ARM64 packed `.pdata` `FrameSize` bit shift (`23`).
-ARM64_PDATA_SH_FRAME: int = 23;
+ARM64_PDATA_SH_FRAME = 23;
 
 /// ARM64 `.xdata` header 18-bit `FunctionLength` mask (`0x3FFFF`).
-ARM64_XDATA_WORDS_MASK: int = 0x3FFFF;
+ARM64_XDATA_WORDS_MASK = 0x3FFFF;
 
 /// ARM64 `.xdata` header `E` (single epilog) bit shift (`21`).
-ARM64_XDATA_SH_E: int = 21;
+ARM64_XDATA_SH_E = 21;
 
 /// ARM64 `.xdata` header `CodeWords` bit shift (`27`).
-ARM64_XDATA_SH_CW: int = 27;
+ARM64_XDATA_SH_CW = 27;
 
 /// ARM64 `.xdata` 4-byte-aligned RVA mask (`0xFFFF_FFFC`).
-ARM64_XDATA_RVA_MASK: int = 0xFFFF_FFFC;
+ARM64_XDATA_RVA_MASK = 0xFFFF_FFFC;
 
 /// Appends ARM64 `.xdata` unwind allocation opcode (`alloc_s`, `alloc_m`, or `alloc_l`) for [frame_bytes].
 local push_arm64_alloc_unwind(codes: [int], frame_bytes: int) -> [int] {
