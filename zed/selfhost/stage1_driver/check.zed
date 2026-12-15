@@ -30,12 +30,13 @@ import stage1_driver.const_eval.{
   eval_str_const_expr,
   extract_foreign_c_sym,
   is_ctor_const_expr,
+  is_empty_arr_const_expr,
   is_f64_const_expr,
   is_str_const_expr,
   unwrap_decl_annots,
 };
 
-import stage1_driver.overload.{has_duplicate_fn_sig, overload_idx_str};
+import stage1_driver.overload.{build_regular_fn_sig, has_duplicate_fn_sig, overload_idx_str};
 
 import stage1_driver.s1_type_res.{resolve_s1_type_with_names};
 
@@ -117,24 +118,19 @@ local register_fn_decl(
               base_exp ++ "__ov" ++ overload_idx_str(prev_ovs.len)
             } else { base_exp };
             idx = acc.fns.len;
-            sig = FnSig(
-              sym_idx: idx,
-              unit_idx:,
-              name: fname,
-              export_name: exp,
-              decl_id: inner_id,
-              param_names: pnames,
-              param_types: ptys,
-              param_secret: psecs,
-              ret_type: rty,
-              arity: pnames.len,
-              is_local: f.is_local,
-              is_cryptosafe: is_cs,
-              init_sec_gpr: smask,
-              is_foreign: false,
-              foreign_c_name: "",
-              foreign_ret_i32: false,
-              is_method: false,
+            sig = build_regular_fn_sig(
+              idx,
+              unit_idx,
+              fname,
+              exp,
+              inner_id,
+              pnames,
+              ptys,
+              psecs,
+              rty,
+              f.is_local,
+              is_cs,
+              smask,
             );
             ovs2 = prev_ovs.push(idx);
             p_ovs: [int] = acc.pub_fn_overloads.get(fname) else #notFound -> [];
@@ -275,6 +271,8 @@ local register_const_decl(arena: AstArena, it: StringInterner, acc: EnvAccum, db
             acc with { str_consts = acc.str_consts.set(nm, sv), pub_str_consts = pub_s, local_names = ln }
           },
         }
+      } else if is_empty_arr_const_expr(arena, db.value) {
+        acc with { aliases = acc.aliases.set(nm, #array(#int)), local_names = ln }
       } else if is_ctor_const_expr(arena, it, db.value) {
         acc with { aliases = acc.aliases.set(nm, #any), local_names = ln }
       } else {

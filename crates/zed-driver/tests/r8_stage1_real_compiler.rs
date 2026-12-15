@@ -353,7 +353,7 @@ const SINGLE_FILE_PROGRAMS: &[(&str, &str, i64, &str, bool)] = &[
     ),
     (
         "07_cryptosafe_cmov_select",
-        "@cryptosafe\nct_select(cond: int with taint(#secret), a: int with taint(#secret), b: int with taint(#secret)) -> int = if cond != 0 then a else b;\nmain() -> int = ct_select(1, 1337, 9999) + ct_select(0, 1337, 42);\n",
+        "@cryptosafe\nct_select(cond: int[-1000000..=1000000] with taint(#secret), a: int[-1000000..=1000000] with taint(#secret), b: int[-1000000..=1000000] with taint(#secret)) -> int = if cond != 0 then a else b;\nmain() -> int = ct_select(1, 1337, 9999) + ct_select(0, 1337, 42);\n",
         1379,
         "extern int64_t ct_select(int64_t, int64_t, int64_t); if (ct_select(1, 1337, 9999) != 1337 || ct_select(0, 1337, 9999) != 9999 || ct_select(-7, -55, 88) != -55) return 16;",
         false,

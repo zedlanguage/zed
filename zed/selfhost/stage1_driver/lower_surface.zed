@@ -28,7 +28,7 @@ import stage1_driver.lower_box.{
   s1_map_key_kind,
 };
 
-import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, Machine};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, Machine, TupleElemsFrame};
 
 import stage1_driver.lower_surface_ext.{
   lower_char32_tagged,
@@ -475,9 +475,12 @@ step_surface_expr(ro: LowerRo, m: Machine, expr: Expr, in_tail: bool) -> Machine
 
 /// Delegates unresolved identifier lookup for builtin HOF names (`min`, `max`).
 resolve_surface_ident(ro: LowerRo, m: Machine, nm: Utf8String) -> Machine
-  | CompileErr = if ro.mod_env.struct_by_name.contains(nm)
-  || ro.mod_env.aliases.contains(nm)
-  || nm == "IntervalSet" {
-  (b1, z) = irb_const_i64(m.st.b, 0);
-  m with { st = m.st with { b = b1 }, vals = m.vals.push(#val(z, #any)) }
-} else { resolve_builtin_fn_ident(ro, m, nm) };
+  | CompileErr = match ro.mod_env.aliases.get(nm) {
+  #array(_) -> m with {
+    frames = m.frames.push(#tupElems(TupleElemsFrame(elems: [], idx: 0, acc_vals: [], is_array: true))),
+  },
+  _ -> if ro.mod_env.struct_by_name.contains(nm) || ro.mod_env.aliases.contains(nm) || nm == "IntervalSet" {
+    (b1, z) = irb_const_i64(m.st.b, 0);
+    m with { st = m.st with { b = b1 }, vals = m.vals.push(#val(z, #any)) }
+  } else { resolve_builtin_fn_ident(ro, m, nm) },
+};
