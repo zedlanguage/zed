@@ -1,0 +1,29 @@
+//! Fail-closed ZIR extractor for declarative 2D `Ring2` `(1, 1)` hyperplane wavefront families.
+//!
+//! Mirrors: crates/zed-codegen/src/wavefront_tiled/extract.rs
+
+/// Structural witness checked before extracting a declarative 2D `Ring2` wavefront (`Wave2dExtractGuard`).
+///
+/// ## Fields
+/// - [has_ring2_retention]: `true` when the outer `Theta` carries a `FixedRing(2)` retention plan.
+/// - [dep_vec_unit]: `true` when dependence vectors are strictly `(1, 0)` and `(0, 1)`.
+/// - [is_pure_body]: `true` when the inner scalar recurrence body is pure and non-trapping.
+/// - [is_cryptosafe]: `true` when `@cryptosafe` prohibits tiled wavefront extraction.
+struct Wave2dExtractGuard {
+  has_ring2_retention: bool,
+  dep_vec_unit: bool,
+  is_pure_body: bool,
+  is_cryptosafe: bool,
+}
+
+/// Returns `true` when [g] passes all fail-closed structural checks for 2D wavefront extraction.
+///
+/// ## Params
+/// - [g]: Candidate [Wave2dExtractGuard].
+///
+/// ## Returns
+/// `true` iff extraction is sound.
+can_extract_wave2d_family(g: Wave2dExtractGuard) -> bool = g.has_ring2_retention
+  && g.dep_vec_unit
+  && g.is_pure_body
+  && !g.is_cryptosafe;

@@ -1,0 +1,22 @@
+//! Pure safe Cranelift SSA IR builders for declarative 2D tiled wavefront kernels.
+//!
+//! Mirrors: crates/zed-codegen/src/wavefront_tiled/family_ir.rs
+
+/// Tile-buffer layout descriptor for a 2D `Ring2` wavefront family kernel (`WaveFamilyIrLayout`).
+///
+/// ## Fields
+/// - [row_stride]: Number of `i64` elements per row buffer.
+/// - [ring_slots]: Number of rolling row buffers (`2` for `Ring2`).
+/// - [elem_bytes]: Byte width of each scalar cell (`8` for `i64`/`f64`).
+struct WaveFamilyIrLayout { row_stride: int, ring_slots: int, elem_bytes: int }
+
+/// Computes total scratch bytes required for the rolling row ring in [l].
+///
+/// ## Params
+/// - [l]: [WaveFamilyIrLayout].
+///
+/// ## Returns
+/// Non-negative scratch buffer byte size.
+wave_family_ring_bytes(l: WaveFamilyIrLayout) -> int = if l.row_stride <= 0
+  || l.ring_slots <= 0
+  || l.elem_bytes <= 0 { 0 } else { l.row_stride * l.ring_slots * l.elem_bytes };

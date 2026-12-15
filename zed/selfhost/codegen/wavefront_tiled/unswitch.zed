@@ -1,0 +1,29 @@
+//! Interior-tile boundary unswitching (`tile_middle_unswitch_boundaries`) for 2D wavefront kernels.
+//!
+//! Mirrors: crates/zed-codegen/src/wavefront_tiled/unswitch.rs
+
+/// Coordinates of a tile `(r0..r1, c0..c1)` inside an `rows x cols` 2D grid (`TileBounds2d`).
+///
+/// ## Fields
+/// - [r0]: Inclusive starting row index of the tile.
+/// - [r1]: Exclusive ending row index of the tile.
+/// - [c0]: Inclusive starting column index of the tile.
+/// - [c1]: Exclusive ending column index of the tile.
+/// - [rows]: Total grid rows.
+/// - [cols]: Total grid columns.
+struct TileBounds2d { r0: int, r1: int, c0: int, c1: int, rows: int, cols: int }
+
+/// Returns `true` when [t] is strictly interior (`r0 >= 1`, `c0 >= 1`, `r1 <= rows`, `c1 <= cols`) so all
+/// `i == 0` / `j == 0` boundary checks can be unswitched out of the inner tile kernel.
+///
+/// ## Params
+/// - [t]: [TileBounds2d].
+///
+/// ## Returns
+/// `true` iff boundary checks can be eliminated for the entire tile.
+tile_is_strictly_interior(t: TileBounds2d) -> bool = t.r0 >= 1
+  && t.c0 >= 1
+  && t.r1 > t.r0
+  && t.c1 > t.c0
+  && t.r1 <= t.rows
+  && t.c1 <= t.cols;

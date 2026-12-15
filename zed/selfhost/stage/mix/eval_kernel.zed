@@ -173,62 +173,61 @@ local try_eval_non_kernel_scalar_prim(op: PrimOp, args: [ConstVal], remaining_me
               _ -> #none,
             }
           } else { #none },
-          (#mul | #add | #sub) -> if args.len == 2 {
-            match (args[0] else #outOfBounds -> #unit, args[1] else #outOfBounds -> #unit) {
-              (#int(a), #int(b)) -> {
-                raw_cap = sat_mul_u64(remaining_mem, 8);
-                cap = max_int(if raw_cap < 65536 then raw_cap else 65536, 64);
-                al = int_bit_len(int_from_zed(if a < 0 then -a else a));
-                bl = int_bit_len(int_from_zed(if b < 0 then -b else b));
-                over = if op == #mul { a != 0 && b != 0 && al + bl > cap } else {
-                  (if al > bl then al else bl) + 1 > cap
-                };
-                if over then #memoryLimitExceeded else #none
-              },
-              _ -> #none,
-            }
-          } else { #none },
-          #pow -> if args.len == 2 {
-            match (args[0] else #outOfBounds -> #unit, args[1] else #outOfBounds -> #unit) {
-              (#int(a), #int(b)) -> {
-                bi = int_from_zed(b);
-                if int_is_negative(bi) { #none } else {
-                  ai = int_from_zed(a);
-                  mem_bits = max_int(sat_mul_u64(remaining_mem, 8), 64);
-                  cap_bits = if mem_bits < DEFAULT_POW_MAX_BITS then mem_bits else DEFAULT_POW_MAX_BITS;
-                  match int_pow_checked(ai, bi, cap_bits) {
-                    (#divByZero
-                    | #nonPositiveModulus
-                    | #negativeExponent
-                    | #negativeRoot
-                    | #nonPositiveDegree
-                    | #exponentOverflow(_)
-                    | #modulusOverflow(_)
-                    | #invalidFloat) -> if cap_bits < DEFAULT_POW_MAX_BITS {
-                      match int_pow_checked(ai, bi, DEFAULT_POW_MAX_BITS) {
-                        (#divByZero
-                        | #nonPositiveModulus
-                        | #negativeExponent
-                        | #negativeRoot
-                        | #nonPositiveDegree
-                        | #exponentOverflow(_)
-                        | #modulusOverflow(_)
-                        | #invalidFloat) -> #residualize,
-                        _ -> #memoryLimitExceeded,
-                      }
-                    } else { #residualize },
-                    n -> finish_const_outcome(#int(int_to_zed(n)), remaining_mem),
-                  }
-                }
-              },
-              _ -> #none,
-            }
-          } else { #none },
+          (#mul | #add | #sub | #pow) -> try_eval_int_mem_or_pow(op, args, remaining_mem),
           _ -> #none,
         }
       }
     },
     res -> res,
+  }
+}
+
+/// Evaluates memory-bounded integer `#mul`/`#add`/`#sub` overflow guards and `#pow`.
+local try_eval_int_mem_or_pow(op: PrimOp, args: [ConstVal], remaining_mem: int) -> KernelPrimOutcome | #none {
+  if args.len != 2 { #none } else {
+    match (args[0] else #outOfBounds -> #unit, args[1] else #outOfBounds -> #unit) {
+      (#int(a), #int(b)) -> if op == #pow {
+        bi = int_from_zed(b);
+        if int_is_negative(bi) { #none } else {
+          ai = int_from_zed(a);
+          mem_bits = max_int(sat_mul_u64(remaining_mem, 8), 64);
+          cap_bits = if mem_bits < DEFAULT_POW_MAX_BITS then mem_bits else DEFAULT_POW_MAX_BITS;
+          match int_pow_checked(ai, bi, cap_bits) {
+            (#divByZero
+            | #nonPositiveModulus
+            | #negativeExponent
+            | #negativeRoot
+            | #nonPositiveDegree
+            | #exponentOverflow(_)
+            | #modulusOverflow(_)
+            | #invalidFloat) -> if cap_bits < DEFAULT_POW_MAX_BITS {
+              match int_pow_checked(ai, bi, DEFAULT_POW_MAX_BITS) {
+                (#divByZero
+                | #nonPositiveModulus
+                | #negativeExponent
+                | #negativeRoot
+                | #nonPositiveDegree
+                | #exponentOverflow(_)
+                | #modulusOverflow(_)
+                | #invalidFloat) -> #residualize,
+                _ -> #memoryLimitExceeded,
+              }
+            } else { #residualize },
+            n -> finish_const_outcome(#int(int_to_zed(n)), remaining_mem),
+          }
+        }
+      } else {
+        raw_cap = sat_mul_u64(remaining_mem, 8);
+        cap = max_int(if raw_cap < 65536 then raw_cap else 65536, 64);
+        al = int_bit_len(int_from_zed(if a < 0 then -a else a));
+        bl = int_bit_len(int_from_zed(if b < 0 then -b else b));
+        over = if op == #mul { a != 0 && b != 0 && al + bl > cap } else {
+          (if al > bl then al else bl) + 1 > cap
+        };
+        if over then #memoryLimitExceeded else #none
+      },
+      _ -> #none,
+    }
   }
 }
 

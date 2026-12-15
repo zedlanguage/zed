@@ -130,9 +130,11 @@ pub(crate) fn emit_tuple_get<M: Module>(
         .ok()
         .and_then(|i| i.checked_mul(16))
         .and_then(|o| o.checked_add(FLAT_DATA_OFF));
-    let Some(off) = byte_off
-        .filter(|_| !dismantle_take && crate::ssa_flat_mut::in_hot_loop_or_small_module(fl))
-    else {
+    let Some(off) = byte_off.filter(|_| {
+        !dismantle_take
+            && (fl.mctx.ext.o15b.active_borrowed_tuple_get
+                || crate::ssa_flat_mut::in_hot_loop_or_small_module(fl))
+    }) else {
         let (rt, rp) = emit_tuple_get_slow(fl, tt, tp, idx, dismantle_take);
         return unbox_owned_word(fl, out_repr, rt, rp);
     };

@@ -1,0 +1,32 @@
+//! Same-condition adjacent `Gamma` fusion (`Wave O21`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_gamma_fuse.rs
+
+/// Candidate pair of adjacent `Gamma` nodes sharing a boolean selector (`GammaFuseCandidate`).
+///
+/// ## Fields
+/// - [same_selector]: `true` when both `Gamma` nodes branch on the identical `ValueId`.
+/// - [same_region]: `true` when both `Gamma` nodes reside in the same ZIR region.
+/// - [intervening_impure]: `true` when any impure or trapping node sits between the two `Gamma`s.
+/// - [is_cryptosafe]: `true` when the enclosing function is `@cryptosafe` (forbids control fusion).
+/// - [second_depends_on_first]: `true` when the second `Gamma`'s selector depends on the first's output.
+struct GammaFuseCandidate {
+  same_selector: bool,
+  same_region: bool,
+  intervening_impure: bool,
+  is_cryptosafe: bool,
+  second_depends_on_first: bool,
+}
+
+/// Returns `true` when two adjacent same-condition `Gamma` nodes can be fused into one branch.
+///
+/// ## Params
+/// - [c]: Candidate [GammaFuseCandidate].
+///
+/// ## Returns
+/// `true` iff fusion is sound and respects `@cryptosafe` isolation.
+can_fuse_adjacent_gammas(c: GammaFuseCandidate) -> bool = c.same_selector
+  && c.same_region
+  && !c.intervening_impure
+  && !c.is_cryptosafe
+  && !c.second_depends_on_first;

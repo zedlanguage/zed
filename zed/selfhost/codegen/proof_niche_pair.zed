@@ -1,0 +1,29 @@
+//! Closed-component analysis promoting recursive pair-tree unions to 1-register `ValRepr::NichedPtr`.
+//!
+//! Mirrors: crates/zed-codegen/src/proof_niche_pair.rs
+
+/// Representation tag for a closed-component recursive pair-tree type (`NichedPairEligibility`).
+///
+/// ## Fields
+/// - [sentinel_atom_id]: Bare sentinel atom identifier (e.g. `#leaf` or `#nil`).
+/// - [tuple_arity]: Arity of the recursive tuple constructor (must be `2`).
+/// - [is_closed_component]: `true` when every value in the SCC flows only through pair ops.
+/// - [escapes_to_dynamic]: `true` when any value escapes to dynamic dispatch or FFI.
+struct NichedPairEligibility {
+  sentinel_atom_id: int,
+  tuple_arity: int,
+  is_closed_component: bool,
+  escapes_to_dynamic: bool,
+}
+
+/// Returns `true` when [e] qualifies for 1-register `NichedPtr` promotion.
+///
+/// ## Params
+/// - [e]: Candidate [NichedPairEligibility].
+///
+/// ## Returns
+/// `true` iff the component is closed, non-escaping, and uses a 2-tuple + valid sentinel atom.
+can_promote_niched_pair(e: NichedPairEligibility) -> bool = e.sentinel_atom_id >= 0
+  && e.tuple_arity == 2
+  && e.is_closed_component
+  && !e.escapes_to_dynamic;
