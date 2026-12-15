@@ -382,9 +382,16 @@ fn is_safe_licm_prim(module: &ZirModule, kind: NodeKind, inputs: &[ValueId]) -> 
         | P::SetLen
         | P::RangeLen
         | P::AtomIs(_)
-        | P::IsAnyAtom
-        | P::CastToF64
-        | P::CastToF32 => true,
+        | P::IsAnyAtom => true,
+        P::CastToF64 | P::CastToF32 => inputs
+            .first()
+            .and_then(|&v| module.edge_fact(v))
+            .is_some_and(|f| {
+                matches!(
+                    f.ty,
+                    ZirType::Int | ZirType::F32 | ZirType::F64 | ZirType::Rat
+                )
+            }),
         P::TupleGet(_) => inputs
             .first()
             .and_then(|&v| module.edge_fact(v))
