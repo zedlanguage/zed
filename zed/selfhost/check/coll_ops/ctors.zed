@@ -22,7 +22,9 @@ import span.types.{Span, span_synthetic};
 
 import syntax.ast.ids.{ExprId};
 
-import types.arena_ctors.{arena_array_exact_len, arena_int_interval, arena_map, arena_set, arena_tuple};
+import check.coll_ops.map_guarantee.{synthesize_map_guarantee};
+
+import types.arena_ctors.{arena_array_exact_len, arena_int_interval, arena_set, arena_tuple};
 
 import types.arena_node.{TypeId, type_id_eq};
 
@@ -130,11 +132,9 @@ local check_map_ctor(env0: TypeEnv, interner: StringInterner, call_id: ExprId, a
       atoms' = a_next;
     };
   };
-  ku = ty_union(st.env.arena, st.keys);
-  vu = ty_union(ku.arena, st.vals);
-  mr = arena_map(vu.arena, ku.id, vu.id);
-  (ar_m, bub) = merge_operand_atoms(mr.arena, st.env.errs_sym, st.atoms);
-  (ar_f, res) = coll_with_atoms(ar_m, mr.id, bub);
+  (ar_g, m_ty) = synthesize_map_guarantee(st.env.arena, st.keys, st.vals, st.atoms.len == 0);
+  (ar_m, bub) = merge_operand_atoms(ar_g, st.env.errs_sym, st.atoms);
+  (ar_f, res) = coll_with_atoms(ar_m, m_ty, bub);
   (st.env with { arena = ar_f, coll_ops = st.env.coll_ops.set(call_id, #mapMake) }, res)
 }
 

@@ -109,7 +109,7 @@ local dispatch_coll_method(
 } else {
   match arena_get(env.arena, pure_r) {
     #array(elem, len) -> check_array_method(env, interner, call_id, mname, elem, len, rest, span),
-    #morphism(g, p, v, _) -> coll_check_map_method(
+    #morphism(g, p, v, finite) -> coll_check_map_method(
       env,
       interner,
       call_id,
@@ -118,6 +118,7 @@ local dispatch_coll_method(
       g,
       p,
       v,
+      finite,
       rest,
       span,
     ),

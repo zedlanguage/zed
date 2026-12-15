@@ -98,8 +98,7 @@ pub(crate) fn try_check_builtin_method(
     }
     crate::coll_methods::try_check_coll_method(
         env,
-        inputs.ast,
-        inputs.interner,
+        inputs,
         site.call_id,
         site.callee_name,
         args,
@@ -149,6 +148,7 @@ pub(crate) fn try_check_builtin_callee(
     if crate::coll_ops::is_builtin_coll_ctor_name(cname) {
         return Some(crate::coll_ops::check_coll_ctor(
             env,
+            inputs.ast,
             inputs.interner,
             site.call_id,
             cspan,
@@ -231,5 +231,44 @@ pub(crate) fn try_prelude_len_shortcut(
         )
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod calls_builtin_tests {
+    use super::*;
+    use zed_span::{FileId, Span};
+    use zed_syntax::ast::Expr;
+
+    #[test]
+    fn try_check_builtin_method_handles_call_expr_single_arg() {
+        let mut interner = Interner::new();
+        let (parsed, resolved, _) =
+            crate::check_module_source(FileId(0), "main() -> int = foo(1);", &mut interner);
+        let call_id = (0u32..32)
+            .map(zed_syntax::ast::ExprId)
+            .find(|&id| matches!(parsed.arena.expr(id), Some(Expr::Call { .. })))
+            .expect("parsed Call expr");
+        let mut env = TypeEnv::new(&resolved, &mut interner);
+        let cname = interner.intern("nonexistent_builtin_method");
+        let inputs = CheckInputs {
+            ast: &parsed.arena,
+            resolved: &resolved,
+            interner: &interner,
+            source: None,
+        };
+        let site = CallSite {
+            call_id,
+            callee_expr: None,
+            callee_ty: None,
+            callee_name: cname,
+            span: Span::synthetic(),
+        };
+        let args = [ResolvedCallArg {
+            label: None,
+            ty: env.arena.int_ty,
+            span: Span::synthetic(),
+        }];
+        assert!(try_check_builtin_method(&mut env, &inputs, site, &args).is_none());
     }
 }

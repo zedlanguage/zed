@@ -31,6 +31,8 @@ import types.arena_ctors.{arena_array, arena_atom, arena_int_interval, arena_map
 
 import types.arena_node.{TypeId, type_id_eq};
 
+import check.coll_ops.map_guarantee.{synthesize_map_guarantee};
+
 import types.arena_ops.{ty_union};
 
 import types.atoms.{extract_atoms, without_atoms};
@@ -205,15 +207,13 @@ finish_display_expr(
     ks' = ks.push(kt);
     vs' = vs.push(vt);
   };
-  ku = ty_union(st.e.arena, st.ks);
-  vu = ty_union(ku.arena, st.vs);
-  mr = arena_map(vu.arena, ku.id, vu.id);
+  (ar_m, m_ty) = synthesize_map_guarantee(st.e.arena, st.ks, st.vs, true);
   env2 = type_env_set_expr_type(
-    st.e with { arena = mr.arena, coll_ops = st.e.coll_ops.set(id, #mapMake) },
+    st.e with { arena = ar_m, coll_ops = st.e.coll_ops.set(id, #mapMake) },
     id,
-    mr.id,
+    m_ty,
   );
-  (env2, mr.id)
+  (env2, m_ty)
 };
 
 /// Finishes `expr is [not] T`, narrowing singleton boolean result when statically proved true or false.

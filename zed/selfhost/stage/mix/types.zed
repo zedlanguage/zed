@@ -344,8 +344,16 @@ struct SpecFuncFinish {
   scope_mark: int,
 }
 
+/// Compile-time constant map tracked lazily during S0 partial evaluation.
+struct StaticConstMap { entries: [(ConstVal, ConstVal)], index: Map(Utf8String, int) }
+
 /// Undo-log entry enabling `O(1)` scoped value binding and `O(|touched|)` rewind.
-struct UndoEntry { vid: ValueId, prev_val: int, prev_const: ConstVal | #none }
+struct UndoEntry {
+  vid: ValueId,
+  prev_val: int,
+  prev_const: ConstVal | #none,
+  prev_const_map: StaticConstMap | #none,
+}
 
 /// Active work-stack region cursor (`param_remap` uses `-1` for eliminated static slots).
 struct MixRegionWork {
@@ -435,6 +443,7 @@ struct MixEngine {
   hint_guard_set: Set(int),
   val_map: [int],
   val_consts: [ConstVal | #none],
+  val_const_maps: [StaticConstMap | #none],
   undo_log: [UndoEntry],
   stack: [MixWorkItem],
   active_specs: [ActiveSpecFrame],

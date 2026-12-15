@@ -3,6 +3,7 @@
 //! enforcement for `zed-check`.
 
 mod ctors;
+pub(crate) mod map_guarantee;
 pub(crate) mod patch_splice;
 pub(crate) mod splice;
 
@@ -230,12 +231,13 @@ fn try_index_tuple_const(
 /// proved-in-bounds accesses, error on incompatible index carriers).
 pub(crate) fn check_index_op(
     env: &mut TypeEnv,
-    interner: &Interner,
+    inputs: &crate::infer::CheckInputs<'_>,
     id: ExprId,
     recv_ty: TypeId,
     idx_ty: TypeId,
     span: Span,
 ) -> TypeId {
+    let interner = inputs.interner;
     let atoms_r = extract_atoms(&mut env.arena, recv_ty);
     let raw_pure = without_atoms(&mut env.arena, recv_ty);
     if raw_pure == env.arena.never {
@@ -282,7 +284,21 @@ pub(crate) fn check_index_op(
         (bub, pure_i)
     };
 
-    let outcome = classify_lookup(&mut env.arena, pure_r, key_ty);
+    let const_outcome = if cop == CollectionOp::MapGet
+        && let Some(zed_syntax::ast::Expr::Index { receiver, index }) = inputs.ast.expr(id)
+    {
+        map_guarantee::try_lookup_const_map(
+            env,
+            inputs.ast,
+            inputs.resolved,
+            *receiver,
+            Some(*index),
+            key_ty,
+        )
+    } else {
+        None
+    };
+    let outcome = const_outcome.unwrap_or_else(|| classify_lookup(&mut env.arena, pure_r, key_ty));
     let core = resolve_lookup_outcome(env, interner, cop, pure_r, key_ty, outcome, span);
     with_atoms(&mut env.arena, core, bubbled)
 }
@@ -334,7 +350,8 @@ pub(crate) fn check_in_op(
     let op_str = if negated { "not in" } else { "in" };
     let bool_ty = env.arena.bool_ty;
     let atoms_r = extract_atoms(&mut env.arena, coll_ty);
-    let pure_r = without_atoms(&mut env.arena, coll_ty);
+    let raw_pure = without_atoms(&mut env.arena, coll_ty);
+    let pure_r = crate::remap::join_morphism_union(&mut env.arena, raw_pure).unwrap_or(raw_pure);
     if pure_r == env.arena.never {
         return atoms_r;
     }

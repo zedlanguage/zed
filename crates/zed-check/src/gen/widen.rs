@@ -113,7 +113,7 @@ fn join_pair_round0(arena: &mut TypeArena, prev: TypeId, next: TypeId) -> TypeId
                     finite: f2,
                 }),
             ) => {
-                let (g, p) = (arena.union([g1, g2]), arena.union([p1, p2]));
+                let (g, p) = (arena.inter([g1, g2]), arena.union([p1, p2]));
                 wraps.push(CompoundWrap::Morphism(g, p, f1 && f2));
                 cur_l = v1;
                 cur_r = v2;
