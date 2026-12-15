@@ -55,7 +55,8 @@ fn compile_l1_jit(
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let base = fs::read_to_string(compiler_dir().join(module_file))?;
-    let dir = std::env::temp_dir().join(format!("zed-r8-l1-scale-{}-{seq}", std::process::id()));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("zed-r8-l1-scale-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("syntax"))?;
     fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
