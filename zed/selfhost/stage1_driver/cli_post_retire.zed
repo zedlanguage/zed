@@ -4,7 +4,46 @@
 import span.types.{span_int_to_dec};
 
 /// Maximum standalone executable/object budget enforced by `check-exe` (`1,000,000` bytes = `< 1 MB`).
-local MAX_STANDALONE_BYTES: int = 1000000;
+local MAX_STANDALONE_BYTES = 1000000;
+
+/// ASCII hyphen byte (`'-'`) identifying CLI flags.
+local ASCII_DASH = 45;
+
+/// ASCII `'0'` byte (lower bound of decimal digits).
+local ASCII_DIGIT_0 = 48;
+
+/// ASCII `'9'` byte (upper bound of decimal digits).
+local ASCII_DIGIT_9 = 57;
+
+/// Leading ELF magic byte (`0x7F`).
+local ELF_MAGIC_0 = 0x7F;
+
+/// ELF `EI_CLASS` byte for 64-bit objects (`ELFCLASS64`).
+local ELF_CLASS_64 = 2;
+
+/// Minimum ELF64/PE32+ header byte length.
+local MIN_ELF_PE_HDR_BYTES = 64;
+
+/// Minimum Mach-O 64-bit header byte length.
+local MIN_MACHO_HDR_BYTES = 32;
+
+/// Minimum WebAssembly binary header byte length (`\0asm` + version).
+local MIN_WASM_HDR_BYTES = 8;
+
+/// Byte offset of ELF `EI_CLASS` in the ELF identification header.
+local ELF_CLASS_OFF = 4;
+
+/// Byte length of a 32-bit binary header magic word.
+local MAGIC_U32_LEN = 4;
+
+/// Multiplier per byte (`1 << 8`) when assembling a 32-bit magic word.
+local BYTE_BASE = 256;
+
+/// Mach-O 64-bit little-endian magic bytes (`0xCF 0xFA 0xED 0xFE`).
+local MACHO64_MAGIC_LE = 0xCFFAEDFE;
+
+/// Mach-O 64-bit big-endian magic bytes (`0xFE 0xED 0xFA 0xCF`).
+local MACHO64_MAGIC_BE = 0xFEEDFACF;
 
 /// Parsed CLI options for `build`.
 struct BuildOpts {
@@ -87,32 +126,22 @@ render_info_output(json_mode: bool) -> Utf8String = if json_mode {
 };
 
 /// Returns `true` iff [s] starts with ASCII `'-'`.
-local is_flag(s: Utf8String) -> bool = s.byte_len > 0 && (s.byte_at(0) else #outOfBounds -> 0) == 45;
+local is_flag(s: Utf8String) -> bool = s.byte_len > 0 && (s.byte_at(0) else #outOfBounds -> 0) == ASCII_DASH;
 
 /// Returns `true` iff [s] is a non-empty positive base-10 integer string (`>= 1`).
-local is_pos_int_str(s: Utf8String) -> bool {
-  n = s.byte_len;
-  if n <= 0 { false } else {
-    st = loop i {
-      initial .ok = true;
-      initial .nonzero = false;
-      while i < n && ok;
-      b = s.byte_at(i) else #outOfBounds -> 0;
-      if b < 48 || b > 57 {
-        ok' = false;
-      } else if b > 48 {
-        nonzero' = true;
-      };
-    };
-    st.ok && st.nonzero
-  }
-}
+local is_pos_int_str(s: Utf8String) -> bool = if s.byte_len <= 0 { false } else {
+  st = loop i {
+    initial .ok = true;
+    initial .nz = false;
+    while i < s.byte_len && ok;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    ok' = b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9;
+    nz' = nz || b > ASCII_DIGIT_0;
+  };
+  st.ok && st.nz
+};
 
 local is_valid_opt_tier(t: Utf8String) -> bool = t == "fast" || t == "speed" || t == "release";
-
-local is_valid_output_mode(m: Utf8String) -> bool = m == "print" || m == "exit" || m == "silent";
-
-local is_valid_diag_fmt(f: Utf8String) -> bool = f == "plain" || f == "ansi" || f == "json";
 
 /// Parses
 /// `check [--deny-warnings] [--dot-assign] [--no-cache] [--json] [--format <fmt>] [--opt <tier>] <in.zed>`.
@@ -140,14 +169,12 @@ parse_check_args(args: [Utf8String]) -> (Utf8String, bool, bool) | #usageErr(Utf
         err' = tok ++ " requires a value";
       } else {
         v = args[i + 1] else #outOfBounds -> "";
-        if tok == "--format" && !is_valid_diag_fmt(v) {
+        if tok == "--format" && v != "plain" && v != "ansi" && v != "json" {
           err' = "invalid --format value: " ++ v;
         } else if tok == "--opt" && !is_valid_opt_tier(v) {
           err' = "invalid optimization tier: " ++ v;
         } else {
-          if tok == "--format" && v == "json" {
-            json' = true;
-          };
+          json' = json || tok == "--format" && v == "json";
           i' = i + 2;
         };
       };
@@ -165,33 +192,44 @@ parse_check_args(args: [Utf8String]) -> (Utf8String, bool, bool) | #usageErr(Utf
   ) else (st.path, st.deny, st.json)
 }
 
-/// Parses `fmt [--check] [--dot-assign] <in.zed>`.
-parse_fmt_args(args: [Utf8String]) -> (Utf8String, bool) | #usageErr(Utf8String) {
+/// Parses a single-path subcommand accepting primary boolean [flag] and optional [aux_flag].
+local parse_one_flag_args(
+  args: [Utf8String],
+  cmd: Utf8String,
+  flag: Utf8String,
+  aux_flag: Utf8String,
+  usage: Utf8String,
+) -> (Utf8String, bool) | #usageErr(Utf8String) {
   st = loop {
     initial i = 2;
     initial .path = "";
-    initial .chk = false;
+    initial .hit = false;
     initial .err = "";
     while i < args.len && err == "";
     tok = args[i] else #outOfBounds -> "";
-    if tok == "--check" || tok == "--dot-assign" {
-      if tok == "--check" {
-        chk' = true;
-      };
+    if tok == flag || aux_flag != "" && tok == aux_flag {
+      hit' = hit || tok == flag;
       i' = i + 1;
     } else if is_flag(tok) {
-      err' = "unknown fmt flag: " ++ tok;
+      err' = "unknown " ++ cmd ++ " flag: " ++ tok;
     } else if path == "" {
       path' = tok;
       i' = i + 1;
     } else {
-      err' = "unexpected extra fmt argument: " ++ tok;
+      err' = "unexpected extra " ++ cmd ++ " argument: " ++ tok;
     };
   };
-  if st.err != "" then #usageErr(st.err) else if st.path == "" then #usageErr(
-    "usage: stage1 fmt [--check] <in.zed>",
-  ) else (st.path, st.chk)
+  if st.err != "" then #usageErr(st.err) else if st.path == "" then #usageErr(usage) else (st.path, st.hit)
 }
+
+/// Parses `fmt [--check] [--dot-assign] <in.zed>`.
+parse_fmt_args(args: [Utf8String]) -> (Utf8String, bool) | #usageErr(Utf8String) = parse_one_flag_args(
+  args,
+  "fmt",
+  "--check",
+  "--dot-assign",
+  "usage: stage1 fmt [--check] <in.zed>",
+);
 
 /// Returns `true` iff [tok] is a boolean flag accepted by `test`, `run`, or `bench`.
 local is_single_src_bool_flag(cmd: Utf8String, tok: Utf8String) -> bool = match tok {
@@ -220,24 +258,17 @@ parse_single_source_args(args: [Utf8String], cmd: Utf8String) -> Utf8String | #u
       i' = args.len;
     } else if is_single_src_bool_flag(cmd, tok) {
       i' = i + 1;
-    } else if (tok == "--size" || tok == "--runs") && cmd == "bench" || tok == "--stack-limit" {
-      if i + 1 >= args.len {
-        err' = tok ++ " requires a value";
-      } else {
-        sv = args[i + 1] else #outOfBounds -> "";
-        if !is_pos_int_str(sv) {
-          err' = tok ++ " requires a positive integer: " ++ sv;
-        } else {
-          i' = i + 2;
-        };
-      };
-    } else if (tok == "--only" || tok == "--skip") && (cmd == "test" || cmd == "bench")
+    } else if (tok == "--size" || tok == "--runs") && cmd == "bench"
+      || tok == "--stack-limit"
+      || (tok == "--only" || tok == "--skip") && (cmd == "test" || cmd == "bench")
       || (tok == "--opt" || tok == "--target" || tok == "--remarks") && cmd == "run" {
       if i + 1 >= args.len {
         err' = tok ++ " requires a value";
       } else {
         v = args[i + 1] else #outOfBounds -> "";
-        if tok == "--opt" && !is_valid_opt_tier(v) {
+        if (tok == "--size" || tok == "--runs" || tok == "--stack-limit") && !is_pos_int_str(v) {
+          err' = tok ++ " requires a positive integer: " ++ v;
+        } else if tok == "--opt" && !is_valid_opt_tier(v) {
           err' = "invalid optimization tier: " ++ v;
         } else if tok == "--target" && !is_supported_target(v) {
           err' = "unsupported target triple: " ++ v;
@@ -261,49 +292,30 @@ parse_single_source_args(args: [Utf8String], cmd: Utf8String) -> Utf8String | #u
   ) else st.path
 }
 
-/// Returns `true` iff [tok] is an auxiliary boolean flag accepted by `build`.
-local is_build_aux_bool(tok: Utf8String) -> bool = match tok {
+/// Returns `true` iff [tok] is a boolean flag accepted by `build`.
+local is_build_bool_flag(tok: Utf8String) -> bool = match tok {
+  ("--dot-assign" | "--strip" | "--no-dwarf" | "--wasi" | "--standalone") -> true,
   ("--deny-warnings" | "--json" | "--single-core" | "--no-threads" | "--freestanding") -> true,
   ("--c-library" | "--debug" | "--debug-info" | "--strict" | "--verify-pins") -> true,
   _ -> false,
 };
 
-/// Returns `true` iff [tok] is a validated key-value flag for `build`.
-local is_build_kv_flag(tok: Utf8String) -> bool = tok == "--opt"
-  || tok == "--output-mode"
-  || tok == "--stack-limit"
-  || tok == "--backend"
-  || tok == "--remarks"
-  || tok == "--cpu-tiers";
+/// Returns `true` iff [tok] is a key-value flag accepted by `build`.
+local is_build_kv_flag(tok: Utf8String) -> bool = match tok {
+  ("--opt" | "--output-mode" | "--stack-limit" | "--backend" | "--remarks" | "--cpu-tiers") -> true,
+  _ -> false,
+};
 
 /// Validates a `build` key-value flag pair `(tok, v)`, returning `""` if valid.
 local validate_build_kv(tok: Utf8String, v: Utf8String) -> Utf8String = if tok == "--opt"
   && !is_valid_opt_tier(v) { "invalid optimization tier: " ++ v } else if tok == "--output-mode"
-  && !is_valid_output_mode(v) { "invalid --output-mode: " ++ v } else if tok == "--stack-limit"
-  && !is_pos_int_str(v) { "--stack-limit requires a positive integer: " ++ v } else if tok == "--backend"
-  && v != "pure-zed"
-  && v != "cranelift"
-  && v != "mlir-llvm"
-  && v != "wami" { "unknown backend: " ++ v } else { "" };
-
-/// Materializes a [BuildOpts] record with default `<in>.o` output path.
-local finish_build_opts(
-  in_p: Utf8String,
-  out_p: Utf8String,
-  tgt: Utf8String,
-  opt: Utf8String,
-  strip: bool,
-  no_dwarf: bool,
-  dot: bool,
-) -> BuildOpts = BuildOpts(
-  in_path: in_p,
-  out_path: if out_p == "" then in_p ++ ".o" else out_p,
-  target: tgt,
-  opt_tier: opt,
-  strip:,
-  no_dwarf:,
-  dot_assign: dot,
-);
+  && v != "print"
+  && v != "exit"
+  && v != "silent" { "invalid --output-mode: " ++ v } else if tok == "--stack-limit" && !is_pos_int_str(v) {
+  "--stack-limit requires a positive integer: " ++ v
+} else if tok == "--backend" && v != "pure-zed" && v != "cranelift" && v != "mlir-llvm" && v != "wami" {
+  "unknown backend: " ++ v
+} else { "" };
 
 /// Resolves `--target <triple>` at [idx], returning `(canon, is_explicit_wasi, err)`.
 local resolve_build_target(args: [Utf8String], idx: int) -> (Utf8String, bool, Utf8String) = if idx
@@ -334,12 +346,7 @@ parse_build_args(args: [Utf8String]) -> BuildOpts | #usageErr(Utf8String) {
     initial .err = "";
     while i < args.len && err == "";
     tok = args[i] else #outOfBounds -> "";
-    if tok == "--dot-assign"
-      || tok == "--strip"
-      || tok == "--no-dwarf"
-      || tok == "--wasi"
-      || tok == "--standalone"
-      || is_build_aux_bool(tok) {
+    if is_build_bool_flag(tok) {
       dot' = dot || tok == "--dot-assign";
       strip' = strip || tok == "--strip";
       no_dwarf' = no_dwarf || tok == "--no-dwarf";
@@ -371,9 +378,7 @@ parse_build_args(args: [Utf8String]) -> BuildOpts | #usageErr(Utf8String) {
         if kerr != "" {
           err' = kerr;
         } else {
-          if tok == "--opt" {
-            opt' = v;
-          };
+          opt' = if tok == "--opt" then v else opt;
           i' = i + 2;
         };
       };
@@ -391,78 +396,68 @@ parse_build_args(args: [Utf8String]) -> BuildOpts | #usageErr(Utf8String) {
   } else if (st.wasi || st.stand) && (st.tgt != "wasm32-unknown-unknown" || st.stand && st.raw_wasi) {
     #usageErr("Wasm host options (--wasi/--standalone) require --target wasm")
   } else if st.in_p == "" { #usageErr("usage: stage1 build [flags] <in.zed> [-o <out>]") } else {
-    finish_build_opts(st.in_p, st.out_p, st.tgt, st.opt, st.strip, st.no_dwarf, st.dot)
+    BuildOpts(
+      in_path: st.in_p,
+      out_path: if st.out_p == "" then st.in_p ++ ".o" else st.out_p,
+      target: st.tgt,
+      opt_tier: st.opt,
+      strip: st.strip,
+      no_dwarf: st.no_dwarf,
+      dot_assign: st.dot,
+    )
   }
 }
 
 /// Parses `check-exe [--no-size-limit] <path>`.
-parse_check_exe_args(args: [Utf8String]) -> (Utf8String, bool) | #usageErr(Utf8String) {
-  st = loop {
-    initial i = 2;
-    initial .path = "";
-    initial .no_lim = false;
-    initial .err = "";
-    while i < args.len && err == "";
-    tok = args[i] else #outOfBounds -> "";
-    if tok == "--no-size-limit" {
-      no_lim' = true;
-      i' = i + 1;
-    } else if is_flag(tok) {
-      err' = "unknown check-exe flag: " ++ tok;
-    } else if path == "" {
-      path' = tok;
-      i' = i + 1;
-    } else {
-      err' = "unexpected extra check-exe argument: " ++ tok;
-    };
-  };
-  if st.err != "" then #usageErr(st.err) else if st.path == "" then #usageErr(
-    "usage: stage1 check-exe [--no-size-limit] <binary>",
-  ) else (st.path, st.no_lim)
-}
+parse_check_exe_args(args: [Utf8String]) -> (Utf8String, bool) | #usageErr(Utf8String) = parse_one_flag_args(
+  args,
+  "check-exe",
+  "--no-size-limit",
+  "",
+  "usage: stage1 check-exe [--no-size-limit] <binary>",
+);
+
+/// Returns `true` iff [bytes] at offset [off] matches ASCII string [s].
+local bytes_match_ascii(bytes: [int[0..=255]], off: int, s: Utf8String) -> bool = loop j {
+  initial .ok = off + s.byte_len <= bytes.len;
+  while j < s.byte_len && ok;
+  ok' = (bytes[off + j] else #outOfBounds -> -1) == (s.byte_at(j) else #outOfBounds -> -2);
+}.ok;
 
 /// Detects the binary container format from magic bytes (`elf64`, `macho64`, `pe32+`, `wasm32`, or `""`).
 local detect_binary_format(bytes: [int[0..=255]]) -> Utf8String {
   n = bytes.len;
   b0 = bytes[0] else #outOfBounds -> -1;
-  b1 = bytes[1] else #outOfBounds -> -1;
-  b2 = bytes[2] else #outOfBounds -> -1;
-  b3 = bytes[3] else #outOfBounds -> -1;
-  b4 = bytes[4] else #outOfBounds -> -1;
-  if n >= 64 && b0 == 127 && b1 == 69 && b2 == 76 && b3 == 70 && b4 == 2 { "elf64" } else if n >= 32
-    && (b0 == 207 && b1 == 250 && b2 == 237 && b3 == 254
-      || b0 == 254 && b1 == 237 && b2 == 250 && b3 == 207) { "macho64" } else if n >= 64
-    && b0 == 77
-    && b1 == 90 { "pe32+" } else if n >= 8 && b0 == 0 && b1 == 97 && b2 == 115 && b3 == 109 {
-    "wasm32"
-  } else { "" }
+  b4 = bytes[ELF_CLASS_OFF] else #outOfBounds -> -1;
+  m4 = loop k {
+    initial .acc = 0;
+    while k < MAGIC_U32_LEN && n >= MAGIC_U32_LEN;
+    acc' = acc * BYTE_BASE + (bytes[k] else #outOfBounds -> 0);
+  }.acc;
+  if n >= MIN_ELF_PE_HDR_BYTES
+    && b0 == ELF_MAGIC_0
+    && bytes_match_ascii(bytes, 1, "ELF")
+    && b4 == ELF_CLASS_64 { "elf64" } else if n >= MIN_MACHO_HDR_BYTES
+    && (m4 == MACHO64_MAGIC_LE || m4 == MACHO64_MAGIC_BE) { "macho64" } else if n >= MIN_ELF_PE_HDR_BYTES
+    && bytes_match_ascii(bytes, 0, "MZ") { "pe32+" } else if n >= MIN_WASM_HDR_BYTES
+    && b0 == 0
+    && bytes_match_ascii(bytes, 1, "asm") { "wasm32" } else { "" }
 }
 
 /// Returns `true` iff ASCII substring [needle] appears verbatim inside raw byte buffer [hay].
-local bytes_contain_ascii(hay: [int[0..=255]], needle: Utf8String) -> bool {
-  nlen = needle.byte_len;
-  hlen = hay.len;
-  if nlen <= 0 || nlen > hlen { false } else {
-    first = needle.byte_at(0) else #outOfBounds -> -1;
-    limit = hlen - nlen + 1;
-    loop i {
-      initial .found = false;
-      while i < limit && !found;
-      hb = hay[i] else #outOfBounds -> -1;
-      if hb == first {
-        found' = loop j {
-          initial .ok = true;
-          while j < nlen && ok;
-          ok' = (hay[i + j] else #outOfBounds -> -1) == (needle.byte_at(j) else #outOfBounds -> -2);
-        }.ok;
-      };
-    }.found
-  }
-}
+local bytes_contain_ascii(hay: [int[0..=255]], needle: Utf8String) -> bool = if needle.byte_len <= 0
+  || needle.byte_len > hay.len { false } else {
+  first = needle.byte_at(0) else #outOfBounds -> -1;
+  loop i {
+    initial .found = false;
+    while i <= hay.len - needle.byte_len && !found;
+    found' = (hay[i] else #outOfBounds -> -1) == first && bytes_match_ascii(hay, i, needle);
+  }.found
+};
 
 /// Scans [bytes] for forbidden DWARF/compiler/RPATH markers and returns the first match or `""`.
 local find_forbidden_marker(bytes: [int[0..=255]]) -> Utf8String {
-  markers: [Utf8String] = [
+  ms: [Utf8String] = [
     ".debug_info",
     ".debug_line",
     "rustc_demangle",
@@ -472,8 +467,8 @@ local find_forbidden_marker(bytes: [int[0..=255]]) -> Utf8String {
   ];
   loop i {
     initial .hit = "";
-    while i < markers.len && hit == "";
-    m = markers[i] else #outOfBounds -> "";
+    while i < ms.len && hit == "";
+    m = ms[i] else #outOfBounds -> "";
     hit' = if m != "" && bytes_contain_ascii(bytes, m) then m else hit;
   }.hit
 }
@@ -482,18 +477,14 @@ local find_forbidden_marker(bytes: [int[0..=255]]) -> Utf8String {
 check_exe_bytes(path: Utf8String, bytes: [int[0..=255]], no_size_limit: bool) -> Utf8String
   | #checkFail(Utf8String) {
   fmt = detect_binary_format(bytes);
+  sz = span_int_to_dec(bytes.len);
   if fmt == "" { #checkFail("unrecognized or truncated binary format: " ++ path) } else if !no_size_limit
     && bytes.len >= MAX_STANDALONE_BYTES {
-    #checkFail(
-      "binary exceeds 1,000,000-byte standalone budget ("
-        ++ span_int_to_dec(bytes.len)
-        ++ " bytes): "
-        ++ path,
-    )
+    #checkFail("binary exceeds 1,000,000-byte standalone budget (" ++ sz ++ " bytes): " ++ path)
   } else {
     bad = find_forbidden_marker(bytes);
     if bad != "" then #checkFail(
       "forbidden compiler/debug marker `" ++ bad ++ "` found in binary: " ++ path,
-    ) else "ok: check-exe " ++ path ++ " format=" ++ fmt ++ " bytes=" ++ span_int_to_dec(bytes.len) ++ "\n"
+    ) else "ok: check-exe " ++ path ++ " format=" ++ fmt ++ " bytes=" ++ sz ++ "\n"
   }
 }

@@ -18,6 +18,8 @@ import ir.{
   IR_STORE_I64,
   IR_TAIL_CALL,
   IR_TAIL_CALL_INDIRECT,
+  IR_ADD,
+  IR_CMP,
 };
 
 import stage1_driver.ir_build.{IrBuilder};
@@ -83,7 +85,7 @@ inst_rc_operands(b: IrBuilder, an: RcAnalysis, fn_cnt: int, exts: ExtPool, i: in
     b1: [int] = if t >= 0 && gi(an.vrc, t, 0) != RC_NONE then [t] else [];
     b2 = if f >= 0 && gi(an.vrc, f, 0) != RC_NONE then b1.push(f) else b1;
     ([], b2)
-  } else if op >= 4 && op <= 16 {
+  } else if op >= IR_ADD && op <= IR_CMP {
     x = gi(b.a0, i, -1);
     y = gi(b.a1, i, -1);
     b1: [int] = if x >= 0 && gi(an.vrc, x, 0) != RC_NONE then [x] else [];
@@ -145,7 +147,7 @@ compute_block_live_after(b: IrBuilder, an: RcAnalysis, blk: int) -> [Set(int)] {
             s' = s.insert(u);
           };
         }.s
-      } else if op >= 4 && op <= 16 {
+      } else if op >= IR_ADD && op <= IR_CMP {
         u0 = gi(b.a0, idx, -1);
         u1 = gi(b.a1, idx, -1);
         ca = if u0 >= 0 && gi(an.vrc, u0, 0) != RC_NONE then c1.insert(u0) else c1;

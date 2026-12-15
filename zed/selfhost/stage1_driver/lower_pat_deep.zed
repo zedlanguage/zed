@@ -50,6 +50,8 @@ import stage1_driver.s1_types.{S1Type, atom_tag_id};
 
 import stage1_driver.types.{CompileErr, err_check, err_lower, parse_int_lit_signed};
 
+import stage1_driver.rc_meta.{WORD_BYTES};
+
 /// Pattern-test lowering result keeping [Emit], [RodataPool], predicate vreg, and irrefutability separated.
 struct PatTestRes { em: Emit, rd: RodataPool, pred: int, always: bool }
 
@@ -209,7 +211,7 @@ local emit_nested_atom_test(
         spid = gi(sub_pats, k, -1);
         if !pat_is_irrefutable(ro, spid) {
           et = etys[k] else #outOfBounds -> #any;
-          (b_ld, wk) = emit_load_typed_word(ro.mod_env, cur.b, pv, k * 8, et);
+          (b_ld, wk) = emit_load_typed_word(ro.mod_env, cur.b, pv, k * WORD_BYTES, et);
           (em_u, sub_lv) = unbox_word_to_val(ro.mod_env, Emit(b: b_ld, exts: cur.exts), wk, et);
           match emit_leaf_pat_test(ro, em_u, crd, sub_lv, spid) {
             #err(e) -> {
@@ -295,7 +297,7 @@ local emit_tuple_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal
         #boxed(ptr, ty) -> {
           etys: [S1Type] = match ty { #tuple(ts) -> ts, _ -> [] };
           et = etys[k] else #outOfBounds -> #any;
-          (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, ptr, k * 8, et);
+          (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, ptr, k * WORD_BYTES, et);
           unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, et)
         },
         #agg(ag) -> {

@@ -22,6 +22,8 @@ import ir.{
   IR_TAIL_CALL,
   IR_TAIL_CALL_INDIRECT,
   IR_WORD_HI,
+  IR_ADD,
+  IR_CMP,
 };
 
 import stage1_driver.ir_build.{IrBuilder};
@@ -269,7 +271,7 @@ local scan_inst_rc_uses(b: IrBuilder, vrc: [int], i: int, uses: Set(int), defs: 
       while k < pl;
       u' = add_rc_use(u, defs, vrc, gi(b.phi_srcs, ps + k, -1));
     }.u
-  } else if op >= 4 && op <= 16 {
+  } else if op >= IR_ADD && op <= IR_CMP {
     u1 = add_rc_use(uses, defs, vrc, gi(b.a0, i, -1));
     add_rc_use(u1, defs, vrc, gi(b.a1, i, -1))
   } else { uses }

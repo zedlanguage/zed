@@ -36,6 +36,17 @@ import stage1_driver.lower_surface_ext.{lower_min_max_f64};
 
 import stage1_driver.types.{CompileErr, err_check, parse_int_lit};
 
+import stage1_driver.rc_meta.{WORD_BYTES};
+
+/// Bitmask clearing the IEEE-754 binary64 sign bit (`0x7FFF_FFFF_FFFF_FFFF`).
+local F64_ABS_MASK = 9223372036854775807;
+
+/// IEEE-754 binary64 bit pattern for `-2^63` (`i64::MIN`, `0xC3E0_0000_0000_0000`).
+local F64_I64_MIN_BITS = -4332462841530417152;
+
+/// IEEE-754 binary64 bit pattern for `+2^63` (exclusive `i64::MAX` bound, `0x43E0_0000_0000_0000`).
+local F64_I64_MAX_EXCL_BITS = 4890909195324358656;
+
 /// Extracts a 1-word string or bytes pointer vreg from [lv].
 expect_str_vreg(lv: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = match lv {
   #val(v, ty) -> match ty {
@@ -57,7 +68,7 @@ lower_abs_builtin(fn_cnt: int, em: Emit, avs: [LowerVal]) -> (Emit, LowerVal) | 
       #err(e) -> #err(e),
       (em0, fv) -> {
         (em1, bits) = emit_rt_call(fn_cnt, em0, "s1_f64_to_bits", [fv]);
-        (b1, mask) = irb_const_i64(em1.b, 9223372036854775807);
+        (b1, mask) = irb_const_i64(em1.b, F64_ABS_MASK);
         (b2, clr) = irb_emit(b1, IR_AND, TY_I64, bits, mask, 0, 0, 0);
         (em2, res) = emit_rt_call_f64(fn_cnt, Emit(b: b2, exts: em1.exts), "s1_f64_from_bits", [clr]);
         (em2, #val(res, #f64))
@@ -117,8 +128,8 @@ lower_f64_conv_builtin(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]
       #err(e) -> #err(e),
       (em0, fv) -> {
         (b1, is_ord) = irb_emit(em0.b, IR_FCMP, TY_I64, fv, fv, CC_E, 0, 0);
-        (b2, lo_f) = irb_const_f64(b1, -4332462841530417152);
-        (b3, hi_f) = irb_const_f64(b2, 4890909195324358656);
+        (b2, lo_f) = irb_const_f64(b1, F64_I64_MIN_BITS);
+        (b3, hi_f) = irb_const_f64(b2, F64_I64_MAX_EXCL_BITS);
         (b4, ge_lo) = irb_emit(b3, IR_FCMP, TY_I64, fv, lo_f, CC_GE, 0, 0);
         (b5, lt_hi) = irb_emit(b4, IR_FCMP, TY_I64, fv, hi_f, CC_L, 0, 0);
         (b6, ok0) = irb_emit(b5, IR_AND, TY_I64, is_ord, ge_lo, 0, 0, 0);
@@ -241,7 +252,7 @@ local lower_str_slice_cp(fn_cnt: int, em: Emit, ptr: int, avs: [LowerVal]) -> (E
   match avs[0] else #outOfBounds -> #void {
     #boxed(rp, _) -> {
       (b1, lo) = irb_load_i64(em.b, rp, 0);
-      (b2, hi) = irb_load_i64(b1, rp, 8);
+      (b2, hi) = irb_load_i64(b1, rp, WORD_BYTES);
       (em1, np) = emit_rt_call(fn_cnt, Emit(b: b2, exts: em.exts), "s1_str_slice_cp", [ptr, lo, hi]);
       (em1, #val(np, #str))
     },

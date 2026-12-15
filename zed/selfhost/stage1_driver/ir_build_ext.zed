@@ -23,6 +23,9 @@ import stage1_driver.rc_meta.{RC_TAG_IN, RC_TAG_NOTIN, TaggedRcInfo};
 
 import stage1_driver.rodata.{RodataPool, rodata_intern_u64s};
 
+/// Maximum signed 64-bit integer; `-0.0` bits equal `0 - I64_MAX - 1` (`0x8000_0000_0000_0000`).
+local I64_MAX = 9223372036854775807;
+
 /// Emits a 64-bit IEEE-754 `f64` constant with raw signed bit pattern [bits].
 irb_const_f64(b: IrBuilder, bits: int) -> (IrBuilder, int) = irb_emit(
   b,
@@ -94,7 +97,7 @@ irb_emit_call_indirect(b: IrBuilder, fn_ptr: int, args: [int], ret_ty: int) -> (
 
 /// Emits exact IEEE-754 `f64` negation (`-0.0 - x`) via `IR_CONST_F64` + `IR_FSUB`.
 irb_emit_f64_neg(b: IrBuilder, v: int) -> (IrBuilder, int) {
-  (b1, nz) = irb_const_f64(b, -9223372036854775807 - 1);
+  (b1, nz) = irb_const_f64(b, 0 - I64_MAX - 1);
   irb_emit(b1, IR_FSUB, TY_F64, nz, v, 0, 0, 0)
 }
 

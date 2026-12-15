@@ -25,6 +25,9 @@ import stage1_driver.test_eval.{collect_module_items, eval_entry_fn, render_eval
 
 import stage1_driver.types.{compile_err_message};
 
+/// ASCII `"` (double-quote delimiter).
+local ASCII_DQUOTE = 34;
+
 /// Extracted top-level `test "name" { body }` or `test name { body }` block.
 local struct TestBlock { name: Utf8String, body_src: Utf8String }
 
@@ -35,8 +38,8 @@ local struct ExtractedSuite { stripped: Utf8String, tests: [TestBlock] }
 local strip_quotes(raw: Utf8String) -> Utf8String {
   n = raw.byte_len;
   if n >= 2
-    && (raw.byte_at(0) else #outOfBounds -> 0) == 34
-    && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 34 {
+    && (raw.byte_at(0) else #outOfBounds -> 0) == ASCII_DQUOTE
+    && (raw.byte_at(n - 1) else #outOfBounds -> 0) == ASCII_DQUOTE {
     utf8_byte_slice(raw, 1, n - 1) else #none -> raw
   } else { raw }
 }

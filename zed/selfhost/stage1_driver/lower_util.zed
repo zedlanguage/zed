@@ -45,6 +45,8 @@ import stage1_driver.s1_types.{
 
 import stage1_driver.types.{CompileErr, err_check, err_lower};
 
+import stage1_driver.rc_meta.{WORD_BYTES};
+
 /// Pops the top [LowerVal] from [m], returning `(rest_vals, val)` or `#err`.
 pop_val(m: Machine) -> ([LowerVal], LowerVal) | CompileErr = match m.vals.pop() {
   #empty -> err_lower("internal value stack underflow"),
@@ -330,7 +332,7 @@ local bind_multi_targets(ro: LowerRo, st1: LowerSt, targets: [BindTarget], val: 
         initial .err: CompileErr | #none = #none;
         while k < targets.len && match err { #none -> true, _ -> false };
         vt = etys[k] else #outOfBounds -> #any;
-        (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, ptr, k * 8, vt);
+        (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, ptr, k * WORD_BYTES, vt);
         (em2, ev) = unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, vt);
         match bind_one_target(
           ro,
@@ -354,7 +356,7 @@ local bind_multi_targets(ro: LowerRo, st1: LowerSt, targets: [BindTarget], val: 
       initial .cur = st1;
       initial .err: CompileErr | #none = #none;
       while k < targets.len && match err { #none -> true, _ -> false };
-      (b1, wk) = irb_load_i64(cur.b, ptr, k * 8);
+      (b1, wk) = irb_load_i64(cur.b, ptr, k * WORD_BYTES);
       (ncur, nerr) = match bind_one_target(
         ro,
         cur with { b = b1 },

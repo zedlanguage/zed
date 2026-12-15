@@ -1,8 +1,4 @@
-//! Part 2 full-surface lowering extensions (`PortCaps = []`) for `zed/selfhost/stage1_driver/`: non-atom
-//! `else` handlers (`#or`, `#name`), `><` reduction, `::` facet projection, `#opFunc` operator closures,
-//! `#rat` literals, `#display`/`#range`/`#annotated`/`#safeField`/`#infixCall`, `orderedValues`/`count`,
-//! `codepoints`, `group`/`sort`/`sortBy`/`take`/`drop`/1-arg `scan`/`sum`, `Map.map`, `char32` tagged,
-//! `int(str)`/`f64(str)`, `m.stdout <- [str]`, and `f64` `min`/`max`.
+//! Part 2 full-surface lowering extensions (`PortCaps = []`) for `zed/selfhost/stage1_driver/`.
 
 import bytes_util.{gi};
 
@@ -55,27 +51,34 @@ import stage1_driver.s1_types.{S1Type, atom_tag_id};
 
 import stage1_driver.types.{CompileErr, err_check, err_lower};
 
+/// Runtime operator-closure opcode for `/` and `//`.
+local OP_FUNC_DIV = 3;
+
+/// Runtime operator-closure opcode for `min`.
+local OP_FUNC_MIN = 4;
+
+/// Runtime operator-closure opcode for `max`.
+local OP_FUNC_MAX = 5;
+
+/// Runtime operator-closure opcode for `&&`.
+local OP_FUNC_AND = 6;
+
+/// Runtime operator-closure opcode for `||`.
+local OP_FUNC_OR = 7;
+
 /// Maps a binary operator [op] to its `s1_op_closure` trampoline opcode (`0..7`).
 local op_func_code(op: BinOp) -> int = match op {
   #add -> 0,
   #sub -> 1,
   #mul -> 2,
-  #div -> 3,
-  #intDiv -> 3,
-  #and -> 6,
-  #or -> 7,
+  #div -> OP_FUNC_DIV,
+  #intDiv -> OP_FUNC_DIV,
+  #and -> OP_FUNC_AND,
+  #or -> OP_FUNC_OR,
   _ -> 0,
 };
 
-/// Lowers `else (#a | #b) -> body` and `else e -> body` non-atom patterns in
-/// `lower_match.step_else_arm_start`.
-/// - [pv]: Payload SSA vreg of scrutinee.
-/// - [bty]: Scrutinee [S1Type].
-/// - [pid]: Parsed `PatId` for the active `else` arm.
-/// - [body]: Fallback expression `ExprId`.
-///
-/// ## Returns
-/// Updated [Machine] or fail-closed [CompileErr].
+/// Lowers `else (#a | #b) -> body` and `else e -> body` non-atom patterns for `step_else_arm_start`.
 step_else_non_atom_pat(
   ro: LowerRo,
   m: Machine,
@@ -156,16 +159,6 @@ step_else_non_atom_pat(
 };
 
 /// Lowers binary reduction `coll >< reducer_fn` into `s1_arr_reduce(ptr, cw, #none)` returning `ety | #none`.
-///
-/// ## Params
-/// - [ro]: Read-only [LowerRo].
-/// - [m]: Active [Machine].
-/// - [vs]: Value stack after popping operands.
-/// - [lhs_lv]: Left collection operand.
-/// - [rv]: Right binary reducer closure operand.
-///
-/// ## Returns
-/// Updated [Machine] or fail-closed [CompileErr].
 step_bin_reduce(ro: LowerRo, m: Machine, vs: [LowerVal], lhs_lv: LowerVal, rv: LowerVal) -> Machine
   | CompileErr = match lhs_lv {
   #arr(ptr, ety, _) -> {
@@ -488,7 +481,7 @@ resolve_builtin_fn_ident(ro: LowerRo, m: Machine, nm: Utf8String) -> Machine | C
   || nm == "bitAnd"
   || nm == "bitOr"
   || nm == "bitXor" {
-  (b1, code) = irb_const_i64(m.st.b, if nm == "min" then 4 else 5);
+  (b1, code) = irb_const_i64(m.st.b, if nm == "min" then OP_FUNC_MIN else OP_FUNC_MAX);
   (em1, cw) = emit_rt_call(ro.mod_env.fns.len, Emit(b: b1, exts: m.st.exts), "s1_op_closure", [code]);
   m with {
     st = m.st with { b = em1.b, exts = em1.exts },

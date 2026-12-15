@@ -45,6 +45,9 @@ import stage1_driver.s1_types.{
 
 import stage1_driver.types.{CompileErr, err_check, err_lower, parse_int_lit_signed};
 
+/// Sentinel upper bound for open-ended integer range predicates.
+local OPEN_RANGE_SENTINEL = 999999;
+
 /// Evaluates an integer range bound expression (`#int`, `#unary(#neg, #int)`, or module `consts` ref).
 local eval_range_bound_expr(ro: LowerRo, eid: ExprId) -> int | CompileErr = match arena_expr(ro.arena, eid) {
   #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), false) {
@@ -381,7 +384,7 @@ pat_range_int_bounds(ro: LowerRo, pr: PatRange) -> (int, int) {
     _ -> 1,
   };
   hi_v = match pr.high {
-    #none -> 999999,
+    #none -> OPEN_RANGE_SENTINEL,
     hpid -> match arena_pat(ro.arena, hpid) {
       #int(pi) -> parse_int_lit_signed(interner_resolve_or_empty(ro.it, pi.text), pi.neg) else #badInt -> 0,
       _ -> 0,

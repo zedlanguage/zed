@@ -41,6 +41,8 @@ import stage1_driver.rc_meta.{
   s1_pair_enc_from_tagged,
   s1_tagged_rc_info,
   s1_type_word_is_rc,
+  BOX_INLINE_MAX_WORDS,
+  WORD_BYTES,
 };
 
 import stage1_driver.s1_types.{S1Type, s1_union_merge};
@@ -61,7 +63,7 @@ local rc_rt_call(fn_cnt: int, em: Emit, cname: Utf8String, args: [int]) -> (Emit
 /// ## Params
 /// - [fn_cnt]: Total user function count (symbol index base for runtime externs).
 /// - [em]: Active [Emit] state.
-/// - [words]: Ordered 64-bit word vregs to store at `k * 8`.
+/// - [words]: Ordered 64-bit word vregs to store at `k * WORD_BYTES`.
 /// - [rc_flags]: Per-word boolean flags (`true` iff slot `k` holds an RC pointer).
 ///
 /// ## Returns
@@ -69,7 +71,7 @@ local rc_rt_call(fn_cnt: int, em: Emit, cname: Utf8String, args: [int]) -> (Emit
 emit_alloc_words_rc(fn_cnt: int, em: Emit, words: [int], rc_flags: [bool]) -> (Emit, int) {
   n = words.len;
   nw_i = if n > 0 then n else 1;
-  (em1, ptr) = if nw_i <= 48 {
+  (em1, ptr) = if nw_i <= BOX_INLINE_MAX_WORDS {
     (b0, nw) = irb_const_i64(em.b, nw_i);
     (b1, mv) = irb_const_i64(b0, s1_box_mask48(rc_flags));
     rc_rt_call(fn_cnt, Emit(b: b1, exts: em.exts), "s1_box_alloc", [nw, mv])
@@ -81,12 +83,13 @@ emit_alloc_words_rc(fn_cnt: int, em: Emit, words: [int], rc_flags: [bool]) -> (E
   b_done = loop k {
     initial .cur = em1.b;
     while k < n;
-    cur' = irb_store_i64(cur, ptr, gi(words, k, 0), k * 8);
+    cur' = irb_store_i64(cur, ptr, gi(words, k, 0), k * WORD_BYTES);
   }.cur;
   (Emit(b: b_done, exts: em1.exts), ptr)
 }
 
-/// Allocates a temporary raw zero-child word buffer (`s1_heap_alloc(n * 8)`) storing [words] at `k * 8`.
+/// Allocates a temporary raw zero-child word buffer (`s1_heap_alloc(n * 8)`) storing [words] at
+/// `k * WORD_BYTES`.
 ///
 /// Used by `finish_array_lit` right before `s1_arr_from_words_rc`, which moves the stored elements into the
 /// persistent array and drops the temporary buffer.
@@ -100,12 +103,12 @@ emit_alloc_words_rc(fn_cnt: int, em: Emit, words: [int], rc_flags: [bool]) -> (E
 /// Pair `(updated_emit, temp_buf_ptr_vreg)`.
 emit_temp_words_buf(fn_cnt: int, em: Emit, words: [int]) -> (Emit, int) {
   n = words.len;
-  (b0, nb) = irb_const_i64(em.b, if n > 0 then n * 8 else 8);
+  (b0, nb) = irb_const_i64(em.b, if n > 0 then n * WORD_BYTES else WORD_BYTES);
   (em1, buf) = rc_rt_call(fn_cnt, Emit(b: b0, exts: em.exts), "s1_heap_alloc", [nb]);
   b_done = loop k {
     initial .cur = em1.b;
     while k < n;
-    cur' = irb_store_i64(cur, buf, gi(words, k, 0), k * 8);
+    cur' = irb_store_i64(cur, buf, gi(words, k, 0), k * WORD_BYTES);
   }.cur;
   (Emit(b: b_done, exts: em1.exts), buf)
 }
@@ -164,7 +167,7 @@ emit_load_typed_word(mod_env: ModuleEnv, b: IrBuilder, ptr: int, off: int, ty: S
 /// Triple `(updated_builder, tag_vreg, pay_vreg)`.
 emit_load_tagged_pair(mod_env: ModuleEnv, b: IrBuilder, ptr: int, ty: S1Type) -> (IrBuilder, int, int) {
   (b1, tv) = irb_load_i64(b, ptr, 0);
-  (b2, pv) = irb_load_i64(b1, ptr, 8);
+  (b2, pv) = irb_load_i64(b1, ptr, WORD_BYTES);
   info = s1_tagged_rc_info(mod_env, ty);
   b3 = if info.kind != RC_NONE then irb_mark_rc_tagged(b2, pv, tv, info) else b2;
   (b3, tv, pv)

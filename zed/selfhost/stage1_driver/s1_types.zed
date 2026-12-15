@@ -3,6 +3,15 @@
 //!
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero ambient capabilities.
 
+/// 32-bit FNV-1a offset basis.
+local FNV1A_OFFSET_BASIS = 2166136261;
+
+/// 32-bit FNV-1a prime.
+local FNV1A_PRIME = 16777619;
+
+/// Positive 31-bit hash mask (`0x7FFF_FFFF`).
+local HASH_MASK_31 = 2147483647;
+
 /// Static compile-time type tracked across function signatures, bindings, and lowering in `stage1_driver`.
 ///
 /// ## Variants
@@ -51,10 +60,10 @@ type S1Type = #int
 atom_tag_id(name: Utf8String) -> int {
   blen = name.byte_len;
   h = loop i {
-    initial .acc = 2166136261;
+    initial .acc = FNV1A_OFFSET_BASIS;
     while i < blen;
     b = name.byte_at(i) else #outOfBounds -> 0;
-    acc' = bitAnd(bitXor(acc, b) * 16777619, 2147483647);
+    acc' = bitAnd(bitXor(acc, b) * FNV1A_PRIME, HASH_MASK_31);
   }.acc;
   if h == 0 then 1 else h
 }

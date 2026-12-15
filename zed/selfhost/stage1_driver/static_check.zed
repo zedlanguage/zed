@@ -47,6 +47,9 @@ import stage1_driver.static_facets.{
 
 import stage1_driver.types.{CompileErr, err_check};
 
+/// ASCII `"` (double-quote delimiter).
+local ASCII_DQUOTE = 34;
+
 /// Infers static `(taint, unit)` facets of expression [eid] under local facet map [env].
 local infer_expr_facets(
   arena: AstArena,
@@ -72,7 +75,7 @@ local infer_expr_facets(
           #atom(s) -> interner_resolve_or_empty(it, s),
           #string(s) -> {
             raw = interner_resolve_or_empty(it, s);
-            if raw.len >= 2 && (raw.byte_at(0) else #outOfBounds -> 0) == 34 then raw.slice(
+            if raw.len >= 2 && (raw.byte_at(0) else #outOfBounds -> 0) == ASCII_DQUOTE then raw.slice(
               1,
               raw.len - 1,
             ) else raw
@@ -395,7 +398,7 @@ local check_fn_body_static(
         match arena_expr(arena, ret_e) {
           #string(ss) -> {
             raw = interner_resolve_or_empty(it, ss);
-            slen = if raw.len >= 2 && (raw.byte_at(0) else #outOfBounds -> 0) == 34 then raw.len
+            slen = if raw.len >= 2 && (raw.byte_at(0) else #outOfBounds -> 0) == ASCII_DQUOTE then raw.len
               - 2 else raw.len;
             !static_int_in_range(slen, fi.ret_meta with { has_range = true })
           },

@@ -40,6 +40,24 @@ c_fgetc: (fp: i64) -> i32 | #lost;
 @foreign("c", "fclose")
 c_fclose: (fp: i64) -> i32 | #lost;
 
+/// Maximum signed 64-bit integer ($2^{63} - 1$) used for pointer-addition overflow guards.
+local I64_MAX = 9223372036854775807;
+
+/// Negated maximum signed 64-bit integer (`-I64_MAX`).
+local I64_NEG_MAX = -9223372036854775807;
+
+/// Maximum unsigned 8-bit byte value (`0xFF`).
+local U8_MAX = 255;
+
+/// Chunk size in bytes for balanced `O(N log N)` C-stdio file reads.
+local READ_CHUNK_BYTES = 128;
+
+/// POSIX octal file-creation mode `0644` (`rw-r--r--`).
+local POSIX_MODE_0644 = 420;
+
+/// Maximum binary file inspection limit (`16 MiB` = `16 * 1024 * 1024` bytes).
+local MAX_BINARY_READ_BYTES = 16777216;
+
 /// Reads a UTF-8 `.zed` source file at [path] using Zed's capability-gated `port(Fs)` (`readFile`).
 ///
 /// ## Params
@@ -79,7 +97,7 @@ local path_is_c_safe(path: Utf8String) -> bool {
 }
 
 /// Narrows an arbitrary `int` [x] into the C11 signed 64-bit integer range (`i64`).
-local clamp_i64(x: int) -> i64 = if x >= -9223372036854775807 && x <= 9223372036854775807 then x else 0;
+local clamp_i64(x: int) -> i64 = if x >= I64_NEG_MAX && x <= I64_MAX then x else 0;
 
 /// Allocates a NUL-terminated C string copy of [path] in heap memory (`0` on allocation failure).
 local alloc_c_string(path: Utf8String) -> i64 {
@@ -87,7 +105,7 @@ local alloc_c_string(path: Utf8String) -> i64 {
   sz = clamp_i64(blen + 1);
   if sz <= 0 { 0 } else {
     ptr = c_malloc(sz) else #lost -> 0;
-    if ptr <= 0 { 0 } else if ptr > 9223372036854775807 - blen {
+    if ptr <= 0 { 0 } else if ptr > I64_MAX - blen {
       _ = c_free(ptr) else #lost -> ();
       0
     } else {
@@ -119,7 +137,7 @@ local alloc_c_bytes(bytes: [int[0..=255]]) -> i64 {
   sz = clamp_i64(if n > 0 then n else 1);
   if sz <= 0 { 0 } else {
     ptr = c_malloc(sz) else #lost -> 0;
-    if ptr <= 0 { 0 } else if ptr > 9223372036854775807 - n {
+    if ptr <= 0 { 0 } else if ptr > I64_MAX - n {
       _ = c_free(ptr) else #lost -> ();
       0
     } else {
@@ -141,25 +159,29 @@ local alloc_c_bytes(bytes: [int[0..=255]]) -> i64 {
   }
 }
 
-/// Returns `true` iff file [path] exists via `port(Fs)` (`fileExists`) or C `fopen` probe.
-local file_exists_c(path: Utf8String) -> bool {
-  if !path_is_c_safe(path) { false } else {
-    pbuf = alloc_c_string(path);
-    if pbuf == 0 { false } else {
-      mbuf = alloc_c_string("rb");
-      if mbuf == 0 {
-        _ = c_free(pbuf) else #lost -> ();
-        false
-      } else {
-        fp = c_fopen(pbuf, mbuf) else #lost -> 0;
-        _ = c_free(mbuf) else #lost -> ();
-        _ = c_free(pbuf) else #lost -> ();
-        if fp == 0 { false } else {
-          _ = c_fclose(fp) else #lost -> -1;
-          true
-        }
-      }
+/// Opens [path] via C11 `fopen(path, "rb")`, returning a `FILE*` handle or `0` on failure.
+local fopen_rb_c(path: Utf8String) -> i64 = if !path_is_c_safe(path) { 0 } else {
+  pbuf = alloc_c_string(path);
+  if pbuf == 0 { 0 } else {
+    mbuf = alloc_c_string("rb");
+    if mbuf == 0 {
+      _ = c_free(pbuf) else #lost -> ();
+      0
+    } else {
+      fp = c_fopen(pbuf, mbuf) else #lost -> 0;
+      _ = c_free(mbuf) else #lost -> ();
+      _ = c_free(pbuf) else #lost -> ();
+      fp
     }
+  }
+};
+
+/// Returns `true` iff file [path] exists via C11 `fopen("rb")` probe.
+local file_exists_c(path: Utf8String) -> bool {
+  fp = fopen_rb_c(path);
+  if fp == 0 { false } else {
+    _ = c_fclose(fp) else #lost -> -1;
+    true
   }
 }
 
@@ -192,70 +214,54 @@ local find_workspace_root_and_mod(start_dir: Utf8String, stem: Utf8String) -> (U
 
 /// Reads a UTF-8 `.zed` file at [path] in linear `O(N)` time via balanced chunked `Bytes` accumulation.
 local read_file_c_utf8(path: Utf8String) -> Utf8String | #ioErr(Utf8String) {
-  if !path_is_c_safe(path) { #ioErr("invalid input path") } else {
-    pbuf = alloc_c_string(path);
-    if pbuf == 0 { #ioErr("failed to allocate input path buffer") } else {
-      mbuf = alloc_c_string("rb");
-      if mbuf == 0 {
-        _ = c_free(pbuf) else #lost -> ();
-        #ioErr("failed to allocate fopen mode buffer")
+  fp = fopen_rb_c(path);
+  if fp == 0 { #ioErr("file not found: " ++ path) } else {
+    // Accumulate into small 128-byte chunks then balance-join in O(N log N) (never O(N^2)!).
+    chunks = loop {
+      initial .out: [Bytes] = [];
+      initial .cur = Bytes();
+      initial done = false;
+      while !done;
+      ch = c_fgetc(fp) else #lost -> -1;
+      if ch >= 0 && ch <= U8_MAX {
+        c2 = cur ++ Bytes(ch);
+        if c2.len >= READ_CHUNK_BYTES {
+          out' = out.push(c2);
+          cur' = Bytes();
+        } else {
+          cur' = c2;
+        };
       } else {
-        fp = c_fopen(pbuf, mbuf) else #lost -> 0;
-        _ = c_free(mbuf) else #lost -> ();
-        _ = c_free(pbuf) else #lost -> ();
-        if fp == 0 { #ioErr("file not found: " ++ path) } else {
-          // Accumulate into small 128-byte chunks then balance-join in O(N log N) (never O(N^2)!).
-          chunks = loop {
-            initial .out: [Bytes] = [];
-            initial .cur = Bytes();
-            initial done = false;
-            while !done;
-            ch = c_fgetc(fp) else #lost -> -1;
-            if ch >= 0 && ch <= 255 {
-              c2 = cur ++ Bytes(ch);
-              if c2.len >= 128 {
-                out' = out.push(c2);
-                cur' = Bytes();
-              } else {
-                cur' = c2;
-              };
-            } else {
-              if cur.len > 0 {
-                out' = out.push(cur);
-              };
-              done' = true;
-            };
-          }.out;
-          _ = c_fclose(fp) else #lost -> -1;
-          raw = if chunks.len == 0 { Bytes() } else {
-            fin = loop {
-              initial .cs = chunks;
-              while cs.len > 1;
-              nxt = loop {
-                initial i = 0;
-                initial .acc: [Bytes] = [];
-                while i < cs.len;
-                a = cs[i] else #outOfBounds -> Bytes();
-                if i + 1 < cs.len {
-                  b = cs[i + 1] else #outOfBounds -> Bytes();
-                  acc' = acc.push(a ++ b);
-                  i' = i + 2;
-                } else {
-                  acc' = acc.push(a);
-                  i' = i + 1;
-                };
-              }.acc;
-              cs' = nxt;
-            }.cs;
-            fin[0] else #outOfBounds -> Bytes()
+        if cur.len > 0 {
+          out' = out.push(cur);
+        };
+        done' = true;
+      };
+    }.out;
+    _ = c_fclose(fp) else #lost -> -1;
+    raw = if chunks.len == 0 { Bytes() } else {
+      fin = loop {
+        initial .cs = chunks;
+        while cs.len > 1;
+        nxt = loop {
+          initial i = 0;
+          initial .acc: [Bytes] = [];
+          while i < cs.len;
+          a = cs[i] else #outOfBounds -> Bytes();
+          if i + 1 < cs.len {
+            b = cs[i + 1] else #outOfBounds -> Bytes();
+            acc' = acc.push(a ++ b);
+            i' = i + 2;
+          } else {
+            acc' = acc.push(a);
+            i' = i + 1;
           };
-          match str_from_bytes(raw) {
-            #badEncoding -> #ioErr("invalid UTF-8 in source file: " ++ path),
-            s -> s,
-          }
-        }
-      }
-    }
+        }.acc;
+        cs' = nxt;
+      }.cs;
+      fin[0] else #outOfBounds -> Bytes()
+    };
+    match str_from_bytes(raw) { #badEncoding -> #ioErr("invalid UTF-8 in source file: " ++ path), s -> s }
   }
 }
 
@@ -396,8 +402,9 @@ load_workspace_from_disk(entry_path: Utf8String) -> DiskWorkspace | #ioErr(Utf8S
 }
 
 /// Writes all [len] bytes from C buffer [buf_ptr] into POSIX descriptor [fd], handling short writes.
-local write_all_fd(fd: i32, buf_ptr: i64, len: int) -> bool = if buf_ptr <= 0
-  || buf_ptr > 9223372036854775807 - len { false } else {
+local write_all_fd(fd: i32, buf_ptr: i64, len: int) -> bool = if buf_ptr <= 0 || buf_ptr > I64_MAX - len {
+  false
+} else {
   loop {
     initial off = 0;
     initial .ok = true;
@@ -432,7 +439,7 @@ write_binary_file(path: Utf8String, bytes: [int[0..=255]]) -> #ok | #ioErr(Utf8S
         _ = c_free(pbuf) else #lost -> ();
         #ioErr("failed to allocate output data buffer")
       } else {
-        fd = c_creat(pbuf, 420) else #lost -> -1;
+        fd = c_creat(pbuf, POSIX_MODE_0644) else #lost -> -1;
         _ = c_free(pbuf) else #lost -> ();
         if fd < 0 {
           _ = c_free(dbuf) else #lost -> ();
@@ -456,37 +463,24 @@ write_binary_file(path: Utf8String, bytes: [int[0..=255]]) -> #ok | #ioErr(Utf8S
 /// ## Returns
 /// Raw byte array (`[int[0..=255]]`), or `#ioErr(reason)` fail-closed.
 read_binary_file(path: Utf8String) -> [int[0..=255]] | #ioErr(Utf8String) {
-  if !path_is_c_safe(path) { #ioErr("invalid binary path: " ++ path) } else {
-    pbuf = alloc_c_string(path);
-    if pbuf == 0 { #ioErr("failed to allocate binary path buffer") } else {
-      mbuf = alloc_c_string("rb");
-      if mbuf == 0 {
-        _ = c_free(pbuf) else #lost -> ();
-        #ioErr("failed to allocate fopen mode buffer")
+  fp = fopen_rb_c(path);
+  if fp == 0 { #ioErr("cannot open binary file: " ++ path) } else {
+    st = loop {
+      initial .out: [int[0..=255]] = [];
+      initial done = false;
+      initial .too_big = false;
+      while !done && !too_big;
+      ch = c_fgetc(fp) else #lost -> -1;
+      if ch < 0 {
+        done' = true;
+      } else if out.len >= MAX_BINARY_READ_BYTES {
+        too_big' = true;
       } else {
-        fp = c_fopen(pbuf, mbuf) else #lost -> 0;
-        _ = c_free(mbuf) else #lost -> ();
-        _ = c_free(pbuf) else #lost -> ();
-        if fp == 0 { #ioErr("cannot open binary file: " ++ path) } else {
-          st = loop {
-            initial .out: [int[0..=255]] = [];
-            initial done = false;
-            initial .too_big = false;
-            while !done && !too_big;
-            ch = c_fgetc(fp) else #lost -> -1;
-            if ch < 0 {
-              done' = true;
-            } else if out.len >= 16777216 {
-              too_big' = true;
-            } else {
-              b: int[0..=255] = if ch <= 255 then ch else 0;
-              out' = out.push(b);
-            };
-          };
-          _ = c_fclose(fp) else #lost -> -1;
-          if st.too_big then #ioErr("binary exceeds 16 MiB inspection limit: " ++ path) else st.out
-        }
-      }
-    }
+        b: int[0..=255] = if ch <= U8_MAX then ch else 0;
+        out' = out.push(b);
+      };
+    };
+    _ = c_fclose(fp) else #lost -> -1;
+    if st.too_big then #ioErr("binary exceeds 16 MiB inspection limit: " ++ path) else st.out
   }
 }

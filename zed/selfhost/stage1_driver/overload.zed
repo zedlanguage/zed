@@ -3,6 +3,8 @@
 
 import bytes_util.{gi};
 
+import span.types.{span_int_to_dec};
+
 import syntax.ast.ids.{DeclId};
 
 import stage1_driver.lower_box.{val_type_of};
@@ -13,6 +15,12 @@ import stage1_driver.s1_types.{S1Type, s1_assignable_env, s1_type_describe};
 
 import stage1_driver.types.{FnSig, ModuleEnv, empty_fn_sig};
 
+/// Overload resolution score awarded for an exact parameter-type match.
+local OVERLOAD_EXACT_SCORE = 2;
+
+/// Overload resolution score awarded for an assignable (coercible) parameter-type match.
+local OVERLOAD_ASSIGNABLE_SCORE = 1;
+
 /// Formats non-negative overload index [n] as a decimal string for disambiguating export symbols.
 ///
 /// ## Params
@@ -20,19 +28,7 @@ import stage1_driver.types.{FnSig, ModuleEnv, empty_fn_sig};
 ///
 /// ## Returns
 /// Decimal string representation of [n].
-overload_idx_str(n: int) -> Utf8String = if n <= 0 { "0" } else {
-  loop {
-    initial x = n;
-    initial .acc = "";
-    while x > 0;
-    d = x mod 10;
-    ch = if d == 0 then "0" else if d == 1 then "1" else if d == 2 then "2" else if d == 3 then "3" else if d
-      == 4 then "4" else if d == 5 then "5" else if d == 6 then "6" else if d == 7 then "7" else if d
-      == 8 then "8" else "9";
-    acc' = ch ++ acc;
-    x' = x div 10;
-  }.acc
-};
+overload_idx_str(n: int) -> Utf8String = if n <= 0 then "0" else span_int_to_dec(n);
 
 /// Returns `true` iff parameter type lists [a] and [b] have equal arity and identical element types.
 local param_lists_same(a: [S1Type], b: [S1Type]) -> bool = if a.len != b.len { false } else {
@@ -78,9 +74,9 @@ local score_overload(aliases: Map(Utf8String, S1Type), fs: FnSig, avs: [LowerVal
     got = val_type_of(avs[k] else #outOfBounds -> #void);
     want = fs.param_types[k] else #outOfBounds -> #any;
     if s1_type_describe(got) == s1_type_describe(want) {
-      sc' = sc + 2;
+      sc' = sc + OVERLOAD_EXACT_SCORE;
     } else if s1_assignable_env(aliases, got, want) {
-      sc' = sc + 1;
+      sc' = sc + OVERLOAD_ASSIGNABLE_SCORE;
     } else {
       sc' = -1;
     };

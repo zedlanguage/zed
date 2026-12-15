@@ -30,7 +30,6 @@ import stage1_driver.cli_post_retire.{
   render_info_output,
   render_targets_json,
   render_targets_list,
-  render_version_banner,
 };
 
 import stage1_driver.compiler.{check_workspace, compile_workspace_to_elf64_obj};
@@ -42,6 +41,30 @@ import stage1_driver.fs_io.{load_workspace_from_disk, read_binary_file, read_sou
 import stage1_driver.test_runner.{run_source_main, run_source_tests};
 
 import stage1_driver.types.{CheckSummary, compile_err_message};
+
+/// ASCII hyphen byte (`'-'`) for `--flag=value` CLI expansion.
+local ASCII_DASH = 45;
+
+/// ASCII equals byte (`'='`) separating `--flag` and `value`.
+local ASCII_EQ = 61;
+
+/// Minimum byte length of a `--x=y` token (`"--x="` = 4 bytes).
+local LONG_EQ_FLAG_MIN_LEN = 4;
+
+/// Minimum index of `'='` inside `--x=y` (after `--` and at least one flag char).
+local LONG_EQ_POS_MIN = 3;
+
+/// Maximum `argv` length for zero-or-one-flag commands (`stage1 <cmd> [--json]`).
+local SIMPLE_CMD_MAX_ARGC = 3;
+
+/// Exact `argv` length for `stage1 emit-obj <in.zed> <out.o>`.
+local EMIT_OBJ_ARGC = 4;
+
+/// `argv` index of `<out.o>` in `stage1 emit-obj <in.zed> <out.o>`.
+local EMIT_OBJ_OUT_IDX = 3;
+
+/// Human-readable `stage1 version` banner string.
+local VERSION_BANNER = "zed-stage1 0.1.0 (pure-zed x86_64-linux-elf64)\n";
 
 /// Outcome returned by pure/FS CLI subcommand dispatch before `main` writes `stdout`/`stderr`.
 local type CliOutcome = #ok(Utf8String) | #fail(int, Utf8String);
@@ -195,16 +218,18 @@ local expand_eq_args(args: [Utf8String]) -> [Utf8String] = loop i {
     out' = out.push(tok);
   } else {
     bs = tok.bytes();
-    eq = if bs.len >= 4 && (bs[0] else #outOfBounds -> 0) == 45 && (bs[1] else #outOfBounds -> 0) == 45 {
+    eq = if bs.len >= LONG_EQ_FLAG_MIN_LEN
+      && (bs[0] else #outOfBounds -> 0) == ASCII_DASH
+      && (bs[1] else #outOfBounds -> 0) == ASCII_DASH {
       loop j {
         initial .pos = -1;
         while j < bs.len && pos < 0;
-        if j >= 3 && (bs[j] else #outOfBounds -> 0) == 61 {
+        if j >= LONG_EQ_POS_MIN && (bs[j] else #outOfBounds -> 0) == ASCII_EQ {
           pos' = j;
         };
       }.pos
     } else { -1 };
-    if eq >= 3 {
+    if eq >= LONG_EQ_POS_MIN {
       out' = out.push(bytes_text(bs, 0, eq)).push(bytes_text(bs, eq + 1, bs.len));
     } else {
       out' = out.push(tok);
@@ -219,18 +244,17 @@ local dispatch_stage1(raw_args: [Utf8String]) -> CliOutcome {
   cmd = if raw_cmd == "--format" then "fmt" else raw_cmd;
   if cmd == "version" || cmd == "--version" || cmd == "-V" {
     flag = args[2] else #outOfBounds -> "";
-    if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
-      if flag
-        == "--json" then "{\"compiler\":\"zed-stage1\",\"version\":\"0.1.0\"}\n" else render_version_banner(),
+    if args.len <= SIMPLE_CMD_MAX_ARGC && (flag == "" || flag == "--json") then #ok(
+      if flag == "--json" then "{\"compiler\":\"zed-stage1\",\"version\":\"0.1.0\"}\n" else VERSION_BANNER,
     ) else #fail(2, "usage: stage1 version [--json]\n")
   } else if cmd == "targets" {
     flag = args[2] else #outOfBounds -> "";
-    if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
+    if args.len <= SIMPLE_CMD_MAX_ARGC && (flag == "" || flag == "--json") then #ok(
       if flag == "--json" then render_targets_json() else render_targets_list(),
     ) else #fail(2, "usage: stage1 targets [--json]\n")
   } else if cmd == "info" {
     flag = args[2] else #outOfBounds -> "";
-    if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
+    if args.len <= SIMPLE_CMD_MAX_ARGC && (flag == "" || flag == "--json") then #ok(
       render_info_output(flag == "--json"),
     ) else #fail(2, "usage: stage1 info [--json]\n")
   } else if cmd == "check" {
@@ -251,8 +275,8 @@ local dispatch_stage1(raw_args: [Utf8String]) -> CliOutcome {
     }
   } else if cmd == "emit-obj" {
     in_path = args[2] else #outOfBounds -> "";
-    out_path = args[3] else #outOfBounds -> "";
-    if args.len != 4 || in_path == "" || out_path == "" then #fail(
+    out_path = args[EMIT_OBJ_OUT_IDX] else #outOfBounds -> "";
+    if args.len != EMIT_OBJ_ARGC || in_path == "" || out_path == "" then #fail(
       2,
       "usage: stage1 emit-obj <in.zed> <out.o>\n",
     ) else run_emit_path(in_path, out_path)

@@ -6,8 +6,44 @@
 
 import span.source_file.{utf8_byte_slice};
 
+/// ASCII horizontal tab byte (`'\t'`).
+local ASCII_TAB = 9;
+
+/// ASCII carriage return byte (`'\r'`).
+local ASCII_CR = 13;
+
+/// ASCII space byte (`' '`).
+local ASCII_SPACE = 32;
+
+/// ASCII double-quote byte (`'"'`).
+local ASCII_DQUOTE = 34;
+
+/// ASCII hash byte (`'#'`).
+local ASCII_HASH = 35;
+
+/// ASCII forward-slash byte (`'/'`).
+local ASCII_SLASH = 47;
+
+/// ASCII colon byte (`':'`).
+local ASCII_COLON = 58;
+
+/// ASCII semicolon byte (`';'`).
+local ASCII_SEMICOLON = 59;
+
+/// ASCII equals byte (`'='`).
+local ASCII_EQ = 61;
+
+/// ASCII left-bracket byte (`'['`).
+local ASCII_LBRACKET = 91;
+
+/// ASCII left-brace byte (`'{'`).
+local ASCII_LBRACE = 123;
+
+/// Byte length of the `"libzed."` import prefix.
+local LIBZED_PREFIX_LEN = 7;
+
 /// Returns `true` iff ASCII byte [b] is horizontal whitespace (`' '` or `'\t'` or `'\r'`).
-local is_ws_byte(b: int) -> bool = b == 32 || b == 9 || b == 13;
+local is_ws_byte(b: int) -> bool = b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_CR;
 
 /// Trims leading and trailing ASCII whitespace from [s].
 local trim_ascii(s: Utf8String) -> Utf8String {
@@ -34,19 +70,19 @@ local str_starts_with(s: Utf8String, pfx: Utf8String) -> bool {
 /// Strips surrounding `"` quotes and optional trailing `;` from [raw].
 local strip_quotes(raw: Utf8String) -> Utf8String {
   t0 = trim_ascii(raw);
-  t1 = if t0.byte_len > 0 && (t0.byte_at(t0.byte_len - 1) else #outOfBounds -> 0) == 59 {
+  t1 = if t0.byte_len > 0 && (t0.byte_at(t0.byte_len - 1) else #outOfBounds -> 0) == ASCII_SEMICOLON {
     trim_ascii(utf8_byte_slice(t0, 0, t0.byte_len - 1) else #none -> "")
   } else { t0 };
   if t1.byte_len >= 2
-    && (t1.byte_at(0) else #outOfBounds -> 0) == 34
-    && (t1.byte_at(t1.byte_len - 1) else #outOfBounds -> 0) == 34 {
+    && (t1.byte_at(0) else #outOfBounds -> 0) == ASCII_DQUOTE
+    && (t1.byte_at(t1.byte_len - 1) else #outOfBounds -> 0) == ASCII_DQUOTE {
     utf8_byte_slice(t1, 1, t1.byte_len - 1) else #none -> ""
   } else { t1 }
 }
 
 /// Normalizes a filesystem path by collapsing redundant `/`, `.`, and `..` segments cleanly.
 normalize_fs_path(path: Utf8String) -> Utf8String {
-  is_abs = path.byte_len > 0 && (path.byte_at(0) else #outOfBounds -> 0) == 47;
+  is_abs = path.byte_len > 0 && (path.byte_at(0) else #outOfBounds -> 0) == ASCII_SLASH;
   parts = path.split("/");
   st = loop k {
     initial .stk: [Utf8String] = [];
@@ -73,7 +109,7 @@ normalize_fs_path(path: Utf8String) -> Utf8String {
 
 /// Joins [base_dir] and relative path [rel] and normalizes `.` / `..` segments.
 join_and_norm_path(base_dir: Utf8String, rel: Utf8String) -> Utf8String = if rel.byte_len > 0
-  && (rel.byte_at(0) else #outOfBounds -> 0) == 47 { normalize_fs_path(rel) } else if base_dir == ""
+  && (rel.byte_at(0) else #outOfBounds -> 0) == ASCII_SLASH { normalize_fs_path(rel) } else if base_dir == ""
   || base_dir == "." { normalize_fs_path(rel) } else { normalize_fs_path(base_dir ++ "/" ++ rel) };
 
 /// Canonicalizes a dotted module import [raw_mod] emitted from unit [cur_mod] so `libzed.<domain>.<mod>` and
@@ -83,7 +119,7 @@ canonicalize_import_mod(cur_mod: Utf8String, raw_mod: Utf8String) -> Utf8String 
   "libzed.",
 ) {
   if str_starts_with(raw_mod, "libzed.src.") { raw_mod } else {
-    rest = utf8_byte_slice(raw_mod, 7, raw_mod.byte_len) else #none -> "";
+    rest = utf8_byte_slice(raw_mod, LIBZED_PREFIX_LEN, raw_mod.byte_len) else #none -> "";
     "libzed.src." ++ rest
   }
 } else if str_starts_with(cur_mod, "libzed.") && str_starts_with(raw_mod, "src.") {
@@ -126,10 +162,12 @@ local strip_manifest_comment(line: Utf8String) -> Utf8String {
     initial .stop = n;
     while i < n && stop == n;
     b = line.byte_at(i) else #outOfBounds -> 0;
-    if b == 34 {
+    if b == ASCII_DQUOTE {
       in_q' = !in_q;
       i' = i + 1;
-    } else if !in_q && (b == 35 || b == 47 && (line.byte_at(i + 1) else #outOfBounds -> 0) == 47) {
+    } else if !in_q
+      && (b == ASCII_HASH
+        || b == ASCII_SLASH && (line.byte_at(i + 1) else #outOfBounds -> 0) == ASCII_SLASH) {
       stop' = i;
     } else {
       i' = i + 1;
@@ -161,9 +199,12 @@ local split_once_byte(s: Utf8String, delim: int) -> (Utf8String, Utf8String) | #
 /// Extracts a path value from RHS of a `[dependencies]` entry (`"../foo"` or `{ path = "../foo" }`).
 local extract_dep_rhs_path(rhs: Utf8String) -> Utf8String {
   t = trim_ascii(rhs);
-  if t.byte_len >= 2 && (t.byte_at(0) else #outOfBounds -> 0) == 123 {
+  if t.byte_len >= 2 && (t.byte_at(0) else #outOfBounds -> 0) == ASCII_LBRACE {
     inner = trim_ascii(utf8_byte_slice(t, 1, t.byte_len - 1) else #none -> "");
-    match split_once_byte(inner, 61) { #none -> "", (k, v) -> if k == "path" then strip_quotes(v) else "" }
+    match split_once_byte(inner, ASCII_EQ) {
+      #none -> "",
+      (k, v) -> if k == "path" then strip_quotes(v) else "",
+    }
   } else { strip_quotes(t) }
 }
 
@@ -177,10 +218,10 @@ parse_manifest_dep_roots(base_dir: Utf8String, manifest_text: Utf8String) -> Map
     initial in_deps = false;
     while k < lines.len;
     line = strip_manifest_comment(lines[k] else #outOfBounds -> "");
-    if line != "" && (line.byte_at(0) else #outOfBounds -> 0) == 91 {
+    if line != "" && (line.byte_at(0) else #outOfBounds -> 0) == ASCII_LBRACKET {
       in_deps' = line == "[dependencies]";
     } else if line != "" && in_deps {
-      out' = match split_once_byte(line, 61) {
+      out' = match split_once_byte(line, ASCII_EQ) {
         #none -> out,
         (pkg, rhs) -> {
           rel = extract_dep_rhs_path(rhs);
@@ -188,7 +229,7 @@ parse_manifest_dep_roots(base_dir: Utf8String, manifest_text: Utf8String) -> Map
         },
       };
     } else if line != "" {
-      out' = match split_once_byte(line, 61) {
+      out' = match split_once_byte(line, ASCII_EQ) {
         #none -> out,
         (k_nm, rhs) -> if k_nm == "dependencies" {
           entries = strip_quotes(rhs).split(";");
@@ -196,8 +237,8 @@ parse_manifest_dep_roots(base_dir: Utf8String, manifest_text: Utf8String) -> Map
             initial .m = out;
             while j < entries.len;
             ent = trim_ascii(entries[j] else #outOfBounds -> "");
-            m' = match split_once_byte(ent, 61) {
-              #none -> match split_once_byte(ent, 58) {
+            m' = match split_once_byte(ent, ASCII_EQ) {
+              #none -> match split_once_byte(ent, ASCII_COLON) {
                 #none -> m,
                 (p, rp) -> if p != "" && rp != "" then m.set(
                   p,

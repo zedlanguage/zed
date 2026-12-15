@@ -1,8 +1,4 @@
-//! Strictly iterative `O(N)` worklist AST-to-Low-ZIR lowering driver for `zed/selfhost/stage1_driver/`.
-//!
-//! Pure module (`PortCaps = []`). Executes with `O(1)` native call stack, zero mutual recursion, and zero
-//! higher-order function pointers across expressions, blocks, `if`/`else`, `match`, `else #atom ->`, `loop`,
-//! calls, tail calls, `@cryptosafe` `IR_SELECT`, tagged atoms, structs/records, tuples, and `[int]` arrays.
+//! Strictly iterative `O(N)` worklist AST-to-Low-ZIR lowering driver (`PortCaps = []`, `O(1)` call stack).
 
 import intern.interner.{StringInterner, interner_resolve_or_empty};
 
@@ -87,6 +83,9 @@ import stage1_driver.types.{
   err_parse,
   parse_int_lit_signed,
 };
+
+/// ASCII `'` (apostrophe / prime suffix on loop-updated variables).
+local ASCII_PRIME = 39;
 
 /// Expands a compound `#eval(eid, in_tail)` expression (calls, blocks, control flow, aggregates, postfix).
 local step_eval_compound(ro: LowerRo, m: Machine, eid: ExprId, in_tail: bool) -> Machine
@@ -177,7 +176,8 @@ local step_eval_name(ro: LowerRo, m: Machine, nm: Utf8String) -> Machine | Compi
     #notFound -> match ro.mod_env.str_consts.get(nm) {
       #notFound -> match ro.mod_env.f64_consts.get(nm) {
         #notFound -> match ro.mod_env.fn_by_name.get(nm) {
-          #notFound -> if nm.byte_len > 1 && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> 0) == 39 {
+          #notFound -> if nm.byte_len > 1
+            && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> 0) == ASCII_PRIME {
             base_nm = nm.slice(0, nm.byte_len - 1);
             match m.st.primed.get(base_nm) {
               #notFound -> resolve_surface_ident(ro, m, nm),

@@ -23,7 +23,7 @@ import stage1_driver.rc_lower.{
   unwrap_tagged_container_hit,
 };
 
-import stage1_driver.rc_meta.{s1_type_word_is_rc, s1_types_rc_flags};
+import stage1_driver.rc_meta.{s1_type_word_is_rc, s1_types_rc_flags, WORD_BYTES};
 
 import stage1_driver.lower_box.{
   box_val_to_word,
@@ -47,6 +47,9 @@ import stage1_driver.lower_util.{expect_int_vreg};
 import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_is_tagged, s1_union_merge};
 
 import stage1_driver.types.{CompileErr, StructLayout, err_check, err_lower, parse_int_lit};
+
+/// Sentinel value indicating no static constant element was found.
+local ARR_MISS = -999999;
 
 /// Builds a fresh scalarized [AggVal] for struct [sl] from ordered scalar vregs [slots].
 make_struct_agg(sl: StructLayout, slots: [int]) -> AggVal = make_scalar_struct_agg(sl, slots);
@@ -211,7 +214,7 @@ finish_field_or_prop(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> (
           #notFound -> #tryPropMethod(sname, fnm),
           fpos -> {
             ft = sl.field_types[fpos] else #outOfBounds -> #any;
-            (b1, wv) = emit_load_typed_word(ro.mod_env, em.b, ptr, fpos * 8, ft);
+            (b1, wv) = emit_load_typed_word(ro.mod_env, em.b, ptr, fpos * WORD_BYTES, ft);
             unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: em.exts), wv, ft)
           },
         }
@@ -225,7 +228,7 @@ finish_field_or_prop(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> (
           };
         }.found;
         if fpos < 0 { err_check("unknown record field `" ++ fnm ++ "`") } else {
-          (b1, wv) = irb_load_i64(em.b, ptr, fpos * 8);
+          (b1, wv) = irb_load_i64(em.b, ptr, fpos * WORD_BYTES);
           (Emit(b: b1, exts: em.exts), #val(wv, #any))
         }
       },
@@ -304,7 +307,7 @@ finish_index_access(
         #err(e) -> #err(e),
         idx -> {
           et = ts[idx] else #outOfBounds -> #any;
-          (b1, wv) = emit_load_typed_word(ro.mod_env, em.b, ptr, idx * 8, et);
+          (b1, wv) = emit_load_typed_word(ro.mod_env, em.b, ptr, idx * WORD_BYTES, et);
           unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: em.exts), wv, et)
         },
       },
@@ -313,7 +316,7 @@ finish_index_access(
     #arr(ptr, ety, slen) -> match expect_int_vreg(idx_val, "array index") {
       #err(e) -> #err(e),
       iv -> {
-        static_hit = if slen >= 0 then (consts.get(iv) else #notFound -> -999999) else -999999;
+        static_hit = if slen >= 0 then (consts.get(iv) else #notFound -> ARR_MISS) else ARR_MISS;
         if slen >= 0 && static_hit >= 0 && static_hit < slen {
           (em1, wv) = emit_rt_call(fn_cnt, em, "s1_arr_get_unchecked", [ptr, iv]);
           b_m = emit_mark_word_ty(ro.mod_env, em1.b, wv, ety);

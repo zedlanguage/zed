@@ -19,6 +19,27 @@ import stage1_driver.manifest_roots.{canonicalize_import_mod, mod_name_to_rel_pa
 
 import stage1_driver.types.{CompileErr, err_check, err_import_cycle};
 
+/// ASCII dot byte (`'.'`).
+local ASCII_DOT = 46;
+
+/// ASCII forward-slash byte (`'/'`).
+local ASCII_SLASH = 47;
+
+/// ASCII `'d'` byte in `.zed` extension.
+local ASCII_LOWER_D = 100;
+
+/// ASCII `'e'` byte in `.zed` extension.
+local ASCII_LOWER_E = 101;
+
+/// ASCII `'z'` byte in `.zed` extension.
+local ASCII_LOWER_Z = 122;
+
+/// Byte length of the `".zed"` filename suffix.
+local ZED_EXT_LEN = 4;
+
+/// Reverse offset from end of filename to `'z'` in `".zed"`.
+local ZED_EXT_Z_OFF = 3;
+
 /// One parsed `import` declaration extracted from a compilation unit.
 ///
 /// ## Fields
@@ -53,7 +74,7 @@ sanitize_mod_prefix(name: Utf8String) -> Utf8String {
     initial .seg_start = 0;
     while i < blen;
     b = name.byte_at(i) else #outOfBounds -> 0;
-    if b == 46 || b == 47 {
+    if b == ASCII_DOT || b == ASCII_SLASH {
       piece = utf8_byte_slice(name, seg_start, i) else #none -> "";
       out' = out ++ piece ++ "_";
       seg_start' = i + 1;
@@ -119,19 +140,19 @@ split_path_dir_stem(path: Utf8String) -> (Utf8String, Utf8String) {
   last_slash = loop i {
     initial .pos = -1;
     while i < blen;
-    if (path.byte_at(i) else #outOfBounds -> 0) == 47 {
+    if (path.byte_at(i) else #outOfBounds -> 0) == ASCII_SLASH {
       pos' = i;
     };
   }.pos;
   dir = if last_slash >= 0 then (utf8_byte_slice(path, 0, last_slash) else #none -> "") else "";
   fname = utf8_byte_slice(path, last_slash + 1, blen) else #none -> path;
   flen = fname.byte_len;
-  has_zed = flen > 4
-    && (fname.byte_at(flen - 4) else #outOfBounds -> 0) == 46
-    && (fname.byte_at(flen - 3) else #outOfBounds -> 0) == 122
-    && (fname.byte_at(flen - 2) else #outOfBounds -> 0) == 101
-    && (fname.byte_at(flen - 1) else #outOfBounds -> 0) == 100;
-  stem = if has_zed then (utf8_byte_slice(fname, 0, flen - 4) else #none -> fname) else fname;
+  has_zed = flen > ZED_EXT_LEN
+    && (fname.byte_at(flen - ZED_EXT_LEN) else #outOfBounds -> 0) == ASCII_DOT
+    && (fname.byte_at(flen - ZED_EXT_Z_OFF) else #outOfBounds -> 0) == ASCII_LOWER_Z
+    && (fname.byte_at(flen - 2) else #outOfBounds -> 0) == ASCII_LOWER_E
+    && (fname.byte_at(flen - 1) else #outOfBounds -> 0) == ASCII_LOWER_D;
+  stem = if has_zed then (utf8_byte_slice(fname, 0, flen - ZED_EXT_LEN) else #none -> fname) else fname;
   (dir, stem)
 }
 

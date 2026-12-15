@@ -25,6 +25,9 @@ import ir.{
   IR_WORD_HI,
   IrFunc,
   TY_I64,
+  ir_uses_a0,
+  ir_uses_a1,
+  ir_uses_a2,
 };
 
 import stage1_driver.ir_build.{
@@ -50,6 +53,8 @@ import stage1_driver.rc_meta.{
   RC_TAG_NOTIN,
   RC_TAG_NZ,
   RC_TAG_ZERO,
+  TaggedRcInfo,
+  s1_pair_enc_from_tagged,
   s1_tagged_mode_enc,
 };
 
@@ -195,10 +200,9 @@ local emit_upgraded_box_pair(
     (b4, nv) = irb_emit(b3, IR_CALL, TY_I64, sym, cs, cl, 0, 0);
     st with { nb = b4, exts = ex2, vmap = si(st.vmap, idx, nv) }
   } else {
-    enc = if same_tag && kb == RC_TAG_ZERO { 4 } else if same_tag && kb == RC_TAG_NZ { 5 } else if same_tag
-      && kb == RC_TAG_EQ { 6 + gi(an.vaux, ob, 0) * 16 } else {
-      (if ka == RC_PTR then 1 else 0) + (if kb == RC_PTR then 2 else 0)
-    };
+    enc = if same_tag && (kb == RC_TAG_ZERO || kb == RC_TAG_NZ || kb == RC_TAG_EQ) {
+      s1_pair_enc_from_tagged(TaggedRcInfo(kind: kb, aux_tag: gi(an.vaux, ob, 0), tag_list: []))
+    } else { (if ka == RC_PTR then 1 else 0) + (if kb == RC_PTR then 2 else 0) };
     (ex2, sym) = ext_pool_intern(st.exts, fn_cnt, "s1_box_pair_rc");
     (b1, ev) = irb_const_i64(st.nb, enc);
     (b2, cs, cl) = irb_push_call_args(b1, [ma, mb, ev]);
@@ -232,25 +236,13 @@ local clone_inst(b: IrBuilder, an: RcAnalysis, fn_cnt: int, st: RcEmitSt, idx: i
     (b2, nv) = irb_emit(b1, op, ty, m0, cs, cl, im, sec);
     st with { nb = b2, vmap = si(st.vmap, idx, nv) }
   } else {
-    m0 = if op == IR_CONST_I64
-      || op == IR_PARAM
-      || op == IR_BLOCK_PARAM
-      || op == IR_RODATA_ADDR
-      || op == 1
-      || op == 33
-      || op == 35
-      || op == 36 { u0 } else { gi(st.vmap, u0, u0) };
-    m1 = if op >= 4 && op <= 11 || op >= 13 && op <= 21 || op == 23 || op == 26 || op == IR_STORE_I64 {
-      gi(st.vmap, u1, u1)
-    } else { u1 };
-    m2 = if op == IR_SELECT || op == 26 { gi(st.vmap, u2, u2) } else { u2 };
+    m0 = if ir_uses_a0(op) then gi(st.vmap, u0, u0) else u0;
+    m1 = if ir_uses_a1(op) then gi(st.vmap, u1, u1) else u1;
+    m2 = if ir_uses_a2(op) then gi(st.vmap, u2, u2) else u2;
     (b1, nv) = irb_emit(st.nb, op, ty, m0, m1, m2, im, sec);
     st with { nb = b1, vmap = si(st.vmap, idx, nv) }
   }
 }
-
-/// Constant `IR_CONST_I64` opcode (`0`) for operand remap guard.
-local IR_CONST_I64 = 0;
 
 /// Emits one inline critical-edge trampoline block dropping [drops] and jumping to [new_tgt].
 local emit_inline_tramp(fn_cnt: int, st: RcEmitSt, an: RcAnalysis, new_tgt: int, drops: [int]) -> RcEmitSt {
