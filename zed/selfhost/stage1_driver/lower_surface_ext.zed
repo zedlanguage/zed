@@ -320,7 +320,7 @@ try_lower_arr_hof_ext(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, method: Utf8
     (em1, cw) -> {
       (b1, kk) = irb_const_i64(em1.b, s1_map_key_kind(kty));
       (em2, mp) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em1.exts), "s1_arr_group", [ptr, cw, kk]);
-      (em2, #val(mp, #map(kty, #array(ety))))
+      (em2, #val(mp, #map(kty, #map(#int, ety))))
     },
   }
 } else if method == "sort" && avs.len == 0 {

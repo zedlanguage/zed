@@ -455,20 +455,22 @@ step_ops(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = m
           },
           _ -> err_check("type mismatch in array `++` concatenation rhs"),
         },
-        #val(vl, lt) -> match rv {
-          #val(vr, _) -> {
-            (em1, out) = emit_rt_call(
-              ro.mod_env.fns.len,
-              Emit(b: m.st.b, exts: m.st.exts),
-              "s1_str_concat",
-              [vl, vr],
-            );
-            rty = match lt { #bytes -> #bytes, _ -> #str };
-            m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(out, rty)) }
+        _ -> match match lhs_lv { #val(vl, lt) -> (vl, lt), #tagged(_, vl, _) -> (vl, #str), _ -> #bad } {
+          #bad -> err_check("type mismatch in `++` concatenation lhs"),
+          (vl, lt) -> match match rv { #val(vr, _) -> vr, #tagged(_, vr, _) -> vr, _ -> #bad } {
+            #bad -> err_check("type mismatch in `++` concatenation rhs"),
+            vr -> {
+              (em1, out) = emit_rt_call(
+                ro.mod_env.fns.len,
+                Emit(b: m.st.b, exts: m.st.exts),
+                "s1_str_concat",
+                [vl, vr],
+              );
+              rty = match lt { #bytes -> #bytes, _ -> #str };
+              m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(out, rty)) }
+            },
           },
-          _ -> err_check("type mismatch in `++` concatenation rhs"),
         },
-        _ -> err_check("type mismatch in `++` concatenation lhs"),
       },
       #pow -> step_bin_pow(ro, m, vs, lhs_lv, rv),
       #in -> step_bin_in(ro, m, vs, op, lhs_lv, rv),

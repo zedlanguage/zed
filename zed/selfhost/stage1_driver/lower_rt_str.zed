@@ -59,11 +59,10 @@ expect_str_vreg(lv: LowerVal, ctx_msg: Utf8String) -> int | CompileErr = match l
 };
 
 /// Lowers pure `abs(x)` for signed `int` (branchless `IR_NEG`+`IR_SELECT`) and `f64` (sign-bit clear).
-lower_abs_builtin(fn_cnt: int, em: Emit, avs: [LowerVal]) -> (Emit, LowerVal) | CompileErr = if avs.len != 1 {
-  err_check("`abs` expects 1 argument")
-} else {
+lower_abs_builtin(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+  | CompileErr = if avs.len != 1 { err_check("`abs` expects 1 argument") } else {
   av = avs[0] else #outOfBounds -> #void;
-  if match val_type_of(av) { #f64 -> true, _ -> false } {
+  if cname == "fabs" || match val_type_of(av) { #f64 -> true, _ -> false } {
     match coerce_f64_vreg(fn_cnt, em, av, "abs") {
       #err(e) -> #err(e),
       (em0, fv) -> {

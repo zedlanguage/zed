@@ -268,6 +268,7 @@ finish_field_or_prop(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> (
         try_lower_any_field(fn_cnt, em, ptr, fnm)
       } else { err_check("field access `" ++ fnm ++ "` requires struct, record, or collection") },
     },
+    #tagged(_, ptr, _) -> try_lower_any_field(fn_cnt, em, ptr, fnm),
     _ -> err_check("field access `" ++ fnm ++ "` requires struct, record, loop result, or collection"),
   }
 }
