@@ -5,6 +5,7 @@
 
 use std::error::Error;
 use std::hint::black_box;
+use std::sync::Mutex;
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
@@ -22,6 +23,7 @@ static ALLOC: CountingAllocator = CountingAllocator;
 
 type TestRes = Result<(), Box<dyn Error>>;
 const RUNS: usize = 5;
+static SCALING_LOCK: Mutex<()> = Mutex::new(());
 
 fn rat(n: i64) -> Rat {
     Rat::from_int(Int::from(n))
@@ -247,6 +249,7 @@ fn assert_linear(report: &ScalingReport) -> TestRes {
 
 #[test]
 fn scaling_fptaylor_e8m0_chain_linear_1x_to_8x() -> TestRes {
+    let _guard = SCALING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let report = check_scaling(
         "fptaylor_e8m0_chain",
         128,
@@ -259,6 +262,7 @@ fn scaling_fptaylor_e8m0_chain_linear_1x_to_8x() -> TestRes {
 
 #[test]
 fn scaling_negative_control_rejects_quadratic_work() -> TestRes {
+    let _guard = SCALING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let quad = check_scaling(
         "neg_fptaylor_quadratic",
         64,
