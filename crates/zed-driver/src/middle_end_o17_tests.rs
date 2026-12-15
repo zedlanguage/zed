@@ -391,39 +391,24 @@ fn middle_end_and_pure_zed_cache_error_propagation_edges() -> TestRes {
         .is_err()
     );
 
-    // Trigger run_reactive_and_stream_passes Err (line 479) directly via an invalid
-    // zero-delay StreamPlan cycle on an otherwise valid ZirModule (bypassing optimize_and_check).
-    let mut bad_sp = residual_of(&unit)?;
-    bad_sp.stream_plans.push(zed_zir::StreamPlan {
-        stages: vec![zed_zir::StreamStage {
-            id: zed_zir::StreamStageId(0),
-            region_id: 0,
-            scope: zed_zir::WaveScopeDepth(0),
-            order: zed_zir::OrderTag::Lex,
-            effect: zed_zir::StreamEffect::Pure,
-            kind: zed_zir::StreamStageKind::Map {
-                input: zed_zir::StreamStageId(0),
-                op: zed_zir::StreamMapOp::Identity,
-                invertibility: zed_zir::ZirEdgeInvertibility::Bijective,
-                witness: None,
-            },
-        }],
-        outputs: vec![zed_zir::StreamStageId(0)],
-    });
-    let mut rc_sp = zed_zir::plan_module_rc(&bad_sp)?;
-    let mut rep_sp = MiddleEndReport::default();
-    let sp_err = run_egraph_and_fusion_passes(
-        &mut bad_sp,
-        &mut rc_sp,
-        &unit.interner,
-        &sched,
-        false,
-        &mut rep_sp,
-    )
-    .expect_err("invalid stream plan cycle must fail in run_reactive_and_stream_passes");
+    // Trigger compute_module_proof_unlocks Err (line 393) via duplicate Tier3Hyperplane
+    // schedule_id on a valid zero-rewrite module (passes validate_module, optimize_and_check,
+    // and run_egraph_and_fusion_passes with needs_rc == false, then fails check_ddg_rank_dag).
+    let hp_u = compile_off(
+        "o17_dup_hp.zed",
+        "keep(x: int, y: int) -> int = bitXor(x, y);\nmain() -> int = 42;\n",
+    )?;
+    let mut bad_hp = residual_of(&hp_u)?;
+    assert!(bad_hp.ddg_ranks.len() >= 2);
+    bad_hp.ddg_ranks[0].edge_rank = zed_zir::DdgEdgeRank::Tier3Hyperplane { schedule_id: 7 };
+    bad_hp.ddg_ranks[1].edge_rank = zed_zir::DdgEdgeRank::Tier3Hyperplane { schedule_id: 7 };
+    let hp_err = optimize_residual_with_certs(&bad_hp, &hp_u.interner, MiddleEndLevel::Release)
+        .expect_err("duplicate Tier3Hyperplane schedule_id must fail at proof unlocks");
     assert!(
-        sp_err.to_string().contains("stream-fuse pass failed"),
-        "{sp_err}"
+        hp_err.to_string().contains("hyperplane")
+            || hp_err.to_string().contains("strategy")
+            || hp_err.to_string().contains("schedule"),
+        "{hp_err}"
     );
 
     // Trigger cache.rs error-propagation & edge regions (including read_dir Err on regular files).
