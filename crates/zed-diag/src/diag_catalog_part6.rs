@@ -22,7 +22,7 @@ const SPEC_GEN_3: &str =
 const SPEC_GEN_4: &str =
     "design/03-core-calculus-and-semantics/04-generations-and-recursion.md §4.4";
 const SPEC_GEN_6: &str =
-    "design/03-core-calculus-and-semantics/04-generations-and-recursion.md §4.6";
+    "design/03-core-calculus-and-semantics/04-generations-and-recursion-part2.md §4.6";
 const SPEC_IDEMP_2: &str =
     "design/05-compilation-and-runtime/09-perceus-resources-and-idempotency.md §2.2";
 const SPEC_IDEMP_3: &str =

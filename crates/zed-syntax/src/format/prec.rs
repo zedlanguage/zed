@@ -275,10 +275,22 @@ pub(super) fn starts_with_paren_lambda_of(arena: &AstArena, id: ExprId) -> bool 
         || arena.expr_param_pat(id, 0).is_some()
 }
 
+/// True if formatting `id` without outer parens ends with a trailing `else`
+/// clause (directly or as the body of one or more lambdas) that would absorb
+/// a following `, (params) -> ...` item as an additional `else` arm.
+pub(super) fn ends_with_else_of(arena: &AstArena, mut id: ExprId) -> bool {
+    loop {
+        match arena.expr(id) {
+            Some(Expr::Else { .. }) => return true,
+            Some(Expr::Lambda { body, .. }) => id = *body,
+            _ => return false,
+        }
+    }
+}
+
 /// Minimum precedence for `item` when followed by `, next` in a tuple or call.
 pub(super) fn comma_item_min_prec_of(arena: &AstArena, item: ExprId, next: Option<ExprId>) -> u8 {
-    if matches!(arena.expr(item), Some(Expr::Else { .. }))
-        && next.is_some_and(|n| starts_with_paren_lambda_of(arena, n))
+    if ends_with_else_of(arena, item) && next.is_some_and(|n| starts_with_paren_lambda_of(arena, n))
     {
         PREC_OR
     } else {

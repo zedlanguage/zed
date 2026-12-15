@@ -440,3 +440,47 @@ fn p0_5_and_p0_6_rung2_premise_budget_and_waiver_policy_rejection() -> TestRes {
     );
     Ok(())
 }
+
+#[test]
+fn ver_b_01_empty_decision_list_clauses_never_prove() {
+    let mut it = Interner::new();
+    let f = it.intern("f");
+    let x = it.intern("x");
+    let y = it.intern("y");
+    let z = it.intern("z");
+    for (name, claim, goal) in [
+        (
+            "empty_assoc",
+            DecisionListClaim::Associative,
+            ProofExpr::eq(
+                ProofExpr::call(f, vec![ProofExpr::call(f, vec![v(x), v(y)]), v(z)]),
+                ProofExpr::call(f, vec![v(x), ProofExpr::call(f, vec![v(y), v(z)])]),
+            ),
+        ),
+        (
+            "empty_idem",
+            DecisionListClaim::Idempotent,
+            ProofExpr::eq(ProofExpr::call(f, vec![v(x), v(x)]), v(x)),
+        ),
+        (
+            "empty_comm",
+            DecisionListClaim::Commutative,
+            ProofExpr::eq(
+                ProofExpr::call(f, vec![v(x), v(y)]),
+                ProofExpr::call(f, vec![v(y), v(x)]),
+            ),
+        ),
+    ] {
+        let mut req = DischargeRequest::soundness(name, vec![ib(x), ib(y), ib(z)], goal);
+        req.decision_list = Some(DecisionListSpec {
+            op: f,
+            claim,
+            clauses: vec![],
+        });
+        let v_out = discharge_obligation(&req, &DischargeConfig::default());
+        assert!(
+            !matches!(v_out.grade, ObligationGrade::Proved { .. }),
+            "empty decision-list clauses must never prove {name}"
+        );
+    }
+}
