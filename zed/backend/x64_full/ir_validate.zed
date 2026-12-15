@@ -335,7 +335,7 @@ ir_propagate_secret(fn: IrFunc) -> [int] {
   }.o;
   csr = loop e {
     initial .t = fill_ints(es.len, -1);
-    initial .cur = offs;
+    initial .cur = for i in 0..<offs.len { gi(offs, i, 0) };
     while e < es.len;
     sv = gi(es, e, -1);
     if sv >= 0 && sv < num_nodes {
