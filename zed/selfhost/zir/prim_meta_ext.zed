@@ -75,6 +75,7 @@ prim_ext_simple_meta(op: PrimOp) -> PrimSimpleMeta | #none {
     #castToF32 -> PrimSimpleMeta(tag: 101, name: "cast-to-f32"),
     #castToStr -> PrimSimpleMeta(tag: 102, name: "cast-to-str"),
     #castF32ToStr -> PrimSimpleMeta(tag: 103, name: "cast-f32-to-str"),
+    #castFloatFormat -> PrimSimpleMeta(tag: 123, name: "cast-float-format"),
     #strCodepoints -> PrimSimpleMeta(tag: 104, name: "str-codepoints"),
     #strSplit -> PrimSimpleMeta(tag: 105, name: "str-split"),
     #strLower -> PrimSimpleMeta(tag: 106, name: "str-lower"),
@@ -94,7 +95,6 @@ prim_ext_simple_meta(op: PrimOp) -> PrimSimpleMeta | #none {
     #grammarSerialize -> PrimSimpleMeta(tag: 120, name: "grammar-serialize"),
     #grammarParseRecover -> PrimSimpleMeta(tag: 121, name: "grammar-parse-recover"),
     #storeOp -> PrimSimpleMeta(tag: 122, name: "store-op"),
-    #castFloatFormat -> PrimSimpleMeta(tag: 123, name: "cast-float-format"),
     _ -> #none,
   }
 }

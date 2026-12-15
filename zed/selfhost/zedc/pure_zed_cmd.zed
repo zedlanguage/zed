@@ -301,3 +301,76 @@ render_release_target_check(spec: ReleaseTargetSpec, json: bool) -> Utf8String {
       ++ ", lifecycle=release, zero_external_sdk=true)"
   }
 }
+
+/// Validates whether [triple] supports relocatable `.o` / `.obj` emission via `--emit-obj`.
+///
+/// Mirrors the object-format selection inside `pure_zed_cmd::cmd_build_cross_target`.
+///
+/// ## Params
+/// - [triple]: Validated [ReleaseTargetTriple].
+///
+/// ## Returns
+/// `#ok((object_format, extension))` or `#err(reason)`.
+validate_emit_obj_target(triple: ReleaseTargetTriple) -> #ok((Utf8String, Utf8String))
+  | #err(Utf8String) = match triple {
+  #x86_64Linux -> #ok(("elf64", "o")),
+  #aarch64Linux -> #ok(("elf64", "o")),
+  #x86_64Macos -> #ok(("macho64", "o")),
+  #aarch64Macos -> #ok(("macho64", "o")),
+  #x86_64Windows -> #ok(("coff64", "obj")),
+  #aarch64Windows -> #ok(("coff64", "obj")),
+  #wasm32Wasi -> #err("--emit-obj is not supported for wasm32-wasi"),
+};
+
+/// Renders `zedc.build.v1` JSON or plain text for `--emit-obj` relocatable object output.
+///
+/// Mirrors `pure_zed_cmd::render_emit_obj_output`.
+///
+/// ## Params
+/// - [out_path]: Emitted object file path.
+/// - [arch]: Target architecture slug.
+/// - [format]: Object container format (`elf64`, `macho64`, `coff64`).
+/// - [size_bytes]: Total object size in bytes.
+/// - [text_bytes]: Code section size in bytes.
+/// - [symbol_count]: Exported symbol count.
+/// - [json]: `true` for JSON output, `false` for human-readable summary.
+///
+/// ## Returns
+/// Formatted output string.
+render_emit_obj_output_pure(
+  out_path: Utf8String,
+  arch: Utf8String,
+  format: Utf8String,
+  size_bytes: int,
+  text_bytes: int,
+  symbol_count: int,
+  json: bool,
+) -> Utf8String {
+  if json {
+    w0 = jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "schema", "zedc.build.v1"), "built", out_path);
+    w1 = jw_field_str(
+      jw_field_str(jw_field_str(w0, "target", "cpu"), "backend", "pure-zed"),
+      "kind",
+      "object",
+    );
+    w2 = jw_field_str(jw_field_str(w1, "arch", arch), "format", format);
+    w3 = jw_field_int(
+      jw_field_int(jw_field_int(w2, "size_bytes", size_bytes), "text_bytes", text_bytes),
+      "symbol_count",
+      symbol_count,
+    );
+    jw_finish(jw_end_obj(w3))
+  } else {
+    "emitted "
+      ++ out_path
+      ++ " ("
+      ++ diag_int_dec(size_bytes)
+      ++ " bytes, backend=pure-zed, arch="
+      ++ arch
+      ++ ", format="
+      ++ format
+      ++ ", symbols="
+      ++ diag_int_dec(symbol_count)
+      ++ ")"
+  }
+}

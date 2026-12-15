@@ -10,6 +10,8 @@ import kernel.error.{BuiltinAtoms, ValRes};
 
 import kernel.term_prim.{Prim};
 
+import num.low_float.{round_f64_by_format_tag, round_int_by_format_tag, round_rat_by_format_tag};
+
 import kernel.value_types.{ValArena, ValId, val_atom, val_f64, val_get, val_int, val_is_atom, val_str};
 
 import num.convert_cast.{
@@ -36,7 +38,7 @@ import num.float.{
 
 import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
 
-import num.int.{int_to_string};
+import num.int.{int_to_zed, int_to_string};
 
 import num.rat.{rat_den, rat_num};
 
@@ -228,8 +230,49 @@ eval_cast_to_str(va: ValArena, val: ValId, is_f32: bool) -> ValRes {
 ///
 /// ## Returns
 /// [ValRes] result.
+local eval_cast_float_format(va: ValArena, args: [ValId], atoms: BuiltinAtoms) -> ValRes {
+  if args.len != 2 { #err(#typeMismatch(#castFloatFormat)) } else {
+    val = args[0] else #outOfBounds -> ValId(raw: 0);
+    fmt_val = args[1] else #outOfBounds -> ValId(raw: 0);
+    if val_is_atom(va, val) { #ok(va, val) } else if val_is_atom(va, fmt_val) { #ok(va, fmt_val) } else {
+      match val_get(va, fmt_val) {
+        #int(tag_int) -> {
+          tag = int_to_zed(tag_int);
+          if tag < 0 || tag > 255 {
+            (va1, a) = val_atom(va, atoms.invalid);
+            #ok(va1, a)
+          } else {
+            rounded: f64 | #none | #bad = match val_get(va, val) {
+              #f64(cf) -> round_f64_by_format_tag(canon_f64_get(cf), tag),
+              #int(n) -> round_int_by_format_tag(n, tag),
+              #rat(r) -> round_rat_by_format_tag(r, tag),
+              _ -> #bad,
+            };
+            match rounded {
+              #bad -> #err(#typeMismatch(#castFloatFormat)),
+              #none -> {
+                (va1, a) = val_atom(va, atoms.invalid);
+                #ok(va1, a)
+              },
+              rv -> {
+                (va1, fv) = val_f64(va, canon_f64_new(rv));
+                #ok(va1, fv)
+              },
+            }
+          }
+        },
+        _ -> #err(#typeMismatch(#castFloatFormat)),
+      }
+    }
+  }
+}
+
+/// Evaluates scalar cast primitives (`#castToInt`, `#castToF64`, `#castToF32`, `#castToStr`, `#castF32ToStr`,
+/// `#castFloatFormat`).
 eval_prim_cast(va: ValArena, prim: Prim, args: [ValId], atoms: BuiltinAtoms) -> ValRes {
-  if args.len != 1 { #err(#typeMismatch(prim)) } else {
+  if prim == #castFloatFormat { eval_cast_float_format(va, args, atoms) } else if args.len != 1 {
+    #err(#typeMismatch(prim))
+  } else {
     val = args[0] else #outOfBounds -> ValId(raw: 0);
     if val_is_atom(va, val) { #ok(va, val) } else {
       match prim {
