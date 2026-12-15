@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use crate::cancel_group::TaskPriority;
 use crate::heartbeat::HeartbeatScheduler;
 use crate::wavefront::WavefrontError;
-use crate::wavefront_tile::{STACK_ROW_CAP, TileBounds, TileGridLayout, TileSpec};
+use crate::wavefront_tile::{
+    STACK_ROW_CAP, TileBounds, TileGridLayout, TileSpec, run_serial_antidiag_failure,
+};
 
 const SPIN_BEFORE_YIELD: usize = 2048;
 
@@ -34,7 +36,7 @@ const SPIN_BEFORE_YIELD: usize = 2048;
 /// across all worker counts.
 #[expect(
     clippy::too_many_arguments,
-    reason = "tiled 2D wavefront driver takes scheduler, grid dims, tile spec, input/output boundary slices, and tile kernel"
+    reason = "tiled 2D wavefront driver takes scheduler, dims, tile spec, boundaries, and kernel"
 )]
 pub fn wavefront_tiled_2d_run<F>(
     sched: Option<&HeartbeatScheduler>,
@@ -118,14 +120,6 @@ fn validate_boundary_slices(
     Ok(())
 }
 
-fn tile_wave_of_cell(cell_idx: usize, cols: usize, layout: TileGridLayout) -> usize {
-    let r = cell_idx / cols;
-    let c = cell_idx % cols;
-    let ti = r.saturating_sub(1) / layout.tile_r;
-    let tj = c.saturating_sub(1) / layout.tile_c;
-    ti + tj
-}
-
 fn run_serial_strips<F>(
     layout: TileGridLayout,
     top_row: &[i64],
@@ -174,8 +168,17 @@ where
         if let Err((cell_idx, atom_id)) =
             eval_tile(bounds, row_buf, &left_col[r0 + 1..=r1], right_slice)
         {
+            if layout.ti_count > 1 || layout.tj_count > 1 {
+                return Err(run_serial_antidiag_failure(
+                    layout,
+                    top_row,
+                    left_col,
+                    eval_tile,
+                    (cell_idx, atom_id),
+                ));
+            }
             return Err(WavefrontError::FailureAtom {
-                wave: tile_wave_of_cell(cell_idx, n + 1, layout),
+                wave: 0,
                 cell_idx,
                 atom_id,
             });
@@ -234,7 +237,9 @@ impl<'a> SwarmFrontier<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let replace = match *guard {
             None => true,
-            Some((_, prev_ti, prev_cell, _)) => (ti, cell_idx) < (prev_ti, prev_cell),
+            Some((_, prev_ti, prev_cell, prev_atom)) => {
+                (ti, cell_idx, atom_id) < (prev_ti, prev_cell, prev_atom)
+            }
         };
         if replace {
             *guard = Some((diag, ti, cell_idx, atom_id));
