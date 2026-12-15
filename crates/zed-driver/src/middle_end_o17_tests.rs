@@ -128,16 +128,14 @@ fn unsupported_table_path_propagates_cryptosafe_and_tier_errors() -> TestRes {
     };
 
     let brk_cs = broken(base.clone())?;
-    assert!(
-        run_unsupported_table_path(
-            &brk_cs,
-            &unit.interner,
-            "cryptosafe_funcs",
-            MiddleEndLevel::Release,
-            rep,
-        )
-        .is_err()
-    );
+    assert!(run_unsupported_table_path(
+        &brk_cs,
+        &unit.interner,
+        "cryptosafe_funcs",
+        MiddleEndLevel::Release,
+        rep,
+    )
+    .is_err());
 
     let mut brk_tier = broken(base)?;
     brk_tier.cryptosafe_funcs.clear();
@@ -145,16 +143,14 @@ fn unsupported_table_path_propagates_cryptosafe_and_tier_errors() -> TestRes {
     brk_tier
         .cpu_tiers
         .push(CpuTierSpec::baseline(TargetArch::host()));
-    assert!(
-        run_unsupported_table_path(
-            &brk_tier,
-            &unit.interner,
-            "other_table",
-            MiddleEndLevel::Release,
-            rep,
-        )
-        .is_err()
-    );
+    assert!(run_unsupported_table_path(
+        &brk_tier,
+        &unit.interner,
+        "other_table",
+        MiddleEndLevel::Release,
+        rep,
+    )
+    .is_err());
     Ok(())
 }
 
@@ -250,32 +246,28 @@ fn egraph_fusion_reemits_ddg_after_inlining_unpacking_and_propagates_errors() ->
     let mut bad1 = broken(valid.clone())?;
     let mut rc1 = rc_base.clone();
     let mut rep1 = MiddleEndReport::default();
-    assert!(
-        run_egraph_and_fusion_passes(
-            &mut bad1,
-            &mut rc1,
-            &unit.interner,
-            &schedule,
-            true,
-            &mut rep1
-        )
-        .is_err()
-    );
+    assert!(run_egraph_and_fusion_passes(
+        &mut bad1,
+        &mut rc1,
+        &unit.interner,
+        &schedule,
+        true,
+        &mut rep1
+    )
+    .is_err());
 
     let mut bad2 = broken(valid)?;
     let mut rc2 = rc_base;
     let mut rep2 = MiddleEndReport::default();
-    assert!(
-        run_egraph_and_fusion_passes(
-            &mut bad2,
-            &mut rc2,
-            &unit.interner,
-            &schedule,
-            false,
-            &mut rep2
-        )
-        .is_err()
-    );
+    assert!(run_egraph_and_fusion_passes(
+        &mut bad2,
+        &mut rc2,
+        &unit.interner,
+        &schedule,
+        false,
+        &mut rep2
+    )
+    .is_err());
     Ok(())
 }
 
@@ -316,16 +308,80 @@ fn rec_dp_ddg_reemit_and_trailing_pass_error_edges() -> TestRes {
     let mut bad_eg = broken(valid)?;
     let mut rc_e = rc_base;
     let mut rep_e = MiddleEndReport::default();
-    assert!(
-        run_egraph_and_fusion_passes(
-            &mut bad_eg,
-            &mut rc_e,
-            &unit.interner,
-            &no_eg,
-            false,
-            &mut rep_e
-        )
-        .is_err()
-    );
+    assert!(run_egraph_and_fusion_passes(
+        &mut bad_eg,
+        &mut rc_e,
+        &unit.interner,
+        &no_eg,
+        false,
+        &mut rep_e
+    )
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn middle_end_and_pure_zed_cache_error_propagation_edges() -> TestRes {
+    use crate::oracle::TempDirGuard;
+    use crate::pure_zed_be::{cache, PureZedConfig};
+    use std::fs;
+    use std::path::Path;
+
+    let unit = compile_off("o17_err_edges.zed", "main() -> int = 1 + 2;\n")?;
+    let base = residual_of(&unit)?;
+
+    // Trigger validate_cryptosafe_entries Err path in run_unsupported_table_path.
+    let mut bad_cs = base.clone();
+    bad_cs.cryptosafe_funcs.push(FuncId(9999));
+    let rep_cs = MiddleEndReport {
+        level: MiddleEndLevel::Release,
+        ..MiddleEndReport::default()
+    };
+    assert!(run_unsupported_table_path(
+        &bad_cs,
+        &unit.interner,
+        "cryptosafe_funcs",
+        MiddleEndLevel::Release,
+        rep_cs,
+    )
+    .is_err());
+
+    // Trigger optimize_and_check Err path in optimize_residual_with_certs.
+    let bad_mod = broken(base)?;
+    assert!(optimize_residual_with_certs(&bad_mod, &unit.interner, MiddleEndLevel::Debug).is_err());
+
+    // Trigger cache.rs error-propagation & edge regions.
+    let tmp = TempDirGuard::new("pz_cache_err_edges")?;
+    let cfg = PureZedConfig::default();
+    assert!(cache::copy_tree_io(&tmp.dir.join("missing_src"), &tmp.dir.join("dst")).is_err());
+    assert!(cache::build_and_install_stage1(
+        &tmp.dir.join("missing_ws"),
+        &tmp.dir,
+        &tmp.dir.join("s1_out"),
+        &cfg,
+    )
+    .is_err());
+    assert!(cache::bootstrap_and_install_stage2(
+        Path::new("/bin/false"),
+        &tmp.dir,
+        &tmp.dir.join("missing_shim.c"),
+        &tmp.dir,
+        &tmp.dir.join("s2_out"),
+        &cfg,
+    )
+    .is_err());
+    let not_a_dir = tmp.dir.join("regular_file");
+    fs::write(&not_a_dir, "x")?;
+    assert!(cache::bootstrap_and_install_stage2(
+        Path::new("/bin/false"),
+        &tmp.dir,
+        &tmp.dir.join("missing_shim.c"),
+        &not_a_dir,
+        &tmp.dir.join("s2_out"),
+        &cfg,
+    )
+    .is_err());
+    let _caps = cache::stage1_port_caps_scoped(&[Path::new("/")], &[Path::new("/")]);
+    assert!(!cache::is_executable_file(&tmp.dir.join("no_such_bin")));
     Ok(())
 }
