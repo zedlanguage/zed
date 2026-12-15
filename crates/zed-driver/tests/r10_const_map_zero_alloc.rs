@@ -91,7 +91,7 @@ eval_all(n: int) -> int {
     v_opt = A64_LOGIC[mop] else #notFound -> -1;
     v_has = if A64_LOGIC.contains(mop) { 2 } else { 0 };
     k = (i mod 4) + 1;
-    v_int = INT_MAP[k] else #notFound -> 9;
+    v_int = INT_MAP[k] else #outOfBounds -> 9;
     acc' = acc + v_total + v_opt + v_has + v_int;
     i' = i + 1;
   }.acc
