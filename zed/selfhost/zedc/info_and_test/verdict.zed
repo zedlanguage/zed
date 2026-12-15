@@ -15,6 +15,8 @@ import zedc.commands.{zedc_version};
 
 import zedc.core.json_writer.{jw_begin_arr, jw_end_arr, jw_finish, jw_new, jw_str_val};
 
+import zedc.info_and_test.verdict_env.{verdict_env_fingerprint_default, write_verdict_env_fingerprint};
+
 import zedc.lsp_json_lex.{json_as_arr, json_as_str};
 
 import zedc.lsp_json_parse.{parse_json};
@@ -228,7 +230,8 @@ mutant_verdict_key(
   seed: int,
   trials: int,
 ) -> Digest {
-  h0 = hasher_new(#cert).write_str("zedc.mutate.verdict.v1").write_str(zedc_version());
+  hb = hasher_new(#cert).write_str("zedc.mutate.verdict.v2").write_str(zedc_version());
+  h0 = write_verdict_env_fingerprint(hb, verdict_env_fingerprint_default());
   h1 = h0.write_digest(mutant_zir_alpha_hash).write_digest(test_suite_alpha_hash);
   h1.write_bool(mode == #dotAssign).write_u32(stack_limit).write_u64(seed).write_u64(trials).finish
 }
@@ -306,7 +309,8 @@ unit_keys_build(
   stack_limit: int,
   pure_entries: [(SymId, Digest)],
 ) -> UnitKeys {
-  h0 = hasher_new(#cert).write_str("zedc.verdict.v1").write_str(zedc_version());
+  hb = hasher_new(#cert).write_str("zedc.verdict.v2").write_str(zedc_version());
+  h0 = write_verdict_env_fingerprint(hb, verdict_env_fingerprint_default());
   h1 = h0.write_digest(mod_alpha).write_bool(mode == #dotAssign).write_u32(stack_limit);
   pure_map = loop i {
     initial .m: Map(int, Digest) = Map();

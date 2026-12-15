@@ -15,6 +15,8 @@ mod agent_review_pack;
 mod bench_cmd;
 mod bench_eval;
 mod cli_args;
+#[cfg(test)]
+mod cli_security_cov_tests;
 mod commands;
 #[cfg(test)]
 mod commands_tests;

@@ -168,10 +168,29 @@ fn port_host_ext_error_mappers_and_resource_table_oob_unit_edges() {
         PortError::Io { .. }
     ));
 
-    // `RtResourceTable` OOB slot lookup and OOB `close_slot_on_drop` no-op.
-    let tbl = RtResourceTable::default();
+    // `RtResourceTable` OOB slot lookup, generational reclamation, and stale token rejection.
+    let mut tbl = RtResourceTable::default();
     assert!(matches!(tbl.slot(7), Err(RtError::OutOfBounds { .. })));
     tbl.close_slot_on_drop(7);
+    let tok0 = tbl
+        .push_slot(crate::abi_resource_table::RtResourceSlot::new(
+            1, 10, false, None, None,
+        ))
+        .expect("push tok0");
+    assert!(tbl.slot(tok0).is_ok());
+    tbl.close_slot_on_drop(tok0);
+    // Double drop with stale generation is a safe no-op and `slot(tok0)` fails closed!
+    tbl.close_slot_on_drop(tok0);
+    assert!(matches!(tbl.slot(tok0), Err(RtError::RefCount { .. })));
+    let tok1 = tbl
+        .push_slot(crate::abi_resource_table::RtResourceSlot::new(
+            2, 20, false, None, None,
+        ))
+        .expect("push tok1");
+    assert_ne!(tok0, tok1);
+    assert_eq!(tbl.allocated_slots(), 1);
+    assert!(matches!(tbl.slot(tok0), Err(RtError::RefCount { .. })));
+    assert!(tbl.slot(tok1).is_ok());
 
     // `write_dbsp_word` Unit variant.
     let mut heap = RtHeap::default();

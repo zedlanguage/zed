@@ -175,8 +175,15 @@ fn eval_zset_insert_val(a: &DbspVal, b: &DbspVal) -> Result<DbspVal, DbspFail> {
 
 fn eval_stream_delay(waves_v: &DbspVal, depth_v: &DbspVal) -> Result<DbspVal, DbspFail> {
     let depth = usize::try_from(as_int(depth_v)?).map_err(|_| DbspFail::Invalid)?;
-    let mut delay: ZDelay<i64, i64> = ZDelay::new(depth)?;
+    if depth == 0 || depth > crate::dbsp_delay::MAX_DELAY_DEPTH {
+        return Err(DbspFail::Invalid);
+    }
     let waves = val_to_wave_batches(waves_v)?;
+    if waves.len() <= depth {
+        let empty = batch_to_val(&ZBatch::empty());
+        return Ok(DbspVal::List(vec![empty; waves.len()]));
+    }
+    let mut delay: ZDelay<i64, i64> = ZDelay::new(depth)?;
     let mut out = Vec::with_capacity(waves.len());
     for w in waves {
         out.push(batch_to_val(&delay.step(w)));

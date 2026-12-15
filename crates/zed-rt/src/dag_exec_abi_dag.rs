@@ -1,7 +1,7 @@
 //! C-ABI runtime entrypoint bridging Cranelift JIT/AOT `NodeKind::DagSchedule`
 //! lowering with [`crate::dag_exec::execute_dag_parallel`] (`R7-02b/par-fork-plan`).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::abi::{ctx_mut, slice_from_raw, slice_from_raw_mut};
 use crate::cancel_group::{CancelToken, lock_unpoison};
@@ -12,9 +12,10 @@ use crate::dag_exec::{
     DagChunkOutcome, DagExecFailure, DagExecPlan, DagExecScratch, execute_dag_parallel,
 };
 use crate::dag_exec_abi::{
-    is_failure_word, make_lane_ctx, materialize_outputs_atomic, pool_worker_count,
+    is_failure_word, make_lane_ctx_shared, materialize_outputs_atomic, pool_worker_count,
 };
 use crate::dag_exec_clone::dup_cloned_word;
+use crate::heap::budget::{BudgetHold, SharedMemBudget};
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
 
@@ -204,7 +205,8 @@ unsafe fn run_dag_desc(
     };
     let workers = pool_worker_count(n);
     if !parent.fuel.is_empty() || workers <= 1 || crate::shared_pool::is_nested_parallel_context() {
-        // SAFETY: `s` indices and slices validated above; executes serially on caller `parent` preserving `@fuel` / `ZED_THREADS=1`.
+        // SAFETY: `s` indices and slices validated above; runs serially on `parent`
+        // preserving `@fuel` / `ZED_THREADS=1`.
         return unsafe { run_dag_serial_on_parent(parent, &plan, &s, env, out_slice) };
     }
     let Ok(sched) = crate::shared_pool::shared_pool() else {
@@ -213,13 +215,12 @@ unsafe fn run_dag_desc(
     };
     let _depth = crate::shared_pool::enter_depth_guard();
     let stack_limit = parent.stack.limit();
-    let mem_budget = parent.heap.remaining_budget().map(|b| b as u64);
+    let shared_budget = SharedMemBudget::from_heap(&parent.heap);
     let env_snaps: Vec<ClonedWord> = env
         .iter()
         .map(|&w| snapshot_word(&parent.heap, w))
         .collect();
-    let chunk_slots: Vec<Mutex<Option<Vec<ClonedWord>>>> =
-        (0..n).map(|_| Mutex::new(None)).collect();
+    let chunk_slots: Vec<DagChunkSlot> = (0..n).map(|_| Mutex::new(None)).collect();
     let parent_tok = parent.cancel_token().cloned();
 
     let run_res = execute_dag_parallel(
@@ -233,7 +234,7 @@ unsafe fn run_dag_desc(
                 &env_snaps,
                 &chunk_slots,
                 stack_limit,
-                mem_budget,
+                shared_budget.as_ref(),
                 tok,
             )
         },
@@ -361,11 +362,13 @@ unsafe fn run_dag_serial_on_parent(
     ret
 }
 
+type DagChunkSlot = Mutex<Option<(Vec<ClonedWord>, BudgetHold)>>;
+
 fn materialize_chunk_inputs(
     cid: usize,
     s: &DagDescSlices<'_>,
     env_snaps: &[ClonedWord],
-    chunk_slots: &[Mutex<Option<Vec<ClonedWord>>>],
+    chunk_slots: &[DagChunkSlot],
     lane_ctx: &mut RtContext,
 ) -> Result<Vec<Word>, ClonedWord> {
     let (start, end) = (s.in_offs[cid] as usize, s.in_offs[cid + 1] as usize);
@@ -375,7 +378,7 @@ fn materialize_chunk_inputs(
             dup_cloned_word(&env_snaps[s.in_a[i] as usize])
         } else {
             let guard = lock_unpoison(&chunk_slots[s.in_a[i] as usize]);
-            let Some(vec) = guard.as_ref() else {
+            let Some((vec, _hold)) = guard.as_ref() else {
                 for prev in c_ins {
                     let _ = lane_ctx.heap.dec_rc_atomic_inner(prev);
                 }
@@ -399,15 +402,15 @@ fn run_single_dag_chunk(
     cid: usize,
     s: &DagDescSlices<'_>,
     env_snaps: &[ClonedWord],
-    chunk_slots: &[Mutex<Option<Vec<ClonedWord>>>],
+    chunk_slots: &[DagChunkSlot],
     stack_limit: u32,
-    mem_budget: Option<u64>,
+    shared_budget: Option<&Arc<SharedMemBudget>>,
     tok: &CancelToken,
 ) -> DagChunkOutcome<ClonedWord> {
     if tok.is_cancelled() {
         return DagChunkOutcome::Cancelled;
     }
-    let mut lane_ctx = make_lane_ctx(stack_limit, mem_budget, tok);
+    let mut lane_ctx = make_lane_ctx_shared(stack_limit, shared_budget, tok);
     let c_ins = match materialize_chunk_inputs(cid, s, env_snaps, chunk_slots, &mut lane_ctx) {
         Ok(v) => v,
         Err(err) => return DagChunkOutcome::Err(err),
@@ -449,11 +452,11 @@ fn run_single_dag_chunk(
         return DagChunkOutcome::Err(err_cw);
     }
     let mut snapped = Vec::with_capacity(rcnt);
-    for w in c_outs {
+    for &w in &c_outs {
         snapped.push(snapshot_word(&lane_ctx.heap, w));
-        let _ = lane_ctx.heap.dec_rc_atomic_inner(w);
     }
-    *lock_unpoison(&chunk_slots[cid]) = Some(snapped);
+    let hold = lane_ctx.heap.hold_and_release_words(c_outs);
+    *lock_unpoison(&chunk_slots[cid]) = Some((snapped, hold));
     DagChunkOutcome::Ok
 }
 
@@ -462,7 +465,7 @@ fn finalize_dag_outputs(
     run_res: Result<(), DagExecFailure<ClonedWord>>,
     out_ch: &[u32],
     out_ri: &[u32],
-    chunk_slots: &[Mutex<Option<Vec<ClonedWord>>>],
+    chunk_slots: &[DagChunkSlot],
     out_slice: &mut [Word],
 ) -> Word {
     match run_res {
@@ -470,11 +473,14 @@ fn finalize_dag_outputs(
             let mut vals = Vec::with_capacity(out_slice.len());
             for (&ch, &ri) in out_ch.iter().zip(out_ri) {
                 let guard = lock_unpoison(&chunk_slots[ch as usize]);
-                let Some(cw) = guard.as_ref().and_then(|v| v.get(ri as usize)) else {
+                let Some(cw) = guard.as_ref().and_then(|(v, _)| v.get(ri as usize)) else {
                     out_slice.fill(Word::unit());
                     return Word::atom(builtin_atom::TYPE_MISMATCH);
                 };
                 vals.push(dup_cloned_word(cw));
+            }
+            for slot in chunk_slots {
+                *lock_unpoison(slot) = None;
             }
             materialize_outputs_atomic(&mut parent.heap, vals, out_slice)
         }

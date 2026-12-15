@@ -5,11 +5,14 @@
 
 import rt.zset_types.{ZSetError};
 
+/// Maximum supported bounded lookback depth for `z^{-k}` DBSP delay and wave-window rings (`65536`).
+MAX_DELAY_DEPTH = 65536;
+
 /// Error returned by DBSP delay, incremental `fix`, and plan operators.
 ///
 /// ## Variants
 /// - [#weightOverflow]: Checked signed 64-bit Z-set weight arithmetic overflowed.
-/// - [#invalidDelayDepth]: Delay depth or window width was `< 1`.
+/// - [#invalidDelayDepth]: Delay depth or window width was outside `1..=65536`.
 /// - [#invalidWaveOrder]: Wave stamp ordering or witness/step contract violated.
 /// - [#fixFuelExhausted]: Nested `fix` exceeded its configured iteration limit.
 /// - [#invalidPlan]: Plan construction, wiring, or spec decoding was rejected.

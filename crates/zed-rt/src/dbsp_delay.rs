@@ -11,7 +11,10 @@ use crate::dbsp::DbspError;
 use crate::pam::PamBudget;
 use crate::zset::{AltNeu, AltNeuInput, ZArrangement, ZBatch, altneu_join_k_delta};
 
-/// Bounded `z^{-k}` DBSP delay operator (`k >= 1`) backed by a fixed-size ring
+/// Maximum supported bounded lookback depth for `z^{-k}` DBSP delay and wave-window rings.
+pub const MAX_DELAY_DEPTH: usize = 65_536;
+
+/// Bounded `z^{-k}` DBSP delay operator (`1 <= k <= MAX_DELAY_DEPTH`) backed by a fixed-size ring
 /// of `k` [`ZBatch`] slots (`design/03-05 §5.3`).
 ///
 /// Outputs `ZBatch::empty()` for the first `k` waves (`t < k`) and `s[t - k]`
@@ -25,12 +28,15 @@ pub struct ZDelay<K, V> {
 }
 
 impl<K, V> ZDelay<K, V> {
-    /// Creates a bounded `z^{-depth}` delay ring (`depth >= 1`).
+    /// Creates a bounded `z^{-depth}` delay ring (`1 <= depth <= MAX_DELAY_DEPTH`).
     pub fn new(depth: usize) -> Result<Self, DbspError> {
-        if depth == 0 {
+        if depth == 0 || depth > MAX_DELAY_DEPTH {
             return Err(DbspError::InvalidDelayDepth { depth });
         }
-        let ring = (0..depth).map(|_| ZBatch::empty()).collect();
+        let mut ring = Vec::new();
+        ring.try_reserve_exact(depth)
+            .map_err(|_| DbspError::InvalidDelayDepth { depth })?;
+        ring.resize_with(depth, ZBatch::empty);
         Ok(Self {
             ring,
             cursor: 0,

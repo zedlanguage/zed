@@ -14,13 +14,13 @@ use zed_zir::NodeId;
 use crate::live_eval::cap::{ExecutionTier, FnSlotId, LivePatchCap, LiveTableConfig, WxPageId};
 use crate::live_eval::interp::eval_zir_artifact_with_topo;
 use crate::live_eval::interp_topo::compute_module_topo_orders;
-use crate::live_eval::types::{LiveEvalError, LiveSlotSnapshot, VerifiedZirArtifact, runtime_err};
+use crate::live_eval::types::{LiveEvalError, VerifiedZirArtifact, runtime_err};
 use crate::live_eval::verify::reverify_artifact_for_cap;
 use crate::live_eval::wx_page::{LiveFnHandle, WxCodePage};
 
 mod promote;
 
-use self::promote::{min_stage_limits, resolve_effective_tier};
+use self::promote::{min_stage_limits, resolve_effective_tier, revoked_grant_err};
 
 struct LiveFnSlot {
     version: u64,
@@ -35,6 +35,9 @@ struct LiveFnSlot {
     invocations: u64,
     jit_threshold: u64,
     allow_native_promotion: bool,
+    patch_grant_id: u64,
+    eval_grant_id: u64,
+    revoked_by_grant: Option<u64>,
     removed: bool,
 }
 
@@ -42,6 +45,10 @@ struct RetiredCodePage {
     retire_epoch: u64,
     page: Option<Box<WxCodePage>>,
     _zir: Option<Box<VerifiedZirArtifact>>,
+    patch_grant_id: u64,
+    eval_grant_id: u64,
+    prev_allow_native: bool,
+    revoked_by_grant: Option<u64>,
 }
 
 /// Indirect `FnSlotId` function table owning immutable W^X [`WxCodePage`]s with
@@ -86,9 +93,10 @@ impl LiveCodeTable {
         }
     }
 
-    /// Revokes `grant_id` inside this table so cloned capability copies fail closed.
+    /// Revokes `grant_id` inside this table so cloned capability copies and all
+    /// live/promoted/retired slots authorized by `grant_id` fail closed immediately.
     pub fn revoke_grant(&mut self, grant_id: u64) {
-        self.revoked_grants.insert(grant_id);
+        self.revoke_slots_for_grant(grant_id);
     }
 
     fn check_cap_not_revoked(&self, cap: &LivePatchCap) -> Result<(), LiveEvalError> {
@@ -204,6 +212,9 @@ impl LiveCodeTable {
             invocations: 0,
             jit_threshold: self.config.effective_jit_threshold(),
             allow_native_promotion: cap.allow_native_codegen,
+            patch_grant_id: cap.grant_id,
+            eval_grant_id: cap.eval_cap.grant_id,
+            revoked_by_grant: None,
             removed: false,
         });
         Ok((slot_id, page_id))
@@ -251,6 +262,10 @@ impl LiveCodeTable {
         self.current_epoch = next_epoch;
 
         let entry = &mut self.slots[idx];
+        let old_patch_gid = entry.patch_grant_id;
+        let old_eval_gid = entry.eval_grant_id;
+        let old_allow_native = entry.allow_native_promotion;
+        let old_revoked = entry.revoked_by_grant;
         let old_page = std::mem::replace(&mut entry.code_page, next_page);
         let old_zir = std::mem::replace(&mut entry.zir_handle, next_zir);
         entry.version = entry.version.saturating_add(1);
@@ -262,6 +277,9 @@ impl LiveCodeTable {
         entry.epoch = next_epoch;
         entry.invocations = 0;
         entry.allow_native_promotion = cap.allow_native_codegen;
+        entry.patch_grant_id = cap.grant_id;
+        entry.eval_grant_id = cap.eval_cap.grant_id;
+        entry.revoked_by_grant = None;
         let new_ver = entry.version;
 
         if old_page.is_some() {
@@ -271,6 +289,10 @@ impl LiveCodeTable {
             retire_epoch: next_epoch,
             page: old_page,
             _zir: Some(old_zir),
+            patch_grant_id: old_patch_gid,
+            eval_grant_id: old_eval_gid,
+            prev_allow_native: old_allow_native,
+            revoked_by_grant: old_revoked,
         });
         Ok(new_ver)
     }
@@ -292,6 +314,10 @@ impl LiveCodeTable {
         if entry.removed {
             return Err(LiveEvalError::FnRemoved { slot });
         }
+        let old_patch_gid = entry.patch_grant_id;
+        let old_eval_gid = entry.eval_grant_id;
+        let old_allow_native = entry.allow_native_promotion;
+        let old_revoked = entry.revoked_by_grant;
         entry.removed = true;
         entry.epoch = next_epoch;
         let old_page = entry.code_page.take();
@@ -302,6 +328,10 @@ impl LiveCodeTable {
                 retire_epoch: next_epoch,
                 page: old_page,
                 _zir: None,
+                patch_grant_id: old_patch_gid,
+                eval_grant_id: old_eval_gid,
+                prev_allow_native: old_allow_native,
+                revoked_by_grant: old_revoked,
             });
         }
         Ok(())
@@ -319,6 +349,9 @@ impl LiveCodeTable {
                 .ok_or(LiveEvalError::SlotNotFound { slot })?;
             if entry.removed {
                 return Err(LiveEvalError::FnRemoved { slot });
+            }
+            if let Some(gid) = entry.revoked_by_grant {
+                return Err(revoked_grant_err(gid));
             }
             if args.len() != entry.zir_handle.param_count {
                 return Err(LiveEvalError::ArityMismatch {
@@ -363,6 +396,9 @@ impl LiveCodeTable {
         if entry.removed {
             return Err(LiveEvalError::FnRemoved { slot });
         }
+        if let Some(gid) = entry.revoked_by_grant {
+            return Err(revoked_grant_err(gid));
+        }
         let Some(page) = entry.code_page.as_deref() else {
             return Err(runtime_err(format!(
                 "{slot} is not compiled to NativeCodePage"
@@ -378,6 +414,9 @@ impl LiveCodeTable {
             .ok_or(LiveEvalError::SlotNotFound { slot: handle.slot })?;
         if entry.removed {
             return Err(LiveEvalError::FnRemoved { slot: handle.slot });
+        }
+        if let Some(gid) = entry.revoked_by_grant {
+            return Err(revoked_grant_err(gid));
         }
         if handle.sig_hash != entry.sig_hash || handle.version != entry.version {
             return Err(LiveEvalError::StaleHandle {
@@ -425,41 +464,5 @@ impl LiveCodeTable {
     ) -> Result<i64, LiveEvalError> {
         self.require_native_page(slot)?
             .invoke_i64_zero_alloc(rt, arg)
-    }
-
-    /// Returns an `O(1)` immutable snapshot of `slot`'s metadata.
-    pub fn slot_snapshot(&self, slot: FnSlotId) -> Result<LiveSlotSnapshot, LiveEvalError> {
-        let entry = self
-            .slots
-            .get(slot.0 as usize)
-            .ok_or(LiveEvalError::SlotNotFound { slot })?;
-        Ok(LiveSlotSnapshot {
-            slot,
-            version: entry.version,
-            sig_hash: entry.sig_hash,
-            alpha_hash: entry.alpha_hash,
-            tier: entry.tier,
-            epoch: entry.epoch,
-            invocations: entry.invocations,
-            jit_threshold: entry.jit_threshold,
-            removed: entry.removed,
-        })
-    }
-
-    /// Returns the active [`WxPageId`] of `slot` when compiled to `NativeCodePage`.
-    #[must_use]
-    pub fn slot_page_id(&self, slot: FnSlotId) -> Option<WxPageId> {
-        self.slots
-            .get(slot.0 as usize)
-            .and_then(|s| s.code_page.as_ref())
-            .map(|p| p.page_id())
-    }
-
-    /// Returns `true` iff `page_id` is still resident (either active in a slot or
-    /// queued awaiting QSBR epoch drain); returns `false` once unmapped and dropped.
-    #[inline]
-    #[must_use]
-    pub fn is_page_resident(&self, page_id: WxPageId) -> bool {
-        self.resident_pages.contains(&page_id)
     }
 }

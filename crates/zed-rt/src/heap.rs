@@ -4,7 +4,13 @@
 use std::alloc::alloc;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[path = "heap_budget.rs"]
+pub(crate) mod budget;
+
+use self::budget::SharedMemBudget;
 
 pub use crate::heap_atomic::RC_FRAME_IMMORTAL;
 use crate::heap_atomic::{RC_COUNT_MASK, check_rc_live, rc_count_of, rc_is_atomic};
@@ -131,6 +137,7 @@ pub struct RtHeap {
     heap_id: u64,
     pub(crate) stats: RtStats,
     pub(crate) max_live_bytes: Option<u64>,
+    pub(crate) shared_budget: Option<Arc<SharedMemBudget>>,
     atomic_freed_objects: AtomicU64,
     pub(crate) atomic_freed_bytes: AtomicU64,
     pub(crate) retire: RetireQueue,
@@ -159,6 +166,7 @@ impl RtHeap {
             heap_id: 0,
             stats,
             max_live_bytes: None,
+            shared_budget: None,
             atomic_freed_objects: AtomicU64::new(0),
             atomic_freed_bytes: AtomicU64::new(0),
             retire: RetireQueue::new(),
@@ -219,6 +227,9 @@ impl RtHeap {
     pub(crate) fn record_atomic_free(&self, bytes: u64) {
         self.atomic_freed_objects.fetch_add(1, Ordering::Release);
         self.atomic_freed_bytes.fetch_add(bytes, Ordering::Release);
+        if let Some(sb) = &self.shared_budget {
+            sb.credit(bytes);
+        }
     }
 
     #[inline]
@@ -226,6 +237,9 @@ impl RtHeap {
         self.stats.live_objects = self.stats.live_objects.saturating_sub(1);
         self.stats.live_bytes = self.stats.live_bytes.saturating_sub(bytes);
         self.stats.total_frees = self.stats.total_frees.saturating_add(1);
+        if let Some(sb) = &self.shared_budget {
+            sb.credit(bytes);
+        }
     }
 
     /// Returns the configured memory limit, if any.
@@ -249,58 +263,6 @@ impl RtHeap {
         Word::from_addr(ptr.as_ptr().expose_provenance())
     }
 
-    /// Returns remaining byte headroom under `max_live_bytes`, or `None` when unbounded.
-    #[must_use]
-    pub fn remaining_budget(&self) -> Option<usize> {
-        let live = self
-            .stats
-            .live_bytes
-            .saturating_sub(self.atomic_freed_bytes.load(Ordering::Acquire));
-        self.max_live_bytes
-            .map(|limit| usize::try_from(limit.saturating_sub(live)).unwrap_or(usize::MAX))
-    }
-
-    /// Checks whether a host-side temporary allocation of `bytes` fits within `max_live_bytes`.
-    pub fn check_budget(&self, bytes: usize) -> Result<(), RtError> {
-        if let Some(rem) = self.remaining_budget()
-            && bytes > rem
-        {
-            return Err(RtError::OutOfMemory { bytes });
-        }
-        Ok(())
-    }
-
-    #[inline]
-    pub(crate) fn current_live_bytes(&self) -> u64 {
-        self.stats
-            .live_bytes
-            .saturating_sub(self.atomic_freed_bytes.load(Ordering::Acquire))
-    }
-
-    /// Reserves `bytes` of host-side memory (such as `FrameRing` `FullHistory` or sentinel
-    /// buffers) against `max_live_bytes`, debiting `live_bytes` and updating `peak_live_bytes`
-    /// so independent host buffers and heap allocations share one unified budget pool.
-    pub(crate) fn reserve_host_bytes(&mut self, bytes: usize) -> Result<(), RtError> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        self.ensure_heap_id();
-        let size_u64 = bytes as u64;
-        let cur_live = self.budget_check_with_retire_relief(bytes)?;
-        self.stats.live_bytes = self.stats.live_bytes.saturating_add(size_u64);
-        self.stats.total_alloc_bytes = self.stats.total_alloc_bytes.saturating_add(size_u64);
-        let new_live = cur_live.saturating_add(size_u64);
-        if new_live > self.stats.peak_live_bytes {
-            self.stats.peak_live_bytes = new_live;
-        }
-        Ok(())
-    }
-
-    /// Releases `bytes` previously reserved via [`Self::reserve_host_bytes`] back to `live_bytes`.
-    pub(crate) fn release_host_bytes(&mut self, bytes: usize) {
-        self.stats.live_bytes = self.stats.live_bytes.saturating_sub(bytes as u64);
-    }
-
     /// Callers establish allocation liveness through an owner, a borrow, or the raw ABI contract.
     /// The refcount check below inspects the state of that live allocation.
     pub(crate) fn live_ptr_and_header(
@@ -312,7 +274,7 @@ impl RtHeap {
         check_rc_live(raw, "header accessed after refcount reached zero")?;
         #[expect(
             unsafe_code,
-            reason = "reading header metadata under exclusive single-owner &RtHeap outside any SharedHeapView borrow"
+            reason = "reading header metadata under exclusive &RtHeap outside SharedHeapView"
         )]
         // SAFETY: `ptr` was produced by `RtHeap::alloc_raw`, its refcount was verified
         // non-zero via `rc_load_raw`, and `RtHeap::shared_view(&mut self)` statically
@@ -411,6 +373,9 @@ impl RtHeap {
             // SAFETY: `layout` has non-zero size (`>= 24`) and valid power-of-two alignment `8`.
             let raw = unsafe { alloc(layout) };
             let Some(nn_u8) = NonNull::new(raw) else {
+                if let Some(sb) = &self.shared_budget {
+                    sb.credit(size_u64);
+                }
                 return Err(RtError::OutOfMemory {
                     bytes: layout.size(),
                 });
@@ -492,6 +457,15 @@ impl RtHeap {
 
 impl Drop for RtHeap {
     fn drop(&mut self) {
+        if !self.retire.is_empty() {
+            let _ = self.retire_drain_all();
+        }
+        if let Some(sb) = self.shared_budget.take() {
+            let rem = self.current_live_bytes();
+            if rem > 0 {
+                sb.credit(rem);
+            }
+        }
         self.flat_slab.drain_dealloc();
         self.flat_slab.drain_tuple2(&mut self.tuple2_free);
     }
