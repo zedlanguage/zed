@@ -467,9 +467,10 @@ mod cov_tests {
         let ps = src
             .alloc_pam_seq_inner(&[Word::int(1), Word::int(2)])
             .unwrap();
-        let ra = src.alloc_rope_str("hello_world_0123456789").unwrap();
-        let rb = src.alloc_rope_str("abcdef_ghijk_9876543210").unwrap();
+        let ra = src.alloc_rope_str(&"a".repeat(128)).unwrap();
+        let rb = src.alloc_rope_str(&"b".repeat(128)).unwrap();
         let rc = src.rope_concat_inner(ra, rb).unwrap();
+        rt(&src, &mut dst, body1.root);
         let vals = [
             rc, rb, ra, ps, cl, ap, bn, bp, b0, emp_sl, ct, pv1, emp_pv, rng, sl, buf, fm, lf, fi,
         ];
