@@ -362,14 +362,21 @@ fn middle_end_and_pure_zed_cache_error_propagation_edges() -> TestRes {
     let bad_mod = broken(base)?;
     assert!(optimize_residual_with_certs(&bad_mod, &unit.interner, MiddleEndLevel::Debug).is_err());
 
-    // Trigger run_rec_dp_pass Err path (line 452) and emit_module_ddg_ranks Err path (line 458)
-    // inside run_egraph_and_fusion_passes.
+    // Trigger run_rec_dp_pass Err path (line 452) and validate_and_plan_rc Err path (line 489)
+    // inside run_egraph_and_fusion_passes by bypassing cross_fn_fuse_pass & egraph_pass via
+    // cryptosafe_funcs while leaving an invalid module entry for post-pass validation.
     let dp_u = compile_off(
         "o17_rec_dp_err.zed",
         "fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) };\n\
          main() -> int = fib(6);\n",
     )?;
+    let mark_all_cs = |m: &mut ZirModule| {
+        for idx in 0..u32::try_from(m.funcs.len()).unwrap_or(0) {
+            m.cryptosafe_funcs.push(FuncId(idx));
+        }
+    };
     let mut bad_dp = residual_of(&dp_u)?;
+    mark_all_cs(&mut bad_dp);
     bad_dp.entry = Some(FuncId(999));
     let mut rc_dp = zed_zir::plan_module_rc(&residual_of(&dp_u)?)?;
     let sched = validate_strategy_for_mode(
@@ -389,16 +396,38 @@ fn middle_end_and_pure_zed_cache_error_propagation_edges() -> TestRes {
         )
         .is_err()
     );
+    assert!(rep_dp.rec_dp_lowered >= 1);
 
     let inl_u = compile_off(
         "o17_ddg_reemit_err.zed",
         "h(x: int) -> int = x + 1;\nmain() -> int = h(41);\n",
     )?;
-    let mut bad_ddg = residual_of(&inl_u)?;
+    let inl_valid = residual_of(&inl_u)?;
+    let mut bad_tail = inl_valid.clone();
+    bad_tail.ddg_ranks.clear();
+    mark_all_cs(&mut bad_tail);
+    bad_tail.entry = Some(FuncId(999));
+    let mut rc_tail = zed_zir::plan_module_rc(&inl_valid)?;
+    let mut rep_tail = MiddleEndReport::default();
+    assert!(
+        run_egraph_and_fusion_passes(
+            &mut bad_tail,
+            &mut rc_tail,
+            &inl_u.interner,
+            &sched,
+            true,
+            &mut rep_tail,
+        )
+        .is_err()
+    );
+    assert!(rep_tail.inlined_small_helpers >= 1);
+
+    let mut bad_ddg = inl_valid.clone();
     crate::ddg_emit::emit_module_ddg_ranks(&mut bad_ddg, &inl_u.interner)?;
     assert!(!bad_ddg.ddg_ranks.is_empty());
+    mark_all_cs(&mut bad_ddg);
     bad_ddg.entry = Some(FuncId(999));
-    let mut rc_ddg = zed_zir::plan_module_rc(&residual_of(&inl_u)?)?;
+    let mut rc_ddg = zed_zir::plan_module_rc(&inl_valid)?;
     let mut rep_ddg = MiddleEndReport::default();
     assert!(
         run_egraph_and_fusion_passes(
