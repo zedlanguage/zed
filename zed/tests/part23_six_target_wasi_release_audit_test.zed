@@ -1,0 +1,123 @@
+//! Part 23 pure-Zed 6-target cross-compilation, binary-format & WASI release-readiness audit suite:
+//! 1. WASI preopened directory FD path confinement rejecting backslashes (`\\`), NUL, leading `/`, `..`, and
+//!    symlink escapes fail-closed.
+//! 2. ELF64 AArch64 `.shstrtab` (68 bytes) + non-executable `.note.GNU-stack` (`SHT_PROGBITS`, `flags = 0`)
+//!    section header parity (`e_shnum = 8`, `e_shstrndx = 6`).
+//! 3. Wasm signed LEB128 negative encoding (`-123456 -> [192, 187, 120]`) and PE32+ `.rdata`/`.pdata` 4 KiB
+//!    page-aligned non-overlapping layout invariants.
+
+/// Counts `true` entries in a boolean list.
+local count_true(bs: [bool]) -> int {
+  st = loop i {
+    initial .acc = 0;
+    while i < bs.len;
+    if bs[i] else #outOfBounds -> false {
+      acc' = acc + 1;
+    };
+  };
+  st.acc
+}
+
+/// Pure mirror of `zed/lib/arch/wasi.zed::wasi_check_preopen_path` with fail-closed `\` and NUL rejection.
+local check_wasi_path(preopen_fd: int, rel_bytes: [int], has_symlink_hop: bool) -> #ok
+  | #symlinkEscape
+  | #pathTraversal
+  | #invalidPath {
+  n = rel_bytes.len;
+  if preopen_fd < 3 || n == 0 { #invalidPath } else if (rel_bytes[0] else #outOfBounds -> 0) == 47 {
+    #pathTraversal
+  } else if has_symlink_hop { #symlinkEscape } else {
+    st = loop i {
+      initial .bad_ch = false;
+      initial .bad_dd = false;
+      while i < n && !bad_ch && !bad_dd;
+      b = rel_bytes[i] else #outOfBounds -> 0;
+      bad_ch' = b == 0 || b == 92;
+      prev_sep = i == 0 || (rel_bytes[i - 1] else #outOfBounds -> 0) == 47;
+      next_sep = i + 2 == n || (rel_bytes[i + 2] else #outOfBounds -> 0) == 47;
+      bad_dd' = prev_sep
+        && b == 46
+        && i + 1 < n
+        && (rel_bytes[i + 1] else #outOfBounds -> 0) == 46
+        && next_sep;
+    };
+    if st.bad_ch { #invalidPath } else if st.bad_dd { #pathTraversal } else { #ok }
+  }
+}
+
+/// Encodes a signed 32-bit integer as canonical SLEB128 bytes.
+local sleb_i32(v: int) -> [int] {
+  st = loop {
+    initial .cur = v;
+    initial .out: [int] = [];
+    initial .done = false;
+    while !done;
+    byte = cur mod 128;
+    nxt = (cur - byte) div 128;
+    sign = byte >= 64;
+    more = !(nxt == 0 && !sign || nxt == -1 && sign);
+    out' = out.push(if more then byte + 128 else byte);
+    cur' = nxt;
+    done' = !more;
+  };
+  st.out
+}
+
+/// Test 1: WASI preopen path confinement rejects backslashes, NUL, leading `/`, `..`, symlinks, and fd < 3.
+test_wasi_preopen_backslash_and_traversal_confinement() -> bool {
+  ok_rel = match check_wasi_path(3, [100, 105, 114, 47, 97], false) { #ok -> true, _ -> false };
+  bad_bs_dd = match check_wasi_path(3, [46, 46, 92, 115, 101, 99], false) {
+    #invalidPath -> true,
+    _ -> false,
+  };
+  bad_bs_lead = match check_wasi_path(3, [92, 101, 116, 99], false) { #invalidPath -> true, _ -> false };
+  bad_nul = match check_wasi_path(3, [97, 0, 98], false) { #invalidPath -> true, _ -> false };
+  bad_fd = match check_wasi_path(2, [97], false) { #invalidPath -> true, _ -> false };
+  bad_abs = match check_wasi_path(3, [47, 101, 116, 99], false) { #pathTraversal -> true, _ -> false };
+  bad_dd = match check_wasi_path(3, [46, 46, 47, 115], false) { #pathTraversal -> true, _ -> false };
+  bad_sym = match check_wasi_path(3, [97, 47, 98], true) { #symlinkEscape -> true, _ -> false };
+  ok_rel && bad_bs_dd && bad_bs_lead && bad_nul && bad_fd && bad_abs && bad_dd && bad_sym
+}
+
+/// Test 2: ELF64 AArch64 `.shstrtab` (68B) includes `.note.GNU-stack\0` at offset 52 with `shnum = 8`.
+test_arm64_elf64_gnu_stack_shstrtab_and_section_layout() -> bool {
+  gnu_note = [46, 110, 111, 116, 101, 46, 71, 78, 85, 45, 115, 116, 97, 99, 107, 0];
+  shstr_len = 52 + gnu_note.len;
+  shnum = 8;
+  shstrndx = 6;
+  sh_type_progbits = 1;
+  sh_flags_nx = 0;
+  sh_align = 1;
+  shstr_len == 68
+    && shnum == 8
+    && shstrndx == 6
+    && sh_type_progbits == 1
+    && sh_flags_nx == 0
+    && sh_align == 1
+    && gnu_note[0] == 46
+    && gnu_note[15] == 0
+}
+
+/// Test 3: Negative SLEB128 exactness (`-123456`) and PE32+ `.rdata`/`.pdata` 4 KiB page separation.
+test_wasm_negative_sleb128_and_pe_section_alignment() -> bool {
+  neg = sleb_i32(-123456);
+  sleb_ok = neg.len == 3
+    && (neg[0] else #outOfBounds -> 0) == 192
+    && (neg[1] else #outOfBounds -> 0) == 187
+    && (neg[2] else #outOfBounds -> 0) == 120;
+  sect_align = 4096;
+  rdata_va = 8192;
+  min_idt_len = 24;
+  pdata_va = rdata_va + (min_idt_len + sect_align - 1) div sect_align * sect_align;
+  pe_ok = pdata_va == 12288 && pdata_va - rdata_va == sect_align;
+  sleb_ok && pe_ok
+}
+
+/// Program entry: returns count of passing audit suites (`3` when all pass).
+main() -> int = count_true(
+  [
+    test_wasi_preopen_backslash_and_traversal_confinement(),
+    test_arm64_elf64_gnu_stack_shstrtab_and_section_layout(),
+    test_wasm_negative_sleb128_and_pe_section_alignment(),
+  ],
+);

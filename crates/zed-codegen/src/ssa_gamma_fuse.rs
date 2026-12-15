@@ -99,7 +99,7 @@ pub(crate) fn try_emit_fused_same_cond_gammas<M: Module>(
     n1: NodeId,
     n2: NodeId,
 ) -> Result<bool, CodegenError> {
-    if !fl.mctx.opt.enabled {
+    if !fl.mctx.opt.enabled || crate::match_plan::is_cryptosafe_switch_scope(fl.mctx.zir, rid) {
         return Ok(false);
     }
     let (Some(g1), Some(g2)) = (extract_binary_gamma(fl, n1), extract_binary_gamma(fl, n2)) else {

@@ -53,11 +53,7 @@ midpoint(a: int, b: int) -> int = a div 2 + b div 2 + (a mod 2 + b mod 2) div 2;
 lerp(a: f64, b: f64, t: f64) -> f64 = a + (b - a) * t;
 
 /// Returns the non-negative greatest common divisor of integers [a] and [b].
-gcd(a: int, b: int) -> int = if b == -9223372036854775807 - 1 {
-  if a == 0 then b else gcd_pos(abs_nonneg(a), abs_nonneg(b mod abs_nonneg(a) else #divByZero -> 0))
-} else if a == -9223372036854775807 - 1 {
-  if b == 0 then a else gcd_pos(abs_nonneg(b), abs_nonneg(a mod abs_nonneg(b) else #divByZero -> 0))
-} else { gcd_pos(abs_nonneg(a), abs_nonneg(b)) };
+gcd(a: int, b: int) -> int = gcd_pos(abs_nonneg(a), abs_nonneg(b));
 
 /// Returns the non-negative least common multiple of [a] and [b] (`0` when either is `0`).
 lcm(a: int, b: int) -> int = if a == 0 || b == 0 then 0 else abs_nonneg(

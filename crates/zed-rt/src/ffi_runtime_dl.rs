@@ -6,6 +6,7 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::os::fd::AsRawFd;
 use std::ptr;
 
+use crate::abi::{ctx_mut, slice_from_raw};
 use crate::ffi_arena::{FfiArenaLimits, encode_dag_arena};
 use crate::ffi_runtime_audit::open_and_audit_library;
 use crate::ffi_runtime_desc::candidate_library_paths;
@@ -228,19 +229,12 @@ pub unsafe extern "C" fn zed_rt_ffi_call_direct(
     args_len: usize,
 ) -> Word {
     // SAFETY: Caller passes valid `RtContext`, descriptor slice, and argument slice.
-    let Some(rt) = (unsafe { ctx.as_mut() }) else {
+    let (Some(rt), Some(desc_bytes), Some(args)) = (
+        unsafe { ctx_mut(ctx) },
+        unsafe { slice_from_raw(desc_ptr, desc_len) },
+        unsafe { slice_from_raw(args_ptr, args_len) },
+    ) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    if desc_ptr.is_null() {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    }
-    // SAFETY: Non-null `desc_ptr` covers `desc_len` readable bytes from `.rodata`.
-    let desc_bytes = unsafe { std::slice::from_raw_parts(desc_ptr, desc_len) };
-    let args = if args_len == 0 || args_ptr.is_null() {
-        &[]
-    } else {
-        // SAFETY: Caller passed `args_len` initialized `Word` slots on the stack.
-        unsafe { std::slice::from_raw_parts(args_ptr, args_len) }
     };
     crate::ffi_runtime::execute_ffi_call_direct(rt, desc_bytes, args)
 }
@@ -262,19 +256,12 @@ pub unsafe extern "C" fn zed_rt_ffi_call_isolated(
     args_len: usize,
 ) -> Word {
     // SAFETY: Caller passes valid `RtContext`, descriptor slice, and argument slice.
-    let Some(rt) = (unsafe { ctx.as_mut() }) else {
+    let (Some(rt), Some(desc_bytes), Some(args)) = (
+        unsafe { ctx_mut(ctx) },
+        unsafe { slice_from_raw(desc_ptr, desc_len) },
+        unsafe { slice_from_raw(args_ptr, args_len) },
+    ) else {
         return Word::atom(builtin_atom::TYPE_MISMATCH);
-    };
-    if desc_ptr.is_null() {
-        return Word::atom(builtin_atom::TYPE_MISMATCH);
-    }
-    // SAFETY: Non-null `desc_ptr` covers `desc_len` readable bytes from `.rodata`.
-    let desc_bytes = unsafe { std::slice::from_raw_parts(desc_ptr, desc_len) };
-    let args = if args_len == 0 || args_ptr.is_null() {
-        &[]
-    } else {
-        // SAFETY: Caller passed `args_len` initialized `Word` slots on the stack.
-        unsafe { std::slice::from_raw_parts(args_ptr, args_len) }
     };
     crate::ffi_runtime::execute_ffi_call_isolated(rt, desc_bytes, args)
 }
@@ -346,18 +333,17 @@ pub unsafe extern "C" fn zed_rt_export_invoke(
     out_arena_ptr: *mut *mut c_void,
     out_arena_len: *mut usize,
 ) -> u32 {
-    if out_word.is_null() {
+    if out_word.is_null()
+        || !out_word.is_aligned()
+        || (!out_arena_ptr.is_null() && !out_arena_ptr.is_aligned())
+        || (!out_arena_len.is_null() && !out_arena_len.is_aligned())
+    {
         return 1;
     }
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
-    let max_args = (isize::MAX as usize) / std::mem::size_of::<ExportInvokeArg>();
-    let raw_args = if args_len == 0 {
-        &[]
-    } else if args_ptr.is_null() || args_len > max_args {
+    // SAFETY: Caller passes `args_len` initialized, aligned `ExportInvokeArg` records.
+    let Some(raw_args) = (unsafe { slice_from_raw(args_ptr, args_len) }) else {
         return 1;
-    } else {
-        // SAFETY: Caller passes `args_len` initialized `ExportInvokeArg` records.
-        unsafe { std::slice::from_raw_parts(args_ptr, args_len) }
     };
     let Some(words) = marshal_export_args(&mut ctx, raw_args) else {
         return 1;

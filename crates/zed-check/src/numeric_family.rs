@@ -140,17 +140,35 @@ fn parse_decimal_lexeme(stem: &str, neg: bool) -> Option<DecimalLexeme> {
         return Some(DecimalLexeme::TinyNonZero);
     }
 
+    // Every exact binary midpoint in f64 (and narrower formats) has at most 752
+    // significant decimal digits (`5^1075`). Truncating beyond 768 digits with a
+    // sticky `'1'` preserves exact single-step RNE while preventing O(N^2) DoS.
+    const MAX_SIG_DEC_DIGITS: usize = 768;
+    let (eff_nz, mut eff_exp, has_sticky) = if nz.len() > MAX_SIG_DEC_DIGITS {
+        let drop = i64::try_from(nz.len() - MAX_SIG_DEC_DIGITS).ok()?;
+        (
+            &nz[..MAX_SIG_DEC_DIGITS],
+            adj_exp.saturating_add(drop),
+            true,
+        )
+    } else {
+        (nz, adj_exp, false)
+    };
     let mut mag = Int::zero();
     let ten = Int::from(10u64);
-    for b in nz.bytes() {
+    for b in eff_nz.bytes() {
         mag = mag.mul(&ten).add(&Int::from(u64::from(b - b'0')));
     }
+    if has_sticky {
+        mag = mag.mul(&ten).add(&Int::one());
+        eff_exp = eff_exp.saturating_sub(1);
+    }
     let signed_mag = if neg { mag.neg() } else { mag };
-    let rat = if adj_exp >= 0 {
-        let scale = pow10_int(adj_exp as u32);
+    let rat = if eff_exp >= 0 {
+        let scale = pow10_int(eff_exp as u32);
         Rat::from_int(signed_mag.mul(&scale))
     } else {
-        let scale = pow10_int((-adj_exp) as u32);
+        let scale = pow10_int((-eff_exp) as u32);
         Rat::new(signed_mag, scale).ok()?
     };
     Some(DecimalLexeme::Exact(rat))
