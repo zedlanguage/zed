@@ -370,3 +370,33 @@ fn t05_tail_recursion_and_short_fs_port_guards() -> Res {
     ));
     Ok(())
 }
+
+#[test]
+fn t06_seq_concat_and_range_ops_lower_and_compile_wasm() -> Res {
+    let mut g = Graph::new()?;
+    let s1 = g.text("ab")?;
+    let s2 = g.text("cde")?;
+    let sc = g.op(P::SeqConcat, &[s1, s2], T::Unknown)?;
+    let sl = g.op(P::StrLen, &[sc], T::Int)?;
+    let x0 = g.int(2)?;
+    let x1 = g.int(9)?;
+    let a1 = g.op(P::ArrayMake, &[x0], T::Unknown)?;
+    let a2 = g.op(P::ArrayMake, &[x1], T::Unknown)?;
+    let ac = g.op(P::SeqConcat, &[a1, a2], T::Unknown)?;
+    let al = g.op(P::ArrayLen, &[ac], T::Int)?;
+    let re = g.op(P::RangeMake { inclusive: false }, &[x0, x1], T::Unknown)?;
+    let ri = g.op(P::RangeMake { inclusive: true }, &[x0, x1], T::Unknown)?;
+    let ro = g.op(P::RangeMakeOpen, &[x0], T::Unknown)?;
+    let rl = g.op(P::RangeLen, &[re], T::Int)?;
+    let rg = g.op(P::RangeGet, &[ri, x0], T::Int)?;
+    let _rc = g.op(P::RangeContains, &[ro, x1], T::Bool)?;
+    let rs = g.op(P::RangeSlice, &[re, x0, x1], T::Unknown)?;
+    let rsl = g.op(P::RangeLen, &[rs], T::Int)?;
+    let t0 = g.op(P::Add, &[sl, al], T::Int)?;
+    let t1 = g.op(P::Add, &[rl, rg], T::Int)?;
+    let t2 = g.op(P::Add, &[t0, t1], T::Int)?;
+    let out = g.op(P::Add, &[t2, rsl], T::Int)?;
+    let wasm = g.compile(out, WasmHost::Wasi)?;
+    assert!(wasm.starts_with(b"\0asm"));
+    Ok(())
+}

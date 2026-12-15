@@ -108,6 +108,7 @@ fn emit_helpers(
         "call $map_",
         "call $set_",
         "call $array_pop",
+        "call $range_",
     ]
     .iter()
     .any(|k| funcs.contains(k))
@@ -265,7 +266,7 @@ fn export(m: &mut String, ty: &ZirType) -> Result {
 fn command(m: &mut String, cli: bool, ty: &ZirType) -> Result {
     m.push_str("(func (export \"_start\") (local $v i64) call $entry local.set $v\n");
     if cli {
-        m.push_str("local.get $v call $is_atom if i32.const 1 call $exit return end\nlocal.get $v call $tag i32.const 4 i32.eq if return end\nlocal.get $v call $integer i32.wrap_i64 call $exit");
+        m.push_str("local.get $v call $is_atom if i32.const 1 call $exit return end\nlocal.get $v i64.const 4 i64.eq if return end\nlocal.get $v call $integer i32.wrap_i64 call $exit");
     } else {
         match ty {
             ZirType::Int|ZirType::Unknown => m.push_str("local.get $v call $integer call $print_int"),

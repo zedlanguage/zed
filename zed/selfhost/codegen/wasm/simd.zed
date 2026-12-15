@@ -66,6 +66,7 @@ wasm_lower_error_show(err: WasmLowerError) -> Utf8String = match err {
 /// - [root]: Root function body `RegionId`.
 /// - [depth]: Current region nesting depth (`<= 192`).
 /// - [uses_f32_eq]: `true` when `call $eq_f32vec` was emitted.
+/// - [uses_range]: `true` when `call $range_*` was emitted.
 struct WasmFuncState {
   code: Utf8String,
   locals: Utf8String,
@@ -74,6 +75,7 @@ struct WasmFuncState {
   root: RegionId,
   depth: int,
   uses_f32_eq: bool,
+  uses_range: bool,
 }
 
 /// Appends one WAT instruction line followed by `\n` to [st].

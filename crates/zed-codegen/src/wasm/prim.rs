@@ -61,6 +61,13 @@ impl Function<'_> {
                     "i32.const 1 call $concat"
                 });
             }
+            P::SeqConcat => {
+                self.gets(a);
+                self.get(a[0]);
+                self.ins(
+                    "call $tag i32.const 7 i32.ge_u if (result i32) i32.const 8 else i32.const 1 end call $concat",
+                );
+            }
             P::ArraySet => {
                 self.get(a[0]);
                 self.get(a[1]);
@@ -128,9 +135,6 @@ impl Function<'_> {
                 } else {
                     "call $as32 call $f32"
                 });
-            }
-            P::CastFloatFormat => {
-                return Err(Error::Unsupported(id, NodeKind::Prim(p)));
             }
             P::CastToInt => {
                 self.get(a[0]);
@@ -268,7 +272,7 @@ impl Function<'_> {
                 self.get(a[0]);
                 self.ins("call $array_pop");
             }
-            _ => return self.numeric(id, p, a, out),
+            _ => return self.range_ops(id, p, a, out),
         }
         Ok(())
     }
@@ -372,7 +376,7 @@ impl Function<'_> {
         self.ins("call $integer i32.wrap_i64 i8x16.splat i8x16.swizzle i8x16.extract_lane_s 0 i64.extend_i32_s call $int else global.get $bounds end");
         true
     }
-    fn numeric(&mut self, id: NodeId, p: P, a: &[ValueId], out: ValueId) -> Result {
+    pub(super) fn numeric(&mut self, id: NodeId, p: P, a: &[ValueId], out: ValueId) -> Result {
         let err = Error::Unsupported(id, NodeKind::Prim(p));
         let Some(&first) = a.first() else {
             return Err(err);

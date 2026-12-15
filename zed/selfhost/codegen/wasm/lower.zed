@@ -45,7 +45,8 @@ import zir.rc_model.{ModuleRcPlan, rc_plan_region};
 /// - [wat]: Complete `(func $zir<id> ...)` WAT text.
 /// - [data]: Updated static data segment bytes.
 /// - [uses_f32_eq]: `true` when `call $eq_f32vec` was emitted.
-struct EmittedWasmFunc { wat: Utf8String, data: [int], uses_f32_eq: bool }
+/// - [uses_range]: `true` when `call $range_*` was emitted.
+struct EmittedWasmFunc { wat: Utf8String, data: [int], uses_f32_eq: bool, uses_range: bool }
 
 /// Lowers one non-control or control RVSDG node [nid] in region [rid].
 ///
@@ -285,7 +286,16 @@ wasm_emit_func(
   simd_kernel: #none | #some(Utf8String),
 ) -> #ok(EmittedWasmFunc) | #err(WasmLowerError) {
   tail = analyze_func_tail_calls_unopt(zir, plan, id, root);
-  init0 = WasmFuncState(code: "", locals: "", data:, atoms:, root:, depth: 0, uses_f32_eq: false);
+  init0 = WasmFuncState(
+    code: "",
+    locals: "",
+    data:,
+    atoms:,
+    root:,
+    depth: 0,
+    uses_f32_eq: false,
+    uses_range: false,
+  );
   reg = s3_region_at(zir, root);
   h1 = loop i {
     initial .s = "(func $zir" ++ int_dec_str(id);
@@ -308,7 +318,7 @@ wasm_emit_func(
         mid = if has_tail then "\nloop $tail\n" else "";
         end_t = if has_tail then "return end unreachable\n" else "";
         wat = head ++ st3.locals ++ mid ++ st3.code ++ end_t ++ ")\n";
-        #ok(EmittedWasmFunc(wat:, data: st3.data, uses_f32_eq: st3.uses_f32_eq))
+        #ok(EmittedWasmFunc(wat:, data: st3.data, uses_f32_eq: st3.uses_f32_eq, uses_range: st3.uses_range))
       },
     },
   }

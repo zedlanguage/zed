@@ -1,0 +1,50 @@
+//! Integer range primitive lowering for Wasm32.
+//!
+//! Mirrors: crates/zed-codegen/src/wasm/range.rs
+
+import codegen.wasm.simd.{WasmFuncState, wf_get, wf_gets, wf_ins};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Lowers integer range ZIR primitives into Wasm32 WAT instructions.
+///
+/// ## Params
+/// - [st]: Function state.
+/// - [p]: Primitive operation.
+/// - [a]: Operand `ValueId`s.
+///
+/// ## Returns
+/// `#some(updated_state)` when [p] is a range primitive, or `#none` otherwise.
+wasm_emit_range_ops(st: WasmFuncState, p: PrimOp, a: [ValueId]) -> #none | #some(WasmFuncState) {
+  a0 = a[0] else #outOfBounds -> 0;
+  a1 = a[1] else #outOfBounds -> 0;
+  a2 = a[2] else #outOfBounds -> 0;
+  sr = st with { uses_range = true };
+  match p {
+    #rangeMake(inclusive) -> {
+      s1 = wf_ins(wf_get(wf_ins(wf_get(sr, a0), "call $integer"), a1), "call $integer");
+      op = if inclusive then "i64.const 1 call $range_make" else "i64.const 0 call $range_make";
+      #some(wf_ins(s1, op))
+    },
+    #rangeMakeOpen -> #some(wf_ins(wf_get(sr, a0), "call $integer i64.const 0 i64.const 2 call $range_make")),
+    #rangeLen -> #some(wf_ins(wf_get(sr, a0), "call $range_len")),
+    #rangeGet -> #some(wf_ins(wf_get(wf_get(sr, a0), a1), "call $integer call $range_get")),
+    #rangeContains -> #some(wf_ins(wf_get(wf_get(sr, a0), a1), "call $integer call $range_contains")),
+    #rangeSlice -> {
+      s1 = wf_ins(wf_get(wf_get(sr, a0), a1), "call $integer");
+      #some(wf_ins(wf_get(s1, a2), "call $integer call $range_slice"))
+    },
+    _ -> #none,
+  }
+}
+
+/// Lowers polymorphic `PrimOp::SeqConcat` (tag-dispatched stride 1 for Str/Bytes, stride 8 for Array/Tuple).
+wasm_emit_seq_concat(st: WasmFuncState, a: [ValueId]) -> WasmFuncState {
+  a0 = a[0] else #outOfBounds -> 0;
+  wf_ins(
+    wf_get(wf_gets(st, a), a0),
+    "call $tag i32.const 7 i32.ge_u if (result i32) i32.const 8 else i32.const 1 end call $concat",
+  )
+}
