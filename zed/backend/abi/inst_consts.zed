@@ -184,11 +184,11 @@ A64_SIMM7_MASK: int = 0x7F;
 /// Canonical `RET x30` word (`0xD65F_03C0`).
 A64_ENC_RET_X30: int = 0xD65F_03C0;
 
-/// Canonical `MSR DIT, #0` word (`0xD503_40DF`).
-A64_ENC_MSR_DIT_0: int = 0xD503_40DF;
+/// Canonical `MSR DIT, #0` word (`0xD503_405F`).
+A64_ENC_MSR_DIT_0: int = 0xD503_405F;
 
-/// Canonical `MSR DIT, #1` word (`0xD503_41DF`).
-A64_ENC_MSR_DIT_1: int = 0xD503_41DF;
+/// Canonical `MSR DIT, #1` word (`0xD503_415F`).
+A64_ENC_MSR_DIT_1: int = 0xD503_415F;
 
 /// Base word for 64-bit `STR Xt, [Xn, #pimm]`.
 A64_BASE_STR_GP: int = 0xF900_0000;
