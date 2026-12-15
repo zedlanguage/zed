@@ -30,6 +30,16 @@ import match_switch.model.{
   ms_vk_utf8_str,
 };
 
+local LUT_HASH_SEED = 216613626;
+
+local LUT_KNUTH_MUL = 2654435761;
+
+local LUT_STR_DESC_STRIDE = 4294967296;
+
+local LUT_MIN_HT_CAP = 16;
+
+local LUT_HT_LOAD_FACTOR = 4;
+
 /// Maps arm value kind of [a] to its runtime boxed `Word` tag.
 ms_arm_word_tag(a: MsArmSpec) -> int = match a.val_kind {
   0 -> ms_rt_tag_int(),
@@ -49,7 +59,7 @@ local lut_bytes_eq(a: [int], a_off: int, b: [int], b_off: int, len: int) -> bool
 /// Computes a 31-bit deterministic FNV-style hash of `blob[off..off+len]`.
 local lut_hash_slice(blob: [int], off: int, len: int) -> int = loop i {
   while i < len;
-  initial .h = 216613626;
+  initial .h = LUT_HASH_SEED;
   h' = ms_mix(h, ms_gi(blob, off + i, 0));
 }.h;
 
@@ -60,7 +70,7 @@ local lut_intern_str(src: [int], off: int, len: int, out_blob: [int], ht_desc: [
   [int],
 ) {
   mask = cap - 1;
-  h0 = bitAnd(lut_hash_slice(src, off, len) * 2654435761, mask);
+  h0 = bitAnd(lut_hash_slice(src, off, len) * LUT_KNUTH_MUL, mask);
   lp = loop step {
     initial .idx = h0;
     initial .found_desc = -1;
@@ -69,8 +79,8 @@ local lut_intern_str(src: [int], off: int, len: int, out_blob: [int], ht_desc: [
     while step < cap && !done;
     cur = ms_gi(ht_desc, idx, -1);
     hit = if cur < 0 { false } else {
-      co = cur div 4294967296;
-      cl = cur mod 4294967296;
+      co = cur div LUT_STR_DESC_STRIDE;
+      cl = cur mod LUT_STR_DESC_STRIDE;
       cl == len && lut_bytes_eq(out_blob, co, src, off, len)
     };
     if hit {
@@ -97,7 +107,7 @@ local lut_intern_str(src: [int], off: int, len: int, out_blob: [int], ht_desc: [
 
 /// Returns the smallest power of two `>= max(16, n)`.
 local lut_next_pow2(n: int) -> int = loop {
-  initial .p = 16;
+  initial .p = LUT_MIN_HT_CAP;
   while p < n;
   p' = p * 2;
 }.p;
@@ -116,7 +126,7 @@ local lut_pack_utf8_str(inp: MsSwitchInput, ks: [int], as_: [int], lo: int, span
 ) {
   def = inp.default_arm;
   n_arms = inp.arms.len;
-  ht_cap = lut_next_pow2((n_arms + 2) * 4);
+  ht_cap = lut_next_pow2((n_arms + 2) * LUT_HT_LOAD_FACTOR);
   ht0 = lds.fill_ints(ht_cap, -1);
   d_in = lut_intern_str(inp.str_blob, def.str_off, def.str_len, [], ht0, ht_cap);
   def_desc = d_in[0];

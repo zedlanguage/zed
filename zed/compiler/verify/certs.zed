@@ -8,6 +8,56 @@ struct BilinearCheckResult { status: int, evaluated_terms: int, matched_nnz: int
 /// Verdict returned by [`verify_egraph_cert`].
 struct EGraphCheckResult { status: int, verified_steps: int, root_has_wipe: bool, root_is_float: bool }
 
+local ERR_HP_BAD_DIM = -10;
+
+local ERR_HP_NO_DEPS = -11;
+
+local ERR_HP_BAD_FLAT_LEN = -12;
+
+local ERR_HP_NON_POSITIVE_DOT = -13;
+
+local ERR_HP_BAD_REGION = -14;
+
+local LAW_FLAGS_MASK = 15;
+
+local ERR_BILIN_BAD_DIM = -50;
+
+local ERR_BILIN_BAD_SCALE = -51;
+
+local ERR_BILIN_BAD_RANK = -52;
+
+local ERR_BILIN_BAD_ORDER = -53;
+
+local ERR_BILIN_ZERO_VAL = -54;
+
+local ERR_BILIN_OOB = -55;
+
+local ERR_BILIN_MISMATCH = -56;
+
+local ERR_EG_FLAGS_EXCEED = -60;
+
+local ERR_EG_WIPE_MISMATCH = -61;
+
+local ERR_EG_BAD_TERM = -62;
+
+local ERR_EG_BAD_STEP = -63;
+
+local ERR_EG_BAD_END = -64;
+
+local EG_OP_CONST = 0;
+
+local EG_OP_ADD = 2;
+
+local EG_OP_SUB = 3;
+
+local EG_OP_MUL = 4;
+
+local EG_OP_NEG = 5;
+
+local EG_OP_WIPE = 6;
+
+local EG_OP_FLOAT = 7;
+
 local vg(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
 local vs(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx < v.len {
@@ -40,11 +90,10 @@ verify_hyperplane_witness(
   value_regions: Vec(int),
 ) -> int {
   dim = normal.len;
-  if dim <= 0 { -10 } else if dep_count <= 0 { -11 } else if dep_flat.len != dep_count * dim {
-    -12
-  } else if target_value < 0
+  if dim <= 0 { ERR_HP_BAD_DIM } else if dep_count <= 0 { ERR_HP_NO_DEPS } else if dep_flat.len
+    != dep_count * dim { ERR_HP_BAD_FLAT_LEN } else if target_value < 0
     || target_value >= value_regions.len
-    || vg(value_regions, target_value, -1) != target_region { -14 } else {
+    || vg(value_regions, target_value, -1) != target_region { ERR_HP_BAD_REGION } else {
     loop k {
       while k < dep_count;
       initial .err = 0;
@@ -54,7 +103,7 @@ verify_hyperplane_witness(
         acc' = acc + vg(normal, j, 0) * vg(dep_flat, k * dim + j, 0);
       }.acc;
       if err == 0 && dot < 1 {
-        err' = -13;
+        err' = ERR_HP_NON_POSITIVE_DOT;
       };
     }.err
   }
@@ -63,7 +112,7 @@ verify_hyperplane_witness(
 /// Returns `true` iff law-flag mask [active] is invalid or exceeds [permitted].
 ver_flags_exceed(active: int, permitted: int) -> bool = active is not int[0..=15]
   || permitted is not int[0..=15]
-  || bitAnd(active, bitXor(15, permitted)) != 0;
+  || bitAnd(active, bitXor(LAW_FLAGS_MASK, permitted)) != 0;
 
 // --- 3. Exact-integer BilinearCert replayer ---
 /// Validates canonical sorted, non-zero, in-bounds sparse factor entries for one factor matrix.
@@ -80,13 +129,37 @@ local bilin_check_factor(
   r = vg(ranks, p, -1);
   ix = vg(idxs, p, -1);
   key = r * dim + ix;
-  err' = if err != 0 { err } else if r < 0 || r >= rank_count || ix < 0 || ix >= dim { -55 } else if vg(
-    vals,
-    p,
-    0,
-  )
-    == 0 { -54 } else if key <= prev_key { -53 } else { 0 };
+  err' = if err != 0 { err } else if r < 0 || r >= rank_count || ix < 0 || ix >= dim {
+    ERR_BILIN_OOB
+  } else if vg(vals, p, 0) == 0 { ERR_BILIN_ZERO_VAL } else if key <= prev_key { ERR_BILIN_BAD_ORDER } else {
+    0
+  };
   prev_key' = key;
+}.err;
+
+/// Validates canonical sorted, non-zero, in-bounds target tensor entries.
+local bilin_check_target(
+  t_i: Vec(int),
+  t_j: Vec(int),
+  t_k: Vec(int),
+  t_v: Vec(int),
+  dim_a: int,
+  dim_b: int,
+  dim_c: int,
+) -> int = loop p {
+  while p < t_i.len;
+  initial .err = 0;
+  initial .prev_k = -1;
+  i = vg(t_i, p, -1);
+  j = vg(t_j, p, -1);
+  k = vg(t_k, p, -1);
+  key = (i * dim_b + j) * dim_c + k;
+  err' = if err != 0 { err } else if i < 0 || i >= dim_a || j < 0 || j >= dim_b || k < 0 || k >= dim_c {
+    ERR_BILIN_OOB
+  } else if vg(t_v, p, 0) == 0 { ERR_BILIN_ZERO_VAL } else if key <= prev_k { ERR_BILIN_BAD_ORDER } else {
+    0
+  };
+  prev_k' = key;
 }.err;
 
 /// Scans the end index of contiguous entries sharing rank [r] from [pos].
@@ -171,9 +244,11 @@ verify_bilinear_cert(
   w_r: Vec(int),
   w_k: Vec(int),
   w_v: Vec(int),
-) -> BilinearCheckResult = if dim_a <= 0 || dim_b <= 0 || dim_c <= 0 { bl_err(-50) } else if scale <= 0 {
-  bl_err(-51)
-} else if rank_count <= 0 { bl_err(-52) } else if t_i.len != t_j.len
+) -> BilinearCheckResult = if dim_a <= 0 || dim_b <= 0 || dim_c <= 0 {
+  bl_err(ERR_BILIN_BAD_DIM)
+} else if scale <= 0 { bl_err(ERR_BILIN_BAD_SCALE) } else if rank_count <= 0 {
+  bl_err(ERR_BILIN_BAD_RANK)
+} else if t_i.len != t_j.len
   || t_i.len != t_k.len
   || t_i.len != t_v.len
   || u_r.len != u_i.len
@@ -181,23 +256,11 @@ verify_bilinear_cert(
   || v_r.len != v_j.len
   || v_r.len != v_v.len
   || w_r.len != w_k.len
-  || w_r.len != w_v.len { bl_err(-53) } else {
+  || w_r.len != w_v.len { bl_err(ERR_BILIN_BAD_ORDER) } else {
   eu = bilin_check_factor(u_r, u_i, u_v, rank_count, dim_a);
   ev = bilin_check_factor(v_r, v_j, v_v, rank_count, dim_b);
   ew = bilin_check_factor(w_r, w_k, w_v, rank_count, dim_c);
-  et = loop p {
-    while p < t_i.len;
-    initial .err = 0;
-    initial .prev_k = -1;
-    i = vg(t_i, p, -1);
-    j = vg(t_j, p, -1);
-    k = vg(t_k, p, -1);
-    key = (i * dim_b + j) * dim_c + k;
-    err' = if err != 0 { err } else if i < 0 || i >= dim_a || j < 0 || j >= dim_b || k < 0 || k >= dim_c {
-      -55
-    } else if vg(t_v, p, 0) == 0 { -54 } else if key <= prev_k { -53 } else { 0 };
-    prev_k' = key;
-  }.err;
+  et = bilin_check_target(t_i, t_j, t_k, t_v, dim_a, dim_b, dim_c);
   if eu != 0 || ev != 0 || ew != 0 || et != 0 {
     bl_err(if eu != 0 { eu } else if ev != 0 { ev } else if ew != 0 { ew } else { et })
   } else {
@@ -228,7 +291,7 @@ verify_bilinear_cert(
     };
     ok_all = chk.ok && chk.rem.len == 0;
     BilinearCheckResult(
-      status: if ok_all { 0 } else { -56 },
+      status: if ok_all { 0 } else { ERR_BILIN_MISMATCH },
       evaluated_terms: acc.terms,
       matched_nnz: if ok_all { t_i.len } else { 0 },
     )
@@ -236,6 +299,62 @@ verify_bilinear_cert(
 };
 
 // --- 4. E-Graph / rewrite certificate replay verifier ---
+/// Checks arithmetic rewrite rules `1..=7` for e-graph proof step `(l, r)`.
+local egraph_arith_step_ok(
+  exact_int: bool,
+  nf: bool,
+  ops: Vec(int),
+  c1: Vec(int),
+  aux: Vec(int),
+  wipe: Vec(int),
+  l: int,
+  r: int,
+  lop: int,
+  lc1: int,
+  lc2: int,
+  rule: int,
+) -> int {
+  rz = vg(ops, r, -1) == EG_OP_CONST && vg(aux, r, 1) == 0;
+  match rule {
+    (1 | 2) -> {
+      wo = if rule == 1 { EG_OP_ADD } else { EG_OP_MUL };
+      wc = if rule == 1 { 0 } else { 1 };
+      o1 = lc1 == r && lc2 >= 0 && vg(ops, lc2, -1) == EG_OP_CONST && vg(aux, lc2, -1) == wc;
+      o2 = lc2 == r && lc1 >= 0 && vg(ops, lc1, -1) == EG_OP_CONST && vg(aux, lc1, -1) == wc;
+      if exact_int && nf && lop == wo && (o1 || o2) { 0 } else { ERR_EG_BAD_STEP }
+    },
+    3 -> {
+      z1 = lc1 >= 0 && vg(ops, lc1, -1) == EG_OP_CONST && vg(aux, lc1, 1) == 0;
+      z2 = lc2 >= 0 && vg(ops, lc2, -1) == EG_OP_CONST && vg(aux, lc2, 1) == 0;
+      if exact_int && lop == EG_OP_MUL && rz && (z1 || z2) && vg(wipe, l, 0) == 0 && nf { 0 } else {
+        ERR_EG_BAD_STEP
+      }
+    },
+    4 -> if exact_int && lop == EG_OP_SUB && lc1 >= 0 && lc1 == lc2 && rz && vg(wipe, l, 0) == 0 && nf {
+      0
+    } else { ERR_EG_BAD_STEP },
+    (5 | 6) -> {
+      bc = lc1 >= 0
+        && lc2 >= 0
+        && vg(ops, lc1, -1) == EG_OP_CONST
+        && vg(ops, lc2, -1) == EG_OP_CONST
+        && vg(ops, r, -1) == EG_OP_CONST;
+      v1 = vg(aux, lc1, 0);
+      v2 = vg(aux, lc2, 0);
+      vr = vg(aux, r, 0);
+      m_ok = rule == 5 && lop == EG_OP_ADD && vr == v1 + v2 || rule == 6 && lop == EG_OP_MUL && vr == v1 * v2;
+      if exact_int && nf && bc && m_ok { 0 } else { ERR_EG_BAD_STEP }
+    },
+    7 -> if exact_int
+      && nf
+      && lop == EG_OP_NEG
+      && lc1 >= 0
+      && vg(ops, lc1, -1) == EG_OP_NEG
+      && vg(c1, lc1, -1) == r { 0 } else { ERR_EG_BAD_STEP },
+    _ -> ERR_EG_BAD_STEP,
+  }
+}
+
 /// Checks one e-graph rewrite certificate proof step [s] against law, `Wipe`, and IEEE-float guards.
 local egraph_step_ok(
   s: int,
@@ -258,54 +377,52 @@ local egraph_step_ok(
   lop = vg(ops, l, -1);
   lc1 = vg(c1, l, -1);
   lc2 = vg(c2, l, -1);
-  rz = vg(ops, r, -1) == 0 && vg(aux, r, 1) == 0;
-  if vg(wipe, l, 0) != vg(wipe, r, 0) { -61 } else {
+  if vg(wipe, l, 0) != vg(wipe, r, 0) { ERR_EG_WIPE_MISMATCH } else {
     match rule {
-      0 -> if l == r { 0 } else { -63 },
-      (1 | 2) -> {
-        wo = if rule == 1 { 2 } else { 4 };
-        wc = if rule == 1 { 0 } else { 1 };
-        o1 = lc1 == r && lc2 >= 0 && vg(ops, lc2, -1) == 0 && vg(aux, lc2, -1) == wc;
-        o2 = lc2 == r && lc1 >= 0 && vg(ops, lc1, -1) == 0 && vg(aux, lc1, -1) == wc;
-        if exact_int && nf && lop == wo && (o1 || o2) { 0 } else { -63 }
+      0 -> if l == r { 0 } else { ERR_EG_BAD_STEP },
+      (1..=7) -> egraph_arith_step_ok(exact_int, nf, ops, c1, aux, wipe, l, r, lop, lc1, lc2, rule),
+      8 -> if sa >= 0 && sa < s && vg(step_lhs, sa, -1) == r && vg(step_rhs, sa, -1) == l { 0 } else {
+        ERR_EG_BAD_STEP
       },
-      3 -> {
-        z1 = lc1 >= 0 && vg(ops, lc1, -1) == 0 && vg(aux, lc1, 1) == 0;
-        z2 = lc2 >= 0 && vg(ops, lc2, -1) == 0 && vg(aux, lc2, 1) == 0;
-        if exact_int && lop == 4 && rz && (z1 || z2) && vg(wipe, l, 0) == 0 && nf { 0 } else { -63 }
-      },
-      4 -> if exact_int && lop == 3 && lc1 >= 0 && lc1 == lc2 && rz && vg(wipe, l, 0) == 0 && nf { 0 } else {
-        -63
-      },
-      (5 | 6) -> {
-        bc = lc1 >= 0 && lc2 >= 0 && vg(ops, lc1, -1) == 0 && vg(ops, lc2, -1) == 0 && vg(ops, r, -1) == 0;
-        v1 = vg(aux, lc1, 0);
-        v2 = vg(aux, lc2, 0);
-        vr = vg(aux, r, 0);
-        m_ok = rule == 5 && lop == 2 && vr == v1 + v2 || rule == 6 && lop == 4 && vr == v1 * v2;
-        if exact_int && nf && bc && m_ok { 0 } else { -63 }
-      },
-      7 -> if exact_int && nf && lop == 5 && lc1 >= 0 && vg(ops, lc1, -1) == 5 && vg(c1, lc1, -1) == r {
-        0
-      } else { -63 },
-      8 -> if sa >= 0 && sa < s && vg(step_lhs, sa, -1) == r && vg(step_rhs, sa, -1) == l { 0 } else { -63 },
       9 -> if sa >= 0
         && sa < s
         && sb >= 0
         && sb < s
         && vg(step_lhs, sa, -1) == l
         && vg(step_rhs, sa, -1) == vg(step_lhs, sb, -2)
-        && vg(step_rhs, sb, -1) == r { 0 } else { -63 },
+        && vg(step_rhs, sb, -1) == r { 0 } else { ERR_EG_BAD_STEP },
       10 -> {
         rc1 = vg(c1, r, -1);
         rc2 = vg(c2, r, -1);
         o1 = lc1 == rc1 || sa >= 0 && sa < s && vg(step_lhs, sa, -1) == lc1 && vg(step_rhs, sa, -1) == rc1;
         o2 = lc2 == rc2 || sb >= 0 && sb < s && vg(step_lhs, sb, -1) == lc2 && vg(step_rhs, sb, -1) == rc2;
-        if lop == vg(ops, r, -2) && vg(aux, l, 0) == vg(aux, r, 1) && o1 && o2 { 0 } else { -63 }
+        if lop == vg(ops, r, -2) && vg(aux, l, 0) == vg(aux, r, 1) && o1 && o2 { 0 } else { ERR_EG_BAD_STEP }
       },
-      _ -> -63,
+      _ -> ERR_EG_BAD_STEP,
     }
   }
+}
+
+/// Validates term DAG structure and propagates `Wipe` and IEEE-float taint flags.
+local egraph_analyze_terms(ops: Vec(int), c1: Vec(int), c2: Vec(int)) -> (Vec(int), Vec(int), int) {
+  tn = ops.len;
+  ta = loop i {
+    while i < tn;
+    initial .wipe = lds.fill_ints(tn, 0);
+    initial .flt = lds.fill_ints(tn, 0);
+    initial .err = 0;
+    op = vg(ops, i, -1);
+    a = vg(c1, i, -1);
+    b = vg(c2, i, -1);
+    hw = op == EG_OP_WIPE || a >= 0 && vg(wipe, a, 0) != 0 || b >= 0 && vg(wipe, b, 0) != 0;
+    hf = op == EG_OP_FLOAT || a >= 0 && vg(flt, a, 0) != 0 || b >= 0 && vg(flt, b, 0) != 0;
+    wipe' = vs(wipe, i, if hw { 1 } else { 0 });
+    flt' = vs(flt, i, if hf { 1 } else { 0 });
+    if err == 0 && (op is not int[0..=7] || a >= i || b >= i || a < -1 || b < -1) {
+      err' = ERR_EG_BAD_TERM;
+    };
+  };
+  (ta.wipe, ta.flt, ta.err)
 }
 
 /// Replays an e-graph equality certificate under permitted law flags, `Wipe` preservation, and float guards.
@@ -326,44 +443,29 @@ verify_egraph_cert(
 ) -> EGraphCheckResult {
   tn = ops.len;
   sn = step_lhs.len;
-  if ver_flags_exceed(active_flags, permitted_flags) { eg_err(-60) } else if tn <= 0
+  if ver_flags_exceed(active_flags, permitted_flags) { eg_err(ERR_EG_FLAGS_EXCEED) } else if tn <= 0
     || c1.len != tn
     || c2.len != tn
     || aux.len != tn
     || initial_root < 0
     || initial_root >= tn
     || final_root < 0
-    || final_root >= tn { eg_err(-62) } else if step_rhs.len != sn
+    || final_root >= tn { eg_err(ERR_EG_BAD_TERM) } else if step_rhs.len != sn
     || step_rule.len != sn
     || step_a.len != sn
-    || step_b.len != sn { eg_err(-63) } else {
-    ta = loop i {
-      while i < tn;
-      initial .wipe = lds.fill_ints(tn, 0);
-      initial .flt = lds.fill_ints(tn, 0);
-      initial .err = 0;
-      op = vg(ops, i, -1);
-      a = vg(c1, i, -1);
-      b = vg(c2, i, -1);
-      hw = op == 6 || a >= 0 && vg(wipe, a, 0) != 0 || b >= 0 && vg(wipe, b, 0) != 0;
-      hf = op == 7 || a >= 0 && vg(flt, a, 0) != 0 || b >= 0 && vg(flt, b, 0) != 0;
-      wipe' = vs(wipe, i, if hw { 1 } else { 0 });
-      flt' = vs(flt, i, if hf { 1 } else { 0 });
-      if err == 0 && (op is not int[0..=7] || a >= i || b >= i || a < -1 || b < -1) {
-        err' = -62;
-      };
-    };
-    iw = vg(ta.wipe, initial_root, 0) != 0;
-    fw = vg(ta.wipe, final_root, 0) != 0;
-    ifl = vg(ta.flt, initial_root, 0) != 0;
-    ffl = vg(ta.flt, final_root, 0) != 0;
-    if ta.err != 0 { eg_err(ta.err) } else if iw != fw { eg_mk(-61, 0, iw, ifl) } else {
+    || step_b.len != sn { eg_err(ERR_EG_BAD_STEP) } else {
+    ta = egraph_analyze_terms(ops, c1, c2);
+    iw = vg(ta[0], initial_root, 0) != 0;
+    fw = vg(ta[0], final_root, 0) != 0;
+    ifl = vg(ta[1], initial_root, 0) != 0;
+    ffl = vg(ta[1], final_root, 0) != 0;
+    if ta[2] != 0 { eg_err(ta[2]) } else if iw != fw { eg_mk(ERR_EG_WIPE_MISMATCH, 0, iw, ifl) } else {
       rerr = loop s {
         while s < sn;
         initial .err = 0;
         l = vg(step_lhs, s, -1);
         r = vg(step_rhs, s, -1);
-        err' = if err != 0 { err } else if l < 0 || l >= tn || r < 0 || r >= tn { -62 } else {
+        err' = if err != 0 { err } else if l < 0 || l >= tn || r < 0 || r >= tn { ERR_EG_BAD_TERM } else {
           egraph_step_ok(
             s,
             active_flags mod 2 == 1,
@@ -371,8 +473,8 @@ verify_egraph_cert(
             c1,
             c2,
             aux,
-            ta.wipe,
-            ta.flt,
+            ta[0],
+            ta[1],
             step_lhs,
             step_rhs,
             l,
@@ -386,7 +488,7 @@ verify_egraph_cert(
       if rerr != 0 { eg_mk(rerr, sn, iw, ifl) } else {
         end_ok = initial_root == final_root
           || sn > 0 && vg(step_lhs, sn - 1, -1) == initial_root && vg(step_rhs, sn - 1, -1) == final_root;
-        eg_mk(if end_ok { 0 } else { -64 }, sn, iw && fw, ifl || ffl)
+        eg_mk(if end_ok { 0 } else { ERR_EG_BAD_END }, sn, iw && fw, ifl || ffl)
       }
     }
   }

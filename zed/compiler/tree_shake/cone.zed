@@ -30,6 +30,10 @@ import tree_shake.model.{
   ts_si,
 };
 
+local CONE_SET_INIT_CAP = 32;
+
+local KNUTH_HASH_MUL = 2654435761;
+
 /// Open-addressed linear-probing set of non-negative integer entity IDs.
 struct TsIntSet { keys: [int], cap: int, count: int }
 
@@ -46,7 +50,11 @@ struct TsConeState {
 }
 
 /// Allocates an empty sparse integer set with initial capacity 32.
-local cone_set_new() -> TsIntSet = TsIntSet(keys: lds.fill_ints(32, -1), cap: 32, count: 0);
+local cone_set_new() -> TsIntSet = TsIntSet(
+  keys: lds.fill_ints(CONE_SET_INIT_CAP, -1),
+  cap: CONE_SET_INIT_CAP,
+  count: 0,
+);
 
 /// Doubles the backing table of `s` and re-inserts all occupied keys.
 local cone_set_rehash(s: TsIntSet) -> TsIntSet {
@@ -58,7 +66,7 @@ local cone_set_rehash(s: TsIntSet) -> TsIntSet {
     k = ts_gi(s.keys, i, -1);
     if k >= 0 {
       slot = loop step {
-        initial .idx = bitAnd(k * 2654435761, mask);
+        initial .idx = bitAnd(k * KNUTH_HASH_MUL, mask);
         initial .placed = -1;
         while step < new_cap && placed < 0;
         if ts_gi(ks, idx, -1) == -1 {
@@ -77,7 +85,7 @@ local cone_set_insert(s0: TsIntSet, key: int) -> (TsIntSet, bool) {
   s = if (s0.count + 1) * 2 >= s0.cap { cone_set_rehash(s0) } else { s0 };
   mask = s.cap - 1;
   lp = loop step {
-    initial .idx = bitAnd(key * 2654435761, mask);
+    initial .idx = bitAnd(key * KNUTH_HASH_MUL, mask);
     initial .found = false;
     initial .done = false;
     initial .slot = -1;

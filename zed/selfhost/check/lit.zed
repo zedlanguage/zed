@@ -6,6 +6,7 @@
 import check.lit.big_int.{parse_bytes_balanced};
 
 import check.numeric_family.{parse_extended_float_lexeme_bits};
+
 import check.s5b_core.env.{TypeEnv, env_is_subtype, env_push_diag};
 
 import diag.model.{diag_error};

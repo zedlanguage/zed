@@ -16,6 +16,30 @@ struct MixResult {
   root_val: int,
 }
 
+local MIX_ERR_NON_STATIC = -1;
+
+local MIX_ERR_WORK_LIMIT = -2;
+
+local MIX_ERR_MEM_LIMIT = -3;
+
+local MIX_ERR_BAD_IR = -4;
+
+local MIX_OP_ADD = 2;
+
+local MIX_OP_MUL = 4;
+
+local MIX_KEY_OP_MUL = 1000003;
+
+local MIX_KEY_LHS_MUL = 10007;
+
+local MIX_KEY_RHS_MUL = 101;
+
+local MIX_KEY_BT_MUL = 31;
+
+local MIX_KEY_KNUTH_MUL = 2654435761;
+
+local MIX_KEY_MOD = 2147483647;
+
 /// Returns `v[idx]` or [def] on `#outOfBounds`.
 local stg_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
@@ -72,7 +96,9 @@ local mix_emit(
   b: int,
   memo_key: int,
   limits: StageLimits,
-) -> MixState = if st.mem + 1 > limits.max_mem { st with { mem = st.mem + 1, status = -3 } } else {
+) -> MixState = if st.mem + 1 > limits.max_mem {
+  st with { mem = st.mem + 1, status = MIX_ERR_MEM_LIMIT }
+} else {
   st with {
     res_id = stg_set(st.res_id, i, st.next_res),
     memo = if memo_key >= 0 { st.memo.set(memo_key, st.next_res) } else { st.memo },
@@ -94,14 +120,16 @@ local mix_step_binop(st: MixState, i: int, op: int, l: int, r: int, b: int, limi
   if lc == 1 && rc == 1 && b == 0 {
     fv = mix_eval_static_op(op, lv, rv);
     mix_fold(st, i, 1, fv, fv)
-  } else if op == 4 && (lc == 1 && lv == 0 || rc == 1 && rv == 0) && b < 2 {
+  } else if op == MIX_OP_MUL && (lc == 1 && lv == 0 || rc == 1 && rv == 0) && b < 2 {
     mix_fold(st, i, 1, 0, 0)
-  } else if (op == 2 && rc == 1 && rv == 0 || op == 4 && rc == 1 && rv == 1) && b < 2 {
+  } else if (op == MIX_OP_ADD && rc == 1 && rv == 0 || op == MIX_OP_MUL && rc == 1 && rv == 1) && b < 2 {
     mix_fold(st, i, lc, lv, stg_get(st.res_id, l, 0))
   } else {
     lk = if lc == 1 { lv * 2 + 1 } else { stg_get(st.res_id, l, 0) * 2 };
     rk = if rc == 1 { rv * 2 + 1 } else { stg_get(st.res_id, r, 0) * 2 };
-    mkey = (op * 1000003 + lk * 10007 + rk * 101 + b * 31) * 2654435761 mod 2147483647;
+    mkey = (op * MIX_KEY_OP_MUL + lk * MIX_KEY_LHS_MUL + rk * MIX_KEY_RHS_MUL + b * MIX_KEY_BT_MUL)
+      * MIX_KEY_KNUTH_MUL
+      mod MIX_KEY_MOD;
     cand = if b < 2 { st.memo[mkey] else #notFound -> -1 } else { -1 };
     existing = if cand >= 0
       && stg_get(st.res_op, cand, -1) == op
@@ -125,10 +153,11 @@ local mix_step_node(
   b: int,
   sm: int,
   limits: StageLimits,
-) -> MixState = if sm != 0 && b is int[2..=3] { st_w with { status = -1 } } else if st_w.work
-  > limits.max_work { st_w with { status = -2 } } else if op == 0 { mix_fold(st_w, i, 1, cv, cv) } else if op
-  == 1 { mix_emit(st_w, i, 1, i, -1, b, -1, limits) } else if l < 0 || l >= i || r < 0 || r >= i {
-  st_w with { status = -4 }
+) -> MixState = if sm != 0 && b is int[2..=3] { st_w with { status = MIX_ERR_NON_STATIC } } else if st_w.work
+  > limits.max_work { st_w with { status = MIX_ERR_WORK_LIMIT } } else if op == 0 {
+  mix_fold(st_w, i, 1, cv, cv)
+} else if op == 1 { mix_emit(st_w, i, 1, i, -1, b, -1, limits) } else if l < 0 || l >= i || r < 0 || r >= i {
+  st_w with { status = MIX_ERR_BAD_IR }
 } else { mix_step_binop(st_w, i, op, l, r, b, limits) };
 
 /// Runs memoized partial evaluation over [n] topological IR nodes bounded by [limits].
@@ -149,7 +178,7 @@ mix_partial_eval(
   || bt.len != n
   || static_mask.len != n {
   MixResult(
-    status: -4,
+    status: MIX_ERR_BAD_IR,
     residual_nodes: 0,
     folded_nodes: 0,
     cache_hits: 0,

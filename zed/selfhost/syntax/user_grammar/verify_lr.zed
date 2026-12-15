@@ -35,12 +35,33 @@ import syntax.user_grammar.verify_rule_index.{
 /// - [expr_null]: Per-expression nullability flags.
 ///
 /// ## Returns
-/// `(lr_scc_of_rule, left_recursive_sccs)` or `#unguardedLeftRecursion`.
+/// `(lr_scc_of_rule, left_recursive_sccs)` or `#unguardedLeftRecursion`. Returns `true` iff any SCC in
+/// [graph] is cyclic (size > 1 or self-loop).
+///
+/// ## Params
+/// - [graph]: Precomputed rule-dependency graph.
+///
+/// ## Returns
+/// `true` when [graph] contains at least one directed cycle.
+local graph_has_cycle(graph: RuleGraph) -> bool = loop i {
+  initial .cyc = false;
+  while !cyc && i < graph.scc_cyclic.len;
+  cyc' = graph.scc_cyclic[i] else #outOfBounds -> false;
+}.cyc;
+
+/// Verifies left-recursion productivity and cycle classification for all rules in [spec].
 verify_left_recursion(spec: UserGrammarSpec, ix: RuleIndex, graph: RuleGraph, expr_null: [bool]) -> (
   [int | #none],
   [[Utf8String]],
 )
-  | GrammarVerifyError {
+  | GrammarVerifyError = if !graph_has_cycle(graph) {
+  no_lr = loop i {
+    initial .acc: [int | #none] = [];
+    while i < spec.rules.len;
+    acc' = acc.push(#none);
+  }.acc;
+  (no_lr, [])
+} else {
   n = spec.rules.len;
   adjs = loop ri {
     initial .left_adj: [[int]] = [];
@@ -63,7 +84,7 @@ verify_left_recursion(spec: UserGrammarSpec, ix: RuleIndex, graph: RuleGraph, ex
     #none -> classify_lr_sccs(spec, sccs, adjs.left_adj, compute_productive_rules(spec, ix, graph)),
     e -> e,
   }
-}
+};
 
 /// Checks for any zero-consumption left-recursive cycle in [zero_sccs].
 ///

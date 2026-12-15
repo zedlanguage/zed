@@ -9,6 +9,8 @@ import libzed.text.text as lt;
 
 import libzed.text.text.{LineIndex, SourceMap, Span};
 
+local ASCII_LF = 10;
+
 // --- Brand Aliases & Constructors ---
 
 /// Branded source-file identifier alias bound to `libzed.core.brand.FileIdx`.
@@ -126,7 +128,7 @@ line_index_line_range(idx: LineIndex, bs: [int], li: int) -> (int, int) = if li 
   raw_hi = if li + 1 < idx.line_starts.len {
     idx.line_starts[li + 1] else #outOfBounds -> idx.byte_len
   } else { idx.byte_len };
-  hi = if raw_hi > lo && (bs[raw_hi - 1] else #outOfBounds -> 0) == 10 { raw_hi - 1 } else { raw_hi };
+  hi = if raw_hi > lo && (bs[raw_hi - 1] else #outOfBounds -> 0) == ASCII_LF { raw_hi - 1 } else { raw_hi };
   (lo, hi)
 };
 
