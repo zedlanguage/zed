@@ -202,7 +202,7 @@ fn propagate_region(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "branch-set propagation threads module, regions, inputs/outputs, crypto mask, and interval tables"
+    reason = "branch propagation threads module, regions, IO, crypto mask, and interval tables"
 )]
 fn propagate_branch_set(
     module: &ZirModule,
@@ -367,8 +367,9 @@ fn refine_theta_acc_and_arr(
 }
 
 /// Soundness-checked optimistic induction for `Theta` `Array(Int)` slots:
-/// assumes non-negative `i64` elements (`[0, i64::MAX]`), propagates the loop
-/// body, and commits only if the back-edge array is proved `>= 0` and `fits_i64`.
+/// assumes `[0, ASSUMED_HI]`, propagates the loop body in a shrinking-fixpoint
+/// loop, and commits only the surviving subset where BOTH `init_iv` and
+/// `next_iv` stay within `[0, ASSUMED_HI]` (a true post-fixpoint).
 fn try_inductive_nonneg_array_slots(
     module: &ZirModule,
     inputs: &[ValueId],
@@ -378,6 +379,10 @@ fn try_inductive_nonneg_array_slots(
     bounds: &mut [Option<(i128, i128)>],
     arr_bounds: &mut [Option<ArrElemIv>],
 ) -> bool {
+    const ASSUMED_HI: i128 = 1i128 << 61;
+    let in_hyp = |iv: ArrElemIv| {
+        iv.is_nonneg() && matches!(iv, ArrElemIv::Bounded(_, hi) if hi <= ASSUMED_HI)
+    };
     let Some(breg) = module.regions.get(body) else {
         return false;
     };
@@ -389,11 +394,9 @@ fn try_inductive_nonneg_array_slots(
         let (Some(&init_v), Some(&next_v)) = (inputs.get(slot), breg.results.get(slot + 1)) else {
             continue;
         };
-        if next_v == pvid {
-            continue;
-        }
-        if let Some(init_iv) = arr_bounds[init_v.index()]
-            && init_iv.is_nonneg()
+        if next_v != pvid
+            && let Some(init_iv) = arr_bounds[init_v.index()]
+            && in_hyp(init_iv)
         {
             candidates.push((slot, pvid, init_iv, next_v));
         }
@@ -401,48 +404,50 @@ fn try_inductive_nonneg_array_slots(
     if candidates.is_empty() {
         return false;
     }
-    let mut trial_bounds = bounds.to_vec();
-    let mut trial_arr = arr_bounds.to_vec();
-    for &(_, pvid, _, _) in &candidates {
-        trial_arr[pvid.index()] = Some(ArrElemIv::Bounded(0, 1i128 << 61));
-    }
-    let mut dummy = ThetaIvRefineReport::default();
     let sub_order = collect_subregions_preorder(module, body, in_crypto);
-    for _ in 0..8 {
-        let mut sub_changed = false;
-        for &rid in &sub_order {
-            sub_changed |= propagate_region(
-                module,
-                rid,
-                in_crypto,
-                &mut trial_bounds,
-                &mut trial_arr,
-                false,
-                &mut dummy,
-            );
+    let mut dummy = ThetaIvRefineReport::default();
+    let final_arr = loop {
+        let mut trial_bounds = bounds.to_vec();
+        let mut trial_arr = arr_bounds.to_vec();
+        for &(_, pvid, _, _) in &candidates {
+            trial_arr[pvid.index()] = Some(ArrElemIv::Bounded(0, ASSUMED_HI));
         }
-        if !sub_changed {
-            break;
+        for _ in 0..8 {
+            let mut sub_changed = false;
+            for &rid in &sub_order {
+                sub_changed |= propagate_region(
+                    module,
+                    rid,
+                    in_crypto,
+                    &mut trial_bounds,
+                    &mut trial_arr,
+                    false,
+                    &mut dummy,
+                );
+            }
+            if !sub_changed {
+                break;
+            }
         }
-    }
-    let mut committed = false;
+        let before = candidates.len();
+        candidates.retain(|&(_, _, _, next_v)| trial_arr[next_v.index()].is_some_and(in_hyp));
+        if candidates.is_empty() {
+            return false;
+        }
+        if candidates.len() == before {
+            break trial_arr;
+        }
+    };
     for (slot, pvid, init_iv, next_v) in candidates {
-        if let Some(next_iv) = trial_arr[next_v.index()]
-            && next_iv.is_nonneg()
-        {
+        if let Some(next_iv) = final_arr[next_v.index()] {
             let joined = init_iv.join(next_iv);
-            if let ArrElemIv::Bounded(lo, hi) = joined
-                && fits_i64(lo, hi)
-            {
-                arr_bounds[pvid.index()] = Some(joined);
-                if let Some(&out_v) = outputs.get(slot) {
-                    arr_bounds[out_v.index()] = Some(joined);
-                }
-                committed = true;
+            arr_bounds[pvid.index()] = Some(joined);
+            if let Some(&out_v) = outputs.get(slot) {
+                arr_bounds[out_v.index()] = Some(joined);
             }
         }
     }
-    committed
+    true
 }
 
 fn is_pure_int(module: &ZirModule, vid: ValueId) -> bool {

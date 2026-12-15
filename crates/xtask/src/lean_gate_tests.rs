@@ -236,3 +236,53 @@ theorem t' : x' = 1 := rfl
     assert!(strip_lean_comments_and_strings("def a := '\\\n'").is_ok());
     assert!(strip_lean_comments_and_strings("def a := ''").is_ok());
 }
+
+#[test]
+fn catches_qualified_whitespace_attr_and_guillemet_bypasses() {
+    for (snippet, expected) in [
+        (
+            "theorem q1 : False := _root_.sorryAx False false\n",
+            "sorryAx",
+        ),
+        (
+            "theorem q2 : True := by exact _root_.Lean.ofReduceBool true\n",
+            "Lean.ofReduceBool",
+        ),
+        (
+            "theorem q3 : True := by exact _root_.Lean.trustCompiler\n",
+            "Lean.trustCompiler",
+        ),
+        ("theorem q4 : False := by Lean.Elab.Tactic.admit\n", "admit"),
+        ("theorem q5 : False := Init.sorry\n", "sorry"),
+        (
+            "@ [implemented_by evil] def f : Nat := 0\n",
+            "@[implemented_by",
+        ),
+        ("@\n[extern \"c_fn\"] def f : Nat := 0\n", "@[extern"),
+        ("theorem g1 : False := «sorry»\n", "sorry"),
+        (
+            "theorem g2 : False := _root_.«sorryAx» False false\n",
+            "sorryAx",
+        ),
+        (
+            "theorem g3 : True := «Lean».«ofReduceBool»\n",
+            "Lean.ofReduceBool",
+        ),
+        (
+            "@[«implemented_by» evil] def f : Nat := 0\n",
+            "@[implemented_by",
+        ),
+    ] {
+        let full = format!("{CLEAN_SAMPLE}\n{snippet}");
+        let err = compute_lean_baseline(&full).unwrap_err();
+        assert!(
+            err.contains(expected),
+            "expected `{expected}` for `{snippet}`, got: {err}"
+        );
+    }
+    let benign = format!(
+        "{CLEAN_SAMPLE}\ndef Foo.my_sorry : Nat := 1\ndef Bar.no_axiom : Nat := 2\n\
+         def Baz.sorry_free : Nat := 3\ndef Safe.unsafe_check : Nat := 4\n"
+    );
+    assert!(compute_lean_baseline(&benign).is_ok());
+}

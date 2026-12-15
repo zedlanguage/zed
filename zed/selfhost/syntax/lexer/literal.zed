@@ -184,6 +184,7 @@ is_float_suffix(suffix: Utf8String) -> bool = suffix == "f16"
   || suffix == "f6e2m3"
   || suffix == "f6e3m2"
   || suffix == "f4e2m1"
+  || suffix == "f8e8m0"
   || suffix == "e8m0";
 
 /// Emits the token or error for a decimal literal with a valid body.

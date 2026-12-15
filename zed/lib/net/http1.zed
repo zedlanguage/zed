@@ -238,7 +238,8 @@ local h1_parse_chunk_size(raw: [int], start: int, end: int) -> int {
     p' = p + 1;
   }.p;
   e = http_trim_right(raw, start, semi);
-  if start >= e || e - start > 7 { -1 } else {
+  ext_bad = semi < end && h1_val_has_ctl(raw, ByteSpan(off: semi + 1, len: end - semi - 1));
+  if start >= e || e - start > 7 || ext_bad { -1 } else {
     lp = loop i {
       initial .val = 0;
       initial .ok = true;
@@ -287,6 +288,8 @@ http1_decode_chunked(raw: [int], off: int, max_bytes: int) -> H1ChunkedOut
           } else if tl == tp {
             tdone' = true;
             tp' = tl + 2;
+          } else if h1_parse_one_hdr(raw, tp, tl, HttpLimits()).err != 0 {
+            terr' = 1;
           } else {
             tp' = tl + 2;
           };
@@ -454,33 +457,36 @@ http1_encode_chunked(body: [int], chunk_size: int) -> [int] {
 
 /// Serializes an `HttpResponse` [resp] to HTTP/1.1 wire bytes, rejecting header CRLF/control injection.
 http1_serialize_response(resp: HttpResponse, chunked: bool) -> [int] | #badRequest {
-  p0 = http_append_uint(http_append_str([], "HTTP/1.1 "), resp.status).push(32);
-  p1 = http_append_str(http_append_str(p0, http_status_reason(resp.status)), "\r\nConnection: ");
-  p2 = http_append_str(p1, if resp.keep_alive then "keep-alive\r\n" else "close\r\n");
-  p3 = if chunked { http_append_str(p2, "Transfer-Encoding: chunked\r\n") } else {
-    http_append_str(http_append_uint(http_append_str(p2, "Content-Length: "), resp.body.len), "\r\n")
-  };
-  hdr_lp = loop i {
-    initial .out = p3;
-    initial .bad = false;
-    while i < resp.headers.len && !bad;
-    h = resp.headers[i] else #outOfBounds -> HttpHeader();
-    ns = ByteSpan(off: 0, len: h.name.len);
-    if !h1_all_tchar(h.name, ns)
-      || h1_val_has_ctl(h.value, ByteSpan(off: 0, len: h.value.len))
-      || http_span_eq_str(h.name, ns, "content-length", true)
-      || http_span_eq_str(h.name, ns, "transfer-encoding", true) {
-      bad' = true;
-    } else {
-      o1 = http_append_bytes(out, h.name).push(58).push(32);
-      out' = http_append_bytes(o1, h.value).push(13).push(10);
+  if resp.status < 100 || resp.status > 999 { #badRequest } else {
+    p0 = http_append_uint(http_append_str([], "HTTP/1.1 "), resp.status).push(32);
+    p1 = http_append_str(http_append_str(p0, http_status_reason(resp.status)), "\r\nConnection: ");
+    p2 = http_append_str(p1, if resp.keep_alive then "keep-alive\r\n" else "close\r\n");
+    p3 = if chunked { http_append_str(p2, "Transfer-Encoding: chunked\r\n") } else {
+      http_append_str(http_append_uint(http_append_str(p2, "Content-Length: "), resp.body.len), "\r\n")
     };
-  };
-  if hdr_lp.bad { #badRequest } else {
-    head = hdr_lp.out.push(13).push(10);
-    if chunked then http_append_bytes(head, http1_encode_chunked(resp.body, 4096)) else http_append_bytes(
-      head,
-      resp.body,
-    )
+    hdr_lp = loop i {
+      initial .out = p3;
+      initial .bad = false;
+      while i < resp.headers.len && !bad;
+      h = resp.headers[i] else #outOfBounds -> HttpHeader();
+      ns = ByteSpan(off: 0, len: h.name.len);
+      if !h1_all_tchar(h.name, ns)
+        || h1_val_has_ctl(h.value, ByteSpan(off: 0, len: h.value.len))
+        || http_span_eq_str(h.name, ns, "content-length", true)
+        || http_span_eq_str(h.name, ns, "transfer-encoding", true)
+        || http_span_eq_str(h.name, ns, "connection", true) {
+        bad' = true;
+      } else {
+        o1 = http_append_bytes(out, h.name).push(58).push(32);
+        out' = http_append_bytes(o1, h.value).push(13).push(10);
+      };
+    };
+    if hdr_lp.bad { #badRequest } else {
+      head = hdr_lp.out.push(13).push(10);
+      if chunked then http_append_bytes(head, http1_encode_chunked(resp.body, 4096)) else http_append_bytes(
+        head,
+        resp.body,
+      )
+    }
   }
 }

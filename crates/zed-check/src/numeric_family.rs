@@ -34,6 +34,7 @@ pub const EXTENDED_FLOAT_CAST_FUNCS: &[&str] = &[
     "f6e2m3",
     "f6e3m2",
     "f4e2m1",
+    "f8e8m0",
     "e8m0",
 ];
 
@@ -53,7 +54,7 @@ pub fn lower_extended_numeric_type_name(arena: &mut TypeArena, name: &str) -> Op
 /// `(numeric_stem, FloatFormat)` (longest suffixes tested first).
 #[must_use]
 pub fn split_extended_float_suffix(clean: &str) -> Option<(&str, FloatFormat)> {
-    const TABLE: [(&str, FloatFormat); 12] = [
+    const TABLE: [(&str, FloatFormat); 13] = [
         ("f8e4m3fnuz", FloatFormat::F8E4M3Fnuz),
         ("f8e5m2fnuz", FloatFormat::F8E5M2Fnuz),
         ("f8e4m3fn", FloatFormat::F8E4M3Fn),
@@ -62,6 +63,7 @@ pub fn split_extended_float_suffix(clean: &str) -> Option<(&str, FloatFormat)> {
         ("f6e2m3", FloatFormat::F6E2M3),
         ("f6e3m2", FloatFormat::F6E3M2),
         ("f4e2m1", FloatFormat::F4E2M1),
+        ("f8e8m0", FloatFormat::E8M0),
         ("e8m0", FloatFormat::E8M0),
         ("f128", FloatFormat::F128),
         ("tf32", FloatFormat::Tf32),
@@ -138,17 +140,35 @@ fn parse_decimal_lexeme(stem: &str, neg: bool) -> Option<DecimalLexeme> {
         return Some(DecimalLexeme::TinyNonZero);
     }
 
+    // Every exact binary midpoint in f64 (and narrower formats) has at most 752
+    // significant decimal digits (`5^1075`). Truncating beyond 768 digits with a
+    // sticky `'1'` preserves exact single-step RNE while preventing O(N^2) DoS.
+    const MAX_SIG_DEC_DIGITS: usize = 768;
+    let (eff_nz, mut eff_exp, has_sticky) = if nz.len() > MAX_SIG_DEC_DIGITS {
+        let drop = i64::try_from(nz.len() - MAX_SIG_DEC_DIGITS).ok()?;
+        (
+            &nz[..MAX_SIG_DEC_DIGITS],
+            adj_exp.saturating_add(drop),
+            true,
+        )
+    } else {
+        (nz, adj_exp, false)
+    };
     let mut mag = Int::zero();
     let ten = Int::from(10u64);
-    for b in nz.bytes() {
+    for b in eff_nz.bytes() {
         mag = mag.mul(&ten).add(&Int::from(u64::from(b - b'0')));
     }
+    if has_sticky {
+        mag = mag.mul(&ten).add(&Int::one());
+        eff_exp = eff_exp.saturating_sub(1);
+    }
     let signed_mag = if neg { mag.neg() } else { mag };
-    let rat = if adj_exp >= 0 {
-        let scale = pow10_int(adj_exp as u32);
+    let rat = if eff_exp >= 0 {
+        let scale = pow10_int(eff_exp as u32);
         Rat::from_int(signed_mag.mul(&scale))
     } else {
-        let scale = pow10_int((-adj_exp) as u32);
+        let scale = pow10_int((-eff_exp) as u32);
         Rat::new(signed_mag, scale).ok()?
     };
     Some(DecimalLexeme::Exact(rat))
@@ -435,6 +455,10 @@ mod tests {
         assert_eq!(
             parse_extended_float_lexeme("1e-6000e8m0", false),
             Some((2.0_f64.powi(-127), FloatKind::F32))
+        );
+        assert_eq!(
+            parse_extended_float_lexeme("2.0f8e8m0", false),
+            Some((2.0, FloatKind::F32))
         );
         assert!(parse_extended_float_lexeme("1e-6000e8m0", true).is_some_and(|(v, _)| v.is_nan()));
         // Fallback when exponent overflows i64 + invalid lexemes.
