@@ -33,7 +33,12 @@ import zedc.core.text.{str_contains, str_find, str_slice_bytes_safe};
 
 import zedc.inspect_commands.{ExplainArgs, cmd_explain_pure};
 
-import zedc.mcp_patch_rpc.{handle_mcp_patch_apply, mcp_patch_session_new};
+import zedc.mcp_patch_rpc.{
+  confine_mcp_virtual_path,
+  handle_mcp_patch_apply,
+  mcp_patch_session_new,
+  mcp_patch_session_with_root,
+};
 
 import zedc.mcp_patch_rpc_types.{McpPatchSession};
 
@@ -222,15 +227,21 @@ local dispatch_mcp_tool(
     } else if tool == "skills" { #ok(render_skills_list_pure(true)) } else if tool == "dev" {
       match extract_json_str(req, "file") {
         #none -> #err("missing `file` argument"),
-        f -> match files.get(f) {
-          #notFound -> #err("file not loaded: " ++ f),
-          src -> #ok(render_dev_snapshot_pure(f, src, true)),
+        f -> match confine_mcp_virtual_path(patch_session.workspace_root, f) {
+          #err(e) -> #err(e),
+          #ok(cf) -> match files.get(cf) {
+            #notFound -> #err("file not loaded: " ++ cf),
+            src -> #ok(render_dev_snapshot_pure(cf, src, true)),
+          },
         },
       }
     } else if tool == "ports" || tool == "cover" {
       match extract_json_str(req, "file") {
         #none -> #err("missing `file` argument"),
-        f -> #ok("{\"schema\":\"zedc." ++ tool ++ ".v1\",\"file\":\"" ++ f ++ "\"}"),
+        f -> match confine_mcp_virtual_path(patch_session.workspace_root, f) {
+          #err(e) -> #err(e),
+          #ok(cf) -> #ok("{\"schema\":\"zedc." ++ tool ++ ".v1\",\"file\":\"" ++ cf ++ "\"}"),
+        },
       }
     } else { #err("unknown MCP tool `" ++ tool ++ "`") };
     match res {
@@ -290,6 +301,26 @@ handle_mcp_request_stateful(
 /// JSON-RPC 2.0 response line.
 handle_mcp_request(req: Utf8String, files: Map(Utf8String, Utf8String)) -> Utf8String {
   (_s2, resp, _f2) = handle_mcp_request_stateful(req, mcp_patch_session_new(), files);
+  resp
+}
+
+/// Handles one stdio JSON-RPC 2.0 MCP line confined strictly beneath workspace [root].
+///
+/// Mirrors `serve_mcp_io_with_root` single-request handling with canonical `--root` confinement.
+///
+/// ## Params
+/// - [req]: Single JSON-RPC 2.0 request line.
+/// - [root]: Workspace root directory path.
+/// - [files]: Virtual file contents map used by `dev` and `patch_apply` tool calls.
+///
+/// ## Returns
+/// JSON-RPC 2.0 response line.
+handle_mcp_request_with_root(
+  req: Utf8String,
+  root: Utf8String,
+  files: Map(Utf8String, Utf8String),
+) -> Utf8String {
+  (_s2, resp, _f2) = handle_mcp_request_stateful(req, mcp_patch_session_with_root(root), files);
   resp
 }
 

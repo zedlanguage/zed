@@ -2,15 +2,17 @@
 //!
 //! Mirrors: crates/zed-check/src/descent/loops.rs
 
+import check.descent.facts_pat.{is_finite_collection_ty};
+
 import check.descent.facts_step.{FnBodyAnalysis};
 
-import check.descent.facts_pat.{is_finite_collection_ty};
+import check.descent.loops.bound_locals.{collect_loop_bound_locals};
 
 import check.descent.loops.fix_height.{is_finite_height_fix_loop};
 
 import check.descent.loops.variant.{TopStopKind, verify_multi_var_loop_variant};
 
-import check.descent.loops.variant_extract.{LoopMeta};
+import check.descent.loops.variant_extract.{LoopMeta, expr_is_int};
 
 import check.descent.loops.variant_linear.{expr_is_loop_invariant};
 
@@ -65,16 +67,19 @@ local collect_loop_meta(ast: AstArena, it: StringInterner, loop_eid: ExprId) -> 
     while i < summary.step_locals.len;
     m' = match summary.step_locals[i] { #outOfBounds -> m, sl -> m.set(sl.name.raw, true) };
   }.m;
-  v0: Map(int, bool) = match arena_expr(ast, loop_eid) {
-    #loop(lp) -> match lp.step_var { #none -> slocs, tv -> slocs.set(tv.raw, true) },
-    _ -> slocs,
-  };
+  bl0 = collect_loop_bound_locals(ast, it, loop_eid);
+  sl_keys = slocs.keys();
+  blocs = loop i {
+    initial .m = bl0;
+    while i < sl_keys.len;
+    m' = m.set(sl_keys[i] else #outOfBounds -> 0, true);
+  }.m;
   vsyms = loop i {
-    initial .m = v0;
+    initial .m = blocs;
     while i < summary.gen_vars.len;
     m' = m.set((summary.gen_vars[i] else #outOfBounds -> SymId(raw: 0)).raw, true);
   }.m;
-  LoopMeta(summary:, initialized: inits, step_locals: slocs, variant_syms: vsyms)
+  LoopMeta(summary:, initialized: inits, step_locals: slocs, bound_locals: blocs, variant_syms: vsyms)
 }
 
 /// Checks whether a `for` loop iterates strictly over finite ranges/collections.
@@ -111,8 +116,10 @@ local is_finite_for_loop(
   _ -> false,
 };
 
-/// Checks if a stop condition bounds [var] upward by a loop-invariant expression.
+/// Checks if a stop condition bounds [var] upward by a loop-invariant integer expression.
 local stop_bounds_upward(
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
   ast: AstArena,
   it: StringInterner,
   cond: ExprId,
@@ -125,9 +132,13 @@ local stop_bounds_upward(
       #name(s) -> s.raw == var.raw || match is_primed_name(it, s) { #none -> false, b2 -> b2.raw == var.raw },
       _ -> false,
     };
-    if is_v(b.lhs) && expr_is_loop_invariant(ast, it, b.rhs, variant_syms) {
+    if is_v(b.lhs)
+      && expr_is_int(arena, expr_types, ast, b.rhs)
+      && expr_is_loop_invariant(ast, it, b.rhs, variant_syms) {
       if kind is #whileStop then b.op is #lt || b.op is #le else b.op is #gt || b.op is #ge
-    } else if is_v(b.rhs) && expr_is_loop_invariant(ast, it, b.lhs, variant_syms) {
+    } else if is_v(b.rhs)
+      && expr_is_int(arena, expr_types, ast, b.lhs)
+      && expr_is_loop_invariant(ast, it, b.lhs, variant_syms) {
       if kind is #whileStop then b.op is #gt || b.op is #ge else b.op is #lt || b.op is #le
     } else { false }
   },
@@ -136,6 +147,8 @@ local stop_bounds_upward(
 
 /// Checks whether a time-ordered `Gen` loop carries a verified Entry 5 variant.
 local check_gen_loop_variant(
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
   ast: AstArena,
   it: StringInterner,
   loop_eid: ExprId,
@@ -164,14 +177,14 @@ local check_gen_loop_variant(
               #outOfBounds -> {
                 break;
               },
-              st -> if stop_bounds_upward(ast, it, st[1], st[0], tv, meta.variant_syms) {
+              st -> if stop_bounds_upward(arena, expr_types, ast, it, st[1], st[0], tv, meta.variant_syms) {
                 f' = true;
               },
             };
           }.f,
       };
     if step_ok { false } else {
-      verify_multi_var_loop_variant(ast, it, top_stmts, top_stops, meta, explicit_measure)
+      verify_multi_var_loop_variant(arena, expr_types, ast, it, top_stmts, top_stops, meta, explicit_measure)
     }
   },
   _ -> #none,
@@ -210,7 +223,7 @@ verify_member_loops(
       bl' = bl + 1;
       fl' = fl + 1;
     } else {
-      match check_gen_loop_variant(ast, it, le, meta, em) {
+      match check_gen_loop_variant(arena, expr_types, ast, it, le, meta, em) {
         #none -> {
           unb' = (le, sp);
         },

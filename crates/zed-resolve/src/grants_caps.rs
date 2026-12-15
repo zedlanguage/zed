@@ -13,6 +13,23 @@ use crate::model::{DefKind, Resolution};
 
 const UNDECODABLE_CAP_ARG: &str = "<undecodable>";
 
+fn is_effect_only_foreign_annot(annot: &Annot, interner: &StringInterner) -> bool {
+    !annot.args.is_empty()
+        && annot.args.iter().all(|arg| {
+            matches!(
+                arg.label.map(|s| interner.resolve_or_empty(s)),
+                Some(
+                    "pure"
+                        | "readOnly"
+                        | "readsExternal"
+                        | "writesExternal"
+                        | "orderIndependent"
+                        | "commutes"
+                )
+            )
+        })
+}
+
 pub(crate) fn collect_annot_caps(
     annot: &Annot,
     arena: &AstArena,
@@ -20,6 +37,9 @@ pub(crate) fn collect_annot_caps(
     caps: &mut Vec<DirectCapabilityUse>,
 ) {
     let name = interner.resolve_or_empty(annot.name);
+    if name == "foreign" && is_effect_only_foreign_annot(annot, interner) {
+        return;
+    }
     let first_expr = annot
         .args
         .first()

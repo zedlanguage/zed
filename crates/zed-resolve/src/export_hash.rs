@@ -10,12 +10,16 @@ use std::collections::BTreeMap;
 
 use zed_hash::{Digest, Domain, FastHashSet, Hasher};
 use zed_intern::{StringInterner, SymId};
-use zed_syntax::ast::{
-    AstArena, BindTarget, Decl, DeclId, ExprId, ImportKind, Param, PatId, StmtId, TypeId,
-};
+use zed_syntax::ast::{AstArena, Decl, DeclId, ExprId, Param, PatId, StmtId, TypeId};
 
-use crate::export_hash_expr::{hash_ident_ref, hash_local_ref, hash_step_expr, hash_step_stmt};
-use crate::export_hash_gen::{hash_indexed_def, hash_push};
+pub(crate) use crate::export_hash_symbol::collect_unit_hash_context;
+pub use crate::export_hash_symbol::diff_export_summaries;
+
+use crate::export_hash_expr::{
+    hash_decl_bind, hash_decl_dot_meta, hash_decl_indexed, hash_ident_ref, hash_local_ref,
+    hash_step_expr, hash_step_stmt,
+};
+use crate::export_hash_gen::hash_push;
 use crate::export_hash_local::{
     compute_local_helper_hashes, decl_bound_syms, export_decl_kind, is_local_decl,
     is_non_export_decl, strip_annots,
@@ -117,70 +121,6 @@ pub fn compute_export_summaries(
     }
     summaries.sort_by(|a, b| (&a.name, a.kind, a.digest).cmp(&(&b.name, b.kind, b.digest)));
     summaries
-}
-
-/// Computes a deterministic list of human-readable export deltas between two versions.
-#[must_use]
-pub fn diff_export_summaries(old: &[ExportSummary], new: &[ExportSummary]) -> Vec<String> {
-    let old_map = group_summaries(old);
-    let new_map = group_summaries(new);
-    let mut diffs = Vec::new();
-    for (&(name, kind), old_digests) in &old_map {
-        match new_map.get(&(name, kind)) {
-            None => diffs.push(format!("removed {kind} `{name}`")),
-            Some(new_digests) if new_digests != old_digests => {
-                diffs.push(format!("changed {kind} `{name}`"));
-            }
-            Some(_) => {}
-        }
-    }
-    for &(name, kind) in new_map.keys() {
-        if !old_map.contains_key(&(name, kind)) {
-            diffs.push(format!("added {kind} `{name}`"));
-        }
-    }
-    diffs
-}
-
-fn group_summaries(items: &[ExportSummary]) -> BTreeMap<(&str, &str), Vec<Digest>> {
-    let mut map: BTreeMap<(&str, &str), Vec<Digest>> = BTreeMap::new();
-    for item in items {
-        map.entry((item.name.as_str(), item.kind))
-            .or_default()
-            .push(item.digest);
-    }
-    map
-}
-
-/// Collects top-level whole-unit import aliases (`import pkg.a [as alias]`) and
-/// non-local top-level bound symbol names for unit-qualifier disambiguation.
-pub(crate) fn collect_unit_hash_context(
-    arena: &AstArena,
-    top_decls: &[DeclId],
-) -> (BTreeMap<SymId, Vec<SymId>>, FastHashSet<SymId>) {
-    let mut unit_aliases = BTreeMap::new();
-    let mut top_non_local = FastHashSet::default();
-    for &raw_id in top_decls {
-        let inner = strip_annots(arena, raw_id);
-        match arena.decl(inner) {
-            Some(Decl::Import {
-                path,
-                kind: ImportKind::Unit { alias },
-                ..
-            }) => {
-                if let Some(qual) = alias.or_else(|| path.last().copied()) {
-                    unit_aliases.insert(qual, path.clone());
-                }
-            }
-            Some(_) if !is_local_decl(arena, inner) => {
-                for (sym, _) in decl_bound_syms(arena, inner) {
-                    top_non_local.insert(sym);
-                }
-            }
-            _ => {}
-        }
-    }
-    (unit_aliases, top_non_local)
 }
 
 pub(crate) enum HashWork {
@@ -288,6 +228,7 @@ fn hash_step_decl(
     let Some(decl) = arena.decl(id) else {
         return;
     };
+    let has_dot_meta = hash_decl_dot_meta(arena, id, decl, interner, h);
     match decl {
         Decl::Annotated { annots, decl } => {
             h.write_tag(0x01);
@@ -295,6 +236,8 @@ fn hash_step_decl(
             work.push(HashWork::Decl(*decl));
         }
         Decl::Function { .. } | Decl::Method { .. } => hash_callable_decl(
+            arena,
+            id,
             decl,
             interner,
             local_env,
@@ -310,39 +253,35 @@ fn hash_step_decl(
             fields,
             ..
         } => hash_struct_decl(
+            arena,
             *name,
             include_name,
             type_params,
             fields,
+            arena.struct_laws(id),
             interner,
             local_env,
             ty_alpha,
             h,
             work,
         ),
-        Decl::IndexedDef {
-            local,
-            name,
-            keys,
-            value,
-            boundaries,
-        } => hash_indexed_def(
-            0x08,
-            *local,
-            *name,
-            keys,
-            *value,
-            boundaries,
-            include_name,
-            bind_in_alpha,
-            interner,
-            h,
-            work,
-        ),
+        Decl::IndexedDef { .. } => {
+            hash_decl_indexed(decl, include_name, bind_in_alpha, interner, h, work);
+        }
         Decl::Push { target, value } => {
             hash_push(0x09, target, *value, interner, local_env, alpha, h, work);
         }
-        other => hash_step_non_callable_decl(other, include_name, interner, ty_alpha, h, work),
+        other => hash_step_non_callable_decl(
+            arena,
+            other,
+            has_dot_meta,
+            include_name,
+            bind_in_alpha,
+            interner,
+            ty_alpha,
+            h,
+            work,
+        ),
     }
 }
 
@@ -351,6 +290,8 @@ fn hash_step_decl(
     reason = "callable alpha-hasher updates shared hasher, alpha scope, and worklist"
 )]
 fn hash_callable_decl(
+    arena: &AstArena,
+    id: DeclId,
     decl: &Decl,
     interner: &StringInterner,
     local_env: &LocalHashEnv<'_>,
@@ -360,6 +301,7 @@ fn hash_callable_decl(
     alpha: &mut AlphaScope,
     work: &mut Vec<HashWork>,
 ) {
+    let proofs = arena.decl_proofs(id);
     match decl {
         Decl::Function {
             name,
@@ -374,7 +316,17 @@ fn hash_callable_decl(
             } else if bind_in_alpha {
                 h.write_u32(alpha.bind(*name));
             }
-            schedule_callable_hash(params, *ret_ty, *body, include_name, h, alpha, work);
+            schedule_callable_hash(
+                arena,
+                params,
+                *ret_ty,
+                *body,
+                proofs,
+                include_name,
+                h,
+                alpha,
+                work,
+            );
         }
         Decl::Method {
             receiver,
@@ -389,15 +341,32 @@ fn hash_callable_decl(
             if include_name {
                 h.write_str(interner.resolve_or_empty(*name));
             }
-            schedule_callable_hash(params, *ret_ty, *body, include_name, h, alpha, work);
+            schedule_callable_hash(
+                arena,
+                params,
+                *ret_ty,
+                *body,
+                proofs,
+                include_name,
+                h,
+                alpha,
+                work,
+            );
         }
         _ => {}
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "non-callable declaration alpha-hasher updates shared hasher, type scope, and worklist"
+)]
 fn hash_step_non_callable_decl(
+    arena: &AstArena,
     decl: &Decl,
+    has_dot_meta: bool,
     include_name: bool,
+    bind_in_alpha: bool,
     interner: &StringInterner,
     ty_alpha: &mut AlphaScope,
     h: &mut Hasher,
@@ -420,27 +389,22 @@ fn hash_step_non_callable_decl(
             work.push(HashWork::Type(*ty));
         }
         Decl::Bind {
-            targets, ty, value, ..
-        } => {
-            h.write_tag(0x06);
-            h.write_u64(u64::try_from(targets.len()).unwrap_or(u64::MAX));
-            h.write_bool(ty.is_some());
-            for t in targets {
-                match t {
-                    BindTarget::Name(sym) => {
-                        h.write_tag(0x0A);
-                        if include_name {
-                            h.write_str(interner.resolve_or_empty(*sym));
-                        }
-                    }
-                    BindTarget::Wild => h.write_tag(0x0B),
-                }
-            }
-            work.push(HashWork::Expr(*value));
-            if let Some(t) = ty {
-                work.push(HashWork::Type(*t));
-            }
-        }
+            local,
+            targets,
+            ty,
+            value,
+        } => hash_decl_bind(
+            has_dot_meta,
+            *local,
+            targets,
+            *ty,
+            *value,
+            include_name,
+            bind_in_alpha,
+            interner,
+            h,
+            work,
+        ),
         Decl::Signature { name, ty, .. } => {
             h.write_tag(0x07);
             if include_name {
@@ -448,14 +412,28 @@ fn hash_step_non_callable_decl(
             }
             work.push(HashWork::Type(*ty));
         }
-        other => crate::walk_spec::hash_spec_decl(other, include_name, interner, ty_alpha, h, work),
+        other => crate::walk_spec::hash_spec_decl(
+            arena,
+            other,
+            include_name,
+            interner,
+            ty_alpha,
+            h,
+            work,
+        ),
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "callable parameter/proof/body scheduler updates shared hasher, alpha scope, and worklist"
+)]
 fn schedule_callable_hash(
+    arena: &AstArena,
     params: &[Param],
     ret_ty: Option<TypeId>,
     body: ExprId,
+    proofs: &[ExprId],
     public_interface: bool,
     h: &mut Hasher,
     alpha: &mut AlphaScope,
@@ -463,13 +441,18 @@ fn schedule_callable_hash(
 ) {
     alpha.push_scope();
     work.push(HashWork::PopScope);
+    for &pr in proofs.iter().rev() {
+        work.push(HashWork::Expr(pr));
+    }
     work.push(HashWork::Expr(body));
     h.write_bool(ret_ty.is_some());
     if let Some(rt) = ret_ty {
         work.push(HashWork::Type(rt));
     }
+    h.write_u64(u64::try_from(proofs.len()).unwrap_or(u64::MAX));
     h.write_u64(u64::try_from(params.len()).unwrap_or(u64::MAX));
     for p in params {
+        h.write_bool(arena.is_erased_param(p));
         h.write_bool(p.ty.is_some());
         h.write_bool(p.default.is_some());
     }

@@ -26,7 +26,10 @@ enum MatStep {
 }
 
 /// Iteratively materializes an owned [`ClonedWord`] onto `heap`, transferring
-/// exact ownership (`refcount == 1`) of every allocated object.
+/// exact ownership (`refcount == 1`) of every allocated object. On any OOM
+/// during compound materialization, releases all partially allocated nodes on
+/// `heap` and returns `#alloc_failed` instead of embedding `#alloc_failed` in a
+/// half-constructed compound value.
 pub(crate) fn materialize_word(heap: &mut RtHeap, root: ClonedWord) -> Word {
     if let ClonedWord::Scalar(w) = root {
         return w;
@@ -34,15 +37,13 @@ pub(crate) fn materialize_word(heap: &mut RtHeap, root: ClonedWord) -> Word {
     let mut work = vec![MatStep::Emit(root)];
     let mut vals: Vec<Word> = Vec::new();
     while let Some(step) = work.pop() {
-        match step {
+        let ok = match step {
             MatStep::Emit(cw) => push_mat_word(heap, cw, &mut work, &mut vals),
             MatStep::BuildAtom(atom_id) => {
                 let payload = vals.pop().unwrap_or(Word::unit());
-                let built = heap
-                    .alloc_atom_payload_inner(atom_id, payload)
-                    .unwrap_or(Word::atom(builtin_atom::ALLOC_FAILED));
+                let res = heap.alloc_atom_payload_inner(atom_id, payload);
                 let _ = heap.dec_rc_inner(payload);
-                vals.push(built);
+                push_built(&mut vals, res)
             }
             MatStep::BuildClosure {
                 fn_ptr,
@@ -50,11 +51,9 @@ pub(crate) fn materialize_word(heap: &mut RtHeap, root: ClonedWord) -> Word {
                 cap_count,
             } => {
                 let caps = drain_tail(&mut vals, cap_count);
-                let built = heap
-                    .alloc_closure_inner(fn_ptr, arity, &caps)
-                    .unwrap_or(Word::atom(builtin_atom::ALLOC_FAILED));
+                let res = heap.alloc_closure_inner(fn_ptr, arity, &caps);
                 release_words(heap, caps);
-                vals.push(built);
+                push_built(&mut vals, res)
             }
             MatStep::BuildTuple(n) => finish_seq(heap, &mut vals, n, RtHeap::alloc_tuple_inner),
             MatStep::BuildArray(n) => finish_seq(heap, &mut vals, n, RtHeap::alloc_array_inner),
@@ -62,11 +61,9 @@ pub(crate) fn materialize_word(heap: &mut RtHeap, root: ClonedWord) -> Word {
                 let fvals = drain_tail(&mut vals, keys.len());
                 let fields: Vec<(u32, Word)> =
                     keys.into_iter().zip(&fvals).map(|(k, &v)| (k, v)).collect();
-                let built = heap
-                    .alloc_record_inner(&fields)
-                    .unwrap_or(Word::atom(builtin_atom::ALLOC_FAILED));
+                let res = heap.alloc_record_inner(&fields);
                 release_words(heap, fvals);
-                vals.push(built);
+                push_built(&mut vals, res)
             }
             MatStep::BuildPVec(n) => finish_seq(heap, &mut vals, n, RtHeap::alloc_pvec_inner),
             MatStep::BuildPMap(n) => {
@@ -77,17 +74,30 @@ pub(crate) fn materialize_word(heap: &mut RtHeap, root: ClonedWord) -> Word {
                     .iter()
                     .map(|&[k, v]| (k, v))
                     .collect();
-                let built = heap
-                    .alloc_pmap_inner(&pairs)
-                    .unwrap_or(Word::atom(builtin_atom::ALLOC_FAILED));
+                let res = heap.alloc_pmap_inner(&pairs);
                 release_words(heap, flat);
-                vals.push(built);
+                push_built(&mut vals, res)
             }
             MatStep::BuildPSet(n) => finish_seq(heap, &mut vals, n, RtHeap::alloc_pset_inner),
             MatStep::BuildPamSeq(n) => finish_seq(heap, &mut vals, n, RtHeap::alloc_pam_seq_inner),
+        };
+        if !ok {
+            release_words(heap, vals);
+            return Word::atom(builtin_atom::ALLOC_FAILED);
         }
     }
     vals.pop().unwrap_or(Word::atom(builtin_atom::ALLOC_FAILED))
+}
+
+#[inline]
+fn push_built(vals: &mut Vec<Word>, res: Result<Word, crate::heap::RtError>) -> bool {
+    match res {
+        Ok(w) => {
+            vals.push(w);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn finish_seq(
@@ -95,11 +105,11 @@ fn finish_seq(
     vals: &mut Vec<Word>,
     n: usize,
     ctor: fn(&mut RtHeap, &[Word]) -> Result<Word, crate::heap::RtError>,
-) {
+) -> bool {
     let items = drain_tail(vals, n);
-    let built = ctor(heap, &items).unwrap_or(Word::atom(builtin_atom::ALLOC_FAILED));
+    let res = ctor(heap, &items);
     release_words(heap, items);
-    vals.push(built);
+    push_built(vals, res)
 }
 
 fn release_words(heap: &mut RtHeap, words: Vec<Word>) {
@@ -114,21 +124,20 @@ fn push_emit_rev(work: &mut Vec<MatStep>, items: Vec<ClonedWord>) {
     }
 }
 
-fn push_mat_word(heap: &mut RtHeap, cw: ClonedWord, work: &mut Vec<MatStep>, vals: &mut Vec<Word>) {
+fn push_mat_word(
+    heap: &mut RtHeap,
+    cw: ClonedWord,
+    work: &mut Vec<MatStep>,
+    vals: &mut Vec<Word>,
+) -> bool {
     match cw {
-        ClonedWord::Scalar(w) => vals.push(w),
-        ClonedWord::Rope(s) => vals.push(
-            heap.alloc_rope_utf8(s.as_bytes())
-                .unwrap_or(Word::atom(builtin_atom::ALLOC_FAILED)),
-        ),
-        ClonedWord::Bytes(bs) => vals.push(
-            heap.alloc_bytes(&bs)
-                .unwrap_or(Word::atom(builtin_atom::ALLOC_FAILED)),
-        ),
-        ClonedWord::BigInt { sign, limbs } => vals.push(
-            heap.alloc_bigint(sign, &limbs)
-                .unwrap_or(Word::atom(builtin_atom::ALLOC_FAILED)),
-        ),
+        ClonedWord::Scalar(w) => {
+            vals.push(w);
+            true
+        }
+        ClonedWord::Rope(s) => push_built(vals, heap.alloc_rope_utf8(s.as_bytes())),
+        ClonedWord::Bytes(bs) => push_built(vals, heap.alloc_bytes(&bs)),
+        ClonedWord::BigInt { sign, limbs } => push_built(vals, heap.alloc_bigint(sign, &limbs)),
         ClonedWord::Range(body) => {
             let built = if (body.flags & RANGE_FLAG_OPEN) != 0 {
                 heap.alloc_range_open(body.start, body.step)
@@ -140,19 +149,18 @@ fn push_mat_word(heap: &mut RtHeap, cw: ClonedWord, work: &mut Vec<MatStep>, val
                     (body.flags & RANGE_FLAG_INCLUSIVE) != 0,
                 )
             };
-            vals.push(built.unwrap_or(Word::atom(builtin_atom::ALLOC_FAILED)));
+            push_built(vals, built)
         }
-        ClonedWord::IntervalSet(ivs) => vals.push(
-            heap.alloc_interval_set_normalized(&ivs)
-                .unwrap_or(Word::atom(builtin_atom::ALLOC_FAILED)),
+        ClonedWord::IntervalSet(ivs) => push_built(vals, heap.alloc_interval_set_normalized(&ivs)),
+        ClonedWord::Flat(kind, bits) => push_built(
+            vals,
+            heap.flat_alloc_bits(kind, &bits, bits.len())
+                .map(RtHeap::word_from_ptr),
         ),
-        ClonedWord::Flat(kind, bits) => {
-            vals.push(heap.flat_alloc_bits(kind, &bits, bits.len()).map_or(
-                Word::atom(builtin_atom::ALLOC_FAILED),
-                RtHeap::word_from_ptr,
-            ))
+        compound => {
+            push_mat_compound(compound, work);
+            true
         }
-        compound => push_mat_compound(compound, work),
     }
 }
 

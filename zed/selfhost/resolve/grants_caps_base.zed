@@ -114,9 +114,46 @@ builtin_call_capability(name: Utf8String) -> Capability | #none = if name == "pr
   || name == "heap_alloc_bytes"
   || name == "heap_live_objects" { #capPort("Pmu") } else { #none };
 
+/// Returns `true` when [lbl] names one of the six effect-only `@foreign` qualifier labels.
+///
+/// ## Params
+/// - [lbl]: Resolved argument label text.
+///
+/// ## Returns
+/// `true` for `pure`, `readOnly`, `readsExternal`, `writesExternal`, `orderIndependent`, or `commutes`.
+local is_foreign_effect_label(lbl: Utf8String) -> bool = lbl == "pure"
+  || lbl == "readOnly"
+  || lbl == "readsExternal"
+  || lbl == "writesExternal"
+  || lbl == "orderIndependent"
+  || lbl == "commutes";
+
+/// Returns `true` when `@foreign(...)` carries exclusively effect-qualifier labeled arguments.
+///
+/// Mirrors `is_effect_only_foreign_annot` in `crates/zed-resolve/src/grants_caps.rs`.
+///
+/// ## Params
+/// - [annot]: Annotation AST node.
+/// - [interner]: String interner.
+///
+/// ## Returns
+/// `true` iff [annot] has at least one argument and every argument label is an effect qualifier.
+local is_effect_only_foreign_annot(annot: AstAnnot, interner: StringInterner) -> bool = annot.args.len > 0
+  && loop i {
+    initial .ok = true;
+    while i < annot.args.len && ok;
+    a: AstCallArg = annot.args[i]
+      else #outOfBounds -> AstCallArg(label: #none, value: -1, span: span_synthetic());
+    ok' = match a.label {
+      #none -> false,
+      sym -> is_foreign_effect_label(interner_resolve_or_empty(interner, sym)),
+    };
+  }.ok;
+
 /// Extracts direct capability demands from `@foreign`/`@store`/`@port`/`@capability`/`@requires`.
 ///
-/// Fails closed to `<undecodable>` if the first annotation argument is missing or non-literal.
+/// Fails closed to `<undecodable>` if the first annotation argument is missing or non-literal, and skips
+/// effect-only `@foreign(...)` qualifier annotations.
 ///
 /// ## Params
 /// - [annot]: Annotation AST node.
@@ -133,6 +170,7 @@ collect_annot_caps(
   caps: [DirectCapabilityUse],
 ) -> [DirectCapabilityUse] {
   name = interner_resolve_or_empty(interner, annot.name);
+  eff_only = name == "foreign" && is_effect_only_foreign_annot(annot, interner);
   fail_closed = "<undecodable>";
   decoded: Utf8String | #none = if annot.args.len == 0 { #none } else {
     a0: AstCallArg = annot.args[0]
@@ -145,7 +183,7 @@ collect_annot_caps(
     }
   };
   arg_str = match decoded { #none -> fail_closed, s -> s };
-  if name == "foreign" {
+  if eff_only { caps } else if name == "foreign" {
     caps.push(DirectCapabilityUse(capability: #capForeign(arg_str), span: annot.span))
   } else if name == "store" {
     caps.push(DirectCapabilityUse(capability: #capStore(arg_str), span: annot.span))

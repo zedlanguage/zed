@@ -27,6 +27,8 @@ mod interp_tests;
 #[cfg(test)]
 mod r2_regression_tests;
 #[cfg(test)]
+mod revoke_tests;
+#[cfg(test)]
 mod tests_a15;
 #[cfg(test)]
 mod unit_tests;

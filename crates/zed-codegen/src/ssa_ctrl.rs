@@ -18,7 +18,9 @@ use crate::scalar_ret_lower as sr;
 use crate::ssa_ctrl_branch::{find_gamma_node, lower_gamma_selector};
 use crate::ssa_flat_header_licm::hoist_theta_flat_headers;
 use crate::ssa_lower::{FuncLowerCtx, lower_region, lower_region_outcome};
-use crate::ssa_lower_ext::{emit_direct_call_or_fueled, emit_theta_branch_with_fuel};
+use crate::ssa_lower_ext::{
+    emit_direct_call_or_fueled, emit_theta_branch_with_fuel, ssa_theta_pingpong as pp,
+};
 pub use crate::ssa_ports::emit_port_call;
 use crate::ssa_restitute::{
     emit_else_unhandled_drops, emit_extra_callee_tag_drops, release_discarded_else_body_results,
@@ -165,6 +167,7 @@ pub fn emit_theta<M: Module>(
     let oreprs: Vec<ValRepr> = outputs.iter().map(|&v| fl.mctx.opt.repr(v)).collect();
     let mut iv = fl.vals(inputs);
     let fp_scope = crate::ssa_o15b_push::setup_theta_prealloc(fl, body, inputs, &bp, &mut iv);
+    let pp_scope = pp::enter_outer_pingpong(fl, body, &bp);
     let licm_arr = crate::ssa_flat_licm::hoist_theta_flat_arrays(fl, body);
     let mut_licm = crate::ssa_flat_mut_licm::hoist_theta_mut_flat_headers(fl, body, &bp, &iv);
     let mut licm = hoist_theta_flat_headers(fl, body, &bp, inputs, &iv);
@@ -195,6 +198,7 @@ pub fn emit_theta<M: Module>(
     let (&cond_val, next_carried) =
         crate::need(body_res.split_first(), "theta missing continue pred")?;
     let cond_val = ssa_lower_par_bool::mask_theta_cond_for_cancel(fl, cond_val);
+    pp_scope.recycle_prev_before_backedge(fl);
     emit_theta_branch_with_fuel(
         fl,
         body,
@@ -207,9 +211,9 @@ pub fn emit_theta<M: Module>(
         exit_blk,
     )?;
     fl.builder.seal_block(header_blk);
-
     fl.builder.switch_to_block(exit_blk);
     fl.builder.seal_block(exit_blk);
+    pp_scope.finish_on_exit(fl);
     unpack_block_results(&fl.builder, exit_blk, &oreprs)
 }
 

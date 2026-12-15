@@ -71,7 +71,9 @@ fn prepare(n: usize, mark_cryptosafe: bool) -> Result<Prepared, Box<dyn Error>> 
     // Drop post-middle-end `ddg_ranks` so `module` matches middle-end input.
     module.ddg_ranks.clear();
     if mark_cryptosafe {
-        module.cryptosafe_funcs.push(FuncId(0));
+        for idx in 0..module.funcs.len() {
+            module.cryptosafe_funcs.push(FuncId(idx as u32));
+        }
     }
     let funcs = module.funcs.len();
     assert!(funcs >= n, "expected at least {n} functions, got {funcs}");

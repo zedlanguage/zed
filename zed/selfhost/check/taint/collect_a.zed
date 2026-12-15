@@ -12,6 +12,8 @@ import check.taint.lattice_a.{TaintSet, taint_set_clean};
 
 import check.taint.param_flow_a.{PatFlowBind};
 
+import check.taint.remap_ctrl.{seed_remap_pat_flow_binds};
+
 import check.taint.sink_demand_a.{method_receiver_sentinel_sym};
 
 import check.taint.sink_flow.{TaintBuilder, taint_builder_intern_node_with_parent};
@@ -471,5 +473,6 @@ collect_pat_flow_binds(b: TaintBuilder, expr: Expr, owner_nid: int | #none) -> T
       }.c;
     }.cur
   },
+  #remap(r) -> seed_remap_pat_flow_binds(b, r, owner_nid),
   _ -> b,
 };

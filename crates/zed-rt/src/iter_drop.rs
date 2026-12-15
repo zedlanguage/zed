@@ -119,7 +119,9 @@ impl DropBackend for MutDropBackend<'_> {
     }
     #[inline]
     fn free_dead_node(&mut self, ptr: NonNull<RcHeader>, tag: ObjTag, layout: Layout) {
-        if self.0.try_recycle_tuple2_slab_mut(ptr) {
+        if self.0.try_recycle_tuple2_slab_mut(ptr)
+            || self.0.flat_slab.try_recycle(ptr, tag, layout.size())
+        {
             return;
         }
         let recycle = tag == ObjTag::Tuple
@@ -185,11 +187,12 @@ impl DropFrameChain for DropQueueFrame<'_> {
 fn free_acyclic_leaf<B: DropBackend>(
     backend: &mut B,
     ptr: NonNull<RcHeader>,
+    tag: ObjTag,
     layout: Layout,
     telemetry: &mut DropTelemetry,
 ) {
     let bytes = layout.size() as u64;
-    dealloc_dead_node(ptr, layout);
+    backend.free_dead_node(ptr, tag, layout);
     backend.record_free(bytes);
     telemetry.freed_objects += 1;
     telemetry.freed_bytes += bytes;
@@ -209,7 +212,7 @@ fn handle_child_word<B: DropBackend>(
         return Ok(());
     };
     if !layout_on_cycle(child_tag) {
-        free_acyclic_leaf(backend, child, child_layout, telemetry);
+        free_acyclic_leaf(backend, child, child_tag, child_layout, telemetry);
         return Ok(());
     }
     if child_tag == frame.kind {
@@ -361,7 +364,7 @@ fn drop_root_ptr<B: DropBackend>(
         return Ok(());
     };
     if !layout_on_cycle(tag) {
-        free_acyclic_leaf(backend, ptr, layout, telemetry);
+        free_acyclic_leaf(backend, ptr, tag, layout, telemetry);
         return Ok(());
     }
     drop_frame(backend, ptr, tag, layout, None, 1, telemetry)
@@ -438,7 +441,7 @@ impl RtHeap {
             return Ok(());
         };
         if !layout_on_cycle(child_tag) {
-            free_acyclic_leaf(&mut backend, child, child_layout, telemetry);
+            free_acyclic_leaf(&mut backend, child, child_tag, child_layout, telemetry);
         } else {
             queue.push_dead(child);
         }

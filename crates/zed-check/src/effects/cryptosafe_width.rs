@@ -22,8 +22,7 @@ use crate::env::TypeEnv;
 use crate::lit::eval_const_int;
 
 use super::{
-    CryptoCtx, CryptoScan, collect_cryptosafe_and_secrets, expr_depends_on_secret,
-    propagate_secret_defs,
+    CryptoCtx, CryptoScan, collect_cryptosafe_and_secrets, expr_secret_mask, propagate_secret_defs,
 };
 
 /// Permanent diagnostic code for secret-dependent `@cryptosafe` `int` operations
@@ -84,7 +83,7 @@ pub(in super::super) fn check_cryptosafe_int_width(
         if scan.cryptosafe_exprs.is_empty() {
             return;
         }
-        propagate_secret_defs(ast, resolved, &mut scan);
+        propagate_secret_defs(&ctx, &ctx.env.effects.dead_branches, &mut scan);
 
         let mut bind_map = FastHashMap::default();
         for &(def_id, rhs) in &scan.bind_rhss {
@@ -93,7 +92,7 @@ pub(in super::super) fn check_cryptosafe_int_width(
             }
         }
 
-        let mut ordered: Vec<ExprId> = scan.cryptosafe_exprs.iter().copied().collect();
+        let mut ordered: Vec<ExprId> = scan.cryptosafe_exprs.keys().copied().collect();
         ordered.sort_by_key(|e| {
             ast.expr_span(*e).map_or((0, 0, e.0), |s| {
                 (s.end.0.saturating_sub(s.start.0), s.start.0, e.0)
@@ -125,7 +124,7 @@ fn collect_offender_spans(
     expr_bounds: &DenseMap<u32, IntBound>,
     ordered: &[ExprId],
 ) -> Vec<Span> {
-    let mut sec_memo: DenseMap<u32, bool> = DenseMap::new();
+    let mut sec_memo: DenseMap<u32, u64> = DenseMap::new();
     let mut reported: FastHashSet<ExprId> = FastHashSet::default();
     let mut spans = Vec::new();
     let mut kids = Vec::new();
@@ -133,8 +132,9 @@ fn collect_offender_spans(
         if !is_checked_int_op(ctx.ast, ctx.interner, eid) || !expr_is_int_carrier(ctx.env, eid) {
             continue;
         }
+        let cs_mask = scan.cryptosafe_exprs.get(&eid).copied().unwrap_or(0);
         if expr_bounds.get(eid.0).copied() != Some(IntBound::Top)
-            || !expr_depends_on_secret(ctx.ast, ctx.resolved, scan, eid, &mut sec_memo)
+            || (expr_secret_mask(ctx.ast, ctx.resolved, scan, eid, &mut sec_memo) & cs_mask) == 0
         {
             continue;
         }

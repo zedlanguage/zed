@@ -65,6 +65,7 @@ impl TempBenchDir {
             "net/router.zed",
             "net/hpack_huffman.zed",
             "net/hpack.zed",
+            "net/http2_helpers.zed",
             "net/http2.zed",
             "net/quic_frame.zed",
             "net/qpack_static.zed",

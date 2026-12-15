@@ -10,6 +10,7 @@
 mod binary;
 mod bitfield;
 mod decode;
+mod memo;
 mod parse;
 mod parse_step;
 mod print;

@@ -15,6 +15,9 @@
 //! transparently promotes the array to a persistent vector (see [`RtHeap::flat_set`] /
 //! [`RtHeap::flat_push`]).
 
+#[path = "flat_slab.rs"]
+pub(crate) mod flat_slab;
+
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicU64;
 
@@ -368,6 +371,17 @@ impl RtHeap {
         let Some(kind) = items.first().and_then(|&w| FlatKind::of_word(w)) else {
             return Ok(None);
         };
+        if items.len() <= flat_slab::FLAT_SLAB_MAX_CAP as usize {
+            let mut stack = [0u64; flat_slab::FLAT_SLAB_MAX_CAP as usize];
+            for (dst, &w) in stack.iter_mut().zip(items.iter()) {
+                let Some(b) = kind.bits_of(w) else {
+                    return Ok(None);
+                };
+                *dst = b;
+            }
+            let ptr = self.flat_alloc_bits(kind, &stack[..items.len()], items.len())?;
+            return Ok(Some(Self::word_from_ptr(ptr)));
+        }
         let mut bits = Vec::with_capacity(items.len());
         for &w in items {
             let Some(b) = kind.bits_of(w) else {

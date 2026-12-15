@@ -271,6 +271,7 @@ impl<'a> TaintBuilder<'a> {
     pub(super) fn bind_stmt_locals(
         &mut self,
         sid: StmtId,
+        cur_pc: &TaintVal,
         expr_vals: &DenseMap<u32, TaintVal>,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
@@ -288,6 +289,7 @@ impl<'a> TaintBuilder<'a> {
                     value,
                     sp,
                     &[],
+                    cur_pc,
                     expr_vals,
                     locals,
                     local_by_name,
@@ -296,44 +298,23 @@ impl<'a> TaintBuilder<'a> {
                     call_chains,
                 );
             }
-            Some(Stmt::Initial { target, value, .. }) => {
-                let tv = expr_vals.get(value.0).cloned().unwrap_or(TaintVal::CLEAN);
-                self.bind_initial_target(
-                    target,
-                    *value,
+            Some(Stmt::Initial { .. } | Stmt::IndexedDef { .. } | Stmt::Push { .. }) => {
+                self.bind_stmt_non_decl_local(
+                    sid,
                     sp,
-                    &tv,
+                    cur_pc,
+                    expr_vals,
                     locals,
                     local_by_name,
                     closure_envs,
                     call_chains,
                 );
             }
-            Some(Stmt::IndexedDef {
-                name,
-                keys,
-                value,
-                boundaries,
-                ..
-            }) => {
-                let tv = self.eval_indexed_local_val(keys, *value, boundaries, expr_vals);
-                if let Some(&d) = self.binder_defs.get(&(*name, sp)) {
-                    self.record_local_capture_flow(d, &tv);
-                    self.insert_local_taint(d, tv, true, locals, local_by_name);
-                    closure_envs.copy_expr_to_local(&mut self.env_arena, *value, d);
-                    call_chains.copy_expr_to_local(*value, d);
-                }
-            }
-            Some(Stmt::Push { target, value }) => {
-                let tv = expr_vals.get(value.0).cloned().unwrap_or(TaintVal::CLEAN);
-                if let Some(&sym) = target.path.first() {
-                    self.propagate_primed_sym(sym, &tv, locals, local_by_name);
-                }
-            }
             Some(&Stmt::Decl(did)) => {
                 self.bind_stmt_decl_local(
                     did,
                     sp,
+                    cur_pc,
                     expr_vals,
                     locals,
                     local_by_name,
@@ -354,6 +335,7 @@ impl<'a> TaintBuilder<'a> {
         &mut self,
         mut did: DeclId,
         sp: Span,
+        cur_pc: &TaintVal,
         expr_vals: &DenseMap<u32, TaintVal>,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
@@ -375,12 +357,23 @@ impl<'a> TaintBuilder<'a> {
                     value,
                     dsp,
                     &decl_defs,
+                    cur_pc,
                     expr_vals,
                     locals,
                     local_by_name,
                     param_paths,
                     closure_envs,
                     call_chains,
+                );
+            }
+            Some(Decl::Push { target, value }) => {
+                self.propagate_push_primed(
+                    target,
+                    *value,
+                    cur_pc,
+                    expr_vals,
+                    locals,
+                    local_by_name,
                 );
             }
             Some(Decl::IndexedDef {
@@ -395,12 +388,15 @@ impl<'a> TaintBuilder<'a> {
                     .resolved
                     .decl_def(did)
                     .or_else(|| self.binder_defs.get(&(*name, dsp)).copied());
-                if let Some(d) = d {
-                    self.record_local_capture_flow(d, &tv);
-                    self.insert_local_taint(d, tv, true, locals, local_by_name);
-                    closure_envs.copy_expr_to_local(&mut self.env_arena, *value, d);
-                    call_chains.copy_expr_to_local(*value, d);
-                }
+                self.record_indexed_def_id(
+                    d,
+                    *value,
+                    tv,
+                    locals,
+                    local_by_name,
+                    closure_envs,
+                    call_chains,
+                );
             }
             _ => {}
         }
@@ -416,6 +412,7 @@ impl<'a> TaintBuilder<'a> {
         value: ExprId,
         sp: Span,
         decl_defs: &[DefId],
+        cur_pc: &TaintVal,
         expr_vals: &DenseMap<u32, TaintVal>,
         locals: &mut FastHashMap<DefId, TaintVal>,
         local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
@@ -453,7 +450,8 @@ impl<'a> TaintBuilder<'a> {
                     self.record_local_capture_flow(d, &next_tv);
                     self.insert_local_taint(d, next_tv, true, locals, local_by_name);
                 }
-                self.propagate_primed_sym(*sym, &tv, locals, local_by_name);
+                let primed_tv = tv.join(cur_pc);
+                self.propagate_primed_sym(*sym, &primed_tv, locals, local_by_name);
             }
         }
     }

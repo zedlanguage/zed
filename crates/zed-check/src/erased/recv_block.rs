@@ -382,6 +382,7 @@ pub(super) fn step_ret_origin(
             }
             ret_kids.push(*body);
         }
+        Expr::Remap(r) => r.for_each_child_expr(|c| ret_kids.push(c)),
         Expr::Annotated { expr: inner, .. }
         | Expr::WithFacet { base: inner, .. }
         | Expr::Without { base: inner, .. } => ret_kids.push(*inner),

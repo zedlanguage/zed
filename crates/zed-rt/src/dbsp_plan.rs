@@ -368,8 +368,8 @@ fn validate_op(b: &DbspPlanBuilder, op: PlanOp) -> Result<(), DbspError> {
         PlanOp::Negate { src } | PlanOp::Distinct { src } => b.check_src(src),
         PlanOp::Delay { src, depth: n } | PlanOp::WaveWindow { src, width: n } => {
             b.check_src(src)?;
-            if n == 0 {
-                return Err(invalid("delay depth and window width must be >= 1"));
+            if n == 0 || n > crate::dbsp_delay::MAX_DELAY_DEPTH {
+                return Err(invalid("delay depth and window width must be in 1..=65536"));
             }
             Ok(())
         }
@@ -432,5 +432,29 @@ mod tests {
         assert_eq!(PlanNode(3).index(), 3);
         assert_eq!(InputPort(1).index(), 1);
         assert_eq!(OutputPort(2).index(), 2);
+
+        let mut b2 = DbspPlanBuilder::new();
+        let src = b2.input("in0").unwrap_or(PlanNode(0));
+        assert!(
+            b2.push(PlanOp::Delay {
+                src,
+                depth: crate::dbsp_delay::MAX_DELAY_DEPTH,
+            })
+            .is_ok()
+        );
+        assert!(
+            b2.push(PlanOp::Delay {
+                src,
+                depth: crate::dbsp_delay::MAX_DELAY_DEPTH + 1,
+            })
+            .is_err()
+        );
+        assert!(
+            b2.push(PlanOp::WaveWindow {
+                src,
+                width: crate::dbsp_delay::MAX_DELAY_DEPTH + 1,
+            })
+            .is_err()
+        );
     }
 }

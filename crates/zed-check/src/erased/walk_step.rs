@@ -20,7 +20,7 @@ use super::walk::{
     check_field_read, check_impure_name_use, expr_callable_origin, infer_receiver_kind,
     infer_receiver_struct, push_annot_tasks, push_call_arg, push_expr_with_target, push_index_keys,
     push_indexed_def_tasks, push_push_stmt_tasks, push_scoped_params, step_bind_targets, step_call,
-    step_method_call, step_record_fields,
+    step_method_call, step_record_fields, step_remap_expr,
 };
 
 pub(super) fn step_expr(
@@ -243,6 +243,7 @@ fn step_expr_control(
             stack.push(WalkTask::Expr(*scrutinee, ctx));
         }
         Expr::For { gens, guard, body } => step_for_expr(stack, gens, *guard, *body, ctx),
+        Expr::Remap(r) => step_remap_expr(state, stack, r, ctx),
         Expr::Loop { step_var, body } => {
             stack.push(WalkTask::PopScope);
             stack.push(WalkTask::Expr(*body, ctx));
@@ -267,7 +268,6 @@ fn step_expr_control(
             push_annot_tasks(stack, annots, state.interner, ctx);
             push_expr_with_target(stack, *expr, inner_ctx, target);
         }
-        Expr::Remap(r) => r.for_each_child_expr_rev(|c| stack.push(WalkTask::Expr(c, ctx))),
         _ => {}
     }
 }

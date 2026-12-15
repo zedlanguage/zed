@@ -325,6 +325,36 @@ make_build_plan_with_policy(args: BuildArgs, base_policy: RuntimePolicy) -> #ok(
   }
 }
 
+/// Applies manifest-resolved [RuntimePolicy] and `--verify-pins` checks across builds.
+///
+/// Mirrors unified workspace policy & pin enforcement in `cmd_build_pkg`.
+///
+/// ## Params
+/// - [args]: Parsed [BuildArgs].
+/// - [eff_target]: Resolved target from [resolve_build_target].
+/// - [base_policy]: Manifest-derived base [RuntimePolicy].
+/// - [verify_pins]: Whether `--verify-pins` was passed.
+/// - [has_manifest]: Whether the entry file belongs to a `zed.toml` package.
+/// - [pins_verified]: Whether `zed.pins` verification succeeded.
+///
+/// ## Returns
+/// `#ok(BuildPlanConfig)` with manifest policy enforced, or `#err(reason)`.
+plan_cpu_tiers_build_with_policy(
+  args: BuildArgs,
+  eff_target: Utf8String | #none,
+  base_policy: RuntimePolicy,
+  verify_pins: bool,
+  has_manifest: bool,
+  pins_verified: bool,
+) -> #ok(BuildPlanConfig) | #err(Utf8String) = match validate_cpu_tiers_target(args.cpu_tiers, eff_target) {
+  #err(e) -> #err(e),
+  #ok(_) -> if args.output == "" { #err("missing required `-o <output>` path") } else if verify_pins
+    && !has_manifest { #err("pin verification requires a package entry") } else if verify_pins
+    && !pins_verified { #err("pin verification failed against `zed.pins`") } else {
+    make_build_plan_with_policy(args, base_policy)
+  },
+};
+
 /// Resolves the effective [RuntimePolicy] for `zedc run` from manifest policy and [port] overrides.
 ///
 /// Mirrors `resolve_run_policy` invocation in `cmd_run_pkg`.

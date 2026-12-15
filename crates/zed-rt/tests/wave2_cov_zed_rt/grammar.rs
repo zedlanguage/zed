@@ -753,16 +753,16 @@ fn binary_parse_and_serialize_cover_all_scalars_endian_length_tagged_and_errors(
         (27, RtGrammarVal::Int(0x55AA)),
         (28, RtGrammarVal::Record(vec![(1, RtGrammarVal::Int(33))])),
     ]);
-    let RtGrammarOutcome::Ok(RtGrammarVal::Bytes(wire)) = serialize_bytes(&prog, 1, &pkt_rec)
-    else {
+    let ser_out = serialize_bytes(&prog, 1, &pkt_rec);
+    let RtGrammarOutcome::Ok(RtGrammarVal::Bytes(wire)) = &ser_out else {
         assert!(matches!(
-            serialize_bytes(&prog, 1, &pkt_rec),
+            ser_out,
             RtGrammarOutcome::Ok(RtGrammarVal::Bytes(_))
         ));
         return;
     };
-    let parsed = parse_bytes(&prog, 1, &wire);
-    let RtGrammarOutcome::Ok(RtGrammarVal::Record(fields)) = parsed else {
+    let parsed = parse_bytes(&prog, 1, wire);
+    let RtGrammarOutcome::Ok(RtGrammarVal::Record(fields)) = &parsed else {
         assert!(matches!(parsed, RtGrammarOutcome::Ok(_)));
         return;
     };
@@ -1444,8 +1444,9 @@ fn cov_bitfield_decode_parse_print_and_error_paths() {
         (4, RtGrammarVal::Int(0x55)),
         (5, RtGrammarVal::Int(-42)),
     ]);
-    let wire = match serialize_bytes(&prog, 0, &sample) {
-        RtGrammarOutcome::Ok(RtGrammarVal::Bytes(w)) => w,
+    let ser_bf = serialize_bytes(&prog, 0, &sample);
+    let wire = match &ser_bf {
+        RtGrammarOutcome::Ok(RtGrammarVal::Bytes(w)) => w.clone(),
         other => {
             assert!(
                 matches!(other, RtGrammarOutcome::Ok(RtGrammarVal::Bytes(_))),

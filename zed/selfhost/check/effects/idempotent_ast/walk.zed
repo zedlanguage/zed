@@ -197,6 +197,20 @@ local enter_expr(ctx: IdempBodyCtx, eid: ExprId, stack: [WalkItem]) -> [WalkItem
         match ef.gens[0] { #outOfBounds -> s4, first -> s4.push(#enter(first.iter)) }
       } else { s4 }
     },
+    #remap(r) -> {
+      s1 = s0.push(#leaveLoop);
+      s2 = match r.reducer { #none -> s1, red -> s1.push(#enter(red)) };
+      s3 = s2.push(#enter(r.out_val));
+      s4 = loop {
+        initial i = r.out_keys.len;
+        initial .sk = s3;
+        while i > 0;
+        ni = i - 1;
+        sk' = match r.out_keys[ni] { #outOfBounds -> sk, k -> sk.push(#enter(k.expr)) };
+        i' = ni;
+      }.sk;
+      s4.push(#enterLoop).push(#enter(r.source))
+    },
     other -> {
       kids = push_non_block_children(other, []);
       loop {

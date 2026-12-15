@@ -1,0 +1,173 @@
+//! Whole-module interprocedural `Array(Int)` / `Array(Array(Int))` element-interval propagation (`O(V + E)`
+//! per bounded round).
+//!
+//! Mirrors: crates/zed-opt/src/interproc_arr_domain.rs
+//!
+//! Mirrors: crates/zed-opt/src/interproc_arr_domain_tests.rs
+//!
+//! ## Invariants
+//! - Propagates provable element intervals across direct `Apply` calls only for closed-world `local`
+//!   functions (`!exported && !is_entry && !is_cryptosafe`).
+//! - Refines pure `ZirType::Int` `EdgeFact.domain` only when `from_arr == true` and the proved closed
+//!   interval fits completely within signed 64-bit integer range `[I64_MIN, I64_MAX]`.
+//! - Leaves `@cryptosafe` functions, exported functions, and overflowing `BigInt` intervals untouched.
+
+import opt.int_interval_prop.{IntInterval, interval_fits_i64};
+
+import opt.interproc_arr_domain_eval.{
+  ArrIv,
+  OptArrIv,
+  OptIntIv,
+  ValFacts,
+  eval_array_get_int,
+  opt_arr_iv_join,
+  val_facts_join,
+  val_facts_top,
+  verify_interproc_arr_domain_eval,
+};
+
+/// Maximum interprocedural propagation rounds across the module call graph.
+MAX_INTERPROC_ROUNDS: int = 4;
+
+/// Summary of interprocedural array-element domain refinement (`zed_opt::InterprocArrDomainReport`).
+///
+/// ## Fields
+/// - [domains_refined]: Number of pure `ZirType::Int` values whose `EdgeFact.domain` was narrowed to `i64`.
+struct InterprocArrDomainReport { domains_refined: int }
+
+/// Creates a zero-initialized [InterprocArrDomainReport].
+///
+/// ## Returns
+/// Empty [InterprocArrDomainReport].
+interproc_arr_domain_report_empty() -> InterprocArrDomainReport = InterprocArrDomainReport(
+  domains_refined: 0,
+);
+
+/// Returns `true` iff at least one `EdgeFact.domain` was refined.
+///
+/// ## Params
+/// - [rep]: Summary report to inspect.
+///
+/// ## Returns
+/// `true` when `rep.domains_refined > 0`.
+interproc_arr_domain_changed(rep: InterprocArrDomainReport) -> bool = rep.domains_refined > 0;
+
+/// Returns `true` iff a function with flags ([exported], [is_entry], [is_cryptosafe]) is a closed-world local
+/// helper eligible for call-site parameter joining.
+///
+/// ## Params
+/// - [exported]: Whether the function is exported.
+/// - [is_entry]: Whether the function is the module entry point.
+/// - [is_cryptosafe]: Whether the function is tagged `@cryptosafe`.
+///
+/// ## Returns
+/// `true` iff all callers are visible within the module and constant-time guards do not apply.
+is_closed_world_helper(exported: bool, is_entry: bool, is_cryptosafe: bool) -> bool = !exported
+  && !is_entry
+  && !is_cryptosafe;
+
+/// Joins argument [ValFacts] across all direct call sites to a closed-world local helper.
+///
+/// ## Params
+/// - [call_args]: Non-empty list of argument [ValFacts] observed at each direct call site.
+///
+/// ## Returns
+/// Joined parameter [ValFacts] across all call sites, or [val_facts_top] if [call_args] is empty.
+join_callsite_arg_facts(call_args: [ValFacts]) -> ValFacts {
+  if call_args.len == 0 { val_facts_top() } else {
+    first = call_args[0] else #outOfBounds -> val_facts_top();
+    loop i {
+      initial acc: ValFacts = first;
+      while i < call_args.len;
+      next = call_args[i] else #outOfBounds -> val_facts_top();
+      acc' = val_facts_join(acc, next);
+      acc'
+    }
+  }
+}
+
+/// Checks whether a candidate value with [facts] should have its `EdgeFact.domain` refined to signed `i64`.
+///
+/// ## Params
+/// - [in_crypto]: `true` when the value belongs to a `@cryptosafe` function.
+/// - [is_pure_int]: `true` when the value has pure `ZirType::Int` edge facts.
+/// - [has_existing_domain]: `true` when the value already carries an `EdgeFact.domain`.
+/// - [facts]: Computed [ValFacts] for the value.
+///
+/// ## Returns
+/// `#some(iv)` when [facts] proves a closed signed `i64` interval from a bounded array load, else `#none`.
+try_refine_int_domain(
+  in_crypto: bool,
+  is_pure_int: bool,
+  has_existing_domain: bool,
+  facts: ValFacts,
+) -> OptIntIv {
+  if in_crypto || !is_pure_int || has_existing_domain || !facts.from_arr { #none } else {
+    match facts.int_iv { #some(iv) -> if interval_fits_i64(iv) then #some(iv) else #none, #none -> #none }
+  }
+}
+
+/// Propagates depth-2 `[[int]]` element bounds from call sites into a closed-world local helper and counts
+/// refined pure `int` `ArrayGet` results.
+///
+/// ## Params
+/// - [exported]: Whether the helper is exported.
+/// - [is_entry]: Whether the helper is the module entry point.
+/// - [is_cryptosafe]: Whether the helper is tagged `@cryptosafe`.
+/// - [call_args]: Matrix argument [ValFacts] at every direct call site.
+///
+/// ## Returns
+/// [InterprocArrDomainReport] with `domains_refined = 1` iff the inner `ArrayGet` refines to `i64`.
+propagate_helper_mat_load(
+  exported: bool,
+  is_entry: bool,
+  is_cryptosafe: bool,
+  call_args: [ValFacts],
+) -> InterprocArrDomainReport {
+  if !is_closed_world_helper(exported, is_entry, is_cryptosafe) { interproc_arr_domain_report_empty() } else {
+    param_f = join_callsite_arg_facts(call_args);
+    row_arr1 = param_f.arr2;
+    elem_f = eval_array_get_int(row_arr1, #none);
+    match try_refine_int_domain(is_cryptosafe, true, false, elem_f) {
+      #some(_) -> InterprocArrDomainReport(domains_refined: 1),
+      #none -> interproc_arr_domain_report_empty(),
+    }
+  }
+}
+
+/// Self-test verifying closed-world interprocedural `[[int]]` propagation, overflow bailout, and
+/// `@cryptosafe` / exported guards.
+///
+/// ## Returns
+/// `true` iff all interprocedural propagation and eval invariants pass.
+verify_interproc_arr_domain() -> bool {
+  c1 = ValFacts(
+    int_iv: #none,
+    arr1: #none,
+    arr2: #some(#bounded(IntInterval(lo: 0, hi: 255))),
+    from_arr: false,
+  );
+  c2 = ValFacts(
+    int_iv: #none,
+    arr1: #none,
+    arr2: #some(#bounded(IntInterval(lo: -10, hi: 500))),
+    from_arr: false,
+  );
+  c_big = ValFacts(
+    int_iv: #none,
+    arr1: #none,
+    arr2: #some(#bounded(IntInterval(lo: 0, hi: 9223372036854775808))),
+    from_arr: false,
+  );
+  r_ok = propagate_helper_mat_load(false, false, false, [c1, c2]);
+  r_exp = propagate_helper_mat_load(true, false, false, [c1, c2]);
+  r_crypto = propagate_helper_mat_load(false, false, true, [c1, c2]);
+  r_big = propagate_helper_mat_load(false, false, false, [c1, c_big]);
+  r_mixed = propagate_helper_mat_load(false, false, false, [c1, val_facts_top()]);
+  verify_interproc_arr_domain_eval()
+    && interproc_arr_domain_changed(r_ok)
+    && !interproc_arr_domain_changed(r_exp)
+    && !interproc_arr_domain_changed(r_crypto)
+    && !interproc_arr_domain_changed(r_big)
+    && !interproc_arr_domain_changed(r_mixed)
+}
