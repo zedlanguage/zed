@@ -23,7 +23,7 @@ import resolve.deps.ast_decl.{
 
 import resolve.deps.ast_expr.{AstExpr};
 
-import resolve.deps.ast_ops.{SyntaxMode};
+import resolve.deps.ast_ops.{AstParam, SyntaxMode};
 
 import resolve.deps.ast_stmt.{AstBracketRefineItem, AstStmt, AstTypeWhereRefine};
 
@@ -60,6 +60,9 @@ import span.types.{Span, span_synthetic};
 /// - [any_payload_atoms]: Set of `TypeId`s tagged `is_any_payload_atom`.
 /// - [array_dims_map]: Side map from `TypeId` to `AstArrayDim` list.
 /// - [arrow_upper_map]: Side map from `TypeId` to upper domain bound `TypeId`.
+/// - [expr_param_pats]: Side map from `(expr_id, param_idx)` to destructuring `PatId`.
+/// - [decl_param_pats]: Side map from `(decl_id, param_idx)` to destructuring `PatId`.
+/// - [erased_params]: Set of `(file, start, end)` spans for `@erased` parameters.
 struct AstArena {
   syntax_mode: SyntaxMode,
   decls: [AstDecl],
@@ -87,6 +90,7 @@ struct AstArena {
   arrow_upper_map: Map(int, int),
   expr_param_pats: Map(int, int),
   decl_param_pats: Map(int, int),
+  erased_params: Set((int, int, int)),
 }
 
 /// Constructs an empty [AstArena] with [mode].
@@ -123,6 +127,7 @@ ast_arena_new(mode: SyntaxMode) -> AstArena = AstArena(
   arrow_upper_map: Map(),
   expr_param_pats: Map(),
   decl_param_pats: Map(),
+  erased_params: Set(),
 );
 
 /// Appends [decl] with [span] into [arena], returning `(updated_arena, decl_id)`.
@@ -329,6 +334,19 @@ ast_decl_param_pat(arena: AstArena, decl_id: int, param_idx: int) -> int = arena
   param_pat_key(decl_id, param_idx),
 )
   else #notFound -> -1;
+
+/// Packs [s] into a `(file, start, end)` tuple key for `erased_params`.
+local param_span_key(s: Span) -> (int, int, int) = (s.file.raw, s.start.raw, s.end.raw);
+
+/// Marks parameter [span] as `@erased` in [arena].
+ast_mark_erased_param(arena: AstArena, span: Span) -> AstArena = arena with {
+  erased_params = arena.erased_params.insert(param_span_key(span)),
+};
+
+/// Reports whether parameter [p] was marked `@erased` in [arena].
+ast_is_erased_param(arena: AstArena, p: AstParam) -> bool = arena.erased_params.contains(
+  param_span_key(p.span),
+);
 
 /// Inherited interface field binding flattened across `import BaseInterface;` members.
 struct AstInheritedIfaceField { name: SymId, ty: int, span: Span }

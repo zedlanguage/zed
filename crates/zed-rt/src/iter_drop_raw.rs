@@ -186,6 +186,16 @@ pub(crate) fn read_indexed_child_word(
     }
 }
 
+#[inline]
+const fn inline_children(words: [Word; 4], len: usize) -> ChildSource {
+    ChildSource::Inline { words, len }
+}
+
+#[inline]
+const fn indexed_children(kind: IndexedKind, len: usize) -> ChildSource {
+    ChildSource::Indexed { kind, len }
+}
+
 /// Extracts a stack-only child descriptor for `ptr` based on its immutable `tag`.
 pub(crate) fn extract_child_source(ptr: NonNull<RcHeader>, tag: ObjTag) -> ChildSource {
     let u = Word::unit();
@@ -196,79 +206,56 @@ pub(crate) fn extract_child_source(ptr: NonNull<RcHeader>, tag: ObjTag) -> Child
         | ObjTag::Range
         | ObjTag::IntervalSet
         | ObjTag::FlatI64
-        | ObjTag::FlatF64 => ChildSource::Inline {
-            words: [u, u, u, u],
-            len: 0,
-        },
-        ObjTag::AtomPayload | ObjTag::PMap | ObjTag::PSet | ObjTag::PamSeq => ChildSource::Inline {
-            words: [read_inline_word(ptr, 0), u, u, u],
-            len: 1,
-        },
+        | ObjTag::FlatF64 => inline_children([u, u, u, u], 0),
+        ObjTag::AtomPayload | ObjTag::PMap | ObjTag::PSet | ObjTag::PamSeq => {
+            inline_children([read_inline_word(ptr, 0), u, u, u], 1)
+        }
         ObjTag::BytesSlice => {
             let body = read_payload_copy::<BytesSliceBody>(ptr);
-            ChildSource::Inline {
-                words: [body.buf, u, u, u],
-                len: 1,
-            }
+            inline_children([body.buf, u, u, u], 1)
         }
         ObjTag::RopeConcat => {
             let body = read_payload_copy::<RopeConcatBody>(ptr);
-            ChildSource::Inline {
-                words: [body.left, body.right, u, u],
-                len: 2,
-            }
+            inline_children([body.left, body.right, u, u], 2)
         }
         ObjTag::PVecRoot => {
             let body = read_payload_copy::<PVecRootBody>(ptr);
-            ChildSource::Inline {
-                words: [body.root, body.tail, u, u],
-                len: 2,
-            }
+            inline_children([body.root, body.tail, u, u], 2)
         }
         ObjTag::PamSeqNode => {
             let body = read_payload_copy::<PamSeqNodeBody>(ptr);
-            ChildSource::Inline {
-                words: [body.val, body.left, body.right, u],
-                len: 3,
-            }
+            inline_children([body.val, body.left, body.right, u], 3)
         }
         ObjTag::PMapNode => {
             let body = read_payload_copy::<PMapNodeBody>(ptr);
-            ChildSource::Inline {
-                words: [body.key, body.val, body.left, body.right],
-                len: 4,
-            }
+            inline_children([body.key, body.val, body.left, body.right], 4)
         }
         ObjTag::Tuple => {
             let len = RtHeap::header_len_raw(ptr) as usize;
             if len == 2 {
-                ChildSource::Inline {
-                    words: [read_inline_word(ptr, 0), read_inline_word(ptr, 1), u, u],
-                    len: 2,
-                }
+                inline_children(
+                    [read_inline_word(ptr, 0), read_inline_word(ptr, 1), u, u],
+                    2,
+                )
             } else {
-                ChildSource::Indexed {
-                    kind: IndexedKind::Words,
-                    len,
-                }
+                indexed_children(IndexedKind::Words, len)
             }
         }
-        ObjTag::Array | ObjTag::PVecNode => ChildSource::Indexed {
-            kind: IndexedKind::Words,
-            len: RtHeap::header_len_raw(ptr) as usize,
-        },
-        ObjTag::Closure => ChildSource::Indexed {
-            kind: IndexedKind::ClosureCaptures,
-            len: RtHeap::header_len_raw(ptr) as usize,
-        },
-        ObjTag::Record => ChildSource::Indexed {
-            kind: IndexedKind::RecordFields,
-            len: RtHeap::header_len_raw(ptr) as usize,
-        },
-        ObjTag::FlatMap => ChildSource::Indexed {
-            kind: IndexedKind::FlatMapSlots,
-            len: (RtHeap::header_cap_raw(ptr) as usize).saturating_mul(2),
-        },
+        ObjTag::Array | ObjTag::PVecNode => {
+            indexed_children(IndexedKind::Words, RtHeap::header_len_raw(ptr) as usize)
+        }
+        ObjTag::Closure => indexed_children(
+            IndexedKind::ClosureCaptures,
+            RtHeap::header_len_raw(ptr) as usize,
+        ),
+        ObjTag::Record => indexed_children(
+            IndexedKind::RecordFields,
+            RtHeap::header_len_raw(ptr) as usize,
+        ),
+        ObjTag::FlatMap => indexed_children(
+            IndexedKind::FlatMapSlots,
+            (RtHeap::header_cap_raw(ptr) as usize).saturating_mul(2),
+        ),
     }
 }
 
@@ -426,7 +413,7 @@ pub(crate) fn try_drop_shallow_tuple2_raw(ptr: NonNull<RcHeader>) -> bool {
         let rc0 = match p0 {
             Some(c) => {
                 let r = c.as_ref().refcount.load(Ordering::Relaxed);
-                if r < 2 || r == RC_FRAME_IMMORTAL || rc_is_atomic(r) {
+                if !is_shared_nonatomic_heap_rc(r, 2) {
                     return false;
                 }
                 r
@@ -437,7 +424,7 @@ pub(crate) fn try_drop_shallow_tuple2_raw(ptr: NonNull<RcHeader>) -> bool {
             Some(c) => {
                 let r = c.as_ref().refcount.load(Ordering::Relaxed);
                 let min_r = if p0 == p1 { 3 } else { 2 };
-                if r < min_r || r == RC_FRAME_IMMORTAL || rc_is_atomic(r) {
+                if !is_shared_nonatomic_heap_rc(r, min_r) {
                     return false;
                 }
                 r
@@ -453,6 +440,11 @@ pub(crate) fn try_drop_shallow_tuple2_raw(ptr: NonNull<RcHeader>) -> bool {
         }
         true
     }
+}
+
+#[inline]
+const fn is_shared_nonatomic_heap_rc(raw: u64, min_rc: u64) -> bool {
+    raw >= min_rc && raw != RC_FRAME_IMMORTAL && !rc_is_atomic(raw)
 }
 
 #[inline]

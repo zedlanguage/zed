@@ -12,8 +12,11 @@ use zed_syntax::ast::{AstArena, BinOp, Expr, ExprId, StmtId, UnaryOp};
 use super::variant_extract::{
     CondKey, GuardedVal, MAX_SYNC_PATHS, collect_carry_forward_vars, extract_var_updates,
 };
-use super::variant_linear::{LinearExpr, StepVal, VarKey, parse_linear, parse_until_linear_pair};
-use super::{LoopMeta, TopStopKind};
+use super::variant_linear::{
+    LinearExpr, ParseSyms, StepVal, VarKey, parse_linear, parse_until_linear_pair,
+};
+use super::{LoopMeta, TopStopKind, expr_is_int};
+use crate::env::TypeEnv;
 
 #[derive(Clone, Copy, Debug)]
 enum UpdateOutcome {
@@ -24,6 +27,7 @@ enum UpdateOutcome {
 /// Synthesizes or validates a multi-variable linear/halving loop variant across
 /// all non-breaking conditional paths, honoring explicit `@measure(e)` when present.
 pub(super) fn verify_multi_var_loop_variant(
+    env: &TypeEnv,
     ast: &AstArena,
     interner: &Interner,
     top_stmts: &[StmtId],
@@ -33,12 +37,16 @@ pub(super) fn verify_multi_var_loop_variant(
 ) -> Option<bool> {
     let gen_set: FastHashSet<SymId> = meta.summary.gen_vars.iter().copied().collect();
     let carry_set = collect_carry_forward_vars(ast, meta);
-    let updates_by_var = extract_var_updates(ast, interner, top_stmts, meta, &carry_set);
-    let stop_bounds = collect_stop_bounds(ast, interner, top_stops, &meta.variant_syms);
+    let updates_by_var = extract_var_updates(env, ast, interner, top_stmts, meta, &carry_set);
+    let syms = ParseSyms {
+        variant_syms: &meta.variant_syms,
+        bound_locals: &meta.bound_locals,
+    };
+    let stop_bounds = collect_stop_bounds(env, ast, interner, top_stops, syms);
     let empty_env = FastHashMap::default();
 
     let candidates = if let Some(m_expr) = explicit_measure {
-        let m_lin = parse_linear(ast, interner, m_expr, &meta.variant_syms, &empty_env)?;
+        let m_lin = parse_linear(ast, interner, m_expr, syms, &empty_env)?;
         build_explicit_measure_candidates(&m_lin, &stop_bounds)
     } else {
         build_stop_candidates(&stop_bounds)
@@ -52,10 +60,11 @@ pub(super) fn verify_multi_var_loop_variant(
 }
 
 fn collect_stop_bounds(
+    env: &TypeEnv,
     ast: &AstArena,
     interner: &Interner,
     top_stops: &[(TopStopKind, ExprId)],
-    variant_syms: &FastHashSet<SymId>,
+    syms: ParseSyms<'_>,
 ) -> Vec<LinearExpr> {
     let empty = FastHashMap::default();
     let mut out = Vec::new();
@@ -92,17 +101,12 @@ fn collect_stop_bounds(
                 work.push((*lhs, false, is_until));
             }
             Expr::Binary { op, lhs, rhs } => {
-                if let Some(b) = extract_cmp_bound(
-                    ast,
-                    interner,
-                    *op,
-                    pos,
-                    is_until,
-                    *lhs,
-                    *rhs,
-                    variant_syms,
-                    &empty,
-                ) {
+                if expr_is_int(env, ast, *lhs)
+                    && expr_is_int(env, ast, *rhs)
+                    && let Some(b) = extract_cmp_bound(
+                        ast, interner, *op, pos, is_until, *lhs, *rhs, syms, &empty,
+                    )
+                {
                     out.push(b);
                 }
             }
@@ -114,7 +118,7 @@ fn collect_stop_bounds(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "comparison bound extraction threads AST, interner, operator, polarity, until flag, operands, variant syms, and env"
+    reason = "comparison bound extraction threads AST, interner, operator, polarity, until flag, operands, symbol sets, and env"
 )]
 fn extract_cmp_bound(
     ast: &AstArena,
@@ -124,15 +128,15 @@ fn extract_cmp_bound(
     is_until: bool,
     lhs: ExprId,
     rhs: ExprId,
-    variant_syms: &FastHashSet<SymId>,
+    syms: ParseSyms<'_>,
     step_env: &FastHashMap<SymId, StepVal>,
 ) -> Option<LinearExpr> {
     let (la, ra) = if is_until {
-        parse_until_linear_pair(ast, interner, lhs, rhs, variant_syms, step_env)?
+        parse_until_linear_pair(ast, interner, lhs, rhs, syms, step_env)?
     } else {
         (
-            parse_linear(ast, interner, lhs, variant_syms, step_env)?,
-            parse_linear(ast, interner, rhs, variant_syms, step_env)?,
+            parse_linear(ast, interner, lhs, syms, step_env)?,
+            parse_linear(ast, interner, rhs, syms, step_env)?,
         )
     };
     let eff = match (op, pos) {
@@ -220,7 +224,7 @@ fn verify_candidate(
     }
     let mut var_lists: Vec<(SymId, &[GuardedVal])> = Vec::with_capacity(vars.len());
     for &v in &vars {
-        if !meta.initialized.contains(&v) || meta.step_locals.contains(&v) {
+        if !meta.initialized.contains(&v) || meta.bound_locals.contains(&v) {
             return None;
         }
         var_lists.push((v, updates_by_var.get(&v)?.as_slice()));

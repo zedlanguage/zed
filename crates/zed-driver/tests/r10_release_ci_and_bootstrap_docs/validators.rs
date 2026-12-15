@@ -81,7 +81,7 @@ fn has_ascii_word(haystack_lower: &str, needle_lower: &str) -> bool {
     false
 }
 
-/// Checks text for forbidden host paths, legacy `zedlanguage/` URLs, and AI vendor names.
+/// Checks text for forbidden host paths, legacy `zedpluage/` URLs, and AI vendor names.
 pub fn check_common_hygiene(label: &str, text: &str) -> CheckRes {
     let bad_paths = [
         concat!("/ho", "me/"),
@@ -373,7 +373,7 @@ pub fn validate_release_workflow(yaml: &str, expected_toolchain: &str) -> CheckR
         "--repo ZedPL/zedc",
         "inputs.dry_run != true",
         "https://github.com/ZedPL/zedc",
-        "https://zedlang.org/",
+        "https://zedpl.org/",
     ] {
         if !yaml.contains(req) {
             return Err(format!("release workflow missing required token `{req}`"));

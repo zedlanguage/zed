@@ -190,8 +190,8 @@ function verifyTocPagesAndAnchors() {
   // Outbound navigation anchors to official Zed repositories/Marketplace are allowed only in index.html.
   const allowedNavLinks = [
     /https:\/\/github\.com\/ZedPL\/[A-Za-z0-9._/-]+/g,
-    /https:\/\/zedlang\.org\/?/g,
-    /https:\/\/marketplace\.visualstudio\.com\/items\?itemName=zedlang\.zed/g,
+    /https:\/\/zedpl\.org\/?/g,
+    /https:\/\/marketplace\.visualstudio\.com\/items\?itemName=zedpl\.zed/g,
   ];
   for (const rel of [
     'index.html',
@@ -218,7 +218,7 @@ function verifyTocPagesAndAnchors() {
 
 
   // User-facing polish & hygiene assertions:
-  // 1) Zero stale `zedlanguage/zed` links across the site.
+  // 1) Zero stale `zedpluage/zed` links across the site.
   // 2) Zero internal ring/milestone labels (R0-R10, Step 9A, Wave O1, plan_dag, MNM) in user-facing copy.
   // 3) Zero internal telemetry clutter (Evals:, Cutoffs:, Budgets:, Recent Wasm) in UI/visualizers.
   // 4) Single-example pages hide the example switcher (hasMultipleExamples guard in app.js).
@@ -235,7 +235,7 @@ function verifyTocPagesAndAnchors() {
   for (const rel of userFacingFiles) {
     const text = fs.readFileSync(path.join(siteDir, rel), 'utf8');
     assert.ok(
-      !/zedlanguage\/(?:zed|libzed|zed-benchmarks|make-no-mistakes)|zed-live-docs\.web\.app/i.test(text),
+      !/zedpluage\/(?:zed|libzed|zed-benchmarks|make-no-mistakes)|zed-live-docs\.web\.app/i.test(text),
       `Stale external link in ${rel}`,
     );
     assert.ok(!/\/(?:home|working_dir)\//i.test(text), `Host path in ${rel}`);

@@ -12,7 +12,7 @@ use zed_zir::{FuncId, NodeId, RegionId, ValueId};
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::drop_all_frame_slots;
-use crate::ssa_restitute::{atom_untouched_mask, emit_unconditional_dec_rc};
+use crate::ssa_restitute::atom_untouched_mask;
 use crate::tail_call::value_needs_rc;
 
 use super::{emit_dec_ssa_val, emit_fuel_exhausted_return};
@@ -184,8 +184,9 @@ fn finish_early_exit<M: Module>(
     // when `(rest_mask & (1 << idx)) != 0`, so every body-local live reference
     // (including multi-count `Dup`s) must be dropped unconditionally here.
     for (vid, count) in active_drops {
+        let val = fl.val(vid);
         for _ in 0..count {
-            emit_unconditional_dec_rc(fl, vid);
+            emit_dec_ssa_val(fl, vid, val);
         }
     }
     let extra_words = fl.rc_ledger.extra_owned_words().to_vec();
@@ -296,3 +297,7 @@ fn emit_cond_dec_rc<M: Module>(
     fl.builder.switch_to_block(n_blk);
     fl.builder.seal_block(n_blk);
 }
+
+#[cfg(test)]
+#[path = "../pmu_sweep_cov_tests.rs"]
+mod pmu_sweep_cov_tests;

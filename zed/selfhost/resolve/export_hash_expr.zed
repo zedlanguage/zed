@@ -270,7 +270,7 @@ local hash_step_expr_ops(
     push_hw(work, #hwExpr(x.receiver)),
   ),
   #exprOpFunc(op) -> (h.write_tag(0x54).write_u8(bin_op_tag(op)), work),
-  other -> hash_step_expr_data(other, interner, h, work),
+  other -> hash_step_expr_data(arena, other, interner, h, work),
 };
 
 /// Hashes `Expr::StringInterp` (`0x67`), binding implicit `"Utf8String"` and framing segments.

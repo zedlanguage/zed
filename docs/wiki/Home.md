@@ -1,6 +1,6 @@
 # Zed Language & Compiler Wiki
 
-Welcome to the official wiki for **Zed** ([zedlang.org](https://zedlang.org/) | [ZedPL/zedc](https://github.com/ZedPL/zedc)).
+Welcome to the official wiki for **Zed** ([zedpl.org](https://zedpl.org/) | [ZedPL/zedc](https://github.com/ZedPL/zedc)).
 
 Zed is a dataflow programming language built on a single foundational premise: removing the ability to read the "current" value of a mutable place turns every program into an explicit, acyclic value-dependency DAG. From that single design choice follow deterministic multicore and GPU parallelization, zero data races, exact pause-free Perceus reference counting with in-place reuse and zero-RAM register streaming, set-theoretic failure-as-data typing, universal partial evaluation, and reactive incrementality.
 
@@ -22,7 +22,7 @@ Zed is a dataflow programming language built on a single foundational premise: r
 ## Specifications & Companion Repositories
 
 - **Language Specification:** [`design/README.md`](https://github.com/ZedPL/zedc/blob/main/design/README.md) (7-part, 34-chapter spec) and [`design/ZED_AUTHORING_PROMPT.md`](https://github.com/ZedPL/zedc/blob/main/design/ZED_AUTHORING_PROMPT.md)
-- **Interactive Playground & 8-Lesson Showcase:** [zedlang.org](https://zedlang.org/) (8-lesson simplest-to-most-complex showcase with live symbol hover inspector & `"Show values"` toggle, plus 26 interactive browser lessons) and [zedlang.org/benchmarks.html](https://zedlang.org/benchmarks.html)
+- **Interactive Playground & 8-Lesson Showcase:** [zedpl.org](https://zedpl.org/) (8-lesson simplest-to-most-complex showcase with live symbol hover inspector & `"Show values"` toggle, plus 26 interactive browser lessons) and [zedpl.org/benchmarks.html](https://zedpl.org/benchmarks.html)
 - **Compiler & Self-Hosted Toolchain:** [`ZedPL/zedc`](https://github.com/ZedPL/zedc)
 - **Standard Library:** [`ZedPL/libzed`](https://github.com/ZedPL/libzed)
 - **Cross-Language Benchmarks:** [`ZedPL/zed-benchmarks`](https://github.com/ZedPL/zed-benchmarks)

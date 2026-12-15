@@ -13,7 +13,8 @@ use thiserror::Error;
 use crate::zset::ZSetError;
 
 pub use crate::dbsp_delay::{
-    DbspDistinctPipeline, DbspKWayJoinCircuit, ZDelay, ZDifferentiator, ZIntegrator,
+    DbspDistinctPipeline, DbspKWayJoinCircuit, MAX_DELAY_DEPTH, ZDelay, ZDifferentiator,
+    ZIntegrator,
 };
 pub use crate::dbsp_fix::{FixConfig, FixOutcome, FixRelation, FixTerminationWitness};
 pub use crate::dbsp_fix_reach::{
@@ -45,8 +46,8 @@ pub enum DbspError {
     /// Underlying checked Z-set or persistent PAM tree operation failed.
     #[error("DBSP Z-set error: {0}")]
     ZSet(#[from] ZSetError),
-    /// Delay depth was zero (`z^{-k}` requires `k >= 1`).
-    #[error("DBSP delay depth must be >= 1, got {depth}")]
+    /// Delay depth was outside `1..=MAX_DELAY_DEPTH`.
+    #[error("DBSP delay depth must be in 1..={MAX_DELAY_DEPTH}, got {depth}")]
     InvalidDelayDepth {
         /// Rejected delay depth.
         depth: usize,

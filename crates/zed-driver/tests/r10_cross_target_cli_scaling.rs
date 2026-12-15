@@ -204,7 +204,7 @@ fn cross_target_zero_sdk_link_dispatch_scales_linearly_1x_to_8x() -> BenchRes {
             3,
             |n| (0..n).map(|i| b'a' + (i % 26) as u8).collect::<Vec<u8>>(),
             |payload| {
-                let res = session.link_program(triple, payload, b"", 0, "org.zedlang.bench");
+                let res = session.link_program(triple, payload, b"", 0, "org.zedpl.bench");
                 assert!(res.is_ok(), "link_program failed for {label}");
                 black_box(res.map_or(0, |b| b.len()))
             },

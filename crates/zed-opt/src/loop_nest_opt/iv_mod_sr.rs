@@ -228,7 +228,11 @@ fn match_dividend(
         return None;
     };
     for (iv_c, base_c) in [(b, a), (a, b)] {
-        if let Some(&j_init) = iv_map.get(&peel_load_param(module, iv_c)) {
+        if let Some(&j_init) = iv_map.get(&peel_load_param(module, iv_c))
+            && module
+                .edge_fact(base_c)
+                .is_some_and(|f| is_exact_int_carrier(&f.ty))
+        {
             let pb = peel_load_param(module, base_c);
             if signs.is_non_neg(base_c) || inv_map.get(&pb).is_some_and(|&ov| signs.is_non_neg(ov))
             {

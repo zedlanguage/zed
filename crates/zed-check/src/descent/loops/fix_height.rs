@@ -200,6 +200,7 @@ mod tests {
             },
             initialized: FastHashSet::default(),
             step_locals: FastHashSet::default(),
+            bound_locals: FastHashSet::default(),
             variant_syms: FastHashSet::default(),
         };
         assert!(!is_finite_height_fix_loop(

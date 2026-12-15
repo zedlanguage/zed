@@ -63,6 +63,7 @@ pub(crate) fn parse_x509_der(der: &[u8]) -> Result<X509Certificate, TlsChainErro
         public_key,
         basic_constraints: exts.basic_constraints,
         key_usage: exts.key_usage,
+        ext_key_usage: exts.ext_key_usage,
         dns_sans: exts.dns_sans,
         ip_sans: exts.ip_sans,
         fingerprint_sha256: sha256(der),

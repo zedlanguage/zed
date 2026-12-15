@@ -458,4 +458,43 @@ pub(super) fn check_field_read(
     });
 }
 
+pub(super) fn step_remap_expr(
+    state: &mut WalkState<'_>,
+    stack: &mut Vec<WalkTask>,
+    r: &zed_syntax::ast::RemapClause,
+    ctx: SpecContext,
+) {
+    if ctx.requires_pure_expr()
+        && let Some(red) = r.reducer
+        && expr_callable_origin(state, red) != CallableOrigin::KnownPure
+    {
+        let span = state.ast.expr_span(red).unwrap_or_else(Span::synthetic);
+        let construct = "remap reducer with non-pure or unknown effect".to_owned();
+        state
+            .refusals
+            .push(ErasedRefusal::ImpureExpr { span, construct });
+    }
+    stack.push(WalkTask::PopScope);
+    if let Some(red) = r.reducer {
+        stack.push(WalkTask::Expr(red, ctx));
+    }
+    stack.push(WalkTask::Expr(r.out_val, ctx));
+    for k in r.out_keys.iter().rev() {
+        stack.push(WalkTask::Expr(k.expr, ctx));
+    }
+    if let Some(sym) = r.val_binder.name {
+        stack.push(WalkTask::BindForElem(sym, r.source));
+    }
+    for sym in r.key_binders.iter().rev().filter_map(|kb| kb.name) {
+        stack.push(WalkTask::BindLocal(
+            sym,
+            None,
+            false,
+            CallableOrigin::KnownPure,
+        ));
+    }
+    stack.push(WalkTask::Expr(r.source, ctx));
+    stack.push(WalkTask::EnterScope);
+}
+
 pub(super) use super::walk_step::{check_item_read, sym_str};

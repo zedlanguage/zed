@@ -113,12 +113,9 @@ fn region_has_non_tail_calls_inner(
     leaf_funcs: Option<&[bool]>,
 ) -> bool {
     let opt = ctx.map(|c| c.0);
-    let (mut stack, mut seen) = (vec![root], vec![false; zir.regions.len()]);
+    let (mut stack, mut seen) = (vec![root], zed_hash::FastHashSet::default());
     while let Some(rid) = stack.pop() {
-        if seen
-            .get_mut(rid.index())
-            .is_none_or(|s| std::mem::replace(s, true))
-        {
+        if !seen.insert(rid) {
             continue;
         }
         for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {

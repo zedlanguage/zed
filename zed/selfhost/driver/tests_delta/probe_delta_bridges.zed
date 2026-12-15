@@ -37,6 +37,10 @@ import driver.rt_compile_jit.host_bridge.{map_refusal, rt_compile_config_default
 
 import driver.workspace_diags.{collect_legacy_block_local_strip_edits};
 
+import driver.pipeline_aot.{binary_sidecar_path, is_private_dir_mode_valid, is_private_file_mode_valid};
+
+import driver.workspace_loader.resolve_grants.{select_manifest_prelude_units, should_check_workspace_grants};
+
 import hash.hasher.{hasher_hash_str};
 
 import intern.interner.{SymId, interner_new};
@@ -114,7 +118,13 @@ probe_delta_bridges_all() -> int {
     #legacy,
   );
   edits = collect_legacy_block_local_strip_edits("f() -> int { local x = 1; x }\n", parsed0.arena, []);
-  bridge_ok = if edits.len == 1 then 1 else 0;
+  priv_ok = binary_sidecar_path("/cache/stage1-abc") == "/cache/stage1-abc.blake3"
+    && is_private_dir_mode_valid(448)
+    && !is_private_dir_mode_valid(511)
+    && is_private_file_mode_valid(448, true)
+    && select_manifest_prelude_units(#none, Map()).len == 0
+    && !should_check_workspace_grants(#none);
+  bridge_ok = if edits.len == 1 && priv_ok then 1 else 0;
   intr_ok = match compile_source_with_cpu_tiers_with_mode(
     "main() -> int = 1;\n",
     builder_finish(builder_new()),

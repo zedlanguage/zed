@@ -3,26 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
-
+use super::memo::{LazyVal, MatchRes, RtMemoTable, ValArena};
 use super::parse_step::{enter_expr, push_rule_call, resume_frame};
-use super::{
-    RtGrammarOutcome, RtGrammarProgram, RtGrammarSyntaxError, RtGrammarVal, RtRepeatKind,
-    RtRuleKind,
-};
-
-#[derive(Clone, Debug)]
-pub(super) struct MatchRes {
-    pub(super) end: usize,
-    pub(super) val: RtGrammarVal,
-    pub(super) fields: Vec<(u32, RtGrammarVal)>,
-}
-
-#[derive(Clone, Debug)]
-pub(super) enum MemoEntry {
-    Active,
-    Done(Option<MatchRes>),
-}
+use super::{RtGrammarOutcome, RtGrammarProgram, RtGrammarSyntaxError, RtRepeatKind, RtRuleKind};
 
 pub(super) struct ItemResume {
     pub(super) capture_sym: Option<u32>,
@@ -32,8 +15,8 @@ pub(super) struct ItemResume {
     pub(super) start: usize,
     pub(super) cur: usize,
     pub(super) phrase: bool,
-    pub(super) vals: Vec<RtGrammarVal>,
-    pub(super) fields: Vec<(u32, RtGrammarVal)>,
+    pub(super) vals: Vec<LazyVal>,
+    pub(super) fields: Vec<(u32, LazyVal)>,
     pub(super) expecting_sep: bool,
     pub(super) pre_sep_pos: usize,
 }
@@ -62,21 +45,29 @@ impl ItemResume {
         }
     }
 
-    pub(super) fn finish_with_end(self, input: &str, end: usize) -> MatchRes {
+    pub(super) fn finish_with_end(self, arena: &mut ValArena, end: usize) -> MatchRes {
         let is_list = self.capture_sym.is_some()
             && matches!(
                 self.repeat,
                 RtRepeatKind::ZeroOrMore | RtRepeatKind::OneOrMore
             );
         let val = if is_list {
-            RtGrammarVal::List(self.vals)
+            LazyVal::List(arena.push_list(self.vals))
         } else {
-            RtGrammarVal::Str(input.get(self.start..end).unwrap_or("").to_owned())
+            LazyVal::Span {
+                start: self.start as u32,
+                end: end as u32,
+            }
         };
-        let fields = self
-            .capture_sym
-            .map_or(self.fields, |sym| vec![(sym, val.clone())]);
-        MatchRes { end, val, fields }
+        let fields_id = match self.capture_sym {
+            Some(sym) => arena.intern_single_field(sym, val),
+            None => arena.intern_fields(self.fields),
+        };
+        MatchRes {
+            end,
+            val,
+            fields_id,
+        }
     }
 }
 
@@ -94,7 +85,7 @@ pub(super) enum Frame<'a> {
         idx: usize,
         start: usize,
         phrase: bool,
-        fields: Vec<(u32, RtGrammarVal)>,
+        fields: Vec<(u32, LazyVal)>,
     },
     Choice {
         children: &'a [u32],
@@ -109,7 +100,8 @@ pub(super) struct TextParser<'a> {
     pub(super) prog: &'a RtGrammarProgram,
     pub(super) input: &'a str,
     pub(super) bytes: &'a [u8],
-    pub(super) memo: HashMap<(u32, usize), MemoEntry>,
+    pub(super) memo: RtMemoTable,
+    pub(super) arena: ValArena,
     pub(super) far_byte: usize,
     pub(super) far_expected: &'a str,
 }
@@ -196,7 +188,8 @@ pub(super) fn parse_text_impl(
         prog,
         input,
         bytes: input.as_bytes(),
-        memo: HashMap::new(),
+        memo: RtMemoTable::new(input.len()),
+        arena: ValArena::with_capacity(input.len()),
         far_byte: 0,
         far_expected: rule.name.as_str(),
     };
@@ -212,7 +205,7 @@ pub(super) fn parse_text_impl(
             m.end
         };
         if end == p.bytes.len() {
-            return RtGrammarOutcome::Ok(m.val);
+            return RtGrammarOutcome::Ok(p.arena.materialize(input, m.val));
         }
         p.note_fail(end, "end of input");
     }
@@ -248,7 +241,7 @@ pub(super) fn parse_text_recovering_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::user_grammar_rt::{RtEndian, RtGExpr, RtGrammarMode, RtGrammarRule};
+    use crate::user_grammar_rt::{RtEndian, RtGExpr, RtGrammarMode, RtGrammarRule, RtGrammarVal};
 
     fn single_rule_prog(exprs: Vec<RtGExpr>, root_expr: u32) -> RtGrammarProgram {
         RtGrammarProgram {
@@ -327,6 +320,83 @@ mod tests {
         assert!(matches!(
             parse_text_impl(&cyclic, 0, "x"),
             RtGrammarOutcome::SyntaxError(_)
+        ));
+    }
+
+    fn cap_item_expr(capture_sym: Option<u32>, primary: u32, repeat: RtRepeatKind) -> RtGExpr {
+        RtGExpr::Item {
+            capture_sym,
+            primary,
+            repeat,
+            sep: None,
+            endian: RtEndian::None,
+            length_field_sym: None,
+            tagged_field_sym: None,
+            tags_start: 0,
+            tags_len: 0,
+        }
+    }
+
+    #[test]
+    fn nested_precedence_left_recursion_preserves_outer_seed() {
+        // Expr (is_lr=true) -> Expr "+" Term | Term
+        // Term (is_lr=true) -> Term "*" Num  | Num
+        // Num  (is_lr=false) -> Digit+
+        let exprs = vec![
+            RtGExpr::RuleRef(0),                                            // 0: Expr
+            RtGExpr::RuleRef(1),                                            // 1: Term
+            RtGExpr::RuleRef(2),                                            // 2: Num
+            RtGExpr::Literal("+".to_owned()),                               // 3: "+"
+            RtGExpr::Literal("*".to_owned()),                               // 4: "*"
+            cap_item_expr(Some(10), 0, RtRepeatKind::Once),                 // 5: lhs:Expr
+            cap_item_expr(None, 3, RtRepeatKind::Once),                     // 6: "+"
+            cap_item_expr(Some(20), 1, RtRepeatKind::Once),                 // 7: rhs:Term
+            RtGExpr::Seq { start: 0, len: 3 },                              // 8: Expr "+" Term
+            RtGExpr::Choice { start: 3, len: 2 },                           // 9: Expr root
+            cap_item_expr(Some(10), 1, RtRepeatKind::Once),                 // 10: lhs:Term
+            cap_item_expr(None, 4, RtRepeatKind::Once),                     // 11: "*"
+            cap_item_expr(Some(20), 2, RtRepeatKind::Once),                 // 12: rhs:Num
+            RtGExpr::Seq { start: 5, len: 3 },                              // 13: Term "*" Num
+            RtGExpr::Choice { start: 8, len: 2 },                           // 14: Term root
+            RtGExpr::CharClass(crate::user_grammar_rt::RtCharClass::Digit), // 15
+            cap_item_expr(None, 15, RtRepeatKind::OneOrMore),               // 16: Digit+
+        ];
+        let prog = RtGrammarProgram {
+            mode: RtGrammarMode::Text,
+            syntax_error_sym: 1,
+            pos_sym: 2,
+            expected_sym: 3,
+            none_sym: 4,
+            rules: vec![
+                RtGrammarRule {
+                    name: "Expr".to_owned(),
+                    kind: RtRuleKind::StructPhrase,
+                    is_lr: true,
+                    root_expr: 9,
+                    field_syms: vec![10, 20],
+                },
+                RtGrammarRule {
+                    name: "Term".to_owned(),
+                    kind: RtRuleKind::StructPhrase,
+                    is_lr: true,
+                    root_expr: 14,
+                    field_syms: vec![10, 20],
+                },
+                RtGrammarRule {
+                    name: "Num".to_owned(),
+                    kind: RtRuleKind::Token,
+                    is_lr: false,
+                    root_expr: 16,
+                    field_syms: Vec::new(),
+                },
+            ],
+            exprs,
+            children: vec![5, 6, 7, 8, 1, 10, 11, 12, 13, 2],
+            tags: Vec::new(),
+        };
+        assert!(matches!(
+            parse_text_impl(&prog, 0, "1 * 2 * 3 + 4 * 5 + 6"),
+            RtGrammarOutcome::Ok(_)
         ));
     }
 }

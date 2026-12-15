@@ -30,7 +30,7 @@ pub(crate) fn collect_region_switch_skip_nodes<M: Module>(
 ) -> FastHashSet<NodeId> {
     let (zir, rc, opt, val_uses) = (mctx.zir, mctx.rc, mctx.opt, mctx.val_uses.as_slice());
     let mut skip: FastHashSet<NodeId> = FastHashSet::default();
-    let empty_map = crate::ssa_lower::FuncValMap::with_len(zir.values.len());
+    let empty_map = crate::ssa_lower::FuncValMap::default();
     let actx = SwitchAnalysisCtx {
         zir,
         rc,

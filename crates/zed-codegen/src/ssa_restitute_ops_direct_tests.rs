@@ -68,6 +68,7 @@ fn exercise_direct_restitute_ops<M: Module>(
         inspect_capture: None,
         tail_calls_lowered: 0,
         loop_gen_thetas_lowered: 0,
+        ct_rc_scopes: crate::ssa_flat_mut::CtRcScopeIndex::default(),
         linalg_kernels_lowered: 0,
         val_map_scratch: FuncValMap::with_len(zir.values.len()),
         ext: LowerExtState::default(),

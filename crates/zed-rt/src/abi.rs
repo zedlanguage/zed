@@ -133,6 +133,7 @@ pub use crate::dag_exec_abi::{zed_rt_par_fork_all, zed_rt_par_fork_spec_select};
 pub use crate::dag_exec_abi_dag::{DagChunkFn, RtDagScheduleDesc, zed_rt_dag_schedule_run};
 pub use crate::ffi_runtime_dl::{
     ExportInvokeArg, zed_rt_export_invoke, zed_rt_ffi_call_direct, zed_rt_ffi_call_isolated,
+    zed_rt_ffi_handle_release,
 };
 pub use crate::math_fast::{
     zed_rt_fma_f64, zed_rt_math_cos_f64, zed_rt_math_exp_f64, zed_rt_math_ln_f64,

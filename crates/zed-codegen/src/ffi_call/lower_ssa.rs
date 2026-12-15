@@ -259,6 +259,8 @@ fn map_zir_prim_to_c(
 pub(crate) fn c_abi_target_for_host(os: &str, arch: &str) -> CAbiTarget {
     match (os, arch) {
         ("windows", "x86_64") => CAbiTarget::Win64,
+        ("windows", "aarch64") => CAbiTarget::Aarch64Windows,
+        ("macos" | "ios" | "tvos" | "watchos" | "visionos", "aarch64") => CAbiTarget::Aarch64Apple,
         (_, "aarch64") => CAbiTarget::Aarch64Aapcs64,
         (_, "wasm32") => CAbiTarget::Wasm32,
         _ => CAbiTarget::SysVAmd64,

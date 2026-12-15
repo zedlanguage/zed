@@ -200,7 +200,9 @@ impl FpControlReg {
     pub const fn for_target(target: CAbiTarget) -> Self {
         match target {
             CAbiTarget::SysVAmd64 | CAbiTarget::Win64 => Self::Mxcsr,
-            CAbiTarget::Aarch64Aapcs64 => Self::Fpcr,
+            CAbiTarget::Aarch64Aapcs64 | CAbiTarget::Aarch64Apple | CAbiTarget::Aarch64Windows => {
+                Self::Fpcr
+            }
             CAbiTarget::Rv32Im => Self::Fcsr,
             CAbiTarget::CortexM => Self::Fpscr,
             CAbiTarget::Wasm32 => Self::CanonicalNone,

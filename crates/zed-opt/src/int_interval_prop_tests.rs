@@ -104,12 +104,20 @@ fn int_interval_prop_covers_all_primops_const_and_edge_cases() -> Res {
         prim_int_bounds(&m, PrimOp::Div, &[p_pos, p_fs]),
         Some((0, 10))
     );
-    assert_eq!(prim_int_bounds(&m, PrimOp::Div, &[p_neg, p_fs]), None);
+    assert_eq!(
+        prim_int_bounds(&m, PrimOp::Div, &[p_neg, p_fs]),
+        Some((-5, -1))
+    );
+    assert_eq!(prim_int_bounds(&m, PrimOp::Div, &[p_pos, p_mix]), None);
     assert_eq!(
         prim_int_bounds(&m, PrimOp::Mod, &[p_pos, p_fs]),
         Some((0, 2))
     );
-    assert_eq!(prim_int_bounds(&m, PrimOp::Mod, &[p_neg, p_fs]), None);
+    assert_eq!(
+        prim_int_bounds(&m, PrimOp::Mod, &[p_neg, p_fs]),
+        Some((0, 2))
+    );
+    assert_eq!(prim_int_bounds(&m, PrimOp::Mod, &[p_pos, p_mix]), None);
     assert_eq!(
         prim_int_bounds(&m, PrimOp::BitAnd, &[p_pos, p_fs]),
         Some((0, 3))

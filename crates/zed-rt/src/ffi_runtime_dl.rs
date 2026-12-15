@@ -266,6 +266,31 @@ pub unsafe extern "C" fn zed_rt_ffi_call_isolated(
     crate::ffi_runtime::execute_ffi_call_isolated(rt, desc_bytes, args)
 }
 
+/// C-ABI entrypoint promptly releasing a live direct or isolated `@foreign` handle
+/// without waiting for [`RtContext`] teardown.
+///
+/// # Safety
+/// `ctx` must be null or a valid exclusive `*mut RtContext`.
+#[expect(
+    unsafe_code,
+    reason = "C-ABI runtime entrypoint for prompt @foreign handle release"
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_ffi_handle_release(
+    ctx: *mut RtContext,
+    handle_tag: u64,
+    handle_payload: u64,
+) -> Word {
+    // SAFETY: Caller guarantees `ctx` is null or exclusively borrowed.
+    let Some(rt) = (unsafe { ctx.as_mut() }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    Word::bool(rt.release_ffi_handle(Word {
+        tag: handle_tag,
+        payload: handle_payload,
+    }))
+}
+
 /// Marshaling argument record passed by `--c-library` C bridge wrappers to
 /// [`zed_rt_export_invoke`].
 #[repr(C)]
@@ -404,11 +429,10 @@ fn marshal_export_args(ctx: &mut RtContext, raw_args: &[ExportInvokeArg]) -> Opt
                         std::slice::from_raw_parts(arg.a as usize as *const u8, arg.b as usize)
                     }
                 };
-                let Ok(s) = std::str::from_utf8(bytes) else {
-                    release_temp_words(ctx, &words);
-                    return None;
-                };
-                let Ok(sw) = ctx.heap.alloc_rope_str(s) else {
+                let Some(sw) = std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|s| ctx.heap.alloc_rope_str(s).ok())
+                else {
                     release_temp_words(ctx, &words);
                     return None;
                 };
@@ -435,16 +459,18 @@ fn finish_export_return(
     out_arena_ptr: *mut *mut c_void,
     out_arena_len: *mut usize,
 ) -> u32 {
-    if want_arena
+    let emit_arena = want_arena
         && ret.tag == tag::HEAP_PTR
         && !out_arena_ptr.is_null()
-        && !out_arena_len.is_null()
-    {
+        && !out_arena_len.is_null();
+    if emit_arena {
+        let lim = FfiArenaLimits::default();
         // SAFETY: `ret` is a live owned `Word` allocated on `ctx.heap`.
         let encode_res = unsafe { OwnedWord::from_raw_word(&ctx.heap, ret) }.map(|owned| {
-            let enc = owned.as_ref(&ctx.heap).ok().and_then(|wref| {
-                encode_dag_arena(&ctx.heap, wref, &FfiArenaLimits::default()).ok()
-            });
+            let enc = owned
+                .as_ref(&ctx.heap)
+                .ok()
+                .and_then(|w| encode_dag_arena(&ctx.heap, w, &lim).ok());
             let _ = ctx.heap.release(owned);
             enc
         });
@@ -470,10 +496,7 @@ fn finish_export_return(
     0
 }
 
-#[expect(
-    unsafe_code,
-    reason = "releasing temporary Words owned by scoped export RtContext"
-)]
+#[expect(unsafe_code, reason = "releasing temp Words in scoped RtContext")]
 fn release_temp_words(ctx: &mut RtContext, words: &[Word]) {
     for &w in words {
         // SAFETY: Every Word in `words` was allocated on `ctx.heap` with rc=1.

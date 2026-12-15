@@ -1,0 +1,496 @@
+//! Outer-`Theta` Perceus ping-pong double-buffer reuse.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_theta_pingpong.rs
+
+import codegen.match_plan.range.{is_cryptosafe_switch_scope};
+
+import codegen.s3_core.abi.{SsaVal};
+
+import codegen.s3_core.clif_ir.{
+  FuncValMap,
+  IrFunc,
+  box_to_word_ir,
+  func_val_map_get,
+  ir_append_block_param,
+  ir_create_block,
+  ir_emit0,
+  ir_emit1,
+  ir_emit_inst,
+  ir_iconst,
+  ir_seal_block,
+  ir_switch_to_block,
+};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan};
+
+import codegen.s3_core.zir_nav.{s3_region_at};
+
+import codegen.ssa_flat_vec.{flat_cap_off, flat_data_off, flat_len_off, flat_rc_off, flat_tag_off};
+
+import codegen.ssa_theta_pingpong_plan.{
+  BoundSource,
+  compute_trip_count_ir,
+  eval_bound_source_ir,
+  match_outer_slot,
+};
+
+import rt.flat_vec_prealloc.{array_prealloc_flat_f64, array_prealloc_flat_i64};
+
+import rt.word_atoms.{tag_heap_ptr, tag_unit};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.rc_model.{ModuleRcPlan, RcOp};
+
+/// Registered seed `ArrayMake` consumer metadata mirroring `PingPongConsumer`.
+struct PingPongConsumer {
+  inner_body: int,
+  inner_slot: int,
+  want_tag: int,
+  kind: int,
+  iv0: BoundSource,
+  bound: BoundSource,
+  inclusive: bool,
+  spare_idx: int,
+}
+
+/// Entry pairing a seed `ArrayMake` `NodeId` with its [PingPongConsumer] and [seed_elems].
+struct SeedConsumerEntry { seed_nid: int, consumer: PingPongConsumer, seed_elems: [int] }
+
+/// Active outer-`Theta` carried ping-pong slot descriptor mirroring `OuterEntry`.
+struct OuterEntry { prev_pvid: int, seed_nid: int, cons: PingPongConsumer }
+
+/// Per-function ping-pong double-buffer lowering state mirroring `PingPongState`.
+struct PingPongState {
+  suppressed_drops: [int],
+  seed_consumers: [SeedConsumerEntry],
+  claimed_slots: [(int, int)],
+  spare_vars: [(int, int)],
+}
+
+/// Guard scope returned by [enter_outer_pingpong] for an outer `Theta` loop.
+struct PingPongOuterScope { entries: [OuterEntry] }
+
+/// Fallback [PingPongConsumer] for total bounds-checked array indexing.
+local empty_cons() -> PingPongConsumer = PingPongConsumer(
+  inner_body: -1,
+  inner_slot: -1,
+  want_tag: 0,
+  kind: 0,
+  iv0: #constBound(0),
+  bound: #constBound(0),
+  inclusive: false,
+  spare_idx: -1,
+);
+
+/// Creates an empty [PingPongState].
+pingpong_state_new() -> PingPongState = PingPongState(
+  suppressed_drops: [],
+  seed_consumers: [],
+  claimed_slots: [],
+  spare_vars: [],
+);
+
+/// Resets all active maps and sets in [st].
+pingpong_state_clear(st: PingPongState) -> PingPongState = pingpong_state_new();
+
+/// Returns `true` when `(inner_body, slot)` was already initialized via ping-pong.
+pingpong_is_claimed(st: PingPongState, inner_body: RegionId, slot: int) -> bool = loop i {
+  initial .hit = false;
+  while i < st.claimed_slots.len && !hit;
+  cs = st.claimed_slots[i] else #outOfBounds -> (-1, -1);
+  if cs[0] == inner_body && cs[1] == slot {
+    hit' = true;
+  };
+}.hit;
+
+/// Looks up a registered [SeedConsumerEntry] for [nid] in [st].
+local find_seed_consumer(st: PingPongState, nid: NodeId) -> #none | #some(SeedConsumerEntry) = loop i {
+  initial .hit: #none | #some(SeedConsumerEntry) = #none;
+  while i < st.seed_consumers.len && match hit { #none -> true, #some(_) -> false };
+  sc = st.seed_consumers[i]
+    else #outOfBounds -> SeedConsumerEntry(seed_nid: -1, consumer: empty_cons(), seed_elems: []);
+  if sc.seed_nid == nid {
+    hit' = #some(sc);
+  };
+}.hit;
+
+/// Reads spare `(tag_reg, pay_reg)` at [spare_idx] from [st].
+local get_spare_regs(st: PingPongState, spare_idx: int) -> (int, int) = if spare_idx >= 0
+  && spare_idx < st.spare_vars.len { st.spare_vars[spare_idx] else #outOfBounds -> (0, 0) } else { (0, 0) };
+
+/// Updates spare `(tag_reg, pay_reg)` at [spare_idx] in [st].
+local set_spare_regs(st: PingPongState, spare_idx: int, regs: (int, int)) -> PingPongState = if spare_idx >= 0
+  && spare_idx < st.spare_vars.len {
+  st with { spare_vars = st.spare_vars.set(spare_idx, regs) else #outOfBounds -> st.spare_vars }
+} else { st };
+
+/// Analyzes outer `Theta` region [body] for eligible ping-pong array slots and initializes their loop-carried
+/// `(spare_t, spare_p)` registers to `(Unit, 0)`.
+enter_outer_pingpong(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: ModuleOptPlan,
+  f: IrFunc,
+  st: PingPongState,
+  body: RegionId,
+  body_params: [ValueId],
+) -> (IrFunc, PingPongState, PingPongOuterScope) {
+  if !opt.enabled || is_cryptosafe_switch_scope(zir, body) || body < 0 || body >= zir.regions.len {
+    (f, st, PingPongOuterScope(entries: []))
+  } else {
+    breg = s3_region_at(zir, body);
+    (f1, unit_tag) = ir_iconst(f, #i64, tag_unit());
+    (f2, zero) = ir_iconst(f1, #i64, 0);
+    n = if body_params.len < breg.results.len - 1 { body_params.len } else { breg.results.len - 1 };
+    scan = loop i {
+      initial .cur_st = st;
+      initial .ents: [OuterEntry] = [];
+      while i < n;
+      prev_pvid = get_int(body_params, i, -1);
+      next_vid = get_int(breg.results, i + 1, -1);
+      (cur_st', ents') = match match_outer_slot(zir, rc, opt, body, breg, prev_pvid, next_vid) {
+        #none -> (cur_st, ents),
+        #some(cand) -> match find_seed_consumer(cur_st, cand.seed_nid) {
+          #some(_) -> (cur_st, ents),
+          #none -> {
+            sidx = cur_st.spare_vars.len;
+            cons = PingPongConsumer(
+              inner_body: cand.inner_body,
+              inner_slot: cand.inner_slot,
+              want_tag: cand.want_tag,
+              kind: cand.kind,
+              iv0: cand.iv0,
+              bound: cand.bound,
+              inclusive: cand.inclusive,
+              spare_idx: sidx,
+            );
+            supp = if contains_int(cur_st.suppressed_drops, prev_pvid) { cur_st.suppressed_drops } else {
+              cur_st.suppressed_drops.push(prev_pvid)
+            };
+            st2 = cur_st with {
+              suppressed_drops = supp,
+              seed_consumers = cur_st.seed_consumers.push(
+                SeedConsumerEntry(seed_nid: cand.seed_nid, consumer: cons, seed_elems: cand.seed_elems),
+              ),
+              spare_vars = cur_st.spare_vars.push((unit_tag, zero)),
+            };
+            (st2, ents.push(OuterEntry(prev_pvid:, seed_nid: cand.seed_nid, cons:)))
+          },
+        },
+      };
+    };
+    (f2, scan.cur_st, PingPongOuterScope(entries: scan.ents))
+  }
+}
+
+/// Emits a guarded heap-pointer check calling [rc_sym] only when `wt == tag_heap_ptr()`.
+local emit_call_rc_if_heap(f: IrFunc, ctx_reg: int, wt: int, wp: int, rc_sym: Utf8String) -> IrFunc {
+  (f1, is_heap) = ir_emit1(f, "icmp_imm", #i8, [wt], tag_heap_ptr(), "eq");
+  (f2, call_blk) = ir_create_block(f1);
+  (f3, cont_blk) = ir_create_block(f2);
+  f4 = ir_emit0(f3, "brif", #i8, [is_heap, call_blk, cont_blk], 0, "");
+  f5 = ir_seal_block(ir_switch_to_block(f4, call_blk), call_blk);
+  f6 = ir_emit0(f5, "call", #i64, [ctx_reg, wt, wp], 0, rc_sym);
+  f7 = ir_emit0(f6, "jump", #i64, [cont_blk], 0, "");
+  ir_seal_block(ir_switch_to_block(f7, cont_blk), cont_blk)
+}
+
+/// Emits `(rc == 1 && obj_tag == want_tag)` header check on heap pointer [ptr_reg].
+local emit_hdr_uniq_check(f: IrFunc, ptr_reg: int, want_tag: int) -> (IrFunc, int) {
+  (f1, rc_v) = ir_emit1(f, "load", #i64, [ptr_reg], flat_rc_off(), "");
+  (f2, obj_tag) = ir_emit1(f1, "uload8", #i64, [ptr_reg], flat_tag_off(), "");
+  (f3, rc_diff) = ir_emit1(f2, "bxor_imm", #i64, [rc_v], 1, "");
+  (f4, tag_diff) = ir_emit1(f3, "bxor_imm", #i64, [obj_tag], want_tag, "");
+  (f5, hdr_diff) = ir_emit1(f4, "bor", #i64, [rc_diff, tag_diff], 0, "");
+  ir_emit1(f5, "icmp_imm", #i8, [hdr_diff], 0, "eq")
+}
+
+/// Emits runtime uniqueness checks for one `prev` slot before the outer `Theta` back-edge.
+local recycle_one_prev(e: OuterEntry, f: IrFunc, st: PingPongState, vmap: FuncValMap, ctx_reg: int) -> (
+  IrFunc,
+  PingPongState,
+) {
+  prev_sv = match func_val_map_get(vmap, e.prev_pvid) { #some(sv) -> sv, #none -> #unit };
+  (f1, pw) = box_to_word_ir(f, prev_sv);
+  (pt, pp) = pw;
+  if !pingpong_is_claimed(st, e.cons.inner_body, e.cons.inner_slot) {
+    (emit_call_rc_if_heap(f1, ctx_reg, pt, pp, "zed_jit_dec_rc"), st)
+  } else {
+    (f2, is_heap) = ir_emit1(f1, "icmp_imm", #i8, [pt], tag_heap_ptr(), "eq");
+    (f3, chk_blk) = ir_create_block(f2);
+    (f4, keep_blk) = ir_create_block(f3);
+    (f5, drop_blk) = ir_create_block(f4);
+    (f6, done_blk) = ir_create_block(f5);
+    (f7, st_done) = ir_append_block_param(f6, done_blk, #i64);
+    (f8, sp_done) = ir_append_block_param(f7, done_blk, #i64);
+    f9 = ir_emit0(f8, "brif", #i8, [is_heap, chk_blk, drop_blk], 0, "");
+    f10 = ir_seal_block(ir_switch_to_block(f9, chk_blk), chk_blk);
+    (f11, uniq) = emit_hdr_uniq_check(f10, pp, e.cons.want_tag);
+    f12 = ir_emit0(f11, "brif", #i8, [uniq, keep_blk, drop_blk], 0, "");
+    f13 = ir_seal_block(ir_switch_to_block(f12, keep_blk), keep_blk);
+    f14 = ir_emit0(f13, "jump", #i64, [done_blk, pt, pp], 0, "");
+    f15 = ir_seal_block(ir_switch_to_block(f14, drop_blk), drop_blk);
+    f16 = emit_call_rc_if_heap(f15, ctx_reg, pt, pp, "zed_jit_dec_rc");
+    (f17, unit_t) = ir_iconst(f16, #i64, tag_unit());
+    (f18, z0) = ir_iconst(f17, #i64, 0);
+    f19 = ir_emit0(f18, "jump", #i64, [done_blk, unit_t, z0], 0, "");
+    f20 = ir_seal_block(ir_switch_to_block(f19, done_blk), done_blk);
+    (f20, set_spare_regs(st, e.cons.spare_idx, (st_done, sp_done)))
+  }
+}
+
+/// Emits runtime uniqueness checks for each ping-pong `prev` slot before the outer `Theta` back-edge.
+recycle_prev_before_backedge(
+  scope: PingPongOuterScope,
+  f: IrFunc,
+  st: PingPongState,
+  vmap: FuncValMap,
+  ctx_reg: int,
+) -> (IrFunc, PingPongState) {
+  res = loop i {
+    initial .cf = f;
+    initial .cst = st;
+    while i < scope.entries.len;
+    e = scope.entries[i] else #outOfBounds -> OuterEntry(prev_pvid: -1, seed_nid: -1, cons: empty_cons());
+    (cf', cst') = recycle_one_prev(e, cf, cst, vmap, ctx_reg);
+  };
+  (res.cf, res.cst)
+}
+
+/// Removes one [OuterEntry]'s registrations from [st].
+local cleanup_entry_state(st: PingPongState, e: OuterEntry) -> PingPongState {
+  supp = loop i {
+    initial .out: [ValueId] = [];
+    while i < st.suppressed_drops.len;
+    v = get_int(st.suppressed_drops, i, -1);
+    out' = if v == e.prev_pvid { out } else { out.push(v) };
+  }.out;
+  cons = loop i {
+    initial .out: [SeedConsumerEntry] = [];
+    while i < st.seed_consumers.len;
+    sc = st.seed_consumers[i]
+      else #outOfBounds -> SeedConsumerEntry(seed_nid: -1, consumer: empty_cons(), seed_elems: []);
+    out' = if sc.seed_nid == e.seed_nid { out } else { out.push(sc) };
+  }.out;
+  claimed = loop i {
+    initial .out: [(int, int)] = [];
+    while i < st.claimed_slots.len;
+    cs = st.claimed_slots[i] else #outOfBounds -> (-1, -1);
+    out' = if cs[0] == e.cons.inner_body && cs[1] == e.cons.inner_slot { out } else { out.push(cs) };
+  }.out;
+  st with { suppressed_drops = supp, seed_consumers = cons, claimed_slots = claimed }
+}
+
+/// Restores per-outer-loop state and drops any remaining `spare` buffer once on outer `Theta` exit.
+finish_on_exit(scope: PingPongOuterScope, f: IrFunc, st: PingPongState, ctx_reg: int) -> (
+  IrFunc,
+  PingPongState,
+) {
+  res = loop i {
+    initial .cf = f;
+    initial .cst = st;
+    while i < scope.entries.len;
+    e = scope.entries[i] else #outOfBounds -> OuterEntry(prev_pvid: -1, seed_nid: -1, cons: empty_cons());
+    (st_reg, sp_reg) = get_spare_regs(cst, e.cons.spare_idx);
+    cst' = cleanup_entry_state(cst, e);
+    cf' = emit_call_rc_if_heap(cf, ctx_reg, st_reg, sp_reg, "zed_jit_dec_rc");
+  };
+  (res.cf, res.cst)
+}
+
+/// Extracts unboxed scalar registers matching [kind] for every element in [seed_elems], or `#none`.
+local collect_inline_seed_regs(kind: int, vmap: FuncValMap, seed_elems: [ValueId]) -> #none | #some([int]) {
+  scan = loop i {
+    initial .ok = kind == array_prealloc_flat_i64() || kind == array_prealloc_flat_f64();
+    initial .regs: [int] = [];
+    while i < seed_elems.len && ok;
+    (ok', regs') = match func_val_map_get(vmap, get_int(seed_elems, i, -1)) {
+      #some(#i64Reg(r)) -> if kind == array_prealloc_flat_i64() { (true, regs.push(r)) } else {
+        (false, regs)
+      },
+      #some(#f64Reg(r)) -> if kind == array_prealloc_flat_f64() { (true, regs.push(r)) } else {
+        (false, regs)
+      },
+      _ -> (false, regs),
+    };
+  };
+  if scan.ok { #some(scan.regs) } else { #none }
+}
+
+/// Stores 32-bit length [len_imm] into `[ap + flat_len_off()]`.
+local emit_store_flat_len(f: IrFunc, ap: int, len_imm: int) -> IrFunc {
+  (f1, lv) = ir_iconst(f, #i32, len_imm);
+  ir_emit0(f1, "store", #i32, [lv, ap], flat_len_off(), "")
+}
+
+/// Writes [seed_elems] into `arr = (at, ap)`, using direct flat stores when [header_verified] and unboxed.
+local write_seed_elems_ir(
+  f: IrFunc,
+  vmap: FuncValMap,
+  rt_regs: (int, int),
+  kind: int,
+  arr: (int, int),
+  seed_elems: [ValueId],
+  header_verified: bool,
+) -> (IrFunc, (int, int)) {
+  (at, ap) = arr;
+  if seed_elems.len == 0 { (if header_verified { emit_store_flat_len(f, ap, 0) } else { f }, arr) } else {
+    inl = if header_verified { collect_inline_seed_regs(kind, vmap, seed_elems) } else { #none };
+    match inl {
+      #some(regs) -> {
+        ty = if kind == array_prealloc_flat_f64() { #f64 } else { #i64 };
+        fw = loop i {
+          initial .cf = f;
+          while i < regs.len;
+          cf' = ir_emit0(cf, "store", ty, [get_int(regs, i, 0), ap], flat_data_off() + i * 8, "");
+        }.cf;
+        (emit_store_flat_len(fw, ap, seed_elems.len), arr)
+      },
+      #none -> {
+        f0 = if header_verified { emit_store_flat_len(f, ap, 0) } else { f };
+        pushed = loop i {
+          initial .cf = f0;
+          initial .cat = at;
+          initial .cap = ap;
+          while i < seed_elems.len;
+          ev_sv = match func_val_map_get(vmap, get_int(seed_elems, i, -1)) {
+            #some(sv) -> sv,
+            #none -> #unit,
+          };
+          (cf1, vw) = box_to_word_ir(cf, ev_sv);
+          cf2 = emit_call_rc_if_heap(cf1, rt_regs[0], vw[0], vw[1], "zed_jit_inc_rc");
+          (cf3, rs) = ir_emit_inst(
+            cf2,
+            "call",
+            #i64,
+            [rt_regs[0], rt_regs[1], cat, cap, vw[0], vw[1]],
+            0,
+            "zed_jit_pvec_push_owned",
+            2,
+          );
+          cf' = cf3;
+          cat' = get_int(rs, 0, 0);
+          cap' = get_int(rs, 1, 0);
+        };
+        (pushed.cf, (pushed.cat, pushed.cap))
+      },
+    }
+  }
+}
+
+/// Emits the inline `spare` reuse check (`rc == 1`, matching tag, `cap >= need_cap`) with cold prealloc.
+local emit_reuse_or_prealloc_ir(
+  f: IrFunc,
+  vmap: FuncValMap,
+  rt_regs: (int, int),
+  cons: PingPongConsumer,
+  seed_elems: [ValueId],
+  spare: (int, int),
+  need_cap: int,
+) -> (IrFunc, (int, int)) {
+  (st_reg, sp_reg) = spare;
+  (f1, is_heap) = ir_emit1(f, "icmp_imm", #i8, [st_reg], tag_heap_ptr(), "eq");
+  (f2, chk_blk) = ir_create_block(f1);
+  (f3, reuse_blk) = ir_create_block(f2);
+  (f4, alloc_blk) = ir_create_block(f3);
+  (f5, merge_blk) = ir_create_block(f4);
+  (f6, m_at) = ir_append_block_param(f5, merge_blk, #i64);
+  (f7, m_ap) = ir_append_block_param(f6, merge_blk, #i64);
+  f8 = ir_emit0(f7, "brif", #i8, [is_heap, chk_blk, alloc_blk], 0, "");
+  f9 = ir_seal_block(ir_switch_to_block(f8, chk_blk), chk_blk);
+  (f10, hdr_ok) = emit_hdr_uniq_check(f9, sp_reg, cons.want_tag);
+  (f11, cap_v) = ir_emit1(f10, "uload32", #i64, [sp_reg], flat_cap_off(), "");
+  (f12, cap_ok) = ir_emit1(f11, "icmp", #i8, [cap_v, need_cap], 0, "uge");
+  (f13, ok) = ir_emit1(f12, "band", #i8, [hdr_ok, cap_ok], 0, "");
+  f14 = ir_emit0(f13, "brif", #i8, [ok, reuse_blk, alloc_blk], 0, "");
+  f15 = ir_seal_block(ir_switch_to_block(f14, reuse_blk), reuse_blk);
+  (f16, rw) = write_seed_elems_ir(f15, vmap, rt_regs, cons.kind, spare, seed_elems, true);
+  f17 = ir_emit0(f16, "jump", #i64, [merge_blk, rw[0], rw[1]], 0, "");
+  f18 = ir_seal_block(ir_switch_to_block(f17, alloc_blk), alloc_blk);
+  f19 = emit_call_rc_if_heap(f18, rt_regs[0], st_reg, sp_reg, "zed_jit_dec_rc");
+  (f20, kind_v) = ir_iconst(f19, #i64, cons.kind);
+  (f21, rs) = ir_emit_inst(
+    f20,
+    "call",
+    #i64,
+    [rt_regs[0], rt_regs[1], kind_v, need_cap],
+    0,
+    "zed_jit_array_with_capacity_owned",
+    2,
+  );
+  (f22, nw) = write_seed_elems_ir(
+    f21,
+    vmap,
+    rt_regs,
+    cons.kind,
+    (get_int(rs, 0, 0), get_int(rs, 1, 0)),
+    seed_elems,
+    false,
+  );
+  f23 = ir_emit0(f22, "jump", #i64, [merge_blk, nw[0], nw[1]], 0, "");
+  (ir_seal_block(ir_switch_to_block(f23, merge_blk), merge_blk), (m_at, m_ap))
+}
+
+/// Lowers a registered ping-pong seed `ArrayMake` node [nid] by claiming and seeding the outer `Theta`'s
+/// `spare` buffer in place (or preallocating on miss).
+try_lower_pingpong_seed(
+  f: IrFunc,
+  st: PingPongState,
+  vmap: FuncValMap,
+  ctx_reg: int,
+  atoms_reg: int,
+  nid: NodeId,
+) -> #none | #some((IrFunc, PingPongState, [SsaVal])) = match find_seed_consumer(st, nid) {
+  #none -> #none,
+  #some(entry) -> {
+    cons = entry.consumer;
+    match eval_bound_source_ir(f, vmap, cons.iv0) {
+      #none -> #none,
+      #some((f1, iv0)) -> match eval_bound_source_ir(f1, vmap, cons.bound) {
+        #none -> #none,
+        #some((f2, bound_v)) -> {
+          (f3, trips) = compute_trip_count_ir(f2, iv0, bound_v, cons.inclusive);
+          (f4, need_cap) = if entry.seed_elems.len == 0 { (f3, trips) } else {
+            ir_emit1(f3, "iadd_imm", #i64, [trips], entry.seed_elems.len, "")
+          };
+          spare = get_spare_regs(st, cons.spare_idx);
+          (f5, unit_t) = ir_iconst(f4, #i64, tag_unit());
+          (f6, z0) = ir_iconst(f5, #i64, 0);
+          st1 = set_spare_regs(st, cons.spare_idx, (unit_t, z0));
+          (f7, aw) = emit_reuse_or_prealloc_ir(
+            f6,
+            vmap,
+            (ctx_reg, atoms_reg),
+            cons,
+            entry.seed_elems,
+            spare,
+            need_cap,
+          );
+          st2 = if pingpong_is_claimed(st1, cons.inner_body, cons.inner_slot) { st1 } else {
+            st1 with { claimed_slots = st1.claimed_slots.push((cons.inner_body, cons.inner_slot)) }
+          };
+          #some((f7, st2, [#wordReg(aw[0], aw[1])]))
+        },
+      },
+    }
+  },
+};
+
+/// Filters [ops] by skipping `#drop(v)` for any `v` in `st.suppressed_drops`, mirroring
+/// `emit_rc_ops_filtered`.
+filter_pingpong_rc_ops(st: PingPongState, ops: [RcOp]) -> [RcOp] = if st.suppressed_drops.len == 0 {
+  ops
+} else {
+  loop i {
+    initial .out: [RcOp] = [];
+    while i < ops.len;
+    op = ops[i] else #outOfBounds -> #dup(-1);
+    skip = match op { #drop(v) -> contains_int(st.suppressed_drops, v), _ -> false };
+    out' = if skip { out } else { out.push(op) };
+  }.out
+};

@@ -568,4 +568,4 @@ Every backend declares an **exhaustive, wildcard-free 12-variant `TargetProfile`
 
 ---
 
-*See also: [Solving the Multicore Dilemma](Solving-the-Multicore-Dilemma.md) · [Motivations and Design Philosophy Behind Zed](Motivations-and-Design-Philosophy-Behind-Zed.md) · [Partial Evaluation](Partial-Evaluation.md) · [Bootstrapping](Bootstrapping.md) · [Full 34-Chapter Language Specification (`design/README.md`)](https://github.com/ZedPL/zedc/blob/main/design/README.md) · [Interactive Playground (`zedlang.org`)](https://zedlang.org/)*
+*See also: [Solving the Multicore Dilemma](Solving-the-Multicore-Dilemma.md) · [Motivations and Design Philosophy Behind Zed](Motivations-and-Design-Philosophy-Behind-Zed.md) · [Partial Evaluation](Partial-Evaluation.md) · [Bootstrapping](Bootstrapping.md) · [Full 34-Chapter Language Specification (`design/README.md`)](https://github.com/ZedPL/zedc/blob/main/design/README.md) · [Interactive Playground (`zedpl.org`)](https://zedpl.org/)*

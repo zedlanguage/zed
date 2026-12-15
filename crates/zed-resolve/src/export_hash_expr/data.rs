@@ -3,13 +3,16 @@
 
 use zed_hash::Hasher;
 use zed_intern::StringInterner;
-use zed_syntax::ast::{DisplayExpr, Expr};
+use zed_syntax::ast::{
+    AstArena, BindTarget, Decl, DeclId, DisplayExpr, Expr, ExprId, Param, TypeId,
+};
 
 use crate::export_hash::HashWork;
 use crate::export_hash_gen::{hash_step_expr_match_for, hash_with_facet_expr};
 use crate::export_hash_ty::hash_sym_slice;
 
 pub(super) fn hash_step_expr_data(
+    arena: &AstArena,
     expr: &Expr,
     interner: &StringInterner,
     h: &mut Hasher,
@@ -60,7 +63,7 @@ pub(super) fn hash_step_expr_data(
             }
         }
         Expr::Display(display) => hash_display_expr(display, h, work),
-        other => hash_step_expr_range_with(other, interner, h, work),
+        other => hash_step_expr_range_with(arena, other, interner, h, work),
     }
 }
 
@@ -88,6 +91,7 @@ fn hash_display_expr(display: &DisplayExpr, h: &mut Hasher, work: &mut Vec<HashW
 }
 
 fn hash_step_expr_range_with(
+    arena: &AstArena,
     expr: &Expr,
     interner: &StringInterner,
     h: &mut Hasher,
@@ -126,11 +130,11 @@ fn hash_step_expr_range_with(
             crate::walk_spec::hash_without_expr(*base, *facet, args.as_deref(), interner, h, work);
         }
         Expr::Remap(r) => crate::walk_remap::hash_remap_expr(r, interner, h, work),
-        other => hash_step_expr_ctrl(other, h, work),
+        other => hash_step_expr_ctrl(arena, other, h, work),
     }
 }
 
-fn hash_step_expr_ctrl(expr: &Expr, h: &mut Hasher, work: &mut Vec<HashWork>) {
+fn hash_step_expr_ctrl(arena: &AstArena, expr: &Expr, h: &mut Hasher, work: &mut Vec<HashWork>) {
     match expr {
         Expr::Block { stmts, tail } => {
             h.write_tag(0x5B);
@@ -164,6 +168,7 @@ fn hash_step_expr_ctrl(expr: &Expr, h: &mut Hasher, work: &mut Vec<HashWork>) {
             work.push(HashWork::PopScope);
             work.push(HashWork::Expr(*body));
             for p in params.iter().rev() {
+                h.write_bool(arena.is_erased_param(p));
                 h.write_bool(p.ty.is_some());
                 h.write_bool(p.default.is_some());
                 work.push(HashWork::BindParam {
@@ -189,18 +194,56 @@ pub(super) fn hash_dot_bind_meta(
     interner: &StringInterner,
     h: &mut Hasher,
 ) {
+    match stmt {
+        zed_syntax::ast::Stmt::Bind { targets, .. } => {
+            hash_dot_bind_meta_targets(meta, targets, interner, h);
+        }
+        zed_syntax::ast::Stmt::IndexedDef { name, .. } => {
+            hash_dot_bind_meta_targets(meta, &[BindTarget::Name(*name)], interner, h);
+        }
+        _ => hash_dot_bind_meta_targets(meta, &[], interner, h),
+    }
+}
+
+pub(crate) fn hash_decl_dot_meta(
+    arena: &AstArena,
+    id: DeclId,
+    decl: &Decl,
+    interner: &StringInterner,
+    h: &mut Hasher,
+) -> bool {
+    if arena.syntax_mode() != zed_syntax::SyntaxMode::DotAssign {
+        return false;
+    }
+    let Some(meta) = arena.decl_dot_meta(id) else {
+        return false;
+    };
+    match decl {
+        Decl::Bind { targets, .. } => hash_dot_bind_meta_targets(meta, targets, interner, h),
+        Decl::IndexedDef { name, .. } => {
+            hash_dot_bind_meta_targets(meta, &[BindTarget::Name(*name)], interner, h);
+        }
+        _ => hash_dot_bind_meta_targets(meta, &[], interner, h),
+    }
+    true
+}
+
+fn hash_dot_bind_meta_targets(
+    meta: &zed_syntax::DotBindMeta,
+    targets: &[BindTarget],
+    interner: &StringInterner,
+    h: &mut Hasher,
+) {
     h.write_tag(0x7A);
     h.write_u64(u64::try_from(meta.exposed_targets.len()).unwrap_or(u64::MAX));
     for &exp in &meta.exposed_targets {
         h.write_bool(exp);
     }
-    if let zed_syntax::ast::Stmt::Bind { targets, .. } = stmt {
-        for (i, t) in targets.iter().enumerate() {
-            if meta.target_exposed(i)
-                && let zed_syntax::ast::BindTarget::Name(sym) = t
-            {
-                h.write_str(interner.resolve_or_empty(*sym));
-            }
+    for (i, t) in targets.iter().enumerate() {
+        if meta.target_exposed(i)
+            && let BindTarget::Name(sym) = t
+        {
+            h.write_str(interner.resolve_or_empty(*sym));
         }
     }
     match &meta.destruct {
@@ -228,6 +271,85 @@ pub(super) fn hash_dot_bind_meta(
             h.write_str(interner.resolve_or_empty(sym));
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bind alpha-hasher frames top-level exports, nested local flags, and alpha targets"
+)]
+pub(crate) fn hash_decl_bind(
+    has_dot_meta: bool,
+    local: bool,
+    targets: &[BindTarget],
+    ty: Option<TypeId>,
+    value: ExprId,
+    include_name: bool,
+    bind_in_alpha: bool,
+    interner: &StringInterner,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    h.write_tag(0x06);
+    if bind_in_alpha && local {
+        h.write_tag(0x37);
+    }
+    h.write_u64(u64::try_from(targets.len()).unwrap_or(u64::MAX));
+    h.write_bool(ty.is_some());
+    let write_target_names = include_name || (bind_in_alpha && !local && !has_dot_meta);
+    for t in targets {
+        match t {
+            BindTarget::Name(sym) => {
+                h.write_tag(0x0A);
+                if write_target_names {
+                    h.write_str(interner.resolve_or_empty(*sym));
+                }
+            }
+            BindTarget::Wild => h.write_tag(0x0B),
+        }
+    }
+    if bind_in_alpha {
+        for t in targets.iter().rev() {
+            if let BindTarget::Name(sym) = t {
+                work.push(HashWork::BindLocal(*sym));
+            }
+        }
+    }
+    work.push(HashWork::Expr(value));
+    if let Some(t) = ty {
+        work.push(HashWork::Type(t));
+    }
+}
+
+pub(crate) fn push_hash_law_body(
+    arena: &AstArena,
+    params: &[Param],
+    body: ExprId,
+    proof: Option<ExprId>,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    h.write_u64(u64::try_from(params.len()).unwrap_or(u64::MAX));
+    for p in params {
+        h.write_bool(arena.is_erased_param(p));
+        h.write_bool(p.ty.is_some());
+        h.write_bool(p.default.is_some());
+    }
+    h.write_bool(proof.is_some());
+    work.push(HashWork::PopScope);
+    if let Some(p) = proof {
+        work.push(HashWork::Expr(p));
+    }
+    work.push(HashWork::Expr(body));
+    for p in params.iter().rev() {
+        work.push(HashWork::BindLocal(p.name));
+        if let Some(d) = p.default {
+            work.push(HashWork::Expr(d));
+        }
+        if let Some(t) = p.ty {
+            work.push(HashWork::Type(t));
+        }
+    }
+    work.push(HashWork::PushScope);
 }
 
 pub(crate) fn hash_type_refines(

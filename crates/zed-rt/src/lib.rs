@@ -320,9 +320,9 @@ pub use dag_exec_abi_dag::{DagChunkFn, RtDagScheduleDesc, zed_rt_dag_schedule_ru
 pub use dbsp::{
     ClosedWindow, DbspDistinctPipeline, DbspError, DbspKWayJoinCircuit, FirstArrivalDedupWindow,
     FixConfig, FixOutcome, FrontierAntichain, KeyedCoalescer, LatePolicy, LatestSignal,
-    MergeStream, MergeTag, NestedFixRunner, OrderMode, PathGraph, PathSummary, TaggedEvent,
-    TumblingWindow, WaveScheduler, WaveStamp, WindowEventOutcome, ZDelay, ZDifferentiator,
-    ZIntegrator,
+    MAX_DELAY_DEPTH, MergeStream, MergeTag, NestedFixRunner, OrderMode, PathGraph, PathSummary,
+    TaggedEvent, TumblingWindow, WaveScheduler, WaveStamp, WindowEventOutcome, ZDelay,
+    ZDifferentiator, ZIntegrator,
 };
 pub use ffi_runtime::{
     FfiRuntimeState, ZED_ISOLATE_WORKER_ARG, dispatch_ffi_isolate_payload,
@@ -455,12 +455,13 @@ pub use store::{
     UnconsumedTxnViolation, verify_catalog_handshake,
 };
 pub use tls_chain::{
-    BasicConstraints, KeyUsage, MAX_CERT_DER_BYTES, MAX_CHAIN_LEN, MAX_RSA_MODULUS_BYTES,
-    MIN_RSA_MODULUS_BYTES, RsaPrivateKey, RsaPublicKey, TlsChainError, TrustStore, VerifiedChain,
-    X509BuildParams, X509Certificate, X509SigAlg, build_signed_x509_v3_der, ct_eq_bytes,
-    is_valid_dns_hostname, match_dns_pattern, rsa_pkcs1_sha256_sign, rsa_pkcs1_sha256_verify,
-    rsa_pss_sha256_sign, rsa_pss_sha256_verify, tls13_server_cert_verify_input,
-    verify_certificate_chain,
+    BasicConstraints, ExtKeyUsage, KeyUsage, MAX_CERT_DER_BYTES, MAX_CHAIN_LEN,
+    MAX_RSA_MODULUS_BYTES, MIN_RSA_MODULUS_BYTES, OID_ANY_EXT_KEY_USAGE, OID_KP_CLIENT_AUTH,
+    OID_KP_SERVER_AUTH, RsaPrivateKey, RsaPublicKey, TlsChainError, TrustStore, VerifiedChain,
+    X509BuildParams, X509Certificate, X509SigAlg, build_signed_x509_v3_der,
+    build_signed_x509_v3_der_with_eku, ct_eq_bytes, is_valid_dns_hostname, match_dns_pattern,
+    rsa_pkcs1_sha256_sign, rsa_pkcs1_sha256_verify, rsa_pss_sha256_sign, rsa_pss_sha256_verify,
+    tls13_server_cert_verify_input, verify_certificate_chain,
 };
 pub use tls_tcp::{
     MAX_TLS_CIPHERTEXT, TLS_CT_HANDSHAKE, TLS_MAX_PLAINTEXT_BYTES, TlsClientConfig,

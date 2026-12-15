@@ -8,7 +8,9 @@ import hash.hasher.{FramedHasher};
 
 import resolve.deps.arr.{get_bool, get_int};
 
-import resolve.deps.ast_decl.{DotBindMeta, RecDestructField, dot_meta_target_exposed};
+import resolve.deps.ast.{AstArena, ast_is_erased_param};
+
+import resolve.deps.ast_decl.{AstDecl, AstDeclBind, DotBindMeta, RecDestructField, dot_meta_target_exposed};
 
 import resolve.deps.ast_expr.{AstDisplayExpr, AstExpr, AstFieldUpdate, AstRecordField};
 
@@ -69,13 +71,14 @@ local hash_display_expr(display: AstDisplayExpr, h: FramedHasher, work: [HashWor
 /// `Else`/`Match`/`For`/`Loop`/`Error` to `hash_step_expr_match_for`.
 ///
 /// ## Params
+/// - [arena]: Source `AstArena`.
 /// - [expr]: Control-flow expression node.
 /// - [h]: Active `FramedHasher`.
 /// - [work]: Active `HashWork` stack.
 ///
 /// ## Returns
 /// Pair `(updated_hasher, updated_work)`.
-local hash_step_expr_ctrl(expr: AstExpr, h: FramedHasher, work: [HashWork]) -> (
+local hash_step_expr_ctrl(arena: AstArena, expr: AstExpr, h: FramedHasher, work: [HashWork]) -> (
   FramedHasher,
   [HashWork],
 ) = match expr {
@@ -103,7 +106,8 @@ local hash_step_expr_ctrl(expr: AstExpr, h: FramedHasher, work: [HashWork]) -> (
       initial .cw = w0;
       while i < x.params.len;
       p: AstParam = x.params[x.params.len - 1 - i] else #outOfBounds -> dummy_param();
-      ch' = ch.write_bool(p.ty >= 0).write_bool(p.default_expr >= 0);
+      c0 = ch.write_bool(ast_is_erased_param(arena, p));
+      ch' = c0.write_bool(p.ty >= 0).write_bool(p.default_expr >= 0);
       // All lambda parameters expose their names (matches post-A7 `export_hash_expr/data.rs`).
       w1 = push_hw(cw, #hwBindParam(HashBindParam(name: p.name, public_name: true)));
       w2: [HashWork] = if p.default_expr >= 0 then push_hw(w1, #hwExpr(p.default_expr)) else w1;
@@ -117,6 +121,7 @@ local hash_step_expr_ctrl(expr: AstExpr, h: FramedHasher, work: [HashWork]) -> (
 /// Hashes `Expr::Is`, `Expr::Range`, `Expr::With`, `Expr::WithFacet`, and `Expr::Without`.
 ///
 /// ## Params
+/// - [arena]: Source `AstArena`.
 /// - [expr]: Expression node.
 /// - [interner]: String interner.
 /// - [h]: Active `FramedHasher`.
@@ -125,6 +130,7 @@ local hash_step_expr_ctrl(expr: AstExpr, h: FramedHasher, work: [HashWork]) -> (
 /// ## Returns
 /// Pair `(updated_hasher, updated_work)`.
 local hash_step_expr_range_with(
+  arena: AstArena,
   expr: AstExpr,
   interner: StringInterner,
   h: FramedHasher,
@@ -156,12 +162,13 @@ local hash_step_expr_range_with(
   #exprWithFacet(x) -> hash_with_facet_expr(x.base, x.facet, x.args, interner, h, work),
   #exprWithout(x) -> hash_without_expr(x.base, x.facet, x.has_args, x.args, interner, h, work),
   #exprRemap(r) -> hash_remap_expr(r, interner, h, work),
-  other -> hash_step_expr_ctrl(other, h, work),
+  other -> hash_step_expr_ctrl(arena, other, h, work),
 };
 
 /// Hashes data-constructor, parallel-bool, annotated, display, and control-flow expressions.
 ///
 /// ## Params
+/// - [arena]: Source `AstArena`.
 /// - [expr]: Expression node.
 /// - [interner]: String interner.
 /// - [h]: Active `FramedHasher`.
@@ -169,10 +176,13 @@ local hash_step_expr_range_with(
 ///
 /// ## Returns
 /// Pair `(updated_hasher, updated_work)`.
-hash_step_expr_data(expr: AstExpr, interner: StringInterner, h: FramedHasher, work: [HashWork]) -> (
-  FramedHasher,
-  [HashWork],
-) = match expr {
+hash_step_expr_data(
+  arena: AstArena,
+  expr: AstExpr,
+  interner: StringInterner,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) = match expr {
   #exprTuple(items) -> {
     h1 = h.write_tag(0x55).write_u64(items.len);
     w1 = loop i {
@@ -229,22 +239,22 @@ hash_step_expr_data(expr: AstExpr, interner: StringInterner, h: FramedHasher, wo
     (st.ch, st.cw)
   },
   #exprDisplay(d) -> hash_display_expr(d, h, work),
-  other -> hash_step_expr_range_with(other, interner, h, work),
+  other -> hash_step_expr_range_with(arena, other, interner, h, work),
 };
 
-/// Hashes `DotBindMeta` (`0x7A`) side-table framing for `DotAssign` statements.
+/// Hashes `DotBindMeta` (`0x7A`) side-table framing over an explicit [targets] slice.
 ///
 /// ## Params
-/// - [meta]: Statement `DotBindMeta`.
-/// - [stmt]: Underlying `AstStmt`.
+/// - [meta]: Statement or declaration `DotBindMeta`.
+/// - [targets]: Binding targets for exposed-name framing.
 /// - [interner]: String interner.
 /// - [h]: Active `FramedHasher`.
 ///
 /// ## Returns
 /// Updated `FramedHasher`.
-hash_dot_bind_meta(
+local hash_dot_bind_meta_targets(
   meta: DotBindMeta,
-  stmt: AstStmt,
+  targets: [BindTarget],
   interner: StringInterner,
   h: FramedHasher,
 ) -> FramedHasher {
@@ -255,20 +265,17 @@ hash_dot_bind_meta(
     ch' = ch.write_bool(get_bool(meta.exposed_targets, i, false));
   }.ch;
   // Hash exposed target identifiers verbatim because they form part of the block's record type.
-  h2 = match stmt {
-    #stmtBind(sb) -> loop i {
-      initial .ch = h1;
-      while i < sb.targets.len;
-      t: BindTarget = sb.targets[i] else #outOfBounds -> #bindWild;
-      if dot_meta_target_exposed(meta, i) {
-        ch' = match t {
-          #bindName(sym) -> ch.write_str(interner_resolve_or_empty(interner, sym)),
-          #bindWild -> ch,
-        };
+  h2 = loop i {
+    initial .ch = h1;
+    while i < targets.len;
+    t: BindTarget = targets[i] else #outOfBounds -> #bindWild;
+    if dot_meta_target_exposed(meta, i) {
+      ch' = match t {
+        #bindName(sym) -> ch.write_str(interner_resolve_or_empty(interner, sym)),
+        #bindWild -> ch,
       };
-    }.ch,
-    _ -> h1,
-  };
+    };
+  }.ch;
   // Match exact Rust destructuring framing (`0` plain, `1` tuple, `2` record without len prefix).
   h3 = match meta.destruct {
     #destructPlain -> h2.write_tag(0),
@@ -293,4 +300,105 @@ hash_dot_bind_meta(
       if ack.exposed then ha.write_str(interner_resolve_or_empty(interner, ack.sym)) else ha
     },
   }
+}
+
+/// Hashes `DotBindMeta` (`0x7A`) side-table framing for `DotAssign` statements.
+///
+/// ## Params
+/// - [meta]: Statement `DotBindMeta`.
+/// - [stmt]: Underlying `AstStmt`.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+///
+/// ## Returns
+/// Updated `FramedHasher`.
+hash_dot_bind_meta(
+  meta: DotBindMeta,
+  stmt: AstStmt,
+  interner: StringInterner,
+  h: FramedHasher,
+) -> FramedHasher = match stmt {
+  #stmtBind(sb) -> hash_dot_bind_meta_targets(meta, sb.targets, interner, h),
+  #stmtIndexedDef(sd) -> hash_dot_bind_meta_targets(meta, [#bindName(sd.name)], interner, h),
+  _ -> hash_dot_bind_meta_targets(meta, [], interner, h),
+};
+
+/// Hashes `DotBindMeta` (`0x7A`) side-table framing for `DotAssign` declarations when present.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [id]: Declaration ID.
+/// - [decl]: Underlying `AstDecl`.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+///
+/// ## Returns
+/// Pair `(updated_hasher, has_dot_meta)`.
+hash_decl_dot_meta(arena: AstArena, id: int, decl: AstDecl, interner: StringInterner, h: FramedHasher) -> (
+  FramedHasher,
+  bool,
+) = match arena.syntax_mode {
+  #legacy -> (h, false),
+  #dotAssign -> match arena.decl_dot_metas.get(id) {
+    #notFound -> (h, false),
+    meta -> {
+      nh = match decl {
+        #declBind(db) -> hash_dot_bind_meta_targets(meta, db.targets, interner, h),
+        #declIndexedDef(dd) -> hash_dot_bind_meta_targets(meta, [#bindName(dd.name)], interner, h),
+        _ -> hash_dot_bind_meta_targets(meta, [], interner, h),
+      };
+      (nh, true)
+    },
+  },
+};
+
+/// Hashes `Decl::Bind` (`0x06`, optional `0x37` nested local flag), framing exposed names and alpha slots.
+///
+/// ## Params
+/// - [d]: Binding declaration payload.
+/// - [has_dot_meta]: `true` when `DotBindMeta` was emitted for this declaration.
+/// - [include_name]: `true` for public top-level exports.
+/// - [bind_in_alpha]: `true` for block-nested declarations.
+/// - [interner]: String interner.
+/// - [h]: Active `FramedHasher`.
+/// - [work]: Active `HashWork` stack.
+///
+/// ## Returns
+/// Pair `(updated_hasher, updated_work)`.
+hash_decl_bind(
+  d: AstDeclBind,
+  has_dot_meta: bool,
+  include_name: bool,
+  bind_in_alpha: bool,
+  interner: StringInterner,
+  h: FramedHasher,
+  work: [HashWork],
+) -> (FramedHasher, [HashWork]) {
+  h0 = h.write_tag(0x06);
+  h1 = if bind_in_alpha && d.local_kw then h0.write_tag(0x37) else h0;
+  h2 = h1.write_u64(d.targets.len).write_bool(d.ty >= 0);
+  write_names = include_name || bind_in_alpha && !d.local_kw && !has_dot_meta;
+  h3 = loop i {
+    initial .ch = h2;
+    while i < d.targets.len;
+    t: BindTarget = d.targets[i] else #outOfBounds -> #bindWild;
+    ch' = match t {
+      #bindName(sym) -> {
+        c0 = ch.write_tag(0x0A);
+        if write_names { c0.write_str(interner_resolve_or_empty(interner, sym)) } else { c0 }
+      },
+      #bindWild -> ch.write_tag(0x0B),
+    };
+  }.ch;
+  wb = if !bind_in_alpha { work } else {
+    loop i {
+      initial .cw = work;
+      while i < d.targets.len;
+      t: BindTarget = d.targets[d.targets.len - 1 - i] else #outOfBounds -> #bindWild;
+      cw' = match t { #bindName(sym) -> push_hw(cw, #hwBindLocal(sym)), #bindWild -> cw };
+    }.cw
+  };
+  w0 = push_hw(wb, #hwExpr(d.value));
+  w1: [HashWork] = if d.ty >= 0 then push_hw(w0, #hwType(d.ty)) else w0;
+  (h3, w1)
 }

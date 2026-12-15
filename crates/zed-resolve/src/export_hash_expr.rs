@@ -5,7 +5,7 @@ mod data;
 
 use zed_hash::Hasher;
 use zed_intern::{StringInterner, SymId};
-use zed_syntax::ast::{AstArena, BindTarget, CallArg, Expr, ExprId, Stmt, StmtId, TypeId};
+use zed_syntax::ast::{AstArena, BindTarget, CallArg, Decl, Expr, ExprId, Stmt, StmtId, TypeId};
 
 use self::data::{hash_dot_bind_meta, hash_step_expr_data};
 use crate::export_hash::{HashWork, LocalHashEnv};
@@ -353,7 +353,7 @@ fn hash_step_expr_ops(
             h.write_tag(0x54);
             h.write_u8(*op as u8);
         }
-        other => hash_step_expr_data(other, interner, h, work),
+        other => hash_step_expr_data(arena, other, interner, h, work),
     }
 }
 
@@ -406,7 +406,42 @@ fn hash_step_expr_member_ops(
     }
 }
 
-pub(crate) use self::data::{hash_type_refines, push_ref_type_refines};
+pub(crate) use self::data::{
+    hash_decl_bind, hash_decl_dot_meta, hash_type_refines, push_hash_law_body,
+    push_ref_type_refines,
+};
+
+pub(crate) fn hash_decl_indexed(
+    decl: &Decl,
+    include_name: bool,
+    bind_in_alpha: bool,
+    interner: &StringInterner,
+    h: &mut Hasher,
+    work: &mut Vec<HashWork>,
+) {
+    if let Decl::IndexedDef {
+        local,
+        name,
+        keys,
+        value,
+        boundaries,
+    } = decl
+    {
+        hash_indexed_def(
+            0x08,
+            *local,
+            *name,
+            keys,
+            *value,
+            boundaries,
+            include_name,
+            bind_in_alpha,
+            interner,
+            h,
+            work,
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {
