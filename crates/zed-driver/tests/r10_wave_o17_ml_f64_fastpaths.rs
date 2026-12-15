@@ -249,7 +249,12 @@ fn wave_o17_clif_verifies_leaf_inlining_and_flat_licm() -> Res {
         || dot_clif.contains("urem")
         || (!dot_clif.contains("sdiv")
             && !dot_clif.contains("srem")
-            && (dot_clif.contains("umulhi") || dot_clif.contains("band")));
+            && !dot_clif.contains("zed_jit_i64_div_euclid")
+            && !dot_clif.contains("zed_jit_i64_rem_pos")
+            && (dot_clif.contains("umulhi")
+                || dot_clif.contains("band")
+                || dot_clif.contains("sshr")
+                || dot_clif.contains("ushr")));
     assert!(
         fast_div_mod,
         "expected inline div/mod fast path in dot_tiled CLIF"
