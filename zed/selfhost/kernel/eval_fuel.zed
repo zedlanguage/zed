@@ -10,7 +10,7 @@ import intern.interner.{SymId};
 
 import kernel.eval_hooks.{EvalHooks, EvalOutcomeRes, FrameStepRes, call_eval_term_internal};
 
-import kernel.eval_memo.{session_lookup_memo_call};
+import kernel.eval_memo.{session_lookup_memo_call_with_captures};
 
 import kernel.eval_prov.{session_unwind_nested_prov};
 
@@ -388,7 +388,7 @@ invoke_closure_with_fuel(
 ) -> FrameStepRes = if val_is_atom(s.store.vals, callee) { #ok(s, #next(#apply(callee)), frames) } else {
   match val_get(s.store.vals, callee) {
     #closure(cl) -> if cl.params.len != args.len { #err(#arityMismatch(cl.params.len, args.len)) } else {
-      (s0, ml) = session_lookup_memo_call(s, cl.body, args);
+      (s0, ml) = session_lookup_memo_call_with_captures(s, cl.body, cl.captures, args);
       match ml {
         #hit(cached) -> #ok(s0, #next(#apply(cached)), frames),
         other_ml -> {
@@ -419,9 +419,10 @@ invoke_closure_with_fuel(
             },
             #pushBoundary(bf) -> {
               c_env = build_callee_env(cl.captures, cl.params, args);
-              fs_ms = match other_ml { #miss(fid, kd) -> fs1.push(#memoStore(fid, kd)), _ -> fs1 };
+              fs_bf = fs1.push(bf);
+              fs_ms = match other_ml { #miss(fid, kd) -> fs_bf.push(#memoStore(fid, kd)), _ -> fs_bf };
               s2 = s1 with { env = c_env, active_cap_fids = s1.active_cap_fids.push(opt_family_id_none()) };
-              #ok(s2, #next(#eval(cl.body)), fs_ms.push(bf).push(#restoreEnv(s1.env)))
+              #ok(s2, #next(#eval(cl.body)), fs_ms.push(#restoreEnv(s1.env)))
             },
           }
         },

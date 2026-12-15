@@ -156,33 +156,48 @@ zir_c_export_of(m: ZirModule, fid: FuncId) -> #none | #some(ZirCExport) {
 validate_ffi_metadata(m: ZirModule) -> #ok | #err(ZirError) {
   fcnt = m.funcs.len;
   c1 = loop i {
-    initial .failed = false;
-    initial .bad = 0;
-    while i < m.foreign_imports.len && !failed;
-    (f1, b1) = match m.foreign_imports[i] {
-      #outOfBounds -> (false, 0),
-      imp -> if imp.func < 0 || imp.func >= fcnt then (true, imp.func) else (false, 0),
+    initial .err: #none | #some(ZirError) = #none;
+    initial .seen: Map(int, bool) = Map();
+    while i < m.foreign_imports.len && match err { #none -> true, #some(_) -> false };
+    (err', seen') = match m.foreign_imports[i] {
+      #outOfBounds -> (err, seen),
+      imp -> if imp.func < 0 || imp.func >= fcnt {
+        (#some(#funcOutOfBounds(imp.func, fcnt)), seen)
+      } else if seen.contains(imp.func) {
+        (#some(#invalidAttachedPlan("foreign_import", i, "duplicate foreign_import for function")), seen)
+      } else if imp.param_consumes.len != imp.params.len {
+        (
+          #some(
+            #invalidAttachedPlan("foreign_import", i, "param_consumes length does not match params length"),
+          ),
+          seen,
+        )
+      } else if match imp.ret_refinement {
+        #none -> false,
+        #some(rr) -> match (rr.min, rr.max) { (#some(lo), #some(hi)) -> lo > hi, _ -> false },
+      } { (#some(#invalidAttachedPlan("foreign_import", i, "ret_refinement min exceeds max")), seen) } else {
+        (err, seen.set(imp.func, true))
+      },
     };
-    if f1 {
-      failed' = true;
-      bad' = b1;
-    };
-  };
-  if c1.failed { #err(#funcOutOfBounds(c1.bad, fcnt)) } else {
-    c2 = loop i {
-      initial .failed = false;
-      initial .bad = 0;
-      while i < m.c_exports.len && !failed;
-      (f2, b2) = match m.c_exports[i] {
-        #outOfBounds -> (false, 0),
-        exp -> if exp.func < 0 || exp.func >= fcnt then (true, exp.func) else (false, 0),
-      };
-      if f2 {
-        failed' = true;
-        bad' = b2;
-      };
-    };
-    if c2.failed { #err(#funcOutOfBounds(c2.bad, fcnt)) } else { #ok }
+  }.err;
+  match c1 {
+    #some(e) -> #err(e),
+    #none -> {
+      c2 = loop i {
+        initial .err: #none | #some(ZirError) = #none;
+        initial .seen: Map(int, bool) = Map();
+        while i < m.c_exports.len && match err { #none -> true, #some(_) -> false };
+        (err', seen') = match m.c_exports[i] {
+          #outOfBounds -> (err, seen),
+          exp -> if exp.func < 0 || exp.func >= fcnt {
+            (#some(#funcOutOfBounds(exp.func, fcnt)), seen)
+          } else if seen.contains(exp.func) {
+            (#some(#invalidAttachedPlan("c_export", i, "duplicate c_export for function")), seen)
+          } else { (err, seen.set(exp.func, true)) },
+        };
+      }.err;
+      match c2 { #some(e) -> #err(e), #none -> #ok }
+    },
   }
 }
 
@@ -222,7 +237,17 @@ local hash_foreign_import(
     #some(rel) -> hd.write_bool(true).write_str(rel),
   };
   hf = write_opt_atom_name(write_opt_atom_name(he, interner, imp.lost_atom), interner, imp.signal_atom);
-  write_opt_atom_name(write_opt_atom_name(hf, interner, imp.exit_atom), interner, imp.none_atom).finish
+  hg = write_opt_atom_name(write_opt_atom_name(hf, interner, imp.exit_atom), interner, imp.none_atom);
+  hh = match imp.ret_refinement {
+    #none -> hg,
+    #some(rr) -> {
+      r0 = hg.write_tag(95);
+      r1 = match rr.min { #none -> r0.write_bool(false), #some(v) -> r0.write_bool(true).write_i64(v) };
+      r2 = match rr.max { #none -> r1.write_bool(false), #some(v) -> r1.write_bool(true).write_i64(v) };
+      write_opt_atom_name(r2.write_bool(rr.non_empty), interner, rr.fail_atom)
+    },
+  };
+  hh.finish
 }
 
 /// Mixes FFI import and C export side-tables α-invariantly into [base] under tag `0xA9` (`169`).

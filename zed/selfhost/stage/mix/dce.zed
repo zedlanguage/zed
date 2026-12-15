@@ -151,7 +151,14 @@ rebuild_live_module_with_rewrites(
             while i < src.funcs.len;
             out' = out.push(#some(i));
           }.out;
-          #ok(builder_finish(builder_copy_ffi_metadata_from(c_run.builder, src, id_remap)))
+          m_raw = builder_finish(builder_copy_ffi_metadata_from(c_run.builder, src, id_remap));
+          #ok(
+            m_raw with {
+              intrinsics = src.intrinsics,
+              cryptosafe_funcs = src.cryptosafe_funcs,
+              memoized_funcs = src.memoized_funcs,
+            },
+          )
         },
         e -> #err(e),
       }

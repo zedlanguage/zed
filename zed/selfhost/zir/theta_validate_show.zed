@@ -127,6 +127,7 @@ theta_error_show(err: ThetaError) -> Utf8String {
       ++ int_dec_str(prev),
     #forParallelFamHasRuntimeStops -> "ForParallelFam loop cannot carry runtime stops, "
       ++ "non-Presburger guards, or breaks",
+    #invalidWavefront(reason) -> "invalid ThetaWavefrontSpec: " ++ reason,
     #digestMismatch -> "ThetaLoopPlan digest mismatch",
     #codec(reason) -> "invalid ThetaLoopPlan binary payload: " ++ reason,
     #eval(reason) -> "Theta evaluation error: " ++ reason,

@@ -343,9 +343,13 @@ local shape_tag(shape: KernelShape) -> int = match shape { #dot -> 1, #gemv -> 2
 /// `#ok`, or `#err(#invalidTile(block, lanes))` / `#err(#invalidCodec(format))`.
 quant_kernel_plan_validate(p: QuantKernelPlan) -> #ok
   | #err(#invalidTile(int, int) | #invalidCodec(QuantFormat)) {
-  if p.lanes <= 0 || p.block != 0 && p.block mod p.lanes != 0 { #err(#invalidTile(p.block, p.lanes)) } else {
+  if p.lanes <= 0 || p.block < 0 || p.super_block < 0 || p.block != 0 && p.block mod p.lanes != 0 {
+    #err(#invalidTile(p.block, p.lanes))
+  } else {
+    packed_bits = p.codec.codes_per_word * quant_format_code_bits(p.format);
     codec_ok = p.codec.lut == quant_format_lut_decoded(p.format)
       && p.codec.codes_per_word >= 1
+      && packed_bits <= 64
       && (p.codec.mask == 0 || quant_codec_code_bits(p.codec) == quant_format_code_bits(p.format))
       && (p.super_block == 0 || p.block != 0 && p.super_block mod p.block == 0);
     if codec_ok then #ok else #err(#invalidCodec(p.format))

@@ -195,6 +195,21 @@ pub(crate) fn run_mix_pass(
     stats.work_used = engine.budget.work_used;
     stats.mem_used = engine.budget.mem_used;
     stats.residualized_on_limit = engine.budget.limit_hit;
+    for tag in &src.intrinsics {
+        if let Some(&new_fid) = engine.base_fids.get(tag.func.0 as usize) {
+            engine.builder.record_intrinsic(new_fid, tag.id);
+        }
+    }
+    for &fid in &src.cryptosafe_funcs {
+        if let Some(&new_fid) = engine.base_fids.get(fid.0 as usize) {
+            engine.builder.record_cryptosafe(new_fid);
+        }
+    }
+    for &fid in &src.memoized_funcs {
+        if let Some(&new_fid) = engine.base_fids.get(fid.0 as usize) {
+            engine.builder.record_memoized(new_fid);
+        }
+    }
     engine
         .builder
         .copy_ffi_metadata_from(src, |fid| engine.base_fids.get(fid.0 as usize).copied());
@@ -399,5 +414,48 @@ impl<'a> MixEngine<'a> {
             let _ = self.side_table.insert(ov, StageTag::Pruned);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bta::{BtaConfig, analyze_bta};
+    use zed_span::Span;
+    use zed_zir::{ParamSpec, ZirType};
+
+    #[test]
+    fn step_node_oob_latches_node_out_of_bounds_error() {
+        let mut interner = Interner::new();
+        let sp = Span::synthetic();
+        let int_f = EdgeFact::typed(ZirType::Int);
+        let mut mb = ModuleBuilder::new();
+        let (f0, r0, p0) = mb
+            .begin_function(
+                interner.intern("oob_fn"),
+                &[ParamSpec::new(int_f)],
+                true,
+                sp,
+            )
+            .expect("fn");
+        mb.set_entry(f0);
+        mb.set_region_results(r0, &[p0[0]]).expect("res");
+        let mut m = mb.finish();
+        let bta =
+            analyze_bta(&m, &BtaSeeds::default(), &interner, BtaConfig::default()).expect("bta");
+        m.regions.get_mut(r0).expect("r0").nodes.push(NodeId(999));
+        let mut cache = MixResidualCache::default();
+        let err = run_mix_pass(
+            &m,
+            &bta,
+            &BtaSeeds::default(),
+            Digest::from_bytes([0u8; 32]),
+            None,
+            &[],
+            &mut interner,
+            MixConfig::default(),
+            &mut cache,
+        );
+        assert!(err.is_err());
     }
 }

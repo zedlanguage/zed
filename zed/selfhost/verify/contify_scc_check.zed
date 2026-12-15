@@ -1,7 +1,6 @@
 //! Independent tiny-TCB certificate verifier for Mutual Tail-Call SCC Contification (`Wave O2-A`).
 //!
 //! Mirrors: crates/zed-verify/src/contify_scc_check.rs in pure `DotAssign` Zed (`PortCaps = []`).
-
 import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
 
 import ds.id as ds_id;
@@ -13,6 +12,8 @@ import hash.digest.{Digest, digest_eq};
 import hash.hasher.{hasher_new};
 
 import intern.interner.{StringInterner};
+
+import verify.contify_scc_preserve.{func_list_eq, verify_non_scc_func_ok};
 
 import verify.grade.{Grade};
 
@@ -455,14 +456,6 @@ verify_contify_scc_cert(
   },
 };
 
-/// Checks equality of two `FuncId` arrays.
-local func_list_eq(a: [FuncId], b: [FuncId]) -> bool = a.len == b.len
-  && loop i {
-    initial .ok = true;
-    while i < a.len && ok;
-    ok' = (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
-  }.ok;
-
 /// Verifies `entry`, `cryptosafe_funcs`, `memoized_funcs`, and non-SCC signatures are preserved.
 local verify_module_preservation(before: ZirModule, after: ZirModule, seen: [FuncId]) -> #ok
   | #err(ContifySccCheckError) {
@@ -480,19 +473,8 @@ local verify_module_preservation(before: ZirModule, after: ZirModule, seen: [Fun
     loop i {
       initial .res: #ok | #err(ContifySccCheckError) = #ok;
       while i < before.funcs.len && res is #ok;
-      res' = if func_list_contains(seen, i) { #ok } else {
-        match (before.funcs[i], after.funcs[i]) {
-          (bf, af) -> match (before.regions[bf.body], after.regions[af.body]) {
-            (br, ar) -> if bf.name.raw != af.name.raw
-              || bf.exported != af.exported
-              || br.params.len != ar.params.len
-              || br.results.len != ar.results.len {
-              #err(#transitionMismatch("non-SCC function signature or export changed during contify-scc"))
-            } else { #ok },
-            _ -> #err(#transitionMismatch("non-SCC function body missing")),
-          },
-          _ -> #err(#transitionMismatch("non-SCC function missing in after module")),
-        }
+      res' = if func_list_contains(seen, i) || verify_non_scc_func_ok(before, after, i) { #ok } else {
+        #err(#transitionMismatch("non-SCC function signature, export, or body changed during contify-scc"))
       };
     }.res
   }

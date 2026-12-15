@@ -108,7 +108,7 @@ local evaluate_candidate(
   vb: ValueBta,
   out: TrickOutput,
 ) -> TrickOutput {
-  match check_security_isolation(func, cand.consumer, vb, seeds) {
+  match check_security_isolation(m, func, cand.consumer, vb, seeds) {
     #none -> {
       dom_res = match zir_edge_fact(m, cand.val) {
         #none -> #err(#nonFiniteDomain),
@@ -180,18 +180,21 @@ local check_trick_budget(
 
 /// Enforces fail-closed `#untrusted`, `@cryptosafe`/`#secret`, and hint isolation.
 local check_security_isolation(
+  m: ZirModule,
   func: FuncId,
   consumer: TrickConsumerKind,
   vb: ValueBta,
   seeds: BtaSeeds,
 ) -> TrickRefusalReason | #none {
   targets_cs = match consumer {
-    #applyStaticParam(_, #some(c), _) -> seeds.cryptosafe_funcs.contains(c),
+    #applyStaticParam(_, #some(c), _) -> seeds.cryptosafe_funcs.contains(c)
+      || has_cryptosafe_func(m.cryptosafe_funcs, c),
     _ -> false,
   };
-  if vb.is_untrusted { #untrustedTaint } else if vb.is_secret
-    || seeds.cryptosafe_funcs.contains(func)
-    || targets_cs { #cryptosafeSecret } else if vb.is_hint || vb.is_proof { #hintValue } else { #none }
+  in_cs = seeds.cryptosafe_funcs.contains(func) || has_cryptosafe_func(m.cryptosafe_funcs, func);
+  if vb.is_untrusted { #untrustedTaint } else if vb.is_secret || in_cs || targets_cs {
+    #cryptosafeSecret
+  } else if vb.is_hint || vb.is_proof { #hintValue } else { #none }
 }
 
 /// Collects deduplicated dispatch-primitive consumer slots for [op] on [nid].
@@ -387,3 +390,12 @@ local compute_region_owners_and_costs(m: ZirModule) -> ([int], [int], [int]) {
   };
   (res.owners, res.rw, res.rb)
 }
+
+/// Internal helper.
+local has_cryptosafe_func(xs: [FuncId], target: FuncId) -> bool = loop i {
+  initial .hit = false;
+  while i < xs.len && !hit;
+  if (xs[i] else #outOfBounds -> -1) == target {
+    hit' = true;
+  };
+}.hit;

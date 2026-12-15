@@ -258,6 +258,7 @@ pub fn mix_function(
             && !aug_seeds.untrusted_params.contains(&(target, slot))
             && !aug_seeds.secret_params.contains(&(target, slot))
             && !aug_seeds.cryptosafe_funcs.contains(&target)
+            && !pre_spec.cryptosafe_funcs.contains(&target)
         {
             aug_seeds
                 .static_params

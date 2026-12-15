@@ -17,6 +17,7 @@ mod cert_validate;
 mod codec;
 mod compact_side_tables;
 pub mod contify_scc_check;
+mod contify_scc_preserve;
 pub mod cost_cert;
 pub mod discharge;
 mod domain_fact;

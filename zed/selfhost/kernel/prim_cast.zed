@@ -8,6 +8,8 @@
 
 import kernel.error.{BuiltinAtoms, ValRes};
 
+import kernel.value.{merge_failure_atoms};
+
 import kernel.term_prim.{Prim};
 
 import num.low_float.{round_f64_by_format_tag, round_int_by_format_tag, round_rat_by_format_tag};
@@ -234,7 +236,19 @@ local eval_cast_float_format(va: ValArena, args: [ValId], atoms: BuiltinAtoms) -
   if args.len != 2 { #err(#typeMismatch(#castFloatFormat)) } else {
     val = args[0] else #outOfBounds -> ValId(raw: 0);
     fmt_val = args[1] else #outOfBounds -> ValId(raw: 0);
-    if val_is_atom(va, val) { #ok(va, val) } else if val_is_atom(va, fmt_val) { #ok(va, fmt_val) } else {
+    if val_is_atom(va, val) || val_is_atom(va, fmt_val) {
+      val_ok = match val_get(va, val) { #f64(_) -> true, #int(_) -> true, #rat(_) -> true, _ -> false };
+      fmt_ok = match val_get(va, fmt_val) { #int(_) -> true, _ -> false };
+      if !val_is_atom(va, val) && !val_ok || !val_is_atom(va, fmt_val) && !fmt_ok {
+        #err(#typeMismatch(#castFloatFormat))
+      } else {
+        f2: [ValId] = if val_is_atom(va, val) && val_is_atom(va, fmt_val) {
+          [val, fmt_val]
+        } else if val_is_atom(va, val) { [val] } else { [fmt_val] };
+        (va1, merged) = merge_failure_atoms(va, f2, atoms);
+        #ok(va1, merged)
+      }
+    } else {
       match val_get(va, fmt_val) {
         #int(tag_int) -> {
           tag = int_to_zed(tag_int);
