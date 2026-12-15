@@ -129,6 +129,7 @@ fn scan_decl_seeds(
         path, pin: Some(_), ..
     }) = ast.decl(inner)
         && let Some(&last) = path.last()
+        && !is_ambient_impure_port(interner.resolve(last))
     {
         seeds.pinned_ports.insert(last);
     }
@@ -159,6 +160,31 @@ fn scan_decl_seeds(
             seeds.untrusted_params.insert((fid, slot));
         }
     }
+}
+
+fn is_ambient_impure_port(name: Option<&str>) -> bool {
+    matches!(
+        name,
+        Some(
+            "clock"
+                | "now"
+                | "wallTime"
+                | "systemZone"
+                | "rand"
+                | "random"
+                | "randomBytes"
+                | "rng"
+                | "entropy"
+                | "stdin"
+                | "stdout"
+                | "stderr"
+                | "fs"
+                | "net"
+                | "env"
+                | "io"
+                | "sys"
+        )
+    )
 }
 
 fn expr_has_cryptosafe(ast: &AstArena, root: zed_syntax::ast::ExprId, interner: &Interner) -> bool {
@@ -252,4 +278,41 @@ fn facet_matches_taint(
                 .is_some_and(|raw| raw.trim_matches('"') == target_label),
             _ => false,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{StageLimits, compile_unit_interleaved};
+    use zed_span::FileId;
+
+    #[test]
+    fn stg_b_002_ambient_impure_ports_are_never_pinned() {
+        assert!(is_ambient_impure_port(Some("clock")));
+        assert!(is_ambient_impure_port(Some("rand")));
+        assert!(!is_ambient_impure_port(Some("schema")));
+        assert!(!is_ambient_impure_port(None));
+
+        let mut interner = Interner::new();
+        let src = r#"
+import cfg.schema @hash("sha256:abc");
+import sys.clock @hash("sha256:def");
+f(x: int) -> int = { @cryptosafe (x + 1) };
+"#;
+        let mut base = compile_unit_interleaved(
+            FileId(90),
+            "f(x: int) -> int = x + 1;",
+            &mut interner,
+            StageLimits::default(),
+        )
+        .expect("base compile");
+        let mut staged =
+            compile_unit_interleaved(FileId(91), src, &mut interner, StageLimits::default())
+                .expect("compile_unit_interleaved");
+        staged.elaborated = base.elaborated.take();
+        let seeds = extract_staged_bta_seeds(&staged, &interner);
+        assert!(seeds.pinned_ports.contains(&interner.intern("schema")));
+        assert!(!seeds.pinned_ports.contains(&interner.intern("clock")));
+        let _ = analyze_staged_bta(&staged, &interner, BtaConfig::default());
+    }
 }

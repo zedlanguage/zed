@@ -139,7 +139,12 @@ fn shebang_and_four_way_parity() -> Result<()> {
         };
         let image = zed_driver::build_aot(&unit, &build)?;
         let elf = zed_driver::inspect_elf64(&fs::read(&image.binary.path)?)?;
-        assert_eq!(elf.total_bytes, r.aot_size_bytes);
+        assert!(
+            elf.total_bytes > 0 && elf.total_bytes <= r.aot_size_bytes,
+            "ExitCode ELF {} B must be <= PrintResult ELF {} B",
+            elf.total_bytes,
+            r.aot_size_bytes
+        );
         for symbol in elf
             .defined
             .iter()
