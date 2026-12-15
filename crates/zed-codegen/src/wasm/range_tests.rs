@@ -84,31 +84,18 @@ fn range_make_exclusive_inclusive_len_get_contains_slice_and_eq() {
     // Exclusive range 2..<7: len=5, get(3)=5, contains(2)=1, contains(7)=0
     assert_eq!(
         build_and_run_int(|b, r| {
-            let s = c_int(b, r, 2);
-            let e = c_int(b, r, 7);
-            let rng = b
-                .emit_prim(r, P::RangeMake { inclusive: false }, &[s, e], unk_f(), sp())
-                .unwrap()
-                .1;
-            b.emit_prim(r, P::RangeLen, &[rng], int_f(), sp())
-                .unwrap()
-                .1
+            let (s, e) = (c_int(b, r, 2), c_int(b, r, 7));
+            let rng = ep(b, r, P::RangeMake { inclusive: false }, &[s, e], unk_f());
+            ep(b, r, P::RangeLen, &[rng], int_f())
         }),
         "5"
     );
     // Inclusive range 2..=7: len=6, get(5)=7
     assert_eq!(
         build_and_run_int(|b, r| {
-            let s = c_int(b, r, 2);
-            let e = c_int(b, r, 7);
-            let i5 = c_int(b, r, 5);
-            let rng = b
-                .emit_prim(r, P::RangeMake { inclusive: true }, &[s, e], unk_f(), sp())
-                .unwrap()
-                .1;
-            b.emit_prim(r, P::RangeGet, &[rng, i5], int_f(), sp())
-                .unwrap()
-                .1
+            let (s, e, i5) = (c_int(b, r, 2), c_int(b, r, 7), c_int(b, r, 5));
+            let rng = ep(b, r, P::RangeMake { inclusive: true }, &[s, e], unk_f());
+            ep(b, r, P::RangeGet, &[rng, i5], int_f())
         }),
         "7"
     );
@@ -132,23 +119,11 @@ fn range_make_exclusive_inclusive_len_get_contains_slice_and_eq() {
                 .1;
             let sc = ep(b, r, P::SeqConcat, &[s1, s2], unk_f());
             let sl = ep(b, r, P::StrByteLen, &[sc], int_f());
-            let z = ep(
-                b,
-                r,
-                P::Add,
-                &[
-                    ep(b, r, P::RangeLen, &[r1], int_f()),
-                    ep(b, r, P::RangeLen, &[r2], int_f()),
-                ],
-                int_f(),
-            );
-            ep(
-                b,
-                r,
-                P::Add,
-                &[z, ep(b, r, P::Add, &[al, sl], int_f())],
-                int_f(),
-            )
+            let l1 = ep(b, r, P::RangeLen, &[r1], int_f());
+            let l2 = ep(b, r, P::RangeLen, &[r2], int_f());
+            let z = ep(b, r, P::Add, &[l1, l2], int_f());
+            let t = ep(b, r, P::Add, &[al, sl], int_f());
+            ep(b, r, P::Add, &[z, t], int_f())
         }),
         "7"
     );
