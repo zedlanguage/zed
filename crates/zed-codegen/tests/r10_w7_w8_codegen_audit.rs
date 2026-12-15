@@ -3,8 +3,16 @@
 #![forbid(unsafe_code)]
 #![expect(clippy::expect_used, reason = "integration test assertions")]
 
-use zed_codegen::{WavefrontDispatchPolicy, WavefrontTiled2DPlan, dump_wavefront_tiled_2d_clif};
-use zed_rt::HyperplaneSchedule;
+use zed_codegen::loop_gen_body::{LoopBodyKind, LoopBodyOp, LoopBodyProgram};
+use zed_codegen::wavefront_tiled::{
+    WavefrontElemKind, compile_wavefront_tiled_2d_jit_ex, dump_wavefront_tiled_2d_clif_ex,
+    emit_wavefront_tiled_2d_object_ex, exec_wavefront_tiled_flat_i64_jit,
+};
+use zed_codegen::{
+    OptLevel, WavefrontDispatchPolicy, WavefrontTiled2DPlan, compile_wavefront_tiled_2d_jit,
+    dump_wavefront_tiled_2d_clif, exec_wavefront_tiled_edit_jit,
+};
+use zed_rt::{HyperplaneSchedule, WavefrontError};
 
 fn default_plan(sym: &str) -> WavefrontTiled2DPlan {
     WavefrontTiled2DPlan {
@@ -62,4 +70,61 @@ fn c03_wavefront_serial_guards_null_last_row_out() {
         serial_sec.contains("icmp.i64 ne v4"),
         "expected null check on last_row_out (v4) in wf_null_lr_serial CLIF:\n{serial_sec}"
     );
+}
+
+/// C4: `BytesU8` vs `DenseI64` kernel kind mismatches fail closed and `cryptosafe` CLIF/obj
+/// emitters honor explicit element kind and serial-only barriers.
+#[test]
+fn c04_wavefront_elem_kind_mismatch_and_ex_emitters_fail_closed() {
+    let plan = default_plan("wf_kind_guard");
+    let bytes_k = compile_wavefront_tiled_2d_jit(&plan, OptLevel::Speed).expect("bytes jit");
+    assert_eq!(bytes_k.elem_kind(), WavefrontElemKind::BytesU8);
+    assert!(matches!(
+        exec_wavefront_tiled_flat_i64_jit(&bytes_k, &[1, 2], &[1, 3], 1),
+        Err(WavefrontError::InvalidHyperplane { .. })
+    ));
+
+    let i64_k = compile_wavefront_tiled_2d_jit_ex(
+        &plan,
+        WavefrontElemKind::DenseI64,
+        true,
+        OptLevel::Speed,
+    )
+    .expect("i64 cryptosafe jit");
+    assert_eq!(i64_k.elem_kind(), WavefrontElemKind::DenseI64);
+    assert!(!i64_k.emitted_parallel_path());
+    assert!(matches!(
+        exec_wavefront_tiled_edit_jit(&i64_k, b"ab", b"ac", 1),
+        Err(WavefrontError::InvalidHyperplane { .. })
+    ));
+
+    let clif_ct = dump_wavefront_tiled_2d_clif_ex(&plan, WavefrontElemKind::DenseI64, true)
+        .expect("cryptosafe clif");
+    assert!(!clif_ct.contains("zed_rt_wavefront_tiled_2d_run"));
+    let obj = emit_wavefront_tiled_2d_object_ex(
+        &plan,
+        WavefrontElemKind::DenseI64,
+        true,
+        OptLevel::Speed,
+    )
+    .expect("cryptosafe obj");
+    assert!(!obj.is_empty());
+
+    // Wrong body kind and structurally invalid body must both fail closed in validate_plan_body.
+    let mut bad_kind_plan = default_plan("wf_bad_kind");
+    bad_kind_plan.body = Some(LoopBodyProgram {
+        kind: LoopBodyKind::Stencil1D,
+        param_count: 1,
+        ops: vec![LoopBodyOp::Param(0)],
+        result_node: 0,
+    });
+    assert!(dump_wavefront_tiled_2d_clif(&bad_kind_plan).is_err());
+    let mut bad_struct_plan = default_plan("wf_bad_struct");
+    bad_struct_plan.body = Some(LoopBodyProgram {
+        kind: LoopBodyKind::Wavefront2D,
+        param_count: 7,
+        ops: Vec::new(),
+        result_node: 0,
+    });
+    assert!(dump_wavefront_tiled_2d_clif(&bad_struct_plan).is_err());
 }

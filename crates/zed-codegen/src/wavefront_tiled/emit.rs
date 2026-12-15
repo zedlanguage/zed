@@ -45,14 +45,14 @@ fn validate_plan_body(plan: &WavefrontTiled2DPlan) -> Result<(), CodegenError> {
     Ok(())
 }
 
-fn declare_and_define_wf<M: Module>(
+fn emit_wf_func<M: Module>(
     module: &mut M,
     name: &str,
     header: &str,
     linkage: Linkage,
     param_count: usize,
     clif_out: Option<&mut String>,
-    build: impl FnOnce(&mut M, &mut Function),
+    build: &mut dyn FnMut(&mut M, &mut Function),
 ) -> Result<ClifFuncId, CodegenError> {
     let params = vec![types::I64; param_count];
     let sig = make_sig(module, &params, &[types::I64]);
@@ -82,14 +82,14 @@ fn lower_wavefront_tiled_2d_inner<M: Module>(
     validate_plan_body(plan)?;
     let cb_name = format!("{}_tile_cb", plan.symbol);
     let cb_hdr = format!("; {cb_name}\n");
-    let cb_fid = declare_and_define_wf(
+    let cb_fid = emit_wf_func(
         module,
         &cb_name,
         &cb_hdr,
         Linkage::Local,
         9,
         clif_out.as_deref_mut(),
-        |m, f| {
+        &mut |m, f| {
             build_wavefront_tile_2d_cb_ir_typed(
                 f,
                 m.target_config(),
@@ -100,14 +100,14 @@ fn lower_wavefront_tiled_2d_inner<M: Module>(
     )?;
     let ser_name = format!("{}_serial", plan.symbol);
     let ser_hdr = format!("; {ser_name}\n");
-    let ser_fid = declare_and_define_wf(
+    let ser_fid = emit_wf_func(
         module,
         &ser_name,
         &ser_hdr,
         Linkage::Local,
         9,
         clif_out.as_deref_mut(),
-        |m, f| build_wavefront_serial_ring2_ir(m, f, cb_fid),
+        &mut |m, f| build_wavefront_serial_ring2_ir(m, f, cb_fid),
     )?;
     let par_target = if plan.should_emit_parallel_dispatch_guarded(cryptosafe) {
         let rt_fid = match rt_tiled_2d_fid {
@@ -135,14 +135,14 @@ fn lower_wavefront_tiled_2d_inner<M: Module>(
         ),
         None => format!("; {disp_name} -> inline_serial_ring2\n"),
     };
-    declare_and_define_wf(
+    emit_wf_func(
         module,
         &disp_name,
         &disp_hdr,
         Linkage::Export,
         11,
         clif_out,
-        |m, f| build_wavefront_auto_dispatch_ir(m, f, ser_fid, par_target),
+        &mut |m, f| build_wavefront_auto_dispatch_ir(m, f, ser_fid, par_target),
     )
 }
 
@@ -157,18 +157,41 @@ pub(crate) fn lower_wavefront_tiled_2d_family_into_module<M: Module>(
 ) -> Result<(ClifFuncId, ClifFuncId), CodegenError> {
     let spec = fam.input_spec();
     let col0_name = format!("{symbol}_col0");
-    let col0_fid =
-        declare_and_define_wf(module, &col0_name, "", Linkage::Local, 2, None, |m, f| {
-            build_wavefront_col0_cb_ir(f, m.target_config(), &fam.col0_body, spec.extra_count)
-        })?;
+    let col0_fid = emit_wf_func(
+        module,
+        &col0_name,
+        "",
+        Linkage::Local,
+        2,
+        None,
+        &mut |m, f| {
+            build_wavefront_col0_cb_ir(f, m.target_config(), &fam.col0_body, spec.extra_count);
+        },
+    )?;
     let cb_name = format!("{symbol}_tile_cb");
-    let cb_fid = declare_and_define_wf(module, &cb_name, "", Linkage::Local, 9, None, |m, f| {
-        build_wavefront_tile_2d_family_cb_ir(f, m.target_config(), Some(&fam.cell_body), spec)
-    })?;
+    let cb_fid = emit_wf_func(
+        module,
+        &cb_name,
+        "",
+        Linkage::Local,
+        9,
+        None,
+        &mut |m, f| {
+            build_wavefront_tile_2d_family_cb_ir(f, m.target_config(), Some(&fam.cell_body), spec);
+        },
+    )?;
     let ser_name = format!("{symbol}_serial");
-    let ser_fid = declare_and_define_wf(module, &ser_name, "", Linkage::Local, 9, None, |m, f| {
-        build_wavefront_serial_ring2_ir(m, f, cb_fid)
-    })?;
+    let ser_fid = emit_wf_func(
+        module,
+        &ser_name,
+        "",
+        Linkage::Local,
+        9,
+        None,
+        &mut |m, f| {
+            build_wavefront_serial_ring2_ir(m, f, cb_fid);
+        },
+    )?;
     let par_target = if policy.allows_parallel() && policy.tile_r > 0 && policy.tile_c > 0 {
         let rt_fid = match rt_tiled_2d_fid {
             Some(fid) => fid,
@@ -188,10 +211,17 @@ pub(crate) fn lower_wavefront_tiled_2d_family_into_module<M: Module>(
         None
     };
     let disp_name = format!("{symbol}_dispatch");
-    let disp_fid =
-        declare_and_define_wf(module, &disp_name, "", Linkage::Local, 11, None, |m, f| {
-            build_wavefront_auto_dispatch_ir(m, f, ser_fid, par_target)
-        })?;
+    let disp_fid = emit_wf_func(
+        module,
+        &disp_name,
+        "",
+        Linkage::Local,
+        11,
+        None,
+        &mut |m, f| {
+            build_wavefront_auto_dispatch_ir(m, f, ser_fid, par_target);
+        },
+    )?;
     Ok((disp_fid, col0_fid))
 }
 
