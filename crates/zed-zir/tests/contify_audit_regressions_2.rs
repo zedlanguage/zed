@@ -368,12 +368,17 @@ fn contify_preserves_remap_metadata_keypaths_and_static_patch_splice_plans() -> 
         syn,
         &interner,
     ));
+    let splice_prune = PatchDomainPrune {
+        may_emit_exists: false,
+        may_emit_missing: false,
+        may_emit_oob: true,
+    };
     b.attach_splice_plan(SplicePlan::new(
         PatchTargetKind::RankArray,
         ZirType::Int,
         ZirType::Int,
         Some(2),
-        prune,
+        splice_prune,
         vec![],
         None,
         syn,
