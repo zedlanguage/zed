@@ -16,7 +16,7 @@ use std::hint::black_box;
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
-    WorkExpectation, check_scaling,
+    WorkExpectation, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{AtomTable, FuelLimits, JitConfig, JitModule, OptLevel};
 use zed_intern::Interner;
@@ -305,20 +305,20 @@ fn trmc_frame_callable_and_fuel_pmu_1x_to_8x_scaling_and_negative_controls() -> 
     let (fuel_jit, fuel_fid) = build_fuel_countdown_jit(atoms)?;
 
     // 1. Single-pass Value-Hole TRMC native JIT (`512 -> 4_096`, `MustAllocate`, 0 leaks).
-    let trmc_ctx = RefCell::new(RtContext::default());
-    let r_trmc = check_scaling(
+    // Uses a fresh `RtContext` per iteration so Wave O3-A's `Tuple2Slab` reuse across warmup
+    // does not mask the true `O(n)` TRMC allocation; returns `ctx` to keep Drop outside PMU.
+    let r_trmc = check_scaling_fresh(
         "jit_value_hole_trmc_single_pass_512_to_4096",
         512,
         3,
-        |n| OwnedWord::int(n as i64),
-        |arg| {
-            let mut ctx = trmc_ctx.borrow_mut();
+        |n| (OwnedWord::int(n as i64), RtContext::default()),
+        |(arg, mut ctx)| {
             let out = trmc_jit
-                .call_func_owned(trmc_fid, &mut ctx, &[arg])
+                .call_func_owned(trmc_fid, &mut ctx, &[&arg])
                 .expect("TRMC JIT call must succeed");
             ctx.heap.release(out).expect("release TRMC output");
             assert_eq!(ctx.heap.live_objects(), 0);
-            black_box(arg.as_int().unwrap_or(0))
+            (black_box(arg.as_int().unwrap_or(0)), ctx)
         },
     )?;
     assert_report_ok(&r_trmc, BytesExpectation::MustAllocate)?;

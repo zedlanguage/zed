@@ -245,26 +245,22 @@ jobs:
             bench_port_matched=$((bench_port_matched + 1))
           done
           test "$bench_port_matched" -eq 6 || { echo "expected 6 ported pure-Zed bench modules, ran $bench_port_matched"; exit 1; }
-          for suite in \
-            zed/tests/part16_waves_o8_o17_audit_test.zed \
-            zed/tests/part17_pre_retirement_closure_test.zed \
-            zed/tests/part18_cli_flags_and_reject_parity_test.zed \
-            zed/tests/part19_backend_adversarial_audit_test.zed \
-            zed/tests/part19_wave_opts_and_runtime_parity_test.zed \
-            zed/tests/part20_cross_target_and_intrinsics_test.zed \
-            zed/tests/part20_lib_prelude_adversarial_audit_test.zed \
-            zed/tests/part20_selfhost_fe_audit_test.zed \
-            zed/tests/part21_selfhost_rt_arch_driver_audit_test.zed \
-            zed/tests/part22_opt_codegen_soundness_audit_test.zed \
-            zed/tests/part22_cross_fn_fuse_for_scope_test.zed \
-            zed/tests/part22_stage_mix_opt_soundness_audit_test.zed \
-            zed/tests/part22_zir_verify_selfhost_audit_test.zed \
-            zed/tests/part23_six_target_wasi_release_audit_test.zed \
-            zed/tests/cross_fn_zero_ram_fusion_test.zed; do
+          for suite in zed/tests/*.zed; do
+            [ -f "$suite" ] || continue
             "$BIN" check --deny-warnings --dot-assign "$suite"
             "$BIN" test --no-cache --dot-assign "$suite"
             ran_suites=$((ran_suites + 1))
           done
+          be_lib_matched=0
+          for suite in zed/backend/*/*test*.zed zed/lib/*test*.zed zed/lib/*/*test*.zed zed/lib/*/*/*test*.zed; do
+            [ -f "$suite" ] || continue
+            [ "$suite" = "zed/lib/arch/arch_test.zed" ] && continue
+            "$BIN" check --dot-assign "$suite"
+            "$BIN" test --no-cache --dot-assign "$suite"
+            be_lib_matched=$((be_lib_matched + 1))
+            ran_suites=$((ran_suites + 1))
+          done
+          test "$be_lib_matched" -gt 0 || { echo "no pure-Zed backend/lib test suites ran"; exit 1; }
           test "$ran_suites" -gt 0 || { echo "no pure-Zed test suites ran under zed/tests/"; exit 1; }
           rm -f "$SELF_TEST"
 
@@ -351,26 +347,22 @@ jobs:
             done
             test "$dir_matched" -gt 0 || { echo "no pure-Zed test files ran in $selfhost_dir"; exit 1; }
           done
-          for suite in \
-            zed/tests/part16_waves_o8_o17_audit_test.zed \
-            zed/tests/part17_pre_retirement_closure_test.zed \
-            zed/tests/part18_cli_flags_and_reject_parity_test.zed \
-            zed/tests/part19_backend_adversarial_audit_test.zed \
-            zed/tests/part19_wave_opts_and_runtime_parity_test.zed \
-            zed/tests/part20_cross_target_and_intrinsics_test.zed \
-            zed/tests/part20_lib_prelude_adversarial_audit_test.zed \
-            zed/tests/part20_selfhost_fe_audit_test.zed \
-            zed/tests/part21_selfhost_rt_arch_driver_audit_test.zed \
-            zed/tests/part22_opt_codegen_soundness_audit_test.zed \
-            zed/tests/part22_cross_fn_fuse_for_scope_test.zed \
-            zed/tests/part22_stage_mix_opt_soundness_audit_test.zed \
-            zed/tests/part22_zir_verify_selfhost_audit_test.zed \
-            zed/tests/part23_six_target_wasi_release_audit_test.zed \
-            zed/tests/cross_fn_zero_ram_fusion_test.zed; do
+          for suite in zed/tests/*.zed; do
+            [ -f "$suite" ] || continue
             "$HOST_ZEDC" check --deny-warnings --dot-assign "$suite"
             "$HOST_ZEDC" test --no-cache --dot-assign "$suite"
             wasi_suites=$((wasi_suites + 1))
           done
+          wasi_be_lib_matched=0
+          for suite in zed/backend/*/*test*.zed zed/lib/*test*.zed zed/lib/*/*test*.zed zed/lib/*/*/*test*.zed; do
+            [ -f "$suite" ] || continue
+            [ "$suite" = "zed/lib/arch/arch_test.zed" ] && continue
+            "$HOST_ZEDC" check --dot-assign "$suite"
+            "$HOST_ZEDC" test --no-cache --dot-assign "$suite"
+            wasi_be_lib_matched=$((wasi_be_lib_matched + 1))
+            wasi_suites=$((wasi_suites + 1))
+          done
+          test "$wasi_be_lib_matched" -gt 0 || { echo "no pure-Zed backend/lib test suites ran"; exit 1; }
           wasi_bench_matched=0
           for suite in zed/tests/selfhost_bench_suite/b0[1-8]_*.zed; do
             [ -f "$suite" ] || continue

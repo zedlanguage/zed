@@ -76,6 +76,26 @@ pub(crate) fn is_flat_field_or_nested_source(zir: &ZirModule, mut vid: ValueId) 
     false
 }
 
+/// Classifies whether `ty` may evaluate to a flat array (`FlatI64`/`FlatF64`)
+/// and/or a byte sequence (`BytesBuf`/`BytesSlice`) at runtime.
+pub(crate) fn coll_may_be_array_or_bytes(ty: &ZirType) -> (bool, bool) {
+    match ty {
+        ZirType::Array(_) => (true, false),
+        ZirType::Bytes => (false, true),
+        ZirType::Unknown => (true, true),
+        ZirType::Union(members) => {
+            let (mut arr, mut bytes) = (false, false);
+            for m in members {
+                let (a, b) = coll_may_be_array_or_bytes(m);
+                arr |= a;
+                bytes |= b;
+            }
+            (arr, bytes)
+        }
+        _ => (false, false),
+    }
+}
+
 /// Returns `true` when [`emit_flat_field_array_get`] should handle an `ArrayGet`
 /// site (record-field/nested array source, `UnboxedF32` element, or `Bytes` edge).
 pub(crate) fn should_use_flat_field_load(
@@ -193,23 +213,13 @@ fn emit_flat_f32_load<M: Module>(
     jump_ssa(&mut fl.builder, merge_blk, SsaVal::F32(v32));
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "bytes tag dispatch threads SSA builder, pointer/index/tag, bounds flag, and target blocks"
-)]
 fn emit_bytes_tag_dispatch<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    bytes_check_blk: Block,
-    cp: Value,
-    idx_reg: Value,
-    obj_tag: Value,
+    (cp, idx_reg, obj_tag): (Value, Value, Value),
     out_repr: ValRepr,
     elide: bool,
-    slow_blk: Block,
-    merge_blk: Block,
+    (slow_blk, merge_blk): (Block, Block),
 ) {
-    fl.builder.switch_to_block(bytes_check_blk);
-    fl.builder.seal_block(bytes_check_blk);
     let is_buf = fl
         .builder
         .ins()
@@ -265,10 +275,15 @@ pub(crate) fn emit_flat_field_array_get<M: Module>(
     let coll_v = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let idx_v = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
     let (ct, cp) = box_to_word(&mut fl.builder, coll_v);
+    let (may_arr, may_bytes) = inputs
+        .first()
+        .and_then(|&v| fl.mctx.zir.edge_fact(v))
+        .map_or((true, true), |f| coll_may_be_array_or_bytes(&f.ty));
+    let want_bytes = may_bytes && matches!(out_repr, ValRepr::UnboxedI64 | ValRepr::BoxedWord);
     let supports_repr = matches!(
         out_repr,
         ValRepr::UnboxedI64 | ValRepr::UnboxedF64 | ValRepr::UnboxedF32 | ValRepr::BoxedWord
-    );
+    ) && (out_repr == ValRepr::UnboxedF32 || may_arr || want_bytes);
     let Some((idx_ok, idx_reg, elide)) =
         classify_index(&mut fl.builder, idx_v, elide_bounds).filter(|_| supports_repr)
     else {
@@ -284,17 +299,15 @@ pub(crate) fn emit_flat_field_array_get<M: Module>(
 
     if out_repr == ValRepr::UnboxedF32 {
         emit_flat_f32_load(fl, cp, idx_reg, obj_tag, elide, slow_blk, merge_blk);
-    } else {
+    } else if may_arr {
         let flat_ok = emit_flat_get_tag_ok(&mut fl.builder, obj_tag, out_repr);
         let flat_blk = fl.builder.create_block();
-        let bytes_check_blk = if matches!(out_repr, ValRepr::UnboxedI64 | ValRepr::BoxedWord) {
+        let miss_blk = if want_bytes {
             fl.builder.create_block()
         } else {
             slow_blk
         };
-        fl.builder
-            .ins()
-            .brif(flat_ok, flat_blk, &[], bytes_check_blk, &[]);
+        fl.builder.ins().brif(flat_ok, flat_blk, &[], miss_blk, &[]);
 
         fl.builder.switch_to_block(flat_blk);
         fl.builder.seal_block(flat_blk);
@@ -306,19 +319,25 @@ pub(crate) fn emit_flat_field_array_get<M: Module>(
         let val = emit_flat_get_load(&mut fl.builder, cp, idx_reg, obj_tag, out_repr);
         jump_ssa(&mut fl.builder, merge_blk, val);
 
-        if matches!(out_repr, ValRepr::UnboxedI64 | ValRepr::BoxedWord) {
+        if want_bytes {
+            fl.builder.switch_to_block(miss_blk);
+            fl.builder.seal_block(miss_blk);
             emit_bytes_tag_dispatch(
                 fl,
-                bytes_check_blk,
-                cp,
-                idx_reg,
-                obj_tag,
+                (cp, idx_reg, obj_tag),
                 out_repr,
                 elide,
-                slow_blk,
-                merge_blk,
+                (slow_blk, merge_blk),
             );
         }
+    } else {
+        emit_bytes_tag_dispatch(
+            fl,
+            (cp, idx_reg, obj_tag),
+            out_repr,
+            elide,
+            (slow_blk, merge_blk),
+        );
     }
 
     fl.builder.switch_to_block(slow_blk);
@@ -336,6 +355,9 @@ pub(crate) fn try_emit_flat_field_get<M: Module>(
     out_repr: ValRepr,
     elide_bounds: bool,
 ) -> Option<SsaVal> {
+    if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+        return None;
+    }
     let arr_vid = *inputs.first()?;
     if !should_use_flat_field_load(fl.mctx.zir, arr_vid, out_repr) {
         return None;
