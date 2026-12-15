@@ -462,4 +462,11 @@ fn stack_escape_track_opt_gamma_else_and_param_record_get() {
     let _ = (g_outs, eh_outs);
     let uniq = FastHashSet::default();
     assert!(!is_stack_uniq_source(&m, &uniq, rg_param));
+    // Also cover `collect_row_aliases` across Gamma & ElseHandle and `parse_array_get` arity bailout.
+    let aliases = collect_row_aliases(&m, fbody, arr);
+    assert!(aliases.len() >= 3 && aliases.contains(&arr));
+    let empty_al = FastHashMap::default();
+    assert!(
+        super::ssa_fast_loop_2d::inner::parse_array_get(&m, NodeId(0), arr, &empty_al).is_none()
+    );
 }

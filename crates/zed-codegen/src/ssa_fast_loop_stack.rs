@@ -44,7 +44,11 @@ pub(crate) fn try_emit_stack_empty_array<M: Module>(
     nid: NodeId,
     out_repr: ValRepr,
 ) -> Option<SsaVal> {
-    if !fl.mctx.opt.enabled || fl.mctx.ext.active_fuel.is_some() || out_repr != ValRepr::BoxedWord {
+    if !fl.mctx.opt.enabled
+        || fl.mctx.ext.active_fuel.is_some()
+        || fl.mctx.ext.theta_depth > 0
+        || out_repr != ValRepr::BoxedWord
+    {
         return None;
     }
     let zir = fl.mctx.zir;

@@ -468,5 +468,5 @@ mod theta_fast_loop_tests;
 mod fast_loop_beat_c_tests;
 
 #[cfg(test)]
-#[path = "fast_loop_beat_c_tests_ext.rs"]
-mod fast_loop_beat_c_tests_ext;
+#[path = "fast_loop_beat_c_ext_tests.rs"]
+mod fast_loop_beat_c_ext_tests;

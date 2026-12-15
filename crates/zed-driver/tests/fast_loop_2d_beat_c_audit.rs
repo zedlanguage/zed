@@ -696,8 +696,39 @@ more_reject_shapes(a: [int], b: [int], n: int[2..=8]) -> int {
     while i < n;
     r' = a.push(i);
   }.r;
+  r_big = loop i {
+    initial .row: [int] = [0, 1, 2, 3];
+    while i < m;
+    nxt = loop j {
+      initial .c: [int] = [i];
+      while j < m;
+      v = row[j] else #_ -> 0;
+      t = if m > 0 {
+        x0 = v + 1; x1 = x0 + 1; x2 = x1 + 1; x3 = x2 + 1; x4 = x3 + 1;
+        x5 = x4 + 1; x6 = x5 + 1; x7 = x6 + 1; x8 = x7 + 1; x9 = x8 + 1;
+        y0 = x9 + 1; y1 = y0 + 1; y2 = y1 + 1; y3 = y2 + 1; y4 = y3 + 1;
+        y5 = y4 + 1; y6 = y5 + 1; y7 = y6 + 1; y8 = y7 + 1; y9 = y8 + 1;
+        z0 = y9 + 1; z1 = z0 + 1; z2 = z1 + 1; z3 = z2 + 1; z4 = z3 + 1;
+        z5 = z4 + 1; z6 = z5 + 1; z7 = z6 + 1; z8 = z7 + 1; z9 = z8 + 1;
+        z9
+      } else { v };
+      c' = c.push(t);
+    }.c;
+    row' = nxt;
+  }.row;
+  r_tag = loop i {
+    initial .row: [f64] = [0.0, 1.0, 2.0, 3.0];
+    while i < m;
+    nxt = loop j {
+      initial .c: [int] = [i];
+      while j < m;
+      v = row[j] else #_ -> 0.0;
+      c' = c.push(if v > 0.0 { 1 } else { 0 });
+    }.c;
+    row' = [0.0, 1.0, 2.0, 3.0];
+  }.row;
   s_two = r_two.len() + r_app.len() + r_tri.len() + r_bool.len() + r_norow.len() + r_orow.len();
-  s_two + s_dbl.len() + s_app.len() + s_mk.len() + r_set.len() + r_gapp.len() + r_post.len() + s_get.len() + s_bool.len() + s_other.len()
+  s_two + s_dbl.len() + s_app.len() + s_mk.len() + r_set.len() + r_gapp.len() + r_post.len() + s_get.len() + s_bool.len() + s_other.len() + r_big.len() + r_tag.len()
 }
 
 // 2D skewed loop with an extra carried scalar (carried_is_push_elem == false) + Gamma pre-node.
