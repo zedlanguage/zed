@@ -1,5 +1,7 @@
 //! Tuple, array, record, and failure-atom primitive SSA lowering helpers.
 
+#![forbid(unsafe_code)]
+
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::{FuncId as ClifFuncId, Module};
@@ -128,7 +130,9 @@ pub(crate) fn emit_tuple_get<M: Module>(
         .ok()
         .and_then(|i| i.checked_mul(16))
         .and_then(|o| o.checked_add(FLAT_DATA_OFF));
-    let Some(off) = byte_off.filter(|_| !dismantle_take) else {
+    let Some(off) = byte_off
+        .filter(|_| !dismantle_take && crate::ssa_flat_mut::in_hot_loop_or_small_module(fl))
+    else {
         let (rt, rp) = emit_tuple_get_slow(fl, tt, tp, idx, dismantle_take);
         return unbox_owned_word(fl, out_repr, rt, rp);
     };
@@ -345,7 +349,10 @@ pub(crate) fn emit_atom_is<M: Module>(
                 fl, raw, sentinel, atom_id, out_repr,
             );
         }
-        SsaVal::Word(wt, wp) if atom_id < INTERNAL_RESOURCE_TAG => {
+        SsaVal::Word(wt, wp)
+            if atom_id < INTERNAL_RESOURCE_TAG
+                && crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) =>
+        {
             emit_atom_is_inline_word(fl, wt, wp, atom_id)
         }
         SsaVal::Word(wt, wp) => {

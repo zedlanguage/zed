@@ -20,7 +20,7 @@ pub(super) fn scan_params_crypto(
     params: &[Param],
     in_cs: bool,
     scan: &mut CryptoScan,
-    expr_work: &mut Vec<(ExprId, bool)>,
+    expr_work: &mut Vec<(ExprId, bool, Option<ExprId>)>,
 ) {
     for p in params {
         if let Some(tid) = p.ty
@@ -30,11 +30,15 @@ pub(super) fn scan_params_crypto(
             scan.secret_defs.insert(pdef);
         }
         if let Some(d) = p.default {
-            expr_work.push((d, in_cs));
+            expr_work.push((d, in_cs, None));
         }
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cryptosafe AST walker threads enclosing loop scope"
+)]
 pub(super) fn record_bind_secret(
     ctx: &CryptoCtx<'_>,
     targets: &[BindTarget],
@@ -42,6 +46,7 @@ pub(super) fn record_bind_secret(
     value: ExprId,
     decl_def: Option<DefId>,
     span: Option<Span>,
+    loop_id: Option<ExprId>,
     scan: &mut CryptoScan,
 ) {
     let type_is_secret = ty.is_some_and(|tid| ast_type_has_secret(ctx, tid, scan));
@@ -60,15 +65,15 @@ pub(super) fn record_bind_secret(
             }
             scan.bind_rhss.push((def_id, value));
         }
-        if let Some(base_name) = ctx.interner.resolve(sym).and_then(|n| n.strip_suffix('\''))
-            && let Some(init_defs) = scan.init_defs_by_name.get(base_name).cloned()
+        if let Some(lid) = loop_id
+            && let Some(base_sym) = ctx
+                .interner
+                .resolve(sym)
+                .and_then(|n| n.strip_suffix('\''))
+                .and_then(|b| ctx.interner.get(b))
         {
-            for init_def in init_defs {
-                if type_is_secret {
-                    scan.secret_defs.insert(init_def);
-                }
-                scan.bind_rhss.push((init_def, value));
-            }
+            scan.primed_binds
+                .push((lid, base_sym, type_is_secret, value));
         }
     }
 }
@@ -90,6 +95,7 @@ pub(super) fn record_init_secret(
     target: &InitTarget,
     value: ExprId,
     span: Option<Span>,
+    loop_id: Option<ExprId>,
     scan: &mut CryptoScan,
 ) {
     let Some(sp) = span else {
@@ -110,11 +116,8 @@ pub(super) fn record_init_secret(
     };
     for &sym in syms {
         if let Some(def_id) = ctx.env.binder_def(sym, sp) {
-            if let Some(name) = ctx.interner.resolve(sym) {
-                scan.init_defs_by_name
-                    .entry(name.to_owned())
-                    .or_default()
-                    .push(def_id);
+            if let Some(lid) = loop_id {
+                scan.init_defs_by_loop.insert((lid, sym), def_id);
             }
             scan.bind_rhss.push((def_id, value));
         }

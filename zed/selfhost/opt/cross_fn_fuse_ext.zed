@@ -65,6 +65,21 @@ range_len_scalarize_is_sound(
 /// (`br_zero` or `br_run`).
 consumer_slice_capture_is_sound(in_dead_guard_reg: bool) -> bool = !in_dead_guard_reg;
 
+/// Returns `true` when fusing a producer with one or more consumer / combinator stages preserves exact
+/// lowest-index failure-atom precedence (at most one stage may emit a runtime failure atom).
+fusion_failure_order_is_sound(
+  prod_may_fail: bool,
+  fallible_consumer_stages: int,
+) -> bool = (if prod_may_fail then 1 else 0) + fallible_consumer_stages <= 1;
+
+/// Returns `true` when an indexable `0..<hi` producer is total (infallible) so deforesting its loop cannot
+/// drop or reorder producer-side runtime failures.
+indexable_zip_producer_is_total(prod_may_fail: bool) -> bool = !prod_may_fail;
+
+/// Returns `true` when a consumer `br_zero` accumulator initializer is defined outside the deleted guard
+/// branches (`br_zero`/`br_run`) so hoisting never leaves a dangling `ValueId`.
+br_zero_init_is_sound(in_dead_guard_reg: bool) -> bool = !in_dead_guard_reg;
+
 /// Combines accumulator [acc] with element [elem] under exact integer operator [op].
 local eval_int_parfold_step(op: ParFoldBinOp, acc: int, elem: int) -> int = match op {
   #intAdd -> acc + elem,
@@ -156,7 +171,16 @@ test_cross_fn_fuse_ext() -> bool {
     && !range_len_scalarize_is_sound(true, true, 0)
     && !range_len_scalarize_is_sound(true, false, 1)
     && consumer_slice_capture_is_sound(false)
-    && !consumer_slice_capture_is_sound(true);
+    && !consumer_slice_capture_is_sound(true)
+    && fusion_failure_order_is_sound(false, 0)
+    && fusion_failure_order_is_sound(true, 0)
+    && fusion_failure_order_is_sound(false, 1)
+    && !fusion_failure_order_is_sound(true, 1)
+    && !fusion_failure_order_is_sound(false, 2)
+    && indexable_zip_producer_is_total(false)
+    && !indexable_zip_producer_is_total(true)
+    && br_zero_init_is_sound(false)
+    && !br_zero_init_is_sound(true);
   p_a = IndexableRangeSpec(limit: 10, scale: 3, bias: 1);
   r_a = hoist_parfold_combinator_chain(p_a, [#reindexScaleBias(2, 5)], #intAdd, 0);
   p_b = IndexableRangeSpec(limit: 10, scale: 1, bias: 1);

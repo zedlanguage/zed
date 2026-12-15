@@ -72,7 +72,9 @@ pub(crate) fn emit_array_push_fast<M: Module>(
     let arr_v = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let val_v = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
     let (at, ap) = box_to_word(&mut fl.builder, arr_v);
-    let Some(elem) = FlatElemSsa::from_ssa(val_v) else {
+    let Some(elem) = FlatElemSsa::from_ssa(val_v)
+        .filter(|_| crate::ssa_flat_mut::in_hot_loop_or_small_module(fl))
+    else {
         let (rt, rp) = call_array_push_slow_word(fl, at, ap, val_v);
         return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
     };

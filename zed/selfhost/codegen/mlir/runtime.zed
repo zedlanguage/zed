@@ -2,6 +2,8 @@
 //!
 //! Mirrors: crates/zed-codegen/src/mlir/runtime.rs
 
+import codegen.mlir.low_float.{mlir_low_float_inc};
+
 import codegen.s2_core.abi.{AtomTable};
 
 import codegen.s2_core.bits.{int_str};
@@ -39,7 +41,10 @@ mlir_runtime_operations(atoms: AtomTable) -> Utf8String {
     ++ int_str(atoms.out_of_bounds)
     ++ "\n#define ZERO "
     ++ int_str(atoms.div_by_zero)
-    ++ "\n";
+    ++ "\n#define INVALID "
+    ++ int_str(atoms.invalid)
+    ++ "\n"
+    ++ mlir_low_float_inc();
   ar_ops = [("add", "+"), ("sub", "-"), ("mul", "*"), ("div", "/")];
   ar_txt = loop i {
     initial .s = hdr;
