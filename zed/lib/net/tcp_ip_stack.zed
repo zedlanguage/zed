@@ -191,6 +191,8 @@ decode_tcp_ip_packet(raw: Bytes) -> DecodedTcpIp | #badPacket | #badChecksum {
         if ip.version != 4
           || ip.headerSize < 5
           || ip.protocol != PROTO_TCP
+          || ip.offset != 0
+          || bitAnd(ip.flags, 1) != 0
           || ip_hdr_len + 20 > ip.length
           || ip.length > raw.len { #badPacket } else if fold_ones_comp(sum_be16(raw.slice(0, ip_hdr_len), 0))
           != 0xFFFF { #badChecksum } else {
@@ -235,37 +237,39 @@ tcp_ip_step(services: Map(int, (IpHeader, TcpHeader, Bytes) -> Bytes), raw: Byte
       ip = pkt.ip;
       tcp = pkt.tcp;
       body = pkt.payload;
-      fin_len = if bitAnd(tcp.controlBits, TCP_FIN) != 0 then 1 else 0;
-      has_syn = bitAnd(tcp.controlBits, TCP_SYN) != 0;
-      has_ack = bitAnd(tcp.controlBits, TCP_ACK) != 0;
-      has_psh = bitAnd(tcp.controlBits, TCP_PSH) != 0;
-      reply = (seq: int, ack: int, flags: int, out: Bytes) -> encode_tcp_ip_packet(
-        src_ip: ip.destinationAddress,
-        dst_ip: ip.sourceAddress,
-        src_port: tcp.destinationPort,
-        dst_port: tcp.sourcePort,
-        seq:,
-        ack:,
-        control_bits: flags,
-        window: 4096,
-        payload: out,
-      );
-      match services[tcp.destinationPort] {
-        #notFound -> reply(
-          tcp.acknowledgementNumber,
-          tcp.sequenceNumber + 1,
-          bitOr(TCP_ACK, TCP_RST),
-          Bytes(),
-        ),
-        handler -> if has_syn && !has_ack {
-          reply(0, tcp.sequenceNumber + 1, bitOr(TCP_ACK, TCP_SYN), Bytes())
-        } else if body.len > 0 || has_psh {
-          out = handler(ip, tcp, body);
-          flags = bitOr(bitOr(TCP_ACK, TCP_PSH), TCP_FIN);
-          reply(tcp.acknowledgementNumber, tcp.sequenceNumber + body.len + fin_len, flags, out)
-        } else if fin_len > 0 {
-          reply(tcp.acknowledgementNumber, tcp.sequenceNumber + 1, TCP_ACK, Bytes())
-        } else { #ignored },
+      if bitAnd(tcp.controlBits, TCP_RST) != 0 { #ignored } else {
+        fin_len = if bitAnd(tcp.controlBits, TCP_FIN) != 0 then 1 else 0;
+        has_syn = bitAnd(tcp.controlBits, TCP_SYN) != 0;
+        has_ack = bitAnd(tcp.controlBits, TCP_ACK) != 0;
+        has_psh = bitAnd(tcp.controlBits, TCP_PSH) != 0;
+        reply = (seq: int, ack: int, flags: int, out: Bytes) -> encode_tcp_ip_packet(
+          src_ip: ip.destinationAddress,
+          dst_ip: ip.sourceAddress,
+          src_port: tcp.destinationPort,
+          dst_port: tcp.sourcePort,
+          seq:,
+          ack:,
+          control_bits: flags,
+          window: 4096,
+          payload: out,
+        );
+        match services[tcp.destinationPort] {
+          #notFound -> reply(
+            tcp.acknowledgementNumber,
+            tcp.sequenceNumber + 1,
+            bitOr(TCP_ACK, TCP_RST),
+            Bytes(),
+          ),
+          handler -> if has_syn && !has_ack {
+            reply(0, tcp.sequenceNumber + 1, bitOr(TCP_ACK, TCP_SYN), Bytes())
+          } else if body.len > 0 || has_psh {
+            out = handler(ip, tcp, body);
+            flags = bitOr(bitOr(TCP_ACK, TCP_PSH), TCP_FIN);
+            reply(tcp.acknowledgementNumber, tcp.sequenceNumber + body.len + fin_len, flags, out)
+          } else if fin_len > 0 {
+            reply(tcp.acknowledgementNumber, tcp.sequenceNumber + 1, TCP_ACK, Bytes())
+          } else { #ignored },
+        }
       }
     },
   }

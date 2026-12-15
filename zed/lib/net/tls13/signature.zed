@@ -110,12 +110,22 @@ local pss_verify(encoded: int, width: int, message: [int]) -> bool {
     && ct_eq_bytes(h, pss_hash(message, rsa_bytes(bitAnd(db, low256), 32))) == 1
 }
 
+/// Checks that every element in [bs] is an unsigned byte in `0..=255`.
+local valid_octets(bs: [int]) -> bool = loop i {
+  initial .ok = true;
+  while i < bs.len() && ok;
+  b = bs[i] else #outOfBounds -> -1;
+  ok' = b >= 0 && b <= 255;
+}.ok;
+
 /// Verifies RSA-PSS using the public key bytes from the authenticated leaf.
 tls_verify_server_signature(key: [int], transcript: [int], sig: [int]) -> bool {
-  n = rsa_modulus(key, sig.len());
-  s = rsa_integer(sig, 0, sig.len());
-  if n <= 0 || s >= n { false } else {
-    decoded = pow_mod(s, 65537, n) else (#divByZero | #negativeExponent) -> 0;
-    pss_verify(decoded, sig.len(), tls_server_signature_input(transcript))
+  if !valid_octets(key) || !valid_octets(sig) { false } else {
+    n = rsa_modulus(key, sig.len());
+    s = rsa_integer(sig, 0, sig.len());
+    if n <= 0 || s >= n { false } else {
+      decoded = pow_mod(s, 65537, n) else (#divByZero | #negativeExponent) -> 0;
+      pss_verify(decoded, sig.len(), tls_server_signature_input(transcript))
+    }
   }
 }

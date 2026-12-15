@@ -298,15 +298,17 @@ qpack_encode_headers(tbl: QpackTable, headers: [HttpHeader], use_huffman: bool) 
   QpackEncodeOut(table: tbl, wire: http_append_bytes(pre, body_lp.out))
 }
 
-/// Resolves either static entry [idx] (`is_static == true`) or dynamic absolute entry [idx] in [tbl].
-local qp_resolve(tbl: QpackTable, is_static: bool, idx: int) -> HttpHeader | #qpackError = if is_static {
+/// Resolves either static entry [idx] or dynamic absolute entry [idx] bounded by [ric] in [tbl].
+local qp_resolve(tbl: QpackTable, is_static: bool, idx: int, ric: int) -> HttpHeader
+  | #qpackError = if is_static {
   if idx < 0 || idx >= 99 { #qpackError } else {
     HttpHeader(name: http_str_bytes(qpack_static_name(idx)), value: http_str_bytes(qpack_static_value(idx)))
   }
-} else { qpack_lookup_dynamic(tbl, idx) };
+} else if idx < 0 || idx >= ric { #qpackError } else { qpack_lookup_dynamic(tbl, idx) };
 
-/// Decodes one RFC 9204 §4.5 field line starting at [pos] under dynamic [base].
-local qp_decode_line(tbl: QpackTable, block: [int], pos: int, base: int) -> (HttpHeader, int) | #qpackError {
+/// Decodes one RFC 9204 §4.5 field line starting at [pos] under dynamic [base] and [ric].
+local qp_decode_line(tbl: QpackTable, block: [int], pos: int, base: int, ric: int) -> (HttpHeader, int)
+  | #qpackError {
   b = bitAnd(block[pos] else #outOfBounds -> 0, 255);
   if bitAnd(b, 0x80) != 0 || bitAnd(b, 0xF0) == 0x10 {
     is_st = bitAnd(b, 0x80) != 0 && bitAnd(b, 0x40) != 0;
@@ -316,7 +318,7 @@ local qp_decode_line(tbl: QpackTable, block: [int], pos: int, base: int) -> (Htt
       #hpackError -> #qpackError,
       io -> {
         idx = if is_st then io.value else if post then base + io.value else base - 1 - io.value;
-        match qp_resolve(tbl, is_st, idx) { #qpackError -> #qpackError, hdr -> (hdr, io.next_off) }
+        match qp_resolve(tbl, is_st, idx, ric) { #qpackError -> #qpackError, hdr -> (hdr, io.next_off) }
       },
     }
   } else if bitAnd(b, 0x40) != 0 || bitAnd(b, 0xE0) == 0 {
@@ -327,7 +329,7 @@ local qp_decode_line(tbl: QpackTable, block: [int], pos: int, base: int) -> (Htt
       #hpackError -> #qpackError,
       io -> {
         idx = if is_st then io.value else if post then base + io.value else base - 1 - io.value;
-        match qp_resolve(tbl, is_st, idx) {
+        match qp_resolve(tbl, is_st, idx, ric) {
           #qpackError -> #qpackError,
           bh -> match qp_decode_str(block, io.next_off, tbl.huff, 7) {
             #qpackError -> #qpackError,
@@ -373,7 +375,7 @@ qpack_decode_headers(tbl: QpackTable, block: [int], max_headers: int) -> [HttpHe
             if out.len >= max_headers {
               bad' = true;
             } else {
-              match qp_decode_line(tbl, block, pos, base) {
+              match qp_decode_line(tbl, block, pos, base, ric) {
                 #qpackError -> {
                   bad' = true;
                 },

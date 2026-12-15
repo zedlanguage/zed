@@ -1,5 +1,4 @@
-//! Production RFC 9112 HTTP/1.1 zero-copy parser, pipelining engine, chunked transfer codec, and anti-CRLF
-//! response serializer (`zed/lib/net/http1.zed`, `PortCaps = []`).
+//! RFC 9112 HTTP/1.1 parser, pipelining, chunked codec, and serializer (`PortCaps = []`).
 
 import net.http_types.{
   ByteSpan,
@@ -27,7 +26,6 @@ import net.http_types.{
 /// Result of decoding a chunked HTTP/1.1 body with exact [consumed] wire offset.
 struct H1ChunkedOut { body: [int] = [], consumed: int = 0 }
 
-/// Internal request-line parse summary.
 local struct H1ReqLine {
   err: int = 0,
   method: ByteSpan = ByteSpan(),
@@ -37,7 +35,6 @@ local struct H1ReqLine {
   version_minor: int = 1,
 }
 
-/// Internal header-section scan summary.
 local struct H1HdrScan {
   err: int = 0,
   headers: [HttpHeaderSpan] = [],
@@ -49,7 +46,6 @@ local struct H1HdrScan {
   body_off: int = 0,
 }
 
-/// Internal single-header classification record.
 local struct H1OneHdr {
   err: int = 0,
   span: HttpHeaderSpan = HttpHeaderSpan(),
@@ -275,22 +271,32 @@ http1_decode_chunked(raw: [int], off: int, max_bytes: int) -> H1ChunkedOut
       if sz < 0 {
         err' = 1;
       } else if sz == 0 {
+        lm = HttpLimits();
         tr = loop {
           initial .tp = ds;
           initial .tdone = false;
           initial .terr = 0;
+          initial tcnt = 0;
+          initial tbytes = 0;
           while !tdone && terr == 0;
           tl = http_find_crlf(raw, tp, n);
-          if tl == -1 {
-            terr' = 4;
-          } else if tl == -2 {
-            terr' = 1;
+          if tl < 0 {
+            terr' = if tl == -1 then 4 else 1;
           } else if tl == tp {
             tdone' = true;
             tp' = tl + 2;
-          } else if h1_parse_one_hdr(raw, tp, tl, HttpLimits()).err != 0 {
-            terr' = 1;
           } else {
+            oh = h1_parse_one_hdr(raw, tp, tl, lm);
+            nb = tbytes + tl - tp + 2;
+            bad_tr = oh.err != 0
+              || oh.is_host
+              || oh.is_cl
+              || oh.is_te
+              || tcnt >= lm.max_headers
+              || nb > lm.max_header_bytes;
+            terr' = if bad_tr then 1 else 0;
+            tcnt' = tcnt + 1;
+            tbytes' = nb;
             tp' = tl + 2;
           };
         };
