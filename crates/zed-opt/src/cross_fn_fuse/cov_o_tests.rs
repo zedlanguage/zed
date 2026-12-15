@@ -196,6 +196,7 @@ fn parfold_and_zip_direct_guard_matrix() -> TestRes {
         &mut m,
         root,
         &[root],
+        &FastHashMap::default(),
         p_zip,
         &[]
     ));
@@ -205,6 +206,7 @@ fn parfold_and_zip_direct_guard_matrix() -> TestRes {
         &mut m,
         root,
         &[root],
+        &FastHashMap::default(),
         p_nog,
         &[]
     ));
@@ -220,6 +222,7 @@ fn parfold_and_zip_direct_guard_matrix() -> TestRes {
         &mut m,
         root,
         &[root],
+        &FastHashMap::default(),
         p_g,
         &[]
     ));

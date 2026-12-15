@@ -1,0 +1,53 @@
+//! Adversarial regression tests for `zed/backend/arm64_full/` `LDP`/`STP` CONSTRAINED UNPREDICTABLE encoding
+//! & decoding guards (ARMv8-A C6.2.153 / C6.2.288 / C7.2.177).
+
+import decode.{decode_word};
+
+import encode.{ArmInst, encode_inst, mk_inst};
+
+local inst_eq(a: ArmInst, b: ArmInst) -> bool = a.op == b.op
+  && a.rd == b.rd
+  && a.rn == b.rn
+  && a.rm == b.rm
+  && a.ra == b.ra
+  && a.imm == b.imm
+  && a.cond == b.cond
+  && a.shift == b.shift;
+
+/// Verifies `encode_inst` and `decode_word` reject CONSTRAINED UNPREDICTABLE `LDP`/`STP` pair encodings
+/// (`LDP` with `rd == ra`, and GPR writeback `STP`/`LDP` with `rn != 31 && (rd == rn || ra == rn)`), while
+/// preserving legal `STP x1, x1` and standard `SP` frame pairs.
+test_arm64_pair_constrained_unpredictable_guards() -> bool {
+  // Encoder must reject all CONSTRAINED UNPREDICTABLE forms (-1).
+  enc_rej = encode_inst(mk_inst(37, 1, 31, 0, 1, 16, 0, 0)) < 0
+    && encode_inst(mk_inst(35, 2, 31, 0, 2, 16, 0, 0)) < 0
+    && encode_inst(mk_inst(55, 0, 29, 0, 0, -16, 0, 0)) < 0
+    && encode_inst(mk_inst(35, 5, 5, 0, 6, 16, 0, 0)) < 0
+    && encode_inst(mk_inst(35, 6, 5, 0, 5, 16, 0, 0)) < 0
+    && encode_inst(mk_inst(34, 5, 5, 0, 6, -16, 0, 0)) < 0
+    && encode_inst(mk_inst(34, 6, 5, 0, 5, -16, 0, 0)) < 0;
+  // Decoder must reject the raw architectural machine words for those same illegal forms. 0xa94107e1 = LDP
+  // x1, x1, [sp, #16] 0x6cff03a0 = LDP d0, d0, [x29], #-16 0xa8c118a5 = LDP x5, x6, [x5], #16 0xa9bf18a5 =
+  // STP x5, x6, [x5, #-16]!
+  dec_rej = decode_word(2839611361).op < 0
+    && decode_word(1828651936).op < 0
+    && decode_word(2831227045).op < 0
+    && decode_word(2847873189).op < 0;
+  // Legal encodings must round-trip cleanly: STP x1, x1, [sp, #16], STP xzr, xzr, [sp, #16], STP x29, x30,
+  // [sp, #-16]!, LDP x29, x30, [sp], #16, LDP d8, d9, [sp], #16.
+  legal = [
+    mk_inst(36, 1, 31, 0, 1, 16, 0, 0),
+    mk_inst(36, 31, 31, 0, 31, 16, 0, 0),
+    mk_inst(34, 29, 31, 0, 30, -16, 0, 0),
+    mk_inst(35, 29, 31, 0, 30, 16, 0, 0),
+    mk_inst(55, 8, 31, 0, 9, 16, 0, 0),
+  ];
+  legal_ok = loop i {
+    initial .ok = true;
+    while i < legal.len && ok;
+    ins = legal[i] else #outOfBounds -> mk_inst(75, 0, 0, 0, 0, 0, 0, 0);
+    w = encode_inst(ins);
+    ok' = w >= 0 && inst_eq(decode_word(w), ins);
+  }.ok;
+  enc_rej && dec_rej && legal_ok
+}

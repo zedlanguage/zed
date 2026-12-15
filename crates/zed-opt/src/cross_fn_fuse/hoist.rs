@@ -12,6 +12,7 @@ use zed_zir::{
 
 use super::clone::{collect_subtree_regions, compute_subtree_uses, topo_reorder_region_nodes};
 use super::hoist_emit::rewrite_producer_with_consumers;
+pub(super) use super::hoist_emit::verify_linear_push_tree;
 use super::hoist_parfold::try_hoist_parfold_chain;
 use super::hoist_range::{collect_exclusive_consumers, scalarize_zero_based_for_ranges};
 use super::hoist_zip::try_deforest_indexable_producer;
@@ -160,7 +161,7 @@ fn try_hoist_one_in_tree(
                 return true;
             }
             if let Some(prod2) = match_array_push_producer(module, &uses, rid, nid, pure_funcs)
-                && try_deforest_indexable_producer(module, root, &regions, prod2, pure_funcs)
+                && try_deforest_indexable_producer(module, root, &regions, &uses, prod2, pure_funcs)
             {
                 topo_reorder_region_nodes(module, rid);
                 stats.intermediates_eliminated += 1;
@@ -436,53 +437,4 @@ pub(super) fn validate_producer_body(
         return false;
     };
     verify_linear_push_tree(module, uses, prod_body, arr_p, arr_out, 0).is_some_and(|c| c >= 1)
-}
-
-pub(super) fn verify_linear_push_tree(
-    module: &ZirModule,
-    uses: &FastHashMap<ValueId, u32>,
-    rid: RegionId,
-    cur_arr: ValueId,
-    expected_out: ValueId,
-    depth: usize,
-) -> Option<usize> {
-    if depth > 6 || uses.get(&cur_arr).copied() != Some(1) {
-        return None;
-    }
-    if cur_arr == expected_out {
-        return Some(0);
-    }
-    let ValueOrigin::NodeOutput { node, index } = module.values.get(expected_out)?.origin else {
-        return None;
-    };
-    if module.nodes.get(node)?.region != rid || uses.get(&expected_out).copied() != Some(1) {
-        return None;
-    }
-    let ins = module.node_inputs(node)?;
-    match module.nodes.get(node)?.kind {
-        NodeKind::Prim(PrimOp::ArrayPush) if index == 0 && ins.len() == 2 && ins[0] == cur_arr => {
-            Some(1)
-        }
-        NodeKind::Gamma { branches } => {
-            let brs = module.gamma_branches(branches)?;
-            let fwd_idx = ins.get(1..)?.iter().position(|&v| v == cur_arr)?;
-            if brs.len() != 2 {
-                return None;
-            }
-            let mut total = 0usize;
-            for &br in brs {
-                let breg = module.regions.get(br)?;
-                total += verify_linear_push_tree(
-                    module,
-                    uses,
-                    br,
-                    *breg.params.get(fwd_idx)?,
-                    *breg.results.get(index as usize)?,
-                    depth + 1,
-                )?;
-            }
-            Some(total)
-        }
-        _ => None,
-    }
 }
