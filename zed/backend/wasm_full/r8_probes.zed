@@ -55,40 +55,40 @@ import sections.{
 };
 
 /// Probe ID: global init expression type mismatch (`i64` global initialized with `i32.const`).
-local R8_BAD_GLOBAL_INIT_TY: int = 0;
+local R8_BAD_GLOBAL_INIT_TY = 0;
 
 /// Probe ID: global init expression reading a mutable local global (`global.get 0`).
-local R8_BAD_GLOBAL_INIT_MUT: int = 1;
+local R8_BAD_GLOBAL_INIT_MUT = 1;
 
 /// Probe ID: `ref.func` referencing out-of-range function index.
-local R8_BAD_REF_FUNC_OOB: int = 2;
+local R8_BAD_REF_FUNC_OOB = 2;
 
 /// Probe ID: `ref.null` with non-heap type (`i32`).
-local R8_BAD_REF_NULL_TY: int = 3;
+local R8_BAD_REF_NULL_TY = 3;
 
 /// Probe ID: active data segment offset expression returning `i64` instead of `i32`.
-local R8_BAD_DATA_OFF_TY: int = 4;
+local R8_BAD_DATA_OFF_TY = 4;
 
 /// Probe ID: table section with non-reference element type (`i32`).
-local R8_BAD_TABLE_ELEM_TY: int = 5;
+local R8_BAD_TABLE_ELEM_TY = 5;
 
 /// Probe ID: code section with trailing unconsumed payload bytes.
-local R8_BAD_CODE_TRAILING: int = 6;
+local R8_BAD_CODE_TRAILING = 6;
 
 /// Probe ID: struct field referencing invalid type constructor byte.
-local R8_BAD_STRUCT_FIELD_TY: int = 7;
+local R8_BAD_STRUCT_FIELD_TY = 7;
 
 /// Probe ID: `sub` type entry with invalid supertype self-cycle.
-local R8_BAD_SUB_SELF_CYCLE: int = 8;
+local R8_BAD_SUB_SELF_CYCLE = 8;
 
 /// Probe ID: WasmGC `select` between incompatible `(ref 0)` and `anyref`.
-local R8_BAD_GC_SELECT_REF: int = 9;
+local R8_BAD_GC_SELECT_REF = 9;
 
 /// Probe ID: nullable `(ref null 0)` returned where non-nullable `(ref 0)` is expected.
-local R8_BAD_GC_NULLABLE_RET: int = 10;
+local R8_BAD_GC_NULLABLE_RET = 10;
 
 /// Total number of Round-8 invalid-Wasm rejection probes (`0..=11`).
-local R8_INVALID_PROBE_COUNT: int = 12;
+local R8_INVALID_PROBE_COUNT = 12;
 
 local mk_sec(sid: int[0..=12], pl: [int]) -> [int] = frame_section(sid, pl) else #wasmSectionBounds -> [];
 

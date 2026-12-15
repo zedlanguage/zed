@@ -24,127 +24,127 @@ import consts.{
 // === WasmGC (`0xFB`), Bulk-Memory (`0xFC`), and SIMD128 (`0xFD`) Sub-Opcodes ===
 
 /// WasmGC `struct.new` (`0xFB 0x00`).
-GC_OP_STRUCT_NEW: int = 0;
+GC_OP_STRUCT_NEW = 0;
 
 /// WasmGC `struct.new_default` (`0xFB 0x01`).
-GC_OP_STRUCT_NEW_DEFAULT: int = 1;
+GC_OP_STRUCT_NEW_DEFAULT = 1;
 
 /// WasmGC `struct.get` (`0xFB 0x02`).
-GC_OP_STRUCT_GET: int = 2;
+GC_OP_STRUCT_GET = 2;
 
 /// WasmGC `struct.set` (`0xFB 0x05`).
-GC_OP_STRUCT_SET: int = 5;
+GC_OP_STRUCT_SET = 5;
 
 /// WasmGC `array.new` (`0xFB 0x06`).
-GC_OP_ARRAY_NEW: int = 6;
+GC_OP_ARRAY_NEW = 6;
 
 /// WasmGC `array.new_default` (`0xFB 0x07`).
-GC_OP_ARRAY_NEW_DEFAULT: int = 7;
+GC_OP_ARRAY_NEW_DEFAULT = 7;
 
 /// WasmGC `array.get` (`0xFB 0x0B`).
-GC_OP_ARRAY_GET: int = 11;
+GC_OP_ARRAY_GET = 11;
 
 /// WasmGC `array.get_s` (`0xFB 0x0C`).
-GC_OP_ARRAY_GET_S: int = 12;
+GC_OP_ARRAY_GET_S = 12;
 
 /// WasmGC `array.get_u` (`0xFB 0x0D`).
-GC_OP_ARRAY_GET_U: int = 13;
+GC_OP_ARRAY_GET_U = 13;
 
 /// WasmGC `array.set` (`0xFB 0x0E`).
-GC_OP_ARRAY_SET: int = 14;
+GC_OP_ARRAY_SET = 14;
 
 /// WasmGC `array.len` (`0xFB 0x0F`).
-GC_OP_ARRAY_LEN: int = 15;
+GC_OP_ARRAY_LEN = 15;
 
 /// WasmGC `ref.test` (`0xFB 0x14`).
-GC_OP_REF_TEST: int = 20;
+GC_OP_REF_TEST = 20;
 
 /// WasmGC `ref.test null` (`0xFB 0x15`).
-GC_OP_REF_TEST_NULL: int = 21;
+GC_OP_REF_TEST_NULL = 21;
 
 /// WasmGC `ref.cast` (`0xFB 0x16`).
-GC_OP_REF_CAST: int = 22;
+GC_OP_REF_CAST = 22;
 
 /// WasmGC `ref.cast null` (`0xFB 0x17`).
-GC_OP_REF_CAST_NULL: int = 23;
+GC_OP_REF_CAST_NULL = 23;
 
 /// WasmGC `ref.i31` / `i31.new` (`0xFB 0x1C`).
-GC_OP_I31_NEW: int = 28;
+GC_OP_I31_NEW = 28;
 
 /// WasmGC `i31.get_s` (`0xFB 0x1D`).
-GC_OP_I31_GET_S: int = 29;
+GC_OP_I31_GET_S = 29;
 
 /// WasmGC `i31.get_u` (`0xFB 0x1E`).
-GC_OP_I31_GET_U: int = 30;
+GC_OP_I31_GET_U = 30;
 
 /// Bulk-memory `memory.copy` (`0xFC 0x0A`).
-MISC_OP_MEMORY_COPY: int = 10;
+MISC_OP_MEMORY_COPY = 10;
 
 /// Bulk-memory `memory.fill` (`0xFC 0x0B`).
-MISC_OP_MEMORY_FILL: int = 11;
+MISC_OP_MEMORY_FILL = 11;
 
 /// SIMD128 `v128.load` (`0xFD 0x00`).
-SIMD_OP_V128_LOAD: int = 0;
+SIMD_OP_V128_LOAD = 0;
 
 /// SIMD128 `v128.store` (`0xFD 0x0B`).
-SIMD_OP_V128_STORE: int = 11;
+SIMD_OP_V128_STORE = 11;
 
 /// SIMD128 `v128.const` (`0xFD 0x0C`).
-SIMD_OP_V128_CONST: int = 12;
+SIMD_OP_V128_CONST = 12;
 
 /// SIMD128 `i8x16.shuffle` (`0xFD 0x0D`).
-SIMD_OP_I8X16_SHUFFLE: int = 13;
+SIMD_OP_I8X16_SHUFFLE = 13;
 
 /// SIMD128 `i8x16.swizzle` (`0xFD 0x0E`).
-SIMD_OP_I8X16_SWIZZLE: int = 14;
+SIMD_OP_I8X16_SWIZZLE = 14;
 
 /// SIMD128 `i8x16.splat` (`0xFD 0x0F`).
-SIMD_OP_I8X16_SPLAT: int = 15;
+SIMD_OP_I8X16_SPLAT = 15;
 
 /// SIMD128 `f64x2.splat` (`0xFD 0x14`).
-SIMD_OP_F64X2_SPLAT: int = 20;
+SIMD_OP_F64X2_SPLAT = 20;
 
 /// SIMD128 `i32x4.extract_lane` (`0xFD 0x1B`).
-SIMD_OP_I32X4_EXTRACT: int = 27;
+SIMD_OP_I32X4_EXTRACT = 27;
 
 /// SIMD128 `f64x2.extract_lane` (`0xFD 0x21`).
-SIMD_OP_F64X2_EXTRACT: int = 33;
+SIMD_OP_F64X2_EXTRACT = 33;
 
 /// SIMD128 `f64x2.replace_lane` (`0xFD 0x22`).
-SIMD_OP_F64X2_REPLACE: int = 34;
+SIMD_OP_F64X2_REPLACE = 34;
 
 /// SIMD128 `v128.and` (`0xFD 0x4E`).
-SIMD_OP_V128_AND: int = 78;
+SIMD_OP_V128_AND = 78;
 
 /// SIMD128 `i8x16.shr_u` (`0xFD 0x6D`).
-SIMD_OP_I8X16_SHR_U: int = 109;
+SIMD_OP_I8X16_SHR_U = 109;
 
 /// SIMD128 `i16x8.extend_low_i8x16_s` (`0xFD 0x87`).
-SIMD_OP_I16X8_EXT_LO_S: int = 135;
+SIMD_OP_I16X8_EXT_LO_S = 135;
 
 /// SIMD128 `i16x8.extend_high_i8x16_s` (`0xFD 0x88`).
-SIMD_OP_I16X8_EXT_HI_S: int = 136;
+SIMD_OP_I16X8_EXT_HI_S = 136;
 
 /// SIMD128 `i32x4.add` (`0xFD 0xAE`).
-SIMD_OP_I32X4_ADD: int = 174;
+SIMD_OP_I32X4_ADD = 174;
 
 /// SIMD128 `i32x4.dot_i16x8_s` (`0xFD 0xBA`).
-SIMD_OP_I32X4_DOT_I16_S: int = 186;
+SIMD_OP_I32X4_DOT_I16_S = 186;
 
 /// SIMD128 `f64x2.sqrt` (`0xFD 0xEF`).
-SIMD_OP_F64X2_SQRT: int = 239;
+SIMD_OP_F64X2_SQRT = 239;
 
 /// SIMD128 `f64x2.add` (`0xFD 0xF0`).
-SIMD_OP_F64X2_ADD: int = 240;
+SIMD_OP_F64X2_ADD = 240;
 
 /// SIMD128 `f64x2.sub` (`0xFD 0xF1`).
-SIMD_OP_F64X2_SUB: int = 241;
+SIMD_OP_F64X2_SUB = 241;
 
 /// SIMD128 `f64x2.mul` (`0xFD 0xF2`).
-SIMD_OP_F64X2_MUL: int = 242;
+SIMD_OP_F64X2_MUL = 242;
 
 /// SIMD128 `f64x2.div` (`0xFD 0xF3`).
-SIMD_OP_F64X2_DIV: int = 243;
+SIMD_OP_F64X2_DIV = 243;
 
 // === Shared Domain Predicates ===
 

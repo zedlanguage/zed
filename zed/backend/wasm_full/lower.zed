@@ -50,31 +50,31 @@ import sections.{
 import wasmgc.{GC_REF_NULL, emit_zed_std_gc_rec_group};
 
 /// Structured lowering control-flow frame tag: `block` or `loop`.
-local LOWER_FRAME_BLOCK: int = 1;
+local LOWER_FRAME_BLOCK = 1;
 
 /// Structured lowering control-flow frame tag: `if` before `else`.
-local LOWER_FRAME_IF: int = 2;
+local LOWER_FRAME_IF = 2;
 
 /// Structured lowering control-flow frame tag: `if` after `else`.
-local LOWER_FRAME_IF_ELSE: int = 3;
+local LOWER_FRAME_IF_ELSE = 3;
 
 /// Internal lowering status code: success.
-local LOWER_ERR_OK: int = 0;
+local LOWER_ERR_OK = 0;
 
 /// Internal lowering status code: `#cryptosafeViolation`.
-local LOWER_ERR_CRYPTOSAFE: int = 1;
+local LOWER_ERR_CRYPTOSAFE = 1;
 
 /// Internal lowering status code: `#wasmGcRequired`.
-local LOWER_ERR_GC_REQUIRED: int = 2;
+local LOWER_ERR_GC_REQUIRED = 2;
 
 /// Internal lowering status code: `#wasmInvalidBrTable`.
-local LOWER_ERR_INVALID_BR_TABLE: int = 3;
+local LOWER_ERR_INVALID_BR_TABLE = 3;
 
 /// Internal lowering status code: `#wasmInvalidZirOp`.
-local LOWER_ERR_INVALID_OP: int = 4;
+local LOWER_ERR_INVALID_OP = 4;
 
 /// Default maximum linear-memory pages when the module needs memory.
-local DEFAULT_MAX_MEM_PAGES: int = 16;
+local DEFAULT_MAX_MEM_PAGES = 16;
 
 /// Appends one encoded Wasm value type (handling negative WasmGC `(ref null $t)` codes) to [buf].
 local push_valtype(buf: [int], ty_code: int) -> [int] = if ty_code < 0 {
