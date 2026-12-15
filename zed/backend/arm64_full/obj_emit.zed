@@ -6,9 +6,33 @@
 //! arbitrary function counts plus canonical `zed_rt_*` runtime symbols (`zed_rt_rc_inc`, `zed_rt_rc_dec`,
 //! `zed_rt_alloc`, `zed_rt_closure_new`, `zed_ext0`).
 
+import consts.{A64_INSN_BYTES, A64_WORD_BYTES};
+
+import ir.{rt_sym_alloc, rt_sym_closure_new, rt_sym_rc_dec, rt_sym_rc_inc};
+
 import isa_tiers.{append_i, gi, push_u16, push_u32, push_u64, push_zeros};
 
 import lower_step.{reloc_call26, reloc_jump26, reloc_page21, reloc_pageoff12, sym_rodata};
+
+local RT_SYM_EXT0: int = 1004;
+
+local FIXED_SYM_RODATA: int = 0;
+
+local FIXED_SYM_RC_INC: int = 1;
+
+local FIXED_SYM_RC_DEC: int = 2;
+
+local FIXED_SYM_ALLOC: int = 3;
+
+local FIXED_SYM_CLOSURE_NEW: int = 4;
+
+local ELF_R_AARCH64_CALL26: int = 283;
+
+local ELF_R_AARCH64_JUMP26: int = 282;
+
+local ELF_R_AARCH64_ADR_PREL_PG_HI21: int = 275;
+
+local ELF_R_AARCH64_ADD_ABS_LO12_NC: int = 277;
 
 // --- 1. Dynamic ASCII Symbol-Table & Name Builders ---
 
@@ -45,19 +69,19 @@ local push_fixed_sym_name(buf: [int], kind: int, underscore: bool) -> [int] {
   b0 = if underscore then buf.push(95) else buf;
   // Common prefix "zed_" = [122, 101, 100, 95]
   b1 = b0.push(122).push(101).push(100).push(95);
-  if kind == 0 {
+  if kind == FIXED_SYM_RODATA {
     // "rodata\0"
     b1.push(114).push(111).push(100).push(97).push(116).push(97).push(0)
-  } else if kind == 1 {
+  } else if kind == FIXED_SYM_RC_INC {
     // "rt_rc_inc\0"
     b1.push(114).push(116).push(95).push(114).push(99).push(95).push(105).push(110).push(99).push(0)
-  } else if kind == 2 {
+  } else if kind == FIXED_SYM_RC_DEC {
     // "rt_rc_dec\0"
     b1.push(114).push(116).push(95).push(114).push(99).push(95).push(100).push(101).push(99).push(0)
-  } else if kind == 3 {
+  } else if kind == FIXED_SYM_ALLOC {
     // "rt_alloc\0"
     b1.push(114).push(116).push(95).push(97).push(108).push(108).push(111).push(99).push(0)
-  } else if kind == 4 {
+  } else if kind == FIXED_SYM_CLOSURE_NEW {
     // "rt_closure_new\0"
     b1
       .push(114)
@@ -113,11 +137,11 @@ local build_strtab(fn_cnt: int, underscore: bool) -> {
 /// `base_idx` is `1` for ELF64 (after null sym 0) or `0` for Mach-O 64.
 local resolve_sym_idx(sym_id: int, fn_cnt: int, base_idx: int) -> int = if sym_id >= 0
   && sym_id < fn_cnt then base_idx + sym_id else if sym_id == sym_rodata() then base_idx
-  + fn_cnt else if sym_id == 1000 then base_idx + fn_cnt + 1 else if sym_id == 1001 then base_idx
+  + fn_cnt else if sym_id == rt_sym_rc_inc() then base_idx + fn_cnt + 1 else if sym_id
+  == rt_sym_rc_dec() then base_idx + fn_cnt + 2 else if sym_id == rt_sym_alloc() then base_idx
   + fn_cnt
-  + 2 else if sym_id == 1002 then base_idx + fn_cnt + 3 else if sym_id == 1003 then base_idx
-  + fn_cnt
-  + 4 else if sym_id == 1004 then base_idx + fn_cnt + 5 else -1;
+  + 3 else if sym_id == rt_sym_closure_new() then base_idx + fn_cnt + 4 else if sym_id
+  == RT_SYM_EXT0 then base_idx + fn_cnt + 5 else -1;
 
 // --- 2. Shared Fail-Closed Input Validation ---
 
@@ -211,8 +235,9 @@ local emit_elf_sym(buf: [int], name_off: int, info: int, shndx: int, val: int, s
 );
 
 /// Maps internal relocation kind (`1..=4`) to exact ELF64 AArch64 `R_AARCH64_*` type number.
-local elf_aarch64_rtype(kind: int) -> int = if kind == reloc_call26() then 283 else if kind
-  == reloc_jump26() then 282 else if kind == reloc_page21() then 275 else 277;
+local elf_aarch64_rtype(kind: int) -> int = if kind == reloc_call26() then ELF_R_AARCH64_CALL26 else if kind
+  == reloc_jump26() then ELF_R_AARCH64_JUMP26 else if kind
+  == reloc_page21() then ELF_R_AARCH64_ADR_PREL_PG_HI21 else ELF_R_AARCH64_ADD_ABS_LO12_NC;
 
 /// Builds the 68-byte ELF64 `.shstrtab` including `.note.GNU-stack` at offset `52`.
 local elf_shstrtab() -> [int] {

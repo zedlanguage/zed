@@ -1,6 +1,27 @@
 //! ARM64 (AArch64) ISA feature bitmasks, microarchitecture tiers, opcode/condition constants, `@cryptosafe`
 //! ARMv8.4-DIT whitelist, and `RC=1` array/byte utilities (`PortCaps = []`).
 
+import consts.{
+  A64_OP_ADD_IMM,
+  A64_OP_B,
+  A64_OP_BL,
+  A64_OP_CLZ_X,
+  A64_OP_CNT_8B,
+  A64_OP_EXTR,
+  A64_OP_FADD_D,
+  A64_OP_LDP_D_POST,
+  A64_OP_LDP_OFF,
+  A64_OP_MADD,
+  A64_OP_MSR_DIT,
+  A64_OP_NOP,
+  A64_OP_PMULL_1D,
+  A64_OP_RET,
+  A64_OP_REV_X,
+  A64_OP_SDOT_4S,
+  A64_OP_TBL_16B,
+  A64_OP_AND_REG,
+};
+
 // --- 1. ARM64 ISA Feature Bitmasks ---
 
 /// Baseline AArch64 floating-point unit (`FP`, `bit 0`).
@@ -235,7 +256,7 @@ op_invalid() -> int = -1;
 ///
 /// ## Returns
 /// Highest valid opcode ID `75`.
-op_max_valid() -> int = 75;
+op_max_valid() -> int = A64_OP_NOP;
 
 // --- 5. `O(1)` Zero-Allocation ISA Tier & `@cryptosafe` DIT Queries ---
 
@@ -277,15 +298,11 @@ select_best_tier(host_mask: int) -> int = if tier_has_features(
 ///
 /// ## Returns
 /// Required feature bitmask, or `-1` when [op] is out of range.
-op_required_features(op: int) -> int = match op {
-  63 -> feat_dotprod(),
-  64 -> feat_crypto_pmull(),
-  74 -> feat_dit(),
-  (is int[59..=62]) -> feat_neon(),
-  (is int[38..=55]) -> feat_fp(),
-  (is int[0..=83]) -> 0,
-  _ -> -1,
-};
+op_required_features(op: int) -> int = if op == A64_OP_SDOT_4S then feat_dotprod() else if op
+  == A64_OP_PMULL_1D then feat_crypto_pmull() else if op == A64_OP_MSR_DIT then feat_dit() else if op
+  >= A64_OP_CNT_8B
+  && op <= A64_OP_TBL_16B then feat_neon() else if op >= A64_OP_FADD_D
+  && op <= A64_OP_LDP_D_POST then feat_fp() else if op >= A64_OP_ADD_IMM && op <= A64_OP_EXTR then 0 else -1;
 
 /// Checks whether opcode [op] belongs to the `@cryptosafe` ARMv8.4-DIT whitelist in `$O(1)$`.
 ///
@@ -300,7 +317,13 @@ op_required_features(op: int) -> int = match op {
 ///
 /// ## Returns
 /// `true` iff [op] is in the constant-time ARMv8.4-DIT instruction whitelist.
-op_is_dit_whitelisted(op: int) -> bool = op is int[0..=12, 15..=37, 56..=58, 65..=66, 72, 74..=83];
+op_is_dit_whitelisted(op: int) -> bool = op >= A64_OP_ADD_IMM && op <= A64_OP_MADD
+  || op >= A64_OP_AND_REG && op <= A64_OP_LDP_OFF
+  || op >= A64_OP_CLZ_X && op <= A64_OP_REV_X
+  || op == A64_OP_B
+  || op == A64_OP_BL
+  || op == A64_OP_RET
+  || op >= A64_OP_MSR_DIT && op <= A64_OP_EXTR;
 
 /// Zero-allocation `$O(1)` probe combining tier selection, feature check, and DIT whitelist lookup.
 ///
@@ -313,7 +336,7 @@ op_is_dit_whitelisted(op: int) -> bool = op is int[0..=12, 15..=37, 56..=58, 65.
 /// Deterministic packed summary integer computed in strict `$O(1)$` time and `0` heap bytes.
 o1_isa_dit_probe(n: int) -> int {
   m = if n < 0 then 0 - n else n;
-  op = m mod 76;
+  op = m mod (A64_OP_NOP + 1);
   tier_sel = m mod 5;
   host = match tier_sel {
     0 -> tier_armv8_0(),
