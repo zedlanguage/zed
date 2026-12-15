@@ -70,6 +70,10 @@ impl FlatLicmCache {
             .is_some_and(|e| e.want_tag == want_tag)
     }
 
+    pub(crate) fn has_any(&self, vid: ValueId) -> bool {
+        self.entries.contains_key(&vid)
+    }
+
     pub(crate) fn insert_entry(
         &mut self,
         vid: ValueId,
@@ -287,16 +291,19 @@ pub(crate) fn emit_hoisted_flat_get<M: Module>(
     out_repr: ValRepr,
     slow_blk: Block,
 ) -> SsaVal {
-    if idx_ok.is_some() || !fl.mctx.ext.o15b.fast_loop_arrs.contains(&entry.ptr) {
-        if let Some(ok) = idx_ok {
-            guard_step(&mut fl.builder, ok, slow_blk);
-        }
-        let in_b = fl
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, idx_reg, entry.eff_len);
-        guard_step(&mut fl.builder, in_b, slow_blk);
+    if idx_ok.is_none() && fl.mctx.ext.o15b.fast_loop_arrs.contains(&entry.ptr) {
+        return crate::ssa_ctrl::ssa_theta_fast_loop::ssa_fast_loop_opt::emit_fast_loop_array_get(
+            fl, entry, idx_reg, out_repr,
+        );
     }
+    if let Some(ok) = idx_ok {
+        guard_step(&mut fl.builder, ok, slow_blk);
+    }
+    let in_b = fl
+        .builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThan, idx_reg, entry.eff_len);
+    guard_step(&mut fl.builder, in_b, slow_blk);
     let tag_val = fl.builder.ins().iconst(types::I64, entry.want_tag as i64);
     emit_flat_get_load(&mut fl.builder, entry.ptr, idx_reg, tag_val, out_repr)
 }

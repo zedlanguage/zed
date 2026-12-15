@@ -1,0 +1,300 @@
+//! Negative `Meets`/`CT` verifier and adversarial hardening probes for `arm64_full` (`PortCaps = []`).
+
+import consts.{
+  A64_OP_ADD_IMM,
+  A64_OP_B,
+  A64_OP_BRK,
+  A64_OP_CBZ,
+  A64_OP_CSET,
+  A64_OP_EOR_REG,
+  A64_OP_LDP_OFF,
+  A64_OP_LDR_UOFF,
+  A64_OP_MADD,
+  A64_OP_MOVZ,
+  A64_OP_MSR_DIT,
+  A64_OP_NEG,
+  A64_OP_ORR_REG,
+  A64_OP_RET,
+  A64_OP_SDIV,
+  A64_OP_STP_OFF,
+  A64_OP_STR_UOFF,
+  A64_OP_SUBS_IMM,
+  A64_OP_SUB_IMM,
+  A64_REG_LR,
+  A64_REG_SP,
+};
+
+import ct_verify.{verify_ct_dit, verify_ct_dit_with_relocs};
+
+import encode.{encode_inst, mk_inst};
+
+import lower.{arm64_compile_cfg_fn};
+
+import mop_verify.{verify_meets, verify_meets_with_relocs};
+
+import isa_tiers.{gi};
+
+import obj_emit.{arm64_emit_macho64};
+
+import programs.{prog_adv_cs_tail2, prog_adv_frame512, prog_sum10_caller};
+
+import programs_ext.{
+  prog_adv_switch_backedge,
+  prog_bad_adv_ir,
+  prog_bad_cryptosafe,
+  prog_cryptosafe_select,
+  prog_intrinsics_combo,
+  prog_rodata_switch,
+};
+
+import regalloc.{arm64_regalloc_cfg};
+
+/// Checks `MOp` `Meets`, 1-bit `#secret` DIT, and `@cryptosafe` negative fail-closed rejections.
+///
+/// ## Returns
+/// Count of negative checks caught (`12` when all `8` verifier + `4` IR negative checks fail closed).
+neg_verify_verifiers() -> int {
+  r1 = verify_meets([0]);
+  c1 = verify_ct_dit([0], 1);
+  r2 = verify_meets(
+    [
+      encode_inst(mk_inst(A64_OP_SUB_IMM, A64_REG_SP, A64_REG_SP, 0, 0, 8, 0, 0)),
+      encode_inst(mk_inst(A64_OP_RET, 0, A64_REG_LR, 0, 0, 0, 0, 0)),
+    ],
+  );
+  r3 = verify_meets(
+    [
+      encode_inst(mk_inst(A64_OP_SDIV, 0, 0, 1, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_RET, 0, A64_REG_LR, 0, 0, 0, 0, 0)),
+    ],
+  );
+  c2 = verify_ct_dit(
+    [
+      encode_inst(mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, 1, 0, 0)),
+      encode_inst(mk_inst(A64_OP_CBZ, 0, 0, 0, 0, 4, 0, 0)),
+      encode_inst(mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_RET, 0, A64_REG_LR, 0, 0, 0, 0, 0)),
+    ],
+    1,
+  );
+  c3 = verify_ct_dit(
+    [
+      encode_inst(mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, 1, 0, 0)),
+      encode_inst(mk_inst(A64_OP_SDIV, 0, 0, 1, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_RET, 0, A64_REG_LR, 0, 0, 0, 0, 0)),
+    ],
+    1,
+  );
+  c4 = verify_ct_dit(
+    [
+      encode_inst(mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, 1, 0, 0)),
+      encode_inst(mk_inst(A64_OP_LDR_UOFF, 0, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_RET, 0, A64_REG_LR, 0, 0, 0, 0, 0)),
+    ],
+    1,
+  );
+  c5 = verify_ct_dit(
+    [
+      encode_inst(mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, 1, 0, 0)),
+      encode_inst(mk_inst(A64_OP_RET, 0, A64_REG_LR, 0, 0, 0, 0, 0)),
+    ],
+    0,
+  );
+  v_ok = (if !r1.ok && r1.error_code == 1 then 1 else 0)
+    + (if !c1.ok && c1.error_code == 1 then 1 else 0)
+    + (if !r2.ok && r2.error_code == 2 then 1 else 0)
+    + (if !r3.ok && r3.error_code == 4 then 1 else 0)
+    + (if !c2.ok && c2.error_code == 3 then 1 else 0)
+    + (if !c3.ok && c3.error_code == 2 then 1 else 0)
+    + (if !c4.ok && c4.error_code == 4 then 1 else 0)
+    + (if !c5.ok && c5.error_code == 5 then 1 else 0);
+  ir_ok = (if arm64_compile_cfg_fn(prog_bad_cryptosafe(0)).status == -1 then 1 else 0)
+    + (if arm64_compile_cfg_fn(prog_bad_cryptosafe(1)).status == -1 then 1 else 0)
+    + (if arm64_compile_cfg_fn(prog_bad_cryptosafe(2)).status == -1 then 1 else 0)
+    + (if arm64_compile_cfg_fn(prog_bad_cryptosafe(3)).status == -1 then 1 else 0);
+  v_ok + ir_ok
+}
+
+/// Runs adversarial `ct_verify` probes `r0..r4` (`31` when all 5 pass).
+local verify_adv_ct_lo(dit1: int, dit0: int, ret: int) -> int {
+  clr1 = encode_inst(mk_inst(A64_OP_EOR_REG, 1, 1, 1, 0, 0, 0, 0));
+  clr2 = encode_inst(mk_inst(A64_OP_EOR_REG, 2, 2, 2, 0, 0, 0, 0));
+  clr3 = encode_inst(mk_inst(A64_OP_EOR_REG, 3, 3, 3, 0, 0, 0, 0));
+  r0 = verify_ct_dit(
+    [
+      dit1,
+      encode_inst(mk_inst(A64_OP_NEG, 1, A64_REG_SP, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_LDR_UOFF, 2, 1, 0, 0, 0, 0, 0)),
+      clr1,
+      clr2,
+      dit0,
+      ret,
+    ],
+    1,
+  );
+  r1 = verify_ct_dit(
+    [
+      dit1,
+      encode_inst(mk_inst(A64_OP_MOVZ, 2, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_MADD, 1, 2, 2, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_LDR_UOFF, 3, 1, 0, 0, 0, 0, 0)),
+      clr1,
+      clr2,
+      clr3,
+      dit0,
+      ret,
+    ],
+    1,
+  );
+  r2 = verify_ct_dit(
+    [
+      dit1,
+      encode_inst(mk_inst(A64_OP_SUBS_IMM, 1, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_CSET, 2, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_LDR_UOFF, 3, 2, 0, 0, 0, 0, 0)),
+      clr1,
+      clr2,
+      clr3,
+      dit0,
+      ret,
+    ],
+    1,
+  );
+  r3 = verify_ct_dit([dit1, encode_inst(mk_inst(A64_OP_STP_OFF, 1, 0, 0, 2, 0, 0, 0)), dit0, ret], 1);
+  r4 = verify_ct_dit(
+    [
+      dit1,
+      encode_inst(mk_inst(A64_OP_SUB_IMM, A64_REG_SP, A64_REG_SP, 0, 0, 32, 0, 0)),
+      encode_inst(mk_inst(A64_OP_STP_OFF, 0, A64_REG_SP, 0, 1, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_LDP_OFF, 2, A64_REG_SP, 0, 3, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_LDR_UOFF, 4, 2, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_STP_OFF, A64_REG_SP, A64_REG_SP, 0, A64_REG_SP, 0, 0, 0)),
+      clr2,
+      encode_inst(mk_inst(A64_OP_EOR_REG, 4, 4, 4, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_ADD_IMM, A64_REG_SP, A64_REG_SP, 0, 0, 32, 0, 0)),
+      dit0,
+      ret,
+    ],
+    1,
+  );
+  (if !r0.ok && r0.error_code == 4 then 1 else 0)
+    + (if !r1.ok && r1.error_code == 4 then 2 else 0)
+    + (if !r2.ok && r2.error_code == 4 then 4 else 0)
+    + (if !r3.ok && r3.error_code == 4 then 8 else 0)
+    + (if !r4.ok && r4.error_code == 4 then 16 else 0)
+}
+
+/// Runs adversarial `ct_verify` probes `r5..r8` (`480` when all 4 pass).
+local verify_adv_ct_hi(dit1: int, dit0: int, ret: int) -> int {
+  clr1 = encode_inst(mk_inst(A64_OP_EOR_REG, 1, 1, 1, 0, 0, 0, 0));
+  clr2 = encode_inst(mk_inst(A64_OP_EOR_REG, 2, 2, 2, 0, 0, 0, 0));
+  r5 = verify_ct_dit(
+    [
+      dit1,
+      encode_inst(mk_inst(A64_OP_SUB_IMM, A64_REG_SP, A64_REG_SP, 0, 0, 544, 0, 0)),
+      encode_inst(mk_inst(A64_OP_STR_UOFF, 0, A64_REG_SP, 0, 0, 520, 0, 0)),
+      encode_inst(mk_inst(A64_OP_LDR_UOFF, 1, A64_REG_SP, 0, 0, 520, 0, 0)),
+      encode_inst(mk_inst(A64_OP_LDR_UOFF, 2, 1, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_STR_UOFF, A64_REG_SP, A64_REG_SP, 0, 0, 520, 0, 0)),
+      clr1,
+      clr2,
+      encode_inst(mk_inst(A64_OP_ADD_IMM, A64_REG_SP, A64_REG_SP, 0, 0, 544, 0, 0)),
+      dit0,
+      ret,
+    ],
+    1,
+  );
+  r6 = verify_ct_dit([dit1, encode_inst(mk_inst(A64_OP_ADD_IMM, 19, 0, 0, 0, 0, 0, 0)), dit0, ret], 1);
+  r7 = verify_ct_dit(
+    [
+      dit1,
+      encode_inst(mk_inst(A64_OP_ORR_REG, 1, A64_REG_SP, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_B, 0, 0, 0, 0, 12, 0, 0)),
+      clr1,
+      dit0,
+      ret,
+    ],
+    1,
+  );
+  r8 = verify_ct_dit(
+    [
+      dit1,
+      encode_inst(mk_inst(A64_OP_LDR_UOFF, 9, 6, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_ADD_IMM, 6, 5, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_ADD_IMM, 5, 4, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_ADD_IMM, 4, 3, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_ADD_IMM, 3, 2, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_ADD_IMM, 2, 1, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_ADD_IMM, 1, 0, 0, 0, 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP_B, 0, 0, 0, 0, -28, 0, 0)),
+      dit0,
+      ret,
+    ],
+    1,
+  );
+  (if !r5.ok && r5.error_code == 4 then 32 else 0)
+    + (if !r6.ok && r6.error_code == 6 then 64 else 0)
+    + (if !r7.ok then 128 else 0)
+    + (if !r8.ok && r8.error_code == 4 then 256 else 0)
+}
+
+/// Checks hardened adversarial `ct_verify`, `mop_verify`, `ir`, `lower`, and `obj_emit` corner cases.
+///
+/// ## Returns
+/// Bitmask of passing adversarial checks (`17` checks -> `131071` when all 17 pass).
+neg_verify_adversarial_hardening() -> int {
+  dit1 = encode_inst(mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, 1, 0, 0));
+  dit0 = encode_inst(mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, 0, 0, 0));
+  ret = encode_inst(mk_inst(A64_OP_RET, 0, A64_REG_LR, 0, 0, 0, 0, 0));
+  ct_bits = verify_adv_ct_lo(dit1, dit0, ret) + verify_adv_ct_hi(dit1, dit0, ret);
+  ir_bits = loop k {
+    initial .m = 0;
+    while k < 6;
+    if arm64_compile_cfg_fn(prog_bad_adv_ir(k)).status == -1 {
+      m' = m + shl(1, 9 + k);
+    };
+  }.m;
+  m_div = verify_meets(
+    [
+      encode_inst(mk_inst(A64_OP_B, 0, 0, 0, 0, 8, 0, 0)),
+      encode_inst(mk_inst(A64_OP_BRK, 0, 0, 0, 0, 101, 0, 0)),
+      encode_inst(mk_inst(A64_OP_SDIV, 0, 0, 1, 0, 0, 0, 0)),
+      ret,
+    ],
+  );
+  m_sp = verify_meets([encode_inst(mk_inst(A64_OP_ADD_IMM, A64_REG_SP, 0, 0, 0, 0, 0, 0)), ret]);
+  im512 = arm64_compile_cfg_fn(prog_adv_frame512());
+  m512 = verify_meets(im512.words);
+  mo_ovf = arm64_emit_macho64(
+    [0, 0, 0, 148, 192, 3, 95, 214],
+    [1, 2, 3, 4],
+    [0],
+    [8],
+    [0],
+    [3],
+    [2000],
+    [16777216],
+  );
+  mo_al = arm64_emit_macho64([0, 0, 0, 148, 192, 3, 95, 214], [1, 2, 3], [0], [8], [0], [3], [2000], [0]);
+  rel_off_al = if mo_al.len > 164 then gi(mo_al, 160, 0) + gi(mo_al, 161, 0) * 256 else 1;
+  ra_sw = arm64_regalloc_cfg(prog_adv_switch_backedge());
+  sw_ok = gi(ra_sw.vreg_phys, 1, -1) >= 0 && gi(ra_sw.vreg_phys, 1, -1) != gi(ra_sw.vreg_phys, 6, -1);
+  im_tail = arm64_compile_cfg_fn(prog_adv_cs_tail2(false));
+  ct_tail = verify_ct_dit_with_relocs(im_tail.words, im_tail.reloc_offs, 4);
+  im_sw = arm64_compile_cfg_fn(prog_rodata_switch());
+  im_sum = arm64_compile_cfg_fn(prog_sum10_caller());
+  m_sw_sum = verify_meets_with_relocs(im_sw.words, im_sw.reloc_offs).ok
+    && verify_meets_with_relocs(im_sum.words, im_sum.reloc_offs).ok;
+  extra_bits = (if !m_div.ok && m_div.error_code == 4 && !m_sp.ok && m_sp.error_code == 2 then 32768 else 0)
+    + (if im512.status == 0
+      && im512.frame_bytes == 512
+      && m512.ok
+      && mo_ovf.len == 0
+      && rel_off_al mod 8 == 0
+      && sw_ok
+      && ct_tail.ok
+      && m_sw_sum then 65536 else 0);
+  ct_bits + ir_bits + extra_bits
+}

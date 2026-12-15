@@ -1,0 +1,16 @@
+//! General 1-step skewed 2x outer-loop unroll-and-jam for 2D row-swapping `Theta` nests.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d_skew.rs
+
+/// Returns `true` when an outer trip range `[i_cur, outer_excl)` has at least two rows for skewed 2x
+/// unrolling.
+///
+/// ## Params
+/// - [i_cur]: Current outer induction variable value.
+/// - [outer_excl]: Exclusive outer loop upper bound.
+/// - [inner_excl]: Exclusive inner loop upper bound.
+///
+/// ## Returns
+/// `true` when `i_cur + 1 < outer_excl` and `inner_excl >= 2`.
+can_run_skew_2x_pair(i_cur: int, outer_excl: int, inner_excl: int) -> bool = i_cur + 1 < outer_excl
+  && inner_excl >= 2;

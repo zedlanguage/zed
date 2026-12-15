@@ -1,7 +1,69 @@
 //! 1-bit `#secret` constant-time ARMv8.4-DIT CFG fixed-point verifier over decoded AArch64 machine code
 //! enforcing entry/post-`BL` NZCV hygiene, `X29`/`X30`/`SP` frame & slot integrity (`PortCaps = []`).
 
+import consts.{
+  A64_ALL_GPR_MASK,
+  A64_ARG_REG_MASK,
+  A64_CALLER_SAVED_MASK,
+  A64_DIT_ENABLE,
+  A64_INSN_BYTES,
+  A64_NON_X0_GPR_MASK,
+  A64_OP_ADD_IMM,
+  A64_OP_ADD_REG,
+  A64_OP_ADRP,
+  A64_OP_ASRV,
+  A64_OP_B,
+  A64_OP_BIC_REG,
+  A64_OP_BL,
+  A64_OP_B_COND,
+  A64_OP_CBNZ,
+  A64_OP_CBZ,
+  A64_OP_CMP_IMM,
+  A64_OP_CMP_REG,
+  A64_OP_CSET,
+  A64_OP_EON_REG,
+  A64_OP_EOR_REG,
+  A64_OP_EXTR,
+  A64_OP_LDP_POST,
+  A64_OP_LDR_REG,
+  A64_OP_MADD,
+  A64_OP_MOVK,
+  A64_OP_MOVN,
+  A64_OP_MOVZ,
+  A64_OP_MSR_DIT,
+  A64_OP_NEG,
+  A64_OP_RET,
+  A64_OP_STP_PRE,
+  A64_OP_STR_REG,
+  A64_OP_STUR,
+  A64_OP_SUB_IMM,
+  A64_REG_FP,
+  A64_REG_LR,
+  A64_REG_SP,
+  A64_STACK_ALIGN,
+  A64_WORD_BYTES,
+  CT_ERR_DECODE,
+  CT_ERR_DIT_FRAME,
+  CT_ERR_NON_DIT,
+  CT_ERR_SECRET_ADDR,
+  CT_ERR_SECRET_CTRL,
+  CT_ERR_SECRET_LEAK,
+  CT_OK,
+  FRAME_SAVED_BOTH,
+  FRAME_SAVED_NONE,
+  a64_op_is_cond_select,
+  a64_op_is_ct_alu,
+  a64_op_is_flag_alu,
+  a64_op_is_gpr_mem,
+  a64_op_is_gpr_pair_load,
+  a64_op_is_gpr_single_load,
+  a64_op_is_var_shift,
+  a64_scaled_add_imm,
+};
+
 import ct_verify_rules.{
+  ct_ret_err,
+  ct_tail_err,
   any_slot_tainted,
   canon_stack_slot,
   check_ct_pair_slots,
@@ -49,29 +111,30 @@ local struct CtState {
   saw_exit: bool,
 }
 
-local is_secret_branch(inst: ArmInst, reg_taint: int, flag_taint: bool) -> bool = inst.op == 67 && flag_taint
-  || (inst.op == 68 || inst.op == 69) && reg_is_sec(reg_taint, inst.rd);
+local is_secret_branch(inst: ArmInst, reg_taint: int, flag_taint: bool) -> bool = inst.op == A64_OP_B_COND
+  && flag_taint
+  || (inst.op == A64_OP_CBZ || inst.op == A64_OP_CBNZ) && reg_is_sec(reg_taint, inst.rd);
 
 local step_ct_mem_single(s: CtState, inst: ArmInst, pc: int, nfp: int) -> CtState {
   op = inst.op;
-  slot = if inst.rn == 31 then canon_stack_slot(s.sp_d, inst.imm) else -1;
-  (sl_err, nfps, nlrs) = if inst.rn == 31 && slot >= 0 then check_ct_single_slot(
+  slot = if inst.rn == A64_REG_SP then canon_stack_slot(s.sp_d, inst.imm) else -1;
+  (sl_err, nfps, nlrs) = if inst.rn == A64_REG_SP && slot >= 0 then check_ct_single_slot(
     inst,
     s.fp_slot,
     s.lr_slot,
     slot,
-  ) else (0, s.fp_slot, s.lr_slot);
-  if inst.rn == 31 && slot < 0 { s with { err = 5 } } else if sl_err != 0 {
+  ) else (CT_OK, s.fp_slot, s.lr_slot);
+  if inst.rn == A64_REG_SP && slot < 0 { s with { err = CT_ERR_DIT_FRAME } } else if sl_err != CT_OK {
     s with { err = sl_err }
-  } else if op is int[28, 30, 32] {
-    s_sec = if inst.rn == 31 then gi(s.slot_taint, slot, 0) != 0 else s.mem_sec;
-    e_ld = if s_sec && !s.dit_on then 5 else 0;
+  } else if a64_op_is_gpr_single_load(op) {
+    s_sec = if inst.rn == A64_REG_SP then gi(s.slot_taint, slot, 0) != 0 else s.mem_sec;
+    e_ld = if s_sec && !s.dit_on then CT_ERR_DIT_FRAME else CT_OK;
     rt1 = set_reg_sec(s.reg_taint, inst.rd, s_sec);
     s with { err = e_ld, reg_taint = rt1, fp_saved = nfp, fp_slot = nfps, lr_slot = nlrs, next_pc = pc + 1 }
   } else {
-    v_sec = inst.rd != 31 && reg_is_sec(s.reg_taint, inst.rd);
-    e_st = if v_sec && !s.dit_on then 5 else 0;
-    if inst.rn == 31 {
+    v_sec = inst.rd != A64_REG_SP && reg_is_sec(s.reg_taint, inst.rd);
+    e_st = if v_sec && !s.dit_on then CT_ERR_DIT_FRAME else CT_OK;
+    if inst.rn == A64_REG_SP {
       (nst, nev, nvr) = store_slot_sec(s.slot_taint, s.slot_ever, s.slot_ver, slot, if v_sec then 1 else 0);
       s with {
         err = e_st,
@@ -89,25 +152,25 @@ local step_ct_mem_single(s: CtState, inst: ArmInst, pc: int, nfp: int) -> CtStat
 
 local step_ct_mem_pair(s: CtState, inst: ArmInst, pc: int, nfp: int) -> CtState {
   op = inst.op;
-  is_ld = op == 35 || op == 37;
-  pre_sp = if op == 34 && inst.rn == 31 then s.sp_d + inst.imm else s.sp_d;
-  post_sp = if op == 35 && inst.rn == 31 then s.sp_d + inst.imm else pre_sp;
-  off0 = if op == 34 || op == 35 then 0 else inst.imm;
-  sl0 = if inst.rn == 31 then canon_stack_slot(pre_sp, off0) else -1;
-  sl1 = if inst.rn == 31 then canon_stack_slot(pre_sp, off0 + 8) else -1;
-  (sl_err, nfps, nlrs) = if inst.rn == 31 && sl0 >= 0 && sl1 >= 0 then check_ct_pair_slots(
+  is_ld = a64_op_is_gpr_pair_load(op);
+  pre_sp = if op == A64_OP_STP_PRE && inst.rn == A64_REG_SP then s.sp_d + inst.imm else s.sp_d;
+  post_sp = if op == A64_OP_LDP_POST && inst.rn == A64_REG_SP then s.sp_d + inst.imm else pre_sp;
+  off0 = if op == A64_OP_STP_PRE || op == A64_OP_LDP_POST then 0 else inst.imm;
+  sl0 = if inst.rn == A64_REG_SP then canon_stack_slot(pre_sp, off0) else -1;
+  sl1 = if inst.rn == A64_REG_SP then canon_stack_slot(pre_sp, off0 + A64_WORD_BYTES) else -1;
+  (sl_err, nfps, nlrs) = if inst.rn == A64_REG_SP && sl0 >= 0 && sl1 >= 0 then check_ct_pair_slots(
     inst,
     s.fp_slot,
     s.lr_slot,
     sl0,
     sl1,
-  ) else (0, s.fp_slot, s.lr_slot);
-  if inst.rn == 31 && (sl0 < 0 || sl1 < 0 || post_sp > 0 || post_sp mod 16 != 0) {
-    s with { err = 5 }
-  } else if sl_err != 0 { s with { err = sl_err } } else if is_ld {
-    s0 = if inst.rn == 31 then gi(s.slot_taint, sl0, 0) != 0 else s.mem_sec;
-    s1 = if inst.rn == 31 then gi(s.slot_taint, sl1, 0) != 0 else s.mem_sec;
-    e_ld = if (s0 || s1) && !s.dit_on then 5 else 0;
+  ) else (CT_OK, s.fp_slot, s.lr_slot);
+  if inst.rn == A64_REG_SP && (sl0 < 0 || sl1 < 0 || post_sp > 0 || post_sp mod A64_STACK_ALIGN != 0) {
+    s with { err = CT_ERR_DIT_FRAME }
+  } else if sl_err != CT_OK { s with { err = sl_err } } else if is_ld {
+    s0 = if inst.rn == A64_REG_SP then gi(s.slot_taint, sl0, 0) != 0 else s.mem_sec;
+    s1 = if inst.rn == A64_REG_SP then gi(s.slot_taint, sl1, 0) != 0 else s.mem_sec;
+    e_ld = if (s0 || s1) && !s.dit_on then CT_ERR_DIT_FRAME else CT_OK;
     rt1 = set_reg_sec(set_reg_sec(s.reg_taint, inst.rd, s0), inst.ra, s1);
     s with {
       err = e_ld,
@@ -119,10 +182,10 @@ local step_ct_mem_pair(s: CtState, inst: ArmInst, pc: int, nfp: int) -> CtState 
       next_pc = pc + 1,
     }
   } else {
-    v0 = inst.rd != 31 && reg_is_sec(s.reg_taint, inst.rd);
-    v1 = inst.ra != 31 && reg_is_sec(s.reg_taint, inst.ra);
-    e_st = if (v0 || v1) && !s.dit_on then 5 else 0;
-    if inst.rn == 31 {
+    v0 = inst.rd != A64_REG_SP && reg_is_sec(s.reg_taint, inst.rd);
+    v1 = inst.ra != A64_REG_SP && reg_is_sec(s.reg_taint, inst.ra);
+    e_st = if (v0 || v1) && !s.dit_on then CT_ERR_DIT_FRAME else CT_OK;
+    if inst.rn == A64_REG_SP {
       (st1, ev1, vr1) = store_slot_sec(s.slot_taint, s.slot_ever, s.slot_ver, sl0, if v0 then 1 else 0);
       (st2, ev2, vr2) = store_slot_sec(st1, ev1, vr1, sl1, if v1 then 1 else 0);
       s with {
@@ -144,21 +207,24 @@ local step_ct_mem_pair(s: CtState, inst: ArmInst, pc: int, nfp: int) -> CtState 
 
 local step_ct_mem(s: CtState, inst: ArmInst, pc: int) -> CtState {
   op = inst.op;
-  addr_sec = reg_is_sec(s.reg_taint, inst.rn) || (op == 30 || op == 31) && reg_is_sec(s.reg_taint, inst.rm);
+  addr_sec = reg_is_sec(s.reg_taint, inst.rn)
+    || (op == A64_OP_LDR_REG || op == A64_OP_STR_REG) && reg_is_sec(s.reg_taint, inst.rm);
   nfp = next_ct_fp_saved(inst, s.fp_saved);
-  if addr_sec { s with { err = 4 } } else if op <= 33 { step_ct_mem_single(s, inst, pc, nfp) } else {
-    step_ct_mem_pair(s, inst, pc, nfp)
-  }
+  if addr_sec { s with { err = CT_ERR_SECRET_ADDR } } else if op <= A64_OP_STUR {
+    step_ct_mem_single(s, inst, pc, nfp)
+  } else { step_ct_mem_pair(s, inst, pc, nfp) }
 }
 
 local step_ct_alu(s: CtState, inst: ArmInst, pc: int, first: bool) -> CtState {
   op = inst.op;
-  if op == 17 && inst.rd == inst.rn && inst.rn == inst.rm {
+  if op == A64_OP_EOR_REG && inst.rd == inst.rn && inst.rn == inst.rm {
     s with { reg_taint = set_reg_sec(s.reg_taint, inst.rd, false), next_pc = pc + 1 }
-  } else if op is int[18..=20] && reg_is_sec(s.reg_taint, inst.rm) {
-    s with { err = 2 }
-  } else if op is int[21, 79, 80] {
-    if !s.dit_on { s with { err = 5 } } else if s.flag_dirty { s with { err = 4 } } else {
+  } else if a64_op_is_var_shift(op) && reg_is_sec(s.reg_taint, inst.rm) {
+    s with { err = CT_ERR_NON_DIT }
+  } else if a64_op_is_cond_select(op) {
+    if !s.dit_on { s with { err = CT_ERR_DIT_FRAME } } else if s.flag_dirty {
+      s with { err = CT_ERR_SECRET_ADDR }
+    } else {
       d_sec = s.flag_taint || reg_is_sec(s.reg_taint, inst.rn) || reg_is_sec(s.reg_taint, inst.rm);
       s with {
         reg_taint = set_reg_sec(s.reg_taint, inst.rd, d_sec),
@@ -166,40 +232,42 @@ local step_ct_alu(s: CtState, inst: ArmInst, pc: int, first: bool) -> CtState {
         next_pc = pc + 1,
       }
     }
-  } else if op == 4 || op == 9 {
-    f_sec = reg_is_sec(s.reg_taint, inst.rn) || op == 9 && reg_is_sec(s.reg_taint, inst.rm);
+  } else if op == A64_OP_CMP_IMM || op == A64_OP_CMP_REG {
+    f_sec = reg_is_sec(s.reg_taint, inst.rn) || op == A64_OP_CMP_REG && reg_is_sec(s.reg_taint, inst.rm);
     s with {
-      err = if f_sec && !s.dit_on then 5 else 0,
+      err = if f_sec && !s.dit_on then CT_ERR_DIT_FRAME else CT_OK,
       flag_taint = f_sec,
       flag_dirty = false,
       next_pc = pc + 1,
     }
-  } else if op == 22 {
-    if s.flag_dirty { s with { err = 4 } } else {
-      e_c = if s.flag_taint && !s.dit_on then 5 else 0;
+  } else if op == A64_OP_CSET {
+    if s.flag_dirty { s with { err = CT_ERR_SECRET_ADDR } } else {
+      e_c = if s.flag_taint && !s.dit_on then CT_ERR_DIT_FRAME else CT_OK;
       s with { err = e_c, reg_taint = set_reg_sec(s.reg_taint, inst.rd, s.flag_taint), next_pc = pc + 1 }
     }
-  } else if op is int[23, 25..=27] {
+  } else if op == A64_OP_MOVZ || op >= A64_OP_MOVN && op <= A64_OP_ADRP {
     s with { reg_taint = set_reg_sec(s.reg_taint, inst.rd, false), next_pc = pc + 1 }
-  } else if op == 24 {
-    e_k = if reg_is_sec(s.reg_taint, inst.rd) && !s.dit_on then 5 else 0;
+  } else if op == A64_OP_MOVK {
+    e_k = if reg_is_sec(s.reg_taint, inst.rd) && !s.dit_on then CT_ERR_DIT_FRAME else CT_OK;
     s with { err = e_k, next_pc = pc + 1 }
-  } else if (op == 0 || op == 1) && inst.rd == 31 {
-    scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
-    delta = if op == 1 then 0 - scaled else scaled;
+  } else if (op == A64_OP_ADD_IMM || op == A64_OP_SUB_IMM) && inst.rd == A64_REG_SP {
+    scaled = a64_scaled_add_imm(inst.imm, inst.shift);
+    delta = if op == A64_OP_SUB_IMM then 0 - scaled else scaled;
     nsp = s.sp_d + delta;
-    if nsp > 0 || nsp mod 16 != 0 { s with { err = 5 } } else { s with { sp_d = nsp, next_pc = pc + 1 } }
-  } else if op == 0 && inst.rd == 29 && inst.rn == 31 {
-    s with { fp_set = true, reg_taint = set_reg_sec(s.reg_taint, 29, false), next_pc = pc + 1 }
+    if nsp > 0 || nsp mod A64_STACK_ALIGN != 0 { s with { err = CT_ERR_DIT_FRAME } } else {
+      s with { sp_d = nsp, next_pc = pc + 1 }
+    }
+  } else if op == A64_OP_ADD_IMM && inst.rd == A64_REG_FP && inst.rn == A64_REG_SP {
+    s with { fp_set = true, reg_taint = set_reg_sec(s.reg_taint, A64_REG_FP, false), next_pc = pc + 1 }
   } else {
-    s_sec = if op == 10 { reg_is_sec(s.reg_taint, inst.rm) } else if op == 12 {
+    reads_rm = op >= A64_OP_ADD_REG && op <= A64_OP_ASRV
+      || op >= A64_OP_BIC_REG && op <= A64_OP_EON_REG
+      || op == A64_OP_EXTR;
+    s_sec = if op == A64_OP_NEG { reg_is_sec(s.reg_taint, inst.rm) } else if op == A64_OP_MADD {
       reg_is_sec(s.reg_taint, inst.rn) || reg_is_sec(s.reg_taint, inst.rm) || reg_is_sec(s.reg_taint, inst.ra)
-    } else {
-      reg_is_sec(s.reg_taint, inst.rn)
-        || (op >= 5 && op <= 20 || op is int[76..=78, 83]) && reg_is_sec(s.reg_taint, inst.rm)
-    };
-    sets_f = op is int[2..=3, 7..=8];
-    e_op = if s_sec && !s.dit_on then 5 else 0;
+    } else { reg_is_sec(s.reg_taint, inst.rn) || reads_rm && reg_is_sec(s.reg_taint, inst.rm) };
+    sets_f = a64_op_is_flag_alu(op);
+    e_op = if s_sec && !s.dit_on then CT_ERR_DIT_FRAME else CT_OK;
     s with {
       err = e_op,
       reg_taint = set_reg_sec(s.reg_taint, inst.rd, s_sec),
@@ -219,10 +287,10 @@ local step_ct_inst(
   rel_set: Map(int, int),
 ) -> CtState {
   op = inst.op;
-  is_rel = (rel_set.get(pc * 4) else #notFound -> 0) != 0;
-  if op < 0 { s with { err = 1 } } else if is_secret_branch(inst, s.reg_taint, s.flag_taint) {
-    s with { err = 3 }
-  } else if !op_is_dit_whitelisted(op) { s with { err = 2 } } else {
+  is_rel = (rel_set.get(pc * A64_INSN_BYTES) else #notFound -> 0) != 0;
+  if op < 0 { s with { err = CT_ERR_DECODE } } else if is_secret_branch(inst, s.reg_taint, s.flag_taint) {
+    s with { err = CT_ERR_SECRET_CTRL }
+  } else if !op_is_dit_whitelisted(op) { s with { err = CT_ERR_NON_DIT } } else {
     al_err = check_ct_sp_fp_aliasing(
       inst,
       s.sp_d,
@@ -234,45 +302,47 @@ local step_ct_inst(
     );
     ep_now = s.in_epilogue || is_ct_epilogue_entry(inst);
     ep_ok = !s.in_epilogue || is_ct_epilogue_allowed(inst, s.sp_d, s.fp_saved);
-    if al_err != 0 { s with { err = al_err } } else if !ep_ok { s with { err = 5 } } else {
+    if al_err != CT_OK { s with { err = al_err } } else if !ep_ok { s with { err = CT_ERR_DIT_FRAME } } else {
       lock_now = s.frame_locked || ep_now || !is_ct_prologue_op(inst, s.sp_d, s.fp_saved, s.fp_set);
       s0 = s with { frame_locked = lock_now, in_epilogue = ep_now };
-      if op >= 28 && op <= 37 { step_ct_mem(s0, inst, pc) } else if op == 74 {
-        if inst.imm == 1 {
+      if a64_op_is_gpr_mem(op) { step_ct_mem(s0, inst, pc) } else if op == A64_OP_MSR_DIT {
+        if inst.imm == A64_DIT_ENABLE {
           s0 with { dit_on = true, dit_en = if first then s0.dit_en + 1 else s0.dit_en, next_pc = pc + 1 }
-        } else if !s0.dit_on { s0 with { err = 5 } } else {
+        } else if !s0.dit_on { s0 with { err = CT_ERR_DIT_FRAME } } else {
           s0 with { dit_on = false, dit_dis = if first then s0.dit_dis + 1 else s0.dit_dis, next_pc = pc + 1 }
         }
-      } else if op == 72 {
-        e_ret = if inst.rn != 30 then if reg_is_sec(s0.reg_taint, inst.rn) then 3 else 5 else if s0.dit_on
-          || s0.sp_d != 0
-          || s0.fp_saved != 0 then 5 else if bitAnd(s0.reg_taint, 2147483646) != 0
-          || any_slot_tainted(s0.slot_taint)
-          || s0.mem_sec then 6 else 0;
-        s0 with { err = e_ret, active = false, saw_exit = e_ret == 0 }
-      } else if op == 65 {
-        tgt = pc + inst.imm div 4;
-        is_ext_tail = is_rel || tgt == 0 && inst.imm != 0 && s0.sp_d == 0 && s0.fp_saved == 0;
-        if is_ext_tail && s0.sp_d == 0 && s0.fp_saved == 0 {
-          e_tail = if s0.dit_on then 5 else if bitAnd(s0.reg_taint, 2147483647) != 0
-            || any_slot_tainted(s0.slot_taint)
-            || s0.mem_sec then 6 else 0;
-          s0 with { err = e_tail, active = false, saw_exit = e_tail == 0 }
-        } else if s0.in_epilogue || tgt < 0 || tgt >= n { s0 with { err = 5 } } else {
+      } else if op == A64_OP_RET {
+        e_ret = ct_ret_err(
+          inst.rn,
+          s0.reg_taint,
+          s0.dit_on,
+          s0.sp_d,
+          s0.fp_saved,
+          any_slot_tainted(s0.slot_taint),
+          s0.mem_sec,
+        );
+        s0 with { err = e_ret, active = false, saw_exit = e_ret == CT_OK }
+      } else if op == A64_OP_B {
+        tgt = pc + inst.imm div A64_INSN_BYTES;
+        is_ext_tail = is_rel || tgt == 0 && inst.imm != 0 && s0.sp_d == 0 && s0.fp_saved == FRAME_SAVED_NONE;
+        if is_ext_tail && s0.sp_d == 0 && s0.fp_saved == FRAME_SAVED_NONE {
+          e_tail = ct_tail_err(s0.reg_taint, s0.dit_on, any_slot_tainted(s0.slot_taint), s0.mem_sec);
+          s0 with { err = e_tail, active = false, saw_exit = e_tail == CT_OK }
+        } else if s0.in_epilogue || tgt < 0 || tgt >= n { s0 with { err = CT_ERR_DIT_FRAME } } else {
           s0 with { next_pc = tgt }
         }
-      } else if op == 66 {
-        tgt = pc + inst.imm div 4;
+      } else if op == A64_OP_BL {
+        tgt = pc + inst.imm div A64_INSN_BYTES;
         rel_ok = is_rel || inst.imm != 0 && tgt >= 0 && tgt < n;
         bad_bl = !rel_ok
           || !s0.dit_on
           || s0.in_epilogue
-          || s0.fp_saved != 3
+          || s0.fp_saved != FRAME_SAVED_BOTH
           || s0.mem_sec
-          || bitAnd(s0.reg_taint, 262143) != 0;
-        if bad_bl { s0 with { err = 5 } } else {
+          || bitAnd(s0.reg_taint, A64_CALLER_SAVED_MASK) != 0;
+        if bad_bl { s0 with { err = CT_ERR_DIT_FRAME } } else {
           s0 with {
-            reg_taint = bitOr(s0.reg_taint, 262143),
+            reg_taint = bitOr(s0.reg_taint, A64_CALLER_SAVED_MASK),
             flag_taint = true,
             flag_dirty = true,
             dit_on = false,
@@ -280,31 +350,31 @@ local step_ct_inst(
             next_pc = pc + 1,
           }
         }
-      } else if op <= 27 || op >= 56 && op <= 58 || op >= 76 && op <= 83 {
-        step_ct_alu(s0, inst, pc, first)
-      } else { s0 with { next_pc = pc + 1 } }
+      } else if a64_op_is_ct_alu(op) { step_ct_alu(s0, inst, pc, first) } else {
+        s0 with { next_pc = pc + 1 }
+      }
     }
   }
 }
 
 local scan_dead_ct_err(words: [int], seen: [int], err: int) -> int = loop i {
   initial .e = err;
-  while i < words.len && e == 0;
+  while i < words.len && e == CT_OK;
   op = decode_word(gi(words, i, -1)).op;
   if op < 0 {
-    e' = 1;
+    e' = CT_ERR_DECODE;
   } else if !op_is_dit_whitelisted(op) {
-    e' = 2;
+    e' = CT_ERR_NON_DIT;
   } else if gi(seen, i, 0) == 0 {
-    e' = 5;
+    e' = CT_ERR_DIT_FRAME;
   };
 }.e;
 
 local init_ct_state(secret_arg_mask: int) -> CtState {
   e: [int] = [];
   CtState(
-    err: 0,
-    reg_taint: bitAnd(secret_arg_mask, 255),
+    err: CT_OK,
+    reg_taint: bitAnd(secret_arg_mask, A64_ARG_REG_MASK),
     flag_taint: true,
     flag_dirty: true,
     mem_sec: false,
@@ -312,7 +382,7 @@ local init_ct_state(secret_arg_mask: int) -> CtState {
     slot_ever: e,
     slot_ver: 0,
     sp_d: 0,
-    fp_saved: 0,
+    fp_saved: FRAME_SAVED_NONE,
     fp_set: false,
     fp_slot: -1,
     lr_slot: -1,
@@ -341,7 +411,9 @@ local mk_rel_set(reloc_offs: [int]) -> Map(int, int) = loop k {
 }.m;
 
 verify_ct_dit_with_relocs(words: [int], reloc_offs: [int], secret_arg_mask: int) -> CtReport = if words.len
-  == 0 { CtReport(ok: false, error_code: 5, dit_enable_count: 0, dit_disable_count: 0, csel_count: 0) } else {
+  == 0 {
+  CtReport(ok: false, error_code: CT_ERR_DIT_FRAME, dit_enable_count: 0, dit_disable_count: 0, csel_count: 0)
+} else {
   n = words.len;
   rel_set = mk_rel_set(reloc_offs);
   res = loop {
@@ -354,17 +426,17 @@ verify_ct_dit_with_relocs(words: [int], reloc_offs: [int], secret_arg_mask: int)
     initial pc_meta = fill_i(n, 0);
     initial pc_sp = fill_i(n, 0);
     initial pc_sver = fill_i(n, 0);
-    while s.err == 0 && s.active;
+    while s.err == CT_OK && s.active;
     pc = s.next_pc;
     if pc < 0 || pc >= n {
-      s' = s with { err = 5, active = false };
+      s' = s with { err = CT_ERR_DIT_FRAME, active = false };
     } else if gi(seen, pc, 0) != 0 {
       meta = pack_ct_meta(s);
       f_bit = if s.flag_taint then 1 else 0;
       fd_bit = if s.flag_dirty then 1 else 0;
       m_bit = if s.mem_sec then 1 else 0;
       if gi(pc_meta, pc, 0) != meta || gi(pc_sp, pc, 0) != s.sp_d {
-        s' = s with { err = 5, active = false };
+        s' = s with { err = CT_ERR_DIT_FRAME, active = false };
       } else {
         m_reg = bitOr(gi(pc_reg, pc, 0), s.reg_taint);
         m_flg = bitOr(gi(pc_flg, pc, 0), f_bit);
@@ -405,11 +477,11 @@ verify_ct_dit_with_relocs(words: [int], reloc_offs: [int], secret_arg_mask: int)
     };
   };
   dead_err = scan_dead_ct_err(words, res.seen, res.s.err);
-  final_err = if dead_err != 0 then dead_err else if !res.s.saw_exit
+  final_err = if dead_err != CT_OK then dead_err else if !res.s.saw_exit
     || res.s.dit_en == 0
-    || res.s.dit_dis == 0 then 5 else 0;
+    || res.s.dit_dis == 0 then CT_ERR_DIT_FRAME else CT_OK;
   CtReport(
-    ok: final_err == 0,
+    ok: final_err == CT_OK,
     error_code: final_err,
     dit_enable_count: res.s.dit_en,
     dit_disable_count: res.s.dit_dis,

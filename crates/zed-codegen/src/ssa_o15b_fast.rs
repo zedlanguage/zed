@@ -26,6 +26,9 @@ pub(crate) struct O15bLowerState {
     pub(crate) fast_push_guards: FastHashMap<ValueId, crate::ssa_o15b_push::FastPushGuard>,
     pub(crate) fast_loop_arrs: FastHashSet<Value>,
     pub(crate) fast_loop_pushes: FastHashSet<ValueId>,
+    pub(crate) fast_loop_opt:
+        crate::ssa_ctrl::ssa_theta_fast_loop::ssa_fast_loop_opt::FastLoopOptState,
+    pub(crate) stack_uniq_vids: FastHashSet<ValueId>,
 }
 
 impl O15bLowerState {
@@ -39,6 +42,8 @@ impl O15bLowerState {
         self.fast_push_guards.clear();
         self.fast_loop_arrs.clear();
         self.fast_loop_pushes.clear();
+        self.fast_loop_opt.clear();
+        self.stack_uniq_vids.clear();
     }
 }
 

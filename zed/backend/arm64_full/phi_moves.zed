@@ -5,14 +5,37 @@
 //! tracking, a ready-move stack, and a source-reader linked list, breaking register cycles cleanly via `x16`
 //! (GPR bank) or `d31` (FP bank) with zero recursion.
 
+import consts.{A64_FP_SCRATCH2, A64_REG_X16};
+
+import ir_consts.{
+  IR_ADD,
+  IR_BR_IF,
+  IR_CALL_DIRECT,
+  IR_CALL_INDIRECT,
+  IR_CMP_EQ,
+  IR_FCMP_EQ,
+  IR_FCMP_LT,
+  IR_FDIV,
+  IR_FMADD,
+  IR_INTRIN,
+  IR_INTRIN_PMULL,
+  IR_INTRIN_TBL,
+  IR_LOAD_IDX,
+  IR_LOAD_OFF,
+  IR_MAKE_WORD_PAIR,
+  IR_RC_CLOSURE_NEW,
+  IR_RC_OP,
+  IR_SAR,
+  IR_SELECT,
+  IR_STORE_OFF,
+  IR_TAIL_CALL_INDIRECT,
+  IR_WIPE,
+  ir_op_is_any_call,
+};
+
 import isa_tiers.{fill_i, gi, set_i};
 
 /// Ordered sequential move list produced by parallel-copy resolution (`dst[k] <- src[k]`).
-///
-/// ## Fields
-/// - [dsts]: Destination location IDs (`0..=30` phys reg, scratch, or `>= 100` spill slot `100 + s`).
-/// - [srcs]: Source location IDs in exact emission order.
-/// - [is_fp]: Bank flag (`0` GPR, `1` FP) per emitted move.
 struct SeqMoves { dsts: [int], srcs: [int], is_fp: [int] }
 
 /// Builds location degree, destination-owner, and source-reader adjacency tables in `$O(M)`.
@@ -80,18 +103,8 @@ local redirect_readers(
 }.nps;
 
 /// Resolves simultaneous parallel assignments `(dsts[k] <- srcs[k])` into a sequential move list.
-///
-/// Breaks register cycles via `x16` (GPR) or `d31` (FP) in strictly `$O(M)` worst-case time.
-///
-/// ## Params
-/// - [dsts]: Parallel destination location IDs (pairwise distinct).
-/// - [srcs]: Parallel source location IDs.
-/// - [is_fp_bank]: `0` for GPR bank (`scratch = 16`), `1` for FP bank (`scratch = 31`).
-///
-/// ## Returns
-/// Exact cycle-free [SeqMoves] sequence preserving simultaneous copy semantics.
 resolve_parallel_moves(dsts: [int], srcs: [int], is_fp_bank: int) -> SeqMoves {
-  scratch = if is_fp_bank != 0 then 31 else 16;
+  scratch = if is_fp_bank != 0 then A64_FP_SCRATCH2 else A64_REG_X16;
   init = loop k {
     initial .pd: [int] = [];
     initial .ps: [int] = [];
@@ -177,19 +190,22 @@ local add_taint_edge(head: [int], enext: [int], eto: [int], src: int, dst: int) 
 };
 
 /// Returns `(uses_a0, uses_a1, uses_a2)` operand activity mask for Low-ZIR `(op, imm)`.
-///
-/// ## Params
-/// - [op]: Low-ZIR opcode (`0..=50`).
-/// - [im]: Immediate sub-selector.
-///
-/// ## Returns
-/// Triple of operand-activity booleans.
 ir_op_uses_mask(op: int, im: int) -> (bool, bool, bool) {
-  n0 = op is int[5..=38, 41, 43..=46, 48..];
-  n1 = op is int[5..=14, 16..=25, 27, 29..=30, 37..=38, 45]
-    || op == 44 && im == 3
-    || op == 35 && im is int[4..=6];
-  (n0, n1, op is int[21, 27])
+  n0 = op >= IR_ADD && op <= IR_LOAD_IDX
+    || op == IR_CALL_INDIRECT
+    || op >= IR_TAIL_CALL_INDIRECT && op <= IR_WIPE
+    || op >= IR_BR_IF;
+  n1 = op >= IR_ADD && op <= IR_SAR
+    || op >= IR_CMP_EQ && op <= IR_FDIV
+    || op == IR_FMADD
+    || op == IR_FCMP_LT
+    || op == IR_FCMP_EQ
+    || op == IR_STORE_OFF
+    || op == IR_LOAD_IDX
+    || op == IR_MAKE_WORD_PAIR
+    || op == IR_RC_OP && im == IR_RC_CLOSURE_NEW
+    || op == IR_INTRIN && im >= IR_INTRIN_PMULL && im <= IR_INTRIN_TBL;
+  (n0, n1, op == IR_SELECT || op == IR_FMADD)
 }
 
 /// Builds the `$O(V + E)` forward taint-dependency adjacency lists including virtual memory node `n`.
@@ -212,19 +228,22 @@ local build_taint_adj(
     while i < n;
     op = gi(ops, i, 0);
     im = gi(imm, i, 0);
-    if op != 46 {
+    if op != IR_WIPE {
       (n0, n1, n2) = ir_op_uses_mask(op, im);
       (h1, x1, t1) = if n0 then add_taint_edge(hd, nx, to, gi(a0, i, -1), i) else (hd, nx, to);
       (h2, x2, t2) = if n1 then add_taint_edge(h1, x1, t1, gi(a1, i, -1), i) else (h1, x1, t1);
       (h3, x3, t3) = if n2 then add_taint_edge(h2, x2, t2, gi(a2, i, -1), i) else (h2, x2, t2);
-      (hm1, xm1, tm1) = if op == 37 {
+      (hm1, xm1, tm1) = if op == IR_STORE_OFF {
         (ha, xa, ta) = add_taint_edge(h3, x3, t3, gi(a1, i, -1), n);
         add_taint_edge(ha, xa, ta, gi(a0, i, -1), n)
-      } else if op is int[36, 38] { add_taint_edge(h3, x3, t3, n, i) } else if op is int[40..=41, 44] {
+      } else if op == IR_LOAD_OFF || op == IR_LOAD_IDX { add_taint_edge(h3, x3, t3, n, i) } else if op
+        == IR_CALL_DIRECT
+        || op == IR_CALL_INDIRECT
+        || op == IR_RC_OP {
         (ha, xa, ta) = add_taint_edge(h3, x3, t3, i, n);
         add_taint_edge(ha, xa, ta, n, i)
       } else { (h3, x3, t3) };
-      if op is int[40..=43] {
+      if ir_op_is_any_call(op) {
         u1 = gi(a1, i, 0);
         u2 = gi(a2, i, 0);
         cg = loop k {
@@ -234,11 +253,13 @@ local build_taint_adj(
           while k < u1;
           av = gi(call_args, u2 + k, -1);
           (nh, nx2, nt) = add_taint_edge(h, x, t, av, i);
-          (nh2, nx3, nt2) = if op == 40 || op == 41 then add_taint_edge(nh, nx2, nt, av, n) else (
+          (nh2, nx3, nt2) = if op == IR_CALL_DIRECT || op == IR_CALL_INDIRECT then add_taint_edge(
             nh,
             nx2,
             nt,
-          );
+            av,
+            n,
+          ) else (nh, nx2, nt);
           h' = nh2;
           x' = nx3;
           t' = nt2;
@@ -266,22 +287,7 @@ local build_taint_adj(
 }
 
 /// Computes exact monotone fixed-point 1-bit `#secret` taint across all SSA operands, call args,
-/// cyclic/backward phi edges, and virtual memory node (`store -> mem_node -> load` and symmetric
-/// `call <-> mem_node`) in strictly `$O(V + E)` time and memory (zero pass cap).
-///
-/// ## Params
-/// - [ops]: Per-instruction IR opcodes.
-/// - [a0]: Primary operand vreg array.
-/// - [a1]: Secondary operand vreg / call-arg count array.
-/// - [a2]: Tertiary operand vreg / call-arg start array.
-/// - [imm]: Immediate array.
-/// - [is_secret]: Initial `#secret` flags (`0` or `1`).
-/// - [call_args]: Flat call argument pool.
-/// - [edge_dsts]: Flat phi destination vreg pool.
-/// - [edge_srcs]: Flat phi source vreg pool.
-///
-/// ## Returns
-/// Exact fixed-point per-instruction 1-bit taint array (`0` public, `1` `#secret`).
+/// cyclic/backward phi edges, and virtual memory node in strictly `$O(V + E)` time and memory.
 propagate_ir_taint_o_ve(
   ops: [int],
   a0: [int],
@@ -300,7 +306,7 @@ propagate_ir_taint_o_ve(
     initial .taint = fill_i(num_nodes, 0);
     initial .wl: [int] = [];
     while i < n;
-    if gi(is_secret, i, 0) != 0 && gi(ops, i, 0) != 46 {
+    if gi(is_secret, i, 0) != 0 && gi(ops, i, 0) != IR_WIPE {
       taint' = set_i(taint, i, 1);
       wl' = wl.push(i);
     };
@@ -318,7 +324,7 @@ propagate_ir_taint_o_ve(
       initial .qt = wtop - 1;
       while e >= 0;
       v = gi(g2.to, e, -1);
-      is_wipe = v >= 0 && v < n && gi(ops, v, 0) == 46;
+      is_wipe = v >= 0 && v < n && gi(ops, v, 0) == IR_WIPE;
       if v >= 0 && v < num_nodes && gi(tt, v, 1) == 0 && !is_wipe {
         tt' = set_i(tt, v, 1);
         q' = if qt < q.len then set_i(q, qt, v) else q.push(v);

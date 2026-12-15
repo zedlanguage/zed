@@ -1,0 +1,15 @@
+//! Read scanning and inner-loop lowering for 2D row-swapping `Theta` versioning.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d_inner.rs
+
+/// Computes the minimum required length for a hoisted 2D read array given exclusive bound and max offset.
+///
+/// ## Params
+/// - [bound_excl]: Exclusive loop trip count.
+/// - [max_off]: Maximum constant non-negative offset added to the induction variable.
+///
+/// ## Returns
+/// Minimum array length required for bounds-check-free inner-loop loads.
+required_2d_read_len(bound_excl: int, max_off: int) -> int = if max_off > 0 { bound_excl + max_off } else {
+  bound_excl
+};

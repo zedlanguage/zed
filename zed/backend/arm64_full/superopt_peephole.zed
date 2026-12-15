@@ -1,10 +1,21 @@
 //! Deterministic `$O(V + E)` instruction-level superopt peephole pass wiring the Z3-proved rules in
 //! `superopt.zed` into `arm64_full` lowering (`PortCaps = []`).
 //!
-//! Lowers constant multiplies via 1-to-2 `ADD LSL`, shifted `ADD`/`SUB`, inverted logical `BIC`/`ORN`/ `EON`,
+//! Lowers constant multiplies via 1-to-2 `ADD LSL`, shifted `ADD`/`SUB`, inverted logical `BIC`/`ORN`/`EON`,
 //! single-instruction `EXTR` rotates and `UBFX` bitfield extracts, immediate `ADD`/`SUB`, and ARMv8.4-DIT
 //! `@cryptosafe` branchless `CSNEG`/`CSEL`/`CSINC` idioms while preserving `mop_verify` and `ct_verify`
 //! invariants.
+
+import consts.{
+  A64_IMM12_MASK,
+  A64_OP_ADD_IMM,
+  A64_OP_EOR_REG,
+  A64_OP_NEG,
+  A64_OP_SUB_IMM,
+  A64_REG_X16,
+  A64_REG_X17,
+  A64_REG_ZR,
+};
 
 import decode.{decode_word};
 
@@ -12,11 +23,34 @@ import encode.{encode_inst, mk_inst};
 
 import ir.{IrFunc};
 
-import phi_moves.{ir_op_uses_mask};
+import ir_consts.{
+  IR_ADD,
+  IR_AND,
+  IR_CALL_DIRECT,
+  IR_CALL_INDIRECT,
+  IR_CMP_GT,
+  IR_CMP_LE,
+  IR_CMP_LT,
+  IR_CONST_I64,
+  IR_JMP,
+  IR_MUL,
+  IR_NEG,
+  IR_OR,
+  IR_RC_OP,
+  IR_SELECT,
+  IR_SHL,
+  IR_SHR,
+  IR_SUB,
+  IR_SWITCH,
+  IR_WIPE,
+  IR_XOR,
+};
 
 import isa_tiers.{append_i, cond_eq, cond_ge, fill_i, gi, set_i};
 
 import lower_ops.{emit_load_vreg, emit_mov_imm64, emit_store_vreg, emit_w};
+
+import phi_moves.{ir_op_uses_mask};
 
 import regalloc.{RegAllocResult};
 
@@ -38,21 +72,24 @@ import superopt.{
   arm64_lower_mul_const,
 };
 
+local A64_BIT_WIDTH: int = 64;
+
+local A64_MAX_SHIFT: int = 63;
+
 /// Single-pass `$O(V)` constant summary for `arm64_full` superopt peephole lowering.
-///
-/// ## Fields
-/// - [is_const]: `1` if SSA vreg `i` is an `IR_CONST_I64`, else `0`.
-/// - [cval]: 64-bit constant value when `is_const[i] == 1`.
-/// - [last_use]: Max direct-operand use index per vreg (guards indirect-operand fusion).
 struct Arm64SuperoptInfo { is_const: [int], cval: [int], last_use: [int] }
 
+local store_x16(ws: [int], ra: RegAllocResult, vid: int) -> ([int], bool) = (
+  emit_store_vreg(ws, ra, vid, A64_REG_X16),
+  true,
+);
+
+local emit_neg_x16(ws: [int]) -> [int] = emit_w(
+  ws,
+  mk_inst(A64_OP_NEG, A64_REG_X16, A64_REG_ZR, A64_REG_X16, 0, 0, 0, 0),
+);
+
 /// Computes the `$O(V)` integer constant table for [fn].
-///
-/// ## Params
-/// - [fn]: Validated `IrFunc`.
-///
-/// ## Returns
-/// Populated [Arm64SuperoptInfo].
 analyze_arm64_superopt(fn: IrFunc) -> Arm64SuperoptInfo {
   n = fn.ops.len;
   res = loop i {
@@ -60,7 +97,7 @@ analyze_arm64_superopt(fn: IrFunc) -> Arm64SuperoptInfo {
     initial .cv = fill_i(n, 0);
     initial .lu = fill_i(n, -1);
     while i < n;
-    if gi(fn.ops, i, -1) == 0 {
+    if gi(fn.ops, i, -1) == IR_CONST_I64 {
       ic' = set_i(ic, i, 1);
       cv' = set_i(cv, i, gi(fn.imm, i, 0));
     };
@@ -86,11 +123,11 @@ local is_val_avail_a64(fn: IrFunc, ra: RegAllocResult, an: Arm64SuperoptInfo, v:
         while v + 1 + i < pos && ok;
         k = v + 1 + i;
         op = gi(fn.ops, k, -1);
-        if op == 40
-          || op == 41
-          || op == 44
-          || op == 46 && gi(fn.a0, k, -1) == v
-          || op >= 47 && op <= 49
+        if op == IR_CALL_DIRECT
+          || op == IR_CALL_INDIRECT
+          || op == IR_RC_OP
+          || op == IR_WIPE && gi(fn.a0, k, -1) == v
+          || op >= IR_JMP && op <= IR_SWITCH
           || r >= 0 && gi(ra.vreg_phys, k, -1) == r
           || sp >= 0 && gi(ra.vreg_spill, k, -1) == sp {
           ok' = false;
@@ -100,16 +137,13 @@ local is_val_avail_a64(fn: IrFunc, ra: RegAllocResult, an: Arm64SuperoptInfo, v:
   }
 }
 
-/// Returns `true` iff vreg [v] is a known integer constant.
 local has_c(an: Arm64SuperoptInfo, v: int) -> bool = v >= 0 && gi(an.is_const, v, 0) != 0;
 
-/// Returns the known integer constant value of vreg [v].
 local get_c(an: Arm64SuperoptInfo, v: int) -> int = gi(an.cval, v, 0);
 
 /// Returns inner vreg `y` if [v] is `IR_XOR(y, -1)` or `IR_XOR(-1, y)`, else `-1`.
-local match_bitnot(fn: IrFunc, an: Arm64SuperoptInfo, v: int) -> int = if v < 0 || gi(fn.ops, v, -1) != 11 {
-  -1
-} else {
+local match_bitnot(fn: IrFunc, an: Arm64SuperoptInfo, v: int) -> int = if v < 0
+  || gi(fn.ops, v, -1) != IR_XOR { -1 } else {
   a = gi(fn.a0, v, -1);
   b = gi(fn.a1, v, -1);
   if has_c(an, b) && get_c(an, b) == -1 { a } else if has_c(an, a) && get_c(an, a) == -1 { b } else { -1 }
@@ -117,20 +151,20 @@ local match_bitnot(fn: IrFunc, an: Arm64SuperoptInfo, v: int) -> int = if v < 0 
 
 /// Returns `(base, shift)` if [v] is `IR_SHL(base, k)` with `k in 1..=63`, else `(-1, 0)`.
 local match_shl_k(fn: IrFunc, an: Arm64SuperoptInfo, v: int) -> (int, int) = if v < 0
-  || gi(fn.ops, v, -1) != 12 { (-1, 0) } else {
+  || gi(fn.ops, v, -1) != IR_SHL { (-1, 0) } else {
   a = gi(fn.a0, v, -1);
   b = gi(fn.a1, v, -1);
   k = get_c(an, b);
-  if has_c(an, b) && k >= 1 && k <= 63 then (a, k) else (-1, 0)
+  if has_c(an, b) && k >= 1 && k <= A64_MAX_SHIFT then (a, k) else (-1, 0)
 };
 
 /// Returns `(base, shift)` if [v] is `IR_SHR(base, k)` with `k in 1..=63`, else `(-1, 0)`.
 local match_shr_k(fn: IrFunc, an: Arm64SuperoptInfo, v: int) -> (int, int) = if v < 0
-  || gi(fn.ops, v, -1) != 13 { (-1, 0) } else {
+  || gi(fn.ops, v, -1) != IR_SHR { (-1, 0) } else {
   a = gi(fn.a0, v, -1);
   b = gi(fn.a1, v, -1);
   k = get_c(an, b);
-  if has_c(an, b) && k >= 1 && k <= 63 then (a, k) else (-1, 0)
+  if has_c(an, b) && k >= 1 && k <= A64_MAX_SHIFT then (a, k) else (-1, 0)
 };
 
 /// Returns bit width `w in 1..=63` iff [m] equals `(1 << w) - 1`, else `-1`.
@@ -138,13 +172,13 @@ local mask_width(m: int) -> int = if m <= 0 || bitAnd(m, m + 1) != 0 { -1 } else
   loop {
     initial .w = 0;
     initial v = m;
-    while v > 0 && w < 64;
+    while v > 0 && w < A64_BIT_WIDTH;
     v' = shr(v, 1);
     w' = w + 1;
   }.w
 };
 
-/// Attempts `IR_MUL` (`op == 7`) superopt lowering via `arm64_lower_mul_const` or algebraic rules.
+/// Attempts `IR_MUL` superopt lowering via `arm64_lower_mul_const` or algebraic rules.
 local try_arm64_mul(ws: [int], ra: RegAllocResult, an: Arm64SuperoptInfo, vid: int, u0: int, u1: int) -> (
   [int],
   bool,
@@ -152,31 +186,23 @@ local try_arm64_mul(ws: [int], ra: RegAllocResult, an: Arm64SuperoptInfo, vid: i
   (x, c, ok) = if has_c(an, u1) { (u0, get_c(an, u1), true) } else if has_c(an, u0) {
     (u1, get_c(an, u0), true)
   } else { (-1, 0, false) };
-  if !ok { (ws, false) } else if c == 0 {
-    (emit_store_vreg(emit_mov_imm64(ws, 16, 0), ra, vid, 16), true)
-  } else if c == 1 { (emit_store_vreg(emit_load_vreg(ws, ra, x, 16), ra, vid, 16), true) } else if c == -1 {
-    w0 = emit_load_vreg(ws, ra, x, 16);
-    (emit_store_vreg(emit_w(w0, mk_inst(10, 16, 31, 16, 0, 0, 0, 0)), ra, vid, 16), true)
+  if !ok { (ws, false) } else if c == 0 { store_x16(emit_mov_imm64(ws, A64_REG_X16, 0), ra, vid) } else if c
+    == 1 { store_x16(emit_load_vreg(ws, ra, x, A64_REG_X16), ra, vid) } else if c == -1 {
+    store_x16(emit_neg_x16(emit_load_vreg(ws, ra, x, A64_REG_X16)), ra, vid)
   } else if c == -3 || c == -5 || c == -9 {
-    match arm64_lower_mul_const(16, 16, -c) {
+    match arm64_lower_mul_const(A64_REG_X16, A64_REG_X16, -c) {
       #noMatch -> (ws, false),
-      mws -> {
-        w1 = append_i(emit_load_vreg(ws, ra, x, 16), mws);
-        (emit_store_vreg(emit_w(w1, mk_inst(10, 16, 31, 16, 0, 0, 0, 0)), ra, vid, 16), true)
-      },
+      mws -> store_x16(emit_neg_x16(append_i(emit_load_vreg(ws, ra, x, A64_REG_X16), mws)), ra, vid),
     }
   } else {
-    match arm64_lower_mul_const(16, 16, c) {
+    match arm64_lower_mul_const(A64_REG_X16, A64_REG_X16, c) {
       #noMatch -> (ws, false),
-      mws -> {
-        w0 = emit_load_vreg(ws, ra, x, 16);
-        (emit_store_vreg(append_i(w0, mws), ra, vid, 16), true)
-      },
+      mws -> store_x16(append_i(emit_load_vreg(ws, ra, x, A64_REG_X16), mws), ra, vid),
     }
   }
 }
 
-/// Attempts `IR_ADD`/`IR_SUB` (`op == 5`/`6`) superopt lowering (shifted `ADD`/`SUB`, imm12, identity).
+/// Attempts `IR_ADD`/`IR_SUB` superopt lowering (shifted `ADD`/`SUB`, imm12, identity).
 local try_arm64_add_sub(
   ws: [int],
   fn: IrFunc,
@@ -190,30 +216,33 @@ local try_arm64_add_sub(
   (s1, k1) = match_shl_k(fn, an, u1);
   (s0, k0) = if !is_sub then match_shl_k(fn, an, u0) else (-1, 0);
   if is_sub && u0 == u1 {
-    (emit_store_vreg(emit_w(ws, mk_inst(17, 16, 16, 16, 0, 0, 0, 0)), ra, vid, 16), true)
+    store_x16(emit_w(ws, mk_inst(A64_OP_EOR_REG, A64_REG_X16, A64_REG_X16, A64_REG_X16, 0, 0, 0, 0)), ra, vid)
   } else if is_sub && has_c(an, u0) && get_c(an, u0) == 0 {
-    w0 = emit_load_vreg(ws, ra, u1, 16);
-    (emit_store_vreg(emit_w(w0, mk_inst(10, 16, 31, 16, 0, 0, 0, 0)), ra, vid, 16), true)
+    store_x16(emit_neg_x16(emit_load_vreg(ws, ra, u1, A64_REG_X16)), ra, vid)
   } else if !is_sub && u0 == u1 {
-    w0 = emit_load_vreg(ws, ra, u0, 16);
-    (emit_store_vreg(w0.push(arm64_encode_add_sub_lsl(false, 16, 16, 16, 0)), ra, vid, 16), true)
+    w0 = emit_load_vreg(ws, ra, u0, A64_REG_X16);
+    store_x16(w0.push(arm64_encode_add_sub_lsl(false, A64_REG_X16, A64_REG_X16, A64_REG_X16, 0)), ra, vid)
   } else if has_c(an, u1) && get_c(an, u1) == 0 {
-    (emit_store_vreg(emit_load_vreg(ws, ra, u0, 16), ra, vid, 16), true)
+    store_x16(emit_load_vreg(ws, ra, u0, A64_REG_X16), ra, vid)
   } else if !is_sub && has_c(an, u0) && get_c(an, u0) == 0 {
-    (emit_store_vreg(emit_load_vreg(ws, ra, u1, 16), ra, vid, 16), true)
+    store_x16(emit_load_vreg(ws, ra, u1, A64_REG_X16), ra, vid)
   } else if s1 >= 0 && is_val_avail_a64(fn, ra, an, s1, vid) {
-    w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, s1, 17);
-    (emit_store_vreg(w0.push(arm64_encode_add_sub_lsl(is_sub, 16, 16, 17, k1)), ra, vid, 16), true)
+    w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG_X16), ra, s1, A64_REG_X17);
+    store_x16(w0.push(arm64_encode_add_sub_lsl(is_sub, A64_REG_X16, A64_REG_X16, A64_REG_X17, k1)), ra, vid)
   } else if s0 >= 0 && is_val_avail_a64(fn, ra, an, s0, vid) {
-    w0 = emit_load_vreg(emit_load_vreg(ws, ra, u1, 16), ra, s0, 17);
-    (emit_store_vreg(w0.push(arm64_encode_add_sub_lsl(false, 16, 16, 17, k0)), ra, vid, 16), true)
-  } else if has_c(an, u1) && get_c(an, u1) > 0 && get_c(an, u1) <= 4095 {
-    w0 = emit_load_vreg(ws, ra, u0, 16);
-    a_op = if is_sub then 1 else 0;
-    (emit_store_vreg(emit_w(w0, mk_inst(a_op, 16, 16, 0, 0, get_c(an, u1), 0, 0)), ra, vid, 16), true)
-  } else if !is_sub && has_c(an, u0) && get_c(an, u0) > 0 && get_c(an, u0) <= 4095 {
-    w0 = emit_load_vreg(ws, ra, u1, 16);
-    (emit_store_vreg(emit_w(w0, mk_inst(0, 16, 16, 0, 0, get_c(an, u0), 0, 0)), ra, vid, 16), true)
+    w0 = emit_load_vreg(emit_load_vreg(ws, ra, u1, A64_REG_X16), ra, s0, A64_REG_X17);
+    store_x16(w0.push(arm64_encode_add_sub_lsl(false, A64_REG_X16, A64_REG_X16, A64_REG_X17, k0)), ra, vid)
+  } else if has_c(an, u1) && get_c(an, u1) > 0 && get_c(an, u1) <= A64_IMM12_MASK {
+    w0 = emit_load_vreg(ws, ra, u0, A64_REG_X16);
+    a_op = if is_sub then A64_OP_SUB_IMM else A64_OP_ADD_IMM;
+    store_x16(emit_w(w0, mk_inst(a_op, A64_REG_X16, A64_REG_X16, 0, 0, get_c(an, u1), 0, 0)), ra, vid)
+  } else if !is_sub && has_c(an, u0) && get_c(an, u0) > 0 && get_c(an, u0) <= A64_IMM12_MASK {
+    w0 = emit_load_vreg(ws, ra, u1, A64_REG_X16);
+    store_x16(
+      emit_w(w0, mk_inst(A64_OP_ADD_IMM, A64_REG_X16, A64_REG_X16, 0, 0, get_c(an, u0), 0, 0)),
+      ra,
+      vid,
+    )
   } else { (ws, false) }
 }
 
@@ -229,15 +258,15 @@ local try_arm64_extr_ror(
 ) -> ([int], bool) {
   (la, kl) = match_shl_k(fn, an, u0);
   (rb, kr) = match_shr_k(fn, an, u1);
-  if la >= 0 && la == rb && kl + kr == 64 && is_val_avail_a64(fn, ra, an, la, vid) {
-    w0 = emit_load_vreg(ws, ra, la, 16);
-    (emit_store_vreg(w0.push(arm64_encode_extr_ror(16, 16, kr)), ra, vid, 16), true)
+  if la >= 0 && la == rb && kl + kr == A64_BIT_WIDTH && is_val_avail_a64(fn, ra, an, la, vid) {
+    w0 = emit_load_vreg(ws, ra, la, A64_REG_X16);
+    store_x16(w0.push(arm64_encode_extr_ror(A64_REG_X16, A64_REG_X16, kr)), ra, vid)
   } else {
     (ra2, kr2) = match_shr_k(fn, an, u0);
     (lb2, kl2) = match_shl_k(fn, an, u1);
-    if ra2 >= 0 && ra2 == lb2 && kr2 + kl2 == 64 && is_val_avail_a64(fn, ra, an, ra2, vid) {
-      w0 = emit_load_vreg(ws, ra, ra2, 16);
-      (emit_store_vreg(w0.push(arm64_encode_extr_ror(16, 16, kr2)), ra, vid, 16), true)
+    if ra2 >= 0 && ra2 == lb2 && kr2 + kl2 == A64_BIT_WIDTH && is_val_avail_a64(fn, ra, an, ra2, vid) {
+      w0 = emit_load_vreg(ws, ra, ra2, A64_REG_X16);
+      store_x16(w0.push(arm64_encode_extr_ror(A64_REG_X16, A64_REG_X16, kr2)), ra, vid)
     } else { (ws, false) }
   }
 }
@@ -259,13 +288,12 @@ local try_arm64_ubfx(
     (s, k) = match_shr_k(fn, an, u1);
     (s, k, mask_width(get_c(an, u0)))
   } else { (-1, 0, -1) };
-  if src >= 0 && mw > 0 && lsb + mw <= 64 && is_val_avail_a64(fn, ra, an, src, vid) {
-    w0 = emit_load_vreg(ws, ra, src, 16);
-    (emit_store_vreg(w0.push(arm64_encode_ubfx(16, 16, lsb, mw)), ra, vid, 16), true)
+  if src >= 0 && mw > 0 && lsb + mw <= A64_BIT_WIDTH && is_val_avail_a64(fn, ra, an, src, vid) {
+    w0 = emit_load_vreg(ws, ra, src, A64_REG_X16);
+    store_x16(w0.push(arm64_encode_ubfx(A64_REG_X16, A64_REG_X16, lsb, mw)), ra, vid)
   } else { (ws, false) }
 }
 
-/// Attempts `IR_AND`/`IR_OR`/`IR_XOR` (`op 9..=11`) superopt lowering (`BIC`/`ORN`/`EON`/`EXTR`/`UBFX`).
 /// Attempts algebraic identity/annihilation folds for `IR_AND`/`IR_OR`/`IR_XOR`.
 local try_arm64_logic_id(
   ws: [int],
@@ -277,21 +305,22 @@ local try_arm64_logic_id(
   u1: int,
 ) -> ([int], bool) {
   if u0 == u1 {
-    if op == 11 { (emit_store_vreg(emit_mov_imm64(ws, 16, 0), ra, vid, 16), true) } else {
-      (emit_store_vreg(emit_load_vreg(ws, ra, u0, 16), ra, vid, 16), true)
+    if op == IR_XOR { store_x16(emit_mov_imm64(ws, A64_REG_X16, 0), ra, vid) } else {
+      store_x16(emit_load_vreg(ws, ra, u0, A64_REG_X16), ra, vid)
     }
   } else if has_c(an, u1) || has_c(an, u0) {
     (x, c) = if has_c(an, u1) then (u0, get_c(an, u1)) else (u1, get_c(an, u0));
-    if op == 9 && c == 0 { (emit_store_vreg(emit_mov_imm64(ws, 16, 0), ra, vid, 16), true) } else if op == 9
+    if op == IR_AND && c == 0 { store_x16(emit_mov_imm64(ws, A64_REG_X16, 0), ra, vid) } else if op == IR_AND
       && c == -1
-      || (op == 10 || op == 11) && c == 0 {
-      (emit_store_vreg(emit_load_vreg(ws, ra, x, 16), ra, vid, 16), true)
-    } else if op == 10 && c == -1 { (emit_store_vreg(emit_mov_imm64(ws, 16, -1), ra, vid, 16), true) } else {
+      || (op == IR_OR || op == IR_XOR) && c == 0 {
+      store_x16(emit_load_vreg(ws, ra, x, A64_REG_X16), ra, vid)
+    } else if op == IR_OR && c == -1 { store_x16(emit_mov_imm64(ws, A64_REG_X16, -1), ra, vid) } else {
       (ws, false)
     }
   } else { (ws, false) }
 }
 
+/// Attempts `IR_AND`/`IR_OR`/`IR_XOR` superopt lowering (`BIC`/`ORN`/`EON`/`EXTR`/`UBFX`).
 local try_arm64_logic(
   ws: [int],
   fn: IrFunc,
@@ -304,39 +333,24 @@ local try_arm64_logic(
 ) -> ([int], bool) {
   (wid, ok_id) = try_arm64_logic_id(ws, ra, an, vid, op, u0, u1);
   if ok_id { (wid, true) } else {
-    kind = if op == 9 then A64_LOGIC_BIC else if op == 10 then A64_LOGIC_ORN else A64_LOGIC_EON;
+    kind = if op == IR_AND then A64_LOGIC_BIC else if op == IR_OR then A64_LOGIC_ORN else A64_LOGIC_EON;
     n1 = match_bitnot(fn, an, u1);
     n0 = match_bitnot(fn, an, u0);
-    if op == 10 {
-      (wr, ok_r) = try_arm64_extr_ror(ws, fn, ra, an, vid, u0, u1);
-      if ok_r { (wr, true) } else if n1 >= 0 && is_val_avail_a64(fn, ra, an, n1, vid) {
-        w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, n1, 17);
-        (emit_store_vreg(w0.push(arm64_encode_logic_not(kind, 16, 16, 17, 0)), ra, vid, 16), true)
-      } else if n0 >= 0 && is_val_avail_a64(fn, ra, an, n0, vid) {
-        w0 = emit_load_vreg(emit_load_vreg(ws, ra, u1, 16), ra, n0, 17);
-        (emit_store_vreg(w0.push(arm64_encode_logic_not(kind, 16, 16, 17, 0)), ra, vid, 16), true)
-      } else { (ws, false) }
-    } else if op == 9 {
-      (wu, ok_u) = try_arm64_ubfx(ws, fn, ra, an, vid, u0, u1);
-      if ok_u { (wu, true) } else if n1 >= 0 && is_val_avail_a64(fn, ra, an, n1, vid) {
-        w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, n1, 17);
-        (emit_store_vreg(w0.push(arm64_encode_logic_not(kind, 16, 16, 17, 0)), ra, vid, 16), true)
-      } else if n0 >= 0 && is_val_avail_a64(fn, ra, an, n0, vid) {
-        w0 = emit_load_vreg(emit_load_vreg(ws, ra, u1, 16), ra, n0, 17);
-        (emit_store_vreg(w0.push(arm64_encode_logic_not(kind, 16, 16, 17, 0)), ra, vid, 16), true)
-      } else { (ws, false) }
-    } else if n1 >= 0 && is_val_avail_a64(fn, ra, an, n1, vid) {
-      w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, n1, 17);
-      (emit_store_vreg(w0.push(arm64_encode_logic_not(kind, 16, 16, 17, 0)), ra, vid, 16), true)
+    (ws_sp, ok_sp) = if op == IR_OR { try_arm64_extr_ror(ws, fn, ra, an, vid, u0, u1) } else if op == IR_AND {
+      try_arm64_ubfx(ws, fn, ra, an, vid, u0, u1)
+    } else { (ws, false) };
+    if ok_sp { (ws_sp, true) } else if n1 >= 0 && is_val_avail_a64(fn, ra, an, n1, vid) {
+      w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG_X16), ra, n1, A64_REG_X17);
+      store_x16(w0.push(arm64_encode_logic_not(kind, A64_REG_X16, A64_REG_X16, A64_REG_X17, 0)), ra, vid)
     } else if n0 >= 0 && is_val_avail_a64(fn, ra, an, n0, vid) {
-      w0 = emit_load_vreg(emit_load_vreg(ws, ra, u1, 16), ra, n0, 17);
-      (emit_store_vreg(w0.push(arm64_encode_logic_not(kind, 16, 16, 17, 0)), ra, vid, 16), true)
+      w0 = emit_load_vreg(emit_load_vreg(ws, ra, u1, A64_REG_X16), ra, n0, A64_REG_X17);
+      store_x16(w0.push(arm64_encode_logic_not(kind, A64_REG_X16, A64_REG_X16, A64_REG_X17, 0)), ra, vid)
     } else { (ws, false) }
   }
 }
 
-/// Attempts ARMv8.4-DIT `@cryptosafe` branchless `IR_SELECT` (`op == 21`) superopt lowering (`abs` via
-/// `CSNEG`, `min`/`max` via `CMP; CSEL`, `cond_inc` via `CSINC`).
+/// Attempts ARMv8.4-DIT `@cryptosafe` branchless `IR_SELECT` superopt lowering (`abs`, `min`/`max`,
+/// `cond_inc`).
 local try_arm64_select(
   ws: [int],
   fn: IrFunc,
@@ -350,51 +364,44 @@ local try_arm64_select(
   cop = gi(fn.ops, c, -1);
   ca = gi(fn.a0, c, -1);
   cb = gi(fn.a1, c, -1);
-  // `SELECT(LT/LE(x, 0), NEG(x), x)` or `SELECT(GT(x, 0), x, NEG(x))` -> `arm64_lower_dit_abs`
-  is_abs_lt = (cop == 18 || cop == 19)
+  is_abs_lt = (cop == IR_CMP_LT || cop == IR_CMP_LE)
     && has_c(an, cb)
     && get_c(an, cb) == 0
     && fv == ca
-    && gi(fn.ops, tv, -1) == 15
+    && gi(fn.ops, tv, -1) == IR_NEG
     && gi(fn.a0, tv, -1) == ca;
-  is_abs_gt = cop == 20
+  is_abs_gt = cop == IR_CMP_GT
     && has_c(an, cb)
     && get_c(an, cb) == 0
     && tv == ca
-    && gi(fn.ops, fv, -1) == 15
+    && gi(fn.ops, fv, -1) == IR_NEG
     && gi(fn.a0, fv, -1) == ca;
-  is_min = (cop == 18 || cop == 19) && tv == ca && fv == cb || cop == 20 && tv == cb && fv == ca;
-  is_max = cop == 20 && tv == ca && fv == cb || (cop == 18 || cop == 19) && tv == cb && fv == ca;
-  // `SELECT(c, ADD(x, 1), x)` -> `arm64_lower_dit_cond_inc`
-  is_inc = gi(fn.ops, tv, -1) == 5
+  is_min = (cop == IR_CMP_LT || cop == IR_CMP_LE) && tv == ca && fv == cb
+    || cop == IR_CMP_GT && tv == cb && fv == ca;
+  is_max = cop == IR_CMP_GT && tv == ca && fv == cb
+    || (cop == IR_CMP_LT || cop == IR_CMP_LE) && tv == cb && fv == ca;
+  is_inc = gi(fn.ops, tv, -1) == IR_ADD
     && (gi(fn.a0, tv, -1) == fv && has_c(an, gi(fn.a1, tv, -1)) && get_c(an, gi(fn.a1, tv, -1)) == 1
       || gi(fn.a1, tv, -1) == fv && has_c(an, gi(fn.a0, tv, -1)) && get_c(an, gi(fn.a0, tv, -1)) == 1);
   if is_abs_lt || is_abs_gt {
-    w0 = emit_load_vreg(ws, ra, ca, 16);
-    (emit_store_vreg(append_i(w0, arm64_lower_dit_abs(16, 16)), ra, vid, 16), true)
+    store_x16(
+      append_i(emit_load_vreg(ws, ra, ca, A64_REG_X16), arm64_lower_dit_abs(A64_REG_X16, A64_REG_X16)),
+      ra,
+      vid,
+    )
   } else if is_min {
-    w0 = emit_load_vreg(emit_load_vreg(ws, ra, ca, 16), ra, cb, 17);
-    (emit_store_vreg(append_i(w0, arm64_lower_dit_min(16, 16, 17)), ra, vid, 16), true)
+    w0 = emit_load_vreg(emit_load_vreg(ws, ra, ca, A64_REG_X16), ra, cb, A64_REG_X17);
+    store_x16(append_i(w0, arm64_lower_dit_min(A64_REG_X16, A64_REG_X16, A64_REG_X17)), ra, vid)
   } else if is_max {
-    w0 = emit_load_vreg(emit_load_vreg(ws, ra, ca, 16), ra, cb, 17);
-    (emit_store_vreg(append_i(w0, arm64_lower_dit_max(16, 16, 17)), ra, vid, 16), true)
+    w0 = emit_load_vreg(emit_load_vreg(ws, ra, ca, A64_REG_X16), ra, cb, A64_REG_X17);
+    store_x16(append_i(w0, arm64_lower_dit_max(A64_REG_X16, A64_REG_X16, A64_REG_X17)), ra, vid)
   } else if is_inc {
-    w0 = emit_load_vreg(emit_load_vreg(ws, ra, c, 16), ra, fv, 17);
-    (emit_store_vreg(append_i(w0, arm64_lower_dit_cond_inc(16, 16, 17)), ra, vid, 16), true)
+    w0 = emit_load_vreg(emit_load_vreg(ws, ra, c, A64_REG_X16), ra, fv, A64_REG_X17);
+    store_x16(append_i(w0, arm64_lower_dit_cond_inc(A64_REG_X16, A64_REG_X16, A64_REG_X17)), ra, vid)
   } else { (ws, false) }
 }
 
 /// Attempts Z3-verified superopt peephole lowering for instruction [i] of [fn].
-///
-/// ## Params
-/// - [ws]: Current AArch64 instruction word buffer.
-/// - [fn]: Source `IrFunc`.
-/// - [ra]: Register allocation result.
-/// - [an]: Precomputed `$O(V)` constant info.
-/// - [i]: Instruction index.
-///
-/// ## Returns
-/// `(new_ws, matched)`: when `matched == true`, instruction [i] was lowered by a superopt rule.
 try_lower_arm64_superopt(ws: [int], fn: IrFunc, ra: RegAllocResult, an: Arm64SuperoptInfo, i: int) -> (
   [int],
   bool,
@@ -403,29 +410,25 @@ try_lower_arm64_superopt(ws: [int], fn: IrFunc, ra: RegAllocResult, an: Arm64Sup
   u0 = gi(fn.a0, i, 0);
   u1 = gi(fn.a1, i, 0);
   u2 = gi(fn.a2, i, 0);
-  if op == 7 { try_arm64_mul(ws, ra, an, i, u0, u1) } else if op == 5 || op == 6 {
-    try_arm64_add_sub(ws, fn, ra, an, i, op == 6, u0, u1)
-  } else if op is int[9..=11] { try_arm64_logic(ws, fn, ra, an, i, op, u0, u1) } else if op == 21 {
-    try_arm64_select(ws, fn, ra, an, i, u0, u1, u2)
-  } else { (ws, false) }
+  if op == IR_MUL { try_arm64_mul(ws, ra, an, i, u0, u1) } else if op == IR_ADD || op == IR_SUB {
+    try_arm64_add_sub(ws, fn, ra, an, i, op == IR_SUB, u0, u1)
+  } else if op >= IR_AND && op <= IR_XOR { try_arm64_logic(ws, fn, ra, an, i, op, u0, u1) } else if op
+    == IR_SELECT { try_arm64_select(ws, fn, ra, an, i, u0, u1, u2) } else { (ws, false) }
 }
 
 /// Verifies canonical encode/decode round-trip of all 9 ARM64 superopt instruction forms (`ADD LSL`, `BIC`,
 /// `ORN`, `EON`, `CSNEG`, `CSINC`, `UBFX`, `SBFX`, `EXTR`).
-///
-/// ## Returns
-/// Number of passing canonical round-trips (`9` when all pass).
 arm64_superopt_roundtrip_check() -> int {
   ws = [
-    arm64_encode_add_sub_lsl(false, 16, 16, 17, 3),
-    arm64_encode_logic_not(A64_LOGIC_BIC, 16, 16, 17, 0),
-    arm64_encode_logic_not(A64_LOGIC_ORN, 16, 16, 17, 0),
-    arm64_encode_logic_not(A64_LOGIC_EON, 16, 16, 17, 0),
-    arm64_encode_csneg(16, 16, 16, cond_ge()),
-    arm64_encode_csinc(16, 17, 17, cond_eq()),
-    arm64_encode_ubfx(16, 16, 8, 8),
-    arm64_encode_sbfx(16, 16, 8, 8),
-    arm64_encode_extr_ror(16, 16, 16),
+    arm64_encode_add_sub_lsl(false, A64_REG_X16, A64_REG_X16, A64_REG_X17, 3),
+    arm64_encode_logic_not(A64_LOGIC_BIC, A64_REG_X16, A64_REG_X16, A64_REG_X17, 0),
+    arm64_encode_logic_not(A64_LOGIC_ORN, A64_REG_X16, A64_REG_X16, A64_REG_X17, 0),
+    arm64_encode_logic_not(A64_LOGIC_EON, A64_REG_X16, A64_REG_X16, A64_REG_X17, 0),
+    arm64_encode_csneg(A64_REG_X16, A64_REG_X16, A64_REG_X16, cond_ge()),
+    arm64_encode_csinc(A64_REG_X16, A64_REG_X17, A64_REG_X17, cond_eq()),
+    arm64_encode_ubfx(A64_REG_X16, A64_REG_X16, 8, 8),
+    arm64_encode_sbfx(A64_REG_X16, A64_REG_X16, 8, 8),
+    arm64_encode_extr_ror(A64_REG_X16, A64_REG_X16, 16),
   ];
   loop k {
     initial .ok = 0;

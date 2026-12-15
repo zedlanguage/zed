@@ -1,0 +1,22 @@
+//! Cranelift IR emission helpers for fast-loop strength reduction and shift-register forwarding.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_fast_loop_opt_emit.rs
+
+/// Computes the byte displacement `FLAT_DATA_OFF + off * 8` for a flat 64-bit element load.
+///
+/// ## Params
+/// - [elem_off]: Non-negative constant element offset from the induction variable.
+///
+/// ## Returns
+/// Byte offset from the flat array header base.
+flat_shift_load_disp(elem_off: int) -> int = 24 + elem_off * 8;
+
+/// Returns `true` when a fast-loop branch should append extra pinned-pointer and shift-register args.
+///
+/// ## Params
+/// - [pinned_count]: Number of pinned push base pointers.
+/// - [shift_count]: Number of active shift-register lanes.
+///
+/// ## Returns
+/// `true` when at least one extra fast-header parameter is active.
+has_fast_header_opt_args(pinned_count: int, shift_count: int) -> bool = pinned_count > 0 || shift_count > 0;

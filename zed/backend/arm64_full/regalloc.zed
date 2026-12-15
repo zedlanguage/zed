@@ -5,9 +5,53 @@
 //! `d29..d31` as FP scratch) banks with loop backedge interval extension, live-across-call callee-save
 //! preference, `$O(1)` spill-slot reuse, and 16-byte stack frame alignment.
 
+import consts.{A64_ARG_REG_COUNT, A64_CALLEE_SAVED_LO, A64_SIMD_CALLEE_LO, A64_STACK_ALIGN, A64_WORD_BYTES};
+
 import ir.{IrFunc, ir_op_is_call, ir_op_is_fp_dst, ir_op_produces_val};
 
+import ir_consts.{
+  IR_ADD,
+  IR_BLOCK_PARAM,
+  IR_BR_IF,
+  IR_CALL_DIRECT,
+  IR_CALL_INDIRECT,
+  IR_CMP_EQ,
+  IR_FADD,
+  IR_FCMP_EQ,
+  IR_FCMP_LT,
+  IR_FDIV,
+  IR_FMADD,
+  IR_INTRIN,
+  IR_INTRIN_PMULL,
+  IR_INTRIN_TBL,
+  IR_JMP,
+  IR_LOAD_IDX,
+  IR_MAKE_WORD_PAIR,
+  IR_MAX_FP_BUDGET,
+  IR_MAX_GPR_BUDGET,
+  IR_RC_CLOSURE_NEW,
+  IR_RC_OP,
+  IR_RET,
+  IR_SAR,
+  IR_SELECT,
+  IR_STORE_OFF,
+  IR_SWITCH,
+  IR_TAIL_CALL_INDIRECT,
+  IR_WIPE,
+  ir_op_is_any_call,
+};
+
 import isa_tiers.{fill_i, gi, set_i};
+
+local GPR_CALLEE_COUNT: int = 10;
+
+local GPR_CALLER_BASE: int = 9;
+
+local FP_CALLEE_COUNT: int = 8;
+
+local FP_CALLER_BASE: int = 16;
+
+local STACK_ALIGN_MASK: int = 15;
 
 /// Maps a GPR allocator slot (`0..=16`) to its physical AArch64 GPR number (`x19..x28`, `x9..x15`).
 ///
@@ -16,8 +60,9 @@ import isa_tiers.{fill_i, gi, set_i};
 ///
 /// ## Returns
 /// Physical GPR number, or `-1` when out of range.
-gpr_slot_to_phys(slot: int) -> int = if slot >= 0 && slot <= 9 then 19 + slot else if slot >= 10
-  && slot <= 16 then 9 + (slot - 10) else -1;
+gpr_slot_to_phys(slot: int) -> int = if slot >= 0 && slot < GPR_CALLEE_COUNT then A64_CALLEE_SAVED_LO
+  + slot else if slot >= GPR_CALLEE_COUNT && slot < IR_MAX_GPR_BUDGET then GPR_CALLER_BASE
+  + (slot - GPR_CALLEE_COUNT) else -1;
 
 /// Maps an FP allocator slot (`0..=20`) to its physical AArch64 `D`-register (`d8..d15`, `d16..d28`).
 ///
@@ -26,8 +71,9 @@ gpr_slot_to_phys(slot: int) -> int = if slot >= 0 && slot <= 9 then 19 + slot el
 ///
 /// ## Returns
 /// Physical `D`-register number, or `-1` when out of range.
-fp_slot_to_phys(slot: int) -> int = if slot >= 0 && slot <= 7 then 8 + slot else if slot >= 8
-  && slot <= 20 then 16 + (slot - 8) else -1;
+fp_slot_to_phys(slot: int) -> int = if slot >= 0 && slot < FP_CALLEE_COUNT then A64_SIMD_CALLEE_LO
+  + slot else if slot >= FP_CALLEE_COUNT && slot < IR_MAX_FP_BUDGET then FP_CALLER_BASE
+  + (slot - FP_CALLEE_COUNT) else -1;
 
 /// Complete AAPCS64 register allocation and 16-byte-aligned stack frame layout for one `IrFunc`.
 ///
@@ -97,21 +143,39 @@ local scan_block_meta(fn: IrFunc) -> {
       blk_start' = set_i(blk_start, b, i);
     };
     op = gi(fn.ops, i, 0);
-    if op == 4 {
+    if op == IR_BLOCK_PARAM {
       blk_phi_end' = set_i(blk_phi_end, b, i);
     };
     c_now = calls + (if ir_op_is_call(op) then 1 else 0);
     calls' = c_now;
     call_pfx' = call_pfx.push(c_now);
-    if op == 40 || op == 41 {
+    if op == IR_CALL_DIRECT || op == IR_CALL_INDIRECT {
       cnt = gi(fn.a1, i, 0);
-      extra = if cnt > 8 then cnt - 8 else 0;
+      extra = if cnt > A64_ARG_REG_COUNT then cnt - A64_ARG_REG_COUNT else 0;
       if extra > out_stack {
         out_stack' = extra;
       };
     };
   }
 }
+
+/// Returns `true` iff [op] consumes operand `a0` directly.
+local op_reads_u0(op: int) -> bool = op >= IR_ADD && op <= IR_LOAD_IDX
+  || op == IR_CALL_INDIRECT
+  || op >= IR_TAIL_CALL_INDIRECT && op <= IR_WIPE
+  || op >= IR_BR_IF && op <= IR_RET;
+
+/// Returns `true` iff [op] with immediate [im] consumes operand `a1` directly.
+local op_reads_u1(op: int, im: int) -> bool = op >= IR_ADD && op <= IR_SAR
+  || op >= IR_CMP_EQ && op <= IR_FDIV
+  || op == IR_FMADD
+  || op == IR_FCMP_LT
+  || op == IR_FCMP_EQ
+  || op == IR_STORE_OFF
+  || op == IR_LOAD_IDX
+  || op == IR_MAKE_WORD_PAIR
+  || op == IR_RC_OP && im == IR_RC_CLOSURE_NEW
+  || op == IR_INTRIN && im >= IR_INTRIN_PMULL && im <= IR_INTRIN_TBL;
 
 /// Updates live ends for all operands of instruction [i].
 local touch_inst_uses(fn: IrFunc, ends: [int], i: int) -> [int] {
@@ -122,26 +186,24 @@ local touch_inst_uses(fn: IrFunc, ends: [int], i: int) -> [int] {
   im = gi(fn.imm, i, 0);
   ax = gi(fn.aux, i, -1);
   e0 = if i > gi(ends, i, -1) then set_i(ends, i, i) else ends;
-  e1 = if op is int[5..=38, 41, 43..=46, 48..=50] then touch_use(e0, u0, i) else e0;
-  e2 = if op is int[5..=14, 16..=25, 27, 29..=30, 37..=38, 45]
-    || op == 44 && im == 3
-    || op == 35 && im is int[4..=6] then touch_use(e1, u1, i) else e1;
-  e3 = if op is int[21, 27] then touch_use(e2, u2, i) else e2;
-  e4 = if op is int[40..=43] {
+  e1 = if op_reads_u0(op) then touch_use(e0, u0, i) else e0;
+  e2 = if op_reads_u1(op, im) then touch_use(e1, u1, i) else e1;
+  e3 = if op == IR_SELECT || op == IR_FMADD then touch_use(e2, u2, i) else e2;
+  e4 = if ir_op_is_any_call(op) {
     loop k {
       initial .ee = e3;
       while k < u1;
       ee' = touch_use(ee, gi(fn.call_args, u2 + k, -1), i);
     }.ee
-  } else if op == 50 {
+  } else if op == IR_RET {
     ew1 = if u1 >= 0 then touch_use(e3, u1, i) else e3;
-    if u0 >= 0 && gi(fn.ops, u0, -1) == 45 {
+    if u0 >= 0 && gi(fn.ops, u0, -1) == IR_MAKE_WORD_PAIR {
       touch_use(touch_use(ew1, gi(fn.a0, u0, -1), i), gi(fn.a1, u0, -1), i)
     } else { ew1 }
   } else { e3 };
-  if op == 47 || op == 48 {
+  if op == IR_JMP || op == IR_BR_IF {
     ea = if im >= 0 then touch_edge_uses(fn, e4, im, i) else e4;
-    if op == 48 && ax >= 0 then touch_edge_uses(fn, ea, ax, i) else ea
+    if op == IR_BR_IF && ax >= 0 then touch_edge_uses(fn, ea, ax, i) else ea
   } else { e4 }
 }
 
@@ -159,16 +221,16 @@ local compute_intervals(fn: IrFunc) -> { ends: [int], call_pfx: [int], out_stack
     u0 = gi(fn.a0, i, -1);
     u1 = gi(fn.a1, i, -1);
     u2 = gi(fn.a2, i, -1);
-    if op == 47 && u0 <= cur_b && i > gi(loop_ext, u0, -1) {
+    if op == IR_JMP && u0 <= cur_b && i > gi(loop_ext, u0, -1) {
       loop_ext' = set_i(loop_ext, u0, i);
-    } else if op == 48 {
+    } else if op == IR_BR_IF {
       le1 = if u1 <= cur_b && i > gi(loop_ext, u1, -1) then set_i(loop_ext, u1, i) else loop_ext;
       if u2 <= cur_b && i > gi(le1, u2, -1) {
         loop_ext' = set_i(le1, u2, i);
       } else {
         loop_ext' = le1;
       };
-    } else if op == 49 {
+    } else if op == IR_SWITCH {
       im = gi(fn.imm, i, 0);
       le1 = if u1 <= cur_b && i > gi(loop_ext, u1, -1) then set_i(loop_ext, u1, i) else loop_ext;
       loop_ext' = loop k {
@@ -194,7 +256,7 @@ local compute_intervals(fn: IrFunc) -> { ends: [int], call_pfx: [int], out_stack
     initial .ee = scan.ends;
     while i < n;
     e0 = gi(ee, i, i);
-    phi_min = if gi(fn.ops, i, 0) == 4 then gi(meta.blk_phi_end, gi(fn.blk, i, 0), e0) else e0;
+    phi_min = if gi(fn.ops, i, 0) == IR_BLOCK_PARAM then gi(meta.blk_phi_end, gi(fn.blk, i, 0), e0) else e0;
     e_cur = if phi_min > e0 then phi_min else e0;
     end_b = gi(fn.blk, e_cur, 0);
     ext = gi(hdr_end, end_b, -1);
@@ -275,14 +337,16 @@ local finish_regalloc(
   out_stack: int,
   max_live: int,
 ) -> RegAllocResult {
-  cgprs = collect_callee(g_used, 10, false);
-  cfps = collect_callee(f_used, 8, true);
-  out_stack_bytes = (out_stack * 8 + 15) div 16 * 16;
+  cgprs = collect_callee(g_used, GPR_CALLEE_COUNT, false);
+  cfps = collect_callee(f_used, FP_CALLEE_COUNT, true);
+  out_stack_bytes = (out_stack * A64_WORD_BYTES + STACK_ALIGN_MASK) div A64_STACK_ALIGN * A64_STACK_ALIGN;
   fp_lr_off = out_stack_bytes;
-  save_gpr_off = fp_lr_off + 16;
-  save_fp_off = save_gpr_off + cgprs.len * 8;
-  spill_base_off = save_fp_off + cfps.len * 8;
-  frame_bytes = (spill_base_off + spills * 8 + 15) div 16 * 16;
+  save_gpr_off = fp_lr_off + A64_STACK_ALIGN;
+  save_fp_off = save_gpr_off + cgprs.len * A64_WORD_BYTES;
+  spill_base_off = save_fp_off + cfps.len * A64_WORD_BYTES;
+  frame_bytes = (spill_base_off + spills * A64_WORD_BYTES + STACK_ALIGN_MASK)
+    div A64_STACK_ALIGN
+    * A64_STACK_ALIGN;
   RegAllocResult(
     vreg_phys: vphys,
     vreg_is_fp: vis_fp,
@@ -328,16 +392,16 @@ local alloc_spill_slot(rel_fs: [int], rel_ft: int, bhead: [int], snext: [int], s
 arm64_regalloc_cfg(fn: IrFunc) -> RegAllocResult {
   n = fn.ops.len;
   iv = compute_intervals(fn);
-  gpr_cc = if fn.max_gpr < 10 then fn.max_gpr else 10;
-  fp_cc = if fn.max_fp < 8 then fn.max_fp else 8;
+  gpr_cc = if fn.max_gpr < GPR_CALLEE_COUNT then fn.max_gpr else GPR_CALLEE_COUNT;
+  fp_cc = if fn.max_fp < FP_CALLEE_COUNT then fn.max_fp else FP_CALLEE_COUNT;
   st = loop i {
     initial .vphys: [int] = [];
     initial .vis_fp: [int] = [];
     initial .vspill: [int] = [];
-    initial g_end = fill_i(17, -1);
-    initial .g_used = fill_i(17, 0);
-    initial f_end = fill_i(21, -1);
-    initial .f_used = fill_i(21, 0);
+    initial g_end = fill_i(IR_MAX_GPR_BUDGET, -1);
+    initial .g_used = fill_i(IR_MAX_GPR_BUDGET, 0);
+    initial f_end = fill_i(IR_MAX_FP_BUDGET, -1);
+    initial .f_used = fill_i(IR_MAX_FP_BUDGET, 0);
     initial fslots: [int] = [];
     initial ftop = 0;
     initial bhead = fill_i(n, -1);
