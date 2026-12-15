@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use zed_codegen::{LinkConfig, OptLevel, link_executable};
 use zed_hash::Hasher;
@@ -447,33 +446,26 @@ pub(crate) fn bootstrap_and_install_stage2(
 ) -> Result<(), PureZedBeError> {
     let stage_tmp = TempDirGuard::in_base("stage2_build", cache_dir, 64)?;
     let obj_tmp = TempDirGuard::new("stage2_obj")?;
-    let s2_obj = obj_tmp.dir.join("stage2.o");
-    let entry = ws_root.join("stage1_driver/main.zed");
-    link::invoke_hermetic_emit_obj(stage1_bin, ws_root, &entry, &s2_obj)?;
     let entry_c = stage_tmp.dir.join("s2_cli_entry.c");
     fs::write(
         &entry_c,
         "#include <stdint.h>\nextern void s1_init_argv(int argc, char **argv);\nextern int64_t zed_main(int64_t m);\nint main(int argc, char **argv) { s1_init_argv(argc, argv); return (int)zed_main(0); }\n",
     )
     .map_err(be_io)?;
+    let s2_obj = obj_tmp.dir.join("stage2.o");
     let tmp_exe = stage_tmp.dir.join("stage2");
-    let mut cmd = Command::new("cc");
-    cmd.args([
-        "-O2",
-        "-std=c99",
-        "-no-pie",
-        "-fno-strict-aliasing",
-        "-Wl,--build-id=none",
-    ]);
-    if config.linker == zed_codegen::LinkerKind::Lld {
-        cmd.arg("-fuse-ld=lld");
+    super::fixpoint::build_bootstrap_stage_exe(
+        stage1_bin, ws_root, rt_shim, &entry_c, &s2_obj, &tmp_exe, config,
+    )?;
+    if config.verify_stage3_fixpoint {
+        let s3_obj = obj_tmp.dir.join("stage3.o");
+        let s3_exe = stage_tmp.dir.join("stage3");
+        super::fixpoint::build_bootstrap_stage_exe(
+            &tmp_exe, ws_root, rt_shim, &entry_c, &s3_obj, &s3_exe, config,
+        )?;
+        let att = super::fixpoint::attest_stage2_stage3_files(&tmp_exe, &s3_exe)?;
+        super::fixpoint::write_fixpoint_attestation_sidecar(final_bin, &att)?;
     }
-    cmd.args([entry_c.as_path(), rt_shim, s2_obj.as_path()])
-        .arg("-o")
-        .arg(&tmp_exe);
-    link::run_tool_checked(&mut cmd)?;
-    link::strip_elf_binary(&tmp_exe)?;
-    link::audit_standalone_elf_file(&tmp_exe, None, true)?;
     install_verified_cached_binary_io(&tmp_exe, final_bin).map_err(be_io)
 }
 

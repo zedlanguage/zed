@@ -278,3 +278,182 @@ fn egraph_fusion_reemits_ddg_after_inlining_unpacking_and_propagates_errors() ->
     );
     Ok(())
 }
+
+#[test]
+fn rec_dp_ddg_reemit_and_trailing_pass_error_edges() -> TestRes {
+    let dp_src = "fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) };\n\
+        sum_up(n: int) -> int = loop { initial .i: int = 0; initial .s: int = 0; while i < n; i' = i + 1; s' = s + i; }.s;\n\
+        main() -> int = fib(8) + sum_up(4);\n";
+    let dp_u = compile_off("o17_dp_ddg.zed", dp_src)?;
+    let mut dp_mod = residual_of(&dp_u)?;
+    crate::ddg_emit::emit_module_ddg_ranks(&mut dp_mod, &dp_u.interner)?;
+    assert!(!dp_mod.ddg_ranks.is_empty());
+    let mut dp_rc = zed_zir::plan_module_rc(&dp_mod)?;
+    let mut dp_rep = MiddleEndReport::default();
+    guard::run_rec_dp_pass(&mut dp_mod, &mut dp_rc, &dp_u.interner, true, &mut dp_rep)?;
+    assert!(dp_rep.rec_dp_lowered >= 1);
+
+    let unit = compile_off("o17_trail_err.zed", "main() -> int = 1 + 2;\n")?;
+    let valid = residual_of(&unit)?;
+    let rc_base = zed_zir::plan_module_rc(&valid)?;
+    let mut no_eg = validate_strategy_for_mode(
+        OptStrategyMode::R7EGraphSpeed,
+        MiddleEndLevel::Release,
+        host_target_kind(),
+    )?;
+    no_eg.run_egraph = false;
+
+    let mut bad_stream = broken(valid.clone())?;
+    let mut rc_s = rc_base.clone();
+    let mut rep_s = MiddleEndReport::default();
+    let _ = guard::run_reactive_and_stream_passes(
+        &mut bad_stream,
+        &mut rc_s,
+        &unit.interner,
+        &mut rep_s,
+    );
+
+    let mut bad_eg = broken(valid)?;
+    let mut rc_e = rc_base;
+    let mut rep_e = MiddleEndReport::default();
+    assert!(
+        run_egraph_and_fusion_passes(
+            &mut bad_eg,
+            &mut rc_e,
+            &unit.interner,
+            &no_eg,
+            false,
+            &mut rep_e
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn middle_end_and_pure_zed_cache_error_propagation_edges() -> TestRes {
+    use crate::oracle::TempDirGuard;
+    use crate::pure_zed_be::{PureZedConfig, cache};
+    use std::fs;
+    use std::path::Path;
+
+    let unit = compile_off("o17_err_edges.zed", "main() -> int = 1 + 2;\n")?;
+    let base = residual_of(&unit)?;
+
+    // Trigger validate_cryptosafe_entries Err path in run_unsupported_table_path.
+    let mut bad_cs = base.clone();
+    bad_cs.cryptosafe_funcs.push(FuncId(9999));
+    let rep_cs = MiddleEndReport {
+        level: MiddleEndLevel::Release,
+        ..MiddleEndReport::default()
+    };
+    assert!(
+        run_unsupported_table_path(
+            &bad_cs,
+            &unit.interner,
+            "cryptosafe_funcs",
+            MiddleEndLevel::Release,
+            rep_cs,
+        )
+        .is_err()
+    );
+
+    // Trigger optimize_and_check Err path in optimize_residual_with_certs.
+    let bad_mod = broken(base)?;
+    assert!(optimize_residual_with_certs(&bad_mod, &unit.interner, MiddleEndLevel::Debug).is_err());
+
+    // Trigger run_rec_dp_pass Err path (line 452) by skipping cross_fn_fuse_pass via a
+    // non-fib cryptosafe_funcs entry while leaving an invalid module entry for post-pass RC.
+    let dp_u = compile_off(
+        "o17_rec_dp_err.zed",
+        "fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) };\n\
+         main() -> int = fib(6);\n",
+    )?;
+    let mut bad_dp = residual_of(&dp_u)?;
+    bad_dp.cryptosafe_funcs.push(FuncId(999));
+    bad_dp.entry = Some(FuncId(999));
+    let mut rc_dp = zed_zir::plan_module_rc(&residual_of(&dp_u)?)?;
+    let sched = validate_strategy_for_mode(
+        OptStrategyMode::R7EGraphSpeed,
+        MiddleEndLevel::Release,
+        host_target_kind(),
+    )?;
+    let mut rep_dp = MiddleEndReport::default();
+    assert!(
+        run_egraph_and_fusion_passes(
+            &mut bad_dp,
+            &mut rc_dp,
+            &dp_u.interner,
+            &sched,
+            true,
+            &mut rep_dp,
+        )
+        .is_err()
+    );
+
+    // Trigger compute_module_proof_unlocks Err (line 393) via duplicate Tier3Hyperplane
+    // schedule_id on a valid zero-rewrite module (passes validate_module, optimize_and_check,
+    // and run_egraph_and_fusion_passes with needs_rc == false, then fails check_ddg_rank_dag).
+    let hp_u = compile_off(
+        "o17_dup_hp.zed",
+        "@cryptosafe\nkeep(x: int, y: int) -> int = x - y;\nmain() -> int = 42;\n",
+    )?;
+    let mut bad_hp = residual_of(&hp_u)?;
+    assert!(bad_hp.ddg_ranks.len() >= 2);
+    bad_hp.ddg_ranks[0].edge_rank = zed_zir::DdgEdgeRank::Tier3Hyperplane { schedule_id: 7 };
+    bad_hp.ddg_ranks[1].edge_rank = zed_zir::DdgEdgeRank::Tier3Hyperplane { schedule_id: 7 };
+    let hp_err = optimize_residual_with_certs(&bad_hp, &hp_u.interner, MiddleEndLevel::Release)
+        .expect_err("duplicate Tier3Hyperplane schedule_id must fail at proof unlocks");
+    assert!(
+        hp_err.to_string().contains("hyperplane")
+            || hp_err.to_string().contains("strategy")
+            || hp_err.to_string().contains("schedule"),
+        "{hp_err}"
+    );
+
+    // Trigger cache.rs error-propagation & edge regions (including read_dir Err on regular files).
+    let tmp = TempDirGuard::new("pz_cache_err_edges")?;
+    let cfg = PureZedConfig::default();
+    let not_a_dir = tmp.dir.join("regular_file");
+    fs::write(&not_a_dir, "x")?;
+    assert!(cache::copy_tree_io(&tmp.dir.join("missing_src"), &tmp.dir.join("dst")).is_err());
+    assert!(cache::copy_tree_io(&not_a_dir, &tmp.dir.join("dst_file")).is_err());
+    let bad_fp_root = tmp.dir.join("bad_fp_root");
+    fs::create_dir_all(bad_fp_root.join("zed/selfhost"))?;
+    fs::write(bad_fp_root.join("zed/selfhost/span"), "not-a-dir")?;
+    assert!(cache::compute_pure_zed_compiler_fingerprint(&bad_fp_root).is_err());
+    assert!(
+        cache::build_and_install_stage1(
+            &tmp.dir.join("missing_ws"),
+            &tmp.dir,
+            &tmp.dir.join("s1_out"),
+            &cfg,
+        )
+        .is_err()
+    );
+    assert!(
+        cache::bootstrap_and_install_stage2(
+            Path::new("/bin/false"),
+            &tmp.dir,
+            &tmp.dir.join("missing_shim.c"),
+            &tmp.dir,
+            &tmp.dir.join("s2_out"),
+            &cfg,
+        )
+        .is_err()
+    );
+    assert!(
+        cache::bootstrap_and_install_stage2(
+            Path::new("/bin/false"),
+            &tmp.dir,
+            &tmp.dir.join("missing_shim.c"),
+            &not_a_dir,
+            &tmp.dir.join("s2_out"),
+            &cfg,
+        )
+        .is_err()
+    );
+    let _caps = cache::stage1_port_caps_scoped(&[Path::new("/")], &[Path::new("/")]);
+    assert!(!cache::is_executable_file(&tmp.dir.join("no_such_bin")));
+    Ok(())
+}

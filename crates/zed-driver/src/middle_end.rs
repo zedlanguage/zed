@@ -7,6 +7,7 @@ mod egraph_newton;
 pub mod egraph_pass;
 mod egraph_subdag;
 mod guard;
+pub mod pass_cert;
 pub mod reactive_pass;
 pub mod reactive_remarks;
 pub mod reuse_fuse_pass;
@@ -479,7 +480,7 @@ fn run_egraph_and_fusion_passes(
     needs_rc |= zed_opt::inline_small_leaf_calls(opt).calls_inlined > 0;
     let had_ddg = !opt.ddg_ranks.is_empty();
     needs_rc |= zed_opt::unpack_theta_aggregate_state_validated(opt).slots_unpacked > 0;
-    needs_rc |= run_wave_o8_and_loop_nest_passes(opt, report);
+    needs_rc |= run_wave_o8_and_loop_nest_passes(opt, report)?;
     report.ml = crate::ml_pass::run_ml_pushdown_planners(opt);
     if needs_rc {
         if had_ddg || !opt.ddg_ranks.is_empty() {
@@ -491,9 +492,8 @@ fn run_egraph_and_fusion_passes(
 }
 
 #[cfg(test)]
-#[path = "middle_end_tests.rs"]
-mod tests;
-
-#[cfg(test)]
 #[path = "middle_end_o17_tests.rs"]
 mod o17_tests;
+#[cfg(test)]
+#[path = "middle_end_tests.rs"]
+mod tests;

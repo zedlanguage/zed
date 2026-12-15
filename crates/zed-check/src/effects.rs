@@ -47,7 +47,9 @@ use crate::env::{TypeEnv, TypedUnit};
 use crate::ports::PortDirection;
 
 pub use self::cryptosafe::{
-    E_CRYPTOSAFE_SECRET_INDEX, E_CRYPTOSAFE_SECRET_LOOP, E_CRYPTOSAFE_UNBOUNDED_INT,
+    E_CRYPTOSAFE_SECRET_ALLOC, E_CRYPTOSAFE_SECRET_DIV, E_CRYPTOSAFE_SECRET_FLOAT,
+    E_CRYPTOSAFE_SECRET_FOREIGN, E_CRYPTOSAFE_SECRET_INDEX, E_CRYPTOSAFE_SECRET_LOOP,
+    E_CRYPTOSAFE_SECRET_PORT, E_CRYPTOSAFE_UNBOUNDED_INT,
 };
 pub use self::dead_branch::{DeadBranchEntry, DeadBranchReason, DeadBranchTable};
 pub use self::facts::{EffectFact, FactSummary};
@@ -82,6 +84,7 @@ pub(crate) fn infer_unit_effects(
     idempotent_wire::check_unit_idempotent_contracts(env, ast, top_decls, resolved, interner);
     cryptosafe::check_cryptosafe_int_width(env, ast, top_decls, resolved, interner);
     cryptosafe::check_cryptosafe_secret_leaks(env, ast, top_decls, resolved, interner);
+    cryptosafe::check_cryptosafe_sec73(env, ast, top_decls, resolved, interner);
     memoized::check_memoized_decls(env, ast, top_decls, resolved, interner);
 }
 

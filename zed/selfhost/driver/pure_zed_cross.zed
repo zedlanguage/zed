@@ -252,3 +252,26 @@ render_cross_build_json(out: CrossBuildOutput) -> Utf8String {
   );
   json_finish(json_end_obj(w3))
 }
+
+/// Returns `true` when [name] is a dynamic host input field that forbids static cross-target replay
+/// (`TOOL-03`).
+is_dynamic_cross_input_field(name: Utf8String) -> bool = name == "args"
+  || name == "stdin"
+  || name == "env"
+  || name == "files"
+  || name == "clock"
+  || name == "socket"
+  || name == "process"
+  || name == "net"
+  || name == "random";
+
+/// Fail-closed eligibility guard for cross-target static replay (`TOOL-03`).
+cross_replay_allows(
+  has_foreign: bool,
+  field_names: [Utf8String],
+) -> bool = if has_foreign then false else loop i {
+  initial .ok = true;
+  while i < field_names.len;
+  name = field_names[i] else #outOfBounds -> "";
+  ok' = ok && !is_dynamic_cross_input_field(name);
+}.ok;

@@ -322,7 +322,7 @@ ddg_classify_node_edge(
   }
 }
 
-/// Upgrades a loop-free recursive [TerminationCert] to `#recursiveWithLoops` when post-opt ZIR synthesized
+/// Upgrades a loop-free recursive `TerminationCert` to `#recursiveWithLoops` when post-opt ZIR synthesized
 /// bounded `Theta` loops (e.g. `rec_dp/lower_nd` slab wavefronts) inside the SCC.
 ///
 /// Mirrors `ddg_emit_rec::upgrade_rec_cert_with_thetas`.

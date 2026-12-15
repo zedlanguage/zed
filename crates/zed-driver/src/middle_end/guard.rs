@@ -7,6 +7,7 @@ use zed_intern::Interner;
 use zed_opt::{OptError, PipelineOptConfig};
 use zed_zir::{AliasClass, ZirModule, validate_module};
 
+use super::pass_cert::{MiddleEndPassKind, certify_and_verify_middle_end_pass};
 use super::{MiddleEndReport, OptimizedModule, Optimizer};
 use crate::DriverError;
 use crate::oracle_opt::{check_r3_opt_audit, plan_and_verify_opt_rc};
@@ -105,6 +106,13 @@ pub(super) fn run_ad_opt_pass(
         + ad_out.stats.tuple_projections_folded
         + ad_out.stats.dead_nodes_eliminated;
     ad_out.module.ad_sites.retain(|s| !s.lowered);
+    certify_and_verify_middle_end_pass(
+        MiddleEndPassKind::AdOpt,
+        module,
+        &ad_out.module,
+        report.ad_nodes_eliminated,
+    )?;
+    report.cert_steps += 1;
     Ok(Some(ad_out.module))
 }
 
@@ -143,12 +151,20 @@ pub(super) fn run_rec_dp_pass(
     if !allow_rec_transform {
         return Ok(());
     }
+    let before = opt.clone();
     let cfg = zed_opt::RecDpConfig::default();
     let stats = match zed_opt::rec_dp_module(opt, interner, &cfg) {
         Ok(v) => v,
         Err(e) => return Err(DriverError::Runtime(format!("rec_dp failed: {e}"))),
     };
     if stats.funcs_lowered > 0 {
+        certify_and_verify_middle_end_pass(
+            MiddleEndPassKind::RecDp,
+            &before,
+            opt,
+            stats.funcs_lowered,
+        )?;
+        report.cert_steps += 1;
         report.rec_dp_lowered += stats.funcs_lowered;
         report.rec_dp_wavefronts += stats.wavefront_lowered;
         if !opt.ddg_ranks.is_empty() {
@@ -162,27 +178,39 @@ pub(super) fn run_rec_dp_pass(
 pub(super) fn run_wave_o8_and_loop_nest_passes(
     opt: &mut ZirModule,
     report: &mut MiddleEndReport,
-) -> bool {
+) -> Result<bool, DriverError> {
     let rs = zed_opt::sroa_loop_records_validated(opt);
     let gs = zed_opt::split_gamma_tuples_validated(opt);
     report.gamma_tuples_split = gs.gammas_split;
+    let before_o8 = opt.clone();
     let (gr, tl) = zed_opt::run_wave_o8_passes(opt);
     let ad = zed_opt::propagate_interproc_arr_domains_validated(opt);
     report.gamma_facts_refined = gr.facts_refined;
     report.theta_licm_hoisted = tl.nodes_hoisted;
+    let o8_changes = gr.facts_refined + tl.nodes_hoisted;
+    if o8_changes > 0 {
+        certify_and_verify_middle_end_pass(MiddleEndPassKind::WaveO8, &before_o8, opt, o8_changes)?;
+        report.cert_steps += 1;
+    }
     let ln = zed_opt::optimize_loop_nests(opt, zed_opt::OptLevel::Release);
     report.nested_reductions_hoisted = ln.report.nested_reductions_hoisted;
     report.iv_mod_strength_reduced = ln.report.iv_mod_strength_reduced;
     report.vectorized_loops += ln.report.data_parallel_loops + ln.report.simd_reduction_loops;
     if ln.report.changed {
+        let ln_changes = ln.report.nested_reductions_hoisted
+            + ln.report.iv_mod_strength_reduced
+            + ln.report.data_parallel_loops
+            + ln.report.simd_reduction_loops;
+        certify_and_verify_middle_end_pass(
+            MiddleEndPassKind::LoopNest,
+            opt,
+            &ln.module,
+            ln_changes.max(1),
+        )?;
+        report.cert_steps += 1;
         *opt = ln.module;
     }
-    rs.changed()
-        | ad.changed()
-        | (gs.gammas_split > 0)
-        | (gr.facts_refined > 0)
-        | (tl.nodes_hoisted > 0)
-        | ln.report.changed
+    Ok(rs.changed() | ad.changed() | (gs.gammas_split > 0) | (o8_changes > 0) | ln.report.changed)
 }
 pub(super) fn run_contify_scc_pass(
     opt: &mut ZirModule,

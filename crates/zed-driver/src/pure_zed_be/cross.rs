@@ -225,6 +225,7 @@ pub fn build_cross_target_with_session(
     let (bytes, exit_code) = if let Some(bytes) = real_wasi {
         (bytes, 0)
     } else {
+        super::fixpoint::ensure_cross_replay_eligible(unit, config.triple)?;
         let (stdout_b, stderr_b, exit_code) = eval_cross_program_payload(unit, entry_abi, config)?;
         let ident = derive_codesign_ident(entry_file);
         let bytes = session.link_program(config.triple, &stdout_b, &stderr_b, exit_code, &ident)?;

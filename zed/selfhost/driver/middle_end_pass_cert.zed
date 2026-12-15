@@ -1,0 +1,98 @@
+//! Deterministic structural and digest certificate emission and fail-closed replay for auxiliary middle-end
+//! passes (`ad_opt`, `rec_dp`, `wave_o8`, `loop_nest`).
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/pass_cert.rs
+
+/// Auxiliary middle-end pass covered by [MiddleEndPassCert].
+type MiddleEndPassKind = #adOpt | #recDp | #waveO8 | #loopNest;
+
+/// Deterministic structural and hash-bound certificate for one middle-end pass.
+struct MiddleEndPassCert {
+  pass: MiddleEndPassKind,
+  before_hash: int,
+  after_hash: int,
+  before_funcs: int,
+  after_funcs: int,
+  entry_preserved: bool,
+  changes: int,
+  digest: int,
+}
+
+/// Stable numeric domain tag for [pass].
+pass_kind_tag(pass: MiddleEndPassKind) -> int = match pass {
+  #adOpt -> 1,
+  #recDp -> 2,
+  #waveO8 -> 3,
+  #loopNest -> 4,
+};
+
+/// Canonical stable pass name for [pass].
+pass_kind_name(pass: MiddleEndPassKind) -> Utf8String = match pass {
+  #adOpt -> "ad_opt",
+  #recDp -> "rec_dp",
+  #waveO8 -> "wave_o8",
+  #loopNest -> "loop_nest",
+};
+
+/// Deterministic mixing step for selfhost pass certificate digests.
+local mix_cert(acc: int, v: int) -> int = bitXor(acc * 1099511628211, v);
+
+/// Computes the deterministic binding digest for [cert].
+compute_pass_cert_digest(cert: MiddleEndPassCert) -> int {
+  h0 = mix_cert(1469598103934665603, pass_kind_tag(cert.pass));
+  h1 = mix_cert(h0, if cert.entry_preserved then 1 else 0);
+  h2 = mix_cert(h1, cert.before_hash);
+  h3 = mix_cert(h2, cert.after_hash);
+  h4 = mix_cert(h3, cert.before_funcs);
+  h5 = mix_cert(h4, cert.after_funcs);
+  mix_cert(h5, cert.changes)
+}
+
+/// Emits a certified [MiddleEndPassCert] for a pass transition.
+emit_middle_end_pass_cert(
+  pass: MiddleEndPassKind,
+  before_hash: int,
+  after_hash: int,
+  before_funcs: int,
+  after_funcs: int,
+  before_has_entry: bool,
+  after_has_entry: bool,
+  changes: int,
+) -> MiddleEndPassCert {
+  entry_preserved = before_has_entry == after_has_entry;
+  base = MiddleEndPassCert(
+    pass:,
+    before_hash:,
+    after_hash:,
+    before_funcs:,
+    after_funcs:,
+    entry_preserved:,
+    changes:,
+    digest: 0,
+  );
+  base with { digest = compute_pass_cert_digest(base) }
+}
+
+/// Fail-closed replay verifier for [MiddleEndPassCert].
+verify_middle_end_pass_cert(
+  cert: MiddleEndPassCert,
+  before_hash: int,
+  after_hash: int,
+  before_funcs: int,
+  after_funcs: int,
+  before_has_entry: bool,
+  after_has_entry: bool,
+) -> #ok | #err(Utf8String) {
+  name = pass_kind_name(cert.pass);
+  if !cert.entry_preserved || before_has_entry != after_has_entry {
+    #err("middle-end pass `" ++ name ++ "` certificate failed: entry point not preserved")
+  } else if cert.before_funcs != before_funcs || cert.after_funcs != after_funcs {
+    #err("middle-end pass `" ++ name ++ "` certificate failed: function count mismatch")
+  } else if cert.before_hash != before_hash {
+    #err("middle-end pass `" ++ name ++ "` certificate failed: before-module hash mismatch")
+  } else if cert.after_hash != after_hash {
+    #err("middle-end pass `" ++ name ++ "` certificate failed: after-module hash mismatch")
+  } else if cert.digest != compute_pass_cert_digest(cert) {
+    #err("middle-end pass `" ++ name ++ "` certificate failed: digest tamper detected")
+  } else { #ok }
+}

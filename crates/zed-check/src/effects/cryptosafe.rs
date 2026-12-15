@@ -12,12 +12,19 @@
 mod callee;
 #[path = "cryptosafe_leak.rs"]
 mod leak;
+#[path = "cryptosafe_sec73.rs"]
+mod sec73;
 #[path = "cryptosafe_width.rs"]
 mod width;
 use self::callee::{or_secret_def_raw, propagate_secret_defs};
 pub(super) use self::leak::check_cryptosafe_secret_leaks;
 pub use self::leak::{E_CRYPTOSAFE_SECRET_INDEX, E_CRYPTOSAFE_SECRET_LOOP};
 use self::leak::{expr_secret_mask, push_crypto_expr_children, record_expr_crypto_sites};
+pub(super) use self::sec73::check_cryptosafe_sec73;
+pub use self::sec73::{
+    E_CRYPTOSAFE_SECRET_ALLOC, E_CRYPTOSAFE_SECRET_DIV, E_CRYPTOSAFE_SECRET_FLOAT,
+    E_CRYPTOSAFE_SECRET_FOREIGN, E_CRYPTOSAFE_SECRET_PORT,
+};
 pub use self::width::E_CRYPTOSAFE_UNBOUNDED_INT;
 pub(super) use self::width::check_cryptosafe_int_width;
 
