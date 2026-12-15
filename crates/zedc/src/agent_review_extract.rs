@@ -102,9 +102,7 @@ pub(crate) fn extract_module_spec_from_unit(
             fn_slots.push((sp.start.as_usize(), sp.end.as_usize(), spec));
         }
     }
-    if fn_slots.windows(2).any(|w| w[0].0 > w[1].0) {
-        fn_slots.sort_unstable_by_key(|(lo, _, _)| *lo);
-    }
+    fn_slots.sort_unstable_by_key(|(lo, _, _)| *lo);
     attribute_ast_body_facts(unit, source_len, &mut fn_slots);
 
     let mut all_caps = BTreeSet::new();
