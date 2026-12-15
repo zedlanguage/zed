@@ -275,17 +275,39 @@ rec_match_scrut_self(n: int[0..]) -> int = {
 };
 
 @cost(O(n))
+rec_early_if_ok(n: int[0..]) -> int = {
+  if n <= 0 {
+    return 0;
+  };
+  rec_early_if_ok(n - 1)
+};
+
+@cost(O(n))
+rec_early_match_ok(n: int[0..]) -> int = {
+  match n {
+    0 -> { return 0; },
+    _ -> 0,
+  };
+  rec_early_match_ok(n - 1)
+};
+
+@cost(O(n))
 mut_a(n: int[0..]) -> int = if n <= 0 { 0 } else { mut_b(n - 1) };
 
 @cost(O(n))
 mut_b(n: int[0..]) -> int = if n <= 0 { 1 } else { mut_a(n - 1) };
 
 @cost(O(n))
-rich_ast_callees(xs: [int], n: int[0..=10]) -> int = {
+rich_ast_callees(xs: [int], mp: Map(int, int), n: int[0..=10]) -> int = {
   @pure
   helper_local(v: int) -> int = v + 1;
   r = { a: ov_step(x: n), b: n.ov_step() };
   r2 = r with { a = helper_local(n) };
+  _wf = n with myFacet(ov_step(n));
+  _wo = n without myFacet(ov_step(n));
+  _pb = (n > 0) &&& (n < 10);
+  _an = @note (n + 1);
+  _rm = mp as k -> v into k -> v >< (+);
   _tp = (n, ov_step(n));
   _lp = loop { break; };
   _st = { 1, 2 };
