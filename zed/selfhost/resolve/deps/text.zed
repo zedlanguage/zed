@@ -9,6 +9,42 @@
 
 import resolve.deps.arr.{get_str};
 
+local TX_TAB = 9;
+
+local TX_LF = 10;
+
+local TX_VTAB = 11;
+
+local TX_FF = 12;
+
+local TX_CR = 13;
+
+local TX_SPACE = 32;
+
+local TX_ZERO = 48;
+
+local TX_NINE = 57;
+
+local TX_UPPER_A = 65;
+
+local TX_UPPER_Z = 90;
+
+local TX_LOWER_A = 97;
+
+local TX_LOWER_Z = 122;
+
+local TX_DEC_RADIX = 10;
+
+local TX_DEC_MAX_DIGIT = 9;
+
+local TX_BYTE_MASK = 255;
+
+local TX_NIBBLE_SHIFT = 4;
+
+local TX_NIBBLE_MASK = 15;
+
+local TX_HEX_LOWER_OFF = 87;
+
 /// Reads byte [i] of [s], returning `-1` when out of bounds.
 ///
 /// ## Params
@@ -26,7 +62,12 @@ str_byte(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> -1;
 ///
 /// ## Returns
 /// `true` for ASCII whitespace bytes.
-is_ascii_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12;
+is_ascii_ws(b: int) -> bool = b == TX_SPACE
+  || b == TX_TAB
+  || b == TX_LF
+  || b == TX_CR
+  || b == TX_VTAB
+  || b == TX_FF;
 
 /// Returns `true` iff ASCII byte [b] is a lowercase letter `'a'..='z'`.
 ///
@@ -35,7 +76,7 @@ is_ascii_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13 || b == 11
 ///
 /// ## Returns
 /// `true` when `97 <= b <= 122`.
-is_ascii_lower(b: int) -> bool = b >= 97 && b <= 122;
+is_ascii_lower(b: int) -> bool = b >= TX_LOWER_A && b <= TX_LOWER_Z;
 
 /// Returns `true` iff ASCII byte [b] is an uppercase letter `'A'..='Z'`.
 ///
@@ -44,7 +85,7 @@ is_ascii_lower(b: int) -> bool = b >= 97 && b <= 122;
 ///
 /// ## Returns
 /// `true` when `65 <= b <= 90`.
-is_ascii_upper(b: int) -> bool = b >= 65 && b <= 90;
+is_ascii_upper(b: int) -> bool = b >= TX_UPPER_A && b <= TX_UPPER_Z;
 
 /// Returns `true` iff ASCII byte [b] is a decimal digit `'0'..='9'`.
 ///
@@ -53,7 +94,7 @@ is_ascii_upper(b: int) -> bool = b >= 65 && b <= 90;
 ///
 /// ## Returns
 /// `true` when `48 <= b <= 57`.
-is_ascii_digit(b: int) -> bool = b >= 48 && b <= 57;
+is_ascii_digit(b: int) -> bool = b >= TX_ZERO && b <= TX_NINE;
 
 /// Returns `true` iff ASCII byte [b] is alphabetic (`'a'..='z'` or `'A'..='Z'`).
 ///
@@ -236,11 +277,11 @@ int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
     initial rem = mag;
     initial .acc = "";
     while rem > 0;
-    d = rem mod 10;
+    d = rem mod TX_DEC_RADIX;
     // Clamp ensures static scalar interval `48..=57`.
-    cp = if d >= 0 && d <= 9 then 48 + d else 48;
+    cp = if d >= 0 && d <= TX_DEC_MAX_DIGIT then TX_ZERO + d else TX_ZERO;
     acc' = from_codepoint(cp) ++ acc;
-    rem' = rem div 10;
+    rem' = rem div TX_DEC_RADIX;
   }.acc;
   if neg then "-" ++ digits else digits
 };
@@ -253,11 +294,13 @@ int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
 /// ## Returns
 /// Two-character lowercase hexadecimal string.
 byte_hex(b: int) -> Utf8String {
-  clamped = bitAnd(b, 255);
-  hi = shr(clamped, 4);
-  lo = bitAnd(clamped, 15);
-  c_hi = if hi >= 0 && hi <= 9 then 48 + hi else if hi >= 10 && hi <= 15 then 87 + hi else 48;
-  c_lo = if lo >= 0 && lo <= 9 then 48 + lo else if lo >= 10 && lo <= 15 then 87 + lo else 48;
+  clamped = bitAnd(b, TX_BYTE_MASK);
+  hi = shr(clamped, TX_NIBBLE_SHIFT);
+  lo = bitAnd(clamped, TX_NIBBLE_MASK);
+  c_hi = if hi >= 0 && hi <= TX_DEC_MAX_DIGIT then TX_ZERO + hi else if hi >= TX_DEC_RADIX
+    && hi <= TX_NIBBLE_MASK then TX_HEX_LOWER_OFF + hi else TX_ZERO;
+  c_lo = if lo >= 0 && lo <= TX_DEC_MAX_DIGIT then TX_ZERO + lo else if lo >= TX_DEC_RADIX
+    && lo <= TX_NIBBLE_MASK then TX_HEX_LOWER_OFF + lo else TX_ZERO;
   from_codepoint(c_hi) ++ from_codepoint(c_lo)
 }
 

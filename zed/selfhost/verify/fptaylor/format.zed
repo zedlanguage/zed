@@ -9,6 +9,75 @@ import num.rat.{Rat, rat_cmp, rat_div, rat_is_zero, rat_neg, rat_sub, rat_zero};
 
 import verify.codec_int.{int_abs, int_bit_len, rat_den_zed, rat_from_zed, rat_new_zed, rat_num_zed, safe_shl};
 
+/// Named constant `FMT_U16_MAX`.
+local FMT_U16_MAX = 65535;
+
+/// Named constant `FMT_F16_PREC`.
+local FMT_F16_PREC = 11;
+
+/// Named constant `FMT_BF16_PREC`.
+local FMT_BF16_PREC = 8;
+
+/// Named constant `FMT_F32_PREC`.
+local FMT_F32_PREC = 24;
+
+/// Named constant `FMT_F64_PREC`.
+local FMT_F64_PREC = 53;
+
+/// Named constant `FMT_F16_SUBNORM_EXP`.
+local FMT_F16_SUBNORM_EXP = 25;
+
+/// Named constant `FMT_BF16_SUBNORM_EXP`.
+local FMT_BF16_SUBNORM_EXP = 134;
+
+/// Named constant `FMT_F32_SUBNORM_EXP`.
+local FMT_F32_SUBNORM_EXP = 150;
+
+/// Named constant `FMT_F64_SUBNORM_EXP`.
+local FMT_F64_SUBNORM_EXP = 1075;
+
+/// Named constant `FMT_F16_EMIN`.
+local FMT_F16_EMIN = -14;
+
+/// Named constant `FMT_F16_EMAX`.
+local FMT_F16_EMAX = 15;
+
+/// Named constant `FMT_BF16_EMIN`.
+local FMT_BF16_EMIN = -126;
+
+/// Named constant `FMT_BF16_EMAX`.
+local FMT_BF16_EMAX = 127;
+
+/// Named constant `FMT_F32_EMIN`.
+local FMT_F32_EMIN = -126;
+
+/// Named constant `FMT_F32_EMAX`.
+local FMT_F32_EMAX = 127;
+
+/// Named constant `FMT_F64_EMIN`.
+local FMT_F64_EMIN = -1022;
+
+/// Named constant `FMT_F64_EMAX`.
+local FMT_F64_EMAX = 1023;
+
+/// Named constant `FMT_EXACT_NUM_MAX_BITS`.
+local FMT_EXACT_NUM_MAX_BITS = 2048;
+
+/// Named constant `FMT_EXACT_DEN_MAX_BITS`.
+local FMT_EXACT_DEN_MAX_BITS = 2049;
+
+/// Named constant `FMT_CONT_16`.
+local FMT_CONT_16 = 16;
+
+/// Named constant `FMT_CONT_32`.
+local FMT_CONT_32 = 32;
+
+/// Named constant `FMT_CONT_64`.
+local FMT_CONT_64 = 64;
+
+/// Named constant `FMT_CONT_128`.
+local FMT_CONT_128 = 128;
+
 /// Optional integer result used for format exponents and bit-width derivations.
 ///
 /// ## Variants
@@ -61,7 +130,7 @@ type OptIntContainer = #none | #some(IntContainer);
 /// Sum clamped above at `65535`.
 u16_sat_add(a: int, b: int) -> int {
   s = a + b;
-  if s > 65535 then 65535 else s
+  if s > FMT_U16_MAX then FMT_U16_MAX else s
 }
 
 /// Constructs a signed `Fixed(int_bits, frac_bits)` descriptor.
@@ -119,7 +188,11 @@ fixed_format_total_bits(fmt: FixedFormat) -> int = u16_sat_add(fmt.int_bits, fmt
 fixed_format_is_valid(fmt: FixedFormat) -> bool {
   // Reject negative widths defensively in addition to the 1..=128 total-width bound.
   tot = fmt.int_bits + fmt.frac_bits;
-  fmt.int_bits >= 0 && fmt.frac_bits >= 0 && (!fmt.signed || fmt.int_bits >= 1) && tot >= 1 && tot <= 128
+  fmt.int_bits >= 0
+    && fmt.frac_bits >= 0
+    && (!fmt.signed || fmt.int_bits >= 1)
+    && tot >= 1
+    && tot <= FMT_CONT_128
 }
 
 /// Checks exact structural equality of two [FixedFormat] values [a] and [b].
@@ -162,10 +235,10 @@ fp_format_eq(a: FpFormat, b: FpFormat) -> bool = match a {
 /// ## Returns
 /// `#some(k)` for IEEE/bfloat formats, or `#none` for `#fmtExact` / `#fmtFixed`.
 fp_format_unit_roundoff_neg_exp2(fmt: FpFormat) -> OptInt = match fmt {
-  #fmtF16 -> #some(11),
-  #fmtBf16 -> #some(8),
-  #fmtF32 -> #some(24),
-  #fmtF64 -> #some(53),
+  #fmtF16 -> #some(FMT_F16_PREC),
+  #fmtBf16 -> #some(FMT_BF16_PREC),
+  #fmtF32 -> #some(FMT_F32_PREC),
+  #fmtF64 -> #some(FMT_F64_PREC),
   #fmtExact -> #none,
   #fmtFixed(_) -> #none,
 };
@@ -182,10 +255,10 @@ fp_format_unit_roundoff_neg_exp2(fmt: FpFormat) -> OptInt = match fmt {
 /// `#some(k)` for rounded formats, or `#none` for `#fmtExact`.
 fp_format_abs_error_neg_exp2(fmt: FpFormat) -> OptInt = match fmt {
   #fmtExact -> #none,
-  #fmtF16 -> #some(25),
-  #fmtBf16 -> #some(134),
-  #fmtF32 -> #some(150),
-  #fmtF64 -> #some(1075),
+  #fmtF16 -> #some(FMT_F16_SUBNORM_EXP),
+  #fmtBf16 -> #some(FMT_BF16_SUBNORM_EXP),
+  #fmtF32 -> #some(FMT_F32_SUBNORM_EXP),
+  #fmtF64 -> #some(FMT_F64_SUBNORM_EXP),
   #fmtFixed(f) -> #some(u16_sat_add(f.frac_bits, 1)),
 };
 
@@ -299,7 +372,7 @@ local int_trailing_zeros(n: int) -> int {
 local is_exact_binary_float(num: int, k: int, prec: int, e_min: int, e_max: int) -> bool {
   abs_n = int_abs(num);
   nb = int_bit_len(abs_n);
-  if nb > 2048 { false } else {
+  if nb > FMT_EXACT_NUM_MAX_BITS { false } else {
     // Compute unbiased exponent `e = floor(log2(|num / 2^k|))`.
     e = nb - 1 - k;
     if e > e_max { false } else {
@@ -333,16 +406,16 @@ is_exact_const_in_format(c: Rat, fmt: FpFormat) -> bool {
     // Every nonzero binary float or fixed-point value has denominator `2^k`.
     cden = rat_den_zed(c);
     db = int_bit_len(cden);
-    if db > 2049 { false } else {
+    if db > FMT_EXACT_DEN_MAX_BITS { false } else {
       k = db - 1;
       if cden != safe_shl(1, k) { false } else {
         cnum = rat_num_zed(c);
         match fmt {
           #fmtFixed(f) -> fixed_format_is_valid(f) && k <= f.frac_bits && in_fixed_range(c, f),
-          #fmtF16 -> is_exact_binary_float(cnum, k, 11, -14, 15),
-          #fmtBf16 -> is_exact_binary_float(cnum, k, 8, -126, 127),
-          #fmtF32 -> is_exact_binary_float(cnum, k, 24, -126, 127),
-          #fmtF64 -> is_exact_binary_float(cnum, k, 53, -1022, 1023),
+          #fmtF16 -> is_exact_binary_float(cnum, k, FMT_F16_PREC, FMT_F16_EMIN, FMT_F16_EMAX),
+          #fmtBf16 -> is_exact_binary_float(cnum, k, FMT_BF16_PREC, FMT_BF16_EMIN, FMT_BF16_EMAX),
+          #fmtF32 -> is_exact_binary_float(cnum, k, FMT_F32_PREC, FMT_F32_EMIN, FMT_F32_EMAX),
+          #fmtF64 -> is_exact_binary_float(cnum, k, FMT_F64_PREC, FMT_F64_EMIN, FMT_F64_EMAX),
           #fmtExact -> true,
         }
       }
@@ -360,10 +433,10 @@ is_exact_const_in_format(c: Rat, fmt: FpFormat) -> bool {
 /// ## Returns
 /// Bit width in `{16, 32, 64, 128}`.
 int_container_bits(c: IntContainer) -> int = match c {
-  #contI16 -> 16,
-  #contI32 -> 32,
-  #contI64 -> 64,
-  #contI128 -> 128,
+  #contI16 -> FMT_CONT_16,
+  #contI32 -> FMT_CONT_32,
+  #contI64 -> FMT_CONT_64,
+  #contI128 -> FMT_CONT_128,
 };
 
 /// Checks exact equality of two [IntContainer] tags [a] and [b].
@@ -386,9 +459,10 @@ int_container_eq(a: IntContainer, b: IntContainer) -> bool = int_container_bits(
 /// ## Returns
 /// `#some(container)` when `1 <= bits <= 128`, otherwise `#none`.
 container_for_bits(bits: int) -> OptIntContainer {
-  if bits <= 0 || bits > 128 { #none } else if bits <= 16 { #some(#contI16) } else if bits <= 32 {
-    #some(#contI32)
-  } else if bits <= 64 { #some(#contI64) } else { #some(#contI128) }
+  if bits <= 0 || bits > FMT_CONT_128 { #none } else if bits <= FMT_CONT_16 { #some(#contI16) } else if bits
+    <= FMT_CONT_32 { #some(#contI32) } else if bits <= FMT_CONT_64 { #some(#contI64) } else {
+    #some(#contI128)
+  }
 }
 
 /// Selects the minimal integer container (`16`/`32`/`64`/`128`) holding valid [fmt].

@@ -58,15 +58,28 @@ import unit_image.{
 
 import wasm32_wasi_link.{demo_wasm32_wasi, wasm32_wasi_link};
 
+import wasm_link_consts.{
+  WASM_OP_CALL,
+  WASM_OP_DROP,
+  WASM_OP_END,
+  WASM_OP_I32_CONST,
+  WASM_SIG_FD_WRITE,
+  WASM_SIG_PROC_EXIT,
+};
+
+/// Win32 `STD_OUTPUT_HANDLE` low byte (`-11` = `0xFFFFFFF5`).
+local WIN_STDOUT_LO = 0xF5;
+
+/// Win32 `STD_ERROR_HANDLE` low byte (`-12` = `0xFFFFFFF4`).
+local WIN_STDERR_LO = 0xF4;
+
+/// AArch64 `movn w0, #10` (`w0 = -11 = STD_OUTPUT_HANDLE`).
+local A64_MOVN_W0_STDOUT = 0x12800140;
+
+/// AArch64 `movn w0, #11` (`w0 = -12 = STD_ERROR_HANDLE`).
+local A64_MOVN_W0_STDERR = 0x12800160;
+
 /// Links [img] into a complete, runnable binary image for [target] with zero external linker or SDK.
-///
-/// ## Params
-/// - [target]: Destination [TargetTriple] (`#x86_64Linux`..`#wasm32Wasi`).
-/// - [img]: Relocatable `UnitImage` whose `isa` must match `abi_spec_for(target).isa`.
-/// - [ident]: Code-signature identifier used by Mach-O targets (ignored on ELF/PE/Wasm).
-///
-/// ## Fails
-/// `#linkError` when `img.isa` mismatches [target] or the target linker rejects the image.
 link_for_target(target: TargetTriple, img: UnitImage, ident: Utf8String) -> [int] | #linkError {
   spec = abi_spec_for(target);
   if img.isa != spec.isa { #linkError } else {
@@ -81,15 +94,6 @@ link_for_target(target: TargetTriple, img: UnitImage, ident: Utf8String) -> [int
 
 /// Runs deterministic Safe Identical Code Folding ([ui_safe_icf]) on [img] while preserving distinct
 /// addresses for [addr_taken], then links the folded image for [target].
-///
-/// ## Params
-/// - [target]: Destination [TargetTriple].
-/// - [img]: Relocatable `UnitImage`.
-/// - [addr_taken]: Atom ids whose runtime addresses must stay unique (never folded).
-/// - [ident]: Code-signature identifier used by Mach-O targets.
-///
-/// ## Returns
-/// `(linked_bytes, icf_result)` on success, or `#linkError`.
 link_for_target_icf(target: TargetTriple, img: UnitImage, addr_taken: [int], ident: Utf8String) -> (
   [int],
   IcfResult,
@@ -100,7 +104,6 @@ link_for_target_icf(target: TargetTriple, img: UnitImage, addr_taken: [int], ide
 }
 
 /// Returns the canonical demonstration `UnitImage` for [target].
-/// - [target]: Destination [TargetTriple].
 demo_for_target(target: TargetTriple) -> UnitImage = match target {
   #x86_64Linux -> demo_x64_linux(),
   #aarch64Linux -> demo_a64_linux(),
@@ -112,7 +115,6 @@ demo_for_target(target: TargetTriple) -> UnitImage = match target {
 };
 
 /// Links canonical demo `idx` (`0..=6`) and returns its emitted bytes (or `#linkError`).
-/// - [idx]: Target release index `0..=6`.
 link_demo_by_index(idx: int[0..=6]) -> [int] | #linkError {
   t = target_from_index(idx);
   link_for_target(t, demo_for_target(t), "org.zedpl.demo")
@@ -283,7 +285,7 @@ local prog_a64_macos(out_b: [int], err_b: [int], exit_code: int) -> UnitImage {
   ui_set_entry(ui_add_unwind(i3, 0, 8, 16, 1), 0)
 }
 
-/// 51-byte Win64 `GetStdHandle(hdl)` + `WriteFile` IAT call block (`hdl_lo`: `245` stdout / `244` stderr).
+/// 51-byte Win64 `GetStdHandle(hdl)` + `WriteFile` IAT call block (`hdl_lo`: stdout / stderr).
 local x64_write_win(hdl_lo: int) -> [int] = append(
   words_le(
     [
@@ -322,9 +324,9 @@ local add_k32_imports(img: UnitImage) -> UnitImage = ui_add_import(
 /// Builds an `x86_64-windows` PE32+ program `UnitImage` importing `kernel32.dll` with SEH + `.reloc`.
 local prog_x64_windows(out_b: [int], err_b: [int], exit_code: int) -> UnitImage {
   c0: [int] = [85, 72, 137, 229, 72, 131, 236, 48];
-  c1 = if out_b.len > 0 then append(c0, x64_write_win(245)) else c0;
+  c1 = if out_b.len > 0 then append(c0, x64_write_win(WIN_STDOUT_LO)) else c0;
   err_off = c1.len;
-  c2 = if err_b.len > 0 then append(c1, x64_write_win(244)) else c1;
+  c2 = if err_b.len > 0 then append(c1, x64_write_win(WIN_STDERR_LO)) else c1;
   exit_off = c2.len;
   main_b = append(c2, [185, exit_code, 0, 0, 0, 232, 0, 0, 0, 0, 204]);
   i0 = add_k32_imports(
@@ -339,7 +341,7 @@ local prog_x64_windows(out_b: [int], err_b: [int], exit_code: int) -> UnitImage 
   ui_set_entry(ui_add_unwind(i3, 0, 8, 48, 1), 0)
 }
 
-/// 48-byte WinARM64 `GetStdHandle` + `WriteFile` IAT/thunk block (`movn_w0`: `310378816` or `310378848`).
+/// 48-byte WinARM64 `GetStdHandle` + `WriteFile` IAT/thunk block.
 local a64_write_win(movn_w0: int) -> [int] = words_le(
   [
     movn_w0,
@@ -368,9 +370,9 @@ local add_a64_win_relocs(img: UnitImage, off: int, msg_a: int, len_a: int) -> Un
 /// Builds an `aarch64-windows` PE32+ ARM64 program `UnitImage` importing `kernel32.dll` with SEH + `.reloc`.
 local prog_a64_windows(out_b: [int], err_b: [int], exit_code: int) -> UnitImage {
   c0 = words_le([2847898621, 2432697341, 3506471935]);
-  c1 = if out_b.len > 0 then append(c0, a64_write_win(310378816)) else c0;
+  c1 = if out_b.len > 0 then append(c0, a64_write_win(A64_MOVN_W0_STDOUT)) else c0;
   err_off = c1.len;
-  c2 = if err_b.len > 0 then append(c1, a64_write_win(310378848)) else c1;
+  c2 = if err_b.len > 0 then append(c1, a64_write_win(A64_MOVN_W0_STDERR)) else c1;
   exit_off = c2.len;
   main_b = append(
     c2,
@@ -391,8 +393,8 @@ local prog_a64_windows(out_b: [int], err_b: [int], exit_code: int) -> UnitImage 
 /// 23-byte Wasm32 WASI `fd_write(fd, iov, 1, nwritten); drop` block (`+3` iov, `+11` nwritten, `+17`
 /// fd_write).
 local wasm_write_wasi(fd: int) -> [int] = append(
-  words_le([4259905 + fd * 256, 0, 4260161, 0, 16]),
-  [0, 0, 26],
+  words_le([4259905 + fd * 256, 0, 4260161, 0, WASM_OP_CALL]),
+  [0, 0, WASM_OP_DROP],
 );
 
 /// Adds the 4 Wasm relocs (`iov` ptr + `fd_write` call + data pointer) for one stream block at [off].
@@ -409,9 +411,9 @@ local prog_wasm32_wasi(out_b: [int], err_b: [int], exit_code: int) -> UnitImage 
   b1 = if out_b.len > 0 then append(b0, wasm_write_wasi(1)) else b0;
   err_off = b1.len;
   b2 = if err_b.len > 0 then append(b1, wasm_write_wasi(2)) else b1;
-  b3 = push_sleb(b2.push(65), exit_code);
+  b3 = push_sleb(b2.push(WASM_OP_I32_CONST), exit_code);
   exit_call_off = b3.len + 1;
-  start = append(b3, [16, 0, 0, 0, 0, 0, 11]);
+  start = append(b3, [WASM_OP_CALL, 0, 0, 0, 0, 0, WASM_OP_END]);
   om = if out_b.len > 0 then out_b else [0];
   em = if err_b.len > 0 then err_b else [0];
   i0 = ui_add_atom(unit_image_new(#wasm32), "_start", SEC_TEXT, start, 1, 0);
@@ -432,7 +434,12 @@ local prog_wasm32_wasi(out_b: [int], err_b: [int], exit_code: int) -> UnitImage 
     0,
   );
   i3 = ui_add_atom(i2, "nwritten", SEC_BSS, [0, 0, 0, 0], 4, 0);
-  im = ui_add_import(ui_add_import(i3, LIB_WASI, "fd_write", 17), LIB_WASI, "proc_exit", 4);
+  im = ui_add_import(
+    ui_add_import(i3, LIB_WASI, "fd_write", WASM_SIG_FD_WRITE),
+    LIB_WASI,
+    "proc_exit",
+    WASM_SIG_PROC_EXIT,
+  );
   r1 = if out_b.len > 0 then add_wasm_stream_relocs(im, 1, 1, 2) else im;
   r2 = if err_b.len > 0 then add_wasm_stream_relocs(r1, err_off, 3, 4) else r1;
   ui_set_entry(ui_add_reloc(r2, 0, exit_call_off, R_WASM_FUNC_IDX, 1, TGT_IMPORT, 0), 0)
@@ -440,10 +447,6 @@ local prog_wasm32_wasi(out_b: [int], err_b: [int], exit_code: int) -> UnitImage 
 
 /// Builds a format-neutral program `UnitImage` for [target] emitting [stdout_bytes], [stderr_bytes], and
 /// [exit_code].
-/// - [target]: Destination [TargetTriple].
-/// - [stdout_bytes]: Output bytes written to standard output.
-/// - [stderr_bytes]: Output bytes written to standard error.
-/// - [exit_code]: Process exit status (`0..=255`).
 build_program_image(
   target: TargetTriple,
   stdout_bytes: [int],
@@ -460,11 +463,6 @@ build_program_image(
 };
 
 /// Compiles and links a program image for [target] with zero external SDK or linker.
-/// - [target]: Destination [TargetTriple].
-/// - [stdout_bytes]: Output bytes written to standard output.
-/// - [stderr_bytes]: Output bytes written to standard error.
-/// - [exit_code]: Process exit status (`0..=255`).
-/// - [ident]: Code-signature identifier used by Mach-O targets.
 link_program_for_target(
   target: TargetTriple,
   stdout_bytes: [int],
@@ -478,11 +476,6 @@ link_program_for_target(
 );
 
 /// Links a program image for release index `idx` (`0..=6`) directly from `Bytes` payloads.
-/// - [idx]: Release target index `0..=6`.
-/// - [stdout_bs]: Standard output payload bytes.
-/// - [stderr_bs]: Standard error payload bytes.
-/// - [exit_code]: Process exit status (`0..=255`).
-/// - [ident]: Code-signature identifier used by Mach-O targets.
 link_program_bytes_by_index(
   idx: int[0..=6],
   stdout_bs: Bytes,

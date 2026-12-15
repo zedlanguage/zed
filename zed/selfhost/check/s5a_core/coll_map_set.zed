@@ -2,6 +2,8 @@
 
 import check.coll_ops.{check_key_type, miss_atom_ty};
 
+import check.coll_ops.map_guarantee.{apply_map_remove_guarantee, apply_map_set_guarantee};
+
 import check.coll_ops.patch_splice.{check_map_patch};
 
 import check.coll_seq.{expect_arity, require_finite, split_arg};
@@ -20,7 +22,7 @@ import span.types.{Span, span_synthetic};
 
 import syntax.ast.ids.{ExprId};
 
-import types.arena_ctors.{arena_array, arena_int_interval, arena_map, arena_set};
+import types.arena_ctors.{arena_array, arena_int_interval, arena_set};
 
 import types.arena_node.{TypeId, arena_get};
 
@@ -39,6 +41,7 @@ coll_check_map_method(
   guarantee: TypeId,
   perm: TypeId,
   val: TypeId,
+  finite: bool,
   args: [ResolvedCallArg],
   span: Span,
 ) -> (TypeEnv, ([TypeId], TypeId) | #none) = match name {
@@ -47,11 +50,12 @@ coll_check_map_method(
     (e1, (ats, ty))
   },
   "get" -> check_map_get(env0, call_id, recv_ty, val, args, span),
-  "set" -> check_map_set(env0, interner, call_id, recv_ty, perm, val, args, span),
+  "set" -> check_map_set(env0, interner, call_id, recv_ty, guarantee, perm, val, finite, args, span),
   "remove" -> {
-    (e1, _) = expect_arity(env0, name, 1, args.len, span);
-    mr = arena_map(e1.arena, perm, val);
-    (e1 with { arena = mr.arena, coll_ops = e1.coll_ops.set(call_id, #mapRemove) }, ([], mr.id))
+    (e1, ok) = expect_arity(env0, name, 1, args.len, span);
+    k_ty = if ok { (args[0] else #outOfBounds -> dummy_arg()).ty } else { e1.arena.never };
+    (ar_r, m_ty) = apply_map_remove_guarantee(e1.arena, guarantee, perm, val, finite, k_ty);
+    (e1 with { arena = ar_r, coll_ops = e1.coll_ops.set(call_id, #mapRemove) }, ([], m_ty))
   },
   "contains" -> {
     (e1, _) = expect_arity(env0, name, 1, args.len, span);
@@ -110,8 +114,10 @@ local check_map_set(
   interner: StringInterner,
   call_id: ExprId,
   recv_ty: TypeId,
+  guarantee: TypeId,
   perm: TypeId,
   val: TypeId,
+  finite: bool,
   args: [ResolvedCallArg],
   span: Span,
 ) -> (TypeEnv, ([TypeId], TypeId) | #none) {
@@ -120,10 +126,8 @@ local check_map_set(
     a0 = args[0] else #outOfBounds -> dummy_arg();
     a1 = args[1] else #outOfBounds -> dummy_arg();
     e2 = check_key_type(e1, interner, a0.ty, a0.span);
-    ku = ty_union(e2.arena, [perm, a0.ty]);
-    vu = ty_union(ku.arena, [val, a1.ty]);
-    mr = arena_map(vu.arena, ku.id, vu.id);
-    (e2 with { arena = mr.arena, coll_ops = e2.coll_ops.set(call_id, #mapSet) }, ([], mr.id))
+    (ar_s, m_ty) = apply_map_set_guarantee(e2.arena, guarantee, perm, val, finite, a0.ty, a1.ty);
+    (e2 with { arena = ar_s, coll_ops = e2.coll_ops.set(call_id, #mapSet) }, ([], m_ty))
   }
 }
 

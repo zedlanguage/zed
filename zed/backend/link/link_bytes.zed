@@ -4,6 +4,17 @@
 //! Pure module (`PortCaps = []`). Every `.set` is bounds-checked first and returns `[]` in the unreachable
 //! error arm so buffers stay uniquely owned (`RC=1`, `O(1)` Perceus in-place reuse).
 
+import wasm_link_consts.{
+  I32_MAX,
+  I32_SIGN_BIT,
+  LEB5_WIDTH,
+  LEB_CONT_BIT,
+  LEB_LOW7_MASK,
+  LEB_SIGN_BIT,
+  MASK_U8,
+  U32_MODULUS,
+};
+
 /// Safe indexed read with zero fallback on `#outOfBounds`.
 ///
 /// ## Params
@@ -99,7 +110,7 @@ append_range(dst: [int], src: [int], start: int, len: int) -> [int] = loop i {
 /// ## Params
 /// - [buf]: Target buffer.
 /// - [v]: Value (low 16 bits used).
-push_u16(buf: [int], v: int) -> [int] = buf.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+push_u16(buf: [int], v: int) -> [int] = buf.push(bitAnd(v, MASK_U8)).push(bitAnd(shr(v, 8), MASK_U8));
 
 /// Pushes a 32-bit little-endian value.
 ///
@@ -107,10 +118,10 @@ push_u16(buf: [int], v: int) -> [int] = buf.push(bitAnd(v, 255)).push(bitAnd(shr
 /// - [buf]: Target buffer.
 /// - [v]: Value (low 32 bits used).
 push_u32(buf: [int], v: int) -> [int] = buf
-  .push(bitAnd(v, 255))
-  .push(bitAnd(shr(v, 8), 255))
-  .push(bitAnd(shr(v, 16), 255))
-  .push(bitAnd(shr(v, 24), 255));
+  .push(bitAnd(v, MASK_U8))
+  .push(bitAnd(shr(v, 8), MASK_U8))
+  .push(bitAnd(shr(v, 16), MASK_U8))
+  .push(bitAnd(shr(v, 24), MASK_U8));
 
 /// Pushes a 64-bit little-endian two's-complement value.
 ///
@@ -125,10 +136,10 @@ push_u64(buf: [int], v: int) -> [int] = push_u32(push_u32(buf, v), shr(v, 32));
 /// - [buf]: Target buffer.
 /// - [v]: Value (low 32 bits used).
 push_u32_be(buf: [int], v: int) -> [int] = buf
-  .push(bitAnd(shr(v, 24), 255))
-  .push(bitAnd(shr(v, 16), 255))
-  .push(bitAnd(shr(v, 8), 255))
-  .push(bitAnd(v, 255));
+  .push(bitAnd(shr(v, 24), MASK_U8))
+  .push(bitAnd(shr(v, 16), MASK_U8))
+  .push(bitAnd(shr(v, 8), MASK_U8))
+  .push(bitAnd(v, MASK_U8));
 
 /// Pushes a 64-bit big-endian value.
 ///
@@ -177,10 +188,10 @@ push_uleb(buf: [int], v: int) -> [int] = loop i {
   initial rest = v;
   initial done = false;
   while !done && i < 10;
-  low = bitAnd(rest, 127);
+  low = bitAnd(rest, LEB_LOW7_MASK);
   nxt = shr(rest, 7);
   fin = nxt == 0;
-  out' = out.push(if fin then low else low + 128);
+  out' = out.push(if fin then low else low + LEB_CONT_BIT);
   rest' = nxt;
   done' = fin;
 }.out;
@@ -195,10 +206,10 @@ push_sleb(buf: [int], v: int) -> [int] = loop i {
   initial rest = v;
   initial done = false;
   while !done && i < 10;
-  low = bitAnd(rest, 127);
+  low = bitAnd(rest, LEB_LOW7_MASK);
   nxt = shr(rest, 7);
-  fin = nxt == 0 && bitAnd(low, 64) == 0 || nxt == -1 && bitAnd(low, 64) != 0;
-  out' = out.push(if fin then low else low + 128);
+  fin = nxt == 0 && bitAnd(low, LEB_SIGN_BIT) == 0 || nxt == -1 && bitAnd(low, LEB_SIGN_BIT) != 0;
+  out' = out.push(if fin then low else low + LEB_CONT_BIT);
   rest' = nxt;
   done' = fin;
 }.out;
@@ -210,10 +221,10 @@ push_sleb(buf: [int], v: int) -> [int] = loop i {
 /// - [pos]: Byte offset.
 /// - [v]: Value (low 32 bits used).
 patch_u32(buf: [int], pos: int, v: int) -> [int] {
-  b0 = sb(buf, pos, bitAnd(v, 255));
-  b1 = sb(b0, pos + 1, bitAnd(shr(v, 8), 255));
-  b2 = sb(b1, pos + 2, bitAnd(shr(v, 16), 255));
-  sb(b2, pos + 3, bitAnd(shr(v, 24), 255))
+  b0 = sb(buf, pos, bitAnd(v, MASK_U8));
+  b1 = sb(b0, pos + 1, bitAnd(shr(v, 8), MASK_U8));
+  b2 = sb(b1, pos + 2, bitAnd(shr(v, 16), MASK_U8));
+  sb(b2, pos + 3, bitAnd(shr(v, 24), MASK_U8))
 }
 
 /// Overwrites `[pos, pos + 8)` with a 64-bit little-endian value in place.
@@ -232,9 +243,9 @@ patch_u64(buf: [int], pos: int, v: int) -> [int] = patch_u32(patch_u32(buf, pos,
 /// - [v]: Non-negative value `< 2^32`.
 patch_uleb5(buf: [int], pos: int, v: int) -> [int] = loop i {
   initial .out = buf;
-  while i < 5;
-  low = bitAnd(shr(v, i * 7), 127);
-  out' = sb(out, pos + i, if i < 4 then low + 128 else low);
+  while i < LEB5_WIDTH;
+  low = bitAnd(shr(v, i * 7), LEB_LOW7_MASK);
+  out' = sb(out, pos + i, if i < LEB5_WIDTH - 1 then low + LEB_CONT_BIT else low);
 }.out;
 
 /// Overwrites a 5-byte padded signed LEB128 slot (Wasm `i32.const` addresses).
@@ -244,12 +255,12 @@ patch_uleb5(buf: [int], pos: int, v: int) -> [int] = loop i {
 /// - [pos]: Byte offset of the 5-byte slot.
 /// - [v]: Signed 32-bit value.
 patch_sleb5(buf: [int], pos: int, v: int) -> [int] {
-  s = if v >= 2147483648 then v - 4294967296 else v;
+  s = if v >= I32_SIGN_BIT then v - U32_MODULUS else v;
   loop i {
     initial .out = buf;
-    while i < 5;
-    low = bitAnd(shr(s, i * 7), 127);
-    out' = sb(out, pos + i, if i < 4 then low + 128 else low);
+    while i < LEB5_WIDTH;
+    low = bitAnd(shr(s, i * 7), LEB_LOW7_MASK);
+    out' = sb(out, pos + i, if i < LEB5_WIDTH - 1 then low + LEB_CONT_BIT else low);
   }.out
 }
 
@@ -277,7 +288,7 @@ read_u16(buf: [int], pos: int) -> int = gb(buf, pos) + shl(gb(buf, pos + 1), 8);
 digest31(buf: [int]) -> int = loop i {
   initial .h = 7;
   while i < buf.len;
-  h' = bitAnd(h * 131 + gb(buf, i) + 1, 2147483647);
+  h' = bitAnd(h * 131 + gb(buf, i) + 1, I32_MAX);
 }.h;
 
 /// Whether [v] occurs in [xs] (linear scan over small register / index tables).

@@ -5,6 +5,20 @@
 //! achieving bit-for-bit identical 128-bit Merkle hashes and priority tie-breaking with the Rust
 //! implementation.
 
+import domains.consts.{
+  BITS_64,
+  I64_MAX,
+  I64_MIN,
+  POW2_64,
+  SPLITMIX_GAMMA,
+  SPLITMIX_MUL1,
+  SPLITMIX_MUL2,
+  SPLITMIX_SHIFT1,
+  SPLITMIX_SHIFT2,
+  SPLITMIX_SHIFT3,
+  U64_MASK,
+};
+
 import domains.units.ext_num.{int_to_dec, safe_shl, safe_shr};
 
 import domains.units.ext_rat.{Rat, rat_zero};
@@ -63,7 +77,7 @@ struct SpineFrame { node_id: TreapId, go_left: bool }
 ///
 /// ## Returns
 /// Lower 64 bits of [x] as a non-negative integer.
-local u64_wrap(x: int) -> int = bitAnd(x, 18446744073709551615);
+local u64_wrap(x: int) -> int = bitAnd(x, U64_MASK);
 
 /// Unsigned 64-bit left rotation by [k] bits ($0 < k < 64$).
 ///
@@ -73,7 +87,7 @@ local u64_wrap(x: int) -> int = bitAnd(x, 18446744073709551615);
 ///
 /// ## Returns
 /// Rotated unsigned 64-bit integer matching Rust `u64::rotate_left`.
-local u64_rotl(x: int, k: int) -> int = u64_wrap(bitOr(safe_shl(x, k), safe_shr(x, 64 - k)));
+local u64_rotl(x: int, k: int) -> int = u64_wrap(bitOr(safe_shl(x, k), safe_shr(x, BITS_64 - k)));
 
 /// SplitMix64 bijective 64-bit avalanche mixer matching Rust `treap::mix64`.
 ///
@@ -84,9 +98,9 @@ local u64_rotl(x: int, k: int) -> int = u64_wrap(bitOr(safe_shl(x, k), safe_shr(
 /// Fully avalanched unsigned 64-bit output.
 local mix64(x: int) -> int {
   // Exact SplitMix64 constants: 0xBF58476D1CE4E5B9 and 0x94D049BB133111EB.
-  x1 = u64_wrap(bitXor(x, shr(x, 30)) * 13787848793156543929);
-  x2 = u64_wrap(bitXor(x1, shr(x1, 27)) * 10723151780598845931);
-  u64_wrap(bitXor(x2, shr(x2, 31)))
+  x1 = u64_wrap(bitXor(x, shr(x, SPLITMIX_SHIFT1)) * SPLITMIX_MUL1);
+  x2 = u64_wrap(bitXor(x1, shr(x1, SPLITMIX_SHIFT2)) * SPLITMIX_MUL2);
+  u64_wrap(bitXor(x2, shr(x2, SPLITMIX_SHIFT3)))
 }
 
 /// Returns `true` iff the deterministic treap heap priority of [a] is strictly less than [b].
@@ -100,8 +114,8 @@ local mix64(x: int) -> int {
 /// ## Returns
 /// `true` iff `treap_prio(a) < treap_prio(b)`.
 local treap_prio_lt(a: UnitAxisId, b: UnitAxisId) -> bool {
-  ha = mix64(u64_wrap(a.raw + 11400714819323198485));
-  hb = mix64(u64_wrap(b.raw + 11400714819323198485));
+  ha = mix64(u64_wrap(a.raw + SPLITMIX_GAMMA));
+  hb = mix64(u64_wrap(b.raw + SPLITMIX_GAMMA));
   ha < hb || ha == hb && a.raw < b.raw
 }
 
@@ -113,11 +127,11 @@ local treap_prio_lt(a: UnitAxisId, b: UnitAxisId) -> bool {
 ///
 /// ## Returns
 /// Pair `(h1, h2)` of unsigned 64-bit hash words.
-local hash_int_pair(n: int) -> (int, int) = if n >= -9223372036854775808 && n <= 9223372036854775807 {
+local hash_int_pair(n: int) -> (int, int) = if n >= I64_MIN && n <= I64_MAX {
   // Small `i64` fast path: convert signed 64-bit value to two's-complement `u64`.
-  u = if n < 0 then n + 18446744073709551616 else n;
+  u = if n < 0 then n + POW2_64 else n;
   h1 = mix64(bitXor(u, 2611923443488327891));
-  h2 = mix64(bitXor(u64_wrap(u * 11400714819323198485), 1376283091369227076));
+  h2 = mix64(bitXor(u64_wrap(u * SPLITMIX_GAMMA), 1376283091369227076));
   (h1, h2)
 } else {
   // Multi-precision fallback hashes canonical decimal ASCII bytes identically to Rust.
@@ -152,7 +166,7 @@ local combine_node_hash(axis: UnitAxisId, exp: Rat, left: int, right: int) -> in
   left_hi = u64_wrap(shr(left, 64));
   right_lo = u64_wrap(right);
   right_hi = u64_wrap(shr(right, 64));
-  ax_lo = mix64(u64_wrap(axis.raw + 11400714819323198485));
+  ax_lo = mix64(u64_wrap(axis.raw + SPLITMIX_GAMMA));
   ax_hi = mix64(u64_wrap(axis.raw * 5871781006564002453));
   lo = mix64(
     bitXor(bitXor(bitXor(bitXor(left_lo, ax_lo), u64_rotl(n1, 13)), u64_rotl(d1, 29)), u64_rotl(right_lo, 7)),

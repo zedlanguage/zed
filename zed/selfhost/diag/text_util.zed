@@ -3,6 +3,159 @@
 //!
 //! All functions are pure, total, strictly iterative, and `O(n)` in slice length.
 
+/// Exclusive upper bound of 7-bit ASCII bytes (`128`).
+local TU_ASCII_LIMIT = 128;
+
+/// Exclusive upper bound of 2-byte UTF-8 leading bytes (`224`).
+local TU_UTF8_2BYTE_LIMIT = 224;
+
+/// Exclusive upper bound of 3-byte UTF-8 leading bytes (`240`).
+local TU_UTF8_3BYTE_LIMIT = 240;
+
+/// UTF-8 continuation prefix mask (`0xC0` = `192`).
+local TU_UTF8_CONT_PREFIX_MASK = 192;
+
+/// UTF-8 continuation fallback / tag byte (`0x80` = `128`).
+local TU_UTF8_CONT_TAG = 128;
+
+/// Payload mask for 2-byte UTF-8 leading byte (`31`).
+local TU_UTF8_LEAD2_MASK = 31;
+
+/// Payload mask for 3-byte UTF-8 leading byte (`15`).
+local TU_UTF8_LEAD3_MASK = 15;
+
+/// Payload mask for 4-byte UTF-8 leading byte (`7`).
+local TU_UTF8_LEAD4_MASK = 7;
+
+/// Payload mask for UTF-8 continuation byte (`63`).
+local TU_UTF8_CONT_MASK = 63;
+
+/// Bit shift for 1 UTF-8 continuation byte (`6`).
+local TU_UTF8_SHIFT_1 = 6;
+
+/// Bit shift for 2 UTF-8 continuation bytes (`12`).
+local TU_UTF8_SHIFT_2 = 12;
+
+/// Bit shift for 3 UTF-8 continuation bytes (`18`).
+local TU_UTF8_SHIFT_3 = 18;
+
+/// UTF-8 byte widths (`2`, `3`, `4`).
+local TU_UTF8_WIDTH_2 = 2;
+
+/// UTF-8 3-byte width (`3`).
+local TU_UTF8_WIDTH_3 = 3;
+
+/// UTF-8 4-byte width (`4`).
+local TU_UTF8_WIDTH_4 = 4;
+
+/// Highest BMP scalar below surrogate gap (`0xD7FF` = `55295`).
+local TU_SURROGATE_LO_MAX = 55295;
+
+/// Lowest BMP scalar above surrogate gap (`0xE000` = `57344`).
+local TU_SURROGATE_HI_MIN = 57344;
+
+/// Maximum Unicode scalar value (`0x10FFFF` = `1114111`).
+local TU_UNICODE_MAX = 1114111;
+
+/// Unicode REPLACEMENT CHARACTER (`U+FFFD` = `65533`).
+local TU_REPLACEMENT_CP = 65533;
+
+/// Decimal radix (`10`).
+local TU_DEC_BASE = 10;
+
+/// 4-bit hex nibble mask (`15`).
+local TU_NIBBLE_MASK = 15;
+
+/// Hex nibble shift (`4`).
+local TU_NIBBLE_SHIFT = 4;
+
+/// Hex nibble shift for byte 1 (`8`).
+local TU_HEX_SHIFT_8 = 8;
+
+/// Hex nibble shift for nibble 3 (`12`).
+local TU_HEX_SHIFT_12 = 12;
+
+/// ASCII `'0'` codepoint (`48`).
+local TU_ASCII_ZERO = 48;
+
+/// Offset mapping `10..15` to uppercase `'A'..'F'` (`55`).
+local TU_HEX_UPPER_OFFSET = 55;
+
+/// Offset mapping `10..15` to lowercase `'a'..'f'` (`87`).
+local TU_HEX_LOWER_OFFSET = 87;
+
+/// ASCII space (`32`).
+local TU_ASCII_SPACE = 32;
+
+/// ASCII horizontal tab (`9`).
+local TU_ASCII_TAB = 9;
+
+/// ASCII carriage return (`13`).
+local TU_ASCII_CR = 13;
+
+/// ASCII line feed (`10`).
+local TU_ASCII_LF = 10;
+
+/// ASCII backspace (`8`).
+local TU_ASCII_BS = 8;
+
+/// ASCII form feed (`12`).
+local TU_ASCII_FF = 12;
+
+/// ASCII double quote `'"'` (`34`).
+local TU_ASCII_QUOTE = 34;
+
+/// ASCII backslash `'\'` (`92`).
+local TU_ASCII_BACKSLASH = 92;
+
+/// ASCII `'a'` (`97`).
+local TU_ASCII_LOWER_A = 97;
+
+/// ASCII `'z'` (`122`).
+local TU_ASCII_LOWER_Z = 122;
+
+/// ASCII case delta (`32`).
+local TU_ASCII_CASE_DELTA = 32;
+
+/// Highest C0 control codepoint (`31`).
+local TU_C0_MAX = 31;
+
+/// ASCII DEL (`127`).
+local TU_ASCII_DEL = 127;
+
+/// Highest C1 control codepoint (`159`).
+local TU_C1_MAX = 159;
+
+/// Unicode NEXT LINE (`U+0085` = `133`).
+local TU_WS_NEL = 133;
+
+/// Unicode NO-BREAK SPACE (`U+00A0` = `160`).
+local TU_WS_NBSP = 160;
+
+/// Unicode OGHAM SPACE MARK (`U+1680` = `5760`).
+local TU_WS_OGHAM = 5760;
+
+/// Start of Unicode General Punctuation space range (`U+2000` = `8192`).
+local TU_WS_GEN_LO = 8192;
+
+/// End of Unicode General Punctuation space range (`U+200A` = `8202`).
+local TU_WS_GEN_HI = 8202;
+
+/// Unicode LINE SEPARATOR (`U+2028` = `8232`).
+local TU_WS_LSEP = 8232;
+
+/// Unicode PARAGRAPH SEPARATOR (`U+2029` = `8233`).
+local TU_WS_PSEP = 8233;
+
+/// Unicode NARROW NO-BREAK SPACE (`U+202F` = `8239`).
+local TU_WS_NNBSP = 8239;
+
+/// Unicode MEDIUM MATHEMATICAL SPACE (`U+205F` = `8287`).
+local TU_WS_MMSP = 8287;
+
+/// Unicode IDEOGRAPHIC SPACE (`U+3000` = `12288`).
+local TU_WS_IDEO = 12288;
+
 /// Decoded Unicode scalar value together with its UTF-8 byte width (`1..=4`).
 ///
 /// ## Fields
@@ -20,24 +173,30 @@ struct DecodedChar { cp: int, width: int }
 /// [DecodedChar] with exact Unicode scalar code point and UTF-8 byte width.
 utf8_decode_at(text: Utf8String, pos: int) -> DecodedChar {
   b0 = text.byte_at(pos) else #outOfBounds -> 0;
-  if b0 < 128 { DecodedChar(cp: b0, width: 1) } else if b0 < 224 {
-    b1 = text.byte_at(pos + 1) else #outOfBounds -> 128;
-    cp = bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63));
-    DecodedChar(cp:, width: 2)
-  } else if b0 < 240 {
-    b1 = text.byte_at(pos + 1) else #outOfBounds -> 128;
-    b2 = text.byte_at(pos + 2) else #outOfBounds -> 128;
-    cp = bitOr(shl(bitAnd(b0, 15), 12), bitOr(shl(bitAnd(b1, 63), 6), bitAnd(b2, 63)));
-    DecodedChar(cp:, width: 3)
-  } else {
-    b1 = text.byte_at(pos + 1) else #outOfBounds -> 128;
-    b2 = text.byte_at(pos + 2) else #outOfBounds -> 128;
-    b3 = text.byte_at(pos + 3) else #outOfBounds -> 128;
+  if b0 < TU_ASCII_LIMIT { DecodedChar(cp: b0, width: 1) } else if b0 < TU_UTF8_2BYTE_LIMIT {
+    b1 = text.byte_at(pos + 1) else #outOfBounds -> TU_UTF8_CONT_TAG;
+    cp = bitOr(shl(bitAnd(b0, TU_UTF8_LEAD2_MASK), TU_UTF8_SHIFT_1), bitAnd(b1, TU_UTF8_CONT_MASK));
+    DecodedChar(cp:, width: TU_UTF8_WIDTH_2)
+  } else if b0 < TU_UTF8_3BYTE_LIMIT {
+    b1 = text.byte_at(pos + 1) else #outOfBounds -> TU_UTF8_CONT_TAG;
+    b2 = text.byte_at(pos + 2) else #outOfBounds -> TU_UTF8_CONT_TAG;
     cp = bitOr(
-      shl(bitAnd(b0, 7), 18),
-      bitOr(shl(bitAnd(b1, 63), 12), bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63))),
+      shl(bitAnd(b0, TU_UTF8_LEAD3_MASK), TU_UTF8_SHIFT_2),
+      bitOr(shl(bitAnd(b1, TU_UTF8_CONT_MASK), TU_UTF8_SHIFT_1), bitAnd(b2, TU_UTF8_CONT_MASK)),
     );
-    DecodedChar(cp:, width: 4)
+    DecodedChar(cp:, width: TU_UTF8_WIDTH_3)
+  } else {
+    b1 = text.byte_at(pos + 1) else #outOfBounds -> TU_UTF8_CONT_TAG;
+    b2 = text.byte_at(pos + 2) else #outOfBounds -> TU_UTF8_CONT_TAG;
+    b3 = text.byte_at(pos + 3) else #outOfBounds -> TU_UTF8_CONT_TAG;
+    cp = bitOr(
+      shl(bitAnd(b0, TU_UTF8_LEAD4_MASK), TU_UTF8_SHIFT_3),
+      bitOr(
+        shl(bitAnd(b1, TU_UTF8_CONT_MASK), TU_UTF8_SHIFT_2),
+        bitOr(shl(bitAnd(b2, TU_UTF8_CONT_MASK), TU_UTF8_SHIFT_1), bitAnd(b3, TU_UTF8_CONT_MASK)),
+      ),
+    );
+    DecodedChar(cp:, width: TU_UTF8_WIDTH_4)
   }
 }
 
@@ -63,9 +222,10 @@ str_slice_bytes(text: Utf8String, start_byte: int, end_byte: int) -> Utf8String 
 ///
 /// ## Returns
 /// One-scalar `Utf8String` (or U+FFFD if [cp] is outside valid scalar ranges).
-scalar_to_str(cp: int) -> Utf8String = if cp >= 0 && cp <= 55295 || cp >= 57344 && cp <= 1114111 {
-  from_codepoint(cp)
-} else { from_codepoint(65533) };
+scalar_to_str(cp: int) -> Utf8String = if cp >= 0 && cp <= TU_SURROGATE_LO_MAX
+  || cp >= TU_SURROGATE_HI_MIN && cp <= TU_UNICODE_MAX { from_codepoint(cp) } else {
+  from_codepoint(TU_REPLACEMENT_CP)
+};
 
 /// Formats an integer [n] in base 10.
 ///
@@ -80,14 +240,14 @@ diag_int_dec(n: int) -> Utf8String {
       initial rem = n;
       initial .ds: [int] = [];
       while rem > 0;
-      ds' = ds.push(rem mod 10);
-      rem' = rem div 10;
+      ds' = ds.push(rem mod TU_DEC_BASE);
+      rem' = rem div TU_DEC_BASE;
     }.ds;
     loop i {
       initial .out = "";
       while i < rev.len;
       d = rev[rev.len - 1 - i] else #outOfBounds -> 0;
-      out' = out ++ from_codepoint(48 + bitAnd(d, 15));
+      out' = out ++ from_codepoint(TU_ASCII_ZERO + bitAnd(d, TU_NIBBLE_MASK));
     }.out
   }
 }
@@ -100,8 +260,8 @@ diag_int_dec(n: int) -> Utf8String {
 /// ## Returns
 /// Single uppercase hex digit `"0"`..`"F"`.
 hex_nibble_upper(n: int) -> Utf8String {
-  v = bitAnd(n, 15);
-  from_codepoint(if v < 10 then 48 + v else 55 + v)
+  v = bitAnd(n, TU_NIBBLE_MASK);
+  from_codepoint(if v < TU_DEC_BASE then TU_ASCII_ZERO + v else TU_HEX_UPPER_OFFSET + v)
 }
 
 /// Converts a 4-bit nibble `0..=15` to a lowercase ASCII hex digit string.
@@ -112,8 +272,8 @@ hex_nibble_upper(n: int) -> Utf8String {
 /// ## Returns
 /// Single lowercase hex digit `"0"`..`"f"`.
 hex_nibble_lower(n: int) -> Utf8String {
-  v = bitAnd(n, 15);
-  from_codepoint(if v < 10 then 48 + v else 87 + v)
+  v = bitAnd(n, TU_NIBBLE_MASK);
+  from_codepoint(if v < TU_DEC_BASE then TU_ASCII_ZERO + v else TU_HEX_LOWER_OFFSET + v)
 }
 
 /// Formats a non-negative integer [n] as uppercase hexadecimal with no leading zeros (`"0"` for `0`).
@@ -129,8 +289,8 @@ int_to_hex_upper(n: int) -> Utf8String {
       initial rem = n;
       initial .ds: [int] = [];
       while rem > 0;
-      ds' = ds.push(bitAnd(rem, 15));
-      rem' = shr(rem, 4);
+      ds' = ds.push(bitAnd(rem, TU_NIBBLE_MASK));
+      rem' = shr(rem, TU_NIBBLE_SHIFT);
     }.ds;
     loop i {
       initial .out = "";
@@ -148,9 +308,9 @@ int_to_hex_upper(n: int) -> Utf8String {
 ///
 /// ## Returns
 /// Four-character lowercase hex string.
-int_to_hex_lower_4(n: int) -> Utf8String = hex_nibble_lower(shr(n, 12))
-  ++ hex_nibble_lower(shr(n, 8))
-  ++ hex_nibble_lower(shr(n, 4))
+int_to_hex_lower_4(n: int) -> Utf8String = hex_nibble_lower(shr(n, TU_HEX_SHIFT_12))
+  ++ hex_nibble_lower(shr(n, TU_HEX_SHIFT_8))
+  ++ hex_nibble_lower(shr(n, TU_NIBBLE_SHIFT))
   ++ hex_nibble_lower(n);
 
 /// Repeats string [unit] exactly [count] times (`""` when `count <= 0`).
@@ -217,17 +377,17 @@ str_cmp_bytes(a: Utf8String, b: Utf8String) -> int {
 ///
 /// ## Returns
 /// `true` iff [cp] has Unicode `White_Space` property.
-is_unicode_whitespace(cp: int) -> bool = cp == 32
-  || cp >= 9 && cp <= 13
-  || cp == 133
-  || cp == 160
-  || cp == 5760
-  || cp >= 8192 && cp <= 8202
-  || cp == 8232
-  || cp == 8233
-  || cp == 8239
-  || cp == 8287
-  || cp == 12288;
+is_unicode_whitespace(cp: int) -> bool = cp == TU_ASCII_SPACE
+  || cp >= TU_ASCII_TAB && cp <= TU_ASCII_CR
+  || cp == TU_WS_NEL
+  || cp == TU_WS_NBSP
+  || cp == TU_WS_OGHAM
+  || cp >= TU_WS_GEN_LO && cp <= TU_WS_GEN_HI
+  || cp == TU_WS_LSEP
+  || cp == TU_WS_PSEP
+  || cp == TU_WS_NNBSP
+  || cp == TU_WS_MMSP
+  || cp == TU_WS_IDEO;
 
 /// Returns `true` when [cp] is a Unicode control character (`Cc`: `U+0000..=U+001F`, `U+007F..=U+009F`).
 ///
@@ -236,7 +396,7 @@ is_unicode_whitespace(cp: int) -> bool = cp == 32
 ///
 /// ## Returns
 /// `true` iff [cp] has General Category `Cc`.
-is_unicode_control(cp: int) -> bool = cp >= 0 && cp <= 31 || cp >= 127 && cp <= 159;
+is_unicode_control(cp: int) -> bool = cp >= 0 && cp <= TU_C0_MAX || cp >= TU_ASCII_DEL && cp <= TU_C1_MAX;
 
 /// Trims leading and trailing Unicode whitespace from [s] (mirroring Rust `str::trim`).
 ///
@@ -266,7 +426,8 @@ str_trim(s: Utf8String) -> Utf8String {
     while pos > start && !done;
     prev = loop {
       initial .p = pos - 1;
-      while p > start && bitAnd(s.byte_at(p) else #outOfBounds -> 0, 192) == 128;
+      while p > start
+        && bitAnd(s.byte_at(p) else #outOfBounds -> 0, TU_UTF8_CONT_PREFIX_MASK) == TU_UTF8_CONT_TAG;
       p' = p - 1;
     }.p;
     dc = utf8_decode_at(s, prev);
@@ -293,7 +454,8 @@ str_to_ascii_upper(s: Utf8String) -> Utf8String {
     initial .out = "";
     while pos < n;
     dc = utf8_decode_at(s, pos);
-    cp = if dc.cp >= 97 && dc.cp <= 122 then dc.cp - 32 else dc.cp;
+    cp = if dc.cp >= TU_ASCII_LOWER_A && dc.cp <= TU_ASCII_LOWER_Z then dc.cp
+      - TU_ASCII_CASE_DELTA else dc.cp;
     out' = out ++ scalar_to_str(cp);
     pos' = pos + dc.width;
   }.out
@@ -315,10 +477,11 @@ json_quote_str(text: Utf8String) -> Utf8String {
     initial .out = "";
     while pos < n;
     dc = utf8_decode_at(text, pos);
-    piece = if dc.cp == 34 { "\\\"" } else if dc.cp == 92 { "\\\\" } else if dc.cp == 8 {
-      "\\b"
-    } else if dc.cp == 12 { "\\f" } else if dc.cp == 10 { "\\n" } else if dc.cp == 13 { "\\r" } else if dc.cp
-      == 9 { "\\t" } else if dc.cp < 32 { "\\u" ++ int_to_hex_lower_4(dc.cp) } else { scalar_to_str(dc.cp) };
+    piece = if dc.cp == TU_ASCII_QUOTE { "\\\"" } else if dc.cp == TU_ASCII_BACKSLASH { "\\\\" } else if dc.cp
+      == TU_ASCII_BS { "\\b" } else if dc.cp == TU_ASCII_FF { "\\f" } else if dc.cp == TU_ASCII_LF {
+      "\\n"
+    } else if dc.cp == TU_ASCII_CR { "\\r" } else if dc.cp == TU_ASCII_TAB { "\\t" } else if dc.cp
+      < TU_ASCII_SPACE { "\\u" ++ int_to_hex_lower_4(dc.cp) } else { scalar_to_str(dc.cp) };
     out' = out ++ piece;
     pos' = pos + dc.width;
   }.out;

@@ -32,6 +32,10 @@ import resolve.export_hash_local_wl.{
 
 import resolve.export_hash_refs.{collect_decl_referenced_syms};
 
+local TAG_SCC_CANON_COMP = 0xE6;
+
+local SCC_WL_FALLBACK_THRESHOLD = 16;
+
 /// Appends every `SymId` from [src] onto [dst] in place.
 ///
 /// ## Params
@@ -185,7 +189,7 @@ local finalize_rooted_scc(
     ro = rooted_scc_order(root_u, in_comp, wl_slots, ctx, resolved);
     ord = ro[0];
     r_slots = ro[1];
-    h0 = hasher_new(#ast).write_tag(0xE6).write_u64(ord.len);
+    h0 = hasher_new(#ast).write_tag(TAG_SCC_CANON_COMP).write_u64(ord.len);
     h1 = loop oi {
       initial .ch = h0;
       while oi < ord.len;
@@ -240,7 +244,7 @@ local hash_local_scc(comp: [int], ctx: SccHashCtx, resolved: Map(int, Digest)) -
   );
   d = hash_local_decl_group(ctx.arena, decls, ctx.interner, env);
   resolved.set(sym.raw, d)
-} else if comp.len > 16 {
+} else if comp.len > SCC_WL_FALLBACK_THRESHOLD {
   // Above `MAX_CANON_SCC = 16`, sort deterministically by identifier name (`O(n log n)`).
   raw_names = loop i {
     initial .ns: [NamedSym] = [];

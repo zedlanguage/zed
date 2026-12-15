@@ -5,6 +5,45 @@
 
 import types.core_rt.fmt_num.{join_strs};
 
+/// Target bitmask for function declarations (`1 << 1` = `2`).
+FT_BIT_FN = 2;
+
+/// Target bitmask for parameters (`1 << 2` = `4`).
+FT_BIT_PARAM = 4;
+
+/// Target bitmask for fields (`1 << 3` = `8`).
+FT_BIT_FIELD = 8;
+
+/// Target bitmask for expressions (`1 << 4` = `16`).
+FT_BIT_EXPR = 16;
+
+/// Target bitmask for modules (`1 << 5` = `32`).
+FT_BIT_MODULE = 32;
+
+/// Bitmask covering all 6 facet targets (`0b11_1111` = `63`).
+FT_BITS_ALL = 63;
+
+/// Total number of facet target kinds (`6`).
+FT_TARGET_COUNT = 6;
+
+/// Unary facet op tag for `#not` (`2`).
+FT_UNARY_NOT = 2;
+
+/// Binary facet op tag for `#mul` (`2`).
+FT_BIN_MUL = 2;
+
+/// Binary facet op tag for `#div` (`3`).
+FT_BIN_DIV = 3;
+
+/// Binary facet op tag for `#mod` (`4`).
+FT_BIN_MOD = 4;
+
+/// Binary facet op tag for `#and` (`5`).
+FT_BIN_AND = 5;
+
+/// Binary facet op tag for `#or` (`6`).
+FT_BIN_OR = 6;
+
 /// Bitmask of target categories a facet may attach to (`design/04-04 §2.3.2`).
 ///
 /// ## Fields
@@ -50,7 +89,7 @@ facet_target_value() -> FacetTarget {
 /// Target bitmask for types (`1 << 1`).
 ///
 /// ## Returns
-/// `FacetTarget(bits: 2)`.
+/// `FacetTarget(bits: FT_BIT_FN)`.
 facet_target_type() -> FacetTarget {
   FacetTarget(bits: 2)
 }
@@ -58,7 +97,7 @@ facet_target_type() -> FacetTarget {
 /// Target bitmask for functions / callables (`1 << 2`).
 ///
 /// ## Returns
-/// `FacetTarget(bits: 4)`.
+/// `FacetTarget(bits: FT_BIT_PARAM)`.
 facet_target_function() -> FacetTarget {
   FacetTarget(bits: 4)
 }
@@ -66,7 +105,7 @@ facet_target_function() -> FacetTarget {
 /// Target bitmask for evaluations / calls (`1 << 3`).
 ///
 /// ## Returns
-/// `FacetTarget(bits: 8)`.
+/// `FacetTarget(bits: FT_BIT_FIELD)`.
 facet_target_eval() -> FacetTarget {
   FacetTarget(bits: 8)
 }
@@ -74,7 +113,7 @@ facet_target_eval() -> FacetTarget {
 /// Target bitmask for ports / capabilities (`1 << 4`).
 ///
 /// ## Returns
-/// `FacetTarget(bits: 16)`.
+/// `FacetTarget(bits: FT_BIT_EXPR)`.
 facet_target_port() -> FacetTarget {
   FacetTarget(bits: 16)
 }
@@ -82,7 +121,7 @@ facet_target_port() -> FacetTarget {
 /// Target bitmask for declarations (`1 << 5`).
 ///
 /// ## Returns
-/// `FacetTarget(bits: 32)`.
+/// `FacetTarget(bits: FT_BIT_MODULE)`.
 facet_target_decl() -> FacetTarget {
   FacetTarget(bits: 32)
 }
@@ -90,7 +129,7 @@ facet_target_decl() -> FacetTarget {
 /// Target bitmask combining all six target categories (`0b0011_1111 = 63`).
 ///
 /// ## Returns
-/// `FacetTarget(bits: 63)`.
+/// `FacetTarget(bits: FT_BITS_ALL)`.
 facet_target_all() -> FacetTarget {
   FacetTarget(bits: 63)
 }
@@ -188,7 +227,7 @@ facet_target_display_list(t: FacetTarget) -> Utf8String {
   names = loop {
     initial i = 0;
     initial .acc: [Utf8String] = [];
-    while i < 6;
+    while i < FT_TARGET_COUNT;
     bit_t = bits_tbl[i] else #outOfBounds -> facet_target_none();
     lbl = labels[i] else #outOfBounds -> "";
     i' = i + 1;
@@ -213,7 +252,7 @@ facet_op_unary_all() -> [FacetOpUnary] {
 /// ## Returns
 /// Discriminant in `[0, 2]`.
 facet_op_unary_tag(op: FacetOpUnary) -> int[0..=2] {
-  match op { #neg -> 0, #abs -> 1, #not -> 2 }
+  match op { #neg -> 0, #abs -> 1, #not -> FT_UNARY_NOT }
 }
 
 /// Returns the surface atom spelling (`"#neg"`, `"#abs"`, `"#not"`) of [op].
@@ -243,7 +282,15 @@ facet_op_binary_all() -> [FacetOpBinary] {
 /// ## Returns
 /// Discriminant in `[0, 6]`.
 facet_op_binary_tag(op: FacetOpBinary) -> int[0..=6] {
-  match op { #add -> 0, #sub -> 1, #mul -> 2, #div -> 3, #mod -> 4, #and -> 5, #or -> 6 }
+  match op {
+    #add -> 0,
+    #sub -> 1,
+    #mul -> FT_BIN_MUL,
+    #div -> FT_BIN_DIV,
+    #mod -> FT_BIN_MOD,
+    #and -> FT_BIN_AND,
+    #or -> FT_BIN_OR,
+  }
 }
 
 /// Returns the surface atom spelling (`"#add"`..`"#or"`) of [op].

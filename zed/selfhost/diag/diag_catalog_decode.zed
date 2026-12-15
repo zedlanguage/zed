@@ -10,6 +10,24 @@ import diag.model.{Severity};
 
 import diag.repair.{RepairSafety};
 
+/// TSV column index for severity (`2`).
+local CAT_COL_SEV = 2;
+
+/// TSV column index for summary (`3`).
+local CAT_COL_SUMMARY = 3;
+
+/// TSV column index for spec reference (`4`).
+local CAT_COL_SPEC_REF = 4;
+
+/// TSV column index for bad example (`5`).
+local CAT_COL_BAD_EX = 5;
+
+/// TSV column index for good example (`6`).
+local CAT_COL_GOOD_EX = 6;
+
+/// TSV column index for typical repair safety (`7`).
+local CAT_COL_SAFETY = 7;
+
 /// Decodes a compact one-letter severity tag (`"E"`, `"W"`, `"R"`, `"N"`) into `Severity`.
 ///
 /// ## Params
@@ -46,12 +64,12 @@ local decode_rule_row(row: Utf8String) -> RuleExplain {
   fs = row.split("\t");
   code = fs[0] else #outOfBounds -> "";
   title = fs[1] else #outOfBounds -> "";
-  sev = decode_severity(fs[2] else #outOfBounds -> "E");
-  summary = fs[3] else #outOfBounds -> "";
-  spec_ref = fs[4] else #outOfBounds -> "";
-  bad_example = fs[5] else #outOfBounds -> "";
-  good_example = fs[6] else #outOfBounds -> "";
-  typical_safety = decode_safety(fs[7] else #outOfBounds -> "B");
+  sev = decode_severity(fs[CAT_COL_SEV] else #outOfBounds -> "E");
+  summary = fs[CAT_COL_SUMMARY] else #outOfBounds -> "";
+  spec_ref = fs[CAT_COL_SPEC_REF] else #outOfBounds -> "";
+  bad_example = fs[CAT_COL_BAD_EX] else #outOfBounds -> "";
+  good_example = fs[CAT_COL_GOOD_EX] else #outOfBounds -> "";
+  typical_safety = decode_safety(fs[CAT_COL_SAFETY] else #outOfBounds -> "B");
   rule_explain_new(code, title, sev, summary, spec_ref, bad_example, good_example, typical_safety)
 }
 

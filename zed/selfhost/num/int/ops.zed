@@ -4,6 +4,8 @@
 //! `rem_euclid`, `rem_positive`, `pow`, `pow2`, `gcd`, `lcm`, and `gcd_u64`), separated into `num.int.ops` to
 //! keep every source file strictly under 500 LOC.
 
+import num.consts.{I64_SIGN_SHIFT};
+
 import num.error.{NumError};
 
 import num.int.{
@@ -196,7 +198,7 @@ int_pow_u32(base: Int, exp: int) -> Int {
 ///
 /// ## Returns
 /// Canonical [Int] equal to $2^{shift}$.
-int_pow2(shift: int[0..]) -> Int = if shift < 63 { Int(repr: #small(shl(1, shift))) } else {
+int_pow2(shift: int[0..]) -> Int = if shift < I64_SIGN_SHIFT { Int(repr: #small(shl(1, shift))) } else {
   // As in Rust `Int::pow2`, shifts below 63 fit the `#small` range; larger shifts build limbs.
   int_from_bigint(false, limbs_shl([1], shift))
 };

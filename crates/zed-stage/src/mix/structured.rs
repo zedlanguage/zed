@@ -239,17 +239,27 @@ impl MixEngine<'_> {
             .map(|r| r.params.clone())
             .unwrap_or_default();
         for (idx, &of) in old_fwd.iter().enumerate() {
-            let c = (!self.is_security_isolated(of))
-                .then(|| self.get_const(of).cloned())
+            let cm = (!self.is_security_isolated(of))
+                .then(|| self.get_const_map_id(of))
                 .flatten();
-            let v = if c.is_some() {
-                None
+            if let Some(cm_id) = cm {
+                spliced_params.push(None);
+                if let Some(&tp) = taken_params.get(idx) {
+                    self.bind_const_map_id(tp, None, cm_id);
+                }
             } else {
-                Some(self.materialize_val(of, dst_region, span))
-            };
-            spliced_params.push(v);
-            if let Some(&tp) = taken_params.get(idx) {
-                self.bind_entry(tp, v, c);
+                let c = (!self.is_security_isolated(of))
+                    .then(|| self.get_const(of).cloned())
+                    .flatten();
+                let v = if c.is_some() {
+                    None
+                } else {
+                    Some(self.materialize_val(of, dst_region, span))
+                };
+                spliced_params.push(v);
+                if let Some(&tp) = taken_params.get(idx) {
+                    self.bind_entry(tp, v, c);
+                }
             }
         }
         let parent = std::mem::replace(rw, MixRegionWork::empty());

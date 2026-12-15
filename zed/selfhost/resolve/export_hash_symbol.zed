@@ -27,6 +27,18 @@ import resolve.export_hash_refs.{collect_decl_referenced_syms};
 
 import resolve.model.{Namespace};
 
+local TAG_SYM_ABSENT = 240;
+
+local TAG_SYM_SALTED = 242;
+
+local TAG_SYM_REEXPORT = 243;
+
+local TAG_SYM_SCC_MEMBERS = 0xF4;
+
+local TAG_SYM_SCC_EDGES = 0xF5;
+
+local TAG_SYM_SCC_CLOSED = 0xF6;
+
 /// Alpha-normalized BLAKE3 fingerprint for one `(symbol_name, Namespace)` export slot.
 ///
 /// Mirrors `export_hash_symbol::DefFingerprint`.
@@ -36,7 +48,7 @@ struct DefFingerprint { digest: Digest }
 ///
 /// Mirrors `DefFingerprint::absent`.
 def_fingerprint_absent() -> DefFingerprint = DefFingerprint(
-  digest: hasher_new(#module).write_tag(240).write_str("zed.export.absent.v1").finish,
+  digest: hasher_new(#module).write_tag(TAG_SYM_ABSENT).write_str("zed.export.absent.v1").finish,
 );
 
 /// Returns `true` when [fp] equals [def_fingerprint_absent].
@@ -118,7 +130,7 @@ unit_export_fingerprint_get(
 ///
 /// Mirrors `UnitExportFingerprints::with_dependency_salt`.
 salt_def_fingerprint(base: DefFingerprint, salt: Digest) -> DefFingerprint = DefFingerprint(
-  digest: hasher_new(#module).write_tag(242).write_digest(base.digest).write_digest(salt).finish,
+  digest: hasher_new(#module).write_tag(TAG_SYM_SALTED).write_digest(base.digest).write_digest(salt).finish,
 );
 
 /// Canonical sorted set of outgoing symbol queries recorded by one compilation unit.
@@ -131,7 +143,7 @@ struct UnitSymbolQueries { entries: [SymbolQueryEntry], digest: Digest }
 /// Mirrors `UnitSymbolQueries::from_entries`.
 unit_symbol_queries_from_entries(entries: [SymbolQueryEntry]) -> UnitSymbolQueries {
   st = loop i {
-    initial .h = hasher_new(#module).write_tag(243);
+    initial .h = hasher_new(#module).write_tag(TAG_SYM_REEXPORT);
     while i < entries.len;
     h' = match entries[i] {
       #outOfBounds -> h,
@@ -300,7 +312,7 @@ compute_closed_export_summaries(
     sorted_mems = sort_export_summaries(acc.mems);
     sorted_succs = sort_digests(acc.succs);
     h_mem = loop mi {
-      initial .h = hasher_new(#module).write_tag(0xF4);
+      initial .h = hasher_new(#module).write_tag(TAG_SYM_SCC_MEMBERS);
       while mi < sorted_mems.len;
       h' = match sorted_mems[mi] {
         #outOfBounds -> h,
@@ -308,7 +320,7 @@ compute_closed_export_summaries(
       };
     }.h;
     h_fin = loop si {
-      initial .h = h_mem.write_tag(0xF5);
+      initial .h = h_mem.write_tag(TAG_SYM_SCC_EDGES);
       while si < sorted_succs.len;
       d = sorted_succs[si] else #outOfBounds -> digest_zero();
       dup = si > 0 && digest_eq(d, sorted_succs[si - 1] else #outOfBounds -> digest_zero());
@@ -330,7 +342,10 @@ compute_closed_export_summaries(
               c = get_int(scc.component_of, u, -1);
               match comp_digests[c] {
                 #outOfBounds -> item.digest,
-                cl -> hasher_new(#module).write_tag(0xF6).write_digest(item.digest).write_digest(cl).finish,
+                cl -> hasher_new(#module)
+                  .write_tag(TAG_SYM_SCC_CLOSED)
+                  .write_digest(item.digest)
+                  .write_digest(cl).finish,
               }
             },
           },

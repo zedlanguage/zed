@@ -1,0 +1,413 @@
+//! Shared named ASCII, UTF-8, bit-layout, and IEEE-754 constants for `zed/selfhost/syntax/`.
+//!
+//! Mirrors: crates/zed-syntax/src/lib.rs
+//!
+//! All integer constants intentionally omit `: int` annotations so `zed-check` preserves exact singleton
+//! interval types across workspace flattening. Contains zero functions so reachability suites remain 100%.
+
+// --- 1. ASCII Whitespace, Punctuation & Delimiter Codes ---
+
+/// ASCII horizontal tab `'\t'` (`9`).
+ASCII_TAB = 9;
+
+/// ASCII line feed `'\n'` (`10`).
+ASCII_LF = 10;
+
+/// ASCII form feed `'\x0C'` (`12`).
+ASCII_FF = 12;
+
+/// ASCII carriage return `'\r'` (`13`).
+ASCII_CR = 13;
+
+/// ASCII space `' '` (`32`).
+ASCII_SPACE = 32;
+
+/// ASCII `'!'` (`33`).
+ASCII_BANG = 33;
+
+/// ASCII `'"'` (`34`).
+ASCII_DQUOTE = 34;
+
+/// ASCII `'#'` (`35`).
+ASCII_HASH = 35;
+
+/// ASCII `'$'` (`36`).
+ASCII_DOLLAR = 36;
+
+/// ASCII `'%'` (`37`).
+ASCII_PERCENT = 37;
+
+/// ASCII `'&'` (`38`).
+ASCII_AMP = 38;
+
+/// ASCII `'\''` (`39`).
+ASCII_SQUOTE = 39;
+
+/// ASCII `'('` (`40`).
+ASCII_LPAREN = 40;
+
+/// ASCII `')'` (`41`).
+ASCII_RPAREN = 41;
+
+/// ASCII `'*'` (`42`).
+ASCII_STAR = 42;
+
+/// ASCII `'+'` (`43`).
+ASCII_PLUS = 43;
+
+/// ASCII `','` (`44`).
+ASCII_COMMA = 44;
+
+/// ASCII `'-'` (`45`).
+ASCII_MINUS = 45;
+
+/// ASCII `'.'` (`46`).
+ASCII_DOT = 46;
+
+/// ASCII `'/'` (`47`).
+ASCII_SLASH = 47;
+
+/// ASCII `'0'` (`48`).
+ASCII_DIGIT_0 = 48;
+
+/// ASCII `'1'` (`49`).
+ASCII_DIGIT_1 = 49;
+
+/// ASCII `'7'` (`55`).
+ASCII_DIGIT_7 = 55;
+
+/// ASCII `'8'` (`56`).
+ASCII_DIGIT_8 = 56;
+
+/// ASCII `'9'` (`57`).
+ASCII_DIGIT_9 = 57;
+
+/// ASCII `':'` (`58`).
+ASCII_COLON = 58;
+
+/// ASCII `';'` (`59`).
+ASCII_SEMI = 59;
+
+/// ASCII `'<'` (`60`).
+ASCII_LT = 60;
+
+/// ASCII `'='` (`61`).
+ASCII_EQ = 61;
+
+/// ASCII `'>'` (`62`).
+ASCII_GT = 62;
+
+/// ASCII `'?'` (`63`).
+ASCII_QUEST = 63;
+
+/// ASCII `'@'` (`64`).
+ASCII_AT = 64;
+
+/// ASCII `'A'` (`65`).
+ASCII_UPPER_A = 65;
+
+/// ASCII `'B'` (`66`).
+ASCII_UPPER_B = 66;
+
+/// ASCII `'E'` (`69`).
+ASCII_UPPER_E = 69;
+
+/// ASCII `'F'` (`70`).
+ASCII_UPPER_F = 70;
+
+/// ASCII `'O'` (`79`).
+ASCII_UPPER_O = 79;
+
+/// ASCII `'X'` (`88`).
+ASCII_UPPER_X = 88;
+
+/// ASCII `'Z'` (`90`).
+ASCII_UPPER_Z = 90;
+
+/// ASCII `'['` (`91`).
+ASCII_LBRACKET = 91;
+
+/// ASCII `'\\'` (`92`).
+ASCII_BACKSLASH = 92;
+
+/// ASCII `']'` (`93`).
+ASCII_RBRACKET = 93;
+
+/// ASCII `'^'` (`94`).
+ASCII_CARET = 94;
+
+/// ASCII `'_'` (`95`).
+ASCII_UNDERSCORE = 95;
+
+/// ASCII ``'`'`` (`96`).
+ASCII_BACKTICK = 96;
+
+/// ASCII `'a'` (`97`).
+ASCII_LOWER_A = 97;
+
+/// ASCII `'b'` (`98`).
+ASCII_LOWER_B = 98;
+
+/// ASCII `'e'` (`101`).
+ASCII_LOWER_E = 101;
+
+/// ASCII `'f'` (`102`).
+ASCII_LOWER_F = 102;
+
+/// ASCII `'m'` (`109`).
+ASCII_LOWER_M = 109;
+
+/// ASCII `'n'` (`110`).
+ASCII_LOWER_N = 110;
+
+/// ASCII `'o'` (`111`).
+ASCII_LOWER_O = 111;
+
+/// ASCII `'r'` (`114`).
+ASCII_LOWER_R = 114;
+
+/// ASCII `'t'` (`116`).
+ASCII_LOWER_T = 116;
+
+/// ASCII `'u'` (`117`).
+ASCII_LOWER_U = 117;
+
+/// ASCII `'x'` (`120`).
+ASCII_LOWER_X = 120;
+
+/// ASCII `'z'` (`122`).
+ASCII_LOWER_Z = 122;
+
+/// ASCII `'{'` (`123`).
+ASCII_LBRACE = 123;
+
+/// ASCII `'|'` (`124`).
+ASCII_PIPE = 124;
+
+/// ASCII `'}'` (`125`).
+ASCII_RBRACE = 125;
+
+/// ASCII `'~'` (`126`).
+ASCII_TILDE = 126;
+
+// --- 2. UTF-8 Encoding & Decoding Constants ---
+
+/// UTF-8 1-byte ASCII exclusive ceiling (`0x80`).
+UTF8_ASCII_END = 0x80;
+
+/// UTF-8 continuation byte base (`0x80`).
+UTF8_CONT_BASE = 0x80;
+
+/// UTF-8 2-byte lead base (`0xC0`).
+UTF8_LEAD2_BASE = 0xC0;
+
+/// UTF-8 3-byte lead base (`0xE0`).
+UTF8_LEAD3_BASE = 0xE0;
+
+/// UTF-8 4-byte lead base (`0xF0`).
+UTF8_LEAD4_BASE = 0xF0;
+
+/// UTF-8 2-byte lead payload mask (`0x1F`).
+UTF8_LEAD2_MASK = 0x1F;
+
+/// UTF-8 3-byte lead payload mask (`0x0F`).
+UTF8_LEAD3_MASK = 0x0F;
+
+/// UTF-8 4-byte lead payload mask (`0x07`).
+UTF8_LEAD4_MASK = 0x07;
+
+/// UTF-8 6-bit continuation payload mask (`0x3F`).
+UTF8_CONT_MASK = 0x3F;
+
+/// UTF-8 continuation radix (`64`).
+UTF8_CONT_RADIX = 64;
+
+/// UTF-8 1-continuation bit shift (`6`).
+UTF8_CONT_SHIFT = 6;
+
+/// UTF-8 2-continuation bit shift (`12`).
+UTF8_CONT_SHIFT2 = 12;
+
+/// UTF-8 3-continuation bit shift (`18`).
+UTF8_CONT_SHIFT3 = 18;
+
+/// UTF-8 2-byte code point exclusive ceiling (`2048`).
+UTF8_2BYTE_END = 2048;
+
+/// UTF-8 3-byte code point exclusive ceiling (`65536`).
+UTF8_3BYTE_END = 65536;
+
+// --- 3. Bit-Width, Bitset, & Decimal/Hex Constants ---
+
+/// Decimal base (`10`).
+DEC_BASE = 10;
+
+/// Hexadecimal base (`16`).
+HEX_BASE = 16;
+
+/// Bits per byte (`8`).
+BITS_PER_BYTE = 8;
+
+/// Bit shift from bit offset to byte index (`3`).
+BYTE_BIT_SHIFT = 3;
+
+/// Low 3-bit mask for bit-within-byte offset (`7`).
+BYTE_BIT_MASK = 7;
+
+/// Bit shift from byte value to 32-bit bitset lane (`5`).
+LANE_BIT_SHIFT = 5;
+
+/// Low 5-bit mask for bit-within-32-bit-lane (`31`).
+LANE_BIT_MASK = 31;
+
+/// Bit width of a 32-bit word (`32`).
+BITS_32 = 32;
+
+/// Bit width of a 64-bit word (`64`).
+BITS_64 = 64;
+
+/// 64-bit sign-bit position (`63`).
+I64_SIGN_SHIFT = 63;
+
+/// Unsigned 32-bit mask (`0xFFFF_FFFF`).
+U32_MASK = 0xFFFF_FFFF;
+
+/// Unsigned 64-bit mask (`0xFFFF_FFFF_FFFF_FFFF`).
+U64_MASK = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Signed 64-bit maximum (`0x7FFF_FFFF_FFFF_FFFF`).
+I64_MAX = 0x7FFF_FFFF_FFFF_FFFF;
+
+/// Unsigned 64-bit sign bit / `|I64_MIN|` (`0x8000_0000_0000_0000`).
+I64_MIN_MAG = 0x8000_0000_0000_0000;
+
+/// Length of triple-quote delimiter `"""` (`3`).
+TRIPLE_QUOTE_LEN = 3;
+
+/// Maximum ATX Markdown heading hash count (`6`).
+ATX_MAX_HASHES = 6;
+
+/// Minimum fenced code block marker run length (`3`).
+FENCE_MIN_RUN = 3;
+
+// --- 4. IEEE-754 `f64` & `f32` Constants for User-Grammar Float Codec ---
+
+/// Canonical `f64` quiet NaN bit pattern (`0x7FF8_0000_0000_0000`).
+F64_CANON_NAN_BITS = 0x7FF8_0000_0000_0000;
+
+/// `f64` positive infinity bit pattern (`0x7FF0_0000_0000_0000`).
+F64_POS_INF_BITS = 0x7FF0_0000_0000_0000;
+
+/// `f64` negative infinity bit pattern (`0xFFF0_0000_0000_0000`).
+F64_NEG_INF_BITS = 0xFFF0_0000_0000_0000;
+
+/// `f64` sign bit (`0x8000_0000_0000_0000`).
+F64_SIGN_BIT = 0x8000_0000_0000_0000;
+
+/// `f64` fraction bit width (`52`).
+F64_FRAC_BITS = 52;
+
+/// `f64` significand precision including hidden bit (`53`).
+F64_SIG_BITS = 53;
+
+/// `f64` hidden bit (`0x0010_0000_0000_0000`).
+F64_HIDDEN_BIT = 0x0010_0000_0000_0000;
+
+/// `f64` fraction mask (`0x000F_FFFF_FFFF_FFFF`).
+F64_FRAC_MASK = 0x000F_FFFF_FFFF_FFFF;
+
+/// `f64` exponent field mask (`0x7FF`).
+F64_EXP_MASK = 0x7FF;
+
+/// `f64` exponent bias (`1023`).
+F64_EXP_BIAS = 1023;
+
+/// `f64` minimum normal unbiased exponent (`-1022`).
+F64_EMIN = -1022;
+
+/// `f64` minimum subnormal unbiased exponent (`-1074`).
+F64_SUBNORMAL_EMIN = -1074;
+
+/// `f64` subnormal exponent bias offset (`1075`).
+F64_SUBNORMAL_OFFSET = 1075;
+
+/// Canonical `f32` quiet NaN bit pattern (`0x7FC0_0000`).
+F32_CANON_NAN_BITS = 0x7FC0_0000;
+
+/// `f32` positive infinity bit pattern (`0x7F80_0000`).
+F32_POS_INF_BITS = 0x7F80_0000;
+
+/// `f32` fraction bit width (`23`).
+F32_FRAC_BITS = 23;
+
+/// `f32` significand precision including hidden bit (`24`).
+F32_SIG_BITS = 24;
+
+/// `f32` fraction mask (`0x007F_FFFF`).
+F32_FRAC_MASK = 0x007F_FFFF;
+
+/// `f32` exponent field mask (`0xFF`).
+F32_EXP_MASK = 0xFF;
+
+/// `f32` exponent bias (`127`).
+F32_EXP_BIAS = 127;
+
+/// `f32` minimum normal unbiased exponent (`-126`).
+F32_EMIN = -126;
+
+/// `f32` sign bit (`0x8000_0000`).
+F32_SIGN_BIT = 0x8000_0000;
+
+/// `f32` sign bit shift (`31`).
+F32_SIGN_SHIFT = 31;
+
+/// Rational `log10(2)` numerator (`30103 / 100000`).
+LOG10_2_NUM_1E5 = 30103;
+
+/// Rational `log10(2)` denominator (`100000`).
+LOG10_2_DEN_1E5 = 100000;
+
+/// ASCII `DEL` control character (`0x7F`).
+ASCII_DEL = 0x7F;
+
+/// Highest ASCII C0 control character (`0x1F`).
+ASCII_MAX_CTRL = 0x1F;
+
+/// Maximum unsigned 8-bit byte value (`0xFF`).
+UTF8_MAX_BYTE = 0xFF;
+
+/// Maximum Unicode scalar value (`0x10FFFF`).
+UNICODE_MAX_SCALAR = 0x10FFFF;
+
+/// First Unicode UTF-16 surrogate code point (`0xD800`).
+UNICODE_SURROGATE_MIN = 0xD800;
+
+/// Last Unicode UTF-16 surrogate code point (`0xDFFF`).
+UNICODE_SURROGATE_MAX = 0xDFFF;
+
+/// Last scalar code point before UTF-16 surrogates (`0xD7FF`).
+UNICODE_SURROGATE_BEFORE = 0xD7FF;
+
+/// First scalar code point after UTF-16 surrogates (`0xE000`).
+UNICODE_SURROGATE_AFTER = 0xE000;
+
+/// Unicode replacement character `U+FFFD`.
+UNICODE_REPLACEMENT = 0xFFFD;
+
+/// Octal radix (`8`).
+OCT_BASE = 8;
+
+/// Maximum decimal digit value (`9`).
+DEC_MAX_DIGIT = 9;
+
+/// `f32` hidden bit (`0x0080_0000`).
+F32_HIDDEN_BIT = 0x0080_0000;
+
+/// `f32` significand carry-out bit (`0x0100_0000`).
+F32_CARRY_BIT = 0x0100_0000;
+
+/// `f64` significand carry-out bit (`0x0020_0000_0000_0000`).
+F64_CARRY_BIT = 0x0020_0000_0000_0000;
+
+/// Bit shift between `f64` and `f32` fraction fields (`52 - 23 = 29`).
+F64_TO_F32_FRAC_SHIFT = 29;

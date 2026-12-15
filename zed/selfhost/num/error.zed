@@ -4,6 +4,8 @@
 //! helpers (`Ord`) used across `int`, `arith`, `rat`, `float`, and `float16`. All operations are pure (`O(1)`
 //! time and memory).
 
+import num.consts.{ASCII_DIGIT_0, DEC_BASE, NIBBLE_MASK};
+
 /// Total three-way comparison outcome mirroring `std::cmp::Ordering`.
 ///
 /// ## Variants
@@ -114,9 +116,9 @@ int_dec_str(n: int) -> Utf8String {
       initial rem = n;
       initial .digits: [int] = [];
       while rem > 0;
-      d = rem mod 10;
+      d = rem mod DEC_BASE;
       digits' = digits.push(d);
-      rem' = rem div 10;
+      rem' = rem div DEC_BASE;
     }.digits;
     // Emit collected digits from most-significant to least-significant.
     loop i {
@@ -124,7 +126,7 @@ int_dec_str(n: int) -> Utf8String {
       while i < rev.len;
       idx = rev.len - 1 - i;
       d = rev[idx] else #outOfBounds -> 0;
-      ch = from_codepoint(48 + bitAnd(d, 15));
+      ch = from_codepoint(ASCII_DIGIT_0 + bitAnd(d, NIBBLE_MASK));
       out' = out ++ ch;
     }.out
   }

@@ -21,6 +21,7 @@ mod eval_kernel;
 mod eval_zir;
 mod local_hash;
 mod loop_guard;
+mod map_fold;
 mod prim_fold;
 mod rewrite;
 mod rewrite_match;

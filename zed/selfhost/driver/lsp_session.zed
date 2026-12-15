@@ -19,6 +19,12 @@ import driver.live_patch.engine.{LivePatchEngine, live_patch_engine_new};
 
 import driver.live_patch.types.{LivePatchCap};
 
+import driver.lsp_session.cross_file.{
+  resolve_cross_file_definition,
+  resolve_cross_file_hover,
+  should_try_cross_file,
+};
+
 import driver.lsp_session.edit_ops.{apply_unit_edit_impl, close_unit_impl, open_unit_impl};
 
 import driver.lsp_session.features.{
@@ -221,9 +227,17 @@ lsp_session_hover(sess: LspWorkspaceSession, uri: Utf8String, line: int, col: in
     #outOfBounds -> #none,
     slot -> {
       byte_off = line_col_to_byte_offset(slot.source, line, col);
-      match lookup_span_at(slot.span_index, byte_off) {
-        #none -> #none,
-        entry -> build_hover_info(entry, sess.live_engine, slot.decls),
+      local_entry = lookup_span_at(slot.span_index, byte_off);
+      if should_try_cross_file(local_entry, slot.source, byte_off) {
+        match resolve_cross_file_hover(sess.units, idx, line, col, byte_off, sess.live_engine) {
+          #none -> match local_entry {
+            #none -> #none,
+            entry -> build_hover_info(entry, sess.live_engine, slot.decls),
+          },
+          info -> info,
+        }
+      } else {
+        match local_entry { #none -> #none, entry -> build_hover_info(entry, sess.live_engine, slot.decls) }
       }
     },
   },
@@ -248,15 +262,32 @@ lsp_session_goto_definition(sess: LspWorkspaceSession, uri: Utf8String, line: in
     #outOfBounds -> #none,
     slot -> {
       byte_off = line_col_to_byte_offset(slot.source, line, col);
-      match lookup_span_at(slot.span_index, byte_off) {
-        #none -> #none,
-        entry -> LspLocation(
-          uri:,
-          line: entry.def_line,
-          col: entry.def_col,
-          start_byte: entry.def_start_byte,
-          end_byte: entry.def_end_byte,
-        ),
+      local_entry = lookup_span_at(slot.span_index, byte_off);
+      if should_try_cross_file(local_entry, slot.source, byte_off) {
+        match resolve_cross_file_definition(sess.units, idx, byte_off) {
+          #none -> match local_entry {
+            #none -> #none,
+            entry -> LspLocation(
+              uri:,
+              line: entry.def_line,
+              col: entry.def_col,
+              start_byte: entry.def_start_byte,
+              end_byte: entry.def_end_byte,
+            ),
+          },
+          loc -> loc,
+        }
+      } else {
+        match local_entry {
+          #none -> #none,
+          entry -> LspLocation(
+            uri:,
+            line: entry.def_line,
+            col: entry.def_col,
+            start_byte: entry.def_start_byte,
+            end_byte: entry.def_end_byte,
+          ),
+        }
       }
     },
   },

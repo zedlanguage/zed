@@ -90,42 +90,16 @@ LIB_LIBSYSTEM = 4;
 /// Import module: `wasi_snapshot_preview1`.
 LIB_WASI = 5;
 
+/// Composite sort-key stride separating library id from import id in `ui_import_order`.
+local IMPORT_KEY_STRIDE = 1048576;
+
 /// Canonical name of an import library id (`LIB_*`).
-lib_name(lib: int) -> Utf8String = match lib {
-  0 -> "kernel32.dll",
-  1 -> "ws2_32.dll",
-  2 -> "bcrypt.dll",
-  3 -> "ntdll.dll",
-  4 -> "/usr/lib/libSystem.B.dylib",
-  _ -> "wasi_snapshot_preview1",
-};
+lib_name(lib: int) -> Utf8String = if lib == LIB_KERNEL32 { "kernel32.dll" } else if lib == LIB_WS2_32 {
+  "ws2_32.dll"
+} else if lib == LIB_BCRYPT { "bcrypt.dll" } else if lib == LIB_NTDLL { "ntdll.dll" } else if lib
+  == LIB_LIBSYSTEM { "/usr/lib/libSystem.B.dylib" } else { "wasi_snapshot_preview1" };
 
 /// Relocatable, format-neutral compilation unit image.
-///
-/// ## Fields
-/// - [isa]: Instruction-set family of every code atom.
-/// - [atom_name]: Symbol name per atom.
-/// - [atom_sect]: Section class per atom (`SEC_*`).
-/// - [atom_start]: Start offset of each atom's bytes inside [bytes].
-/// - [atom_size]: Byte size per atom (BSS atoms own no bytes).
-/// - [atom_align]: Alignment per atom.
-/// - [atom_wasm_type]: Wasm function signature key (`params * 4 + results`) per code atom.
-/// - [bytes]: Concatenated atom contents.
-/// - [roots]: Exported atoms kept alive by `--gc-sections`.
-/// - [entry]: Entry atom (`_start` / `main`).
-/// - [rel_atom]: Atom containing each relocation.
-/// - [rel_off]: Offset of each relocation inside its atom.
-/// - [rel_kind]: Relocation kind (`R_*`).
-/// - [rel_tgt]: Target atom or import id.
-/// - [rel_ext]: Target namespace (`TGT_ATOM` / `TGT_IMPORT`).
-/// - [rel_add]: Addend.
-/// - [imp_lib]: Library id per import.
-/// - [imp_name]: Unprefixed symbol name per import.
-/// - [imp_wasm_type]: Wasm signature key per import.
-/// - [unw_atom]: Function atom of each unwind frame descriptor.
-/// - [unw_prolog]: Prologue byte length.
-/// - [unw_frame]: Fixed stack allocation after the frame-pointer save.
-/// - [unw_fp]: `1` when the prologue saves the frame pointer (`push rbp` / `stp x29, x30`).
 struct UnitImage {
   isa: IsaKind,
   atom_name: [Utf8String],
@@ -153,20 +127,9 @@ struct UnitImage {
 }
 
 /// `--gc-sections` reachability result.
-///
-/// ## Fields
-/// - [atom_live]: `1` per reachable atom.
-/// - [imp_live]: `1` per import referenced from a reachable atom.
-/// - [live_count]: Number of reachable atoms.
 struct GcResult { atom_live: [int], imp_live: [int], live_count: int }
 
 /// One laid-out output section.
-///
-/// ## Fields
-/// - [order]: Live atoms of the section in deterministic placement order.
-/// - [addr]: Virtual address per atom (other sections' entries are carried through unchanged).
-/// - [bytes]: Section file contents (empty for BSS).
-/// - [size]: Section virtual size.
 struct SectLayout { order: [int], addr: [int], bytes: [int], size: int }
 
 /// Empty image for one ISA.
@@ -197,14 +160,6 @@ unit_image_new(isa: IsaKind) -> UnitImage = UnitImage(
 );
 
 /// Appends one atom; its id is the previous atom count.
-///
-/// ## Params
-/// - [img]: Image being built.
-/// - [name]: Symbol name.
-/// - [sect]: Section class (`SEC_*`).
-/// - [content]: Atom bytes (ignored for `SEC_BSS`, whose size is `content.len`).
-/// - [align]: Alignment.
-/// - [wasm_type]: Wasm signature key (`0` for data or native code).
 ui_add_atom(
   img: UnitImage,
   name: Utf8String,
@@ -226,15 +181,6 @@ ui_add_atom(
 }
 
 /// Appends one relocation.
-///
-/// ## Params
-/// - [img]: Image being built.
-/// - [atom]: Atom containing the fixup.
-/// - [off]: Offset inside the atom.
-/// - [kind]: Relocation kind (`R_*`).
-/// - [tgt]: Target atom or import id.
-/// - [ext]: Target namespace (`TGT_ATOM` / `TGT_IMPORT`).
-/// - [addend]: Addend.
 ui_add_reloc(
   img: UnitImage,
   atom: int,
@@ -253,12 +199,6 @@ ui_add_reloc(
 };
 
 /// Appends one external OS import; its id is the previous import count.
-///
-/// ## Params
-/// - [img]: Image being built.
-/// - [lib]: Library id (`LIB_*`).
-/// - [name]: Unprefixed symbol name.
-/// - [wasm_type]: Wasm signature key (`0` for native imports).
 ui_add_import(img: UnitImage, lib: int, name: Utf8String, wasm_type: int) -> UnitImage = img with {
   imp_lib = img.imp_lib.push(lib),
   imp_name = img.imp_name.push(name),
@@ -266,13 +206,6 @@ ui_add_import(img: UnitImage, lib: int, name: Utf8String, wasm_type: int) -> Uni
 };
 
 /// Appends one unwind frame descriptor.
-///
-/// ## Params
-/// - [img]: Image being built.
-/// - [atom]: Function atom.
-/// - [prolog]: Prologue byte length.
-/// - [frame]: Fixed stack allocation.
-/// - [fp]: `1` when the prologue saves the frame pointer.
 ui_add_unwind(img: UnitImage, atom: int, prolog: int, frame: int, fp: int) -> UnitImage = img with {
   unw_atom = img.unw_atom.push(atom),
   unw_prolog = img.unw_prolog.push(prolog),
@@ -281,20 +214,12 @@ ui_add_unwind(img: UnitImage, atom: int, prolog: int, frame: int, fp: int) -> Un
 };
 
 /// Marks [atom] as the entry point (and therefore a reachability root).
-///
-/// ## Params
-/// - [img]: Image being built.
-/// - [atom]: Entry atom.
 ui_set_entry(img: UnitImage, atom: int) -> UnitImage = img with {
   entry = atom,
   roots = img.roots.push(atom),
 };
 
 /// Marks [atom] as an exported reachability root (`@export` / `--gc-sections` keep set).
-///
-/// ## Params
-/// - [img]: Image being built.
-/// - [atom]: Exported atom.
 ui_add_root(img: UnitImage, atom: int) -> UnitImage = img with { roots = img.roots.push(atom) };
 
 /// Whether every element of [xs] equals [v].
@@ -327,8 +252,8 @@ ui_validate(img: UnitImage) -> #ok | #invalidImage {
     s = gb(img.atom_sect, i);
     st = gb(img.atom_start, i);
     sz = gb(img.atom_size, i);
-    ok' = s >= 0
-      && s <= 3
+    ok' = s >= SEC_TEXT
+      && s <= SEC_BSS
       && sz >= 0
       && gb(img.atom_align, i) >= 1
       && (s == SEC_BSS || st >= 0 && st + sz <= img.bytes.len);
@@ -352,8 +277,8 @@ ui_validate(img: UnitImage) -> #ok | #invalidImage {
       && o + w <= gb(img.atom_size, a)
       && t >= 0
       && t < lim
-      && k >= 1
-      && k <= 15;
+      && k >= R_X64_PC32
+      && k <= R_WASM_ADDR_I32;
   }.ok;
   unw_ok = loop u {
     initial .ok = rels_ok;
@@ -430,13 +355,6 @@ ui_gc_sections(img: UnitImage) -> GcResult {
 }
 
 /// Lays out the live atoms of one section class at [base], in atom-id order, honouring alignment.
-///
-/// ## Params
-/// - [img]: Image.
-/// - [gc]: Reachability result.
-/// - [sect]: Section class (`SEC_*`).
-/// - [base]: Section start virtual address.
-/// - [addr_in]: Per-atom address table carried across sections.
 ui_layout_section(img: UnitImage, gc: GcResult, sect: int, base: int, addr_in: [int]) -> SectLayout {
   r = loop i {
     initial .order: [int] = [];
@@ -468,10 +386,6 @@ ui_live_in_section(img: UnitImage, gc: GcResult, sect: int) -> int = loop i {
 }.n;
 
 /// Live imports ordered by `(library, id)` with their dense ranks.
-///
-/// ## Fields
-/// - [order]: Live import ids in rank order.
-/// - [rank]: Rank per import id (meaningful only for live imports).
 struct ImportOrder { order: [int], rank: [int] }
 
 /// Orders the live imports by library then id (deterministic IAT / GOT / chained-import ordinals).
@@ -484,7 +398,7 @@ ui_import_order(img: UnitImage, gc: GcResult) -> ImportOrder {
   keys = loop i {
     initial .out: [int] = [];
     while i < ids.len;
-    out' = out.push(gb(img.imp_lib, gb(ids, i)) * 1048576 + gb(ids, i));
+    out' = out.push(gb(img.imp_lib, gb(ids, i)) * IMPORT_KEY_STRIDE + gb(ids, i));
   }.out;
   perm = argsort(keys);
   r = loop k {

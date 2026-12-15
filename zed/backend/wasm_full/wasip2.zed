@@ -298,21 +298,21 @@ emit_wasip2_component(granted_mask: int, is_cryptosafe: bool) -> [int]
   }
 }
 
-local CM_SEC_MIN: int = 0;
+local CM_SEC_MIN = 0;
 
-local CM_SEC_CORE_MOD: int = 1;
+local CM_SEC_CORE_MOD = 1;
 
-local CM_SEC_CANON: int = 8;
+local CM_SEC_CANON = 8;
 
-local CM_SEC_MAX: int = 11;
+local CM_SEC_MAX = 11;
 
-local CM_ERR_OK: int = 0;
+local CM_ERR_OK = 0;
 
-local CM_ERR_BAD_SEC: int = 1;
+local CM_ERR_BAD_SEC = 1;
 
-local CM_ERR_TRUNC: int = 2;
+local CM_ERR_TRUNC = 2;
 
-local CM_ERR_BAD_CORE: int = 3;
+local CM_ERR_BAD_CORE = 3;
 
 /// Validates a WebAssembly Component Model binary header, section framing, and embedded core modules.
 validate_component_binary(bytes: [int]) -> ComponentValidation | CompErr {

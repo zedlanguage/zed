@@ -1,11 +1,5 @@
-//! Canonical closed `i64` interval sets (`Value::IntervalSet`) and static `TestIntervalSet` evaluation
-//! (`zed/selfhost/kernel/interval_set.zed`).
-//!
-//! Mirrors `crates/zed-kernel/src/interval_set.rs` 1-to-1: `O(K log K)` coalescing, `O(log K)` membership
-//! (linear for `K <= 4`, binary search for `K > 4`), `O(K_1 + K_2)` union/intersect/diff, and strict
-//! `ZEDIS\x01\x00\x00` binary spec decoding.
-//!
-//! Mirrors: crates/zed-kernel/src/interval_set.rs
+//! Canonical closed `i64` interval sets and `ZEDIS\x01\x00\x00` spec decoding. Mirrors:
+//! crates/zed-kernel/src/interval_set.rs
 
 import kernel.error.{BuiltinAtoms, KernelError, ValRes};
 
@@ -31,20 +25,40 @@ import num.int.{I64_MAX, I64_MIN, Int, int_add, int_from_zed, int_zero};
 
 import num.int.convert.{int_to_i64};
 
+/// Canonical 8-byte `ZEDIS\x01\x00\x00` wire magic header (`b"ZEDIS\x01\x00\x00"`).
+ZEDIS_MAGIC_BYTES = [90, 69, 68, 73, 83, 1, 0, 0];
+
+/// Linear-scan threshold for small interval sets before switching to binary search.
+IV_LINEAR_SCAN_MAX = 4;
+
+/// Number of bytes in a little-endian `u32` and `u64` wire field.
+IV_U32_BYTES = 4;
+
+/// Number of bytes in a little-endian `i64` wire field and magic header.
+IV_U64_BYTES = 8;
+
+/// Low-byte mask (`0xFF`) and bit width per byte.
+IV_BYTE_MASK = 0xFF;
+
+/// Number of bits per byte.
+IV_BITS_PER_BYTE = 8;
+
+/// Bit width of a signed 64-bit integer.
+IV_I64_BITS = 64;
+
+/// Fixed byte length of the `ZEDIS` header and each `(lo, hi)` interval entry.
+ZEDIS_HEADER_BYTES = 16;
+
+/// Byte offset of the interval count field in the `ZEDIS` header.
+ZEDIS_COUNT_OFF = 12;
+
+/// Maximum valid value of the `ZEDIS` flags byte (`0b11`).
+ZEDIS_MAX_FLAGS = 3;
+
 /// Magic 8-byte header matching `KERNEL_INTERVAL_SET_MAGIC` (`b"ZEDIS\x01\x00\x00"`).
-///
-/// ## Returns
-/// `[int]` result.
-kernel_interval_set_magic() -> [int] = [90, 69, 68, 73, 83, 1, 0, 0];
+kernel_interval_set_magic() -> [int] = ZEDIS_MAGIC_BYTES;
 
 /// Returns `true` when closed intervals [a] and [b] overlap or touch without `i64::MAX` overflow.
-///
-/// ## Params
-/// - [a]: [ClosedI64].
-/// - [b]: [ClosedI64].
-///
-/// ## Returns
-/// `bool` result.
 intervals_touch_or_overlap(a: ClosedI64, b: ClosedI64) -> bool {
   a_hi_plus = if a.hi == I64_MAX then I64_MAX else a.hi + 1;
   b_hi_plus = if b.hi == I64_MAX then I64_MAX else b.hi + 1;
@@ -134,7 +148,7 @@ coalesce_kernel_intervals(raw: [ClosedI64]) -> [ClosedI64] {
 ///
 /// Mirrors `interval_set.rs::kernel_intervals_contains`.
 kernel_intervals_contains(ivs: [ClosedI64], x: int) -> bool {
-  if ivs.len <= 4 {
+  if ivs.len <= IV_LINEAR_SCAN_MAX {
     loop i {
       initial .hit = false;
       while i < ivs.len && !hit;
@@ -268,53 +282,50 @@ kernel_intervals_diff(a: [ClosedI64], b: [ClosedI64]) -> [ClosedI64] {
 /// Decodes a 32-bit unsigned little-endian integer from [bs] starting at [off].
 read_u32_le(bs: [int], off: int) -> int = loop i {
   initial .acc = 0;
-  while i < 4;
-  b = bitAnd(bs[off + i] else #outOfBounds -> 0, 0xFF);
-  acc' = bitOr(acc, shl(b, i * 8));
+  while i < IV_U32_BYTES;
+  b = bitAnd(bs[off + i] else #outOfBounds -> 0, IV_BYTE_MASK);
+  acc' = bitOr(acc, shl(b, i * IV_BITS_PER_BYTE));
 }.acc;
 
 /// Decodes a signed two's-complement 64-bit little-endian integer from [bs] starting at [off].
 read_i64_le(bs: [int], off: int) -> int {
   u = loop i {
     initial .acc = 0;
-    while i < 8;
-    b = bitAnd(bs[off + i] else #outOfBounds -> 0, 0xFF);
-    acc' = bitOr(acc, shl(b, i * 8));
+    while i < IV_U64_BYTES;
+    b = bitAnd(bs[off + i] else #outOfBounds -> 0, IV_BYTE_MASK);
+    acc' = bitOr(acc, shl(b, i * IV_BITS_PER_BYTE));
   }.acc;
-  if u > I64_MAX then u - shl(1, 64) else u
+  if u > I64_MAX then u - shl(1, IV_I64_BITS) else u
 }
 
 /// Decodes a canonical `ZEDIS\x01\x00\x00` static interval-set specification (`interval_set.rs`).
-///
-/// ## Params
-/// - [bytes]: Raw unsigned byte array (`0..=255`).
-///
-/// ## Returns
-/// `(negated, intervals)` or [#none] when header, flags, length, or canonical ordering is invalid.
 decode_spec_bytes(bytes: [int]) -> (bool, [ClosedI64]) | #none {
-  if bytes.len < 16 { #none } else {
+  if bytes.len < ZEDIS_HEADER_BYTES { #none } else {
     magic = kernel_interval_set_magic();
     magic_ok = loop i {
       initial .ok = true;
-      while i < 8 && ok;
+      while i < IV_U64_BYTES && ok;
       if (bytes[i] else #outOfBounds -> -1) != (magic[i] else #outOfBounds -> -2) {
         ok' = false;
       };
     }.ok;
-    flags = bytes[8] else #outOfBounds -> 255;
-    pad_ok = (bytes[9] else #outOfBounds -> 1) == 0
-      && (bytes[10] else #outOfBounds -> 1) == 0
-      && (bytes[11] else #outOfBounds -> 1) == 0;
-    count = read_u32_le(bytes, 12);
-    if !magic_ok || flags > 3 || !pad_ok || bytes.len != 16 + count * 16 { #none } else {
+    flags = bytes[IV_U64_BYTES] else #outOfBounds -> IV_BYTE_MASK;
+    pad_ok = (bytes[IV_U64_BYTES + 1] else #outOfBounds -> 1) == 0
+      && (bytes[IV_U64_BYTES + 2] else #outOfBounds -> 1) == 0
+      && (bytes[IV_U64_BYTES + 3] else #outOfBounds -> 1) == 0;
+    count = read_u32_le(bytes, ZEDIS_COUNT_OFF);
+    if !magic_ok
+      || flags > ZEDIS_MAX_FLAGS
+      || !pad_ok
+      || bytes.len != ZEDIS_HEADER_BYTES + count * ZEDIS_HEADER_BYTES { #none } else {
       negated = bitAnd(flags, 1) != 0;
       parsed = loop i {
         initial .ok = true;
         initial .ivs: [ClosedI64] = [];
         while i < count && ok;
-        off = 16 + i * 16;
+        off = ZEDIS_HEADER_BYTES + i * ZEDIS_HEADER_BYTES;
         lo = read_i64_le(bytes, off);
-        hi = read_i64_le(bytes, off + 8);
+        hi = read_i64_le(bytes, off + IV_U64_BYTES);
         prev_bad = if ivs.len > 0 {
           prev_hi = (ivs[ivs.len - 1] else #outOfBounds -> ClosedI64(lo: 0, hi: 0)).hi;
           lo <= prev_hi + 1

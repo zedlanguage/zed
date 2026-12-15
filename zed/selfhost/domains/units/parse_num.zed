@@ -3,6 +3,21 @@
 //!
 //! Mirrors `crates/zed-domains/src/units/parse_num.rs` line-for-line in pure `DotAssign` Zed.
 
+import domains.consts.{
+  ASCII_DIGIT_0,
+  ASCII_LPAREN,
+  ASCII_MINUS,
+  ASCII_RPAREN,
+  ASCII_SLASH,
+  CP_ANGSTROM_SIGN,
+  CP_CELSIUS,
+  CP_GREEK_KAPPA,
+  CP_KELVIN_SIGN,
+  CP_MICRO_SIGN,
+  CP_OHM_SIGN,
+  DEC_BASE,
+};
+
 import domains.units.ext_num.{int_pow_unbounded, int_to_dec};
 
 import domains.units.ext_rat.{Rat, rat_from_int, rat_is_int, rat_new, rat_zero};
@@ -61,19 +76,19 @@ fold_unit_lookalikes(s: Utf8String) -> Utf8String {
     if d.width <= 0 {
       bpos' = blen;
     } else {
-      piece = if d.cp == 181 {
+      piece = if d.cp == CP_MICRO_SIGN {
         // `U+00B5` MICRO SIGN -> `U+03BC` GREEK SMALL LETTER MU.
         "μ"
-      } else if d.cp == 8491 {
+      } else if d.cp == CP_ANGSTROM_SIGN {
         // `U+212B` ANGSTROM SIGN -> `U+00C5` LATIN CAPITAL LETTER A WITH RING ABOVE.
         "Å"
-      } else if d.cp == 8486 {
+      } else if d.cp == CP_OHM_SIGN {
         // `U+2126` OHM SIGN -> `U+03A9` GREEK CAPITAL LETTER OMEGA.
         "Ω"
-      } else if d.cp == 8451 {
+      } else if d.cp == CP_CELSIUS {
         // `U+2103` DEGREE CELSIUS -> `"°C"`.
         "°C"
-      } else if d.cp == 8490 || d.cp == 922 {
+      } else if d.cp == CP_KELVIN_SIGN || d.cp == CP_GREEK_KAPPA {
         // `U+212A` KELVIN SIGN and `U+039A` GREEK CAPITAL KAPPA -> `"K"`.
         "K"
       } else { cp_to_str(d.cp) };
@@ -115,8 +130,8 @@ parse_unsigned_decimal(digits: Utf8String) -> int {
   loop i {
     initial .acc = 0;
     while i < n;
-    b = digits.byte_at(i) else #outOfBounds -> 48;
-    acc' = acc * 10 + (b - 48);
+    b = digits.byte_at(i) else #outOfBounds -> ASCII_DIGIT_0;
+    acc' = acc * DEC_BASE + (b - ASCII_DIGIT_0);
   }.acc
 }
 
@@ -128,7 +143,7 @@ parse_unsigned_decimal(digits: Utf8String) -> int {
 /// ## Returns
 /// `#ok(cur:, val:)` or `#parseError`.
 local parse_signed_int(cur: Cursor) -> IntParseResult {
-  neg = cur_peek_cp(cur) == 45;
+  neg = cur_peek_cp(cur) == ASCII_MINUS;
   c1 = if neg then cur_advance_ascii(cur, 1) else cur;
   match read_ascii_digits(c1) {
     #ok(c2, digits) -> {
@@ -152,8 +167,8 @@ local parse_nonzero_int(cur: Cursor) -> IntParseResult = match read_ascii_digits
     has_nz = loop i {
       initial .nz = false;
       while i < n && !nz;
-      b = digits.byte_at(i) else #outOfBounds -> 48;
-      if b != 48 {
+      b = digits.byte_at(i) else #outOfBounds -> ASCII_DIGIT_0;
+      if b != ASCII_DIGIT_0 {
         nz' = true;
       };
     }.nz;
@@ -185,7 +200,7 @@ local decimal_exp_repair(
 ) -> [Utf8String] {
   tail_from_exp = input.slice(exp_start, input.len());
   neg = str_starts_with(tail_from_exp, "-");
-  scale = int_pow_unbounded(10, frac_str.byte_len());
+  scale = int_pow_unbounded(DEC_BASE, frac_str.byte_len());
   frac_int = parse_unsigned_decimal(frac_str);
   total_num = abs(int_part) * scale + frac_int;
   signed_num = if neg then -total_num else total_num;
@@ -206,7 +221,7 @@ local decimal_exp_repair(
 ///
 /// ## Returns
 /// `#ok(cur:, val:)` with exact reduced `Rat` exponent, or `#parseError`.
-parse_unit_power(cur: Cursor) -> PowerParseResult = if cur_peek_cp(cur) == 40 {
+parse_unit_power(cur: Cursor) -> PowerParseResult = if cur_peek_cp(cur) == ASCII_LPAREN {
   // Parenthesized rational exponent `(` signed_int `/` nonzero_int `)`.
   c1 = cur_advance_ascii(cur, 1);
   match parse_signed_int(c1) {
@@ -215,7 +230,7 @@ parse_unit_power(cur: Cursor) -> PowerParseResult = if cur_peek_cp(cur) == 40 {
     } else {
       c3 = cur_advance_ascii(c2, 1);
       match parse_nonzero_int(c3) {
-        #ok(c4, den) -> if cur_peek_cp(c4) != 41 {
+        #ok(c4, den) -> if cur_peek_cp(c4) != ASCII_RPAREN {
           parse_err(cur.input, "expected closing `)` in rational unit exponent", [])
         } else {
           c5 = cur_advance_ascii(c4, 1);
@@ -317,7 +332,7 @@ collapse_slash_spaces(input: Utf8String) -> Utf8String {
         } else {
           pending_spaces' = pending_spaces + 1;
         };
-      } else if d.cp == 47 {
+      } else if d.cp == ASCII_SLASH {
         cut = cpos - pending_spaces;
         if pending_spaces > 0 {
           if seg_start < cut {

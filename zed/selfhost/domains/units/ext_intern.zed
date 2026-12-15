@@ -5,6 +5,20 @@
 //! Placed inside `zed/selfhost/domains/units/` so all extended-domain modules compile standalone under
 //! `SyntaxMode::DotAssign` before Layer-0 integration rewires imports.
 
+import domains.consts.{
+  F32_CANON_NAN_BITS,
+  F32_EXP_MASK,
+  F32_FRAC_BITS,
+  F32_FRAC_MASK,
+  F64_ABS_MASK,
+  F64_CANON_NAN_BITS,
+  F64_EXP_MASK,
+  F64_FRAC_BITS,
+  F64_FRAC_MASK,
+  I64_SIGN_SHIFT,
+  U32_SIGN_SHIFT,
+};
+
 import domains.units.ext_num.{Ordering, int_cmp};
 
 /// Lexicographically compares two `Utf8String` values by unsigned UTF-8 byte order.
@@ -214,13 +228,13 @@ struct CanonF32 { bits: int }
 ///
 /// ## Returns
 /// Canonical `CanonF64` quiet NaN.
-f64_canon_nan() -> CanonF64 = CanonF64(bits: 9221120237041090560);
+f64_canon_nan() -> CanonF64 = CanonF64(bits: F64_CANON_NAN_BITS);
 
 /// Canonical quiet NaN bit pattern for IEEE 754 binary32 (`0x7FC0_0000`).
 ///
 /// ## Returns
 /// Canonical `CanonF32` quiet NaN.
-f32_canon_nan() -> CanonF32 = CanonF32(bits: 2143289344);
+f32_canon_nan() -> CanonF32 = CanonF32(bits: F32_CANON_NAN_BITS);
 
 /// Returns `true` iff [v] is an IEEE 754 binary64 NaN (`exp == 0x7FF && frac != 0`).
 ///
@@ -230,9 +244,9 @@ f32_canon_nan() -> CanonF32 = CanonF32(bits: 2143289344);
 /// ## Returns
 /// `true` iff [v] is NaN.
 f64_is_nan(v: CanonF64) -> bool {
-  exp = bitAnd(shr(v.bits, 52), 2047);
-  frac = bitAnd(v.bits, 4503599627370495);
-  exp == 2047 && frac != 0
+  exp = bitAnd(shr(v.bits, F64_FRAC_BITS), F64_EXP_MASK);
+  frac = bitAnd(v.bits, F64_FRAC_MASK);
+  exp == F64_EXP_MASK && frac != 0
 }
 
 /// Returns `true` iff [v] is an IEEE 754 binary64 infinity (`exp == 0x7FF && frac == 0`).
@@ -243,9 +257,9 @@ f64_is_nan(v: CanonF64) -> bool {
 /// ## Returns
 /// `true` iff [v] is `+inf` or `-inf`.
 f64_is_inf(v: CanonF64) -> bool {
-  exp = bitAnd(shr(v.bits, 52), 2047);
-  frac = bitAnd(v.bits, 4503599627370495);
-  exp == 2047 && frac == 0
+  exp = bitAnd(shr(v.bits, F64_FRAC_BITS), F64_EXP_MASK);
+  frac = bitAnd(v.bits, F64_FRAC_MASK);
+  exp == F64_EXP_MASK && frac == 0
 }
 
 /// Returns `true` iff [v] is `+0.0` or `-0.0` (all 63 magnitude bits zero).
@@ -255,7 +269,7 @@ f64_is_inf(v: CanonF64) -> bool {
 ///
 /// ## Returns
 /// `true` for `+0.0` and `-0.0`.
-f64_is_zero(v: CanonF64) -> bool = bitAnd(v.bits, 9223372036854775807) == 0;
+f64_is_zero(v: CanonF64) -> bool = bitAnd(v.bits, F64_ABS_MASK) == 0;
 
 /// Returns `true` iff the sign bit (bit 63) of [v] is set.
 ///
@@ -264,7 +278,7 @@ f64_is_zero(v: CanonF64) -> bool = bitAnd(v.bits, 9223372036854775807) == 0;
 ///
 /// ## Returns
 /// `true` when bit 63 is `1`.
-f64_is_sign_neg(v: CanonF64) -> bool = shr(v.bits, 63) != 0;
+f64_is_sign_neg(v: CanonF64) -> bool = shr(v.bits, I64_SIGN_SHIFT) != 0;
 
 /// Canonicalizes an arbitrary 64-bit IEEE 754 pattern [bits] (mapping all NaNs to canonical qNaN).
 ///
@@ -296,8 +310,8 @@ f64_partial_cmp(a: CanonF64, b: CanonF64) -> Ordering | #none = if f64_is_nan(a)
   neg_b = f64_is_sign_neg(b);
   if neg_a && !neg_b { #lt } else if !neg_a && neg_b { #gt } else {
     // Same-sign IEEE 754 floats preserve monotone ordering over magnitude bits.
-    mag_a = bitAnd(a.bits, 9223372036854775807);
-    mag_b = bitAnd(b.bits, 9223372036854775807);
+    mag_a = bitAnd(a.bits, F64_ABS_MASK);
+    mag_b = bitAnd(b.bits, F64_ABS_MASK);
     if neg_a then int_cmp(mag_b, mag_a) else int_cmp(mag_a, mag_b)
   }
 };
@@ -310,9 +324,9 @@ f64_partial_cmp(a: CanonF64, b: CanonF64) -> Ordering | #none = if f64_is_nan(a)
 /// ## Returns
 /// `true` iff [v] is NaN.
 f32_is_nan(v: CanonF32) -> bool {
-  exp = bitAnd(shr(v.bits, 23), 255);
-  frac = bitAnd(v.bits, 8388607);
-  exp == 255 && frac != 0
+  exp = bitAnd(shr(v.bits, F32_FRAC_BITS), F32_EXP_MASK);
+  frac = bitAnd(v.bits, F32_FRAC_MASK);
+  exp == F32_EXP_MASK && frac != 0
 }
 
 /// Returns `true` iff [v] is an IEEE 754 binary32 infinity (`exp == 0xFF && frac == 0`).
@@ -323,9 +337,9 @@ f32_is_nan(v: CanonF32) -> bool {
 /// ## Returns
 /// `true` iff [v] is `+inf` or `-inf`.
 f32_is_inf(v: CanonF32) -> bool {
-  exp = bitAnd(shr(v.bits, 23), 255);
-  frac = bitAnd(v.bits, 8388607);
-  exp == 255 && frac == 0
+  exp = bitAnd(shr(v.bits, F32_FRAC_BITS), F32_EXP_MASK);
+  frac = bitAnd(v.bits, F32_FRAC_MASK);
+  exp == F32_EXP_MASK && frac == 0
 }
 
 /// Returns `true` iff [v] is `+0.0f32` or `-0.0f32`.
@@ -344,7 +358,7 @@ f32_is_zero(v: CanonF32) -> bool = bitAnd(v.bits, 2147483647) == 0;
 ///
 /// ## Returns
 /// `true` when bit 31 is `1`.
-f32_is_sign_neg(v: CanonF32) -> bool = shr(v.bits, 31) != 0;
+f32_is_sign_neg(v: CanonF32) -> bool = shr(v.bits, U32_SIGN_SHIFT) != 0;
 
 /// Canonicalizes an arbitrary 32-bit IEEE 754 pattern [bits].
 ///

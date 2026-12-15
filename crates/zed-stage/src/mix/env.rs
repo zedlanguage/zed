@@ -112,6 +112,21 @@ impl MixEngine<'_> {
     }
 
     pub(crate) fn rewind_to(&mut self, mark: usize) {
+        while let Some(&(umark, _, _)) = self.const_map_undo.last() {
+            if umark < mark {
+                break;
+            }
+            if let Some((_, vid, prev)) = self.const_map_undo.pop() {
+                match prev {
+                    Some(cm) => {
+                        self.val_const_maps.insert(vid, cm);
+                    }
+                    None => {
+                        self.val_const_maps.remove(&vid);
+                    }
+                }
+            }
+        }
         while self.undo_log.len() > mark {
             if let Some(entry) = self.undo_log.pop() {
                 let idx = entry.vid.index();
@@ -132,6 +147,12 @@ impl MixEngine<'_> {
         let idx = vid.index();
         if idx >= self.val_map.len() {
             return;
+        }
+        if !self.val_const_maps.is_empty()
+            && let Some(prev_cm) = self.val_const_maps.remove(&vid)
+        {
+            self.const_map_undo
+                .push((self.undo_log.len(), vid, Some(prev_cm)));
         }
         self.undo_log.push(UndoEntry {
             vid,
@@ -183,7 +204,13 @@ impl MixEngine<'_> {
             let (_, nv) = self.latch_zir(res, (NodeId(0), ValueId(0)));
             return nv;
         }
-        self.get_val(vid).unwrap_or(ValueId(0))
+        if let Some(v) = self.get_val(vid) {
+            return v;
+        }
+        if let Some(cm_id) = self.get_const_map_id(vid) {
+            return self.materialize_const_map_id(vid, cm_id, dst_region, span);
+        }
+        ValueId(0)
     }
 
     pub(crate) fn materialize_vals(
@@ -215,15 +242,16 @@ impl MixEngine<'_> {
         let res = self.builder.create_region(kind, &specs);
         let (new_rid, new_params) = self.latch_zir(res, (RegionId(0), Vec::new()));
         for (idx, (&op, &np)) in old_params.iter().zip(new_params.iter()).enumerate() {
-            let c = if propagate_consts {
-                fwd_old
-                    .get(idx)
-                    .filter(|&&fv| !self.is_security_isolated(fv))
-                    .and_then(|&fv| self.get_const(fv).cloned())
+            let fv = propagate_consts
+                .then(|| fwd_old.get(idx).copied())
+                .flatten()
+                .filter(|&v| !self.is_security_isolated(v));
+            if let Some(cm_id) = fv.and_then(|v| self.get_const_map_id(v)) {
+                self.bind_const_map_id(op, Some(np), cm_id);
             } else {
-                None
-            };
-            self.bind_entry(op, Some(np), c);
+                let c = fv.and_then(|v| self.get_const(v).cloned());
+                self.bind_entry(op, Some(np), c);
+            }
         }
         new_rid
     }

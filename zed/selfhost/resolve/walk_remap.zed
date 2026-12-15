@@ -18,6 +18,8 @@ import resolve.walk_push.{wpush};
 
 import span.types.{Span, span_synthetic};
 
+local TAG_REMAP_RECORD = 0x5E;
+
 /// Converts a remap binder [b] into a `BindTarget` (`#bindWild` or `#bindName`).
 local binder_target(b: AstRemapBinder) -> BindTarget = match b.name {
   #none -> #bindWild,
@@ -86,7 +88,7 @@ hash_remap_expr(r: AstRemapClause, interner: StringInterner, h: FramedHasher, wo
   [HashWork],
 ) {
   h0 = h
-    .write_tag(0x5E)
+    .write_tag(TAG_REMAP_RECORD)
     .write_bool(r.input_tupled)
     .write_bool(r.output_tupled)
     .write_u64(r.key_binders.len)

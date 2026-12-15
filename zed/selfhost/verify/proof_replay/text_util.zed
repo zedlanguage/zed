@@ -9,6 +9,39 @@ import zir.arr.{get_int};
 
 import hash.digest.{Digest, digest_from_hex, digest_zero};
 
+/// Named constant `PRU_LF`.
+local PRU_LF = 10;
+
+/// Named constant `PRU_CR`.
+local PRU_CR = 13;
+
+/// Named constant `PRU_DEC_RADIX`.
+local PRU_DEC_RADIX = 10;
+
+/// Named constant `PRU_ASCII_ZERO`.
+local PRU_ASCII_ZERO = 48;
+
+/// Named constant `PRU_ASCII_NINE`.
+local PRU_ASCII_NINE = 57;
+
+/// Named constant `PRU_HEX_LOWER_A`.
+local PRU_HEX_LOWER_A = 97;
+
+/// Named constant `PRU_HEX_LOWER_F`.
+local PRU_HEX_LOWER_F = 102;
+
+/// Named constant `PRU_HEX_LOWER_OFF`.
+local PRU_HEX_LOWER_OFF = 87;
+
+/// Named constant `PRU_NIBBLE_SHIFT`.
+local PRU_NIBBLE_SHIFT = 4;
+
+/// Named constant `PRU_NIBBLE_MASK`.
+local PRU_NIBBLE_MASK = 15;
+
+/// Named constant `PRU_DIGEST_HEX_LEN`.
+local PRU_DIGEST_HEX_LEN = 64;
+
 /// Formats a non-negative integer as a base-10 ASCII string.
 ///
 /// ## Params
@@ -22,10 +55,10 @@ uint_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
     initial cur = n;
     initial out = "";
     while cur > 0;
-    d = cur mod 10;
+    d = cur mod PRU_DEC_RADIX;
     ch = digits.char_at(d) else #outOfBounds -> "0";
     out' = ch ++ out;
-    cur' = cur div 10;
+    cur' = cur div PRU_DEC_RADIX;
     out'
   }
 };
@@ -43,10 +76,10 @@ parse_uint_str(s: Utf8String) -> #some(int) | #none = if s.byte_len == 0 { #none
     initial .ok = true;
     while i < s.byte_len && ok;
     b = s.byte_at(i) else #outOfBounds -> -1;
-    if b < 48 || b > 57 {
+    if b < PRU_ASCII_ZERO || b > PRU_ASCII_NINE {
       ok' = false;
     } else {
-      acc' = acc * 10 + (b - 48);
+      acc' = acc * PRU_DEC_RADIX + (b - PRU_ASCII_ZERO);
     };
   };
   if st.ok then #some(st.acc) else #none
@@ -65,8 +98,8 @@ encode_lower_hex(bytes: [int]) -> Utf8String {
     initial out = "";
     while i < bytes.len;
     b = get_int(bytes, i, 0);
-    hi = hex.char_at(bitAnd(shr(b, 4), 15)) else #outOfBounds -> "0";
-    lo = hex.char_at(bitAnd(b, 15)) else #outOfBounds -> "0";
+    hi = hex.char_at(bitAnd(shr(b, PRU_NIBBLE_SHIFT), PRU_NIBBLE_MASK)) else #outOfBounds -> "0";
+    lo = hex.char_at(bitAnd(b, PRU_NIBBLE_MASK)) else #outOfBounds -> "0";
     out' = out ++ hi ++ lo;
     out'
   }
@@ -79,9 +112,9 @@ encode_lower_hex(bytes: [int]) -> Utf8String {
 ///
 /// ## Returns
 /// Nibble in `0..=15`, or `-1`.
-lower_nibble(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else {
-  -1
-};
+lower_nibble(b: int) -> int = if b >= PRU_ASCII_ZERO && b <= PRU_ASCII_NINE { b - PRU_ASCII_ZERO } else if b
+  >= PRU_HEX_LOWER_A
+  && b <= PRU_HEX_LOWER_F { b - PRU_HEX_LOWER_OFF } else { -1 };
 
 /// Decodes a strictly lowercase hex string into bytes, enforcing [max_bytes].
 ///
@@ -106,7 +139,7 @@ decode_lower_hex(hex: Utf8String, max_bytes: int) -> #some([int]) | #none {
       if hi < 0 || lo < 0 {
         ok' = false;
       } else {
-        out' = out.push(bitOr(shl(hi, 4), lo));
+        out' = out.push(bitOr(shl(hi, PRU_NIBBLE_SHIFT), lo));
       };
     };
     if st.ok then #some(st.out) else #none
@@ -120,10 +153,12 @@ decode_lower_hex(hex: Utf8String, max_bytes: int) -> #some([int]) | #none {
 ///
 /// ## Returns
 /// `#some(Digest)` or `#none`.
-parse_lower_digest(s: Utf8String) -> #some(Digest) | #none = if s.byte_len != 64 { #none } else {
+parse_lower_digest(s: Utf8String) -> #some(Digest) | #none = if s.byte_len != PRU_DIGEST_HEX_LEN {
+  #none
+} else {
   all_lower = loop i {
     initial ok = true;
-    while i < 64 && ok;
+    while i < PRU_DIGEST_HEX_LEN && ok;
     b = s.byte_at(i) else #outOfBounds -> -1;
     if lower_nibble(b) < 0 {
       ok' = false;
@@ -188,9 +223,9 @@ split_lines(text: Utf8String) -> [Utf8String] = if text.byte_len == 0 { [] } els
     initial .out: [Utf8String] = [];
     while i < n;
     b = text.byte_at(i) else #outOfBounds -> -1;
-    if b == 10 {
+    if b == PRU_LF {
       prev = if i > start then (text.byte_at(i - 1) else #outOfBounds -> 0) else 0;
-      end = if i > start && prev == 13 then i - 1 else i;
+      end = if i > start && prev == PRU_CR then i - 1 else i;
       out' = out.push(text.slice(start, end));
       start' = i + 1;
     };

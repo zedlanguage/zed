@@ -127,10 +127,10 @@ import lower_ir.{
 import wasmgc.{GC_PREFIX};
 
 /// Canonical IEEE-754 quiet NaN (`0x7FF8_0000_0000_0000`) high-byte 6 (`0xF8`).
-local F64_QNAN_B6: int = 248;
+local F64_QNAN_B6 = 248;
 
 /// Canonical IEEE-754 quiet NaN (`0x7FF8_0000_0000_0000`) high-byte 7 (`0x7F`).
-local F64_QNAN_B7: int = 127;
+local F64_QNAN_B7 = 127;
 
 /// Lowers one WasmGC Low-ZIR opcode (`ZIR_GC_STRUCT_NEW..=ZIR_GC_REF_CAST`) onto [buf], requiring `use_gc`.
 local lower_gc_op(buf: [int], op: int, a0: int, a1: int, use_gc: bool) -> [int]

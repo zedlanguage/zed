@@ -242,7 +242,7 @@ local step_gc_struct(bytes: [int], sub: int, p: int, end: int, st: BodySt, m: Wa
   }
 }
 
-local GC_OP_ARRAY_NEW_FIXED: int = 8;
+local GC_OP_ARRAY_NEW_FIXED = 8;
 
 /// Decodes and type-checks one WasmGC (`0xFB`) instruction at [pos] within `[0..end)`.
 step_gc_op(bytes: [int], pos: int, end: int, st: BodySt, m: WasmModMeta) -> BodySt {

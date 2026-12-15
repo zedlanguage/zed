@@ -10,8 +10,25 @@
 /// (`<= len + 1`) fit in `u32` without saturating or aliasing.
 ///
 /// ## Returns
-/// `4294967294` (`u32::MAX - 1`).
-max_source_len() -> int = 0xFFFF_FFFE;
+/// `4294967294` (`u32::MAX - 1`). Maximum non-aliasing `u32` source byte length (`0xFFFF_FFFE`).
+local UTF8_MAX_SOURCE_LEN = 0xFFFF_FFFE;
+
+/// UTF-8 continuation-byte prefix mask (`0b1100_0000` = `0xC0`).
+local UTF8_CONT_MASK = 0xC0;
+
+/// UTF-8 continuation-byte prefix tag (`0b1000_0000` = `0x80`).
+local UTF8_CONT_TAG = 0x80;
+
+/// ASCII line-feed byte (`'\n'`, `10`).
+local UTF8_ASCII_LF = 10;
+
+/// ASCII carriage-return byte (`'\r'`, `13`).
+local UTF8_ASCII_CR = 13;
+
+/// Byte length of a `\r\n` newline sequence (`2`).
+local UTF8_CRLF_LEN = 2;
+
+max_source_len() -> int = UTF8_MAX_SOURCE_LEN;
 
 /// Returns `true` when [len] satisfies the non-aliasing `u32` source length contract.
 ///
@@ -41,7 +58,7 @@ clamp_byte_pos(idx: int, limit: int) -> int = if idx < 0 then 0 else if idx > li
 ///
 /// ## Returns
 /// `true` iff `(b & 0xC0) == 0x80`.
-is_utf8_cont_byte(b: int) -> bool = bitAnd(b, 0xC0) == 0x80;
+is_utf8_cont_byte(b: int) -> bool = bitAnd(b, UTF8_CONT_MASK) == UTF8_CONT_TAG;
 
 /// Returns `true` when [idx] lies on a UTF-8 character boundary of [text].
 ///
@@ -119,8 +136,8 @@ clamp_source_len(source: Utf8String, max_len: int) -> int {
   if max_len <= 0 { 0 } else if source.byte_len <= max_len { source.byte_len } else {
     len = floor_char_boundary(source, max_len);
     if len > 0
-      && (source.byte_at(len - 1) else #outOfBounds -> 0) == 13
-      && (source.byte_at(len) else #outOfBounds -> 0) == 10 { len - 1 } else { len }
+      && (source.byte_at(len - 1) else #outOfBounds -> 0) == UTF8_ASCII_CR
+      && (source.byte_at(len) else #outOfBounds -> 0) == UTF8_ASCII_LF { len - 1 } else { len }
   }
 }
 
@@ -145,8 +162,8 @@ clamp_source_len_bytes(bs: Bytes, max_len: int) -> int {
       pos'
     };
     if len > 0
-      && (bs.get(len - 1) else #outOfBounds -> 0) == 13
-      && (bs.get(len) else #outOfBounds -> 0) == 10 { len - 1 } else { len }
+      && (bs.get(len - 1) else #outOfBounds -> 0) == UTF8_ASCII_CR
+      && (bs.get(len) else #outOfBounds -> 0) == UTF8_ASCII_LF { len - 1 } else { len }
   }
 }
 
@@ -172,7 +189,7 @@ local has_cr_byte(bs: Bytes) -> bool {
     initial .found = false;
     while i < n && !found;
     b = bs.get(i) else #outOfBounds -> 0;
-    found' = b == 13;
+    found' = b == UTF8_ASCII_CR;
   }.found
 }
 
@@ -197,12 +214,12 @@ local normalize_crlf_alloc(bs: Bytes) -> Utf8String {
     initial .out = "";
     while i < n;
     b = bs.get(i) else #outOfBounds -> 0;
-    if b == 13 {
+    if b == UTF8_ASCII_CR {
       // Slice `[seg_start, i)` in O(1) without copying the full buffer, then convert only that segment.
       seg = if i > seg_start { str_from_bytes(bs.slice(seg_start, i)) else #badEncoding -> "" } else { "" };
       // Consume both bytes of `\r\n`, or just the lone `\r`.
-      next_is_lf = i + 1 < n && (bs.get(i + 1) else #outOfBounds -> 0) == 10;
-      next_i = if next_is_lf then i + 2 else i + 1;
+      next_is_lf = i + 1 < n && (bs.get(i + 1) else #outOfBounds -> 0) == UTF8_ASCII_LF;
+      next_i = if next_is_lf then i + UTF8_CRLF_LEN else i + 1;
       out' = out ++ seg ++ "\n";
       seg_start' = next_i;
       i' = next_i;

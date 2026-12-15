@@ -33,6 +33,7 @@ mod live_debug_commands;
 mod lsp_commands;
 mod lsp_json;
 mod lsp_session_rpc;
+mod lsp_workspace;
 pub mod mcp_patch_rpc;
 mod merge_driver;
 mod pkg_commands;

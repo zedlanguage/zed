@@ -13,11 +13,47 @@ import verify.cert_error.{CertError};
 
 import verify.grade.{Grade};
 
+/// Named constant `PRT_KIND_PROOF_ARTIFACT`.
+local PRT_KIND_PROOF_ARTIFACT = 11;
+
+/// Named constant `PRT_MAX_SUBJECTS`.
+local PRT_MAX_SUBJECTS = 65536;
+
+/// Named constant `PRT_MAX_WITNESSES`.
+local PRT_MAX_WITNESSES = 65536;
+
+/// Named constant `PRT_MAX_KEY_DIGESTS`.
+local PRT_MAX_KEY_DIGESTS = 4096;
+
+/// Named constant `PRT_MAX_PAYLOAD_BYTES`.
+local PRT_MAX_PAYLOAD_BYTES = 16777216;
+
+/// Named constant `PRT_MAX_PIN_PKG_BYTES`.
+local PRT_MAX_PIN_PKG_BYTES = 256;
+
+/// Named constant `PRT_TAG_FPTAYLOR`.
+local PRT_TAG_FPTAYLOR = 4;
+
+/// Named constant `PRT_TAG_COST`.
+local PRT_TAG_COST = 5;
+
+/// Named constant `PRT_TAG_TRACE_ORDER`.
+local PRT_TAG_TRACE_ORDER = 6;
+
+/// Named constant `PRT_TAG_TERMINATION`.
+local PRT_TAG_TERMINATION = 7;
+
+/// Named constant `PRT_TAG_COMBINED_OPT`.
+local PRT_TAG_COMBINED_OPT = 8;
+
+/// Named constant `PRT_TAG_COUNT`.
+local PRT_TAG_COUNT = 8;
+
 /// Kind tag of a canonical [ZedProofArtifact] inside `b"ZEDVCERT"` (`11`).
 ///
 /// ## Returns
 /// `11`.
-kind_proof_artifact() -> int = 11;
+kind_proof_artifact() -> int = PRT_KIND_PROOF_ARTIFACT;
 
 /// Framed `Domain::Cert` BLAKE3 tag for [ZedProofArtifact].
 ///
@@ -53,31 +89,31 @@ proof_kernel_version() -> int = 1;
 ///
 /// ## Returns
 /// `65536`.
-max_proof_subjects() -> int = 65536;
+max_proof_subjects() -> int = PRT_MAX_SUBJECTS;
 
 /// Hard ceiling on witness blocks in one [ZedProofArtifact] (`65_536`).
 ///
 /// ## Returns
 /// `65536`.
-max_proof_witnesses() -> int = 65536;
+max_proof_witnesses() -> int = PRT_MAX_WITNESSES;
 
 /// Hard ceiling on `@decides` or `interface` signature digests per [ProofCacheKey] (`4_096`).
 ///
 /// ## Returns
 /// `4096`.
-max_key_digests() -> int = 4096;
+max_key_digests() -> int = PRT_MAX_KEY_DIGESTS;
 
 /// Hard ceiling on one encoded witness payload in bytes (`16 MiB`).
 ///
 /// ## Returns
 /// `16777216`.
-max_witness_payload_bytes() -> int = 16777216;
+max_witness_payload_bytes() -> int = PRT_MAX_PAYLOAD_BYTES;
 
 /// Hard ceiling on package identifier byte length in a `zed.pins` `proof` line (`256`).
 ///
 /// ## Returns
 /// `256`.
-max_pin_package_bytes() -> int = 256;
+max_pin_package_bytes() -> int = PRT_MAX_PIN_PKG_BYTES;
 
 /// Exhaustive set of tiny-TCB witness block kinds carried in `zed.proof`.
 ///
@@ -110,11 +146,11 @@ witness_kind_to_tag(kind: WitnessKind) -> int = match kind {
   #proofKernel -> 1,
   #linearCert -> 2,
   #bilinearCert -> 3,
-  #fpTaylorCert -> 4,
-  #costCert -> 5,
-  #traceOrderCert -> 6,
-  #terminationCert -> 7,
-  #combinedOptCert -> 8,
+  #fpTaylorCert -> PRT_TAG_FPTAYLOR,
+  #costCert -> PRT_TAG_COST,
+  #traceOrderCert -> PRT_TAG_TRACE_ORDER,
+  #terminationCert -> PRT_TAG_TERMINATION,
+  #combinedOptCert -> PRT_TAG_COMBINED_OPT,
 };
 
 /// Decodes a canonical wire tag (`1..=8`) into [WitnessKind] via table lookup.
@@ -135,7 +171,7 @@ witness_kind_from_tag(tag: int) -> #some(WitnessKind) | #none {
     #terminationCert,
     #combinedOptCert,
   ];
-  if tag >= 1 && tag <= 8 { #some(tbl[tag - 1] else #outOfBounds -> #proofKernel) } else { #none }
+  if tag >= 1 && tag <= PRT_TAG_COUNT { #some(tbl[tag - 1] else #outOfBounds -> #proofKernel) } else { #none }
 }
 
 /// Returns the canonical ASCII keyword used in text `zed.proof` artifacts for [kind].
@@ -186,7 +222,7 @@ witness_kind_parse_str(s: Utf8String) -> #some(WitnessKind) | #none {
   ];
   found = loop i {
     initial idx = -1;
-    while i < 8 && idx < 0;
+    while i < PRT_TAG_COUNT && idx < 0;
     nm = names[i] else #outOfBounds -> "";
     if nm == s {
       idx' = i;

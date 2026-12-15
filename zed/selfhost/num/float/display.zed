@@ -9,6 +9,19 @@
 //! `core::num::flt2dec::strategy::dragon::format_shortest`) over exact `int` arithmetic, including the `core`
 //! decoder's narrow lower interval for every power-of-two significand.
 
+import num.consts.{
+  ASCII_DIGIT_0,
+  DEC_BASE,
+  DEC_MAX_DIGIT,
+  F32_EXP_BITS,
+  F32_FRAC_BITS,
+  F64_EXP_BITS,
+  F64_FRAC_BITS,
+  LOG10_2_DEN,
+  LOG10_2_NUM,
+  NIBBLE_MASK,
+};
+
 import num.bfloat16.{CanonBf16, canon_bf16_to_f32_bits};
 
 import num.float.{CanonF64};
@@ -46,7 +59,7 @@ local struct ShortestDigits { digits: [int], k: int }
 local pow10(n: int) -> int = loop i {
   initial .acc = 1;
   while i < n;
-  acc' = acc * 10;
+  acc' = acc * DEC_BASE;
 }.acc;
 
 /// Returns `n` copies of the digit `0` as a string.
@@ -125,7 +138,7 @@ local fits_below_pow10(num: int, den: int, k: int, inclusive: bool) -> bool {
 /// The smallest `k` for which [fits_below_pow10] holds.
 local decimal_exponent(num: int, den: int, inclusive: bool) -> int {
   // $\log_{10} 2 \approx 1233 / 4096$, so the estimate is within one or two of the answer.
-  est = (nonneg_bit_len(num) - nonneg_bit_len(den)) * 1233 div 4096;
+  est = (nonneg_bit_len(num) - nonneg_bit_len(den)) * LOG10_2_NUM div LOG10_2_DEN;
   // Step up until the bound holds, then down while it still holds.
   above = loop {
     initial .k = est;
@@ -172,9 +185,9 @@ local generate_digits(mant: int, minus: int, plus: int, scale: int, inclusive: b
   digits' = digits.push(q);
   down' = dn;
   up' = u;
-  rem' = if stop then r else r * 10;
-  mi' = if stop then mi else mi * 10;
-  pl' = if stop then pl else pl * 10;
+  rem' = if stop then r else r * DEC_BASE;
+  mi' = if stop then mi else mi * DEC_BASE;
+  pl' = if stop then pl else pl * DEC_BASE;
 };
 
 /// Adds one unit in the last place to a digit string, as `core::num::flt2dec::round_up` does.
@@ -190,7 +203,7 @@ local round_up_digits(ds: [int]) -> { digits: [int], carry: int } {
   // Find the last digit that is not `9`.
   last = loop {
     initial .j = n - 1;
-    while j >= 0 && (ds[j] else #outOfBounds -> 0) == 9;
+    while j >= 0 && (ds[j] else #outOfBounds -> 0) == DEC_MAX_DIGIT;
     j' = j - 1;
   }.j;
   if last >= 0 {
@@ -257,7 +270,7 @@ local digits_to_dec_str(digits: [int], k: int) -> Utf8String {
     while i < n;
     d = digits[i] else #outOfBounds -> 0;
     dot = if i == k && k > 0 then "." else "";
-    out' = out ++ dot ++ from_codepoint(48 + bitAnd(d, 15));
+    out' = out ++ dot ++ from_codepoint(ASCII_DIGIT_0 + bitAnd(d, NIBBLE_MASK));
   }.out;
   if k <= 0 then "0." ++ zeros(0 - k) ++ body else if k >= n then body ++ zeros(k - n) else body
 }
@@ -293,7 +306,7 @@ local ieee_bits_to_string(bits: int, frac_bits: int[1..], exp_bits: int[1..]) ->
 ///
 /// ## Returns
 /// The shortest round-trip positional decimal string, or `NaN`, `inf`, `-inf`, `-0`.
-canon_f64_to_string(x: CanonF64) -> Utf8String = ieee_bits_to_string(x.bits, 52, 11);
+canon_f64_to_string(x: CanonF64) -> Utf8String = ieee_bits_to_string(x.bits, F64_FRAC_BITS, F64_EXP_BITS);
 
 /// Formats [x] as `impl fmt::Display for CanonF32` does.
 ///
@@ -302,7 +315,7 @@ canon_f64_to_string(x: CanonF64) -> Utf8String = ieee_bits_to_string(x.bits, 52,
 ///
 /// ## Returns
 /// The shortest `f32` round-trip positional decimal string, or `NaN`, `inf`, `-inf`, `-0`.
-canon_f32_to_string(x: CanonF32) -> Utf8String = ieee_bits_to_string(x.bits, 23, 8);
+canon_f32_to_string(x: CanonF32) -> Utf8String = ieee_bits_to_string(x.bits, F32_FRAC_BITS, F32_EXP_BITS);
 
 /// Formats [x] as `impl fmt::Display for CanonF16` does: the `f32` widening printed as an `f32`.
 ///
@@ -311,7 +324,11 @@ canon_f32_to_string(x: CanonF32) -> Utf8String = ieee_bits_to_string(x.bits, 23,
 ///
 /// ## Returns
 /// The shortest `f32` round-trip positional decimal string of the widened value.
-canon_f16_to_string(x: CanonF16) -> Utf8String = ieee_bits_to_string(canon_f16_to_f32_bits(x), 23, 8);
+canon_f16_to_string(x: CanonF16) -> Utf8String = ieee_bits_to_string(
+  canon_f16_to_f32_bits(x),
+  F32_FRAC_BITS,
+  F32_EXP_BITS,
+);
 
 /// Formats [x] as `impl fmt::Display for CanonBf16` does: the `f32` widening printed as an `f32`.
 ///
@@ -320,4 +337,8 @@ canon_f16_to_string(x: CanonF16) -> Utf8String = ieee_bits_to_string(canon_f16_t
 ///
 /// ## Returns
 /// The shortest `f32` round-trip positional decimal string of the widened value.
-canon_bf16_to_string(x: CanonBf16) -> Utf8String = ieee_bits_to_string(canon_bf16_to_f32_bits(x), 23, 8);
+canon_bf16_to_string(x: CanonBf16) -> Utf8String = ieee_bits_to_string(
+  canon_bf16_to_f32_bits(x),
+  F32_FRAC_BITS,
+  F32_EXP_BITS,
+);

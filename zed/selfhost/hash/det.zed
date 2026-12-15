@@ -11,44 +11,59 @@
 /// Mirrors `zed_hash::DEFAULT_SEED`.
 ///
 /// ## Returns
-/// Exact 64-bit seed `0x243f_6a88_85a3_08d3`.
-default_seed() -> int = 0x243f_6a88_85a3_08d3;
+/// Exact 64-bit seed `0x243f_6a88_85a3_08d3`. Default deterministic seed (`0x243f_6a88_85a3_08d3`, fractional
+/// part of $\pi$).
+local DET_DEFAULT_SEED = 0x243f_6a88_85a3_08d3;
 
-/// Returns the 64-bit unsigned bitmask $2^{64} - 1$.
-///
-/// ## Returns
-/// `0xFFFF_FFFF_FFFF_FFFF`.
-local u64_mask() -> int = 0xFFFF_FFFF_FFFF_FFFF;
+/// Unsigned 64-bit bitmask (`0xFFFF_FFFF_FFFF_FFFF`).
+local DET_U64_MASK = 0xFFFF_FFFF_FFFF_FFFF;
 
-/// Returns the signed 64-bit minimum value $-2^{63}$.
-///
-/// ## Returns
-/// `-9223372036854775808`.
-local i64_min() -> int = -9223372036854775807 - 1;
+/// Unsigned 32-bit bitmask (`0xFFFF_FFFF`).
+local DET_U32_MASK = 0xFFFF_FFFF;
 
-/// Returns the signed 64-bit maximum value $2^{63} - 1$.
-///
-/// ## Returns
-/// `9223372036854775807`.
-local i64_max() -> int = 9223372036854775807;
+/// Unsigned 16-bit bitmask (`0xFFFF`).
+local DET_U16_MASK = 0xFFFF;
 
-/// Primary odd Weyl-sequence multiplier $K_1 = \text{0x9e37\_79b9\_7f4a\_7c15}$.
-///
-/// ## Returns
-/// `0x9e37_79b9_7f4a_7c15`.
-local det_k1() -> int = 0x9e37_79b9_7f4a_7c15;
+/// Unsigned 8-bit byte mask (`0xFF`).
+local DET_U8_MASK = 0xFF;
 
-/// SplitMix64 avalanche constant $K_2 = \text{0xbf58\_476d\_1ce4\_e5b9}$.
-///
-/// ## Returns
-/// `0xbf58_476d_1ce4_e5b9`.
-local det_k2() -> int = 0xbf58_476d_1ce4_e5b9;
+/// Maximum signed 64-bit integer (`2^63 - 1`).
+local DET_I64_MAX = 9223372036854775807;
 
-/// SplitMix64 avalanche constant $K_3 = \text{0x94d0\_49bb\_1331\_11eb}$.
-///
-/// ## Returns
-/// `0x94d0_49bb_1331_11eb`.
-local det_k3() -> int = 0x94d0_49bb_1331_11eb;
+/// Primary SplitMix64 mixing multiplier `K1`.
+local DET_K1 = 0x9e37_79b9_7f4a_7c15;
+
+/// Secondary SplitMix64 mixing multiplier `K2`.
+local DET_K2 = 0xbf58_476d_1ce4_e5b9;
+
+/// Tertiary SplitMix64 mixing multiplier `K3`.
+local DET_K3 = 0x94d0_49bb_1331_11eb;
+
+/// Bit width of a 64-bit word (`64`).
+local DET_U64_BITS = 64;
+
+/// Bytes per 64-bit little-endian word (`8`).
+local DET_WORD_BYTES = 8;
+
+/// Bits per byte (`8`).
+local DET_BITS_PER_BYTE = 8;
+
+/// Absorb step left rotation (`27` bits).
+local DET_ABSORB_ROTL = 27;
+
+/// First SplitMix64 finalizer shift (`30` bits).
+local DET_MIX_SHIFT_1 = 30;
+
+/// Second SplitMix64 finalizer shift (`27` bits).
+local DET_MIX_SHIFT_2 = 27;
+
+/// Third SplitMix64 finalizer shift (`31` bits).
+local DET_MIX_SHIFT_3 = 31;
+
+/// String terminator sentinel byte (`0xFF`).
+local DET_STR_TERM_BYTE = 0xFF;
+
+default_seed() -> int = DET_DEFAULT_SEED;
 
 /// Computes modular 64-bit unsigned multiplication $(a \cdot b) \bmod 2^{64}$.
 ///
@@ -58,7 +73,7 @@ local det_k3() -> int = 0x94d0_49bb_1331_11eb;
 ///
 /// ## Returns
 /// Wrapped 64-bit product in `0..=0xFFFF_FFFF_FFFF_FFFF`.
-local u64_mul(a: int, b: int) -> int = bitAnd(a * b, u64_mask());
+local u64_mul(a: int, b: int) -> int = bitAnd(a * b, DET_U64_MASK);
 
 /// Computes 64-bit left rotation $\operatorname{ROTL}_r(x)$ for $r \in [0, 64]$.
 ///
@@ -69,8 +84,8 @@ local u64_mul(a: int, b: int) -> int = bitAnd(a * b, u64_mask());
 /// ## Returns
 /// Rotated 64-bit unsigned integer.
 local u64_rotl(x: int, r: int[0..=64]) -> int {
-  u = bitAnd(x, u64_mask());
-  bitAnd(bitOr(shl(u, r), shr(u, 64 - r)), u64_mask())
+  u = bitAnd(x, DET_U64_MASK);
+  bitAnd(bitOr(shl(u, r), shr(u, DET_U64_BITS - r)), DET_U64_MASK)
 }
 
 /// Applies the SplitMix64 64-bit bijective finalizer used by [DetHasher].
@@ -84,10 +99,10 @@ local u64_rotl(x: int, r: int[0..=64]) -> int {
 /// Thoroughly avalanche-mixed 64-bit unsigned word.
 local mix64(z: int) -> int {
   // SplitMix64 bijective xorshift-multiply avalanche cascade (exact 64-bit wrap).
-  z0 = bitAnd(z, u64_mask());
-  z1 = u64_mul(bitXor(z0, shr(z0, 30)), det_k2());
-  z2 = u64_mul(bitXor(z1, shr(z1, 27)), det_k3());
-  bitAnd(bitXor(z2, shr(z2, 31)), u64_mask())
+  z0 = bitAnd(z, DET_U64_MASK);
+  z1 = u64_mul(bitXor(z0, shr(z0, DET_MIX_SHIFT_1)), DET_K2);
+  z2 = u64_mul(bitXor(z1, shr(z1, DET_MIX_SHIFT_2)), DET_K3);
+  bitAnd(bitXor(z2, shr(z2, DET_MIX_SHIFT_3)), DET_U64_MASK)
 }
 
 /// Decodes up to 8 bytes from `bs[start .. start + count]` into a little-endian 64-bit unsigned integer
@@ -105,8 +120,8 @@ local u64_from_le_slice(bs: [int], start: int, count: int) -> int {
   loop i {
     initial .acc = 0;
     while i < count;
-    b = bitAnd(bs[start + i] else #outOfBounds -> 0, 0xFF);
-    acc' = bitOr(acc, shl(b, i * 8));
+    b = bitAnd(bs[start + i] else #outOfBounds -> 0, DET_U8_MASK);
+    acc' = bitOr(acc, shl(b, i * DET_BITS_PER_BYTE));
   }.acc
 }
 
@@ -156,7 +171,7 @@ det_hasher_default() -> DetHasher = det_hasher_new();
 /// ## Returns
 /// Seeded [DetHasher].
 det_hasher_with_seed(seed: int) -> DetHasher = DetHasher(
-  state: mix64(bitXor(bitAnd(seed, u64_mask()), det_k1())),
+  state: mix64(bitXor(bitAnd(seed, DET_U64_MASK), DET_K1)),
 );
 
 /// Absorbs one 64-bit unsigned word into [h]: `rotl((state ^ word) * K1, 27)`.
@@ -171,8 +186,8 @@ det_hasher_with_seed(seed: int) -> DetHasher = DetHasher(
 /// Updated [DetHasher].
 local absorb(h: DetHasher, word: int) -> DetHasher {
   // Mix 64-bit word via XOR, odd multiplier K1, and 27-bit left rotation for full-word diffusion.
-  w = bitAnd(word, u64_mask());
-  next = u64_rotl(u64_mul(bitXor(h.state, w), det_k1()), 27);
+  w = bitAnd(word, DET_U64_MASK);
+  next = u64_rotl(u64_mul(bitXor(h.state, w), DET_K1), DET_ABSORB_ROTL);
   DetHasher(state: next)
 }
 
@@ -207,19 +222,19 @@ DetHasher.finish -> int = mix64(this.state);
 DetHasher.write(bytes: [int]) -> DetHasher {
   h = this;
   n = bytes.len;
-  clamped_len = if n > u64_mask() then u64_mask() else n;
+  clamped_len = if n > DET_U64_MASK then DET_U64_MASK else n;
   // Frame the byte length first so `"a"` and `"a\0"` never collide.
   h0 = absorb(h, clamped_len);
-  full_chunks = n div 8;
+  full_chunks = n div DET_WORD_BYTES;
   // Absorb every full 8-byte little-endian chunk in order.
   h1 = loop ci {
     initial .cur = h0;
     while ci < full_chunks;
-    cur' = absorb(cur, u64_from_le_slice(bytes, ci * 8, 8));
+    cur' = absorb(cur, u64_from_le_slice(bytes, ci * DET_WORD_BYTES, DET_WORD_BYTES));
   }.cur;
   // Absorb the trailing 1..=7 bytes zero-padded to 8 bytes if present.
-  rem = n mod 8;
-  if rem > 0 { absorb(h1, u64_from_le_slice(bytes, full_chunks * 8, rem)) } else { h1 }
+  rem = n mod DET_WORD_BYTES;
+  if rem > 0 { absorb(h1, u64_from_le_slice(bytes, full_chunks * DET_WORD_BYTES, rem)) } else { h1 }
 }
 
 /// Writes a UTF-8 string using Rust's canonical `Hash for str` protocol (`write(bytes)` followed by
@@ -232,7 +247,9 @@ DetHasher.write(bytes: [int]) -> DetHasher {
 ///
 /// ## Returns
 /// Updated [DetHasher].
-DetHasher.write_str_hash(text: Utf8String) -> DetHasher = this.write(str_to_u8_array(text)).write_u8(0xFF);
+DetHasher.write_str_hash(text: Utf8String) -> DetHasher = this
+  .write(str_to_u8_array(text))
+  .write_u8(DET_STR_TERM_BYTE);
 
 /// Writes an unsigned 8-bit integer (mirrors `DetHasher::write_u8`).
 ///
@@ -241,7 +258,7 @@ DetHasher.write_str_hash(text: Utf8String) -> DetHasher = this.write(str_to_u8_a
 ///
 /// ## Returns
 /// Updated [DetHasher].
-DetHasher.write_u8(i: int) -> DetHasher = absorb(this, bitAnd(i, 0xFF));
+DetHasher.write_u8(i: int) -> DetHasher = absorb(this, bitAnd(i, DET_U8_MASK));
 
 /// Writes an unsigned 16-bit integer (mirrors `DetHasher::write_u16`).
 ///
@@ -250,7 +267,7 @@ DetHasher.write_u8(i: int) -> DetHasher = absorb(this, bitAnd(i, 0xFF));
 ///
 /// ## Returns
 /// Updated [DetHasher].
-DetHasher.write_u16(i: int) -> DetHasher = absorb(this, bitAnd(i, 0xFFFF));
+DetHasher.write_u16(i: int) -> DetHasher = absorb(this, bitAnd(i, DET_U16_MASK));
 
 /// Writes an unsigned 32-bit integer (mirrors `DetHasher::write_u32`).
 ///
@@ -259,7 +276,7 @@ DetHasher.write_u16(i: int) -> DetHasher = absorb(this, bitAnd(i, 0xFFFF));
 ///
 /// ## Returns
 /// Updated [DetHasher].
-DetHasher.write_u32(i: int) -> DetHasher = absorb(this, bitAnd(i, 0xFFFF_FFFF));
+DetHasher.write_u32(i: int) -> DetHasher = absorb(this, bitAnd(i, DET_U32_MASK));
 
 /// Writes an unsigned 64-bit integer (mirrors `DetHasher::write_u64`).
 ///
@@ -268,7 +285,7 @@ DetHasher.write_u32(i: int) -> DetHasher = absorb(this, bitAnd(i, 0xFFFF_FFFF));
 ///
 /// ## Returns
 /// Updated [DetHasher].
-DetHasher.write_u64(i: int) -> DetHasher = absorb(this, bitAnd(i, u64_mask()));
+DetHasher.write_u64(i: int) -> DetHasher = absorb(this, bitAnd(i, DET_U64_MASK));
 
 /// Writes a signed 64-bit integer in canonical two's-complement representation (mirrors `Hasher::write_i64`).
 ///
@@ -277,7 +294,7 @@ DetHasher.write_u64(i: int) -> DetHasher = absorb(this, bitAnd(i, u64_mask()));
 ///
 /// ## Returns
 /// Updated [DetHasher].
-DetHasher.write_i64(i: int) -> DetHasher = absorb(this, bitAnd(i, u64_mask()));
+DetHasher.write_i64(i: int) -> DetHasher = absorb(this, bitAnd(i, DET_U64_MASK));
 
 /// Writes an unsigned 128-bit integer as low 64 bits followed by high 64 bits (mirrors
 /// `DetHasher::write_u128`).
@@ -289,10 +306,10 @@ DetHasher.write_i64(i: int) -> DetHasher = absorb(this, bitAnd(i, u64_mask()));
 /// Updated [DetHasher].
 DetHasher.write_u128(i: int) -> DetHasher {
   // Split 128-bit integer into canonical low-64 then high-64 words (platform-endian invariant).
-  u128_mask = bitOr(shl(u64_mask(), 64), u64_mask());
+  u128_mask = bitOr(shl(DET_U64_MASK, DET_U64_BITS), DET_U64_MASK);
   u = bitAnd(i, u128_mask);
-  lo = bitAnd(u, u64_mask());
-  hi = bitAnd(shr(u, 64), u64_mask());
+  lo = bitAnd(u, DET_U64_MASK);
+  hi = bitAnd(shr(u, DET_U64_BITS), DET_U64_MASK);
   absorb(absorb(this, lo), hi)
 }
 
@@ -304,7 +321,7 @@ DetHasher.write_u128(i: int) -> DetHasher {
 /// ## Returns
 /// Updated [DetHasher].
 DetHasher.write_usize(i: int) -> DetHasher {
-  clamped = if i < 0 then 0 else if i > u64_mask() then u64_mask() else i;
+  clamped = if i < 0 then 0 else if i > DET_U64_MASK then DET_U64_MASK else i;
   absorb(this, clamped)
 }
 
@@ -318,8 +335,8 @@ DetHasher.write_usize(i: int) -> DetHasher {
 /// Updated [DetHasher].
 DetHasher.write_isize(i: int) -> DetHasher {
   // Sign-extend to exact 64-bit two's complement so 32-bit and 64-bit hosts hash identically.
-  signed = if i < i64_min() then i64_min() else if i > i64_max() then i64_max() else i;
-  absorb(this, bitAnd(signed, u64_mask()))
+  signed = if i < -DET_I64_MAX - 1 then -DET_I64_MAX - 1 else if i > DET_I64_MAX then DET_I64_MAX else i;
+  absorb(this, bitAnd(signed, DET_U64_MASK))
 }
 
 /// Hashes UTF-8 string [text] deterministically using [default_seed] (mirrors `DetHasher::hash_one::<str>`).
@@ -401,7 +418,7 @@ det_build_hasher_default() -> DetBuildHasher = det_build_hasher_new();
 ///
 /// ## Returns
 /// Seeded [DetBuildHasher].
-det_build_hasher_with_seed(seed: int) -> DetBuildHasher = DetBuildHasher(seed: bitAnd(seed, u64_mask()));
+det_build_hasher_with_seed(seed: int) -> DetBuildHasher = DetBuildHasher(seed: bitAnd(seed, DET_U64_MASK));
 
 /// Returns the configured 64-bit seed of [bh] (mirrors `DetBuildHasher::seed`).
 ///

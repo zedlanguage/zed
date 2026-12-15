@@ -105,13 +105,13 @@ local zir_ty_ok(t: int, use_gc: bool, allow_void: bool) -> bool = if t == BLOCK_
 local zv_compat(got: int, exp: int) -> bool = got == 0 || exp == 0 || got == exp || got < 0 && exp == 110;
 
 /// Pushes `(ty, sec)` onto [st] (`64=void` is a no-op).
-local ZV_ERR_OK: int = 0;
+local ZV_ERR_OK = 0;
 
-local ZV_ERR_CRYPTOSAFE: int = 1;
+local ZV_ERR_CRYPTOSAFE = 1;
 
-local ZV_ERR_BR_TABLE: int = 3;
+local ZV_ERR_BR_TABLE = 3;
 
-local ZV_ERR_BAD_OP: int = 4;
+local ZV_ERR_BAD_OP = 4;
 
 local zv_push(st: ZvSt, ty: int, sec: int) -> ZvSt = if st.err != ZV_ERR_OK || ty == BLOCK_VOID() {
   st

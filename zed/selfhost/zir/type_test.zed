@@ -23,10 +23,58 @@ import zir.type_test_types.{
   type_test_spec_magic_bytes,
 };
 
+/// Byte width of an encoded little-endian u32.
+local U32_BYTES = 4;
+
+/// Byte width of an encoded little-endian u64/i64.
+local U64_BYTES = 8;
+
+/// Bitmask for a single unsigned byte (`0xFF`).
+local BYTE_MASK = 255;
+
+/// Float-range flag bit indicating NaN is permitted.
+local FLOAT_FLAG_MAY_NAN = 4;
+
+/// Wire tag for `#intMod` type-test node.
+local TAG_INT_MOD = 3;
+
+/// Wire tag for `#intSet` type-test node.
+local TAG_INT_SET = 4;
+
+/// Wire tag for `#floatRange` type-test node.
+local TAG_FLOAT_RANGE = 5;
+
+/// Wire tag for `#atomTag` type-test node.
+local TAG_ATOM_TAG = 6;
+
+/// Wire tag for `#atomBare` type-test node.
+local TAG_ATOM_BARE = 7;
+
+/// Wire tag for `#tagged` type-test node.
+local TAG_TAGGED = 8;
+
+/// Wire tag for `#tuple` type-test node.
+local TAG_TUPLE = 9;
+
+/// Wire tag for `#record` type-test node.
+local TAG_RECORD = 10;
+
+/// Wire tag for `#array` type-test node.
+local TAG_ARRAY = 11;
+
+/// Wire tag for `#union` type-test node.
+local TAG_UNION = 12;
+
+/// Wire tag for `#inter` type-test node.
+local TAG_INTER = 13;
+
+/// Wire tag for `#not` type-test node.
+local TAG_NOT = 14;
+
 /// Clamps non-negative length `n` to `u32_max()` and appends 4 LE bytes.
 local push_u32_clamped(out: [int], n: int) -> [int] {
   v = if n < 0 then 0 else if n > u32_max() then u32_max() else n;
-  concat_ints(out, int_to_le_bytes(v, 4))
+  concat_ints(out, int_to_le_bytes(v, U32_BYTES))
 }
 
 /// Encodes a tagged `u32` list `[tag, len_u32, ...]` onto `out`.
@@ -36,7 +84,7 @@ local encode_u32_list(tag: int, xs: [int], out: [int]) -> [int] {
     initial .acc = o1;
     while i < xs.len;
     x = xs[i] else #outOfBounds -> 0;
-    acc' = concat_ints(acc, int_to_le_bytes(x, 4));
+    acc' = concat_ints(acc, int_to_le_bytes(x, U32_BYTES));
   }.acc
 }
 
@@ -48,48 +96,54 @@ local encode_node(node: TypeTestNode, out: [int]) -> [int] = match node {
     (lo_f, lo_v) = match lo { #none -> (0, 0), #some(v) -> (1, v) };
     (hi_f, hi_v) = match hi { #none -> (0, 0), #some(v) -> (2, v) };
     o1 = out.push(2).push(bitOr(lo_f, hi_f));
-    concat_ints(concat_ints(o1, int_to_le_bytes(lo_v, 8)), int_to_le_bytes(hi_v, 8))
+    concat_ints(concat_ints(o1, int_to_le_bytes(lo_v, U64_BYTES)), int_to_le_bytes(hi_v, U64_BYTES))
   },
   #intMod(modulus, rem) -> {
-    o1 = concat_ints(out.push(3), int_to_le_bytes(modulus, 8));
-    concat_ints(o1, int_to_le_bytes(rem, 8))
+    o1 = concat_ints(out.push(TAG_INT_MOD), int_to_le_bytes(modulus, U64_BYTES));
+    concat_ints(o1, int_to_le_bytes(rem, U64_BYTES))
   },
   #intSet(ivs) -> {
-    o1 = push_u32_clamped(out.push(4), ivs.len);
+    o1 = push_u32_clamped(out.push(TAG_INT_SET), ivs.len);
     loop i {
       initial .acc = o1;
       while i < ivs.len;
       iv = ivs[i] else #outOfBounds -> TypeTestIntInterval(lo: 0, hi: 0);
-      acc' = concat_ints(concat_ints(acc, int_to_le_bytes(iv.lo, 8)), int_to_le_bytes(iv.hi, 8));
+      acc' = concat_ints(
+        concat_ints(acc, int_to_le_bytes(iv.lo, U64_BYTES)),
+        int_to_le_bytes(iv.hi, U64_BYTES),
+      );
     }.acc
   },
   #floatBound(lo_bits, hi_bits, may_nan) -> {
     (lo_f, lo_v) = match lo_bits { #none -> (0, 0), #some(v) -> (1, v) };
     (hi_f, hi_v) = match hi_bits { #none -> (0, 0), #some(v) -> (2, v) };
-    nan_f = if may_nan then 4 else 0;
-    o1 = out.push(5).push(bitOr(lo_f, bitOr(hi_f, nan_f)));
-    concat_ints(concat_ints(o1, int_to_le_bytes(lo_v, 8)), int_to_le_bytes(hi_v, 8))
+    nan_f = if may_nan then FLOAT_FLAG_MAY_NAN else 0;
+    o1 = out.push(TAG_FLOAT_RANGE).push(bitOr(lo_f, bitOr(hi_f, nan_f)));
+    concat_ints(concat_ints(o1, int_to_le_bytes(lo_v, U64_BYTES)), int_to_le_bytes(hi_v, U64_BYTES))
   },
-  #atomTag(sym) -> concat_ints(out.push(6), int_to_le_bytes(sym, 4)),
-  #atomBare(sym) -> concat_ints(out.push(7), int_to_le_bytes(sym, 4)),
+  #atomTag(sym) -> concat_ints(out.push(TAG_ATOM_TAG), int_to_le_bytes(sym, U32_BYTES)),
+  #atomBare(sym) -> concat_ints(out.push(TAG_ATOM_BARE), int_to_le_bytes(sym, U32_BYTES)),
   #atomPayload(tag, payload) -> concat_ints(
-    concat_ints(out.push(8), int_to_le_bytes(tag, 4)),
-    int_to_le_bytes(payload, 4),
+    concat_ints(out.push(TAG_TAGGED), int_to_le_bytes(tag, U32_BYTES)),
+    int_to_le_bytes(payload, U32_BYTES),
   ),
-  #tuple(xs) -> encode_u32_list(9, xs, out),
+  #tuple(xs) -> encode_u32_list(TAG_TUPLE, xs, out),
   #record(fields, open) -> {
-    o1 = push_u32_clamped(out.push(10).push(if open then 1 else 0), fields.len);
+    o1 = push_u32_clamped(out.push(TAG_RECORD).push(if open then 1 else 0), fields.len);
     loop i {
       initial .acc = o1;
       while i < fields.len;
       f = fields[i] else #outOfBounds -> TypeTestFieldReq(field_sym: 0, node_idx: 0);
-      acc' = concat_ints(concat_ints(acc, int_to_le_bytes(f.field_sym, 4)), int_to_le_bytes(f.node_idx, 4));
+      acc' = concat_ints(
+        concat_ints(acc, int_to_le_bytes(f.field_sym, U32_BYTES)),
+        int_to_le_bytes(f.node_idx, U32_BYTES),
+      );
     }.acc
   },
-  #array(elem) -> concat_ints(out.push(11), int_to_le_bytes(elem, 4)),
-  #union(xs) -> encode_u32_list(12, xs, out),
-  #inter(xs) -> encode_u32_list(13, xs, out),
-  #not(inner) -> concat_ints(out.push(14), int_to_le_bytes(inner, 4)),
+  #array(elem) -> concat_ints(out.push(TAG_ARRAY), int_to_le_bytes(elem, U32_BYTES)),
+  #union(xs) -> encode_u32_list(TAG_UNION, xs, out),
+  #inter(xs) -> encode_u32_list(TAG_INTER, xs, out),
+  #not(inner) -> concat_ints(out.push(TAG_NOT), int_to_le_bytes(inner, U32_BYTES)),
 };
 
 /// Serializes [spec] into the canonical `ZEDTY\x01\x00\x00` binary format.
@@ -101,7 +155,7 @@ local encode_node(node: TypeTestNode, out: [int]) -> [int] = match node {
 /// Little-endian wire byte array starting with `type_test_spec_magic_bytes()`.
 type_test_spec_encode(spec: TypeTestSpec) -> [int] {
   h0 = type_test_spec_magic_bytes().push(if spec.negated then 1 else 0);
-  h1 = push_u32_clamped(concat_ints(h0, int_to_le_bytes(spec.root, 4)), spec.nodes.len);
+  h1 = push_u32_clamped(concat_ints(h0, int_to_le_bytes(spec.root, U32_BYTES)), spec.nodes.len);
   loop i {
     initial .out = h1;
     while i < spec.nodes.len;
@@ -111,12 +165,16 @@ type_test_spec_encode(spec: TypeTestSpec) -> [int] {
 
 /// Reads one unsigned byte at `cur`, returning `#some((next_cur, byte))` or `#none`.
 local read_u8(bs: [int], cur: int) -> #none | #some((int, int)) {
-  if cur < 0 || cur >= bs.len { #none } else { #some((cur + 1, bitAnd(bs[cur] else #outOfBounds -> 0, 255))) }
+  if cur < 0 || cur >= bs.len { #none } else {
+    #some((cur + 1, bitAnd(bs[cur] else #outOfBounds -> 0, BYTE_MASK)))
+  }
 }
 
 /// Reads one little-endian `u32` at `cur`, returning `#some((next_cur, val))` or `#none`.
 local read_u32(bs: [int], cur: int) -> #none | #some((int, int)) {
-  if cur < 0 || cur + 4 > bs.len { #none } else { #some((cur + 4, le_bytes_to_uint(bs, cur, 4))) }
+  if cur < 0 || cur + U32_BYTES > bs.len { #none } else {
+    #some((cur + U32_BYTES, le_bytes_to_uint(bs, cur, U32_BYTES)))
+  }
 }
 
 /// Reads one validated child node index `< count` at `cur`.
@@ -131,7 +189,7 @@ local read_child(bs: [int], cur: int, count: int) -> #none | #some((int, int)) {
 local read_child_list(bs: [int], cur: int, count: int) -> #none | #some((int, [int])) {
   match read_u32(bs, cur) {
     #none -> #none,
-    #some((c0, len)) -> if bs.len - c0 < len * 4 { #none } else {
+    #some((c0, len)) -> if bs.len - c0 < len * U32_BYTES { #none } else {
       st = loop i {
         initial .pos = c0;
         initial .out: [int] = [];

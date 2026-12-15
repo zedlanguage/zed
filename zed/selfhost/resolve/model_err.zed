@@ -9,6 +9,26 @@ import resolve.model.{DefId, Namespace, TypoSuggestion, UnitId};
 
 import span.types.{Span, span_cmp, span_synthetic};
 
+local ERR_U32_MAX = 4294967295;
+
+local ERR_ORD_DUPLICATE_DEF = 4;
+
+local ERR_ORD_PRIVATE_ITEM = 5;
+
+local ERR_ORD_UNKNOWN_UNIT = 6;
+
+local ERR_ORD_UNKNOWN_IMPORT = 7;
+
+local ERR_ORD_AMBIGUOUS_NAME = 8;
+
+local ERR_ORD_CYCLE = 9;
+
+local ERR_ORD_MISSING_CAP = 10;
+
+local ERR_ORD_INVALID_THIS = 11;
+
+local ERR_ORD_UNUSED_BINDING = 12;
+
 /// Payload for [#errUnresolvedName].
 ///
 /// ## Fields
@@ -144,30 +164,30 @@ resolve_error_span(err: ResolveError) -> Span = match err {
 /// ## Returns
 /// Pair `(rank, primary_sym_raw)`.
 resolve_error_rank_sym(err: ResolveError) -> (int, int) {
-  u32_max = 4294967295;
+  u32_max = ERR_U32_MAX;
   // Empty unit-path or cycle-name lists use `u32::MAX` to match Rust `unwrap_or(u32::MAX)`.
   match err {
     #errDuplicateBinding(s) -> (0, s.raw),
     #errUnboundName(s) -> (1, s.raw),
     #errImportCycle(s) -> (2, s.raw),
     #errUnresolvedName(e) -> (3, e.name.raw),
-    #errDuplicateDef(e) -> (4, e.name.raw),
-    #errPrivateItem(e) -> (5, e.name.raw),
+    #errDuplicateDef(e) -> (ERR_ORD_DUPLICATE_DEF, e.name.raw),
+    #errPrivateItem(e) -> (ERR_ORD_PRIVATE_ITEM, e.name.raw),
     #errUnknownUnit(e) -> {
       first = if e.path.len > 0 { (e.path[0] else #outOfBounds -> SymId(raw: u32_max)).raw } else { u32_max };
-      (6, first)
+      (ERR_ORD_UNKNOWN_UNIT, first)
     },
-    #errUnknownImportItem(e) -> (7, e.item.raw),
-    #errAmbiguousName(e) -> (8, e.name.raw),
+    #errUnknownImportItem(e) -> (ERR_ORD_UNKNOWN_IMPORT, e.item.raw),
+    #errAmbiguousName(e) -> (ERR_ORD_AMBIGUOUS_NAME, e.name.raw),
     #errUnitImportCycle(e) -> {
       first = if e.names.len > 0 { (e.names[0] else #outOfBounds -> SymId(raw: u32_max)).raw } else {
         u32_max
       };
-      (9, first)
+      (ERR_ORD_CYCLE, first)
     },
-    #errMissingCapability(e) -> (10, e.capability.raw),
-    #errInvalidThis(_) -> (11, 0),
-    #errUnusedBinding(e) -> (12, e.name.raw),
+    #errMissingCapability(e) -> (ERR_ORD_MISSING_CAP, e.capability.raw),
+    #errInvalidThis(_) -> (ERR_ORD_INVALID_THIS, 0),
+    #errUnusedBinding(e) -> (ERR_ORD_UNUSED_BINDING, e.name.raw),
   }
 }
 

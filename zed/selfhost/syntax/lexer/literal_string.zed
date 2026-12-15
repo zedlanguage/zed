@@ -8,6 +8,33 @@
 //! `StringScan.stack`, so the frame that every step updates is a plain field. Each step consumes at least one
 //! byte, so one literal costs `O(len)`.
 
+import syntax.consts.{
+  ASCII_BACKSLASH,
+  ASCII_CR,
+  ASCII_DIGIT_0,
+  ASCII_DIGIT_9,
+  ASCII_DOLLAR,
+  ASCII_DQUOTE,
+  ASCII_LBRACE,
+  ASCII_LF,
+  ASCII_LOWER_A,
+  ASCII_LOWER_N,
+  ASCII_LOWER_R,
+  ASCII_LOWER_T,
+  ASCII_LOWER_U,
+  ASCII_RBRACE,
+  ASCII_SLASH,
+  ASCII_STAR,
+  ASCII_UPPER_A,
+  ASCII_UPPER_F,
+  DEC_BASE,
+  HEX_BASE,
+  TRIPLE_QUOTE_LEN,
+  UNICODE_MAX_SCALAR,
+  UNICODE_SURROGATE_AFTER,
+  UNICODE_SURROGATE_BEFORE,
+};
+
 import syntax.error_payload.{SyntaxErrorUnterminatedString, SyntaxErrorInvalidEscape};
 
 import syntax.lexer.scanner.{
@@ -24,6 +51,8 @@ import syntax.lexer.scanner.{
 };
 
 import syntax.lexer.string_rules.{validate_triple_string_dedent};
+
+local UNICODE_ESCAPE_MAX_HEX = 6;
 
 /// State of one string literal (or a nested one inside a hole) while it is scanned.
 ///
@@ -125,8 +154,8 @@ string_step_is_continue(step: StringStep) -> bool = match step {
 /// Scanner after the literal, with a token or errors appended.
 scan_string(s: Scanner) -> Scanner {
   start = s.pos;
-  triple = scanner_peek(s, 1) == 34 && scanner_peek(s, 2) == 34;
-  open_pos = s.pos + (if triple then 3 else 1);
+  triple = scanner_peek(s, 1) == ASCII_DQUOTE && scanner_peek(s, 2) == ASCII_DQUOTE;
+  open_pos = s.pos + (if triple then TRIPLE_QUOTE_LEN else 1);
   st0 = StringScan(
     stack: [],
     top: string_frame_new(triple, open_pos),
@@ -195,9 +224,12 @@ unterminated_string_error(s: Scanner, start: int, st: StringScan) -> Scanner {
 string_text_close(s: Scanner, st: StringScan) -> (Scanner, StringScan, StringStep, bool) {
   b = scanner_peek(s, 0);
   frame = st.top;
-  if frame.triple && b == 34 && scanner_peek(s, 1) == 34 && scanner_peek(s, 2) == 34 {
+  if frame.triple
+    && b == ASCII_DQUOTE
+    && scanner_peek(s, 1) == ASCII_DQUOTE
+    && scanner_peek(s, 2) == ASCII_DQUOTE {
     close_start = s.pos;
-    s2 = s with { pos = s.pos + 3 };
+    s2 = s with { pos = s.pos + TRIPLE_QUOTE_LEN };
     errs = if s2.suppress_outer_string_errors then s2.errors else validate_triple_string_dedent(
       s2.file,
       s2.bytes,
@@ -208,7 +240,7 @@ string_text_close(s: Scanner, st: StringScan) -> (Scanner, StringScan, StringSte
     );
     (st2, step) = string_scan_pop(st);
     (s2 with { errors = errs }, st2, step, true)
-  } else if !frame.triple && b == 34 {
+  } else if !frame.triple && b == ASCII_DQUOTE {
     (st2, step) = string_scan_pop(st);
     // A `"..."` frame closed, so one fewer single-line frame is open.
     st3 = st2 with { single_line_depth = st2.single_line_depth - 1 };
@@ -236,23 +268,26 @@ step_string_text(s: Scanner, st: StringScan, allow_newline: bool) -> (Scanner, S
     (s, st, #unterminated)
   } else if frame.triple && is_line_break(b) {
     // A line break inside a triple string starts a new line of literal text.
-    next = s.pos + (if b == 13 && scanner_peek(s, 1) == 10 then 2 else 1);
+    next = s.pos + (if b == ASCII_CR && scanner_peek(s, 1) == ASCII_LF then 2 else 1);
     top = frame with {
       trailing_backslash = false,
       trailing_unescaped_quote = false,
       outside_line_starts = frame.outside_line_starts.push(next),
     };
     (s with { pos = next }, st with { top = top }, #continue)
-  } else if b == 92 {
+  } else if b == ASCII_BACKSLASH {
     (s2, trailing) = scan_escape(s);
     top = frame with { trailing_backslash = trailing, trailing_unescaped_quote = false };
     (s2, st with { top = top }, #continue)
-  } else if b == 36 && scanner_peek(s, 1) == 123 {
+  } else if b == ASCII_DOLLAR && scanner_peek(s, 1) == ASCII_LBRACE {
     // `${` opens an interpolation hole.
     top = frame with { trailing_backslash = false, trailing_unescaped_quote = false, brace_depth = 1 };
     (s with { pos = s.pos + 2 }, st with { top = top }, #continue)
   } else {
-    top = frame with { trailing_backslash = false, trailing_unescaped_quote = frame.triple && b == 34 };
+    top = frame with {
+      trailing_backslash = false,
+      trailing_unescaped_quote = frame.triple && b == ASCII_DQUOTE,
+    };
     (advance_text_char(s), st with { top = top }, #continue)
   }
 }
@@ -274,20 +309,23 @@ step_string_hole(s: Scanner, st: StringScan, allow_newline: bool) -> (Scanner, S
   b = scanner_peek(s, 0);
   nx = scanner_peek(s, 1);
   frame = st.top;
-  if !allow_newline && is_line_break(b) { (s, st, #unterminated) } else if b == 123 || b == 125 {
-    depth = frame.brace_depth + (if b == 123 then 1 else -1);
+  if !allow_newline && is_line_break(b) { (s, st, #unterminated) } else if b == ASCII_LBRACE
+    || b == ASCII_RBRACE {
+    depth = frame.brace_depth + (if b == ASCII_LBRACE then 1 else -1);
     (s with { pos = s.pos + 1 }, st with { top = frame with { brace_depth = depth } }, #continue)
-  } else if b == 34 {
+  } else if b == ASCII_DQUOTE {
     // A nested string: push its frame; only `"..."` frames forbid line breaks.
-    inner_triple = nx == 34 && scanner_peek(s, 2) == 34;
-    open_end = s.pos + (if inner_triple then 3 else 1);
+    inner_triple = nx == ASCII_DQUOTE && scanner_peek(s, 2) == ASCII_DQUOTE;
+    open_end = s.pos + (if inner_triple then TRIPLE_QUOTE_LEN else 1);
     st2 = StringScan(
       stack: st.stack.push(frame),
       top: string_frame_new(inner_triple, open_end),
       single_line_depth: st.single_line_depth + (if inner_triple then 0 else 1),
     );
     (s with { pos = open_end }, st2, #continue)
-  } else if b == 47 && nx == 47 { (scan_line_comment(s), st, #continue) } else if b == 47 && nx == 42 {
+  } else if b == ASCII_SLASH && nx == ASCII_SLASH { (scan_line_comment(s), st, #continue) } else if b
+    == ASCII_SLASH
+    && nx == ASCII_STAR {
     (s2, closed) = scan_block_comment_bounded(s, allow_newline);
     (s2, st, if !closed && !allow_newline then #unterminated else #continue)
   } else { (advance_text_char(s), st, #continue) }
@@ -308,9 +346,16 @@ scan_escape(s: Scanner) -> (Scanner, bool) {
   esc_start = s.pos;
   s1 = s with { pos = s.pos + 1 };
   next = scanner_peek(s1, 0);
-  simple = next == 110 || next == 116 || next == 114 || next == 48 || next == 92 || next == 34 || next == 36;
-  if next < 0 { (s1, true) } else if simple { (s1 with { pos = s1.pos + 1 }, false) } else if next == 117
-    && scanner_peek(s1, 1) == 123 {
+  simple = next == ASCII_LOWER_N
+    || next == ASCII_LOWER_T
+    || next == ASCII_LOWER_R
+    || next == ASCII_DIGIT_0
+    || next == ASCII_BACKSLASH
+    || next == ASCII_DQUOTE
+    || next == ASCII_DOLLAR;
+  if next < 0 { (s1, true) } else if simple { (s1 with { pos = s1.pos + 1 }, false) } else if next
+    == ASCII_LOWER_U
+    && scanner_peek(s1, 1) == ASCII_LBRACE {
     (scan_unicode_escape(s1 with { pos = s1.pos + 2 }, esc_start), false)
   } else {
     // An unknown escape; a line break after `\` is left for the caller and marks the escape as cut off.
@@ -343,21 +388,25 @@ scan_unicode_escape(s: Scanner, esc_start: int) -> Scanner {
     initial .code: int = 0;
     while is_ascii_hex(scanner_peek(cur, 0));
     d = scanner_peek(cur, 0);
-    digit = if d <= 57 then d - 48 else if d <= 70 then d - 55 else d - 87;
-    code' = if cur.pos - hex_start < 6 then code * 16 + digit else code;
+    digit = if d <= ASCII_DIGIT_9 then d - ASCII_DIGIT_0 else if d <= ASCII_UPPER_F then d
+      - ASCII_UPPER_A
+      + DEC_BASE else d - ASCII_LOWER_A + DEC_BASE;
+    code' = if cur.pos - hex_start < UNICODE_ESCAPE_MAX_HEX then code * HEX_BASE + digit else code;
     cur' = cur with { pos = cur.pos + 1 };
   };
   cur = r.cur;
   n_hex = cur.pos - hex_start;
   quiet = cur.suppress_outer_string_errors;
-  if scanner_peek(cur, 0) != 125 {
+  if scanner_peek(cur, 0) != ASCII_RBRACE {
     reason = "unterminated `\\u{...}` unicode escape";
     e = SyntaxErrorInvalidEscape(reason:, span: scanner_span(cur, esc_start, cur.pos));
     if quiet then cur else scanner_push_err(cur, #invalidEscape(e))
   } else {
     closed = cur with { pos = cur.pos + 1 };
     code = r.code;
-    valid = n_hex > 0 && n_hex <= 6 && (code <= 0xD7FF || code >= 0xE000 && code <= 0x10FFFF);
+    valid = n_hex > 0
+      && n_hex <= UNICODE_ESCAPE_MAX_HEX
+      && (code <= UNICODE_SURROGATE_BEFORE || code >= UNICODE_SURROGATE_AFTER && code <= UNICODE_MAX_SCALAR);
     reason = "unicode escape must name a valid scalar value";
     e = SyntaxErrorInvalidEscape(reason:, span: scanner_span(closed, esc_start, closed.pos));
     if valid || quiet then closed else scanner_push_err(closed, #invalidEscape(e))

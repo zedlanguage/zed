@@ -8,6 +8,7 @@
 
 pub mod completion;
 mod completion_dot;
+mod cross_file;
 pub mod features;
 mod live_ops;
 mod member_spans;
@@ -53,6 +54,7 @@ struct WorkspaceUnitSlot {
     compiled: CompiledUnit,
     decls: Vec<DeclEntry>,
     span_index: SpanLookupIndex,
+    cross_def_uris: FastHashMap<(u32, u32), String>,
     unit_image: Option<PatchableUnitImage>,
     deps: BTreeSet<usize>,
     rev_deps: BTreeSet<usize>,
@@ -65,6 +67,7 @@ type CompiledUnitBundle = (
     Vec<DeclEntry>,
     String,
     SpanLookupIndex,
+    FastHashMap<(u32, u32), String>,
     Option<PatchableUnitImage>,
 );
 
@@ -134,7 +137,7 @@ impl LspWorkspaceSession {
             return self.apply_unit_edit(uri, source);
         }
         let slot_idx = self.units.len();
-        let (compiled, decls, iface, span_index, unit_image) =
+        let (compiled, decls, iface, span_index, cross_def_uris, unit_image) =
             self.compile_unit_state(uri, source)?;
         let error_count = compiled.diagnostics.error_count();
         let warning_count = compiled.diagnostics.warning_count();
@@ -155,6 +158,7 @@ impl LspWorkspaceSession {
             compiled,
             decls,
             span_index,
+            cross_def_uris,
             unit_image,
             deps: dep_ids,
             rev_deps: BTreeSet::new(),
@@ -204,7 +208,7 @@ impl LspWorkspaceSession {
             });
         }
 
-        let (compiled, decls, new_iface, span_index, new_image) =
+        let (compiled, decls, new_iface, span_index, cross_def_uris, new_image) =
             self.compile_unit_state(uri, new_source)?;
         let error_count = compiled.diagnostics.error_count();
         let warning_count = compiled.diagnostics.warning_count();
@@ -225,6 +229,7 @@ impl LspWorkspaceSession {
         slot.compiled = compiled;
         slot.decls = decls;
         slot.span_index = span_index;
+        slot.cross_def_uris = cross_def_uris;
         if replace_image {
             slot.unit_image = new_image;
         }
@@ -279,7 +284,20 @@ impl LspWorkspaceSession {
         let &idx = self.by_uri.get(uri)?;
         let slot = &self.units[idx];
         let byte_off = features::line_col_to_byte_offset(&slot.source, line, col);
-        let entry = slot.span_index.lookup(byte_off)?;
+        let local = slot.span_index.lookup(byte_off);
+        if cross_file::should_try_cross_file(local, &slot.source, byte_off)
+            && let Some(info) = cross_file::resolve_cross_file_hover(
+                &self.units,
+                idx,
+                line,
+                col,
+                byte_off,
+                &self.live_engine,
+            )
+        {
+            return Some(info);
+        }
+        let entry = local?;
         Some(features::build_hover_info(
             entry,
             &self.live_engine,
@@ -293,9 +311,20 @@ impl LspWorkspaceSession {
         let &idx = self.by_uri.get(uri)?;
         let slot = &self.units[idx];
         let byte_off = features::line_col_to_byte_offset(&slot.source, line, col);
-        let entry = slot.span_index.lookup(byte_off)?;
+        let local = slot.span_index.lookup(byte_off);
+        if cross_file::should_try_cross_file(local, &slot.source, byte_off)
+            && let Some(loc) = cross_file::resolve_cross_file_definition(&self.units, idx, byte_off)
+        {
+            return Some(loc);
+        }
+        let entry = local?;
+        let target_uri = slot
+            .cross_def_uris
+            .get(&(entry.start_byte, entry.end_byte))
+            .cloned()
+            .unwrap_or_else(|| uri.to_owned());
         Some(LspLocation {
-            uri: uri.to_owned(),
+            uri: target_uri,
             line: entry.def_line,
             col: entry.def_col,
             start_byte: entry.def_start_byte,
@@ -413,12 +442,31 @@ impl LspWorkspaceSession {
                 )
             });
         let iface = module_interface_fingerprint(&decls);
-        let span_index =
-            SpanLookupIndex::build(features::build_span_index(&compiled, source.len()));
+        let (entries, cross_def_uris) = cross_file::build_workspace_overlay_spans(
+            uri,
+            source,
+            &self.units,
+            self.config.syntax_mode,
+            self.config.middle_end,
+        )
+        .unwrap_or_else(|| {
+            (
+                features::build_span_index(&compiled, source.len()),
+                FastHashMap::default(),
+            )
+        });
+        let span_index = SpanLookupIndex::build(entries);
         let unit_image = compiled.residual().map(|res| {
             let sf = compiled.sources.get(compiled.file_id);
             PatchableUnitImage::from_zir(uri, &res.residual_module, &compiled.interner, sf)
         });
-        Ok((compiled, decls, iface, span_index, unit_image))
+        Ok((
+            compiled,
+            decls,
+            iface,
+            span_index,
+            cross_def_uris,
+            unit_image,
+        ))
     }
 }

@@ -4,6 +4,8 @@
 //! `Rat::away_from_zero`, `Rat::round_places`, and `Rat::allocate` from
 //! `crates/zed-num/src/rat/float_conv.rs` 1-to-1.
 
+import num.consts.{DEC_BASE};
+
 import num.error.{NumError, Ord, ord_cmp_int, ord_is_gt};
 
 import num.int.{
@@ -128,7 +130,7 @@ rat_away_from_zero(r: Rat) -> Int = rat_round_int(r, #awayFromZero);
 local decimal_scale(k: int) -> Rat | NumError {
   // Compute `10^|k|` once, then invert it for negative [k].
   mag = int_from_zed(abs(k));
-  match int_pow_checked(int_from_zed(10), mag, DEFAULT_POW_MAX_BITS) {
+  match int_pow_checked(int_from_zed(DEC_BASE), mag, DEFAULT_POW_MAX_BITS) {
     #divByZero -> #divByZero,
     #nonPositiveModulus -> #nonPositiveModulus,
     #negativeExponent -> #negativeExponent,

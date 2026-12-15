@@ -25,6 +25,8 @@ import stage.mix.env.{
   eng_topo_nodes,
 };
 
+import stage.mix.map_fold.{eng_get_const_map, eng_record_const_map};
+
 import stage.mix.structured_par.{
   eng_finish_dag_schedule,
   eng_finish_par_bool,
@@ -252,12 +254,23 @@ eng_splice_gamma_arm(
     initial .sp: [int] = [];
     while idx < old_fwd.len;
     of = old_fwd[idx] else #outOfBounds -> -1;
-    c: ConstVal | #none = if !eng_is_security_isolated(e, of) then eng_get_const(e, of) else #none;
-    (e2, v) = match c { #none -> eng_materialize_val(e, of, rw.dst_region, span), _ -> (e, -1) };
-    sp' = sp.push(v);
-    e' = if idx < taken_params.len {
-      eng_bind_entry(e2, taken_params[idx] else #outOfBounds -> -1, v, c)
-    } else { e2 };
+    cm = if !eng_is_security_isolated(e, of) then eng_get_const_map(e, of) else #none;
+    match cm {
+      #none -> {
+        c: ConstVal | #none = if !eng_is_security_isolated(e, of) then eng_get_const(e, of) else #none;
+        (e2, v) = match c { #none -> eng_materialize_val(e, of, rw.dst_region, span), _ -> (e, -1) };
+        sp' = sp.push(v);
+        e' = if idx < taken_params.len {
+          eng_bind_entry(e2, taken_params[idx] else #outOfBounds -> -1, v, c)
+        } else { e2 };
+      },
+      cmap -> {
+        sp' = sp.push(-1);
+        e' = if idx < taken_params.len {
+          eng_record_const_map(e, taken_params[idx] else #outOfBounds -> -1, cmap)
+        } else { e };
+      },
+    };
   };
   nodes = eng_topo_nodes(bound.e, taken_rid);
   spliced_work = MixRegionWork(

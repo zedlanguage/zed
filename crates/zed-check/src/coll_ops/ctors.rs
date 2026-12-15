@@ -15,8 +15,13 @@ use crate::diag_constraints::push_constrained_diag;
 use crate::env::TypeEnv;
 
 /// Checks a built-in collection constructor call `Map(...)`, `Set(...)`, `Bytes(...)`, or `Seq(...)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "collection constructor check threads env, AST, interner, call metadata, and args"
+)]
 pub(crate) fn check_coll_ctor(
     env: &mut TypeEnv,
+    ast: &zed_syntax::ast::AstArena,
     interner: &Interner,
     call_id: ExprId,
     callee_span: Span,
@@ -27,7 +32,7 @@ pub(crate) fn check_coll_ctor(
     env.resolved_builtin_spans.insert(callee_span);
     env.resolved_builtin_spans.insert(span);
     match name {
-        "Map" => check_map_ctor(env, interner, call_id, args),
+        "Map" => check_map_ctor(env, ast, interner, call_id, args),
         "Set" => check_set_ctor(env, interner, call_id, args),
         "Bytes" => check_bytes_ctor(env, interner, call_id, args),
         "Seq" => check_seq_ctor(env, call_id, args),
@@ -48,6 +53,7 @@ fn check_seq_ctor(env: &mut TypeEnv, call_id: ExprId, args: &[ResolvedCallArg]) 
 
 fn check_map_ctor(
     env: &mut TypeEnv,
+    ast: &zed_syntax::ast::AstArena,
     interner: &Interner,
     call_id: ExprId,
     args: &[ResolvedCallArg],
@@ -83,9 +89,14 @@ fn check_map_ctor(
         }
     }
     env.coll_ops.insert(call_id, CollectionOp::MapMake);
-    let k_ty = env.arena.union(keys);
-    let v_ty = env.arena.union(vals);
-    let map_ty = env.arena.map(k_ty, v_ty);
+    let map_ty = super::map_guarantee::synthesize_map_ctor(
+        env,
+        ast,
+        call_id,
+        &keys,
+        &vals,
+        !atoms.is_empty(),
+    );
     let bubbled = merge_operand_atoms(&mut env.arena, env.errs_sym, &atoms);
     with_atoms(&mut env.arena, map_ty, bubbled)
 }

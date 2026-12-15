@@ -4,6 +4,29 @@
 //! Mirrors the IEEE conversion half of `crates/zed-num/src/rat/float_conv.rs` 1-to-1 (rational rounding modes
 //! and `allocate` live in `num.rat.round`).
 
+import num.consts.{
+  BF16_SIG_BITS,
+  F16_EMAX,
+  F16_EMIN,
+  F16_EXP_BIAS,
+  F16_SIG_BITS,
+  F32_EMAX,
+  F32_EMIN,
+  F32_EXP_BIAS,
+  F32_SIG_BITS,
+  F64_EMAX,
+  F64_EMIN,
+  F64_EXP_BIAS,
+  F64_EXP_MASK,
+  F64_FRAC_BITS,
+  F64_SIG_BITS,
+  F64_SUBNORMAL_EMIN,
+  F64_SUBNORMAL_OFFSET,
+  I64_SIGN_SHIFT,
+  U16_SIGN_SHIFT,
+  U32_SIGN_SHIFT,
+};
+
 import num.bfloat16.{CanonBf16, canon_bf16_from_bits, canon_bf16_to_f32_bits};
 
 import num.error.{NumError, Ord, ord_cmp_int, ord_is_lt};
@@ -59,15 +82,15 @@ local trailing_zeros_pos(x: int) -> int[0..] = loop {
 /// Exact canonical [Rat] representing [value].
 rat_from_finite_nonzero_f64(value: f64) -> Rat {
   bits = f64_to_bits(value);
-  neg = shr(bits, 63) != 0;
-  exp_bits = bitAnd(shr(bits, 52), 2047);
+  neg = shr(bits, I64_SIGN_SHIFT) != 0;
+  exp_bits = bitAnd(shr(bits, F64_FRAC_BITS), F64_EXP_MASK);
   frac = bitAnd(bits, F64_FRAC_MASK);
   unpacked = if exp_bits == 0 {
     .mant = frac;
-    .raw_exp = -1074;
+    .raw_exp = F64_SUBNORMAL_EMIN;
   } else {
-    .mant = bitOr(frac, shl(1, 52));
-    .raw_exp = exp_bits - 1075;
+    .mant = bitOr(frac, shl(1, F64_FRAC_BITS));
+    .raw_exp = exp_bits - F64_SUBNORMAL_OFFSET;
   };
   tz = trailing_zeros_pos(unpacked.mant);
   odd_mant = shr(unpacked.mant, tz);
@@ -213,7 +236,7 @@ local div_rem_shifted(num: Int, den: Int, shift: int) -> { q: int, rem: Int, den
     .d = den;
   };
   // Align top 63+ bits so `n_hi / d_hi` is within 1 of the exact quotient `q`.
-  s = max(int_bit_len(pair.d) - 63, 0);
+  s = max(int_bit_len(pair.d) - I64_SIGN_SHIFT, 0);
   d_hi = max(int_to_zed(int_shr_mag(pair.d, s)), 1);
   n_hi = int_to_zed(int_shr_mag(pair.n, s));
   q0 = n_hi div d_hi;
@@ -302,7 +325,9 @@ local rat_bits(r: Rat, prec: int[1..], e_min: int, e_max: int, bias: int, sign_b
 ///
 /// ## Returns
 /// Correctly rounded IEEE 754 `f64`.
-rat_to_f64_rne(r: Rat) -> f64 = f64_from_bits(rat_bits(r, 53, -1022, 1023, 1023, 63));
+rat_to_f64_rne(r: Rat) -> f64 = f64_from_bits(
+  rat_bits(r, F64_SIG_BITS, F64_EMIN, F64_EMAX, F64_EXP_BIAS, I64_SIGN_SHIFT),
+);
 
 /// Rounds [r] once to raw 32-bit IEEE 754 `f32` bits (round-to-nearest, ties-to-even).
 ///
@@ -311,7 +336,14 @@ rat_to_f64_rne(r: Rat) -> f64 = f64_from_bits(rat_bits(r, 53, -1022, 1023, 1023,
 ///
 /// ## Returns
 /// Correctly rounded 32-bit IEEE 754 `f32` bit pattern.
-rat_to_f32_rne_bits(r: Rat) -> int = rat_bits(r, 24, -126, 127, 127, 31);
+rat_to_f32_rne_bits(r: Rat) -> int = rat_bits(
+  r,
+  F32_SIG_BITS,
+  F32_EMIN,
+  F32_EMAX,
+  F32_EXP_BIAS,
+  U32_SIGN_SHIFT,
+);
 
 /// Rounds exact rational [r] directly once to IEEE 754 binary16 [CanonF16] (RNE).
 ///
@@ -320,7 +352,9 @@ rat_to_f32_rne_bits(r: Rat) -> int = rat_bits(r, 24, -126, 127, 127, 31);
 ///
 /// ## Returns
 /// Correctly rounded [CanonF16].
-canon_f16_from_rat(r: Rat) -> CanonF16 = canon_f16_from_bits(rat_bits(r, 11, -14, 15, 15, 15));
+canon_f16_from_rat(r: Rat) -> CanonF16 = canon_f16_from_bits(
+  rat_bits(r, F16_SIG_BITS, F16_EMIN, F16_EMAX, F16_EXP_BIAS, U16_SIGN_SHIFT),
+);
 
 /// Rounds exact rational [r] directly once to bfloat16 [CanonBf16] (RNE).
 ///
@@ -329,4 +363,6 @@ canon_f16_from_rat(r: Rat) -> CanonF16 = canon_f16_from_bits(rat_bits(r, 11, -14
 ///
 /// ## Returns
 /// Correctly rounded [CanonBf16].
-canon_bf16_from_rat(r: Rat) -> CanonBf16 = canon_bf16_from_bits(rat_bits(r, 8, -126, 127, 127, 15));
+canon_bf16_from_rat(r: Rat) -> CanonBf16 = canon_bf16_from_bits(
+  rat_bits(r, BF16_SIG_BITS, F32_EMIN, F32_EMAX, F32_EXP_BIAS, U16_SIGN_SHIFT),
+);

@@ -5,6 +5,23 @@
 //! arbitrary wide rationals), runs a 4-pass 8-bit LSD radix sort on `(key, index)`, permutes in `O(n)`, and
 //! refines only equal-key tie runs with exact [rat_cmp].
 
+import num.consts.{
+  BITS_32,
+  F32_EMIN,
+  F32_EXP_BIAS,
+  F32_FRAC_BITS,
+  F32_FRAC_MASK,
+  F32_OVERFLOW_EXP,
+  F32_POS_INF_BITS,
+  F32_SIG_BITS,
+  F32_SIG_CARRY,
+  RADIX_U32_PASSES,
+  RAT_SORT_SMALL_THRESHOLD,
+  U32_ABS_MASK,
+  U32_MASK,
+  U32_SIGN_BIT,
+};
+
 import num.error.{ord_is_gt};
 
 import num.float.{canon_f64_new, canon_f64_total_order_key, int_to_f64_exact};
@@ -116,7 +133,7 @@ local exact_f64_top32_key(r: Rat) -> int {
   d_raw = int_to_zed(r.den);
   nf = if n_raw < 0 then -int_to_f64_exact(-n_raw) else int_to_f64_exact(n_raw);
   df = int_to_f64_exact(d_raw);
-  shr(canon_f64_total_order_key(canon_f64_new(nf / df)), 32)
+  shr(canon_f64_total_order_key(canon_f64_new(nf / df)), BITS_32)
 }
 
 /// Computes $\lfloor (|num| / den) \cdot 2^{shift} \rfloor$ in $[2^{23}, 2^{25} - 1]$.
@@ -149,31 +166,32 @@ local scaled_ratio_top25(num: Int, den: Int, shift: int) -> int {
 /// ## Returns
 /// Unsigned 32-bit monotone key matching mathematical [rat_cmp] weakly.
 rat_trunc_f32_total_key(r: Rat) -> int {
-  if rat_is_zero(r) { 2147483648 } else {
+  if rat_is_zero(r) { U32_SIGN_BIT } else {
     neg = rat_is_negative(r);
     approx_e = int_bit_len(r.num) - int_bit_len(r.den);
-    raw = if approx_e > 128 { 2139095040 } else if approx_e < -127 { 1 } else {
-      shift = 24 - approx_e;
+    raw = if approx_e > F32_OVERFLOW_EXP { F32_POS_INF_BITS } else if approx_e < -F32_EXP_BIAS { 1 } else {
+      shift = F32_SIG_BITS - approx_e;
       q = scaled_ratio_top25(r.num, r.den, shift);
-      unp = if q >= 16777216 {
+      unp = if q >= F32_SIG_CARRY {
         .exp = approx_e;
-        .mant = bitAnd(shr(q, 1), 8388607);
+        .mant = bitAnd(shr(q, 1), F32_FRAC_MASK);
       } else {
         .exp = approx_e - 1;
-        .mant = bitAnd(q, 8388607);
+        .mant = bitAnd(q, F32_FRAC_MASK);
       };
-      if unp.exp >= 128 { 2139095040 } else if unp.exp < -126 { 1 } else {
-        bitOr(shl(max(unp.exp + 127, 0), 23), unp.mant)
+      if unp.exp >= F32_OVERFLOW_EXP { F32_POS_INF_BITS } else if unp.exp < F32_EMIN { 1 } else {
+        bitOr(shl(max(unp.exp + F32_EXP_BIAS, 0), F32_FRAC_BITS), unp.mant)
       }
     };
-    if neg then bitAnd(bitXor(raw, 4294967295), 2147483647) else bitOr(raw, 2147483648)
+    if neg then bitAnd(bitXor(raw, U32_MASK), U32_ABS_MASK) else bitOr(raw, U32_SIGN_BIT)
   }
 }
 
 /// Sorts [slice] of [Rat] in exact mathematical ascending order.
 ///
-/// Uses exact merge sort for `len < 128` and 4-pass 8-bit LSD radix sort with exact [rat_cmp] tie-run
-/// refinement for `len >= 128`, matching `crates/zed-num/src/rat/sort.rs::Rat::sort_slice` 1-to-1.
+/// Uses exact merge sort for `len < RAT_SORT_SMALL_THRESHOLD` and 4-pass 8-bit LSD radix sort with exact
+/// [rat_cmp] tie-run refinement for `len >= 128`, matching `crates/zed-num/src/rat/sort.rs::Rat::sort_slice`
+/// 1-to-1.
 ///
 /// ## Params
 /// - [slice]: Input array of canonical [Rat] values.
@@ -182,7 +200,7 @@ rat_trunc_f32_total_key(r: Rat) -> int {
 /// Exact mathematically sorted array of [Rat] values.
 rat_sort_slice(slice: [Rat]) -> [Rat] {
   n = slice.len;
-  if n < 128 { sort_rats_exact(slice) } else {
+  if n < RAT_SORT_SMALL_THRESHOLD { sort_rats_exact(slice) } else {
     def_r = rat_zero();
     all_exact = loop i {
       initial .ok = true;
@@ -199,7 +217,7 @@ rat_sort_slice(slice: [Rat]) -> [Rat] {
       k = if all_exact then exact_f64_top32_key(r) else rat_trunc_f32_total_key(r);
       out' = out.push(RadixEntry(key: k, payload: i));
     }.out;
-    sorted_pairs = lsd_radix_sort(pairs, 4);
+    sorted_pairs = lsd_radix_sort(pairs, RADIX_U32_PASSES);
     def_e = RadixEntry(key: 0, payload: 0);
     // Permute into key-sorted order in O(n).
     ordered = loop i {

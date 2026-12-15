@@ -216,6 +216,7 @@ pub(crate) fn enter_display_expr(
             let (op, ty) = if want_set {
                 (crate::coll_ops::CollectionOp::SetMake, empty_set)
             } else {
+                env.const_maps.record_empty(id);
                 (crate::coll_ops::CollectionOp::MapMake, empty_map)
             };
             env.coll_ops.insert(id, op);
@@ -262,7 +263,7 @@ pub(crate) fn enter_display_expr(
 /// Finishes synthesis for set and map display literals (`{ 1, 2 }`, `{ k -> v }`).
 pub(crate) fn finish_display_expr(
     env: &mut TypeEnv,
-    interner: &zed_intern::Interner,
+    inputs: &CheckInputs<'_>,
     id: ExprId,
     is_map: bool,
     spans: &[Span],
@@ -272,7 +273,7 @@ pub(crate) fn finish_display_expr(
         let start = vals.len().saturating_sub(spans.len());
         let elems: Vec<TypeId> = vals.drain(start..).collect();
         for (&ty, &sp) in elems.iter().zip(spans) {
-            crate::coll_ops::check_key_type(env, interner, ty, sp);
+            crate::coll_ops::check_key_type(env, inputs.interner, ty, sp);
         }
         env.coll_ops
             .insert(id, crate::coll_ops::CollectionOp::SetMake);
@@ -284,15 +285,13 @@ pub(crate) fn finish_display_expr(
     let mut keys = Vec::with_capacity(spans.len());
     let mut vs = Vec::with_capacity(spans.len());
     for (&[k, v], &sp) in raw.as_chunks::<2>().0.iter().zip(spans) {
-        crate::coll_ops::check_key_type(env, interner, k, sp);
+        crate::coll_ops::check_key_type(env, inputs.interner, k, sp);
         keys.push(k);
         vs.push(v);
     }
     env.coll_ops
         .insert(id, crate::coll_ops::CollectionOp::MapMake);
-    let k_ty = env.arena.union(keys);
-    let v_ty = env.arena.union(vs);
-    env.arena.map(k_ty, v_ty)
+    crate::coll_ops::map_guarantee::synthesize_map_literal(env, inputs.ast, id, &keys, &vs)
 }
 
 /// Completes indexing synthesis for `receiver[index]`.
@@ -305,7 +304,7 @@ pub(crate) fn finish_index_expr(
     let idx_ty = vals.pop().unwrap_or(env.arena.never);
     let recv_ty = vals.pop().unwrap_or(env.arena.never);
     let span = inputs.ast.expr_span(id).unwrap_or_else(Span::synthetic);
-    crate::coll_ops::check_index_op(env, inputs.interner, id, recv_ty, idx_ty, span)
+    crate::coll_ops::check_index_op(env, inputs, id, recv_ty, idx_ty, span)
 }
 
 /// Completes `expr is [not] T` synthesis.

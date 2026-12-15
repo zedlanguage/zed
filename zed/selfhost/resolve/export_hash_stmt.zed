@@ -22,6 +22,32 @@ import resolve.export_hash_expr_data.{hash_dot_bind_meta};
 
 import resolve.export_hash_gen.{hash_emit_stmt, hash_indexed_def, hash_push, hash_stmt_initial};
 
+local TAG_STMT_BIND = 0x30;
+
+local TAG_STMT_RETURN = 0x31;
+
+local TAG_STMT_PUSH = 0x32;
+
+local TAG_STMT_EXPR = 0x33;
+
+local TAG_STMT_DECL = 0x34;
+
+local TAG_STMT_BIND_NAME = 0x35;
+
+local TAG_STMT_BIND_WILD = 0x36;
+
+local TAG_STMT_LOCAL_KW = 0x37;
+
+local TAG_STMT_WHILE = 0x39;
+
+local TAG_STMT_UNTIL = 0x3A;
+
+local TAG_STMT_BREAK = 0x3B;
+
+local TAG_STMT_UPDATE = 0x3C;
+
+local TAG_STMT_OTHER = 0x3F;
+
 /// Hashes a `Stmt::Bind` (`0x30`, optional `0x37` local flag) statement.
 ///
 /// ## Params
@@ -42,8 +68,8 @@ local hash_stmt_bind(
   h: FramedHasher,
   work: [HashWork],
 ) -> (FramedHasher, [HashWork]) {
-  h0 = h.write_tag(0x30);
-  h1 = if is_local then h0.write_tag(0x37) else h0;
+  h0 = h.write_tag(TAG_STMT_BIND);
+  h1 = if is_local then h0.write_tag(TAG_STMT_LOCAL_KW) else h0;
   h2 = h1.write_u64(targets.len).write_bool(ty >= 0);
   // Match Rust reverse target loop writing `0x35`/`0x36` and pushing `BindLocal`.
   st = loop i {
@@ -53,11 +79,11 @@ local hash_stmt_bind(
     t: BindTarget = targets[targets.len - 1 - i] else #outOfBounds -> #bindWild;
     match t {
       #bindName(sym) -> {
-        ch' = ch.write_tag(0x35);
+        ch' = ch.write_tag(TAG_STMT_BIND_NAME);
         cw' = push_hw(cw, #hwBindLocal(sym));
       },
       #bindWild -> {
-        ch' = ch.write_tag(0x36);
+        ch' = ch.write_tag(TAG_STMT_BIND_WILD);
       },
     };
   };
@@ -79,11 +105,11 @@ local hash_step_stmt_simple(stmt: AstStmt, h: FramedHasher, work: [HashWork]) ->
   FramedHasher,
   [HashWork],
 ) = match stmt {
-  #stmtWhile(e) -> (h.write_tag(0x39), push_hw(work, #hwExpr(e))),
-  #stmtUntil(e) -> (h.write_tag(0x3A), push_hw(work, #hwExpr(e))),
-  #stmtBreak -> (h.write_tag(0x3B), work),
+  #stmtWhile(e) -> (h.write_tag(TAG_STMT_WHILE), push_hw(work, #hwExpr(e))),
+  #stmtUntil(e) -> (h.write_tag(TAG_STMT_UNTIL), push_hw(work, #hwExpr(e))),
+  #stmtBreak -> (h.write_tag(TAG_STMT_BREAK), work),
   #stmtReturn(exprs) -> {
-    h1 = h.write_tag(0x31).write_u64(exprs.len);
+    h1 = h.write_tag(TAG_STMT_RETURN).write_u64(exprs.len);
     w1 = loop i {
       initial .cw = work;
       while i < exprs.len;
@@ -91,9 +117,9 @@ local hash_step_stmt_simple(stmt: AstStmt, h: FramedHasher, work: [HashWork]) ->
     }.cw;
     (h1, w1)
   },
-  #stmtExpr(e) -> (h.write_tag(0x33), push_hw(work, #hwExpr(e))),
-  #stmtDecl(d) -> (h.write_tag(0x34), push_hw(work, #hwDecl(d))),
-  _ -> (h.write_tag(0x3F), work),
+  #stmtExpr(e) -> (h.write_tag(TAG_STMT_EXPR), push_hw(work, #hwExpr(e))),
+  #stmtDecl(d) -> (h.write_tag(TAG_STMT_DECL), push_hw(work, #hwDecl(d))),
+  _ -> (h.write_tag(TAG_STMT_OTHER), work),
 };
 
 /// Hashes one `AstStmt` node [id], including `DotBindMeta` when in `#dotAssign` mode.
@@ -141,7 +167,7 @@ hash_step_stmt(
         work,
       ),
       #stmtIndexedDef(sd) -> hash_indexed_def(
-        0x3C,
+        TAG_STMT_UPDATE,
         false,
         sd.name,
         sd.keys,
@@ -153,7 +179,7 @@ hash_step_stmt(
         h0,
         work,
       ),
-      #stmtPush(sp) -> hash_push(0x32, sp.target, sp.value, interner, local_env, alpha, h0, work),
+      #stmtPush(sp) -> hash_push(TAG_STMT_PUSH, sp.target, sp.value, interner, local_env, alpha, h0, work),
       #stmtEmit(se) -> hash_emit_stmt(se.target, se.value, interner, local_env, alpha, h0, work),
       other -> hash_step_stmt_simple(other, h0, work),
     }

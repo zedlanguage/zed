@@ -33,16 +33,104 @@ import num.int.convert.{int_to_i64};
 /// - [#badEncoding]: Carries `pos: int`.
 type Utf8DecodeRes = #ok(text: Utf8String) | #badEncoding(pos: int);
 
+/// Highest Unicode scalar value below the UTF-16 surrogate range (`U+D7FF`).
+UTF8_PRE_SURROGATE_MAX = 55295;
+
+/// Lowest Unicode scalar value above the UTF-16 surrogate range (`U+E000`).
+UTF8_POST_SURROGATE_MIN = 57344;
+
+/// Start of the UTF-16 surrogate range (`U+D800`).
+UTF8_SURROGATE_MIN = 0xD800;
+
+/// End of the UTF-16 surrogate range (`U+DFFF`).
+UTF8_SURROGATE_MAX = 0xDFFF;
+
+/// Maximum valid Unicode scalar value (`U+10FFFF`).
+UNICODE_MAX_SCALAR = 0x10_FFFF;
+
+/// Maximum unsigned byte value (`0xFF`).
+BYTE_MAX = 255;
+
+/// Start of UTF-8 continuation byte range (`0x80`).
+UTF8_CONT_MIN = 0x80;
+
+/// End of UTF-8 continuation byte range (`0xBF`).
+UTF8_CONT_MAX = 0xBF;
+
+/// Lowest valid 2-byte UTF-8 lead byte (`0xC2`).
+UTF8_LEAD2_MIN = 0xC2;
+
+/// Highest valid 2-byte UTF-8 lead byte (`0xDF`).
+UTF8_LEAD2_MAX = 0xDF;
+
+/// Lowest valid 3-byte UTF-8 lead byte (`0xE0`).
+UTF8_LEAD3_MIN = 0xE0;
+
+/// Highest valid 3-byte UTF-8 lead byte (`0xEF`).
+UTF8_LEAD3_MAX = 0xEF;
+
+/// 3-byte UTF-8 surrogate-boundary lead byte (`0xED`).
+UTF8_LEAD3_SURROGATE = 0xED;
+
+/// Minimum second byte for `0xE0` (rejects overlong 3-byte sequences).
+UTF8_E0_CONT_MIN = 0xA0;
+
+/// Maximum second byte for `0xED` (rejects UTF-16 surrogates).
+UTF8_ED_CONT_MAX = 0x9F;
+
+/// Lowest valid 4-byte UTF-8 lead byte (`0xF0`).
+UTF8_LEAD4_MIN = 0xF0;
+
+/// Highest valid 4-byte UTF-8 lead byte (`0xF4`).
+UTF8_LEAD4_MAX = 0xF4;
+
+/// Minimum second byte for `0xF0` (rejects overlong 4-byte sequences).
+UTF8_F0_CONT_MIN = 0x90;
+
+/// Maximum second byte for `0xF4` (rejects scalars above `U+10FFFF`).
+UTF8_F4_CONT_MAX = 0x8F;
+
+/// Payload masks for 2-byte (`0x1F`), 3-byte (`0x0F`), 4-byte (`0x07`), and continuation (`0x3F`) UTF-8
+/// bytes.
+UTF8_MASK_LEAD2 = 0x1F;
+
+/// Payload mask for 3-byte UTF-8 lead byte (`0x0F`).
+UTF8_MASK_LEAD3 = 0x0F;
+
+/// Payload mask for 4-byte UTF-8 lead byte (`0x07`).
+UTF8_MASK_LEAD4 = 0x07;
+
+/// Payload mask for UTF-8 continuation byte (`0x3F`).
+UTF8_MASK_CONT = 0x3F;
+
+/// Bit shift per UTF-8 continuation byte (`6`).
+UTF8_CONT_SHIFT = 6;
+
+/// Bit shift for two UTF-8 continuation bytes (`12`).
+UTF8_CONT_SHIFT2 = 12;
+
+/// Bit shift for three UTF-8 continuation bytes (`18`).
+UTF8_CONT_SHIFT3 = 18;
+
+/// Byte length of 2-, 3-, and 4-byte UTF-8 sequences.
+UTF8_LEN_2 = 2;
+
+/// Byte length of a 3-byte UTF-8 sequence.
+UTF8_LEN_3 = 3;
+
+/// Byte length of a 4-byte UTF-8 sequence.
+UTF8_LEN_4 = 4;
+
+/// Binary string primitive arity (`2`).
+STR_ARITY_2 = 2;
+
+/// Ternary string primitive arity (`3`).
+STR_ARITY_3 = 3;
+
 /// Converts a validated Unicode scalar [cp] into a single-character `Utf8String` safely.
-///
-/// ## Params
-/// - [cp]: `int`.
-///
-/// ## Returns
-/// `Utf8String` result.
 scalar_to_str(cp: int) -> Utf8String = if cp >= 0 {
-  if cp <= 55295 { from_codepoint(cp) } else if cp >= 57344 {
-    if cp <= 1114111 then from_codepoint(cp) else ""
+  if cp <= UTF8_PRE_SURROGATE_MAX { from_codepoint(cp) } else if cp >= UTF8_POST_SURROGATE_MIN {
+    if cp <= UNICODE_MAX_SCALAR then from_codepoint(cp) else ""
   } else { "" }
 } else { "" };
 
@@ -50,12 +138,6 @@ scalar_to_str(cp: int) -> Utf8String = if cp >= 0 {
 ///
 /// Rejects overlong sequences, UTF-16 surrogates (`0xD800..=0xDFFF`), codepoints above `0x10FFFF`, truncated
 /// tails, and invalid continuation bytes.
-///
-/// ## Params
-/// - [raw]: `[int]`.
-///
-/// ## Returns
-/// [Utf8DecodeRes] result.
 decode_utf8_strict(raw: [int]) -> Utf8DecodeRes {
   n = raw.len;
   st = loop {
@@ -64,60 +146,68 @@ decode_utf8_strict(raw: [int]) -> Utf8DecodeRes {
     initial .ok = true;
     while i < n && ok;
     b0 = raw[i] else #outOfBounds -> -1;
-    if b0 < 0 || b0 > 255 {
+    if b0 < 0 || b0 > BYTE_MAX {
       ok' = false;
-    } else if b0 < 0x80 {
+    } else if b0 < UTF8_CONT_MIN {
       out' = out ++ scalar_to_str(b0);
       i' = i + 1;
-    } else if b0 >= 0xC2 && b0 <= 0xDF {
+    } else if b0 >= UTF8_LEAD2_MIN && b0 <= UTF8_LEAD2_MAX {
       if i + 1 >= n {
         ok' = false;
       } else {
         b1 = raw[i + 1] else #outOfBounds -> 0;
-        if b1 < 0x80 || b1 > 0xBF {
+        if b1 < UTF8_CONT_MIN || b1 > UTF8_CONT_MAX {
           ok' = false;
         } else {
-          cp = bitOr(shl(bitAnd(b0, 0x1F), 6), bitAnd(b1, 0x3F));
+          cp = bitOr(shl(bitAnd(b0, UTF8_MASK_LEAD2), UTF8_CONT_SHIFT), bitAnd(b1, UTF8_MASK_CONT));
           out' = out ++ scalar_to_str(cp);
-          i' = i + 2;
+          i' = i + UTF8_LEN_2;
         };
       };
-    } else if b0 >= 0xE0 && b0 <= 0xEF {
-      if i + 2 >= n {
+    } else if b0 >= UTF8_LEAD3_MIN && b0 <= UTF8_LEAD3_MAX {
+      if i + UTF8_LEN_2 >= n {
         ok' = false;
       } else {
         b1 = raw[i + 1] else #outOfBounds -> 0;
-        b2 = raw[i + 2] else #outOfBounds -> 0;
-        b1_ok = if b0 == 0xE0 { b1 >= 0xA0 && b1 <= 0xBF } else if b0 == 0xED {
-          b1 >= 0x80 && b1 <= 0x9F
-        } else { b1 >= 0x80 && b1 <= 0xBF };
-        if !b1_ok || b2 < 0x80 || b2 > 0xBF {
-          ok' = false;
-        } else {
-          cp = bitOr(shl(bitAnd(b0, 0x0F), 12), bitOr(shl(bitAnd(b1, 0x3F), 6), bitAnd(b2, 0x3F)));
-          out' = out ++ scalar_to_str(cp);
-          i' = i + 3;
+        b2 = raw[i + UTF8_LEN_2] else #outOfBounds -> 0;
+        b1_ok = if b0 == UTF8_LEAD3_MIN { b1 >= UTF8_E0_CONT_MIN && b1 <= UTF8_CONT_MAX } else if b0
+          == UTF8_LEAD3_SURROGATE { b1 >= UTF8_CONT_MIN && b1 <= UTF8_ED_CONT_MAX } else {
+          b1 >= UTF8_CONT_MIN && b1 <= UTF8_CONT_MAX
         };
-      };
-    } else if b0 >= 0xF0 && b0 <= 0xF4 {
-      if i + 3 >= n {
-        ok' = false;
-      } else {
-        b1 = raw[i + 1] else #outOfBounds -> 0;
-        b2 = raw[i + 2] else #outOfBounds -> 0;
-        b3 = raw[i + 3] else #outOfBounds -> 0;
-        b1_ok = if b0 == 0xF0 { b1 >= 0x90 && b1 <= 0xBF } else if b0 == 0xF4 {
-          b1 >= 0x80 && b1 <= 0x8F
-        } else { b1 >= 0x80 && b1 <= 0xBF };
-        if !b1_ok || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+        if !b1_ok || b2 < UTF8_CONT_MIN || b2 > UTF8_CONT_MAX {
           ok' = false;
         } else {
           cp = bitOr(
-            shl(bitAnd(b0, 0x07), 18),
-            bitOr(shl(bitAnd(b1, 0x3F), 12), bitOr(shl(bitAnd(b2, 0x3F), 6), bitAnd(b3, 0x3F))),
+            shl(bitAnd(b0, UTF8_MASK_LEAD3), UTF8_CONT_SHIFT2),
+            bitOr(shl(bitAnd(b1, UTF8_MASK_CONT), UTF8_CONT_SHIFT), bitAnd(b2, UTF8_MASK_CONT)),
           );
           out' = out ++ scalar_to_str(cp);
-          i' = i + 4;
+          i' = i + UTF8_LEN_3;
+        };
+      };
+    } else if b0 >= UTF8_LEAD4_MIN && b0 <= UTF8_LEAD4_MAX {
+      if i + UTF8_LEN_3 >= n {
+        ok' = false;
+      } else {
+        b1 = raw[i + 1] else #outOfBounds -> 0;
+        b2 = raw[i + UTF8_LEN_2] else #outOfBounds -> 0;
+        b3 = raw[i + UTF8_LEN_3] else #outOfBounds -> 0;
+        b1_ok = if b0 == UTF8_LEAD4_MIN { b1 >= UTF8_F0_CONT_MIN && b1 <= UTF8_CONT_MAX } else if b0
+          == UTF8_LEAD4_MAX { b1 >= UTF8_CONT_MIN && b1 <= UTF8_F4_CONT_MAX } else {
+          b1 >= UTF8_CONT_MIN && b1 <= UTF8_CONT_MAX
+        };
+        if !b1_ok || b2 < UTF8_CONT_MIN || b2 > UTF8_CONT_MAX || b3 < UTF8_CONT_MIN || b3 > UTF8_CONT_MAX {
+          ok' = false;
+        } else {
+          cp = bitOr(
+            shl(bitAnd(b0, UTF8_MASK_LEAD4), UTF8_CONT_SHIFT3),
+            bitOr(
+              shl(bitAnd(b1, UTF8_MASK_CONT), UTF8_CONT_SHIFT2),
+              bitOr(shl(bitAnd(b2, UTF8_MASK_CONT), UTF8_CONT_SHIFT), bitAnd(b3, UTF8_MASK_CONT)),
+            ),
+          );
+          out' = out ++ scalar_to_str(cp);
+          i' = i + UTF8_LEN_4;
         };
       };
     } else {
@@ -128,46 +218,17 @@ decode_utf8_strict(raw: [int]) -> Utf8DecodeRes {
 }
 
 /// Returns `true` when [vid] holds a `Value::Str`.
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [vid]: [ValId].
-///
-/// ## Returns
-/// `bool` result.
 is_str_val(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) { #str(_) -> true, _ -> false };
 
 /// Returns `true` when [vid] holds a `Value::Int`.
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [vid]: [ValId].
-///
-/// ## Returns
-/// `bool` result.
 is_int_val(va: ValArena, vid: ValId) -> bool = match val_get(va, vid) { #int(_) -> true, _ -> false };
 
 /// Clamps an exact `Int` slice endpoint into `0..=total`.
-///
-/// ## Params
-/// - [x]: `Int`.
-/// - [total]: `int`.
-///
-/// ## Returns
-/// `int` result.
 clamp_str_endpoint(x: Int, total: int) -> int = if int_is_negative(x) { 0 } else {
   match int_to_i64(x) { #none -> total, n -> if n < 0 then 0 else if n > total then total else n }
 };
 
 /// Evaluates `Prim::StrFromCodepoint(cp)`.
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [args]: Array of [ValId].
-/// - [atoms]: [BuiltinAtoms].
-///
-/// ## Returns
-/// [ValRes] result.
 eval_str_from_codepoint(va: ValArena, args: [ValId], atoms: BuiltinAtoms) -> ValRes {
   if args.len != 1 { #err(#typeMismatch(#strFromCodepoint)) } else {
     cp_val = args[0] else #outOfBounds -> ValId(raw: 0);
@@ -178,7 +239,7 @@ eval_str_from_codepoint(va: ValArena, args: [ValId], atoms: BuiltinAtoms) -> Val
             (va1, v) = val_atom(va, atoms.invalid);
             #ok(va1, v)
           },
-          n -> if n < 0 || n > 0x10_FFFF || n >= 0xD800 && n <= 0xDFFF {
+          n -> if n < 0 || n > UNICODE_MAX_SCALAR || n >= UTF8_SURROGATE_MIN && n <= UTF8_SURROGATE_MAX {
             (va1, v) = val_atom(va, atoms.invalid);
             #ok(va1, v)
           } else {
@@ -193,17 +254,9 @@ eval_str_from_codepoint(va: ValArena, args: [ValId], atoms: BuiltinAtoms) -> Val
 }
 
 /// Evaluates `Prim::StrCharAt(s, idx)`.
-///
-/// ## Params
-/// - [store]: [CollStore].
-/// - [args]: Array of [ValId].
-/// - [atoms]: [BuiltinAtoms].
-///
-/// ## Returns
-/// [CollRes] result.
 eval_str_char_at(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
   prim: Prim = #strCharAt;
-  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+  if args.len != STR_ARITY_2 { #err(#typeMismatch(prim)) } else {
     s_val = args[0] else #outOfBounds -> ValId(raw: 0);
     idx_val = args[1] else #outOfBounds -> ValId(raw: 0);
     va = store.vals;
@@ -244,20 +297,12 @@ eval_str_char_at(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRe
 }
 
 /// Evaluates `Prim::StrSlice(s, start, end)`.
-///
-/// ## Params
-/// - [store]: [CollStore].
-/// - [args]: Array of [ValId].
-/// - [atoms]: [BuiltinAtoms].
-///
-/// ## Returns
-/// [CollRes] result.
 eval_str_slice(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
   prim: Prim = #strSlice;
-  if args.len != 3 { #err(#typeMismatch(prim)) } else {
+  if args.len != STR_ARITY_3 { #err(#typeMismatch(prim)) } else {
     s_val = args[0] else #outOfBounds -> ValId(raw: 0);
     st_val = args[1] else #outOfBounds -> ValId(raw: 0);
-    en_val = args[2] else #outOfBounds -> ValId(raw: 0);
+    en_val = args[STR_ARITY_2] else #outOfBounds -> ValId(raw: 0);
     va = store.vals;
     if val_is_atom(va, s_val) || val_is_atom(va, st_val) || val_is_atom(va, en_val) {
       coll_propagate_args(
@@ -294,17 +339,9 @@ eval_str_slice(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes 
 }
 
 /// Evaluates `Prim::StrByteAt(s, idx)`.
-///
-/// ## Params
-/// - [store]: [CollStore].
-/// - [args]: Array of [ValId].
-/// - [atoms]: [BuiltinAtoms].
-///
-/// ## Returns
-/// [CollRes] result.
 eval_str_byte_at(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
   prim: Prim = #strByteAt;
-  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+  if args.len != STR_ARITY_2 { #err(#typeMismatch(prim)) } else {
     s_val = args[0] else #outOfBounds -> ValId(raw: 0);
     idx_val = args[1] else #outOfBounds -> ValId(raw: 0);
     va = store.vals;
@@ -345,13 +382,6 @@ eval_str_byte_at(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRe
 }
 
 /// Evaluates `Prim::StrByteLen(s)`.
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [args]: Array of [ValId].
-///
-/// ## Returns
-/// [ValRes] result.
 eval_str_byte_len(va: ValArena, args: [ValId]) -> ValRes {
   if args.len != 1 { #err(#typeMismatch(#strByteLen)) } else {
     s_val = args[0] else #outOfBounds -> ValId(raw: 0);
@@ -368,13 +398,6 @@ eval_str_byte_len(va: ValArena, args: [ValId]) -> ValRes {
 }
 
 /// Evaluates `Prim::StrBytes(s)`.
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [args]: Array of [ValId].
-///
-/// ## Returns
-/// [ValRes] result.
 eval_str_bytes(va: ValArena, args: [ValId]) -> ValRes {
   if args.len != 1 { #err(#typeMismatch(#strBytes)) } else {
     s_val = args[0] else #outOfBounds -> ValId(raw: 0);
@@ -397,14 +420,6 @@ eval_str_bytes(va: ValArena, args: [ValId]) -> ValRes {
 }
 
 /// Evaluates `Prim::StrFromBytes(bs)` supporting both `Value::Bytes` and `PBytes` handles.
-///
-/// ## Params
-/// - [store]: [CollStore].
-/// - [args]: Array of [ValId].
-/// - [atoms]: [BuiltinAtoms].
-///
-/// ## Returns
-/// [CollRes] result.
 eval_str_from_bytes(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
   prim: Prim = #strFromBytes;
   if args.len != 1 { #err(#typeMismatch(prim)) } else {
@@ -429,15 +444,6 @@ eval_str_from_bytes(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> Col
 }
 
 /// Evaluates any of the 7 core string primitives against [store] (`prim_str.rs::eval_str_prim`).
-///
-/// ## Params
-/// - [store]: [CollStore].
-/// - [prim]: [Prim].
-/// - [args]: Array of [ValId].
-/// - [atoms]: [BuiltinAtoms].
-///
-/// ## Returns
-/// [CollRes] result.
 eval_str_prim_store(
   store: CollStore,
   prim: Prim,
@@ -455,15 +461,6 @@ eval_str_prim_store(
 };
 
 /// Evaluates a standalone core string primitive over materialized [va] (`prim_str.rs::eval_prim_str`).
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [prim]: [Prim].
-/// - [args]: Array of [ValId].
-/// - [atoms]: [BuiltinAtoms].
-///
-/// ## Returns
-/// [ValRes] result.
 eval_prim_str(
   va: ValArena,
   prim: Prim,

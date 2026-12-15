@@ -2,95 +2,167 @@
 //! MCU `TargetHooks` and static budget verifier for FPU-less Cortex-M0, Cortex-M4-no-FPU, and RV32IM profiles
 //! (`has_fpu == false`, `has_heap == false`).
 
+local MT_M0_GPRS = 8;
+
+local MT_M4_GPRS = 13;
+
+local MT_RV32_GPRS = 32;
+
+local MT_M0_RAM = 16384;
+
+local MT_M4_RAM = 65536;
+
+local MT_M0_FLASH = 65536;
+
+local MT_M4_FLASH = 262144;
+
+local MT_M0_STACK = 2048;
+
+local MT_M4_STACK = 8192;
+
+local MT_TARGET_COUNT = 3;
+
+local MT_CARRIER_COUNT = 8;
+
+local MT_PORT_COUNT = 8;
+
+local MT_PROBE_W_DIT = 17;
+
+local MT_PROBE_W_CD = 31;
+
+local MT_PROBE_W_PD = 13;
+
 // --- Target Identifiers ---
+/// Target ID `1`: ARM Cortex-M0.
 mcu_target_cortex_m0() -> int = 1;
 
+/// Target ID `2`: ARM Cortex-M4 (no FPU).
 mcu_target_cortex_m4_nofpu() -> int = 2;
 
+/// Target ID `3`: RISC-V RV32IM.
 mcu_target_rv32im() -> int = 3;
 
 // --- Lowering Disposition Codes ---
+/// Disposition `1`: native hardware support.
 mcu_disp_native() -> int = 1;
 
+/// Disposition `2`: software emulated.
 mcu_disp_emulated() -> int = 2;
 
+/// Disposition `3`: fail-closed blocker.
 mcu_disp_blocker() -> int = 3;
 
 // --- DIT / Constant-Time Support Kinds ---
+/// DIT kind `1`: software branchless constant-time.
 mcu_dit_software_branchless() -> int = 1;
 
+/// DIT kind `2`: RISC-V Zkt constant-time.
 mcu_dit_riscv_zkt() -> int = 2;
 
 // --- Scheduler Model ---
+/// Scheduler kind `1`: serial cooperative.
 mcu_sched_serial_cooperative() -> int = 1;
 
 // --- Numeric Carrier Identifiers ---
+/// Carrier `1`: `i32`.
 mcu_carrier_i32() -> int = 1;
 
+/// Carrier `2`: `i64`.
 mcu_carrier_i64() -> int = 2;
 
+/// Carrier `3`: `Fixed(m, n)`.
 mcu_carrier_fixed() -> int = 3;
 
+/// Carrier `4`: quantized `i4`.
 mcu_carrier_quant_i4() -> int = 4;
 
+/// Carrier `5`: CORDIC.
 mcu_carrier_cordic() -> int = 5;
 
+/// Carrier `6`: `f32`.
 mcu_carrier_f32() -> int = 6;
 
+/// Carrier `7`: `f64`.
 mcu_carrier_f64() -> int = 7;
 
+/// Carrier `8`: `fp8`.
 mcu_carrier_fp8() -> int = 8;
 
 // --- Port Kind Identifiers (`design/05-04` §5 Matrix) ---
+/// Port kind `1`: stdio.
 mcu_port_stdio() -> int = 1;
 
+/// Port kind `2`: filesystem.
 mcu_port_fs() -> int = 2;
 
+/// Port kind `3`: clock.
 mcu_port_clock() -> int = 3;
 
+/// Port kind `4`: network.
 mcu_port_net() -> int = 4;
 
+/// Port kind `5`: process.
 mcu_port_process() -> int = 5;
 
+/// Port kind `6`: foreign FFI.
 mcu_port_foreign() -> int = 6;
 
+/// Port kind `7`: GPU buffer.
 mcu_port_gpu_buffer() -> int = 7;
 
+/// Port kind `8`: memory-mapped I/O.
 mcu_port_mmio() -> int = 8;
 
 // --- Structured `TargetBlocker` & Verifier Error Codes ---
+/// Error `0`: ok.
 mcu_err_ok() -> int = 0;
 
+/// Error `1`: unknown target.
 mcu_err_unknown_target() -> int = 1;
 
+/// Error `2`: FPU rejected.
 mcu_err_fpu_rejected() -> int = 2;
 
+/// Error `3`: heap allocation rejected.
 mcu_err_heap_alloc_rejected() -> int = 3;
 
+/// Error `4`: unbounded recursion rejected.
 mcu_err_unbounded_recursion() -> int = 4;
 
+/// Error `5`: RAM budget exceeded.
 mcu_err_ram_budget_exceeded() -> int = 5;
 
+/// Error `6`: Flash budget exceeded.
 mcu_err_flash_budget_exceeded() -> int = 6;
 
+/// Error `7`: stack budget exceeded.
 mcu_err_stack_budget_exceeded() -> int = 7;
 
+/// Error `8`: parallel fork rejected.
 mcu_err_parallel_fork_rejected() -> int = 8;
 
+/// Error `9`: GPU port rejected.
 mcu_err_gpu_port_rejected() -> int = 9;
 
+/// Error `10`: Thumb-2 rejected on Cortex-M0.
 mcu_err_thumb2_on_m0() -> int = 10;
 
+/// Error `11`: invalid encoding.
 mcu_err_invalid_encoding() -> int = 11;
 
+/// Error `12`: invalid fixed-point format.
 mcu_err_invalid_fixed_fmt() -> int = 12;
 
+/// Error `13`: fixed-point overflow.
 mcu_err_fixed_overflow() -> int = 13;
 
+/// Error `14`: division by zero.
 mcu_err_div_by_zero() -> int = 14;
 
+/// Error `15`: domain error.
 mcu_err_domain_error() -> int = 15;
 
+/// Error `16`: unknown opcode.
 mcu_err_unknown_op() -> int = 16;
 
 /// Hardware capability descriptor, memory budgets, and per-carrier lowering dispositions.
@@ -182,20 +254,40 @@ local mcu_invalid_hooks(target_id: int) -> McuTargetHooks = McuTargetHooks(
 /// Exhaustive wildcard-free O(1) `TargetHooks` lookup for Cortex-M0, Cortex-M4-no-FPU, and RV32IM.
 mcu_target_hooks(target_id: int) -> McuTargetHooks = if target_id == mcu_target_cortex_m0() {
   mcu_mk_valid_hooks(
-    1,
+    mcu_target_cortex_m0(),
     false,
     false,
     mcu_dit_software_branchless(),
-    8,
-    16384,
-    65536,
-    2048,
+    MT_M0_GPRS,
+    MT_M0_RAM,
+    MT_M0_FLASH,
+    MT_M0_STACK,
     mcu_disp_emulated(),
   )
 } else if target_id == mcu_target_cortex_m4_nofpu() {
-  mcu_mk_valid_hooks(2, true, true, mcu_dit_software_branchless(), 13, 65536, 262144, 8192, mcu_disp_native())
+  mcu_mk_valid_hooks(
+    mcu_target_cortex_m4_nofpu(),
+    true,
+    true,
+    mcu_dit_software_branchless(),
+    MT_M4_GPRS,
+    MT_M4_RAM,
+    MT_M4_FLASH,
+    MT_M4_STACK,
+    mcu_disp_native(),
+  )
 } else if target_id == mcu_target_rv32im() {
-  mcu_mk_valid_hooks(3, false, true, mcu_dit_riscv_zkt(), 32, 65536, 262144, 8192, mcu_disp_native())
+  mcu_mk_valid_hooks(
+    mcu_target_rv32im(),
+    false,
+    true,
+    mcu_dit_riscv_zkt(),
+    MT_RV32_GPRS,
+    MT_M4_RAM,
+    MT_M4_FLASH,
+    MT_M4_STACK,
+    mcu_disp_native(),
+  )
 } else { mcu_invalid_hooks(target_id) };
 
 /// Exhaustive numeric carrier disposition query (`native`, `emulated`, or `blocker`).
@@ -264,35 +356,38 @@ mcu_check_budgets(
     > h.flash_bytes { mcu_err_flash_budget_exceeded() } else { mcu_err_ok() }
 }
 
-// Zero-allocation scalar O(1) target capability queries (mirroring `mcu_target_hooks` identically).
+/// Zero-allocation scalar O(1) RAM budget query for [target_id].
 mcu_target_ram_scalar(target_id: int) -> int = if target_id
-  == mcu_target_cortex_m0() then 16384 else if target_id == mcu_target_cortex_m4_nofpu()
-  || target_id == mcu_target_rv32im() then 65536 else 0;
+  == mcu_target_cortex_m0() then MT_M0_RAM else if target_id == mcu_target_cortex_m4_nofpu()
+  || target_id == mcu_target_rv32im() then MT_M4_RAM else 0;
 
+/// Zero-allocation scalar O(1) Flash budget query for [target_id].
 mcu_target_flash_scalar(target_id: int) -> int = if target_id
-  == mcu_target_cortex_m0() then 65536 else if target_id == mcu_target_cortex_m4_nofpu()
-  || target_id == mcu_target_rv32im() then 262144 else 0;
+  == mcu_target_cortex_m0() then MT_M0_FLASH else if target_id == mcu_target_cortex_m4_nofpu()
+  || target_id == mcu_target_rv32im() then MT_M4_FLASH else 0;
 
+/// Zero-allocation scalar O(1) stack budget query for [target_id].
 mcu_target_stack_scalar(target_id: int) -> int = if target_id
-  == mcu_target_cortex_m0() then 2048 else if target_id == mcu_target_cortex_m4_nofpu()
-  || target_id == mcu_target_rv32im() then 8192 else 0;
+  == mcu_target_cortex_m0() then MT_M0_STACK else if target_id == mcu_target_cortex_m4_nofpu()
+  || target_id == mcu_target_rv32im() then MT_M4_STACK else 0;
 
+/// Zero-allocation scalar O(1) DIT kind query for [target_id].
 mcu_target_dit_scalar(target_id: int) -> int = if target_id == mcu_target_cortex_m0()
   || target_id == mcu_target_cortex_m4_nofpu() then mcu_dit_software_branchless() else if target_id
   == mcu_target_rv32im() then mcu_dit_riscv_zkt() else 0;
 
-mcu_carrier_disp_scalar(target_id: int, carrier_id: int) -> int = if target_id < 1 || target_id > 3 {
-  mcu_disp_blocker()
-} else if carrier_id == mcu_carrier_i32() || carrier_id == mcu_carrier_fixed() {
-  mcu_disp_native()
-} else if carrier_id == mcu_carrier_i64() {
+/// Zero-allocation scalar O(1) carrier disposition query.
+mcu_carrier_disp_scalar(target_id: int, carrier_id: int) -> int = if target_id < mcu_target_cortex_m0()
+  || target_id > mcu_target_rv32im() { mcu_disp_blocker() } else if carrier_id == mcu_carrier_i32()
+  || carrier_id == mcu_carrier_fixed() { mcu_disp_native() } else if carrier_id == mcu_carrier_i64() {
   if target_id == mcu_target_cortex_m0() then mcu_disp_emulated() else mcu_disp_native()
 } else if carrier_id == mcu_carrier_quant_i4() || carrier_id == mcu_carrier_cordic() {
   mcu_disp_emulated()
 } else { mcu_disp_blocker() };
 
-mcu_port_disp_scalar(target_id: int, port_kind: int) -> int = if target_id < 1
-  || target_id > 3 then mcu_disp_blocker() else if port_kind == mcu_port_mmio()
+/// Zero-allocation scalar O(1) port disposition query.
+mcu_port_disp_scalar(target_id: int, port_kind: int) -> int = if target_id < mcu_target_cortex_m0()
+  || target_id > mcu_target_rv32im() then mcu_disp_blocker() else if port_kind == mcu_port_mmio()
   || port_kind == mcu_port_clock()
   || port_kind == mcu_port_foreign() then mcu_disp_native() else if port_kind == mcu_port_stdio()
   || port_kind == mcu_port_fs()
@@ -301,14 +396,14 @@ mcu_port_disp_scalar(target_id: int, port_kind: int) -> int = if target_id < 1
 
 /// Strictly O(1), zero-allocation lookup summary across all target hook fields.
 mcu_target_hooks_o1_probe(seed: int) -> int {
-  tid = abs(seed) mod 3 + 1;
-  cid = abs(seed) mod 8 + 1;
-  pid = abs(seed) mod 8 + 1;
+  tid = abs(seed) mod MT_TARGET_COUNT + 1;
+  cid = abs(seed) mod MT_CARRIER_COUNT + 1;
+  pid = abs(seed) mod MT_PORT_COUNT + 1;
   ram = mcu_target_ram_scalar(tid);
   fl = mcu_target_flash_scalar(tid);
   stk = mcu_target_stack_scalar(tid);
   dit = mcu_target_dit_scalar(tid);
   cd = mcu_carrier_disp_scalar(tid, cid);
   pd = mcu_port_disp_scalar(tid, pid);
-  ram + fl + stk + dit * 17 + cd * 31 + pd * 13
+  ram + fl + stk + dit * MT_PROBE_W_DIT + cd * MT_PROBE_W_CD + pd * MT_PROBE_W_PD
 }

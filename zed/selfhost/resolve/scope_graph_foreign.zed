@@ -18,6 +18,14 @@ import resolve.model.{DefId, DefInfo};
 
 import resolve.scope_graph.{ForeignAbiKind, ForeignAbiSig, ForeignScopeNode, foreign_abi_kind_as_str};
 
+local SGF_DQUOTE = 34;
+
+local SGF_UPPER_A = 65;
+
+local SGF_UPPER_Z = 90;
+
+local SGF_UPPER_A_MINUS_1 = 64;
+
 /// Converts ASCII uppercase bytes in [s] to lowercase.
 local ascii_to_lower(s: Utf8String) -> Utf8String {
   n = s.byte_len;
@@ -25,9 +33,9 @@ local ascii_to_lower(s: Utf8String) -> Utf8String {
     initial .out = "";
     while i < n;
     b = str_byte(s, i);
-    ch = if b >= 65 && b <= 90 { str_slice_bytes("abcdefghijklmnopqrstuvwxyz", b - 65, b - 64) } else {
-      str_slice_bytes(s, i, i + 1)
-    };
+    ch = if b >= SGF_UPPER_A && b <= SGF_UPPER_Z {
+      str_slice_bytes("abcdefghijklmnopqrstuvwxyz", b - SGF_UPPER_A, b - SGF_UPPER_A_MINUS_1)
+    } else { str_slice_bytes(s, i, i + 1) };
     out' = out ++ ch;
   }.out
 }
@@ -59,12 +67,12 @@ local trim_quotes(s: Utf8String) -> Utf8String {
   n = s.byte_len;
   lo = loop i {
     initial .k = 0;
-    while i < n && str_byte(s, i) == 34;
+    while i < n && str_byte(s, i) == SGF_DQUOTE;
     k' = i + 1;
   }.k;
   hi = loop {
     initial .k = n;
-    while k > lo && str_byte(s, k - 1) == 34;
+    while k > lo && str_byte(s, k - 1) == SGF_DQUOTE;
     k' = k - 1;
   }.k;
   str_slice_bytes(s, lo, hi)

@@ -36,6 +36,21 @@ SORT_FLAG_HAS_KEY_FN = 4;
 /// Sort flag bitmask: elide no-op sort (`8`).
 SORT_FLAG_ELIDE_NOOP = 8;
 
+/// Minimum argument count for `#seqSort` (without optional key function).
+SORT_MIN_ARITY = 2;
+
+/// Maximum argument count for `#seqSort` (with optional key function).
+SORT_MAX_ARITY = 3;
+
+/// Argument index of the optional key function in `#seqSort`.
+SORT_KEY_FN_ARG_IDX = 2;
+
+/// Early-return sentinel for sort-key evaluation loops (early exit with value).
+SORT_STOP_EARLY = 1;
+
+/// Error sentinel for sort-key evaluation loops.
+SORT_STOP_ERR = 2;
+
 /// Merges two adjacent sorted [FamilyEntry] runs stably by key (ascending or descending).
 ///
 /// ## Params
@@ -139,11 +154,11 @@ eval_seq_sort_with(
   key_cb: (CollStore, ValId, ValId, ValId) -> CollRes,
 ) -> CollRes {
   prim: Prim = #seqSort;
-  if args.len < 2 || args.len > 3 { #err(#typeMismatch(prim)) } else {
+  if args.len < SORT_MIN_ARITY || args.len > SORT_MAX_ARITY { #err(#typeMismatch(prim)) } else {
     coll = args[0] else #outOfBounds -> ValId(raw: 0);
     fv = args[1] else #outOfBounds -> ValId(raw: 0);
-    kf_opt = if args.len == 3 then opt_val_some(
-      args[2] else #outOfBounds -> ValId(raw: 0),
+    kf_opt = if args.len == SORT_MAX_ARITY then opt_val_some(
+      args[SORT_KEY_FN_ARG_IDX] else #outOfBounds -> ValId(raw: 0),
     ) else opt_val_none();
     match expect_i64(store.vals, fv, prim) {
       #err(e) -> #err(e),
@@ -212,7 +227,7 @@ eval_seq_sort_body(
         if has_kf {
           match key_cb(cur_s, kf_opt.val, e.key, e.val) {
             #err(err) -> {
-              stop_kind' = 2;
+              stop_kind' = SORT_STOP_ERR;
               err_v' = err;
             },
             #ok(s2, kv) -> {
@@ -229,7 +244,7 @@ eval_seq_sort_body(
           keyed' = keyed.push(FamilyEntry(key: e.val, val: e.val));
         };
       };
-      if built.stop_kind == 2 { #err(built.err_v) } else if built.stop_kind == 1 {
+      if built.stop_kind == SORT_STOP_ERR { #err(built.err_v) } else if built.stop_kind == SORT_STOP_EARLY {
         #ok(built.cur_s, built.early_v)
       } else {
         sorted = stable_sort_keyed_entries(built.cur_s.vals, built.keyed, is_desc, interner);
@@ -276,7 +291,7 @@ run_seq_chunk_entries(
     e = entries[i] else #outOfBounds -> df;
     match key_cb(cur_s, kf, e.key, e.val) {
       #err(err) -> {
-        stop_kind' = 2;
+        stop_kind' = SORT_STOP_ERR;
         err_v' = err;
       },
       #ok(s2, kv) -> if val_is_atom(s2.vals, kv) {
@@ -298,7 +313,9 @@ run_seq_chunk_entries(
       },
     };
   };
-  if st.stop_kind == 2 { #err(st.err_v) } else if st.stop_kind == 1 { #ok(st.cur_s, st.early_v) } else {
+  if st.stop_kind == SORT_STOP_ERR { #err(st.err_v) } else if st.stop_kind == SORT_STOP_EARLY {
+    #ok(st.cur_s, st.early_v)
+  } else {
     (s_fin, ch_fin) = if st.cur_run.len > 0 {
       (s_c, cv) = store_pvec_vals(st.cur_s, st.cur_run);
       (s_c, st.chunks.push(cv))
@@ -327,7 +344,7 @@ eval_seq_chunk_by_with(
   key_cb: (CollStore, ValId, ValId, ValId) -> CollRes,
 ) -> CollRes {
   prim: Prim = #seqChunkBy;
-  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+  if args.len != SORT_MIN_ARITY { #err(#typeMismatch(prim)) } else {
     coll = args[0] else #outOfBounds -> ValId(raw: 0);
     kf = args[1] else #outOfBounds -> ValId(raw: 0);
     if val_is_atom(store.vals, coll) || val_is_atom(store.vals, kf) {

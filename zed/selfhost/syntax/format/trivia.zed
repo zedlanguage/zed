@@ -7,6 +7,8 @@ import ds.id.{u32_max};
 
 import span.utf8.{normalize_newlines};
 
+import syntax.consts.{ASCII_CR, ASCII_LF, ASCII_SLASH, ASCII_SPACE, ASCII_STAR, ASCII_TAB};
+
 import syntax.format.text_util.{join_balanced, trim_end_hs};
 
 import syntax.lexer.scanner.{bytes_text};
@@ -58,15 +60,6 @@ struct SourceTrivia { comments: [TriviaComment], newlines: [int] }
 source_trivia_empty() -> SourceTrivia = SourceTrivia(comments: [], newlines: []);
 
 /// Binary-search lower bound: count of elements in sorted [xs] strictly less than [target].
-///
-/// Mirrors `slice::partition_point(|&nl| nl < target)`.
-///
-/// ## Params
-/// - [xs]: Sorted ascending integer array.
-/// - [target]: Threshold value.
-///
-/// ## Returns
-/// First index `i` with `xs[i] >= target`, or `xs.len`.
 local lower_bound_int(xs: [int], target: int) -> int {
   loop {
     initial .lo = 0;
@@ -119,14 +112,6 @@ trivia_same_line(t: SourceTrivia, start: int, end: int) -> bool = if start >= en
 };
 
 /// Normalizes line endings in [raw] to LF and strips trailing `' '` and `'\t'` from each line.
-///
-/// Mirrors `normalize_comment_text`.
-///
-/// ## Params
-/// - [raw]: Raw comment text slice.
-///
-/// ## Returns
-/// Normalized comment string.
 local normalize_comment_text(raw: Utf8String) -> Utf8String {
   norm = normalize_newlines(raw);
   lines = norm.split("\n");
@@ -141,35 +126,16 @@ local normalize_comment_text(raw: Utf8String) -> Utf8String {
 }
 
 /// Advances [pos] to the end of a `//` line comment within [gap_end].
-///
-/// Mirrors `scan_line_comment_end`.
-///
-/// ## Params
-/// - [bs]: Source UTF-8 bytes.
-/// - [pos]: Start offset after `//`.
-/// - [gap_end]: Exclusive upper bound of the gap.
-///
-/// ## Returns
-/// Byte offset of the line break or [gap_end].
 local scan_line_comment_end(bs: Bytes, pos: int, gap_end: int) -> int {
   loop {
     initial .p = pos;
-    while p < gap_end && !((bs[p] else #outOfBounds -> 0) == 10 || (bs[p] else #outOfBounds -> 0) == 13);
+    while p < gap_end
+      && !((bs[p] else #outOfBounds -> 0) == ASCII_LF || (bs[p] else #outOfBounds -> 0) == ASCII_CR);
     p' = p + 1;
   }.p
 }
 
 /// Advances [pos] past a nested `/* ... */` block comment within [gap_end].
-///
-/// Mirrors `scan_block_comment_end`.
-///
-/// ## Params
-/// - [bs]: Source UTF-8 bytes.
-/// - [pos]: Start offset after `/*`.
-/// - [gap_end]: Exclusive upper bound of the gap.
-///
-/// ## Returns
-/// Byte offset immediately after the matching `*/` or [gap_end].
 local scan_block_comment_end(bs: Bytes, pos: int, gap_end: int) -> int {
   loop {
     initial .p = pos;
@@ -177,10 +143,10 @@ local scan_block_comment_end(bs: Bytes, pos: int, gap_end: int) -> int {
     while p < gap_end && depth > 0;
     b = bs[p] else #outOfBounds -> 0;
     nx = if p + 1 < gap_end then (bs[p + 1] else #outOfBounds -> 0) else -1;
-    if b == 47 && nx == 42 {
+    if b == ASCII_SLASH && nx == ASCII_STAR {
       depth' = depth + 1;
       p' = p + 2;
-    } else if b == 42 && nx == 47 {
+    } else if b == ASCII_STAR && nx == ASCII_SLASH {
       depth' = depth - 1;
       p' = p + 2;
     } else {
@@ -196,16 +162,6 @@ local is_eof_tok(kind: TokenKind) -> bool = match kind { #eof -> true, _ -> fals
 local is_comma_tok(kind: TokenKind) -> bool = match kind { #comma -> true, _ -> false };
 
 /// Appends [comment] to [out], updating the previous gap comment's `blank_line_after` when needed.
-///
-/// Mirrors `push_comment`.
-///
-/// ## Params
-/// - [out]: Accumulated comments so far.
-/// - [first_idx]: Index where the current inter-token gap began.
-/// - [comment]: New comment to push.
-///
-/// ## Returns
-/// Updated comment list.
 local push_comment(out: [TriviaComment], first_idx: int, comment: TriviaComment) -> [TriviaComment] {
   if out.len > first_idx && comment.blank_line_before {
     match out.pop() {
@@ -216,19 +172,6 @@ local push_comment(out: [TriviaComment], first_idx: int, comment: TriviaComment)
 }
 
 /// Scans an inter-token byte gap `[gap_start, gap_end)` for comments and blank-line markers.
-///
-/// Mirrors `scan_gap`.
-///
-/// ## Params
-/// - [bs]: Full source UTF-8 bytes.
-/// - [gap_start]: Start byte offset of gap.
-/// - [gap_end]: Exclusive end byte offset of gap.
-/// - [has_prev_tok]: Whether a non-trivia token preceded this gap.
-/// - [prev_is_comma]: Whether the preceding non-trivia token was `,`.
-/// - [out_init]: Comments accumulated before this gap.
-///
-/// ## Returns
-/// Updated comment list with all comments from this gap appended.
 local scan_gap(
   bs: Bytes,
   gap_start: int,
@@ -247,13 +190,13 @@ local scan_gap(
     while pos < gap_end;
     b = bs[pos] else #outOfBounds -> 0;
     nx = bs[pos + 1] else #outOfBounds -> -1;
-    if b == 10 || b == 13 && nx != 10 {
+    if b == ASCII_LF || b == ASCII_CR && nx != ASCII_LF {
       nl_since' = nl_since + 1;
       pos' = pos + 1;
-    } else if b == 32 || b == 9 || b == 13 {
+    } else if b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_CR {
       pos' = pos + 1;
-    } else if b == 47 && pos + 1 < gap_end && (nx == 47 || nx == 42) {
-      is_line = nx == 47;
+    } else if b == ASCII_SLASH && pos + 1 < gap_end && (nx == ASCII_SLASH || nx == ASCII_STAR) {
+      is_line = nx == ASCII_SLASH;
       end_pos = if is_line then scan_line_comment_end(bs, pos + 2, gap_end) else scan_block_comment_end(
         bs,
         pos + 2,
@@ -301,7 +244,7 @@ source_trivia_extract(source: Utf8String, tokens: [Token]) -> SourceTrivia {
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
     nx = bs[i + 1] else #outOfBounds -> -1;
-    if b == 10 || b == 13 && nx != 10 {
+    if b == ASCII_LF || b == ASCII_CR && nx != ASCII_LF {
       nls' = nls.push(min(i, u32_max()));
     };
   }.nls;
@@ -334,14 +277,6 @@ source_trivia_extract(source: Utf8String, tokens: [Token]) -> SourceTrivia {
 }
 
 /// Returns `true` for tokens counted in the canonical comment-anchor stream.
-///
-/// Mirrors `is_anchor_token`.
-///
-/// ## Params
-/// - [kind]: Token kind.
-///
-/// ## Returns
-/// `true` for identifiers, keywords, `_`, atoms, annotations, infixes, and literals.
 local is_anchor_token(kind: TokenKind) -> bool = match kind {
   #ident(_) -> true,
   #kw(_) -> true,

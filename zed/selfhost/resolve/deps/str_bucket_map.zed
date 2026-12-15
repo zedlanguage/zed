@@ -6,6 +6,14 @@
 
 import resolve.deps.arr.{fill_ints, get_int, get_str, set_int_at};
 
+local SBM_FNV1A_OFFSET = 2166136261;
+
+local SBM_FNV1A_PRIME = 16777619;
+
+local SBM_HASH_MASK_61 = 2305843009213693951;
+
+local SBM_INIT_CAP = 32;
+
 /// Open-addressed string-keyed multimap storing integer bucket entries in a flat intrusive chain.
 ///
 /// ## Fields
@@ -20,10 +28,10 @@ struct StrBucketMap { keys: [Utf8String], heads: [int], vals: [int], nexts: [int
 local hash_utf8_61(s: Utf8String) -> int {
   n = s.byte_len;
   loop i {
-    initial .h = 2166136261;
+    initial .h = SBM_FNV1A_OFFSET;
     while i < n;
     b = s.byte_at(i) else #outOfBounds -> 0;
-    h' = bitAnd(bitXor(h, b) * 16777619, 2305843009213693951);
+    h' = bitAnd(bitXor(h, b) * SBM_FNV1A_PRIME, SBM_HASH_MASK_61);
   }.h
 }
 
@@ -43,8 +51,8 @@ local set_str_at(xs: [Utf8String], idx: int, val: Utf8String) -> [Utf8String] = 
 
 /// Creates an empty [StrBucketMap] with initial power-of-two capacity `32`.
 str_bucket_new() -> StrBucketMap = StrBucketMap(
-  keys: fill_strs(32),
-  heads: fill_ints(32, -1),
+  keys: fill_strs(SBM_INIT_CAP),
+  heads: fill_ints(SBM_INIT_CAP, -1),
   vals: [],
   nexts: [],
   len: 0,

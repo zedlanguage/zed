@@ -6,97 +6,160 @@
 //! `_` symbol prefixing, Apple ARM64 `PAGE21`/`PAGEOFF12`/`GOT_LOAD_PAGE21` relocations and `MAP_JIT` hooks,
 //! Linux raw `syscall`/`svc #0` register maps, and Wasm32 WASI shadow-stack / import descriptors.
 
-import util.{mask_popcount, regs_to_mask};
+import consts.{
+  A64_ARG_GPRS,
+  A64_ARG_VECS,
+  A64_CALLEE_GPR_MASK,
+  A64_CALLEE_VEC_MASK,
+  A64_GPR_COUNT,
+  A64_GPR_MASK,
+  A64_RESERVED_GPR_MASK,
+  A64_RESERVED_X18_GPR_MASK,
+  A64_RET_VECS,
+  A64_SYSCALL_GPRS,
+  A64_VEC_COUNT,
+  A64_VEC_MASK,
+  A64_X0,
+  A64_X1,
+  A64_X15,
+  A64_X8,
+  ARM64_RELOC_BRANCH26,
+  ARM64_RELOC_GOT_LOAD_PAGE21,
+  ARM64_RELOC_GOT_LOAD_PAGEOFF12,
+  ARM64_RELOC_PAGE21,
+  ARM64_RELOC_PAGEOFF12,
+  MAP_JIT_FLAG,
+  NO_REG,
+  STACK_ALIGN_BYTES,
+  SYSV_RED_ZONE_BYTES,
+  VEC_SPILL_BYTES,
+  WIN64_SHADOW_BYTES,
+  WIN_ARM64_CHKSTK_UNIT,
+  WIN_PAGE_BYTES,
+  WORD_BYTES,
+  X64_GPR_COUNT,
+  X64_GPR_MASK,
+  X64_RAX,
+  X64_RCX,
+  X64_RDI,
+  X64_RDX,
+  X64_RESERVED_GPR_MASK,
+  X64_SYSCALL_GPRS,
+  X64_SYSV_ARG_GPRS,
+  X64_SYSV_ARG_VECS,
+  X64_SYSV_CALLEE_GPR_MASK,
+  X64_VEC_COUNT,
+  X64_VEC_MASK,
+  X64_WIN64_ARG_GPRS,
+  X64_WIN64_CALLEE_GPR_MASK,
+  X64_WIN64_CALLEE_VEC_MASK,
+  X64_XMM0,
+  X64_XMM1,
+  X64_XMM2,
+  X64_XMM3,
+};
+
+import util.{mask_popcount};
 
 // --- 1. Target, ABI Profile, ISA, and Relocation Model Constants ---
 
 /// Release target `x86_64-linux` (`SysV AMD64`, ELF64).
-TARGET_X86_64_LINUX = 0;
+TARGET_X86_64_LINUX: int = 0;
 
 /// Release target `x86_64-macos` (`SysV AMD64` with leading `_`, Mach-O 64).
-TARGET_X86_64_MACOS = 1;
+TARGET_X86_64_MACOS: int = 1;
 
 /// Release target `x86_64-windows` (`Win64 x64`, PE32+ / COFF + SEH).
-TARGET_X86_64_WINDOWS = 2;
+TARGET_X86_64_WINDOWS: int = 2;
 
 /// Release target `aarch64-linux` (`AAPCS64 Linux`, ELF64).
-TARGET_AARCH64_LINUX = 3;
+TARGET_AARCH64_LINUX: int = 3;
 
 /// Release target `aarch64-macos` (`Apple ARM64`, Mach-O 64 + `x18` reserved + `MAP_JIT`).
-TARGET_AARCH64_MACOS = 4;
+TARGET_AARCH64_MACOS: int = 4;
 
 /// Release target `aarch64-windows` (`Windows ARM64`, PE32+ / COFF + `x18` TEB + SEH).
-TARGET_AARCH64_WINDOWS = 5;
+TARGET_AARCH64_WINDOWS: int = 5;
 
 /// Release target `wasm32-wasi` (`Wasm32 WASI`, `$__stack_pointer`, `wasi_snapshot_preview1`).
-TARGET_WASM32_WASI = 6;
+TARGET_WASM32_WASI: int = 6;
 
 /// ABI profile `sysv_amd64` (`x86_64-linux`, `x86_64-macos`).
-ABI_SYSV_AMD64 = 0;
+ABI_SYSV_AMD64: int = 0;
 
 /// ABI profile `win64_x64` (`x86_64-windows`).
-ABI_WIN64_X64 = 1;
+ABI_WIN64_X64: int = 1;
 
 /// ABI profile `aapcs64_linux` (`aarch64-linux`).
-ABI_AAPCS64_LINUX = 2;
+ABI_AAPCS64_LINUX: int = 2;
 
 /// ABI profile `apple_arm64` (`aarch64-macos`).
-ABI_APPLE_ARM64 = 3;
+ABI_APPLE_ARM64: int = 3;
 
 /// ABI profile `windows_arm64` (`aarch64-windows`).
-ABI_WINDOWS_ARM64 = 4;
+ABI_WINDOWS_ARM64: int = 4;
 
 /// ABI profile `wasm32_wasi` (`wasm32-wasi`).
-ABI_WASM32_WASI = 5;
+ABI_WASM32_WASI: int = 5;
 
 /// ISA tag `x86_64` (two-address GPRs `0..=15`, XMM `0..=15`).
-ISA_X86_64 = 0;
+ISA_X86_64: int = 0;
 
 /// ISA tag `aarch64` (three-address GPRs `0..=31`, FP/SIMD `0..=31`).
-ISA_AARCH64 = 1;
+ISA_AARCH64: int = 1;
 
 /// ISA tag `wasm32` (typed value stack + linear-memory shadow stack).
-ISA_WASM32 = 2;
+ISA_WASM32: int = 2;
 
 /// ELF64 x86-64 relocation model (`R_X86_64_*`).
-RELOC_ELF_X64 = 0;
+RELOC_ELF_X64: int = 0;
 
 /// Mach-O 64 x86-64 relocation model (`X86_64_RELOC_*`).
-RELOC_MACHO_X64 = 1;
+RELOC_MACHO_X64: int = 1;
 
 /// COFF/PE32+ x86-64 relocation model (`IMAGE_REL_AMD64_*`).
-RELOC_COFF_X64 = 2;
+RELOC_COFF_X64: int = 2;
 
 /// ELF64 AArch64 relocation model (`R_AARCH64_*`).
-RELOC_ELF_ARM64 = 3;
+RELOC_ELF_ARM64: int = 3;
 
 /// Mach-O 64 ARM64 relocation model (`ARM64_RELOC_PAGE21`, `PAGEOFF12`, `GOT_LOAD_PAGE21`).
-RELOC_MACHO_ARM64_PAGE21 = 4;
+RELOC_MACHO_ARM64_PAGE21: int = 4;
 
 /// COFF/PE32+ ARM64 relocation model (`IMAGE_REL_ARM64_*`).
-RELOC_COFF_ARM64 = 5;
+RELOC_COFF_ARM64: int = 5;
 
 /// Wasm32 WASI import/index relocation model (no hardware relocations).
-RELOC_WASM_WASI = 6;
+RELOC_WASM_WASI: int = 6;
+
+local TARGET_COUNT: int = 7;
+
+local PROBE_CAL_VEC_WIN64: int = 10;
+
+local PROBE_CAL_VEC_ARM64: int = 8;
+
+local PROBE_ALLOC_X64: int = 14;
+
+local PROBE_ALLOC_AAPCS64: int = 27;
+
+local PROBE_ALLOC_ARM64_X18: int = 26;
+
+local PROBE_MUL_X18: int = 512;
+
+local PROBE_MUL_SEH: int = 1024;
+
+local PROBE_MUL_PFX: int = 2048;
+
+local PROBE_MUL_CAL_VEC: int = 16;
+
+local PROBE_MUL_ALLOC: int = 8192;
 
 // --- 2. Declarative Descriptor Records ---
 
 /// One declarative relocation descriptor entry (used by Apple ARM64 `PAGE21`/`PAGEOFF12`/`GOT_LOAD_PAGE21`).
-///
-/// ## Fields
-/// - [kind_id]: Numeric Mach-O / ELF / COFF relocation type code.
-/// - [name]: Canonical relocation mnemonic.
-/// - [pcrel]: `true` when relocation displacement is PC-relative.
-/// - [log2_size]: Encoded shift size (`2` for 4-byte AArch64 instruction words).
 struct RelocDesc { kind_id: int, name: Utf8String, pcrel: bool, log2_size: int }
 
 /// Declarative Apple Silicon (`aarch64-macos`) W^X JIT allocation and icache-coherency hook descriptors.
-///
-/// ## Fields
-/// - [enabled]: `true` on `aarch64-macos`, `false` on all other targets.
-/// - [map_jit_flag]: macOS `mmap` `MAP_JIT` flag constant (`0x0800` = `2048` on Apple ARM64, else `0`).
-/// - [write_protect_sym]: Mangled symbol `_pthread_jit_write_protect_np` on `aarch64-macos`.
-/// - [icache_invalidate_sym]: Mangled symbol `_sys_icache_invalidate` on `aarch64-macos`.
 struct JitHookPlan {
   enabled: bool,
   map_jit_flag: int,
@@ -151,43 +214,42 @@ struct AbiSpec {
 
 // --- 3. Canonical 6-Profile Constructors ---
 
-/// Builds the SysV AMD64 `AbiSpec` for `x86_64-linux` (`is_macos = false`) or `x86_64-macos` (`true`).
 local mk_sysv_amd64(is_macos: bool) -> AbiSpec = AbiSpec(
   profile_id: ABI_SYSV_AMD64,
   target_id: if is_macos then TARGET_X86_64_MACOS else TARGET_X86_64_LINUX,
   isa_id: ISA_X86_64,
   is_two_address: true,
   symbol_prefix: if is_macos then "_" else "",
-  gpr_count: 16,
-  vec_count: 16,
-  isa_gpr_mask: 65535,
-  isa_vec_mask: 65535,
-  gpr_arg_regs: [7, 6, 2, 1, 8, 9],
-  vec_arg_regs: [0, 1, 2, 3, 4, 5, 6, 7],
+  gpr_count: X64_GPR_COUNT,
+  vec_count: X64_VEC_COUNT,
+  isa_gpr_mask: X64_GPR_MASK,
+  isa_vec_mask: X64_VEC_MASK,
+  gpr_arg_regs: X64_SYSV_ARG_GPRS,
+  vec_arg_regs: X64_SYSV_ARG_VECS,
   shared_arg_slots: false,
   varargs_al_vec_count: true,
   varargs_all_on_stack: false,
   pack_sub8_stack_args: false,
-  gpr_ret_regs: [0, 2],
-  fastcc_word_ret_regs: [0, 2],
-  vec_ret_regs: [0, 1],
-  sret_reg: 7,
+  gpr_ret_regs: [X64_RAX, X64_RDX],
+  fastcc_word_ret_regs: [X64_RAX, X64_RDX],
+  vec_ret_regs: [X64_XMM0, X64_XMM1],
+  sret_reg: X64_RDI,
   c_abi_word_uses_sret: false,
-  callee_saved_gpr_mask: regs_to_mask([3, 5, 12, 13, 14, 15]),
+  callee_saved_gpr_mask: X64_SYSV_CALLEE_GPR_MASK,
   callee_saved_vec_mask: 0,
-  reserved_gpr_mask: regs_to_mask([4, 5]),
+  reserved_gpr_mask: X64_RESERVED_GPR_MASK,
   reserved_vec_mask: 0,
   shadow_space_bytes: 0,
-  stack_align_bytes: 16,
-  red_zone_bytes: 128,
+  stack_align_bytes: STACK_ALIGN_BYTES,
+  red_zone_bytes: SYSV_RED_ZONE_BYTES,
   stack_probe_threshold: 0,
-  chkstk_arg_reg: -1,
+  chkstk_arg_reg: NO_REG,
   chkstk_scale_div: 0,
   emit_seh_unwind: false,
   emit_dwarf_cfi: true,
   has_raw_syscall: !is_macos,
-  syscall_nr_reg: if is_macos then -1 else 0,
-  syscall_arg_regs: if is_macos then [] else [7, 6, 2, 10, 8, 9],
+  syscall_nr_reg: if is_macos then NO_REG else X64_RAX,
+  syscall_arg_regs: if is_macos then [] else X64_SYSCALL_GPRS,
   reloc_model: if is_macos then RELOC_MACHO_X64 else RELOC_ELF_X64,
   uses_apple_jit_hooks: false,
   uses_wasi_preview1: false,
@@ -196,42 +258,41 @@ local mk_sysv_amd64(is_macos: bool) -> AbiSpec = AbiSpec(
   wasm_multi_value_word: false,
 );
 
-/// Builds the Microsoft Win64 x64 `AbiSpec` (`x86_64-windows`).
 local mk_win64_x64() -> AbiSpec = AbiSpec(
   profile_id: ABI_WIN64_X64,
   target_id: TARGET_X86_64_WINDOWS,
   isa_id: ISA_X86_64,
   is_two_address: true,
   symbol_prefix: "",
-  gpr_count: 16,
-  vec_count: 16,
-  isa_gpr_mask: 65535,
-  isa_vec_mask: 65535,
-  gpr_arg_regs: [1, 2, 8, 9],
-  vec_arg_regs: [0, 1, 2, 3],
+  gpr_count: X64_GPR_COUNT,
+  vec_count: X64_VEC_COUNT,
+  isa_gpr_mask: X64_GPR_MASK,
+  isa_vec_mask: X64_VEC_MASK,
+  gpr_arg_regs: X64_WIN64_ARG_GPRS,
+  vec_arg_regs: [X64_XMM0, X64_XMM1, X64_XMM2, X64_XMM3],
   shared_arg_slots: true,
   varargs_al_vec_count: false,
   varargs_all_on_stack: false,
   pack_sub8_stack_args: false,
-  gpr_ret_regs: [0],
-  fastcc_word_ret_regs: [0, 2],
-  vec_ret_regs: [0],
-  sret_reg: 1,
+  gpr_ret_regs: [X64_RAX],
+  fastcc_word_ret_regs: [X64_RAX, X64_RDX],
+  vec_ret_regs: [X64_XMM0],
+  sret_reg: X64_RCX,
   c_abi_word_uses_sret: true,
-  callee_saved_gpr_mask: regs_to_mask([3, 5, 6, 7, 12, 13, 14, 15]),
-  callee_saved_vec_mask: regs_to_mask([6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
-  reserved_gpr_mask: regs_to_mask([4, 5]),
+  callee_saved_gpr_mask: X64_WIN64_CALLEE_GPR_MASK,
+  callee_saved_vec_mask: X64_WIN64_CALLEE_VEC_MASK,
+  reserved_gpr_mask: X64_RESERVED_GPR_MASK,
   reserved_vec_mask: 0,
-  shadow_space_bytes: 32,
-  stack_align_bytes: 16,
+  shadow_space_bytes: WIN64_SHADOW_BYTES,
+  stack_align_bytes: STACK_ALIGN_BYTES,
   red_zone_bytes: 0,
-  stack_probe_threshold: 4096,
-  chkstk_arg_reg: 0,
+  stack_probe_threshold: WIN_PAGE_BYTES,
+  chkstk_arg_reg: X64_RAX,
   chkstk_scale_div: 1,
   emit_seh_unwind: true,
   emit_dwarf_cfi: false,
   has_raw_syscall: false,
-  syscall_nr_reg: -1,
+  syscall_nr_reg: NO_REG,
   syscall_arg_regs: [],
   reloc_model: RELOC_COFF_X64,
   uses_apple_jit_hooks: false,
@@ -241,54 +302,50 @@ local mk_win64_x64() -> AbiSpec = AbiSpec(
   wasm_multi_value_word: false,
 );
 
-/// Builds one of the three AArch64 ABI profiles (`AAPCS64 Linux`, `Apple ARM64`, `Windows ARM64`).
 local mk_arm64_spec(profile_id: int) -> AbiSpec {
   is_apple = profile_id == ABI_APPLE_ARM64;
   is_win = profile_id == ABI_WINDOWS_ARM64;
   is_linux = profile_id == ABI_AAPCS64_LINUX;
-  res_gprs = if is_apple || is_win then [16, 17, 18, 29, 30, 31] else [16, 17, 29, 30, 31];
-  tid = match profile_id {
-    3 -> TARGET_AARCH64_MACOS,
-    4 -> TARGET_AARCH64_WINDOWS,
-    _ -> TARGET_AARCH64_LINUX,
+  tid = if is_apple { TARGET_AARCH64_MACOS } else if is_win { TARGET_AARCH64_WINDOWS } else {
+    TARGET_AARCH64_LINUX
   };
-  rmod = match profile_id { 3 -> RELOC_MACHO_ARM64_PAGE21, 4 -> RELOC_COFF_ARM64, _ -> RELOC_ELF_ARM64 };
+  rmod = if is_apple then RELOC_MACHO_ARM64_PAGE21 else if is_win then RELOC_COFF_ARM64 else RELOC_ELF_ARM64;
   AbiSpec(
     profile_id:,
     target_id: tid,
     isa_id: ISA_AARCH64,
     is_two_address: false,
     symbol_prefix: if is_apple then "_" else "",
-    gpr_count: 32,
-    vec_count: 32,
-    isa_gpr_mask: 4294967295,
-    isa_vec_mask: 4294967295,
-    gpr_arg_regs: [0, 1, 2, 3, 4, 5, 6, 7],
-    vec_arg_regs: [0, 1, 2, 3, 4, 5, 6, 7],
+    gpr_count: A64_GPR_COUNT,
+    vec_count: A64_VEC_COUNT,
+    isa_gpr_mask: A64_GPR_MASK,
+    isa_vec_mask: A64_VEC_MASK,
+    gpr_arg_regs: A64_ARG_GPRS,
+    vec_arg_regs: A64_ARG_VECS,
     shared_arg_slots: false,
     varargs_al_vec_count: false,
     varargs_all_on_stack: is_apple,
     pack_sub8_stack_args: is_apple,
-    gpr_ret_regs: [0, 1],
-    fastcc_word_ret_regs: [0, 1],
-    vec_ret_regs: [0, 1, 2, 3],
-    sret_reg: 8,
+    gpr_ret_regs: [A64_X0, A64_X1],
+    fastcc_word_ret_regs: [A64_X0, A64_X1],
+    vec_ret_regs: A64_RET_VECS,
+    sret_reg: A64_X8,
     c_abi_word_uses_sret: false,
-    callee_saved_gpr_mask: regs_to_mask([19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]),
-    callee_saved_vec_mask: regs_to_mask([8, 9, 10, 11, 12, 13, 14, 15]),
-    reserved_gpr_mask: regs_to_mask(res_gprs),
+    callee_saved_gpr_mask: A64_CALLEE_GPR_MASK,
+    callee_saved_vec_mask: A64_CALLEE_VEC_MASK,
+    reserved_gpr_mask: if is_apple || is_win then A64_RESERVED_X18_GPR_MASK else A64_RESERVED_GPR_MASK,
     reserved_vec_mask: 0,
     shadow_space_bytes: 0,
-    stack_align_bytes: 16,
+    stack_align_bytes: STACK_ALIGN_BYTES,
     red_zone_bytes: 0,
-    stack_probe_threshold: if is_win then 4096 else 0,
-    chkstk_arg_reg: if is_win then 15 else -1,
-    chkstk_scale_div: if is_win then 16 else 0,
+    stack_probe_threshold: if is_win then WIN_PAGE_BYTES else 0,
+    chkstk_arg_reg: if is_win then A64_X15 else NO_REG,
+    chkstk_scale_div: if is_win then WIN_ARM64_CHKSTK_UNIT else 0,
     emit_seh_unwind: is_win,
     emit_dwarf_cfi: !is_win,
     has_raw_syscall: is_linux,
-    syscall_nr_reg: if is_linux then 8 else -1,
-    syscall_arg_regs: if is_linux then [0, 1, 2, 3, 4, 5] else [],
+    syscall_nr_reg: if is_linux then A64_X8 else NO_REG,
+    syscall_arg_regs: if is_linux then A64_SYSCALL_GPRS else [],
     reloc_model: rmod,
     uses_apple_jit_hooks: is_apple,
     uses_wasi_preview1: false,
@@ -298,7 +355,6 @@ local mk_arm64_spec(profile_id: int) -> AbiSpec {
   )
 }
 
-/// Builds the Wasm32 WASI Preview 1 `AbiSpec` (`wasm32-wasi`).
 local mk_wasm32_wasi() -> AbiSpec = AbiSpec(
   profile_id: ABI_WASM32_WASI,
   target_id: TARGET_WASM32_WASI,
@@ -318,22 +374,22 @@ local mk_wasm32_wasi() -> AbiSpec = AbiSpec(
   gpr_ret_regs: [],
   fastcc_word_ret_regs: [],
   vec_ret_regs: [],
-  sret_reg: -1,
+  sret_reg: NO_REG,
   c_abi_word_uses_sret: false,
   callee_saved_gpr_mask: 0,
   callee_saved_vec_mask: 0,
   reserved_gpr_mask: 0,
   reserved_vec_mask: 0,
   shadow_space_bytes: 0,
-  stack_align_bytes: 16,
+  stack_align_bytes: STACK_ALIGN_BYTES,
   red_zone_bytes: 0,
   stack_probe_threshold: 0,
-  chkstk_arg_reg: -1,
+  chkstk_arg_reg: NO_REG,
   chkstk_scale_div: 0,
   emit_seh_unwind: false,
   emit_dwarf_cfi: false,
   has_raw_syscall: false,
-  syscall_nr_reg: -1,
+  syscall_nr_reg: NO_REG,
   syscall_arg_regs: [],
   reloc_model: RELOC_WASM_WASI,
   uses_apple_jit_hooks: false,
@@ -346,39 +402,25 @@ local mk_wasm32_wasi() -> AbiSpec = AbiSpec(
 // --- 4. Public Target / Profile Resolution & Query API ---
 
 /// Returns the declarative `AbiSpec` for any of the 7 release targets (`0..=6`), failing closed otherwise.
-///
-/// ## Params
-/// - [target_id]: Release target ID (`TARGET_X86_64_LINUX`..=`TARGET_WASM32_WASI`).
-///
-/// ## Returns
-/// Populated [AbiSpec] or `#invalidTarget`.
-abi_spec_for_target(target_id: int) -> AbiSpec | #invalidTarget = match target_id {
-  0 -> mk_sysv_amd64(false),
-  1 -> mk_sysv_amd64(true),
-  2 -> mk_win64_x64(),
-  3 -> mk_arm64_spec(ABI_AAPCS64_LINUX),
-  4 -> mk_arm64_spec(ABI_APPLE_ARM64),
-  5 -> mk_arm64_spec(ABI_WINDOWS_ARM64),
-  6 -> mk_wasm32_wasi(),
-  _ -> #invalidTarget,
-};
+abi_spec_for_target(target_id: int) -> AbiSpec | #invalidTarget = if target_id == TARGET_X86_64_LINUX {
+  mk_sysv_amd64(false)
+} else if target_id == TARGET_X86_64_MACOS { mk_sysv_amd64(true) } else if target_id
+  == TARGET_X86_64_WINDOWS { mk_win64_x64() } else if target_id == TARGET_AARCH64_LINUX {
+  mk_arm64_spec(ABI_AAPCS64_LINUX)
+} else if target_id == TARGET_AARCH64_MACOS { mk_arm64_spec(ABI_APPLE_ARM64) } else if target_id
+  == TARGET_AARCH64_WINDOWS { mk_arm64_spec(ABI_WINDOWS_ARM64) } else if target_id == TARGET_WASM32_WASI {
+  mk_wasm32_wasi()
+} else { #invalidTarget };
 
 /// Returns the canonical `AbiSpec` for any of the 6 ABI profiles (`0..=5`), failing closed otherwise.
-///
-/// ## Params
-/// - [profile_id]: ABI profile ID (`ABI_SYSV_AMD64`..=`ABI_WASM32_WASI`).
-///
-/// ## Returns
-/// Populated [AbiSpec] or `#invalidAbi`.
-abi_spec_for_profile(profile_id: int) -> AbiSpec | #invalidAbi = match profile_id {
-  0 -> mk_sysv_amd64(false),
-  1 -> mk_win64_x64(),
-  2 -> mk_arm64_spec(ABI_AAPCS64_LINUX),
-  3 -> mk_arm64_spec(ABI_APPLE_ARM64),
-  4 -> mk_arm64_spec(ABI_WINDOWS_ARM64),
-  5 -> mk_wasm32_wasi(),
-  _ -> #invalidAbi,
-};
+abi_spec_for_profile(profile_id: int) -> AbiSpec | #invalidAbi = if profile_id == ABI_SYSV_AMD64 {
+  mk_sysv_amd64(false)
+} else if profile_id == ABI_WIN64_X64 { mk_win64_x64() } else if profile_id == ABI_AAPCS64_LINUX {
+  mk_arm64_spec(ABI_AAPCS64_LINUX)
+} else if profile_id == ABI_APPLE_ARM64 { mk_arm64_spec(ABI_APPLE_ARM64) } else if profile_id
+  == ABI_WINDOWS_ARM64 { mk_arm64_spec(ABI_WINDOWS_ARM64) } else if profile_id == ABI_WASM32_WASI {
+  mk_wasm32_wasi()
+} else { #invalidAbi };
 
 /// Applies target symbol prefixing (`_` on `x86_64-macos` and `aarch64-macos`, identity elsewhere).
 abi_mangle_symbol(spec: AbiSpec, name: Utf8String) -> Utf8String = spec.symbol_prefix ++ name;
@@ -399,55 +441,57 @@ abi_chkstk_arg_value(spec: AbiSpec, frame_bytes: int) -> int {
   if !abi_needs_chkstk(spec, frame_bytes) { 0 } else if d > 1 { frame_bytes div d } else { frame_bytes }
 }
 
-/// Returns the Apple Silicon Mach-O ARM64 relocation descriptors (`PAGE21`, `PAGEOFF12`, `GOT_LOAD_PAGE21`,
-/// `GOT_LOAD_PAGEOFF12`, `BRANCH26`) when `spec.reloc_model == RELOC_MACHO_ARM64_PAGE21`, else `[]`.
+local mk_reloc(kind_id: int, name: Utf8String, pcrel: bool) -> RelocDesc = RelocDesc(
+  kind_id:,
+  name:,
+  pcrel:,
+  log2_size: 2,
+);
+
+/// Returns the Apple Silicon Mach-O ARM64 relocation descriptors when `RELOC_MACHO_ARM64_PAGE21`, else `[]`.
 abi_apple_reloc_descriptors(spec: AbiSpec) -> [RelocDesc] = if spec.reloc_model == RELOC_MACHO_ARM64_PAGE21 {
   [
-    RelocDesc(kind_id: 2, name: "ARM64_RELOC_BRANCH26", pcrel: true, log2_size: 2),
-    RelocDesc(kind_id: 3, name: "ARM64_RELOC_PAGE21", pcrel: true, log2_size: 2),
-    RelocDesc(kind_id: 4, name: "ARM64_RELOC_PAGEOFF12", pcrel: false, log2_size: 2),
-    RelocDesc(kind_id: 5, name: "ARM64_RELOC_GOT_LOAD_PAGE21", pcrel: true, log2_size: 2),
-    RelocDesc(kind_id: 6, name: "ARM64_RELOC_GOT_LOAD_PAGEOFF12", pcrel: false, log2_size: 2),
+    mk_reloc(ARM64_RELOC_BRANCH26, "ARM64_RELOC_BRANCH26", true),
+    mk_reloc(ARM64_RELOC_PAGE21, "ARM64_RELOC_PAGE21", true),
+    mk_reloc(ARM64_RELOC_PAGEOFF12, "ARM64_RELOC_PAGEOFF12", false),
+    mk_reloc(ARM64_RELOC_GOT_LOAD_PAGE21, "ARM64_RELOC_GOT_LOAD_PAGE21", true),
+    mk_reloc(ARM64_RELOC_GOT_LOAD_PAGEOFF12, "ARM64_RELOC_GOT_LOAD_PAGEOFF12", false),
   ]
 } else { [] };
 
-/// Returns the Apple Silicon W^X JIT hook plan (`MAP_JIT`, `_pthread_jit_write_protect_np`,
-/// `_sys_icache_invalidate`) for `aarch64-macos`, or a disabled plan for all other targets.
+/// Returns the Apple Silicon W^X JIT hook plan for `aarch64-macos`, or a disabled plan for all other targets.
 abi_jit_hook_plan(spec: AbiSpec) -> JitHookPlan = if spec.uses_apple_jit_hooks {
   JitHookPlan(
     enabled: true,
-    map_jit_flag: 2048,
+    map_jit_flag: MAP_JIT_FLAG,
     write_protect_sym: abi_mangle_symbol(spec, "pthread_jit_write_protect_np"),
     icache_invalidate_sym: abi_mangle_symbol(spec, "sys_icache_invalidate"),
   )
 } else { JitHookPlan(enabled: false, map_jit_flag: 0, write_protect_sym: "", icache_invalidate_sym: "") };
 
 /// Strict `O(1)` zero-allocation ABI profile property probe for hardware-PMU `O(1)` scaling verification.
-///
-/// ## Params
-/// - [target_id]: Release target ID (`0..=6`, wrapped mod 7 for arbitrary probe keys).
-/// - [cryptosafe]: When `true`, forces red zone to `0`.
-///
-/// ## Returns
-/// Deterministic packed integer digest of ABI shadow space, red zone, reserved-`x18`, SEH, and prefix bits.
 abi_o1_profile_probe(target_id: int, cryptosafe: bool) -> int {
-  t = bitAnd(target_id, 7);
-  tid = if t >= 7 then t - 7 else t;
-  shadow = if tid == TARGET_X86_64_WINDOWS then 32 else 0;
-  rz = if !cryptosafe && (tid == TARGET_X86_64_LINUX || tid == TARGET_X86_64_MACOS) then 128 else 0;
+  t = bitAnd(target_id, TARGET_COUNT);
+  tid = if t >= TARGET_COUNT then t - TARGET_COUNT else t;
+  shadow = if tid == TARGET_X86_64_WINDOWS then WIN64_SHADOW_BYTES else 0;
+  rz = if !cryptosafe && (tid == TARGET_X86_64_LINUX || tid == TARGET_X86_64_MACOS) {
+    SYSV_RED_ZONE_BYTES
+  } else { 0 };
   x18_res = if tid == TARGET_AARCH64_MACOS || tid == TARGET_AARCH64_WINDOWS then 1 else 0;
   seh = if tid == TARGET_X86_64_WINDOWS || tid == TARGET_AARCH64_WINDOWS then 1 else 0;
   pfx = if tid == TARGET_X86_64_MACOS || tid == TARGET_AARCH64_MACOS then 1 else 0;
-  chk = if seh == 1 then 4096 else 0;
-  cal_vec = if tid == TARGET_X86_64_WINDOWS then 10 else if tid >= TARGET_AARCH64_LINUX
-    && tid <= TARGET_AARCH64_WINDOWS then 8 else 0;
-  alloc_gprs = if tid <= TARGET_X86_64_WINDOWS then 14 else if tid == TARGET_AARCH64_LINUX then 27 else if tid
-    <= TARGET_AARCH64_WINDOWS then 26 else 0;
-  shadow + rz * 2 + x18_res * 512 + seh * 1024 + pfx * 2048 + chk + cal_vec * 16 + alloc_gprs * 8192
+  chk = if seh == 1 then WIN_PAGE_BYTES else 0;
+  cal_vec = if tid == TARGET_X86_64_WINDOWS { PROBE_CAL_VEC_WIN64 } else if tid >= TARGET_AARCH64_LINUX
+    && tid <= TARGET_AARCH64_WINDOWS { PROBE_CAL_VEC_ARM64 } else { 0 };
+  alloc_gprs = if tid <= TARGET_X86_64_WINDOWS { PROBE_ALLOC_X64 } else if tid == TARGET_AARCH64_LINUX {
+    PROBE_ALLOC_AAPCS64
+  } else if tid <= TARGET_AARCH64_WINDOWS { PROBE_ALLOC_ARM64_X18 } else { 0 };
+  s0 = shadow + rz * 2 + x18_res * PROBE_MUL_X18 + seh * PROBE_MUL_SEH;
+  s0 + pfx * PROBE_MUL_PFX + chk + cal_vec * PROBE_MUL_CAL_VEC + alloc_gprs * PROBE_MUL_ALLOC
 }
 
 /// Counts callee-saved vector bytes (`16 B` per XMM on Win64 x64, `8 B` per D-reg on AArch64).
 abi_callee_saved_vec_bytes(spec: AbiSpec) -> int {
   cnt = mask_popcount(spec.callee_saved_vec_mask, spec.vec_count);
-  if spec.isa_id == ISA_X86_64 then cnt * 16 else cnt * 8
+  if spec.isa_id == ISA_X86_64 then cnt * VEC_SPILL_BYTES else cnt * WORD_BYTES
 }

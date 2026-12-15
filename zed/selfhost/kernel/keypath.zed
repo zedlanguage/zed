@@ -47,32 +47,54 @@ type KeyStep = #key(ValId)
   | #siteRank(int)
   | #seqKey(int);
 
+/// Canonical variant tag for `#gen` key-path steps.
+KP_TAG_GEN = 2;
+
+/// Canonical variant tag for `#wave` key-path steps.
+KP_TAG_WAVE = 3;
+
+/// Canonical variant tag for `#field` key-path steps.
+KP_TAG_FIELD = 4;
+
+/// Canonical variant tag for `#siteRank` key-path steps.
+KP_TAG_SITE_RANK = 5;
+
+/// Canonical variant tag for `#seqKey` key-path steps.
+KP_TAG_SEQ_KEY = 6;
+
+/// BLAKE3 domain tag for key-path digest hashing.
+KP_HASH_TAG_PATH = 0xA1;
+
+/// BLAKE3 domain tag for static node-address digest hashing.
+KP_HASH_TAG_STATIC = 0xA2;
+
+/// BLAKE3 domain tag for dynamic node-address digest hashing.
+KP_HASH_TAG_DYNAMIC = 0xA3;
+
+/// Number of bytes in a 64-bit little-endian digest prefix.
+U64_BYTE_COUNT = 8;
+
+/// Low-byte mask (`0xFF`) and bit width per byte.
+BYTE_MASK = 0xFF;
+
+/// Number of bits per byte.
+BITS_PER_BYTE = 8;
+
+/// Hex prefix length displayed for short static node addresses.
+SHORT_ADDR_HEX_LEN = 12;
+
 /// Returns discriminant rank (`0..=6`) of [step].
-///
-/// ## Params
-/// - [step]: [KeyStep].
-///
-/// ## Returns
-/// `int` result.
 key_step_rank(step: KeyStep) -> int = match step {
   #key(_) -> 0,
   #rank(_) -> 1,
-  #gen(_) -> 2,
-  #wave(_, _) -> 3,
-  #field(_) -> 4,
-  #siteRank(_) -> 5,
-  #seqKey(_) -> 6,
+  #gen(_) -> KP_TAG_GEN,
+  #wave(_, _) -> KP_TAG_WAVE,
+  #field(_) -> KP_TAG_FIELD,
+  #siteRank(_) -> KP_TAG_SITE_RANK,
+  #seqKey(_) -> KP_TAG_SEQ_KEY,
 };
 
 /// Compares two [KeyStep]s in canonical total order (`Ord for KeyStep`).
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [a]: [KeyStep].
-/// - [b]: [KeyStep].
-///
-/// ## Returns
-/// `Ord` result.
 key_step_cmp(va: ValArena, a: KeyStep, b: KeyStep) -> Ord {
   ra = key_step_rank(a);
   rb = key_step_rank(b);
@@ -94,14 +116,6 @@ key_step_cmp(va: ValArena, a: KeyStep, b: KeyStep) -> Ord {
 }
 
 /// Returns `true` iff [a] and [b] are equal [KeyStep] coordinates.
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [a]: [KeyStep].
-/// - [b]: [KeyStep].
-///
-/// ## Returns
-/// `bool` result.
 key_step_eq(va: ValArena, a: KeyStep, b: KeyStep) -> bool = ord_is_eq(key_step_cmp(va, a, b));
 
 /// Formats [step] as a diagnostic fragment (`keypath.rs::KeyStep::show`).
@@ -127,9 +141,9 @@ key_step_show(va: ValArena, step: KeyStep, interner: StringInterner) -> Utf8Stri
 hash_key_step(h: Hasher, va: ValArena, step: KeyStep, interner: StringInterner) -> Hasher = match step {
   #key(v) -> h.write_variant(0, (hh: Hasher) -> hash_value_iter(hh, va, v, interner)),
   #rank(r) -> h.write_variant(1, (hh: Hasher) -> hh.write_u64(r)),
-  #gen(t) -> h.write_variant(2, (hh: Hasher) -> hh.write_i64(t)),
+  #gen(t) -> h.write_variant(KP_TAG_GEN, (hh: Hasher) -> hh.write_i64(t)),
   #wave(epoch, coords) -> h.write_variant(
-    3,
+    KP_TAG_WAVE,
     (hh: Hasher) -> loop i {
       initial .cur = hh.write_u64(epoch).write_u64(coords.len);
       while i < coords.len;
@@ -137,9 +151,12 @@ hash_key_step(h: Hasher, va: ValArena, step: KeyStep, interner: StringInterner) 
       cur' = cur.write_u64(c);
     }.cur,
   ),
-  #field(sym) -> h.write_variant(4, (hh: Hasher) -> hh.write_str(interner_resolve_or_empty(interner, sym))),
-  #siteRank(rank) -> h.write_variant(5, (hh: Hasher) -> hh.write_u32(rank)),
-  #seqKey(seq) -> h.write_variant(6, (hh: Hasher) -> hh.write_u64(seq)),
+  #field(sym) -> h.write_variant(
+    KP_TAG_FIELD,
+    (hh: Hasher) -> hh.write_str(interner_resolve_or_empty(interner, sym)),
+  ),
+  #siteRank(rank) -> h.write_variant(KP_TAG_SITE_RANK, (hh: Hasher) -> hh.write_u32(rank)),
+  #seqKey(seq) -> h.write_variant(KP_TAG_SEQ_KEY, (hh: Hasher) -> hh.write_u64(seq)),
 };
 
 /// Immutable sequence of [KeyStep] coordinates (`keypath.rs::KeyPath`).
@@ -300,7 +317,7 @@ keypath_eq(va: ValArena, a: KeyPath, b: KeyPath) -> bool = ord_is_eq(keypath_cmp
 
 /// Computes the canonical BLAKE3-256 digest of [kp] (`keypath.rs::KeyPath::digest`).
 keypath_digest(va: ValArena, kp: KeyPath, interner: StringInterner) -> Digest {
-  h0 = hasher_new(#value).write_tag(0xA1).write_u64(kp.steps.len);
+  h0 = hasher_new(#value).write_tag(KP_HASH_TAG_PATH).write_u64(kp.steps.len);
   h1 = loop i {
     initial .h = h0;
     while i < kp.steps.len;
@@ -333,9 +350,9 @@ digest_low_u64(d: Digest) -> int {
   bs = d.as_bytes;
   loop i {
     initial .acc = 0;
-    while i < 8;
-    b = bitAnd(bs[i] else #outOfBounds -> 0, 0xFF);
-    acc' = bitOr(acc, shl(b, i * 8));
+    while i < U64_BYTE_COUNT;
+    b = bitAnd(bs[i] else #outOfBounds -> 0, BYTE_MASK);
+    acc' = bitOr(acc, shl(b, i * BITS_PER_BYTE));
   }.acc
 }
 
@@ -358,7 +375,7 @@ keypath_derive_prng_seed(
   base_seed: Digest,
   interner: StringInterner,
 ) -> Digest = hasher_new(#value)
-  .write_tag(0xA2)
+  .write_tag(KP_HASH_TAG_STATIC)
   .write_digest(base_seed)
   .write_digest(keypath_digest(va, kp, interner)).finish;
 
@@ -399,13 +416,13 @@ fact_addr_child(addr: FactAddr, step: KeyStep) -> FactAddr = FactAddr(
 
 /// Computes the canonical BLAKE3-256 cache digest of [addr] (`0xA3`).
 fact_addr_digest(va: ValArena, addr: FactAddr, interner: StringInterner) -> Digest = hasher_new(#value)
-  .write_tag(0xA3)
+  .write_tag(KP_HASH_TAG_DYNAMIC)
   .write_digest(addr.static_node_addr)
   .write_digest(keypath_digest(va, addr.dynamic_keypath, interner)).finish;
 
 /// Formats [addr] for diagnostics (`"<12-hex>@[...]"`).
 fact_addr_show(va: ValArena, addr: FactAddr, interner: StringInterner) -> Utf8String {
-  short = addr.static_node_addr.to_hex.slice(0, 12);
+  short = addr.static_node_addr.to_hex.slice(0, SHORT_ADDR_HEX_LEN);
   short ++ "@" ++ keypath_show(va, addr.dynamic_keypath, interner)
 }
 

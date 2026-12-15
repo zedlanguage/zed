@@ -53,8 +53,13 @@ spelling_key_del(len: int, hash: int) -> SpellingKey = (1, len, 0, hash);
 /// - [hash]: Deletion Mersenne hash at [pos].
 ///
 /// ## Returns
-/// Key tuple `(2, len, pos, hash)`.
-spelling_key_del_at(len: int, pos: int, hash: int) -> SpellingKey = (2, len, pos, hash);
+/// Key tuple `(2, len, pos, hash)`. Bucket key kind tag for single-character deletion keys (`2`).
+local SPELLING_KEY_TAG_DEL_AT = 2;
+
+/// Bucket key kind tag for case-folded identifier keys (`3`).
+local SPELLING_KEY_TAG_FOLDED = 3;
+
+spelling_key_del_at(len: int, pos: int, hash: int) -> SpellingKey = (SPELLING_KEY_TAG_DEL_AT, len, pos, hash);
 
 /// Constructs a case-and-underscore `Folded` [SpellingKey].
 ///
@@ -64,7 +69,7 @@ spelling_key_del_at(len: int, pos: int, hash: int) -> SpellingKey = (2, len, pos
 ///
 /// ## Returns
 /// Key tuple `(3, len, 0, hash)`.
-spelling_key_folded(len: int, hash: int) -> SpellingKey = (3, len, 0, hash);
+spelling_key_folded(len: int, hash: int) -> SpellingKey = (SPELLING_KEY_TAG_FOLDED, len, 0, hash);
 
 /// Metadata header for one AVL-ordered spelling bucket.
 ///

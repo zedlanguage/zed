@@ -35,17 +35,44 @@ import verify.codec_int.{
   safe_shl,
 };
 
+/// Named constant `ELEM_MAX_SQRT_HALF_EXP`.
+local ELEM_MAX_SQRT_HALF_EXP = 1024;
+
+/// Named constant `ELEM_MAX_LOG_EXP`.
+local ELEM_MAX_LOG_EXP = 16384;
+
+/// Named constant `ELEM_U16_MAX`.
+local ELEM_U16_MAX = 65535;
+
+/// Named constant `ELEM_NEWTON_PREC_BITS`.
+local ELEM_NEWTON_PREC_BITS = 48;
+
+/// Named constant `ELEM_EXP_SERIES_MAX_K`.
+local ELEM_EXP_SERIES_MAX_K = 12;
+
+/// Named constant `ELEM_EXP_REM_FACT_IDX`.
+local ELEM_EXP_REM_FACT_IDX = 13;
+
+/// Named constant `ELEM_LOG_SERIES_TERMS`.
+local ELEM_LOG_SERIES_TERMS = 14;
+
+/// Named constant `ELEM_LOG_REM_DEN`.
+local ELEM_LOG_REM_DEN = 29;
+
+/// Named constant `ELEM_THREE_QUARTERS_DEN`.
+local ELEM_THREE_QUARTERS_DEN = 4;
+
 /// Maximum binary half-exponent for dynamic `sqrt` normalization ($2^{-2048} \dots 2^{2048}$).
 ///
 /// ## Returns
 /// Half-exponent cap `1024`.
-local max_sqrt_half_exp() -> int = 1024;
+local max_sqrt_half_exp() -> int = ELEM_MAX_SQRT_HALF_EXP;
 
 /// Maximum binary shift for `log` normalization ($2^{-16384} \dots 2^{16384}$).
 ///
 /// ## Returns
 /// Exponent cap `16384`.
-local max_log_exp() -> int = 16384;
+local max_log_exp() -> int = ELEM_MAX_LOG_EXP;
 
 /// Normalized `sqrt` decomposition $r = r_{\text{norm}} \cdot 2^{2q}$ with $r_{\text{norm}} \in [1/2, 4)$.
 ///
@@ -89,7 +116,7 @@ int_isqrt(n: int) -> int {
     // Seed Newton iteration at `2^ceil(bits/2) >= ceil(sqrt(n))` for monotone descent.
     bits = int_bit_len(n);
     half_raw = int_div_ceil(bits, 2) else #divByZero -> 0;
-    half = if half_raw > 65535 then 65535 else half_raw;
+    half = if half_raw > ELEM_U16_MAX then ELEM_U16_MAX else half_raw;
     loop {
       initial .x = safe_shl(1, half);
       initial done = false;
@@ -157,7 +184,7 @@ rat_sqrt_lo(r: Rat, node: int, iv: RatInterval) -> RatRes {
       #none -> #err(#domainViolation(DomainViolErr(op: "sqrt", node:, interval: iv))),
       #some(norm) -> {
         // Scale `r_norm` by `2^(2*48)` and take floor integer square root.
-        k = 48;
+        k = ELEM_NEWTON_PREC_BITS;
         scaled = rat_floor_zed(rat_mul(norm.r_norm, rat_pow2(k * 2)));
         s = int_isqrt(scaled);
         base = rat_new_zed(s, safe_shl(1, k)) else #divByZero -> rat_zero();
@@ -184,7 +211,7 @@ rat_sqrt_hi(r: Rat, node: int, iv: RatInterval) -> RatRes {
       #none -> #err(#domainViolation(DomainViolErr(op: "sqrt", node:, interval: iv))),
       #some(norm) -> {
         // Scale `r_norm` by `2^(2*48)`, take ceiling, and bump root when `s^2 < scaled`.
-        k = 48;
+        k = ELEM_NEWTON_PREC_BITS;
         scaled = rat_ceil_zed(rat_mul(norm.r_norm, rat_pow2(k * 2)));
         s0 = int_isqrt(scaled);
         s = if s0 * s0 < scaled then s0 + 1 else s0;
@@ -221,7 +248,7 @@ exp_point(r: Rat) -> RatInterval {
     initial k = 1;
     initial .sum = rat_one();
     initial .term = rat_one();
-    while k <= 12;
+    while k <= ELEM_EXP_SERIES_MAX_K;
     k_rat = rat_from_zed(k);
     next_t = rat_div_or_zero(rat_mul(term, red.t), k_rat);
     term' = next_t;
@@ -230,7 +257,7 @@ exp_point(r: Rat) -> RatInterval {
   };
   // Bound Lagrange remainder: `|R_13(t)| <= 2 * |t|^13 / 13!`.
   abs_t = rat_abs(red.t);
-  next_term = rat_div_or_zero(rat_mul(rat_abs(ser.term), abs_t), rat_from_zed(13));
+  next_term = rat_div_or_zero(rat_mul(rat_abs(ser.term), abs_t), rat_from_zed(ELEM_EXP_REM_FACT_IDX));
   rem = rat_mul(next_term, rat_from_zed(2));
   lo0 = round_down_if_wide(rat_sub(ser.sum, rem));
   lo = if rat_is_negative(lo0) then rat_zero() else lo0;
@@ -261,7 +288,7 @@ log_near_one(u: Rat) -> RatInterval {
   ser = loop j {
     initial .sum = rat_zero();
     initial .pow = z;
-    while j < 14;
+    while j < ELEM_LOG_SERIES_TERMS;
     denom = rat_from_zed(2 * j + 1);
     term = rat_div_or_zero(pow, denom);
     sum' = rat_add(sum, term);
@@ -270,7 +297,7 @@ log_near_one(u: Rat) -> RatInterval {
   // Since `|z| <= 1/3`, `1 - z^2 >= 8/9`, so tail `<= 2 * |z^29| / (29 * (1 - z^2))`.
   two = rat_from_zed(2);
   one_minus_z2 = rat_sub(one, z2);
-  rem_den = rat_mul(rat_from_zed(29), one_minus_z2);
+  rem_den = rat_mul(rat_from_zed(ELEM_LOG_REM_DEN), one_minus_z2);
   rem = rat_div_or_zero(rat_mul(two, rat_abs(ser.pow)), rem_den);
   center = rat_mul(two, ser.sum);
   RatInterval(lo: round_down_if_wide(rat_sub(center, rem)), hi: round_up_if_wide(rat_add(center, rem)))
@@ -295,7 +322,7 @@ log_point(r: Rat, node: int, iv: RatInterval) -> RatIvRes {
     } else {
       s = int_abs(raw_k);
       m0 = if raw_k >= 0 then rat_mul(r, rat_inv_pow2(s)) else rat_mul(r, rat_pow2(s));
-      three_quarters = rat_new_zed(3, 4) else #divByZero -> rat_zero();
+      three_quarters = rat_new_zed(3, ELEM_THREE_QUARTERS_DEN) else #divByZero -> rat_zero();
       three_halves = rat_new_zed(3, 2) else #divByZero -> rat_zero();
       two = rat_from_zed(2);
       half = rat_inv_pow2(1);

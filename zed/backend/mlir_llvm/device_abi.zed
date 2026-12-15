@@ -1,17 +1,120 @@
 //! `zed::backend::mlir_llvm::device_abi` (`zed/backend/mlir_llvm/device_abi.zed`, `PortCaps = []`).
 //! Target-layout-aware host-to-GPU structural encoding (`DeviceTypeEncoder`) and `DLPack` v1.0
 //! (`DLManagedTensorVersioned`) device handoff descriptors.
-//!
-//! Field kinds for `DeviceTypeEncoder`: 1 = i8/bool, 2 = i32, 3 = i64, 4 = f32, 5 = f64, 6 = i128, 7 =
-//! vec3_f32 (divergent align across CUDA=4, ROCm/Metal/Vulkan=16), 8 = vec4_f32, 9 = generic_ptr (rejected on
-//! Metal/Vulkan), 10 = device_buf_handle.
+
+// Target IDs (`1..=13`)
+local DABI_TGT_MIN = 1;
+
+local DABI_TGT_CPU_MAX = 4;
+
+local DABI_TGT_WASM_MIN = 5;
+
+local DABI_TGT_MCU_MIN = 7;
+
+local DABI_TGT_MCU_MAX = 8;
+
+local DABI_TGT_HDL = 9;
+
+local DABI_TGT_CUDA = 10;
+
+local DABI_TGT_ROCM = 11;
+
+local DABI_TGT_METAL = 12;
+
+local DABI_TGT_VULKAN = 13;
+
+local DABI_GPU_COUNT = 4;
+
+// DeviceTypeEncoder field kinds (`1..=10`)
+local DABI_FK_I8 = 1;
+
+local DABI_FK_I32 = 2;
+
+local DABI_FK_I64 = 3;
+
+local DABI_FK_F32 = 4;
+
+local DABI_FK_F64 = 5;
+
+local DABI_FK_I128 = 6;
+
+local DABI_FK_VEC3_F32 = 7;
+
+local DABI_FK_VEC4_F32 = 8;
+
+local DABI_FK_DEV_HANDLE = 10;
+
+local DABI_FK_MAX = 10;
+
+// Byte sizes & alignments
+local DABI_BYTES_1 = 1;
+
+local DABI_BYTES_4 = 4;
+
+local DABI_BYTES_8 = 8;
+
+local DABI_BYTES_12 = 12;
+
+local DABI_BYTES_16 = 16;
+
+// Internal error sentinels for scalarized error propagation
+local DABI_ERR_REJECTED = -1;
+
+local DABI_ERR_BLOCKER = -2;
+
+// DLPack v1.0 constants (`DLDeviceType`, `DLDataTypeCode`, flags, limits)
+local DABI_DLP_MAJOR = 1;
+
+local DABI_DLP_MINOR = 0;
+
+local DABI_DLP_MAX_RANK = 32;
+
+local DABI_DLP_FLAG_RO = 1;
+
+local DABI_DLP_FLAG_COPIED = 2;
+
+local DABI_DLP_FLAG_SUBBYTE = 4;
+
+local DABI_DLP_DEV_CPU = 1;
+
+local DABI_DLP_DEV_CUDA = 2;
+
+local DABI_DLP_DEV_VULKAN = 7;
+
+local DABI_DLP_DEV_METAL = 8;
+
+local DABI_DLP_DEV_ROCM = 10;
+
+local DABI_DLP_CODE_INT = 0;
+
+local DABI_DLP_CODE_UINT = 1;
+
+local DABI_DLP_CODE_FLOAT = 2;
+
+local DABI_DLP_CODE_COMPLEX = 5;
+
+local DABI_DLP_CODE_MAX = 6;
+
+local DABI_DLP_BITS_BYTE = 8;
+
+local DABI_DLP_BITS_F32 = 32;
+
+local DABI_DLP_BITS_F64 = 64;
+
+local DABI_DLP_BITS_MAX = 128;
+
+local DABI_DLP_LANES_MAX = 64;
+
+local DABI_IMPORT_ZERO_COPY = 0;
+
+local DABI_IMPORT_COPIED = 1;
 
 /// Computed target-device struct layout with field offsets, alignment, and padding totals.
 struct DeviceStructLayout {
-  target_id: int = 10,
+  target_id: int = DABI_TGT_CUDA,
   field_count: int = 0,
   total_size: int = 0,
-  struct_align: int = 1,
+  struct_align: int = DABI_BYTES_1,
   padding_bytes: int = 0,
   flattened_single_field: bool = false,
   field_offsets: Vec(int) = [],
@@ -19,15 +122,15 @@ struct DeviceStructLayout {
 
 /// Validated `DLPack` v1.0 read-only device tensor capsule descriptor and span bytes.
 struct DeviceDlPackDesc {
-  version_major: int = 1,
-  version_minor: int = 0,
-  device_type: int = 1,
+  version_major: int = DABI_DLP_MAJOR,
+  version_minor: int = DABI_DLP_MINOR,
+  device_type: int = DABI_DLP_DEV_CPU,
   device_id: int = 0,
-  dtype_code: int = 2,
-  dtype_bits: int = 32,
+  dtype_code: int = DABI_DLP_CODE_FLOAT,
+  dtype_bits: int = DABI_DLP_BITS_F32,
   dtype_lanes: int = 1,
   ndim: int = 0,
-  flags: int = 1,
+  flags: int = DABI_DLP_FLAG_RO,
   byte_offset: int = 0,
   required_bytes: int = 0,
 }
@@ -46,30 +149,45 @@ local abi_max(a: int, b: int) -> int = if a > b then a else b;
 /// Return target-device byte size of `field_kind`, failing closed with `#targetBlocker` when the target
 /// device ABI lacks native support (e.g., Metal `f64`/`i128`/generic ptr).
 device_field_size(target_id: int, field_kind: int) -> int | #abiRejected | #targetBlocker {
-  if !(target_id is int[1..=13]) { #targetBlocker } else if !(field_kind is int[1..=10]) {
-    #abiRejected
-  } else {
-    match field_kind {
-      1 -> 1,
-      (2 | 4) -> if field_kind == 4 && target_id is int[7..=9] then #targetBlocker else 4,
-      (3 | 10) -> 8,
-      5 -> if target_id is int[7..=9, 12] then #targetBlocker else 8,
-      6 -> if target_id is int[12..=13] then #targetBlocker else 16,
-      7 -> if target_id is int[7..=9] { #targetBlocker } else if target_id is int[11..=12] { 16 } else { 12 },
-      8 -> if target_id is int[7..=9] then #targetBlocker else 16,
-      _ -> if target_id is int[9, 12..=13] then #targetBlocker else if target_id is int[5..=8] then 4 else 8,
+  if target_id < DABI_TGT_MIN || target_id > DABI_TGT_VULKAN { #targetBlocker } else if field_kind
+    < DABI_FK_I8
+    || field_kind > DABI_FK_MAX { #abiRejected } else {
+    no_fpu_or_hdl = target_id >= DABI_TGT_MCU_MIN && target_id <= DABI_TGT_HDL;
+    if field_kind == DABI_FK_I8 { DABI_BYTES_1 } else if field_kind == DABI_FK_I32 {
+      DABI_BYTES_4
+    } else if field_kind == DABI_FK_F32 {
+      if no_fpu_or_hdl then #targetBlocker else DABI_BYTES_4
+    } else if field_kind == DABI_FK_I64 || field_kind == DABI_FK_DEV_HANDLE {
+      DABI_BYTES_8
+    } else if field_kind == DABI_FK_F64 {
+      if no_fpu_or_hdl || target_id == DABI_TGT_METAL then #targetBlocker else DABI_BYTES_8
+    } else if field_kind == DABI_FK_I128 {
+      if target_id == DABI_TGT_METAL || target_id == DABI_TGT_VULKAN then #targetBlocker else DABI_BYTES_16
+    } else if field_kind == DABI_FK_VEC3_F32 {
+      if no_fpu_or_hdl { #targetBlocker } else if target_id == DABI_TGT_ROCM || target_id == DABI_TGT_METAL {
+        DABI_BYTES_16
+      } else { DABI_BYTES_12 }
+    } else if field_kind == DABI_FK_VEC4_F32 {
+      if no_fpu_or_hdl then #targetBlocker else DABI_BYTES_16
+    } else if target_id == DABI_TGT_HDL || target_id == DABI_TGT_METAL || target_id == DABI_TGT_VULKAN {
+      #targetBlocker
+    } else if target_id >= DABI_TGT_WASM_MIN && target_id <= DABI_TGT_MCU_MAX { DABI_BYTES_4 } else {
+      DABI_BYTES_8
     }
   }
 }
 
 /// Return target-device alignment in bytes of `field_kind` (captures cross-target divergence).
 device_field_align(target_id: int, field_kind: int) -> int | #abiRejected | #targetBlocker {
-  sz = device_field_size(target_id, field_kind) else #abiRejected -> -1, #targetBlocker -> -2;
-  if sz == -1 { #abiRejected } else if sz == -2 { #targetBlocker } else if field_kind == 7 {
+  sz = device_field_size(target_id, field_kind)
+    else #abiRejected -> DABI_ERR_REJECTED, #targetBlocker -> DABI_ERR_BLOCKER;
+  if sz == DABI_ERR_REJECTED { #abiRejected } else if sz == DABI_ERR_BLOCKER {
+    #targetBlocker
+  } else if field_kind == DABI_FK_VEC3_F32 {
     // Key cross-architecture divergence (`design/05-04 §4.3`): CUDA `float3` & host packed = 4 B align;
     // ROCm/Metal/Vulkan std430 `vec3` = 16 B align!
-    if target_id is int[11..=13] then 16 else 4
-  } else if field_kind is int[6, 8] { 16 } else { sz }
+    if target_id >= DABI_TGT_ROCM && target_id <= DABI_TGT_VULKAN then DABI_BYTES_16 else DABI_BYTES_4
+  } else if field_kind == DABI_FK_I128 || field_kind == DABI_FK_VEC4_F32 { DABI_BYTES_16 } else { sz }
 }
 
 /// Compute target-device struct field offsets, alignment, padding, and single-field capture flattening
@@ -77,18 +195,20 @@ device_field_align(target_id: int, field_kind: int) -> int | #abiRejected | #tar
 device_encode_struct(target_id: int, field_kinds: Vec(int)) -> DeviceStructLayout
   | #abiRejected
   | #targetBlocker {
-  if target_id < 1 || target_id > 13 { #targetBlocker } else {
+  if target_id < DABI_TGT_MIN || target_id > DABI_TGT_VULKAN { #targetBlocker } else {
     n = field_kinds.len;
     scan = loop i {
       while i < n;
       initial .off = 0;
-      initial .max_a = 1;
+      initial .max_a = DABI_BYTES_1;
       initial .pad = 0;
       initial .offs: Vec(int) = [];
       initial .err = 0;
-      fk = abi_get(field_kinds, i, -1);
-      sz = device_field_size(target_id, fk) else #abiRejected -> -1, #targetBlocker -> -2;
-      al = device_field_align(target_id, fk) else #abiRejected -> -1, #targetBlocker -> -2;
+      fk = abi_get(field_kinds, i, DABI_ERR_REJECTED);
+      sz = device_field_size(target_id, fk)
+        else #abiRejected -> DABI_ERR_REJECTED, #targetBlocker -> DABI_ERR_BLOCKER;
+      al = device_field_align(target_id, fk)
+        else #abiRejected -> DABI_ERR_REJECTED, #targetBlocker -> DABI_ERR_BLOCKER;
       step_err = if err != 0 then err else if sz < 0 then sz else if al < 0 then al else 0;
       aligned = if step_err == 0 then abi_align_up(off, al) else off;
       off' = if step_err == 0 then aligned + sz else off;
@@ -97,7 +217,9 @@ device_encode_struct(target_id: int, field_kinds: Vec(int)) -> DeviceStructLayou
       offs' = if step_err == 0 then offs.push(aligned) else offs;
       err' = step_err;
     };
-    if scan.err == -1 { #abiRejected } else if scan.err == -2 { #targetBlocker } else {
+    if scan.err == DABI_ERR_REJECTED { #abiRejected } else if scan.err == DABI_ERR_BLOCKER {
+      #targetBlocker
+    } else {
       total = abi_align_up(scan.off, scan.max_a);
       tail_pad = total - scan.off;
       DeviceStructLayout(
@@ -115,37 +237,41 @@ device_encode_struct(target_id: int, field_kinds: Vec(int)) -> DeviceStructLayou
 
 // --- 2. Device `DLPack` v1.0 (`DLManagedTensorVersioned`) Handoff ---
 
-dlpack_major_version() -> int = 1;
+/// DLPack v1.0 major protocol version (`1`).
+dlpack_major_version() -> int = DABI_DLP_MAJOR;
 
-dlpack_minor_version() -> int = 0;
+/// DLPack v1.0 minor protocol version (`0`).
+dlpack_minor_version() -> int = DABI_DLP_MINOR;
 
-dlpack_max_rank() -> int = 32;
+/// Maximum supported DLPack tensor rank (`32`).
+dlpack_max_rank() -> int = DABI_DLP_MAX_RANK;
 
-dlpack_flag_read_only() -> int = 1;
+/// DLPack v1.0 `DLPACK_FLAG_BITMASK_READ_ONLY` flag bit (`1`).
+dlpack_flag_read_only() -> int = DABI_DLP_FLAG_RO;
 
-dlpack_flag_is_copied() -> int = 2;
+/// DLPack v1.0 `DLPACK_FLAG_BITMASK_IS_COPIED` flag bit (`2`).
+dlpack_flag_is_copied() -> int = DABI_DLP_FLAG_COPIED;
 
-dlpack_flag_subbyte_padded() -> int = 4;
+/// DLPack v1.0 `DLPACK_FLAG_BITMASK_IS_SUBBYTE_TYPE_PADDED` flag bit (`4`).
+dlpack_flag_subbyte_padded() -> int = DABI_DLP_FLAG_SUBBYTE;
 
 /// Map Zed `TargetKind` (`1..=13`) to standard DLPack v1.0 `DLDeviceType` discriminant.
-dlpack_device_type_for_target(target_id: int) -> int | #targetBlocker = match target_id {
-  (1 | 2 | 3 | 4) -> 1,
-  10 -> 2,
-  11 -> 10,
-  12 -> 8,
-  13 -> 7,
-  _ -> #targetBlocker,
-};
+dlpack_device_type_for_target(target_id: int) -> int | #targetBlocker = if target_id >= DABI_TGT_MIN
+  && target_id <= DABI_TGT_CPU_MAX { DABI_DLP_DEV_CPU } else if target_id == DABI_TGT_CUDA {
+  DABI_DLP_DEV_CUDA
+} else if target_id == DABI_TGT_ROCM { DABI_DLP_DEV_ROCM } else if target_id == DABI_TGT_METAL {
+  DABI_DLP_DEV_METAL
+} else if target_id == DABI_TGT_VULKAN { DABI_DLP_DEV_VULKAN } else { #targetBlocker };
 
 /// Compute byte width per vector item (`(bits * lanes) / 8`) matching `DLDataType::item_bytes`.
 dlpack_item_bytes(dtype_code: int, bits: int, lanes: int) -> int | #invalidDlPack {
-  if dtype_code < 0
-    || dtype_code > 6
+  if dtype_code < DABI_DLP_CODE_INT
+    || dtype_code > DABI_DLP_CODE_MAX
     || bits <= 0
-    || bits > 128
-    || bits mod 8 != 0
+    || bits > DABI_DLP_BITS_MAX
+    || bits mod DABI_DLP_BITS_BYTE != 0
     || lanes <= 0
-    || lanes > 64 then #invalidDlPack else bits * lanes div 8
+    || lanes > DABI_DLP_LANES_MAX then #invalidDlPack else bits * lanes div DABI_DLP_BITS_BYTE
 }
 
 /// Compute required backing byte span for a strided or contiguous row-major DLPack tensor.
@@ -159,7 +285,7 @@ dlpack_checked_span(
 ) -> int | #invalidDlPack {
   item_b = dlpack_item_bytes(dtype_code, bits, lanes) else #invalidDlPack -> -1;
   ndim = shape.len;
-  if item_b < 0 || byte_offset < 0 || ndim > 32 || strides.len != 0 && strides.len != ndim {
+  if item_b < 0 || byte_offset < 0 || ndim > DABI_DLP_MAX_RANK || strides.len != 0 && strides.len != ndim {
     #invalidDlPack
   } else if ndim == 0 { byte_offset + item_b } else {
     // Compute C row-major strides when `strides` is empty; validate all dims/strides >= 0.
@@ -206,23 +332,25 @@ dlpack_build_device_capsule(
   backing_bytes: int,
 ) -> DeviceDlPackDesc | #invalidDlPack | #targetBlocker {
   dev_ty = dlpack_device_type_for_target(target_id) else #targetBlocker -> -1;
-  if dev_ty < 0 { #targetBlocker } else if target_id == 12
-    && (dtype_code == 2 && bits == 64 || dtype_code == 5 && bits == 128) { #targetBlocker } else if (target_id
-    == 12
-    || target_id == 13)
-    && (dtype_code == 0 || dtype_code == 1)
-    && bits == 128 { #targetBlocker } else if device_id < 0 || backing_bytes < 0 { #invalidDlPack } else {
+  metal_f64_or_c128 = target_id == DABI_TGT_METAL
+    && (dtype_code == DABI_DLP_CODE_FLOAT && bits == DABI_DLP_BITS_F64
+      || dtype_code == DABI_DLP_CODE_COMPLEX && bits == DABI_DLP_BITS_MAX);
+  no_i128 = (target_id == DABI_TGT_METAL || target_id == DABI_TGT_VULKAN)
+    && (dtype_code == DABI_DLP_CODE_INT || dtype_code == DABI_DLP_CODE_UINT)
+    && bits == DABI_DLP_BITS_MAX;
+  if dev_ty < 0 || metal_f64_or_c128 || no_i128 { #targetBlocker } else if device_id < 0
+    || backing_bytes < 0 { #invalidDlPack } else {
     req = dlpack_checked_span(dtype_code, bits, lanes, shape, strides, byte_offset) else #invalidDlPack -> -1;
     if req < 0 || backing_bytes < req then #invalidDlPack else DeviceDlPackDesc(
-      version_major: 1,
-      version_minor: 0,
+      version_major: DABI_DLP_MAJOR,
+      version_minor: DABI_DLP_MINOR,
       device_type: dev_ty,
       device_id:,
       dtype_code:,
       dtype_bits: bits,
       dtype_lanes: lanes,
       ndim: shape.len,
-      flags: 1,
+      flags: DABI_DLP_FLAG_RO,
       byte_offset:,
       required_bytes: req,
     )
@@ -231,17 +359,17 @@ dlpack_build_device_capsule(
 
 /// Classify import mode: `0` = ZeroCopyReadOnlyTransfer, `1` = CopiedImmutable.
 dlpack_import_mode(flags: int, exclusive_immutable: bool) -> int = if flags >= 0
-  && flags mod 2 == 1
-  && exclusive_immutable then 0 else 1;
+  && flags mod 2 == DABI_DLP_FLAG_RO
+  && exclusive_immutable then DABI_IMPORT_ZERO_COPY else DABI_IMPORT_COPIED;
 
 /// Constant-time O(1) zero-allocation `DeviceTypeEncoder` + `DLPack` lookup for PMU scaling.
 device_abi_bench_o1_lookup(n: int) -> int {
   base = if n < 0 then -n else n;
-  tid = 10 + base mod 4;
-  fk = if tid == 12 then 7 else 1 + base mod 8;
+  tid = DABI_TGT_CUDA + base mod DABI_GPU_COUNT;
+  fk = if tid == DABI_TGT_METAL then DABI_FK_VEC3_F32 else DABI_FK_I8 + base mod DABI_FK_VEC4_F32;
   sz = device_field_size(tid, fk) else #abiRejected -> 0, #targetBlocker -> 0;
   al = device_field_align(tid, fk) else #abiRejected -> 0, #targetBlocker -> 0;
   dty = dlpack_device_type_for_target(tid) else #targetBlocker -> 0;
-  ib = dlpack_item_bytes(2, 32, 1) else #invalidDlPack -> 0;
+  ib = dlpack_item_bytes(DABI_DLP_CODE_FLOAT, DABI_DLP_BITS_F32, 1) else #invalidDlPack -> 0;
   sz + al + dty + ib
 }

@@ -19,6 +19,38 @@ import resolve.export_hash_common.{hash_lit, hash_signed_lit, hash_type_path};
 
 import resolve.export_hash_core.{AlphaScope, HashWork, LocalHashEnv, alpha_bind, dummy_pat_field, push_hw};
 
+local TAG_PAT_WILD = 0x90;
+
+local TAG_PAT_IDENT = 0x91;
+
+local TAG_PAT_BOOL = 0x92;
+
+local TAG_PAT_INT = 0x93;
+
+local TAG_PAT_RAT = 0x94;
+
+local TAG_PAT_FLOAT = 0x95;
+
+local TAG_PAT_STRING = 0x96;
+
+local TAG_PAT_ATOM = 0x97;
+
+local TAG_PAT_CTOR = 0x98;
+
+local TAG_PAT_TUPLE = 0x99;
+
+local TAG_PAT_LIST = 0x9A;
+
+local TAG_PAT_RECORD = 0x9B;
+
+local TAG_PAT_OR = 0x9C;
+
+local TAG_PAT_IS = 0x9D;
+
+local TAG_PAT_RANGE = 0x9E;
+
+local TAG_PAT_ERROR = 0x9F;
+
 /// Writes [tag] and length prefix for pattern list [items], scheduling each in reverse.
 ///
 /// ## Params
@@ -92,7 +124,10 @@ local hash_step_pat_compound(
   work: [HashWork],
 ) -> (FramedHasher, [HashWork]) = match pat {
   #patAtom(a) -> {
-    h0 = h.write_tag(0x97).write_str(interner_resolve_or_empty(interner, a.name)).write_u64(a.pos_pats.len);
+    h0 = h
+      .write_tag(TAG_PAT_ATOM)
+      .write_str(interner_resolve_or_empty(interner, a.name))
+      .write_u64(a.pos_pats.len);
     res = hash_pat_fields(a.fields, interner, h0, work);
     // Push the constructor's `pos_pats` in reverse for source-order pops.
     w1 = loop i {
@@ -103,13 +138,13 @@ local hash_step_pat_compound(
     (res[0], w1)
   },
   #patCtor(c) -> {
-    h0 = hash_type_path(c.path, interner, local_env, ty_alpha, h.write_tag(0x98));
+    h0 = hash_type_path(c.path, interner, local_env, ty_alpha, h.write_tag(TAG_PAT_CTOR));
     hash_pat_fields(c.fields, interner, h0, work)
   },
-  #patTuple(items) -> hash_pat_list(0x99, items, h, work),
+  #patTuple(items) -> hash_pat_list(TAG_PAT_TUPLE, items, h, work),
   #patList(l) -> {
     has_rest = match l.rest { #none -> false, _ -> true };
-    h0 = h.write_tag(0x9A).write_u64(l.items.len).write_bool(has_rest);
+    h0 = h.write_tag(TAG_PAT_LIST).write_u64(l.items.len).write_bool(has_rest);
     w0: [HashWork] = match l.rest { #none -> work, sym -> push_hw(work, #hwBindLocal(sym)) };
     // Push the list element patterns in reverse for source-order pops.
     w1 = loop i {
@@ -119,20 +154,20 @@ local hash_step_pat_compound(
     }.cw;
     (h0, w1)
   },
-  #patRecord(fields) -> hash_pat_fields(fields, interner, h.write_tag(0x9B), work),
-  #patOr(items) -> hash_pat_list(0x9C, items, h, work),
+  #patRecord(fields) -> hash_pat_fields(fields, interner, h.write_tag(TAG_PAT_RECORD), work),
+  #patOr(items) -> hash_pat_list(TAG_PAT_OR, items, h, work),
   #patIs(x) -> {
     has_b = match x.binder { #none -> false, _ -> true };
-    h0 = h.write_tag(0x9D).write_bool(has_b);
+    h0 = h.write_tag(TAG_PAT_IS).write_bool(has_b);
     w0: [HashWork] = match x.binder { #none -> work, sym -> push_hw(work, #hwBindLocal(sym)) };
     (h0, push_hw(w0, #hwType(x.ty)))
   },
   #patRange(r) -> {
-    h0 = h.write_tag(0x9E).write_u8(range_kind_tag(r.kind)).write_bool(r.high >= 0);
+    h0 = h.write_tag(TAG_PAT_RANGE).write_u8(range_kind_tag(r.kind)).write_bool(r.high >= 0);
     w0: [HashWork] = if r.high >= 0 then push_hw(work, #hwPat(r.high)) else work;
     (h0, push_hw(w0, #hwPat(r.low)))
   },
-  #patError -> (h.write_tag(0x9F), work),
+  #patError -> (h.write_tag(TAG_PAT_ERROR), work),
   _ -> (h, work),
 };
 
@@ -162,16 +197,16 @@ hash_step_pat(
 ) -> (FramedHasher, AlphaScope, [HashWork]) = match ast_pat(arena, id) {
   #none -> (h, alpha, work),
   pat -> match pat {
-    #patWild -> (h.write_tag(0x90), alpha, work),
+    #patWild -> (h.write_tag(TAG_PAT_WILD), alpha, work),
     #patName(sym) -> {
       b = alpha_bind(alpha, sym);
-      (h.write_tag(0x91).write_u32(b[1]), b[0], work)
+      (h.write_tag(TAG_PAT_IDENT).write_u32(b[1]), b[0], work)
     },
-    #patBool(b) -> (h.write_tag(0x92).write_bool(b), alpha, work),
-    #patInt(sl) -> (hash_signed_lit(0x93, sl.neg, sl.text, interner, h), alpha, work),
-    #patRat(sl) -> (hash_signed_lit(0x94, sl.neg, sl.text, interner, h), alpha, work),
-    #patFloat(sl) -> (hash_signed_lit(0x95, sl.neg, sl.text, interner, h), alpha, work),
-    #patString(s) -> (hash_lit(0x96, s, interner, h), alpha, work),
+    #patBool(b) -> (h.write_tag(TAG_PAT_BOOL).write_bool(b), alpha, work),
+    #patInt(sl) -> (hash_signed_lit(TAG_PAT_INT, sl.neg, sl.text, interner, h), alpha, work),
+    #patRat(sl) -> (hash_signed_lit(TAG_PAT_RAT, sl.neg, sl.text, interner, h), alpha, work),
+    #patFloat(sl) -> (hash_signed_lit(TAG_PAT_FLOAT, sl.neg, sl.text, interner, h), alpha, work),
+    #patString(s) -> (hash_lit(TAG_PAT_STRING, s, interner, h), alpha, work),
     other -> {
       res = hash_step_pat_compound(other, interner, local_env, ty_alpha, h, work);
       (res[0], alpha, res[1])

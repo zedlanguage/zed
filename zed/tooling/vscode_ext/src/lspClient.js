@@ -112,6 +112,10 @@ class ZedLspClient {
     this.binaryPath = binaryPath || "zedc";
     this.maxWidth = opts.maxWidth || DEFAULT_MAX_WIDTH;
     this.dotAssign = Boolean(opts.dotAssign);
+    this.rootUri = opts.rootUri || null;
+    this.onSpawnError = typeof opts.onSpawnError === "function" ? opts.onSpawnError : null;
+    this.spawnWarned = false;
+    this.openDocs = new Set();
     this.proc = null;
     this.nextId = 1;
     this.pending = new Map();
@@ -152,9 +156,16 @@ class ZedLspClient {
       stdio: ["pipe", "pipe", "ignore"],
     });
     this.proc = child;
+    if (child.stdin) { child.stdin.on("error", () => {}); }
     child.stdout.on("data", (chunk) => this._onData(chunk));
     child.on("exit", () => this._rejectAll(new Error("zedc lsp exited")));
-    child.on("error", (err) => this._rejectAll(err));
+    child.on("error", (err) => {
+      if (err && err.code === "ENOENT" && !this.spawnWarned && this.onSpawnError) {
+        this.spawnWarned = true;
+        this.onSpawnError(err, this.binaryPath);
+      }
+      this._rejectAll(err);
+    });
   }
 
   _onData(chunk) {
@@ -201,6 +212,7 @@ class ZedLspClient {
     this.proc = null;
     this.initialized = false;
     this.initPromise = null;
+    this.openDocs.clear();
   }
 
   request(method, params) {
@@ -226,7 +238,7 @@ class ZedLspClient {
     if (!this.initPromise) {
       this.initPromise = this.request("initialize", {
         processId: process.pid,
-        rootUri: null,
+        rootUri: this.rootUri,
         capabilities: {},
       }).then(
         (res) => {
@@ -244,12 +256,20 @@ class ZedLspClient {
   }
 
   didOpen(uri, text) {
+    this.openDocs.add(uri);
     this.notify("textDocument/didOpen", {
       textDocument: { uri, languageId: "zed", version: 1, text },
     });
   }
 
+  ensureOpen(uri, text) {
+    if (typeof text === "string" && !this.openDocs.has(uri)) {
+      this.didOpen(uri, text);
+    }
+  }
+
   didChange(uri, version, text) {
+    this.openDocs.add(uri);
     this.notify("textDocument/didChange", {
       textDocument: { uri, version },
       contentChanges: [{ text }],
@@ -257,6 +277,7 @@ class ZedLspClient {
   }
 
   didClose(uri) {
+    this.openDocs.delete(uri);
     this.notify("textDocument/didClose", { textDocument: { uri } });
   }
 
@@ -282,24 +303,27 @@ class ZedLspClient {
     return this.request("textDocument/formatting", params);
   }
 
-  async hover(uri, line, character) {
+  async hover(uri, line, character, text) {
     await this.initialize();
+    this.ensureOpen(uri, text);
     return this.request("textDocument/hover", {
       textDocument: { uri },
       position: { line, character },
     });
   }
 
-  async definition(uri, line, character) {
+  async definition(uri, line, character, text) {
     await this.initialize();
+    this.ensureOpen(uri, text);
     return this.request("textDocument/definition", {
       textDocument: { uri },
       position: { line, character },
     });
   }
 
-  async completion(uri, line, character) {
+  async completion(uri, line, character, text) {
     await this.initialize();
+    this.ensureOpen(uri, text);
     return this.request("textDocument/completion", {
       textDocument: { uri },
       position: { line, character },

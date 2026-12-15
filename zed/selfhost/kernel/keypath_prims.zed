@@ -52,46 +52,57 @@ import num.int.convert.{int_to_i64};
 import num.int.{int_from_zed, int_to_zed};
 
 /// Keypath step-kind tags matching `keypath_prims.rs::STEP_*`.
-local STEP_KEY: int = 0;
+STEP_KEY = 0;
 
 /// Rank step tag (`@r`).
-local STEP_RANK: int = 1;
+STEP_RANK = 1;
 
 /// Record field step tag (`.field`).
-local STEP_FIELD: int = 2;
+STEP_FIELD = 2;
 
 /// Generation step tag (`gen(t)`).
-local STEP_GEN: int = 3;
+STEP_GEN = 3;
 
 /// Emit-site rank step tag (`site(r)`).
-local STEP_SITE_RANK: int = 4;
+STEP_SITE_RANK = 4;
 
 /// Sequence key step tag (`seq(k)`).
-local STEP_SEQ_KEY: int = 5;
+STEP_SEQ_KEY = 5;
+
+/// Number of arguments per `(step_tag, payload)` pair in key-path builders.
+KP_PAIR_STRIDE = 2;
+
+/// Minimum argument count for `#keyPathOrigin` (`anchor`, `kind`, plus pairs).
+KP_ORIGIN_MIN_ARITY = 3;
+
+/// Exact argument count for `#keyPathShard` (`keypath`, `depth`, `shards`).
+KP_SHARD_ARITY = 3;
+
+/// Index of the third argument (`kind` or `shards`).
+KP_ARG_IDX_2 = 2;
+
+/// Minimum tuple length for `#keyPathParent` extraction.
+KP_PARENT_MIN_ELEMS = 2;
+
+/// BLAKE3 domain tag for key-path shard hashing.
+KP_SHARD_HASH_TAG = 0xA1;
+
+/// Number of bytes in a 64-bit little-endian shard hash prefix.
+KP_U64_BYTES = 8;
+
+/// Low-byte mask (`0xFF`).
+KP_BYTE_MASK = 0xFF;
+
+/// Number of bits per byte.
+KP_BITS_PER_BYTE = 8;
 
 /// Extracts a signed 64-bit integer from [vid], defaulting to `0`.
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [vid]: [ValId].
-///
-/// ## Returns
-/// `int` result.
 local val_i64_or_zero(va: ValArena, vid: ValId) -> int = match val_get(va, vid) {
   #int(n) -> int_to_i64(n) else #none -> 0,
   _ -> 0,
 };
 
 /// Formats a flat sequence of `(step_kind, step_val)` pairs into `"[...]"` (`format_step_pairs`).
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [interner]: [OptInterner].
-/// - [pairs]: Array of [ValId].
-/// - [prim]: [Prim].
-///
-/// ## Returns
-/// [#ok] carrying ` text: Utf8String, `, or [#err] carrying `err: KernelError`.
 local format_step_pairs(va: ValArena, interner: OptInterner, pairs: [ValId], prim: Prim) -> #ok(
   text: Utf8String,
 )
@@ -117,7 +128,7 @@ local format_step_pairs(va: ValArena, interner: OptInterner, pairs: [ValId], pri
           format_value_diag(va, arg, it)
         };
         out' = out ++ sep ++ piece;
-        idx' = idx + 2;
+        idx' = idx + KP_PAIR_STRIDE;
       },
       _ -> {
         ok' = false;
@@ -128,15 +139,6 @@ local format_step_pairs(va: ValArena, interner: OptInterner, pairs: [ValId], pri
 }
 
 /// Materializes slice `args[skip..]` via `materialize_value`.
-///
-/// ## Params
-/// - [s]: [EvalSession].
-/// - [h]: [EvalHooks].
-/// - [args]: Array of [ValId].
-/// - [skip]: `int`.
-///
-/// ## Returns
-/// `#ok( s: EvalSession, vals: [ValId], ) | #brk(s: EvalSession, brk: EvalBreak)` result.
 local materialize_tail(s: EvalSession, h: EvalHooks, args: [ValId], skip: int) -> #ok(
   s: EvalSession,
   vals: [ValId],
@@ -167,16 +169,8 @@ local materialize_tail(s: EvalSession, h: EvalHooks, args: [ValId], skip: int) -
 }
 
 /// Evaluates `Prim::KeypathShow` (`keypath_prims.rs::eval_keypath_show`).
-///
-/// ## Params
-/// - [s]: [EvalSession].
-/// - [h]: [EvalHooks].
-/// - [args]: Array of [ValId].
-///
-/// ## Returns
-/// [EvalBreakValRes] result.
 local eval_keypath_show(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakValRes = if args.len == 0
-  || (args.len - 1) mod 2 != 0 { #brk(s, #err(#arityMismatch(1, args.len))) } else {
+  || (args.len - 1) mod KP_PAIR_STRIDE != 0 { #brk(s, #err(#arityMismatch(1, args.len))) } else {
   match materialize_tail(s, h, args, 1) {
     #brk(s1, b) -> #brk(s1, b),
     #ok(s1, pairs) -> match format_step_pairs(s1.store.vals, s1.interner, pairs, #keypathShow) {
@@ -190,21 +184,16 @@ local eval_keypath_show(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBrea
 };
 
 /// Evaluates `Prim::KeypathOrigin` (`keypath_prims.rs::eval_keypath_origin`).
-///
-/// ## Params
-/// - [s]: [EvalSession].
-/// - [h]: [EvalHooks].
-/// - [args]: Array of [ValId].
-///
-/// ## Returns
-/// [EvalBreakValRes] result.
-local eval_keypath_origin(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakValRes = if args.len < 3
-  || (args.len - 3) mod 2 != 0 { #brk(s, #err(#arityMismatch(3, args.len))) } else {
+local eval_keypath_origin(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakValRes = if args.len
+  < KP_ORIGIN_MIN_ARITY
+  || (args.len - KP_ORIGIN_MIN_ARITY) mod KP_PAIR_STRIDE != 0 {
+  #brk(s, #err(#arityMismatch(KP_ORIGIN_MIN_ARITY, args.len)))
+} else {
   val = args[0] else #outOfBounds -> ValId(raw: 0);
   anchor_v = args[1] else #outOfBounds -> ValId(raw: 0);
-  kind_v = args[2] else #outOfBounds -> ValId(raw: 0);
+  kind_v = args[KP_ARG_IDX_2] else #outOfBounds -> ValId(raw: 0);
   match (val_get(s.store.vals, anchor_v), val_get(s.store.vals, kind_v)) {
-    (#str(anchor), #str(kind_raw)) -> match materialize_tail(s, h, args, 3) {
+    (#str(anchor), #str(kind_raw)) -> match materialize_tail(s, h, args, KP_ORIGIN_MIN_ARITY) {
       #brk(s1, b) -> #brk(s1, b),
       #ok(s1, pairs) -> match format_step_pairs(s1.store.vals, s1.interner, pairs, #keypathOrigin) {
         #err(e) -> #brk(s1, #err(e)),
@@ -223,42 +212,26 @@ local eval_keypath_origin(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBr
 };
 
 /// Evaluates `Prim::KeypathOriginShow` (`keypath_prims.rs::eval_keypath_origin_show`).
-///
-/// ## Params
-/// - [s]: [EvalSession].
-/// - [args]: Array of [ValId].
-///
-/// ## Returns
-/// [EvalBreakValRes] result.
 local eval_keypath_origin_show(s: EvalSession, args: [ValId]) -> EvalBreakValRes = if args.len != 1 {
   #brk(s, #err(#typeMismatch(#keypathOriginShow)))
 } else {
   origin = args[0] else #outOfBounds -> ValId(raw: 0);
   if val_is_atom(s.store.vals, origin) { #ok(s, origin) } else {
     match val_get(s.store.vals, origin) {
-      #tuple(elems) -> if elems.len >= 2 { #ok(s, elems[0] else #outOfBounds -> ValId(raw: 0)) } else {
-        #brk(s, #err(#typeMismatch(#keypathOriginShow)))
-      },
+      #tuple(elems) -> if elems.len >= KP_PARENT_MIN_ELEMS {
+        #ok(s, elems[0] else #outOfBounds -> ValId(raw: 0))
+      } else { #brk(s, #err(#typeMismatch(#keypathOriginShow))) },
       _ -> #brk(s, #err(#typeMismatch(#keypathOriginShow))),
     }
   }
 };
 
 /// Evaluates `Prim::KeypathShard` (`keypath_prims.rs::eval_keypath_shard`).
-///
-/// ## Params
-/// - [s]: [EvalSession].
-/// - [h]: [EvalHooks].
-/// - [args]: Array of [ValId].
-///
-/// ## Returns
-/// [EvalBreakValRes] result.
-local eval_keypath_shard(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakValRes = if args.len != 3 {
-  #brk(s, #err(#typeMismatch(#keypathShard)))
-} else {
+local eval_keypath_shard(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakValRes = if args.len
+  != KP_SHARD_ARITY { #brk(s, #err(#typeMismatch(#keypathShard))) } else {
   kp_raw = args[0] else #outOfBounds -> ValId(raw: 0);
   prefix_v = args[1] else #outOfBounds -> ValId(raw: 0);
-  shard_v = args[2] else #outOfBounds -> ValId(raw: 0);
+  shard_v = args[KP_ARG_IDX_2] else #outOfBounds -> ValId(raw: 0);
   if val_is_atom(s.store.vals, kp_raw) { #ok(s, kp_raw) } else if val_is_atom(s.store.vals, prefix_v) {
     #ok(s, prefix_v)
   } else if val_is_atom(s.store.vals, shard_v) { #ok(s, shard_v) } else {
@@ -280,7 +253,7 @@ local eval_keypath_shard(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBre
                 _ -> [kp],
               };
               keep = if plen < steps.len then plen else steps.len;
-              h0 = hasher_new(#value).write_tag(0xA1).write_u64(keep);
+              h0 = hasher_new(#value).write_tag(KP_SHARD_HASH_TAG).write_u64(keep);
               h_fin = loop i {
                 initial .hh = h0;
                 while i < keep;
@@ -291,8 +264,11 @@ local eval_keypath_shard(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBre
               bs = h_fin.finish.as_bytes;
               raw = loop i {
                 initial .acc = 0;
-                while i < 8;
-                acc' = bitOr(acc, shl(bitAnd(bs[i] else #outOfBounds -> 0, 0xFF), i * 8));
+                while i < KP_U64_BYTES;
+                acc' = bitOr(
+                  acc,
+                  shl(bitAnd(bs[i] else #outOfBounds -> 0, KP_BYTE_MASK), i * KP_BITS_PER_BYTE),
+                );
               }.acc;
               idx = raw mod sc;
               (va1, iv) = val_int(s1.store.vals, int_from_zed(idx));
@@ -307,14 +283,6 @@ local eval_keypath_shard(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBre
 };
 
 /// Formats a vector of path keys `[k0, k1, ...]` into `"[k0, k1, ...]"`.
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [keys]: Array of [ValId].
-/// - [it]: `StringInterner`.
-///
-/// ## Returns
-/// `Utf8String` result.
 local format_val_path(va: ValArena, keys: [ValId], it: StringInterner) -> Utf8String {
   body = loop i {
     initial .out = "[";
@@ -335,13 +303,6 @@ local format_val_path(va: ValArena, keys: [ValId], it: StringInterner) -> Utf8St
 local struct NestedPathFrame { prefix: [ValId], is_map: bool, entries: [FamilyEntry] }
 
 /// Iteratively collects canonical leaf keypaths for a materialized `Family` (`collect_nested_family_paths`).
-///
-/// ## Params
-/// - [s]: [EvalSession].
-/// - [root_entries]: Array of [FamilyEntry].
-///
-/// ## Returns
-/// `(EvalSession, [ValId])` result.
 local collect_nested_family_paths(s: EvalSession, root_entries: [FamilyEntry]) -> (EvalSession, [ValId]) {
   it = if s.interner.has then s.interner.it else interner_new();
   empty_f: [NestedPathFrame] = [];
@@ -390,14 +351,6 @@ local collect_nested_family_paths(s: EvalSession, root_entries: [FamilyEntry]) -
 }
 
 /// Allocates `"[start]" .. "[last]"` string values for contiguous index ranges.
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [start]: `int`.
-/// - [count]: `int`.
-///
-/// ## Returns
-/// `(ValArena, [ValId])` result.
 local make_index_paths(va: ValArena, start: int, count: int) -> (ValArena, [ValId]) {
   st = loop i {
     initial .cur_va = va;
@@ -473,15 +426,6 @@ local eval_keypath_entries(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalB
 };
 
 /// Dispatches `Prim::{KeypathShow, KeypathOrigin, KeypathOriginShow, KeypathShard, KeypathEntries}`.
-///
-/// ## Params
-/// - [s]: [EvalSession].
-/// - [h]: [EvalHooks].
-/// - [prim]: [Prim].
-/// - [args]: Array of [ValId].
-///
-/// ## Returns
-/// [EvalBreakValRes] result.
 eval_keypath_prim(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> EvalBreakValRes = match prim {
   #keypathShow -> eval_keypath_show(s, h, args),
   #keypathOrigin -> eval_keypath_origin(s, h, args),

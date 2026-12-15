@@ -7,6 +7,8 @@ import check.lit.{eval_const_int};
 
 import check.narrow_arith.{ModGuardOutcome, extract_mod_guard, try_narrow_arith_cmp_const};
 
+import check.coll_ops.map_guarantee.{narrow_map_cond};
+
 import check.narrow_core.{
   NarrowCtx,
   apply_guard_1,
@@ -203,6 +205,8 @@ local narrow_expr_step(
       bs = [[(b.lhs, true)], [(b.lhs, false), (b.rhs, true)]];
       (narrow_disj_branches(env, bs, rem_depth, step_fn), stack)
     },
+    #in -> (narrow_map_cond(env, ctx, expr_id, pol), stack),
+    #notIn -> (narrow_map_cond(env, ctx, expr_id, pol), stack),
     other -> match binop_to_raw_cmp(other) {
       #none -> (env, stack),
       raw_op -> (narrow_comparison(env, ctx, raw_op, pol, b.lhs, b.rhs), stack),
@@ -228,6 +232,7 @@ local narrow_expr_step(
       (narrow_disj_branches(env, bs, rem_depth, step_fn), stack)
     }
   },
+  #methodCall(_) -> (narrow_map_cond(env, ctx, expr_id, pol), stack),
   _ -> (env, stack),
 };
 

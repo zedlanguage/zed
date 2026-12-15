@@ -409,7 +409,7 @@ get_pair() -> ((Utf8String) -> Utf8String, (Utf8String) -> Utf8String) = (mysink
     for (label, body) in [
         (
             "display_map_sink",
-            "f(u: Utf8String with taint(#untrusted)) -> Utf8String | #notFound = { local m = { \"k\" -> mysink }; local g = m[\"k\"] else #notFound -> pure_id; g(u) };",
+            "f(u: Utf8String with taint(#untrusted)) -> Utf8String = { local m = { \"k\" -> mysink }; local g = m[\"k\"]; g(u) };",
         ),
         (
             "display_set_sink",

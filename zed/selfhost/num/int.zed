@@ -4,6 +4,8 @@
 //! formatting of `crates/zed-num/src/int.rs`. Division, powers, shifts, and GCD/LCM live in `num.int.ops`;
 //! checked conversions and bounded exponentiation live in `num.int.convert`.
 
+import num.consts.{BITS_64, I64_SIGN_SHIFT};
+
 import num.error.{Ord, int_dec_str, ord_cmp_int, ord_flip, ord_is_eq};
 
 import num.int.bigint.{
@@ -25,10 +27,10 @@ import num.int.bigint_div.{limbs_to_dec};
 DEFAULT_POW_MAX_BITS = 1048576;
 
 /// Minimum signed 64-bit integer ($-2^{63}$).
-I64_MIN = -shl(1, 63);
+I64_MIN = -shl(1, I64_SIGN_SHIFT);
 
 /// Maximum signed 64-bit integer ($2^{63} - 1$).
-I64_MAX = shl(1, 63) - 1;
+I64_MAX = shl(1, I64_SIGN_SHIFT) - 1;
 
 /// Internal canonical storage for [Int].
 ///
@@ -85,12 +87,12 @@ int_from_bigint(neg: bool, limbs: [int]) -> Int {
   if limbs.len == 0 { int_zero() } else {
     bits = limbs_bit_len(limbs);
     // Any magnitude < 63 bits fits in i64; 64-bit magnitude fits iff value == -2^63 (I64_MIN).
-    if bits < 64 {
+    if bits < BITS_64 {
       mag = limbs_to_nonneg(limbs);
       Int(repr: #small(if neg then -mag else mag))
-    } else if neg && bits == 64 {
+    } else if neg && bits == BITS_64 {
       mag = limbs_to_nonneg(limbs);
-      if mag == shl(1, 63) then Int(repr: #small(I64_MIN)) else Int(repr: #big(neg, limbs))
+      if mag == shl(1, I64_SIGN_SHIFT) then Int(repr: #small(I64_MIN)) else Int(repr: #big(neg, limbs))
     } else { Int(repr: #big(neg, limbs)) }
   }
 }

@@ -32,6 +32,9 @@ import span.types.{LineCol};
 
 import diag.text_util.{diag_int_dec, pad_left, repeat_str, str_slice_bytes};
 
+/// Minimum line-number gutter width in columns (`2`).
+local MIN_GUTTER_WIDTH = 2;
+
 /// Line-local underline span metadata for rendering one source line's caret rows.
 ///
 /// ## Fields
@@ -313,7 +316,7 @@ local build_file_group_header(resolved: [ResolvedLabel], file: SourceFile, p: Pa
     cand = match resolved[i] { #outOfBounds -> m, r -> max(m, r.end_line) };
     m' = cand;
   }.m;
-  .gutter_w = max(decimal_digits(max_line), 2);
+  .gutter_w = max(decimal_digits(max_line), MIN_GUTTER_WIDTH);
   // Header arrow targets the first primary label, or the earliest label if none is primary.
   header_loc = loop i {
     initial .loc = match resolved[0] { #outOfBounds -> LineCol(line: 1, col: 1), r -> r.start };

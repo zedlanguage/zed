@@ -18,6 +18,12 @@ import resolve.export_hash_core.{AlphaScope, HashWork, alpha_push_scope, push_hw
 
 import span.types.{span_synthetic};
 
+local TAG_DECL_SPEC = 0x0C;
+
+local TAG_SPEC_LAW = 0x0D;
+
+local TAG_SPEC_ITEM = 0x0E;
+
 /// Hashes `Decl::Interface` (`0x0C`) type parameters and members in Rust's exact reverse order.
 ///
 /// ## Params
@@ -40,7 +46,7 @@ local hash_interface_decl(
   h: FramedHasher,
   work: [HashWork],
 ) -> (AlphaScope, FramedHasher, [HashWork]) {
-  h0 = h.write_tag(0x0C);
+  h0 = h.write_tag(TAG_DECL_SPEC);
   h1 = if include_name then h0.write_str(interner_resolve_or_empty(interner, d.name)) else h0;
   ta0 = alpha_push_scope(ty_alpha);
   w0 = push_hw(work, #hwPopTypeScope);
@@ -100,14 +106,14 @@ hash_spec_decl(
 ) -> (AlphaScope, FramedHasher, [HashWork]) = match decl {
   #declInterface(d) -> hash_interface_decl(arena, d, include_name, interner, ty_alpha, h, work),
   #declLaw(d) -> {
-    h0 = h.write_tag(0x0D);
+    h0 = h.write_tag(TAG_SPEC_LAW);
     h1 = if include_name { h0.write_str(interner_resolve_or_empty(interner, d.name)) } else { h0 };
     r = push_hash_law_body(arena, d.params, d.body, d.proof_expr, h1, work);
     (ty_alpha, r[0], r[1])
   },
   #declProof(d) -> {
     has_nm = match d.name { #none -> false, _ -> true };
-    h0 = h.write_tag(0x0E).write_bool(has_nm);
+    h0 = h.write_tag(TAG_SPEC_ITEM).write_bool(has_nm);
     h1 = match d.name {
       #none -> h0,
       sym -> if include_name { h0.write_str(interner_resolve_or_empty(interner, sym)) } else { h0 },

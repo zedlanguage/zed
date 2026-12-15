@@ -26,6 +26,87 @@ import types.print.tydoc_pool.{TyDocPool, tydoc_pool_group};
 
 import types.print_doc.{DocPrec, DocStackOut, pop_docs, prec_atom, prec_diff, wrap_if};
 
+/// Out-of-bounds fallback sort rank (`255`).
+local PS_RANK_OOB = 255;
+
+/// Sort rank for `#bool` and `#boolLit` (`2`).
+local PS_RANK_BOOL = 2;
+
+/// Sort rank for `#int` (`3`).
+local PS_RANK_INT = 3;
+
+/// Sort rank for `#rat` (`4`).
+local PS_RANK_RAT = 4;
+
+/// Sort rank for `#f16` (`5`).
+local PS_RANK_F16 = 5;
+
+/// Sort rank for `#bf16` (`6`).
+local PS_RANK_BF16 = 6;
+
+/// Sort rank for `#f32` (`7`).
+local PS_RANK_F32 = 7;
+
+/// Sort rank for `#f64` (`8`).
+local PS_RANK_F64 = 8;
+
+/// Sort rank for `#utf8String` (`9`).
+local PS_RANK_STR = 9;
+
+/// Sort rank for `#bytes` (`10`).
+local PS_RANK_BYTES = 10;
+
+/// Sort rank for `#tuple` (`11`).
+local PS_RANK_TUPLE = 11;
+
+/// Sort rank for `#record` (`12`).
+local PS_RANK_RECORD = 12;
+
+/// Sort rank for `#array` (`13`).
+local PS_RANK_ARRAY = 13;
+
+/// Sort rank for `#set` (`14`).
+local PS_RANK_SET = 14;
+
+/// Sort rank for `#morphism` (`15`).
+local PS_RANK_MORPHISM = 15;
+
+/// Sort rank for `#range` (`16`).
+local PS_RANK_RANGE = 16;
+
+/// Sort rank for `#fnTy` (`17`).
+local PS_RANK_FN = 17;
+
+/// Sort rank for `#inter` (`18`).
+local PS_RANK_INTER = 18;
+
+/// Sort rank for `#diff` (`19`).
+local PS_RANK_DIFF = 19;
+
+/// Sort rank for `#neg` (`20`).
+local PS_RANK_NEG = 20;
+
+/// Sort rank for `#union` (`21`).
+local PS_RANK_UNION = 21;
+
+/// Sort rank for `#atom` (`22`).
+local PS_RANK_ATOM = 22;
+
+/// Sort rank for `#atomPayload` (`23`).
+local PS_RANK_ATOM_PAYLOAD = 23;
+
+/// Sort rank for `#anyAtom` (`24`).
+local PS_RANK_ANY_ATOM = 24;
+
+/// Sort rank for `#any` (`25`).
+local PS_RANK_ANY = 25;
+
+/// Sort rank for `#mu` (`26`).
+local PS_RANK_MU = 26;
+
+/// Sort rank for `#muVar` (`27`).
+local PS_RANK_MU_VAR = 27;
+
 /// Structured secondary sort key within a single [node_sort_rank] bucket.
 ///
 /// ## Variants
@@ -71,33 +152,38 @@ cmp_doc_lex(pool: TyDocPool, a: int, b: int) -> int = doc_cmp_lex(pool, a, b);
 /// ## Returns
 /// Integer rank matching Rust `node_sort_rank`.
 local node_sort_rank(arena: TypeArena, id: int) -> int = match arena.nodes[id] {
-  #outOfBounds -> 255,
+  #outOfBounds -> PS_RANK_OOB,
   #never -> 0,
   #unit -> 1,
-  #bool -> 2,
-  #boolLit(_) -> 2,
-  #int(_) -> 3,
-  #rat -> 4,
-  #float(fd) -> match fd.kind { #f16 -> 5, #bf16 -> 6, #f32 -> 7, #f64 -> 8 },
-  #utf8String -> 9,
-  #bytes -> 10,
-  #tuple(_) -> 11,
-  #record(_) -> 12,
-  #array(_, _) -> 13,
-  #set(_) -> 14,
-  #morphism(_, _, _, _) -> 15,
-  #range(_, _) -> 16,
-  #fnTy(_, _) -> 17,
-  #inter(_) -> 18,
-  #diff(_, _) -> 19,
-  #neg(_) -> 20,
-  #union(_) -> 21,
-  #atom(_) -> 22,
-  #atomPayload(_, _) -> 23,
-  #anyAtom -> 24,
-  #any -> 25,
-  #mu(_, _) -> 26,
-  #muVar(_) -> 27,
+  #bool -> PS_RANK_BOOL,
+  #boolLit(_) -> PS_RANK_BOOL,
+  #int(_) -> PS_RANK_INT,
+  #rat -> PS_RANK_RAT,
+  #float(fd) -> match fd.kind {
+    #f16 -> PS_RANK_F16,
+    #bf16 -> PS_RANK_BF16,
+    #f32 -> PS_RANK_F32,
+    #f64 -> PS_RANK_F64,
+  },
+  #utf8String -> PS_RANK_STR,
+  #bytes -> PS_RANK_BYTES,
+  #tuple(_) -> PS_RANK_TUPLE,
+  #record(_) -> PS_RANK_RECORD,
+  #array(_, _) -> PS_RANK_ARRAY,
+  #set(_) -> PS_RANK_SET,
+  #morphism(_, _, _, _) -> PS_RANK_MORPHISM,
+  #range(_, _) -> PS_RANK_RANGE,
+  #fnTy(_, _) -> PS_RANK_FN,
+  #inter(_) -> PS_RANK_INTER,
+  #diff(_, _) -> PS_RANK_DIFF,
+  #neg(_) -> PS_RANK_NEG,
+  #union(_) -> PS_RANK_UNION,
+  #atom(_) -> PS_RANK_ATOM,
+  #atomPayload(_, _) -> PS_RANK_ATOM_PAYLOAD,
+  #anyAtom -> PS_RANK_ANY_ATOM,
+  #any -> PS_RANK_ANY,
+  #mu(_, _) -> PS_RANK_MU,
+  #muVar(_) -> PS_RANK_MU_VAR,
 };
 
 /// Computes `(bucket_index, SortKey)` for member `TypeId` [id] (`bucket_index` in `0..=28`).

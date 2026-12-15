@@ -12,6 +12,60 @@ import hash.hasher.{Hasher, hasher_new};
 
 import verify.codec_int.{int_to_signed_le_minimal};
 
+/// Named constant `PKH_OP_MOD_EUCLID`.
+local PKH_OP_MOD_EUCLID = 4;
+
+/// Named constant `PKH_OP_EQ`.
+local PKH_OP_EQ = 5;
+
+/// Named constant `PKH_OP_NE`.
+local PKH_OP_NE = 6;
+
+/// Named constant `PKH_OP_LT`.
+local PKH_OP_LT = 7;
+
+/// Named constant `PKH_OP_LE`.
+local PKH_OP_LE = 8;
+
+/// Named constant `PKH_OP_GT`.
+local PKH_OP_GT = 9;
+
+/// Named constant `PKH_OP_GE`.
+local PKH_OP_GE = 10;
+
+/// Named constant `PKH_OP_AND`.
+local PKH_OP_AND = 11;
+
+/// Named constant `PKH_OP_OR`.
+local PKH_OP_OR = 12;
+
+/// Named constant `PKH_OP_IMPLIES`.
+local PKH_OP_IMPLIES = 13;
+
+/// Named constant `PKH_EXPR_VAL`.
+local PKH_EXPR_VAL = 10;
+
+/// Named constant `PKH_EXPR_VAR`.
+local PKH_EXPR_VAR = 11;
+
+/// Named constant `PKH_EXPR_UNARY`.
+local PKH_EXPR_UNARY = 12;
+
+/// Named constant `PKH_EXPR_BINARY`.
+local PKH_EXPR_BINARY = 13;
+
+/// Named constant `PKH_EXPR_ITE`.
+local PKH_EXPR_ITE = 14;
+
+/// Named constant `PKH_EXPR_TUPLE`.
+local PKH_EXPR_TUPLE = 15;
+
+/// Named constant `PKH_EXPR_CALL`.
+local PKH_EXPR_CALL = 16;
+
+/// Named constant `PKH_EXPR_LET`.
+local PKH_EXPR_LET = 17;
+
 /// Framed `Domain::Cert` domain-separation tag for [expr_digest].
 ///
 /// ## Returns
@@ -39,16 +93,16 @@ binop_tag(op: BinOp) -> int = match op {
   #sub -> 1,
   #mul -> 2,
   #divEuclid -> 3,
-  #modEuclid -> 4,
-  #eq -> 5,
-  #ne -> 6,
-  #lt -> 7,
-  #le -> 8,
-  #gt -> 9,
-  #ge -> 10,
-  #and -> 11,
-  #or -> 12,
-  #implies -> 13,
+  #modEuclid -> PKH_OP_MOD_EUCLID,
+  #eq -> PKH_OP_EQ,
+  #ne -> PKH_OP_NE,
+  #lt -> PKH_OP_LT,
+  #le -> PKH_OP_LE,
+  #gt -> PKH_OP_GT,
+  #ge -> PKH_OP_GE,
+  #and -> PKH_OP_AND,
+  #or -> PKH_OP_OR,
+  #implies -> PKH_OP_IMPLIES,
 };
 
 /// Encodes exact integer [n] identically to `num_bigint::BigInt::to_signed_bytes_le()`.
@@ -141,27 +195,30 @@ local hash_val_node(h: Hasher, val: ProofVal, stack: [DigestItem]) -> HashStep =
 /// ## Returns
 /// Updated [HashStep].
 local hash_expr_node(h: Hasher, node: ProofExpr, stack: [DigestItem]) -> HashStep = match node {
-  #val(v) -> HashStep(hasher: h.write_tag(10), stack: stack.push(#val(v))),
-  #var(v) -> HashStep(hasher: h.write_tag(11).write_u64(v.raw), stack:),
-  #unary(u) -> HashStep(hasher: h.write_tag(12).write_tag(unop_tag(u.op)), stack: stack.push(#expr(u.arg))),
+  #val(v) -> HashStep(hasher: h.write_tag(PKH_EXPR_VAL), stack: stack.push(#val(v))),
+  #var(v) -> HashStep(hasher: h.write_tag(PKH_EXPR_VAR).write_u64(v.raw), stack:),
+  #unary(u) -> HashStep(
+    hasher: h.write_tag(PKH_EXPR_UNARY).write_tag(unop_tag(u.op)),
+    stack: stack.push(#expr(u.arg)),
+  ),
   #binary(b) -> HashStep(
-    hasher: h.write_tag(13).write_tag(binop_tag(b.op)),
+    hasher: h.write_tag(PKH_EXPR_BINARY).write_tag(binop_tag(b.op)),
     stack: stack.push(#expr(b.rhs)).push(#expr(b.lhs)),
   ),
   #ifExpr(i) -> {
     s1 = stack.push(#expr(i.else_branch)).push(#expr(i.then_branch)).push(#expr(i.cond));
-    HashStep(hasher: h.write_tag(14), stack: s1)
+    HashStep(hasher: h.write_tag(PKH_EXPR_ITE), stack: s1)
   },
   #tuple(elems) -> HashStep(
-    hasher: h.write_tag(15).write_u64(elems.len),
+    hasher: h.write_tag(PKH_EXPR_TUPLE).write_u64(elems.len),
     stack: push_rev_exprs(elems, stack),
   ),
   #call(c) -> HashStep(
-    hasher: h.write_tag(16).write_u64(c.func.raw).write_u64(c.args.len),
+    hasher: h.write_tag(PKH_EXPR_CALL).write_u64(c.func.raw).write_u64(c.args.len),
     stack: push_rev_exprs(c.args, stack),
   ),
   #letExpr(l) -> HashStep(
-    hasher: h.write_tag(17).write_u64(l.name.raw),
+    hasher: h.write_tag(PKH_EXPR_LET).write_u64(l.name.raw),
     stack: stack.push(#expr(l.body)).push(#expr(l.value)),
   ),
 };

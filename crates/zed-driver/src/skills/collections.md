@@ -9,7 +9,7 @@ accesses return `#outOfBounds`, handled explicitly via `else`.
 ```zed
 update_vec(v: Vec(int)) -> int = {
     v1 = v.push(40);
-    v2 = v1.set(0, 100) else #outOfBounds -> v1;
+    v2: Vec(int) = v1.set(0, 100) else #outOfBounds -> [];
     first = v2[0] else #outOfBounds -> 0;
     miss = v2[99] else #outOfBounds -> 7;
     first + miss + len(v2)
@@ -27,7 +27,7 @@ with `Set(...)`. Missing key lookups return `#notFound`.
 use_map() -> int = {
     m0 = Map((1, 10), (2, 20));
     m1 = m0.set(3, 30);
-    a = m1[2] else #notFound -> 0;
+    a = m1[2];
     b = m1[9] else #notFound -> 5;
     a + b + len(m1)
 };

@@ -8,6 +8,24 @@ import hash.hasher.{FramedHasher};
 
 import types.core_rt.fmt_num.{bool_to_str, int_to_str, join_strs};
 
+/// Facet argument tag for `#int` (`2`).
+local FA_TAG_INT = 2;
+
+/// Facet argument tag for `#atom` (`3`).
+local FA_TAG_ATOM = 3;
+
+/// Facet argument tag for `#str` (`4`).
+local FA_TAG_STR = 4;
+
+/// Facet argument tag for `#latticeElem` (`5`).
+local FA_TAG_LATTICE = 5;
+
+/// Facet argument tag for `#list` (`6`).
+local FA_TAG_LIST = 6;
+
+/// Facet argument tag for `#named` (`7`).
+local FA_TAG_NAMED = 7;
+
 /// One `(key, val)` field entry inside a `#named` [FacetArg].
 ///
 /// ## Fields
@@ -60,12 +78,12 @@ facet_arg_tag(a: FacetArg) -> int[0..=7] {
   match a {
     #unit -> 0,
     #bool(_) -> 1,
-    #int(_) -> 2,
-    #atom(_) -> 3,
-    #str(_) -> 4,
-    #latticeElem(_) -> 5,
-    #list(_) -> 6,
-    #named(_) -> 7,
+    #int(_) -> FA_TAG_INT,
+    #atom(_) -> FA_TAG_ATOM,
+    #str(_) -> FA_TAG_STR,
+    #latticeElem(_) -> FA_TAG_LATTICE,
+    #list(_) -> FA_TAG_LIST,
+    #named(_) -> FA_TAG_NAMED,
   }
 }
 
@@ -375,30 +393,30 @@ facet_arg_write_hash(a: FacetArg, h: FramedHasher) -> FramedHasher {
         stack' = popped.rest;
       },
       #int(n) -> {
-        cur_h' = cur_h.write_tag(2).write_i64(n);
+        cur_h' = cur_h.write_tag(FA_TAG_INT).write_i64(n);
         stack' = popped.rest;
       },
       #atom(s) -> {
-        cur_h' = cur_h.write_tag(3).write_str(s);
+        cur_h' = cur_h.write_tag(FA_TAG_ATOM).write_str(s);
         stack' = popped.rest;
       },
       #str(s) -> {
-        cur_h' = cur_h.write_tag(4).write_str(s);
+        cur_h' = cur_h.write_tag(FA_TAG_STR).write_str(s);
         stack' = popped.rest;
       },
       #latticeElem(e) -> {
-        cur_h' = cur_h.write_tag(5).write_u32(e);
+        cur_h' = cur_h.write_tag(FA_TAG_LATTICE).write_u32(e);
         stack' = popped.rest;
       },
       // A list hashes its length here; its items follow as they are popped.
       #list(items) -> {
-        h1 = cur_h.write_tag(6).write_u64(items.len);
+        h1 = cur_h.write_tag(FA_TAG_LIST).write_u64(items.len);
         cur_h' = h1;
         stack' = push_list_rev(popped.rest, items);
       },
       // Named fields hash their count and all keys here; their values follow as they are popped.
       #named(fields) -> {
-        h1 = cur_h.write_tag(7).write_u64(fields.len);
+        h1 = cur_h.write_tag(FA_TAG_NAMED).write_u64(fields.len);
         out = push_named_rev(h1, popped.rest, fields);
         cur_h' = out.h;
         stack' = out.stack;

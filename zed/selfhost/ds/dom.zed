@@ -50,14 +50,41 @@ struct Dominators {
 /// - [rot]: Left rotation count in `1..64`.
 ///
 /// ## Returns
-/// Updated 64-bit unsigned state in `$[0, 2^{64} - 1]$`.
+/// Updated 64-bit unsigned state in `$[0, 2^{64} - 1]$`. 64-bit Knuth golden-ratio multiplier for graph
+/// fingerprinting.
+local FP_K = 11400714819323198485;
+
+/// Unsigned 64-bit modulus ($2^{64}$).
+local FP_U64_MOD = 18446744073709551616;
+
+/// Unsigned 64-bit bitmask ($2^{64} - 1$).
+local FP_U64_MASK = 18446744073709551615;
+
+/// Bit width of a 64-bit fingerprint word (`64`).
+local FP_U64_BITS = 64;
+
+/// Left rotation for header fingerprint seed (`17`).
+local FP_HEADER_ROT_L = 17;
+
+/// Complementary right rotation for header fingerprint seed (`47`).
+local FP_HEADER_ROT_R = 47;
+
+/// Bit shift packing out-degree into node fingerprint word (`32`).
+local FP_DEG_SHIFT = 32;
+
+/// Mix rotation for per-node fingerprint fold (`27`).
+local FP_NODE_ROT = 27;
+
+/// Mix rotation for per-edge fingerprint fold (`23`).
+local FP_EDGE_ROT = 23;
+
+/// First non-root DFS preorder index in Lengauer-Tarjan (`2`).
+local LT_FIRST_NON_ROOT = 2;
+
 local fp_mix(h: int, val: int, rot: int[1..=63]) -> int {
-  k = 11400714819323198485;
-  u64_mod = 18446744073709551616;
-  u64_mask = 18446744073709551615;
   // Multiply mod 2^64 to match wrapping u64 arithmetic, then rotate left by `rot` within 64 bits.
-  p = bitXor(h, val) * k mod u64_mod;
-  bitOr(bitAnd(shl(p, rot), u64_mask), shr(p, 64 - rot))
+  p = bitXor(h, val) * FP_K mod FP_U64_MOD;
+  bitOr(bitAnd(shl(p, rot), FP_U64_MASK), shr(p, FP_U64_BITS - rot))
 }
 
 /// Computes the exact 64-bit structural fingerprint of [g] matching `graph_fingerprint`.
@@ -72,12 +99,9 @@ local fp_mix(h: int, val: int, rot: int[1..=63]) -> int {
 graph_fingerprint(g: DiGraph) -> int {
   n = digraph_node_count(g);
   e = digraph_edge_count(g);
-  k = 11400714819323198485;
-  u64_mod = 18446744073709551616;
-  u64_mask = 18446744073709551615;
   // Seed: rotate (n * K) left by 17, then mix in the edge count.
-  p0 = n * k mod u64_mod;
-  h0 = bitXor(bitOr(bitAnd(shl(p0, 17), u64_mask), shr(p0, 47)), e);
+  p0 = n * FP_K mod FP_U64_MOD;
+  h0 = bitXor(bitOr(bitAnd(shl(p0, FP_HEADER_ROT_L), FP_U64_MASK), shr(p0, FP_HEADER_ROT_R)), e);
   // Mix every vertex ID, out-degree, and outgoing target sequentially.
   loop u {
     initial .h = h0;
@@ -86,13 +110,13 @@ graph_fingerprint(g: DiGraph) -> int {
     end = g.offsets[u + 1] else #outOfBounds -> start;
     deg = end - start;
     // Pack the vertex id in the low 32 bits and its out-degree in the high 32 bits, as dom.rs does.
-    h1 = fp_mix(h, bitOr(u, shl(deg, 32)), 27);
+    h1 = fp_mix(h, bitOr(u, shl(deg, FP_DEG_SHIFT)), FP_NODE_ROT);
     h' = loop {
       initial idx = start;
       initial .acc = h1;
       while idx < end;
       v = (g.targets[idx] else #outOfBounds -> NodeId(raw: 0)).raw;
-      acc' = fp_mix(acc, v, 23);
+      acc' = fp_mix(acc, v, FP_EDGE_ROT);
       idx' = idx + 1;
     }.acc;
   }.h
@@ -174,7 +198,7 @@ local compute_dfs_preorder(g: DiGraph, entry: NodeId) -> ([int], [NodeId], [int]
 local build_dom_tree_csr(n: int, vertex: [NodeId], idom_dfn: [int]) -> ([int], [int], [NodeId]) {
   // Pass 1: record dense idom[b] and count children per parent in dom_offsets.
   p1 = loop {
-    initial w = 2;
+    initial w = LT_FIRST_NON_ROOT;
     initial .idom = fill_ints(n, -1);
     initial .counts = fill_ints(n + 1, 0);
     while w < vertex.len;
@@ -201,7 +225,7 @@ local build_dom_tree_csr(n: int, vertex: [NodeId], idom_dfn: [int]) -> ([int], [
   // Pass 3: scatter dominator tree children preserving DFS discovery order.
   total_ch = offs[n] else #outOfBounds -> 0;
   children = loop {
-    initial w = 2;
+    initial w = LT_FIRST_NON_ROOT;
     initial .ch = fill_nodes(total_ch, NodeId(raw: 0));
     // Next free child slot per parent, starting at each parent's offset.
     initial cursor = offs.slice(0, n);

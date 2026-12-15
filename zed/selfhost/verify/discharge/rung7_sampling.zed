@@ -13,6 +13,36 @@ import verify.discharge.types.{BinderDomain, ObligationBinder, SymValBinding};
 
 import verify.proof_kernel.expr.{ProofVal};
 
+/// Named constant `R7_U64_BYTES`.
+local R7_U64_BYTES = 8;
+
+/// Named constant `R7_U64_LAST_IDX`.
+local R7_U64_LAST_IDX = 7;
+
+/// Named constant `R7_BYTE_BASE`.
+local R7_BYTE_BASE = 256;
+
+/// Named constant `R7_I64_MAX`.
+local R7_I64_MAX = 9223372036854775807;
+
+/// Named constant `R7_MAG_MASK`.
+local R7_MAG_MASK = 4095;
+
+/// Named constant `R7_CASE_NEG_TWO`.
+local R7_CASE_NEG_TWO = 4;
+
+/// Named constant `R7_SIGN_BIT_SHIFT`.
+local R7_SIGN_BIT_SHIFT = 12;
+
+/// Named constant `R7_SLOT_STRIDE`.
+local R7_SLOT_STRIDE = 16;
+
+/// Named constant `R7_EMIT_HASH_MUL`.
+local R7_EMIT_HASH_MUL = 31;
+
+/// Named constant `R7_U32_MOD`.
+local R7_U32_MOD = 4294967296;
+
 /// Optional sampled value.
 ///
 /// ## Variants
@@ -37,9 +67,9 @@ local blake3_u64(seed: Digest, case_idx: int, slot: int) -> int {
     .write_u32(slot).finish;
   loop i {
     initial .acc = 0;
-    while i < 8;
-    b = d.bytes[7 - i] else #outOfBounds -> 0;
-    acc' = acc * 256 + b;
+    while i < R7_U64_BYTES;
+    b = d.bytes[R7_U64_LAST_IDX - i] else #outOfBounds -> 0;
+    acc' = acc * R7_BYTE_BASE + b;
   }.acc
 }
 
@@ -75,22 +105,23 @@ local sample_leaf(dom: BinderDomain, bits: int, case_idx: int, slot: int) -> Opt
   },
   #bdIntRange(r) -> if r.hi < r.lo { #svNone } else {
     // Bounds outside `i64` fall back to the lower bound, as `to_i64` fails in Rust.
-    lim = 9223372036854775807;
+    lim = R7_I64_MAX;
     fits = r.lo >= -lim - 1 && r.hi <= lim;
     off = bits mod (r.hi - r.lo + 1) else #divByZero -> 0;
     #svSome(#int(if fits then r.lo + off else r.lo))
   },
   #bdInt -> {
-    mag = bitAnd(bits, 4095);
+    mag = bitAnd(bits, R7_MAG_MASK);
     v = if case_idx == 0 then 0 else if case_idx == 1 then 1 else if case_idx == 2 then -1 else if case_idx
-      == 3 then 2 else if case_idx == 4 then -2 else if bitAnd(shr(bits, 12), 1) == 1 then -mag else mag;
+      == 3 then 2 else if case_idx == R7_CASE_NEG_TWO then -2 else if bitAnd(shr(bits, R7_SIGN_BIT_SHIFT), 1)
+      == 1 then -mag else mag;
     #svSome(#int(v))
   },
   #bdParametricShape(spec) -> {
     elems = loop i {
       initial .acc: [ProofVal] = [];
       while i < spec.arity;
-      acc' = acc.push(#int(slot * 16 + i));
+      acc' = acc.push(#int(slot * R7_SLOT_STRIDE + i));
     }.acc;
     #svSome(#tuple(elems))
   },
@@ -135,7 +166,7 @@ local sample_deterministic_val(
             while j < elems.len;
             i = elems.len - 1 - j;
             d: BinderDomain = elems[i] else #outOfBounds -> #bdBool;
-            acc' = acc.push(#ssEmit(d, (slot * 31 + i + 1) mod 4294967296));
+            acc' = acc.push(#ssEmit(d, (slot * R7_EMIT_HASH_MUL + i + 1) mod R7_U32_MOD));
           }.acc;
           stack' = kids;
         },

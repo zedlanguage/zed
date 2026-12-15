@@ -1,0 +1,444 @@
+//! S0 compile-time constant-map value tracking and folding for `MixEngine`
+//! (`zed/selfhost/stage/mix/map_fold.zed`).
+//!
+//! Mirrors: crates/zed-stage/src/mix/map_fold.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
+
+import ds.id.{set_int};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner, interner_intern};
+
+import span.types.{Span};
+
+import stage.core_arr.{get_int_or, sat_add_u64};
+
+import stage.core_const.{const_val_mem_bytes, folded_const_edge_fact};
+
+import zir.error.{ZirError};
+
+import stage.mix.types.{
+  MixEngine,
+  StaticConstMap,
+  UndoEntry,
+  mix_budget_charge_mem,
+  mix_budget_charge_work,
+  node_arena_bytes,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.hash_facts_core.{hash_const};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Perceus `RC=1` replacement on `[ConstVal | #none]`.
+local set_opt_const_m(xs: [ConstVal | #none], idx: int, val: ConstVal | #none) -> [ConstVal | #none] = if idx
+  >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Reads settled compile-time constant for [vid], or `#none`.
+local get_const_m(eng: MixEngine, vid: ValueId) -> ConstVal | #none = if vid >= 0
+  && vid < eng.val_consts.len { eng.val_consts[vid] else #outOfBounds -> #none } else { #none };
+
+/// Latches a `ZirError` onto [eng] if none is latched yet.
+local latch_zir_m(eng: MixEngine, err: ZirError) -> MixEngine = match eng.first_err {
+  #none -> eng with { first_err = #stageErr(#invalidZir(err)) },
+  _ -> eng,
+};
+
+/// Records a folded constant [cval] onto [vid] in value tables and `side_table`.
+local record_const_m(eng: MixEngine, vid: ValueId, cval: ConstVal) -> MixEngine {
+  if vid < 0 || vid >= eng.val_map.len { eng } else {
+    vm0 = eng.val_map;
+    vc0 = eng.val_consts;
+    vcm0 = eng.val_const_maps;
+    ul0 = eng.undo_log;
+    eng_e = eng with { val_map = [], val_consts = [], val_const_maps = [], undo_log = [] };
+    prev_val = get_int_or(vm0, vid, -1);
+    prev_const = vc0[vid] else #outOfBounds -> #none;
+    prev_const_map = vcm0[vid] else #outOfBounds -> #none;
+    eng_e with {
+      undo_log = ul0.push(UndoEntry(vid:, prev_val:, prev_const:, prev_const_map:)),
+      val_map = set_int(vm0, vid, -1),
+      val_consts = set_opt_const_m(vc0, vid, cval),
+      val_const_maps = set_opt_const_map(vcm0, vid, #none),
+      side_table = eng_e.side_table.set(vid, #staticConst(cval)),
+    }
+  }
+}
+
+/// Maximum number of entries tracked in a single compile-time `StaticConstMap`.
+local MAX_STATIC_MAP_ENTRIES = 256;
+
+/// Perceus `RC=1` replacement on `[StaticConstMap | #none]`.
+set_opt_const_map(xs: [StaticConstMap | #none], idx: int, val: StaticConstMap | #none) -> [StaticConstMap
+  | #none] = if idx >= 0 && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Returns the tracked compile-time constant map for [vid], or `#none`.
+eng_get_const_map(eng: MixEngine, vid: ValueId) -> StaticConstMap | #none = if vid >= 0
+  && vid < eng.val_const_maps.len { eng.val_const_maps[vid] else #outOfBounds -> #none } else { #none };
+
+/// Binds a compile-time constant map (with optional materialized SSA value) onto [vid].
+eng_bind_const_map_entry(eng: MixEngine, vid: ValueId, val: int, cmap: StaticConstMap) -> MixEngine {
+  if vid < 0 || vid >= eng.val_map.len { eng } else {
+    vm0 = eng.val_map;
+    vc0 = eng.val_consts;
+    vcm0 = eng.val_const_maps;
+    ul0 = eng.undo_log;
+    eng_e = eng with { val_map = [], val_consts = [], val_const_maps = [], undo_log = [] };
+    prev_val = get_int_or(vm0, vid, -1);
+    prev_const = vc0[vid] else #outOfBounds -> #none;
+    prev_const_map = vcm0[vid] else #outOfBounds -> #none;
+    eng_e with {
+      undo_log = ul0.push(UndoEntry(vid:, prev_val:, prev_const:, prev_const_map:)),
+      val_map = set_int(vm0, vid, val),
+      val_consts = set_opt_const_m(vc0, vid, #none),
+      val_const_maps = set_opt_const_map(vcm0, vid, cmap),
+    }
+  }
+}
+
+/// Records a lazily-materialized compile-time constant map onto [vid].
+eng_record_const_map(
+  eng: MixEngine,
+  vid: ValueId,
+  cmap: StaticConstMap,
+) -> MixEngine = eng_bind_const_map_entry(eng, vid, -1, cmap);
+
+/// Propagates a constant or constant-map binding from [fv] onto region parameter [op] -> [np].
+eng_bind_prop_param(eng: MixEngine, op: ValueId, np: ValueId, fv: ValueId) -> MixEngine {
+  match eng_get_const_map(eng, fv) {
+    #none -> {
+      if op < 0 || op >= eng.val_map.len { eng } else {
+        vm0 = eng.val_map;
+        vc0 = eng.val_consts;
+        vcm0 = eng.val_const_maps;
+        ul0 = eng.undo_log;
+        cval = get_const_m(eng, fv);
+        eng_e = eng with { val_map = [], val_consts = [], val_const_maps = [], undo_log = [] };
+        prev_val = get_int_or(vm0, op, -1);
+        prev_const = vc0[op] else #outOfBounds -> #none;
+        prev_const_map = vcm0[op] else #outOfBounds -> #none;
+        eng_e with {
+          undo_log = ul0.push(UndoEntry(vid: op, prev_val:, prev_const:, prev_const_map:)),
+          val_map = set_int(vm0, op, np),
+          val_consts = set_opt_const_m(vc0, op, cval),
+          val_const_maps = set_opt_const_map(vcm0, op, #none),
+        }
+      }
+    },
+    cmap -> eng_bind_const_map_entry(eng, op, np, cmap),
+  }
+}
+
+/// Returns `true` when [cval] is a scalar key whose canonical hash matches `zed-kernel` map equality.
+is_foldable_map_key(cval: ConstVal) -> bool = match cval {
+  #unit -> true,
+  #bool(_) -> true,
+  #int(_) -> true,
+  #rat(_) -> true,
+  #str(_) -> true,
+  #bytes(_) -> true,
+  #atom(_) -> true,
+  #f64(_) -> false,
+  #f32(_) -> false,
+};
+
+/// Computes the canonical hex digest key for [cval] inside a [StaticConstMap].
+local map_key_hex(cval: ConstVal, interner: StringInterner) -> Utf8String = hash_const(
+  hasher_new(#zir),
+  cval,
+  interner,
+).finish.to_hex;
+
+/// Constructs an empty [StaticConstMap].
+static_const_map_empty() -> StaticConstMap = StaticConstMap(entries: [], index: Map());
+
+/// Inserts or overwrites `(key, val)` in [cmap], returning `#none` if `MAX_STATIC_MAP_ENTRIES` is exceeded.
+static_const_map_set(
+  cmap: StaticConstMap,
+  key: ConstVal,
+  val: ConstVal,
+  interner: StringInterner,
+) -> StaticConstMap | #none {
+  kh = map_key_hex(key, interner);
+  match cmap.index.get(kh) {
+    #notFound -> if cmap.entries.len >= MAX_STATIC_MAP_ENTRIES { #none } else {
+      idx = cmap.entries.len;
+      StaticConstMap(entries: cmap.entries.push((key, val)), index: cmap.index.set(kh, idx))
+    },
+    idx -> {
+      ents = cmap.entries.set(idx, (key, val)) else #outOfBounds -> cmap.entries;
+      StaticConstMap(entries: ents, index: cmap.index)
+    },
+  }
+}
+
+/// Removes [key] from [cmap] using swap-remove to preserve `O(1)` lookup.
+static_const_map_remove(cmap: StaticConstMap, key: ConstVal, interner: StringInterner) -> StaticConstMap {
+  kh = map_key_hex(key, interner);
+  match cmap.index.get(kh) {
+    #notFound -> cmap,
+    idx -> {
+      idx2 = cmap.index.remove(kh);
+      last_i = cmap.entries.len - 1;
+      if idx == last_i {
+        (ents2, _) = cmap.entries.pop() else #empty -> ([], (#unit, #unit));
+        StaticConstMap(entries: ents2, index: idx2)
+      } else {
+        (ents1, last_pair) = cmap.entries.pop() else #empty -> ([], (#unit, #unit));
+        ents2 = ents1.set(idx, last_pair) else #outOfBounds -> ents1;
+        moved_kh = map_key_hex(last_pair[0], interner);
+        StaticConstMap(entries: ents2, index: idx2.set(moved_kh, idx))
+      }
+    },
+  }
+}
+
+/// Looks up [key] in [cmap], returning `#none` on miss.
+static_const_map_get(cmap: StaticConstMap, key: ConstVal, interner: StringInterner) -> ConstVal
+  | #none = match cmap.index.get(map_key_hex(key, interner)) {
+  #notFound -> #none,
+  idx -> match cmap.entries[idx] { #outOfBounds -> #none, pair -> pair[1] },
+};
+
+/// Returns `true` iff [key] is present in [cmap].
+static_const_map_contains(
+  cmap: StaticConstMap,
+  key: ConstVal,
+  interner: StringInterner,
+) -> bool = match cmap.index.get(map_key_hex(key, interner)) { #notFound -> false, _ -> true };
+
+/// Attempts to fold a `#mapMake`, `#mapSet`, `#mapRemove`, `#mapGet`, `#mapContains`, or `#mapLen` primitive
+/// against tracked [StaticConstMap] bindings.
+eng_try_fold_map_prim(eng: MixEngine, op: PrimOp, old_ins: [ValueId], out0: ValueId) -> (
+  MixEngine,
+  bool,
+) = match op {
+  #mapMake -> fold_map_make(eng, old_ins, out0),
+  #mapSet -> fold_map_set(eng, old_ins, out0),
+  #mapRemove -> fold_map_remove(eng, old_ins, out0),
+  #mapGet -> fold_map_get(eng, old_ins, out0),
+  #mapContains -> fold_map_contains(eng, old_ins, out0),
+  #mapLen -> fold_map_len(eng, old_ins, out0),
+  _ -> (eng, false),
+};
+
+/// Folds `#mapMake(k0, v0, ...)` into a lazy [StaticConstMap] when every key/value is static.
+local fold_map_make(eng: MixEngine, old_ins: [ValueId], out0: ValueId) -> (MixEngine, bool) {
+  if out0 < 0 || old_ins.len mod 2 != 0 || old_ins.len div 2 > MAX_STATIC_MAP_ENTRIES { (eng, false) } else {
+    res = loop {
+      initial i = 0;
+      initial .ok = true;
+      initial .cm = static_const_map_empty();
+      while i < old_ins.len && ok;
+      k_opt = get_const_m(eng, old_ins[i] else #outOfBounds -> -1);
+      v_opt = get_const_m(eng, old_ins[i + 1] else #outOfBounds -> -1);
+      match (k_opt, v_opt) {
+        (#none, _) -> {
+          ok' = false;
+        },
+        (_, #none) -> {
+          ok' = false;
+        },
+        (k, v) -> if !is_foldable_map_key(k) {
+          ok' = false;
+        } else {
+          match static_const_map_set(cm, k, v, eng.interner) {
+            #none -> {
+              ok' = false;
+            },
+            cm2 -> {
+              cm' = cm2;
+            },
+          }
+        },
+      };
+      i' = i + 2;
+    };
+    if !res.ok { (eng, false) } else {
+      (b1, charged) = mix_budget_charge_work(eng.budget, 1);
+      if !charged { (eng with { budget = b1 }, false) } else {
+        (eng_record_const_map(eng with { budget = b1 }, out0, res.cm), true)
+      }
+    }
+  }
+}
+
+/// Folds `#mapSet(m, k, v)` into an updated lazy [StaticConstMap].
+local fold_map_set(eng: MixEngine, old_ins: [ValueId], out0: ValueId) -> (MixEngine, bool) {
+  if out0 < 0 || old_ins.len != 3 { (eng, false) } else {
+    match (
+      eng_get_const_map(eng, old_ins[0] else #outOfBounds -> -1),
+      get_const_m(eng, old_ins[1] else #outOfBounds -> -1),
+      get_const_m(eng, old_ins[2] else #outOfBounds -> -1),
+    ) {
+      (#none, _, _) -> (eng, false),
+      (_, #none, _) -> (eng, false),
+      (_, _, #none) -> (eng, false),
+      (cm, k, v) -> if !is_foldable_map_key(k) { (eng, false) } else {
+        match static_const_map_set(cm, k, v, eng.interner) {
+          #none -> (eng, false),
+          cm2 -> {
+            (b1, charged) = mix_budget_charge_work(eng.budget, 1);
+            if !charged { (eng with { budget = b1 }, false) } else {
+              (eng_record_const_map(eng with { budget = b1 }, out0, cm2), true)
+            }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Folds `#mapRemove(m, k)` into an updated lazy [StaticConstMap].
+local fold_map_remove(eng: MixEngine, old_ins: [ValueId], out0: ValueId) -> (MixEngine, bool) {
+  if out0 < 0 || old_ins.len != 2 { (eng, false) } else {
+    match (
+      eng_get_const_map(eng, old_ins[0] else #outOfBounds -> -1),
+      get_const_m(eng, old_ins[1] else #outOfBounds -> -1),
+    ) {
+      (#none, _) -> (eng, false),
+      (_, #none) -> (eng, false),
+      (cm, k) -> if !is_foldable_map_key(k) { (eng, false) } else {
+        (b1, charged) = mix_budget_charge_work(eng.budget, 1);
+        if !charged { (eng with { budget = b1 }, false) } else {
+          cm2 = static_const_map_remove(cm, k, eng.interner);
+          (eng_record_const_map(eng with { budget = b1 }, out0, cm2), true)
+        }
+      },
+    }
+  }
+}
+
+/// Folds `#mapGet(m, k)` to the stored constant or `#atom("notFound")`.
+local fold_map_get(eng: MixEngine, old_ins: [ValueId], out0: ValueId) -> (MixEngine, bool) {
+  if out0 < 0 || old_ins.len != 2 { (eng, false) } else {
+    match (
+      eng_get_const_map(eng, old_ins[0] else #outOfBounds -> -1),
+      get_const_m(eng, old_ins[1] else #outOfBounds -> -1),
+    ) {
+      (#none, _) -> (eng, false),
+      (_, #none) -> (eng, false),
+      (cm, k) -> if !is_foldable_map_key(k) { (eng, false) } else {
+        (b1, charged) = mix_budget_charge_work(eng.budget, 1);
+        if !charged { (eng with { budget = b1 }, false) } else {
+          (e1, result) = match static_const_map_get(cm, k, eng.interner) {
+            #none -> {
+              (it2, nf) = interner_intern(eng.interner, "notFound");
+              (eng with { interner = it2, budget = b1 }, #atom(nf))
+            },
+            v -> (eng with { budget = b1 }, v),
+          };
+          e2 = e1 with { stats = e1.stats with { folded_values = e1.stats.folded_values + 1 } };
+          (record_const_m(e2, out0, result), true)
+        }
+      },
+    }
+  }
+}
+
+/// Folds `#mapContains(m, k)` to `#bool(present)`.
+local fold_map_contains(eng: MixEngine, old_ins: [ValueId], out0: ValueId) -> (MixEngine, bool) {
+  if out0 < 0 || old_ins.len != 2 { (eng, false) } else {
+    match (
+      eng_get_const_map(eng, old_ins[0] else #outOfBounds -> -1),
+      get_const_m(eng, old_ins[1] else #outOfBounds -> -1),
+    ) {
+      (#none, _) -> (eng, false),
+      (_, #none) -> (eng, false),
+      (cm, k) -> if !is_foldable_map_key(k) { (eng, false) } else {
+        (b1, charged) = mix_budget_charge_work(eng.budget, 1);
+        if !charged { (eng with { budget = b1 }, false) } else {
+          hit = static_const_map_contains(cm, k, eng.interner);
+          e1 = eng with {
+            budget = b1,
+            stats = eng.stats with { folded_values = eng.stats.folded_values + 1 },
+          };
+          (record_const_m(e1, out0, #bool(hit)), true)
+        }
+      },
+    }
+  }
+}
+
+/// Folds `#mapLen(m)` to `#int(entries.len)`.
+local fold_map_len(eng: MixEngine, old_ins: [ValueId], out0: ValueId) -> (MixEngine, bool) {
+  if out0 < 0 || old_ins.len != 1 { (eng, false) } else {
+    match eng_get_const_map(eng, old_ins[0] else #outOfBounds -> -1) {
+      #none -> (eng, false),
+      cm -> {
+        (b1, charged) = mix_budget_charge_work(eng.budget, 1);
+        if !charged { (eng with { budget = b1 }, false) } else {
+          e1 = eng with {
+            budget = b1,
+            stats = eng.stats with { folded_values = eng.stats.folded_values + 1 },
+          };
+          (record_const_m(e1, out0, #int(cm.entries.len)), true)
+        }
+      },
+    }
+  }
+}
+
+/// Emits a single `#constVal` inside [dst_region] for [eng_materialize_const_map].
+local emit_map_const(eng: MixEngine, cval: ConstVal, dst_region: RegionId, span: Span) -> (
+  MixEngine,
+  ValueId,
+) {
+  fact = folded_const_edge_fact(cval, edge_fact_unknown());
+  (b1, _) = mix_budget_charge_mem(eng.budget, sat_add_u64(node_arena_bytes(), const_val_mem_bytes(cval)));
+  e1 = eng with { budget = b1 };
+  match builder_emit_const(e1.builder, dst_region, cval, fact, span) {
+    #err(ze) -> (latch_zir_m(e1, ze), 0),
+    (b2, _, nv) -> (e1 with { builder = b2 }, nv),
+  }
+}
+
+/// Materializes a lazy [StaticConstMap] into a residual `#mapMake` node in [dst_region].
+eng_materialize_const_map(
+  eng0: MixEngine,
+  vid: ValueId,
+  cmap: StaticConstMap,
+  dst_region: RegionId,
+  span: Span,
+) -> (MixEngine, ValueId) {
+  built = loop i {
+    initial .e = eng0;
+    initial .args: [ValueId] = [];
+    while i < cmap.entries.len;
+    pair = cmap.entries[i] else #outOfBounds -> (#unit, #unit);
+    (e1, kv) = emit_map_const(e, pair[0], dst_region, span);
+    (e2, vv) = emit_map_const(e1, pair[1], dst_region, span);
+    e' = e2;
+    args' = args.push(kv).push(vv);
+  };
+  (b1, _) = mix_budget_charge_mem(built.e.budget, node_arena_bytes());
+  e1 = built.e with { budget = b1 };
+  fact = zir_edge_fact(e1.src, vid);
+  match builder_emit_prim(e1.builder, dst_region, #mapMake, built.args, fact, span) {
+    #err(ze) -> (latch_zir_m(e1, ze), 0),
+    (b2, _, nv) -> (e1 with { builder = b2 }, nv),
+  }
+}
+
+/// Resolves [vid] as a materialized value or lazily emits `#mapMake` if bound to a [StaticConstMap].
+eng_materialize_val_or_map(eng: MixEngine, vid: ValueId, dst_region: RegionId, span: Span) -> (
+  MixEngine,
+  ValueId,
+) {
+  mv = get_int_or(eng.val_map, vid, -1);
+  if mv >= 0 { (eng, mv) } else {
+    match eng_get_const_map(eng, vid) {
+      #none -> (eng, 0),
+      cmap -> eng_materialize_const_map(eng, vid, cmap, dst_region, span),
+    }
+  }
+}

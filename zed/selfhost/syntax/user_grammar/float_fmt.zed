@@ -8,7 +8,26 @@
 
 import ds.id.{int_to_str};
 
+import syntax.consts.{
+  DEC_BASE,
+  DEC_MAX_DIGIT,
+  F64_EXP_MASK,
+  F64_FRAC_BITS,
+  F64_FRAC_MASK,
+  F64_HIDDEN_BIT,
+  F64_SUBNORMAL_EMIN,
+  F64_SUBNORMAL_OFFSET,
+  I64_MAX,
+  I64_SIGN_SHIFT,
+  LOG10_2_DEN_1E5,
+  LOG10_2_NUM_1E5,
+};
+
 import syntax.user_grammar.float_ieee.{canonicalize_f64_bits, int_bit_len, pow10};
+
+local DRAGON_FIXED_MIN_EXP = -6;
+
+local DRAGON_FIXED_MAX_EXP = 21;
 
 /// Scaled Dragon4 rational state prior to digit extraction.
 ///
@@ -28,10 +47,10 @@ local struct DragonScaled { r: int, s: int, mp: int, mm: int, k: int }
 /// ## Returns
 /// `(digits_str, exp10)` such that `digits_str` has no trailing zeros.
 local dragon4_f64(bits: int) -> (Utf8String, int) {
-  biased = bitAnd(shr(bits, 52), 0x7FF);
-  frac = bitAnd(bits, 0x000F_FFFF_FFFF_FFFF);
-  m = if biased == 0 then frac else bitOr(0x0010_0000_0000_0000, frac);
-  e2 = if biased == 0 then -1074 else biased - 1075;
+  biased = bitAnd(shr(bits, F64_FRAC_BITS), F64_EXP_MASK);
+  frac = bitAnd(bits, F64_FRAC_MASK);
+  m = if biased == 0 then frac else bitOr(F64_HIDDEN_BIT, frac);
+  e2 = if biased == 0 then F64_SUBNORMAL_EMIN else biased - F64_SUBNORMAL_OFFSET;
   even = bitAnd(m, 1) == 0;
   unequal = biased > 1 && frac == 0;
   (r0, s0, mp0, mm0) = if e2 >= 0 {
@@ -47,7 +66,7 @@ local dragon4_f64(bits: int) -> (Utf8String, int) {
       (shl(m, 1), shl(1, d1), 1, 1)
     } else { (m, 1, 1, 1) }
   };
-  k_est = (e2 + int_bit_len(m) - 1) * 30103 div 100000;
+  k_est = (e2 + int_bit_len(m) - 1) * LOG10_2_NUM_1E5 div LOG10_2_DEN_1E5;
   (r1, s1, mp1, mm1) = if k_est > 0 { (r0, s0 * pow10(k_est), mp0, mm0) } else if k_est < 0 {
     p = pow10(0 - k_est);
     (r0 * p, s0, mp0 * p, mm0 * p)
@@ -74,7 +93,7 @@ local dragon4_scale(r0: int, s0: int, mp0: int, mm0: int, k0: int, even: bool) -
     initial .s = s0;
     initial .k = k0;
     while if even then r0 + mp0 >= s else r0 + mp0 > s;
-    s' = s * 10;
+    s' = s * DEC_BASE;
     k' = k + 1;
   };
   down = loop {
@@ -82,10 +101,10 @@ local dragon4_scale(r0: int, s0: int, mp0: int, mm0: int, k0: int, even: bool) -
     initial .mp = mp0;
     initial .mm = mm0;
     initial .k = up.k;
-    while if even then (r + mp) * 10 < up.s else (r + mp) * 10 <= up.s;
-    r' = r * 10;
-    mp' = mp * 10;
-    mm' = mm * 10;
+    while if even then (r + mp) * DEC_BASE < up.s else (r + mp) * DEC_BASE <= up.s;
+    r' = r * DEC_BASE;
+    mp' = mp * DEC_BASE;
+    mm' = mm * DEC_BASE;
     k' = k - 1;
   };
   DragonScaled(r: down.r, s: up.s, mp: down.mp, mm: down.mm, k: down.k)
@@ -109,11 +128,11 @@ local dragon4_digits(r0: int, s: int, mp0: int, mm0: int, even: bool) -> Utf8Str
   initial .out = "";
   initial done = false;
   while !done;
-  r10 = r * 10;
+  r10 = r * DEC_BASE;
   q = r10 div s else #divByZero -> 0;
   rem = r10 mod s else #divByZero -> 0;
-  mp10 = mp * 10;
-  mm10 = mm * 10;
+  mp10 = mp * DEC_BASE;
+  mm10 = mm * DEC_BASE;
   tc1 = if even then rem <= mm10 else rem < mm10;
   tc2 = if even then rem + mp10 >= s else rem + mp10 > s;
   if !tc1 && !tc2 {
@@ -139,7 +158,10 @@ local dragon4_digits(r0: int, s: int, mp0: int, mm0: int, even: bool) -> Utf8Str
 ///
 /// ## Returns
 /// Single ASCII digit string.
-local digit_char(d: int) -> Utf8String = if d >= 0 && d <= 9 then "0123456789".slice(d, d + 1) else "0";
+local digit_char(d: int) -> Utf8String = if d >= 0 && d <= DEC_MAX_DIGIT then "0123456789".slice(
+  d,
+  d + 1,
+) else "0";
 
 /// Repeats ASCII `"0"` [n] times.
 ///
@@ -165,13 +187,13 @@ local repeat_zeros(n: int) -> Utf8String = loop i {
 /// Canonical decimal string matching Rust `fmt_canon_f64`.
 fmt_canon_f64_bits(bits: int) -> Utf8String {
   u = canonicalize_f64_bits(bits);
-  neg = bitAnd(shr(u, 63), 1) == 1;
-  exp = bitAnd(shr(u, 52), 0x7FF);
-  frac = bitAnd(u, 0x000F_FFFF_FFFF_FFFF);
-  if exp == 0x7FF { if frac != 0 then "nan" else if neg then "-inf" else "inf" } else if exp == 0
+  neg = bitAnd(shr(u, I64_SIGN_SHIFT), 1) == 1;
+  exp = bitAnd(shr(u, F64_FRAC_BITS), F64_EXP_MASK);
+  frac = bitAnd(u, F64_FRAC_MASK);
+  if exp == F64_EXP_MASK { if frac != 0 then "nan" else if neg then "-inf" else "inf" } else if exp == 0
     && frac == 0 { if neg then "-0.0" else "0.0" } else {
     sign = if neg then "-" else "";
-    (ds, e10) = dragon4_f64(bitAnd(u, 0x7FFF_FFFF_FFFF_FFFF));
+    (ds, e10) = dragon4_f64(bitAnd(u, I64_MAX));
     format_dragon_canon(sign, ds, e10)
   }
 }
@@ -187,7 +209,7 @@ fmt_canon_f64_bits(bits: int) -> Utf8String {
 /// Canonical Zed float string.
 local format_dragon_canon(sign: Utf8String, ds: Utf8String, e10: int) -> Utf8String {
   dlen = ds.byte_len;
-  if e10 >= -6 && e10 < 21 {
+  if e10 >= DRAGON_FIXED_MIN_EXP && e10 < DRAGON_FIXED_MAX_EXP {
     if e10 >= 0 {
       int_len = e10 + 1;
       kept = min(int_len, dlen);

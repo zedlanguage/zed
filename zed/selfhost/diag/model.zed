@@ -11,6 +11,12 @@ import span.types.{Span};
 
 import diag.target_blocker.{E_TARGET_BLOCKED, TargetBlocker, target_blocker_stage_as_str};
 
+/// Severity ordering rank for `#note` (`2`).
+local SEV_RANK_NOTE = 2;
+
+/// Severity ordering rank for `#remark` (`3`).
+local SEV_RANK_REMARK = 3;
+
 /// Severity of a compiler diagnostic mirroring `zed_diag::Severity`.
 ///
 /// ## Variants
@@ -106,7 +112,12 @@ severity_as_str(s: Severity) -> Utf8String = match s {
 ///
 /// ## Returns
 /// Integer rank (`0` error, `1` warning, `2` note, `3` remark).
-severity_rank(s: Severity) -> int = match s { #error -> 0, #warning -> 1, #note -> 2, #remark -> 3 };
+severity_rank(s: Severity) -> int = match s {
+  #error -> 0,
+  #warning -> 1,
+  #note -> SEV_RANK_NOTE,
+  #remark -> SEV_RANK_REMARK,
+};
 
 /// Constructs a [DiagCode] from raw string [raw].
 ///

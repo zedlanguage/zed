@@ -4,6 +4,8 @@
 //! Mirrors the transcendental and expansion-evaluation half of
 //! `crates/zed-domains/src/units_affine/bigfloat.rs` line-for-line in pure `SyntaxMode::DotAssign` Zed.
 
+import domains.consts.{I64_MAX, I64_MIN, I64_SIGN_SHIFT};
+
 import domains.units.base_exp.{BaseExpansion, FracFactor};
 
 import domains.units.ext_num.{div_euclid, int_bit_len, int_pow2};
@@ -56,9 +58,9 @@ local max_direct_pow_num() -> int = 1024;
 /// ## Returns
 /// Rounded signed 64-bit integer.
 bf_round_to_i64(x: BigFloat) -> int {
-  i64_max = 9223372036854775807;
-  i64_min = -9223372036854775808;
-  if x.mant == 0 || bf_top_exp(x) < -1 { 0 } else if bf_top_exp(x) >= 63 {
+  i64_max = I64_MAX;
+  i64_min = I64_MIN;
+  if x.mant == 0 || bf_top_exp(x) < -1 { 0 } else if bf_top_exp(x) >= I64_SIGN_SHIFT {
     if x.neg then i64_min else i64_max
   } else {
     mag = if x.exp >= 0 { x.mant * int_pow2(x.exp) } else {

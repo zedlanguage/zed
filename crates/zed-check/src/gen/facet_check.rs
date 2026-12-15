@@ -384,15 +384,8 @@ pub(crate) fn finish_mut_method_call(
         });
     }
     let saved_diags = env.diags.len();
-    let coll_ty = crate::coll_methods::try_check_coll_method(
-        env,
-        inputs.ast,
-        inputs.interner,
-        id,
-        method,
-        &all_args,
-        span,
-    );
+    let coll_ty =
+        crate::coll_methods::try_check_coll_method(env, inputs, id, method, &all_args, span);
     let ret_ty = if let Some(ty) = coll_ty
         && env.diags.len() == saved_diags
     {

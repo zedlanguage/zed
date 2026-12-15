@@ -32,6 +32,30 @@ import zir.stream_ir_validate.{validate_stream_plan};
 
 import zir.arr.{concat_ints, get_int};
 
+/// ASCII `'P'` (`0x50`).
+local ASCII_P = 80;
+
+/// ASCII `'S'` (`0x53`).
+local ASCII_S = 83;
+
+/// ASCII `'T'` (`0x54`).
+local ASCII_T = 84;
+
+/// ASCII `'Z'` (`0x5A`).
+local ASCII_Z = 90;
+
+/// Byte length of the `"ZSTP"` stream codec header.
+local MAGIC_LEN = 4;
+
+/// Maximum stage count accepted in a stream codec frame.
+local MAX_STREAM_STAGE_COUNT = 12;
+
+/// Maximum key count accepted in a stream codec frame.
+local MAX_STREAM_KEY_COUNT = 4;
+
+/// Maximum field count accepted in a stream codec record.
+local MAX_STREAM_FIELD_COUNT = 8;
+
 /// Magic bytes (`"ZSTP"` = `[90, 83, 84, 80]`) identifying a canonical [StreamPlan](stream_ir.zed) binary
 /// payload.
 ///
@@ -128,10 +152,10 @@ local read_one_stage(r: BinReader) -> #ok((BinReader, StreamStage))
 /// ## Returns
 /// `true` iff [hdr] equals `[90, 83, 84, 80]`.
 local is_valid_magic(hdr: [int]) -> bool = hdr.len == 4
-  && get_int(hdr, 0, -1) == 90
-  && get_int(hdr, 1, -1) == 83
-  && get_int(hdr, 2, -1) == 84
-  && get_int(hdr, 3, -1) == 80;
+  && get_int(hdr, 0, -1) == ASCII_Z
+  && get_int(hdr, 1, -1) == ASCII_S
+  && get_int(hdr, 2, -1) == ASCII_T
+  && get_int(hdr, 3, -1) == ASCII_P;
 
 /// Decodes [stage_count] stages sequentially from [r0].
 ///
@@ -200,18 +224,18 @@ local read_outputs(r0: BinReader, out_count: int) -> #ok((BinReader, [StreamStag
 /// `#err(CodecError)`.
 decode_stream_plan(bytes: [int]) -> #ok(StreamPlan) | #err(CodecError) {
   r0 = bin_reader_new(bytes);
-  match bin_reader_read_slice(r0, 4) {
+  match bin_reader_read_slice(r0, MAGIC_LEN) {
     #err(e) -> #err(e),
     (r1, magic) -> if !is_valid_magic(magic) { #err(#invalidMagic) } else {
       match bin_reader_read_u16(r1) {
         #err(e) -> #err(e),
         (r2, version) -> if version != stream_codec_version() { #err(#unsupportedVersion(version)) } else {
           // Anti-OOM stage count check (>= 12 bytes per encoded StreamStage).
-          match bin_reader_read_count(r2, 12) {
+          match bin_reader_read_count(r2, MAX_STREAM_STAGE_COUNT) {
             #err(e) -> #err(e),
             (r3, stage_count) -> match read_stages(r3, stage_count) {
               #err(e) -> #err(e),
-              #ok((r4, stages)) -> match bin_reader_read_count(r4, 4) {
+              #ok((r4, stages)) -> match bin_reader_read_count(r4, MAX_STREAM_KEY_COUNT) {
                 #err(e) -> #err(e),
                 (r5, out_count) -> match read_outputs(r5, out_count) {
                   #err(e) -> #err(e),
@@ -295,7 +319,7 @@ write_stream_plans(out: [int], plans: [StreamPlan]) -> [int] {
 /// ## Returns
 /// `#ok((next_reader, plans))` or `#err(CodecError)`.
 read_stream_plans(r: BinReader) -> #ok((BinReader, [StreamPlan]))
-  | #err(CodecError) = match bin_reader_read_count(r, 8) {
+  | #err(CodecError) = match bin_reader_read_count(r, MAX_STREAM_FIELD_COUNT) {
   #err(e) -> #err(e),
   (r1, count) -> {
     (r_fin, plans, err_fin) = loop i {

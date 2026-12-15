@@ -129,7 +129,7 @@ enter_zir_block(
   (ctx, w3)
 }
 
-/// Dispatches a [DiscardGuardStep] inside `lower_expr`.
+/// Dispatches a `DiscardGuardStep` inside `lower_expr`.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_discard.rs::run_discard_guard_step`.
 run_discard_guard_step(ctx: ZirLowerer, step: DiscardGuardStep, work: [LowerStep], vals: [ValueId]) -> (

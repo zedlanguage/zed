@@ -5,11 +5,12 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Args;
 use zed_driver::{LivePatchCap, LspSessionConfig, LspWorkspaceSession, PortCaps};
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_span::FileId;
 use zed_syntax::{
     CANON_LINE_WIDTH, SyntaxMode, format_source_canonical_with_mode, reflow_comment_at_cursor,
@@ -24,6 +25,9 @@ use crate::lsp_session_rpc::{
     begin_rpc_response, dispatch_session_request, extract_position, json_rpc_error,
     json_rpc_null_result, write_live_evolve_experimental, write_semantic_capabilities,
     write_text_edit,
+};
+use crate::lsp_workspace::{
+    discover_roots_for_doc_uri, extract_workspace_roots, load_workspace_roots,
 };
 
 /// CLI arguments for `zedc lsp`.
@@ -74,9 +78,10 @@ pub(crate) fn cmd_lsp(args: LspArgs) -> Result<String> {
     Ok(String::new())
 }
 
-/// Stateful LSP session handling framed JSON-RPC 2.0 requests and notifications.
+/// Stateful stdio JSON-RPC 2.0 LSP server.
 pub struct LspServer {
     docs: FastHashMap<String, String>,
+    scanned_roots: FastHashSet<PathBuf>,
     session: LspWorkspaceSession,
     default_max_width: usize,
     syntax_mode: SyntaxMode,
@@ -94,6 +99,7 @@ impl LspServer {
         };
         Self {
             docs: FastHashMap::default(),
+            scanned_roots: FastHashSet::default(),
             session: LspWorkspaceSession::new(cfg),
             default_max_width: default_max_width.max(20),
             syntax_mode,
@@ -120,8 +126,7 @@ impl LspServer {
         &mut self.session
     }
 
-    /// Processes a single JSON-RPC 2.0 payload, returning an optional JSON response
-    /// (`None` for notifications such as `didOpen`, `didChange`, `didClose`, `exit`).
+    /// Processes a single JSON-RPC 2.0 payload; returns `None` for notifications.
     pub fn handle_message(&mut self, payload: &str) -> Option<String> {
         let root = match parse_json(payload) {
             Ok(v) => v,
@@ -142,6 +147,16 @@ impl LspServer {
             self.shutdown_requested = true;
             return Some(json_rpc_null_result(&req_id));
         }
+        if method == "initialize" {
+            let roots = extract_workspace_roots(params);
+            load_workspace_roots(
+                &roots,
+                &mut self.scanned_roots,
+                &mut self.docs,
+                &mut self.session,
+            );
+            return Some(self.build_initialize_response(&req_id));
+        }
         if let Some(resp) =
             dispatch_session_request(&mut self.session, &self.docs, &req_id, method, params)
         {
@@ -150,9 +165,7 @@ impl LspServer {
         Some(self.dispatch_readonly_request(&req_id, method, params))
     }
 
-    /// Processes a read-only JSON-RPC 2.0 request (`zed/reflowComment`,
-    /// `textDocument/onTypeFormatting`, `textDocument/formatting`, `initialize`)
-    /// without mutating server state (used by scaling benchmarks).
+    /// Processes a read-only JSON-RPC 2.0 request without mutating server state.
     #[must_use]
     pub fn handle_readonly_request(&self, payload: &str) -> String {
         let root = match parse_json(payload) {
@@ -180,14 +193,18 @@ impl LspServer {
                     && let Some(text) = td.get("text").and_then(JsonVal::as_str)
                 {
                     self.docs.insert(uri.to_owned(), text.to_owned());
+                    let roots = discover_roots_for_doc_uri(uri);
+                    load_workspace_roots(
+                        &roots,
+                        &mut self.scanned_roots,
+                        &mut self.docs,
+                        &mut self.session,
+                    );
                 }
             }
             "textDocument/didChange" => self.apply_did_change(params),
             "textDocument/didClose" => {
-                if let Some(uri) = params
-                    .and_then(|p| p.get("textDocument"))
-                    .and_then(|td| td.get("uri"))
-                    .and_then(JsonVal::as_str)
+                if let Some(uri) = params.and_then(|p| p.get("textDocument")?.get("uri")?.as_str())
                 {
                     self.docs.remove(uri);
                     let _ = self.session.close_unit(uri);
@@ -201,11 +218,7 @@ impl LspServer {
         let Some(p) = params else {
             return;
         };
-        let Some(uri) = p
-            .get("textDocument")
-            .and_then(|td| td.get("uri"))
-            .and_then(JsonVal::as_str)
-        else {
+        let Some(uri) = p.get("textDocument").and_then(|td| td.get("uri")?.as_str()) else {
             return;
         };
         let Some(changes) = p.get("contentChanges").and_then(JsonVal::as_arr) else {
@@ -395,8 +408,7 @@ pub(crate) fn reflow_comment_for_lsp(
             && line_span_at(source, edit.start_line).is_some_and(|s| s.is_crlf));
     let eol = if is_crlf { "\r\n" } else { "\n" };
 
-    // Preserve a single trailing space when the user just pressed Spacebar at
-    // the end of the active paragraph so live typing never eats spaces.
+    // Preserve a trailing space when the user just pressed Spacebar at paragraph end.
     let trimmed_cur_scalars = cur_span.text.trim_end_matches([' ', '\t']).chars().count();
     let emitted_lines = edit.replacement.bytes().filter(|&b| b == b'\n').count() + 1;
     let last_emitted_line = edit.start_line + emitted_lines - 1;
@@ -447,9 +459,7 @@ pub(crate) fn reflow_comment_for_lsp(
     })
 }
 
-/// Runs the stdio LSP framing loop. Returns `Ok(true)` on clean exit
-/// (`shutdown` -> `exit`, EOF, or `--once`), and `Ok(false)` if `exit` arrived
-/// before `shutdown`.
+/// Runs the stdio LSP framing loop; returns `Ok(true)` on clean exit.
 pub(crate) fn serve_lsp_io(
     reader: &mut dyn BufRead,
     writer: &mut dyn Write,

@@ -13,6 +13,24 @@ import resolve.deps.sort.{binary_search_int, sort_dedup_ints};
 
 import resolve.model.{DefId, OverloadSetId};
 
+local OV_U32_MASK = 4294967295;
+
+local OV_U32_BITS = 32;
+
+local OV_FNV1A_64_PRIME = 1099511628211;
+
+local OV_MIX_HI = 2654435769;
+
+local OV_MIX_LO = 2135587861;
+
+local OV_ROT_L = 13;
+
+local OV_ROT_R = 51;
+
+local OV_SEED_HI = 3421674724;
+
+local OV_SEED_LO = 2216829733;
+
 /// One append-only sorted candidate chain paired with running prefix hashes.
 ///
 /// ## Fields
@@ -58,7 +76,7 @@ struct OverloadInterner {
 ///
 /// ## Returns
 /// 64-bit mask constant.
-local u64_mask() -> int = bitOr(shl(4294967295, 32), 4294967295);
+local u64_mask() -> int = bitOr(shl(OV_U32_MASK, OV_U32_BITS), OV_U32_MASK);
 
 /// Mixes raw `DefId` [def_raw] into 64-bit rolling hash [acc] matching `mix_def_hash`.
 ///
@@ -71,20 +89,20 @@ local u64_mask() -> int = bitOr(shl(4294967295, 32), 4294967295);
 local mix_def_hash(acc: int, def_raw: int) -> int {
   m = u64_mask();
   // Exact constants from `crates/zed-resolve/src/overload.rs`: FNV prime & Fibonacci mix.
-  hash_prime = 1099511628211;
-  hash_mix = bitOr(shl(2654435769, 32), 2135587861);
+  hash_prime = OV_FNV1A_64_PRIME;
+  hash_mix = bitOr(shl(OV_MIX_HI, OV_U32_BITS), OV_MIX_LO);
   prod = bitAnd(def_raw * hash_mix, m);
   x = bitXor(acc, prod);
   p = bitAnd(x * hash_prime, m);
   // Rotate left 13 bits within 64-bit unsigned lane.
-  bitAnd(bitOr(shl(p, 13), shr(p, 51)), m)
+  bitAnd(bitOr(shl(p, OV_ROT_L), shr(p, OV_ROT_R)), m)
 }
 
 /// Returns the initial FNV-1a 64-bit seed matching `HASH_SEED` (`0xcbf29ce484222325`).
 ///
 /// ## Returns
 /// 64-bit seed word.
-local hash_seed() -> int = bitOr(shl(3421674724, 32), 2216829733);
+local hash_seed() -> int = bitOr(shl(OV_SEED_HI, OV_U32_BITS), OV_SEED_LO);
 
 /// Hashes a sorted slice of raw `DefId`s using [mix_def_hash].
 ///

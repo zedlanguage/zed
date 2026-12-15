@@ -37,11 +37,17 @@ import verify.linear.{FarkasCert, FarkasStep, LinearIneq, LinearProblem, LinearT
 
 import zir.arr.{get_int};
 
+/// Named constant `CCE_CERT_MAGIC`.
+local cce_cert_magic() -> [int] = [90, 69, 68, 86, 67, 69, 82, 84];
+
+/// Named constant `CCE_ROLE_VEC_MERGER`.
+local CCE_ROLE_VEC_MERGER = 4;
+
 /// Leading 8-byte ASCII magic (`b"ZEDVCERT"`) of every encoded certificate.
 ///
 /// ## Returns
 /// `[90, 69, 68, 86, 67, 69, 82, 84]`.
-cert_magic() -> [int] = [90, 69, 68, 86, 67, 69, 82, 84];
+cert_magic() -> [int] = cce_cert_magic();
 
 /// Kind tag (`1`) of an encoded [VerifyCert].
 ///
@@ -99,7 +105,7 @@ builder_tag(kind: BuilderKind) -> int = match kind {
   #merger -> 1,
   #dictMerger -> 2,
   #groupMerger -> 3,
-  #vecMerger -> 4,
+  #vecMerger -> CCE_ROLE_VEC_MERGER,
 };
 
 /// Writes a varint-counted sequence of `u32` node ids onto [w].

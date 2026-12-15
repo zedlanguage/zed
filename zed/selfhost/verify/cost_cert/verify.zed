@@ -39,6 +39,39 @@ import hash.digest.{Digest, digest_eq};
 
 import verify.codec_int.{safe_shl};
 
+/// Named constant `CCV_UTF8_ASCII_LIM`.
+local CCV_UTF8_ASCII_LIM = 128;
+
+/// Named constant `CCV_UTF8_2B_LIM`.
+local CCV_UTF8_2B_LIM = 224;
+
+/// Named constant `CCV_UTF8_3B_LIM`.
+local CCV_UTF8_3B_LIM = 240;
+
+/// Named constant `CCV_UTF8_2B_MASK`.
+local CCV_UTF8_2B_MASK = 31;
+
+/// Named constant `CCV_UTF8_3B_MASK`.
+local CCV_UTF8_3B_MASK = 15;
+
+/// Named constant `CCV_UTF8_4B_MASK`.
+local CCV_UTF8_4B_MASK = 7;
+
+/// Named constant `CCV_UTF8_PAYLOAD_MASK`.
+local CCV_UTF8_PAYLOAD_MASK = 63;
+
+/// Named constant `CCV_UTF8_SHIFT_6`.
+local CCV_UTF8_SHIFT_6 = 6;
+
+/// Named constant `CCV_UTF8_SHIFT_12`.
+local CCV_UTF8_SHIFT_12 = 12;
+
+/// Named constant `CCV_UTF8_SHIFT_18`.
+local CCV_UTF8_SHIFT_18 = 18;
+
+/// Named constant `CCV_UTF8_4B_LEN`.
+local CCV_UTF8_4B_LEN = 4;
+
 /// Verification outcome of [verify_cost_cert] and [verify_cost_cert_with_subject].
 type VerifyCostCertRes = #ok(CostVerifyReport) | #err(CostCertError);
 
@@ -114,17 +147,9 @@ local validate_reason_cap(cert: CostCert) -> CheckRes = match cert.super_lineari
 ///
 /// ## Returns
 /// `true` for every Unicode `White_Space` codepoint.
-local is_unicode_whitespace(cp: int) -> bool = cp >= 9 && cp <= 13
-  || cp == 32
-  || cp == 133
-  || cp == 160
-  || cp == 5760
-  || cp >= 8192 && cp <= 8202
-  || cp == 8232
-  || cp == 8233
-  || cp == 8239
-  || cp == 8287
-  || cp == 12288;
+local is_unicode_whitespace(
+  cp: int,
+) -> bool = cp is int[9..=13, 32, 133, 160, 5760, 8192..=8202, 8232, 8233, 8239, 8287, 12288];
 
 /// Returns `true` iff [reason] is `#some(s)` with at least one non-whitespace Unicode scalar.
 ///
@@ -145,22 +170,24 @@ local has_nonempty_reason(reason: OptReason) -> bool = match reason {
       while i < n && !nonempty;
       b0 = s.byte_at(i) else #outOfBounds -> 0;
       // Decode the next valid UTF-8 codepoint and test Unicode White_Space membership.
-      if b0 < 128 {
+      if b0 < CCV_UTF8_ASCII_LIM {
         if !is_unicode_whitespace(b0) {
           nonempty' = true;
         };
         i' = i + 1;
-      } else if b0 < 224 && i + 1 < n {
+      } else if b0 < CCV_UTF8_2B_LIM && i + 1 < n {
         b1 = s.byte_at(i + 1) else #outOfBounds -> 0;
-        cp = safe_shl(bitAnd(b0, 31), 6) + bitAnd(b1, 63);
+        cp = safe_shl(bitAnd(b0, CCV_UTF8_2B_MASK), CCV_UTF8_SHIFT_6) + bitAnd(b1, CCV_UTF8_PAYLOAD_MASK);
         if !is_unicode_whitespace(cp) {
           nonempty' = true;
         };
         i' = i + 2;
-      } else if b0 < 240 && i + 2 < n {
+      } else if b0 < CCV_UTF8_3B_LIM && i + 2 < n {
         b1 = s.byte_at(i + 1) else #outOfBounds -> 0;
         b2 = s.byte_at(i + 2) else #outOfBounds -> 0;
-        cp = safe_shl(bitAnd(b0, 15), 12) + safe_shl(bitAnd(b1, 63), 6) + bitAnd(b2, 63);
+        cp = safe_shl(bitAnd(b0, CCV_UTF8_3B_MASK), CCV_UTF8_SHIFT_12)
+          + safe_shl(bitAnd(b1, CCV_UTF8_PAYLOAD_MASK), CCV_UTF8_SHIFT_6)
+          + bitAnd(b2, CCV_UTF8_PAYLOAD_MASK);
         if !is_unicode_whitespace(cp) {
           nonempty' = true;
         };
@@ -169,14 +196,14 @@ local has_nonempty_reason(reason: OptReason) -> bool = match reason {
         b1 = s.byte_at(i + 1) else #outOfBounds -> 0;
         b2 = s.byte_at(i + 2) else #outOfBounds -> 0;
         b3 = s.byte_at(i + 3) else #outOfBounds -> 0;
-        cp = safe_shl(bitAnd(b0, 7), 18)
-          + safe_shl(bitAnd(b1, 63), 12)
-          + safe_shl(bitAnd(b2, 63), 6)
-          + bitAnd(b3, 63);
+        cp = safe_shl(bitAnd(b0, CCV_UTF8_4B_MASK), CCV_UTF8_SHIFT_18)
+          + safe_shl(bitAnd(b1, CCV_UTF8_PAYLOAD_MASK), CCV_UTF8_SHIFT_12)
+          + safe_shl(bitAnd(b2, CCV_UTF8_PAYLOAD_MASK), CCV_UTF8_SHIFT_6)
+          + bitAnd(b3, CCV_UTF8_PAYLOAD_MASK);
         if !is_unicode_whitespace(cp) {
           nonempty' = true;
         };
-        i' = i + 4;
+        i' = i + CCV_UTF8_4B_LEN;
       } else {
         nonempty' = true;
         i' = n;

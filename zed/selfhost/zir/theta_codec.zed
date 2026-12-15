@@ -65,6 +65,33 @@ import intern.interner.{StringInterner};
 
 import span.types.{span_synthetic};
 
+/// ASCII `'F'` (`0x46`).
+local ASCII_F = 70;
+
+/// ASCII `'H'` (`0x48`).
+local ASCII_H = 72;
+
+/// ASCII `'P'` (`0x50`).
+local ASCII_P = 80;
+
+/// ASCII `'T'` (`0x54`).
+local ASCII_T = 84;
+
+/// ASCII `'W'` (`0x57`).
+local ASCII_W = 87;
+
+/// ASCII `'Z'` (`0x5A`).
+local ASCII_Z = 90;
+
+/// Witness frame 4-byte magic (`"ZTWF"`).
+local theta_witness_magic() -> [int] = [90, 84, 87, 70];
+
+/// Byte length of 4-byte frame magic headers.
+local MAGIC_LEN = 4;
+
+/// Byte length of a SHA-256 digest.
+local SHA256_BYTES = 32;
+
 /// Magic header of an encoded Theta plan: ASCII `"ZTHP"`.
 THETA_CODEC_MAGIC = [90, 84, 72, 80];
 
@@ -158,7 +185,7 @@ encode_theta_plan(plan: ThetaLoopPlan, interner: StringInterner) -> [int] {
 
 /// Appends the optional `ZTWF` wavefront trailer onto [buf].
 local encode_wavefront(buf: [int], wf: ThetaWavefrontSpec) -> [int] {
-  b0 = concat_ints(buf, [90, 84, 87, 70]);
+  b0 = concat_ints(buf, theta_witness_magic());
   b1 = loop i {
     initial acc = push_u32_len(b0, wf.normal.len);
     while i < wf.normal.len;
@@ -208,9 +235,11 @@ local decode_i64_vec(r: Reader) -> (Reader, [int]) | #err(ThetaError) {
 /// Decodes the optional `ZTWF` wavefront trailer if unread bytes remain.
 local decode_opt_wavefront(r: Reader) -> (Reader, #none | #some(ThetaWavefrontSpec)) | #err(ThetaError) {
   if reader_is_eof(r) { (r, #none) } else {
-    match reader_read_bytes(r, 4) {
+    match reader_read_bytes(r, MAGIC_LEN) {
       #err(_) -> #err(#codec("trailing bytes after payload")),
-      (r1, tag) -> if !bytes_eq4(tag, 90, 84, 87, 70) { #err(#codec("trailing bytes after payload")) } else {
+      (r1, tag) -> if !bytes_eq4(tag, ASCII_Z, ASCII_T, ASCII_W, ASCII_F) {
+        #err(#codec("trailing bytes after payload"))
+      } else {
         match decode_i64_vec(r1) {
           #err(e) -> #err(e),
           (r2, normal) -> match reader_read_count(r2) {
@@ -295,7 +324,7 @@ local decode_theta_tail(
         #err(e) -> #err(e),
         (r3, step_count) -> match decode_key_only_split(r3) {
           #err(e) -> #err(e),
-          (r4, key_only_split) -> match reader_read_bytes(r4, 32) {
+          (r4, key_only_split) -> match reader_read_bytes(r4, SHA256_BYTES) {
             #err(e) -> #err(e),
             (r5, dbytes) -> match decode_opt_wavefront(r5) {
               #err(e) -> #err(e),
@@ -338,9 +367,11 @@ local decode_theta_tail(
 decode_theta_plan(bytes: [int], interner: StringInterner) -> (StringInterner, ThetaLoopPlan)
   | #err(ThetaError) {
   r0 = reader_new(bytes);
-  match reader_read_bytes(r0, 4) {
+  match reader_read_bytes(r0, MAGIC_LEN) {
     #err(e) -> #err(e),
-    (r1, magic) -> if !bytes_eq4(magic, 90, 84, 72, 80) { #err(#codec("bad magic header")) } else {
+    (r1, magic) -> if !bytes_eq4(magic, ASCII_Z, ASCII_T, ASCII_H, ASCII_P) {
+      #err(#codec("bad magic header"))
+    } else {
       match reader_read_u16(r1) {
         #err(e) -> #err(e),
         (r2, ver) -> if ver != THETA_CODEC_VERSION { #err(#codec("unsupported version")) } else {

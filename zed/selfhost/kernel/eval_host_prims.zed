@@ -67,13 +67,44 @@ local mat_slice(s: EvalSession, h: EvalHooks, args: [ValId], start: int) -> #ok(
 /// - [args]: Array of [ValId].
 ///
 /// ## Returns
+/// Exact argument count for `#dbspApply`.
+DBSP_APPLY_ARITY = 4;
+
+/// Minimum argument count for `#rtCompile` (header args before static args).
+RT_COMPILE_MIN_ARITY = 4;
+
+/// Minimum argument count for `#grammarParse`, `#grammarSerialize`, and `#codecApply`.
+HOST_PRIM_MIN_ARITY = 2;
+
+/// Index of the third argument (`args[2]`).
+ARG_IDX_2 = 2;
+
+/// Index of the fourth argument (`args[3]`).
+ARG_IDX_3 = 3;
+
+/// Opcode for `#grammarParse`.
+GRAMMAR_OP_PARSE = 0;
+
+/// Opcode for `#grammarSerialize`.
+GRAMMAR_OP_SERIALIZE = 1;
+
+/// Fallback opcode for unknown grammar primitives.
+GRAMMAR_OP_OTHER = 2;
+
+/// Maximum valid `u32` grammar rule index (`2^32 - 1`).
+RULE_IDX_MAX_U32 = 4294967295;
+
+/// Maximum valid `u8` codec opcode (`2^8 - 1`).
+CODEC_OP_MAX_U8 = 255;
+
 /// [EvalBreakOutcomeRes] result.
-eval_dbsp_apply_prim(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len != 4
+eval_dbsp_apply_prim(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if args.len
+  != DBSP_APPLY_ARITY
   || !s.dbsp_enabled { #brk(s, #err(#typeMismatch(#dbspApply))) } else {
   op = args[0] else #outOfBounds -> ValId(raw: 0);
   a = args[1] else #outOfBounds -> ValId(raw: 0);
-  b = args[2] else #outOfBounds -> ValId(raw: 0);
-  c = args[3] else #outOfBounds -> ValId(raw: 0);
+  b = args[ARG_IDX_2] else #outOfBounds -> ValId(raw: 0);
+  c = args[ARG_IDX_3] else #outOfBounds -> ValId(raw: 0);
   va = s.store.vals;
   if val_is_atom(va, op) { #ok(s, #value(op)) } else if val_is_atom(va, a) {
     #ok(s, #value(a))
@@ -89,7 +120,7 @@ eval_dbsp_apply_prim(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOu
           #ok(s1, ms) -> {
             ma = ms[0] else #outOfBounds -> ValId(raw: 0);
             mb = ms[1] else #outOfBounds -> ValId(raw: 0);
-            mc = ms[2] else #outOfBounds -> ValId(raw: 0);
+            mc = ms[ARG_IDX_2] else #outOfBounds -> ValId(raw: 0);
             match (s1.dbsp_eval)(s1.store.vals, code, ma, mb, mc, s1.atoms) {
               #err(e) -> #brk(s1, #err(e)),
               #ok(va2, rv) -> #ok(session_with_va(s1, va2), #value(rv)),
@@ -114,15 +145,14 @@ eval_dbsp_apply_prim(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOu
 ///
 /// ## Returns
 /// [EvalBreakOutcomeRes] result.
-eval_rt_compile_prim(s: EvalSession, args: [ValId]) -> EvalBreakOutcomeRes = if args.len < 4 {
-  #brk(s, #err(#typeMismatch(#rtCompile)))
-} else {
+eval_rt_compile_prim(s: EvalSession, args: [ValId]) -> EvalBreakOutcomeRes = if args.len
+  < RT_COMPILE_MIN_ARITY { #brk(s, #err(#typeMismatch(#rtCompile))) } else {
   invalid_lim = if s.interner.has {
     match interner_get(s.interner.it, "invalidLimit") { #none -> s.atoms.invalid, sym -> sym }
   } else { s.atoms.invalid };
   work_v = args[1] else #outOfBounds -> ValId(raw: 0);
-  mem_v = args[2] else #outOfBounds -> ValId(raw: 0);
-  target_v = args[3] else #outOfBounds -> ValId(raw: 0);
+  mem_v = args[ARG_IDX_2] else #outOfBounds -> ValId(raw: 0);
+  target_v = args[ARG_IDX_3] else #outOfBounds -> ValId(raw: 0);
   va = s.store.vals;
   limits_ok = match (val_get(va, work_v), val_get(va, mem_v)) {
     (#int(wl), #int(ml)) -> {
@@ -138,7 +168,7 @@ eval_rt_compile_prim(s: EvalSession, args: [ValId]) -> EvalBreakOutcomeRes = if 
   } else {
     match val_get(va, target_v) {
       #closure(clo) -> {
-        n_static = args.len - 4;
+        n_static = args.len - RT_COMPILE_MIN_ARITY;
         if n_static > clo.params.len {
           (va1, av) = val_atom(va, s.atoms.invalid);
           #ok(session_with_va(s, va1), #value(av))
@@ -148,7 +178,7 @@ eval_rt_compile_prim(s: EvalSession, args: [ValId]) -> EvalBreakOutcomeRes = if 
             initial .es = clo.captures;
             while i < n_static;
             p_sym = clo.params[i] else #outOfBounds -> SymId(raw: 0);
-            s_val = args[4 + i] else #outOfBounds -> ValId(raw: 0);
+            s_val = args[RT_COMPILE_MIN_ARITY + i] else #outOfBounds -> ValId(raw: 0);
             es' = es.push(RecordEntry(key: p_sym, val: s_val));
           }.es;
           merged_caps = sort_dedup_records(added);
@@ -181,11 +211,16 @@ eval_grammar_prim(
   h: EvalHooks,
   prim: Prim,
   args: [ValId],
-) -> EvalBreakOutcomeRes = if !s.grammar_enabled { #brk(s, #err(#typeMismatch(prim))) } else if args.len < 2 {
+) -> EvalBreakOutcomeRes = if !s.grammar_enabled { #brk(s, #err(#typeMismatch(prim))) } else if args.len
+  < HOST_PRIM_MIN_ARITY {
   (s1, iv) = session_alloc_val(s, #atom(s.atoms.invalid, []));
   #ok(s1, #value(iv))
 } else {
-  op = match prim { #grammarParse -> 0, #grammarSerialize -> 1, _ -> 2 };
+  op = match prim {
+    #grammarParse -> GRAMMAR_OP_PARSE,
+    #grammarSerialize -> GRAMMAR_OP_SERIALIZE,
+    _ -> GRAMMAR_OP_OTHER,
+  };
   blob_v = args[0] else #outOfBounds -> ValId(raw: 0);
   rule_v = args[1] else #outOfBounds -> ValId(raw: 0);
   match materialize_value(s, h, blob_v) {
@@ -196,11 +231,11 @@ eval_grammar_prim(
           (s2, iv) = session_alloc_val(s1, #atom(s1.atoms.invalid, []));
           #ok(s2, #value(iv))
         },
-        rule_idx -> if rule_idx < 0 || rule_idx > 4294967295 {
+        rule_idx -> if rule_idx < 0 || rule_idx > RULE_IDX_MAX_U32 {
           (s2, iv) = session_alloc_val(s1, #atom(s1.atoms.invalid, []));
           #ok(s2, #value(iv))
         } else {
-          match mat_slice(s1, h, args, 2) {
+          match mat_slice(s1, h, args, HOST_PRIM_MIN_ARITY) {
             #brk(s2, br) -> #brk(s2, br),
             #ok(s2, rest) -> match (s2.grammar_eval)(s2.store.vals, op, blob, rule_idx, rest, s2.atoms) {
               #err(e) -> #brk(s2, #err(e)),
@@ -228,7 +263,7 @@ eval_grammar_prim(
 /// [EvalBreakOutcomeRes] result.
 eval_store_prim(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcomeRes = if !s.store_enabled {
   #brk(s, #err(#typeMismatch(#storeOp)))
-} else if args.len < 2 {
+} else if args.len < HOST_PRIM_MIN_ARITY {
   (s1, iv) = session_alloc_val(s, #atom(s.atoms.invalid, []));
   #ok(s1, #value(iv))
 } else {
@@ -240,14 +275,14 @@ eval_store_prim(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBreakOutcome
         (s1, iv) = session_alloc_val(s, #atom(s.atoms.invalid, []));
         #ok(s1, #value(iv))
       },
-      op -> if op < 0 || op > 255 {
+      op -> if op < 0 || op > CODEC_OP_MAX_U8 {
         (s1, iv) = session_alloc_val(s, #atom(s.atoms.invalid, []));
         #ok(s1, #value(iv))
       } else {
         match materialize_value(s, h, sym_v) {
           #brk(s1, br) -> #brk(s1, br),
           #ok(s1, sym_val) -> match val_get(s1.store.vals, sym_val) {
-            #bytes(sym_blob) -> match mat_slice(s1, h, args, 2) {
+            #bytes(sym_blob) -> match mat_slice(s1, h, args, HOST_PRIM_MIN_ARITY) {
               #brk(s2, br) -> #brk(s2, br),
               #ok(s2, rest) -> match (s2.store_eval)(
                 s2.store.vals,

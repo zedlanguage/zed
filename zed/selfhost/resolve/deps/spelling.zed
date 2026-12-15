@@ -14,6 +14,8 @@ import resolve.deps.str_bucket_map.{StrBucketMap, str_bucket_new, str_bucket_pus
 
 import resolve.deps.intern.{StringInterner, SymId, SymSet, interner_resolve_or_empty, sym_set_contains};
 
+local SP_UNDERSCORE = 95;
+
 /// Classification of how a dictionary symbol matched a spelling query.
 ///
 /// ## Variants
@@ -57,7 +59,7 @@ local fold_ident_key(text: Utf8String) -> Utf8String {
   has_us = loop i {
     initial .found = false;
     while i < nb && !found;
-    if (lowered.byte_at(i) else #outOfBounds -> 0) == 95 {
+    if (lowered.byte_at(i) else #outOfBounds -> 0) == SP_UNDERSCORE {
       found' = true;
     };
   }.found;

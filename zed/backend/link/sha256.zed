@@ -3,6 +3,26 @@
 //! Pure module (`PortCaps = []`). Hashes `buf[start..<start + len]` in place without slicing so the Mach-O
 //! ad-hoc code signer can digest every 4 KiB page of a multi-page executable in `O(n)`.
 
+import wasm_link_consts.{MASK_U8, MASK_U32};
+
+/// FIPS 180-4 message-padding delimiter byte (`0x80`).
+local SHA_PAD_BYTE = 0x80;
+
+/// SHA-256 message block size in bytes.
+local SHA_BLOCK_BYTES = 64;
+
+/// FIPS 180-4 initial hash state `H0..H7` (fractional square roots of the first 8 primes).
+local SHA256_IV = [
+  0x6A09E667,
+  0xBB67AE85,
+  0x3C6EF372,
+  0xA54FF53A,
+  0x510E527F,
+  0x9B05688C,
+  0x1F83D9AB,
+  0x5BE0CD19,
+];
+
 /// Round constants `K[0..<64]` (fractional cube roots of the first 64 primes), flattened from 8 rows.
 local sha_k() -> [int] {
   rows: [[int]] = [
@@ -39,8 +59,8 @@ local rotr32(x: int, n: int[1..=31]) -> int = shr(x, n) + shl(bitAnd(x, shl(1, n
 /// - [i]: Virtual message byte index.
 local padded_byte(buf: [int], start: int, len: int, total: int, i: int) -> int {
   k = total - 1 - i;
-  if i < len { sg(buf, start + i) } else if i == len { 128 } else if k >= 0 && k <= 7 {
-    bitAnd(shr(len * 8, k * 8), 255)
+  if i < len { sg(buf, start + i) } else if i == len { SHA_PAD_BYTE } else if k >= 0 && k <= 7 {
+    bitAnd(shr(len * 8, k * 8), MASK_U8)
   } else { 0 }
 }
 
@@ -55,7 +75,7 @@ local word_be(buf: [int], start: int, len: int, total: int, off: int) -> int = s
 
 /// Expands one 64-byte block into the 64-word message schedule `W[0..<64]`.
 local schedule(buf: [int], start: int, len: int, total: int, blk: int) -> [int] {
-  fast = blk + 64 <= len;
+  fast = blk + SHA_BLOCK_BYTES <= len;
   w0 = loop i {
     initial .w: [int] = [];
     while i < 16;
@@ -74,7 +94,7 @@ local schedule(buf: [int], start: int, len: int, total: int, blk: int) -> [int] 
     a2 = sg(cur, ix - 2);
     s0 = bitXor(bitXor(rotr32(a15, 7), rotr32(a15, 18)), shr(a15, 3));
     s1 = bitXor(bitXor(rotr32(a2, 17), rotr32(a2, 19)), shr(a2, 10));
-    cur' = cur.push(bitAnd(sg(cur, ix - 16) + s0 + sg(cur, ix - 7) + s1, 4294967295));
+    cur' = cur.push(bitAnd(sg(cur, ix - 16) + s0 + sg(cur, ix - 7) + s1, MASK_U32));
   }.cur
 }
 
@@ -85,28 +105,28 @@ local compress(st: [int], w: [int], ks: [int]) -> [int] {
     initial .e, .f, .g, .h = (sg(st, 4), sg(st, 5), sg(st, 6), sg(st, 7));
     while i < 64;
     s1 = bitXor(bitXor(rotr32(e, 6), rotr32(e, 11)), rotr32(e, 25));
-    ch = bitXor(bitAnd(e, f), bitAnd(bitXor(e, 4294967295), g));
-    t1 = bitAnd(h + s1 + ch + sg(ks, i) + sg(w, i), 4294967295);
+    ch = bitXor(bitAnd(e, f), bitAnd(bitXor(e, MASK_U32), g));
+    t1 = bitAnd(h + s1 + ch + sg(ks, i) + sg(w, i), MASK_U32);
     s0 = bitXor(bitXor(rotr32(a, 2), rotr32(a, 13)), rotr32(a, 22));
     maj = bitXor(bitXor(bitAnd(a, b), bitAnd(a, c)), bitAnd(b, c));
     h' = g;
     g' = f;
     f' = e;
-    e' = bitAnd(d + t1, 4294967295);
+    e' = bitAnd(d + t1, MASK_U32);
     d' = c;
     c' = b;
     b' = a;
-    a' = bitAnd(t1 + bitAnd(s0 + maj, 4294967295), 4294967295);
+    a' = bitAnd(t1 + bitAnd(s0 + maj, MASK_U32), MASK_U32);
   };
   [
-    bitAnd(sg(st, 0) + r.a, 4294967295),
-    bitAnd(sg(st, 1) + r.b, 4294967295),
-    bitAnd(sg(st, 2) + r.c, 4294967295),
-    bitAnd(sg(st, 3) + r.d, 4294967295),
-    bitAnd(sg(st, 4) + r.e, 4294967295),
-    bitAnd(sg(st, 5) + r.f, 4294967295),
-    bitAnd(sg(st, 6) + r.g, 4294967295),
-    bitAnd(sg(st, 7) + r.h, 4294967295),
+    bitAnd(sg(st, 0) + r.a, MASK_U32),
+    bitAnd(sg(st, 1) + r.b, MASK_U32),
+    bitAnd(sg(st, 2) + r.c, MASK_U32),
+    bitAnd(sg(st, 3) + r.d, MASK_U32),
+    bitAnd(sg(st, 4) + r.e, MASK_U32),
+    bitAnd(sg(st, 5) + r.f, MASK_U32),
+    bitAnd(sg(st, 6) + r.g, MASK_U32),
+    bitAnd(sg(st, 7) + r.h, MASK_U32),
   ]
 }
 
@@ -121,18 +141,21 @@ local compress(st: [int], w: [int], ks: [int]) -> [int] {
 /// Big-endian 32-byte digest.
 sha256_range(buf: [int], start: int, len: int) -> [int] {
   ks = sha_k();
-  total = (len + 9 + 63) div 64 * 64;
-  st0 = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225];
+  total = (len + 9 + SHA_BLOCK_BYTES - 1) div SHA_BLOCK_BYTES * SHA_BLOCK_BYTES;
   stf = loop b {
-    initial .s = st0;
-    while b * 64 < total;
-    s' = compress(s, schedule(buf, start, len, total, b * 64), ks);
+    initial .s = SHA256_IV;
+    while b * SHA_BLOCK_BYTES < total;
+    s' = compress(s, schedule(buf, start, len, total, b * SHA_BLOCK_BYTES), ks);
   }.s;
   loop i {
     initial .o: [int] = [];
     while i < 8;
     w = sg(stf, i);
-    o' = o.push(shr(w, 24)).push(bitAnd(shr(w, 16), 255)).push(bitAnd(shr(w, 8), 255)).push(bitAnd(w, 255));
+    o' = o
+      .push(shr(w, 24))
+      .push(bitAnd(shr(w, 16), MASK_U8))
+      .push(bitAnd(shr(w, 8), MASK_U8))
+      .push(bitAnd(w, MASK_U8));
   }.o
 }
 

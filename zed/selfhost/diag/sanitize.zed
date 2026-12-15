@@ -16,6 +16,108 @@ import diag.text_util.{
 
 import diag.unicode_width.{display_cell_width};
 
+/// ASCII space codepoint (`32`).
+local SAN_ASCII_SPACE = 32;
+
+/// ASCII horizontal tab codepoint (`9`).
+local SAN_ASCII_TAB = 9;
+
+/// Highest printable ASCII byte (`'~'`, `126`).
+local SAN_ASCII_TILDE = 126;
+
+/// Unicode non-character bitmask (`0xFFFE`).
+local SAN_NONCHAR_MASK = 0xFFFE;
+
+/// Unicode SOFT HYPHEN (`U+00AD`).
+local SAN_SOFT_HYPHEN = 0x00AD;
+
+/// Unicode COMBINING GRAPHEME JOINER (`U+034F`).
+local SAN_CGJ = 0x034F;
+
+/// Unicode ARABIC LETTER MARK (`U+061C`).
+local SAN_ALM = 0x061C;
+
+/// Unicode MONGOLIAN VOWEL SEPARATOR (`U+180E`).
+local SAN_MVS = 0x180E;
+
+/// Start of zero-width / directional mark block (`U+200B`).
+local SAN_ZW_LO = 0x200B;
+
+/// End of zero-width / directional mark block (`U+200F`).
+local SAN_ZW_HI = 0x200F;
+
+/// Start of BiDi embedding/override block (`U+202A`).
+local SAN_BIDI_LO = 0x202A;
+
+/// End of BiDi embedding/override block (`U+202E`).
+local SAN_BIDI_HI = 0x202E;
+
+/// Start of invisible operator / BiDi isolate block (`U+2060`).
+local SAN_INVIS_LO = 0x2060;
+
+/// End of invisible operator / BiDi isolate block (`U+206F`).
+local SAN_INVIS_HI = 0x206F;
+
+/// Start of BMP non-character block (`U+FDD0`).
+local SAN_BMP_NONCHAR_LO = 0xFDD0;
+
+/// End of BMP non-character block (`U+FDEF`).
+local SAN_BMP_NONCHAR_HI = 0xFDEF;
+
+/// Start of variation selectors block (`U+FE00`).
+local SAN_VS_LO = 0xFE00;
+
+/// End of variation selectors block (`U+FE0F`).
+local SAN_VS_HI = 0xFE0F;
+
+/// Unicode ZERO WIDTH NO-BREAK SPACE / BOM (`U+FEFF`).
+local SAN_BOM = 0xFEFF;
+
+/// Start of interlinear annotation block (`U+FFF9`).
+local SAN_INTERLINEAR_LO = 0xFFF9;
+
+/// End of interlinear annotation block (`U+FFFB`).
+local SAN_INTERLINEAR_HI = 0xFFFB;
+
+/// Unicode KAITHI NUMBER SIGN (`U+110BD`).
+local SAN_KAITHI_NUM = 0x110BD;
+
+/// Unicode KAITHI NUMBER SIGN ABOVE (`U+110CD`).
+local SAN_KAITHI_ABOVE = 0x110CD;
+
+/// Start of Egyptian hieroglyph format controls (`U+13430`).
+local SAN_EGYPT_LO = 0x13430;
+
+/// End of Egyptian hieroglyph format controls (`U+1343F`).
+local SAN_EGYPT_HI = 0x1343F;
+
+/// Start of Shorthand format controls (`U+1BCA0`).
+local SAN_SHORTHAND_LO = 0x1BCA0;
+
+/// End of Shorthand format controls (`U+1BCA3`).
+local SAN_SHORTHAND_HI = 0x1BCA3;
+
+/// Start of Musical symbol format controls (`U+1D173`).
+local SAN_MUSICAL_LO = 0x1D173;
+
+/// End of Musical symbol format controls (`U+1D17A`).
+local SAN_MUSICAL_HI = 0x1D17A;
+
+/// Start of Unicode Tags block (`U+E0000`).
+local SAN_TAG_LO = 0xE0000;
+
+/// End of Unicode Tags block (`U+E007F`).
+local SAN_TAG_HI = 0xE007F;
+
+/// Start of Variation Selectors Supplement (`U+E0100`).
+local SAN_VS_SUPP_LO = 0xE0100;
+
+/// End of Variation Selectors Supplement (`U+E01EF`).
+local SAN_VS_SUPP_HI = 0xE01EF;
+
+/// Decimal radix for line-number digit counting (`10`).
+local SAN_DEC_BASE = 10;
+
 /// Number of spaces emitted for each horizontal tab (`'\t'`) per `design/04-07 §3.2`.
 TAB_SPACES = 4;
 
@@ -63,27 +165,28 @@ struct SanitizedWindow { rendered: Utf8String, win_start: int, win_end: int, byt
 /// ## Returns
 /// `true` iff [cp] must be escaped in terminal diagnostic output.
 is_terminal_unsafe(cp: int) -> bool {
-  if cp == 32 || cp == 9 { false } else if is_unicode_control(cp) || is_unicode_whitespace(cp) {
+  if cp == SAN_ASCII_SPACE || cp == SAN_ASCII_TAB { false } else if is_unicode_control(cp)
+    || is_unicode_whitespace(cp) { true } else if bitAnd(cp, SAN_NONCHAR_MASK) == SAN_NONCHAR_MASK {
     true
-  } else if bitAnd(cp, 0xFFFE) == 0xFFFE { true } else {
-    cp == 0x00AD
-      || cp == 0x034F
-      || cp == 0x061C
-      || cp == 0x180E
-      || cp >= 0x200B && cp <= 0x200F
-      || cp >= 0x202A && cp <= 0x202E
-      || cp >= 0x2060 && cp <= 0x206F
-      || cp >= 0xFDD0 && cp <= 0xFDEF
-      || cp >= 0xFE00 && cp <= 0xFE0F
-      || cp == 0xFEFF
-      || cp >= 0xFFF9 && cp <= 0xFFFB
-      || cp == 0x110BD
-      || cp == 0x110CD
-      || cp >= 0x13430 && cp <= 0x1343F
-      || cp >= 0x1BCA0 && cp <= 0x1BCA3
-      || cp >= 0x1D173 && cp <= 0x1D17A
-      || cp >= 0xE0000 && cp <= 0xE007F
-      || cp >= 0xE0100 && cp <= 0xE01EF
+  } else {
+    cp == SAN_SOFT_HYPHEN
+      || cp == SAN_CGJ
+      || cp == SAN_ALM
+      || cp == SAN_MVS
+      || cp >= SAN_ZW_LO && cp <= SAN_ZW_HI
+      || cp >= SAN_BIDI_LO && cp <= SAN_BIDI_HI
+      || cp >= SAN_INVIS_LO && cp <= SAN_INVIS_HI
+      || cp >= SAN_BMP_NONCHAR_LO && cp <= SAN_BMP_NONCHAR_HI
+      || cp >= SAN_VS_LO && cp <= SAN_VS_HI
+      || cp == SAN_BOM
+      || cp >= SAN_INTERLINEAR_LO && cp <= SAN_INTERLINEAR_HI
+      || cp == SAN_KAITHI_NUM
+      || cp == SAN_KAITHI_ABOVE
+      || cp >= SAN_EGYPT_LO && cp <= SAN_EGYPT_HI
+      || cp >= SAN_SHORTHAND_LO && cp <= SAN_SHORTHAND_HI
+      || cp >= SAN_MUSICAL_LO && cp <= SAN_MUSICAL_HI
+      || cp >= SAN_TAG_LO && cp <= SAN_TAG_HI
+      || cp >= SAN_VS_SUPP_LO && cp <= SAN_VS_SUPP_HI
   }
 }
 
@@ -95,7 +198,7 @@ is_terminal_unsafe(cp: int) -> bool {
 /// ## Returns
 /// [EscapedChar] with escaped string and contributed display-cell width.
 escape_char(cp: int) -> EscapedChar {
-  if cp == 9 { EscapedChar(text: "    ", width: TAB_SPACES) } else if is_terminal_unsafe(cp) {
+  if cp == SAN_ASCII_TAB { EscapedChar(text: "    ", width: TAB_SPACES) } else if is_terminal_unsafe(cp) {
     esc = "\\u{" ++ int_to_hex_upper(cp) ++ "}";
     EscapedChar(text: esc, width: esc.byte_len)
   } else { EscapedChar(text: scalar_to_str(cp), width: display_cell_width(cp)) }
@@ -117,7 +220,7 @@ sanitize_inline(text: Utf8String) -> Utf8String {
     initial .ok = true;
     while i < n && ok;
     b = text.byte_at(i) else #outOfBounds -> 0;
-    if b < 32 || b > 126 {
+    if b < SAN_ASCII_SPACE || b > SAN_ASCII_TILDE {
       ok' = false;
     };
   }.ok;
@@ -249,7 +352,7 @@ build_source_window(raw_line: Utf8String, focus_byte: int) -> SanitizedWindow {
 decimal_digits(n: int) -> int = loop {
   initial cur = n;
   initial .d = 1;
-  while cur >= 10;
-  cur' = cur div 10;
+  while cur >= SAN_DEC_BASE;
+  cur' = cur div SAN_DEC_BASE;
   d' = d + 1;
 }.d;

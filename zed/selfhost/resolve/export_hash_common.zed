@@ -25,6 +25,22 @@ import resolve.export_hash_core.{
   push_hw,
 };
 
+local TAG_IDENT_ALPHA_BOUND = 0x46;
+
+local TAG_IDENT_LOCAL_DEP = 0x47;
+
+local TAG_IDENT_FREE = 0x48;
+
+local TAG_IDENT_SELF = 0x49;
+
+local TAG_TYPE_PATH_BOUND = 0x62;
+
+local TAG_TYPE_PATH_LOCAL = 0x69;
+
+local TAG_TYPE_PATH_FREE = 0x6A;
+
+local TAG_LAW_BODY = 0x6B;
+
 /// Hashes a free or local-helper symbol reference [sym] using [local_env].
 ///
 /// Emits `0x49` for direct self-recursion, `0x62` + `u32` slot for an active multi-node SCC peer, `0x47` +
@@ -48,24 +64,24 @@ hash_local_ref(
   raw = sym.raw;
   if local_env.self_sym == raw {
     // Direct self-reference inside a local helper declaration.
-    h.write_tag(0x49)
+    h.write_tag(TAG_IDENT_SELF)
   } else {
     match local_env.scc_slots.get(raw) {
       #notFound -> match local_env.resolved.get(raw) {
         #notFound -> {
           // External, public, or prelude identifier hashed by spelling.
-          h1 = h.write_tag(0x48);
+          h1 = h.write_tag(TAG_IDENT_FREE);
           h1.write_str(interner_resolve_or_empty(interner, sym))
         },
         local_digest -> {
           // Resolved callee local helper inlined by structural digest.
-          h1 = h.write_tag(0x47);
+          h1 = h.write_tag(TAG_IDENT_LOCAL_DEP);
           h1.write_digest(local_digest)
         },
       },
       scc_slot -> {
         // Mutual peer inside the current local helper SCC.
-        h1 = h.write_tag(0x62);
+        h1 = h.write_tag(TAG_TYPE_PATH_BOUND);
         h1.write_u32(scc_slot)
       },
     }
@@ -93,7 +109,7 @@ hash_ident_ref(
   slot = alpha_lookup(alpha, sym);
   if slot >= 0 {
     // Alpha-bound local variable or parameter hashed by canonical slot.
-    h1 = h.write_tag(0x46);
+    h1 = h.write_tag(TAG_IDENT_ALPHA_BOUND);
     h1.write_u32(slot)
   } else { hash_local_ref(sym, interner, local_env, h) }
 }
@@ -173,16 +189,16 @@ hash_type_path(
   slot = alpha_lookup(ty_alpha, sym);
   if slot >= 0 {
     // Single-segment type parameter bound in `ty_alpha`.
-    h1 = h.write_tag(0x69);
+    h1 = h.write_tag(TAG_TYPE_PATH_LOCAL);
     h1.write_u32(slot)
   } else {
     // Single-segment type name resolved via `local_env`.
-    h1 = h.write_tag(0x6A);
+    h1 = h.write_tag(TAG_TYPE_PATH_FREE);
     hash_local_ref(sym, interner, local_env, h1)
   }
 } else {
   // Empty or qualified dotted path hashed verbatim by segments.
-  h1 = h.write_tag(0x6B);
+  h1 = h.write_tag(TAG_LAW_BODY);
   hash_sym_slice(path, interner, h1)
 };
 

@@ -8,8 +8,19 @@
 /// across arenas, graphs, and union-find forests.
 ///
 /// ## Returns
-/// The exact integer constant `$2^{32} - 1$`.
-u32_max() -> int = 4294967295;
+/// The exact integer constant `$2^{32} - 1$`. Maximum unsigned 32-bit integer (`2^32 - 1`).
+local DS_U32_MAX = 4294967295;
+
+/// Decimal radix (`10`).
+local DS_DEC_BASE = 10;
+
+/// Maximum decimal digit (`9`).
+local DS_DEC_MAX_DIGIT = 9;
+
+/// ASCII `'0'` codepoint (`48`).
+local DS_ASCII_ZERO = 48;
+
+u32_max() -> int = DS_U32_MAX;
 
 /// Constructs a raw `u32`-backed identifier handle from its zero-based integer.
 ///
@@ -115,8 +126,8 @@ int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
     initial cur = mag;
     initial .rev: [int] = [];
     while cur > 0;
-    rev' = rev.push(cur mod 10);
-    cur' = cur div 10;
+    rev' = rev.push(cur mod DS_DEC_BASE);
+    cur' = cur div DS_DEC_BASE;
   }.rev;
   // Concatenate digit characters in most-significant-first order.
   body = loop {
@@ -124,7 +135,7 @@ int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
     initial .acc = "";
     while i >= 0;
     d = digits[i] else #outOfBounds -> 0;
-    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
+    ch = if d >= 0 && d <= DS_DEC_MAX_DIGIT then from_codepoint(DS_ASCII_ZERO + d) else "0";
     acc' = acc ++ ch;
     i' = i - 1;
   }.acc;

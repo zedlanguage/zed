@@ -181,6 +181,7 @@ pub fn build_span_index(unit: &CompiledUnit, user_byte_len: usize) -> Vec<SpanFa
                 .map(|n| n.sig.format_signature()),
         });
     }
+    super::cross_file::collect_type_spans(unit, sf, user_byte_len, &mut entries);
     super::member_spans::append_member_resolution_spans(
         unit,
         sf,
@@ -396,7 +397,7 @@ pub fn collect_inlay_facts(
     hints
 }
 
-fn extract_failure_atoms_from_type_str(ty: &str) -> Vec<String> {
+pub(super) fn extract_failure_atoms_from_type_str(ty: &str) -> Vec<String> {
     let mut atoms = Vec::new();
     let mut seen = FastHashSet::default();
     let bytes = ty.as_bytes();
@@ -421,7 +422,10 @@ fn extract_failure_atoms_from_type_str(ty: &str) -> Vec<String> {
     atoms
 }
 
-fn resolve_single_def(res: &Resolution, resolved: &zed_resolve::ResolvedUnit) -> Option<DefId> {
+pub(super) fn resolve_single_def(
+    res: &Resolution,
+    resolved: &zed_resolve::ResolvedUnit,
+) -> Option<DefId> {
     match res {
         Resolution::Single(id) => Some(*id),
         Resolution::Overload(os) | Resolution::Ufcs { candidates: os, .. } => resolved
@@ -431,7 +435,7 @@ fn resolve_single_def(res: &Resolution, resolved: &zed_resolve::ResolvedUnit) ->
     }
 }
 
-const fn def_kind_label(kind: DefKind) -> &'static str {
+pub(super) const fn def_kind_label(kind: DefKind) -> &'static str {
     match kind {
         DefKind::Value => "value",
         DefKind::Func => "function",

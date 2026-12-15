@@ -33,6 +33,8 @@ import resolve.deps.intern.{SymId};
 
 import span.types.{Span, span_synthetic};
 
+local PARAM_PAT_KEY_STRIDE = 65536;
+
 /// Flat AST arena mirroring `zed_syntax::ast::AstArena` with every side table.
 ///
 /// ## Fields
@@ -311,7 +313,7 @@ ast_type_span(arena: AstArena, id: int) -> Span = get_span(arena.type_spans, id,
 ast_pat_span(arena: AstArena, id: int) -> Span = get_span(arena.pat_spans, id, span_synthetic());
 
 /// Computes a composite integer map key pairing AST node [owner_id] with parameter slot [param_idx].
-local param_pat_key(owner_id: int, param_idx: int) -> int = owner_id * 65536 + param_idx;
+local param_pat_key(owner_id: int, param_idx: int) -> int = owner_id * PARAM_PAT_KEY_STRIDE + param_idx;
 
 /// Attaches destructuring pattern [pat_id] to lambda expression [expr_id] parameter [param_idx].
 ast_set_expr_param_pat(arena: AstArena, expr_id: int, param_idx: int, pat_id: int) -> AstArena = arena with {
