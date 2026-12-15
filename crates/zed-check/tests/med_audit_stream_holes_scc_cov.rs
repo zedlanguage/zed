@@ -283,7 +283,7 @@ rich_ast_callees(xs: [int], n: int[0..=10]) -> int = {
   _st = { 1, 2 };
   _mp = { 1 -> 2 };
   _s = "n=${n}";
-  _rg = 0 .. n;
+  _rg = 0 ..< n;
   _ys = for x in xs where x > 0 { x + 1 };
   m = match n {
     k where k > 0 -> k,

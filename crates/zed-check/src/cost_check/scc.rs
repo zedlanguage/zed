@@ -409,26 +409,28 @@ pub(super) fn body_has_non_recursive_base_case(
     self_def: DefId,
     resolved: &ResolvedUnit,
 ) -> bool {
-    let mut memo: zed_hash::FastHashMap<ExprId, bool> = zed_hash::FastHashMap::default();
-    let mut stack: Vec<(ExprId, bool)> = vec![(body, false)];
+    let mut memo = zed_hash::FastHashMap::default();
+    let mut stack = vec![(body, false)];
+    let mut kids = Vec::new();
     while let Some((eid, expanded)) = stack.pop() {
         if memo.contains_key(&eid) {
             continue;
         }
         if !expanded {
             stack.push((eid, true));
-            let mut kids = Vec::new();
+            kids.clear();
             if let Some(ex) = ast.expr(eid) {
                 push_expr_children(ast, ex, &mut kids);
             }
-            for k in kids {
-                if !memo.contains_key(&k) {
-                    stack.push((k, false));
-                }
-            }
+            stack.extend(
+                kids.iter()
+                    .copied()
+                    .filter(|k| !memo.contains_key(k))
+                    .map(|k| (k, false)),
+            );
             continue;
         }
-        let ok = eval_expr_has_base_case(ast, eid, self_def, resolved, &memo);
+        let ok = eval_expr_has_base_case(ast, eid, self_def, resolved, &memo, &mut kids);
         memo.insert(eid, ok);
     }
     memo.get(&body).copied().unwrap_or(false)
@@ -440,6 +442,7 @@ fn eval_expr_has_base_case(
     self_def: DefId,
     resolved: &ResolvedUnit,
     memo: &zed_hash::FastHashMap<ExprId, bool>,
+    kids: &mut Vec<ExprId>,
 ) -> bool {
     let get = |id: ExprId| memo.get(&id).copied().unwrap_or(true);
     let Some(expr) = ast.expr(eid) else {
@@ -447,11 +450,9 @@ fn eval_expr_has_base_case(
     };
     match expr {
         Expr::Call { callee, args } => {
-            if matches!(resolved.expr_resolution(*callee), Some(Resolution::Single(d)) if *d == self_def)
-            {
-                return false;
-            }
-            get(*callee) && args.iter().filter_map(|a| a.value).all(get)
+            !matches!(resolved.expr_resolution(*callee), Some(Resolution::Single(d)) if *d == self_def)
+                && get(*callee)
+                && args.iter().filter_map(|a| a.value).all(get)
         }
         Expr::Lambda { .. } => true,
         Expr::If {
@@ -470,13 +471,15 @@ fn eval_expr_has_base_case(
             for &sid in stmts {
                 match ast.stmt(sid) {
                     Some(Stmt::Return(es)) => return es.iter().copied().all(get),
-                    Some(Stmt::Expr(e)) if expr_may_early_return_without_self(ast, *e, memo) => {
+                    Some(Stmt::Expr(e))
+                        if super::expr_dom::expr_may_early_return_without_self(ast, *e, memo) =>
+                    {
                         return true;
                     }
                     Some(_) => {
-                        let mut sk = Vec::new();
-                        push_stmt_children(ast, sid, &mut sk);
-                        if !sk.into_iter().all(get) {
+                        kids.clear();
+                        push_stmt_children(ast, sid, kids);
+                        if !kids.iter().copied().all(get) {
                             return false;
                         }
                     }
@@ -486,35 +489,9 @@ fn eval_expr_has_base_case(
             tail.is_none_or(get)
         }
         _ => {
-            let mut kids = Vec::new();
-            if let Some(ex) = ast.expr(eid) {
-                push_expr_children(ast, ex, &mut kids);
-            }
-            kids.into_iter().all(get)
+            kids.clear();
+            push_expr_children(ast, expr, kids);
+            kids.iter().copied().all(get)
         }
-    }
-}
-
-fn expr_may_early_return_without_self(
-    ast: &AstArena,
-    eid: ExprId,
-    memo: &zed_hash::FastHashMap<ExprId, bool>,
-) -> bool {
-    let get = |id: ExprId| memo.get(&id).copied().unwrap_or(true);
-    let has_ret = |id: ExprId| {
-        get(id)
-            && matches!(ast.expr(id), Some(Expr::Block { stmts, .. })
-                if stmts.iter().any(|&s| matches!(ast.stmt(s), Some(Stmt::Return(_)))))
-    };
-    match ast.expr(eid) {
-        Some(Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        }) if get(*cond) => has_ret(*then_branch) || else_branch.is_some_and(has_ret),
-        Some(Expr::Match { scrutinee, arms }) if get(*scrutinee) => {
-            arms.iter().any(|a| has_ret(a.body))
-        }
-        _ => false,
     }
 }

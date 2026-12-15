@@ -309,6 +309,48 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn pipeline_aot_error_and_unstripped_paths() {
+        let base = std::env::temp_dir().join(format!("zed_paot_cov_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_dest = base.join("existing_dir");
+        let _ = std::fs::create_dir_all(&dir_dest);
+
+        // 1. Rename failure onto an existing directory (root-safe EISDIR) cleans up tmp_path.
+        let tmp_f = base.join("staged_tmp");
+        let _ = std::fs::write(&tmp_f, b"x");
+        assert!(finalize_staged_executable(&tmp_f, &dir_dest).is_err());
+        assert!(!tmp_f.exists());
+
+        // 2. link_aot_object fails closed on empty/invalid object bytes.
+        let bad_obj = super::AotObject {
+            bytes: Vec::new(),
+            entry_symbol: "zed_aot_main".to_owned(),
+            opt_stats: super::OptStats::default(),
+            debug_summary: super::DwarfSummary::default(),
+        };
+        assert!(
+            super::link_aot_object(&bad_obj, &super::BuildConfig::new(base.join("o"))).is_err()
+        );
+
+        // 3. try_build_minimal_static_elf: strip=false returns None; dest=existing dir fails.
+        if let Ok(u) = crate::compile_source(
+            "min_cov.zed",
+            "main() -> int = 42;\n",
+            crate::CompileConfig::default(),
+        ) {
+            let mut cfg_unstrip = super::BuildConfig::new(base.join("unstripped_bin"));
+            cfg_unstrip.strip = false;
+            assert!(matches!(
+                super::try_build_minimal_static_elf(&u, &cfg_unstrip),
+                Ok(None)
+            ));
+            let cfg_dir = super::BuildConfig::new(&dir_dest);
+            assert!(super::try_build_minimal_static_elf(&u, &cfg_dir).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 #[cfg(test)]
