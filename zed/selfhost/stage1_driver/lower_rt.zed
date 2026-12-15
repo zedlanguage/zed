@@ -133,7 +133,7 @@ try_lower_builtin_call(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]
 } else if cname == "readFile" || cname == "fileExists" {
   lower_fs_builtin(fn_cnt, em, cname, avs)
 } else if cname == "min" || cname == "max" { lower_min_max(fn_cnt, em, cname, avs) } else if cname == "abs"
-  || cname == "fabs" { lower_abs_builtin(fn_cnt, em, avs) } else if (cname == "f64" || cname == "int")
+  || cname == "fabs" { lower_abs_builtin(fn_cnt, em, cname, avs) } else if (cname == "f64" || cname == "int")
   && avs.len == 1
   && match val_type_of(avs[0] else #outOfBounds -> #void) { #str -> true, _ -> false } {
   match avs[0] else #outOfBounds -> #void {

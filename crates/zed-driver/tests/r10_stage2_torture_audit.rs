@@ -64,22 +64,43 @@ fn assert_target_and_cli_regressions(stage2: &Path, tmp: &Path) -> TestRes {
     let app_s = app.to_str().ok_or("utf8")?;
     let obj_s = obj.to_str().ok_or("utf8")?;
 
-    // Target canonicalization across advertised triples & short aliases.
+    // Target canonicalization across advertised triples & short aliases:
+    // host x86-64 Linux builds cleanly; non-Linux-x64 targets fail closed with exit code 2
+    // naming the canonicalized triple (STAGE1-01..02).
+    let linux_out = run_exe(
+        stage2,
+        &["build", "--target", "linux-x64", app_s, "-o", obj_s],
+    )?;
+    assert!(
+        linux_out.status.success(),
+        "target linux-x64: {}",
+        err_str(&linux_out)
+    );
+    assert!(
+        out_str(&linux_out).contains("target=x86_64-unknown-linux-gnu"),
+        "expected canon x86_64-unknown-linux-gnu, got {}",
+        out_str(&linux_out)
+    );
     for (input, canon) in [
         ("x86_64-apple-darwin", "x86_64-apple-darwin"),
         ("aarch64-pc-windows-msvc", "aarch64-pc-windows-msvc"),
         ("wasm32-wasi", "wasm32-unknown-unknown"),
-        ("linux-x64", "x86_64-unknown-linux-gnu"),
         ("linux-arm64", "aarch64-unknown-linux-gnu"),
         ("macos-arm64", "aarch64-apple-darwin"),
         ("windows-x64", "x86_64-pc-windows-msvc"),
     ] {
         let out = run_exe(stage2, &["build", "--target", input, app_s, "-o", obj_s])?;
-        assert!(out.status.success(), "target {input}: {}", err_str(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected fail-closed exit 2 for unsupported stage1 target {input}, got {:?}: {}",
+            out.status.code(),
+            err_str(&out)
+        );
         assert!(
-            out_str(&out).contains(&format!("target={canon}")),
-            "expected canon {canon}, got {}",
-            out_str(&out)
+            err_str(&out).contains(&format!("target '{canon}'")),
+            "expected canonicalized unsupported target '{canon}' in stderr, got {}",
+            err_str(&out)
         );
     }
 

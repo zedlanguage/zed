@@ -30,29 +30,29 @@ import inst_arm64.{
 
 import util.{align_up};
 
-local A64_IMM12_SHIFT: int = 12;
+local A64_IMM12_SHIFT = 12;
 
-local A64_IMM12_MASK: int = 4095;
+local A64_IMM12_MASK = 4095;
 
-local A64_MOVK_SHIFT_16: int = 16;
+local A64_MOVK_SHIFT_16 = 16;
 
-local A64_CHKSTK_UXTX_SHIFT: int = 4;
+local A64_CHKSTK_UXTX_SHIFT = 4;
 
-local WASM_OP_RETURN: int = 0x0F;
+local WASM_OP_RETURN = 0x0F;
 
-local WASM_OP_GLOBAL_GET: int = 0x23;
+local WASM_OP_GLOBAL_GET = 0x23;
 
-local WASM_OP_GLOBAL_SET: int = 0x24;
+local WASM_OP_GLOBAL_SET = 0x24;
 
-local WASM_OP_I32_CONST: int = 0x41;
+local WASM_OP_I32_CONST = 0x41;
 
-local WASM_OP_I32_ADD: int = 0x6A;
+local WASM_OP_I32_ADD = 0x6A;
 
-local WASM_OP_I32_SUB: int = 0x6B;
+local WASM_OP_I32_SUB = 0x6B;
 
-local WASM_SLEB_MAX_BYTES: int = 6;
+local WASM_SLEB_MAX_BYTES = 6;
 
-local WASM_FRAME_INST_COUNT: int = 9;
+local WASM_FRAME_INST_COUNT = 9;
 
 local ai(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, shift: int) -> ArmInst = ArmInst(
   op:,

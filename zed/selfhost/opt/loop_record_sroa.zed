@@ -14,10 +14,10 @@
 //!   (`1..=MAX_RECORD_SROA_FIELDS`) when `ValueRepr` compatibility holds across every branch and consumer.
 
 /// Maximum number of live projected record fields scalarized across a `Gamma`.
-MAX_RECORD_SROA_FIELDS: int = 16;
+MAX_RECORD_SROA_FIELDS = 16;
 
 /// Maximum bounded SROA fixpoint iterations per module.
-MAX_SROA_PASSES: int = 4;
+MAX_SROA_PASSES = 4;
 
 /// Summary counters returned by `sroa_loop_records` (`zed_opt::LoopRecordSroaReport`).
 ///

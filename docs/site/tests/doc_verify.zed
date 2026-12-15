@@ -1,7 +1,7 @@
-// Self-hosted automated doc-site and reactive-playground verifier. Verifies BFS
-// curriculum and treeview/anchor referential integrity, checked inline doc directives (`{@link}`, `{@type}`,
-// `{@sig}`, `{@source}`, `{@eval}`), colspan multi-level map header sums, and 4-profile
-// reactive/batch/retained commutation in O(V + E).
+// Self-hosted automated doc-site and reactive-playground verifier. Verifies BFS curriculum and
+// treeview/anchor referential integrity, checked inline doc directives (`{@link}`, `{@type}`, `{@sig}`,
+// `{@source}`, `{@eval}`), colspan multi-level map header sums, and 4-profile reactive/batch/retained
+// commutation in O(V + E).
 
 struct DvTocReport { status: int, topic_count: int, link_count: int, viz_count: int, digest: int }
 

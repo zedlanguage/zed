@@ -6,7 +6,7 @@
 import cli.targets.{TargetSpecFlags};
 
 /// Optimization level shared by `check`, `run`, `build`, and `inspect`.
-type OptTier = #fast | #speed | #release;
+type OptTier = #off | #debug | #fast | #speed | #release;
 
 /// Diagnostic output format for `zedc check --format`.
 type DiagFmt = #plain | #ansi | #json;
@@ -182,13 +182,21 @@ need_flag_val(args: [Utf8String], idx: int, flag: Utf8String) -> #ok(Utf8String)
   match args[idx] { #outOfBounds -> #err("flag `" ++ flag ++ "` requires a value"), v -> #ok(v) }
 };
 
-/// Parses an `--opt` tier (`fast`, `speed`, `release`).
+/// Parses an `--opt` tier (`off`, `debug`, `fast`, `speed`, `release`).
 parse_opt_tier(raw: Utf8String) -> #ok(OptTier) | #err(Utf8String) = match raw {
+  "off" -> #ok(#off),
+  "debug" -> #ok(#debug),
   "fast" -> #ok(#fast),
   "speed" -> #ok(#speed),
   "release" -> #ok(#release),
-  _ -> #err("invalid `--opt` value `" ++ raw ++ "` (expected `fast`, `speed`, or `release`)"),
-} test { "fast" -> #ok(#fast), "speed" -> #ok(#speed), "release" -> #ok(#release) }
+  _ -> #err("invalid `--opt` value `" ++ raw ++ "` (expected `off`, `debug`, `fast`, `speed`, or `release`)"),
+} test {
+  "off" -> #ok(#off),
+  "debug" -> #ok(#debug),
+  "fast" -> #ok(#fast),
+  "speed" -> #ok(#speed),
+  "release" -> #ok(#release),
+}
 
 /// Parses a `zedc check --format` value (`plain`, `ansi`, `json`).
 parse_diag_fmt(raw: Utf8String) -> #ok(DiagFmt) | #err(Utf8String) = match raw {
@@ -198,10 +206,11 @@ parse_diag_fmt(raw: Utf8String) -> #ok(DiagFmt) | #err(Utf8String) = match raw {
   _ -> #err("invalid `--format` value `" ++ raw ++ "`"),
 };
 
-/// Parses a `zedc build --output-mode` value (`print`, `exit`, `silent`).
+/// Parses a `zedc build --output-mode` value (`print`, `exit-code`, `exit`, `silent`).
 parse_output_mode(raw: Utf8String) -> #ok(OutputMode) | #err(Utf8String) = match raw {
   "print" -> #ok(#print),
+  "exit-code" -> #ok(#exit),
   "exit" -> #ok(#exit),
   "silent" -> #ok(#silent),
-  _ -> #err("invalid `--output-mode` value `" ++ raw ++ "` (expected `print`, `exit`, or `silent`)"),
-} test { "print" -> #ok(#print), "exit" -> #ok(#exit), "silent" -> #ok(#silent) }
+  _ -> #err("invalid `--output-mode` value `" ++ raw ++ "` (expected `print`, `exit-code`, or `silent`)"),
+} test { "print" -> #ok(#print), "exit-code" -> #ok(#exit), "exit" -> #ok(#exit), "silent" -> #ok(#silent) }

@@ -46,81 +46,84 @@ import spec.{ABI_WIN64_X64, ABI_WINDOWS_ARM64, AbiSpec, ISA_AARCH64, ISA_X86_64}
 
 import util.{align_up, gi, push_u16_le, push_u32_le, read_u32_le};
 
+/// Unwind code slot count (`3`) for far saves and 32-bit stack allocations.
+local UWOP_SLOTS_3 = 3;
+
 // --- 1. Win64 x64 Unwind Operation Constants ---
 
 /// Win64 `UWOP_PUSH_NONVOL` (`0`).
-UWOP_PUSH_NONVOL: int = 0;
+UWOP_PUSH_NONVOL = 0;
 
 /// Win64 `UWOP_ALLOC_LARGE` (`1`).
-UWOP_ALLOC_LARGE: int = 1;
+UWOP_ALLOC_LARGE = 1;
 
 /// Win64 `UWOP_ALLOC_SMALL` (`2`).
-UWOP_ALLOC_SMALL: int = 2;
+UWOP_ALLOC_SMALL = 2;
 
 /// Win64 `UWOP_SET_FPREG` (`3`).
-UWOP_SET_FPREG: int = 3;
+UWOP_SET_FPREG = 3;
 
 /// Win64 `UWOP_SAVE_XMM128` (`8`).
-UWOP_SAVE_XMM128: int = 8;
+UWOP_SAVE_XMM128 = 8;
 
 // --- 2. DWARF CFI Operation Constants ---
 
 /// DWARF `DW_CFA_def_cfa` (`12`).
-DW_CFA_DEF_CFA: int = 12;
+DW_CFA_DEF_CFA = 12;
 
 /// DWARF `DW_CFA_def_cfa_register` (`13`).
-DW_CFA_DEF_CFA_REGISTER: int = 13;
+DW_CFA_DEF_CFA_REGISTER = 13;
 
 /// DWARF `DW_CFA_def_cfa_offset` (`14`).
-DW_CFA_DEF_CFA_OFFSET: int = 14;
+DW_CFA_DEF_CFA_OFFSET = 14;
 
 /// DWARF `DW_CFA_offset_extended` (`5`).
-DW_CFA_OFFSET_EXTENDED: int = 5;
+DW_CFA_OFFSET_EXTENDED = 5;
 
 /// DWARF `DW_CFA_offset` primary opcode base (`0x80 = 128`).
-DW_CFA_OFFSET_BASE: int = 128;
+DW_CFA_OFFSET_BASE = 128;
 
 // --- 3. Private SEH & DWARF Encoding Constants ---
 
-local UWOP_SAVE_NONVOL: int = 4;
+local UWOP_SAVE_NONVOL = 4;
 
-local UWOP_SAVE_NONVOL_FAR: int = 5;
+local UWOP_SAVE_NONVOL_FAR = 5;
 
-local UWOP_SAVE_XMM128_FAR: int = 9;
+local UWOP_SAVE_XMM128_FAR = 9;
 
-local UWOP_ALLOC_LARGE_32BIT_INFO: int = 16;
+local UWOP_ALLOC_LARGE_32BIT_INFO = 16;
 
-local UWOP_ALLOC_LARGE_16BIT_MAX: int = 524280;
+local UWOP_ALLOC_LARGE_16BIT_MAX = 524280;
 
-local UWOP_INFO_SHIFT: int = 4;
+local UWOP_INFO_SHIFT = 4;
 
-local UWOP_OP_MASK: int = 15;
+local UWOP_OP_MASK = 15;
 
-local X64_PDATA_BYTES: int = 12;
+local X64_PDATA_BYTES = 12;
 
-local ARM64_PDATA_BYTES: int = 8;
+local ARM64_PDATA_BYTES = 8;
 
-local SEH_HDR_BYTES: int = 4;
+local SEH_HDR_BYTES = 4;
 
-local SEH_ALIGN_MASK: int = 3;
+local SEH_ALIGN_MASK = 3;
 
-local ARM64_XDATA_CW_MASK: int = 31;
+local ARM64_XDATA_CW_MASK = 31;
 
-local DWARF_X64_RBP: int = 6;
+local DWARF_X64_RBP = 6;
 
-local DWARF_X64_RSP: int = 7;
+local DWARF_X64_RSP = 7;
 
-local DWARF_X64_RIP: int = 16;
+local DWARF_X64_RIP = 16;
 
-local DWARF_X64_FIRST_SAVE_OFF: int = -24;
+local DWARF_X64_FIRST_SAVE_OFF = -24;
 
-local DWARF_X64_FIRST_SAVE_FAC: int = 3;
+local DWARF_X64_FIRST_SAVE_FAC = 3;
 
-local DWARF_A64_V_BASE: int = 64;
+local DWARF_A64_V_BASE = 64;
 
-local DWARF_REG_LO6_MASK: int = 63;
+local DWARF_REG_LO6_MASK = 63;
 
-local ULEB_MAX_BYTES: int = 10;
+local ULEB_MAX_BYTES = 10;
 
 /// Synthesized Windows SEH `.pdata` + `.xdata` unwind table pair for one function.
 struct SehUnwindData {
@@ -261,9 +264,9 @@ emit_win_arm64_seh(
 );
 
 local x64_unwind_slots(op: int, info: int) -> int = if op == UWOP_ALLOC_LARGE {
-  if info == 0 then 2 else 3
+  if info == 0 then 2 else UWOP_SLOTS_3
 } else if op == UWOP_SAVE_NONVOL || op == UWOP_SAVE_XMM128 { 2 } else if op == UWOP_SAVE_NONVOL_FAR
-  || op == UWOP_SAVE_XMM128_FAR { 3 } else { 1 };
+  || op == UWOP_SAVE_XMM128_FAR { UWOP_SLOTS_3 } else { 1 };
 
 local verify_x64_unwind_codes(xdata: [int], prolog: int, cnt: int) -> bool = loop k {
   initial slot = 0;

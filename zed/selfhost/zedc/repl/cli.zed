@@ -22,7 +22,7 @@ import zedc.repl.{ReplArgs};
 
 import zedc.zedc_lib.{command_wants_json, execute_cli_pure};
 
-import zedc.zedc_lib_parse.{parse_cli_args};
+import zedc.zedc_lib_parse.{expand_cli_eq_args, parse_cli_args};
 
 import zedc.zedc_lib_parse_tools.{cli_need_val};
 
@@ -187,7 +187,7 @@ local extract_cache_and_prop_opts(args: [Utf8String]) -> #ok((CacheOptions, Prop
 /// ## Returns
 /// `#ok((CliRoute, wants_json))` or `#err(reason)`.
 route_augmented_cli(raw_argv: [Utf8String]) -> #ok((CliRoute, bool)) | #err(Utf8String) {
-  argv = normalize_top_level_format_args(raw_argv);
+  argv = expand_cli_eq_args(normalize_top_level_format_args(raw_argv));
   sub = argv[1] else #outOfBounds -> "";
   if argv.len >= 2 && sub == "repl" {
     rest = argv.slice(2, argv.len);

@@ -7,9 +7,19 @@
 // separated by single spaces.
 struct Stacks { vals: [int], ops: [Utf8String] }
 
-wrap(x: int) -> int = x mod 65536;
+MOD_U16 = 65536;
 
-prec(o: Utf8String) -> int = if o == "+" || o == "-" { 1 } else if o == "*" { 2 } else { 3 };
+PREC_ADD = 1;
+
+PREC_MUL = 2;
+
+PREC_POW = 3;
+
+wrap(x: int) -> int = x mod MOD_U16;
+
+prec(o: Utf8String) -> int = if o == "+" || o == "-" { PREC_ADD } else if o == "*" { PREC_MUL } else {
+  PREC_POW
+};
 
 isOp(tok: Utf8String) -> bool = tok == "+" || tok == "-" || tok == "*" || tok == "^";
 

@@ -47,76 +47,76 @@ import x64.{
 };
 
 /// Control region size in bytes (`64`).
-local CTRL_REGION_LEN: int = 64;
+local CTRL_REGION_LEN = 64;
 
 /// Outcome digest packing multiplier (`100 * accesses + edges`).
-local CTRL_DIGEST_SCALE: int = 100;
+local CTRL_DIGEST_SCALE = 100;
 
 /// Control outcome code: `#boundsFault`.
-local OUT_BOUNDS: int = -1;
+local OUT_BOUNDS = -1;
 
 /// Control outcome code: `#uafFault`.
-local OUT_UAF: int = -2;
+local OUT_UAF = -2;
 
 /// Control outcome code: `#alignFault`.
-local OUT_ALIGN: int = -3;
+local OUT_ALIGN = -3;
 
 /// Control outcome code: `#cfgError`.
-local OUT_CFG: int = -4;
+local OUT_CFG = -4;
 
 /// Control outcome code: `#hintMismatch`.
-local OUT_HINT_MISMATCH: int = -5;
+local OUT_HINT_MISMATCH = -5;
 
 /// Control outcome code: `#hintError`.
-local OUT_HINT_ERROR: int = -6;
+local OUT_HINT_ERROR = -6;
 
 /// Control outcome code: `#decodeError`.
-local OUT_DECODE_ERROR: int = -7;
+local OUT_DECODE_ERROR = -7;
 
 /// CT control outcome: accepted with expected counts.
-local CT_CTRL_OK: int = 0;
+local CT_CTRL_OK = 0;
 
 /// CT control outcome: `#ctViolation`.
-local CT_CTRL_VIOLATION: int = 1;
+local CT_CTRL_VIOLATION = 1;
 
 /// CT control outcome: `#hintMismatch`.
-local CT_CTRL_HINT_MISMATCH: int = 2;
+local CT_CTRL_HINT_MISMATCH = 2;
 
 /// CT control outcome: unexpected / other error.
-local CT_CTRL_OTHER: int = 3;
+local CT_CTRL_OTHER = 3;
 
 /// Entry secret taint mask marking register `1` as `#secret`.
-local SECRET_REG1_MASK: int = 2;
+local SECRET_REG1_MASK = 2;
 
 /// Interpreter fuel limit for dynamic trace oracles.
-local ORACLE_FUEL: int = 64;
+local ORACLE_FUEL = 64;
 
 /// Interpreter memory word count (`8` words = `64` bytes).
-local ORACLE_MEM_WORDS: int = 8;
+local ORACLE_MEM_WORDS = 8;
 
 /// Interpreter x86-64 register file size (`16`).
-local X64_REG_COUNT: int = 16;
+local X64_REG_COUNT = 16;
 
 /// Interpreter AArch64 register file size (`32`).
-local A64_REG_COUNT: int = 32;
+local A64_REG_COUNT = 32;
 
 /// x86-64 `CMOVL`/`JL` condition code (`12`) used in CT controls.
-local X64_CC_L: int = 12;
+local X64_CC_L = 12;
 
 /// AArch64 `LT` condition code (`11`) used in CT controls.
-local A64_CC_LT: int = 11;
+local A64_CC_LT = 11;
 
 /// Expected positive safety digest for `mv_check_x64` (`2` accesses, `3` edges).
-local X64_EXPECT_POS_DIGEST: int = 203;
+local X64_EXPECT_POS_DIGEST = 203;
 
 /// Expected negative safety digest for `mv_check_x64` (`-100 - 7` mops).
-local X64_EXPECT_NEG_DIGEST: int = -107;
+local X64_EXPECT_NEG_DIGEST = -107;
 
 /// Expected success digest returned by `mv_check_x64`.
-local X64_CTRL_PASS_DIGEST: int = 2031;
+local X64_CTRL_PASS_DIGEST = 2031;
 
 /// Expected success digest returned by `mv_ct_controls`.
-local CT_CTRL_PASS_DIGEST: int = 1111;
+local CT_CTRL_PASS_DIGEST = 1111;
 
 /// Pointer fact into region `0`.
 local pf(pc: int, reg: int, lo: int, hi: int, md: int, res: int) -> PtrFact = PtrFact(

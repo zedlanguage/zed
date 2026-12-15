@@ -138,7 +138,7 @@ local parse_test_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
 }
 
 /// Splits `--flag=value` tokens into `["--flag", "value"]` strictly before `--`.
-local expand_cli_eq_args(argv: [Utf8String]) -> [Utf8String] = loop i {
+expand_cli_eq_args(argv: [Utf8String]) -> [Utf8String] = loop i {
   initial .out: [Utf8String] = [];
   initial .in_tail = false;
   while i < argv.len;
@@ -190,7 +190,9 @@ local parse_simple_cmd(name: Utf8String, args: [Utf8String]) -> #ok(Command) | #
           #none -> {
             err' = "invalid `--stack-limit`";
           },
-          n -> {
+          n -> if n <= 0 {
+            err' = "invalid `--stack-limit`";
+          } else {
             sl' = n;
             i' = i + 2;
           },
@@ -357,6 +359,33 @@ local step_global_tok(g: GlobalScan, argv: [Utf8String], i: int) -> #ok((GlobalS
   }
 }
 
+/// Builds a default `zedc info` [Cli] for top-level `-h`/`--help`/`-V`/`--version`.
+local make_help_info_cli() -> #ok(Cli) | #err(Utf8String) = match dispatch_subcommand_parse(
+  "info",
+  [],
+  #none,
+  #none,
+  false,
+) {
+  #err(e) -> #err(e),
+  #ok(cmd) -> #ok(
+    Cli(
+      target: #none,
+      device: DeviceArgs(
+        backend: #none,
+        gpu_backend: #none,
+        debug_nan_origin: false,
+        emit_obj: false,
+        pgo_generate: #none,
+        pgo_use: #none,
+      ),
+      wasi: false,
+      standalone: false,
+      command: cmd,
+    ),
+  ),
+};
+
 /// Parses a complete `argv` array (including `argv[0]`) into a [Cli] value in `O(|argv|)` time.
 ///
 /// Mirrors `Cli::try_parse_from(normalize_top_level_format_args(argv))`.
@@ -368,7 +397,11 @@ local step_global_tok(g: GlobalScan, argv: [Utf8String], i: int) -> #ok((GlobalS
 /// `#ok(Cli)` or `#err(reason)`.
 parse_cli_args(raw_argv: [Utf8String]) -> #ok(Cli) | #err(Utf8String) {
   argv = expand_cli_eq_args(normalize_top_level_format_args(raw_argv));
-  if argv.len < 2 { #err("missing subcommand (try `zedc --help`)") } else {
+  first = argv[1] else #outOfBounds -> "";
+  if argv.len < 2 { #err("missing subcommand (try `zedc --help`)") } else if first == "--help"
+    || first == "-h"
+    || first == "--version"
+    || first == "-V" { make_help_info_cli() } else {
     init = GlobalScan(
       target: #none,
       backend: #none,

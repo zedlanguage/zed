@@ -15,10 +15,10 @@
 //!   invariants while eliminating `RC >= 2` COW cloning on `.push()` / `.set()`.
 
 /// Maximum aggregate arity unpacked per `Theta` carried state slot.
-MAX_UNPACK_ARITY: int = 16;
+MAX_UNPACK_ARITY = 16;
 
 /// Maximum bounded unpack passes to unwrap nested packed aggregates.
-MAX_UNPACK_PASSES: int = 2;
+MAX_UNPACK_PASSES = 2;
 
 /// Summary metrics returned by `Theta` aggregate-state unpacking (`zed_opt::ThetaUnpackReport`).
 ///

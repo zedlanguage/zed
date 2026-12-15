@@ -9,6 +9,10 @@
 // written at step L7.5), as in 17 plus the lateness bound and the policy #drop.
 struct Reading { id: Utf8String, t: int, v: int }
 
+WINDOW_WIDTH = 10;
+
+ALLOWED_LATENESS = 5;
+
 // Parses `"id t value"`; uses `t = -1` as a sentinel so malformed lines are filtered out.
 parse(l: Utf8String) -> Reading {
   w = l.split(" ");
@@ -23,7 +27,7 @@ sensors: Stream(Utf8String);
 
 main(m: MainArgs) {
   rs = sensors.map(l -> parse(l)).where(r -> r.t >= 0);
-  wins = rs.window(width: 10, time: r -> r.t, lateness: 5, late: #drop);
+  wins = rs.window(width: WINDOW_WIDTH, time: r -> r.t, lateness: ALLOWED_LATENESS, late: #drop);
   m.stdout <- for w -> win in wins {
     firsts = win.group(r -> r.id).map(g -> g.first);
     "${w}: ${(for id -> r in firsts { "${id}=${r.v}" }).concat(" ")}"

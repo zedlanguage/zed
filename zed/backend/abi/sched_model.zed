@@ -17,65 +17,65 @@ import util.{fill_i, gi, si, si_add};
 // --- 1. Scheduler Node Operation Kinds (`0..=10`) ---
 
 /// 1-cycle integer ALU operation (`add`/`sub`/`and`/`or`/`xor`/`shift`).
-SOP_ALU: int = 0;
+SOP_ALU = 0;
 
 /// Integer multiply (`imul` 3 cycles on x86-64, `mul`/`madd` 4 cycles on AArch64).
-SOP_MUL: int = 1;
+SOP_MUL = 1;
 
 /// Memory load (`mov r, [mem]` / `ldr` 4 cycles; eligible for AArch64 `ldp` pairing).
-SOP_LOAD: int = 2;
+SOP_LOAD = 2;
 
 /// Memory store (`mov [mem], r` / `str` 1 cycle; eligible for AArch64 `stp` pairing).
-SOP_STORE: int = 3;
+SOP_STORE = 3;
 
 /// Floating-point / SIMD FMA operation (`vfmadd*` 4 cycles on x86-64, `fmadd` 5 cycles on AArch64).
-SOP_FP_FMA: int = 4;
+SOP_FP_FMA = 4;
 
 /// Flag-producing comparison/test (`cmp`/`test` on x86-64, `adds`/`subs`/`cmp` on AArch64).
-SOP_CMP_TEST: int = 5;
+SOP_CMP_TEST = 5;
 
 /// Conditional branch consuming flags (`jcc` on x86-64, `b.cc` on AArch64).
-SOP_BRANCH: int = 6;
+SOP_BRANCH = 6;
 
 /// Function call instruction (`call` / `bl`, 5 cycles).
-SOP_CALL: int = 7;
+SOP_CALL = 7;
 
 /// `@cryptosafe` hardware timing barrier (`DOIT` / `msr dit` boundary — strictly non-reorderable).
-SOP_CRYPTO_BARRIER: int = 8;
+SOP_CRYPTO_BARRIER = 8;
 
 /// `@cryptosafe` branchless `select_spectre_guard` (`cmov`+barrier / `csel`+`csdb`).
-SOP_SPECTRE_GUARD: int = 9;
+SOP_SPECTRE_GUARD = 9;
 
 /// Hardware integer division (`idiv` / `sdiv`, 14 cycles).
-SOP_DIV: int = 10;
+SOP_DIV = 10;
 
 // --- 2. Private Architectural Latency & Pressure Constants ---
 
-local X64_LAT_MUL: int = 3;
+local X64_LAT_MUL = 3;
 
-local X64_LAT_LOAD: int = 4;
+local X64_LAT_LOAD = 4;
 
-local X64_LAT_FP_FMA: int = 4;
+local X64_LAT_FP_FMA = 4;
 
-local X64_LAT_DIV: int = 14;
+local X64_LAT_DIV = 14;
 
-local A64_LAT_MUL: int = 4;
+local A64_LAT_MUL = 4;
 
-local A64_LAT_LOAD: int = 4;
+local A64_LAT_LOAD = 4;
 
-local A64_LAT_FP_FMA: int = 5;
+local A64_LAT_FP_FMA = 5;
 
-local A64_LAT_DIV: int = 14;
+local A64_LAT_DIV = 14;
 
-local WASM_PRESSURE_LIMIT: int = 64;
+local WASM_PRESSURE_LIMIT = 64;
 
-local WASM_LAT_LOAD: int = 3;
+local WASM_LAT_LOAD = 3;
 
-local WASM_LAT_FP_FMA: int = 3;
+local WASM_LAT_FP_FMA = 3;
 
-local WASM_LAT_DIV: int = 10;
+local WASM_LAT_DIV = 10;
 
-local LAT_CALL: int = 5;
+local LAT_CALL = 5;
 
 /// Declarative per-architecture scheduling parameters derived from [ArchRegModel].
 struct ArchSchedModel {
