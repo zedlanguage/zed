@@ -108,6 +108,15 @@ pub fn check_jvp_units(
         (JvpUnitMode::DirectionalScale, Some((num, _)), Some(u)) => {
             Ok(Some(QuantityType::strict(num, u, UnitOrigin::Derived)))
         }
+        (JvpUnitMode::DirectionalScale, None, Some(u)) if !u.is_dimensionless_unkinded() => {
+            let num = primal_units
+                .iter()
+                .chain(tangent_units.iter())
+                .flatten()
+                .next()
+                .map_or(zed_domains::units_affine::NumericKind::F64, |q| q.numeric);
+            Ok(Some(QuantityType::strict(num, u, UnitOrigin::Derived)))
+        }
         (_, Some((num, y_u)), _) => Ok(Some(QuantityType::strict(num, y_u, UnitOrigin::Derived))),
         _ => Ok(None),
     }
