@@ -2,8 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::parse::{Frame, ItemResume, MatchRes, MemoEntry, TextParser};
-use super::{RtCharClass, RtGExpr, RtGrammarRule, RtGrammarVal, RtRepeatKind, RtRuleKind};
+use super::memo::{LazyVal, MatchRes, MemoEntry, ValArena};
+use super::parse::{Frame, ItemResume, TextParser};
+use super::{RtCharClass, RtGExpr, RtGrammarRule, RtRepeatKind, RtRuleKind};
 
 pub(super) fn push_rule_call<'a>(
     p: &mut TextParser<'a>,
@@ -20,14 +21,18 @@ pub(super) fn push_rule_call<'a>(
     } else {
         start
     };
-    if let Some(entry) = p.memo.get(&(rule_idx, eff_start)).cloned() {
+    if let Some(entry) = p.memo.get(rule_idx, eff_start) {
         *cur_res = match entry {
             MemoEntry::Done(res) => res,
             MemoEntry::Active => None,
         };
         return;
     }
-    p.memo.insert((rule_idx, eff_start), MemoEntry::Active);
+    if rule.is_lr {
+        p.memo.insert_active(rule_idx, eff_start, MemoEntry::Active);
+    } else {
+        p.memo.insert(rule_idx, eff_start, false, MemoEntry::Active);
+    }
     let next_phrase = match rule.kind {
         RtRuleKind::StructPhrase => true,
         RtRuleKind::Token | RtRuleKind::StructBinary => false,
@@ -60,10 +65,14 @@ pub(super) fn enter_expr<'a>(
                 .get(at..)
                 .is_some_and(|r| r.starts_with(lit.as_bytes()))
             {
+                let end = at + lit.len();
                 *cur_res = Some(MatchRes {
-                    end: at + lit.len(),
-                    val: RtGrammarVal::Str(lit.clone()),
-                    fields: Vec::new(),
+                    end,
+                    val: LazyVal::Span {
+                        start: at as u32,
+                        end: end as u32,
+                    },
+                    fields_id: None,
                 });
             } else {
                 p.note_fail(at, lit.as_str());
@@ -120,7 +129,7 @@ pub(super) fn enter_expr<'a>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared Seq/Choice frame initializer threads parser, span, position, phrase flag, stack, next, and result"
+    reason = "shared Seq/Choice frame helper threads parser, span, pos, phrase, stack, and out"
 )]
 fn enter_seq_or_choice<'a>(
     p: &TextParser<'a>,
@@ -134,10 +143,13 @@ fn enter_seq_or_choice<'a>(
 ) {
     let slice = &p.prog.children[span.0 as usize..span.0 as usize + usize::from(span.1)];
     if slice.is_empty() {
-        *cur_res = is_seq.then(|| MatchRes {
+        *cur_res = is_seq.then_some(MatchRes {
             end: pos,
-            val: RtGrammarVal::Str(String::new()),
-            fields: Vec::new(),
+            val: LazyVal::Span {
+                start: pos as u32,
+                end: pos as u32,
+            },
+            fields_id: None,
         });
         return;
     }
@@ -175,8 +187,11 @@ fn match_char_class<'a>(p: &mut TextParser<'a>, cc: RtCharClass, pos: usize) -> 
         let end = pos + ch.len_utf8();
         Some(MatchRes {
             end,
-            val: RtGrammarVal::Str(p.input[pos..end].to_owned()),
-            fields: Vec::new(),
+            val: LazyVal::Span {
+                start: pos as u32,
+                end: end as u32,
+            },
+            fields_id: None,
         })
     } else {
         let label = match cc {
@@ -227,7 +242,7 @@ pub(super) fn resume_frame<'a>(
                 return;
             };
             let next_pos = m.end;
-            fields.extend(m.fields);
+            p.arena.append_fields_into(m.fields_id, &mut fields);
             let next_idx = idx + 1;
             if next_idx < children.len() {
                 stack.push(Frame::Seq {
@@ -239,11 +254,14 @@ pub(super) fn resume_frame<'a>(
                 });
                 *entering = Some((children[next_idx], next_pos, sp));
             } else {
-                let slice_str = p.input.get(start..next_pos).unwrap_or("").to_owned();
+                let fields_id = p.arena.intern_fields(fields);
                 *cur_res = Some(MatchRes {
                     end: next_pos,
-                    val: RtGrammarVal::Str(slice_str),
-                    fields,
+                    val: LazyVal::Span {
+                        start: start as u32,
+                        end: next_pos as u32,
+                    },
+                    fields_id,
                 });
             }
         }
@@ -279,16 +297,14 @@ fn resume_rule<'a>(
     let rule = &p.prog.rules[rule_idx as usize];
     let wrapped = cur_res
         .take()
-        .map(|m| build_rule_value(rule, p.input, start, m));
+        .map(|m| build_rule_value(rule, &mut p.arena, start, m));
     if is_lr {
         if let Some(m) = wrapped
             && lr_best.as_ref().is_none_or(|b| m.end > b.end)
         {
-            p.memo.retain(|&(r, pos), _| {
-                !(pos == start && r != rule_idx && p.prog.rules[r as usize].is_lr)
-            });
+            p.memo.bump_lr_gen(start);
             p.memo
-                .insert((rule_idx, start), MemoEntry::Done(Some(m.clone())));
+                .insert_active(rule_idx, start, MemoEntry::Done(Some(m)));
             let next_phrase = match rule.kind {
                 RtRuleKind::StructPhrase => true,
                 RtRuleKind::Token | RtRuleKind::StructBinary => false,
@@ -306,14 +322,15 @@ fn resume_rule<'a>(
             return;
         }
         let final_res = if lr_seeded { lr_best } else { None };
+        p.memo.bump_lr_gen(start);
         p.memo
-            .insert((rule_idx, start), MemoEntry::Done(final_res.clone()));
+            .insert(rule_idx, start, true, MemoEntry::Done(final_res));
         *phrase = prev_phrase;
         *cur_res = final_res;
         return;
     }
     p.memo
-        .insert((rule_idx, start), MemoEntry::Done(wrapped.clone()));
+        .insert(rule_idx, start, false, MemoEntry::Done(wrapped));
     *phrase = prev_phrase;
     *cur_res = wrapped;
 }
@@ -330,7 +347,7 @@ fn resume_item<'a>(
             let next_p = if st.phrase { p.skip_ws(m.end) } else { m.end };
             if next_p <= st.pre_sep_pos {
                 let end = st.pre_sep_pos;
-                *cur_res = Some(st.finish_with_end(p.input, end));
+                *cur_res = Some(st.finish_with_end(&mut p.arena, end));
                 return;
             }
             st.cur = next_p;
@@ -340,41 +357,41 @@ fn resume_item<'a>(
             *entering = Some((primary, next_p, ph));
         } else {
             let end = st.pre_sep_pos;
-            *cur_res = Some(st.finish_with_end(p.input, end));
+            *cur_res = Some(st.finish_with_end(&mut p.arena, end));
         }
         return;
     }
     match st.repeat {
         RtRepeatKind::Once => {
             *cur_res = cur_res.take().map(|m| {
-                let fields = st
+                let fields_id = st
                     .capture_sym
-                    .map_or(m.fields, |sym| vec![(sym, m.val.clone())]);
+                    .map_or(m.fields_id, |sym| p.arena.intern_single_field(sym, m.val));
                 MatchRes {
                     end: m.end,
                     val: m.val,
-                    fields,
+                    fields_id,
                 }
             });
         }
         RtRepeatKind::Optional => {
             *cur_res = Some(match cur_res.take() {
                 Some(m) => {
-                    let fields = st
+                    let fields_id = st
                         .capture_sym
-                        .map_or(m.fields, |sym| vec![(sym, m.val.clone())]);
+                        .map_or(m.fields_id, |sym| p.arena.intern_single_field(sym, m.val));
                     MatchRes {
                         end: m.end,
                         val: m.val,
-                        fields,
+                        fields_id,
                     }
                 }
                 None => MatchRes {
                     end: st.start,
-                    val: RtGrammarVal::NoneAtom,
-                    fields: st
+                    val: LazyVal::NoneAtom,
+                    fields_id: st
                         .capture_sym
-                        .map_or_else(Vec::new, |sym| vec![(sym, RtGrammarVal::NoneAtom)]),
+                        .and_then(|sym| p.arena.intern_single_field(sym, LazyVal::NoneAtom)),
                 },
             });
         }
@@ -403,12 +420,12 @@ fn resume_item_many<'a>(
                 } else {
                     st.pre_sep_pos
                 };
-                *cur_res = Some(st.finish_with_end(p.input, end));
+                *cur_res = Some(st.finish_with_end(&mut p.arena, end));
             }
             return;
         }
         st.vals.push(m.val);
-        st.fields.extend(m.fields);
+        p.arena.append_fields_into(m.fields_id, &mut st.fields);
         st.cur = m.end;
         st.pre_sep_pos = m.end;
         let ph = st.phrase;
@@ -433,30 +450,36 @@ fn resume_item_many<'a>(
         } else {
             st.pre_sep_pos
         };
-        *cur_res = Some(st.finish_with_end(p.input, end));
+        *cur_res = Some(st.finish_with_end(&mut p.arena, end));
     }
 }
 
-fn build_rule_value(rule: &RtGrammarRule, input: &str, start: usize, m: MatchRes) -> MatchRes {
+fn build_rule_value(
+    rule: &RtGrammarRule,
+    arena: &mut ValArena,
+    start: usize,
+    m: MatchRes,
+) -> MatchRes {
     match rule.kind {
         RtRuleKind::Token => MatchRes {
             end: m.end,
-            val: RtGrammarVal::Str(input.get(start..m.end).unwrap_or("").to_owned()),
-            fields: Vec::new(),
+            val: LazyVal::Span {
+                start: start as u32,
+                end: m.end as u32,
+            },
+            fields_id: None,
         },
         RtRuleKind::Union => MatchRes {
             end: m.end,
             val: m.val,
-            fields: Vec::new(),
+            fields_id: None,
         },
         RtRuleKind::StructPhrase | RtRuleKind::StructBinary => {
-            let mut sorted = m.fields;
-            sorted.sort_by_key(|(k, _)| *k);
-            sorted.dedup_by_key(|(k, _)| *k);
+            let rec_id = arena.build_sorted_record(m.fields_id);
             MatchRes {
                 end: m.end,
-                val: RtGrammarVal::Record(sorted),
-                fields: Vec::new(),
+                val: LazyVal::Record(rec_id),
+                fields_id: None,
             }
         }
     }

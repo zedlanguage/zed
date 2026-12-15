@@ -6,6 +6,7 @@ use std::ptr::NonNull;
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_coll::PVecRootBody;
 use crate::pvec::chunk_tree::PVEC_MODE_CHUNK_TREE;
+use crate::pvec::lazy_flat::PVEC_MODE_LAZY_FLAT;
 use crate::pvec::{
     MAX_PVEC_DEPTH, PVEC_BITS, PVEC_BRANCH, PVEC_MASK, PVecTarget, pvec_tail_offset,
 };
@@ -26,6 +27,9 @@ impl RtHeap {
         }
         if body.pad == PVEC_MODE_CHUNK_TREE {
             return self.pvec_push_chunk_tree(old, old_ptr, body, val);
+        }
+        if body.pad == PVEC_MODE_LAZY_FLAT {
+            return self.pvec_push_lazy_flat(old, old_ptr, body, val);
         }
         self.retain_live(val);
         let target = PVecTarget {

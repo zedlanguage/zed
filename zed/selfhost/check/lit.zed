@@ -3,8 +3,9 @@
 //!
 //! Mirrors: crates/zed-check/src/lit.rs
 
-import check.numeric_family.{parse_extended_float_lexeme_bits};
+import check.lit.big_int.{parse_bytes_balanced};
 
+import check.numeric_family.{parse_extended_float_lexeme_bits};
 import check.s5b_core.env.{TypeEnv, env_is_subtype, env_push_diag};
 
 import diag.model.{diag_error};
@@ -109,22 +110,7 @@ parse_int_lexeme(raw: Utf8String, neg: bool) -> int | #none {
       (2, 8)
     } else { (0, 10) }
   } else { (0, 10) };
-  if start >= bs.len { #none } else {
-    st = loop {
-      initial idx = start;
-      initial .acc = 0;
-      initial .ok = true;
-      while idx < bs.len && ok;
-      d = digit_value(bs[idx] else #outOfBounds -> 0, radix);
-      if d < 0 {
-        ok' = false;
-      } else {
-        acc' = acc * radix + d;
-      };
-      idx' = idx + 1;
-    };
-    if !st.ok { #none } else if neg { -st.acc } else { st.acc }
-  }
+  match parse_bytes_balanced(bs, start, radix) { #none -> #none, acc -> if neg then -acc else acc }
 }
 
 /// Evaluates a constant integer literal expression (including unary `-`).
@@ -426,34 +412,31 @@ parse_rat_lit(raw: Utf8String) -> Rat | #none {
   if bs.len == 0 { #none } else {
     neg = (bs[0] else #outOfBounds -> 0) == 45;
     start = if neg then 1 else 0;
-    st = loop {
+    sp = loop {
       initial i = start;
-      initial .num = 0;
-      initial .den = 1;
+      initial .digs: [int] = [];
       initial .in_frac = false;
-      initial .has_digit = false;
+      initial .frac_len = 0;
       initial .ok = true;
       while i < bs.len && ok;
       b = bs[i] else #outOfBounds -> 0;
       if b == 46 && !in_frac {
         in_frac' = true;
+      } else if digit_value(b, 10) < 0 {
+        ok' = false;
       } else {
-        d = digit_value(b, 10);
-        if d < 0 {
-          ok' = false;
-        } else {
-          num' = num * 10 + d;
-          has_digit' = true;
-          if in_frac {
-            den' = den * 10;
-          };
+        digs' = digs.push(b);
+        if in_frac {
+          frac_len' = frac_len + 1;
         };
       };
       i' = i + 1;
     };
-    if !st.ok || !st.has_digit { #none } else {
-      signed = if neg then -st.num else st.num;
-      match rat_new(signed, st.den) { #divByZero -> #none, r -> r }
+    if !sp.ok || sp.digs.len == 0 { #none } else {
+      match parse_bytes_balanced(sp.digs, 0, 10) {
+        #none -> #none,
+        n -> match rat_new(if neg then -n else n, pow10(sp.frac_len)) { #divByZero -> #none, r -> r },
+      }
     }
   }
 }

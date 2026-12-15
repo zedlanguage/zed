@@ -272,7 +272,7 @@ fn r10_cross_linkers_hygiene_loc_fmt_and_4way_parity() -> TestRes {
         "import macho64_link.{macho64_link};\n\
          import link_demos.{demo_x64_macos};\n\
          main() -> int {\n\
-           b2 = macho64_link(demo_x64_macos(), \"org.zedlang.demo\") else #linkError -> [];\n\
+           b2 = macho64_link(demo_x64_macos(), \"org.zedpl.demo\") else #linkError -> [];\n\
            b2.len\n\
          }\n",
     )?;
@@ -372,7 +372,7 @@ fn r10_cross_linkers_emit_verify_and_execute_all_seven_targets() -> TestRes {
         assert_eq!(u32_le(m, 0), 0xfeed_facf, "target {idx} MH_MAGIC_64");
         assert_eq!(u32_le(m, 4), want_cpu, "target {idx} cputype");
         assert!(find_subslice(m, b"/usr/lib/libSystem.B.dylib"));
-        assert!(find_subslice(m, b"org.zedlang.demo"));
+        assert!(find_subslice(m, b"org.zedpl.demo"));
         assert!(
             !find_subslice(m, b"_abort"),
             "target {idx} dead import _abort survived --gc-sections"

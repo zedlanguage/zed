@@ -470,8 +470,14 @@ ty_is_empty(arena: TypeArena, tid: int) -> bool {
 ty_is_subtype(arena: TypeArena, sub_id: int, sup_id: int) -> bool = if sub_id == sup_id
   || sub_id == 0
   || sup_id == 1 { true } else {
-  diff = mk_diff(arena, sub_id, sup_id);
-  ty_is_empty(diff.arena, diff.id)
+  sup = arena_node(arena, sup_id);
+  if sup.tag == 2 && mask_is_subset(arena_mask(arena, sub_id), sup.a) { true } else {
+    sub = arena_node(arena, sub_id);
+    if sub.tag == 3 && sup.tag == 3 { sub.a > sub.b || sub.a >= sup.a && sub.b <= sup.b } else {
+      diff = mk_diff(arena, sub_id, sup_id);
+      ty_is_empty(diff.arena, diff.id)
+    }
+  }
 };
 
 /// Returns `true` iff [a] and [b] are semantically equivalent (`a <= b && b <= a`).

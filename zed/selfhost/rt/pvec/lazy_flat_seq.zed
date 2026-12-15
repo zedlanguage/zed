@@ -1,0 +1,50 @@
+//! Mirrors: crates/zed-rt/src/pvec/lazy_flat_seq.rs
+
+import rt.heap.{heap_release_live, heap_retain_live};
+
+import rt.heap_coll.{PVecRootBody};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{RtError};
+
+import rt.pvec.lazy_flat.{lazy_flat_get, pvec_mode_lazy_flat};
+
+import rt.pvec_node.{heap_alloc_pvec_empty, heap_alloc_pvec_root_raw};
+
+import rt.word.{Word};
+
+/// Pops the final element of a `PVEC_MODE_LAZY_FLAT` root, returning an empty vector when `len == 1`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [old]: Original `PVecRoot` word.
+/// - [body]: Validated `PVecRootBody` (`pad == 2`, `len >= 1`).
+///
+/// ## Returns
+/// Updated `(RtHeap, new_root_word, popped_word)` or `RtError`.
+lazy_flat_pop(heap: RtHeap, old: Word, body: PVecRootBody) -> (RtHeap, Word, Word) | RtError {
+  last = lazy_flat_get(heap, body, body.len - 1);
+  h1 = heap_retain_live(heap, last);
+  if body.len == 1 {
+    match heap_alloc_pvec_empty(h1) {
+      #rtErr(e) -> #rtErr(e),
+      (h2, empty) -> (heap_release_live(h2, old), empty, last),
+    }
+  } else {
+    new_body = PVecRootBody(
+      len: body.len - 1,
+      root: body.root,
+      tail: body.tail,
+      shift: body.shift,
+      pad: pvec_mode_lazy_flat(),
+    );
+    match heap_alloc_pvec_root_raw(h1, new_body) {
+      #rtErr(e) -> #rtErr(e),
+      (h2, fresh) -> {
+        h3 = heap_retain_live(heap_retain_live(h2, body.root), body.tail);
+        (heap_release_live(h3, old), fresh, last)
+      },
+    }
+  }
+}

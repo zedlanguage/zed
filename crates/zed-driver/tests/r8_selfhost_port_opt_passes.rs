@@ -640,3 +640,22 @@ probe_place_rpc_ad(zir_bytes: [int]) -> Utf8String = {
     );
     Ok(())
 }
+
+#[test]
+fn loop_record_sroa_and_interproc_arr_domain_selfhost_parity() -> TestRes {
+    let glue = r#"//! Runtime parity entry exercising `opt.loop_record_sroa` and `opt.interproc_arr_domain*`.
+import opt.interproc_arr_domain.{verify_interproc_arr_domain};
+import opt.interproc_arr_domain_eval.{verify_interproc_arr_domain_eval};
+import opt.loop_record_sroa.{verify_loop_record_sroa};
+
+/// Runs pure-Zed selfhost verification for `loop_record_sroa` and `interproc_arr_domain*`.
+main() -> bool = verify_loop_record_sroa()
+  && verify_interproc_arr_domain_eval()
+  && verify_interproc_arr_domain();
+"#;
+    assert_eq!(
+        helpers::run_staged_jit("loop_record_sroa_and_interproc_arr_domain", glue)?,
+        "true"
+    );
+    Ok(())
+}

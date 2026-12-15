@@ -124,7 +124,7 @@ fn build_body_swap_fixture(n: usize, with_cells: bool) -> BodySwapFresh {
             target_slot = slot;
         }
         if with_cells {
-            let word = alloc_rope(&mut rt, &format!("cached_val_{i}"));
+            let word = alloc_rope(&mut rt, &format!("live_patch_cached_val_{i:04}"));
             let ins = eng
                 .values
                 .insert_memo_cell(&rt.heap, slot, alpha, arg_d, word);
@@ -196,7 +196,7 @@ fn build_dirty_cone_fixture(n: usize) -> DirtyConeFresh {
         let slot = add_slot(&mut eng, &cap, spec);
         slots.push(slot);
         let ep = eng.code.get(slot).map_or(Epoch(0), |s| s.epoch);
-        let word = alloc_rope(&mut rt, &format!("cv_{i}"));
+        let word = alloc_rope(&mut rt, &format!("live_patch_cell_val_{i:04}"));
         let vid_res = eng
             .values
             .insert_memo_cell(&rt.heap, slot, alpha, arg_d, word);
@@ -331,7 +331,7 @@ fn run_dirty_cone_measured(mut f: DirtyConeFresh) -> (usize, DirtyConeFresh) {
             ))
         },
         &|slot, _, heap| {
-            heap.alloc_rope_str_owned(&format!("new_{}", slot.0))
+            heap.alloc_rope_str_owned(&format!("live_patch_reval_{:04}", slot.0))
                 .map_err(|e| LivePatchError::HeapError(e.to_string()))
         },
     );

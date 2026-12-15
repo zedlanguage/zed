@@ -1,20 +1,20 @@
 //! Persistent radix-32 balanced vector (`ObjTag::PVecRoot` + `ObjTag::PVecNode`).
 //!
-//! Provides `O(1)` length and tail indexing, `O(log_32 N)` (<= 6 hops for `10^9` items)
-//! random lookup and persistent functional update, Perceus refcount-1 in-place reuse
-//! (zero allocations on unique updates), iterative `O(1)`-stack traversal, and zero
-//! native recursion.
+//! `O(1)` length/tail indexing, `O(log_32 N)` lookup/update, Perceus `rc == 1` reuse.
 
 pub(crate) mod chunk_inplace;
 pub(crate) mod chunk_ops;
 pub(crate) mod chunk_split;
 pub(crate) mod chunk_tree;
+pub(crate) mod lazy_flat;
+pub(crate) mod lazy_flat_seq;
 
 use std::ptr::NonNull;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
 use crate::heap_coll::PVecRootBody;
 use crate::pvec::chunk_tree::PVEC_MODE_CHUNK_TREE;
+use crate::pvec::lazy_flat::PVEC_MODE_LAZY_FLAT;
 use crate::word::Word;
 
 pub(crate) const PVEC_BITS: u32 = 5;
@@ -37,7 +37,6 @@ struct TrieFinishCtx {
     val: Word,
 }
 
-/// Returns the starting index of `tail` (always a multiple of 32).
 #[inline]
 pub(crate) const fn pvec_tail_offset(len: u64) -> u64 {
     if len <= PVEC_BRANCH as u64 {
@@ -59,8 +58,7 @@ impl RtHeap {
         })
     }
 
-    /// Allocates a persistent vector populated with `items` in `O(N)` time via
-    /// bottom-up 32-wide leaf chunk packing, retaining every heap element.
+    /// Allocates a persistent vector from `items` in `O(N)` via 32-wide leaf packing.
     pub(crate) fn alloc_pvec_inner(&mut self, items: &[Word]) -> Result<Word, RtError> {
         for &w in items {
             if !w.is_scalar() {
@@ -87,8 +85,7 @@ impl RtHeap {
         Ok(Self::word_from_ptr(ptr))
     }
 
-    /// Allocates a [`ObjTag::PVecNode`] with capacity `PVEC_BRANCH` (32) holding
-    /// `items` whose ownership is transferred by the caller.
+    /// Allocates a 32-wide [`ObjTag::PVecNode`] transferring ownership of `items`.
     pub(crate) fn alloc_pvec_node(&mut self, items: &[Word]) -> Result<Word, RtError> {
         let len_u32 = items.len() as u32;
         let ptr = self.alloc_raw(RcHeader {
@@ -121,8 +118,10 @@ impl RtHeap {
 
     /// Reads element `idx < body.len` directly from an already-validated [`PVecRootBody`].
     pub(crate) fn pvec_get_from_body(&self, body: PVecRootBody, idx: u64) -> Word {
-        if body.pad == PVEC_MODE_CHUNK_TREE {
-            return self.chunk_tree_get(body.root, idx);
+        match body.pad {
+            PVEC_MODE_CHUNK_TREE => return self.chunk_tree_get(body.root, idx),
+            PVEC_MODE_LAZY_FLAT => return self.pvec_get_lazy_flat(body, idx),
+            _ => {}
         }
         let tail_off = pvec_tail_offset(body.len);
         if idx >= tail_off {
@@ -164,13 +163,7 @@ impl RtHeap {
         Ok(self.pvec_get_from_body(body, idx))
     }
 
-    /// Updates element `idx` of a persistent vector to `val`.
-    ///
-    /// Uses Perceus refcount-1 in-place reuse: when `old` and the nodes along the
-    /// path to `idx` are uniquely owned (`refcount == 1`), updates in place with
-    /// **zero heap allocations**. When shared, path-copies only shared nodes (`O(log_32 N)`).
-    ///
-    /// Consumes one ownership reference to `old` on `Ok` and retains `val` on `Ok`.
+    /// Updates element `idx` to `val` with Perceus `rc == 1` reuse (consumes `old`, retains `val`).
     pub(crate) fn pvec_set_inner(
         &mut self,
         old: Word,
@@ -187,8 +180,10 @@ impl RtHeap {
         if !val.is_scalar() {
             self.header_inner(val)?;
         }
-        if body.pad == PVEC_MODE_CHUNK_TREE {
-            return self.pvec_set_chunk_tree(old, old_ptr, body, idx, val);
+        match body.pad {
+            PVEC_MODE_CHUNK_TREE => return self.pvec_set_chunk_tree(old, old_ptr, body, idx, val),
+            PVEC_MODE_LAZY_FLAT => return self.pvec_set_lazy_flat(old, old_ptr, body, idx, val),
+            _ => {}
         }
         let Some(tail_ptr) = Self::opt_ptr(body.tail) else {
             return Err(RtError::OutOfBounds {
@@ -366,8 +361,7 @@ impl RtHeap {
         Ok(fresh)
     }
 
-    /// Clones a `PVecNode` replacing `slot` with `new_owned_child` (transfers ownership
-    /// of `new_owned_child` into the new node and retains all other copied slots).
+    /// Clones a `PVecNode` replacing `slot` with `new_owned_child`.
     pub(crate) fn clone_node_with_slot(
         &mut self,
         src_ptr: NonNull<RcHeader>,
@@ -398,9 +392,10 @@ impl RtHeap {
     }
 
     fn pvec_for_each_body(&self, body: PVecRootBody, mut visit: impl FnMut(Word)) {
-        if body.pad == PVEC_MODE_CHUNK_TREE {
-            self.pvec_for_each_chunk_tree(body.root, visit);
-            return;
+        match body.pad {
+            PVEC_MODE_CHUNK_TREE => return self.pvec_for_each_chunk_tree(body.root, visit),
+            PVEC_MODE_LAZY_FLAT => return self.pvec_for_each_lazy_flat(body, visit),
+            _ => {}
         }
         if let Some(root_ptr) = Self::opt_ptr(body.root) {
             let mut stack = vec![(root_ptr, body.shift)];
@@ -451,11 +446,6 @@ impl RtHeap {
     }
 
     /// Slices `vec[start..end]` into a persistent vector retaining sliced items.
-    ///
-    /// Full-range slices (`0..len`) return a retained handle to `word` in `O(1)`
-    /// with zero allocations; wide partial slices (`> 2 * PVEC_BRANCH`) promote
-    /// to a chunk-tree root in `O(1)` and slice structurally in `O(log n)` with
-    /// zero interior leaf copies; narrow slices pack compact leaves directly.
     pub(crate) fn pvec_slice_inner(
         &mut self,
         word: Word,
@@ -476,8 +466,10 @@ impl RtHeap {
         if start == end {
             return self.alloc_pvec_empty();
         }
-        if body.pad == PVEC_MODE_CHUNK_TREE {
-            return self.pvec_slice_chunk_tree(body, start, end);
+        match body.pad {
+            PVEC_MODE_CHUNK_TREE => return self.pvec_slice_chunk_tree(body, start, end),
+            PVEC_MODE_LAZY_FLAT => return self.pvec_slice_lazy_flat(body, start, end),
+            _ => {}
         }
         if end - start > (2 * PVEC_BRANCH) as u64 {
             let tree = self.pvec_to_chunk_tree_root(body)?;

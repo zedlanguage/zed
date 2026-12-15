@@ -1,0 +1,242 @@
+//! Mirrors: crates/zed-rt/src/pvec/lazy_flat.rs
+
+import rt.word_atoms.{tag_f64};
+
+import rt.heap.{heap_bump_reuse_count, heap_release_live, heap_retain_live};
+
+import rt.heap_coll.{PVecRootBody, heap_is_unique_ptr, heap_write_pvec_root};
+
+import rt.heap_raw.{RtHeap, heap_opt_ptr, heap_ptr_of, heap_slot_get};
+
+import rt.heap_tags.{RtError, obj_tag_flat_f64, obj_tag_flat_i64, rt_err_out_of_bounds};
+
+import rt.pvec_node.{
+  heap_alloc_pvec_node,
+  heap_alloc_pvec_root_raw,
+  pvec_bits,
+  pvec_branch,
+  pvec_mask,
+  pvec_node_word_at,
+};
+
+import rt.word.{Word, word_int, word_is_unit, word_unit};
+
+/// Mode flag stored in `PVecRootBody.pad` for a lazy-flat radix-32 overlay (`2`).
+///
+/// ## Returns
+/// Constant `2`.
+pvec_mode_lazy_flat() -> int = 2;
+
+/// Minimum radix-32 shift covering [len] elements (`0` for `len <= 32`, `5` for `<= 1024`, etc.).
+///
+/// ## Params
+/// - [len]: Logical vector length (`>= 0`).
+///
+/// ## Returns
+/// Non-negative radix shift (multiple of `5`).
+lazy_flat_shift_for_len(len: int) -> int {
+  if len <= pvec_branch() { 0 } else {
+    st = loop {
+      initial .shift = 0;
+      initial .cap = pvec_branch();
+      while cap < len;
+      shift' = shift + pvec_bits();
+      cap' = shl(cap, pvec_bits());
+    };
+    st.shift
+  }
+}
+
+/// Reads element [idx] directly from the immutable backing flat array [base], or `unit` if out of bounds.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [base]: Immutable backing `FlatI64`/`FlatF64` word.
+/// - [idx]: Element index.
+///
+/// ## Returns
+/// Unboxed scalar [Word] at [idx], or `Word::unit()`.
+local lazy_flat_base_len(heap: RtHeap, base: Word) -> int = match heap_ptr_of(base) {
+  #rtErr(_) -> 0,
+  addr -> match heap_slot_get(heap, addr) {
+    #rtErr(_) -> 0,
+    slot -> if slot.alive { slot.hdr.len } else { 0 },
+  },
+};
+
+/// Reads element [idx] directly from the backing flat array [base], or `unit` if out of bounds.
+lazy_flat_read_base(heap: RtHeap, base: Word, idx: int) -> Word = match heap_ptr_of(base) {
+  #rtErr(_) -> word_unit(),
+  addr -> match heap_slot_get(heap, addr) {
+    #rtErr(_) -> word_unit(),
+    slot -> if !slot.alive || idx < 0 || idx >= slot.hdr.len { word_unit() } else if slot.hdr.tag
+      == obj_tag_flat_i64() { word_int(slot.ints[idx] else #outOfBounds -> 0) } else if slot.hdr.tag
+      == obj_tag_flat_f64() { Word(tag: tag_f64(), payload: slot.ints[idx] else #outOfBounds -> 0) } else {
+      word_unit()
+    },
+  },
+};
+
+/// Reads element [idx] from a `PVEC_MODE_LAZY_FLAT` root in `O(log_32 N)` time.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [body]: Validated `PVecRootBody` with `pad == 2`.
+/// - [idx]: Valid element index (`0 <= idx < body.len`).
+///
+/// ## Returns
+/// Element [Word] at [idx].
+lazy_flat_get(heap: RtHeap, body: PVecRootBody, idx: int) -> Word {
+  st = loop {
+    initial .node = body.root;
+    initial .level = body.shift;
+    initial .done = false;
+    initial .found = word_unit();
+    while !done;
+    addr = heap_opt_ptr(node);
+    (n_node, n_level, n_done, n_found) = if addr <= 0 {
+      (node, level, true, lazy_flat_read_base(heap, body.tail, idx))
+    } else {
+      slot = bitAnd(shr(idx, if level < 0 { 0 } else { level }), pvec_mask());
+      item = pvec_node_word_at(heap, addr, slot);
+      if level == 0 { (node, level, true, item) } else { (item, level - pvec_bits(), false, found) }
+    };
+    node' = n_node;
+    level' = n_level;
+    done' = n_done;
+    found' = n_found;
+  };
+  st.found
+}
+
+/// Materializes a single 32-slot leaf covering `[leaf_base .. leaf_base + 32)` with [slot] set to [val].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [base]: Immutable backing flat array word.
+/// - [leaf_base]: Starting element index (multiple of `32`).
+/// - [slot]: Target slot within `0..32`.
+/// - [val]: Already-retained replacement word.
+///
+/// ## Returns
+/// Updated `(RtHeap, leaf_node_word)` or `RtError`.
+local lazy_flat_materialize_leaf(heap: RtHeap, base: Word, leaf_base: int, slot: int, val: Word) -> (
+  RtHeap,
+  Word,
+)
+  | RtError {
+  base_len = lazy_flat_base_len(heap, base);
+  items = loop i {
+    initial .acc = [];
+    while i < pvec_branch();
+    w = if i == slot { val } else if leaf_base + i < base_len {
+      lazy_flat_read_base(heap, base, leaf_base + i)
+    } else { word_unit() };
+    acc' = acc.push(w);
+  };
+  heap_alloc_pvec_node(heap, items.acc)
+}
+
+/// Allocates a 32-slot sparse internal node with only [slot] populated by [child].
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [slot]: Populated child slot index (`0..32`).
+/// - [child]: Owned child node word.
+///
+/// ## Returns
+/// Updated `(RtHeap, internal_node_word)` or `RtError`.
+local lazy_flat_sparse_node(heap: RtHeap, slot: int, child: Word) -> (RtHeap, Word) | RtError {
+  items = loop i {
+    initial .acc = [];
+    while i < pvec_branch();
+    w = if i == slot { child } else { word_unit() };
+    acc' = acc.push(w);
+  };
+  heap_alloc_pvec_node(heap, items.acc)
+}
+
+/// Persistently updates [idx] to [val] inside a `PVEC_MODE_LAZY_FLAT` root (reusing in place when unique).
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [old]: Original `PVecRoot` word.
+/// - [old_addr]: Validated slot address of [old].
+/// - [body]: Decoded `PVecRootBody` (`pad == 2`).
+/// - [idx]: Element index (`0 <= idx < body.len`).
+/// - [val]: Replacement word.
+///
+/// ## Returns
+/// Updated `(RtHeap, new_root_word)` or `RtError`.
+lazy_flat_set(heap: RtHeap, old: Word, old_addr: int, body: PVecRootBody, idx: int, val: Word) -> (
+  RtHeap,
+  Word,
+)
+  | RtError {
+  h1 = heap_retain_live(heap, val);
+  unique = heap_is_unique_ptr(h1, old_addr);
+  leaf_base = shl(shr(idx, pvec_bits()), pvec_bits());
+  leaf_slot = bitAnd(idx, pvec_mask());
+  match lazy_flat_materialize_leaf(h1, body.tail, leaf_base, leaf_slot, val) {
+    #rtErr(e) -> #rtErr(e),
+    (h2, leaf) -> {
+      up = loop {
+        initial .h = h2;
+        initial .cur = leaf;
+        initial .lvl = pvec_bits();
+        initial .has_err = false;
+        initial .err = rt_err_out_of_bounds(0, 0);
+        while !has_err && lvl <= body.shift;
+        slot = bitAnd(shr(idx, if lvl < 0 { 0 } else { lvl }), pvec_mask());
+        (n_h, n_cur, n_lvl, n_has_err, n_err) = match lazy_flat_sparse_node(h, slot, cur) {
+          #rtErr(e) -> (h, cur, lvl, true, #rtErr(e)),
+          (hn, parent) -> (hn, parent, lvl + pvec_bits(), false, err),
+        };
+        h' = n_h;
+        cur' = n_cur;
+        lvl' = n_lvl;
+        has_err' = n_has_err;
+        err' = n_err;
+      };
+      if up.has_err { up.err } else {
+        new_body = PVecRootBody(
+          len: body.len,
+          root: up.cur,
+          tail: body.tail,
+          shift: body.shift,
+          pad: pvec_mode_lazy_flat(),
+        );
+        if unique && word_is_unit(body.root) {
+          h3 = heap_write_pvec_root(up.h, old_addr, new_body);
+          (heap_bump_reuse_count(h3), old)
+        } else {
+          match heap_alloc_pvec_root_raw(up.h, new_body) {
+            #rtErr(e) -> #rtErr(e),
+            (h3, fresh) -> {
+              h4 = heap_retain_live(h3, body.tail);
+              h5 = heap_release_live(h4, old);
+              (h5, fresh)
+            },
+          }
+        }
+      }
+    },
+  }
+}
+
+/// Visits every element of a `PVEC_MODE_LAZY_FLAT` root left-to-right in `O(N)`.
+///
+/// ## Params
+/// - [heap]: Runtime heap instance.
+/// - [body]: Validated `PVecRootBody` (`pad == 2`).
+///
+/// ## Returns
+/// Materialized `[Word]` in index order `0..body.len`.
+lazy_flat_to_words(heap: RtHeap, body: PVecRootBody) -> [Word] {
+  st = loop i {
+    initial .out = [];
+    while i < body.len;
+    out' = out.push(lazy_flat_get(heap, body, i));
+  };
+  st.out
+}

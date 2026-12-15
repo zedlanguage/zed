@@ -178,7 +178,7 @@ wx_code_table_slot_artifact(tbl: WxCodeTable, slot: FnSlotId) -> #none
       #some(es) -> if es.raw < 0 || es.raw >= tbl.eval_table.slots.len { #none } else {
         match tbl.eval_table.slots[es.raw] {
           #outOfBounds -> #none,
-          ef -> if ef.removed then #none else #some(ef.zir_handle),
+          ef -> if ef.removed || !(ef.revoked_by_grant is #none) then #none else #some(ef.zir_handle),
         }
       },
     }
@@ -197,7 +197,7 @@ wx_eval_live_handle_for_slot(eval_table: EvalCodeTable, es: EvalFnSlotId) -> #no
   | #some(LiveFnHandle) = if es.raw < 0 || es.raw >= eval_table.slots.len { #none } else {
   match eval_table.slots[es.raw] {
     #outOfBounds -> #none,
-    ef -> if ef.removed { #none } else {
+    ef -> if ef.removed || !(ef.revoked_by_grant is #none) { #none } else {
       match ef.code_page {
         #none -> #none,
         #some(pg) -> #some(

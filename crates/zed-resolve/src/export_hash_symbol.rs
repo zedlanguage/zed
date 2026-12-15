@@ -11,12 +11,12 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use zed_ds::{DiGraph, DiGraphBuilder, NodeId, tarjan_scc};
-use zed_hash::{Digest, Domain, FastHashMap, Hasher};
+use zed_hash::{Digest, Domain, FastHashMap, FastHashSet, Hasher};
 use zed_intern::{StringInterner, SymId};
-use zed_syntax::ast::{AstArena, Decl, DeclId};
+use zed_syntax::ast::{AstArena, Decl, DeclId, ImportKind};
 
-use crate::export_hash::{ExportSummary, collect_unit_hash_context, compute_export_summaries};
-use crate::export_hash_local::{decl_bound_syms, strip_annots};
+use crate::export_hash::{ExportSummary, compute_export_summaries};
+use crate::export_hash_local::{decl_bound_syms, is_local_decl, strip_annots};
 use crate::export_hash_refs::{RefCollectEnv, collect_decl_referenced_syms};
 use crate::model::Namespace;
 
@@ -428,4 +428,68 @@ fn unit_ref_graph(
         }
     }
     (node_of, names, builder.build())
+}
+
+/// Computes a deterministic list of human-readable export deltas between two versions.
+#[must_use]
+pub fn diff_export_summaries(old: &[ExportSummary], new: &[ExportSummary]) -> Vec<String> {
+    let old_map = group_summaries(old);
+    let new_map = group_summaries(new);
+    let mut diffs = Vec::new();
+    for (&(name, kind), old_digests) in &old_map {
+        match new_map.get(&(name, kind)) {
+            None => diffs.push(format!("removed {kind} `{name}`")),
+            Some(new_digests) if new_digests != old_digests => {
+                diffs.push(format!("changed {kind} `{name}`"));
+            }
+            Some(_) => {}
+        }
+    }
+    for &(name, kind) in new_map.keys() {
+        if !old_map.contains_key(&(name, kind)) {
+            diffs.push(format!("added {kind} `{name}`"));
+        }
+    }
+    diffs
+}
+
+fn group_summaries(items: &[ExportSummary]) -> BTreeMap<(&str, &str), Vec<Digest>> {
+    let mut map: BTreeMap<(&str, &str), Vec<Digest>> = BTreeMap::new();
+    for item in items {
+        map.entry((item.name.as_str(), item.kind))
+            .or_default()
+            .push(item.digest);
+    }
+    map
+}
+
+/// Collects top-level whole-unit import aliases (`import pkg.a [as alias]`) and
+/// non-local top-level bound symbol names for unit-qualifier disambiguation.
+pub(crate) fn collect_unit_hash_context(
+    arena: &AstArena,
+    top_decls: &[DeclId],
+) -> (BTreeMap<SymId, Vec<SymId>>, FastHashSet<SymId>) {
+    let mut unit_aliases = BTreeMap::new();
+    let mut top_non_local = FastHashSet::default();
+    for &raw_id in top_decls {
+        let inner = strip_annots(arena, raw_id);
+        match arena.decl(inner) {
+            Some(Decl::Import {
+                path,
+                kind: ImportKind::Unit { alias },
+                ..
+            }) => {
+                if let Some(qual) = alias.or_else(|| path.last().copied()) {
+                    unit_aliases.insert(qual, path.clone());
+                }
+            }
+            Some(_) if !is_local_decl(arena, inner) => {
+                for (sym, _) in decl_bound_syms(arena, inner) {
+                    top_non_local.insert(sym);
+                }
+            }
+            _ => {}
+        }
+    }
+    (unit_aliases, top_non_local)
 }

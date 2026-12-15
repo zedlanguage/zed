@@ -1,0 +1,210 @@
+//! Abstract transfer functions for interprocedural `Array(Int)` / `Array(Array(Int))` element-interval
+//! propagation.
+//!
+//! Mirrors: crates/zed-opt/src/interproc_arr_domain_eval.rs
+//!
+//! ## Invariants
+//! - Tracks exact closed `[lo, hi]` element intervals for depth-1 `[int]` and depth-2 `[[int]]` arrays.
+//! - When a `Theta`-carried array widens from bounded to Top (`#none`), `ArrayGet` and region-output joins
+//!   reset `int_iv` to the value's seed interval and clear `from_arr = false` so stale iteration-0 bounds
+//!   never leak.
+//! - Non-convergent `Theta` loops after `MAX_THETA_ITERS` widen loop-carried array slots to Top (`#none`).
+
+import opt.int_interval_prop.{IntInterval, interval_join};
+
+import zir.ir_ops.{PrimOp};
+
+/// Maximum `Theta` abstract-interpretation iterations before widening non-convergent slots to Top.
+MAX_THETA_ITERS: int = 4;
+
+/// Optional closed integer interval.
+type OptIntIv = #none | #some(IntInterval);
+
+/// Abstract element-interval summary for a depth-1 or depth-2 integer array.
+///
+/// ## Variants
+/// - [#empty]: Proven empty array (`ArrayMake([])`) acting as identity under join.
+/// - [#bounded]: Non-empty or possibly non-empty array whose elements lie in [IntInterval].
+type ArrIv = #empty | #bounded(IntInterval);
+
+/// Optional [ArrIv] (`#none` denotes Top / unknown element bounds).
+type OptArrIv = #none | #some(ArrIv);
+
+/// Per-value abstract domain facts tracked during interprocedural propagation.
+///
+/// ## Fields
+/// - [int_iv]: Known integer interval for scalar `int` values.
+/// - [arr1]: Known depth-1 `[int]` element interval.
+/// - [arr2]: Known depth-2 `[[int]]` nested element interval.
+/// - [from_arr]: `true` iff [int_iv] was derived from a bounded `ArrayGet` load.
+struct ValFacts { int_iv: OptIntIv, arr1: OptArrIv, arr2: OptArrIv, from_arr: bool }
+
+/// Returns the default Top [ValFacts] with no known scalar or array bounds.
+///
+/// ## Returns
+/// Top [ValFacts].
+val_facts_top() -> ValFacts = ValFacts(int_iv: #none, arr1: #none, arr2: #none, from_arr: false);
+
+/// Joins two [ArrIv] summaries (`#empty` is the join identity).
+///
+/// ## Params
+/// - [a]: First [ArrIv].
+/// - [b]: Second [ArrIv].
+///
+/// ## Returns
+/// Least upper bound of [a] and [b].
+arr_iv_join(a: ArrIv, b: ArrIv) -> ArrIv = match a {
+  #empty -> b,
+  #bounded(iva) -> match b { #empty -> #bounded(iva), #bounded(ivb) -> #bounded(interval_join(iva, ivb)) },
+};
+
+/// Joins two optional integer intervals (`#none` is Top and absorbs any bound).
+///
+/// ## Params
+/// - [a]: First [OptIntIv].
+/// - [b]: Second [OptIntIv].
+///
+/// ## Returns
+/// Joined [OptIntIv], or `#none` when either side is unbounded.
+opt_int_iv_join(a: OptIntIv, b: OptIntIv) -> OptIntIv = match a {
+  #none -> #none,
+  #some(iva) -> match b { #none -> #none, #some(ivb) -> #some(interval_join(iva, ivb)) },
+};
+
+/// Joins two optional array element intervals (`#none` is Top and absorbs any bound).
+///
+/// ## Params
+/// - [a]: First [OptArrIv].
+/// - [b]: Second [OptArrIv].
+///
+/// ## Returns
+/// Joined [OptArrIv], or `#none` when either side is unbounded.
+opt_arr_iv_join(a: OptArrIv, b: OptArrIv) -> OptArrIv = match a {
+  #none -> #none,
+  #some(aa) -> match b { #none -> #none, #some(ab) -> #some(arr_iv_join(aa, ab)) },
+};
+
+/// Joins two [ValFacts] records pointwise across `int_iv`, `arr1`, `arr2`, and `from_arr`.
+///
+/// ## Params
+/// - [a]: First [ValFacts].
+/// - [b]: Second [ValFacts].
+///
+/// ## Returns
+/// Pointwise join [ValFacts], clearing `from_arr` whenever `int_iv` widens to `#none`.
+val_facts_join(a: ValFacts, b: ValFacts) -> ValFacts {
+  jiv = opt_int_iv_join(a.int_iv, b.int_iv);
+  has_iv = match jiv { #some(_) -> true, #none -> false };
+  ValFacts(
+    int_iv: jiv,
+    arr1: opt_arr_iv_join(a.arr1, b.arr1),
+    arr2: opt_arr_iv_join(a.arr2, b.arr2),
+    from_arr: has_iv && (a.from_arr || b.from_arr),
+  )
+}
+
+/// Evaluates `ArrayGet` transfer function for an integer-typed output, resetting to [seed_int] when [arr_iv]
+/// is `#none` or `#empty` so stale iteration-0 bounds never persist after `Theta` widening.
+///
+/// ## Params
+/// - [arr_iv]: Depth-1 element interval of the indexed array.
+/// - [seed_int]: Original seeded `int` interval on the `ArrayGet` output value.
+///
+/// ## Returns
+/// Updated [ValFacts] for the `ArrayGet` output.
+eval_array_get_int(arr_iv: OptArrIv, seed_int: OptIntIv) -> ValFacts = match arr_iv {
+  #some(#bounded(iv)) -> ValFacts(int_iv: #some(iv), arr1: #none, arr2: #none, from_arr: true),
+  _ -> ValFacts(int_iv: seed_int, arr1: #none, arr2: #none, from_arr: false),
+};
+
+/// Evaluates `ArrayPush` / `ArraySet` / `ArrayConcat` / `ArraySlice` on depth-1 `[int]` array facts.
+///
+/// ## Params
+/// - [op]: Array primitive operator.
+/// - [lhs]: Primary input array [ValFacts].
+/// - [rhs]: Element (for push/set) or second array (for concat) [ValFacts].
+///
+/// ## Returns
+/// Resulting depth-1 [OptArrIv].
+eval_arr1_prim(op: PrimOp, lhs: ValFacts, rhs: ValFacts) -> OptArrIv = match op {
+  #arrayPush -> {
+    e_iv = match rhs.int_iv { #some(iv) -> #some(#bounded(iv)), #none -> #none };
+    opt_arr_iv_join(lhs.arr1, e_iv)
+  },
+  #arraySet -> {
+    e_iv = match rhs.int_iv { #some(iv) -> #some(#bounded(iv)), #none -> #none };
+    opt_arr_iv_join(lhs.arr1, e_iv)
+  },
+  #arrayConcat -> opt_arr_iv_join(lhs.arr1, rhs.arr1),
+  #arraySlice -> lhs.arr1,
+  _ -> #none,
+};
+
+/// Evaluates a single-slot `Theta` loop fixpoint with bounded widening to Top (`#none`) after
+/// [MAX_THETA_ITERS] non-convergent iterations.
+///
+/// ## Params
+/// - [init_arr]: Initial depth-1 array interval entering the `Theta`.
+/// - [step_arrs]: Per-iteration back-edge array intervals produced by the body.
+///
+/// ## Returns
+/// Sound loop-invariant [OptArrIv] (widened to `#none` if not converged within [MAX_THETA_ITERS]).
+eval_theta_arr1_fixpoint(init_arr: OptArrIv, step_arrs: [OptArrIv]) -> OptArrIv {
+  n = step_arrs.len;
+  res = loop iter {
+    initial .cur: OptArrIv = init_arr;
+    initial .converged: bool = false;
+    while iter < MAX_THETA_ITERS && !converged;
+    back = if iter < n { step_arrs[iter] else #outOfBounds -> #none } else { cur };
+    next = opt_arr_iv_join(cur, back);
+    same = match cur {
+      #none -> match next { #none -> true, _ -> false },
+      #some(#empty) -> match next { #some(#empty) -> true, _ -> false },
+      #some(#bounded(a)) -> match next { #some(#bounded(b)) -> a.lo == b.lo && a.hi == b.hi, _ -> false },
+    };
+    cur' = next;
+    converged' = same;
+  };
+  if res.converged then res.cur else #none
+}
+
+/// Self-test verifying lattice joins, `ArrayGet` widening reset, and bounded `Theta` widening to Top.
+///
+/// ## Returns
+/// `true` iff all abstract transfer and soundness invariants hold.
+verify_interproc_arr_domain_eval() -> bool {
+  b0 = #some(#bounded(IntInterval(lo: 0, hi: 10)));
+  b1 = #some(#bounded(IntInterval(lo: 5, hi: 20)));
+  e0 = #some(#empty);
+  j01 = opt_arr_iv_join(b0, b1);
+  j_empty = opt_arr_iv_join(e0, b0);
+  j_top = opt_arr_iv_join(b0, #none);
+  g_bounded = eval_array_get_int(b0, #none);
+  g_widened = eval_array_get_int(#none, #none);
+  p_push = eval_arr1_prim(
+    #arrayPush,
+    ValFacts(int_iv: #none, arr1: e0, arr2: #none, from_arr: false),
+    ValFacts(int_iv: #some(IntInterval(lo: 3, hi: 7)), arr1: #none, arr2: #none, from_arr: false),
+  );
+  // Non-convergent 5-step expanding chain exceeds MAX_THETA_ITERS=4 -> must widen to #none (Top).
+  non_conv = eval_theta_arr1_fixpoint(
+    #some(#bounded(IntInterval(lo: 0, hi: 1))),
+    [
+      #some(#bounded(IntInterval(lo: 0, hi: 2))),
+      #some(#bounded(IntInterval(lo: 0, hi: 3))),
+      #some(#bounded(IntInterval(lo: 0, hi: 4))),
+      #some(#bounded(IntInterval(lo: 0, hi: 5))),
+      #some(#bounded(IntInterval(lo: 0, hi: 6))),
+    ],
+  );
+  conv = eval_theta_arr1_fixpoint(b0, [b0]);
+  ok_j01 = match j01 { #some(#bounded(iv)) -> iv.lo == 0 && iv.hi == 20, _ -> false };
+  ok_je = match j_empty { #some(#bounded(iv)) -> iv.lo == 0 && iv.hi == 10, _ -> false };
+  ok_jt = match j_top { #none -> true, _ -> false };
+  ok_gb = g_bounded.from_arr && match g_bounded.int_iv { #some(iv) -> iv.hi == 10, _ -> false };
+  ok_gw = !g_widened.from_arr && match g_widened.int_iv { #none -> true, _ -> false };
+  ok_push = match p_push { #some(#bounded(iv)) -> iv.lo == 3 && iv.hi == 7, _ -> false };
+  ok_nc = match non_conv { #none -> true, _ -> false };
+  ok_c = match conv { #some(#bounded(iv)) -> iv.lo == 0 && iv.hi == 10, _ -> false };
+  ok_j01 && ok_je && ok_jt && ok_gb && ok_gw && ok_push && ok_nc && ok_c
+}

@@ -25,6 +25,8 @@ import check.taint.param_flow_a.{ParamPathBind};
 
 import check.taint.param_mask.{outer_captures_join, outer_captures_split_for_caller, param_mask_union};
 
+import check.taint.remap_ctrl.{eval_push_target_taint, expr_block_stmt_effect, path_has_prime};
+
 import check.taint.sink_demand_a.{map_call_arg_param_indices};
 
 import check.taint.sink_flow.{TaintBuilder, taint_builder_node};
@@ -220,30 +222,35 @@ stmt_block_taint(
   #initial(ini) -> if no_tail then live_expr_val(b, ini.value, expr_vals) else taint_val_clean(),
   #bind(bd) -> if !bd.is_local && no_tail || targets_have_prime(b, bd.targets) {
     live_expr_val(b, bd.value, expr_vals)
+  } else { eval_expr_stmt_block_taint(b, bd.value, expr_vals) },
+  #push(p) -> if path_has_prime(b, p.target.path) {
+    eval_push_target_taint(b, p.target, p.value, expr_vals)
   } else { taint_val_clean() },
-  #push(p) -> {
-    has_p = loop i {
-      initial .h = false;
-      while i < p.target.path.len && !h;
-      s = p.target.path[i] else #outOfBounds -> SymId(raw: 0);
-      h' = match interner_resolve(b.interner, s) {
-        #none -> false,
-        nm -> nm.byte_len > 0 && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> 0) == 39,
-      };
-    }.h;
-    if has_p then live_expr_val(b, p.value, expr_vals) else taint_val_clean()
-  },
+  #expr(e) -> eval_expr_stmt_block_taint(b, e, expr_vals),
   #decl(did) -> {
     inner = unwrap_decl_id(b.ast, did);
     match arena_decl(b.ast, inner) {
       #bind(bd) -> if !bd.is_local && no_tail || targets_have_prime(b, bd.targets) {
         live_expr_val(b, bd.value, expr_vals)
+      } else { eval_expr_stmt_block_taint(b, bd.value, expr_vals) },
+      #push(p) -> if path_has_prime(b, p.target.path) {
+        eval_push_target_taint(b, p.target, p.value, expr_vals)
       } else { taint_val_clean() },
+      #expr(e) -> eval_expr_stmt_block_taint(b, e, expr_vals),
       _ -> taint_val_clean(),
     }
   },
   _ -> taint_val_clean(),
 };
+
+/// Evaluates block-result taint contributed by an expression statement [e].
+local eval_expr_stmt_block_taint(b: TaintBuilder, e: ExprId, expr_vals: Map(int, TaintVal)) -> TaintVal {
+  (mutates_or_returns, breaks_loop) = expr_block_stmt_effect(b, e);
+  if breaks_loop {
+    ev = live_expr_val(b, e, expr_vals);
+    ev with { domain = taint_set_join(ev.domain, ev.val) }
+  } else if mutates_or_returns { live_expr_val(b, e, expr_vals) } else { taint_val_clean() }
+}
 
 /// Evaluates taint of control-flow expressions (`if`, `match`, `else`, `for`, `block`).
 ///

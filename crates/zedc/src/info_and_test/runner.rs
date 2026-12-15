@@ -150,10 +150,20 @@ fn checked_mutant_hash(
     mode: SyntaxMode,
 ) -> Option<(CompiledUnit, Digest)> {
     let m_base = native::check(label, mutated, mode).ok()?;
-    let m_hash = m_base
+    let elab_hash = m_base
         .elaborated()
         .and_then(|e| zed_zir::alpha_hash_module(&e.module, &m_base.interner).ok())?;
-    Some((m_base, m_hash))
+    let mut h = zed_hash::Hasher::new(zed_hash::Domain::Cert);
+    h.write_str("zedc.mutant.zir.v2");
+    h.write_digest(elab_hash);
+    if let Some(res) = m_base.residual() {
+        let res_hash = zed_zir::alpha_hash_module(&res.residual_module, &m_base.interner).ok()?;
+        h.write_bool(true);
+        h.write_digest(res_hash);
+    } else {
+        h.write_bool(false);
+    }
+    Some((m_base, h.finish()))
 }
 
 fn compile_mutant_harness(

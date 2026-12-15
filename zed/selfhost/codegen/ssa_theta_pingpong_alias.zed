@@ -1,0 +1,424 @@
+//! Read-only non-escape and single-drop alias checks for outer-`Theta` ping-pong reuse.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_theta_pingpong_alias.rs
+
+import codegen.s3_core.zir_nav.{
+  s3_branches,
+  s3_else_arms,
+  s3_node_at,
+  s3_node_ins,
+  s3_push_child_regions,
+  s3_region_at,
+};
+
+import intern.interner.{sym_id};
+
+import zir.arr.{contains_int, get_int, slice_ints};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, NodeKind};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
+
+/// Worklist entry `(region_id, is_outer)` for outer-`Theta` alias traversal.
+struct PrevRegionWork { rid: RegionId, is_outer: bool }
+
+/// Returns `true` when [op] directly references [vid].
+rc_op_mentions(op: RcOp, vid: ValueId) -> bool = match op {
+  #dup(v) -> v == vid,
+  #drop(v) -> v == vid,
+  #dropResidual(agg, _) -> agg == vid,
+  #tryReuse(from, _) -> from == vid,
+  #restitute(old, _, _) -> old == vid,
+  #dismantleTake(old, _, _, _) -> old == vid,
+};
+
+/// Structural equality on `RcOp` values (comparing interned `SymId.raw` fields by integer equality).
+rc_op_eq(a: RcOp, b: RcOp) -> bool = match a {
+  #dup(u) -> match b { #dup(v) -> u == v, _ -> false },
+  #drop(u) -> match b { #drop(v) -> u == v, _ -> false },
+  #tryReuse(f1, n1) -> match b { #tryReuse(f2, n2) -> f1 == f2 && n1 == n2, _ -> false },
+  #restitute(v1, n1, s1) -> match b {
+    #restitute(v2, n2, s2) -> v1 == v2 && n1 == n2 && s1.raw == s2.raw,
+    _ -> false,
+  },
+  #dismantleTake(g1, f1, m1, d1) -> match b {
+    #dismantleTake(g2, f2, m2, d2) -> g1 == g2 && f1 == f2 && m1 == m2 && d1 == d2,
+    _ -> false,
+  },
+  #dropResidual(g1, m1) -> match b { #dropResidual(g2, m2) -> g1 == g2 && m1 == m2, _ -> false },
+};
+
+/// Returns `true` when any value in [targets] is mentioned by [op].
+local op_mentions_targets(op: RcOp, targets: [ValueId]) -> bool = loop i {
+  initial .hit = false;
+  while i < targets.len && !hit;
+  if rc_op_mentions(op, get_int(targets, i, -1)) {
+    hit' = true;
+  };
+}.hit;
+
+/// Returns `true` when any op in [ops] (excluding [skip]) mentions any value in [targets].
+local ops_mention_any(ops: [RcOp], targets: [ValueId], skip: #none | #some(RcOp)) -> bool = loop i {
+  initial .hit = false;
+  while i < ops.len && !hit;
+  op = ops[i] else #outOfBounds -> #dup(-1);
+  is_skipped = match skip { #some(sk) -> rc_op_eq(sk, op), #none -> false };
+  if !is_skipped && op_mentions_targets(op, targets) {
+    hit' = true;
+  };
+}.hit;
+
+/// Counts exact `#drop(target)` occurrences in [ops].
+local count_drop_ops(ops: [RcOp], target: ValueId) -> int = loop i {
+  initial .n = 0;
+  while i < ops.len;
+  op = ops[i] else #outOfBounds -> #dup(-1);
+  n' = if rc_op_eq(op, #drop(target)) { n + 1 } else { n };
+}.n;
+
+/// Returns `true` when region [rid]'s entry or exit RC ops mention any value in [targets].
+local region_ops_mention_any(
+  rc: ModuleRcPlan,
+  rid: RegionId,
+  targets: [ValueId],
+) -> bool = match rc_plan_region(rc, rid) {
+  #none -> false,
+  #some(r) -> ops_mention_any(r.entry_ops, targets, #none) || ops_mention_any(r.exit_ops, targets, #none),
+};
+
+/// Checks one node inside [seed_only_used_by_step], returning `(ok, added_uses, next_stack)`.
+local check_seed_node(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  nid: NodeId,
+  seed_vid: ValueId,
+  step_nid: NodeId,
+  inner_nid: NodeId,
+  stack: [RegionId],
+) -> (bool, int, [RegionId]) {
+  rc_bad = match rc_plan_node(rc, nid) {
+    #none -> false,
+    #some(nops) -> ops_mention_any(nops.pre, [seed_vid], #none)
+      || ops_mention_any(nops.post, [seed_vid], #none),
+  };
+  if rc_bad { (false, 0, stack) } else {
+    ins = s3_node_ins(zir, nid);
+    scan = loop i {
+      initial .ok = true;
+      initial .uses = 0;
+      while i < ins.len && ok;
+      if get_int(ins, i, -1) == seed_vid {
+        if nid == step_nid || nid == inner_nid {
+          uses' = uses + 1;
+        } else {
+          ok' = false;
+        };
+      };
+    };
+    if !scan.ok { (false, 0, stack) } else if nid >= 0 && nid < zir.nodes.len {
+      (true, scan.uses, s3_push_child_regions(zir, s3_node_at(zir, nid).kind, stack))
+    } else { (true, scan.uses, stack) }
+  }
+}
+
+/// Verifies that [seed_vid] has zero RC ops, does not escape region results (except [else_br] when `>= 0`),
+/// and is consumed exclusively (`1..=2` times) by [step_nid] / [inner_nid].
+seed_only_used_by_step(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  outer_body: RegionId,
+  seed_vid: ValueId,
+  step_nid: NodeId,
+  inner_nid: NodeId,
+  else_br: int,
+) -> bool {
+  res = loop {
+    initial .stack: [RegionId] = [outer_body];
+    initial .ok = true;
+    initial .uses = 0;
+    while stack.len > 0 && ok;
+    (rest_raw, rid) = stack.pop() else #empty -> ([], -1);
+    rest: [RegionId] = rest_raw;
+    if rid < 0 || rid >= zir.regions.len {
+      ok' = false;
+      stack' = [];
+    } else {
+      reg = s3_region_at(zir, rid);
+      esc = contains_int(reg.results, seed_vid) && rid != else_br;
+      if region_ops_mention_any(rc, rid, [seed_vid]) || esc {
+        ok' = false;
+        stack' = [];
+      } else {
+        nscan = loop ni {
+          initial .nok = true;
+          initial .nuses = uses;
+          initial .nst = rest;
+          while ni < reg.nodes.len && nok;
+          nid = get_int(reg.nodes, ni, -1);
+          (step_ok, add_u, st2) = check_seed_node(zir, rc, nid, seed_vid, step_nid, inner_nid, nst);
+          nok' = step_ok;
+          nuses' = nuses + add_u;
+          nst' = st2;
+        };
+        ok' = nscan.nok;
+        uses' = nscan.nuses;
+        stack' = nscan.nst;
+      };
+    };
+  };
+  res.ok && res.uses >= 1 && res.uses <= 2
+}
+
+/// Inserts [v] into [xs] if not already present.
+local insert_unique(xs: [ValueId], v: ValueId) -> [ValueId] = if contains_int(xs, v) { xs } else {
+  xs.push(v)
+};
+
+/// Returns `true` when any element of [xs] is contained in [targets].
+local any_in_set(xs: [ValueId], targets: [ValueId]) -> bool = loop i {
+  initial .hit = false;
+  while i < xs.len && !hit;
+  if contains_int(targets, get_int(xs, i, -1)) {
+    hit' = true;
+  };
+}.hit;
+
+/// Propagates alias membership from forwarded outer values [fwd] into [rid]'s region parameters.
+local propagate_aliases(zir: ZirModule, rid: RegionId, fwd: [ValueId], aliases: [ValueId]) -> [ValueId] {
+  if rid < 0 || rid >= zir.regions.len { aliases } else {
+    reg = s3_region_at(zir, rid);
+    n = if reg.params.len < fwd.len then reg.params.len else fwd.len;
+    loop i {
+      initial .cur = aliases;
+      while i < n;
+      pvid = get_int(reg.params, i, -1);
+      outer = get_int(fwd, i, -1);
+      cur' = if contains_int(cur, outer) { insert_unique(cur, pvid) } else { cur };
+    }.cur
+  }
+}
+
+/// Checks whether [kind] uses an alias of `prev` strictly in read-only position, propagating region params.
+local check_prev_use_kind(zir: ZirModule, kind: NodeKind, ins: [ValueId], aliases: [ValueId]) -> (
+  bool,
+  [ValueId],
+) = match kind {
+  #prim(#arrayGet) -> {
+    ok = ins.len >= 1
+      && contains_int(aliases, get_int(ins, 0, -1))
+      && !any_in_set(slice_ints(ins, 1, ins.len), aliases);
+    (ok, aliases)
+  },
+  #prim(#arrayLen) -> {
+    ok = ins.len >= 1
+      && contains_int(aliases, get_int(ins, 0, -1))
+      && !any_in_set(slice_ints(ins, 1, ins.len), aliases);
+    (ok, aliases)
+  },
+  #gamma(branches) -> {
+    fwd = slice_ints(ins, 1, ins.len);
+    brs = s3_branches(zir, branches);
+    next_a = loop i {
+      initial .cur = aliases;
+      while i < brs.len;
+      cur' = propagate_aliases(zir, get_int(brs, i, -1), fwd, cur);
+    }.cur;
+    (true, next_a)
+  },
+  #elseHandle(body, arms, def_arm) -> {
+    a1 = propagate_aliases(zir, body, ins, aliases);
+    alist = s3_else_arms(zir, arms);
+    a2 = loop i {
+      initial .cur = a1;
+      while i < alist.len;
+      arm = alist[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+      cur' = propagate_aliases(zir, arm.handler, ins, cur);
+    }.cur;
+    a3 = match def_arm { #some(da) -> propagate_aliases(zir, da, ins, a2), #none -> a2 };
+    (true, a3)
+  },
+  #theta(body) -> (true, propagate_aliases(zir, body, ins, aliases)),
+  _ -> (false, aliases),
+};
+
+/// Checks one node during [prev_is_readonly_and_single_dropped] traversal.
+local check_prev_node(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  w: PrevRegionWork,
+  nid: NodeId,
+  pos: int,
+  step_nid: NodeId,
+  step_pos: int,
+  prev_pvid: ValueId,
+  aliases: [ValueId],
+  drops: int,
+  stack: [PrevRegionWork],
+) -> (bool, [ValueId], int, [PrevRegionWork]) {
+  allow_post: #none | #some(RcOp) = if w.is_outer && nid == step_nid { #some(#drop(prev_pvid)) } else {
+    #none
+  };
+  (rc_bad, add_d) = match rc_plan_node(rc, nid) {
+    #none -> (false, 0),
+    #some(nops) -> {
+      bad = ops_mention_any(nops.pre, aliases, #none) || ops_mention_any(nops.post, aliases, allow_post);
+      d = if w.is_outer && nid == step_nid && count_drop_ops(nops.post, prev_pvid) > 0 { 1 } else { 0 };
+      (bad, d)
+    },
+  };
+  if rc_bad || nid < 0 || nid >= zir.nodes.len { (false, aliases, drops, stack) } else {
+    ins = s3_node_ins(zir, nid);
+    uses_prev = any_in_set(ins, aliases);
+    if w.is_outer && pos > step_pos && uses_prev { (false, aliases, drops, stack) } else {
+      nd = s3_node_at(zir, nid);
+      (use_ok, aliases2) = if !uses_prev { (true, aliases) } else {
+        check_prev_use_kind(zir, nd.kind, ins, aliases)
+      };
+      if !use_ok { (false, aliases2, drops, stack) } else {
+        kids = s3_push_child_regions(zir, nd.kind, []);
+        st2 = loop i {
+          initial .cur = stack;
+          while i < kids.len;
+          cur' = cur.push(PrevRegionWork(rid: get_int(kids, i, -1), is_outer: false));
+        }.cur;
+        (true, aliases2, drops + add_d, st2)
+      }
+    }
+  }
+}
+
+/// Verifies that outer carried array [prev_pvid] is strictly read-only, non-escaping, not used after
+/// [step_pos], and dropped exactly once (either immediately post-[step_nid] or at [outer_body] exit).
+prev_is_readonly_and_single_dropped(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  outer_body: RegionId,
+  step_nid: NodeId,
+  step_pos: int,
+  prev_pvid: ValueId,
+) -> bool {
+  init_aliases = [prev_pvid];
+  (outer_bad, init_drops) = match rc_plan_region(rc, outer_body) {
+    #none -> (false, 0),
+    #some(r) -> {
+      bad = ops_mention_any(r.entry_ops, init_aliases, #none)
+        || ops_mention_any(r.exit_ops, init_aliases, #some(#drop(prev_pvid)));
+      (bad, count_drop_ops(r.exit_ops, prev_pvid))
+    },
+  };
+  if outer_bad { false } else {
+    res = loop {
+      initial .stack: [PrevRegionWork] = [PrevRegionWork(rid: outer_body, is_outer: true)];
+      initial .aliases = init_aliases;
+      initial .drops = init_drops;
+      initial .ok = true;
+      while stack.len > 0 && ok;
+      (rest_raw, w) = stack.pop() else #empty -> ([], PrevRegionWork(rid: -1, is_outer: false));
+      rest: [PrevRegionWork] = rest_raw;
+      if w.rid < 0 || w.rid >= zir.regions.len {
+        ok' = false;
+        stack' = [];
+      } else {
+        reg = s3_region_at(zir, w.rid);
+        child_bad = !w.is_outer
+          && (any_in_set(reg.results, aliases) || region_ops_mention_any(rc, w.rid, aliases));
+        if child_bad {
+          ok' = false;
+          stack' = [];
+        } else {
+          nscan = loop pos {
+            initial .nok = true;
+            initial .na = aliases;
+            initial .nd = drops;
+            initial .nst = rest;
+            while pos < reg.nodes.len && nok;
+            nid = get_int(reg.nodes, pos, -1);
+            (ok1, a1, d1, st1) = check_prev_node(
+              zir,
+              rc,
+              w,
+              nid,
+              pos,
+              step_nid,
+              step_pos,
+              prev_pvid,
+              na,
+              nd,
+              nst,
+            );
+            nok' = ok1;
+            na' = a1;
+            nd' = d1;
+            nst' = st1;
+          };
+          ok' = nscan.nok;
+          aliases' = nscan.na;
+          drops' = nscan.nd;
+          stack' = nscan.nst;
+        };
+      };
+    };
+    res.ok && res.drops == 1
+  }
+}
+
+/// Counts total input uses of [target] across [root] and its non-lambda child regions.
+count_val_uses_in_subtree(zir: ZirModule, root: RegionId, target: ValueId) -> int = loop {
+  initial .stack: [RegionId] = [root];
+  initial .cnt = 0;
+  while stack.len > 0;
+  (rest_raw, rid) = stack.pop() else #empty -> ([], -1);
+  rest: [RegionId] = rest_raw;
+  if rid < 0 || rid >= zir.regions.len {
+    stack' = rest;
+  } else {
+    reg = s3_region_at(zir, rid);
+    nscan = loop ni {
+      initial .nc = cnt;
+      initial .nst = rest;
+      while ni < reg.nodes.len;
+      nid = get_int(reg.nodes, ni, -1);
+      ins = s3_node_ins(zir, nid);
+      u_add = loop ii {
+        initial .u = 0;
+        while ii < ins.len;
+        u' = if get_int(ins, ii, -1) == target { u + 1 } else { u };
+      }.u;
+      nc' = nc + u_add;
+      nst' = if nid >= 0 && nid < zir.nodes.len {
+        s3_push_child_regions(zir, s3_node_at(zir, nid).kind, nst)
+      } else { nst };
+    };
+    cnt' = nscan.nc;
+    stack' = nscan.nst;
+  };
+}.cnt;
+
+/// Returns `true` when [target] is equal to or nested inside [root] (excluding lambdas).
+region_contains(zir: ZirModule, root: RegionId, target: RegionId) -> bool = loop {
+  initial .stack: [RegionId] = [root];
+  initial .found = false;
+  while stack.len > 0 && !found;
+  (rest_raw, rid) = stack.pop() else #empty -> ([], -1);
+  rest: [RegionId] = rest_raw;
+  if rid == target {
+    found' = true;
+    stack' = [];
+  } else if rid < 0 || rid >= zir.regions.len {
+    stack' = rest;
+  } else {
+    reg = s3_region_at(zir, rid);
+    stack' = loop ni {
+      initial .cur = rest;
+      while ni < reg.nodes.len;
+      nid = get_int(reg.nodes, ni, -1);
+      cur' = if nid >= 0 && nid < zir.nodes.len {
+        s3_push_child_regions(zir, s3_node_at(zir, nid).kind, cur)
+      } else { cur };
+    }.cur;
+  };
+}.found;

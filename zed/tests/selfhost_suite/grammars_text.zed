@@ -81,13 +81,13 @@ test_text_cmd_union_roundtrip() -> bool {
 /// Verifies built-in text codecs (`csv`, `tsv`, `escaped`) round-trip quoted/escaped characters.
 test_text_codec_combinators() -> bool {
   rows = [["a,b", "q\"r"], ["c", "d"]];
-  csv_enc = csv(#rfc4180).encode(rows) else _ -> "";
-  csv_dec = csv(#rfc4180).decode(csv_enc) else _ -> [];
+  csv_enc = csv(#rfc4180).encode(rows) else #_ -> "";
+  csv_dec = csv(#rfc4180).decode(csv_enc) else #_ -> [];
   t_rows = [["k\tv", "back\\slash"]];
-  tsv_enc = tsv(#ianaEscaped).encode(t_rows) else _ -> "";
-  tsv_dec = tsv(#ianaEscaped).decode(tsv_enc) else _ -> [];
-  esc_enc = escaped().encode("x\ty\nz") else _ -> "";
-  esc_dec = escaped().decode(esc_enc) else _ -> "";
+  tsv_enc = tsv(#ianaEscaped).encode(t_rows) else #_ -> "";
+  tsv_dec = tsv(#ianaEscaped).decode(tsv_enc) else #_ -> [];
+  esc_enc = escaped().encode("x\ty\nz") else #_ -> "";
+  esc_dec = escaped().decode(esc_enc) else #_ -> "";
   csv_dec == rows && tsv_dec == t_rows && esc_dec == "x\ty\nz"
 }
 

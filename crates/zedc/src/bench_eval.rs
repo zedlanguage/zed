@@ -48,9 +48,9 @@ impl ScalingClass {
 pub(crate) enum BenchBytesPolicy {
     /// Both `n` and `8 * n` must allocate `0` bytes.
     ExpectZero,
-    /// Both `n` and `8 * n` must allocate `> 0` bytes with ratio `< 10.5x`.
+    /// Both `n` and `8 * n` must allocate `> 0` bytes within the class scaling ceiling.
     MustAllocate,
-    /// Zero or non-zero allocations allowed; non-zero must stay `< 10.5x`.
+    /// Zero or non-zero allocations allowed; non-zero must stay within the class scaling ceiling.
     Any,
 }
 
@@ -83,7 +83,7 @@ pub(crate) enum BenchFailReason {
     ZeroWork { work_small: u64, work_large: u64 },
     /// Work ratio exceeded the class limit.
     WorkRegression { ratio: f64, limit: f64 },
-    /// Allocated-byte ratio reached/exceeded `10.5x` (or `0 -> >0`).
+    /// Allocated-byte ratio exceeded the scaling class limit (or `0 -> >0`).
     BytesRegression {
         bytes_small: u64,
         bytes_large: u64,
@@ -118,7 +118,9 @@ impl BenchFailReason {
                 bytes_large,
                 ratio,
             } => {
-                format!("bytes ratio {ratio:.2}x ({bytes_small} -> {bytes_large} B) exceeded 10.5x")
+                format!(
+                    "bytes ratio {ratio:.2}x ({bytes_small} -> {bytes_large} B) exceeded class limit"
+                )
             }
             Self::UnexpectedAllocation {
                 bytes_small,
@@ -223,7 +225,7 @@ pub(crate) fn evaluate_bench_scaling(
         (0, _) => Some(f64::INFINITY),
         (s, l) => Some(l as f64 / s as f64),
     };
-    if let Some(fail) = check_bytes_verdict(bs, bl, bytes_ratio, bytes_policy) {
+    if let Some(fail) = check_bytes_verdict(bs, bl, bytes_ratio, class, bytes_policy) {
         return (work_ratio, bytes_ratio, BenchVerdictStatus::Fail(fail));
     }
     let status = match class {
@@ -255,10 +257,19 @@ fn check_fixed_limit(ratio: f64, limit: f64) -> BenchVerdictStatus {
     }
 }
 
+const fn bytes_ratio_exceeded(class: ScalingClass, r: f64) -> bool {
+    match class {
+        ScalingClass::O1 => r > O1_LIMIT_RATIO,
+        ScalingClass::OLogN => r > OLOGN_LIMIT_RATIO,
+        ScalingClass::Linear => r >= HARD_LIMIT_RATIO,
+    }
+}
+
 fn check_bytes_verdict(
     bs: u64,
     bl: u64,
     bytes_ratio: Option<f64>,
+    class: ScalingClass,
     policy: BenchBytesPolicy,
 ) -> Option<BenchFailReason> {
     match policy {
@@ -274,13 +285,13 @@ fn check_bytes_verdict(
                 bytes_large: bl,
             })
         }
-        _ => bytes_ratio.filter(|&r| r >= HARD_LIMIT_RATIO).map(|ratio| {
-            BenchFailReason::BytesRegression {
+        _ => bytes_ratio
+            .filter(|&r| bytes_ratio_exceeded(class, r))
+            .map(|ratio| BenchFailReason::BytesRegression {
                 bytes_small: bs,
                 bytes_large: bl,
                 ratio,
-            }
-        }),
+            }),
     }
 }
 
@@ -403,4 +414,60 @@ fn render_bench_plain(report: &BenchSuiteReport) -> String {
         report.passed, report.failed
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sublinear_classes_enforce_class_specific_bytes_ratio_ceilings() {
+        // O(log n) with Any allows <= 2.0x allocation growth (e.g. persistent path copy)
+        // and rejects linear 8.0x allocation growth.
+        let (_, br_ok, st_ok) = evaluate_bench_scaling(
+            (1000, 128),
+            (1800, 256),
+            ScalingClass::OLogN,
+            BenchBytesPolicy::Any,
+        );
+        assert_eq!(br_ok, Some(2.0));
+        assert_eq!(st_ok, BenchVerdictStatus::PassPreferred);
+
+        let (_, _, st_bad) = evaluate_bench_scaling(
+            (1000, 128),
+            (1800, 1024),
+            ScalingClass::OLogN,
+            BenchBytesPolicy::Any,
+        );
+        assert!(matches!(
+            st_bad,
+            BenchVerdictStatus::Fail(BenchFailReason::BytesRegression {
+                bytes_small: 128,
+                bytes_large: 1024,
+                ..
+            })
+        ));
+
+        // O(1) with Any enforces <= 1.5x bytes ratio.
+        assert_eq!(
+            evaluate_bench_scaling(
+                (1000, 64),
+                (1200, 96),
+                ScalingClass::O1,
+                BenchBytesPolicy::Any,
+            )
+            .2,
+            BenchVerdictStatus::PassPreferred
+        );
+        assert!(matches!(
+            evaluate_bench_scaling(
+                (1000, 64),
+                (1200, 128),
+                ScalingClass::O1,
+                BenchBytesPolicy::Any,
+            )
+            .2,
+            BenchVerdictStatus::Fail(BenchFailReason::BytesRegression { .. })
+        ));
+    }
 }

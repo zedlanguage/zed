@@ -320,7 +320,9 @@ local is_safe_link_url(raw: Utf8String) -> bool {
       acc' = acc ++ bytes_slice_str(bs, i, i + 1);
     };
   }.acc;
-  if cleaned.byte_len == 0 || str_starts_with(cleaned, "//") { false } else if str_starts_with(cleaned, "#")
+  if cleaned.byte_len == 0 || str_starts_with(cleaned, "//") || str_contains(cleaned, "\\") {
+    false
+  } else if str_starts_with(cleaned, "#")
     || str_starts_with(cleaned, "/")
     || str_starts_with(cleaned, "./")
     || str_starts_with(cleaned, "../") { true } else {

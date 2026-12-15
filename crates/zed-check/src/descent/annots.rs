@@ -237,7 +237,7 @@ pub(crate) fn const_eval_int(ast: &AstArena, interner: &Interner, root: ExprId) 
                     ConstOp::Add => l.add(&r),
                     ConstOp::Sub => l.sub(&r),
                     ConstOp::Mul => l.mul(&r),
-                    ConstOp::IntDiv => l.div_floor(&r).ok()?,
+                    ConstOp::IntDiv => l.div_euclid(&r).ok()?,
                 };
                 vals.push(res);
             }

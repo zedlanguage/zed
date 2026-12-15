@@ -275,7 +275,7 @@ fn is_safe_link_url(raw: &str) -> bool {
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
         .collect();
-    if cleaned.is_empty() || cleaned.starts_with("//") {
+    if cleaned.is_empty() || cleaned.starts_with("//") || cleaned.contains('\\') {
         return false;
     }
     if cleaned.starts_with('#')
@@ -293,3 +293,7 @@ fn is_safe_link_url(raw: &str) -> bool {
     let prefix = lower.split(['/', '?', '#']).next().unwrap_or("");
     !prefix.contains(':')
 }
+
+#[cfg(test)]
+#[path = "render_html_tests.rs"]
+mod tests;

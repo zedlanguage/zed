@@ -63,6 +63,7 @@ const fn chain_error_atom(err: &TlsChainError) -> Word {
         | TlsChainError::Expired { .. }
         | TlsChainError::HostnameMismatch { .. }
         | TlsChainError::MissingLeafDigitalSignature
+        | TlsChainError::InvalidExtendedKeyUsage
         | TlsChainError::MissingBasicConstraintsCa
         | TlsChainError::MissingKeyCertSign
         | TlsChainError::PathLenExceeded { .. }

@@ -47,7 +47,9 @@ impl FpIsolationPlan {
     pub const fn for_target(target: CAbiTarget) -> Self {
         match target {
             CAbiTarget::SysVAmd64 | CAbiTarget::Win64 => Self::SaveRestoreMxcsr,
-            CAbiTarget::Aarch64Aapcs64 => Self::SaveRestoreFpcr,
+            CAbiTarget::Aarch64Aapcs64 | CAbiTarget::Aarch64Apple | CAbiTarget::Aarch64Windows => {
+                Self::SaveRestoreFpcr
+            }
             CAbiTarget::Rv32Im => Self::SaveRestoreFcsr,
             CAbiTarget::CortexM => Self::SaveRestoreFpscr,
             CAbiTarget::Wasm32 => Self::WasmFixedIeee,

@@ -80,7 +80,16 @@ pub(crate) fn invoke_probe_jit(
     sym: SymId,
     line: usize,
 ) -> Result<(String, String), WatchProbeError> {
-    let mut rt = RtContext::new(DEFAULT_STACK_LIMIT);
+    let limits = zed_rt::MainLimits {
+        max_steps: Some(1_000_000),
+        max_wall_ns: Some(2_000_000_000),
+        max_heap_bytes: Some(64 * 1024 * 1024),
+        max_stack_depth: Some(DEFAULT_STACK_LIMIT),
+    };
+    let mut rt = RtContext::with_main_limits(limits);
+    rt.set_ports(Box::new(zed_rt::StdPortHost::new(
+        zed_rt::PortCaps::deny_all(),
+    )));
     let owned =
         jit.call_by_name_owned(sym, &mut rt, &[])
             .map_err(|e| WatchProbeError::EvalError {
@@ -284,6 +293,9 @@ pub(crate) fn zir_func_is_impure(module: &ZirModule, root: FuncId) -> bool {
     while let Some(fid) = func_work.pop() {
         if !visited_funcs.insert(fid) {
             continue;
+        }
+        if module.is_foreign_import(fid) {
+            return true;
         }
         let Some(func) = module.funcs.get(fid) else {
             continue;

@@ -1,30 +1,36 @@
-//! Shared iterative `@cryptosafe` AST scanner and secret-dependence memoizer backing `cryptosafe`,
-//! `cryptosafe_leak`, and `cryptosafe_width`.
+//! Shared iterative `@cryptosafe` AST scanner backing `cryptosafe`, `cryptosafe_leak`, and
+//! `cryptosafe_width`.
 //!
 //! Mirrors: crates/zed-check/src/effects/cryptosafe.rs
 
 import check.effects.cryptosafe_bind.{
   CryptoCtx,
+  CryptoFnInfo,
   CryptoScan,
-  annots_have_name,
-  annots_have_secret,
-  ast_type_has_secret,
-  collect_pat_secret_binds,
-  facet_call_is_secret,
+  annots_cryptosafe_mask,
+  annots_secret_mask,
+  ast_type_secret_mask,
+  cryptosafe_call_mask,
+  facet_call_secret_mask,
+  index_struct_field_types,
+  or_int_map,
+  or_secret_def,
   record_bind_secret,
-  record_init_secret,
+  record_push_secret,
   scan_params_crypto,
 };
 
-import check.effects.cryptosafe_prop.{push_non_lambda_children};
+import check.effects.cryptosafe_prop.{collect_pat_secret_binds, record_init_secret, record_remap_secret};
 
 import check.effects.walk.{push_non_block_children, push_stmt_body_exprs};
 
-import check.s3_core.env.{ResolvedView, check_env_binder_def, rv_decl_def, rv_expr_resolution};
+import check.s3_core.env.{check_env_binder_def, rv_decl_def};
 
 import intern.interner.{SymId, interner_resolve};
 
-import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_stmt, arena_stmt_span};
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_stmt, arena_stmt_span};
 
 import syntax.ast.expr.{Expr};
 
@@ -32,117 +38,61 @@ import syntax.ast.expr_ops.{Param};
 
 import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
 
-/// Result of memoized secret-dependence query [expr_depends_on_secret].
-///
-/// ## Fields
-/// - [depends]: `true` iff `root` depends on secret data.
-/// - [memo]: Updated `ExprId -> bool` memoization table.
-struct SecretDepOut { depends: bool, memo: Map(int, bool) }
-
-/// Iteratively checks whether `root` depends on secret-tainted data with memoization (`$O(|AST|)`).
-///
-/// ## Params
-/// - [ast]: Owning `AstArena`.
-/// - [resolved]: Unit `ResolvedView`.
-/// - [scan]: Completed `CryptoScan`.
-/// - `root`: Expression handle.
-/// - [memo]: Shared memo table.
-///
-/// ## Returns
-/// [SecretDepOut].
-expr_depends_on_secret(
-  ast: AstArena,
-  resolved: ResolvedView,
-  scan: CryptoScan,
-  root: ExprId,
-  memo: Map(int, bool),
-) -> SecretDepOut {
-  es: [(ExprId, bool)] = [];
-  m_out = loop {
-    initial stack: [(ExprId, bool)] = [(root, false)];
-    initial .mm = memo;
-    while stack.len > 0;
-    (srest, pair) = stack.pop() else #empty -> (es, (0, false));
-    (eid, expanded) = pair;
-    if !expanded {
-      if mm.contains(eid) {
-        stack' = srest;
-      } else {
-        kids = push_non_lambda_children(ast, eid, []);
-        stack' = loop i {
-          initial .ns = srest.push((eid, true));
-          while i < kids.len;
-          ns' = ns.push((kids[i] else #outOfBounds -> 0, false));
-        }.ns;
-      };
-    } else {
-      is_sec0 = scan.direct_secret_exprs.contains(eid);
-      is_sec1 = if is_sec0 { true } else {
-        match rv_expr_resolution(resolved, eid) {
-          #resSingle(def_id) -> scan.secret_defs.contains(def_id.raw),
-          _ -> false,
-        }
-      };
-      is_sec2 = if is_sec1 { true } else {
-        kids = push_non_lambda_children(ast, eid, []);
-        loop i {
-          initial .hit = false;
-          while i < kids.len && !hit;
-          hit' = mm.get(kids[i] else #outOfBounds -> 0) else #notFound -> false;
-        }.hit
-      };
-      mm' = mm.set(eid, is_sec2);
-      stack' = srest;
-    };
-  }.mm;
-  SecretDepOut(depends: m_out.get(root) else #notFound -> false, memo: m_out)
-}
-
-/// Scans a function or method declaration's return type, parameters, and body.
+/// Scans a function or method declaration's return type, parameters, callable entry, and body.
 local scan_fn_like_crypto(
   ctx: CryptoCtx,
   did: DeclId,
+  is_method: bool,
   params: [Param],
   ret_ty: TypeId | #none,
   body: ExprId,
-  in_cs: bool,
+  cs_mask: int,
   scan: CryptoScan,
-  expr_work: [(ExprId, bool)],
-) -> (CryptoScan, [(ExprId, bool)]) {
+  expr_work: [(ExprId, int, [ExprId])],
+) -> (CryptoScan, [(ExprId, int, [ExprId])]) {
   sc1 = match ret_ty {
     #none -> scan,
-    rt -> if ast_type_has_secret(ctx.ast, rt, ctx.interner) {
-      match rv_decl_def(ctx.resolved, did) {
-        #none -> scan,
-        d -> scan with { secret_defs = scan.secret_defs.insert(d.raw) },
-      }
-    } else { scan },
+    rt -> {
+      (sc_r, sm) = ast_type_secret_mask(ctx, rt, scan);
+      if sm != 0 {
+        match rv_decl_def(ctx.resolved, did) { #none -> sc_r, d -> or_secret_def(sc_r, d.raw, sm) }
+      } else { sc_r }
+    },
   };
-  (sc2, ew1) = scan_params_crypto(ctx, params, in_cs, sc1, expr_work);
-  (sc2, ew1.push((body, in_cs)))
+  (sc2, ew1, pslots) = scan_params_crypto(ctx, params, cs_mask, false, sc1, expr_work);
+  sc3 = match rv_decl_def(ctx.resolved, did) {
+    #none -> sc2,
+    d -> sc2 with {
+      fn_infos = sc2.fn_infos.set(
+        d.raw,
+        CryptoFnInfo(is_method:, params: pslots, body:, active_cs_mask: cs_mask),
+      ),
+    },
+  };
+  eg: [ExprId] = [];
+  (sc3, ew1.push((body, cs_mask, eg)))
 }
 
 /// Unwraps declaration `@cryptosafe` / secret annotations.
-local unwrap_decl_crypto(ctx: CryptoCtx, raw_did: DeclId, in_cs0: bool, scan: CryptoScan) -> (
+local unwrap_decl_crypto(ctx: CryptoCtx, raw_did: DeclId, cs_mask0: int, scan: CryptoScan) -> (
   DeclId,
-  bool,
+  int,
   CryptoScan,
 ) {
   unw = loop {
     initial .did = raw_did;
-    initial .in_cs = in_cs0;
+    initial .csm = cs_mask0;
     initial .sc = scan;
     initial done = false;
     while !done;
     match arena_decl(ctx.ast, did) {
       #annotated(an) -> {
-        in_cs' = in_cs || annots_have_name(an.annots, ctx.interner, "cryptosafe");
-        sc' = if annots_have_secret(ctx.ast, an.annots, ctx.interner) {
-          match rv_decl_def(ctx.resolved, an.decl) {
-            #none -> sc,
-            d -> sc with { secret_defs = sc.secret_defs.insert(d.raw) },
-          }
-        } else { sc };
+        (sc1, cm1) = annots_cryptosafe_mask(ctx.ast, an.annots, ctx.interner, sc);
+        (sc2, sm1) = annots_secret_mask(ctx.ast, an.annots, ctx.interner, sc1);
+        csm' = bitOr(csm, cm1);
+        sc' = if sm1 != 0 {
+          match rv_decl_def(ctx.resolved, an.decl) { #none -> sc2, d -> or_secret_def(sc2, d.raw, sm1) }
+        } else { sc2 };
         did' = an.decl;
       },
       _ -> {
@@ -150,29 +100,28 @@ local unwrap_decl_crypto(ctx: CryptoCtx, raw_did: DeclId, in_cs0: bool, scan: Cr
       },
     };
   };
-  (unw.did, unw.in_cs, unw.sc)
+  (unw.did, unw.csm, unw.sc)
 }
 
 /// Scans one declaration for `@cryptosafe` / secret annotations and enqueues child expressions.
 local scan_decl_crypto(
   ctx: CryptoCtx,
   raw_did: DeclId,
-  in_cs0: bool,
+  cs_mask0: int,
   scan: CryptoScan,
-  expr_work: [(ExprId, bool)],
-) -> (CryptoScan, [(ExprId, bool)]) {
-  (did, in_cs, sc0) = unwrap_decl_crypto(ctx, raw_did, in_cs0, scan);
+  expr_work: [(ExprId, int, [ExprId])],
+) -> (CryptoScan, [(ExprId, int, [ExprId])]) {
+  eg: [ExprId] = [];
+  (did, cs_mask, sc0) = unwrap_decl_crypto(ctx, raw_did, cs_mask0, scan);
   match arena_decl(ctx.ast, did) {
     #none -> (sc0, expr_work),
-    #function(f) -> scan_fn_like_crypto(ctx, did, f.params, f.ret_ty, f.body, in_cs, sc0, expr_work),
-    #method(m) -> scan_fn_like_crypto(ctx, did, m.params, m.ret_ty, m.body, in_cs, sc0, expr_work),
+    #function(f) -> scan_fn_like_crypto(ctx, did, false, f.params, f.ret_ty, f.body, cs_mask, sc0, expr_work),
+    #method(m) -> scan_fn_like_crypto(ctx, did, true, m.params, m.ret_ty, m.body, cs_mask, sc0, expr_work),
     #signature(sig) -> {
-      sc1 = if ast_type_has_secret(ctx.ast, sig.ty, ctx.interner) {
-        match rv_decl_def(ctx.resolved, did) {
-          #none -> sc0,
-          d -> sc0 with { secret_defs = sc0.secret_defs.insert(d.raw) },
-        }
-      } else { sc0 };
+      (sc_s, sm) = ast_type_secret_mask(ctx, sig.ty, sc0);
+      sc1 = if sm != 0 {
+        match rv_decl_def(ctx.resolved, did) { #none -> sc_s, d -> or_secret_def(sc_s, d.raw, sm) }
+      } else { sc_s };
       (sc1, expr_work)
     },
     #bind(b) -> {
@@ -183,20 +132,22 @@ local scan_decl_crypto(
         b.value,
         rv_decl_def(ctx.resolved, did),
         arena_decl_span(ctx.ast, did),
+        eg,
         sc0,
       );
-      (sc1, expr_work.push((b.value, in_cs)))
+      (sc1, expr_work.push((b.value, cs_mask, eg)))
     },
-    #expr(e) -> (sc0, expr_work.push((e, in_cs))),
-    #indexedDef(id) -> (sc0, expr_work.push((id.value, in_cs))),
+    #expr(e) -> (sc0, expr_work.push((e, cs_mask, eg))),
+    #indexedDef(id) -> (sc0, expr_work.push((id.value, cs_mask, eg))),
     #push(p) -> {
-      ew1 = expr_work.push((p.value, in_cs));
+      sc1 = record_push_secret(ctx, p.target, p.value, eg, sc0);
+      ew1 = expr_work.push((p.value, cs_mask, eg));
       ew2 = loop i {
         initial .ew = ew1;
         while i < p.target.keys.len;
-        ew' = ew.push((p.target.keys[i] else #outOfBounds -> 0, in_cs));
+        ew' = ew.push((p.target.keys[i] else #outOfBounds -> 0, cs_mask, eg));
       }.ew;
-      (sc0, ew2)
+      (sc1, ew2)
     },
     _ -> (sc0, expr_work),
   }
@@ -206,14 +157,16 @@ local scan_decl_crypto(
 local scan_stmt_crypto(
   ctx: CryptoCtx,
   sid: StmtId,
-  in_cs: bool,
+  cs_mask: int,
+  pc_guards: [ExprId],
   scan: CryptoScan,
-  decl_work: [(DeclId, bool)],
-  expr_work: [(ExprId, bool)],
-) -> (CryptoScan, [(DeclId, bool)], [(ExprId, bool)]) {
+  decl_work: [(DeclId, int)],
+  expr_work: [(ExprId, int, [ExprId])],
+) -> (CryptoScan, [(DeclId, int)], [(ExprId, int, [ExprId])]) {
   sp = arena_stmt_span(ctx.ast, sid);
   sc1 = match arena_stmt(ctx.ast, sid) {
-    #bind(b) -> record_bind_secret(ctx, b.targets, b.ty, b.value, #none, sp, scan),
+    #bind(b) -> record_bind_secret(ctx, b.targets, b.ty, b.value, #none, sp, pc_guards, scan),
+    #push(p) -> record_push_secret(ctx, p.target, p.value, pc_guards, scan),
     #initial(ini) -> {
       s0 = record_init_secret(ctx, ini.target, ini.value, sp, scan);
       match sp {
@@ -225,13 +178,23 @@ local scan_stmt_crypto(
             #names(ns) -> ns,
             #frameBoundary(_) -> [],
           };
+          empty_d: [DefId] = [];
           loop i {
             initial .sc = s0;
             while i < syms.len;
             sym = syms[i] else #outOfBounds -> SymId(raw: -1);
             sc' = match check_env_binder_def(ctx.env, sym, span) {
               #none -> sc,
-              d -> sc with { loop_defs = sc.loop_defs.insert(d.raw) },
+              d -> {
+                lbn = match interner_resolve(ctx.interner, sym) {
+                  #none -> sc.loop_defs_by_name,
+                  nm -> {
+                    cur = sc.loop_defs_by_name.get(nm) else #notFound -> empty_d;
+                    sc.loop_defs_by_name.set(nm, empty_d).set(nm, cur.push(d))
+                  },
+                };
+                sc with { loop_defs = sc.loop_defs.insert(d.raw), loop_defs_by_name = lbn }
+              },
             };
           }.sc
         },
@@ -240,20 +203,20 @@ local scan_stmt_crypto(
     _ -> scan,
   };
   match arena_stmt(ctx.ast, sid) {
-    #decl(did) -> (sc1, decl_work.push((did, in_cs)), expr_work),
+    #decl(did) -> (sc1, decl_work.push((did, cs_mask)), expr_work),
     _ -> {
       kids = push_stmt_body_exprs(ctx.ast, sid, []);
       ew1 = loop i {
         initial .ew = expr_work;
         while i < kids.len;
-        ew' = ew.push((kids[i] else #outOfBounds -> 0, in_cs));
+        ew' = ew.push((kids[i] else #outOfBounds -> 0, cs_mask, pc_guards));
       }.ew;
       (sc1, decl_work, ew1)
     },
   }
 }
 
-/// Records CT candidates and pattern/generator secret bindings for a non-block, non-lambda expression.
+/// Records CT candidates and pattern/generator/remap secret bindings for an expression.
 local record_expr_ct_and_binds(
   ctx: CryptoCtx,
   eid: ExprId,
@@ -294,110 +257,158 @@ local record_expr_ct_and_binds(
       arm -> match arm.pat { #none -> s, pat -> collect_pat_secret_binds(ctx, pat, ee.expr, s) },
     };
   }.s,
-  #for(ef) -> loop i {
-    initial .s = scan;
-    while i < ef.gens.len;
-    s' = match ef.gens[i] {
-      #outOfBounds -> s,
-      g -> record_bind_secret(ctx, g.binders, #none, g.iter, #none, g.span, s),
-    };
-  }.s,
+  #for(ef) -> {
+    eg: [ExprId] = [];
+    loop i {
+      initial .s = scan;
+      while i < ef.gens.len;
+      s' = match ef.gens[i] {
+        #outOfBounds -> s,
+        g -> record_bind_secret(ctx, g.binders, #none, g.iter, #none, g.span, eg, s),
+      };
+    }.s
+  },
+  #remap(r) -> record_remap_secret(ctx, r, scan),
   _ -> scan,
 };
 
-/// Scans one expression for `@cryptosafe` scope entry, secret facets, pattern binds, and CT sites.
+/// Computes effective `@cryptosafe` bitmask and records direct secret facets on [eid].
+local scan_expr_crypto_facets(ctx: CryptoCtx, eid: ExprId, expr: Expr, cs_mask0: int, scan: CryptoScan) -> (
+  int,
+  CryptoScan,
+) {
+  (cs_mask, sc0) = match expr {
+    #withFacet(wf) -> {
+      is_cs = match interner_resolve(ctx.interner, wf.facet) { #none -> false, s -> s == "cryptosafe" };
+      (s_a, cm) = if is_cs then cryptosafe_call_mask(ctx.ast, wf.args, ctx.interner, scan) else (scan, 0);
+      (s_b, sm) = facet_call_secret_mask(ctx.ast, wf.facet, wf.args, ctx.interner, s_a);
+      s_c = if sm != 0 {
+        (dse, _) = or_int_map(s_b.direct_secret_exprs, eid, sm);
+        s_b with { direct_secret_exprs = dse }
+      } else { s_b };
+      (bitOr(cs_mask0, cm), s_c)
+    },
+    #annotated(an) -> {
+      (s_a, cm) = annots_cryptosafe_mask(ctx.ast, an.annots, ctx.interner, scan);
+      (bitOr(cs_mask0, cm), s_a)
+    },
+    _ -> (cs_mask0, scan),
+  };
+  sc1 = if cs_mask != 0 {
+    (cse, _) = or_int_map(sc0.cryptosafe_exprs, eid, cs_mask);
+    sc0 with { cryptosafe_exprs = cse }
+  } else { sc0 };
+  is_call = match expr {
+    #call(_) -> true,
+    #methodCall(_) -> true,
+    #mutMethodCall(_) -> true,
+    #infixCall(_) -> true,
+    _ -> false,
+  };
+  (cs_mask, if is_call then sc1 with { call_sites = sc1.call_sites.push(eid) } else sc1)
+}
+
+/// Scans one expression for `@cryptosafe` scope entry, secret facets, call sites, and CT sites.
 local scan_expr_crypto(
   ctx: CryptoCtx,
   eid: ExprId,
-  in_cs0: bool,
+  cs_mask0: int,
+  pc_guards: [ExprId],
   scan: CryptoScan,
-  decl_work: [(DeclId, bool)],
-  expr_work: [(ExprId, bool)],
-) -> (CryptoScan, [(DeclId, bool)], [(ExprId, bool)]) = match arena_expr(ctx.ast, eid) {
+  decl_work: [(DeclId, int)],
+  expr_work: [(ExprId, int, [ExprId])],
+) -> (CryptoScan, [(DeclId, int)], [(ExprId, int, [ExprId])]) = match arena_expr(ctx.ast, eid) {
   #none -> (scan, decl_work, expr_work),
   expr -> {
-    (in_cs, sc0) = match expr {
-      #withFacet(wf) -> {
-        c1 = in_cs0
-          || match interner_resolve(ctx.interner, wf.facet) { #none -> false, s -> s == "cryptosafe" };
-        s1 = if facet_call_is_secret(ctx.ast, wf.facet, wf.args, ctx.interner) {
-          scan with { direct_secret_exprs = scan.direct_secret_exprs.insert(eid) }
-        } else { scan };
-        (c1, s1)
-      },
-      #annotated(an) -> (in_cs0 || annots_have_name(an.annots, ctx.interner, "cryptosafe"), scan),
-      _ -> (in_cs0, scan),
-    };
-    sc1 = if in_cs then sc0 with { cryptosafe_exprs = sc0.cryptosafe_exprs.insert(eid) } else sc0;
+    eg: [ExprId] = [];
+    (cs_mask, sc2) = scan_expr_crypto_facets(ctx, eid, expr, cs_mask0, scan);
     match expr {
       #lambda(lam) -> {
-        (sc2, ew1) = scan_params_crypto(ctx, lam.params, in_cs, sc1, expr_work);
-        (sc2, decl_work, ew1.push((lam.body, in_cs)))
+        (sc3, ew1, pslots) = scan_params_crypto(ctx, lam.params, cs_mask, true, sc2, expr_work);
+        sc4 = sc3 with {
+          lambda_infos = sc3.lambda_infos.set(
+            eid,
+            CryptoFnInfo(is_method: false, params: pslots, body: lam.body, active_cs_mask: cs_mask),
+          ),
+        };
+        (sc4, decl_work, ew1.push((lam.body, cs_mask, eg)))
       },
       #block(blk) -> {
-        ew0 = match blk.tail { #none -> expr_work, t -> expr_work.push((t, in_cs)) };
+        ew0 = match blk.tail { #none -> expr_work, t -> expr_work.push((t, cs_mask, pc_guards)) };
         res = loop i {
-          initial .sc = sc1;
+          initial .sc = sc2;
           initial .dw = decl_work;
           initial .ew = ew0;
           while i < blk.stmts.len;
-          (sc2, dw2, ew2) = scan_stmt_crypto(ctx, blk.stmts[i] else #outOfBounds -> 0, in_cs, sc, dw, ew);
-          sc' = sc2;
-          dw' = dw2;
-          ew' = ew2;
+          (sc3, dw3, ew3) = scan_stmt_crypto(
+            ctx,
+            blk.stmts[i] else #outOfBounds -> 0,
+            cs_mask,
+            pc_guards,
+            sc,
+            dw,
+            ew,
+          );
+          sc' = sc3;
+          dw' = dw3;
+          ew' = ew3;
         };
         (res.sc, res.dw, res.ew)
       },
+      #if(ix) -> {
+        ng = pc_guards.push(ix.cond);
+        ew1 = expr_work.push((ix.cond, cs_mask, pc_guards)).push((ix.then_branch, cs_mask, ng));
+        ew2 = match ix.else_branch { #none -> ew1, eb -> ew1.push((eb, cs_mask, ng)) };
+        (sc2, decl_work, ew2)
+      },
+      #loop(lp) -> (sc2, decl_work, expr_work.push((lp.body, cs_mask, eg))),
       _ -> {
-        sc2 = record_expr_ct_and_binds(ctx, eid, expr, sc1);
+        sc3 = record_expr_ct_and_binds(ctx, eid, expr, sc2);
+        scrut: ExprId | #none = match expr { #match(mx) -> mx.scrutinee, #else(ex) -> ex.expr, _ -> #none };
         kids = push_non_block_children(expr, []);
         ew1 = loop i {
           initial .ew = expr_work;
           while i < kids.len;
-          ew' = ew.push((kids[i] else #outOfBounds -> 0, in_cs));
+          k = kids[i] else #outOfBounds -> 0;
+          ng = match scrut { #none -> pc_guards, s -> if k != s then pc_guards.push(s) else pc_guards };
+          ew' = ew.push((k, cs_mask, ng));
         }.ew;
-        (sc2, decl_work, ew1)
+        (sc3, decl_work, ew1)
       },
     }
   },
 };
 
-/// Collects `@cryptosafe` regions, secret definitions, and CT candidates across [top_decls] (`$O(|AST|)`).
-///
-/// ## Params
-/// - [ctx]: Active `CryptoCtx`.
-/// - [top_decls]: Unit top-level declarations.
-/// - [scan]: Initial `CryptoScan`.
-///
-/// ## Returns
-/// Populated `CryptoScan`.
+/// Collects `@cryptosafe` regions, secret definitions, callables, and CT candidates across [top_decls].
 collect_cryptosafe_and_secrets(ctx: CryptoCtx, top_decls: [DeclId], scan: CryptoScan) -> CryptoScan {
+  scan_idx = index_struct_field_types(ctx, scan);
   init_dw = loop {
     initial i = top_decls.len;
-    initial .out: [(DeclId, bool)] = [];
+    initial .out: [(DeclId, int)] = [];
     while i > 0;
     ni = i - 1;
-    out' = out.push((top_decls[ni] else #outOfBounds -> 0, false));
+    out' = out.push((top_decls[ni] else #outOfBounds -> 0, 0));
     i' = ni;
   }.out;
-  ed: [(DeclId, bool)] = [];
-  ee: [(ExprId, bool)] = [];
+  ed: [(DeclId, int)] = [];
+  ee: [(ExprId, int, [ExprId])] = [];
+  eg: [ExprId] = [];
   loop {
     initial dw = init_dw;
-    initial ew: [(ExprId, bool)] = [];
-    initial .sc = scan;
+    initial ew: [(ExprId, int, [ExprId])] = [];
+    initial .sc = scan_idx;
     while dw.len > 0 || ew.len > 0;
     if dw.len > 0 {
-      (drest, pair) = dw.pop() else #empty -> (ed, (0, false));
-      (did, in_cs) = pair;
-      (sc1, ew1) = scan_decl_crypto(ctx, did, in_cs, sc, ew);
+      (drest, pair) = dw.pop() else #empty -> (ed, (0, 0));
+      (did, csm) = pair;
+      (sc1, ew1) = scan_decl_crypto(ctx, did, csm, sc, ew);
       sc' = sc1;
       dw' = drest;
       ew' = ew1;
     } else {
-      (erest, pair) = ew.pop() else #empty -> (ee, (0, false));
-      (eid, in_cs) = pair;
-      (sc1, dw1, ew1) = scan_expr_crypto(ctx, eid, in_cs, sc, dw, erest);
+      (erest, triple) = ew.pop() else #empty -> (ee, (0, 0, eg));
+      (eid, csm, pcg) = triple;
+      (sc1, dw1, ew1) = scan_expr_crypto(ctx, eid, csm, pcg, sc, dw, erest);
       sc' = sc1;
       dw' = dw1;
       ew' = ew1;

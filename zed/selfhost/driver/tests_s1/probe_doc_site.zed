@@ -145,6 +145,7 @@ probe_doc_site_all() -> int {
     && format_zed_fence_code("1 + 2", #dotAssign) == "1 + 2"
     && highlight_zed_code("x = 1;", #dotAssign).byte_len > 0
     && sanitize_link_url("javascript:alert(1)") == "#"
+    && sanitize_link_url("/\\evil.com") == "#"
     && style_css().byte_len > 0
     && search_js().byte_len > 0;
   _fi = format_doc_issue;

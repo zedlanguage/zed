@@ -9,12 +9,11 @@
 use std::collections::BTreeMap;
 
 use zed_hash::{Digest, Domain, Hasher};
-use zed_rt::PortCaps;
 use zed_syntax::SyntaxMode;
-use zed_zir::NodeKind;
 
-use crate::live_eval::{EvalCap, LiveEvalError, compile_source_to_zir, interpret_zir};
-use crate::pipeline::{CompileConfig, RunConfig, compile_source_with_mode, run_jit};
+use crate::live_eval::verify::compile_verified_artifact_with_mode;
+use crate::live_eval::{EvalCap, LiveEvalError, interpret_zir};
+use crate::watch_probe_purity::zir_func_is_impure;
 
 /// Execution verdict for a single tool-only `//> expr` pure watch probe.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,10 +98,17 @@ pub fn eval_pure_watch_probes(
 
 fn eval_single_pure_watch(helper_src: &str, expr: &str, mode: SyntaxMode) -> WatchProbeStatus {
     let wrapped = format!("{helper_src}\nmain() = {expr};\n");
-    if mode == SyntaxMode::DotAssign {
-        let cap = EvalCap::pure(1, "lsp-watch-probe");
-        return match compile_source_to_zir(&cap, &wrapped) {
-            Ok(artifact) => match interpret_zir(&cap, &artifact, &[]) {
+    let cap = EvalCap::pure(1, "lsp-watch-probe");
+    match compile_verified_artifact_with_mode(&cap, &wrapped, None, mode) {
+        Ok(artifact) => {
+            if zir_func_is_impure(&artifact.module, artifact.entry_func) {
+                return WatchProbeStatus::RejectedImpure {
+                    reason:
+                        "#capDenied: foreign or impure calls are forbidden in pure watch probes"
+                            .to_owned(),
+                };
+            }
+            match interpret_zir(&cap, &artifact, &[]) {
                 Ok(val) => {
                     let canonical = match artifact.format_value_canonical(&val) {
                         Ok(s) => s,
@@ -112,49 +118,10 @@ fn eval_single_pure_watch(helper_src: &str, expr: &str, mode: SyntaxMode) -> Wat
                     WatchProbeStatus::Ok { canonical, surface }
                 }
                 Err(e) => classify_live_eval_err(e),
-            },
-            Err(e) => classify_live_eval_err(e),
-        };
+            }
+        }
+        Err(e) => classify_live_eval_err(e),
     }
-    match eval_dot_assign_watch(&wrapped, mode) {
-        Ok(status) => status,
-        Err(e) => WatchProbeStatus::EvalError {
-            reason: e.to_string(),
-        },
-    }
-}
-
-fn eval_dot_assign_watch(
-    wrapped: &str,
-    mode: SyntaxMode,
-) -> Result<WatchProbeStatus, crate::DriverError> {
-    let compiled =
-        compile_source_with_mode("watch_probe.zed", wrapped, CompileConfig::default(), mode)?;
-    if compiled.has_errors() {
-        return Ok(WatchProbeStatus::EvalError {
-            reason: compiled.render_diagnostics(crate::DiagFormat::Plain),
-        });
-    }
-    let has_port = compiled.elaborated().is_some_and(|e| {
-        e.module
-            .nodes
-            .iter_enumerated()
-            .any(|(_, n)| matches!(n.kind, NodeKind::PortCall { .. }))
-    });
-    if has_port {
-        return Ok(WatchProbeStatus::RejectedImpure {
-            reason: "#capDenied: watch probes must be pure".to_owned(),
-        });
-    }
-    let run_cfg = RunConfig {
-        port_caps: PortCaps::deny_all(),
-        ..RunConfig::default()
-    };
-    let out = run_jit(&compiled, &run_cfg, None)?;
-    Ok(WatchProbeStatus::Ok {
-        canonical: out.canonical,
-        surface: out.surface,
-    })
 }
 
 fn classify_live_eval_err(err: LiveEvalError) -> WatchProbeStatus {

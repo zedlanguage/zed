@@ -10,7 +10,7 @@ use crate::heap::{RcHeader, RtError, RtHeap};
 use crate::heap_coll::PVecRootBody;
 use crate::pvec::chunk_tree::{
     CHUNK_SLOT_ELEMS, CHUNK_SLOT_LEN, CHUNK_SLOT_NODE, CHUNK_SLOT_SHIFT, CHUNK_TUPLE_LEN,
-    ChunkPayload, MAX_CHUNK_DEPTH, PVEC_MODE_CHUNK_TREE,
+    ChunkPayload, MAX_CHUNK_DEPTH,
 };
 use crate::pvec::{MAX_PVEC_DEPTH, PVEC_BITS, PVEC_BRANCH, PVEC_MASK};
 use crate::word::Word;
@@ -225,7 +225,7 @@ impl RtHeap {
         if body.len == 0 {
             return Ok(PVecView::Empty);
         }
-        if body.pad == PVEC_MODE_CHUNK_TREE {
+        if body.pad != 0 {
             return Ok(PVecView::ChunkTree);
         }
         let tail = self.pvec_node_words_opt(body.tail);

@@ -137,10 +137,16 @@ pub struct DefaultCostModel {
     pub unary_cost: u64,
     /// Cost of a `@cryptosafe` `Wipe` barrier node.
     pub wipe_cost: u64,
-    /// Cost of a non-AC binary operator (`Sub`/`Div`/`Pow`/etc.).
+    /// Cost of a cheap non-AC binary operator (`Sub`/`Shl`/`Shr`/comparisons).
     pub binary_cost: u64,
-    /// Base cost of an associative-commutative `AcMulti` operator.
+    /// Cost of division or modulo (`EBinOp::Div` / `EBinOp::Mod`).
+    pub div_mod_cost: u64,
+    /// Cost of exponentiation (`EBinOp::Pow`).
+    pub pow_cost: u64,
+    /// Base cost of a lightweight associative-commutative `AcMulti` operator (`Add`/bitwise/etc.).
     pub ac_base_cost: u64,
+    /// Base cost of an associative-commutative multiplication (`EAcOp::Mul`).
+    pub mul_base_cost: u64,
     /// Marginal cost per operand of an `AcMulti` operator.
     pub ac_per_arg_cost: u64,
     /// Cost of a branch-free `CtSelect` operator.
@@ -159,7 +165,10 @@ impl Default for DefaultCostModel {
             unary_cost: 2,
             wipe_cost: 2,
             binary_cost: 3,
-            ac_base_cost: 2,
+            div_mod_cost: 12,
+            pow_cost: 16,
+            ac_base_cost: 1,
+            mul_base_cost: 3,
             ac_per_arg_cost: 1,
             ct_select_cost: 3,
             op_base_cost: 3,
@@ -179,10 +188,17 @@ impl CostModel for DefaultCostModel {
             ENode::Var(_) => self.var_cost,
             ENode::Unary(EUnaryOp::Wipe, _) => self.wipe_cost,
             ENode::Unary(_, _) => self.unary_cost,
+            ENode::Binary(EBinOp::Div | EBinOp::Mod, _, _) => self.div_mod_cost,
+            ENode::Binary(EBinOp::Pow, _, _) => self.pow_cost,
             ENode::Binary(_, _, _) => self.binary_cost,
-            ENode::AcMulti(_, args) => self
-                .ac_base_cost
-                .saturating_add(self.ac_per_arg_cost.saturating_mul(args.len() as u64)),
+            ENode::AcMulti(op, args) => {
+                let base = if *op == EAcOp::Mul {
+                    self.mul_base_cost
+                } else {
+                    self.ac_base_cost
+                };
+                base.saturating_add(self.ac_per_arg_cost.saturating_mul(args.len() as u64))
+            }
             ENode::CtSelect { .. } => self.ct_select_cost,
             ENode::Op { args, .. } => self
                 .op_base_cost

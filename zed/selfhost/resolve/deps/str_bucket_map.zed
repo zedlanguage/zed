@@ -1,0 +1,140 @@
+//! Open-addressed `Utf8String -> [int]` intrusive-chain hash table for `O(1)` spelling buckets.
+//!
+//! Stores per-key integer buckets in flat `(vals, nexts)` arrays linked from open-addressed `(keys, heads)`
+//! slots so `str_bucket_push` runs in amortized `O(1)` time and `O(1)` bytes with zero per-bucket allocations
+//! and zero `RC=2` copies.
+
+import resolve.deps.arr.{fill_ints, get_int, get_str, set_int_at};
+
+/// Open-addressed string-keyed multimap storing integer bucket entries in a flat intrusive chain.
+///
+/// ## Fields
+/// - [keys]: Power-of-two array of `Utf8String` keys.
+/// - [heads]: Parallel slot head index into [vals]/[nexts] (`-1` when slot is empty).
+/// - [vals]: Flat append-only array of stored integer values.
+/// - [nexts]: Parallel next-node links (`-1` terminates a bucket chain).
+/// - [len]: Count of occupied distinct keys.
+struct StrBucketMap { keys: [Utf8String], heads: [int], vals: [int], nexts: [int], len: int }
+
+/// Computes a deterministic 61-bit FNV-1a hash of UTF-8 string [s] with zero heap allocations.
+local hash_utf8_61(s: Utf8String) -> int {
+  n = s.byte_len;
+  loop i {
+    initial .h = 2166136261;
+    while i < n;
+    b = s.byte_at(i) else #outOfBounds -> 0;
+    h' = bitAnd(bitXor(h, b) * 16777619, 2305843009213693951);
+  }.h
+}
+
+/// Allocates an array of [n] empty strings.
+local fill_strs(n: int) -> [Utf8String] {
+  loop i {
+    initial .out: [Utf8String] = [];
+    while i < n;
+    out' = out.push("");
+  }.out
+}
+
+/// Updates `xs[idx]` in place (`RC=1`) when `0 <= idx < xs.len`.
+local set_str_at(xs: [Utf8String], idx: int, val: Utf8String) -> [Utf8String] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Creates an empty [StrBucketMap] with initial power-of-two capacity `32`.
+str_bucket_new() -> StrBucketMap = StrBucketMap(
+  keys: fill_strs(32),
+  heads: fill_ints(32, -1),
+  vals: [],
+  nexts: [],
+  len: 0,
+);
+
+/// Rehashes occupied `(key, head)` slots of [m] into a fresh power-of-two table of size [new_cap].
+local str_bucket_rehash(m: StrBucketMap, new_cap: int) -> StrBucketMap {
+  old_keys = m.keys;
+  old_heads = m.heads;
+  vals = m.vals;
+  nexts = m.nexts;
+  old_len = m.len;
+  old_cap = old_heads.len;
+  mask = new_cap - 1;
+  re = loop i {
+    initial .ks = fill_strs(new_cap);
+    initial .hs = fill_ints(new_cap, -1);
+    while i < old_cap;
+    hd = get_int(old_heads, i, -1);
+    if hd >= 0 {
+      k = get_str(old_keys, i, "");
+      slot = loop {
+        initial .idx = bitAnd(hash_utf8_61(k), mask);
+        while get_int(hs, idx, -1) >= 0;
+        idx' = bitAnd(idx + 1, mask);
+      }.idx;
+      ks' = set_str_at(ks, slot, k);
+      hs' = set_int_at(hs, slot, hd);
+    };
+  };
+  StrBucketMap(keys: re.ks, heads: re.hs, vals:, nexts:, len: old_len)
+}
+
+/// Appends [raw] into the bucket for [key] in [m] in amortized `O(1)` time, deduplicating consecutive pushes.
+str_bucket_push(m0: StrBucketMap, key: Utf8String, raw: int) -> StrBucketMap {
+  m = if (m0.len + 1) * 2 >= m0.heads.len { str_bucket_rehash(m0, m0.heads.len * 2) } else { m0 };
+  ks0 = m.keys;
+  hs0 = m.heads;
+  vs0 = m.vals;
+  ns0 = m.nexts;
+  len0 = m.len;
+  mask = hs0.len - 1;
+  slot = loop {
+    initial .idx = bitAnd(hash_utf8_61(key), mask);
+    initial done = false;
+    while !done;
+    hd = get_int(hs0, idx, -1);
+    if hd < 0 || get_str(ks0, idx, "") == key {
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+    };
+  }.idx;
+  cur_hd = get_int(hs0, slot, -1);
+  if cur_hd >= 0 && get_int(vs0, cur_hd, -1) == raw {
+    StrBucketMap(keys: ks0, heads: hs0, vals: vs0, nexts: ns0, len: len0)
+  } else {
+    node_idx = vs0.len;
+    vs1 = vs0.push(raw);
+    ns1 = ns0.push(cur_hd);
+    hs1 = set_int_at(hs0, slot, node_idx);
+    if cur_hd < 0 {
+      StrBucketMap(keys: set_str_at(ks0, slot, key), heads: hs1, vals: vs1, nexts: ns1, len: len0 + 1)
+    } else { StrBucketMap(keys: ks0, heads: hs1, vals: vs1, nexts: ns1, len: len0) }
+  }
+}
+
+/// Returns all raw symbol IDs stored under [key] in [m], or `[]` when absent.
+str_bucket_syms(m: StrBucketMap, key: Utf8String) -> [int] {
+  mask = m.heads.len - 1;
+  slot = loop {
+    initial .idx = bitAnd(hash_utf8_61(key), mask);
+    initial .hit = -1;
+    initial done = false;
+    while !done;
+    hd = get_int(m.heads, idx, -1);
+    if hd < 0 {
+      done' = true;
+    } else if get_str(m.keys, idx, "") == key {
+      hit' = hd;
+      done' = true;
+    } else {
+      idx' = bitAnd(idx + 1, mask);
+    };
+  }.hit;
+  loop {
+    initial cur = slot;
+    initial .out: [int] = [];
+    while cur >= 0;
+    out' = out.push(get_int(m.vals, cur, -1));
+    cur' = get_int(m.nexts, cur, -1);
+  }.out
+}

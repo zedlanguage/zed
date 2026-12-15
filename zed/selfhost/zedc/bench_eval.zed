@@ -64,8 +64,8 @@ scaling_class_label(c: ScalingClass) -> Utf8String = match c {
 ///
 /// ## Variants
 /// - `#expectZero`: Both `n` and `8 * n` must allocate `0` bytes.
-/// - `#mustAllocate`: Both `n` and `8 * n` must allocate `> 0` bytes with ratio `< 10.5x`.
-/// - `#any`: Zero or non-zero allocations allowed; non-zero must stay `< 10.5x`.
+/// - `#mustAllocate`: Both `n` and `8 * n` must allocate `> 0` bytes within the class scaling ceiling.
+/// - `#any`: Zero or non-zero allocations allowed; non-zero must stay within the class scaling ceiling.
 type BenchBytesPolicy = #expectZero | #mustAllocate | #any;
 
 /// CPU work metric used across a coupled `(n, 8n)` benchmark pair (`BenchMetric`).
@@ -167,7 +167,7 @@ bench_fail_describe(r: BenchFailReason) -> Utf8String = match r {
     ++ diag_int_dec(bs)
     ++ " -> "
     ++ diag_int_dec(bl)
-    ++ " B) exceeded 10.5x",
+    ++ " B) exceeded class limit",
   #unexpectedAllocation(bs, bl) -> "unexpected allocation under ExpectZero ("
     ++ diag_int_dec(bs)
     ++ " -> "
@@ -263,11 +263,19 @@ local check_fixed_limit(ratio: BenchRatio, limit_tenths: int) -> BenchVerdictSta
   limit_tenths,
 ) { #passPreferred } else { #fail(#workRegression(ratio, limit_tenths)) };
 
-/// Validates byte-allocation policy and `< 10.5x` hard limit.
+/// Returns `true` iff [r] exceeds the allocated-bytes ceiling for [class].
+local bytes_ratio_exceeded(class: ScalingClass, r: BenchRatio) -> bool = match class {
+  #o1 -> ratio_gt_tenths(r, o1_limit_ratio_tenths()),
+  #oLogN -> ratio_gt_tenths(r, ologn_limit_ratio_tenths()),
+  #linear -> ratio_ge_tenths(r, hard_limit_ratio_tenths()),
+};
+
+/// Validates byte-allocation policy and class-specific bytes ratio ceiling.
 local check_bytes_verdict(
   bs: int,
   bl: int,
   bytes_ratio: BenchRatio | #none,
+  class: ScalingClass,
   policy: BenchBytesPolicy,
 ) -> BenchFailReason | #none {
   match policy {
@@ -275,12 +283,12 @@ local check_bytes_verdict(
     #mustAllocate -> if bs == 0 || bl == 0 { #unexpectedZeroBytes(bs, bl) } else {
       match bytes_ratio {
         #none -> #none,
-        r -> if ratio_ge_tenths(r, hard_limit_ratio_tenths()) then #bytesRegression(bs, bl, r) else #none,
+        r -> if bytes_ratio_exceeded(class, r) then #bytesRegression(bs, bl, r) else #none,
       }
     },
     #any -> match bytes_ratio {
       #none -> #none,
-      r -> if ratio_ge_tenths(r, hard_limit_ratio_tenths()) then #bytesRegression(bs, bl, r) else #none,
+      r -> if bytes_ratio_exceeded(class, r) then #bytesRegression(bs, bl, r) else #none,
     },
   }
 }
@@ -308,7 +316,7 @@ evaluate_bench_scaling(
     bytes_ratio: BenchRatio | #none = if bs == 0 && bl == 0 { #none } else if bs == 0 { #ratioInf } else {
       #ratio(bl, bs)
     };
-    match check_bytes_verdict(bs, bl, bytes_ratio, bytes_policy) {
+    match check_bytes_verdict(bs, bl, bytes_ratio, class, bytes_policy) {
       #none -> {
         status = match class {
           #o1 -> check_fixed_limit(work_ratio, o1_limit_ratio_tenths()),

@@ -324,7 +324,6 @@ fn selfhost_contify_rewrites_par_bool_par_fork_dag_and_preserves_plans() -> Test
     let zed_src = format!(
         "//! Differential contify check on ParBool + ParFork + DagSchedule + plans.\n\
          import intern.interner.{{interner_new}};\n\
-         import hash.digest.{{digest_to_hex}};\n\
          import zir.codec_bin_dec.{{decode_binary_impl}};\n\
          import zir.contify.{{contify_module}};\n\
          import zir.hash.{{alpha_hash_module}};\n\n\
@@ -335,7 +334,7 @@ fn selfhost_contify_rewrites_par_bool_par_fork_dag_and_preserves_plans() -> Test
                #err(_) -> (\"contify_err\", 0, 0, 0, 0, 0),\n      \
                (mod1, st) -> match alpha_hash_module(mod1, int1) {{\n        \
                  #err(_) -> (\"hash_err\", 0, 0, 0, 0, 0),\n        \
-                 d -> (digest_to_hex(d), st.lambdas_contified, mod1.memoized_funcs.len, \
+                 d -> (d.to_hex(), st.lambdas_contified, mod1.memoized_funcs.len, \
                        mod1.par_fork_plans.len, mod1.dag_schedules.len, mod1.theta_plans.len),\n      \
                }},\n    \
              }},\n  \

@@ -123,7 +123,7 @@ local handle_dup_field(
       };
       (env, upd)
     }
-  } else if prev_imported && !raw.from_import {
+  } else if prev_imported || raw.from_import {
     if !env_is_equiv(env, existing.ty, fty) {
       msg = "duplicate field `" ++ fname ++ "` in struct `" ++ sname ++ "` conflicts with imported type";
       d = diag_with_secondary_label(
@@ -133,9 +133,11 @@ local handle_dup_field(
       );
       (env_push_diag(env, d), existing)
     } else {
-      has_d = match raw.default_expr { #none -> existing.has_default, _ -> true };
-      def_e = match raw.default_expr { #none -> existing.default_expr, d -> d };
-      (env, existing with { has_default = has_d, default_expr = def_e, span = raw.span })
+      take_new = !raw.from_import && raw.default_expr is not #none || !existing.has_default;
+      has_d = if take_new then raw.default_expr is not #none else existing.has_default;
+      def_e = if take_new then raw.default_expr else existing.default_expr;
+      next_span = if !raw.from_import then raw.span else existing.span;
+      (env, existing with { has_default = has_d, default_expr = def_e, span = next_span })
     }
   } else {
     msg = "duplicate field `" ++ fname ++ "` in struct `" ++ sname ++ "`";

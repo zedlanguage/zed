@@ -164,6 +164,42 @@ fn read_u16_str(bytes: &[u8], pos: &mut usize) -> Option<String> {
     Some(s)
 }
 
+/// Returns `true` when `library` is either a bare library name/soname (free of `/`, `\`,
+/// `:`, control characters, and `.`/`..`) or a normalized absolute POSIX path free of
+/// empty, `.`, or `..` components.
+#[must_use]
+pub fn is_valid_foreign_library_spec(library: &str) -> bool {
+    if library.is_empty()
+        || library == "."
+        || library == ".."
+        || library.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\')
+    {
+        return false;
+    }
+    if library.contains('/') {
+        return library.starts_with('/')
+            && !library.ends_with('/')
+            && library[1..]
+                .split('/')
+                .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+    }
+    !library.contains(':')
+}
+
+fn normalize_valid_ffi_search_dir(raw: &str) -> Option<&str> {
+    let dir = raw.strip_suffix('/').unwrap_or(raw);
+    if dir.is_empty()
+        || !dir.starts_with('/')
+        || dir.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\')
+    {
+        return None;
+    }
+    dir[1..]
+        .split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        .then_some(dir)
+}
+
 /// Resolves candidate shared-library file paths for a logical `@foreign` library token.
 #[must_use]
 pub fn candidate_library_paths(library: &str) -> Vec<String> {
@@ -175,7 +211,10 @@ pub fn candidate_library_paths(library: &str) -> Vec<String> {
 #[doc(hidden)]
 #[must_use]
 pub fn candidate_library_paths_with(library: &str, extra_dirs: Option<&str>) -> Vec<String> {
-    if library.contains('/') {
+    if !is_valid_foreign_library_spec(library) {
+        return Vec::new();
+    }
+    if library.starts_with('/') {
         return vec![library.to_owned()];
     }
     let mut out = Vec::new();
@@ -191,7 +230,7 @@ pub fn candidate_library_paths_with(library: &str, extra_dirs: Option<&str>) -> 
                 names.push(format!("{other}.so"));
             }
             if let Some(extra) = extra_dirs {
-                for dir in extra.split(':').filter(|d| !d.is_empty()) {
+                for dir in extra.split(':').filter_map(normalize_valid_ffi_search_dir) {
                     for n in &names {
                         out.push(format!("{dir}/{n}"));
                     }

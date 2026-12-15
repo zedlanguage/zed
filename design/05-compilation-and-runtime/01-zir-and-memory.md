@@ -96,7 +96,7 @@ ZIR progressively lowers across three well-defined internal dialects while keepi
 ### 1.9 Single-Pass Structural Validation and Legalization
 
 1. **Structural Validator (`zed-zir::validate_module`):** Runs iteratively in `O((V + E) log V)` time, verifying region ownership, intra-region acyclicity, lexical dominance of every value use, exact operand/result arity, valid `IdSpan` bounds, and well-formed state-token linearity.
-2. **Single-Pass Legalization:** Before target codegen, a single linear pass lowers any remaining dialect-specific or unsupported operations (e.g., wide integers, exact `Rat` calls, `f16`/`bf16` soft-float or native ops, target calling conventions, and constant-time masking) into target-legal Low ZIR. No multi-pass fixpoint lowering is required.
+2. **Single-Pass Legalization:** Before target codegen, a single linear pass lowers any remaining dialect-specific or unsupported operations (e.g., wide integers, exact `Rat` calls, the 15-format `FloatFormat` spectrum (`f128`..`f4e2m1`, `e8m0`) and sub-byte/ternary `IntWidth` family (`i1..i7`, `u1..u7`, `t1_58`) via native ops or deterministic software emulation, target calling conventions, and constant-time masking) into target-legal Low ZIR. No multi-pass fixpoint lowering is required.
 
 ### 1.10 Dominator-Based Tail-Lambda Contification (`zed-zir::contify`)
 
@@ -183,7 +183,7 @@ ZIR progressively lowers across three well-defined internal dialects while keepi
 **Normative:**
 
 1. **Value-Hole Tail Recursion Modulo Constructor (`zed-zir::trmc`):** Running prior to RC insertion alongside dominator contification (`zed-zir::contify`), `zed-zir::trmc` lowers self-recursive constructor-tail functions over `mu`-types (such as recursive list/tree `map`, `filter`, and AST rewriters) into `Theta` loops threading an output-slot address (`hole: ptr(Ret)`) into freshly allocated zero-filled cells (`box_alloc_zeroed`). Because null child pointers are defined as RC drop no-ops, partially populated constructor trees remain unconditionally drop-safe on early failure or abort while executing in `O(1)` call-stack space.
-2. **Frame Callables (`REFCOUNT_FRAME`):** A post-RC greatest-fixpoint escape pass publishes a 64-bit `nonescaping_fn_params` bitmask in every complete ZIR interface. Closures flowing exclusively into non-escaping callee parameter positions allocate directly in the caller's stack frame with the sentinel refcount header `REFCOUNT_FRAME = -1` (`u64::MAX`, matching `RC_FRAME_IMMORTAL`). `Dup` and `Drop` treat `REFCOUNT_FRAME` as no-ops and `TryReuse` evaluates `rc == 1` as false, preserving an identical closure ABI for both heap and stack closures without polymorphic closure wrappers (independently verified by `zed-zir::rc_verify`).
+2. **Frame Callables (`REFCOUNT_FRAME`):** A post-RC greatest-fixpoint escape pass publishes a 64-bit `nonescaping_fn_params` bitmask in every complete ZIR interface. Closures flowing exclusively into non-escaping callee parameter positions allocate directly in the caller's stack frame with the sentinel refcount header `REFCOUNT_FRAME = -1` (`u64::MAX`, matching `RC_FRAME_IMMORTAL` and excluded from the `RC_ATOMIC_BIT` check). `Dup` and `Drop` treat `REFCOUNT_FRAME` as no-ops and `TryReuse` evaluates `rc == 1` as false, preserving an identical closure ABI for both heap and stack closures without polymorphic closure wrappers (independently verified by `zed-zir::rc_verify`).
 
 ### 2.5 Parallel Reference Counts
 

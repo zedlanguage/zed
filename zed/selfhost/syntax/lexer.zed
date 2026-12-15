@@ -23,10 +23,10 @@ import syntax.lexer.scan.{scanner_run};
 
 import syntax.lexer.nfc.{find_non_nfc_spans};
 
-/// Maximum supported source size in bytes (`u32::MAX`), so that no span offset is clamped.
+/// Maximum supported source size in bytes (`u32::MAX - 1`, matching `span.utf8.max_source_len()`).
 ///
 /// Mirrors `lexer::MAX_SOURCE_BYTES`.
-local MAX_SOURCE_BYTES = 0xFFFFFFFF;
+local MAX_SOURCE_BYTES = 0xFFFFFFFE;
 
 /// Output of [lex_recovering]: all tokens plus all lexical errors.
 ///

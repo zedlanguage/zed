@@ -261,7 +261,8 @@ fn seq_order_scaling_suite() {
         },
         |seq| {
             let chunks = seq.into_chunk_by(|v| *v).unwrap();
-            chunks.iter().map(|c| c.elements.summary()).sum::<i128>()
+            let sum = chunks.iter().map(|c| c.elements.summary()).sum::<i128>();
+            (sum, chunks)
         },
     )
     .unwrap();

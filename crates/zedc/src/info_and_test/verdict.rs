@@ -5,6 +5,7 @@ use clap::Args;
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 use zed_driver::{CompiledUnit, SyntaxMode};
 use zed_hash::{Digest, Domain, FastHashMap, Hasher};
@@ -23,6 +24,110 @@ pub(crate) struct CacheOptions {
 pub(crate) struct Cache {
     dir: PathBuf,
     bypass: bool,
+    exe_salt: Digest,
+}
+
+fn current_exe_fingerprint() -> Digest {
+    let Ok(exe) = std::env::current_exe() else {
+        return Digest::ZERO;
+    };
+    let Ok(meta) = fs::metadata(exe) else {
+        return Digest::ZERO;
+    };
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0u128, |d| d.as_nanos());
+    let mut h = Hasher::new(Domain::Cert);
+    h.write_str("zedc.verdict.exe_meta.v1");
+    h.write_u64(meta.len());
+    h.write_u64((mtime_ns >> 64) as u64);
+    h.write_u64(mtime_ns as u64);
+    h.finish()
+}
+
+/// Backend, target architecture/OS, ISA feature mask, optimization flags, and
+/// `zed-rt` `Word`/atom ABI fingerprint folded into cached verdict keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VerdictEnvFingerprint {
+    pub backend: &'static str,
+    pub target_arch: &'static str,
+    pub target_os: &'static str,
+    pub host_isa_mask: u64,
+    pub opt_level: u8,
+    pub enable_proof_opts: bool,
+    pub debug_assertions: bool,
+    pub rt_abi_hash: Digest,
+}
+
+impl VerdictEnvFingerprint {
+    pub(crate) fn host_jit() -> Self {
+        let mut h = Hasher::new(Domain::Cert);
+        h.write_str("zed-rt.abi.v1");
+        h.write_u64(std::mem::size_of::<zed_rt::Word>() as u64);
+        h.write_u64(std::mem::align_of::<zed_rt::Word>() as u64);
+        h.write_u64(std::mem::size_of::<usize>() as u64);
+        h.write_bool(cfg!(target_endian = "little"));
+        h.write_u64(zed_rt::SMALL_INLINE_CAP as u64);
+        h.write_u64(zed_rt::CANON_NAN_BITS);
+        for t in [
+            zed_rt::tag::UNIT,
+            zed_rt::tag::BOOL,
+            zed_rt::tag::INT,
+            zed_rt::tag::F64,
+            zed_rt::tag::HEAP_PTR,
+            zed_rt::tag::ATOM,
+            zed_rt::tag::SMALL_STR,
+            zed_rt::tag::SMALL_BYTES,
+        ] {
+            h.write_u64(t);
+        }
+        for a in [
+            zed_rt::builtin_atom::DIV_BY_ZERO,
+            zed_rt::builtin_atom::INT_OVERFLOW,
+            zed_rt::builtin_atom::OUT_OF_BOUNDS,
+            zed_rt::builtin_atom::NOT_FOUND,
+            zed_rt::builtin_atom::STACK_OVERFLOW,
+            zed_rt::builtin_atom::TYPE_MISMATCH,
+            zed_rt::builtin_atom::ALLOC_FAILED,
+            zed_rt::builtin_atom::INVALID_UTF8,
+            zed_rt::builtin_atom::ARITY_MISMATCH,
+            zed_rt::builtin_atom::TIMEOUT,
+            zed_rt::builtin_atom::PERMISSION_DENIED,
+            zed_rt::builtin_atom::IO_ERROR,
+            zed_rt::builtin_atom::REPLAY_MISMATCH,
+            zed_rt::builtin_atom::INVALID_LIMIT,
+            zed_rt::builtin_atom::OK,
+            zed_rt::builtin_atom::FULL,
+            zed_rt::builtin_atom::BREAKER_OPEN,
+            zed_rt::builtin_atom::CONTRACT_MISMATCH,
+            zed_rt::builtin_atom::COLLISION,
+        ] {
+            h.write_u32(a);
+        }
+        Self {
+            backend: "cranelift-jit",
+            target_arch: std::env::consts::ARCH,
+            target_os: std::env::consts::OS,
+            host_isa_mask: zed_rt::host_cpu_feature_mask(),
+            opt_level: 2,
+            enable_proof_opts: true,
+            debug_assertions: cfg!(debug_assertions),
+            rt_abi_hash: h.finish(),
+        }
+    }
+
+    fn write_into(&self, h: &mut Hasher) {
+        h.write_str(self.backend);
+        h.write_str(self.target_arch);
+        h.write_str(self.target_os);
+        h.write_u64(self.host_isa_mask);
+        h.write_u8(self.opt_level);
+        h.write_bool(self.enable_proof_opts);
+        h.write_bool(self.debug_assertions);
+        h.write_digest(self.rt_abi_hash);
+    }
 }
 
 impl CacheOptions {
@@ -44,23 +149,40 @@ impl CacheOptions {
         Cache {
             dir,
             bypass: self.no_cache,
+            exe_salt: current_exe_fingerprint(),
         }
     }
 }
 
 impl Cache {
+    fn storage_key(&self, key: Digest) -> String {
+        if self.exe_salt == Digest::ZERO {
+            return key.to_hex();
+        }
+        let mut h = Hasher::new(Domain::Cert);
+        h.write_str("zedc.verdict.exe_key.v1");
+        h.write_digest(key);
+        h.write_digest(self.exe_salt);
+        h.finish().to_hex()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_exe_salt_for_test(&mut self, salt: Digest) {
+        self.exe_salt = salt;
+    }
+
     pub fn read(&self, key: Digest) -> Option<(String, String)> {
         if self.bypass {
             return None;
         }
-        let key = key.to_hex();
+        let key = self.storage_key(key);
         let bytes = fs::read(self.dir.join(&key)).ok()?;
         let (saved, a, b, checksum): (String, String, String, String) =
             serde_json::from_slice(&bytes).ok()?;
         (saved == key && checksum == checksum_for(&key, &a, &b)).then_some((a, b))
     }
     pub fn write(&self, key: Digest, actual: &str, expected: &str) -> Result<()> {
-        let key = key.to_hex();
+        let key = self.storage_key(key);
         let payload =
             serde_json::to_vec(&(&key, actual, expected, checksum_for(&key, actual, expected)))?;
         Ok(zed_driver::atomic_write_file(
@@ -169,7 +291,8 @@ impl MutantSummary {
         }
     }
 
-    /// Combined static + dynamic defense score: `(killed + compile_rejected) / (killed + survived + compile_rejected)`.
+    /// Combined static + dynamic defense score:
+    /// `(killed + compile_rejected) / (killed + survived + compile_rejected)`.
     pub(crate) fn effective_catch_rate(&self) -> f64 {
         let denom = self.killed + self.survived + self.compile_rejected;
         if denom == 0 {
@@ -189,9 +312,30 @@ pub(crate) fn mutant_verdict_key(
     seed: u64,
     trials: usize,
 ) -> Digest {
+    mutant_verdict_key_with_env(
+        mutant_zir_alpha_hash,
+        test_suite_alpha_hash,
+        mode,
+        stack_limit,
+        seed,
+        trials,
+        &VerdictEnvFingerprint::host_jit(),
+    )
+}
+
+pub(crate) fn mutant_verdict_key_with_env(
+    mutant_zir_alpha_hash: Digest,
+    test_suite_alpha_hash: Digest,
+    mode: SyntaxMode,
+    stack_limit: u32,
+    seed: u64,
+    trials: usize,
+    env: &VerdictEnvFingerprint,
+) -> Digest {
     let mut h = Hasher::new(Domain::Cert);
-    h.write_str("zedc.mutate.verdict.v1");
+    h.write_str("zedc.mutate.verdict.v2");
     h.write_str(env!("CARGO_PKG_VERSION"));
+    env.write_into(&mut h);
     h.write_digest(mutant_zir_alpha_hash);
     h.write_digest(test_suite_alpha_hash);
     h.write_bool(mode == SyntaxMode::DotAssign);
@@ -215,13 +359,32 @@ pub(crate) struct UnitKeys {
 }
 impl UnitKeys {
     pub fn new(unit: &CompiledUnit, mode: SyntaxMode, limit: u32) -> Result<Self> {
+        Self::new_with_env(unit, mode, limit, &VerdictEnvFingerprint::host_jit())
+    }
+
+    pub(crate) fn new_with_env(
+        unit: &CompiledUnit,
+        mode: SyntaxMode,
+        limit: u32,
+        env: &VerdictEnvFingerprint,
+    ) -> Result<Self> {
         let elab = unit.elaborated().context("missing checked test module")?;
         let hashes = zed_zir::hash::alpha_hash_funcs(&elab.module, &unit.interner)?;
         let mut h = Hasher::new(Domain::Cert);
-        h.write_str("zedc.verdict.v1");
+        h.write_str("zedc.verdict.v2");
         h.write_str(env!("CARGO_PKG_VERSION"));
+        env.write_into(&mut h);
         // The checked module already contains every linked prelude declaration.
         h.write_digest(zed_zir::alpha_hash_module(&elab.module, &unit.interner)?);
+        if let Some(res) = unit.residual() {
+            h.write_bool(true);
+            h.write_digest(zed_zir::alpha_hash_module(
+                &res.residual_module,
+                &unit.interner,
+            )?);
+        } else {
+            h.write_bool(false);
+        }
         h.write_bool(mode == SyntaxMode::DotAssign);
         h.write_u32(limit);
         let mut pure = FastHashMap::default();
@@ -280,7 +443,11 @@ pub fn bench_verdict_lookup(
     dir: PathBuf,
     count: usize,
 ) -> anyhow::Result<impl Fn() -> Option<(String, String)>> {
-    let cache = Cache { dir, bypass: false };
+    let cache = Cache {
+        dir,
+        bypass: false,
+        exe_salt: Digest::ZERO,
+    };
     let mut h = Hasher::new(Domain::Cert);
     let mut key = h.clone().finish();
     for i in 0..count {

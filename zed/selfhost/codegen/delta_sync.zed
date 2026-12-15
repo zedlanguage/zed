@@ -221,6 +221,17 @@ import codegen.ssa_rpc_split.{declare_rpc_split_rt_symbols, emit_rpc_call, emit_
 
 import codegen.ssa_rt_compile.{declare_r7_rt_symbols, emit_rt_compile, try_emit_r7_prim};
 
+import codegen.ssa_theta_pingpong.{
+  filter_pingpong_rc_ops,
+  pingpong_is_claimed,
+  pingpong_state_clear,
+  pingpong_state_new,
+};
+
+import codegen.ssa_theta_pingpong_alias.{rc_op_mentions};
+
+import codegen.ssa_theta_pingpong_plan.{compute_trip_count_val, max_pingpong_seed_elems};
+
 import codegen.ssa_type_test.{emit_type_test_ssa};
 
 import codegen.ssa_user_grammar.{declare_user_grammar_symbols, try_emit_user_grammar_prim};
@@ -337,4 +348,23 @@ delta_sync_extended_score() -> int {
       HoistedFlatHeaderSpec(arr_vid: 1, is_captured: true, is_invariant_param: false, has_mutating_op: false),
     ) { 1 } else { 0 };
   ok0 + ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7
+}
+
+/// Exercises outer-`Theta` Perceus ping-pong alias, trip-count plan, and drop-filter state helpers.
+///
+/// ## Returns
+/// `true` when all ping-pong invariants hold.
+probe_theta_pingpong() -> bool {
+  st0 = pingpong_state_new() with { suppressed_drops = [7], claimed_slots = [(3, 1)] };
+  filtered = filter_pingpong_rc_ops(st0, [#drop(7), #dup(7), #drop(8)]);
+  st1 = pingpong_state_clear(st0);
+  max_pingpong_seed_elems() == 4
+    && compute_trip_count_val(0, 16, false) == 16
+    && compute_trip_count_val(0, 15, true) == 16
+    && compute_trip_count_val(10, 5, false) == 0
+    && rc_op_mentions(#drop(7), 7)
+    && !rc_op_mentions(#drop(8), 7)
+    && pingpong_is_claimed(st0, 3, 1)
+    && !pingpong_is_claimed(st1, 3, 1)
+    && filtered.len == 2
 }

@@ -17,8 +17,10 @@ struct RankSplitGuard<'a, 'b, V, M: AugMonoid<(), V>> {
     cur: OptNode<(), V, M>,
     l_acc: OptNode<(), V, M>,
     r_acc: OptNode<(), V, M>,
-    left: Vec<OwnedFrame<V, M>>,
-    right: Vec<OwnedFrame<V, M>>,
+    left: [Option<OwnedFrame<V, M>>; MAX_WB_DEPTH],
+    left_len: usize,
+    right: [Option<OwnedFrame<V, M>>; MAX_WB_DEPTH],
+    right_len: usize,
     budget: &'a mut Option<&'b mut PamBudget>,
 }
 
@@ -27,11 +29,15 @@ impl<V, M: AugMonoid<(), V>> Drop for RankSplitGuard<'_, '_, V, M> {
         release_opt(self.cur.take(), self.budget);
         release_opt(self.l_acc.take(), self.budget);
         release_opt(self.r_acc.take(), self.budget);
-        for (_, node) in std::mem::take(&mut self.left) {
-            release_opt(node, self.budget);
+        for slot in &mut self.left[..self.left_len] {
+            if let Some((_, node)) = slot.take() {
+                release_opt(node, self.budget);
+            }
         }
-        for (_, node) in std::mem::take(&mut self.right) {
-            release_opt(node, self.budget);
+        for slot in &mut self.right[..self.right_len] {
+            if let Some((_, node)) = slot.take() {
+                release_opt(node, self.budget);
+            }
         }
     }
 }
@@ -106,8 +112,10 @@ where
         cur: None,
         l_acc: l_seed,
         r_acc: r_seed,
-        left: Vec::new(),
-        right: Vec::new(),
+        left: [const { None }; MAX_WB_DEPTH],
+        left_len: 0,
+        right: [const { None }; MAX_WB_DEPTH],
+        right_len: 0,
         budget,
     };
     for &ptr in left_frames.iter().rev() {
@@ -162,8 +170,10 @@ where
         cur: root,
         l_acc: None,
         r_acc: None,
-        left: Vec::new(),
-        right: Vec::new(),
+        left: [const { None }; MAX_WB_DEPTH],
+        left_len: 0,
+        right: [const { None }; MAX_WB_DEPTH],
+        right_len: 0,
         budget,
     };
     let mut rem = rank;
@@ -187,21 +197,29 @@ where
         let _ = guard.cur.take();
         let u = unpack_unique_node(ptr, guard.budget);
         if rem <= ls {
-            guard.right.push((u.val, u.right));
+            guard.right[guard.right_len] = Some((u.val, u.right));
+            guard.right_len += 1;
             guard.cur = u.left;
         } else {
-            guard.left.push((u.val, u.left));
+            guard.left[guard.left_len] = Some((u.val, u.left));
+            guard.left_len += 1;
             rem -= ls + 1;
             guard.cur = u.right;
         }
     }
-    while let Some((val, sib)) = guard.left.pop() {
-        let acc = guard.l_acc.take();
-        guard.l_acc = Some(join_owned(sib, (), val, acc, guard.budget)?);
+    while guard.left_len > 0 {
+        guard.left_len -= 1;
+        if let Some((val, sib)) = guard.left[guard.left_len].take() {
+            let acc = guard.l_acc.take();
+            guard.l_acc = Some(join_owned(sib, (), val, acc, guard.budget)?);
+        }
     }
-    while let Some((val, sib)) = guard.right.pop() {
-        let acc = guard.r_acc.take();
-        guard.r_acc = Some(join_owned(acc, (), val, sib, guard.budget)?);
+    while guard.right_len > 0 {
+        guard.right_len -= 1;
+        if let Some((val, sib)) = guard.right[guard.right_len].take() {
+            let acc = guard.r_acc.take();
+            guard.r_acc = Some(join_owned(acc, (), val, sib, guard.budget)?);
+        }
     }
     Ok((guard.l_acc.take(), guard.r_acc.take()))
 }
@@ -276,8 +294,10 @@ where
         cur: root,
         l_acc: None,
         r_acc: None,
-        left: Vec::new(),
-        right: Vec::new(),
+        left: [const { None }; MAX_WB_DEPTH],
+        left_len: 0,
+        right: [const { None }; MAX_WB_DEPTH],
+        right_len: 0,
         budget,
     };
     let mut rem = count;
@@ -303,14 +323,18 @@ where
             release_opt(u.right, guard.budget);
             guard.cur = u.left;
         } else {
-            guard.left.push((u.val, u.left));
+            guard.left[guard.left_len] = Some((u.val, u.left));
+            guard.left_len += 1;
             rem -= ls + 1;
             guard.cur = u.right;
         }
     }
-    while let Some((val, sib)) = guard.left.pop() {
-        let acc = guard.l_acc.take();
-        guard.l_acc = Some(join_owned(sib, (), val, acc, guard.budget)?);
+    while guard.left_len > 0 {
+        guard.left_len -= 1;
+        if let Some((val, sib)) = guard.left[guard.left_len].take() {
+            let acc = guard.l_acc.take();
+            guard.l_acc = Some(join_owned(sib, (), val, acc, guard.budget)?);
+        }
     }
     Ok(guard.l_acc.take())
 }
@@ -382,8 +406,10 @@ where
         cur: root,
         l_acc: None,
         r_acc: None,
-        left: Vec::new(),
-        right: Vec::new(),
+        left: [const { None }; MAX_WB_DEPTH],
+        left_len: 0,
+        right: [const { None }; MAX_WB_DEPTH],
+        right_len: 0,
         budget,
     };
     let mut skip = count;
@@ -402,7 +428,8 @@ where
         let _ = guard.cur.take();
         let u = unpack_unique_node(ptr, guard.budget);
         if skip <= ls {
-            guard.right.push((u.val, u.right));
+            guard.right[guard.right_len] = Some((u.val, u.right));
+            guard.right_len += 1;
             guard.cur = u.left;
         } else {
             release_opt(u.left, guard.budget);
@@ -410,9 +437,12 @@ where
             guard.cur = u.right;
         }
     }
-    while let Some((val, sib)) = guard.right.pop() {
-        let acc = guard.r_acc.take();
-        guard.r_acc = Some(join_owned(acc, (), val, sib, guard.budget)?);
+    while guard.right_len > 0 {
+        guard.right_len -= 1;
+        if let Some((val, sib)) = guard.right[guard.right_len].take() {
+            let acc = guard.r_acc.take();
+            guard.r_acc = Some(join_owned(acc, (), val, sib, guard.budget)?);
+        }
     }
     Ok(guard.r_acc.take())
 }

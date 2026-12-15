@@ -1,0 +1,245 @@
+//! Iterative `O(V + E)` collector of all non-primed local bindings inside an `Expr::Loop` body
+//! (`design/05-02 §4.2`).
+//!
+//! Mirrors: crates/zed-check/src/descent/loops/bound_locals.rs
+
+import check.effects.walk.{push_non_block_children, push_stmt_body_exprs};
+
+import check.ports_consume.walk.{collect_pat_binders};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.gen.{primed_base_name};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Inserts every unprimed `#name(s)` in [targets] into [out].
+local record_unprimed_targets(it: StringInterner, targets: [BindTarget], out: Map(int, bool)) -> Map(
+  int,
+  bool,
+) = loop i {
+  initial .m = out;
+  while i < targets.len;
+  m' = match targets[i] {
+    #outOfBounds -> m,
+    #wild -> m,
+    #name(s) -> if primed_base_name(it, s) is #none then m.set(s.raw, true) else m,
+  };
+}.m;
+
+/// Records `#bound` index-key variables into [out] and pushes key expressions onto [exprs].
+local push_index_key_exprs(keys: [IndexKey], out: Map(int, bool), exprs: [ExprId]) -> (
+  Map(int, bool),
+  [ExprId],
+) {
+  st = loop i {
+    initial .m = out;
+    initial .es = exprs;
+    while i < keys.len;
+    (m', es') = match keys[i] {
+      #outOfBounds -> (m, es),
+      #bound(kb) -> (m.set(kb.name.raw, true), es.push(kb.iter)),
+      #expr(ke) -> (m, es.push(ke.expr)),
+    };
+  };
+  (st.m, st.es)
+}
+
+/// Pushes boundary key and value expressions while recording bound index-key variables.
+local push_boundary_exprs(boundaries: [BoundaryItem], out: Map(int, bool), exprs: [ExprId]) -> (
+  Map(int, bool),
+  [ExprId],
+) {
+  st = loop i {
+    initial .m = out;
+    initial .es = exprs;
+    while i < boundaries.len;
+    (m', es') = match boundaries[i] {
+      #outOfBounds -> (m, es),
+      b -> {
+        (m1, es1) = push_index_key_exprs(b.keys, m, es);
+        (m1, es1.push(b.value))
+      },
+    };
+  };
+  (st.m, st.es)
+}
+
+/// Inserts every symbol in [syms] into [out].
+local insert_sym_list(out: Map(int, bool), syms: [SymId]) -> Map(int, bool) = loop i {
+  initial .m = out;
+  while i < syms.len;
+  m' = match syms[i] { #outOfBounds -> m, s -> m.set(s.raw, true) };
+}.m;
+
+/// Processes one unwrapped nested declaration [raw_did] inside a loop body.
+local record_decl_bound_locals(
+  ast: AstArena,
+  it: StringInterner,
+  raw_did: DeclId,
+  out: Map(int, bool),
+  exprs: [ExprId],
+) -> (Map(int, bool), [ExprId]) {
+  did = loop {
+    initial .cur = raw_did;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(an) -> {
+        cur' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  match arena_decl(ast, did) {
+    #bind(b) -> (record_unprimed_targets(it, b.targets, out), exprs.push(b.value)),
+    #indexedDef(ix) -> {
+      m0 = if primed_base_name(it, ix.name) is #none then out.set(ix.name.raw, true) else out;
+      (m1, e1) = push_index_key_exprs(ix.keys, m0, exprs);
+      push_boundary_exprs(ix.boundaries, m1, e1.push(ix.value))
+    },
+    #function(f) -> (out.set(f.name.raw, true), exprs),
+    #method(m) -> (out.set(m.name.raw, true), exprs),
+    #expr(e) -> (out, exprs.push(e)),
+    #push(p) -> (out, exprs.push(p.value) ++ p.target.keys),
+    _ -> (out, exprs),
+  }
+}
+
+/// Processes one statement [sid] inside a loop body.
+local record_stmt_bound_locals(
+  ast: AstArena,
+  it: StringInterner,
+  sid: StmtId,
+  out: Map(int, bool),
+  exprs: [ExprId],
+  decls: [DeclId],
+) -> (Map(int, bool), [ExprId], [DeclId]) = match arena_stmt(ast, sid) {
+  #decl(did) -> (out, exprs, decls.push(did)),
+  #bind(b) -> (record_unprimed_targets(it, b.targets, out), push_stmt_body_exprs(ast, sid, exprs), decls),
+  #indexedDef(ix) -> {
+    m0 = if primed_base_name(it, ix.name) is #none then out.set(ix.name.raw, true) else out;
+    (m1, e1) = push_index_key_exprs(ix.keys, m0, exprs);
+    (m2, e2) = push_boundary_exprs(ix.boundaries, m1, e1);
+    (m2, push_stmt_body_exprs(ast, sid, e2), decls)
+  },
+  #initial(ini) -> {
+    (m1, e1) = match ini.target {
+      #frameBoundary(fb) -> push_index_key_exprs(fb.keys, out, exprs),
+      #indexed(ix) -> push_index_key_exprs(ix.keys, out, exprs),
+      _ -> (out, exprs),
+    };
+    (m1, push_stmt_body_exprs(ast, sid, e1), decls)
+  },
+  _ -> (out, push_stmt_body_exprs(ast, sid, exprs), decls),
+};
+
+/// Processes one expression [eid] inside a loop body.
+local record_expr_bound_locals(
+  ast: AstArena,
+  eid: ExprId,
+  out: Map(int, bool),
+  exprs: [ExprId],
+  stmts: [StmtId],
+) -> (Map(int, bool), [ExprId], [StmtId]) = match arena_expr(ast, eid) {
+  #none -> (out, exprs, stmts),
+  #loop(_) -> (out, exprs, stmts),
+  #lambda(_) -> (out, exprs, stmts),
+  #block(bl) -> {
+    e1 = match bl.tail { #none -> exprs, t -> exprs.push(t) };
+    (out, e1, stmts ++ bl.stmts)
+  },
+  expr -> {
+    m1 = match expr {
+      #match(em) -> loop i {
+        initial .m = out;
+        while i < em.arms.len;
+        m' = match em.arms[i] {
+          #outOfBounds -> m,
+          arm -> insert_sym_list(m, collect_pat_binders(ast, arm.pat, [])),
+        };
+      }.m,
+      #else(ee) -> loop i {
+        initial .m = out;
+        while i < ee.arms.len;
+        m' = match ee.arms[i] {
+          #outOfBounds -> m,
+          arm -> match arm.pat { #none -> m, p -> insert_sym_list(m, collect_pat_binders(ast, p, [])) },
+        };
+      }.m,
+      #for(ef) -> loop i {
+        initial .m = out;
+        while i < ef.gens.len;
+        m' = match ef.gens[i] {
+          #outOfBounds -> m,
+          g -> loop j {
+            initial .m2 = m;
+            while j < g.binders.len;
+            m2' = match g.binders[j] { #name(s) -> m2.set(s.raw, true), _ -> m2 };
+          }.m2,
+        };
+      }.m,
+      #remap(r) -> {
+        m_k = loop i {
+          initial .m = out;
+          while i < r.key_binders.len;
+          m' = match r.key_binders[i] {
+            #outOfBounds -> m,
+            kb -> match kb.name { #none -> m, s -> m.set(s.raw, true) },
+          };
+        }.m;
+        match r.val_binder.name { #none -> m_k, s -> m_k.set(s.raw, true) }
+      },
+      _ -> out,
+    };
+    (m1, push_non_block_children(expr, exprs), stmts)
+  },
+};
+
+/// Collects every non-primed symbol bound anywhere inside [loop_eid].
+collect_loop_bound_locals(ast: AstArena, it: StringInterner, loop_eid: ExprId) -> Map(int, bool) {
+  match arena_expr(ast, loop_eid) {
+    #loop(lp) -> {
+      m0: Map(int, bool) = match lp.step_var { #none -> Map(), tv -> Map().set(tv.raw, true) };
+      ee: [ExprId] = [];
+      es: [StmtId] = [];
+      ed: [DeclId] = [];
+      loop {
+        initial exprs: [ExprId] = [lp.body];
+        initial stmts: [StmtId] = [];
+        initial decls: [DeclId] = [];
+        initial .out = m0;
+        while exprs.len > 0 || stmts.len > 0 || decls.len > 0;
+        if decls.len > 0 {
+          (drest, did) = decls.pop() else #empty -> (ed, -1);
+          (m1, e1) = record_decl_bound_locals(ast, it, did, out, exprs);
+          out' = m1;
+          exprs' = e1;
+          decls' = drest;
+        } else if stmts.len > 0 {
+          (srest, sid) = stmts.pop() else #empty -> (es, -1);
+          (m1, e1, d1) = record_stmt_bound_locals(ast, it, sid, out, exprs, decls);
+          out' = m1;
+          exprs' = e1;
+          stmts' = srest;
+          decls' = d1;
+        } else {
+          (erest, eid) = exprs.pop() else #empty -> (ee, -1);
+          (m1, e1, s1) = record_expr_bound_locals(ast, eid, out, erest, stmts);
+          out' = m1;
+          exprs' = e1;
+          stmts' = s1;
+        };
+      }.out
+    },
+    _ -> Map(),
+  }
+}
