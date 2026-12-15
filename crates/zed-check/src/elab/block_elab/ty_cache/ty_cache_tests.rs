@@ -83,6 +83,49 @@ fn type_node_cap_collapses_all_compound_frames_to_unknown() {
         lower_type_to_edge_fact_dag(&arena, TypeId(999_999)).ty,
         ZirType::Unknown
     );
+    // Cover normal (non-overflow) lowering of every leaf and compound frame kind.
+    let small_tys = [
+        arena.intern(TypeNode::Unit),
+        arena.intern(TypeNode::Rat),
+        arena.intern(TypeNode::Utf8String),
+        arena.intern(TypeNode::Bytes),
+        arena.intern(TypeNode::AnyAtom),
+        arena.intern(TypeNode::Atom(f0)),
+        arena.intern(TypeNode::Float(zed_types::FloatDomain::f64_top())),
+        arena.intern(TypeNode::Float(zed_types::FloatDomain::f32_top())),
+        arena.intern(TypeNode::Array {
+            elem: int_ty,
+            len: None,
+        }),
+        arena.intern(TypeNode::Set(int_ty)),
+        arena.intern(TypeNode::Range {
+            elem: int_ty,
+            finite: true,
+        }),
+        arena.intern(TypeNode::Morphism {
+            guarantee: int_ty,
+            permission: int_ty,
+            val: fresh_bool,
+            finite: true,
+        }),
+        arena.intern(TypeNode::Record(RecordType {
+            fields: vec![RecordField {
+                name: f0,
+                ty: int_ty,
+            }]
+            .into(),
+            open: false,
+        })),
+        arena.union([int_ty, fresh_bool]),
+        arena.union([int_ty]),
+        arena.func([int_ty], fresh_bool),
+        arena.intern(TypeNode::Inter(vec![int_ty, fresh_bool].into())),
+        arena.intern(TypeNode::Diff(int_ty, fresh_bool)),
+    ];
+    for ty in small_tys {
+        let _ = cache.lower_fact(&arena, ty);
+        let _ = cache.lower_fact(&arena, ty);
+    }
 }
 
 #[test]
