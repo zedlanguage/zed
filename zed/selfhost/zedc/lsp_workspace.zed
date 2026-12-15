@@ -1,4 +1,5 @@
-//! Workspace root discovery and bounded sibling `.zed` file loading for `zedc lsp`.
+//! Scoped workspace root discovery, path-containment validation, and lexical transitive import extraction for
+//! `zedc lsp`.
 //!
 //! Mirrors: crates/zedc/src/lsp_workspace.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
 
@@ -9,7 +10,7 @@ import zedc.lsp_json_lex.{JsonDoc, json_as_arr, json_as_str, json_get};
 /// Default maximum directory nesting depth for workspace scanning.
 local DEFAULT_WORKSPACE_MAX_DEPTH = 4;
 
-/// Default maximum `.zed` files auto-loaded per workspace root scan.
+/// Default maximum `.zed` files auto-loaded per scoped import closure.
 local DEFAULT_WORKSPACE_MAX_FILES = 128;
 
 /// Default maximum individual `.zed` file size auto-loaded (256 KiB).
@@ -21,6 +22,9 @@ local FILE_URI_PREFIX_LEN = 7;
 /// Byte length of the `"localhost"` authority prefix.
 local LOCALHOST_PREFIX_LEN = 9;
 
+/// Byte length of the `"import "` statement prefix.
+local IMPORT_PREFIX_LEN = 7;
+
 /// Byte length of a `%XX` percent-encoded sequence.
 local PCT_SEQ_LEN = 3;
 
@@ -30,11 +34,26 @@ local HEX_RADIX = 16;
 /// Base-10 offset for hexadecimal digits `a..f` / `A..F`.
 local HEX_ALPHA_BASE = 10;
 
+/// ASCII tab (`'\t'`).
+local ASCII_TAB = 9;
+
+/// ASCII newline (`'\n'`).
+local ASCII_LF = 10;
+
+/// ASCII carriage return (`'\r'`).
+local ASCII_CR = 13;
+
 /// ASCII space (`' '`).
 local ASCII_SPACE = 32;
 
 /// ASCII percent (`'%'`).
 local ASCII_PCT = 37;
+
+/// ASCII dot (`'.'`).
+local ASCII_DOT = 46;
+
+/// ASCII slash (`'/'`).
+local ASCII_SLASH = 47;
 
 /// ASCII digit `'0'`.
 local ASCII_0 = 48;
@@ -48,40 +67,40 @@ local ASCII_UPPER_A = 65;
 /// ASCII uppercase `'F'`.
 local ASCII_UPPER_F = 70;
 
+/// ASCII uppercase `'Z'`.
+local ASCII_UPPER_Z = 90;
+
+/// ASCII underscore (`'_'`).
+local ASCII_UNDERSCORE = 95;
+
 /// ASCII lowercase `'a'`.
 local ASCII_LOWER_A = 97;
 
 /// ASCII lowercase `'f'`.
 local ASCII_LOWER_F = 102;
 
+/// ASCII lowercase `'z'`.
+local ASCII_LOWER_Z = 122;
+
 /// Maximum directory nesting depth when scanning a workspace root for `.zed` files.
-///
-/// Mirrors `lsp_workspace::WORKSPACE_MAX_DEPTH`.
-///
-/// ## Returns
-/// Constant maximum scan depth (`4`).
 workspace_max_depth() -> int = DEFAULT_WORKSPACE_MAX_DEPTH;
 
-/// Maximum number of `.zed` files auto-loaded per workspace root scan.
-///
-/// Mirrors `lsp_workspace::WORKSPACE_MAX_FILES`.
-///
-/// ## Returns
-/// Constant maximum file cap (`128`).
+/// Maximum number of `.zed` files auto-loaded per scoped import closure.
 workspace_max_files() -> int = DEFAULT_WORKSPACE_MAX_FILES;
 
-/// Maximum individual `.zed` file size auto-loaded during workspace discovery (256 KiB).
-///
-/// Mirrors `lsp_workspace::WORKSPACE_MAX_FILE_BYTES`.
-///
-/// ## Returns
-/// Constant maximum file byte size (`262144`).
+/// Maximum individual `.zed` file size auto-loaded during discovery (256 KiB).
 workspace_max_file_bytes() -> int = DEFAULT_WORKSPACE_MAX_FILE_BYTES;
 
 /// Decodes a single ASCII hexadecimal digit byte into `0..=15`, or `-1` if invalid.
 local hex_val(b: int) -> int = if b >= ASCII_0 && b <= ASCII_9 { b - ASCII_0 } else if b >= ASCII_LOWER_A
   && b <= ASCII_LOWER_F { b - ASCII_LOWER_A + HEX_ALPHA_BASE } else if b >= ASCII_UPPER_A
   && b <= ASCII_UPPER_F { b - ASCII_UPPER_A + HEX_ALPHA_BASE } else { -1 };
+
+/// Returns `true` when [b] is a valid ASCII module-identifier byte (`[A-Za-z0-9_]`).
+local is_mod_ident_byte(b: int) -> bool = b >= ASCII_0 && b <= ASCII_9
+  || b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z
+  || b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z
+  || b == ASCII_UNDERSCORE;
 
 /// Decodes `%XX` percent-encoded sequences in a `file://` URI path component.
 local percent_decode(input: Utf8String) -> Utf8String {
@@ -107,14 +126,6 @@ local percent_decode(input: Utf8String) -> Utf8String {
 }
 
 /// Converts a `file://` URI into a local filesystem path string, or `#none`.
-///
-/// Mirrors `lsp_workspace::file_uri_to_path`.
-///
-/// ## Params
-/// - [uri]: Candidate `file://` URI string.
-///
-/// ## Returns
-/// Decoded filesystem path or `#none`.
 file_uri_to_path(uri: Utf8String) -> Utf8String | #none = if !text_starts_with(uri, "file://") {
   #none
 } else {
@@ -126,14 +137,6 @@ file_uri_to_path(uri: Utf8String) -> Utf8String | #none = if !text_starts_with(u
 };
 
 /// Converts a local filesystem path string into a canonical `file://` URI string.
-///
-/// Mirrors `lsp_workspace::path_to_file_uri`.
-///
-/// ## Params
-/// - [path]: Local filesystem path string.
-///
-/// ## Returns
-/// Canonical `file://` URI string.
 path_to_file_uri(path: Utf8String) -> Utf8String {
   bs = path.bytes();
   n = bs.len;
@@ -147,27 +150,17 @@ path_to_file_uri(path: Utf8String) -> Utf8String {
   st.out
 }
 
-/// Appends [candidate] to [roots] if not already present.
-local push_unique_root(roots: [Utf8String], candidate: Utf8String) -> [Utf8String] {
+/// Appends [candidate] to [items] if not already present.
+local push_unique_str(items: [Utf8String], candidate: Utf8String) -> [Utf8String] {
   exists = loop i {
     initial .found = false;
-    while i < roots.len && !found;
-    found' = (roots[i] else #outOfBounds -> "") == candidate;
+    while i < items.len && !found;
+    found' = (items[i] else #outOfBounds -> "") == candidate;
   }.found;
-  if exists then roots else roots.push(candidate)
+  if exists then items else items.push(candidate)
 }
 
-/// Extracts deduplicated workspace root directories from LSP `initialize` `params` (`rootUri` and
-/// `workspaceFolders[].uri`).
-///
-/// Mirrors `lsp_workspace::extract_workspace_roots`.
-///
-/// ## Params
-/// - [doc]: Parsed JSON-RPC [JsonDoc].
-/// - [params_id]: Optional node index of `params`.
-///
-/// ## Returns
-/// Deduplicated list of local root directory paths.
+/// Extracts deduplicated workspace root directories from LSP `initialize` `params`.
 extract_workspace_roots(doc: JsonDoc, params_id: int | #none) -> [Utf8String] = match params_id {
   #none -> [],
   pid -> {
@@ -191,7 +184,7 @@ extract_workspace_roots(doc: JsonDoc, params_id: int | #none) -> [Utf8String] = 
             #none -> acc,
             u -> match json_as_str(doc, u) {
               #none -> acc,
-              uri -> match file_uri_to_path(uri) { #none -> acc, p -> push_unique_root(acc, p) },
+              uri -> match file_uri_to_path(uri) { #none -> acc, p -> push_unique_str(acc, p) },
             },
           };
         }.acc,
@@ -200,15 +193,7 @@ extract_workspace_roots(doc: JsonDoc, params_id: int | #none) -> [Utf8String] = 
   },
 };
 
-/// Derives sibling scan roots (parent directory) for an opened `file://` document URI.
-///
-/// Mirrors `lsp_workspace::discover_roots_for_doc_uri`.
-///
-/// ## Params
-/// - [uri]: Opened document URI.
-///
-/// ## Returns
-/// Deduplicated sibling scan root list.
+/// Derives scoped sibling root (parent directory) for an opened `file://` document URI.
 discover_roots_for_doc_uri(uri: Utf8String) -> [Utf8String] = match file_uri_to_path(uri) {
   #none -> [],
   path -> {
@@ -217,33 +202,129 @@ discover_roots_for_doc_uri(uri: Utf8String) -> [Utf8String] = match file_uri_to_
   },
 };
 
-/// Returns `true` when directory [name] should be skipped during workspace `.zed` scanning.
-///
-/// Mirrors `lsp_workspace::should_skip_dir`.
-///
-/// ## Params
-/// - [name]: Directory basename.
-///
-/// ## Returns
-/// `true` for hidden directories, `target`, `build`, and `node_modules`.
+/// Returns `true` when directory [name] must never be traversed during cold-open discovery.
 should_skip_workspace_dir(name: Utf8String) -> bool = text_starts_with(name, ".")
   || name == "target"
   || name == "build"
-  || name == "node_modules";
+  || name == "node_modules"
+  || name == "tests"
+  || name == "corpus";
 
 /// Merges newly discovered [new_roots] into [existing] without duplicates.
-///
-/// Mirrors `lsp_workspace::load_workspace_roots` root tracking.
-///
-/// ## Params
-/// - [existing]: Already-registered workspace roots.
-/// - [new_roots]: Newly discovered roots.
-///
-/// ## Returns
-/// Deduplicated merged root list.
 merge_workspace_roots(existing: [Utf8String], new_roots: [Utf8String]) -> [Utf8String] = loop i {
   initial .acc = existing;
   while i < new_roots.len;
   r = new_roots[i] else #outOfBounds -> "";
-  acc' = if r.byte_len > 0 then push_unique_root(acc, r) else acc;
+  acc' = if r.byte_len > 0 then push_unique_str(acc, r) else acc;
 }.acc;
+
+/// Parses a single line [line] for a leading `import <seg0>.<seg1>...` module path, returning the
+/// slash-joined relative path (`"seg0/seg1"`) or `""` if not a valid import line.
+local parse_import_line(line: Utf8String) -> Utf8String {
+  bs = line.bytes();
+  n = bs.len;
+  lead = loop {
+    initial .i = 0;
+    while i < n
+      && ((bs[i] else #outOfBounds -> 0) == ASCII_SPACE || (bs[i] else #outOfBounds -> 0) == ASCII_TAB);
+    i' = i + 1;
+  }.i;
+  trimmed = str_slice_bytes_safe(line, lead, n);
+  if !text_starts_with(trimmed, "import ") { "" } else {
+    rest = str_slice_bytes_safe(trimmed, IMPORT_PREFIX_LEN, trimmed.byte_len);
+    rbs = rest.bytes();
+    rn = rbs.len;
+    ws_end = loop {
+      initial .j = 0;
+      while j < rn
+        && ((rbs[j] else #outOfBounds -> 0) == ASCII_SPACE || (rbs[j] else #outOfBounds -> 0) == ASCII_TAB);
+      j' = j + 1;
+    }.j;
+    scan = loop {
+      initial .k = ws_end;
+      initial .out = "";
+      initial .prev_dot = false;
+      initial .bad = false;
+      while k < rn && !bad;
+      b = rbs[k] else #outOfBounds -> 0;
+      if is_mod_ident_byte(b) {
+        out' = out ++ str_slice_bytes_safe(rest, k, k + 1);
+        prev_dot' = false;
+        k' = k + 1;
+      } else if b == ASCII_DOT {
+        if prev_dot {
+          bad' = true;
+        } else {
+          out' = out ++ "/";
+          prev_dot' = true;
+          k' = k + 1;
+        };
+      } else {
+        k' = rn;
+      };
+    };
+    if scan.bad || scan.out.byte_len == 0 { "" } else if scan.prev_dot {
+      str_slice_bytes_safe(scan.out, 0, scan.out.byte_len - 1)
+    } else { scan.out }
+  }
+}
+
+/// Extracts deduplicated slash-joined relative module paths from `import` statements in [source].
+///
+/// Mirrors `lsp_workspace::extract_import_module_paths`.
+extract_import_module_paths(source: Utf8String) -> [Utf8String] {
+  bs = source.bytes();
+  n = bs.len;
+  empty_mods: [Utf8String] = [];
+  st = loop {
+    initial .i = 0;
+    initial .out = empty_mods;
+    while i < n;
+    eol = loop {
+      initial .j = i;
+      while j < n && (bs[j] else #outOfBounds -> 0) != ASCII_LF && (bs[j] else #outOfBounds -> 0) != ASCII_CR;
+      j' = j + 1;
+    }.j;
+    mod_rel = parse_import_line(str_slice_bytes_safe(source, i, eol));
+    out' = if mod_rel.byte_len > 0 then push_unique_str(out, mod_rel) else out;
+    i' = eol + 1;
+  };
+  st.out
+}
+
+/// Returns `true` when relative path [rel] contains any skipped directory component.
+local has_skipped_rel_dir(rel: Utf8String) -> bool {
+  dir_part = path_parent(rel);
+  if dir_part.byte_len == 0 { false } else {
+    bs = dir_part.bytes();
+    n = bs.len;
+    loop {
+      initial .i = 0;
+      initial .hit = false;
+      while i < n && !hit;
+      nxt = loop {
+        initial .j = i;
+        while j < n && (bs[j] else #outOfBounds -> 0) != ASCII_SLASH;
+        j' = j + 1;
+      }.j;
+      seg = str_slice_bytes_safe(dir_part, i, nxt);
+      hit' = seg.byte_len > 0 && should_skip_workspace_dir(seg);
+      i' = nxt + 1;
+    }.hit
+  }
+}
+
+/// Returns `true` iff canonicalized [canon_path] resides inside at least one directory in [allowed_roots]
+/// without traversing any skipped directory component.
+///
+/// Mirrors `lsp_workspace::is_path_within_allowed_roots` containment logic.
+is_path_within_allowed_roots(canon_path: Utf8String, allowed_roots: [Utf8String]) -> bool = loop i {
+  initial .ok = false;
+  while i < allowed_roots.len && !ok;
+  root = allowed_roots[i] else #outOfBounds -> "";
+  prefix = if root.byte_len == 0 { "" } else if text_starts_with(canon_path, root ++ "/") {
+    root ++ "/"
+  } else { "" };
+  ok' = prefix.byte_len > 0
+    && !has_skipped_rel_dir(str_slice_bytes_safe(canon_path, prefix.byte_len, canon_path.byte_len));
+}.ok;

@@ -10,24 +10,23 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Args;
 use zed_driver::{LivePatchCap, LspSessionConfig, LspWorkspaceSession, PortCaps};
-use zed_hash::{FastHashMap, FastHashSet};
+use zed_hash::FastHashMap;
 use zed_span::FileId;
-use zed_syntax::{
-    CANON_LINE_WIDTH, SyntaxMode, format_source_canonical_with_mode, reflow_comment_at_cursor,
-};
+use zed_syntax::{CANON_LINE_WIDTH, SyntaxMode, format_source_canonical_with_mode};
 
 use crate::commands::CliExitCode;
 use crate::lsp_json::{
-    JsonVal, RpcId, full_doc_end_position, line_span_at, lsp_pos_to_byte_offset, parse_json,
-    read_lsp_frame, scalar_col_to_utf16_col, utf16_col_to_scalar_col, write_lsp_frame,
+    JsonVal, RpcId, full_doc_end_position, lsp_pos_to_byte_offset, parse_json, read_lsp_frame,
+    write_lsp_frame,
 };
 use crate::lsp_session_rpc::{
     begin_rpc_response, dispatch_session_request, extract_position, json_rpc_error,
     json_rpc_null_result, write_live_evolve_experimental, write_semantic_capabilities,
     write_text_edit,
 };
+pub(crate) use crate::lsp_workspace::reflow_comment_for_lsp;
 use crate::lsp_workspace::{
-    discover_roots_for_doc_uri, extract_workspace_roots, load_workspace_roots,
+    extract_workspace_roots, ident_at_lsp_pos, load_doc_on_demand, load_scoped_imports_for_doc,
 };
 
 /// CLI arguments for `zedc lsp`.
@@ -45,16 +44,6 @@ pub(crate) struct LspArgs {
     /// Authorize W^X single-function live patching (`zed/livePatch`).
     #[arg(long)]
     pub(crate) live_patch: bool,
-}
-
-/// Computed LSP `TextEdit` and post-reflow UTF-16 cursor position.
-pub(crate) struct LspReflowResult {
-    pub(crate) start_line: usize,
-    pub(crate) end_line: usize,
-    pub(crate) end_utf16_char: usize,
-    pub(crate) new_text: String,
-    pub(crate) cursor_line: usize,
-    pub(crate) cursor_utf16_char: usize,
 }
 
 /// Runs `zedc lsp [--max-width 110] [--dot-assign] [--once]` over stdio.
@@ -81,7 +70,8 @@ pub(crate) fn cmd_lsp(args: LspArgs) -> Result<String> {
 /// Stateful stdio JSON-RPC 2.0 LSP server.
 pub struct LspServer {
     docs: FastHashMap<String, String>,
-    scanned_roots: FastHashSet<PathBuf>,
+    workspace_roots: Vec<PathBuf>,
+    doc_imports: FastHashMap<String, Vec<String>>,
     session: LspWorkspaceSession,
     default_max_width: usize,
     syntax_mode: SyntaxMode,
@@ -99,7 +89,8 @@ impl LspServer {
         };
         Self {
             docs: FastHashMap::default(),
-            scanned_roots: FastHashSet::default(),
+            workspace_roots: Vec::new(),
+            doc_imports: FastHashMap::default(),
             session: LspWorkspaceSession::new(cfg),
             default_max_width: default_max_width.max(20),
             syntax_mode,
@@ -148,18 +139,24 @@ impl LspServer {
             return Some(json_rpc_null_result(&req_id));
         }
         if method == "initialize" {
-            let roots = extract_workspace_roots(params);
-            load_workspace_roots(
-                &roots,
-                &mut self.scanned_roots,
-                &mut self.docs,
-                &mut self.session,
-            );
+            for root in extract_workspace_roots(params) {
+                if !self.workspace_roots.contains(&root) {
+                    self.workspace_roots.push(root);
+                }
+            }
             return Some(self.build_initialize_response(&req_id));
         }
+        self.ensure_request_doc_loaded(params);
         if let Some(resp) =
             dispatch_session_request(&mut self.session, &self.docs, &req_id, method, params)
         {
+            if self.needs_cross_file_retry(method, params, &resp)
+                && self.open_scoped_import_deps(params)
+                && let Some(retry) =
+                    dispatch_session_request(&mut self.session, &self.docs, &req_id, method, params)
+            {
+                return Some(retry);
+            }
             return Some(resp);
         }
         Some(self.dispatch_readonly_request(&req_id, method, params))
@@ -193,13 +190,14 @@ impl LspServer {
                     && let Some(text) = td.get("text").and_then(JsonVal::as_str)
                 {
                     self.docs.insert(uri.to_owned(), text.to_owned());
-                    let roots = discover_roots_for_doc_uri(uri);
-                    load_workspace_roots(
-                        &roots,
-                        &mut self.scanned_roots,
+                    let deps = load_scoped_imports_for_doc(
+                        uri,
+                        text,
+                        &self.workspace_roots,
                         &mut self.docs,
-                        &mut self.session,
                     );
+                    self.doc_imports.insert(uri.to_owned(), deps);
+                    let _ = self.session.open_unit(uri, text, &[]);
                 }
             }
             "textDocument/didChange" => self.apply_did_change(params),
@@ -207,11 +205,74 @@ impl LspServer {
                 if let Some(uri) = params.and_then(|p| p.get("textDocument")?.get("uri")?.as_str())
                 {
                     self.docs.remove(uri);
+                    self.doc_imports.remove(uri);
                     let _ = self.session.close_unit(uri);
                 }
             }
             _ => {}
         }
+    }
+
+    fn request_doc_uri(params: Option<&JsonVal>) -> Option<&str> {
+        params
+            .and_then(|p| p.get("textDocument"))
+            .and_then(|td| td.get("uri"))
+            .and_then(JsonVal::as_str)
+            .or_else(|| params.and_then(|p| p.get("uri")).and_then(JsonVal::as_str))
+    }
+
+    fn ensure_request_doc_loaded(&mut self, params: Option<&JsonVal>) {
+        let Some(uri) = Self::request_doc_uri(params).map(str::to_owned) else {
+            return;
+        };
+        if let Some(deps) = load_doc_on_demand(&uri, &self.workspace_roots, &mut self.docs) {
+            self.doc_imports.insert(uri, deps);
+        }
+    }
+
+    fn needs_cross_file_retry(&self, method: &str, params: Option<&JsonVal>, resp: &str) -> bool {
+        if method != "textDocument/hover" && method != "textDocument/definition" {
+            return false;
+        }
+        let Some(uri) = Self::request_doc_uri(params) else {
+            return false;
+        };
+        let Some(src) = self.docs.get(uri) else {
+            return false;
+        };
+        let Some((line, ch)) = extract_position(params.and_then(|p| p.get("position"))) else {
+            return false;
+        };
+        let Some(ident) = ident_at_lsp_pos(src, line, ch) else {
+            return false;
+        };
+        if resp.contains("\"result\":null") || resp.contains("\"inferredType\":\"never\"") {
+            return true;
+        }
+        if method == "textDocument/hover" {
+            return !resp.contains(&format!("\"symbol\":\"{ident}\""));
+        }
+        resp.contains(&format!("\"uri\":\"{uri}\""))
+    }
+
+    fn open_scoped_import_deps(&mut self, params: Option<&JsonVal>) -> bool {
+        let Some(uri) = Self::request_doc_uri(params) else {
+            return false;
+        };
+        let Some(deps) = self.doc_imports.get(uri).cloned() else {
+            return false;
+        };
+        let mut opened_any = false;
+        for dep_uri in deps {
+            if let Some(dep_src) = self.docs.get(&dep_uri) {
+                let before = self.session.open_unit_count();
+                let _ = self.session.open_unit(&dep_uri, dep_src, &[]);
+                if self.session.open_unit_count() > before {
+                    opened_any = true;
+                }
+            }
+        }
+        opened_any
     }
 
     fn apply_did_change(&mut self, params: Option<&JsonVal>) {
@@ -386,77 +447,6 @@ impl LspServer {
         w.end_obj();
         w.finish()
     }
-}
-
-/// Computes an LSP UTF-16 `TextEdit` and cursor position for a live comment
-/// reflow in `O(bytes up to paragraph end)` time (zero allocation on non-comments).
-#[must_use]
-pub(crate) fn reflow_comment_for_lsp(
-    source: &str,
-    cursor_line: usize,
-    cursor_utf16_char: usize,
-    max_width: usize,
-) -> Option<LspReflowResult> {
-    let cur_span = line_span_at(source, cursor_line)?;
-    let scalar_col = utf16_col_to_scalar_col(cur_span.text, cursor_utf16_char);
-    let edit = reflow_comment_at_cursor(source, cursor_line, scalar_col, max_width)?;
-    let last_line_idx = edit.end_line_exclusive.saturating_sub(1);
-    let last_span = line_span_at(source, last_line_idx)?;
-    let is_crlf = last_span.is_crlf
-        || cur_span.is_crlf
-        || (edit.start_line < last_line_idx
-            && line_span_at(source, edit.start_line).is_some_and(|s| s.is_crlf));
-    let eol = if is_crlf { "\r\n" } else { "\n" };
-
-    // Preserve a trailing space when the user just pressed Spacebar at paragraph end.
-    let trimmed_cur_scalars = cur_span.text.trim_end_matches([' ', '\t']).chars().count();
-    let emitted_lines = edit.replacement.bytes().filter(|&b| b == b'\n').count() + 1;
-    let last_emitted_line = edit.start_line + emitted_lines - 1;
-    let last_emitted_cols = edit
-        .replacement
-        .rsplit('\n')
-        .next()
-        .map_or(0, |l| l.chars().count());
-    let mut replacement = edit.replacement;
-    let mut new_cursor_col = edit.new_cursor_col;
-    if cursor_line == last_line_idx
-        && scalar_col > trimmed_cur_scalars
-        && edit.new_cursor_line == last_emitted_line
-        && new_cursor_col == last_emitted_cols
-    {
-        replacement.push(' ');
-        new_cursor_col += 1;
-    }
-
-    let mut new_text = if is_crlf {
-        replacement.replace('\n', "\r\n")
-    } else {
-        replacement
-    };
-    let (end_line, end_utf16_char) = if last_span.has_newline {
-        new_text.push_str(eol);
-        (edit.end_line_exclusive, 0)
-    } else {
-        (last_line_idx, last_span.text.encode_utf16().count())
-    };
-    let orig_start = lsp_pos_to_byte_offset(source, edit.start_line, 0);
-    let orig_end = lsp_pos_to_byte_offset(source, end_line, end_utf16_char);
-    if source.get(orig_start..orig_end) == Some(new_text.as_str()) {
-        return None;
-    }
-
-    let rel_cursor_line = edit.new_cursor_line.saturating_sub(edit.start_line);
-    let cursor_line_str = line_span_at(&new_text, rel_cursor_line).map_or("", |s| s.text);
-    let cursor_utf16_char = scalar_col_to_utf16_col(cursor_line_str, new_cursor_col);
-
-    Some(LspReflowResult {
-        start_line: edit.start_line,
-        end_line,
-        end_utf16_char,
-        new_text,
-        cursor_line: edit.new_cursor_line,
-        cursor_utf16_char,
-    })
 }
 
 /// Runs the stdio LSP framing loop; returns `Ok(true)` on clean exit.
