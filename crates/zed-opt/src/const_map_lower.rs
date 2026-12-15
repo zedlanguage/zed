@@ -106,13 +106,15 @@ fn build_region_parents(
     let mut parents = vec![None; module.regions.len()];
     let mut children = Vec::new();
     for &rid in preorder {
-        let reg = module.regions.get(rid).expect("valid region id");
-        for &nid in &reg.nodes {
-            let node = module.nodes.get(nid).expect("valid node id");
-            children.clear();
-            push_child_regions(module, node.kind, false, &mut children);
-            for &(child_rid, _) in &children {
-                parents[child_rid.index()] = Some((rid, nid));
+        if let Some(reg) = module.regions.get(rid) {
+            for &nid in &reg.nodes {
+                if let Some(node) = module.nodes.get(nid) {
+                    children.clear();
+                    push_child_regions(module, node.kind, false, &mut children);
+                    for &(child_rid, _) in &children {
+                        parents[child_rid.index()] = Some((rid, nid));
+                    }
+                }
             }
         }
     }
@@ -294,9 +296,10 @@ fn lower_region_map_ops(
 }
 
 pub(crate) fn replace_node_with_const(module: &mut ZirModule, nid: NodeId, cid: ConstId) {
-    let node = module.nodes.get_mut(nid).expect("valid node id");
-    node.kind = NodeKind::Const(cid);
-    node.inputs = IdSpan::EMPTY;
+    if let Some(node) = module.nodes.get_mut(nid) {
+        node.kind = NodeKind::Const(cid);
+        node.inputs = IdSpan::EMPTY;
+    }
 }
 
 fn try_fold_map_is_atom(

@@ -182,17 +182,15 @@ fn make_const_branch_region(
             },
             kf.clone(),
         );
-        module
-            .regions
-            .get_mut(rid)
-            .expect("valid region id")
-            .params
-            .push(p);
+        if let Some(reg) = module.regions.get_mut(rid) {
+            reg.params.push(p);
+        }
     }
     let (cnid, cvid) = emit_const_node(module, rid, val_cid, out_fact.clone(), span);
-    let reg = module.regions.get_mut(rid).expect("valid region id");
-    reg.nodes.push(cnid);
-    reg.results.push(cvid);
+    if let Some(reg) = module.regions.get_mut(rid) {
+        reg.nodes.push(cnid);
+        reg.results.push(cvid);
+    }
     rid
 }
 
@@ -247,12 +245,9 @@ pub(crate) fn lower_to_gamma_chain(
                 },
                 key_fact.clone(),
             );
-            module
-                .regions
-                .get_mut(er)
-                .expect("valid region id")
-                .params
-                .push(nk);
+            if let Some(reg) = module.regions.get_mut(er) {
+                reg.params.push(nk);
+            }
             (er, nk)
         };
 
@@ -265,9 +260,10 @@ pub(crate) fn lower_to_gamma_chain(
 
         if idx == 0 {
             root_prefix_nodes.extend(pred_nids);
-            let node = module.nodes.get_mut(root_nid).expect("valid node id");
-            node.kind = NodeKind::Gamma { branches };
-            node.inputs = g_inputs;
+            if let Some(node) = module.nodes.get_mut(root_nid) {
+                node.kind = NodeKind::Gamma { branches };
+                node.inputs = g_inputs;
+            }
         } else {
             let g_nid_est = NodeId(u32::try_from(module.nodes.len()).unwrap_or(u32::MAX));
             let g_out = alloc_value(
@@ -290,10 +286,11 @@ pub(crate) fn lower_to_gamma_chain(
                 },
                 span,
             );
-            let reg = module.regions.get_mut(cur_rid).expect("valid region id");
-            reg.nodes.extend(pred_nids);
-            reg.nodes.push(g_nid);
-            reg.results.push(g_out);
+            if let Some(reg) = module.regions.get_mut(cur_rid) {
+                reg.nodes.extend(pred_nids);
+                reg.nodes.push(g_nid);
+                reg.results.push(g_out);
+            }
         }
 
         cur_rid = else_rid;
@@ -306,11 +303,11 @@ fn is_const_map_producer(
     nid: NodeId,
     const_map_funcs: &[Option<ConstMapEntries>],
 ) -> bool {
-    match module.nodes.get(nid).expect("valid node id").kind {
-        NodeKind::Prim(PrimOp::MapMake) => extract_map_make_entries(module, nid).is_some(),
-        NodeKind::Apply {
+    match module.nodes.get(nid).map(|n| n.kind) {
+        Some(NodeKind::Prim(PrimOp::MapMake)) => extract_map_make_entries(module, nid).is_some(),
+        Some(NodeKind::Apply {
             target: ApplyTarget::Direct(fid),
-        } => {
+        }) => {
             module.node_inputs(nid).is_some_and(<[ValueId]>::is_empty)
                 && const_map_funcs
                     .get(fid.index())
