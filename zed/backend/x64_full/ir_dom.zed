@@ -220,134 +220,16 @@ local cfg_preds_csr(nb: int, s0: [int], s1: [int]) -> ([int], [int]) {
   (offs, csr)
 }
 
-/// Computes exact Lengauer-Tarjan immediate dominators `idom[0..nb]` in `O((B + E) log B)` worst-case time.
-local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [int] {
-  // Single flat Theta loop keeps all 6 LT arrays (`dsu`, `label`, `semi`, `b_head`, `b_next`, `dom_t`)
-  // strictly `RC=1` in-place (zero inner loop records pinning arrays to `RC=2`). Phases: 0 = scan preds of
-  // `w`, 1 = bucket + link `w` -> `par[w]`, 2 = flush bucket `par[w]`, 3 = compress `eval_v` path into
-  // `path_buf` & return to `ret_phase` (4 = apply p1, 5 = apply fl).
-  bwd = loop {
-    initial dsu = fill_ints(nb + 1, 0);
-    initial label = for i in 0..<nb + 1 { i };
-    initial .semi = for i in 0..<nb + 1 { i };
-    initial b_head = fill_ints(nb + 1, 0);
-    initial b_next = fill_ints(nb + 1, 0);
-    initial .dom_t = fill_ints(nb + 1, 0);
-    initial path = fill_ints(nb + 1, 0);
-    initial w = nb;
-    initial phase = 0;
-    initial pj = 0;
-    initial p_hi = 0;
-    initial fv = 0;
-    initial eval_v = 0;
-    initial plen = 0;
-    initial croot = 0;
-    initial ret_phase = 0;
-    while w >= 2;
-    if phase == 0 {
-      u_blk = gi(dn.ver, w, 0);
-      lo = gi(p_off, u_blk, 0);
-      hi = gi(p_off, u_blk + 1, lo);
-      pj' = lo;
-      p_hi' = hi;
-      phase' = 1;
-    } else if phase == 1 {
-      if pj >= p_hi {
-        sw = gi(semi, w, w);
-        bh_sw = gi(b_head, sw, 0);
-        p = gi(dn.par, w, 1);
-        b_next' = b_next.set(w, bh_sw) else #outOfBounds -> EMPTY_I;
-        bh1 = b_head.set(sw, w) else #outOfBounds -> EMPTY_I;
-        v0 = gi(bh1, p, 0);
-        b_head' = bh1.set(p, 0) else #outOfBounds -> EMPTY_I;
-        dsu' = dsu.set(w, p) else #outOfBounds -> EMPTY_I;
-        fv' = v0;
-        phase' = 2;
-      } else {
-        v_dfn = gi(dn.dfn, gi(p_csr, pj, 0), 0);
-        pv = gi(dsu, v_dfn, 0);
-        if pv == 0 || gi(dsu, pv, 0) == 0 {
-          ev = if pv == 0 then v_dfn else gi(label, v_dfn, v_dfn);
-          se = gi(semi, ev, ev);
-          sw = gi(semi, w, w);
-          semi' = if se < sw then (semi.set(w, se) else #outOfBounds -> EMPTY_I) else semi;
-          pj' = pj + 1;
-        } else {
-          eval_v' = v_dfn;
-          plen' = 0;
-          croot' = v_dfn;
-          ret_phase' = 5;
-          phase' = 3;
-        };
-      };
-    } else if phase == 2 {
-      if fv == 0 {
-        w' = w - 1;
-        phase' = 0;
-      } else {
-        pv = gi(dsu, fv, 0);
-        if pv == 0 || gi(dsu, pv, 0) == 0 {
-          u_min = if pv == 0 then fv else gi(label, fv, fv);
-          p = gi(dn.par, w, 1);
-          dval = if gi(semi, u_min, u_min) < gi(semi, fv, fv) then u_min else p;
-          dom_t' = dom_t.set(fv, dval) else #outOfBounds -> EMPTY_I;
-          fv' = gi(b_next, fv, 0);
-        } else {
-          eval_v' = fv;
-          plen' = 0;
-          croot' = fv;
-          ret_phase' = 6;
-          phase' = 3;
-        };
-      };
-    } else if phase == 3 {
-      nxt = gi(dsu, croot, 0);
-      if nxt != 0 {
-        path' = path.set(plen, croot) else #outOfBounds -> EMPTY_I;
-        plen' = plen + 1;
-        croot' = nxt;
-      } else {
-        plen' = plen - 2;
-        phase' = 4;
-      };
-    } else if phase == 4 {
-      if plen >= 0 {
-        u = gi(path, plen, 0);
-        pp = gi(dsu, u, 0);
-        lu = gi(label, u, u);
-        lp = gi(label, pp, pp);
-        label' = if gi(semi, lp, lp) < gi(semi, lu, lu) then (label.set(u, lp)
-          else #outOfBounds -> EMPTY_I) else label;
-        dsu' = dsu.set(u, croot) else #outOfBounds -> EMPTY_I;
-        plen' = plen - 1;
-      } else {
-        phase' = ret_phase;
-      };
-    } else if phase == 5 {
-      ev = gi(label, eval_v, eval_v);
-      se = gi(semi, ev, ev);
-      sw = gi(semi, w, w);
-      semi' = if se < sw then (semi.set(w, se) else #outOfBounds -> EMPTY_I) else semi;
-      pj' = pj + 1;
-      phase' = 1;
-    } else {
-      u_min = gi(label, eval_v, eval_v);
-      p = gi(dn.par, w, 1);
-      dval = if gi(semi, u_min, u_min) < gi(semi, fv, fv) then u_min else p;
-      dom_t' = dom_t.set(fv, dval) else #outOfBounds -> EMPTY_I;
-      fv' = gi(b_next, fv, 0);
-      phase' = 2;
-    };
-  };
-  bwd_dt = for i in 0..<bwd.dom_t.len { gi(bwd.dom_t, i, 0) };
-  bwd_sm = bwd.semi;
+/// Finalizes immediate dominators `idom[0..nb]` from backward Lengauer-Tarjan tables `(dom_t, semi)`.
+local lt_finalize_idom(nb: int, dn: DfsNum, dom_t: [int], semi: [int]) -> [int] {
+  bwd_dt = for i in 0..<dom_t.len { gi(dom_t, i, 0) };
   dt = loop w {
     initial .d = bwd_dt;
     while w <= nb;
     if w >= 2 {
       dw = gi(d, w, 0);
       ddw = gi(d, dw, 0);
-      d' = if dw != gi(bwd_sm, w, 0) then (d.set(w, ddw) else #outOfBounds -> EMPTY_I) else d;
+      d' = if dw != gi(semi, w, 0) then (d.set(w, ddw) else #outOfBounds -> EMPTY_I) else d;
     };
   }.d;
   loop w {
@@ -357,6 +239,101 @@ local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [i
       idom' = idom.set(gi(dn.ver, w, 0), gi(dn.ver, gi(dt, w, 1), 0)) else #outOfBounds -> EMPTY_I;
     };
   }.idom
+}
+
+/// Iteratively compresses the DSU ancestor chain from [v] to its root, keeping `dsu`/`label` `RC=1`.
+local lt_compress_flat(dsu0: [int], label0: [int], semi: [int], v: int) -> ([int], [int]) {
+  walk = loop {
+    initial .cur = v;
+    initial .path: [int] = [];
+    while gi(dsu0, cur, 0) != 0;
+    path' = path.push(cur);
+    cur' = gi(dsu0, cur, 0);
+  };
+  root = walk.cur;
+  plen = walk.path.len;
+  fin = loop idx {
+    initial .dsu = dsu0;
+    initial .label = label0;
+    while idx + 1 < plen;
+    u = gi(walk.path, plen - 2 - idx, 0);
+    lp = gi(label, gi(dsu, u, 0), 0);
+    lu = gi(label, u, u);
+    label' = if gi(semi, lp, lp) < gi(semi, lu, lu) then (label.set(u, lp)
+      else #outOfBounds -> EMPTY_I) else label;
+    dsu' = dsu.set(u, root) else #outOfBounds -> EMPTY_I;
+  };
+  (fin.dsu, fin.label)
+}
+
+/// Computes exact Lengauer-Tarjan immediate dominators `idom[0..nb]` in `O((B + E) log B)` worst-case time.
+local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [int] {
+  u0 = if nb >= 2 then gi(dn.ver, nb, 0) else 0;
+  bwd = loop {
+    initial dsu = fill_ints(nb + 1, 0);
+    initial label = for i in 0..<nb + 1 { i };
+    initial .semi = for i in 0..<nb + 1 { i };
+    initial b_head = fill_ints(nb + 1, 0);
+    initial b_next = fill_ints(nb + 1, 0);
+    initial .dom_t = fill_ints(nb + 1, 0);
+    initial w = nb;
+    initial phase = 1;
+    initial pj = gi(p_off, u0, 0);
+    initial p_hi = gi(p_off, u0 + 1, 0);
+    initial fv = 0;
+    while w >= 2;
+    if phase == 1 {
+      if pj >= p_hi {
+        sw = gi(semi, w, w);
+        bh_sw = gi(b_head, sw, 0);
+        p = gi(dn.par, w, 1);
+        b_next' = b_next.set(w, bh_sw) else #outOfBounds -> EMPTY_I;
+        bh1 = b_head.set(sw, w) else #outOfBounds -> EMPTY_I;
+        fv' = gi(bh1, p, 0);
+        b_head' = bh1.set(p, 0) else #outOfBounds -> EMPTY_I;
+        dsu' = dsu.set(w, p) else #outOfBounds -> EMPTY_I;
+        phase' = 2;
+      } else {
+        vd = gi(dn.dfn, gi(p_csr, pj, 0), 0);
+        pv = gi(dsu, vd, 0);
+        if pv == 0 || gi(dsu, pv, 0) == 0 {
+          ev = if pv == 0 then vd else gi(label, vd, vd);
+          se = gi(semi, ev, ev);
+          semi' = if se < gi(semi, w, w) then (semi.set(w, se) else #outOfBounds -> EMPTY_I) else semi;
+        } else {
+          (dsu1, lab1) = lt_compress_flat(dsu, label, semi, vd);
+          se = gi(semi, gi(lab1, vd, vd), 0);
+          dsu' = dsu1;
+          label' = lab1;
+          semi' = if se < gi(semi, w, w) then (semi.set(w, se) else #outOfBounds -> EMPTY_I) else semi;
+        };
+        pj' = pj + 1;
+      };
+    } else if fv == 0 {
+      nw = w - 1;
+      nu = if nw >= 2 then gi(dn.ver, nw, 0) else 0;
+      w' = nw;
+      pj' = gi(p_off, nu, 0);
+      p_hi' = gi(p_off, nu + 1, 0);
+      phase' = 1;
+    } else {
+      pv = gi(dsu, fv, 0);
+      if pv == 0 || gi(dsu, pv, 0) == 0 {
+        um = if pv == 0 then fv else gi(label, fv, fv);
+        dv = if gi(semi, um, um) < gi(semi, fv, fv) then um else gi(dn.par, w, 1);
+        dom_t' = dom_t.set(fv, dv) else #outOfBounds -> EMPTY_I;
+      } else {
+        (dsu1, lab1) = lt_compress_flat(dsu, label, semi, fv);
+        um = gi(lab1, fv, fv);
+        dv = if gi(semi, um, um) < gi(semi, fv, fv) then um else gi(dn.par, w, 1);
+        dsu' = dsu1;
+        label' = lab1;
+        dom_t' = dom_t.set(fv, dv) else #outOfBounds -> EMPTY_I;
+      };
+      fv' = gi(b_next, fv, 0);
+    };
+  };
+  lt_finalize_idom(nb, dn, bwd.dom_t, bwd.semi)
 }
 
 /// Builds Euler-tour `(tin, tout)` over the `idom` tree in exact `O(B)` time with zero recursion.
