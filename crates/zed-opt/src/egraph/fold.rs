@@ -6,6 +6,8 @@
 
 use zed_num::Int;
 
+const MAX_EGRAPH_CONST_INT_BITS: u64 = 4096;
+
 use super::analysis::{ConstLattice, MergeReason, RewriteSafety};
 use super::core::EGraph;
 use super::ematch::EGraphIndex;
@@ -240,18 +242,33 @@ fn eval_exact_const_node(eg: &EGraph, node: &ENode) -> Option<ENode> {
         ENode::Unary(EUnaryOp::Neg, a) => Some(ENode::ConstInt(int_of(*a)?.neg())),
         ENode::Unary(EUnaryOp::Abs, a) => Some(ENode::ConstInt(int_of(*a)?.abs())),
         ENode::Unary(EUnaryOp::Not, a) => Some(ENode::ConstBool(!bool_of(*a)?)),
-        ENode::Binary(EBinOp::Sub, a, b) => Some(ENode::ConstInt(int_of(*a)?.sub(int_of(*b)?))),
+        ENode::Binary(EBinOp::Sub, a, b) => {
+            let (x, y) = (int_of(*a)?, int_of(*b)?);
+            (x.bit_len().max(y.bit_len()) < MAX_EGRAPH_CONST_INT_BITS)
+                .then(|| ENode::ConstInt(x.sub(y)))
+        }
         ENode::AcMulti(EAcOp::Add, args) if !args.is_empty() => {
             let mut acc = Int::zero();
             for &a in args {
-                acc = acc.add(int_of(a)?);
+                let v = int_of(a)?;
+                if acc.bit_len().max(v.bit_len()) >= MAX_EGRAPH_CONST_INT_BITS {
+                    return None;
+                }
+                acc = acc.add(v);
             }
             Some(ENode::ConstInt(acc))
         }
         ENode::AcMulti(EAcOp::Mul, args) if !args.is_empty() => {
             let mut acc = Int::one();
             for &a in args {
-                acc = acc.mul(int_of(a)?);
+                let v = int_of(a)?;
+                if !acc.is_zero()
+                    && !v.is_zero()
+                    && acc.bit_len().saturating_add(v.bit_len()) > MAX_EGRAPH_CONST_INT_BITS
+                {
+                    return None;
+                }
+                acc = acc.mul(v);
             }
             Some(ENode::ConstInt(acc))
         }

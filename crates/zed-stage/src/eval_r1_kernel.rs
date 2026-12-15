@@ -224,6 +224,9 @@ pub(crate) fn eval_binary_metered(
     if op == BinOp::Pow {
         return eval_pow_metered(&lhs, &rhs, atoms, limits, max_pow_bits);
     }
+    if int_arith_exceeds_bit_budget(op, &lhs, &rhs, max_pow_bits) {
+        return Err(ResidualReason::MemoryLimitExceeded);
+    }
     let (prim, wrap_f32, check_div0) = classify_binary_kernel_prim(op, &lhs, &rhs)?;
     let out = run_kernel_prim(prim, &[lhs, rhs], atoms, limits, wrap_f32)?;
     if check_div0 && matches!(out, ConstVal::Atom(s) if s == atoms.div_by_zero) {
@@ -249,6 +252,24 @@ fn eval_pow_metered(
         return Err(ResidualReason::MemoryLimitExceeded);
     }
     run_kernel_prim(Prim::Pow, &[lhs.clone(), rhs.clone()], atoms, limits, false)
+}
+
+pub(crate) fn int_arith_exceeds_bit_budget(
+    op: BinOp,
+    lhs: &ConstVal,
+    rhs: &ConstVal,
+    max_bits: u64,
+) -> bool {
+    let (ConstVal::Int(a), ConstVal::Int(b)) = (lhs, rhs) else {
+        return false;
+    };
+    match op {
+        BinOp::Mul => {
+            !a.is_zero() && !b.is_zero() && a.bit_len().saturating_add(b.bit_len()) > max_bits
+        }
+        BinOp::Add | BinOp::Sub => a.bit_len().max(b.bit_len()).saturating_add(1) > max_bits,
+        _ => false,
+    }
 }
 
 fn pow_exceeds_bit_budget(base: &Int, exp: &Int, max_bits: u64) -> bool {
@@ -436,4 +457,36 @@ fn eval_shift_metered(
     outcome_to_result(eval_kernel_term_metered_with_atoms(
         &arena, root, atoms, limits,
     ))
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn int_arith_bit_budget_handles_zero_mul_and_add_sub_caps() {
+        let zero = ConstVal::Int(Int::zero());
+        let mut b = Int::from(2);
+        for _ in 0..15 {
+            b = b.mul(&b);
+        }
+        let big = ConstVal::Int(b);
+        let two = ConstVal::Int(Int::from(2));
+        assert!(!int_arith_exceeds_bit_budget(
+            BinOp::Mul,
+            &zero,
+            &big,
+            65_536
+        ));
+        assert!(int_arith_exceeds_bit_budget(BinOp::Mul, &big, &big, 65_536));
+        assert!(int_arith_exceeds_bit_budget(BinOp::Add, &big, &big, 32_768));
+        assert!(int_arith_exceeds_bit_budget(
+            BinOp::Sub,
+            &big,
+            &zero,
+            32_768
+        ));
+        assert!(!int_arith_exceeds_bit_budget(BinOp::Add, &two, &two, 64));
+        assert!(!int_arith_exceeds_bit_budget(BinOp::Eq, &big, &big, 8));
+    }
 }
