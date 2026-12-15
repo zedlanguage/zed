@@ -294,14 +294,15 @@ mod tests {
 
     #[test]
     fn abi_tiled_edit_and_2d_run_cover_all_paths() {
-        let au = vec![0u8, 1, 2, 3, 1, 0, 2, 3];
-        let bu = vec![0u8, 2, 2, 1, 1, 0, 3, 3];
+        let au = [0u8, 1, 2, 3, 1, 0, 2, 3];
+        let bu = [0u8, 2, 2, 1, 1, 0, 3, 3];
         let ai: Vec<i64> = au.iter().copied().map(i64::from).collect();
         let bi: Vec<i64> = bu.iter().copied().map(i64::from).collect();
         #[expect(
             unsafe_code,
             reason = "exercising C-ABI tiled edit distance entrypoints"
         )]
+        // SAFETY: Valid slice pointers paired with exact element counts, plus explicit null-check cases.
         unsafe {
             assert_eq!(
                 zed_rt_wavefront_tiled_edit_distance(std::ptr::null(), 4, bu.as_ptr(), 4, 0, 0, 1),
@@ -343,8 +344,8 @@ mod tests {
 
     #[test]
     fn abi_tiled_2d_run_rejects_invalid_inputs() {
-        let top = vec![0i64; 16];
-        let left = vec![0i64; 16];
+        let top = [0i64; 16];
+        let left = [0i64; 16];
         let (mut res, mut fw, mut fc) = (0i64, 0usize, 0usize);
         let unaligned = std::ptr::without_provenance_mut::<i64>(1);
         let cases = [
@@ -354,6 +355,7 @@ mod tests {
             (4, 4, top.as_ptr(), unaligned),
         ];
         #[expect(unsafe_code, reason = "exercising C-ABI tiled 2D error paths")]
+        // SAFETY: Testing fail-closed validation of invalid dimensions, null, and unaligned pointers.
         unsafe {
             for (m, tr, tp, lr) in cases {
                 assert_eq!(
@@ -385,9 +387,10 @@ mod tests {
             unsafe_code,
             reason = "exercising C-ABI tiled 2D parallel & fail paths"
         )]
+        // SAFETY: `top` and `left` have length 261 >= m + 1 / n + 1; out pointers are stack locals.
         unsafe {
-            let top = vec![0i64; 261];
-            let left = vec![0i64; 261];
+            let top = [0i64; 261];
+            let left = [0i64; 261];
             let (mut res, mut fw, mut fc) = (0i64, 0usize, 0usize);
             // Parallel run with null optional out slices (hits HeartbeatScheduler + opt_slice_mut None).
             assert_eq!(
