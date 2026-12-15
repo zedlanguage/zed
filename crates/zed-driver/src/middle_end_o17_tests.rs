@@ -362,10 +362,67 @@ fn middle_end_and_pure_zed_cache_error_propagation_edges() -> TestRes {
     let bad_mod = broken(base)?;
     assert!(optimize_residual_with_certs(&bad_mod, &unit.interner, MiddleEndLevel::Debug).is_err());
 
-    // Trigger cache.rs error-propagation & edge regions.
+    // Trigger run_rec_dp_pass Err path (line 452) and emit_module_ddg_ranks Err path (line 458)
+    // inside run_egraph_and_fusion_passes.
+    let dp_u = compile_off(
+        "o17_rec_dp_err.zed",
+        "fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) };\n\
+         main() -> int = fib(6);\n",
+    )?;
+    let mut bad_dp = residual_of(&dp_u)?;
+    bad_dp.entry = Some(FuncId(999));
+    let mut rc_dp = zed_zir::plan_module_rc(&residual_of(&dp_u)?)?;
+    let sched = validate_strategy_for_mode(
+        OptStrategyMode::R7EGraphSpeed,
+        MiddleEndLevel::Release,
+        host_target_kind(),
+    )?;
+    let mut rep_dp = MiddleEndReport::default();
+    assert!(
+        run_egraph_and_fusion_passes(
+            &mut bad_dp,
+            &mut rc_dp,
+            &dp_u.interner,
+            &sched,
+            true,
+            &mut rep_dp,
+        )
+        .is_err()
+    );
+
+    let inl_u = compile_off(
+        "o17_ddg_reemit_err.zed",
+        "h(x: int) -> int = x + 1;\nmain() -> int = h(41);\n",
+    )?;
+    let mut bad_ddg = residual_of(&inl_u)?;
+    crate::ddg_emit::emit_module_ddg_ranks(&mut bad_ddg, &inl_u.interner)?;
+    assert!(!bad_ddg.ddg_ranks.is_empty());
+    bad_ddg.entry = Some(FuncId(999));
+    let mut rc_ddg = zed_zir::plan_module_rc(&residual_of(&inl_u)?)?;
+    let mut rep_ddg = MiddleEndReport::default();
+    assert!(
+        run_egraph_and_fusion_passes(
+            &mut bad_ddg,
+            &mut rc_ddg,
+            &inl_u.interner,
+            &sched,
+            true,
+            &mut rep_ddg,
+        )
+        .is_err()
+    );
+
+    // Trigger cache.rs error-propagation & edge regions (including read_dir Err on regular files).
     let tmp = TempDirGuard::new("pz_cache_err_edges")?;
     let cfg = PureZedConfig::default();
+    let not_a_dir = tmp.dir.join("regular_file");
+    fs::write(&not_a_dir, "x")?;
     assert!(cache::copy_tree_io(&tmp.dir.join("missing_src"), &tmp.dir.join("dst")).is_err());
+    assert!(cache::copy_tree_io(&not_a_dir, &tmp.dir.join("dst_file")).is_err());
+    let bad_fp_root = tmp.dir.join("bad_fp_root");
+    fs::create_dir_all(bad_fp_root.join("zed/selfhost"))?;
+    fs::write(bad_fp_root.join("zed/selfhost/span"), "not-a-dir")?;
+    assert!(cache::compute_pure_zed_compiler_fingerprint(&bad_fp_root).is_err());
     assert!(
         cache::build_and_install_stage1(
             &tmp.dir.join("missing_ws"),
@@ -386,8 +443,6 @@ fn middle_end_and_pure_zed_cache_error_propagation_edges() -> TestRes {
         )
         .is_err()
     );
-    let not_a_dir = tmp.dir.join("regular_file");
-    fs::write(&not_a_dir, "x")?;
     assert!(
         cache::bootstrap_and_install_stage2(
             Path::new("/bin/false"),
