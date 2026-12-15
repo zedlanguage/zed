@@ -113,6 +113,11 @@ impl RtHeap {
                 cur_live = self.current_live_bytes();
             }
             if cur_live.saturating_add(size_u64) > limit {
+                if let Some(sb) = &self.shared_budget
+                    && size_u64 > sb.remaining()
+                {
+                    sb.mark_tripped();
+                }
                 return Err(RtError::OutOfMemory { bytes });
             }
         }

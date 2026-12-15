@@ -70,6 +70,12 @@ impl SharedMemBudget {
         self.tripped.load(Ordering::Acquire)
     }
 
+    /// Marks this budget pool as tripped when a tighter local limit mirrors it.
+    #[inline]
+    pub(crate) fn mark_tripped(&self) {
+        self.tripped.store(true, Ordering::Release);
+    }
+
     /// Returns currently available byte headroom across this pool and its ancestors.
     #[must_use]
     pub(crate) fn remaining(&self) -> u64 {

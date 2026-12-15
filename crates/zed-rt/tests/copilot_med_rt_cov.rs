@@ -378,7 +378,7 @@ fn cancel_group_abi_live_fuel_parent_cancel_null_slices_and_or_lanes() {
         );
         assert_eq!(fuel_slot[1], 1);
 
-        fuel_slot[1] = 0;
+        ptr::write(fuel_slot.as_mut_ptr().add(1), 0);
         let tok_ser = CancelToken::new();
         let _ = ctx.set_cancel_token(Some(tok_ser.clone()));
         let env_cser = [
