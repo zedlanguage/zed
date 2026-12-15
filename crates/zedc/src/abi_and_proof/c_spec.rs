@@ -86,7 +86,7 @@ pub(crate) fn parse_abi_standard(raw: &str) -> Result<AbiStandard> {
 /// [`ExportModuleSpec`], failing closed on any unknown or non-C-ABI type.
 #[expect(
     clippy::too_many_arguments,
-    reason = "export spec construction takes arena, AST, decls, interner, prefix, target, standard, and export filter"
+    reason = "export spec builder takes arena, AST, decls, interner, prefix, target, std, filter"
 )]
 pub(crate) fn build_export_spec_checked(
     arena: &mut CTypeArena,
@@ -284,3 +284,7 @@ fn is_arena_heap_return(ast: &AstArena, tid: AstTypeId, interner: &Interner) -> 
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "c_spec_tests.rs"]
+mod tests;

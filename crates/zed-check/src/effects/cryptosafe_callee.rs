@@ -486,3 +486,7 @@ fn flush_rev_dep_queue(scan: &mut CryptoScan, mut queue: Vec<(DefId, u64)>) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "cryptosafe_callee_cov_tests.rs"]
+mod cov_tests;
