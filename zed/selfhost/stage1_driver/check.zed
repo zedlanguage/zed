@@ -134,22 +134,17 @@ local register_fn_decl(
             );
             ovs2 = prev_ovs.push(idx);
             p_ovs: [int] = acc.pub_fn_overloads.get(fname) else #notFound -> [];
+            loc = f.is_local;
+            fn_m = acc.fn_by_name;
+            pf_m = acc.pub_fns;
+            po_m = acc.pub_fn_overloads;
             acc with {
               fns = acc.fns.push(sig),
-              fn_by_name = if acc.fn_by_name.contains(fname) then acc.fn_by_name else acc.fn_by_name.set(
-                fname,
-                idx,
-              ),
-              pub_fns = if f.is_local || acc.pub_fns.contains(fname) then acc.pub_fns else acc.pub_fns.set(
-                fname,
-                idx,
-              ),
+              fn_by_name = if fn_m.contains(fname) then fn_m else fn_m.set(fname, idx),
+              pub_fns = if loc || pf_m.contains(fname) then pf_m else pf_m.set(fname, idx),
               fn_overloads = acc.fn_overloads.set(fname, ovs2),
-              pub_fn_overloads = if f.is_local then acc.pub_fn_overloads else acc.pub_fn_overloads.set(
-                fname,
-                p_ovs.push(idx),
-              ),
-              local_names = if f.is_local then acc.local_names.insert(fname) else acc.local_names,
+              pub_fn_overloads = if loc then po_m else po_m.set(fname, p_ovs.push(idx)),
+              local_names = if loc then acc.local_names.insert(fname) else acc.local_names,
               exports = acc.exports.insert(exp),
             }
           }

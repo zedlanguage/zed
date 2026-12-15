@@ -815,7 +815,7 @@ fn verify_fail_closed_negatives(stage1_exe: &Path, work: &Path) -> TestRes {
         ),
         (
             "neg_mixed_if_then_block",
-            "main() -> int = if true then 1 else { 2 };\n",
+            "main() -> int = if true then 1 else { x = 2; x };\n",
             "parse error:",
         ),
         (
