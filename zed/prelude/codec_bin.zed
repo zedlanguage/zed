@@ -61,7 +61,7 @@ bin_length_prefix_width(w: BinWidth) -> int = bin_width_bytes(w);
 bin_zigzag_encode(v: int) -> int = if v >= 0 then v * 2 else -(v * 2) - 1;
 
 /// Inverse ZigZag bijection mapping unsigned integer [u] back to its signed value.
-bin_zigzag_decode(u: int) -> int = if u mod 2 == 0 then u div 2 else -((u + 1) div 2);
+bin_zigzag_decode(u: int) -> int = if u mod 2 == 0 then u div 2 else -(u div 2) - 1;
 
 /// Returns the unsigned LEB128 byte length of [u] (`1` for `u <= 0`).
 bin_uleb128_size(u: int) -> int = if u <= 0 then 1 else bin_uleb128_steps(u, 1);

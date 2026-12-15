@@ -322,6 +322,9 @@ emit_epilogue_teardown(
     s4 = emit1(emit1(s3, inst_rr(OP_XOR_RR, REG_R8, REG_R8)), inst_rr(OP_XOR_RR, REG_R9, REG_R9));
     s5 = emit1(emit1(s4, inst_rr(OP_XOR_RR, REG_R10, REG_R10)), inst_rr(OP_XOR_RR, REG_R11, REG_R11));
     emit1(emit1(s5, inst_rr(OP_XORPD, 14, 14)), inst_rr(OP_XORPD, 15, 15))
+  } else if cryptosafe {
+    s1 = emit1(emit1(b_sp, inst_rr(OP_XOR_RR, REG_RAX, REG_RAX)), inst_rr(OP_XOR_RR, REG_R10, REG_R10));
+    emit1(emit1(s1, inst_rr(OP_XORPD, 14, 14)), inst_rr(OP_XORPD, 15, 15))
   } else { b_sp };
   b_sp2 = if ra.sub_rsp > 0 { emit1(b_sc, inst_ri(OP_ADD_RI, REG_RSP, ra.sub_rsp)) } else { b_sc };
   b_pop = loop r {

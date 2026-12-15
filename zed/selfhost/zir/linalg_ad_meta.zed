@@ -60,15 +60,27 @@ struct ZirLinalgTag {
 }
 
 /// Automatic or symbolic differentiation transform kind recorded in [ZirAdSite].
-type ZirAdKind = #jvp | #vjp | #grad | #hvp | #symDiff | #symSimplify | #symExpand;
+type ZirAdKind = #jvp
+  | #vjp
+  | #grad
+  | #hvp
+  | #symDiff
+  | #symSimplify
+  | #symExpand
+  | #symIntegral
+  | #symNnf
+  | #symAnf
+  | #symDnf
+  | #symCnf
+  | #symCollect;
 
-/// Returns the canonical discriminator tag (`1..=7`) for [k].
+/// Returns the canonical discriminator tag (`1..=13`) for [k].
 ///
 /// ## Params
 /// - [k]: Differentiation transform kind.
 ///
 /// ## Returns
-/// Wire/hash discriminator in `1..=7`.
+/// Wire/hash discriminator in `1..=13`.
 zir_ad_kind_tag(k: ZirAdKind) -> int = match k {
   #jvp -> 1,
   #vjp -> 2,
@@ -77,6 +89,12 @@ zir_ad_kind_tag(k: ZirAdKind) -> int = match k {
   #symDiff -> 5,
   #symSimplify -> 6,
   #symExpand -> 7,
+  #symIntegral -> 8,
+  #symNnf -> 9,
+  #symAnf -> 10,
+  #symDnf -> 11,
+  #symCnf -> 12,
+  #symCollect -> 13,
 };
 
 /// Function-level metadata entry describing a synthesized or pending AD/symbolic site.

@@ -4,6 +4,8 @@
 //!
 //! Mirrors: crates/zed-driver/src/ad_lower.rs
 
+import driver.ad_lower_sym.{lower_symbolic_site_real};
+
 import driver.ad_lower_revolve.{RevolveCheckReport, simulate_revolve_schedule, verify_revolve_schedules};
 
 import driver.s2_core.types.{DriverError};
@@ -50,12 +52,6 @@ import zir.validate.{validate_module};
 
 /// Symbolic transform kind selected for a pending symbolic AD site.
 ///
-/// ## Variants
-/// - `#symDiff`: First-order symbolic/analytic derivative along `site.axis`.
-/// - `#symSimplify`: Algebraic simplification pass.
-/// - `#symExpand`: Algebraic expansion pass.
-local type SymSiteKind = #symDiff | #symSimplify | #symExpand;
-
 /// Deferred first-order AD transform kind (`jvp`, `vjp`, `grad`).
 ///
 /// ## Variants
@@ -252,39 +248,6 @@ local lower_hvp_site(
   },
 };
 
-/// Lowers one symbolic (`diff`, `simplify`, `expand`) AD site in pure `zir` discipline.
-local lower_symbolic_site(
-  module: ZirModule,
-  site: ZirAdSite,
-  sym_kind: SymSiteKind,
-  math_roots: [FuncId],
-  interner: StringInterner,
-  helper_sym: int,
-) -> #ok((ZirModule, int)) | #err(DriverError) = if site.primal_func < 0
-  || site.primal_func >= module.funcs.len {
-  #err(#errRuntime("symbolic AD primal function out of bounds"))
-} else if site.func < 0 || site.func >= module.funcs.len {
-  #err(#errRuntime("symbolic AD target function out of bounds"))
-} else {
-  match sym_kind {
-    #symDiff -> lower_deferred_first_order_site(module, site, #defGrad, math_roots, interner, helper_sym),
-    _ -> match extract_func_subgraph(module, site.primal_func, math_roots) {
-      #err(e) -> #err(#errRuntime(zir_error_show(e))),
-      (sub_mod, sub_root) -> match splice_func_no_compact_seeded(
-        module,
-        site.func,
-        sub_mod,
-        sub_root,
-        [],
-        helper_sym,
-      ) {
-        #err(e) -> #err(#errRuntime(zir_error_show(e))),
-        ok_pair -> #ok(ok_pair),
-      },
-    },
-  }
-};
-
 /// Marks `module.ad_sites[idx].lowered = true` in place at `RC=1`.
 local mark_ad_site_lowered(module: ZirModule, idx: int) -> ZirModule {
   if idx < 0 || idx >= module.ad_sites.len { module } else {
@@ -324,9 +287,15 @@ lower_pending_sites_in_module(module: ZirModule, interner: StringInterner) -> #o
       #outOfBounds -> (cur, hsym, spliced, err),
       site -> if site.lowered { (cur, hsym, spliced, err) } else {
         step_res = match site.kind {
-          #symDiff -> lower_symbolic_site(cur, site, #symDiff, math_roots, interner, hsym),
-          #symSimplify -> lower_symbolic_site(cur, site, #symSimplify, math_roots, interner, hsym),
-          #symExpand -> lower_symbolic_site(cur, site, #symExpand, math_roots, interner, hsym),
+          #symDiff -> lower_symbolic_site_real(cur, site, #symDiff, math_full, hsym),
+          #symSimplify -> lower_symbolic_site_real(cur, site, #symSimplify, math_full, hsym),
+          #symExpand -> lower_symbolic_site_real(cur, site, #symExpand, math_full, hsym),
+          #symIntegral -> lower_symbolic_site_real(cur, site, #symIntegral, math_full, hsym),
+          #symNnf -> lower_symbolic_site_real(cur, site, #symNnf, math_full, hsym),
+          #symAnf -> lower_symbolic_site_real(cur, site, #symAnf, math_full, hsym),
+          #symDnf -> lower_symbolic_site_real(cur, site, #symDnf, math_full, hsym),
+          #symCnf -> lower_symbolic_site_real(cur, site, #symCnf, math_full, hsym),
+          #symCollect -> lower_symbolic_site_real(cur, site, #symCollect, math_full, hsym),
           #hvp -> lower_hvp_site(cur, site, math_roots, interner, hsym),
           #jvp -> lower_deferred_first_order_site(cur, site, #defJvp, math_roots, interner, hsym),
           #vjp -> lower_deferred_first_order_site(cur, site, #defVjp, math_roots, interner, hsym),
