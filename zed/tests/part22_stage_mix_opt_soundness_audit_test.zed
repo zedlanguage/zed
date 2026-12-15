@@ -1,0 +1,115 @@
+//! Part 22 pure-Zed adversarial soundness audit suite covering `zed-stage` (`interval_set_pe` ISP-1) and
+//! `zed-opt` (`theta_licm` LICM-4, `symbolic` SYM-1, `vmap_batch_lift` VBL-1).
+
+/// Pure leaf interval-set helper for 2-hop `interval_set_pe` folding.
+local base_digits() -> IntervalSet = IntervalSet([0..=9]);
+
+/// Pure 2-hop interval-set helper calling `base_digits()`.
+local ext_digits() -> IntervalSet = base_digits().union(IntervalSet([20..=29]));
+
+/// Helper with an explicit `loop` returning an `IntervalSet` (must stay sound under `interval_set_pe`).
+local looped_set(n: int) -> IntervalSet {
+  hi = loop i {
+    initial .acc = 0;
+    while i < n;
+    acc' = acc + 1;
+  }.acc;
+  IntervalSet([0..=hi])
+}
+
+/// 1. `ISP-1`: 2-hop pure `IntervalSet` folds accurately and looped helpers preserve exact bounds.
+test_isp1_interval_set_folding_and_soundness() -> bool {
+  s = ext_digits();
+  pure_ok = 0 in s && 9 in s && !(10 in s) && 20 in s && 29 in s && !(30 in s);
+  ls = looped_set(5);
+  loop_ok = 0 in ls && 5 in ls && !(6 in ls);
+  pure_ok && loop_ok
+}
+
+/// Helper running a loop with a fallible `f64(str)` cast inside the loop body (`LICM-4`).
+local sum_parsed_in_loop(raw: Utf8String, n: int) -> f64 = loop i {
+  initial .acc = 0.0;
+  while i < n;
+  v = f64(raw) else #invalid -> -1.0;
+  acc' = acc + v;
+}.acc;
+
+/// Helper running a loop with total numeric `f64(int)` cast inside the loop body (`LICM-4`).
+local sum_numeric_cast_in_loop(k: int, n: int) -> f64 = loop i {
+  initial .acc = 0.0;
+  while i < n;
+  v = f64(k);
+  acc' = acc + v;
+}.acc;
+
+/// 2. `LICM-4`: fallible `f64(str)` casts in loops never miscompile; total numeric casts stay exact.
+test_licm4_loop_casts_str_and_numeric() -> bool {
+  bad_zero = sum_parsed_in_loop("not-a-float", 0) == 0.0;
+  bad_three = sum_parsed_in_loop("not-a-float", 3) == -3.0;
+  good_two = sum_parsed_in_loop("2.5", 2) == 5.0;
+  num_ok = sum_numeric_cast_in_loop(7, 4) == 28.0;
+  bad_zero && bad_three && good_two && num_ok
+}
+
+/// Guarded division predicate exercising short-circuit `&&` and `||` with failing RHS (`SYM-1`).
+local safe_div_eq(d: int, target: int) -> bool = d != 0 && 10 div d == target;
+
+/// Guarded short-circuit `||` where `d == 0` must short-circuit before division (`SYM-1`).
+local zero_or_div_eq(d: int, target: int) -> bool = d == 0 || 10 div d == target;
+
+/// 3. `SYM-1`: short-circuit `&&` / `||` preserve lazy RHS evaluation when RHS may fail.
+test_sym1_shortcircuit_bool_soundness() -> bool {
+  and_zero = !safe_div_eq(0, 5);
+  and_hit = safe_div_eq(2, 5);
+  and_miss = !safe_div_eq(2, 4);
+  or_zero = zero_or_div_eq(0, 5);
+  or_hit = zero_or_div_eq(2, 5);
+  or_miss = !zero_or_div_eq(2, 4);
+  and_zero && and_hit && and_miss && or_zero && or_hit && or_miss
+}
+
+/// Reference per-example contraction over short `[d, batch]` input with `f(v) = v * 2.0 + 1.5`.
+local contract_ref_lane(x: [f64], w: [f64], batch: int, lane: int) -> f64 = loop j {
+  initial .acc = 0.0;
+  while j < w.len;
+  xv = x[j * batch + lane] else #outOfBounds -> 0.0;
+  wj = w[j] else #outOfBounds -> 0.0;
+  acc' = acc + (xv * 2.0 + 1.5) * wj;
+}.acc;
+
+/// Batch-lifted contraction handling short `x` identically to reference (`VBL-1`).
+local contract_lifted(x: [f64], w: [f64], batch: int) -> [f64] {
+  init_acc = loop b {
+    initial .out: [f64] = [];
+    while b < batch;
+    out' = out.push(0.0);
+  }.out;
+  loop j {
+    initial .acc = init_acc;
+    while j < w.len;
+    wj = w[j] else #outOfBounds -> 0.0;
+    base = j * batch;
+    acc' = loop b {
+      initial .row = acc;
+      while b < batch;
+      xv = x[base + b] else #outOfBounds -> 0.0;
+      prev = row[b] else #outOfBounds -> 0.0;
+      row' = row.set(b, prev + (xv * 2.0 + 1.5) * wj) else #outOfBounds -> row;
+    }.row;
+  }.acc
+}
+
+/// 4. `VBL-1`: short-input batch-lifted contraction matches per-example reference when `f(0.0) != 0.0`.
+test_vbl1_short_input_contraction_parity() -> bool {
+  x = [0.25, 0.5, 0.75];
+  w = [1.25, -0.75, 2.5];
+  batch = 3;
+  lifted = contract_lifted(x, w, batch);
+  loop b {
+    initial .ok = lifted.len == batch;
+    while b < batch && ok;
+    r = contract_ref_lane(x, w, batch, b);
+    l = lifted[b] else #outOfBounds -> -1.0;
+    ok' = fabs(r - l) <= 1.0e-12;
+  }.ok
+}
