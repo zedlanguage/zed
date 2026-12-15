@@ -232,39 +232,47 @@ local compute_idom_lt(nb: int, dn: DfsNum, p_hd: [int], p_nx: [int], p_to: [int]
       sm' = if se < sw then set_i(sm, w, se) else sm;
       e' = gi(p_nx, e, -1);
     };
-    sw = gi(p1.sm, w, w);
+    p1_d = p1.d;
+    p1_l = p1.l;
+    p1_sm = p1.sm;
+    sw = gi(p1_sm, w, w);
     bn1 = set_i(b_next, w, gi(b_head, sw, 0));
     bh1 = set_i(b_head, sw, w);
     p = gi(dn.par, w, 1);
-    d_l = set_i(p1.d, w, p);
+    d_l = set_i(p1_d, w, p);
     v0 = gi(bh1, p, 0);
     bh2 = set_i(bh1, p, 0);
     fl = loop {
       initial v = v0;
       initial .d = d_l;
-      initial .l = p1.l;
+      initial .l = p1_l;
       initial .dt = dom_t;
       while v != 0;
-      (d2, l2, u_min) = lt_eval(d, l, p1.sm, v);
-      dval = if gi(p1.sm, u_min, u_min) < gi(p1.sm, v, v) then u_min else p;
+      (d2, l2, u_min) = lt_eval(d, l, p1_sm, v);
+      dval = if gi(p1_sm, u_min, u_min) < gi(p1_sm, v, v) then u_min else p;
       d' = d2;
       l' = l2;
       dt' = set_i(dt, v, dval);
       v' = gi(bn1, v, 0);
     };
-    dsu' = fl.d;
-    label' = fl.l;
-    semi' = p1.sm;
+    fl_d = fl.d;
+    fl_l = fl.l;
+    fl_dt = fl.dt;
+    dsu' = fl_d;
+    label' = fl_l;
+    semi' = p1_sm;
     b_head' = bh2;
     b_next' = bn1;
-    dom_t' = fl.dt;
+    dom_t' = fl_dt;
   };
+  bwd_dt = bwd.dom_t;
+  bwd_sm = bwd.semi;
   dt = loop w {
-    initial .d = bwd.dom_t;
+    initial .d = bwd_dt;
     while w <= nb;
     if w >= 2 {
       dw = gi(d, w, 0);
-      d' = if dw != gi(bwd.semi, w, 0) then set_i(d, w, gi(d, dw, 0)) else d;
+      d' = if dw != gi(bwd_sm, w, 0) then set_i(d, w, gi(d, dw, 0)) else d;
     };
   }.d;
   loop w {
