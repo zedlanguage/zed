@@ -1,6 +1,6 @@
 # 5.2 Interleaved Check–PE Compilation DAG, Staging, and Totality
 
-This chapter specifies Zed's **fact-level interleaved checking and partial-evaluation compilation DAG** (`zed-stage`), the **zero-duplication PE-blocker barrier**, the **unified `mix` partial evaluator and staging system**, and the **`--total` / `@total` termination and resource-bound framework**.
+This chapter specifies Zed's **fact-level interleaved checking and partial-evaluation compilation DAG** (`zed-stage`), the **zero-duplication PE-blocker barrier**, the **unified `mix` partial evaluator and staging system**, and the **`@total` (plus planned post-`v0.0.1` `--total` CLI flag) termination and resource-bound framework**.
 
 ---
 
@@ -98,7 +98,7 @@ When a compile-time conditional, `match`, `else #atom -> d` handler, short-circu
 | **`PreSpecZir`** | `zed_zir::ZirModule` (pre-PE) | `f::zir` (compile-time only) | Fully type-checked, α-invariant RVSDG before partial evaluation and dead-arm specialization. Preserves generic/polymorphic structure and explicit `EdgeFact`s. |
 | **`ResidualZir`** | `zed_stage::ResidualZir` + `StageSideTable` | `f::residual` (compile-time only) | Specialized RVSDG after `mix` constant folding, `GuardSelect` pruning, finite-domain specialization, and constant `EdgeFact` tightening (`const_to_edge_fact`). Handed to `zed-opt`, `zed-zir::rc_insert`, and `zed-codegen`. |
 
-### 2.8 Five-Layer Workspace Placement
+### 2.8 Six-Layer Workspace Placement
 
 The interleaved pipeline obeys Zed's strict acyclic 6-layer crate DAG ([RUST_STANDARDS.md](../../RUST_STANDARDS.md)):
 
