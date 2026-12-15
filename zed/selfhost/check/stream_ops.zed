@@ -16,6 +16,8 @@ import check.diag_constraints.{push_constrained_diag};
 
 import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
 
+import check.stream_ops_args.{check_int_zset_op, check_unary_zset_stream, req_arr_at};
+
 import check.stream_ops_types.{
   STREAM_PRELUDE_FUNCS,
   StreamOpKind,
@@ -293,31 +295,6 @@ local check_wave_advance_op(
   (env_f with { arena = u.arena }, op_tag, arg_val, u.id)
 }
 
-/// Helper returning an integer stream `Stream(ZSet(int, int))` after arity-1 check.
-local check_unary_zset_stream(env0: TypeEnv, name: Utf8String, args: [ResolvedCallArg], span: Span) -> (
-  TypeEnv,
-  int | #none,
-  int | #none,
-  TypeId,
-) {
-  (e1, _) = expect_arity(env0, name, 1, args.len, span);
-  (a1, z) = stream_zset_int_ty(e1.arena);
-  ra = arena_array(a1, z);
-  (e1 with { arena = ra.arena }, #none, #none, ra.id)
-}
-
-/// Helper returning an integer Z-set `ZSet(int, int)` after arity-[arity] check.
-local check_int_zset_op(env0: TypeEnv, name: Utf8String, arity: int, args: [ResolvedCallArg], span: Span) -> (
-  TypeEnv,
-  int | #none,
-  int | #none,
-  TypeId,
-) {
-  (e1, _) = expect_arity(env0, name, arity, args.len, span);
-  (a1, z) = stream_zset_int_ty(e1.arena);
-  (e1 with { arena = a1 }, #none, #none, z)
-}
-
 /// Dispatches arity/parameter/return typing for one [StreamOpKind].
 local dispatch_stream_kind(
   env0: TypeEnv,
@@ -329,39 +306,67 @@ local dispatch_stream_kind(
   span: Span,
 ) -> (TypeEnv, int | #none, int | #none, TypeId) = match kind {
   #zsetCount -> {
-    (e1, _) = expect_arity(env0, name, 1, args.len, span);
-    (e1, #none, #none, e1.arena.int_ty)
+    (e1, ok) = expect_arity(env0, name, 1, args.len, span);
+    e2 = if ok then req_arr_at(e1, interner, name, args, 0, span, "expected ZSet argument") else e1;
+    (e2, #none, #none, e2.arena.int_ty)
   },
-  #zsetNew -> check_int_zset_op(env0, name, 1, args, span),
-  #zsetNegate -> check_int_zset_op(env0, name, 1, args, span),
-  #zsetDistinct -> check_int_zset_op(env0, name, 1, args, span),
-  #zsetInsert -> check_int_zset_op(env0, name, 2, args, span),
-  #zsetAdd -> check_int_zset_op(env0, name, 2, args, span),
+  #zsetNew -> check_int_zset_op(env0, interner, name, 1, false, args, span),
+  #zsetNegate -> check_int_zset_op(env0, interner, name, 1, false, args, span),
+  #zsetDistinct -> check_int_zset_op(env0, interner, name, 1, false, args, span),
+  #zsetInsert -> check_int_zset_op(env0, interner, name, 2, true, args, span),
+  #zsetAdd -> check_int_zset_op(env0, interner, name, 2, false, args, span),
   #zsetJoin -> {
-    (e1, _) = expect_arity(env0, name, 2, args.len, span);
-    (a1, zp) = stream_zset_pair_ty(e1.arena);
-    (e1 with { arena = a1 }, #none, #none, zp)
+    (e1, ok) = expect_arity(env0, name, 2, args.len, span);
+    e2 = if ok then req_arr_at(
+      req_arr_at(e1, interner, name, args, 0, span, "expected ZSet argument"),
+      interner,
+      name,
+      args,
+      1,
+      span,
+      "expected ZSet argument",
+    ) else e1;
+    (a1, zp) = stream_zset_pair_ty(e2.arena);
+    (e2 with { arena = a1 }, #none, #none, zp)
   },
   #zsetFilter -> check_filter_or_map(env0, interner, name, args, span),
   #zsetMap -> check_filter_or_map(env0, interner, name, args, span),
   #streamDelay -> check_delay_op(env0, streams, interner, name, args, span),
-  #streamIntegrate -> check_unary_zset_stream(env0, name, args, span),
-  #streamDifferentiate -> check_unary_zset_stream(env0, name, args, span),
-  #streamDistinct -> check_unary_zset_stream(env0, name, args, span),
+  #streamIntegrate -> check_unary_zset_stream(env0, interner, name, args, span),
+  #streamDifferentiate -> check_unary_zset_stream(env0, interner, name, args, span),
+  #streamDistinct -> check_unary_zset_stream(env0, interner, name, args, span),
   #streamWindow -> check_tumbling_window_op(env0, streams, interner, name, args, span),
   #streamSlidingWindow -> check_sliding_window_op(env0, streams, interner, name, args, span),
   #streamJoin -> {
-    (e1, _) = expect_arity(env0, name, 2, args.len, span);
-    (a1, zp) = stream_zset_pair_ty(e1.arena);
+    (e1, ok) = expect_arity(env0, name, 2, args.len, span);
+    e2 = if ok then req_arr_at(
+      req_arr_at(e1, interner, name, args, 0, span, "expected Stream argument"),
+      interner,
+      name,
+      args,
+      1,
+      span,
+      "expected Stream argument",
+    ) else e1;
+    (a1, zp) = stream_zset_pair_ty(e2.arena);
     ra = arena_array(a1, zp);
-    (e1 with { arena = ra.arena }, #none, #none, ra.id)
+    (e2 with { arena = ra.arena }, #none, #none, ra.id)
   },
   #streamNestedFix -> check_nested_fix_op(env0, streams, interner, name, args, span),
   #waveAdvance -> check_wave_advance_op(env0, streams, interner, name, args, span),
   #waveValidateGraph -> {
-    (e1, _) = expect_arity(env0, name, 2, args.len, span);
-    u = ty_union(e1.arena, [e1.arena.bool_ty, streams.invalid_ty]);
-    (e1 with { arena = u.arena }, #none, #none, u.id)
+    (e1, ok) = expect_arity(env0, name, 2, args.len, span);
+    e2 = if ok then req_arr_at(
+      req_arr_at(e1, interner, name, args, 0, span, "expected node scope array"),
+      interner,
+      name,
+      args,
+      1,
+      span,
+      "expected edge descriptor array",
+    ) else e1;
+    u = ty_union(e2.arena, [e2.arena.bool_ty, streams.invalid_ty]);
+    (e2 with { arena = u.arena }, #none, #none, u.id)
   },
 };
 

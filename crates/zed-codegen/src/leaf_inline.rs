@@ -20,6 +20,7 @@ use self::leaf_inline_restitute::{
     resolve_subst,
 };
 const LARGE_MODULE_INLINE_CAP: usize = 64;
+const LARGE_MODULE_NODE_CAP: usize = 2048;
 const MAX_INLINE_NODES: usize = 24;
 const MAX_INLINE_REGIONS: usize = 8;
 const MAX_INLINE_NODES_PER_CALLER: usize = 256;
@@ -83,6 +84,7 @@ pub(crate) fn inline_small_leaf_calls(zir: &mut ZirModule) -> usize {
 
 fn collect_eligible_leaves(zir: &ZirModule) -> FastHashMap<FuncId, usize> {
     if zir.funcs.len() > LARGE_MODULE_INLINE_CAP
+        || zir.nodes.len() > LARGE_MODULE_NODE_CAP
         || !zir.keypaths.is_empty()
         || !zir.remaps.is_empty()
     {

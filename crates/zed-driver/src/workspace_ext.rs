@@ -87,16 +87,17 @@ pub(crate) fn discover_libzed_root_with_env(
             .then(|| fs::canonicalize(&cand).ok())
             .flatten();
     }
+    let tmp = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
     let mut cur = fs::canonicalize(package_root).unwrap_or_else(|_| package_root.to_path_buf());
-    loop {
+    while cur.parent().is_some() && !matches!(cur.to_str(), Some("/tmp" | "/var/tmp")) && cur != tmp
+    {
         let sib = cur.join(LIBZED_PKG_NAME);
         if sib.join("zed.manifest").is_file() {
             return fs::canonicalize(&sib).ok();
         }
-        if !cur.pop() {
-            return None;
-        }
+        cur.pop();
     }
+    None
 }
 
 /// Resolves a dependency unit path strictly confined within its owning package root.

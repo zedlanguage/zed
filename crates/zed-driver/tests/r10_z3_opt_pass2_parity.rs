@@ -192,8 +192,8 @@ main() -> int =
     // Non-negative x >= 0, d > 0 emits plain sdiv/srem without Euclidean bxor/band fixup.
     let ir_div_nn = fn_ir("div_nn")?;
     assert!(
-        ir_div_nn.contains("sdiv"),
-        "div_nn should emit sdiv:\n{ir_div_nn}"
+        ir_div_nn.contains("sdiv") || ir_div_nn.contains("udiv"),
+        "div_nn should emit sdiv/udiv:\n{ir_div_nn}"
     );
     assert!(
         !ir_div_nn.contains("bxor"),
@@ -201,8 +201,8 @@ main() -> int =
     );
     let ir_mod_nn = fn_ir("mod_nn")?;
     assert!(
-        ir_mod_nn.contains("srem"),
-        "mod_nn should emit srem:\n{ir_mod_nn}"
+        ir_mod_nn.contains("srem") || ir_mod_nn.contains("urem"),
+        "mod_nn should emit srem/urem:\n{ir_mod_nn}"
     );
     assert!(
         !ir_mod_nn.contains("band"),

@@ -843,14 +843,16 @@ fn error_paths_budget_limits_cryptosafe_and_zero_leaks() -> TestResult {
 
     // Cross-heap HeapMismatch, EntryLimitExceeded, and BudgetExceeded leave stats intact & 0 leaks.
     let mut other_heap = RtHeap::new();
-    let s_bind = heap.alloc_rope_str_owned("bind-heap")?;
+    let s_bind =
+        heap.alloc_rope_str_owned("bind-heap-exceeds-inline-small-string-threshold-0123456789")?;
     engine.commit_wave(&mut heap, 8, vec![(ConeNodeId(0), s_bind)], eval_rope)?;
     let stats_before_err = engine.stats();
     assert_err!(
         engine.get_value(&other_heap, ConeNodeId(0)),
         DirtyConeError::Memo(MemoError::HeapMismatch)
     );
-    let s_other = other_heap.alloc_rope_str_owned("other")?;
+    let s_other = other_heap
+        .alloc_rope_str_owned("other-heap-exceeds-inline-small-string-threshold-0123456789")?;
     assert_err!(
         engine.commit_wave(
             &mut other_heap,

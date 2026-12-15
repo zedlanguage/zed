@@ -16,7 +16,9 @@ use zed_syntax::ast::{
     Annot, AstArena, CallArg, Expr, ExprId, PushTarget, Type as AstType, TypeId,
 };
 
-use crate::effects::{ExternalEffects, FactSummary, is_builtin_or_unresolved_callee};
+use crate::effects::{
+    ExternalEffects, FactSummary, builtin_call_effect_detail, is_builtin_or_unresolved_callee,
+};
 
 use super::{E_CAPABILITY_DENIED, E_CAPABILITY_MAIN_VALUE};
 
@@ -299,6 +301,9 @@ pub(super) fn direct_expr_capabilities(
                 match fname {
                     "args" => out.push((Capability::Port("MainArgs".to_owned()), span)),
                     "files" => out.push((Capability::Port("Files".to_owned()), span)),
+                    other if !other.is_empty() => {
+                        out.push((Capability::Port(other.to_owned()), span))
+                    }
                     _ => {}
                 }
             } else if is_root_name(ast, *receiver, interner, "fs")
@@ -428,21 +433,38 @@ pub(super) fn make_capability_violation(
 
 pub(super) fn builtin_ambient_capability(name: &str) -> Option<Capability> {
     match name {
-        "now" | "wallTime" | "systemZone" | "clock" => Some(Capability::Port("Clock".to_owned())),
-        "randomBytes" => Some(Capability::Port("Random".to_owned())),
-        "spawn" | "run" | "osSpawn" => Some(Capability::Port("Process".to_owned())),
-        "connect" | "listen" => Some(Capability::Port("Socket".to_owned())),
-        "readFile" | "writeFile" | "readBytes" | "writeBytes" | "readFileBytes"
-        | "writeFileBytes" | "deleteFile" | "removeFile" | "mkdir" | "rmdir" | "readDir" => {
-            Some(Capability::Port("Files".to_owned()))
+        "now" | "wallTime" | "clockNow" | "systemZone" | "clock" | "monoTime" | "instant"
+        | "osMonotonicTime" | "sleep" => Some(Capability::Port("Clock".to_owned())),
+        "randomBytes" | "rand" | "random" | "osEntropy" => {
+            Some(Capability::Port("Random".to_owned()))
         }
-        "print" | "println" | "eprint" | "eprintln" | "readLine" => {
+        "spawn" | "run" | "runProc" | "osSpawn" => Some(Capability::Port("Process".to_owned())),
+        "connect" | "listen" | "netTcpListen" | "netTcpConnect" | "netTcpAccept" | "netTcpRecv"
+        | "netTcpRecvBytes" | "netTcpSend" | "netTcpSendBytes" | "netLocalAddr" | "netUdpBind"
+        | "netUdpRecvFrom" | "netUdpSendTo" | "netClose" => {
+            Some(Capability::Port("Socket".to_owned()))
+        }
+        "readFile" | "writeFile" | "readBytes" | "writeBytes" | "readFileBytes"
+        | "writeFileBytes" | "fileExists" | "renameFile" | "deleteFile" | "removeFile"
+        | "mkdir" | "rmdir" | "readDir" => Some(Capability::Port("Files".to_owned())),
+        "print" | "println" | "eprint" | "eprintln" | "readLine" | "readStdinBytes"
+        | "logWrite" | "write" | "flush" | "close" | "osWrite" => {
             Some(Capability::Named("stdio".to_owned()))
         }
         "getEnv" | "envVar" => Some(Capability::Named("env".to_owned())),
         "pmu_open" | "pmu_start" | "pmu_stop_read" | "pmu_close" | "heap_alloc_bytes"
         | "heap_live_objects" => Some(Capability::Port("Pmu".to_owned())),
-        _ => None,
+        "storeRead" | "storeGet" | "storeWrite" | "storeDelete" | "storeCommit"
+        | "storeRollback" | "storePut" | "storeGen" | "storeNew" | "storeNewGen" | "storeBegin"
+        | "store_open" | "store_begin" | "store_get" | "store_txn_get" | "store_put"
+        | "store_delete" | "store_commit" | "store_rollback" | "store_checkpoint"
+        | "store_migrate" | "store_close" | "commit" | "rollback" => {
+            Some(Capability::Store("default".to_owned()))
+        }
+        _ => {
+            let eff = builtin_call_effect_detail(name).effects;
+            (eff.reads_external || eff.writes_external).then(|| Capability::Named(name.to_owned()))
+        }
     }
 }
 

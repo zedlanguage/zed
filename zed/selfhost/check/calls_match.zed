@@ -139,7 +139,7 @@ resolve_indirect_call(
   } else if arms.len == 1 {
     (ps, ret) = arms[0] else #outOfBounds -> ([], env1.arena.never);
     check_single_arrow_call(env1, inputs, site, ca.id, ps, ret, args)
-  } else { resolve_inter_arrow_call(env1, inputs.interner, site, ca.id, arms, args) }
+  } else { resolve_inter_arrow_call(env1, inputs, site, ca.id, arms, args) }
 }
 
 /// Extracts all callable arrow `(params, ret)` arms from a function or intersection-of-arrows type.
@@ -224,26 +224,66 @@ local check_single_arrow_call(
 /// Resolves an indirect call against an intersection of multiple arrow arms.
 local resolve_inter_arrow_call(
   env0: TypeEnv,
-  interner: StringInterner,
+  inputs: CheckInputs,
   site: CallSite,
   callee_atoms: TypeId,
   arms: [([TypeId], TypeId)],
-  args: [ResolvedCallArg],
+  args0: [ResolvedCallArg],
 ) -> (TypeEnv, TypeId) {
-  raw_m = match_arrow_arms(env0.arena, arms, args);
-  if raw_m.len > 0 {
-    env1 = type_env_set_call_arg_bubbles(env0, site.call_id, []);
-    finalize_arrow_selection(env1, interner, site.callee_name, site.span, arms, args, raw_m, callee_atoms)
-  } else {
-    (env_u, u_ret) = calls_try_union_domain_ret(env0, arms, args);
-    match u_ret {
-      #none -> resolve_inter_phase2(env_u, interner, site, callee_atoms, arms, args),
-      rt -> {
-        env1 = type_env_set_call_arg_bubbles(env_u, site.call_id, []);
-        (ar_f, res) = calls_union_with_atoms(env1.arena, rt, callee_atoms);
-        (env1 with { arena = ar_f }, res)
-      },
+  interner = inputs.interner;
+  has_lbl = loop i {
+    initial .hit = false;
+    while i < args0.len && !hit;
+    hit' = match args0[i] { #outOfBounds -> false, a -> a.label is not #none };
+  }.hit;
+  (env_s, args_opt): (TypeEnv, [ResolvedCallArg] | #none) = if !has_lbl { (env0, args0) } else {
+    dummy_ps = loop i {
+      initial .ps: [TypeId] = [];
+      while i < args0.len;
+      ps' = ps.push(env0.arena.any);
+    }.ps;
+    (e1, slots_opt) = resolve_indirect_arrow_slots(
+      env0,
+      inputs,
+      site.call_id,
+      site.callee_expr,
+      site.callee_name,
+      dummy_ps,
+      args0,
+      site.span,
+    );
+    match slots_opt {
+      #none -> (type_env_set_call_arg_bubbles(e1, site.call_id, []), #none),
+      s2a -> (
+        e1,
+        loop i {
+          initial .out: [ResolvedCallArg] = [];
+          while i < s2a.len;
+          idx = s2a[i] else #outOfBounds -> 0;
+          out' = out.push(args0[idx] else #outOfBounds -> dummy_arg());
+        }.out,
+      ),
     }
+  };
+  match args_opt {
+    #none -> (env_s, env_s.arena.never),
+    args -> {
+      raw_m = match_arrow_arms(env_s.arena, arms, args);
+      if raw_m.len > 0 {
+        env1 = type_env_set_call_arg_bubbles(env_s, site.call_id, []);
+        finalize_arrow_selection(env1, interner, site.callee_name, site.span, arms, args, raw_m, callee_atoms)
+      } else {
+        (env_u, u_ret) = calls_try_union_domain_ret(env_s, arms, args);
+        match u_ret {
+          #none -> resolve_inter_phase2(env_u, interner, site, callee_atoms, arms, args),
+          rt -> {
+            env1 = type_env_set_call_arg_bubbles(env_u, site.call_id, []);
+            (ar_f, res) = calls_union_with_atoms(env1.arena, rt, callee_atoms);
+            (env1 with { arena = ar_f }, res)
+          },
+        }
+      }
+    },
   }
 }
 
