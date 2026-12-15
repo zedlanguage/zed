@@ -10,8 +10,7 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, NodeKind, ParamSpec, PrimOp, RegionKind,
-    ZirModule, ZirType,
+    ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, NodeKind, ParamSpec, PrimOp, ZirModule, ZirType,
 };
 
 use crate::const_map_lower::{ConstMapLowerReport, lower_const_maps};
