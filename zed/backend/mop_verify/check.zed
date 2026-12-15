@@ -8,6 +8,21 @@
 //! the PC-0 facts, execution never raises a bounds, alignment, or use-after-free fault. Runs in
 //! $O((n + F) \log F)$ for `n` micro-ops and `F` facts. Pure module (`PortCaps = []`).
 
+import consts.{
+  BRANCH_UNCOND,
+  CHECK_MAX_REG,
+  CHECK_REG_STRIDE,
+  CHK_ALIGN,
+  CHK_BOUNDS,
+  CHK_CFG,
+  CHK_HINT_MISMATCH,
+  CHK_OK,
+  CHK_UAF,
+  MOP_NO_REG,
+  SET_REG_ALU_IMM,
+  WORD_BYTES,
+};
+
 import mop.{
   MOP_BRANCH,
   MOP_GUARD,
@@ -59,10 +74,12 @@ struct CheckReport { mops: int, accesses: int, edges: int, facts: int }
 local struct FactIndex { starts: [int], by_key: Map(int, int) }
 
 /// Returns the fact for `(pc, reg)` or [#none].
-local fact_at(hints: MopHints, ix: FactIndex, pc: int, reg: int) -> PtrFact | #none = if reg < 0 || reg > 63 {
-  #none
-} else {
-  match ix.by_key.get(pc * 64 + reg) { #notFound -> #none, k -> hints.facts[k] else #outOfBounds -> #none }
+local fact_at(hints: MopHints, ix: FactIndex, pc: int, reg: int) -> PtrFact | #none = if reg < 0
+  || reg > CHECK_MAX_REG { #none } else {
+  match ix.by_key.get(pc * CHECK_REG_STRIDE + reg) {
+    #notFound -> #none,
+    k -> hints.facts[k] else #outOfBounds -> #none,
+  }
 };
 
 /// Returns the PC of fact [k] (`-1` when out of range).
@@ -79,13 +96,13 @@ local build_index(n: int, hints: MopHints) -> FactIndex | #hintError {
     initial .bad = hints.live.len != n;
     while k < hints.facts.len && !bad;
     f = hints.facts[k] else #outOfBounds -> PtrFact(pc: -1, reg: 0, region: 0, lo: 0, hi: 0, md: 0, res: 0);
-    key = f.pc * 64 + f.reg;
+    key = f.pc * CHECK_REG_STRIDE + f.reg;
     region_ok = f.region >= 0 && f.region < hints.region_lens.len;
     bad' = key <= prev
       || f.pc < 0
       || f.pc >= n
       || f.reg < 0
-      || f.reg > 63
+      || f.reg > CHECK_MAX_REG
       || !region_ok
       || f.lo > f.hi
       || f.md < 0;
@@ -125,7 +142,7 @@ local derive_post(hints: MopHints, ix: FactIndex, m: MOp, pc: int, reg: int) -> 
     && m.flag == SYS_CALL
     && (reg < 0 || bitAnd(shr(hints.callee_saved, reg), 1) == 0);
   if clobbered { #none } else if !writes { fact_at(hints, ix, pc, reg) } else if m.kind == MOP_SET_REG
-    && m.flag == 0 {
+    && m.flag == SET_REG_ALU_IMM {
     match fact_at(hints, ix, pc, m.src1) {
       #none -> #none,
       f -> PtrFact(
@@ -149,7 +166,7 @@ local live_post(m: MOp, live: int) -> int {
 
 /// Successor micro-op indices of [m] at [pc] (`-1` slots unused).
 local successors(m: MOp, pc: int) -> [int] = if m.kind == MOP_BRANCH {
-  if m.flag != 0 then [pc + 1, m.imm] else [m.imm]
+  if m.flag != BRANCH_UNCOND then [pc + 1, m.imm] else [m.imm]
 } else if m.kind == MOP_GUARD || m.kind == MOP_SYS && m.flag == SYS_RET { [] } else { [pc + 1] };
 
 /// Re-validates every fact and the liveness mask claimed at successor [s] against the transfer of [m].
@@ -174,17 +191,17 @@ local edge_ok(hints: MopHints, ix: FactIndex, m: MOp, pc: int, s: int) -> bool {
 /// Proves one `load` / `store` in-bounds, 8-byte aligned, and on a live region.
 local access_ok(hints: MopHints, ix: FactIndex, m: MOp, pc: int) -> int {
   match fact_at(hints, ix, pc, m.src1) {
-    #none -> 1,
+    #none -> CHK_BOUNDS,
     f -> {
       r = f.region;
       len = hints.region_lens[r] else #outOfBounds -> -1;
       live = r >= 0 && bitAnd(shr(hints.live[pc] else #outOfBounds -> 0, r), 1) == 1;
-      aligned = if f.md == 0 { (f.res + m.imm) mod 8 == 0 } else {
-        f.md mod 8 == 0 && (f.res + m.imm) mod 8 == 0
+      aligned = if f.md == 0 { (f.res + m.imm) mod WORD_BYTES == 0 } else {
+        f.md mod WORD_BYTES == 0 && (f.res + m.imm) mod WORD_BYTES == 0
       };
-      if !live { 2 } else if f.lo + m.imm < 0 || f.hi + m.imm + 8 > len { 1 } else if !aligned { 3 } else {
-        0
-      }
+      if !live { CHK_UAF } else if f.lo + m.imm < 0 || f.hi + m.imm + WORD_BYTES > len {
+        CHK_BOUNDS
+      } else if !aligned { CHK_ALIGN } else { CHK_OK }
     },
   }
 }
@@ -210,13 +227,13 @@ mop_check(prog: [MOp], hints: MopHints) -> CheckReport
     #hintError -> #hintError,
     ix -> {
       st = loop pc {
-        initial .code = 0;
+        initial .code = CHK_OK;
         initial .accesses = 0;
         initial .edges = 0;
-        while pc < n && code == 0;
-        m = prog[pc] else #outOfBounds -> mk_mop(MOP_GUARD, -1, -1, -1, 0, 0);
+        while pc < n && code == CHK_OK;
+        m = prog[pc] else #outOfBounds -> mk_mop(MOP_GUARD, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, 0, 0);
         is_mem = m.kind == MOP_LOAD || m.kind == MOP_STORE;
-        acc = if is_mem then access_ok(hints, ix, m, pc) else 0;
+        acc = if is_mem then access_ok(hints, ix, m, pc) else CHK_OK;
         succ = successors(m, pc);
         call_bad = m.kind == MOP_SYS && m.flag == SYS_CALL && (m.imm < 0 || m.imm >= n);
         cfg_bad = loop k {
@@ -231,17 +248,17 @@ mop_check(prog: [MOp], hints: MopHints) -> CheckReport
             while k < succ.len && !bad;
             bad' = !edge_ok(hints, ix, m, pc, succ[k] else #outOfBounds -> -1);
           }.bad;
-        code' = if acc != 0 then acc else if cfg_bad then 4 else if edges_bad then 5 else 0;
+        err = if cfg_bad then CHK_CFG else if edges_bad then CHK_HINT_MISMATCH else CHK_OK;
+        code' = if acc != CHK_OK then acc else err;
         accesses' = accesses + (if is_mem then 1 else 0);
         edges' = edges + succ.len;
       };
-      match st.code {
-        0 -> CheckReport(mops: n, accesses: st.accesses, edges: st.edges, facts: hints.facts.len),
-        1 -> #boundsFault,
-        2 -> #uafFault,
-        3 -> #alignFault,
-        4 -> #cfgError,
-        _ -> #hintMismatch,
+      if st.code == CHK_OK {
+        CheckReport(mops: n, accesses: st.accesses, edges: st.edges, facts: hints.facts.len)
+      } else if st.code == CHK_BOUNDS { #boundsFault } else if st.code == CHK_UAF {
+        #uafFault
+      } else if st.code == CHK_ALIGN { #alignFault } else if st.code == CHK_CFG { #cfgError } else {
+        #hintMismatch
       }
     },
   }

@@ -7,41 +7,58 @@
 //! `< 8 B` stack args), Windows ARM64, and Wasm32 WASI (multi-value `(i64, i64)` or linear-memory
 //! out-pointer).
 
+import consts.{NO_REG, VEC_SPILL_BYTES, WORD_BYTES};
+
 import spec.{AbiSpec, ISA_WASM32};
 
 import util.{align_up, gi};
 
 /// External C / OS ABI calling convention (`@foreign` / `@export("c")`).
-CALL_CONV_C = 0;
+CALL_CONV_C: int = 0;
 
 /// Internal Zed calling convention (keeps `(rax, rdx)` 16-byte `Word` returns even on Win64!).
-CALL_CONV_FASTCC = 1;
+CALL_CONV_FASTCC: int = 1;
 
-ARG_I64 = 0;
+/// 64-bit integer argument kind (`0`).
+ARG_I64: int = 0;
 
-ARG_F64 = 1;
+/// 64-bit floating-point argument kind (`1`).
+ARG_F64: int = 1;
 
-ARG_WORD16 = 2;
+/// 16-byte two-word aggregate argument kind (`2`).
+ARG_WORD16: int = 2;
 
-ARG_I32 = 3;
+/// 32-bit integer argument kind (`3`).
+ARG_I32: int = 3;
 
-ARG_I16 = 4;
+/// 16-bit integer argument kind (`4`).
+ARG_I16: int = 4;
 
-ARG_I8 = 5;
+/// 8-bit integer argument kind (`5`).
+ARG_I8: int = 5;
 
-ARG_VOID = 6;
+/// Void return kind (`6`).
+ARG_VOID: int = 6;
 
-LOC_GPR = 0;
+/// Argument/return passed in a single GPR (`0`).
+LOC_GPR: int = 0;
 
-LOC_VEC = 1;
+/// Argument/return passed in a vector/FP register (`1`).
+LOC_VEC: int = 1;
 
-LOC_GPR_PAIR = 2;
+/// Argument/return passed in a GPR pair (`2`).
+LOC_GPR_PAIR: int = 2;
 
-LOC_STACK = 3;
+/// Argument passed on the outgoing stack frame (`3`).
+LOC_STACK: int = 3;
 
-LOC_BY_PTR_GPR = 4;
+/// Argument/return passed indirectly via pointer in a GPR (`4`).
+LOC_BY_PTR_GPR: int = 4;
 
-LOC_WASM_VAL = 5;
+/// Argument/return passed on the Wasm typed value stack (`5`).
+LOC_WASM_VAL: int = 5;
+
+local ARG_SIZE_I32: int = 4;
 
 /// Lowered ABI placement for a single call argument.
 struct ArgLoc { kind: int, reg0: int, reg1: int, stack_off: int, size_bytes: int }
@@ -61,7 +78,9 @@ struct CallPlan {
 
 local struct ArgCursor { locs: [ArgLoc], g_idx: int, v_idx: int, stk: int }
 
-local arg_natural_size(k: int) -> int = match k { 0 -> 8, 1 -> 8, 2 -> 16, 3 -> 4, 4 -> 2, 5 -> 1, _ -> 0 };
+local arg_natural_size(k: int) -> int = if k == ARG_I64 || k == ARG_F64 { WORD_BYTES } else if k
+  == ARG_WORD16 { VEC_SPILL_BYTES } else if k == ARG_I32 { ARG_SIZE_I32 } else if k == ARG_I16 { 2 } else if k
+  == ARG_I8 { 1 } else { 0 };
 
 local lower_wasm_call(arg_kinds: [int], ret_kind: int, call_conv: int) -> CallPlan {
   locs = loop i {
@@ -69,17 +88,17 @@ local lower_wasm_call(arg_kinds: [int], ret_kind: int, call_conv: int) -> CallPl
     while i < arg_kinds.len;
     k = gi(arg_kinds, i, ARG_I64);
     out' = out.push(
-      ArgLoc(kind: LOC_WASM_VAL, reg0: i, reg1: -1, stack_off: 0, size_bytes: arg_natural_size(k)),
+      ArgLoc(kind: LOC_WASM_VAL, reg0: i, reg1: NO_REG, stack_off: 0, size_bytes: arg_natural_size(k)),
     );
   }.out;
   use_out_ptr = ret_kind == ARG_WORD16 && call_conv == CALL_CONV_C;
   CallPlan(
     arg_locs: locs,
     uses_hidden_sret: use_out_ptr,
-    sret_reg: if use_out_ptr then 0 else -1,
-    ret_kind: if ret_kind == ARG_VOID then -1 else LOC_WASM_VAL,
-    ret_reg0: if ret_kind == ARG_VOID then -1 else 0,
-    ret_reg1: if ret_kind == ARG_WORD16 && !use_out_ptr then 1 else -1,
+    sret_reg: if use_out_ptr then 0 else NO_REG,
+    ret_kind: if ret_kind == ARG_VOID then NO_REG else LOC_WASM_VAL,
+    ret_reg0: if ret_kind == ARG_VOID then NO_REG else 0,
+    ret_reg1: if ret_kind == ARG_WORD16 && !use_out_ptr then 1 else NO_REG,
     al_vec_count: 0,
     shadow_bytes: 0,
     out_stack_bytes: 0,
@@ -95,26 +114,51 @@ local step_shared_slot_arg(spec: AbiSpec, call_conv: int, cur: ArgCursor, k: int
         reg0: gi(spec.gpr_arg_regs, slot, 1),
         reg1: gi(spec.gpr_arg_regs, slot + 1, 2),
         stack_off: 0,
-        size_bytes: 16,
+        size_bytes: VEC_SPILL_BYTES,
       );
       ArgCursor(locs: cur.locs.push(loc), g_idx: slot + 2, v_idx: cur.v_idx, stk: cur.stk)
     } else {
-      loc = ArgLoc(kind: LOC_STACK, reg0: -1, reg1: -1, stack_off: cur.stk, size_bytes: 16);
-      ArgCursor(locs: cur.locs.push(loc), g_idx: spec.gpr_arg_regs.len, v_idx: cur.v_idx, stk: cur.stk + 16)
+      loc = ArgLoc(
+        kind: LOC_STACK,
+        reg0: NO_REG,
+        reg1: NO_REG,
+        stack_off: cur.stk,
+        size_bytes: VEC_SPILL_BYTES,
+      );
+      ArgCursor(
+        locs: cur.locs.push(loc),
+        g_idx: spec.gpr_arg_regs.len,
+        v_idx: cur.v_idx,
+        stk: cur.stk + VEC_SPILL_BYTES,
+      )
     }
   } else if slot >= spec.gpr_arg_regs.len {
     ArgCursor(
-      locs: cur.locs.push(ArgLoc(kind: LOC_STACK, reg0: -1, reg1: -1, stack_off: cur.stk, size_bytes: sz)),
+      locs: cur.locs.push(
+        ArgLoc(kind: LOC_STACK, reg0: NO_REG, reg1: NO_REG, stack_off: cur.stk, size_bytes: sz),
+      ),
       g_idx: slot + 1,
       v_idx: cur.v_idx,
-      stk: cur.stk + 8,
+      stk: cur.stk + WORD_BYTES,
     )
   } else if k == ARG_F64 {
-    loc = ArgLoc(kind: LOC_VEC, reg0: gi(spec.vec_arg_regs, slot, 0), reg1: -1, stack_off: 0, size_bytes: 8);
+    loc = ArgLoc(
+      kind: LOC_VEC,
+      reg0: gi(spec.vec_arg_regs, slot, 0),
+      reg1: NO_REG,
+      stack_off: 0,
+      size_bytes: WORD_BYTES,
+    );
     ArgCursor(locs: cur.locs.push(loc), g_idx: slot + 1, v_idx: cur.v_idx + 1, stk: cur.stk)
   } else {
     loc_k = if k == ARG_WORD16 && call_conv == CALL_CONV_C then LOC_BY_PTR_GPR else LOC_GPR;
-    loc = ArgLoc(kind: loc_k, reg0: gi(spec.gpr_arg_regs, slot, 1), reg1: -1, stack_off: 0, size_bytes: sz);
+    loc = ArgLoc(
+      kind: loc_k,
+      reg0: gi(spec.gpr_arg_regs, slot, 1),
+      reg1: NO_REG,
+      stack_off: 0,
+      size_bytes: sz,
+    );
     ArgCursor(locs: cur.locs.push(loc), g_idx: slot + 1, v_idx: cur.v_idx, stk: cur.stk)
   }
 }
@@ -127,9 +171,9 @@ local step_native_arg(spec: AbiSpec, call_conv: int, cur: ArgCursor, k: int, for
     loc = ArgLoc(
       kind: LOC_VEC,
       reg0: gi(spec.vec_arg_regs, cur.v_idx, 0),
-      reg1: -1,
+      reg1: NO_REG,
       stack_off: 0,
-      size_bytes: 8,
+      size_bytes: WORD_BYTES,
     );
     ArgCursor(locs: cur.locs.push(loc), g_idx: cur.g_idx, v_idx: cur.v_idx + 1, stk: cur.stk)
   } else if !force_stack && k == ARG_WORD16 && cur.g_idx + 1 < spec.gpr_arg_regs.len {
@@ -138,27 +182,27 @@ local step_native_arg(spec: AbiSpec, call_conv: int, cur: ArgCursor, k: int, for
       reg0: gi(spec.gpr_arg_regs, cur.g_idx, 0),
       reg1: gi(spec.gpr_arg_regs, cur.g_idx + 1, 1),
       stack_off: 0,
-      size_bytes: 16,
+      size_bytes: VEC_SPILL_BYTES,
     );
     ArgCursor(locs: cur.locs.push(loc), g_idx: cur.g_idx + 2, v_idx: cur.v_idx, stk: cur.stk)
   } else if !force_stack && k != ARG_F64 && k != ARG_WORD16 && cur.g_idx < spec.gpr_arg_regs.len {
     loc = ArgLoc(
       kind: LOC_GPR,
       reg0: gi(spec.gpr_arg_regs, cur.g_idx, 0),
-      reg1: -1,
+      reg1: NO_REG,
       stack_off: 0,
       size_bytes: sz,
     );
     ArgCursor(locs: cur.locs.push(loc), g_idx: cur.g_idx + 1, v_idx: cur.v_idx, stk: cur.stk)
   } else {
-    step = if spec.pack_sub8_stack_args && sz < 8 then sz else 8;
+    step = if spec.pack_sub8_stack_args && sz < WORD_BYTES then sz else WORD_BYTES;
     off = align_up(cur.stk, if step < 1 then 1 else step);
-    loc = ArgLoc(kind: LOC_STACK, reg0: -1, reg1: -1, stack_off: off, size_bytes: sz);
+    loc = ArgLoc(kind: LOC_STACK, reg0: NO_REG, reg1: NO_REG, stack_off: off, size_bytes: sz);
     ArgCursor(
       locs: cur.locs.push(loc),
       g_idx: cur.g_idx,
       v_idx: cur.v_idx,
-      stk: off + (if k == ARG_WORD16 then 16 else step),
+      stk: off + (if k == ARG_WORD16 then VEC_SPILL_BYTES else step),
     )
   }
 }
@@ -188,19 +232,19 @@ lower_call_signature(
     r_regs = if ret_kind == ARG_WORD16 && call_conv == CALL_CONV_FASTCC {
       spec.fastcc_word_ret_regs
     } else if ret_kind == ARG_F64 { spec.vec_ret_regs } else { spec.gpr_ret_regs };
-    ret_k = if ret_kind == ARG_VOID { -1 } else if hidden_sret { LOC_BY_PTR_GPR } else if ret_kind
+    ret_k = if ret_kind == ARG_VOID { NO_REG } else if hidden_sret { LOC_BY_PTR_GPR } else if ret_kind
       == ARG_F64 { LOC_VEC } else if ret_kind == ARG_WORD16 { LOC_GPR_PAIR } else { LOC_GPR };
     CallPlan(
       arg_locs: fin.locs,
       uses_hidden_sret: hidden_sret,
-      sret_reg: if hidden_sret then spec.sret_reg else -1,
+      sret_reg: if hidden_sret then spec.sret_reg else NO_REG,
       ret_kind: ret_k,
-      ret_reg0: if ret_kind == ARG_VOID then -1 else if hidden_sret then gi(spec.gpr_ret_regs, 0, 0) else gi(
-        r_regs,
+      ret_reg0: if ret_kind == ARG_VOID then NO_REG else if hidden_sret then gi(
+        spec.gpr_ret_regs,
         0,
         0,
-      ),
-      ret_reg1: if ret_kind == ARG_WORD16 && !hidden_sret then gi(r_regs, 1, -1) else -1,
+      ) else gi(r_regs, 0, 0),
+      ret_reg1: if ret_kind == ARG_WORD16 && !hidden_sret then gi(r_regs, 1, NO_REG) else NO_REG,
       al_vec_count: if is_variadic && spec.varargs_al_vec_count then fin.v_idx else 0,
       shadow_bytes: spec.shadow_space_bytes,
       out_stack_bytes: align_up(fin.stk, spec.stack_align_bytes),

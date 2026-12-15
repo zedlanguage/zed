@@ -5,27 +5,52 @@
 //! Pure module (`PortCaps = []`). Guarantees by construction that `x18` is excluded on `aarch64-macos` and
 //! `aarch64-windows`, `rsp`/`rbp` are excluded on x86-64, and `xmm6..xmm15` are callee-saved on `win64_x64`.
 
+import consts.{
+  A64_IP0,
+  A64_IP1,
+  A64_V31,
+  A64_X0,
+  NO_REG,
+  VEC_SPILL_BYTES,
+  WORD_BYTES,
+  X64_IDIV_CLOBBER_MASK,
+  X64_R10,
+  X64_R11,
+  X64_RAX,
+  X64_RCX,
+  X64_XMM5,
+  X64_XMM15,
+};
+
 import spec.{ABI_WIN64_X64, AbiSpec, ISA_AARCH64, ISA_X86_64};
 
 import util.{gi, mask_diff, mask_has, mask_popcount, mask_set, mask_to_regs};
 
 // --- 1. Operation Classes for Fixed-Register Constraints & Two-Address Rules ---
 
-OP_CLASS_ALU = 0;
+/// General ALU operation class (`0`).
+OP_CLASS_ALU: int = 0;
 
-OP_CLASS_IDIV = 1;
+/// Signed integer division operation class (`1`, fixed `rax:rdx` on x86-64).
+OP_CLASS_IDIV: int = 1;
 
-OP_CLASS_SHIFT_VAR = 2;
+/// Variable-amount shift operation class (`2`, fixed `rcx`/`cl` on x86-64).
+OP_CLASS_SHIFT_VAR: int = 2;
 
-OP_CLASS_CALL = 3;
+/// Function call operation class (`3`).
+OP_CLASS_CALL: int = 3;
 
-OP_CLASS_VEC_ALU = 4;
+/// Vector ALU operation class (`4`).
+OP_CLASS_VEC_ALU: int = 4;
 
-OP_CLASS_LOAD = 5;
+/// Memory load operation class (`5`).
+OP_CLASS_LOAD: int = 5;
 
-OP_CLASS_STORE = 6;
+/// Memory store operation class (`6`).
+OP_CLASS_STORE: int = 6;
 
-OP_CLASS_CONST = 7;
+/// Constant materialization operation class (`7`).
+OP_CLASS_CONST: int = 7;
 
 /// Complete register-allocation model computed purely from an [AbiSpec].
 struct ArchRegModel {
@@ -86,11 +111,13 @@ arch_reg_model_from_abi(spec: AbiSpec) -> ArchRegModel {
   abi_vec_mask = mask_diff(spec.isa_vec_mask, spec.reserved_vec_mask);
   abi_gpr_cnt = mask_popcount(abi_gpr_mask, spec.gpr_count);
   abi_vec_cnt = mask_popcount(abi_vec_mask, spec.vec_count);
-  sc_gpr = if spec.isa_id == ISA_X86_64 then 11 else if spec.isa_id == ISA_AARCH64 then 16 else -1;
-  sc_gpr2 = if spec.isa_id == ISA_X86_64 then 10 else if spec.isa_id == ISA_AARCH64 then 17 else -1;
+  sc_gpr = if spec.isa_id == ISA_X86_64 then X64_R11 else if spec.isa_id
+    == ISA_AARCH64 then A64_IP0 else NO_REG;
+  sc_gpr2 = if spec.isa_id == ISA_X86_64 then X64_R10 else if spec.isa_id
+    == ISA_AARCH64 then A64_IP1 else NO_REG;
   sc_vec = if spec.isa_id == ISA_X86_64 {
-    if spec.profile_id == ABI_WIN64_X64 then 5 else 15
-  } else if spec.isa_id == ISA_AARCH64 { 31 } else { -1 };
+    if spec.profile_id == ABI_WIN64_X64 then X64_XMM5 else X64_XMM15
+  } else if spec.isa_id == ISA_AARCH64 { A64_V31 } else { NO_REG };
   sc_gpr_mask = mask_set(mask_set(0, sc_gpr), sc_gpr2);
   sc_vec_mask = mask_set(0, sc_vec);
   pool_gpr_mask = mask_diff(abi_gpr_mask, sc_gpr_mask);
@@ -127,8 +154,8 @@ arch_reg_model_from_abi(spec: AbiSpec) -> ArchRegModel {
     call_clobber_gpr_mask: clob_gpr,
     call_clobber_vec_mask: clob_vec,
     is_two_address: spec.is_two_address,
-    gpr_spill_bytes: 8,
-    vec_spill_bytes: 16,
+    gpr_spill_bytes: WORD_BYTES,
+    vec_spill_bytes: VEC_SPILL_BYTES,
     pressure_gpr_limit: lim_g,
     pressure_vec_limit: lim_v,
   )
@@ -147,17 +174,19 @@ arch_vec_is_allocatable(model: ArchRegModel, reg: int) -> bool = mask_has(model.
 /// Returns fixed destination physical register for [op_class] under [model] (`rax` for x86-64 `idiv`/call,
 /// `x0` for AArch64 call, else `-1`).
 arch_fixed_dst_reg(model: ArchRegModel, op_class: int) -> int = if model.abi.isa_id == ISA_X86_64 {
-  if op_class == OP_CLASS_IDIV || op_class == OP_CLASS_CALL then 0 else -1
-} else if model.abi.isa_id == ISA_AARCH64 { if op_class == OP_CLASS_CALL then 0 else -1 } else { -1 };
+  if op_class == OP_CLASS_IDIV || op_class == OP_CLASS_CALL then X64_RAX else NO_REG
+} else if model.abi.isa_id == ISA_AARCH64 { if op_class == OP_CLASS_CALL then A64_X0 else NO_REG } else {
+  NO_REG
+};
 
 /// Returns fixed second-operand physical register (`rcx`/`cl` = `1` for x86-64 variable shift, else `-1`).
 arch_fixed_src1_reg(model: ArchRegModel, op_class: int) -> int = if model.abi.isa_id == ISA_X86_64
-  && op_class == OP_CLASS_SHIFT_VAR { 1 } else { -1 };
+  && op_class == OP_CLASS_SHIFT_VAR { X64_RCX } else { NO_REG };
 
 /// Returns GPR clobber bitmask induced by [op_class] (`rax|rdx` for x86-64 `idiv`, caller-saved for call).
 arch_fixed_clobber_mask(model: ArchRegModel, op_class: int) -> int = if op_class == OP_CLASS_CALL {
   model.call_clobber_gpr_mask
-} else if model.abi.isa_id == ISA_X86_64 && op_class == OP_CLASS_IDIV { 5 } else { 0 };
+} else if model.abi.isa_id == ISA_X86_64 && op_class == OP_CLASS_IDIV { X64_IDIV_CLOBBER_MASK } else { 0 };
 
 /// Returns `true` iff [op_class] is a destructive two-address binary op on [model] (x86-64 ALU/shift/vec).
 arch_is_destructive_op(model: ArchRegModel, op_class: int) -> bool = model.is_two_address

@@ -7,9 +7,11 @@
 
 import a64.{a64_decode, a64_lower_exact};
 
-import mop.{MOP_BRANCH, MOP_SYS, MOp, SYS_CALL, mk_mop};
+import consts.{MOP_NO_REG};
 
-import x64.{X64_CALL, X64_JCC, X64_JMP, X64Inst, x64_decode_at, x64_inst, x64_lower_exact};
+import mop.{MOP_BRANCH, MOP_SET_REG, MOP_SYS, MOp, SYS_CALL, mk_mop};
+
+import x64.{X64_CALL, X64_JCC, X64_JMP, X64_MOV_RR, X64Inst, x64_decode_at, x64_inst, x64_lower_exact};
 
 /// Decoded x86-64 instruction stream with byte offsets.
 ///
@@ -44,7 +46,7 @@ flatten_mops(per_inst: [[MOp]]) -> [MOp] {
     out' = loop k {
       initial .o = out;
       while k < ms.len;
-      m = ms[k] else #outOfBounds -> mk_mop(0, -1, -1, -1, 0, 0);
+      m = ms[k] else #outOfBounds -> mk_mop(MOP_SET_REG, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, 0, 0);
       is_ctrl = m.kind == MOP_BRANCH || m.kind == MOP_SYS && m.flag == SYS_CALL;
       tgt = if is_ctrl { starts[m.imm] else #outOfBounds -> -1 } else { m.imm };
       o' = o.push(mk_mop(m.kind, m.dst, m.src1, m.src2, tgt, m.flag));
@@ -119,7 +121,7 @@ cert_lower_x64(bytes: [int]) -> [MOp] | #decodeError = match decode_x64_stream(b
     per = loop i {
       initial .out: [[MOp]] = [];
       while i < s.insts.len;
-      inst = s.insts[i] else #outOfBounds -> x64_inst(0, 0, 0, 0, 0, 0, 0);
+      inst = s.insts[i] else #outOfBounds -> x64_inst(X64_MOV_RR, 0, 0, 0, 0, 0, 0);
       next_pc = if i + 1 < s.pcs.len { s.pcs[i + 1] else #outOfBounds -> s.end } else { s.end };
       is_rel = inst.op == X64_JCC || inst.op == X64_JMP || inst.op == X64_CALL;
       tgt = if is_rel { s.index_of.get(next_pc + inst.disp) else #notFound -> -1 } else { 0 };

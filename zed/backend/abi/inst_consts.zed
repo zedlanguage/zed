@@ -1,0 +1,320 @@
+//! Shared private ISA opcode, ModRM/REX, and AArch64 bitfield constants for `inst_x64` and `inst_arm64`
+//! (`zed/backend/abi/inst_consts.zed`).
+//!
+//! Pure module (`PortCaps = []`).
+
+// --- 1. x86-64 Encoding & Opcode Constants ---
+
+/// Maximum x86-64 GPR/XMM register index (`15`).
+X64_REG_MAX: int = 15;
+
+/// Maximum x86-64 condition code (`15`).
+X64_CC_MAX: int = 15;
+
+/// x86-64 condition code `JA` (above, unsigned `>`, `7`).
+X64_CC_JA: int = 7;
+
+/// x86-64 REX prefix base byte (`0x40`).
+X64_REX_BASE: int = 0x40;
+
+/// x86-64 REX prefix maximum byte (`0x4F`).
+X64_REX_MAX: int = 0x4F;
+
+/// ModRM `mod = 01` (disp8) bits (`0x40`).
+X64_MOD_DISP8: int = 0x40;
+
+/// ModRM `mod = 10` (disp32) bits (`0x80`).
+X64_MOD_DISP32: int = 0x80;
+
+/// ModRM `mod = 11` (register-register) bits (`0xC0`).
+X64_MOD_REG_BITS: int = 0xC0;
+
+/// ModRM `mod = 11` field value (`3`).
+X64_MOD_REG: int = 3;
+
+/// ModRM `mod` bit shift (`6`).
+X64_MOD_SHIFT: int = 6;
+
+/// ModRM `reg` bit shift (`3`).
+X64_REG_SHIFT: int = 3;
+
+/// Low 3-bit register field mask (`7`).
+X64_REG_LO_MASK: int = 7;
+
+/// High register-bank multiplier (`8`).
+X64_REG_HI_MUL: int = 8;
+
+/// SIB byte encoding `[rsp]` with no index (`0x24`).
+X64_SIB_BASE_RSP: int = 0x24;
+
+/// Two-byte opcode escape prefix (`0x0F`).
+OPC_TWO_BYTE: int = 0x0F;
+
+/// `0F 28`: `movaps xmm, m128` load.
+OPC_0F_MOVAPS_LD: int = 0x28;
+
+/// `0F 29`: `movaps m128, xmm` store.
+OPC_0F_MOVAPS_ST: int = 0x29;
+
+/// `0F 57`: `xorps xmm, xmm`.
+OPC_0F_XORPS_RR: int = 0x57;
+
+/// `29`: `sub r/m64, r64`.
+OPC_SUB_RR: int = 0x29;
+
+/// `31`: `xor r/m64, r64`.
+OPC_XOR_RR: int = 0x31;
+
+/// `39`: `cmp r/m64, r64`.
+OPC_CMP_RR: int = 0x39;
+
+/// `50..57`: `push r64` base opcode.
+OPC_PUSH_BASE: int = 0x50;
+
+/// `58..5F`: `pop r64` base opcode.
+OPC_POP_BASE: int = 0x58;
+
+/// `5F`: `pop r64` maximum opcode.
+OPC_POP_MAX: int = 0x5F;
+
+/// `70..7F`: `jcc rel8` base opcode.
+OPC_JCC_BASE: int = 0x70;
+
+/// `7F`: `jcc rel8` maximum opcode.
+OPC_JCC_MAX: int = 0x7F;
+
+/// `81`: ALU `r/m64, imm32`.
+OPC_ALU_RI32: int = 0x81;
+
+/// `83`: ALU `r/m64, imm8`.
+OPC_ALU_RI8: int = 0x83;
+
+/// `85`: `test r/m64, r64`.
+OPC_TEST_RM: int = 0x85;
+
+/// `89`: `mov r/m64, r64`.
+OPC_MOV_MR: int = 0x89;
+
+/// `8B`: `mov r64, r/m64`.
+OPC_MOV_RM: int = 0x8B;
+
+/// `8D`: `lea r64, m`.
+OPC_LEA_RM: int = 0x8D;
+
+/// `C7`: `mov r/m64, imm32`.
+OPC_MOV_RI32: int = 0xC7;
+
+/// `E8`: `call rel32`.
+OPC_CALL_REL32: int = 0xE8;
+
+/// ModRM `/5` opcode extension for `sub r/m64, imm`.
+EXT_SUB_RI: int = 5;
+
+/// 32-bit immediate byte length (`4`).
+I32_LEN: int = 4;
+
+/// `call rel32` instruction length (`5`).
+CALL_REL32_LEN: int = 5;
+
+/// `op r64, imm8` instruction tail length (`3`).
+ALU_RI8_LEN: int = 3;
+
+/// `op r64, imm32` instruction tail length (`6`).
+ALU_RI32_LEN: int = 6;
+
+/// Win64 `__chkstk` return-address displacement (`24`).
+CHKSTK_RET_DISP: int = 24;
+
+/// Win64 `__chkstk` backward probe-loop `ja rel8` displacement (`-15`).
+CHKSTK_LOOP_REL8: int = -15;
+
+// --- 2. AArch64 Opcode & Bitfield Constants ---
+
+/// Maximum AArch64 register index (`31`).
+A64_REG_MAX: int = 31;
+
+/// Maximum AArch64 condition code (`14`).
+A64_COND_MAX: int = 14;
+
+/// AArch64 condition code `HI` (unsigned `>`, `8`).
+A64_COND_HI: int = 8;
+
+/// Maximum unsigned 12-bit immediate (`4095`).
+A64_IMM12_MAX: int = 4095;
+
+/// Maximum scaled 64-bit unsigned offset (`32760`).
+A64_UIMM12_MAX_OFF: int = 32760;
+
+/// Minimum signed 7-bit scaled pair offset (`-512`).
+A64_STP_MIN_OFF: int = -512;
+
+/// Minimum signed 26-bit `BL` byte offset (`-134217728`).
+A64_BL_MIN_OFF: int = -134217728;
+
+/// Maximum signed 26-bit `BL` byte offset (`134217724`).
+A64_BL_MAX_OFF: int = 134217724;
+
+/// Minimum signed 19-bit `B.cond` byte offset (`-1048576`).
+A64_BCOND_MIN_OFF: int = -1048576;
+
+/// Maximum signed 19-bit `B.cond` byte offset (`1048572`).
+A64_BCOND_MAX_OFF: int = 1048572;
+
+/// Maximum extended-register left shift (`4`).
+A64_EXT_SHIFT_MAX: int = 4;
+
+/// Add/sub immediate shift `lsl #12`.
+A64_SHIFT_12: int = 12;
+
+/// `MOVZ`/`MOVK` halfword shift `lsl #16`.
+A64_SHIFT_16: int = 16;
+
+/// `MOVZ`/`MOVK` halfword shift `lsl #32`.
+A64_SHIFT_32: int = 32;
+
+/// `MOVZ`/`MOVK` halfword shift `lsl #48`.
+A64_SHIFT_48: int = 48;
+
+/// 4-byte AArch64 instruction alignment mask (`3`).
+A64_INSN_ALIGN_MASK: int = 3;
+
+/// Signed 7-bit immediate field mask (`0x7F`).
+A64_SIMM7_MASK: int = 0x7F;
+
+/// Canonical `RET x30` word (`0xD65F_03C0`).
+A64_ENC_RET_X30: int = 0xD65F_03C0;
+
+/// Canonical `MSR DIT, #0` word (`0xD503_40DF`).
+A64_ENC_MSR_DIT_0: int = 0xD503_40DF;
+
+/// Canonical `MSR DIT, #1` word (`0xD503_41DF`).
+A64_ENC_MSR_DIT_1: int = 0xD503_41DF;
+
+/// Base word for 64-bit `STR Xt, [Xn, #pimm]`.
+A64_BASE_STR_GP: int = 0xF900_0000;
+
+/// Base word for 64-bit `LDR Xt, [Xn, #pimm]`.
+A64_BASE_LDR_GP: int = 0xF940_0000;
+
+/// Base word for 64-bit `STR Dt, [Xn, #pimm]`.
+A64_BASE_STR_FP: int = 0xFD00_0000;
+
+/// Base word for 64-bit `LDR Dt, [Xn, #pimm]`.
+A64_BASE_LDR_FP: int = 0xFD40_0000;
+
+/// Base word for 64-bit `MOVZ Xd, #imm16, lsl #hw`.
+A64_BASE_MOVZ: int = 0xD280_0000;
+
+/// Base word for 64-bit `MOVK Xd, #imm16, lsl #hw`.
+A64_BASE_MOVK: int = 0xF280_0000;
+
+/// Base word for `BL #imm26`.
+A64_BASE_BL: int = 0x9400_0000;
+
+/// Base word for `B.cond #imm19`.
+A64_BASE_BCOND: int = 0x5400_0000;
+
+/// Base word for 64-bit `EOR Xd, Xn, Xm`.
+A64_BASE_EOR: int = 0xCA00_0000;
+
+/// Base word for 64-bit `ADD Xd/SP, Xn/SP, #imm12`.
+A64_BASE_ADD_IMM: int = 0x9100_0000;
+
+/// Base word for 64-bit `SUB Xd/SP, Xn/SP, #imm12`.
+A64_BASE_SUB_IMM: int = 0xD100_0000;
+
+/// Base word for 64-bit `SUBS Xd, Xn/SP, #imm12`.
+A64_BASE_SUBS_IMM: int = 0xF100_0000;
+
+/// Base word for 64-bit `SUB SP, SP, Xm, uxtx #shift`.
+A64_BASE_SUB_EXT_UXTX: int = 0xCB20_6000;
+
+/// Base word for 64-bit `STP Xt1, Xt2, [Xn, #simm7]!`.
+A64_BASE_STP_PRE: int = 0xA980_0000;
+
+/// Base word for 64-bit `LDP Xt1, Xt2, [Xn], #simm7`.
+A64_BASE_LDP_POST: int = 0xA8C0_0000;
+
+/// Base word for 64-bit `STP Xt1, Xt2, [Xn, #simm7]`.
+A64_BASE_STP_OFF: int = 0xA900_0000;
+
+/// Base word for 64-bit `LDP Xt1, Xt2, [Xn, #simm7]`.
+A64_BASE_LDP_OFF: int = 0xA940_0000;
+
+/// Base word for 64-bit `STP Dt1, Dt2, [Xn, #simm7]`.
+A64_BASE_STP_D_OFF: int = 0x6D00_0000;
+
+/// Base word for 64-bit `LDP Dt1, Dt2, [Xn, #simm7]`.
+A64_BASE_LDP_D_OFF: int = 0x6D40_0000;
+
+/// Top-10-bit opcode mask (`0xFFC0_0000`).
+A64_MASK_TOP10: int = 0xFFC0_0000;
+
+/// Top-9-bit opcode mask (`0xFF80_0000`).
+A64_MASK_TOP9: int = 0xFF80_0000;
+
+/// Top-6-bit opcode mask (`0xFC00_0000`).
+A64_MASK_TOP6: int = 0xFC00_0000;
+
+/// Top-8-bit opcode mask (`0xFF00_0000`).
+A64_MASK_TOP8: int = 0xFF00_0000;
+
+/// `SUB SP, SP, Xm, uxtx` opcode mask (`0xFFE0_E000`).
+A64_MASK_SUB_EXT: int = 0xFFE0_E000;
+
+/// `EOR Xd, Xn, Xm` opcode mask (`0xFFE0_FC00`).
+A64_MASK_EOR: int = 0xFFE0_FC00;
+
+/// Bit shift for `Rn` field (`5`).
+A64_SH_RN: int = 5;
+
+/// Bit shift for `imm12` field (`10`).
+A64_SH_IMM12: int = 10;
+
+/// Bit shift for `Rt2`/`Ra` field (`10`).
+A64_SH_RA: int = 10;
+
+/// Bit shift for `simm7` field (`15`).
+A64_SH_SIMM7: int = 15;
+
+/// Bit shift for `Rm` field (`16`).
+A64_SH_RM: int = 16;
+
+/// Bit shift for `MOVZ`/`MOVK` `hw` field (`21`).
+A64_SH_HW: int = 21;
+
+/// Bit shift for `ADD`/`SUB` `lsl #12` bit (`22`).
+A64_SH_IMM12_LSL: int = 22;
+
+/// Bit shift for `MSR DIT` immediate bit (`8`).
+A64_SH_DIT_IMM: int = 8;
+
+/// Width of AArch64 register field (`5`).
+A64_W_REG: int = 5;
+
+/// Width of AArch64 condition field (`4`).
+A64_W_COND: int = 4;
+
+/// Width of extended-register shift field (`3`).
+A64_W_EXT_SH: int = 3;
+
+/// Width of signed 7-bit pair offset field (`7`).
+A64_W_SIMM7: int = 7;
+
+/// Width of unsigned 12-bit immediate field (`12`).
+A64_W_IMM12: int = 12;
+
+/// Width of 16-bit immediate field (`16`).
+A64_W_IMM16: int = 16;
+
+/// Width of 19-bit `B.cond` displacement field (`19`).
+A64_W_IMM19: int = 19;
+
+/// Width of 26-bit `BL` displacement field (`26`).
+A64_W_IMM26: int = 26;
+
+/// Windows ARM64 `__chkstk` page-probe unit count (`4096 / 16 = 256`).
+CHKSTK_PAGE_UNITS: int = 256;
+
+/// Windows ARM64 `__chkstk` backward loop displacement (`-12` bytes).
+CHKSTK_LOOP_OFF: int = -12;
