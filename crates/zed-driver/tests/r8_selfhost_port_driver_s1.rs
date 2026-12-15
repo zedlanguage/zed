@@ -60,9 +60,9 @@ const SHARD1_RUST_FILES: &str = "\
     live_eval/table/promote.rs live_eval/types.rs live_eval/verify.rs live_eval/wx_page.rs";
 
 /// Self-hosted packages staged alongside `driver`.
-const STAGE_PKGS: [&str; 17] = [
-    "check", "codegen", "driver", "verify", "zir", "syntax", "resolve", "types", "domains", "diag",
-    "rt", "kernel", "num", "hash", "ds", "intern", "span",
+const STAGE_PKGS: [&str; 18] = [
+    "check", "codegen", "driver", "opt", "verify", "zir", "syntax", "resolve", "types", "domains",
+    "diag", "rt", "kernel", "num", "hash", "ds", "intern", "span",
 ];
 
 const BANNED_WORDS: &str = "go~lden se~am se~ams ga~te ga~tes ga~ted leve~rage guard~rail \

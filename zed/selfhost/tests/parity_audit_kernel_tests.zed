@@ -1,0 +1,137 @@
+//! Self-hosted parity tests for `FoldPolicy::Exact` (`kernel.reduce_exact`), `Prim::CastFloatFormat`
+//! (`kernel.prim_cast`), `PrimOp::CastFloatFormat` (`zir.prim_meta_ext`), and extended `ZirAdKind` symbolic
+//! variants (`zir.linalg_ad_meta`).
+
+import intern.interner.{interner_new};
+
+import kernel.error.{builtin_atoms_from_interner, opt_val_none};
+
+import kernel.prim_cast.{eval_prim_cast};
+
+import kernel.reduce.{fold_values_prim};
+
+import kernel.reduce_exact.{exact_sum_finish, exact_sum_new, exact_sum_push};
+
+import kernel.value_types.{val_arena_new, val_f64, val_get, val_int, val_rat};
+
+import num.float.{canon_f64_get, canon_f64_new, canon_f64_to_bits};
+
+import num.int.{int_from_zed};
+
+import num.low_float.{encode_format_tag};
+
+import num.rat.{Rat};
+
+import zir.linalg_ad_meta.{ZirAdKind, zir_ad_kind_tag};
+
+import zir.prim_meta_ext.{prim_ext_simple_meta, prim_from_ext_tag, prim_from_ext_text};
+
+/// Verifies `ExactSum` resolves catastrophic cancellation (`1e16 + 1.0 - 1e16 == 1.0`), preserves `-0.0`
+/// empty identity, and handles `+Inf`, `-Inf`, and `NaN`.
+///
+/// ## Returns
+/// `true` iff all exact superaccumulator laws hold.
+test_exact_sum_cancellation_and_specials() -> bool {
+  empty_bits = canon_f64_to_bits(exact_sum_finish(exact_sum_new()));
+  neg_zero_bits = canon_f64_to_bits(canon_f64_new(-0.0));
+  empty_ok = empty_bits == neg_zero_bits;
+  a0 = exact_sum_new();
+  a1 = exact_sum_push(a0, canon_f64_new(10000000000000000.0));
+  a2 = exact_sum_push(a1, canon_f64_new(1.0));
+  a3 = exact_sum_push(a2, canon_f64_new(-10000000000000000.0));
+  cancel_ok = canon_f64_get(exact_sum_finish(a3)) == 1.0;
+  inf_acc = exact_sum_push(
+    exact_sum_push(exact_sum_new(), canon_f64_new(1.0 / 0.0)),
+    canon_f64_new(-1.0 / 0.0),
+  );
+  inf_v = canon_f64_get(exact_sum_finish(inf_acc));
+  inf_nan_ok = inf_v != inf_v;
+  pos_inf_acc = exact_sum_push(exact_sum_push(exact_sum_new(), canon_f64_new(1.0 / 0.0)), canon_f64_new(5.0));
+  pos_inf_ok = canon_f64_get(exact_sum_finish(pos_inf_acc)) == 1.0 / 0.0;
+  empty_ok && cancel_ok && inf_nan_ok && pos_inf_ok
+}
+
+/// Verifies `fold_values_prim` with `FoldPolicy::Exact` (`#exact`) recovers `1.0` from `[1e16, 1.0, -1e16]`.
+///
+/// ## Returns
+/// `true` iff `#exact` kernel fold matches `ExactSum`.
+test_kernel_fold_policy_exact() -> bool {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  va0 = val_arena_new();
+  (va1, v0) = val_f64(va0, canon_f64_new(10000000000000000.0));
+  (va2, v1) = val_f64(va1, canon_f64_new(1.0));
+  (va3, v2) = val_f64(va2, canon_f64_new(-10000000000000000.0));
+  match fold_values_prim(va3, #add, [v0, v1, v2], opt_val_none(), #exact, atoms) {
+    #ok((va4, res)) -> match val_get(va4, res) { #f64(c) -> canon_f64_get(c) == 1.0, _ -> false },
+    #err(_) -> false,
+  }
+}
+
+/// Verifies `eval_prim_cast` with `#castFloatFormat` on `f64`, `Int`, `Rat`, and invalid tag.
+///
+/// ## Returns
+/// `true` iff all `Prim::CastFloatFormat` cases match Rust `zed-kernel`.
+test_kernel_prim_cast_float_format() -> bool {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  tag_f16_sat = encode_format_tag(#f16, #saturate);
+  va0 = val_arena_new();
+  (va1, v_f64) = val_f64(va0, canon_f64_new(70000.0));
+  (va2, v_tag) = val_int(va1, int_from_zed(tag_f16_sat));
+  (va3, v_int) = val_int(va2, int_from_zed(42));
+  (va4, v_bad_tag) = val_int(va3, int_from_zed(250));
+  f64_ok = match eval_prim_cast(va4, #castFloatFormat, [v_f64, v_tag], atoms) {
+    #ok((va_a, id)) -> match val_get(va_a, id) { #f64(c) -> canon_f64_get(c) == 65504.0, _ -> false },
+    #err(_) -> false,
+  };
+  int_ok = match eval_prim_cast(va4, #castFloatFormat, [v_int, v_tag], atoms) {
+    #ok((va_b, id)) -> match val_get(va_b, id) { #f64(c) -> canon_f64_get(c) == 42.0, _ -> false },
+    #err(_) -> false,
+  };
+  q = Rat(num: int_from_zed(3), den: int_from_zed(2));
+  (va_r, v_rat) = val_rat(va4, q);
+  rat_ok = match eval_prim_cast(va_r, #castFloatFormat, [v_rat, v_tag], atoms) {
+    #ok((va_c, id)) -> match val_get(va_c, id) { #f64(c) -> canon_f64_get(c) == 1.5, _ -> false },
+    #err(_) -> false,
+  };
+  bad_invalid = match eval_prim_cast(va4, #castFloatFormat, [v_f64, v_bad_tag], atoms) {
+    #ok((va_d, id)) -> match val_get(va_d, id) { #atom(sym, _) -> sym.raw == atoms.invalid.raw, _ -> false },
+    #err(_) -> false,
+  };
+  f64_ok && int_ok && rat_ok && bad_invalid
+}
+
+/// Verifies `PrimOp::CastFloatFormat` metadata (`tag == 123`, `"cast-float-format"`) and all 13 `ZirAdKind`
+/// tags (`1..=13`).
+///
+/// ## Returns
+/// `true` iff ZIR prim and AD metadata match Rust `zed-zir`.
+test_zir_cast_float_format_and_ad_kind_tags() -> bool {
+  meta_ok = match prim_ext_simple_meta(#castFloatFormat) {
+    #none -> false,
+    m -> m.tag == 123 && m.name == "cast-float-format",
+  };
+  from_tag_ok = match prim_from_ext_tag(123) { #castFloatFormat -> true, _ -> false };
+  from_text_ok = match prim_from_ext_text("cast-float-format") { #castFloatFormat -> true, _ -> false };
+  ad_kinds: [ZirAdKind] = [
+    #jvp,
+    #vjp,
+    #grad,
+    #hvp,
+    #symDiff,
+    #symSimplify,
+    #symExpand,
+    #symIntegral,
+    #symNnf,
+    #symAnf,
+    #symDnf,
+    #symCnf,
+    #symCollect,
+  ];
+  ad_ok = loop i {
+    initial .ad_ok = true;
+    while i < ad_kinds.len;
+    step_ok = match ad_kinds[i] { #outOfBounds -> false, k -> zir_ad_kind_tag(k) == i + 1 };
+    ad_ok' = ad_ok && step_ok;
+  }.ad_ok;
+  meta_ok && from_tag_ok && from_text_ok && ad_ok
+}

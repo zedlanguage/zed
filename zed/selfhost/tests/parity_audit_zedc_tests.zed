@@ -1,0 +1,36 @@
+//! Self-hosted parity tests for `zedc.pure_zed_cmd` (`validate_emit_obj_target`,
+//! `render_emit_obj_output_pure`) and `driver.lsp_session.completion` (`#compParameter`).
+
+import driver.lsp_session.completion.{completion_kind_as_str, completion_kind_lsp_code};
+
+import zedc.core.text.{str_contains};
+
+import zedc.pure_zed_cmd.{render_emit_obj_output_pure, validate_emit_obj_target};
+
+/// Verifies `validate_emit_obj_target` and `render_emit_obj_output_pure` (JSON & text).
+///
+/// ## Returns
+/// `true` iff object-emission target validation and rendering match Rust `zedc`.
+test_zedc_emit_obj_target_and_render() -> bool {
+  linux_ok = match validate_emit_obj_target(#x86_64Linux) {
+    #ok((fmt, ext)) -> fmt == "elf64" && ext == "o",
+    #err(_) -> false,
+  };
+  wasm_err = match validate_emit_obj_target(#wasm32Wasi) {
+    #ok(_) -> false,
+    #err(msg) -> str_contains(msg, "wasm"),
+  };
+  json_out = render_emit_obj_output_pure("out.o", "x86_64", "elf64", 1024, 512, 2, true);
+  text_out = render_emit_obj_output_pure("out.o", "x86_64", "elf64", 1024, 512, 2, false);
+  json_ok = str_contains(json_out, "\"object\"") && str_contains(json_out, "elf64");
+  text_ok = str_contains(text_out, "out.o") && str_contains(text_out, "elf64");
+  linux_ok && wasm_err && json_ok && text_ok
+}
+
+/// Verifies `driver.lsp_session.completion` (`#compParameter` -> LSP code `6`, `"parameter"`).
+///
+/// ## Returns
+/// `true` iff `#compParameter` matches Rust `zed-driver`.
+test_driver_lsp_parameter_completion() -> bool {
+  completion_kind_lsp_code(#compParameter) == 6 && completion_kind_as_str(#compParameter) == "parameter"
+}

@@ -1,7 +1,6 @@
-//! Deterministic `O(V + E)` x86-64 instruction-level superoptimization peephole pass (`Wave O5-A`).
-//!
-//! Wires Z3-proved baseline `LEA`/ALU/shift rules, tier-gated BMI1/BMI2 idioms (`ANDN`, `BLSI`, `BLSR`,
-//! `BLSMSK`, `BZHI`, `RORX`), and `@cryptosafe` DOIT `CMOVcc` into `lower.zed`. Pure (`PortCaps = []`).
+//! Deterministic `O(V + E)` x86-64 instruction-level superoptimization peephole pass (`Wave O5-A`). Wires
+//! Z3-proved baseline `LEA`/ALU/shift rules, tier-gated BMI1/BMI2 idioms (`ANDN`, `BLSI`, `BLSR`, `BLSMSK`,
+//! `BZHI`, `RORX`), and `@cryptosafe` DOIT `CMOVcc` into `lower.zed`. Pure (`PortCaps = []`).
 
 import bytes_util.{
   OP_BMI_ANDN,
@@ -48,6 +47,7 @@ import ir.{
   IR_AND,
   IR_CMP,
   IR_CONST_I64,
+  IR_FMA,
   IR_MUL,
   IR_NEG,
   IR_OR,
@@ -62,6 +62,8 @@ import ir.{
   RegAllocPlan,
   ir_is_call,
 };
+
+import isa_tiers.{FEAT_AVX, FEAT_FMA, isa_has_features};
 
 import liveness.{compute_liveness};
 
@@ -82,12 +84,7 @@ import superopt.{
   x64_lower_mul_const,
 };
 
-/// Single-pass `O(N)` constant-propagation summary over an `IrFunc` for superopt pattern matching.
-///
-/// ## Fields
-/// - [const_ok]: `1` at vreg `i` iff `fn.ops[i] == IR_CONST_I64`, else `0`.
-/// - [const_val]: Materialized 64-bit constant value at vreg `i` (`0` when non-constant).
-/// - [live_end]: Regalloc live-interval end position per vreg (guards indirect-operand fusion).
+/// Single-pass `O(N)` constant-propagation and liveness summary for x64 superopt matching.
 struct X64SuperoptAna { const_ok: [int], const_val: [int], live_end: [int], vblk: [int] }
 
 /// Builds an `O(N)` constant/liveness table for Low-ZIR [fn] in one linear pass (`RC=1`).
@@ -115,7 +112,9 @@ local is_val_avail(fn: IrFunc, ra: RegAllocPlan, ana: X64SuperoptAna, v: int, po
         while v + 1 + i < pos && ok;
         k = v + 1 + i;
         opk = gi(fn.ops, k, -1);
+        fma_c = opk == IR_FMA && !isa_has_features(fn.host_features, bitOr(FEAT_AVX, FEAT_FMA));
         if ir_is_call(opk)
+          || fma_c
           || opk == IR_WIPE && gi(fn.a0, k, -1) == v
           || r >= 0 && gi(ra.vreg_reg, k, -1) == r
           || sp >= 0 && gi(ra.vreg_spill, k, -1) == sp {

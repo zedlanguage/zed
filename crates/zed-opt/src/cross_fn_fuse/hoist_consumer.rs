@@ -287,6 +287,7 @@ fn build_consumer_body_plan(
             j_param,
             disallowed: &disallowed,
             cons_subtree: &cons_subtree,
+            dead_guard_regs: [hdr.br_zero, hdr.br_run],
         },
         &mut acc_slots,
     )?;
