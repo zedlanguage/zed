@@ -132,10 +132,12 @@ pow2_f64(exp: int) -> f64 {
   lp.acc
 }
 
-/// Full-range deterministic IEEE-754 `exp` of [x] over finite `f64` (`[-745.14, 709.78]`).
+/// Full-range deterministic IEEE-754 `exp` of [x] over finite `f64` (`[-745.14, 709.782712893384]`).
 exp_det_f64(x: f64) -> f64 {
-  if !(x == x) { x } else if x > 709.78 { 1e308 * 1e308 } else if x < -745.14 { 0.0 } else {
+  if !(x == x) { x } else if x > 709.782712893384 { 1e308 * 1e308 } else if x < -745.14 { 0.0 } else {
     ln2 = 0.6931471805599453;
+    ln2_hi = 0.6931471803691238;
+    ln2_lo = 1.9082149292705877e-10;
     half_ln2 = 0.34657359027997264;
     red = loop step {
       initial .r = x;
@@ -151,7 +153,8 @@ exp_det_f64(x: f64) -> f64 {
       bit' = bit div 2;
       bit_f' = bit_f * 0.5;
     };
-    r = red.r;
+    kf = f64(red.k);
+    r = x - kf * ln2_hi - kf * ln2_lo;
     p = 1.0
       + r
         * (1.0

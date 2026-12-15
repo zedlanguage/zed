@@ -218,7 +218,7 @@ To avoid ambiguous informal naming (`"bf8"`), Zed names every floating-point car
 | `f6e2m3` (`MXFP6`) | 1 / 2 / 3 | 6 | 1 | $\pm 7.5$ ($`\times 2^{\pm 127}`$ w/ `e8m0`) | No Inf, no NaN (`None`) | OCP MX v1.0 FP6 ($`k=32`$, `e8m0`, 6.25 eff. bits); packed via `pack_fp6_slice` |
 | `f6e3m2` (`MXFP6`) | 1 / 3 / 2 | 6 | 3 | $\pm 28$ ($`\times 2^{\pm 127}`$ w/ `e8m0`) | No Inf, no NaN (`None`) | OCP MX v1.0 FP6 ($`k=32`$, `e8m0`, 6.25 eff. bits); wider exponent than `f6e2m3` |
 | `f4e2m1` (`MXFP4` / `NVFP4`) | 1 / 2 / 1 | 4 | 1 | $\pm 6$ (scaled w/ `e8m0` or `f8e4m3fn`+`f32`) | No Inf, no NaN (`None`) | OCP MX v1.0 ($`k=32`$, 4.25 bits) & Blackwell `NVFP4` ($`k=16`$, 4.50 bits); packed via `pack_fp4_slice` |
-| `e8m0` (alias `f8e8m0`, OCP MX block scale) | 0 / 8 / 0 | 8 | 127 | $2^{-127}$ to $2^{127}$ | No Inf; `0xff` = NaN (`ScaleAllOnes0xFF`) | Pure-exponent unsigned shared block-scale carrier for `MXFP4`/`MXFP6`/`MXFP8` |
+| `e8m0` (OCP MX block scale) | 0 / 8 / 0 | 8 | 127 | $2^{-127}$ to $2^{127}$ | No Inf; `0xff` = NaN (`ScaleAllOnes0xFF`) | Pure-exponent unsigned shared block-scale carrier for `MXFP4`/`MXFP6`/`MXFP8` |
 
 **Static `storageOnly` carrier guard (normative):** Every quantized carrier in `Quant(...)` is classified statically as either **compute-capable** or **`storageOnly`**. Sub-byte and scale-only carriers (`f4e2m1`, `f6e2m3`, `f6e3m2`, `e8m0`, `i1`, `t1_58`, `i2`..`i7`, `u1`..`u7`) carry `storageOnly = true`: direct scalar/elementwise arithmetic (`+`, `-`, `*`, `/`) on `storageOnly` values is a static compile-time rejection offering explicit dequantization (`f32(x)`, `f16(x)`) or fused quantized `matmul`/dot lowering as repairs — preventing accidental slow scalar emulation or silent precision loss.
 

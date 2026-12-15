@@ -19,7 +19,7 @@ const SPEC_DIAG_3: &str =
 const SPEC_COST_1: &str = "design/04-type-system-and-verification/06-contracts-and-proofs.md §6.1";
 const SPEC_COST_2: &str = "design/04-type-system-and-verification/06-contracts-and-proofs.md §6.2";
 const SPEC_CRYPTO_3: &str =
-    "design/04-type-system-and-verification/04-facets-units-and-security.md §7.3";
+    "design/04-type-system-and-verification/04-facets-units-and-security-part2.md §7.3";
 const SPEC_THEORY_2: &str = "design/04-type-system-and-verification/01-set-theoretic-types.md §8.2";
 const SPEC_OBL_1: &str = "design/04-type-system-and-verification/06-contracts-and-proofs.md §1.1";
 const SPEC_HOLES: &str = "design/04-type-system-and-verification/06-contracts-and-proofs.md §4.4";
@@ -31,7 +31,8 @@ const SPEC_FFI_1: &str = "design/05-compilation-and-runtime/06-ffi-and-interoper
 const SPEC_FFI_2: &str = "design/05-compilation-and-runtime/06-ffi-and-interoperability.md §2.1";
 const SPEC_FFI_4: &str = "design/05-compilation-and-runtime/06-ffi-and-interoperability.md §4.1";
 const SPEC_FIXED: &str = "design/04-type-system-and-verification/05-numerics-and-approx.md §5";
-const SPEC_FIX: &str = "design/03-core-calculus-and-semantics/04-generations-and-recursion.md §4.6";
+const SPEC_FIX: &str =
+    "design/03-core-calculus-and-semantics/04-generations-and-recursion-part2.md §4.6";
 const SPEC_TEST: &str = "design/06-tooling-and-architecture/01-tooling-and-ide.md §1.2";
 
 pub(crate) const RULES_PART5: &[RuleExplain] = &[

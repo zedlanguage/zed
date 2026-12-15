@@ -152,17 +152,19 @@ quic_encode_long_packet(
       dcid.len,
     ];
     p1 = http_append_bytes(http_append_bytes(p0, dcid).push(scid.len), scid);
-    p2 = if pkt_type == QUIC_PKT_INITIAL {
+    match if pkt_type == QUIC_PKT_INITIAL {
       match quic_append_varint(p1, token.len) {
-        #quicVarintOverflow -> [],
+        #quicVarintOverflow -> #quicProtocolError,
         tk -> http_append_bytes(tk, token),
       }
-    } else { p1 };
-    if pkt_type == QUIC_PKT_RETRY { http_append_bytes(p2, payload) } else {
-      match quic_append_varint(p2, pn_len + payload.len) {
-        #quicVarintOverflow -> #quicProtocolError,
-        p3 -> http_append_bytes(q_append_pn(p3, packet_num, pn_len), payload),
-      }
+    } else { p1 } {
+      #quicProtocolError -> #quicProtocolError,
+      hdr -> if pkt_type == QUIC_PKT_RETRY { http_append_bytes(hdr, payload) } else {
+        match quic_append_varint(hdr, pn_len + payload.len) {
+          #quicVarintOverflow -> #quicProtocolError,
+          p3 -> http_append_bytes(q_append_pn(p3, packet_num, pn_len), payload),
+        }
+      },
     }
   }
 }
@@ -376,7 +378,9 @@ local q_decode_ack(buf: [int], off: int, ft: int) -> QuicFrameOut | #incomplete 
         #incomplete -> #incomplete,
         rc -> match quic_decode_varint(buf, rc.next_off) {
           #incomplete -> #incomplete,
-          fr -> {
+          fr -> if fr.value > lg.value { #quicProtocolError } else if rc.value > buf.len {
+            #incomplete
+          } else {
             extra = rc.value * 2 + (if ft == 0x03 then 3 else 0);
             end_p = q_skip_varints(buf, fr.next_off, extra);
             if end_p < 0 { #incomplete } else {
