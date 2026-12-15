@@ -266,7 +266,7 @@ struct Cli { target: Utf8String | #none, device: DeviceArgs, wasi: bool, standal
 ///
 /// ## Returns
 /// Corresponding `SyntaxMode`.
-syntax_mode_flag(dot_assign: bool) -> SyntaxMode = if dot_assign then #dotAssign else #legacy;
+syntax_mode_flag(_dot_assign: bool) -> SyntaxMode = #dotAssign;
 
 /// Resolves a CLI subcommand name to its [SubcommandKind] in `O(1)` time with zero heap allocation.
 ///

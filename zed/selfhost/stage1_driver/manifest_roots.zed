@@ -36,6 +36,9 @@ local ASCII_EQ = 61;
 /// ASCII left-bracket byte (`'['`).
 local ASCII_LBRACKET = 91;
 
+/// ASCII backslash byte (`'\\'`).
+local ASCII_BSLASH = 92;
+
 /// ASCII left-brace byte (`'{'`).
 local ASCII_LBRACE = 123;
 
@@ -162,7 +165,9 @@ local strip_manifest_comment(line: Utf8String) -> Utf8String {
     initial .stop = n;
     while i < n && stop == n;
     b = line.byte_at(i) else #outOfBounds -> 0;
-    if b == ASCII_DQUOTE {
+    if in_q && b == ASCII_BSLASH && i + 1 < n {
+      i' = i + 2;
+    } else if b == ASCII_DQUOTE {
       in_q' = !in_q;
       i' = i + 1;
     } else if !in_q

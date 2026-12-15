@@ -11,7 +11,7 @@ import zedc.inspect_commands.{ExplainArgs, InspectArgs, MemArgs, SizeArgs, Targe
 
 import zedc.rewrite_commands.{RewriteArgs, default_mem_limit_bytes, default_work_limit};
 
-import zedc.zedc_lib_parse_tools.{cli_need_val, parse_file_json_dot};
+import zedc.zedc_lib_parse_tools.{cli_is_flag, cli_need_val, parse_file_json_dot};
 
 import zedc.zedc_lib_types.{Command};
 
@@ -100,6 +100,8 @@ local parse_inspect_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
           };
         },
       };
+    } else if cli_is_flag(tok) {
+      err' = "unknown `inspect` flag `" ++ tok ++ "`";
     } else {
       file' = tok;
       i' = i + 1;
@@ -165,7 +167,7 @@ local step_rewrite_tok(s: RewriteScan, args: [Utf8String], i: int) -> #ok((Rewri
         },
       },
     }
-  } else {
+  } else if cli_is_flag(tok) { #err("unknown `rewrite` flag `" ++ tok ++ "`") } else {
     next = match s.target { #none -> s with { target = tok }, _ -> s with { file = tok } };
     #ok((next, i + 1))
   }

@@ -45,9 +45,9 @@ local json_escape_str(raw: Utf8String) -> Utf8String {
     initial .out = "";
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
-    esc = if b == 34 { "\"" } else if b == 92 { "\\" } else if b == 10 { "\n" } else if b == 13 {
-      "\r"
-    } else if b == 9 { "\t" } else { "" };
+    esc = if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 10 { "\\n" } else if b == 13 {
+      "\\r"
+    } else if b == 9 { "\\t" } else { "" };
     if esc.byte_len > 0 {
       chunk = str_from_bytes(bs.slice(seg_start, i)) else #badEncoding -> "";
       out' = out ++ chunk ++ esc;
@@ -61,35 +61,18 @@ local json_escape_str(raw: Utf8String) -> Utf8String {
   }
 }
 
-/// Formats an unsigned exit code (`0..=255`) as ASCII decimal digits.
-local exit_code_dec(code: int[0..=255]) -> Utf8String {
-  digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
-  d0 = digits[code mod 10];
-  if code < 10 { d0 } else if code < 100 {
-    d1 = digits[code div 10];
-    d1 ++ d0
-  } else {
-    d2 = digits[code div 100];
-    d1 = digits[code div 10 mod 10];
-    d2 ++ d1 ++ d0
-  }
-}
-
 /// Formats an error outcome in plain text or deterministic `zedc.error.v1` JSON.
 format_cli_error(code: int[0..=255], msg: Utf8String, wants_json: bool) -> CliOutcome {
   if wants_json {
-    code_s = exit_code_dec(code);
-    body = "{\"schema\":\"zedc.error.v1\",\"exit_code\":"
-      ++ code_s
-      ++ ",\"error\":\""
-      ++ json_escape_str(msg)
-      ++ "\"}";
+    body = "{\"schema\":\"zedc.error.v1\",\"error\":\"" ++ json_escape_str(msg) ++ "\"}";
     CliOutcome(exit_code: code, stdout: "", stderr: body)
   } else { CliOutcome(exit_code: code, stdout: "", stderr: "Error: " ++ msg) }
 }
 
 /// Renders an [OptTier] as a canonical string.
 local opt_tier_str(o: OptTier) -> Utf8String = match o {
+  #off -> "off",
+  #debug -> "debug",
   #fast -> "fast",
   #speed -> "speed",
   #release -> "release",
@@ -336,4 +319,19 @@ test_cli_negative_controls_fail_closed() -> bool {
     && dispatch_cli(["zedc", "build", "--wasi", "--standalone", "a.zed"]).exit_code == 2
     && dispatch_cli(["zedc", "build", "--output-mode", "bogus", "a.zed"]).exit_code == 2;
   e1 && e2 && e3 && e4 && e5 && e6 && e7 && e8
+}
+
+/// Regression test for JSON escaping, `zedc.error.v1` schema, `--flag=val`, `--opt off|debug`,
+/// `--output-mode exit-code`, and `-h`/`--help` parity.
+test_cli_parity_regressions() -> bool {
+  jerr = format_cli_error(2, "bad \"x\"\\y\nz", true);
+  ok_json = jerr.exit_code == 2
+    && jerr.stderr == "{\"schema\":\"zedc.error.v1\",\"error\":\"bad \\\"x\\\"\\\\y\\nz\"}";
+  ok_eq = dispatch_cli(
+    ["zedc", "build", "--opt=off", "--output-mode=exit-code", "--target=wasi", "a.zed"],
+  ).exit_code
+    == 0
+    && dispatch_cli(["zedc", "check", "--opt=debug", "a.zed"]).exit_code == 0;
+  ok_help = dispatch_cli(["zedc", "--help"]).exit_code == 0 && dispatch_cli(["zedc", "-h"]).exit_code == 0;
+  ok_json && ok_eq && ok_help
 }
