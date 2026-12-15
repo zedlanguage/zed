@@ -67,7 +67,6 @@ main() -> int {
   v
 }
 ```
-
 ```zed
 // ✗ Rejected (exact diagnostics):
 main() -> int { local x = 1; x }                                       // ✗ E_RETIRED_LOCAL_BINDING
@@ -135,7 +134,6 @@ main() -> int {
   sign_bucket(-3) + r.a + r.b + n + k
 }
 ```
-
 ```zed
 // ✗ Rejected (exact diagnostics):
 main() -> int = if true then 1;                                              // ✗ E_IF_THEN_MISSING_ELSE
@@ -251,7 +249,6 @@ logic_code(op: LogicOp) -> int = A64_LOGIC[op];
 
 main() -> int = logic_code(#orn) + (if is_frame_reg(A64_REG[#sp]) then 10 else 0);
 ```
-
 ```zed
 // ✓ IDIOMATIC: bounded `int[0..=15]` + total Unicode scalar `from_codepoint` (zero error union!)
 my_hex(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
@@ -264,7 +261,6 @@ format_byte(b: int[0..=255]) -> Utf8String = my_hex(shr(b, 4)) ++ my_hex(bitAnd(
 
 format_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
 ```
-
 ```zed
 // Closed 3-value domain: exhaustive `match` needs zero `_ ->` catch-all.
 type Tri = int[-1..=1];

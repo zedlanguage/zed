@@ -13,7 +13,7 @@ Zed `v0.0.1` is the first multi-platform release of the bootstrapped Zed compile
 
 ## 1. Distribution Artifacts (7 Targets + `SHA256SUMS.txt`)
 
-Every release artifact is built and natively self-tested (`zedc check --deny-warnings` and `zedc test --no-cache` across the full pure-Zed test suite — `zed/tests/` including all 15 pure-Zed selfhost verification suites, top-level `zed/tests/*.zed` and `zed/tests/pure_zed_gap_closure/*.zed` suites, the `selfhost_bench_suite` benchmarks, `zed/backend/*/*test*.zed`, and `zed/lib/**/*test*.zed` including `zed/lib/arch/arch_test.zed` — plus `stage2 == stage3` fixpoint verification on Linux `x86_64` and `wasm-validate` + live `wasmtime` execution for `wasm32-wasi`) on its target platform before publication:
+Every release artifact is built and natively self-tested (`zedc check --deny-warnings` and `zedc test --no-cache` across the full pure-Zed test suite — `zed/tests/` including all 15 pure-Zed selfhost verification suites, top-level `zed/tests/*.zed`, `zed/tests/pure_zed_gap_closure/*.zed`, and `zed/tests/pure_zed_pre_retire_parity/*.zed` suites, the `selfhost_bench_suite` benchmarks, `zed/backend/*/*test*.zed`, and `zed/lib/**/*test*.zed` including `zed/lib/arch/arch_test.zed` — plus `stage2 == stage3` fixpoint verification on Linux `x86_64` and `wasm-validate` + live `wasmtime` execution for `wasm32-wasi`) on its target platform before publication:
 
 | # | Target | Artifact | Format & ABI |
 | --- | --- | --- | --- |
