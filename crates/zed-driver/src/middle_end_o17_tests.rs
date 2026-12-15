@@ -391,9 +391,8 @@ fn middle_end_and_pure_zed_cache_error_propagation_edges() -> TestRes {
         .is_err()
     );
 
-    // Trigger run_reactive_and_stream_passes Err (line 479) and run_egraph_and_fusion_passes
-    // propagation in optimize_residual_inner (line 389) via an invalid zero-delay StreamPlan
-    // cycle on an otherwise valid ZirModule.
+    // Trigger run_reactive_and_stream_passes Err (line 479) directly via an invalid
+    // zero-delay StreamPlan cycle on an otherwise valid ZirModule (bypassing optimize_and_check).
     let mut bad_sp = residual_of(&unit)?;
     bad_sp.stream_plans.push(zed_zir::StreamPlan {
         stages: vec![zed_zir::StreamStage {
@@ -411,8 +410,20 @@ fn middle_end_and_pure_zed_cache_error_propagation_edges() -> TestRes {
         }],
         outputs: vec![zed_zir::StreamStageId(0)],
     });
+    let mut rc_sp = zed_zir::plan_module_rc(&bad_sp)?;
+    let mut rep_sp = MiddleEndReport::default();
+    let sp_err = run_egraph_and_fusion_passes(
+        &mut bad_sp,
+        &mut rc_sp,
+        &unit.interner,
+        &sched,
+        false,
+        &mut rep_sp,
+    )
+    .expect_err("invalid stream plan cycle must fail in run_reactive_and_stream_passes");
     assert!(
-        optimize_residual_with_certs(&bad_sp, &unit.interner, MiddleEndLevel::Release).is_err()
+        sp_err.to_string().contains("stream-fuse pass failed"),
+        "{sp_err}"
     );
 
     // Trigger cache.rs error-propagation & edge regions (including read_dir Err on regular files).
