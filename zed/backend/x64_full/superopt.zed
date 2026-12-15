@@ -13,6 +13,7 @@ import encode.{encode_inst};
 import encode_simd.{calc_modrm_rr, push_opt_rex, reg_ok};
 
 import inst.{
+  REG_RSP,
   CC_A,
   CC_BE,
   CC_E,
@@ -38,6 +39,41 @@ import inst.{
   mk_inst,
   inst_ri,
   inst_rr,
+};
+
+import x64_enc_consts.{
+  BYTE_MASK,
+  I32_MIN,
+  MODRM_EXT_BLSR,
+  MODRM_EXT_CALL,
+  MODRM_EXT_NEG,
+  MODRM_MOD_DISP32,
+  MODRM_MOD_DISP8,
+  MODRM_REG_STEP,
+  MODRM_RM_RIP,
+  MODRM_RM_SIB,
+  REG4_MASK,
+  REG_HI_SHIFT,
+  REG_LOW3_MASK,
+  REX_W_BYTE,
+  SHIFT_MASK_64,
+  SIB_INDEX_NONE,
+  SIB_SCALE_MAX,
+  SIB_SCALE_STEP,
+  U32_MAX,
+  VEX3_BYTE,
+  VEX_BIT5,
+  VEX_BIT6,
+  VEX_BIT7,
+  VEX_MAP_0F38,
+  VEX_MAP_0F3A,
+  VEX_PP_F2,
+  VEX_PP_NONE,
+  X64_BMI_OPC_ANDN,
+  X64_BMI_OPC_BZHI,
+  X64_BMI_OPC_GRP,
+  X64_BMI_OPC_RORX,
+  X64_OPC_LEA,
 };
 
 import isa_tiers.{
@@ -85,19 +121,21 @@ x64_encode_lea_sib(dst: int, base: int, index: int, scale: int, disp: int) -> [i
   bad = !reg_ok(dst)
     || !reg_ok(base)
     || !reg_ok(index)
-    || index == 4
+    || index == SIB_INDEX_NONE
     || scale < 0
-    || scale > 3
+    || scale > SIB_SCALE_MAX
     || !fits_i32(disp);
   if bad { #invalidInst } else {
-    reg3 = bitAnd(dst, 7);
-    base3 = bitAnd(base, 7);
-    idx3 = bitAnd(index, 7);
-    sib = scale * 64 + idx3 * 8 + base3;
-    b0 = push_opt_rex([], 1, dst, index, base, true).push(141);
-    if disp == 0 && base3 != 5 { b0.push(reg3 * 8 + 4).push(sib) } else if fits_i8(disp) {
-      b0.push(64 + reg3 * 8 + 4).push(sib).push(bitAnd(disp, 255))
-    } else { push_u32(b0.push(128 + reg3 * 8 + 4).push(sib), disp) }
+    reg3 = bitAnd(dst, REG_LOW3_MASK);
+    base3 = bitAnd(base, REG_LOW3_MASK);
+    idx3 = bitAnd(index, REG_LOW3_MASK);
+    sib = scale * SIB_SCALE_STEP + idx3 * MODRM_REG_STEP + base3;
+    b0 = push_opt_rex([], 1, dst, index, base, true).push(X64_OPC_LEA);
+    if disp == 0 && base3 != MODRM_RM_RIP {
+      b0.push(reg3 * MODRM_REG_STEP + MODRM_RM_SIB).push(sib)
+    } else if fits_i8(disp) {
+      b0.push(MODRM_MOD_DISP8 + reg3 * MODRM_REG_STEP + MODRM_RM_SIB).push(sib).push(bitAnd(disp, BYTE_MASK))
+    } else { push_u32(b0.push(MODRM_MOD_DISP32 + reg3 * MODRM_REG_STEP + MODRM_RM_SIB).push(sib), disp) }
   }
 }
 
@@ -140,7 +178,7 @@ local emit_lea2(dst: int, src: int, s1: int, mode2: int, arg2: int) -> [int] | #
 /// ## Returns
 /// Encoded x86-64 machine bytes, or `#noMatch` / `#invalidInst`.
 x64_lower_mul_const(dst: int, src: int, c: int) -> [int] | #noMatch | #invalidInst {
-  if !reg_ok(dst) || !reg_ok(src) || dst == 4 || src == 4 { #noMatch } else if c == 2 {
+  if !reg_ok(dst) || !reg_ok(src) || dst == REG_RSP || src == REG_RSP { #noMatch } else if c == 2 {
     x64_encode_lea_sib(dst, src, src, 0, 0)
   } else if c == 3 { x64_encode_lea_sib(dst, src, src, 1, 0) } else if c == 5 {
     x64_encode_lea_sib(dst, src, src, 2, 0)
@@ -174,18 +212,21 @@ x64_lower_mul_const(dst: int, src: int, c: int) -> [int] | #noMatch | #invalidIn
 /// ## Returns
 /// Single-instruction `LEA` bytes, or `#noMatch` / `#invalidInst`.
 x64_lower_add3(dst: int, a: int, b: int, disp: int) -> [int] | #noMatch | #invalidInst {
-  if !reg_ok(dst) || !reg_ok(a) || !reg_ok(b) || !fits_i32(disp) || a == 4 && b == 4 { #noMatch } else if b
-    == 4 { x64_encode_lea_sib(dst, b, a, 0, disp) } else { x64_encode_lea_sib(dst, a, b, 0, disp) }
+  if !reg_ok(dst) || !reg_ok(a) || !reg_ok(b) || !fits_i32(disp) || a == REG_RSP && b == REG_RSP {
+    #noMatch
+  } else if b == REG_RSP { x64_encode_lea_sib(dst, b, a, 0, disp) } else {
+    x64_encode_lea_sib(dst, a, b, 0, disp)
+  }
 }
 
 /// Emits a 3-byte VEX (`0xC4`) prefix for 64-bit BMI1/BMI2 GPR instructions (`W=1, L=0`).
 local emit_vex3_gpr(reg: int, vvvv: int, rm: int, map: int, pp: int) -> [int] {
-  r_inv = 1 - shr(reg, 3);
-  b_inv = 1 - shr(rm, 3);
-  v_inv = 15 - bitAnd(vvvv, 15);
-  p1 = r_inv * 128 + 64 + b_inv * 32 + map;
-  p2 = 128 + v_inv * 8 + pp;
-  [196, p1, p2]
+  r_inv = 1 - shr(reg, REG_HI_SHIFT);
+  b_inv = 1 - shr(rm, REG_HI_SHIFT);
+  v_inv = REG4_MASK - bitAnd(vvvv, REG4_MASK);
+  p1 = r_inv * VEX_BIT7 + VEX_BIT6 + b_inv * VEX_BIT5 + map;
+  p2 = VEX_BIT7 + v_inv * MODRM_REG_STEP + pp;
+  [VEX3_BYTE, p1, p2]
 }
 
 /// Encodes a Z3-proved 1-instruction BMI1/BMI2 bit-idiom, strictly gated by [host_mask].
@@ -209,15 +250,20 @@ x64_lower_bmi_idiom(host_mask: int, kind: int, dst: int, a: int, b: int, imm: in
     dst,
   )
     || !reg_ok(a) { #invalidInst } else if kind == BMI_ANDN {
-    if !reg_ok(b) then #invalidInst else emit_vex3_gpr(dst, a, b, 2, 0).push(242).push(calc_modrm_rr(dst, b))
+    if !reg_ok(b) then #invalidInst else emit_vex3_gpr(dst, a, b, VEX_MAP_0F38, VEX_PP_NONE)
+      .push(X64_BMI_OPC_ANDN)
+      .push(calc_modrm_rr(dst, b))
   } else if kind == BMI_BLSI || kind == BMI_BLSR || kind == BMI_BLSMSK {
-    ext = if kind == BMI_BLSI then 3 else if kind == BMI_BLSR then 1 else 2;
-    emit_vex3_gpr(0, dst, a, 2, 0).push(243).push(calc_modrm_rr(ext, a))
+    ext = if kind == BMI_BLSI then MODRM_EXT_NEG else if kind
+      == BMI_BLSR then MODRM_EXT_BLSR else MODRM_EXT_CALL;
+    emit_vex3_gpr(0, dst, a, VEX_MAP_0F38, VEX_PP_NONE).push(X64_BMI_OPC_GRP).push(calc_modrm_rr(ext, a))
   } else if kind == BMI_BZHI {
-    if !reg_ok(b) then #invalidInst else emit_vex3_gpr(dst, b, a, 2, 0).push(245).push(calc_modrm_rr(dst, a))
+    if !reg_ok(b) then #invalidInst else emit_vex3_gpr(dst, b, a, VEX_MAP_0F38, VEX_PP_NONE)
+      .push(X64_BMI_OPC_BZHI)
+      .push(calc_modrm_rr(dst, a))
   } else {
-    if imm < 0 || imm > 63 then #invalidInst else emit_vex3_gpr(dst, 0, a, 3, 3)
-      .push(240)
+    if imm < 0 || imm > SHIFT_MASK_64 then #invalidInst else emit_vex3_gpr(dst, 0, a, VEX_MAP_0F3A, VEX_PP_F2)
+      .push(X64_BMI_OPC_RORX)
       .push(calc_modrm_rr(dst, a))
       .push(imm)
   }
@@ -280,7 +326,7 @@ x64_lower_doit_abs(dst: int, src: int) -> [X64Inst] = [
 /// 4 DOIT-safe `X64Inst`s.
 x64_lower_doit_abs_mask(dst: int, tmp: int) -> [X64Inst] = [
   inst_rr(OP_MOV_RR, tmp, dst),
-  inst_ri(OP_SAR_RI, tmp, 63),
+  inst_ri(OP_SAR_RI, tmp, SHIFT_MASK_64),
   inst_rr(OP_XOR_RR, dst, tmp),
   inst_rr(OP_SUB_RR, dst, tmp),
 ];
@@ -367,8 +413,8 @@ x64_lower_doit_avg_floor(dst: int, a: int, b: int, tmp: int) -> [X64Inst] = [
 
 test_x64_part_c_mov_eax_imm32_unsigned_fix() -> bool {
   neg_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, -1)) { #invalidInst -> true, _ -> false };
-  min_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, -2147483648)) { #invalidInst -> true, _ -> false };
-  hi_val = 2147483648;
+  min_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, I32_MIN)) { #invalidInst -> true, _ -> false };
+  hi_val = -I32_MIN;
   hi_ok = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, hi_val)) {
     #invalidInst -> false,
     bs -> match decode_inst(bs, 0) {
@@ -376,7 +422,7 @@ test_x64_part_c_mov_eax_imm32_unsigned_fix() -> bool {
       dr -> dr.inst.op == OP_MOV_EAX_IMM32 && dr.inst.imm == hi_val && dr.next_off == 5,
     },
   };
-  max_u32 = 4294967295;
+  max_u32 = U32_MAX;
   max_ok = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, max_u32)) {
     #invalidInst -> false,
     bs -> match decode_inst(bs, 0) {
@@ -387,6 +433,14 @@ test_x64_part_c_mov_eax_imm32_unsigned_fix() -> bool {
   neg_rej && min_rej && hi_ok && max_ok && fits_u32(max_u32) && !fits_u32(-1)
 }
 
+/// Returns `true` iff a byte-emission result succeeded with exact byte length [n].
+local bytes_len_is(r: [int] | #noMatch | #invalidInst | #unsupportedIsa, n: int) -> bool = match r {
+  #noMatch -> false,
+  #invalidInst -> false,
+  #unsupportedIsa -> false,
+  bs -> bs.len == n,
+};
+
 /// Tests Z3-proved 1-to-2 instruction `LEA` multiply-by-constant and 3-operand `LEA` add + negative controls.
 test_x64_lea_superopt_and_negative_controls() -> bool {
   // *3: 48 8D 04 40 (REX.W=0x48, 0x8D, ModRM=0x04, SIB=0x40)
@@ -394,31 +448,21 @@ test_x64_lea_superopt_and_negative_controls() -> bool {
     #noMatch -> false,
     #invalidInst -> false,
     bs -> bs.len == 4
-      && (bs[0] else #outOfBounds -> -1) == 72
-      && (bs[1] else #outOfBounds -> -1) == 141
-      && (bs[2] else #outOfBounds -> -1) == 4
-      && (bs[3] else #outOfBounds -> -1) == 64,
+      && (bs[0] else #outOfBounds -> -1) == REX_W_BYTE
+      && (bs[1] else #outOfBounds -> -1) == X64_OPC_LEA
+      && (bs[2] else #outOfBounds -> -1) == MODRM_RM_SIB
+      && (bs[3] else #outOfBounds -> -1) == SIB_SCALE_STEP,
   };
-  // *45: 2 LEAs (8 bytes total for rax)
-  m45_ok = match x64_lower_mul_const(0, 0, 45) {
-    #noMatch -> false,
-    #invalidInst -> false,
-    bs -> bs.len == 8,
-  };
-  // Negative control: unsupported constant *7 -> #noMatch
+  m45_ok = bytes_len_is(x64_lower_mul_const(0, 0, 45), 8);
   m7_rej = match x64_lower_mul_const(0, 0, 7) { #noMatch -> true, _ -> false };
-  // Negative control: RSP (4) as SIB index -> #noMatch
-  rsp_rej = match x64_lower_mul_const(0, 4, 3) { #noMatch -> true, _ -> false };
-  // 3-op add with RSP in b commutes cleanly to base=RSP
-  add3_ok = match x64_lower_add3(0, 1, 4, 16) { #noMatch -> false, #invalidInst -> false, bs -> bs.len == 5 };
-  // Negative control: both addends RSP -> #noMatch
-  add3_rej = match x64_lower_add3(0, 4, 4, 16) { #noMatch -> true, _ -> false };
+  rsp_rej = match x64_lower_mul_const(0, REG_RSP, 3) { #noMatch -> true, _ -> false };
+  add3_ok = bytes_len_is(x64_lower_add3(0, 1, REG_RSP, 16), 5);
+  add3_rej = match x64_lower_add3(0, REG_RSP, REG_RSP, 16) { #noMatch -> true, _ -> false };
   m3_ok && m45_ok && m7_rej && rsp_rej && add3_ok && add3_rej
 }
 
 /// Tests BMI1/BMI2 gating and Intel DOIT `@cryptosafe` branchless `min`/`max`/`abs`/`clamp` sequences.
 test_x64_bmi_and_doit_superopt() -> bool {
-  // Baseline CPU lacks BMI1/BMI2 -> must fail closed with #unsupportedIsa
   no_bmi1 = match x64_lower_bmi_idiom(TIER_BASELINE_MASK, BMI_ANDN, 0, 1, 2, 0) {
     #unsupportedIsa -> true,
     _ -> false,
@@ -427,23 +471,9 @@ test_x64_bmi_and_doit_superopt() -> bool {
     #unsupportedIsa -> true,
     _ -> false,
   };
-  // v3+ CPU supports BMI1/BMI2 -> emits 1-instruction VEX bytes
-  has_andn = match x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_ANDN, 0, 1, 2, 0) {
-    #unsupportedIsa -> false,
-    #invalidInst -> false,
-    bs -> bs.len == 5,
-  };
-  has_blsr = match x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_BLSR, 0, 1, 0, 0) {
-    #unsupportedIsa -> false,
-    #invalidInst -> false,
-    bs -> bs.len == 5,
-  };
-  has_rorx = match x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_RORX, 0, 1, 0, 13) {
-    #unsupportedIsa -> false,
-    #invalidInst -> false,
-    bs -> bs.len == 6,
-  };
-  // Negative control: RORX shift >= 64 -> #invalidInst
+  has_andn = bytes_len_is(x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_ANDN, 0, 1, 2, 0), 5);
+  has_blsr = bytes_len_is(x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_BLSR, 0, 1, 0, 0), 5);
+  has_rorx = bytes_len_is(x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_RORX, 0, 1, 0, 13), 6);
   bad_rorx = match x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_RORX, 0, 1, 0, 64) {
     #invalidInst -> true,
     _ -> false,

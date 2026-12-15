@@ -33,6 +33,16 @@ import ir.{
 
 import isa_tiers.{TIER_BASELINE_MASK};
 
+/// Symbol table index of `zed_sum8` in the multi-function suite.
+local SYM_SUM8 = 5;
+
+/// Builds a uniform `TY_I64` type array of length [n].
+local i64_types(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(TY_I64);
+}.out;
+
 /// `zed_classify(x)`: nested `Gamma` branches (`x<0 -> -3x`, `0 -> 77`, `>10 -> x+100`, else `2x`).
 ///
 /// ## Returns
@@ -70,7 +80,7 @@ ir_classify() -> IrFunc = IrFunc(
     IR_BLOCK_PARAM,
     IR_RET,
   ],
-  types: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  types: i64_types(25),
   a0: [0, 0, 0, 2, 0, 0, 4, 7, 0, 0, 9, 0, 11, 7, 0, 0, 15, 0, 0, 7, 0, 0, 7, 0, 23],
   a1: [0, 0, 1, 1, 0, 0, 5, 0, 0, 8, 3, 0, 8, 1, 0, 14, 5, 0, 17, 2, 0, 20, 3, 0, 0],
   a2: [0, 0, CC_L, 2, 0, 0, 0, 1, 0, CC_E, 4, 0, 0, 1, 0, CC_G, 6, 0, 0, 1, 0, 0, 1, 0, 0],
@@ -104,7 +114,7 @@ ir_fact() -> IrFunc = IrFunc(
     IR_JMP,
     IR_RET,
   ],
-  types: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  types: i64_types(11),
   a0: [0, 0, 1, 0, 0, 4, 5, 3, 4, 1, 3],
   a1: [0, 0, 0, 0, 0, 0, 2, 4, 1, 2, 0],
   a2: [0, 0, 2, 0, 0, CC_LE, 3, 0, 0, 2, 0],
@@ -140,7 +150,7 @@ ir_fib() -> IrFunc = IrFunc(
     IR_JMP,
     IR_RET,
   ],
-  types: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  types: i64_types(13),
   a0: [0, 0, 0, 1, 0, 0, 0, 6, 7, 4, 6, 1, 4],
   a1: [0, 0, 0, 0, 0, 0, 0, 1, 2, 5, 2, 3, 0],
   a2: [0, 0, 0, 3, 0, 0, 0, CC_G, 3, 0, 0, 3, 0],
@@ -184,7 +194,7 @@ ir_collatz() -> IrFunc = IrFunc(
     IR_JMP,
     IR_RET,
   ],
-  types: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  types: i64_types(21),
   a0: [0, 0, 0, 0, 0, 1, 0, 0, 6, 8, 6, 10, 11, 6, 7, 1, 6, 16, 7, 1, 7],
   a1: [0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 3, 1, 3, 3, 2, 2, 4, 2, 2, 4, 0],
   a2: [0, 0, 0, 0, 0, 2, 0, 0, CC_G, 5, 0, CC_E, 4, 0, 0, 2, 0, 0, 0, 2, 0],
@@ -280,7 +290,7 @@ ir_sum8() -> IrFunc = IrFunc(
     IR_ADD,
     IR_RET,
   ],
-  types: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  types: i64_types(17),
   a0: [0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 9, 10, 11, 12, 13, 14, 15],
   a1: [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 7, 0],
   a2: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -302,8 +312,8 @@ ir_caller8() -> IrFunc = IrFunc(
   block_start: [0],
   block_len: [11],
   ops: [IR_PARAM, IR_CONST_I64, IR_ADD, IR_ADD, IR_ADD, IR_ADD, IR_ADD, IR_ADD, IR_ADD, IR_CALL, IR_RET],
-  types: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-  a0: [0, 0, 0, 2, 3, 4, 5, 6, 7, 5, 9],
+  types: i64_types(11),
+  a0: [0, 0, 0, 2, 3, 4, 5, 6, 7, SYM_SUM8, 9],
   a1: [0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0],
   a2: [0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0],
   imm: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],

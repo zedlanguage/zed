@@ -4,6 +4,8 @@
 //! Pure module (`PortCaps = []`). Composes `isa_tiers`, `samples`, `ir`, `regalloc`, `lower`, `elf64`, and
 //! `mop_verify` into one self-certifying native codegen pipeline.
 
+import x64_abi_consts.{RA_MAX_CALLEE_GPRS, RA_MAX_CALLER_GPRS, RA_MAX_XMMS};
+
 import bytes_util.{gi};
 
 import elf64.{Elf64Input, compose_units, elf64_emit_object};
@@ -39,6 +41,51 @@ import regalloc.{regalloc_fn};
 import samples.{verify_all_opcodes_roundtrip};
 
 // --- 1. Certified Compile-and-Verify Wrapper ---
+
+/// Minimum block count for synthetic benchmark CFG (`4`).
+local BENCH_MIN_BLOCKS = 4;
+
+/// Instruction count per synthetic benchmark block (`4`).
+local BENCH_BLOCK_LEN = 4;
+
+/// Pipeline error code: decode failure (`-3`).
+local ERR_DECODE = -3;
+
+/// Pipeline error code: ISA verification failure (`-4`).
+local ERR_ISA = -4;
+
+/// Pipeline error code: Meets verification failure (`-5`).
+local ERR_MEETS = -5;
+
+/// Pipeline error code: constant-time verification failure (`-6`).
+local ERR_CT = -6;
+
+/// Pipeline error code: ELF64 emission failure (`-7`).
+local ERR_ELF = -7;
+
+/// Self-test packed summary weight for round-trip check (`100000`).
+local SELFTEST_W_RT = 100000;
+
+/// Self-test packed summary weight for CT-pass check (`10000`).
+local SELFTEST_W_CT = 10000;
+
+/// Self-test packed summary weight for CT-reject check (`1000`).
+local SELFTEST_W_REJ = 1000;
+
+/// Self-test packed summary weight for ELF-size check (`100`).
+local SELFTEST_W_ELF = 100;
+
+/// Minimum expected benchmark ELF byte size (`256`).
+local SELFTEST_MIN_ELF_BYTES = 256;
+
+/// Secret-argument bitmask (`rdi + rsi + rdx` = `0xC4` = `196`).
+local SELFTEST_SECRET_MASK = 196;
+
+/// Synthetic benchmark block count in `main` (`8`).
+local SELFTEST_BENCH_BLOCKS = 8;
+
+/// Synthetic ISA probe index in `main` (`4`).
+local SELFTEST_TIER_PROBE = 4;
 
 /// Compiles one complete Low-ZIR CFG [fn] into a Patchable `UnitImage` via validation, `O(n log n)` linear
 /// scan register allocation, 2-pass instruction selection, and intra-function branch label patching.
@@ -128,7 +175,7 @@ compile_and_verify_fn(
 /// ## Returns
 /// Populated multi-block `IrFunc` fixture for pre-built benchmark harnesses.
 build_scaling_cfg(n_blocks: int) -> IrFunc {
-  nb = if n_blocks < 4 then 4 else n_blocks;
+  nb = if n_blocks < BENCH_MIN_BLOCKS then BENCH_MIN_BLOCKS else n_blocks;
   st = loop b {
     initial .bs: [int] = [];
     initial .bl: [int] = [];
@@ -145,7 +192,7 @@ build_scaling_cfg(n_blocks: int) -> IrFunc {
     base = ops.len;
     if b == 0 {
       bs' = bs.push(base);
-      bl' = bl.push(4);
+      bl' = bl.push(BENCH_BLOCK_LEN);
       ops' = ops.push(IR_PARAM).push(IR_PARAM).push(IR_ADD).push(IR_JMP);
       tys' = tys.push(TY_I64).push(TY_I64).push(TY_I64).push(TY_I64);
       a0' = a0.push(0).push(0).push(0).push(1);
@@ -153,12 +200,12 @@ build_scaling_cfg(n_blocks: int) -> IrFunc {
       a2' = a2.push(0).push(0).push(0).push(1);
       imm' = imm.push(0).push(1).push(0).push(0);
       sec' = sec.push(0).push(0).push(0).push(0);
-      pd' = pd.push(4);
+      pd' = pd.push(BENCH_BLOCK_LEN);
       ps' = ps.push(2);
     } else if b + 1 < nb {
-      nxt_bp = base + 4;
+      nxt_bp = base + BENCH_BLOCK_LEN;
       bs' = bs.push(base);
-      bl' = bl.push(4);
+      bl' = bl.push(BENCH_BLOCK_LEN);
       alu = if bitAnd(b, 1) == 0 then IR_ADD else IR_SUB;
       ops' = ops.push(IR_BLOCK_PARAM).push(alu).push(IR_CMP).push(IR_JMP);
       tys' = tys.push(TY_I64).push(TY_I64).push(TY_I64).push(TY_I64);
@@ -207,13 +254,20 @@ build_scaling_cfg(n_blocks: int) -> IrFunc {
 ///
 /// ## Returns
 /// Emitted ELF64 `.o` byte length on full verification, or negative error code on failure.
-compile_cfg_to_elf_len(fn: IrFunc) -> int = match compile_and_verify_fn(fn, 5, 4, 13, 0, 0) {
+compile_cfg_to_elf_len(fn: IrFunc) -> int = match compile_and_verify_fn(
+  fn,
+  RA_MAX_CALLEE_GPRS,
+  RA_MAX_CALLER_GPRS,
+  RA_MAX_XMMS,
+  0,
+  0,
+) {
   #invalidIr -> -1,
   #cryptoViolation -> -2,
-  #decodeError -> -3,
-  #isaViolation -> -4,
-  #meetsViolation -> -5,
-  #ctViolation -> -6,
+  #decodeError -> ERR_DECODE,
+  #isaViolation -> ERR_ISA,
+  #meetsViolation -> ERR_MEETS,
+  #ctViolation -> ERR_CT,
   cert -> {
     comp = compose_units([cert.unit]);
     inp = Elf64Input(
@@ -231,7 +285,7 @@ compile_cfg_to_elf_len(fn: IrFunc) -> int = match compile_and_verify_fn(fn, 5, 4
       reloc_syms: comp.reloc_syms,
       reloc_addends: comp.reloc_addends,
     );
-    match elf64_emit_object(inp) { #elfError -> -7, elf -> elf.len }
+    match elf64_emit_object(inp) { #elfError -> ERR_ELF, elf -> elf.len }
   },
 };
 
@@ -253,7 +307,7 @@ bench_cfg_compile_elf(n: int) -> int = compile_cfg_to_elf_len(build_scaling_cfg(
 /// Deterministic positive checksum verifying all subsystems.
 x64_full_self_check() -> int {
   rt_ok = verify_all_opcodes_roundtrip();
-  elf_len = bench_cfg_compile_elf(8);
+  elf_len = bench_cfg_compile_elf(SELFTEST_BENCH_BLOCKS);
   ct_fn = IrFunc(
     cryptosafe: true,
     host_features: TIER_V3_PLUS_MASK,
@@ -271,7 +325,14 @@ x64_full_self_check() -> int {
     phi_dsts: [],
     phi_srcs: [],
   );
-  ct_ok = match compile_and_verify_fn(ct_fn, 5, 4, 13, 196, 0) {
+  ct_ok = match compile_and_verify_fn(
+    ct_fn,
+    RA_MAX_CALLEE_GPRS,
+    RA_MAX_CALLER_GPRS,
+    RA_MAX_XMMS,
+    SELFTEST_SECRET_MASK,
+    0,
+  ) {
     #invalidIr -> 0,
     #cryptoViolation -> 0,
     #decodeError -> 0,
@@ -300,9 +361,16 @@ x64_full_self_check() -> int {
     phi_dsts: [],
     phi_srcs: [],
   );
-  rej_ok = match compile_ir_func(bad_ct, 5, 4, 13) { #cryptoViolation -> 1, _ -> 0 };
-  tier_p = isa_o1_tier_doit_probe(4);
-  rt_ok * 100000 + ct_ok * 10000 + rej_ok * 1000 + (if elf_len > 256 then 100 else 0) + gi([tier_p], 0, 0)
+  rej_ok = match compile_ir_func(bad_ct, RA_MAX_CALLEE_GPRS, RA_MAX_CALLER_GPRS, RA_MAX_XMMS) {
+    #cryptoViolation -> 1,
+    _ -> 0,
+  };
+  tier_p = isa_o1_tier_doit_probe(SELFTEST_TIER_PROBE);
+  rt_ok * SELFTEST_W_RT
+    + ct_ok * SELFTEST_W_CT
+    + rej_ok * SELFTEST_W_REJ
+    + (if elf_len > SELFTEST_MIN_ELF_BYTES then SELFTEST_W_ELF else 0)
+    + gi([tier_p], 0, 0)
 }
 
 /// Standalone self-check entry point for 4-way differential parity (`zed-kernel == JIT == AOT`).
