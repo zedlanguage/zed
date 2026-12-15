@@ -150,16 +150,25 @@ fn measure_pair(
         |n| usize::from(n != small_n),
         |&slot| black_box(probe.call_int(rt, fn_name, args[slot])),
     )?;
-    eprintln!(
-        "[r8_delta_sync_scaling] {label}: work={:.2}x ({} -> {}) bytes={:?} ({} -> {} B)",
-        rep.work_ratio,
-        rep.work_small,
-        rep.work_large,
-        rep.bytes_ratio,
-        rep.bytes_small,
-        rep.bytes_large
-    );
     Ok(rep)
+}
+
+fn check_report(lbl: &str, r: &ScalingReport, pref: bool) -> BenchRes {
+    eprintln!(
+        "[r8_delta_sync_scaling] {lbl}: work={:.2}x bytes={:?}",
+        r.work_ratio, r.bytes_ratio
+    );
+    r.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
+    r.assert_bytes(BytesExpectation::MustAllocate)?;
+    let br = r.bytes_ratio.ok_or("missing bytes_ratio")?;
+    let wlim = if pref { PREFERRED } else { HARD_CAP };
+    assert!(
+        (!pref || !r.above_preferred) && r.work_ratio <= wlim,
+        "{lbl}: work {:.2}x",
+        r.work_ratio
+    );
+    assert!(br <= HARD_CAP, "{lbl}: bytes {br:.2}x");
+    Ok(())
 }
 
 fn run_scaled(
@@ -172,17 +181,7 @@ fn run_scaled(
     pref: bool,
 ) -> BenchRes {
     let r = measure_pair(sh, rt, lbl, f, n, a)?;
-    r.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
-    r.assert_bytes(BytesExpectation::MustAllocate)?;
-    let br = r.bytes_ratio.ok_or("missing bytes_ratio")?;
-    let wlim = if pref { PREFERRED } else { HARD_CAP };
-    assert!(
-        (!pref || !r.above_preferred) && r.work_ratio <= wlim,
-        "{lbl}: work {:.2}x",
-        r.work_ratio
-    );
-    assert!(br <= HARD_CAP, "{lbl}: bytes {br:.2}x");
-    Ok(())
+    check_report(lbl, &r, pref)
 }
 
 fn build_pair(
@@ -200,11 +199,39 @@ fn build_pair(
 
 struct Case(&'static str, &'static str, &'static str, usize, bool);
 
-fn run_cases(sh: &CompiledProbe, rt: &mut RtContext, cases: &[Case]) -> BenchRes {
+struct ScopedCase(RtContext, Option<OwnedWord>);
+
+impl Drop for ScopedCase {
+    fn drop(&mut self) {
+        if let Some(w) = self.1.take() {
+            assert!(self.0.heap.release(w).is_ok(), "release case input");
+        }
+        assert_eq!(self.0.heap.live_objects(), 0, "Perceus RC leak");
+    }
+}
+
+fn run_cases(sh: &CompiledProbe, _rt: &mut RtContext, cases: &[Case]) -> BenchRes {
     for &Case(lbl, bfn, pfn, n, pref) in cases {
-        let (s, l) = build_pair(sh, rt, bfn, n as i64, (n * 8) as i64)?;
-        run_scaled(sh, rt, lbl, pfn, n, [&[&s][..], &[&l][..]], pref)?;
-        release_all(rt, vec![s, l])?;
+        let r = check_scaling_fresh(
+            lbl,
+            n,
+            3,
+            |sz| {
+                let mut rt = RtContext::default();
+                let w = sh
+                    .call_owned(&mut rt, bfn, &[&OwnedWord::int(sz as i64)])
+                    .ok();
+                assert!(w.is_some(), "build case input");
+                ScopedCase(rt, w)
+            },
+            |mut sc| {
+                let out =
+                    sc.1.as_ref()
+                        .map_or(0, |a| sh.call_int(&mut sc.0, pfn, &[a]));
+                (sc, black_box(out))
+            },
+        )?;
+        check_report(lbl, &r, pref)?;
     }
     Ok(())
 }
@@ -431,12 +458,9 @@ fn scaling_delta_sync_negative_controls() -> BenchRes {
         3,
         |n| n,
         |&n| {
-            let mut acc = 0u64;
-            for i in 0..n {
-                for j in 0..n {
-                    acc = acc.wrapping_add((i * 31 + j) as u64);
-                }
-            }
+            let acc = (0..n).fold(0u64, |a, i| {
+                (0..n).fold(a, |b, j| b.wrapping_add((i * 31 + j) as u64))
+            });
             black_box(acc)
         },
     );
@@ -462,13 +486,7 @@ fn scaling_delta_sync_negative_controls() -> BenchRes {
         256,
         3,
         |n| (0..n).map(|i| (i as i64) * 7).collect::<Vec<_>>(),
-        |v| {
-            let mut sum = 0_i64;
-            for &x in v {
-                sum = sum.wrapping_add(x);
-            }
-            black_box(sum)
-        },
+        |v| black_box(v.iter().fold(0_i64, |a, &x| a.wrapping_add(x))),
     )?;
     assert!(matches!(
         rep_lin.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 }),

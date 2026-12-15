@@ -267,14 +267,14 @@ fn delta_sync_224_of_224_mirrors_hygiene_reachability_and_strict_docs() -> TestR
     audit_package_tree(
         "driver",
         &repo_root().join("crates/zed-driver/src"),
-        208,
+        209,
         &drv_dir,
         drv_roots,
     )?;
     audit_package_tree(
         "zedc",
         &repo_root().join("crates/zedc/src"),
-        57,
+        58,
         &zedc_helpers::zedc_dir(),
         vec![
             String::from("zedc.zedc_entry"),

@@ -38,7 +38,8 @@ function registerLspLanguageProviders(vs, context, getClient) {
     context.subscriptions.push(
       vs.languages.registerHoverProvider("zed", {
         async provideHover(doc, pos) {
-          const res = await getClient(vs).hover(doc.uri.toString(), pos.line, pos.character);
+          const txt = typeof doc.getText === "function" ? doc.getText() : undefined;
+          const res = await getClient(vs).hover(doc.uri.toString(), pos.line, pos.character, txt);
           if (!res || !res.contents) {
             return null;
           }
@@ -54,7 +55,8 @@ function registerLspLanguageProviders(vs, context, getClient) {
     context.subscriptions.push(
       vs.languages.registerDefinitionProvider("zed", {
         async provideDefinition(doc, pos) {
-          const res = await getClient(vs).definition(doc.uri.toString(), pos.line, pos.character);
+          const txt = typeof doc.getText === "function" ? doc.getText() : undefined;
+          const res = await getClient(vs).definition(doc.uri.toString(), pos.line, pos.character, txt);
           const locs = Array.isArray(res) ? res : res ? [res] : [];
           return locs
             .filter((loc) => loc && loc.uri && loc.range)
@@ -73,7 +75,8 @@ function registerLspLanguageProviders(vs, context, getClient) {
         "zed",
         {
           async provideCompletionItems(doc, pos) {
-            const res = await getClient(vs).completion(doc.uri.toString(), pos.line, pos.character);
+            const txt = typeof doc.getText === "function" ? doc.getText() : undefined;
+            const res = await getClient(vs).completion(doc.uri.toString(), pos.line, pos.character, txt);
             const items = Array.isArray(res) ? res : res && Array.isArray(res.items) ? res.items : [];
             return items.map((it) => {
               const item = vs.CompletionItem

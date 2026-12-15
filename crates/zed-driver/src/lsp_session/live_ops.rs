@@ -173,13 +173,14 @@ impl LspWorkspaceSession {
             let uri = self.units[uidx].uri.clone();
             let src = self.units[uidx].source.clone();
             let old_iface = self.units[uidx].interface_fingerprint.clone();
-            let (compiled, decls, new_iface, span_index, unit_image) =
+            let (compiled, decls, new_iface, span_index, cross_def_uris, unit_image) =
                 self.compile_unit_state(&uri, &src)?;
             let slot = &mut self.units[uidx];
             slot.compiled = compiled;
             slot.decls = decls;
             slot.interface_fingerprint = new_iface.clone();
             slot.span_index = span_index;
+            slot.cross_def_uris = cross_def_uris;
             slot.unit_image = unit_image;
             slot.version = slot.version.saturating_add(1);
             slot.watch_cache.clear();

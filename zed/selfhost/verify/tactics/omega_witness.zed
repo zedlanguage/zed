@@ -3,7 +3,7 @@
 //! Mirrors: crates/zed-verify/src/tactics/omega_witness.rs (`bounds_for_var`, `pick_int_in_bounds`,
 //! `extract_witness_or_resolve_gray`, `bounded_gray_box_search`).
 
-import ds.id.{fill_ints, set_int};
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
 
 import verify.codec_int.{int_div_floor};
 
@@ -11,7 +11,7 @@ import verify.linear.{LinearIneq, LinearTerm, ineq_const};
 
 import verify.tactics.omega_prune.{verify_integer_assignment};
 
-import verify.tactics.omega_state.{SolverState, tracked_row_empty};
+import verify.tactics.omega_state.{SolverState, TrackedRow, tracked_row_empty};
 
 import zir.arr.{get_int};
 
@@ -22,145 +22,124 @@ import zir.arr.{get_int};
 /// - `#some(int)`: Assigned exact integer value.
 type OptInt = #some(int) | #none;
 
-/// Creates an array of [n] `#none` integer assignment slots.
-///
-/// ## Params
-/// - [n]: Number of variables.
-///
-/// ## Returns
-/// Unassigned `[OptInt]` vector of length [n].
-local fill_none_ints(n: int) -> [OptInt] = loop i {
-  initial out: [OptInt] = [];
-  while i < n;
-  out' = out.push(#none);
-  out'
-};
+/// Unboxed lower/upper bound accumulator avoiding per-step `OptInt` and 2-tuple heap boxing.
+local struct IntBounds { has_lo: bool, lo: int, has_hi: bool, hi: int }
 
-/// Updates slot [idx] of an `[OptInt]` vector at `RC=1`.
-///
-/// ## Params
-/// - [xs]: Assignment array.
-/// - [idx]: Variable index.
-/// - [val]: Replacement optional integer.
-///
-/// ## Returns
-/// Updated `[OptInt]` array.
-local set_opt_int(xs: [OptInt], idx: int, val: OptInt) -> [OptInt] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else #outOfBounds -> []
-} else { xs };
+/// Unboxed integer selection result (`has_val == false` means infeasible interval).
+local struct PickRes { has_val: bool, val: int }
+
+/// Reads `xs[idx]` with fallback `false`.
+local get_bool(xs: [bool], idx: int) -> bool = xs[idx] else #outOfBounds -> false;
 
 /// Computes `ceil(num / den)` for positive [den] via `-floor(-num / den)`.
-///
-/// ## Params
-/// - [num]: Signed numerator.
-/// - [den]: Positive denominator.
-///
-/// ## Returns
-/// Exact ceiling quotient.
 local div_ceil_pos(num: int, den: int) -> int = -(int_div_floor(-num, den) else #divByZero -> 0);
-
-/// Collects all tracked inequalities from [state] into a flat slice.
-///
-/// ## Params
-/// - [state]: Solver state after elimination.
-///
-/// ## Returns
-/// Flat `[LinearIneq]` array aligned with `state.rows`.
-local collect_all_rows(state: SolverState) -> [LinearIneq] = loop i {
-  initial out: [LinearIneq] = [];
-  while i < state.rows.len;
-  tr = state.rows[i] else #outOfBounds -> tracked_row_empty();
-  out' = out.push(tr.ineq);
-  out'
-};
 
 /// Flat forward-star index mapping each variable ID to the inequality rows mentioning it.
 local struct VarRowIndex { head: [int], row_id: [int], next: [int] }
 
-/// Builds a [VarRowIndex] in $O(\sum |\text{row}|)$ time for reverse-elimination witness back-substitution.
-local index_rows_by_var(rows: [LinearIneq], num_vars: int) -> VarRowIndex {
+/// Adds all variable terms of one [row] at index [ri] into the forward-star arrays.
+local index_one_row(
+  row: LinearIneq,
+  ri: int,
+  num_vars: int,
+  head: [int],
+  row_id: [int],
+  next: [int],
+) -> VarRowIndex {
+  inner = loop ti {
+    initial .h = head;
+    initial .rid = row_id;
+    initial .nx = next;
+    while ti < row.terms.len;
+    t = row.terms[ti] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    v = t.var;
+    if v >= 0 && v < num_vars {
+      prev_e = get_int(h, v, -1);
+      already = prev_e >= 0 && get_int(rid, prev_e, -1) == ri;
+      if !already {
+        eid = rid.len;
+        rid' = rid.push(ri);
+        nx' = nx.push(prev_e);
+        h' = set_int(h, v, eid);
+      };
+    };
+  };
+  VarRowIndex(head: inner.h, row_id: inner.rid, next: inner.nx)
+}
+
+/// Builds a [VarRowIndex] directly over `state.rows` in $O(\sum |\text{row}|)$ time.
+local index_tracked_rows_by_var(rows: [TrackedRow], num_vars: int) -> VarRowIndex {
   st = loop ri {
     initial .head = fill_ints(num_vars, -1);
     initial .row_id: [int] = [];
     initial .next: [int] = [];
     while ri < rows.len;
-    row = rows[ri] else #outOfBounds -> ineq_const(0);
-    inner = loop ti {
-      initial .h = head;
-      initial .rid = row_id;
-      initial .nx = next;
-      while ti < row.terms.len;
-      t = row.terms[ti] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
-      v = t.var;
-      if v >= 0 && v < num_vars {
-        prev_e = get_int(h, v, -1);
-        already = prev_e >= 0 && get_int(rid, prev_e, -1) == ri;
-        if !already {
-          eid = rid.len;
-          rid' = rid.push(ri);
-          nx' = nx.push(prev_e);
-          h' = set_int(h, v, eid);
-        };
-      };
-    };
-    head' = inner.h;
-    row_id' = inner.rid;
-    next' = inner.nx;
+    tr = rows[ri] else #outOfBounds -> tracked_row_empty();
+    idx1 = index_one_row(tr.ineq, ri, num_vars, head, row_id, next);
+    head' = idx1.head;
+    row_id' = idx1.row_id;
+    next' = idx1.next;
   };
   VarRowIndex(head: st.head, row_id: st.row_id, next: st.next)
 }
 
-/// Computes exact integer interval `[lo, hi]` for [var] over only the indexed rows mentioning [var].
-local bounds_for_var_indexed(rows: [LinearIneq], by_var: VarRowIndex, var: int, assigned: [OptInt]) -> (
-  OptInt,
-  OptInt,
-) {
-  res = loop {
-    initial eid = get_int(by_var.head, var, -1);
-    initial .lo: OptInt = #none;
-    initial .hi: OptInt = #none;
-    while eid >= 0;
-    ri = get_int(by_var.row_id, eid, -1);
-    eid' = get_int(by_var.next, eid, -1);
-    row = rows[ri] else #outOfBounds -> ineq_const(0);
-    scan = loop ti {
-      initial .target_c: OptInt = #none;
-      initial .rest = 0;
-      initial .skip = false;
-      while ti < row.terms.len && !skip;
-      t = row.terms[ti] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
-      if t.var == var {
-        target_c' = #some(t.coeff);
-      } else {
-        slot = assigned[t.var] else #outOfBounds -> #none;
-        match slot {
-          #some(val) -> {
-            rest' = rest + t.coeff * val;
-          },
-          #none -> {
-            skip' = true;
-          },
-        };
-      };
-    };
-    tc = scan.target_c;
-    if !scan.skip && !(tc is #none) {
-      match tc {
-        #some(c) -> {
-          rhs = row.bound - scan.rest;
-          if c > 0 {
-            ub = int_div_floor(rhs, c) else #divByZero -> 0;
-            hi' = match hi { #some(cur) -> #some(if cur < ub then cur else ub), #none -> #some(ub) };
-          } else {
-            lb = div_ceil_pos(-rhs, -c);
-            lo' = match lo { #some(cur) -> #some(if cur > lb then cur else lb), #none -> #some(lb) };
-          };
-        },
-      };
+/// Evaluates one inequality [row] for [var] against unboxed `(env, is_set)`, updating [b].
+local tighten_bounds_row(row: LinearIneq, var: int, env: [int], is_set: [bool], b: IntBounds) -> IntBounds {
+  scan = loop ti {
+    initial .has_tc = false;
+    initial .tc = 0;
+    initial .rest = 0;
+    initial .skip = false;
+    while ti < row.terms.len && !skip;
+    t = row.terms[ti] else #outOfBounds -> LinearTerm(var: 0, coeff: 0);
+    if t.var == var {
+      has_tc' = true;
+      tc' = t.coeff;
+    } else if get_bool(is_set, t.var) {
+      rest' = rest + t.coeff * get_int(env, t.var, 0);
+    } else {
+      skip' = true;
     };
   };
-  (res.lo, res.hi)
+  if scan.skip || !scan.has_tc { b } else {
+    rhs = row.bound - scan.rest;
+    if scan.tc > 0 {
+      ub = int_div_floor(rhs, scan.tc) else #divByZero -> 0;
+      nhi = if b.has_hi && b.hi < ub then b.hi else ub;
+      IntBounds(has_lo: b.has_lo, lo: b.lo, has_hi: true, hi: nhi)
+    } else {
+      lb = div_ceil_pos(-rhs, -scan.tc);
+      nlo = if b.has_lo && b.lo > lb then b.lo else lb;
+      IntBounds(has_lo: true, lo: nlo, has_hi: b.has_hi, hi: b.hi)
+    }
+  }
 }
+
+/// Computes unboxed [IntBounds] for [var] over only the indexed tracked rows mentioning [var].
+local bounds_for_var_tracked(
+  rows: [TrackedRow],
+  by_var: VarRowIndex,
+  var: int,
+  env: [int],
+  is_set: [bool],
+) -> IntBounds = loop {
+  initial eid = get_int(by_var.head, var, -1);
+  initial .b = IntBounds(has_lo: false, lo: 0, has_hi: false, hi: 0);
+  while eid >= 0;
+  ri = get_int(by_var.row_id, eid, -1);
+  eid' = get_int(by_var.next, eid, -1);
+  tr = rows[ri] else #outOfBounds -> tracked_row_empty();
+  b' = tighten_bounds_row(tr.ineq, var, env, is_set, b);
+}.b;
+
+/// Picks a deterministic integer inside unboxed [b] (preferring `0` when feasible).
+local pick_unboxed(b: IntBounds) -> PickRes = if b.has_lo && b.has_hi {
+  if b.lo > b.hi { PickRes(has_val: false, val: 0) } else if b.lo <= 0 && b.hi >= 0 {
+    PickRes(has_val: true, val: 0)
+  } else { PickRes(has_val: true, val: b.lo) }
+} else if b.has_lo { PickRes(has_val: true, val: if b.lo <= 0 then 0 else b.lo) } else if b.has_hi {
+  PickRes(has_val: true, val: if b.hi >= 0 then 0 else b.hi)
+} else { PickRes(has_val: true, val: 0) };
 
 /// Computes exact integer interval `(lo, hi)` allowed for [var] given [assigned].
 ///
@@ -172,8 +151,30 @@ local bounds_for_var_indexed(rows: [LinearIneq], by_var: VarRowIndex, var: int, 
 /// ## Returns
 /// Tightest `(OptInt, OptInt)` lower and upper bounds implied by [rows].
 bounds_for_var(rows: [LinearIneq], var: int, assigned: [OptInt]) -> (OptInt, OptInt) {
-  by_var = index_rows_by_var(rows, assigned.len);
-  bounds_for_var_indexed(rows, by_var, var, assigned)
+  n = assigned.len;
+  unp = loop i {
+    initial .env: [int] = [];
+    initial .is_set: [bool] = [];
+    while i < n;
+    slot = assigned[i] else #outOfBounds -> #none;
+    match slot {
+      #some(v) -> {
+        env' = env.push(v);
+        is_set' = is_set.push(true);
+      },
+      #none -> {
+        env' = env.push(0);
+        is_set' = is_set.push(false);
+      },
+    };
+  };
+  b = loop ri {
+    initial .cur = IntBounds(has_lo: false, lo: 0, has_hi: false, hi: 0);
+    while ri < rows.len;
+    row = rows[ri] else #outOfBounds -> ineq_const(0);
+    cur' = tighten_bounds_row(row, var, unp.env, unp.is_set, cur);
+  }.cur;
+  (if b.has_lo then #some(b.lo) else #none, if b.has_hi then #some(b.hi) else #none)
 }
 
 /// Picks a deterministic integer inside `[lo, hi]` (preferring `0` when feasible).
@@ -192,22 +193,6 @@ pick_int_in_bounds(lo: OptInt, hi: OptInt) -> OptInt = match lo {
   #none -> match hi { #some(u) -> #some(if u >= 0 then 0 else u), #none -> #some(0) },
 };
 
-/// Converts an `[OptInt]` vector to `[int]`, defaulting `#none` slots to `0`.
-///
-/// ## Params
-/// - [assigned]: Partial integer assignment.
-///
-/// ## Returns
-/// Dense `[int]` environment.
-local unwrap_assigned_env(assigned: [OptInt]) -> [int] = loop i {
-  initial out: [int] = [];
-  while i < assigned.len;
-  slot = assigned[i] else #outOfBounds -> #none;
-  val = match slot { #some(v) -> v, #none -> 0 };
-  out' = out.push(val);
-  out'
-};
-
 /// Attempts exact integer back-substitution in reverse elimination order.
 ///
 /// ## Params
@@ -217,31 +202,29 @@ local unwrap_assigned_env(assigned: [OptInt]) -> [int] = loop i {
 /// `#ok(env)` if verified against `state.problem`, else `#err(#some(stuck_var) | #none)`.
 extract_witness_or_resolve_gray(state: SolverState) -> #ok([int]) | #err(OptInt) {
   n = state.problem.domains.len;
-  all_rows = collect_all_rows(state);
-  by_var = index_rows_by_var(all_rows, n);
+  by_var = index_tracked_rows_by_var(state.rows, n);
   back = loop step {
-    initial .assigned = fill_none_ints(n);
-    initial .stuck: OptInt = #none;
-    while step < state.elim_order.len && stuck is #none;
+    initial .env = fill_ints(n, 0);
+    initial .is_set = fill_bools(n, false);
+    initial .has_stuck = false;
+    initial .stuck_var = 0;
+    while step < state.elim_order.len && !has_stuck;
     rev_idx = state.elim_order.len - 1 - step;
     var = state.elim_order[rev_idx] else #outOfBounds -> 0;
-    (lo, hi) = bounds_for_var_indexed(all_rows, by_var, var, assigned);
-    match pick_int_in_bounds(lo, hi) {
-      #some(val) -> {
-        assigned' = set_opt_int(assigned, var, #some(val));
-      },
-      #none -> {
-        stuck' = #some(var);
-      },
+    b = bounds_for_var_tracked(state.rows, by_var, var, env, is_set);
+    picked = pick_unboxed(b);
+    if picked.has_val {
+      env' = set_int(env, var, picked.val);
+      is_set' = set_bool(is_set, var, true);
+    } else {
+      has_stuck' = true;
+      stuck_var' = var;
     };
   };
-  match back.stuck {
-    #some(sv) -> #err(#some(sv)),
-    #none -> {
-      env = unwrap_assigned_env(back.assigned);
-      if verify_integer_assignment(state.problem, env) { #ok(env) } else { #err(#none) }
-    },
-  }
+  if back.has_stuck { #err(#some(back.stuck_var)) } else if verify_integer_assignment(
+    state.problem,
+    back.env,
+  ) { #ok(back.env) } else { #err(#none) }
 }
 
 /// Probes narrow integer slices around the last eliminated variable on gray shadows.
@@ -263,41 +246,24 @@ bounded_gray_box_search(state: SolverState) -> #some([int]) | #none {
   };
   if !all_int || state.elim_order.len == 0 { #none } else {
     last_var = state.elim_order[state.elim_order.len - 1] else #outOfBounds -> 0;
-    all_rows = collect_all_rows(state);
     n = state.problem.domains.len;
-    by_var = index_rows_by_var(all_rows, n);
-    (lo_opt, hi_opt) = bounds_for_var_indexed(all_rows, by_var, last_var, fill_none_ints(n));
-    match pick_int_in_bounds(lo_opt, hi_opt) {
-      #none -> #none,
-      #some(center) -> {
-        max_probes = min(state.budget.max_box_samples, 128);
-        probe_gray_slices(state, all_rows, by_var, last_var, center, lo_opt, hi_opt, max_probes)
-      },
+    by_var = index_tracked_rows_by_var(state.rows, n);
+    b0 = bounds_for_var_tracked(state.rows, by_var, last_var, fill_ints(n, 0), fill_bools(n, false));
+    p0 = pick_unboxed(b0);
+    if !p0.has_val { #none } else {
+      max_probes = min(state.budget.max_box_samples, 128);
+      probe_gray_slices(state, by_var, last_var, p0.val, b0, max_probes)
     }
   }
 }
 
 /// Evaluates up to [max_probes] alternating integer offsets around [center] for [last_var].
-///
-/// ## Params
-/// - [state]: Solver state.
-/// - [all_rows]: Flattened tracked inequalities.
-/// - [last_var]: Variable sliced around [center].
-/// - [center]: Starting integer value.
-/// - [lo_opt]: Optional lower bound on [last_var].
-/// - [hi_opt]: Optional upper bound on [last_var].
-/// - [max_probes]: Maximum probes to evaluate.
-///
-/// ## Returns
-/// `#some(env)` on first verified counterexample, else `#none`.
 local probe_gray_slices(
   state: SolverState,
-  all_rows: [LinearIneq],
   by_var: VarRowIndex,
   last_var: int,
   center: int,
-  lo_opt: OptInt,
-  hi_opt: OptInt,
+  b0: IntBounds,
   max_probes: int,
 ) -> #some([int]) | #none {
   n = state.problem.domains.len;
@@ -306,32 +272,28 @@ local probe_gray_slices(
     while step < max_probes && found is #none;
     delta = if step mod 2 == 0 then step div 2 else -(step div 2 + 1);
     cand = center + delta;
-    below_lo = match lo_opt { #some(l) -> cand < l, #none -> false };
-    above_hi = match hi_opt { #some(u) -> cand > u, #none -> false };
+    below_lo = b0.has_lo && cand < b0.lo;
+    above_hi = b0.has_hi && cand > b0.hi;
     if !below_lo && !above_hi {
-      seed = set_opt_int(fill_none_ints(n), last_var, #some(cand));
       trial = loop k {
-        initial .assigned = seed;
+        initial .env = set_int(fill_ints(n, 0), last_var, cand);
+        initial .is_set = set_bool(fill_bools(n, false), last_var, true);
         initial .ok = true;
         while k < state.elim_order.len && ok;
         var = state.elim_order[state.elim_order.len - 1 - k] else #outOfBounds -> 0;
         if var != last_var {
-          (l, u) = bounds_for_var_indexed(all_rows, by_var, var, assigned);
-          match pick_int_in_bounds(l, u) {
-            #some(v) -> {
-              assigned' = set_opt_int(assigned, var, #some(v));
-            },
-            #none -> {
-              ok' = false;
-            },
+          b = bounds_for_var_tracked(state.rows, by_var, var, env, is_set);
+          pk = pick_unboxed(b);
+          if pk.has_val {
+            env' = set_int(env, var, pk.val);
+            is_set' = set_bool(is_set, var, true);
+          } else {
+            ok' = false;
           };
         };
       };
-      if trial.ok {
-        env = unwrap_assigned_env(trial.assigned);
-        if verify_integer_assignment(state.problem, env) {
-          found' = #some(env);
-        };
+      if trial.ok && verify_integer_assignment(state.problem, trial.env) {
+        found' = #some(trial.env);
       };
     };
     found'

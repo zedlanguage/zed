@@ -170,10 +170,29 @@ function readConfig(vs) {
   };
 }
 
+function resolveRootUri(vs) {
+  const folders = vs && vs.workspace && vs.workspace.workspaceFolders;
+  if (Array.isArray(folders) && folders.length > 0 && folders[0] && folders[0].uri) {
+    return folders[0].uri.toString();
+  }
+  return null;
+}
+
 function getClient(vs) {
   const cfg = readConfig(vs);
   if (!activeClient) {
-    activeClient = new ZedLspClient(cfg.lspPath, { maxWidth: cfg.maxWidth });
+    const rootUri = resolveRootUri(vs);
+    activeClient = new ZedLspClient(cfg.lspPath, {
+      maxWidth: cfg.maxWidth,
+      rootUri,
+      onSpawnError: (_err, bin) => {
+        if (vs && vs.window && typeof vs.window.showWarningMessage === "function") {
+          vs.window.showWarningMessage(
+            `Zed LSP server "${bin}" could not be started (not found on PATH). Set "zed.lsp.path" in settings.`
+          );
+        }
+      },
+    });
     if (activeDagMargin) {
       activeClient.onNotification("zed/dagMargin", (params) => {
         activeDagMargin.applyServerNotification(params);
@@ -412,9 +431,24 @@ function activate(context, vscodeOverride) {
     })
   );
 
+  if (vs.workspace && Array.isArray(vs.workspace.textDocuments)) {
+    for (const doc of vs.workspace.textDocuments) {
+      if (doc && doc.languageId === "zed" && doc.uri && typeof doc.getText === "function") {
+        const client = getClient(vs);
+        client.initialize().catch(() => {});
+        client.didOpen(doc.uri.toString(), doc.getText());
+        const editor = vs.window && vs.window.activeTextEditor;
+        if (editor && editor.document === doc) {
+          activeDagMargin.refreshEditor(editor);
+        }
+      }
+    }
+  }
+
   return {
     dagMargin: activeDagMargin,
     notebook: activeNotebook,
+    getClient: () => getClient(vs),
     getMcpClient: () => getMcpClient(vs),
   };
 }
@@ -446,38 +480,11 @@ function deactivate() {
 }
 
 module.exports = {
-  COMMAND_IDS,
-  DEFAULT_MAX_WIDTH,
-  DEBOUNCE_MS,
-  DagMarginManager,
-  KNOWN_ZED_NOTIFICATIONS,
-  NOTEBOOK_TYPE,
-  RENDERER_MIME_DAG_MARGIN,
-  RENDERER_MIME_SKETCHBOOK,
-  SketchbookNotebookController,
-  ZedKernelClient,
-  ZedLspClient,
-  ZedMcpClient,
-  ZnbSerializer,
-  activate,
-  applyLspEdit,
-  buildDagMarginNotification,
-  canDragLine,
-  computeDagMarginLayout,
-  deactivate,
-  extractLineDependencyGraph,
-  extractWatchProbeExpr,
-  formatFileWithZedc,
-  formatWatchProbeInlay,
-  frameMessage,
-  isCommentLineText,
-  lspPosToIndex,
-  parseFrames,
-  parseJsonLines,
-  parseWatchProbes,
-  promoteWatchProbeToTest,
-  selectDependencyCone,
-  shouldTriggerReflow,
-  syncLiveDocument,
-  topoSortCells,
+  COMMAND_IDS, DEFAULT_MAX_WIDTH, DEBOUNCE_MS, DagMarginManager, KNOWN_ZED_NOTIFICATIONS,
+  NOTEBOOK_TYPE, RENDERER_MIME_DAG_MARGIN, RENDERER_MIME_SKETCHBOOK, SketchbookNotebookController,
+  ZedKernelClient, ZedLspClient, ZedMcpClient, ZnbSerializer, activate, applyLspEdit,
+  buildDagMarginNotification, canDragLine, computeDagMarginLayout, deactivate,
+  extractLineDependencyGraph, extractWatchProbeExpr, formatFileWithZedc, formatWatchProbeInlay,
+  frameMessage, isCommentLineText, lspPosToIndex, parseFrames, parseJsonLines, parseWatchProbes,
+  promoteWatchProbeToTest, selectDependencyCone, shouldTriggerReflow, syncLiveDocument, topoSortCells,
 };
