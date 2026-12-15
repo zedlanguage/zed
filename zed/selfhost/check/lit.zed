@@ -493,6 +493,7 @@ lower_builtin_type_name(arena: TypeArena, name: Utf8String) -> ArenaId | #none {
   }
 }
 
+/// Negates an `f64` bit pattern preserving canonical NaN.
 neg_f64_bits(bits: int) -> int = f64_bits_neg(bits);
 
 /// Tests float kind equality (re-exported convenience for `lit.range`).
