@@ -54,6 +54,12 @@ struct CodecLayer {
   steps: [(int, int)] = [],
 }
 
+/// Numeric rank for the `#bijective` invertibility tier.
+local RANK_BIJECTIVE = 3;
+
+/// Codec runtime opcode for rebasing inner `#badEncoding` byte offsets.
+local OP_REBASE_OFFSET = 38;
+
 /// Returns the smaller of integer lattice ranks [a] and [b].
 local codec_rank_min(a: int, b: int) -> int = if a <= b then a else b;
 
@@ -81,7 +87,7 @@ codec_is_canonical(c: CodecClass) -> bool = match c { #canonicalCodec -> true, _
 
 /// Maps invertibility tier [t] to its numeric rank (`3` bijective down to `0` backlinked).
 invertibility_rank(t: InvertibilityTier) -> int = match t {
-  #bijective -> 3,
+  #bijective -> RANK_BIJECTIVE,
   #injective -> 2,
   #finitelyInvertible -> 1,
   #backlinked -> 0,
@@ -90,9 +96,9 @@ invertibility_rank(t: InvertibilityTier) -> int = match t {
 /// Lattice meet over [`InvertibilityTier`]: sequential composition of [a] and [b] inherits the weaker tier.
 invertibility_meet(a: InvertibilityTier, b: InvertibilityTier) -> InvertibilityTier {
   r = codec_rank_min(invertibility_rank(a), invertibility_rank(b));
-  if r == 3 { #bijective } else if r == 2 { #injective } else if r == 1 { #finitelyInvertible } else {
-    #backlinked
-  }
+  if r == RANK_BIJECTIVE { #bijective } else if r == 2 { #injective } else if r == 1 {
+    #finitelyInvertible
+  } else { #backlinked }
 }
 
 /// Composes outer offset [base_byte] with inner offset [local_byte].
@@ -146,7 +152,7 @@ local codec_decode_walk(steps: [(int, int)], i: int, wire: Any) -> Any = if i >=
         inner = codec_decode_walk(steps, i + 1, decoded);
         match inner {
           #badEncoding(at, layer, why) -> #badEncoding(
-            codec_apply(38, step[0], (step[1], wire, decoded, at)),
+            codec_apply(OP_REBASE_OFFSET, step[0], (step[1], wire, decoded, at)),
             layer,
             why,
           ),

@@ -13,34 +13,79 @@ import arch.target.{
 };
 
 /// Linux `openat2` `resolve` flag: forbid all symlink resolution (`RESOLVE_NO_SYMLINKS = 0x04`).
-LINUX_RESOLVE_NO_SYMLINKS: int = 4;
+LINUX_RESOLVE_NO_SYMLINKS = 4;
 
 /// Linux `openat2` `resolve` flag: confine resolution beneath `dirfd` (`RESOLVE_BENEATH = 0x08`).
-LINUX_RESOLVE_BENEATH: int = 8;
+LINUX_RESOLVE_BENEATH = 8;
 
 /// Linux `openat2` `resolve` flag: treat `dirfd` as root (`RESOLVE_IN_ROOT = 0x10`).
-LINUX_RESOLVE_IN_ROOT: int = 16;
+LINUX_RESOLVE_IN_ROOT = 16;
 
 /// Linux `clock_gettime` clock id `CLOCK_MONOTONIC = 1`.
-LINUX_CLOCK_MONOTONIC: int = 1;
+LINUX_CLOCK_MONOTONIC = 1;
 
 /// Linux `O_CLOEXEC` flag (`0x80000`).
-LINUX_O_CLOEXEC: int = 524288;
+LINUX_O_CLOEXEC = 524288;
+
+/// ASCII `/` path separator byte.
+local ASCII_SLASH = 47;
+
+/// ASCII `.` path component byte.
+local ASCII_DOT = 46;
+
+/// Auto-total map of Linux x86_64 syscall numbers.
+local LINUX_X64_SYS = {
+  #mmap -> 9,
+  #mprotect -> 10,
+  #munmap -> 11,
+  #openat2 -> 437,
+  #epollCreate1 -> 291,
+  #epollWait -> 232,
+  #epollPwait -> 281,
+  #clockGettime -> 228,
+  #getrandom -> 318,
+  #futex -> 202,
+  #perfEventOpen -> 298,
+};
+
+/// Auto-total map of Linux aarch64 syscall numbers.
+local LINUX_AARCH64_SYS = {
+  #mmap -> 222,
+  #mprotect -> 226,
+  #munmap -> 215,
+  #openat2 -> 437,
+  #epollCreate1 -> 20,
+  #epollPwait -> 22,
+  #clockGettime -> 113,
+  #getrandom -> 278,
+  #futex -> 98,
+  #perfEventOpen -> 241,
+};
 
 /// Returns the Linux syscall number for canonical [op] on [isa] (`-1` when libc-only or unsupported).
 linux_syscall_nr(isa: IsaKind, op: Utf8String) -> int = match isa {
-  #x86_64 -> if op == "mmap" { 9 } else if op == "mprotect" { 10 } else if op == "munmap" { 11 } else if op
-    == "openat2" { 437 } else if op == "epoll_create1" { 291 } else if op == "epoll_wait" { 232 } else if op
-    == "epoll_pwait" { 281 } else if op == "clock_gettime" { 228 } else if op == "getrandom" {
-    318
-  } else if op == "futex" { 202 } else if op == "perf_event_open" { 298 } else { -1 },
-  #aarch64 -> if op == "mmap" { 222 } else if op == "mprotect" { 226 } else if op == "munmap" {
-    215
-  } else if op == "openat2" { 437 } else if op == "epoll_create1" { 20 } else if op == "epoll_pwait" {
-    22
-  } else if op == "clock_gettime" { 113 } else if op == "getrandom" { 278 } else if op == "futex" {
-    98
-  } else if op == "perf_event_open" { 241 } else { -1 },
+  #x86_64 -> if op == "mmap" { LINUX_X64_SYS[#mmap] } else if op == "mprotect" {
+    LINUX_X64_SYS[#mprotect]
+  } else if op == "munmap" { LINUX_X64_SYS[#munmap] } else if op == "openat2" {
+    LINUX_X64_SYS[#openat2]
+  } else if op == "epoll_create1" { LINUX_X64_SYS[#epollCreate1] } else if op == "epoll_wait" {
+    LINUX_X64_SYS[#epollWait]
+  } else if op == "epoll_pwait" { LINUX_X64_SYS[#epollPwait] } else if op == "clock_gettime" {
+    LINUX_X64_SYS[#clockGettime]
+  } else if op == "getrandom" { LINUX_X64_SYS[#getrandom] } else if op == "futex" {
+    LINUX_X64_SYS[#futex]
+  } else if op == "perf_event_open" { LINUX_X64_SYS[#perfEventOpen] } else { -1 },
+  #aarch64 -> if op == "mmap" { LINUX_AARCH64_SYS[#mmap] } else if op == "mprotect" {
+    LINUX_AARCH64_SYS[#mprotect]
+  } else if op == "munmap" { LINUX_AARCH64_SYS[#munmap] } else if op == "openat2" {
+    LINUX_AARCH64_SYS[#openat2]
+  } else if op == "epoll_create1" { LINUX_AARCH64_SYS[#epollCreate1] } else if op == "epoll_pwait" {
+    LINUX_AARCH64_SYS[#epollPwait]
+  } else if op == "clock_gettime" { LINUX_AARCH64_SYS[#clockGettime] } else if op == "getrandom" {
+    LINUX_AARCH64_SYS[#getrandom]
+  } else if op == "futex" { LINUX_AARCH64_SYS[#futex] } else if op == "perf_event_open" {
+    LINUX_AARCH64_SYS[#perfEventOpen]
+  } else { -1 },
   #wasm32 -> -1,
 };
 
@@ -60,7 +105,7 @@ linux_check_path_confined(path_bytes: [int], has_symlink_hop: bool) -> #ok
   | #pathTraversal
   | #invalidPath {
   n = path_bytes.len;
-  if n == 0 { #invalidPath } else if (path_bytes[0] else #outOfBounds -> 0) == 47 {
+  if n == 0 { #invalidPath } else if (path_bytes[0] else #outOfBounds -> 0) == ASCII_SLASH {
     #pathTraversal
   } else if has_symlink_hop { #symlinkEscape } else {
     st = loop i {
@@ -69,12 +114,12 @@ linux_check_path_confined(path_bytes: [int], has_symlink_hop: bool) -> #ok
       while i < n && !bad_nul && !bad_dotdot;
       b = path_bytes[i] else #outOfBounds -> 0;
       bad_nul' = b == 0;
-      prev_sep = i == 0 || (path_bytes[i - 1] else #outOfBounds -> 0) == 47;
-      next_sep = i + 2 == n || (path_bytes[i + 2] else #outOfBounds -> 0) == 47;
+      prev_sep = i == 0 || (path_bytes[i - 1] else #outOfBounds -> 0) == ASCII_SLASH;
+      next_sep = i + 2 == n || (path_bytes[i + 2] else #outOfBounds -> 0) == ASCII_SLASH;
       is_dd = prev_sep
-        && b == 46
+        && b == ASCII_DOT
         && i + 1 < n
-        && (path_bytes[i + 1] else #outOfBounds -> 0) == 46
+        && (path_bytes[i + 1] else #outOfBounds -> 0) == ASCII_DOT
         && next_sep;
       bad_dotdot' = is_dd;
     };

@@ -128,8 +128,20 @@ hpack_static_value(idx: int) -> Utf8String = match idx {
   _ -> "",
 };
 
+/// RFC 7541 §4.1 dynamic table per-entry overhead in octets (`32`).
+local HP_ENTRY_OVERHEAD = 32;
+
+/// Number of RFC 7541 Appendix A static table entries (`61`).
+local HP_STATIC_COUNT = 61;
+
+/// First 1-based index of the HPACK dynamic table (`62`).
+local HP_DYN_BASE = 62;
+
+/// Compaction threshold for dead dynamic-table head slots (`64`).
+local HP_COMPACT_MIN_HEAD = 64;
+
 /// Computes RFC 7541 §4.1 entry size (`name.len + value.len + 32`).
-local hp_entry_size(h: HttpHeader) -> int = h.name.len + h.value.len + 32;
+local hp_entry_size(h: HttpHeader) -> int = h.name.len + h.value.len + HP_ENTRY_OVERHEAD;
 
 /// Evicts oldest dynamic entries from [ctx] until `cur_size <= target`.
 local hp_evict(ctx: HpackContext, target: int) -> HpackContext {
@@ -141,7 +153,7 @@ local hp_evict(ctx: HpackContext, target: int) -> HpackContext {
     sz' = sz - hp_entry_size(e);
     head' = head + 1;
   };
-  if lp.head >= 64 && lp.head * 2 >= ctx.dyn.len {
+  if lp.head >= HP_COMPACT_MIN_HEAD && lp.head * 2 >= ctx.dyn.len {
     ctx with { cur_size = lp.sz, dyn_head = 0, dyn = ctx.dyn.slice(lp.head, ctx.dyn.len) }
   } else { ctx with { cur_size = lp.sz, dyn_head = lp.head } }
 }
@@ -165,10 +177,10 @@ hpack_set_max_size(ctx: HpackContext, new_size: int) -> HpackContext {
 
 /// Resolves 1-based HPACK table index [idx] across static (`1..=61`) and dynamic (`>= 62`) tables.
 hpack_lookup_index(ctx: HpackContext, idx: int) -> HttpHeader | #hpackError {
-  if idx <= 0 { #hpackError } else if idx <= 61 {
+  if idx <= 0 { #hpackError } else if idx <= HP_STATIC_COUNT {
     HttpHeader(name: http_str_bytes(hpack_static_name(idx)), value: http_str_bytes(hpack_static_value(idx)))
   } else {
-    k = idx - 62;
+    k = idx - HP_DYN_BASE;
     live = ctx.dyn.len - ctx.dyn_head;
     if k >= live { #hpackError } else { ctx.dyn[ctx.dyn.len - 1 - k] else #outOfBounds -> HttpHeader() }
   }
@@ -179,7 +191,7 @@ local hp_find_header(ctx: HpackContext, h: HttpHeader) -> HpackFindOut {
   st = loop i {
     initial .ex = 0;
     initial .nm = 0;
-    while i < 61 && ex == 0;
+    while i < HP_STATIC_COUNT && ex == 0;
     idx = i + 1;
     if http_bytes_eq_str(h.name, hpack_static_name(idx), false) {
       nm' = if nm == 0 then idx else nm;
@@ -196,7 +208,7 @@ local hp_find_header(ctx: HpackContext, h: HttpHeader) -> HpackFindOut {
       while k < live && ex == 0;
       e = ctx.dyn[ctx.dyn.len - 1 - k] else #outOfBounds -> HttpHeader();
       if http_bytes_eq(h.name, e.name, false) {
-        idx = 62 + k;
+        idx = HP_DYN_BASE + k;
         nm' = if nm == 0 then idx else nm;
         if http_bytes_eq(h.value, e.value, false) {
           ex' = idx;

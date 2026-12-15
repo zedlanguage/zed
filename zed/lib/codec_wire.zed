@@ -1,6 +1,123 @@
 //! Strict RFC 8259 iterative O(N) depth-capped JSON validator & UTF-8 string encoder
 //! (`zed/lib/codec_wire.zed`, `PortCaps = []`). Pure, zero recursion, zero host I/O.
 
+/// ASCII digit `'0'` (`0x30`).
+local CW_DIGIT_0 = 48;
+
+/// Offset mapping uppercase hex `'A'..'F'` to `10..=15`.
+local CW_HEX_UPPER_OFF = 55;
+
+/// Offset mapping lowercase hex `'a'..'f'` to `10..=15`.
+local CW_HEX_LOWER_OFF = 87;
+
+/// Base-10 decimal radix.
+local CW_DEC_RADIX = 10;
+
+/// Base-16 hexadecimal radix.
+local CW_HEX_RADIX = 16;
+
+/// Shift for 4-bit hex nibble (`4`).
+local CW_NIBBLE_SHIFT = 4;
+
+/// Mask for 4-bit hex nibble (`0x0F`).
+local CW_NIBBLE_MASK = 15;
+
+/// Multiplier for nibble 1 in a 4-digit hex escape (`16^2 = 256`).
+local CW_HEX_M2 = 256;
+
+/// Multiplier for nibble 0 in a 4-digit hex escape (`16^3 = 4096`).
+local CW_HEX_M3 = 4096;
+
+/// ASCII space (`0x20`), first printable byte.
+local CW_SPACE = 32;
+
+/// ASCII double quote (`"`).
+local CW_QUOTE = 34;
+
+/// ASCII comma (`,`).
+local CW_COMMA = 44;
+
+/// ASCII minus (`-`).
+local CW_MINUS = 45;
+
+/// ASCII period (`.`).
+local CW_DOT = 46;
+
+/// ASCII colon (`:`).
+local CW_COLON = 58;
+
+/// ASCII uppercase `'E'`.
+local CW_UPPER_E = 69;
+
+/// ASCII left bracket (`[`).
+local CW_LBRACK = 91;
+
+/// ASCII backslash (`\`).
+local CW_BACKSLASH = 92;
+
+/// ASCII right bracket (`]`).
+local CW_RBRACK = 93;
+
+/// ASCII lowercase `'b'`.
+local CW_LOWER_B = 98;
+
+/// ASCII lowercase `'e'`.
+local CW_LOWER_E = 101;
+
+/// ASCII lowercase `'f'`.
+local CW_LOWER_F = 102;
+
+/// ASCII lowercase `'n'`.
+local CW_LOWER_N = 110;
+
+/// ASCII lowercase `'r'`.
+local CW_LOWER_R = 114;
+
+/// ASCII lowercase `'t'`.
+local CW_LOWER_T = 116;
+
+/// ASCII lowercase `'u'`.
+local CW_LOWER_U = 117;
+
+/// ASCII left brace (`{`).
+local CW_LBRACE = 123;
+
+/// ASCII right brace (`}`).
+local CW_RBRACE = 125;
+
+/// UTF-8 continuation byte minimum (`0x80`).
+local CW_UTF8_CONT_MIN = 0x80;
+
+/// UTF-8 continuation byte maximum (`0xBF`).
+local CW_UTF8_CONT_MAX = 0xBF;
+
+/// UTF-8 2-byte minimum valid lead (`0xC2`).
+local CW_UTF8_LEAD2_MIN = 0xC2;
+
+/// UTF-8 3-byte lead threshold (`0xE0`).
+local CW_UTF8_LEAD3 = 0xE0;
+
+/// UTF-8 surrogate lead byte (`0xED`).
+local CW_UTF8_SUR_LEAD = 0xED;
+
+/// UTF-8 3-byte overlong/surrogate boundary (`0xA0`).
+local CW_UTF8_LEAD3_MID = 0xA0;
+
+/// UTF-8 4-byte lead threshold (`0xF0`).
+local CW_UTF8_LEAD4 = 0xF0;
+
+/// UTF-8 4-byte maximum valid lead (`0xF4`).
+local CW_UTF8_MAX = 0xF4;
+
+/// UTF-8 4-byte overlong/ceiling boundary (`0x90`).
+local CW_UTF8_LEAD4_MID = 0x90;
+
+/// Byte length of a `\uXXXX` escape (`6`).
+local CW_UESC_LEN = 6;
+
+/// Byte length of a `\uXXXX\uYYYY` surrogate pair escape (`12`).
+local CW_SUR_PAIR_LEN = 12;
+
 // --- 1. Lexical Classifiers & Early-Stopping O(N) Scanners ---
 
 /// Returns `true` iff [b] is RFC 8259 whitespace (`SP`, `HT`, `LF`, `CR`).
@@ -10,17 +127,19 @@ json_is_ws(b: int) -> bool = b is int[9..=10, 13, 32];
 json_is_digit(b: int) -> bool = b is int[48..=57];
 
 /// Decodes ASCII hex byte [b] to `0..=15`, or `-1` if invalid.
-json_hex_nibble(b: int) -> int = if b is int[48..=57] then b - 48 else if b is int[65..=70] then b
-  - 55 else if b is int[97..=102] then b - 87 else -1;
+json_hex_nibble(b: int) -> int = if b is int[48..=57] then b - CW_DIGIT_0 else if b is int[65..=70] then b
+  - CW_HEX_UPPER_OFF else if b is int[97..=102] then b - CW_HEX_LOWER_OFF else -1;
 
 /// Parses four ASCII hex digits from [raw] at [pos], returning `-1` on invalid input.
 json_parse_hex4(raw: [int], pos: int) -> int {
-  if pos + 4 > raw.len() { -1 } else {
+  if pos + CW_NIBBLE_SHIFT > raw.len() { -1 } else {
     d0 = json_hex_nibble(raw[pos] else #outOfBounds -> -1);
     d1 = json_hex_nibble(raw[pos + 1] else #outOfBounds -> -1);
     d2 = json_hex_nibble(raw[pos + 2] else #outOfBounds -> -1);
     d3 = json_hex_nibble(raw[pos + 3] else #outOfBounds -> -1);
-    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 { -1 } else { d0 * 4096 + d1 * 256 + d2 * 16 + d3 }
+    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 { -1 } else {
+      d0 * CW_HEX_M3 + d1 * CW_HEX_M2 + d2 * CW_HEX_RADIX + d3
+    }
   }
 }
 
@@ -34,30 +153,29 @@ json_skip_ws(raw: [int], start: int) -> int {
   lp.cur
 }
 
-local cw_is_cont(b: int) -> bool = b >= 0x80 && b <= 0xBF;
+local cw_is_cont(b: int) -> bool = b >= CW_UTF8_CONT_MIN && b <= CW_UTF8_CONT_MAX;
 
 // RFC 3629 §4 UTF-8 validator: returns code point byte length (1..4) or -1.
 local cw_utf8_step(raw: [int], p: int, n: int) -> int {
   b0 = if p >= 0 && p < n { raw[p] else #outOfBounds -> -1 } else { -1 };
-  if b0 < 0 || b0 > 0xF4 || b0 == 0xC0 || b0 == 0xC1 || b0 >= 0x80 && b0 < 0xC2 { -1 } else if b0 < 0x80 {
-    1
-  } else if b0 < 0xE0 {
+  if b0 < 0 || b0 > CW_UTF8_MAX || b0 >= CW_UTF8_CONT_MIN && b0 < CW_UTF8_LEAD2_MIN { -1 } else if b0
+    < CW_UTF8_CONT_MIN { 1 } else if b0 < CW_UTF8_LEAD3 {
     if p + 1 < n && cw_is_cont(raw[p + 1] else #outOfBounds -> -1) { 2 } else { -1 }
-  } else if b0 < 0xF0 {
+  } else if b0 < CW_UTF8_LEAD4 {
     b1 = raw[p + 1] else #outOfBounds -> -1;
     if p + 2 < n
       && cw_is_cont(b1)
       && cw_is_cont(raw[p + 2] else #outOfBounds -> -1)
-      && !(b0 == 0xE0 && b1 < 0xA0)
-      && !(b0 == 0xED && b1 >= 0xA0) { 3 } else { -1 }
+      && !(b0 == CW_UTF8_LEAD3 && b1 < CW_UTF8_LEAD3_MID)
+      && !(b0 == CW_UTF8_SUR_LEAD && b1 >= CW_UTF8_LEAD3_MID) { 3 } else { -1 }
   } else {
     b1 = raw[p + 1] else #outOfBounds -> -1;
     if p + 3 < n
       && cw_is_cont(b1)
       && cw_is_cont(raw[p + 2] else #outOfBounds -> -1)
       && cw_is_cont(raw[p + 3] else #outOfBounds -> -1)
-      && !(b0 == 0xF0 && b1 < 0x90)
-      && !(b0 == 0xF4 && b1 >= 0x90) { 4 } else { -1 }
+      && !(b0 == CW_UTF8_LEAD4 && b1 < CW_UTF8_LEAD4_MID)
+      && !(b0 == CW_UTF8_MAX && b1 >= CW_UTF8_LEAD4_MID) { 4 } else { -1 }
   }
 }
 
@@ -65,7 +183,7 @@ local cw_utf8_step(raw: [int], p: int, n: int) -> int {
 /// on invalid escape, unescaped control byte (`< 0x20`), or bad surrogate.
 json_scan_string(raw: [int], start: int) -> int {
   n = raw.len();
-  if start >= n || (raw[start] else #outOfBounds -> 0) != 34 { -1 } else {
+  if start >= n || (raw[start] else #outOfBounds -> 0) != CW_QUOTE { -1 } else {
     lp = loop step {
       initial .pos = start + 1;
       initial .done = false;
@@ -74,32 +192,34 @@ json_scan_string(raw: [int], start: int) -> int {
 
       is_eof = pos >= n;
       b = if !is_eof { raw[pos] else #outOfBounds -> -1 } else { -1 };
-      is_end = !is_eof && b == 34;
-      is_ctl = !is_eof && b < 32;
-      is_esc = !is_eof && b == 92;
+      is_end = !is_eof && b == CW_QUOTE;
+      is_ctl = !is_eof && b < CW_SPACE;
+      is_esc = !is_eof && b == CW_BACKSLASH;
 
       esc_next = if is_esc && pos + 1 < n { raw[pos + 1] else #outOfBounds -> -1 } else { -1 };
       simple_esc = esc_next is int[34, 47, 92, 98, 102, 110, 114, 116];
-      is_u = is_esc && esc_next == 117;
+      is_u = is_esc && esc_next == CW_LOWER_U;
       cp = if is_u then json_parse_hex4(raw, pos + 2) else 0;
       is_hi_sur = is_u && cp is int[0xD800..=0xDBFF];
       is_lo_sur = is_u && cp is int[0xDC00..=0xDFFF];
       pair_ok = if is_hi_sur {
         b_sl = raw[pos + 6] else #outOfBounds -> -1;
         b_u = raw[pos + 7] else #outOfBounds -> -1;
-        lo = if b_sl == 92 && b_u == 117 then json_parse_hex4(raw, pos + 8) else -1;
+        lo = if b_sl == CW_BACKSLASH && b_u == CW_LOWER_U then json_parse_hex4(raw, pos + 8) else -1;
         lo is int[0xDC00..=0xDFFF]
       } else { true };
       esc_err = is_esc && (!simple_esc && !is_u || is_u && (cp < 0 || is_lo_sur || is_hi_sur && !pair_ok));
-      u8 = if !is_eof && !is_end && !is_ctl && !is_esc && b >= 128 { cw_utf8_step(raw, pos, n) } else { 1 };
+      u8 = if !is_eof && !is_end && !is_ctl && !is_esc && b >= CW_UTF8_CONT_MIN {
+        cw_utf8_step(raw, pos, n)
+      } else { 1 };
 
       err' = if is_eof || u8 < 0 { -1 } else if is_ctl || esc_err { -2 } else { 0 };
       done' = is_end;
       pos' = if is_end { pos + 1 } else if is_esc && simple_esc { pos + 2 } else if is_u
         && is_hi_sur
-        && pair_ok { pos + 12 } else if is_u && cp >= 0 && !is_lo_sur { pos + 6 } else if u8 > 1 {
-        pos + u8
-      } else { pos + 1 };
+        && pair_ok { pos + CW_SUR_PAIR_LEN } else if is_u && cp >= 0 && !is_lo_sur {
+        pos + CW_UESC_LEN
+      } else if u8 > 1 { pos + u8 } else { pos + 1 };
     };
     if lp.err != 0 { lp.err } else if lp.done { lp.pos } else { -1 }
   }
@@ -118,21 +238,22 @@ json_scan_digits(raw: [int], start: int) -> int {
 // Scans a strict RFC 8259 JSON number; returns next offset or `-1` on syntax violation.
 json_scan_number(raw: [int], start: int) -> int {
   n = raw.len();
-  p0 = if start < n && (raw[start] else #outOfBounds -> 0) == 45 { start + 1 } else { start };
+  p0 = if start < n && (raw[start] else #outOfBounds -> 0) == CW_MINUS { start + 1 } else { start };
   if p0 >= n { -1 } else {
     first = raw[p0] else #outOfBounds -> 0;
-    p_int = if first == 48 {
+    p_int = if first == CW_DIGIT_0 {
       nxt = if p0 + 1 < n { raw[p0 + 1] else #outOfBounds -> 0 } else { 0 };
       if json_is_digit(nxt) { -1 } else { p0 + 1 }
     } else if first is int[49..=57] { json_scan_digits(raw, p0) } else { -1 };
     if p_int < 0 { -1 } else {
-      p_frac = if p_int < n && (raw[p_int] else #outOfBounds -> 0) == 46 {
+      p_frac = if p_int < n && (raw[p_int] else #outOfBounds -> 0) == CW_DOT {
         f0 = p_int + 1;
         f1 = json_scan_digits(raw, f0);
         if f1 == f0 { -1 } else { f1 }
       } else { p_int };
       if p_frac < 0 { -1 } else if p_frac < n
-        && ((raw[p_frac] else #outOfBounds -> 0) == 101 || (raw[p_frac] else #outOfBounds -> 0) == 69) {
+        && ((raw[p_frac] else #outOfBounds -> 0) == CW_LOWER_E
+          || (raw[p_frac] else #outOfBounds -> 0) == CW_UPPER_E) {
         e0 = p_frac + 1;
         eb = if e0 < n { raw[e0] else #outOfBounds -> 0 } else { 0 };
         e1 = if eb is int[43, 45] then e0 + 1 else e0;
@@ -175,12 +296,12 @@ json_stack_push(stack: [int], sp: int, kind: int) -> [int] = if sp >= 0 && sp < 
 } else { stack.push(kind) };
 
 /// Advances one value-position JSON state transition for [raw] at byte [b] / offset [p].
-local json_step_val(raw: [int], p: int, b: int, max_depth: int, s: JsonStep) -> JsonStep = if b == 91
-  || b == 123 {
+local json_step_val(raw: [int], p: int, b: int, max_depth: int, s: JsonStep) -> JsonStep = if b == CW_LBRACK
+  || b == CW_LBRACE {
   nd = s.sp + 1;
   if nd > max_depth { s with { pos = p, err = 2 } } else {
-    kind = if b == 91 then 1 else 2;
-    nm = if b == 91 then 4 else 2;
+    kind = if b == CW_LBRACK then 1 else 2;
+    nm = if b == CW_LBRACK then 4 else 2;
     np = if nd > s.peak then nd else s.peak;
     JsonStep(
       pos: p + 1,
@@ -193,7 +314,7 @@ local json_step_val(raw: [int], p: int, b: int, max_depth: int, s: JsonStep) -> 
       err: 0,
     )
   }
-} else if b == 34 {
+} else if b == CW_QUOTE {
   ss = json_scan_string(raw, p);
   if ss == -2 then s with { pos = p, err = 3 } else if ss < 0 then s with { pos = p, err = 1 } else s with {
     pos = ss,
@@ -201,15 +322,16 @@ local json_step_val(raw: [int], p: int, b: int, max_depth: int, s: JsonStep) -> 
     vals = s.vals + 1,
   }
 } else if b is int[102, 110, 116] {
-  lit = if b == 116 then [116, 114, 117, 101] else if b == 102 then [102, 97, 108, 115, 101] else [
-    110,
-    117,
+  lit = if b == CW_LOWER_T then [116, 114, 117, 101] else if b == CW_LOWER_F then [
+    102,
+    97,
     108,
-    108,
-  ];
+    115,
+    101,
+  ] else [110, 117, 108, 108];
   nt = json_match_lit(raw, p, lit);
   if nt < 0 then s with { pos = p, err = 1 } else s with { pos = nt, mode = 1, vals = s.vals + 1 }
-} else if b == 45 || json_is_digit(b) {
+} else if b == CW_MINUS || json_is_digit(b) {
   nu = json_scan_number(raw, p);
   if nu < 0 then s with { pos = p, err = 1 } else s with { pos = nu, mode = 1, vals = s.vals + 1 }
 } else { s with { pos = p, err = 1 } };
@@ -234,33 +356,31 @@ json_validate_bytes(raw: [int], max_depth: int) -> JsonStats
         if p < n then s with { pos = p, err = 4 } else s with { pos = p, done = true }
       } else {
         top = s.stack[s.sp - 1] else #outOfBounds -> 0;
-        if b == 44 {
+        if b == CW_COMMA {
           nm = if top == 1 then 0 else 2;
           pa = json_skip_ws(raw, p + 1);
           ba = if pa < n then (raw[pa] else #outOfBounds -> -1) else -1;
-          if top == 1 && ba == 93 || top == 2 && ba == 125 then s with { pos = p, err = 1 } else s with {
-            pos = pa,
-            mode = nm,
-          }
-        } else if top == 1 && b == 93 || top == 2 && b == 125 {
+          if top == 1 && ba == CW_RBRACK || top == 2 && ba == CW_RBRACE then s with {
+            pos = p,
+            err = 1,
+          } else s with { pos = pa, mode = nm }
+        } else if top == 1 && b == CW_RBRACK || top == 2 && b == CW_RBRACE {
           s with { pos = p + 1, mode = 1, sp = s.sp - 1 }
         } else { s with { pos = p, err = 1 } }
       },
-      2 -> if b == 125 { s with { pos = p + 1, mode = 1, sp = s.sp - 1 } } else if b == 34 {
+      2 -> if b == CW_RBRACE { s with { pos = p + 1, mode = 1, sp = s.sp - 1 } } else if b == CW_QUOTE {
         ks = json_scan_string(raw, p);
         if ks == -2 then s with { pos = p, err = 3 } else if ks < 0 then s with {
           pos = p,
           err = 1,
         } else s with { pos = ks, mode = 3 }
       } else { s with { pos = p, err = 1 } },
-      3 -> if b == 58 then s with { pos = p + 1, mode = 0 } else s with { pos = p, err = 1 },
-      _ -> if s.mode == 4 && b == 93 then s with { pos = p + 1, mode = 1, sp = s.sp - 1 } else json_step_val(
-        raw,
-        p,
-        b,
-        max_depth,
-        s,
-      ),
+      3 -> if b == CW_COLON then s with { pos = p + 1, mode = 0 } else s with { pos = p, err = 1 },
+      _ -> if s.mode == 4 && b == CW_RBRACK then s with {
+        pos = p + 1,
+        mode = 1,
+        sp = s.sp - 1,
+      } else json_step_val(raw, p, b, max_depth, s),
     };
   }.s;
   if lp.err == 2 then #jsonDepthExceeded else if lp.err == 3 then #jsonInvalidEscape else if lp.err
@@ -271,7 +391,7 @@ json_validate_bytes(raw: [int], max_depth: int) -> JsonStats
   )
 }
 
-json_hex_digit(n: int) -> int = if n < 10 { 48 + n } else { 87 + n };
+json_hex_digit(n: int) -> int = if n < CW_DEC_RADIX { CW_DIGIT_0 + n } else { CW_HEX_LOWER_OFF + n };
 
 local cw_push_span(out: [int], raw: [int], p: int, len: int) -> [int] = if len == 2 {
   out.push(raw[p] else #outOfBounds -> 0).push(raw[p + 1] else #outOfBounds -> 0)
@@ -294,33 +414,33 @@ json_encode_string(raw: [int]) -> [int] | #jsonSyntaxError {
   n = raw.len();
   lp = loop {
     initial p = 0;
-    initial .out: [int] = [34];
+    initial .out: [int] = [CW_QUOTE];
     initial .bad = false;
     while p < n && !bad;
     b = raw[p] else #outOfBounds -> -1;
-    u8 = if b >= 128 { cw_utf8_step(raw, p, n) } else if b < 0 { -1 } else { 1 };
+    u8 = if b >= CW_UTF8_CONT_MIN { cw_utf8_step(raw, p, n) } else if b < 0 { -1 } else { 1 };
     bad' = u8 < 0;
     if u8 > 0 {
       out' = match b {
-        (34 | 92) -> out.push(92).push(b),
-        8 -> out.push(92).push(98),
-        12 -> out.push(92).push(102),
-        10 -> out.push(92).push(110),
-        13 -> out.push(92).push(114),
-        9 -> out.push(92).push(116),
+        (34 | 92) -> out.push(CW_BACKSLASH).push(b),
+        8 -> out.push(CW_BACKSLASH).push(CW_LOWER_B),
+        12 -> out.push(CW_BACKSLASH).push(CW_LOWER_F),
+        10 -> out.push(CW_BACKSLASH).push(CW_LOWER_N),
+        13 -> out.push(CW_BACKSLASH).push(CW_LOWER_R),
+        9 -> out.push(CW_BACKSLASH).push(CW_LOWER_T),
         (c is int[0..=31]) -> out
-          .push(92)
-          .push(117)
-          .push(48)
-          .push(48)
-          .push(json_hex_digit(shr(c, 4)))
-          .push(json_hex_digit(bitAnd(c, 15))),
+          .push(CW_BACKSLASH)
+          .push(CW_LOWER_U)
+          .push(CW_DIGIT_0)
+          .push(CW_DIGIT_0)
+          .push(json_hex_digit(shr(c, CW_NIBBLE_SHIFT)))
+          .push(json_hex_digit(bitAnd(c, CW_NIBBLE_MASK))),
         _ -> if u8 > 1 then cw_push_span(out, raw, p, u8) else out.push(b),
       };
       p' = p + u8;
     };
   };
-  if lp.bad { #jsonSyntaxError } else { lp.out.push(34) }
+  if lp.bad { #jsonSyntaxError } else { lp.out.push(CW_QUOTE) }
 }
 
 // --- 3. Benchmark Entrypoint & Self-Check ---
@@ -329,12 +449,12 @@ json_encode_string(raw: [int]) -> [int] | #jsonSyntaxError {
 json_bench_linear(n: int) -> int {
   count = if n < 0 { 0 } else { n };
   jbuf_lp = loop i {
-    initial .buf: [int] = [91];
+    initial .buf: [int] = [CW_LBRACK];
     while i < count;
-    b1 = if i > 0 { buf.push(44) } else { buf };
-    buf' = b1.push(48 + i mod 10);
+    b1 = if i > 0 { buf.push(CW_COMMA) } else { buf };
+    buf' = b1.push(CW_DIGIT_0 + i mod CW_DEC_RADIX);
   };
-  jbuf = jbuf_lp.buf.push(93);
+  jbuf = jbuf_lp.buf.push(CW_RBRACK);
   st = json_validate_bytes(jbuf, 32)
     else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> JsonStats();
   st.values

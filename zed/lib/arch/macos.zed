@@ -14,16 +14,22 @@ import arch.target.{
 };
 
 /// macOS `mmap` `MAP_JIT` flag (`0x0800 = 2048`).
-MACOS_MAP_JIT: int = 2048;
+MACOS_MAP_JIT = 2048;
 
 /// macOS `openat` `O_NOFOLLOW` flag (`0x0100 = 256`).
-MACOS_O_NOFOLLOW: int = 256;
+MACOS_O_NOFOLLOW = 256;
 
 /// macOS `fcntl` command `F_GETPATH` (`50`).
-MACOS_F_GETPATH: int = 50;
+MACOS_F_GETPATH = 50;
 
 /// macOS `RUSAGE_INFO_V4` selector (`4`, populates `ri_instructions` on Apple Silicon).
-MACOS_RUSAGE_INFO_V4: int = 4;
+MACOS_RUSAGE_INFO_V4 = 4;
+
+/// ASCII `/` path separator byte.
+local ASCII_SLASH = 47;
+
+/// ASCII `.` path component byte.
+local ASCII_DOT = 46;
 
 /// Applies Darwin leading-`_` C ABI symbol mangling.
 macos_mangle_symbol(name: Utf8String) -> Utf8String = "_" ++ name;
@@ -46,9 +52,9 @@ local mac_has_dotdot(p: [int]) -> bool {
     while i < n && !found;
     c0 = p[i] else #outOfBounds -> 0;
     c1 = p[i + 1] else #outOfBounds -> 0;
-    prev_sep = i == 0 || (p[i - 1] else #outOfBounds -> 0) == 47;
-    next_sep = i + 2 >= n || (p[i + 2] else #outOfBounds -> 0) == 47;
-    found' = prev_sep && c0 == 46 && c1 == 46 && next_sep;
+    prev_sep = i == 0 || (p[i - 1] else #outOfBounds -> 0) == ASCII_SLASH;
+    next_sep = i + 2 >= n || (p[i + 2] else #outOfBounds -> 0) == ASCII_SLASH;
+    found' = prev_sep && c0 == ASCII_DOT && c1 == ASCII_DOT && next_sep;
   }.found
 }
 
@@ -73,7 +79,9 @@ macos_check_confined_path(root_bytes: [int], resolved_bytes: [int], saw_eloop: b
         ok' = (root_bytes[i] else #outOfBounds -> 0) == (resolved_bytes[i] else #outOfBounds -> 0);
       }.ok;
       last_r = root_bytes[rn - 1] else #outOfBounds -> 0;
-      boundary_ok = pn == rn || last_r == 47 || (resolved_bytes[rn] else #outOfBounds -> 0) == 47;
+      boundary_ok = pn == rn
+        || last_r == ASCII_SLASH
+        || (resolved_bytes[rn] else #outOfBounds -> 0) == ASCII_SLASH;
       if pref_ok && boundary_ok then #ok else #pathTraversal
     }
   }

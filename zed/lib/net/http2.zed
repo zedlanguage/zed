@@ -1,5 +1,4 @@
-//! Full RFC 9113 HTTP/2 binary frame codec (all 10 frame types), per-stream state machine, connection and
-//! stream flow-control windows, and HPACK header-block reassembly (`zed/lib/net/http2.zed`, `PortCaps = []`).
+//! RFC 9113 HTTP/2 binary frame codec, stream state machine, flow control, and HPACK (`PortCaps = []`).
 
 import net.hpack.{HpackContext, hpack_context_new, hpack_decode, hpack_encode, hpack_set_max_size};
 
@@ -54,6 +53,12 @@ H2_FLAG_PADDED = 8;
 
 H2_FLAG_PRIORITY = 32;
 
+/// Auto-total map of HTTP/2 wire header, preface, window, and bitmask constants.
+local H2W = { #h -> 9, #pf -> 24, #hp -> 4096, #w -> 65535, #pg -> 8, #b -> 255, #s2 -> 16, #s1 -> 8 };
+
+/// Auto-total map of HTTP/2 31-bit stream ID mask, exclusive bit, and closed state tag.
+local H2M = { #cl -> 6, #m31 -> 2147483647, #b31 -> 2147483648 };
+
 /// Parsed or outbound RFC 9113 HTTP/2 binary frame.
 struct H2Frame { frame_type: int = 0, flags: int = 0, stream_id: int = 0, payload: [int] = [] }
 
@@ -95,20 +100,22 @@ struct H2Conn {
   stream_idx: Map(int, int) = Map(),
 }
 
-/// Result of stepping [H2Conn] with one incoming frame: updated [conn], control [replies], and completed
-/// [ready_stream_id] (`0` if none finished on this frame).
+/// Result of stepping [H2Conn] with one incoming frame.
 struct H2StepOut { conn: H2Conn, replies: [H2Frame] = [], ready_stream_id: int = 0 }
 
 /// Result of encoding an HTTP/2 response: updated [conn] and serialized wire [wire] bytes.
 struct H2RespFramesOut { conn: H2Conn, wire: [int] = [], unsent_body: [int] = [] }
 
 /// Initializes a new RFC 9113 [H2Conn] with default flow-control windows and HPACK contexts.
-h2_conn_new() -> H2Conn = H2Conn(hpack_enc: hpack_context_new(4096), hpack_dec: hpack_context_new(4096));
+h2_conn_new() -> H2Conn {
+  c = hpack_context_new(H2W[#hp]);
+  H2Conn(hpack_enc: c, hpack_dec: c)
+}
 
 /// Returns `true` iff [buf] starting at [off] begins with the 24-byte RFC 9113 client preface.
 h2_has_preface(buf: [int], off: int) -> bool = off >= 0
-  && off + 24 <= buf.len
-  && http_span_eq_str(buf, ByteSpan(off:, len: 24), "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", false);
+  && off + H2W[#pf] <= buf.len
+  && http_span_eq_str(buf, ByteSpan(off:, len: H2W[#pf]), "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", false);
 
 /// Encodes one RFC 9113 9-byte frame header and payload [f], validating [max_frame_size].
 h2_encode_frame(f: H2Frame, max_frame_size: int) -> [int]
@@ -120,20 +127,20 @@ h2_decode_frame(buf: [int], off: int, max_frame_size: int) -> H2DecodeOut
   | #incomplete
   | #h2FrameSizeError
   | #h2ProtocolError {
-  if off < 0 || off + 9 > buf.len { #incomplete } else {
-    plen = shl(bitAnd(buf[off] else #outOfBounds -> 0, 255), 16)
-      + shl(bitAnd(buf[off + 1] else #outOfBounds -> 0, 255), 8)
-      + bitAnd(buf[off + 2] else #outOfBounds -> 0, 255);
-    ft = bitAnd(buf[off + 3] else #outOfBounds -> 0, 255);
-    fl = bitAnd(buf[off + 4] else #outOfBounds -> 0, 255);
-    sid = bitAnd(h2_u32be(buf, off + 5), 2147483647);
-    if plen > max_frame_size { #h2FrameSizeError } else if off + 9 + plen > buf.len { #incomplete } else {
+  if off < 0 || off + H2W[#h] > buf.len { #incomplete } else {
+    plen = shl(bitAnd(buf[off] else #outOfBounds -> 0, H2W[#b]), H2W[#s2])
+      + shl(bitAnd(buf[off + 1] else #outOfBounds -> 0, H2W[#b]), H2W[#s1])
+      + bitAnd(buf[off + 2] else #outOfBounds -> 0, H2W[#b]);
+    ft = bitAnd(buf[off + 3] else #outOfBounds -> 0, H2W[#b]);
+    fl = bitAnd(buf[off + 4] else #outOfBounds -> 0, H2W[#b]);
+    sid = bitAnd(h2_u32be(buf, off + 5), H2M[#m31]);
+    end = off + H2W[#h] + plen;
+    if plen > max_frame_size { #h2FrameSizeError } else if end > buf.len { #incomplete } else {
       err = h2_validate_frame_meta(ft, fl, sid, plen);
       if err == 1 { #h2ProtocolError } else if err == 2 { #h2FrameSizeError } else {
-        payload = buf.slice(off + 9, off + 9 + plen);
         H2DecodeOut(
-          frame: H2Frame(frame_type: ft, flags: fl, stream_id: sid, payload:),
-          next_off: off + 9 + plen,
+          frame: H2Frame(frame_type: ft, flags: fl, stream_id: sid, payload: buf.slice(off + H2W[#h], end)),
+          next_off: end,
         )
       }
     }
@@ -147,7 +154,7 @@ h2_settings_frame(pairs: [(int, int)], ack: bool) -> H2Frame {
       initial .out: [int] = [];
       while i < pairs.len;
       (id, val) = pairs[i] else #outOfBounds -> (0, 0);
-      out' = h2_push_u32be(out.push(bitAnd(shr(id, 8), 255)).push(bitAnd(id, 255)), val);
+      out' = h2_push_u32be(out.push(bitAnd(shr(id, H2W[#s1]), H2W[#b])).push(bitAnd(id, H2W[#b])), val);
     }.out;
     H2Frame(frame_type: H2_SETTINGS, flags: 0, stream_id: 0, payload: pl)
   }
@@ -158,7 +165,7 @@ h2_ping_frame(opaque8: [int], ack: bool) -> H2Frame = H2Frame(
   frame_type: H2_PING,
   flags: if ack then H2_FLAG_ACK else 0,
   stream_id: 0,
-  payload: for i in 0..<8 { bitAnd(opaque8[i] else #outOfBounds -> 0, 255) },
+  payload: for i in 0..<H2W[#pg] { bitAnd(opaque8[i] else #outOfBounds -> 0, H2W[#b]) },
 );
 
 /// Builds an HTTP/2 `WINDOW_UPDATE` frame for [stream_id] with [increment].
@@ -166,13 +173,12 @@ h2_window_update_frame(stream_id: int, increment: int) -> H2Frame = H2Frame(
   frame_type: H2_WINDOW_UPDATE,
   flags: 0,
   stream_id:,
-  payload: h2_push_u32be([], bitAnd(increment, 2147483647)),
+  payload: h2_push_u32be([], bitAnd(increment, H2M[#m31])),
 );
 
 /// Builds an HTTP/2 `RST_STREAM` frame for [stream_id] carrying [error_code].
 h2_rst_stream_frame(stream_id: int, error_code: int) -> H2Frame = H2Frame(
   frame_type: H2_RST_STREAM,
-  flags: 0,
   stream_id:,
   payload: h2_push_u32be([], error_code),
 );
@@ -180,22 +186,20 @@ h2_rst_stream_frame(stream_id: int, error_code: int) -> H2Frame = H2Frame(
 /// Builds an HTTP/2 `GOAWAY` frame carrying [last_stream_id], [error_code], and [debug] bytes.
 h2_goaway_frame(last_stream_id: int, error_code: int, debug: [int]) -> H2Frame = H2Frame(
   frame_type: H2_GOAWAY,
-  flags: 0,
-  stream_id: 0,
   payload: http_append_bytes(
-    h2_push_u32be(h2_push_u32be([], bitAnd(last_stream_id, 2147483647)), error_code),
+    h2_push_u32be(h2_push_u32be([], bitAnd(last_stream_id, H2M[#m31])), error_code),
     debug,
   ),
 );
 
 /// Builds an HTTP/2 `PRIORITY` frame for [stream_id] depending on [dep_stream] with [weight].
 h2_priority_frame(stream_id: int, dep_stream: int, exclusive: bool, weight: int) -> H2Frame {
-  dep_w = bitOr(if exclusive then 2147483648 else 0, bitAnd(dep_stream, 2147483647));
+  dep_w = bitOr(if exclusive then H2M[#b31] else 0, bitAnd(dep_stream, H2M[#m31]));
   H2Frame(
     frame_type: H2_PRIORITY,
     flags: 0,
     stream_id:,
-    payload: h2_push_u32be([], dep_w).push(bitAnd(weight - 1, 255)),
+    payload: h2_push_u32be([], dep_w).push(bitAnd(weight - 1, H2W[#b])),
   )
 }
 
@@ -209,7 +213,7 @@ h2_push_promise_frame(
   frame_type: H2_PUSH_PROMISE,
   flags: if end_headers then H2_FLAG_END_HEADERS else 0,
   stream_id:,
-  payload: http_append_bytes(h2_push_u32be([], bitAnd(promised_id, 2147483647)), header_block),
+  payload: http_append_bytes(h2_push_u32be([], bitAnd(promised_id, H2M[#m31])), header_block),
 );
 
 /// Compacts closed streams out of [conn] when the stream table exceeds `2 * max_concurrent_streams`.
@@ -220,7 +224,7 @@ local h2_compact_closed(conn: H2Conn) -> H2Conn {
       initial .idx: Map(int, int) = Map();
       while i < conn.streams.len;
       st = conn.streams[i] else #outOfBounds -> H2Stream();
-      if st.state != 6 {
+      if st.state != H2M[#cl] {
         slot = ss.len;
         ss' = ss.push(st);
         idx' = idx.set(st.stream_id, slot);
@@ -232,14 +236,13 @@ local h2_compact_closed(conn: H2Conn) -> H2Conn {
 
 /// Closes stream at [slot], clearing buffered payloads and decrementing `active_streams`.
 local h2_close_stream(conn: H2Conn, slot: int, st0: H2Stream) -> H2Conn {
-  was_active = st0.state == 3 || st0.state == 4 || st0.state == 5;
+  was_active = st0.state is int[3..=5];
   na = if was_active && conn.active_streams > 0 then conn.active_streams - 1 else conn.active_streams;
-  closed = st0 with { state = 6, headers = [], header_frag = [], body = [] };
+  closed = st0 with { state = H2M[#cl], headers = [], header_frag = [], body = [] };
   h2_compact_closed(h2_put_stream(conn with { active_streams = na }, slot, closed))
 }
 
-/// Opens or looks up client stream [sid] inside [conn], enforcing RFC 9113 odd monotonic IDs and concurrency
-/// cap.
+/// Opens or looks up client stream [sid] inside [conn].
 local h2_open_stream(conn: H2Conn, sid: int, enforce_client_id: bool) -> (H2Conn, int) | #h2ProtocolError {
   existing = conn.stream_idx.get(sid) else #notFound -> -1;
   if existing >= 0 { (conn, existing) } else if enforce_client_id
@@ -252,7 +255,7 @@ local h2_open_stream(conn: H2Conn, sid: int, enforce_client_id: bool) -> (H2Conn
   } else {
     c0 = h2_compact_closed(conn);
     slot = c0.streams.len;
-    st = H2Stream(stream_id: sid, state: 0, send_window: c0.initial_window_size, recv_window: 65535);
+    st = H2Stream(stream_id: sid, state: 0, send_window: c0.initial_window_size, recv_window: H2W[#w]);
     c1 = c0 with {
       streams = c0.streams.push(st),
       stream_idx = c0.stream_idx.set(sid, slot),
@@ -278,8 +281,8 @@ local h2_apply_settings(conn: H2Conn, f: H2Frame) -> H2StepOut | #h2ProtocolErro
       initial .err = 0;
       while i * 6 < f.payload.len && err == 0;
       off = i * 6;
-      id = shl(bitAnd(f.payload[off] else #outOfBounds -> 0, 255), 8)
-        + bitAnd(f.payload[off + 1] else #outOfBounds -> 0, 255);
+      id = shl(bitAnd(f.payload[off] else #outOfBounds -> 0, H2W[#b]), 8)
+        + bitAnd(f.payload[off + 1] else #outOfBounds -> 0, H2W[#b]);
       val = h2_u32be(f.payload, off + 2);
       if id == 1 {
         c' = c with { hpack_enc = hpack_set_max_size(c.hpack_enc, val) };
@@ -392,7 +395,7 @@ local h2_apply_data(conn: H2Conn, f: H2Frame) -> H2StepOut
 
 /// Processes one incoming `WINDOW_UPDATE` frame [f], guarding against 31-bit overflow.
 local h2_apply_window_update(conn: H2Conn, f: H2Frame) -> H2StepOut | #h2ProtocolError | #h2FlowControlError {
-  inc = bitAnd(h2_u32be(f.payload, 0), 2147483647);
+  inc = bitAnd(h2_u32be(f.payload, 0), H2M[#m31]);
   if inc == 0 { #h2ProtocolError } else if f.stream_id == 0 {
     if conn.send_window + inc > 2147483647 { #h2FlowControlError } else {
       H2StepOut(conn: conn with { send_window = conn.send_window + inc })
@@ -420,8 +423,8 @@ h2_conn_step(conn: H2Conn, f: H2Frame) -> H2StepOut
       0 -> h2_apply_data(conn, f),
       1 -> h2_apply_headers(conn, f, false),
       2 -> {
-        dep = bitAnd(h2_u32be(f.payload, 0), 2147483647);
-        wt = bitAnd(f.payload[4] else #outOfBounds -> 0, 255) + 1;
+        dep = bitAnd(h2_u32be(f.payload, 0), H2M[#m31]);
+        wt = bitAnd(f.payload[4] else #outOfBounds -> 0, H2W[#b]) + 1;
         if dep == f.stream_id { #h2ProtocolError } else {
           match h2_open_stream(conn, f.stream_id, false) {
             #h2ProtocolError -> #h2ProtocolError,
@@ -444,7 +447,7 @@ h2_conn_step(conn: H2Conn, f: H2Frame) -> H2StepOut
       6 -> if bitAnd(f.flags, H2_FLAG_ACK) != 0 { H2StepOut(conn:) } else {
         H2StepOut(conn:, replies: [h2_ping_frame(f.payload, true)])
       },
-      7 -> H2StepOut(conn: conn with { goaway_last_stream = bitAnd(h2_u32be(f.payload, 0), 2147483647) }),
+      7 -> H2StepOut(conn: conn with { goaway_last_stream = bitAnd(h2_u32be(f.payload, 0), H2M[#m31]) }),
       8 -> h2_apply_window_update(conn, f),
       9 -> if conn.expect_cont_stream != f.stream_id then #h2ProtocolError else h2_apply_headers(
         conn,

@@ -1,6 +1,33 @@
 //! Safe Pickle VM state helpers, byte/UTF-8 scanners, and pure-data constructor whitelist
 //! (`zed/lib/formats/pickle_ops.zed`, `PortCaps = []`). Shared submodule of `formats.pickle_safe`.
 
+/// Auto-total map of Pickle VM byte/hash/UTF-8/node-kind constants.
+local PK = {
+  #byteMask -> 0xFF,
+  #bitsPerByte -> 8,
+  #nl -> 10,
+  #decRadix -> 10,
+  #ascii0 -> 48,
+  #hashMul1 -> 1315423911,
+  #hashMul2 -> 2654435761,
+  #hashAdd -> 17,
+  #hashMod -> 2147483647,
+  #memoMaxDigits -> 10,
+  #memoScanLim -> 11,
+  #u32Width -> 4,
+  #u32Frame -> 5,
+  #utf8Max -> 0xF4,
+  #utf8Ascii -> 0x80,
+  #utf8Lead2 -> 0xE0,
+  #utf8Lead3 -> 0xF0,
+  #utf8SurLead -> 0xED,
+  #utf8SurMid -> 0xA0,
+  #utf8FourMin -> 0x90,
+  #kindOpaque -> 10,
+  #kindWhitelist -> 11,
+  #kindGlobal -> 12,
+};
+
 /// Bounded Pickle stack-machine execution state.
 struct PklVm {
   pos: int = 0,
@@ -34,7 +61,7 @@ struct PklVm {
 /// Reads octet [i] from [buf], or `-1` out of range.
 pk_b(buf: [int], i: int) -> int = if i < 0 || i >= buf.len() then -1 else bitAnd(
   buf[i] else #outOfBounds -> 0,
-  0xFF,
+  PK[#byteMask],
 );
 
 /// Reads index [i] from [v] with default [def].
@@ -47,21 +74,21 @@ pk_set(v: [int], i: int, val: int) -> [int] = if i < 0 { v } else if i < v.len()
 
 /// Mixes integer [x] into rolling checksum [h].
 pk_mix(h: int, x: int) -> int {
-  r = (h * 1315423911 + x * 2654435761 + 17) mod 2147483647;
-  if r < 0 then r + 2147483647 else r
+  r = (h * PK[#hashMul1] + x * PK[#hashMul2] + PK[#hashAdd]) mod PK[#hashMod];
+  if r < 0 then r + PK[#hashMod] else r
 }
 
 /// Reads an unsigned little-endian integer of [width] bytes from [buf] at [off].
 pk_le_u(buf: [int], off: int, width: int) -> int = loop i {
   initial .acc = 0;
   while i < width;
-  acc' = acc + shl(pk_b(buf, off + i), i * 8);
+  acc' = acc + shl(pk_b(buf, off + i), i * PK[#bitsPerByte]);
 }.acc;
 
 /// Scans forward from [start] to the next newline byte (`0x0A`) within [n].
 pk_find_nl(buf: [int], start: int, n: int) -> int = loop {
   initial .p = start;
-  while p < n && pk_b(buf, p) != 10;
+  while p < n && pk_b(buf, p) != PK[#nl];
   p' = p + 1;
 }.p;
 
@@ -72,21 +99,22 @@ pk_valid_utf8(buf: [int], s: int, e: int) -> bool = loop {
   while p < e && ok;
   b0 = pk_b(buf, p);
   b1 = pk_b(buf, p + 1);
-  u = if b0 < 0 || b0 > 0xF4 || b0 is int[0x80..=0xC1] { -1 } else if b0 < 0x80 { 1 } else if b0 < 0xE0 {
-    if p + 1 < e && b1 is int[0x80..=0xBF] then 2 else -1
-  } else if b0 < 0xF0 {
+  u = if b0 < 0 || b0 > PK[#utf8Max] || b0 is int[0x80..=0xC1] { -1 } else if b0 < PK[#utf8Ascii] {
+    1
+  } else if b0 < PK[#utf8Lead2] { if p + 1 < e && b1 is int[0x80..=0xBF] then 2 else -1 } else if b0
+    < PK[#utf8Lead3] {
     if p + 2 < e
       && b1 is int[0x80..=0xBF]
       && pk_b(buf, p + 2) is int[0x80..=0xBF]
-      && !(b0 == 0xE0 && b1 < 0xA0)
-      && !(b0 == 0xED && b1 >= 0xA0) then 3 else -1
+      && !(b0 == PK[#utf8Lead2] && b1 < PK[#utf8SurMid])
+      && !(b0 == PK[#utf8SurLead] && b1 >= PK[#utf8SurMid]) then 3 else -1
   } else {
     if p + 3 < e
       && b1 is int[0x80..=0xBF]
       && pk_b(buf, p + 2) is int[0x80..=0xBF]
       && pk_b(buf, p + 3) is int[0x80..=0xBF]
-      && !(b0 == 0xF0 && b1 < 0x90)
-      && !(b0 == 0xF4 && b1 >= 0x90) then 4 else -1
+      && !(b0 == PK[#utf8Lead3] && b1 < PK[#utf8FourMin])
+      && !(b0 == PK[#utf8Max] && b1 >= PK[#utf8FourMin]) then 4 else -1
   };
   ok' = u > 0;
   p' = if u > 0 then p + u else p;
@@ -94,15 +122,15 @@ pk_valid_utf8(buf: [int], s: int, e: int) -> bool = loop {
 
 /// Parses a bounded ASCII decimal memo key strictly less than [max_memo].
 local pk_parse_dec(buf: [int], s: int, e: int, max_memo: int) -> int {
-  if s >= e || e - s >= 10 { -1 } else {
+  if s >= e || e - s >= PK[#memoMaxDigits] { -1 } else {
     lp = loop {
       initial .p = s;
       initial .acc = 0;
       initial .ok = true;
-      while p < e && ok && p - s < 10;
+      while p < e && ok && p - s < PK[#memoMaxDigits];
       b = pk_b(buf, p);
       ok' = b is int[48..=57];
-      acc' = if b is int[48..=57] then acc * 10 + (b - 48) else acc;
+      acc' = if b is int[48..=57] then acc * PK[#decRadix] + (b - PK[#ascii0]) else acc;
       p' = p + 1;
     };
     if lp.ok && lp.p >= e && lp.acc < max_memo then lp.acc else -1
@@ -113,9 +141,9 @@ local pk_parse_dec(buf: [int], s: int, e: int, max_memo: int) -> int {
 pk_memo_key(buf: [int], pos: int, n: int, op: int, max_memo: int) -> (int, int) = if op is int[0x68, 0x71] {
   if pos + 2 > n then (-2, pos) else (pk_b(buf, pos + 1), pos + 2)
 } else if op is int[0x6A, 0x72] {
-  if pos + 5 > n then (-2, pos) else (pk_le_u(buf, pos + 1, 4), pos + 5)
+  if pos + PK[#u32Frame] > n then (-2, pos) else (pk_le_u(buf, pos + 1, PK[#u32Width]), pos + PK[#u32Frame])
 } else {
-  lim = if pos + 11 < n then pos + 11 else n;
+  lim = if pos + PK[#memoScanLim] < n then pos + PK[#memoScanLim] else n;
   nl = pk_find_nl(buf, pos + 1, lim);
   if nl == n then (-2, pos) else if nl >= lim then (-1, pos) else (
     pk_parse_dec(buf, pos + 1, nl, max_memo),
@@ -196,7 +224,11 @@ pk_push_callable(
   aid: int,
   cid: int,
 ) -> PklVm {
-  first_red = !is_glob && !wl && cid >= 0 && pk_get(v.n_kind, cid, 0) == 12 && pk_get(v.n_wl, cid, 0) == 0;
+  first_red = !is_glob
+    && !wl
+    && cid >= 0
+    && pk_get(v.n_kind, cid, 0) == PK[#kindGlobal]
+    && pk_get(v.n_wl, cid, 0) == 0;
   cap_mn = !wl && v.opq_mo < 0;
   cap_arg = !is_glob
     && !wl
@@ -208,7 +240,9 @@ pk_push_callable(
     stack = pk_set(v.stack, bsp, v.n_kind.len()),
     sp = bsp + 1,
     mp = nmp,
-    n_kind = v.n_kind.push(if is_glob then 12 else if wl then 11 else 10),
+    n_kind = v.n_kind.push(
+      if is_glob then PK[#kindGlobal] else if wl then PK[#kindWhitelist] else PK[#kindOpaque],
+    ),
     n_off = v.n_off.push(no),
     n_len = v.n_len.push(nl),
     n_moff = v.n_moff.push(mo),
