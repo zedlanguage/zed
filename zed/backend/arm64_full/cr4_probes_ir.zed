@@ -8,25 +8,25 @@ import lower.{arm64_compile_cfg_fn};
 
 import programs.{mk_base_fn};
 
-local CR4_IR_UNREACH_DEF: int = 0;
+local CR4_IR_UNREACH_DEF = 0;
 
-local CR4_IR_NON_DOM_USE: int = 1;
+local CR4_IR_NON_DOM_USE = 1;
 
-local CR4_IR_BAD_PHI_PRED: int = 2;
+local CR4_IR_BAD_PHI_PRED = 2;
 
-local CR4_IR_BAD_FP_OP_I64: int = 4;
+local CR4_IR_BAD_FP_OP_I64 = 4;
 
-local CR4_IR_BAD_I64_OP_FP: int = 5;
+local CR4_IR_BAD_I64_OP_FP = 5;
 
-local CR4_IR_BAD_RET_TY: int = 7;
+local CR4_IR_BAD_RET_TY = 7;
 
-local CR4_IR_BAD_SWITCH_TGT: int = 8;
+local CR4_IR_BAD_SWITCH_TGT = 8;
 
-local CR4_IR_BAD_COND_TY: int = 9;
+local CR4_IR_BAD_COND_TY = 9;
 
-local CR4_IR_SECRET_SHIFT: int = 11;
+local CR4_IR_SECRET_SHIFT = 11;
 
-local CR4_IR_SECRET_MEM_IDX: int = 12;
+local CR4_IR_SECRET_MEM_IDX = 12;
 
 /// Builds CR4 adversarial IR probes `0..=3` (reachability, dominance, result type mismatch).
 local mk_cr4_ir_0(kind: int) -> IrFunc {

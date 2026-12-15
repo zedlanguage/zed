@@ -169,11 +169,11 @@ prog_intrinsics_combo() -> IrFunc {
   )
 }
 
-local BAD_CS_SDIV: int = 0;
+local BAD_CS_SDIV = 0;
 
-local BAD_CS_SECRET_BRANCH: int = 1;
+local BAD_CS_SECRET_BRANCH = 1;
 
-local BAD_CS_FP: int = 2;
+local BAD_CS_FP = 2;
 
 /// Builds an invalid `@cryptosafe` function (`kind`: `0=SDIV, 1=secret branch`).
 local prog_bad_cs_lo(kind: int) -> IrFunc {
