@@ -110,8 +110,6 @@ local eval_opt_int_expr(arena: AstArena, it: StringInterner, opt: ExprId | #none
   eid -> eval_static_int_expr(arena, it, eid),
 };
 
-/// Extracts [StaticTypeMeta] from type expression [tid] and validates static range invariants (`lo <= hi`).
-///
 /// Applies a range bound `(low, high, kind)` onto [meta], rejecting empty integer ranges (`E_INVALID_RANGE`).
 local apply_range_bound_meta(
   arena: AstArena,
