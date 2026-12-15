@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
-    WorkExpectation, black_box, check_scaling,
+    WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_check::{CheckConfig, check_module_source_with_config, elaborate_unit_checked};
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
@@ -152,19 +152,21 @@ fn run_compiled_l3_scaling(
     let large_n = small_n * 8;
     let jit_small = compile_opt_jit(&format!("{base}\nmain() -> int = {entry_fn}({small_n});\n"))?;
     let jit_large = compile_opt_jit(&format!("{base}\nmain() -> int = {entry_fn}({large_n});\n"))?;
-    let mut rt = RtContext::new(DEFAULT_STACK_LIMIT);
-    let rep = check_scaling(
+    let rep = check_scaling_fresh(
         bench_name,
         small_n,
         5,
-        |n| if n == small_n { &jit_small } else { &jit_large },
-        |jit| {
+        |n| {
+            let jit = if n == small_n { &jit_small } else { &jit_large };
+            (jit, RtContext::new(DEFAULT_STACK_LIMIT))
+        },
+        |(jit, mut rt)| {
             let w = jit.call_entry(&mut rt);
             assert!(w.is_ok(), "{bench_name} JIT call failed: {:?}", w.err());
-            black_box(w)
+            assert_eq!(rt.heap.live_objects(), 0, "{bench_name} leaked objects");
+            (rt, black_box(w))
         },
     )?;
-    assert_eq!(rt.heap.live_objects(), 0, "{bench_name} leaked objects");
     log_and_assert_linear(&rep)
 }
 

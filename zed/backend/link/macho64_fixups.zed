@@ -8,17 +8,27 @@
 
 import link_bytes.{align_up, append, gb, pad_len, pad_to, patch_u32, push_cstr, push_u16, push_u32, push_u64};
 
+import macho_consts.{
+  DYLD_CHAINED_BIND_BIT_HI,
+  DYLD_CHAINED_FIXUPS_HDR_SIZE,
+  DYLD_CHAINED_IMPORT,
+  DYLD_CHAINED_IMP_NAME_SHIFT,
+  DYLD_CHAINED_NEXT_SHIFT_HI,
+  DYLD_CHAINED_ORDINAL_MASK,
+  DYLD_CHAINED_PTR_64_OFFSET,
+  DYLD_CHAINED_PTR_START_NONE,
+  DYLD_CHAINED_REBASE_HI_MASK,
+  DYLD_CHAINED_SEG_HDR_SIZE,
+  DYLD_LIBSYSTEM_ORDINAL,
+};
+
+import wasm_link_consts.{MASK_U32, MASK_U8};
+
 /// Mach-O segment page size (`16 KiB`, valid on both x86-64 and Apple Silicon kernels).
 MACHO_PAGE = 16384;
 
 /// Image base (`__TEXT` vmaddr right after the 4 GiB `__PAGEZERO`).
 MACHO_BASE = 4294967296;
-
-/// `DYLD_CHAINED_PTR_64_OFFSET` pointer format.
-local PTR_64_OFFSET = 6;
-
-/// `DYLD_CHAINED_PTR_START_NONE` page marker.
-local PAGE_START_NONE = 65535;
 
 /// Address-sorted chained fixup list.
 ///
@@ -26,6 +36,7 @@ local PAGE_START_NONE = 65535;
 /// - [addr]: Virtual address of each pointer slot.
 /// - [bind]: `1` for `DYLD_CHAINED_PTR_64_BIND`, `0` for `DYLD_CHAINED_PTR_64_REBASE`.
 /// - [value]: Import ordinal (bind) or runtime target offset from the Mach-O header (rebase).
+/// - [addend]: Signed addend for bind entries (`0` for rebases).
 struct ChainedFixups { addr: [int], bind: [int], value: [int], addend: [int] }
 
 /// Writes one 64-bit chained pointer (`bind` bit 63, `next` bits 51..62) as two little-endian words.
@@ -35,13 +46,16 @@ struct ChainedFixups { addr: [int], bind: [int], value: [int], addend: [int] }
 /// - [pos]: Slot offset inside [buf].
 /// - [bind]: `1` for bind, `0` for rebase.
 /// - [value]: Ordinal (24 bits) or rebase target (36 bits).
+/// - [addend]: 8-bit inline addend for binds.
 /// - [next]: Stride to the next fixup in 4-byte units (`0` ends the chain).
 local chain_word(buf: [int], pos: int, bind: int, value: int, addend: int, next: int) -> [int] {
-  lo = if bind == 1 then bitAnd(value, 16777215) + shl(bitAnd(addend, 255), 24) else bitAnd(
-    value,
-    4294967295,
-  );
-  hi = if bind == 1 then 2147483648 + shl(next, 19) else bitAnd(shr(value, 32), 15) + shl(next, 19);
+  lo = if bind == 1 then bitAnd(value, DYLD_CHAINED_ORDINAL_MASK)
+    + shl(bitAnd(addend, MASK_U8), 24) else bitAnd(value, MASK_U32);
+  hi = if bind == 1 then DYLD_CHAINED_BIND_BIT_HI + shl(next, DYLD_CHAINED_NEXT_SHIFT_HI) else bitAnd(
+    shr(value, 32),
+    DYLD_CHAINED_REBASE_HI_MASK,
+  )
+    + shl(next, DYLD_CHAINED_NEXT_SHIFT_HI);
   patch_u32(patch_u32(buf, pos, lo), pos + 4, hi)
 }
 
@@ -79,7 +93,10 @@ encode_segment_chains(fx: ChainedFixups, content: [int], seg_va: int) -> [int] =
 /// - [seg_size]: Segment virtual size.
 local starts_in_segment(fx: ChainedFixups, seg_va: int, seg_size: int) -> [int] {
   pages = (seg_size + MACHO_PAGE - 1) div MACHO_PAGE;
-  hdr = push_u16(push_u16(push_u32([], 22 + 2 * pages), MACHO_PAGE), PTR_64_OFFSET);
+  hdr = push_u16(
+    push_u16(push_u32([], DYLD_CHAINED_SEG_HDR_SIZE + 2 * pages), MACHO_PAGE),
+    DYLD_CHAINED_PTR_64_OFFSET,
+  );
   h2 = push_u16(push_u32(push_u64(hdr, seg_va - MACHO_BASE), 0), pages);
   starts = loop p {
     initial .ps: [int] = [];
@@ -92,7 +109,9 @@ local starts_in_segment(fx: ChainedFixups, seg_va: int, seg_size: int) -> [int] 
       idx' = q + 1;
     }.idx;
     a = gb(fx.addr, k);
-    ps' = ps.push(if k < fx.addr.len && a >= lo && a < lo + MACHO_PAGE then a - lo else PAGE_START_NONE);
+    ps' = ps.push(
+      if k < fx.addr.len && a >= lo && a < lo + MACHO_PAGE then a - lo else DYLD_CHAINED_PTR_START_NONE,
+    );
   }.ps;
   loop i {
     initial .out = h2;
@@ -144,7 +163,7 @@ chained_fixups_blob(fx: ChainedFixups, seg_va: [int], seg_size: [int], imp_names
     out' = push_u32(out, gb(body.offs, i));
   }.out;
   starts = append(sii, body.recs);
-  imports_off = align_up(32 + starts.len, 4);
+  imports_off = align_up(DYLD_CHAINED_FIXUPS_HDR_SIZE + starts.len, 4);
   pool = loop i {
     initial .bytes = [0];
     initial .offs: [int] = [];
@@ -155,10 +174,13 @@ chained_fixups_blob(fx: ChainedFixups, seg_va: [int], seg_size: [int], imp_names
   imps = loop i {
     initial .out: [int] = [];
     while i < imp_names.len;
-    out' = push_u32(out, 1 + shl(gb(pool.offs, i), 9));
+    out' = push_u32(out, DYLD_LIBSYSTEM_ORDINAL + shl(gb(pool.offs, i), DYLD_CHAINED_IMP_NAME_SHIFT));
   }.out;
   symbols_off = imports_off + imps.len;
-  hdr = push_u32(push_u32(push_u32(push_u32(push_u32([], 0), 32), imports_off), symbols_off), imp_names.len);
-  h2 = pad_len(push_u32(push_u32(hdr, 1), 0), 32);
+  hdr = push_u32(
+    push_u32(push_u32(push_u32(push_u32([], 0), DYLD_CHAINED_FIXUPS_HDR_SIZE), imports_off), symbols_off),
+    imp_names.len,
+  );
+  h2 = pad_len(push_u32(push_u32(hdr, DYLD_CHAINED_IMPORT), 0), DYLD_CHAINED_FIXUPS_HDR_SIZE);
   pad_to(append(append(pad_len(append(h2, starts), imports_off), imps), pool.bytes), 8)
 }

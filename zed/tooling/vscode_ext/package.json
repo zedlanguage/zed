@@ -36,6 +36,7 @@
     "Visualization"
   ],
   "activationEvents": [
+    "onLanguage:zed",
     "onNotebook:zed-sketchbook-notebook"
   ],
   "main": "./src/extension.js",

@@ -1,0 +1,256 @@
+//! Shared PE32+/COFF format, SEH unwind, base-relocation, and layout-index constants.
+//!
+//! Pure constant module (`PortCaps = []`) consumed by `pe_coff_link.zed`, `pe_coff_tables.zed`, and
+//! `ctor_audit.zed`.
+
+/// DOS MZ signature byte 0 (`'M'`).
+DOS_MAGIC_M = 0x4D;
+
+/// DOS MZ signature byte 1 (`'Z'`).
+DOS_MAGIC_Z = 0x5A;
+
+/// Byte offset of `e_lfanew` inside the DOS header.
+DOS_LFANEW_OFF = 60;
+
+/// File offset of the `PE\0\0` signature emitted by `pe_coff_link` (`0x80`).
+PE_LFANEW = 0x80;
+
+/// PE signature byte 0 (`'P'`).
+PE_SIG0 = 0x50;
+
+/// PE signature byte 1 (`'E'`).
+PE_SIG1 = 0x45;
+
+/// Size of the COFF file header in bytes.
+COFF_HDR_SIZE = 20;
+
+/// Byte offset of `NumberOfSections` inside the COFF header.
+COFF_NSEC_OFF = 2;
+
+/// Byte offset of `SizeOfOptionalHeader` inside the COFF header.
+COFF_OPTSZ_OFF = 16;
+
+/// Size of one PE/COFF section header (`IMAGE_SECTION_HEADER`).
+PE_SHDR_SIZE = 40;
+
+/// Fixed byte width of a PE/COFF short section name.
+PE_SHDR_NAME_LEN = 8;
+
+/// Byte offset of `VirtualSize` inside `IMAGE_SECTION_HEADER`.
+PE_SHDR_VSIZE_OFF = 8;
+
+/// Byte offset of `SizeOfRawData` inside `IMAGE_SECTION_HEADER`.
+PE_SHDR_RAWSZ_OFF = 16;
+
+/// `IMAGE_FILE_MACHINE_I386` (`0x014C`).
+IMAGE_FILE_MACHINE_I386 = 0x014C;
+
+/// `IMAGE_FILE_MACHINE_AMD64` (`0x8664`).
+IMAGE_FILE_MACHINE_AMD64 = 0x8664;
+
+/// `IMAGE_FILE_MACHINE_ARM64` (`0xAA64`).
+IMAGE_FILE_MACHINE_ARM64 = 0xAA64;
+
+/// Optional header magic for PE32 (`0x010B`).
+PE32_MAGIC = 0x010B;
+
+/// Optional header magic for PE32+ (`0x020B`).
+PE32PLUS_MAGIC = 0x020B;
+
+/// Offset of `NumberOfRvaAndSizes` inside the PE32 optional header.
+PE32_DD_CNT_OFF = 92;
+
+/// Offset of `DataDirectory[0]` inside the PE32 optional header.
+PE32_DD_OFF = 96;
+
+/// Offset of `NumberOfRvaAndSizes` inside the PE32+ optional header.
+PE32PLUS_DD_CNT_OFF = 108;
+
+/// Offset of `DataDirectory[0]` inside the PE32+ optional header.
+PE32PLUS_DD_OFF = 112;
+
+/// Byte size of the PE32+ optional header with 16 data directories.
+PE_OPT_HDR_SIZE = 240;
+
+/// Number of sections emitted by `pe_coff_link` (`.text`, `.rdata`, `.pdata`, `.data`, `.reloc`).
+PE_NUM_SECTIONS = 5;
+
+/// Standard PE32+ data directory count.
+PE_NUM_DATA_DIRS = 16;
+
+/// `IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE` (`0x0022`).
+COFF_CHARS_EXE_LARGE = 0x0022;
+
+/// Linker major version byte in the PE32+ optional header.
+PE_LINKER_MAJOR = 14;
+
+/// Minimum OS / subsystem major version (`6` = Windows Vista / 6.x).
+PE_OS_VER_MAJOR = 6;
+
+/// Minimum OS / subsystem minor version for ARM64 (`2` = Windows 6.2).
+PE_SUBSYS_MINOR_ARM64 = 2;
+
+/// Windows console subsystem (`IMAGE_SUBSYSTEM_WINDOWS_CUI`).
+IMAGE_SUBSYSTEM_WINDOWS_CUI = 3;
+
+/// `HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE` (`0x8160`).
+PE_DLL_CHARS_MODERN = 0x8160;
+
+/// Default stack and heap reserve size (`1 MiB`).
+PE_STACK_HEAP_RESERVE = 1048576;
+
+/// Default stack and heap commit size (`4 KiB`).
+PE_STACK_HEAP_COMMIT = 4096;
+
+/// Data directory index: Import Table (`IMAGE_DIRECTORY_ENTRY_IMPORT`).
+IMAGE_DIR_IMPORT = 1;
+
+/// Data directory index: Exception Table (`IMAGE_DIRECTORY_ENTRY_EXCEPTION`).
+IMAGE_DIR_EXCEPTION = 3;
+
+/// Data directory index: Base Relocation Table (`IMAGE_DIRECTORY_ENTRY_BASERELOC`).
+IMAGE_DIR_BASERELOC = 5;
+
+/// Data directory index: TLS Table (`IMAGE_DIRECTORY_ENTRY_TLS`).
+IMAGE_DIR_TLS = 9;
+
+/// Data directory index: Import Address Table (`IMAGE_DIRECTORY_ENTRY_IAT`).
+IMAGE_DIR_IAT = 12;
+
+/// Size of one `IMAGE_DATA_DIRECTORY` entry (`VirtualAddress`, `Size`).
+IMAGE_DIR_ENTRY_SIZE = 8;
+
+/// `.text` characteristics: `CNT_CODE | MEM_EXECUTE | MEM_READ` (`0x60000020`).
+IMAGE_SCN_TEXT = 0x60000020;
+
+/// `.rdata` / `.pdata` characteristics: `CNT_INITIALIZED_DATA | MEM_READ` (`0x40000040`).
+IMAGE_SCN_RDATA = 0x40000040;
+
+/// `.data` characteristics: `CNT_INITIALIZED_DATA | MEM_READ | MEM_WRITE` (`0xC0000040`).
+IMAGE_SCN_DATA = 0xC0000040;
+
+/// `.reloc` characteristics: `CNT_INITIALIZED_DATA | MEM_DISCARDABLE | MEM_READ` (`0x42000040`).
+IMAGE_SCN_RELOC = 0x42000040;
+
+/// Size of one `IMAGE_IMPORT_DESCRIPTOR` entry in bytes.
+PE_IDT_ENTRY_SIZE = 20;
+
+/// Byte length of an ARM64 IAT thunk (`adrp; ldr; br`).
+PE_THUNK_SIZE_A64 = 12;
+
+/// Byte length of an x64 IAT thunk (6-byte `jmp [rip+disp32]`, padded to 8).
+PE_THUNK_SIZE_X64 = 8;
+
+/// Size of one ARM64 `RUNTIME_FUNCTION` `.pdata` record.
+PE_PDATA_SIZE_A64 = 8;
+
+/// Size of one x64 `RUNTIME_FUNCTION` `.pdata` record.
+PE_PDATA_SIZE_X64 = 12;
+
+/// Base-relocation block page granularity (`4 KiB`).
+PE_RELOC_PAGE_SIZE = 4096;
+
+/// `IMAGE_REL_BASED_DIR64 << 12` (`10 << 12 = 0xA000`).
+IMAGE_REL_BASED_DIR64_HI = 0xA000;
+
+/// Minimum virtual size assigned to empty PE sections so every section stays mapped.
+PE_EMPTY_VSIZE = 8;
+
+/// x64 `UNWIND_INFO` format version (`1`).
+UW_X64_VERSION = 1;
+
+/// x64 unwind op: `UWOP_ALLOC_LARGE` (16-bit scaled size, `info = 0`).
+UWOP_ALLOC_LARGE = 1;
+
+/// x64 unwind op: `UWOP_ALLOC_SMALL`.
+UWOP_ALLOC_SMALL = 2;
+
+/// x64 unwind op: `UWOP_ALLOC_LARGE` with 32-bit unscaled size (`op = 1, info = 1` -> `0x11`).
+UWOP_ALLOC_LARGE_32 = 0x11;
+
+/// x64 unwind op: `UWOP_PUSH_NONVOL` for `rbp` (`op = 0, reg = 5` -> `0x50`).
+UWOP_PUSH_RBP = 0x50;
+
+/// Maximum stack allocation encoded by `UWOP_ALLOC_SMALL` (`128` bytes).
+UW_X64_ALLOC_SMALL_MAX = 128;
+
+/// Maximum stack allocation encoded by 16-bit `UWOP_ALLOC_LARGE` (`524280` bytes).
+UW_X64_ALLOC_LARGE16_MAX = 524280;
+
+/// Maximum valid x64 SEH frame allocation (`0xFFFFFFF8`).
+UW_X64_FRAME_MAX = 4294967288;
+
+/// Maximum 16-byte unit count for ARM64 `alloc_s` (`< 32`).
+UW_A64_ALLOC_S_MAX = 32;
+
+/// Maximum 16-byte unit count for ARM64 `alloc_m` (`< 2048`).
+UW_A64_ALLOC_M_MAX = 2048;
+
+/// ARM64 `.xdata` opcode base for `alloc_m` (`0xC0`).
+UW_A64_ALLOC_M_BASE = 0xC0;
+
+/// ARM64 `.xdata` opcode for `alloc_l` (`0xE0`).
+UW_A64_ALLOC_L = 0xE0;
+
+/// ARM64 `.xdata` opcode for `set_fp` (`0xE1`).
+UW_A64_SET_FP = 0xE1;
+
+/// ARM64 `.xdata` opcode for `save_fplr_x #16` (`0x81`).
+UW_A64_SAVE_FPLR_X1 = 0x81;
+
+/// ARM64 `.xdata` opcode for `nop` (`0xE3`).
+UW_A64_NOP = 0xE3;
+
+/// ARM64 `.xdata` opcode for `end` (`0xE4`).
+UW_A64_END = 0xE4;
+
+/// Maximum ARM64 `.xdata` function length in bytes (`(2^18 - 1) * 4`).
+UW_A64_FN_LEN_MAX = 1048572;
+
+/// Exclusive ARM64 `.xdata` extra frame size limit (`2^28`).
+UW_A64_EXTRA_MAX = 268435456;
+
+/// Bit shift of the `E` (single-epilogue) flag in the ARM64 `.xdata` header.
+UW_A64_SINGLE_EPILOG_SHIFT = 21;
+
+/// Bit shift of `EpilogCount` / epilogue start index in the ARM64 `.xdata` header.
+UW_A64_EPILOG_IDX_SHIFT = 22;
+
+/// Bit shift of `CodeWords` in the ARM64 `.xdata` header.
+UW_A64_CODE_WORDS_SHIFT = 27;
+
+/// Index of `thunks_off` inside `PeAddrs.offs`.
+PE_OFF_THUNKS = 0;
+
+/// Index of `rdata_rva` inside `PeAddrs.offs`.
+PE_OFF_RDATA_RVA = 1;
+
+/// Index of `ro_in` inside `PeAddrs.offs`.
+PE_OFF_RO_IN = 2;
+
+/// Index of `xdata_in` inside `PeAddrs.offs`.
+PE_OFF_XDATA_IN = 3;
+
+/// Index of `idt_in` inside `PeAddrs.offs`.
+PE_OFF_IDT_IN = 4;
+
+/// Index of `pdata_rva` inside `PeAddrs.offs`.
+PE_OFF_PDATA_RVA = 5;
+
+/// Index of `data_rva` inside `PeAddrs.offs`.
+PE_OFF_DATA_RVA = 6;
+
+/// Index of `got_in` inside `PeAddrs.offs`.
+PE_OFF_GOT_IN = 7;
+
+/// Index of `data_vsize` inside `PeAddrs.offs`.
+PE_OFF_DATA_VSIZE = 8;
+
+/// Section index of `.rdata` inside `PeLayout.rvas`.
+PE_RVA_RDATA = 1;
+
+/// Section index of `.pdata` inside `PeLayout.rvas`.
+PE_RVA_PDATA = 2;
+
+/// Section index of `.reloc` inside `PeLayout.rvas`.
+PE_RVA_RELOC = 4;

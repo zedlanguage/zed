@@ -430,6 +430,56 @@ assert.strictEqual(el3.textContent, "hello");
   }
   const primedRe = new RegExp(grammar.repository.identifiers.patterns[0].match);
   assert.ok(primedRe.test("acc'"));
+  // 11. Verify activationEvents, already-open doc sync, rootUri forwarding, ENOENT warning, hover/def text.
+  assert.ok(pkg.activationEvents.includes("onLanguage:zed"), "activationEvents must include onLanguage:zed");
+  assert.ok(pkg.activationEvents.includes("onNotebook:zed-sketchbook-notebook"));
+  const sentFrames = [];
+  const fakeChild = new (require("events").EventEmitter)();
+  fakeChild.stdin = { write(buf) { sentFrames.push(buf); }, end() {}, on() {} };
+  fakeChild.stdout = new (require("events").EventEmitter)();
+  fakeChild.kill = () => {};
+  const warnings = [];
+  const missingVs = createMockVscode(sampleZed);
+  missingVs.workspace.workspaceFolders = [{ uri: { toString: () => "file:///ws/proj" } }];
+  missingVs.workspace.textDocuments = [missingVs.mockEditor.document];
+  missingVs.workspace.getConfiguration = () => ({
+    get(k, defVal) { return k === "lsp.path" ? "/nonexistent/zedc-missing-bin" : defVal; },
+  });
+  missingVs.window.showWarningMessage = (msg) => { warnings.push(msg); };
+  const actMissing = ext.activate({ subscriptions: [] }, missingVs);
+  const clientMissing = actMissing.getClient();
+  assert.strictEqual(clientMissing.rootUri, "file:///ws/proj");
+  assert.ok(clientMissing.openDocs.has("file:///demo.zed"), "already-open .zed doc must be synced on activate");
+  await new Promise((r) => setTimeout(r, 120));
+  assert.strictEqual(warnings.length, 1, "ENOENT must surface one-time warning");
+  assert.ok(warnings[0].includes("zedc-missing-bin"));
+  await ext.deactivate();
+
+  const wireClient = new ext.ZedLspClient("zedc", { rootUri: "file:///ws/root" });
+  wireClient.proc = fakeChild;
+  const initP = wireClient.initialize();
+  const initMsg = ext.parseFrames(Buffer.concat(sentFrames)).messages[0];
+  assert.strictEqual(initMsg.method, "initialize");
+  assert.strictEqual(initMsg.params.rootUri, "file:///ws/root");
+  wireClient._onData(ext.frameMessage({ jsonrpc: "2.0", id: initMsg.id, result: { capabilities: {} } }));
+  await initP;
+  sentFrames.length = 0;
+  const hovP = wireClient.hover("file:///ws/root/a.zed", 0, 1, "f() -> int = 1;");
+  await Promise.resolve();
+  const msgsAfterHov = ext.parseFrames(Buffer.concat(sentFrames)).messages;
+  assert.strictEqual(msgsAfterHov[0].method, "textDocument/didOpen");
+  assert.strictEqual(msgsAfterHov[1].method, "textDocument/hover");
+  wireClient._onData(ext.frameMessage({ jsonrpc: "2.0", id: msgsAfterHov[1].id, result: { contents: { value: "f: () -> int" } } }));
+  assert.strictEqual((await hovP).contents.value, "f: () -> int");
+  sentFrames.length = 0;
+  const defP = wireClient.definition("file:///ws/root/a.zed", 0, 1, "f() -> int = 1;");
+  await Promise.resolve();
+  const msgsAfterDef = ext.parseFrames(Buffer.concat(sentFrames)).messages;
+  assert.strictEqual(msgsAfterDef.length, 1, "already-open doc must not re-send didOpen");
+  assert.strictEqual(msgsAfterDef[0].method, "textDocument/definition");
+  wireClient._onData(ext.frameMessage({ jsonrpc: "2.0", id: msgsAfterDef[0].id, result: { uri: "file:///ws/root/b.zed", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } } } }));
+  assert.strictEqual((await defP).uri, "file:///ws/root/b.zed");
+
   console.log("VSCODE_EXT_SMOKE_OK");
 })().catch((err) => {
   console.error(err);

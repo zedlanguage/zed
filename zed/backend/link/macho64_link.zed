@@ -7,24 +7,21 @@
 //! Pure module (`PortCaps = []`); zero `ld64` / `codesign` dependency
 //! (`design/05-.../04-codegen-and-targets.md` §7.5.2).
 
-import link_bytes.{
-  align_up,
-  append,
-  argsort,
-  fill,
-  gb,
-  pad_len,
-  patch_u32,
-  push_fixed_str,
-  push_u32,
-  push_u64,
-};
+import link_bytes.{align_up, append, argsort, fill, gb, pad_len};
 
 import macho64_codesign.{codesign_blob, codesign_size};
 
-import macho64_fixups.{MACHO_BASE, MACHO_PAGE, ChainedFixups, chained_fixups_blob, encode_segment_chains};
+import macho64_fixups.{ChainedFixups, MACHO_BASE, MACHO_PAGE, chained_fixups_blob, encode_segment_chains};
 
-import macho64_lc.{MachoLayout, macho_load_commands, MACHO_HDR_END};
+import macho64_lc.{MACHO_HDR_END, MachoLayout, macho_load_commands};
+
+import macho_consts.{
+  ASCII_SPACE,
+  ASCII_UNDERSCORE,
+  DYLD_CHAINED_REBASE_LIMIT,
+  MACHO_STUB_SIZE_A64,
+  MACHO_STUB_SIZE_X64,
+};
 
 import reloc_apply.{
   LinkSyms,
@@ -52,6 +49,8 @@ import unit_image.{
   ui_layout_section,
   ui_validate,
 };
+
+import wasm_link_consts.{MASK_U8};
 
 /// Whether any live relocation would need a text relocation (ABS64 outside `__data`).
 ///
@@ -150,7 +149,7 @@ local fixups_valid(fx: ChainedFixups, d_va: int, d_end: int) -> bool = loop j {
   ad = gb(fx.addend, j);
   v = gb(fx.value, j);
   b = gb(fx.bind, j);
-  ad_ok = b == 0 && v >= 0 && v < 68719476736 || b != 0 && ad >= 0 && ad <= 255;
+  ad_ok = b == 0 && v >= 0 && v < DYLD_CHAINED_REBASE_LIMIT || b != 0 && ad >= 0 && ad <= MASK_U8;
   in_d = a >= d_va && a < d_end;
   d_ok = !in_d
     || bitAnd(a - d_va, 3) == 0
@@ -178,6 +177,39 @@ local build_stubs(a64: bool, nimp: int, stubs_off: int, stub_sz: int, got_va: in
   if r.ok then r.out else #linkError
 }
 
+/// Builds the Mach-O relocation symbol table from section addresses, import ranks, and GOT layout.
+local macho_build_syms(
+  img: UnitImage,
+  rank: [int],
+  atom_addr: [int],
+  local_got: [int],
+  stubs_off: int,
+  stub_sz: int,
+  got_va: int,
+) -> LinkSyms {
+  imp_call = loop i {
+    initial .out: [int] = [];
+    while i < img.imp_lib.len;
+    out' = out.push(MACHO_BASE + stubs_off + stub_sz * gb(rank, i));
+  }.out;
+  imp_slot = loop i {
+    initial .out: [int] = [];
+    while i < img.imp_lib.len;
+    out' = out.push(got_va + 8 * gb(rank, i));
+  }.out;
+  LinkSyms(atom_addr:, atom_got: local_got, imp_call:, imp_slot:, veneer: fill(img.rel_kind.len, 0))
+}
+
+/// Returns Mach-O underscore-prefixed external symbol names in import-order.
+local macho_import_names(img: UnitImage, order: [int]) -> [Utf8String] = loop k {
+  initial .out: [Utf8String] = [];
+  while k < order.len;
+  raw_nm = img.imp_name[gb(order, k)] else #outOfBounds -> "";
+  out' = out.push(
+    if (raw_nm.byte_at(0) else #outOfBounds -> 0) == ASCII_UNDERSCORE then raw_nm else "_" ++ raw_nm,
+  );
+}.out;
+
 /// Plans segments, stubs, GOT, relocations, and chained fixups.
 ///
 /// ## Params
@@ -189,7 +221,7 @@ local macho_plan(img: UnitImage, gc: GcResult, ident: Utf8String) -> MachoLayout
   na = img.atom_sect.len;
   io = ui_import_order(img, gc);
   nimp = io.order.len;
-  stub_sz = if a64 then 12 else 6;
+  stub_sz = if a64 then MACHO_STUB_SIZE_A64 else MACHO_STUB_SIZE_X64;
   tl = ui_layout_section(img, gc, SEC_TEXT, MACHO_BASE + MACHO_HDR_END, fill(na, 0));
   stubs_off = align_up(MACHO_HDR_END + tl.size, 4);
   const_off = align_up(stubs_off + nimp * stub_sz, 16);
@@ -205,32 +237,11 @@ local macho_plan(img: UnitImage, gc: GcResult, ident: Utf8String) -> MachoLayout
   d_file = if dl.size == 0 then MACHO_PAGE else align_up(dl.size, MACHO_PAGE);
   d_vm_raw = align_up(bss_va + bl.size - d_va, MACHO_PAGE);
   d_vm = if d_vm_raw < d_file then d_file else d_vm_raw;
-  imp_call = loop i {
-    initial .out: [int] = [];
-    while i < img.imp_lib.len;
-    out' = out.push(MACHO_BASE + stubs_off + stub_sz * gb(io.rank, i));
-  }.out;
-  imp_slot = loop i {
-    initial .out: [int] = [];
-    while i < img.imp_lib.len;
-    out' = out.push(got_va + 8 * gb(io.rank, i));
-  }.out;
   local_got = got_addrs(gp, got_va + 8 * nimp);
-  syms = LinkSyms(
-    atom_addr: bl.addr,
-    atom_got: local_got,
-    imp_call:,
-    imp_slot:,
-    veneer: fill(img.rel_kind.len, 0),
-  );
+  syms = macho_build_syms(img, io.rank, bl.addr, local_got, stubs_off, stub_sz, got_va);
   stubs_res = build_stubs(a64, nimp, stubs_off, stub_sz, got_va);
   fx = collect_fixups(img, gc, syms, nimp, got_va, local_got);
-  names = loop k {
-    initial .out: [Utf8String] = [];
-    while k < nimp;
-    raw_nm = img.imp_name[gb(io.order, k)] else #outOfBounds -> "";
-    out' = out.push(if (raw_nm.byte_at(0) else #outOfBounds -> 0) == 95 then raw_nm else "_" ++ raw_nm);
-  }.out;
+  names = macho_import_names(img, io.order);
   got = encode_segment_chains(fx, fill(8 * (nimp + gp.count), 0), got_va);
   blob = chained_fixups_blob(
     fx,
@@ -300,19 +311,11 @@ local macho_emit(l: MachoLayout) -> [int] {
   f2 = append(pad_len(append(pad_len(f1, dc_off), l.got), d_off), l.data);
   // `__LINKEDIT`: chained fixups, empty exports trie (`terminal = 0, children = 0`), " \0" string table.
   f3 = append(pad_len(f2, le_off), l.fixups);
-  f4 = pad_len(append(append(f3, [0, 0, 0, 0, 0, 0, 0, 0]), [32, 0, 0, 0, 0, 0, 0, 0]), sig_off);
+  f4 = pad_len(append(append(f3, [0, 0, 0, 0, 0, 0, 0, 0]), [ASCII_SPACE, 0, 0, 0, 0, 0, 0, 0]), sig_off);
   pad_len(append(f4, codesign_blob(f4, sig_off, l.ident, 0, l.text_seg)), sig_off + sig_size)
 }
 
-/// Links a `UnitImage` into a signed Mach-O 64 executable importing only `libSystem.B.dylib`.
-///
-/// ## Params
-/// - [img]: Native image whose imports all name `libSystem.B.dylib` symbols.
-/// - [ident]: Code-signature identifier.
-///
-/// ## Fails
-/// `#linkError` on invalid / Wasm images, text relocations, or relocation overflow. Verifies every live
-/// import targets `libSystem.B.dylib` with a non-empty symbol name.
+/// Verifies every live import targets `libSystem.B.dylib` with a non-empty symbol name.
 local macho_imports_ok(img: UnitImage, gc: GcResult) -> bool = loop i {
   initial .ok = true;
   while i < img.imp_lib.len && ok;
@@ -322,6 +325,14 @@ local macho_imports_ok(img: UnitImage, gc: GcResult) -> bool = loop i {
   };
 }.ok;
 
+/// Links a `UnitImage` into a signed Mach-O 64 executable importing only `libSystem.B.dylib`.
+///
+/// ## Params
+/// - [img]: Native image whose imports all name `libSystem.B.dylib` symbols.
+/// - [ident]: Code-signature identifier.
+///
+/// ## Fails
+/// `#linkError` on invalid / Wasm images, text relocations, or relocation overflow.
 macho64_link(img: UnitImage, ident: Utf8String) -> [int] | #linkError = match ui_validate(img) {
   #invalidImage -> #linkError,
   #ok -> if img.isa == #wasm32 || ident.byte_len == 0 { #linkError } else {

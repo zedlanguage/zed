@@ -1,0 +1,199 @@
+//! Workspace root discovery and bounded sibling `.zed` file loading for `zedc lsp`.
+//!
+//! Mirrors: crates/zedc/src/lsp_workspace.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+
+import zedc.core.text.{path_parent, str_slice_bytes_safe, text_starts_with};
+
+import zedc.lsp_json_lex.{JsonDoc, json_as_arr, json_as_str, json_get};
+
+/// Maximum directory nesting depth when scanning a workspace root for `.zed` files.
+///
+/// Mirrors `lsp_workspace::WORKSPACE_MAX_DEPTH`.
+///
+/// ## Returns
+/// Constant maximum scan depth (`4`).
+workspace_max_depth() -> int = 4;
+
+/// Maximum number of `.zed` files auto-loaded per workspace root scan.
+///
+/// Mirrors `lsp_workspace::WORKSPACE_MAX_FILES`.
+///
+/// ## Returns
+/// Constant maximum file cap (`128`).
+workspace_max_files() -> int = 128;
+
+/// Maximum individual `.zed` file size auto-loaded during workspace discovery (256 KiB).
+///
+/// Mirrors `lsp_workspace::WORKSPACE_MAX_FILE_BYTES`.
+///
+/// ## Returns
+/// Constant maximum file byte size (`262144`).
+workspace_max_file_bytes() -> int = 262144;
+
+/// Decodes a single ASCII hexadecimal digit byte into `0..=15`, or `-1` if invalid.
+local hex_val(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 {
+  b - 97 + 10
+} else if b >= 65 && b <= 70 { b - 65 + 10 } else { -1 };
+
+/// Decodes `%XX` percent-encoded sequences in a `file://` URI path component.
+local percent_decode(input: Utf8String) -> Utf8String {
+  bs = input.bytes();
+  n = bs.len;
+  st = loop {
+    initial .i = 0;
+    initial .out = "";
+    while i < n;
+    b = bs[i] else #outOfBounds -> 0;
+    is_pct = b == 37 && i + 2 < n;
+    hi = if is_pct then hex_val(bs[i + 1] else #outOfBounds -> 0) else -1;
+    lo = if is_pct then hex_val(bs[i + 2] else #outOfBounds -> 0) else -1;
+    valid = hi >= 0 && lo >= 0;
+    decoded_byte = hi * 16 + lo;
+    piece = if valid && decoded_byte == 32 { " " } else if valid {
+      str_slice_bytes_safe(input, i, i + 3)
+    } else { str_slice_bytes_safe(input, i, i + 1) };
+    out' = out ++ piece;
+    i' = if valid then i + 3 else i + 1;
+  };
+  st.out
+}
+
+/// Converts a `file://` URI into a local filesystem path string, or `#none`.
+///
+/// Mirrors `lsp_workspace::file_uri_to_path`.
+///
+/// ## Params
+/// - [uri]: Candidate `file://` URI string.
+///
+/// ## Returns
+/// Decoded filesystem path or `#none`.
+file_uri_to_path(uri: Utf8String) -> Utf8String | #none = if !text_starts_with(uri, "file://") {
+  #none
+} else {
+  rest = str_slice_bytes_safe(uri, 7, uri.byte_len);
+  raw = if text_starts_with(rest, "localhost") { str_slice_bytes_safe(rest, 9, rest.byte_len) } else { rest };
+  if raw.byte_len == 0 then #none else percent_decode(raw)
+};
+
+/// Converts a local filesystem path string into a canonical `file://` URI string.
+///
+/// Mirrors `lsp_workspace::path_to_file_uri`.
+///
+/// ## Params
+/// - [path]: Local filesystem path string.
+///
+/// ## Returns
+/// Canonical `file://` URI string.
+path_to_file_uri(path: Utf8String) -> Utf8String {
+  bs = path.bytes();
+  n = bs.len;
+  st = loop i {
+    initial .out = "file://";
+    while i < n;
+    b = bs[i] else #outOfBounds -> 0;
+    piece = if b == 32 then "%20" else str_slice_bytes_safe(path, i, i + 1);
+    out' = out ++ piece;
+  };
+  st.out
+}
+
+/// Appends [candidate] to [roots] if not already present.
+local push_unique_root(roots: [Utf8String], candidate: Utf8String) -> [Utf8String] {
+  exists = loop i {
+    initial .found = false;
+    while i < roots.len && !found;
+    found' = (roots[i] else #outOfBounds -> "") == candidate;
+  }.found;
+  if exists then roots else roots.push(candidate)
+}
+
+/// Extracts deduplicated workspace root directories from LSP `initialize` `params` (`rootUri` and
+/// `workspaceFolders[].uri`).
+///
+/// Mirrors `lsp_workspace::extract_workspace_roots`.
+///
+/// ## Params
+/// - [doc]: Parsed JSON-RPC [JsonDoc].
+/// - [params_id]: Optional node index of `params`.
+///
+/// ## Returns
+/// Deduplicated list of local root directory paths.
+extract_workspace_roots(doc: JsonDoc, params_id: int | #none) -> [Utf8String] = match params_id {
+  #none -> [],
+  pid -> {
+    empty_roots: [Utf8String] = [];
+    r0 = match json_get(doc, pid, "rootUri") {
+      #none -> empty_roots,
+      uid -> match json_as_str(doc, uid) {
+        #none -> empty_roots,
+        uri -> match file_uri_to_path(uri) { #none -> empty_roots, p -> empty_roots.push(p) },
+      },
+    };
+    match json_get(doc, pid, "workspaceFolders") {
+      #none -> r0,
+      fid -> match json_as_arr(doc, fid) {
+        #none -> r0,
+        folders -> loop i {
+          initial .acc = r0;
+          while i < folders.len;
+          fnode = folders[i] else #outOfBounds -> -1;
+          acc' = match json_get(doc, fnode, "uri") {
+            #none -> acc,
+            u -> match json_as_str(doc, u) {
+              #none -> acc,
+              uri -> match file_uri_to_path(uri) { #none -> acc, p -> push_unique_root(acc, p) },
+            },
+          };
+        }.acc,
+      },
+    }
+  },
+};
+
+/// Derives sibling scan roots (parent directory) for an opened `file://` document URI.
+///
+/// Mirrors `lsp_workspace::discover_roots_for_doc_uri`.
+///
+/// ## Params
+/// - [uri]: Opened document URI.
+///
+/// ## Returns
+/// Deduplicated sibling scan root list.
+discover_roots_for_doc_uri(uri: Utf8String) -> [Utf8String] = match file_uri_to_path(uri) {
+  #none -> [],
+  path -> {
+    parent = path_parent(path);
+    if parent.byte_len == 0 || parent == "/" then [] else [parent]
+  },
+};
+
+/// Returns `true` when directory [name] should be skipped during workspace `.zed` scanning.
+///
+/// Mirrors `lsp_workspace::should_skip_dir`.
+///
+/// ## Params
+/// - [name]: Directory basename.
+///
+/// ## Returns
+/// `true` for hidden directories, `target`, `build`, and `node_modules`.
+should_skip_workspace_dir(name: Utf8String) -> bool = text_starts_with(name, ".")
+  || name == "target"
+  || name == "build"
+  || name == "node_modules";
+
+/// Merges newly discovered [new_roots] into [existing] without duplicates.
+///
+/// Mirrors `lsp_workspace::load_workspace_roots` root tracking.
+///
+/// ## Params
+/// - [existing]: Already-registered workspace roots.
+/// - [new_roots]: Newly discovered roots.
+///
+/// ## Returns
+/// Deduplicated merged root list.
+merge_workspace_roots(existing: [Utf8String], new_roots: [Utf8String]) -> [Utf8String] = loop i {
+  initial .acc = existing;
+  while i < new_roots.len;
+  r = new_roots[i] else #outOfBounds -> "";
+  acc' = if r.byte_len > 0 then push_unique_root(acc, r) else acc;
+}.acc;
