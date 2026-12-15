@@ -5,8 +5,10 @@
 //! `crates/zed-kernel/src/{eval,eval_frames,eval_fuel, eval_trampoline,eval_fold_trampoline,fix,fix_tx}.rs`
 //! cleanly below `kernel.eval_state`.
 //!
-//! Mirrors:
-//! crates/zed-kernel/src/{eval,eval_frames,eval_fuel,eval_trampoline,eval_fold_trampoline,fix,fix_tx}.rs
+//! Mirrors: crates/zed-kernel/src/eval.rs, crates/zed-kernel/src/eval_frames.rs,
+//! crates/zed-kernel/src/eval_fuel.rs, crates/zed-kernel/src/eval_trampoline.rs,
+//! crates/zed-kernel/src/eval_fold_trampoline.rs, crates/zed-kernel/src/fix.rs,
+//! crates/zed-kernel/src/fix_tx.rs
 
 import hash.digest.{Digest};
 

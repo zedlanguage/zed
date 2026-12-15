@@ -26,6 +26,8 @@ import kernel.lineage_hooks.{OptTermId};
 
 import kernel.reduce.{compensated_sum_finish, compensated_sum_new, compensated_sum_push};
 
+import kernel.reduce_exact.{exact_sum_finish, exact_sum_new, exact_sum_push};
+
 import kernel.term.{FoldPolicy};
 
 import kernel.value_types.{FamilyId, ValId, val_f64, val_get};
@@ -57,6 +59,29 @@ local finish_fold_immediate(
   } else { s };
   #ok(s1, #next(#apply(result)), frames)
 }
+
+/// Evaluates `FoldPolicy::Exact` for a validated float-addition closure via [ExactSum].
+local eval_exact_closure_fold(
+  s2: EvalSession,
+  values: [ValId],
+  identity: OptVal,
+  all_f64: bool,
+) -> EvalBreakValRes = if !all_f64 { #brk(s2, #err(#typeMismatch(#add))) } else {
+  es0 = if identity.valid {
+    match val_get(s2.store.vals, identity.val) {
+      #f64(x) -> exact_sum_push(exact_sum_new(), x),
+      _ -> exact_sum_new(),
+    }
+  } else { exact_sum_new() };
+  es = loop i {
+    initial .acc = es0;
+    while i < values.len;
+    v = values[i] else #outOfBounds -> ValId(raw: 0);
+    acc' = match val_get(s2.store.vals, v) { #f64(x) -> exact_sum_push(acc, x), _ -> acc };
+  }.acc;
+  (s3, res) = session_alloc_val(s2, #f64(exact_sum_finish(es)));
+  #ok(s3, res)
+};
 
 /// Evaluates `FoldPolicy::Compensated` for a validated float-addition closure
 /// (`eval_compensated_closure_fold`).
@@ -177,6 +202,11 @@ start_fold_flat_closure(
             }.ok;
           if match policy { #compensated -> true, _ -> false } {
             match eval_compensated_closure_fold(s2, values, identity, all_f64) {
+              #brk(s3, b) -> #brk(s3, b, frames),
+              #ok(s3, res) -> finish_fold_immediate(s3, fold_tid, fid, folded_keys, res, frames),
+            }
+          } else if match policy { #exact -> true, _ -> false } {
+            match eval_exact_closure_fold(s2, values, identity, all_f64) {
               #brk(s3, b) -> #brk(s3, b, frames),
               #ok(s3, res) -> finish_fold_immediate(s3, fold_tid, fid, folded_keys, res, frames),
             }

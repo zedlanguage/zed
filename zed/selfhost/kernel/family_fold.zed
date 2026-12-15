@@ -462,9 +462,8 @@ validate_closure_fold(
     match val_get(va, func) {
       #closure(cl) -> if cl.params.len != 2 {
         #brk(s, #err(#arityMismatch(2, cl.params.len)))
-      } else if match policy { #compensated -> true, _ -> false } && !is_float_add_closure(s.arena, cl) {
-        #brk(s, #err(#typeMismatch(#add)))
-      } else if !consumes_atoms {
+      } else if match policy { #compensated -> true, #exact -> true, _ -> false }
+        && !is_float_add_closure(s.arena, cl) { #brk(s, #err(#typeMismatch(#add))) } else if !consumes_atoms {
         found = loop i {
           initial .xs: [ValId] = [];
           while i < values.len;

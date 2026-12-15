@@ -10,6 +10,8 @@
 
 pub mod admit;
 mod admit_facts;
+#[cfg(test)]
+mod admit_facts_tests;
 pub mod cache;
 pub mod futamura;
 pub mod policy;

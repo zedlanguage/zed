@@ -40,9 +40,15 @@ pub fn batched_contract_lifted(
     }
     let mut acc = vec![0.0; batch];
     for (j, &wj) in w.iter().enumerate() {
-        let lanes = x.get(j * batch..(j + 1) * batch).unwrap_or(&[]);
-        for (a, &xv) in acc.iter_mut().zip(lanes) {
-            *a += f(xv) * wj;
+        let base = j.saturating_mul(batch);
+        if let Some(lanes) = x.get(base..base.saturating_add(batch)) {
+            for (a, &xv) in acc.iter_mut().zip(lanes) {
+                *a += f(xv) * wj;
+            }
+        } else {
+            for (b, a) in acc.iter_mut().enumerate() {
+                *a += f(x.get(base.saturating_add(b)).copied().unwrap_or(0.0)) * wj;
+            }
         }
     }
     acc
@@ -50,7 +56,7 @@ pub fn batched_contract_lifted(
 
 /// Linear state-space recurrence `h_{t+1} = a * h_t + b * x_t` with objective
 /// `L = sum_t c * h_{t+1}`; returns `(dL/da, dL/db)`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 struct Ssm<'a> {
     a: f64,
     b: f64,
@@ -65,7 +71,7 @@ impl Ssm<'_> {
 }
 
 /// Reverse-sweep adjoint state `(dh carried into h_t, dL/da, dL/db)`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 struct Adjoint {
     carry: f64,
     ga: f64,

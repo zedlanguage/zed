@@ -1,0 +1,93 @@
+//! Regression test for `cross_fn_fuse` with `for i in 0..<n` comprehension producers, `loop`
+//! filter/map/reduce consumers, `ParFold` chains, zipped producers, outer captures, negative/zero ranges,
+//! nested `for`, and stateful consumers.
+
+produce_seq(n: int) -> [int] = for i in 0..<n { i };
+
+produce_scaled(n: int, k: int, bias: int) -> [int] = for i in 0..<n { i * k + bias };
+
+produce_odd_scaled(n: int, m: int) -> [int] = for i in 0..<n where i mod 2 != 0 { i * m };
+
+row_sums(n: int, m: int) -> [int] = for i in 0..<n {
+  inner = for j in 0..<m { i * m + j };
+  inner >< (+) else #empty -> 0
+};
+
+filter_odd(xs: [int]) -> [int] = loop i {
+  initial out: [int] = [];
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  if v mod 2 != 0 {
+    out' = out.push(v);
+  };
+  out'
+};
+
+map_affine(xs: [int]) -> [int] {
+  st = loop i {
+    initial .out: [int] = [];
+    while i < xs.len;
+    v = xs[i] else #outOfBounds -> 0;
+    out' = out.push(v * 3 + 1);
+  };
+  st.out
+}
+
+map_sum_affine(xs: [int]) -> int = loop i {
+  initial acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = acc + v * 3 + 1;
+  acc'
+};
+
+scale_sum(xs: [int], k: int, bias: int) -> int = loop i {
+  initial acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = acc + v * k + bias;
+  acc'
+};
+
+diff_sum(xs: [int]) -> int = loop i {
+  initial acc = 0;
+  initial prev = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = acc + (v - prev);
+  prev' = v;
+  acc'
+};
+
+zip_weighted_sum(xs: [int], ys: [int]) -> int {
+  lim = if xs.len < ys.len then xs.len else ys.len;
+  loop i {
+    initial .acc = 0;
+    while i < lim;
+    a = xs[i] else #outOfBounds -> 0;
+    b = ys[i] else #outOfBounds -> 0;
+    acc' = acc + a * b;
+  }.acc
+}
+
+test_multi_cluster_zip_and_parfold() -> bool {
+  fused = map_sum_affine(filter_odd(produce_seq(12)));
+  odds = filter_odd(produce_seq(12));
+  par_sum = map_affine(odds) >< (+) else #empty -> 0;
+  a = map_affine(produce_seq(6));
+  dot = zip_weighted_sum(a, odds);
+  empty = map_sum_affine(filter_odd(produce_seq(0)));
+  neg = map_sum_affine(filter_odd(produce_seq(-5)));
+  fused == 114 && par_sum == 114 && dot == 411 && empty == 0 && neg == 0
+}
+
+test_for_comprehension_shapes() -> bool {
+  z_cap = zip_weighted_sum(produce_scaled(6, 3, 1), filter_odd(produce_seq(12)));
+  c_cap = scale_sum(produce_seq(10), 4, 2);
+  guarded = scale_sum(produce_odd_scaled(12, 3), 1, 0);
+  nested = scale_sum(row_sums(4, 3), 1, 0);
+  stateful = diff_sum(for i in 0..<7 { i * i });
+  z_cap == 411 && c_cap == 200 && guarded == 108 && nested == 66 && stateful == 36
+}
+
+main() -> int = if test_multi_cluster_zip_and_parfold() && test_for_comprehension_shapes() then 1 else 0;

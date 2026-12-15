@@ -25,6 +25,8 @@ import zir.ir_ops.{IdSpan};
 
 import zir.keypath.{KeyStep, ValueKeyPath, keypath_from_steps, origin_synthetic};
 
+import zir.par_fork.{ParForkPlan};
+
 import zir.remap.{NodeRemapInfo};
 
 import ds.id.{fill_bools, fill_ints, set_bool, set_int};
@@ -42,12 +44,17 @@ import zir.ir_ids.{NodeId, RegionId, ValueId};
 /// - [group_call_tins]: Sorted, deduplicated call-site entry timestamps per `group_id`.
 struct TailReachIndex { tail_tin: [int], tail_tout: [int], group_call_tins: [[int]] }
 
-/// Fast lookup tables for source remap and keypath annotations during rewrite.
+/// Fast lookup tables for source remap, keypath, and `ParForkPlan` annotations during rewrite.
 ///
 /// ## Fields
 /// - [remap_by_node]: Map from source `NodeId` to index in `src.remaps`.
 /// - [keypath_by_val]: Map from source `ValueId` to index in `src.keypaths`.
-struct ContifyMetaIndex { remap_by_node: int ->? int, keypath_by_val: int ->? int }
+/// - [par_fork_by_node]: Map from source `NodeId` to index in `src.par_fork_plans`.
+struct ContifyMetaIndex {
+  remap_by_node: int ->? int,
+  keypath_by_val: int ->? int,
+  par_fork_by_node: int ->? int,
+}
 
 /// Optional [ValueKeyPath] returned by [remap_keypath].
 type OptValueKeyPath = #none | #some(ValueKeyPath);
@@ -365,7 +372,20 @@ meta_index_build(src: ZirModule) -> ContifyMetaIndex {
     kp = src.keypaths[i] else #outOfBounds -> def_kp;
     tbl' = tbl.set(kp.value, i);
   }.tbl;
-  ContifyMetaIndex(remap_by_node: rm_map, keypath_by_val: kp_map)
+  def_pf: ParForkPlan = ParForkPlan(
+    node: -1,
+    branch_quanta: [],
+    guard: #none,
+    spec_mem_headroom_pct: 0,
+    cryptosafe: false,
+  );
+  pf_map = loop i {
+    initial .tbl: int ->? int = Map();
+    while i < src.par_fork_plans.len;
+    pf = src.par_fork_plans[i] else #outOfBounds -> def_pf;
+    tbl' = tbl.set(pf.node, i);
+  }.tbl;
+  ContifyMetaIndex(remap_by_node: rm_map, keypath_by_val: kp_map, par_fork_by_node: pf_map)
 }
 
 /// Looks up the index in `src.remaps` for [old_node], or `#none`.
@@ -377,6 +397,12 @@ meta_remap_index(idx: ContifyMetaIndex, old_node: NodeId) -> #none | #some(int) 
 /// Looks up the index in `src.keypaths` for [old_val], or `#none`.
 meta_keypath_index(idx: ContifyMetaIndex, old_val: ValueId) -> #none | #some(int) {
   pos = idx.keypath_by_val.get(old_val) else #notFound -> -1;
+  if pos < 0 then #none else #some(pos)
+}
+
+/// Looks up the index in `src.par_fork_plans` for [old_node], or `#none`.
+meta_par_fork_index(idx: ContifyMetaIndex, old_node: NodeId) -> #none | #some(int) {
+  pos = idx.par_fork_by_node.get(old_node) else #notFound -> -1;
   if pos < 0 then #none else #some(pos)
 }
 

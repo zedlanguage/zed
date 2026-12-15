@@ -192,7 +192,7 @@ fib_builder(n: int[0..=16384]) -> int {
 
 // 4. Nested loop: inner invariant reduction hoisted O(N^2) -> O(N), `j mod u` strength-reduced
 //    to zero-idiv wraparound SIMD, and outer independent updates auto-vectorized/parallelized.
-nested_sum(n: int[1..=10000], u: int[1..], r: int[0..<n]) -> int {
+nested_sum(n: int[1..=10000], u: int[1..], r: int[0..<10000]) -> int {
   a = for i in 0..<n {
     inner = loop j {
       initial acc = 0;

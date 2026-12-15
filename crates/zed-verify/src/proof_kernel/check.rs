@@ -3,6 +3,7 @@
 use zed_hash::{Digest, Domain, FastHashMap, FastHashSet, Hasher};
 
 use crate::Grade;
+use crate::proof_kernel::MAX_PROOF_STEPS;
 use crate::proof_kernel::check_rules::{check_cases, check_induction, check_rewrite, check_use};
 use crate::proof_kernel::context::{LawContext, THEOREM_HASH_TAG, Theorem, grade_tag};
 use crate::proof_kernel::error::ProofError;
@@ -138,65 +139,18 @@ pub(crate) fn verify_proof(
         goal: goal.clone(),
         proof,
     }];
+    let mut steps_used: u64 = 0;
 
     while let Some(item) = work.pop() {
+        if steps_used >= MAX_PROOF_STEPS {
+            return Err(ProofError::EvalFailed {
+                reason: "proof verification step budget exceeded",
+            });
+        }
+        steps_used += 1;
         match item {
-            Work::Verify { goal, proof } => {
-                step_verify(&mut state, goal, proof, &mut work)?;
-            }
-            Work::PopHyps(n) => state.pop_hyps(n),
-            Work::PushHyps(hs) => {
-                for h in hs {
-                    state.push_hyp(h);
-                }
-            }
-            Work::RestoreHidden(hidden) => state.restore_hidden_hyps(hidden),
-            Work::ChainStep {
-                kind,
-                claims,
-                steps,
-                idx,
-            } => {
-                if idx + 1 < steps.len() {
-                    work.push(Work::ChainStep {
-                        kind,
-                        claims,
-                        steps,
-                        idx: idx + 1,
-                    });
-                }
-                let step_goal =
-                    ProofExpr::binary(chain_op(kind), claims[idx].clone(), claims[idx + 1].clone());
-                work.push(Work::Verify {
-                    goal: step_goal,
-                    proof: &steps[idx],
-                });
-            }
-            Work::CasesArm {
-                on,
-                is_bool,
-                goal,
-                arms,
-                idx,
-            } => {
-                let arm = &arms[idx];
-                let hyp = case_arm_hypothesis(on, is_bool, &arm.value);
-                if idx + 1 < arms.len() {
-                    work.push(Work::CasesArm {
-                        on,
-                        is_bool,
-                        goal: goal.clone(),
-                        arms,
-                        idx: idx + 1,
-                    });
-                }
-                work.push(Work::PopHyps(1));
-                work.push(Work::Verify {
-                    goal,
-                    proof: &arm.proof,
-                });
-                state.push_hyp(hyp);
-            }
+            Work::Verify { goal, proof } => step_verify(&mut state, goal, proof, &mut work)?,
+            other => step_control_work(&mut state, other, &mut work),
         }
     }
 
@@ -204,6 +158,65 @@ pub(crate) fn verify_proof(
     law_deps.sort_unstable();
     let digest = compute_theorem_digest(ctx, goal, state.grade, &law_deps);
     Ok(Theorem::seal(goal.clone(), state.grade, digest, law_deps))
+}
+
+fn step_control_work<'a>(state: &mut CheckState<'a>, item: Work<'a>, work: &mut Vec<Work<'a>>) {
+    match item {
+        Work::Verify { .. } => {}
+        Work::PopHyps(n) => state.pop_hyps(n),
+        Work::PushHyps(hs) => {
+            for h in hs {
+                state.push_hyp(h);
+            }
+        }
+        Work::RestoreHidden(hidden) => state.restore_hidden_hyps(hidden),
+        Work::ChainStep {
+            kind,
+            claims,
+            steps,
+            idx,
+        } => {
+            if idx + 1 < steps.len() {
+                work.push(Work::ChainStep {
+                    kind,
+                    claims,
+                    steps,
+                    idx: idx + 1,
+                });
+            }
+            let step_goal =
+                ProofExpr::binary(chain_op(kind), claims[idx].clone(), claims[idx + 1].clone());
+            work.push(Work::Verify {
+                goal: step_goal,
+                proof: &steps[idx],
+            });
+        }
+        Work::CasesArm {
+            on,
+            is_bool,
+            goal,
+            arms,
+            idx,
+        } => {
+            let arm = &arms[idx];
+            let hyp = case_arm_hypothesis(on, is_bool, &arm.value);
+            if idx + 1 < arms.len() {
+                work.push(Work::CasesArm {
+                    on,
+                    is_bool,
+                    goal: goal.clone(),
+                    arms,
+                    idx: idx + 1,
+                });
+            }
+            work.push(Work::PopHyps(1));
+            work.push(Work::Verify {
+                goal,
+                proof: &arm.proof,
+            });
+            state.push_hyp(hyp);
+        }
+    }
 }
 
 fn step_verify<'a>(
@@ -263,6 +276,11 @@ fn check_chain<'a>(
 ) -> Result<(), ProofError> {
     if steps.is_empty() || claims.len() != steps.len() + 1 {
         return Err(ProofError::InvalidChainStructure);
+    }
+    if (steps.len() as u64) > MAX_PROOF_STEPS {
+        return Err(ProofError::EvalFailed {
+            reason: "proof verification step budget exceeded",
+        });
     }
     let expected_op = chain_op(kind);
     let ProofExpr::Binary { op, lhs, rhs } = goal else {

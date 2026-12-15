@@ -1,0 +1,115 @@
+//! Self-hosted unit tests for `zed/selfhost/num/low_float.zed`.
+//!
+//! Mirrors `crates/zed-num/src/low_float.rs` tests for all 15 CPU/GPU float formats, tag encoding/decoding,
+//! saturating vs. non-saturating overflow, and Int/Rat rounding.
+
+import num.int.{int_from_zed};
+
+import num.low_float.{
+  FloatFormat,
+  decode_format_tag,
+  encode_format_tag,
+  float_format_from_tag,
+  float_format_spec,
+  float_format_tag,
+  round_f64_by_format,
+  round_f64_by_format_tag,
+  round_int_by_format_tag,
+  round_rat_by_format_tag,
+};
+
+import num.rat.{Rat};
+
+/// Verifies all 15 `FloatFormat` tags round-trip cleanly and invalid tags return `#none`.
+///
+/// ## Returns
+/// `true` iff all 15 format tags and overflow encodings round-trip.
+test_low_float_format_tags_roundtrip() -> bool {
+  fmts: [FloatFormat] = [
+    #f128,
+    #f64,
+    #f32,
+    #tf32,
+    #f16,
+    #bf16,
+    #f8e4m3,
+    #f8e4m3fn,
+    #f8e4m3fnuz,
+    #f8e5m2,
+    #f8e5m2fnuz,
+    #f6e2m3,
+    #f6e3m2,
+    #f4e2m1,
+    #e8m0,
+  ];
+  ok_tags = loop i {
+    initial .ok_tags = true;
+    while i < fmts.len;
+    step_ok = match fmts[i] {
+      #outOfBounds -> false,
+      fmt -> {
+        t = float_format_tag(fmt);
+        back = match float_format_from_tag(t) { #none -> -1, f -> float_format_tag(f) };
+        enc_ns = encode_format_tag(fmt, #nonSaturate);
+        enc_sat = encode_format_tag(fmt, #saturate);
+        dec_ns_ok = match decode_format_tag(enc_ns) {
+          #none -> false,
+          (f, ov) -> float_format_tag(f) == t && match ov { #nonSaturate -> true, #saturate -> false },
+        };
+        dec_sat_ok = match decode_format_tag(enc_sat) {
+          #none -> false,
+          (f, ov) -> float_format_tag(f) == t && match ov { #saturate -> true, #nonSaturate -> false },
+        };
+        back == i && dec_ns_ok && dec_sat_ok
+      },
+    };
+    ok_tags' = ok_tags && step_ok;
+  }.ok_tags;
+  invalid_none = match decode_format_tag(99) { #none -> true, _ -> false };
+  neg_none = match decode_format_tag(-1) { #none -> true, _ -> false };
+  ok_tags && invalid_none && neg_none
+}
+
+/// Verifies `f16`, `bf16`, `f8e4m3fn`, `f4e2m1`, and `e8m0` rounding and overflow modes.
+///
+/// ## Returns
+/// `true` iff rounding and saturating/non-saturating overflow match IEEE / OCP specs.
+test_low_float_rounding_and_overflow() -> bool {
+  f16_exact = round_f64_by_format(1.5, #f16, #nonSaturate) == 1.5;
+  f16_sat = round_f64_by_format(100000.0, #f16, #saturate) == 65504.0;
+  f16_inf = round_f64_by_format(100000.0, #f16, #nonSaturate) == 1.0 / 0.0;
+  e4m3_sat = round_f64_by_format(1000.0, #f8e4m3fn, #saturate) == 448.0;
+  e4m3_nan_v = round_f64_by_format(1000.0, #f8e4m3fn, #nonSaturate);
+  e4m3_nan = e4m3_nan_v != e4m3_nan_v;
+  f4_tie = round_f64_by_format(1.75, #f4e2m1, #saturate) == 2.0;
+  f4_sat = round_f64_by_format(100.0, #f4e2m1, #saturate) == 6.0;
+  e8m0_four = round_f64_by_format(4.0, #e8m0, #saturate) == 4.0;
+  e8m0_neg = round_f64_by_format(-1.0, #e8m0, #saturate);
+  e8m0_neg_nan = e8m0_neg != e8m0_neg;
+  spec_f16 = float_format_spec(#f16);
+  spec_ok = spec_f16.exp_bits == 5 && spec_f16.mant_bits == 10;
+  f16_exact
+    && f16_sat
+    && f16_inf
+    && e4m3_sat
+    && e4m3_nan
+    && f4_tie
+    && f4_sat
+    && e8m0_four
+    && e8m0_neg_nan
+    && spec_ok
+}
+
+/// Verifies `round_f64_by_format_tag`, `round_int_by_format_tag`, and `round_rat_by_format_tag`.
+///
+/// ## Returns
+/// `true` iff tag-dispatched rounding handles `f64`, `Int`, `Rat`, and invalid tags cleanly.
+test_low_float_tag_dispatch() -> bool {
+  tag_f16_sat = encode_format_tag(#f16, #saturate);
+  r_f64 = match round_f64_by_format_tag(70000.0, tag_f16_sat) { #none -> false, v -> v == 65504.0 };
+  r_int = match round_int_by_format_tag(int_from_zed(42), tag_f16_sat) { #none -> false, v -> v == 42.0 };
+  q = Rat(num: int_from_zed(3), den: int_from_zed(2));
+  r_rat = match round_rat_by_format_tag(q, tag_f16_sat) { #none -> false, v -> v == 1.5 };
+  r_bad = match round_f64_by_format_tag(1.0, 250) { #none -> true, _ -> false };
+  r_f64 && r_int && r_rat && r_bad
+}

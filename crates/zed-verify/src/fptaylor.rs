@@ -238,7 +238,8 @@ impl FpNode {
     #[must_use]
     pub fn is_rounding_free(&self) -> bool {
         match &self.op {
-            FpOp::Input { .. } | FpOp::Neg(_) | FpOp::Abs(_) => true,
+            FpOp::Input { .. } | FpOp::Abs(_) => true,
+            FpOp::Neg(_) => !matches!(self.format, FpFormat::ExtFloat(FloatFormat::E8M0)),
             FpOp::Const(c) => is_exact_const_in_format(c, self.format),
             _ => false,
         }
@@ -248,7 +249,13 @@ impl FpNode {
 /// Returns `true` iff rational `c` is represented with zero rounding error in `fmt`.
 #[must_use]
 pub fn is_exact_const_in_format(c: &Rat, fmt: FpFormat) -> bool {
-    if c.is_zero() || matches!(fmt, FpFormat::Exact) {
+    if matches!(fmt, FpFormat::Exact) {
+        return true;
+    }
+    if matches!(fmt, FpFormat::ExtFloat(FloatFormat::E8M0)) && !c.is_positive() {
+        return false;
+    }
+    if c.is_zero() {
         return true;
     }
     let den = c.den_ref();
@@ -269,6 +276,9 @@ pub fn is_exact_const_in_format(c: &Rat, fmt: FpFormat) -> bool {
         FpFormat::F32 => is_exact_binary_float(c.num_ref(), i64::from(k), 24, -126, 127),
         FpFormat::F64 => is_exact_binary_float(c.num_ref(), i64::from(k), 53, -1022, 1023),
         FpFormat::ExtFloat(ext) => {
+            if c.abs() > ext.max_finite_rat() {
+                return false;
+            }
             let s = ext.spec();
             is_exact_binary_float(
                 c.num_ref(),

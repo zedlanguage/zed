@@ -68,7 +68,7 @@ struct RecDpStats {
 rec_dp_stats_default() -> RecDpStats = RecDpStats();
 
 /// Errors returned by [rec_dp_module] (`zed_opt::RecDpError`).
-type RecDpError = #invalidZir(ZirError) | #malformed;
+type RecDpError = #invalidZir(ZirError) | #malformed | #compact(Utf8String);
 
 /// Threshold comparison operator of a guard atom (`CmpOp`).
 type GuardCmpOp = #lt | #le | #gt | #ge | #eq | #ne;

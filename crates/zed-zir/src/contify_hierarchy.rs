@@ -7,7 +7,8 @@ use crate::contify::{CallableId, ContifySkipReason, LambdaInfo, TailCallSite, id
 use crate::contify_flow::ValFlow;
 use crate::error::ZirError;
 use crate::ir::{
-    ApplyTarget, NodeId, NodeKind, PrimOp, Region, RegionId, RegionKind, ValueOrigin, ZirModule,
+    ApplyTarget, NodeId, NodeKind, PrimOp, Region, RegionId, RegionKind, ValueId, ValueOrigin,
+    ZirModule,
 };
 use crate::rc_liveness::ModuleLiveness;
 use crate::validate::for_each_child_region;
@@ -130,6 +131,9 @@ pub(crate) fn build_region_hierarchy(
             }
         }
     }
+    for_each_dynamic_patch_val(module, |v| {
+        used_by_non_return.insert(v.index());
+    });
     for (rid, region) in module.regions.iter_enumerated() {
         let order = liveness
             .region(rid)
@@ -367,6 +371,32 @@ const fn prim_is_pure_total(op: PrimOp) -> bool {
     )
 }
 
+pub(crate) fn for_each_dynamic_patch_val(module: &ZirModule, mut f: impl FnMut(ValueId)) {
+    for plan in &module.patch_plans {
+        if let Some(spec) = &plan.dynamic_delta {
+            visit_dynamic_patch_vals(spec, &mut f);
+        }
+    }
+    for plan in &module.splice_plans {
+        if let Some(spec) = &plan.inner.dynamic_delta {
+            visit_dynamic_patch_vals(spec, &mut f);
+        }
+    }
+}
+
+fn visit_dynamic_patch_vals(
+    spec: &crate::patch_dynamic::DynamicPatchSpec,
+    f: &mut impl FnMut(ValueId),
+) {
+    f(spec.delta_src);
+    if let Some(v) = spec.base_version_edge {
+        f(v);
+    }
+    if let Some(v) = spec.post_version_edge {
+        f(v);
+    }
+}
+
 /// Classifies all indirect `Apply` calls to resolved local lambdas as saturated
 /// tail calls or disqualifying skip reasons.
 pub(crate) fn classify_calls(
@@ -376,6 +406,12 @@ pub(crate) fn classify_calls(
     val_flow: &[ValFlow],
     escaped: &[bool],
 ) -> (Vec<Option<ContifySkipReason>>, Vec<TailCallSite>) {
+    if !module.ddg_ranks.is_empty() {
+        return (
+            vec![Some(ContifySkipReason::ScopeConflict); lambdas.len()],
+            Vec::new(),
+        );
+    }
     let mut skip_reason = vec![None; lambdas.len()];
     for (i, &esc) in escaped.iter().enumerate() {
         if esc {

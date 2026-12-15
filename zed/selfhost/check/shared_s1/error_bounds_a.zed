@@ -172,7 +172,7 @@ carrier_max_finite(c: NumericCarrier) -> Rat | #none = match c {
 /// ## Variants
 /// - [#default]: Standard target carrier.
 /// - [#fixed]: Auto-integerization into `Fixed(m, n)`.
-type ApproxPrefer = #default | #fixed;
+type ApproxPrefer = #default | #fixed | #fast;
 
 /// Parsed `@approx(...)` specification from `error_bounds::annot`.
 ///
