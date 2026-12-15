@@ -13,12 +13,6 @@ import rt.heap_raw.{RtHeap};
 
 import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
 
-/// Converts a 4-bit nibble (`0..=15`) into its canonical lowercase ASCII hex byte.
-///
-/// ## Params
-/// - [nib]: Nibble (`0..=15`).
-///
-/// ## Returns
 /// Decimal digit threshold in hexadecimal (`10`).
 local HEX_ALPHA_MIN = 10;
 
@@ -58,7 +52,7 @@ local HEX_RADIX = 16;
 /// Number of hex characters per encoded byte (`2`).
 local HEX_CHARS_PER_BYTE = 2;
 
-/// ASCII byte (`'0'..'9'` or `'a'..'f'`).
+/// Converts a 4-bit nibble (`0..=15`) into its canonical lowercase ASCII hex byte (`'0'..'9'` or `'a'..'f'`).
 local hex_nibble_ascii(nib: int) -> int = if nib < HEX_ALPHA_MIN then ASCII_DIGIT_0
   + nib else HEX_LOWER_OFFSET + nib;
 
@@ -82,13 +76,24 @@ local hex_val(b: int) -> int = if b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9 { b -
 /// ## Returns
 /// Pair `(updated_out, hex_bytes_written)`.
 encode_hex(input: [int], out: [int]) -> ([int], int) {
-  res = loop i {
-    initial .acc = out;
-    while i < input.len;
-    b = bitAnd(input[i] else #outOfBounds -> 0, BYTE_MASK);
-    acc' = acc.push(hex_nibble_ascii(shr(b, NIBBLE_BITS))).push(hex_nibble_ascii(bitAnd(b, NIBBLE_MASK)));
-  }.acc;
-  (res, input.len * HEX_CHARS_PER_BYTE)
+  total = input.len * HEX_CHARS_PER_BYTE;
+  res = if out.len == 0 {
+    loop j {
+      initial .acc: [int] = [];
+      while j < total;
+      b = bitAnd(input[shr(j, 1)] else #outOfBounds -> 0, BYTE_MASK);
+      nib = if bitAnd(j, 1) == 0 then shr(b, NIBBLE_BITS) else bitAnd(b, NIBBLE_MASK);
+      acc' = acc.push(hex_nibble_ascii(nib));
+    }.acc
+  } else {
+    loop i {
+      initial .acc = out;
+      while i < input.len;
+      b = bitAnd(input[i] else #outOfBounds -> 0, BYTE_MASK);
+      acc' = acc.push(hex_nibble_ascii(shr(b, NIBBLE_BITS))).push(hex_nibble_ascii(bitAnd(b, NIBBLE_MASK)));
+    }.acc
+  };
+  (res, total)
 }
 
 /// Chunk-invariant streaming hexadecimal decoder (`codec_bin::HexDecoder`).

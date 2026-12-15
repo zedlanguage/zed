@@ -105,9 +105,17 @@ fn pinned_rt_codec_and_capacity_scaling() -> TestRes {
             report.assert_work(WorkExpectation::Linear { min_ratio: 4.0 })?;
             report.assert_bytes(BytesExpectation::MustAllocate)?;
             assert!(report.work_ratio <= 9.0 && report.bytes_ratio.is_some_and(|r| r <= 9.0));
+            assert!(matches!(
+                report.assert_bytes(BytesExpectation::ExpectZero),
+                Err(BenchError::UnexpectedAllocation { .. })
+            ));
         } else {
             report.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
             report.assert_bytes(BytesExpectation::ExpectZero)?;
+            assert!(matches!(
+                report.assert_bytes(BytesExpectation::MustAllocate),
+                Err(BenchError::UnexpectedZeroBytes { .. })
+            ));
         }
     }
     for value in [small, large] {
@@ -124,4 +132,24 @@ fn array(ctx: &mut RtContext, n: usize) -> support::Res<OwnedWord> {
     Ok(ctx
         .heap
         .alloc_array_owned(&values.iter().collect::<Vec<_>>())?)
+}
+
+#[test]
+fn extra_alloc_negative_control_fails_closed_on_bytes_limit() {
+    let run = check_scaling(
+        "extra_alloc_negative_control",
+        64,
+        3,
+        |n| n,
+        |&n| {
+            // Super-linear byte allocation (64 -> 1024 bytes, 16x > 10.5x) with constant work.
+            let cap = if n == 64 { 64 } else { 1024 };
+            let buf: Vec<u8> = Vec::with_capacity(cap);
+            black_box(buf.capacity())
+        },
+    );
+    assert!(
+        matches!(run, Err(BenchError::BytesLimitExceeded { .. })),
+        "{run:?}"
+    );
 }
