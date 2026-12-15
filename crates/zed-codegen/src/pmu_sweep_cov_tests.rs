@@ -405,28 +405,37 @@ fn exercise_borrowed_shaken_and_call_scan(sr_r: &ShareRoots, f_em: &FuelLimits) 
     let (e3, r3, _) = b3.begin_function(SymId(42), &[], true, SP)?;
     b3.set_entry(e3);
     let (_, bt3) = b3.emit_const(r3, ConstVal::Bool(true), f_bool(), SP)?;
-    let (gb3, _) = b3.create_region(GammaBranch, &[])?;
-    let cg3 = ci(&mut b3, gb3, 2)?;
-    b3.set_region_results(gb3, &[cg3])?;
-    let (_, g3) = b3.emit_gamma(r3, bt3, &[], &[gb3, gb3], &[f_int()], SP)?;
+    let (gb3a, _) = b3.create_region(GammaBranch, &[])?;
+    let cg3a = ci(&mut b3, gb3a, 2)?;
+    b3.set_region_results(gb3a, &[cg3a])?;
+    let (gb3b, _) = b3.create_region(GammaBranch, &[])?;
+    let cg3b = ci(&mut b3, gb3b, 3)?;
+    b3.set_region_results(gb3b, &[cg3b])?;
+    let (_, g3) = b3.emit_gamma(r3, bt3, &[], &[gb3a, gb3b], &[f_int()], SP)?;
     b3.set_region_results(r3, &[g3[0]])?;
     let m3 = b3.finish();
     let rc3 = plan_module_rc(&m3)?;
     assert!(run_prepare_module(&m3, &rc3, true)?.shake_remap().is_some());
 
+    let mut m3_dup = m3.clone();
+    for rid_slot in &mut m3_dup.region_lists {
+        if *rid_slot == gb3b {
+            *rid_slot = gb3a;
+        }
+    }
     let tb = TailBorrowPlan::default();
-    let gl = compute_func_stack_guards_and_leaves(&m3, &rc3, &tb, Some(&[]));
+    let gl = compute_func_stack_guards_and_leaves(&m3_dup, &rc3, &tb, Some(&[]));
     assert_eq!(gl, (vec![false; 2], vec![true; 2]));
     let (opt3, isa) = (
-        analyze_module_opts(&m3, &rc3, false),
+        analyze_module_opts(&m3_dup, &rc3, false),
         host_isa(OptLevel::Fast)?,
     );
     let (ti, tp) = (TierVariantIndex::default(), FuncTailPlan::default());
     let nctx = (&opt3, &*isa, &ti, Some(e3));
-    assert!(!region_has_non_tail_calls(&m3, nctx, r3, &tp));
+    assert!(!region_has_non_tail_calls(&m3_dup, nctx, r3, &tp));
     assert!(!region_has_non_tail_calls_with_leaves(
-        &m3, nctx, r3, &tp, &[true; 2]
+        &m3_dup, nctx, r3, &tp, &[true; 2]
     ));
-    assert!(!region_has_non_tail_calls_unopt(&m3, r3, &tp));
+    assert!(!region_has_non_tail_calls_unopt(&m3_dup, r3, &tp));
     Ok(())
 }
