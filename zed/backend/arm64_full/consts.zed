@@ -1,0 +1,469 @@
+//! Canonical AArch64 opcode, register, condition-code, shift/scale, and verifier constants plus shared domain
+//! predicates for `zed/backend/arm64_full/` (`PortCaps = []`).
+
+// --- 1. Canonical AArch64 Encodable Opcode IDs (`-1`, `0..=83`) ---
+
+/// Sentinel opcode for unrecognized or reserved 32-bit instruction words (`-1`).
+A64_OP_INVALID: int = -1;
+
+/// Highest baseline encodable opcode ID (`75` = `NOP`; `0..=75` = 76 baseline opcodes).
+A64_OP_MAX_VALID: int = 75;
+
+/// Count of baseline canonical AArch64 opcodes (`0..=75`).
+A64_OP_BASELINE_COUNT: int = 76;
+
+/// Highest extended superopt opcode ID (`83` = `EXTR`).
+A64_OP_SUPEROPT_MAX: int = 83;
+
+// 64-bit GPR ALU, shifts, select, moves, and PC-relative addressing (`0..=27`).
+A64_OP_ADD_IMM: int = 0;
+
+A64_OP_SUB_IMM: int = 1;
+
+A64_OP_ADDS_IMM: int = 2;
+
+A64_OP_SUBS_IMM: int = 3;
+
+A64_OP_CMP_IMM: int = 4;
+
+A64_OP_ADD_REG: int = 5;
+
+A64_OP_SUB_REG: int = 6;
+
+A64_OP_ADDS_REG: int = 7;
+
+A64_OP_SUBS_REG: int = 8;
+
+A64_OP_CMP_REG: int = 9;
+
+A64_OP_NEG: int = 10;
+
+A64_OP_MUL: int = 11;
+
+A64_OP_MADD: int = 12;
+
+A64_OP_SDIV: int = 13;
+
+A64_OP_UDIV: int = 14;
+
+A64_OP_AND_REG: int = 15;
+
+A64_OP_ORR_REG: int = 16;
+
+A64_OP_EOR_REG: int = 17;
+
+A64_OP_LSLV: int = 18;
+
+A64_OP_LSRV: int = 19;
+
+A64_OP_ASRV: int = 20;
+
+A64_OP_CSEL: int = 21;
+
+A64_OP_CSET: int = 22;
+
+A64_OP_MOVZ: int = 23;
+
+A64_OP_MOVK: int = 24;
+
+A64_OP_MOVN: int = 25;
+
+A64_OP_ADR: int = 26;
+
+A64_OP_ADRP: int = 27;
+
+// 64-bit GPR memory and stack pair operations (`28..=37`).
+A64_OP_LDR_UOFF: int = 28;
+
+A64_OP_STR_UOFF: int = 29;
+
+A64_OP_LDR_REG: int = 30;
+
+A64_OP_STR_REG: int = 31;
+
+A64_OP_LDUR: int = 32;
+
+A64_OP_STUR: int = 33;
+
+A64_OP_STP_PRE: int = 34;
+
+A64_OP_LDP_POST: int = 35;
+
+A64_OP_STP_OFF: int = 36;
+
+A64_OP_LDP_OFF: int = 37;
+
+// Scalar `f64` floating-point (`D0..D31`) arithmetic, conversion, and memory (`38..=55`).
+A64_OP_FADD_D: int = 38;
+
+A64_OP_FSUB_D: int = 39;
+
+A64_OP_FMUL_D: int = 40;
+
+A64_OP_FDIV_D: int = 41;
+
+A64_OP_FSQRT_D: int = 42;
+
+A64_OP_FABS_D: int = 43;
+
+A64_OP_FNEG_D: int = 44;
+
+A64_OP_FMOV_DD: int = 45;
+
+A64_OP_FMADD_D: int = 46;
+
+A64_OP_FCMP_D: int = 47;
+
+A64_OP_SCVTF_DX: int = 48;
+
+A64_OP_FCVTZS_XD: int = 49;
+
+A64_OP_FMOV_DX: int = 50;
+
+A64_OP_FMOV_XD: int = 51;
+
+A64_OP_LDR_D_UOFF: int = 52;
+
+A64_OP_STR_D_UOFF: int = 53;
+
+A64_OP_STP_D_PRE: int = 54;
+
+A64_OP_LDP_D_POST: int = 55;
+
+// NEON / bitwise / crypto intrinsics (`56..=64`).
+A64_OP_CLZ_X: int = 56;
+
+A64_OP_RBIT_X: int = 57;
+
+A64_OP_REV_X: int = 58;
+
+A64_OP_CNT_8B: int = 59;
+
+A64_OP_ADDV_8B: int = 60;
+
+A64_OP_UMOV_W_B: int = 61;
+
+A64_OP_TBL_16B: int = 62;
+
+A64_OP_SDOT_4S: int = 63;
+
+A64_OP_PMULL_1D: int = 64;
+
+// Control flow and system instructions (`65..=75`).
+A64_OP_B: int = 65;
+
+A64_OP_BL: int = 66;
+
+A64_OP_B_COND: int = 67;
+
+A64_OP_CBZ: int = 68;
+
+A64_OP_CBNZ: int = 69;
+
+A64_OP_BR: int = 70;
+
+A64_OP_BLR: int = 71;
+
+A64_OP_RET: int = 72;
+
+A64_OP_BRK: int = 73;
+
+A64_OP_MSR_DIT: int = 74;
+
+A64_OP_NOP: int = 75;
+
+// Z3-proved superopt opcodes (`76..=83`).
+A64_OP_BIC_REG: int = 76;
+
+A64_OP_ORN_REG: int = 77;
+
+A64_OP_EON_REG: int = 78;
+
+A64_OP_CSNEG: int = 79;
+
+A64_OP_CSINC: int = 80;
+
+A64_OP_UBFX: int = 81;
+
+A64_OP_SBFX: int = 82;
+
+A64_OP_EXTR: int = 83;
+
+// --- 2. AArch64 Architectural Register & ABI Constants ---
+
+A64_REG_X0: int = 0;
+
+A64_REG_X1: int = 1;
+
+A64_REG_X2: int = 2;
+
+A64_REG_X3: int = 3;
+
+A64_REG_X4: int = 4;
+
+A64_REG_X8: int = 8;
+
+A64_REG_X16: int = 16;
+
+A64_REG_X17: int = 17;
+
+A64_REG_X18: int = 18;
+
+A64_REG_FP: int = 29;
+
+A64_REG_LR: int = 30;
+
+A64_REG_SP: int = 31;
+
+A64_REG_ZR: int = 31;
+
+/// First and last AAPCS64 callee-saved GPRs (`x19..=x28`, plus frame pair `x29..=x30`).
+A64_CALLEE_SAVED_LO: int = 19;
+
+A64_CALLEE_GPR_HI: int = 28;
+
+A64_CALLEE_SAVED_HI: int = 30;
+
+/// First and last AAPCS64 callee-saved SIMD/FP registers (`d8..=d15`).
+A64_SIMD_CALLEE_LO: int = 8;
+
+A64_SIMD_CALLEE_HI: int = 15;
+
+/// Reserved FP scratch registers (`d29..=d31`).
+A64_FP_SCRATCH0: int = 29;
+
+A64_FP_SCRATCH1: int = 30;
+
+A64_FP_SCRATCH2: int = 31;
+
+/// Number of AAPCS64 register arguments per bank (`x0..x7`, `d0..d7`).
+A64_ARG_REG_COUNT: int = 8;
+
+/// Bitmasks over GPR taint sets (`x0..x7`, `x0..x17`, `x1..x30`, `x0..x30`).
+A64_ARG_REG_MASK: int = 255;
+
+A64_CALLER_SAVED_MASK: int = 262143;
+
+A64_NON_X0_GPR_MASK: int = 2147483646;
+
+A64_ALL_GPR_MASK: int = 2147483647;
+
+// --- 3. Instruction Encoding, Shift, Alignment & Condition-Code Constants ---
+
+A64_INSN_BYTES: int = 4;
+
+A64_WORD_BYTES: int = 8;
+
+A64_STACK_ALIGN: int = 16;
+
+A64_ADD_IMM_SHIFT12: int = 12;
+
+A64_IMM12_SHIFT_SCALE: int = 4096;
+
+A64_PAGE_SIZE: int = 4096;
+
+A64_IMM12_MASK: int = 4095;
+
+A64_BIT_WIDTH: int = 64;
+
+A64_MAX_SHIFT: int = 63;
+
+A64_STP_PRE_MAX_FRAME: int = 496;
+
+A64_STP_OFF_MAX_IMM: int = 504;
+
+A64_COND_EQ: int = 0;
+
+A64_COND_NE: int = 1;
+
+A64_COND_CS: int = 2;
+
+A64_COND_MI: int = 4;
+
+A64_COND_GE: int = 10;
+
+A64_COND_LT: int = 11;
+
+A64_COND_GT: int = 12;
+
+A64_COND_LE: int = 13;
+
+A64_COND_AL: int = 14;
+
+A64_COND_MAX_INVERTIBLE: int = 13;
+
+A64_COND_MAX_BRANCH: int = 14;
+
+A64_DIT_DISABLE: int = 0;
+
+A64_DIT_ENABLE: int = 1;
+
+/// Division trap codes (`BRK #101` divide-by-zero, `BRK #102` `i64::MIN / -1`).
+A64_TRAP_DIV_ZERO: int = 101;
+
+A64_TRAP_DIV_OVERFLOW: int = 102;
+
+/// `MOVZ/MOVK/MOVN` 16-bit halfword shift positions.
+A64_HW_SHIFT_0: int = 0;
+
+A64_HW_SHIFT_16: int = 16;
+
+A64_HW_SHIFT_32: int = 32;
+
+A64_HW_SHIFT_48: int = 48;
+
+// --- 4. `MOp` / `Meets` / `CT` Verifier Constants ---
+
+/// Frame-save bitmask values (`0=none, 1=FP saved, 2=LR saved, 3=both FP and LR saved`).
+FRAME_SAVED_NONE: int = 0;
+
+FRAME_SAVED_FP: int = 1;
+
+FRAME_SAVED_LR: int = 2;
+
+FRAME_SAVED_BOTH: int = 3;
+
+/// `Meets` verifier phase states (`0=prologue, 1=body, 2=epilogue`).
+MEETS_PH_PROLOGUE: int = 0;
+
+MEETS_PH_BODY: int = 1;
+
+MEETS_PH_EPILOGUE: int = 2;
+
+/// `Meets` verifier error codes (`0=ok, 1=decode, 2=sp, 3=frame, 4=div_guard, 5=cfg`).
+MEETS_OK: int = 0;
+
+MEETS_ERR_DECODE: int = 1;
+
+MEETS_ERR_SP: int = 2;
+
+MEETS_ERR_FRAME: int = 3;
+
+MEETS_ERR_DIV: int = 4;
+
+MEETS_ERR_CFG: int = 5;
+
+/// Constant-time DIT verifier error codes (`0..=6`).
+CT_OK: int = 0;
+
+CT_ERR_DECODE: int = 1;
+
+CT_ERR_NON_DIT: int = 2;
+
+CT_ERR_SECRET_CTRL: int = 3;
+
+CT_ERR_SECRET_ADDR: int = 4;
+
+CT_ERR_DIT_FRAME: int = 5;
+
+CT_ERR_SECRET_LEAK: int = 6;
+
+/// `MOp` micro-operation kinds (`0..=8`).
+MOP_ALU: int = 0;
+
+MOP_LOAD: int = 1;
+
+MOP_STORE: int = 2;
+
+MOP_CMP: int = 3;
+
+MOP_BRANCH: int = 4;
+
+MOP_TRAP: int = 5;
+
+MOP_OTHER: int = 6;
+
+MOP_SYS_CALL_RET: int = 7;
+
+MOP_SELECT: int = 8;
+
+/// Pseudo-register sentinel for NZCV flags in `MOp` operands.
+MOP_REG_NONE: int = -1;
+
+MOP_REG_FLAGS: int = -2;
+
+// --- 5. Shared Architectural Domain Predicates & Helpers ---
+
+/// Computes the byte-scaled immediate for `ADD`/`SUB` immediate instructions (`shift == 12` scales by 4096).
+a64_scaled_add_imm(imm: int, shift: int) -> int = if shift == A64_ADD_IMM_SHIFT12 then imm
+  * A64_IMM12_SHIFT_SCALE else imm;
+
+/// Returns `true` iff [r] is the frame pointer (`x29`) or link register (`x30`).
+a64_is_frame_reg(r: int) -> bool = r == A64_REG_FP || r == A64_REG_LR;
+
+/// Returns `true` iff [r] is `x29`, `x30`, or `sp` (`31`).
+a64_is_frame_or_sp(r: int) -> bool = r == A64_REG_FP || r == A64_REG_LR || r == A64_REG_SP;
+
+/// Returns `true` iff [r] is an AAPCS64 callee-saved GPR (`x19..=x30`).
+a64_is_callee_saved_gpr(r: int) -> bool = r >= A64_CALLEE_SAVED_LO && r <= A64_CALLEE_SAVED_HI;
+
+/// Returns `true` iff [r] is an AAPCS64 callee-saved SIMD/FP register (`d8..=d15`).
+a64_is_callee_saved_simd(r: int) -> bool = r >= A64_SIMD_CALLEE_LO && r <= A64_SIMD_CALLEE_HI;
+
+/// Returns `true` iff [op] writes its destination GPR `rd` (`ADD..ADRP`, GPR loads, `FCVTZS`/`FMOV_XD`,
+/// `CLZ..REV`, `UMOV`, and superopt `BIC..EXTR`, excluding `CMP_IMM` and `CMP_REG`).
+a64_op_writes_gpr_rd(op: int) -> bool = op >= A64_OP_ADD_IMM && op <= A64_OP_SUBS_IMM
+  || op >= A64_OP_ADD_REG && op <= A64_OP_SUBS_REG
+  || op >= A64_OP_NEG && op <= A64_OP_LDR_UOFF
+  || op == A64_OP_LDR_REG
+  || op == A64_OP_LDUR
+  || op == A64_OP_FCVTZS_XD
+  || op == A64_OP_FMOV_XD
+  || op >= A64_OP_CLZ_X && op <= A64_OP_REV_X
+  || op == A64_OP_UMOV_W_B
+  || op >= A64_OP_BIC_REG && op <= A64_OP_EXTR;
+
+/// Returns `true` iff [op] writes its destination FP/SIMD register `rd` (`FADD..FMADD`, `SCVTF`, `FMOV_DX`,
+/// `LDR_D`, `CNT..ADDV`, `TBL..PMULL`).
+a64_op_writes_fp_rd(op: int) -> bool = op >= A64_OP_FADD_D && op <= A64_OP_FMADD_D
+  || op == A64_OP_SCVTF_DX
+  || op == A64_OP_FMOV_DX
+  || op == A64_OP_LDR_D_UOFF
+  || op == A64_OP_CNT_8B
+  || op == A64_OP_ADDV_8B
+  || op >= A64_OP_TBL_16B && op <= A64_OP_PMULL_1D;
+
+/// Returns `true` iff [op] is a GPR single-register load (`LDR_UOFF`, `LDR_REG`, `LDUR`).
+a64_op_is_gpr_single_load(op: int) -> bool = op == A64_OP_LDR_UOFF
+  || op == A64_OP_LDR_REG
+  || op == A64_OP_LDUR;
+
+/// Returns `true` iff [op] is a GPR single-register store (`STR_UOFF`, `STR_REG`, `STUR`).
+a64_op_is_gpr_single_store(op: int) -> bool = op == A64_OP_STR_UOFF
+  || op == A64_OP_STR_REG
+  || op == A64_OP_STUR;
+
+/// Returns `true` iff [op] is a GPR pair load (`LDP_POST`, `LDP_OFF`).
+a64_op_is_gpr_pair_load(op: int) -> bool = op == A64_OP_LDP_POST || op == A64_OP_LDP_OFF;
+
+/// Returns `true` iff [op] is a GPR pair store (`STP_PRE`, `STP_OFF`).
+a64_op_is_gpr_pair_store(op: int) -> bool = op == A64_OP_STP_PRE || op == A64_OP_STP_OFF;
+
+/// Returns `true` iff [op] is any GPR load or store (`LDR_UOFF..=LDP_OFF`).
+a64_op_is_gpr_mem(op: int) -> bool = op >= A64_OP_LDR_UOFF && op <= A64_OP_LDP_OFF;
+
+/// Returns `true` iff [op] is a conditional select (`CSEL`, `CSNEG`, `CSINC`).
+a64_op_is_cond_select(op: int) -> bool = op == A64_OP_CSEL || op == A64_OP_CSNEG || op == A64_OP_CSINC;
+
+/// Returns `true` iff [op] is a flag-setting ALU op that also writes `rd` (`ADDS`/`SUBS` imm/reg).
+a64_op_is_flag_alu(op: int) -> bool = op == A64_OP_ADDS_IMM
+  || op == A64_OP_SUBS_IMM
+  || op == A64_OP_ADDS_REG
+  || op == A64_OP_SUBS_REG;
+
+/// Returns `true` iff [op] is a variable-shift instruction (`LSLV`, `LSRV`, `ASRV`).
+a64_op_is_var_shift(op: int) -> bool = op >= A64_OP_LSLV && op <= A64_OP_ASRV;
+
+/// Returns `true` iff [op] is a hardware divide instruction (`SDIV`, `UDIV`).
+a64_op_is_div(op: int) -> bool = op == A64_OP_SDIV || op == A64_OP_UDIV;
+
+/// Returns `true` iff [op] is a conditional branch (`B.cond`, `CBZ`, `CBNZ`).
+a64_op_is_cond_branch(op: int) -> bool = op >= A64_OP_B_COND && op <= A64_OP_CBNZ;
+
+/// Returns `true` iff [op] is a PC-relative direct branch (`B`, `B.cond`, `CBZ`, `CBNZ`).
+a64_op_is_direct_branch(op: int) -> bool = op == A64_OP_B || a64_op_is_cond_branch(op);
+
+/// Returns `true` iff [op] is a GPR ALU/move/bitwise/superopt instruction handled by `step_ct_alu`.
+a64_op_is_ct_alu(op: int) -> bool = op >= A64_OP_ADD_IMM && op <= A64_OP_ADRP
+  || op >= A64_OP_CLZ_X && op <= A64_OP_REV_X
+  || op >= A64_OP_BIC_REG && op <= A64_OP_EXTR;
