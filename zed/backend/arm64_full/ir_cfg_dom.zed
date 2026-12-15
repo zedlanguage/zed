@@ -28,10 +28,6 @@ local struct CfgEdges {
 
 local struct DfsNum { ok: bool, dfn: [int], ver: [int], par: [int] }
 
-local struct LtSt { dsu: [int], label: [int], semi: [int] }
-
-local struct LtLoop { lt: LtSt, b_head: [int], b_next: [int], dom_t: [int] }
-
 dom_blk(tin: [int], tout: [int], a: int, b: int) -> bool = gi(tin, a, 1) <= gi(tin, b, 0)
   && gi(tout, b, 1) <= gi(tout, a, 0);
 
@@ -178,95 +174,105 @@ local cfg_dfs_num(nb: int, s_hd: [int], s_nx: [int], s_to: [int]) -> DfsNum {
   DfsNum(ok: dfs.timer == nb, dfn: dfs.dfn, ver: dfs.ver, par: dfs.par)
 }
 
-local lt_compress(st: LtSt, v: int) -> LtSt {
+local lt_compress(dsu0: [int], label0: [int], semi: [int], v: int) -> ([int], [int]) {
   walk = loop {
     initial .cur = v;
     initial .path: [int] = [];
-    while gi(st.dsu, cur, 0) != 0;
+    while gi(dsu0, cur, 0) != 0;
     path' = path.push(cur);
-    cur' = gi(st.dsu, cur, 0);
+    cur' = gi(dsu0, cur, 0);
   };
   root = walk.cur;
   plen = walk.path.len;
   fin = loop idx {
-    initial .dsu = st.dsu;
-    initial .label = st.label;
+    initial .dsu = dsu0;
+    initial .label = label0;
     while idx + 1 < plen;
     u = gi(walk.path, plen - 2 - idx, 0);
     p = gi(dsu, u, 0);
     lu = gi(label, u, u);
     lp = gi(label, p, p);
-    label' = if gi(st.semi, lp, lp) < gi(st.semi, lu, lu) then set_i(label, u, lp) else label;
+    label' = if gi(semi, lp, lp) < gi(semi, lu, lu) then set_i(label, u, lp) else label;
     dsu' = set_i(dsu, u, root);
   };
-  st with { dsu = fin.dsu, label = fin.label }
+  (fin.dsu, fin.label)
 }
 
-local lt_eval(st: LtSt, v: int) -> (LtSt, int) {
-  p = gi(st.dsu, v, 0);
-  if p == 0 { (st, v) } else if gi(st.dsu, p, 0) == 0 { (st, gi(st.label, v, v)) } else {
-    st2 = lt_compress(st, v);
-    (st2, gi(st2.label, v, v))
+local lt_eval(dsu: [int], label: [int], semi: [int], v: int) -> ([int], [int], int) {
+  p = gi(dsu, v, 0);
+  if p == 0 { (dsu, label, v) } else if gi(dsu, p, 0) == 0 { (dsu, label, gi(label, v, v)) } else {
+    (d2, l2) = lt_compress(dsu, label, semi, v);
+    (d2, l2, gi(l2, v, v))
   }
 }
 
-local lt_step_w(st: LtLoop, w: int, dn: DfsNum, p_hd: [int], p_nx: [int], p_to: [int]) -> LtLoop {
-  u_blk = gi(dn.ver, w, 0);
-  lt_p = loop {
-    initial e = gi(p_hd, u_blk, -1);
-    initial .lt = st.lt;
-    while e >= 0;
-    v_dfn = gi(dn.dfn, gi(p_to, e, 0), 0);
-    (lt1, ev) = lt_eval(lt, v_dfn);
-    se = gi(lt1.semi, ev, ev);
-    sw = gi(lt1.semi, w, w);
-    lt' = if se < sw then lt1 with { semi = set_i(lt1.semi, w, se) } else lt1;
-    e' = gi(p_nx, e, -1);
-  }.lt;
-  sw = gi(lt_p.semi, w, w);
-  bn1 = set_i(st.b_next, w, gi(st.b_head, sw, 0));
-  bh1 = set_i(st.b_head, sw, w);
-  p = gi(dn.par, w, 1);
-  lt_l = lt_p with { dsu = set_i(lt_p.dsu, w, p) };
-  v0 = gi(bh1, p, 0);
-  bh2 = set_i(bh1, p, 0);
-  fl = loop {
-    initial v = v0;
-    initial .lt = lt_l;
-    initial .dt = st.dom_t;
-    while v != 0;
-    (lt2, u_min) = lt_eval(lt, v);
-    dval = if gi(lt2.semi, u_min, u_min) < gi(lt2.semi, v, v) then u_min else p;
-    dt' = set_i(dt, v, dval);
-    lt' = lt2;
-    v' = gi(bn1, v, 0);
-  };
-  LtLoop(lt: fl.lt, b_head: bh2, b_next: bn1, dom_t: fl.dt)
-}
-
 local compute_idom_lt(nb: int, dn: DfsNum, p_hd: [int], p_nx: [int], p_to: [int]) -> [int] {
-  init_id = loop i {
-    initial .a = fill_i(nb + 1, 0);
-    while i <= nb;
-    a' = set_i(a, i, i);
-  }.a;
-  st0 = LtLoop(
-    lt: LtSt(dsu: fill_i(nb + 1, 0), label: init_id, semi: init_id),
-    b_head: fill_i(nb + 1, 0),
-    b_next: fill_i(nb + 1, 0),
-    dom_t: fill_i(nb + 1, 0),
-  );
   bwd = loop k {
-    initial .st = st0;
+    initial .dsu = fill_i(nb + 1, 0);
+    initial .label = for i in 0..<nb + 1 { i };
+    initial .semi = for i in 0..<nb + 1 { i };
+    initial .b_head = fill_i(nb + 1, 0);
+    initial .b_next = fill_i(nb + 1, 0);
+    initial .dom_t = fill_i(nb + 1, 0);
     while k + 1 < nb;
-    st' = lt_step_w(st, nb - k, dn, p_hd, p_nx, p_to);
-  }.st;
+    w = nb - k;
+    u_blk = gi(dn.ver, w, 0);
+    p1 = loop {
+      initial e = gi(p_hd, u_blk, -1);
+      initial .d = dsu;
+      initial .l = label;
+      initial .sm = semi;
+      while e >= 0;
+      v_dfn = gi(dn.dfn, gi(p_to, e, 0), 0);
+      (d1, l1, ev) = lt_eval(d, l, sm, v_dfn);
+      se = gi(sm, ev, ev);
+      sw = gi(sm, w, w);
+      d' = d1;
+      l' = l1;
+      sm' = if se < sw then set_i(sm, w, se) else sm;
+      e' = gi(p_nx, e, -1);
+    };
+    p1_d = p1.d;
+    p1_l = p1.l;
+    p1_sm = p1.sm;
+    sw = gi(p1_sm, w, w);
+    bn1 = set_i(b_next, w, gi(b_head, sw, 0));
+    bh1 = set_i(b_head, sw, w);
+    p = gi(dn.par, w, 1);
+    d_l = set_i(p1_d, w, p);
+    v0 = gi(bh1, p, 0);
+    bh2 = set_i(bh1, p, 0);
+    fl = loop {
+      initial v = v0;
+      initial .d = d_l;
+      initial .l = p1_l;
+      initial .dt = dom_t;
+      while v != 0;
+      (d2, l2, u_min) = lt_eval(d, l, p1_sm, v);
+      dval = if gi(p1_sm, u_min, u_min) < gi(p1_sm, v, v) then u_min else p;
+      d' = d2;
+      l' = l2;
+      dt' = set_i(dt, v, dval);
+      v' = gi(bn1, v, 0);
+    };
+    fl_d = fl.d;
+    fl_l = fl.l;
+    fl_dt = fl.dt;
+    dsu' = fl_d;
+    label' = fl_l;
+    semi' = p1_sm;
+    b_head' = bh2;
+    b_next' = bn1;
+    dom_t' = fl_dt;
+  };
+  bwd_dt = bwd.dom_t;
+  bwd_sm = bwd.semi;
   dt = loop w {
-    initial .d = bwd.dom_t;
+    initial .d = bwd_dt;
     while w <= nb;
     if w >= 2 {
       dw = gi(d, w, 0);
-      d' = if dw != gi(bwd.lt.semi, w, 0) then set_i(d, w, gi(d, dw, 0)) else d;
+      d' = if dw != gi(bwd_sm, w, 0) then set_i(d, w, gi(d, dw, 0)) else d;
     };
   }.d;
   loop w {

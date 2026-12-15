@@ -203,6 +203,14 @@ local max_sym_in_expr(root: ProofExpr) -> int {
   }.mx
 }
 
+/// Returns `true` if any active substitution target references [name] freely.
+///
+/// ## Params
+/// - [name]: bound symbol to check for capture.
+/// - [active]: active substitution environment.
+///
+/// ## Returns
+/// `true` when alpha-renaming [name] is required to avoid capture.
 local would_capture(name: SymId, active: ExprEnv) -> bool {
   ks = active.keys();
   loop i {
@@ -215,6 +223,14 @@ local would_capture(name: SymId, active: ExprEnv) -> bool {
   }.cap
 }
 
+/// Pushes iterative substitution work items for [node] onto [st].
+///
+/// ## Params
+/// - [node]: current [ProofExpr] to visit.
+/// - [st]: current substitution state.
+///
+/// ## Returns
+/// Updated [SubstState].
 local push_subst_visit(node: ProofExpr, st: SubstState) -> SubstState = match node {
   #val(v) -> st with { out = st.out.push(#val(v)) },
   #var(s) -> {

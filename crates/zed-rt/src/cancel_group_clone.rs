@@ -345,6 +345,10 @@ fn collect_pvec_raw(heap: &RtHeap, body: PVecRootBody) -> Vec<Word> {
     if body.len == 0 {
         return out;
     }
+    if body.pad == crate::pvec::lazy_flat::PVEC_MODE_LAZY_FLAT {
+        heap.pvec_for_each_lazy_flat(body, |w| out.push(w));
+        return out;
+    }
     if body.pad == PVEC_MODE_CHUNK_TREE {
         let mut stack = Vec::new();
         let mut cur = body.root;
@@ -407,4 +411,73 @@ fn collect_pam_seq_raw(heap: &RtHeap, root: Word) -> Vec<Word> {
         cur = b.right;
     }
     out
+}
+
+#[cfg(test)]
+mod cov_tests {
+    use super::*;
+
+    #[test]
+    fn clone_covers_lazy_flat_flat_arrays_flat_map_and_bytes_slice() {
+        let (mut src, mut dst, wi) = (RtHeap::new(), RtHeap::new(), Word::int);
+        let rt = |s: &RtHeap, d: &mut RtHeap, w: Word| {
+            let c = materialize_word(d, snapshot_word(s, w));
+            d.release_live(c);
+        };
+        let fi = src.alloc_flat_i64(&[1; 64], 64).unwrap();
+        let c_fi = materialize_word(&mut dst, snapshot_word(&src, fi));
+        assert_eq!(dst.pvec_len_inner(c_fi).unwrap(), 64);
+        dst.release_live(c_fi);
+        src.retain_live(fi);
+        let lf = src.flat_set_inner(fi, 0, wi(99)).unwrap();
+        let c_lf = materialize_word(&mut dst, snapshot_word(&src, lf));
+        assert_eq!(dst.pvec_get_inner(c_lf, 0).unwrap(), wi(99));
+        dst.release_live(c_lf);
+        let fm = src.alloc_flat_map_empty().unwrap();
+        let fm = src.flat_map_insert_inner(fm, wi(1), wi(10)).unwrap();
+        let fm = src.flat_map_insert_inner(fm, wi(2), wi(20)).unwrap();
+        let pm = src.alloc_pmap_empty().unwrap();
+        let pm = src.pmap_insert_inner(pm, wi(3), wi(30)).unwrap();
+        let pm = src.pmap_insert_inner(pm, wi(4), wi(40)).unwrap();
+        let pset = src.alloc_pset_inner(&[wi(6), wi(7)]).unwrap();
+        let iv = src.alloc_interval_set(&[(1, 3), (5, 7)]).unwrap();
+        let ff = src.alloc_flat_f64(&[1.5, 2.5], 2).unwrap();
+        let tup = src.alloc_tuple_inner(&[wi(1), wi(2)]).unwrap();
+        let arr = src.alloc_array_inner(&[wi(3), wi(4)]).unwrap();
+        let rec = src.alloc_record_inner(&[(1, wi(5))]).unwrap();
+        let buf = src.alloc_bytes(&[b'x'; 128]).unwrap();
+        let sl = src.bytes_slice_inner(buf, 10, 100).unwrap();
+        let emp_sl = src.bytes_slice_inner(buf, 5, 5).unwrap();
+        let rng = src.alloc_range(0, 5, 1, false).unwrap();
+        let emp_pv = src.alloc_pvec_empty().unwrap();
+        let mut pv1 = src.alloc_pvec_empty().unwrap();
+        for i in 0..1060_i64 {
+            pv1 = src.pvec_push_inner(pv1, wi(i)).unwrap();
+        }
+        let body1 = *src.pvec_root_ref(RtHeap::ptr_of(pv1).unwrap());
+        let ct_root = src.pvec_to_chunk_tree_root(body1).unwrap();
+        let ct = src.wrap_chunk_tree_pvec(ct_root).unwrap();
+        let b0 = src.alloc_bigint(0, &[]).unwrap();
+        let bp = src.alloc_bigint(1, &[7]).unwrap();
+        let bn = src.alloc_bigint(-1, &[9]).unwrap();
+        let ap = src.alloc_atom_payload_inner(7, wi(3)).unwrap();
+        let cl = src.alloc_closure_inner(0x1000, 1, &[wi(5)]).unwrap();
+        let ps = src.alloc_pam_seq_inner(&[wi(1), wi(2)]).unwrap();
+        let ra = src.alloc_rope_str(&"a".repeat(128)).unwrap();
+        let rb = src.alloc_rope_str(&"b".repeat(128)).unwrap();
+        let rc = src.rope_concat_inner(ra, rb).unwrap();
+        rt(&src, &mut dst, wi(42));
+        rt(&src, &mut dst, body1.root);
+        let vals = [
+            rc, rb, ra, ps, cl, ap, bn, bp, b0, emp_sl, ct, pv1, emp_pv, rng, sl, buf, rec, arr,
+            tup, ff, iv, pset, pm, fm, lf, fi,
+        ];
+        for &w in &vals {
+            rt(&src, &mut dst, w);
+        }
+        for w in vals {
+            src.release_live(w);
+        }
+        assert_eq!((src.live_objects(), dst.live_objects()), (0, 0));
+    }
 }
