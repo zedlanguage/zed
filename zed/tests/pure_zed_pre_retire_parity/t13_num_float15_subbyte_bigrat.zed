@@ -113,3 +113,32 @@ test_nan_inf_and_divzero_negative_controls() -> bool {
   c_div0 = (safe_rat_div(5r, 0r) else #divByZero -> -1r) == -1r;
   c_nan && c_pinf && c_ninf && c_ok && c_div0
 }
+
+/// Verifies Euclidean negative-dividend `div`/`mod` invariants, `int` `#divByZero` controls (including
+/// non-positive `mod` divisors), and negative `rat` canonical reduction.
+test_euclidean_div_mod_and_negative_rat() -> bool {
+  q_neg = -7 div 3;
+  r_neg = -7 mod 3;
+  q_neg_div = 7 div -3;
+  q_both_neg = -7 div -3;
+  euclid_recon = q_neg * 3 + r_neg == -7 && r_neg >= 0 && r_neg < 3;
+  // Negative controls: `div 0`, `mod 0`, and `mod -3` (`<= 0`) all fail with `#divByZero`.
+  div0_caught = (7 div 0 else #divByZero -> -999) == -999;
+  mod0_caught = (7 mod 0 else #divByZero -> -998) == -998;
+  mod_neg_caught = (7 mod -3 else #divByZero -> -997) == -997;
+  // Negative `rat` exact reduction and signed rational arithmetic.
+  neg_r = -6r / 9r else #divByZero -> 0r;
+  canon_r = -2r / 3r else #divByZero -> 0r;
+  five_sixths = 5r / 6r else #divByZero -> 0r;
+  one_sixth = 1r / 6r else #divByZero -> 0r;
+  q_neg == -3
+    && r_neg == 2
+    && q_neg_div == -2
+    && q_both_neg == 3
+    && euclid_recon
+    && div0_caught
+    && mod0_caught
+    && mod_neg_caught
+    && neg_r == canon_r
+    && neg_r + five_sixths == one_sixth
+}

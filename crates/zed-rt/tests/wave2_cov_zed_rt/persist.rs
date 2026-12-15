@@ -46,6 +46,19 @@ fn pack_atoms() -> (u64, u64, u64) {
     (p0, p1, p2)
 }
 
+unsafe fn call_store_op(
+    ctx: *mut RtContext,
+    p0: u64,
+    p1: u64,
+    p2: u64,
+    args_ptr: *const Word,
+    args_len: usize,
+) -> Word {
+    let p3 = u64::from(builtin_atom::PERMISSION_DENIED);
+    // SAFETY: Forwarded with caller's C-ABI preconditions.
+    unsafe { zed_rt_persist_store_op(ctx, p0, p1, p2, p3, args_ptr, args_len) }
+}
+
 #[test]
 fn persist_parse_sym_table_schema_and_migration_specs() -> TestRes {
     assert_eq!(PersistOpCode::from_u8(0), None);
@@ -652,8 +665,7 @@ fn persist_registry_direct_lifecycle_and_errors() -> TestRes {
 fn persist_store_cabi_all_types_and_errors() -> TestRes {
     let (p0, p1, p2) = pack_atoms();
     // SAFETY: Null ctx is explicitly handled fail-closed by `zed_rt_persist_store_op`.
-    let r_null =
-        unsafe { zed_rt_persist_store_op(std::ptr::null_mut(), p0, p1, p2, std::ptr::null(), 0) };
+    let r_null = unsafe { call_store_op(std::ptr::null_mut(), p0, p1, p2, std::ptr::null(), 0) };
     assert_eq!(r_null.as_atom(), Some(builtin_atom::TYPE_MISMATCH));
 
     let mut ctx = RtContext::new(256);
@@ -661,20 +673,18 @@ fn persist_store_cabi_all_types_and_errors() -> TestRes {
 
     let one_arg = [Word::int(1)];
     // SAFETY: Valid `ctx_ptr` and stack slice.
-    let r_short =
-        unsafe { zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, one_arg.as_ptr(), one_arg.len()) };
+    let r_short = unsafe { call_store_op(ctx_ptr, p0, p1, p2, one_arg.as_ptr(), one_arg.len()) };
     assert_eq!(r_short.as_atom(), Some(builtin_atom::INVALID_LIMIT));
 
     let bad_op = [Word::int(99), Word::int(0)];
     // SAFETY: Valid `ctx_ptr` and stack slice.
-    let r_bad_op =
-        unsafe { zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, bad_op.as_ptr(), bad_op.len()) };
+    let r_bad_op = unsafe { call_store_op(ctx_ptr, p0, p1, p2, bad_op.as_ptr(), bad_op.len()) };
     assert_eq!(r_bad_op.as_atom(), Some(builtin_atom::INVALID_LIMIT));
 
     let non_bytes_sym = [Word::int(1), Word::int(5)];
     // SAFETY: Valid `ctx_ptr` and stack slice.
     let r_non_bytes = unsafe {
-        zed_rt_persist_store_op(
+        call_store_op(
             ctx_ptr,
             p0,
             p1,
@@ -689,7 +699,7 @@ fn persist_store_cabi_all_types_and_errors() -> TestRes {
     let bad_sym_args = [Word::int(1), bad_blob_w.as_raw_word()];
     // SAFETY: Valid `ctx_ptr` and live heap words.
     let r_bad_sym = unsafe {
-        zed_rt_persist_store_op(
+        call_store_op(
             ctx_ptr,
             p0,
             p1,
@@ -723,7 +733,7 @@ fn persist_store_cabi_all_types_and_errors() -> TestRes {
     ];
     // SAFETY: Valid `ctx_ptr` and live words.
     let r_ba = unsafe {
-        zed_rt_persist_store_op(
+        call_store_op(
             ctx_ptr,
             p0,
             p1,
@@ -736,16 +746,15 @@ fn persist_store_cabi_all_types_and_errors() -> TestRes {
 
     let bad_arg_tup = [Word::int(8), sym_w.as_raw_word(), tup_w.as_raw_word()];
     // SAFETY: Valid `ctx_ptr` and live words.
-    let r_bt = unsafe {
-        zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, bad_arg_tup.as_ptr(), bad_arg_tup.len())
-    };
+    let r_bt =
+        unsafe { call_store_op(ctx_ptr, p0, p1, p2, bad_arg_tup.as_ptr(), bad_arg_tup.len()) };
     assert_eq!(r_bt.as_atom(), Some(builtin_atom::INVALID_LIMIT));
 
     let bad_rec = ctx.heap.alloc_record_owned(&[(1, &tup_w)])?;
     let bad_rec_args = [Word::int(3), sym_w.as_raw_word(), bad_rec.as_raw_word()];
     // SAFETY: Valid `ctx_ptr` and live words.
     let r_br = unsafe {
-        zed_rt_persist_store_op(
+        call_store_op(
             ctx_ptr,
             p0,
             p1,
@@ -769,7 +778,7 @@ fn persist_store_cabi_all_types_and_errors() -> TestRes {
     ];
     // SAFETY: Valid `ctx_ptr` and live words.
     let r_sp = unsafe {
-        zed_rt_persist_store_op(
+        call_store_op(
             ctx_ptr,
             p0,
             p1,
@@ -806,16 +815,12 @@ fn persist_store_cabi_all_types_and_errors() -> TestRes {
         path_w.as_raw_word(),
     ];
     // SAFETY: Valid `ctx_ptr` and live words.
-    let sid = unsafe {
-        zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, open_args.as_ptr(), open_args.len())
-    };
+    let sid = unsafe { call_store_op(ctx_ptr, p0, p1, p2, open_args.as_ptr(), open_args.len()) };
     assert_eq!(sid.as_int(), Some(0));
 
     let begin_args = [Word::int(2), sym_w.as_raw_word(), sid];
     // SAFETY: Valid `ctx_ptr` and live words.
-    let tok = unsafe {
-        zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, begin_args.as_ptr(), begin_args.len())
-    };
+    let tok = unsafe { call_store_op(ctx_ptr, p0, p1, p2, begin_args.as_ptr(), begin_args.len()) };
     assert!(tok.as_int().is_some());
 
     let put_args = [
@@ -826,21 +831,18 @@ fn persist_store_cabi_all_types_and_errors() -> TestRes {
         rec_w.as_raw_word(),
     ];
     // SAFETY: Valid `ctx_ptr` and live words.
-    let put_r =
-        unsafe { zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, put_args.as_ptr(), put_args.len()) };
+    let put_r = unsafe { call_store_op(ctx_ptr, p0, p1, p2, put_args.as_ptr(), put_args.len()) };
     assert_eq!(put_r, tok);
 
     let commit_args = [Word::int(6), sym_w.as_raw_word(), tok];
     // SAFETY: Valid `ctx_ptr` and live words.
-    let commit_gen = unsafe {
-        zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, commit_args.as_ptr(), commit_args.len())
-    };
+    let commit_gen =
+        unsafe { call_store_op(ctx_ptr, p0, p1, p2, commit_args.as_ptr(), commit_args.len()) };
     assert!(commit_gen.as_int().is_some());
 
     let get_args = [Word::int(8), sym_w.as_raw_word(), sid, key_w.as_raw_word()];
     // SAFETY: Valid `ctx_ptr` and live words.
-    let got =
-        unsafe { zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, get_args.as_ptr(), get_args.len()) };
+    let got = unsafe { call_store_op(ctx_ptr, p0, p1, p2, get_args.as_ptr(), get_args.len()) };
     assert!(got.is_heap_ptr());
     // SAFETY: `got` is a newly owned heap word returned by `zed_rt_persist_store_op`.
     let got_ow = unsafe { OwnedWord::from_raw_word(&ctx.heap, got)? };
@@ -866,10 +868,10 @@ fn persist_store_cabi_all_types_and_errors() -> TestRes {
         oom_path.as_raw_word(),
     ];
     // SAFETY: Valid `oom_ptr` and live words.
-    let osid = unsafe { zed_rt_persist_store_op(oom_ptr, p0, p1, p2, o1.as_ptr(), o1.len()) };
+    let osid = unsafe { call_store_op(oom_ptr, p0, p1, p2, o1.as_ptr(), o1.len()) };
     let o2 = [Word::int(2), oom_sym.as_raw_word(), osid];
     // SAFETY: Valid `oom_ptr` and live words.
-    let otok = unsafe { zed_rt_persist_store_op(oom_ptr, p0, p1, p2, o2.as_ptr(), o2.len()) };
+    let otok = unsafe { call_store_op(oom_ptr, p0, p1, p2, o2.as_ptr(), o2.len()) };
     let o3 = [
         Word::int(3),
         oom_sym.as_raw_word(),
@@ -878,10 +880,10 @@ fn persist_store_cabi_all_types_and_errors() -> TestRes {
         oom_rec.as_raw_word(),
     ];
     // SAFETY: Valid `oom_ptr` and live words.
-    let _ = unsafe { zed_rt_persist_store_op(oom_ptr, p0, p1, p2, o3.as_ptr(), o3.len()) };
+    let _ = unsafe { call_store_op(oom_ptr, p0, p1, p2, o3.as_ptr(), o3.len()) };
     let o6 = [Word::int(6), oom_sym.as_raw_word(), otok];
     // SAFETY: Valid `oom_ptr` and live words.
-    let _ = unsafe { zed_rt_persist_store_op(oom_ptr, p0, p1, p2, o6.as_ptr(), o6.len()) };
+    let _ = unsafe { call_store_op(oom_ptr, p0, p1, p2, o6.as_ptr(), o6.len()) };
     let mut fillers = Vec::new();
     while let Ok(f) = oom_ctx.heap.alloc_bytes_owned(&[0u8; 512]) {
         fillers.push(f);
@@ -893,14 +895,14 @@ fn persist_store_cabi_all_types_and_errors() -> TestRes {
         oom_key.as_raw_word(),
     ];
     // SAFETY: Valid `oom_ptr` and live words.
-    let oom_res = unsafe { zed_rt_persist_store_op(oom_ptr, p0, p1, p2, o8.as_ptr(), o8.len()) };
+    let oom_res = unsafe { call_store_op(oom_ptr, p0, p1, p2, o8.as_ptr(), o8.len()) };
     assert_eq!(oom_res.as_atom(), Some(builtin_atom::ALLOC_FAILED));
     for f in fillers {
         oom_ctx.heap.release(f)?;
     }
     let o11 = [Word::int(11), oom_sym.as_raw_word(), osid];
     // SAFETY: Valid `oom_ptr` and live words.
-    let _ = unsafe { zed_rt_persist_store_op(oom_ptr, p0, p1, p2, o11.as_ptr(), o11.len()) };
+    let _ = unsafe { call_store_op(oom_ptr, p0, p1, p2, o11.as_ptr(), o11.len()) };
     oom_ctx.heap.release(oom_rec)?;
     oom_ctx.heap.release(oom_val)?;
     oom_ctx.heap.release(oom_key)?;
@@ -914,70 +916,97 @@ fn persist_store_cabi_all_types_and_errors() -> TestRes {
     let bad_path = ctx
         .heap
         .alloc_rope_str_owned("/dev/null/impossible_zed_abi")?;
+    let io_grant_dir = temp_store_dir("cabi_io_grant");
+    std::fs::create_dir_all(&io_grant_dir)?;
+    let blocker_file = io_grant_dir.join("blocker_file");
+    std::fs::write(&blocker_file, b"not a dir")?;
+    let io_grant_s = io_grant_dir.to_string_lossy().into_owned();
+    let blocker_child_s = blocker_file.join("sub").to_string_lossy().into_owned();
+    let blocker_w = ctx.heap.alloc_rope_str_owned(&blocker_child_s)?;
     // SAFETY: Null heap word returns NotHeapPtr cleanly without deref.
     let nhw = unsafe { Word::from_raw_parts(zed_rt::tag::HEAP_PTR, 0) };
     // SAFETY: Valid `ctx_ptr` and live words.
     unsafe {
-        // read_store_word header_inner error (L131)
+        // read_store_word header_inner error
         let nh_args = [Word::int(8), sym_w.as_raw_word(), nhw];
         assert_eq!(
-            zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, nh_args.as_ptr(), nh_args.len()).as_atom(),
+            call_store_op(ctx_ptr, p0, p1, p2, nh_args.as_ptr(), nh_args.len()).as_atom(),
             Some(builtin_atom::INVALID_LIMIT)
         );
-        // IoError atom (L50)
-        let io_args = [
+        // PermissionDenied atom when no PortCaps grant exists (including p3 == 0 fallback)
+        let denied_args = [
             Word::int(1),
             sym_w.as_raw_word(),
             schema_w.as_raw_word(),
             bad_path.as_raw_word(),
         ];
         assert_eq!(
-            zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, io_args.as_ptr(), io_args.len()).as_atom(),
+            zed_rt_persist_store_op(
+                ctx_ptr,
+                p0,
+                p1,
+                p2,
+                0,
+                denied_args.as_ptr(),
+                denied_args.len()
+            )
+            .as_atom(),
+            Some(builtin_atom::PERMISSION_DENIED)
+        );
+        // IoError atom when PortCaps explicitly grants root but child traverses a regular file
+        let caps = zed_rt::PortCaps::deny_all().allow_write(&io_grant_s)?;
+        (*ctx_ptr).set_ports(Box::new(zed_rt::StdPortHost::new(caps)));
+        let io_args = [
+            Word::int(1),
+            sym_w.as_raw_word(),
+            schema_w.as_raw_word(),
+            blocker_w.as_raw_word(),
+        ];
+        assert_eq!(
+            call_store_op(ctx_ptr, p0, p1, p2, io_args.as_ptr(), io_args.len()).as_atom(),
             Some(builtin_atom::IO_ERROR)
         );
-        // NotFound atom (L48)
+        // NotFound atom
         let nf_args = [Word::int(8), sym_w.as_raw_word(), sid, miss_k.as_raw_word()];
         assert_eq!(
-            zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, nf_args.as_ptr(), nf_args.len()).as_atom(),
+            call_store_op(ctx_ptr, p0, p1, p2, nf_args.as_ptr(), nf_args.len()).as_atom(),
             Some(builtin_atom::NOT_FOUND)
         );
-        // Rollback -> Ok atom (L47), Close with active txn -> ContractMismatch (L51), Collision (L49)
-        let tb1 =
-            zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, begin_args.as_ptr(), begin_args.len());
-        let tb2 =
-            zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, begin_args.as_ptr(), begin_args.len());
-        let tb3 =
-            zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, begin_args.as_ptr(), begin_args.len());
+        // Rollback -> Ok atom, Close with active txn -> ContractMismatch, Collision
+        let tb1 = call_store_op(ctx_ptr, p0, p1, p2, begin_args.as_ptr(), begin_args.len());
+        let tb2 = call_store_op(ctx_ptr, p0, p1, p2, begin_args.as_ptr(), begin_args.len());
+        let tb3 = call_store_op(ctx_ptr, p0, p1, p2, begin_args.as_ptr(), begin_args.len());
         let cl_open = [Word::int(11), sym_w.as_raw_word(), sid];
         assert_eq!(
-            zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, cl_open.as_ptr(), cl_open.len()).as_atom(),
+            call_store_op(ctx_ptr, p0, p1, p2, cl_open.as_ptr(), cl_open.len()).as_atom(),
             Some(builtin_atom::CONTRACT_MISMATCH)
         );
         let rb_args = [Word::int(7), sym_w.as_raw_word(), tb1];
         assert_eq!(
-            zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, rb_args.as_ptr(), rb_args.len()).as_atom(),
+            call_store_op(ctx_ptr, p0, p1, p2, rb_args.as_ptr(), rb_args.len()).as_atom(),
             Some(builtin_atom::OK)
         );
         let d2 = [Word::int(4), sym_w.as_raw_word(), tb2, key_w.as_raw_word()];
         let d3 = [Word::int(4), sym_w.as_raw_word(), tb3, key_w.as_raw_word()];
-        let _ = zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, d2.as_ptr(), d2.len());
-        let _ = zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, d3.as_ptr(), d3.len());
+        let _ = call_store_op(ctx_ptr, p0, p1, p2, d2.as_ptr(), d2.len());
+        let _ = call_store_op(ctx_ptr, p0, p1, p2, d3.as_ptr(), d3.len());
         let c2 = [Word::int(6), sym_w.as_raw_word(), tb2];
         let c3 = [Word::int(6), sym_w.as_raw_word(), tb3];
-        let _ = zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, c2.as_ptr(), c2.len());
+        let _ = call_store_op(ctx_ptr, p0, p1, p2, c2.as_ptr(), c2.len());
         assert_eq!(
-            zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, c3.as_ptr(), c3.len()).as_atom(),
+            call_store_op(ctx_ptr, p0, p1, p2, c3.as_ptr(), c3.len()).as_atom(),
             Some(builtin_atom::COLLISION)
         );
     }
+    let _ = std::fs::remove_dir_all(&io_grant_dir);
+    ctx.heap.release(blocker_w)?;
     ctx.heap.release(bad_path)?;
     ctx.heap.release(miss_k)?;
 
     let close_args = [Word::int(11), sym_w.as_raw_word(), sid];
     // SAFETY: Valid `ctx_ptr` and live words.
-    let closed = unsafe {
-        zed_rt_persist_store_op(ctx_ptr, p0, p1, p2, close_args.as_ptr(), close_args.len())
-    };
+    let closed =
+        unsafe { call_store_op(ctx_ptr, p0, p1, p2, close_args.as_ptr(), close_args.len()) };
     assert_eq!(closed.as_int(), Some(0));
 
     ctx.heap.release(rec_w)?;

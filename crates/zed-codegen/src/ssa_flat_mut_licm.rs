@@ -30,44 +30,9 @@ pub(crate) struct HoistedMutFlat {
     pub(crate) len: Value,
 }
 
-/// Per-loop table mapping ZIR `ValueId`s to their preheader-verified [`HoistedMutFlat`].
-#[derive(Default)]
-pub(crate) struct HoistedMutFlatTable {
-    entries: FastHashMap<ValueId, HoistedMutFlat>,
-}
-
-impl HoistedMutFlatTable {
-    #[must_use]
-    pub(crate) fn get(&self, vid: ValueId) -> Option<HoistedMutFlat> {
-        self.entries.get(&vid).copied()
-    }
-    pub(crate) fn insert(&mut self, vid: ValueId, hdr: HoistedMutFlat) -> Option<HoistedMutFlat> {
-        self.entries.insert(vid, hdr)
-    }
-    pub(crate) fn restore(&mut self, undo: Vec<(ValueId, Option<HoistedMutFlat>)>) {
-        for (vid, prev) in undo.into_iter().rev() {
-            match prev {
-                Some(h) => {
-                    self.entries.insert(vid, h);
-                }
-                None => {
-                    self.entries.remove(&vid);
-                }
-            }
-        }
-    }
-}
-
-/// Scope guard returned by [`hoist_theta_mut_flat_headers`].
-pub(crate) struct ThetaMutLicmState {
-    undo: Vec<(ValueId, Option<HoistedMutFlat>)>,
-}
-
-impl ThetaMutLicmState {
-    pub(crate) fn restore<M: Module>(self, fl: &mut FuncLowerCtx<'_, '_, M>) {
-        fl.mctx.ext.hoisted_mut_flat_vecs.restore(self.undo);
-    }
-}
+#[path = "ssa_flat_mut_bce.rs"]
+mod ssa_flat_mut_bce;
+pub(crate) use ssa_flat_mut_bce::{HoistedMutFlatTable, ThetaMutLicmState};
 
 fn resolve_root(aliases: &FastHashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
     for _ in 0..32 {
@@ -385,7 +350,7 @@ pub(crate) fn hoist_theta_mut_flat_headers<M: Module>(
     body_params: &[ValueId],
     init_vals: &[SsaVal],
 ) -> ThetaMutLicmState {
-    let mut state = ThetaMutLicmState { undo: Vec::new() };
+    let mut state = ThetaMutLicmState::default();
     if !fl.mctx.opt.enabled || body_params.len() > 8 {
         return state;
     }
@@ -427,6 +392,7 @@ pub(crate) fn hoist_theta_mut_flat_headers<M: Module>(
                 .push((vid, fl.mctx.ext.hoisted_mut_flat_vecs.insert(vid, hdr)));
         }
     }
+    ssa_flat_mut_bce::narrow_theta_mut_flat_bce(fl, body, body_params, init_vals, &mut state);
     state
 }
 

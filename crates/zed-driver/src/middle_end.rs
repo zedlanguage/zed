@@ -156,6 +156,8 @@ pub struct MiddleEndReport {
     pub contify_sccs_fused: usize,
     /// Total member functions fused by `contify_scc` (`Wave O2-A`).
     pub contify_scc_funcs_fused: usize,
+    /// Tuple-returning `Gamma` joins split into multi-output scalar `Gamma`s (`Wave O25`).
+    pub gamma_tuples_split: usize,
     /// `Gamma` arm `EdgeFact` domains tightened by `gamma_refine` (`Wave O8`).
     pub gamma_facts_refined: usize,
     /// Pure loop-invariant nodes hoisted from `Theta` bodies by `theta_licm` (`Wave O8`).
@@ -475,11 +477,9 @@ fn run_egraph_and_fusion_passes(
         (*opt, *rc) = (rf_mod, rf_rc);
     });
     needs_rc |= run_reactive_and_stream_passes(opt, rc, interner, report)?;
-    let il = zed_opt::inline_small_leaf_calls(opt);
-    needs_rc |= il.calls_inlined > 0;
+    needs_rc |= zed_opt::inline_small_leaf_calls(opt).calls_inlined > 0;
     let had_ddg = !opt.ddg_ranks.is_empty();
-    let tu = zed_opt::unpack_theta_aggregate_state_validated(opt);
-    needs_rc |= tu.slots_unpacked > 0;
+    needs_rc |= zed_opt::unpack_theta_aggregate_state_validated(opt).slots_unpacked > 0;
     needs_rc |= run_wave_o8_and_loop_nest_passes(opt, report)?;
     report.ml = crate::ml_pass::run_ml_pushdown_planners(opt);
     if needs_rc {

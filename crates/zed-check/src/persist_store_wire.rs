@@ -32,7 +32,7 @@ pub(crate) use self::spec_parse::parse_schema_spec_str;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum StoreOpKind {
-    /// `store_open(schema_spec, path) -> int | #ioError | #contractMismatch`
+    /// `store_open(schema_spec, path) -> int | #permissionDenied | #ioError | #contractMismatch`
     Open = 1,
     /// `store_begin(store) -> int | #invalid | #contractMismatch`
     Begin = 2,
@@ -210,8 +210,12 @@ fn check_store_open_sig(
         env.r7.store_expr_row_tys.insert(arg_exprs[0], row_ty);
         env.r7.store_open_schemas.insert(arg_exprs[0], schema);
     }
-    env.arena
-        .union([int_ty, env.r7.io_error_ty, env.r7.contract_mismatch_ty])
+    env.arena.union([
+        int_ty,
+        env.r7.permission_denied_ty,
+        env.r7.io_error_ty,
+        env.r7.contract_mismatch_ty,
+    ])
 }
 
 fn check_store_put_sig(env: &mut TypeEnv, args: &[ResolvedCallArg], span: Span) -> TypeId {

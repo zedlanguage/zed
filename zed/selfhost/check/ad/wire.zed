@@ -118,7 +118,11 @@ local classify_surface_kind(
   || cname == "gradient" { #grad } else if cname == "hvp" { #hvp } else if cname == "derivative" {
   #symDiff
 } else if cname == "simplify" { #symSimplify } else if cname == "expand" { #symExpand } else if cname
-  == "diff" {
+  == "integral" { #symIntegral } else if cname == "nnf" { #symNnf } else if cname == "anf" {
+  #symAnf
+} else if cname == "dnf" { #symDnf } else if cname == "cnf" { #symCnf } else if cname == "collect" {
+  #symCollect
+} else if cname == "diff" {
   first_opt: ExprId | #none = match raw_args[0] { #outOfBounds -> #none, a -> a.value };
   match first_opt {
     #none -> #none,
@@ -295,6 +299,12 @@ local dispatch_ad_surface_check(
     #symDiff -> check_sym_surface(arena, diags, kind, param_tys, ret_ty, val_tys, opts, span),
     #symSimplify -> check_sym_surface(arena, diags, kind, param_tys, ret_ty, val_tys, opts, span),
     #symExpand -> check_sym_surface(arena, diags, kind, param_tys, ret_ty, val_tys, opts, span),
+    #symIntegral -> check_sym_surface(arena, diags, kind, param_tys, ret_ty, val_tys, opts, span),
+    #symNnf -> check_sym_surface(arena, diags, kind, param_tys, ret_ty, val_tys, opts, span),
+    #symAnf -> check_sym_surface(arena, diags, kind, param_tys, ret_ty, val_tys, opts, span),
+    #symDnf -> check_sym_surface(arena, diags, kind, param_tys, ret_ty, val_tys, opts, span),
+    #symCnf -> check_sym_surface(arena, diags, kind, param_tys, ret_ty, val_tys, opts, span),
+    #symCollect -> check_sym_surface(arena, diags, kind, param_tys, ret_ty, val_tys, opts, span),
   }
 }
 

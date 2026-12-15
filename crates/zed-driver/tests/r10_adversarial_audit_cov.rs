@@ -236,3 +236,179 @@ fn cross_s0_package_staging_and_host_run_cov() -> TestRes {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn arity2_rekey_chain_and_scoped_reals_ad_preserve_4way_parity() -> TestRes {
+    use zed_driver::{
+        CompileConfig, MiddleEndLevel, OracleConfig, RunConfig, SyntaxMode,
+        compile_source_with_mode, run_jit, verify_differential_with_mode,
+    };
+
+    let rekey_src = r#"
+step(m: Map(int, int)) -> Map(int, int) =
+    m.rekey((k, v) -> k + 1).rekey((k, v) -> k * 2);
+
+main() -> int {
+    out = step(Map((1, 10), (2, 20)));
+    (out[4] else #notFound -> 0) + (out[6] else #notFound -> 0)
+}
+"#;
+    let d1 = verify_differential_with_mode(
+        "arity2_rekey_chain.zed",
+        rekey_src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
+    assert_eq!(d1.kernel_canonical, "int:30");
+    assert_eq!(d1.kernel_canonical, d1.jit_post_pe_canonical);
+    assert_eq!(d1.kernel_canonical, d1.aot_canonical);
+
+    let reals_src = r#"
+poly(x: f64) -> f64 = x * x + 0.0;
+keep_neg_zero(x: f64) -> f64 = x * 0.0;
+
+main() -> (bool, f64) {
+    s = simplify(poly, 3.0, laws: #reals);
+    nz = keep_neg_zero(-1.0);
+    (1.0 / nz < 0.0, s)
+}
+"#;
+    let unit = compile_source_with_mode(
+        "scoped_reals_ieee.zed",
+        reals_src,
+        CompileConfig::at(MiddleEndLevel::Release),
+        SyntaxMode::DotAssign,
+    )?;
+    assert!(!unit.has_errors(), "{:?}", unit.diagnostics);
+    let run = run_jit(&unit, &RunConfig::default(), None)?;
+    assert_eq!(run.surface, "(true, 9.0)");
+    let d2 = verify_differential_with_mode(
+        "scoped_reals_ieee_diff.zed",
+        reals_src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
+    assert_eq!(d2.kernel_canonical, d2.jit_post_pe_canonical);
+    assert_eq!(d2.kernel_canonical, d2.aot_canonical);
+    Ok(())
+}
+
+#[test]
+fn persist_store_enforces_port_caps_and_rejects_ungranted_or_symlink_paths() -> TestRes {
+    use zed_driver::{
+        CompileConfig, PortCaps, RunConfig, SyntaxMode, compile_source_with_mode, run_jit,
+    };
+
+    let base = std::env::temp_dir().join(format!("zed_rtio01_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let granted = base.join("granted");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&granted)?;
+    std::fs::create_dir_all(&outside)?;
+    let granted_canon = std::fs::canonicalize(&granted)?;
+    let outside_canon = std::fs::canonicalize(&outside)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_canon, granted_canon.join("sym_escape"))?;
+
+    let granted_s = granted_canon.to_string_lossy().replace('\\', "/");
+    let outside_s = outside_canon.to_string_lossy().replace('\\', "/");
+    let escape_s = format!("{granted_s}/sym_escape");
+    let sub_s = format!("{granted_s}/ok_store");
+
+    let src = format!(
+        r#"
+run_store(sid: int) -> int {{
+    tx0 = store_begin(sid) else _ -> -1;
+    tx1 = store_put(tx0, "k1", {{ id: 1, bal: 42 }}) else _ -> -1;
+    g = store_commit(tx1) else _ -> -1;
+    c = @after(g) store_close(sid) else _ -> -1;
+    c
+}}
+
+probe(p: Utf8String) -> int {{
+    match store_open("v1:acct:file:transactional:id=i64!pk,bal=i32", p) {{
+        #permissionDenied -> -10,
+        #ioError -> -20,
+        #contractMismatch -> -30,
+        sid -> run_store(sid),
+    }}
+}}
+
+main() -> (int, int, int, int) {{
+    a = probe("{outside_s}");
+    b = probe("{granted_s}/../outside");
+    c = probe("{escape_s}");
+    d = probe("{sub_s}");
+    (a, b, c, d)
+}}
+"#
+    );
+    let unit = compile_source_with_mode(
+        "persist_store_caps_e2e.zed",
+        &src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
+    assert!(!unit.has_errors(), "{:?}", unit.diagnostics);
+
+    // 1. Default deny-all capabilities reject even `sub_s` without creating directories.
+    let deny_out = run_jit(&unit, &RunConfig::default(), None)?;
+    assert_eq!(deny_out.surface, "(-10, -10, -10, -10)");
+    assert!(!granted_canon.join("ok_store").exists());
+    assert!(!outside_canon.join("wal.zdb").exists());
+
+    // 2. Granting only `granted_s` rejects `outside_s`, `..`, and `sym_escape`, while `sub_s` succeeds.
+    let granted_cfg = RunConfig {
+        port_caps: PortCaps::deny_all().allow_write(&granted_s)?,
+        ..RunConfig::default()
+    };
+    let ok_out = run_jit(&unit, &granted_cfg, None)?;
+    assert_eq!(ok_out.surface, "(-10, -10, -10, 1)");
+    assert!(granted_canon.join("ok_store").join("wal.zdb").exists());
+    assert!(!outside_canon.join("wal.zdb").exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}
+
+/// Regression for `ZIR-B-02`: parallel boolean `&&&` / `|||` (`NodeKind::ParBool`)
+/// combined with a local tail-called lambda compiles and executes identically
+/// across kernel, pre-PE JIT, post-PE JIT, and AOT without `ScopeViolation`.
+#[test]
+fn par_bool_combined_with_tail_called_local_lambda_executes_4way() -> TestRes {
+    use zed_driver::{
+        CompileConfig, OracleConfig, RunConfig, SyntaxMode, compile_source_with_mode, run_jit,
+        verify_differential_with_mode,
+    };
+    let src = r#"
+compute_with_par_and_tail_lambda(n: int) -> int {
+    ok = (n > 0) &&& ((n < 100) ||| (n == 200));
+    finish = x -> x * 3 + 1;
+    if ok { finish(n + 2) } else { finish(0) }
+}
+
+main() -> (int, int) {
+    (compute_with_par_and_tail_lambda(5), compute_with_par_and_tail_lambda(-3))
+}
+"#;
+    let rep = verify_differential_with_mode(
+        "par_bool_tail_lambda.zed",
+        src,
+        &OracleConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
+    assert_eq!(rep.kernel_canonical, rep.jit_pre_pe_canonical);
+    assert_eq!(rep.jit_pre_pe_canonical, rep.jit_post_pe_canonical);
+    assert_eq!(rep.jit_post_pe_canonical, rep.aot_canonical);
+
+    let unit = compile_source_with_mode(
+        "par_bool_tail_lambda.zed",
+        src,
+        CompileConfig::default(),
+        SyntaxMode::DotAssign,
+    )?;
+    let out = run_jit(&unit, &RunConfig::default(), None)?;
+    assert_eq!(out.surface, "(22, 1)");
+    assert_eq!(out.live_objects, 0);
+    Ok(())
+}

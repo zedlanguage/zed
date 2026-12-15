@@ -5,9 +5,18 @@
 //! uninterpreted calls and type mismatches. Pure unary and strict binary operator semantics live in
 //! `verify.proof_kernel.eval_ops`.
 
+import verify.proof_kernel.context.{max_eval_steps};
+
 import verify.proof_kernel.error.{ProofError};
 
-import verify.proof_kernel.eval_ops.{StrictBinOp, apply_binary, apply_unary, eval_err, to_strict_binop};
+import verify.proof_kernel.eval_ops.{
+  StrictBinOp,
+  apply_binary,
+  apply_unary,
+  check_val_bits,
+  eval_err,
+  to_strict_binop,
+};
 
 import verify.proof_kernel.expr.{BinOp, ProofExpr, ProofVal, UnOp, expr_bool};
 
@@ -59,6 +68,9 @@ struct EvalStepOut { tasks: [EvalTask], vals: [ProofVal] }
 /// - [vals]: Updated value stack.
 struct EvalStepState { ok: bool, err: ProofError, tasks: [EvalTask], vals: [ProofVal] }
 
+/// Output of budgeted expression evaluation carrying remaining step budget.
+struct EvalBudgetOut { val: ProofVal, rem: int }
+
 /// Pops one [ProofVal] from [vals], falling back to `#bool(false)` on empty stack.
 ///
 /// ## Params
@@ -102,7 +114,10 @@ local dispatch_eval(node: ProofExpr, env: Map(int, ProofVal), tasks: [EvalTask],
   EvalStepOut,
 )
   | #err(ProofError) = match node {
-  #val(v) -> #ok(EvalStepOut(tasks:, vals: vals.push(v))),
+  #val(v) -> match check_val_bits(v) {
+    #err(e) -> #err(e),
+    #ok -> #ok(EvalStepOut(tasks:, vals: vals.push(v))),
+  },
   #var(sym) -> if env.contains(sym.raw) {
     v = env.get(sym.raw) else #notFound -> #bool(false);
     #ok(EvalStepOut(tasks:, vals: vals.push(v)))
@@ -263,6 +278,61 @@ local step_eval_non_let(
   }
 }
 
+/// Evaluates [expr] strictly iteratively under [initial_env] charging [budget] steps.
+eval_expr_with_budget(expr: ProofExpr, initial_env: Map(int, ProofVal), budget: int) -> #ok(EvalBudgetOut)
+  | #err(ProofError) {
+  res = loop {
+    initial env = initial_env;
+    initial undo: [ShadowUndo] = [];
+    initial tasks: [EvalTask] = [#eval(expr)];
+    initial .vals: [ProofVal] = [];
+    initial .rem = budget;
+    initial .ok = true;
+    initial .err: ProofError = eval_err("internal evaluation error");
+    while tasks.len > 0 && ok;
+    match tasks.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, task) -> if rem <= 0 {
+        ok' = false;
+        err' = eval_err("evaluation step budget exceeded");
+        tasks' = rest;
+      } else {
+        rem' = rem - 1;
+        match task {
+          #bindLet(sym, body) -> {
+            (v1, bound_val) = pop_eval_val(vals);
+            has_prev = env.contains(sym.raw);
+            prev = if has_prev { env.get(sym.raw) else #notFound -> #bool(false) } else { #bool(false) };
+            env' = env.set(sym.raw, bound_val);
+            undo' = undo.push(ShadowUndo(sym_raw: sym.raw, has_prev:, prev:));
+            tasks' = rest.push(#unbindLet).push(#eval(body));
+            vals' = v1;
+          },
+          #unbindLet -> {
+            tasks' = rest;
+            restored = pop_shadow_undo(undo, env);
+            undo' = restored.undo;
+            env' = restored.env;
+          },
+          other -> {
+            st = step_eval_non_let(other, env, rest, vals);
+            ok' = st.ok;
+            err' = st.err;
+            tasks' = st.tasks;
+            vals' = st.vals;
+          },
+        };
+      },
+    };
+  };
+  if !res.ok { #err(res.err) } else {
+    (_r, top) = pop_eval_val(res.vals);
+    #ok(EvalBudgetOut(val: top, rem: res.rem))
+  }
+}
+
 /// Evaluates [expr] strictly iteratively under [initial_env] mirroring `eval_expr`.
 ///
 /// ## Params
@@ -272,46 +342,8 @@ local step_eval_non_let(
 /// ## Returns
 /// `#ok(ProofVal)` or `#err(ProofError)` on unbound variable, type mismatch, call, or div-by-zero.
 eval_expr(expr: ProofExpr, initial_env: Map(int, ProofVal)) -> #ok(ProofVal) | #err(ProofError) {
-  res = loop {
-    initial env = initial_env;
-    initial undo: [ShadowUndo] = [];
-    initial tasks: [EvalTask] = [#eval(expr)];
-    initial .vals: [ProofVal] = [];
-    initial .ok = true;
-    initial .err: ProofError = eval_err("internal evaluation error");
-    while tasks.len > 0 && ok;
-    match tasks.pop() {
-      #empty -> {
-        break;
-      },
-      (rest, task) -> match task {
-        #bindLet(sym, body) -> {
-          (v1, bound_val) = pop_eval_val(vals);
-          has_prev = env.contains(sym.raw);
-          prev = if has_prev { env.get(sym.raw) else #notFound -> #bool(false) } else { #bool(false) };
-          env' = env.set(sym.raw, bound_val);
-          undo' = undo.push(ShadowUndo(sym_raw: sym.raw, has_prev:, prev:));
-          tasks' = rest.push(#unbindLet).push(#eval(body));
-          vals' = v1;
-        },
-        #unbindLet -> {
-          tasks' = rest;
-          restored = pop_shadow_undo(undo, env);
-          undo' = restored.undo;
-          env' = restored.env;
-        },
-        other -> {
-          st = step_eval_non_let(other, env, rest, vals);
-          ok' = st.ok;
-          err' = st.err;
-          tasks' = st.tasks;
-          vals' = st.vals;
-        },
-      },
-    };
-  };
-  if !res.ok { #err(res.err) } else {
-    (_r, top) = pop_eval_val(res.vals);
-    #ok(top)
+  match eval_expr_with_budget(expr, initial_env, max_eval_steps()) {
+    #err(e) -> #err(e),
+    #ok(out) -> #ok(out.val),
   }
 }

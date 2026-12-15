@@ -22,6 +22,7 @@ struct StoreAtoms {
     not_found: u32,
     collision: u32,
     io_error: u32,
+    perm_denied: u32,
     contract_mismatch: u32,
     invalid: u32,
     none: u32,
@@ -29,12 +30,18 @@ struct StoreAtoms {
 }
 
 impl StoreAtoms {
-    const fn unpack(p0: u64, p1: u64, p2: u64, ok: u32, contract_mismatch: u32) -> Self {
+    const fn unpack(p0: u64, p1: u64, p2: u64, p3: u64, ok: u32, contract_mismatch: u32) -> Self {
+        let perm_raw = p3 as u32;
         Self {
             ok,
             not_found: p0 as u32,
             collision: (p0 >> 32) as u32,
             io_error: p1 as u32,
+            perm_denied: if perm_raw == 0 {
+                builtin_atom::PERMISSION_DENIED
+            } else {
+                perm_raw
+            },
             invalid: (p1 >> 32) as u32,
             contract_mismatch,
             none: p2 as u32,
@@ -48,6 +55,7 @@ impl StoreAtoms {
             StoreAtomKind::NotFound => self.not_found,
             StoreAtomKind::Collision => self.collision,
             StoreAtomKind::IoError => self.io_error,
+            StoreAtomKind::PermissionDenied => self.perm_denied,
             StoreAtomKind::ContractMismatch => self.contract_mismatch,
             StoreAtomKind::Invalid => self.invalid,
             StoreAtomKind::NoneAtom => self.none,
@@ -56,7 +64,8 @@ impl StoreAtoms {
 }
 
 /// Dispatches one persistent store operation (`PersistOpCode`) against `ctx`'s
-/// explicit [`crate::PersistStoreRegistry`].
+/// explicit [`crate::PersistStoreRegistry`] while enforcing [`crate::PortCaps`]
+/// filesystem write grants on file-backed store opens.
 ///
 /// `args[0]` is `op_code: int`, `args[1]` is `zst1_sym_blob: Bytes`, and
 /// `args[2..]` are operation arguments. All input words are borrowed; returns
@@ -71,6 +80,7 @@ pub unsafe extern "C" fn zed_rt_persist_store_op(
     atoms_p0: u64,
     atoms_p1: u64,
     atoms_p2: u64,
+    atoms_p3: u64,
     args_ptr: *const Word,
     args_len: usize,
 ) -> Word {
@@ -101,6 +111,7 @@ pub unsafe extern "C" fn zed_rt_persist_store_op(
         atoms_p0,
         atoms_p1,
         atoms_p2,
+        atoms_p3,
         syms.ok_sym,
         syms.contract_mismatch_sym,
     );
@@ -111,7 +122,13 @@ pub unsafe extern "C" fn zed_rt_persist_store_op(
         };
         decoded_args.push(v);
     }
-    let out = c.persist_stores_mut().execute(op, &syms, &decoded_args);
+    let out = if op == PersistOpCode::Open {
+        let active_caps = c.ports().map(|h| h.caps().clone());
+        c.persist_stores_mut()
+            .execute_with_caps(op, &syms, &decoded_args, active_caps.as_ref())
+    } else {
+        c.persist_stores_mut().execute(op, &syms, &decoded_args)
+    };
     write_store_val(&mut c.heap, atoms, &out).unwrap_or_else(|_| Word::atom(atoms.alloc_failed))
 }
 

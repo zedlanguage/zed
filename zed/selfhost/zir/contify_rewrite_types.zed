@@ -33,7 +33,7 @@ import zir.facts.{EdgeFact};
 
 import zir.ir.{Node, Region, RegionKind, ZirModule, zir_node_span};
 
-import zir.ir_ops.{ConstVal, ElseArm};
+import zir.ir_ops.{ConstVal, ElseArm, ForkMode, JoinMode, ParBoolOp};
 
 import zir.rc_liveness.{liveness_region};
 
@@ -126,10 +126,50 @@ struct ThetaLoopFinish {
   deliver: DeliverTarget,
 }
 
+/// Deferred `ParBool` emission.
+struct ParBoolFinish {
+  old_node: NodeId,
+  dst_region: RegionId,
+  op: ParBoolOp,
+  full_scan: bool,
+  inputs: [ValueId],
+  branches: [RegionId],
+  out_fact: EdgeFact,
+  span: Span,
+}
+
+/// Deferred `ParFork` emission.
+struct ParForkFinish {
+  old_node: NodeId,
+  dst_region: RegionId,
+  join_mode: JoinMode,
+  fork_mode: ForkMode,
+  spec_arm_mask: int,
+  guard: OptValueId,
+  forwarded: [ValueId],
+  branches: [RegionId],
+  out_facts: [EdgeFact],
+  span: Span,
+}
+
+/// Deferred `DagSchedule` emission.
+struct DagScheduleFinish {
+  old_node: NodeId,
+  dst_region: RegionId,
+  fork_mode: ForkMode,
+  schedule_idx: int,
+  guard: OptValueId,
+  outer_inputs: [ValueId],
+  chunks: [RegionId],
+  out_facts: [EdgeFact],
+  span: Span,
+}
+
 /// Deferred work executed after all child regions of a structural node are lowered.
 ///
 /// ## Variants
 /// - [#lambda], [#gamma], [#theta], [#elseHandle], [#thetaLoop]: deferred node emissions.
+/// - [#parBool], [#parFork], [#dagSchedule]: deferred parallel node emissions.
 /// - [#deliverDirectBranch]: `(dst_region, vals)` sets a direct-exit branch's results.
 /// - [#restoreUndo]: restores the value map to an undo-log mark.
 type FinishFrame = #lambda(LambdaFinish)
@@ -137,6 +177,9 @@ type FinishFrame = #lambda(LambdaFinish)
   | #theta(ThetaFinish)
   | #elseHandle(ElseHandleFinish)
   | #thetaLoop(ThetaLoopFinish)
+  | #parBool(ParBoolFinish)
+  | #parFork(ParForkFinish)
+  | #dagSchedule(DagScheduleFinish)
   | #deliverDirectBranch(RegionId, [ValueId])
   | #restoreUndo(int);
 
@@ -172,6 +215,7 @@ type WorkFrame = #lowerRegion(RegionFrame) | #finish(FinishFrame);
 /// - [func_map]: Destination `FuncId` per source `FuncId`.
 /// - [region_map]: Destination region per source region.
 /// - [val_map]: Destination value currently bound to each source value.
+/// - [ever_val_map]: Persistent destination value recorded for each source value.
 /// - [undo]: Undo log of `(old, previous binding)` pairs.
 /// - [stack]: Explicit work stack.
 /// - [meta]: Remap and keypath lookup index.
@@ -186,6 +230,7 @@ struct Rewriter {
   func_map: [FuncId],
   region_map: [OptRegionId],
   val_map: [OptValueId],
+  ever_val_map: [OptValueId],
   undo: [(ValueId, OptValueId)],
   stack: [WorkFrame],
   meta: ContifyMetaIndex,
@@ -304,7 +349,11 @@ rewriter_tail_node(rw: Rewriter, rid: RegionId) -> OptNodeId {
 rewriter_bind_val(rw: Rewriter, old: ValueId, new_v: ValueId) -> Rewriter {
   def_ov: OptValueId = #none;
   prev = rw.val_map[old] else #outOfBounds -> def_ov;
-  rw with { undo = rw.undo.push((old, prev)), val_map = set_opt_int(rw.val_map, old, #some(new_v)) }
+  rw with {
+    undo = rw.undo.push((old, prev)),
+    val_map = set_opt_int(rw.val_map, old, #some(new_v)),
+    ever_val_map = set_opt_int(rw.ever_val_map, old, #some(new_v)),
+  }
 }
 
 /// Unwinds the undo log down to [mark], restoring every previous binding.
