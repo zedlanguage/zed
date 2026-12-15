@@ -50,8 +50,8 @@ coll_suite() -> (int, int, int, int, bool, f64, f64, f64, f64, f64, [int], [int]
     sc_exc = [1, 2, 3, 4].scanExclusive(0, (a, x) -> a + x);
     sc_par = [1, 2, 3].scan(0, (a, x) -> 2 * a + x, #parallel);
     filt_a = [1, 2, 3, 4].where(x -> x > 2);
-    filt_m = Map((1, 10), (2, 20)).where((k, v) -> k + v > 15);
-    m_has = if (1 in Map((1, 10), (2, 20))) && (3 in Set(2, 3, 5)) && (2 in (1..<5)) then 1 else 0;
+    filt_m = Map((1, 10), (2, 20)).where(v -> v > 15);
+    m_has = if (1 in Map((1, 10), (2, 20))) && (3 in Set(2, 3, 5)) && (2 in (1..<5)) { 1 } else { 0 };
     pb = (true &&& true) && !(true &&& false) && (false ||| true);
     folds = sum_i(xs) + sum_i([]) + ((1..=5) >< (+))
         + (Set(2, 3, 5) >< (+) else #empty -> 0)
