@@ -221,6 +221,24 @@ eval_unary_metered(op: UnaryOp, val: ConstVal, atoms: BuiltinAtoms, limits: Stag
   }
 }
 
+/// Returns `true` when integer `+`, `-`, or `*` provably exceeds [max_bits].
+///
+/// Mirrors `int_arith_exceeds_bit_budget`.
+int_arith_exceeds_bit_budget(op: BinOp, lhs: ConstVal, rhs: ConstVal, max_bits: int) -> bool {
+  match (lhs, rhs) {
+    (#int(a), #int(b)) -> {
+      al = int_bit_len(int_from_zed(if a < 0 then -a else a));
+      bl = int_bit_len(int_from_zed(if b < 0 then -b else b));
+      match op {
+        #mul -> a != 0 && b != 0 && al + bl > max_bits,
+        (#add | #sub) -> (if al > bl then al else bl) + 1 > max_bits,
+        _ -> false,
+      }
+    },
+    _ -> false,
+  }
+}
+
 /// Returns `true` when integer exponentiation `base ^ exp` provably exceeds [max_bits].
 ///
 /// Mirrors `pow_exceeds_bit_budget`.
@@ -295,7 +313,9 @@ eval_binary_metered(
   if op == #eq || op == #ne {
     p: Prim = if op == #eq then #eq else #ne;
     run_kernel_prim(p, [lhs, rhs], atoms, limits, false)
-  } else if op == #pow { eval_pow_metered(lhs, rhs, atoms, limits, max_pow_bits) } else {
+  } else if op == #pow {
+    eval_pow_metered(lhs, rhs, atoms, limits, max_pow_bits)
+  } else if int_arith_exceeds_bit_budget(op, lhs, rhs, max_pow_bits) { #err(#memoryLimitExceeded) } else {
     match classify_binary_kernel_prim(op, lhs, rhs) {
       #err(e) -> #err(e),
       #ok((prim, wrap_f32, check_div0)) -> match run_kernel_prim(prim, [lhs, rhs], atoms, limits, wrap_f32) {
