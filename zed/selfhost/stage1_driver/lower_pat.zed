@@ -17,6 +17,8 @@ import syntax.ast.expr_ops.{MatchArm};
 
 import syntax.ast.ids.{PatId};
 
+import stage1_driver.rc_lower.{emit_load_typed_word};
+
 import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit, irb_load_i64};
 
 import stage1_driver.lower_box.{unbox_word_to_val, val_type_of};
@@ -256,13 +258,9 @@ local push_tuple_bind_tasks(ro: LowerRo, em: Emit, stk: [BindTask], tup_lv: Lowe
       while k < ps.len;
       spid = gi(ps, k, -1);
       if match arena_pat(ro.arena, spid) { #wild -> false, _ -> true } {
-        (b1, wk) = irb_load_i64(cur.b, ptr, k * 8);
-        (em2, lv_k) = unbox_word_to_val(
-          ro.mod_env,
-          Emit(b: b1, exts: cur.exts),
-          wk,
-          etys[k] else #outOfBounds -> #any,
-        );
+        et = etys[k] else #outOfBounds -> #any;
+        (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, ptr, k * 8, et);
+        (em2, lv_k) = unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, et);
         cur' = em2;
         s' = s.push(BindTask(scrut: lv_k, pid: spid, covered: Set()));
       };

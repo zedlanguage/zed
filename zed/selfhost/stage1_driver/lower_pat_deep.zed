@@ -16,6 +16,8 @@ import syntax.ast.{arena_pat};
 
 import syntax.ast.ids.{PatId};
 
+import stage1_driver.rc_lower.{emit_load_typed_word};
+
 import stage1_driver.ir_build.{
   irb_block_param,
   irb_const_i64,
@@ -206,13 +208,9 @@ local emit_nested_atom_test(
         while k < sub_pats.len && match err { #none -> true, _ -> false };
         spid = gi(sub_pats, k, -1);
         if !pat_is_irrefutable(ro, spid) {
-          (b_ld, wk) = irb_load_i64(cur.b, pv, k * 8);
-          (em_u, sub_lv) = unbox_word_to_val(
-            ro.mod_env,
-            Emit(b: b_ld, exts: cur.exts),
-            wk,
-            etys[k] else #outOfBounds -> #any,
-          );
+          et = etys[k] else #outOfBounds -> #any;
+          (b_ld, wk) = emit_load_typed_word(ro.mod_env, cur.b, pv, k * 8, et);
+          (em_u, sub_lv) = unbox_word_to_val(ro.mod_env, Emit(b: b_ld, exts: cur.exts), wk, et);
           match emit_leaf_pat_test(ro, em_u, crd, sub_lv, spid) {
             #err(e) -> {
               err' = #err(e);
@@ -264,8 +262,9 @@ local emit_tuple_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal
       elem_res = match scrut {
         #boxed(ptr, ty) -> {
           etys: [S1Type] = match ty { #tuple(ts) -> ts, _ -> [] };
-          (b1, wk) = irb_load_i64(cur.b, ptr, k * 8);
-          unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, etys[k] else #outOfBounds -> #any)
+          et = etys[k] else #outOfBounds -> #any;
+          (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, ptr, k * 8, et);
+          unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, et)
         },
         #agg(ag) -> {
           wk = gi(ag.slots, k, 0);

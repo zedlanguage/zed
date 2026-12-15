@@ -24,6 +24,8 @@ import syntax.ast.gen_keys.{InitTarget};
 
 import syntax.ast.ids.{ExprId, TypeId};
 
+import stage1_driver.rc_lower.{emit_load_typed_word};
+
 import stage1_driver.ir_build.{irb_load_i64};
 
 import stage1_driver.lower_box.{coerce_val_to_type, unbox_word_to_val, val_type_of};
@@ -239,13 +241,7 @@ local check_bind_type(ro: LowerRo, st: LowerSt, ty_opt: TypeId | #none, val: Low
     }.s;
     match resolve_s1_type(ro.arena, ro.it, snames, ro.mod_env.aliases, tid) {
       #unknownType(unm) -> err_check("unknown binding type `" ++ unm ++ "`"),
-      want_ty -> match coerce_val_to_type(
-        ro.mod_env.aliases,
-        ro.mod_env.fns.len,
-        Emit(b: st.b, exts: st.exts),
-        val,
-        want_ty,
-      ) {
+      want_ty -> match coerce_val_to_type(ro.mod_env, Emit(b: st.b, exts: st.exts), val, want_ty) {
         #err(e) -> #err(e),
         (em1, cv) -> (st with { b = em1.b, exts = em1.exts }, cv),
       },
@@ -272,13 +268,7 @@ local assign_primed_var(ro: LowerRo, st: LowerSt, nm: Utf8String, base: Utf8Stri
     if shape_idx < 0 { err_check("unknown loop state variable `" ++ nm ++ "`") } else {
       tmpl = st.loop_shapes[shape_idx] else #outOfBounds -> #void;
       want_ty = val_type_of(tmpl);
-      match coerce_val_to_type(
-        ro.mod_env.aliases,
-        ro.mod_env.fns.len,
-        Emit(b: st.b, exts: st.exts),
-        val,
-        want_ty,
-      ) {
+      match coerce_val_to_type(ro.mod_env, Emit(b: st.b, exts: st.exts), val, want_ty) {
         #err(e) -> #err(e),
         (em1, cv) -> st with {
           b = em1.b,
@@ -339,8 +329,8 @@ local bind_multi_targets(ro: LowerRo, st1: LowerSt, targets: [BindTarget], val: 
         initial .cur = st1;
         initial .err: CompileErr | #none = #none;
         while k < targets.len && match err { #none -> true, _ -> false };
-        (b1, wk) = irb_load_i64(cur.b, ptr, k * 8);
         vt = etys[k] else #outOfBounds -> #any;
+        (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, ptr, k * 8, vt);
         (em2, ev) = unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, vt);
         match bind_one_target(
           ro,

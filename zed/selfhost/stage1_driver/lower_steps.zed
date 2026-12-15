@@ -7,12 +7,16 @@ import bytes_util.{gi, si};
 
 import intern.interner.{interner_resolve_or_empty};
 
-import stage1_driver.ir_build.{irb_const_i64, irb_load_i64, irb_store_i64};
+import stage1_driver.ir_build.{irb_const_i64, irb_load_i64};
+
+import stage1_driver.ir_build_ext.{irb_mark_rc};
+
+import stage1_driver.rc_meta.{RC_PTR};
 
 import stage1_driver.lower_agg.{finish_array_lit, finish_index_access, finish_tuple_lit_em};
 
 import stage1_driver.lower_box.{
-  box_val_to_word,
+  box_val_to_word_env,
   coerce_and_box_word,
   emit_alloc_words,
   emit_rt_call,
@@ -164,7 +168,7 @@ local step_rec_fields_next(ro: LowerRo, m: Machine, rf: RecFieldsFrame) -> Machi
       match entry.value {
         #none -> match m.st.env.get(fnm) {
           #notFound -> err_check("unresolved punned record field `" ++ fnm ++ "`"),
-          lv -> match box_val_to_word(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), lv) {
+          lv -> match box_val_to_word_env(ro.mod_env, Emit(b: m.st.b, exts: m.st.exts), lv) {
             #err(e) -> #err(e),
             (em1, wv) -> {
               ty = val_type_of(lv);
@@ -199,7 +203,7 @@ local apply_with_agg(ro: LowerRo, em: Emit, ag: AggVal, fnm: Utf8String, lv: Low
   | CompileErr {
   if !ag.fields.contains(fnm) { err_check("unknown field `" ++ fnm ++ "` in `with` update") } else {
     want_ty = ag.field_types.get(fnm) else #notFound -> #any;
-    match coerce_and_box_word(ro.mod_env.aliases, ro.mod_env.fns.len, em, lv, want_ty) {
+    match coerce_and_box_word(ro.mod_env, em, lv, want_ty) {
       #err(e) -> #err(e),
       (em2, wv) -> {
         spos = loop k {
@@ -248,7 +252,8 @@ local apply_with_boxed(
           match ft {
             #struct(sub_sn) -> {
               p_cur = gi(ptrs, k, 0);
-              (b1, child_p) = irb_load_i64(cur.b, p_cur, fpos * 8);
+              (b1a, child_p) = irb_load_i64(cur.b, p_cur, fpos * 8);
+              b1 = irb_mark_rc(b1a, child_p, RC_PTR);
               cur' = Emit(b: b1, exts: cur.exts);
               ptrs' = ptrs.push(child_p);
               cur_sn' = sub_sn;
@@ -265,7 +270,7 @@ local apply_with_boxed(
   };
   match walk.err {
     #err(e) -> #err(e),
-    #none -> match coerce_and_box_word(ro.mod_env.aliases, ro.mod_env.fns.len, walk.cur, lv, walk.leaf_ty) {
+    #none -> match coerce_and_box_word(ro.mod_env, walk.cur, lv, walk.leaf_ty) {
       #err(e) -> #err(e),
       (em2, leaf_w) -> {
         reb = loop step {
@@ -277,14 +282,14 @@ local apply_with_boxed(
           nwords = gi(walk.lens, k, 1);
           fpos = gi(walk.idxs, k, 0);
           (b0, nw_v) = irb_const_i64(cur.b, nwords);
+          (b0b, fp_v) = irb_const_i64(b0, fpos);
           (em_c, new_p) = emit_rt_call(
             ro.mod_env.fns.len,
-            Emit(b: b0, exts: cur.exts),
-            "s1_box_clone",
-            [orig_p, nw_v],
+            Emit(b: b0b, exts: cur.exts),
+            "s1_box_set",
+            [orig_p, nw_v, fp_v, val_w],
           );
-          b1 = irb_store_i64(em_c.b, new_p, val_w, fpos * 8);
-          cur' = Emit(b: b1, exts: em_c.exts);
+          cur' = em_c;
           val_w' = new_p;
         };
         WithRes(em: reb.cur, val: #boxed(reb.val_w, #struct(root_sname)))
@@ -441,7 +446,7 @@ step_agg_call_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | Co
   #recFields(rf) -> step_rec_fields_next(ro, m, rf),
   #recPush(rf, fnm) -> match pop_val(m) {
     #err(e) -> #err(e),
-    (vs, lv) -> match box_val_to_word(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), lv) {
+    (vs, lv) -> match box_val_to_word_env(ro.mod_env, Emit(b: m.st.b, exts: m.st.exts), lv) {
       #err(e) -> #err(e),
       (em1, wv) -> {
         ty = val_type_of(lv);

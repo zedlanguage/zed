@@ -102,7 +102,7 @@ emit_fn_return_em(ro: LowerRo, em: Emit, val: LowerVal) -> Emit | CompileErr {
         ++ "`",
     )
   } else if s1_type_is_tagged(ro.ret_type) {
-    match coerce_val_to_type(ro.mod_env.aliases, fn_cnt, em, val, ro.ret_type) {
+    match coerce_val_to_type(ro.mod_env, em, val, ro.ret_type) {
       #err(e) -> #err(e),
       (em1, cv) -> match cv {
         #tagged(tv, pv, _) -> Emit(
@@ -141,7 +141,7 @@ emit_fn_return_em(ro: LowerRo, em: Emit, val: LowerVal) -> Emit | CompileErr {
           }
         }
       },
-      #tuple(_) -> match coerce_and_box_word(ro.mod_env.aliases, fn_cnt, em, val, ro.ret_type) {
+      #tuple(_) -> match coerce_and_box_word(ro.mod_env, em, val, ro.ret_type) {
         #err(e) -> #err(e),
         (em1, ptr) -> Emit(b: irb_emit_ret_checked(em1.b, ptr, ro.wipe_vregs), exts: em1.exts),
       },
@@ -206,7 +206,7 @@ local marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [Lower
       _ -> raw_lv,
     } else raw_lv;
     if s1_type_is_tagged(want_ty) {
-      match coerce_val_to_type(mod_env.aliases, fn_cnt, cur, lv, want_ty) {
+      match coerce_val_to_type(mod_env, cur, lv, want_ty) {
         #err(e) -> {
           err' = #err(e);
         },
@@ -226,7 +226,7 @@ local marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [Lower
         _ -> false,
       };
       if is_sc {
-        match coerce_val_to_type(mod_env.aliases, fn_cnt, cur, lv, want_ty) {
+        match coerce_val_to_type(mod_env, cur, lv, want_ty) {
           #err(e) -> {
             err' = #err(e);
           },
@@ -251,7 +251,7 @@ local marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [Lower
           },
         };
       } else {
-        match coerce_and_box_word(mod_env.aliases, fn_cnt, cur, lv, want_ty) {
+        match coerce_and_box_word(mod_env, cur, lv, want_ty) {
           #err(e) -> {
             err' = #err(e);
           },
@@ -420,7 +420,7 @@ finish_method_call_full(
   (em0, recv0) = unwrap_tagged_single_val(ro, em, recv);
   idx_total = (method == "char_at" || method == "byte_at")
     && is_const_str_idx_total(ro, consts, recv_eid, method == "char_at", args, avs);
-  match try_lower_builtin_method(ro.mod_env.aliases, ro.mod_env.fns.len, em0, recv0, method, idx_total, avs) {
+  match try_lower_builtin_method(ro.mod_env, ro.mod_env.fns.len, em0, recv0, method, idx_total, avs) {
     #err(e) -> #err(e),
     #notBuiltinMethod -> match val_type_of(recv0) {
       #any -> match recv0 {

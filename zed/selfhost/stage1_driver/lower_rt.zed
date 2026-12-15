@@ -4,15 +4,11 @@
 //!
 //! Pure module (`PortCaps = []`). Operates strictly over the compact 2-field [Emit] `(b, exts)`.
 
-import inst.{CC_G, CC_L};
-
 import intern.interner.{StringInterner, interner_resolve_or_empty};
-
-import ir.{IR_CMP, IR_SELECT, TY_I64};
 
 import syntax.ast.decl.{PushTarget};
 
-import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_load_i64, irb_store_i64};
+import stage1_driver.ir_build.{irb_const_i64, irb_load_i64, irb_store_i64};
 
 import stage1_driver.lower_box.{
   box_val_to_word,
@@ -20,7 +16,6 @@ import stage1_driver.lower_box.{
   emit_rt_call,
   emit_rt_call_word,
   s1_map_key_kind,
-  unwrap_tagged_container_hit,
   val_type_of,
 };
 
@@ -29,6 +24,7 @@ import stage1_driver.lower_frames.{Emit, LowerVal};
 import stage1_driver.lower_rt_str.{
   expect_str_vreg,
   lower_abs_builtin,
+  lower_min_max,
   lower_f64_conv_builtin,
   lower_len_builtin,
   lower_str_bytes_method,
@@ -36,42 +32,20 @@ import stage1_driver.lower_rt_str.{
 
 import stage1_driver.lower_surface.{try_lower_arr_hof_method, try_lower_math_builtin};
 
-import stage1_driver.lower_surface_ext.{
-  lower_map_map_method,
-  lower_min_max_f64,
-  lower_port_push_arr,
-  lower_str_num_parse,
-};
+import stage1_driver.lower_surface_ext.{lower_map_map_method, lower_port_push_arr, lower_str_num_parse};
 
 import stage1_driver.lower_util.{expect_int_vreg};
 
+import stage1_driver.rc_lower.{emit_mark_tagged_ty, unwrap_tagged_container_hit};
+
+import stage1_driver.rc_meta.{s1_type_word_is_rc};
+
 import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_is_tagged, s1_union_merge};
 
-import stage1_driver.types.{CompileErr, err_check, err_lower};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check, err_lower};
 
 /// Refines `#any` element/key/value type [old_ty] using concrete [got_ty] on first insertion.
 local refine_any(old_ty: S1Type, got_ty: S1Type) -> S1Type = match old_ty { #any -> got_ty, _ -> old_ty };
-
-/// Lowers pure `min(a, b)` or `max(a, b)` inline via `IR_CMP` + `IR_SELECT` (zero external calls).
-local lower_min_max(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
-  | CompileErr = if avs.len != 2 {
-  err_check("`" ++ cname ++ "` expects 2 arguments")
-} else if match val_type_of(avs[0] else #outOfBounds -> #void) { #f64 -> true, _ -> false } {
-  lower_min_max_f64(fn_cnt, em, cname, avs)
-} else {
-  match expect_int_vreg(avs[0] else #outOfBounds -> #void, cname) {
-    #err(e) -> #err(e),
-    va -> match expect_int_vreg(avs[1] else #outOfBounds -> #void, cname) {
-      #err(e) -> #err(e),
-      vb -> {
-        cc = if cname == "min" then CC_L else CC_G;
-        (b1, cmp) = irb_emit(em.b, IR_CMP, TY_I64, va, vb, cc, 0, 0);
-        (b2, sel) = irb_emit(b1, IR_SELECT, TY_I64, cmp, va, vb, 0, 0);
-        (Emit(b: b2, exts: em.exts), #val(sel, #int))
-      },
-    },
-  }
-};
 
 /// Lowers `readFile` and `fileExists` POSIX FS builtins via `S1Word` 2-word tagged returns.
 local lower_fs_builtin(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
@@ -213,7 +187,7 @@ try_lower_builtin_call(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]
 
 /// Lowers persistent `[T]` array methods (`push`, `set`, `pop`, `slice`, `concat`).
 local lower_arr_method(
-  aliases: Map(Utf8String, S1Type),
+  mod_env: ModuleEnv,
   fn_cnt: int,
   em: Emit,
   ptr: int,
@@ -224,10 +198,11 @@ local lower_arr_method(
   if avs.len != 1 { err_check("`push` expects 1 argument") } else {
     av = avs[0] else #outOfBounds -> #void;
     ety2 = refine_any(ety, val_type_of(av));
-    match coerce_and_box_word(aliases, fn_cnt, em, av, ety2) {
+    match coerce_and_box_word(mod_env, em, av, ety2) {
       #err(e) -> #err(e),
       (em1, wv) -> {
-        (em2, nptr) = emit_rt_call(fn_cnt, em1, "zed_s1_arr_push", [ptr, wv]);
+        (b1, erc) = irb_const_i64(em1.b, if s1_type_word_is_rc(mod_env, ety2) then 1 else 0);
+        (em2, nptr) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em1.exts), "s1_arr_push_rc", [ptr, wv, erc]);
         (em2, #arr(nptr, ety2, -1))
       },
     }
@@ -239,7 +214,7 @@ local lower_arr_method(
       iv -> {
         av = avs[1] else #outOfBounds -> #void;
         ety2 = refine_any(ety, val_type_of(av));
-        match coerce_and_box_word(aliases, fn_cnt, em, av, ety2) {
+        match coerce_and_box_word(mod_env, em, av, ety2) {
           #err(e) -> #err(e),
           (em1, wv) -> {
             (b1, t_oob) = irb_const_i64(em1.b, atom_tag_id("outOfBounds"));
@@ -325,7 +300,7 @@ local lower_arr_method(
 
 /// Lowers persistent `Map(K, V)` methods (`set`, `get`, `contains`).
 local lower_map_method(
-  aliases: Map(Utf8String, S1Type),
+  mod_env: ModuleEnv,
   fn_cnt: int,
   em: Emit,
   ptr: int,
@@ -339,13 +314,21 @@ local lower_map_method(
     vv = avs[1] else #outOfBounds -> #void;
     kty2 = refine_any(kty, val_type_of(kv));
     vty2 = refine_any(vty, val_type_of(vv));
-    match coerce_and_box_word(aliases, fn_cnt, em, kv, kty2) {
+    match coerce_and_box_word(mod_env, em, kv, kty2) {
       #err(e) -> #err(e),
-      (em1, kw) -> match coerce_and_box_word(aliases, fn_cnt, em1, vv, vty2) {
+      (em1, kw) -> match coerce_and_box_word(mod_env, em1, vv, vty2) {
         #err(e) -> #err(e),
         (em2, vw) -> {
           (b1, kk) = irb_const_i64(em2.b, s1_map_key_kind(kty2));
-          (em3, np) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em2.exts), "s1_map_set", [ptr, kw, vw, kk]);
+          krc = if s1_type_word_is_rc(mod_env, kty2) then 1 else 0;
+          vrc = if s1_type_word_is_rc(mod_env, vty2) then 2 else 0;
+          (b2, kvr) = irb_const_i64(b1, krc + vrc);
+          (em3, np) = emit_rt_call(
+            fn_cnt,
+            Emit(b: b2, exts: em2.exts),
+            "s1_map_set_rc",
+            [ptr, kw, vw, kk, kvr],
+          );
           (em3, #val(np, #map(kty2, vty2)))
         },
       },
@@ -366,8 +349,11 @@ local lower_map_method(
           "s1_map_get",
           [ptr, kw, kk, t_nf],
         );
-        if s1_type_is_tagged(vty) { unwrap_tagged_container_hit(em2, tv, rv, vty, "notFound") } else {
-          (em2, #tagged(tv, rv, s1_union_merge(vty, #atom("notFound"))))
+        if s1_type_is_tagged(vty) {
+          unwrap_tagged_container_hit(mod_env, em2, tv, rv, vty, "notFound")
+        } else {
+          uty = s1_union_merge(vty, #atom("notFound"));
+          (Emit(b: emit_mark_tagged_ty(mod_env, em2.b, tv, rv, uty), exts: em2.exts), #tagged(tv, rv, uty))
         }
       },
     }
@@ -408,11 +394,15 @@ local lower_map_method(
 };
 
 /// Lowers persistent `Set(T)` methods (`insert`, `contains`).
-local lower_set_method(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, method: Utf8String, avs: [LowerVal]) -> (
-  Emit,
-  LowerVal,
-)
-  | CompileErr = if method == "insert" {
+local lower_set_method(
+  mod_env: ModuleEnv,
+  fn_cnt: int,
+  em: Emit,
+  ptr: int,
+  ety: S1Type,
+  method: Utf8String,
+  avs: [LowerVal],
+) -> (Emit, LowerVal) | CompileErr = if method == "insert" {
   if avs.len != 1 { err_check("Set `insert` expects 1 argument") } else {
     kv = avs[0] else #outOfBounds -> #void;
     ety2 = refine_any(ety, val_type_of(kv));
@@ -421,7 +411,13 @@ local lower_set_method(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, method: Utf
       (em1, kw) -> {
         (b1, one) = irb_const_i64(em1.b, 1);
         (b2, kk) = irb_const_i64(b1, s1_map_key_kind(ety2));
-        (em2, np) = emit_rt_call(fn_cnt, Emit(b: b2, exts: em1.exts), "s1_map_set", [ptr, kw, one, kk]);
+        (b3, kvr) = irb_const_i64(b2, if s1_type_word_is_rc(mod_env, ety2) then 1 else 0);
+        (em2, np) = emit_rt_call(
+          fn_cnt,
+          Emit(b: b3, exts: em1.exts),
+          "s1_map_set_rc",
+          [ptr, kw, one, kk, kvr],
+        );
         (em2, #val(np, #set(ety2)))
       },
     }
@@ -460,7 +456,7 @@ local lower_set_method(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, method: Utf
 /// Dispatches builtin receiver methods (`[T]`, `Map`, `Set`, `Utf8String`, `Bytes`), returning
 /// `#notBuiltinMethod` for user-defined struct methods.
 try_lower_builtin_method(
-  aliases: Map(Utf8String, S1Type),
+  mod_env: ModuleEnv,
   fn_cnt: int,
   em: Emit,
   recv: LowerVal,
@@ -468,10 +464,10 @@ try_lower_builtin_method(
   idx_total: bool,
   avs: [LowerVal],
 ) -> (Emit, LowerVal) | #notBuiltinMethod | CompileErr = match recv {
-  #arr(ptr, ety, _) -> lower_arr_method(aliases, fn_cnt, em, ptr, ety, method, avs),
+  #arr(ptr, ety, _) -> lower_arr_method(mod_env, fn_cnt, em, ptr, ety, method, avs),
   #val(ptr, ty) -> match ty {
-    #map(kty, vty) -> lower_map_method(aliases, fn_cnt, em, ptr, kty, vty, method, avs),
-    #set(ety) -> lower_set_method(fn_cnt, em, ptr, ety, method, avs),
+    #map(kty, vty) -> lower_map_method(mod_env, fn_cnt, em, ptr, kty, vty, method, avs),
+    #set(ety) -> lower_set_method(mod_env, fn_cnt, em, ptr, ety, method, avs),
     #str -> lower_str_bytes_method(fn_cnt, em, ptr, false, method, idx_total, avs),
     #bytes -> lower_str_bytes_method(fn_cnt, em, ptr, true, method, idx_total, avs),
     _ -> #notBuiltinMethod,

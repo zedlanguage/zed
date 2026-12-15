@@ -3,11 +3,15 @@
 
 import ir.{IR_AND, IR_OR, IR_SHL, IR_SHR, IR_XOR, TY_I64};
 
+import intern.interner.{interner_resolve_or_empty};
+
+import syntax.ast.expr_ops.{CallArg};
+
 import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_load_i64};
 
 import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_f64};
 
-import stage1_driver.lower_frames.{Emit, LowerVal};
+import stage1_driver.lower_frames.{LowerRo, Emit, LowerVal};
 
 import stage1_driver.s1_types.{S1Type, s1_type_describe};
 
@@ -443,3 +447,33 @@ lower_any_index(fn_cnt: int, em: Emit, ptr: int, idx_val: LowerVal) -> (Emit, Lo
     },
   }
 }
+
+/// Reorders named atom args into declared field order.
+reorder_atom_args(
+  ro: LowerRo,
+  cname: Utf8String,
+  args: [CallArg],
+  avs: [LowerVal],
+) -> [LowerVal] = match ro.mod_env.atom_fields.get(cname) {
+  #notFound -> avs,
+  fnames -> {
+    by_lbl = loop k {
+      initial .m: Map(Utf8String, LowerVal) = Map();
+      while k < args.len;
+      m' = match args[k] {
+        #outOfBounds -> m,
+        a -> match a.label {
+          #none -> m,
+          lsym -> m.set(interner_resolve_or_empty(ro.it, lsym), avs[k] else #outOfBounds -> #void),
+        },
+      };
+    }.m;
+    if by_lbl.len != fnames.len { avs } else {
+      loop k {
+        initial .out: [LowerVal] = [];
+        while k < fnames.len;
+        out' = out.push(by_lbl.get(fnames[k] else #outOfBounds -> "") else #notFound -> #void);
+      }.out
+    }
+  },
+};

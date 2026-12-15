@@ -24,7 +24,7 @@ import stage1_driver.ir_build.{
 
 import stage1_driver.ir_build_ext.{irb_emit_f64_neg};
 
-import stage1_driver.lower_box.{box_val_to_word, emit_rt_call};
+import stage1_driver.lower_box.{box_val_to_word_env, emit_rt_call};
 
 import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
 
@@ -318,9 +318,9 @@ local step_bin_cmp(
         _ -> false,
       }) {
     em0 = Emit(b: m.st.b, exts: m.st.exts);
-    match box_val_to_word(ro.mod_env.fns.len, em0, lhs_lv) {
+    match box_val_to_word_env(ro.mod_env, em0, lhs_lv) {
       #err(e) -> #err(e),
-      (em1, wl) -> match box_val_to_word(ro.mod_env.fns.len, em1, rv) {
+      (em1, wl) -> match box_val_to_word_env(ro.mod_env, em1, rv) {
         #err(e) -> #err(e),
         (em2, wr) -> emit_rt_eq_cmp(
           ro,

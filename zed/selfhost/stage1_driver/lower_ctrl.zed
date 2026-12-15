@@ -16,7 +16,7 @@ import syntax.ast.ids.{StmtId};
 import stage1_driver.ir_build.{IrBuilder, irb_emit_jmp_placeholder, irb_open_block, irb_patch_jmp_phi};
 
 import stage1_driver.lower_box.{
-  box_val_to_word,
+  box_val_to_word_env,
   coerce_and_box_word,
   promote_to_tagged_box,
   tuple_needs_elem_promo,
@@ -32,6 +32,8 @@ import stage1_driver.lower_frames.{Emit, IfElseFrame, LowerRo, LowerSt, LowerVal
 import stage1_driver.ir_build_ext.{alloc_block_params_like};
 
 import stage1_driver.lower_util.{flatten_lower_val, lookup_loop_val, unflatten_lower_val};
+
+import stage1_driver.rc_lower.{emit_mark_lower_val};
 
 import stage1_driver.s1_types.{S1Type, s1_type_describe, s1_union_merge};
 
@@ -67,7 +69,7 @@ record_exposed_bind(
           #notFound -> (cur, em, et, en, sl, stys, err),
           lv -> {
             ty = val_type_of(lv);
-            match box_val_to_word(ro.mod_env.fns.len, cur, lv) {
+            match box_val_to_word_env(ro.mod_env, cur, lv) {
               #err(e) -> (cur, em, et, en, sl, stys, #err(e)),
               (em1, wv) -> (
                 em1,
@@ -243,13 +245,7 @@ local prep_arm_trampolines(
       tramp_blk = cur.b.block_start.len;
       b1 = irb_patch_jmp_phi(cur.b, orig_j, tramp_blk, [], []);
       (b2, _tb) = irb_open_block(b1);
-      match coerce_and_box_word(
-        ro.mod_env.aliases,
-        ro.mod_env.fns.len,
-        Emit(b: b2, exts: cur.exts),
-        av,
-        val_type_of(tmpl),
-      ) {
+      match coerce_and_box_word(ro.mod_env, Emit(b: b2, exts: cur.exts), av, val_type_of(tmpl)) {
         #err(e) -> {
           err' = #err(e);
         },
@@ -338,8 +334,9 @@ join_multi_arms(
       srcs = pr.srcs;
       jmps = pr.jmps;
       (b0, jblk) = irb_open_block(em_prep.b);
-      (b1, res_phis) = alloc_block_params_like(b0, srcs[0] else #outOfBounds -> []);
+      (b1a, res_phis) = alloc_block_params_like(b0, srcs[0] else #outOfBounds -> []);
       (res_val, _off) = unflatten_lower_val(tmpl, res_phis, 0);
+      b1 = emit_mark_lower_val(ro.mod_env, b1a, res_val);
       lp = loop k {
         initial .b = b1;
         initial .pd = res_phis;
@@ -359,7 +356,7 @@ join_multi_arms(
           sh = st_in.loop_shapes[k] else #outOfBounds -> #void;
           (bn, pvs) = alloc_block_params_like(b, flatten_lower_val(sh));
           (merged_lv, _o) = unflatten_lower_val(sh, pvs, 0);
-          b' = bn;
+          b' = emit_mark_lower_val(ro.mod_env, bn, merged_lv);
           pd' = loop j {
             initial .acc = pd;
             while j < pvs.len;

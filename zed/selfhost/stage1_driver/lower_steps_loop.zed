@@ -15,6 +15,8 @@ import syntax.ast.gen.{primed_base_of};
 
 import syntax.ast.ids.{StmtId, TypeId};
 
+import stage1_driver.rc_lower.{emit_load_typed_word};
+
 import stage1_driver.ir_build.{
   irb_const_i64,
   irb_emit_br_placeholder,
@@ -46,6 +48,7 @@ import stage1_driver.lower_loop_util.{
   build_next_loop_vregs,
   close_loop_exit_block,
   concat_vregs,
+  mark_loop_vregs,
   emit_until_split,
 };
 
@@ -133,7 +136,11 @@ local open_loop_header(ro: LowerRo, m: Machine, lif: LoopInitFrame) -> Machine |
     (b1, entry_jmp) = irb_emit_jmp_placeholder(m.st.b);
     (b2, hdr_blk) = irb_open_block(b1);
     (b3a, hdr_vs) = alloc_block_params_like(b2, flat_inits);
-    (b3, prev_hdr_vs) = if track_prev { alloc_block_params_like(b3a, flat_inits) } else { (b3a, []) };
+    b3b = mark_loop_vregs(ro.mod_env, b3a, lif.init_vals, hdr_vs);
+    (b3, prev_hdr_vs) = if track_prev {
+      (b_p, pvs) = alloc_block_params_like(b3b, flat_inits);
+      (mark_loop_vregs(ro.mod_env, b_p, lif.init_vals, pvs), pvs)
+    } else { (b3b, []) };
     entry_dst = if track_prev then concat_vregs(hdr_vs, prev_hdr_vs) else hdr_vs;
     entry_src = if track_prev then concat_vregs(flat_inits, flat_inits) else flat_inits;
     b4 = irb_patch_jmp_phi(b3, entry_jmp, hdr_blk, entry_dst, entry_src);
@@ -266,13 +273,7 @@ local check_init_type(ro: LowerRo, st: LowerSt, _nm: Utf8String, ty_opt: TypeId 
     }.s;
     match resolve_s1_type(ro.arena, ro.it, snames, ro.mod_env.aliases, tid) {
       #unknownType(unm) -> err_check("unknown `initial` type `" ++ unm ++ "`"),
-      want_ty -> match coerce_val_to_type(
-        ro.mod_env.aliases,
-        ro.mod_env.fns.len,
-        Emit(b: st.b, exts: st.exts),
-        iv,
-        want_ty,
-      ) {
+      want_ty -> match coerce_val_to_type(ro.mod_env, Emit(b: st.b, exts: st.exts), iv, want_ty) {
         #err(e) -> #err(e),
         (em1, cv) -> (st with { b = em1.b, exts = em1.exts }, cv),
       },
@@ -370,13 +371,9 @@ local push_multi_init_tuple(
       initial .iv_acc = lif.init_vals;
       initial .efs = lif.exposed_flags;
       while j < tnames.len;
-      (b1, wk) = irb_load_i64(cur.b, ptr, j * 8);
-      (em2, lv_j) = unbox_word_to_val(
-        ro.mod_env,
-        Emit(b: b1, exts: cur.exts),
-        wk,
-        etys[j] else #outOfBounds -> #any,
-      );
+      et = etys[j] else #outOfBounds -> #any;
+      (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, ptr, j * 8, et);
+      (em2, lv_j) = unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, et);
       cur' = em2;
       ns' = ns.push(tnames[j] else #outOfBounds -> "");
       iv_acc' = iv_acc.push(lv_j);
