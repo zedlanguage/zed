@@ -283,6 +283,7 @@ fn assert_slice_plan_mutations(
         elem_vals: &cons.elem_vals,
         j_param: breg.params[0],
         disallowed: &empty_dis,
+        dead_guard_regs: [RegionId(u32::MAX), RegionId(u32::MAX)],
         cons_subtree: &cons_sub,
     };
     let (mut ui, mut co, mut pc) = (false, Vec::new(), Vec::new());

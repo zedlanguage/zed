@@ -114,7 +114,7 @@ kernel_value_to_const(va: ValArena, id: ValId) -> ConstVal | #none = match val_g
 
 /// Dispatches a standalone scalar, cast, or string `kernel` primitive [prim] over evaluated [arg_ids].
 dispatch_kernel_prim(va: ValArena, prim: Prim, arg_ids: [ValId], atoms: BuiltinAtoms) -> ValRes = match prim {
-  (#castToInt | #castToF64 | #castToF32 | #castToStr | #castF32ToStr) -> eval_prim_cast(
+  (#castToInt | #castToF64 | #castToF32 | #castToStr | #castF32ToStr | #castFloatFormat) -> eval_prim_cast(
     va,
     prim,
     arg_ids,

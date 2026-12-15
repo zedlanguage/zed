@@ -148,7 +148,7 @@ validate_cli_target_routing(cli: Cli) -> #ok | #err(Utf8String) {
         match cli.target { #none -> #ok, _ -> #err("--target requires build or run") }
       } else {
         match rel_triple {
-          #none -> if is_run && !is_wasm {
+          #none -> if !is_wasm {
             match cli.target {
               #none -> #ok,
               _ -> match validate_target_request(t_raw, cli.device.backend) {

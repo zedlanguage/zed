@@ -363,7 +363,7 @@ shrink_list_by(xs: [int], fails: [int] -> bool) -> ShrinkListResult = if !fails(
     initial .hi = p1.len;
     initial .steps = phase1.steps;
     while lo < hi;
-    mid = (lo + hi) div 2;
+    mid = lo + (hi - lo) div 2;
     ok = fails(p1.slice(0, mid));
     if ok {
       hi' = mid;
@@ -378,7 +378,7 @@ shrink_list_by(xs: [int], fails: [int] -> bool) -> ShrinkListResult = if !fails(
     initial .hi = p2a.len - 1;
     initial .steps = trim_end.steps;
     while lo < hi;
-    mid = (lo + hi + 1) div 2;
+    mid = lo + (hi - lo + 1) div 2;
     ok = fails(p2a.slice(mid, p2a.len));
     if ok {
       lo' = mid;

@@ -1,0 +1,237 @@
+//! Exact 2176-bit IEEE-754 `f64` superaccumulator (`FoldPolicy::Exact`, Kulisch/Shewchuk).
+//!
+//! Mirrors `crates/zed-kernel/src/reduce_exact.rs` bit-for-bit using 68 unsigned 32-bit two's-complement
+//! limbs (`2176` bits == 34 `u64` limbs), where bit `0` represents `2^-1074`.
+
+import num.float.{
+  CanonF64,
+  F64_ABS_MASK,
+  F64_FRAC_MASK,
+  F64_POS_INF_BITS,
+  F64_SIGN_MASK,
+  canon_f64_from_bits,
+  canon_f64_new,
+  canon_f64_to_bits,
+};
+
+/// Number of 32-bit unsigned limbs (`68 * 32 = 2176` bits == 34 `u64` limbs).
+local LIMBS: int = 68;
+
+/// 32-bit unsigned limb mask (`0xFFFF_FFFF`).
+local U32_MASK: int = 4294967295;
+
+/// Special-value lattice state of [ExactSum].
+type ExactKind = #empty | #finite | #posInf | #negInf | #nan;
+
+/// Exact 2176-bit `f64` superaccumulator (`reduce_exact.rs::ExactSum`).
+///
+/// ## Fields
+/// - [limbs]: 68 unsigned 32-bit two's-complement limbs (`bit 0 = 2^-1074`).
+/// - [kind]: Empty/finite/infinity/NaN classification.
+/// - [has_pos_zero]: `true` when at least one `+0.0` was pushed (tracks IEEE signed-zero tie).
+struct ExactSum { limbs: [int], kind: ExactKind, has_pos_zero: bool }
+
+/// Allocates 68 zeroed 32-bit limbs.
+local zero_limbs() -> [int] = loop i {
+  initial .arr: [int] = [];
+  while i < LIMBS;
+  arr' = arr.push(0);
+}.arr;
+
+/// Constructs an empty [ExactSum] whose finalized identity is `-0.0`.
+///
+/// ## Returns
+/// Empty [ExactSum].
+exact_sum_new() -> ExactSum = ExactSum(limbs: zero_limbs(), kind: #empty, has_pos_zero: false);
+
+/// Adds unsigned `lo32` + `hi32` into `limbs` starting at 32-bit limb `idx`, propagating carry.
+local add_u64_at(limbs: [int], idx: int, lo32: int, hi32: int) -> [int] {
+  res = loop i {
+    initial .cur = limbs;
+    initial .carry = 0;
+    while i < LIMBS;
+    if i >= idx {
+      addend = if i == idx then lo32 else if i == idx + 1 then hi32 else 0;
+      if addend != 0 || carry != 0 {
+        old = cur[i] else #outOfBounds -> 0;
+        sum = old + addend + carry;
+        cur' = cur.set(i, bitAnd(sum, U32_MASK)) else #outOfBounds -> cur;
+        carry' = shr(sum, 32);
+      };
+    };
+  };
+  res.cur
+}
+
+/// Subtracts unsigned `lo32` + `hi32` from `limbs` starting at 32-bit limb `idx`, propagating borrow.
+local sub_u64_at(limbs: [int], idx: int, lo32: int, hi32: int) -> [int] {
+  res = loop i {
+    initial .cur = limbs;
+    initial .borrow = 0;
+    while i < LIMBS;
+    if i >= idx {
+      subtrahend = if i == idx then lo32 else if i == idx + 1 then hi32 else 0;
+      if subtrahend != 0 || borrow != 0 {
+        old = cur[i] else #outOfBounds -> 0;
+        diff = old - subtrahend - borrow;
+        if diff < 0 {
+          cur' = cur.set(i, bitAnd(diff + 4294967296, U32_MASK)) else #outOfBounds -> cur;
+          borrow' = 1;
+        } else {
+          cur' = cur.set(i, bitAnd(diff, U32_MASK)) else #outOfBounds -> cur;
+          borrow' = 0;
+        }
+      };
+    };
+  };
+  res.cur
+}
+
+/// Pushes one `CanonF64` value into [acc] with exact fixed-point accumulation.
+///
+/// ## Params
+/// - [acc]: Current [ExactSum].
+/// - [value]: IEEE-754 `CanonF64` summand.
+///
+/// ## Returns
+/// Updated [ExactSum].
+exact_sum_push(acc: ExactSum, value: CanonF64) -> ExactSum {
+  bits = canon_f64_to_bits(value);
+  abs_bits = bitAnd(bits, F64_ABS_MASK);
+  sign = shr(bits, 63) != 0;
+  if abs_bits > F64_POS_INF_BITS { acc with { kind = #nan } } else if abs_bits == F64_POS_INF_BITS {
+    next_kind: ExactKind = match acc.kind {
+      #nan -> #nan,
+      #posInf -> if sign then #nan else #posInf,
+      #negInf -> if sign then #negInf else #nan,
+      _ -> if sign then #negInf else #posInf,
+    };
+    acc with { kind = next_kind }
+  } else {
+    match acc.kind {
+      #nan -> acc,
+      #posInf -> acc,
+      #negInf -> acc,
+      _ -> if abs_bits == 0 { acc with { kind = #finite, has_pos_zero = acc.has_pos_zero || !sign } } else {
+        exp_raw = bitAnd(shr(bits, 52), 2047);
+        frac = bitAnd(bits, F64_FRAC_MASK);
+        (sig, bit_pos) = if exp_raw == 0 { (frac, 0) } else { (bitOr(frac, shl(1, 52)), exp_raw - 1) };
+        limb_idx = shr(bit_pos, 5);
+        bit_off = bitAnd(bit_pos, 31);
+        shifted_lo = bitAnd(shl(sig, bit_off), U32_MASK);
+        shifted_mid = bitAnd(shr(shl(sig, bit_off), 32), U32_MASK);
+        shifted_hi = if bit_off == 0 then 0 else bitAnd(shr(sig, 64 - bit_off), U32_MASK);
+        l1 = if sign { sub_u64_at(acc.limbs, limb_idx, shifted_lo, shifted_mid) } else {
+          add_u64_at(acc.limbs, limb_idx, shifted_lo, shifted_mid)
+        };
+        l2 = if shifted_hi == 0 { l1 } else if sign { sub_u64_at(l1, limb_idx + 2, shifted_hi, 0) } else {
+          add_u64_at(l1, limb_idx + 2, shifted_hi, 0)
+        };
+        acc with { limbs = l2, kind = #finite }
+      },
+    }
+  }
+}
+
+/// Negates two's-complement 68-limb array in unsigned 32-bit representation.
+local negate_limbs(limbs: [int]) -> [int] {
+  res = loop i {
+    initial .cur = limbs;
+    initial .carry = 1;
+    while i < LIMBS;
+    v = cur[i] else #outOfBounds -> 0;
+    inv = bitXor(v, U32_MASK);
+    sum = inv + carry;
+    cur' = cur.set(i, bitAnd(sum, U32_MASK)) else #outOfBounds -> cur;
+    carry' = shr(sum, 32);
+  };
+  res.cur
+}
+
+/// Finds the index of the highest non-zero 32-bit limb, or `-1` if all zero.
+local highest_nonzero_limb(limbs: [int]) -> int = loop i {
+  initial .top = -1;
+  while i < LIMBS;
+  v = limbs[i] else #outOfBounds -> 0;
+  top' = if v != 0 then i else top;
+}.top;
+
+/// Returns the 0-based index (`0..=31`) of the highest set bit in non-zero 32-bit unsigned `v`.
+local u32_msb(v: int) -> int = loop b {
+  initial .hi = 0;
+  while b < 32;
+  hi' = if bitAnd(shr(v, b), 1) != 0 then b else hi;
+}.hi;
+
+/// Reads bit `bit_idx` (`0..=2175`) from 68-limb unsigned array (`0` or `1`).
+local get_bit(limbs: [int], bit_idx: int) -> int = if bit_idx < 0 || bit_idx >= LIMBS * 32 { 0 } else {
+  v = limbs[shr(bit_idx, 5)] else #outOfBounds -> 0;
+  bitAnd(shr(v, bitAnd(bit_idx, 31)), 1)
+};
+
+/// Returns `true` iff any bit strictly below `below_bit` is non-zero.
+local any_bit_below(limbs: [int], below_bit: int) -> bool = if below_bit <= 0 { false } else {
+  full_limbs = shr(below_bit, 5);
+  rem_bits = bitAnd(below_bit, 31);
+  low_any = loop i {
+    initial .found = false;
+    while i < full_limbs && !found;
+    v = limbs[i] else #outOfBounds -> 0;
+    found' = v != 0;
+  }.found;
+  if low_any { true } else if rem_bits == 0 { false } else {
+    top_v = limbs[full_limbs] else #outOfBounds -> 0;
+    mask = shl(1, rem_bits) - 1;
+    bitAnd(top_v, mask) != 0
+  }
+};
+
+/// Extracts a 53-bit unsigned integer starting at `lsb_bit` (`msb_bit - 52`).
+local extract_53_bits(limbs: [int], lsb_bit: int) -> int = loop k {
+  initial .val = 0;
+  while k < 53;
+  b = get_bit(limbs, lsb_bit + k);
+  val' = if b != 0 then bitOr(val, shl(1, k)) else val;
+}.val;
+
+/// Finalizes [acc] into the uniquely rounded IEEE-754 `CanonF64` (round-to-nearest-even).
+///
+/// ## Params
+/// - [acc]: Accumulated [ExactSum].
+///
+/// ## Returns
+/// Exact single-rounding `CanonF64`.
+exact_sum_finish(acc: ExactSum) -> CanonF64 = match acc.kind {
+  #empty -> canon_f64_new(-0.0),
+  #nan -> canon_f64_new(0.0 / 0.0),
+  #posInf -> canon_f64_new(1.0 / 0.0),
+  #negInf -> canon_f64_new(-1.0 / 0.0),
+  #finite -> {
+    top_word = acc.limbs[LIMBS - 1] else #outOfBounds -> 0;
+    is_neg = bitAnd(top_word, 2147483648) != 0;
+    mag = if is_neg then negate_limbs(acc.limbs) else acc.limbs;
+    hi_limb = highest_nonzero_limb(mag);
+    if hi_limb < 0 { if acc.has_pos_zero then canon_f64_new(0.0) else canon_f64_new(-0.0) } else {
+      hi_word = mag[hi_limb] else #outOfBounds -> 0;
+      msb = hi_limb * 32 + u32_msb(hi_word);
+      sign_bit = if is_neg then F64_SIGN_MASK else 0;
+      if msb < 52 {
+        // Subnormal result: exact significand fits directly in bits 0..51.
+        frac = extract_53_bits(mag, 0);
+        canon_f64_from_bits(bitOr(sign_bit, bitAnd(frac, F64_FRAC_MASK)))
+      } else {
+        lsb = msb - 52;
+        sig0 = extract_53_bits(mag, lsb);
+        guard = get_bit(mag, lsb - 1);
+        sticky = any_bit_below(mag, lsb - 1);
+        round_up = guard == 1 && (sticky || bitAnd(sig0, 1) == 1);
+        sig1 = if round_up then sig0 + 1 else sig0;
+        (sig2, exp_biased) = if sig1 >= shl(1, 53) { (shr(sig1, 1), msb - 51 + 1) } else { (sig1, msb - 51) };
+        if exp_biased >= 2047 { canon_f64_from_bits(bitOr(sign_bit, F64_POS_INF_BITS)) } else {
+          raw = bitOr(bitOr(sign_bit, shl(exp_biased, 52)), bitAnd(sig2, F64_FRAC_MASK));
+          canon_f64_from_bits(raw)
+        }
+      }
+    }
+  },
+};

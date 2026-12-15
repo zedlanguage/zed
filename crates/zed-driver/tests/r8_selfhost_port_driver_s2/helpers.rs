@@ -38,8 +38,8 @@ const PKGS: [&str; 14] = [
     "syntax", "types", "verify",
 ];
 
-/// Additional sibling packages (`zir`, `codegen`) staged alongside `PKGS`.
-const EXTRA_PKGS: [&str; 2] = ["zir", "codegen"];
+/// Additional sibling packages (`zir`, `codegen`, `check`, `opt`) staged alongside `PKGS`.
+const EXTRA_PKGS: [&str; 4] = ["zir", "codegen", "check", "opt"];
 
 /// Exact 63 Shard 2 Rust source files under `crates/zed-driver/src/`.
 pub const SHARD2_RUST_FILES: [&str; 63] = [
