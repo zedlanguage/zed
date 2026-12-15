@@ -4,7 +4,7 @@
 
 import codegen.s3_core.zir_nav.{s3_node_at, s3_node_ins};
 
-import codegen.wasm.range.{wasm_emit_range_ops};
+import codegen.wasm.range.{wasm_emit_range_ops, wasm_emit_seq_concat};
 
 import codegen.wasm.simd.{
   WasmFuncState,
@@ -489,10 +489,10 @@ wasm_emit_prim(zir: ZirModule, st: WasmFuncState, id: NodeId, p: PrimOp, a: [Val
       op_c = if p == #arrayConcat then "i32.const 8 call $concat" else "i32.const 1 call $concat";
       #ok(wf_ins(wf_gets(st, a), op_c))
     },
-    #arraySet -> {
-      s1 = wf_get(wf_ins(wf_get(wf_get(st, a0), a1), "call $integer"), a2);
-      #ok(wf_ins(s1, "call $array_set"))
-    },
+    #seqConcat -> #ok(wasm_emit_seq_concat(st, a)),
+    #arraySet -> #ok(
+      wf_ins(wf_get(wf_ins(wf_get(wf_get(st, a0), a1), "call $integer"), a2), "call $array_set"),
+    ),
     #arrayPush -> #ok(wf_ins(wf_gets(st, a), "call $array_push")),
     _ -> emit_scalar(zir, st, id, p, a, out),
   }

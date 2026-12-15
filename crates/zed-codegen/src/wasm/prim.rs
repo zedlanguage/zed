@@ -61,6 +61,13 @@ impl Function<'_> {
                     "i32.const 1 call $concat"
                 });
             }
+            P::SeqConcat => {
+                self.gets(a);
+                self.get(a[0]);
+                self.ins(
+                    "call $tag i32.const 7 i32.ge_u if (result i32) i32.const 8 else i32.const 1 end call $concat",
+                );
+            }
             P::ArraySet => {
                 self.get(a[0]);
                 self.get(a[1]);

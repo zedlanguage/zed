@@ -2,7 +2,7 @@
 //!
 //! Mirrors: crates/zed-codegen/src/wasm/range.rs
 
-import codegen.wasm.simd.{WasmFuncState, wf_get, wf_ins};
+import codegen.wasm.simd.{WasmFuncState, wf_get, wf_gets, wf_ins};
 
 import zir.ir_ids.{ValueId};
 
@@ -38,4 +38,13 @@ wasm_emit_range_ops(st: WasmFuncState, p: PrimOp, a: [ValueId]) -> #none | #some
     },
     _ -> #none,
   }
+}
+
+/// Lowers polymorphic `PrimOp::SeqConcat` (tag-dispatched stride 1 for Str/Bytes, stride 8 for Array/Tuple).
+wasm_emit_seq_concat(st: WasmFuncState, a: [ValueId]) -> WasmFuncState {
+  a0 = a[0] else #outOfBounds -> 0;
+  wf_ins(
+    wf_get(wf_gets(st, a), a0),
+    "call $tag i32.const 7 i32.ge_u if (result i32) i32.const 8 else i32.const 1 end call $concat",
+  )
 }

@@ -108,7 +108,7 @@ fn range_make_exclusive_inclusive_len_get_contains_slice_and_eq() {
         }),
         "7"
     );
-    // Empty ranges: 7..<2 len=0, 7..=2 len=0
+    // Empty ranges: 7..<2 len=0, 7..=2 len=0, plus polymorphic SeqConcat (Array + Str)
     assert_eq!(
         build_and_run_int(|b, r| {
             let s = c_int(b, r, 7);
@@ -121,11 +121,36 @@ fn range_make_exclusive_inclusive_len_get_contains_slice_and_eq() {
                 .emit_prim(r, P::RangeMake { inclusive: true }, &[s, e], unk_f(), sp())
                 .unwrap()
                 .1;
+            let a1 = b.emit_prim(r, P::ArrayMake, &[s], unk_f(), sp()).unwrap().1;
+            let a2 = b.emit_prim(r, P::ArrayMake, &[e], unk_f(), sp()).unwrap().1;
+            let ac = b
+                .emit_prim(r, P::SeqConcat, &[a1, a2], unk_f(), sp())
+                .unwrap()
+                .1;
+            let al = b.emit_prim(r, P::ArrayLen, &[ac], int_f(), sp()).unwrap().1;
+            let s1 = b
+                .emit_const(r, ConstVal::Str("ab".into()), unk_f(), sp())
+                .unwrap()
+                .1;
+            let s2 = b
+                .emit_const(r, ConstVal::Str("cde".into()), unk_f(), sp())
+                .unwrap()
+                .1;
+            let sc = b
+                .emit_prim(r, P::SeqConcat, &[s1, s2], unk_f(), sp())
+                .unwrap()
+                .1;
+            let sl = b
+                .emit_prim(r, P::StrByteLen, &[sc], int_f(), sp())
+                .unwrap()
+                .1;
             let l1 = b.emit_prim(r, P::RangeLen, &[r1], int_f(), sp()).unwrap().1;
             let l2 = b.emit_prim(r, P::RangeLen, &[r2], int_f(), sp()).unwrap().1;
-            b.emit_prim(r, P::Add, &[l1, l2], int_f(), sp()).unwrap().1
+            let z = b.emit_prim(r, P::Add, &[l1, l2], int_f(), sp()).unwrap().1;
+            let t = b.emit_prim(r, P::Add, &[al, sl], int_f(), sp()).unwrap().1;
+            b.emit_prim(r, P::Add, &[z, t], int_f(), sp()).unwrap().1
         }),
-        "0"
+        "7"
     );
     // RangeSlice clamping + RangeContains + Range equality (equal, unequal, vs Unit)
     assert_eq!(
