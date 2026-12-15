@@ -304,6 +304,12 @@ fn sandbox_grant_root_edges_and_debug_formats() -> TestRes {
     let err_enotdir = SandboxedStoreDir::open(&enotdir_s, &enotdir_caps, &pinned).unwrap_err();
     assert!(matches!(err_enotdir, StoreOpenCapError::Persist(_)));
 
+    // 2b. Overlong component under pinned parent hits `fs::create_dir` error (`ENAMETOOLONG`) even as root.
+    let too_long = parent.join("x".repeat(300)).to_string_lossy().into_owned();
+    let tl_caps = PortCaps::deny_all().allow_write(&too_long)?;
+    let err_tl = SandboxedStoreDir::open(&too_long, &tl_caps, &pinned).unwrap_err();
+    assert!(matches!(err_tl, StoreOpenCapError::Persist(_)));
+
     // 3. Grant root that is itself a symlink is denied (`PermissionDenied`), and `Debug` works.
     #[cfg(unix)]
     {
