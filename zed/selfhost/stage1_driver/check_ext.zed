@@ -357,7 +357,9 @@ build_struct_layout(
     initial .err: CompileErr | #none = #none;
     while i < st.fields.len && match err { #none -> true, _ -> false };
     match st.fields[i] {
-      #outOfBounds -> {},
+      #outOfBounds -> {
+        err' = err;
+      },
       #import(_) -> {
         err' = err_check("struct import field not supported in stage1 `" ++ sname ++ "`");
       },

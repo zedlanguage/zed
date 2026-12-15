@@ -127,24 +127,34 @@ local discover_modules(sources: Map(Utf8String, Utf8String), entry_name: Utf8Str
   }
 }
 
+/// Returns an empty [UnitExports] record.
+local empty_unit_exports() -> UnitExports {
+  e_mi: Map(Utf8String, int) = Map();
+  e_ms: Map(Utf8String, Utf8String) = Map();
+  e_al: Map(Utf8String, S1Type) = Map();
+  e_af: Map(Utf8String, [Utf8String]) = Map();
+  e_lo: Set(Utf8String) = Set();
+  UnitExports(
+    pub_fns: e_mi,
+    pub_fn_overloads: Map(),
+    pub_structs: e_mi,
+    pub_consts: e_mi,
+    pub_str_consts: e_ms,
+    pub_f64_consts: e_ms,
+    pub_aliases: e_al,
+    pub_methods: e_mi,
+    pub_atom_fields: e_af,
+    local_names: e_lo,
+  )
+}
+
 /// Applies one unit's [imports] against already-checked [exp_by_mod] into a fresh [EnvAccum].
 local apply_unit_imports(
   base_acc: EnvAccum,
   imports: [ImportSpec],
   exp_by_mod: Map(Utf8String, UnitExports),
 ) -> EnvAccum | CompileErr {
-  empty_exp = UnitExports(
-    pub_fns: Map(),
-    pub_fn_overloads: Map(),
-    pub_structs: Map(),
-    pub_consts: Map(),
-    pub_str_consts: Map(),
-    pub_f64_consts: Map(),
-    pub_aliases: Map(),
-    pub_methods: Map(),
-    pub_atom_fields: Map(),
-    local_names: Set(),
-  );
+  empty_exp = empty_unit_exports();
   st = loop i {
     initial .acc = base_acc;
     initial .err: CompileErr | #none = #none;
