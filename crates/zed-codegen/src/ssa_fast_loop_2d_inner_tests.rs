@@ -11,8 +11,8 @@ fn scan_outer_and_inner_reads_bailouts_and_aliases() {
     let (fi, fb, ff, fa) = (
         EdgeFact::typed(ZirType::Int),
         EdgeFact::typed(ZirType::Bool),
-        EdgeFact::typed(ZirType::Float),
-        EdgeFact::typed(ZirType::Array),
+        EdgeFact::typed(ZirType::F64),
+        EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int))),
     );
     let p = [
         ParamSpec::new(fa.clone()),
@@ -42,7 +42,13 @@ fn scan_outer_and_inner_reads_bailouts_and_aliases() {
         .expect("ge2")
         .0;
     let app = b
-        .emit_apply(r, fid, &ps, std::slice::from_ref(&fi), sp)
+        .emit_apply(
+            r,
+            zed_zir::ApplyTarget::Direct(fid),
+            &ps,
+            std::slice::from_ref(&fi),
+            sp,
+        )
         .expect("app")
         .0;
     let (gb, gp) = b
