@@ -26,9 +26,13 @@ enum IntExtract {
 
 /// Reusable per-unit memoization cache for translating semantic [`TypeId`]s
 /// into [`EdgeFact`]s without re-traversing shared type-DAG prefixes.
+/// Maximum expanded tree node count for a single lowered [`ZirType`], preventing
+/// `O(2^d)` heap blowup when lowering DAG-shared type aliases into tree-shaped ZIR types.
+const MAX_ZIR_TYPE_NODES: usize = 2048;
+
 #[derive(Default)]
 pub(crate) struct TypeFactCache {
-    zir_ty: FastHashMap<TypeId, ZirType>,
+    zir_ty: FastHashMap<TypeId, (ZirType, usize)>,
     int_dom: FastHashMap<TypeId, IntExtract>,
     facts: FastHashMap<TypeId, EdgeFact>,
 }
@@ -110,13 +114,13 @@ enum TyStep {
 fn lower_zir_type_cached(
     arena: &TypeArena,
     root: TypeId,
-    cache: &mut FastHashMap<TypeId, ZirType>,
+    cache: &mut FastHashMap<TypeId, (ZirType, usize)>,
 ) -> ZirType {
-    if let Some(cached) = cache.get(&root) {
+    if let Some((cached, _)) = cache.get(&root) {
         return cached.clone();
     }
     let mut work = vec![TyStep::Enter(root)];
-    let mut vals: Vec<ZirType> = Vec::new();
+    let mut vals: Vec<(ZirType, usize)> = Vec::new();
     while let Some(step) = work.pop() {
         match step {
             TyStep::Enter(id) => {
@@ -127,28 +131,28 @@ fn lower_zir_type_cached(
                 }
             }
             TyStep::Alias(id) => {
-                let ty = vals.last().cloned().unwrap_or(ZirType::Unknown);
-                cache.insert(id, ty);
+                let entry = vals.last().cloned().unwrap_or((ZirType::Unknown, 1));
+                cache.insert(id, entry);
             }
             TyStep::Finish(id, frame) => {
-                let ty = finish_type_frame(frame, &mut vals);
-                cache.insert(id, ty.clone());
-                vals.push(ty);
+                let entry = finish_type_frame(frame, &mut vals);
+                cache.insert(id, entry.clone());
+                vals.push(entry);
             }
         }
     }
-    vals.pop().unwrap_or(ZirType::Unknown)
+    vals.pop().map_or(ZirType::Unknown, |(ty, _)| ty)
 }
 
 fn enter_type_node(
     arena: &TypeArena,
     id: TypeId,
     work: &mut Vec<TyStep>,
-    vals: &mut Vec<ZirType>,
-    cache: &mut FastHashMap<TypeId, ZirType>,
+    vals: &mut Vec<(ZirType, usize)>,
+    cache: &mut FastHashMap<TypeId, (ZirType, usize)>,
 ) {
     let Some(node) = arena.get(id) else {
-        vals.push(ZirType::Unknown);
+        vals.push((ZirType::Unknown, 1));
         return;
     };
     let leaf = match node {
@@ -172,8 +176,8 @@ fn enter_type_node(
         _ => None,
     };
     if let Some(ty) = leaf {
-        cache.insert(id, ty.clone());
-        vals.push(ty);
+        cache.insert(id, (ty.clone(), 1));
+        vals.push((ty, 1));
         return;
     }
     enter_compound_type_node(arena, id, node, work);
@@ -241,52 +245,99 @@ fn enter_compound_type_node(
     }
 }
 
-fn finish_type_frame(frame: TyFrame, vals: &mut Vec<ZirType>) -> ZirType {
+fn finish_type_frame(frame: TyFrame, vals: &mut Vec<(ZirType, usize)>) -> (ZirType, usize) {
     match frame {
         TyFrame::Unary(kind) => {
-            let elem = vals.pop().unwrap_or(ZirType::Unknown);
-            match kind {
+            let (elem, sz) = vals.pop().unwrap_or((ZirType::Unknown, 1));
+            let total = sz.saturating_add(1);
+            if total > MAX_ZIR_TYPE_NODES {
+                return (ZirType::Unknown, 1);
+            }
+            let ty = match kind {
                 UnaryCollTy::Array => ZirType::Array(Box::new(elem)),
                 UnaryCollTy::Set => ZirType::Set(Box::new(elem)),
                 UnaryCollTy::Range => ZirType::Range(Box::new(elem)),
-            }
+            };
+            (ty, total)
         }
         TyFrame::Map => {
-            let val = vals.pop().unwrap_or(ZirType::Unknown);
-            let key = vals.pop().unwrap_or(ZirType::Unknown);
-            ZirType::Map(Box::new(key), Box::new(val))
+            let (val, vsz) = vals.pop().unwrap_or((ZirType::Unknown, 1));
+            let (key, ksz) = vals.pop().unwrap_or((ZirType::Unknown, 1));
+            let total = ksz.saturating_add(vsz).saturating_add(1);
+            if total > MAX_ZIR_TYPE_NODES {
+                return (ZirType::Unknown, 1);
+            }
+            (ZirType::Map(Box::new(key), Box::new(val)), total)
         }
         TyFrame::Tuple(n) => {
             let start = vals.len().saturating_sub(n);
-            let elems: Vec<ZirType> = vals.drain(start..).collect();
-            if elems.is_empty() {
-                ZirType::Unit
-            } else {
-                ZirType::Tuple(elems)
+            let total = vals[start..]
+                .iter()
+                .fold(1usize, |acc, (_, s)| acc.saturating_add(*s));
+            if total > MAX_ZIR_TYPE_NODES {
+                vals.truncate(start);
+                return (ZirType::Unknown, 1);
             }
+            let elems: Vec<ZirType> = vals.drain(start..).map(|(t, _)| t).collect();
+            (
+                if elems.is_empty() {
+                    ZirType::Unit
+                } else {
+                    ZirType::Tuple(elems)
+                },
+                total,
+            )
         }
         TyFrame::Record(names) => {
             let start = vals.len().saturating_sub(names.len());
-            let ftys: Vec<ZirType> = vals.drain(start..).collect();
-            ZirType::Record(names.into_iter().zip(ftys).collect())
+            let total = vals[start..]
+                .iter()
+                .fold(1usize, |acc, (_, s)| acc.saturating_add(*s));
+            if total > MAX_ZIR_TYPE_NODES {
+                vals.truncate(start);
+                return (ZirType::Unknown, 1);
+            }
+            let ftys = vals.drain(start..).map(|(t, _)| t);
+            (
+                ZirType::Record(names.into_iter().zip(ftys).collect()),
+                total,
+            )
         }
         TyFrame::Union(n) => {
             let start = vals.len().saturating_sub(n);
-            let mut dedup = dedup_zir_union(vals.drain(start..).collect());
-            match dedup.len() {
+            let total = vals[start..]
+                .iter()
+                .fold(1usize, |acc, (_, s)| acc.saturating_add(*s));
+            if total > MAX_ZIR_TYPE_NODES {
+                vals.truncate(start);
+                return (ZirType::Unknown, 1);
+            }
+            let mut dedup = dedup_zir_union(vals.drain(start..).map(|(t, _)| t).collect());
+            let ty = match dedup.len() {
                 0 => ZirType::Unit,
                 1 => dedup.pop().unwrap_or(ZirType::Unit),
                 _ => ZirType::Union(dedup),
-            }
+            };
+            (ty, total)
         }
         TyFrame::Fn { params } => {
-            let ret = vals.pop().unwrap_or(ZirType::Unknown);
+            let (ret, rsz) = vals.pop().unwrap_or((ZirType::Unknown, 1));
             let start = vals.len().saturating_sub(params);
-            let ps: Vec<ZirType> = vals.drain(start..).collect();
-            ZirType::Function {
-                params: ps,
-                results: vec![ret],
+            let total = vals[start..]
+                .iter()
+                .fold(rsz.saturating_add(1), |acc, (_, s)| acc.saturating_add(*s));
+            if total > MAX_ZIR_TYPE_NODES {
+                vals.truncate(start);
+                return (ZirType::Unknown, 1);
             }
+            let ps: Vec<ZirType> = vals.drain(start..).map(|(t, _)| t).collect();
+            (
+                ZirType::Function {
+                    params: ps,
+                    results: vec![ret],
+                },
+                total,
+            )
         }
     }
 }
@@ -441,3 +492,6 @@ fn meet_inter_domains(iter: impl Iterator<Item = IntExtract>) -> IntExtract {
         acc.map_or(IntExtract::NonInt, IntExtract::Domain)
     }
 }
+
+#[cfg(test)]
+mod ty_cache_tests;

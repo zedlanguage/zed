@@ -31,13 +31,13 @@
     },
     {
       "heading": "Lossless Bidirectional Binary Grammars (TCP/IP Framing)",
-      "body": "Writing matching packet encoders and decoders by hand is a classic source of bit-shift bugs. In Zed, a declarative `grammar` struct specifies big-endian (`BE`) or little-endian (`LE`) fields and bit widths once, and the compiler generates both the parser and serializer automatically — guaranteeing that parsing and re-serializing preserve every bit. Try the second tab to pack and decode TCP ports and SYN/ACK flags live.",
+      "body": "Writing matching packet encoders and decoders by hand is a classic source of bit-shift bugs. In Zed, a declarative `grammar` struct specifies big-endian (`with endian(#big)`) or little-endian (`with endian(#little)`) fields and bit widths once, and the compiler generates both the parser and serializer automatically — guaranteeing that parsing and re-serializing preserve every bit. Try the second tab to pack and decode TCP ports and SYN/ACK flags live.",
       "keyPoints": [
         "In the second tab, adjust `srcPort`, `dstPort`, `syn`, and `ack` to watch the packed 40-bit wire word round-trip losslessly.",
         "In full `zedc`, `struct TcpHdr grammar { ... }` derives `TcpHdr.parseBytes(buf)` and `hdr.serializeBytes()` from one declaration, failing closed on truncated or corrupt input.",
         "Exact range types like `u16` (`int[0..=65535]`) ensure field values always fit their wire width before serialization."
       ],
-      "surfaceCode": "// Declarative lossless bidirectional TCP header grammar in zedc:\nstruct TcpHdr grammar {\n  srcPort: u16 @BE,\n  dstPort: u16 @BE,\n  seqNum:  u32 @BE,\n  ackNum:  u32 @BE,\n  dataOff: u4,\n  flags:   u12 @BE,\n  window:  u16 @BE,\n  csum:    u16 @BE,\n  urgent:  u16 @BE,\n}\n// One definition derives both directions:\n//   parsed = TcpHdr.parseBytes(rawBytes) else #truncated -> ...;\n//   wire   = parsed.serializeBytes();   // bit-for-bit identical round-trip"
+      "surfaceCode": "// Declarative lossless bidirectional TCP header grammar in zedc:\nstruct TcpHdr grammar {\n  srcPort: u16 with endian(#big)\n  dstPort: u16 with endian(#big)\n  seqNum:  u32 with endian(#big)\n  ackNum:  u32 with endian(#big)\n  dataOff: u8\n  flags:   u8\n  window:  u16 with endian(#big)\n  csum:    u16 with endian(#big)\n  urgent:  u16 with endian(#big)\n}\n// One definition derives both directions:\n//   parsed = TcpHdr.parseBytes(rawBytes) else #syntaxError -> ...;\n//   wire   = parsed.serializeBytes();   // bit-for-bit identical round-trip"
     }
   ],
   "examples": [
