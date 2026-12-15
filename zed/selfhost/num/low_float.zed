@@ -3,6 +3,36 @@
 //!
 //! Mirrors: crates/zed-num/src/low_float.rs, crates/zed-num/src/low_float/spec.rs
 
+import num.consts.{
+  BITS_64,
+  F32_EMAX,
+  F32_EXP_BIAS,
+  F64_EXP_BIAS,
+  F64_EXP_MASK,
+  F64_FRAC_BITS,
+  F64_HALF_FRAC_SHIFT,
+  F64_SUBNORMAL_EMIN,
+  FMT_TAG_BF16,
+  FMT_TAG_E8M0,
+  FMT_TAG_F128,
+  FMT_TAG_F16,
+  FMT_TAG_F32,
+  FMT_TAG_F4E2M1,
+  FMT_TAG_F64,
+  FMT_TAG_F6E2M3,
+  FMT_TAG_F6E3M2,
+  FMT_TAG_F8E4M3,
+  FMT_TAG_F8E4M3FN,
+  FMT_TAG_F8E4M3FNUZ,
+  FMT_TAG_F8E5M2,
+  FMT_TAG_F8E5M2FNUZ,
+  FMT_TAG_ID_MASK,
+  FMT_TAG_SATURATE_BIT,
+  FMT_TAG_TF32,
+  I64_SIGN_SHIFT,
+  U8_MASK,
+};
+
 import num.bfloat16.{canon_bf16_from_f64, canon_bf16_to_f64};
 
 import num.convert_cast.{int_to_f64_round, rat_to_f64_round};
@@ -59,21 +89,21 @@ struct FloatFormatSpec {
 
 /// Returns the canonical wire discriminator (`0..=14`) for [fmt].
 float_format_tag(fmt: FloatFormat) -> int = match fmt {
-  #f128 -> 0,
-  #f64 -> 1,
-  #f32 -> 2,
-  #tf32 -> 3,
-  #f16 -> 4,
-  #bf16 -> 5,
-  #f8e4m3 -> 6,
-  #f8e4m3fn -> 7,
-  #f8e4m3fnuz -> 8,
-  #f8e5m2 -> 9,
-  #f8e5m2fnuz -> 10,
-  #f6e2m3 -> 11,
-  #f6e3m2 -> 12,
-  #f4e2m1 -> 13,
-  #e8m0 -> 14,
+  #f128 -> FMT_TAG_F128,
+  #f64 -> FMT_TAG_F64,
+  #f32 -> FMT_TAG_F32,
+  #tf32 -> FMT_TAG_TF32,
+  #f16 -> FMT_TAG_F16,
+  #bf16 -> FMT_TAG_BF16,
+  #f8e4m3 -> FMT_TAG_F8E4M3,
+  #f8e4m3fn -> FMT_TAG_F8E4M3FN,
+  #f8e4m3fnuz -> FMT_TAG_F8E4M3FNUZ,
+  #f8e5m2 -> FMT_TAG_F8E5M2,
+  #f8e5m2fnuz -> FMT_TAG_F8E5M2FNUZ,
+  #f6e2m3 -> FMT_TAG_F6E2M3,
+  #f6e3m2 -> FMT_TAG_F6E3M2,
+  #f4e2m1 -> FMT_TAG_F4E2M1,
+  #e8m0 -> FMT_TAG_E8M0,
 };
 
 /// Decodes a canonical format discriminator (`0..=14`) into a [FloatFormat].
@@ -99,13 +129,15 @@ float_format_from_tag(tag: int) -> FloatFormat | #none = match tag {
 /// Packs [fmt] and [overflow] into a single `u8` tag byte (`bit 7 = saturate`).
 encode_format_tag(fmt: FloatFormat, overflow: OverflowMode) -> int = bitOr(
   float_format_tag(fmt),
-  match overflow { #nonSaturate -> 0, #saturate -> 128 },
+  match overflow { #nonSaturate -> 0, #saturate -> FMT_TAG_SATURATE_BIT },
 );
 
 /// Unpacks a `u8` tag byte into `(FloatFormat, OverflowMode)` or `#none` when invalid.
-decode_format_tag(tag: int) -> (FloatFormat, OverflowMode) | #none = if tag < 0 || tag > 255 { #none } else {
-  ov: OverflowMode = if bitAnd(tag, 128) != 0 then #saturate else #nonSaturate;
-  match float_format_from_tag(bitAnd(tag, 127)) { #none -> #none, fmt -> (fmt, ov) }
+decode_format_tag(tag: int) -> (FloatFormat, OverflowMode) | #none = if tag < 0 || tag > U8_MASK {
+  #none
+} else {
+  ov: OverflowMode = if bitAnd(tag, FMT_TAG_SATURATE_BIT) != 0 then #saturate else #nonSaturate;
+  match float_format_from_tag(bitAnd(tag, FMT_TAG_ID_MASK)) { #none -> #none, fmt -> (fmt, ov) }
 };
 
 /// Compact constructor for [FloatFormatSpec].
@@ -165,25 +197,25 @@ local overflow_value(neg: bool, spec: FloatFormatSpec, overflow: OverflowMode) -
 };
 
 /// Constructs an exact power-of-two `f64` for unbiased exponent `e` in `[-1022, 1023]`.
-local pow2_f64(e: int) -> f64 = canon_f64_get(canon_f64_from_bits(shl(e + 1023, 52)));
+local pow2_f64(e: int) -> f64 = canon_f64_get(canon_f64_from_bits(shl(e + F64_EXP_BIAS, F64_FRAC_BITS)));
 
 /// Rounds a finite non-zero `f64` to a small IEEE/OCP/FNUZ format via exact RNE bit rounding.
 local round_sub_f64_general(bits: int, neg: bool, spec: FloatFormatSpec, overflow: OverflowMode) -> f64 {
-  exp_raw = bitAnd(shr(bits, 52), 2047);
+  exp_raw = bitAnd(shr(bits, F64_FRAC_BITS), F64_EXP_MASK);
   frac = bitAnd(bits, F64_FRAC_MASK);
   (sig53, exp_unbiased) = if exp_raw == 0 {
     // Subnormal f64 is well below all small formats' subnormal floors.
-    (0, -1074)
-  } else { (bitOr(frac, shl(1, 52)), exp_raw - 1023) };
+    (0, F64_SUBNORMAL_EMIN)
+  } else { (bitOr(frac, shl(1, F64_FRAC_BITS)), exp_raw - F64_EXP_BIAS) };
   mant_bits = spec.mant_bits;
   min_sub_exp = spec.emin - mant_bits;
   if exp_unbiased < min_sub_exp - 1 { signed_zero(neg, spec.has_signed_zero) } else {
     // Shift amount from 53-bit significand (bit 52 = 2^exp_unbiased) to target ULP.
     target_lsb_exp = if exp_unbiased < spec.emin then min_sub_exp else exp_unbiased - mant_bits;
-    shift = target_lsb_exp - (exp_unbiased - 52);
-    q = if shift < 0 then sig53 else if shift >= 63 then 0 else shr(sig53, shift);
-    half_bit = if shift <= 0 || shift >= 64 then 0 else bitAnd(shr(sig53, shift - 1), 1);
-    rem_mask = if shift <= 1 then 0 else if shift >= 63 then -1 else shl(1, shift - 1) - 1;
+    shift = target_lsb_exp - (exp_unbiased - F64_FRAC_BITS);
+    q = if shift < 0 then sig53 else if shift >= I64_SIGN_SHIFT then 0 else shr(sig53, shift);
+    half_bit = if shift <= 0 || shift >= BITS_64 then 0 else bitAnd(shr(sig53, shift - 1), 1);
+    rem_mask = if shift <= 1 then 0 else if shift >= I64_SIGN_SHIFT then -1 else shl(1, shift - 1) - 1;
     sticky = shift > 1 && bitAnd(sig53, rem_mask) != 0;
     round_up = half_bit == 1 && (sticky || bitAnd(q, 1) == 1);
     q_rounded = if round_up then q + 1 else q;
@@ -198,16 +230,19 @@ local round_sub_f64_general(bits: int, neg: bool, spec: FloatFormatSpec, overflo
 local round_e8m0(bits: int, neg: bool, overflow: OverflowMode) -> f64 {
   abs_bits = bitAnd(bits, F64_ABS_MASK);
   if neg || abs_bits > F64_POS_INF_BITS || abs_bits == 0 { 0.0 / 0.0 } else if abs_bits == F64_POS_INF_BITS {
-    match overflow { #saturate -> pow2_f64(127), #nonSaturate -> 0.0 / 0.0 }
+    match overflow { #saturate -> pow2_f64(F32_EMAX), #nonSaturate -> 0.0 / 0.0 }
   } else {
-    exp_raw = bitAnd(shr(bits, 52), 2047);
+    exp_raw = bitAnd(shr(bits, F64_FRAC_BITS), F64_EXP_MASK);
     frac = bitAnd(bits, F64_FRAC_MASK);
-    e0 = exp_raw - 1023;
+    e0 = exp_raw - F64_EXP_BIAS;
     // RNE on pure power-of-two scale: midpoint between 2^e and 2^(e+1) is 1.5 * 2^e.
-    mid = shl(1, 51);
+    mid = shl(1, F64_HALF_FRAC_SHIFT);
     e1 = if frac > mid || frac == mid && bitAnd(e0, 1) != 0 then e0 + 1 else e0;
-    if e1 < -127 { match overflow { #saturate -> pow2_f64(-127), #nonSaturate -> 0.0 / 0.0 } } else if e1
-      > 127 { match overflow { #saturate -> pow2_f64(127), #nonSaturate -> 0.0 / 0.0 } } else { pow2_f64(e1) }
+    if e1 < -F32_EXP_BIAS {
+      match overflow { #saturate -> pow2_f64(-F32_EXP_BIAS), #nonSaturate -> 0.0 / 0.0 }
+    } else if e1 > F32_EMAX {
+      match overflow { #saturate -> pow2_f64(F32_EMAX), #nonSaturate -> 0.0 / 0.0 }
+    } else { pow2_f64(e1) }
   }
 }
 
@@ -223,7 +258,7 @@ local round_e8m0(bits: int, neg: bool, overflow: OverflowMode) -> f64 {
 round_f64_by_format(value: f64, fmt: FloatFormat, overflow: OverflowMode) -> f64 {
   bits = canon_f64_to_bits(canon_f64_new(value));
   abs_bits = bitAnd(bits, F64_ABS_MASK);
-  neg = shr(bits, 63) != 0;
+  neg = shr(bits, I64_SIGN_SHIFT) != 0;
   spec = float_format_spec(fmt);
   if fmt == #e8m0 { round_e8m0(bits, neg, overflow) } else if abs_bits > F64_POS_INF_BITS {
     if spec.has_nan then 0.0 / 0.0 else signed_max(neg, spec.max_finite)

@@ -4,6 +4,29 @@
 //! Factored out of `crates/zed-domains/src/units_affine/float_exact.rs` so both `units_affine/bigfloat.zed`
 //! and `units_affine/float_exact.zed` share exact IEEE 754 packing without circular imports.
 
+import domains.consts.{
+  F32_EMAX,
+  F32_EMIN,
+  F32_EXP_BIAS,
+  F32_EXP_MASK,
+  F32_FRAC_BITS,
+  F32_FRAC_MASK,
+  F32_NEG_INF_BITS,
+  F32_POS_INF_BITS,
+  F32_SIGN_BIT,
+  F32_SIG_BITS,
+  F64_EMAX,
+  F64_EMIN,
+  F64_EXP_BIAS,
+  F64_EXP_MASK,
+  F64_FRAC_BITS,
+  F64_FRAC_MASK,
+  F64_NEG_INF_BITS,
+  F64_POS_INF_BITS,
+  F64_SIGN_BIT,
+  F64_SIG_BITS,
+};
+
 import domains.units.ext_intern.{
   CanonF32,
   CanonF64,
@@ -52,19 +75,19 @@ f64_pos_zero() -> CanonF64 = CanonF64(bits: 0);
 ///
 /// ## Returns
 /// `CanonF64` with only sign bit 63 set.
-f64_neg_zero() -> CanonF64 = CanonF64(bits: 9223372036854775808);
+f64_neg_zero() -> CanonF64 = CanonF64(bits: F64_SIGN_BIT);
 
 /// Canonical positive infinity `+inf` in IEEE 754 binary64 (`0x7FF0_0000_0000_0000`).
 ///
 /// ## Returns
 /// Positive infinity `CanonF64`.
-f64_pos_inf() -> CanonF64 = CanonF64(bits: 9218868437227405312);
+f64_pos_inf() -> CanonF64 = CanonF64(bits: F64_POS_INF_BITS);
 
 /// Canonical negative infinity `-inf` in IEEE 754 binary64 (`0xFFF0_0000_0000_0000`).
 ///
 /// ## Returns
 /// Negative infinity `CanonF64`.
-f64_neg_inf() -> CanonF64 = CanonF64(bits: 18442240474082181120);
+f64_neg_inf() -> CanonF64 = CanonF64(bits: F64_NEG_INF_BITS);
 
 /// Canonical positive zero `+0.0f32` in IEEE 754 binary32 (`0x0000_0000`).
 ///
@@ -76,19 +99,19 @@ f32_pos_zero() -> CanonF32 = CanonF32(bits: 0);
 ///
 /// ## Returns
 /// `CanonF32` with only sign bit 31 set.
-f32_neg_zero() -> CanonF32 = CanonF32(bits: 2147483648);
+f32_neg_zero() -> CanonF32 = CanonF32(bits: F32_SIGN_BIT);
 
 /// Canonical positive infinity `+inf` in IEEE 754 binary32 (`0x7F80_0000`).
 ///
 /// ## Returns
 /// Positive infinity `CanonF32`.
-f32_pos_inf() -> CanonF32 = CanonF32(bits: 2139095040);
+f32_pos_inf() -> CanonF32 = CanonF32(bits: F32_POS_INF_BITS);
 
 /// Canonical negative infinity `-inf` in IEEE 754 binary32 (`0xFF80_0000`).
 ///
 /// ## Returns
 /// Negative infinity `CanonF32`.
-f32_neg_inf() -> CanonF32 = CanonF32(bits: 4286578688);
+f32_neg_inf() -> CanonF32 = CanonF32(bits: F32_NEG_INF_BITS);
 
 /// Compares `num / den` against $2^e$ using exact bit shifts without floating-point rounding.
 ///
@@ -177,8 +200,8 @@ local pack_ieee_from_ratio(num: int, den: int, prec: int, e_min: int, e_max: int
 /// Bit-exact `CanonF64` representation.
 rat_to_f64_exact(r: Rat) -> CanonF64 = if rat_is_zero(r) { f64_pos_zero() } else {
   neg = rat_is_neg(r);
-  bits = pack_ieee_from_ratio(abs(r.num), r.den, 53, -1022, 1023, 1023);
-  sign = if neg then 9223372036854775808 else 0;
+  bits = pack_ieee_from_ratio(abs(r.num), r.den, F64_SIG_BITS, F64_EMIN, F64_EMAX, F64_EXP_BIAS);
+  sign = if neg then F64_SIGN_BIT else 0;
   CanonF64(bits: bitOr(sign, bits))
 };
 
@@ -194,8 +217,8 @@ rat_to_f64_exact(r: Rat) -> CanonF64 = if rat_is_zero(r) { f64_pos_zero() } else
 /// Bit-exact `CanonF32` representation.
 rat_to_f32_exact(r: Rat) -> CanonF32 = if rat_is_zero(r) { f32_pos_zero() } else {
   neg = rat_is_neg(r);
-  bits = pack_ieee_from_ratio(abs(r.num), r.den, 24, -126, 127, 127);
-  sign = if neg then 2147483648 else 0;
+  bits = pack_ieee_from_ratio(abs(r.num), r.den, F32_SIG_BITS, F32_EMIN, F32_EMAX, F32_EXP_BIAS);
+  sign = if neg then F32_SIGN_BIT else 0;
   CanonF32(bits: bitOr(sign, bits))
 };
 
@@ -208,8 +231,8 @@ rat_to_f32_exact(r: Rat) -> CanonF32 = if rat_is_zero(r) { f32_pos_zero() } else
 /// Pair `(m, e)` with signed integer significand $m$ and binary exponent $e$.
 decompose_f64(v: CanonF64) -> (int, int) {
   neg = f64_is_sign_neg(v);
-  biased = bitAnd(shr(v.bits, 52), 2047);
-  frac = bitAnd(v.bits, 4503599627370495);
+  biased = bitAnd(shr(v.bits, F64_FRAC_BITS), F64_EXP_MASK);
+  frac = bitAnd(v.bits, F64_FRAC_MASK);
   (mag, exp) = if biased == 0 { (frac, -1074) } else { (bitOr(4503599627370496, frac), biased - 1075) };
   (if neg then -mag else mag, exp)
 }
@@ -223,8 +246,8 @@ decompose_f64(v: CanonF64) -> (int, int) {
 /// Pair `(m, e)` with signed integer significand $m$ and binary exponent $e$.
 decompose_f32(v: CanonF32) -> (int, int) {
   neg = f32_is_sign_neg(v);
-  biased = bitAnd(shr(v.bits, 23), 255);
-  frac = bitAnd(v.bits, 8388607);
+  biased = bitAnd(shr(v.bits, F32_FRAC_BITS), F32_EXP_MASK);
+  frac = bitAnd(v.bits, F32_FRAC_MASK);
   (mag, exp) = if biased == 0 { (frac, -149) } else { (bitOr(8388608, frac), biased - 150) };
   (if neg then -mag else mag, exp)
 }

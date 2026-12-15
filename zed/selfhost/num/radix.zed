@@ -4,6 +4,8 @@
 //! histogram/prefix-sum/scatter loops used by `CanonF64::sort_slice` and `Rat::sort_slice` while maintaining
 //! strictly linear ownership (`0` Perceus RC=2 `.set` copies).
 
+import num.consts.{BITS_PER_BYTE, U8_COUNT, U8_MASK};
+
 /// Keyed element pairing an unsigned sort key with its original index or payload.
 ///
 /// ## Fields
@@ -48,11 +50,11 @@ local zero_entries(n: int) -> [RadixEntry] = loop i {
 local radix_histogram(src: [RadixEntry], shift: int[0..]) -> { counts: [int], uniform: bool } {
   n = src.len;
   st = loop i {
-    initial .counts = zero_counts(256);
+    initial .counts = zero_counts(U8_COUNT);
     initial .uniform = false;
     while i < n;
     e = src[i] else #outOfBounds -> RadixEntry(key: 0, payload: 0);
-    bucket = bitAnd(shr(e.key, shift), 255);
+    bucket = bitAnd(shr(e.key, shift), U8_MASK);
     c = (counts[bucket] else #outOfBounds -> 0) + 1;
     // Empty fallback guarantees `counts` remains RC=1 for in-place Perceus mutation.
     counts' = counts.set(bucket, c) else #outOfBounds -> [];
@@ -74,7 +76,7 @@ local radix_histogram(src: [RadixEntry], shift: int[0..]) -> { counts: [int], un
 local radix_prefix_sum(counts: [int]) -> [int] = loop b {
   initial .offsets = counts;
   initial sum = 0;
-  while b < 256;
+  while b < U8_COUNT;
   c = offsets[b] else #outOfBounds -> 0;
   offsets' = offsets.set(b, sum) else #outOfBounds -> [];
   sum' = sum + c;
@@ -100,7 +102,7 @@ local radix_scatter(
   initial offs = offsets;
   while i < src.len;
   e = src[i] else #outOfBounds -> RadixEntry(key: 0, payload: 0);
-  bucket = bitAnd(shr(e.key, shift), 255);
+  bucket = bitAnd(shr(e.key, shift), U8_MASK);
   pos = offs[bucket] else #outOfBounds -> 0;
   // Both `out` and `offs` stay uniquely owned (RC=1) via empty fallbacks.
   out' = out.set(pos, e) else #outOfBounds -> [];
@@ -125,7 +127,7 @@ lsd_radix_sort(entries: [RadixEntry], passes: int) -> [RadixEntry] {
       initial .cur = entries;
       initial buf = zero_entries(entries.len);
       while pass < passes;
-      shift = max(pass * 8, 0);
+      shift = max(pass * BITS_PER_BYTE, 0);
       hist = radix_histogram(cur, shift);
       if !hist.uniform {
         offs = radix_prefix_sum(hist.counts);

@@ -5,6 +5,30 @@
 //! or `CANON_F32_NAN_BITS`, and total ordering (`totalOrder`) plus `O(n)` 8-pass LSD radix sort
 //! (`canon_f64_sort_slice`) match IEEE 754-2019 bit-for-bit.
 
+import num.consts.{
+  BITS_16,
+  F32_EXP_MASK,
+  F32_FRAC_BITS,
+  F32_FRAC_MASK,
+  F32_HIDDEN_BIT,
+  F32_SUBNORMAL_EMIN,
+  F32_SUBNORMAL_OFFSET,
+  F64_EMIN,
+  F64_EXP_BIAS,
+  F64_EXP_MASK,
+  F64_FRAC_BITS,
+  F64_HALF,
+  F64_POW2_16,
+  F64_POW2_256,
+  F64_POW2_NEG16,
+  F64_SCALE_STEP_256,
+  F64_SUBNORMAL_EMIN,
+  F64_SUBNORMAL_OFFSET,
+  I64_SIGN_SHIFT,
+  RADIX_U64_PASSES,
+  U32_SIGN_SHIFT,
+};
+
 import num.error.{Ord, ord_cmp_int};
 
 import num.radix.{RadixEntry, lsd_radix_sort};
@@ -28,7 +52,7 @@ F64_ABS_MASK = shl(1, 63) - 1;
 F64_ALL_MASK = shl(1, 64) - 1;
 
 /// Lower 52-bit fraction mask for IEEE 754 `f64` (`2^52 - 1`).
-F64_FRAC_MASK = shl(1, 52) - 1;
+F64_FRAC_MASK = shl(1, F64_FRAC_BITS) - 1;
 
 /// Positive infinity bit pattern for IEEE 754 `f32` (`0x7f80_0000`).
 F32_POS_INF_BITS = 2139095040;
@@ -94,23 +118,23 @@ f64_scale_pow2(x: f64, exp: int) -> f64 = loop {
   initial .v = x;
   initial k = exp;
   while k != 0;
-  if k >= 256 {
-    v' = v * 115792089237316195423570985008687907853269984665640564039457584007913129639936.0;
-    k' = k - 256;
-  } else if k <= -256 {
-    v' = v * (1.0 / 115792089237316195423570985008687907853269984665640564039457584007913129639936.0);
-    k' = k + 256;
-  } else if k >= 16 {
-    v' = v * 65536.0;
-    k' = k - 16;
-  } else if k <= -16 {
-    v' = v * 0.0000152587890625;
-    k' = k + 16;
+  if k >= F64_SCALE_STEP_256 {
+    v' = v * F64_POW2_256;
+    k' = k - F64_SCALE_STEP_256;
+  } else if k <= -F64_SCALE_STEP_256 {
+    v' = v * (1.0 / F64_POW2_256);
+    k' = k + F64_SCALE_STEP_256;
+  } else if k >= BITS_16 {
+    v' = v * F64_POW2_16;
+    k' = k - BITS_16;
+  } else if k <= -BITS_16 {
+    v' = v * F64_POW2_NEG16;
+    k' = k + BITS_16;
   } else if k > 0 {
     v' = v * 2.0;
     k' = k - 1;
   } else {
-    v' = v * 0.5;
+    v' = v * F64_HALF;
     k' = k + 1;
   };
 }.v;
@@ -136,32 +160,32 @@ f64_to_bits(x: f64) -> int {
       initial .v = ax;
       initial .e = 0;
       while v >= 2.0;
-      big = v >= 65536.0;
-      v' = if big then v * 0.0000152587890625 else v * 0.5;
-      e' = if big then e + 16 else e + 1;
+      big = v >= F64_POW2_16;
+      v' = if big then v * F64_POW2_NEG16 else v * F64_HALF;
+      e' = if big then e + BITS_16 else e + 1;
     };
     lo = loop {
       initial .v = hi.v;
       initial .e = hi.e;
-      while v < 1.0 && e > -1022;
-      tiny = v < 0.0000152587890625 && e - 16 >= -1022;
-      v' = if tiny then v * 65536.0 else v * 2.0;
-      e' = if tiny then e - 16 else e - 1;
+      while v < 1.0 && e > F64_EMIN;
+      tiny = v < F64_POW2_NEG16 && e - BITS_16 >= F64_EMIN;
+      v' = if tiny then v * F64_POW2_16 else v * 2.0;
+      e' = if tiny then e - BITS_16 else e - 1;
     };
     is_sub = lo.v < 1.0;
-    biased = if is_sub then 0 else lo.e + 1023;
+    biased = if is_sub then 0 else lo.e + F64_EXP_BIAS;
     f0 = if is_sub then lo.v else lo.v - 1.0;
     // Extract all 52 significand fraction bits exactly without rounding error.
     mant = loop k {
       initial frac = f0;
       initial .acc = 0;
-      while k < 52;
+      while k < F64_FRAC_BITS;
       d = frac * 2.0;
       b = if d >= 1.0 then 1 else 0;
       acc' = acc * 2 + b;
       frac' = if b == 1 then d - 1.0 else d;
     }.acc;
-    bitOr(sign_bit, bitOr(shl(biased, 52), mant))
+    bitOr(sign_bit, bitOr(shl(biased, F64_FRAC_BITS), mant))
   }
 }
 
@@ -174,19 +198,19 @@ f64_to_bits(x: f64) -> int {
 /// Exact `f64` value matching `f64::from_bits`.
 f64_from_bits(bits: int) -> f64 {
   raw = bitAnd(bits, F64_ALL_MASK);
-  neg = shr(raw, 63) != 0;
-  exp_bits = bitAnd(shr(raw, 52), 2047);
+  neg = shr(raw, I64_SIGN_SHIFT) != 0;
+  exp_bits = bitAnd(shr(raw, F64_FRAC_BITS), F64_EXP_MASK);
   frac = bitAnd(raw, F64_FRAC_MASK);
-  if exp_bits == 2047 {
+  if exp_bits == F64_EXP_MASK {
     if frac != 0 then 0.0 / 0.0 else if neg then -1.0 / 0.0 else 1.0 / 0.0
   } else if exp_bits == 0 {
     if frac == 0 { if neg then -0.0 else 0.0 } else {
-      mag = f64_scale_pow2(int_to_f64_exact(frac), -1074);
+      mag = f64_scale_pow2(int_to_f64_exact(frac), F64_SUBNORMAL_EMIN);
       if neg then -mag else mag
     }
   } else {
-    sig = bitOr(shl(1, 52), frac);
-    mag = f64_scale_pow2(int_to_f64_exact(sig), exp_bits - 1075);
+    sig = bitOr(shl(1, F64_FRAC_BITS), frac);
+    mag = f64_scale_pow2(int_to_f64_exact(sig), exp_bits - F64_SUBNORMAL_OFFSET);
     if neg then -mag else mag
   }
 }
@@ -200,19 +224,19 @@ f64_from_bits(bits: int) -> f64 {
 /// Exact widened `f64` value (`NaN` canonicalized).
 f32_bits_to_f64(bits32: int) -> f64 {
   raw = bitAnd(bits32, F32_ALL_MASK);
-  neg = shr(raw, 31) != 0;
-  exp_bits = bitAnd(shr(raw, 23), 255);
-  frac = bitAnd(raw, 8388607);
-  if exp_bits == 255 {
+  neg = shr(raw, U32_SIGN_SHIFT) != 0;
+  exp_bits = bitAnd(shr(raw, F32_FRAC_BITS), F32_EXP_MASK);
+  frac = bitAnd(raw, F32_FRAC_MASK);
+  if exp_bits == F32_EXP_MASK {
     if frac != 0 then 0.0 / 0.0 else if neg then -1.0 / 0.0 else 1.0 / 0.0
   } else if exp_bits == 0 {
     if frac == 0 { if neg then -0.0 else 0.0 } else {
-      mag = f64_scale_pow2(int_to_f64_exact(frac), -149);
+      mag = f64_scale_pow2(int_to_f64_exact(frac), F32_SUBNORMAL_EMIN);
       if neg then -mag else mag
     }
   } else {
-    sig = bitOr(8388608, frac);
-    mag = f64_scale_pow2(int_to_f64_exact(sig), exp_bits - 150);
+    sig = bitOr(F32_HIDDEN_BIT, frac);
+    mag = f64_scale_pow2(int_to_f64_exact(sig), exp_bits - F32_SUBNORMAL_OFFSET);
     if neg then -mag else mag
   }
 }
@@ -266,10 +290,10 @@ canon_f64_to_bits(x: CanonF64) -> int = x.bits;
 /// ## Returns
 /// Exact [FloatClass] variant.
 canon_f64_classify(x: CanonF64) -> FloatClass {
-  exp = bitAnd(shr(x.bits, 52), 2047);
+  exp = bitAnd(shr(x.bits, F64_FRAC_BITS), F64_EXP_MASK);
   frac = bitAnd(x.bits, F64_FRAC_MASK);
-  neg = shr(x.bits, 63) != 0;
-  if exp == 2047 { if frac != 0 then #nan else if neg then #negInf else #posInf } else if exp == 0 {
+  neg = shr(x.bits, I64_SIGN_SHIFT) != 0;
+  if exp == F64_EXP_MASK { if frac != 0 then #nan else if neg then #negInf else #posInf } else if exp == 0 {
     if frac == 0 then if neg then #negZero else #posZero else #subnormal
   } else { #normal }
 }
@@ -358,7 +382,7 @@ canon_f64_next_down(x: CanonF64) -> CanonF64 {
 ///
 /// ## Returns
 /// Monotonic unsigned 64-bit key ($0 \le key < 2^{64}$).
-canon_f64_total_order_key(x: CanonF64) -> int = if shr(x.bits, 63) != 0 then bitXor(
+canon_f64_total_order_key(x: CanonF64) -> int = if shr(x.bits, I64_SIGN_SHIFT) != 0 then bitXor(
   x.bits,
   F64_ALL_MASK,
 ) else bitOr(x.bits, F64_SIGN_MASK);
@@ -403,7 +427,7 @@ canon_f64_sort_slice(xs: [CanonF64]) -> [CanonF64] {
       v = xs[i] else #outOfBounds -> CanonF64(bits: 0);
       out' = out.push(RadixEntry(key: canon_f64_total_order_key(v), payload: v.bits));
     }.out;
-    sorted = lsd_radix_sort(entries, 8);
+    sorted = lsd_radix_sort(entries, RADIX_U64_PASSES);
     loop i {
       initial .out: [CanonF64] = [];
       while i < sorted.len;

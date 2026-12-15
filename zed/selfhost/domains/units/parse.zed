@@ -3,6 +3,8 @@
 //! Mirrors `crates/zed-domains/src/units/parse.rs` (lines 68–260, 394–403), building on `parse_factors.zed`,
 //! `parse_num.zed`, and `parse_num_utf8.zed` so every module stays strictly under the 500 LOC ceiling.
 
+import domains.consts.{ASCII_DIGIT_1, ASCII_RPAREN, ASCII_SLASH, ASCII_SPACE, CP_GREEK_KAPPA};
+
 import domains.units.parse_factors.{
   FactorsParseResult,
   LinearParseResult,
@@ -62,7 +64,7 @@ parse_fold_unit_lookalikes(s: Utf8String) -> Utf8String = fold_unit_lookalikes(s
 local is_one_boundary(cur: Cursor) -> bool {
   after = cur_advance_ascii(cur, 1);
   nxt = cur_peek_cp(after);
-  if nxt < 0 || nxt == 47 || nxt == 41 { true } else if nxt == 32 {
+  if nxt < 0 || nxt == ASCII_SLASH || nxt == ASCII_RPAREN { true } else if nxt == ASCII_SPACE {
     cur_peek_str(after, " #") || cur_peek_str(after, " /")
   } else { false }
 }
@@ -76,15 +78,15 @@ local is_one_boundary(cur: Cursor) -> bool {
 /// ## Returns
 /// `#ok(cur:, linear:)` or `#parseError`.
 local parse_unit_linear(cur: Cursor, in_log: bool) -> LinearParseResult {
-  num_res: FactorsParseResult = if cur_peek_cp(cur) == 49 && is_one_boundary(cur) {
+  num_res: FactorsParseResult = if cur_peek_cp(cur) == ASCII_DIGIT_1 && is_one_boundary(cur) {
     #ok(cur: cur_advance_ascii(cur, 1), factors: [])
   } else { parse_unit_product(cur, in_log) };
   match num_res {
     #ok(c1, numerator) -> if cur_peek_str(c1, " /") {
       parse_err(cur.input, "spaces are not allowed around `/`", [collapse_slash_spaces(cur.input)])
-    } else if cur_peek_cp(c1) == 47 {
+    } else if cur_peek_cp(c1) == ASCII_SLASH {
       c2 = cur_advance_ascii(c1, 1);
-      if cur_peek_cp(c2) == 32 {
+      if cur_peek_cp(c2) == ASCII_SPACE {
         parse_err(cur.input, "spaces are not allowed around `/`", [collapse_slash_spaces(cur.input)])
       } else {
         match parse_denominator(c2, in_log) {
@@ -125,7 +127,7 @@ local parse_unit_log(input: Utf8String, base: LogBase, prefix_len: int) -> Parse
   match parse_unit_linear(c0, true) {
     #ok(c1, inner) -> if cur_peek_str(c1, " #") {
       parse_err(input, "logarithmic unit cannot carry a kind atom inside `log(...)`", [])
-    } else if cur_peek_cp(c1) != 41 {
+    } else if cur_peek_cp(c1) != ASCII_RPAREN {
       parse_err(input, "expected closing `)` for logarithmic unit", [])
     } else {
       c2 = cur_advance_ascii(c1, 1);
@@ -174,12 +176,12 @@ is_valid_unit_name(name: Utf8String) -> bool = if name.byte_len() == 0 || str_co
 ///
 /// ## Returns
 /// `#ok(parsed:)` with `ParsedUnitText` AST, or `#parseError` `UnitError`.
-parse_unit_text(input: Utf8String) -> ParseUnitTextResult = if str_contains_cp(input, 922) {
+parse_unit_text(input: Utf8String) -> ParseUnitTextResult = if str_contains_cp(input, CP_GREEK_KAPPA) {
   // Forbid Greek capital Kappa `Κ` (`U+039A`), suggesting Latin `K`.
   parse_err(
     input,
     "Greek capital Kappa `Κ` (U+039A) is forbidden in unit text; use Latin `K`",
-    [str_replace_cp(input, 922, "K")],
+    [str_replace_cp(input, CP_GREEK_KAPPA, "K")],
   )
 } else if input.byte_len() == 0 { #ok(parsed: #empty) } else if str_starts_with(input, "ln(")
   && str_ends_with(input, ")") {

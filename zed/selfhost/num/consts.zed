@@ -1,0 +1,384 @@
+//! Shared named IEEE-754, integer-range, radix, and decimal/ASCII constants for `zed/selfhost/num/`.
+//!
+//! All integer constants intentionally omit `: int` annotations so `zed-check` preserves exact singleton
+//! interval types across workspace flattening.
+
+// --- 1. General Bit-Width, Mask & Integer Range Constants ---
+
+/// Unsigned 8-bit mask (`0xFF`).
+U8_MASK = 255;
+
+/// Unsigned 8-bit bucket count (`256`).
+U8_COUNT = 256;
+
+/// Signed 8-bit minimum (`-128`).
+I8_MIN = -128;
+
+/// Signed 8-bit maximum (`127`).
+I8_MAX = 127;
+
+/// Bits per byte (`8`).
+BITS_PER_BYTE = 8;
+
+/// Unsigned 16-bit mask (`0xFFFF`).
+U16_MASK = 65535;
+
+/// Unsigned 16-bit sign bit (`0x8000`).
+U16_SIGN_BIT = 32768;
+
+/// Unsigned 16-bit magnitude mask (`0x7FFF`).
+U16_ABS_MASK = 32767;
+
+/// Unsigned 16-bit sign-bit position (`15`).
+U16_SIGN_SHIFT = 15;
+
+/// Unsigned 16-bit smallest negative subnormal (`0x8001`).
+U16_NEG_MIN_SUBNORMAL = 32769;
+
+/// Signed 16-bit minimum (`-32768`).
+I16_MIN = -32768;
+
+/// Signed 16-bit maximum (`32767`).
+I16_MAX = 32767;
+
+/// Bit width of a 16-bit halfword (`16`).
+BITS_16 = 16;
+
+/// Value `2^16` (`65536`).
+POW2_16 = 65536;
+
+/// Unsigned 32-bit mask (`0xFFFF_FFFF`).
+U32_MASK = 4294967295;
+
+/// Unsigned 32-bit sign bit (`0x8000_0000`).
+U32_SIGN_BIT = 2147483648;
+
+/// Unsigned 32-bit magnitude mask (`0x7FFF_FFFF`).
+U32_ABS_MASK = 2147483647;
+
+/// Unsigned 32-bit sign-bit position (`31`).
+U32_SIGN_SHIFT = 31;
+
+/// Signed 32-bit minimum (`-2147483648`).
+I32_MIN = -2147483648;
+
+/// Signed 32-bit maximum (`2147483647`).
+I32_MAX = 2147483647;
+
+/// Bit width of a 32-bit word (`32`).
+BITS_32 = 32;
+
+/// Bit width of a 64-bit word (`64`).
+BITS_64 = 64;
+
+/// 64-bit sign-bit position (`63`).
+I64_SIGN_SHIFT = 63;
+
+/// Low 4-bit nibble mask (`0xF`).
+NIBBLE_MASK = 15;
+
+// --- 2. Decimal & ASCII Constants ---
+
+/// Decimal base (`10`).
+DEC_BASE = 10;
+
+/// Maximum decimal digit (`9`).
+DEC_MAX_DIGIT = 9;
+
+/// Decimal 9-digit chunk base (`10^9`).
+DEC_CHUNK_BASE = 1000000000;
+
+/// Decimal digits per 32-bit chunk (`9`).
+DEC_CHUNK_DIGITS = 9;
+
+/// ASCII `'0'` (`48`).
+ASCII_DIGIT_0 = 48;
+
+/// ASCII `'9'` (`57`).
+ASCII_DIGIT_9 = 57;
+
+/// ASCII `'+'` (`43`).
+ASCII_PLUS = 43;
+
+/// ASCII `'-'` (`45`).
+ASCII_MINUS = 45;
+
+// --- 3. IEEE-754 binary64 (`f64`) Layout Constants ---
+
+/// `f64` fraction bit width (`52`).
+F64_FRAC_BITS = 52;
+
+/// `f64` significand precision including hidden bit (`53`).
+F64_SIG_BITS = 53;
+
+/// `f64` exponent bit width (`11`).
+F64_EXP_BITS = 11;
+
+/// `f64` exponent field mask (`0x7FF = 2047`).
+F64_EXP_MASK = 2047;
+
+/// `f64` exponent bias (`1023`).
+F64_EXP_BIAS = 1023;
+
+/// `f64` minimum normal unbiased exponent (`-1022`).
+F64_EMIN = -1022;
+
+/// `f64` maximum finite unbiased exponent (`1023`).
+F64_EMAX = 1023;
+
+/// `f64` overflow exponent threshold (`1024`).
+F64_OVERFLOW_EXP = 1024;
+
+/// `f64` minimum subnormal unbiased exponent (`-1074`).
+F64_SUBNORMAL_EMIN = -1074;
+
+/// `f64` subnormal exponent bias offset (`1075 = 1023 + 52`).
+F64_SUBNORMAL_OFFSET = 1075;
+
+/// `f64` pow overflow/underflow exponent bound (`1076`).
+F64_POW_EXP_BOUND = 1076;
+
+/// `f64` bit shift from `f64` sign (bit 63) to 16-bit sign (bit 15) (`48`).
+F64_TO_U16_SIGN_SHIFT = 48;
+
+/// `f64` midpoint bit position for `e8m0` rounding (`51`).
+F64_HALF_FRAC_SHIFT = 51;
+
+/// `f64` exponent bits for `1.0` (`0x3FF0_0000_0000_0000`).
+F64_ONE_EXP_BITS = 4607182418800017408;
+
+/// Veltkamp `f64` splitting constant (`2^27 + 1 = 134217729.0`).
+F64_VELTKAMP_SPLIT = 134217729.0;
+
+/// Coarse scaling step for `f64` `ldexp` (`256`).
+F64_SCALE_STEP_256 = 256;
+
+/// `2^256` as `f64` for `ldexp` scaling.
+F64_POW2_256 = 115792089237316195423570985008687907853269984665640564039457584007913129639936.0;
+
+/// `2^16` as `f64` for `ldexp` scaling.
+F64_POW2_16 = 65536.0;
+
+/// `2^-16` as `f64` for `ldexp` scaling.
+F64_POW2_NEG16 = 0.0000152587890625;
+
+/// `0.5` as `f64`.
+F64_HALF = 0.5;
+
+/// Rational `log10(2)` numerator approximation (`1233 / 4096`).
+LOG10_2_NUM = 1233;
+
+/// Rational `log10(2)` denominator (`4096`).
+LOG10_2_DEN = 4096;
+
+// --- 4. IEEE-754 binary32 (`f32`) Layout Constants ---
+
+/// `f32` fraction bit width (`23`).
+F32_FRAC_BITS = 23;
+
+/// `f32` significand precision including hidden bit (`24`).
+F32_SIG_BITS = 24;
+
+/// `f32` hidden bit (`2^23 = 0x80_0000`).
+F32_HIDDEN_BIT = 8388608;
+
+/// `f32` significand carry limit (`2^24 = 0x100_0000`).
+F32_SIG_CARRY = 16777216;
+
+/// `f32` fraction mask (`0x7F_FFFF = 8388607`).
+F32_FRAC_MASK = 8388607;
+
+/// `f32` exponent bit width (`8`).
+F32_EXP_BITS = 8;
+
+/// `f32` exponent field mask (`0xFF = 255`).
+F32_EXP_MASK = 255;
+
+/// `f32` exponent bias (`127`).
+F32_EXP_BIAS = 127;
+
+/// `f32` minimum normal unbiased exponent (`-126`).
+F32_EMIN = -126;
+
+/// `f32` maximum finite unbiased exponent (`127`).
+F32_EMAX = 127;
+
+/// `f32` overflow exponent threshold (`128`).
+F32_OVERFLOW_EXP = 128;
+
+/// `f32` positive infinity bit pattern (`0x7F80_0000 = 2139095040`).
+F32_POS_INF_BITS = 2139095040;
+
+// --- 5. IEEE-754 binary16 (`f16`) & bfloat16 (`bf16`) Layout Constants ---
+
+/// `f16` fraction bit width (`10`).
+F16_FRAC_BITS = 10;
+
+/// `f16` significand precision including hidden bit (`11`).
+F16_SIG_BITS = 11;
+
+/// `f16` fraction mask (`0x3FF = 1023`).
+F16_FRAC_MASK = 1023;
+
+/// `f16` exponent field mask (`0x1F = 31`).
+F16_EXP_MASK = 31;
+
+/// `f16` exponent bias (`15`).
+F16_EXP_BIAS = 15;
+
+/// `f16` minimum normal unbiased exponent (`-14`).
+F16_EMIN = -14;
+
+/// `f16` maximum finite unbiased exponent (`15`).
+F16_EMAX = 15;
+
+/// `f16` subnormal underflow exponent cutoff (`-25`).
+F16_SUBNORMAL_CUTOFF = -25;
+
+/// `f16` positive infinity bit pattern (`0x7C00 = 31744`).
+F16_POS_INF_BITS = 31744;
+
+/// `f16` negative infinity bit pattern (`0xFC00 = 64512`).
+F16_NEG_INF_BITS = 64512;
+
+/// `f32 -> f16` fraction shift (`23 - 10 = 13`).
+F32_TO_F16_FRAC_SHIFT = 13;
+
+/// `f32 -> f16` dropped-fraction mask (`2^13 - 1 = 8191`).
+F32_TO_F16_REM_MASK = 8191;
+
+/// `f32 -> f16` tie midpoint (`2^12 = 4096`).
+F32_TO_F16_HALF = 4096;
+
+/// `f16 -> f32` exponent bias delta (`127 - 15 = 112`).
+F16_TO_F32_EXP_DELTA = 112;
+
+/// `f64 -> f16` fraction shift (`52 - 10 = 42`).
+F64_TO_F16_FRAC_SHIFT = 42;
+
+/// `f64 -> f16` tie midpoint shift (`41`).
+F64_TO_F16_HALF_SHIFT = 41;
+
+/// `f64 -> f16` subnormal shift base (`52 - 24 = 28`).
+F64_TO_F16_SUB_BASE = 28;
+
+/// `bf16` fraction bit width (`7`).
+BF16_FRAC_BITS = 7;
+
+/// `bf16` significand precision including hidden bit (`8`).
+BF16_SIG_BITS = 8;
+
+/// `bf16` fraction mask (`0x7F = 127`).
+BF16_FRAC_MASK = 127;
+
+/// `bf16` positive infinity bit pattern (`0x7F80 = 32640`).
+BF16_POS_INF_BITS = 32640;
+
+/// `bf16` negative infinity bit pattern (`0xFF80 = 65408`).
+BF16_NEG_INF_BITS = 65408;
+
+/// `bf16` subnormal underflow exponent cutoff (`-134`).
+BF16_SUBNORMAL_CUTOFF = -134;
+
+/// `f64 -> bf16` fraction shift (`52 - 7 = 45`).
+F64_TO_BF16_FRAC_SHIFT = 45;
+
+/// `f64 -> bf16` tie midpoint shift (`44`).
+F64_TO_BF16_HALF_SHIFT = 44;
+
+/// `f64 -> bf16` subnormal shift base (`52 - 133 = -81`).
+F64_TO_BF16_SUB_BASE = -81;
+
+// --- 6. Low-Precision Float Wire Tags & Packing Constants ---
+
+/// Packed format tag saturate flag bit (`0x80 = 128`).
+FMT_TAG_SATURATE_BIT = 128;
+
+/// Packed format tag format-ID mask (`0x7F = 127`).
+FMT_TAG_ID_MASK = 127;
+
+/// Wire tag for `f128` (`0`).
+FMT_TAG_F128 = 0;
+
+/// Wire tag for `f64` (`1`).
+FMT_TAG_F64 = 1;
+
+/// Wire tag for `f32` (`2`).
+FMT_TAG_F32 = 2;
+
+/// Wire tag for `tf32` (`3`).
+FMT_TAG_TF32 = 3;
+
+/// Wire tag for `f16` (`4`).
+FMT_TAG_F16 = 4;
+
+/// Wire tag for `bf16` (`5`).
+FMT_TAG_BF16 = 5;
+
+/// Wire tag for `f8e4m3` (`6`).
+FMT_TAG_F8E4M3 = 6;
+
+/// Wire tag for `f8e4m3fn` (`7`).
+FMT_TAG_F8E4M3FN = 7;
+
+/// Wire tag for `f8e4m3fnuz` (`8`).
+FMT_TAG_F8E4M3FNUZ = 8;
+
+/// Wire tag for `f8e5m2` (`9`).
+FMT_TAG_F8E5M2 = 9;
+
+/// Wire tag for `f8e5m2fnuz` (`10`).
+FMT_TAG_F8E5M2FNUZ = 10;
+
+/// Wire tag for `f6e2m3` (`11`).
+FMT_TAG_F6E2M3 = 11;
+
+/// Wire tag for `f6e3m2` (`12`).
+FMT_TAG_F6E3M2 = 12;
+
+/// Wire tag for `f4e2m1` (`13`).
+FMT_TAG_F4E2M1 = 13;
+
+/// Wire tag for `e8m0` (`14`).
+FMT_TAG_E8M0 = 14;
+
+// --- 7. Rational Sorting Constants ---
+
+/// Threshold below which rational sorting uses direct exact comparison (`128`).
+RAT_SORT_SMALL_THRESHOLD = 128;
+
+/// Number of 8-bit passes for 32-bit LSD radix sort (`4`).
+RADIX_U32_PASSES = 4;
+
+/// ASCII `'1'` (`49`).
+ASCII_DIGIT_1 = 49;
+
+/// ASCII `'.'` (`46`).
+ASCII_DOT = 46;
+
+/// ASCII `'E'` (`69`).
+ASCII_E_UPPER = 69;
+
+/// ASCII `'e'` (`101`).
+ASCII_E_LOWER = 101;
+
+/// Maximum decimal digits that fit in a signed 64-bit fast-path integer (`18`).
+DEC_SMALL_DIGITS_MAX = 18;
+
+/// Maximum significant decimal digits buffered before sticky rounding (`770`).
+DEC_SIG_DIGITS_CAP = 770;
+
+/// Maximum finite `f64` base-10 exponent (`309`).
+F64_DEC_EXP_MAX = 309;
+
+/// Minimum subnormal `f64` base-10 exponent cutoff (`-325`).
+F64_DEC_EXP_MIN = -325;
+
+/// `f32` minimum subnormal unbiased exponent (`-149`).
+F32_SUBNORMAL_EMIN = -149;
+
+/// `f32` subnormal exponent bias offset (`150 = 127 + 23`).
+F32_SUBNORMAL_OFFSET = 150;
+
+/// Number of 8-bit passes for 64-bit LSD radix sort (`8`).
+RADIX_U64_PASSES = 8;

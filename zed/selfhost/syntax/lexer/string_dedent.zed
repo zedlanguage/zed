@@ -9,7 +9,36 @@
 //! they are split out here to avoid an import cycle. Every function walks its input bytes once and builds its
 //! result from whole runs of bytes, so each is `O(n)`.
 
+import syntax.consts.{
+  ASCII_BACKSLASH,
+  ASCII_CR,
+  ASCII_DIGIT_0,
+  ASCII_DIGIT_9,
+  ASCII_DOLLAR,
+  ASCII_DQUOTE,
+  ASCII_LBRACE,
+  ASCII_LF,
+  ASCII_LOWER_A,
+  ASCII_LOWER_F,
+  ASCII_LOWER_N,
+  ASCII_LOWER_R,
+  ASCII_LOWER_T,
+  ASCII_LOWER_U,
+  ASCII_RBRACE,
+  ASCII_SPACE,
+  ASCII_TAB,
+  ASCII_UPPER_A,
+  ASCII_UPPER_F,
+  DEC_BASE,
+  HEX_BASE,
+  UNICODE_MAX_SCALAR,
+  UNICODE_SURROGATE_AFTER,
+  UNICODE_SURROGATE_BEFORE,
+};
+
 import syntax.lexer.scanner.{utf8_char_at, bytes_text, is_line_break, is_ascii_hex};
+
+local UNICODE_ESCAPE_MAX_HEX = 6;
 
 /// Validated dedent geometry of a closed `"""..."""` literal.
 ///
@@ -30,8 +59,8 @@ struct TripleDedent { first_line_start: int, close_line_start: int, content_end:
 /// - [b]: Byte value, or `-1`.
 ///
 /// ## Returns
-/// `true` iff [b] is `32` or `9`.
-is_space_or_tab(b: int) -> bool = b == 32 || b == 9;
+/// `true` iff [b] is space or tab.
+is_space_or_tab(b: int) -> bool = b == ASCII_SPACE || b == ASCII_TAB;
 
 /// Checks whether `open_end..close_start` of a closed `"""` literal has the canonical dedent shape.
 ///
@@ -63,8 +92,8 @@ analyze_triple_dedent(bytes: Bytes, open_end: int, close_start: int) -> TripleDe
     cls = r.cls;
     // The content ends before the line break that precedes the closing line (CRLF counts as one break).
     crlf = cls >= fls + 2
-      && (bytes[cls - 2] else #outOfBounds -> -1) == 13
-      && (bytes[cls - 1] else #outOfBounds -> -1) == 10;
+      && (bytes[cls - 2] else #outOfBounds -> -1) == ASCII_CR
+      && (bytes[cls - 1] else #outOfBounds -> -1) == ASCII_LF;
     content_end = if cls == fls then fls else if crlf then cls - 2 else cls - 1;
     if r.bad { #none } else {
       TripleDedent(
@@ -91,9 +120,9 @@ analyze_triple_dedent(bytes: Bytes, open_end: int, close_start: int) -> TripleDe
 opening_break_end(bytes: Bytes, open_end: int, close_start: int) -> int | #none {
   b0 = bytes[open_end] else #outOfBounds -> -1;
   b1 = bytes[open_end + 1] else #outOfBounds -> -1;
-  if open_end >= close_start { #none } else if b0 == 13 && open_end + 1 < close_start && b1 == 10 {
-    open_end + 2
-  } else if is_line_break(b0) { open_end + 1 } else { #none }
+  if open_end >= close_start { #none } else if b0 == ASCII_CR
+    && open_end + 1 < close_start
+    && b1 == ASCII_LF { open_end + 2 } else if is_line_break(b0) { open_end + 1 } else { #none }
 }
 
 /// Replaces every CRLF pair and every lone CR with LF.
@@ -115,8 +144,8 @@ normalize_line_breaks(s: Utf8String) -> Utf8String {
     initial .out = "";
     initial .saw_cr = false;
     while i < n;
-    if (bs[i] else #outOfBounds -> 0) == 13 {
-      crlf = (bs[i + 1] else #outOfBounds -> 0) == 10;
+    if (bs[i] else #outOfBounds -> 0) == ASCII_CR {
+      crlf = (bs[i + 1] else #outOfBounds -> 0) == ASCII_LF;
       out' = out ++ bytes_text(bs, run_start, i) ++ "\n";
       run_start' = if crlf then i + 2 else i + 1;
       i' = if crlf then i + 2 else i + 1;
@@ -213,8 +242,8 @@ dedent_chunk(chunk: Bytes, prefix: Bytes, at_line_start: bool, followed_by_hole:
     eol = line_end_at(chunk, pos);
     // CRLF is one two-byte break; a chunk that ends without a break has break length zero.
     b_eol = chunk[eol] else #outOfBounds -> -1;
-    brk_len = if eol >= n then 0 else if b_eol == 13
-      && (chunk[eol + 1] else #outOfBounds -> -1) == 10 then 2 else 1;
+    brk_len = if eol >= n then 0 else if b_eol == ASCII_CR
+      && (chunk[eol + 1] else #outOfBounds -> -1) == ASCII_LF then 2 else 1;
     has_break = brk_len > 0;
     nl = if has_break then "\n" else "";
     if at_start {
@@ -249,7 +278,7 @@ decode_escapes(inner: Utf8String) -> Utf8String | #none {
     initial .out = "";
     initial .lone = false;
     while i < n && !lone;
-    if (bs[i] else #outOfBounds -> 0) != 92 {
+    if (bs[i] else #outOfBounds -> 0) != ASCII_BACKSLASH {
       i' = i + 1;
     } else if i + 1 >= n {
       // A backslash with nothing after it: Rust's `chars.next()?` returns `None`.
@@ -279,12 +308,14 @@ decode_escapes(inner: Utf8String) -> Utf8String | #none {
 /// `(text, next)`: the decoded text and the offset after the escape.
 decode_one_escape(bs: Bytes, j: int) -> (Utf8String, int) {
   e = bs[j] else #outOfBounds -> 0;
-  if e == 110 { ("\n", j + 1) } else if e == 114 { ("\r", j + 1) } else if e == 116 {
-    ("\t", j + 1)
-  } else if e == 48 { ("\u{0}", j + 1) } else if e == 92 || e == 34 || e == 36 {
+  if e == ASCII_LOWER_N { ("\n", j + 1) } else if e == ASCII_LOWER_R { ("\r", j + 1) } else if e
+    == ASCII_LOWER_T { ("\t", j + 1) } else if e == ASCII_DIGIT_0 { ("\u{0}", j + 1) } else if e
+    == ASCII_BACKSLASH
+    || e == ASCII_DQUOTE
+    || e == ASCII_DOLLAR {
     // `\\`, `\"`, and `\$` stand for the escaped byte itself.
     (bytes_text(bs, j, j + 1), j + 1)
-  } else if e == 117 { decode_unicode_escape(bs, j + 1) } else {
+  } else if e == ASCII_LOWER_U { decode_unicode_escape(bs, j + 1) } else {
     // Any other escaped character (possibly multi-byte) is kept as itself.
     (_, len) = utf8_char_at(bs, j);
     step = max(len, 1);
@@ -301,8 +332,10 @@ decode_one_escape(bs: Bytes, j: int) -> (Utf8String, int) {
 ///
 /// ## Returns
 /// `0..=15`, or `-1` when [b] is not a hex digit.
-hex_digit_value(b: int) -> int = if b >= 48 && b <= 57 then b - 48 else if b >= 65 && b <= 70 then b
-  - 55 else if b >= 97 && b <= 102 then b - 87 else -1;
+hex_digit_value(b: int) -> int = if b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9 then b - ASCII_DIGIT_0 else if b
+  >= ASCII_UPPER_A
+  && b <= ASCII_UPPER_F then b - ASCII_UPPER_A + DEC_BASE else if b >= ASCII_LOWER_A
+  && b <= ASCII_LOWER_F then b - ASCII_LOWER_A + DEC_BASE else -1;
 
 /// Decodes the `{hex}` part of a `\u{...}` escape whose `{` is expected at [j].
 ///
@@ -320,16 +353,18 @@ decode_unicode_escape(bs: Bytes, j: int) -> (Utf8String, int) {
   r = loop {
     initial .digits: int = 0;
     initial .code: int = 0;
-    while (bs[j] else #outOfBounds -> -1) == 123
-      && digits < 6
+    while (bs[j] else #outOfBounds -> -1) == ASCII_LBRACE
+      && digits < UNICODE_ESCAPE_MAX_HEX
       && is_ascii_hex(bs[j + 1 + digits] else #outOfBounds -> -1);
-    code' = code * 16 + hex_digit_value(bs[j + 1 + digits] else #outOfBounds -> -1);
+    code' = code * HEX_BASE + hex_digit_value(bs[j + 1 + digits] else #outOfBounds -> -1);
     digits' = digits + 1;
   };
   code = r.code;
   close = j + 1 + r.digits;
-  closed = r.digits > 0 && (bs[close] else #outOfBounds -> -1) == 125;
-  if closed && (code >= 0 && code <= 0xD7FF || code >= 0xE000 && code <= 0x10FFFF) {
+  closed = r.digits > 0 && (bs[close] else #outOfBounds -> -1) == ASCII_RBRACE;
+  if closed
+    && (code >= 0 && code <= UNICODE_SURROGATE_BEFORE
+      || code >= UNICODE_SURROGATE_AFTER && code <= UNICODE_MAX_SCALAR) {
     (from_codepoint(code), close + 1)
   } else { ("u", j) }
 }

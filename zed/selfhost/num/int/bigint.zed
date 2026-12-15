@@ -9,6 +9,8 @@
 //! A limb slice `limbs: [int]` is canonical iff every element lies in $[0, 2^{30} - 1]$ and either
 //! `limbs.len == 0` (representing $0$) or its most significant limb `limbs[limbs.len - 1] > 0`.
 
+import num.consts.{ASCII_DIGIT_0, ASCII_DIGIT_9, BITS_16, BITS_64, DEC_BASE, POW2_16};
+
 import num.error.{Ord, ord_cmp_int};
 
 /// Bit width of one unsigned magnitude limb ($30$ bits).
@@ -69,9 +71,9 @@ nonneg_bit_len(v: int) -> int[0..] {
     hi = loop {
       initial .cur = v;
       initial .bits: int[0..] = 0;
-      while cur >= 65536;
-      cur' = shr(cur, 16);
-      bits' = bits + 16;
+      while cur >= POW2_16;
+      cur' = shr(cur, BITS_16);
+      bits' = bits + BITS_16;
     };
     loop {
       initial cur = hi.cur;
@@ -367,7 +369,7 @@ limbs_shr(xs: [int], bits: int) -> [int] {
 /// Little-endian array of unsigned 64-bit words ($0 \le w < 2^{64}$), `[]` for zero.
 limbs_to_u64_digits(xs: [int]) -> [int] {
   if xs.len == 0 { [] } else {
-    mask64 = shl(1, 64) - 1;
+    mask64 = shl(1, BITS_64) - 1;
     // Consume 30-bit limbs into a bit reservoir and emit every complete 64-bit word.
     st = loop i {
       initial .out: [int] = [];
@@ -376,10 +378,10 @@ limbs_to_u64_digits(xs: [int]) -> [int] {
       while i < xs.len;
       next_buf = bitOr(buf, shl(limb_at(xs, i), nbits));
       next_bits = nbits + LIMB_BITS;
-      if next_bits >= 64 {
+      if next_bits >= BITS_64 {
         out' = out.push(bitAnd(next_buf, mask64));
-        buf' = shr(next_buf, 64);
-        nbits' = next_bits - 64;
+        buf' = shr(next_buf, BITS_64);
+        nbits' = next_bits - BITS_64;
       } else {
         buf' = next_buf;
         nbits' = next_bits;
@@ -407,11 +409,11 @@ limbs_from_dec(s: Utf8String) -> [int] | #invalidDecimal {
       initial .ok = true;
       while i < s.byte_len && ok;
       b = s.byte_at(i) else #outOfBounds -> 0;
-      if b < 48 || b > 57 {
+      if b < ASCII_DIGIT_0 || b > ASCII_DIGIT_9 {
         ok' = false;
       } else {
-        d = b - 48;
-        scaled = limbs_mul_small(acc, 10);
+        d = b - ASCII_DIGIT_0;
+        scaled = limbs_mul_small(acc, DEC_BASE);
         acc' = if d == 0 then scaled else limbs_add(scaled, [d]);
       };
     };

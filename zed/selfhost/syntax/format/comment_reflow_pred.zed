@@ -3,6 +3,24 @@
 //!
 //! Mirrors: crates/zed-syntax/src/format/comment_reflow_parse.rs
 
+import syntax.consts.{
+  ASCII_BACKTICK,
+  ASCII_DOT,
+  ASCII_EQ,
+  ASCII_GT,
+  ASCII_HASH,
+  ASCII_MINUS,
+  ASCII_PLUS,
+  ASCII_RPAREN,
+  ASCII_SPACE,
+  ASCII_STAR,
+  ASCII_TAB,
+  ASCII_TILDE,
+  ASCII_UNDERSCORE,
+  ATX_MAX_HASHES,
+  FENCE_MIN_RUN,
+};
+
 import syntax.format.text_util.{
   str_contains_byte,
   str_starts_with,
@@ -16,17 +34,17 @@ import syntax.format.text_util.{
 
 import syntax.lexer.scanner.{bytes_text, is_ascii_digit};
 
-/// Maximum leading spaces for a CommonMark non-indented block marker (`3`).
-local max_block_lead() -> int = 3;
+local MAX_BLOCK_LEAD = 3;
 
-/// Maximum leading spaces recognized before a list marker (`8`).
-local max_list_lead() -> int = 8;
+local MAX_LIST_LEAD = 8;
+
+local MAX_BLOCKQUOTE_DEPTH = 16;
 
 /// Counts leading ASCII spaces (`' '`) at the start of [bs].
 local count_lead_spaces(bs: Bytes) -> int {
   loop {
     initial .i = 0;
-    while i < bs.len && (bs[i] else #outOfBounds -> 0) == 32;
+    while i < bs.len && (bs[i] else #outOfBounds -> 0) == ASCII_SPACE;
     i' = i + 1;
   }.i
 }
@@ -108,13 +126,13 @@ format_comment_line(indent: Utf8String, prefix: Utf8String, body: Utf8String) ->
 parse_fence_open(line: Utf8String) -> (int, int) | #none {
   bs = line.bytes();
   lead = count_lead_spaces(bs);
-  if lead > max_block_lead() || lead >= bs.len { #none } else {
+  if lead > MAX_BLOCK_LEAD || lead >= bs.len { #none } else {
     first = bs[lead] else #outOfBounds -> 0;
-    if first != 96 && first != 126 { #none } else {
+    if first != ASCII_BACKTICK && first != ASCII_TILDE { #none } else {
       run = count_byte_run(bs, lead, first);
-      if run < 3 { #none } else {
+      if run < FENCE_MIN_RUN { #none } else {
         info = bytes_text(bs, lead + run, bs.len);
-        if first == 96 && str_contains_byte(info, 96) then #none else (first, run)
+        if first == ASCII_BACKTICK && str_contains_byte(info, ASCII_BACKTICK) then #none else (first, run)
       }
     }
   }
@@ -126,7 +144,7 @@ parse_fence_open(line: Utf8String) -> (int, int) | #none {
 is_fence_close(line: Utf8String, fch: int, open_len: int) -> bool {
   bs = line.bytes();
   lead = count_lead_spaces(bs);
-  if lead > max_block_lead() { false } else {
+  if lead > MAX_BLOCK_LEAD { false } else {
     run = count_byte_run(bs, lead, fch);
     run >= open_len && bytes_text(bs, lead + run, bs.len).trim() == ""
   }
@@ -144,13 +162,13 @@ is_indented_code_line(line: Utf8String) -> bool = line.trim() != ""
 is_atx_heading(line: Utf8String) -> bool {
   bs = line.bytes();
   lead = count_lead_spaces(bs);
-  if lead > max_block_lead() { false } else {
-    hashes = count_byte_run(bs, lead, 35);
-    if hashes < 1 || hashes > 6 { false } else {
+  if lead > MAX_BLOCK_LEAD { false } else {
+    hashes = count_byte_run(bs, lead, ASCII_HASH);
+    if hashes < 1 || hashes > ATX_MAX_HASHES { false } else {
       at = lead + hashes;
       if at >= bs.len { true } else {
         b = bs[at] else #outOfBounds -> 0;
-        b == 32 || b == 9
+        b == ASCII_SPACE || b == ASCII_TAB
       }
     }
   }
@@ -162,12 +180,14 @@ is_atx_heading(line: Utf8String) -> bool {
 is_thematic_or_banner_break(line: Utf8String) -> bool {
   bs = line.bytes();
   lead = count_lead_spaces(bs);
-  if lead > max_block_lead() { false } else {
+  if lead > MAX_BLOCK_LEAD { false } else {
     rest = trim_end_ws(bytes_text(bs, lead, bs.len));
     rbs = rest.bytes();
     if rbs.len == 0 { false } else {
       first = rbs[0] else #outOfBounds -> 0;
-      if first != 45 && first != 42 && first != 95 && first != 61 { false } else {
+      if first != ASCII_MINUS && first != ASCII_STAR && first != ASCII_UNDERSCORE && first != ASCII_EQ {
+        false
+      } else {
         st = loop i {
           initial .cnt = 0;
           initial .ok = true;
@@ -175,11 +195,11 @@ is_thematic_or_banner_break(line: Utf8String) -> bool {
           b = rbs[i] else #outOfBounds -> 0;
           if b == first {
             cnt' = cnt + 1;
-          } else if b != 32 && b != 9 {
+          } else if b != ASCII_SPACE && b != ASCII_TAB {
             ok' = false;
           };
         };
-        st.ok && st.cnt >= 3
+        st.ok && st.cnt >= FENCE_MIN_RUN
       }
     }
   }
@@ -216,18 +236,18 @@ blockquote_depth(line: Utf8String) -> int {
     initial pos = 0;
     initial .depth = 0;
     initial done = false;
-    while depth < 16 && !done;
-    lead = count_byte_run(bs, pos, 32);
-    if lead > max_block_lead() || pos + lead >= n || (bs[pos + lead] else #outOfBounds -> 0) != 62 {
+    while depth < MAX_BLOCKQUOTE_DEPTH && !done;
+    lead = count_byte_run(bs, pos, ASCII_SPACE);
+    if lead > MAX_BLOCK_LEAD || pos + lead >= n || (bs[pos + lead] else #outOfBounds -> 0) != ASCII_GT {
       done' = true;
     } else {
       after = pos + lead + 1;
       nxt = if after < n then (bs[after] else #outOfBounds -> -1) else -1;
-      if nxt >= 0 && nxt != 32 && nxt != 9 {
+      if nxt >= 0 && nxt != ASCII_SPACE && nxt != ASCII_TAB {
         done' = true;
       } else {
         depth' = depth + 1;
-        pos' = if nxt == 32 || nxt == 9 then after + 1 else after;
+        pos' = if nxt == ASCII_SPACE || nxt == ASCII_TAB then after + 1 else after;
       };
     };
   }.depth
@@ -244,11 +264,13 @@ strip_blockquote_depth(line: Utf8String, depth: int) -> (Utf8String, int) {
     initial .cols = 0;
     initial done = false;
     while k < depth && !done;
-    lead = count_byte_run(bs, pos, 32);
+    lead = count_byte_run(bs, pos, ASCII_SPACE);
     after = pos + lead + 1;
     nxt = if after < n then (bs[after] else #outOfBounds -> -1) else -1;
-    if pos + lead < n && (bs[pos + lead] else #outOfBounds -> 0) == 62 && (nxt < 0 || nxt == 32 || nxt == 9) {
-      has_ws = nxt == 32 || nxt == 9;
+    if pos + lead < n
+      && (bs[pos + lead] else #outOfBounds -> 0) == ASCII_GT
+      && (nxt < 0 || nxt == ASCII_SPACE || nxt == ASCII_TAB) {
+      has_ws = nxt == ASCII_SPACE || nxt == ASCII_TAB;
       cols' = cols + lead + 1 + (if has_ws then 1 else 0);
       pos' = if has_ws then after + 1 else after;
     } else {
@@ -267,11 +289,13 @@ strip_blockquote_depth(line: Utf8String, depth: int) -> (Utf8String, int) {
 parse_list_marker(line: Utf8String) -> (int, int) | #none {
   bs = line.bytes();
   lead = count_lead_spaces(bs);
-  if lead > max_list_lead() { #none } else {
+  if lead > MAX_LIST_LEAD { #none } else {
     rem = bs.len - lead;
     b0 = bs[lead] else #outOfBounds -> -1;
     b1 = bs[lead + 1] else #outOfBounds -> -1;
-    if rem >= 2 && (b0 == 45 || b0 == 42 || b0 == 43) && b1 == 32 { (lead, 2) } else {
+    if rem >= 2 && (b0 == ASCII_MINUS || b0 == ASCII_STAR || b0 == ASCII_PLUS) && b1 == ASCII_SPACE {
+      (lead, 2)
+    } else {
       digits = loop {
         initial .d = 0;
         while lead + d < bs.len && is_ascii_digit(bs[lead + d] else #outOfBounds -> 0);
@@ -279,9 +303,9 @@ parse_list_marker(line: Utf8String) -> (int, int) | #none {
       }.d;
       punct = bs[lead + digits] else #outOfBounds -> -1;
       sp = bs[lead + digits + 1] else #outOfBounds -> -1;
-      if digits >= 1 && digits <= 4 && (punct == 46 || punct == 41) && sp == 32 { (lead, digits + 2) } else {
-        #none
-      }
+      if digits >= 1 && digits <= 4 && (punct == ASCII_DOT || punct == ASCII_RPAREN) && sp == ASCII_SPACE {
+        (lead, digits + 2)
+      } else { #none }
     }
   }
 }

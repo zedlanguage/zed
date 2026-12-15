@@ -4,6 +4,45 @@
 //!
 //! Mirrors: crates/zed-num/src/low_float/ratio_encode.rs
 
+import domains.consts.{
+  BF16_NEG_INF_BITS,
+  BF16_POS_INF_BITS,
+  BITS_64,
+  E8M0_MAX_FINITE_BITS,
+  E8M0_NAN_BITS,
+  E8M0_TO_F64_EXP_DELTA,
+  F128_FRAC_BITS,
+  F128_MAX_FINITE_EXP,
+  F128_SIGN_SHIFT,
+  F16_FRAC_MASK,
+  F16_NEG_INF_BITS,
+  F16_POS_INF_BITS,
+  F32_EMAX,
+  F32_EXP_BIAS,
+  F32_FRAC_MASK,
+  F32_MAX_FINITE_EXP,
+  F32_NEG_INF_BITS,
+  F32_POS_INF_BITS,
+  F32_SIGN_BIT,
+  F4_SIGN_BIT,
+  F64_EXP_BIAS,
+  F64_FRAC_BITS,
+  F64_FRAC_MASK,
+  F64_MAX_FINITE_EXP,
+  F6_SIGN_BIT,
+  F8E4M3_NEG_INF_BITS,
+  F8E4M3_POS_INF_BITS,
+  F8E5M2_NEG_INF_BITS,
+  F8E5M2_POS_INF_BITS,
+  F8_SIGN_BIT,
+  POW2_64,
+  TF32_NEG_INF_BITS,
+  TF32_POS_INF_BITS,
+  TF32_SIGN_BIT,
+  U16_SIGN_BIT,
+  U8_MASK,
+};
+
 import domains.core_float_bits.{bf16_to_f64_bits, f16_to_f64_bits, f32_to_f64_bits};
 
 import domains.low_float.{
@@ -32,9 +71,9 @@ local int_bit_len_fast(n: int) -> int {
     coarse = loop {
       initial .cur = n;
       initial .bits = 0;
-      while cur >= 18446744073709551616;
-      cur' = shr(cur, 64);
-      bits' = bits + 64;
+      while cur >= POW2_64;
+      cur' = shr(cur, BITS_64);
+      bits' = bits + BITS_64;
     };
     loop {
       initial cur = coarse.cur;
@@ -69,24 +108,24 @@ local div_rem_shifted(num: int, den: int, shift: int) -> (int, int, int) {
 
 /// Returns the sign bit mask for [fmt] (`0` for unsigned `#e8m0`).
 local format_sign_bit_int(fmt: FloatFormat) -> int = match fmt {
-  #f128 -> shl(1, 127),
+  #f128 -> shl(1, F128_SIGN_SHIFT),
   #f64 -> CANON_F64_NEG_ZERO_BITS,
-  #f32 -> 2147483648,
-  (#f16 | #bf16) -> 32768,
-  #tf32 -> 262144,
-  (#f6e2m3 | #f6e3m2) -> 32,
-  #f4e2m1 -> 8,
+  #f32 -> F32_SIGN_BIT,
+  (#f16 | #bf16) -> U16_SIGN_BIT,
+  #tf32 -> TF32_SIGN_BIT,
+  (#f6e2m3 | #f6e3m2) -> F6_SIGN_BIT,
+  #f4e2m1 -> F4_SIGN_BIT,
   #e8m0 -> 0,
-  _ -> 128,
+  _ -> F8_SIGN_BIT,
 };
 
 /// Returns `(max_biased_exp, max_mant_at_max_exp)` for finite values of [fmt].
 local max_finite_fields_int(fmt: FloatFormat) -> (int, int) = match fmt {
-  #f64 -> (2046, 4503599627370495),
-  #f32 -> (254, 8388607),
-  #f16 -> (30, 1023),
-  #bf16 -> (254, 127),
-  #tf32 -> (254, 1023),
+  #f64 -> (F64_MAX_FINITE_EXP, F64_FRAC_MASK),
+  #f32 -> (F32_MAX_FINITE_EXP, F32_FRAC_MASK),
+  #f16 -> (30, F16_FRAC_MASK),
+  #bf16 -> (F32_MAX_FINITE_EXP, F32_EXP_BIAS),
+  #tf32 -> (F32_MAX_FINITE_EXP, F16_FRAC_MASK),
   #f8e4m3 -> (14, 7),
   #f8e4m3fn -> (15, 6),
   #f8e4m3fnuz -> (15, 7),
@@ -95,15 +134,15 @@ local max_finite_fields_int(fmt: FloatFormat) -> (int, int) = match fmt {
   #f6e2m3 -> (3, 7),
   #f6e3m2 -> (7, 3),
   #f4e2m1 -> (3, 1),
-  _ -> (254, 0),
+  _ -> (E8M0_MAX_FINITE_BITS, 0),
 };
 
 /// Returns the signed maximum finite canonical bit pattern for [fmt].
 max_finite_bits_int(fmt: FloatFormat, neg: bool) -> int {
   sign = if neg then format_sign_bit_int(fmt) else 0;
   match fmt {
-    #f128 -> bitOr(bitOr(sign, shl(32766, 112)), shl(1, 112) - 1),
-    #e8m0 -> 254,
+    #f128 -> bitOr(bitOr(sign, shl(F128_MAX_FINITE_EXP, F128_FRAC_BITS)), shl(1, F128_FRAC_BITS) - 1),
+    #e8m0 -> E8M0_MAX_FINITE_BITS,
     _ -> {
       (max_e, max_m) = max_finite_fields_int(fmt);
       m_bits = float_format_spec(fmt).mant_bits;
@@ -115,12 +154,12 @@ max_finite_bits_int(fmt: FloatFormat, neg: bool) -> int {
 /// Returns `(+inf_bits, -inf_bits)` for formats with infinities (`(0, 0)` otherwise).
 local format_inf_bits(fmt: FloatFormat) -> (int, int) = match fmt {
   #f64 -> (CANON_F64_POS_INF_BITS, CANON_F64_NEG_INF_BITS),
-  #f32 -> (2139095040, 4286578688),
-  #tf32 -> (261120, 523264),
-  #f16 -> (31744, 64512),
-  #bf16 -> (32640, 65408),
-  #f8e4m3 -> (120, 248),
-  #f8e5m2 -> (124, 252),
+  #f32 -> (F32_POS_INF_BITS, F32_NEG_INF_BITS),
+  #tf32 -> (TF32_POS_INF_BITS, TF32_NEG_INF_BITS),
+  #f16 -> (F16_POS_INF_BITS, F16_NEG_INF_BITS),
+  #bf16 -> (BF16_POS_INF_BITS, BF16_NEG_INF_BITS),
+  #f8e4m3 -> (F8E4M3_POS_INF_BITS, F8E4M3_NEG_INF_BITS),
+  #f8e5m2 -> (F8E5M2_POS_INF_BITS, F8E5M2_NEG_INF_BITS),
   _ -> (0, 0),
 };
 
@@ -137,17 +176,19 @@ local encode_inf_overflow(fmt: FloatFormat, neg: bool, overflow: OverflowMode) -
 
 /// Exact single-step RNE ratio encoder for `#e8m0` (`0-8-0`, bias 127, `0xFF` = NaN).
 local encode_ratio_to_e8m0(num: int, den: int, neg: bool, overflow: OverflowMode) -> int {
-  if num == 0 { match overflow { #saturate -> 0, #nonSaturate -> 255 } } else if neg { 255 } else {
+  if num == 0 { match overflow { #saturate -> 0, #nonSaturate -> E8M0_NAN_BITS } } else if neg {
+    E8M0_NAN_BITS
+  } else {
     diff = int_bit_len_fast(num) - int_bit_len_fast(den);
     if diff < -128 { 0 } else if diff > 128 {
-      match overflow { #saturate -> 254, #nonSaturate -> 255 }
+      match overflow { #saturate -> E8M0_MAX_FINITE_BITS, #nonSaturate -> E8M0_NAN_BITS }
     } else {
       e0 = if cmp_shifted(num, den, diff) < 0 then diff - 1 else diff;
       c = cmp_shifted(num, den * 3, e0 - 1);
-      e1 = if c > 0 || c == 0 && bitAnd(e0 + 127, 1) != 0 then e0 + 1 else e0;
-      if e1 < -127 { 0 } else if e1 > 127 { match overflow { #saturate -> 254, #nonSaturate -> 255 } } else {
-        e1 + 127
-      }
+      e1 = if c > 0 || c == 0 && bitAnd(e0 + F32_EXP_BIAS, 1) != 0 then e0 + 1 else e0;
+      if e1 < -F32_EXP_BIAS { 0 } else if e1 > F32_EMAX {
+        match overflow { #saturate -> E8M0_MAX_FINITE_BITS, #nonSaturate -> E8M0_NAN_BITS }
+      } else { e1 + F32_EXP_BIAS }
     }
   }
 }
@@ -207,8 +248,8 @@ low_float_decode_f64_bits(fmt: FloatFormat, raw: int) -> int = match fmt {
   #f16 -> f16_to_f64_bits(raw),
   #bf16 -> bf16_to_f64_bits(raw),
   #e8m0 -> {
-    b = bitAnd(raw, 255);
-    if b == 255 then CANON_F64_NAN_BITS else shl(b + 896, 52)
+    b = bitAnd(raw, U8_MASK);
+    if b == E8M0_NAN_BITS then CANON_F64_NAN_BITS else shl(b + E8M0_TO_F64_EXP_DELTA, F64_FRAC_BITS)
   },
   _ -> {
     b = low_float_canon_bits(fmt, raw);
@@ -218,7 +259,12 @@ low_float_decode_f64_bits(fmt: FloatFormat, raw: int) -> int = match fmt {
       neg = bitAnd(b, sign_bit) != 0;
       sign64 = if neg then CANON_F64_NEG_ZERO_BITS else 0;
       mag = b - (if neg then sign_bit else 0);
-      is_inf = match fmt { #tf32 -> mag == 261120, #f8e4m3 -> mag == 120, #f8e5m2 -> mag == 124, _ -> false };
+      is_inf = match fmt {
+        #tf32 -> mag == TF32_POS_INF_BITS,
+        #f8e4m3 -> mag == F8E4M3_POS_INF_BITS,
+        #f8e5m2 -> mag == F8E5M2_POS_INF_BITS,
+        _ -> false,
+      };
       if is_inf { if neg then CANON_F64_NEG_INF_BITS else CANON_F64_POS_INF_BITS } else if mag == 0 {
         if neg && sp.has_signed_zero then CANON_F64_NEG_ZERO_BITS else 0
       } else {
@@ -226,18 +272,18 @@ low_float_decode_f64_bits(fmt: FloatFormat, raw: int) -> int = match fmt {
         e_field = shr(mag, sp.mant_bits);
         m_field = bitAnd(mag, m_pow - 1);
         if e_field > 0 {
-          f64_exp = e_field - sp.bias + 1023;
-          m_shift = 52 - sp.mant_bits;
+          f64_exp = e_field - sp.bias + F64_EXP_BIAS;
+          m_shift = F64_FRAC_BITS - sp.mant_bits;
           f64_mant = if m_shift >= 0 then shl(m_field, m_shift) else 0;
-          bitOr(bitOr(sign64, shl(f64_exp, 52)), f64_mant)
+          bitOr(bitOr(sign64, shl(f64_exp, F64_FRAC_BITS)), f64_mant)
         } else {
           bl = int_bit_len_fast(m_field);
           sh = bl - 1;
-          f64_exp = sp.emin - sp.mant_bits + sh + 1023;
+          f64_exp = sp.emin - sp.mant_bits + sh + F64_EXP_BIAS;
           frac = if sh >= 0 then m_field - shl(1, sh) else 0;
-          f_shift = 52 - sh;
+          f_shift = F64_FRAC_BITS - sh;
           f64_mant = if f_shift >= 0 then shl(frac, f_shift) else 0;
-          bitOr(bitOr(sign64, shl(f64_exp, 52)), f64_mant)
+          bitOr(bitOr(sign64, shl(f64_exp, F64_FRAC_BITS)), f64_mant)
         }
       }
     }
@@ -278,7 +324,10 @@ low_float_round_zero_f64_bits(fmt: FloatFormat, neg: bool, overflow: OverflowMod
 low_float_round_inf_f64_bits(fmt: FloatFormat, neg: bool, overflow: OverflowMode) -> int = match fmt {
   #f128 -> if neg then CANON_F64_NEG_INF_BITS else CANON_F64_POS_INF_BITS,
   #e8m0 -> if neg { CANON_F64_NAN_BITS } else {
-    match overflow { #saturate -> low_float_decode_f64_bits(#e8m0, 254), #nonSaturate -> CANON_F64_NAN_BITS }
+    match overflow {
+      #saturate -> low_float_decode_f64_bits(#e8m0, E8M0_MAX_FINITE_BITS),
+      #nonSaturate -> CANON_F64_NAN_BITS,
+    }
   },
   _ -> low_float_decode_f64_bits(fmt, encode_inf_overflow(fmt, neg, overflow)),
 };

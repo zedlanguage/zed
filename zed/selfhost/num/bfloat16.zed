@@ -3,6 +3,33 @@
 //!
 //! Mirrors the `CanonBf16` half of `crates/zed-num/src/float16.rs` 1-to-1.
 
+import num.consts.{
+  BF16_FRAC_BITS,
+  BF16_FRAC_MASK,
+  BF16_NEG_INF_BITS,
+  BF16_POS_INF_BITS,
+  BF16_SUBNORMAL_CUTOFF,
+  BITS_16,
+  F32_EMAX,
+  F32_EMIN,
+  F32_EXP_BIAS,
+  F32_EXP_MASK,
+  F32_POS_INF_BITS,
+  F64_EXP_BIAS,
+  F64_FRAC_BITS,
+  F64_TO_BF16_FRAC_SHIFT,
+  F64_TO_BF16_HALF_SHIFT,
+  F64_TO_BF16_SUB_BASE,
+  F64_TO_U16_SIGN_SHIFT,
+  U16_ABS_MASK,
+  U16_MASK,
+  U16_NEG_MIN_SUBNORMAL,
+  U16_SIGN_BIT,
+  U16_SIGN_SHIFT,
+  U32_ABS_MASK,
+  U32_MASK,
+};
+
 import num.error.{Ord, ord_cmp_int};
 
 import num.float.{F64_ABS_MASK, F64_FRAC_MASK, F64_POS_INF_BITS, FloatClass, f32_bits_to_f64, f64_to_bits};
@@ -27,8 +54,10 @@ struct CanonBf16 { bits: int }
 /// Canonical [CanonBf16] with NaN normalized to `CANON_BF16_NAN_BITS`.
 canon_bf16_from_bits(bits: int) -> CanonBf16 {
   // Keep the low 16 bits; every NaN payload (magnitude above `0x7F80`) collapses to the canonical NaN.
-  raw = bitAnd(bits, 65535);
-  if bitAnd(raw, 32767) > 32640 { CanonBf16(bits: CANON_BF16_NAN_BITS) } else { CanonBf16(bits: raw) }
+  raw = bitAnd(bits, U16_MASK);
+  if bitAnd(raw, U16_ABS_MASK) > BF16_POS_INF_BITS { CanonBf16(bits: CANON_BF16_NAN_BITS) } else {
+    CanonBf16(bits: raw)
+  }
 }
 
 /// Returns the canonical bfloat16 16-bit pattern of [x].
@@ -50,16 +79,15 @@ canon_bf16_to_bits(x: CanonBf16) -> int = x.bits;
 /// ## Returns
 /// Rounded canonical [CanonBf16].
 canon_bf16_from_f32_bits(bits32: int) -> CanonBf16 {
-  raw = bitAnd(bits32, 4294967295);
+  raw = bitAnd(bits32, U32_MASK);
   // Strip the sign: above `0x7F80_0000` is NaN; exactly `0x7F80_0000` is an infinity and truncates exactly.
-  abs_bits = bitAnd(raw, 2147483647);
-  if abs_bits > 2139095040 { CanonBf16(bits: CANON_BF16_NAN_BITS) } else if abs_bits == 2139095040 {
-    CanonBf16(bits: shr(raw, 16))
-  } else {
+  abs_bits = bitAnd(raw, U32_ABS_MASK);
+  if abs_bits > F32_POS_INF_BITS { CanonBf16(bits: CANON_BF16_NAN_BITS) } else if abs_bits
+    == F32_POS_INF_BITS { CanonBf16(bits: shr(raw, BITS_16)) } else {
     // Round half to even: add `0x7FFF` plus the lowest kept bit, then drop the low 16 bits.
-    lsb = bitAnd(shr(raw, 16), 1);
-    rounded = bitAnd(raw + 32767 + lsb, 4294967295);
-    CanonBf16(bits: shr(rounded, 16))
+    lsb = bitAnd(shr(raw, BITS_16), 1);
+    rounded = bitAnd(raw + U16_ABS_MASK + lsb, U32_MASK);
+    CanonBf16(bits: shr(rounded, BITS_16))
   }
 }
 
@@ -75,27 +103,27 @@ canon_bf16_from_f32_bits(bits32: int) -> CanonBf16 {
 canon_bf16_from_f64(value: f64) -> CanonBf16 {
   bits = f64_to_bits(value);
   // Move the `f64` sign (bit 63) to the bf16 sign position (bit 15).
-  sign = bitAnd(shr(bits, 48), 32768);
+  sign = bitAnd(shr(bits, F64_TO_U16_SIGN_SHIFT), U16_SIGN_BIT);
   abs_bits = bitAnd(bits, F64_ABS_MASK);
   if abs_bits > F64_POS_INF_BITS { CanonBf16(bits: CANON_BF16_NAN_BITS) } else if abs_bits
-    == F64_POS_INF_BITS { CanonBf16(bits: bitOr(sign, 32640)) } else {
+    == F64_POS_INF_BITS { CanonBf16(bits: bitOr(sign, BF16_POS_INF_BITS)) } else {
     // Unbiased exponent and 52-bit fraction field of the finite input.
-    exp = shr(abs_bits, 52) - 1023;
+    exp = shr(abs_bits, F64_FRAC_BITS) - F64_EXP_BIAS;
     frac = bitAnd(abs_bits, F64_FRAC_MASK);
-    if exp > 127 { CanonBf16(bits: bitOr(sign, 32640)) } else if exp >= -126 {
+    if exp > F32_EMAX { CanonBf16(bits: bitOr(sign, BF16_POS_INF_BITS)) } else if exp >= F32_EMIN {
       // Normal range: keep the top 7 fraction bits and round the 45 dropped bits half to even.
-      b0 = shr(frac, 45);
-      rem = bitAnd(frac, shl(1, 45) - 1);
-      half = shl(1, 44);
+      b0 = shr(frac, F64_TO_BF16_FRAC_SHIFT);
+      rem = bitAnd(frac, shl(1, F64_TO_BF16_FRAC_SHIFT) - 1);
+      half = shl(1, F64_TO_BF16_HALF_SHIFT);
       bf_frac = if rem > half || rem == half && bitAnd(b0, 1) != 0 then b0 + 1 else b0;
       // Adding the fraction lets a rounding carry bump the exponent field, up to infinity at `0x7F80`.
-      combined = shl(max(exp + 127, 0), 7) + bf_frac;
+      combined = shl(max(exp + F32_EXP_BIAS, 0), BF16_FRAC_BITS) + bf_frac;
       CanonBf16(bits: bitOr(sign, combined))
-    } else if exp < -134 { CanonBf16(bits: sign) } else {
-      // Subnormal range (`exp < -134` already flushed to signed zero): restore the hidden bit and shift the
-      // significand so its lowest kept bit is `2^-133`, then round half to even.
-      sig = bitOr(frac, shl(1, 52));
-      shift = max(-81 - exp, 1);
+    } else if exp < BF16_SUBNORMAL_CUTOFF { CanonBf16(bits: sign) } else {
+      // Subnormal range (`exp < BF16_SUBNORMAL_CUTOFF` already flushed to signed zero): restore the hidden
+      // bit and shift the significand so its lowest kept bit is `2^-133`, then round half to even.
+      sig = bitOr(frac, shl(1, F64_FRAC_BITS));
+      shift = max(F64_TO_BF16_SUB_BASE - exp, 1);
       half = shl(1, max(shift - 1, 0));
       rem = bitAnd(sig, shl(1, shift) - 1);
       q0 = shr(sig, shift);
@@ -114,7 +142,7 @@ canon_bf16_from_f64(value: f64) -> CanonBf16 {
 ///
 /// ## Returns
 /// Exact widened 32-bit IEEE 754 `f32` bit pattern (`x.bits << 16`).
-canon_bf16_to_f32_bits(x: CanonBf16) -> int = shl(x.bits, 16);
+canon_bf16_to_f32_bits(x: CanonBf16) -> int = shl(x.bits, BITS_16);
 
 /// Exact widening conversion from [CanonBf16] to `f64`.
 ///
@@ -134,10 +162,10 @@ canon_bf16_to_f64(x: CanonBf16) -> f64 = f32_bits_to_f64(canon_bf16_to_f32_bits(
 /// Exact [FloatClass] variant.
 canon_bf16_classify(x: CanonBf16) -> FloatClass {
   // Field layout: 1 sign bit, 8 exponent bits, 7 fraction bits.
-  exp = bitAnd(shr(x.bits, 7), 255);
-  frac = bitAnd(x.bits, 127);
-  neg = shr(x.bits, 15) != 0;
-  if exp == 255 { if frac != 0 then #nan else if neg then #negInf else #posInf } else if exp == 0 {
+  exp = bitAnd(shr(x.bits, BF16_FRAC_BITS), F32_EXP_MASK);
+  frac = bitAnd(x.bits, BF16_FRAC_MASK);
+  neg = shr(x.bits, U16_SIGN_SHIFT) != 0;
+  if exp == F32_EXP_MASK { if frac != 0 then #nan else if neg then #negInf else #posInf } else if exp == 0 {
     if frac == 0 then if neg then #negZero else #posZero else #subnormal
   } else { #normal }
 }
@@ -149,7 +177,7 @@ canon_bf16_classify(x: CanonBf16) -> FloatClass {
 ///
 /// ## Returns
 /// `true` iff [x] is NaN.
-canon_bf16_is_nan(x: CanonBf16) -> bool = bitAnd(x.bits, 32767) > 32640;
+canon_bf16_is_nan(x: CanonBf16) -> bool = bitAnd(x.bits, U16_ABS_MASK) > BF16_POS_INF_BITS;
 
 /// Returns `true` when [x] is $+\infty$ or $-\infty$.
 ///
@@ -158,7 +186,7 @@ canon_bf16_is_nan(x: CanonBf16) -> bool = bitAnd(x.bits, 32767) > 32640;
 ///
 /// ## Returns
 /// `true` iff [x] is infinite.
-canon_bf16_is_infinite(x: CanonBf16) -> bool = bitAnd(x.bits, 32767) == 32640;
+canon_bf16_is_infinite(x: CanonBf16) -> bool = bitAnd(x.bits, U16_ABS_MASK) == BF16_POS_INF_BITS;
 
 /// Returns `true` when [x] is finite.
 ///
@@ -167,7 +195,7 @@ canon_bf16_is_infinite(x: CanonBf16) -> bool = bitAnd(x.bits, 32767) == 32640;
 ///
 /// ## Returns
 /// `true` iff [x] is finite.
-canon_bf16_is_finite(x: CanonBf16) -> bool = bitAnd(x.bits, 32640) != 32640;
+canon_bf16_is_finite(x: CanonBf16) -> bool = bitAnd(x.bits, BF16_POS_INF_BITS) != BF16_POS_INF_BITS;
 
 /// Returns `true` when [x] is negative zero (`-0.0`).
 ///
@@ -176,7 +204,7 @@ canon_bf16_is_finite(x: CanonBf16) -> bool = bitAnd(x.bits, 32640) != 32640;
 ///
 /// ## Returns
 /// `true` iff `x.bits == 0x8000`.
-canon_bf16_is_neg_zero(x: CanonBf16) -> bool = x.bits == 32768;
+canon_bf16_is_neg_zero(x: CanonBf16) -> bool = x.bits == U16_SIGN_BIT;
 
 /// Returns `true` when [x] is a nonzero subnormal `bf16`.
 ///
@@ -185,7 +213,8 @@ canon_bf16_is_neg_zero(x: CanonBf16) -> bool = x.bits == 32768;
 ///
 /// ## Returns
 /// `true` iff [x] is subnormal.
-canon_bf16_is_subnormal(x: CanonBf16) -> bool = bitAnd(x.bits, 32640) == 0 && bitAnd(x.bits, 127) != 0;
+canon_bf16_is_subnormal(x: CanonBf16) -> bool = bitAnd(x.bits, BF16_POS_INF_BITS) == 0
+  && bitAnd(x.bits, BF16_FRAC_MASK) != 0;
 
 /// Returns the least [CanonBf16] strictly greater than [x] (IEEE `nextUp`).
 ///
@@ -197,9 +226,11 @@ canon_bf16_is_subnormal(x: CanonBf16) -> bool = bitAnd(x.bits, 32640) == 0 && bi
 canon_bf16_next_up(x: CanonBf16) -> CanonBf16 {
   // NaN and `+Inf` are fixed points; both zeros step to the smallest positive subnormal; a positive value
   // steps up by one in its bit pattern and a negative value steps down by one.
-  if canon_bf16_is_nan(x) || x.bits == 32640 { x } else if bitAnd(x.bits, 32767) == 0 {
+  if canon_bf16_is_nan(x) || x.bits == BF16_POS_INF_BITS { x } else if bitAnd(x.bits, U16_ABS_MASK) == 0 {
     CanonBf16(bits: 1)
-  } else if bitAnd(x.bits, 32768) == 0 { CanonBf16(bits: x.bits + 1) } else { CanonBf16(bits: x.bits - 1) }
+  } else if bitAnd(x.bits, U16_SIGN_BIT) == 0 { CanonBf16(bits: x.bits + 1) } else {
+    CanonBf16(bits: x.bits - 1)
+  }
 }
 
 /// Returns the greatest [CanonBf16] strictly less than [x] (IEEE `nextDown`).
@@ -211,9 +242,11 @@ canon_bf16_next_up(x: CanonBf16) -> CanonBf16 {
 /// Immediate bfloat16 predecessor of [x].
 canon_bf16_next_down(x: CanonBf16) -> CanonBf16 {
   // Mirror of [canon_bf16_next_up]: NaN and `-Inf` are fixed points; both zeros step to `-2^-133`.
-  if canon_bf16_is_nan(x) || x.bits == 65408 { x } else if bitAnd(x.bits, 32767) == 0 {
-    CanonBf16(bits: 32769)
-  } else if bitAnd(x.bits, 32768) == 0 { CanonBf16(bits: x.bits - 1) } else { CanonBf16(bits: x.bits + 1) }
+  if canon_bf16_is_nan(x) || x.bits == BF16_NEG_INF_BITS { x } else if bitAnd(x.bits, U16_ABS_MASK) == 0 {
+    CanonBf16(bits: U16_NEG_MIN_SUBNORMAL)
+  } else if bitAnd(x.bits, U16_SIGN_BIT) == 0 { CanonBf16(bits: x.bits - 1) } else {
+    CanonBf16(bits: x.bits + 1)
+  }
 }
 
 /// Total IEEE 754 `totalOrder` comparison between [a] and [b].

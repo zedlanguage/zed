@@ -1,0 +1,408 @@
+//! Shared named IEEE-754, UTF-8, Unicode/ASCII, SplitMix64, and BigFloat constants for
+//! `zed/selfhost/domains/`.
+//!
+//! All integer constants intentionally omit `: int` annotations so `zed-check` preserves exact singleton
+//! interval types across workspace flattening.
+
+// --- 1. Bit-Width & Integer Range Constants ---
+
+/// Bit width of a 16-bit halfword (`16`).
+BITS_16 = 16;
+
+/// Bit width of a 32-bit word (`32`).
+BITS_32 = 32;
+
+/// Bit width of a 64-bit word (`64`).
+BITS_64 = 64;
+
+/// 64-bit sign-bit position (`63`).
+I64_SIGN_SHIFT = 63;
+
+/// 32-bit sign-bit position (`31`).
+U32_SIGN_SHIFT = 31;
+
+/// 128-bit sign-bit position (`127`).
+F128_SIGN_SHIFT = 127;
+
+/// `2^64` (`18446744073709551616`).
+POW2_64 = 18446744073709551616;
+
+/// Unsigned 64-bit mask (`0xFFFF_FFFF_FFFF_FFFF`).
+U64_MASK = 18446744073709551615;
+
+/// Signed 64-bit maximum (`2^63 - 1`).
+I64_MAX = 9223372036854775807;
+
+/// Signed 64-bit minimum (`-2^63`).
+I64_MIN = -9223372036854775808;
+
+/// Unsigned 8-bit mask (`0xFF`).
+U8_MASK = 255;
+
+// --- 2. IEEE-754 binary64 (`f64`) Constants ---
+
+/// `f64` fraction bit width (`52`).
+F64_FRAC_BITS = 52;
+
+/// `f64` significand precision including hidden bit (`53`).
+F64_SIG_BITS = 53;
+
+/// `f64` fraction mask (`2^52 - 1`).
+F64_FRAC_MASK = 4503599627370495;
+
+/// `f64` exponent field mask (`0x7FF = 2047`).
+F64_EXP_MASK = 2047;
+
+/// `f64` maximum finite biased exponent (`2046`).
+F64_MAX_FINITE_EXP = 2046;
+
+/// `f64` exponent bias (`1023`).
+F64_EXP_BIAS = 1023;
+
+/// `f64` minimum normal unbiased exponent (`-1022`).
+F64_EMIN = -1022;
+
+/// `f64` maximum finite unbiased exponent (`1023`).
+F64_EMAX = 1023;
+
+/// `f64` minimum subnormal unbiased exponent (`-1074`).
+F64_SUBNORMAL_EMIN = -1074;
+
+/// `f64` subnormal exponent bias offset (`1075 = 1023 + 52`).
+F64_SUBNORMAL_OFFSET = 1075;
+
+/// `f64` quiet NaN payload bit shift (`51`).
+F64_QNAN_SHIFT = 51;
+
+/// `f64` canonical quiet NaN bit pattern (`0x7FF8_0000_0000_0000`).
+F64_CANON_NAN_BITS = 9221120237041090560;
+
+/// `f64` positive infinity bit pattern (`0x7FF0_0000_0000_0000`).
+F64_POS_INF_BITS = 9218868437227405312;
+
+/// `f64` negative infinity bit pattern (`0xFFF0_0000_0000_0000`).
+F64_NEG_INF_BITS = 18442240474082181120;
+
+/// `f64` negative zero / sign bit pattern (`0x8000_0000_0000_0000`).
+F64_SIGN_BIT = 9223372036854775808;
+
+/// `f64` magnitude mask (`0x7FFF_FFFF_FFFF_FFFF`).
+F64_ABS_MASK = 9223372036854775807;
+
+// --- 3. IEEE-754 binary32 (`f32`), binary16 (`f16`), bfloat16 (`bf16`), & Low-Float Constants ---
+
+/// `f32` fraction bit width (`23`).
+F32_FRAC_BITS = 23;
+
+/// `f32` significand precision including hidden bit (`24`).
+F32_SIG_BITS = 24;
+
+/// `f32` fraction mask (`0x7F_FFFF = 8388607`).
+F32_FRAC_MASK = 8388607;
+
+/// `f32` exponent field mask (`0xFF = 255`).
+F32_EXP_MASK = 255;
+
+/// `f32` maximum finite biased exponent (`254`).
+F32_MAX_FINITE_EXP = 254;
+
+/// `f32` exponent bias (`127`).
+F32_EXP_BIAS = 127;
+
+/// `f32` minimum normal unbiased exponent (`-126`).
+F32_EMIN = -126;
+
+/// `f32` maximum finite unbiased exponent (`127`).
+F32_EMAX = 127;
+
+/// `f32` subnormal underflow exponent cutoff (`-150`).
+F32_SUBNORMAL_CUTOFF = -150;
+
+/// `f32` subnormal exponent offset (`150 = 127 + 23`).
+F32_SUBNORMAL_OFFSET = 150;
+
+/// `f32` quiet NaN bit shift (`22`).
+F32_QNAN_SHIFT = 22;
+
+/// `f32` sign bit (`0x8000_0000 = 2147483648`).
+F32_SIGN_BIT = 2147483648;
+
+/// `f32` positive infinity bit pattern (`0x7F80_0000 = 2139095040`).
+F32_POS_INF_BITS = 2139095040;
+
+/// `f32` negative infinity bit pattern (`0xFF80_0000 = 4286578688`).
+F32_NEG_INF_BITS = 4286578688;
+
+/// `f32` canonical quiet NaN bit pattern (`0x7FC0_0000 = 2143289344`).
+F32_CANON_NAN_BITS = 2143289344;
+
+/// `f64 <-> f32` fraction shift (`52 - 23 = 29`).
+F64_F32_FRAC_SHIFT = 29;
+
+/// `f64 -> f32` subnormal shift base (`52 - 149 = -97`).
+F64_TO_F32_SUB_BASE = -97;
+
+/// `f16` / `bf16` sign bit (`0x8000 = 32768`).
+U16_SIGN_BIT = 32768;
+
+/// `f16` fraction bit width (`10`).
+F16_FRAC_BITS = 10;
+
+/// `f16` significand precision including hidden bit (`11`).
+F16_SIG_BITS = 11;
+
+/// `f16` fraction mask (`0x3FF = 1023`).
+F16_FRAC_MASK = 1023;
+
+/// `f16` exponent field mask (`0x1F = 31`).
+F16_EXP_MASK = 31;
+
+/// `f16` exponent bias (`15`).
+F16_EXP_BIAS = 15;
+
+/// `f16` minimum normal unbiased exponent (`-14`).
+F16_EMIN = -14;
+
+/// `f16` maximum finite unbiased exponent (`15`).
+F16_EMAX = 15;
+
+/// `f16` subnormal underflow exponent cutoff (`-25`).
+F16_SUBNORMAL_CUTOFF = -25;
+
+/// `f16` positive infinity bit pattern (`0x7C00 = 31744`).
+F16_POS_INF_BITS = 31744;
+
+/// `f16` negative infinity bit pattern (`0xFC00 = 64512`).
+F16_NEG_INF_BITS = 64512;
+
+/// `f16` canonical quiet NaN bit pattern (`0x7E00 = 32256`).
+F16_CANON_NAN_BITS = 32256;
+
+/// `f64 <-> f16` fraction shift (`52 - 10 = 42`).
+F64_F16_FRAC_SHIFT = 42;
+
+/// `f64 -> f16` subnormal shift base (`52 - 24 = 28`).
+F64_TO_F16_SUB_BASE = 28;
+
+/// `bf16` fraction bit width (`7`).
+BF16_FRAC_BITS = 7;
+
+/// `bf16` positive infinity bit pattern (`0x7F80 = 32640`).
+BF16_POS_INF_BITS = 32640;
+
+/// `bf16` negative infinity bit pattern (`0xFF80 = 65408`).
+BF16_NEG_INF_BITS = 65408;
+
+/// `bf16` canonical quiet NaN bit pattern (`0x7FC0 = 32704`).
+BF16_CANON_NAN_BITS = 32704;
+
+/// `bf16` subnormal underflow exponent cutoff (`-134`).
+BF16_SUBNORMAL_CUTOFF = -134;
+
+/// `f64 -> bf16` fraction shift (`52 - 7 = 45`).
+F64_TO_BF16_FRAC_SHIFT = 45;
+
+/// `f64 -> bf16` subnormal shift base (`52 - 133 = -81`).
+F64_TO_BF16_SUB_BASE = -81;
+
+/// `tf32` sign bit (`2^18 = 262144`).
+TF32_SIGN_BIT = 262144;
+
+/// `tf32` positive infinity bit pattern (`0x3FC00 = 261120`).
+TF32_POS_INF_BITS = 261120;
+
+/// `tf32` negative infinity bit pattern (`0x7FC00 = 523264`).
+TF32_NEG_INF_BITS = 523264;
+
+/// `f8` sign bit (`0x80 = 128`).
+F8_SIGN_BIT = 128;
+
+/// `f8e4m3` positive infinity bit pattern (`0x78 = 120`).
+F8E4M3_POS_INF_BITS = 120;
+
+/// `f8e4m3` negative infinity bit pattern (`0xF8 = 248`).
+F8E4M3_NEG_INF_BITS = 248;
+
+/// `f8e5m2` positive infinity bit pattern (`0x7C = 124`).
+F8E5M2_POS_INF_BITS = 124;
+
+/// `f8e5m2` negative infinity bit pattern (`0xFC = 252`).
+F8E5M2_NEG_INF_BITS = 252;
+
+/// `f6` sign bit (`0x20 = 32`).
+F6_SIGN_BIT = 32;
+
+/// `f4` sign bit (`0x08 = 8`).
+F4_SIGN_BIT = 8;
+
+/// `e8m0` NaN bit pattern (`0xFF = 255`).
+E8M0_NAN_BITS = 255;
+
+/// `e8m0` maximum finite bit pattern (`0xFE = 254`).
+E8M0_MAX_FINITE_BITS = 254;
+
+/// `e8m0` to `f64` exponent bias delta (`1023 - 127 = 896`).
+E8M0_TO_F64_EXP_DELTA = 896;
+
+/// `f128` fraction bit width (`112`).
+F128_FRAC_BITS = 112;
+
+/// `f128` maximum finite biased exponent (`32766`).
+F128_MAX_FINITE_EXP = 32766;
+
+// --- 4. UTF-8 & Unit Parser Code Point Constants ---
+
+/// UTF-8 1-byte ASCII ceiling (`0x80 = 128`).
+UTF8_ASCII_END = 128;
+
+/// UTF-8 continuation byte base (`0x80 = 128`).
+UTF8_CONT_BASE = 128;
+
+/// UTF-8 2-byte lead base (`0xC0 = 192`).
+UTF8_LEAD2_BASE = 192;
+
+/// UTF-8 3-byte lead base (`0xE0 = 224`).
+UTF8_LEAD3_BASE = 224;
+
+/// UTF-8 4-byte lead base (`0xF0 = 240`).
+UTF8_LEAD4_BASE = 240;
+
+/// UTF-8 6-bit continuation radix (`64`).
+UTF8_CONT_RADIX = 64;
+
+/// UTF-8 12-bit continuation radix (`4096`).
+UTF8_CONT_RADIX2 = 4096;
+
+/// UTF-8 18-bit continuation radix (`262144`).
+UTF8_CONT_RADIX3 = 262144;
+
+/// Maximum BMP code point below surrogates (`0xD7FF = 55295`).
+UNICODE_BMP_MAX = 55295;
+
+/// First code point above UTF-16 surrogates (`0xE000 = 57344`).
+UNICODE_SUPP_MIN = 57344;
+
+/// Maximum Unicode scalar value (`0x10FFFF = 1114111`).
+UNICODE_MAX_SCALAR = 1114111;
+
+/// Decimal base (`10`).
+DEC_BASE = 10;
+
+/// Hexadecimal base (`16`).
+HEX_BASE = 16;
+
+/// ASCII `' '` (`32`).
+ASCII_SPACE = 32;
+
+/// ASCII `'"'` (`34`).
+ASCII_DQUOTE = 34;
+
+/// ASCII `'#'` (`35`).
+ASCII_HASH = 35;
+
+/// ASCII `'%'` (`37`).
+ASCII_PERCENT = 37;
+
+/// ASCII `'\''` (`39`).
+ASCII_SQUOTE = 39;
+
+/// ASCII `'('` (`40`).
+ASCII_LPAREN = 40;
+
+/// ASCII `')'` (`41`).
+ASCII_RPAREN = 41;
+
+/// ASCII `'*'` (`42`).
+ASCII_STAR = 42;
+
+/// ASCII `'-'` (`45`).
+ASCII_MINUS = 45;
+
+/// ASCII `'/'` (`47`).
+ASCII_SLASH = 47;
+
+/// ASCII `'0'` (`48`).
+ASCII_DIGIT_0 = 48;
+
+/// ASCII `'1'` (`49`).
+ASCII_DIGIT_1 = 49;
+
+/// ASCII `'9'` (`57`).
+ASCII_DIGIT_9 = 57;
+
+/// ASCII `'A'` (`65`).
+ASCII_UPPER_A = 65;
+
+/// ASCII `'Z'` (`90`).
+ASCII_UPPER_Z = 90;
+
+/// ASCII `'^'` (`94`).
+ASCII_CARET = 94;
+
+/// ASCII `'_'` (`95`).
+ASCII_UNDERSCORE = 95;
+
+/// ASCII `'a'` (`97`).
+ASCII_LOWER_A = 97;
+
+/// ASCII `'z'` (`122`).
+ASCII_LOWER_Z = 122;
+
+/// Unicode degree sign `°` (`U+00B0 = 176`).
+CP_DEGREE = 176;
+
+/// Unicode micro sign `µ` (`U+00B5 = 181`).
+CP_MICRO_SIGN = 181;
+
+/// Unicode middle dot `·` (`U+00B7 = 183`).
+CP_MIDDLE_DOT = 183;
+
+/// Unicode Greek capital letter Kappa `Κ` (`U+039A = 922`).
+CP_GREEK_KAPPA = 922;
+
+/// Unicode prime `′` (`U+2032 = 8242`).
+CP_PRIME = 8242;
+
+/// Unicode double prime `″` (`U+2033 = 8243`).
+CP_DOUBLE_PRIME = 8243;
+
+/// Unicode degree Celsius `℃` (`U+2103 = 8451`).
+CP_CELSIUS = 8451;
+
+/// Unicode Ohm sign (`U+2126 = 8486`).
+CP_OHM_SIGN = 8486;
+
+/// Unicode Kelvin sign (`U+212A = 8490`).
+CP_KELVIN_SIGN = 8490;
+
+/// Unicode Angstrom sign (`U+212B = 8491`).
+CP_ANGSTROM_SIGN = 8491;
+
+// --- 5. SplitMix64 & BigFloat Constants ---
+
+/// SplitMix64 Weyl increment (`0x9E37_79B9_7F4A_7C15`).
+SPLITMIX_GAMMA = 11400714819323198485;
+
+/// SplitMix64 first multiplier (`0xBF58_476D_1CE4_E5B9`).
+SPLITMIX_MUL1 = 13787848793156543929;
+
+/// SplitMix64 second multiplier (`0x94D0_49BB_1331_11EB`).
+SPLITMIX_MUL2 = 10723151780598845931;
+
+/// SplitMix64 shift 1 (`30`).
+SPLITMIX_SHIFT1 = 30;
+
+/// SplitMix64 shift 2 (`27`).
+SPLITMIX_SHIFT2 = 27;
+
+/// SplitMix64 shift 3 (`31`).
+SPLITMIX_SHIFT3 = 31;
+
+/// BigFloat working mantissa precision in bits (`160`).
+BF_WORK_PREC = 160;
+
+/// BigFloat positive exponent saturation cap (`2^61 - 1`).
+BF_EXP_SAT_MAX = 2305843009213693951;
+
+/// BigFloat negative exponent saturation cap (`-2^61`).
+BF_EXP_SAT_MIN = -2305843009213693952;

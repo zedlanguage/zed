@@ -4,6 +4,8 @@
 //! Provides exact arbitrary-precision backing for `Int::div_floor`, `Int::gcd`, `Int::pow`, `arith::isqrt`,
 //! and `arith::iroot` matching `num-bigint` bit-for-bit.
 
+import num.consts.{DEC_CHUNK_BASE, DEC_CHUNK_DIGITS};
+
 import num.error.{Ord, int_dec_str, ord_is_lt};
 
 import num.int.bigint.{
@@ -193,7 +195,7 @@ limbs_to_dec(xs: [int]) -> Utf8String {
       initial cur = xs;
       initial .rev: [int] = [];
       while cur.len != 0;
-      sd = limbs_div_rem_small(cur, 1000000000);
+      sd = limbs_div_rem_small(cur, DEC_CHUNK_BASE);
       rev' = rev.push(sd.rem);
       cur' = sd.q;
     }.rev;
@@ -207,7 +209,7 @@ limbs_to_dec(xs: [int]) -> Utf8String {
       if i == 0 {
         out' = part;
       } else {
-        pad_len = 9 - part.byte_len;
+        pad_len = DEC_CHUNK_DIGITS - part.byte_len;
         pad = loop p {
           initial .s = "";
           while p < pad_len;
