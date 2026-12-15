@@ -5,6 +5,8 @@
 
 import bytes_util.{fill_ints, gi, si};
 
+import x64_abi_consts.{SYSV_GPR_ARG_MAX, SYSV_XMM_ARG_MAX};
+
 import isa_tiers.{FEAT_AVX, FEAT_FMA, isa_has_features};
 
 import ir.{
@@ -140,8 +142,8 @@ local scan_call_uses(fn: IrFunc, end_pos: [int], i: int, start: int, len: int) -
     xmms' = xmms + (if is_f64 then 1 else 0);
     gprs' = gprs + (if is_f64 then 0 else 1);
   };
-  ov_g = if res.gprs > 6 then res.gprs - 6 else 0;
-  ov_x = if res.xmms > 8 then res.xmms - 8 else 0;
+  ov_g = if res.gprs > SYSV_GPR_ARG_MAX then res.gprs - SYSV_GPR_ARG_MAX else 0;
+  ov_x = if res.xmms > SYSV_XMM_ARG_MAX then res.xmms - SYSV_XMM_ARG_MAX else 0;
   (res.ep, ov_g + ov_x)
 }
 

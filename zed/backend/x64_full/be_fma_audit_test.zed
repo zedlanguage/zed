@@ -13,6 +13,8 @@ import lower.{RELOC_PLT32, RELOC_SYM_FMA_F64};
 
 import pipeline.{compile_and_verify_fn};
 
+import x64_abi_consts.{RA_MAX_CALLEE_GPRS, RA_MAX_CALLER_GPRS, RA_MAX_XMMS};
+
 /// Builds a 3-`f64`-param `IR_FMA` function under [host_features].
 local mk_fma_fn(host_features: int) -> IrFunc = IrFunc(
   cryptosafe: false,
@@ -59,7 +61,7 @@ local bytes_contains_str(haystack: [int], needle: Utf8String) -> bool {
 test_be3_x64_fma_exact_fallback_without_fma() -> bool {
   // 1. With AVX+FMA (`TIER_V3_PLUS_MASK`): hardware single-rounding vfmadd213sd, zero external relocations.
   fn_hw = mk_fma_fn(TIER_V3_PLUS_MASK);
-  hw_ok = match compile_and_verify_fn(fn_hw, 5, 4, 13, 0, 0) {
+  hw_ok = match compile_and_verify_fn(fn_hw, RA_MAX_CALLEE_GPRS, RA_MAX_CALLER_GPRS, RA_MAX_XMMS, 0, 0) {
     #invalidIr -> false,
     #cryptoViolation -> false,
     #decodeError -> false,
@@ -70,7 +72,7 @@ test_be3_x64_fma_exact_fallback_without_fma() -> bool {
   };
   // 2. Without FMA (`TIER_BASELINE_MASK`): exact single-rounding call to `zed_rt_fma_f64`.
   fn_sw = mk_fma_fn(TIER_BASELINE_MASK);
-  sw_ok = match compile_and_verify_fn(fn_sw, 5, 4, 13, 0, 0) {
+  sw_ok = match compile_and_verify_fn(fn_sw, RA_MAX_CALLEE_GPRS, RA_MAX_CALLER_GPRS, RA_MAX_XMMS, 0, 0) {
     #invalidIr -> false,
     #cryptoViolation -> false,
     #decodeError -> false,

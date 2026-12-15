@@ -198,20 +198,6 @@ local atoms_within(ty: ZirType, has_allowed: bool, allowed: int ->? bool) -> boo
   }.ok
 }
 
-/// Returns `true` iff [fact] lowers to a non-atom unboxed scalar register.
-local is_unboxable_scalar(fact: EdgeFact) -> bool {
-  if edge_fact_needs_rc(fact) { false } else {
-    match fact.ty {
-      #unit -> true,
-      #bool -> true,
-      #f32 -> true,
-      #f64 -> true,
-      #int -> match fact.domain { #none -> false, dom -> domain_fits_signed_i64(dom) },
-      _ -> false,
-    }
-  }
-}
-
 /// Returns `true` iff all branches in [branches] are pure scalar `Bool`-yielding regions.
 local par_bool_branches_pure(m: ZirModule, branches: IdSpan, safe: [bool]) -> bool {
   def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
@@ -402,27 +388,7 @@ else_slot0_escape_mask(
         acc' = bitOr(acc, atom_bits_lookup(ab, a.atom));
       }.acc,
     };
-    escaping = bitAnd(body_mask, bitXor(u64_wrap(-1), arms_mask));
-    if escaping != 0 { escaping } else {
-      out_ok = match zir_node_outputs(m, enid) {
-        #none -> false,
-        #some(os) -> if os.len == 0 { false } else {
-          match zir_edge_fact(m, os[0] else #outOfBounds -> -1) {
-            #none -> false,
-            #some(f) -> is_unboxable_scalar(f),
-          }
-        },
-      };
-      caught = caught_atom_set(m, arms);
-      def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
-      reg = m.regions[body] else #outOfBounds -> def_reg;
-      body_ok = reg.results.len > 0
-        && match zir_edge_fact(m, reg.results[0] else #outOfBounds -> -1) {
-          #none -> false,
-          #some(f) -> atoms_within(f.ty, true, caught),
-        };
-      if out_ok && body_ok then 0 else body_mask
-    }
+    bitAnd(body_mask, bitXor(u64_wrap(-1), arms_mask))
   }
 }
 
@@ -494,4 +460,36 @@ seed_lambda_taint(
     };
     (st.ms, st.wk)
   }
+}
+
+/// Seeds taint for untyped or atom-union outputs of a non-`AtomWrap` `Prim` node.
+///
+/// Mirrors `crates/zed-codegen/src/proof_taint_refine.rs::seed_prim_output_taint`.
+seed_prim_output_taint(m: ZirModule, outs: [ValueId], ab: AtomBits, masks: [int], work: [ValueId]) -> (
+  AtomBits,
+  [int],
+  [ValueId],
+) {
+  st = loop oi {
+    initial .a = ab;
+    initial .ms = masks;
+    initial .wk = work;
+    while oi < outs.len;
+    ov = outs[oi] else #outOfBounds -> -1;
+    if is_untyped_any(m, ov) {
+      (m2, w2) = mark_taint(ov, untracked_bit(), ms, wk);
+      ms' = m2;
+      wk' = w2;
+    } else if is_atom_union(m, ov) {
+      (a2, bits) = match zir_edge_fact(m, ov) {
+        #none -> (a, untracked_bit()),
+        #some(f) -> atom_bits_mask_for_type(a, f.ty),
+      };
+      (m2, w2) = mark_taint(ov, bits, ms, wk);
+      a' = a2;
+      ms' = m2;
+      wk' = w2;
+    };
+  };
+  (st.a, st.ms, st.wk)
 }

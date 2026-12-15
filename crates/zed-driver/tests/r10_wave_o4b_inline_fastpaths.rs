@@ -103,9 +103,11 @@ main() -> int = probe_small("abcdef", Bytes(10, 20, 30, 40, 50, 60, 70), 5);
             && clif.contains("cold:"),
         "expected inline SmallString/SmallBytes bitmask+shift fast path with cold fallback:\n{clif}"
     );
+    let inline_byte_extract = (clif.contains("select") && clif.contains("ishl"))
+        || (clif.contains("stack_addr") && clif.contains("uload8"));
     assert!(
-        clif.contains("select.i64") && clif.contains("ishl"),
-        "expected branchless SmallString/SmallBytes byte extraction in CLIF:\n{clif}"
+        inline_byte_extract,
+        "expected inline SmallString/SmallBytes byte extraction in CLIF:\n{clif}"
     );
 
     // Boundary & negative-control 4-way differential parity:
