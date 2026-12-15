@@ -3,7 +3,9 @@
 
 mod range;
 mod skip;
-pub(crate) use self::range::{collect_cryptosafe_switch_regions, is_cryptosafe_switch_scope};
+pub(crate) use self::range::collect_cryptosafe_switch_regions;
+#[cfg(test)]
+pub(crate) use self::range::is_cryptosafe_switch_scope;
 pub(crate) use self::skip::collect_region_switch_skip_nodes;
 
 use zed_ds::Id;
