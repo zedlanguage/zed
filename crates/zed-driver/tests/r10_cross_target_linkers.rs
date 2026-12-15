@@ -214,7 +214,7 @@ fn r10_cross_linkers_hygiene_loc_fmt_and_4way_parity() -> TestRes {
         }
     }
     zed_files.sort();
-    assert_eq!(zed_files.len(), 20, "expected 20 pure-Zed linker modules");
+    assert_eq!(zed_files.len(), 24, "expected 24 pure-Zed linker modules");
     for p in &zed_files {
         let src = fs::read_to_string(p)?;
         let loc = src.lines().count();

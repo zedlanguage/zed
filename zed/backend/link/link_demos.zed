@@ -8,13 +8,14 @@
 import link_bytes.{push_str, push_u32, push_u64};
 
 import unit_image.{
+  LIB_LIBSYSTEM,
+  R_A64_ABS64,
   R_A64_CALL26,
   R_A64_GOTPAGE21,
   R_A64_GOTPAGEOFF12,
   R_A64_LDST64_LO12,
   R_A64_PAGE21,
   R_A64_PAGEOFF12,
-  R_A64_ABS64,
   R_X64_ABS64,
   R_X64_GOTPCREL,
   R_X64_PC32,
@@ -24,9 +25,8 @@ import unit_image.{
   SEC_RODATA,
   SEC_TEXT,
   TGT_ATOM,
-  UnitImage,
-  LIB_LIBSYSTEM,
   TGT_IMPORT,
+  UnitImage,
   ui_add_atom,
   ui_add_import,
   ui_add_reloc,
@@ -34,6 +34,8 @@ import unit_image.{
   ui_set_entry,
   unit_image_new,
 };
+
+import wasm_link_consts.{ASCII_LF};
 
 /// Little-endian bytes of 32-bit AArch64 instruction words.
 ///
@@ -49,7 +51,7 @@ words_le(ws: [int]) -> [int] = loop i {
 ///
 /// ## Params
 /// - [target]: Target spelling.
-banner(target: Utf8String) -> [int] = push_str(push_str([], "zed "), target).push(10);
+banner(target: Utf8String) -> [int] = push_str(push_str([], "zed "), target).push(ASCII_LF);
 
 /// Shared data atoms: banner (`#1` rodata), banner length (`#2` data), pointer table (`#3`), scratch (`#4`).
 ///

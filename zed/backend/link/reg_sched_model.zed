@@ -100,6 +100,27 @@ OPC_BRANCH = 7;
 /// Op class: flag-setting compare (`cmp`/`test`, `adds`/`subs`).
 OPC_CMP = 8;
 
+/// Parallel-copy emitted instruction opcode: `mov dst <- src`.
+PAR_COPY_MOV = 0;
+
+/// Parallel-copy emitted instruction opcode: `xchg a, b`.
+PAR_COPY_XCHG = 1;
+
+/// Architectural x86-64 integer/vector register count.
+local X64_REG_COUNT = 16;
+
+/// Architectural AArch64 general-purpose register count (`x0..x30`).
+local A64_GPR_COUNT = 31;
+
+/// Architectural AArch64 vector register count (`v0..v31`).
+local A64_VEC_COUNT = 32;
+
+/// Spill-slot byte size for one general-purpose register.
+local SPILL_GPR_BYTES = 8;
+
+/// Spill-slot byte size for one vector register.
+local SPILL_VEC_BYTES = 16;
+
 /// Registers `0..<n` minus every register listed in [excluded].
 ///
 /// ## Params
@@ -118,36 +139,36 @@ local regs_minus(n: int, excluded: [int]) -> [int] = loop r {
 arch_reg_model(spec: AbiSpec) -> ArchRegModel = match spec.isa {
   #x86_64 -> ArchRegModel(
     isa: #x86_64,
-    gpr_count: 16,
-    vec_count: 16,
-    allocatable_gpr: regs_minus(16, spec.reserved_regs),
-    allocatable_vec: regs_minus(16, []),
+    gpr_count: X64_REG_COUNT,
+    vec_count: X64_REG_COUNT,
+    allocatable_gpr: regs_minus(X64_REG_COUNT, spec.reserved_regs),
+    allocatable_vec: regs_minus(X64_REG_COUNT, []),
     operand_form: #twoAddress,
     fixed_div: [0, 2],
     fixed_shift: [1],
-    clobber_gpr: regs_minus(16, spec.callee_saved_gpr ++ spec.reserved_regs),
-    clobber_vec: regs_minus(16, spec.callee_saved_vec),
+    clobber_gpr: regs_minus(X64_REG_COUNT, spec.callee_saved_gpr ++ spec.reserved_regs),
+    clobber_vec: regs_minus(X64_REG_COUNT, spec.callee_saved_vec),
     par_copy_scratch: [],
     par_copy_mode: #swap,
-    spill_gpr_bytes: 8,
-    spill_vec_bytes: 16,
+    spill_gpr_bytes: SPILL_GPR_BYTES,
+    spill_vec_bytes: SPILL_VEC_BYTES,
     outgoing_reserve: spec.shadow_space_bytes,
   ),
   #aarch64 -> ArchRegModel(
     isa: #aarch64,
-    gpr_count: 31,
-    vec_count: 32,
-    allocatable_gpr: regs_minus(31, spec.reserved_regs),
-    allocatable_vec: regs_minus(32, []),
+    gpr_count: A64_GPR_COUNT,
+    vec_count: A64_VEC_COUNT,
+    allocatable_gpr: regs_minus(A64_GPR_COUNT, spec.reserved_regs),
+    allocatable_vec: regs_minus(A64_VEC_COUNT, []),
     operand_form: #threeAddress,
     fixed_div: [],
     fixed_shift: [],
-    clobber_gpr: regs_minus(31, spec.callee_saved_gpr ++ spec.reserved_regs),
-    clobber_vec: regs_minus(32, spec.callee_saved_vec),
+    clobber_gpr: regs_minus(A64_GPR_COUNT, spec.callee_saved_gpr ++ spec.reserved_regs),
+    clobber_vec: regs_minus(A64_VEC_COUNT, spec.callee_saved_vec),
     par_copy_scratch: [16, 17],
     par_copy_mode: #scratch,
-    spill_gpr_bytes: 8,
-    spill_vec_bytes: 16,
+    spill_gpr_bytes: SPILL_GPR_BYTES,
+    spill_vec_bytes: SPILL_VEC_BYTES,
     outgoing_reserve: 0,
   ),
   #wasm32 -> ArchRegModel(
@@ -163,8 +184,8 @@ arch_reg_model(spec: AbiSpec) -> ArchRegModel = match spec.isa {
     clobber_vec: [],
     par_copy_scratch: [],
     par_copy_mode: #locals,
-    spill_gpr_bytes: 8,
-    spill_vec_bytes: 16,
+    spill_gpr_bytes: SPILL_GPR_BYTES,
+    spill_vec_bytes: SPILL_VEC_BYTES,
     outgoing_reserve: 0,
   ),
 };
@@ -276,7 +297,7 @@ sched_ct_move_ok(m: ArchSchedModel, secret: bool, from: int, to: int, barrier_po
 /// - [srcs]: Source registers.
 ///
 /// ## Returns
-/// Flat triples `(op, a, b)`: `op = 0` is `mov a <- b`, `op = 1` is `xchg a, b`.
+/// Flat triples `(op, a, b)`: `PAR_COPY_MOV` is `mov a <- b`, `PAR_COPY_XCHG` is `xchg a, b`.
 par_copy_sequentialize(rm: ArchRegModel, dsts: [int], srcs: [int]) -> [int] {
   max_loc = loop i {
     initial .m = -1;
@@ -315,7 +336,7 @@ par_copy_sequentialize(rm: ArchRegModel, dsts: [int], srcs: [int]) -> [int] {
       k' = if gb(d, i) >= 0 && gb(s, i) == gb(d, i) then i else n;
     }.k;
     if pick < n {
-      out' = out.push(0).push(gb(d, pick)).push(gb(s, pick));
+      out' = out.push(PAR_COPY_MOV).push(gb(d, pick)).push(gb(s, pick));
       d' = d.set(pick, -1) else #outOfBounds -> [];
       pending' = pending - 1;
     } else if self_k < n {
@@ -336,11 +357,11 @@ par_copy_sequentialize(rm: ArchRegModel, dsts: [int], srcs: [int]) -> [int] {
         nv = if sj == dc then if use_swap then sc else scratch else if use_swap && sj == sc then dc else sj;
         ss' = if gb(d, j) >= 0 && j != c && nv != sj { ss.set(j, nv) else #outOfBounds -> [] } else { ss };
       }.ss;
-      out' = if use_swap then out.push(1).push(dc).push(sc) else out
-        .push(0)
+      out' = if use_swap then out.push(PAR_COPY_XCHG).push(dc).push(sc) else out
+        .push(PAR_COPY_MOV)
         .push(scratch)
         .push(dc)
-        .push(0)
+        .push(PAR_COPY_MOV)
         .push(dc)
         .push(sc);
       d' = d.set(c, -1) else #outOfBounds -> [];

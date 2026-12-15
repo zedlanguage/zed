@@ -25,6 +25,32 @@ import unit_image.{
   UnitImage,
 };
 
+import wasm_link_consts.{X64_CALL_REL32_OP, X64_JMP_REL32_OP};
+
+/// 61-bit FNV-1a mask keeping hash values strictly non-negative in signed `i64`.
+local FNV_MASK_61 = 2305843009213693951;
+
+/// FNV-1a 64-bit prime multiplier.
+local FNV_PRIME_64 = 1099511628211;
+
+/// FNV-1a 64-bit offset basis.
+local FNV_OFFSET_64 = 1469598103934665603;
+
+/// FNV-1a 32-bit initial seed.
+local FNV_SEED_32 = 2166136261;
+
+/// Composite sort-key stride for atom id in `build_reloc_csr` (`2^30`).
+local CSR_ATOM_STRIDE = 1073741824;
+
+/// Composite sort-key stride for relocation offset in `build_reloc_csr` (`2^5`).
+local CSR_OFF_STRIDE = 32;
+
+/// Sentinel target tag indicating a self-recursive relocation inside `norm_rel_tgt`.
+local REL_SELF_TGT = -2;
+
+/// Bit shift stride packing `rel_ext` above `rel_add` during content hashing.
+local REL_EXT_STRIDE = 65536;
+
 /// Result of running Safe Identical Code Folding on a [UnitImage].
 ///
 /// ## Fields
@@ -68,7 +94,7 @@ local compute_pinned(img: UnitImage, addr_taken: [int]) -> [int] {
       && {
         ro = gb(img.rel_off, r);
         op = if ro > 0 then gb(img.bytes, gb(img.atom_start, src) + ro - 1) else -1;
-        op != 232 && op != 233
+        op != X64_CALL_REL32_OP && op != X64_JMP_REL32_OP
       };
     pin_tgt = ext == TGT_ATOM
       && tgt >= 0
@@ -87,7 +113,7 @@ local build_reloc_csr(img: UnitImage) -> ([int], [int]) {
     a = gb(img.rel_atom, r);
     off = gb(img.rel_off, r);
     k = gb(img.rel_kind, r);
-    ks' = ks.push(a * 1073741824 + off * 32 + k);
+    ks' = ks.push(a * CSR_ATOM_STRIDE + off * CSR_OFF_STRIDE + k);
   }.ks;
   ord = argsort(keys);
   st = loop i {
@@ -105,21 +131,20 @@ local build_reloc_csr(img: UnitImage) -> ([int], [int]) {
 }
 
 local fnv_mix(h: int, v: int) -> int {
-  // Deterministic 61-bit FNV-1a-style mixing (stays strictly non-negative in signed i64).
-  x = bitXor(h, bitAnd(v, 2305843009213693951));
-  bitAnd(x * 1099511628211 + 1469598103934665603, 2305843009213693951)
+  x = bitXor(h, bitAnd(v, FNV_MASK_61));
+  bitAnd(x * FNV_PRIME_64 + FNV_OFFSET_64, FNV_MASK_61)
 }
 
 local norm_rel_tgt(img: UnitImage, canon: [int], owner: int, r: int) -> int {
   ext = gb(img.rel_ext, r);
   tgt = gb(img.rel_tgt, r);
-  if ext != TGT_ATOM { tgt } else if tgt == owner { -2 } else { gb(canon, tgt) }
+  if ext != TGT_ATOM { tgt } else if tgt == owner { REL_SELF_TGT } else { gb(canon, tgt) }
 }
 
 local atom_content_hash(img: UnitImage, ord: [int], pref: [int], canon: [int], a: int) -> int {
   sz = gb(img.atom_size, a);
   st_off = gb(img.atom_start, a);
-  h0 = fnv_mix(fnv_mix(fnv_mix(2166136261, sz), gb(img.atom_align, a)), gb(img.atom_wasm_type, a));
+  h0 = fnv_mix(fnv_mix(fnv_mix(FNV_SEED_32, sz), gb(img.atom_align, a)), gb(img.atom_wasm_type, a));
   h1 = loop i {
     initial .h = h0;
     while i < sz;
@@ -135,7 +160,7 @@ local atom_content_hash(img: UnitImage, ord: [int], pref: [int], canon: [int], a
     h' = fnv_mix(
       fnv_mix(
         fnv_mix(fnv_mix(h, gb(img.rel_off, r)), gb(img.rel_kind, r)),
-        gb(img.rel_ext, r) * 65536 + gb(img.rel_add, r),
+        gb(img.rel_ext, r) * REL_EXT_STRIDE + gb(img.rel_add, r),
       ),
       norm_rel_tgt(img, canon, a, r),
     );

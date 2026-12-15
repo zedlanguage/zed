@@ -7,19 +7,29 @@
 
 import link_bytes.{fill, gb, pad_to, push_str, push_u32_be, push_u64_be};
 
+import macho_consts.{
+  CS_ALIGN,
+  CS_EXECSEG_MAIN_BINARY,
+  CS_HASHTYPE_SHA256,
+  CS_PAGE_SHIFT,
+  CS_SHA256_LEN,
+  CS_SLOT_CODEDIRECTORY,
+  CS_SUPERBLOB_HDR_SIZE,
+};
+
 import sha256.{sha256_range};
 
-/// `CS_MAGIC_EMBEDDED_SIGNATURE`.
-CS_MAGIC_EMBEDDED_SIGNATURE = 4208856256;
+/// `CS_MAGIC_EMBEDDED_SIGNATURE` (`0xFADE0CC0`).
+CS_MAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0;
 
-/// `CS_MAGIC_CODEDIRECTORY`.
-CS_MAGIC_CODEDIRECTORY = 4208856066;
+/// `CS_MAGIC_CODEDIRECTORY` (`0xFADE0C02`).
+CS_MAGIC_CODEDIRECTORY = 0xFADE0C02;
 
-/// `CS_ADHOC | CS_LINKER_SIGNED`.
-CS_FLAGS_ADHOC_LINKER = 131074;
+/// `CS_ADHOC | CS_LINKER_SIGNED` (`0x00020002`).
+CS_FLAGS_ADHOC_LINKER = 0x00020002;
 
-/// Code-directory version with execute-segment fields (`0x20400`).
-CS_CD_VERSION = 132096;
+/// Code-directory version with execute-segment fields (`0x00020400`).
+CS_CD_VERSION = 0x00020400;
 
 /// Code page size (`2^12 = 4096` bytes).
 CS_PAGE = 4096;
@@ -39,8 +49,8 @@ codesign_slots(code_limit: int) -> int = (code_limit + CS_PAGE - 1) div CS_PAGE;
 /// - [code_limit]: Signature file offset.
 /// - [ident]: Code identifier.
 codesign_size(code_limit: int, ident: Utf8String) -> int {
-  raw = 20 + CD_HEADER + ident.byte_len + 1 + 32 * codesign_slots(code_limit);
-  (raw + 15) div 16 * 16
+  raw = CS_SUPERBLOB_HDR_SIZE + CD_HEADER + ident.byte_len + 1 + CS_SHA256_LEN * codesign_slots(code_limit);
+  (raw + CS_ALIGN - 1) div CS_ALIGN * CS_ALIGN
 }
 
 /// Whether `file[off..<off + len]` is entirely zero bytes.
@@ -70,7 +80,7 @@ codesign_page_hashes(file: [int], code_limit: int) -> [int] {
     h = if len == CS_PAGE && page_is_zero(file, off, len) then zero else sha256_range(file, off, len);
     out' = loop k {
       initial .o = out;
-      while k < 32;
+      while k < CS_SHA256_LEN;
       o' = o.push(gb(h, k));
     }.o;
   }.out
@@ -87,9 +97,12 @@ codesign_page_hashes(file: [int], code_limit: int) -> [int] {
 codesign_blob(file: [int], code_limit: int, ident: Utf8String, exec_base: int, exec_limit: int) -> [int] {
   slots = codesign_slots(code_limit);
   ident_len = ident.byte_len + 1;
-  cd_len = CD_HEADER + ident_len + 32 * slots;
-  sb0 = push_u32_be(push_u32_be(push_u32_be([], CS_MAGIC_EMBEDDED_SIGNATURE), 20 + cd_len), 1);
-  sb1 = push_u32_be(push_u32_be(sb0, 0), 20);
+  cd_len = CD_HEADER + ident_len + CS_SHA256_LEN * slots;
+  sb0 = push_u32_be(
+    push_u32_be(push_u32_be([], CS_MAGIC_EMBEDDED_SIGNATURE), CS_SUPERBLOB_HDR_SIZE + cd_len),
+    1,
+  );
+  sb1 = push_u32_be(push_u32_be(sb0, CS_SLOT_CODEDIRECTORY), CS_SUPERBLOB_HDR_SIZE);
   cd0 = push_u32_be(
     push_u32_be(push_u32_be(push_u32_be(sb1, CS_MAGIC_CODEDIRECTORY), cd_len), CS_CD_VERSION),
     CS_FLAGS_ADHOC_LINKER,
@@ -98,11 +111,9 @@ codesign_blob(file: [int], code_limit: int, ident: Utf8String, exec_base: int, e
     push_u32_be(push_u32_be(push_u32_be(push_u32_be(cd0, CD_HEADER + ident_len), CD_HEADER), 0), slots),
     code_limit,
   );
-  // hashSize = 32, hashType = CS_HASHTYPE_SHA256, platform = 0, pageSize = log2(4096), spare2 = 0.
-  cd2 = push_u32_be(cd1.push(32).push(2).push(0).push(12), 0);
-  // scatterOffset, teamOffset, spare3, codeLimit64, execSegBase, execSegLimit, execSegFlags = MAIN_BINARY.
+  cd2 = push_u32_be(cd1.push(CS_SHA256_LEN).push(CS_HASHTYPE_SHA256).push(0).push(CS_PAGE_SHIFT), 0);
   cd3 = push_u64_be(push_u32_be(push_u32_be(push_u32_be(cd2, 0), 0), 0), 0);
-  cd4 = push_u64_be(push_u64_be(push_u64_be(cd3, exec_base), exec_limit), 1);
+  cd4 = push_u64_be(push_u64_be(push_u64_be(cd3, exec_base), exec_limit), CS_EXECSEG_MAIN_BINARY);
   body = push_str(cd4, ident).push(0);
   hashes = codesign_page_hashes(file, code_limit);
   out = loop i {
@@ -110,5 +121,5 @@ codesign_blob(file: [int], code_limit: int, ident: Utf8String, exec_base: int, e
     while i < hashes.len;
     o' = o.push(gb(hashes, i));
   }.o;
-  pad_to(out, 16)
+  pad_to(out, CS_ALIGN)
 }

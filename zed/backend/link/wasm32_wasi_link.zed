@@ -9,7 +9,6 @@ import link_bytes.{
   align_up,
   append,
   append_range,
-  contains,
   fill,
   gb,
   patch_sleb5,
@@ -43,6 +42,43 @@ import unit_image.{
   ui_set_entry,
   ui_validate,
   unit_image_new,
+};
+
+import wasm_link_consts.{
+  I32_MIN,
+  I32_SIGN_BIT,
+  LEB5_WIDTH,
+  MASK_U32,
+  U32_MODULUS,
+  WASM_DATA_ACTIVE_MEM0,
+  WASM_EXT_FUNC,
+  WASM_EXT_MEMORY,
+  WASM_GLOBAL_MUT,
+  WASM_LIMIT_MIN_ONLY,
+  WASM_MAG0,
+  WASM_MAG1,
+  WASM_MAG2,
+  WASM_MAG3,
+  WASM_MAX_PAGES,
+  WASM_MIN_PAGES,
+  WASM_OP_CALL,
+  WASM_OP_DROP,
+  WASM_OP_END,
+  WASM_OP_I32_CONST,
+  WASM_SEC_CODE,
+  WASM_SEC_DATA,
+  WASM_SEC_EXPORT,
+  WASM_SEC_FUNC,
+  WASM_SEC_GLOBAL,
+  WASM_SEC_IMPORT,
+  WASM_SEC_MEMORY,
+  WASM_SEC_TYPE,
+  WASM_SIG_CLOCK_TIME_GET,
+  WASM_SIG_FD_WRITE,
+  WASM_SIG_PROC_EXIT,
+  WASM_TYPE_FUNC,
+  WASM_VAL_I32,
+  WASM_VERSION_1,
 };
 
 /// Base linear-memory address for static data (`64 KiB`, leaving `[0, 64 KiB)` for null guard + shadow
@@ -125,7 +161,7 @@ local patch_code_relocs(
       add = gb(img.rel_add, r);
       if kind == R_WASM_FUNC_IDX {
         fidx = if ext == TGT_IMPORT then gb(imp_fidx, tgt) else gb(atom_fidx, tgt);
-        if fidx < 0 || off + 5 > buf.len {
+        if fidx < 0 || off + LEB5_WIDTH > buf.len {
           ok' = false;
         } else {
           buf' = patch_uleb5(buf, off, fidx);
@@ -134,9 +170,9 @@ local patch_code_relocs(
         addr = gb(atom_addr, tgt) + add;
         if ext != TGT_ATOM
           || gb(img.atom_sect, tgt) == SEC_TEXT
-          || off + 5 > buf.len
-          || addr < -2147483648
-          || addr > 4294967295 {
+          || off + LEB5_WIDTH > buf.len
+          || addr < I32_MIN
+          || addr > MASK_U32 {
           ok' = false;
         } else {
           buf' = patch_sleb5(buf, off, addr);
@@ -175,8 +211,8 @@ local patch_data_relocs(
         || gb(img.atom_sect, tgt) == SEC_TEXT
         || pos < 0
         || pos + 4 > out.len
-        || target < -2147483648
-        || target > 4294967295 {
+        || target < I32_MIN
+        || target > MASK_U32 {
         ok' = false;
       } else {
         out' = patch_u32(out, pos, target);
@@ -257,32 +293,31 @@ local wasm_plan(img: UnitImage, gc: GcResult) -> WasmPlan | #linkError {
   b_base = align_up(d_base + da.size, 16);
   bs = ui_layout_section(img, gc, SEC_BSS, b_base, da.addr);
   mem_end = align_up(b_base + bs.size, WASM_PAGE_SIZE);
-  mem_pages = if mem_end < WASM_PAGE_SIZE * 2 then 2 else mem_end div WASM_PAGE_SIZE;
-  if !fns.ok || entry_fidx < 0 || gb(img.atom_wasm_type, img.entry) != 0 || mem_pages > 65536 {
+  mem_pages = if mem_end < WASM_PAGE_SIZE * WASM_MIN_PAGES then WASM_MIN_PAGES else mem_end
+    div WASM_PAGE_SIZE;
+  if !fns.ok || entry_fidx < 0 || gb(img.atom_wasm_type, img.entry) != 0 || mem_pages > WASM_MAX_PAGES {
     #linkError
   } else {
     match patch_data_relocs(img, SEC_RODATA, WASM_DATA_BASE, ro.bytes, gc.atom_live, bs.addr) {
       #linkError -> #linkError,
       ro_patched -> match patch_data_relocs(img, SEC_DATA, d_base, da.bytes, gc.atom_live, bs.addr) {
         #linkError -> #linkError,
-        da_patched -> {
-          match patch_all_bodies(img, fns.ids, fns.fmap, imps.fmap, bs.addr) {
-            #linkError -> #linkError,
-            fn_bodies -> WasmPlan(
-              type_keys: fns.tkeys,
-              imp_ids: imps.ids,
-              imp_tidx: imps.tidxs,
-              fn_ids: fns.ids,
-              fn_tidx: fns.tidxs,
-              fn_bodies:,
-              entry_fidx:,
-              ro_addr: WASM_DATA_BASE,
-              ro_bytes: ro_patched,
-              data_addr: d_base,
-              data_bytes: da_patched,
-              mem_pages:,
-            ),
-          }
+        da_patched -> match patch_all_bodies(img, fns.ids, fns.fmap, imps.fmap, bs.addr) {
+          #linkError -> #linkError,
+          fn_bodies -> WasmPlan(
+            type_keys: fns.tkeys,
+            imp_ids: imps.ids,
+            imp_tidx: imps.tidxs,
+            fn_ids: fns.ids,
+            fn_tidx: fns.tidxs,
+            fn_bodies:,
+            entry_fidx:,
+            ro_addr: WASM_DATA_BASE,
+            ro_bytes: ro_patched,
+            data_addr: d_base,
+            data_bytes: da_patched,
+            mem_pages:,
+          ),
         },
       },
     }
@@ -292,20 +327,17 @@ local wasm_plan(img: UnitImage, gc: GcResult) -> WasmPlan | #linkError {
 /// Emits Section 1 (Type), Section 2 (Import), Section 3 (Function), Section 5 (Memory), Section 6 (Global),
 /// Section 7 (Export), Section 10 (Code), and Section 11 (Data).
 local wasm_emit(img: UnitImage, p: WasmPlan) -> [int] {
-  // Magic `\0asm` + version `1`.
-  h0 = [0, 97, 115, 109, 1, 0, 0, 0];
-  // 1. Type section (`0x60 <n_params> [i32...] <n_results> [i32...]`).
+  h0 = [WASM_MAG0, WASM_MAG1, WASM_MAG2, WASM_MAG3, WASM_VERSION_1, 0, 0, 0];
   tsec = loop i {
     initial .b = push_uleb([], p.type_keys.len);
     while i < p.type_keys.len;
     k = gb(p.type_keys, i);
     np = k div 4;
     nr = k mod 4;
-    b1 = append(push_uleb(b.push(96), np), fill(np, 127));
-    b' = append(push_uleb(b1, nr), fill(nr, 127));
+    b1 = append(push_uleb(b.push(WASM_TYPE_FUNC), np), fill(np, WASM_VAL_I32));
+    b' = append(push_uleb(b1, nr), fill(nr, WASM_VAL_I32));
   }.b;
-  h1 = push_wasm_sec(h0, 1, tsec);
-  // 2. Import section (`wasi_snapshot_preview1`).
+  h1 = push_wasm_sec(h0, WASM_SEC_TYPE, tsec);
   h2 = if p.imp_ids.len == 0 { h1 } else {
     isec = loop i {
       initial .b = push_uleb([], p.imp_ids.len);
@@ -313,47 +345,53 @@ local wasm_emit(img: UnitImage, p: WasmPlan) -> [int] {
       iid = gb(p.imp_ids, i);
       nm = img.imp_name[iid] else #outOfBounds -> "";
       b1 = push_wasm_name(push_wasm_name(b, "wasi_snapshot_preview1"), nm);
-      b' = push_uleb(b1.push(0), gb(p.imp_tidx, i));
+      b' = push_uleb(b1.push(WASM_EXT_FUNC), gb(p.imp_tidx, i));
     }.b;
-    push_wasm_sec(h1, 2, isec)
+    push_wasm_sec(h1, WASM_SEC_IMPORT, isec)
   };
-  // 3. Function section.
   fsec = loop i {
     initial .b = push_uleb([], p.fn_tidx.len);
     while i < p.fn_tidx.len;
     b' = push_uleb(b, gb(p.fn_tidx, i));
   }.b;
-  h3 = push_wasm_sec(h2, 3, fsec);
-  // 5. Memory section (`1` memory, min = `mem_pages`).
-  h5 = push_wasm_sec(h3, 5, push_uleb([1, 0], p.mem_pages));
-  // 6. Global section (`$__stack_pointer`: mutable `i32` initialized to `WASM_DATA_BASE`).
-  gsec = push_sleb([1, 127, 1, 65], WASM_DATA_BASE).push(11);
-  h6 = push_wasm_sec(h5, 6, gsec);
-  // 7. Export section: `"memory"` + `"_start"`.
-  e0 = push_uleb(push_wasm_name([2], "memory").push(2), 0);
-  e1 = push_uleb(push_wasm_name(e0, "_start").push(0), p.entry_fidx);
-  h7 = push_wasm_sec(h6, 7, e1);
-  // 10. Code section (`uleb(body.len) || body`).
+  h3 = push_wasm_sec(h2, WASM_SEC_FUNC, fsec);
+  h5 = push_wasm_sec(h3, WASM_SEC_MEMORY, push_uleb([1, WASM_LIMIT_MIN_ONLY], p.mem_pages));
+  gsec = push_sleb([1, WASM_VAL_I32, WASM_GLOBAL_MUT, WASM_OP_I32_CONST], WASM_DATA_BASE).push(WASM_OP_END);
+  h6 = push_wasm_sec(h5, WASM_SEC_GLOBAL, gsec);
+  e0 = push_uleb(push_wasm_name([2], "memory").push(WASM_EXT_MEMORY), 0);
+  e1 = push_uleb(push_wasm_name(e0, "_start").push(WASM_EXT_FUNC), p.entry_fidx);
+  h7 = push_wasm_sec(h6, WASM_SEC_EXPORT, e1);
   csec = loop i {
     initial .b = push_uleb([], p.fn_bodies.len);
     while i < p.fn_bodies.len;
     body = p.fn_bodies[i] else #outOfBounds -> [];
     b' = append(push_uleb(b, body.len), body);
   }.b;
-  h10 = push_wasm_sec(h7, 10, csec);
-  // 11. Data section (active segments for non-empty `rodata` and `data`).
+  h10 = push_wasm_sec(h7, WASM_SEC_CODE, csec);
   n_segs = (if p.ro_bytes.len > 0 then 1 else 0) + (if p.data_bytes.len > 0 then 1 else 0);
   if n_segs == 0 { h10 } else {
     d0 = push_uleb([], n_segs);
-    ro_s = if p.ro_addr >= 2147483648 then p.ro_addr - 4294967296 else p.ro_addr;
-    da_s = if p.data_addr >= 2147483648 then p.data_addr - 4294967296 else p.data_addr;
+    ro_s = if p.ro_addr >= I32_SIGN_BIT then p.ro_addr - U32_MODULUS else p.ro_addr;
+    da_s = if p.data_addr >= I32_SIGN_BIT then p.data_addr - U32_MODULUS else p.data_addr;
     d1 = if p.ro_bytes.len > 0 {
-      append(push_uleb(push_sleb(d0.push(0).push(65), ro_s).push(11), p.ro_bytes.len), p.ro_bytes)
+      append(
+        push_uleb(
+          push_sleb(d0.push(WASM_DATA_ACTIVE_MEM0).push(WASM_OP_I32_CONST), ro_s).push(WASM_OP_END),
+          p.ro_bytes.len,
+        ),
+        p.ro_bytes,
+      )
     } else { d0 };
     d2 = if p.data_bytes.len > 0 {
-      append(push_uleb(push_sleb(d1.push(0).push(65), da_s).push(11), p.data_bytes.len), p.data_bytes)
+      append(
+        push_uleb(
+          push_sleb(d1.push(WASM_DATA_ACTIVE_MEM0).push(WASM_OP_I32_CONST), da_s).push(WASM_OP_END),
+          p.data_bytes.len,
+        ),
+        p.data_bytes,
+      )
     } else { d1 };
-    push_wasm_sec(h10, 11, d2)
+    push_wasm_sec(h10, WASM_SEC_DATA, d2)
   }
 }
 
@@ -378,58 +416,66 @@ wasm32_wasi_link(img: UnitImage) -> [int] | #linkError = match ui_validate(img) 
 /// its relocated `iov` pointer, calls `proc_exit(0)`, and includes a dead function swept by `--gc-sections`.
 demo_wasm32_wasi() -> UnitImage {
   msg = push_str([], "zed wasm32-wasi\n");
-  // `_start` body: 0 locals; i32.const 1 (stdout); i32.const iov (5B sleb @4); i32.const 1; i32.const
-  // nwritten (5B sleb @12); call fd_write (5B uleb @18); drop; i32.const 0; call proc_exit (5B uleb @27);
-  // end.
   start = [
     0,
-    65,
+    WASM_OP_I32_CONST,
     1,
-    65,
+    WASM_OP_I32_CONST,
     0,
     0,
     0,
     0,
     0,
-    65,
+    WASM_OP_I32_CONST,
     1,
-    65,
+    WASM_OP_I32_CONST,
     0,
     0,
     0,
     0,
     0,
-    16,
+    WASM_OP_CALL,
     0,
     0,
     0,
     0,
     0,
-    26,
-    65,
+    WASM_OP_DROP,
+    WASM_OP_I32_CONST,
     0,
-    16,
-    0,
-    0,
+    WASM_OP_CALL,
     0,
     0,
     0,
-    11,
+    0,
+    0,
+    WASM_OP_END,
   ];
-  // Dead function calling dead WASI `clock_time_get` (swept by `--gc-sections`).
-  dead_fn = [0, 65, 0, 65, 0, 65, 0, 16, 0, 0, 0, 0, 0, 26, 11];
-  // Atom 0: `_start` (`() -> ()`, type_key = 0); Atom 1: `msg` (rodata); Atom 2: `iov` (8 B: ptr, len); Atom
-  // 3: `nwritten` (4 B bss); Atom 4: `unused_fn` (`() -> ()`).
+  dead_fn = [
+    0,
+    WASM_OP_I32_CONST,
+    0,
+    WASM_OP_I32_CONST,
+    0,
+    WASM_OP_I32_CONST,
+    0,
+    WASM_OP_CALL,
+    0,
+    0,
+    0,
+    0,
+    0,
+    WASM_OP_DROP,
+    WASM_OP_END,
+  ];
   i0 = ui_add_atom(unit_image_new(#wasm32), "_start", SEC_TEXT, start, 1, 0);
   i1 = ui_add_atom(i0, "msg", SEC_RODATA, msg, 1, 0);
   i2 = ui_add_atom(i1, "iov", SEC_DATA, push_u32(push_u32([], 0), msg.len), 4, 0);
   i3 = ui_add_atom(i2, "nwritten", SEC_BSS, [0, 0, 0, 0], 4, 0);
   i4 = ui_add_atom(i3, "unused_fn", SEC_TEXT, dead_fn, 1, 0);
-  // Import 0: `fd_write(i32, i32, i32, i32) -> i32` (key = 4*4 + 1 = 17); Import 1: `proc_exit(i32) -> ()`
-  // (key = 1*4 + 0 = 4); Import 2: `clock_time_get(i32, i32, i32) -> i32` (key = 3*4 + 1 = 13, dead!).
-  im0 = ui_add_import(i4, LIB_WASI, "fd_write", 17);
-  im1 = ui_add_import(im0, LIB_WASI, "proc_exit", 4);
-  im2 = ui_add_import(im1, LIB_WASI, "clock_time_get", 13);
+  im0 = ui_add_import(i4, LIB_WASI, "fd_write", WASM_SIG_FD_WRITE);
+  im1 = ui_add_import(im0, LIB_WASI, "proc_exit", WASM_SIG_PROC_EXIT);
+  im2 = ui_add_import(im1, LIB_WASI, "clock_time_get", WASM_SIG_CLOCK_TIME_GET);
   r0 = ui_add_reloc(im2, 0, 4, R_WASM_MEM_ADDR, 2, TGT_ATOM, 0);
   r1 = ui_add_reloc(r0, 0, 12, R_WASM_MEM_ADDR, 3, TGT_ATOM, 0);
   r2 = ui_add_reloc(r1, 0, 18, R_WASM_FUNC_IDX, 0, TGT_IMPORT, 0);

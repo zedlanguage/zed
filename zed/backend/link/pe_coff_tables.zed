@@ -1,6 +1,7 @@
-//! PE32+/COFF auxiliary table synthesis for the built-in Windows linker: Import Directory Table / ILT / IAT /
-//! Hint-Name entries for the standard OS DLLs, x64 `UNWIND_INFO` and ARM64 `.xdata` records, address-sorted
-//! `RUNTIME_FUNCTION` `.pdata`, `IMAGE_REL_BASED_DIR64` `.reloc` blocks, and the PE image checksum.
+//! PE32+/COFF auxiliary table synthesis for the built-in Windows linker: DOS stub, section headers, Import
+//! Directory Table / ILT / IAT / Hint-Name entries for the standard OS DLLs, x64 `UNWIND_INFO` and ARM64
+//! `.xdata` records, address-sorted `RUNTIME_FUNCTION` `.pdata`, `IMAGE_REL_BASED_DIR64` `.reloc` blocks, and
+//! the PE image checksum.
 //!
 //! Pure module (`PortCaps = []`).
 
@@ -13,13 +14,88 @@ import link_bytes.{
   pad_len,
   pad_to,
   push_cstr,
+  push_fixed_str,
+  push_str,
   push_u16,
   push_u32,
   push_u64,
   read_u16,
 };
 
+import pe_consts.{
+  DOS_LFANEW_OFF,
+  DOS_MAGIC_M,
+  DOS_MAGIC_Z,
+  IMAGE_REL_BASED_DIR64_HI,
+  PE_IDT_ENTRY_SIZE,
+  PE_LFANEW,
+  PE_RELOC_PAGE_SIZE,
+  PE_SHDR_NAME_LEN,
+  UWOP_ALLOC_LARGE,
+  UWOP_ALLOC_LARGE_32,
+  UWOP_ALLOC_SMALL,
+  UWOP_PUSH_RBP,
+  UW_A64_ALLOC_L,
+  UW_A64_ALLOC_M_BASE,
+  UW_A64_ALLOC_M_MAX,
+  UW_A64_ALLOC_S_MAX,
+  UW_A64_CODE_WORDS_SHIFT,
+  UW_A64_END,
+  UW_A64_EPILOG_IDX_SHIFT,
+  UW_A64_EXTRA_MAX,
+  UW_A64_FN_LEN_MAX,
+  UW_A64_NOP,
+  UW_A64_SAVE_FPLR_X1,
+  UW_A64_SET_FP,
+  UW_A64_SINGLE_EPILOG_SHIFT,
+  UW_X64_ALLOC_LARGE16_MAX,
+  UW_X64_ALLOC_SMALL_MAX,
+  UW_X64_FRAME_MAX,
+  UW_X64_VERSION,
+};
+
 import unit_image.{GcResult, ImportOrder, LIB_KERNEL32, LIB_NTDLL, UnitImage, lib_name};
+
+import wasm_link_consts.{MASK_U16, MASK_U8};
+
+/// Emits the 128-byte DOS header (`MZ`, `e_lfanew = 0x80`) and classic real-mode stub.
+pe_dos_header() -> [int] {
+  dos0 = pad_len(
+    push_u16(push_u16(push_u16(push_u16(push_u16([DOS_MAGIC_M, DOS_MAGIC_Z], 144), 3), 0), 4), 0),
+    DOS_LFANEW_OFF,
+  );
+  stub = [0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21];
+  pad_len(
+    push_str(append(push_u32(dos0, PE_LFANEW), stub), "This program cannot be run in DOS mode.\r\r\n$"),
+    PE_LFANEW,
+  )
+}
+
+/// Appends one 40-byte PE/COFF section header (`IMAGE_SECTION_HEADER`).
+///
+/// ## Params
+/// - [buf]: Output buffer.
+/// - [name]: Section name (`<= 8` bytes).
+/// - [vsize]: `VirtualSize`.
+/// - [rva]: `VirtualAddress`.
+/// - [raw_size]: `SizeOfRawData`.
+/// - [raw_off]: `PointerToRawData`.
+/// - [flags]: `Characteristics`.
+pe_shdr(
+  buf: [int],
+  name: Utf8String,
+  vsize: int,
+  rva: int,
+  raw_size: int,
+  raw_off: int,
+  flags: int,
+) -> [int] {
+  b0 = push_u32(
+    push_u32(push_u32(push_u32(push_fixed_str(buf, name, PE_SHDR_NAME_LEN), vsize), rva), raw_size),
+    raw_off,
+  );
+  push_u32(push_u32(push_u32(push_u32(b0, 0), 0), 0), flags)
+}
 
 /// Import tables laid out inside `.rdata` at a known RVA.
 ///
@@ -33,10 +109,6 @@ import unit_image.{GcResult, ImportOrder, LIB_KERNEL32, LIB_NTDLL, UnitImage, li
 struct ImportTables { slot_index: [int], entries: int, idt: [int], ilt: [int], iat: [int], names: [int] }
 
 /// DLL group ordinal per live-import rank (imports are pre-sorted by library).
-///
-/// ## Params
-/// - [img]: Image.
-/// - [io]: Live import order.
 local dll_groups(img: UnitImage, io: ImportOrder) -> [int] = loop k {
   initial .g: [int] = [];
   initial cur = 0;
@@ -65,7 +137,7 @@ pe_import_tables(img: UnitImage, io: ImportOrder, iat_rva: int, idt_rva: int) ->
     while k < n;
     s' = s.push(k + gb(groups, k));
   }.s;
-  idt_pad = align_up(idt_rva + 20 * (ng + 1), 8) - idt_rva;
+  idt_pad = align_up(idt_rva + PE_IDT_ENTRY_SIZE * (ng + 1), 8) - idt_rva;
   ilt_rva = idt_rva + idt_pad;
   hn_rva = ilt_rva + 8 * entries;
   hn = loop k {
@@ -104,10 +176,7 @@ pe_import_tables(img: UnitImage, io: ImportOrder, iat_rva: int, idt_rva: int) ->
       f' = q + 1;
     }.f;
     slot = gb(slot_index, first);
-    d' = if g == ng then append(
-      d,
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    ) else push_u32(
+    d' = if g == ng then append(d, fill(PE_IDT_ENTRY_SIZE, 0)) else push_u32(
       push_u32(push_u32(push_u32(push_u32(d, ilt_rva + 8 * slot), 0), 0), hn_rva + gb(dll.offs, g)),
       iat_rva + 8 * slot,
     );
@@ -122,11 +191,16 @@ pe_import_tables(img: UnitImage, io: ImportOrder, iat_rva: int, idt_rva: int) ->
 /// - [frame]: Stack allocation after the optional `push rbp`.
 /// - [fp]: `1` when the prologue begins with `push rbp`.
 pe_unwind_x64(prolog: int, frame: int, fp: int) -> [int] {
-  alloc = if frame <= 0 then [] else if frame <= 128 then [prolog, 2 + 16 * ((frame - 8) div 8)] else if frame
-    <= 524280 then push_u16([prolog, 1], frame div 8) else push_u32([prolog, 17], frame);
-  codes = append(alloc, if fp == 1 then [1, 80] else []);
+  alloc = if frame <= 0 then [] else if frame <= UW_X64_ALLOC_SMALL_MAX then [
+    prolog,
+    UWOP_ALLOC_SMALL + 16 * ((frame - 8) div 8),
+  ] else if frame <= UW_X64_ALLOC_LARGE16_MAX then push_u16(
+    [prolog, UWOP_ALLOC_LARGE],
+    frame div 8,
+  ) else push_u32([prolog, UWOP_ALLOC_LARGE_32], frame);
+  codes = append(alloc, if fp == 1 then [1, UWOP_PUSH_RBP] else []);
   ncodes = codes.len div 2;
-  pad_to(append([1, prolog, ncodes, 0], codes), 4)
+  pad_to(append([UW_X64_VERSION, prolog, ncodes, 0], codes), 4)
 }
 
 /// ARM64 `.xdata` record (`E = 1` single epilogue reusing the prologue codes from index `1`).
@@ -138,15 +212,18 @@ pe_unwind_x64(prolog: int, frame: int, fp: int) -> [int] {
 pe_unwind_arm64(fn_len: int, frame: int, fp: int) -> [int] {
   extra = frame - (if fp == 1 then 16 else 0);
   q = extra div 16;
-  c0 = if extra <= 0 then [] else if q < 32 then [q] else if q < 2048 then [
-    192 + shr(q, 8),
-    bitAnd(q, 255),
-  ] else [224, bitAnd(shr(q, 16), 255), bitAnd(shr(q, 8), 255), bitAnd(q, 255)];
-  raw = append(c0, if fp == 1 then [225, 129, 228] else [228]);
+  c0 = if extra <= 0 then [] else if q < UW_A64_ALLOC_S_MAX then [q] else if q < UW_A64_ALLOC_M_MAX then [
+    UW_A64_ALLOC_M_BASE + shr(q, 8),
+    bitAnd(q, MASK_U8),
+  ] else [UW_A64_ALLOC_L, bitAnd(shr(q, 16), MASK_U8), bitAnd(shr(q, 8), MASK_U8), bitAnd(q, MASK_U8)];
+  raw = append(c0, if fp == 1 then [UW_A64_SET_FP, UW_A64_SAVE_FPLR_X1, UW_A64_END] else [UW_A64_END]);
   rem = raw.len mod 4;
-  codes = if rem == 0 then raw else append(raw, fill(4 - rem, 227));
+  codes = if rem == 0 then raw else append(raw, fill(4 - rem, UW_A64_NOP));
   ep_idx = if fp == 1 then c0.len else 0;
-  hdr = fn_len div 4 + shl(1, 21) + shl(ep_idx, 22) + shl(codes.len div 4, 27);
+  hdr = fn_len div 4
+    + shl(1, UW_A64_SINGLE_EPILOG_SHIFT)
+    + shl(ep_idx, UW_A64_EPILOG_IDX_SHIFT)
+    + shl(codes.len div 4, UW_A64_CODE_WORDS_SHIFT);
   append(push_u32([], hdr), codes)
 }
 
@@ -178,17 +255,18 @@ pe_base_relocs(rvas: [int]) -> [int] {
     initial .out: [int] = [];
     initial pos = 0;
     while pos < perm.len && step < perm.len;
-    page = gb(rvas, gb(perm, pos)) div 4096 * 4096;
+    page = gb(rvas, gb(perm, pos)) div PE_RELOC_PAGE_SIZE * PE_RELOC_PAGE_SIZE;
     cnt = loop j {
       initial .c = 0;
-      while pos + j < perm.len && gb(rvas, gb(perm, pos + j)) div 4096 * 4096 == page;
+      while pos + j < perm.len
+        && gb(rvas, gb(perm, pos + j)) div PE_RELOC_PAGE_SIZE * PE_RELOC_PAGE_SIZE == page;
       c' = c + 1;
     }.c;
     padded = cnt + cnt mod 2;
     out' = loop j {
       initial .b = push_u32(push_u32(out, page), 8 + 2 * padded);
       while j < padded;
-      b' = push_u16(b, if j < cnt then 40960 + gb(rvas, gb(perm, pos + j)) - page else 0);
+      b' = push_u16(b, if j < cnt then IMAGE_REL_BASED_DIR64_HI + gb(rvas, gb(perm, pos + j)) - page else 0);
     }.b;
     pos' = pos + cnt;
   }.out
@@ -203,9 +281,9 @@ pe_checksum(file: [int]) -> int {
     initial .s = 0;
     while i * 2 < file.len;
     t = s + read_u16(file, i * 2);
-    s' = bitAnd(t, 65535) + shr(t, 16);
+    s' = bitAnd(t, MASK_U16) + shr(t, 16);
   }.s;
-  bitAnd(folded, 65535) + file.len
+  bitAnd(folded, MASK_U16) + file.len
 }
 
 /// Verifies every live import targets a standard Windows OS DLL (`kernel32`..`ntdll`) with a non-empty name.
@@ -241,18 +319,18 @@ pe_unwind_valid(img: UnitImage, gc: GcResult) -> bool = loop u {
       min_f = if fp == 1 then 16 else 0;
       ok' = (fp == 0 || fp == 1)
         && sz > 0
-        && sz <= 1048572
+        && sz <= UW_A64_FN_LEN_MAX
         && bitAnd(sz, 3) == 0
         && frame >= min_f
-        && frame - min_f < 268435456
+        && frame - min_f < UW_A64_EXTRA_MAX
         && bitAnd(frame, 15) == 0;
     } else {
       ok' = (fp == 0 || fp == 1)
         && prolog >= 0
-        && prolog <= 255
+        && prolog <= MASK_U8
         && (fp == 0 && frame == 0 || prolog >= 1)
         && frame >= 0
-        && frame <= 4294967288
+        && frame <= UW_X64_FRAME_MAX
         && (frame == 0 || frame >= 8 && bitAnd(frame, 7) == 0);
     };
   };

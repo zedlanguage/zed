@@ -1,0 +1,179 @@
+//! Shared ELF64 format constants: identification bytes, header/table sizes and field offsets, object/machine
+//! types, program/section header types and flags, and dynamic tags.
+//!
+//! Pure constant module (`PortCaps = []`) consumed by `elf64_link.zed` and `ctor_audit.zed`.
+
+/// ELF magic byte 0 (`0x7F`).
+ELF_MAG0 = 0x7F;
+
+/// ELF magic byte 1 (`'E'`).
+ELF_MAG1 = 0x45;
+
+/// ELF magic byte 2 (`'L'`).
+ELF_MAG2 = 0x4C;
+
+/// ELF magic byte 3 (`'F'`).
+ELF_MAG3 = 0x46;
+
+/// `e_ident[EI_CLASS]` index.
+EI_CLASS = 4;
+
+/// `e_ident[EI_DATA]` index.
+EI_DATA = 5;
+
+/// 64-bit ELF class (`ELFCLASS64`).
+ELFCLASS64 = 2;
+
+/// Little-endian two's-complement data encoding (`ELFDATA2LSB`).
+ELFDATA2LSB = 1;
+
+/// Big-endian two's-complement data encoding (`ELFDATA2MSB`).
+ELFDATA2MSB = 2;
+
+/// Current ELF version (`EV_CURRENT`).
+EV_CURRENT = 1;
+
+/// UNIX System V ABI (`ELFOSABI_SYSV`).
+ELFOSABI_SYSV = 0;
+
+/// Size of `Elf64_Ehdr` in bytes.
+ELF64_EHDR_SIZE = 64;
+
+/// Size of `Elf64_Phdr` in bytes.
+ELF64_PHDR_SIZE = 56;
+
+/// Size of `Elf64_Shdr` in bytes.
+ELF64_SHDR_SIZE = 64;
+
+/// Size of one `Elf64_Dyn` entry in bytes.
+ELF64_DYN_SIZE = 16;
+
+/// Byte offset of `e_shoff` inside `Elf64_Ehdr`.
+ELF64_EHDR_SHOFF_OFF = 40;
+
+/// Byte offset of `e_shentsize` inside `Elf64_Ehdr`.
+ELF64_EHDR_SHENTSIZE_OFF = 58;
+
+/// Byte offset of `e_shnum` inside `Elf64_Ehdr`.
+ELF64_EHDR_SHNUM_OFF = 60;
+
+/// Byte offset of `e_shstrndx` inside `Elf64_Ehdr`.
+ELF64_EHDR_SHSTRNDX_OFF = 62;
+
+/// Byte offset of `sh_type` inside `Elf64_Shdr`.
+ELF64_SHDR_TYPE_OFF = 4;
+
+/// Byte offset of `sh_offset` inside `Elf64_Shdr`.
+ELF64_SHDR_OFFSET_OFF = 24;
+
+/// Byte offset of `sh_size` inside `Elf64_Shdr`.
+ELF64_SHDR_SIZE_OFF = 32;
+
+/// Byte offset of `d_val` inside `Elf64_Dyn`.
+ELF64_DYN_VAL_OFF = 8;
+
+/// Executable file type (`ET_EXEC`).
+ET_EXEC = 2;
+
+/// AMD x86-64 architecture (`EM_X86_64`).
+EM_X86_64 = 62;
+
+/// ARM AArch64 architecture (`EM_AARCH64`).
+EM_AARCH64 = 183;
+
+/// Loadable program segment (`PT_LOAD`).
+PT_LOAD = 1;
+
+/// GNU stack permissions segment (`PT_GNU_STACK = 0x6474E551`).
+PT_GNU_STACK = 0x6474E551;
+
+/// Segment permission: readable (`PF_R`).
+PF_R = 4;
+
+/// Segment permission: readable + executable (`PF_R | PF_X`).
+PF_RX = 5;
+
+/// Segment permission: readable + writable (`PF_R | PF_W`).
+PF_RW = 6;
+
+/// Inactive section header (`SHT_NULL`).
+SHT_NULL = 0;
+
+/// Program-defined section (`SHT_PROGBITS`).
+SHT_PROGBITS = 1;
+
+/// String table section (`SHT_STRTAB`).
+SHT_STRTAB = 3;
+
+/// Dynamic linking table section (`SHT_DYNAMIC`).
+SHT_DYNAMIC = 6;
+
+/// Zero-initialized section (`SHT_NOBITS`).
+SHT_NOBITS = 8;
+
+/// Static constructor pointer array (`SHT_INIT_ARRAY`).
+SHT_INIT_ARRAY = 14;
+
+/// Static destructor pointer array (`SHT_FINI_ARRAY`).
+SHT_FINI_ARRAY = 15;
+
+/// Pre-initialization constructor array (`SHT_PREINIT_ARRAY`).
+SHT_PREINIT_ARRAY = 16;
+
+/// Section flag: occupies memory during execution (`SHF_ALLOC`).
+SHF_ALLOC = 2;
+
+/// Section flag: writable + allocated (`SHF_WRITE | SHF_ALLOC`).
+SHF_ALLOC_WRITE = 3;
+
+/// Section flag: allocated + executable (`SHF_ALLOC | SHF_EXECINSTR`).
+SHF_ALLOC_EXEC = 6;
+
+/// Dynamic table terminator (`DT_NULL`).
+DT_NULL = 0;
+
+/// Dynamic entry: initialization function address (`DT_INIT`).
+DT_INIT = 12;
+
+/// Dynamic entry: termination function address (`DT_FINI`).
+DT_FINI = 13;
+
+/// Dynamic entry: initialization array address (`DT_INIT_ARRAY`).
+DT_INIT_ARRAY = 25;
+
+/// Dynamic entry: termination array address (`DT_FINI_ARRAY`).
+DT_FINI_ARRAY = 26;
+
+/// Dynamic entry: pre-initialization array address (`DT_PREINIT_ARRAY`).
+DT_PREINIT_ARRAY = 32;
+
+/// Segment page alignment on `x86_64-linux` (`4 KiB`).
+ELF_PAGE_X64 = 4096;
+
+/// Segment page alignment on `aarch64-linux` (`64 KiB`).
+ELF_PAGE_A64 = 65536;
+
+/// Number of program headers emitted by `elf64_link` (`.text`, `.rodata`, `.data`+`.bss`, `PT_GNU_STACK`).
+ELF_PHDR_COUNT = 4;
+
+/// Number of section headers emitted by `elf64_link` (null, `.text`, `.rodata`, `.data`, `.bss`,
+/// `.shstrtab`).
+ELF_SHDR_COUNT = 6;
+
+/// Section-header string-table index in `elf64_link`.
+ELF_SHSTRNDX = 5;
+
+/// Offset of `".text"` in the `elf64_link` `.shstrtab`.
+ELF_SHSTR_TEXT = 1;
+
+/// Offset of `".rodata"` in the `elf64_link` `.shstrtab`.
+ELF_SHSTR_RODATA = 7;
+
+/// Offset of `".data"` in the `elf64_link` `.shstrtab`.
+ELF_SHSTR_DATA = 15;
+
+/// Offset of `".bss"` in the `elf64_link` `.shstrtab`.
+ELF_SHSTR_BSS = 21;
+
+/// Offset of `".shstrtab"` in the `elf64_link` `.shstrtab`.
+ELF_SHSTR_SHSTRTAB = 26;
