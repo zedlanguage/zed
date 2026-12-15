@@ -232,8 +232,57 @@ fn emit_fast_math_call<M: Module>(
     convert_repr(&mut fl.builder, SsaVal::F64(res), out_repr)
 }
 
-/// Attempts to lower a direct call to prelude `exp`/`sin`/`cos`/`log` into a
-/// direct unboxed `f64 -> f64` C-ABI fast call (`zed_rt_math_*_f64`).
+fn resolve_const_f64(zir: &ZirModule, vid: ValueId) -> Option<f64> {
+    let zed_zir::ValueOrigin::NodeOutput { node, .. } = zir.values.get(vid)?.origin else {
+        return None;
+    };
+    let NodeKind::Const(cid) = zir.nodes.get(node)?.kind else {
+        return None;
+    };
+    match zir.const_val(cid)? {
+        ConstVal::F64(f) => Some(f.get()),
+        _ => None,
+    }
+}
+
+/// Recognizes an inlined 2-argument prelude Cody-Waite trig call
+/// `alg_trig_cw(x, 0.0)` (`Sin`) or `alg_trig_cw(x, 1.0)` (`Cos`).
+pub(crate) fn classify_prelude_trig_cw_call(
+    zir: &ZirModule,
+    fid: FuncId,
+    selector_vid: ValueId,
+) -> Option<FastMathOp> {
+    let fdef = zir.funcs.get(fid)?;
+    let reg = zir.regions.get(fdef.body)?;
+    if reg.params.len() != 2 || reg.results.len() != 1 {
+        return None;
+    }
+    let is_f64 = |v: ValueId| zir.edge_fact(v).is_some_and(|f| f.ty == ZirType::F64);
+    if !is_f64(reg.params[0]) || !is_f64(reg.params[1]) || !is_f64(reg.results[0]) {
+        return None;
+    }
+    let sel = resolve_const_f64(zir, selector_vid)?;
+    let op = if sel.to_bits() == 0.0f64.to_bits() {
+        FastMathOp::Sin
+    } else if sel.to_bits() == 1.0f64.to_bits() {
+        FastMathOp::Cos
+    } else {
+        return None;
+    };
+    let scan = scan_func_shape(zir, fdef.body);
+    let cw_ok = [
+        1.570_796_310_901_641_8,
+        1.589_325_471_229_585_7e-8,
+        6.123_233_932_053_594e-17,
+    ]
+    .iter()
+    .all(|&v| has_f64(&scan, v));
+    cw_ok.then_some(op)
+}
+
+/// Attempts to lower a direct call to prelude `exp`/`sin`/`cos`/`log` (or an
+/// inlined `alg_trig_cw(x, 0.0|1.0)`) into a direct unboxed `f64 -> f64` C-ABI
+/// fast call (`zed_rt_math_*_f64`).
 pub(crate) fn try_emit_fast_math_apply<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     nid: NodeId,
@@ -241,7 +290,7 @@ pub(crate) fn try_emit_fast_math_apply<M: Module>(
     inputs: &[ValueId],
     outputs: &[ValueId],
 ) -> Result<Option<Vec<SsaVal>>, CodegenError> {
-    if inputs.len() != 1 {
+    if inputs.len() != 1 && inputs.len() != 2 {
         return Ok(None);
     }
     let caller_fid = fl.mctx.ext.active_func_id;
@@ -250,7 +299,12 @@ pub(crate) fn try_emit_fast_math_apply<M: Module>(
     {
         return Ok(None);
     }
-    let Some(op) = classify_prelude_math_func(fl.mctx.zir, callee_fid) else {
+    let op = if inputs.len() == 1 {
+        classify_prelude_math_func(fl.mctx.zir, callee_fid)
+    } else {
+        classify_prelude_trig_cw_call(fl.mctx.zir, callee_fid, inputs[1])
+    };
+    let Some(op) = op else {
         return Ok(None);
     };
     let out_repr = outputs

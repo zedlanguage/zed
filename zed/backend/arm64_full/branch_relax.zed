@@ -9,31 +9,31 @@ import encode_ext.{bf, enc_ctrl_fields, in_signed, ok_r, sbf};
 import isa_tiers.{gi, set_i};
 
 /// Item kind: literal 32-bit instruction words stored in `raw_words` (`arg0 = count`, `arg1 = start`).
-A64_ITEM_WORDS: int = 0;
+A64_ITEM_WORDS = 0;
 
 /// Item kind: symbolic/NOP instruction span (`arg0 = word_count`, byte size `arg0 * 4`).
-A64_ITEM_PAD: int = 1;
+A64_ITEM_PAD = 1;
 
 /// Item kind: branch target label (`arg0 = label_id`).
-A64_ITEM_LABEL: int = 2;
+A64_ITEM_LABEL = 2;
 
 /// Item kind: unconditional `B imm26` (`arg0 = label_id`).
-A64_BR_B: int = 3;
+A64_BR_B = 3;
 
 /// Item kind: conditional `B.cond imm19` (`arg0 = label_id`, `arg1 = cond 0..=13`).
-A64_BR_BCOND: int = 4;
+A64_BR_BCOND = 4;
 
 /// Item kind: `CBZ Xt, imm19` (`arg0 = label_id`, `arg1 = reg 0..=31`).
-A64_BR_CBZ: int = 5;
+A64_BR_CBZ = 5;
 
 /// Item kind: `CBNZ Xt, imm19` (`arg0 = label_id`, `arg1 = reg 0..=31`).
-A64_BR_CBNZ: int = 6;
+A64_BR_CBNZ = 6;
 
 /// Item kind: `TBZ Xt, #bit, imm14` (`arg0 = label_id`, `arg1 = reg 0..=31`, `arg2 = bit 0..=63`).
-A64_BR_TBZ: int = 7;
+A64_BR_TBZ = 7;
 
 /// Item kind: `TBNZ Xt, #bit, imm14` (`arg0 = label_id`, `arg1 = reg 0..=31`, `arg2 = bit 0..=63`).
-A64_BR_TBNZ: int = 8;
+A64_BR_TBNZ = 8;
 
 /// Input instruction/label/branch stream for AArch64 relaxation.
 struct A64BranchBuf { kinds: [int], arg0: [int], arg1: [int], arg2: [int], raw_words: [int], num_labels: int }

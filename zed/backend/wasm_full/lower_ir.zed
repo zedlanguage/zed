@@ -5,6 +5,17 @@
 //! `i32`/`i64`/`f64`, structured `Gamma`/`Theta` control flow, `call`/`return_call` tail calls, dense
 //! `br_table` switches, `@cryptosafe` branchless `select`, and WasmGC heap operations.
 
+import consts.{
+  WASM_BLOCK_VOID,
+  WASM_OP_I64_CLZ,
+  WASM_OP_I64_CTZ,
+  WASM_OP_I64_POPCNT,
+  WASM_OP_I64_ROTL,
+  WASM_OP_I64_ROTR,
+  WASM_VAL_I32,
+  WASM_VAL_V128,
+};
+
 import leb128.{hex_byte_at};
 
 /// Structured fail-closed lowering failure atoms returned by `lower_zir_module`.
@@ -441,18 +452,21 @@ ZIR_I64_ROTL = 95;
 ZIR_I64_ROTR = 96;
 
 /// Maps zero-operand arithmetic/comparison/bitmanip Low-ZIR opcodes (`10..=52`, `92..=96`) to Wasm bytes.
-map_simple_core_op(op: int) -> int = if op == ZIR_I64_CLZ { 121 } else if op == ZIR_I64_CTZ { 122 } else if op
-  == ZIR_I64_POPCNT { 123 } else if op == ZIR_I64_ROTL { 137 } else if op == ZIR_I64_ROTR { 138 } else if op
-  < 10
-  || op > 52 { -1 } else {
+map_simple_core_op(op: int) -> int = if op == ZIR_I64_CLZ { WASM_OP_I64_CLZ } else if op == ZIR_I64_CTZ {
+  WASM_OP_I64_CTZ
+} else if op == ZIR_I64_POPCNT { WASM_OP_I64_POPCNT } else if op == ZIR_I64_ROTL {
+  WASM_OP_I64_ROTL
+} else if op == ZIR_I64_ROTR { WASM_OP_I64_ROTR } else if op < ZIR_I64_ADD || op > ZIR_I64_TRUNC_F64_S {
+  -1
+} else {
   hex_byte_at(
     "7c7d7e7f81838485868788505152535557596a6b6c7172747648494e4645a7acada0a1a2a39f636564b9b0",
-    op - 10,
+    op - ZIR_I64_ADD,
   )
 };
 
 /// Returns `true` iff [bt] is a valid core WebAssembly block result type (`void`, `v128`, `f64..i32`).
-is_valid_block_type(bt: int) -> bool = bt == 64 || bt >= 123 && bt <= 127;
+is_valid_block_type(bt: int) -> bool = bt == WASM_BLOCK_VOID || bt >= WASM_VAL_V128 && bt <= WASM_VAL_I32;
 
 /// Validates standard Zed WasmGC type/field indices (`0=$ZedPair(2)`, `1=$ZedArrI64`, `2=$ZedArrU8`).
 is_valid_gc_op_args(op: int, a0: int, a1: int) -> bool = if a0 < 0 || a1 < 0 { false } else if op

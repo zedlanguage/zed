@@ -96,11 +96,11 @@ import r8_probes.{bench_validate_dom_cfg, prog_bench_comb_cfg, prog_bench_diamon
 
 import regalloc.{RegAllocResult, arm64_regalloc_cfg};
 
-local A64_SAMPLE_OP_COUNT: int = A64_OP_NOP + 1;
+local A64_SAMPLE_OP_COUNT = A64_OP_NOP + 1;
 
-local ELF_EM_AARCH64: int = 183;
+local ELF_EM_AARCH64 = 183;
 
-local MACHO_MAGIC_B0: int = 207;
+local MACHO_MAGIC_B0 = 207;
 
 /// Returns a canonical representative `ArmInst` for low opcodes (`A64_OP_ADD_IMM..=A64_OP_LDP_OFF`).
 local sample_inst_lo(op: int) -> ArmInst {

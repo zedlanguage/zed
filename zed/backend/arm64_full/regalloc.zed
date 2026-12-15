@@ -43,15 +43,15 @@ import ir_consts.{
 
 import isa_tiers.{fill_i, gi, set_i};
 
-local GPR_CALLEE_COUNT: int = 10;
+local GPR_CALLEE_COUNT = 10;
 
-local GPR_CALLER_BASE: int = 9;
+local GPR_CALLER_BASE = 9;
 
-local FP_CALLEE_COUNT: int = 8;
+local FP_CALLEE_COUNT = 8;
 
-local FP_CALLER_BASE: int = 16;
+local FP_CALLER_BASE = 16;
 
-local STACK_ALIGN_MASK: int = 15;
+local STACK_ALIGN_MASK = 15;
 
 /// Maps a GPR allocator slot (`0..=16`) to its physical AArch64 GPR number (`x19..x28`, `x9..x15`).
 ///

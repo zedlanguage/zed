@@ -406,12 +406,6 @@ pub(crate) fn classify_calls(
     val_flow: &[ValFlow],
     escaped: &[bool],
 ) -> (Vec<Option<ContifySkipReason>>, Vec<TailCallSite>) {
-    if !module.ddg_ranks.is_empty() {
-        return (
-            vec![Some(ContifySkipReason::ScopeConflict); lambdas.len()],
-            Vec::new(),
-        );
-    }
     let mut skip_reason = vec![None; lambdas.len()];
     for (i, &esc) in escaped.iter().enumerate() {
         if esc {
