@@ -1,11 +1,12 @@
 /* Minimal standalone C99 runtime shim for self-compiled Zed `stage2`/`stage3` executables.
  * Zero Rust runtime, zero Cranelift, zero non-determinism.
- * Provides: chunked bump arena, persistent 32-way bitmapped vector trie (`[T]`),
+ * Provides: deterministic BiBOP mark-sweep GC, persistent 8-way vector trie (`[T]`),
  * persistent AVL tree (`Map`/`Set`), inline UTF-8 strings & `Bytes`, and POSIX CLI/FS I/O. */
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
 #include <fcntl.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,34 +16,318 @@
 
 typedef struct S1Word { int64_t tag; int64_t val; } S1Word;
 
-/* --- 1. Chunked Deterministic Bump Arena (clean `atexit` teardown) --- */
-#define S1_SLAB_BYTES (32u * 1024u * 1024u)
+/* --- 1. Deterministic Non-Moving BiBOP Conservative Mark-Sweep GC --- */
+#define S1_BLK_SHIFT 16u
+#define S1_BLK_SIZE  (1u << S1_BLK_SHIFT)
+#define S1_BLK_MASK  (~(uintptr_t)(S1_BLK_SIZE - 1u))
+#define S1_BLK_HDR   1280u
+#define S1_GC_NCLS   14u
+#define S1_GC_MIN_THRESH (64u * 1024u * 1024u)
 
-typedef struct S1Slab { struct S1Slab *prev; size_t cap; size_t used; uint64_t data[]; } S1Slab;
-static S1Slab *g_slab = NULL;
+static const uint16_t k_s1_cls_sz[S1_GC_NCLS] = {
+    16, 24, 32, 40, 48, 64, 72, 96, 128, 160, 192, 256, 384, 512
+};
+
+typedef struct S1GcBlk {
+    struct S1GcBlk *next;
+    uint16_t obj_size;
+    uint16_t cap;
+    uint8_t cls;
+    uint8_t no_scan;
+    uint16_t pad;
+    uint64_t alloc_bits[64];
+    uint64_t mark_bits[64];
+} S1GcBlk;
+
+typedef struct S1GcLarge {
+    struct S1GcLarge *next;
+    size_t size;
+    uint8_t marked;
+    uint8_t no_scan;
+    uint16_t pad16;
+    uint32_t pad32;
+    uint64_t data[];
+} S1GcLarge;
+
+typedef struct S1GcMarkItem {
+    const uintptr_t *lo;
+    const uintptr_t *hi;
+} S1GcMarkItem;
+
+static S1GcBlk *g_gc_blks = NULL;
+static S1GcLarge *g_gc_large = NULL;
+static void *g_gc_free[S1_GC_NCLS][2];
+static S1GcBlk **g_gc_ht = NULL;
+static size_t g_gc_ht_cap = 0u;
+static unsigned g_gc_ht_bits = 0u;
+static size_t g_gc_nblks = 0u;
+static uintptr_t g_gc_min_addr = ~(uintptr_t)0u;
+static uintptr_t g_gc_max_addr = 0u;
+static S1GcMarkItem *g_gc_mstack = NULL;
+static size_t g_gc_mstack_len = 0u;
+static size_t g_gc_mstack_cap = 0u;
+static size_t g_gc_bytes_since_gc = 0u;
+static size_t g_gc_thresh = S1_GC_MIN_THRESH;
+static uintptr_t g_stack_hi = 0u;
+static int g_gc_in_progress = 0;
 static int g_atexit_reg = 0;
 
-static void s1_arena_teardown(void) {
-    S1Slab *cur = g_slab;
-    g_slab = NULL;
-    while (cur != NULL) { S1Slab *prev = cur->prev; free(cur); cur = prev; }
+static void s1_gc_teardown(void) {
+    S1GcBlk *b = g_gc_blks;
+    g_gc_blks = NULL;
+    while (b != NULL) { S1GcBlk *nx = b->next; free(b); b = nx; }
+    S1GcLarge *lg = g_gc_large;
+    g_gc_large = NULL;
+    while (lg != NULL) { S1GcLarge *nx = lg->next; free(lg); lg = nx; }
+    free(g_gc_ht); g_gc_ht = NULL; g_gc_ht_cap = 0u;
+    free(g_gc_mstack); g_gc_mstack = NULL; g_gc_mstack_len = 0u; g_gc_mstack_cap = 0u;
 }
 
-static void *s1_alloc_bytes(size_t nbytes) {
-    size_t aligned = (nbytes + 7u) & ~(size_t)7u;
-    if (aligned == 0u) aligned = 8u;
-    if (g_slab == NULL || g_slab->used + aligned > g_slab->cap) {
-        size_t cap = aligned > S1_SLAB_BYTES ? aligned : S1_SLAB_BYTES;
-        S1Slab *slab = (S1Slab *)malloc(sizeof(S1Slab) + cap);
-        if (slab == NULL) abort();
-        slab->prev = g_slab; slab->cap = cap; slab->used = 0u;
-        g_slab = slab;
-        if (!g_atexit_reg) { g_atexit_reg = 1; atexit(s1_arena_teardown); }
-    }
-    uint8_t *ptr = ((uint8_t *)g_slab->data) + g_slab->used;
-    g_slab->used += aligned;
-    return (void *)ptr;
+static inline size_t s1_gc_ht_slot(uintptr_t key, unsigned bits) {
+    uint64_t h = ((uint64_t)key >> S1_BLK_SHIFT) * 11400714819323198485ULL;
+    return (size_t)(h >> (64u - bits));
 }
+
+static void s1_gc_ht_rebuild(size_t min_cap) {
+    size_t cap = 2048u;
+    unsigned bits = 11u;
+    while (cap < min_cap) { cap <<= 1; bits++; }
+    S1GcBlk **ht = (S1GcBlk **)calloc(cap, sizeof(S1GcBlk *));
+    if (ht == NULL) abort();
+    size_t mask = cap - 1u;
+    uintptr_t lo = ~(uintptr_t)0u, hi = 0u;
+    for (S1GcBlk *b = g_gc_blks; b != NULL; b = b->next) {
+        uintptr_t k = (uintptr_t)b;
+        if (k < lo) lo = k;
+        if (k + S1_BLK_SIZE > hi) hi = k + S1_BLK_SIZE;
+        size_t s = s1_gc_ht_slot(k, bits);
+        while (ht[s] != NULL) s = (s + 1u) & mask;
+        ht[s] = b;
+    }
+    for (S1GcLarge *lg = g_gc_large; lg != NULL; lg = lg->next) {
+        uintptr_t a = (uintptr_t)lg->data;
+        if (a < lo) lo = a;
+        if (a + lg->size > hi) hi = a + lg->size;
+    }
+    free(g_gc_ht);
+    g_gc_ht = ht; g_gc_ht_cap = cap; g_gc_ht_bits = bits;
+    g_gc_min_addr = lo; g_gc_max_addr = hi;
+}
+
+static void s1_gc_ht_insert(S1GcBlk *b) {
+    if (g_gc_ht == NULL || (g_gc_nblks + 1u) * 2u >= g_gc_ht_cap) {
+        size_t need = g_gc_ht_cap == 0u ? 2048u : g_gc_ht_cap * 2u;
+        s1_gc_ht_rebuild(need);
+        return;
+    }
+    uintptr_t k = (uintptr_t)b;
+    if (k < g_gc_min_addr) g_gc_min_addr = k;
+    if (k + S1_BLK_SIZE > g_gc_max_addr) g_gc_max_addr = k + S1_BLK_SIZE;
+    size_t mask = g_gc_ht_cap - 1u;
+    size_t s = s1_gc_ht_slot(k, g_gc_ht_bits);
+    while (g_gc_ht[s] != NULL) s = (s + 1u) & mask;
+    g_gc_ht[s] = b;
+}
+
+static inline S1GcBlk *s1_gc_ht_find(uintptr_t blk_addr) {
+    if (g_gc_ht == NULL) return NULL;
+    size_t mask = g_gc_ht_cap - 1u;
+    size_t s = s1_gc_ht_slot(blk_addr, g_gc_ht_bits);
+    for (;;) {
+        S1GcBlk *b = g_gc_ht[s];
+        if (b == NULL) return NULL;
+        if ((uintptr_t)b == blk_addr) return b;
+        s = (s + 1u) & mask;
+    }
+}
+
+static void s1_gc_mpush(const uintptr_t *lo, const uintptr_t *hi) {
+    if (lo >= hi) return;
+    if (g_gc_mstack_len == g_gc_mstack_cap) {
+        size_t ncap = g_gc_mstack_cap == 0u ? 4096u : g_gc_mstack_cap * 2u;
+        S1GcMarkItem *ns = (S1GcMarkItem *)realloc(g_gc_mstack, ncap * sizeof(S1GcMarkItem));
+        if (ns == NULL) abort();
+        g_gc_mstack = ns; g_gc_mstack_cap = ncap;
+    }
+    g_gc_mstack[g_gc_mstack_len].lo = lo;
+    g_gc_mstack[g_gc_mstack_len].hi = hi;
+    g_gc_mstack_len++;
+}
+
+static void s1_gc_mark_word(uintptr_t w) {
+    uintptr_t p = w & ~(uintptr_t)7u;
+    if (p < g_gc_min_addr || p >= g_gc_max_addr) return;
+    S1GcBlk *b = s1_gc_ht_find(p & S1_BLK_MASK);
+    if (b != NULL) {
+        uintptr_t base = (uintptr_t)b + S1_BLK_HDR;
+        if (p < base) return;
+        uint32_t idx = (uint32_t)((p - base) / (uintptr_t)b->obj_size);
+        if (idx >= (uint32_t)b->cap) return;
+        uint64_t bit = (uint64_t)1u << (idx & 63u);
+        uint32_t wi = idx >> 6;
+        if ((b->alloc_bits[wi] & bit) == 0u || (b->mark_bits[wi] & bit) != 0u) return;
+        b->mark_bits[wi] |= bit;
+        if (!b->no_scan) {
+            uintptr_t obj = base + (uintptr_t)idx * (uintptr_t)b->obj_size;
+            s1_gc_mpush((const uintptr_t *)obj, (const uintptr_t *)(obj + (uintptr_t)b->obj_size));
+        }
+        return;
+    }
+    for (S1GcLarge *lg = g_gc_large; lg != NULL; lg = lg->next) {
+        uintptr_t a = (uintptr_t)lg->data;
+        if (p >= a && p < a + lg->size) {
+            if (!lg->marked) {
+                lg->marked = 1u;
+                if (!lg->no_scan) {
+                    s1_gc_mpush((const uintptr_t *)a, (const uintptr_t *)(a + (lg->size & ~(size_t)7u)));
+                }
+            }
+            return;
+        }
+    }
+}
+
+static void s1_gc_scan_range(const uintptr_t *lo, const uintptr_t *hi) {
+    for (const uintptr_t *q = lo; q < hi; ++q) s1_gc_mark_word(*q);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void s1_gc_collect(void) {
+    if (g_stack_hi == 0u || g_gc_in_progress) return;
+    g_gc_in_progress = 1;
+    jmp_buf jb;
+    (void)setjmp(jb);
+    uintptr_t sp_lo = (uintptr_t)&jb;
+    uintptr_t lo = sp_lo < g_stack_hi ? sp_lo : g_stack_hi;
+    uintptr_t hi = sp_lo < g_stack_hi ? g_stack_hi : sp_lo;
+    lo = (lo + 7u) & ~(uintptr_t)7u;
+    hi = hi & ~(uintptr_t)7u;
+    s1_gc_scan_range((const uintptr_t *)(const void *)&jb,
+                     (const uintptr_t *)(const void *)((const uint8_t *)&jb + (sizeof(jb) & ~(size_t)7u)));
+    s1_gc_scan_range((const uintptr_t *)lo, (const uintptr_t *)hi);
+    while (g_gc_mstack_len > 0u) {
+        S1GcMarkItem it = g_gc_mstack[--g_gc_mstack_len];
+        s1_gc_scan_range(it.lo, it.hi);
+    }
+    memset(g_gc_free, 0, sizeof(g_gc_free));
+    size_t live_bytes = 0u;
+    int freed_any = 0;
+    S1GcBlk **bp = &g_gc_blks;
+    while (*bp != NULL) {
+        S1GcBlk *b = *bp;
+        uint64_t any_live = 0u;
+        for (uint32_t wi = 0u; wi < 64u; ++wi) {
+            uint64_t m = b->alloc_bits[wi] & b->mark_bits[wi];
+            b->alloc_bits[wi] = m;
+            b->mark_bits[wi] = 0u;
+            any_live |= m;
+        }
+        if (any_live == 0u) {
+            *bp = b->next;
+            free(b);
+            g_gc_nblks--;
+            freed_any = 1;
+            continue;
+        }
+        uintptr_t base = (uintptr_t)b + S1_BLK_HDR;
+        uint32_t cap = (uint32_t)b->cap;
+        uintptr_t osz = (uintptr_t)b->obj_size;
+        void **fl = &g_gc_free[b->cls][b->no_scan];
+        for (uint32_t i = 0u; i < cap; ++i) {
+            if ((b->alloc_bits[i >> 6] & ((uint64_t)1u << (i & 63u))) != 0u) {
+                live_bytes += (size_t)osz;
+            } else {
+                void *slot = (void *)(base + (uintptr_t)i * osz);
+                *(void **)slot = *fl;
+                *fl = slot;
+            }
+        }
+        bp = &b->next;
+    }
+    S1GcLarge **lp = &g_gc_large;
+    while (*lp != NULL) {
+        S1GcLarge *lg = *lp;
+        if (!lg->marked) {
+            *lp = lg->next;
+            free(lg);
+            freed_any = 1;
+        } else {
+            lg->marked = 0u;
+            live_bytes += lg->size;
+            lp = &lg->next;
+        }
+    }
+    if (freed_any) s1_gc_ht_rebuild(g_gc_nblks * 2u + 16u);
+    g_gc_bytes_since_gc = 0u;
+    g_gc_thresh = live_bytes > S1_GC_MIN_THRESH ? live_bytes : S1_GC_MIN_THRESH;
+    g_gc_in_progress = 0;
+}
+
+static inline uint8_t s1_gc_size_cls(size_t nb) {
+    if (nb <= 48u) return (uint8_t)((nb <= 16u) ? 0u : ((nb - 9u) >> 3));
+    if (nb <= 72u) return (uint8_t)(nb <= 64u ? 5u : 6u);
+    if (nb <= 192u) return (uint8_t)(7u + ((nb - 65u) >> 5));
+    if (nb <= 256u) return 11u;
+    return (uint8_t)(nb <= 384u ? 12u : 13u);
+}
+
+static void s1_gc_refill(uint8_t cls, uint8_t no_scan) {
+    void *raw = NULL;
+    if (posix_memalign(&raw, S1_BLK_SIZE, S1_BLK_SIZE) != 0 || raw == NULL) abort();
+    S1GcBlk *b = (S1GcBlk *)raw;
+    memset(b, 0, sizeof(S1GcBlk));
+    uint16_t osz = k_s1_cls_sz[cls];
+    uint16_t cap = (uint16_t)((S1_BLK_SIZE - S1_BLK_HDR) / (size_t)osz);
+    b->obj_size = osz; b->cap = cap; b->cls = cls; b->no_scan = no_scan;
+    b->next = g_gc_blks; g_gc_blks = b; g_gc_nblks++;
+    s1_gc_ht_insert(b);
+    uintptr_t base = (uintptr_t)b + S1_BLK_HDR;
+    void *fl = g_gc_free[cls][no_scan];
+    for (int i = (int)cap - 1; i >= 0; --i) {
+        void *slot = (void *)(base + (uintptr_t)i * (uintptr_t)osz);
+        *(void **)slot = fl;
+        fl = slot;
+    }
+    g_gc_free[cls][no_scan] = fl;
+}
+
+static void *s1_alloc_raw(size_t nbytes, uint8_t no_scan) {
+    size_t aligned = (nbytes + 7u) & ~(size_t)7u;
+    if (aligned < 16u) aligned = 16u;
+    if (!g_atexit_reg) { g_atexit_reg = 1; atexit(s1_gc_teardown); }
+    if (g_gc_bytes_since_gc >= g_gc_thresh && g_stack_hi != 0u && !g_gc_in_progress) {
+        s1_gc_collect();
+    }
+    if (aligned <= 512u) {
+        uint8_t cls = s1_gc_size_cls(aligned);
+        if (g_gc_free[cls][no_scan] == NULL) s1_gc_refill(cls, no_scan);
+        void *p = g_gc_free[cls][no_scan];
+        g_gc_free[cls][no_scan] = *(void **)p;
+        S1GcBlk *b = (S1GcBlk *)((uintptr_t)p & S1_BLK_MASK);
+        uint32_t idx = (uint32_t)(((uintptr_t)p - ((uintptr_t)b + S1_BLK_HDR)) / (uintptr_t)b->obj_size);
+        b->alloc_bits[idx >> 6] |= ((uint64_t)1u << (idx & 63u));
+        if (!no_scan && (size_t)b->obj_size > aligned) {
+            memset((uint8_t *)p + aligned, 0, (size_t)b->obj_size - aligned);
+        }
+        g_gc_bytes_since_gc += (size_t)b->obj_size;
+        return p;
+    }
+    S1GcLarge *lg = (S1GcLarge *)malloc(sizeof(S1GcLarge) + aligned);
+    if (lg == NULL) abort();
+    lg->next = g_gc_large; lg->size = aligned; lg->marked = 0u; lg->no_scan = no_scan;
+    lg->pad16 = 0u; lg->pad32 = 0u;
+    g_gc_large = lg;
+    uintptr_t a = (uintptr_t)lg->data;
+    if (a < g_gc_min_addr) g_gc_min_addr = a;
+    if (a + aligned > g_gc_max_addr) g_gc_max_addr = a + aligned;
+    g_gc_bytes_since_gc += aligned;
+    return (void *)lg->data;
+}
+
+static void *s1_alloc_bytes(size_t nbytes) { return s1_alloc_raw(nbytes, 0u); }
+static void *s1_alloc_atomic(size_t nbytes) { return s1_alloc_raw(nbytes, 1u); }
 
 int64_t zed_s1_alloc(int64_t nwords) {
     if (nwords <= 0) nwords = 1;
@@ -73,7 +358,7 @@ static const struct { int64_t len; uint8_t bytes[8]; } g_empty_str = {0, {0}};
 
 static S1Str *s1_str_alloc(int64_t len) {
     if (len <= 0) return (S1Str *)(uintptr_t)&g_empty_str;
-    S1Str *s = (S1Str *)s1_alloc_bytes(sizeof(S1Str) + (size_t)len + 1u);
+    S1Str *s = (S1Str *)s1_alloc_atomic(sizeof(S1Str) + (size_t)len + 1u);
     s->len = len; s->bytes[len] = 0u;
     return s;
 }
@@ -728,7 +1013,15 @@ S1Word s1_map_get(int64_t m_ptr, int64_t k, int64_t kkind, int64_t nf_tag) {
 /* --- 5. CLI Arguments & POSIX Stdio / Filesystem I/O --- */
 static int g_argc = 0;
 static char **g_argv = NULL;
-void s1_init_argv(int argc, char **argv) { g_argc = argc; g_argv = argv; }
+void s1_init_argv(int argc, char **argv) {
+    g_argc = argc; g_argv = argv;
+#if defined(__GNUC__) || defined(__clang__)
+    g_stack_hi = (uintptr_t)__builtin_frame_address(0);
+#else
+    volatile uintptr_t anchor = 0u;
+    g_stack_hi = (uintptr_t)&anchor;
+#endif
+}
 
 int64_t s1_argv_get(void) {
     int64_t arr = s1_arr_empty();
@@ -1338,42 +1631,14 @@ int64_t s1_str_slice_cp(int64_t sp, int64_t lo, int64_t hi) {
 }
 
 int64_t s1_from_codepoint(int64_t cp) {
-    char *buf = (char *)malloc(16);
-    if (!buf) return s1_str_empty();
-    if (cp >= 0 && cp < 128) {
-        *(int64_t *)buf = 1;
-        buf[8] = (char)cp;
-        buf[9] = '\0';
-    } else if (cp >= 128 && cp < 0x800) {
-        *(int64_t *)buf = 2;
-        buf[8] = (char)(0xC0 | (cp >> 6));
-        buf[9] = (char)(0x80 | (cp & 0x3F));
-        buf[10] = '\0';
-    } else if (cp >= 0x800 && cp < 0x10000) {
-        *(int64_t *)buf = 3;
-        buf[8] = (char)(0xE0 | (cp >> 12));
-        buf[9] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        buf[10] = (char)(0x80 | (cp & 0x3F));
-        buf[11] = '\0';
-    } else if (cp >= 0x10000 && cp <= 0x10FFFF) {
-        *(int64_t *)buf = 4;
-        buf[8] = (char)(0xF0 | (cp >> 18));
-        buf[9] = (char)(0x80 | ((cp >> 12) & 0x3F));
-        buf[10] = (char)(0x80 | ((cp >> 6) & 0x3F));
-        buf[11] = (char)(0x80 | (cp & 0x3F));
-        buf[12] = '\0';
-    } else {
-        free(buf);
-        return s1_str_empty();
-    }
-    return (int64_t)(uintptr_t)buf;
+    if (cp < 0 || cp > 0x10FFFF) return s1_str_empty();
+    return s1_str_from_codepoint(cp);
 }
 
 int64_t s1_arr_domain(int64_t ap) {
     int64_t n = ap ? *(const int64_t *)(uintptr_t)ap : 0;
     if (n < 0) n = 0;
-    int64_t *dst = (int64_t *)malloc((size_t)(n + 2) * sizeof(int64_t));
-    if (!dst) return 0;
+    int64_t *dst = (int64_t *)s1_alloc_atomic((size_t)(n + 2) * sizeof(int64_t));
     dst[0] = n;
     dst[1] = n;
     for (int64_t i = 0; i < n; i++) dst[2 + i] = i;
