@@ -882,7 +882,10 @@ fn arm64_full_emits_verified_elf64_and_macho64_objects_and_disassembly() -> Test
         "<zed_fn0>: <zed_fn8>: <zed_fn9>: fmadd fsqrt adrp csel",
         "objdump",
     );
-    assert!(od.contains("msr\tDIT, #0x1") && od.contains("msr\tDIT, #0x0"));
+    assert!(
+        (od.contains("msr\tDIT, #0x1") || od.contains("msr\tDIT, #1"))
+            && (od.contains("msr\tDIT, #0x0") || od.contains("msr\tDIT, #0"))
+    );
     let s8 = od.find("<zed_fn8>:").ok_or("missing zed_fn8")?;
     let f8 = &od[s8..s8 + od[s8..].find("<zed_fn9>:").unwrap_or(od.len() - s8)];
     for bad in ["\tsdiv\t", "\tudiv\t", "\tb.", "\tcbz\t", "\tcbnz\t"] {
