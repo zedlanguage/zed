@@ -1,6 +1,7 @@
 //! Mirrors: crates/zed-check/src/effects/cryptosafe_sec73.rs Extended `@cryptosafe` rejected secret
 //! operations (`design/04-04 §7.3`, `CHK-S-08`).
 
+/// Returns `true` when [name] is a floating-point conversion builtin rejected on secret operands.
 sec73_is_float_conv(name: Utf8String) -> bool = name == "f16"
   || name == "f32"
   || name == "f64"
@@ -8,6 +9,7 @@ sec73_is_float_conv(name: Utf8String) -> bool = name == "f16"
   || name == "bf16"
   || name == "float";
 
+/// Returns `true` when [name] is a port-output method rejected on secret operands.
 sec73_is_port_method(name: Utf8String) -> bool = name == "send"
   || name == "write"
   || name == "writeln"
@@ -15,11 +17,13 @@ sec73_is_port_method(name: Utf8String) -> bool = name == "send"
   || name == "println"
   || name == "emit";
 
+/// Returns `true` when [name] is a dynamic-allocation or hash-keying method rejected on secret operands.
 sec73_is_alloc_key_method(name: Utf8String) -> bool = name == "patch"
   || name == "splice"
   || name == "rekey"
   || name == "group";
 
+/// Classifies whether binary operator [op] over secret operands triggers a `@cryptosafe` refusal code.
 sec73_rejects_binary(
   op: Utf8String,
   lhs_secret: bool,

@@ -15,6 +15,13 @@ import check.effects.cryptosafe_prop.{propagate_secret_defs};
 
 import check.effects.cryptosafe_scan.{collect_cryptosafe_and_secrets, expr_depends_on_secret};
 
+import check.effects.cryptosafe_sec73.{
+  sec73_is_alloc_key_method,
+  sec73_is_float_conv,
+  sec73_is_port_method,
+  sec73_rejects_binary,
+};
+
 import check.effects.cryptosafe_width.{E_CRYPTOSAFE_UNBOUNDED_INT, check_cryptosafe_int_width};
 
 import check.effects.dead_types.{DeadBranchTable, dead_clear_branch, dead_mark_constant_time_site};
@@ -170,6 +177,13 @@ cryptosafe_error_codes() -> (Utf8String, Utf8String, Utf8String) = (
   E_CRYPTOSAFE_SECRET_INDEX,
   E_CRYPTOSAFE_SECRET_LOOP,
 );
+
+/// Classifies a `@cryptosafe` §7.3 method or binary operation name on secret operands.
+cryptosafe_sec73_classify_method(name: Utf8String) -> Utf8String = if sec73_is_float_conv(name) {
+  "E_CRYPTOSAFE_SECRET_FLOAT"
+} else if sec73_is_port_method(name) { "E_CRYPTOSAFE_SECRET_PORT" } else if sec73_is_alloc_key_method(name) {
+  "E_CRYPTOSAFE_SECRET_ALLOC"
+} else { sec73_rejects_binary(name, true, true, false, false) };
 
 /// Runs both `@cryptosafe` static width and secret-leak passes sequentially on [env].
 ///
