@@ -82,6 +82,32 @@ import stage1_driver.types.{
   err_lower,
 };
 
+/// Emits scalarized or boxed struct return ABI for `#struct(sname)`.
+local emit_struct_return_em(ro: LowerRo, em: Emit, sname: Utf8String, val: LowerVal) -> Emit | CompileErr {
+  sl = lookup_struct_layout(ro.mod_env, sname);
+  if s1_struct_is_scalarized(sl) {
+    match val {
+      #agg(ag) -> if ag.slots.len == 0 {
+        (b1, z) = irb_const_i64(em.b, 0);
+        Emit(b: irb_emit_ret_checked(b1, z, ro.wipe_vregs), exts: em.exts)
+      } else if ag.slots.len == 1 {
+        Emit(b: irb_emit_ret_checked(em.b, gi(ag.slots, 0, 0), ro.wipe_vregs), exts: em.exts)
+      } else {
+        Emit(
+          b: irb_emit_ret_word_checked(em.b, gi(ag.slots, 0, 0), gi(ag.slots, 1, 0), ro.wipe_vregs),
+          exts: em.exts,
+        )
+      },
+      _ -> err_check("type mismatch: expected scalarized struct `" ++ sname ++ "` in return"),
+    }
+  } else {
+    match box_val_to_word(ro.mod_env.fns.len, em, val) {
+      #err(e) -> #err(e),
+      (em1, ptr) -> Emit(b: irb_emit_ret_checked(em1.b, ptr, ro.wipe_vregs), exts: em1.exts),
+    }
+  }
+}
+
 /// Emits function return ABI (`IR_RET` or `IR_RET_WORD`) over [Emit] after validating [val].
 emit_fn_return_em(ro: LowerRo, em: Emit, val: LowerVal) -> Emit | CompileErr {
   fn_cnt = ro.mod_env.fns.len;
@@ -102,7 +128,7 @@ emit_fn_return_em(ro: LowerRo, em: Emit, val: LowerVal) -> Emit | CompileErr {
         ++ "`",
     )
   } else if s1_type_is_tagged(ro.ret_type) {
-    match coerce_val_to_type(ro.mod_env.aliases, fn_cnt, em, val, ro.ret_type) {
+    match coerce_val_to_type(ro.mod_env, em, val, ro.ret_type) {
       #err(e) -> #err(e),
       (em1, cv) -> match cv {
         #tagged(tv, pv, _) -> Emit(
@@ -114,38 +140,16 @@ emit_fn_return_em(ro: LowerRo, em: Emit, val: LowerVal) -> Emit | CompileErr {
     }
   } else {
     match ro.ret_type {
-      #struct(sname) -> {
-        sl = lookup_struct_layout(ro.mod_env, sname);
-        if s1_struct_is_scalarized(sl) {
-          match val {
-            #agg(ag) -> {
-              n = ag.slots.len;
-              if n == 0 {
-                (b1, z) = irb_const_i64(em.b, 0);
-                Emit(b: irb_emit_ret_checked(b1, z, ro.wipe_vregs), exts: em.exts)
-              } else if n == 1 {
-                Emit(b: irb_emit_ret_checked(em.b, gi(ag.slots, 0, 0), ro.wipe_vregs), exts: em.exts)
-              } else {
-                Emit(
-                  b: irb_emit_ret_word_checked(em.b, gi(ag.slots, 0, 0), gi(ag.slots, 1, 0), ro.wipe_vregs),
-                  exts: em.exts,
-                )
-              }
-            },
-            _ -> err_check("type mismatch: expected scalarized struct `" ++ sname ++ "` in return"),
-          }
-        } else {
-          match box_val_to_word(fn_cnt, em, val) {
-            #err(e) -> #err(e),
-            (em1, ptr) -> Emit(b: irb_emit_ret_checked(em1.b, ptr, ro.wipe_vregs), exts: em1.exts),
-          }
-        }
-      },
-      #tuple(_) -> match coerce_and_box_word(ro.mod_env.aliases, fn_cnt, em, val, ro.ret_type) {
+      #struct(sname) -> emit_struct_return_em(ro, em, sname, val),
+      #tuple(_) -> match coerce_and_box_word(ro.mod_env, em, val, ro.ret_type) {
         #err(e) -> #err(e),
         (em1, ptr) -> Emit(b: irb_emit_ret_checked(em1.b, ptr, ro.wipe_vregs), exts: em1.exts),
       },
       #record(_) -> match box_val_to_word(fn_cnt, em, val) {
+        #err(e) -> #err(e),
+        (em1, ptr) -> Emit(b: irb_emit_ret_checked(em1.b, ptr, ro.wipe_vregs), exts: em1.exts),
+      },
+      #any -> match box_val_to_word(fn_cnt, em, val) {
         #err(e) -> #err(e),
         (em1, ptr) -> Emit(b: irb_emit_ret_checked(em1.b, ptr, ro.wipe_vregs), exts: em1.exts),
       },
@@ -160,10 +164,6 @@ emit_fn_return_em(ro: LowerRo, em: Emit, val: LowerVal) -> Emit | CompileErr {
       #f64 -> match coerce_f64_vreg(fn_cnt, em, val, "function return") {
         #err(e) -> #err(e),
         (em1, fv) -> Emit(b: irb_emit_ret_checked(em1.b, fv, ro.wipe_vregs), exts: em1.exts),
-      },
-      #any -> match box_val_to_word(fn_cnt, em, val) {
-        #err(e) -> #err(e),
-        (em1, w) -> Emit(b: irb_emit_ret_checked(em1.b, w, ro.wipe_vregs), exts: em1.exts),
       },
       _ -> match val {
         #tagged(_, pv, _) -> Emit(b: irb_emit_ret_checked(em.b, pv, ro.wipe_vregs), exts: em.exts),
@@ -206,7 +206,7 @@ local marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [Lower
       _ -> raw_lv,
     } else raw_lv;
     if s1_type_is_tagged(want_ty) {
-      match coerce_val_to_type(mod_env.aliases, fn_cnt, cur, lv, want_ty) {
+      match coerce_val_to_type(mod_env, cur, lv, want_ty) {
         #err(e) -> {
           err' = #err(e);
         },
@@ -226,7 +226,7 @@ local marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [Lower
         _ -> false,
       };
       if is_sc {
-        match coerce_val_to_type(mod_env.aliases, fn_cnt, cur, lv, want_ty) {
+        match coerce_val_to_type(mod_env, cur, lv, want_ty) {
           #err(e) -> {
             err' = #err(e);
           },
@@ -251,7 +251,7 @@ local marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [Lower
           },
         };
       } else {
-        match coerce_and_box_word(mod_env.aliases, fn_cnt, cur, lv, want_ty) {
+        match coerce_and_box_word(mod_env, cur, lv, want_ty) {
           #err(e) -> {
             err' = #err(e);
           },
@@ -420,7 +420,7 @@ finish_method_call_full(
   (em0, recv0) = unwrap_tagged_single_val(ro, em, recv);
   idx_total = (method == "char_at" || method == "byte_at")
     && is_const_str_idx_total(ro, consts, recv_eid, method == "char_at", args, avs);
-  match try_lower_builtin_method(ro.mod_env.aliases, ro.mod_env.fns.len, em0, recv0, method, idx_total, avs) {
+  match try_lower_builtin_method(ro.mod_env, ro.mod_env.fns.len, em0, recv0, method, idx_total, avs) {
     #err(e) -> #err(e),
     #notBuiltinMethod -> match val_type_of(recv0) {
       #any -> match recv0 {

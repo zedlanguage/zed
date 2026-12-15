@@ -6,6 +6,8 @@
 //! AArch64 `ldp`/`stp` pairing eligibility, and `@cryptosafe` `DOIT`/`DIT` barrier rules strictly from
 //! `ArchRegModel` / `AbiSpec`.
 
+import consts.{NO_REG};
+
 import reg_model.{ArchRegModel};
 
 import spec.{ISA_AARCH64, ISA_WASM32, ISA_X86_64};
@@ -15,37 +17,65 @@ import util.{fill_i, gi, si, si_add};
 // --- 1. Scheduler Node Operation Kinds (`0..=10`) ---
 
 /// 1-cycle integer ALU operation (`add`/`sub`/`and`/`or`/`xor`/`shift`).
-SOP_ALU = 0;
+SOP_ALU: int = 0;
 
 /// Integer multiply (`imul` 3 cycles on x86-64, `mul`/`madd` 4 cycles on AArch64).
-SOP_MUL = 1;
+SOP_MUL: int = 1;
 
 /// Memory load (`mov r, [mem]` / `ldr` 4 cycles; eligible for AArch64 `ldp` pairing).
-SOP_LOAD = 2;
+SOP_LOAD: int = 2;
 
 /// Memory store (`mov [mem], r` / `str` 1 cycle; eligible for AArch64 `stp` pairing).
-SOP_STORE = 3;
+SOP_STORE: int = 3;
 
 /// Floating-point / SIMD FMA operation (`vfmadd*` 4 cycles on x86-64, `fmadd` 5 cycles on AArch64).
-SOP_FP_FMA = 4;
+SOP_FP_FMA: int = 4;
 
 /// Flag-producing comparison/test (`cmp`/`test` on x86-64, `adds`/`subs`/`cmp` on AArch64).
-SOP_CMP_TEST = 5;
+SOP_CMP_TEST: int = 5;
 
 /// Conditional branch consuming flags (`jcc` on x86-64, `b.cc` on AArch64).
-SOP_BRANCH = 6;
+SOP_BRANCH: int = 6;
 
 /// Function call instruction (`call` / `bl`, 5 cycles).
-SOP_CALL = 7;
+SOP_CALL: int = 7;
 
 /// `@cryptosafe` hardware timing barrier (`DOIT` / `msr dit` boundary — strictly non-reorderable).
-SOP_CRYPTO_BARRIER = 8;
+SOP_CRYPTO_BARRIER: int = 8;
 
 /// `@cryptosafe` branchless `select_spectre_guard` (`cmov`+barrier / `csel`+`csdb`).
-SOP_SPECTRE_GUARD = 9;
+SOP_SPECTRE_GUARD: int = 9;
 
 /// Hardware integer division (`idiv` / `sdiv`, 14 cycles).
-SOP_DIV = 10;
+SOP_DIV: int = 10;
+
+// --- 2. Private Architectural Latency & Pressure Constants ---
+
+local X64_LAT_MUL: int = 3;
+
+local X64_LAT_LOAD: int = 4;
+
+local X64_LAT_FP_FMA: int = 4;
+
+local X64_LAT_DIV: int = 14;
+
+local A64_LAT_MUL: int = 4;
+
+local A64_LAT_LOAD: int = 4;
+
+local A64_LAT_FP_FMA: int = 5;
+
+local A64_LAT_DIV: int = 14;
+
+local WASM_PRESSURE_LIMIT: int = 64;
+
+local WASM_LAT_LOAD: int = 3;
+
+local WASM_LAT_FP_FMA: int = 3;
+
+local WASM_LAT_DIV: int = 10;
+
+local LAT_CALL: int = 5;
 
 /// Declarative per-architecture scheduling parameters derived from [ArchRegModel].
 struct ArchSchedModel {
@@ -64,19 +94,6 @@ struct ArchSchedModel {
 }
 
 /// Flat-arena basic-block DAG input to the `O(N log N)` list scheduler (`E <= 3*V`).
-///
-/// ## Fields
-/// - [num_nodes]: Number of instructions in the basic block (`N`).
-/// - [cryptosafe]: When `true`, enforces strict `DOIT`/`DIT` barrier epochs and `select_spectre_guard`
-///   adjacency.
-/// - [ops]: Per-node `SOP_*` opcode tag (`len == N`).
-/// - [is_vec]: Register class produced (`0` = GPR, `1` = Vec/FP, `-1` = void/no register def).
-/// - [is_secret]: `1` if `#secret`-tainted, `0` if public.
-/// - [dep0]: Primary data dependency predecessor node index (`-1` if none).
-/// - [dep1]: Secondary data dependency predecessor node index (`-1` if none).
-/// - [ord_dep]: Optional ordering/memory dependency predecessor node index (`-1` if none).
-/// - [base_reg]: Base address register for `SOP_LOAD`/`SOP_STORE` (`-1` if non-memory).
-/// - [mem_off]: Byte offset from [base_reg] for AArch64 `ldp`/`stp` adjacent 8 B pairing (`0` if unused).
 struct SchedBlock {
   num_nodes: int,
   cryptosafe: bool,
@@ -99,11 +116,11 @@ arch_sched_model_from_reg(reg_model: ArchRegModel) -> ArchSchedModel {
       gpr_pressure_limit: reg_model.pressure_gpr_limit,
       vec_pressure_limit: reg_model.pressure_vec_limit,
       lat_alu: 1,
-      lat_mul: 3,
-      lat_load: 4,
+      lat_mul: X64_LAT_MUL,
+      lat_load: X64_LAT_LOAD,
       lat_store: 1,
-      lat_fp_fma: 4,
-      lat_div: 14,
+      lat_fp_fma: X64_LAT_FP_FMA,
+      lat_div: X64_LAT_DIV,
       fuse_cmp_branch: true,
       pair_ldp_stp: false,
       has_doit_dit_barrier: true,
@@ -114,11 +131,11 @@ arch_sched_model_from_reg(reg_model: ArchRegModel) -> ArchSchedModel {
       gpr_pressure_limit: reg_model.pressure_gpr_limit,
       vec_pressure_limit: reg_model.pressure_vec_limit,
       lat_alu: 1,
-      lat_mul: 4,
-      lat_load: 4,
+      lat_mul: A64_LAT_MUL,
+      lat_load: A64_LAT_LOAD,
       lat_store: 1,
-      lat_fp_fma: 5,
-      lat_div: 14,
+      lat_fp_fma: A64_LAT_FP_FMA,
+      lat_div: A64_LAT_DIV,
       fuse_cmp_branch: true,
       pair_ldp_stp: true,
       has_doit_dit_barrier: true,
@@ -126,14 +143,14 @@ arch_sched_model_from_reg(reg_model: ArchRegModel) -> ArchSchedModel {
   } else {
     ArchSchedModel(
       isa_id: ISA_WASM32,
-      gpr_pressure_limit: 64,
-      vec_pressure_limit: 64,
+      gpr_pressure_limit: WASM_PRESSURE_LIMIT,
+      vec_pressure_limit: WASM_PRESSURE_LIMIT,
       lat_alu: 1,
       lat_mul: 2,
-      lat_load: 3,
+      lat_load: WASM_LAT_LOAD,
       lat_store: 1,
-      lat_fp_fma: 3,
-      lat_div: 10,
+      lat_fp_fma: WASM_LAT_FP_FMA,
+      lat_div: WASM_LAT_DIV,
       fuse_cmp_branch: false,
       pair_ldp_stp: false,
       has_doit_dit_barrier: false,
@@ -142,20 +159,11 @@ arch_sched_model_from_reg(reg_model: ArchRegModel) -> ArchSchedModel {
 }
 
 /// Returns architectural cycle latency for scheduler operation [op] under [model] (`O(1)` zero-alloc).
-sched_op_latency(model: ArchSchedModel, op: int) -> int = match op {
-  0 -> model.lat_alu,
-  1 -> model.lat_mul,
-  2 -> model.lat_load,
-  3 -> model.lat_store,
-  4 -> model.lat_fp_fma,
-  5 -> 1,
-  6 -> 1,
-  7 -> 5,
-  8 -> 1,
-  9 -> 2,
-  10 -> model.lat_div,
-  _ -> 1,
-};
+sched_op_latency(model: ArchSchedModel, op: int) -> int = if op == SOP_ALU { model.lat_alu } else if op
+  == SOP_MUL { model.lat_mul } else if op == SOP_LOAD { model.lat_load } else if op == SOP_STORE {
+  model.lat_store
+} else if op == SOP_FP_FMA { model.lat_fp_fma } else if op == SOP_CALL { LAT_CALL } else if op
+  == SOP_SPECTRE_GUARD { 2 } else if op == SOP_DIV { model.lat_div } else { 1 };
 
 /// Precomputed `O(N)` CSR successor graph, downward critical-path heights, and `@cryptosafe` barrier epochs.
 struct DagMeta {
@@ -168,11 +176,11 @@ struct DagMeta {
 }
 
 local count_unique_deps(blk: SchedBlock, u: int) -> (int, int, int, int) {
-  d0 = gi(blk.dep0, u, -1);
-  d1 = gi(blk.dep1, u, -1);
-  od = gi(blk.ord_dep, u, -1);
-  u1 = if d1 == d0 then -1 else d1;
-  u2 = if od == d0 || od == u1 then -1 else od;
+  d0 = gi(blk.dep0, u, NO_REG);
+  d1 = gi(blk.dep1, u, NO_REG);
+  od = gi(blk.ord_dep, u, NO_REG);
+  u1 = if d1 == d0 then NO_REG else d1;
+  u2 = if od == d0 || od == u1 then NO_REG else od;
   cnt = (if d0 >= 0 then 1 else 0) + (if u1 >= 0 then 1 else 0) + (if u2 >= 0 then 1 else 0);
   (d0, u1, u2, cnt)
 }
@@ -275,11 +283,11 @@ verify_schedule(blk: SchedBlock, order: [int]) -> bool {
   n = blk.num_nodes;
   if order.len != n { false } else {
     pos_st = loop idx {
-      initial .pos = fill_i(n, -1);
+      initial .pos = fill_i(n, NO_REG);
       initial .ok = true;
       while idx < n && ok;
-      u = gi(order, idx, -1);
-      if u < 0 || u >= n || gi(pos, u, -1) >= 0 {
+      u = gi(order, idx, NO_REG);
+      if u < 0 || u >= n || gi(pos, u, NO_REG) >= 0 {
         ok' = false;
       } else {
         pos' = si(pos, u, idx);
@@ -300,10 +308,10 @@ verify_schedule(blk: SchedBlock, order: [int]) -> bool {
       loop u {
         initial .ok = true;
         while u < n && ok;
-        pu = gi(pos_st.pos, u, -1);
-        d0 = gi(blk.dep0, u, -1);
-        d1 = gi(blk.dep1, u, -1);
-        od = gi(blk.ord_dep, u, -1);
+        pu = gi(pos_st.pos, u, NO_REG);
+        d0 = gi(blk.dep0, u, NO_REG);
+        d1 = gi(blk.dep1, u, NO_REG);
+        od = gi(blk.ord_dep, u, NO_REG);
         if d0 >= 0 && gi(pos_st.pos, d0, n) >= pu
           || d1 >= 0 && gi(pos_st.pos, d1, n) >= pu
           || od >= 0 && gi(pos_st.pos, od, n) >= pu {
@@ -313,8 +321,8 @@ verify_schedule(blk: SchedBlock, order: [int]) -> bool {
             ok' = false;
           } else if gi(blk.ops, u, 0) == SOP_SPECTRE_GUARD
             && d0 >= 0
-            && gi(blk.ops, d0, -1) == SOP_CMP_TEST
-            && gi(pos_st.pos, d0, -1) + 1 != pu {
+            && gi(blk.ops, d0, NO_REG) == SOP_CMP_TEST
+            && gi(pos_st.pos, d0, NO_REG) + 1 != pu {
             ok' = false;
           };
         };

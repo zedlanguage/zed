@@ -4,26 +4,50 @@
 //!
 //! Pure module (`PortCaps = []`).
 
+import call_frame_helpers.{build_arm64_alloc, push_arm_if, push_arm_sp_adj, synth_wasm_frame_raw};
+
+import consts.{
+  A64_FP,
+  A64_IP0,
+  A64_LR,
+  A64_SP,
+  A64_V8,
+  A64_V9,
+  A64_X19,
+  A64_X20,
+  ARM64_STP_MAX_OFF,
+  DEFAULT_BEGIN_RVA,
+  DEFAULT_XDATA_RVA,
+  I8_MAX,
+  NO_REG,
+  STACK_ALIGN_BYTES,
+  STACK_ALIGN_MASK,
+  VEC_SPILL_BYTES,
+  WORD_BYTES,
+  X64_R8,
+  X64_R11,
+  X64_RAX,
+  X64_RBP,
+  X64_RBX,
+  X64_RSP,
+  X64_XMM5,
+  X64_XMM6,
+};
+
 import inst_arm64.{
   ARM_ADD_IMM,
-  ARM_BL,
   ARM_EOR_RR,
   ARM_LDP_D_OFF,
   ARM_LDP_OFF,
   ARM_LDP_POST,
   ARM_LDR_D_OFF,
   ARM_LDR_OFF,
-  ARM_MOVK,
-  ARM_MOVZ,
   ARM_MSR_DIT,
   ARM_RET,
   ARM_STP_D_OFF,
   ARM_STP_OFF,
-  ARM_STP_PRE,
   ARM_STR_D_OFF,
   ARM_STR_OFF,
-  ARM_SUB_EXT_SP,
-  ARM_SUB_IMM,
   ArmInst,
   arm64_encode_and_verify,
   emit_win_arm64_chkstk,
@@ -70,6 +94,16 @@ import spec.{
 
 import util.{align_up, gi};
 
+// --- 1. Private Frame Sizing & Wasm32 Opcode Constants ---
+
+local X64_MOV_RBP_RSP_LEN: int = 3;
+
+local X64_CHKSTK_SEQ_LEN: int = 15;
+
+local X64_SUB_RI8_LEN: int = 4;
+
+local X64_SUB_RI32_LEN: int = 7;
+
 /// Complete synthesized function frame: prologue/epilogue/`__chkstk` machine bytes, SEH/CFI, and round-trip.
 struct SynthesizedFrame {
   frame_bytes: int,
@@ -95,7 +129,27 @@ local no_seh() -> SehUnwindData = SehUnwindData(
   xdata: [],
 );
 
-// --- 1. x86-64 Frame Synthesis ---
+local xi(op: int, dst: int, src: int, disp: int, imm: int) -> X64Inst = X64Inst(
+  op:,
+  dst:,
+  src:,
+  disp:,
+  imm:,
+  cc: 0,
+);
+
+local ai(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, shift: int) -> ArmInst = ArmInst(
+  op:,
+  rd:,
+  rn:,
+  rm:,
+  ra:,
+  imm:,
+  cond: 0,
+  shift:,
+);
+
+// --- 2. x86-64 Frame Synthesis ---
 
 local push_x64_if(ins: [X64Inst], cond: bool, extra: X64Inst) -> [X64Inst] = if cond {
   ins.push(extra)
@@ -111,30 +165,28 @@ local build_x64_epilogue(
   e0 = loop i {
     initial .ins: [X64Inst] = [];
     while i < saved_vecs.len;
-    xr = gi(saved_vecs, i, 6);
-    ins' = ins.push(X64Inst(op: X64_MOVAPS_LOAD, dst: xr, src: 4, disp: base_out + i * 16, imm: 0, cc: 0));
+    xr = gi(saved_vecs, i, X64_XMM6);
+    ins' = ins.push(xi(X64_MOVAPS_LOAD, xr, X64_RSP, base_out + i * VEC_SPILL_BYTES, 0));
   }.ins;
-  e1a = push_x64_if(e0, cryptosafe, X64Inst(op: X64_XOR_RR, dst: 11, src: 11, disp: 0, imm: 0, cc: 0));
-  e1 = push_x64_if(e1a, cryptosafe, X64Inst(op: X64_XORPS_RR, dst: 5, src: 5, disp: 0, imm: 0, cc: 0));
-  e2 = push_x64_if(e1, sub_rsp > 0, X64Inst(op: X64_ADD_RI, dst: 4, src: 0, disp: 0, imm: sub_rsp, cc: 0));
+  e1a = push_x64_if(e0, cryptosafe, xi(X64_XOR_RR, X64_R11, X64_R11, 0, 0));
+  e1 = push_x64_if(e1a, cryptosafe, xi(X64_XORPS_RR, X64_XMM5, X64_XMM5, 0, 0));
+  e2 = push_x64_if(e1, sub_rsp > 0, xi(X64_ADD_RI, X64_RSP, 0, 0, sub_rsp));
   e3 = loop i {
     initial .ins = e2;
     while i < saved_gprs.len;
-    r = gi(saved_gprs, saved_gprs.len - 1 - i, 3);
-    ins' = ins.push(X64Inst(op: X64_POP_R, dst: r, src: 0, disp: 0, imm: 0, cc: 0));
+    r = gi(saved_gprs, saved_gprs.len - 1 - i, X64_RBX);
+    ins' = ins.push(xi(X64_POP_R, r, 0, 0, 0));
   }.ins;
-  e3
-    .push(X64Inst(op: X64_POP_R, dst: 5, src: 0, disp: 0, imm: 0, cc: 0))
-    .push(X64Inst(op: X64_RET, dst: 0, src: 0, disp: 0, imm: 0, cc: 0))
+  e3.push(xi(X64_POP_R, X64_RBP, 0, 0, 0)).push(xi(X64_RET, 0, 0, 0, 0))
 }
 
 local build_x64_alloc(p1: [X64Inst], sub_rsp: int, needs_chk: bool, chk_arg: int) -> [X64Inst] = if sub_rsp
   == 0 { p1 } else if needs_chk {
   p1
-    .push(X64Inst(op: X64_MOV_RI32, dst: 0, src: 0, disp: 0, imm: chk_arg, cc: 0))
-    .push(X64Inst(op: X64_CALL_REL32, dst: 0, src: 0, disp: 0, imm: 0, cc: 0))
-    .push(X64Inst(op: X64_SUB_RR, dst: 4, src: 0, disp: 0, imm: 0, cc: 0))
-} else { p1.push(X64Inst(op: X64_SUB_RI, dst: 4, src: 0, disp: 0, imm: sub_rsp, cc: 0)) };
+    .push(xi(X64_MOV_RI32, X64_RAX, 0, 0, chk_arg))
+    .push(xi(X64_CALL_REL32, 0, 0, 0, 0))
+    .push(xi(X64_SUB_RR, X64_RSP, X64_RAX, 0, 0))
+} else { p1.push(xi(X64_SUB_RI, X64_RSP, 0, 0, sub_rsp)) };
 
 local struct X64PrologMeta {
   ins: [X64Inst],
@@ -154,37 +206,31 @@ local build_x64_prologue(
   chk_arg: int,
 ) -> X64PrologMeta {
   p_st = loop i {
-    initial .ins: [X64Inst] = [X64Inst(op: X64_PUSH_R, dst: 0, src: 5, disp: 0, imm: 0, cc: 0)];
-    initial .pregs: [int] = [5];
+    initial .ins: [X64Inst] = [xi(X64_PUSH_R, 0, X64_RBP, 0, 0)];
+    initial .pregs: [int] = [X64_RBP];
     initial .poffs: [int] = [1];
     initial .cur_off = 1;
     while i < saved_gprs.len;
-    r = gi(saved_gprs, i, 3);
-    step = if r >= 8 then 2 else 1;
-    ins' = ins.push(X64Inst(op: X64_PUSH_R, dst: 0, src: r, disp: 0, imm: 0, cc: 0));
+    r = gi(saved_gprs, i, X64_RBX);
+    step = if r >= X64_R8 then 2 else 1;
+    ins' = ins.push(xi(X64_PUSH_R, 0, r, 0, 0));
     pregs' = pregs.push(r);
     poffs' = poffs.push(cur_off + step);
     cur_off' = cur_off + step;
   };
-  p2 = build_x64_alloc(
-    p_st.ins.push(X64Inst(op: X64_MOV_RR, dst: 5, src: 4, disp: 0, imm: 0, cc: 0)),
-    sub_rsp,
-    needs_chk,
-    chk_arg,
-  );
-  off1 = p_st.cur_off + 3;
-  alloc_off = if sub_rsp == 0 { off1 } else if needs_chk { off1 + 15 } else if sub_rsp <= 127 {
-    off1 + 4
-  } else { off1 + 7 };
+  p2 = build_x64_alloc(p_st.ins.push(xi(X64_MOV_RR, X64_RBP, X64_RSP, 0, 0)), sub_rsp, needs_chk, chk_arg);
+  off1 = p_st.cur_off + X64_MOV_RBP_RSP_LEN;
+  alloc_off = if sub_rsp == 0 { off1 } else if needs_chk { off1 + X64_CHKSTK_SEQ_LEN } else if sub_rsp
+    <= I8_MAX { off1 + X64_SUB_RI8_LEN } else { off1 + X64_SUB_RI32_LEN };
   xmm_st = loop i {
     initial .ins = p2;
     initial .soffs: [int] = [];
     initial .poffs: [int] = [];
     initial .coff = alloc_off;
     while i < saved_vecs.len;
-    xr = gi(saved_vecs, i, 6);
-    disp = base_out + i * 16;
-    one = X64Inst(op: X64_MOVAPS_STORE, dst: 4, src: xr, disp:, imm: 0, cc: 0);
+    xr = gi(saved_vecs, i, X64_XMM6);
+    disp = base_out + i * VEC_SPILL_BYTES;
+    one = xi(X64_MOVAPS_STORE, X64_RSP, xr, disp, 0);
     (eb, _) = x64_encode_and_verify([one]);
     ins' = ins.push(one);
     soffs' = soffs.push(disp);
@@ -211,15 +257,15 @@ local synth_x64_frame(
   cryptosafe: bool,
 ) -> SynthesizedFrame {
   rz_avail = abi_effective_red_zone(spec, cryptosafe);
-  raw_local = align_up(local_bytes, 16) + saved_vecs.len * 16;
+  raw_local = align_up(local_bytes, STACK_ALIGN_BYTES) + saved_vecs.len * VEC_SPILL_BYTES;
   use_rz = is_leaf && rz_avail > 0 && saved_gprs.len == 0 && raw_local <= rz_avail && out_arg_bytes == 0;
   base_out = if is_leaf then 0 else align_up(
     if out_arg_bytes > spec.shadow_space_bytes then out_arg_bytes else spec.shadow_space_bytes,
-    16,
+    STACK_ALIGN_BYTES,
   );
   raw_sub = if use_rz then 0 else raw_local + base_out;
-  rem16 = bitAnd((1 + saved_gprs.len) * 8 + 8 + raw_sub, 15);
-  sub_rsp = if use_rz then 0 else raw_sub + (if rem16 == 0 then 0 else 16 - rem16);
+  rem16 = bitAnd((1 + saved_gprs.len) * WORD_BYTES + WORD_BYTES + raw_sub, STACK_ALIGN_MASK);
+  sub_rsp = if use_rz then 0 else raw_sub + (if rem16 == 0 then 0 else STACK_ALIGN_BYTES - rem16);
   needs_chk = abi_needs_chkstk(spec, sub_rsp);
   chk_arg = abi_chkstk_arg_value(spec, sub_rsp);
   pm = build_x64_prologue(saved_gprs, saved_vecs, base_out, sub_rsp, needs_chk, chk_arg);
@@ -229,9 +275,9 @@ local synth_x64_frame(
   (c_bytes, c_cnt, c_ok) = if needs_chk then emit_win64_chkstk() else ([], 0, true);
   seh = if spec.profile_id == ABI_WIN64_X64 {
     emit_win64_seh(
-      4096,
+      DEFAULT_BEGIN_RVA,
       p_bytes.len + e_bytes.len,
-      8192,
+      DEFAULT_XDATA_RVA,
       p_bytes.len,
       sub_rsp,
       pm.pregs,
@@ -260,41 +306,6 @@ local synth_x64_frame(
 
 // --- 3. AArch64 & Wasm32 Frame Synthesis ---
 
-local push_arm_if(ins: [ArmInst], cond: bool, extra: ArmInst) -> [ArmInst] = if cond {
-  ins.push(extra)
-} else { ins };
-
-local push_arm_sp_adj(ins: [ArmInst], is_sub: bool, bytes: int) -> [ArmInst] {
-  op = if is_sub then ARM_SUB_IMM else ARM_ADD_IMM;
-  hi = shr(bytes, 12);
-  lo = bitAnd(bytes, 4095);
-  i1 = push_arm_if(ins, hi > 0, ArmInst(op:, rd: 31, rn: 31, rm: 0, ra: 0, imm: hi, cond: 0, shift: 12));
-  push_arm_if(i1, lo > 0, ArmInst(op:, rd: 31, rn: 31, rm: 0, ra: 0, imm: lo, cond: 0, shift: 0))
-}
-
-local build_arm64_alloc(frame_bytes: int, ob: int, needs_chk: bool, chk_arg: int) -> [ArmInst] {
-  if needs_chk {
-    lo16 = bitAnd(chk_arg, 65535);
-    hi16 = bitAnd(shr(chk_arg, 16), 65535);
-    m0 = [ArmInst(op: ARM_MOVZ, rd: 15, rn: 0, rm: 0, ra: 0, imm: lo16, cond: 0, shift: 0)];
-    m1 = push_arm_if(
-      m0,
-      hi16 > 0,
-      ArmInst(op: ARM_MOVK, rd: 15, rn: 0, rm: 0, ra: 0, imm: hi16, cond: 0, shift: 16),
-    );
-    m1
-      .push(ArmInst(op: ARM_BL, rd: 0, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0))
-      .push(ArmInst(op: ARM_SUB_EXT_SP, rd: 31, rn: 31, rm: 15, ra: 0, imm: 0, cond: 0, shift: 4))
-      .push(ArmInst(op: ARM_STP_OFF, rd: 29, rn: 31, rm: 0, ra: 30, imm: ob, cond: 0, shift: 0))
-  } else if ob == 0 && frame_bytes <= 504 {
-    [ArmInst(op: ARM_STP_PRE, rd: 29, rn: 31, rm: 0, ra: 30, imm: -frame_bytes, cond: 0, shift: 0)]
-  } else {
-    push_arm_sp_adj([], true, frame_bytes).push(
-      ArmInst(op: ARM_STP_OFF, rd: 29, rn: 31, rm: 0, ra: 30, imm: ob, cond: 0, shift: 0),
-    )
-  }
-}
-
 local build_arm64_prologue(
   saved_gprs: [int],
   saved_vecs: [int],
@@ -305,36 +316,32 @@ local build_arm64_prologue(
   cryptosafe: bool,
 ) -> [ArmInst] {
   p1 = build_arm64_alloc(frame_bytes, ob, needs_chk, chk_arg).push(
-    ArmInst(op: ARM_ADD_IMM, rd: 29, rn: 31, rm: 0, ra: 0, imm: ob, cond: 0, shift: 0),
+    ai(ARM_ADD_IMM, A64_FP, A64_SP, 0, 0, ob, 0),
   );
-  p2 = push_arm_if(
-    p1,
-    cryptosafe,
-    ArmInst(op: ARM_MSR_DIT, rd: 0, rn: 0, rm: 0, ra: 0, imm: 1, cond: 0, shift: 0),
-  );
+  p2 = push_arm_if(p1, cryptosafe, ai(ARM_MSR_DIT, 0, 0, 0, 0, 1, 0));
   p3 = loop k {
     initial .ins = p2;
     while k * 2 < saved_gprs.len;
-    r0 = gi(saved_gprs, k * 2, 19);
-    off = ob + 16 + k * 16;
+    r0 = gi(saved_gprs, k * 2, A64_X19);
+    off = ob + STACK_ALIGN_BYTES + k * STACK_ALIGN_BYTES;
     if k * 2 + 1 < saved_gprs.len {
-      r1 = gi(saved_gprs, k * 2 + 1, 20);
-      ins' = ins.push(ArmInst(op: ARM_STP_OFF, rd: r0, rn: 31, rm: 0, ra: r1, imm: off, cond: 0, shift: 0));
+      r1 = gi(saved_gprs, k * 2 + 1, A64_X20);
+      ins' = ins.push(ai(ARM_STP_OFF, r0, A64_SP, 0, r1, off, 0));
     } else {
-      ins' = ins.push(ArmInst(op: ARM_STR_OFF, rd: r0, rn: 31, rm: 0, ra: 0, imm: off, cond: 0, shift: 0));
+      ins' = ins.push(ai(ARM_STR_OFF, r0, A64_SP, 0, 0, off, 0));
     };
   }.ins;
-  fp_base = ob + 16 + align_up(saved_gprs.len * 8, 16);
+  fp_base = ob + STACK_ALIGN_BYTES + align_up(saved_gprs.len * WORD_BYTES, STACK_ALIGN_BYTES);
   loop k {
     initial .ins = p3;
     while k * 2 < saved_vecs.len;
-    v0 = gi(saved_vecs, k * 2, 8);
-    off = fp_base + k * 16;
+    v0 = gi(saved_vecs, k * 2, A64_V8);
+    off = fp_base + k * STACK_ALIGN_BYTES;
     if k * 2 + 1 < saved_vecs.len {
-      v1 = gi(saved_vecs, k * 2 + 1, 9);
-      ins' = ins.push(ArmInst(op: ARM_STP_D_OFF, rd: v0, rn: 31, rm: 0, ra: v1, imm: off, cond: 0, shift: 0));
+      v1 = gi(saved_vecs, k * 2 + 1, A64_V9);
+      ins' = ins.push(ai(ARM_STP_D_OFF, v0, A64_SP, 0, v1, off, 0));
     } else {
-      ins' = ins.push(ArmInst(op: ARM_STR_D_OFF, rd: v0, rn: 31, rm: 0, ra: 0, imm: off, cond: 0, shift: 0));
+      ins' = ins.push(ai(ARM_STR_D_OFF, v0, A64_SP, 0, 0, off, 0));
     };
   }.ins
 }
@@ -347,52 +354,40 @@ local build_arm64_epilogue(
   needs_chk: bool,
   cryptosafe: bool,
 ) -> [ArmInst] {
-  fp_base = ob + 16 + align_up(saved_gprs.len * 8, 16);
+  fp_base = ob + STACK_ALIGN_BYTES + align_up(saved_gprs.len * WORD_BYTES, STACK_ALIGN_BYTES);
   e0 = loop k {
     initial .ins: [ArmInst] = [];
     while k * 2 < saved_vecs.len;
-    v0 = gi(saved_vecs, k * 2, 8);
-    off = fp_base + k * 16;
+    v0 = gi(saved_vecs, k * 2, A64_V8);
+    off = fp_base + k * STACK_ALIGN_BYTES;
     if k * 2 + 1 < saved_vecs.len {
-      v1 = gi(saved_vecs, k * 2 + 1, 9);
-      ins' = ins.push(ArmInst(op: ARM_LDP_D_OFF, rd: v0, rn: 31, rm: 0, ra: v1, imm: off, cond: 0, shift: 0));
+      v1 = gi(saved_vecs, k * 2 + 1, A64_V9);
+      ins' = ins.push(ai(ARM_LDP_D_OFF, v0, A64_SP, 0, v1, off, 0));
     } else {
-      ins' = ins.push(ArmInst(op: ARM_LDR_D_OFF, rd: v0, rn: 31, rm: 0, ra: 0, imm: off, cond: 0, shift: 0));
+      ins' = ins.push(ai(ARM_LDR_D_OFF, v0, A64_SP, 0, 0, off, 0));
     };
   }.ins;
   e1 = loop k {
     initial .ins = e0;
     while k * 2 < saved_gprs.len;
-    r0 = gi(saved_gprs, k * 2, 19);
-    off = ob + 16 + k * 16;
+    r0 = gi(saved_gprs, k * 2, A64_X19);
+    off = ob + STACK_ALIGN_BYTES + k * STACK_ALIGN_BYTES;
     if k * 2 + 1 < saved_gprs.len {
-      r1 = gi(saved_gprs, k * 2 + 1, 20);
-      ins' = ins.push(ArmInst(op: ARM_LDP_OFF, rd: r0, rn: 31, rm: 0, ra: r1, imm: off, cond: 0, shift: 0));
+      r1 = gi(saved_gprs, k * 2 + 1, A64_X20);
+      ins' = ins.push(ai(ARM_LDP_OFF, r0, A64_SP, 0, r1, off, 0));
     } else {
-      ins' = ins.push(ArmInst(op: ARM_LDR_OFF, rd: r0, rn: 31, rm: 0, ra: 0, imm: off, cond: 0, shift: 0));
+      ins' = ins.push(ai(ARM_LDR_OFF, r0, A64_SP, 0, 0, off, 0));
     };
   }.ins;
-  e2a = push_arm_if(
-    e1,
-    cryptosafe,
-    ArmInst(op: ARM_EOR_RR, rd: 16, rn: 16, rm: 16, ra: 0, imm: 0, cond: 0, shift: 0),
-  );
-  e2 = push_arm_if(
-    e2a,
-    cryptosafe,
-    ArmInst(op: ARM_MSR_DIT, rd: 0, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0),
-  );
-  ret_i = ArmInst(op: ARM_RET, rd: 0, rn: 30, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0);
-  if !needs_chk && ob == 0 && frame_bytes <= 504 {
-    e2
-      .push(ArmInst(op: ARM_LDP_POST, rd: 29, rn: 31, rm: 0, ra: 30, imm: frame_bytes, cond: 0, shift: 0))
-      .push(ret_i)
+  e2a = push_arm_if(e1, cryptosafe, ai(ARM_EOR_RR, A64_IP0, A64_IP0, A64_IP0, 0, 0, 0));
+  e2 = push_arm_if(e2a, cryptosafe, ai(ARM_MSR_DIT, 0, 0, 0, 0, 0, 0));
+  ret_i = ai(ARM_RET, 0, A64_LR, 0, 0, 0, 0);
+  if !needs_chk && ob == 0 && frame_bytes <= ARM64_STP_MAX_OFF {
+    e2.push(ai(ARM_LDP_POST, A64_FP, A64_SP, 0, A64_LR, frame_bytes, 0)).push(ret_i)
   } else {
-    push_arm_sp_adj(
-      e2.push(ArmInst(op: ARM_LDP_OFF, rd: 29, rn: 31, rm: 0, ra: 30, imm: ob, cond: 0, shift: 0)),
-      false,
-      frame_bytes,
-    ).push(ret_i)
+    push_arm_sp_adj(e2.push(ai(ARM_LDP_OFF, A64_FP, A64_SP, 0, A64_LR, ob, 0)), false, frame_bytes).push(
+      ret_i,
+    )
   }
 }
 
@@ -404,9 +399,11 @@ local synth_arm64_frame(
   out_arg_bytes: int,
   cryptosafe: bool,
 ) -> SynthesizedFrame {
-  ob = align_up(out_arg_bytes, 16);
-  save_area = 16 + align_up(saved_gprs.len * 8, 16) + align_up(saved_vecs.len * 8, 16);
-  frame_bytes = align_up(ob + save_area + local_bytes, 16);
+  ob = align_up(out_arg_bytes, STACK_ALIGN_BYTES);
+  save_area = STACK_ALIGN_BYTES
+    + align_up(saved_gprs.len * WORD_BYTES, STACK_ALIGN_BYTES)
+    + align_up(saved_vecs.len * WORD_BYTES, STACK_ALIGN_BYTES);
+  frame_bytes = align_up(ob + save_area + local_bytes, STACK_ALIGN_BYTES);
   needs_chk = abi_needs_chkstk(spec, frame_bytes);
   chk_arg = abi_chkstk_arg_value(spec, frame_bytes);
   p_all = build_arm64_prologue(saved_gprs, saved_vecs, frame_bytes, ob, needs_chk, chk_arg, cryptosafe);
@@ -416,7 +413,16 @@ local synth_arm64_frame(
   (c_bytes, c_cnt, c_ok) = if needs_chk then emit_win_arm64_chkstk() else ([], 0, true);
   clen = p_bytes.len + e_bytes.len;
   seh = if spec.profile_id == ABI_WINDOWS_ARM64 {
-    emit_win_arm64_seh_out(4096, clen, 8192, frame_bytes, ob, saved_gprs.len, saved_vecs.len, needs_chk)
+    emit_win_arm64_seh_out(
+      DEFAULT_BEGIN_RVA,
+      clen,
+      DEFAULT_XDATA_RVA,
+      frame_bytes,
+      ob,
+      saved_gprs.len,
+      saved_vecs.len,
+      needs_chk,
+    )
   } else { no_seh() };
   SynthesizedFrame(
     frame_bytes:,
@@ -434,24 +440,8 @@ local synth_arm64_frame(
   )
 }
 
-/// Appends canonical signed LEB128 bytes for non-negative [val] onto [buf].
-local push_sleb_pos(buf: [int], val: int) -> [int] = loop t {
-  initial rem = val;
-  initial .out = buf;
-  initial done = false;
-  while !done && t < 6;
-  b7 = bitAnd(rem, 127);
-  nxt = shr(rem, 7);
-  fin = nxt == 0 && b7 < 64;
-  out' = out.push(if fin then b7 else b7 + 128);
-  rem' = nxt;
-  done' = fin;
-}.out;
-
 local synth_wasm_frame(local_bytes: int) -> SynthesizedFrame {
-  fb = align_up(local_bytes, 16);
-  p = if fb > 0 then push_sleb_pos([35, 0, 65], fb).push(107).push(36).push(0) else [];
-  e = if fb > 0 then push_sleb_pos([35, 0, 65], fb).push(106).push(36).push(0).push(15) else [15];
+  (fb, p, e, ic) = synth_wasm_frame_raw(local_bytes);
   SynthesizedFrame(
     frame_bytes: fb,
     shadow_bytes: 0,
@@ -461,12 +451,12 @@ local synth_wasm_frame(local_bytes: int) -> SynthesizedFrame {
     prologue_bytes: p,
     epilogue_bytes: e,
     chkstk_bytes: [],
-    inst_count: if fb > 0 then 9 else 1,
+    inst_count: ic,
     roundtrip_ok: true,
     seh: no_seh(),
     cfi: CfiData(
       enabled: false,
-      cfa_reg: -1,
+      cfa_reg: NO_REG,
       cfa_offset: 0,
       saved_dwarf_regs: [],
       saved_cfa_offs: [],

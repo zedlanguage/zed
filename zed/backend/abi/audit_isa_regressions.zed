@@ -6,6 +6,31 @@
 
 import call_frame.{synthesize_call_frame};
 
+import consts.{
+  A64_FP,
+  A64_SP,
+  A64_V8,
+  A64_V9,
+  A64_V10,
+  A64_V11,
+  A64_V12,
+  A64_V13,
+  A64_V14,
+  A64_V15,
+  A64_X19,
+  A64_X20,
+  ARM64_INSN_BYTES,
+  DEFAULT_BEGIN_RVA,
+  DEFAULT_XDATA_RVA,
+  NO_REG,
+  STACK_ALIGN_BYTES,
+  WIN64_SHADOW_BYTES,
+  WIN_PAGE_BYTES,
+  X64_RBX,
+  X64_XMM0,
+  X64_XMM5,
+};
+
 import inst_arm64.{
   ARM_LDP_D_OFF,
   ARM_LDP_OFF,
@@ -17,6 +42,15 @@ import inst_arm64.{
 };
 
 import inst_x64.{X64_XORPS_RR, x64_decode_inst};
+
+import seh_arm64.{
+  ARM64_PDATA_MAX_FRAME_UNITS,
+  ARM64_PDATA_SH_CR,
+  ARM64_PDATA_SH_FRAME,
+  ARM64_PDATA_SH_REGF,
+  ARM64_PDATA_SH_REGI,
+  ARM64_UW_REG_2BIT_MASK,
+};
 
 import seh_cfi.{DW_CFA_DEF_CFA, emit_dwarf_cfi_data, emit_win_arm64_seh, verify_seh_unwind};
 
@@ -31,13 +65,24 @@ import spec.{
 
 import util.{gi, read_u32_le};
 
+local PDATA_REGF_MASK: int = 7;
+
+local PDATA_REGI_MASK: int = 15;
+
+local EPILOGUE_DECODE_CAP: int = 64;
+
 /// Regression test for Bug 1: Wasm32 shadow-stack prologue/epilogue must encode `fb >= 64` with SLEB128.
 reg_bug1_wasm32_sleb_frame(local_bytes: int) -> (int, int, int, int) {
   match abi_spec_for_target(TARGET_WASM32_WASI) {
-    #invalidTarget -> (-1, -1, -1, -1),
+    #invalidTarget -> (NO_REG, NO_REG, NO_REG, NO_REG),
     spec -> {
       f = synthesize_call_frame(spec, [], [], local_bytes, 0, true, false);
-      (f.prologue_bytes.len, gi(f.prologue_bytes, 3, -1), gi(f.prologue_bytes, 4, -1), f.epilogue_bytes.len)
+      (
+        f.prologue_bytes.len,
+        gi(f.prologue_bytes, 3, NO_REG),
+        gi(f.prologue_bytes, 4, NO_REG),
+        f.epilogue_bytes.len,
+      )
     },
   }
 } test { 64 -> (8, 192, 0, 9), 128 -> (8, 128, 1, 9) }
@@ -46,23 +91,58 @@ reg_bug1_wasm32_sleb_frame(local_bytes: int) -> (int, int, int, int) {
 /// saves.
 reg_bug2_arm64_odd_fp_ldp(_k: int) -> (int, int, int, bool, bool) {
   e_d = arm64_encode_word(
-    ArmInst(op: ARM_LDP_D_OFF, rd: 8, rn: 31, rm: 0, ra: 8, imm: 16, cond: 0, shift: 0),
+    ArmInst(
+      op: ARM_LDP_D_OFF,
+      rd: A64_V8,
+      rn: A64_SP,
+      rm: 0,
+      ra: A64_V8,
+      imm: STACK_ALIGN_BYTES,
+      cond: 0,
+      shift: 0,
+    ),
   );
   e_g = arm64_encode_word(
-    ArmInst(op: ARM_LDP_OFF, rd: 19, rn: 31, rm: 0, ra: 19, imm: 16, cond: 0, shift: 0),
+    ArmInst(
+      op: ARM_LDP_OFF,
+      rd: A64_X19,
+      rn: A64_SP,
+      rm: 0,
+      ra: A64_X19,
+      imm: STACK_ALIGN_BYTES,
+      cond: 0,
+      shift: 0,
+    ),
   );
   e_p = arm64_encode_word(
-    ArmInst(op: ARM_LDP_POST, rd: 29, rn: 31, rm: 0, ra: 29, imm: 16, cond: 0, shift: 0),
+    ArmInst(
+      op: ARM_LDP_POST,
+      rd: A64_FP,
+      rn: A64_SP,
+      rm: 0,
+      ra: A64_FP,
+      imm: STACK_ALIGN_BYTES,
+      cond: 0,
+      shift: 0,
+    ),
   );
   match abi_spec_for_target(TARGET_AARCH64_LINUX) {
     #invalidTarget -> (e_d, e_g, e_p, false, false),
     spec -> {
-      f = synthesize_call_frame(spec, [19, 20], [8, 9, 10], 32, 0, false, false);
-      n_words = f.epilogue_bytes.len div 4;
+      f = synthesize_call_frame(
+        spec,
+        [A64_X19, A64_X20],
+        [A64_V8, A64_V9, A64_V10],
+        WIN64_SHADOW_BYTES,
+        0,
+        false,
+        false,
+      );
+      n_words = f.epilogue_bytes.len div ARM64_INSN_BYTES;
       no_dup = loop i {
         initial .good = true;
         while i < n_words && good;
-        w = read_u32_le(f.epilogue_bytes, i * 4);
+        w = read_u32_le(f.epilogue_bytes, i * ARM64_INSN_BYTES);
         match arm64_decode_word(w) {
           #decodeError -> {
             good' = false;
@@ -83,17 +163,17 @@ reg_bug2_arm64_odd_fp_ldp(_k: int) -> (int, int, int, bool, bool) {
 /// `0` for `0`; `saved_fp_cnt == 1` falls back to full `.xdata`).
 reg_bug3_win_arm64_packed_pdata(_k: int) -> (bool, bool, int, int, int, int) {
   match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
-    #invalidTarget -> (false, false, -1, -1, -1, -1),
+    #invalidTarget -> (false, false, NO_REG, NO_REG, NO_REG, NO_REG),
     spec -> {
-      f = synthesize_call_frame(spec, [19], [8, 9], 32, 0, false, false);
-      w1 = read_u32_le(f.seh.pdata, 4);
+      f = synthesize_call_frame(spec, [A64_X19], [A64_V8, A64_V9], WIN64_SHADOW_BYTES, 0, false, false);
+      w1 = read_u32_le(f.seh.pdata, ARM64_INSN_BYTES);
       (
         f.seh.is_packed_arm64,
         f.roundtrip_ok,
-        bitAnd(shr(w1, 13), 7),
-        bitAnd(shr(w1, 16), 15),
-        bitAnd(shr(w1, 21), 3),
-        bitAnd(shr(w1, 23), 511),
+        bitAnd(shr(w1, ARM64_PDATA_SH_REGF), PDATA_REGF_MASK),
+        bitAnd(shr(w1, ARM64_PDATA_SH_REGI), PDATA_REGI_MASK),
+        bitAnd(shr(w1, ARM64_PDATA_SH_CR), ARM64_UW_REG_2BIT_MASK),
+        bitAnd(shr(w1, ARM64_PDATA_SH_FRAME), ARM64_PDATA_MAX_FRAME_UNITS),
       )
     },
   }
@@ -103,20 +183,18 @@ reg_bug3_win_arm64_packed_pdata(_k: int) -> (bool, bool, int, int, int, int) {
 /// packing, `set_fp (0xE1)`, `save_fplr #0 (0x40)` + `alloc_m(4096)` (no SP double-count).
 reg_bug4_win_arm64_xdata_pairs(_k: int) -> (bool, int, int, int, int, int, int) {
   match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
-    #invalidTarget -> (false, -1, -1, -1, -1, -1, -1),
+    #invalidTarget -> (false, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG),
     spec -> {
-      seh = emit_win_arm64_seh(4096, 64, 8192, 4096, 10, 8, true);
+      seh = emit_win_arm64_seh(DEFAULT_BEGIN_RVA, 64, DEFAULT_XDATA_RVA, WIN_PAGE_BYTES, 10, 8, true);
       ok = !seh.is_packed_arm64 && verify_seh_unwind(spec, seh, 64);
-      // Reverse order: FP k=2 (d12,d13) at [6,7]=(217,16); GPR k=4 (x27,x28) at [12,13]=(202,10); set_fp=225
-      // at [22]; save_fplr #0=64 at [23].
       (
         ok,
-        gi(seh.xdata, 6, -1),
-        gi(seh.xdata, 7, -1),
-        gi(seh.xdata, 12, -1),
-        gi(seh.xdata, 13, -1),
-        gi(seh.xdata, 22, -1),
-        gi(seh.xdata, 23, -1),
+        gi(seh.xdata, 6, NO_REG),
+        gi(seh.xdata, 7, NO_REG),
+        gi(seh.xdata, 12, NO_REG),
+        gi(seh.xdata, 13, NO_REG),
+        gi(seh.xdata, 22, NO_REG),
+        gi(seh.xdata, 23, NO_REG),
       )
     },
   }
@@ -126,19 +204,16 @@ reg_bug4_win_arm64_xdata_pairs(_k: int) -> (bool, int, int, int, int, int, int) 
 /// `x29`/`x30`/GPRs, 16-byte aligned `fp_base` for odd `saved_gprs.len`, and `DW_CFA_offset_extended`.
 reg_bug5_arm64_dwarf_cfi(_k: int) -> (int, int, int, int, int, int, int) {
   match abi_spec_for_target(TARGET_AARCH64_LINUX) {
-    #invalidTarget -> (-1, -1, -1, -1, -1, -1, -1),
+    #invalidTarget -> (NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG),
     spec -> {
-      cfi = emit_dwarf_cfi_data(spec, [19], [8], 160);
-      // Bytes 0..5: DW_CFA_DEF_CFA(12), 31, ULEB128(160)=[160, 1], DW_CFA_DEF_CFA_REGISTER(13), 29. Bytes
-      // 6..11: DW_CFA_offset x29(157, 20), x30(158, 19), x19(147, 18). Bytes 12..14:
-      // DW_CFA_offset_extended(5), ULEB128(72)=72, ULEB128(16)=16 (`fp_base=32`, CFA-128).
+      cfi = emit_dwarf_cfi_data(spec, [A64_X19], [A64_V8], 160);
       (
-        gi(cfi.cfa_bytes, 0, -1),
-        gi(cfi.cfa_bytes, 2, -1),
-        gi(cfi.cfa_bytes, 3, -1),
-        gi(cfi.cfa_bytes, 12, -1),
-        gi(cfi.cfa_bytes, 13, -1),
-        gi(cfi.cfa_bytes, 14, -1),
+        gi(cfi.cfa_bytes, 0, NO_REG),
+        gi(cfi.cfa_bytes, 2, NO_REG),
+        gi(cfi.cfa_bytes, 3, NO_REG),
+        gi(cfi.cfa_bytes, 12, NO_REG),
+        gi(cfi.cfa_bytes, 13, NO_REG),
+        gi(cfi.cfa_bytes, 14, NO_REG),
         gi(cfi.saved_cfa_offs, 3, 0),
       )
     },
@@ -146,14 +221,14 @@ reg_bug5_arm64_dwarf_cfi(_k: int) -> (int, int, int, int, int, int, int) {
 } test { 0 -> (DW_CFA_DEF_CFA, 160, 1, 5, 72, 16, -128) }
 
 local check_cryptosafe_tid(tid: int) -> (bool, int) = match abi_spec_for_target(tid) {
-  #invalidTarget -> (false, -1),
+  #invalidTarget -> (false, NO_REG),
   spec -> {
-    f = synthesize_call_frame(spec, [3], [], 32, 0, false, true);
+    f = synthesize_call_frame(spec, [X64_RBX], [], WIN64_SHADOW_BYTES, 0, false, true);
     st = loop t {
       initial off = 0;
       initial .ok = f.roundtrip_ok;
-      initial .xorps_dst = -1;
-      while off < f.epilogue_bytes.len && ok && t < 64;
+      initial .xorps_dst = NO_REG;
+      while off < f.epilogue_bytes.len && ok && t < EPILOGUE_DECODE_CAP;
       match x64_decode_inst(f.epilogue_bytes, off) {
         #decodeError -> {
           ok' = false;
@@ -166,7 +241,7 @@ local check_cryptosafe_tid(tid: int) -> (bool, int) = match abi_spec_for_target(
         },
       };
     };
-    (st.ok && st.xorps_dst != 0, st.xorps_dst)
+    (st.ok && st.xorps_dst != X64_XMM0, st.xorps_dst)
   },
 };
 
@@ -176,26 +251,24 @@ reg_bug6_cryptosafe_no_xmm0_wipe(_k: int) -> (bool, bool, int, int) {
   (ok_l, d_l) = check_cryptosafe_tid(TARGET_X86_64_LINUX);
   (ok_w, d_w) = check_cryptosafe_tid(TARGET_X86_64_WINDOWS);
   (ok_l, ok_w, d_l, d_w)
-} test { 0 -> (true, true, 5, 5) }
+} test { 0 -> (true, true, X64_XMM5, X64_XMM5) }
 
 /// Regression test for Bug 7: Windows ARM64 `saved_fp_cnt == 1` falls back to full `.xdata` using `save_freg`
 /// (`0xDC`) + `save_reg` (`0xD0`) + `save_fplr_x`, while `saved_fp_cnt == 8` packs with `RegF=7`.
 reg_bug7_win_arm64_odd_and_single_fp_seh(_k: int) -> (bool, int, int, int, bool, int) {
   match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
-    #invalidTarget -> (false, -1, -1, -1, false, -1),
+    #invalidTarget -> (false, NO_REG, NO_REG, NO_REG, false, NO_REG),
     spec -> {
-      s1 = emit_win_arm64_seh(4096, 48, 8192, 64, 3, 1, false);
-      s8 = emit_win_arm64_seh(4096, 64, 8192, 128, 2, 8, false);
-      w8 = read_u32_le(s8.pdata, 4);
-      // s1 xdata codes (starting at byte 4): save_freg d8 (220, 6), save_reg x21 (208, 132), save_regp
-      // x19..x20 (200, 2), set_fp (225), save_fplr_x #64 (128 + 7 = 135), end (228).
+      s1 = emit_win_arm64_seh(DEFAULT_BEGIN_RVA, 48, DEFAULT_XDATA_RVA, 64, 3, 1, false);
+      s8 = emit_win_arm64_seh(DEFAULT_BEGIN_RVA, 64, DEFAULT_XDATA_RVA, 128, 2, 8, false);
+      w8 = read_u32_le(s8.pdata, ARM64_INSN_BYTES);
       (
         !s1.is_packed_arm64 && verify_seh_unwind(spec, s1, 48),
-        gi(s1.xdata, 4, -1),
-        gi(s1.xdata, 6, -1),
-        gi(s1.xdata, 11, -1),
+        gi(s1.xdata, 4, NO_REG),
+        gi(s1.xdata, 6, NO_REG),
+        gi(s1.xdata, 11, NO_REG),
         s8.is_packed_arm64 && verify_seh_unwind(spec, s8, 64),
-        bitAnd(shr(w8, 13), 7),
+        bitAnd(shr(w8, ARM64_PDATA_SH_REGF), PDATA_REGF_MASK),
       )
     },
   }
@@ -205,23 +278,39 @@ reg_bug7_win_arm64_odd_and_single_fp_seh(_k: int) -> (bool, int, int, int, bool,
 /// `out_arg_bytes`.
 reg_bug7_win_arm64_unwind_and_out_args(_k: int) -> (int, int, bool, int, int, int, int) {
   match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
-    #invalidTarget -> (-1, -1, false, -1, -1, -1, -1),
+    #invalidTarget -> (NO_REG, NO_REG, false, NO_REG, NO_REG, NO_REG, NO_REG),
     spec -> {
-      f0 = synthesize_call_frame(spec, [19], [], 32, 0, false, false);
-      f8 = synthesize_call_frame(spec, [19], [8, 9, 10, 11, 12, 13, 14, 15], 32, 0, false, false);
-      f1 = synthesize_call_frame(spec, [19], [8], 32, 0, false, false);
-      f_odd = emit_win_arm64_seh(4096, 64, 8192, 4096, 3, 3, true);
-      f_out = synthesize_call_frame(spec, [19], [8, 9], 32, 32, false, false);
-      stp_off = match arm64_decode_word(read_u32_le(f_out.prologue_bytes, 4)) {
-        #decodeError -> -1,
+      f0 = synthesize_call_frame(spec, [A64_X19], [], WIN64_SHADOW_BYTES, 0, false, false);
+      f8 = synthesize_call_frame(
+        spec,
+        [A64_X19],
+        [A64_V8, A64_V9, A64_V10, A64_V11, A64_V12, A64_V13, A64_V14, A64_V15],
+        WIN64_SHADOW_BYTES,
+        0,
+        false,
+        false,
+      );
+      f1 = synthesize_call_frame(spec, [A64_X19], [A64_V8], WIN64_SHADOW_BYTES, 0, false, false);
+      f_odd = emit_win_arm64_seh(DEFAULT_BEGIN_RVA, 64, DEFAULT_XDATA_RVA, WIN_PAGE_BYTES, 3, 3, true);
+      f_out = synthesize_call_frame(
+        spec,
+        [A64_X19],
+        [A64_V8, A64_V9],
+        WIN64_SHADOW_BYTES,
+        WIN64_SHADOW_BYTES,
+        false,
+        false,
+      );
+      stp_off = match arm64_decode_word(read_u32_le(f_out.prologue_bytes, ARM64_INSN_BYTES)) {
+        #decodeError -> NO_REG,
         ins -> if ins.op == ARM_STP_OFF then ins.imm else -2,
       };
-      rf0 = bitAnd(shr(read_u32_le(f0.seh.pdata, 4), 13), 7);
-      rf8 = bitAnd(shr(read_u32_le(f8.seh.pdata, 4), 13), 7);
+      rf0 = bitAnd(shr(read_u32_le(f0.seh.pdata, ARM64_INSN_BYTES), ARM64_PDATA_SH_REGF), PDATA_REGF_MASK);
+      rf8 = bitAnd(shr(read_u32_le(f8.seh.pdata, ARM64_INSN_BYTES), ARM64_PDATA_SH_REGF), PDATA_REGF_MASK);
       no_pack1 = !f1.seh.is_packed_arm64 && f8.seh.is_packed_arm64 && !f_out.seh.is_packed_arm64;
-      g4 = gi(f_odd.xdata, 4, -1);
-      g8 = gi(f_odd.xdata, 8, -1);
-      g13 = gi(f_odd.xdata, 13, -1);
+      g4 = gi(f_odd.xdata, 4, NO_REG);
+      g8 = gi(f_odd.xdata, 8, NO_REG);
+      g13 = gi(f_odd.xdata, 13, NO_REG);
       (rf0, rf8, no_pack1, g4, g8, g13, stp_off)
     },
   }

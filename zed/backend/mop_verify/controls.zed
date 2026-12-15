@@ -21,6 +21,8 @@ import a64.{
 
 import check.{MopHints, PtrFact, mop_check};
 
+import consts.{CT_DIT_OFF, CT_DIT_ON, MOP_NO_REG, WORD_BYTES};
+
 import ct.{CtHints, ct_check, ct_infer_hints, mop_run};
 
 import mop.{MOP_LOAD, MOP_SYS, SYS_FREE, SYS_RET, mk_mop};
@@ -44,6 +46,78 @@ import x64.{
   x64_inst,
 };
 
+/// Control region size in bytes (`64`).
+local CTRL_REGION_LEN: int = 64;
+
+/// Outcome digest packing multiplier (`100 * accesses + edges`).
+local CTRL_DIGEST_SCALE: int = 100;
+
+/// Control outcome code: `#boundsFault`.
+local OUT_BOUNDS: int = -1;
+
+/// Control outcome code: `#uafFault`.
+local OUT_UAF: int = -2;
+
+/// Control outcome code: `#alignFault`.
+local OUT_ALIGN: int = -3;
+
+/// Control outcome code: `#cfgError`.
+local OUT_CFG: int = -4;
+
+/// Control outcome code: `#hintMismatch`.
+local OUT_HINT_MISMATCH: int = -5;
+
+/// Control outcome code: `#hintError`.
+local OUT_HINT_ERROR: int = -6;
+
+/// Control outcome code: `#decodeError`.
+local OUT_DECODE_ERROR: int = -7;
+
+/// CT control outcome: accepted with expected counts.
+local CT_CTRL_OK: int = 0;
+
+/// CT control outcome: `#ctViolation`.
+local CT_CTRL_VIOLATION: int = 1;
+
+/// CT control outcome: `#hintMismatch`.
+local CT_CTRL_HINT_MISMATCH: int = 2;
+
+/// CT control outcome: unexpected / other error.
+local CT_CTRL_OTHER: int = 3;
+
+/// Entry secret taint mask marking register `1` as `#secret`.
+local SECRET_REG1_MASK: int = 2;
+
+/// Interpreter fuel limit for dynamic trace oracles.
+local ORACLE_FUEL: int = 64;
+
+/// Interpreter memory word count (`8` words = `64` bytes).
+local ORACLE_MEM_WORDS: int = 8;
+
+/// Interpreter x86-64 register file size (`16`).
+local X64_REG_COUNT: int = 16;
+
+/// Interpreter AArch64 register file size (`32`).
+local A64_REG_COUNT: int = 32;
+
+/// x86-64 `CMOVL`/`JL` condition code (`12`) used in CT controls.
+local X64_CC_L: int = 12;
+
+/// AArch64 `LT` condition code (`11`) used in CT controls.
+local A64_CC_LT: int = 11;
+
+/// Expected positive safety digest for `mv_check_x64` (`2` accesses, `3` edges).
+local X64_EXPECT_POS_DIGEST: int = 203;
+
+/// Expected negative safety digest for `mv_check_x64` (`-100 - 7` mops).
+local X64_EXPECT_NEG_DIGEST: int = -107;
+
+/// Expected success digest returned by `mv_check_x64`.
+local X64_CTRL_PASS_DIGEST: int = 2031;
+
+/// Expected success digest returned by `mv_ct_controls`.
+local CT_CTRL_PASS_DIGEST: int = 1111;
+
 /// Pointer fact into region `0`.
 local pf(pc: int, reg: int, lo: int, hi: int, md: int, res: int) -> PtrFact = PtrFact(
   pc:,
@@ -66,11 +140,11 @@ local fill(n: int, v: int) -> [int] = loop i {
 local base_prog(d1: int, st_off: int, last: A64Inst) -> [A64Inst] = [
   a64_inst(A64_LDR, 1, 0, 0, 0, 0),
   a64_inst(A64_ADD_IMM, 2, 0, 0, d1, 0),
-  a64_inst(A64_LDR, 3, 2, 0, 8, 0),
+  a64_inst(A64_LDR, 3, 2, 0, WORD_BYTES, 0),
   a64_inst(A64_STR, 3, 2, 0, st_off, 0),
   a64_inst(A64_CMP, 0, 1, 3, 0, 0),
   a64_inst(A64_BCOND, 0, 0, 0, 2, 0),
-  a64_inst(A64_ADD_IMM, 2, 2, 0, 8, 0),
+  a64_inst(A64_ADD_IMM, 2, 2, 0, WORD_BYTES, 0),
   a64_inst(A64_LDR, 4, 2, 0, 0, 0),
   last,
 ];
@@ -83,21 +157,21 @@ local base_facts(d1: int, tight: bool) -> [PtrFact] {
     o1 = out.push(pf(pc, 0, 0, 0, 0, 0));
     out' = if pc >= 2 then o1.push(pf(pc, 2, d1, d1, 0, d1)) else o1;
   }.out;
-  x0.push(if tight then pf(7, 2, d1, d1, 0, d1) else pf(7, 2, d1, d1 + 8, 8, d1))
+  x0.push(if tight then pf(7, 2, d1, d1, 0, d1) else pf(7, 2, d1, d1 + WORD_BYTES, WORD_BYTES, d1))
 }
 
 /// Runs the memory-safety checker on a lowered A64 program, returning `100 * accesses + edges` or a negative
 /// outcome code (`-1` bounds, `-2` UAF, `-3` alignment, `-4` CFG, `-5` mismatch, `-6` hints, `-7` decode).
 local run_check(xs: [A64Inst], facts: [PtrFact], live: [int]) -> int = match cert_lower_a64(enc_a64(xs)) {
-  #decodeError -> -7,
-  prog -> match mop_check(prog, MopHints(region_lens: [64], facts:, live:, callee_saved: 0)) {
-    #boundsFault -> -1,
-    #uafFault -> -2,
-    #alignFault -> -3,
-    #cfgError -> -4,
-    #hintMismatch -> -5,
-    #hintError -> -6,
-    r -> r.accesses * 100 + r.edges,
+  #decodeError -> OUT_DECODE_ERROR,
+  prog -> match mop_check(prog, MopHints(region_lens: [CTRL_REGION_LEN], facts:, live:, callee_saved: 0)) {
+    #boundsFault -> OUT_BOUNDS,
+    #uafFault -> OUT_UAF,
+    #alignFault -> OUT_ALIGN,
+    #cfgError -> OUT_CFG,
+    #hintMismatch -> OUT_HINT_MISMATCH,
+    #hintError -> OUT_HINT_ERROR,
+    r -> r.accesses * CTRL_DIGEST_SCALE + r.edges,
   },
 };
 
@@ -108,37 +182,47 @@ local run_check(xs: [A64Inst], facts: [PtrFact], live: [int]) -> int = match cer
 mv_check_controls() -> int {
   ret = a64_inst(A64_RET, 0, 0, 0, 0, 0);
   live9 = fill(9, 1);
-  good = run_check(base_prog(8, 48, ret), base_facts(8, false), live9);
-  oob = run_check(base_prog(8, 56, ret), base_facts(8, false), live9);
-  lie = run_check(base_prog(8, 48, ret), base_facts(8, true), live9);
-  mis = run_check(base_prog(4, 48, ret), base_facts(4, false), live9);
-  esc = run_check(base_prog(8, 48, a64_inst(A64_ADD_IMM, 5, 5, 0, 1, 0)), base_facts(8, false), live9);
-  unp = run_check(base_prog(8, 48, a64_inst(A64_LDR, 5, 1, 0, 0, 0)), base_facts(8, false), live9);
+  in_bounds_off = CTRL_REGION_LEN - WORD_BYTES * 2;
+  oob_off = CTRL_REGION_LEN - WORD_BYTES;
+  good = run_check(base_prog(WORD_BYTES, in_bounds_off, ret), base_facts(WORD_BYTES, false), live9);
+  oob = run_check(base_prog(WORD_BYTES, oob_off, ret), base_facts(WORD_BYTES, false), live9);
+  lie = run_check(base_prog(WORD_BYTES, in_bounds_off, ret), base_facts(WORD_BYTES, true), live9);
+  mis = run_check(base_prog(4, in_bounds_off, ret), base_facts(4, false), live9);
+  esc = run_check(
+    base_prog(WORD_BYTES, in_bounds_off, a64_inst(A64_ADD_IMM, 5, 5, 0, 1, 0)),
+    base_facts(WORD_BYTES, false),
+    live9,
+  );
+  unp = run_check(
+    base_prog(WORD_BYTES, in_bounds_off, a64_inst(A64_LDR, 5, 1, 0, 0, 0)),
+    base_facts(WORD_BYTES, false),
+    live9,
+  );
   unsorted = [pf(1, 0, 0, 0, 0, 0), pf(0, 0, 0, 0, 0, 0)];
-  bad_h = run_check(base_prog(8, 48, ret), unsorted, live9);
+  bad_h = run_check(base_prog(WORD_BYTES, in_bounds_off, ret), unsorted, live9);
   uaf_prog = [
-    mk_mop(MOP_SYS, -1, -1, -1, 0, SYS_FREE),
-    mk_mop(MOP_LOAD, 1, 0, -1, 0, 0),
-    mk_mop(MOP_SYS, -1, -1, -1, 0, SYS_RET),
+    mk_mop(MOP_SYS, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, 0, SYS_FREE),
+    mk_mop(MOP_LOAD, 1, 0, MOP_NO_REG, 0, 0),
+    mk_mop(MOP_SYS, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, 0, SYS_RET),
   ];
   uaf_facts = [pf(0, 0, 0, 0, 0, 0), pf(1, 0, 0, 0, 0, 0)];
   uaf = match mop_check(
     uaf_prog,
-    MopHints(region_lens: [64], facts: uaf_facts, live: [1, 0, 0], callee_saved: 0),
+    MopHints(region_lens: [CTRL_REGION_LEN], facts: uaf_facts, live: [1, 0, 0], callee_saved: 0),
   ) {
     #uafFault -> 1,
     _r -> 0,
   };
   uaf_lie = match mop_check(
     uaf_prog,
-    MopHints(region_lens: [64], facts: uaf_facts, live: [1, 1, 1], callee_saved: 0),
+    MopHints(region_lens: [CTRL_REGION_LEN], facts: uaf_facts, live: [1, 1, 1], callee_saved: 0),
   ) {
     #hintMismatch -> 1,
     _r -> 0,
   };
-  if good <= 0 { -1 } else if oob != -1 { -2 } else if lie != -5 { -3 } else if mis != -3 { -4 } else if esc
-    != -4 { -5 } else if unp != -1 { -6 } else if bad_h != -6 { -7 } else if uaf != 1 { -8 } else if uaf_lie
-    != 1 { -9 } else { good }
+  if good <= 0 { -1 } else if oob != OUT_BOUNDS { -2 } else if lie != OUT_HINT_MISMATCH { -3 } else if mis
+    != OUT_ALIGN { -4 } else if esc != OUT_CFG { -5 } else if unp != OUT_BOUNDS { -6 } else if bad_h
+    != OUT_HINT_ERROR { -7 } else if uaf != 1 { -8 } else if uaf_lie != 1 { -9 } else { good }
 }
 
 /// Encodes an x86-64 instruction list into one contiguous byte buffer (`[]` on `#invalidInst`).
@@ -163,18 +247,18 @@ local enc_x64(xs: [X64Inst]) -> [int] {
 
 /// Runs memory-safety certification on x86-64 code; returns `100 * accesses + edges` or negative error.
 local x64_safety_run(xs: [X64Inst], fs: [PtrFact]) -> int = match cert_lower_x64(enc_x64(xs)) {
-  #decodeError -> -7,
+  #decodeError -> OUT_DECODE_ERROR,
   prog -> match mop_check(
     prog,
-    MopHints(region_lens: [64], facts: fs, live: fill(prog.len, 1), callee_saved: 0),
+    MopHints(region_lens: [CTRL_REGION_LEN], facts: fs, live: fill(prog.len, 1), callee_saved: 0),
   ) {
-    #boundsFault -> -1 * 100 - prog.len,
-    #uafFault -> -2,
-    #alignFault -> -3,
-    #cfgError -> -4,
-    #hintMismatch -> -5,
-    #hintError -> -6,
-    r -> r.accesses * 100 + r.edges,
+    #boundsFault -> -CTRL_DIGEST_SCALE - prog.len,
+    #uafFault -> OUT_UAF,
+    #alignFault -> OUT_ALIGN,
+    #cfgError -> OUT_CFG,
+    #hintMismatch -> OUT_HINT_MISMATCH,
+    #hintError -> OUT_HINT_ERROR,
+    r -> r.accesses * CTRL_DIGEST_SCALE + r.edges,
   },
 };
 
@@ -188,13 +272,13 @@ local x64_safety_run(xs: [X64Inst], fs: [PtrFact]) -> int = match cert_lower_x64
 mv_check_x64() -> int {
   ok_xs = [
     x64_inst(X64_MOV_RR, 2, 0, 0, 0, 0, 0),
-    x64_inst(X64_LOAD, 1, 2, 0, 0, 8, 0),
-    x64_inst(X64_STORE, 1, 2, 0, 0, 16, 0),
+    x64_inst(X64_LOAD, 1, 2, 0, 0, WORD_BYTES, 0),
+    x64_inst(X64_STORE, 1, 2, 0, 0, WORD_BYTES * 2, 0),
     x64_inst(X64_RET, 0, 0, 0, 0, 0, 0),
   ];
   bad_xs = [
-    x64_inst(X64_LOAD, 1, 0, 0, 0, 8, 0),
-    x64_inst(X64_LEA, 2, 0, 0, 1, 8, 0),
+    x64_inst(X64_LOAD, 1, 0, 0, 0, WORD_BYTES, 0),
+    x64_inst(X64_LEA, 2, 0, 0, 1, WORD_BYTES, 0),
     x64_inst(X64_ADD_RR, 3, 1, 0, 0, 0, 0),
     x64_inst(X64_LOAD, 4, 2, 0, 0, 0, 0),
     x64_inst(X64_RET, 0, 0, 0, 0, 0, 0),
@@ -203,27 +287,27 @@ mv_check_x64() -> int {
   neg = x64_safety_run(bad_xs, [pf(0, 0, 0, 0, 0, 0), pf(1, 0, 0, 0, 0, 0)]);
   ct_ok_code = enc_x64(
     [
-      x64_inst(X64_LOAD, 3, 0, 0, 0, 8, 0),
+      x64_inst(X64_LOAD, 3, 0, 0, 0, WORD_BYTES, 0),
       x64_inst(X64_CMP_RR, 1, 5, 0, 0, 0, 0),
-      x64_inst(X64_CMOVCC, 6, 1, 0, 0, 0, 12),
-      x64_inst(X64_STORE, 6, 0, 0, 0, 16, 0),
+      x64_inst(X64_CMOVCC, 6, 1, 0, 0, 0, X64_CC_L),
+      x64_inst(X64_STORE, 6, 0, 0, 0, WORD_BYTES * 2, 0),
       x64_inst(X64_RET, 0, 0, 0, 0, 0, 0),
     ],
   );
   ct_bad_code = enc_x64(
     [
-      x64_inst(X64_LOAD, 3, 0, 0, 0, 8, 0),
+      x64_inst(X64_LOAD, 3, 0, 0, 0, WORD_BYTES, 0),
       x64_inst(X64_CMP_RR, 1, 5, 0, 0, 0, 0),
-      x64_inst(X64_JCC, 0, 0, 0, 0, 4, 12),
-      x64_inst(X64_STORE, 6, 0, 0, 0, 16, 0),
+      x64_inst(X64_JCC, 0, 0, 0, 0, 4, X64_CC_L),
+      x64_inst(X64_STORE, 6, 0, 0, 0, WORD_BYTES * 2, 0),
       x64_inst(X64_RET, 0, 0, 0, 0, 0, 0),
     ],
   );
   ct_pos = x64_ct_verify(ct_ok_code, false);
   ct_neg = x64_ct_verify(ct_bad_code, true);
-  if pos != 203 { -1 } else if neg != -107 { -2 } else if ct_pos != 1 { -3 } else if ct_neg != 1 { -4 } else {
-    2031
-  }
+  if pos != X64_EXPECT_POS_DIGEST { -1 } else if neg != X64_EXPECT_NEG_DIGEST { -2 } else if ct_pos != 1 {
+    -3
+  } else if ct_neg != 1 { -4 } else { X64_CTRL_PASS_DIGEST }
 }
 
 /// Checks one x86-64 CT program: [expect_leak] `false` asserts acceptance + trace equivalence, `true` asserts
@@ -231,8 +315,8 @@ mv_check_x64() -> int {
 local x64_ct_verify(code: [int], expect_leak: bool) -> int = match cert_lower_x64(code) {
   #decodeError -> 0,
   prog -> {
-    h = ct_infer_hints(prog, 2);
-    st_ok = match ct_check(prog, h, 2) {
+    h = ct_infer_hints(prog, SECRET_REG1_MASK);
+    st_ok = match ct_check(prog, h, SECRET_REG1_MASK) {
       #ctViolation -> expect_leak,
       #hintError -> false,
       #cfgError -> false,
@@ -240,36 +324,41 @@ local x64_ct_verify(code: [int], expect_leak: bool) -> int = match cert_lower_x6
       r -> !expect_leak && r.secret_selects == 1,
     };
     empty: [int] = [];
-    r_lo = (fill(16, 0).set(1, 5) else #outOfBounds -> empty).set(5, 10) else #outOfBounds -> empty;
-    r_hi = (fill(16, 0).set(1, 999) else #outOfBounds -> empty).set(5, 10) else #outOfBounds -> empty;
-    same = ints_eq(mop_run(prog, r_lo, fill(8, 0), 64).trace, mop_run(prog, r_hi, fill(8, 0), 64).trace);
+    r_lo = (fill(X64_REG_COUNT, 0).set(1, 5) else #outOfBounds -> empty).set(5, 10)
+      else #outOfBounds -> empty;
+    r_hi = (fill(X64_REG_COUNT, 0).set(1, 999) else #outOfBounds -> empty).set(5, 10)
+      else #outOfBounds -> empty;
+    same = ints_eq(
+      mop_run(prog, r_lo, fill(ORACLE_MEM_WORDS, 0), ORACLE_FUEL).trace,
+      mop_run(prog, r_hi, fill(ORACLE_MEM_WORDS, 0), ORACLE_FUEL).trace,
+    );
     if st_ok && same != expect_leak then 1 else 0
   },
 };
 
 /// Constant-time kernel: `DIT on; cmp secret; csel; mul secret; load/store public addresses; ret`.
 local ct_prog(dit: bool, cond_branch: bool, secret_addr: bool) -> [A64Inst] = [
-  a64_inst(A64_MSR_DIT, 0, 0, 0, if dit then 1 else 0, 0),
+  a64_inst(A64_MSR_DIT, 0, 0, 0, if dit then CT_DIT_ON else CT_DIT_OFF, 0),
   a64_inst(A64_CMP, 0, 1, 5, 0, 0),
-  if cond_branch then a64_inst(A64_BCOND, 0, 0, 0, 2, 11) else a64_inst(A64_CSEL, 6, 7, 8, 0, 0),
+  if cond_branch then a64_inst(A64_BCOND, 0, 0, 0, 2, A64_CC_LT) else a64_inst(A64_CSEL, 6, 7, 8, 0, 0),
   a64_inst(A64_MUL, 9, 1, 1, 0, 0),
-  a64_inst(A64_LDR, 10, if secret_addr then 1 else 2, 0, 8, 0),
-  a64_inst(A64_STR, 9, 2, 0, 16, 0),
+  a64_inst(A64_LDR, 10, if secret_addr then 1 else 2, 0, WORD_BYTES, 0),
+  a64_inst(A64_STR, 9, 2, 0, WORD_BYTES * 2, 0),
   a64_inst(A64_RET, 0, 0, 0, 0, 0),
 ];
 
 /// Returns `0` accepted, `1` `#ctViolation`, `2` `#hintMismatch`, `3` other.
 local ct_code(xs: [A64Inst], tamper: bool) -> int = match cert_lower_a64(enc_a64(xs)) {
-  #decodeError -> 3,
+  #decodeError -> CT_CTRL_OTHER,
   prog -> {
-    h = ct_infer_hints(prog, 2);
-    sec = if tamper { h.sec_in.set(4, 2) else #outOfBounds -> h.sec_in } else { h.sec_in };
-    match ct_check(prog, CtHints(sec_in: sec, dit_in: h.dit_in), 2) {
-      #ctViolation -> 1,
-      #hintMismatch -> 2,
-      #hintError -> 3,
-      #cfgError -> 3,
-      r -> if r.secret_selects == 1 && r.dit_ops == 1 then 0 else 3,
+    h = ct_infer_hints(prog, SECRET_REG1_MASK);
+    sec = if tamper { h.sec_in.set(4, SECRET_REG1_MASK) else #outOfBounds -> h.sec_in } else { h.sec_in };
+    match ct_check(prog, CtHints(sec_in: sec, dit_in: h.dit_in), SECRET_REG1_MASK) {
+      #ctViolation -> CT_CTRL_VIOLATION,
+      #hintMismatch -> CT_CTRL_HINT_MISMATCH,
+      #hintError -> CT_CTRL_OTHER,
+      #cfgError -> CT_CTRL_OTHER,
+      r -> if r.secret_selects == 1 && r.dit_ops == 1 then CT_CTRL_OK else CT_CTRL_OTHER,
     }
   },
 };
@@ -279,9 +368,9 @@ local trace_of(xs: [A64Inst], secret: int) -> [int] = match cert_lower_a64(enc_a
   #decodeError -> [-1],
   prog -> {
     empty: [int] = [];
-    regs = fill(32, 0).set(1, secret) else #outOfBounds -> empty;
+    regs = fill(A64_REG_COUNT, 0).set(1, secret) else #outOfBounds -> empty;
     regs2 = regs.set(5, 10) else #outOfBounds -> regs;
-    mop_run(prog, regs2, fill(8, 0), 64).trace
+    mop_run(prog, regs2, fill(ORACLE_MEM_WORDS, 0), ORACLE_FUEL).trace
   },
 };
 
@@ -299,15 +388,18 @@ local ints_eq(a: [int], b: [int]) -> bool = a.len == b.len
 /// Positive digest `1111`, or `-(k)` for failing control `k`.
 mv_ct_controls() -> int {
   good = ct_prog(true, false, false);
-  ok = ct_code(good, false) == 0;
-  br = ct_code(ct_prog(true, true, false), false) == 1;
-  addr = ct_code(ct_prog(true, false, true), false) == 1;
-  nodit = ct_code(ct_prog(false, false, false), false) == 1;
-  lie = ct_code(good, true) == 2;
+  ok = ct_code(good, false) == CT_CTRL_OK;
+  br = ct_code(ct_prog(true, true, false), false) == CT_CTRL_VIOLATION;
+  addr = ct_code(ct_prog(true, false, true), false) == CT_CTRL_VIOLATION;
+  nodit = ct_code(ct_prog(false, false, false), false) == CT_CTRL_VIOLATION;
+  lie = ct_code(good, true) == CT_CTRL_HINT_MISMATCH;
   same = ints_eq(trace_of(good, 5), trace_of(good, 999));
   leak_br = !ints_eq(trace_of(ct_prog(true, true, false), 5), trace_of(ct_prog(true, true, false), 999));
-  leak_ad = !ints_eq(trace_of(ct_prog(true, false, true), 8), trace_of(ct_prog(true, false, true), 16));
+  leak_ad = !ints_eq(
+    trace_of(ct_prog(true, false, true), WORD_BYTES),
+    trace_of(ct_prog(true, false, true), WORD_BYTES * 2),
+  );
   if !ok { -1 } else if !br { -2 } else if !addr { -3 } else if !nodit { -4 } else if !lie {
     -5
-  } else if !same { -6 } else if !leak_br { -7 } else if !leak_ad { -8 } else { 1111 }
+  } else if !same { -6 } else if !leak_br { -7 } else if !leak_ad { -8 } else { CT_CTRL_PASS_DIGEST }
 }

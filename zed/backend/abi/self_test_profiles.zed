@@ -1,0 +1,210 @@
+//! ABI profile self-test helpers for `zed/backend/abi/self_test.zed`.
+//!
+//! Pure module (`PortCaps = []`). Verifies all 6 normative ABI profiles (`sysv_amd64`, `win64_x64`,
+//! `aapcs64_linux`, `apple_arm64`, `windows_arm64`, `wasm32_wasi`).
+
+import call_lower.{
+  ARG_F64,
+  ARG_I16,
+  ARG_I64,
+  ARG_I8,
+  ARG_WORD16,
+  ArgLoc,
+  CALL_CONV_C,
+  CALL_CONV_FASTCC,
+  LOC_GPR,
+  LOC_GPR_PAIR,
+  LOC_STACK,
+  LOC_VEC,
+  LOC_WASM_VAL,
+  lower_call_signature,
+};
+
+import consts.{
+  A64_X8,
+  A64_X18,
+  MAP_JIT_FLAG,
+  NO_REG,
+  STACK_ALIGN_BYTES,
+  SYSV_RED_ZONE_BYTES,
+  WIN64_SHADOW_BYTES,
+  WIN_ARM64_CHKSTK_UNIT,
+  WIN_PAGE_BYTES,
+  X64_R10,
+  X64_RAX,
+  X64_RCX,
+  X64_RDI,
+  X64_RDX,
+  X64_RSI,
+  X64_XMM2,
+};
+
+import reg_model.{arch_reg_model_from_abi};
+
+import spec.{
+  ABI_AAPCS64_LINUX,
+  ABI_APPLE_ARM64,
+  ABI_SYSV_AMD64,
+  ABI_WASM32_WASI,
+  ABI_WIN64_X64,
+  ABI_WINDOWS_ARM64,
+  TARGET_AARCH64_LINUX,
+  TARGET_AARCH64_MACOS,
+  TARGET_AARCH64_WINDOWS,
+  TARGET_WASM32_WASI,
+  TARGET_X86_64_LINUX,
+  TARGET_X86_64_MACOS,
+  TARGET_X86_64_WINDOWS,
+  abi_apple_reloc_descriptors,
+  abi_callee_saved_vec_bytes,
+  abi_chkstk_arg_value,
+  abi_effective_red_zone,
+  abi_jit_hook_plan,
+  abi_mangle_symbol,
+  abi_needs_chkstk,
+  abi_spec_for_target,
+};
+
+import util.{gi, mask_has};
+
+local bad_arg_loc() -> ArgLoc = ArgLoc(
+  kind: NO_REG,
+  reg0: NO_REG,
+  reg1: NO_REG,
+  stack_off: NO_REG,
+  size_bytes: 0,
+);
+
+/// Verifies SysV AMD64 (Linux & macOS) and Win64 x64 ABI profile invariants.
+verify_x64_abi_profiles() -> bool {
+  ok_sysv_lin = match abi_spec_for_target(TARGET_X86_64_LINUX) {
+    #invalidTarget -> false,
+    s -> {
+      cp = lower_call_signature(s, CALL_CONV_C, [ARG_I64, ARG_F64, ARG_WORD16], ARG_WORD16, true, 3);
+      s.profile_id == ABI_SYSV_AMD64
+        && abi_mangle_symbol(s, "main") == "main"
+        && abi_effective_red_zone(s, false) == SYSV_RED_ZONE_BYTES
+        && abi_effective_red_zone(s, true) == 0
+        && s.has_raw_syscall
+        && s.syscall_nr_reg == X64_RAX
+        && gi(s.syscall_arg_regs, 3, NO_REG) == X64_R10
+        && cp.ret_kind == LOC_GPR_PAIR
+        && cp.ret_reg0 == X64_RAX
+        && cp.ret_reg1 == X64_RDX
+        && cp.al_vec_count == 1
+    },
+  };
+  ok_sysv_mac = match abi_spec_for_target(TARGET_X86_64_MACOS) {
+    #invalidTarget -> false,
+    s -> s.profile_id == ABI_SYSV_AMD64
+      && abi_mangle_symbol(s, "zed_entry") == "_zed_entry"
+      && !s.has_raw_syscall
+      && abi_effective_red_zone(s, false) == SYSV_RED_ZONE_BYTES
+      && abi_effective_red_zone(s, true) == 0,
+  };
+  ok_win64 = match abi_spec_for_target(TARGET_X86_64_WINDOWS) {
+    #invalidTarget -> false,
+    s -> {
+      cc = lower_call_signature(s, CALL_CONV_C, [ARG_I64, ARG_F64, ARG_I64, ARG_I64], ARG_WORD16, false, 4);
+      fc = lower_call_signature(s, CALL_CONV_FASTCC, [ARG_I64, ARG_F64], ARG_WORD16, false, 2);
+      a0 = cc.arg_locs[0] else #outOfBounds -> bad_arg_loc();
+      a1 = cc.arg_locs[1] else #outOfBounds -> a0;
+      a3 = cc.arg_locs[3] else #outOfBounds -> a0;
+      s.profile_id == ABI_WIN64_X64
+        && s.shadow_space_bytes == WIN64_SHADOW_BYTES
+        && abi_effective_red_zone(s, false) == 0
+        && mask_has(s.callee_saved_gpr_mask, X64_RSI)
+        && mask_has(s.callee_saved_gpr_mask, X64_RDI)
+        && abi_callee_saved_vec_bytes(s) == 160
+        && cc.uses_hidden_sret
+        && cc.sret_reg == X64_RCX
+        && a0.kind == LOC_GPR
+        && a0.reg0 == X64_RDX
+        && a1.kind == LOC_VEC
+        && a1.reg0 == X64_XMM2
+        && a3.kind == LOC_STACK
+        && a3.stack_off == WIN64_SHADOW_BYTES
+        && !fc.uses_hidden_sret
+        && fc.ret_kind == LOC_GPR_PAIR
+        && fc.ret_reg0 == X64_RAX
+        && fc.ret_reg1 == X64_RDX
+        && abi_needs_chkstk(s, WIN_PAGE_BYTES)
+        && !abi_needs_chkstk(s, WIN_PAGE_BYTES - STACK_ALIGN_BYTES)
+        && abi_chkstk_arg_value(s, WIN_PAGE_BYTES * 2) == WIN_PAGE_BYTES * 2
+    },
+  };
+  ok_sysv_lin && ok_sysv_mac && ok_win64
+}
+
+/// Verifies AAPCS64 Linux, Apple ARM64, Windows ARM64, and Wasm32 WASI ABI profile invariants.
+verify_arm64_and_wasm_profiles() -> bool {
+  ok_aapcs = match abi_spec_for_target(TARGET_AARCH64_LINUX) {
+    #invalidTarget -> false,
+    s -> {
+      rm = arch_reg_model_from_abi(s);
+      s.profile_id == ABI_AAPCS64_LINUX
+        && s.sret_reg == A64_X8
+        && s.has_raw_syscall
+        && s.syscall_nr_reg == A64_X8
+        && mask_has(rm.abi_allocatable_gpr_mask, A64_X18)
+        && rm.abi_allocatable_gpr_count == 27
+        && abi_callee_saved_vec_bytes(s) == 64
+    },
+  };
+  ok_apple = match abi_spec_for_target(TARGET_AARCH64_MACOS) {
+    #invalidTarget -> false,
+    s -> {
+      rm = arch_reg_model_from_abi(s);
+      rels = abi_apple_reloc_descriptors(s);
+      jit = abi_jit_hook_plan(s);
+      vp = lower_call_signature(s, CALL_CONV_C, [ARG_I64, ARG_I8, ARG_I16, ARG_I8], ARG_WORD16, true, 1);
+      v1 = vp.arg_locs[1] else #outOfBounds -> bad_arg_loc();
+      v2 = vp.arg_locs[2] else #outOfBounds -> v1;
+      v3 = vp.arg_locs[3] else #outOfBounds -> v1;
+      s.profile_id == ABI_APPLE_ARM64
+        && !mask_has(rm.abi_allocatable_gpr_mask, A64_X18)
+        && rm.abi_allocatable_gpr_count == 26
+        && abi_mangle_symbol(s, "foo") == "_foo"
+        && v1.kind == LOC_STACK
+        && v1.stack_off == 0
+        && v2.kind == LOC_STACK
+        && v2.stack_off == 2
+        && v3.kind == LOC_STACK
+        && v3.stack_off == 4
+        && rels.len == 5
+        && jit.enabled
+        && jit.map_jit_flag == MAP_JIT_FLAG
+        && jit.write_protect_sym == "_pthread_jit_write_protect_np"
+        && jit.icache_invalidate_sym == "_sys_icache_invalidate"
+    },
+  };
+  ok_win_arm = match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+    #invalidTarget -> false,
+    s -> {
+      rm = arch_reg_model_from_abi(s);
+      s.profile_id == ABI_WINDOWS_ARM64
+        && !mask_has(rm.abi_allocatable_gpr_mask, A64_X18)
+        && rm.abi_allocatable_gpr_count == 26
+        && s.emit_seh_unwind
+        && abi_needs_chkstk(s, WIN_PAGE_BYTES)
+        && abi_chkstk_arg_value(s, WIN_PAGE_BYTES) == WIN_PAGE_BYTES div WIN_ARM64_CHKSTK_UNIT
+    },
+  };
+  ok_wasm = match abi_spec_for_target(TARGET_WASM32_WASI) {
+    #invalidTarget -> false,
+    s -> {
+      wp = lower_call_signature(s, CALL_CONV_FASTCC, [ARG_I64, ARG_F64], ARG_WORD16, false, 2);
+      wc = lower_call_signature(s, CALL_CONV_C, [ARG_I64], ARG_WORD16, false, 1);
+      s.profile_id == ABI_WASM32_WASI
+        && s.uses_wasi_preview1
+        && s.wasm_stack_global == "$__stack_pointer"
+        && s.wasm_import_module == "wasi_snapshot_preview1"
+        && s.stack_align_bytes == STACK_ALIGN_BYTES
+        && wp.ret_kind == LOC_WASM_VAL
+        && wp.ret_reg0 == 0
+        && wp.ret_reg1 == 1
+        && wc.uses_hidden_sret
+    },
+  };
+  ok_aapcs && ok_apple && ok_win_arm && ok_wasm
+}
