@@ -364,3 +364,39 @@ Scheduled **immediately post-`v0.0.1` Rust retirement** (keeping `v0.0.1` quiesc
 
 ### 13.3 Single-Arena C-FFI Cyclic Graph Export
 - Export any Option-A keyspaced Zed graph into a single flat C arena in $`O(V + E)`$ placement time with an $`O(1)`$ `<type>_free` destructor (zero cycle traversal, zero double-free, and zero heap cycles inside Zed's Perceus DAG).
+
+---
+
+## 14. Long-Term Embedded MCU Backends, Zed-Idiomatic Arduino & Copper Robotics Port
+
+Scheduled **long-term (strictly post-`v0.0.1` bootstrap, Rust retirement, and core native/ML milestones)** to bring Zed's static proofs, zero-allocation deterministic execution, physical units, linear algebra, and built-in AD to microcontrollers and real-time robotics.
+
+### 14.1 `zedc` Embedded Microcontroller Backends & Zero-Heap Bare-Metal Profile
+- **Pure-Zed MCU Instruction Encoders, Lowering & Firmware Image Emitters (Zero External SDK):**
+  - **ARM Cortex-M (`Thumb-1` / `Thumb-2` / `Armv6-M`, `Armv7E-M` + FPU, `Armv8-M`):** Covering Arduino Zero/Due/Nano 33/MKR/Portenta/Giga, RP2040/RP2350, STM32, nRF52/53, and Teensy 4.x.
+  - **RISC-V Embedded (`RV32IMAC` / `RV32E` / `RV32IMFC` + `Zba`/`Zbb`/`Zcb`):** Covering ESP32-C3/C6/H2/P4, RP2350 Hazard3, CH32V003, and GD32V.
+  - **AVR (`AVR8` / `ATmega328P` / `ATmega2560` / `ATtiny`):** Classic Arduino Uno / Nano / Mega targets, plus **Xtensa LX6/LX7** (ESP32 / ESP32-S3) where practical.
+  - Self-contained bare-metal linkers emitting interrupt vector tables, linker-script flash/SRAM sections, and ready-to-flash ELF / Intel HEX / UF2 / raw BIN images with zero external GCC/LLVM toolchain required.
+- **Compile-Time Bare-Metal Safety Guarantees (`S0` PE + Static Resource Certification):**
+  - `S0` partial evaluation strips all OS, allocator, and threading runtime code automatically for bare-metal targets, certifying zero heap allocation (`BytesExpectation::ExpectZero`), static SRAM/flash budgets, statically bounded call-stack depth (leveraging Zed's acyclic call-graph & loop-bound proofs), exact `Fixed(m, n)` / low-bit integer & FP arithmetic, and WCET-friendly branchless lowering.
+  - Extend `verify/lean/ZedVerify.lean` (`--trust=0` `bv_decide`, §10.5) with encode/decode round-trip and branch-displacement fit proofs for `Thumb-2`, `RV32`, and `AVR`.
+
+### 14.2 Zed-Idiomatic Arduino Port (`libzed.arduino` / `libzed.embedded`)
+- **Capability-Typed Hardware Abstraction Layer (HAL) via `PortCaps`:**
+  - Model every GPIO pin, PWM timer, ADC/DAC, UART/Serial, I2C, SPI, CAN, and DMA channel as a statically tracked Zed port capability (`PortCaps`) — eliminating pin-mode conflicts, shared-bus contention, and uninitialized peripheral errors at compile time while compiling down to single MMIO register instructions via `S0` PE.
+- **Physical-Unit-Safe Embedded Programming:**
+  - Enforce Zed's built-in dimensional units across durations (`ns`, `us`, `ms`, `s`), clock/PWM frequencies (`Hz`, `kHz`, `MHz`), electrical quantities (`mV`, `V`, `mA`, `Ohm`), and baud rates so `delay(100ms)`, timer prescalers, and ADC conversions cannot suffer silent scaling bugs.
+- **Deterministic Interrupt-Safe Event Loops & Arduino Ergonomics:**
+  - Connect hardware timers, pin-change IRQs, and UART/I2C/SPI DMA streams directly into Zed's bounded, zero-allocation concurrent event loops (`07-event-loops-and-multiplexed-io.md`) with static ring-buffer capacities.
+  - Provide approachable, Zed-idiomatic Arduino ergonomics (`setup` / reactive `loop`, `digital_read`/`write`, `analog_read`/`write`, `serial`, `i2c`, `spi`, `pwm`, `servo`, precise-timing LED/sensor drivers) plus declarative board-support definitions for Uno/Nano/Mega, RP2040/RP2350, ESP32, STM32, and Teensy.
+
+### 14.3 Copper Robotics Port (`copper-rs` -> `libzed.copper` / Real-Time Robotics Stack)
+- **Reference URL:** <https://github.com/copper-project/copper-rs> (deterministic, zero-allocation Rust successor to ROS 2 compiling static task graphs into ultra-low-latency copperlists).
+- **1-to-1 Compiler-Native Mapping onto Zed's Acyclic DDG & `S0` PE:**
+  - Map Copper's static robotics task graph (`src` -> `task` -> `sink` + compiled `copperlist` execution schedule) directly onto Zed's typed acyclic DDG and `S0` partial evaluation — yielding zero dynamic dispatch, zero control-loop heap allocation (`0 -> 0` bytes), sub-microsecond deterministic scheduling jitter, and bit-identical `1-core == N-core` parallel execution of independent perception/planning branches.
+- **Native Linear Algebra, Built-In AD, Dependent Shapes & Physical Units for Robotics:**
+  - Layer kinematics/dynamics (`SO(3)`/`SE(3)` Lie groups, unit quaternions, spatial transforms, inverse kinematics), state estimation (EKF/UKF/factor-graph SLAM), control (PID/LQR/MPC), and trajectory optimization directly over `libzed.tensor` + `zed/prelude/linalg.zed` — gaining compile-time matrix dimension checks, physical-unit safety (`m`, `rad`, `m/s`, `rad/s`, `N`, `N*m`, `kg*m^2`), automatic exact analytical Jacobians/Hessians via Zed's built-in `jvp`/`vjp`/`hvp`, and certified `@approx` + `FPTaylor` numerical error bounds.
+- **Zero-Overhead Deterministic Flight-Recorder Logging & Bit-Exact Replay:**
+  - Combine Zed's declarative lossless binary codecs (`struct ... grammar`), pure deterministic execution (`seededRandom`, explicit `PortCaps`), and DBSP/stream primitives to implement Copper's unified binary copperlist logging and bit-exact offline replay/simulation out of the box.
+- **Unified MCU-to-Autonomy Architecture:**
+  - Bridge real-time deterministic `copperlist` control loops with Zed's multi-loop concurrent event loops & backpressure-bounded streams for telemetry, CAN-FD/EtherCAT/MAVLink/UDP/DDS bridges, and bare-metal MCU firmware nodes (§14.1–§14.2) — running one pure-Zed robotics stack from Cortex-M/RISC-V flight controllers to multi-core CPU/GPU autonomous systems.

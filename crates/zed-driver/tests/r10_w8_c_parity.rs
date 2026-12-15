@@ -444,6 +444,22 @@ main() -> int = sum_mod(2000);
     assert!(!mlir_ir.is_empty());
     let rep4 = verify_differential("w8_llvm_pgo_ref", src, &OracleConfig::default())?;
 
+    for tool in [
+        "mlir-opt",
+        "mlir-translate",
+        "llvm-as",
+        "opt",
+        "llc",
+        "clang",
+    ] {
+        if Command::new(tool).arg("--version").output().is_err() {
+            eprintln!(
+                "[r10_w8_c_parity] {tool} not found on PATH; skipping external MLIR/PGO exec"
+            );
+            return Ok(());
+        }
+    }
+
     // Stage A: default `compile_mlir` (-O2) AND `-O3 -mcpu=native` build & run (stripped ELF < 1 MB).
     let (default_out, default_bytes) = zed_driver::compile_and_run_mlir_module(
         &res.residual_module,
