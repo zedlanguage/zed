@@ -24,9 +24,14 @@ fn type_node_cap_collapses_all_compound_frames_to_unknown() {
     let mut interner = Interner::new();
     let f0 = interner.intern("f0");
     let mut arena = TypeArena::new();
-    // Depth 10 has 2047 nodes, so wrapping it in any Unary/Map/Tuple/Record/Union/Fn
-    // frame pushes total > MAX_ZIR_TYPE_NODES (2048) and hits its own cap branch.
-    let big = build_deep_tuple_dag(&mut arena, 10);
+    // Depth 10 has 2047 nodes; wrapping it in one Array makes `big` exactly 2048 nodes
+    // (MAX_ZIR_TYPE_NODES), so wrapping `big` in any Unary/Map/Tuple/Record/Union/Fn
+    // frame pushes total >= 2049 > 2048 and triggers that frame's cap branch.
+    let d10 = build_deep_tuple_dag(&mut arena, 10);
+    let big = arena.intern(TypeNode::Array {
+        elem: d10,
+        len: None,
+    });
     let int_ty = arena.intern(TypeNode::Int(IntDomain::top()));
 
     let arr_ty = arena.intern(TypeNode::Array {
