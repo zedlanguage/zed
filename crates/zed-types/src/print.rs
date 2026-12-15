@@ -107,14 +107,24 @@ enum BuildStep {
     },
 }
 
+/// Maximum expanded type-tree nodes formatted by [`build_ty_doc`], preventing
+/// `O(2^d)` string blowup when formatting DAG-shared type aliases.
+const MAX_PRINT_STEPS: usize = 4096;
+
 fn build_doc_iterative(arena: &TypeArena, interner: &Interner, root: TypeId) -> (TyDoc, u8) {
     let mut work: Vec<BuildStep> = vec![BuildStep::Enter(root)];
     let mut out: Vec<(TyDoc, u8)> = Vec::new();
     let mut mu_ctx = MuPrintCtx::default();
+    let mut visited: usize = 0;
     while let Some(step) = work.pop() {
         match step {
             BuildStep::Enter(id) => {
-                enter_node(arena, interner, id, &mut mu_ctx, &mut work, &mut out);
+                if visited >= MAX_PRINT_STEPS {
+                    out.push((TyDoc::Text("...".to_owned()), PREC_ATOM));
+                } else {
+                    visited += 1;
+                    enter_node(arena, interner, id, &mut mu_ctx, &mut work, &mut out);
+                }
             }
             BuildStep::FinishAtomPayload(tag) => finish_atom_payload(interner, tag, &mut out),
             BuildStep::FinishTuple(n) => finish_tuple(n, &mut out),
