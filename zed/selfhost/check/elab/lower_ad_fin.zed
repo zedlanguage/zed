@@ -36,7 +36,19 @@ import check.elab.lower_expr_step.{
 /// Surface AD or symbolic differentiation operation kind (`AdSurfaceKind`).
 ///
 /// Mirrors `crates/zed-check/src/ad/wire.rs::AdSurfaceKind`.
-type AdSurfaceKind = #jvp | #vjp | #grad | #hvp | #symDiff | #symSimplify | #symExpand;
+type AdSurfaceKind = #jvp
+  | #vjp
+  | #grad
+  | #hvp
+  | #symDiff
+  | #symSimplify
+  | #symExpand
+  | #symIntegral
+  | #symNnf
+  | #symAnf
+  | #symDnf
+  | #symCnf
+  | #symCollect;
 
 /// Maps [AdSurfaceKind] onto canonical ZIR metadata `ZirAdKind`.
 surface_to_zir_ad_kind(kind: AdSurfaceKind) -> ZirAdKind = match kind {
@@ -47,6 +59,12 @@ surface_to_zir_ad_kind(kind: AdSurfaceKind) -> ZirAdKind = match kind {
   #symDiff -> #symDiff,
   #symSimplify -> #symSimplify,
   #symExpand -> #symExpand,
+  #symIntegral -> #symIntegral,
+  #symNnf -> #symNnf,
+  #symAnf -> #symAnf,
+  #symDnf -> #symDnf,
+  #symCnf -> #symCnf,
+  #symCollect -> #symCollect,
 };
 
 /// Pending AD elaboration site queued for post-lowering finalization on `ZirModule`.

@@ -2,8 +2,10 @@
 //!
 //! Propagates sound closed `i64`-fitting [`IntInterval`] domains across pure
 //! integer `Const`, `Prim` (`Add`, `Sub`, `Mul`, `Div`, `Mod`, `Neg`, `Abs`,
-//! `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `ArrayLen`), `Gamma` joins, and
-//! `ElseHandle` joins. Keeping provably `i64`-bounded values in
+//! `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `ArrayLen`, `StrByteLen`,
+//! `BytesLen`), `Gamma` joins, and
+//! `ElseHandle` joins (including `StrByteAt` / `BytesGet` byte bodies). Keeping
+//! provably `i64`-bounded values in
 //! [`zed_zir::ValueRepr::UnboxedScalar`] eliminates redundant overflow checks,
 //! `Mixed` tag boxing, and Perceus `Drop` guards.
 
@@ -73,7 +75,9 @@ pub fn zir_int_closed_i128(m: &ZirModule, vid: ValueId) -> Option<(i128, i128)> 
 #[must_use]
 pub fn prim_int_bounds(m: &ZirModule, op: PrimOp, args: &[ValueId]) -> Option<(i128, i128)> {
     match (op, args) {
-        (PrimOp::ArrayLen, _) => Some((0, MAX_RUNTIME_COLL_LEN)),
+        (PrimOp::ArrayLen | PrimOp::StrByteLen | PrimOp::BytesLen, _) => {
+            Some((0, MAX_RUNTIME_COLL_LEN))
+        }
         (PrimOp::Neg, [a]) => {
             let (alo, ahi) = zir_int_closed_i128(m, *a)?;
             ahi.checked_neg().zip(alo.checked_neg())
@@ -267,8 +271,11 @@ fn propagate_region_joins(module: &mut ZirModule, rid: zed_zir::RegionId) -> usi
         let Some(kind) = module.nodes.get(nid).map(|n| n.kind) else {
             continue;
         };
-        let child_regions: Vec<zed_zir::RegionId> = match kind {
-            NodeKind::Gamma { branches } => module.gamma_branches(branches).unwrap_or(&[]).to_vec(),
+        let (child_regions, else_body): (Vec<zed_zir::RegionId>, _) = match kind {
+            NodeKind::Gamma { branches } => (
+                module.gamma_branches(branches).unwrap_or(&[]).to_vec(),
+                None,
+            ),
             NodeKind::ElseHandle {
                 body,
                 arms,
@@ -281,7 +288,7 @@ fn propagate_region_joins(module: &mut ZirModule, rid: zed_zir::RegionId) -> usi
                 if let Some(d) = default_arm {
                     rs.push(d);
                 }
-                rs
+                (rs, Some(body))
             }
             _ => continue,
         };
@@ -296,7 +303,7 @@ fn propagate_region_joins(module: &mut ZirModule, rid: zed_zir::RegionId) -> usi
             {
                 continue;
             }
-            if let Some((lo, hi)) = hull_child_results(module, &child_regions, slot) {
+            if let Some((lo, hi)) = hull_child_results(module, &child_regions, slot, else_body) {
                 let next_fact = intersect_into_fact(cur_fact.clone(), lo, hi);
                 if next_fact != cur_fact {
                     module.edge_facts[out_v.index()] = next_fact;
@@ -312,11 +319,13 @@ fn hull_child_results(
     module: &ZirModule,
     regions: &[zed_zir::RegionId],
     slot: usize,
+    else_body: Option<zed_zir::RegionId>,
 ) -> Option<(i128, i128)> {
     let mut acc: Option<(i128, i128)> = None;
     for &br in regions {
         let rv = *module.regions.get(br)?.results.get(slot)?;
-        let (lo, hi) = zir_int_closed_i128(module, rv)?;
+        let (lo, hi) = zir_int_closed_i128(module, rv)
+            .or_else(|| else_body_byte_bounds(module, br, rv, else_body))?;
         acc = Some(match acc {
             None => (lo, hi),
             Some((alo, ahi)) => (alo.min(lo), ahi.max(hi)),
@@ -325,6 +334,31 @@ fn hull_child_results(
     acc
 }
 
+/// `ElseHandle` body results produced directly by `StrByteAt` / `BytesGet` are either a
+/// failure atom (routed to an arm, since the `ElseHandle` output is `Int`-typed) or a
+/// single byte `0..=255`, so the success slot is bounded even though its fact is a union.
+fn else_body_byte_bounds(
+    module: &ZirModule,
+    br: zed_zir::RegionId,
+    rv: ValueId,
+    else_body: Option<zed_zir::RegionId>,
+) -> Option<(i128, i128)> {
+    if else_body != Some(br) {
+        return None;
+    }
+    let ValueOrigin::NodeOutput { node, index: 0 } = module.values.get(rv)?.origin else {
+        return None;
+    };
+    match module.nodes.get(node)?.kind {
+        NodeKind::Prim(PrimOp::StrByteAt | PrimOp::BytesGet) => Some((0, 255)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "int_interval_prop_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "int_interval_prop_byte_tests.rs"]
+mod byte_tests;
