@@ -416,7 +416,7 @@ local build_oracle_entry(ctx: ZirKernelCtx, module: ZirModule, pre: [KernelPream
       reg -> if reg.params.len > 0 { (ctx, #none) } else {
         (c1, ev) = zk_var(ctx, func_sym(efid), fdef.span);
         (c2, call_t) = zk_alloc(c1, #app(ev, []), fdef.span);
-        pairs = [for pe in pre { (pe.sym, pe.value) }];
+        pairs = for pe in pre { (pe.sym, pe.value) };
         zk_wrap_lets(c2, pairs, call_t, fdef.span)
       },
     },
