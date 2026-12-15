@@ -10,7 +10,11 @@ import zir.bytes.{int_fits_i64};
 
 import zir.frames.{FrameWindowPlan};
 
+import intern.interner.{interner_new};
+
 import zir.ir.{ZirModule};
+
+import zir.patch_hash.{compute_patch_plan_digest};
 
 import zir.ir_ids.{FuncId, ValueId};
 
@@ -223,7 +227,10 @@ copy_attached_plans(
         #none -> acc.push(plan),
         #some(spec) -> match remap_dynamic_spec_opt(spec, map_val, map_func) {
           #none -> acc,
-          #some(remapped) -> acc.push(plan with { dynamic_delta = #some(remapped) }),
+          #some(remapped) -> {
+            p1 = plan with { dynamic_delta = #some(remapped) };
+            acc.push(p1 with { digest = compute_patch_plan_digest(p1, interner_new()) })
+          },
         },
       },
     };
@@ -239,7 +246,8 @@ copy_attached_plans(
           #none -> acc,
           #some(remapped) -> {
             in1 = plan.inner with { dynamic_delta = #some(remapped) };
-            acc.push(plan with { inner = in1 })
+            in2 = in1 with { digest = compute_patch_plan_digest(in1, interner_new()) };
+            acc.push(plan with { inner = in2 })
           },
         },
       },

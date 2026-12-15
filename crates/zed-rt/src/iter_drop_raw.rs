@@ -6,7 +6,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{Ordering, fence};
 
 use crate::heap::{ObjTag, RcHeader, RopeConcatBody, RtError, RtHeap};
-use crate::heap_atomic::{check_rc_live, rc_count_of, rc_is_atomic};
+use crate::heap_atomic::{RC_FRAME_IMMORTAL, check_rc_live, rc_count_of, rc_is_atomic};
 use crate::heap_coll::{BytesSliceBody, PMapNodeBody, PVecRootBody, PamSeqNodeBody};
 use crate::heap_raw::{CLOSURE_WORDS_OFFSET, HEADER_ALIGN, HEADER_SIZE, object_layout};
 use crate::record::RecordField;
@@ -426,7 +426,7 @@ pub(crate) fn try_drop_shallow_tuple2_raw(ptr: NonNull<RcHeader>) -> bool {
         let rc0 = match p0 {
             Some(c) => {
                 let r = c.as_ref().refcount.load(Ordering::Relaxed);
-                if r < 2 || crate::heap_atomic::rc_is_atomic(r) {
+                if r < 2 || r == RC_FRAME_IMMORTAL || rc_is_atomic(r) {
                     return false;
                 }
                 r
@@ -437,7 +437,7 @@ pub(crate) fn try_drop_shallow_tuple2_raw(ptr: NonNull<RcHeader>) -> bool {
             Some(c) => {
                 let r = c.as_ref().refcount.load(Ordering::Relaxed);
                 let min_r = if p0 == p1 { 3 } else { 2 };
-                if r < min_r || crate::heap_atomic::rc_is_atomic(r) {
+                if r < min_r || r == RC_FRAME_IMMORTAL || rc_is_atomic(r) {
                     return false;
                 }
                 r

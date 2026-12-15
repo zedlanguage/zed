@@ -36,21 +36,31 @@ pub(super) fn run_rung4(
         goal,
         config,
     };
-    let Some((base_premises, base_goal, step_premises, step_goal)) =
-        build_validated_induction_subgoals(&ctx, hint)
-    else {
+    let Some(sub) = build_validated_induction_subgoals(&ctx, hint) else {
         return RungOutcome::Open;
     };
 
-    match discharge_subgoal(binders, &base_premises, &base_goal, rewrite_laws, config) {
+    match discharge_subgoal(
+        &sub.base_binders,
+        &sub.base_premises,
+        &sub.base_goal,
+        rewrite_laws,
+        config,
+    ) {
         RungOutcome::Proved { .. } => {}
         _ => return RungOutcome::Open,
     }
 
-    match discharge_subgoal(binders, &step_premises, &step_goal, rewrite_laws, config) {
+    match discharge_subgoal(
+        &sub.step_binders,
+        &sub.step_premises,
+        &sub.step_goal,
+        rewrite_laws,
+        config,
+    ) {
         RungOutcome::Proved { .. } => RungOutcome::Proved {
             grade: ObligationGrade::Proved {
-                cert_digest: rung_cert("rung4_induction", &base_goal, &step_goal),
+                cert_digest: rung_cert("rung4_induction", &sub.base_goal, &sub.step_goal),
             },
             witness: None,
         },
@@ -133,10 +143,43 @@ struct IndCtx<'a> {
     config: &'a DischargeConfig,
 }
 
+struct IndSubgoals {
+    base_binders: Vec<ObligationBinder>,
+    base_premises: Vec<ProofExpr>,
+    base_goal: ProofExpr,
+    step_binders: Vec<ObligationBinder>,
+    step_premises: Vec<ProofExpr>,
+    step_goal: ProofExpr,
+}
+
+fn widen_int_range_lo(
+    binders: &[ObligationBinder],
+    var: SymId,
+    target_lo: &Int,
+) -> Vec<ObligationBinder> {
+    binders
+        .iter()
+        .map(|b| {
+            if b.var == var
+                && let BinderDomain::IntRange { lo, hi } = &b.domain
+                && target_lo < lo
+            {
+                let mut widened = b.clone();
+                widened.domain = BinderDomain::IntRange {
+                    lo: target_lo.clone(),
+                    hi: hi.clone(),
+                };
+                return widened;
+            }
+            b.clone()
+        })
+        .collect()
+}
+
 fn build_validated_induction_subgoals(
     ctx: &IndCtx<'_>,
     hint: &InductionHint,
-) -> Option<(Vec<ProofExpr>, ProofExpr, Vec<ProofExpr>, ProofExpr)> {
+) -> Option<IndSubgoals> {
     match hint {
         InductionHint::Structural {
             var,
@@ -182,7 +225,7 @@ fn build_structural_subgoals(
     var: SymId,
     base_val: &ProofVal,
     step_expr: &ProofExpr,
-) -> Option<(Vec<ProofExpr>, ProofExpr, Vec<ProofExpr>, ProofExpr)> {
+) -> Option<IndSubgoals> {
     let ProofVal::Int(b0) = base_val else {
         return None;
     };
@@ -203,6 +246,7 @@ fn build_structural_subgoals(
     if !domain_ok {
         return None;
     }
+    let step_binders = widen_int_range_lo(ctx.binders, var, b0);
     let (global, dep) = split_premises(ctx.premises, var);
     let sb = single_subst(var, ProofExpr::Val(base_val.clone()));
     let ss = single_subst(var, step_expr.clone());
@@ -211,18 +255,20 @@ fn build_structural_subgoals(
     for p in &dep {
         sp.push(subst_expr(p, &ss));
     }
-    let ih = if dep.is_empty() || proves_all(ctx.binders, &sp, &dep, ctx.config) {
+    let ih = if dep.is_empty() || proves_all(&step_binders, &sp, &dep, ctx.config) {
         ctx.goal.clone()
     } else {
         combine_premises_goal(&dep, ctx.goal)
     };
     sp.push(ih);
-    Some((
-        ctx.premises.iter().map(|p| subst_expr(p, &sb)).collect(),
-        subst_expr(ctx.goal, &sb),
-        sp,
-        subst_expr(ctx.goal, &ss),
-    ))
+    Some(IndSubgoals {
+        base_binders: ctx.binders.to_vec(),
+        base_premises: ctx.premises.iter().map(|p| subst_expr(p, &sb)).collect(),
+        base_goal: subst_expr(ctx.goal, &sb),
+        step_binders,
+        step_premises: sp,
+        step_goal: subst_expr(ctx.goal, &ss),
+    })
 }
 
 fn build_reach_subgoals(
@@ -232,7 +278,7 @@ fn build_reach_subgoals(
     init: &ProofExpr,
     step_expr: &ProofExpr,
     step_guard: Option<ProofExpr>,
-) -> Option<(Vec<ProofExpr>, ProofExpr, Vec<ProofExpr>, ProofExpr)> {
+) -> Option<IndSubgoals> {
     let reach_prem = ProofExpr::Call {
         func: reach,
         args: vec![ProofExpr::Var(state_var)],
@@ -258,12 +304,14 @@ fn build_reach_subgoals(
         combine_premises_goal(&other_dep, ctx.goal)
     };
     sp.push(ih);
-    Some((
-        ctx.premises.iter().map(|p| subst_expr(p, &sb)).collect(),
-        subst_expr(ctx.goal, &sb),
-        sp,
-        subst_expr(ctx.goal, &ss),
-    ))
+    Some(IndSubgoals {
+        base_binders: ctx.binders.to_vec(),
+        base_premises: ctx.premises.iter().map(|p| subst_expr(p, &sb)).collect(),
+        base_goal: subst_expr(ctx.goal, &sb),
+        step_binders: ctx.binders.to_vec(),
+        step_premises: sp,
+        step_goal: subst_expr(ctx.goal, &ss),
+    })
 }
 
 fn build_functional_subgoals(
@@ -271,32 +319,31 @@ fn build_functional_subgoals(
     var: SymId,
     base_cond: &ProofExpr,
     rec_arg: &ProofExpr,
-) -> Option<(Vec<ProofExpr>, ProofExpr, Vec<ProofExpr>, ProofExpr)> {
+) -> Option<IndSubgoals> {
     if !is_int_binder(ctx.binders, var) || !collect_vars(base_cond).contains(&var) {
         return None;
     }
+    let lb = extract_lower_bound_from_base(var, base_cond)?;
+    let wf_binders = widen_int_range_lo(ctx.binders, var, &lb);
     let not_base = negate_cond(base_cond);
     let strict_dec = ProofExpr::binary(BinOp::Lt, rec_arg.clone(), ProofExpr::Var(var));
     let mut wf_assump = ctx.premises.to_vec();
     wf_assump.push(not_base.clone());
     if !matches!(
-        run_rung2(ctx.binders, &wf_assump, &strict_dec, ctx.config),
+        run_rung2(&wf_binders, &wf_assump, &strict_dec, ctx.config),
         RungOutcome::Proved { .. }
     ) {
         return None;
     }
-    let bounded_below = extract_lower_bound_from_base(var, base_cond).is_some_and(|lb| {
-        let ge_lb = ProofExpr::binary(
-            BinOp::Ge,
-            ProofExpr::Var(var),
-            ProofExpr::Val(ProofVal::Int(lb)),
-        );
-        matches!(
-            run_rung2(ctx.binders, &wf_assump, &ge_lb, ctx.config),
-            RungOutcome::Proved { .. }
-        )
-    });
-    if !bounded_below {
+    let ge_lb = ProofExpr::binary(
+        BinOp::Ge,
+        ProofExpr::Var(var),
+        ProofExpr::Val(ProofVal::Int(lb)),
+    );
+    if !matches!(
+        run_rung2(&wf_binders, &wf_assump, &ge_lb, ctx.config),
+        RungOutcome::Proved { .. }
+    ) {
         return None;
     }
     let (global, dep) = split_premises(ctx.premises, var);
@@ -307,13 +354,20 @@ fn build_functional_subgoals(
     let mut sp = global;
     sp.extend(dep.iter().cloned());
     sp.push(not_base);
-    let ih = if dep_rec.is_empty() || proves_all(ctx.binders, &sp, &dep_rec, ctx.config) {
+    let ih = if dep_rec.is_empty() || proves_all(&wf_binders, &sp, &dep_rec, ctx.config) {
         subst_expr(ctx.goal, &sr)
     } else {
         subst_expr(&combine_premises_goal(&dep, ctx.goal), &sr)
     };
     sp.push(ih);
-    Some((bp, ctx.goal.clone(), sp, ctx.goal.clone()))
+    Some(IndSubgoals {
+        base_binders: wf_binders.clone(),
+        base_premises: bp,
+        base_goal: ctx.goal.clone(),
+        step_binders: wf_binders,
+        step_premises: sp,
+        step_goal: ctx.goal.clone(),
+    })
 }
 
 fn extract_lower_bound_from_base(var: SymId, base_cond: &ProofExpr) -> Option<Int> {

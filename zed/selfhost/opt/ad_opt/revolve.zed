@@ -49,15 +49,31 @@ revolve_beta(slots: int, reps: int) -> int {
 /// - [slots]: Available checkpoint slots $c$.
 ///
 /// ## Returns
-/// Minimal tier $r$ (`0` for `steps <= 1`, `usize::MAX` for `slots <= 0`).
+/// Minimal tier $r$ (`0` for `steps <= 1`, `usize::MAX` for `slots <= 0`). Maximum loop iteration count
+/// accepted by [plan_revolve] (`MAX_REVOLVE_STEPS`).
+max_revolve_steps() -> int = 1000000;
+
 revolve_min_reps(steps: int, slots: int) -> int = if steps <= 1 { 0 } else if slots <= 0 {
   u64_max_val()
-} else {
+} else if slots == 1 { steps - 1 } else {
+  bounds = loop {
+    initial .lo = 0;
+    initial .hi = 1;
+    while revolve_beta(slots, hi) < steps && hi < u64_max_val();
+    lo' = hi;
+    hi' = sat_mul_u64(hi, 2);
+  };
   loop {
-    initial .r = 0;
-    while revolve_beta(slots, r) < steps;
-    r' = sat_add_u64(r, 1);
-  }.r
+    initial .lo = bounds.lo;
+    initial .hi = bounds.hi;
+    while lo < hi;
+    mid = lo + (hi - lo) div 2;
+    if revolve_beta(slots, mid) < steps {
+      lo' = mid + 1;
+    } else {
+      hi' = mid;
+    };
+  }.lo
 };
 
 /// Theoretical minimum forward-only `Advance` steps $p(T, c) = r \cdot T - \beta(c + 1, r - 1)$.
@@ -197,9 +213,9 @@ local step_revolve_solve(
 ///
 /// ## Returns
 /// Certified `RevolvePlan` or `AdOptError`.
-plan_revolve(steps: int, max_slots: int) -> RevolvePlan | AdOptError = if steps <= 0 || max_slots <= 0 {
-  #invalidRevolveBudget(steps, max_slots)
-} else {
+plan_revolve(steps: int, max_slots: int) -> RevolvePlan | AdOptError = if steps <= 0
+  || max_slots <= 0
+  || steps > max_revolve_steps() { #invalidRevolveBudget(steps, max_slots) } else {
   optimal_reps = revolve_min_reps(steps, max_slots);
   total_forward_steps = revolve_num_forward_steps(steps, max_slots);
   empty_frames: [RevolveFrame] = [];

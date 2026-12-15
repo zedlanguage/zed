@@ -6,7 +6,11 @@
 
 import zir.error.{ZirError};
 
+import intern.interner.{interner_new};
+
 import zir.ir.{ZirModule};
+
+import zir.patch_hash.{compute_patch_plan_digest};
 
 import zir.par_fork.{ParForkPlan};
 
@@ -115,7 +119,11 @@ remap_patch_plans(m: ZirModule, maps: RemapTables) -> #ok([PatchPlan]) | #err(Zi
         #some(spec) -> match remap_dynamic_patch("patch_plan", idx, spec, maps) {
           #err(e) -> (out, #some(e)),
           #ok(#none) -> (out, err),
-          #ok(#some(ns)) -> (out.push(plan with { dynamic_delta = #some(ns) }), err),
+          #ok(#some(ns)) -> {
+            p1 = plan with { dynamic_delta = #some(ns) };
+            p2 = p1 with { digest = compute_patch_plan_digest(p1, interner_new()) };
+            (out.push(p2), err)
+          },
         },
       },
     };
@@ -144,7 +152,11 @@ remap_splice_plans(m: ZirModule, maps: RemapTables) -> #ok([SplicePlan]) | #err(
         #some(spec) -> match remap_dynamic_patch("splice_plan", idx, spec, maps) {
           #err(e) -> (out, #some(e)),
           #ok(#none) -> (out, err),
-          #ok(#some(ns)) -> (out.push(SplicePlan(inner: plan.inner with { dynamic_delta = #some(ns) })), err),
+          #ok(#some(ns)) -> {
+            in1 = plan.inner with { dynamic_delta = #some(ns) };
+            in2 = in1 with { digest = compute_patch_plan_digest(in1, interner_new()) };
+            (out.push(SplicePlan(inner: in2)), err)
+          },
         },
       },
     };
