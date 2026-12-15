@@ -269,7 +269,7 @@ impl Rewriter<'_> {
         self.push_mapped_child(body, new_body, None, in_cap, span);
     }
 
-    fn create_mapped_region(
+    pub(crate) fn create_mapped_region(
         &mut self,
         old_rid: RegionId,
         kind: RegionKind,
@@ -284,7 +284,7 @@ impl Rewriter<'_> {
         new_rid
     }
 
-    fn push_mapped_child(
+    pub(crate) fn push_mapped_child(
         &mut self,
         old_rid: RegionId,
         new_rid: RegionId,

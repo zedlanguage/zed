@@ -129,6 +129,7 @@ pub fn evaluate_source(source: &str, execute: bool) -> String {
         let inspection = input.inspect(&staged, &interner, None, None);
         return json::encode_success(
             &Value::Unit,
+            None,
             "",
             &inlays,
             diags.as_slice(),
@@ -233,8 +234,13 @@ fn execute_staged_main(
         }
     }
     let inspection = input.inspect(staged, interner, trace.as_ref(), Some(&val));
+    let guide = json::TypeGuide::opt(
+        extract_main_return_type(staged, main_sym),
+        &staged.typed.arena,
+    );
     json::encode_success(
         &val,
+        guide,
         &stdout,
         inlays,
         diags.as_slice(),
@@ -242,6 +248,22 @@ fn execute_staged_main(
         interner,
         &inspection,
     )
+}
+
+fn extract_main_return_type(
+    staged: &zed_stage::StagedUnit,
+    main_sym: zed_intern::SymId,
+) -> Option<zed_types::TypeId> {
+    for (def_id, info) in staged.resolved.defs.iter_enumerated() {
+        if info.is_top
+            && info.name == main_sym
+            && let Some(fn_ty) = staged.typed.def_type(def_id)
+            && let Some(zed_types::TypeNode::Fn { ret, .. }) = staged.typed.arena.get(fn_ty)
+        {
+            return Some(*ret);
+        }
+    }
+    None
 }
 
 fn resolve_main_entry(

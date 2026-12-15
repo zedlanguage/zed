@@ -1,0 +1,242 @@
+//! Adversarial regression tests for `zed/backend/x64_full/` audit fixes:
+//! 1. `is_val_avail` rejects indirect-operand superopt fusion across software-call `IR_FMA` on non-FMA hosts.
+//! 2. `@cryptosafe` tail calls (`IR_TAIL_CALL` / `IR_TAIL_CALL_INDIRECT`) scrub `rax`/`r10`/`xmm14`/`xmm15`
+//!    (and `r11` on direct tail calls), and `verify_machine_code` rejects unscrubbed tail calls fail-closed.
+
+import bytes_util.{OP_LEA_SIB};
+
+import decode.{decode_inst};
+
+import encode.{encode_inst};
+
+import inst.{
+  OP_JMP_REG,
+  OP_JMP_REL32,
+  OP_MOV_RR,
+  OP_POP_R,
+  OP_PUSH_R,
+  OP_XOR_RR,
+  REG_R10,
+  REG_R11,
+  REG_RAX,
+  REG_RBP,
+  REG_RDI,
+  REG_RSP,
+  X64Inst,
+  inst_rr,
+  mk_inst,
+};
+
+import ir.{
+  IR_ADD,
+  IR_CONST_F64,
+  IR_CONST_I64,
+  IR_FMA,
+  IR_PARAM,
+  IR_RET,
+  IR_TAIL_CALL,
+  IR_TAIL_CALL_INDIRECT,
+  IR_WIPE,
+  IrFunc,
+  TY_F64,
+  TY_I64,
+};
+
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+
+import mop_verify.{verify_machine_code};
+
+import pipeline.{compile_and_verify_fn};
+
+local append_bs(dst: [int], src: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < src.len;
+  out' = out.push(src[i] else #outOfBounds -> 0);
+}.out;
+
+local emit_seq(insts: [X64Inst]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < insts.len;
+  inst = insts[i] else #outOfBounds -> inst_rr(OP_XOR_RR, REG_RAX, REG_RAX);
+  bs = match encode_inst(inst) { #invalidInst -> [], b -> b };
+  out' = append_bs(out, bs);
+}.out;
+
+local has_opcode(code: [int], target_op: int) -> bool = loop {
+  initial off = 0;
+  initial .found = false;
+  while off < code.len && !found;
+  match decode_inst(code, off) {
+    #decodeError -> {
+      off' = code.len;
+    },
+    res -> {
+      if res.inst.op == target_op {
+        found' = true;
+      };
+      off' = res.next_off;
+    },
+  };
+}.found;
+
+local has_self_xor(code: [int], reg: int) -> bool = loop {
+  initial off = 0;
+  initial .found = false;
+  while off < code.len && !found;
+  match decode_inst(code, off) {
+    #decodeError -> {
+      off' = code.len;
+    },
+    res -> {
+      if res.inst.op == OP_XOR_RR && res.inst.dst == reg && res.inst.src == reg {
+        found' = true;
+      };
+      off' = res.next_off;
+    },
+  };
+}.found;
+
+local mk_fma_clobber_fn(hf: int) -> IrFunc = IrFunc(
+  cryptosafe: false,
+  host_features: hf,
+  num_blocks: 1,
+  block_start: [0],
+  block_len: [10],
+  ops: [
+    IR_PARAM,
+    IR_PARAM,
+    IR_CONST_I64,
+    IR_ADD,
+    IR_CONST_F64,
+    IR_CONST_F64,
+    IR_CONST_F64,
+    IR_FMA,
+    IR_ADD,
+    IR_RET,
+  ],
+  types: [TY_I64, TY_I64, TY_I64, TY_I64, TY_F64, TY_F64, TY_F64, TY_F64, TY_I64, TY_I64],
+  a0: [0, 0, 0, 0, 0, 0, 0, 4, 3, 8],
+  a1: [0, 0, 0, 1, 0, 0, 0, 5, 2, 0],
+  a2: [0, 0, 0, 0, 0, 0, 0, 6, 0, 0],
+  imm: [0, 1, 7, 0, 0, 0, 0, 0, 0, 0],
+  secret: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  call_args: [],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// Verifies `try_lower_x64_superopt` does not emit `OP_LEA_SIB` reading caller-saved GPRs clobbered by a
+/// baseline software-call `IR_FMA` (`!has(AVX|FMA)`), while still allowing `OP_LEA_SIB` on AVX+FMA hosts.
+test_x64_superopt_respects_soft_fma_call_clobber() -> bool {
+  base_ok = match compile_and_verify_fn(mk_fma_clobber_fn(TIER_BASELINE_MASK), 0, 4, 13, 0, 0) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    #decodeError -> false,
+    #isaViolation -> false,
+    #meetsViolation -> false,
+    #ctViolation -> false,
+    cert -> !has_opcode(cert.unit.code, OP_LEA_SIB),
+  };
+  v3_ok = match compile_and_verify_fn(mk_fma_clobber_fn(TIER_V3_PLUS_MASK), 0, 4, 13, 0, 0) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    #decodeError -> false,
+    #isaViolation -> false,
+    #meetsViolation -> false,
+    #ctViolation -> false,
+    cert -> has_opcode(cert.unit.code, OP_LEA_SIB),
+  };
+  base_ok && v3_ok
+}
+
+/// Verifies `@cryptosafe` direct & indirect tail calls scrub `rax`/`r10` (+ `r11` on direct tail calls).
+test_x64_cryptosafe_tail_call_scrub() -> bool {
+  dir_fn = IrFunc(
+    cryptosafe: true,
+    host_features: TIER_V3_PLUS_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [4],
+    ops: [IR_PARAM, IR_PARAM, IR_WIPE, IR_TAIL_CALL],
+    types: [TY_I64, TY_I64, TY_I64, TY_I64],
+    a0: [0, 0, 0, 0],
+    a1: [0, 0, 0, 0],
+    a2: [0, 0, 0, 1],
+    imm: [0, 1, 0, 0],
+    secret: [1, 0, 0, 0],
+    call_args: [1],
+    phi_dsts: [],
+    phi_srcs: [],
+  );
+  dir_ok = match compile_and_verify_fn(dir_fn, 5, 4, 13, 128, 0) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    #decodeError -> false,
+    #isaViolation -> false,
+    #meetsViolation -> false,
+    #ctViolation -> false,
+    cert -> has_self_xor(cert.unit.code, REG_RAX)
+      && has_self_xor(cert.unit.code, REG_R10)
+      && has_self_xor(cert.unit.code, REG_R11),
+  };
+  ind_fn = IrFunc(
+    cryptosafe: true,
+    host_features: TIER_V3_PLUS_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [4],
+    ops: [IR_PARAM, IR_PARAM, IR_WIPE, IR_TAIL_CALL_INDIRECT],
+    types: [TY_I64, TY_I64, TY_I64, TY_I64],
+    a0: [0, 0, 0, 1],
+    a1: [0, 0, 0, 0],
+    a2: [0, 0, 0, 1],
+    imm: [0, 1, 0, 0],
+    secret: [1, 0, 0, 0],
+    call_args: [1],
+    phi_dsts: [],
+    phi_srcs: [],
+  );
+  ind_ok = match compile_and_verify_fn(ind_fn, 5, 4, 13, 128, 0) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    #decodeError -> false,
+    #isaViolation -> false,
+    #meetsViolation -> false,
+    #ctViolation -> false,
+    cert -> has_self_xor(cert.unit.code, REG_RAX) && has_self_xor(cert.unit.code, REG_R10),
+  };
+  dir_ok && ind_ok
+}
+
+/// Verifies `verify_machine_code` rejects unscrubbed `@cryptosafe` tail calls fail-closed with
+/// `#ctViolation`.
+test_x64_cryptosafe_tail_call_ct_reject() -> bool {
+  bad_dir = emit_seq(
+    [
+      mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0),
+      inst_rr(OP_MOV_RR, REG_RBP, REG_RSP),
+      inst_rr(OP_MOV_RR, REG_RAX, REG_RDI),
+      mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0),
+      mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0),
+    ],
+  );
+  bad_dir_rej = match verify_machine_code(bad_dir, [bad_dir.len - 4], TIER_V3_PLUS_MASK, true, 128, 0) {
+    #ctViolation -> true,
+    _ -> false,
+  };
+  bad_ind = emit_seq(
+    [
+      mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0),
+      inst_rr(OP_MOV_RR, REG_RBP, REG_RSP),
+      inst_rr(OP_MOV_RR, REG_R10, REG_RDI),
+      inst_rr(OP_XOR_RR, REG_R11, REG_R11),
+      mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0),
+      mk_inst(OP_JMP_REG, 0, REG_R11, 0, 0, 0, 0, 0),
+    ],
+  );
+  bad_ind_rej = match verify_machine_code(bad_ind, [], TIER_V3_PLUS_MASK, true, 128, 0) {
+    #ctViolation -> true,
+    _ -> false,
+  };
+  bad_dir_rej && bad_ind_rej
+}

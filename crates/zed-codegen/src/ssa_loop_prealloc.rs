@@ -20,11 +20,11 @@ use crate::proof_opts::{NodeOptInfo, OptStats};
 use crate::ssa_lower::FuncLowerCtx;
 
 #[derive(Clone, Copy)]
-struct InductionInfo {
-    iv_idx: usize,
-    bound_vid: ValueId,
-    inclusive: bool,
-    checks_next: bool,
+pub(crate) struct InductionInfo {
+    pub(crate) iv_idx: usize,
+    pub(crate) bound_vid: ValueId,
+    pub(crate) inclusive: bool,
+    pub(crate) checks_next: bool,
 }
 
 fn unwrap_gamma_param(zir: &ZirModule, mut vid: ValueId) -> ValueId {
@@ -101,7 +101,7 @@ fn is_empty_array_origin(zir: &ZirModule, vid: ValueId) -> bool {
     }
 }
 
-fn detect_theta_induction<'a>(
+pub(crate) fn detect_theta_induction<'a>(
     zir: &'a ZirModule,
     body: RegionId,
     body_params: &[ValueId],
@@ -133,7 +133,7 @@ fn detect_theta_induction<'a>(
     None
 }
 
-fn resolve_invariant_i64<M: Module>(
+pub(crate) fn resolve_invariant_i64<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     body: RegionId,
     body_params: &[ValueId],

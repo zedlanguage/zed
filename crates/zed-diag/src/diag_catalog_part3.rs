@@ -21,13 +21,13 @@ const SPEC_1_3: &str =
 const SPEC_1_6: &str =
     "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §1.6";
 const SPEC_2_1: &str =
-    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §2.1";
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part2.md §2.1";
 const SPEC_3_4: &str =
-    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §3.4";
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part2.md §3.4";
 const SPEC_4_2: &str =
-    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §4.2";
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part3.md §4.2";
 const SPEC_4_4: &str =
-    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §4.4";
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part3.md §4.4";
 const SPEC_GRAMMAR_3: &str = "design/02-lexical-and-syntax/02-grammar-and-surface.md §3";
 const SPEC_CALLS: &str = "design/01-philosophy-and-overview/02-language-overview.md §5";
 const SPEC_ARROW: &str = "design/02-lexical-and-syntax/02-grammar-and-surface.md §2";

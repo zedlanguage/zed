@@ -271,8 +271,14 @@ pub(crate) fn emit_array_get_fast<M: Module>(
     let fast_val = if let Some(h) = hoisted_arr {
         crate::ssa_flat_licm::emit_hoisted_flat_get(fl, h, idx_ok, idx_reg, out_repr, slow_blk)
     } else if let Some(mh) = mut_h {
+        let el = elide
+            || fl
+                .mctx
+                .ext
+                .hoisted_mut_flat_vecs
+                .proves_idx(inputs.get(1).copied(), mh);
         crate::ssa_flat_mut_licm::guard_mut_flat_get(
-            fl, cp, mh, idx_ok, idx_reg, out_repr, elide, slow_blk,
+            fl, cp, mh, idx_ok, idx_reg, out_repr, el, slow_blk,
         );
         emit_flat_get_load(&mut fl.builder, cp, idx_reg, mh.obj_tag, out_repr)
     } else {
@@ -453,8 +459,14 @@ pub(crate) fn emit_array_set_fast<M: Module>(
         .flatten();
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
     if let Some(mh) = mut_h {
+        let el = elide
+            || fl
+                .mctx
+                .ext
+                .hoisted_mut_flat_vecs
+                .proves_idx(inputs.get(1).copied(), mh);
         crate::ssa_flat_mut_licm::guard_mut_flat_set(
-            fl, ap, mh, idx_ok, idx_reg, elem, elide, slow_blk,
+            fl, ap, mh, idx_ok, idx_reg, elem, el, slow_blk,
         );
     } else {
         guard_heap_pre(&mut fl.builder, at, idx_ok, slow_blk);

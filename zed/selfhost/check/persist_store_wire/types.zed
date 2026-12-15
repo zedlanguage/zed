@@ -94,7 +94,7 @@ struct StoreOpCall { kind: StoreOpKind, arg_exprs: [ExprId], span: Span }
 /// - [store_def_row_tys]: Active row types for bound store/txn handles (`DefId.raw -> TypeId`).
 /// - [store_open_schemas]: Literal schemas parsed on `store_open` / `store_migrate`.
 /// - [store_sym_blob]: Encoded `ZST1` column-symbol map bytes (`0..=255`).
-/// - [none_ty]..[not_found_ty]: Pre-interned failure/status atom `TypeId`s.
+/// - [none_ty]..[permission_denied_ty]: Pre-interned failure/status atom `TypeId`s.
 struct StoreWireState {
   store_ops: Map(ExprId, StoreOpCall),
   store_expr_row_tys: Map(ExprId, TypeId),
@@ -108,6 +108,7 @@ struct StoreWireState {
   io_error_ty: TypeId,
   contract_mismatch_ty: TypeId,
   not_found_ty: TypeId,
+  permission_denied_ty: TypeId,
 }
 
 /// Initializes a fresh [StoreWireState] with pre-interned store atom types on [arena] and [it0].
@@ -126,6 +127,7 @@ store_wire_state_init(arena: TypeArena, it0: StringInterner) -> (TypeArena, Stri
   (it5, s_io) = interner_intern(it4, "ioError");
   (it6, s_cm) = interner_intern(it5, "contractMismatch");
   (it7, s_nf) = interner_intern(it6, "notFound");
+  (it8, s_pd) = interner_intern(it7, "permissionDenied");
   r1 = arena_atom(arena, s_none.raw);
   r2 = arena_atom(r1.arena, s_ok.raw);
   r3 = arena_atom(r2.arena, s_inv.raw);
@@ -133,6 +135,7 @@ store_wire_state_init(arena: TypeArena, it0: StringInterner) -> (TypeArena, Stri
   r5 = arena_atom(r4.arena, s_io.raw);
   r6 = arena_atom(r5.arena, s_cm.raw);
   r7 = arena_atom(r6.arena, s_nf.raw);
+  r8 = arena_atom(r7.arena, s_pd.raw);
   st = StoreWireState(
     store_ops: Map(),
     store_expr_row_tys: Map(),
@@ -146,8 +149,9 @@ store_wire_state_init(arena: TypeArena, it0: StringInterner) -> (TypeArena, Stri
     io_error_ty: r5.id,
     contract_mismatch_ty: r6.id,
     not_found_ty: r7.id,
+    permission_denied_ty: r8.id,
   );
-  (r7.arena, it7, st)
+  (r8.arena, it8, st)
 }
 
 /// Converts a parsed [VersionedStoreSchema] into its closed structural record row `TypeId`.

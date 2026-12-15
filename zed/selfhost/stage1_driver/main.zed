@@ -17,6 +17,8 @@
 
 import span.types.{span_int_to_dec};
 
+import syntax.lexer.scanner.{bytes_text};
+
 import stage1_driver.cli_post_retire.{
   BuildOpts,
   check_exe_bytes,
@@ -171,8 +173,39 @@ local run_check_exe_path(bin_path: Utf8String, no_lim: bool) -> CliOutcome = mat
   },
 };
 
-/// Dispatches CLI arguments [args] using `port(Fs)` for file reads and returning a [CliOutcome].
-local dispatch_stage1(args: [Utf8String]) -> CliOutcome {
+/// Splits `--flag=value` tokens into `["--flag", "value"]` strictly before `--`.
+local expand_eq_args(args: [Utf8String]) -> [Utf8String] = loop i {
+  initial .out: [Utf8String] = [];
+  initial .in_tail = false;
+  while i < args.len;
+  tok = args[i] else #outOfBounds -> "";
+  if i == 0 || in_tail {
+    out' = out.push(tok);
+  } else if tok == "--" {
+    in_tail' = true;
+    out' = out.push(tok);
+  } else {
+    bs = tok.bytes();
+    eq = if bs.len >= 4 && (bs[0] else #outOfBounds -> 0) == 45 && (bs[1] else #outOfBounds -> 0) == 45 {
+      loop j {
+        initial .pos = -1;
+        while j < bs.len && pos < 0;
+        if j >= 3 && (bs[j] else #outOfBounds -> 0) == 61 {
+          pos' = j;
+        };
+      }.pos
+    } else { -1 };
+    if eq >= 3 {
+      out' = out.push(bytes_text(bs, 0, eq)).push(bytes_text(bs, eq + 1, bs.len));
+    } else {
+      out' = out.push(tok);
+    };
+  };
+}.out;
+
+/// Dispatches CLI arguments [raw_args] using `port(Fs)` for file reads and returning a [CliOutcome].
+local dispatch_stage1(raw_args: [Utf8String]) -> CliOutcome {
+  args = expand_eq_args(raw_args);
   raw_cmd = args[1] else #outOfBounds -> "";
   cmd = if raw_cmd == "--format" then "fmt" else raw_cmd;
   if cmd == "version" || cmd == "--version" || cmd == "-V" {

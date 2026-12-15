@@ -128,9 +128,41 @@ fn curriculum() -> Result<BTreeSet<Example>> {
     Ok(all)
 }
 
+fn resolve_record_sym_keys(canon: &str, unit: &zed_driver::CompiledUnit) -> String {
+    if !canon.contains("record:{") {
+        return canon.to_owned();
+    }
+    let bytes = canon.as_bytes();
+    let mut out = String::with_capacity(canon.len() + 32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if (i == 0 || matches!(bytes[i - 1], b'{' | b',')) && bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len()
+                && bytes[i] == b'='
+                && let Ok(raw) = canon[start..i].parse::<u32>()
+                && let Some(name) = unit.interner.resolve(zed_intern::SymId(raw))
+            {
+                out.push_str(name);
+                continue;
+            }
+            out.push_str(&canon[start..i]);
+        } else {
+            let ch = canon[i..].chars().next().unwrap_or_default();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn native(ex: &Example, work: &Path, wasm_size: usize) -> Result<()> {
     let mode = SyntaxMode::DotAssign;
     let wrapped = script_wrap::wrap_script_for_native(&ex.source);
+    let unit = compile_source_with_mode("lesson.zed", &wrapped, CompileConfig::default(), mode)?;
     let report = verify_differential_with_mode(&ex.id, &wrapped, &OracleConfig::default(), mode)?;
     for canonical in [
         &report.kernel_canonical,
@@ -138,9 +170,8 @@ fn native(ex: &Example, work: &Path, wasm_size: usize) -> Result<()> {
         &report.jit_post_pe_canonical,
         &report.aot_canonical,
     ] {
-        assert_eq!(canonical, &ex.canonical);
+        assert_eq!(&resolve_record_sym_keys(canonical, &unit), &ex.canonical);
     }
-    let unit = compile_source_with_mode("lesson.zed", &wrapped, CompileConfig::default(), mode)?;
     assert!(
         !unit.has_errors(),
         "{}",
@@ -169,7 +200,10 @@ fn native(ex: &Example, work: &Path, wasm_size: usize) -> Result<()> {
             "{name}"
         );
     }
-    assert_eq!(output(&mut Command::new(&built.binary.path))?, ex.canonical);
+    assert_eq!(
+        resolve_record_sym_keys(&output(&mut Command::new(&built.binary.path))?, &unit),
+        ex.canonical
+    );
     eprintln!(
         "{} {} ELF={} PlaygroundWasm={}",
         ex.id,
@@ -203,13 +237,14 @@ fn every_published_program_matches_compiler_and_playground_wasm() -> Result<()> 
                     | "overview-score-pipeline"
                     | "frames-fib-window"
                     | "units-affine-kelvin"
+                    | "morphisms-scan-reduce"
             )
         {
             native(&ex, &work.0, wasm_bytes.len())?;
             audited.insert(ex.id);
         }
     }
-    assert_eq!(audited.len(), 4);
+    assert_eq!(audited.len(), 5);
     Ok(())
 }
 

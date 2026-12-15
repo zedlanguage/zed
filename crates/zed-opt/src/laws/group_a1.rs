@@ -303,7 +303,9 @@ fn match_reindex_chain(
         && is_plain_reindex(&info1)
         && in1.len() == 2
         && is_pure_total_lambda_val(module, idx, in1[1])
-        && is_pure_total_lambda_val(module, idx, in2[1]);
+        && is_pure_total_lambda_val(module, idx, in2[1])
+        && lambda_arity(module, idx, in1[1]) == Some((1, 1))
+        && lambda_arity(module, idx, in2[1]) == Some((1, 1));
     ok.then(|| ReindexChain {
         n1,
         inner_val: in2[0],

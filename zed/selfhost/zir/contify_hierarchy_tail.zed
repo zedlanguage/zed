@@ -9,6 +9,8 @@ import zir.ir.{Region, ValueDef, ZirModule, zir_node_inputs, zir_node_outputs};
 
 import zir.ir_ops.{NodeKind, PrimOp};
 
+import zir.patch.{DynamicPatchSpec};
+
 import zir.validate_arena.{get_node};
 
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
@@ -16,6 +18,33 @@ import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
 import ds.id.{ints_eq};
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Appends all `ValueId` handles referenced by [spec] onto [acc].
+local push_dynamic_spec_vals(acc: [ValueId], spec: DynamicPatchSpec) -> [ValueId] {
+  a1 = acc.push(spec.delta_src);
+  a2 = match spec.base_version_edge { #some(v) -> a1.push(v), #none -> a1 };
+  match spec.post_version_edge { #some(v) -> a2.push(v), #none -> a2 }
+}
+
+/// Collects every `ValueId` referenced by dynamic `patch_plans` or `splice_plans` in [m].
+dynamic_patch_vals(m: ZirModule) -> [ValueId] {
+  v1 = loop i {
+    initial .acc: [ValueId] = [];
+    while i < m.patch_plans.len;
+    acc' = match m.patch_plans[i] {
+      #outOfBounds -> acc,
+      p -> match p.dynamic_delta { #some(spec) -> push_dynamic_spec_vals(acc, spec), #none -> acc },
+    };
+  }.acc;
+  loop i {
+    initial .acc = v1;
+    while i < m.splice_plans.len;
+    acc' = match m.splice_plans[i] {
+      #outOfBounds -> acc,
+      p -> match p.inner.dynamic_delta { #some(spec) -> push_dynamic_spec_vals(acc, spec), #none -> acc },
+    };
+  }.acc
+}
 
 /// Marks every value used as an input of a node that is not `#returnNode`.
 ///
@@ -27,7 +56,7 @@ import zir.ir_ids.{NodeId, RegionId, ValueId};
 /// ## Returns
 /// Bit set over `ValueId` indices.
 used_by_non_return_set(m: ZirModule) -> BitSet {
-  loop nid {
+  u0 = loop nid {
     initial .used = bitset_with_capacity(m.values.len);
     while nid < m.nodes.len;
     is_ret = match get_node(m, nid) {
@@ -43,7 +72,14 @@ used_by_non_return_set(m: ZirModule) -> BitSet {
         u' = u2;
       }.u;
     };
-  }.used
+  }.used;
+  dyn_vs = dynamic_patch_vals(m);
+  loop k {
+    initial .u = u0;
+    while k < dyn_vs.len;
+    (u2, _) = bitset_insert(u, dyn_vs[k] else #outOfBounds -> -1);
+    u' = u2;
+  }.u
 }
 
 /// Returns `true` iff node [nid] exists and is a `#returnNode`.
