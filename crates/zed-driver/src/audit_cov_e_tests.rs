@@ -143,3 +143,99 @@ fn cov_e_pure_zed_arm64_elf_and_macho() {
         assert!(!macho.bytes.is_empty());
     }
 }
+
+#[test]
+fn cov_e_gardel_trace_codec_rejects_forged_digest_fields() {
+    use crate::gardel::{build_canonical_trace, compute_trace_digest};
+    use zed_rt::ClockReading;
+    use zed_rt::replay::{ReplayEvent, ReplayLog};
+
+    let mut log = ReplayLog::new().with_initial_monotonic_ns(1234);
+    log.push(ReplayEvent::StdoutWrite {
+        bytes: b"hi".to_vec(),
+    });
+    log.push(ReplayEvent::StderrWrite {
+        bytes: b"er".to_vec(),
+    });
+    log.push(ReplayEvent::ClockNow(ClockReading {
+        wall_ns: 10,
+        monotonic_ns: 20,
+    }));
+
+    let base = build_canonical_trace("main() = 1;", "1", "int:1", 0, &log).unwrap();
+    assert!(decode_and_verify_trace_jsonl(&encode_trace_jsonl(&base)).is_ok());
+
+    // Forge chain_tip + recompute trace_digest
+    let mut bad_tip = base.clone();
+    bad_tip.chain_tip = "aa".repeat(32);
+    bad_tip.trace_digest = compute_trace_digest(&bad_tip);
+    let err = decode_and_verify_trace_jsonl(&encode_trace_jsonl(&bad_tip)).unwrap_err();
+    assert!(err.to_string().contains("chain_tip tampered"), "{err}");
+
+    // Forge initial_monotonic_ns + recompute trace_digest
+    let mut bad_ns = base.clone();
+    bad_ns.initial_monotonic_ns = Some(9999);
+    bad_ns.trace_digest = compute_trace_digest(&bad_ns);
+    let err = decode_and_verify_trace_jsonl(&encode_trace_jsonl(&bad_ns)).unwrap_err();
+    assert!(
+        err.to_string().contains("initial_monotonic_ns tampered"),
+        "{err}"
+    );
+
+    // Forge stdout + recompute trace_digest
+    let mut bad_out = base.clone();
+    bad_out.stdout = b"forged".to_vec();
+    bad_out.trace_digest = compute_trace_digest(&bad_out);
+    let err = decode_and_verify_trace_jsonl(&encode_trace_jsonl(&bad_out)).unwrap_err();
+    assert!(
+        err.to_string().contains("stdout/stderr bytes disagree"),
+        "{err}"
+    );
+
+    // Forge stderr + recompute trace_digest
+    let mut bad_err = base.clone();
+    bad_err.stderr = b"forged".to_vec();
+    bad_err.trace_digest = compute_trace_digest(&bad_err);
+    let err = decode_and_verify_trace_jsonl(&encode_trace_jsonl(&bad_err)).unwrap_err();
+    assert!(
+        err.to_string().contains("stdout/stderr bytes disagree"),
+        "{err}"
+    );
+
+    // Forge event detail + recompute trace_digest
+    let mut bad_detail = base.clone();
+    bad_detail.events[2].detail = "wall=0,mono=0".to_owned();
+    bad_detail.trace_digest = compute_trace_digest(&bad_detail);
+    let err = decode_and_verify_trace_jsonl(&encode_trace_jsonl(&bad_detail)).unwrap_err();
+    assert!(err.to_string().contains("detail tampered"), "{err}");
+
+    // Exercise port/op mismatch, corrupt header live_objects, and bad \u escapes.
+    let good_jsonl = encode_trace_jsonl(&base);
+    let bad_port = good_jsonl.replacen("\"port\":\"Stdio\"", "\"port\":\"Net\"", 1);
+    assert!(decode_and_verify_trace_jsonl(&bad_port).is_err());
+    let bad_hdr_live = good_jsonl.replacen("\"live_objects\":0", "\"live_objects\":\"bad\"", 1);
+    assert!(decode_and_verify_trace_jsonl(&bad_hdr_live).is_err());
+    assert!(decode_and_verify_trace_jsonl("{\"a\":\"\\uZZZZ\"}\n{}").is_err());
+    assert!(decode_and_verify_trace_jsonl("{\"a\":\"\\uD800\"}\n{}").is_err());
+    assert!(decode_and_verify_trace_jsonl("{\"a\":\"\\b\\f\\/\"}\n{}").is_err());
+
+    // Exercise count/meta/event-kind/seq checks after passing Merkle root check.
+    let bad_hdr_ec = good_jsonl.replacen("\"event_count\":3", "\"event_count\":\"bad\"", 1);
+    assert!(decode_and_verify_trace_jsonl(&bad_hdr_ec).is_err());
+    let mut ls: Vec<String> = good_jsonl.lines().map(str::to_owned).collect();
+    let last = ls.len() - 1;
+    let mut ls_ftr_ec = ls.clone();
+    ls_ftr_ec[last] = ls_ftr_ec[last].replace("\"event_count\":3", "\"event_count\":\"bad\"");
+    assert!(decode_and_verify_trace_jsonl(&ls_ftr_ec.join("\n")).is_err());
+    let bad_hdr_ns = good_jsonl.replacen(
+        "\"initial_monotonic_ns\":1234",
+        "\"initial_monotonic_ns\":\"bad\"",
+        1,
+    );
+    assert!(decode_and_verify_trace_jsonl(&bad_hdr_ns).is_err());
+    let mut ls_kind = ls.clone();
+    ls_kind[1] = ls_kind[1].replace("\"kind\":\"event\"", "\"kind\":\"bogus\"");
+    assert!(decode_and_verify_trace_jsonl(&ls_kind.join("\n")).is_err());
+    ls[1] = ls[1].replace("\"seq\":0", "\"seq\":99");
+    assert!(decode_and_verify_trace_jsonl(&ls.join("\n")).is_err());
+}

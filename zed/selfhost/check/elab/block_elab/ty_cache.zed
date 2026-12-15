@@ -37,7 +37,11 @@ local type IntExtract = #nonInt | #empty | #unknown | #dom(IntDomain);
 /// - [zir_ty]: Memoized `TypeId.raw -> ZirType`.
 /// - [int_dom]: Memoized `TypeId.raw -> IntExtract`.
 /// - [facts]: Memoized `TypeId.raw -> EdgeFact`.
-struct TypeFactCache { zir_ty: Map(int, ZirType), int_dom: Map(int, IntExtract), facts: Map(int, EdgeFact) }
+struct TypeFactCache {
+  zir_ty: Map(int, (ZirType, int)),
+  int_dom: Map(int, IntExtract),
+  facts: Map(int, EdgeFact),
+}
 
 /// Creates an empty [TypeFactCache].
 type_fact_cache_new() -> TypeFactCache = TypeFactCache(zir_ty: Map(), int_dom: Map(), facts: Map());
@@ -236,15 +240,15 @@ cache_lower_fact(cache: TypeFactCache, arena: TypeArena, root: TypeId) -> (
 };
 
 /// Iteratively translates [root] to `ZirType` with memoization in [cache].
-local lower_zir_type_cached(arena: TypeArena, root: TypeId, cache: Map(int, ZirType)) -> (
-  Map(int, ZirType),
+local lower_zir_type_cached(arena: TypeArena, root: TypeId, cache: Map(int, (ZirType, int))) -> (
+  Map(int, (ZirType, int)),
   ZirType,
 ) = match cache.get(root.raw) {
   #notFound -> {
     empty_w: [TyStep] = [];
     st = loop {
       initial work: [TyStep] = [#enter(root)];
-      initial .vals: [ZirType] = [];
+      initial .vals: [(ZirType, int)] = [];
       initial .zt = cache;
       while work.len > 0;
       (w0, step) = work.pop() else #empty -> (empty_w, #alias(root));
@@ -262,22 +266,22 @@ local lower_zir_type_cached(arena: TypeArena, root: TypeId, cache: Map(int, ZirT
           },
         },
         #alias(id) -> {
-          ty = vals[vals.len - 1] else #outOfBounds -> #unknown;
+          entry = vals[vals.len - 1] else #outOfBounds -> (#unknown, 1);
           work' = w0;
-          zt' = zt.set(id.raw, ty);
+          zt' = zt.set(id.raw, entry);
         },
         #finish(id, frame) -> {
-          (v1, ty) = finish_type_frame(frame, vals);
+          (v1, entry) = finish_type_frame(frame, vals);
           work' = w0;
-          vals' = v1.push(ty);
-          zt' = zt.set(id.raw, ty);
+          vals' = v1.push(entry);
+          zt' = zt.set(id.raw, entry);
         },
       };
     };
-    out = st.vals[st.vals.len - 1] else #outOfBounds -> #unknown;
+    (out, _) = st.vals[st.vals.len - 1] else #outOfBounds -> (#unknown, 1);
     (st.zt, out)
   },
-  hit -> (cache, hit),
+  (hit, _) -> (cache, hit),
 };
 
 /// Expands one `TypeNode` into immediate values or post-order frames.
@@ -285,26 +289,30 @@ local enter_type_node(
   arena: TypeArena,
   id: TypeId,
   work: [TyStep],
-  vals: [ZirType],
-  zt: Map(int, ZirType),
-) -> ([TyStep], [ZirType], Map(int, ZirType)) = match arena_get(arena, id) {
-  #unit -> (work, vals.push(#unit), zt.set(id.raw, #unit)),
-  #bool -> (work, vals.push(#bool), zt.set(id.raw, #bool)),
-  #boolLit(_) -> (work, vals.push(#bool), zt.set(id.raw, #bool)),
-  #int(_) -> (work, vals.push(#int), zt.set(id.raw, #int)),
-  #rat -> (work, vals.push(#rat), zt.set(id.raw, #rat)),
+  vals: [(ZirType, int)],
+  zt: Map(int, (ZirType, int)),
+) -> ([TyStep], [(ZirType, int)], Map(int, (ZirType, int))) = match arena_get(arena, id) {
+  #unit -> (work, vals.push((#unit, 1)), zt.set(id.raw, (#unit, 1))),
+  #bool -> (work, vals.push((#bool, 1)), zt.set(id.raw, (#bool, 1))),
+  #boolLit(_) -> (work, vals.push((#bool, 1)), zt.set(id.raw, (#bool, 1))),
+  #int(_) -> (work, vals.push((#int, 1)), zt.set(id.raw, (#int, 1))),
+  #rat -> (work, vals.push((#rat, 1)), zt.set(id.raw, (#rat, 1))),
   #float(fd) -> {
     ft: ZirType = match fd.kind { #f32 -> #f32, _ -> #f64 };
-    (work, vals.push(ft), zt.set(id.raw, ft))
+    (work, vals.push((ft, 1)), zt.set(id.raw, (ft, 1)))
   },
-  #utf8String -> (work, vals.push(#str), zt.set(id.raw, #str)),
-  #bytes -> (work, vals.push(#bytes), zt.set(id.raw, #bytes)),
-  #anyAtom -> (work, vals.push(#atomAny), zt.set(id.raw, #atomAny)),
-  #atom(tag) -> (work, vals.push(#atomSym(SymId(raw: tag))), zt.set(id.raw, #atomSym(SymId(raw: tag)))),
+  #utf8String -> (work, vals.push((#str, 1)), zt.set(id.raw, (#str, 1))),
+  #bytes -> (work, vals.push((#bytes, 1)), zt.set(id.raw, (#bytes, 1))),
+  #anyAtom -> (work, vals.push((#atomAny, 1)), zt.set(id.raw, (#atomAny, 1))),
+  #atom(tag) -> (
+    work,
+    vals.push((#atomSym(SymId(raw: tag)), 1)),
+    zt.set(id.raw, (#atomSym(SymId(raw: tag)), 1)),
+  ),
   #atomPayload(tag, _) -> (
     work,
-    vals.push(#atomSym(SymId(raw: tag))),
-    zt.set(id.raw, #atomSym(SymId(raw: tag))),
+    vals.push((#atomSym(SymId(raw: tag)), 1)),
+    zt.set(id.raw, (#atomSym(SymId(raw: tag)), 1)),
   ),
   #array(elem, _) -> (work.push(#finish(id, #unary(#array))).push(#enter(elem)), vals, zt),
   #set(elem) -> (work.push(#finish(id, #unary(#set))).push(#enter(elem)), vals, zt),
@@ -337,7 +345,7 @@ local enter_type_node(
   #union(arms) -> (push_enter_rev(work.push(#finish(id, #union(arms.len))), arms), vals, zt),
   #inter(arms) -> (work.push(#alias(id)).push(#enter(pick_inter_representative(arena, arms))), vals, zt),
   #diff(lhs, _) -> (work.push(#alias(id)).push(#enter(lhs)), vals, zt),
-  _ -> (work, vals.push(#unknown), zt.set(id.raw, #unknown)),
+  _ -> (work, vals.push((#unknown, 1)), zt.set(id.raw, (#unknown, 1))),
 };
 
 /// Pushes `#enter(t)` for [items] in reverse order so they pop left-to-right.
@@ -348,68 +356,84 @@ local push_enter_rev(work: [TyStep], items: [TypeId]) -> [TyStep] = loop i {
   w' = w.push(#enter(t));
 }.w;
 
-/// Pops [count] elements from [vals], returning `(remaining, popped_in_order)` (`O(count)`, `RC=1` safe).
-local pop_n_ztypes(vals: [ZirType], count: int) -> ([ZirType], [ZirType]) {
+/// Pops [count] sized elements from [vals], returning `(remaining, popped_in_order, total_nodes)`.
+local pop_n_ztypes(vals: [(ZirType, int)], count: int) -> ([(ZirType, int)], [ZirType], int) {
   k = min(count, vals.len);
-  ez: [ZirType] = [];
+  ez: [(ZirType, int)] = [];
   popped = loop i {
     initial .cur = vals;
     initial .rev: [ZirType] = [];
+    initial .tot = 1;
     while i < k;
-    (r, v) = cur.pop() else #empty -> (ez, #unknown);
+    (r, pair) = cur.pop() else #empty -> (ez, (#unknown, 1));
+    (v, sz) = pair;
     cur' = r;
     rev' = rev.push(v);
+    tot' = tot + sz;
   };
   out = loop i {
     initial .acc: [ZirType] = [];
     while i < popped.rev.len;
     acc' = acc.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> #unknown);
   }.acc;
-  (popped.cur, out)
+  (popped.cur, out, popped.tot)
 }
 
-/// Finishes one post-order compound [TyFrame].
-local finish_type_frame(frame: TyFrame, vals: [ZirType]) -> ([ZirType], ZirType) = match frame {
+/// Finishes one post-order compound [TyFrame], collapsing > 2048-node trees to `#unknown`.
+local finish_type_frame(frame: TyFrame, vals: [(ZirType, int)]) -> (
+  [(ZirType, int)],
+  (ZirType, int),
+) = match frame {
   #unary(kind) -> {
-    (rest, popped) = pop_n_ztypes(vals, 1);
-    elem = popped[0] else #outOfBounds -> #unknown;
-    ty: ZirType = match kind { #array -> #array(elem), #set -> #set(elem), #range -> #range(elem) };
-    (rest, ty)
+    (rest, popped, tot) = pop_n_ztypes(vals, 1);
+    if tot > 2048 { (rest, (#unknown, 1)) } else {
+      elem = popped[0] else #outOfBounds -> #unknown;
+      ty: ZirType = match kind { #array -> #array(elem), #set -> #set(elem), #range -> #range(elem) };
+      (rest, (ty, tot))
+    }
   },
   #map -> {
-    (rest, popped) = pop_n_ztypes(vals, 2);
-    k = popped[0] else #outOfBounds -> #unknown;
-    v = popped[1] else #outOfBounds -> #unknown;
-    (rest, #map(k, v))
+    (rest, popped, tot) = pop_n_ztypes(vals, 2);
+    if tot > 2048 { (rest, (#unknown, 1)) } else {
+      k = popped[0] else #outOfBounds -> #unknown;
+      v = popped[1] else #outOfBounds -> #unknown;
+      (rest, (#map(k, v), tot))
+    }
   },
   #tuple(n) -> {
-    (rest, items) = pop_n_ztypes(vals, n);
-    (rest, #tuple(items))
+    (rest, items, tot) = pop_n_ztypes(vals, n);
+    if tot > 2048 then (rest, (#unknown, 1)) else (rest, (#tuple(items), tot))
   },
   #record(names) -> {
-    (rest, tys) = pop_n_ztypes(vals, names.len);
-    fields = loop i {
-      initial .acc: [ZirRecordField] = [];
-      while i < names.len;
-      fnm = names[i] else #outOfBounds -> SymId(raw: 0);
-      fty = tys[i] else #outOfBounds -> #unknown;
-      acc' = acc.push(ZirRecordField(field: fnm, ty: fty));
-    }.acc;
-    (rest, #record(fields))
+    (rest, tys, tot) = pop_n_ztypes(vals, names.len);
+    if tot > 2048 { (rest, (#unknown, 1)) } else {
+      fields = loop i {
+        initial .acc: [ZirRecordField] = [];
+        while i < names.len;
+        fnm = names[i] else #outOfBounds -> SymId(raw: 0);
+        fty = tys[i] else #outOfBounds -> #unknown;
+        acc' = acc.push(ZirRecordField(field: fnm, ty: fty));
+      }.acc;
+      (rest, (#record(fields), tot))
+    }
   },
   #union(n) -> {
-    (rest, raw) = pop_n_ztypes(vals, n);
-    dedup = dedup_zir_union(raw);
-    ty: ZirType = if dedup.len == 0 { #unknown } else if dedup.len == 1 {
-      dedup[0] else #outOfBounds -> #unknown
-    } else { #union(dedup) };
-    (rest, ty)
+    (rest, raw, tot) = pop_n_ztypes(vals, n);
+    if tot > 2048 { (rest, (#unknown, 1)) } else {
+      dedup = dedup_zir_union(raw);
+      ty: ZirType = if dedup.len == 0 { #unknown } else if dedup.len == 1 {
+        dedup[0] else #outOfBounds -> #unknown
+      } else { #union(dedup) };
+      (rest, (ty, tot))
+    }
   },
   #fnTy(n) -> {
-    ez: [ZirType] = [];
-    (rest0, ret) = vals.pop() else #empty -> (ez, #unknown);
-    (rest, params) = pop_n_ztypes(rest0, n);
-    (rest, #func(params, [ret]))
+    ez: [(ZirType, int)] = [];
+    (rest0, rpair) = vals.pop() else #empty -> (ez, (#unknown, 1));
+    (ret, rsz) = rpair;
+    (rest, params, tot0) = pop_n_ztypes(rest0, n);
+    tot = tot0 + rsz;
+    if tot > 2048 then (rest, (#unknown, 1)) else (rest, (#func(params, [ret]), tot))
   },
 };
 
