@@ -103,10 +103,23 @@ pub struct WavefrontFamily2DCallArgs {
     pub out_last_col: *mut Word,
 }
 
+enum I64Seq<'a> {
+    Borrow(&'a [i64]),
+    Owned(Vec<i64>),
+}
+
+impl I64Seq<'_> {
+    fn as_slice(&self) -> &[i64] {
+        match self {
+            Self::Borrow(s) => s,
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
 enum SeqBuf<'a> {
     Empty,
-    BorrowI64(&'a [i64]),
-    OwnedI64(Vec<i64>),
+    I64(I64Seq<'a>),
     OwnedU8(Vec<u8>),
 }
 
@@ -114,8 +127,7 @@ impl SeqBuf<'_> {
     fn as_raw_ptr(&self) -> *const u8 {
         match self {
             Self::Empty => core::ptr::null(),
-            Self::BorrowI64(s) => s.as_ptr().cast::<u8>(),
-            Self::OwnedI64(v) => v.as_ptr().cast::<u8>(),
+            Self::I64(s) => s.as_slice().as_ptr().cast::<u8>(),
             Self::OwnedU8(v) => v.as_ptr(),
         }
     }
@@ -127,10 +139,10 @@ fn read_word_as_i64_slice<'a>(
     need: usize,
     has_default: bool,
     default_val: i64,
-) -> Option<SeqBuf<'a>> {
+) -> Option<I64Seq<'a>> {
     if let Ok(slice) = heap.flat_i64_slice_inner(word) {
         if slice.len() >= need {
-            return Some(SeqBuf::BorrowI64(&slice[..need]));
+            return Some(I64Seq::Borrow(&slice[..need]));
         }
         if !has_default {
             return None;
@@ -138,7 +150,7 @@ fn read_word_as_i64_slice<'a>(
         let mut owned = Vec::with_capacity(need);
         owned.extend_from_slice(slice);
         owned.resize(need, default_val);
-        return Some(SeqBuf::OwnedI64(owned));
+        return Some(I64Seq::Owned(owned));
     }
     let len = usize::try_from(heap.array_any_len_inner(word).ok()?).ok()?;
     if len < need && !has_default {
@@ -151,7 +163,7 @@ fn read_word_as_i64_slice<'a>(
         owned.push(item.as_int()?);
     }
     owned.resize(need, default_val);
-    Some(SeqBuf::OwnedI64(owned))
+    Some(I64Seq::Owned(owned))
 }
 
 fn read_word_as_u8_slice(
@@ -190,7 +202,7 @@ fn read_seq<'a>(
     if is_u8 {
         read_word_as_u8_slice(heap, word, need, has_default, default_val)
     } else {
-        read_word_as_i64_slice(heap, word, need, has_default, default_val)
+        read_word_as_i64_slice(heap, word, need, has_default, default_val).map(SeqBuf::I64)
     }
 }
 
@@ -206,6 +218,31 @@ fn check_unproven_bounds(m: usize, n: usize, top_row: &[i64], left_col: &[i64]) 
 
 #[expect(
     unsafe_code,
+    reason = "invoking compiled col0_fn C-ABI callback into stack/heap left_col slice"
+)]
+unsafe fn fill_left_col<'a>(
+    stack_left: &'a mut [i64; 512],
+    heap_left: &'a mut Vec<i64>,
+    m: usize,
+    top0: i64,
+    args: &WavefrontFamily2DCallArgs,
+) -> &'a [i64] {
+    let left_col: &mut [i64] = if m < stack_left.len() {
+        &mut stack_left[..=m]
+    } else {
+        heap_left.resize(m + 1, 0);
+        heap_left.as_mut_slice()
+    };
+    left_col[0] = top0;
+    for (i, slot) in left_col.iter_mut().enumerate().skip(1) {
+        // SAFETY: `col0_fn` is a pure compiled Cranelift callback reading `extras_ptr[0..extras_len]`.
+        *slot = unsafe { (args.col0_fn)(i as i64, args.extras_ptr) };
+    }
+    left_col
+}
+
+#[expect(
+    unsafe_code,
     reason = "invoking compiled col0_fn and disp_fn C-ABI callbacks on validated stack/heap buffers"
 )]
 unsafe fn exec_family_dispatch(
@@ -216,11 +253,7 @@ unsafe fn exec_family_dispatch(
     needs_lc: bool,
 ) -> Option<(Vec<i64>, Vec<i64>)> {
     let top_buf = read_word_as_i64_slice(heap, args.row0, n + 1, false, 0)?;
-    let top_row: &[i64] = match &top_buf {
-        SeqBuf::BorrowI64(s) => s,
-        SeqBuf::OwnedI64(v) => v.as_slice(),
-        _ => return None,
-    };
+    let top_row = top_buf.as_slice();
     let a_buf = read_seq(
         heap,
         args.a_seq,
@@ -239,20 +272,10 @@ unsafe fn exec_family_dispatch(
         (args.flags & WF_FAM_HAS_B_DEFAULT) != 0,
         args.b_default,
     )?;
-    const STACK_LEFT_COL: usize = 512;
-    let mut stack_left = [0i64; STACK_LEFT_COL];
+    let mut stack_left = [0i64; 512];
     let mut heap_left = Vec::new();
-    let left_col: &mut [i64] = if m < STACK_LEFT_COL {
-        &mut stack_left[..=m]
-    } else {
-        heap_left.resize(m + 1, 0);
-        &mut heap_left
-    };
-    left_col[0] = top_row[0];
-    for (i, slot) in left_col.iter_mut().enumerate().skip(1) {
-        // SAFETY: `col0_fn` is a pure compiled Cranelift callback reading `extras_ptr[0..extras_len]`.
-        *slot = unsafe { (args.col0_fn)(i as i64, args.extras_ptr) };
-    }
+    // SAFETY: `col0_fn` and `extras_ptr` satisfy C-ABI preconditions checked by caller.
+    let left_col = unsafe { fill_left_col(&mut stack_left, &mut heap_left, m, top_row[0], args) };
     if (args.flags & WF_FAM_UNBOXED_PROVEN) == 0 && !check_unproven_bounds(m, n, top_row, left_col)
     {
         return None;

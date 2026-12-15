@@ -15,7 +15,8 @@ use zed_driver::{
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::{
-    Annot, AstArena, Decl, DeclId, Expr, ExprId, Param, Stmt, StmtId, TypeId as AstTypeId,
+    Annot, AstArena, Decl, DeclId, Expr, ExprId, Param, Stmt, StmtId, Type as AstType,
+    TypeId as AstTypeId,
 };
 use zed_types::TypeNode;
 use zed_zir::{ApplyTarget, NodeKind, RegionId, ZirModule};
@@ -101,7 +102,9 @@ pub(crate) fn extract_module_spec_from_unit(
             fn_slots.push((sp.start.as_usize(), sp.end.as_usize(), spec));
         }
     }
-    fn_slots.sort_unstable_by_key(|(lo, _, _)| *lo);
+    if fn_slots.windows(2).any(|w| w[0].0 > w[1].0) {
+        fn_slots.sort_unstable_by_key(|(lo, _, _)| *lo);
+    }
     attribute_ast_body_facts(unit, source_len, &mut fn_slots);
 
     let mut all_caps = BTreeSet::new();
@@ -133,7 +136,7 @@ pub(crate) fn extract_module_spec_from_unit(
 #[derive(Default)]
 struct ZirFuncInfo {
     ports: Vec<String>,
-    callees: Vec<String>,
+    callees: Vec<SymId>,
 }
 
 fn sort_dedup(v: &mut Vec<String>) {
@@ -155,7 +158,7 @@ fn collect_zir_func_info(
 ) -> FastHashMap<SymId, ZirFuncInfo> {
     let mut by_fn: FastHashMap<SymId, ZirFuncInfo> = FastHashMap::default();
     by_fn.reserve(module.funcs.len());
-    let mut stack: Vec<RegionId> = Vec::new();
+    let mut stack: Vec<RegionId> = Vec::with_capacity(8);
     for (_fid, fdef) in module.funcs.iter_enumerated() {
         let entry = by_fn.entry(fdef.name).or_default();
         stack.clear();
@@ -175,9 +178,10 @@ fn collect_zir_func_info(
                             NodeKind::Apply {
                                 target: ApplyTarget::Direct(dst),
                             } => {
-                                if let Some(callee_def) = module.funcs.get(*dst) {
-                                    let cname = interner.resolve_or_empty(callee_def.name);
-                                    push_unique_str(&mut entry.callees, cname);
+                                if let Some(callee_def) = module.funcs.get(*dst)
+                                    && !entry.callees.contains(&callee_def.name)
+                                {
+                                    entry.callees.push(callee_def.name);
                                 }
                             }
                             _ => {}
@@ -232,28 +236,38 @@ fn attribute_ast_body_facts(
 
     for raw in 0..arena.expr_count() {
         let eid = ExprId(raw as u32);
-        if let Some(sp) = arena.expr_span(eid)
-            && sp.start.as_usize() < source_len
-            && let Some(owner) = find_owner_slot_cached(slots, sp.start.as_usize(), &mut hint)
-        {
-            let f = &mut slots[owner].2;
-            match arena.expr(eid) {
-                Some(Expr::Atom(sym)) if interner.resolve_or_empty(*sym) == "bug" => {
-                    push_unique_str(&mut f.bug_markers, "#bug");
+        match arena.expr(eid) {
+            Some(Expr::Atom(sym)) if interner.resolve_or_empty(*sym) == "bug" => {
+                if let Some(sp) = arena.expr_span(eid)
+                    && sp.start.as_usize() < source_len
+                    && let Some(owner) =
+                        find_owner_slot_cached(slots, sp.start.as_usize(), &mut hint)
+                {
+                    push_unique_str(&mut slots[owner].2.bug_markers, "#bug");
                 }
-                Some(Expr::Call { .. }) => {
-                    if let Some(cname) = resolve_call_name(unit, eid) {
-                        push_unique_str(&mut f.callees, cname);
-                    }
-                }
-                Some(Expr::Field { field, .. } | Expr::SafeField { field, .. }) => {
-                    let field_name = interner.resolve_or_empty(*field);
-                    if is_known_port_name(field_name) {
-                        push_unique_str(&mut f.capabilities, field_name);
-                    }
-                }
-                _ => {}
             }
+            Some(Expr::Call { .. }) => {
+                if let Some(sp) = arena.expr_span(eid)
+                    && sp.start.as_usize() < source_len
+                    && let Some(cname) = resolve_call_name(unit, eid)
+                    && let Some(owner) =
+                        find_owner_slot_cached(slots, sp.start.as_usize(), &mut hint)
+                {
+                    push_unique_str(&mut slots[owner].2.callees, cname);
+                }
+            }
+            Some(Expr::Field { field, .. } | Expr::SafeField { field, .. }) => {
+                let field_name = interner.resolve_or_empty(*field);
+                if is_known_port_name(field_name)
+                    && let Some(sp) = arena.expr_span(eid)
+                    && sp.start.as_usize() < source_len
+                    && let Some(owner) =
+                        find_owner_slot_cached(slots, sp.start.as_usize(), &mut hint)
+                {
+                    push_unique_str(&mut slots[owner].2.capabilities, field_name);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -261,16 +275,16 @@ fn attribute_ast_body_facts(
     hint = 0;
     for raw in 0..arena.stmt_count() {
         let sid = StmtId(raw as u32);
-        if let Some(sp) = arena.stmt_span(sid)
+        if let Some(
+            Stmt::Push { target, .. }
+            | Stmt::Emit {
+                target: Some(target),
+                ..
+            },
+        ) = arena.stmt(sid)
+            && let Some(sp) = arena.stmt_span(sid)
             && sp.start.as_usize() < source_len
             && let Some(owner) = find_owner_slot_cached(slots, sp.start.as_usize(), &mut hint)
-            && let Some(
-                Stmt::Push { target, .. }
-                | Stmt::Emit {
-                    target: Some(target),
-                    ..
-                },
-            ) = arena.stmt(sid)
         {
             stmt_caps.clear();
             record_push_target(target, interner, &mut stmt_caps);
@@ -351,11 +365,7 @@ fn extract_decl_fn_spec(
 
     let def_id = unit.staged.resolved.decl_def(inner_id);
     let (param_specs, ret_ty) = extract_signature(unit, def_id, params, ret_ty_ast);
-    let sig_params: Vec<String> = param_specs
-        .iter()
-        .map(|p| format!("{}: {}", p.name, p.ty))
-        .collect();
-    let signature = format!("({}) -> {}", sig_params.join(", "), ret_ty);
+    let signature = format_fn_signature(&param_specs, &ret_ty);
 
     let (contracts, foreign_calls, assumptions) = classify_annots(arena, interner, &annots);
     let (mut effects, mut capabilities, idempotent_write) = extract_def_effects(unit, def_id);
@@ -364,8 +374,9 @@ fn extract_decl_fn_spec(
         for p in &zi.ports {
             push_unique_str(&mut capabilities, p);
         }
-        for c in &zi.callees {
-            push_unique_str(&mut callees, c);
+        callees.reserve_exact(zi.callees.len());
+        for &c in &zi.callees {
+            push_unique_str(&mut callees, interner.resolve_or_empty(c));
         }
     }
     sort_dedup(&mut effects);
@@ -421,6 +432,32 @@ fn extract_def_effects(
     (effects, capabilities, idempotent_write)
 }
 
+fn format_fn_signature(param_specs: &[ParamSpec], ret_ty: &str) -> String {
+    let mut signature = String::with_capacity(8 + param_specs.len() * 12 + ret_ty.len());
+    signature.push('(');
+    for (i, p) in param_specs.iter().enumerate() {
+        if i > 0 {
+            signature.push_str(", ");
+        }
+        signature.push_str(&p.name);
+        signature.push_str(": ");
+        signature.push_str(&p.ty);
+    }
+    signature.push_str(") -> ");
+    signature.push_str(ret_ty);
+    signature
+}
+
+fn format_ast_type_fast(arena: &AstArena, interner: &Interner, tid: AstTypeId) -> String {
+    if arena.type_facets(tid).is_none_or(<[_]>::is_empty)
+        && let Some(AstType::Name(segs)) = arena.ty(tid)
+        && let [sym] = segs.as_slice()
+    {
+        return interner.resolve_or_empty(*sym).to_owned();
+    }
+    zed_syntax::format::format_type(arena, interner, tid)
+}
+
 fn extract_signature(
     unit: &CompiledUnit,
     def_id: Option<zed_resolve::DefId>,
@@ -438,10 +475,9 @@ fn extract_signature(
     let mut param_specs = Vec::with_capacity(params.len());
     for (idx, p) in params.iter().enumerate() {
         let pname = unit.interner.resolve_or_empty(p.name).to_owned();
-        let ty =
-            p.ty.map(|ast_t| {
-                zed_syntax::format::format_type(&unit.staged.parsed.arena, &unit.interner, ast_t)
-            })
+        let ty = p
+            .ty
+            .map(|ast_t| format_ast_type_fast(&unit.staged.parsed.arena, &unit.interner, ast_t))
             .or_else(|| {
                 sem_fn
                     .and_then(|(ps, _)| ps.get(idx))
@@ -451,9 +487,7 @@ fn extract_signature(
         param_specs.push(ParamSpec { name: pname, ty });
     }
     let ret_ty = ret_ty_ast
-        .map(|ast_r| {
-            zed_syntax::format::format_type(&unit.staged.parsed.arena, &unit.interner, ast_r)
-        })
+        .map(|ast_r| format_ast_type_fast(&unit.staged.parsed.arena, &unit.interner, ast_r))
         .or_else(|| sem_fn.map(|(_, sem_r)| typed.arena.format_type(sem_r, &unit.interner)))
         .unwrap_or_default();
     (param_specs, ret_ty)

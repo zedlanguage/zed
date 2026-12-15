@@ -791,22 +791,20 @@ main(n: int) -> int = {
 };
 "#;
     let (uf_jit, uf_entry) = compile_source_jit(uf_jit_src)?;
-    let r_uf = check_scaling(
+    let r_uf = check_scaling_fresh(
         "r4_corpus_13_union_find_jit_on",
         128,
         3,
-        |n| RefCell::new((n as i64, RtContext::default())),
-        |cell| {
-            let mut g = cell.borrow_mut();
-            let (n, ctx) = &mut *g;
-            let arg = OwnedWord::int(*n);
+        |n| (n as i64, RtContext::default()),
+        |(n, mut ctx)| {
+            let arg = OwnedWord::int(n);
             let out = uf_jit
-                .call_func_owned(uf_entry, ctx, &[&arg])
+                .call_func_owned(uf_entry, &mut ctx, &[&arg])
                 .expect("uf JIT call");
             let roots = out.as_int().expect("scalar roots count");
-            assert_eq!(roots, *n / 8);
+            assert_eq!(roots, n / 8);
             assert_eq!(ctx.heap.live_objects(), 0);
-            roots
+            (ctx, roots)
         },
     )?;
     assert_report(
@@ -843,22 +841,20 @@ main(n: int) -> int = {
     // 8. Genuine 3-unit `#31` workspace Cranelift-JIT execution (`16 -> 128` declarations:
     //    `parse` + `Expr.fold` `infer` + monotone `loop { ... until cur' == cur; }` fixpoint).
     let (_tc31_pkg, tc31_jit, tc31_entry) = compile_corpus31_3unit_jit()?;
-    let r_tc31_jit = check_scaling(
+    let r_tc31_jit = check_scaling_fresh(
         "r4_corpus_31_workspace_3unit_jit_exec_on",
         16,
         3,
-        |n| RefCell::new((n as i64, RtContext::default())),
-        |cell| {
-            let mut g = cell.borrow_mut();
-            let (n, ctx) = &mut *g;
-            let arg = OwnedWord::int(*n);
+        |n| (n as i64, RtContext::default()),
+        |(n, mut ctx)| {
+            let arg = OwnedWord::int(n);
             let out = tc31_jit
-                .call_func_owned(tc31_entry, ctx, &[&arg])
+                .call_func_owned(tc31_entry, &mut ctx, &[&arg])
                 .expect("3-unit #31 JIT call");
             let score = out.as_int().expect("scalar score");
             assert!(score > 0);
             assert_eq!(ctx.heap.live_objects(), 0);
-            score
+            (ctx, score)
         },
     )?;
     assert_report(

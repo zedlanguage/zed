@@ -377,3 +377,49 @@ fn wave_family_abi_large_m_heap_left_col_fallback() -> Result<(), Box<dyn Error>
     assert_eq!(ctx.heap.live_objects(), 0);
     Ok(())
 }
+
+#[test]
+fn wave_family_abi_oom_and_a_seq_fail_closed() -> Result<(), Box<dyn Error>> {
+    // Probe exact live byte cost of inputs and one 5-element FlatI64 output row.
+    const PROBE_CAP: u64 = 1_000_000;
+    let mut probe = RtContext::with_limits(DEFAULT_STACK_LIMIT, PROBE_CAP);
+    let p_row0 = probe.heap.alloc_flat_i64(&[0, 1, 2, 3, 4], 5)?;
+    let p_scratch = probe.heap.alloc_flat_i64(&[0; 5], 5)?;
+    let p_init_col = probe.heap.alloc_flat_i64(&[0], 1)?;
+    let inputs_bytes = PROBE_CAP - probe.heap.remaining_budget().unwrap_or(0) as u64;
+    let p_extra = probe.heap.alloc_flat_i64(&[0; 5], 5)?;
+    let one_row_bytes =
+        (PROBE_CAP - probe.heap.remaining_budget().unwrap_or(0) as u64) - inputs_bytes;
+    for w in [p_row0, p_scratch, p_init_col, p_extra] {
+        release_raw(&mut probe, w)?;
+    }
+
+    // 1. OOM on `final_row_w` allocation in `commit_family_outputs` fails closed with zero leaks.
+    let mut ctx1 = RtContext::with_limits(DEFAULT_STACK_LIMIT, inputs_bytes + 8);
+    let r1 = ctx1.heap.alloc_flat_i64(&[0, 1, 2, 3, 4], 5)?;
+    let s1 = ctx1.heap.alloc_flat_i64(&[0; 5], 5)?;
+    let c1 = ctx1.heap.alloc_flat_i64(&[0], 1)?;
+    let mut out_row = Word::unit();
+    let mut out_col = Word::unit();
+    let mut args1 = base_args(r1, s1, c1, &raw mut out_row, &raw mut out_col);
+    args1.flags = WF_FAM_NEEDS_LAST_COL;
+    assert_eq!(run_abi(&mut ctx1, &args1), -1);
+    for w in [r1, s1, c1] {
+        release_raw(&mut ctx1, w)?;
+    }
+    assert_eq!(ctx1.heap.live_objects(), 0);
+
+    // 2. OOM on `final_lc_w` allocation releases `final_row_w` and fails closed with zero leaks.
+    let mut ctx2 = RtContext::with_limits(DEFAULT_STACK_LIMIT, inputs_bytes + one_row_bytes + 8);
+    let r2 = ctx2.heap.alloc_flat_i64(&[0, 1, 2, 3, 4], 5)?;
+    let s2 = ctx2.heap.alloc_flat_i64(&[0; 5], 5)?;
+    let c2 = ctx2.heap.alloc_flat_i64(&[0], 1)?;
+    let mut args2 = base_args(r2, s2, c2, &raw mut out_row, &raw mut out_col);
+    args2.flags = WF_FAM_NEEDS_LAST_COL;
+    assert_eq!(run_abi(&mut ctx2, &args2), -1);
+    for w in [r2, s2, c2] {
+        release_raw(&mut ctx2, w)?;
+    }
+    assert_eq!(ctx2.heap.live_objects(), 0);
+    Ok(())
+}
