@@ -102,13 +102,14 @@ fn decide_ordered_decision_list(dl: &DecisionListSpec, goal: &ProofExpr) -> Rung
         }
     }
 
-    let ok = match dl.claim {
-        DecisionListClaim::Associative | DecisionListClaim::Idempotent => true,
-        DecisionListClaim::Commutative => !has_tie_conflict,
-        DecisionListClaim::Identity { identity_rank } => {
-            !sorted.is_empty() && sorted.last().is_some_and(|c| c.key_rank < identity_rank)
-        }
-    };
+    let ok = !sorted.is_empty()
+        && match dl.claim {
+            DecisionListClaim::Associative | DecisionListClaim::Idempotent => true,
+            DecisionListClaim::Commutative => !has_tie_conflict,
+            DecisionListClaim::Identity { identity_rank } => {
+                sorted.last().is_some_and(|c| c.key_rank < identity_rank)
+            }
+        };
 
     if ok {
         RungOutcome::Proved {

@@ -455,6 +455,26 @@ local starts_with_paren_lambda_of(arena: AstArena, id: ExprId) -> bool = match a
   _ -> false,
 };
 
+/// True if formatting [id] ends with an unparenthesized `else` clause (directly or via lambdas).
+local ends_with_else_of(arena: AstArena, id: ExprId) -> bool = loop i {
+  initial .cur = id;
+  initial .done = false;
+  initial .hit = false;
+  while !done;
+  match arena_expr(arena, cur) {
+    #else(_) -> {
+      done' = true;
+      hit' = true;
+    },
+    #lambda(lam) -> {
+      cur' = lam.body;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.hit;
+
 /// Returns minimum precedence for [item] when followed by `, [next]` in a tuple or call.
 ///
 /// Mirrors `comma_item_min_prec_of`.
@@ -465,14 +485,10 @@ local starts_with_paren_lambda_of(arena: AstArena, id: ExprId) -> bool = match a
 /// - [next]: Following expression handle, or `#none`.
 ///
 /// ## Returns
-/// `prec_or()` when [item] is `#else` followed by a parenthesized lambda, else `prec_lambda()`.
-comma_item_min_prec_of(arena: AstArena, item: ExprId, next: ExprId | #none) -> int = match arena_expr(
-  arena,
-  item,
-) {
-  #else(_) -> match next {
-    #none -> prec_lambda(),
-    n -> if starts_with_paren_lambda_of(arena, n) then prec_or() else prec_lambda(),
+/// `prec_or()` when [item] ends with `else` before a parenthesized lambda, else `prec_lambda()`.
+comma_item_min_prec_of(arena: AstArena, item: ExprId, next: ExprId | #none) -> int = match next {
+  #none -> prec_lambda(),
+  n -> if ends_with_else_of(arena, item) && starts_with_paren_lambda_of(arena, n) { prec_or() } else {
+    prec_lambda()
   },
-  _ -> prec_lambda(),
 };

@@ -9,8 +9,12 @@ mod dbsp_cabi;
 mod dbsp_fix;
 #[path = "../wave1b_cov_memo.rs"]
 mod memo;
+#[path = "../wave2_cov_zed_rt/persist_cabi_cov95.rs"]
+mod persist_cabi_cov95;
 #[path = "../wave1b_cov_ports_ext.rs"]
 mod ports_ext;
+#[path = "../r10_persist_store_caps_security.rs"]
+mod r10_persist_store_caps_security;
 #[path = "../wave1b_cov_reactive.rs"]
 mod reactive;
 #[path = "../wave1b_cov_resource.rs"]

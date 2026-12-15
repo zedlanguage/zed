@@ -462,3 +462,10 @@ fn covers_non_i64_const_and_else_handle_default_arm_hull() {
     m.regions.get_mut(eb).expect("eb").results = vec![ps[0]];
     assert_eq!(hull_child_results(&m, &[eb], 0, None), None);
 }
+
+#[test]
+fn mul_bounds_overflow_returns_none() {
+    assert_eq!(mul_bounds(i128::MAX, i128::MAX, 2, 2), None);
+    assert_eq!(mul_bounds(i128::MIN, 0, -1, 1), None);
+    assert_eq!(mul_bounds(-3, 4, -2, 5), Some((-15, 20)));
+}

@@ -291,9 +291,17 @@ build_doc_iterative(arena: TypeArena, interner: StringInterner, root: int) -> Ty
   init = BuildState(work: [#enter(root)], pool: tydoc_pool_new(), out: eo, mu_ctx: mu_print_ctx_new());
   fin = loop {
     initial .st = init;
+    initial visited = 0;
     while st.work.len > 0;
     (wrest, step) = st.work.pop() else #empty -> (ew, #finishSet);
-    st' = step_build(arena, interner, st with { work = wrest }, step);
+    st0 = st with { work = wrest };
+    (st', visited') = match step {
+      #enter(_) -> if visited >= 4096 {
+        el = tydoc_pool_text(st0.pool, "...");
+        (st0 with { pool = el.pool, out = st0.out.push(DocPrec(doc: el.id, prec: prec_atom())) }, visited)
+      } else { (step_build(arena, interner, st0, step), visited + 1) },
+      _ -> (step_build(arena, interner, st0, step), visited),
+    };
   }.st;
   top = pop_doc(fin.pool, fin.out);
   tydoc_pool_finish(top.pool, top.item.doc)

@@ -368,7 +368,10 @@ fn check_exe_verifies_standalone_aot_elf_and_rejects_corrupt_or_compiler_elfs() 
     let aot_bin = tmp.0.join("app_stripped");
     let zir_file = tmp.0.join("app.zir");
     fs::write(&src_file, "main() -> int = 21 + 21;\n")?;
-    fs::write(&zir_file, b"ZIR_ARTIFACT_PLACEHOLDER")?;
+    fs::write(
+        &zir_file,
+        b"(zir-module (version 1) (entry none) (consts) (values) (nodes) (regions) (funcs))",
+    )?;
 
     let built = Command::new(bin)
         .args(["build"])

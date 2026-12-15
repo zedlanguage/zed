@@ -32,6 +32,7 @@ const fn is_select_scalar_repr(repr: ValRepr) -> bool {
             | ValRepr::UnboxedAtom
             | ValRepr::UnboxedF32
             | ValRepr::UnboxedF64
+            | ValRepr::NichedPtr(_)
     )
 }
 
@@ -205,23 +206,25 @@ pub(crate) fn try_emit_nested_select_gamma<M: Module>(
         ValRepr::UnboxedI64 => SsaVal::I64(chosen),
         ValRepr::UnboxedAtom => SsaVal::Atom(chosen),
         ValRepr::UnboxedF32 => SsaVal::F32(chosen),
+        ValRepr::NichedPtr(sentinel) => SsaVal::NichedPtr(chosen, sentinel),
         _ => SsaVal::F64(chosen),
     }))
 }
 
-fn is_pure_range_region<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, rid: RegionId) -> bool {
-    let (Some(reg), Some(rplan)) = (fl.mctx.zir.regions.get(rid), fl.mctx.rc.region(rid)) else {
-        return false;
-    };
+fn pure_range_region_result<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    rid: RegionId,
+) -> Option<ValueId> {
+    let (reg, rplan) = (fl.mctx.zir.regions.get(rid)?, fl.mctx.rc.region(rid)?);
     if reg.results.len() != 1
         || !rplan.entry_ops.is_empty()
         || !rplan.exit_ops.is_empty()
         || !fl.mctx.rc.region_refills(rid).is_empty()
         || fl.mctx.share.has_region_exit_promotions(rid)
     {
-        return false;
+        return None;
     }
-    rplan.node_order.iter().all(|&nid| {
+    let pure = rplan.node_order.iter().all(|&nid| {
         let has_rc = fl
             .mctx
             .rc
@@ -236,7 +239,8 @@ fn is_pure_range_region<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, rid: RegionId) 
                         | NodeKind::Prim(PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge)
                 )
             })
-    })
+    });
+    pure.then(|| reg.results[0])
 }
 
 /// Fuses short-circuiting `Gamma` range checks (`if x >= lo then x <= hi else false`
@@ -252,25 +256,18 @@ pub(crate) fn try_emit_gamma_range_check<M: Module>(
     let ([br_false, br_true], &[ValRepr::UnboxedBool]) = (br_ids, out_reprs) else {
         return None;
     };
-    if !is_pure_range_region(fl, *br_false) || !is_pure_range_region(fl, *br_true) {
-        return None;
-    }
+    let (res_f, res_t) = (
+        pure_range_region_result(fl, *br_false)?,
+        pure_range_region_result(fl, *br_true)?,
+    );
     let lhs = extract_i64_cmp_bound(fl, sel_vid)?;
-    let (is_and, other_rid) = if region_const_bool(fl, *br_false) == Some(false) {
-        (true, *br_true)
+    let (is_and, res) = if region_const_bool(fl, *br_false) == Some(false) {
+        (true, res_t)
     } else if region_const_bool(fl, *br_true) == Some(true) {
-        (false, *br_false)
+        (false, res_f)
     } else {
         return None;
     };
-    let res = fl
-        .mctx
-        .zir
-        .regions
-        .get(other_rid)?
-        .results
-        .first()
-        .copied()?;
     let rhs = extract_i64_cmp_bound(fl, res)?;
     emit_fused_range(fl, is_and, lhs, rhs)
 }

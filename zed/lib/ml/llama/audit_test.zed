@@ -6,6 +6,7 @@ import gguf_wire.{
   GGML_TYPE_F32,
   GGUF_TYPE_FLOAT64,
   GGUF_TYPE_INT64,
+  GGUF_TYPE_STRING,
   GgufKv,
   GgufTensorInfo,
   gguf_encode_kv,
@@ -21,7 +22,11 @@ import num.{
   f64_to_f16_bits,
   f64_bits_to_f64,
   f64_to_f32_bits,
+  f64_to_f4e2m1,
   f64_to_f64_bits,
+  ln_f64,
+  pow_f64,
+  trunc_to_int,
   get_f64,
   pow2_f64,
   sin_f64,
@@ -299,4 +304,23 @@ test_audit_signed_zero_sin_and_float_codecs() -> bool {
     && 1.0 / f_rt == ninf
     && d_rt == 0.0
     && 1.0 / d_rt == ninf
+}
+
+/// Audit: subnormal `f64_to_f64_bits` must not overflow, `f64_to_f4e2m1(NaN) == 0`, `ln_f64(0/+Inf)`,
+/// `pow_f64(NaN, 0)` / `pow_f64(0, +)`, `trunc_to_int(NaN) == 0`, and non-int `general.alignment` rejected.
+test_audit_num_subnormal_nan_and_gguf_align_type() -> bool {
+  nan = 0.0 / 0.0;
+  pinf = 1.0 / 0.0;
+  sub_min = pow2_f64(-537) * pow2_f64(-537);
+  sub_ok = f64_to_f64_bits(sub_min) == 1;
+  f4_ok = f64_to_f4e2m1(nan) == 0;
+  ln_ok = ln_f64(0.0) < -1e300 && ln_f64(pinf) > 1e300;
+  p_nan = pow_f64(nan, 0.0);
+  pow_ok = !(p_nan == p_nan) && pow_f64(0.0, 2.0) == 0.0;
+  tr_ok = trunc_to_int(nan) == 0;
+  bad_kv = GgufKv(key: "general.alignment", vtype: GGUF_TYPE_STRING, str_val: "32");
+  raw = gguf_serialize([bad_kv], [], Bytes(), 32);
+  bs = raw else _ -> Bytes();
+  gguf_ok = match gguf_parse(bs) { #ggufBadAlignment -> true, _ -> false };
+  sub_ok && f4_ok && ln_ok && pow_ok && tr_ok && gguf_ok
 }

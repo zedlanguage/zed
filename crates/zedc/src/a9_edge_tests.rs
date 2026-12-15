@@ -1459,3 +1459,149 @@ fn pure_zed_cmd_and_target_backend_cli_paths() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cpu_tiers_enforces_verify_pins_and_manifest_caps() {
+    use clap::Parser;
+    let dir = std::env::temp_dir().join(format!("zedc_cpu_tiers_policy_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("zed.manifest"), "version = \"1.0.0\";\n").unwrap();
+    let main_src = dir.join("main.zed");
+    fs::write(
+        &main_src,
+        "main(m: MainArgs) -> int = { m.stdout <- \"hi\"; 0 };\n",
+    )
+    .unwrap();
+    let out_bin = dir.join("app_tier");
+    let main_s = main_src.to_str().unwrap();
+    let out_s = out_bin.to_str().unwrap();
+
+    // 1. `--verify-pins` with `--cpu-tiers` must fail closed when `zed.pins` is tampered.
+    fs::write(dir.join("zed.pins"), "bogus_tampered_pins_file\n").unwrap();
+    let cli_pins = crate::Cli::try_parse_from([
+        "zedc",
+        "build",
+        "--verify-pins",
+        "--cpu-tiers",
+        "baseline",
+        main_s,
+        "-o",
+        out_s,
+    ])
+    .unwrap();
+    assert!(
+        crate::commands::execute_target(cli_pins).is_err(),
+        "expected `--verify-pins --cpu-tiers` to fail closed on tampered zed.pins"
+    );
+    let _ = fs::remove_file(dir.join("zed.pins"));
+
+    // 2. Without `grants = "main: stdio;";`, `zed.manifest` denies `stdio` fail-closed.
+    let cli_denied = crate::Cli::try_parse_from([
+        "zedc",
+        "build",
+        "--cpu-tiers",
+        "baseline",
+        main_s,
+        "-o",
+        out_s,
+    ])
+    .unwrap();
+    let denied_err = crate::commands::execute_target(cli_denied).unwrap_err();
+    assert!(
+        denied_err.to_string().contains("E_CAP_UNGRANTED"),
+        "expected E_CAP_UNGRANTED under manifest without stdio grant, got: {denied_err}"
+    );
+
+    // 3. Granting `stdio` in `zed.manifest` allows `--cpu-tiers` build and execution.
+    fs::write(
+        dir.join("zed.manifest"),
+        "version = \"1.0.0\";\ngrants = \"main: stdio;\";\n",
+    )
+    .unwrap();
+    let cli_ok = crate::Cli::try_parse_from([
+        "zedc",
+        "build",
+        "--cpu-tiers",
+        "baseline",
+        main_s,
+        "-o",
+        out_s,
+    ])
+    .unwrap();
+    crate::commands::execute_target(cli_ok).unwrap();
+    let run_out = std::process::Command::new(&out_bin).output().unwrap();
+    assert!(run_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout), "hi");
+
+    // 4. Exercise `--debug-info --no-dwarf` conflict, empty `-o`, and `report_nan_origin` fallback.
+    let cli_conflict = crate::Cli::try_parse_from([
+        "zedc",
+        "build",
+        "--debug-info",
+        "--no-dwarf",
+        main_s,
+        "-o",
+        out_s,
+    ])
+    .unwrap();
+    assert!(crate::commands::execute_target(cli_conflict).is_err());
+    let cli_empty_o = crate::Cli::try_parse_from(["zedc", "build", main_s, "-o", ""]).unwrap();
+    assert!(crate::commands::execute_target(cli_empty_o).is_err());
+    let err_unit = zed_driver::compile_source(
+        "err_nan_tier.zed",
+        "main() -> int = true;\n",
+        zed_driver::CompileConfig::default(),
+    )
+    .unwrap();
+    crate::pkg_commands::report_nan_origin(Path::new("err_nan_tier.zed"), &err_unit, "NaN");
+    crate::pkg_commands::report_nan_origin(Path::new("err_nan_tier.zed"), &err_unit, "42");
+    // 5. Exercise `--target` validation blocker, `--debug`, `--c-library --remarks`, and `--json`.
+    let cli_bad_tgt = crate::Cli::try_parse_from([
+        "zedc",
+        "build",
+        "--target",
+        "bogus_target",
+        main_s,
+        "-o",
+        out_s,
+    ])
+    .unwrap();
+    assert!(crate::commands::execute_target(cli_bad_tgt).is_err());
+    let cli_dbg =
+        crate::Cli::try_parse_from(["zedc", "build", "--debug", main_s, "-o", out_s]).unwrap();
+    assert!(crate::commands::execute_target(cli_dbg).is_ok());
+    let clib_src = dir.join("exp_c.zed");
+    fs::write(
+        &clib_src,
+        "@export(\"c\")\nadd_c(a: i16, b: i16) -> i64 = a + b;\nmain() -> int = 0;\n",
+    )
+    .unwrap();
+    let clib_out = dir.join("exp_c.a");
+    let cli_clib = crate::Cli::try_parse_from([
+        "zedc",
+        "build",
+        "--c-library",
+        "--remarks",
+        "all",
+        clib_src.to_str().unwrap(),
+        "-o",
+        clib_out.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(crate::commands::execute_target(cli_clib).is_ok());
+    let cli_clib_json = crate::Cli::try_parse_from([
+        "zedc",
+        "build",
+        "--json",
+        "--c-library",
+        "--remarks",
+        "all",
+        clib_src.to_str().unwrap(),
+        "-o",
+        clib_out.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(crate::commands::execute_target(cli_clib_json).is_ok());
+    let _ = fs::remove_dir_all(&dir);
+}

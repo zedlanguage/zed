@@ -24,7 +24,11 @@ import stage.mix.types.{MixError, MixOutput, MixStats};
 
 import stage.rt_compile.admit.{collect_target_param_taints, validate_admission};
 
-import stage.rt_compile.admit_facts.{has_transitive_secret_or_cryptosafe, validate_static_arg_facts};
+import stage.rt_compile.admit_facts.{
+  has_transitive_secret_or_cryptosafe,
+  hash_pre_spec_structural,
+  validate_static_arg_facts,
+};
 
 import stage.rt_compile.cache.{
   CachedProjection,
@@ -33,8 +37,10 @@ import stage.rt_compile.cache.{
   compute_rt_compile_key,
   estimate_residual_bytes,
   rt_cache_insert,
+  rt_cache_lookup,
   rt_cache_record_miss,
   rt_cache_touch_and_get,
+  rt_compile_key_eq,
 };
 
 import stage.rt_compile.policy.{
@@ -47,8 +53,6 @@ import stage.rt_compile.policy.{
   StaticInput,
   rt_compile_config_synced_mix,
 };
-
-import zir.hash.{alpha_hash_module};
 
 import zir.ir.{FuncDef, Region, ZirModule};
 
@@ -105,6 +109,18 @@ rt_outcome_key(o: RtCompileOutcome) -> RtCompileKey = match o {
 /// Returns `true` iff [o] produced a specialized compiled residual.
 rt_outcome_is_compiled(o: RtCompileOutcome) -> bool = match o { #compiled(_) -> true, #fallback(_) -> false };
 
+/// Looks up [key] in [cache0] and touches it only when `key` and `pre_spec_hash` both match.
+local touch_verified_hit(cache0: RtCompileCache, key: RtCompileKey, pre_spec_hash: Digest) -> (
+  RtCompileCache,
+  CachedProjection | #none,
+) {
+  ok = match rt_cache_lookup(cache0, key) {
+    #none -> false,
+    e -> rt_compile_key_eq(e.key, key) && digest_eq(e.pre_spec_hash, pre_spec_hash),
+  };
+  if ok { rt_cache_touch_and_get(cache0, key) } else { (cache0, #none) }
+}
+
 /// Runs a content-addressed runtime `compile` Futamura projection with strict capability, `#untrusted` taint,
 /// `#secret`/`@cryptosafe`, `StageLimits(W, M)`, ZIR validation, and Perceus RC balance checks.
 project_rt_compile(
@@ -116,7 +132,7 @@ project_rt_compile(
   match admit_and_key(req, interner0) {
     #err(e) -> (cache0, mix_cache0, interner0, #err(e)),
     #ok((clean_args, pre_spec_hash, key)) -> {
-      (cache1, hit_opt) = rt_cache_touch_and_get(cache0, key);
+      (cache1, hit_opt) = touch_verified_hit(cache0, key, pre_spec_hash);
       match hit_opt {
         #none -> {
           cache2 = rt_cache_record_miss(cache1);
@@ -231,11 +247,11 @@ local admit_and_key(req: RtCompileRequest, interner: StringInterner) -> #ok(([Sp
             };
             match fact_err {
               #err(e) -> #err(e),
-              #ok -> match alpha_hash_module(req.pre_spec, interner) {
+              #ok -> match hash_pre_spec_structural(req.pre_spec, interner) {
                 #err(ze) -> #err(#stageErr(#invalidZir(ze))),
-                pre_spec_hash -> {
+                #ok((pre_spec_hash, structural_hash)) -> {
                   key = compute_rt_compile_key(
-                    pre_spec_hash,
+                    structural_hash,
                     req.target,
                     clean_args,
                     req.seeds,

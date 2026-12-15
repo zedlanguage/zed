@@ -10,7 +10,9 @@ import zir.ddg_rank.{VersionRank, version_rank_strictly_precedes};
 
 import zir.error.{ZirError};
 
-import zir.ir.{Region, ZirModule};
+import zir.ir.{Node, Region, ZirModule, zir_node_inputs};
+
+import zir.par_fork_io.{par_node_fwd_inputs};
 
 import zir.par_fork.{DagChunkEdge, DagChunkMeta, DagInputSource, DagSchedulePlan, work_quantum_zero};
 
@@ -20,7 +22,7 @@ import ds.id.{fill_ints, set_int};
 
 import zir.arr.{sort_ints};
 
-import zir.ir_ids.{ValueId};
+import zir.ir_ids.{NodeId, ValueId};
 
 /// Maximum coarsened chunk count supported by `O(V + E)` transitive-reduction bitset verification
 /// (`4 * 64 = 256` chunks).
@@ -327,10 +329,19 @@ validate_dag_acyclic_and_transitive_reduced(index: int, n: int, edges: [DagChunk
 /// - [rank_by_val]: Indexed `ValueId -> VersionRank` map.
 ///
 /// ## Returns
-/// `#ok` when unranked, outer, or strictly ordered; else `#err(ZirError)`.
+/// `#ok` when unranked, outer, or strictly ordered; else `#err(ZirError)`. Resolves forwarded outer inputs
+/// for `#dagSchedule` node [node_id], stripping any `#guarded` predicate.
+local dag_outer_inputs(m: ZirModule, node_id: NodeId) -> [ValueId] {
+  ins: [ValueId] = match zir_node_inputs(m, node_id) { #some(xs) -> xs, #none -> [] };
+  if node_id < 0 || node_id >= m.nodes.len { ins } else {
+    match m.nodes[node_id] { #outOfBounds -> ins, n -> par_node_fwd_inputs(n.kind, ins) }
+  }
+}
+
 local check_one_chunk_rank(
   m: ZirModule,
   plan: DagSchedulePlan,
+  outer: [ValueId],
   src: DagInputSource,
   dst_param: ValueId,
   rank_by_val: int ->? VersionRank,
@@ -338,7 +349,18 @@ local check_one_chunk_rank(
   def_reg: Region = Region(kind: #dagChunk, params: [], nodes: [], results: []);
   def_meta: DagChunkMeta = default_chunk_meta();
   match src {
-    #outerInput(_) -> #ok,
+    #outerInput(oi) -> match rank_by_val.get(dst_param) {
+      #notFound -> #ok,
+      dr -> if oi < 0 || oi >= outer.len { #ok } else {
+        ov = outer[oi] else #outOfBounds -> -1;
+        match rank_by_val.get(ov) {
+          #notFound -> #ok,
+          sr -> if !version_rank_strictly_precedes(sr, dr) {
+            #err(#invalidDdgRank(dst_param, "DagSchedule chunk input version_rank must exceed producer rank"))
+          } else { #ok },
+        }
+      },
+    },
     #chunkOutput(chunk, result_idx) -> match rank_by_val.get(dst_param) {
       #notFound -> #ok,
       dr -> if chunk < 0 || chunk >= plan.chunks.len {
@@ -383,6 +405,7 @@ local check_one_chunk_rank(
 local check_chunk_version_ranks(
   m: ZirModule,
   plan: DagSchedulePlan,
+  outer: [ValueId],
   meta: DagChunkMeta,
   dst_reg: Region,
   rank_by_val: int ->? VersionRank,
@@ -394,7 +417,7 @@ local check_chunk_version_ranks(
     while j < lim && ok;
     src: DagInputSource = meta.input_sources[j] else #outOfBounds -> #outerInput(0);
     dst_param = dst_reg.params[j] else #outOfBounds -> -1;
-    step_ok = match check_one_chunk_rank(m, plan, src, dst_param, rank_by_val) {
+    step_ok = match check_one_chunk_rank(m, plan, outer, src, dst_param, rank_by_val) {
       #ok -> true,
       #err(e) -> {
         err_val' = e;
@@ -422,6 +445,7 @@ check_dag_version_rank_order(m: ZirModule, plan: DagSchedulePlan, rank_by_val: i
   | #err(ZirError) {
   def_reg: Region = Region(kind: #dagChunk, params: [], nodes: [], results: []);
   def_meta: DagChunkMeta = default_chunk_meta();
+  outer = dag_outer_inputs(m, plan.node);
   res = loop i {
     initial .ok = true;
     initial .err_val: ZirError = #emptyGraph;
@@ -429,7 +453,7 @@ check_dag_version_rank_order(m: ZirModule, plan: DagSchedulePlan, rank_by_val: i
     meta = plan.chunks[i] else #outOfBounds -> def_meta;
     if meta.region >= 0 && meta.region < m.regions.len {
       dst_reg = m.regions[meta.region] else #outOfBounds -> def_reg;
-      step_ok = match check_chunk_version_ranks(m, plan, meta, dst_reg, rank_by_val) {
+      step_ok = match check_chunk_version_ranks(m, plan, outer, meta, dst_reg, rank_by_val) {
         #ok -> true,
         #err(e) -> {
           err_val' = e;
