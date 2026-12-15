@@ -68,14 +68,14 @@ main(m: MainArgs) -> Utf8String = m.args[1] else #outOfBounds -> "fallback";
         .is_err()
     );
 
-    // 3. 1-arg `main(x: int)` and closure-returning `main(m: MainArgs)` make
+    // 3. 2-arg `main(a: int, b: int)` and closure-returning `main(m: MainArgs)` make
     //    `call_by_name_owned` return `Err`, exercising `res?` after releasing `main_args`.
-    let bad_1arg = compile_source(
-        "cli_bad1.zed",
-        "main(x: int) -> int = x + 1;\n",
+    let bad_2arg = compile_source(
+        "cli_bad2.zed",
+        "main(a: int, b: int) -> int = a + b;\n",
         CompileConfig::default(),
     )?;
-    assert!(run_jit_with_cli_args(&bad_1arg, &RunConfig::default(), &["prog"], None).is_err());
+    assert!(run_jit_with_cli_args(&bad_2arg, &RunConfig::default(), &["prog"], None).is_err());
 
     let clos_unit = compile_source(
         "cli_clos.zed",
@@ -184,7 +184,7 @@ LIVE_CONST: int = 10;
 DEAD_CONST: int = 999;
 struct Tag { v: int }
 unpack_tag(t: Tag) -> int = match t {
-  Tag { v } -> v + LIVE_CONST,
+  Tag(v:) -> v + LIVE_CONST,
 };
 dead_helper(x: int) -> int = x + DEAD_CONST;
 "#,

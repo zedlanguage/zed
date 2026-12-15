@@ -189,7 +189,8 @@ fn workspace_ext_external_grants_skip_and_multi_cap_edges() -> TestRes {
     let dep_m = parse_manifest(
         FileId(10),
         "grants = \"libzed.src.sys.multi: fs, clock;\";\n",
-    )?;
+    )
+    .map_err(|es| format!("{es:?}"))?;
     let mut dep_manifests = BTreeMap::new();
     dep_manifests.insert(lz_pkg, dep_m);
     let viols = check_external_manifest_grants(UnitId(99), None, &units, &dep_manifests, &interner);

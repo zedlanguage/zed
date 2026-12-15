@@ -102,6 +102,17 @@ local builtin_ambient_cap_known(name: Utf8String) -> Capability | #none = match 
   "osWrite" -> #capNamed("stdio"),
   "getEnv" -> #capNamed("env"),
   "envVar" -> #capNamed("env"),
+  _ -> builtin_ambient_cap_pmu_store(name),
+};
+
+/// Maps PMU and persistent-store ambient built-in names to their required `Capability`.
+///
+/// ## Params
+/// - [name]: Built-in callee identifier.
+///
+/// ## Returns
+/// Required `Capability` or `#none`.
+local builtin_ambient_cap_pmu_store(name: Utf8String) -> Capability | #none = match name {
   "pmu_open" -> #capPort("Pmu"),
   "pmu_start" -> #capPort("Pmu"),
   "pmu_stop_read" -> #capPort("Pmu"),

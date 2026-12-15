@@ -107,20 +107,28 @@ fn typed_holes_finalize_respects_trusted_prelude_start_cutoffs() {
 
     let mut env_a = TypeEnv::new(&r2, &mut i2);
     env_a.intrinsic_config.trusted_prelude_start = Some(g_start);
-    let inp2 = CheckInputs {
-        ast: &p2.arena,
-        resolved: &r2,
-        interner: &i2,
-        source: Some(prel_src),
-    };
-    finalize_unrecorded_type_holes(&mut env_a, &inp2, &p2.top_decls);
+    {
+        let inp2 = CheckInputs {
+            ast: &p2.arena,
+            resolved: &r2,
+            interner: &i2,
+            source: Some(prel_src),
+        };
+        finalize_unrecorded_type_holes(&mut env_a, &inp2, &p2.top_decls);
+    }
     let holes_a = env_a.into_typed_unit().typed_holes;
     assert_eq!(holes_a.len(), 1);
     assert_eq!(holes_a[0].enclosing_fn, "f");
 
     let mut env_b = TypeEnv::new(&r2, &mut i2);
     env_b.intrinsic_config.trusted_prelude_start = Some(4);
-    finalize_unrecorded_type_holes(&mut env_b, &inp2, &p2.top_decls);
+    let inp2_b = CheckInputs {
+        ast: &p2.arena,
+        resolved: &r2,
+        interner: &i2,
+        source: Some(prel_src),
+    };
+    finalize_unrecorded_type_holes(&mut env_b, &inp2_b, &p2.top_decls);
     assert!(env_b.into_typed_unit().typed_holes.is_empty());
 }
 
