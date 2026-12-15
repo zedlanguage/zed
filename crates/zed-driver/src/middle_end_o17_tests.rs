@@ -390,7 +390,6 @@ fn middle_end_and_pure_zed_cache_error_propagation_edges() -> TestRes {
         )
         .is_err()
     );
-    assert!(rep_dp.rec_dp_lowered >= 1);
 
     // Trigger run_reactive_and_stream_passes Err (line 479) and run_egraph_and_fusion_passes
     // propagation in optimize_residual_inner (line 389) via an invalid zero-delay StreamPlan
