@@ -109,3 +109,125 @@ fn subdag_pass_handles_empty_missing_and_cryptosafe_candidates()
     assert!(run_subdag_pass(&m_bad, &[(fid, false)], &cfg, &it, &mut acc).is_err());
     Ok(())
 }
+
+#[test]
+fn guard_rec_dp_ddg_reemit_display_err_and_cryptosafe_fast_path() {
+    let src = concat!(
+        "local fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) };\n",
+        "main(n: int) -> int = fib(n);\n",
+    );
+    let Ok(unit) = crate::compile_source_with_mode(
+        "guard_rec_dp_ddg.zed",
+        src,
+        crate::CompileConfig::at(crate::MiddleEndLevel::Off),
+        crate::SyntaxMode::DotAssign,
+    ) else {
+        return;
+    };
+    let Some(mut opt) = unit
+        .staged
+        .residual
+        .as_ref()
+        .map(|r| r.residual_module.clone())
+    else {
+        return;
+    };
+    let Ok(_cert) = crate::ddg_emit::emit_module_ddg_ranks(&mut opt, &unit.interner) else {
+        return;
+    };
+    let Ok(mut rc) = zed_zir::plan_module_rc(&opt) else {
+        return;
+    };
+    let mut report = super::super::MiddleEndReport::default();
+    assert!(
+        super::super::guard::run_rec_dp_pass(&mut opt, &mut rc, &unit.interner, true, &mut report)
+            .is_ok()
+    );
+    assert_eq!(report.rec_dp_lowered, 1);
+    let n = opt.funcs.len();
+    opt.cryptosafe_funcs = (0..n).map(|i| zed_zir::FuncId(i as u32)).collect();
+    assert_eq!(
+        super::super::guard::unsupported_table(&opt),
+        Some("cryptosafe_funcs")
+    );
+    opt.cryptosafe_funcs.reverse();
+    assert_eq!(
+        super::super::guard::unsupported_table(&opt),
+        Some("cryptosafe_funcs")
+    );
+    let Some(mut opt2) = unit
+        .staged
+        .residual
+        .as_ref()
+        .map(|r| r.residual_module.clone())
+    else {
+        return;
+    };
+    opt2.ddg_ranks.clear();
+    let Ok(mut rc2) = zed_zir::plan_module_rc(&opt2) else {
+        return;
+    };
+    let mut rep2 = super::super::MiddleEndReport::default();
+    assert!(
+        super::super::guard::run_rec_dp_pass(&mut opt2, &mut rc2, &unit.interner, true, &mut rep2)
+            .is_ok()
+    );
+    struct FailAt(usize);
+    impl std::fmt::Write for FailAt {
+        fn write_str(&mut self, _s: &str) -> std::fmt::Result {
+            if self.0 == 0 {
+                Err(std::fmt::Error)
+            } else {
+                self.0 -= 1;
+                Ok(())
+            }
+        }
+    }
+    for k in 0..80 {
+        let mut w = FailAt(k);
+        let _ = std::fmt::Write::write_fmt(&mut w, format_args!("{rep2}"));
+    }
+    // Cover ln.report.changed branch (inner mod hoisting) and reactive/stream error propagation.
+    let ln_src = "main(n: int[1..=64], u: int[1..=16]) -> int = loop i {
+  initial .s: int = 0;
+  while i < n;
+  inner = loop j {
+    initial .acc: int = 0;
+    while j < n;
+    acc' = acc + (j mod u);
+  }.acc;
+  s' = s + inner;
+}.s;
+";
+    if let Ok(u3) = crate::compile_source_with_mode(
+        "guard_ln_mod.zed",
+        ln_src,
+        crate::CompileConfig::at(crate::MiddleEndLevel::Off),
+        crate::SyntaxMode::DotAssign,
+    ) && let Some(mut m3) = u3
+        .staged
+        .residual
+        .as_ref()
+        .map(|r| r.residual_module.clone())
+    {
+        let mut rep3 = super::super::MiddleEndReport::default();
+        let _ = super::super::guard::run_wave_o8_and_loop_nest_passes(&mut m3, &mut rep3);
+    }
+    let mut bad_mod = opt.clone();
+    bad_mod.entry = Some(zed_zir::FuncId(999));
+    let mut bad_rc = rc.clone();
+    let mut bad_rep = super::super::MiddleEndReport::default();
+    let _ = super::super::guard::run_reactive_and_stream_passes(
+        &mut bad_mod,
+        &mut bad_rc,
+        &unit.interner,
+        &mut bad_rep,
+    );
+    let _ = super::super::guard::run_rec_dp_pass(
+        &mut bad_mod,
+        &mut bad_rc,
+        &unit.interner,
+        true,
+        &mut bad_rep,
+    );
+}

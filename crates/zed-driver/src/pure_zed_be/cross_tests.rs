@@ -37,10 +37,10 @@ fn codesign_ident_blake3_and_write_artifact_edges() -> TestRes {
     assert!(is_ident_ch('a') && is_ident_ch('7') && is_ident_ch('_') && is_ident_ch('-'));
     assert!(!is_ident_ch('$') && !is_ident_ch(' ') && !is_ident_ch('.'));
     for (p, exp) in [
-        ("", "org.zedlang.app"),
-        ("/", "org.zedlang.app"),
-        (".zed", "org.zedlang._zed"),
-        ("my-app_1$2.zed", "org.zedlang.my-app_1_2"),
+        ("", "org.zedpl.app"),
+        ("/", "org.zedpl.app"),
+        (".zed", "org.zedpl._zed"),
+        ("my-app_1$2.zed", "org.zedpl.my-app_1_2"),
     ] {
         assert_eq!(derive_codesign_ident(Path::new(p)), exp);
     }
@@ -48,7 +48,7 @@ fn codesign_ident_blake3_and_write_artifact_edges() -> TestRes {
     {
         use std::os::unix::ffi::OsStrExt;
         let bad_os = Path::new(OsStr::from_bytes(b"bad_\xff.zed"));
-        assert_eq!(derive_codesign_ident(bad_os), "org.zedlang.app");
+        assert_eq!(derive_codesign_ident(bad_os), "org.zedpl.app");
     }
 
     let h1 = hash_artifact_blake3(b"payload-a");
@@ -103,7 +103,7 @@ fn linker_session_load_and_stub_link_errors() -> TestRes {
             src.as_bytes(),
         )?)?;
         assert!(matches!(
-            s.link_program(t, b"o", b"e", 1, "org.zedlang.s"),
+            s.link_program(t, b"o", b"e", 1, "org.zedpl.s"),
             Err(PureZedBeError::LinkFailed(_))
         ));
     }
@@ -115,7 +115,7 @@ fn linker_session_load_and_stub_link_errors() -> TestRes {
         bad_src.as_bytes(),
     )?)?;
     assert!(matches!(
-        s_bad.link_program(t, b"o", b"e", 0, "org.zedlang.c"),
+        s_bad.link_program(t, b"o", b"e", 0, "org.zedpl.c"),
         Err(PureZedBeError::ElfAuditFailed(_))
     ));
     Ok(())

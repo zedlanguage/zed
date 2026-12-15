@@ -298,7 +298,7 @@ main() -> int {
   mo0 = ui_add_atom(unit_image_new(#x86_64), "entry", SEC_TEXT, [232, 0, 0, 0, 0, 195], 16, 0);
   mo1 = ui_add_import(mo0, LIB_LIBSYSTEM, "_exit", 0);
   mo2 = ui_set_entry(ui_add_reloc(mo1, 0, 1, R_X64_PLT32, 0, TGT_IMPORT, -4), 0);
-  mo_ok = match macho64_link(mo2, "org.zedlang.mangle") {
+  mo_ok = match macho64_link(mo2, "org.zedpl.mangle") {
     #linkError -> false,
     bs -> bs.len > 4096,
   };

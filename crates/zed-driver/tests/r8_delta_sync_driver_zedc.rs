@@ -267,7 +267,7 @@ fn delta_sync_224_of_224_mirrors_hygiene_reachability_and_strict_docs() -> TestR
     audit_package_tree(
         "driver",
         &repo_root().join("crates/zed-driver/src"),
-        204,
+        208,
         &drv_dir,
         drv_roots,
     )?;
@@ -292,6 +292,7 @@ fn delta_sync_grouped_zero_diagnostic_typechecks_new_driver_modules() -> TestRes
             "delta_tc_me",
             &[
                 "middle_end.zed",
+                "middle_end/cross_fn_fuse_pass.zed",
                 "middle_end/guard.zed",
                 "middle_end/egraph_newton.zed",
                 "middle_end/egraph_pass.zed",
@@ -301,6 +302,7 @@ fn delta_sync_grouped_zero_diagnostic_typechecks_new_driver_modules() -> TestRes
                 "middle_end/strategy_driver.zed",
                 "middle_end/vector_par_pass.zed",
                 "middle_end/runner.zed",
+                "ml_pass.zed",
             ],
         ),
         (
@@ -350,6 +352,7 @@ fn delta_sync_grouped_zero_diagnostic_typechecks_new_driver_modules() -> TestRes
                 "rt_compile_jit/host_bridge.zed",
                 "value_codec_typed_rt.zed",
                 "workspace_diags_bridge.zed",
+                "workspace_loader/resolve_grants.zed",
                 "tests_delta/probe_delta_bridges.zed",
                 "tests_delta/probe_delta_lsp_inc.zed",
                 "tests_delta/probe_delta_me_debug.zed",

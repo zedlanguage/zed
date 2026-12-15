@@ -34,10 +34,10 @@ pub enum SyntaxError {
         /// Byte span covering the non-NFC character cluster.
         span: Span,
     },
-    /// Source file exceeds the 4 GiB (`u32::MAX`) span limit.
+    /// Source file exceeds the `u32::MAX - 1` (`zed_span::MAX_SOURCE_LEN`) span limit.
     #[error(
         "source file length {len} exceeds maximum supported size of {} bytes",
-        u32::MAX
+        zed_span::MAX_SOURCE_LEN
     )]
     SourceTooLarge {
         /// Actual source length in bytes.
@@ -169,7 +169,8 @@ pub enum SyntaxError {
     DisplayInBody {
         /// Span covering the offending `{ ... }` construct.
         span: Span,
-        /// When `true` (`if`/`for`/`fn` block), a display repair wraps as `{ ({ ... }) }` instead of `({ ... })`.
+        /// When `true` (`if`/`for`/`fn` block), a display repair wraps as
+        /// `{ ({ ... }) }` instead of `({ ... })`.
         wrap_in_block: bool,
         /// Inner expression span when the offending body is a bare ungrouped lambda
         /// whose verified repair wraps the lambda as `{ (x -> x) }`.

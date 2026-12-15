@@ -178,24 +178,18 @@ fn diagnostics_cover_missing_manifest_typos_shortest_cycles_and_manifest_errors(
 
     // 4. Malformed `zed.manifest` produces structured `E_MANIFEST_*` diagnostics.
     let bad_m = TempPkg::new("bad-manifest");
-    bad_m.write(
-        "zed.manifest",
-        "grnts = \"a: stdio;\";\nversion = 42;\nversion = \"1\";\ncprefix = \"Bad\";\nprelude = \"1bad\";\noptions = \"1bad\";\nlibraries = \"c: a = b;\";\nf(x: int) -> int = x;\n",
+    let bad_manifest_src = concat!(
+        "grnts = \"a: stdio;\";\nversion = 42;\nversion = \"1\";\ncprefix = \"Bad\";\n",
+        "prelude = \"1bad\";\noptions = \"1bad\";\nlibraries = \"c: a = b;\";\nf(x: int) -> int = x;\n",
     );
+    bad_m.write("zed.manifest", bad_manifest_src);
     let bm_main = bad_m.write("main.zed", "main() -> int = 0;\n");
     let ws_bm = load_workspace_from_file(&bm_main, &PackageConfig::default()).unwrap();
     assert!(ws_bm.has_errors());
+    let bm_diags = ws_bm.diagnostics.as_slice();
+    assert!(bm_diags.iter().any(|d| d.code.as_str() == "E_MANIFEST_KEY"));
     assert!(
-        ws_bm
-            .diagnostics
-            .as_slice()
-            .iter()
-            .any(|d| d.code.as_str() == "E_MANIFEST_KEY")
-    );
-    assert!(
-        ws_bm
-            .diagnostics
-            .as_slice()
+        bm_diags
             .iter()
             .any(|d| d.code.as_str() == "E_MANIFEST_TYPE")
     );
@@ -325,15 +319,14 @@ fn hash_pinning_preserves_crlf_verifies_dep_bytes_and_reports_tampering() {
         },
     )
     .unwrap();
+    let unpinned_diags = ws_unpinned.diagnostics.as_slice();
     assert!(
-        ws_unpinned
-            .diagnostics
-            .as_slice()
+        unpinned_diags
             .iter()
             .any(|d| d.code.as_str() == "E_PIN_MISSING")
     );
 
-    // Pin package: writes `zed.pins` (with `\n`, preserving `proof`) & splices inline `@hash` keeping `\r\n`!
+    // Pin package: writes `zed.pins` (`\n`, preserving `proof`) & splices `@hash` keeping `\r\n`!
     let rep = pin_workspace(&pkg.0, false, false).unwrap();
     assert!(rep.mismatches.is_empty());
     assert!(rep.pins_file_changed);
@@ -363,32 +356,30 @@ fn hash_pinning_preserves_crlf_verifies_dep_bytes_and_reports_tampering() {
         ws_ok.render_diagnostics(DiagFormat::Plain)
     );
 
-    // Tamper a comment in `vendor/dep/lib.zed`: byte pin fails with `E_PIN_BYTES_MISMATCH`!
+    // Tamper `vendor/dep/lib.zed` comment: byte pin fails with `E_PIN_BYTES_MISMATCH`.
     pkg.write(
         "vendor/dep/lib.zed",
         "// tampered comment\nval() -> int = 42;\n",
     );
     let ws_tamper = load_workspace_from_file(&main_file, &PackageConfig::default()).unwrap();
     assert!(ws_tamper.has_errors());
+    let tamper_diags = ws_tamper.diagnostics.as_slice();
     assert!(
-        ws_tamper
-            .diagnostics
-            .as_slice()
+        tamper_diags
             .iter()
             .any(|d| d.code.as_str() == "E_PIN_BYTES_MISMATCH")
     );
 
-    // Re-pin accepts the change; then tamper a non-dependency unit body to trigger `E_PIN_MISMATCH`!
+    // Re-pin accepts the change.
     let rep2 = pin_workspace(&main_file, false, true).unwrap();
     assert!(rep2.mismatches.is_empty());
 
     // Malformed `zed.pins` and malformed inline `@hash` emit structured diagnostics.
     pkg.write("zed.pins", "bad line\n");
     let ws_bad_pf = load_workspace_from_file(&main_file, &PackageConfig::default()).unwrap();
+    let bad_pf_diags = ws_bad_pf.diagnostics.as_slice();
     assert!(
-        ws_bad_pf
-            .diagnostics
-            .as_slice()
+        bad_pf_diags
             .iter()
             .any(|d| d.code.as_str() == "E_PIN_MALFORMED")
     );
@@ -397,13 +388,8 @@ fn hash_pinning_preserves_crlf_verifies_dep_bytes_and_reports_tampering() {
         "import vendor.dep.lib @hash(\"short\");\nmain() -> int = 0;\n",
     );
     let ws_bi = load_workspace_from_file(&bad_inline, &PackageConfig::default()).unwrap();
-    assert!(
-        ws_bi
-            .diagnostics
-            .as_slice()
-            .iter()
-            .any(|d| d.code.as_str() == "E_PIN_DIGEST")
-    );
+    let bi_diags = ws_bi.diagnostics.as_slice();
+    assert!(bi_diags.iter().any(|d| d.code.as_str() == "E_PIN_DIGEST"));
 }
 
 #[test]
@@ -465,4 +451,32 @@ fn covers_pin_idempotence_nested_dep_exclusion_and_missing_root_paths() {
     );
     assert_eq!(cnt, 0);
     assert_eq!(unchanged, "import missing_u;\n");
+}
+
+#[test]
+fn prelex_byte_pin_halts_tampered_dependency_before_lexing() {
+    let pkg = TempPkg::new("prelex-pin-halt");
+    pkg.write("zed.manifest", "version = \"0.1.0\";\n");
+    pkg.write("vendor/dep/zed.manifest", "version = \"0.1.0\";\n");
+    pkg.write("vendor/dep/lib.zed", "val() -> int = 11;\n");
+    let main_file = pkg.write(
+        "main.zed",
+        "import vendor.dep.lib;\nmain() -> int = lib.val();\n",
+    );
+    let rep = pin_workspace(&main_file, false, false).unwrap();
+    assert!(rep.mismatches.is_empty());
+
+    // Tamper `vendor/dep/lib.zed` with unparseable lexical garbage; `zed.pins` byte
+    // verification must halt before lexing/parsing `vendor.dep.lib`!
+    pkg.write("vendor/dep/lib.zed", "$$$ INVALID LEXER GARBAGE \x07 @@@\n");
+    let ws = load_workspace_from_file(&main_file, &PackageConfig::default()).unwrap();
+    assert_eq!(ws.units.len(), 1, "tampered dep unit must not be loaded");
+    assert_eq!(ws.units[0].dotted, "main");
+    let codes: Vec<_> = ws
+        .diagnostics
+        .as_slice()
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect();
+    assert_eq!(codes, vec!["E_PIN_BYTES_MISMATCH"]);
 }

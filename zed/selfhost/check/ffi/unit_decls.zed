@@ -296,6 +296,53 @@ local audit_foreign_params(
   (p_res.touches, p_res.vs)
 }
 
+/// Returns `true` when path segment `lib[s..e]` is empty, `"."`, or `".."`.
+local is_bad_path_seg(lib: Utf8String, s: int, e: int) -> bool {
+  len = e - s;
+  b0 = lib.byte_at(s) else #outOfBounds -> 0;
+  b1 = lib.byte_at(s + 1) else #outOfBounds -> 0;
+  len <= 0 || len == 1 && b0 == 46 || len == 2 && b0 == 46 && b1 == 46
+}
+
+/// Validates that `@foreign` library [lib] is a bare name or normalized absolute path.
+local is_valid_foreign_library_spec(lib: Utf8String) -> bool {
+  n = lib.byte_len;
+  if n == 0 || lib == "." || lib == ".." { false } else {
+    sc = loop i {
+      initial .bad = false;
+      initial .slashes = 0;
+      initial .colons = 0;
+      while i < n && !bad;
+      b = lib.byte_at(i) else #outOfBounds -> 0;
+      if b < 32 || b == 127 || b == 92 {
+        bad' = true;
+      } else if b == 47 {
+        slashes' = slashes + 1;
+      } else if b == 58 {
+        colons' = colons + 1;
+      };
+    };
+    if sc.bad { false } else if sc.slashes == 0 { sc.colons == 0 } else if (lib.byte_at(0)
+      else #outOfBounds -> 0)
+      != 47
+      || (lib.byte_at(n - 1) else #outOfBounds -> 0) == 47 { false } else {
+      st = loop i {
+        initial .seg_start = 1;
+        initial .ok = true;
+        while i < n && ok;
+        if i >= 1 && (lib.byte_at(i) else #outOfBounds -> 0) == 47 {
+          if is_bad_path_seg(lib, seg_start, i) {
+            ok' = false;
+          } else {
+            seg_start' = i + 1;
+          };
+        };
+      };
+      st.ok && !is_bad_path_seg(lib, st.seg_start, n)
+    }
+  }
+}
+
 /// Audits a `@foreign("lib", "sym")` signature declaration.
 audit_foreign_decl(
   ast: AstArena,
@@ -314,6 +361,10 @@ audit_foreign_decl(
       sym = match extract_string_arg(ast, annot.args, 1, it) { #none -> "", s -> s };
       v1: [FfiViolation] = if lib == "" || sym == "" {
         det = "`@foreign` on `" ++ fn_name ++ "` requires `(\"library\", \"symbol\")`";
+        st.violations.push(#invalidAttr(FfiDetailInfo(span: annot.span, detail: det)))
+      } else if !is_valid_foreign_library_spec(lib) {
+        p1 = "`@foreign` library `" ++ lib ++ "` on `" ++ fn_name ++ "` must be a bare library ";
+        det = p1 ++ "name or normalized absolute path without relative `/` or `..` traversal";
         st.violations.push(#invalidAttr(FfiDetailInfo(span: annot.span, detail: det)))
       } else { st.violations };
       v2: [FfiViolation] = if is_cryptosafe {

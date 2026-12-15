@@ -274,7 +274,9 @@ local eval_single_pure_watch(helper_src: Utf8String, expr: Utf8String, mode: Syn
       match main_body {
         #none -> #evalError("missing synthetic watch probe entry"),
         body_eid -> match eval_pure_ast_expr(parsed.arena, parsed.top_decls, body_eid, mit, 50000) {
-          #err(reason) -> #evalError(reason),
+          #err(reason) -> if str_starts_with(reason, "#capDenied") { #rejectedImpure(reason) } else {
+            #evalError(reason)
+          },
           #ok(val) -> {
             canonical = format_live_val_canonical(val);
             surface = format_watch_surface(val, canonical);

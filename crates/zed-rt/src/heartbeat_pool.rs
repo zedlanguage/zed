@@ -20,6 +20,11 @@ use crate::heartbeat_ctx::WorkerCtx;
 use crate::heartbeat_deque::{RawWorkStealer, RawWorkWorker, Steal, raw_work_deque};
 use crate::heartbeat_job::JobHeader;
 
+/// Default native OS stack size (`8 MiB`) allocated for background heartbeat
+/// worker threads, matching standard main-thread stack budgets so deep parallel
+/// recursion hits [`crate::StackGuard`] cleanly instead of a 2 MiB OS guard page.
+pub const DEFAULT_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 #[inline]
 pub(crate) fn lock_unpoison<T>(mu: &Mutex<T>) -> MutexGuard<'_, T> {
     mu.lock().unwrap_or_else(PoisonError::into_inner)
@@ -31,7 +36,7 @@ struct QueuedJob(NonNull<JobHeader>);
 
 #[expect(
     unsafe_code,
-    reason = "QueuedJob carries a stack-pinned JobHeader pointer whose JobSlot<FB, B> requires FB: Send and B: Send"
+    reason = "QueuedJob carries a stack-pinned JobHeader pointer with Send closure payloads"
 )]
 // SAFETY: Every `QueuedJob` points to a `JobSlot<FB, B>` with `FB: Send, B: Send`,
 // kept pinned on the caller's stack until reclaimed or marked `JOB_COMPLETED`.
@@ -338,7 +343,9 @@ impl HeartbeatScheduler {
         let mut handles = Vec::with_capacity(bg_count);
         for (idx, deque) in workers.into_iter().enumerate() {
             let pool_ref = Arc::clone(&state);
-            let builder = thread::Builder::new().name(format!("zed-hb-{idx}"));
+            let builder = thread::Builder::new()
+                .name(format!("zed-hb-{idx}"))
+                .stack_size(DEFAULT_WORKER_STACK_BYTES);
             match builder.spawn(move || worker_main(idx, deque, pool_ref)) {
                 Ok(h) => handles.push(h),
                 Err(io_err) => {

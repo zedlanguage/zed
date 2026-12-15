@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use zed_codegen::{AotOutputMode, LinkerKind};
@@ -11,7 +11,8 @@ use crate::agent_targets_triples::ReleaseTargetTriple;
 use crate::oracle::TempDirGuard;
 use crate::pure_zed_be::{
     PureZedArch, PureZedCompilerInfo, PureZedCompilerOrigin, PureZedConfig, PureZedEntryAbi,
-    PureZedObjectFormat, PureZedObjectOutput, audit_cross_binary, cache, link,
+    PureZedObjectFormat, PureZedObjectOutput, audit_cross_binary, cache,
+    compute_pure_zed_compiler_fingerprint, link,
 };
 
 type TestRes = Result<(), Box<dyn std::error::Error>>;
@@ -395,5 +396,94 @@ fn cache_env_helpers_and_link_strip_and_lld_edges() -> TestRes {
     );
     let lld_so = tmp.dir.join("libtiny_lld.so");
     let _ = link::build_c_library_artifact(&obj, &lld_so, &compiler, &lld_cfg);
+    Ok(())
+}
+
+#[test]
+fn cache_and_link_remaining_inproc_edges() -> TestRes {
+    let tmp = TempDirGuard::new("pz_inproc_edges")?;
+    let exe_path = std::env::current_exe()?;
+    let explicit_cd = tmp.dir.join("explicit_cd");
+    let explicit_cfg = PureZedConfig {
+        cache_dir: Some(explicit_cd.clone()),
+        ..PureZedConfig::default()
+    };
+    let got_cd = cache::resolve_cache_dir_with(&explicit_cfg, None);
+    assert_eq!(got_cd, explicit_cd);
+    let def_cd = cache::resolve_cache_dir_with(&PureZedConfig::default(), None);
+    assert!(!def_cd.as_os_str().is_empty());
+    let no_shim = tmp.dir.join("no_shim.c");
+    let _ = cache::resolve_explicit_override_with(exe_path, Some(no_shim))?;
+    assert!(!cache::is_executable_file(&tmp.dir));
+
+    let partial = tmp.dir.join("partial_root");
+    for pkg in ["span", "intern", "hash", "ds", "syntax", "stage1_driver"] {
+        fs::create_dir_all(partial.join("zed/selfhost").join(pkg))?;
+    }
+    fs::create_dir_all(partial.join("zed/backend/x64_full"))?;
+    fs::create_dir_all(partial.join("zed/backend/arm64_full"))?;
+    let p_os = partial.as_os_str();
+    for rel in [
+        "zed/selfhost/stage1_driver/main.zed",
+        "zed/selfhost/stage1_driver/rt_shim.c",
+        "zed/backend/x64_full/elf64.zed",
+    ] {
+        fs::write(partial.join(rel), "/* stub */\n")?;
+        assert!(cache::discover_pure_zed_root_in_seeds(Some(p_os), &[]).is_err());
+    }
+    fs::write(
+        partial.join("zed/backend/arm64_full/suite.zed"),
+        "s() -> int = 0;\n",
+    )?;
+    assert!(cache::discover_pure_zed_root_in_seeds(Some(p_os), &[]).is_ok());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let span_dir = partial.join("zed/selfhost/span");
+        fs::write(span_dir.join("real.zed"), "f() -> int = 1;\n")?;
+        symlink(span_dir.join("real.zed"), span_dir.join("sym_file.zed"))?;
+        symlink(span_dir.join("absent.zed"), span_dir.join("dangling.zed"))?;
+        assert_eq!(compute_pure_zed_compiler_fingerprint(&partial)?.len(), 64);
+        let non_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/zed_\xff"));
+        let _ = cache::stage1_port_caps_scoped(&[non_utf8], &[Path::new(".")]);
+
+        let stub_sh = tmp.dir.join("bad_obj.sh");
+        fs::write(&stub_sh, "#!/bin/sh\nprintf 'not-elf' > \"$3\"\n")?;
+        fs::set_permissions(&stub_sh, fs::Permissions::from_mode(0o755))?;
+        let pkg_dir = tmp.dir.join("pkg_with_manifest");
+        fs::create_dir_all(&pkg_dir)?;
+        fs::write(pkg_dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
+        let app_zed = pkg_dir.join("app.zed");
+        fs::write(&app_zed, "main() -> int = 0;\n")?;
+        let bad_emit_info = PureZedCompilerInfo {
+            compiler_bin: stub_sh,
+            origin: PureZedCompilerOrigin::EnvOverride,
+            fingerprint: "cov".to_owned(),
+            rt_shim_path: None,
+        };
+        assert!(link::emit_x64_object_hermetic(&app_zed, &bad_emit_info).is_err());
+    }
+
+    let false_info = PureZedCompilerInfo {
+        compiler_bin: PathBuf::from("/bin/false"),
+        origin: PureZedCompilerOrigin::EnvOverride,
+        fingerprint: "cov".to_owned(),
+        rt_shim_path: Some(tmp.dir.join("missing_rt_shim.c")),
+    };
+    assert!(link::emit_x64_object_hermetic(Path::new("/"), &false_info).is_err());
+    assert!(link::resolve_rt_shim_path(&false_info, &tmp.dir)?.is_file());
+    assert!(link::validate_x64_elf64_object(&[0u8; 64], &false_info).is_err());
+    let mut elf32 = [0u8; 64];
+    elf32[..4].copy_from_slice(b"\x7fELF");
+    elf32[4] = 1;
+    assert!(link::validate_x64_elf64_object(&elf32, &false_info).is_err());
+    assert!(
+        link::render_entry_harness_c(PureZedEntryAbi::ScalarBool, AotOutputMode::ExitCode).is_ok()
+    );
+    assert!(
+        link::render_entry_harness_c(PureZedEntryAbi::Utf8Str, AotOutputMode::ExitCode).is_err()
+    );
     Ok(())
 }

@@ -115,7 +115,7 @@ demo_for_target(target: TargetTriple) -> UnitImage = match target {
 /// - [idx]: Target release index `0..=6`.
 link_demo_by_index(idx: int[0..=6]) -> [int] | #linkError {
   t = target_from_index(idx);
-  link_for_target(t, demo_for_target(t), "org.zedlang.demo")
+  link_for_target(t, demo_for_target(t), "org.zedpl.demo")
 }
 
 /// Links all seven release demonstrations and returns `(sizes, digests)` (or `#linkError` if any fails).
@@ -127,7 +127,7 @@ link_all_seven_demos() -> ([int], [int]) | #linkError {
     initial .ok = true;
     while i < ts.len && ok;
     t = ts[i] else #outOfBounds -> #x86_64Linux;
-    match link_for_target(t, demo_for_target(t), "org.zedlang.demo") {
+    match link_for_target(t, demo_for_target(t), "org.zedpl.demo") {
       #linkError -> {
         ok' = false;
       },

@@ -1,6 +1,6 @@
 [package]
 name = "zed-playground-wasm"
-description = "Standalone WebAssembly in-browser Zed compiler, checker, formatter, and kernel evaluator for zedlang.org"
+description = "Standalone WebAssembly in-browser Zed compiler, checker, formatter, and kernel evaluator for zedpl.org"
 version = "0.1.0"
 edition = "2024"
 publish = false

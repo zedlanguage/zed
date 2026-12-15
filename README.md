@@ -4,8 +4,8 @@
 
 <p align="center">
   <strong>Deterministic, race-free, pause-free dataflow systems &amp; numerical programming</strong><br>
-  <a href="https://zedlang.org/">Playground &amp; Lessons</a> ·
-  <a href="https://zedlang.org/benchmarks.html">Benchmarks</a> ·
+  <a href="https://zedpl.org/">Playground &amp; Lessons</a> ·
+  <a href="https://zedpl.org/benchmarks.html">Benchmarks</a> ·
   <a href="https://github.com/ZedPL/zedc/wiki">Wiki</a> ·
   <a href="design/README.md">Language Spec</a> ·
   <a href="design/ZED_AUTHORING_PROMPT.md">Authoring Prompt</a> ·
@@ -178,8 +178,8 @@ cargo run -p zedc -- info
 
 ### Companion Websites & `ZedPL/*` Repositories
 
-- **[zedlang.org](https://zedlang.org/)** — Interactive browser playground featuring an **8-lesson simplest-to-most-complex showcase with live symbol hover inspector and `"Show values"` toggle**, plus 26 runnable lessons and 12 visualizers
-- **[zedlang.org/benchmarks.html](https://zedlang.org/benchmarks.html)** — Cross-language performance & scaling results
+- **[zedpl.org](https://zedpl.org/)** — Interactive browser playground featuring an **8-lesson simplest-to-most-complex showcase with live symbol hover inspector and `"Show values"` toggle**, plus 26 runnable lessons and 12 visualizers
+- **[zedpl.org/benchmarks.html](https://zedpl.org/benchmarks.html)** — Cross-language performance & scaling results
 - **[`ZedPL/zedc`](https://github.com/ZedPL/zedc)** — Zed compiler, self-hosted pure-Zed backend/linkers, Lean 4 proofs, and runtime
 - **[`ZedPL/libzed`](https://github.com/ZedPL/libzed)** — 8-domain pure-Zed standard library (`core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, `vfs`)
 - **[`ZedPL/zed-benchmarks`](https://github.com/ZedPL/zed-benchmarks)** — Reproducible cross-language benchmark suite
@@ -209,5 +209,5 @@ Licensed under the [MIT License](LICENSE).
 ## Naming Style Guide
 
 - **The name of this language is Zed, not ZedLang.** Please refer to this language simply as "Zed".
-- "ZedPL" should be used where necessary to differentiate the Zed programming language from any other Zeds (yes, we're aware).
-- "ZedLang" is used in the official X/Twitter handle ([@ZedLang](https://twitter.com/ZedLang)) and domain ([zedlang.org](https://zedlang.org/)) only because `@zedpl` / `zedpl` handles were already taken.
+- "ZedPL" should be used where necessary to differentiate the Zed programming language from any other Zeds (yes, we're aware); the official domain is [zedpl.org](https://zedpl.org/) and the GitHub org is [ZedPL](https://github.com/ZedPL).
+- "ZedLang" is used only in the official X/Twitter handle ([@ZedLang](https://twitter.com/ZedLang)) because `@zedpl` was already taken.

@@ -124,7 +124,7 @@ fn zir_type_to_flat_tag(ty: &ZirType) -> Option<ObjTag> {
     }
 }
 
-fn expected_flat_tag(
+pub(crate) fn expected_flat_tag(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
     out_vid: ValueId,
