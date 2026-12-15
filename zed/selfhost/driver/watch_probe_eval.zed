@@ -47,28 +47,59 @@ local type EvalFrame = #efEval(ExprId, Map(Utf8String, LiveVal))
   | #efBindLocal(Utf8String, [StmtId], int, ExprId | #none, Map(Utf8String, LiveVal))
   | #efCallApply(DeclFunction, int);
 
-/// Indexes top-level `#function` declarations by name for `O(1)` lookup during pure probe evaluation.
-///
-/// ## Params
-/// - [arena]: Owning `AstArena`.
-/// - [top_decls]: Top-level declaration IDs.
-/// - [interner]: Symbol interner.
-///
-/// ## Returns
-/// Map from function name to `DeclFunction`.
-local index_top_funcs(arena: AstArena, top_decls: [DeclId], interner: StringInterner) -> Map(
-  Utf8String,
-  DeclFunction,
-) = loop i {
-  initial .m: Map(Utf8String, DeclFunction) = Map();
-  while i < top_decls.len;
-  did = top_decls[i] else #outOfBounds -> -1;
-  inner = unwrap_annotated(arena, did);
-  m' = match arena_decl(arena, inner) {
-    #function(f) -> m.set(interner_resolve_or_empty(interner, f.name), f),
-    _ -> m,
+/// Checks whether outer declaration [did] carries a `@foreign(...)` annotation.
+local decl_has_foreign_annot(arena: AstArena, did: DeclId, interner: StringInterner) -> bool = loop {
+  initial .cur = did;
+  initial .hit = false;
+  initial done = false;
+  while !done && !hit;
+  match arena_decl(arena, cur) {
+    #annotated(da) -> {
+      found = loop j {
+        initial .f = false;
+        while j < da.annots.len && !f;
+        f' = match da.annots[j] {
+          #outOfBounds -> false,
+          an -> interner_resolve_or_empty(interner, an.name) == "foreign",
+        };
+      }.f;
+      if found {
+        hit' = true;
+      } else {
+        cur' = da.decl;
+      };
+    },
+    _ -> {
+      done' = true;
+    },
   };
-}.m;
+}.hit;
+
+/// Indexes top-level pure `#function` declarations and `@foreign` declaration names for `O(1)` lookup.
+local index_top_callables(arena: AstArena, top_decls: [DeclId], interner: StringInterner) -> (
+  Map(Utf8String, DeclFunction),
+  Set(Utf8String),
+) {
+  st = loop i {
+    initial .m: Map(Utf8String, DeclFunction) = Map();
+    initial .fs: Set(Utf8String) = Set();
+    while i < top_decls.len;
+    did = top_decls[i] else #outOfBounds -> -1;
+    is_f = decl_has_foreign_annot(arena, did, interner);
+    inner = unwrap_annotated(arena, did);
+    (m', fs') = match arena_decl(arena, inner) {
+      #function(f) -> {
+        nm = interner_resolve_or_empty(interner, f.name);
+        if is_f then (m, fs.insert(nm)) else (m.set(nm, f), fs)
+      },
+      #signature(sig) -> if is_f { (m, fs.insert(interner_resolve_or_empty(interner, sig.name))) } else {
+        (m, fs)
+      },
+      _ -> (m, fs),
+    };
+  };
+  (st.m, st.fs)
+}
 
 /// Pops [n] elements from [vals] in original left-to-right order.
 ///
@@ -140,6 +171,7 @@ local push_seq_eval(
 local step_eval_expr(
   arena: AstArena,
   funcs: Map(Utf8String, DeclFunction),
+  foreigns: Set(Utf8String),
   interner: StringInterner,
   eid: ExprId,
   env: Map(Utf8String, LiveVal),
@@ -173,7 +205,7 @@ local step_eval_expr(
   #tuple(items) -> push_seq_eval(items, env, frames.push(#efCollectTuple(items.len)), vals),
   #array(items) -> push_seq_eval(items, env, frames.push(#efCollectTuple(items.len)), vals),
   #block(blk) -> #ok((frames.push(#efBlockStmts(blk.stmts, 0, blk.tail, env)), vals)),
-  #call(c) -> step_eval_call(arena, funcs, interner, c, env, frames, vals),
+  #call(c) -> step_eval_call(arena, funcs, foreigns, interner, c, env, frames, vals),
   #annotated(an) -> #ok((frames.push(#efEval(an.expr, env)), vals)),
   _ -> #err("unsupported expression in pure probe evaluator"),
 };
@@ -194,6 +226,7 @@ local step_eval_expr(
 local step_eval_call(
   arena: AstArena,
   funcs: Map(Utf8String, DeclFunction),
+  foreigns: Set(Utf8String),
   interner: StringInterner,
   c: ExprCall,
   env: Map(Utf8String, LiveVal),
@@ -202,34 +235,38 @@ local step_eval_call(
 ) -> #ok(([EvalFrame], [LiveVal])) | #err(Utf8String) = match arena_expr(arena, c.callee) {
   #name(sym) -> {
     fname = interner_resolve_or_empty(interner, sym);
-    match funcs.get(fname) {
-      #notFound -> #err("unknown pure function `" ++ fname ++ "`"),
-      fn_decl -> if fn_decl.params.len != c.args.len {
-        #err("arity mismatch calling `" ++ fname ++ "`")
-      } else {
-        arg_res = loop i {
-          initial .eids: [ExprId] = [];
-          initial .err: Utf8String | #none = #none;
-          while i < c.args.len && err is #none;
-          match c.args[i] {
-            #outOfBounds -> {
-              err' = "missing call argument";
-            },
-            arg -> match arg.value {
-              #none -> {
-                err' = "punned call argument unsupported in pure probe";
+    if foreigns.contains(fname) {
+      #err("#capDenied: foreign calls are forbidden in pure watch probes")
+    } else {
+      match funcs.get(fname) {
+        #notFound -> #err("unknown pure function `" ++ fname ++ "`"),
+        fn_decl -> if fn_decl.params.len != c.args.len {
+          #err("arity mismatch calling `" ++ fname ++ "`")
+        } else {
+          arg_res = loop i {
+            initial .eids: [ExprId] = [];
+            initial .err: Utf8String | #none = #none;
+            while i < c.args.len && err is #none;
+            match c.args[i] {
+              #outOfBounds -> {
+                err' = "missing call argument";
               },
-              v_eid -> {
-                eids' = eids.push(v_eid);
+              arg -> match arg.value {
+                #none -> {
+                  err' = "punned call argument unsupported in pure probe";
+                },
+                v_eid -> {
+                  eids' = eids.push(v_eid);
+                },
               },
-            },
+            };
           };
-        };
-        match arg_res.err {
-          #none -> push_seq_eval(arg_res.eids, env, frames.push(#efCallApply(fn_decl, c.args.len)), vals),
-          e -> #err(e),
-        }
-      },
+          match arg_res.err {
+            #none -> push_seq_eval(arg_res.eids, env, frames.push(#efCallApply(fn_decl, c.args.len)), vals),
+            e -> #err(e),
+          }
+        },
+      }
     }
   },
   _ -> #err("callee must be a direct top-level function name"),
@@ -292,12 +329,13 @@ local step_block_stmts(
 local dispatch_eval_frame(
   arena: AstArena,
   funcs: Map(Utf8String, DeclFunction),
+  foreigns: Set(Utf8String),
   interner: StringInterner,
   frame: EvalFrame,
   rest: [EvalFrame],
   vals: [LiveVal],
 ) -> #ok(([EvalFrame], [LiveVal])) | #err(Utf8String) = match frame {
-  #efEval(eid, env) -> step_eval_expr(arena, funcs, interner, eid, env, rest, vals),
+  #efEval(eid, env) -> step_eval_expr(arena, funcs, foreigns, interner, eid, env, rest, vals),
   #efUnary(op) -> match vals.pop() {
     #empty -> #err("evaluator stack underflow"),
     (vrest, v) -> match apply_probe_unary(op, v) {
@@ -381,7 +419,7 @@ eval_pure_ast_expr(
   interner: StringInterner,
   max_steps: int,
 ) -> #ok(LiveVal) | #err(Utf8String) {
-  funcs = index_top_funcs(arena, top_decls, interner);
+  (funcs, foreigns) = index_top_callables(arena, top_decls, interner);
   st = loop {
     initial frames: [EvalFrame] = [#efEval(root, Map())];
     initial .vals: [LiveVal] = [];
@@ -397,7 +435,7 @@ eval_pure_ast_expr(
         #empty -> {
           frames' = [];
         },
-        (rest, fr) -> match dispatch_eval_frame(arena, funcs, interner, fr, rest, vals) {
+        (rest, fr) -> match dispatch_eval_frame(arena, funcs, foreigns, interner, fr, rest, vals) {
           #err(e) -> {
             err' = e;
           },

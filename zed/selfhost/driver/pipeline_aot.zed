@@ -4,7 +4,7 @@
 //!
 //! Mirrors: crates/zed-driver/src/pure_zed_be/arm64.rs, crates/zed-driver/src/pure_zed_be/cache.rs
 //!
-//! Mirrors: crates/zed-driver/src/pure_zed_be/link.rs
+//! Mirrors: crates/zed-driver/src/pure_zed_be/link.rs, crates/zed-driver/src/pure_zed_be/private_dir.rs
 
 import codegen.strategy.target_spec.{TargetSpec, target_kind_host, target_spec_new};
 
@@ -17,6 +17,8 @@ import driver.pure_zed_cross.{CrossBuildConfig, audit_cross_binary, cross_build_
 import driver.manifest_caps.{MainLimits, main_limits_unbounded};
 
 import driver.s1_core.error as s1_err;
+
+import resolve.deps.text.{str_byte};
 
 import driver.s2_core.types.{
   AotOutputMode,
@@ -303,3 +305,96 @@ pipeline_cross_config_default(
 /// Audits cross-compiled artifact [bytes] against [triple] container invariants.
 pipeline_audit_cross_binary(triple: ReleaseTargetTriple, bytes: [int]) -> #ok
   | #err(Utf8String) = audit_cross_binary(triple, bytes);
+
+/// Integrity and permission state of a cached compiler binary + `.blake3` digest file
+/// (`zed_driver::pure_zed_be::private_dir::CachedBinaryState`).
+///
+/// ## Variants
+/// - [#absent]: Cached compiler binary is not yet present on disk.
+/// - [#verified]: Owner-only `0700` binary and matching `.blake3` digest verified cleanly.
+/// - [#invalid]: Cached binary or `.blake3` digest failed permission or integrity checks.
+type CachedBinaryState = #absent | #verified | #invalid(Utf8String);
+
+/// Appends `.blake3` to [bin_path] without stripping existing dots (`binary_sidecar_path`).
+///
+/// ## Params
+/// - [bin_path]: Cached compiler binary path.
+///
+/// ## Returns
+/// Companion `.blake3` digest file path.
+binary_sidecar_path(bin_path: Utf8String) -> Utf8String = bin_path ++ ".blake3";
+
+/// Returns `true` iff Unix permission [mode] clears all group and world write bits (`0o022`).
+///
+/// ## Params
+/// - [mode]: Unix permission mode bits.
+///
+/// ## Returns
+/// `true` when `(mode & 0o022) == 0`.
+is_private_dir_mode_valid(mode: int) -> bool = bitAnd(mode, 18) == 0;
+
+/// Returns `true` iff Unix file permission [mode] clears group/world write bits and satisfies [require_exec].
+///
+/// ## Params
+/// - [mode]: Unix permission mode bits.
+/// - [require_exec]: When `true`, requires at least one execute bit (`0o111`).
+///
+/// ## Returns
+/// `true` when [mode] is owner-confined and executable when required.
+is_private_file_mode_valid(mode: int, require_exec: bool) -> bool = bitAnd(mode, 18) == 0
+  && (!require_exec || bitAnd(mode, 73) != 0);
+
+/// Verifies a 64-hex BLAKE3 digest [expected_hex] against computed [actual_hex] for [bin_path].
+///
+/// ## Params
+/// - [expected_hex]: Trimmed 64-character hex digest from `<bin_path>.blake3`.
+/// - [actual_hex]: Computed 64-character hex digest of `<bin_path>`.
+/// - [bin_path]: Cached binary path for diagnostic formatting.
+///
+/// ## Returns
+/// `#verified` when 64-hex digests match, else `#invalid(reason)`.
+verify_cached_binary_digest(
+  expected_hex: Utf8String,
+  actual_hex: Utf8String,
+  bin_path: Utf8String,
+) -> CachedBinaryState = if expected_hex.byte_len != 64 || actual_hex != expected_hex {
+  #invalid("BLAKE3 digest mismatch for cached binary `" ++ bin_path ++ "`")
+} else { #verified };
+
+/// Returns `true` iff [s] is a non-empty POSIX absolute path starting with `'/'` (`47`).
+local is_abs_dir(s: Utf8String) -> bool = s.byte_len > 0 && str_byte(s, 0) == 47;
+
+/// Resolves the canonical per-user private directory path following XDG precedence
+/// (`resolve_default_private_dir_from`).
+///
+/// ## Params
+/// - [xdg_runtime]: `XDG_RUNTIME_DIR` absolute directory or `""`.
+/// - [xdg_cache]: `XDG_CACHE_HOME` absolute directory or `""`.
+/// - [home]: `HOME` absolute directory or `""`.
+/// - [runtime_name]: Optional subdirectory under [xdg_runtime].
+/// - [cache_subpath]: Subdirectory under `<cache>/zed/`.
+/// - [temp_prefix]: Fallback prefix under [temp_base].
+/// - [temp_base]: System temporary directory base path.
+/// - [uid_tag]: Effective UID or PID scope suffix.
+///
+/// ## Returns
+/// Selected per-user `0700` directory path.
+resolve_default_private_dir_pure(
+  xdg_runtime: Utf8String,
+  xdg_cache: Utf8String,
+  home: Utf8String,
+  runtime_name: #none | #some(Utf8String),
+  cache_subpath: Utf8String,
+  temp_prefix: Utf8String,
+  temp_base: Utf8String,
+  uid_tag: Utf8String,
+) -> Utf8String = match runtime_name {
+  #some(rt_sub) -> if is_abs_dir(xdg_runtime) { xdg_runtime ++ "/" ++ rt_sub } else if is_abs_dir(xdg_cache) {
+    xdg_cache ++ "/zed/" ++ cache_subpath
+  } else if is_abs_dir(home) { home ++ "/.cache/zed/" ++ cache_subpath } else {
+    temp_base ++ "/" ++ temp_prefix ++ "-" ++ uid_tag
+  },
+  #none -> if is_abs_dir(xdg_cache) { xdg_cache ++ "/zed/" ++ cache_subpath } else if is_abs_dir(home) {
+    home ++ "/.cache/zed/" ++ cache_subpath
+  } else { temp_base ++ "/" ++ temp_prefix ++ "-" ++ uid_tag },
+};

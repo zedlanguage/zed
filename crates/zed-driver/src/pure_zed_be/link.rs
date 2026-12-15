@@ -138,11 +138,11 @@ pub(crate) fn emit_x64_object_hermetic(
     compiler: &PureZedCompilerInfo,
 ) -> Result<PureZedObjectOutput, PureZedBeError> {
     let canon_entry = fs::canonicalize(entry_file).map_err(be_io)?;
-    let fallback_cwd = Path::new(".");
-    let cwd = canon_entry
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(fallback_cwd);
+    let pkg_root = crate::discover_package_root(&canon_entry);
+    let cwd = pkg_root
+        .as_deref()
+        .or_else(|| canon_entry.parent().filter(|p| !p.as_os_str().is_empty()))
+        .unwrap_or_else(|| Path::new("."));
     let tmp = TempDirGuard::new("pure_zed_obj")?;
     let out_obj = tmp.dir.join("module.o");
     invoke_hermetic_emit_obj(&compiler.compiler_bin, cwd, &canon_entry, &out_obj)?;

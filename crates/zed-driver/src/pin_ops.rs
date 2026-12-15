@@ -13,11 +13,16 @@ use zed_resolve::{
     extract_all_imports_from_ast, format_dotted_path, hash_package_byte_entries,
     parse_strict_lowercase_hex, unescape_zed_string,
 };
-use zed_span::{BytePos, FileId, SourceMap, Span};
+#[cfg(test)]
+use zed_span::SourceMap;
+use zed_span::{BytePos, FileId, Span};
 use zed_syntax::ast::{AstArena, DeclId};
 
+#[cfg(test)]
 use crate::pin_ops_diamond::verify_hash_scoped_lockfile_entries;
+#[cfg(test)]
 use crate::pin_workflow::{check_missing_strict_entries, record_missing_lockfile_pins};
+#[cfg(test)]
 use crate::workspace_diags::{pin_mismatch_to_doc, pin_parse_error_to_doc};
 use crate::workspace_fs::apply_non_overlapping_edits;
 use crate::{DriverError, io_err};
@@ -45,12 +50,15 @@ pub struct PinReport {
 
 /// Summary of one loaded unit needed by pin verification and rewriting.
 pub(crate) struct UnitPinMeta<'a> {
+    #[cfg(test)]
     pub(crate) dotted: &'a str,
     pub(crate) file_id: FileId,
     pub(crate) source: &'a str,
     pub(crate) arena: &'a AstArena,
     pub(crate) top_decls: &'a [DeclId],
+    #[cfg(test)]
     pub(crate) export_address: Digest,
+    #[cfg(test)]
     pub(crate) is_prelude: bool,
 }
 
@@ -178,6 +186,7 @@ pub(crate) fn find_hash_literal_span(
 
 /// Verifies dependency byte pins, `zed.pins` entries, and inline `@hash("...")`
 /// import annotations across all loaded units.
+#[cfg(test)]
 pub(crate) fn verify_workspace_pins(
     package_root: Option<&Path>,
     units: &[UnitPinMeta<'_>],
@@ -198,8 +207,10 @@ pub(crate) fn verify_workspace_pins(
         }
     }
     let mut dep_byte_hashes: BTreeMap<String, Digest> = BTreeMap::new();
-    for (dep_name, dep_root) in dep_roots {
-        dep_byte_hashes.insert(dep_name.clone(), compute_package_bytes_digest(dep_root)?);
+    if strict_verify_pins || package_root.is_some_and(|r| r.join("zed.pins").is_file()) {
+        for (dep_name, dep_root) in dep_roots {
+            dep_byte_hashes.insert(dep_name.clone(), compute_package_bytes_digest(dep_root)?);
+        }
     }
 
     let mut tampered_deps: BTreeSet<String> = BTreeSet::new();
@@ -241,6 +252,7 @@ pub(crate) fn verify_workspace_pins(
     Ok((mismatches, diags))
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "lockfile verifier loads zed.pins, validates entries, and records parse or mismatch diagnostics"
@@ -298,7 +310,7 @@ fn verify_lockfile_if_present(
     }
 }
 
-fn verify_pin_file_entries(
+pub(crate) fn verify_pin_file_entries(
     pf: &PinFile,
     hash_by_unit: &BTreeMap<String, Digest>,
     prelude_unit: Option<&(String, Digest)>,
@@ -364,7 +376,7 @@ fn verify_pin_file_entries(
     }
 }
 
-fn verify_unit_inline_pins(
+pub(crate) fn verify_unit_inline_pins(
     u: &UnitPinMeta<'_>,
     hash_by_unit: &BTreeMap<String, Digest>,
     tampered_deps: &BTreeSet<String>,
@@ -450,41 +462,6 @@ fn is_under_tampered_dep(unit_key: &str, tampered_deps: &BTreeSet<String>) -> bo
         }
     }
     false
-}
-
-pub(crate) fn verify_loaded_unit_pins(
-    package_root: Option<&Path>,
-    units: &[crate::workspace_loader::LoadedUnit],
-    dep_roots: &BTreeMap<String, PathBuf>,
-    interner: &Interner,
-    sources: &mut SourceMap,
-    verify_pins: bool,
-    diagnostics: &mut zed_diag::DiagBag,
-) -> Result<Vec<PinMismatch>, DriverError> {
-    let pin_metas: Vec<UnitPinMeta<'_>> = units
-        .iter()
-        .map(|u| UnitPinMeta {
-            dotted: &u.dotted,
-            file_id: u.file_id,
-            source: &u.source,
-            arena: &u.parsed.arena,
-            top_decls: &u.parsed.top_decls,
-            export_address: u.export_address,
-            is_prelude: u.is_prelude,
-        })
-        .collect();
-    let (pin_mismatches, pin_diags) = verify_workspace_pins(
-        package_root,
-        &pin_metas,
-        dep_roots,
-        interner,
-        sources,
-        verify_pins,
-    )?;
-    for doc in pin_diags {
-        diagnostics.push(doc);
-    }
-    Ok(pin_mismatches)
 }
 
 #[cfg(test)]

@@ -5,9 +5,58 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
 use super::grants::{NetGrant, ProcGrant, validate_env_name};
 use super::{PortCaps, PortError, check_flag, normalize_port_path};
+
+pub(super) fn is_protected_manifest_basename(name: &str) -> bool {
+    matches!(name, "zed.manifest" | "zed.pins")
+}
+
+pub(super) fn is_protected_manifest_write(norm: &str, grants: &BTreeSet<String>) -> bool {
+    let base = norm.rsplit('/').next().unwrap_or(norm);
+    is_protected_manifest_basename(base) && !grants.contains(norm)
+}
+
+pub(crate) fn pre_canonicalize_grants(grants: &BTreeSet<String>) -> Vec<PathBuf> {
+    grants
+        .iter()
+        .filter_map(|g| canonicalize_grant(g))
+        .collect()
+}
+
+pub(super) fn parent_or_dot(p: &Path) -> &Path {
+    p.parent()
+        .filter(|par| !par.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn canonicalize_grant(grant: &str) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(grant) {
+        return Some(canon);
+    }
+    let p = Path::new(grant);
+    let name = p.file_name()?;
+    Some(std::fs::canonicalize(parent_or_dot(p)).ok()?.join(name))
+}
+
+/// Checks `resolved` exclusively against startup-pinned canonical grant roots.
+pub(crate) fn grants_contain_canonical(cached: &[PathBuf], resolved: &Path) -> bool {
+    cached.iter().any(|g| resolved.starts_with(g))
+}
+
+pub(super) fn grants_allow_write_target(cached: &[PathBuf], resolved: &Path) -> bool {
+    let is_protected = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_protected_manifest_basename);
+    if is_protected {
+        cached.iter().any(|g| g == resolved)
+    } else {
+        grants_contain_canonical(cached, resolved)
+    }
+}
 
 pub(super) fn path_covered_by_set(target: &str, grants: &BTreeSet<String>) -> bool {
     if target.is_empty() {

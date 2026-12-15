@@ -92,7 +92,7 @@ fn t02_bootstrapping_and_release_notes_docs_content_and_hygiene() -> CheckRes {
         "BLAKE3",
         "PATH=/nonexistent",
         "https://github.com/ZedPL/zedc",
-        "https://zedlang.org/",
+        "https://zedpl.org/",
         "lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean",
         "SHA256SUMS.txt",
         "wasm-validate",
@@ -125,7 +125,7 @@ fn t02_bootstrapping_and_release_notes_docs_content_and_hygiene() -> CheckRes {
         "96d04e55267b5d28ba0c5eeb716d9fdf40fb6660",
         "stage2 == stage3",
         "Universal Partial Evaluation",
-        "https://zedlang.org/",
+        "https://zedpl.org/",
         "https://github.com/ZedPL/zedc",
     ] {
         assert!(

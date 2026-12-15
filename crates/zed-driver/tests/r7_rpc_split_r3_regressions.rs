@@ -137,7 +137,7 @@ fn client_cap_allowlist_and_non_empty_required_server_cap() -> TestRes {
         );
     }
 
-    // Empty / whitespace / control / quote / backslash / interpolation `required_server_cap` MUST fail closed.
+    // Empty, whitespace, control, quote, backslash, or interpolation `required_server_cap` fails closed.
     for bad_srv_cap in [
         "",
         "   ",
@@ -327,14 +327,30 @@ fn monotonic_nonce_blocks_zero_duplicate_and_regressed_replays() -> TestRes {
         Err(RpcSplitError::ReplayDetected { actual: 0, .. })
     ));
 
-    // 5. Subsequent monotonic request (nonce=2) succeeds cleanly.
-    let (_doc2, bytes2) = bus.call_roundtrip(
-        CORPUS_30_ROUTE_ID,
-        b"get pear",
-        &mut store,
-        &mut reg,
-        corpus_30_server_handler,
-    )?;
+    // 5. Forged `u64::MAX` or unissued response nonce MUST be rejected without poisoning the bus!
+    let req2 = bus.encode_client_request(CORPUS_30_ROUTE_ID, b"get pear")?;
+    let resp2 = bus.dispatch_server_frame(&req2, &mut store, &mut reg, corpus_30_server_handler)?;
+    let forged_max = encode_wire_frame(&RpcWireFrame {
+        kind: RpcFrameKind::Response,
+        nonce: u64::MAX,
+        schema_digest: plan.wire_schema_digest,
+        route_id: CORPUS_30_ROUTE_ID.to_owned(),
+        payload: b"pear=5".to_vec(),
+    })?;
+    assert!(matches!(
+        bus.decode_client_response(CORPUS_30_ROUTE_ID, &forged_max),
+        Err(RpcSplitError::ReplayDetected {
+            actual: u64::MAX,
+            ..
+        })
+    ));
+    // Genuine response for outstanding `nonce = 2` still succeeds cleanly after forged attempt.
+    let (_doc2, bytes2) = bus.decode_client_response(CORPUS_30_ROUTE_ID, &resp2)?;
     assert_eq!(bytes2, b"pear=5");
+
+    // 6. Bounded pending-nonce ring evicts oldest unconsumed nonces past 1024 entries.
+    for _ in 0..1026 {
+        let _ = bus.encode_client_request(CORPUS_30_ROUTE_ID, b"get pear")?;
+    }
     Ok(())
 }

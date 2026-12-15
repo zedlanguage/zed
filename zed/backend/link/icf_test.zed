@@ -102,7 +102,7 @@ test_icf_folds_identical_functions_elf_macho_pe() -> bool {
     #linkError -> false,
     (icf_pe, r) -> icf_pe.len > 0 && r.folded_count == 3 && r.bytes_saved == 46,
   };
-  macho_ok = match link_for_target_icf(#aarch64Macos, aimg, [], "org.zedlang.icf") {
+  macho_ok = match link_for_target_icf(#aarch64Macos, aimg, [], "org.zedpl.icf") {
     #linkError -> false,
     (icf_mo, r) -> {
       a_after = text_size(r.image);

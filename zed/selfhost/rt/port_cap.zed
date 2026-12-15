@@ -290,6 +290,22 @@ port_caps_check_read(caps: PortCaps, path: Utf8String) -> Utf8String | PortError
   path,
 );
 
+/// Returns `true` iff normalized [norm] names `zed.manifest` or `zed.pins` without an exact file grant.
+local is_protected_manifest_write(norm: Utf8String, grants: [Utf8String]) -> bool {
+  segs = norm.split("/");
+  base = if segs.len == 0 then norm else (segs[segs.len - 1] else #outOfBounds -> norm);
+  if base != "zed.manifest" && base != "zed.pins" { false } else {
+    exact = loop i {
+      initial .hit = false;
+      while i < grants.len && !hit;
+      if (grants[i] else #outOfBounds -> "") == norm {
+        hit' = true;
+      };
+    }.hit;
+    !exact
+  }
+}
+
 /// Normalizes [path] and checks write permission against `caps.write_paths` (`PortCaps::check_write_path`).
 ///
 /// ## Params
@@ -298,11 +314,22 @@ port_caps_check_read(caps: PortCaps, path: Utf8String) -> Utf8String | PortError
 ///
 /// ## Returns
 /// Normalized path on success, or [PortError].
-port_caps_check_write(caps: PortCaps, path: Utf8String) -> Utf8String | PortError = check_path_grants(
+port_caps_check_write(caps: PortCaps, path: Utf8String) -> Utf8String | PortError = match check_path_grants(
   caps.write_paths,
   "fs.write",
   path,
-);
+) {
+  #invalidPath(p) -> #invalidPath(p),
+  #permissionDenied(c, t) -> #permissionDenied(c, t),
+  #notFound(p) -> #notFound(p),
+  #io(o, d) -> #io(o, d),
+  #replayMismatch(i, d) -> #replayMismatch(i, d),
+  #corruptReplayLog(i, d) -> #corruptReplayLog(i, d),
+  #budgetExceeded(b, l) -> #budgetExceeded(b, l),
+  norm -> if is_protected_manifest_write(norm, caps.write_paths) {
+    #permissionDenied("fs.write", norm)
+  } else { norm },
+};
 
 /// Symmetrically intersects two normalized path-grant lists (`port_cap/narrow.rs::intersect_path_sets`).
 ///

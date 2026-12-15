@@ -11,7 +11,9 @@ mod tests;
 
 use std::fmt;
 
-pub use line_index::{LineIndex, ceil_char_boundary, floor_char_boundary, normalize_newlines};
+pub use line_index::{
+    LineIndex, MAX_SOURCE_LEN, ceil_char_boundary, floor_char_boundary, normalize_newlines,
+};
 pub use source::{SourceFile, SourceMap};
 
 /// Compact identifier for a loaded source file in a compilation session.
