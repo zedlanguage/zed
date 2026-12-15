@@ -414,6 +414,7 @@ fn tail_lower_finish_lazy_merge_none_and_non_tail_cleanup_edges() -> TestRes {
     let share = crate::ssa_share::ShareLowerIndex::build(&z, None, false)?;
     let mut mctx = LowerModuleCtx {
         wavefront_2d_families: Default::default(),
+        ct_rc_scopes: crate::ssa_flat_mut::CtRcScopeIndex::default(),
         zir: &z,
         rc: &rc,
         opt: &opt,

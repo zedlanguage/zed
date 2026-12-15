@@ -166,7 +166,7 @@ emit_float_min_max_gamma(
   zir_emit_gamma(c30, reg, a_nan, [], [br_not_a_nan, br_a_nan], ret_fact, span)
 }
 
-/// Emits a `min`/`max` gamma node for [a] and [b], propagating IEEE-754 `NaN` for floats.
+/// Emits a min/max gamma selection for float or integer operands.
 emit_min_max_gamma(ctx: ZirLowerer, is_min: bool, a: ValueId, b: ValueId, ret_fact: EdgeFact, span: Span) -> (
   ZirLowerer,
   ValueId,

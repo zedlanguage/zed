@@ -77,14 +77,15 @@ fn stage_move_args(
                     "closure argument cannot cross safe JitModule boundary".to_owned(),
                 ))
             } else if mode == OwnershipMode::Owned && !arg.is_move() {
-                retained[idx] = true;
-                ctx.heap.inc_rc(w).map_err(map_rt_err)
+                ctx.heap.inc_rc(w).map_err(map_rt_err).map(|()| {
+                    retained[idx] = true;
+                })
             } else {
                 Ok(())
             }
         };
         if let Err(err) = step {
-            for (j, &did) in retained[..=idx].iter().enumerate() {
+            for (j, &did) in retained[..idx].iter().enumerate() {
                 if did {
                     // SAFETY: `raw[j]` was retained above in `ctx.heap`.
                     let _ = unsafe { ctx.heap.dec_rc(raw[j]) };
@@ -148,7 +149,8 @@ impl JitModule {
             }
         }
         let (ctx_ptr, args_ptr, args_len) = (&raw mut *ctx, raw.as_ptr(), args.len());
-        // SAFETY: `code_ptr` is a finalized entry wrapper matching `(*mut RtContext, *const Word, usize) -> Word`.
+        // SAFETY: `code_ptr` is a finalized entry wrapper matching
+        // `(*mut RtContext, *const Word, usize) -> Word`.
         let result = unsafe {
             let entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word =
                 std::mem::transmute(code_ptr);

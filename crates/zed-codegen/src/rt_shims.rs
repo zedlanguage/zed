@@ -348,7 +348,35 @@ unsafe fn reuse_pvec_slots_inplace(
     }
 }
 
-/// Indexes a persistent vector, flat array, or tuple by a [`Word`] integer index
+#[expect(
+    unsafe_code,
+    reason = "raw heap element read for array/tuple/bytes shims"
+)]
+unsafe fn array_get_elem_raw(heap: &zed_rt::RtHeap, coll: Word, idx: usize) -> Option<Word> {
+    // SAFETY: Caller passes a valid live `coll` word belonging to `heap`.
+    unsafe {
+        if coll.is_small_bytes() {
+            return heap
+                .bytes_get(coll, idx)
+                .ok()
+                .map(|b| Word::int(i64::from(b)));
+        }
+        match heap.header(coll).map(|h| h.tag) {
+            Ok(ObjTag::FlatI64 | ObjTag::FlatF64) => heap.flat_get(coll, idx as u64).ok(),
+            Ok(ObjTag::BytesBuf | ObjTag::BytesSlice) => heap
+                .bytes_get(coll, idx)
+                .ok()
+                .map(|b| Word::int(i64::from(b))),
+            Ok(ObjTag::PVecRoot) => heap.pvec_get(coll, idx as u64).ok(),
+            Ok(ObjTag::PamSeq) => heap.pam_seq_get(coll, idx as u64).ok(),
+            Ok(ObjTag::Array) => heap.array_get(coll, idx).ok(),
+            Ok(ObjTag::Tuple) => heap.tuple_get(coll, idx).ok(),
+            _ => None,
+        }
+    }
+}
+
+/// Indexes a persistent vector, flat array, tuple, or bytes by a [`Word`] integer index
 /// and retains the result.
 #[expect(
     unsafe_code,
@@ -375,21 +403,11 @@ pub(crate) unsafe extern "C" fn zed_jit_array_get_owned(
         let Some(idx) = index.as_int().and_then(|n| usize::try_from(n).ok()) else {
             return Word::atom(at.out_of_bounds);
         };
-        let elem = match c.heap.header(coll).map(|h| h.tag) {
-            Ok(ObjTag::FlatI64 | ObjTag::FlatF64) => c.heap.flat_get(coll, idx as u64),
-            Ok(ObjTag::PVecRoot) => c.heap.pvec_get(coll, idx as u64),
-            Ok(ObjTag::PamSeq) => c.heap.pam_seq_get(coll, idx as u64),
-            Ok(ObjTag::Array) => c.heap.array_get(coll, idx),
-            Ok(ObjTag::Tuple) => c.heap.tuple_get(coll, idx),
-            _ => return Word::atom(at.out_of_bounds),
+        let Some(w) = array_get_elem_raw(&c.heap, coll, idx) else {
+            return Word::atom(at.out_of_bounds);
         };
-        match elem {
-            Ok(w) => {
-                let _ = c.heap.inc_rc(w);
-                w
-            }
-            Err(_) => Word::atom(at.out_of_bounds),
-        }
+        let _ = c.heap.inc_rc(w);
+        w
     }
 }
 
@@ -411,15 +429,7 @@ pub(crate) unsafe extern "C" fn zed_jit_array_get_unchecked_owned(
         let Some(c) = ctx_mut(ctx) else {
             return Word::atom(builtin_atom::TYPE_MISMATCH);
         };
-        let elem = match c.heap.header(arr).map(|h| h.tag) {
-            Ok(ObjTag::FlatI64 | ObjTag::FlatF64) => c.heap.flat_get(arr, idx as u64),
-            Ok(ObjTag::PVecRoot) => c.heap.pvec_get(arr, idx as u64),
-            Ok(ObjTag::PamSeq) => c.heap.pam_seq_get(arr, idx as u64),
-            Ok(ObjTag::Array) => c.heap.array_get(arr, idx as usize),
-            Ok(ObjTag::Tuple) => c.heap.tuple_get(arr, idx as usize),
-            _ => return Word::atom(builtin_atom::OUT_OF_BOUNDS),
-        };
-        let Ok(w) = elem else {
+        let Some(w) = array_get_elem_raw(&c.heap, arr, idx as usize) else {
             return Word::atom(builtin_atom::OUT_OF_BOUNDS);
         };
         let _ = c.heap.inc_rc(w);
@@ -442,9 +452,11 @@ pub(crate) unsafe extern "C" fn zed_jit_array_slice_owned(
 ) -> Word {
     // SAFETY: JIT caller provides valid `ctx`, `atoms`, and live words in `ctx.heap`.
     unsafe {
-        let arr = Word::from_raw_parts(a_tag, a_payload);
-        let start = Word::from_raw_parts(s_tag, s_payload);
-        let end = Word::from_raw_parts(e_tag, e_payload);
+        let (arr, start, end) = (
+            Word::from_raw_parts(a_tag, a_payload),
+            Word::from_raw_parts(s_tag, s_payload),
+            Word::from_raw_parts(e_tag, e_payload),
+        );
         let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
             return Word::atom(builtin_atom::TYPE_MISMATCH);
         };
@@ -454,44 +466,29 @@ pub(crate) unsafe extern "C" fn zed_jit_array_slice_owned(
         let Ok(hdr) = c.heap.header(arr) else {
             return Word::atom(at.type_mismatch);
         };
-        match hdr.tag {
-            ObjTag::FlatI64 | ObjTag::FlatF64 => {
-                let len = usize::try_from(c.heap.flat_len(arr).unwrap_or(0)).unwrap_or(usize::MAX);
-                let Some((lo, hi)) = clamp_slice_words(c, start, end, len) else {
-                    return Word::atom(at.out_of_bounds);
-                };
-                or_rt_err(at, c.heap.flat_slice(arr, lo as u64, hi as u64))
-            }
-            ObjTag::PamSeq | ObjTag::PVecRoot => {
-                let is_pam = hdr.tag == ObjTag::PamSeq;
-                let raw = if is_pam {
-                    c.heap.pam_seq_len(arr)
-                } else {
-                    c.heap.pvec_len(arr)
-                };
-                let len = usize::try_from(raw.unwrap_or(0)).unwrap_or(usize::MAX);
-                let Some((lo, hi)) = clamp_slice_words(c, start, end, len) else {
-                    return Word::atom(at.out_of_bounds);
-                };
-                or_rt_err(
-                    at,
-                    if is_pam {
-                        c.heap.pam_seq_slice(arr, lo as u64, hi as u64)
-                    } else {
-                        c.heap.pvec_slice(arr, lo as u64, hi as u64)
-                    },
-                )
-            }
+        let len = match hdr.tag {
+            ObjTag::FlatI64 | ObjTag::FlatF64 => c.heap.flat_len(arr).unwrap_or(0),
+            ObjTag::PamSeq => c.heap.pam_seq_len(arr).unwrap_or(0),
+            ObjTag::PVecRoot => c.heap.pvec_len(arr).unwrap_or(0),
+            ObjTag::Array => c.heap.array_items(arr).map_or(0, <[Word]>::len) as u64,
+            _ => return Word::atom(at.type_mismatch),
+        };
+        let Some((lo, hi)) =
+            clamp_slice_words(c, start, end, usize::try_from(len).unwrap_or(usize::MAX))
+        else {
+            return Word::atom(at.out_of_bounds);
+        };
+        let res = match hdr.tag {
+            ObjTag::FlatI64 | ObjTag::FlatF64 => c.heap.flat_slice(arr, lo as u64, hi as u64),
+            ObjTag::PamSeq => c.heap.pam_seq_slice(arr, lo as u64, hi as u64),
+            ObjTag::PVecRoot => c.heap.pvec_slice(arr, lo as u64, hi as u64),
             ObjTag::Array => {
-                let xs = c.heap.array_items(arr).unwrap_or(&[]);
-                let Some((lo, hi)) = clamp_slice_words(c, start, end, xs.len()) else {
-                    return Word::atom(at.out_of_bounds);
-                };
-                let sub = xs[lo..hi].to_vec();
-                or_rt_err(at, c.heap.alloc_pvec(&sub))
+                let sub = c.heap.array_items(arr).unwrap_or(&[])[lo..hi].to_vec();
+                c.heap.alloc_pvec(&sub)
             }
-            _ => Word::atom(at.type_mismatch),
-        }
+            _ => return Word::atom(at.type_mismatch),
+        };
+        or_rt_err(at, res)
     }
 }
 

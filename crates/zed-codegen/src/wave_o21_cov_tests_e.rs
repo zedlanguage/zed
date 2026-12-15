@@ -147,6 +147,7 @@ where
         par_bool: ParBoolLowerState::default(),
         slp: ModuleSlpState::new(zir, true, None),
         wavefront_2d_families: FastHashMap::default(),
+        ct_rc_scopes: crate::ssa_flat_mut::CtRcScopeIndex::default(),
     };
     let mut func = Function::new();
     let mut fb_ctx = FunctionBuilderContext::new();

@@ -1,10 +1,5 @@
-//! Zero-external-dependency Anti-Cheating Formal Verification Baseline Gate for
-//! `verify/lean/ZedVerify.lean` and `verify/lean/baseline.lock`.
-//!
-//! Enforces fail-closed invariants: strips `--` / nested `/- -/` comments, char/string
-//! literals, bans proof-bypass constructs (`sorry`, `admit`, `axiom`, `unsafe`,
-//! `@[implemented_by`, `@[extern`, `partial def`, `opaque`, `native_decide`, `sorryAx`),
-//! checks `#print axioms` / `#guard_msgs`, and locks SHA-256 digests against `baseline.lock`.
+//! Anti-cheating formal verification baseline gate for `verify/lean/ZedVerify.lean`
+//! and `verify/lean/baseline.lock` (fail-closed proof-bypass scan + SHA-256 lock).
 
 #![forbid(unsafe_code)]
 
@@ -141,10 +136,9 @@ fn is_qualified_ident_byte(b: u8) -> bool {
 /// Scans comment-and-string-stripped Lean source for every forbidden proof-bypass construct.
 #[must_use]
 pub(crate) fn scan_forbidden_constructs(stripped: &str) -> Vec<ForbiddenHit> {
-    let mut hits = Vec::new();
-    let bytes = stripped.as_bytes();
-    let mut line = 1usize;
-    let mut i = 0usize;
+    let clean = stripped.replace(['«', '»'], "");
+    let bytes = clean.as_bytes();
+    let (mut hits, mut line, mut i) = (Vec::new(), 1usize, 0usize);
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\n' {
@@ -152,28 +146,29 @@ pub(crate) fn scan_forbidden_constructs(stripped: &str) -> Vec<ForbiddenHit> {
             i += 1;
             continue;
         }
-        if bytes.get(i..i + 2) == Some(b"@[") {
-            scan_attr_bracket_block(bytes, i + 2, line, &mut hits);
-            i += 2;
-            continue;
+        if b == b'@' {
+            let j = skip_ascii_ws(bytes, i + 1);
+            if bytes.get(j) == Some(&b'[') {
+                line += bytes[i + 1..j].iter().filter(|&&c| c == b'\n').count();
+                scan_attr_bracket_block(bytes, j + 1, line, &mut hits);
+                i = j + 1;
+                continue;
+            }
         }
         if is_ident_byte(b) {
             let start = i;
             while i < bytes.len() && is_qualified_ident_byte(bytes[i]) {
                 i += 1;
             }
-            let tok = &stripped[start..i];
-            if let Some(label) = classify_forbidden_token(tok) {
-                hits.push(ForbiddenHit {
-                    line,
-                    construct: label,
-                });
+            let tok = &clean[start..i];
+            if let Some(construct) = classify_forbidden_token(tok) {
+                hits.push(ForbiddenHit { line, construct });
             } else if tok == "attribute" {
                 let j = skip_ascii_ws(bytes, i);
                 if bytes.get(j) == Some(&b'[') {
                     scan_attr_bracket_block(bytes, j + 1, line, &mut hits);
                 }
-            } else if tok == "partial" && follows_partial_def(stripped, bytes, i) {
+            } else if tok == "partial" && follows_partial_def(&clean, bytes, i) {
                 hits.push(ForbiddenHit {
                     line,
                     construct: "partial def",
@@ -263,21 +258,24 @@ fn classify_forbidden_token(tok: &str) -> Option<&'static str> {
         "Lean.ofReduceBool",
         "Lean.trustCompiler",
     ];
-    FORBIDDEN.iter().copied().find(|&k| k == tok)
+    FORBIDDEN
+        .iter()
+        .copied()
+        .find(|&k| tok == k || tok.strip_suffix(k).is_some_and(|p| p.ends_with('.')))
 }
 
 fn check_guard_msgs_axioms(raw: &str) -> Result<(), String> {
     let bad = ["sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler"];
-    for (idx, line) in raw.lines().enumerate() {
-        if line.contains("depends on axioms:") {
-            for b in bad {
-                if line.contains(b) {
-                    return Err(format!(
-                        "line {}: `#guard_msgs` axiom list contains forbidden `{b}`",
-                        idx + 1
-                    ));
-                }
-            }
+    for (idx, line) in raw
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.contains("depends on axioms:"))
+    {
+        if let Some(b) = bad.into_iter().find(|b| line.contains(b)) {
+            return Err(format!(
+                "line {}: `#guard_msgs` axiom list contains forbidden `{b}`",
+                idx + 1
+            ));
         }
     }
     Ok(())
@@ -407,15 +405,12 @@ pub(crate) fn compute_lean_baseline(src: &str) -> Result<LeanBaseline, String> {
             ));
         }
     }
-    let thm_blob = theorems.values().cloned().collect::<Vec<_>>().join("\n");
-    let def_blob = defs.join("\n");
-    let grd_blob = guards.iter().cloned().collect::<Vec<_>>().join("\n");
-    let theorems_sha256 = sha256_hex(thm_blob.as_bytes());
-    let definitions_sha256 = sha256_hex(def_blob.as_bytes());
-    let axiom_guards_sha256 = sha256_hex(grd_blob.as_bytes());
+    let theorems_sha256 = sha256_lines(theorems.values().map(String::as_str));
+    let definitions_sha256 = sha256_lines(defs.iter().map(String::as_str));
+    let axiom_guards_sha256 = sha256_lines(guards.iter().map(String::as_str));
     let combined_src = format!(
-        "v1\ntheorems={}\naxioms={}\ndefs={}\n{theorems_sha256}\n\
-         {definitions_sha256}\n{axiom_guards_sha256}\n",
+        "v1\ntheorems={}\naxioms={}\ndefs={}\n\
+         {theorems_sha256}\n{definitions_sha256}\n{axiom_guards_sha256}\n",
         theorems.len(),
         guards.len(),
         defs.len(),
@@ -476,24 +471,26 @@ pub(crate) fn verify_lean_baseline(src: &str, lock_text: &str) -> Result<LeanBas
     Ok(actual)
 }
 
+fn sha256_lines<'a>(it: impl Iterator<Item = &'a str>) -> String {
+    sha256_hex(it.collect::<Vec<_>>().join("\n").as_bytes())
+}
+
+fn read_utf8(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| format!("failed reading {}: {e}", path.display()))
+}
+
 /// Runs the anti-cheating baseline gate against workspace files on disk.
 pub(crate) fn check_lean_baseline_files(root: &Path) -> Result<LeanBaseline, String> {
-    let lean_path = root.join(LEAN_VERIFY_REL);
-    let lock_path = root.join(LEAN_LOCK_REL);
-    let src = fs::read_to_string(&lean_path)
-        .map_err(|e| format!("failed reading {}: {e}", lean_path.display()))?;
-    let lock = fs::read_to_string(&lock_path)
-        .map_err(|e| format!("failed reading {}: {e}", lock_path.display()))?;
-    verify_lean_baseline(&src, &lock)
+    verify_lean_baseline(
+        &read_utf8(&root.join(LEAN_VERIFY_REL))?,
+        &read_utf8(&root.join(LEAN_LOCK_REL))?,
+    )
 }
 
 /// Regenerates `verify/lean/baseline.lock` after verifying `ZedVerify.lean` has zero bypasses.
 pub(crate) fn update_lean_baseline_files(root: &Path) -> Result<LeanBaseline, String> {
-    let lean_path = root.join(LEAN_VERIFY_REL);
+    let baseline = compute_lean_baseline(&read_utf8(&root.join(LEAN_VERIFY_REL))?)?;
     let lock_path = root.join(LEAN_LOCK_REL);
-    let src = fs::read_to_string(&lean_path)
-        .map_err(|e| format!("failed reading {}: {e}", lean_path.display()))?;
-    let baseline = compute_lean_baseline(&src)?;
     fs::write(&lock_path, format_baseline_lock(&baseline))
         .map_err(|e| format!("failed writing {}: {e}", lock_path.display()))?;
     Ok(baseline)

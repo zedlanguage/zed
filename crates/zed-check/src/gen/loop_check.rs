@@ -13,7 +13,8 @@ use zed_syntax::ast::{ExprId, InitTarget, LoopSyntaxSummary, Stmt, StmtId, prime
 use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
 
 use self::loop_fixpoint::{
-    compute_widened_loop_carriers, preconverge_loop_carriers, retry_loop_body_with_widened_carriers,
+    apply_widened_carriers_in_place, compute_widened_loop_carriers, preconverge_loop_carriers,
+    retry_loop_body_with_widened_carriers, should_retry_loop_body,
 };
 use crate::block_check::{LoopUniformInput, finish_loop_uniform};
 use crate::env::TypeEnv;
@@ -243,7 +244,7 @@ fn bind_all_loop_initials(
 pub(crate) fn finish_loop_body(
     env: &mut TypeEnv,
     inputs: &CheckInputs<'_>,
-    state: LoopBodyState,
+    mut state: LoopBodyState,
     work: &mut Vec<Step>,
     vals: &mut Vec<TypeId>,
 ) {
@@ -255,8 +256,11 @@ pub(crate) fn finish_loop_body(
 
     let updates = compute_widened_loop_carriers(env, inputs, &state);
     if !updates.is_empty() {
-        retry_loop_body_with_widened_carriers(env, state, updates, work);
-        return;
+        if should_retry_loop_body(env) {
+            retry_loop_body_with_widened_carriers(env, state, updates, work);
+            return;
+        }
+        apply_widened_carriers_in_place(env, &mut state, updates);
     }
 
     env.commit_tx(state.trial_mark);
@@ -275,6 +279,9 @@ pub(crate) fn finish_loop_body(
         finish_loop_uniform(env, inputs, li, &mut plan);
     }
     let _ = env.gen_plans.active_loops.pop();
+    if env.gen_plans.active_loops.is_empty() {
+        env.gen_plans.nested_loop_retries = 0;
+    }
     env.rollback_branch_narrowings(state.loop_mark);
 
     let result_ty = plan.result_ty;

@@ -74,22 +74,20 @@ render_targets_json() -> Utf8String = "{\"schema\":\"zedc.targets.v1\",\"targets
   ++ "\"wasm32-unknown-unknown\"]}\n";
 
 /// Renders `info` or `info --json` compiler capability metadata.
-render_info_output(json_mode: bool) -> Utf8String {
-  j = "{\"compiler\":\"zed-stage1\",\"version\":\"0.1.0\",\"self_hosted\":true,"
+render_info_output(json_mode: bool) -> Utf8String = if json_mode {
+  "{\"compiler\":\"zed-stage1\",\"version\":\"0.1.0\",\"self_hosted\":true,"
     ++ "\"host_target\":\"x86_64-unknown-linux-gnu\",\"max_standalone_bytes\":1000000,"
     ++ "\"supported_targets\":[\"x86_64-unknown-linux-gnu\",\"x86_64-unknown-linux-musl\","
     ++ "\"aarch64-unknown-linux-gnu\",\"aarch64-unknown-linux-musl\",\"x86_64-apple-darwin\","
     ++ "\"aarch64-apple-darwin\",\"x86_64-pc-windows-msvc\",\"aarch64-pc-windows-msvc\","
-    ++ "\"wasm32-wasip1\",\"wasm32-wasi\",\"wasm32-unknown-unknown\"]}\n";
-  t = "compiler: zed-stage1\nversion: 0.1.0\nself_hosted: true\n"
-    ++ "host_target: x86_64-unknown-linux-gnu\nmax_standalone_bytes: 1000000\ntargets: 7\n";
-  if json_mode { j } else { t }
-}
+    ++ "\"wasm32-wasip1\",\"wasm32-wasi\",\"wasm32-unknown-unknown\"]}\n"
+} else {
+  "compiler: zed-stage1\nversion: 0.1.0\nself_hosted: true\n"
+    ++ "host_target: x86_64-unknown-linux-gnu\nmax_standalone_bytes: 1000000\ntargets: 7\n"
+};
 
 /// Returns `true` iff [s] starts with ASCII `'-'`.
-local is_flag(s: Utf8String) -> bool = if s.byte_len <= 0 then false else (s.byte_at(0)
-  else #outOfBounds -> 0)
-  == 45;
+local is_flag(s: Utf8String) -> bool = s.byte_len > 0 && (s.byte_at(0) else #outOfBounds -> 0) == 45;
 
 /// Returns `true` iff [s] is a non-empty positive base-10 integer string (`>= 1`).
 local is_pos_int_str(s: Utf8String) -> bool {
@@ -307,13 +305,16 @@ local finish_build_opts(
   dot_assign: dot,
 );
 
-/// Resolves `--target <triple>` at [idx], returning `(canon, err)`.
-local resolve_build_target(args: [Utf8String], idx: int) -> (Utf8String, Utf8String) = if idx >= args.len {
-  ("", "--target requires a triple")
-} else {
+/// Resolves `--target <triple>` at [idx], returning `(canon, is_explicit_wasi, err)`.
+local resolve_build_target(args: [Utf8String], idx: int) -> (Utf8String, bool, Utf8String) = if idx
+  >= args.len { ("", false, "--target requires a triple") } else {
   v = args[idx] else #outOfBounds -> "";
   c = canonicalize_target(v);
-  if c == "" then ("", "unsupported target triple: " ++ v) else (c, "")
+  if c == "" then ("", false, "unsupported target triple: " ++ v) else (
+    c,
+    v == "wasm32-wasi" || v == "wasm32-wasip1" || v == "wasi",
+    "",
+  )
 };
 
 /// Parses `build [flags] <in.zed> [-o <out>]`.
@@ -329,6 +330,7 @@ parse_build_args(args: [Utf8String]) -> BuildOpts | #usageErr(Utf8String) {
     initial .dot = false;
     initial .wasi = false;
     initial .stand = false;
+    initial .raw_wasi = false;
     initial .err = "";
     while i < args.len && err == "";
     tok = args[i] else #outOfBounds -> "";
@@ -352,11 +354,12 @@ parse_build_args(args: [Utf8String]) -> BuildOpts | #usageErr(Utf8String) {
         i' = i + 2;
       };
     } else if tok == "--target" {
-      (ct, te) = resolve_build_target(args, i + 1);
+      (ct, rw, te) = resolve_build_target(args, i + 1);
       if te != "" {
         err' = te;
       } else {
         tgt' = ct;
+        raw_wasi' = rw;
         i' = i + 2;
       };
     } else if is_build_kv_flag(tok) {
@@ -385,8 +388,8 @@ parse_build_args(args: [Utf8String]) -> BuildOpts | #usageErr(Utf8String) {
   };
   if st.err != "" { #usageErr(st.err) } else if st.wasi && st.stand {
     #usageErr("conflicting flags: --wasi cannot be combined with --standalone")
-  } else if (st.wasi || st.stand) && st.tgt != "wasm32-unknown-unknown" {
-    #usageErr("Wasm host options (--wasi/--standalone) require a wasm32 target")
+  } else if (st.wasi || st.stand) && (st.tgt != "wasm32-unknown-unknown" || st.stand && st.raw_wasi) {
+    #usageErr("Wasm host options (--wasi/--standalone) require --target wasm")
   } else if st.in_p == "" { #usageErr("usage: stage1 build [flags] <in.zed> [-o <out>]") } else {
     finish_build_opts(st.in_p, st.out_p, st.tgt, st.opt, st.strip, st.no_dwarf, st.dot)
   }
@@ -471,9 +474,7 @@ local find_forbidden_marker(bytes: [int[0..=255]]) -> Utf8String {
     initial .hit = "";
     while i < markers.len && hit == "";
     m = markers[i] else #outOfBounds -> "";
-    if m != "" && bytes_contain_ascii(bytes, m) {
-      hit' = m;
-    };
+    hit' = if m != "" && bytes_contain_ascii(bytes, m) then m else hit;
   }.hit
 }
 
@@ -491,10 +492,8 @@ check_exe_bytes(path: Utf8String, bytes: [int[0..=255]], no_size_limit: bool) ->
     )
   } else {
     bad = find_forbidden_marker(bytes);
-    if bad != "" {
-      #checkFail("forbidden compiler/debug marker `" ++ bad ++ "` found in binary: " ++ path)
-    } else {
-      "ok: check-exe " ++ path ++ " format=" ++ fmt ++ " bytes=" ++ span_int_to_dec(bytes.len) ++ "\n"
-    }
+    if bad != "" then #checkFail(
+      "forbidden compiler/debug marker `" ++ bad ++ "` found in binary: " ++ path,
+    ) else "ok: check-exe " ++ path ++ " format=" ++ fmt ++ " bytes=" ++ span_int_to_dec(bytes.len) ++ "\n"
   }
 }

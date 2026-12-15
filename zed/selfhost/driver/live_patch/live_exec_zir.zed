@@ -11,6 +11,8 @@ import driver.live_patch.code_table.{FnPatchSpec};
 
 import driver.live_patch.types.{FnSlotId, LivePatchError};
 
+import driver.live_patch.wx_bridge.{wx_tombstone_slot};
+
 import driver.live_patch.wx_bridge_ops.{WxCodeTable, wx_code_table_set_callees, wx_code_table_slot_by_name};
 
 import driver.live_patch.wx_bridge_undo.{WxPatchCap, map_eval_err, wx_patch_cap_to_eval};
@@ -41,7 +43,12 @@ struct ExtractedZirEntry { func_id: FuncId, spec: FnPatchSpec, callee_names: [Ut
 /// - [zir_mod]: Elaborated `ZirModule`.
 /// - [interner]: Synchronized `StringInterner`.
 /// - [entries]: Ordered per-function [ExtractedZirEntry] list.
-struct ExtractedZirModule { zir_mod: ZirModule, interner: StringInterner, entries: [ExtractedZirEntry] }
+struct ExtractedZirModule {
+  unit_name: Utf8String,
+  zir_mod: ZirModule,
+  interner: StringInterner,
+  entries: [ExtractedZirEntry],
+}
 
 /// Extracts all per-function patch entries from a validated `ZirModule`.
 ///
@@ -51,8 +58,11 @@ struct ExtractedZirModule { zir_mod: ZirModule, interner: StringInterner, entrie
 ///
 /// ## Returns
 /// `#ok(ExtractedZirModule)` or `#err(LivePatchError)`.
-extract_zir_module_entries(zir_mod: ZirModule, interner: StringInterner) -> #ok(ExtractedZirModule)
-  | #err(LivePatchError) = match extract_validated_zir_specs(zir_mod, interner) {
+extract_zir_module_entries_for_unit(
+  unit_name: Utf8String,
+  zir_mod: ZirModule,
+  interner: StringInterner,
+) -> #ok(ExtractedZirModule) | #err(LivePatchError) = match extract_validated_zir_specs(zir_mod, interner) {
   #err(e) -> #err(e),
   #ok(specs) -> {
     entries = loop i {
@@ -63,9 +73,13 @@ extract_zir_module_entries(zir_mod: ZirModule, interner: StringInterner) -> #ok(
         ef -> out.push(ExtractedZirEntry(func_id: i, spec: ef.spec, callee_names: ef.callee_names)),
       };
     }.out;
-    #ok(ExtractedZirModule(zir_mod:, interner:, entries:))
+    #ok(ExtractedZirModule(unit_name:, zir_mod:, interner:, entries:))
   },
 };
+
+/// Extracts all per-function patch entries from a validated `ZirModule` under the default unit key.
+extract_zir_module_entries(zir_mod: ZirModule, interner: StringInterner) -> #ok(ExtractedZirModule)
+  | #err(LivePatchError) = extract_zir_module_entries_for_unit("", zir_mod, interner);
 
 /// Builds a pre-verified [VerifiedZirArtifact] targeting [func_id] inside [emod].
 ///
@@ -134,3 +148,56 @@ wx_wire_pending_callees(code0: WxCodeTable, pending: [(FnSlotId, [Utf8String])])
     },
   };
 }.c;
+
+/// Records registered [slots] for [unit_name] in [unit_slots], preserving prior slots for that unit.
+wx_record_unit_slots(
+  unit_slots: Utf8String ->? [FnSlotId],
+  unit_name: Utf8String,
+  slots: [FnSlotId],
+) -> Utf8String ->? [FnSlotId] {
+  prev: [FnSlotId] = match unit_slots.get(unit_name) { #notFound -> [], xs -> xs };
+  merged = loop i {
+    initial .acc = prev;
+    while i < slots.len;
+    acc' = match slots[i] { #outOfBounds -> acc, sid -> acc.push(sid) };
+  }.acc;
+  unit_slots.set(unit_name, merged)
+}
+
+/// Tombstones every slot previously registered for [unit_name] that is absent from [present], then updates
+/// [unit_slots] to [present] (`e8c2c25d`, mirrors `LivePatchEngine::apply_extracted_source_inner`).
+wx_tombstone_deleted_unit_slots(
+  code0: WxCodeTable,
+  cap: WxPatchCap,
+  unit_slots: Utf8String ->? [FnSlotId],
+  unit_name: Utf8String,
+  present: [FnSlotId],
+) -> #ok((WxCodeTable, Utf8String ->? [FnSlotId])) | #err(LivePatchError) {
+  prev: [FnSlotId] = match unit_slots.get(unit_name) { #notFound -> [], xs -> xs };
+  pmap = loop i {
+    initial .m: int ->? bool = Map();
+    while i < present.len;
+    m' = match present[i] { #outOfBounds -> m, sid -> m.set(sid, true) };
+  }.m;
+  st = loop i {
+    initial .c = code0;
+    initial .err: LivePatchError | #none = #none;
+    while i < prev.len && err is #none;
+    (nc, ne) = match prev[i] {
+      #outOfBounds -> (c, err),
+      sid -> match pmap.get(sid) {
+        #notFound -> match wx_tombstone_slot(c, cap, sid) {
+          #err(e) -> (c, e),
+          #ok(r) -> {
+            (c2, _) = r;
+            (c2, err)
+          },
+        },
+        _ -> (c, err),
+      },
+    };
+    c' = nc;
+    err' = ne;
+  };
+  match st.err { #none -> #ok((st.c, unit_slots.set(unit_name, present))), e -> #err(e) }
+}
