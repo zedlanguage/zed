@@ -7,6 +7,8 @@ import check.env.{type_env_push_diag};
 
 import check.env.tx_ops.{type_env_set_expr_type};
 
+import check.numeric_family.{split_extended_float_suffix_raw};
+
 import check.s5a_core.arr.{s5a_int_to_str};
 
 import check.s5a_core.bridge.{parse_int_lexeme};
@@ -247,23 +249,30 @@ local int_exact_in_float_kind(val: int, kind: FloatKind) -> bool {
   }
 }
 
-/// Checks a signed float literal with unsuffixed `rat` / `f32` / `f16` / `bf16` adoption.
+/// Checks a signed float literal with unsuffixed `rat` / `f32` / `f16` / `bf16` adoption and extended-float
+/// suffix carrier parity (`#f128` -> `f64`, all other extended formats -> `f32`).
 local check_float_lit_signed(env: TypeEnv, inputs: CheckInputs, sym: SymId, neg: bool, mode: CheckMode) -> (
   TypeEnv,
   TypeId,
 ) {
   _ = neg;
   raw = interner_resolve(inputs.interner, sym) else #none -> "";
-  (_, suf) = float_suffix_split(raw);
-  default_ty = match suf {
-    #f16 -> env.arena.f16_ty,
-    #bf16 -> env.arena.bf16_ty,
-    #f32 -> env.arena.f32_ty,
-    _ -> env.arena.f64_ty,
+  (default_ty, has_explicit_suffix) = match split_extended_float_suffix_raw(raw) {
+    #none -> {
+      (_, suf) = float_suffix_split(raw);
+      ty = match suf {
+        #f16 -> env.arena.f16_ty,
+        #bf16 -> env.arena.bf16_ty,
+        #f32 -> env.arena.f32_ty,
+        _ -> env.arena.f64_ty,
+      };
+      (ty, suf != #default)
+    },
+    (_, fmt) -> (match fmt { #f128 -> env.arena.f64_ty, _ -> env.arena.f32_ty }, true),
   };
   match mode {
     #synth -> (env, default_ty),
-    #check(expected) -> if arena_is_subtype(env.arena, default_ty.raw, expected.raw) || suf != #default {
+    #check(expected) -> if arena_is_subtype(env.arena, default_ty.raw, expected.raw) || has_explicit_suffix {
       (env, default_ty)
     } else {
       ep = without_atoms(env.arena, expected);

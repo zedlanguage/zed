@@ -3,6 +3,8 @@
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_discard.rs
 
+import intern.interner.{interner_get};
+
 import span.types.{Span};
 
 import syntax.ast.{AstArena, arena_expr};
@@ -11,9 +13,16 @@ import syntax.ast.decl_annot.{BindTarget};
 
 import syntax.ast.ids.{ExprId};
 
-import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
 
-import zir.ir_ids.{ValueId};
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.block_elab.stdio_push.{
+  PORT_STATE_NAMES,
+  emit_if_gamma_with_ports,
+  ensure_zir_port_state,
+  inherit_parent_port_states,
+};
 
 import check.elab.block_plan.{
   BlockStmtSlice,
@@ -23,9 +32,22 @@ import check.elab.block_plan.{
   wild_tuple_atom_slots,
 };
 
-import check.elab.lower_expr_step.{LowerStep, ZirLowerer, zir_emit_prim, zir_scope_mark};
+import check.elab.lower_expr_call.{bind_targets};
+
+import check.elab.lower_expr_step.{
+  LowerStep,
+  ZirLowerer,
+  pop_val,
+  zir_create_region,
+  zir_emit_prim,
+  zir_rollback_scope,
+  zir_scope_mark,
+  zir_set_region_results,
+};
 
 import check.s4_core.typed_unit.{TypedUnit};
+
+import check.s4_core.zir_step_types.{DiscardGuardStep, ScopeMark};
 
 /// Classification of a discarded statement for kernel-bridge guarding.
 ///
@@ -61,18 +83,6 @@ classify_kbind_item(typed: TypedUnit, targets: [BindTarget], value_expr: ExprId)
 /// Schedules ZIR lowering for a planned block `(stmts, tail, prefix_discard)` onto [work].
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_discard.rs::enter_zir_block`.
-///
-/// ## Params
-/// - [ctx]: Active `ZirLowerer`.
-/// - [stmts]: Statement slice of the block.
-/// - [tail]: Optional tail expression.
-/// - [prefix_discard]: Optional leading discarded expression.
-/// - [fact]: Block result `EdgeFact`.
-/// - [span]: Block source span.
-/// - [work]: Active `LowerStep` worklist stack.
-///
-/// ## Returns
-/// `(updated_ctx, updated_work)`.
 enter_zir_block(
   ctx: ZirLowerer,
   stmts: BlockStmtSlice,
@@ -99,8 +109,11 @@ enter_zir_block(
       .push(#afterIfCond(gi.then_spec, gi.else_spec, fact, gi.span))
       .push(#enterExpr(gi.cond)),
     #guardDiscard(gd) -> w0
-      .push(#enterBlock(gd.rest_stmts, gd.tail, #none, fact, span))
-      .push(#finishBindStmt(gd.targets, gd.stmt_span))
+      .push(
+        #discardGuard(
+          #afterValue(gd.targets, gd.wild_tuple_slots, gd.rest_stmts, gd.tail, fact, gd.stmt_span, span),
+        ),
+      )
       .push(#enterExpr(gd.value_expr)),
   };
   w2: [LowerStep] = loop i {
@@ -114,6 +127,148 @@ enter_zir_block(
     pd -> if expr_has_loose_atoms(ctx.typed, pd) then w2 else w2.push(#popDiscard).push(#enterExpr(pd)),
   };
   (ctx, w3)
+}
+
+/// Dispatches a [DiscardGuardStep] inside `lower_expr`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_discard.rs::run_discard_guard_step`.
+run_discard_guard_step(ctx: ZirLowerer, step: DiscardGuardStep, work: [LowerStep], vals: [ValueId]) -> (
+  ZirLowerer,
+  [LowerStep],
+  [ValueId],
+) = match step {
+  #afterValue(
+    targets,
+    wild_slots,
+    rest_stmts,
+    tail,
+    block_fact,
+    stmt_span,
+    block_span,
+  ) -> after_discard_value(
+    ctx,
+    targets,
+    wild_slots,
+    rest_stmts,
+    tail,
+    block_fact,
+    stmt_span,
+    block_span,
+    work,
+    vals,
+  ),
+  #finish(parent, innermost_rid, pending_gammas, mark, block_fact, span) -> {
+    (c1, v1) = finish_discard_guard(ctx, parent, innermost_rid, pending_gammas, mark, block_fact, span, vals);
+    (c1, work, v1)
+  },
+};
+
+/// Opens one `IsAnyAtom` `Gamma` guard on [check_val], inheriting parent `port_states` on both branches.
+local push_atom_gamma(
+  ctx: ZirLowerer,
+  owner: RegionId,
+  check_val: ValueId,
+  stmt_span: Span,
+  pending: [(RegionId, ValueId, RegionId, RegionId, ValueId)],
+) -> (ZirLowerer, RegionId, [(RegionId, ValueId, RegionId, RegionId, ValueId)]) {
+  (c1, cond) = zir_emit_prim(ctx, owner, #isAnyAtom, [check_val], edge_fact_typed(#bool), stmt_span);
+  (c2, atom_rid, _) = zir_create_region(c1, #gammaBranch, []);
+  c3 = inherit_parent_port_states(c2, owner, atom_rid);
+  c4 = zir_set_region_results(c3, atom_rid, [check_val]);
+  (c5, next_rid, _) = zir_create_region(c4, #gammaBranch, []);
+  c6 = inherit_parent_port_states(c5, owner, next_rid);
+  (c6, next_rid, pending.push((owner, cond, next_rid, atom_rid, check_val)))
+}
+
+/// Runs after `value_expr` evaluates, opening nested `IsAnyAtom` `Gamma` guards and entering the
+/// continuation.
+local after_discard_value(
+  ctx: ZirLowerer,
+  targets: [BindTarget],
+  wild_slots: [int] | #none,
+  rest_stmts: BlockStmtSlice,
+  tail: ExprId | #none,
+  block_fact: EdgeFact,
+  stmt_span: Span,
+  block_span: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) {
+  (v_rest, val) = pop_val(vals);
+  parent = ctx.cur_region;
+  mark = zir_scope_mark(ctx);
+  (c1, cur_owner, pending) = match wild_slots {
+    #none -> push_atom_gamma(ctx, parent, val, stmt_span, []),
+    slots -> {
+      st = loop i {
+        initial .c = ctx;
+        initial .owner = parent;
+        initial .pg: [(RegionId, ValueId, RegionId, RegionId, ValueId)] = [];
+        while i < slots.len;
+        slot_idx = slots[i] else #outOfBounds -> 0;
+        (ca, elem) = zir_emit_prim(c, owner, #tupleGet(slot_idx), [val], edge_fact_unknown(), stmt_span);
+        (cb, nxt, pg1) = push_atom_gamma(ca, owner, elem, stmt_span, pg);
+        c' = cb;
+        owner' = nxt;
+        pg' = pg1;
+      };
+      (st.c, st.owner, st.pg)
+    },
+  };
+  c2 = c1 with { cur_region = cur_owner };
+  c3 = if targets.len > 1 then bind_targets(c2, targets, val, stmt_span) else c2;
+  w1 = work
+    .push(#discardGuard(#finish(parent, cur_owner, pending, mark, block_fact, block_span)))
+    .push(#enterBlock(rest_stmts, tail, #none, block_fact, block_span));
+  (c3, w1, v_rest)
+}
+
+/// Seals the continuation branch and folds pending `IsAnyAtom` `Gamma` nodes back into [parent] with linear
+/// `port_states` threading (`f5e7b147`).
+local finish_discard_guard(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  innermost_rid: RegionId,
+  pending_gammas: [(RegionId, ValueId, RegionId, RegionId, ValueId)],
+  mark: ScopeMark,
+  block_fact: EdgeFact,
+  span: Span,
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId]) {
+  _ = block_fact;
+  (v_rest, cur_val0) = pop_val(vals);
+  c0 = zir_rollback_scope(zir_set_region_results(ctx, innermost_rid, [cur_val0]), mark);
+  mixed_f = edge_fact_unknown();
+  st = loop i {
+    initial .c = c0;
+    initial .cv = cur_val0;
+    while i < pending_gammas.len;
+    idx = pending_gammas.len - 1 - i;
+    (owner, cond, cont_rid, atom_rid, atom_val) = pending_gammas[idx]
+      else #outOfBounds -> (parent, 0, innermost_rid, innermost_rid, 0);
+    cp = loop j {
+      initial .cc = c;
+      while j < PORT_STATE_NAMES.len;
+      nm = PORT_STATE_NAMES[j] else #outOfBounds -> "";
+      cc' = match interner_get(cc.interner, nm) {
+        #none -> cc,
+        sym -> match cc.port_states.get((cont_rid, sym.raw)) {
+          #notFound -> cc,
+          _ -> match cc.port_states.get((atom_rid, sym.raw)) {
+            #notFound -> {
+              (cs, _) = ensure_zir_port_state(cc, atom_rid, sym, span);
+              cs
+            },
+            _ -> cc,
+          },
+        },
+      };
+    }.cc;
+    (cg, nv) = emit_if_gamma_with_ports(cp, owner, cond, cont_rid, atom_rid, cv, atom_val, mixed_f, span);
+    c' = if owner != parent then zir_set_region_results(cg, owner, [nv]) else cg;
+    cv' = nv;
+  };
+  (st.c with { cur_region = parent }, v_rest.push(st.cv))
 }
 
 /// Emits an `#isAnyAtom` guard predicate over ZIR value [val] inside `ctx.cur_region`.
