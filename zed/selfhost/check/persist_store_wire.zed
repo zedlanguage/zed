@@ -171,7 +171,8 @@ local check_store_open_or_migrate(
         )
       },
     };
-    u = ty_union(ar1, [arena.int_ty, sw1.io_error_ty, sw1.contract_mismatch_ty]);
+    arms = [arena.int_ty, sw1.permission_denied_ty, sw1.io_error_ty, sw1.contract_mismatch_ty];
+    u = ty_union(ar1, arms);
     (sw1, u.arena, d1, u.id)
   }
 } else {

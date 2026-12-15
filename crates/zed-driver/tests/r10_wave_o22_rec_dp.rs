@@ -32,11 +32,14 @@ aff(n: int) -> int =
     if n <= 1 { n + 1 } else { 2 * aff(n - 1) + aff(n - 2) + 3 };
 nl1d(n: int) -> int =
     if n <= 1 { n + 1 } else { bitAnd(nl1d(n - 1) + nl1d(n - 2) + n, 1048575) };
+scaled_fib(n: int) -> int =
+    (if n <= 1 { n } else { scaled_fib(n - 1) + scaled_fib(n - 2) }) * 2;
 ring1d(n: int[0..=64]) -> int {
     f[i in 2..=n] = bitAnd(f[i - 1] + f[i - 2] + i, 1048575) with f[0] = 1, f[1] = 2;
     f[n] else #notFound -> -1
 }
-main() -> int = fib(-3) + fib(0) + fib(1) + fib(2) + fib(10) + trib(9) + aff(8) + nl1d(12) + ring1d(12);
+main() -> int =
+    fib(-3) + fib(0) + fib(1) + fib(2) + fib(10) + trib(9) + aff(8) + nl1d(12) + scaled_fib(3) + ring1d(12);
 "#;
 
 const FIB_BIGINT_SRC: &str = r#"
@@ -137,7 +140,12 @@ local mut_acc(n: int, acc: int) -> int =
 local cyc_dead(n: int) -> int =
     if n <= 10 { n } else { cyc_dead(n - 1) + cyc_dead(n + 1) };
 
-main() -> int = cs_fib(8) + dyn_step(6, 2) + mut_acc(6, 0) + cyc_dead(5);
+local excl_2d(i: int, j: int) -> int =
+    if i <= 0 || j <= 0 { 0 }
+    else if i > j { excl_2d(i - 1, j) + 1 }
+    else { excl_2d(i, j - 1) + 1 };
+
+main() -> int = cs_fib(8) + dyn_step(6, 2) + mut_acc(6, 0) + cyc_dead(5) + excl_2d(5, 4);
 "#;
 
 const SCALING_SRC: &str = r#"
@@ -273,7 +281,7 @@ fn log_scaling(rep: &ScalingReport) {
 
 #[test]
 fn four_way_parity_1d_2d_3d_skewed_and_bigint_fib() -> TestRes {
-    assert_4way_and_counts("rec_dp_1d", PARITY_1D_SRC, 4, 0)?;
+    assert_4way_and_counts("rec_dp_1d", PARITY_1D_SRC, 5, 0)?;
     assert_4way_and_counts("rec_dp_2d", PARITY_2D_SRC, 5, 5)?;
     assert_4way_and_counts("rec_dp_3d", PARITY_3D_SRC, 2, 2)?;
 

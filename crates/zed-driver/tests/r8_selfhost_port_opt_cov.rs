@@ -93,15 +93,23 @@ main() -> bool = verify_theta_unpack_state();
 #[test]
 fn ported_rec_dp_and_affine_passes_under_jit() -> TestRes {
     let glue = r#"
-//! Runtime parity entry exercising `opt.rec_dp` and `opt.rec_dp_affine`.
+//! Runtime parity entry exercising `opt.rec_dp`, `opt.rec_dp_dom`, and `opt.rec_dp_affine`.
 import opt.rec_dp.{max_rec_dims, max_rec_lag};
 import opt.rec_dp_affine.{gcd_int, solve_affine_wavefront};
+import opt.rec_dp_dom.{matrix_leaf_return_val, max_dp_table_cells, max_path_self_calls};
+import zir.ir.{zir_module_new};
 
 /// Runs a lightweight Wave O22A recursive-DP / affine-wavefront parity probe.
-main() -> bool = match solve_affine_wavefront(2, [[1, 0], [0, 1], [1, 1]]) {
-  #ok(sh) -> sh.dims == 2 && sh.min_wave_step == 1 && gcd_int(max_rec_dims(), max_rec_lag()) == 2,
-  #err(_) -> false,
-};
+main() -> bool {
+  em = zir_module_new();
+  dom_ok = max_dp_table_cells() == 4194304
+    && max_path_self_calls(em, 0, 0) == 0
+    && match matrix_leaf_return_val(em, 0, 0) { #none -> true, #some(_) -> false };
+  dom_ok && match solve_affine_wavefront(2, [[1, 0], [0, 1], [1, 1]]) {
+    #ok(sh) -> sh.dims == 2 && sh.min_wave_step == 1 && gcd_int(max_rec_dims(), max_rec_lag()) == 2,
+    #err(_) -> false,
+  }
+}
 "#;
     assert_eq!(helpers::run_staged_jit("rec_dp_affine_cov", glue)?, "true");
     Ok(())

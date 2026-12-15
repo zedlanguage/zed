@@ -6,10 +6,14 @@
 
 mod parse;
 
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use crate::iter_drop::ResourceFinalizerRegistry;
-use crate::persist_store::{PersistConfig, PersistStore, PersistTxn, RecoveryMode};
+use crate::persist_store::{
+    PersistConfig, PersistStore, PersistTxn, RecoveryMode, StoreOpenCapError,
+};
+use crate::port_cap::{PortCaps, pre_canonicalize_grants};
 
 pub use self::parse::{
     StoreSymTable, ZST1_MAGIC, parse_migration_plan_spec, parse_versioned_schema_spec,
@@ -76,6 +80,8 @@ pub enum StoreAtomKind {
     Collision,
     /// `#ioError`
     IoError,
+    /// `#permissionDenied`
+    PermissionDenied,
     /// `#contractMismatch`
     ContractMismatch,
     /// `#invalid`
@@ -123,6 +129,7 @@ impl Drop for PersistStoreRegistry {
 #[derive(Default)]
 pub struct PersistStoreRegistry {
     stores: Vec<Option<ManagedStore>>,
+    pinned_write_grants: Option<(BTreeSet<String>, Vec<PathBuf>)>,
 }
 
 impl std::fmt::Debug for PersistStoreRegistry {
@@ -138,18 +145,44 @@ impl PersistStoreRegistry {
     /// Creates an empty store registry.
     #[must_use]
     pub const fn new() -> Self {
-        Self { stores: Vec::new() }
+        Self {
+            stores: Vec::new(),
+            pinned_write_grants: None,
+        }
     }
 
-    /// Executes one persistent store operation against this registry.
+    /// Executes one persistent store operation against this registry without a
+    /// [`PortCaps`] sandbox restriction (for host-internal callers).
     pub fn execute(
         &mut self,
         op: PersistOpCode,
         syms: &StoreSymTable,
         args: &[RtStoreVal],
     ) -> RtStoreVal {
+        self.execute_inner(op, syms, args, None)
+    }
+
+    /// Executes one persistent store operation while enforcing [`PortCaps`]
+    /// write-grant confinement (`None` denies all file-backed store opens).
+    pub fn execute_with_caps(
+        &mut self,
+        op: PersistOpCode,
+        syms: &StoreSymTable,
+        args: &[RtStoreVal],
+        caps: Option<&PortCaps>,
+    ) -> RtStoreVal {
+        self.execute_inner(op, syms, args, Some(caps))
+    }
+
+    fn execute_inner(
+        &mut self,
+        op: PersistOpCode,
+        syms: &StoreSymTable,
+        args: &[RtStoreVal],
+        enforced_caps: Option<Option<&PortCaps>>,
+    ) -> RtStoreVal {
         match op {
-            PersistOpCode::Open => self.op_open(args),
+            PersistOpCode::Open => self.op_open(args, enforced_caps),
             PersistOpCode::Begin => self.op_begin(args),
             PersistOpCode::Put => self.op_put(syms, args),
             PersistOpCode::Delete => self.op_delete(args),
@@ -163,7 +196,11 @@ impl PersistStoreRegistry {
         }
     }
 
-    fn op_open(&mut self, args: &[RtStoreVal]) -> RtStoreVal {
+    fn op_open(
+        &mut self,
+        args: &[RtStoreVal],
+        enforced_caps: Option<Option<&PortCaps>>,
+    ) -> RtStoreVal {
         let [RtStoreVal::Str(schema_spec), RtStoreVal::Str(path)] = args else {
             return RtStoreVal::Atom(StoreAtomKind::Invalid);
         };
@@ -171,20 +208,36 @@ impl PersistStoreRegistry {
             Ok(s) => s,
             Err(e) => return map_persist_err(&e),
         };
-        let open_res = if path.is_empty() || path == ":memory:" {
-            PersistStore::open_memory(schema, PersistConfig::default())
-        } else if let Some(dir_str) = path.strip_prefix("recover:") {
-            let cfg = PersistConfig {
-                recovery_mode: RecoveryMode::TruncateTornTail,
-                ..PersistConfig::default()
-            };
-            PersistStore::open_file(Path::new(dir_str), schema, cfg)
+        let store = if path.is_empty() || path == ":memory:" {
+            match PersistStore::open_memory(schema, PersistConfig::default()) {
+                Ok(s) => s,
+                Err(e) => return map_persist_err(&e),
+            }
         } else {
-            PersistStore::open_file(Path::new(path), schema, PersistConfig::default())
-        };
-        let store = match open_res {
-            Ok(s) => s,
-            Err(e) => return map_persist_err(&e),
+            let (raw_dir, cfg) = match path.strip_prefix("recover:") {
+                Some(dir_str) => (
+                    dir_str,
+                    PersistConfig {
+                        recovery_mode: RecoveryMode::TruncateTornTail,
+                        ..PersistConfig::default()
+                    },
+                ),
+                None => (path.as_str(), PersistConfig::default()),
+            };
+            match enforced_caps {
+                Some(None) => return RtStoreVal::Atom(StoreAtomKind::PermissionDenied),
+                Some(Some(caps)) => match self.open_sandboxed(raw_dir, caps, schema, cfg) {
+                    Ok(s) => s,
+                    Err(StoreOpenCapError::PermissionDenied) => {
+                        return RtStoreVal::Atom(StoreAtomKind::PermissionDenied);
+                    }
+                    Err(StoreOpenCapError::Persist(e)) => return map_persist_err(&e),
+                },
+                None => match PersistStore::open_file(Path::new(raw_dir), schema, cfg) {
+                    Ok(s) => s,
+                    Err(e) => return map_persist_err(&e),
+                },
+            }
         };
         let slot = self.alloc_store(ManagedStore {
             store,
@@ -192,6 +245,28 @@ impl PersistStoreRegistry {
             txns: Vec::new(),
         });
         RtStoreVal::Int(slot as i64)
+    }
+
+    fn open_sandboxed(
+        &mut self,
+        raw_dir: &str,
+        caps: &PortCaps,
+        schema: crate::persist_store::VersionedSchema,
+        cfg: PersistConfig,
+    ) -> Result<PersistStore, StoreOpenCapError> {
+        if self
+            .pinned_write_grants
+            .as_ref()
+            .is_none_or(|(set, _)| set != &caps.write_paths)
+        {
+            let roots = pre_canonicalize_grants(&caps.write_paths);
+            self.pinned_write_grants = Some((caps.write_paths.clone(), roots));
+        }
+        let roots = self
+            .pinned_write_grants
+            .as_ref()
+            .map_or(&[][..], |(_, r)| r.as_slice());
+        PersistStore::open_file_sandboxed(raw_dir, caps, roots, schema, cfg)
     }
 
     fn op_begin(&mut self, args: &[RtStoreVal]) -> RtStoreVal {

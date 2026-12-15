@@ -1,5 +1,7 @@
 //! Strictly iterative ZIR type equality, constant zero/one, and atom-union predicates.
 //!
+//! Mirrors: crates/zed-opt/src/ad_opt/cleanup_pred.rs
+//!
 //! Mirrors: crates/zed-opt/src/ad_opt/cleanup.rs (`same_edge_type`, `is_const_zero`, `is_const_one`,
 //! `any_atom_union`, and `has_atom_union`), delegating structural `ZirType` equality and atom-union traversal
 //! directly to live `zir.ad_jvp.shared_ty` and `zir.ad_jvp.shared`.
