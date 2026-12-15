@@ -30,6 +30,14 @@ fn all_funcs_cryptosafe(m: &ZirModule) -> bool {
     if m.cryptosafe_funcs.len() < n {
         return false;
     }
+    if m.cryptosafe_funcs.len() == n
+        && m.cryptosafe_funcs
+            .iter()
+            .enumerate()
+            .all(|(i, fid)| fid.0 as usize == i)
+    {
+        return true;
+    }
     let mut covered = vec![false; n];
     let mut count = 0usize;
     for &fid in &m.cryptosafe_funcs {

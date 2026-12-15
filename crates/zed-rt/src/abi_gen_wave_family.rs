@@ -239,13 +239,21 @@ unsafe fn exec_family_dispatch(
         (args.flags & WF_FAM_HAS_B_DEFAULT) != 0,
         args.b_default,
     )?;
-    let mut left_col = Vec::with_capacity(m + 1);
-    left_col.push(top_row[0]);
-    for i in 1..=m {
+    const STACK_LEFT_COL: usize = 512;
+    let mut stack_left = [0i64; STACK_LEFT_COL];
+    let mut heap_left = Vec::new();
+    let left_col: &mut [i64] = if m < STACK_LEFT_COL {
+        &mut stack_left[..=m]
+    } else {
+        heap_left.resize(m + 1, 0);
+        &mut heap_left
+    };
+    left_col[0] = top_row[0];
+    for (i, slot) in left_col.iter_mut().enumerate().skip(1) {
         // SAFETY: `col0_fn` is a pure compiled Cranelift callback reading `extras_ptr[0..extras_len]`.
-        left_col.push(unsafe { (args.col0_fn)(i as i64, args.extras_ptr) });
+        *slot = unsafe { (args.col0_fn)(i as i64, args.extras_ptr) };
     }
-    if (args.flags & WF_FAM_UNBOXED_PROVEN) == 0 && !check_unproven_bounds(m, n, top_row, &left_col)
+    if (args.flags & WF_FAM_UNBOXED_PROVEN) == 0 && !check_unproven_bounds(m, n, top_row, left_col)
     {
         return None;
     }

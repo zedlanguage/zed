@@ -7,7 +7,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
 use std::error::Error;
 use std::fmt::Write as _;
 
@@ -245,27 +244,24 @@ main() -> (int, int) = run_pair(4);
     )?;
     let sym = unit.interner.get("run_pair").ok_or("missing run_pair")?;
 
-    let rep = check_scaling(
+    let rep = check_scaling_fresh(
         "r4_reuse_fuse_inplace_tuple_loop_1k_to_8k",
         1_000,
         3,
-        |n| {
-            RefCell::new(ReuseLoopFixture {
-                n: n as i64,
-                ctx: RtContext::default(),
-                produced: Vec::with_capacity(8),
-            })
+        |n| ReuseLoopFixture {
+            n: n as i64,
+            ctx: RtContext::default(),
+            produced: Vec::with_capacity(2),
         },
-        |cell| {
-            let mut g = cell.borrow_mut();
-            let ReuseLoopFixture { n, ctx, produced } = &mut *g;
-            let arg = OwnedWord::int(black_box(*n));
+        |mut fix| {
+            let arg = OwnedWord::int(black_box(fix.n));
             let out = jit
-                .call_by_name_owned(sym, ctx, &[&arg])
+                .call_by_name_owned(sym, &mut fix.ctx, &[&arg])
                 .expect("run_pair JIT call");
-            assert!(ctx.heap.stats().total_reuses >= (*n as u64).saturating_sub(2));
-            produced.push(out);
-            black_box(produced.len())
+            assert!(fix.ctx.heap.stats().total_reuses >= (fix.n as u64).saturating_sub(2));
+            fix.produced.push(out);
+            let len = fix.produced.len();
+            (fix, black_box(len))
         },
     )?;
     // 1x -> 8x iterations run in linear work (`<= 9.0x`), while heap allocation stays O(1)

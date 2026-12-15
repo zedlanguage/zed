@@ -566,21 +566,19 @@ fn r4_corpus_hardware_pmu_scaling_suite() -> BenchRes {
 
     // 3. 100k-scale Cranelift-JIT `RecDeforest`-fused `Theta` constant-stack fold (`12_500 -> 100_000`).
     let (fused_jit, fused_entry) = build_fused_deforest_jit()?;
-    let r_jit_100k = check_scaling(
+    let r_jit_100k = check_scaling_fresh(
         "r4_corpus_100k_fused_rec_deforest_jit_on",
         12_500,
         3,
-        |n| RefCell::new((n as i64, RtContext::default())),
-        |cell| {
-            let mut g = cell.borrow_mut();
-            let (n, ctx) = &mut *g;
-            let arg = OwnedWord::int(*n);
+        |n| (n as i64, RtContext::default()),
+        |(n, mut ctx)| {
+            let arg = OwnedWord::int(n);
             let out = fused_jit
-                .call_func_owned(fused_entry, ctx, &[&arg])
+                .call_func_owned(fused_entry, &mut ctx, &[&arg])
                 .expect("100k fused JIT call");
             let val = out.as_int().expect("scalar int result");
             assert_eq!(ctx.heap.live_objects(), 0);
-            val
+            (ctx, val)
         },
     )?;
     assert_report(

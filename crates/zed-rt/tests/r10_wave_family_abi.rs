@@ -354,3 +354,26 @@ fn abi_gen_wave_null_and_invalid_input_guards() {
         );
     }
 }
+
+#[test]
+fn wave_family_abi_large_m_heap_left_col_fallback() -> Result<(), Box<dyn Error>> {
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let row0 = ctx.heap.alloc_flat_i64(&[0, 1, 2, 3, 4], 5)?;
+    let scratch = ctx.heap.alloc_flat_i64(&[0, 0, 0, 0, 0], 5)?;
+    let mut out_row = Word::unit();
+    let mut out_col = Word::unit();
+    let mut args = base_args(
+        row0,
+        scratch,
+        Word::unit(),
+        &raw mut out_row,
+        &raw mut out_col,
+    );
+    args.m = 512;
+    args.n = 4;
+    assert_eq!(run_abi(&mut ctx, &args), 0);
+    release_raw(&mut ctx, out_row)?;
+    release_raw(&mut ctx, row0)?;
+    assert_eq!(ctx.heap.live_objects(), 0);
+    Ok(())
+}
