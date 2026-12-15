@@ -150,17 +150,15 @@ fn wrap_span_repair(
     prefix: &str,
     suffix: &str,
 ) -> SyntaxRepair {
-    let open = Span::new(span.file, span.start, span.start);
-    let close = Span::new(span.file, span.end, span.end);
     SyntaxRepair {
         title: title.into(),
         edits: vec![
             SyntaxEdit {
-                span: open,
+                span: Span::new(span.file, span.start, span.start),
                 replacement: prefix.to_owned(),
             },
             SyntaxEdit {
-                span: close,
+                span: Span::new(span.file, span.end, span.end),
                 replacement: suffix.to_owned(),
             },
         ],
@@ -330,7 +328,10 @@ fn hygiene_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
             "E_LEX_SOURCE_TOO_LARGE",
             err,
             *span,
-            format!("file is {len} bytes (maximum is {} bytes)", u32::MAX),
+            format!(
+                "file is {len} bytes (maximum is {} bytes)",
+                zed_span::MAX_SOURCE_LEN
+            ),
             Some("split oversized source files into smaller modules"),
             Vec::new(),
         ),
@@ -367,16 +368,11 @@ fn unexpected_token_diag(
 fn lex_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
     match err {
         SyntaxError::UnterminatedString { repair, span } => {
+            let at = Span::new(span.file, span.end, span.end);
             let repairs = repair
-                .as_ref()
-                .map(|c| {
-                    vec![SyntaxRepair::single(
-                        format!("insert closing `{c}`"),
-                        Span::new(span.file, span.end, span.end),
-                        c,
-                    )]
-                })
-                .unwrap_or_default();
+                .iter()
+                .map(|c| SyntaxRepair::single(format!("insert closing `{c}`"), at, c))
+                .collect();
             primary_err(
                 "E_LEX_UNTERMINATED_STRING",
                 err,
@@ -395,9 +391,11 @@ fn lex_error_to_diag(err: &SyntaxError) -> SyntaxDiag {
             err,
             *span,
             *reason,
-            Some(
-                "every non-blank line outside interpolation holes in a dedented `\"\"\"...\"\"\"` literal must start with the closing delimiter's exact whitespace prefix",
-            ),
+            Some(concat!(
+                "every non-blank line outside interpolation holes in a dedented ",
+                "`\"\"\"...\"\"\"` literal must start with the closing delimiter's ",
+                "exact whitespace prefix",
+            )),
             Vec::new(),
         ),
         SyntaxError::InvalidEscape { reason, span } => primary_err(
@@ -441,11 +439,10 @@ fn unterminated_comment_diag(err: &SyntaxError, unclosed_depth: u32, span: Span)
             at,
             " */",
         )],
-        d => vec![SyntaxRepair::single(
-            format!("close {d} nested block comments with `*/`"),
-            at,
-            " */".repeat(d as usize),
-        )],
+        d => {
+            let title = format!("close {d} nested block comments with `*/`");
+            vec![SyntaxRepair::single(title, at, " */".repeat(d as usize))]
+        }
     };
     primary_err(
         "E_LEX_UNTERMINATED_COMMENT",
@@ -475,9 +472,10 @@ fn invalid_number_diag(
         err,
         span,
         reason,
-        Some(
-            "decimal numbers forbid leading zeros; float suffixes (`f16`, `bf16`, `f32`, `f64`) require a decimal point or exponent",
-        ),
+        Some(concat!(
+            "decimal numbers forbid leading zeros; float suffixes (`f16`, `bf16`, ",
+            "`f32`, `f64`) require a decimal point or exponent",
+        )),
         repairs,
     )
 }
@@ -487,11 +485,7 @@ fn invalid_number_diag(
 #[must_use]
 pub fn syntax_errors_to_diags(errors: &[SyntaxError]) -> Vec<SyntaxDiag> {
     let mut diags: Vec<SyntaxDiag> = errors.iter().map(syntax_error_to_diag).collect();
-    diags.sort_by(|a, b| {
-        a.primary_span()
-            .cmp(&b.primary_span())
-            .then_with(|| a.cmp(b))
-    });
+    diags.sort_by(|a, b| a.primary_span().cmp(&b.primary_span()).then(a.cmp(b)));
     diags.dedup();
     diags
 }

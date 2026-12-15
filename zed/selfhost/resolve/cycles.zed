@@ -7,7 +7,8 @@
 import resolve.cycles_sort.{
   CycleEdge,
   ImportCycleReport,
-  format_dotted_path,
+  cmp_path_segs,
+  resolve_path_segs,
   sort_cycle_edges,
   sort_cycle_reports,
 };
@@ -51,16 +52,16 @@ local unit_path(graph: UnitGraph, uid: UnitId) -> [SymId] = match unit_graph_get
 /// Triple `(adj, dotted_names, digraph)`.
 local build_cycle_adjacency(graph: UnitGraph, interner: StringInterner) -> (
   [[CycleEdge]],
-  [Utf8String],
+  [[Utf8String]],
   DiGraph,
 ) {
   n = graph.units.len;
-  // Render each unit's dotted name for tie-breaking.
+  // Resolve each unit's segment vector for lexicographic tie-breaking.
   names = loop u {
-    initial .out: [Utf8String] = [];
+    initial .out: [[Utf8String]] = [];
     while u < n;
     info = graph.units[u] else #outOfBounds -> dummy_unit_info();
-    out' = out.push(format_dotted_path(info.path, interner));
+    out' = out.push(resolve_path_segs(info.path, interner));
   }.out;
   // Build each unit's sorted outgoing edge list and feed it to the graph builder.
   built = loop u {
@@ -314,9 +315,10 @@ canonical_import_cycles(graph: UnitGraph, interner: StringInterner) -> [ImportCy
           while j < comp.len;
           idx = get_int(comp, j, 0);
           st' = set_int_at(st, idx, stamp);
-          n_idx = names[idx] else #outOfBounds -> "";
-          n_best = names[best] else #outOfBounds -> "";
-          if n_idx < n_best {
+          empty_segs: [Utf8String] = [];
+          n_idx = names[idx] else #outOfBounds -> empty_segs;
+          n_best = names[best] else #outOfBounds -> empty_segs;
+          if cmp_path_segs(n_idx, n_best) < 0 {
             best' = idx;
           };
         };

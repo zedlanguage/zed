@@ -65,7 +65,7 @@ fn apply_capability_grant_and_manifest_limits_cover_all_branches() {
     );
     assert!(caps_log_port.log);
 
-    // Files on nonexistent path hits canonicalize fallback closure; empty path hits allow_read/write Err branches.
+    // Files on nonexistent path hits canonicalize fallback; empty path hits allow_read/write Err.
     caps_main = apply_capability_grant(
         caps_main,
         &Capability::Port("Files".to_owned()),
@@ -223,7 +223,7 @@ fn build_mock_port_host_and_spec_lines_cover_all_ok_and_error_paths() {
         .is_err()
     );
 
-    // Valid spec file with comments, blank lines, stdin, clock, file, proc (exit 0, exit 7, invalid exit 999).
+    // Valid spec file with comments, blank lines, stdin, clock, file, proc (exit 0, 7, and invalid 999).
     let tmp_path = std::env::temp_dir().join(format!(
         "zed_mock_spec_cov_{}_{}.txt",
         std::process::id(),
@@ -289,4 +289,98 @@ fn audit_foreign_native_library_covers_manifest_waiver_and_missing_path() {
         None,
     );
     assert!(err.is_err());
+}
+
+#[test]
+fn process_grant_blocks_cat_exfiltration_and_files_grant_protects_manifest_and_pins() {
+    use zed_rt::{PortError, StdPortHost};
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "zed_mcap_sec_{}_{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&tmp_root).expect("create root");
+    let secret_file = tmp_root.join("outside_secret.txt");
+    fs::write(&secret_file, b"top-secret").expect("write secret");
+
+    // 1. `port(Process)` without `port(Files)` must NEVER allow `/bin/cat` or `/usr/bin/cat`.
+    let mut proc_manifest = PackageManifest::default();
+    proc_manifest.grants.push(GrantEntry {
+        target: vec!["app".to_owned()],
+        capabilities: BTreeSet::from([Capability::Port("Process".to_owned())]),
+        span: Span::synthetic(),
+    });
+    let proc_pol =
+        derive_manifest_runtime_policy(&proc_manifest, &[vec!["app".to_owned()]], &tmp_root);
+    assert!(
+        proc_pol
+            .port_caps
+            .check_proc_spawn("/bin/echo", &[])
+            .is_ok()
+    );
+    assert!(
+        proc_pol
+            .port_caps
+            .check_proc_spawn("/bin/cat", &[])
+            .is_err()
+    );
+    assert!(
+        proc_pol
+            .port_caps
+            .check_proc_spawn("/usr/bin/cat", &[])
+            .is_err()
+    );
+    let mut proc_host = StdPortHost::new(proc_pol.port_caps);
+    assert!(matches!(
+        proc_host.proc_run("/bin/cat", &[secret_file.display().to_string()], None),
+        Err(PortError::PermissionDenied { .. })
+    ));
+
+    // 2. `port(Files)` allows package data writes, while protecting `zed.manifest` and `zed.pins`.
+    let mut files_manifest = PackageManifest::default();
+    files_manifest.grants.push(GrantEntry {
+        target: vec!["app".to_owned()],
+        capabilities: BTreeSet::from([Capability::Port("Files".to_owned())]),
+        span: Span::synthetic(),
+    });
+    let files_pol =
+        derive_manifest_runtime_policy(&files_manifest, &[vec!["app".to_owned()]], &tmp_root);
+    let data_path = tmp_root.join("output.txt");
+    let manifest_path = tmp_root.join("zed.manifest");
+    let pins_path = tmp_root.join("zed.pins");
+    fs::write(&manifest_path, b"version = \"0.1.0\";\n").expect("seed manifest");
+    fs::write(&pins_path, b"").expect("seed pins");
+    let mut fs_host = StdPortHost::new(files_pol.port_caps.clone());
+    fs_host
+        .file_write(&data_path.display().to_string(), b"ok")
+        .expect("ordinary package file write allowed");
+    assert!(matches!(
+        files_pol
+            .port_caps
+            .check_write_path(&manifest_path.display().to_string()),
+        Err(PortError::PermissionDenied { .. })
+    ));
+    assert!(matches!(
+        fs_host.file_write(&manifest_path.display().to_string(), b"tampered"),
+        Err(PortError::PermissionDenied { .. })
+    ));
+    assert!(matches!(
+        fs_host.file_write(&pins_path.display().to_string(), b"tampered"),
+        Err(PortError::PermissionDenied { .. })
+    ));
+    #[cfg(unix)]
+    {
+        let alias = tmp_root.join("sneaky.txt");
+        std::os::unix::fs::symlink(&manifest_path, &alias).expect("symlink manifest");
+        assert!(matches!(
+            fs_host.file_write(&alias.display().to_string(), b"tampered"),
+            Err(PortError::PermissionDenied { .. })
+        ));
+    }
+    assert_eq!(
+        fs::read(&manifest_path).expect("read manifest"),
+        b"version = \"0.1.0\";\n"
+    );
+    let _ = fs::remove_dir_all(&tmp_root);
 }

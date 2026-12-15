@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
+
 use zed_hash::FastHashSet;
 use zed_opt::rpc_cut::check_contract_handshake;
 use zed_rt::ResourceFinalizerRegistry;
@@ -57,8 +59,11 @@ pub struct RpcLoopbackBus<'a> {
     next_client_nonce: u64,
     last_server_rx_nonce: u64,
     last_client_rx_nonce: u64,
+    pending_client_nonces: BTreeSet<u64>,
     stats: RpcBusStats,
 }
+
+const MAX_PENDING_CLIENT_NONCES: usize = 1024;
 
 impl<'a> RpcLoopbackBus<'a> {
     /// Creates a loopback transport whose client and server both pin `plan.wire_schema_digest`
@@ -80,6 +85,7 @@ impl<'a> RpcLoopbackBus<'a> {
             next_client_nonce: 1,
             last_server_rx_nonce: 0,
             last_client_rx_nonce: 0,
+            pending_client_nonces: BTreeSet::new(),
             stats: RpcBusStats::default(),
         }
     }
@@ -150,6 +156,10 @@ impl<'a> RpcLoopbackBus<'a> {
             payload: canonical,
         };
         let wire = encode_wire_frame(&frame)?;
+        if self.pending_client_nonces.len() >= MAX_PENDING_CLIENT_NONCES {
+            let _ = self.pending_client_nonces.pop_first();
+        }
+        self.pending_client_nonces.insert(nonce);
         self.stats.frames_sent = self.stats.frames_sent.saturating_add(1);
         self.stats.wire_bytes_sent = self.stats.wire_bytes_sent.saturating_add(wire.len() as u64);
         Ok(wire)
@@ -275,6 +285,7 @@ impl<'a> RpcLoopbackBus<'a> {
                 }
             };
         self.last_client_rx_nonce = nonce;
+        self.pending_client_nonces.retain(|&n| n > nonce);
         self.stats.frames_received = self.stats.frames_received.saturating_add(1);
         self.stats.wire_bytes_received = self
             .stats
@@ -310,7 +321,10 @@ impl<'a> RpcLoopbackBus<'a> {
                 detail: "response payload exceeded max_payload_bytes".to_owned(),
             });
         }
-        if hdr.nonce == 0 || hdr.nonce <= self.last_client_rx_nonce {
+        if hdr.nonce == 0
+            || hdr.nonce <= self.last_client_rx_nonce
+            || !self.pending_client_nonces.contains(&hdr.nonce)
+        {
             return Err(RpcSplitError::ReplayDetected {
                 expected_gt: self.last_client_rx_nonce,
                 actual: hdr.nonce,

@@ -127,9 +127,9 @@ fn load_compat_units(spec: &str) -> Result<BTreeMap<String, String>, DriverError
     if path.is_dir() {
         return collect_dir_zed_files(path);
     }
-    if spec.contains(':') {
+    if !spec.starts_with('-') && spec.contains(':') {
         let out = Command::new("git")
-            .args(["show", spec])
+            .args(["show", "--end-of-options", spec])
             .output()
             .map_err(io_err)?;
         if out.status.success() {
@@ -224,3 +224,7 @@ pub fn render_compat_diff_plain(rep: &CompatDiffReport) -> String {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "compat_diff_tests.rs"]
+mod tests;

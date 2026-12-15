@@ -43,6 +43,7 @@ import driver.workspace_fs.{
   apply_non_overlapping_edits,
   find_ident_offset,
   resolve_unit_file,
+  resolve_user_lock_dir,
   unit_path_from_file,
 };
 
@@ -51,6 +52,8 @@ import driver.workspace_loader.{
   load_virtual_workspace,
   loaded_workspace_has_errors,
   package_config_default,
+  precheck_tampered_dep_bytes,
+  should_hash_dep_bytes,
 };
 
 import hash.digest.{digest_zero};
@@ -175,6 +178,12 @@ local probe_ws_modules() -> bool {
     false,
   );
   up_ok = match unit_path_from_file("/pkg", "/pkg/a/b.zed") { #ok(segs) -> segs.len == 2, #err(_) -> false };
+  lk_ok = resolve_user_lock_dir("/run/user/1000", "", "", "/tmp", "1000") == "/run/user/1000/zedc-locks"
+    && resolve_user_lock_dir("", "", "", "/tmp", "1000") == "/tmp/zedc-locks-1000";
+  lazy_ok = !should_hash_dep_bytes(#none, false)
+    && should_hash_dep_bytes(#none, true)
+    && should_hash_dep_bytes(#some(""), false)
+    && precheck_tampered_dep_bytes(#none, FileId(raw: 10001), Map()).len == 0;
   _ = (
     check_reserved_decl_names([("__zed_bad", span_synthetic())], false, diag_bag_new()),
     missing_manifest_doc("a.b", span_synthetic()),
@@ -183,7 +192,7 @@ local probe_ws_modules() -> bool {
     apply_erased_decl_spans([(2, 5)], []),
     resolve_unit_file("/pkg", ["a", "b"]),
   );
-  at_ok && up_ok && !loaded_workspace_has_errors(ws)
+  at_ok && up_ok && lk_ok && lazy_ok && !loaded_workspace_has_errors(ws)
 }
 
 /// Full reachability probe touching all 11 `unit_link*` and `workspace_*` modules.

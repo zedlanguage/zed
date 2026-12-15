@@ -62,7 +62,7 @@ pub fn canonical_import_cycles(
     if n == 0 {
         return Vec::new();
     }
-    let (adj, dotted_names, digraph) = build_cycle_adjacency(graph, interner);
+    let (adj, resolved_paths, digraph) = build_cycle_adjacency(graph, interner);
     let mut reports = collect_self_imports(graph, &adj);
 
     let scc = tarjan_scc(&digraph);
@@ -81,7 +81,7 @@ pub fn canonical_import_cycles(
         for &node in comp {
             let idx = node.index();
             scc_stamp[idx] = stamp;
-            if dotted_names[idx] < dotted_names[start] {
+            if resolved_paths[idx] < resolved_paths[start] {
                 start = idx;
             }
         }
@@ -100,29 +100,37 @@ pub fn canonical_import_cycles(
         }
     }
 
+    let empty_segs: &[&str] = &[];
     reports.sort_by(|a, b| {
         let ka = a
             .cycle
             .first()
-            .map_or("", |u| dotted_names[u.index()].as_str());
+            .map_or(empty_segs, |u| resolved_paths[u.index()].as_slice());
         let kb = b
             .cycle
             .first()
-            .map_or("", |u| dotted_names[u.index()].as_str());
+            .map_or(empty_segs, |u| resolved_paths[u.index()].as_slice());
         (ka, !a.is_self_import).cmp(&(kb, !b.is_self_import))
     });
     reports
 }
 
-type CycleAdjacency = (Vec<Vec<(UnitId, Span)>>, Vec<String>, zed_ds::DiGraph);
+type CycleAdjacency<'a> = (Vec<Vec<(UnitId, Span)>>, Vec<Vec<&'a str>>, zed_ds::DiGraph);
 
-fn build_cycle_adjacency(graph: &UnitGraph, interner: &StringInterner) -> CycleAdjacency {
+fn build_cycle_adjacency<'a>(
+    graph: &UnitGraph,
+    interner: &'a StringInterner,
+) -> CycleAdjacency<'a> {
     let n = graph.len();
     let mut adj: Vec<Vec<(UnitId, Span)>> = vec![Vec::new(); n];
-    let mut dotted_names: Vec<String> = vec![String::new(); n];
+    let mut resolved_paths: Vec<Vec<&'a str>> = vec![Vec::new(); n];
     let mut builder = DiGraphBuilder::with_nodes(n);
     for (uid, info) in graph.iter() {
-        dotted_names[uid.index()] = format_dotted_path(&info.path, interner);
+        resolved_paths[uid.index()] = info
+            .path
+            .iter()
+            .map(|&sym| interner.resolve(sym).unwrap_or("<unknown>"))
+            .collect();
     }
     for (uid, info) in graph.iter() {
         let u = uid.index();
@@ -132,13 +140,14 @@ fn build_cycle_adjacency(graph: &UnitGraph, interner: &StringInterner) -> CycleA
             }
         }
         adj[u].sort_by(|&(d1, s1), &(d2, s2)| {
-            (dotted_names[d1.index()].as_str(), s1).cmp(&(dotted_names[d2.index()].as_str(), s2))
+            (resolved_paths[d1.index()].as_slice(), s1)
+                .cmp(&(resolved_paths[d2.index()].as_slice(), s2))
         });
         for &(dep_id, _) in &adj[u] {
             builder.add_edge(NodeId(uid.0), NodeId(dep_id.0));
         }
     }
-    (adj, dotted_names, builder.build())
+    (adj, resolved_paths, builder.build())
 }
 
 fn collect_self_imports(graph: &UnitGraph, adj: &[Vec<(UnitId, Span)>]) -> Vec<ImportCycleReport> {
@@ -229,3 +238,7 @@ fn shortest_scc_cycle(
 fn unit_path(graph: &UnitGraph, uid: UnitId) -> Vec<SymId> {
     graph.unit(uid).map_or_else(Vec::new, |u| u.path.clone())
 }
+
+#[cfg(test)]
+#[path = "cycles_tests.rs"]
+mod tests;

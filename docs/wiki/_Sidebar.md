@@ -11,8 +11,8 @@
 
 ### Links & Repositories
 
-- [zedlang.org (Playground)](https://zedlang.org/)
-- [Benchmarks](https://zedlang.org/benchmarks.html)
+- [zedpl.org (Playground)](https://zedpl.org/)
+- [Benchmarks](https://zedpl.org/benchmarks.html)
 - [Language Spec (`design/`)](https://github.com/ZedPL/zedc/blob/main/design/README.md)
 - [Authoring Prompt](https://github.com/ZedPL/zedc/blob/main/design/ZED_AUTHORING_PROMPT.md)
 - [`ZedPL/zedc`](https://github.com/ZedPL/zedc)

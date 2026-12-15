@@ -3,7 +3,7 @@
 This document defines the exact transition from the Rust-hosted bootstrap workflows in `.github/workflows/` to a 100% Cargo-free, pure-Zed continuous integration and release pipeline after retiring `crates/`.
 
 - **Repository:** https://github.com/ZedPL/zedc
-- **Documentation:** https://zedlang.org/
+- **Documentation:** https://zedpl.org/
 - **Pinned Rust stage0 bootstrap anchor:** tag `rust-bootstrap-v0.1` (`96d04e55267b5d28ba0c5eeb716d9fdf40fb6660`)
 
 ## 1. Audit of Remaining Cargo / Rust References in `.github/workflows/`
