@@ -1,0 +1,17 @@
+//! Direct state-to-state CFG threading and dispatch fallback for state-machine `Theta` loops.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_theta_thread.rs
+
+/// Target block routing decision for a state-machine transition (`SmThreadTarget`).
+type SmThreadTarget = #directState(int) | #dispatchFallback;
+
+/// Resolves a transition to [next_state] against a threaded state table of [state_count] states.
+///
+/// ## Params
+/// - [next_state]: Constant next-state integer, or `-1` when dynamic.
+/// - [state_count]: Number of states in the threaded dispatch table.
+///
+/// ## Returns
+/// `#directState(next_state)` when statically in range, otherwise `#dispatchFallback`.
+resolve_sm_thread_target(next_state: int, state_count: int) -> SmThreadTarget = if next_state >= 0
+  && next_state < state_count { #directState(next_state) } else { #dispatchFallback };

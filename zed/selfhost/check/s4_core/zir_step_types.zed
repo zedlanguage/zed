@@ -1,5 +1,5 @@
 //! Worklist payload records shared by `lower_expr_step`, `lower_expr_ctrl`, `lower_expr_else`,
-//! `lower_par_bool`, `lower_reduce`, and `lower_call_args`.
+//! `lower_par_bool`, `lower_reduce`, `lower_call_args`, and `lower_discard`.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_expr_step.rs (state records).
 
@@ -8,6 +8,8 @@ import intern.interner.{SymId};
 import resolve.model.{DefId};
 
 import span.types.{Span};
+
+import syntax.ast.decl_annot.{BindTarget};
 
 import syntax.ast.expr_ops.{ElseArm, MatchArm, ParBoolOp, Param};
 
@@ -26,6 +28,8 @@ import zir.ir_ops as zops;
 import zir.ir_ops.{OptRegionId};
 
 import check.elab.{ArgSource};
+
+import check.elab.block_plan.{BlockStmtSlice};
 
 import check.elab.lower_cast.{PreludeCastKind};
 
@@ -145,3 +149,24 @@ struct ZirCallArgsState {
   ret_fact: EdgeFact,
   span: Span,
 }
+
+/// Worklist step frames owned by fallible discard-guard ZIR lowering (`design/06-04` Inv. 18).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_discard.rs::DiscardGuardStep`.
+type DiscardGuardStep = #afterValue(
+  [BindTarget],
+  [int] | #none,
+  BlockStmtSlice,
+  ExprId | #none,
+  EdgeFact,
+  Span,
+  Span,
+)
+  | #finish(
+    RegionId,
+    RegionId,
+    [(RegionId, ValueId, RegionId, RegionId, ValueId)],
+    ScopeMark,
+    EdgeFact,
+    Span,
+  );

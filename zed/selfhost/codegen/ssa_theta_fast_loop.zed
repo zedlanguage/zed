@@ -1,0 +1,30 @@
+//! Preheader-unswitched zero-call fast-path `Theta` loop versioning (`Wave O21`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_theta_fast_loop.rs
+
+/// Preheader unswitching descriptor for a zero-call fast-path `Theta` loop (`ThetaFastLoopSpec`).
+///
+/// ## Fields
+/// - [hoisted_arrays]: Number of hoisted flat arrays guarded in the preheader.
+/// - [all_bounds_proven]: `true` when preheader BCE proves all in-loop accesses in bounds.
+/// - [has_calls_in_body]: `true` when the loop body invokes any external or recursive function.
+/// - [is_cryptosafe]: `true` when `@cryptosafe` forbids versioned fast-path branching.
+struct ThetaFastLoopSpec {
+  hoisted_arrays: int,
+  all_bounds_proven: bool,
+  has_calls_in_body: bool,
+  is_cryptosafe: bool,
+}
+
+/// Returns `true` when [s] can emit a preheader-unswitched zero-call fast loop version.
+///
+/// ## Params
+/// - [s]: Candidate [ThetaFastLoopSpec].
+///
+/// ## Returns
+/// `true` iff at least one flat array is hoisted, bounds are proven, body is call-free, and not
+/// `@cryptosafe`.
+can_version_theta_fast_loop(s: ThetaFastLoopSpec) -> bool = !s.is_cryptosafe
+  && !s.has_calls_in_body
+  && s.all_bounds_proven
+  && s.hoisted_arrays >= 1;

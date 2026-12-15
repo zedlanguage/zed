@@ -143,7 +143,7 @@ local is_nonfinite_builtin(name: Utf8String) -> bool = match name {
 /// - [err]: First invalidity message, or `#none`.
 local struct DomainScanState { stack: [AstTypeId], prod: int, saw_nom: bool, err: Utf8String | #none }
 
-/// Multiplies [st.prod] by [factor] and fails closed if the product exceeds [MAX_FINITE_DOMAIN_PROD].
+/// Multiplies `st.prod` by [factor] and fails closed if the product exceeds `MAX_FINITE_DOMAIN_PROD`.
 ///
 /// ## Params
 /// - [st]: Current scan state.

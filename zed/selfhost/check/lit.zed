@@ -5,6 +5,7 @@
 
 import check.lit.big_int.{parse_bytes_balanced};
 
+import check.numeric_family.{parse_extended_float_lexeme_bits};
 import check.s5b_core.env.{TypeEnv, env_is_subtype, env_push_diag};
 
 import diag.model.{diag_error};
@@ -91,16 +92,14 @@ local digit_value(b: int, radix: int) -> int {
 }
 
 /// Strips ASCII `_` (95) separator bytes from [raw].
-local strip_underscores(raw: Utf8String) -> [int] {
-  loop i {
-    initial .out: [int] = [];
-    while i < raw.byte_len;
-    b = raw.byte_at(i) else #outOfBounds -> 0;
-    if b != 95 {
-      out' = out.push(b);
-    };
-  }.out
-}
+local strip_underscores(raw: Utf8String) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < raw.byte_len;
+  b = raw.byte_at(i) else #outOfBounds -> 0;
+  if b != 95 {
+    out' = out.push(b);
+  };
+}.out;
 
 /// Parses a Zed integer literal lexeme (decimal, `0x`, `0o`, `0b`, `_` separators) into exact `int`.
 parse_int_lexeme(raw: Utf8String, neg: bool) -> int | #none {
@@ -301,16 +300,19 @@ parse_decimal_f64_bits(bs: [int], neg: bool) -> int | #none = match parse_decima
   (sign, mant, e10) -> decimal_to_kind_f64_bits(sign, mant, e10, #f64),
 };
 
-/// Parses a Zed floating-point literal lexeme (`1.5`, `1.5f32`, `1.5f16`, `1.5bf16`, `1.5f64`).
-parse_float_lexeme_bits(raw: Utf8String, neg: bool) -> (int, FloatKind) | #none {
-  bs = strip_underscores(raw);
-  (num_bs, explicit) = split_float_suffix_bytes(bs);
-  kind: FloatKind = match explicit { #none -> #f64, k -> k };
-  match parse_decimal_parts(num_bs, neg) {
-    #none -> #none,
-    (sign, mant, e10) -> (decimal_to_kind_f64_bits(sign, mant, e10, kind), kind),
-  }
-}
+/// Parses a Zed floating-point literal lexeme (`1.5`, `1.5f32`, `1.5f16`, `1.5bf16`, `1.5f64`, or extended).
+parse_float_lexeme_bits(raw: Utf8String, neg: bool) -> (int, FloatKind)
+  | #none = match parse_extended_float_lexeme_bits(raw, neg) {
+  #none -> {
+    (num_bs, explicit) = split_float_suffix_bytes(strip_underscores(raw));
+    kind: FloatKind = match explicit { #none -> #f64, k -> k };
+    match parse_decimal_parts(num_bs, neg) {
+      #none -> #none,
+      (sign, mant, e10) -> (decimal_to_kind_f64_bits(sign, mant, e10, kind), kind),
+    }
+  },
+  ext -> ext,
+};
 
 /// Converts canonical `f64` bits into target format raw bits for [kind].
 f64_bits_to_kind_bits(bits64: int, kind: FloatKind) -> int = match kind {
@@ -327,12 +329,11 @@ float_singleton_domain(bits64: int, kind: FloatKind) -> FloatDomain {
 }
 
 /// Interns a singleton float literal type with exact precision suffix handling.
-parse_float_singleton(arena: TypeArena, raw: Utf8String, neg: bool) -> ArenaId | #none {
-  match parse_float_lexeme_bits(raw, neg) {
-    #none -> #none,
-    (bits64, kind) -> arena_float(arena, float_singleton_domain(bits64, kind)),
-  }
-}
+parse_float_singleton(arena: TypeArena, raw: Utf8String, neg: bool) -> ArenaId
+  | #none = match parse_float_lexeme_bits(raw, neg) {
+  #none -> #none,
+  (bits64, kind) -> arena_float(arena, float_singleton_domain(bits64, kind)),
+};
 
 /// Interns the semantic acceptance type of a floating-point `match` literal pattern (`-0.0 == +0.0`).
 parse_float_pat_type(arena: TypeArena, raw: Utf8String, neg: bool) -> ArenaId | #none {

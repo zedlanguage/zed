@@ -1,0 +1,150 @@
+//! Extended Delta-Sync umbrella importing all 33 Wave O15/O21/Wavefront codegen mirrors.
+
+import codegen.jit_entry6.{jit_entry6_arity};
+
+import codegen.leaf_inline.{LARGE_MODULE_INLINE_CAP};
+
+import codegen.leaf_inline_restitute.{RESTITUTE_MASK_BITS};
+
+import codegen.proof_niche_pair.{NichedPairEligibility, can_promote_niched_pair};
+
+import codegen.rt_pair.{NICHED_PAIR_NODE_BYTES, niched_pair_field_offset};
+
+import codegen.rt_pair_shims.{pair_rt_symbol_specs};
+
+import codegen.ssa_coll_pair.{TUPLE_PAIR_FAST_MOD_CAP};
+
+import codegen.ssa_flat_mut_bce.{AffineBceKey, affine_bce_in_bounds};
+
+import codegen.ssa_flat_mut_licm.{MAX_HOISTED_MUT_ARRS};
+
+import codegen.ssa_gamma_fuse.{GammaFuseCandidate, can_fuse_adjacent_gammas};
+
+import codegen.ssa_loop_vec_par.{simd_vec_lanes};
+
+import codegen.ssa_loop_vec_par_ir.{plan_simd_strip};
+
+import codegen.ssa_lower_types.{lowered_module_summary_empty};
+
+import codegen.ssa_min_reassoc.{MinReassocPlan, can_reassociate_min_chain};
+
+import codegen.ssa_niche_pair.{NichedPtrLowerSpec, niched_ptr_op_is_zero_rc};
+
+import codegen.ssa_o15b_fast.{BorrowedTupleGetCandidate, can_elide_borrowed_tuple_get_rc};
+
+import codegen.ssa_o15b_push.{FastPushGuardSpec, can_emit_fast_theta_push};
+
+import codegen.ssa_prim_boxed_f64.{boxed_f64_op_returns_bool};
+
+import codegen.ssa_prim_f64.{CANON_F64_QNAN_BITS, canonicalize_f64_bits};
+
+import codegen.ssa_restitute_fwd.{RestituteFwdStubSpec, should_emit_restitute_fwd_stub};
+
+import codegen.ssa_select_boxed.{SelectBoxedSpec, can_lower_select_boxed_int};
+
+import codegen.ssa_str_licm.{MAX_HOISTED_STR_VIEWS};
+
+import codegen.ssa_theta_dispatch.{mut_flat_licm_max_params};
+
+import codegen.ssa_theta_fast_loop.{ThetaFastLoopSpec, can_version_theta_fast_loop};
+
+import codegen.ssa_theta_thread.{resolve_sm_thread_target};
+
+import codegen.wasm.closure.{wasm_closure_env_bytes};
+
+import codegen.wavefront_affine.{DEFAULT_AFFINE_WAVE_TILE};
+
+import codegen.wavefront_affine_ir.{WavefrontStripGeom, wavefront_strip_vec_steps};
+
+import codegen.wavefront_tiled.dispatch.{TiledWaveDispatchSpec, should_dispatch_tiled_wave2d};
+
+import codegen.wavefront_tiled.extract.{Wave2dExtractGuard, can_extract_wave2d_family};
+
+import codegen.wavefront_tiled.extract_body.{wave_body_op_is_assoc_comm};
+
+import codegen.wavefront_tiled.family_ir.{WaveFamilyIrLayout, wave_family_ring_bytes};
+
+import codegen.wavefront_tiled.unswitch.{TileBounds2d, tile_is_strictly_interior};
+
+/// Smoke-checks all 33 extended codegen mirrors in one pure call.
+///
+/// ## Returns
+/// `true` iff all 33 extended codegen mirror invariants hold.
+delta_sync_ext_smoke() -> bool = jit_entry6_arity() == 6
+  && LARGE_MODULE_INLINE_CAP == 64
+  && RESTITUTE_MASK_BITS == 64
+  && can_promote_niched_pair(
+    NichedPairEligibility(
+      sentinel_atom_id: 1,
+      tuple_arity: 2,
+      is_closed_component: true,
+      escapes_to_dynamic: false,
+    ),
+  )
+  && NICHED_PAIR_NODE_BYTES == 24
+  && niched_pair_field_offset(1) == 16
+  && pair_rt_symbol_specs().len > 0
+  && TUPLE_PAIR_FAST_MOD_CAP == 32
+  && affine_bce_in_bounds(AffineBceKey(coeff: 1, offset: 0, iv_start: 0, iv_limit: 8, arr_len: 8))
+  && MAX_HOISTED_MUT_ARRS == 8
+  && can_fuse_adjacent_gammas(
+    GammaFuseCandidate(
+      same_selector: true,
+      same_region: true,
+      intervening_impure: false,
+      is_cryptosafe: false,
+      second_depends_on_first: false,
+    ),
+  )
+  && simd_vec_lanes(#i32x4) == 4
+  && plan_simd_strip(10, 4).vec_iters == 2
+  && lowered_module_summary_empty().entry_func_id == -1
+  && can_reassociate_min_chain(
+    MinReassocPlan(lhs_is_loop_carried: true, rhs_operands_invariant: true, is_f64: false),
+  )
+  && niched_ptr_op_is_zero_rc(NichedPtrLowerSpec(op: #atomIs, sentinel_atom_id: 0, borrowed: false))
+  && can_elide_borrowed_tuple_get_rc(
+    BorrowedTupleGetCandidate(
+      same_region_drop: true,
+      dup_count: 0,
+      only_pure_preds: true,
+      escapes_region: false,
+    ),
+  )
+  && can_emit_fast_theta_push(
+    FastPushGuardSpec(is_unique_seed: true, prealloc_cap: 16, known_trip_count: 16, is_flat_numeric: true),
+  )
+  && boxed_f64_op_returns_bool(#lt)
+  && canonicalize_f64_bits(CANON_F64_QNAN_BITS) == CANON_F64_QNAN_BITS
+  && should_emit_restitute_fwd_stub(
+    RestituteFwdStubSpec(param_count: 4, has_restitute_body: true, is_exported: true),
+  )
+  && can_lower_select_boxed_int(
+    SelectBoxedSpec(both_arms_pure: true, both_arms_i64_word: true, max_arm_nodes: 2, has_rc_ops: false),
+  )
+  && MAX_HOISTED_STR_VIEWS == 8
+  && mut_flat_licm_max_params() == 8
+  && can_version_theta_fast_loop(
+    ThetaFastLoopSpec(
+      hoisted_arrays: 1,
+      all_bounds_proven: true,
+      has_calls_in_body: false,
+      is_cryptosafe: false,
+    ),
+  )
+  && match resolve_sm_thread_target(2, 8) { #directState(2) -> true, _ -> false }
+  && wasm_closure_env_bytes(2) == 40
+  && DEFAULT_AFFINE_WAVE_TILE == 32
+  && wavefront_strip_vec_steps(WavefrontStripGeom(diag_len: 16, lanes: 4)) == 4
+  && should_dispatch_tiled_wave2d(TiledWaveDispatchSpec(rows: 64, cols: 64, tile_rows: 16, tile_cols: 16))
+  && can_extract_wave2d_family(
+    Wave2dExtractGuard(
+      has_ring2_retention: true,
+      dep_vec_unit: true,
+      is_pure_body: true,
+      is_cryptosafe: false,
+    ),
+  )
+  && wave_body_op_is_assoc_comm(#min)
+  && wave_family_ring_bytes(WaveFamilyIrLayout(row_stride: 32, ring_slots: 2, elem_bytes: 8)) == 512
+  && tile_is_strictly_interior(TileBounds2d(r0: 1, r1: 16, c0: 1, c1: 16, rows: 32, cols: 32));

@@ -1,0 +1,32 @@
+//! Inline `BoxedWord` `tag::F64` arithmetic, comparison, unary, and NaN canonicalization helpers.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_prim_f64.rs
+
+/// Canonical quiet-NaN IEEE-754 bit pattern enforced across all Zed `f64` arithmetic
+/// (`0x7ff8_0000_0000_0000`).
+CANON_F64_QNAN_BITS: int = 9221120237041090560;
+
+/// Returns `true` when an IEEE-754 `f64` bit pattern [bits] represents any NaN (exponent all-ones, non-zero
+/// mantissa).
+///
+/// ## Params
+/// - [bits]: Raw 64-bit IEEE-754 bit pattern.
+///
+/// ## Returns
+/// `true` iff [bits] is a signaling or quiet NaN.
+f64_bits_is_nan(bits: int) -> bool {
+  abs_bits = if bits < 0 { -bits } else { bits };
+  q = abs_bits div 4503599627370496;
+  mant = abs_bits - q * 4503599627370496;
+  exp = q - q div 2048 * 2048;
+  exp == 2047 && mant != 0
+}
+
+/// Canonicalizes any NaN bit pattern to `CANON_F64_QNAN_BITS`, preserving non-NaN bit patterns verbatim.
+///
+/// ## Params
+/// - [bits]: Raw 64-bit IEEE-754 bit pattern.
+///
+/// ## Returns
+/// Canonicalized 64-bit IEEE-754 bit pattern.
+canonicalize_f64_bits(bits: int) -> int = if f64_bits_is_nan(bits) { CANON_F64_QNAN_BITS } else { bits };

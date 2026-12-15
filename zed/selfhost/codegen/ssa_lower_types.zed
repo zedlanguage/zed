@@ -1,0 +1,18 @@
+//! Public output summary returned by `ssa_lower::lower_module`.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_lower_types.rs
+
+/// Summary of lowered functions and emitted debug metadata from `lower_module` (`LoweredModuleSummary`).
+///
+/// ## Fields
+/// - [func_count]: Total ZIR functions lowered into Cranelift IR.
+/// - [entry_func_id]: Entry function index, or `-1` when library-only.
+/// - [has_dwarf_debug]: `true` when DWARF line/debug metadata was extracted.
+struct LoweredModuleSummary { func_count: int, entry_func_id: int, has_dwarf_debug: bool }
+
+/// Creates an empty [LoweredModuleSummary] with no entry function.
+lowered_module_summary_empty() -> LoweredModuleSummary = LoweredModuleSummary(
+  func_count: 0,
+  entry_func_id: -1,
+  has_dwarf_debug: false,
+);

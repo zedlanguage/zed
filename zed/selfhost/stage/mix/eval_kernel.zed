@@ -145,11 +145,48 @@ eval_static_prim_via_kernel(
   }
 }
 
-/// Evaluates memory-bounded integer `#pow` (`int_pow_checked` with `remaining_mem` bit budget).
-local eval_bounded_int_pow(args: [ConstVal], remaining_mem: int) -> KernelPrimOutcome | #none {
+/// Evaluates casts, `f32` scalar ops, `Xor`, `IsAnyAtom`, `AtomTag`, and memory-bounded integer `Pow`.
+local try_eval_non_kernel_scalar_prim(op: PrimOp, args: [ConstVal], remaining_mem: int) -> KernelPrimOutcome
+  | #none {
+  match try_eval_cast_or_str_ext(op, args, remaining_mem) {
+    #none -> {
+      has_f32 = loop i {
+        initial .hit = false;
+        while i < args.len && !hit;
+        hit' = match args[i] else #outOfBounds -> #unit { #f32(_) -> true, _ -> hit };
+      }.hit;
+      if has_f32 { eval_f32_prim(op, args, remaining_mem) } else {
+        match op {
+          #xor -> if args.len == 2 {
+            match (args[0] else #outOfBounds -> #unit, args[1] else #outOfBounds -> #unit) {
+              (#bool(a), #bool(b)) -> finish_const_outcome(#bool(a != b), remaining_mem),
+              _ -> #none,
+            }
+          } else { #none },
+          #isAnyAtom -> if args.len == 1 {
+            is_a = match args[0] else #outOfBounds -> #unit { #atom(_) -> true, _ -> false };
+            finish_const_outcome(#bool(is_a), remaining_mem)
+          } else { #none },
+          #atomTag -> if args.len == 1 {
+            match args[0] else #outOfBounds -> #unit {
+              #atom(sym) -> finish_const_outcome(#atom(sym), remaining_mem),
+              _ -> #none,
+            }
+          } else { #none },
+          (#mul | #add | #sub | #pow) -> try_eval_int_mem_or_pow(op, args, remaining_mem),
+          _ -> #none,
+        }
+      }
+    },
+    res -> res,
+  }
+}
+
+/// Evaluates memory-bounded integer `#mul`/`#add`/`#sub` overflow guards and `#pow`.
+local try_eval_int_mem_or_pow(op: PrimOp, args: [ConstVal], remaining_mem: int) -> KernelPrimOutcome | #none {
   if args.len != 2 { #none } else {
     match (args[0] else #outOfBounds -> #unit, args[1] else #outOfBounds -> #unit) {
-      (#int(a), #int(b)) -> {
+      (#int(a), #int(b)) -> if op == #pow {
         bi = int_from_zed(b);
         if int_is_negative(bi) { #none } else {
           ai = int_from_zed(a);
@@ -179,61 +216,18 @@ local eval_bounded_int_pow(args: [ConstVal], remaining_mem: int) -> KernelPrimOu
             n -> finish_const_outcome(#int(int_to_zed(n)), remaining_mem),
           }
         }
+      } else {
+        raw_cap = sat_mul_u64(remaining_mem, 8);
+        cap = max_int(if raw_cap < 65536 then raw_cap else 65536, 64);
+        al = int_bit_len(int_from_zed(if a < 0 then -a else a));
+        bl = int_bit_len(int_from_zed(if b < 0 then -b else b));
+        over = if op == #mul { a != 0 && b != 0 && al + bl > cap } else {
+          (if al > bl then al else bl) + 1 > cap
+        };
+        if over then #memoryLimitExceeded else #none
       },
       _ -> #none,
     }
-  }
-}
-
-/// Evaluates casts, `f32` scalar ops, `Xor`, `IsAnyAtom`, `AtomTag`, and memory-bounded integer `Pow`.
-local try_eval_non_kernel_scalar_prim(op: PrimOp, args: [ConstVal], remaining_mem: int) -> KernelPrimOutcome
-  | #none {
-  match try_eval_cast_or_str_ext(op, args, remaining_mem) {
-    #none -> {
-      has_f32 = loop i {
-        initial .hit = false;
-        while i < args.len && !hit;
-        hit' = match args[i] else #outOfBounds -> #unit { #f32(_) -> true, _ -> hit };
-      }.hit;
-      if has_f32 { eval_f32_prim(op, args, remaining_mem) } else {
-        match op {
-          #xor -> if args.len == 2 {
-            match (args[0] else #outOfBounds -> #unit, args[1] else #outOfBounds -> #unit) {
-              (#bool(a), #bool(b)) -> finish_const_outcome(#bool(a != b), remaining_mem),
-              _ -> #none,
-            }
-          } else { #none },
-          #isAnyAtom -> if args.len == 1 {
-            is_a = match args[0] else #outOfBounds -> #unit { #atom(_) -> true, _ -> false };
-            finish_const_outcome(#bool(is_a), remaining_mem)
-          } else { #none },
-          #atomTag -> if args.len == 1 {
-            match args[0] else #outOfBounds -> #unit {
-              #atom(sym) -> finish_const_outcome(#atom(sym), remaining_mem),
-              _ -> #none,
-            }
-          } else { #none },
-          (#mul | #add | #sub) -> if args.len == 2 {
-            match (args[0] else #outOfBounds -> #unit, args[1] else #outOfBounds -> #unit) {
-              (#int(a), #int(b)) -> {
-                raw_cap = sat_mul_u64(remaining_mem, 8);
-                cap = max_int(if raw_cap < 65536 then raw_cap else 65536, 64);
-                al = int_bit_len(int_from_zed(if a < 0 then -a else a));
-                bl = int_bit_len(int_from_zed(if b < 0 then -b else b));
-                over = if op == #mul { a != 0 && b != 0 && al + bl > cap } else {
-                  (if al > bl then al else bl) + 1 > cap
-                };
-                if over then #memoryLimitExceeded else #none
-              },
-              _ -> #none,
-            }
-          } else { #none },
-          #pow -> eval_bounded_int_pow(args, remaining_mem),
-          _ -> #none,
-        }
-      }
-    },
-    res -> res,
   }
 }
 
@@ -245,12 +239,8 @@ local eval_f32_prim(op: PrimOp, args: [ConstVal], remaining_mem: int) -> KernelP
   res: ConstVal | #none = if args.len == 1 {
     match args[0] else #outOfBounds -> #unit {
       #f32(f) -> {
-        bits = canon_f32_to_bits(f);
-        match op {
-          #neg -> #f32(canon_f32_from_bits(bitXor(bits, 0x8000_0000))),
-          #abs -> #f32(canon_f32_from_bits(bitAnd(bits, 0x7FFF_FFFF))),
-          _ -> #none,
-        }
+        v = f32_bits_to_f64(canon_f32_to_bits(f));
+        match op { #neg -> round_f32(0.0 - v), #abs -> round_f32(if v < 0.0 then 0.0 - v else v), _ -> #none }
       },
       _ -> #none,
     }
