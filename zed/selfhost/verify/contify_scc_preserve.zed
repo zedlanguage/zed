@@ -3,6 +3,10 @@
 //!
 //! Mirrors: crates/zed-verify/src/contify_scc_preserve.rs
 
+import verify.fuse_check.zir_eq.{apply_target_eq, port_op_eq};
+
+import verify.fuse_check.zir_prim_eq.{zir_prim_eq};
+
 import zir.arr.{get_int};
 
 import zir.ir.{
@@ -17,6 +21,8 @@ import zir.ir.{
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{IdSpan, NodeKind};
+
+import zir.keypath_ops.{const_val_eq};
 
 /// Verifies every node inside one paired region, updating the SSA value map and region stack.
 local verify_region_nodes(
@@ -34,15 +40,15 @@ local verify_region_nodes(
     while nok && ni < bnodes.len;
     bnid = get_int(bnodes, ni, -1);
     anid = get_int(anodes, ni, -1);
-    match (before.nodes[bnid], after.nodes[anid]) {
-      (#outOfBounds, _) -> {
+    match before.nodes[bnid] {
+      #outOfBounds -> {
         nok' = false;
       },
-      (_, #outOfBounds) -> {
-        nok' = false;
-      },
-      (bn, an) -> {
-        match (
+      bn -> match after.nodes[anid] {
+        #outOfBounds -> {
+          nok' = false;
+        },
+        an -> match (
           zir_node_inputs(before, bnid),
           zir_node_inputs(after, anid),
           zir_node_outputs(before, bnid),
@@ -78,7 +84,7 @@ local verify_region_nodes(
           _ -> {
             nok' = false;
           },
-        };
+        },
       },
     };
   };
@@ -102,43 +108,45 @@ verify_region_equiv_bool(
     empty_p: [(RegionId, RegionId)] = [];
     (rest, pair) = stack.pop() else #empty -> (empty_p, (-1, -1));
     (brid, arid) = pair;
-    match (before.regions[brid], after.regions[arid]) {
-      (#outOfBounds, _) -> {
+    match before.regions[brid] {
+      #outOfBounds -> {
         ok' = false;
       },
-      (_, #outOfBounds) -> {
-        ok' = false;
-      },
-      (breg, areg) -> if breg.kind != areg.kind
-        || breg.params.len != areg.params.len
-        || breg.nodes.len != areg.nodes.len
-        || breg.results.len != areg.results.len {
-        ok' = false;
-      } else {
-        vm1 = loop pi {
-          initial .m = val_map;
-          while pi < breg.params.len;
-          bp = get_int(breg.params, pi, -1);
-          ap = get_int(areg.params, pi, -1);
-          m' = m.set(bp, ap);
-        }.m;
-        (nok, vm2, stk2) = verify_region_nodes(before, after, breg.nodes, areg.nodes, vm1, rest);
-        if !nok {
+      breg -> match after.regions[arid] {
+        #outOfBounds -> {
+          ok' = false;
+        },
+        areg -> if breg.kind != areg.kind
+          || breg.params.len != areg.params.len
+          || breg.nodes.len != areg.nodes.len
+          || breg.results.len != areg.results.len {
           ok' = false;
         } else {
-          res_ok = loop ri {
-            initial .rok = true;
-            while rok && ri < breg.results.len;
-            br = get_int(breg.results, ri, -1);
-            ar = get_int(areg.results, ri, -1);
-            if match vm2.get(br) { #notFound -> true, mv -> mv != ar } {
-              rok' = false;
-            };
-          }.rok;
-          ok' = res_ok;
-          val_map' = vm2;
-          stack' = stk2;
-        };
+          vm1 = loop pi {
+            initial .m = val_map;
+            while pi < breg.params.len;
+            bp = get_int(breg.params, pi, -1);
+            ap = get_int(areg.params, pi, -1);
+            m' = m.set(bp, ap);
+          }.m;
+          (nok, vm2, stk2) = verify_region_nodes(before, after, breg.nodes, areg.nodes, vm1, rest);
+          if !nok {
+            ok' = false;
+          } else {
+            res_ok = loop ri {
+              initial .rok = true;
+              while rok && ri < breg.results.len;
+              br = get_int(breg.results, ri, -1);
+              ar = get_int(areg.results, ri, -1);
+              if match vm2.get(br) { #notFound -> true, mv -> mv != ar } {
+                rok' = false;
+              };
+            }.rok;
+            ok' = res_ok;
+            val_map' = vm2;
+            stack' = stk2;
+          };
+        },
       },
     };
   }.ok
@@ -171,44 +179,60 @@ local verify_node_kind(
   ak: NodeKind,
   stk: [(RegionId, RegionId)],
 ) -> (bool, [(RegionId, RegionId)]) {
-  match (bk, ak) {
-    (#constNode(bc), #constNode(ac)) -> (
-      match (zir_const_val(before, bc), zir_const_val(after, ac)) {
-        (#some(bv), #some(av)) -> bv == av,
+  match bk {
+    #constVal(bc) -> (
+      match ak {
+        #constVal(ac) -> match (zir_const_val(before, bc), zir_const_val(after, ac)) {
+          (#some(bv), #some(av)) -> const_val_eq(bv, av),
+          _ -> false,
+        },
         _ -> false,
       },
       stk,
     ),
-    (#theta(bb), #theta(ab)) -> (true, stk.push((bb, ab))),
-    (#gamma(bb), #gamma(ab)) -> push_region_pairs(
-      zir_region_pool_slice(before, bb),
-      zir_region_pool_slice(after, ab),
+    #prim(bp) -> (match ak { #prim(ap) -> zir_prim_eq(bp, ap), _ -> false }, stk),
+    #returnNode -> (ak is #returnNode, stk),
+    #loadParam(bi) -> (match ak { #loadParam(ai) -> bi == ai, _ -> false }, stk),
+    #apply(bt) -> (match ak { #apply(at) -> apply_target_eq(bt, at), _ -> false }, stk),
+    #portCall(bp, bo) -> (
+      match ak { #portCall(ap, ao) -> bp.raw == ap.raw && port_op_eq(bo, ao), _ -> false },
       stk,
     ),
-    (#lambda(bb, bp, br), #lambda(ab, ap, ar)) -> if bp == ap && br == ar {
-      (true, stk.push((bb, ab)))
-    } else { (false, stk) },
-    (#parBool(bo, bf, bb), #parBool(ao, af, ab)) -> if bo == ao && bf == af {
-      push_region_pairs(zir_region_pool_slice(before, bb), zir_region_pool_slice(after, ab), stk)
-    } else { (false, stk) },
-    (#parFork(bj, bf, bm, bb), #parFork(aj, af, am, ab)) -> if bj == aj && bf == af && bm == am {
-      push_region_pairs(zir_region_pool_slice(before, bb), zir_region_pool_slice(after, ab), stk)
-    } else { (false, stk) },
-    (#dagSchedule(bf, bc, bs), #dagSchedule(af, ac, as_)) -> if bf == af && bs == as_ {
-      push_region_pairs(zir_region_pool_slice(before, bc), zir_region_pool_slice(after, ac), stk)
-    } else { (false, stk) },
-    (#elseHandle(bb, ba, bd), #elseHandle(ab, aa, ad)) -> verify_else_handle(
-      before,
-      after,
-      bb,
-      ba,
-      bd,
-      ab,
-      aa,
-      ad,
-      stk,
-    ),
-    _ -> (bk == ak, stk),
+    #theta(bb) -> match ak { #theta(ab) -> (true, stk.push((bb, ab))), _ -> (false, stk) },
+    #gamma(bb) -> match ak {
+      #gamma(ab) -> push_region_pairs(
+        zir_region_pool_slice(before, bb),
+        zir_region_pool_slice(after, ab),
+        stk,
+      ),
+      _ -> (false, stk),
+    },
+    #lambda(bb, bp, br) -> match ak {
+      #lambda(ab, ap, ar) -> if bp == ap && br == ar { (true, stk.push((bb, ab))) } else { (false, stk) },
+      _ -> (false, stk),
+    },
+    #parBool(bo, bf, bb) -> match ak {
+      #parBool(ao, af, ab) -> if bo == ao && bf == af {
+        push_region_pairs(zir_region_pool_slice(before, bb), zir_region_pool_slice(after, ab), stk)
+      } else { (false, stk) },
+      _ -> (false, stk),
+    },
+    #parFork(bj, bf, bm, bb) -> match ak {
+      #parFork(aj, af, am, ab) -> if bj == aj && bf == af && bm == am {
+        push_region_pairs(zir_region_pool_slice(before, bb), zir_region_pool_slice(after, ab), stk)
+      } else { (false, stk) },
+      _ -> (false, stk),
+    },
+    #dagSchedule(bf, bc, bs) -> match ak {
+      #dagSchedule(af, ac, as_) -> if bf == af && bs == as_ {
+        push_region_pairs(zir_region_pool_slice(before, bc), zir_region_pool_slice(after, ac), stk)
+      } else { (false, stk) },
+      _ -> (false, stk),
+    },
+    #elseHandle(bb, ba, bd) -> match ak {
+      #elseHandle(ab, aa, ad) -> verify_else_handle(before, after, bb, ba, bd, ab, aa, ad, stk),
+      _ -> (false, stk),
+    },
   }
 }
 
@@ -233,17 +257,19 @@ local verify_else_handle(
         initial .ok = true;
         initial .s = s1;
         while ok && i < bs.len;
-        match (bs[i], as_[i]) {
-          (#outOfBounds, _) -> {
+        match bs[i] {
+          #outOfBounds -> {
             ok' = false;
           },
-          (_, #outOfBounds) -> {
-            ok' = false;
-          },
-          (x, y) -> if x.atom.raw != y.atom.raw {
-            ok' = false;
-          } else {
-            s' = s.push((x.handler, y.handler));
+          x -> match as_[i] {
+            #outOfBounds -> {
+              ok' = false;
+            },
+            y -> if x.atom.raw != y.atom.raw {
+              ok' = false;
+            } else {
+              s' = s.push((x.handler, y.handler));
+            },
           },
         };
       };
@@ -252,6 +278,25 @@ local verify_else_handle(
     _ -> (false, stk),
   }
 }
+
+/// Returns `true` when non-SCC function [fid] has an identical signature, export flag, and body region.
+verify_non_scc_func_ok(before: ZirModule, after: ZirModule, fid: FuncId) -> bool = match before.funcs[fid] {
+  #outOfBounds -> false,
+  bf -> match after.funcs[fid] {
+    #outOfBounds -> false,
+    af -> match before.regions[bf.body] {
+      #outOfBounds -> false,
+      br -> match after.regions[af.body] {
+        #outOfBounds -> false,
+        ar -> bf.name.raw == af.name.raw
+          && bf.exported == af.exported
+          && br.params.len == ar.params.len
+          && br.results.len == ar.results.len
+          && verify_region_equiv_bool(before, after, bf.body, af.body),
+      },
+    },
+  },
+};
 
 /// Returns `true` when two `FuncId` arrays are elementwise identical.
 func_list_eq(a: [FuncId], b: [FuncId]) -> bool = a.len == b.len
