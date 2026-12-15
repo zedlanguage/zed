@@ -99,8 +99,9 @@ fn denied_push_cost_is_independent_of_payload_length() -> Result<(), Box<dyn Err
             DeniedCall { ctx, arg }
         },
         |mut call| {
+            let state_tok = zed_rt::OwnedWord::unit();
             let ret = jit
-                .call_by_name_owned(send, &mut call.ctx, &[&call.arg])
+                .call_by_name_owned(send, &mut call.ctx, &[&call.arg, &state_tok])
                 .expect("compiled call");
             call.ctx.heap.release(ret).expect("release result");
             black_box(call)
