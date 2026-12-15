@@ -10,7 +10,7 @@ use refine::{
     AtomBits, UNTRACKED_BIT, compute_func_needs_stack_guard, compute_native_intrinsic_calls,
     compute_par_bool_inline, else_body_uncaught_fact_mask, else_slot0_escape_mask, is_atom_union,
     is_phantom_state_value, is_static_bool, is_static_gamma_selector, is_untyped_any, mark,
-    mark_region_param, mark_slice, seed_lambda_taint,
+    mark_region_param, mark_slice, seed_lambda_taint, seed_prim_output_taint,
 };
 use zed_ds::Id;
 use zed_zir::{
@@ -231,6 +231,7 @@ fn seed_tainted_nodes(
             NodeKind::Prim(PrimOp::AtomWrap(sym)) => {
                 mark_slice(outs, atom_bits.intern(sym), masks, work);
             }
+            NodeKind::Prim(_) => seed_prim_output_taint(module, outs, atom_bits, masks, work),
             NodeKind::Lambda {
                 body, param_count, ..
             } => {

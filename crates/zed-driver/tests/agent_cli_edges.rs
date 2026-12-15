@@ -220,7 +220,7 @@ use_ops(v: Vec(int), d: int) -> int = {
     sl = v.slice(0, 1);
     q = (10 div d) else _ -> 0;
     rem = (10 mod d) else #divByZero -> 0;
-    g = gcd(12, 8);
+    g = gcd(len(sl) + 11, d + 5);
     len(sl) + q + rem + g + match v_dup { (a, _) -> len(a) }
 };
 main() -> int = use_ops([1, 2, 3], 3);

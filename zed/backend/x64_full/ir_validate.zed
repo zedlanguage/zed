@@ -4,6 +4,10 @@
 //! Pure module (`PortCaps = []`). Validates block layout, SSA value references, phi edge types, tail-call
 //! SysV register limits, Lemire ISA feature gates, and `#secret` flow.
 
+import x64_abi_consts.{SYSV_GPR_ARG_MAX, SYSV_XMM_ARG_MAX};
+
+import x64_enc_consts.{CC_MAX};
+
 import bytes_util.{fill_ints, fits_i32, gi};
 
 import ir.{
@@ -141,7 +145,7 @@ local ir_check_call_slice(
       xmms' = xmms + (if is_f64 then 1 else 0);
       gprs' = gprs + (if !bad && !is_f64 then 1 else 0);
     };
-    cs.ok && (!is_tail || cs.gprs <= 6 && cs.xmms <= 8)
+    cs.ok && (!is_tail || cs.gprs <= SYSV_GPR_ARG_MAX && cs.xmms <= SYSV_XMM_ARG_MAX)
   }
 }
 
@@ -226,7 +230,7 @@ local ir_check_operands(fn: IrFunc, vblk: [int], dom: DomTree, bp_cnt: [int]) ->
       || ir_uses_a2(op) && !dom_use_ok(dom, vblk, u2, i);
     bad_cls = !bad_ty && !bad_a0 && !bad_a1 && !bad_a2 && !ir_op_types_ok(fn, i);
     bad_wh = op == IR_WORD_HI && (u0 != i - 1 || gi(fn.ops, u0, -1) != IR_CALL_WORD);
-    bad_cc = (op == IR_CMP || op == IR_FCMP) && (u2 < 0 || u2 > 15);
+    bad_cc = (op == IR_CMP || op == IR_FCMP) && (u2 < 0 || u2 > CC_MAX);
     bad_disp = (op == IR_LOAD_I64 || op == IR_STORE_I64) && !fits_i32(im);
     bad_feat = op == IR_POPCNT && !isa_has_features(fn.host_features, FEAT_POPCNT)
       || op == IR_LZCNT && !isa_has_features(fn.host_features, FEAT_LZCNT)

@@ -3,17 +3,41 @@
 //!
 //! Mirrors: crates/zed-driver/src/ddg_emit_rec.rs
 
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import verify.termination.{
+  LoopWitnessKind,
+  RecursiveWithLoopsProof,
+  TerminationCert,
+  TerminationProofWitness,
+  TerminationSccCert,
+};
+
+import verify.termination_codec.{termination_cert_new};
+
 import verify.trace_order_types.{DisjointWriteWitness};
 
-import zir.arr.{get_int, sort_ints};
+import zir.arr.{concat_ints, get_int, sort_ints};
 
 import zir.ddg_rank.{DdgEdgeRank, OptValueId, ValueDdgRank, VersionRank};
 
-import zir.ir.{RegionKind, ZirModule, zir_node_inputs, zir_node_outputs};
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  RegionKind,
+  ZirModule,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
 
 import zir.ir_ids.{RegionId, ValueId};
 
-import zir.ir_ops.{NodeKind, PrimOp};
+import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
 
 /// Per-region accumulator for constant write keys inside a candidate `#thetaBody` region.
 ///
@@ -296,4 +320,126 @@ ddg_classify_node_edge(
     #parBool(_, _, _) -> (#tier2BranchInduced, dep_val),
     _ -> if ddg_is_branch_region(rk) then (#tier2BranchInduced, dep_val) else (#tier1Static, dep_val),
   }
+}
+
+/// Upgrades a loop-free recursive [TerminationCert] to `#recursiveWithLoops` when post-opt ZIR synthesized
+/// bounded `Theta` loops (e.g. `rec_dp/lower_nd` slab wavefronts) inside the SCC.
+///
+/// Mirrors `ddg_emit_rec::upgrade_rec_cert_with_thetas`.
+upgrade_rec_cert_with_thetas(
+  module: ZirModule,
+  interner: StringInterner,
+  tc: TerminationCert,
+) -> TerminationCert | #none {
+  is_rec_base = match tc.scc.proof_witness {
+    #structuralDescent(_) -> true,
+    #numericDescent(_) -> true,
+    #lexicographicRank(_) -> true,
+    #explicitMeasure(_) -> true,
+    _ -> false,
+  };
+  if !is_rec_base { #none } else {
+    k = count_scc_thetas(module, interner, tc);
+    if k == 0 { #none } else {
+      loops = loop i {
+        initial .ls: [LoopWitnessKind] = [];
+        while i < k;
+        ls' = ls.push(#finiteFor(true));
+      }.ls;
+      scc2 = TerminationSccCert(
+        scc_id: tc.scc.scc_id,
+        members: tc.scc.members,
+        call_edges: tc.scc.call_edges,
+        proof_witness: #recursiveWithLoops(
+          RecursiveWithLoopsProof(recursion: tc.scc.proof_witness, embedded_loops: loops),
+        ),
+        claim_preallocated: tc.scc.claim_preallocated,
+        claimed_static_bytes: tc.scc.claimed_static_bytes,
+      );
+      termination_cert_new(scc2)
+    }
+  }
+}
+
+/// Counts `Theta` nodes reachable inside functions belonging to [tc]'s SCC.
+///
+/// Mirrors `ddg_emit_rec::count_scc_thetas`.
+local count_scc_thetas(module: ZirModule, interner: StringInterner, tc: TerminationCert) -> int {
+  members = loop mi {
+    initial .s: Set(Utf8String) = Set();
+    while mi < tc.scc.members.len;
+    s' = match tc.scc.members[mi] { #outOfBounds -> s, m -> s.insert(m.name) };
+  }.s;
+  def_f = FuncDef(name: SymId(raw: 0), body: 0, exported: false, span: span_synthetic());
+  empty_ints: [int] = [];
+  def_r: Region = Region(kind: #function, params: empty_ints, nodes: empty_ints, results: empty_ints);
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  roots = loop fi {
+    initial .rs: [RegionId] = [];
+    while fi < module.funcs.len;
+    f = module.funcs[fi] else #outOfBounds -> def_f;
+    hit = match interner_resolve(interner, f.name) { #none -> false, nm -> members.contains(nm) };
+    if hit {
+      rs' = rs.push(f.body);
+    };
+  }.rs;
+  loop {
+    initial work: [RegionId] = roots;
+    initial seen: Set(int) = Set();
+    initial .cnt = 0;
+    while work.len > 0;
+    match work.pop() {
+      #empty -> {
+        work' = [];
+      },
+      (rest, rid) -> if seen.contains(rid) || rid < 0 || rid >= module.regions.len {
+        work' = rest;
+      } else {
+        seen' = seen.insert(rid);
+        reg: Region = module.regions[rid] else #outOfBounds -> def_r;
+        ns = loop ni {
+          initial .w = rest;
+          initial .c = cnt;
+          while ni < reg.nodes.len;
+          nid = reg.nodes[ni] else #outOfBounds -> -1;
+          if nid >= 0 && nid < module.nodes.len {
+            nd = module.nodes[nid] else #outOfBounds -> def_n;
+            (w', c') = match nd.kind {
+              #theta(body) -> (w.push(body), c + 1),
+              #gamma(brs) -> match zir_region_pool_slice(module, brs) {
+                #none -> (w, c),
+                #some(xs) -> (concat_ints(w, xs), c),
+              },
+              #parBool(_, _, brs) -> match zir_region_pool_slice(module, brs) {
+                #none -> (w, c),
+                #some(xs) -> (concat_ints(w, xs), c),
+              },
+              #lambda(body, _, _) -> (w.push(body), c),
+              #elseHandle(body, arms, def_arm) -> {
+                w1 = w.push(body);
+                w2 = match zir_else_arms(module, arms) {
+                  #none -> w1,
+                  #some(xs) -> loop ai {
+                    initial .wa = w1;
+                    while ai < xs.len;
+                    wa' = match xs[ai] { #outOfBounds -> wa, a -> wa.push(a.handler) };
+                  }.wa,
+                };
+                w3 = match def_arm { #none -> w2, #some(dr) -> w2.push(dr) };
+                (w3, c)
+              },
+              _ -> (w, c),
+            };
+          };
+        };
+        work' = ns.w;
+        cnt' = ns.c;
+      },
+    };
+  }.cnt
 }

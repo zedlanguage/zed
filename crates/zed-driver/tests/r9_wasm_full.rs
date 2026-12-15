@@ -37,7 +37,9 @@ use zed_syntax::format_source_canonical_with_mode;
 
 type TestRes = Result<(), Box<dyn Error>>;
 
-const WASM_FULL_MODULES: [&str; 22] = [
+const WASM_FULL_MODULES: [&str; 26] = [
+    "zed/backend/wasm_full/consts.zed",
+    "zed/backend/wasm_full/opcodes_ext.zed",
     "zed/backend/wasm_full/leb128.zed",
     "zed/backend/wasm_full/validate_mod_types.zed",
     "zed/backend/wasm_full/validate_mod.zed",
@@ -52,12 +54,14 @@ const WASM_FULL_MODULES: [&str; 22] = [
     "zed/backend/wasm_full/wasip2.zed",
     "zed/backend/wasm_full/lower_ir.zed",
     "zed/backend/wasm_full/lower_validate.zed",
+    "zed/backend/wasm_full/lower_ops.zed",
     "zed/backend/wasm_full/lower.zed",
     "zed/backend/wasm_full/lower_demos.zed",
     "zed/backend/wasm_full/corpus_fft.zed",
     "zed/backend/wasm_full/corpus_dp.zed",
     "zed/backend/wasm_full/corpus_apps.zed",
     "zed/backend/wasm_full/cr4_probes.zed",
+    "zed/backend/wasm_full/r8_probes_ct.zed",
     "zed/backend/wasm_full/r8_probes.zed",
     "zed/backend/wasm_full/facade.zed",
 ];

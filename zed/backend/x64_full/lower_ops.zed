@@ -3,6 +3,10 @@
 //!
 //! Pure module (`PortCaps = []`). Every byte is emitted strictly via `par_copy.emit1`.
 
+import x64_abi_consts.{TRAP_DIV_OVERFLOW, TRAP_DIV_ZERO, XMM_SCRATCH0, XMM_SCRATCH1, XMM_SCRATCH_FMA};
+
+import x64_enc_consts.{I64_MAX, IMM32_BYTES};
+
 import bytes_util.{fits_i32, gi, patch_i32};
 
 import inst.{
@@ -112,19 +116,19 @@ import par_copy.{emit1, load_gpr, load_xmm, spill_disp, store_gpr, store_xmm};
 local emit_div_guard(buf: [int]) -> [int] {
   b0 = emit1(buf, inst_rr(OP_TEST_RR, REG_R10, REG_R10));
   b1 = emit1(b0, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0));
-  j1_off = b1.len - 4;
-  b2 = emit1(emit1(b1, inst_ri(OP_MOV_EAX_IMM32, 0, 101)), inst_zero(OP_UD2));
-  b3 = patch_i32(b2, j1_off, b2.len - (j1_off + 4));
+  j1_off = b1.len - IMM32_BYTES;
+  b2 = emit1(emit1(b1, inst_ri(OP_MOV_EAX_IMM32, 0, TRAP_DIV_ZERO)), inst_zero(OP_UD2));
+  b3 = patch_i32(b2, j1_off, b2.len - (j1_off + IMM32_BYTES));
   b4 = emit1(b3, inst_ri(OP_CMP_RI, REG_R10, -1));
   b5 = emit1(b4, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0));
-  j2_off = b5.len - 4;
-  b6 = emit1(b5, inst_ri(OP_MOVABS, REG_R11, -9223372036854775807 - 1));
+  j2_off = b5.len - IMM32_BYTES;
+  b6 = emit1(b5, inst_ri(OP_MOVABS, REG_R11, -I64_MAX - 1));
   b7 = emit1(b6, inst_rr(OP_CMP_RR, REG_RAX, REG_R11));
   b8 = emit1(b7, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0));
-  j3_off = b8.len - 4;
-  b9 = emit1(emit1(b8, inst_ri(OP_MOV_EAX_IMM32, 0, 102)), inst_zero(OP_UD2));
-  b10 = patch_i32(b9, j3_off, b9.len - (j3_off + 4));
-  patch_i32(b10, j2_off, b10.len - (j2_off + 4))
+  j3_off = b8.len - IMM32_BYTES;
+  b9 = emit1(emit1(b8, inst_ri(OP_MOV_EAX_IMM32, 0, TRAP_DIV_OVERFLOW)), inst_zero(OP_UD2));
+  b10 = patch_i32(b9, j3_off, b9.len - (j3_off + IMM32_BYTES));
+  patch_i32(b10, j2_off, b10.len - (j2_off + IMM32_BYTES))
 }
 
 /// Lowers integer ALU, shifts, comparisons, `IR_SELECT`, and bitmanip intrinsics into x86-64 bytes.
@@ -176,19 +180,19 @@ lower_int_op(buf: [int], ra: RegAllocPlan, i: int, op: int, u0: int, u1: int, u2
 
 /// Lowers NaN-safe scalar `f64` comparisons (`ucomisd` + `setcc`/`movzx`).
 local lower_fcmp(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int, cc: int) -> [int] {
-  b1 = load_xmm(load_xmm(buf, ra, u0, 14), ra, u1, 15);
+  b1 = load_xmm(load_xmm(buf, ra, u0, XMM_SCRATCH0), ra, u1, XMM_SCRATCH1);
   if cc == CC_L || cc == CC_B || cc == CC_LE || cc == CC_BE {
     fc = if cc == CC_L || cc == CC_B then CC_A else CC_AE;
-    b2 = emit1(b1, inst_rr(OP_UCOMISD, 15, 14));
+    b2 = emit1(b1, inst_rr(OP_UCOMISD, XMM_SCRATCH1, XMM_SCRATCH0));
     b3 = emit1(b2, mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, fc, 0, 0));
     store_gpr(emit1(b3, inst_rr(OP_MOVZX_R64_R8, REG_RAX, REG_RAX)), ra, i, REG_RAX)
   } else if cc == CC_G || cc == CC_A || cc == CC_GE || cc == CC_AE {
     fc = if cc == CC_G || cc == CC_A then CC_A else CC_AE;
-    b2 = emit1(b1, inst_rr(OP_UCOMISD, 14, 15));
+    b2 = emit1(b1, inst_rr(OP_UCOMISD, XMM_SCRATCH0, XMM_SCRATCH1));
     b3 = emit1(b2, mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, fc, 0, 0));
     store_gpr(emit1(b3, inst_rr(OP_MOVZX_R64_R8, REG_RAX, REG_RAX)), ra, i, REG_RAX)
   } else if cc == CC_E {
-    b2 = emit1(b1, inst_rr(OP_UCOMISD, 14, 15));
+    b2 = emit1(b1, inst_rr(OP_UCOMISD, XMM_SCRATCH0, XMM_SCRATCH1));
     b3 = emit1(
       emit1(b2, mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, CC_NP, 0, 0)),
       mk_inst(OP_SETCC, REG_RCX, 0, 0, 0, CC_E, 0, 0),
@@ -199,11 +203,11 @@ local lower_fcmp(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int, cc: int
     );
     store_gpr(emit1(b4, inst_rr(OP_AND_RR, REG_RAX, REG_RCX)), ra, i, REG_RAX)
   } else if cc == CC_P || cc == CC_NP {
-    b2 = emit1(b1, inst_rr(OP_UCOMISD, 14, 15));
+    b2 = emit1(b1, inst_rr(OP_UCOMISD, XMM_SCRATCH0, XMM_SCRATCH1));
     b3 = emit1(b2, mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, cc, 0, 0));
     store_gpr(emit1(b3, inst_rr(OP_MOVZX_R64_R8, REG_RAX, REG_RAX)), ra, i, REG_RAX)
   } else {
-    b2 = emit1(b1, inst_rr(OP_UCOMISD, 14, 15));
+    b2 = emit1(b1, inst_rr(OP_UCOMISD, XMM_SCRATCH0, XMM_SCRATCH1));
     b3 = emit1(
       emit1(b2, mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, CC_P, 0, 0)),
       mk_inst(OP_SETCC, REG_RCX, 0, 0, 0, CC_NE, 0, 0),
@@ -241,24 +245,29 @@ lower_f64_op(
   u2: int,
 ) -> [int] {
   if op == IR_FSQRT {
-    b1 = emit1(load_xmm(buf, ra, u0, 14), inst_rr(OP_SQRTSD, 14, 14));
-    store_xmm(b1, ra, i, 14)
+    b1 = emit1(load_xmm(buf, ra, u0, XMM_SCRATCH0), inst_rr(OP_SQRTSD, XMM_SCRATCH0, XMM_SCRATCH0));
+    store_xmm(b1, ra, i, XMM_SCRATCH0)
   } else if op == IR_I2F {
-    b1 = emit1(load_gpr(buf, ra, u0, REG_R10), inst_rr(OP_CVTSI2SD, 14, REG_R10));
-    store_xmm(b1, ra, i, 14)
+    b1 = emit1(load_gpr(buf, ra, u0, REG_R10), inst_rr(OP_CVTSI2SD, XMM_SCRATCH0, REG_R10));
+    store_xmm(b1, ra, i, XMM_SCRATCH0)
   } else if op == IR_F2I {
-    b1 = emit1(load_xmm(buf, ra, u0, 14), inst_rr(OP_CVTTSD2SI, REG_RAX, 14));
+    b1 = emit1(load_xmm(buf, ra, u0, XMM_SCRATCH0), inst_rr(OP_CVTTSD2SI, REG_RAX, XMM_SCRATCH0));
     store_gpr(b1, ra, i, REG_RAX)
   } else if op == IR_FCMP { lower_fcmp(buf, ra, i, u0, u1, u2) } else if op == IR_FMA {
     // Non-FMA targets lower `IR_FMA` in `lower.zed` to `zed_rt_fma_f64` (exact single rounding).
-    b1 = load_xmm(load_xmm(load_xmm(buf, ra, u0, 13), ra, u1, 14), ra, u2, 15);
-    b2 = emit1(b1, mk_inst(OP_VFMADD213SD, 13, 14, 15, 0, 0, 0, 0));
-    store_xmm(b2, ra, i, 13)
+    b1 = load_xmm(
+      load_xmm(load_xmm(buf, ra, u0, XMM_SCRATCH_FMA), ra, u1, XMM_SCRATCH0),
+      ra,
+      u2,
+      XMM_SCRATCH1,
+    );
+    b2 = emit1(b1, mk_inst(OP_VFMADD213SD, XMM_SCRATCH_FMA, XMM_SCRATCH0, XMM_SCRATCH1, 0, 0, 0, 0));
+    store_xmm(b2, ra, i, XMM_SCRATCH_FMA)
   } else {
-    b1 = load_xmm(load_xmm(buf, ra, u0, 14), ra, u1, 15);
+    b1 = load_xmm(load_xmm(buf, ra, u0, XMM_SCRATCH0), ra, u1, XMM_SCRATCH1);
     mop = if op == IR_FADD then OP_ADDSD else if op == IR_FSUB then OP_SUBSD else if op
       == IR_FMUL then OP_MULSD else OP_DIVSD;
-    store_xmm(emit1(b1, inst_rr(mop, 14, 15)), ra, i, 14)
+    store_xmm(emit1(b1, inst_rr(mop, XMM_SCRATCH0, XMM_SCRATCH1)), ra, i, XMM_SCRATCH0)
   }
 }
 
@@ -286,8 +295,8 @@ emit_const_gpr(buf: [int], dst: int, im: int) -> [int] = if fits_i32(im) {
 /// ## Returns
 /// Extended code buffer.
 emit_const_f64(buf: [int], ra: RegAllocPlan, i: int, bits: int) -> [int] {
-  b1 = emit1(emit_const_gpr(buf, REG_R10, bits), inst_rr(OP_MOVQ_XMM_GPR, 14, REG_R10));
-  store_xmm(b1, ra, i, 14)
+  b1 = emit1(emit_const_gpr(buf, REG_R10, bits), inst_rr(OP_MOVQ_XMM_GPR, XMM_SCRATCH0, REG_R10));
+  store_xmm(b1, ra, i, XMM_SCRATCH0)
 }
 
 /// Emits `@cryptosafe` spill-slot zeroing and register scrubbing + SysV AMD64 frame teardown.
@@ -321,10 +330,16 @@ emit_epilogue_teardown(
     s3 = if preserve_rdx then s2 else emit1(s2, inst_rr(OP_XOR_RR, REG_RDX, REG_RDX));
     s4 = emit1(emit1(s3, inst_rr(OP_XOR_RR, REG_R8, REG_R8)), inst_rr(OP_XOR_RR, REG_R9, REG_R9));
     s5 = emit1(emit1(s4, inst_rr(OP_XOR_RR, REG_R10, REG_R10)), inst_rr(OP_XOR_RR, REG_R11, REG_R11));
-    emit1(emit1(s5, inst_rr(OP_XORPD, 14, 14)), inst_rr(OP_XORPD, 15, 15))
+    emit1(
+      emit1(s5, inst_rr(OP_XORPD, XMM_SCRATCH0, XMM_SCRATCH0)),
+      inst_rr(OP_XORPD, XMM_SCRATCH1, XMM_SCRATCH1),
+    )
   } else if cryptosafe {
     s1 = emit1(emit1(b_sp, inst_rr(OP_XOR_RR, REG_RAX, REG_RAX)), inst_rr(OP_XOR_RR, REG_R10, REG_R10));
-    emit1(emit1(s1, inst_rr(OP_XORPD, 14, 14)), inst_rr(OP_XORPD, 15, 15))
+    emit1(
+      emit1(s1, inst_rr(OP_XORPD, XMM_SCRATCH0, XMM_SCRATCH0)),
+      inst_rr(OP_XORPD, XMM_SCRATCH1, XMM_SCRATCH1),
+    )
   } else { b_sp };
   b_sp2 = if ra.sub_rsp > 0 { emit1(b_sc, inst_ri(OP_ADD_RI, REG_RSP, ra.sub_rsp)) } else { b_sc };
   b_pop = loop r {

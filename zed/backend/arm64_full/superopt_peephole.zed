@@ -72,9 +72,9 @@ import superopt.{
   arm64_lower_mul_const,
 };
 
-local A64_BIT_WIDTH: int = 64;
+local A64_BIT_WIDTH = 64;
 
-local A64_MAX_SHIFT: int = 63;
+local A64_MAX_SHIFT = 63;
 
 /// Single-pass `$O(V)` constant summary for `arm64_full` superopt peephole lowering.
 struct Arm64SuperoptInfo { is_const: [int], cval: [int], last_use: [int] }

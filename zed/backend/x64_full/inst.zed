@@ -445,11 +445,17 @@ x64_inst_eq(a: X64Inst, b: X64Inst) -> bool = a.op == b.op
 
 // --- 5. EVEX Lane Width (`LL`) & Opmask Predication (`aaa`, `z`) ---
 
-/// Packs EVEX opmask register [aaa] (`k0..k7`, `0` = unmasked) and zeroing bit [z] into `aaa + 8 * z`.
-evex_pred_pack(aaa: int, z: int) -> int = aaa + z * 8;
+/// Packs EVEX opmask register [aaa] (`k0..k7`, `0` = unmasked) and zeroing bit [z] into `aaa + 8 * z`. Bit
+/// multiplier for EVEX zeroing-masking flag `{z}` (`8`).
+EVEX_Z_BIT_STEP = 8;
+
+/// Maximum packed EVEX predicate (`aaa + 8 * z`, `15`).
+EVEX_PRED_MAX = 15;
+
+evex_pred_pack(aaa: int, z: int) -> int = aaa + z * EVEX_Z_BIT_STEP;
 
 /// Returns `true` iff packed predication [pred] is canonical (`aaa` in `0..=7`; `z = 1` needs `aaa != 0`).
-evex_pred_ok(pred: int) -> bool = pred >= 0 && pred <= 15 && pred != 8;
+evex_pred_ok(pred: int) -> bool = pred >= 0 && pred <= EVEX_PRED_MAX && pred != EVEX_Z_BIT_STEP;
 
 /// Returns the EVEX `LL` lane width of [i] (`OP_VPDPBUSD_ZMM` is ZMM-only, so its `LL` is fixed at `2`).
 evex_inst_ll(i: X64Inst) -> int = if i.op == OP_VPDPBUSD_ZMM then 2 else i.scale;

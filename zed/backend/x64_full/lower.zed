@@ -4,6 +4,18 @@
 //! Pure module (`PortCaps = []`). Lowers validated `IrFunc` + `RegAllocPlan` into canonical x86-64 machine
 //! bytes and structured relocations (`R_X86_64_64`, `R_X86_64_PC32`, `R_X86_64_PLT32`).
 
+import x64_abi_consts.{
+  RELOC_PC32_ADDEND,
+  SIB_SCALE_8,
+  STACK_SLOT_BYTES,
+  SYSV_GPR_ARG_MAX,
+  SYSV_XMM_ARG_MAX,
+  X64_REG_COUNT,
+  XMM_SCRATCH0,
+};
+
+import x64_enc_consts.{IMM32_BYTES, IMM64_BYTES};
+
 import bytes_util.{append_ints, fill_ints, fits_i32, gi, patch_i32, si};
 
 import isa_tiers.{FEAT_AVX, FEAT_FMA, isa_has_features};
@@ -177,16 +189,18 @@ local emit_prologue(fn: IrFunc, ra: RegAllocPlan) -> [int] {
     if op == IR_PARAM {
       dst_id = vreg_loc_id(ra, k);
       if gi(fn.types, k, 0) == TY_F64 {
-        src_id = if x_idx < 8 then x_idx else 16 + ra.spill_slots + stk_idx;
+        src_id = if x_idx < SYSV_XMM_ARG_MAX then x_idx else X64_REG_COUNT + ra.spill_slots + stk_idx;
         xd' = xd.push(dst_id);
         xs' = xs.push(src_id);
-        stk_idx' = stk_idx + (if x_idx >= 8 then 1 else 0);
+        stk_idx' = stk_idx + (if x_idx >= SYSV_XMM_ARG_MAX then 1 else 0);
         x_idx' = x_idx + 1;
       } else {
-        src_id = if g_idx < 6 then ra_sysv_gpr_arg(g_idx) else 16 + ra.spill_slots + stk_idx;
+        src_id = if g_idx < SYSV_GPR_ARG_MAX then ra_sysv_gpr_arg(g_idx) else X64_REG_COUNT
+          + ra.spill_slots
+          + stk_idx;
         gd' = gd.push(dst_id);
         gs' = gs.push(src_id);
-        stk_idx' = stk_idx + (if g_idx >= 6 then 1 else 0);
+        stk_idx' = stk_idx + (if g_idx >= SYSV_GPR_ARG_MAX then 1 else 0);
         g_idx' = g_idx + 1;
       };
     };
@@ -217,22 +231,22 @@ local marshal_call_args(
     while k < len;
     av = gi(fn.call_args, start + k, 0);
     if gi(fn.types, av, 0) == TY_F64 {
-      if x_idx < 8 {
+      if x_idx < SYSV_XMM_ARG_MAX {
         xd' = xd.push(x_idx);
         xs' = xs.push(vreg_loc_id(ra, av));
       } else {
-        b1 = load_xmm(b, ra, av, 14);
-        b' = emit1(b1, inst_mem(OP_MOVSD_STORE, REG_RSP, 14, stk_idx * 8));
+        b1 = load_xmm(b, ra, av, XMM_SCRATCH0);
+        b' = emit1(b1, inst_mem(OP_MOVSD_STORE, REG_RSP, XMM_SCRATCH0, stk_idx * STACK_SLOT_BYTES));
         stk_idx' = stk_idx + 1;
       };
       x_idx' = x_idx + 1;
     } else {
-      if g_idx < 6 {
+      if g_idx < SYSV_GPR_ARG_MAX {
         gd' = gd.push(ra_sysv_gpr_arg(g_idx));
         gs' = gs.push(vreg_loc_id(ra, av));
       } else {
         b1 = load_gpr(b, ra, av, REG_R11);
-        b' = emit1(b1, inst_mem(OP_STORE_MEM, REG_RSP, REG_R11, stk_idx * 8));
+        b' = emit1(b1, inst_mem(OP_STORE_MEM, REG_RSP, REG_R11, stk_idx * STACK_SLOT_BYTES));
         stk_idx' = stk_idx + 1;
       };
       g_idx' = g_idx + 1;
@@ -281,30 +295,30 @@ local lower_mem_call_op(buf: [int], st: LowerSt, fn: IrFunc, ra: RegAllocPlan, i
     (emit1(b1, inst_mem(OP_STORE_MEM, REG_R10, REG_R11, im)), st)
   } else if op == IR_RODATA_ADDR {
     b1 = emit1(buf, inst_mem(OP_LEA_RIP, REG_RAX, 0, 0));
-    st1 = add_reloc(st, b1.len - 4, RELOC_PC32, RELOC_SYM_RODATA, im - 4);
+    st1 = add_reloc(st, b1.len - IMM32_BYTES, RELOC_PC32, RELOC_SYM_RODATA, im + RELOC_PC32_ADDEND);
     (store_gpr(b1, ra, i, REG_RAX), st1)
   } else if op == IR_RODATA_F64 {
-    b1 = emit1(buf, inst_mem(OP_MOVSD_RIP, 14, 0, 0));
-    st1 = add_reloc(st, b1.len - 4, RELOC_PC32, RELOC_SYM_RODATA, im - 4);
-    (store_xmm(b1, ra, i, 14), st1)
+    b1 = emit1(buf, inst_mem(OP_MOVSD_RIP, XMM_SCRATCH0, 0, 0));
+    st1 = add_reloc(st, b1.len - IMM32_BYTES, RELOC_PC32, RELOC_SYM_RODATA, im + RELOC_PC32_ADDEND);
+    (store_xmm(b1, ra, i, XMM_SCRATCH0), st1)
   } else if op == IR_RODATA_LUT_LOAD {
     b1 = emit1(buf, inst_mem(OP_LEA_RIP, REG_R10, 0, 0));
-    st1 = add_reloc(st, b1.len - 4, RELOC_PC32, RELOC_SYM_RODATA, im - 4);
+    st1 = add_reloc(st, b1.len - IMM32_BYTES, RELOC_PC32, RELOC_SYM_RODATA, im + RELOC_PC32_ADDEND);
     b2 = load_gpr(b1, ra, u0, REG_R11);
-    b3 = emit1(b2, mk_inst(OP_LOAD_SIB, REG_RAX, REG_R10, REG_R11, 3, 0, 0, 0));
+    b3 = emit1(b2, mk_inst(OP_LOAD_SIB, REG_RAX, REG_R10, REG_R11, SIB_SCALE_8, 0, 0, 0));
     (store_gpr(b3, ra, i, REG_RAX), st1)
   } else if op == IR_SYM_ADDR_ABS64 {
     b1 = emit1(buf, inst_ri(OP_MOVABS, REG_RAX, 0));
-    st1 = add_reloc(st, b1.len - 8, RELOC_ABS64, im, 0);
+    st1 = add_reloc(st, b1.len - IMM64_BYTES, RELOC_ABS64, im, 0);
     (store_gpr(b1, ra, i, REG_RAX), st1)
   } else if op == IR_SYM_ADDR_PC32 {
     b1 = emit1(buf, inst_mem(OP_LEA_RIP, REG_RAX, 0, 0));
-    st1 = add_reloc(st, b1.len - 4, RELOC_PC32, im, -4);
+    st1 = add_reloc(st, b1.len - IMM32_BYTES, RELOC_PC32, im, RELOC_PC32_ADDEND);
     (store_gpr(b1, ra, i, REG_RAX), st1)
   } else if op == IR_CALL || op == IR_CALL_WORD {
     b0 = marshal_call_args(buf, fn, ra, u1, u2, -1);
     b1 = emit1(b0, mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 0, 0));
-    st1 = add_reloc(st, b1.len - 4, RELOC_PLT32, u0, -4);
+    st1 = add_reloc(st, b1.len - IMM32_BYTES, RELOC_PLT32, u0, RELOC_PC32_ADDEND);
     is_f = gi(fn.types, i, 0) == TY_F64;
     (if is_f then store_xmm(b1, ra, i, 0) else store_gpr(b1, ra, i, REG_RAX), st1)
   } else if op == IR_CALL_INDIRECT {
@@ -337,15 +351,15 @@ local lower_term_op(buf: [int], st: LowerSt, fn: IrFunc, ra: RegAllocPlan, i: in
     b1 = emit_phi_edge(buf, fn, ra, u1, u2);
     if u0 == cur_blk + 1 { (b1, st) } else {
       b2 = emit1(b1, mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0));
-      (b2, add_fixup(st, b2.len - 4, u0))
+      (b2, add_fixup(st, b2.len - IMM32_BYTES, u0))
     }
   } else if op == IR_BR_IF {
     b1 = emit1(load_gpr(buf, ra, u0, REG_R10), inst_rr(OP_TEST_RR, REG_R10, REG_R10));
     b2 = emit1(b1, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0));
-    st1 = add_fixup(st, b2.len - 4, u1);
+    st1 = add_fixup(st, b2.len - IMM32_BYTES, u1);
     if u2 == cur_blk + 1 { (b2, st1) } else {
       b3 = emit1(b2, mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0));
-      (b3, add_fixup(st1, b3.len - 4, u2))
+      (b3, add_fixup(st1, b3.len - IMM32_BYTES, u2))
     }
   } else if op == IR_RET {
     is_f = gi(fn.types, u0, 0) == TY_F64;
@@ -359,7 +373,7 @@ local lower_term_op(buf: [int], st: LowerSt, fn: IrFunc, ra: RegAllocPlan, i: in
     b2 = emit_epilogue_teardown(b1, ra, fn.cryptosafe, false, true);
     b2w = if fn.cryptosafe then emit1(b2, inst_rr(OP_XOR_RR, REG_R11, REG_R11)) else b2;
     b3 = emit1(b2w, mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0));
-    (b3, add_reloc(st, b3.len - 4, RELOC_PLT32, u0, -4))
+    (b3, add_reloc(st, b3.len - IMM32_BYTES, RELOC_PLT32, u0, RELOC_PC32_ADDEND))
   } else {
     b1 = marshal_call_args(buf, fn, ra, u1, u2, u0);
     b2 = emit_epilogue_teardown(b1, ra, fn.cryptosafe, false, true);
@@ -403,7 +417,7 @@ local lower_one_inst(
       true,
     );
     b1 = emit1(b0, mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 0, 0));
-    st1 = add_reloc(st, b1.len - 4, RELOC_PLT32, RELOC_SYM_FMA_F64, -4);
+    st1 = add_reloc(st, b1.len - IMM32_BYTES, RELOC_PLT32, RELOC_SYM_FMA_F64, RELOC_PC32_ADDEND);
     (store_xmm(b1, ra, i, 0), st1)
   } else if op >= IR_FADD && op <= IR_FMA {
     u0 = gi(fn.a0, i, 0);
@@ -425,8 +439,8 @@ local patch_branch_fixups(code: [int], blk_offs: [int], fix_offs: [int], fix_blk
     poff = gi(fix_offs, k, -1);
     tgt = gi(fix_blks, k, -1);
     toff = gi(blk_offs, tgt, -1);
-    rel = toff - (poff + 4);
-    if poff < 0 || poff + 4 > b.len || toff < 0 || !fits_i32(rel) {
+    rel = toff - (poff + IMM32_BYTES);
+    if poff < 0 || poff + IMM32_BYTES > b.len || toff < 0 || !fits_i32(rel) {
       ok' = false;
     } else {
       b' = patch_i32(b, poff, rel);

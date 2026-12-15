@@ -332,6 +332,24 @@ isa_inst_is_doit_safe(op: int) -> bool = op >= OP_ADD_RR && op <= OP_NEG_R
   || op == OP_CALL_REG
   || op >= OP_LEA_SIB && op <= OP_BMI_RORX;
 
+/// Number of distinct ISA tier masks exercised by `isa_o1_tier_doit_probe` (`5`).
+local ISA_PROBE_TIER_COUNT = 5;
+
+/// Number of opcode slots sampled by `isa_o1_tier_doit_probe` (`70`).
+local ISA_PROBE_OP_COUNT = 70;
+
+/// Packed bit weights for `isa_o1_tier_doit_probe` summary (`tier*64 + vl*32 + zmm*16 + doit*8 + sha`).
+local PROBE_W_TIER = 64;
+
+/// Packed bit weight for EVEX-VL flag (`32`).
+local PROBE_W_VL = 32;
+
+/// Packed bit weight for ZMM-512 flag (`16`).
+local PROBE_W_ZMM = 16;
+
+/// Packed bit weight for DOIT-safe flag (`8`).
+local PROBE_W_DOIT = 8;
+
 /// `O(1)` zero-allocation ISA tier + DOIT probe for hardware-PMU `ExpectZero` scaling benchmarks.
 ///
 /// ## Params
@@ -340,7 +358,7 @@ isa_inst_is_doit_safe(op: int) -> bool = op >= OP_ADD_RR && op <= OP_NEG_R
 /// ## Returns
 /// Packed deterministic summary `(tier * 64 + vl_bit * 32 + zmm_bit * 16 + doit_bit * 8 + sha_bit)`.
 isa_o1_tier_doit_probe(n: int) -> int {
-  k = (if n < 0 then 0 - n else n) mod 5;
+  k = (if n < 0 then 0 - n else n) mod ISA_PROBE_TIER_COUNT;
   mask = match k {
     0 -> TIER_BASELINE_MASK,
     1 -> TIER_V2_PLUS_MASK,
@@ -351,10 +369,10 @@ isa_o1_tier_doit_probe(n: int) -> int {
   tier = isa_select_tier(mask);
   vl = if isa_allows_evex_vl(mask) then 1 else 0;
   zmm = if isa_allows_zmm512(mask) then 1 else 0;
-  op = (if n < 0 then 0 - n else n) mod 70;
+  op = (if n < 0 then 0 - n else n) mod ISA_PROBE_OP_COUNT;
   doit = if isa_inst_is_doit_safe(op) then 1 else 0;
   sha = if isa_has_sha(mask) then 1 else 0;
-  tier * 64 + vl * 32 + zmm * 16 + doit * 8 + sha
+  tier * PROBE_W_TIER + vl * PROBE_W_VL + zmm * PROBE_W_ZMM + doit * PROBE_W_DOIT + sha
 }
 
 // --- 4. Decoupled EVEX Lane Width vs Opmask Predication Gating ---

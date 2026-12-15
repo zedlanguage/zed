@@ -14,25 +14,25 @@ import isa_tiers.{append_i, gi, push_u16, push_u32, push_u64, push_zeros};
 
 import lower_step.{reloc_call26, reloc_jump26, reloc_page21, reloc_pageoff12, sym_rodata};
 
-local RT_SYM_EXT0: int = 1004;
+local RT_SYM_EXT0 = 1004;
 
-local FIXED_SYM_RODATA: int = 0;
+local FIXED_SYM_RODATA = 0;
 
-local FIXED_SYM_RC_INC: int = 1;
+local FIXED_SYM_RC_INC = 1;
 
-local FIXED_SYM_RC_DEC: int = 2;
+local FIXED_SYM_RC_DEC = 2;
 
-local FIXED_SYM_ALLOC: int = 3;
+local FIXED_SYM_ALLOC = 3;
 
-local FIXED_SYM_CLOSURE_NEW: int = 4;
+local FIXED_SYM_CLOSURE_NEW = 4;
 
-local ELF_R_AARCH64_CALL26: int = 283;
+local ELF_R_AARCH64_CALL26 = 283;
 
-local ELF_R_AARCH64_JUMP26: int = 282;
+local ELF_R_AARCH64_JUMP26 = 282;
 
-local ELF_R_AARCH64_ADR_PREL_PG_HI21: int = 275;
+local ELF_R_AARCH64_ADR_PREL_PG_HI21 = 275;
 
-local ELF_R_AARCH64_ADD_ABS_LO12_NC: int = 277;
+local ELF_R_AARCH64_ADD_ABS_LO12_NC = 277;
 
 // --- 1. Dynamic ASCII Symbol-Table & Name Builders ---
 

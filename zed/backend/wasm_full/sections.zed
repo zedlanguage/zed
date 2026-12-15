@@ -5,6 +5,43 @@
 //! Memory (`5`), Global (`6`), Export (`7`), Start (`8`), Element (`9`), Code (`10`), Data (`11`), and
 //! DataCount (`12`).
 
+import consts.{
+  WASM_BLOCK_VOID,
+  WASM_EXT_FUNC,
+  WASM_LIMITS_MIN_MAX,
+  WASM_LIMITS_MIN_ONLY,
+  WASM_MOD_ERR_FUNC_CODE,
+  WASM_MOD_ERR_HEADER,
+  WASM_MOD_ERR_ORDER,
+  WASM_MOD_ERR_SECTION,
+  WASM_MOD_ERR_TRUNC,
+  WASM_MUT_CONST,
+  WASM_MUT_VAR,
+  WASM_OP_END,
+  WASM_OP_I32_CONST,
+  WASM_OP_I64_CONST,
+  WASM_SEC_CODE,
+  WASM_SEC_CUSTOM,
+  WASM_SEC_DATA,
+  WASM_SEC_DATACOUNT,
+  WASM_SEC_ELEMENT,
+  WASM_SEC_EXPORT,
+  WASM_SEC_FUNCTION,
+  WASM_SEC_GLOBAL,
+  WASM_SEC_IMPORT,
+  WASM_SEC_MEMORY,
+  WASM_SEC_START,
+  WASM_SEC_TABLE,
+  WASM_SEC_TYPE,
+  WASM_TY_FUNC,
+  WASM_VAL_F32,
+  WASM_VAL_F64,
+  WASM_VAL_FUNCREF,
+  WASM_VAL_I32,
+  WASM_VAL_I64,
+  WASM_VAL_V128,
+};
+
 import leb128.{WASM_MAX_U32, append_bytes, get_byte, push_sleb_unchecked, push_uleb_unchecked, str_to_bytes};
 
 import validate_body.{verify_all_code_bodies};
@@ -31,64 +68,64 @@ struct ModuleValidation {
 }
 
 /// Core WebAssembly Custom section ID (`0`).
-SEC_CUSTOM() -> int[0..=12] = 0;
+SEC_CUSTOM() -> int[0..=12] = WASM_SEC_CUSTOM;
 
 /// Core WebAssembly Type section ID (`1`).
-SEC_TYPE() -> int[0..=12] = 1;
+SEC_TYPE() -> int[0..=12] = WASM_SEC_TYPE;
 
 /// Core WebAssembly Import section ID (`2`).
-SEC_IMPORT() -> int[0..=12] = 2;
+SEC_IMPORT() -> int[0..=12] = WASM_SEC_IMPORT;
 
 /// Core WebAssembly Function section ID (`3`).
-SEC_FUNCTION() -> int[0..=12] = 3;
+SEC_FUNCTION() -> int[0..=12] = WASM_SEC_FUNCTION;
 
 /// Core WebAssembly Table section ID (`4`).
-SEC_TABLE() -> int[0..=12] = 4;
+SEC_TABLE() -> int[0..=12] = WASM_SEC_TABLE;
 
 /// Core WebAssembly Memory section ID (`5`).
-SEC_MEMORY() -> int[0..=12] = 5;
+SEC_MEMORY() -> int[0..=12] = WASM_SEC_MEMORY;
 
 /// Core WebAssembly Global section ID (`6`).
-SEC_GLOBAL() -> int[0..=12] = 6;
+SEC_GLOBAL() -> int[0..=12] = WASM_SEC_GLOBAL;
 
 /// Core WebAssembly Export section ID (`7`).
-SEC_EXPORT() -> int[0..=12] = 7;
+SEC_EXPORT() -> int[0..=12] = WASM_SEC_EXPORT;
 
 /// Core WebAssembly Start section ID (`8`).
-SEC_START() -> int[0..=12] = 8;
+SEC_START() -> int[0..=12] = WASM_SEC_START;
 
 /// Core WebAssembly Element section ID (`9`).
-SEC_ELEMENT() -> int[0..=12] = 9;
+SEC_ELEMENT() -> int[0..=12] = WASM_SEC_ELEMENT;
 
 /// Core WebAssembly Code section ID (`10`).
-SEC_CODE() -> int[0..=12] = 10;
+SEC_CODE() -> int[0..=12] = WASM_SEC_CODE;
 
 /// Core WebAssembly Data section ID (`11`).
-SEC_DATA() -> int[0..=12] = 11;
+SEC_DATA() -> int[0..=12] = WASM_SEC_DATA;
 
 /// Core WebAssembly DataCount section ID (`12`).
-SEC_DATACOUNT() -> int[0..=12] = 12;
+SEC_DATACOUNT() -> int[0..=12] = WASM_SEC_DATACOUNT;
 
 /// Core WebAssembly `i32` value type byte (`0x7F`).
-VAL_I32() -> int[0..=255] = 127;
+VAL_I32() -> int[0..=255] = WASM_VAL_I32;
 
 /// Core WebAssembly `i64` value type byte (`0x7E`).
-VAL_I64() -> int[0..=255] = 126;
+VAL_I64() -> int[0..=255] = WASM_VAL_I64;
 
 /// Core WebAssembly `f32` value type byte (`0x7D`).
-VAL_F32() -> int[0..=255] = 125;
+VAL_F32() -> int[0..=255] = WASM_VAL_F32;
 
 /// Core WebAssembly `f64` value type byte (`0x7C`).
-VAL_F64() -> int[0..=255] = 124;
+VAL_F64() -> int[0..=255] = WASM_VAL_F64;
 
 /// Core WebAssembly `v128` SIMD value type byte (`0x7B`).
-VAL_V128() -> int[0..=255] = 123;
+VAL_V128() -> int[0..=255] = WASM_VAL_V128;
 
 /// Core WebAssembly `funcref` reference type byte (`0x70`).
-VAL_FUNCREF() -> int[0..=255] = 112;
+VAL_FUNCREF() -> int[0..=255] = WASM_VAL_FUNCREF;
 
 /// Core WebAssembly empty block type byte (`0x40`).
-BLOCK_VOID() -> int[0..=255] = 64;
+BLOCK_VOID() -> int[0..=255] = WASM_BLOCK_VOID;
 
 /// Returns the canonical 8-byte core WebAssembly binary header (`\0asm\x01\x00\x00\x00`).
 wasm_core_header() -> [int] = [0, 97, 115, 109, 1, 0, 0, 0];
@@ -152,7 +189,7 @@ frame_section(sec_id: int[0..=12], payload: [int]) -> [int] | #wasmSectionBounds
 
 /// Encodes a core function signature `0x60 <params> <results>`.
 encode_func_type(params: [int], results: [int]) -> [int] {
-  p0 = append_bytes(push_uleb_unchecked([96], params.len), params);
+  p0 = append_bytes(push_uleb_unchecked([WASM_TY_FUNC], params.len), params);
   append_bytes(push_uleb_unchecked(p0, results.len), results)
 }
 
@@ -164,7 +201,7 @@ encode_vec_payload(count: int[0..], entries_bytes: [int]) -> [int] = append_byte
 
 /// Frames a Type section (`1`) from [count] concatenated type entries.
 emit_type_section(count: int[0..], entries_bytes: [int]) -> [int] = frame_section(
-  1,
+  WASM_SEC_TYPE,
   encode_vec_payload(count, entries_bytes),
 )
   else #wasmSectionBounds -> [];
@@ -172,12 +209,12 @@ emit_type_section(count: int[0..], entries_bytes: [int]) -> [int] = frame_sectio
 /// Encodes a single function import entry (`mod`, `name`, `kind=0`, `type_idx`).
 encode_func_import(mod_name: Utf8String, field_name: Utf8String, type_idx: int[0..]) -> [int] {
   b0 = append_bytes(encode_wasm_name(mod_name), encode_wasm_name(field_name));
-  push_uleb_unchecked(b0.push(0), type_idx)
+  push_uleb_unchecked(b0.push(WASM_EXT_FUNC), type_idx)
 }
 
 /// Frames an Import section (`2`) from [count] concatenated import entries.
 emit_import_section(count: int[0..], entries_bytes: [int]) -> [int] = if count == 0 { [] } else {
-  frame_section(2, encode_vec_payload(count, entries_bytes)) else #wasmSectionBounds -> []
+  frame_section(WASM_SEC_IMPORT, encode_vec_payload(count, entries_bytes)) else #wasmSectionBounds -> []
 };
 
 /// Frames a Function section (`3`) from the list of function [type_indices].
@@ -187,36 +224,36 @@ emit_function_section(type_indices: [int]) -> [int] {
     while i < type_indices.len;
     out' = push_uleb_unchecked(out, get_byte(type_indices, i, 0));
   }.out;
-  frame_section(3, pl) else #wasmSectionBounds -> []
+  frame_section(WASM_SEC_FUNCTION, pl) else #wasmSectionBounds -> []
 }
 
 /// Frames a Table section (`4`) declaring one `funcref` table with limits `[min_elems..=max_elems]`.
 emit_table_section(min_elems: int[0..], max_elems: int) -> [int] {
   pl = if max_elems >= min_elems {
-    push_uleb_unchecked(push_uleb_unchecked([1, VAL_FUNCREF(), 1], min_elems), max_elems)
-  } else { push_uleb_unchecked([1, VAL_FUNCREF(), 0], min_elems) };
-  frame_section(4, pl) else #wasmSectionBounds -> []
+    push_uleb_unchecked(push_uleb_unchecked([1, WASM_VAL_FUNCREF, WASM_LIMITS_MIN_MAX], min_elems), max_elems)
+  } else { push_uleb_unchecked([1, WASM_VAL_FUNCREF, WASM_LIMITS_MIN_ONLY], min_elems) };
+  frame_section(WASM_SEC_TABLE, pl) else #wasmSectionBounds -> []
 }
 
 /// Frames a Memory section (`5`) with limits `[min_pages..=max_pages]` (`max_pages < 0` unbounded).
 emit_memory_section(min_pages: int[0..], max_pages: int) -> [int] {
   pl = if max_pages >= min_pages {
-    push_uleb_unchecked(push_uleb_unchecked([1, 1], min_pages), max_pages)
-  } else { push_uleb_unchecked([1, 0], min_pages) };
-  frame_section(5, pl) else #wasmSectionBounds -> []
+    push_uleb_unchecked(push_uleb_unchecked([1, WASM_LIMITS_MIN_MAX], min_pages), max_pages)
+  } else { push_uleb_unchecked([1, WASM_LIMITS_MIN_ONLY], min_pages) };
+  frame_section(WASM_SEC_MEMORY, pl) else #wasmSectionBounds -> []
 }
 
-/// Encodes one `i32` global entry (`mut`/`const`) initialized to [init_val].
 local wrap_s32(v: int) -> int = if v >= 2147483648 && v <= 4294967295 then v - 4294967296 else v;
 
+/// Encodes one `i32` global entry (`mut`/`const`) initialized to [init_val].
 encode_i32_global(is_mut: bool, init_val: int) -> [int] {
-  m_byte = if is_mut then 1 else 0;
-  push_sleb_unchecked([VAL_I32(), m_byte, 65], wrap_s32(init_val)).push(11)
+  m_byte = if is_mut then WASM_MUT_VAR else WASM_MUT_CONST;
+  push_sleb_unchecked([WASM_VAL_I32, m_byte, WASM_OP_I32_CONST], wrap_s32(init_val)).push(WASM_OP_END)
 }
 
 /// Frames a Global section (`6`) from [count] concatenated global entries.
 emit_global_section(count: int[0..], entries_bytes: [int]) -> [int] = if count == 0 { [] } else {
-  frame_section(6, encode_vec_payload(count, entries_bytes)) else #wasmSectionBounds -> []
+  frame_section(WASM_SEC_GLOBAL, encode_vec_payload(count, entries_bytes)) else #wasmSectionBounds -> []
 };
 
 /// Encodes one Export entry (`kind`: `0=func, 1=table, 2=mem, 3=global`).
@@ -227,19 +264,19 @@ encode_export_entry(name: Utf8String, kind: int[0..=3], idx: int[0..]) -> [int] 
 
 /// Frames an Export section (`7`) from [count] concatenated export entries.
 emit_export_section(count: int[0..], entries_bytes: [int]) -> [int] = if count == 0 { [] } else {
-  frame_section(7, encode_vec_payload(count, entries_bytes)) else #wasmSectionBounds -> []
+  frame_section(WASM_SEC_EXPORT, encode_vec_payload(count, entries_bytes)) else #wasmSectionBounds -> []
 };
 
 /// Frames an active Element section (`9`) populating table `0` at [offset] with [func_idxs].
 emit_element_section(offset: int[0..], func_idxs: [int]) -> [int] {
-  p0 = push_sleb_unchecked([1, 0, 65], wrap_s32(offset)).push(11);
+  p0 = push_sleb_unchecked([1, 0, WASM_OP_I32_CONST], wrap_s32(offset)).push(WASM_OP_END);
   p1 = push_uleb_unchecked(p0, func_idxs.len);
   pl = loop i {
     initial .out = p1;
     while i < func_idxs.len;
     out' = push_uleb_unchecked(out, get_byte(func_idxs, i, 0));
   }.out;
-  frame_section(9, pl) else #wasmSectionBounds -> []
+  frame_section(WASM_SEC_ELEMENT, pl) else #wasmSectionBounds -> []
 }
 
 /// Frames a single function body (ULEB128 byte length + body bytes) for the Code section.
@@ -250,16 +287,16 @@ encode_code_body(body_bytes: [int]) -> [int] = append_bytes(
 
 /// Frames a Code section (`10`) from [count] length-prefixed function bodies.
 emit_code_section(count: int[0..], bodies_bytes: [int]) -> [int] = frame_section(
-  10,
+  WASM_SEC_CODE,
   encode_vec_payload(count, bodies_bytes),
 )
   else #wasmSectionBounds -> [];
 
 /// Frames an active Data section (`11`) loading [data_bytes] into memory `0` at [offset].
 emit_data_section(offset: int[0..], data_bytes: [int]) -> [int] = if data_bytes.len == 0 { [] } else {
-  p0 = push_sleb_unchecked([1, 0, 65], wrap_s32(offset)).push(11);
+  p0 = push_sleb_unchecked([1, 0, WASM_OP_I32_CONST], wrap_s32(offset)).push(WASM_OP_END);
   p1 = append_bytes(push_uleb_unchecked(p0, data_bytes.len), data_bytes);
-  frame_section(11, p1) else #wasmSectionBounds -> []
+  frame_section(WASM_SEC_DATA, p1) else #wasmSectionBounds -> []
 };
 
 /// Deterministically validates a core WebAssembly 2.0 + SIMD128 + WasmGC binary module (`O(n)` single pass),
@@ -267,11 +304,14 @@ emit_data_section(offset: int[0..], data_bytes: [int]) -> [int] = if data_bytes.
 /// stack/type-polymorphism soundness.
 validate_core_module(bytes: [int]) -> ModuleValidation | WasmModErr {
   m = parse_wasm_module_meta(bytes);
-  if m.err_code == 1 { #wasmBadHeader } else if m.err_code == 2 { #wasmBadSection } else if m.err_code == 3 {
-    #wasmBadOrder
-  } else if m.err_code == 4 { #wasmTruncated } else if m.err_code == 5 {
-    #wasmFuncCodeMismatch
-  } else if !verify_all_code_bodies(bytes, m) { #wasmBadSection } else {
+  if m.err_code == WASM_MOD_ERR_HEADER { #wasmBadHeader } else if m.err_code == WASM_MOD_ERR_SECTION {
+    #wasmBadSection
+  } else if m.err_code == WASM_MOD_ERR_ORDER { #wasmBadOrder } else if m.err_code == WASM_MOD_ERR_TRUNC {
+    #wasmTruncated
+  } else if m.err_code == WASM_MOD_ERR_FUNC_CODE { #wasmFuncCodeMismatch } else if !verify_all_code_bodies(
+    bytes,
+    m,
+  ) { #wasmBadSection } else {
     ModuleValidation(
       section_count: m.sec_cnt,
       type_count: m.sec_type_cnt,
@@ -296,9 +336,9 @@ sections_self_check() -> int {
   sec_tb = emit_table_section(1, 4);
   sec_me = emit_memory_section(1, 2);
   sec_gl = emit_global_section(1, encode_i32_global(true, 16));
-  sec_ex = emit_export_section(1, encode_export_entry("main", 0, 0));
+  sec_ex = emit_export_section(1, encode_export_entry("main", WASM_EXT_FUNC, 0));
   sec_el = emit_element_section(0, [0]);
-  sec_cd = emit_code_section(1, encode_code_body([0, 66, 42, 11]));
+  sec_cd = emit_code_section(1, encode_code_body([0, WASM_OP_I64_CONST, 42, WASM_OP_END]));
   sec_da = emit_data_section(0, [1, 2, 3, 4]);
   m0 = append_bytes(append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn), sec_tb);
   m1 = append_bytes(append_bytes(append_bytes(m0, sec_me), sec_gl), sec_ex);

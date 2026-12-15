@@ -257,15 +257,15 @@ local dec_dp_reg(w: int) -> ArmInst {
 }
 
 /// Decodes GPR & FP load/store unsigned offset, register-indexed, unscaled, and pair ops.
-local A64_MEM_MODE_REG_OR_LIT: int = 0;
+local A64_MEM_MODE_REG_OR_LIT = 0;
 
-local A64_MEM_MODE_UOFF: int = 1;
+local A64_MEM_MODE_UOFF = 1;
 
-local A64_PAIR_MODE_POST: int = 1;
+local A64_PAIR_MODE_POST = 1;
 
-local A64_PAIR_MODE_OFFSET: int = 2;
+local A64_PAIR_MODE_OFFSET = 2;
 
-local A64_PAIR_MODE_PRE: int = 3;
+local A64_PAIR_MODE_PRE = 3;
 
 local dec_mem(w: int) -> ArmInst {
   top5 = ubits(w, 27, 5);

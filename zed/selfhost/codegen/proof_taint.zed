@@ -23,6 +23,7 @@ import codegen.proof_taint_refine.{
   mark_taint,
   mark_taint_slice,
   seed_lambda_taint,
+  seed_prim_output_taint,
   untracked_bit,
 };
 
@@ -256,6 +257,7 @@ local seed_one_node(
       (m2, w2) = mark_taint_slice(outs, bit, masks, work);
       (ab2, m2, w2)
     },
+    #prim(_) -> seed_prim_output_taint(m, outs, ab, masks, work),
     _ -> (ab, masks, work),
   }
 }

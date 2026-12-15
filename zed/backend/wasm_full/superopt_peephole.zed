@@ -8,6 +8,8 @@
 //! - capability-gated SIMD128 emission (`#wasmSimdRequired` when disabled), while strictly preserving
 //!   `@cryptosafe` constant-time and stack-type invariants.
 
+import consts.{WASM_BLOCK_VOID};
+
 import leb128.{get_byte};
 
 import lower_ir.{
@@ -162,7 +164,7 @@ superopt_zir_module(m: ZirModule) -> ZirModule {
       else #outOfBounds -> ZirFunc(
         export_name: "",
         param_types: [],
-        ret_type: 64,
+        ret_type: WASM_BLOCK_VOID,
         local_types: [],
         ops: [],
         arg0: [],
