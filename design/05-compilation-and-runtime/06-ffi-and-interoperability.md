@@ -235,7 +235,7 @@ Every generated `<prefix>.h` guarantees ABI soundness at compile time and load t
    - valid UTF-8 and trailing NUL byte at `ptr[len]` on every `<prefix>_str`,
    - strictly ascending key order with zero duplicates on sets/maps,
    - valid enum discriminant tags on every union.
-   - Any violation returns cleanly with result tag `<fn>_result_invalidArgument` carrying the 0-based index of the first invalid parameter—**never undefined behavior**.
+   - Any violation returns cleanly with result tag `<fn>_result_invalidArgument` carrying the 1-based index of the first invalid parameter (`0` on success)—**never undefined behavior**.
 
 ### 9.3 Single Contiguous `malloc` Arena (`O(N)` DAG Export & `O(1)` Free)
 
