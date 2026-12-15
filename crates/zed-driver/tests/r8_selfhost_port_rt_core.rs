@@ -658,8 +658,7 @@ fn four_way_map_insert() -> TestRes {
 
 #[test]
 fn four_way_map_remove() -> TestRes {
-    let expected =
-        native_items("m=Map((1,7)); v=m[1] else #notFound -> -1; n=m.remove(1); [v,n.len]")?;
+    let expected = native_items("m=Map((1,7)); v=m[1]; n=m.remove(1); [v,n.len]")?;
     four_way(
         "map_remove",
         &[case("probe_map_remove(1)".into(), expected)],

@@ -27,11 +27,95 @@ type ArchiveError = #outputLimitExceeded
 /// Default [ArchiveLimits] (`64 MiB`, `65536` entries, `100x` ratio).
 ///
 /// ## Returns
+/// Default maximum uncompressed archive bytes (`64 MiB`).
+local ARCHIVE_DEFAULT_MAX_BYTES = 67108864;
+
+/// Default maximum archive entry count (`65536`).
+local ARCHIVE_DEFAULT_MAX_ENTRIES = 65536;
+
+/// Default maximum compression ratio (`100:1`).
+local ARCHIVE_DEFAULT_MAX_RATIO = 100;
+
+/// Minimum uncompressed byte size before enforcing the compression-ratio bomb check (`16 KiB`).
+local ARCHIVE_RATIO_FLOOR_BYTES = 16384;
+
+/// 32-bit all-ones mask (`0xFFFF_FFFF`).
+local U32_MASK = 4294967295;
+
+/// 32-bit MSB mask (`0x8000_0000`).
+local U32_MSB = 2147483648;
+
+/// Low-byte mask (`0xFF`).
+local BYTE_MASK = 255;
+
+/// Number of bits per byte (`8`).
+local BITS_PER_BYTE = 8;
+
+/// Number of bits per 32-bit word (`32`) and 64-bit word (`64`).
+local U32_BITS = 32;
+
+/// Number of bits in a 64-bit word (`64`).
+local U64_BITS = 64;
+
+/// Reflected IEEE 802.3 CRC-32 polynomial (`0xEDB8_8320`).
+local CRC32_IEEE_POLY = 3988292384;
+
+/// Normal CRC-32/MPEG-2 polynomial (`0x04C1_1DB7`).
+local CRC32_MPEG2_POLY = 79764919;
+
+/// Reflected CRC-64/ECMA-182 polynomial (`0xC96C_5795_D787_0F42`).
+local CRC64_ECMA_POLY = 14514072000185962306;
+
+/// 64-bit FNV-1a offset basis (`0xCBF2_9CE4_8422_2325`).
+local FNV1A_64_OFFSET = 14695981039346656037;
+
+/// 64-bit FNV-1a prime (`0x0100_0000_01B3`).
+local FNV1A_64_PRIME = 1099511628211;
+
+/// SHA-256 block size in bytes (`64`), length-field offset (`56`), and padding marker (`0x80`).
+local SHA256_BLOCK_BYTES = 64;
+
+/// SHA-256 padding target length modulo 64 (`56`).
+local SHA256_PAD_REM = 56;
+
+/// SHA-256 initial padding byte (`0x80`).
+local SHA256_PAD_BYTE = 128;
+
+/// Bit shifts for big-endian `u32` packing (`24`, `16`, `8`).
+local SHIFT_24 = 24;
+
+/// Bit shift for byte 1 of a big-endian `u32` (`16`).
+local SHIFT_16 = 16;
+
+/// ASCII codes for archive path sanitization (`'A'`, `'Z'`, `'a'`, `'z'`, `'/'`, `'\'`, `'.'`, `':'`).
+local ASCII_UPPER_A = 65;
+
+/// ASCII code of `'Z'`.
+local ASCII_UPPER_Z = 90;
+
+/// ASCII code of `'a'`.
+local ASCII_LOWER_A = 97;
+
+/// ASCII code of `'z'`.
+local ASCII_LOWER_Z = 122;
+
+/// ASCII code of `'/'`.
+local ASCII_SLASH = 47;
+
+/// ASCII code of `'\\'`.
+local ASCII_BACKSLASH = 92;
+
+/// ASCII code of `'.'`.
+local ASCII_DOT = 46;
+
+/// ASCII code of `':'`.
+local ASCII_COLON = 58;
+
 /// Default fail-closed [ArchiveLimits].
 archive_limits_default() -> ArchiveLimits = ArchiveLimits(
-  max_uncompressed_bytes: 67108864,
-  max_entry_count: 65536,
-  max_compression_ratio: 100,
+  max_uncompressed_bytes: ARCHIVE_DEFAULT_MAX_BYTES,
+  max_entry_count: ARCHIVE_DEFAULT_MAX_ENTRIES,
+  max_compression_ratio: ARCHIVE_DEFAULT_MAX_RATIO,
 );
 
 /// Checks output byte budget and anti-zip-bomb expansion ratio matching `ArchiveLimits::check_output`.
@@ -46,7 +130,7 @@ archive_limits_default() -> ArchiveLimits = ArchiveLimits(
 archive_check_output(lim: ArchiveLimits, compressed_len: int, uncompressed_len: int) -> bool
   | ArchiveError = if uncompressed_len > lim.max_uncompressed_bytes {
   #outputLimitExceeded
-} else if lim.max_compression_ratio > 0 && uncompressed_len > 16384 {
+} else if lim.max_compression_ratio > 0 && uncompressed_len > ARCHIVE_RATIO_FLOOR_BYTES {
   denom = if compressed_len > 1 then compressed_len else 1;
   if uncompressed_len > denom * lim.max_compression_ratio { #compressionRatioExceeded } else { true }
 } else { true };
@@ -71,16 +155,16 @@ archive_check_entries(lim: ArchiveLimits, count: int) -> bool | ArchiveError = i
 /// Unsigned 32-bit IEEE CRC-32 matching `zed_rt::codec_archive::crc32_ieee`.
 crc32_ieee(data: [int]) -> int {
   final_crc = loop i {
-    initial .crc = 4294967295;
+    initial .crc = U32_MASK;
     while i < data.len;
-    b = bitAnd(data[i] else #outOfBounds -> 0, 255);
+    b = bitAnd(data[i] else #outOfBounds -> 0, BYTE_MASK);
     crc' = loop bit {
       initial .c = bitXor(crc, b);
-      while bit < 8;
-      c' = if bitAnd(c, 1) != 0 then bitXor(3988292384, shr(c, 1)) else shr(c, 1);
+      while bit < BITS_PER_BYTE;
+      c' = if bitAnd(c, 1) != 0 then bitXor(CRC32_IEEE_POLY, shr(c, 1)) else shr(c, 1);
     }.c;
   }.crc;
-  mask_u32(bitXor(final_crc, 4294967295))
+  mask_u32(bitXor(final_crc, U32_MASK))
 }
 
 /// Computes exact bzip2 MSB-first CRC-32 (polynomial `0x04C11DB7`).
@@ -92,17 +176,17 @@ crc32_ieee(data: [int]) -> int {
 /// Unsigned 32-bit bzip2 CRC-32 matching `zed_rt::codec_archive::crc32_bzip2`.
 crc32_bzip2(data: [int]) -> int {
   final_crc = loop i {
-    initial .crc = 4294967295;
+    initial .crc = U32_MASK;
     while i < data.len;
-    b = bitAnd(data[i] else #outOfBounds -> 0, 255);
+    b = bitAnd(data[i] else #outOfBounds -> 0, BYTE_MASK);
     crc' = loop bit {
-      initial .c = bitXor(crc, shl(b, 24));
-      while bit < 8;
+      initial .c = bitXor(crc, shl(b, SHIFT_24));
+      while bit < BITS_PER_BYTE;
       shifted = mask_u32(shl(c, 1));
-      c' = if bitAnd(c, 2147483648) != 0 then bitXor(shifted, 79764919) else shifted;
+      c' = if bitAnd(c, U32_MSB) != 0 then bitXor(shifted, CRC32_MPEG2_POLY) else shifted;
     }.c;
   }.crc;
-  mask_u32(bitXor(final_crc, 4294967295))
+  mask_u32(bitXor(final_crc, U32_MASK))
 }
 
 /// Computes exact `.xz` ECMA-182 reflected CRC-64 (polynomial `0xC96C5795D7870F42`).
@@ -113,15 +197,15 @@ crc32_bzip2(data: [int]) -> int {
 /// ## Returns
 /// Unsigned 64-bit ECMA-182 CRC-64 matching `zed_rt::codec_archive::crc64_xz`.
 crc64_xz(data: [int]) -> int {
-  u64m = shl(1, 64) - 1;
-  poly = 14514072000185962306;
+  u64m = shl(1, U64_BITS) - 1;
+  poly = CRC64_ECMA_POLY;
   final_crc = loop i {
     initial .crc = u64m;
     while i < data.len;
-    b = bitAnd(data[i] else #outOfBounds -> 0, 255);
+    b = bitAnd(data[i] else #outOfBounds -> 0, BYTE_MASK);
     crc' = loop bit {
       initial .c = bitXor(crc, b);
-      while bit < 8;
+      while bit < BITS_PER_BYTE;
       c' = if bitAnd(c, 1) != 0 then bitXor(poly, shr(c, 1)) else shr(c, 1);
     }.c;
   }.crc;
@@ -136,10 +220,10 @@ crc64_xz(data: [int]) -> int {
 /// ## Returns
 /// Unsigned 64-bit FNV-1a digest.
 fnv1a_64_bytes(bytes: [int]) -> int = loop i {
-  initial .h = 14695981039346656037;
+  initial .h = FNV1A_64_OFFSET;
   while i < bytes.len;
-  b = bitAnd(bytes[i] else #outOfBounds -> 0, 255);
-  h' = mask_u64(bitXor(h, b) * 1099511628211);
+  b = bitAnd(bytes[i] else #outOfBounds -> 0, BYTE_MASK);
+  h' = mask_u64(bitXor(h, b) * FNV1A_64_PRIME);
 }.h;
 
 /// Rotates unsigned 32-bit word [x] right by [n] bits.
@@ -150,7 +234,7 @@ fnv1a_64_bytes(bytes: [int]) -> int = loop i {
 ///
 /// ## Returns
 /// Rotated 32-bit unsigned integer.
-local rotr32(x: int, n: int[0..=31]) -> int = mask_u32(bitOr(shr(x, n), shl(x, 32 - n)));
+local rotr32(x: int, n: int[0..=31]) -> int = mask_u32(bitOr(shr(x, n), shl(x, U32_BITS - n)));
 
 /// Returns the 64 FIPS 180-4 SHA-256 round constants `K[0..64]`.
 ///
@@ -237,10 +321,10 @@ local sha256_compress(state: [int], buf: [int], off: int, ks: [int]) -> [int] {
   w0 = loop i {
     initial .w: [int] = [];
     while i < 16;
-    b0 = bitAnd(buf[off + i * 4] else #outOfBounds -> 0, 255);
-    b1 = bitAnd(buf[off + i * 4 + 1] else #outOfBounds -> 0, 255);
-    b2 = bitAnd(buf[off + i * 4 + 2] else #outOfBounds -> 0, 255);
-    b3 = bitAnd(buf[off + i * 4 + 3] else #outOfBounds -> 0, 255);
+    b0 = bitAnd(buf[off + i * 4] else #outOfBounds -> 0, BYTE_MASK);
+    b1 = bitAnd(buf[off + i * 4 + 1] else #outOfBounds -> 0, BYTE_MASK);
+    b2 = bitAnd(buf[off + i * 4 + 2] else #outOfBounds -> 0, BYTE_MASK);
+    b3 = bitAnd(buf[off + i * 4 + 3] else #outOfBounds -> 0, BYTE_MASK);
     w' = w.push(bitOr(shl(b0, 24), bitOr(shl(b1, 16), bitOr(shl(b2, 8), b3))));
   }.w;
   w = loop i {
@@ -265,7 +349,7 @@ local sha256_compress(state: [int], buf: [int], off: int, ks: [int]) -> [int] {
     initial .h = state[7] else #outOfBounds -> 0;
     while i < 64;
     s1 = bitXor(rotr32(e, 6), bitXor(rotr32(e, 11), rotr32(e, 25)));
-    not_e = bitXor(e, 4294967295);
+    not_e = bitXor(e, U32_MASK);
     ch = bitXor(bitAnd(e, f), bitAnd(not_e, g));
     t1 = mask_u32(h + s1 + ch + (ks[i] else #outOfBounds -> 0) + (w[i] else #outOfBounds -> 0));
     s0 = bitXor(rotr32(a, 2), bitXor(rotr32(a, 13), rotr32(a, 22)));
@@ -303,20 +387,20 @@ sha256_bytes(data: [int]) -> [int] {
   padded0 = loop i {
     initial .out: [int] = [];
     while i < data.len;
-    out' = out.push(bitAnd(data[i] else #outOfBounds -> 0, 255));
-  }.out.push(128);
+    out' = out.push(bitAnd(data[i] else #outOfBounds -> 0, BYTE_MASK));
+  }.out.push(SHA256_PAD_BYTE);
   padded1 = loop {
     initial .out = padded0;
-    while out.len mod 64 != 56;
+    while out.len mod SHA256_BLOCK_BYTES != SHA256_PAD_REM;
     out' = out.push(0);
   }.out;
-  bit_len = mask_u64(data.len * 8);
+  bit_len = mask_u64(data.len * BITS_PER_BYTE);
   padded = loop i {
     initial .out = padded1;
     while i < 8;
     d = 7 - i;
-    sh = if d >= 0 then d * 8 else 0;
-    out' = out.push(bitAnd(shr(bit_len, sh), 255));
+    sh = if d >= 0 then d * BITS_PER_BYTE else 0;
+    out' = out.push(bitAnd(shr(bit_len, sh), BYTE_MASK));
   }.out;
   ks = sha256_k();
   init_st = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225];
@@ -325,17 +409,17 @@ sha256_bytes(data: [int]) -> [int] {
     initial off = 0;
     while off < padded.len;
     st' = sha256_compress(st, padded, off, ks);
-    off' = off + 64;
+    off' = off + SHA256_BLOCK_BYTES;
   }.st;
   loop i {
     initial .out: [int] = [];
     while i < 8;
     word = final_st[i] else #outOfBounds -> 0;
     out' = out
-      .push(bitAnd(shr(word, 24), 255))
-      .push(bitAnd(shr(word, 16), 255))
-      .push(bitAnd(shr(word, 8), 255))
-      .push(bitAnd(word, 255));
+      .push(bitAnd(shr(word, SHIFT_24), BYTE_MASK))
+      .push(bitAnd(shr(word, SHIFT_16), BYTE_MASK))
+      .push(bitAnd(shr(word, BITS_PER_BYTE), BYTE_MASK))
+      .push(bitAnd(word, BYTE_MASK));
   }.out
 }
 
@@ -346,7 +430,8 @@ sha256_bytes(data: [int]) -> [int] {
 ///
 /// ## Returns
 /// `true` for ASCII letters.
-local is_ascii_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+local is_ascii_alpha(b: int) -> bool = b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z
+  || b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z;
 
 /// Validates and normalizes an archive entry path byte slice against ZipSlip traversal attacks.
 ///
@@ -357,12 +442,12 @@ local is_ascii_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122
 /// Normalized `/`-joined byte slice or `#unsafeArchivePath`.
 normalize_archive_path_bytes(raw: [int]) -> [int] | ArchiveError {
   bad_raw = raw.len == 0
-    || (raw[0] else #outOfBounds -> 0) == 47
+    || (raw[0] else #outOfBounds -> 0) == ASCII_SLASH
     || loop i {
       initial .bad = false;
       while i < raw.len && !bad;
       b = raw[i] else #outOfBounds -> 0;
-      if b == 0 || b == 92 {
+      if b == 0 || b == ASCII_BACKSLASH {
         bad' = true;
       };
     }.bad;
@@ -374,7 +459,7 @@ normalize_archive_path_bytes(raw: [int]) -> [int] | ArchiveError {
       while pos <= raw.len && !bad;
       seg_end = loop {
         initial .j = pos;
-        while j < raw.len && (raw[j] else #outOfBounds -> 47) != 47;
+        while j < raw.len && (raw[j] else #outOfBounds -> ASCII_SLASH) != ASCII_SLASH;
         j' = j + 1;
       }.j;
       seg = loop k {
@@ -382,14 +467,14 @@ normalize_archive_path_bytes(raw: [int]) -> [int] | ArchiveError {
         while pos + k < seg_end;
         s' = s.push(raw[pos + k] else #outOfBounds -> 0);
       }.s;
-      is_dot = seg.len == 1 && (seg[0] else #outOfBounds -> 0) == 46;
+      is_dot = seg.len == 1 && (seg[0] else #outOfBounds -> 0) == ASCII_DOT;
       is_dotdot = seg.len == 2
-        && (seg[0] else #outOfBounds -> 0) == 46
-        && (seg[1] else #outOfBounds -> 0) == 46;
+        && (seg[0] else #outOfBounds -> 0) == ASCII_DOT
+        && (seg[1] else #outOfBounds -> 0) == ASCII_DOT;
       is_drive = parts.len == 0
         && seg.len >= 2
         && is_ascii_alpha(seg[0] else #outOfBounds -> 0)
-        && (seg[1] else #outOfBounds -> 0) == 58;
+        && (seg[1] else #outOfBounds -> 0) == ASCII_COLON;
       if is_dotdot || is_drive {
         bad' = true;
       } else if seg.len > 0 && !is_dot {
@@ -402,7 +487,7 @@ normalize_archive_path_bytes(raw: [int]) -> [int] | ArchiveError {
         initial .out: [int] = [];
         while i < st.parts.len;
         p: [int] = st.parts[i] else #outOfBounds -> [];
-        base = if i > 0 then out.push(47) else out;
+        base = if i > 0 then out.push(ASCII_SLASH) else out;
         out' = loop k {
           initial .acc = base;
           while k < p.len;

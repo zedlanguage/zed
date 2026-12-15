@@ -7,8 +7,53 @@ import rt.word_atoms.{mask_u64, u64_max};
 /// Bit 63 sentinel marking `HOST_CPU_FEATURES` as initialized (`1 << 63`).
 ///
 /// ## Returns
+/// Bit position of the sentinel initialization flag (`63`).
+local CPU_INIT_BIT_POS = 63;
+
+/// ASCII digit `'0'` (`48`) and `'9'` (`57`).
+local ASCII_DIGIT_0 = 48;
+
+/// ASCII digit `'9'`.
+local ASCII_DIGIT_9 = 57;
+
+/// ASCII `'A'` (`65`), `'F'` (`70`), `'a'` (`97`), `'f'` (`102`).
+local ASCII_UPPER_A = 65;
+
+/// ASCII `'F'`.
+local ASCII_UPPER_F = 70;
+
+/// ASCII `'a'`.
+local ASCII_LOWER_A = 97;
+
+/// ASCII `'f'`.
+local ASCII_LOWER_F = 102;
+
+/// ASCII hex conversion offsets (`'a' - 10 = 87`, `'A' - 10 = 55`).
+local HEX_LOWER_OFFSET = 87;
+
+/// ASCII uppercase hex conversion offset (`'A' - 10 = 55`).
+local HEX_UPPER_OFFSET = 55;
+
+/// ASCII `'x'` (`120`), `'X'` (`88`), `'+'` (`43`).
+local ASCII_LOWER_X = 120;
+
+/// ASCII `'X'`.
+local ASCII_UPPER_X = 88;
+
+/// ASCII `'+'`.
+local ASCII_PLUS = 43;
+
+/// Hexadecimal (`16`) and decimal (`10`) radices, and `"0x"` prefix length (`2`).
+local RADIX_HEX = 16;
+
+/// Decimal radix (`10`).
+local RADIX_DEC = 10;
+
+/// Length of the `"0x"` / `"0X"` hexadecimal prefix (`2`).
+local HEX_PREFIX_LEN = 2;
+
 /// Constant `9223372036854775808`.
-local init_bit() -> int = shl(1, 63);
+local init_bit() -> int = shl(1, CPU_INIT_BIT_POS);
 
 /// Mask stripping [init_bit] from any 64-bit feature bitmask (`(1 << 63) - 1`).
 ///
@@ -24,9 +69,11 @@ local clean_mask(m: int) -> int = bitAnd(mask_u64(m), init_bit() - 1);
 ///
 /// ## Returns
 /// Digit value `0..radix`, or `-1` if invalid.
-local digit_val(b: int, radix: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if radix == 16
-  && b >= 97
-  && b <= 102 { b - 87 } else if radix == 16 && b >= 65 && b <= 70 { b - 55 } else { -1 };
+local digit_val(b: int, radix: int) -> int = if b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9 {
+  b - ASCII_DIGIT_0
+} else if radix == RADIX_HEX && b >= ASCII_LOWER_A && b <= ASCII_LOWER_F {
+  b - HEX_LOWER_OFFSET
+} else if radix == RADIX_HEX && b >= ASCII_UPPER_A && b <= ASCII_UPPER_F { b - HEX_UPPER_OFFSET } else { -1 };
 
 /// Parses an explicit feature-mask string (`0x...` hex or base-10 `u64`, optional `+`), clearing `INIT_BIT`.
 ///
@@ -38,13 +85,16 @@ local digit_val(b: int, radix: int) -> int = if b >= 48 && b <= 57 { b - 48 } el
 parse_feature_mask_str(raw: Utf8String) -> int | #none {
   // `str::trim` strips Unicode `White_Space`, not only ASCII.
   t = trim_ws_bytes(utf8_bytes(raw));
-  is_hex = t.len >= 2
-    && (t[0] else #outOfBounds -> 0) == 48
-    && ((t[1] else #outOfBounds -> 0) == 120 || (t[1] else #outOfBounds -> 0) == 88);
-  body = if is_hex then t.slice(2, t.len) else t;
-  radix = if is_hex then 16 else 10;
+  is_hex = t.len >= HEX_PREFIX_LEN
+    && (t[0] else #outOfBounds -> 0) == ASCII_DIGIT_0
+    && ((t[1] else #outOfBounds -> 0) == ASCII_LOWER_X || (t[1] else #outOfBounds -> 0) == ASCII_UPPER_X);
+  body = if is_hex then t.slice(HEX_PREFIX_LEN, t.len) else t;
+  radix = if is_hex then RADIX_HEX else RADIX_DEC;
   // `u64::from_str_radix` accepts one leading `+` when at least one character follows it.
-  digits = if body.len > 1 && (body[0] else #outOfBounds -> 0) == 43 then body.slice(1, body.len) else body;
+  digits = if body.len > 1 && (body[0] else #outOfBounds -> 0) == ASCII_PLUS then body.slice(
+    1,
+    body.len,
+  ) else body;
   if digits.len == 0 { #none } else {
     st = loop i {
       initial .acc = 0;

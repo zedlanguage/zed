@@ -162,6 +162,21 @@ rc_count_mask() -> int = shl(1, 63) - 1;
 /// Exact sentinel `2^64 - 1`.
 rc_frame_immortal() -> int = shl(1, 64) - 1;
 
+/// Runtime error discriminant tags for `RtErr.kind`.
+local RT_ERR_KIND_REF_COUNT = 3;
+
+/// Constant `RT_ERR_KIND_OOB` (4) for rt err kind oob.
+local RT_ERR_KIND_OOB = 4;
+
+/// Constant `RT_ERR_KIND_INVALID_UTF8` (5) for rt err kind invalid utf8.
+local RT_ERR_KIND_INVALID_UTF8 = 5;
+
+/// Constant `RT_ERR_KIND_OOM` (6) for rt err kind oom.
+local RT_ERR_KIND_OOM = 6;
+
+/// Constant `RT_ERR_KIND_INVALID_RANGE` (7) for rt err kind invalid range.
+local RT_ERR_KIND_INVALID_RANGE = 7;
+
 /// Structured payload for all 7 Rust `zed_rt::RtError` variants.
 ///
 /// ## Fields
@@ -206,7 +221,7 @@ rt_err_tag_mismatch(expected: int, actual: int) -> RtError = #rtErr(
 ///
 /// ## Returns
 /// Tagged [#rtErr] failure.
-rt_err_ref_count(msg: Utf8String) -> RtError = #rtErr(RtErr(kind: 3, a: 0, b: 0, msg:));
+rt_err_ref_count(msg: Utf8String) -> RtError = #rtErr(RtErr(kind: RT_ERR_KIND_REF_COUNT, a: 0, b: 0, msg:));
 
 /// Constructs an `OutOfBounds` [RtError] (`kind = 4`).
 ///
@@ -216,7 +231,9 @@ rt_err_ref_count(msg: Utf8String) -> RtError = #rtErr(RtErr(kind: 3, a: 0, b: 0,
 ///
 /// ## Returns
 /// Tagged [#rtErr] failure.
-rt_err_out_of_bounds(index: int, len: int) -> RtError = #rtErr(RtErr(kind: 4, a: index, b: len, msg: ""));
+rt_err_out_of_bounds(index: int, len: int) -> RtError = #rtErr(
+  RtErr(kind: RT_ERR_KIND_OOB, a: index, b: len, msg: ""),
+);
 
 /// Constructs an `InvalidUtf8` [RtError] (`kind = 5`).
 ///
@@ -225,7 +242,9 @@ rt_err_out_of_bounds(index: int, len: int) -> RtError = #rtErr(RtErr(kind: 4, a:
 ///
 /// ## Returns
 /// Tagged [#rtErr] failure.
-rt_err_invalid_utf8(offset: int) -> RtError = #rtErr(RtErr(kind: 5, a: offset, b: 0, msg: ""));
+rt_err_invalid_utf8(offset: int) -> RtError = #rtErr(
+  RtErr(kind: RT_ERR_KIND_INVALID_UTF8, a: offset, b: 0, msg: ""),
+);
 
 /// Constructs an `OutOfMemory` [RtError] (`kind = 6`).
 ///
@@ -234,7 +253,7 @@ rt_err_invalid_utf8(offset: int) -> RtError = #rtErr(RtErr(kind: 5, a: offset, b
 ///
 /// ## Returns
 /// Tagged [#rtErr] failure.
-rt_err_out_of_memory(bytes: int) -> RtError = #rtErr(RtErr(kind: 6, a: bytes, b: 0, msg: ""));
+rt_err_out_of_memory(bytes: int) -> RtError = #rtErr(RtErr(kind: RT_ERR_KIND_OOM, a: bytes, b: 0, msg: ""));
 
 /// Constructs an `InvalidRange` [RtError] (`kind = 7`).
 ///
@@ -243,4 +262,6 @@ rt_err_out_of_memory(bytes: int) -> RtError = #rtErr(RtErr(kind: 6, a: bytes, b:
 ///
 /// ## Returns
 /// Tagged [#rtErr] failure.
-rt_err_invalid_range(msg: Utf8String) -> RtError = #rtErr(RtErr(kind: 7, a: 0, b: 0, msg:));
+rt_err_invalid_range(msg: Utf8String) -> RtError = #rtErr(
+  RtErr(kind: RT_ERR_KIND_INVALID_RANGE, a: 0, b: 0, msg:),
+);

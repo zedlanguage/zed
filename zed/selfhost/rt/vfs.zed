@@ -1,5 +1,17 @@
 //! Mirrors: crates/zed-rt/src/vfs/path.rs
 
+/// ASCII byte codes for VFS path separators, dot segments, drive colons, and glob negation.
+local ASCII_BANG = 33;
+
+/// Constant `ASCII_DOT` (46) for ascii dot.
+local ASCII_DOT = 46;
+
+/// Constant `ASCII_SLASH` (47) for ascii slash.
+local ASCII_SLASH = 47;
+
+/// Constant `ASCII_COLON` (58) for ascii colon.
+local ASCII_COLON = 58;
+
 /// Fail-closed VFS path and budget error taxonomy.
 ///
 /// ## Variants
@@ -88,7 +100,7 @@ normalize_vfs_path_bytes(raw: [int]) -> [int] | VfsError {
       while pos < raw.len && !bad;
       seg_end = loop {
         initial .j = pos;
-        while j < raw.len && !is_sep(raw[j] else #outOfBounds -> 47);
+        while j < raw.len && !is_sep(raw[j] else #outOfBounds -> ASCII_SLASH);
         j' = j + 1;
       }.j;
       seg = loop k {
@@ -96,14 +108,14 @@ normalize_vfs_path_bytes(raw: [int]) -> [int] | VfsError {
         while pos + k < seg_end;
         s' = s.push(raw[pos + k] else #outOfBounds -> 0);
       }.s;
-      is_dot = seg.len == 1 && (seg[0] else #outOfBounds -> 0) == 46;
+      is_dot = seg.len == 1 && (seg[0] else #outOfBounds -> 0) == ASCII_DOT;
       is_dotdot = seg.len == 2
-        && (seg[0] else #outOfBounds -> 0) == 46
-        && (seg[1] else #outOfBounds -> 0) == 46;
+        && (seg[0] else #outOfBounds -> 0) == ASCII_DOT
+        && (seg[1] else #outOfBounds -> 0) == ASCII_DOT;
       is_drive = parts.len == 0
         && seg.len >= 2
         && is_alpha(seg[0] else #outOfBounds -> 0)
-        && (seg[1] else #outOfBounds -> 0) == 58;
+        && (seg[1] else #outOfBounds -> 0) == ASCII_COLON;
       if is_dotdot || is_drive {
         bad' = true;
       } else if seg.len > 0 && !is_dot {
@@ -116,7 +128,7 @@ normalize_vfs_path_bytes(raw: [int]) -> [int] | VfsError {
         initial .out: [int] = [];
         while i < st.parts.len;
         p: [int] = st.parts[i] else #outOfBounds -> [];
-        base = if i > 0 then out.push(47) else out;
+        base = if i > 0 then out.push(ASCII_SLASH) else out;
         out' = loop k {
           initial .acc = base;
           while k < p.len;
@@ -170,7 +182,7 @@ split_vfs_chain_bytes(spec: [int], max_depth: int) -> [[int]] | VfsError {
         while j + 1 < spec.len && found < 0;
         b0 = spec[j] else #outOfBounds -> 0;
         b1 = spec[j + 1] else #outOfBounds -> 0;
-        if b0 == 33 && b1 == 47 {
+        if b0 == ASCII_BANG && b1 == ASCII_SLASH {
           found' = j;
         };
         j' = j + 1;

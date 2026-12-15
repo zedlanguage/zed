@@ -25,8 +25,98 @@ import span.utf8.{is_utf8_cont_byte};
 /// Maximum byte length of a coalesced or tail `RopeLeaf` chunk (`512` bytes).
 ///
 /// ## Returns
+/// Target leaf coalesce threshold in bytes (`512`).
+local ROPE_LEAF_COALESCE_BYTES = 512;
+
+/// Maximum leaf byte length before splitting (`1024`).
+local ROPE_MAX_LEAF_BYTES = 1024;
+
+/// Maximum rope tree depth (`128`).
+local ROPE_MAX_DEPTH = 128;
+
+/// Maximum unsigned byte value (`0xFF`).
+local BYTE_MAX = 255;
+
+/// Start of UTF-8 continuation bytes (`0x80`).
+local UTF8_CONT_MIN = 128;
+
+/// End of UTF-8 continuation bytes (`0xBF`).
+local UTF8_CONT_MAX = 191;
+
+/// Lowest valid 2-byte UTF-8 lead byte (`0xC2`).
+local UTF8_LEAD2_MIN = 194;
+
+/// Highest valid 2-byte UTF-8 lead byte (`0xDF`).
+local UTF8_LEAD2_MAX = 223;
+
+/// Lowest valid 3-byte UTF-8 lead byte (`0xE0`).
+local UTF8_LEAD3_MIN = 224;
+
+/// Highest valid 3-byte UTF-8 lead byte (`0xEF`).
+local UTF8_LEAD3_MAX = 239;
+
+/// 3-byte UTF-8 surrogate-boundary lead byte (`0xED`).
+local UTF8_LEAD3_SURROGATE = 237;
+
+/// Minimum second byte for `0xE0` (`0xA0`).
+local UTF8_E0_CONT_MIN = 160;
+
+/// Maximum second byte for `0xED` (`0x9F`).
+local UTF8_ED_CONT_MAX = 159;
+
+/// Lowest valid 4-byte UTF-8 lead byte (`0xF0`).
+local UTF8_LEAD4_MIN = 240;
+
+/// Highest valid 4-byte UTF-8 lead byte (`0xF4`).
+local UTF8_LEAD4_MAX = 244;
+
+/// Minimum second byte for `0xF0` (`0x90`).
+local UTF8_F0_CONT_MIN = 144;
+
+/// Maximum second byte for `0xF4` (`0x8F`).
+local UTF8_F4_CONT_MAX = 143;
+
+/// Payload mask for 2-byte UTF-8 lead byte (`0x1F`).
+local UTF8_MASK_LEAD2 = 31;
+
+/// Payload mask for 3-byte UTF-8 lead byte (`0x0F`).
+local UTF8_MASK_LEAD3 = 15;
+
+/// Payload mask for 4-byte UTF-8 lead byte (`0x07`).
+local UTF8_MASK_LEAD4 = 7;
+
+/// Payload mask for UTF-8 continuation byte (`0x3F`).
+local UTF8_MASK_CONT = 63;
+
+/// Bit shift per UTF-8 continuation byte (`6`).
+local UTF8_SHIFT_1 = 6;
+
+/// Bit shift for two UTF-8 continuation bytes (`12`).
+local UTF8_SHIFT_2 = 12;
+
+/// Bit shift for three UTF-8 continuation bytes (`18`).
+local UTF8_SHIFT_3 = 18;
+
+/// UTF-8 sequence byte lengths (`2`, `3`, `4`).
+local UTF8_WIDTH_2 = 2;
+
+/// Byte length of a 3-byte UTF-8 scalar.
+local UTF8_WIDTH_3 = 3;
+
+/// Byte length of a 4-byte UTF-8 scalar.
+local UTF8_WIDTH_4 = 4;
+
+/// Highest Unicode scalar below UTF-16 surrogates (`U+D7FF`).
+local UNICODE_PRE_SURROGATE_MAX = 55295;
+
+/// Lowest Unicode scalar above UTF-16 surrogates (`U+E000`).
+local UNICODE_POST_SURROGATE_MIN = 57344;
+
+/// Maximum valid Unicode scalar value (`U+10FFFF`).
+local UNICODE_MAX_SCALAR = 1114111;
+
 /// Exact threshold `512` matching `LEAF_COALESCE_BYTES`.
-rope_leaf_coalesce_bytes() -> int = 512;
+rope_leaf_coalesce_bytes() -> int = ROPE_LEAF_COALESCE_BYTES;
 
 /// Maximum byte length of any newly allocated `RopeLeaf` chunk (`1024` bytes).
 ///
@@ -35,13 +125,13 @@ rope_leaf_coalesce_bytes() -> int = 512;
 ///
 /// ## Returns
 /// Exact threshold `1024` matching `MAX_ROPE_LEAF_BYTES`.
-rope_max_leaf_bytes() -> int = 1024;
+rope_max_leaf_bytes() -> int = ROPE_MAX_LEAF_BYTES;
 
 /// Maximum stack-resident spine depth for iterative AVL joins and binary-carry flushes.
 ///
 /// ## Returns
 /// Exact bound `128` matching `MAX_ROPE_DEPTH`.
-rope_max_depth() -> int = 128;
+rope_max_depth() -> int = ROPE_MAX_DEPTH;
 
 /// Cached `O(1)` height, byte length, and Unicode scalar count for any rope node.
 ///
@@ -80,7 +170,7 @@ local empty_concat_body() -> RopeConcatBody = RopeConcatBody(
 ///
 /// ## Returns
 /// `true` iff `b` lies in `[128, 191]`.
-local is_utf8_cont(b: int) -> bool = b >= 0 && b <= 255 && is_utf8_cont_byte(b);
+local is_utf8_cont(b: int) -> bool = b >= 0 && b <= BYTE_MAX && is_utf8_cont_byte(b);
 
 /// Returns the byte width (`1..=4`) of a valid UTF-8 sequence from its leading byte.
 ///
@@ -91,8 +181,8 @@ local is_utf8_cont(b: int) -> bool = b >= 0 && b <= 255 && is_utf8_cont_byte(b);
 ///
 /// ## Returns
 /// Sequence width in `{1, 2, 3, 4}`.
-utf8_char_width(lead: int) -> int = if lead < 128 then 1 else if lead < 224 then 2 else if lead
-  < 240 then 3 else 4;
+utf8_char_width(lead: int) -> int = if lead < UTF8_CONT_MIN then 1 else if lead
+  < UTF8_LEAD3_MIN then UTF8_WIDTH_2 else if lead < UTF8_LEAD4_MIN then UTF8_WIDTH_3 else UTF8_WIDTH_4;
 
 /// Counts Unicode scalar values inside a valid UTF-8 byte array in `O(N)`.
 ///
@@ -126,30 +216,28 @@ count_utf8_chars(bytes: [int]) -> int = loop i {
 local valid_utf8_seq_width(bytes: [int], pos: int) -> int {
   n = bytes.len;
   b0 = bytes[pos] else #outOfBounds -> -1;
-  if b0 >= 0 && b0 < 128 {
+  if b0 >= 0 && b0 < UTF8_CONT_MIN {
     // Single-byte ASCII scalar `U+0000..=U+007F`.
     1
-  } else if b0 >= 194 && b0 <= 223 {
+  } else if b0 >= UTF8_LEAD2_MIN && b0 <= UTF8_LEAD2_MAX {
     // Two-byte scalar `U+0080..=U+07FF` (`0xC2..=0xDF`).
     b1 = bytes[pos + 1] else #outOfBounds -> -1;
-    if pos + 1 < n && is_utf8_cont(b1) then 2 else 0
-  } else if b0 >= 224 && b0 <= 239 {
+    if pos + 1 < n && is_utf8_cont(b1) then UTF8_WIDTH_2 else 0
+  } else if b0 >= UTF8_LEAD3_MIN && b0 <= UTF8_LEAD3_MAX {
     // Three-byte scalar `U+0800..=U+FFFF` excluding surrogates (`0xE0..=0xEF`).
     b1 = bytes[pos + 1] else #outOfBounds -> -1;
-    b2 = bytes[pos + 2] else #outOfBounds -> -1;
-    b1_ok = if b0 == 224 { b1 >= 160 && b1 <= 191 } else if b0 == 237 { b1 >= 128 && b1 <= 159 } else {
-      is_utf8_cont(b1)
-    };
-    if pos + 2 < n && b1_ok && is_utf8_cont(b2) then 3 else 0
-  } else if b0 >= 240 && b0 <= 244 {
+    b2 = bytes[pos + UTF8_WIDTH_2] else #outOfBounds -> -1;
+    b1_ok = if b0 == UTF8_LEAD3_MIN { b1 >= UTF8_E0_CONT_MIN && b1 <= UTF8_CONT_MAX } else if b0
+      == UTF8_LEAD3_SURROGATE { b1 >= UTF8_CONT_MIN && b1 <= UTF8_ED_CONT_MAX } else { is_utf8_cont(b1) };
+    if pos + UTF8_WIDTH_2 < n && b1_ok && is_utf8_cont(b2) then UTF8_WIDTH_3 else 0
+  } else if b0 >= UTF8_LEAD4_MIN && b0 <= UTF8_LEAD4_MAX {
     // Four-byte scalar `U+10000..=U+10FFFF` (`0xF0..=0xF4`).
     b1 = bytes[pos + 1] else #outOfBounds -> -1;
-    b2 = bytes[pos + 2] else #outOfBounds -> -1;
-    b3 = bytes[pos + 3] else #outOfBounds -> -1;
-    b1_ok = if b0 == 240 { b1 >= 144 && b1 <= 191 } else if b0 == 244 { b1 >= 128 && b1 <= 143 } else {
-      is_utf8_cont(b1)
-    };
-    if pos + 3 < n && b1_ok && is_utf8_cont(b2) && is_utf8_cont(b3) then 4 else 0
+    b2 = bytes[pos + UTF8_WIDTH_2] else #outOfBounds -> -1;
+    b3 = bytes[pos + UTF8_WIDTH_3] else #outOfBounds -> -1;
+    b1_ok = if b0 == UTF8_LEAD4_MIN { b1 >= UTF8_F0_CONT_MIN && b1 <= UTF8_CONT_MAX } else if b0
+      == UTF8_LEAD4_MAX { b1 >= UTF8_CONT_MIN && b1 <= UTF8_F4_CONT_MAX } else { is_utf8_cont(b1) };
+    if pos + UTF8_WIDTH_3 < n && b1_ok && is_utf8_cont(b2) && is_utf8_cont(b3) then UTF8_WIDTH_4 else 0
   } else { 0 }
 }
 
@@ -163,22 +251,25 @@ local valid_utf8_seq_width(bytes: [int], pos: int) -> int {
 /// Decoded Unicode scalar integer, or [#none] if out of range or malformed.
 utf8_decode_scalar_at(bytes: [int], pos: int) -> int | #none {
   w = valid_utf8_seq_width(bytes, pos);
-  if w == 1 { bytes[pos] else #outOfBounds -> 0 } else if w == 2 {
+  if w == 1 { bytes[pos] else #outOfBounds -> 0 } else if w == UTF8_WIDTH_2 {
     b0 = bytes[pos] else #outOfBounds -> 0;
     b1 = bytes[pos + 1] else #outOfBounds -> 0;
-    bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63))
-  } else if w == 3 {
+    bitOr(shl(bitAnd(b0, UTF8_MASK_LEAD2), UTF8_SHIFT_1), bitAnd(b1, UTF8_MASK_CONT))
+  } else if w == UTF8_WIDTH_3 {
     b0 = bytes[pos] else #outOfBounds -> 0;
     b1 = bytes[pos + 1] else #outOfBounds -> 0;
-    b2 = bytes[pos + 2] else #outOfBounds -> 0;
-    bitOr(shl(bitAnd(b0, 15), 12), bitOr(shl(bitAnd(b1, 63), 6), bitAnd(b2, 63)))
-  } else if w == 4 {
+    b2 = bytes[pos + UTF8_WIDTH_2] else #outOfBounds -> 0;
+    bitOr(
+      shl(bitAnd(b0, UTF8_MASK_LEAD3), UTF8_SHIFT_2),
+      bitOr(shl(bitAnd(b1, UTF8_MASK_CONT), UTF8_SHIFT_1), bitAnd(b2, UTF8_MASK_CONT)),
+    )
+  } else if w == UTF8_WIDTH_4 {
     b0 = bytes[pos] else #outOfBounds -> 0;
     b1 = bytes[pos + 1] else #outOfBounds -> 0;
-    b2 = bytes[pos + 2] else #outOfBounds -> 0;
-    b3 = bytes[pos + 3] else #outOfBounds -> 0;
-    hi = bitOr(shl(bitAnd(b0, 7), 18), shl(bitAnd(b1, 63), 12));
-    bitOr(hi, bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63)))
+    b2 = bytes[pos + UTF8_WIDTH_2] else #outOfBounds -> 0;
+    b3 = bytes[pos + UTF8_WIDTH_3] else #outOfBounds -> 0;
+    hi = bitOr(shl(bitAnd(b0, UTF8_MASK_LEAD4), UTF8_SHIFT_3), shl(bitAnd(b1, UTF8_MASK_CONT), UTF8_SHIFT_2));
+    bitOr(hi, bitOr(shl(bitAnd(b2, UTF8_MASK_CONT), UTF8_SHIFT_1), bitAnd(b3, UTF8_MASK_CONT)))
   } else { #none }
 }
 
@@ -208,9 +299,9 @@ utf8_bytes_to_string(bytes: [int]) -> Utf8String = loop {
   } else {
     cp = match utf8_decode_scalar_at(bytes, pos) { #none -> 0, v -> v };
     // Narrow scalar into static Unicode scalar domain for total `from_codepoint`.
-    piece = if cp >= 0 && cp <= 55295 { from_codepoint(cp) } else if cp >= 57344 && cp <= 1114111 {
-      from_codepoint(cp)
-    } else { "" };
+    piece = if cp >= 0 && cp <= UNICODE_PRE_SURROGATE_MAX { from_codepoint(cp) } else if cp
+      >= UNICODE_POST_SURROGATE_MIN
+      && cp <= UNICODE_MAX_SCALAR { from_codepoint(cp) } else { "" };
     acc' = acc ++ piece;
     pos' = pos + w;
   };

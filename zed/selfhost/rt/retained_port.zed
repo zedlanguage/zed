@@ -19,6 +19,36 @@ import rt.retained_port_types.{
 
 import rt.word_atoms.{u64_max};
 
+/// Retained-port admission reject tags, PPM scale, and wire field widths.
+local PORT_REJECT_TIER = 3;
+
+/// Constant `PORT_REJECT_STRATUM` (4) for port reject stratum.
+local PORT_REJECT_STRATUM = 4;
+
+/// Constant `PORT_REJECT_COST` (5) for port reject cost.
+local PORT_REJECT_COST = 5;
+
+/// Constant `PORT_REJECT_PROB` (6) for port reject prob.
+local PORT_REJECT_PROB = 6;
+
+/// Constant `PORT_REJECT_NO_SAVINGS` (7) for port reject no savings.
+local PORT_REJECT_NO_SAVINGS = 7;
+
+/// Constant `PORT_REJECT_BUDGET` (8) for port reject budget.
+local PORT_REJECT_BUDGET = 8;
+
+/// Constant `PORT_REJECT_HANDLES` (9) for port reject handles.
+local PORT_REJECT_HANDLES = 9;
+
+/// Constant `PORT_PPM_SCALE` (1_000_000) for port ppm scale.
+local PORT_PPM_SCALE = 1_000_000;
+
+/// Constant `PORT_WIRE_U32_BYTES` (4) for port wire u32 bytes.
+local PORT_WIRE_U32_BYTES = 4;
+
+/// Constant `PORT_WIRE_U64_BYTES` (8) for port wire u64 bytes.
+local PORT_WIRE_U64_BYTES = 8;
+
 /// Internal eligible candidate prepared for deterministic density sorting.
 ///
 /// ## Fields
@@ -81,21 +111,23 @@ local eval_candidate(idx: int, c: PortSiteCandidate, prof: PortRetentionProfile)
   );
   if !c.adapter_verified { (base with { reject_tag = 1 }, #none) } else if c.safety == #secret {
     (base with { reject_tag = 2 }, #none)
-  } else if c.resource_cost <= 0 { (base with { reject_tag = 5 }, #none) } else if c.change_prob_ppm < 0
-    || c.change_prob_ppm > 1000000 { (base with { reject_tag = 6 }, #none) } else if c.static_stratum.tier
-    > 2 { (base with { reject_tag = 3 }, #none) } else if cmp_port_stratum(
-    c.static_stratum,
-    join_port_stratum(c.dynamic_stratum, c.hot_stratum),
-  )
-    >= 0 { (base with { reject_tag = 4 }, #none) } else {
-    ppm = 1000000;
+  } else if c.resource_cost <= 0 {
+    (base with { reject_tag = PORT_REJECT_COST }, #none)
+  } else if c.change_prob_ppm < 0 || c.change_prob_ppm > PORT_PPM_SCALE {
+    (base with { reject_tag = PORT_REJECT_PROB }, #none)
+  } else if c.static_stratum.tier > 2 {
+    (base with { reject_tag = PORT_REJECT_TIER }, #none)
+  } else if cmp_port_stratum(c.static_stratum, join_port_stratum(c.dynamic_stratum, c.hot_stratum)) >= 0 {
+    (base with { reject_tag = PORT_REJECT_STRATUM }, #none)
+  } else {
+    ppm = PORT_PPM_SCALE;
     per_wave_ppm = c.cost_immediate * ppm - c.cost_invoke * ppm - c.change_prob_ppm * c.cost_patch;
     lhs_scaled = c.expected_waves * per_wave_ppm - c.cost_retain * ppm;
-    saved0 = if lhs_scaled > 0 then lhs_scaled div 1000000 else 0;
+    saved0 = if lhs_scaled > 0 then lhs_scaled div PORT_PPM_SCALE else 0;
     saved = if saved0 > u64_max() then u64_max() else saved0;
     rhs_scaled = prof.mem_weight * c.resource_cost * ppm;
     if prof.mem_weight >= u64_max() || lhs_scaled <= rhs_scaled {
-      (base with { reject_tag = 7, net_cycles_saved = saved }, #none)
+      (base with { reject_tag = PORT_REJECT_NO_SAVINGS, net_cycles_saved = saved }, #none)
     } else {
       act = if c.static_stratum.tier == 0 {
         PortRetentionAction(act_tag: 0, loop_depth: 0)
@@ -219,9 +251,9 @@ local apply_knapsack(
       else #notFound -> PortUsage(port_id: cand.port_id, resources: 0, untrusted: 0);
     dec = ds[e.input_idx] else #outOfBounds -> empty_port_decision();
     if cand.safety == #untrusted && u.untrusted >= prof.max_untrusted_handles {
-      ds' = set_decision(ds, e.input_idx, dec with { reject_tag = 8 });
+      ds' = set_decision(ds, e.input_idx, dec with { reject_tag = PORT_REJECT_BUDGET });
     } else if u.resources + e.resource_cost > prof.port_resource_budget {
-      ds' = set_decision(ds, e.input_idx, dec with { reject_tag = 9 });
+      ds' = set_decision(ds, e.input_idx, dec with { reject_tag = PORT_REJECT_HANDLES });
     } else {
       next_u = u with {
         resources = u.resources + e.resource_cost,
@@ -300,28 +332,28 @@ local sort_decisions(ds: [PortRetentionDecision]) -> [PortRetentionDecision] = i
 /// 32-byte BLAKE3 digest.
 local compute_plan_digest(prof: PortRetentionProfile, decs: [PortRetentionDecision]) -> [int] {
   tag = str_to_utf8_bytes("zed.rt.retained_port.plan.v1");
-  b0 = push_le_bytes([], tag.len, 8);
+  b0 = push_le_bytes([], tag.len, PORT_WIRE_U64_BYTES);
   b1 = loop k {
     initial .out = b0;
     while k < tag.len;
     out' = out.push(tag[k] else #outOfBounds -> 0);
   }.out;
-  b2 = push_le_bytes(b1, prof.port_resource_budget, 8);
-  b3 = push_le_bytes(b2, prof.mem_weight, 8);
-  b4 = push_le_bytes(b3, prof.max_untrusted_handles, 8);
+  b2 = push_le_bytes(b1, prof.port_resource_budget, PORT_WIRE_U64_BYTES);
+  b3 = push_le_bytes(b2, prof.mem_weight, PORT_WIRE_U64_BYTES);
+  b4 = push_le_bytes(b3, prof.max_untrusted_handles, PORT_WIRE_U64_BYTES);
   sorted = sort_decisions(decs);
-  b5 = push_le_bytes(b4, sorted.len, 8);
+  b5 = push_le_bytes(b4, sorted.len, PORT_WIRE_U64_BYTES);
   full = loop i {
     initial .buf = b5;
     while i < sorted.len;
     d = sorted[i] else #outOfBounds -> empty_port_decision();
-    t1 = push_le_bytes(buf, d.site_id, 4);
-    t2 = push_le_bytes(t1, d.port_id, 4);
+    t1 = push_le_bytes(buf, d.site_id, PORT_WIRE_U32_BYTES);
+    t2 = push_le_bytes(t1, d.port_id, PORT_WIRE_U32_BYTES);
     t3 = t2.push(d.action.act_tag);
     t4 = push_le_bytes(t3, d.action.loop_depth, 2);
     t5 = t4.push(d.reject_tag);
-    t6 = push_le_bytes(t5, d.net_cycles_saved, 8);
-    buf' = push_le_bytes(t6, d.resources_allocated, 8);
+    t6 = push_le_bytes(t5, d.net_cycles_saved, PORT_WIRE_U64_BYTES);
+    buf' = push_le_bytes(t6, d.resources_allocated, PORT_WIRE_U64_BYTES);
   }.buf;
   blake3_hash(full)
 }
