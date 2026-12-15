@@ -8,6 +8,79 @@
 
 import a64.{MemAccess};
 
+import consts.{
+  BRANCH_COND,
+  BRANCH_UNCOND,
+  BYTE_MAX,
+  BYTE_MOD,
+  BYTE_SIGN_BIT,
+  FLAGS_ADD,
+  FLAGS_CMP,
+  I32_MAX,
+  I32_MIN,
+  I32_SIGN_BIT,
+  I8_MAX,
+  I8_MIN,
+  LE_SHIFT_B1,
+  LE_SHIFT_B2,
+  LE_SHIFT_B3,
+  MOP_NO_REG,
+  SET_REG_ALU_IMM,
+  SET_REG_ALU_REG,
+  SET_REG_MUL,
+  U32_MAX,
+  U32_MOD,
+  WORD_BYTES,
+  X64_LEN_0F_RR,
+  X64_LEN_JCC,
+  X64_LEN_LEA,
+  X64_LEN_MEM8,
+  X64_LEN_REL32,
+  X64_LEN_RET,
+  X64_LEN_RR,
+  X64_LEN_UD2,
+  X64_MAX_CC,
+  X64_MAX_GPR,
+  X64_MAX_SCALE,
+  X64_MODRM_DISP8_BASE,
+  X64_MODRM_DISP8_SIB,
+  X64_MODRM_MOD_RM_MASK,
+  X64_MODRM_MOD_SHIFT,
+  X64_MODRM_REG_BASE,
+  X64_MODRM_REG_MASK,
+  X64_MODRM_REG_SHIFT,
+  X64_MOD_DISP8,
+  X64_MOD_REG,
+  X64_OPC_ADD_MR,
+  X64_OPC_CALL_REL32,
+  X64_OPC_CMOV_MAX,
+  X64_OPC_CMOV_MIN,
+  X64_OPC_CMP_MR,
+  X64_OPC_ESC_0F,
+  X64_OPC_IMUL_2,
+  X64_OPC_JCC_MAX,
+  X64_OPC_JCC_MIN,
+  X64_OPC_JMP_REL32,
+  X64_OPC_LEA,
+  X64_OPC_MOV_MR,
+  X64_OPC_MOV_RM,
+  X64_OPC_RET,
+  X64_OPC_UD2_2,
+  X64_REG_HI_OFFSET,
+  X64_REG_HI_SHIFT,
+  X64_REG_LO_MASK,
+  X64_REG_RAX,
+  X64_REG_RSP,
+  X64_REX_B_BIT,
+  X64_REX_R_BIT,
+  X64_REX_W_MAX,
+  X64_REX_W_MIN,
+  X64_REX_X_BIT,
+  X64_SIB_IDX_SHIFT,
+  X64_SIB_RSP_BASE,
+  X64_SIB_SCALE_SHIFT,
+};
+
 import mop.{
   MOP_BRANCH,
   MOP_FLAGS,
@@ -61,6 +134,15 @@ X64_RET = 11;
 
 /// `ud2` (`0F 0B`) trap.
 X64_UD2 = 12;
+
+/// Sample x86-64 condition code `NE` (`5`).
+local SAMPLE_CC_NE: int = 5;
+
+/// Sample x86-64 condition code `G` (`15`).
+local SAMPLE_CC_G: int = 15;
+
+/// Sample byte mismatch sentinel for canonical decode comparison.
+local BYTE_MISMATCH_SENTINEL: int = -2;
 
 /// Canonical decoded x86-64 instruction (unused fields are `0`).
 ///
@@ -121,43 +203,64 @@ x64_eq(a: X64Inst, b: X64Inst) -> bool = a.op == b.op
   && a.cc == b.cc;
 
 /// Returns `true` iff [r] is a GPR index `0..=15`.
-local gpr(r: int) -> bool = r >= 0 && r <= 15;
+local gpr(r: int) -> bool = r >= 0 && r <= X64_MAX_GPR;
 
 /// Computed `REX.W` prefix with `R`, `X`, `B` extension bits.
-local rex_w(r: int, x: int, b: int) -> int = 72 + shl(shr(r, 3), 2) + shl(shr(x, 3), 1) + shr(b, 3);
+local rex_w(r: int, x: int, b: int) -> int = X64_REX_W_MIN
+  + shl(shr(r, X64_REG_HI_SHIFT), 2)
+  + shl(shr(x, X64_REG_HI_SHIFT), 1)
+  + shr(b, X64_REG_HI_SHIFT);
 
 /// Computed register-direct ModRM byte.
-local modrm_rr(reg: int, rm: int) -> int = 192 + shl(bitAnd(reg, 7), 3) + bitAnd(rm, 7);
+local modrm_rr(reg: int, rm: int) -> int = X64_MODRM_REG_BASE
+  + shl(bitAnd(reg, X64_REG_LO_MASK), X64_MODRM_REG_SHIFT)
+  + bitAnd(rm, X64_REG_LO_MASK);
 
 /// Appends a 32-bit little-endian two's-complement displacement.
 local push_rel32(buf: [int], v: int) -> [int] {
-  u = bitAnd(v + 4294967296, 4294967295);
-  buf.push(bitAnd(u, 255)).push(bitAnd(shr(u, 8), 255)).push(bitAnd(shr(u, 16), 255)).push(shr(u, 24))
+  u = bitAnd(v + U32_MOD, U32_MAX);
+  buf
+    .push(bitAnd(u, BYTE_MAX))
+    .push(bitAnd(shr(u, LE_SHIFT_B1), BYTE_MAX))
+    .push(bitAnd(shr(u, LE_SHIFT_B2), BYTE_MAX))
+    .push(shr(u, LE_SHIFT_B3))
 }
 
 /// Appends `[base + disp8]` addressing (ModRM `mod=01`, SIB `0x24` for `rsp`/`r12` bases).
 local push_mem8(buf: [int], reg: int, base: int, disp: int) -> [int] {
-  b0 = buf.push(64 + shl(bitAnd(reg, 7), 3) + bitAnd(base, 7));
-  b1 = if bitAnd(base, 7) == 4 then b0.push(36) else b0;
-  b1.push(bitAnd(disp + 256, 255))
+  b0 = buf.push(
+    X64_MODRM_DISP8_BASE
+      + shl(bitAnd(reg, X64_REG_LO_MASK), X64_MODRM_REG_SHIFT)
+      + bitAnd(base, X64_REG_LO_MASK),
+  );
+  b1 = if bitAnd(base, X64_REG_LO_MASK) == X64_REG_RSP then b0.push(X64_SIB_RSP_BASE) else b0;
+  b1.push(bitAnd(disp + BYTE_MOD, BYTE_MAX))
 }
 
 /// Returns `true` iff every operand of [i] lies inside the canonical subset ranges.
 local x64_fields_ok(i: X64Inst) -> bool {
   op = i.op;
   rr = gpr(i.dst) && gpr(i.src) && i.idx == 0 && i.scale == 0 && i.disp == 0;
-  d8 = i.disp >= -128 && i.disp <= 127;
-  r32 = i.disp >= -2147483648 && i.disp <= 2147483647;
+  d8 = i.disp >= I8_MIN && i.disp <= I8_MAX;
+  r32 = i.disp >= I32_MIN && i.disp <= I32_MAX;
   zero = i.dst == 0 && i.src == 0 && i.idx == 0 && i.scale == 0;
   if op == X64_MOV_RR || op == X64_ADD_RR || op == X64_IMUL_RR || op == X64_CMP_RR {
     rr && i.cc == 0
-  } else if op == X64_CMOVCC { rr && i.cc >= 0 && i.cc <= 15 } else if op == X64_LEA {
-    gpr(i.dst) && gpr(i.src) && gpr(i.idx) && i.idx != 4 && i.scale >= 0 && i.scale <= 3 && d8 && i.cc == 0
+  } else if op == X64_CMOVCC { rr && i.cc >= 0 && i.cc <= X64_MAX_CC } else if op == X64_LEA {
+    gpr(i.dst)
+      && gpr(i.src)
+      && gpr(i.idx)
+      && i.idx != X64_REG_RSP
+      && i.scale >= 0
+      && i.scale <= X64_MAX_SCALE
+      && d8
+      && i.cc == 0
   } else if op == X64_LOAD || op == X64_STORE {
     gpr(i.dst) && gpr(i.src) && i.idx == 0 && i.scale == 0 && d8 && i.cc == 0
-  } else if op == X64_JCC { zero && r32 && i.cc >= 0 && i.cc <= 15 } else if op == X64_JMP || op == X64_CALL {
-    zero && r32 && i.cc == 0
-  } else if op == X64_RET || op == X64_UD2 { zero && i.disp == 0 && i.cc == 0 } else { false }
+  } else if op == X64_JCC { zero && r32 && i.cc >= 0 && i.cc <= X64_MAX_CC } else if op == X64_JMP
+    || op == X64_CALL { zero && r32 && i.cc == 0 } else if op == X64_RET || op == X64_UD2 {
+    zero && i.disp == 0 && i.cc == 0
+  } else { false }
 }
 
 /// Algorithmically encodes one canonical instruction, appending its bytes onto [buf].
@@ -171,26 +274,31 @@ local x64_fields_ok(i: X64Inst) -> bool {
 x64_encode_into(buf: [int], i: X64Inst) -> [int] | #invalidInst {
   op = i.op;
   if !x64_fields_ok(i) { #invalidInst } else if op == X64_MOV_RR || op == X64_ADD_RR || op == X64_CMP_RR {
-    opc = if op == X64_MOV_RR then 137 else if op == X64_ADD_RR then 1 else 57;
+    opc = if op == X64_MOV_RR then X64_OPC_MOV_MR else if op
+      == X64_ADD_RR then X64_OPC_ADD_MR else X64_OPC_CMP_MR;
     buf.push(rex_w(i.src, 0, i.dst)).push(opc).push(modrm_rr(i.src, i.dst))
   } else if op == X64_IMUL_RR || op == X64_CMOVCC {
-    opc2 = if op == X64_IMUL_RR then 175 else 64 + i.cc;
-    buf.push(rex_w(i.dst, 0, i.src)).push(15).push(opc2).push(modrm_rr(i.dst, i.src))
+    opc2 = if op == X64_IMUL_RR then X64_OPC_IMUL_2 else X64_OPC_CMOV_MIN + i.cc;
+    buf.push(rex_w(i.dst, 0, i.src)).push(X64_OPC_ESC_0F).push(opc2).push(modrm_rr(i.dst, i.src))
   } else if op == X64_LEA {
-    sib = shl(i.scale, 6) + shl(bitAnd(i.idx, 7), 3) + bitAnd(i.src, 7);
+    sib = shl(i.scale, X64_SIB_SCALE_SHIFT)
+      + shl(bitAnd(i.idx, X64_REG_LO_MASK), X64_SIB_IDX_SHIFT)
+      + bitAnd(i.src, X64_REG_LO_MASK);
     buf
       .push(rex_w(i.dst, i.idx, i.src))
-      .push(141)
-      .push(68 + shl(bitAnd(i.dst, 7), 3))
+      .push(X64_OPC_LEA)
+      .push(X64_MODRM_DISP8_SIB + shl(bitAnd(i.dst, X64_REG_LO_MASK), X64_MODRM_REG_SHIFT))
       .push(sib)
-      .push(bitAnd(i.disp + 256, 255))
+      .push(bitAnd(i.disp + BYTE_MOD, BYTE_MAX))
   } else if op == X64_LOAD {
-    push_mem8(buf.push(rex_w(i.dst, 0, i.src)).push(139), i.dst, i.src, i.disp)
+    push_mem8(buf.push(rex_w(i.dst, 0, i.src)).push(X64_OPC_MOV_RM), i.dst, i.src, i.disp)
   } else if op == X64_STORE {
-    push_mem8(buf.push(rex_w(i.dst, 0, i.src)).push(137), i.dst, i.src, i.disp)
-  } else if op == X64_JCC { push_rel32(buf.push(15).push(128 + i.cc), i.disp) } else if op == X64_JMP
-    || op == X64_CALL { push_rel32(buf.push(if op == X64_JMP then 233 else 232), i.disp) } else if op
-    == X64_RET { buf.push(195) } else { buf.push(15).push(11) }
+    push_mem8(buf.push(rex_w(i.dst, 0, i.src)).push(X64_OPC_MOV_MR), i.dst, i.src, i.disp)
+  } else if op == X64_JCC {
+    push_rel32(buf.push(X64_OPC_ESC_0F).push(X64_OPC_JCC_MIN + i.cc), i.disp)
+  } else if op == X64_JMP || op == X64_CALL {
+    push_rel32(buf.push(if op == X64_JMP then X64_OPC_JMP_REL32 else X64_OPC_CALL_REL32), i.disp)
+  } else if op == X64_RET { buf.push(X64_OPC_RET) } else { buf.push(X64_OPC_ESC_0F).push(X64_OPC_UD2_2) }
 }
 
 /// Reads byte [off] of [buf] (`-1` when out of bounds).
@@ -198,41 +306,53 @@ local byte(buf: [int], off: int) -> int = buf[off] else #outOfBounds -> -1;
 
 /// Reads a signed little-endian 32-bit field at [off].
 local read_rel32(buf: [int], off: int) -> int {
-  u = byte(buf, off) + shl(byte(buf, off + 1), 8) + shl(byte(buf, off + 2), 16) + shl(byte(buf, off + 3), 24);
-  if u >= 2147483648 then u - 4294967296 else u
+  u = byte(buf, off)
+    + shl(byte(buf, off + 1), LE_SHIFT_B1)
+    + shl(byte(buf, off + 2), LE_SHIFT_B2)
+    + shl(byte(buf, off + 3), LE_SHIFT_B3);
+  if u >= I32_SIGN_BIT then u - U32_MOD else u
 }
 
 /// Decodes the `REX.W`-prefixed register / memory forms (fields only; canonicality checked by re-encoding).
 local x64_decode_rex(buf: [int], off: int, rex: int) -> X64Dec | #decodeError {
-  rr = shr(bitAnd(rex, 4), 2) * 8;
-  xx = shr(bitAnd(rex, 2), 1) * 8;
-  bb = bitAnd(rex, 1) * 8;
+  rr = shr(bitAnd(rex, X64_REX_R_BIT), 2) * X64_REG_HI_OFFSET;
+  xx = shr(bitAnd(rex, X64_REX_X_BIT), 1) * X64_REG_HI_OFFSET;
+  bb = bitAnd(rex, X64_REX_B_BIT) * X64_REG_HI_OFFSET;
   opc = byte(buf, off + 1);
-  is_0f = opc == 15;
+  is_0f = opc == X64_OPC_ESC_0F;
   op2 = byte(buf, off + 2);
   m = byte(buf, if is_0f then off + 3 else off + 2);
-  reg = shr(bitAnd(m, 56), 3) + rr;
-  rm = bitAnd(m, 7) + bb;
-  if m < 0 || rex < 72 || rex > 79 { #decodeError } else if is_0f && (op2 == 175 || op2 >= 64 && op2 <= 79) {
-    op = if op2 == 175 then X64_IMUL_RR else X64_CMOVCC;
-    X64Dec(inst: x64_inst(op, reg, rm, 0, 0, 0, if op2 == 175 then 0 else op2 - 64), next: off + 4)
-  } else if !is_0f && shr(m, 6) == 3 && (opc == 137 || opc == 1 || opc == 57) {
-    op = if opc == 137 then X64_MOV_RR else if opc == 1 then X64_ADD_RR else X64_CMP_RR;
-    X64Dec(inst: x64_inst(op, rm, reg, 0, 0, 0, 0), next: off + 3)
-  } else if opc == 141 && bitAnd(m, 199) == 68 {
+  reg = shr(bitAnd(m, X64_MODRM_REG_MASK), X64_MODRM_REG_SHIFT) + rr;
+  rm = bitAnd(m, X64_REG_LO_MASK) + bb;
+  if m < 0 || rex < X64_REX_W_MIN || rex > X64_REX_W_MAX { #decodeError } else if is_0f
+    && (op2 == X64_OPC_IMUL_2 || op2 >= X64_OPC_CMOV_MIN && op2 <= X64_OPC_CMOV_MAX) {
+    op = if op2 == X64_OPC_IMUL_2 then X64_IMUL_RR else X64_CMOVCC;
+    X64Dec(
+      inst: x64_inst(op, reg, rm, 0, 0, 0, if op2 == X64_OPC_IMUL_2 then 0 else op2 - X64_OPC_CMOV_MIN),
+      next: off + X64_LEN_0F_RR,
+    )
+  } else if !is_0f
+    && shr(m, X64_MODRM_MOD_SHIFT) == X64_MOD_REG
+    && (opc == X64_OPC_MOV_MR || opc == X64_OPC_ADD_MR || opc == X64_OPC_CMP_MR) {
+    op = if opc == X64_OPC_MOV_MR then X64_MOV_RR else if opc
+      == X64_OPC_ADD_MR then X64_ADD_RR else X64_CMP_RR;
+    X64Dec(inst: x64_inst(op, rm, reg, 0, 0, 0, 0), next: off + X64_LEN_RR)
+  } else if opc == X64_OPC_LEA && bitAnd(m, X64_MODRM_MOD_RM_MASK) == X64_MODRM_DISP8_SIB {
     sib = byte(buf, off + 3);
     d = byte(buf, off + 4);
-    di = if d >= 128 then d - 256 else d;
+    di = if d >= BYTE_SIGN_BIT then d - BYTE_MOD else d;
+    bs = bitAnd(sib, X64_REG_LO_MASK) + bb;
+    ix = bitAnd(shr(sib, X64_SIB_IDX_SHIFT), X64_REG_LO_MASK) + xx;
     X64Dec(
-      inst: x64_inst(X64_LEA, reg, bitAnd(sib, 7) + bb, bitAnd(shr(sib, 3), 7) + xx, shr(sib, 6), di, 0),
-      next: off + 5,
+      inst: x64_inst(X64_LEA, reg, bs, ix, shr(sib, X64_SIB_SCALE_SHIFT), di, 0),
+      next: off + X64_LEN_LEA,
     )
-  } else if (opc == 139 || opc == 137) && shr(m, 6) == 1 {
-    sib_len = if bitAnd(m, 7) == 4 then 1 else 0;
-    d = byte(buf, off + 3 + sib_len);
-    di = if d >= 128 then d - 256 else d;
-    op = if opc == 139 then X64_LOAD else X64_STORE;
-    X64Dec(inst: x64_inst(op, reg, rm, 0, 0, di, 0), next: off + 4 + sib_len)
+  } else if (opc == X64_OPC_MOV_RM || opc == X64_OPC_MOV_MR) && shr(m, X64_MODRM_MOD_SHIFT) == X64_MOD_DISP8 {
+    sib_len = if bitAnd(m, X64_REG_LO_MASK) == X64_REG_RSP then 1 else 0;
+    d = byte(buf, off + X64_LEN_RR + sib_len);
+    di = if d >= BYTE_SIGN_BIT then d - BYTE_MOD else d;
+    op = if opc == X64_OPC_MOV_RM then X64_LOAD else X64_STORE;
+    X64Dec(inst: x64_inst(op, reg, rm, 0, 0, di, 0), next: off + X64_LEN_MEM8 + sib_len)
   } else { #decodeError }
 }
 
@@ -248,15 +368,22 @@ local x64_decode_rex(buf: [int], off: int, rex: int) -> X64Dec | #decodeError {
 x64_decode_at(buf: [int], off: int) -> X64Dec | #decodeError {
   b0 = byte(buf, off);
   b1 = byte(buf, off + 1);
-  raw = if b0 >= 72 && b0 <= 79 { x64_decode_rex(buf, off, b0) } else if b0 == 15 && b1 >= 128 && b1 <= 143 {
-    X64Dec(inst: x64_inst(X64_JCC, 0, 0, 0, 0, read_rel32(buf, off + 2), b1 - 128), next: off + 6)
-  } else if b0 == 233 || b0 == 232 {
+  raw = if b0 >= X64_REX_W_MIN && b0 <= X64_REX_W_MAX { x64_decode_rex(buf, off, b0) } else if b0
+    == X64_OPC_ESC_0F
+    && b1 >= X64_OPC_JCC_MIN
+    && b1 <= X64_OPC_JCC_MAX {
     X64Dec(
-      inst: x64_inst(if b0 == 233 then X64_JMP else X64_CALL, 0, 0, 0, 0, read_rel32(buf, off + 1), 0),
-      next: off + 5,
+      inst: x64_inst(X64_JCC, 0, 0, 0, 0, read_rel32(buf, off + 2), b1 - X64_OPC_JCC_MIN),
+      next: off + X64_LEN_JCC,
     )
-  } else if b0 == 195 { X64Dec(inst: x64_inst(X64_RET, 0, 0, 0, 0, 0, 0), next: off + 1) } else if b0 == 15
-    && b1 == 11 { X64Dec(inst: x64_inst(X64_UD2, 0, 0, 0, 0, 0, 0), next: off + 2) } else { #decodeError };
+  } else if b0 == X64_OPC_JMP_REL32 || b0 == X64_OPC_CALL_REL32 {
+    op = if b0 == X64_OPC_JMP_REL32 then X64_JMP else X64_CALL;
+    X64Dec(inst: x64_inst(op, 0, 0, 0, 0, read_rel32(buf, off + 1), 0), next: off + X64_LEN_REL32)
+  } else if b0 == X64_OPC_RET {
+    X64Dec(inst: x64_inst(X64_RET, 0, 0, 0, 0, 0, 0), next: off + X64_LEN_RET)
+  } else if b0 == X64_OPC_ESC_0F && b1 == X64_OPC_UD2_2 {
+    X64Dec(inst: x64_inst(X64_UD2, 0, 0, 0, 0, 0, 0), next: off + X64_LEN_UD2)
+  } else { #decodeError };
   match raw {
     #decodeError -> #decodeError,
     dec -> match x64_encode_into([], dec.inst) {
@@ -266,7 +393,7 @@ x64_decode_at(buf: [int], off: int) -> X64Dec | #decodeError {
           && loop k {
             initial .ok = true;
             while k < enc.len && ok;
-            ok' = (enc[k] else #outOfBounds -> -2) == byte(buf, off + k);
+            ok' = (enc[k] else #outOfBounds -> BYTE_MISMATCH_SENTINEL) == byte(buf, off + k);
           }.ok;
         if same then dec else #decodeError
       },
@@ -284,16 +411,33 @@ x64_decode_at(buf: [int], off: int) -> X64Dec | #decodeError {
 /// Deterministic `[MOp]` modeling exact register, memory, flag, and control effects.
 x64_lower_exact(i: X64Inst, target: int) -> [MOp] {
   op = i.op;
-  if op == X64_MOV_RR { [mk_mop(MOP_SET_REG, i.dst, i.src, -1, 0, 0)] } else if op == X64_ADD_RR {
-    [mk_mop(MOP_SET_REG, i.dst, i.dst, i.src, 0, 2), mk_mop(MOP_FLAGS, -1, i.dst, -1, 0, 1)]
-  } else if op == X64_IMUL_RR { [mk_mop(MOP_SET_REG, i.dst, i.dst, i.src, 0, 3)] } else if op == X64_LEA {
-    [mk_mop(MOP_SET_REG, i.dst, i.src, i.idx, i.scale, 2), mk_mop(MOP_SET_REG, i.dst, i.dst, -1, i.disp, 0)]
-  } else if op == X64_LOAD { [mk_mop(MOP_LOAD, i.dst, i.src, -1, i.disp, 0)] } else if op == X64_STORE {
-    [mk_mop(MOP_STORE, -1, i.src, i.dst, i.disp, 0)]
-  } else if op == X64_CMP_RR { [mk_mop(MOP_FLAGS, -1, i.dst, i.src, 0, 0)] } else if op == X64_CMOVCC {
-    [mk_mop(MOP_ITE, i.dst, i.src, i.dst, i.cc, 0)]
-  } else if op == X64_JCC || op == X64_JMP {
-    [mk_mop(MOP_BRANCH, -1, -1, -1, target, if op == X64_JCC then 1 else 0)]
+  if op == X64_MOV_RR { [mk_mop(MOP_SET_REG, i.dst, i.src, MOP_NO_REG, 0, SET_REG_ALU_IMM)] } else if op
+    == X64_ADD_RR {
+    [
+      mk_mop(MOP_SET_REG, i.dst, i.dst, i.src, 0, SET_REG_ALU_REG),
+      mk_mop(MOP_FLAGS, MOP_NO_REG, i.dst, MOP_NO_REG, 0, FLAGS_ADD),
+    ]
+  } else if op == X64_IMUL_RR { [mk_mop(MOP_SET_REG, i.dst, i.dst, i.src, 0, SET_REG_MUL)] } else if op
+    == X64_LEA {
+    [
+      mk_mop(MOP_SET_REG, i.dst, i.src, i.idx, i.scale, SET_REG_ALU_REG),
+      mk_mop(MOP_SET_REG, i.dst, i.dst, MOP_NO_REG, i.disp, SET_REG_ALU_IMM),
+    ]
+  } else if op == X64_LOAD { [mk_mop(MOP_LOAD, i.dst, i.src, MOP_NO_REG, i.disp, 0)] } else if op
+    == X64_STORE { [mk_mop(MOP_STORE, MOP_NO_REG, i.src, i.dst, i.disp, 0)] } else if op == X64_CMP_RR {
+    [mk_mop(MOP_FLAGS, MOP_NO_REG, i.dst, i.src, 0, FLAGS_CMP)]
+  } else if op == X64_CMOVCC { [mk_mop(MOP_ITE, i.dst, i.src, i.dst, i.cc, 0)] } else if op == X64_JCC
+    || op == X64_JMP {
+    [
+      mk_mop(
+        MOP_BRANCH,
+        MOP_NO_REG,
+        MOP_NO_REG,
+        MOP_NO_REG,
+        target,
+        if op == X64_JCC then BRANCH_COND else BRANCH_UNCOND,
+      ),
+    ]
   } else { x64_lower_sys(i, target) }
 }
 
@@ -306,10 +450,9 @@ x64_lower_exact(i: X64Inst, target: int) -> [MOp] {
 /// ## Returns
 /// `[MOp]` for system-class instructions (empty for non-system instructions).
 x64_lower_sys(i: X64Inst, target: int) -> [MOp] = if i.op == X64_CALL {
-  [mk_mop(MOP_SYS, 0, -1, -1, target, SYS_CALL)]
-} else if i.op == X64_RET { [mk_mop(MOP_SYS, -1, -1, -1, 0, SYS_RET)] } else if i.op == X64_UD2 {
-  [mk_mop(MOP_GUARD, -1, -1, -1, 0, 0)]
-} else { [] };
+  [mk_mop(MOP_SYS, X64_REG_RAX, MOP_NO_REG, MOP_NO_REG, target, SYS_CALL)]
+} else if i.op == X64_RET { [mk_mop(MOP_SYS, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, 0, SYS_RET)] } else if i.op
+  == X64_UD2 { [mk_mop(MOP_GUARD, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, 0, 0)] } else { [] };
 
 /// `lower_access`: exact memory footprint of one instruction.
 ///
@@ -323,7 +466,7 @@ x64_lower_access(i: X64Inst) -> MemAccess = MemAccess(
   is_store: i.op == X64_STORE,
   base: i.src,
   disp: i.disp,
-  width: if i.op == X64_LOAD || i.op == X64_STORE then 8 else 0,
+  width: if i.op == X64_LOAD || i.op == X64_STORE then WORD_BYTES else 0,
 );
 
 /// Canonical x86-64 sample set covering every opcode, REX extension bit, SIB base, and boundary immediates.
@@ -331,20 +474,20 @@ x64_lower_access(i: X64Inst) -> MemAccess = MemAccess(
 /// ## Returns
 /// Sample instructions.
 x64_samples() -> [X64Inst] = [
-  x64_inst(X64_MOV_RR, 0, 15, 0, 0, 0, 0),
+  x64_inst(X64_MOV_RR, X64_REG_RAX, X64_MAX_GPR, 0, 0, 0, 0),
   x64_inst(X64_ADD_RR, 9, 3, 0, 0, 0, 0),
   x64_inst(X64_IMUL_RR, 12, 1, 0, 0, 0, 0),
-  x64_inst(X64_LEA, 0, 0, 0, 1, 0, 0),
-  x64_inst(X64_LEA, 13, 12, 15, 3, -128, 0),
-  x64_inst(X64_LOAD, 1, 4, 0, 0, 127, 0),
-  x64_inst(X64_LOAD, 8, 13, 0, 0, -8, 0),
-  x64_inst(X64_STORE, 14, 12, 0, 0, 16, 0),
+  x64_inst(X64_LEA, X64_REG_RAX, X64_REG_RAX, X64_REG_RAX, 1, 0, 0),
+  x64_inst(X64_LEA, 13, 12, X64_MAX_GPR, X64_MAX_SCALE, I8_MIN, 0),
+  x64_inst(X64_LOAD, 1, X64_REG_RSP, 0, 0, I8_MAX, 0),
+  x64_inst(X64_LOAD, 8, 13, 0, 0, -WORD_BYTES, 0),
+  x64_inst(X64_STORE, 14, 12, 0, 0, WORD_BYTES * 2, 0),
   x64_inst(X64_STORE, 2, 5, 0, 0, 0, 0),
   x64_inst(X64_CMP_RR, 6, 7, 0, 0, 0, 0),
-  x64_inst(X64_CMOVCC, 10, 11, 0, 0, 0, 5),
-  x64_inst(X64_JCC, 0, 0, 0, 0, -2147483648, 15),
-  x64_inst(X64_JMP, 0, 0, 0, 0, 2147483647, 0),
-  x64_inst(X64_CALL, 0, 0, 0, 0, -5, 0),
+  x64_inst(X64_CMOVCC, 10, 11, 0, 0, 0, SAMPLE_CC_NE),
+  x64_inst(X64_JCC, 0, 0, 0, 0, I32_MIN, SAMPLE_CC_G),
+  x64_inst(X64_JMP, 0, 0, 0, 0, I32_MAX, 0),
+  x64_inst(X64_CALL, 0, 0, 0, 0, -X64_LEN_REL32, 0),
   x64_inst(X64_RET, 0, 0, 0, 0, 0, 0),
   x64_inst(X64_UD2, 0, 0, 0, 0, 0, 0),
 ];

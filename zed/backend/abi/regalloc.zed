@@ -8,6 +8,19 @@
 //! shift `cl`, call clobber masks), Win64 `xmm6..xmm15` callee preservation, two-address x86-64 vs
 //! three-address AArch64 operand handling, and `8 B`/`16 B` spill layout with Win64 `32 B` shadow space.
 
+import consts.{
+  NO_REG,
+  RA_END_SHIFT,
+  RA_MAX_PHYS_REGS,
+  RA_SLOT_MASK,
+  RA_SLOT_MULT,
+  RA_SLOT_SHIFT,
+  RA_VID_MASK,
+  RA_VID_MULT,
+  STACK_ALIGN_MASK,
+  WORD_ALIGN_MASK,
+};
+
 import reg_model.{
   ArchRegModel,
   arch_fixed_clobber_mask,
@@ -78,13 +91,13 @@ local expire_active(hd: [int], hlen: int, av: [int], ae: [int], ac: int, cur_sta
     initial .v = av;
     initial .e = ae;
     initial .c = ac;
-    while hl > 0 && shr(gi(d, 0, 0), 25) < cur_start;
+    while hl > 0 && shr(gi(d, 0, 0), RA_END_SHIFT) < cur_start;
     top = gi(d, 0, 0);
-    vid = bitAnd(shr(top, 5), 1048575);
-    sl = bitAnd(top, 31);
-    if gi(v, sl, -1) == vid {
-      v' = si(v, sl, -1);
-      e' = si(e, sl, -1);
+    vid = bitAnd(shr(top, RA_SLOT_SHIFT), RA_VID_MASK);
+    sl = bitAnd(top, RA_SLOT_MASK);
+    if gi(v, sl, NO_REG) == vid {
+      v' = si(v, sl, NO_REG);
+      e' = si(e, sl, NO_REG);
       c' = c - 1;
     };
     (nd, nhl) = iheap_pop(d, hl);
@@ -95,9 +108,9 @@ local expire_active(hd: [int], hlen: int, av: [int], ae: [int], ac: int, cur_sta
 }
 
 local find_free_slot(av: [int], pool_regs: [int], lo: int, hi: int, avoid: int) -> int = loop s {
-  initial .found = -1;
+  initial .found = NO_REG;
   while s < hi && found < 0;
-  if s >= lo && gi(av, s, -1) < 0 && !mask_has(avoid, gi(pool_regs, s, -1)) {
+  if s >= lo && gi(av, s, NO_REG) < 0 && !mask_has(avoid, gi(pool_regs, s, NO_REG)) {
     found' = s;
   };
 }.found;
@@ -111,11 +124,11 @@ local find_victim_slot(
   avoid: int,
   min_e: int,
 ) -> int = loop s {
-  initial .best_s = -1;
+  initial .best_s = NO_REG;
   initial .best_e = min_e;
   while s < hi;
-  e = gi(ae, s, -1);
-  if s >= lo && gi(av, s, -1) >= 0 && !mask_has(avoid, gi(pool_regs, s, -1)) && e > best_e {
+  e = gi(ae, s, NO_REG);
+  if s >= lo && gi(av, s, NO_REG) >= 0 && !mask_has(avoid, gi(pool_regs, s, NO_REG)) && e > best_e {
     best_s' = s;
     best_e' = e;
   };
@@ -133,19 +146,19 @@ local pick_slot(
   crosses: bool,
   avoid: int,
 ) -> int {
-  if req_reg >= 0 { gi(p2s, req_reg, -1) } else {
+  if req_reg >= 0 { gi(p2s, req_reg, NO_REG) } else {
     hslot = if hint_reg >= 0 && !mask_has(avoid, hint_reg) {
-      hs = gi(p2s, hint_reg, -1);
-      if hs >= 0 && gi(av, hs, -1) < 0 && (!crosses || hs >= caller_cnt) then hs else -1
-    } else { -1 };
+      hs = gi(p2s, hint_reg, NO_REG);
+      if hs >= 0 && gi(av, hs, NO_REG) < 0 && (!crosses || hs >= caller_cnt) then hs else NO_REG
+    } else { NO_REG };
     f_clr = if hslot >= 0 { hslot } else if !crosses {
       find_free_slot(av, pool_regs, 0, caller_cnt, avoid)
-    } else { -1 };
+    } else { NO_REG };
     free_sl = if f_clr >= 0 then f_clr else find_free_slot(av, pool_regs, caller_cnt, pool_regs.len, avoid);
     if free_sl >= 0 { free_sl } else {
       v_cal = find_victim_slot(av, ae, pool_regs, caller_cnt, pool_regs.len, avoid, end_i);
       e_cal = if v_cal >= 0 then gi(ae, v_cal, end_i) else end_i;
-      v_clr = if !crosses then find_victim_slot(av, ae, pool_regs, 0, caller_cnt, avoid, e_cal) else -1;
+      v_clr = if !crosses then find_victim_slot(av, ae, pool_regs, 0, caller_cnt, avoid, e_cal) else NO_REG;
       if v_clr >= 0 then v_clr else v_cal
     }
   }
@@ -173,10 +186,10 @@ local alloc_in_one_bank(
   avoid: int,
 ) -> ([int], [int], [int], int, [int], [int], [int], int, int, int, int) {
   slot = pick_slot(av, ae, p2s, pool_regs, caller_cnt, end_i, req, hint, crosses, avoid);
-  if slot < 0 { (vphys, si(vspill, vid, sp), hd, hl, av, ae, su, ac, ml, sp + 1, -1) } else {
-    phys = gi(pool_regs, slot, -1);
-    old_v = gi(av, slot, -1);
-    (hd1, hl1) = iheap_push(hd, hl, (end_i * 1048576 + vid) * 32 + slot);
+  if slot < 0 { (vphys, si(vspill, vid, sp), hd, hl, av, ae, su, ac, ml, sp + 1, NO_REG) } else {
+    phys = gi(pool_regs, slot, NO_REG);
+    old_v = gi(av, slot, NO_REG);
+    (hd1, hl1) = iheap_push(hd, hl, (end_i * RA_VID_MULT + vid) * RA_SLOT_MULT + slot);
     av1 = si(av, slot, vid);
     ae1 = si(ae, slot, end_i);
     su1 = si(su, slot, 1);
@@ -186,7 +199,7 @@ local alloc_in_one_bank(
       (si(vphys, vid, phys), vspill, hd1, hl1, av1, ae1, su1, nac, nml, sp, phys)
     } else {
       (
-        si(si(vphys, old_v, -1), vid, phys),
+        si(si(vphys, old_v, NO_REG), vid, phys),
         si(vspill, old_v, sp),
         hd1,
         hl1,
@@ -207,7 +220,7 @@ local alloc_in_one_bank(
 local check_fixed_valid(model: ArchRegModel, prog: RaProgram) -> bool = loop i {
   initial .ok = true;
   while i < prog.num_vregs && ok;
-  fr = gi(prog.fixed_reg, i, -1);
+  fr = gi(prog.fixed_reg, i, NO_REG);
   if fr >= 0 {
     iv = gi(prog.is_vec, i, 0) != 0;
     allowed = if iv then arch_vec_is_allocatable(model, fr) else arch_gpr_is_allocatable(model, fr);
@@ -222,14 +235,14 @@ local sort_intervals_min_heap(prog: RaProgram) -> [int] {
   raw = loop i {
     initial .out: [int] = [];
     while i < n;
-    out' = out.push(gi(prog.start_pos, i, 0) * 1048576 + i);
+    out' = out.push(gi(prog.start_pos, i, 0) * RA_VID_MULT + i);
   }.out;
   loop {
     initial h = iheap_build(raw);
     initial hl = n;
     initial .order: [int] = [];
     while hl > 0;
-    vid = bitAnd(gi(h, 0, 0), 1048575);
+    vid = bitAnd(gi(h, 0, 0), RA_VID_MASK);
     (h1, hl1) = iheap_pop(h, hl);
     h' = h1;
     hl' = hl1;
@@ -252,8 +265,8 @@ local bank_query(cfg: BankCfg, vp: [int], vid: int) -> (int, int, int, bool, int
   e_pos = gi(cfg.prog.end_pos, vid, s_pos);
   opc = gi(cfg.prog.op_class, vid, 0);
   crosses = range_hits_sorted(cfg.prog.call_positions, s_pos, e_pos);
-  efix = gi(cfg.prog.fixed_reg, vid, -1);
-  req = if efix >= 0 then efix else if cfg.scan_vec || crosses then -1 else arch_fixed_dst_reg(
+  efix = gi(cfg.prog.fixed_reg, vid, NO_REG);
+  req = if efix >= 0 then efix else if cfg.scan_vec || crosses then NO_REG else arch_fixed_dst_reg(
     cfg.model,
     opc,
   );
@@ -262,10 +275,10 @@ local bank_query(cfg: BankCfg, vp: [int], vid: int) -> (int, int, int, bool, int
   };
   op_c = if cfg.scan_vec || req >= 0 then 0 else arch_fixed_clobber_mask(cfg.model, opc);
   avoid = if crosses then bitOr(clob, cfg.clob_call) else bitOr(clob, op_c);
-  s0 = gi(cfg.prog.src0_vreg, vid, -1);
-  s0_r = if s0 >= 0 then gi(vp, s0, -1) else -1;
-  s0_e = if s0 >= 0 then gi(cfg.prog.end_pos, s0, -1) else -1;
-  hint = if cfg.model.is_two_address && s0 >= 0 && s0_e <= s_pos then s0_r else -1;
+  s0 = gi(cfg.prog.src0_vreg, vid, NO_REG);
+  s0_r = if s0 >= 0 then gi(vp, s0, NO_REG) else NO_REG;
+  s0_e = if s0 >= 0 then gi(cfg.prog.end_pos, s0, NO_REG) else NO_REG;
+  hint = if cfg.model.is_two_address && s0 >= 0 && s0_e <= s_pos then s0_r else NO_REG;
   (s_pos, e_pos, opc, crosses, req, avoid, hint, s0_r, if s0 >= 0 && s0_e > s_pos then 1 else 0)
 }
 
@@ -293,8 +306,8 @@ local scan_one_bank(
     initial .vs = vs_in;
     initial hd: [int] = [];
     initial hl = 0;
-    initial av = fill_i(k, -1);
-    initial ae = fill_i(k, -1);
+    initial av = fill_i(k, NO_REG);
+    initial ae = fill_i(k, NO_REG);
     initial .su = fill_i(k, 0);
     initial ac = 0;
     initial .ml = 0;
@@ -343,7 +356,7 @@ local scan_one_bank(
       f_inc = (if req >= 0 && asg == req then 1 else 0)
         + (if !scan_vec
           && arch_fixed_src1_reg(model, opc) >= 0
-          && gi(prog.src1_vreg, vid, -1) >= 0 then 1 else 0);
+          && gi(prog.src1_vreg, vid, NO_REG) >= 0 then 1 else 0);
       fix_ok' = fix_ok + f_inc;
     };
   };
@@ -369,16 +382,16 @@ wimmer_franz_alloc(model: ArchRegModel, prog: RaProgram) -> RaResult | #reserved
       model,
       prog,
       sord,
-      fill_i(n, -1),
-      fill_i(n, -1),
+      fill_i(n, NO_REG),
+      fill_i(n, NO_REG),
       false,
     );
     (vp2, vs2, v_su, v_sp, v_ml, v_2a, v_fx) = scan_one_bank(model, prog, sord, vp1, vs1, true);
     layout = compute_spill_layout(model, g_sp, v_sp, prog.out_arg_bytes);
     sp_offs = loop i {
-      initial .out = fill_i(n, -1);
+      initial .out = fill_i(n, NO_REG);
       while i < n;
-      sl = gi(vs2, i, -1);
+      sl = gi(vs2, i, NO_REG);
       if sl >= 0 {
         out' = si(out, i, spill_slot_offset(layout, sl, gi(prog.is_vec, i, 0) != 0));
       };
@@ -406,27 +419,27 @@ verify_ra_result(model: ArchRegModel, prog: RaProgram, res: RaResult) -> bool {
   cal_g = loop i {
     initial .m = 0;
     while i < res.used_callee_gprs.len;
-    m' = mask_set(m, gi(res.used_callee_gprs, i, -1));
+    m' = mask_set(m, gi(res.used_callee_gprs, i, NO_REG));
   }.m;
   cal_v = loop i {
     initial .m = 0;
     while i < res.used_callee_vecs.len;
-    m' = mask_set(m, gi(res.used_callee_vecs, i, -1));
+    m' = mask_set(m, gi(res.used_callee_vecs, i, NO_REG));
   }.m;
   loop idx {
     initial seen = fill_i(n, 0);
-    initial prev_key = -1;
-    initial g_end = fill_i(32, -1);
-    initial v_end = fill_i(32, -1);
+    initial prev_key = NO_REG;
+    initial g_end = fill_i(RA_MAX_PHYS_REGS, NO_REG);
+    initial v_end = fill_i(RA_MAX_PHYS_REGS, NO_REG);
     initial .ok = res.vreg_phys.len == n
       && res.vreg_spill.len == n
       && res.sorted_order.len == n
       && res.spill_layout.shadow_space_bytes == model.abi.shadow_space_bytes
-      && bitAnd(res.spill_layout.frame_bytes, 15) == 0;
+      && bitAnd(res.spill_layout.frame_bytes, STACK_ALIGN_MASK) == 0;
     while idx < n && ok;
-    vid = gi(res.sorted_order, idx, -1);
+    vid = gi(res.sorted_order, idx, NO_REG);
     s_pos = gi(prog.start_pos, vid, 0);
-    key = s_pos * 1048576 + vid;
+    key = s_pos * RA_VID_MULT + vid;
     if vid < 0 || vid >= n || gi(seen, vid, 1) != 0 || key <= prev_key {
       ok' = false;
     } else {
@@ -434,13 +447,13 @@ verify_ra_result(model: ArchRegModel, prog: RaProgram, res: RaResult) -> bool {
       prev_key' = key;
       e_pos = gi(prog.end_pos, vid, s_pos);
       is_v = gi(prog.is_vec, vid, 0) != 0;
-      r = gi(res.vreg_phys, vid, -1);
-      sl = gi(res.vreg_spill, vid, -1);
-      off = gi(res.vreg_spill_off, vid, -1);
+      r = gi(res.vreg_phys, vid, NO_REG);
+      sl = gi(res.vreg_spill, vid, NO_REG);
+      off = gi(res.vreg_spill_off, vid, NO_REG);
       crosses = range_hits_sorted(prog.call_positions, s_pos, e_pos);
       if r >= 0 {
         alloc_ok = if is_v then arch_vec_is_allocatable(model, r) else arch_gpr_is_allocatable(model, r);
-        prev_e = if is_v then gi(v_end, r, -1) else gi(g_end, r, -1);
+        prev_e = if is_v then gi(v_end, r, NO_REG) else gi(g_end, r, NO_REG);
         cal_ok = !crosses || (if is_v then mask_has(cal_v, r) else mask_has(cal_g, r));
         if !alloc_ok || prev_e >= s_pos || !cal_ok || sl >= 0 {
           ok' = false;
@@ -449,7 +462,9 @@ verify_ra_result(model: ArchRegModel, prog: RaProgram, res: RaResult) -> bool {
         } else {
           g_end' = si(g_end, r, e_pos);
         };
-      } else if sl < 0 || off < model.abi.shadow_space_bytes || bitAnd(off, if is_v then 15 else 7) != 0 {
+      } else if sl < 0
+        || off < model.abi.shadow_space_bytes
+        || bitAnd(off, if is_v then STACK_ALIGN_MASK else WORD_ALIGN_MASK) != 0 {
         ok' = false;
       };
     };

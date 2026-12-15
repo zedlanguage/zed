@@ -5,9 +5,57 @@
 
 import a64.{A64_ADD_IMM, A64_LDR, A64Inst, a64_decode, a64_encode, a64_eq, a64_inst, a64_samples};
 
+import consts.{
+  A64_IMM12_MAX,
+  A64_REG_XZR,
+  BITS_PER_BYTE,
+  CERT_MAGIC_M,
+  CERT_MAGIC_Z,
+  MOP_KIND_COUNT,
+  MOP_NO_REG,
+  WORD_BYTES,
+  X64_REG_RSP,
+};
+
 import mop.{MOp, cert_decode, cert_encode, mk_mop, mops_eq};
 
-import x64.{X64Inst, x64_decode_at, x64_encode_into, x64_eq, x64_inst, x64_samples};
+import x64.{X64_LEA, X64Inst, x64_decode_at, x64_encode_into, x64_eq, x64_inst, x64_samples};
+
+/// Number of bits in an AArch64 instruction word.
+local A64_WORD_BITS: int = 32;
+
+/// Packing multiplier for `(samples, accepted_flips)` round-trip digests.
+local DIGEST_SCALE: int = 1000;
+
+/// Knuth multiplicative hash constant for deterministic certificate test immediates.
+local CERT_HASH_MULT: int = 2654435761;
+
+/// Prime modulus for deterministic certificate test immediates.
+local CERT_IMM_MOD: int = 2000003;
+
+/// Centering offset for signed certificate test immediates.
+local CERT_IMM_BIAS: int = 1000001;
+
+/// Number of strict-decoding negative controls in [mv_cert_roundtrip].
+local CERT_NEG_CONTROL_COUNT: int = 5;
+
+/// Bad magic byte (`'Z' + 1`) for negative certificate magic control.
+local CERT_BAD_MAGIC: int = CERT_MAGIC_Z + 1;
+
+/// Overlong LEB128 varint continuation byte (`0x81`, followed by `0x00`).
+local CERT_OVERLONG_VARINT_HI: int = 0x81;
+
+/// Out-of-range `MOp` kind (`MOP_KIND_COUNT = 9`) for negative kind control.
+local CERT_INVALID_KIND: int = MOP_KIND_COUNT;
+
+/// Bit-flip outcome: rejected by decoder.
+local FLIP_REJECTED: int = 0;
+
+/// Bit-flip outcome: decoded to a distinct instruction.
+local FLIP_DISTINCT: int = 1;
+
+/// Bit-flip outcome: decoded identically to the original (violation).
+local FLIP_VIOLATION: int = 2;
 
 /// Encodes an A64 instruction list into words (`-1` marks an invalid instruction).
 ///
@@ -40,19 +88,25 @@ mv_a64_roundtrip() -> int {
     fl = loop b {
       initial .acc = 0;
       initial .viol = 0;
-      while b < 32;
-      r = match a64_decode(bitXor(w, shl(1, b))) { #decodeError -> 0, d2 -> if a64_eq(d2, s) then 2 else 1 };
-      acc' = acc + (if r >= 1 then 1 else 0);
-      viol' = viol + (if r == 2 then 1 else 0);
+      while b < A64_WORD_BITS;
+      r = match a64_decode(bitXor(w, shl(1, b))) {
+        #decodeError -> FLIP_REJECTED,
+        d2 -> if a64_eq(d2, s) then FLIP_VIOLATION else FLIP_DISTINCT,
+      };
+      acc' = acc + (if r >= FLIP_DISTINCT then 1 else 0);
+      viol' = viol + (if r == FLIP_VIOLATION then 1 else 0);
     };
     ok' = ok + (if rt then 1 else 0);
     flips' = flips + fl.acc;
     bad' = bad + fl.viol + (if w < 0 then 1 else 0);
   };
-  bad_enc = match a64_encode(a64_inst(A64_ADD_IMM, 1, 2, 0, 4096, 0)) { #invalidInst -> 0, _v -> 1 }
-    + match a64_encode(a64_inst(A64_LDR, 31, 2, 0, 8, 0)) { #invalidInst -> 0, _v -> 1 }
-    + match a64_encode(a64_inst(A64_LDR, 1, 2, 0, 12, 0)) { #invalidInst -> 0, _v -> 1 };
-  if st.bad != 0 || bad_enc != 0 || st.ok != xs.len then -1 else st.ok * 1000 + st.flips
+  bad_enc = match a64_encode(a64_inst(A64_ADD_IMM, 1, 2, 0, A64_IMM12_MAX + 1, 0)) {
+    #invalidInst -> 0,
+    _v -> 1,
+  }
+    + match a64_encode(a64_inst(A64_LDR, A64_REG_XZR, 2, 0, WORD_BYTES, 0)) { #invalidInst -> 0, _v -> 1 }
+    + match a64_encode(a64_inst(A64_LDR, 1, 2, 0, WORD_BYTES + 4, 0)) { #invalidInst -> 0, _v -> 1 };
+  if st.bad != 0 || bad_enc != 0 || st.ok != xs.len then -1 else st.ok * DIGEST_SCALE + st.flips
 }
 
 /// Single-bit-flip differential for one x86-64 sample: `(accepted, violations)` packed as
@@ -63,14 +117,18 @@ local x64_flips(s: X64Inst) -> int {
   st = loop j {
     initial .a = 0;
     initial .v = 0;
-    while j < enc.len * 8;
-    bi = j div 8;
-    e2 = enc.set(bi, bitXor(enc[bi] else #outOfBounds -> 0, shl(1, j mod 8))) else #outOfBounds -> enc;
-    r = match x64_decode_at(e2, 0) { #decodeError -> 0, d -> if x64_eq(d.inst, s) then 2 else 1 };
-    a' = a + (if r >= 1 then 1 else 0);
-    v' = v + (if r == 2 then 1 else 0);
+    while j < enc.len * BITS_PER_BYTE;
+    bi = j div BITS_PER_BYTE;
+    e2 = enc.set(bi, bitXor(enc[bi] else #outOfBounds -> 0, shl(1, j mod BITS_PER_BYTE)))
+      else #outOfBounds -> enc;
+    r = match x64_decode_at(e2, 0) {
+      #decodeError -> FLIP_REJECTED,
+      d -> if x64_eq(d.inst, s) then FLIP_VIOLATION else FLIP_DISTINCT,
+    };
+    a' = a + (if r >= FLIP_DISTINCT then 1 else 0);
+    v' = v + (if r == FLIP_VIOLATION then 1 else 0);
   };
-  st.a * 1000 + st.v
+  st.a * DIGEST_SCALE + st.v
 }
 
 /// x86-64 stream round trip (`decode(encode(i)) == i` over a concatenated buffer) plus bit-flip differential.
@@ -108,11 +166,14 @@ mv_x64_roundtrip() -> int {
     initial .viol = 0;
     while i < xs.len;
     p = x64_flips(xs[i] else #outOfBounds -> x64_inst(-1, 0, 0, 0, 0, 0, 0));
-    acc' = acc + p div 1000;
-    viol' = viol + p mod 1000;
+    acc' = acc + p div DIGEST_SCALE;
+    viol' = viol + p mod DIGEST_SCALE;
   };
-  bad_enc = match x64_encode_into([], x64_inst(3, 1, 2, 4, 0, 0, 0)) { #invalidInst -> 0, _b -> 1 };
-  if st.bad || st.ok != xs.len || fl.viol != 0 || bad_enc != 0 then -1 else st.ok * 1000 + fl.acc
+  bad_enc = match x64_encode_into([], x64_inst(X64_LEA, 1, 2, X64_REG_RSP, 0, 0, 0)) {
+    #invalidInst -> 0,
+    _b -> 1,
+  };
+  if st.bad || st.ok != xs.len || fl.viol != 0 || bad_enc != 0 then -1 else st.ok * DIGEST_SCALE + fl.acc
 }
 
 /// Takes the first [n] elements of [xs].
@@ -157,15 +218,15 @@ mv_cert_roundtrip(n: int) -> int {
   ms = loop i {
     initial .out: [MOp] = [];
     while i < n;
-    imm = i * 2654435761 mod 2000003 - 1000001;
-    out' = out.push(mk_mop(i mod 9, i mod 31, -1, i mod 29, imm, i mod 6));
+    imm = i * CERT_HASH_MULT mod CERT_IMM_MOD - CERT_IMM_BIAS;
+    out' = out.push(mk_mop(i mod MOP_KIND_COUNT, i mod 31, MOP_NO_REG, i mod 29, imm, i mod 6));
   }.out;
   bytes = cert_encode(ms);
   rt = match cert_decode(bytes) { #certError -> false, d -> mops_eq(d, ms) };
   neg = is_cert_err(cert_decode(take(bytes, bytes.len - 1)))
     + is_cert_err(cert_decode(bytes.push(0)))
-    + is_cert_err(cert_decode([91, 77, 0]))
-    + is_cert_err(cert_decode([90, 77, 129, 0]))
-    + is_cert_err(cert_decode([90, 77, 2, 9, 0, 0, 0, 0, 0, 0]));
-  if rt && neg == 5 then bytes.len else -1
+    + is_cert_err(cert_decode([CERT_BAD_MAGIC, CERT_MAGIC_M, 0]))
+    + is_cert_err(cert_decode([CERT_MAGIC_Z, CERT_MAGIC_M, CERT_OVERLONG_VARINT_HI, 0]))
+    + is_cert_err(cert_decode([CERT_MAGIC_Z, CERT_MAGIC_M, 2, CERT_INVALID_KIND, 0, 0, 0, 0, 0, 0]));
+  if rt && neg == CERT_NEG_CONTROL_COUNT then bytes.len else -1
 }
