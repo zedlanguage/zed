@@ -1,0 +1,342 @@
+//! Pure Perceus reference-counting type classification and runtime ABI ownership metadata for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Maps [S1Type] values to exact heap-word RC flags, mixed-union tag
+//! predicates (`RC_TAG_*`), struct/box pointer masks (`<= 48` words inline or trailing `u64` bitmap for
+//! `> 48` words), and `rt_shim.c` call ownership signatures.
+
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_expand_alias, s1_union_members_env};
+
+import stage1_driver.types.{ModuleEnv, StructLayout, empty_struct_layout};
+
+/// Non-refcounted scalar word (int, f64, bool, unit, void, raw code/rodata table pointer).
+RC_NONE = 0;
+
+/// Single 64-bit RC pointer word (`0` = NULL is a safe no-op; `.rodata` strings are immortal).
+RC_PTR = 1;
+
+/// Tagged `(tag, pay)` payload is RC iff `tag == 0` (`S1_PAIR_TAG_ZERO`).
+RC_TAG_ZERO = 4;
+
+/// Tagged `(tag, pay)` payload is RC iff `tag != 0` (`S1_PAIR_TAG_NZ`).
+RC_TAG_NZ = 5;
+
+/// Tagged `(tag, pay)` payload is RC iff `tag == aux_tag` (`S1_PAIR_TAG_EQ`).
+RC_TAG_EQ = 6;
+
+/// Tagged `(tag, pay)` payload is RC iff `tag` is in the `.rodata` tag list (`S1_PAIR_TAG_IN`).
+RC_TAG_IN = 7;
+
+/// Tagged `(tag, pay)` payload is RC iff `tag` is NOT in the `.rodata` tag list (`S1_PAIR_TAG_NOTIN`).
+RC_TAG_NOTIN = 8;
+
+/// Exact RC classification for the payload half of a 2-word `#tagged(tag, pay, ty)` value.
+///
+/// ## Fields
+/// - [kind]: One of `RC_NONE`, `RC_PTR`, `RC_TAG_ZERO`, `RC_TAG_NZ`, `RC_TAG_EQ`, `RC_TAG_IN`,
+///   `RC_TAG_NOTIN`.
+/// - [aux_tag]: Matching atom tag ID when `kind == RC_TAG_EQ`, else `0`.
+/// - [tag_list]: `[count, tag_0, ...]` `.rodata` table when `kind == RC_TAG_IN` or `RC_TAG_NOTIN`, else `[]`.
+struct TaggedRcInfo { kind: int, aux_tag: int, tag_list: [int] }
+
+/// Runtime call RC signature: return RC mode and bitmask of arguments consumed (owned) by the callee.
+///
+/// ## Fields
+/// - [ret_mode]: `0` = scalar, `1` = `RC_PTR`, `2` = `IR_CALL_WORD` with `RC_TAG_ZERO` hi, `3` = polymorphic.
+/// - [owned_mask]: Bit `k` set iff argument `k` is consumed (owned) by the runtime callee when RC.
+struct RtRcSig { ret_mode: int, owned_mask: int }
+
+/// Returns `true` iff struct layout [sl] is scalarized into 1..=2 unboxed scalar words.
+local sl_is_scalarized(sl: StructLayout) -> bool = sl.fields.len <= 2
+  && loop k {
+    initial .ok = true;
+    while k < sl.field_types.len && ok;
+    ok' = match sl.field_types[k] else #outOfBounds -> #any {
+      #int -> true,
+      #bool -> true,
+      #f64 -> true,
+      #unit -> true,
+      _ -> false,
+    };
+  }.ok;
+
+/// Returns `true` iff a single 64-bit boxed word of static type [ty] holds an RC pointer.
+///
+/// Accounts for 0-field and 1-field scalarized structs (whose boxed word is a raw scalar, not a heap pointer)
+/// and empty tuples `#tuple([])`. Tagged types (`#atom`, `#atomVal`, `#union`) are always heap-boxed into an
+/// `S1_KIND_PAIR` when stored as a single word.
+///
+/// ## Params
+/// - [mod_env]: Active module environment (aliases + struct layouts).
+/// - [ty]: Static [S1Type] of the boxed word.
+///
+/// ## Returns
+/// `true` when the single-word representation is an RC pointer.
+s1_type_word_is_rc(mod_env: ModuleEnv, ty: S1Type) -> bool = match s1_expand_alias(mod_env.aliases, ty) {
+  #str -> true,
+  #bytes -> true,
+  #array(_) -> true,
+  #map(_, _) -> true,
+  #set(_) -> true,
+  #fn(_, _) -> true,
+  #record(_) -> true,
+  #tuple(ts) -> ts.len > 0,
+  #atom(_) -> true,
+  #atomVal(_, _) -> true,
+  #union(_) -> true,
+  #struct(sname) -> match mod_env.struct_by_name.get(sname) {
+    #notFound -> true,
+    sidx -> {
+      sl = mod_env.structs[sidx] else #outOfBounds -> empty_struct_layout();
+      if sl_is_scalarized(sl) then sl.fields.len == 2 else true
+    },
+  },
+  _ -> false,
+};
+
+/// Returns `true` iff [xs] already contains integer [v].
+local int_arr_has(xs: [int], v: int) -> bool = loop i {
+  initial .hit = false;
+  while i < xs.len && !hit;
+  if (xs[i] else #outOfBounds -> -1) == v {
+    hit' = true;
+  };
+}.hit;
+
+/// Prepends length header `[xs.len, ...xs]` for `.rodata` tag-list tables.
+local build_tag_table(xs: [int]) -> [int] = loop i {
+  initial .out: [int] = [xs.len];
+  while i < xs.len;
+  out' = out.push(xs[i] else #outOfBounds -> 0);
+}.out;
+
+/// Computes exact [TaggedRcInfo] for the payload word of an unboxed 2-word `#tagged(tag, pay, ty)`.
+///
+/// Bare atoms always carry `pay == 0` (`NULL`), which is a safe no-op for `s1_rc_dup`/`s1_rc_drop`, so unions
+/// mixing RC payloads only with bare atoms classify as fast-path `RC_PTR`.
+///
+/// ## Params
+/// - [mod_env]: Active module environment.
+/// - [ty]: Static [S1Type] of the tagged value.
+///
+/// ## Returns
+/// Minimal exact [TaggedRcInfo] descriptor.
+s1_tagged_rc_info(mod_env: ModuleEnv, ty: S1Type) -> TaggedRcInfo {
+  ms = s1_union_members_env(mod_env.aliases, ty);
+  st = loop i {
+    initial .t0_rc = false;
+    initial .t0_sc = false;
+    initial .rc_ts: [int] = [];
+    initial .sc_ts: [int] = [];
+    while i < ms.len;
+    m = ms[i] else #outOfBounds -> #any;
+    is_bare = match m { #atom(_) -> true, _ -> false };
+    if !is_bare {
+      match m {
+        #atomVal(nm, pty) -> {
+          tid = atom_tag_id(nm);
+          if s1_type_word_is_rc(mod_env, pty) {
+            if !int_arr_has(rc_ts, tid) {
+              rc_ts' = rc_ts.push(tid);
+            };
+          } else if !int_arr_has(sc_ts, tid) {
+            sc_ts' = sc_ts.push(tid);
+          };
+        },
+        _ -> if s1_type_word_is_rc(mod_env, m) {
+          t0_rc' = true;
+        } else {
+          t0_sc' = true;
+        },
+      };
+    };
+  };
+  if !st.t0_rc && st.rc_ts.len == 0 {
+    TaggedRcInfo(kind: RC_NONE, aux_tag: 0, tag_list: [])
+  } else if !st.t0_sc && st.sc_ts.len == 0 {
+    TaggedRcInfo(kind: RC_PTR, aux_tag: 0, tag_list: [])
+  } else if st.t0_rc && st.rc_ts.len == 0 {
+    TaggedRcInfo(kind: RC_TAG_ZERO, aux_tag: 0, tag_list: [])
+  } else if !st.t0_rc && st.sc_ts.len == 0 {
+    TaggedRcInfo(kind: RC_TAG_NZ, aux_tag: 0, tag_list: [])
+  } else if !st.t0_rc && st.rc_ts.len == 1 {
+    TaggedRcInfo(kind: RC_TAG_EQ, aux_tag: st.rc_ts[0] else #outOfBounds -> 0, tag_list: [])
+  } else {
+    rc_all = if st.t0_rc then st.rc_ts.push(0) else st.rc_ts;
+    sc_all = if st.t0_sc then st.sc_ts.push(0) else st.sc_ts;
+    if rc_all.len <= sc_all.len {
+      TaggedRcInfo(kind: RC_TAG_IN, aux_tag: 0, tag_list: build_tag_table(rc_all))
+    } else { TaggedRcInfo(kind: RC_TAG_NOTIN, aux_tag: 0, tag_list: build_tag_table(sc_all)) }
+  }
+}
+
+/// Computes `s1_box_pair_rc` mode encoding (`0..5`, or `6 | (tag << 4)`) from [info].
+///
+/// ## Params
+/// - [info]: [TaggedRcInfo] for a tagged value (must not be `RC_TAG_IN`/`RC_TAG_NOTIN`).
+///
+/// ## Returns
+/// Encoded `rc_enc` integer argument for `s1_box_pair_rc`.
+s1_pair_enc_from_tagged(info: TaggedRcInfo) -> int = if info.kind == RC_NONE { 0 } else if info.kind
+  == RC_PTR { 2 } else if info.kind == RC_TAG_ZERO { 4 } else if info.kind == RC_TAG_NZ {
+  5
+} else if info.kind == RC_TAG_EQ { 6 + info.aux_tag * 16 } else { 0 };
+
+/// Computes `s1_rc_dup_tagged` / `s1_rc_drop_tagged` mode encoding (`0`, `1`, or `2 + (tag << 2)`).
+///
+/// ## Params
+/// - [kind]: One of `RC_TAG_ZERO`, `RC_TAG_NZ`, `RC_TAG_EQ`.
+/// - [aux_tag]: Atom tag ID when `kind == RC_TAG_EQ`.
+///
+/// ## Returns
+/// Encoded `mode_enc` integer argument for `s1_rc_dup_tagged` / `s1_rc_drop_tagged`.
+s1_tagged_mode_enc(kind: int, aux_tag: int) -> int = if kind == RC_TAG_ZERO { 0 } else if kind == RC_TAG_NZ {
+  1
+} else { 2 + aux_tag * 4 };
+
+/// Computes the 48-bit inline RC pointer mask for a small box (`nwords <= 48`) from [rc_flags].
+///
+/// ## Params
+/// - [rc_flags]: Per-word boolean flags (`true` iff slot `k` holds an RC pointer).
+///
+/// ## Returns
+/// Bitmask with bit `k` set iff `rc_flags[k] == true`.
+s1_box_mask48(rc_flags: [bool]) -> int = loop k {
+  initial .mask = 0;
+  initial .bit = 1;
+  while k < rc_flags.len && k < 48;
+  if rc_flags[k] else #outOfBounds -> false {
+    mask' = mask + bit;
+  };
+  bit' = bit * 2;
+}.mask;
+
+/// Computes the `u64` trailing bitmap words `[(nwords + 63) / 64]` for a big box (`nwords > 48`).
+///
+/// ## Params
+/// - [rc_flags]: Per-word boolean flags (`true` iff slot `k` holds an RC pointer).
+///
+/// ## Returns
+/// Array of 64-bit bitmap words ready for `rodata_intern_u64s`.
+s1_box_big_bitmap(rc_flags: [bool]) -> [int] {
+  nw = (rc_flags.len + 63) / 64;
+  loop w {
+    initial .out: [int] = [];
+    while w < nw;
+    word = loop b {
+      initial .acc = 0;
+      initial .bit = 1;
+      while b < 64;
+      idx = w * 64 + b;
+      if idx < rc_flags.len && (rc_flags[idx] else #outOfBounds -> false) {
+        acc' = bitOr(acc, bit);
+      };
+      bit' = shl(bit, 1);
+    }.acc;
+    out' = out.push(word);
+  }.out
+}
+
+/// Computes per-field RC boolean flags for a list of [S1Type]s [tys].
+///
+/// ## Params
+/// - [mod_env]: Active module environment.
+/// - [tys]: Ordered slot types.
+///
+/// ## Returns
+/// Parallel `[bool]` array where entry `k` is `true` iff slot `k` holds an RC pointer.
+s1_types_rc_flags(mod_env: ModuleEnv, tys: [S1Type]) -> [bool] = loop k {
+  initial .out: [bool] = [];
+  while k < tys.len;
+  out' = out.push(s1_type_word_is_rc(mod_env, tys[k] else #outOfBounds -> #any));
+}.out;
+
+/// Returns `true` iff `rt_shim.c` symbol [nm] returns an owned `RC_PTR` directly in `rax`.
+local rt_returns_rc_ptr(nm: Utf8String) -> bool = nm == "s1_box_alloc"
+  || nm == "s1_box_alloc_big"
+  || nm == "zed_s1_alloc"
+  || nm == "s1_heap_alloc"
+  || nm == "s1_box_set"
+  || nm == "s1_box_clone"
+  || nm == "s1_box_pair"
+  || nm == "s1_box_pair_rc"
+  || nm == "s1_box_pair_taglist"
+  || nm == "s1_bytes_empty"
+  || nm == "s1_bytes_single"
+  || nm == "s1_bytes_slice"
+  || nm == "s1_bytes_from_words"
+  || nm == "s1_str_empty"
+  || nm == "s1_str_concat"
+  || nm == "s1_str_slice"
+  || nm == "s1_str_slice_cp"
+  || nm == "s1_str_trim"
+  || nm == "s1_str_lower"
+  || nm == "s1_str_upper"
+  || nm == "s1_str_from_codepoint"
+  || nm == "s1_from_codepoint"
+  || nm == "s1_str_split"
+  || nm == "s1_str_join"
+  || nm == "s1_str_codepoints"
+  || nm == "s1_int_to_str"
+  || nm == "s1_f64_to_str"
+  || nm == "s1_arr_empty"
+  || nm == "s1_arr_push_rc"
+  || nm == "zed_s1_arr_push"
+  || nm == "s1_arr_from_words_rc"
+  || nm == "s1_arr_from_words"
+  || nm == "s1_arr_slice"
+  || nm == "s1_arr_concat"
+  || nm == "s1_arr_map_rc"
+  || nm == "s1_arr_map"
+  || nm == "s1_arr_where"
+  || nm == "s1_arr_scan_rc"
+  || nm == "s1_arr_scan"
+  || nm == "s1_arr_scan1"
+  || nm == "s1_arr_sort"
+  || nm == "s1_arr_sort_by"
+  || nm == "s1_arr_group"
+  || nm == "s1_arr_take"
+  || nm == "s1_arr_drop"
+  || nm == "s1_arr_domain"
+  || nm == "s1_map_set_rc"
+  || nm == "s1_map_set"
+  || nm == "s1_map_remove"
+  || nm == "s1_map_map_vals_rc"
+  || nm == "s1_map_map_vals"
+  || nm == "s1_map_to_vals_arr"
+  || nm == "s1_argv_get"
+  || nm == "s1_stdin_lines"
+  || nm == "s1_clock_now"
+  || nm == "s1_op_closure";
+
+/// Returns the exact [RtRcSig] (return RC mode + owned-argument bitmask) for `rt_shim.c` symbol [nm].
+///
+/// ## Params
+/// - [nm]: External C runtime symbol name.
+///
+/// ## Returns
+/// [RtRcSig] describing return RC ownership and which arguments are consumed by [nm].
+rt_call_rc_sig(nm: Utf8String) -> RtRcSig {
+  ret_m = if rt_returns_rc_ptr(nm) { 1 } else if nm == "s1_str_from_bytes"
+    || nm == "s1_fs_read_file"
+    || nm == "s1_fs_read_bytes"
+    || nm == "s1_fs_read_dir"
+    || nm == "s1_arr_set_checked"
+    || nm == "s1_arr_pop_checked" { 2 } else if nm == "s1_arr_get_unchecked"
+    || nm == "s1_arr_get_checked"
+    || nm == "s1_map_get"
+    || nm == "s1_arr_foldl" { 3 } else { 0 };
+  own_m = if nm == "s1_arr_push_rc"
+    || nm == "zed_s1_arr_push"
+    || nm == "s1_box_pair"
+    || nm == "s1_box_pair_rc"
+    || nm == "s1_box_pair_taglist" { 3 } else if nm == "s1_arr_set_checked" { 5 } else if nm
+    == "s1_arr_pop_checked"
+    || nm == "s1_map_remove"
+    || nm == "s1_arr_from_words_rc"
+    || nm == "s1_arr_from_words" { 1 } else if nm == "s1_map_set_rc" || nm == "s1_map_set" { 7 } else if nm
+    == "s1_box_set" { 9 } else if nm == "s1_arr_foldl" || nm == "s1_arr_scan_rc" || nm == "s1_arr_scan" {
+    2
+  } else { 0 };
+  RtRcSig(ret_mode: ret_m, owned_mask: own_m)
+}

@@ -12,6 +12,8 @@ import syntax.ast.{AstArena, arena_ty};
 
 import syntax.ast.ids.{TypeId};
 
+import syntax.ast.ty_pat.{TypeArg};
+
 import stage1_driver.s1_types.{S1Type, s1_type_is_tagged, s1_union_merge};
 
 /// Worklist frame for strictly iterative AST `TypeId` resolution (`O(1)` native stack).
@@ -151,6 +153,31 @@ local push_rev_tids(fs: [RFrame], ids: [TypeId]) -> [RFrame] = loop k {
   out' = out.push(#res(gi(ids, ids.len - 1 - k, -1)));
 }.out;
 
+/// Resolves a generic type application (`Map(K, V)`, `Set(T)`, or named/aliased application).
+local step_res_apply(
+  it: StringInterner,
+  struct_names: Set(Utf8String),
+  aliases: Map(Utf8String, S1Type),
+  alias_names: Set(Utf8String),
+  fs: [RFrame],
+  vs: [S1Type],
+  nm: Utf8String,
+  args: [TypeArg],
+) -> ([RFrame], [S1Type]) | #unknownType(Utf8String) = if nm == "Map" && args.len == 2 {
+  k_tid = match args[0] { #outOfBounds -> -1, a -> a.ty };
+  v_tid = match args[1] { #outOfBounds -> -1, a -> a.ty };
+  (fs.push(#mkMap).push(#res(v_tid)).push(#res(k_tid)), vs)
+} else if nm == "Set" && args.len == 1 {
+  e_tid = match args[0] { #outOfBounds -> -1, a -> a.ty };
+  (fs.push(#mkSet).push(#res(e_tid)), vs)
+} else {
+  match resolve_named_ty(nm, struct_names, aliases, alias_names) {
+    #unknownType(u) -> #unknownType(u),
+    #alias(anm) -> match aliases.get(anm) { #notFound -> (fs, vs.push(#any)), t -> (fs, vs.push(t)) },
+    t -> (fs, vs.push(t)),
+  }
+};
+
 /// Expands one `#res(tid)` frame onto `(fs, vs)`.
 local step_res_tid(
   arena: AstArena,
@@ -173,20 +200,7 @@ local step_res_tid(
   },
   #apply(ap) -> {
     nm = match ap.path[ap.path.len - 1] { #outOfBounds -> "", s -> interner_resolve_or_empty(it, s) };
-    if nm == "Map" && ap.args.len == 2 {
-      k_tid = match ap.args[0] { #outOfBounds -> -1, a -> a.ty };
-      v_tid = match ap.args[1] { #outOfBounds -> -1, a -> a.ty };
-      (fs.push(#mkMap).push(#res(v_tid)).push(#res(k_tid)), vs)
-    } else if nm == "Set" && ap.args.len == 1 {
-      e_tid = match ap.args[0] { #outOfBounds -> -1, a -> a.ty };
-      (fs.push(#mkSet).push(#res(e_tid)), vs)
-    } else {
-      match resolve_named_ty(nm, struct_names, aliases, alias_names) {
-        #unknownType(u) -> #unknownType(u),
-        #alias(anm) -> match aliases.get(anm) { #notFound -> (fs, vs.push(#any)), t -> (fs, vs.push(t)) },
-        t -> (fs, vs.push(t)),
-      }
-    }
+    step_res_apply(it, struct_names, aliases, alias_names, fs, vs, nm, ap.args)
   },
   #range(rg) -> (fs.push(#res(rg.base)), vs),
   #atom(sym) -> (fs, vs.push(#atom(interner_resolve_or_empty(it, sym)))),
