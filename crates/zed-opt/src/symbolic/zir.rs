@@ -372,7 +372,7 @@ fn lift_bool_shortcircuit_gamma(
         arena,
         math,
     )?;
-    if arena.carrier(rhs) != Some(SymCarrier::Bool) {
+    if arena.carrier(rhs) != Some(SymCarrier::Bool) || arena.may_fail_expr(rhs, assumptions) {
         return Err(bad());
     }
     Ok(if is_and {
@@ -387,6 +387,14 @@ fn region_const_bool(module: &ZirModule, rid: RegionId) -> Option<bool> {
     let &[res] = reg.results.as_slice() else {
         return None;
     };
+    if !reg.nodes.iter().all(|&nid| {
+        matches!(
+            module.nodes.get(nid).map(|n| n.kind),
+            Some(NodeKind::Const(_) | NodeKind::Return)
+        )
+    }) {
+        return None;
+    }
     let vdef = module.values.get(res)?;
     let ValueOrigin::NodeOutput { node, .. } = vdef.origin else {
         return None;

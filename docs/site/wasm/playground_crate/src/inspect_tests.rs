@@ -73,6 +73,7 @@ fn json_formatters_and_diagnostic_encoders_cover_all_value_variants_and_escapes(
     for v in &values {
         let enc = json::encode_success(
             v,
+            None,
             "out",
             &["a: int".to_owned(), "b: int".to_owned()],
             &[],
@@ -127,6 +128,7 @@ fn json_diagnostic_encoders_cover_all_severities_and_missing_labels() {
     let interner = Interner::new();
     let enc = json::encode_success(
         &Value::Unit,
+        None,
         "out",
         &["a: int".to_owned()],
         &diags,
@@ -307,4 +309,138 @@ fn inspector_records_loop_stage_tables_and_caps_large_loops_cleanly() {
         bout.contains("{\"step\":199,\"value\":\"20100\"}"),
         "{bout}"
     );
+}
+
+#[test]
+fn typed_array_and_tuple_canonical_and_surface_formatting() {
+    // 1. Record containing `[int]` array (`morphisms-scan-reduce` exact example).
+    let scan_src = concat!(
+        "main() {\n",
+        "  xs = [3, 5, 2, 8];\n",
+        "  scaled = for x in xs { x * 2 };\n",
+        "  .running = scaled.scan(0, (+));\n",
+        "  .total = scaled >< (+);\n",
+        "  .peak = scaled >< max;\n",
+        "}\n",
+    );
+    let scan_out = evaluate_source(scan_src, true);
+    assert!(scan_out.contains("\"ok\":true"), "{scan_out}");
+    assert!(
+        scan_out.contains(
+            "\"canonical\":\"record:{running=array:[int:6,int:16,int:20,int:36],total=int:36,peak=int:16}\""
+        ),
+        "{scan_out}"
+    );
+    assert!(scan_out.contains("[6, 16, 20, 36]"), "{scan_out}");
+    assert!(scan_out.contains("\"kind\":\"list\""), "{scan_out}");
+
+    // 2. Top-level array vs tuple vs nested arrays/tuples vs atom payload & union.
+    let arr_out = evaluate_source("main() -> [int] = [1, 2, 3];\n", true);
+    assert!(
+        arr_out.contains("\"canonical\":\"array:[int:1,int:2,int:3]\""),
+        "{arr_out}"
+    );
+    assert!(arr_out.contains("\"value\":\"[1, 2, 3]\""), "{arr_out}");
+
+    let tup_out = evaluate_source("main() -> (int, [int]) = (7, [1, 2]);\n", true);
+    assert!(
+        tup_out.contains("\"canonical\":\"tuple:(int:7,array:[int:1,int:2])\""),
+        "{tup_out}"
+    );
+    assert!(tup_out.contains("\"value\":\"(7, [1, 2])\""), "{tup_out}");
+
+    let atom_out = evaluate_source(
+        "f(ok: bool) -> #ok([int]) | #err(int) = if ok then #ok([4, 5]) else #err(0);\nmain() = f(true);\n",
+        true,
+    );
+    assert!(
+        atom_out.contains("\"canonical\":\"atom:#ok(array:[int:4,int:5])\""),
+        "{atom_out}"
+    );
+    assert!(atom_out.contains("\"value\":\"#ok([4, 5])\""), "{atom_out}");
+
+    // 3. Direct TypeArena edge cases: union of differing array elems, ambiguous array|tuple, Mu.
+    let mut arena = zed_types::TypeArena::new();
+    let t_int = arena.intern(zed_types::TypeNode::Unit);
+    let t_bool = arena.intern(zed_types::TypeNode::Bool);
+    let arr_i = arena.intern(zed_types::TypeNode::Array {
+        elem: t_int,
+        len: None,
+    });
+    let arr_b = arena.intern(zed_types::TypeNode::Array {
+        elem: t_bool,
+        len: None,
+    });
+    let tup2 = arena.intern(zed_types::TypeNode::Tuple(vec![t_int, t_int].into()));
+    let u_arrs = arena.union(vec![arr_i, arr_b]);
+    let u_same = arena.union(vec![arr_i, arr_i]);
+    let u_ambig = arena.union(vec![arr_i, tup2]);
+    let mu_arr = arena.intern(zed_types::TypeNode::Mu {
+        name: None,
+        body: arr_i,
+    });
+    let interner = Interner::new();
+    let v2 = Value::Tuple(vec![Value::Int(1.into()), Value::Int(2.into())]);
+    assert_eq!(
+        json::format_canonical_guided(
+            &v2,
+            Some(json::TypeGuide {
+                ty: u_arrs,
+                arena: &arena
+            }),
+            &interner
+        ),
+        "array:[int:1,int:2]"
+    );
+    assert_eq!(
+        json::format_canonical_guided(
+            &v2,
+            Some(json::TypeGuide {
+                ty: u_same,
+                arena: &arena
+            }),
+            &interner
+        ),
+        "array:[int:1,int:2]"
+    );
+    assert_eq!(
+        json::format_canonical_guided(
+            &v2,
+            Some(json::TypeGuide {
+                ty: u_ambig,
+                arena: &arena
+            }),
+            &interner
+        ),
+        "tuple:(int:1,int:2)"
+    );
+    assert_eq!(
+        json::format_canonical_guided(
+            &v2,
+            Some(json::TypeGuide {
+                ty: mu_arr,
+                arena: &arena
+            }),
+            &interner
+        ),
+        "array:[int:1,int:2]"
+    );
+}
+
+#[test]
+fn lib_edge_guards_return_type_miss_empty_pack_and_alloc_overflow() {
+    let mut it = Interner::new();
+    let staged = zed_stage::compile_unit_interleaved_with_mode(
+        FileId(0),
+        "main() -> int = 1;\n",
+        zed_check::intrinsics::IntrinsicCheckConfig::default(),
+        &mut it,
+        StageLimits::default(),
+        SyntaxMode::DotAssign,
+    )
+    .expect("stage");
+    let missing = it.intern("not_a_fn");
+    assert!(extract_main_return_type(&staged, missing).is_none());
+    assert_eq!(pack_utf8(String::new()) & 0xffff_ffff, 0);
+    assert!(alloc(usize::MAX).is_null());
 }

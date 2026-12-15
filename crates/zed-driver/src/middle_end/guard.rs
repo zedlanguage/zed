@@ -84,7 +84,7 @@ pub(super) fn run_ad_opt_pass(
     if module.ad_sites.is_empty() {
         return Ok(None);
     }
-    let ad_cfg = if module.ad_sites.iter().all(|s| s.use_reals) {
+    let ad_cfg = if module.ad_sites.iter().any(|s| s.use_reals) {
         zed_opt::ad_opt::AdOptConfig::reals()
     } else {
         zed_opt::ad_opt::AdOptConfig::strict_ieee()
@@ -155,6 +155,8 @@ pub(super) fn run_wave_o8_and_loop_nest_passes(
     opt: &mut ZirModule,
     report: &mut MiddleEndReport,
 ) -> bool {
+    let gs = zed_opt::split_gamma_tuples_validated(opt);
+    report.gamma_tuples_split = gs.gammas_split;
     let (gr, tl) = zed_opt::run_wave_o8_passes(opt);
     report.gamma_facts_refined = gr.facts_refined;
     report.theta_licm_hoisted = tl.nodes_hoisted;
@@ -165,7 +167,7 @@ pub(super) fn run_wave_o8_and_loop_nest_passes(
     if ln.report.changed {
         *opt = ln.module;
     }
-    (gr.facts_refined > 0) | (tl.nodes_hoisted > 0) | ln.report.changed
+    (gs.gammas_split > 0) | (gr.facts_refined > 0) | (tl.nodes_hoisted > 0) | ln.report.changed
 }
 pub(super) fn run_contify_scc_pass(
     opt: &mut ZirModule,

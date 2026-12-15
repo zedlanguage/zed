@@ -40,7 +40,13 @@ struct PreludeCallMeta { arg_is_str: bool, cast_kind: PreludeCastKind | #none, a
 /// - [#castToF32]: Runtime conversion to `f32`.
 /// - [#castToStr]: Runtime conversion to `Utf8String`.
 /// - [#castF32ToStr]: Runtime conversion from `f32` to `Utf8String`.
-type PreludeCastKind = #identity | #castToInt | #castToF64 | #castToF32 | #castToStr | #castF32ToStr;
+type PreludeCastKind = #identity
+  | #castToInt
+  | #castToF64
+  | #castToF32
+  | #castToStr
+  | #castF32ToStr
+  | #castFloatFormat(int);
 
 /// Resolves the static semantic `TypeId` of an `ArgSource`, including label-punned call arguments.
 ///
@@ -139,6 +145,7 @@ prelude_cast_zir_prim(kind: PreludeCastKind) -> PrimOp | #none = match kind {
   #castToF32 -> #castToF32,
   #castToStr -> #castToStr,
   #castF32ToStr -> #castF32ToStr,
+  #castFloatFormat(_) -> #castFloatFormat,
 };
 
 /// Maps a non-identity [PreludeCastKind] to its kernel `Prim` (`#none` for `#identity`).
@@ -155,6 +162,7 @@ prelude_cast_kernel_prim(kind: PreludeCastKind) -> Prim | #none = match kind {
   #castToF32 -> #castToF32,
   #castToStr -> #castToStr,
   #castF32ToStr -> #castF32ToStr,
+  #castFloatFormat(_) -> #castFloatFormat,
 };
 
 /// Rejects ambient stdio calls (`print`, `println`, `eprint`, `eprintln`) with `#ambientStdioCapability`.

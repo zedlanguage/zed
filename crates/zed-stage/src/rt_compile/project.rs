@@ -7,7 +7,7 @@
 
 use zed_hash::Digest;
 use zed_intern::Interner;
-use zed_zir::{FuncId, ZirModule, alpha_hash_module, validate_module, verify_rc_balance};
+use zed_zir::{FuncId, ZirModule, validate_module, verify_rc_balance};
 
 use crate::StageError;
 use crate::bta::{BtaError, BtaSeeds, BtaSummary};
@@ -21,7 +21,7 @@ use crate::rt_compile::admit::{
     RtCompileError, RtCompileRefusal, collect_target_param_taints, validate_admission,
 };
 use crate::rt_compile::admit_facts::{
-    has_transitive_secret_or_cryptosafe, validate_static_arg_facts,
+    has_transitive_secret_or_cryptosafe, hash_pre_spec_structural, validate_static_arg_facts,
 };
 use crate::rt_compile::cache::{
     CachedProjection, RtCompileCache, RtCompileKey, compute_rt_compile_key, estimate_residual_bytes,
@@ -115,7 +115,11 @@ pub fn project_rt_compile(
     interner: &mut Interner,
 ) -> Result<RtCompileOutcome, RtCompileError> {
     let (clean_args, pre_spec_hash, key) = admit_and_key(req, interner)?;
-    if let Some(hit) = cache.touch_and_get(&key) {
+    if cache
+        .lookup(&key)
+        .is_some_and(|e| e.key == key && e.pre_spec_hash == pre_spec_hash)
+        && let Some(hit) = cache.touch_and_get(&key)
+    {
         return Ok(compiled_from_cache_hit(key, hit));
     }
 
@@ -200,10 +204,10 @@ fn admit_and_key(
         }
         validate_static_arg_facts(req.pre_spec, fid, req.static_inputs)?;
     }
-    let pre_spec_hash =
-        alpha_hash_module(req.pre_spec, interner).map_err(StageError::InvalidZir)?;
+    let (pre_spec_hash, structural_hash) =
+        hash_pre_spec_structural(req.pre_spec, interner).map_err(StageError::InvalidZir)?;
     let key = compute_rt_compile_key(
-        pre_spec_hash,
+        structural_hash,
         req.target,
         &clean_args,
         req.seeds,

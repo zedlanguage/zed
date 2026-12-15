@@ -24,7 +24,9 @@ local int_to_dec_pos(n: int[0..]) -> Utf8String = if n < 10 then dec_digit(n) el
   ++ dec_digit(n mod 10);
 
 /// Formats signed integer [n] in canonical base-10 decimal notation without a leading `+`.
-int_to_dec(n: int) -> Utf8String = if n < 0 then "-" ++ int_to_dec_pos(-n) else int_to_dec_pos(n);
+int_to_dec(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else if n < 0 {
+  "-" ++ int_to_dec_pos(-n)
+} else { int_to_dec_pos(n) };
 
 /// Tail-recursively encodes `bs[i .. i + rem]` into lowercase hex appended onto [acc].
 local bytes_to_hex_step(bs: Bytes, i: int[0..], rem: int[0..], acc: Utf8String) -> Utf8String = if rem <= 0 {

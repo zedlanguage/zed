@@ -123,7 +123,7 @@ fn compute_static_fn_interval_sets(st: &mut FoldState<'_>) {
             };
             if !reg.params.is_empty()
                 || reg.results.len() != 1
-                || !region_is_pure(module, fdef.body)
+                || !region_is_pure(module, &st.fn_sets, fdef.body)
             {
                 continue;
             }
@@ -139,7 +139,11 @@ fn compute_static_fn_interval_sets(st: &mut FoldState<'_>) {
     }
 }
 
-fn region_is_pure(module: &ZirModule, root: RegionId) -> bool {
+fn region_is_pure(
+    module: &ZirModule,
+    fn_sets: &FastHashMap<FuncId, Vec<ZirInterval>>,
+    root: RegionId,
+) -> bool {
     let mut stack = vec![root];
     while let Some(rid) = stack.pop() {
         let Some(reg) = module.regions.get(rid) else {
@@ -154,6 +158,12 @@ fn region_is_pure(module: &ZirModule, root: RegionId) -> bool {
                 | NodeKind::Theta { .. }
                 | NodeKind::ParFork { .. }
                 | NodeKind::DagSchedule { .. } => return false,
+                NodeKind::Apply { target } => {
+                    if !matches!(target, ApplyTarget::Direct(callee) if fn_sets.contains_key(&callee))
+                    {
+                        return false;
+                    }
+                }
                 NodeKind::Gamma { branches } => {
                     stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
                 }

@@ -95,7 +95,7 @@ local compute_static_fn_interval_sets(m: ZirModule, st0: FoldState) -> FoldState
         body = (m.funcs[fid] else #outOfBounds -> def_f).body;
         if body >= 0 && body < m.regions.len {
           reg = m.regions[body] else #outOfBounds -> def_reg;
-          if reg.params.len == 0 && reg.results.len == 1 && region_is_pure(m, body) {
+          if reg.params.len == 0 && reg.results.len == 1 && region_is_pure(m, s, body) {
             s1 = analyze_region_tree(m, s, body);
             r0 = reg.results[0] else #outOfBounds -> -1;
             match s1.vals.get(r0) {
@@ -118,7 +118,7 @@ local compute_static_fn_interval_sets(m: ZirModule, st0: FoldState) -> FoldState
 }
 
 /// Checks one node [nid] for purity inside `region_is_pure`, returning `(is_pure, next_stack)`.
-local check_pure_node(m: ZirModule, nid: NodeId, stk: [RegionId]) -> (bool, [RegionId]) {
+local check_pure_node(m: ZirModule, st: FoldState, nid: NodeId, stk: [RegionId]) -> (bool, [RegionId]) {
   if nid < 0 || nid >= m.nodes.len { (false, stk) } else {
     def_n = Node(
       region: 0,
@@ -132,6 +132,8 @@ local check_pure_node(m: ZirModule, nid: NodeId, stk: [RegionId]) -> (bool, [Reg
       #theta(_) -> (false, stk),
       #parFork(_, _, _, _) -> (false, stk),
       #dagSchedule(_, _, _) -> (false, stk),
+      #apply(#direct(callee)) -> (st.fn_sets.contains(callee), stk),
+      #apply(_) -> (false, stk),
       #gamma(brs) -> {
         bs: [int] = match zir_region_pool_slice(m, brs) { #none -> [], #some(xs) -> xs };
         s2 = loop j {
@@ -170,7 +172,7 @@ local check_pure_node(m: ZirModule, nid: NodeId, stk: [RegionId]) -> (bool, [Reg
 }
 
 /// Returns `true` when [root] and all nested regions contain only pure non-loop/non-port nodes.
-local region_is_pure(m: ZirModule, root: RegionId) -> bool {
+local region_is_pure(m: ZirModule, st: FoldState, root: RegionId) -> bool {
   def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
   empty_stk: [RegionId] = [];
   loop {
@@ -186,7 +188,7 @@ local region_is_pure(m: ZirModule, root: RegionId) -> bool {
         initial .s = rest;
         initial .ok = true;
         while i < reg.nodes.len && ok;
-        (nok, s2) = check_pure_node(m, reg.nodes[i] else #outOfBounds -> -1, s);
+        (nok, s2) = check_pure_node(m, st, reg.nodes[i] else #outOfBounds -> -1, s);
         ok' = nok;
         s' = s2;
       };

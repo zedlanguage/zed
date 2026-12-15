@@ -110,13 +110,10 @@ local is_pos_int_str(s: Utf8String) -> bool {
   }
 }
 
-/// Validates optimization tier name [tier].
-local is_valid_opt_tier(tier: Utf8String) -> bool = tier == "fast" || tier == "speed" || tier == "release";
+local is_valid_opt_tier(t: Utf8String) -> bool = t == "fast" || t == "speed" || t == "release";
 
-/// Validates `--output-mode` value [m].
 local is_valid_output_mode(m: Utf8String) -> bool = m == "print" || m == "exit" || m == "silent";
 
-/// Validates `--format` diagnostic value [f].
 local is_valid_diag_fmt(f: Utf8String) -> bool = f == "plain" || f == "ansi" || f == "json";
 
 /// Parses
@@ -130,17 +127,15 @@ parse_check_args(args: [Utf8String]) -> (Utf8String, bool, bool) | #usageErr(Utf
     initial .err = "";
     while i < args.len && err == "";
     tok = args[i] else #outOfBounds -> "";
-    if tok == "--deny-warnings" {
-      deny' = true;
-      i' = i + 1;
-    } else if tok == "--json" {
-      json' = true;
-      i' = i + 1;
-    } else if tok == "--dot-assign"
+    if tok == "--deny-warnings"
+      || tok == "--json"
+      || tok == "--dot-assign"
       || tok == "--no-cache"
       || tok == "--verify-pins"
       || tok == "--incremental"
       || tok == "--fix-plan" {
+      deny' = deny || tok == "--deny-warnings";
+      json' = json || tok == "--json";
       i' = i + 1;
     } else if tok == "--format" || tok == "--opt" || tok == "--max-safety" || tok == "--remarks" {
       if i + 1 >= args.len {
@@ -243,7 +238,14 @@ parse_single_source_args(args: [Utf8String], cmd: Utf8String) -> Utf8String | #u
       if i + 1 >= args.len {
         err' = tok ++ " requires a value";
       } else {
-        i' = i + 2;
+        v = args[i + 1] else #outOfBounds -> "";
+        if tok == "--opt" && !is_valid_opt_tier(v) {
+          err' = "invalid optimization tier: " ++ v;
+        } else if tok == "--target" && !is_supported_target(v) {
+          err' = "unsupported target triple: " ++ v;
+        } else {
+          i' = i + 2;
+        };
       };
     } else if cmd == "test" && (tok == "--replay-only" || tok == "--mutate" || tok == "--black-box") {
       err' = "stage1 test does not support " ++ tok ++ " yet";
@@ -280,7 +282,11 @@ local is_build_kv_flag(tok: Utf8String) -> bool = tok == "--opt"
 local validate_build_kv(tok: Utf8String, v: Utf8String) -> Utf8String = if tok == "--opt"
   && !is_valid_opt_tier(v) { "invalid optimization tier: " ++ v } else if tok == "--output-mode"
   && !is_valid_output_mode(v) { "invalid --output-mode: " ++ v } else if tok == "--stack-limit"
-  && !is_pos_int_str(v) { "--stack-limit requires a positive integer: " ++ v } else { "" };
+  && !is_pos_int_str(v) { "--stack-limit requires a positive integer: " ++ v } else if tok == "--backend"
+  && v != "pure-zed"
+  && v != "cranelift"
+  && v != "mlir-llvm"
+  && v != "wami" { "unknown backend: " ++ v } else { "" };
 
 /// Materializes a [BuildOpts] record with default `<in>.o` output path.
 local finish_build_opts(
@@ -326,22 +332,17 @@ parse_build_args(args: [Utf8String]) -> BuildOpts | #usageErr(Utf8String) {
     initial .err = "";
     while i < args.len && err == "";
     tok = args[i] else #outOfBounds -> "";
-    if tok == "--dot-assign" {
-      dot' = true;
-      i' = i + 1;
-    } else if tok == "--strip" {
-      strip' = true;
-      i' = i + 1;
-    } else if tok == "--no-dwarf" {
-      no_dwarf' = true;
-      i' = i + 1;
-    } else if tok == "--wasi" {
-      wasi' = true;
-      i' = i + 1;
-    } else if tok == "--standalone" {
-      stand' = true;
-      i' = i + 1;
-    } else if is_build_aux_bool(tok) {
+    if tok == "--dot-assign"
+      || tok == "--strip"
+      || tok == "--no-dwarf"
+      || tok == "--wasi"
+      || tok == "--standalone"
+      || is_build_aux_bool(tok) {
+      dot' = dot || tok == "--dot-assign";
+      strip' = strip || tok == "--strip";
+      no_dwarf' = no_dwarf || tok == "--no-dwarf";
+      wasi' = wasi || tok == "--wasi";
+      stand' = stand || tok == "--standalone";
       i' = i + 1;
     } else if tok == "-o" || tok == "--output" {
       if i + 1 >= args.len {
@@ -384,6 +385,8 @@ parse_build_args(args: [Utf8String]) -> BuildOpts | #usageErr(Utf8String) {
   };
   if st.err != "" { #usageErr(st.err) } else if st.wasi && st.stand {
     #usageErr("conflicting flags: --wasi cannot be combined with --standalone")
+  } else if (st.wasi || st.stand) && st.tgt != "wasm32-unknown-unknown" {
+    #usageErr("Wasm host options (--wasi/--standalone) require a wasm32 target")
   } else if st.in_p == "" { #usageErr("usage: stage1 build [flags] <in.zed> [-o <out>]") } else {
     finish_build_opts(st.in_p, st.out_p, st.tgt, st.opt, st.strip, st.no_dwarf, st.dot)
   }

@@ -380,7 +380,7 @@ fn r9_extract_plan_pushdown_packages_disjoint_pure_and_reconciled() -> TestRes {
     //    zero compiler dependencies, PMU scaling drivers, and exact LOC reconciliation.
     let summary_rows = parse_section_table_rows(
         &plan,
-        "## 5. Consolidation Summary & Execution Verification Matrix (`R9-00`)",
+        "## 5. Consolidation Summary & Execution Verification Matrix",
     );
     assert_eq!(summary_rows.len(), 8, "expected 8 rows in Section 5 table");
     let mut sum_pkg_saved = 0_usize;
@@ -423,9 +423,9 @@ fn r9_extract_plan_pushdown_packages_disjoint_pure_and_reconciled() -> TestRes {
         "@cost(#required)",
         "ExpectZero",
         "MustAllocate",
-        "R9-00/libzed-pushdown",
-        "R9-00/zedc-rebind",
-        "R9-00/post-extract-reverify",
+        "Standard-Library Push-Down:",
+        "Self-Hosted Compiler Rebinding:",
+        "Post-Extraction Reverification:",
         "stage2 == stage3",
         "live_objects() == 0",
     ] {
@@ -472,7 +472,11 @@ fn r9_extract_plan_public_hygiene_and_manifest_integrity() -> TestRes {
         );
     }
     let bootstrap = fs::read_to_string(libzed.join("docs/bootstrap_manifest.md"))?;
-    assert!(bootstrap.contains("R8-00/libzed-audit"));
+    assert!(
+        bootstrap.contains("# `libzed` Bootstrap Standard Library Manifest")
+            && bootstrap.contains("bootstrap standard-library core."),
+        "bootstrap_manifest.md missing canonical header or core scope description"
+    );
     if let Some(hit) = find_hygiene_violation(&bootstrap) {
         return Err(format!("hygiene violation `{hit}` in bootstrap_manifest.md").into());
     }

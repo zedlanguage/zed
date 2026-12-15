@@ -14,6 +14,10 @@ use crate::keypath_hash::try_value_digest;
 use crate::term::TermId;
 use crate::value::Value;
 
+/// Distinct BLAKE3 tag for materialized `PVec` (`Array`/`Seq`) memo keys,
+/// preventing hash collisions with `Value::Tuple` (`tag = 8`).
+const MEMO_TAG_PVEC: u8 = 0x5F;
+
 /// Per-function `@memoized` registration table mapping each memoized function's
 /// closure body [`TermId`] to a unique dense function identifier.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -68,63 +72,12 @@ pub(crate) enum MemoLookup {
     Skip,
 }
 
-enum MemoResolveStep {
+enum MemoHashStep {
     Enter(Value),
-    FinishTuple(usize),
-    FinishKeyPath(usize),
-    FinishAtom(SymId, usize),
-    FinishRecord(Vec<SymId>),
-    FinishFamily(usize),
-}
-
-fn resolve_for_memo_hash(root: &Value, families: &FamilyArena) -> Option<Value> {
-    if is_memo_scalar(root) {
-        return Some(root.clone());
-    }
-    if value_contains_closure(root) {
-        return None;
-    }
-    let mut work = vec![MemoResolveStep::Enter(root.clone())];
-    let mut out: Vec<Value> = Vec::new();
-    while let Some(step) = work.pop() {
-        match step {
-            MemoResolveStep::Enter(v) => push_memo_value(v, families, &mut work, &mut out)?,
-            MemoResolveStep::FinishTuple(n) => {
-                let start = out.len().checked_sub(n)?;
-                let elems = out.split_off(start);
-                out.push(Value::Tuple(elems));
-            }
-            MemoResolveStep::FinishKeyPath(n) => {
-                let start = out.len().checked_sub(n)?;
-                let elems = out.split_off(start);
-                out.push(Value::KeyPath(elems));
-            }
-            MemoResolveStep::FinishAtom(name, n) => {
-                let start = out.len().checked_sub(n)?;
-                let payload = out.split_off(start);
-                out.push(Value::Atom { name, payload });
-            }
-            MemoResolveStep::FinishRecord(keys) => {
-                let start = out.len().checked_sub(keys.len())?;
-                let vals = out.split_off(start);
-                let mut map = BTreeMap::new();
-                for (k, v) in keys.into_iter().zip(vals) {
-                    map.insert(k, v);
-                }
-                out.push(Value::Record(map));
-            }
-            MemoResolveStep::FinishFamily(n) => {
-                let start = out.len().checked_sub(n.checked_mul(2)?)?;
-                let mut pairs = out.split_off(start).into_iter();
-                let mut map = BTreeMap::new();
-                while let (Some(k), Some(v)) = (pairs.next(), pairs.next()) {
-                    map.insert(k, v);
-                }
-                out.push(Value::Family(map));
-            }
-        }
-    }
-    out.pop()
+    FinishSeq { tag: u8, count: usize },
+    FinishAtom { name: SymId, count: usize },
+    FinishRecord { keys: Vec<SymId> },
+    FinishFamily { count: usize },
 }
 
 fn is_memo_scalar(v: &Value) -> bool {
@@ -143,78 +96,155 @@ fn is_memo_scalar(v: &Value) -> bool {
     )
 }
 
-fn push_memo_value(
+fn hash_memo_value(
+    root: &Value,
+    families: &FamilyArena,
+    interner: Option<&Interner>,
+) -> Option<Digest> {
+    if is_memo_scalar(root) {
+        return try_value_digest(root, interner).ok();
+    }
+    let mut work = vec![MemoHashStep::Enter(root.clone())];
+    let mut results: Vec<Digest> = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            MemoHashStep::Enter(v) => {
+                enter_memo_hash(v, families, interner, &mut work, &mut results)?;
+            }
+            finish => {
+                let d = finish_memo_hash(finish, interner, &mut results)?;
+                results.push(d);
+            }
+        }
+    }
+    results.pop()
+}
+
+fn enter_memo_hash(
     mut val: Value,
     families: &FamilyArena,
-    work: &mut Vec<MemoResolveStep>,
-    out: &mut Vec<Value>,
+    interner: Option<&Interner>,
+    work: &mut Vec<MemoHashStep>,
+    results: &mut Vec<Digest>,
 ) -> Option<()> {
     match val {
         Value::Closure(_) => return None,
         Value::Lazy(fid) => {
             if let Some(root) = families.pvec_root(fid) {
-                let elems = families.pvecs.to_vec(root);
-                work.push(MemoResolveStep::FinishTuple(elems.len()));
-                for elem in elems.into_iter().rev() {
-                    work.push(MemoResolveStep::Enter(elem));
-                }
+                push_seq_hash(MEMO_TAG_PVEC, families.pvecs.to_vec(root), work);
                 return Some(());
             }
             if let Some(root) = families.pbytes_root(fid) {
-                out.push(Value::Bytes(families.pbytes.to_vec(root)));
+                let bytes = Value::Bytes(families.pbytes.to_vec(root));
+                results.push(try_value_digest(&bytes, interner).ok()?);
                 return Some(());
             }
             return None;
         }
-        Value::Tuple(ref mut xs) => {
-            let elems = std::mem::take(xs);
-            work.push(MemoResolveStep::FinishTuple(elems.len()));
-            for elem in elems.into_iter().rev() {
-                work.push(MemoResolveStep::Enter(elem));
-            }
-        }
-        Value::KeyPath(ref mut xs) => {
-            let elems = std::mem::take(xs);
-            work.push(MemoResolveStep::FinishKeyPath(elems.len()));
-            for elem in elems.into_iter().rev() {
-                work.push(MemoResolveStep::Enter(elem));
-            }
-        }
+        Value::Tuple(ref mut xs) => push_seq_hash(8, std::mem::take(xs), work),
+        Value::KeyPath(ref mut xs) => push_seq_hash(10, std::mem::take(xs), work),
         Value::Atom {
             name,
             ref mut payload,
         } => {
             let elems = std::mem::take(payload);
-            work.push(MemoResolveStep::FinishAtom(name, elems.len()));
+            work.push(MemoHashStep::FinishAtom {
+                name,
+                count: elems.len(),
+            });
             for elem in elems.into_iter().rev() {
-                work.push(MemoResolveStep::Enter(elem));
+                work.push(MemoHashStep::Enter(elem));
             }
         }
         Value::Record(ref mut fs) => {
             let map = std::mem::take(fs);
-            let mut keys = Vec::with_capacity(map.len());
-            let mut vals = Vec::with_capacity(map.len());
-            for (k, v) in map {
-                keys.push(k);
-                vals.push(v);
-            }
-            work.push(MemoResolveStep::FinishRecord(keys));
-            for v in vals.into_iter().rev() {
-                work.push(MemoResolveStep::Enter(v));
+            let mut entries: Vec<(Option<&str>, SymId, Value)> = map
+                .into_iter()
+                .map(|(k, v)| (interner.map(|i| i.resolve_or_empty(k)), k, v))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            let keys: Vec<SymId> = entries.iter().map(|(_, k, _)| *k).collect();
+            work.push(MemoHashStep::FinishRecord { keys });
+            for (_, _, v) in entries.into_iter().rev() {
+                work.push(MemoHashStep::Enter(v));
             }
         }
         Value::Family(ref mut m) => {
             let map = std::mem::take(m);
-            work.push(MemoResolveStep::FinishFamily(map.len()));
-            let entries: Vec<(Value, Value)> = map.into_iter().collect();
-            for (k, v) in entries.into_iter().rev() {
-                work.push(MemoResolveStep::Enter(v));
-                work.push(MemoResolveStep::Enter(k));
+            work.push(MemoHashStep::FinishFamily { count: map.len() });
+            let pairs: Vec<(Value, Value)> = map.into_iter().collect();
+            for (k, v) in pairs.into_iter().rev() {
+                work.push(MemoHashStep::Enter(v));
+                work.push(MemoHashStep::Enter(k));
             }
         }
-        other => out.push(other),
+        leaf => results.push(try_value_digest(&leaf, interner).ok()?),
     }
     Some(())
+}
+
+fn push_seq_hash(tag: u8, elems: Vec<Value>, work: &mut Vec<MemoHashStep>) {
+    work.push(MemoHashStep::FinishSeq {
+        tag,
+        count: elems.len(),
+    });
+    for elem in elems.into_iter().rev() {
+        work.push(MemoHashStep::Enter(elem));
+    }
+}
+
+fn finish_memo_hash(
+    step: MemoHashStep,
+    interner: Option<&Interner>,
+    results: &mut Vec<Digest>,
+) -> Option<Digest> {
+    let mut h = Hasher::new(Domain::Value);
+    match step {
+        MemoHashStep::FinishSeq { tag, count } => {
+            let start = results.len().checked_sub(count)?;
+            h.write_tag(tag);
+            h.write_u64(count as u64);
+            for d in results.drain(start..) {
+                h.write_digest(d);
+            }
+        }
+        MemoHashStep::FinishAtom { name, count } => {
+            let start = results.len().checked_sub(count)?;
+            h.write_tag(7);
+            write_sym_for_memo(&mut h, name, interner);
+            h.write_u64(count as u64);
+            for d in results.drain(start..) {
+                h.write_digest(d);
+            }
+        }
+        MemoHashStep::FinishRecord { keys } => {
+            let start = results.len().checked_sub(keys.len())?;
+            h.write_tag(9);
+            h.write_u64(keys.len() as u64);
+            for (k, d) in keys.into_iter().zip(results.drain(start..)) {
+                write_sym_for_memo(&mut h, k, interner);
+                h.write_digest(d);
+            }
+        }
+        MemoHashStep::FinishFamily { count } => {
+            let start = results.len().checked_sub(count.checked_mul(2)?)?;
+            let mut pairs: Vec<(Digest, Digest)> = Vec::with_capacity(count);
+            let mut it = results.drain(start..);
+            while let (Some(kd), Some(vd)) = (it.next(), it.next()) {
+                pairs.push((kd, vd));
+            }
+            drop(it);
+            pairs.sort_unstable();
+            h.write_tag(12);
+            h.write_u64(pairs.len() as u64);
+            for (kd, vd) in pairs {
+                h.write_digest(kd);
+                h.write_digest(vd);
+            }
+        }
+        MemoHashStep::Enter(_) => return None,
+    }
+    Some(h.finish())
 }
 
 fn value_contains_closure(root: &Value) -> bool {
@@ -294,8 +324,7 @@ fn hash_captures_for_memo(
             push_sorted_captures(&mut stack, &clo.captures, interner);
         } else {
             h.write_tag(0x5E);
-            let resolved = resolve_for_memo_hash(val, families)?;
-            let digest = try_value_digest(&resolved, interner).ok()?;
+            let digest = hash_memo_value(val, families, interner)?;
             h.write_digest(digest);
         }
     }
@@ -317,8 +346,7 @@ fn hash_memo_call_key(
     }
     h.write_u64(args.len() as u64);
     for arg in args {
-        let resolved = resolve_for_memo_hash(arg, families)?;
-        let digest = try_value_digest(&resolved, interner).ok()?;
+        let digest = hash_memo_value(arg, families, interner)?;
         h.write_digest(digest);
     }
     Some(h.finish())

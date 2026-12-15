@@ -6,6 +6,7 @@ use zed_ds::{BitSet, DenseMap, Id};
 use crate::contify::{ContifySkipReason, LambdaInfo, TailCallSite, rid_idx};
 use crate::contify_hierarchy::{
     RegionHierarchy, build_region_hierarchy, classify_calls, discover_lambdas,
+    for_each_dynamic_patch_val,
 };
 use crate::error::ZirError;
 use crate::ir::{
@@ -65,19 +66,14 @@ pub(crate) fn analyze_flow(module: &ZirModule) -> Result<FlowAnalysis, ZirError>
     let uses = build_value_uses(module);
     let mut state = FlowState::new(module, &lambdas, &uses);
     state.solve(module, &lambdas, &lambda_by_node, &uses);
-    let (skip_reason, tail_calls) = classify_calls(
-        module,
-        &hierarchy,
-        &lambdas,
-        &state.val_flow,
-        &state.escaped,
-    );
+    let (val_flow, esc) = (state.val_flow, state.escaped);
+    let (skip_reason, tail_calls) = classify_calls(module, &hierarchy, &lambdas, &val_flow, &esc);
     Ok(FlowAnalysis {
         hierarchy,
         liveness,
         lambdas,
         lambda_by_node,
-        val_flow: state.val_flow,
+        val_flow,
         skip_reason,
         tail_calls,
     })
@@ -138,13 +134,11 @@ fn build_value_uses(module: &ZirModule) -> UseGraph {
         offsets[i + 1] = offsets[i].saturating_add(counts[i]);
     }
     let mut cursor = offsets[..v_count].to_vec();
-    let mut uses = vec![
-        ValUse::RegionResult {
-            region: RegionId(0),
-            slot: 0,
-        };
-        offsets[v_count] as usize
-    ];
+    let dummy_use = ValUse::NodeInput {
+        node: NodeId(0),
+        slot: 0,
+    };
+    let mut uses = vec![dummy_use; offsets[v_count] as usize];
 
     for (rid, region) in module.regions.iter_enumerated() {
         for &nid in &region.nodes {
@@ -196,7 +190,12 @@ impl FlowState {
             st.set_flow(lam.output_val, ValFlow::Lambda(lam.idx));
         }
         for (rid, region) in module.regions.iter_enumerated() {
-            if !uses.has_parent.contains(rid_idx(rid)) {
+            let seeds_all = !uses.has_parent.contains(rid_idx(rid))
+                || matches!(
+                    region.kind,
+                    RegionKind::ParBoolBranch | RegionKind::ParForkBranch | RegionKind::DagChunk
+                );
+            if seeds_all {
                 for &p in &region.params {
                     st.set_flow(p, ValFlow::Many);
                 }
@@ -216,6 +215,11 @@ impl FlowState {
                 }
             }
         }
+        for_each_dynamic_patch_val(module, |v| {
+            if let Some(&fl) = st.val_flow.get(v.index()) {
+                st.escape_if_lambda(fl);
+            }
+        });
         st
     }
 
@@ -311,14 +315,7 @@ impl FlowState {
                     }
                 }
                 ValUse::NodeInput { node, slot } => {
-                    self.propagate_node_input(
-                        module,
-                        lambdas,
-                        lambda_by_node,
-                        node,
-                        slot as usize,
-                        cur,
-                    );
+                    self.propagate_node_input(module, lambdas, lambda_by_node, (node, slot), cur);
                 }
             }
         }
@@ -329,10 +326,10 @@ impl FlowState {
         module: &ZirModule,
         lambdas: &[LambdaInfo],
         lambda_by_node: &DenseMap<NodeId, u32>,
-        node_id: NodeId,
-        slot: usize,
+        (node_id, raw_slot): (NodeId, u32),
         cur: ValFlow,
     ) {
+        let slot = raw_slot as usize;
         let Some(node) = module.nodes.get(node_id) else {
             return;
         };

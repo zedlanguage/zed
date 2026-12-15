@@ -4,6 +4,8 @@
 //! detection in out-of-order regions, sentinel domain clearing, zero-alloc
 //! `Rat` sentinels, and multi-function self-region alias remapping.
 
+#![forbid(unsafe_code)]
+
 mod common;
 
 use std::error::Error;
@@ -14,8 +16,10 @@ use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
     AliasClass, ApplyTarget, ConstVal, ContifyDecision, ContifySkipReason, DomainSummary, EdgeFact,
-    IntInterval, ModuleBuilder, NodeKind, ParamSpec, PortOp, PrimOp, RegionKind, ZirType,
-    analyze_contification, contify_module, plan_module_rc, validate_module, verify_rc_balance,
+    EmptyLevelPolicy, IntInterval, KeyPath, KeyStep, LineageTransform, ModuleBuilder, NodeKind,
+    OriginDescriptor, ParamSpec, PatchDomainPrune, PatchOpKind, PatchPlan, PatchTargetKind, PortOp,
+    PrimOp, RegionKind, SplicePlan, ValueKeyPath, ZirType, analyze_contification, contify_module,
+    contify_module_in_place, plan_module_rc, validate_module, verify_rc_balance,
 };
 
 type TestRes = Result<(), Box<dyn Error>>;
@@ -231,5 +235,164 @@ fn forwarded_load_param_out_of_order_port_sentinel_domain_rat_and_func1_alias() 
         after3.edge_fact(f1_param0).expect("f1 fact").alias,
         AliasClass::Region(f1_new_body)
     );
+    Ok(())
+}
+
+#[test]
+fn contify_preserves_remap_metadata_keypaths_and_static_patch_splice_plans() -> TestRes {
+    let mut interner = Interner::new();
+    let syn = Span::synthetic();
+    let orig = OriginDescriptor::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let map_f = EdgeFact::typed(ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)));
+    let pred_f = EdgeFact::typed(ZirType::Function {
+        params: vec![ZirType::Int],
+        results: vec![ZirType::Bool],
+    });
+    let lam_f = EdgeFact::typed(ZirType::Function {
+        params: vec![map_f.ty.clone(), ZirType::Int],
+        results: vec![map_f.ty.clone()],
+    });
+
+    let mut b = ModuleBuilder::new();
+    let (fid, r0, ps) = b.begin_function(
+        interner.intern("remap_kp_static_plans"),
+        &[
+            ParamSpec::new(map_f.clone()),
+            ParamSpec::new(pred_f.clone()),
+            ParamSpec::new(int_f.clone()),
+            ParamSpec::new(bool_f),
+        ],
+        true,
+        syn,
+    )?;
+    b.set_entry(fid);
+
+    let root_kp = ValueKeyPath::root(ps[0], KeyPath::from_steps(vec![KeyStep::SeqKey(0)]), orig);
+    let (_, d0) = b.emit_discard(
+        r0,
+        ps[0],
+        ps[1],
+        true,
+        EmptyLevelPolicy::PreserveEmpty,
+        Some(root_kp),
+        map_f.clone(),
+        syn,
+    )?;
+
+    let (lr, lp) = b.create_region(
+        RegionKind::Lambda,
+        &[
+            ParamSpec::new(map_f.clone()),
+            ParamSpec::new(int_f.clone()),
+            ParamSpec::new(pred_f),
+        ],
+    )?;
+    let (_, dl) = b.emit_discard(
+        lr,
+        lp[0],
+        lp[2],
+        false,
+        EmptyLevelPolicy::DropExplicit,
+        None,
+        map_f.clone(),
+        syn,
+    )?;
+    b.attach_keypath(ValueKeyPath::derived(
+        dl,
+        lp[0],
+        LineageTransform::Preserve,
+        KeyPath::from_steps(vec![KeyStep::DynamicKey(lp[1]), KeyStep::SeqKey(1)]),
+        orig,
+    ))?;
+    b.set_region_results(lr, &[dl])?;
+    let (_, lv) = b.emit_lambda(r0, lr, 2, 1, &[ps[1]], lam_f, syn)?;
+
+    let (b_shallow, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, c_s) = b.emit_apply(
+        b_shallow,
+        ApplyTarget::Indirect,
+        &[lv, d0, ps[2]],
+        std::slice::from_ref(&map_f),
+        syn,
+    )?;
+    b.set_region_results(b_shallow, &c_s)?;
+
+    let (b_deep_l, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, c_dl) = b.emit_apply(
+        b_deep_l,
+        ApplyTarget::Indirect,
+        &[lv, ps[0], ps[2]],
+        std::slice::from_ref(&map_f),
+        syn,
+    )?;
+    b.set_region_results(b_deep_l, &c_dl)?;
+    let (b_deep_r, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(b_deep_r, &[d0])?;
+    let (b_mid, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, gm) = b.emit_gamma(
+        b_mid,
+        ps[3],
+        &[],
+        &[b_deep_l, b_deep_r],
+        std::slice::from_ref(&map_f),
+        syn,
+    )?;
+    b.set_region_results(b_mid, &gm)?;
+
+    let (_, g_out) = b.emit_gamma(
+        r0,
+        ps[3],
+        &[],
+        &[b_mid, b_shallow],
+        std::slice::from_ref(&map_f),
+        syn,
+    )?;
+    b.set_region_results(r0, &g_out)?;
+
+    let prune = PatchDomainPrune {
+        may_emit_exists: true,
+        may_emit_missing: false,
+        may_emit_oob: false,
+    };
+    b.attach_patch_plan(PatchPlan::new(
+        PatchOpKind::Patch,
+        PatchTargetKind::Map,
+        ZirType::Int,
+        ZirType::Int,
+        None,
+        prune,
+        vec![],
+        None,
+        syn,
+        &interner,
+    ));
+    let splice_prune = PatchDomainPrune {
+        may_emit_exists: false,
+        may_emit_missing: false,
+        may_emit_oob: true,
+    };
+    b.attach_splice_plan(SplicePlan::new(
+        PatchTargetKind::RankArray,
+        ZirType::Int,
+        ZirType::Int,
+        Some(2),
+        splice_prune,
+        vec![],
+        None,
+        syn,
+        &interner,
+    ));
+
+    let mut m = b.finish();
+    validate_module(&m)?;
+    let stats = contify_module_in_place(&mut m)?;
+    validate_module(&m)?;
+    assert_eq!(stats.lambdas_contified, 1);
+    assert_eq!(m.remaps.len(), 2);
+    assert_eq!(m.keypaths.len(), 2);
+    assert_eq!(m.patch_plans.len(), 1);
+    assert_eq!(m.splice_plans.len(), 1);
     Ok(())
 }

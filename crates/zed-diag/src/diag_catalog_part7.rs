@@ -27,7 +27,7 @@ const SPEC_IDEMP_4: &str =
 const SPEC_OBL_1: &str = "design/04-type-system-and-verification/06-contracts-and-proofs.md §1.1";
 const SPEC_OBL_2: &str = "design/04-type-system-and-verification/06-contracts-and-proofs.md §2.2";
 const SPEC_ORDER: &str =
-    "design/04-type-system-and-verification/04-facets-units-and-security.md §5";
+    "design/04-type-system-and-verification/04-facets-units-and-security-part2.md §5";
 const SPEC_PREALLOC: &str = "design/05-compilation-and-runtime/01-zir-and-memory.md §2.11";
 const SPEC_INEXACT: &str = "design/04-type-system-and-verification/05-numerics-and-approx.md §3.2";
 const SPEC_QUANT: &str = "design/04-type-system-and-verification/05-numerics-and-approx.md §6.2";

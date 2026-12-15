@@ -224,7 +224,7 @@ cmp_str(a: Utf8String, b: Utf8String) -> int {
 ///
 /// ## Returns
 /// `|x|`.
-abs_f64(x: f64) -> f64 = if x < 0.0 then 0.0 - x else x;
+abs_f64(x: f64) -> f64 = if x == 0.0 then 0.0 else if x < 0.0 then 0.0 - x else x;
 
 /// Performs one Neumaier compensated summation step, preserving `$O(\varepsilon)$` accuracy.
 ///
@@ -283,7 +283,7 @@ local parse_int_bytes(bs: Bytes) -> int | #invalidNum {
         b = b_get(bs, p);
         if b is int[48..=57] {
           d = b - 48;
-          if acc > 922337203685477580 || acc == 922337203685477580 && d > last_d {
+          if acc < 0 || acc > 922337203685477580 || acc == 922337203685477580 && d > last_d {
             ok' = false;
           } else {
             acc' = acc * 10 + d;
