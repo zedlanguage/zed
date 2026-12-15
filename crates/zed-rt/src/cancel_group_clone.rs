@@ -458,12 +458,32 @@ mod cov_tests {
         let c_rng = materialize_word(&mut dst, snapshot_word(&src, rng));
         dst.release_live(c_rng);
 
-        src.release_live(rng);
-        src.release_live(sl);
-        src.release_live(buf);
-        src.release_live(fm);
-        src.release_live(lf);
-        src.release_live(fi);
+        // Cover empty PVec, multi-level PVec trie, chunk-tree PVec, and empty BytesSlice.
+        let emp_pv = src.alloc_pvec_empty().unwrap();
+        let c_emp = materialize_word(&mut dst, snapshot_word(&src, emp_pv));
+        assert_eq!(dst.pvec_len_inner(c_emp).unwrap(), 0);
+        dst.release_live(c_emp);
+        let mut pv1 = src.alloc_pvec_empty().unwrap();
+        for i in 0..1060_i64 {
+            pv1 = src.pvec_push_inner(pv1, Word::int(i)).unwrap();
+        }
+        let c_pv1 = materialize_word(&mut dst, snapshot_word(&src, pv1));
+        assert_eq!(dst.pvec_len_inner(c_pv1).unwrap(), 1060);
+        dst.release_live(c_pv1);
+        let body1 = *src.pvec_root_ref(RtHeap::ptr_of(pv1).unwrap());
+        let ct_root = src.pvec_to_chunk_tree_root(body1).unwrap();
+        let ct = src.wrap_chunk_tree_pvec(ct_root).unwrap();
+        let c_ct = materialize_word(&mut dst, snapshot_word(&src, ct));
+        assert_eq!(dst.pvec_len_inner(c_ct).unwrap(), 1060);
+        dst.release_live(c_ct);
+        let emp_sl = src.bytes_slice_inner(buf, 5, 5).unwrap();
+        let c_esl = materialize_word(&mut dst, snapshot_word(&src, emp_sl));
+        assert_eq!(dst.bytes_len_inner(c_esl).unwrap(), 0);
+        dst.release_live(c_esl);
+
+        for w in [emp_sl, ct, pv1, emp_pv, rng, sl, buf, fm, lf, fi] {
+            src.release_live(w);
+        }
         assert_eq!(src.live_objects(), 0);
         assert_eq!(dst.live_objects(), 0);
     }
