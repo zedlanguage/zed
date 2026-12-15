@@ -91,7 +91,7 @@ fn work_stealing_nested_par_fork_and_cancel_stress() -> TestRes {
             ));
             let det_cancel = eval_par_fork_cancel(RtParBoolOp::And, 8, Some(&sched), |i, tok| {
                 if i == 3 {
-                    ParBoolLaneResult::Bool(false)
+                    ParBoolLaneResult::<u32>::Bool(false)
                 } else {
                     let mut acc = 0usize;
                     while acc < 64 && !tok.is_cancelled() {
