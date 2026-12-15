@@ -1,9 +1,57 @@
 //! Lowering helpers for simple ops, wipe, return, Pass-2 branch/rodata/jump-table fixup patching, and
 //! Patchable `UnitImage` branch hot-patching (`PortCaps = []`).
 
+import consts.{
+  A64_ARG_REG_COUNT,
+  A64_FP_SCRATCH0,
+  A64_INSN_BYTES,
+  A64_OP_ADD_IMM,
+  A64_OP_ADR,
+  A64_OP_ADRP,
+  A64_OP_B,
+  A64_OP_BL,
+  A64_OP_B_COND,
+  A64_OP_CBNZ,
+  A64_OP_CBZ,
+  A64_OP_EOR_REG,
+  A64_OP_FMOV_DD,
+  A64_OP_FMOV_DX,
+  A64_OP_LDR_D_UOFF,
+  A64_OP_LDR_REG,
+  A64_OP_LDR_UOFF,
+  A64_OP_ORR_REG,
+  A64_OP_STR_UOFF,
+  A64_PAGE_SIZE,
+  A64_REG_SP,
+  A64_REG_X0,
+  A64_REG_X1,
+  A64_REG_X16,
+  A64_REG_X17,
+  A64_REG_ZR,
+  A64_WORD_BYTES,
+};
+
 import encode.{encode_inst, mk_inst};
 
 import ir.{IrFunc, ir_op_is_fp_dst, vty_word_pair};
+
+import ir_consts.{
+  FX_ADD12,
+  FX_ADRP,
+  FX_B,
+  FX_BCOND,
+  FX_CBNZ,
+  FX_CBZ,
+  IR_BLOCK_PARAM,
+  IR_CONST_F64,
+  IR_CONST_I64,
+  IR_FPARAM,
+  IR_LOAD_IDX,
+  IR_LOAD_OFF,
+  IR_MAKE_WORD_PAIR,
+  IR_PARAM,
+  IR_STORE_OFF,
+};
 
 import isa_tiers.{gi, push_u64, set_i};
 
@@ -11,7 +59,9 @@ import lower_ops.{emit_epilogue_ex, emit_load_vreg, emit_mov_imm64, emit_store_v
 
 import regalloc.{RegAllocResult};
 
-/// Lowers `IR_WIPE` (`op == 46`) by zeroing the target secret register or spill slot plus scratch.
+local BYTE_MASK: int = 255;
+
+/// Lowers `IR_WIPE` by zeroing the target secret register or spill slot plus scratch registers.
 ///
 /// ## Params
 /// - [ws]: Instruction word buffer.
@@ -25,16 +75,19 @@ emit_wipe_inst(ws: [int], ra: RegAllocResult, vid: int, u0: int) -> [int] {
   tr = gi(ra.vreg_phys, u0, -1);
   is_fp = gi(ra.vreg_is_fp, u0, 0) != 0;
   w1 = if tr >= 0 {
-    if is_fp then emit_w(ws, mk_inst(50, tr, 31, 0, 0, 0, 0, 0)) else emit_w(
+    if is_fp then emit_w(ws, mk_inst(A64_OP_FMOV_DX, tr, A64_REG_ZR, 0, 0, 0, 0, 0)) else emit_w(
       ws,
-      mk_inst(17, tr, tr, tr, 0, 0, 0, 0),
+      mk_inst(A64_OP_EOR_REG, tr, tr, tr, 0, 0, 0, 0),
     )
   } else {
-    off = ra.spill_base_off + gi(ra.vreg_spill, u0, 0) * 8;
-    emit_w(ws, mk_inst(29, 31, 31, 0, 0, off, 0, 0))
+    off = ra.spill_base_off + gi(ra.vreg_spill, u0, 0) * A64_WORD_BYTES;
+    emit_w(ws, mk_inst(A64_OP_STR_UOFF, A64_REG_ZR, A64_REG_SP, 0, 0, off, 0, 0))
   };
-  w2 = emit_w(emit_w(w1, mk_inst(17, 16, 16, 16, 0, 0, 0, 0)), mk_inst(17, 17, 17, 17, 0, 0, 0, 0));
-  emit_store_vreg(w2, ra, vid, 16)
+  w2 = emit_w(
+    emit_w(w1, mk_inst(A64_OP_EOR_REG, A64_REG_X16, A64_REG_X16, A64_REG_X16, 0, 0, 0, 0)),
+    mk_inst(A64_OP_EOR_REG, A64_REG_X17, A64_REG_X17, A64_REG_X17, 0, 0, 0, 0),
+  );
+  emit_store_vreg(w2, ra, vid, A64_REG_X16)
 }
 
 /// Lowers `IR_PARAM`, `IR_FPARAM`, `IR_CONST_*`, `IR_LOAD_*`, `IR_STORE_*`, and `IR_MAKE_WORD_PAIR`.
@@ -62,32 +115,73 @@ emit_simple_op(
   im: int,
   stack_slot: int,
 ) -> [int] {
-  if op == 0 { emit_store_vreg(emit_mov_imm64(ws, 16, im), ra, i, 16) } else if op == 1 {
-    w1 = emit_w(emit_mov_imm64(ws, 16, im), mk_inst(50, 29, 16, 0, 0, 0, 0, 0));
-    emit_store_vreg(w1, ra, i, 29)
-  } else if op == 2 {
-    w1 = if im < 8 { emit_w(ws, mk_inst(16, 16, 31, im, 0, 0, 0, 0)) } else {
-      emit_w(ws, mk_inst(28, 16, 31, 0, 0, ra.frame_bytes + stack_slot * 8, 0, 0))
+  if op == IR_CONST_I64 {
+    emit_store_vreg(emit_mov_imm64(ws, A64_REG_X16, im), ra, i, A64_REG_X16)
+  } else if op == IR_CONST_F64 {
+    w1 = emit_w(
+      emit_mov_imm64(ws, A64_REG_X16, im),
+      mk_inst(A64_OP_FMOV_DX, A64_FP_SCRATCH0, A64_REG_X16, 0, 0, 0, 0, 0),
+    );
+    emit_store_vreg(w1, ra, i, A64_FP_SCRATCH0)
+  } else if op == IR_PARAM {
+    w1 = if im < A64_ARG_REG_COUNT {
+      emit_w(ws, mk_inst(A64_OP_ORR_REG, A64_REG_X16, A64_REG_ZR, im, 0, 0, 0, 0))
+    } else {
+      emit_w(
+        ws,
+        mk_inst(
+          A64_OP_LDR_UOFF,
+          A64_REG_X16,
+          A64_REG_SP,
+          0,
+          0,
+          ra.frame_bytes + stack_slot * A64_WORD_BYTES,
+          0,
+          0,
+        ),
+      )
     };
-    emit_store_vreg(w1, ra, i, 16)
-  } else if op == 3 {
-    w1 = if im < 8 { emit_w(ws, mk_inst(45, 29, im, 0, 0, 0, 0, 0)) } else {
-      emit_w(ws, mk_inst(52, 29, 31, 0, 0, ra.frame_bytes + stack_slot * 8, 0, 0))
+    emit_store_vreg(w1, ra, i, A64_REG_X16)
+  } else if op == IR_FPARAM {
+    w1 = if im < A64_ARG_REG_COUNT {
+      emit_w(ws, mk_inst(A64_OP_FMOV_DD, A64_FP_SCRATCH0, im, 0, 0, 0, 0, 0))
+    } else {
+      emit_w(
+        ws,
+        mk_inst(
+          A64_OP_LDR_D_UOFF,
+          A64_FP_SCRATCH0,
+          A64_REG_SP,
+          0,
+          0,
+          ra.frame_bytes + stack_slot * A64_WORD_BYTES,
+          0,
+          0,
+        ),
+      )
     };
-    emit_store_vreg(w1, ra, i, 29)
-  } else if op == 4 { ws } else if op == 36 {
-    w1 = emit_w(emit_load_vreg(ws, ra, u0, 16), mk_inst(28, 16, 16, 0, 0, im, 0, 0));
-    emit_store_vreg(w1, ra, i, 16)
-  } else if op == 37 {
-    w1 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, u1, 17);
-    emit_w(w1, mk_inst(29, 17, 16, 0, 0, im, 0, 0))
-  } else if op == 38 {
-    w1 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, u1, 17);
-    emit_store_vreg(emit_w(w1, mk_inst(30, 16, 16, 17, 0, 0, 0, 0)), ra, i, 16)
-  } else { emit_store_vreg(emit_load_vreg(ws, ra, u0, 16), ra, i, 16) }
+    emit_store_vreg(w1, ra, i, A64_FP_SCRATCH0)
+  } else if op == IR_BLOCK_PARAM { ws } else if op == IR_LOAD_OFF {
+    w1 = emit_w(
+      emit_load_vreg(ws, ra, u0, A64_REG_X16),
+      mk_inst(A64_OP_LDR_UOFF, A64_REG_X16, A64_REG_X16, 0, 0, im, 0, 0),
+    );
+    emit_store_vreg(w1, ra, i, A64_REG_X16)
+  } else if op == IR_STORE_OFF {
+    w1 = emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG_X16), ra, u1, A64_REG_X17);
+    emit_w(w1, mk_inst(A64_OP_STR_UOFF, A64_REG_X17, A64_REG_X16, 0, 0, im, 0, 0))
+  } else if op == IR_LOAD_IDX {
+    w1 = emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG_X16), ra, u1, A64_REG_X17);
+    emit_store_vreg(
+      emit_w(w1, mk_inst(A64_OP_LDR_REG, A64_REG_X16, A64_REG_X16, A64_REG_X17, 0, 0, 0, 0)),
+      ra,
+      i,
+      A64_REG_X16,
+    )
+  } else { emit_store_vreg(emit_load_vreg(ws, ra, u0, A64_REG_X16), ra, i, A64_REG_X16) }
 }
 
-/// Lowers `IR_RET` (`op == 50`) placing return scalar (`x0`/`d0`) or 16-byte `Word` (`x0:x1`) + epilogue.
+/// Lowers `IR_RET` placing return scalar (`x0`/`d0`) or 16-byte `Word` (`x0:x1`) + epilogue.
 ///
 /// ## Params
 /// - [ws]: Instruction word buffer.
@@ -101,13 +195,13 @@ emit_simple_op(
 emit_ret_inst(ws: [int], fn: IrFunc, ra: RegAllocResult, u0: int, u1: int) -> [int] {
   u0_op = gi(fn.ops, u0, 0);
   u0_vt = gi(fn.vty, u0, -1);
-  is_pair = u0_op == 45 || u0_vt == vty_word_pair();
+  is_pair = u0_op == IR_MAKE_WORD_PAIR || u0_vt == vty_word_pair();
   w1 = if is_pair {
-    tag_v = if u0_op == 45 then gi(fn.a0, u0, u0) else u0;
-    pay_v = if u0_op == 45 then gi(fn.a1, u0, u0) else if u1 >= 0 then u1 else u0;
-    emit_load_vreg(emit_load_vreg(ws, ra, tag_v, 0), ra, pay_v, 1)
-  } else if ir_op_is_fp_dst(u0_op, u0_vt) { emit_load_vreg(ws, ra, u0, 0) } else {
-    emit_load_vreg(ws, ra, u0, 0)
+    tag_v = if u0_op == IR_MAKE_WORD_PAIR then gi(fn.a0, u0, u0) else u0;
+    pay_v = if u0_op == IR_MAKE_WORD_PAIR then gi(fn.a1, u0, u0) else if u1 >= 0 then u1 else u0;
+    emit_load_vreg(emit_load_vreg(ws, ra, tag_v, A64_REG_X0), ra, pay_v, A64_REG_X1)
+  } else if ir_op_is_fp_dst(u0_op, u0_vt) { emit_load_vreg(ws, ra, u0, A64_REG_X0) } else {
+    emit_load_vreg(ws, ra, u0, A64_REG_X0)
   };
   emit_epilogue_ex(w1, ra, fn.cryptosafe, true, if is_pair then 2 else 1, true)
 }
@@ -119,7 +213,7 @@ emit_ret_inst(ws: [int], fn: IrFunc, ra: RegAllocResult, u0: int, u1: int) -> [i
 /// - [blk_word_off]: Starting word index per basic block.
 /// - [rodata_base]: Page-aligned virtual byte offset of `.rodata`.
 /// - [fx_word]: Word index of each fixup site.
-/// - [fx_kind]: Fixup kind (`0=B, 1=B.cond, 2=CBZ, 3=CBNZ, 4=ADRP, 5=ADD12, 6=ADR`).
+/// - [fx_kind]: Fixup kind (`FX_B..FX_ADR`).
 /// - [fx_tgt]: Target block ID or `.rodata` byte offset.
 /// - [fx_aux]: Auxiliary condition code or register number.
 ///
@@ -142,22 +236,24 @@ apply_fixups(
     kind = gi(fx_kind, k, 0);
     tgt = gi(fx_tgt, k, 0);
     aux = gi(fx_aux, k, 0);
-    site_byte = site * 4;
-    w_new = if kind == 0 {
-      encode_inst(mk_inst(65, 0, 0, 0, 0, (gi(blk_word_off, tgt, 0) - site) * 4, 0, 0))
-    } else if kind == 1 {
-      encode_inst(mk_inst(67, 0, 0, 0, 0, (gi(blk_word_off, tgt, 0) - site) * 4, aux, 0))
-    } else if kind == 2 || kind == 3 {
-      delta = (gi(blk_word_off, tgt, 0) - site) * 4;
-      encode_inst(mk_inst(if kind == 2 then 68 else 69, aux, 0, 0, 0, delta, 0, 0))
-    } else if kind == 4 {
-      rd = if aux == 0 then 16 else aux;
-      page_delta = (rodata_base + tgt) div 4096 - site_byte div 4096;
-      encode_inst(mk_inst(27, rd, 0, 0, 0, page_delta, 0, 0))
-    } else if kind == 5 {
-      rd = if aux == 0 then 16 else aux;
-      encode_inst(mk_inst(0, rd, rd, 0, 0, (rodata_base + tgt) mod 4096, 0, 0))
-    } else { encode_inst(mk_inst(26, 17, 0, 0, 0, rodata_base + tgt - site_byte, 0, 0)) };
+    site_byte = site * A64_INSN_BYTES;
+    w_new = if kind == FX_B {
+      encode_inst(mk_inst(A64_OP_B, 0, 0, 0, 0, (gi(blk_word_off, tgt, 0) - site) * A64_INSN_BYTES, 0, 0))
+    } else if kind == FX_BCOND {
+      encode_inst(
+        mk_inst(A64_OP_B_COND, 0, 0, 0, 0, (gi(blk_word_off, tgt, 0) - site) * A64_INSN_BYTES, aux, 0),
+      )
+    } else if kind == FX_CBZ || kind == FX_CBNZ {
+      delta = (gi(blk_word_off, tgt, 0) - site) * A64_INSN_BYTES;
+      encode_inst(mk_inst(if kind == FX_CBZ then A64_OP_CBZ else A64_OP_CBNZ, aux, 0, 0, 0, delta, 0, 0))
+    } else if kind == FX_ADRP {
+      rd = if aux == 0 then A64_REG_X16 else aux;
+      page_delta = (rodata_base + tgt) div A64_PAGE_SIZE - site_byte div A64_PAGE_SIZE;
+      encode_inst(mk_inst(A64_OP_ADRP, rd, 0, 0, 0, page_delta, 0, 0))
+    } else if kind == FX_ADD12 {
+      rd = if aux == 0 then A64_REG_X16 else aux;
+      encode_inst(mk_inst(A64_OP_ADD_IMM, rd, rd, 0, 0, (rodata_base + tgt) mod A64_PAGE_SIZE, 0, 0))
+    } else { encode_inst(mk_inst(A64_OP_ADR, A64_REG_X17, 0, 0, 0, rodata_base + tgt - site_byte, 0, 0)) };
     if w_new < 0 {
       ok' = false;
     } else {
@@ -195,14 +291,14 @@ build_rodata(
   loop t {
     initial .out = b0;
     while t < jt_starts.len;
-    anchor_byte = gi(jt_anchors, t, 0) * 4;
+    anchor_byte = gi(jt_anchors, t, 0) * A64_INSN_BYTES;
     st = gi(jt_starts, t, 0);
     ln = gi(jt_lens, t, 0);
     out' = loop j {
       initial .cur = out;
       while j < ln;
       blk_id = gi(switch_targets, st + j, 0);
-      cur' = push_u64(cur, gi(blk_word_off, blk_id, 0) * 4 - anchor_byte);
+      cur' = push_u64(cur, gi(blk_word_off, blk_id, 0) * A64_INSN_BYTES - anchor_byte);
     }.cur;
   }.out
 }
@@ -220,11 +316,13 @@ build_rodata(
 /// ## Returns
 /// Updated byte buffer, or `[]` on invalid inputs.
 arm64_patch_branch26(code: [int], reloc_off: int, target_off: int, is_bl: bool) -> [int] {
-  w = encode_inst(mk_inst(if is_bl then 66 else 65, 0, 0, 0, 0, target_off - reloc_off, 0, 0));
-  if reloc_off < 0 || reloc_off + 4 > code.len || reloc_off mod 4 != 0 || w < 0 { [] } else {
-    c0 = set_i(code, reloc_off, bitAnd(w, 255));
-    c1 = set_i(c0, reloc_off + 1, bitAnd(shr(w, 8), 255));
-    c2 = set_i(c1, reloc_off + 2, bitAnd(shr(w, 16), 255));
-    set_i(c2, reloc_off + 3, bitAnd(shr(w, 24), 255))
+  w = encode_inst(mk_inst(if is_bl then A64_OP_BL else A64_OP_B, 0, 0, 0, 0, target_off - reloc_off, 0, 0));
+  if reloc_off < 0 || reloc_off + A64_INSN_BYTES > code.len || reloc_off mod A64_INSN_BYTES != 0 || w < 0 {
+    []
+  } else {
+    c0 = set_i(code, reloc_off, bitAnd(w, BYTE_MASK));
+    c1 = set_i(c0, reloc_off + 1, bitAnd(shr(w, 8), BYTE_MASK));
+    c2 = set_i(c1, reloc_off + 2, bitAnd(shr(w, 16), BYTE_MASK));
+    set_i(c2, reloc_off + 3, bitAnd(shr(w, 24), BYTE_MASK))
   }
 }

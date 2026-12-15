@@ -1,6 +1,82 @@
 //! Frame-locking, `SP`/`X29 (FP)`/`X30 (LR)` anti-aliasing, stack load/store bounds, saved-slot protection,
 //! and relocation rules for the AArch64 `Meets` machine-code verifier (`PortCaps = []`).
 
+import consts.{
+  A64_DIT_DISABLE,
+  A64_DIT_ENABLE,
+  A64_INSN_BYTES,
+  A64_OP_ADD_IMM,
+  A64_OP_ADD_REG,
+  A64_OP_ADDS_IMM,
+  A64_OP_ADDS_REG,
+  A64_OP_ADR,
+  A64_OP_ADRP,
+  A64_OP_B,
+  A64_OP_BIC_REG,
+  A64_OP_BL,
+  A64_OP_BLR,
+  A64_OP_BR,
+  A64_OP_CLZ_X,
+  A64_OP_CMP_IMM,
+  A64_OP_CSEL,
+  A64_OP_CSET,
+  A64_OP_CSINC,
+  A64_OP_EOR_REG,
+  A64_OP_EXTR,
+  A64_OP_FCVTZS_XD,
+  A64_OP_FMOV_DX,
+  A64_OP_FMOV_XD,
+  A64_OP_LDP_D_POST,
+  A64_OP_LDP_OFF,
+  A64_OP_LDP_POST,
+  A64_OP_LDR_D_UOFF,
+  A64_OP_LDR_REG,
+  A64_OP_LDR_UOFF,
+  A64_OP_LDUR,
+  A64_OP_MADD,
+  A64_OP_MOVN,
+  A64_OP_MSR_DIT,
+  A64_OP_NEG,
+  A64_OP_NOP,
+  A64_OP_RET,
+  A64_OP_REV_X,
+  A64_OP_SCVTF_DX,
+  A64_OP_STP_D_PRE,
+  A64_OP_STP_OFF,
+  A64_OP_STP_PRE,
+  A64_OP_STR_D_UOFF,
+  A64_OP_STR_REG,
+  A64_OP_STR_UOFF,
+  A64_OP_STUR,
+  A64_OP_SUB_IMM,
+  A64_OP_SUBS_IMM,
+  A64_OP_SUBS_REG,
+  A64_OP_UMOV_W_B,
+  A64_REG_FP,
+  A64_REG_LR,
+  A64_REG_X16,
+  A64_REG_X17,
+  A64_REG_X8,
+  A64_REG_SP,
+  A64_STACK_ALIGN,
+  A64_WORD_BYTES,
+  FRAME_SAVED_BOTH,
+  FRAME_SAVED_FP,
+  FRAME_SAVED_LR,
+  FRAME_SAVED_NONE,
+  MEETS_ERR_FRAME,
+  MEETS_ERR_SP,
+  MEETS_OK,
+  MEETS_PH_BODY,
+  MEETS_PH_EPILOGUE,
+  MEETS_PH_PROLOGUE,
+  a64_is_callee_saved_gpr,
+  a64_is_callee_saved_simd,
+  a64_is_frame_or_sp,
+  a64_is_frame_reg,
+  a64_scaled_add_imm,
+};
+
 import decode.{decode_word};
 
 import encode.{ArmInst};
@@ -9,65 +85,94 @@ import isa_tiers.{gi};
 
 struct MeetsStep { sp_d: int, fp_s: int, fp_set: int, ph: int, fp_slot: int, lr_slot: int, err: int }
 
-meets_writes_gpr_rd(op: int) -> bool = op <= 3
-  || op >= 5 && op <= 8
-  || op >= 10 && op <= 28
-  || op == 30
-  || op == 32
-  || op == 35
-  || op == 37
-  || op == 49
-  || op == 51
-  || op >= 56 && op <= 58
-  || op == 61
-  || op >= 76 && op <= 83;
+meets_writes_gpr_rd(op: int) -> bool = op <= A64_OP_SUBS_IMM
+  || op >= A64_OP_ADD_REG && op <= A64_OP_SUBS_REG
+  || op >= A64_OP_NEG && op <= A64_OP_LDR_UOFF
+  || op == A64_OP_LDR_REG
+  || op == A64_OP_LDUR
+  || op == A64_OP_LDP_POST
+  || op == A64_OP_LDP_OFF
+  || op == A64_OP_FCVTZS_XD
+  || op == A64_OP_FMOV_XD
+  || op >= A64_OP_CLZ_X && op <= A64_OP_REV_X
+  || op == A64_OP_UMOV_W_B
+  || op >= A64_OP_BIC_REG && op <= A64_OP_EXTR;
 
 meets_is_prologue_op(inst: ArmInst, sp_d: int, fp_s: int, fp_set: int) -> bool {
   op = inst.op;
-  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
-  is_save = inst.rd is int[19..=30];
-  op == 1 && inst.rd == 31 && inst.rn == 31 && scaled > 0
-    || op == 34 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && inst.imm < 0 && fp_s == 0
-    || op == 36 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && sp_d < 0 && fp_s == 0
-    || op == 29 && inst.rn == 31 && is_save && sp_d < 0
-    || op == 53 && inst.rn == 31 && inst.rd >= 8 && inst.rd <= 15 && sp_d < 0
-    || op == 0 && inst.rd == 29 && inst.rn == 31 && sp_d < 0 && fp_set == 0
-    || op == 74 && inst.imm == 1
-    || op == 75
+  scaled = a64_scaled_add_imm(inst.imm, inst.shift);
+  is_save = a64_is_callee_saved_gpr(inst.rd);
+  op == A64_OP_SUB_IMM && inst.rd == A64_REG_SP && inst.rn == A64_REG_SP && scaled > 0
+    || op == A64_OP_STP_PRE
+      && inst.rn == A64_REG_SP
+      && inst.rd == A64_REG_FP
+      && inst.ra == A64_REG_LR
+      && inst.imm < 0
+      && fp_s == FRAME_SAVED_NONE
+    || op == A64_OP_STP_OFF
+      && inst.rn == A64_REG_SP
+      && inst.rd == A64_REG_FP
+      && inst.ra == A64_REG_LR
+      && sp_d < 0
+      && fp_s == FRAME_SAVED_NONE
+    || op == A64_OP_STR_UOFF && inst.rn == A64_REG_SP && is_save && sp_d < 0
+    || op == A64_OP_STR_D_UOFF && inst.rn == A64_REG_SP && a64_is_callee_saved_simd(inst.rd) && sp_d < 0
+    || op == A64_OP_ADD_IMM && inst.rd == A64_REG_FP && inst.rn == A64_REG_SP && sp_d < 0 && fp_set == 0
+    || op == A64_OP_MSR_DIT && inst.imm == A64_DIT_ENABLE
+    || op == A64_OP_NOP
 }
 
 meets_enters_epilogue(inst: ArmInst) -> bool {
   op = inst.op;
-  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
-  op == 0 && inst.rd == 31 && inst.rn == 31 && scaled > 0
-    || op == 35 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && inst.imm > 0
-    || op == 37 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30
-    || op == 28 && inst.rn == 31 && (inst.rd == 29 || inst.rd == 30)
+  scaled = a64_scaled_add_imm(inst.imm, inst.shift);
+  op == A64_OP_ADD_IMM && inst.rd == A64_REG_SP && inst.rn == A64_REG_SP && scaled > 0
+    || op == A64_OP_LDP_POST
+      && inst.rn == A64_REG_SP
+      && inst.rd == A64_REG_FP
+      && inst.ra == A64_REG_LR
+      && inst.imm > 0
+    || op == A64_OP_LDP_OFF && inst.rn == A64_REG_SP && inst.rd == A64_REG_FP && inst.ra == A64_REG_LR
+    || op == A64_OP_LDR_UOFF && inst.rn == A64_REG_SP && a64_is_frame_reg(inst.rd)
 }
 
 meets_epilogue_ok(inst: ArmInst, sp_d: int, fp_s: int) -> bool {
   op = inst.op;
-  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
-  is_rest = inst.rd is int[19..=30];
-  op == 0 && inst.rd == 31 && inst.rn == 31 && scaled > 0 && sp_d + scaled <= 0
-    || op == 35 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && inst.imm > 0 && fp_s == 3
-    || op == 37 && inst.rn == 31 && inst.rd == 29 && inst.ra == 30 && sp_d < 0 && fp_s == 3
-    || op == 28 && inst.rn == 31 && is_rest && sp_d < 0
-    || op == 52 && inst.rn == 31 && inst.rd >= 8 && inst.rd <= 15 && sp_d < 0
-    || op == 29 && inst.rn == 31 && inst.rd == 31 && sp_d < 0
-    || op == 17 && inst.rd == inst.rn && inst.rn == inst.rm && !(inst.rd is int[29..=31])
-    || op == 74 && inst.imm == 0
-    || op == 75
-    || op == 72 && inst.rn == 30
-    || (op == 65 || op == 70) && sp_d == 0 && fp_s == 0
+  scaled = a64_scaled_add_imm(inst.imm, inst.shift);
+  is_rest = a64_is_callee_saved_gpr(inst.rd);
+  op == A64_OP_ADD_IMM && inst.rd == A64_REG_SP && inst.rn == A64_REG_SP && scaled > 0 && sp_d + scaled <= 0
+    || op == A64_OP_LDP_POST
+      && inst.rn == A64_REG_SP
+      && inst.rd == A64_REG_FP
+      && inst.ra == A64_REG_LR
+      && inst.imm > 0
+      && fp_s == FRAME_SAVED_BOTH
+    || op == A64_OP_LDP_OFF
+      && inst.rn == A64_REG_SP
+      && inst.rd == A64_REG_FP
+      && inst.ra == A64_REG_LR
+      && sp_d < 0
+      && fp_s == FRAME_SAVED_BOTH
+    || op == A64_OP_LDR_UOFF && inst.rn == A64_REG_SP && is_rest && sp_d < 0
+    || op == A64_OP_LDR_D_UOFF && inst.rn == A64_REG_SP && a64_is_callee_saved_simd(inst.rd) && sp_d < 0
+    || op == A64_OP_STR_UOFF && inst.rn == A64_REG_SP && inst.rd == A64_REG_SP && sp_d < 0
+    || op == A64_OP_EOR_REG && inst.rd == inst.rn && inst.rn == inst.rm && !a64_is_frame_or_sp(inst.rd)
+    || op == A64_OP_MSR_DIT && inst.imm == A64_DIT_DISABLE
+    || op == A64_OP_NOP
+    || op == A64_OP_RET && inst.rn == A64_REG_LR
+    || (op == A64_OP_B || op == A64_OP_BR) && sp_d == 0 && fp_s == FRAME_SAVED_NONE
 }
 
 local is_valid_switch_adr(words: [int], pc: int, inst: ArmInst) -> bool {
   n = words.len;
-  if inst.rd != 17 || inst.imm != 0 || pc + 2 >= n { false } else {
+  if inst.rd != A64_REG_X17 || inst.imm != 0 || pc + 2 >= n { false } else {
     i1 = decode_word(gi(words, pc + 1, -1));
     i2 = decode_word(gi(words, pc + 2, -1));
-    i1.op == 5 && i1.rd == 16 && i1.rn == 17 && i1.rm == 8 && i2.op == 70 && i2.rn == 16
+    i1.op == A64_OP_ADD_REG
+      && i1.rd == A64_REG_X16
+      && i1.rn == A64_REG_X17
+      && i1.rm == A64_REG_X8
+      && i2.op == A64_OP_BR
+      && i2.rn == A64_REG_X16
   }
 }
 
@@ -82,41 +187,59 @@ local meets_check_alu_ctrl(
   ph: int,
 ) -> (int, int) {
   op = inst.op;
-  if op == 0 || op == 1 {
-    if inst.rd == 31 { (0, fp_set) } else if inst.rn == 31 {
-      ok_fp = op == 0 && inst.rd == 29 && ph == 0 && sp_d < 0 && fp_set == 0;
-      if ok_fp then (0, 1) else (3, fp_set)
-    } else if inst.rn is int[29..=30] || inst.rd is int[29..=30] { (3, fp_set) } else { (0, fp_set) }
-  } else if op is int[2..=4] {
-    bad = inst.rn is int[29..=31] || inst.rd is int[29..=30];
-    (if bad then 3 else 0, fp_set)
-  } else if op is int[5..=21, 56..=58, 76..=83] {
-    bad = inst.rn is int[29..=30]
-      || (op <= 21 || op is int[76..=80, 83]) && inst.rm is int[29..=30]
-      || op == 12 && inst.ra is int[29..=30]
-      || meets_writes_gpr_rd(op) && inst.rd is int[29..=30];
-    (if bad then 3 else 0, fp_set)
-  } else if op is int[22..=25] { (if inst.rd is int[29..=30] then 3 else 0, fp_set) } else if op == 26 {
-    bad = inst.rd is int[29..=30] || !is_rel && !is_valid_switch_adr(words, pc, inst);
-    (if bad then 3 else 0, fp_set)
-  } else if op == 27 {
-    bad = inst.rd is int[29..=30] || !is_rel;
-    (if bad then 3 else 0, fp_set)
-  } else if op is int[48, 50] {
-    (if inst.rn is int[29..=30] then 3 else 0, fp_set)
-  } else if op is int[49, 51, 61] { (if inst.rd is int[29..=30] then 3 else 0, fp_set) } else if op == 66 {
-    tgt = pc + inst.imm div 4;
+  if op == A64_OP_ADD_IMM || op == A64_OP_SUB_IMM {
+    if inst.rd == A64_REG_SP { (MEETS_OK, fp_set) } else if inst.rn == A64_REG_SP {
+      ok_fp = op == A64_OP_ADD_IMM
+        && inst.rd == A64_REG_FP
+        && ph == MEETS_PH_PROLOGUE
+        && sp_d < 0
+        && fp_set == 0;
+      if ok_fp then (MEETS_OK, 1) else (MEETS_ERR_FRAME, fp_set)
+    } else if a64_is_frame_reg(inst.rn) || a64_is_frame_reg(inst.rd) { (MEETS_ERR_FRAME, fp_set) } else {
+      (MEETS_OK, fp_set)
+    }
+  } else if op >= A64_OP_ADDS_IMM && op <= A64_OP_CMP_IMM {
+    bad = a64_is_frame_or_sp(inst.rn) || a64_is_frame_reg(inst.rd);
+    (if bad then MEETS_ERR_FRAME else MEETS_OK, fp_set)
+  } else if op >= A64_OP_ADD_REG && op <= A64_OP_CSEL
+    || op >= A64_OP_CLZ_X && op <= A64_OP_REV_X
+    || op >= A64_OP_BIC_REG && op <= A64_OP_EXTR {
+    reads_rm = op <= A64_OP_CSEL || op >= A64_OP_BIC_REG && op <= A64_OP_CSINC || op == A64_OP_EXTR;
+    bad = a64_is_frame_reg(inst.rn)
+      || reads_rm && a64_is_frame_reg(inst.rm)
+      || op == A64_OP_MADD && a64_is_frame_reg(inst.ra)
+      || meets_writes_gpr_rd(op) && a64_is_frame_reg(inst.rd);
+    (if bad then MEETS_ERR_FRAME else MEETS_OK, fp_set)
+  } else if op >= A64_OP_CSET && op <= A64_OP_MOVN {
+    (if a64_is_frame_reg(inst.rd) then MEETS_ERR_FRAME else MEETS_OK, fp_set)
+  } else if op == A64_OP_ADR {
+    bad = a64_is_frame_reg(inst.rd) || !is_rel && !is_valid_switch_adr(words, pc, inst);
+    (if bad then MEETS_ERR_FRAME else MEETS_OK, fp_set)
+  } else if op == A64_OP_ADRP {
+    bad = a64_is_frame_reg(inst.rd) || !is_rel;
+    (if bad then MEETS_ERR_FRAME else MEETS_OK, fp_set)
+  } else if op == A64_OP_SCVTF_DX || op == A64_OP_FMOV_DX {
+    (if a64_is_frame_reg(inst.rn) then MEETS_ERR_FRAME else MEETS_OK, fp_set)
+  } else if op == A64_OP_FCVTZS_XD || op == A64_OP_FMOV_XD || op == A64_OP_UMOV_W_B {
+    (if a64_is_frame_reg(inst.rd) then MEETS_ERR_FRAME else MEETS_OK, fp_set)
+  } else if op == A64_OP_BL {
+    tgt = pc + inst.imm div A64_INSN_BYTES;
     rel_ok = is_rel || inst.imm != 0 && tgt >= 0 && tgt < words.len;
-    (if ph == 2 || fp_s != 3 || !rel_ok then 3 else 0, fp_set)
-  } else if op == 70 { (if inst.rn is int[29..=31] then 3 else 0, fp_set) } else if op == 71 {
-    bad = ph == 2 || fp_s != 3 || inst.rn is int[29..=31];
-    (if bad then 3 else 0, fp_set)
-  } else { (0, fp_set) }
+    (
+      if ph == MEETS_PH_EPILOGUE || fp_s != FRAME_SAVED_BOTH || !rel_ok then MEETS_ERR_FRAME else MEETS_OK,
+      fp_set,
+    )
+  } else if op == A64_OP_BR {
+    (if a64_is_frame_or_sp(inst.rn) then MEETS_ERR_FRAME else MEETS_OK, fp_set)
+  } else if op == A64_OP_BLR {
+    bad = ph == MEETS_PH_EPILOGUE || fp_s != FRAME_SAVED_BOTH || a64_is_frame_or_sp(inst.rn);
+    (if bad then MEETS_ERR_FRAME else MEETS_OK, fp_set)
+  } else { (MEETS_OK, fp_set) }
 }
 
 local meets_canon_slot(sp_d: int, imm: int) -> int {
   rel = sp_d + imm;
-  if imm >= 0 && rel < 0 && (0 - rel) mod 8 == 0 then (0 - rel) div 8 else -1
+  if imm >= 0 && rel < 0 && (0 - rel) mod A64_WORD_BYTES == 0 then (0 - rel) div A64_WORD_BYTES else -1
 }
 
 local meets_check_mem_single(inst: ArmInst, sp_d: int, fp_s: int, ph: int, fp_slot: int, lr_slot: int) -> (
@@ -126,47 +249,47 @@ local meets_check_mem_single(inst: ArmInst, sp_d: int, fp_s: int, ph: int, fp_sl
   int,
 ) {
   op = inst.op;
-  is_gpr = op <= 37;
-  if inst.imm < 0 || inst.imm mod 8 != 0 { (3, fp_s, fp_slot, lr_slot) } else {
+  is_gpr = op <= A64_OP_LDP_OFF;
+  if inst.imm < 0 || inst.imm mod A64_WORD_BYTES != 0 { (MEETS_ERR_FRAME, fp_s, fp_slot, lr_slot) } else {
     rel = sp_d + inst.imm;
-    slot = if rel < 0 then (0 - rel) div 8 else -1;
-    is_st = op == 29 || op == 33 || op == 53;
+    slot = if rel < 0 then (0 - rel) div A64_WORD_BYTES else -1;
+    is_st = op == A64_OP_STR_UOFF || op == A64_OP_STUR || op == A64_OP_STR_D_UOFF;
     if is_st {
-      if slot < 0 { (3, fp_s, fp_slot, lr_slot) } else if op == 29 && inst.rd == 29 {
-        if ph == 0 && bitAnd(fp_s, 1) == 0 && slot != lr_slot then (0, bitOr(fp_s, 1), slot, lr_slot) else (
-          3,
-          fp_s,
-          fp_slot,
+      if slot < 0 { (MEETS_ERR_FRAME, fp_s, fp_slot, lr_slot) } else if op == A64_OP_STR_UOFF
+        && inst.rd == A64_REG_FP {
+        if ph == MEETS_PH_PROLOGUE && bitAnd(fp_s, FRAME_SAVED_FP) == 0 && slot != lr_slot then (
+          MEETS_OK,
+          bitOr(fp_s, FRAME_SAVED_FP),
+          slot,
           lr_slot,
-        )
-      } else if op == 29 && inst.rd == 30 {
-        if ph == 0 && bitAnd(fp_s, 2) == 0 && slot != fp_slot then (0, bitOr(fp_s, 2), fp_slot, slot) else (
-          3,
-          fp_s,
+        ) else (MEETS_ERR_FRAME, fp_s, fp_slot, lr_slot)
+      } else if op == A64_OP_STR_UOFF && inst.rd == A64_REG_LR {
+        if ph == MEETS_PH_PROLOGUE && bitAnd(fp_s, FRAME_SAVED_LR) == 0 && slot != fp_slot then (
+          MEETS_OK,
+          bitOr(fp_s, FRAME_SAVED_LR),
           fp_slot,
-          lr_slot,
-        )
-      } else if is_gpr && (inst.rd == 29 || inst.rd == 30) || slot == fp_slot || slot == lr_slot {
-        (3, fp_s, fp_slot, lr_slot)
-      } else { (0, fp_s, fp_slot, lr_slot) }
-    } else if op == 28 && inst.rd == 29 {
-      if slot >= 1 && bitAnd(fp_s, 1) != 0 && slot == fp_slot then (0, bitAnd(fp_s, 2), -1, lr_slot) else (
-        3,
-        fp_s,
-        fp_slot,
+          slot,
+        ) else (MEETS_ERR_FRAME, fp_s, fp_slot, lr_slot)
+      } else if is_gpr && a64_is_frame_reg(inst.rd) || slot == fp_slot || slot == lr_slot {
+        (MEETS_ERR_FRAME, fp_s, fp_slot, lr_slot)
+      } else { (MEETS_OK, fp_s, fp_slot, lr_slot) }
+    } else if op == A64_OP_LDR_UOFF && inst.rd == A64_REG_FP {
+      if slot >= 1 && bitAnd(fp_s, FRAME_SAVED_FP) != 0 && slot == fp_slot then (
+        MEETS_OK,
+        bitAnd(fp_s, FRAME_SAVED_LR),
+        -1,
         lr_slot,
-      )
-    } else if op == 28 && inst.rd == 30 {
-      if slot >= 1 && bitAnd(fp_s, 2) != 0 && slot == lr_slot then (0, bitAnd(fp_s, 1), fp_slot, -1) else (
-        3,
-        fp_s,
+      ) else (MEETS_ERR_FRAME, fp_s, fp_slot, lr_slot)
+    } else if op == A64_OP_LDR_UOFF && inst.rd == A64_REG_LR {
+      if slot >= 1 && bitAnd(fp_s, FRAME_SAVED_LR) != 0 && slot == lr_slot then (
+        MEETS_OK,
+        bitAnd(fp_s, FRAME_SAVED_FP),
         fp_slot,
-        lr_slot,
-      )
-    } else if is_gpr && (inst.rd == 29 || inst.rd == 30)
-      || slot >= 1 && (slot == fp_slot || slot == lr_slot) { (3, fp_s, fp_slot, lr_slot) } else {
-      (0, fp_s, fp_slot, lr_slot)
-    }
+        -1,
+      ) else (MEETS_ERR_FRAME, fp_s, fp_slot, lr_slot)
+    } else if is_gpr && a64_is_frame_reg(inst.rd) || slot >= 1 && (slot == fp_slot || slot == lr_slot) {
+      (MEETS_ERR_FRAME, fp_s, fp_slot, lr_slot)
+    } else { (MEETS_OK, fp_s, fp_slot, lr_slot) }
   }
 }
 
@@ -177,22 +300,37 @@ local meets_check_mem_pair(inst: ArmInst, sp_d: int, fp_s: int, ph: int, fp_slot
   int,
 ) {
   op = inst.op;
-  is_gpr = op <= 37;
-  pre_sp = if op == 34 || op == 54 then sp_d + inst.imm else sp_d;
-  off0 = if op == 36 || op == 37 then inst.imm else 0;
+  is_gpr = op <= A64_OP_LDP_OFF;
+  pre_sp = if op == A64_OP_STP_PRE || op == A64_OP_STP_D_PRE then sp_d + inst.imm else sp_d;
+  off0 = if op == A64_OP_STP_OFF || op == A64_OP_LDP_OFF then inst.imm else 0;
   sl0 = meets_canon_slot(pre_sp, off0);
-  sl1 = meets_canon_slot(pre_sp, off0 + 8);
-  if sl0 < 1 || sl1 < 1 { (3, fp_s, fp_slot, lr_slot) } else if (op == 34 || op == 36)
-    && inst.rd == 29
-    && inst.ra == 30 {
-    if ph == 0 && fp_s == 0 then (0, 3, sl0, sl1) else (3, fp_s, fp_slot, lr_slot)
-  } else if (op == 35 || op == 37) && inst.rd == 29 && inst.ra == 30 {
-    if fp_s == 3 && sl0 == fp_slot && sl1 == lr_slot then (0, 0, -1, -1) else (3, fp_s, fp_slot, lr_slot)
-  } else if is_gpr && (inst.rd == 29 || inst.ra == 29 || inst.rd == 30 || inst.ra == 30)
+  sl1 = meets_canon_slot(pre_sp, off0 + A64_WORD_BYTES);
+  if sl0 < 1 || sl1 < 1 { (MEETS_ERR_FRAME, fp_s, fp_slot, lr_slot) } else if (op == A64_OP_STP_PRE
+    || op == A64_OP_STP_OFF)
+    && inst.rd == A64_REG_FP
+    && inst.ra == A64_REG_LR {
+    if ph == MEETS_PH_PROLOGUE && fp_s == FRAME_SAVED_NONE then (MEETS_OK, FRAME_SAVED_BOTH, sl0, sl1) else (
+      MEETS_ERR_FRAME,
+      fp_s,
+      fp_slot,
+      lr_slot,
+    )
+  } else if (op == A64_OP_LDP_POST || op == A64_OP_LDP_OFF)
+    && inst.rd == A64_REG_FP
+    && inst.ra == A64_REG_LR {
+    if fp_s == FRAME_SAVED_BOTH && sl0 == fp_slot && sl1 == lr_slot then (
+      MEETS_OK,
+      FRAME_SAVED_NONE,
+      -1,
+      -1,
+    ) else (MEETS_ERR_FRAME, fp_s, fp_slot, lr_slot)
+  } else if is_gpr && (a64_is_frame_reg(inst.rd) || a64_is_frame_reg(inst.ra))
     || sl0 == fp_slot
     || sl0 == lr_slot
     || sl1 == fp_slot
-    || sl1 == lr_slot { (3, fp_s, fp_slot, lr_slot) } else { (0, fp_s, fp_slot, lr_slot) }
+    || sl1 == lr_slot { (MEETS_ERR_FRAME, fp_s, fp_slot, lr_slot) } else {
+    (MEETS_OK, fp_s, fp_slot, lr_slot)
+  }
 }
 
 local meets_check_mem(inst: ArmInst, sp_d: int, fp_s: int, ph: int, fp_slot: int, lr_slot: int) -> (
@@ -202,15 +340,14 @@ local meets_check_mem(inst: ArmInst, sp_d: int, fp_s: int, ph: int, fp_slot: int
   int,
 ) {
   op = inst.op;
-  is_pair = op >= 34 && op <= 37 || op == 54 || op == 55;
-  if inst.rn == 29
-    || inst.rn == 30
-    || (op == 30 || op == 31)
-      && (inst.rn == 31 || inst.rm == 29 || inst.rm == 30 || inst.rd == 29 || inst.rd == 30) {
-    (3, fp_s, fp_slot, lr_slot)
-  } else if inst.rn != 31 {
-    bad_r = op <= 37 && (inst.rd == 29 || inst.rd == 30 || is_pair && (inst.ra == 29 || inst.ra == 30));
-    (if bad_r then 3 else 0, fp_s, fp_slot, lr_slot)
+  is_pair = op >= A64_OP_STP_PRE && op <= A64_OP_LDP_OFF || op == A64_OP_STP_D_PRE || op == A64_OP_LDP_D_POST;
+  if a64_is_frame_reg(inst.rn)
+    || (op == A64_OP_LDR_REG || op == A64_OP_STR_REG)
+      && (inst.rn == A64_REG_SP || a64_is_frame_reg(inst.rm) || a64_is_frame_reg(inst.rd)) {
+    (MEETS_ERR_FRAME, fp_s, fp_slot, lr_slot)
+  } else if inst.rn != A64_REG_SP {
+    bad_r = op <= A64_OP_LDP_OFF && (a64_is_frame_reg(inst.rd) || is_pair && a64_is_frame_reg(inst.ra));
+    (if bad_r then MEETS_ERR_FRAME else MEETS_OK, fp_s, fp_slot, lr_slot)
   } else if !is_pair { meets_check_mem_single(inst, sp_d, fp_s, ph, fp_slot, lr_slot) } else {
     meets_check_mem_pair(inst, sp_d, fp_s, ph, fp_slot, lr_slot)
   }
@@ -229,15 +366,28 @@ step_meets_frame(
   lr_slot: int,
 ) -> MeetsStep {
   op = inst.op;
-  scaled = if inst.shift == 12 then inst.imm * 4096 else inst.imm;
-  bad_sp0 = (op == 0 || op == 1) && inst.rd == 31 && (inst.rn != 31 || scaled <= 0);
-  bad_wb = (op == 34 || op == 54) && inst.rn == 31 && (inst.imm >= 0 || ph != 0)
-    || (op == 35 || op == 55) && inst.rn == 31 && inst.imm <= 0;
-  bad_grow = op == 1 && inst.rd == 31 && inst.rn == 31 && ph != 0;
-  nsp = if (op == 0 || op == 1) && inst.rd == 31 && inst.rn == 31 then sp_d
-    + (if op == 1 then 0 - scaled else scaled) else if (op == 34 || op == 35 || op == 54 || op == 55)
-    && inst.rn == 31 then sp_d + inst.imm else sp_d;
-  is_mem = op >= 28 && op <= 37 || op >= 52 && op <= 55;
+  scaled = a64_scaled_add_imm(inst.imm, inst.shift);
+  bad_sp0 = (op == A64_OP_ADD_IMM || op == A64_OP_SUB_IMM)
+    && inst.rd == A64_REG_SP
+    && (inst.rn != A64_REG_SP || scaled <= 0);
+  bad_wb = (op == A64_OP_STP_PRE || op == A64_OP_STP_D_PRE)
+    && inst.rn == A64_REG_SP
+    && (inst.imm >= 0 || ph != MEETS_PH_PROLOGUE)
+    || (op == A64_OP_LDP_POST || op == A64_OP_LDP_D_POST) && inst.rn == A64_REG_SP && inst.imm <= 0;
+  bad_grow = op == A64_OP_SUB_IMM
+    && inst.rd == A64_REG_SP
+    && inst.rn == A64_REG_SP
+    && ph != MEETS_PH_PROLOGUE;
+  nsp = if (op == A64_OP_ADD_IMM || op == A64_OP_SUB_IMM)
+    && inst.rd == A64_REG_SP
+    && inst.rn == A64_REG_SP then sp_d + (if op == A64_OP_SUB_IMM then 0 - scaled else scaled) else if (op
+    == A64_OP_STP_PRE
+    || op == A64_OP_LDP_POST
+    || op == A64_OP_STP_D_PRE
+    || op == A64_OP_LDP_D_POST)
+    && inst.rn == A64_REG_SP then sp_d + inst.imm else sp_d;
+  is_mem = op >= A64_OP_LDR_UOFF && op <= A64_OP_LDP_OFF
+    || op >= A64_OP_LDR_D_UOFF && op <= A64_OP_LDP_D_POST;
   (al_err, nfpset) = if !is_mem then meets_check_alu_ctrl(
     inst,
     words,
@@ -247,18 +397,23 @@ step_meets_frame(
     fp_s,
     fp_set,
     ph,
-  ) else (0, fp_set);
+  ) else (MEETS_OK, fp_set);
   (m_err, nfp, nfps, nlrs) = if is_mem then meets_check_mem(inst, sp_d, fp_s, ph, fp_slot, lr_slot) else (
-    0,
+    MEETS_OK,
     fp_s,
     fp_slot,
     lr_slot,
   );
-  nph = if ph == 2 || meets_enters_epilogue(inst) then 2 else if ph == 0
-    && meets_is_prologue_op(inst, sp_d, fp_s, fp_set) then 0 else 1;
-  ep_bad = ph == 2 && !meets_epilogue_ok(inst, sp_d, fp_s);
-  ret_bad = op == 72 && (inst.rn != 30 || nsp != 0 || nfp != 0);
-  ferr = if bad_sp0 || bad_wb || bad_grow || nsp mod 16 != 0 || nsp > 0 then 2 else if al_err
-    != 0 then al_err else if m_err != 0 then m_err else if ep_bad || ret_bad then 3 else 0;
+  nph = if ph == MEETS_PH_EPILOGUE || meets_enters_epilogue(inst) then MEETS_PH_EPILOGUE else if ph
+    == MEETS_PH_PROLOGUE
+    && meets_is_prologue_op(inst, sp_d, fp_s, fp_set) then MEETS_PH_PROLOGUE else MEETS_PH_BODY;
+  ep_bad = ph == MEETS_PH_EPILOGUE && !meets_epilogue_ok(inst, sp_d, fp_s);
+  ret_bad = op == A64_OP_RET && (inst.rn != A64_REG_LR || nsp != 0 || nfp != FRAME_SAVED_NONE);
+  ferr = if bad_sp0
+    || bad_wb
+    || bad_grow
+    || nsp mod A64_STACK_ALIGN != 0
+    || nsp > 0 then MEETS_ERR_SP else if al_err != MEETS_OK then al_err else if m_err
+    != MEETS_OK then m_err else if ep_bad || ret_bad then MEETS_ERR_FRAME else MEETS_OK;
   MeetsStep(sp_d: nsp, fp_s: nfp, fp_set: nfpset, ph: nph, fp_slot: nfps, lr_slot: nlrs, err: ferr)
 }

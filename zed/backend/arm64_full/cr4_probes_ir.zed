@@ -1,0 +1,290 @@
+//! CR4 adversarial IR/SSA/dominance/type-class/taint probes for `zed/backend/arm64_full/` (`PortCaps = []`).
+
+import ir.{IrFunc, vty_f64, vty_i64, vty_void};
+
+import isa_tiers.{fill_i};
+
+import lower.{arm64_compile_cfg_fn};
+
+import programs.{mk_base_fn};
+
+local CR4_IR_UNREACH_DEF: int = 0;
+
+local CR4_IR_NON_DOM_USE: int = 1;
+
+local CR4_IR_BAD_PHI_PRED: int = 2;
+
+local CR4_IR_BAD_FP_OP_I64: int = 4;
+
+local CR4_IR_BAD_I64_OP_FP: int = 5;
+
+local CR4_IR_BAD_RET_TY: int = 7;
+
+local CR4_IR_BAD_SWITCH_TGT: int = 8;
+
+local CR4_IR_BAD_COND_TY: int = 9;
+
+local CR4_IR_SECRET_SHIFT: int = 11;
+
+local CR4_IR_SECRET_MEM_IDX: int = 12;
+
+/// Builds CR4 adversarial IR probes `0..=3` (reachability, dominance, result type mismatch).
+local mk_cr4_ir_0(kind: int) -> IrFunc {
+  i = vty_i64();
+  f = vty_f64();
+  v = vty_void();
+  e: [int] = [];
+  if kind == CR4_IR_UNREACH_DEF {
+    mk_base_fn(
+      3,
+      [0, 47, 0, 47, 50],
+      [i, v, i, v, v],
+      [0, 0, 1, 1, 2],
+      [0, 2, 0, 2, 0],
+      [0, 0, 0, 0, -1],
+      fill_i(5, 0),
+      [7, -1, 9, -1, 0],
+      fill_i(5, -1),
+      e,
+      e,
+      e,
+      e,
+    )
+  } else if kind == CR4_IR_NON_DOM_USE {
+    mk_base_fn(
+      3,
+      [2, 48, 0, 50, 5, 50],
+      [i, v, i, v, i, v],
+      [0, 0, 1, 1, 2, 2],
+      [0, 0, 0, 2, 2, 4],
+      [0, 1, 0, -1, 0, -1],
+      [0, 2, 0, 0, 0, 0],
+      [0, -1, 99, 0, 0, 0],
+      fill_i(6, -1),
+      e,
+      e,
+      e,
+      e,
+    )
+  } else if kind == CR4_IR_BAD_PHI_PRED {
+    mk_base_fn(
+      4,
+      [2, 48, 0, 47, 47, 4, 50],
+      [i, v, i, v, v, i, v],
+      [0, 0, 1, 1, 2, 3, 3],
+      [0, 0, 0, 3, 3, 0, 5],
+      [0, 1, 0, 0, 0, 0, -1],
+      [0, 2, 0, 0, 0, 0, 0],
+      [0, -1, 42, 0, 1, 0, 0],
+      fill_i(7, -1),
+      [0, 1],
+      [1, 1],
+      [5, 5],
+      [2, 2],
+    )
+  } else {
+    mk_base_fn(
+      1,
+      [2, 2, 5, 50],
+      [i, i, f, v],
+      fill_i(4, 0),
+      [0, 0, 0, 2],
+      [0, 0, 1, -1],
+      fill_i(4, 0),
+      [0, 1, 0, 0],
+      fill_i(4, -1),
+      e,
+      e,
+      e,
+      e,
+    )
+  }
+}
+
+/// Builds CR4 adversarial IR probes `4..=6` (operand bank aliasing, phi bank mismatch, block-0 phi).
+local mk_cr4_ir_1(kind: int) -> IrFunc {
+  i = vty_i64();
+  f = vty_f64();
+  v = vty_void();
+  e: [int] = [];
+  if kind == CR4_IR_BAD_FP_OP_I64 {
+    mk_base_fn(
+      1,
+      [2, 3, 22, 50],
+      [i, f, f, v],
+      fill_i(4, 0),
+      [0, 0, 0, 2],
+      [0, 0, 1, -1],
+      fill_i(4, 0),
+      [0, 0, 0, 0],
+      fill_i(4, -1),
+      e,
+      e,
+      e,
+      e,
+    )
+  } else if kind == CR4_IR_BAD_I64_OP_FP {
+    mk_base_fn(
+      2,
+      [2, 47, 4, 50],
+      [i, v, f, v],
+      [0, 0, 1, 1],
+      [0, 1, 0, 2],
+      [0, 0, 0, -1],
+      fill_i(4, 0),
+      [0, 0, 0, 0],
+      fill_i(4, -1),
+      [0],
+      [1],
+      [2],
+      [0],
+    )
+  } else { mk_base_fn(1, [4, 50], [i, v], [0, 0], [0, 0], [0, -1], [0, 0], [0, 0], [-1, -1], e, e, e, e) }
+}
+
+/// Builds CR4 adversarial IR probes `7..=10` (missing phi, switch->phi, symmetric call<->mem).
+local mk_cr4_ir_2(kind: int) -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  e: [int] = [];
+  if kind == CR4_IR_BAD_RET_TY {
+    mk_base_fn(
+      2,
+      [0, 47, 4, 50],
+      [i, v, i, v],
+      [0, 0, 1, 1],
+      [0, 1, 0, 2],
+      [0, 0, 0, -1],
+      fill_i(4, 0),
+      [1, -1, 0, 0],
+      fill_i(4, -1),
+      e,
+      e,
+      e,
+      e,
+    )
+  } else if kind == CR4_IR_BAD_SWITCH_TGT {
+    b = mk_base_fn(
+      3,
+      [2, 49, 4, 50, 0, 50],
+      [i, v, i, v, i, v],
+      [0, 0, 1, 1, 2, 2],
+      [0, 0, 0, 2, 0, 4],
+      [0, 2, 0, -1, 0, -1],
+      fill_i(6, 0),
+      [0, 1, 0, 0, 5, 0],
+      fill_i(6, -1),
+      e,
+      e,
+      e,
+      e,
+    );
+    b with { switch_targets = [1] }
+  } else if kind == CR4_IR_BAD_COND_TY {
+    b = mk_base_fn(
+      2,
+      [2, 40, 36, 48, 50],
+      [i, i, i, v, v],
+      [0, 0, 0, 0, 1],
+      [0, 0, 0, 2, 0],
+      [0, 0, 0, 1, -1],
+      [0, 0, 0, 1, 0],
+      [0, 0, 0, -1, 0],
+      fill_i(5, -1),
+      e,
+      e,
+      e,
+      e,
+    );
+    b with { is_secret = [0, 1, 0, 0, 0], cryptosafe = true }
+  } else {
+    b = mk_base_fn(
+      2,
+      [2, 40, 40, 48, 50],
+      [i, i, i, v, v],
+      [0, 0, 0, 0, 1],
+      [0, 0, 0, 2, 0],
+      [0, 0, 0, 1, -1],
+      [0, 0, 0, 1, 0],
+      [0, 0, 0, -1, 0],
+      fill_i(5, -1),
+      e,
+      e,
+      e,
+      e,
+    );
+    b with { is_secret = [0, 1, 0, 0, 0], cryptosafe = true }
+  }
+}
+
+/// Builds CR4 adversarial IR probes `11..=13` (`@cryptosafe` secret shift, branch missing wipe,
+/// use-after-wipe).
+local mk_cr4_ir_3(kind: int) -> IrFunc {
+  i = vty_i64();
+  v = vty_void();
+  e: [int] = [];
+  if kind == CR4_IR_SECRET_SHIFT {
+    b = mk_base_fn(
+      1,
+      [2, 2, 12, 46, 50],
+      [i, i, i, i, v],
+      fill_i(5, 0),
+      [0, 0, 0, 1, 2],
+      [0, 0, 1, 0, -1],
+      fill_i(5, 0),
+      [0, 1, 0, 0, 0],
+      fill_i(5, -1),
+      e,
+      e,
+      e,
+      e,
+    );
+    b with { is_secret = [0, 1, 0, 0, 0], cryptosafe = true }
+  } else if kind == CR4_IR_SECRET_MEM_IDX {
+    b = mk_base_fn(
+      3,
+      [2, 2, 48, 46, 50, 50],
+      [i, i, v, i, v, v],
+      [0, 0, 0, 1, 1, 2],
+      [0, 0, 0, 1, 0, 0],
+      [0, 0, 1, 0, -1, -1],
+      [0, 0, 2, 0, 0, 0],
+      [0, 1, -1, 0, 0, 0],
+      fill_i(6, -1),
+      e,
+      e,
+      e,
+      e,
+    );
+    b with { is_secret = [0, 1, 0, 0, 0, 0], cryptosafe = true }
+  } else {
+    b = mk_base_fn(
+      1,
+      [2, 46, 5, 50],
+      [i, i, i, v],
+      fill_i(4, 0),
+      [0, 0, 0, 2],
+      [0, 0, 1, -1],
+      fill_i(4, 0),
+      [0, 0, 0, 0],
+      fill_i(4, -1),
+      e,
+      e,
+      e,
+      e,
+    );
+    b with { is_secret = [1, 0, 0, 0], cryptosafe = true }
+  }
+}
+
+/// Runs all 14 CR4 IR/SSA/dominance/type-class/taint adversarial probes (`16383` when all 14 fail closed).
+verify_cr4_ir_probes() -> int = loop k {
+  initial .m = 0;
+  while k < 14;
+  fn = if k < 4 then mk_cr4_ir_0(k) else if k < 7 then mk_cr4_ir_1(k) else if k < 11 then mk_cr4_ir_2(
+    k,
+  ) else mk_cr4_ir_3(k);
+  if arm64_compile_cfg_fn(fn).status == -1 {
+    m' = m + shl(1, k);
+  };
+}.m;

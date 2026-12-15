@@ -169,12 +169,18 @@ prog_intrinsics_combo() -> IrFunc {
   )
 }
 
+local BAD_CS_SDIV: int = 0;
+
+local BAD_CS_SECRET_BRANCH: int = 1;
+
+local BAD_CS_FP: int = 2;
+
 /// Builds an invalid `@cryptosafe` function (`kind`: `0=SDIV, 1=secret branch`).
 local prog_bad_cs_lo(kind: int) -> IrFunc {
   i = vty_i64();
   v = vty_void();
   e: [int] = [];
-  if kind == 0 {
+  if kind == BAD_CS_SDIV {
     b = mk_base_fn(
       1,
       [2, 2, 8, 50],
@@ -218,12 +224,12 @@ local prog_bad_cs_lo(kind: int) -> IrFunc {
 ///
 /// ## Returns
 /// Deliberately invalid `@cryptosafe` `IrFunc`.
-prog_bad_cryptosafe(kind: int) -> IrFunc = if kind <= 1 { prog_bad_cs_lo(kind) } else {
+prog_bad_cryptosafe(kind: int) -> IrFunc = if kind <= BAD_CS_SECRET_BRANCH { prog_bad_cs_lo(kind) } else {
   i = vty_i64();
   f = vty_f64();
   v = vty_void();
   e: [int] = [];
-  if kind == 2 {
+  if kind == BAD_CS_FP {
     b = mk_base_fn(
       1,
       [3, 26, 50],

@@ -3,6 +3,54 @@
 
 import ir_cfg_dom.{CfgDomInfo, build_cfg_dom, dom_blk, dom_inst};
 
+import ir_consts.{
+  IR_ADD,
+  IR_BLOCK_PARAM,
+  IR_BR_IF,
+  IR_CALL_DIRECT,
+  IR_CALL_INDIRECT,
+  IR_BITCAST_F2I,
+  IR_BITCAST_I2F,
+  IR_CMP_GT,
+  IR_CONST_F64,
+  IR_FPARAM,
+  IR_FTOI,
+  IR_ITOF,
+  IR_FADD,
+  IR_FCMP_EQ,
+  IR_FCMP_LT,
+  IR_INTRIN,
+  IR_INTRIN_PMULL,
+  IR_JMP,
+  IR_LOAD_IDX,
+  IR_LOAD_OFF,
+  IR_MAKE_WORD_PAIR,
+  IR_RC_CLOSURE_NEW,
+  IR_RC_DEC,
+  IR_RC_INC,
+  IR_RC_OP,
+  IR_RET,
+  IR_RODATA_LOAD,
+  IR_SDIV,
+  IR_SELECT,
+  IR_STORE_OFF,
+  IR_SWITCH,
+  IR_TAIL_CALL_DIRECT,
+  IR_TAIL_CALL_INDIRECT,
+  IR_WIPE,
+  VTY_F64,
+  VTY_I64,
+  VTY_PTR,
+  VTY_VOID,
+  VTY_WORD_PAIR,
+  ir_op_is_any_call,
+  ir_op_is_fp_op,
+  ir_op_is_fp_res,
+  ir_op_is_i64_res,
+  ir_op_is_shift,
+  ir_op_is_void_res,
+};
+
 import isa_tiers.{fill_i, gi, set_i};
 
 import phi_moves.{ir_op_uses_mask};
@@ -18,41 +66,42 @@ build_cfg_dom_info(
   switch_targets: [int],
 ) -> CfgDomInfo = build_cfg_dom(nb, ops, blk, a0, a1, a2, imm, switch_targets);
 
-local is_gpr_vt(vt: int) -> bool = vt == 0 || vt == 2;
+local is_gpr_vt(vt: int) -> bool = vt == VTY_I64 || vt == VTY_PTR;
 
-local is_fp_vreg(vty: [int], u: int) -> bool = gi(vty, u, -1) == 1;
+local is_fp_vreg(vty: [int], u: int) -> bool = gi(vty, u, VTY_VOID) == VTY_F64;
 
-local is_gpr_vreg(vty: [int], u: int) -> bool = is_gpr_vt(gi(vty, u, -1));
+local is_gpr_vreg(vty: [int], u: int) -> bool = is_gpr_vt(gi(vty, u, VTY_VOID));
 
-local op_result_vty_ok(op: int, im: int, vt: int) -> bool = match op {
-  (is int[37, 42..=43, 47..]) -> vt == -1,
-  44 -> if im is int[0..=1] then vt == -1 else is_gpr_vt(vt),
-  45 -> vt == 3,
-  (is int[1, 3, 22..=28, 31, 33]) -> vt == 1,
-  (4 | 39) -> vt is int[0..=2],
-  (40 | 41) -> vt is int[0..=3],
-  (is int[16..=20, 29..=30, 32, 34..=35, 46]) -> vt == 0,
-  _ -> is_gpr_vt(vt),
-};
+local op_result_vty_ok(op: int, im: int, vt: int) -> bool = if ir_op_is_void_res(op) then vt
+  == VTY_VOID else if op == IR_RC_OP then if im == IR_RC_INC || im == IR_RC_DEC then vt
+  == VTY_VOID else is_gpr_vt(vt) else if op == IR_MAKE_WORD_PAIR then vt
+  == VTY_WORD_PAIR else if ir_op_is_fp_res(op) then vt == VTY_F64 else if op == IR_BLOCK_PARAM
+  || op == IR_RODATA_LOAD then vt >= VTY_I64 && vt <= VTY_PTR else if op == IR_CALL_DIRECT
+  || op == IR_CALL_INDIRECT then vt >= VTY_I64 && vt <= VTY_WORD_PAIR else if ir_op_is_i64_res(op) then vt
+  == VTY_I64 else is_gpr_vt(vt);
 
 local op_operand_banks_ok(vty: [int], op: int, im: int, u0: int, u1: int, u2: int) -> bool {
-  if op is int[5..=20, 36..=38, 45..=46] {
+  if op >= IR_ADD && op <= IR_CMP_GT
+    || op >= IR_LOAD_OFF && op <= IR_LOAD_IDX
+    || op == IR_MAKE_WORD_PAIR
+    || op == IR_WIPE {
     (n0, n1, _) = ir_op_uses_mask(op, im);
     (!n0 || is_gpr_vreg(vty, u0)) && (!n1 || is_gpr_vreg(vty, u1))
-  } else if op == 21 {
+  } else if op == IR_SELECT {
     is_gpr_vreg(vty, u0) && is_gpr_vreg(vty, u1) && is_gpr_vreg(vty, u2)
-  } else if op is int[22..=30] {
+  } else if op >= IR_FADD && op <= IR_FCMP_EQ {
     (n0, n1, n2) = ir_op_uses_mask(op, im);
     (!n0 || is_fp_vreg(vty, u0)) && (!n1 || is_fp_vreg(vty, u1)) && (!n2 || is_fp_vreg(vty, u2))
-  } else if op is int[31, 33] { is_gpr_vreg(vty, u0) } else if op is int[32, 34] {
-    is_fp_vreg(vty, u0)
-  } else if op == 35 {
-    is_gpr_vreg(vty, u0) && (im < 4 || is_gpr_vreg(vty, u1))
-  } else if op is int[41, 43, 48..=49] { is_gpr_vreg(vty, u0) } else if op == 44 {
-    is_gpr_vreg(vty, u0) && (im != 3 || is_gpr_vreg(vty, u1))
-  } else if op == 50 {
-    vt0 = gi(vty, u0, -1);
-    vt0 is int[0..=3] && (u1 < 0 || vt0 == 3 && is_gpr_vreg(vty, u1))
+  } else if op == IR_ITOF || op == IR_BITCAST_I2F { is_gpr_vreg(vty, u0) } else if op == IR_FTOI
+    || op == IR_BITCAST_F2I { is_fp_vreg(vty, u0) } else if op == IR_INTRIN {
+    is_gpr_vreg(vty, u0) && (im < IR_INTRIN_PMULL || is_gpr_vreg(vty, u1))
+  } else if op == IR_CALL_INDIRECT || op == IR_TAIL_CALL_INDIRECT || op == IR_BR_IF || op == IR_SWITCH {
+    is_gpr_vreg(vty, u0)
+  } else if op == IR_RC_OP {
+    is_gpr_vreg(vty, u0) && (im != IR_RC_CLOSURE_NEW || is_gpr_vreg(vty, u1))
+  } else if op == IR_RET {
+    vt0 = gi(vty, u0, VTY_VOID);
+    vt0 >= VTY_I64 && vt0 <= VTY_WORD_PAIR && (u1 < 0 || vt0 == VTY_WORD_PAIR && is_gpr_vreg(vty, u1))
   } else { true }
 }
 
@@ -81,9 +130,12 @@ local check_phi_bijection(
       dv = gi(edge_dsts, st + k, -1);
       sv = gi(edge_srcs, st + k, -1);
       d_fp = is_fp_vreg(vty, dv);
-      s_vt = gi(vty, sv, -1);
-      s_fp = s_vt == 1;
-      if s_vt < 0 || s_vt == 3 || d_fp != s_fp || !dom_inst(blk, cd.tin, cd.tout, sv, term_i, cur_b) {
+      s_vt = gi(vty, sv, VTY_VOID);
+      s_fp = s_vt == VTY_F64;
+      if s_vt < 0
+        || s_vt == VTY_WORD_PAIR
+        || d_fp != s_fp
+        || !dom_inst(blk, cd.tin, cd.tout, sv, term_i, cur_b) {
         ok' = false;
       };
     }.ok
@@ -125,23 +177,26 @@ verify_ssa_types_and_dom(
     d_ok = (!n0 || dom_inst(blk, cd.tin, cd.tout, u0, i, ub))
       && (!n1 || dom_inst(blk, cd.tin, cd.tout, u1, i, ub))
       && (!n2 || dom_inst(blk, cd.tin, cd.tout, u2, i, ub))
-      && (op != 50 || u1 < 0 || dom_inst(blk, cd.tin, cd.tout, u1, i, ub));
-    ca_ok = if op == 40 || op == 41 || op == 42 || op == 43 {
+      && (op != IR_RET || u1 < 0 || dom_inst(blk, cd.tin, cd.tout, u1, i, ub));
+    ca_ok = if ir_op_is_any_call(op) {
       loop k {
         initial .cok = true;
         while k < u1 && cok;
         av = gi(call_args, u2 + k, -1);
-        if av < 0 || av >= n || !dom_inst(blk, cd.tin, cd.tout, av, i, ub) || gi(vty, av, -1) == 3 {
+        if av < 0
+          || av >= n
+          || !dom_inst(blk, cd.tin, cd.tout, av, i, ub)
+          || gi(vty, av, VTY_VOID) == VTY_WORD_PAIR {
           cok' = false;
         };
       }.cok
     } else { true };
-    e_ok = if op == 47 {
+    e_ok = if op == IR_JMP {
       check_phi_bijection(vty, blk, cd, ub, i, u0, im, edge_start, edge_len, edge_dsts, edge_srcs)
-    } else if op == 48 {
+    } else if op == IR_BR_IF {
       check_phi_bijection(vty, blk, cd, ub, i, u1, im, edge_start, edge_len, edge_dsts, edge_srcs)
         && check_phi_bijection(vty, blk, cd, ub, i, u2, ax, edge_start, edge_len, edge_dsts, edge_srcs)
-    } else if op == 49 {
+    } else if op == IR_SWITCH {
       gi(cd.bp_cnt, u1, -1) == 0
         && loop k {
           initial .sok = true;
@@ -180,11 +235,11 @@ local cs_inst_violates(
   t1 = if n1 && u1 >= 0 then gi(taint, u1, 0) else 0;
   t2 = if n2 && u2 >= 0 then gi(taint, u2, 0) else 0;
   arg_t = bitOr(t0, bitOr(t1, t2));
-  uaw = op != 46
+  uaw = op != IR_WIPE
     && (n0 && u0 >= 0 && gi(wp, u0, 0) != 0
       || n1 && u1 >= 0 && gi(wp, u1, 0) != 0
       || n2 && u2 >= 0 && gi(wp, u2, 0) != 0);
-  c_sec = if op == 40 || op == 42 {
+  c_sec = if op == IR_CALL_DIRECT || op == IR_TAIL_CALL_DIRECT {
     loop k {
       initial .s = false;
       while k < u1 && !s;
@@ -194,22 +249,22 @@ local cs_inst_violates(
       };
     }.s
   } else { false };
-  ret_excl = if op == 50 && u0_unw then 1 else 0;
+  ret_excl = if op == IR_RET && u0_unw then 1 else 0;
   uaw
-    || (op == 12 || op == 13 || op == 14) && t1 != 0
-    || op == 8
-    || op == 41
-    || op == 43
-    || op == 49
-    || op == 1
-    || op == 3
-    || op >= 22 && op <= 34
-    || op == 48 && u0_t != 0
-    || (op == 36 || op == 37 || op == 38 || op == 44) && arg_t != 0
-    || (op == 40 || op == 42) && c_sec
-    || op == 46 && u0_t == 0
-    || op == 50 && pend - ret_excl != 0
-    || op == 42 && pend != 0
+    || ir_op_is_shift(op) && t1 != 0
+    || op == IR_SDIV
+    || op == IR_CALL_INDIRECT
+    || op == IR_TAIL_CALL_INDIRECT
+    || op == IR_SWITCH
+    || op == IR_CONST_F64
+    || op == IR_FPARAM
+    || ir_op_is_fp_op(op)
+    || op == IR_BR_IF && u0_t != 0
+    || (op == IR_LOAD_OFF || op == IR_STORE_OFF || op == IR_LOAD_IDX || op == IR_RC_OP) && arg_t != 0
+    || (op == IR_CALL_DIRECT || op == IR_TAIL_CALL_DIRECT) && c_sec
+    || op == IR_WIPE && u0_t == 0
+    || op == IR_RET && pend - ret_excl != 0
+    || op == IR_TAIL_CALL_DIRECT && pend != 0
 }
 
 local bit_add(bit: [int], nb: int, idx: int, delta: int) -> [int] = loop {
@@ -294,11 +349,15 @@ local step_cs_dom_blk(
     u2 = gi(a2, i, -1);
     u0_t = if u0 >= 0 && u0 < n then gi(taint, u0, 0) else 0;
     u0_unw = u0 >= 0 && u0 < n && u0_t != 0 && gi(s.wp, u0, 0) == 0;
-    wipe_new = op == 46 && u0_unw;
+    wipe_new = op == IR_WIPE && u0_unw;
     if cs_inst_violates(op, im, u0, u1, u2, call_args, taint, s.wp, s.pend, u0_t, u0_unw) {
       s' = s with { ok = false };
     } else {
-      prod = !(op == 37 || op == 42 || op == 43 || op >= 47 || op == 44 && (im == 0 || im == 1));
+      prod = !(op == IR_STORE_OFF
+        || op == IR_TAIL_CALL_DIRECT
+        || op == IR_TAIL_CALL_INDIRECT
+        || op >= IR_JMP
+        || op == IR_RC_OP && (im == IR_RC_INC || im == IR_RC_DEC));
       def_sec = gi(taint, i, 0) != 0 && prod;
       np = s.pend + (if def_sec then 1 else 0) - (if wipe_new then 1 else 0);
       ub1 = if def_sec then bit_add(s.u_bit, nb, dep_b, 1) else s.u_bit;
@@ -314,7 +373,7 @@ local step_cs_dom_blk(
       cb2 = if cross then bit_add(s.cw_bit, nb, dep_u0, 1) else s.cw_bit;
       cu2 = if cross then stk_push(s.cw_u, s.cw_t, dep_u0) else s.cw_u;
       ct2 = s.cw_t + (if cross then 1 else 0);
-      e_ok = if op == 47 { cs_edge_ok(cd, ub2, cb2, b, dep_b, u0) } else if op == 48 {
+      e_ok = if op == IR_JMP { cs_edge_ok(cd, ub2, cb2, b, dep_b, u0) } else if op == IR_BR_IF {
         cs_edge_ok(cd, ub2, cb2, b, dep_b, u1) && cs_edge_ok(cd, ub2, cb2, b, dep_b, u2)
       } else { true };
       s' = CsWalkSt(

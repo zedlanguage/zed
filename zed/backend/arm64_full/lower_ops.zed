@@ -2,169 +2,196 @@
 //! NEON/crypto intrinsics, memory/RC, AAPCS64 call/tail-call sequences, and parallel phi move emission
 //! (`PortCaps = []`).
 
+import consts.{
+  A64_ADD_IMM_SHIFT12,
+  A64_ARG_REG_COUNT,
+  A64_CALLEE_SAVED_LO,
+  A64_DIT_DISABLE,
+  A64_DIT_ENABLE,
+  A64_FP_SCRATCH0,
+  A64_FP_SCRATCH1,
+  A64_FP_SCRATCH2,
+  A64_HW_SHIFT_16,
+  A64_HW_SHIFT_32,
+  A64_HW_SHIFT_48,
+  A64_IMM12_MASK,
+  A64_OP_ADD_IMM,
+  A64_OP_EOR_REG,
+  A64_OP_FMOV_DD,
+  A64_OP_LDP_OFF,
+  A64_OP_LDP_POST,
+  A64_OP_LDR_D_UOFF,
+  A64_OP_LDR_UOFF,
+  A64_OP_MOVK,
+  A64_OP_MOVN,
+  A64_OP_MOVZ,
+  A64_OP_MSR_DIT,
+  A64_OP_ORR_REG,
+  A64_OP_RET,
+  A64_OP_STP_OFF,
+  A64_OP_STP_PRE,
+  A64_OP_STR_D_UOFF,
+  A64_OP_STR_UOFF,
+  A64_OP_SUB_IMM,
+  A64_REG_FP,
+  A64_REG_LR,
+  A64_REG_SP,
+  A64_REG_X16,
+  A64_REG_X17,
+  A64_REG_X18,
+  A64_REG_X8,
+  A64_REG_ZR,
+  A64_SIMD_CALLEE_LO,
+  A64_STP_OFF_MAX_IMM,
+  A64_STP_PRE_MAX_FRAME,
+  A64_WORD_BYTES,
+};
+
 import encode.{ArmInst, encode_inst, mk_inst};
 
 import ir.{IrFunc, ir_op_is_fp_dst, rt_sym_alloc, rt_sym_closure_new, rt_sym_rc_dec, rt_sym_rc_inc};
 
-import isa_tiers.{cond_eq, cond_ge, cond_gt, cond_le, cond_lt, cond_mi, cond_ne, gi};
+import ir_consts.{
+  IR_BITCAST_I2F,
+  IR_FABS,
+  IR_FADD,
+  IR_FCMP_EQ,
+  IR_FCMP_LT,
+  IR_FDIV,
+  IR_FMADD,
+  IR_FSQRT,
+  IR_INTRIN_PMULL,
+  IR_ITOF,
+  IR_NEG,
+  IR_RC_ALLOC,
+  IR_RC_DEC,
+  IR_RC_INC,
+  IR_SELECT,
+  LOC_SPILL_BASE,
+};
+
+import isa_tiers.{gi};
+
+import lower_alu.{emit_fp_op_body, emit_int_alu_body, emit_intrin_body};
 
 import phi_moves.{resolve_parallel_moves};
 
 import regalloc.{RegAllocResult};
 
+local A64_IMM16_MASK: int = 65535;
+
 /// Encodes [inst] and appends the 32-bit machine word to [ws].
-///
-/// ## Params
-/// - [ws]: Current instruction word buffer.
-/// - [inst]: Structured `ArmInst` to encode.
-///
-/// ## Returns
-/// Extended instruction word buffer.
 emit_w(ws: [int], inst: ArmInst) -> [int] = ws.push(encode_inst(inst));
 
 /// Materializes an arbitrary 64-bit signed or unsigned integer [imm] into GPR [rd].
-///
-/// Uses single-instruction `MOVN` for small negative constants (`-65536..-1`) and minimal `MOVZ` + `MOVK`
-/// sequences for all other 64-bit bit patterns.
-///
-/// ## Params
-/// - [ws]: Instruction word buffer.
-/// - [rd]: Destination GPR (`0..=30`).
-/// - [imm]: 64-bit immediate value.
-///
-/// ## Returns
-/// Extended instruction word buffer.
 emit_mov_imm64(ws: [int], rd: int, imm: int) -> [int] {
-  c0 = bitAnd(imm, 65535);
-  c1 = bitAnd(shr(imm, 16), 65535);
-  c2 = bitAnd(shr(imm, 32), 65535);
-  c3 = bitAnd(shr(imm, 48), 65535);
-  if imm < 0 && c1 == 65535 && c2 == 65535 && c3 == 65535 {
-    emit_w(ws, mk_inst(25, rd, 0, 0, 0, bitXor(c0, 65535), 0, 0))
+  c0 = bitAnd(imm, A64_IMM16_MASK);
+  c1 = bitAnd(shr(imm, A64_HW_SHIFT_16), A64_IMM16_MASK);
+  c2 = bitAnd(shr(imm, A64_HW_SHIFT_32), A64_IMM16_MASK);
+  c3 = bitAnd(shr(imm, A64_HW_SHIFT_48), A64_IMM16_MASK);
+  if imm < 0 && c1 == A64_IMM16_MASK && c2 == A64_IMM16_MASK && c3 == A64_IMM16_MASK {
+    emit_w(ws, mk_inst(A64_OP_MOVN, rd, 0, 0, 0, bitXor(c0, A64_IMM16_MASK), 0, 0))
   } else {
-    w0 = emit_w(ws, mk_inst(23, rd, 0, 0, 0, c0, 0, 0));
-    w1 = if c1 != 0 then emit_w(w0, mk_inst(24, rd, 0, 0, 0, c1, 0, 16)) else w0;
-    w2 = if c2 != 0 then emit_w(w1, mk_inst(24, rd, 0, 0, 0, c2, 0, 32)) else w1;
-    if c3 != 0 then emit_w(w2, mk_inst(24, rd, 0, 0, 0, c3, 0, 48)) else w2
+    w0 = emit_w(ws, mk_inst(A64_OP_MOVZ, rd, 0, 0, 0, c0, 0, 0));
+    w1 = if c1 != 0 then emit_w(w0, mk_inst(A64_OP_MOVK, rd, 0, 0, 0, c1, 0, A64_HW_SHIFT_16)) else w0;
+    w2 = if c2 != 0 then emit_w(w1, mk_inst(A64_OP_MOVK, rd, 0, 0, 0, c2, 0, A64_HW_SHIFT_32)) else w1;
+    if c3 != 0 then emit_w(w2, mk_inst(A64_OP_MOVK, rd, 0, 0, 0, c3, 0, A64_HW_SHIFT_48)) else w2
   }
 }
 
 /// Emits `ADD`/`SUB` `sp, sp, #bytes` supporting arbitrary 24-bit stack adjustments.
 local emit_sp_adjust(ws: [int], is_sub: bool, bytes: int) -> [int] {
-  op = if is_sub then 1 else 0;
-  hi = bitAnd(shr(bytes, 12), 4095);
-  lo = bitAnd(bytes, 4095);
-  w1 = if hi > 0 then emit_w(ws, mk_inst(op, 31, 31, 0, 0, hi, 0, 12)) else ws;
-  if lo > 0 then emit_w(w1, mk_inst(op, 31, 31, 0, 0, lo, 0, 0)) else w1
+  op = if is_sub then A64_OP_SUB_IMM else A64_OP_ADD_IMM;
+  hi = bitAnd(shr(bytes, A64_ADD_IMM_SHIFT12), A64_IMM12_MASK);
+  lo = bitAnd(bytes, A64_IMM12_MASK);
+  w1 = if hi > 0 then emit_w(
+    ws,
+    mk_inst(op, A64_REG_SP, A64_REG_SP, 0, 0, hi, 0, A64_ADD_IMM_SHIFT12),
+  ) else ws;
+  if lo > 0 then emit_w(w1, mk_inst(op, A64_REG_SP, A64_REG_SP, 0, 0, lo, 0, 0)) else w1
 }
 
 /// Emits `ADD rd, sp, #bytes` supporting arbitrary 24-bit non-negative frame offsets.
 local emit_add_sp_imm(ws: [int], rd: int, bytes: int) -> [int] {
-  hi = bitAnd(shr(bytes, 12), 4095);
-  lo = bitAnd(bytes, 4095);
-  if hi == 0 { emit_w(ws, mk_inst(0, rd, 31, 0, 0, lo, 0, 0)) } else {
-    w1 = emit_w(ws, mk_inst(0, rd, 31, 0, 0, hi, 0, 12));
-    if lo > 0 then emit_w(w1, mk_inst(0, rd, rd, 0, 0, lo, 0, 0)) else w1
+  hi = bitAnd(shr(bytes, A64_ADD_IMM_SHIFT12), A64_IMM12_MASK);
+  lo = bitAnd(bytes, A64_IMM12_MASK);
+  if hi == 0 { emit_w(ws, mk_inst(A64_OP_ADD_IMM, rd, A64_REG_SP, 0, 0, lo, 0, 0)) } else {
+    w1 = emit_w(ws, mk_inst(A64_OP_ADD_IMM, rd, A64_REG_SP, 0, 0, hi, 0, A64_ADD_IMM_SHIFT12));
+    if lo > 0 then emit_w(w1, mk_inst(A64_OP_ADD_IMM, rd, rd, 0, 0, lo, 0, 0)) else w1
   }
 }
 
 /// Loads SSA vreg [vid] into physical register [dst_reg] (`GPR` or `D`-reg).
-///
-/// ## Params
-/// - [ws]: Instruction word buffer.
-/// - [ra]: Register allocation result.
-/// - [vid]: SSA vreg index.
-/// - [dst_reg]: Target physical register (`0..=31`).
-///
-/// ## Returns
-/// Extended instruction word buffer.
 emit_load_vreg(ws: [int], ra: RegAllocResult, vid: int, dst_reg: int) -> [int] {
   phys = gi(ra.vreg_phys, vid, -1);
   is_fp = gi(ra.vreg_is_fp, vid, 0) != 0;
   if phys >= 0 {
-    if phys == dst_reg { ws } else if is_fp { emit_w(ws, mk_inst(45, dst_reg, phys, 0, 0, 0, 0, 0)) } else {
-      emit_w(ws, mk_inst(16, dst_reg, 31, phys, 0, 0, 0, 0))
-    }
+    if phys == dst_reg { ws } else if is_fp {
+      emit_w(ws, mk_inst(A64_OP_FMOV_DD, dst_reg, phys, 0, 0, 0, 0, 0))
+    } else { emit_w(ws, mk_inst(A64_OP_ORR_REG, dst_reg, A64_REG_ZR, phys, 0, 0, 0, 0)) }
   } else {
-    off = ra.spill_base_off + gi(ra.vreg_spill, vid, 0) * 8;
-    op = if is_fp then 52 else 28;
-    emit_w(ws, mk_inst(op, dst_reg, 31, 0, 0, off, 0, 0))
+    off = ra.spill_base_off + gi(ra.vreg_spill, vid, 0) * A64_WORD_BYTES;
+    op = if is_fp then A64_OP_LDR_D_UOFF else A64_OP_LDR_UOFF;
+    emit_w(ws, mk_inst(op, dst_reg, A64_REG_SP, 0, 0, off, 0, 0))
   }
 }
 
 /// Stores physical register [src_reg] into SSA vreg [vid]'s assigned register or spill slot.
-///
-/// ## Params
-/// - [ws]: Instruction word buffer.
-/// - [ra]: Register allocation result.
-/// - [vid]: Destination SSA vreg index.
-/// - [src_reg]: Source physical register (`0..=31`).
-///
-/// ## Returns
-/// Extended instruction word buffer.
 emit_store_vreg(ws: [int], ra: RegAllocResult, vid: int, src_reg: int) -> [int] {
   phys = gi(ra.vreg_phys, vid, -1);
   is_fp = gi(ra.vreg_is_fp, vid, 0) != 0;
   if phys >= 0 {
-    if phys == src_reg { ws } else if is_fp { emit_w(ws, mk_inst(45, phys, src_reg, 0, 0, 0, 0, 0)) } else {
-      emit_w(ws, mk_inst(16, phys, 31, src_reg, 0, 0, 0, 0))
-    }
+    if phys == src_reg { ws } else if is_fp {
+      emit_w(ws, mk_inst(A64_OP_FMOV_DD, phys, src_reg, 0, 0, 0, 0, 0))
+    } else { emit_w(ws, mk_inst(A64_OP_ORR_REG, phys, A64_REG_ZR, src_reg, 0, 0, 0, 0)) }
   } else {
-    off = ra.spill_base_off + gi(ra.vreg_spill, vid, 0) * 8;
-    op = if is_fp then 53 else 29;
-    emit_w(ws, mk_inst(op, src_reg, 31, 0, 0, off, 0, 0))
+    off = ra.spill_base_off + gi(ra.vreg_spill, vid, 0) * A64_WORD_BYTES;
+    op = if is_fp then A64_OP_STR_D_UOFF else A64_OP_STR_UOFF;
+    emit_w(ws, mk_inst(op, src_reg, A64_REG_SP, 0, 0, off, 0, 0))
   }
 }
 
 /// Emits the 16-byte-aligned AAPCS64 function prologue (`STP`/`ADD x29`, callee saves, `MSR DIT, #1`).
-///
-/// ## Params
-/// - [ws]: Instruction word buffer.
-/// - [ra]: Frame and callee-save layout.
-/// - [cryptosafe]: Emits `MSR DIT, #1` when `true`.
-///
-/// ## Returns
-/// Extended instruction word buffer.
 emit_prologue(ws: [int], ra: RegAllocResult, cryptosafe: bool) -> [int] {
-  w0 = if ra.fp_lr_off == 0 && ra.frame_bytes <= 496 {
-    w_stp = emit_w(ws, mk_inst(34, 29, 31, 0, 30, 0 - ra.frame_bytes, 0, 0));
-    emit_w(w_stp, mk_inst(0, 29, 31, 0, 0, 0, 0, 0))
+  w0 = if ra.fp_lr_off == 0 && ra.frame_bytes <= A64_STP_PRE_MAX_FRAME {
+    w_stp = emit_w(
+      ws,
+      mk_inst(A64_OP_STP_PRE, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, 0 - ra.frame_bytes, 0, 0),
+    );
+    emit_w(w_stp, mk_inst(A64_OP_ADD_IMM, A64_REG_FP, A64_REG_SP, 0, 0, 0, 0, 0))
   } else {
     w_sub = emit_sp_adjust(ws, true, ra.frame_bytes);
-    w_fp = if ra.fp_lr_off <= 504 { emit_w(w_sub, mk_inst(36, 29, 31, 0, 30, ra.fp_lr_off, 0, 0)) } else {
-      w_a = emit_w(w_sub, mk_inst(29, 29, 31, 0, 0, ra.fp_lr_off, 0, 0));
-      emit_w(w_a, mk_inst(29, 30, 31, 0, 0, ra.fp_lr_off + 8, 0, 0))
+    w_fp = if ra.fp_lr_off <= A64_STP_OFF_MAX_IMM {
+      emit_w(w_sub, mk_inst(A64_OP_STP_OFF, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, ra.fp_lr_off, 0, 0))
+    } else {
+      w_a = emit_w(w_sub, mk_inst(A64_OP_STR_UOFF, A64_REG_FP, A64_REG_SP, 0, 0, ra.fp_lr_off, 0, 0));
+      emit_w(w_a, mk_inst(A64_OP_STR_UOFF, A64_REG_LR, A64_REG_SP, 0, 0, ra.fp_lr_off + A64_WORD_BYTES, 0, 0))
     };
-    emit_add_sp_imm(w_fp, 29, ra.fp_lr_off)
+    emit_add_sp_imm(w_fp, A64_REG_FP, ra.fp_lr_off)
   };
   w1 = loop k {
     initial .out = w0;
     while k < ra.callee_gprs.len;
-    r = gi(ra.callee_gprs, k, 19);
-    out' = emit_w(out, mk_inst(29, r, 31, 0, 0, ra.save_gpr_off + k * 8, 0, 0));
+    r = gi(ra.callee_gprs, k, A64_CALLEE_SAVED_LO);
+    out' = emit_w(
+      out,
+      mk_inst(A64_OP_STR_UOFF, r, A64_REG_SP, 0, 0, ra.save_gpr_off + k * A64_WORD_BYTES, 0, 0),
+    );
   }.out;
   w2 = loop k {
     initial .out = w1;
     while k < ra.callee_fps.len;
-    r = gi(ra.callee_fps, k, 8);
-    out' = emit_w(out, mk_inst(53, r, 31, 0, 0, ra.save_fp_off + k * 8, 0, 0));
+    r = gi(ra.callee_fps, k, A64_SIMD_CALLEE_LO);
+    out' = emit_w(
+      out,
+      mk_inst(A64_OP_STR_D_UOFF, r, A64_REG_SP, 0, 0, ra.save_fp_off + k * A64_WORD_BYTES, 0, 0),
+    );
   }.out;
-  if cryptosafe then emit_w(w2, mk_inst(74, 0, 0, 0, 0, 1, 0, 0)) else w2
+  if cryptosafe then emit_w(w2, mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, A64_DIT_ENABLE, 0, 0)) else w2
 }
 
 /// Emits the AAPCS64 epilogue preserving the first [keep_gprs] argument/return registers (`x0..x{keep-1}`),
 /// optionally scrubbing `x16` when [scrub_x16] is `true`.
-///
-/// ## Params
-/// - [ws]: Instruction word buffer.
-/// - [ra]: Frame and callee-save layout.
-/// - [cryptosafe]: Emits spill zeroization, scratch scrub, and `MSR DIT, #0` when `true`.
-/// - [with_ret]: Appends `RET x30` when `true` (omitted before tail-call `B`/`BR`).
-/// - [keep_gprs]: Count of low GPRs `x0..x{keep_gprs-1}` to preserve across `@cryptosafe` scrubbing.
-/// - [scrub_x16]: Also zeroes `x16` when `true` (false only for indirect tail-call `BR x16`).
-///
-/// ## Returns
-/// Extended instruction word buffer.
 emit_epilogue_ex(
   ws: [int],
   ra: RegAllocResult,
@@ -177,52 +204,57 @@ emit_epilogue_ex(
     w_sp = loop s {
       initial .out = ws;
       while s < ra.spill_slots;
-      out' = emit_w(out, mk_inst(29, 31, 31, 0, 0, ra.spill_base_off + s * 8, 0, 0));
+      out' = emit_w(
+        out,
+        mk_inst(A64_OP_STR_UOFF, A64_REG_ZR, A64_REG_SP, 0, 0, ra.spill_base_off + s * A64_WORD_BYTES, 0, 0),
+      );
     }.out;
     w_sc = loop r {
       initial .out = w_sp;
-      while r < 18;
-      if r >= keep_gprs && r != 16 {
-        out' = emit_w(out, mk_inst(17, r, r, r, 0, 0, 0, 0));
+      while r < A64_REG_X18;
+      if r >= keep_gprs && r != A64_REG_X16 {
+        out' = emit_w(out, mk_inst(A64_OP_EOR_REG, r, r, r, 0, 0, 0, 0));
       };
     }.out;
-    w_sc2 = if scrub_x16 then emit_w(w_sc, mk_inst(17, 16, 16, 16, 0, 0, 0, 0)) else w_sc;
-    emit_w(w_sc2, mk_inst(74, 0, 0, 0, 0, 0, 0, 0))
+    w_sc2 = if scrub_x16 then emit_w(
+      w_sc,
+      mk_inst(A64_OP_EOR_REG, A64_REG_X16, A64_REG_X16, A64_REG_X16, 0, 0, 0, 0),
+    ) else w_sc;
+    emit_w(w_sc2, mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, A64_DIT_DISABLE, 0, 0))
   } else { ws };
   w1 = loop k {
     initial .out = w0;
     while k < ra.callee_fps.len;
-    r = gi(ra.callee_fps, k, 8);
-    out' = emit_w(out, mk_inst(52, r, 31, 0, 0, ra.save_fp_off + k * 8, 0, 0));
+    r = gi(ra.callee_fps, k, A64_SIMD_CALLEE_LO);
+    out' = emit_w(
+      out,
+      mk_inst(A64_OP_LDR_D_UOFF, r, A64_REG_SP, 0, 0, ra.save_fp_off + k * A64_WORD_BYTES, 0, 0),
+    );
   }.out;
   w2 = loop k {
     initial .out = w1;
     while k < ra.callee_gprs.len;
-    r = gi(ra.callee_gprs, k, 19);
-    out' = emit_w(out, mk_inst(28, r, 31, 0, 0, ra.save_gpr_off + k * 8, 0, 0));
+    r = gi(ra.callee_gprs, k, A64_CALLEE_SAVED_LO);
+    out' = emit_w(
+      out,
+      mk_inst(A64_OP_LDR_UOFF, r, A64_REG_SP, 0, 0, ra.save_gpr_off + k * A64_WORD_BYTES, 0, 0),
+    );
   }.out;
-  w3 = if ra.fp_lr_off == 0 && ra.frame_bytes <= 496 {
-    emit_w(w2, mk_inst(35, 29, 31, 0, 30, ra.frame_bytes, 0, 0))
+  w3 = if ra.fp_lr_off == 0 && ra.frame_bytes <= A64_STP_PRE_MAX_FRAME {
+    emit_w(w2, mk_inst(A64_OP_LDP_POST, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, ra.frame_bytes, 0, 0))
   } else {
-    w_fp = if ra.fp_lr_off <= 504 { emit_w(w2, mk_inst(37, 29, 31, 0, 30, ra.fp_lr_off, 0, 0)) } else {
-      w_a = emit_w(w2, mk_inst(28, 29, 31, 0, 0, ra.fp_lr_off, 0, 0));
-      emit_w(w_a, mk_inst(28, 30, 31, 0, 0, ra.fp_lr_off + 8, 0, 0))
+    w_fp = if ra.fp_lr_off <= A64_STP_OFF_MAX_IMM {
+      emit_w(w2, mk_inst(A64_OP_LDP_OFF, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, ra.fp_lr_off, 0, 0))
+    } else {
+      w_a = emit_w(w2, mk_inst(A64_OP_LDR_UOFF, A64_REG_FP, A64_REG_SP, 0, 0, ra.fp_lr_off, 0, 0));
+      emit_w(w_a, mk_inst(A64_OP_LDR_UOFF, A64_REG_LR, A64_REG_SP, 0, 0, ra.fp_lr_off + A64_WORD_BYTES, 0, 0))
     };
     emit_sp_adjust(w_fp, false, ra.frame_bytes)
   };
-  if with_ret then emit_w(w3, mk_inst(72, 0, 30, 0, 0, 0, 0, 0)) else w3
+  if with_ret then emit_w(w3, mk_inst(A64_OP_RET, 0, A64_REG_LR, 0, 0, 0, 0, 0)) else w3
 }
 
 /// Emits the AAPCS64 epilogue preserving `x0` (return scalar), with optional `RET`.
-///
-/// ## Params
-/// - [ws]: Instruction word buffer.
-/// - [ra]: Frame and callee-save layout.
-/// - [cryptosafe]: Emits spill zeroization, scratch scrub, and `MSR DIT, #0` when `true`.
-/// - [with_ret]: Appends `RET x30` when `true`.
-///
-/// ## Returns
-/// Extended instruction word buffer.
 emit_epilogue(ws: [int], ra: RegAllocResult, cryptosafe: bool, with_ret: bool) -> [int] = emit_epilogue_ex(
   ws,
   ra,
@@ -232,159 +264,47 @@ emit_epilogue(ws: [int], ra: RegAllocResult, cryptosafe: bool, with_ret: bool) -
   with_ret,
 );
 
-/// Emits the computed 10-word trap guard before `SDIV x16, x16, x17` (`divByZero` + `i64::MIN / -1`).
-local emit_div_guard(ws: [int]) -> [int] {
-  w0 = emit_w(ws, mk_inst(69, 17, 0, 0, 0, 12, 0, 0));
-  w1 = emit_w(w0, mk_inst(23, 0, 0, 0, 0, 101, 0, 0));
-  w2 = emit_w(w1, mk_inst(73, 0, 0, 0, 0, 101, 0, 0));
-  w3 = emit_w(w2, mk_inst(2, 8, 17, 0, 0, 1, 0, 0));
-  w4 = emit_w(w3, mk_inst(67, 0, 0, 0, 0, 24, cond_ne(), 0));
-  w5 = emit_w(w4, mk_inst(23, 8, 0, 0, 0, 32768, 0, 48));
-  w6 = emit_w(w5, mk_inst(9, 31, 16, 8, 0, 0, 0, 0));
-  w7 = emit_w(w6, mk_inst(67, 0, 0, 0, 0, 12, cond_ne(), 0));
-  w8 = emit_w(w7, mk_inst(23, 0, 0, 0, 0, 102, 0, 0));
-  emit_w(w8, mk_inst(73, 0, 0, 0, 0, 102, 0, 0))
-}
-
-/// Lowers 64-bit integer ALU, bitwise, shifts, negate, comparisons, and branchless `CSEL` (`op 5..=21`).
-///
-/// ## Params
-/// - [ws]: Instruction word buffer.
-/// - [ra]: Register allocation result.
-/// - [vid]: Result SSA vreg index.
-/// - [op]: IR opcode (`5..=21`).
-/// - [u0]: First operand vreg.
-/// - [u1]: Second operand vreg.
-/// - [u2]: Third operand vreg (used by `IR_SELECT`).
-///
-/// ## Returns
-/// Extended instruction word buffer.
+/// Lowers 64-bit integer ALU, bitwise, shifts, negate, comparisons, and branchless `CSEL`.
 emit_int_alu(ws: [int], ra: RegAllocResult, vid: int, op: int, u0: int, u1: int, u2: int) -> [int] {
-  if op == 15 {
-    w0 = emit_load_vreg(ws, ra, u0, 16);
-    emit_store_vreg(emit_w(w0, mk_inst(10, 16, 31, 16, 0, 0, 0, 0)), ra, vid, 16)
-  } else if op == 21 {
-    w0 = emit_load_vreg(emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, u1, 17), ra, u2, 8);
-    w1 = emit_w(w0, mk_inst(4, 31, 16, 0, 0, 0, 0, 0));
-    w2 = emit_w(w1, mk_inst(21, 16, 17, 8, 0, 0, cond_ne(), 0));
-    emit_store_vreg(w2, ra, vid, 16)
-  } else if op >= 16 && op <= 20 {
-    w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, u1, 17);
-    cc = if op == 16 then cond_eq() else if op == 17 then cond_ne() else if op == 18 then cond_lt() else if op
-      == 19 then cond_le() else cond_gt();
-    w1 = emit_w(emit_w(w0, mk_inst(9, 31, 16, 17, 0, 0, 0, 0)), mk_inst(22, 16, 0, 0, 0, 0, cc, 0));
-    emit_store_vreg(w1, ra, vid, 16)
-  } else {
-    w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 16), ra, u1, 17);
-    w1 = if op == 8 then emit_w(emit_div_guard(w0), mk_inst(13, 16, 16, 17, 0, 0, 0, 0)) else if op
-      == 5 then emit_w(w0, mk_inst(5, 16, 16, 17, 0, 0, 0, 0)) else if op == 6 then emit_w(
-      w0,
-      mk_inst(6, 16, 16, 17, 0, 0, 0, 0),
-    ) else if op == 7 then emit_w(w0, mk_inst(11, 16, 16, 17, 31, 0, 0, 0)) else if op == 9 then emit_w(
-      w0,
-      mk_inst(15, 16, 16, 17, 0, 0, 0, 0),
-    ) else if op == 10 then emit_w(w0, mk_inst(16, 16, 16, 17, 0, 0, 0, 0)) else if op == 11 then emit_w(
-      w0,
-      mk_inst(17, 16, 16, 17, 0, 0, 0, 0),
-    ) else if op == 12 then emit_w(w0, mk_inst(18, 16, 16, 17, 0, 0, 0, 0)) else if op == 13 then emit_w(
-      w0,
-      mk_inst(19, 16, 16, 17, 0, 0, 0, 0),
-    ) else emit_w(w0, mk_inst(20, 16, 16, 17, 0, 0, 0, 0));
-    emit_store_vreg(w1, ra, vid, 16)
-  }
+  w0 = if op == IR_NEG { emit_load_vreg(ws, ra, u0, A64_REG_X16) } else if op == IR_SELECT {
+    emit_load_vreg(
+      emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG_X16), ra, u1, A64_REG_X17),
+      ra,
+      u2,
+      A64_REG_X8,
+    )
+  } else { emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG_X16), ra, u1, A64_REG_X17) };
+  emit_store_vreg(emit_int_alu_body(w0, op), ra, vid, A64_REG_X16)
 }
 
-/// Lowers scalar `f64` floating-point arithmetic, `FSQRT`/`FMADD`/`FABS`, `FCMP`, and `X<->D` ops
-/// (`22..=34`).
-///
-/// ## Params
-/// - [ws]: Instruction word buffer.
-/// - [ra]: Register allocation result.
-/// - [vid]: Result SSA vreg index.
-/// - [op]: IR opcode (`22..=34`).
-/// - [u0]: First operand vreg.
-/// - [u1]: Second operand vreg.
-/// - [u2]: Third operand vreg (used by `IR_FMADD`).
-///
-/// ## Returns
-/// Extended instruction word buffer.
+/// Lowers scalar `f64` floating-point arithmetic, `FSQRT`/`FMADD`/`FABS`, `FCMP`, and `X<->D` ops.
 emit_fp_op(ws: [int], ra: RegAllocResult, vid: int, op: int, u0: int, u1: int, u2: int) -> [int] {
-  if op >= 22 && op <= 25 {
-    w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 29), ra, u1, 30);
-    w1 = emit_w(w0, mk_inst(38 + (op - 22), 29, 29, 30, 0, 0, 0, 0));
-    emit_store_vreg(w1, ra, vid, 29)
-  } else if op == 26 || op == 28 {
-    w0 = emit_load_vreg(ws, ra, u0, 29);
-    a_op = if op == 26 then 42 else 43;
-    emit_store_vreg(emit_w(w0, mk_inst(a_op, 29, 29, 0, 0, 0, 0, 0)), ra, vid, 29)
-  } else if op == 27 {
-    w0 = emit_load_vreg(emit_load_vreg(emit_load_vreg(ws, ra, u0, 29), ra, u1, 30), ra, u2, 31);
-    emit_store_vreg(emit_w(w0, mk_inst(46, 29, 29, 30, 31, 0, 0, 0)), ra, vid, 29)
-  } else if op == 29 || op == 30 {
-    w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, 29), ra, u1, 30);
-    cc = if op == 29 then cond_mi() else cond_eq();
-    w1 = emit_w(emit_w(w0, mk_inst(47, 0, 29, 30, 0, 0, 0, 0)), mk_inst(22, 16, 0, 0, 0, 0, cc, 0));
-    emit_store_vreg(w1, ra, vid, 16)
-  } else if op == 31 || op == 33 {
-    w0 = emit_load_vreg(ws, ra, u0, 16);
-    a_op = if op == 31 then 48 else 50;
-    emit_store_vreg(emit_w(w0, mk_inst(a_op, 29, 16, 0, 0, 0, 0, 0)), ra, vid, 29)
-  } else {
-    w0 = emit_load_vreg(ws, ra, u0, 29);
-    a_op = if op == 32 then 49 else 51;
-    emit_store_vreg(emit_w(w0, mk_inst(a_op, 16, 29, 0, 0, 0, 0, 0)), ra, vid, 16)
-  }
+  w0 = if op >= IR_FADD && op <= IR_FDIV || op == IR_FCMP_LT || op == IR_FCMP_EQ {
+    emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_FP_SCRATCH0), ra, u1, A64_FP_SCRATCH1)
+  } else if op == IR_FMADD {
+    emit_load_vreg(
+      emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_FP_SCRATCH0), ra, u1, A64_FP_SCRATCH1),
+      ra,
+      u2,
+      A64_FP_SCRATCH2,
+    )
+  } else if op == IR_ITOF || op == IR_BITCAST_I2F { emit_load_vreg(ws, ra, u0, A64_REG_X16) } else {
+    emit_load_vreg(ws, ra, u0, A64_FP_SCRATCH0)
+  };
+  dst_reg = if op >= IR_FADD && op <= IR_FABS
+    || op == IR_ITOF
+    || op == IR_BITCAST_I2F then A64_FP_SCRATCH0 else A64_REG_X16;
+  emit_store_vreg(emit_fp_op_body(w0, op), ra, vid, dst_reg)
 }
 
-/// Lowers hardware bitwise, NEON, and ARMv8 Crypto intrinsics (`IR_INTRIN`, `op == 35`).
-///
-/// ## Params
-/// - [ws]: Instruction word buffer.
-/// - [ra]: Register allocation result.
-/// - [vid]: Result SSA vreg index.
-/// - [id]: Intrinsic ID (`0=POPCNT, 1=CLZ, 2=CTZ, 3=BSWAP, 4=PMULL, 5=SDOT, 6=TBL`).
-/// - [u0]: First operand vreg.
-/// - [u1]: Second operand vreg (for binary vector intrinsics).
-///
-/// ## Returns
-/// Extended instruction word buffer.
+/// Lowers hardware bitwise, NEON, and ARMv8 Crypto intrinsics (`IR_INTRIN`).
 emit_intrin_op(ws: [int], ra: RegAllocResult, vid: int, id: int, u0: int, u1: int) -> [int] {
-  w0 = emit_load_vreg(ws, ra, u0, 16);
-  w1 = if id == 0 {
-    // `POPCNT`: `FMOV d31, x16; CNT v31.8b, v31.8b; ADDV b31, v31.8b; UMOV w16, v31.b[0]`
-    a = emit_w(w0, mk_inst(50, 31, 16, 0, 0, 0, 0, 0));
-    b = emit_w(a, mk_inst(59, 31, 31, 0, 0, 0, 0, 0));
-    c = emit_w(b, mk_inst(60, 31, 31, 0, 0, 0, 0, 0));
-    emit_w(c, mk_inst(61, 16, 31, 0, 0, 0, 0, 0))
-  } else if id == 1 { emit_w(w0, mk_inst(56, 16, 16, 0, 0, 0, 0, 0)) } else if id == 2 {
-    emit_w(emit_w(w0, mk_inst(57, 16, 16, 0, 0, 0, 0, 0)), mk_inst(56, 16, 16, 0, 0, 0, 0, 0))
-  } else if id == 3 { emit_w(w0, mk_inst(58, 16, 16, 0, 0, 0, 0, 0)) } else {
-    // Binary vector op (`4=PMULL, 5=SDOT, 6=TBL`): `SDOT` zeroes accumulator `d29` first.
-    a = emit_load_vreg(w0, ra, u1, 17);
-    if id == 5 {
-      b0 = emit_w(a, mk_inst(50, 29, 31, 0, 0, 0, 0, 0));
-      b1 = emit_w(emit_w(b0, mk_inst(50, 30, 16, 0, 0, 0, 0, 0)), mk_inst(50, 31, 17, 0, 0, 0, 0, 0));
-      emit_w(emit_w(b1, mk_inst(63, 29, 30, 31, 0, 0, 0, 0)), mk_inst(51, 16, 29, 0, 0, 0, 0, 0))
-    } else {
-      b = emit_w(emit_w(a, mk_inst(50, 29, 16, 0, 0, 0, 0, 0)), mk_inst(50, 30, 17, 0, 0, 0, 0, 0));
-      v_op = if id == 4 then 64 else 62;
-      emit_w(emit_w(b, mk_inst(v_op, 29, 29, 30, 0, 0, 0, 0)), mk_inst(51, 16, 29, 0, 0, 0, 0, 0))
-    }
-  };
-  emit_store_vreg(w1, ra, vid, 16)
+  w0 = emit_load_vreg(ws, ra, u0, A64_REG_X16);
+  w1 = if id >= IR_INTRIN_PMULL then emit_load_vreg(w0, ra, u1, A64_REG_X17) else w0;
+  emit_store_vreg(emit_intrin_body(w1, id), ra, vid, A64_REG_X16)
 }
 
 /// Marshals AAPCS64 call arguments (`x0..x7`, `d0..d7`, and `[sp + (k-8)*8]` stack args).
-///
-/// ## Params
-/// - [ws]: Instruction word buffer.
-/// - [fn]: Source `IrFunc`.
-/// - [ra]: Register allocation result.
-/// - [arg_start]: Start index in `fn.call_args`.
-/// - [arg_cnt]: Number of call arguments.
-///
-/// ## Returns
-/// Extended instruction word buffer with all call arguments placed in AAPCS64 positions.
 emit_marshal_call_args(
   ws: [int],
   fn: IrFunc,
@@ -399,56 +319,57 @@ emit_marshal_call_args(
   while k < arg_cnt;
   v = gi(fn.call_args, arg_start + k, 0);
   is_fp = ir_op_is_fp_dst(gi(fn.ops, v, 0), gi(fn.vty, v, -1));
-  if !is_fp && g_idx < 8 {
+  if !is_fp && g_idx < A64_ARG_REG_COUNT {
     out' = emit_load_vreg(out, ra, v, g_idx);
     g_idx' = g_idx + 1;
-  } else if is_fp && f_idx < 8 {
+  } else if is_fp && f_idx < A64_ARG_REG_COUNT {
     out' = emit_load_vreg(out, ra, v, f_idx);
     f_idx' = f_idx + 1;
   } else if !is_fp {
-    w_ld = emit_load_vreg(out, ra, v, 16);
-    out' = emit_w(w_ld, mk_inst(29, 16, 31, 0, 0, s_idx * 8, 0, 0));
+    w_ld = emit_load_vreg(out, ra, v, A64_REG_X16);
+    out' = emit_w(
+      w_ld,
+      mk_inst(A64_OP_STR_UOFF, A64_REG_X16, A64_REG_SP, 0, 0, s_idx * A64_WORD_BYTES, 0, 0),
+    );
     s_idx' = s_idx + 1;
   } else {
-    w_ld = emit_load_vreg(out, ra, v, 29);
-    out' = emit_w(w_ld, mk_inst(53, 29, 31, 0, 0, s_idx * 8, 0, 0));
+    w_ld = emit_load_vreg(out, ra, v, A64_FP_SCRATCH0);
+    out' = emit_w(
+      w_ld,
+      mk_inst(A64_OP_STR_D_UOFF, A64_FP_SCRATCH0, A64_REG_SP, 0, 0, s_idx * A64_WORD_BYTES, 0, 0),
+    );
     s_idx' = s_idx + 1;
   };
 }.out;
 
 /// Emits one resolved register/spill move `(dst <- src)` for [is_fp_bank].
 local emit_one_move(ws: [int], ra: RegAllocResult, dst: int, src: int, is_fp_bank: bool) -> [int] {
-  d_mem = dst >= 100;
-  s_mem = src >= 100;
-  d_off = if d_mem then ra.spill_base_off + (dst - 100) * 8 else 0;
-  s_off = if s_mem then ra.spill_base_off + (src - 100) * 8 else 0;
+  d_mem = dst >= LOC_SPILL_BASE;
+  s_mem = src >= LOC_SPILL_BASE;
+  d_off = if d_mem then ra.spill_base_off + (dst - LOC_SPILL_BASE) * A64_WORD_BYTES else 0;
+  s_off = if s_mem then ra.spill_base_off + (src - LOC_SPILL_BASE) * A64_WORD_BYTES else 0;
   if !is_fp_bank {
-    if !d_mem && !s_mem { emit_w(ws, mk_inst(16, dst, 31, src, 0, 0, 0, 0)) } else if !d_mem && s_mem {
-      emit_w(ws, mk_inst(28, dst, 31, 0, 0, s_off, 0, 0))
-    } else if d_mem && !s_mem { emit_w(ws, mk_inst(29, src, 31, 0, 0, d_off, 0, 0)) } else {
-      w1 = emit_w(ws, mk_inst(28, 17, 31, 0, 0, s_off, 0, 0));
-      emit_w(w1, mk_inst(29, 17, 31, 0, 0, d_off, 0, 0))
+    if !d_mem && !s_mem {
+      emit_w(ws, mk_inst(A64_OP_ORR_REG, dst, A64_REG_ZR, src, 0, 0, 0, 0))
+    } else if !d_mem && s_mem {
+      emit_w(ws, mk_inst(A64_OP_LDR_UOFF, dst, A64_REG_SP, 0, 0, s_off, 0, 0))
+    } else if d_mem && !s_mem {
+      emit_w(ws, mk_inst(A64_OP_STR_UOFF, src, A64_REG_SP, 0, 0, d_off, 0, 0))
+    } else {
+      w1 = emit_w(ws, mk_inst(A64_OP_LDR_UOFF, A64_REG_X17, A64_REG_SP, 0, 0, s_off, 0, 0));
+      emit_w(w1, mk_inst(A64_OP_STR_UOFF, A64_REG_X17, A64_REG_SP, 0, 0, d_off, 0, 0))
     }
   } else {
-    if !d_mem && !s_mem { emit_w(ws, mk_inst(45, dst, src, 0, 0, 0, 0, 0)) } else if !d_mem && s_mem {
-      emit_w(ws, mk_inst(52, dst, 31, 0, 0, s_off, 0, 0))
-    } else if d_mem && !s_mem { emit_w(ws, mk_inst(53, src, 31, 0, 0, d_off, 0, 0)) } else {
-      w1 = emit_w(ws, mk_inst(52, 30, 31, 0, 0, s_off, 0, 0));
-      emit_w(w1, mk_inst(53, 30, 31, 0, 0, d_off, 0, 0))
+    if !d_mem && !s_mem { emit_w(ws, mk_inst(A64_OP_FMOV_DD, dst, src, 0, 0, 0, 0, 0)) } else if !d_mem
+      && s_mem { emit_w(ws, mk_inst(A64_OP_LDR_D_UOFF, dst, A64_REG_SP, 0, 0, s_off, 0, 0)) } else if d_mem
+      && !s_mem { emit_w(ws, mk_inst(A64_OP_STR_D_UOFF, src, A64_REG_SP, 0, 0, d_off, 0, 0)) } else {
+      w1 = emit_w(ws, mk_inst(A64_OP_LDR_D_UOFF, A64_FP_SCRATCH1, A64_REG_SP, 0, 0, s_off, 0, 0));
+      emit_w(w1, mk_inst(A64_OP_STR_D_UOFF, A64_FP_SCRATCH1, A64_REG_SP, 0, 0, d_off, 0, 0))
     }
   }
 }
 
 /// Emits cycle-free parallel phi edge moves for CFG edge [eid] (`Gamma` merges and `Theta` backedges).
-///
-/// ## Params
-/// - [ws]: Instruction word buffer.
-/// - [fn]: Source `IrFunc`.
-/// - [ra]: Register allocation result.
-/// - [eid]: Edge ID (`-1` for no moves).
-///
-/// ## Returns
-/// Extended instruction word buffer.
 emit_edge_moves(ws: [int], fn: IrFunc, ra: RegAllocResult, eid: int) -> [int] = if eid < 0
   || eid >= fn.edge_start.len { ws } else {
   st = gi(fn.edge_start, eid, 0);
@@ -461,8 +382,10 @@ emit_edge_moves(ws: [int], fn: IrFunc, ra: RegAllocResult, eid: int) -> [int] = 
     while k < ln;
     dv = gi(fn.edge_dsts, st + k, 0);
     sv = gi(fn.edge_srcs, st + k, 0);
-    dl = if gi(ra.vreg_phys, dv, -1) >= 0 then gi(ra.vreg_phys, dv, 0) else 100 + gi(ra.vreg_spill, dv, 0);
-    sl = if gi(ra.vreg_phys, sv, -1) >= 0 then gi(ra.vreg_phys, sv, 0) else 100 + gi(ra.vreg_spill, sv, 0);
+    dl = if gi(ra.vreg_phys, dv, -1) >= 0 then gi(ra.vreg_phys, dv, 0) else LOC_SPILL_BASE
+      + gi(ra.vreg_spill, dv, 0);
+    sl = if gi(ra.vreg_phys, sv, -1) >= 0 then gi(ra.vreg_phys, sv, 0) else LOC_SPILL_BASE
+      + gi(ra.vreg_spill, sv, 0);
     if gi(ra.vreg_is_fp, dv, 0) != 0 {
       fd' = fd.push(dl);
       fs' = fs.push(sl);
@@ -485,12 +408,8 @@ emit_edge_moves(ws: [int], fn: IrFunc, ra: RegAllocResult, eid: int) -> [int] = 
   }.out
 };
 
-/// Maps an `IR_RC_OP` selector (`0..=3`) to its canonical external `zed_rt_*` symbol ID.
-///
-/// ## Params
-/// - [rc_kind]: `0=rc_inc, 1=rc_dec, 2=alloc, 3=closure_new`.
-///
-/// ## Returns
-/// Canonical symbol ID (`1000..=1003`).
-rc_kind_to_sym(rc_kind: int) -> int = if rc_kind == 0 then rt_sym_rc_inc() else if rc_kind
-  == 1 then rt_sym_rc_dec() else if rc_kind == 2 then rt_sym_alloc() else rt_sym_closure_new();
+/// Maps an `IR_RC_OP` selector (`IR_RC_INC..IR_RC_CLOSURE_NEW`) to its canonical external `zed_rt_*` symbol
+/// ID.
+rc_kind_to_sym(rc_kind: int) -> int = if rc_kind == IR_RC_INC then rt_sym_rc_inc() else if rc_kind
+  == IR_RC_DEC then rt_sym_rc_dec() else if rc_kind
+  == IR_RC_ALLOC then rt_sym_alloc() else rt_sym_closure_new();
