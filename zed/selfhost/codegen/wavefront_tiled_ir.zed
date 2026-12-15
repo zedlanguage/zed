@@ -1,8 +1,9 @@
 //! Pure SSA IR specification builders for `W7` `R x C` tiled 2D wavefront callbacks, inline serial ring-2
 //! fallback kernels, and automatic work-quantum dispatch wrappers.
 //!
-//! Mirrors: crates/zed-codegen/src/wavefront_tiled_ir.rs Mirrors:
-//! crates/zed-codegen/src/wavefront_tiled/o20_ir.rs
+//! Mirrors: crates/zed-codegen/src/wavefront_tiled_ir.rs
+//!
+//! Mirrors: crates/zed-codegen/src/wavefront_tiled/o20_ir.rs
 
 import codegen.wavefront_tiled.{WavefrontElemKind, wavefront_elem_byte_size};
 
