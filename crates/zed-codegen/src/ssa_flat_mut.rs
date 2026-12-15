@@ -257,24 +257,27 @@ pub(crate) fn emit_record_with_fast<M: Module>(
     finish_word_merge(fl, merge_blk, out_repr)
 }
 
-/// Precomputed `O(1)` constant-time RC scope index built once per module.
+/// Precomputed `O(1)` constant-time RC and switch-scope index built once per module.
 #[derive(Default)]
 pub(crate) struct CtRcScopeIndex {
     all_ct: bool,
-    ct_regions: FastHashSet<RegionId>,
+    switch_ct_regions: FastHashSet<RegionId>,
+    range_ct_regions: FastHashSet<RegionId>,
 }
 
 impl CtRcScopeIndex {
     pub(crate) fn build(zir: &ZirModule) -> Self {
-        let (all_ct, mut ct_regions) = collect_cryptosafe_switch_regions(zir);
+        let (all_ct, switch_ct_regions) = collect_cryptosafe_switch_regions(zir);
         if all_ct {
             return Self {
                 all_ct: true,
-                ct_regions,
+                switch_ct_regions,
+                range_ct_regions: FastHashSet::default(),
             };
         }
+        let mut range_ct_regions = FastHashSet::default();
         for (rid, reg) in zir.regions.iter_enumerated() {
-            if ct_regions.contains(&rid) {
+            if switch_ct_regions.contains(&rid) {
                 continue;
             }
             let has_ct_range = reg.nodes.iter().any(|&nid| {
@@ -292,13 +295,19 @@ impl CtRcScopeIndex {
                     })
             });
             if has_ct_range {
-                ct_regions.insert(rid);
+                range_ct_regions.insert(rid);
             }
         }
         Self {
             all_ct: false,
-            ct_regions,
+            switch_ct_regions,
+            range_ct_regions,
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_cryptosafe_switch(&self, rid: RegionId) -> bool {
+        self.all_ct || self.switch_ct_regions.contains(&rid)
     }
 
     #[inline]
@@ -306,12 +315,12 @@ impl CtRcScopeIndex {
         if self.all_ct {
             return true;
         }
-        if self.ct_regions.is_empty() {
+        if self.switch_ct_regions.is_empty() && self.range_ct_regions.is_empty() {
             return false;
         }
-        zir.values
-            .get(vid)
-            .is_some_and(|v| self.ct_regions.contains(&v.region))
+        zir.values.get(vid).is_some_and(|v| {
+            self.switch_ct_regions.contains(&v.region) || self.range_ct_regions.contains(&v.region)
+        })
     }
 }
 

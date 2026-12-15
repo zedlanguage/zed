@@ -177,23 +177,25 @@ fn verify_cryptosafe_sibling_funcs(
     m.theta_plans.push(mk_theta_plan(None, it));
 
     let (all_ct, ct_r) = collect_cryptosafe_switch_regions(&m);
+    let ct_idx = crate::ssa_flat_mut::CtRcScopeIndex::build(&m);
     assert!(
         !all_ct
             && base_ct
                 .iter()
                 .chain(&[r1, r2, r2l])
-                .all(|r| ct_r.contains(r))
+                .all(|r| ct_r.contains(r) && ct_idx.is_cryptosafe_switch(*r))
     );
     assert!(!ct_r.contains(&r3) && !ct_r.contains(&g3a));
+    assert!(!ct_idx.is_cryptosafe_switch(r3) && !ct_idx.is_cryptosafe_switch(g3a));
     assert!(
         [r0, gb0, r1, g2a, g_top]
             .iter()
-            .all(|&r| is_cryptosafe_switch_scope(&m, r))
+            .all(|&r| is_cryptosafe_switch_scope(&m, r) && ct_idx.is_cryptosafe_switch(r))
     );
     assert!(
         [r3, g3a, r_orph]
             .iter()
-            .all(|&r| !is_cryptosafe_switch_scope(&m, r))
+            .all(|&r| !is_cryptosafe_switch_scope(&m, r) && !ct_idx.is_cryptosafe_switch(r))
     );
 
     m.theta_plans.push(mk_theta_plan(Some(8), it));
@@ -202,6 +204,7 @@ fn verify_cryptosafe_sibling_funcs(
         (true, FastHashSet::default())
     );
     assert!(is_cryptosafe_switch_scope(&m, r3));
+    assert!(crate::ssa_flat_mut::CtRcScopeIndex::build(&m).is_cryptosafe_switch(r3));
     Ok(())
 }
 

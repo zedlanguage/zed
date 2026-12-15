@@ -27,6 +27,7 @@ pub(crate) struct SwitchAnalysisCtx<'a> {
     pub opt: &'a ModuleOptPlan,
     pub val_uses: &'a [u32],
     pub val_map: &'a FuncValMap,
+    pub ct_scopes: Option<&'a crate::ssa_flat_mut::CtRcScopeIndex>,
 }
 
 pub(super) fn def_node_of(val: &ValueDef) -> Option<NodeId> {
@@ -172,7 +173,11 @@ pub(super) fn collect_switch_chain_with(
         cur_else = step.next_else;
     }
 
-    if arms.len() < 2 || range::is_cryptosafe_switch_scope(ctx.zir, root_rid) {
+    let is_ct = ctx.ct_scopes.map_or_else(
+        || range::is_cryptosafe_switch_scope(ctx.zir, root_rid),
+        |ct| ct.is_cryptosafe_switch(root_rid),
+    );
+    if arms.len() < 2 || is_ct {
         return None;
     }
     Some(SwitchPlan {
