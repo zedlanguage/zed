@@ -377,7 +377,57 @@ fn hardware_pmu_scaling_1x_to_8x_and_negative_controls() -> TestRes {
         "2D skew work ratio {:.2}x > {LINEAR_WORK_CAP:.2}x",
         rep.work_ratio
     );
-    rep.assert_bytes(BytesExpectation::MustAllocate)?;
+    // With Loop-Result Record SROA + stack-1D init_row + 2D stack scratch, n <= 64 does ZERO heap allocs!
+    rep.assert_bytes(BytesExpectation::ExpectZero)?;
+
+    // 1b. Positive control (heap path, n = 70 > 64): linear work AND linear heap bytes (`MustAllocate`).
+    let (a70, b70) = {
+        let mut r = rt.borrow_mut();
+        let a =
+            jit.call_by_name_owned(make_sym, &mut r, &[&OwnedWord::int(8), &OwnedWord::int(1)])?;
+        let b =
+            jit.call_by_name_owned(make_sym, &mut r, &[&OwnedWord::int(70), &OwnedWord::int(2)])?;
+        (a, b)
+    };
+    let rep_heap = check_scaling(
+        "lev_2d_heap_fallback_linear",
+        20,
+        5,
+        |n| RepsFixture {
+            reps: OwnedWord::int(n as i64),
+        },
+        |fx| {
+            let mut r = rt.borrow_mut();
+            let out = jit
+                .call_by_name_owned(bench_sym, &mut r, &[&a70, &b70, &fx.reps])
+                .expect("bench_reps heap call");
+            let v = out
+                .as_ref(&r.heap)
+                .expect("ref")
+                .as_word()
+                .as_int()
+                .expect("int");
+            r.heap.release(out).expect("release");
+            black_box(v)
+        },
+    )?;
+    rep_heap.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
+    assert!(
+        rep_heap.work_ratio <= LINEAR_WORK_CAP,
+        "2D heap work ratio {:.2}x > {LINEAR_WORK_CAP:.2}x",
+        rep_heap.work_ratio
+    );
+    rep_heap.assert_bytes(BytesExpectation::MustAllocate)?;
+    assert!(
+        rep_heap.bytes_ratio.unwrap_or(f64::INFINITY) <= LINEAR_WORK_CAP,
+        "2D heap bytes ratio {:?} > {LINEAR_WORK_CAP:.2}x",
+        rep_heap.bytes_ratio
+    );
+    {
+        let mut r = rt.borrow_mut();
+        r.heap.release(a70)?;
+        r.heap.release(b70)?;
+    }
 
     // 2. Negative control A: `ExpectZero` MUST fail with `UnexpectedAllocation` on allocating closure.
     let neg_alloc = check_scaling(
