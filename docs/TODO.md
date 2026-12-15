@@ -206,6 +206,26 @@ Full normative engineering specification: [`design/05-compilation-and-runtime/04
 - [ ] **Idiomatic Pure-Zed Solver Benchmarks & Head-to-Head PMU Parity:**
   - Benchmark clean, idiomatic, hardware-agnostic pure-Zed solver kernels directly against hand-tuned Rust/C baselines using Core-0 hardware-PMU counters and multi-core runs, iteratively closing compiler/backend gaps in `zedc` until pure-Zed achieves ~1.0× parity without unsafe pointers or target-specific intrinsics.
 
+### 10.5 Post-`v0.0.1` Pure-Zed Native Backend Lowering & Lean 4 Encoder/Flag Verification Wave (from `clever-wasm` Study)
+*(Scheduled post-`v0.0.1` alongside §10.3 and §10.4 to harden and accelerate the pure-Zed native `x64_full` / `arm64_full` / `wasm_full` backends and `verify/lean/ZedVerify.lean` after Rust/Cranelift retirement.)*
+
+- [ ] **Early-Return Shrink-Wrapping Before Prologue (`zed/backend/x64_full/lower.zed`, `zed/backend/arm64_full/lower.zed`):**
+  - Detect closed base-case early-return prefixes (`if arg cmp C { return base }`) with no other incoming CFG edges and emit them *before* callee-saved register pushes, frame setup, and stack-depth guards so recursive base cases and fast-path guard returns execute with zero prologue/epilogue overhead.
+- [ ] **General 1- & 2-Target CFG If-Conversion to `CMOV`/`CSEL` (`zed/backend/x64_full/lower_ops.zed`, `zed/backend/arm64_full/lower_ops.zed`):**
+  - Extend `x64_full`/`arm64_full` beyond DOIT `min`/`max`/`abs`/`cond_inc` peepholes to convert general short, pure, trap-free `if c { x = A } else { y = B }` (supporting `x == y`, `x != y`, and 1-arm `if-then`) into branchless `cmov`/`csel`, evaluating pure arms before the comparison so flags never spill and boolean values never materialize.
+- [ ] **AArch64 `CCMP`/`CCMN` Predicate-Chain Fusion & 4-Instruction `div_s` Overflow Guard (`zed/backend/arm64_full/encode.zed`, `zed/backend/arm64_full/superopt_peephole.zed`):**
+  - Add `CCMP`/`CCMN` (immediate and register) encoders and fuse multi-constant `&&`/`||` comparison chains (`(x == c1) || (x == c2) || ...`, including masked variants) into branchless `cmp; ccmp; ccmp` sequences; lower signed division overflow guards via `cbz; cmn wb, #1; ccmp wa, #1, #0, eq; b.vs`.
+- [ ] **Associative-Accumulator TRE + 1-Level Base-Case Specialization (`zed-opt` / `zed/selfhost/opt/converge/`):**
+  - Leverage Zed's statically certified associativity/commutativity facts (`+`, `*`, `&`, `|`, `^`, and general user-certified associative monoids) to lower `f(x) = base ? b : lhs(x) (+) f(step(x))` into a tail-accumulator loop and short-circuit 1 level of base-case check before remaining recursive calls.
+- [ ] **Runtime Power-of-2 Fast Path for Dynamic Unsigned Remainder (`zed/backend/x64_full/lower_ops.zed`, `zed/backend/arm64_full/lower_ops.zed`):**
+  - When an unsigned modulo divisor `d` is dynamic (not statically known constant/power-of-2), emit a branch-predicted `(d & (d - 1)) == 0 ? a & (d - 1) : a %u d` fast path for hash-table probing and ring-buffer indexing.
+- [ ] **Single-Compare Signed Bounds Guard (`ea <=s len - 8`), Dynamic 1D/2D Loop Bounds Hoisting & Native Loop Idioms (`x64_full`, `arm64_full`, `wasm_full`):**
+  - For runtime bounds checks that cannot be statically eliminated (dynamic slices, Wasm linear memory in `wasm_full` / Genie), use a single signed comparison against `len - 8` (covering both non-negativity and upper bound in one branch), hoist dynamic 1D/2D counted-loop bounds checks to the preheader, and recognize constant-fill (`vmovdqu` 32B / `stp xzr, xzr` 16B), 4×-unrolled strided fill, block copy (`xmm` / `ldp`/`stp`), and 2× straight-line counted-loop unrolling directly in the pure-Zed native backends.
+- [ ] **ARM64 Logical Bitmask Immediate Encoder & Straight-Line Store-to-Load Forwarding (`zed/backend/arm64_full/encode.zed`, `zed/backend/x64_full/lower.zed`):**
+  - Encode repeating-element ARM64 `N:immr:imms` bitmask immediates directly in single-instruction `AND`/`ORR`/`EOR`, and forward exact-width straight-line stores to immediately following loads in pure-Zed lowering.
+- [ ] **Machine-Checked Lean 4 (`--trust=0`) Laws for Shipped Instruction Encoders, Branch-Displacement Fits & `RFLAGS`/`NZCV` Semantics (`verify/lean/ZedVerify.lean`):**
+  - Extend `verify/lean/ZedVerify.lean` with bit-vector (`bv_decide`) theorems over our shipped `x64_full`/`arm64_full` encoders proving bit-exact encode/decode round-trips, fail-closed signed branch-displacement fit checks (preventing silent truncation), register-allocation disjointness, `ea <=s len - 8` bounds-guard equivalence, runtime power-of-2 remainder equivalence, and `RFLAGS`/`NZCV` condition-flag semantics for compare-branch fusion, `CCMP` chains, and `CMOV`/`CSEL` if-conversion.
+
 ---
 
 ## 11. Reference Software to Consult & Flagship Porting Targets
