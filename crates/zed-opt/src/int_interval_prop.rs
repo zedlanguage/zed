@@ -125,7 +125,10 @@ fn prim_binop_bounds(
 }
 
 fn mul_bounds(alo: i128, ahi: i128, blo: i128, bhi: i128) -> Option<(i128, i128)> {
-    let (p1, p2, p3, p4) = (alo * blo, alo * bhi, ahi * blo, ahi * bhi);
+    let p1 = alo.checked_mul(blo)?;
+    let p2 = alo.checked_mul(bhi)?;
+    let p3 = ahi.checked_mul(blo)?;
+    let p4 = ahi.checked_mul(bhi)?;
     Some((p1.min(p2).min(p3).min(p4), p1.max(p2).max(p3).max(p4)))
 }
 

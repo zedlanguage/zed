@@ -32,9 +32,57 @@ struct LoopMeta {
   variant_syms: Map(int, bool),
 }
 
-/// Checks whether [eid] has an inhabited integer subtype in [expr_types].
-expr_is_int(arena: TypeArena, expr_types: Map(int, TypeId), eid: ExprId) -> bool = match expr_types.get(eid) {
-  #notFound -> false,
+/// Checks syntactically whether [root] contains a non-integer literal (used only when [expr_types] lacks an
+/// entry, such as top-level `IndexedDef` loop bodies checked in `indexed_top` after `descent`).
+local expr_has_non_int_literal(ast: AstArena, root: ExprId) -> bool = loop {
+  initial work: [ExprId] = [root];
+  initial .found = false;
+  while work.len > 0 && !found;
+  match work.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, eid) -> match arena_expr(ast, eid) {
+      #rat(_) -> {
+        found' = true;
+      },
+      #float(_) -> {
+        found' = true;
+      },
+      #string(_) -> {
+        found' = true;
+      },
+      #bool(_) -> {
+        found' = true;
+      },
+      #atom(_) -> {
+        found' = true;
+      },
+      #unary(u) -> {
+        work' = rest.push(u.operand);
+      },
+      #binary(b) -> {
+        work' = rest.push(b.rhs).push(b.lhs);
+      },
+      #block(bl) -> {
+        work' = if bl.stmts.len == 0 && bl.tail is not #none then rest.push(bl.tail) else rest;
+      },
+      _ -> {
+        work' = rest;
+      },
+    },
+  };
+}.found;
+
+/// Checks whether [eid] has an inhabited integer subtype in [expr_types] (or no non-integer literals when
+/// unchecked).
+expr_is_int(
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  ast: AstArena,
+  eid: ExprId,
+) -> bool = match expr_types.get(eid) {
+  #notFound -> !expr_has_non_int_literal(ast, eid),
   ty -> ty.raw != arena.never.raw && arena_is_subtype(arena, ty.raw, arena.int_ty.raw),
 };
 
@@ -235,7 +283,7 @@ extract_var_updates(
           #wild -> (step_env, out),
           #name(sym) -> match is_primed_name(it, sym) {
             #none -> if !gset.contains(sym.raw) {
-              se2 = if expr_is_int(arena, expr_types, sb.value) {
+              se2 = if expr_is_int(arena, expr_types, ast, sb.value) {
                 match parse_step_val(ast, it, sb.value, syms, step_env) {
                   #none -> step_env.remove(sym.raw),
                   sv -> step_env.set(sym.raw, sv),
@@ -249,7 +297,7 @@ extract_var_updates(
                 && !upd_counts.non_b.contains(base.raw)
                 && meta.initialized.contains(base.raw)
                 && !meta.bound_locals.contains(base.raw)
-                && expr_is_int(arena, expr_types, sb.value) {
+                && expr_is_int(arena, expr_types, ast, sb.value) {
                 o2 = match extract_expr_branches(ast, it, sb.value, syms, step_env) {
                   #none -> out,
                   brs -> out.set(base.raw, brs),

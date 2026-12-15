@@ -109,7 +109,7 @@ pub enum BoundaryCheckKind {
 /// One concrete entry-boundary validation step returning `<fn>_result_invalidArgument` on failure.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BoundaryCheckStep {
-    /// Zero-based parameter index reported in `invalid_param_index`.
+    /// Zero-based parameter index (`emit_wrapper` reports 1-based `invalid_param_index = param_index + 1`).
     pub param_index: u32,
     /// Parameter identifier.
     pub param_name: String,

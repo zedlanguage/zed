@@ -133,11 +133,11 @@ local stop_bounds_upward(
       _ -> false,
     };
     if is_v(b.lhs)
-      && expr_is_int(arena, expr_types, b.rhs)
+      && expr_is_int(arena, expr_types, ast, b.rhs)
       && expr_is_loop_invariant(ast, it, b.rhs, variant_syms) {
       if kind is #whileStop then b.op is #lt || b.op is #le else b.op is #gt || b.op is #ge
     } else if is_v(b.rhs)
-      && expr_is_int(arena, expr_types, b.lhs)
+      && expr_is_int(arena, expr_types, ast, b.lhs)
       && expr_is_loop_invariant(ast, it, b.lhs, variant_syms) {
       if kind is #whileStop then b.op is #gt || b.op is #ge else b.op is #lt || b.op is #le
     } else { false }

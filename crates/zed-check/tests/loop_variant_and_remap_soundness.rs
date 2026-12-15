@@ -191,6 +191,19 @@ rat_loop(step: rat) -> rat = loop {
     let (_, _, typed_r) = check_calculus(bad_rat);
     assert_eq!(count_code(&typed_r, E_TOTAL_UNPROVED_TERMINATION), 1);
 
+    // Float loop counter inside a top-level `IndexedDef` (unchecked during `descent`)
+    // MUST still fail closed via syntactic literal rejection.
+    let bad_top_idx_float = r#"
+@total
+bad_top_idx[i in 0..<4] = loop {
+    initial x: f64 = 1.0;
+    while x < ({ 10.0 });
+    x' = x - (-1.0);
+};
+"#;
+    let (_, _, typed_idx_f) = check_calculus(bad_top_idx_float);
+    assert_eq!(count_code(&typed_idx_f, E_TOTAL_UNPROVED_TERMINATION), 1);
+
     // Genuine outer invariant `n` + step-local `next_x` used inside `x' = next_x` MUST still pass!
     let good_src = r#"
 @total

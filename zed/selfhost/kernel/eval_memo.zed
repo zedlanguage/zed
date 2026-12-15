@@ -1,8 +1,9 @@
 //! Per-function `@memoized` evaluation cache for `zed/selfhost/kernel` (`R5-02b/fact-cache`,
 //! `design/05-05 §4.1`, `zed/selfhost/kernel/eval_memo.zed`).
 //!
-//! Mirrors `crates/zed-kernel/src/eval_memo.rs` 1-to-1 with iterative value resolution and exact BLAKE3
-//! `(Domain::Value, 0x5B, fn_id, args.len, try_value_digest(arg)...)` argument keying.
+//! Mirrors `crates/zed-kernel/src/eval_memo.rs` 1-to-1 with iterative value hashing and exact BLAKE3
+//! `(Domain::Value, 0x5B, fn_id, args.len, hash_memo_value(arg)...)` argument keying, using distinct tag
+//! `0x5F` for materialized `PVec` (`Array`/`Seq`) so arrays and tuples never collide in `@memoized` caches.
 //!
 //! Mirrors: crates/zed-kernel/src/eval_memo.rs
 
@@ -22,26 +23,24 @@ import kernel.eval_types.{FuncMemoState, OptFuncMemo};
 
 import kernel.fix_tx.{value_contains_fix_pending};
 
-import kernel.keypath_hash.{try_value_digest};
+import kernel.keypath_hash.{
+  DigestPair,
+  HashNamedSym,
+  sort_digest_pairs,
+  sort_hash_sym_entries,
+  try_value_digest,
+  write_sym_opt,
+};
 
 import kernel.pseq.{pseq_to_vec};
 
-import kernel.value_coll_sort.{val_family_new, val_record_new};
-
-import kernel.value_types.{
-  FamilyEntry,
-  RecordEntry,
-  TermId,
-  ValArena,
-  ValId,
-  val_atom_payload,
-  val_bytes,
-  val_get,
-  val_keypath,
-  val_tuple,
-};
+import kernel.value_types.{FamilyEntry, RecordEntry, TermId, ValArena, ValId, val_bytes, val_get};
 
 import num.error.{int_dec_str};
+
+/// Distinct BLAKE3 tag for materialized `PVec` (`Array`/`Seq`) memo keys, preventing hash collisions with
+/// `#tuple` (`tag = 8`).
+local MEMO_TAG_PVEC: int = 0x5F;
 
 /// Outcome of probing the kernel `@memoized` table on closure invocation (`eval_memo.rs::MemoLookup`).
 ///
@@ -52,30 +51,21 @@ import num.error.{int_dec_str};
 /// - [#skip]: Unit variant `#skip`.
 type MemoLookup = #notMemoized | #hit(val: ValId) | #miss(fn_id: int, key_digest: Digest) | #skip;
 
-/// Work item for iterative memo-key resolution (`eval_memo.rs::MemoResolveStep`).
+/// Work item for iterative memo-key hashing (`eval_memo.rs::MemoHashStep`).
 ///
 /// ## Variants
 /// - [#enter]: Carries `val: ValId`.
-/// - [#finishTuple]: Carries `n: int`.
-/// - [#finishKeyPath]: Carries `n: int`.
+/// - [#finishSeq]: Carries `tag: int, n: int`.
 /// - [#finishAtom]: Carries `name: SymId, n: int`.
 /// - [#finishRecord]: Carries `keys: [SymId]`.
 /// - [#finishFamily]: Carries `n: int`.
-local type MemoStep = #enter(val: ValId)
-  | #finishTuple(n: int)
-  | #finishKeyPath(n: int)
+local type MemoHashStep = #enter(val: ValId)
+  | #finishSeq(tag: int, n: int)
   | #finishAtom(name: SymId, n: int)
   | #finishRecord(keys: [SymId])
   | #finishFamily(n: int);
 
 /// Returns `true` for scalar values needing no lazy resolution before memo-key hashing.
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [v]: [ValId].
-///
-/// ## Returns
-/// `bool` result.
 local is_memo_scalar(va: ValArena, v: ValId) -> bool = match val_get(va, v) {
   #unit -> true,
   #bool(_) -> true,
@@ -91,41 +81,28 @@ local is_memo_scalar(va: ValArena, v: ValId) -> bool = match val_get(va, v) {
 };
 
 /// Appends all items of [xs] onto [stack] in `O(|xs|)` time without `.concat` copying.
-///
-/// ## Params
-/// - [stack]: Array of [ValId].
-/// - [xs]: Array of [ValId].
-///
-/// ## Returns
-/// Array of [ValId] values.
 local push_val_slice(stack: [ValId], xs: [ValId]) -> [ValId] = loop i {
   initial .s = stack;
   while i < xs.len;
   s' = s.push(xs[i] else #outOfBounds -> ValId(raw: 0));
 }.s;
 
-/// Pops the top [n] values off [out] in original left-to-right order in `O(n)` total time.
-///
-/// ## Params
-/// - [out]: Array of [ValId].
-/// - [n]: `int`.
-///
-/// ## Returns
-/// `([ValId], [ValId])` result.
-local pop_n_vals(out: [ValId], n: int) -> ([ValId], [ValId]) {
-  empty_v: [ValId] = [];
+/// Pops the top [n] digests off [out] in original left-to-right order in `O(n)` total time.
+local pop_n_digests(out: [Digest], n: int) -> ([Digest], [Digest]) {
+  empty_d: [Digest] = [];
+  dz = hasher_new(#value).finish;
   popped = loop k {
     initial .rem = out;
-    initial .rev: [ValId] = [];
+    initial .rev: [Digest] = [];
     while k < n;
-    (r1, v) = rem.pop() else #empty -> (empty_v, ValId(raw: 0));
+    (r1, d) = rem.pop() else #empty -> (empty_d, dz);
     rem' = r1;
-    rev' = rev.push(v);
+    rev' = rev.push(d);
   };
   elems = loop k {
-    initial .acc: [ValId] = [];
+    initial .acc: [Digest] = [];
     while k < popped.rev.len;
-    acc' = acc.push(popped.rev[popped.rev.len - 1 - k] else #outOfBounds -> ValId(raw: 0));
+    acc' = acc.push(popped.rev[popped.rev.len - 1 - k] else #outOfBounds -> dz);
   }.acc;
   (popped.rem, elems)
 }
@@ -184,43 +161,28 @@ value_contains_closure(va: ValArena, root: ValId) -> bool {
 }
 
 /// Pushes `#enter(v)` items onto [work] in reverse order so [vals] evaluate left-to-right.
-///
-/// ## Params
-/// - [work]: Array of [MemoStep].
-/// - [vals]: Array of [ValId].
-///
-/// ## Returns
-/// Array of [MemoStep] values.
-local push_enter_vals_rev(work: [MemoStep], vals: [ValId]) -> [MemoStep] = loop i {
+local push_enter_vals_rev(work: [MemoHashStep], vals: [ValId]) -> [MemoHashStep] = loop i {
   initial .w = work;
   while i < vals.len;
   w' = w.push(#enter(val: vals[vals.len - 1 - i] else #outOfBounds -> ValId(raw: 0)));
 }.w;
 
-/// Pushes child work for one `#enter(val)` step of [resolve_for_memo_hash].
-///
-/// ## Params
-/// - [store]: [CollStore].
-/// - [va]: [ValArena].
-/// - [val]: [ValId].
-/// - [work]: Array of [MemoStep].
-/// - [out]: Array of [ValId].
-///
-/// ## Returns
-/// `( bool, ValArena, [MemoStep], [ValId], )` result.
-local push_memo_val(store: CollStore, va: ValArena, val: ValId, work: [MemoStep], out: [ValId]) -> (
-  bool,
-  ValArena,
-  [MemoStep],
-  [ValId],
-) = match val_get(va, val) {
+/// Pushes child work or leaf digest for one `#enter(val)` step of [hash_memo_value].
+local enter_memo_hash(
+  store: CollStore,
+  va: ValArena,
+  val: ValId,
+  interner: OptInterner,
+  work: [MemoHashStep],
+  out: [Digest],
+) -> (bool, ValArena, [MemoHashStep], [Digest]) = match val_get(va, val) {
   #closure(_) -> (false, va, work, out),
   #lazy(fid) -> {
     pv = coll_store_pvec_root(store, fid);
     if pv.valid {
       raw_ids = pseq_to_vec(store.pvecs, pv.root);
       w2 = loop i {
-        initial .w = work.push(#finishTuple(n: raw_ids.len));
+        initial .w = work.push(#finishSeq(tag: MEMO_TAG_PVEC, n: raw_ids.len));
         while i < raw_ids.len;
         id = ValId(raw: raw_ids[raw_ids.len - 1 - i] else #outOfBounds -> 0);
         w' = w.push(#enter(val: id));
@@ -230,12 +192,15 @@ local push_memo_val(store: CollStore, va: ValArena, val: ValId, work: [MemoStep]
       pb = coll_store_pbytes_root(store, fid);
       if pb.valid {
         (va1, bv) = val_bytes(va, pseq_to_vec(store.pbytes, pb.root));
-        (true, va1, work, out.push(bv))
+        match try_value_digest(va1, bv, interner) {
+          #err(_) -> (false, va1, work, out),
+          #ok(d) -> (true, va1, work, out.push(d)),
+        }
       } else { (false, va, work, out) }
     }
   },
-  #tuple(xs) -> (true, va, push_enter_vals_rev(work.push(#finishTuple(n: xs.len)), xs), out),
-  #keyPath(xs) -> (true, va, push_enter_vals_rev(work.push(#finishKeyPath(n: xs.len)), xs), out),
+  #tuple(xs) -> (true, va, push_enter_vals_rev(work.push(#finishSeq(tag: 8, n: xs.len)), xs), out),
+  #keyPath(xs) -> (true, va, push_enter_vals_rev(work.push(#finishSeq(tag: 10, n: xs.len)), xs), out),
   #atom(name, payload) -> (
     true,
     va,
@@ -243,16 +208,17 @@ local push_memo_val(store: CollStore, va: ValArena, val: ValId, work: [MemoStep]
     out,
   ),
   #record(fs) -> {
-    dr = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
+    dh = HashNamedSym(has_name: false, name: "", sym: SymId(raw: 0), val: ValId(raw: 0));
+    ordered = sort_hash_sym_entries(fs, interner);
     ks = loop i {
       initial .k_acc: [SymId] = [];
-      while i < fs.len;
-      k_acc' = k_acc.push((fs[i] else #outOfBounds -> dr).key);
+      while i < ordered.len;
+      k_acc' = k_acc.push((ordered[i] else #outOfBounds -> dh).sym);
     }.k_acc;
     w2 = loop i {
       initial .w = work.push(#finishRecord(keys: ks));
-      while i < fs.len;
-      w' = w.push(#enter(val: (fs[fs.len - 1 - i] else #outOfBounds -> dr).val));
+      while i < ordered.len;
+      w' = w.push(#enter(val: (ordered[ordered.len - 1 - i] else #outOfBounds -> dh).val));
     }.w;
     (true, va, w2, out)
   },
@@ -266,117 +232,110 @@ local push_memo_val(store: CollStore, va: ValArena, val: ValId, work: [MemoStep]
     }.w;
     (true, va, w2, out)
   },
-  _ -> (true, va, work, out.push(val)),
+  _ -> match try_value_digest(va, val, interner) {
+    #err(_) -> (false, va, work, out),
+    #ok(d) -> (true, va, work, out.push(d)),
+  },
 };
 
-/// Finishes one compound reconstruction frame of [resolve_for_memo_hash].
-///
-/// ## Params
-/// - [step]: [MemoStep].
-/// - [va]: [ValArena].
-/// - [out]: Array of [ValId].
-///
-/// ## Returns
-/// `(bool, ValArena, [ValId])` result.
-local finish_memo_step(step: MemoStep, va: ValArena, out: [ValId]) -> (bool, ValArena, [ValId]) = match step {
-  #finishTuple(n) -> if out.len < n { (false, va, out) } else {
-    (rem, elems) = pop_n_vals(out, n);
-    (va1, tv) = val_tuple(va, elems);
-    (true, va1, rem.push(tv))
-  },
-  #finishKeyPath(n) -> if out.len < n { (false, va, out) } else {
-    (rem, elems) = pop_n_vals(out, n);
-    (va1, kv) = val_keypath(va, elems);
-    (true, va1, rem.push(kv))
-  },
-  #finishAtom(name, n) -> if out.len < n { (false, va, out) } else {
-    (rem, elems) = pop_n_vals(out, n);
-    (va1, av) = val_atom_payload(va, name, elems);
-    (true, va1, rem.push(av))
-  },
-  #finishRecord(keys) -> if out.len < keys.len { (false, va, out) } else {
-    (rem, vals) = pop_n_vals(out, keys.len);
-    es = loop i {
-      initial .acc: [RecordEntry] = [];
-      while i < keys.len;
-      k = keys[i] else #outOfBounds -> SymId(raw: 0);
-      v = vals[i] else #outOfBounds -> ValId(raw: 0);
-      acc' = acc.push(RecordEntry(key: k, val: v));
-    }.acc;
-    (va1, rv) = val_record_new(va, es);
-    (true, va1, rem.push(rv))
-  },
-  #finishFamily(n) -> if out.len < n * 2 { (false, va, out) } else {
-    (rem, pairs) = pop_n_vals(out, n * 2);
-    es = loop i {
-      initial .acc: [FamilyEntry] = [];
-      while i < n;
-      k = pairs[i * 2] else #outOfBounds -> ValId(raw: 0);
-      v = pairs[i * 2 + 1] else #outOfBounds -> ValId(raw: 0);
-      acc' = acc.push(FamilyEntry(key: k, val: v));
-    }.acc;
-    (va1, fv) = val_family_new(va, es);
-    (true, va1, rem.push(fv))
-  },
-  _ -> (false, va, out),
-};
+/// Finishes one compound digest frame of [hash_memo_value].
+local finish_memo_hash(step: MemoHashStep, interner: OptInterner, out: [Digest]) -> (bool, [Digest]) {
+  dz = hasher_new(#value).finish;
+  match step {
+    #finishSeq(tag, n) -> if out.len < n { (false, out) } else {
+      (rem, ds) = pop_n_digests(out, n);
+      h1 = loop i {
+        initial .h = hasher_new(#value).write_tag(tag).write_u64(n);
+        while i < n;
+        h' = h.write_digest(ds[i] else #outOfBounds -> dz);
+      }.h;
+      (true, rem.push(h1.finish))
+    },
+    #finishAtom(name, n) -> if out.len < n { (false, out) } else {
+      (rem, ds) = pop_n_digests(out, n);
+      h0 = write_sym_opt(hasher_new(#value).write_tag(7), name, interner).write_u64(n);
+      h1 = loop i {
+        initial .h = h0;
+        while i < n;
+        h' = h.write_digest(ds[i] else #outOfBounds -> dz);
+      }.h;
+      (true, rem.push(h1.finish))
+    },
+    #finishRecord(keys) -> if out.len < keys.len { (false, out) } else {
+      (rem, ds) = pop_n_digests(out, keys.len);
+      h1 = loop i {
+        initial .h = hasher_new(#value).write_tag(9).write_u64(keys.len);
+        while i < keys.len;
+        k = keys[i] else #outOfBounds -> SymId(raw: 0);
+        d = ds[i] else #outOfBounds -> dz;
+        h' = write_sym_opt(h, k, interner).write_digest(d);
+      }.h;
+      (true, rem.push(h1.finish))
+    },
+    #finishFamily(n) -> if out.len < n * 2 { (false, out) } else {
+      (rem, flat) = pop_n_digests(out, n * 2);
+      raw_pairs = loop i {
+        initial .acc: [DigestPair] = [];
+        while i < n;
+        kd = flat[i * 2] else #outOfBounds -> dz;
+        vd = flat[i * 2 + 1] else #outOfBounds -> dz;
+        acc' = acc.push(DigestPair(kd:, vd:));
+      }.acc;
+      sorted = sort_digest_pairs(raw_pairs);
+      dp_def = DigestPair(kd: dz, vd: dz);
+      h1 = loop i {
+        initial .h = hasher_new(#value).write_tag(12).write_u64(sorted.len);
+        while i < sorted.len;
+        p = sorted[i] else #outOfBounds -> dp_def;
+        h' = h.write_digest(p.kd).write_digest(p.vd);
+      }.h;
+      (true, rem.push(h1.finish))
+    },
+    _ -> (false, out),
+  }
+}
 
-/// Resolves `PVec`/`PBytes` lazily inside [root] for canonical memo hashing (`resolve_for_memo_hash`).
-///
-/// ## Params
-/// - [store]: [CollStore].
-/// - [va]: [ValArena].
-/// - [root]: [ValId].
-///
-/// ## Returns
-/// `( bool, ValArena, ValId, )` result.
-local resolve_for_memo_hash(store: CollStore, va: ValArena, root: ValId) -> (
+/// Computes the canonical memo-key digest for [root], distinguishing `PVec` (`0x5F`) from `#tuple` (`8`).
+local hash_memo_value(store: CollStore, va: ValArena, root: ValId, interner: OptInterner) -> (
   bool,
   ValArena,
-  ValId,
-) = if is_memo_scalar(va, root) { (true, va, root) } else if value_contains_closure(va, root) {
-  (false, va, root)
-} else {
-  empty_s: [MemoStep] = [];
-  st = loop {
-    initial .cur_va = va;
-    initial work: [MemoStep] = [#enter(val: root)];
-    initial .out: [ValId] = [];
-    initial .ok = true;
-    while ok && work.len > 0;
-    (rest, step) = work.pop() else #empty -> (empty_s, #finishTuple(n: 0));
-    match step {
-      #enter(v) -> {
-        (ok1, va1, w1, o1) = push_memo_val(store, cur_va, v, rest, out);
-        ok' = ok1;
-        cur_va' = va1;
-        work' = w1;
-        out' = o1;
-      },
-      other -> {
-        (ok1, va1, o1) = finish_memo_step(other, cur_va, out);
-        ok' = ok1;
-        cur_va' = va1;
-        work' = rest;
-        out' = o1;
-      },
+  Digest,
+) {
+  dz = hasher_new(#value).finish;
+  if is_memo_scalar(va, root) {
+    match try_value_digest(va, root, interner) { #err(_) -> (false, va, dz), #ok(d) -> (true, va, d) }
+  } else {
+    empty_s: [MemoHashStep] = [];
+    st = loop {
+      initial .cur_va = va;
+      initial work: [MemoHashStep] = [#enter(val: root)];
+      initial .out: [Digest] = [];
+      initial .ok = true;
+      while ok && work.len > 0;
+      (rest, step) = work.pop() else #empty -> (empty_s, #finishSeq(tag: 8, n: 0));
+      match step {
+        #enter(v) -> {
+          (ok1, va1, w1, o1) = enter_memo_hash(store, cur_va, v, interner, rest, out);
+          ok' = ok1;
+          cur_va' = va1;
+          work' = w1;
+          out' = o1;
+        },
+        other -> {
+          (ok1, o1) = finish_memo_hash(other, interner, out);
+          ok' = ok1;
+          work' = rest;
+          out' = o1;
+        },
+      };
     };
-  };
-  if !st.ok || st.out.len == 0 { (false, st.cur_va, root) } else {
-    (true, st.cur_va, st.out[st.out.len - 1] else #outOfBounds -> root)
+    if !st.ok || st.out.len == 0 { (false, st.cur_va, dz) } else {
+      (true, st.cur_va, st.out[st.out.len - 1] else #outOfBounds -> dz)
+    }
   }
-};
+}
 
 /// Computes the canonical BLAKE3 memoization key digest for `(fn_id, args)` (`eval_memo.rs::hash_memo_args`).
-///
-/// ## Params
-/// - [store]: [CollStore].
-/// - [fn_id]: `int`.
-/// - [args]: Array of [ValId].
-/// - [interner]: [OptInterner].
-///
-/// ## Returns
-/// `( ValArena, Digest | #none, )` result.
 local hash_memo_args(store: CollStore, fn_id: int, args: [ValId], interner: OptInterner) -> (
   ValArena,
   Digest | #none,
@@ -388,32 +347,18 @@ local hash_memo_args(store: CollStore, fn_id: int, args: [ValId], interner: OptI
     initial .ok = true;
     while ok && i < args.len;
     arg = args[i] else #outOfBounds -> ValId(raw: 0);
-    (res_ok, va1, resolved) = resolve_for_memo_hash(store, va, arg);
+    (res_ok, va1, d) = hash_memo_value(store, va, arg, interner);
     va' = va1;
     if !res_ok {
       ok' = false;
     } else {
-      match try_value_digest(va1, resolved, interner) {
-        #err(_) -> {
-          ok' = false;
-        },
-        #ok(d) -> {
-          h' = h.write_digest(d);
-        },
-      };
+      h' = h.write_digest(d);
     };
   };
   if st.ok then (st.va, st.h.finish) else (st.va, #none)
 }
 
 /// Builds a canonical string map key for `(fn_id, key_digest)`.
-///
-/// ## Params
-/// - [fn_id]: `int`.
-/// - [key_digest]: `Digest`.
-///
-/// ## Returns
-/// `Utf8String` result.
 local memo_cache_key(fn_id: int, key_digest: Digest) -> Utf8String = int_dec_str(fn_id)
   ++ ":"
   ++ key_digest.to_hex;

@@ -46,9 +46,6 @@ pub(super) fn verify_multi_var_loop_variant(
     let empty_env = FastHashMap::default();
 
     let candidates = if let Some(m_expr) = explicit_measure {
-        if !expr_is_int(env, m_expr) {
-            return None;
-        }
         let m_lin = parse_linear(ast, interner, m_expr, syms, &empty_env)?;
         build_explicit_measure_candidates(&m_lin, &stop_bounds)
     } else {
@@ -104,8 +101,8 @@ fn collect_stop_bounds(
                 work.push((*lhs, false, is_until));
             }
             Expr::Binary { op, lhs, rhs } => {
-                if expr_is_int(env, *lhs)
-                    && expr_is_int(env, *rhs)
+                if expr_is_int(env, ast, *lhs)
+                    && expr_is_int(env, ast, *rhs)
                     && let Some(b) = extract_cmp_bound(
                         ast, interner, *op, pos, is_until, *lhs, *rhs, syms, &empty,
                     )

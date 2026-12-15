@@ -108,10 +108,41 @@ pub(crate) fn verify_member_loops(
     out
 }
 
-pub(super) fn expr_is_int(env: &TypeEnv, eid: ExprId) -> bool {
-    env.expr_types.get(eid.0).is_some_and(|&ty| {
-        ty != env.arena.never && is_subtype(&env.arena, ty, env.arena.int_ty).unwrap_or(false)
-    })
+pub(super) fn expr_is_int(env: &TypeEnv, ast: &AstArena, eid: ExprId) -> bool {
+    match env.expr_types.get(eid.0) {
+        Some(&ty) => {
+            ty != env.arena.never && is_subtype(&env.arena, ty, env.arena.int_ty).unwrap_or(false)
+        }
+        None => !expr_has_non_int_literal(ast, eid),
+    }
+}
+
+fn expr_has_non_int_literal(ast: &AstArena, root: ExprId) -> bool {
+    let mut work = vec![root];
+    while let Some(eid) = work.pop() {
+        match ast.expr(eid) {
+            Some(
+                Expr::Rat(_)
+                | Expr::Float(_)
+                | Expr::String(_)
+                | Expr::StringInterp { .. }
+                | Expr::Bool(_)
+                | Expr::Atom(_),
+            ) => return true,
+            Some(Expr::Unary { operand, .. }) => work.push(*operand),
+            Some(Expr::Binary { lhs, rhs, .. }) => {
+                work.push(*lhs);
+                work.push(*rhs);
+            }
+            Some(Expr::Block { stmts, tail }) if stmts.is_empty() => {
+                if let Some(t) = tail {
+                    work.push(*t);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn collect_loop_meta(ast: &AstArena, interner: &Interner, loop_eid: ExprId) -> LoopMeta {
@@ -240,7 +271,8 @@ fn stop_bounds_dir(
     } else {
         return false;
     };
-    if !expr_is_int(env, other) || !expr_is_loop_invariant(ast, interner, other, variant_syms) {
+    if !expr_is_int(env, ast, other) || !expr_is_loop_invariant(ast, interner, other, variant_syms)
+    {
         return false;
     }
     let want_upper = matches!(kind, TopStopKind::While);

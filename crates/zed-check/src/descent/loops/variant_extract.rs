@@ -144,14 +144,14 @@ fn step_top_stmt(
                     && !um.has_non_bind.contains(&base)
                     && um.meta.initialized.contains(&base)
                     && !um.meta.bound_locals.contains(&base)
-                    && expr_is_int(um.env, *value)
+                    && expr_is_int(um.env, ast, *value)
                     && let Some(branches) =
                         extract_expr_branches(ast, interner, *value, syms, step_env)
                 {
                     out.insert(base, branches);
                 }
             } else if !um.gen_set.contains(sym) {
-                if expr_is_int(um.env, *value)
+                if expr_is_int(um.env, ast, *value)
                     && let Some(sv) = parse_step_val(ast, interner, *value, syms, step_env)
                 {
                     step_env.insert(*sym, sv);
@@ -303,7 +303,7 @@ fn collect_block_updates(
             }
             continue;
         };
-        let parsed = expr_is_int(um.env, *value)
+        let parsed = expr_is_int(um.env, ast, *value)
             .then(|| parse_step_val(ast, interner, *value, syms, &local_env))
             .flatten();
         if let Some(base) = is_primed_name(interner, *sym) {

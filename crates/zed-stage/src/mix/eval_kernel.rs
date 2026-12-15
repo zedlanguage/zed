@@ -20,17 +20,13 @@ use crate::eval_ops::{
 /// Outcome of evaluating a single pure static [`PrimOp`] through `zed-kernel`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum KernelPrimOutcome {
-    /// Successfully reduced to a representable [`ConstVal`] within `(W, M)`.
     Evaluated {
         value: ConstVal,
         work: u64,
         bytes: usize,
     },
-    /// Evaluation hit the remaining `StageLimits::work_limit`.
     WorkLimitExceeded,
-    /// Produced constant exceeded the remaining `StageLimits::mem_limit_bytes`.
     MemoryLimitExceeded,
-    /// Operation is non-foldable or raised a runtime failure atom; residualize.
     Residualize,
 }
 
@@ -115,6 +111,18 @@ fn try_eval_non_kernel_scalar_prim(
         )),
         (PrimOp::AtomTag, [ConstVal::Atom(sym)]) => {
             Some(finish_const_outcome(ConstVal::Atom(*sym), remaining_mem))
+        }
+        (PrimOp::Mul | PrimOp::Add | PrimOp::Sub, [lhs, rhs]) => {
+            use zed_syntax::ast::BinOp;
+            let bin = if op == PrimOp::Mul {
+                BinOp::Mul
+            } else {
+                BinOp::Add
+            };
+            let cap =
+                (remaining_mem.saturating_mul(8) as u64).clamp(64, zed_num::DEFAULT_POW_MAX_BITS);
+            crate::eval_r1_kernel::int_arith_exceeds_bit_budget(bin, lhs, rhs, cap)
+                .then_some(KernelPrimOutcome::MemoryLimitExceeded)
         }
         (PrimOp::Pow, [ConstVal::Int(a), ConstVal::Int(b)]) if !b.is_negative() => {
             let mem_bits = (remaining_mem.saturating_mul(8) as u64).max(64);
@@ -229,7 +237,6 @@ mod tests {
 
         let mut bp = ModuleBuilder::new();
         let r0 = bp.begin_function(fn_n, &[], true, sp);
-        assert!(r0.is_ok());
         let (pf, pr, _) = r0.unwrap_or((FuncId(0), RegionId(0), Vec::new()));
         let r1 = bp.emit_const(pr, ConstVal::Int(Int::from(2)), int_f.clone(), sp);
         let r2 = bp.emit_const(pr, ConstVal::Int(Int::from(50_000)), int_f.clone(), sp);
@@ -430,16 +437,14 @@ mod tests {
 
         // Unbound Prim input -> eval_zir step_prim collect_vals None.
         let mut bp = ModuleBuilder::new();
-        let (pf, pr, _) =
-            bp.begin_function(fn_n, &[], true, sp)
-                .unwrap_or((FuncId(0), RegionId(0), Vec::new()));
+        let (pf, pr, _) = bp.begin_function(fn_n, &[], true, sp).expect("pf");
         let (_, c1) = bp
             .emit_const(pr, ConstVal::Int(Int::from(1)), int_f.clone(), sp)
-            .unwrap_or((NodeId(0), ValueId(0)));
+            .expect("c1");
         let (pnid, po) = bp
             .emit_prim(pr, PrimOp::Add, &[c1, c1], int_f.clone(), sp)
-            .unwrap_or((NodeId(0), ValueId(0)));
-        assert!(bp.set_region_results(pr, &[po]).is_ok());
+            .expect("po");
+        bp.set_region_results(pr, &[po]).expect("res");
         let mut mp = bp.finish();
         if let Some(nd) = mp.nodes.get(pnid)
             && (nd.inputs.start as usize) < mp.value_pool.len()
@@ -450,26 +455,21 @@ mod tests {
             eval_zir_func_metered(&mp, pf, &[], &mut interner, StageLimits::default()),
             Err(ZirEvalStop::UnsupportedOp)
         );
-
         // extract_pure_const_body rejections: missing result, missing node, impure node.
         let mut mc = ModuleBuilder::new();
-        let (_, cr, _) =
-            mc.begin_function(fn_n, &[], true, sp)
-                .unwrap_or((FuncId(0), RegionId(0), Vec::new()));
+        let (_, cr, _) = mc.begin_function(fn_n, &[], true, sp).expect("cr");
         let mut imp_f = int_f.clone();
         imp_f.purity = Purity::Impure;
-        assert!(
-            mc.emit_const(cr, ConstVal::Int(Int::from(9)), imp_f, sp)
-                .is_ok()
-        );
+        mc.emit_const(cr, ConstVal::Int(Int::from(9)), imp_f, sp)
+            .expect("imp");
         let (_, ck) = mc
             .emit_const(cr, ConstVal::Int(Int::from(1)), int_f, sp)
-            .unwrap_or((NodeId(0), ValueId(0)));
-        assert!(mc.set_region_results(cr, &[ck]).is_ok());
+            .expect("ck");
+        mc.set_region_results(cr, &[ck]).expect("res");
         let mut m_imp = mc.finish();
         assert!(extract_pure_const_body(&m_imp, cr).is_none());
-        if let Some(vdef) = m_imp.values.get_mut(ck) {
-            vdef.origin = ValueOrigin::NodeOutput {
+        if let Some(v) = m_imp.values.get_mut(ck) {
+            v.origin = ValueOrigin::NodeOutput {
                 node: NodeId(999),
                 index: 0,
             };

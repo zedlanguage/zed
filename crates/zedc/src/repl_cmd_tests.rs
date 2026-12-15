@@ -196,13 +196,19 @@ fn repl_cmd_futamura_inspect_stats_promotion_cache_reset_and_parity() -> anyhow:
             .check_four_mode_parity("", "1 + 2", SyntaxMode::Legacy)
             .is_err()
     );
-    assert_eq!(
-        st_rev_patch.try_eval_query(key, &unit, "", "20 + 22", SyntaxMode::Legacy)?,
-        None
+    assert!(
+        st_rev_patch
+            .try_eval_query(key, &unit, "", "20 + 22", SyntaxMode::Legacy)
+            .is_err()
     );
     let mut st_rev_eval = FutamuraState::new(4096);
     st_rev_eval.eval_cap.revoke();
     assert!(st_rev_eval.verify_unit_artifact(&unit).is_err());
+    assert!(
+        st_rev_eval
+            .try_eval_query(key, &unit, "", "20 + 22", SyntaxMode::Legacy)
+            .is_err()
+    );
 
     // run_repl_script across DotAssign + JSON + :mode + :ir + :stats + :parity + :reset
     let out = run_repl_script(

@@ -286,3 +286,76 @@ pub fn resolve_wavefront_workers(requested: usize) -> Result<usize, WavefrontErr
         .unwrap_or(1);
     Ok(avail.clamp(1, WAVEFRONT_DEFAULT_MAX_WORKERS))
 }
+
+pub(crate) fn run_serial_antidiag_failure<F>(
+    layout: TileGridLayout,
+    top_row: &[i64],
+    left_col: &[i64],
+    eval_tile: &F,
+    fallback: (usize, u32),
+) -> WavefrontError
+where
+    F: Fn(TileBounds, &mut [i64], &[i64], &mut [i64]) -> Result<(), (usize, u32)>,
+{
+    let mut hb = top_row.to_vec();
+    let mut vb = left_col.to_vec();
+    let mut diag_h = vec![0i64; layout.n];
+    let mut diag_v = vec![0i64; layout.m];
+    let mut corners = vec![0i64; layout.tj_count];
+    let mut row_buf = vec![0i64; layout.tile_c + 1];
+    let mut left_in = vec![0i64; layout.tile_r];
+    let mut right_out = vec![0i64; layout.tile_r];
+    for diag in 0..layout.diagonals {
+        let (ti_lo, ti_hi) = layout.diag_tile_row_range(diag);
+        for ti in ti_lo..=ti_hi {
+            let tj = diag - ti;
+            let r0 = ti * layout.tile_r;
+            let r1 = (r0 + layout.tile_r).min(layout.m);
+            let c0 = tj * layout.tile_c;
+            let c1 = (c0 + layout.tile_c).min(layout.n);
+            let (w, h) = (c1 - c0, r1 - r0);
+            row_buf[0] = if tj == 0 { left_col[r0] } else { corners[tj] };
+            row_buf[1..=w].copy_from_slice(&hb[c0 + 1..=c1]);
+            left_in[..h].copy_from_slice(&vb[r0 + 1..=r1]);
+            let bounds = TileBounds {
+                r0,
+                r1,
+                c0,
+                c1,
+                ti,
+                tj,
+            };
+            if let Err((cell_idx, atom_id)) = eval_tile(
+                bounds,
+                &mut row_buf[..=w],
+                &left_in[..h],
+                &mut right_out[..h],
+            ) {
+                return WavefrontError::FailureAtom {
+                    wave: diag,
+                    cell_idx,
+                    atom_id,
+                };
+            }
+            diag_h[c0..c1].copy_from_slice(&row_buf[1..=w]);
+            diag_v[r0..r1].copy_from_slice(&right_out[..h]);
+        }
+        for ti in ti_lo..=ti_hi {
+            let tj = diag - ti;
+            let r0 = ti * layout.tile_r;
+            let r1 = (r0 + layout.tile_r).min(layout.m);
+            let c0 = tj * layout.tile_c;
+            let c1 = (c0 + layout.tile_c).min(layout.n);
+            if tj + 1 < layout.tj_count {
+                corners[tj + 1] = hb[c1];
+            }
+            hb[c0 + 1..=c1].copy_from_slice(&diag_h[c0..c1]);
+            vb[r0 + 1..=r1].copy_from_slice(&diag_v[r0..r1]);
+        }
+    }
+    WavefrontError::FailureAtom {
+        wave: 0,
+        cell_idx: fallback.0,
+        atom_id: fallback.1,
+    }
+}

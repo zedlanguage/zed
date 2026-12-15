@@ -52,9 +52,8 @@ local extract_cmp_bound(
   lhs: ExprId,
   rhs: ExprId,
   syms: ParseSyms,
-) -> LinearExpr | #none = if !expr_is_int(arena, expr_types, lhs) || !expr_is_int(arena, expr_types, rhs) {
-  #none
-} else {
+) -> LinearExpr | #none = if !expr_is_int(arena, expr_types, ast, lhs)
+  || !expr_is_int(arena, expr_types, ast, rhs) { #none } else {
   empty_env: Map(int, StepVal) = Map();
   pair: (LinearExpr, LinearExpr) | #none = if is_until {
     parse_until_linear_pair(ast, it, lhs, rhs, syms, empty_env)
@@ -350,22 +349,20 @@ verify_multi_var_loop_variant(
   empty_env: Map(int, StepVal) = Map();
   cands: [LinearExpr] = match explicit_measure {
     #none -> sbs,
-    me -> if !expr_is_int(arena, expr_types, me) { [] } else {
-      match parse_linear(ast, it, me, syms, empty_env) {
-        #none -> [],
-        ml -> loop i {
-          initial .a: [LinearExpr] = [];
-          while i < sbs.len;
-          match sbs[i] {
-            #outOfBounds -> {
-              break;
-            },
-            b -> if b.terms.keys().len == ml.terms.keys().len {
-              a' = a.push(b);
-            },
-          };
-        }.a,
-      }
+    me -> match parse_linear(ast, it, me, syms, empty_env) {
+      #none -> [],
+      ml -> loop i {
+        initial .a: [LinearExpr] = [];
+        while i < sbs.len;
+        match sbs[i] {
+          #outOfBounds -> {
+            break;
+          },
+          b -> if b.terms.keys().len == ml.terms.keys().len {
+            a' = a.push(b);
+          },
+        };
+      }.a,
     },
   };
   loop i {
