@@ -26,21 +26,21 @@ import util.{fill_i, gi, si};
 
 // --- 1. Private Scheduler Key-Packing Constants ---
 
-local MEM_KEY_EP_MUL: int = 65536;
+local MEM_KEY_EP_MUL = 65536;
 
-local MEM_KEY_BASE_MUL: int = 64;
+local MEM_KEY_BASE_MUL = 64;
 
-local MEM_KEY_OFF_MUL: int = 65536;
+local MEM_KEY_OFF_MUL = 65536;
 
-local MEM_KEY_OFF_BIAS: int = 32768;
+local MEM_KEY_OFF_BIAS = 32768;
 
-local CP_HEIGHT_CAP: int = 1000000;
+local CP_HEIGHT_CAP = 1000000;
 
-local KILL_CP_CAP: int = 262143;
+local KILL_CP_CAP = 262143;
 
-local SCHED_EPOCH_MUL: int = 1099511627776;
+local SCHED_EPOCH_MUL = 1099511627776;
 
-local SCHED_DELTA_MUL: int = 274877906944;
+local SCHED_DELTA_MUL = 274877906944;
 
 /// Result of scheduling one basic-block DAG under [ArchSchedModel].
 struct SchedResult {

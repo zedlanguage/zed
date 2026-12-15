@@ -64,95 +64,95 @@ import util.{mask_popcount};
 // --- 1. Target, ABI Profile, ISA, and Relocation Model Constants ---
 
 /// Release target `x86_64-linux` (`SysV AMD64`, ELF64).
-TARGET_X86_64_LINUX: int = 0;
+TARGET_X86_64_LINUX = 0;
 
 /// Release target `x86_64-macos` (`SysV AMD64` with leading `_`, Mach-O 64).
-TARGET_X86_64_MACOS: int = 1;
+TARGET_X86_64_MACOS = 1;
 
 /// Release target `x86_64-windows` (`Win64 x64`, PE32+ / COFF + SEH).
-TARGET_X86_64_WINDOWS: int = 2;
+TARGET_X86_64_WINDOWS = 2;
 
 /// Release target `aarch64-linux` (`AAPCS64 Linux`, ELF64).
-TARGET_AARCH64_LINUX: int = 3;
+TARGET_AARCH64_LINUX = 3;
 
 /// Release target `aarch64-macos` (`Apple ARM64`, Mach-O 64 + `x18` reserved + `MAP_JIT`).
-TARGET_AARCH64_MACOS: int = 4;
+TARGET_AARCH64_MACOS = 4;
 
 /// Release target `aarch64-windows` (`Windows ARM64`, PE32+ / COFF + `x18` TEB + SEH).
-TARGET_AARCH64_WINDOWS: int = 5;
+TARGET_AARCH64_WINDOWS = 5;
 
 /// Release target `wasm32-wasi` (`Wasm32 WASI`, `$__stack_pointer`, `wasi_snapshot_preview1`).
-TARGET_WASM32_WASI: int = 6;
+TARGET_WASM32_WASI = 6;
 
 /// ABI profile `sysv_amd64` (`x86_64-linux`, `x86_64-macos`).
-ABI_SYSV_AMD64: int = 0;
+ABI_SYSV_AMD64 = 0;
 
 /// ABI profile `win64_x64` (`x86_64-windows`).
-ABI_WIN64_X64: int = 1;
+ABI_WIN64_X64 = 1;
 
 /// ABI profile `aapcs64_linux` (`aarch64-linux`).
-ABI_AAPCS64_LINUX: int = 2;
+ABI_AAPCS64_LINUX = 2;
 
 /// ABI profile `apple_arm64` (`aarch64-macos`).
-ABI_APPLE_ARM64: int = 3;
+ABI_APPLE_ARM64 = 3;
 
 /// ABI profile `windows_arm64` (`aarch64-windows`).
-ABI_WINDOWS_ARM64: int = 4;
+ABI_WINDOWS_ARM64 = 4;
 
 /// ABI profile `wasm32_wasi` (`wasm32-wasi`).
-ABI_WASM32_WASI: int = 5;
+ABI_WASM32_WASI = 5;
 
 /// ISA tag `x86_64` (two-address GPRs `0..=15`, XMM `0..=15`).
-ISA_X86_64: int = 0;
+ISA_X86_64 = 0;
 
 /// ISA tag `aarch64` (three-address GPRs `0..=31`, FP/SIMD `0..=31`).
-ISA_AARCH64: int = 1;
+ISA_AARCH64 = 1;
 
 /// ISA tag `wasm32` (typed value stack + linear-memory shadow stack).
-ISA_WASM32: int = 2;
+ISA_WASM32 = 2;
 
 /// ELF64 x86-64 relocation model (`R_X86_64_*`).
-RELOC_ELF_X64: int = 0;
+RELOC_ELF_X64 = 0;
 
 /// Mach-O 64 x86-64 relocation model (`X86_64_RELOC_*`).
-RELOC_MACHO_X64: int = 1;
+RELOC_MACHO_X64 = 1;
 
 /// COFF/PE32+ x86-64 relocation model (`IMAGE_REL_AMD64_*`).
-RELOC_COFF_X64: int = 2;
+RELOC_COFF_X64 = 2;
 
 /// ELF64 AArch64 relocation model (`R_AARCH64_*`).
-RELOC_ELF_ARM64: int = 3;
+RELOC_ELF_ARM64 = 3;
 
 /// Mach-O 64 ARM64 relocation model (`ARM64_RELOC_PAGE21`, `PAGEOFF12`, `GOT_LOAD_PAGE21`).
-RELOC_MACHO_ARM64_PAGE21: int = 4;
+RELOC_MACHO_ARM64_PAGE21 = 4;
 
 /// COFF/PE32+ ARM64 relocation model (`IMAGE_REL_ARM64_*`).
-RELOC_COFF_ARM64: int = 5;
+RELOC_COFF_ARM64 = 5;
 
 /// Wasm32 WASI import/index relocation model (no hardware relocations).
-RELOC_WASM_WASI: int = 6;
+RELOC_WASM_WASI = 6;
 
-local TARGET_COUNT: int = 7;
+local TARGET_COUNT = 7;
 
-local PROBE_CAL_VEC_WIN64: int = 10;
+local PROBE_CAL_VEC_WIN64 = 10;
 
-local PROBE_CAL_VEC_ARM64: int = 8;
+local PROBE_CAL_VEC_ARM64 = 8;
 
-local PROBE_ALLOC_X64: int = 14;
+local PROBE_ALLOC_X64 = 14;
 
-local PROBE_ALLOC_AAPCS64: int = 27;
+local PROBE_ALLOC_AAPCS64 = 27;
 
-local PROBE_ALLOC_ARM64_X18: int = 26;
+local PROBE_ALLOC_ARM64_X18 = 26;
 
-local PROBE_MUL_X18: int = 512;
+local PROBE_MUL_X18 = 512;
 
-local PROBE_MUL_SEH: int = 1024;
+local PROBE_MUL_SEH = 1024;
 
-local PROBE_MUL_PFX: int = 2048;
+local PROBE_MUL_PFX = 2048;
 
-local PROBE_MUL_CAL_VEC: int = 16;
+local PROBE_MUL_CAL_VEC = 16;
 
-local PROBE_MUL_ALLOC: int = 8192;
+local PROBE_MUL_ALLOC = 8192;
 
 // --- 2. Declarative Descriptor Records ---
 

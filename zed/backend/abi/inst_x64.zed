@@ -68,61 +68,61 @@ import util.{fits_i32, fits_i8, gi, push_u32_le, read_i32_le};
 // --- 1. x86-64 Frame / `__chkstk` Instruction Tags (`0..=18`) ---
 
 /// Push 64-bit GPR (`push r64`).
-X64_PUSH_R: int = 0;
+X64_PUSH_R = 0;
 
 /// Pop 64-bit GPR (`pop r64`).
-X64_POP_R: int = 1;
+X64_POP_R = 1;
 
 /// Move 64-bit GPR-to-GPR (`mov r64, r64`).
-X64_MOV_RR: int = 2;
+X64_MOV_RR = 2;
 
 /// Subtract signed immediate from 64-bit GPR (`sub r64, imm`).
-X64_SUB_RI: int = 3;
+X64_SUB_RI = 3;
 
 /// Add signed immediate to 64-bit GPR (`add r64, imm`).
-X64_ADD_RI: int = 4;
+X64_ADD_RI = 4;
 
 /// Subtract 64-bit GPR from GPR (`sub r64, r64`).
-X64_SUB_RR: int = 5;
+X64_SUB_RR = 5;
 
 /// Compare 64-bit GPRs (`cmp r64, r64`).
-X64_CMP_RR: int = 6;
+X64_CMP_RR = 6;
 
 /// Bitwise XOR 64-bit GPRs (`xor r64, r64`).
-X64_XOR_RR: int = 7;
+X64_XOR_RR = 7;
 
 /// Move sign-extended 32-bit immediate into 64-bit GPR (`mov r64, imm32`).
-X64_MOV_RI32: int = 8;
+X64_MOV_RI32 = 8;
 
 /// Load effective address (`lea r64, [base + disp]`).
-X64_LEA_MEM: int = 9;
+X64_LEA_MEM = 9;
 
 /// Load 64-bit GPR from memory (`mov r64, [base + disp]`).
-X64_LOAD_MEM: int = 10;
+X64_LOAD_MEM = 10;
 
 /// Store 64-bit GPR to memory (`mov [base + disp], r64`).
-X64_STORE_MEM: int = 11;
+X64_STORE_MEM = 11;
 
 /// Test memory against GPR (`test [base + disp], r64`).
-X64_TEST_MEM: int = 12;
+X64_TEST_MEM = 12;
 
 /// Aligned 128-bit XMM store (`movaps [base + disp], xmm`).
-X64_MOVAPS_STORE: int = 13;
+X64_MOVAPS_STORE = 13;
 
 /// Aligned 128-bit XMM load (`movaps xmm, [base + disp]`).
-X64_MOVAPS_LOAD: int = 14;
+X64_MOVAPS_LOAD = 14;
 
 /// Near relative 32-bit call (`call rel32`).
-X64_CALL_REL32: int = 15;
+X64_CALL_REL32 = 15;
 
 /// Short conditional jump (`jcc rel8`).
-X64_JCC_REL8: int = 16;
+X64_JCC_REL8 = 16;
 
 /// Near return (`ret`).
-X64_RET: int = 17;
+X64_RET = 17;
 
 /// Bitwise XOR XMM registers (`xorps xmm, xmm`).
-X64_XORPS_RR: int = 18;
+X64_XORPS_RR = 18;
 
 /// Canonical x86-64 instruction for prologue/epilogue/`__chkstk` synthesis and round-trip decode.
 struct X64Inst { op: int, dst: int, src: int, disp: int, imm: int, cc: int }

@@ -21,34 +21,34 @@ import pipeline.{cert_lower_a64, cert_lower_x64};
 import x64.{X64_CMOVCC, X64_CMP_RR, X64_LOAD, X64_RET, X64_STORE, x64_encode_into, x64_inst};
 
 /// Benchmark region byte length (`8 * WORD_BYTES = 64`).
-local BENCH_REGION_LEN: int = 64;
+local BENCH_REGION_LEN = 64;
 
 /// Number of 8-byte slots in the A64 memory-safety benchmark region.
-local BENCH_A64_SLOTS: int = 8;
+local BENCH_A64_SLOTS = 8;
 
 /// Number of base 8-byte slots in the x64 CT benchmark (`off + WORD_BYTES` stays within 64 bytes).
-local BENCH_X64_SLOTS: int = 7;
+local BENCH_X64_SLOTS = 7;
 
 /// x86-64 `CMOVL` condition code (`12`) used in the `@cryptosafe` block benchmark.
-local BENCH_X64_CC_L: int = 12;
+local BENCH_X64_CC_L = 12;
 
 /// Entry secret taint mask marking register `1` (`rcx`) as `#secret`.
-local BENCH_SECRET_REG1_MASK: int = 2;
+local BENCH_SECRET_REG1_MASK = 2;
 
 /// Digest multiplier for `mv_bench_run_a64_check`.
-local BENCH_A64_DIGEST_SCALE: int = 100000;
+local BENCH_A64_DIGEST_SCALE = 100000;
 
 /// Digest multiplier for `mv_bench_run_x64_ct`.
-local BENCH_X64_DIGEST_SCALE: int = 10000;
+local BENCH_X64_DIGEST_SCALE = 10000;
 
 /// Knuth multiplicative hash constant for deterministic certificate benchmark immediates.
-local BENCH_CERT_HASH_MULT: int = 2654435761;
+local BENCH_CERT_HASH_MULT = 2654435761;
 
 /// Prime modulus for deterministic certificate benchmark immediates.
-local BENCH_CERT_IMM_MOD: int = 2000003;
+local BENCH_CERT_IMM_MOD = 2000003;
 
 /// Centering offset for signed certificate benchmark immediates.
-local BENCH_CERT_IMM_BIAS: int = 1000001;
+local BENCH_CERT_IMM_BIAS = 1000001;
 
 /// Pre-built AArch64 `.text` word buffer and matching untrusted [MopHints] for memory-safety scaling.
 ///

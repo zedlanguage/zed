@@ -23,10 +23,10 @@
 import opt.cross_fn_fuse_ext.{test_cross_fn_fuse_ext};
 
 /// Default maximum node count for a fusible collection producer or consumer callee.
-DEFAULT_MAX_CALLEE_NODES: int = 256;
+DEFAULT_MAX_CALLEE_NODES = 256;
 
 /// Default maximum cumulative inlined node growth per caller function.
-DEFAULT_MAX_CALLER_GROWTH: int = 512;
+DEFAULT_MAX_CALLER_GROWTH = 512;
 
 /// Inter-procedural collection producer or consumer role of a pure non-recursive function.
 type CollectionRole = #none | #collectionProducer | #collectionConsumer(int) | #collectionTransformer(int);

@@ -53,17 +53,50 @@ import domains.low_float.{
   low_float_is_nan,
 };
 
+/// Maximum finite biased exponent for IEEE binary16 / E5M2 (`30`).
+local F16_MAX_FINITE_EXP = 30;
+
+/// Maximum finite biased exponent for E4M3 (`14`).
+local F8E4M3_MAX_EXP = 14;
+
+/// Maximum finite biased exponent for E4M3FN / E4M3FNUZ (`15`).
+local F8E4M3FN_MAX_EXP = 15;
+
+/// Maximum finite biased exponent for E5M2FNUZ (`31`).
+local F8E5M2FNUZ_MAX_EXP = 31;
+
+/// Maximum finite biased exponent for E2M3 / E2M1 (`3`).
+local F6E2M3_MAX_EXP = 3;
+
+/// Maximum finite biased exponent for E3M2 (`7`).
+local F6E3M2_MAX_EXP = 7;
+
+/// Maximum finite significand field for 3-bit mantissa formats (`7`).
+local F8E4M3_MAX_MANT = 7;
+
+/// Maximum finite significand field for E4M3FN (`6`, excluding `0b111` NaN).
+local F8E4M3FN_MAX_MANT = 6;
+
+/// Maximum finite significand field for 2-bit mantissa formats (`3`).
+local F8E5M2_MAX_MANT = 3;
+
+/// Exponent difference clamp for fast subnormal/overflow short-circuiting (`128`).
+local HALF_EXP_BOUND = 128;
+
+/// Half-way rounding tie numerator factor (`3/2` scaled by 2).
+local TIE_ROUND_FACTOR = 3;
+
 /// Canonical IEEE-754 quiet `f64` NaN bit pattern (`0x7ff8_0000_0000_0000`).
-CANON_F64_NAN_BITS: int = 9221120237041090560;
+CANON_F64_NAN_BITS = 9221120237041090560;
 
 /// Canonical IEEE-754 `+Inf` `f64` bit pattern (`0x7ff0_0000_0000_0000`).
-CANON_F64_POS_INF_BITS: int = 9218868437227405312;
+CANON_F64_POS_INF_BITS = 9218868437227405312;
 
 /// Canonical IEEE-754 `-Inf` `f64` bit pattern (`0xfff0_0000_0000_0000`).
-CANON_F64_NEG_INF_BITS: int = 18442240474082181120;
+CANON_F64_NEG_INF_BITS = 18442240474082181120;
 
 /// Canonical IEEE-754 `-0.0` `f64` bit pattern (`0x8000_0000_0000_0000`).
-CANON_F64_NEG_ZERO_BITS: int = 9223372036854775808;
+CANON_F64_NEG_ZERO_BITS = 9223372036854775808;
 
 /// Fast bit length of non-negative arbitrary-precision integer [n] (`0` for `n <= 0`).
 local int_bit_len_fast(n: int) -> int {
@@ -123,17 +156,17 @@ local format_sign_bit_int(fmt: FloatFormat) -> int = match fmt {
 local max_finite_fields_int(fmt: FloatFormat) -> (int, int) = match fmt {
   #f64 -> (F64_MAX_FINITE_EXP, F64_FRAC_MASK),
   #f32 -> (F32_MAX_FINITE_EXP, F32_FRAC_MASK),
-  #f16 -> (30, F16_FRAC_MASK),
+  #f16 -> (F16_MAX_FINITE_EXP, F16_FRAC_MASK),
   #bf16 -> (F32_MAX_FINITE_EXP, F32_EXP_BIAS),
   #tf32 -> (F32_MAX_FINITE_EXP, F16_FRAC_MASK),
-  #f8e4m3 -> (14, 7),
-  #f8e4m3fn -> (15, 6),
-  #f8e4m3fnuz -> (15, 7),
-  #f8e5m2 -> (30, 3),
-  #f8e5m2fnuz -> (31, 3),
-  #f6e2m3 -> (3, 7),
-  #f6e3m2 -> (7, 3),
-  #f4e2m1 -> (3, 1),
+  #f8e4m3 -> (F8E4M3_MAX_EXP, F8E4M3_MAX_MANT),
+  #f8e4m3fn -> (F8E4M3FN_MAX_EXP, F8E4M3FN_MAX_MANT),
+  #f8e4m3fnuz -> (F8E4M3FN_MAX_EXP, F8E4M3_MAX_MANT),
+  #f8e5m2 -> (F16_MAX_FINITE_EXP, F8E5M2_MAX_MANT),
+  #f8e5m2fnuz -> (F8E5M2FNUZ_MAX_EXP, F8E5M2_MAX_MANT),
+  #f6e2m3 -> (F6E2M3_MAX_EXP, F8E4M3_MAX_MANT),
+  #f6e3m2 -> (F6E3M2_MAX_EXP, F8E5M2_MAX_MANT),
+  #f4e2m1 -> (F6E2M3_MAX_EXP, 1),
   _ -> (E8M0_MAX_FINITE_BITS, 0),
 };
 
@@ -180,11 +213,11 @@ local encode_ratio_to_e8m0(num: int, den: int, neg: bool, overflow: OverflowMode
     E8M0_NAN_BITS
   } else {
     diff = int_bit_len_fast(num) - int_bit_len_fast(den);
-    if diff < -128 { 0 } else if diff > 128 {
+    if diff < -HALF_EXP_BOUND { 0 } else if diff > HALF_EXP_BOUND {
       match overflow { #saturate -> E8M0_MAX_FINITE_BITS, #nonSaturate -> E8M0_NAN_BITS }
     } else {
       e0 = if cmp_shifted(num, den, diff) < 0 then diff - 1 else diff;
-      c = cmp_shifted(num, den * 3, e0 - 1);
+      c = cmp_shifted(num, den * TIE_ROUND_FACTOR, e0 - 1);
       e1 = if c > 0 || c == 0 && bitAnd(e0 + F32_EXP_BIAS, 1) != 0 then e0 + 1 else e0;
       if e1 < -F32_EXP_BIAS { 0 } else if e1 > F32_EMAX {
         match overflow { #saturate -> E8M0_MAX_FINITE_BITS, #nonSaturate -> E8M0_NAN_BITS }
