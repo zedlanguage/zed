@@ -189,7 +189,9 @@ local dec_mem(w: int) -> ArmInst {
       && opc == 1
       && mode == 1
       && is_ld == 1 then 55 else op_invalid();
-    if op < 0 { invalid_inst() } else { mk_inst(op, rd, rn, 0, ra, imm, 0, 0) }
+    bad_pair = is_ld == 1 && rd == ra
+      || is_fp == 0 && (mode == 1 || mode == 3) && rn != 31 && (rd == rn || ra == rn);
+    if op < 0 || bad_pair { invalid_inst() } else { mk_inst(op, rd, rn, 0, ra, imm, 0, 0) }
   } else { invalid_inst() }
 }
 
@@ -234,7 +236,7 @@ local dec_neon_intrinsics(w: int) -> ArmInst {
     mk_inst(60, rd, rn, 0, 0, 0, 0, 0)
   } else if ubits(w, 10, 22) == 229455 { mk_inst(61, rd, rn, 0, 0, 0, 0, 0) } else if ubits(w, 21, 11) == 624
     && ubits(w, 10, 6) == 0 { mk_inst(62, rd, rn, rm, 0, 0, 0, 0) } else if ubits(w, 21, 11) == 628
-    && ubits(w, 10, 6) == 37 { mk_inst(63, rd, rn, rm, 0, 0, 0, 0) } else if ubits(w, 21, 11) == 113
+    && ubits(w, 10, 6) == 37 { mk_inst(63, rd, rn, rm, 0, 0, 0, 0) } else if ubits(w, 21, 11) == 119
     && ubits(w, 10, 6) == 56 { mk_inst(64, rd, rn, rm, 0, 0, 0, 0) } else { invalid_inst() }
 }
 

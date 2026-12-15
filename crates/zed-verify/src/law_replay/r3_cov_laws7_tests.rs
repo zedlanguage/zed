@@ -3,18 +3,21 @@
 
 use std::error::Error;
 
+use zed_hash::Digest;
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
     AliasClass, ConstVal, EdgeFact, EmptyLevelPolicy, LineageTransform, ModuleBuilder,
-    NodeRemapInfo, ParamSpec, PortOp, PrimOp, RegionKind, RemapMoveKind, ZirRemapOp, ZirType,
+    NodeRemapInfo, ParamSpec, PortOp, PrimOp, RegionKind, ReindexEmitSpec, RemapMoveKind,
+    ZIR_INJECTIVITY_CATALOG_VERSION, ZirCatalogEntry, ZirEdgeInvertibility, ZirInjectivityCert,
+    ZirRemapOp, ZirType, ZirWitnessDetail, alpha_hash_cert, alpha_hash_module,
 };
 
-use crate::cert::AlgebraLawId;
+use crate::cert::{AlgebraLawId, RewriteStep, StepJustification, VerifyCert};
 
-use super::LawReplayContext;
-use super::r3_cov_laws6_tests::try_replay_one;
+use super::r3_cov_laws6_tests::{bfs_compact_ids, try_replay_one};
+use super::{LawReplayContext, replay_law_cert};
 
 type Res = Result<(), Box<dyn Error>>;
 
@@ -317,6 +320,82 @@ fn cov_verify_groups_d1_d2_d3_d4_with_bfs_compact_ids() -> Res {
         (AlgebraLawId::OrderReversalDualFold, vec![ac_ne]),
     ] {
         try_replay_one(&m, &interner, &ctx, law, &nodes)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn reindex_fusion_replay_rejects_arity2_key_lambdas() -> Res {
+    let mut it = Interner::new();
+    let ctx = LawReplayContext::strict();
+    let mut b = ModuleBuilder::new();
+    let (fid, rid, ps) = b.begin_function(
+        it.intern("v_law2_a2"),
+        &[ParamSpec::new(f_map_int())],
+        true,
+        sp(),
+    )?;
+    b.set_entry(fid);
+    let (l1, lp1) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(f_int())])?;
+    b.set_region_results(l1, &[lp1[0]])?;
+    let fn1 = EdgeFact::typed(ZirType::Function {
+        params: vec![ZirType::Int],
+        results: vec![ZirType::Int],
+    });
+    let (_, u_lam) = b.emit_lambda(rid, l1, 1, 1, &[], fn1, sp())?;
+    let (l2, lp2) = b.create_region(
+        RegionKind::Lambda,
+        &[ParamSpec::new(f_int()), ParamSpec::new(f_int())],
+    )?;
+    b.set_region_results(l2, &[lp2[0]])?;
+    let fn2 = EdgeFact::typed(ZirType::Function {
+        params: vec![ZirType::Int, ZirType::Int],
+        results: vec![ZirType::Int],
+    });
+    let (_, b_lam) = b.emit_lambda(rid, l2, 2, 1, &[], fn2, sp())?;
+    let mut cert = ZirInjectivityCert {
+        catalog_version: ZIR_INJECTIVITY_CATALOG_VERSION,
+        entry: ZirCatalogEntry::StrictMonotone,
+        invertibility: ZirEdgeInvertibility::Bijective,
+        requires_collision_atom: false,
+        digest: Digest::ZERO,
+        detail: ZirWitnessDetail::MonotoneIntAffine {
+            slope: Int::from(2),
+            offset: Int::one(),
+        },
+        sub_witnesses: Vec::new(),
+    };
+    cert.digest = alpha_hash_cert(&cert, &it);
+    let spec = ReindexEmitSpec {
+        move_kind: RemapMoveKind::Repack,
+        cert,
+        lineage: LineageTransform::Preserve,
+        empty_level_policy: EmptyLevelPolicy::PreserveEmpty,
+        may_collide: false,
+        keypath: None,
+    };
+    let (n1, v1) = b.emit_reindex(rid, ps[0], b_lam, None, spec.clone(), f_map_int(), sp())?;
+    let (n2, v2) = b.emit_reindex(rid, v1, u_lam, None, spec.clone(), f_map_int(), sp())?;
+    let (n3, v3) = b.emit_reindex(rid, v2, u_lam, None, spec.clone(), f_map_int(), sp())?;
+    let (n4, v4) = b.emit_reindex(rid, v3, b_lam, None, spec, f_map_int(), sp())?;
+    b.set_region_results(rid, &[v4])?;
+    let m = b.finish();
+    let h = alpha_hash_module(&m, &it)?;
+    for pair in [[n1, n2], [n3, n4]] {
+        let vc = VerifyCert {
+            initial: h,
+            final_addr: h,
+            steps: vec![RewriteStep {
+                before: h,
+                after: h,
+                matched: bfs_compact_ids(&m, &pair),
+                justification: StepJustification::Law {
+                    law: AlgebraLawId::ReindexFusion,
+                    side: None,
+                },
+            }],
+        };
+        assert!(replay_law_cert(&m, &m, &vc, &it, &ctx).is_err());
     }
     Ok(())
 }

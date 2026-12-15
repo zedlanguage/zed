@@ -15,9 +15,10 @@ use super::affine_wf::{
     AffineWavefrontError, AffineWavefrontShape, skew_shear, solve_affine_wavefront,
     unimodular_completion, verify_affine_wavefront_shape,
 };
-use super::analyze::{Reject, analyze_func, resolve_value, special_func_mask};
+use super::analyze::{Reject, analyze_func, resolve_value};
 use super::guard::{CmpOp, DimRange, GuardArena, GuardCtx, GuardNode, const_int_of};
 use super::lower_tests::{Res, b_f, call_self, i_f, int_c, shift, sp};
+use super::special_func_mask;
 use super::{RecDpConfig, rec_dp_module};
 
 #[test]

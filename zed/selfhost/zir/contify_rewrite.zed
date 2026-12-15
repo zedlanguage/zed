@@ -5,13 +5,9 @@
 //! `rewrite_all_functions`, `drain_stack`, `step_region`, `dispatch_node`). The rewriter state, its frame
 //! types, and its small accessor methods live in `zir.contify_rewrite_types`.
 
-import zir.builder.{
-  builder_begin_function,
-  builder_finish,
-  builder_new,
-  builder_record_memoized,
-  builder_set_entry,
-};
+import zir.attached_plans.{copy_attached_plans};
+
+import zir.builder.{builder_begin_function, builder_finish, builder_new, builder_set_entry};
 
 import zir.ffi_meta_mod.{builder_copy_ffi_metadata_from};
 
@@ -40,9 +36,16 @@ import zir.contify_meta.{meta_index_build, tail_reach_build};
 
 import zir.contify_meta_rw.{rewriter_flush_keypaths_since, rewriter_queue_keypath_if_present};
 
+import zir.contify_types_ops.{vid_idx};
+
 import zir.contify_region_ops.{make_param_specs, pair_params, rewriter_direct_exit_for_region};
 
-import zir.contify_region_ops_step.{rewriter_step_else_handle, rewriter_step_gamma, rewriter_step_theta};
+import zir.contify_region_ops_step.{
+  rewriter_step_else_handle,
+  rewriter_step_gamma,
+  rewriter_step_parallel_node,
+  rewriter_step_theta,
+};
 
 import zir.contify_rewrite_types.{
   RegionFrame,
@@ -103,7 +106,20 @@ rewrite_module(module: ZirModule, planned: PlannedContify) -> ZirModule | #err(Z
         b_ffi = builder_copy_ffi_metadata_from(rw1.builder, module, func_remap);
         out0 = builder_finish(b_ffi);
         out1 = remap_intrinsics_metadata(module, func_remap, out0);
-        remap_linalg_ad_metadata(module, func_remap, out1)
+        out2 = remap_linalg_ad_metadata(module, func_remap, out1);
+        ev = rw1.ever_val_map;
+        def_oi: OptInt = #none;
+        copy_attached_plans(
+          module,
+          out2,
+          v -> {
+            vi = vid_idx(v);
+            if vi < 0 || vi >= ev.len { #none } else { ev[vi] else #outOfBounds -> def_oi }
+          },
+          fid -> if fid < 0 || fid >= func_remap.len { #none } else {
+            func_remap[fid] else #outOfBounds -> def_oi
+          },
+        )
       },
     }
   },
@@ -170,23 +186,16 @@ rewriter_new(src: ZirModule, planned: PlannedContify) -> Rewriter | #err(ZirErro
         #some(e) -> builder_set_entry(fin.b, fin.func_map[e] else #outOfBounds -> 0),
         #none -> fin.b,
       };
-      b3 = loop i {
-        initial .cur = b2;
-        while i < src.memoized_funcs.len;
-        old_f = src.memoized_funcs[i] else #outOfBounds -> -1;
-        cur' = if old_f >= 0 && old_f < fin.func_map.len {
-          builder_record_memoized(cur, fin.func_map[old_f] else #outOfBounds -> 0)
-        } else { cur };
-      }.cur;
       Rewriter(
         src:,
         planned:,
-        builder: b3,
+        builder: b2,
         first_err: #none,
         exits: exit_table_new(),
         func_map: fin.func_map,
         region_map: fin.region_map,
         val_map: fill_opt_ints(src.values.len),
+        ever_val_map: fill_opt_ints(src.values.len),
         undo: empty_undo,
         stack: empty_stack,
         meta: meta_index_build(src),
@@ -420,6 +429,13 @@ local rewriter_dispatch_node(
       span,
     ),
     #theta(body) -> rewriter_step_theta(rw, rf, nid, body, span),
+    (#parBool(_, _, _) | #parFork(_, _, _, _) | #dagSchedule(_, _, _)) -> rewriter_step_parallel_node(
+      rw,
+      rf,
+      nid,
+      kind,
+      span,
+    ),
     #loadParam(index) -> rewriter_step_load_param(rw, rf, nid, index, span),
     #returnNode -> rewriter_step_return(rw, rf, nid, span),
     _ -> rewriter_copy_leaf(rw, rf, nid, kind, span),

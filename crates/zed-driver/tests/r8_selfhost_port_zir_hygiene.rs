@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use helpers::{TestRes, check_file_hygiene, typecheck_modules, zed_files, zir_dir};
+use helpers::{TestRes, check_file_hygiene, run_staged_jit, typecheck_modules, zed_files, zir_dir};
 use zed_driver::{
     DocSiteConfig, SyntaxMode, extract_doc_workspace, format_doc_issue, verify_doc_workspace,
 };
@@ -173,4 +173,186 @@ typecheck_tests! {
     typecheck_zir_group_5 => 5;
     typecheck_zir_group_6 => 6;
     typecheck_zir_group_7 => 7;
+}
+
+#[test]
+fn selfhost_contify_rewrites_par_bool_par_fork_dag_and_preserves_plans() -> TestRes {
+    use zed_num::Int;
+    use zed_span::Span;
+    use zed_zir::{
+        ApplyTarget, ConstVal, DagChunkEdge, DagChunkMeta, DagInputSource, DagScheduleEmitSpec,
+        EdgeFact, ForkMode, JoinMode, ModuleBuilder, ParBoolOp, ParForkEmitSpec, ParamSpec, PrimOp,
+        RegionKind, ThetaKeyOnlySplit, ThetaLoopKind, ThetaLoopPlan, ThetaStepCountSpec,
+        WorkQuantum, ZirType, alpha_hash_module, contify_module, encode_binary, validate_module,
+    };
+
+    let mut int = Interner::new();
+    let syn = Span::synthetic();
+    let fi = EdgeFact::typed(ZirType::Int);
+    let fb = EdgeFact::typed(ZirType::Bool);
+    let q = WorkQuantum::constant(25, 50, 0);
+    let mut b = ModuleBuilder::new();
+    let (fid, r0, ps) = b.begin_function(
+        int.intern("f"),
+        &[ParamSpec::new(fb.clone()), ParamSpec::new(fi.clone())],
+        true,
+        syn,
+    )?;
+    b.set_entry(fid);
+    b.record_memoized(fid);
+
+    let (pb0, _) = b.create_region(RegionKind::ParBoolBranch, &[ParamSpec::new(fi.clone())])?;
+    let (_, t0) = b.emit_const(pb0, ConstVal::Bool(true), fb.clone(), syn)?;
+    b.set_region_results(pb0, &[t0])?;
+    let (pb1, _) = b.create_region(RegionKind::ParBoolBranch, &[ParamSpec::new(fi.clone())])?;
+    let (_, t1) = b.emit_const(pb1, ConstVal::Bool(false), fb.clone(), syn)?;
+    b.set_region_results(pb1, &[t1])?;
+    let (_, pb_v) = b.emit_par_bool(r0, ParBoolOp::Or, false, &[ps[1]], &[pb0, pb1], fb, syn)?;
+
+    let (pf0, _) = b.create_region(RegionKind::ParForkBranch, &[ParamSpec::new(fi.clone())])?;
+    let (_, pf0_lp) = b.emit_load_param(pf0, 0, fi.clone(), syn)?;
+    b.set_region_results(pf0, &[pf0_lp])?;
+    let (pf1, _) = b.create_region(RegionKind::ParForkBranch, &[ParamSpec::new(fi.clone())])?;
+    let (_, c1) = b.emit_const(pf1, ConstVal::Int(Int::from(1)), fi.clone(), syn)?;
+    b.set_region_results(pf1, &[c1])?;
+    let (_, pf_vs) = b.emit_par_fork(
+        r0,
+        ParForkEmitSpec {
+            join_mode: JoinMode::All,
+            fork_mode: ForkMode::Guarded,
+            spec_arm_mask: 0,
+            guard: Some(pb_v),
+            forwarded_inputs: &[ps[1]],
+            branches: &[pf0, pf1],
+            branch_quanta: vec![q, q],
+            out_facts: &[fi.clone(), fi.clone()],
+            spec_mem_headroom_pct: 0,
+            cryptosafe: false,
+        },
+        syn,
+    )?;
+
+    let (dc0, _) = b.create_region(RegionKind::DagChunk, &[ParamSpec::new(fi.clone())])?;
+    let (_, dc0_lp) = b.emit_load_param(dc0, 0, fi.clone(), syn)?;
+    b.set_region_results(dc0, &[dc0_lp])?;
+    let (dc1, _) = b.create_region(RegionKind::DagChunk, &[ParamSpec::new(fi.clone())])?;
+    let (_, dc1_lp) = b.emit_load_param(dc1, 0, fi.clone(), syn)?;
+    b.set_region_results(dc1, &[dc1_lp])?;
+    let (_, dag_vs) = b.emit_dag_schedule(
+        r0,
+        DagScheduleEmitSpec {
+            fork_mode: ForkMode::Guarded,
+            guard: Some(ps[0]),
+            outer_inputs: &[pf_vs[0]],
+            chunks: vec![
+                DagChunkMeta {
+                    region: dc0,
+                    quantum: q,
+                    heft_rank: 20,
+                    lpt_rank: 10,
+                    heft_lane: 0,
+                    input_sources: vec![DagInputSource::OuterInput(0)],
+                    result_count: 1,
+                },
+                DagChunkMeta {
+                    region: dc1,
+                    quantum: q,
+                    heft_rank: 10,
+                    lpt_rank: 10,
+                    heft_lane: 0,
+                    input_sources: vec![DagInputSource::ChunkOutput {
+                        chunk: 0,
+                        result_idx: 0,
+                    }],
+                    result_count: 1,
+                },
+            ],
+            edges: vec![DagChunkEdge {
+                from_chunk: 0,
+                to_chunk: 1,
+            }],
+            output_sources: vec![(1, 0)],
+            out_facts: std::slice::from_ref(&fi),
+        },
+        syn,
+    )?;
+
+    let (lr, _) = b.create_region(RegionKind::Lambda, &[ParamSpec::new(fi.clone())])?;
+    let (_, l_lp) = b.emit_load_param(lr, 0, fi.clone(), syn)?;
+    let (_, sum) = b.emit_prim(lr, PrimOp::Add, &[l_lp, pf_vs[1]], fi.clone(), syn)?;
+    b.set_region_results(lr, &[sum])?;
+    let fn_f = EdgeFact::typed(ZirType::Function {
+        params: vec![ZirType::Int],
+        results: vec![ZirType::Int],
+    });
+    let (_, lam_v) = b.emit_lambda(r0, lr, 1, 1, &[], fn_f, syn)?;
+    let (_, res) = b.emit_apply(
+        r0,
+        ApplyTarget::Indirect,
+        &[lam_v, dag_vs[0]],
+        std::slice::from_ref(&fi),
+        syn,
+    )?;
+    b.set_region_results(r0, &res)?;
+    b.attach_theta_plan(ThetaLoopPlan::new(
+        ThetaLoopKind::GenLoop,
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        ThetaStepCountSpec::ExactConst(3),
+        None,
+        ThetaKeyOnlySplit {
+            enabled: false,
+            key_only_slots: vec![],
+            cryptosafe_padded_bound: None,
+        },
+        false,
+        None,
+        syn,
+        &int,
+    ));
+
+    let m = b.finish();
+    validate_module(&m)?;
+    let (rust_out, rust_stats) = contify_module(&m)?;
+    let rust_hex = alpha_hash_module(&rust_out, &int)?.to_hex();
+    let bs: Vec<String> = encode_binary(&m, &int)?
+        .into_iter()
+        .map(|x| x.to_string())
+        .collect();
+    let zed_src = format!(
+        "//! Differential contify check on ParBool + ParFork + DagSchedule + plans.\n\
+         import intern.interner.{{interner_new}};\n\
+         import hash.digest.{{digest_to_hex}};\n\
+         import zir.codec_bin_dec.{{decode_binary_impl}};\n\
+         import zir.contify.{{contify_module}};\n\
+         import zir.hash.{{alpha_hash_module}};\n\n\
+         main() -> (Utf8String, int, int, int, int, int) {{\n  \
+           match decode_binary_impl([{}], interner_new()) {{\n    \
+             #err(_) -> (\"dec_err\", 0, 0, 0, 0, 0),\n    \
+             (int1, mod0) -> match contify_module(mod0) {{\n      \
+               #err(_) -> (\"contify_err\", 0, 0, 0, 0, 0),\n      \
+               (mod1, st) -> match alpha_hash_module(mod1, int1) {{\n        \
+                 #err(_) -> (\"hash_err\", 0, 0, 0, 0, 0),\n        \
+                 d -> (digest_to_hex(d), st.lambdas_contified, mod1.memoized_funcs.len, \
+                       mod1.par_fork_plans.len, mod1.dag_schedules.len, mod1.theta_plans.len),\n      \
+               }},\n    \
+             }},\n  \
+           }}\n\
+         }}\n",
+        bs.join(", ")
+    );
+    let got = run_staged_jit("contify_par_dag_plans", &zed_src)?;
+    let expected = format!(
+        "(\"{rust_hex}\", {}, {}, {}, {}, {})",
+        rust_stats.lambdas_contified,
+        rust_out.memoized_funcs.len(),
+        rust_out.par_fork_plans.len(),
+        rust_out.dag_schedules.len(),
+        rust_out.theta_plans.len()
+    );
+    assert_eq!(got, expected);
+    assert_eq!(rust_out.memoized_funcs.len(), 1);
+    Ok(())
 }

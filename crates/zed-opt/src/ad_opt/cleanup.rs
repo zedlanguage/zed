@@ -6,12 +6,14 @@
 
 use zed_ds::{DiGraphBuilder, Id, NodeId as DsNodeId, topo_sort};
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_num::{Int, Rat};
 use zed_zir::{
-    ConstVal, JvpMode, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId, ValueOrigin, ZirModule,
-    ZirType, validate_module,
+    ApplyTarget, ConstVal, JvpMode, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin,
+    ZirModule, ZirType, validate_module,
 };
 
+use super::cleanup_pred::{
+    any_atom_union, has_atom_union, is_const_one, is_const_zero, is_dce_safe_node, same_edge_type,
+};
 use super::rebuild::{rebuild_module_into_builder, resolve_alias};
 use super::{AdOptConfig, AdOptError, AdOptResult, AdOptStats};
 
@@ -67,15 +69,23 @@ pub(super) fn compute_region_topo_orders(src: &ZirModule) -> Vec<Vec<NodeId>> {
     orders
 }
 
+const AD_HELPER_SYM_LO: u32 = 0x7800_0000;
+const AD_HELPER_SYM_HI: u32 = 0x7FFF_FFFF;
+
 fn analyze_module(
     src: &ZirModule,
     topo_orders: &[Vec<NodeId>],
     config: &AdOptConfig,
     stats: &mut AdOptStats,
 ) -> (FastHashMap<ValueId, ValueId>, FastHashSet<NodeId>) {
+    let reg_modes = compute_region_modes(src, config.mode);
     let mut aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     let mut dead_nodes: FastHashSet<NodeId> = FastHashSet::default();
     for (rid, reg) in src.regions.iter_enumerated() {
+        let reg_cfg = AdOptConfig {
+            mode: reg_modes[rid.index()],
+            ..*config
+        };
         let mut reg_vals: FastHashSet<ValueId> = FastHashSet::default();
         reg_vals.extend(reg.params.iter().copied());
         let mut consts: FastHashMap<ValueId, ConstVal> = FastHashMap::default();
@@ -89,7 +99,7 @@ fn analyze_module(
             try_alias_node(
                 src,
                 nid,
-                config,
+                &reg_cfg,
                 &reg_vals,
                 &mut aliases,
                 &mut consts,
@@ -138,41 +148,107 @@ fn regions_postorder(src: &ZirModule) -> Vec<RegionId> {
             continue;
         };
         for &nid in &reg.nodes {
-            let Some(kind) = src.nodes.get(nid).map(|n| n.kind) else {
-                continue;
-            };
-            match kind {
-                NodeKind::Gamma { branches }
-                | NodeKind::ParBool { branches, .. }
-                | NodeKind::ParFork { branches, .. }
-                | NodeKind::DagSchedule {
-                    chunks: branches, ..
-                } => {
-                    for &br in src.gamma_branches(branches).unwrap_or(&[]) {
-                        stack.push((br, false));
-                    }
-                }
-                NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => {
-                    stack.push((body, false));
-                }
-                NodeKind::ElseHandle {
-                    body,
-                    arms,
-                    default_arm,
-                } => {
-                    stack.push((body, false));
-                    for arm in src.else_arms(arms).unwrap_or(&[]) {
-                        stack.push((arm.handler, false));
-                    }
-                    if let Some(def) = default_arm {
-                        stack.push((def, false));
-                    }
-                }
-                _ => {}
+            if let Some(kind) = src.nodes.get(nid).map(|n| n.kind) {
+                for_each_child_region(src, kind, |child| stack.push((child, false)));
             }
         }
     }
     order
+}
+
+fn for_each_child_region(src: &ZirModule, kind: NodeKind, mut visit: impl FnMut(RegionId)) {
+    match kind {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
+            for &br in src.gamma_branches(branches).unwrap_or(&[]) {
+                visit(br);
+            }
+        }
+        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => visit(body),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            visit(body);
+            for arm in src.else_arms(arms).unwrap_or(&[]) {
+                visit(arm.handler);
+            }
+            if let Some(def) = default_arm {
+                visit(def);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scopes [`JvpMode::Reals`] strictly to `use_reals` AD target functions (and
+/// private spliced AD helpers exclusively reachable from them) whenever
+/// `src.ad_sites` is populated; standalone AD subgraphs (`ad_sites.is_empty()`)
+/// honor `mode` directly.
+fn compute_region_modes(src: &ZirModule, mode: JvpMode) -> Vec<JvpMode> {
+    if src.ad_sites.is_empty() || mode == JvpMode::StrictIeee {
+        return vec![mode; src.regions.len()];
+    }
+    let n_funcs = src.funcs.len();
+    let mut strict_site = vec![false; n_funcs];
+    let mut reals_func = vec![false; n_funcs];
+    for s in &src.ad_sites {
+        if !s.use_reals
+            && let Some(slot) = strict_site.get_mut(s.func.index())
+        {
+            *slot = true;
+        }
+    }
+    let mut fstack = Vec::new();
+    for s in &src.ad_sites {
+        let idx = s.func.index();
+        if s.use_reals && idx < n_funcs && !strict_site[idx] && !reals_func[idx] {
+            reals_func[idx] = true;
+            fstack.push(s.func);
+        }
+    }
+    let mut modes = vec![JvpMode::StrictIeee; src.regions.len()];
+    let mut rstack = Vec::new();
+    while let Some(fid) = fstack.pop() {
+        if let Some(fdef) = src.funcs.get(fid) {
+            rstack.push(fdef.body);
+        }
+        while let Some(rid) = rstack.pop() {
+            if modes.get(rid.index()) != Some(&JvpMode::StrictIeee) {
+                continue;
+            }
+            modes[rid.index()] = JvpMode::Reals;
+            let Some(reg) = src.regions.get(rid) else {
+                continue;
+            };
+            for &nid in &reg.nodes {
+                let Some(kind) = src.nodes.get(nid).map(|n| n.kind) else {
+                    continue;
+                };
+                for_each_child_region(src, kind, |child| rstack.push(child));
+                if let NodeKind::Apply {
+                    target: ApplyTarget::Direct(callee),
+                } = kind
+                {
+                    let cidx = callee.index();
+                    let is_helper = src
+                        .funcs
+                        .get(callee)
+                        .is_some_and(|f| (AD_HELPER_SYM_LO..AD_HELPER_SYM_HI).contains(&f.name.0));
+                    if is_helper && !strict_site[cidx] && !reals_func[cidx] {
+                        reals_func[cidx] = true;
+                        fstack.push(callee);
+                    }
+                }
+            }
+        }
+    }
+    modes
 }
 
 #[expect(
@@ -337,108 +413,4 @@ fn mark_dead_nodes_in_region(
             stats.dead_nodes_eliminated += 1;
         }
     }
-}
-
-fn is_dce_safe_node(src: &ZirModule, nid: NodeId) -> bool {
-    let Some(kind) = src.nodes.get(nid).map(|n| n.kind) else {
-        return false;
-    };
-    let all_pure = src
-        .node_outputs(nid)
-        .unwrap_or(&[])
-        .iter()
-        .all(|&v| src.edge_fact(v).is_some_and(|f| f.purity == Purity::Pure));
-    if !all_pure {
-        return false;
-    }
-    match kind {
-        NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Lambda { .. } => true,
-        NodeKind::Prim(op) => matches!(
-            op,
-            PrimOp::Add
-                | PrimOp::Sub
-                | PrimOp::Mul
-                | PrimOp::Neg
-                | PrimOp::Abs
-                | PrimOp::Eq
-                | PrimOp::Ne
-                | PrimOp::Lt
-                | PrimOp::Le
-                | PrimOp::Gt
-                | PrimOp::Ge
-                | PrimOp::And
-                | PrimOp::Or
-                | PrimOp::Not
-                | PrimOp::Xor
-                | PrimOp::BitAnd
-                | PrimOp::BitOr
-                | PrimOp::BitXor
-                | PrimOp::BitNot
-                | PrimOp::TupleMake
-                | PrimOp::TupleGet(_)
-                | PrimOp::RecordMake
-                | PrimOp::RecordGet(_)
-                | PrimOp::RecordWith(_)
-                | PrimOp::ArrayMake
-                | PrimOp::ArrayLen
-                | PrimOp::ArrayPush
-                | PrimOp::ArrayConcat
-                | PrimOp::AtomWrap(_)
-                | PrimOp::AtomTag
-                | PrimOp::AtomPayload
-                | PrimOp::AtomIs(_)
-                | PrimOp::IsAnyAtom
-        ),
-        _ => false,
-    }
-}
-
-fn same_edge_type(src: &ZirModule, a: ValueId, b: ValueId) -> bool {
-    match (src.edge_fact(a), src.edge_fact(b)) {
-        (Some(fa), Some(fb)) => fa.ty == fb.ty,
-        _ => false,
-    }
-}
-
-fn is_const_zero(consts: &FastHashMap<ValueId, ConstVal>, v: ValueId) -> bool {
-    match consts.get(&v) {
-        Some(ConstVal::F64(f)) => f.get() == 0.0,
-        Some(ConstVal::F32(f)) => f.get() == 0.0,
-        Some(ConstVal::Rat(r)) => *r == Rat::zero(),
-        Some(ConstVal::Int(i)) => i.is_zero(),
-        _ => false,
-    }
-}
-
-fn is_const_one(consts: &FastHashMap<ValueId, ConstVal>, v: ValueId) -> bool {
-    match consts.get(&v) {
-        Some(ConstVal::F64(f)) => f.get() == 1.0,
-        Some(ConstVal::F32(f)) => f.get() == 1.0,
-        Some(ConstVal::Rat(r)) => *r == Rat::one(),
-        Some(ConstVal::Int(i)) => *i == Int::one(),
-        _ => false,
-    }
-}
-
-fn any_atom_union(src: &ZirModule, vals: &[ValueId]) -> bool {
-    vals.iter()
-        .any(|&v| src.edge_fact(v).is_some_and(|f| has_atom_union(&f.ty)))
-}
-
-fn has_atom_union(ty: &ZirType) -> bool {
-    let mut stack = vec![ty];
-    while let Some(cur) = stack.pop() {
-        match cur {
-            ZirType::Atom(_) | ZirType::Unknown => return true,
-            ZirType::Union(ms) | ZirType::Tuple(ms) => stack.extend(ms.iter()),
-            ZirType::Record(fs) => stack.extend(fs.iter().map(|(_, t)| t)),
-            ZirType::Array(e) | ZirType::Set(e) | ZirType::Range(e) => stack.push(e),
-            ZirType::Map(k, v) => {
-                stack.push(k);
-                stack.push(v);
-            }
-            _ => {}
-        }
-    }
-    false
 }

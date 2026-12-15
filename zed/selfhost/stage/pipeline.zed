@@ -215,12 +215,11 @@ local finish_staged_summary(
       f_opt = match facts_opt { #none -> #none, #some(r) -> r };
       st0 = production_staging_default() with { intrinsic_report = intr_rep };
       st1 = settle_attach_facts_and_views(st0, f_opt, views, res_opt);
-      empty_eff: Map(int, ExternalEffects) = Map();
       (st2, dec_diags, it2) = settle_run_decides(
         st1,
         decides_input,
         metrics,
-        empty_eff,
+        spec.def_effects,
         term_table,
         it1,
         limits,

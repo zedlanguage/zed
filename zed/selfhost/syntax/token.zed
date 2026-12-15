@@ -247,22 +247,25 @@ float_suffix_split(lexeme: Utf8String) -> (Utf8String, FloatSuffix) = if token_e
 ) else if token_ends_with(lexeme, "f4e2m1") then (
   token_drop_tail(lexeme, 6),
   #f4e2m1,
-) else if token_ends_with(lexeme, "e8m0") then (token_drop_tail(lexeme, 4), #e8m0) else if token_ends_with(
+) else if token_ends_with(lexeme, "f8e8m0") then (token_drop_tail(lexeme, 6), #e8m0) else if token_ends_with(
   lexeme,
-  "f128",
-) then (token_drop_tail(lexeme, 4), #f128) else if token_ends_with(lexeme, "tf32") then (
+  "e8m0",
+) then (token_drop_tail(lexeme, 4), #e8m0) else if token_ends_with(lexeme, "f128") then (
   token_drop_tail(lexeme, 4),
-  #tf32,
-) else if token_ends_with(lexeme, "bf16") then (token_drop_tail(lexeme, 4), #bf16) else if token_ends_with(
+  #f128,
+) else if token_ends_with(lexeme, "tf32") then (token_drop_tail(lexeme, 4), #tf32) else if token_ends_with(
   lexeme,
-  "f16",
-) then (token_drop_tail(lexeme, 3), #f16) else if token_ends_with(lexeme, "f32") then (
+  "bf16",
+) then (token_drop_tail(lexeme, 4), #bf16) else if token_ends_with(lexeme, "f16") then (
   token_drop_tail(lexeme, 3),
-  #f32,
-) else if token_ends_with(lexeme, "f64") then (token_drop_tail(lexeme, 3), #f64) else if token_ends_with(
+  #f16,
+) else if token_ends_with(lexeme, "f32") then (token_drop_tail(lexeme, 3), #f32) else if token_ends_with(
   lexeme,
-  "bf8",
-) then (token_drop_tail(lexeme, 3), #f8e5m2) else (lexeme, #default);
+  "f64",
+) then (token_drop_tail(lexeme, 3), #f64) else if token_ends_with(lexeme, "bf8") then (
+  token_drop_tail(lexeme, 3),
+  #f8e5m2,
+) else (lexeme, #default);
 
 /// Compact token discriminant emitted by `syntax.lexer.lex`.
 ///

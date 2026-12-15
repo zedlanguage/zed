@@ -6,25 +6,43 @@
 //! (`deliver_outputs`, placed here because it calls `apply_region_finish`).
 
 import zir.builder_emit.{
+  builder_emit_dag_schedule,
   builder_emit_else_handle,
   builder_emit_gamma,
   builder_emit_lambda,
+  builder_emit_par_bool,
+  builder_emit_par_fork,
   builder_emit_theta,
 };
 
 import zir.contify_dispatch.{rewriter_apply_region_finish};
 
+import zir.contify_meta.{meta_par_fork_index};
+
 import zir.contify_region_ops.{rewriter_bind_old_outputs, rewriter_deliver_to_parent_tail};
 
 import zir.contify_rewrite_types.{
+  DagScheduleFinish,
   DeliverTarget,
   ElseHandleFinish,
   FinishFrame,
+  ParBoolFinish,
+  ParForkFinish,
   Rewriter,
   ThetaLoopFinish,
   rewriter_record,
   rewriter_restore_to,
   rewriter_set_region_results,
+};
+
+import zir.par_fork.{
+  DagChunkEdge,
+  DagChunkMeta,
+  DagOutputSource,
+  DagScheduleEmitSpec,
+  ParForkEmitSpec,
+  WorkQuantum,
+  work_quantum_zero,
 };
 
 import zir.arr.{slice_ints};
@@ -105,6 +123,9 @@ rewriter_finish_work_frame(rw: Rewriter, frame: FinishFrame) -> Rewriter {
     },
     #elseHandle(eh) -> rewriter_finish_else_handle(rw, eh),
     #thetaLoop(tl) -> rewriter_finish_theta_loop(rw, tl),
+    #parBool(pb) -> rewriter_finish_par_bool(rw, pb),
+    #parFork(pf) -> rewriter_finish_par_fork(rw, pf),
+    #dagSchedule(ds) -> rewriter_finish_dag_schedule(rw, ds),
     #deliverDirectBranch(dst_region, vals) -> rewriter_set_region_results(rw, dst_region, vals),
     #restoreUndo(mark) -> rewriter_restore_to(rw, mark),
   }
@@ -162,4 +183,98 @@ local rewriter_finish_theta_loop(rw: Rewriter, tl: ThetaLoopFinish) -> Rewriter 
   };
   offset = if outs.len > tl.outer_count { outs.len - tl.outer_count } else { 0 };
   rewriter_deliver_outputs(rw1, tl.deliver, slice_ints(outs, offset, outs.len))
+}
+
+/// Emits a deferred `ParBool` node and binds its output to the source node's output.
+local rewriter_finish_par_bool(rw: Rewriter, pb: ParBoolFinish) -> Rewriter {
+  empty_vals: [ValueId] = [];
+  (rw1, out) = match builder_emit_par_bool(
+    rw.builder,
+    pb.dst_region,
+    pb.op,
+    pb.full_scan,
+    pb.inputs,
+    pb.branches,
+    pb.out_fact,
+    pb.span,
+  ) {
+    #err(e) -> (rewriter_record(rw, e), 0),
+    (b1, _nid, v) -> (rw with { builder = b1 }, v),
+  };
+  rewriter_bind_old_outputs(rw1, pb.old_node, empty_vals.push(out))
+}
+
+/// Emits a deferred `ParFork` node with its remapped plan and binds its outputs.
+local rewriter_finish_par_fork(rw: Rewriter, pf: ParForkFinish) -> Rewriter {
+  empty_vals: [ValueId] = [];
+  empty_quanta: [WorkQuantum] = [];
+  (quanta, headroom, cs) = match meta_par_fork_index(rw.meta, pf.old_node) {
+    #none -> (empty_quanta, 0, false),
+    #some(idx) -> match rw.src.par_fork_plans[idx] {
+      #outOfBounds -> (empty_quanta, 0, false),
+      p -> (p.branch_quanta, p.spec_mem_headroom_pct, p.cryptosafe),
+    },
+  };
+  spec = ParForkEmitSpec(
+    join_mode: pf.join_mode,
+    fork_mode: pf.fork_mode,
+    spec_arm_mask: pf.spec_arm_mask,
+    guard: pf.guard,
+    forwarded_inputs: pf.forwarded,
+    branches: pf.branches,
+    branch_quanta: quanta,
+    out_facts: pf.out_facts,
+    spec_mem_headroom_pct: headroom,
+    cryptosafe: cs,
+  );
+  (rw1, outs) = match builder_emit_par_fork(rw.builder, pf.dst_region, spec, pf.span) {
+    #err(e) -> (rewriter_record(rw, e), empty_vals),
+    (b1, _nid, vs) -> (rw with { builder = b1 }, vs),
+  };
+  rewriter_bind_old_outputs(rw1, pf.old_node, outs)
+}
+
+/// Emits a deferred `DagSchedule` node with remapped chunk regions and binds its outputs.
+local rewriter_finish_dag_schedule(rw: Rewriter, ds: DagScheduleFinish) -> Rewriter {
+  empty_vals: [ValueId] = [];
+  empty_chunks: [DagChunkMeta] = [];
+  empty_edges: [DagChunkEdge] = [];
+  empty_sources: [DagOutputSource] = [];
+  def_cm = DagChunkMeta(
+    region: 0,
+    quantum: work_quantum_zero(),
+    heft_rank: 0,
+    lpt_rank: 0,
+    heft_lane: 0,
+    input_sources: [],
+    result_count: 0,
+  );
+  (chunks, edges, output_sources) = match rw.src.dag_schedules[ds.schedule_idx] {
+    #outOfBounds -> (empty_chunks, empty_edges, empty_sources),
+    plan -> {
+      n = if plan.chunks.len < ds.chunks.len { plan.chunks.len } else { ds.chunks.len };
+      mapped = loop i {
+        initial .acc: [DagChunkMeta] = [];
+        while i < n;
+        cm = plan.chunks[i] else #outOfBounds -> def_cm;
+        nr = ds.chunks[i] else #outOfBounds -> 0;
+        acc' = acc.push(cm with { region = nr });
+      }.acc;
+      (mapped, plan.edges, plan.output_sources)
+    },
+  };
+  spec = DagScheduleEmitSpec(
+    fork_mode: ds.fork_mode,
+    guard: ds.guard,
+    outer_inputs: ds.outer_inputs,
+    chunks:,
+    edges:,
+    output_sources:,
+    out_facts: ds.out_facts,
+  );
+  (rw1, outs) = match builder_emit_dag_schedule(rw.builder, ds.dst_region, spec, ds.span) {
+    #err(e) -> (rewriter_record(rw, e), empty_vals),
+    (b1, _nid, vs) -> (rw with { builder = b1 }, vs),
+  };
+  rewriter_bind_old_outputs(rw1, ds.old_node, outs)
 }

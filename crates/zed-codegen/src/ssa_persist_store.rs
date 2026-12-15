@@ -16,12 +16,12 @@ use crate::ssa_lower::FuncLowerCtx;
 
 const I64: Type = types::I64;
 const WORD: &[Type] = &[I64, I64];
-const STORE_OP_PARAMS: &[Type] = &[I64, I64, I64, I64, I64, I64];
+const STORE_OP_PARAMS: &[Type] = &[I64, I64, I64, I64, I64, I64, I64];
 
 /// Declared Cranelift `FuncId` handles for persistent store runtime dispatch.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PersistStoreRtSymbols {
-    /// `zed_rt_persist_store_op(ctx, atoms_p0, atoms_p1, atoms_p2, args_ptr, args_len) -> Word`
+    /// `zed_rt_persist_store_op(ctx, p0, p1, p2, p3, args_ptr, args_len) -> Word`
     pub(crate) store_op: ClifFuncId,
 }
 
@@ -57,6 +57,10 @@ pub(crate) fn emit_persist_store_op<M: Module>(
     let p0 = fl.builder.ins().iconst(types::I64, pack0.cast_signed());
     let p1 = fl.builder.ins().iconst(types::I64, pack1.cast_signed());
     let p2 = fl.builder.ins().iconst(types::I64, pack2.cast_signed());
+    let p3 = fl
+        .builder
+        .ins()
+        .iconst(types::I64, i64::from(at.permission_denied));
     let callee = fl
         .mctx
         .clif
@@ -64,7 +68,7 @@ pub(crate) fn emit_persist_store_op<M: Module>(
     let call = fl
         .builder
         .ins()
-        .call(callee, &[fl.ctx_val, p0, p1, p2, args_ptr, args_len]);
+        .call(callee, &[fl.ctx_val, p0, p1, p2, p3, args_ptr, args_len]);
     let (rt, rp) = {
         let r = fl.builder.inst_results(call);
         (r[0], r[1])
