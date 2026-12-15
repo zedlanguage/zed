@@ -31,8 +31,8 @@ type SpecArmFn<'a, T, E, W> =
     dyn Fn(usize, &CancelToken, &mut SpecPortTx<W>) -> SpecBranchResult<T, E> + Sync + 'a;
 
 /// Executes `branch_count` independent `JoinMode::All` branches concurrently
-/// across `sched`, cancelling siblings on failure and returning either all
-/// values in deterministic index order or the lowest-index failure.
+/// across `sched`, cancelling only later siblings (`j > idx`) on failure so
+/// earlier lanes always complete and the lowest-index failure is deterministic.
 pub fn eval_par_fork_all<T, E, F>(
     branch_count: usize,
     sched: &HeartbeatScheduler,
@@ -61,10 +61,16 @@ fn eval_par_fork_all_dyn<T: Send, E: Send>(
         Some(p) => CancelGroup::with_parent(p, &prios),
         None => CancelGroup::with_priorities(&prios),
     };
+    let earliest_fail = AtomicUsize::new(branch_count);
     let raw = group.run_parallel(sched, |idx, tok, wctx| {
         let res = branch_fn(idx, tok, wctx);
         if matches!(res, SpecBranchResult::Err(_)) {
-            group.cancel_all();
+            let prev = earliest_fail.fetch_min(idx, Ordering::AcqRel);
+            if idx < prev {
+                for later in (idx + 1)..prev.min(branch_count) {
+                    let _ = group.cancel_lane(later);
+                }
+            }
         }
         res
     });

@@ -9,8 +9,8 @@ use std::io::Cursor;
 
 use anyhow::{Result, bail};
 use zed_driver::{
-    CompiledUnit, EvalCap, ExecutionTier, FnSlotId, LiveCodeTable, LivePatchCap, LiveTableConfig,
-    ReactivityProfile, VerifiedZirArtifact, compile_source_to_native_named,
+    CompiledUnit, EvalCap, ExecutionTier, FnSlotId, LiveCodeTable, LiveEvalError, LivePatchCap,
+    LiveTableConfig, ReactivityProfile, VerifiedZirArtifact, compile_source_to_native_named,
     compile_source_to_zir_named, compile_zir_to_native, format_word_surface,
     interpret_source_named, interpret_zir, kernel_to_word, run_native_handle, verify_external_zir,
 };
@@ -222,23 +222,26 @@ impl FutamuraState {
         let slot = if let Some(&existing) = self.slots.get(&key) {
             existing
         } else {
-            let Ok(artifact) = self.build_artifact(session_source, expr, syntax_mode, Some(unit))
-            else {
-                return Ok(None);
+            let artifact = match self.build_artifact(session_source, expr, syntax_mode, Some(unit))
+            {
+                Ok(a) => a,
+                Err(e) if is_hard_cap_denied(&e) => return Err(e),
+                Err(_) => return Ok(None),
             };
             let tier = match self.mode {
                 FutamuraMode::Auto | FutamuraMode::Interp => ExecutionTier::InterpretedZir,
                 FutamuraMode::Jit => ExecutionTier::NativeCodePage,
             };
-            let Ok(new_slot) = self.table.live_add_fn(&self.patch_cap, artifact, tier) else {
-                return Ok(None);
+            let new_slot = match self.table.live_add_fn(&self.patch_cap, artifact, tier) {
+                Ok(s) => s,
+                Err(e) => return classify_live_err(e),
             };
             self.slots.insert(key, new_slot);
             new_slot
         };
         let val = match self.table.live_invoke(slot, &[]) {
             Ok(v) => v,
-            Err(_) => return Ok(None),
+            Err(e) => return classify_live_err(e),
         };
         if let Ok(snap) = self.table.slot_snapshot(slot) {
             match snap.tier {
@@ -349,3 +352,19 @@ fn verify_four_mode_canonical(canon: &[String]) -> Result<()> {
 #[cfg(test)]
 #[path = "repl_cmd_tests.rs"]
 mod tests;
+
+fn is_hard_cap_denied(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<LiveEvalError>(),
+            Some(LiveEvalError::CapDenied { reason }) if !reason.contains("is not granted by EvalCap")
+        )
+    })
+}
+
+fn classify_live_err(err: LiveEvalError) -> Result<Option<String>> {
+    match err {
+        e @ LiveEvalError::CapDenied { .. } => Err(e.into()),
+        _ => Ok(None),
+    }
+}

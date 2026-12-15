@@ -136,7 +136,7 @@ ZIR progressively lowers across three well-defined internal dialects while keepi
 
 ### 2.2 Static Lifetime Plan and Uncounted Read-Only Data
 
-1. **Static read-only data (`RO-data`):** Compile-time constant heap structures (string literals, constant arrays, constant tables, immutable closure code descriptors) are placed in read-only static memory with an **immortal sentinel reference count** (`rc = u32::MAX` or static flag bit). `Dup` and `Drop` treat sentinel headers as no-ops—never writing to read-only pages and avoiding cache-line bouncing across threads.
+1. **Static read-only data (`RO-data`):** Compile-time constant heap structures (string literals, constant arrays, constant tables, immutable closure code descriptors) are placed in read-only static memory with an **immortal sentinel reference count** (`RC_FRAME_IMMORTAL = u64::MAX`, signed `-1`). `Dup` and `Drop` treat sentinel headers as no-ops—never writing to read-only pages and avoiding cache-line bouncing across threads.
 2. **Unified readiness and release count:** In dataflow execution, a node's output edge count simultaneously governs scheduler readiness and memory lifetime: each consumer decrements the producer's remaining-consumer count as it finishes reading, unifying synchronization and deallocation.
 
 ### 2.3 DAG-Postorder Release Semantics
@@ -183,7 +183,7 @@ ZIR progressively lowers across three well-defined internal dialects while keepi
 **Normative:**
 
 1. **Value-Hole Tail Recursion Modulo Constructor (`zed-zir::trmc`):** Running prior to RC insertion alongside dominator contification (`zed-zir::contify`), `zed-zir::trmc` lowers self-recursive constructor-tail functions over `mu`-types (such as recursive list/tree `map`, `filter`, and AST rewriters) into `Theta` loops threading an output-slot address (`hole: ptr(Ret)`) into freshly allocated zero-filled cells (`box_alloc_zeroed`). Because null child pointers are defined as RC drop no-ops, partially populated constructor trees remain unconditionally drop-safe on early failure or abort while executing in `O(1)` call-stack space.
-2. **Frame Callables (`REFCOUNT_FRAME`):** A post-RC greatest-fixpoint escape pass publishes a 64-bit `nonescaping_fn_params` bitmask in every complete ZIR interface. Closures flowing exclusively into non-escaping callee parameter positions allocate directly in the caller's stack frame with the sentinel refcount header `REFCOUNT_FRAME = isize::MIN`. `Dup` and `Drop` treat `REFCOUNT_FRAME` as no-ops and `TryReuse` evaluates `rc == 1` as false, preserving an identical closure ABI for both heap and stack closures without polymorphic closure wrappers (independently verified by `zed-zir::rc_verify`).
+2. **Frame Callables (`REFCOUNT_FRAME`):** A post-RC greatest-fixpoint escape pass publishes a 64-bit `nonescaping_fn_params` bitmask in every complete ZIR interface. Closures flowing exclusively into non-escaping callee parameter positions allocate directly in the caller's stack frame with the sentinel refcount header `REFCOUNT_FRAME = -1` (`u64::MAX`, matching `RC_FRAME_IMMORTAL`). `Dup` and `Drop` treat `REFCOUNT_FRAME` as no-ops and `TryReuse` evaluates `rc == 1` as false, preserving an identical closure ABI for both heap and stack closures without polymorphic closure wrappers (independently verified by `zed-zir::rc_verify`).
 
 ### 2.5 Parallel Reference Counts
 
