@@ -310,3 +310,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(test)]
+#[path = "med_drv_internal_cov_tests.rs"]
+mod med_drv_internal_cov_tests;
