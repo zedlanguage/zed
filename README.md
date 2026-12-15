@@ -208,6 +208,6 @@ Licensed under the [MIT License](LICENSE).
 
 ## Naming Style Guide
 
-- **The name of this language is Zed, not zedpl.** Please refer to this language simply as "Zed".
-- "ZedPL" should be used where necessary to differentiate the Zed programming language from any other Zeds (yes, we're aware).
-- "zedpl" is used in the official X/Twitter handle ([@zedpl](https://twitter.com/zedpl)) and domain ([zedpl.org](https://zedpl.org/)) only because `@zedpl` / `zedpl` handles were already taken.
+- **The name of this language is Zed, not ZedLang.** Please refer to this language simply as "Zed".
+- "ZedPL" should be used where necessary to differentiate the Zed programming language from any other Zeds (yes, we're aware); the official domain is [zedpl.org](https://zedpl.org/) and the GitHub org is [ZedPL](https://github.com/ZedPL).
+- "ZedLang" is used only in the official X/Twitter handle ([@ZedLang](https://twitter.com/ZedLang)) because `@zedpl` was already taken.

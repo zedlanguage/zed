@@ -392,7 +392,7 @@ assert.strictEqual(el3.textContent, "hello");
   const extRoot = path.resolve(__dirname, "..");
   const pkg = JSON.parse(fs.readFileSync(path.join(extRoot, "package.json"), "utf8"));
   assert.strictEqual(pkg.publisher, "zedpl");
-  assert.strictEqual(pkg.name, "zed");
+  assert.strictEqual(pkg.name, "zed-language-server");
   assert.strictEqual(pkg.repository.url, "https://github.com/ZedPL/zedc.git");
   assert.strictEqual(pkg.homepage, "https://zedpl.org/");
   assert.strictEqual(pkg.bugs.url, "https://github.com/ZedPL/zedc/issues");
