@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::CompiledUnit;
-use crate::release_targets::ReleaseTargetTriple;
+use crate::agent_targets_triples::ReleaseTargetTriple;
 
 use super::{PureZedBeError, PureZedConfig, be_io, link};
 

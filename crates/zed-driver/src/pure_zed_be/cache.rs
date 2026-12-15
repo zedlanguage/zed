@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use zed_codegen::{LinkConfig, OptLevel, link_executable};
 use zed_hash::Hasher;
