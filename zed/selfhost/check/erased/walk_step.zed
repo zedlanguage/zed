@@ -31,7 +31,7 @@ import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_stmt, arena_stmt
 
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
-import syntax.ast.remap.{remap_child_exprs};
+import syntax.ast.remap.{RemapClause};
 
 /// Steps one block statement [sid] during the `@erased` walk.
 step_stmt(
@@ -76,6 +76,43 @@ step_stmt(
     #decl(did) -> (st, stack.push(#decl(did, ctx))),
     _ -> (st, stack),
   }
+}
+
+/// Pushes scoped `@erased` walk tasks for a collection remap clause [r].
+local push_remap_walk_tasks(
+  ast: AstArena,
+  idx: ErasedIndex,
+  st: WalkState,
+  stack: [WalkTask],
+  r: RemapClause,
+  ctx: SpecContext,
+) -> [WalkTask] {
+  elem_kind = match infer_receiver_kind(ast, idx, st, r.source) { #arrayOf(s) -> #struct(s), _ -> #none };
+  w1 = stack.push(#popScope);
+  w2: [WalkTask] = match r.reducer { #none -> w1, red -> w1.push(#expr(red, ctx, #none)) };
+  w3 = w2.push(#expr(r.out_val, ctx, #none));
+  w4 = loop {
+    initial i = r.out_keys.len - 1;
+    initial .w = w3;
+    while i >= 0;
+    w' = match r.out_keys[i] { #outOfBounds -> w, k -> w.push(#expr(k.expr, ctx, #none)) };
+    i' = i - 1;
+  }.w;
+  w5: [WalkTask] = match r.val_binder.name {
+    #none -> w4,
+    sym -> w4.push(#bindLocal(sym, elem_kind, false, #knownPure)),
+  };
+  w6 = loop {
+    initial i = r.key_binders.len - 1;
+    initial .w = w5;
+    while i >= 0;
+    w' = match r.key_binders[i] {
+      #outOfBounds -> w,
+      kb -> match kb.name { #none -> w, sym -> w.push(#bindLocal(sym, #none, false, #knownPure)) },
+    };
+    i' = i - 1;
+  }.w;
+  w6.push(#expr(r.source, ctx, #none)).push(#pushScope)
 }
 
 /// Steps compound control-flow expressions (`block`, `if`, `match`, `else`, `for`, `loop`, `lambda`).
@@ -147,12 +184,12 @@ local step_expr_ctrl(
     (st, w3.push(#pushScope))
   },
   #loop(lp) -> (st, stack.push(#popScope).push(#expr(lp.body, ctx, #none)).push(#pushScope)),
+  #remap(r) -> (st, push_remap_walk_tasks(ast, idx, st, stack, r, ctx)),
   #lambda(lm) -> {
     w1 = stack.push(#popScope).push(#expr(lm.body, ctx, #none));
     w2 = push_scoped_params(ast, idx, st, w1, lm.params, ctx).push(#pushScope);
     (st, w2)
   },
-  #remap(r) -> (st, push_expr_list_rev(stack, remap_child_exprs(r), ctx)),
   _ -> (st, stack),
 };
 

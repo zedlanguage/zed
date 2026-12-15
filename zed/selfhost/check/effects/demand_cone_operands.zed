@@ -9,6 +9,8 @@ import syntax.ast.expr_ops.{CallArg};
 
 import syntax.ast.ids.{ExprId};
 
+import syntax.ast.remap.{remap_child_exprs};
+
 /// Returns the receiver expression for port member/method/index operations.
 ///
 /// ## Params
@@ -99,5 +101,6 @@ collect_unordered_operands(expr: Expr) -> [ExprId] = match expr {
     o2 = match ef.guard { #none -> o1, gd -> o1.push(gd) };
     o2.push(ef.body)
   },
+  #remap(r) -> remap_child_exprs(r),
   _ -> [],
 };

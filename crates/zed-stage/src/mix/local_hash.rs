@@ -66,13 +66,7 @@ pub(crate) fn hash_specialized_body(
             let ins = module.node_inputs(nid).unwrap_or(&[]);
             h.write_u64(ins.len() as u64);
             for &iv in ins {
-                match val_ord.get(&iv).copied() {
-                    Some(ord) => {
-                        h.write_tag(1);
-                        h.write_u32(ord);
-                    }
-                    None => h.write_tag(0),
-                }
+                write_val_ref(&mut h, &val_ord, iv);
             }
             let outs = module.node_outputs(nid).unwrap_or(&[]);
             h.write_u64(outs.len() as u64);
@@ -85,17 +79,24 @@ pub(crate) fn hash_specialized_body(
         }
         h.write_u64(reg.results.len() as u64);
         for &rv in &reg.results {
-            match val_ord.get(&rv).copied() {
-                Some(ord) => {
-                    h.write_tag(1);
-                    h.write_u32(ord);
-                }
-                None => h.write_tag(0),
-            }
+            write_val_ref(&mut h, &val_ord, rv);
             hash_val_fact(&mut h, module, rv, interner, &empty_depths);
         }
     }
     CanonicalSpecHash(h.finish())
+}
+
+fn write_val_ref(h: &mut Hasher, val_ord: &FastHashMap<ValueId, u32>, vid: ValueId) {
+    match val_ord.get(&vid).copied() {
+        Some(ord) => {
+            h.write_tag(1);
+            h.write_u32(ord);
+        }
+        None => {
+            h.write_tag(0);
+            h.write_u32(vid.0);
+        }
+    }
 }
 
 fn hash_val_fact(
@@ -305,9 +306,11 @@ pub(crate) fn extract_pure_const_body(
 fn hash_callee_identity(h: &mut Hasher, module: &ZirModule, fid: FuncId, interner: &Interner) {
     let Some(fdef) = module.funcs.get(fid) else {
         h.write_tag(0);
+        h.write_u32(fid.0);
         return;
     };
     h.write_tag(1);
+    h.write_u32(fid.0);
     h.write_str(interner.resolve(fdef.name).unwrap_or(""));
     h.write_bool(fdef.exported);
     if let Some(reg) = module.regions.get(fdef.body) {
@@ -338,40 +341,16 @@ fn is_pure_non_trapping_const_body_node(module: &ZirModule, nid: zed_zir::NodeId
     match nd.kind {
         NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return => true,
         NodeKind::Prim(op) => {
-            matches!(
-                op,
-                PrimOp::Add
-                    | PrimOp::Sub
-                    | PrimOp::Mul
-                    | PrimOp::Neg
-                    | PrimOp::Abs
-                    | PrimOp::And
-                    | PrimOp::Or
-                    | PrimOp::Not
-                    | PrimOp::Xor
-                    | PrimOp::BitAnd
-                    | PrimOp::BitOr
-                    | PrimOp::BitXor
-                    | PrimOp::BitNot
-                    | PrimOp::Eq
-                    | PrimOp::Ne
-                    | PrimOp::Lt
-                    | PrimOp::Le
-                    | PrimOp::Gt
-                    | PrimOp::Ge
-                    | PrimOp::IsAnyAtom
-                    | PrimOp::AtomIs(_)
-                    | PrimOp::AtomTag
-                    | PrimOp::TupleMake
-                    | PrimOp::ArrayMake
-                    | PrimOp::RecordMake
-                    | PrimOp::BytesLen
-                    | PrimOp::BytesConcat
-                    | PrimOp::StrLen
-                    | PrimOp::StrByteLen
-                    | PrimOp::StrBytes
-                    | PrimOp::StrSlice
-            ) || crate::mix::eval_cast_const::is_pure_non_trapping_cast_or_str_op(op)
+            use PrimOp as P;
+            matches!(op, P::Add | P::Sub | P::Mul | P::Neg | P::Abs)
+                || matches!(op, P::And | P::Or | P::Not | P::Xor)
+                || matches!(op, P::BitAnd | P::BitOr | P::BitXor | P::BitNot)
+                || matches!(op, P::Eq | P::Ne | P::Lt | P::Le | P::Gt | P::Ge)
+                || matches!(op, P::IsAnyAtom | P::AtomIs(_) | P::AtomTag)
+                || matches!(op, P::TupleMake | P::ArrayMake | P::RecordMake)
+                || matches!(op, P::BytesLen | P::BytesConcat | P::StrLen | P::StrByteLen)
+                || matches!(op, P::StrBytes | P::StrSlice)
+                || crate::mix::eval_cast_const::is_pure_non_trapping_cast_or_str_op(op)
         }
         _ => false,
     }
@@ -426,13 +405,14 @@ mod par_fork_hash_tests {
 
     #[test]
     fn local_hash_covers_par_fork_and_dag_schedule() -> Result<(), Box<dyn std::error::Error>> {
-        let mut int = Interner::new();
-        let mut b = ModuleBuilder::new();
+        let (mut int, mut b) = (Interner::new(), ModuleBuilder::new());
         let (sp, ef) = (Span::synthetic(), EdgeFact::typed(ZirType::Int));
         let ps = [ParamSpec::typed(None, ZirType::Int)];
         let (fid, body, p) = b.begin_function(int.intern("f"), &ps, true, sp)?;
-        let (b0, p0) = b.create_region(RegionKind::ParForkBranch, &ps)?;
-        let (b1, p1) = b.create_region(RegionKind::ParForkBranch, &ps)?;
+        let ((b0, p0), (b1, p1)) = (
+            b.create_region(RegionKind::ParForkBranch, &ps)?,
+            b.create_region(RegionKind::ParForkBranch, &ps)?,
+        );
         b.set_region_results(b0, &p0)?;
         b.set_region_results(b1, &p1)?;
         let pf_spec = ParForkEmitSpec {
@@ -448,8 +428,10 @@ mod par_fork_hash_tests {
             cryptosafe: false,
         };
         let (_, pf) = b.emit_par_fork(body, pf_spec, sp)?;
-        let (c0, cp0) = b.create_region(RegionKind::DagChunk, &ps)?;
-        let (c1, cp1) = b.create_region(RegionKind::DagChunk, &ps)?;
+        let ((c0, cp0), (c1, cp1)) = (
+            b.create_region(RegionKind::DagChunk, &ps)?,
+            b.create_region(RegionKind::DagChunk, &ps)?,
+        );
         b.set_region_results(c0, &cp0)?;
         b.set_region_results(c1, &cp1)?;
         let mk = |region, heft_rank, src| DagChunkMeta {
@@ -483,14 +465,15 @@ mod par_fork_hash_tests {
         let (_, ds) = b.emit_dag_schedule(body, ds_spec, sp)?;
         b.set_region_results(body, &ds)?;
         let m = b.finish();
-        let h1 = hash_specialized_body(&m, fid, body, Digest::ZERO, &[0], &int);
         assert_eq!(
-            h1,
+            hash_specialized_body(&m, fid, body, Digest::ZERO, &[0], &int),
             hash_specialized_body(&m, fid, body, Digest::ZERO, &[0], &int)
         );
         assert!(extract_pure_const_body(&m, RegionId(99)).is_none());
-        let mut h_oob = Hasher::new(Domain::Zir);
-        hash_callee_identity(&mut h_oob, &m, FuncId(99), &int);
+        let (mut h99, mut h100) = (Hasher::new(Domain::Zir), Hasher::new(Domain::Zir));
+        hash_callee_identity(&mut h99, &m, FuncId(99), &int);
+        hash_callee_identity(&mut h100, &m, FuncId(100), &int);
+        assert_ne!(h99.finish(), h100.finish());
         assert!(!is_pure_non_trapping_const_body_node(
             &m,
             zed_zir::NodeId(999)

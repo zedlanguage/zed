@@ -11,11 +11,12 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
+use zed_hash::FastHashSet;
 use zed_rt::{ObjTag, tag};
-use zed_zir::{NodeKind, PrimOp, ValueId, ZirModule};
+use zed_zir::{NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
-use crate::match_plan::is_cryptosafe_switch_scope;
+use crate::match_plan::collect_cryptosafe_switch_regions;
 use crate::ssa_coll::{emit_record_get_slow, emit_record_with_slow, unbox_owned_word};
 use crate::ssa_flat_vec::{
     FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF, create_slow_merge, finish_word_merge, guard_step,
@@ -161,7 +162,7 @@ pub(crate) fn emit_record_get_fast<M: Module>(
     if !prefer_inline_fast_path(fl)
         || inputs
             .first()
-            .is_some_and(|&v| is_ct_rc_scope(fl.mctx.zir, v))
+            .is_some_and(|&v| fl.mctx.ct_rc_scopes.is_ct(fl.mctx.zir, v))
     {
         let (st, sp) = emit_record_get_slow(fl, rt, rp, field_id, dismantle_take);
         return unbox_owned_word(fl, out_repr, st, sp);
@@ -223,7 +224,7 @@ pub(crate) fn emit_record_with_fast<M: Module>(
     if !prefer_inline_fast_path(fl)
         || inputs
             .first()
-            .is_some_and(|&v| is_ct_rc_scope(fl.mctx.zir, v))
+            .is_some_and(|&v| fl.mctx.ct_rc_scopes.is_ct(fl.mctx.zir, v))
     {
         let (st, sp) = emit_record_with_slow(fl, bt, bp, field_id, vt, vp);
         return unbox_owned_word(fl, out_repr, st, sp);
@@ -256,29 +257,62 @@ pub(crate) fn emit_record_with_fast<M: Module>(
     finish_word_merge(fl, merge_blk, out_repr)
 }
 
-fn is_ct_rc_scope(zir: &ZirModule, vid: ValueId) -> bool {
-    let Some(rid) = zir.values.get(vid).map(|v| v.region) else {
-        return false;
-    };
-    if is_cryptosafe_switch_scope(zir, rid) {
-        return true;
+/// Precomputed `O(1)` constant-time RC scope index built once per module.
+#[derive(Default)]
+pub(crate) struct CtRcScopeIndex {
+    all_ct: bool,
+    ct_regions: FastHashSet<RegionId>,
+}
+
+impl CtRcScopeIndex {
+    pub(crate) fn build(zir: &ZirModule) -> Self {
+        let (all_ct, mut ct_regions) = collect_cryptosafe_switch_regions(zir);
+        if all_ct {
+            return Self {
+                all_ct: true,
+                ct_regions,
+            };
+        }
+        for (rid, reg) in zir.regions.iter_enumerated() {
+            if ct_regions.contains(&rid) {
+                continue;
+            }
+            let has_ct_range = reg.nodes.iter().any(|&nid| {
+                matches!(
+                    zir.nodes.get(nid).map(|n| n.kind),
+                    Some(NodeKind::Prim(PrimOp::RangeContains))
+                ) && zir
+                    .node_inputs(nid)
+                    .and_then(|ins| ins.first().copied())
+                    .is_some_and(|sv| {
+                        zed_zir::decode_test_interval_set_value(zir, sv).map_or_else(
+                            || zed_zir::type_test_spec_bytes(zir, sv).is_none(),
+                            |spec| spec.constant_time,
+                        )
+                    })
+            });
+            if has_ct_range {
+                ct_regions.insert(rid);
+            }
+        }
+        Self {
+            all_ct: false,
+            ct_regions,
+        }
     }
-    zir.regions.get(rid).is_some_and(|reg| {
-        reg.nodes.iter().any(|&nid| {
-            matches!(
-                zir.nodes.get(nid).map(|n| n.kind),
-                Some(NodeKind::Prim(PrimOp::RangeContains))
-            ) && zir
-                .node_inputs(nid)
-                .and_then(|ins| ins.first().copied())
-                .is_some_and(|sv| {
-                    zed_zir::decode_test_interval_set_value(zir, sv).map_or_else(
-                        || zed_zir::type_test_spec_bytes(zir, sv).is_none(),
-                        |spec| spec.constant_time,
-                    )
-                })
-        })
-    })
+
+    #[inline]
+    pub(crate) fn is_ct(&self, zir: &ZirModule, vid: ValueId) -> bool {
+        if self.all_ct {
+            return true;
+        }
+        if self.ct_regions.is_empty() {
+            return false;
+        }
+        zir.values
+            .get(vid)
+            .is_some_and(|v| self.ct_regions.contains(&v.region))
+    }
 }
 
 /// Inline `SmallString`/`RopeLeaf` (`StrByteLen`) and `SmallBytes`/`BytesBuf`
@@ -289,7 +323,7 @@ fn emit_inline_rc_step<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vid: ValueId
     } else {
         fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, vid)
     };
-    if is_ct_rc_scope(fl.mctx.zir, vid) {
+    if fl.mctx.ct_rc_scopes.is_ct(fl.mctx.zir, vid) {
         let val = fl.val(vid);
         let (wt, wp) = box_to_word(&mut fl.builder, val);
         let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);

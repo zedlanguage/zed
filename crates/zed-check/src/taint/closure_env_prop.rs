@@ -69,7 +69,9 @@ impl ClosureEnvMap {
             | Expr::Unary {
                 operand: receiver, ..
             }
+            | Expr::For { body: receiver, .. }
             | Expr::Index { receiver, .. } => self.copy_expr_to_expr(arena, *receiver, eid),
+            Expr::Remap(r) => self.copy_expr_to_expr(arena, r.out_val, eid),
             _ => self.propagate_compound(
                 arena,
                 ast,

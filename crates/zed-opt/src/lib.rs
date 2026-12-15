@@ -72,11 +72,14 @@ pub use intrinsic_vec::{
     TierVectorPlan, plan_multi_tier_vectorization, plan_tier_vectorization, simd_target_for_tier,
     tier_wrapper_tile_and_unroll,
 };
+/// General loop-result and branch-result `RecordMake` / `RecordGet` SROA.
+pub mod interproc_arr_domain;
 /// 28-law algebraic RVSDG rewrite engine with `zed-verify` certificate emission.
 pub mod laws;
 /// General nested-loop invariant reduction hoisting, unit-stride modulo strength
 /// reduction, and SIMD/parallel planning (`Wave O23`).
 pub mod loop_nest_opt;
+pub mod loop_record_sroa;
 mod ml_view;
 /// Newtonian semiring fixpoint acceleration and selective-superior best-first solvers (`R7-02a/cost-extract`).
 pub mod newton_fix;
@@ -207,6 +210,10 @@ pub use gamma_tuple_split::{
     split_gamma_tuples_validated,
 };
 pub use inline_leaf::{InlineLeafReport, inline_small_leaf_calls};
+pub use interproc_arr_domain::{
+    InterprocArrDomainReport, propagate_interproc_arr_domains,
+    propagate_interproc_arr_domains_validated,
+};
 pub use laws::{
     LawConfig, LawPassResult, LawStats, LawWitness, LawWitnessDetail, OptLevel, PortCommutativity,
     apply_law, optimize_laws,
@@ -216,6 +223,9 @@ pub use loop_nest_opt::{
     LoopParVecPlan, ParVecRejectReason, ThetaLoopPlanEntry, hoist_nested_invariant_reductions,
     optimize_loop_nests, optimize_loop_nests_with_config, plan_loop_nest_par_vec,
     strength_reduce_unit_stride_mods,
+};
+pub use loop_record_sroa::{
+    LoopRecordSroaReport, MAX_RECORD_SROA_FIELDS, sroa_loop_records, sroa_loop_records_validated,
 };
 pub use newton_fix::{
     BitsetSemiring, BoolSemiring, IdempotentSemiring, MinMaxBottleneck, NewtonConfig, NewtonError,

@@ -71,7 +71,7 @@ fn call(
 
 #[test]
 fn target_specs_primitives_and_alignment_helpers() {
-    assert_eq!(ALL_C_ABI_TARGETS.len(), 6);
+    assert_eq!(ALL_C_ABI_TARGETS.len(), 8);
     assert!(is_valid_alignment(1));
     assert!(is_valid_alignment(16));
     assert!(!is_valid_alignment(0));

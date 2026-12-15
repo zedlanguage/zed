@@ -398,6 +398,8 @@ local target_debug_name(t: CAbiTarget) -> Utf8String = match t {
   #wasm32 -> "Wasm32",
   #rv32Im -> "Rv32Im",
   #cortexM -> "CortexM",
+  #aarch64Apple -> "Aarch64Apple",
+  #aarch64Windows -> "Aarch64Windows",
 };
 
 /// Formats Rust `Debug` name for [AbiStandard] matching `emit_abi_dump_json`.

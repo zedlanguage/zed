@@ -25,45 +25,37 @@ import check.taint.hof_carry.{apply_captured_outer};
 
 import check.taint.hof_carry_a.{push_indexed_extra_exprs};
 
+import check.taint.lattice_a.{taint_set_join};
+
+import check.taint.remap_ctrl.{EvalWork, push_binder_expr_children};
+
 import check.taint.sink_flow.{TaintBuilder};
 
 import check.taint.sink_flow_a.{taint_node_key_str};
 
 import check.taint.transfer.{apply_read_facet_taint, apply_with_facet_taint};
 
-import check.taint.transfer_a.{TaintVal, taint_val_clean, taint_val_join, taint_val_with_param_bit};
+import check.taint.transfer_a.{
+  TaintVal,
+  taint_val_clean,
+  taint_val_effective,
+  taint_val_join,
+  taint_val_with_param_bit,
+};
 
 import intern.interner.{SymId, interner_resolve};
 
 import resolve.model.{DefId};
 
-import span.types.{Span, span_synthetic};
+import span.types.{span_synthetic};
 
 import syntax.ast.{arena_decl, arena_expr, arena_stmt};
 
-import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.expr.{Expr};
 
-import syntax.ast.remap.{remap_child_exprs};
+import syntax.ast.expr_ops.{CallArg, FieldUpdate};
 
-import syntax.ast.expr.{Expr, ForGen};
-
-import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm};
-
-import syntax.ast.ids.{ExprId, PatId, StmtId};
-
-/// Explicit work item for iterative bottom-up expression evaluation.
-///
-/// ## Variants
-/// - [#enter]: Expand children of expression.
-/// - [#finish]: Evaluate expression after children complete.
-/// - [#bindStmt]: Bind local definitions introduced by statement.
-/// - [#bindMatchArm]: Bind `(pat, scrutinee)` pattern locals.
-/// - [#bindForGen]: Bind `(binders, iter, span)` generator locals.
-type EvalWork = #enter(ExprId)
-  | #finish(ExprId)
-  | #bindStmt(StmtId)
-  | #bindMatchArm(PatId, ExprId)
-  | #bindForGen([BindTarget], ExprId, Span);
+import syntax.ast.ids.{ExprId, StmtId};
 
 /// Builds the initial `local_by_name` lookup index from seeded parameter locals.
 ///
@@ -115,58 +107,6 @@ local push_stmt_indexed_extras(b: TaintBuilder, sid: StmtId, kids: [ExprId]) -> 
   _ -> kids,
 };
 
-/// Schedules children of `Match`, `Else`, and `For` expressions with binder interleaving.
-///
-/// ## Params
-/// - [b]: Taint builder.
-/// - [expr]: Binder-bearing expression.
-/// - [stack]: Evaluation stack.
-///
-/// ## Returns
-/// Extended stack.
-local push_binder_expr_children(b: TaintBuilder, expr: Expr, stack: [EvalWork]) -> [EvalWork] = match expr {
-  #match(mx) -> {
-    s1 = loop i {
-      initial .st = stack;
-      while i < mx.arms.len;
-      arm = mx.arms[mx.arms.len - 1 - i]
-        else #outOfBounds -> MatchArm(pat: 0, guard: #none, body: 0, span: span_synthetic());
-      st1 = if !effect_table_is_branch_dead(b.effects, arm.body) then st.push(#enter(arm.body)) else st;
-      st2 = match arm.guard {
-        #none -> st1,
-        g -> if !effect_table_is_branch_dead(b.effects, g) then st1.push(#enter(g)) else st1,
-      };
-      st' = st2.push(#bindMatchArm(arm.pat, mx.scrutinee));
-    }.st;
-    s1.push(#enter(mx.scrutinee))
-  },
-  #else(ex) -> {
-    s1 = loop i {
-      initial .st = stack;
-      while i < ex.arms.len;
-      arm = ex.arms[ex.arms.len - 1 - i]
-        else #outOfBounds -> ElseArm(pat: #none, body: 0, span: span_synthetic());
-      if !effect_table_is_branch_dead(b.effects, arm.body) {
-        st1 = st.push(#enter(arm.body));
-        st' = match arm.pat { #none -> st1, p -> st1.push(#bindMatchArm(p, ex.expr)) };
-      };
-    }.st;
-    s1.push(#enter(ex.expr))
-  },
-  #for(fx) -> {
-    s0 = stack.push(#enter(fx.body));
-    s1 = match fx.guard { #none -> s0, g -> s0.push(#enter(g)) };
-    loop i {
-      initial .st = s1;
-      while i < fx.gens.len;
-      g = fx.gens[fx.gens.len - 1 - i]
-        else #outOfBounds -> ForGen(binders: [], iter: 0, span: span_synthetic());
-      st' = st.push(#bindForGen(g.binders, g.iter, g.span)).push(#enter(g.iter));
-    }.st
-  },
-  _ -> stack,
-};
-
 /// Expands one `#enter(eid)` work item onto [stack], handling dead branches and lambdas.
 ///
 /// ## Params
@@ -215,9 +155,11 @@ push_enter_children(
             }.sub;
           }.st
         },
+        #if(_) -> push_binder_expr_children(b, expr, s0),
         #match(_) -> push_binder_expr_children(b, expr, s0),
         #else(_) -> push_binder_expr_children(b, expr, s0),
         #for(_) -> push_binder_expr_children(b, expr, s0),
+        #remap(_) -> push_binder_expr_children(b, expr, s0),
         _ -> {
           kids = push_non_block_children(expr, []);
           loop i {
@@ -277,10 +219,9 @@ local eval_container_taint(
       initial .acc = taint_val_clean();
       while i < es.len;
       p = es[i] else #outOfBounds -> (0, 0);
-      acc' = taint_val_join(
-        taint_val_join(acc, live_expr_val(b, p[0], expr_vals)),
-        live_expr_val(b, p[1], expr_vals),
-      );
+      kv = live_expr_val(b, p[0], expr_vals);
+      a1 = taint_val_join(taint_val_join(acc, kv), live_expr_val(b, p[1], expr_vals));
+      acc' = a1 with { domain = taint_set_join(a1.domain, taint_val_effective(kv)) };
     }.acc,
     #empty -> taint_val_clean(),
   },
@@ -296,7 +237,6 @@ local eval_container_taint(
     u = w.updates[i] else #outOfBounds -> FieldUpdate(path: [], value: 0, span: span_synthetic());
     acc' = taint_val_join(acc, live_expr_val(b, u.value, expr_vals));
   }.acc,
-  #remap(r) -> join_expr_list_taint(b, remap_child_exprs(r), expr_vals),
   _ -> taint_val_clean(),
 };
 
@@ -349,7 +289,6 @@ eval_non_call_expr(
   #display(_) -> (b, eval_container_taint(b, expr, expr_vals)),
   #stringInterp(_) -> (b, eval_container_taint(b, expr, expr_vals)),
   #with(_) -> (b, eval_container_taint(b, expr, expr_vals)),
-  #remap(_) -> (b, eval_container_taint(b, expr, expr_vals)),
   #if(_) -> (b, eval_control_taint(b, expr, expr_vals)),
   #match(_) -> (b, eval_control_taint(b, expr, expr_vals)),
   #else(_) -> (b, eval_control_taint(b, expr, expr_vals)),

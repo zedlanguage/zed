@@ -7,12 +7,19 @@
 
 #![forbid(unsafe_code)]
 
+use zed_ds::DenseMap;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::{Interner, SymId};
 use zed_resolve::DefId;
-use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, StructField, Type, TypeId};
+use zed_span::Span;
+use zed_syntax::ast::{
+    AstArena, Decl, DeclId, Expr, ExprId, Stmt, StmtId, StructField, Type, TypeId,
+};
 
 use super::analyze::{TaintBuilder, TaintNodeKey};
+use super::closure_env::ClosureEnvMap;
+use super::outer_calls::CallChainMap;
+use super::transfer::TaintVal;
 
 /// Returns `true` iff the unit contains ANY expression capable of placing a
 /// first-class callable or configured sink into a value position (any
@@ -352,4 +359,90 @@ fn type_is_pure_data(
         }
     }
     true
+}
+
+impl<'a> TaintBuilder<'a> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "handles Initial, IndexedDef, and Push statement bindings in one helper"
+    )]
+    pub(super) fn bind_stmt_non_decl_local(
+        &mut self,
+        sid: StmtId,
+        sp: Span,
+        cur_pc: &TaintVal,
+        expr_vals: &DenseMap<u32, TaintVal>,
+        locals: &mut FastHashMap<DefId, TaintVal>,
+        local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
+        closure_envs: &mut ClosureEnvMap,
+        call_chains: &mut CallChainMap,
+    ) {
+        match self.ast.stmt(sid) {
+            Some(Stmt::Initial { target, value, .. }) => {
+                let tv = expr_vals.get(value.0).cloned().unwrap_or(TaintVal::CLEAN);
+                self.bind_initial_target(
+                    target,
+                    *value,
+                    sp,
+                    &tv,
+                    locals,
+                    local_by_name,
+                    closure_envs,
+                    call_chains,
+                );
+            }
+            Some(Stmt::IndexedDef {
+                name,
+                keys,
+                value,
+                boundaries,
+                ..
+            }) => {
+                let tv = self.eval_indexed_local_val(keys, *value, boundaries, expr_vals);
+                let d = self.binder_defs.get(&(*name, sp)).copied();
+                self.record_indexed_def_id(
+                    d,
+                    *value,
+                    tv,
+                    locals,
+                    local_by_name,
+                    closure_envs,
+                    call_chains,
+                );
+            }
+            Some(Stmt::Push { target, value }) => {
+                self.propagate_push_primed(
+                    target,
+                    *value,
+                    cur_pc,
+                    expr_vals,
+                    locals,
+                    local_by_name,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "indexed definition binder updates local taint, closure envs, and call chains"
+    )]
+    pub(super) fn record_indexed_def_id(
+        &mut self,
+        def_id: Option<DefId>,
+        value: ExprId,
+        tv: TaintVal,
+        locals: &mut FastHashMap<DefId, TaintVal>,
+        local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
+        closure_envs: &mut ClosureEnvMap,
+        call_chains: &mut CallChainMap,
+    ) {
+        if let Some(d) = def_id {
+            self.record_local_capture_flow(d, &tv);
+            self.insert_local_taint(d, tv, true, locals, local_by_name);
+            closure_envs.copy_expr_to_local(&mut self.env_arena, value, d);
+            call_chains.copy_expr_to_local(value, d);
+        }
+    }
 }

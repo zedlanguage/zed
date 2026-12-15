@@ -1,0 +1,471 @@
+//! Static eligibility analysis for outer-`Theta` Perceus ping-pong buffer reuse.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_theta_pingpong_plan.rs
+
+import codegen.s3_core.clif_ir.{FuncValMap, IrFunc, func_val_map_get, ir_emit1, ir_iconst};
+
+import codegen.s3_core.opt_plan.{ModuleOptPlan, module_opt_plan_repr};
+
+import codegen.s3_core.zir_nav.{s3_branches, s3_node_at, s3_region_at, s3_vdef_at};
+
+import codegen.ssa_theta_pingpong_alias.{
+  count_val_uses_in_subtree,
+  prev_is_readonly_and_single_dropped,
+  region_contains,
+  seed_only_used_by_step,
+};
+
+import intern.interner.{SymId};
+
+import rt.flat_vec_prealloc.{array_prealloc_flat_f64, array_prealloc_flat_i64};
+
+import rt.heap_tags.{obj_tag_flat_f64, obj_tag_flat_i64};
+
+import rt.word_atoms.{i64_max, i64_min};
+
+import zir.arr.{contains_int, get_int, slice_ints};
+
+import zir.ir.{Region, ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+import zir.rc_model.{ModuleRcPlan};
+
+/// Maximum inline seed `ArrayMake` arity eligible for outer-`Theta` ping-pong reuse (`4`).
+max_pingpong_seed_elems() -> int = 4;
+
+/// Compile-time constant (`#constBound`) or outer SSA `i64` (`#valueBound`) bound source.
+type BoundSource = #constBound(int) | #valueBound(ValueId);
+
+/// Validated outer-`Theta` ping-pong slot candidate mirroring `OuterCandidate`.
+struct OuterCandidate {
+  want_tag: int,
+  kind: int,
+  seed_nid: int,
+  seed_elems: [int],
+  inner_body: int,
+  inner_slot: int,
+  iv0: BoundSource,
+  bound: BoundSource,
+  inclusive: bool,
+}
+
+/// Matched inner push-loop `Theta` (direct or `while`-loop `Gamma`-wrapped; `else_br = -1` when none).
+struct InnerMatch {
+  step_nid: int,
+  step_pos: int,
+  inner_nid: int,
+  inner_body: int,
+  inner_slot: int,
+  inner_pvid: int,
+  inner_nvid: int,
+  seed_vid: int,
+  else_br: int,
+  iv0: BoundSource,
+  bound: BoundSource,
+  inclusive: bool,
+}
+
+/// Structural location of a candidate inner `Theta` step (`ebr = -1` when direct).
+struct StepLoc { snid: int, spos: int, inid: int, ibody: int, islot: int, ebr: int }
+
+/// Returns `#some((node, out_idx))` when [vid] originates from a `NodeOutput`, else `#none`.
+local val_node(zir: ZirModule, vid: ValueId) -> #none | #some((NodeId, int)) = if vid < 0
+  || vid >= zir.values.len { #none } else {
+  match s3_vdef_at(zir, vid).origin { #nodeOutput(n, idx) -> #some((n, idx)), #regionParam(_, _) -> #none }
+};
+
+/// Returns `#some((kind, inputs))` when [nid] is a valid node in [zir], else `#none`.
+local node_kind_ins(zir: ZirModule, nid: NodeId) -> #none | #some((NodeKind, [ValueId])) = if nid < 0
+  || nid >= zir.nodes.len { #none } else {
+  match zir_node_inputs(zir, nid) { #none -> #none, #some(ins) -> #some((s3_node_at(zir, nid).kind, ins)) }
+};
+
+/// Finds the 0-based position of [target] inside [ids], or `-1` when absent.
+local index_of_id(ids: [int], target: int) -> int = loop i {
+  initial .found = -1;
+  while i < ids.len && found < 0;
+  if get_int(ids, i, -1) == target {
+    found' = i;
+  };
+}.found;
+
+/// Returns `true` when [kv] is `#constVal(cid)` holding `#atom(field_sym)`.
+local is_const_atom_sym(zir: ZirModule, kv: ValueId, field_sym: SymId) -> bool = match val_node(zir, kv) {
+  #some((kn, _)) -> kn >= 0
+    && kn < zir.nodes.len
+    && match s3_node_at(zir, kn).kind {
+      #constVal(cid) -> match zir_const_val(zir, cid) {
+        #some(#atom(s)) -> s.raw == field_sym.raw,
+        _ -> false,
+      },
+      _ -> false,
+    },
+  #none -> false,
+};
+
+/// Peels a `RecordGet(field_sym)` of a `RecordMake` back to the underlying field value when matched.
+peel_record_get(zir: ZirModule, vid: ValueId) -> ValueId = match val_node(zir, vid) {
+  #some((get_nid, _)) -> match node_kind_ins(zir, get_nid) {
+    #some((#prim(#recordGet(field_sym)), gins)) -> if gins.len != 1 { vid } else {
+      match val_node(zir, get_int(gins, 0, -1)) {
+        #some((mk_nid, _)) -> match node_kind_ins(zir, mk_nid) {
+          #some((#prim(#recordMake), mk_ins)) -> {
+            npairs = mk_ins.len div 2;
+            h = loop i {
+              initial .hit = -1;
+              while i < npairs && hit < 0;
+              if is_const_atom_sym(zir, get_int(mk_ins, i * 2, -1), field_sym) {
+                hit' = get_int(mk_ins, i * 2 + 1, vid);
+              };
+            }.hit;
+            if h >= 0 then h else vid
+          },
+          _ -> vid,
+        },
+        #none -> vid,
+      }
+    },
+    _ -> vid,
+  },
+  #none -> vid,
+};
+
+/// Resolves [vid] to `#constBound(k)` if it is an `i64`-fitting integer literal, else `#valueBound(vid)`.
+resolve_const_or_outer(zir: ZirModule, vid: ValueId) -> BoundSource = match val_node(zir, vid) {
+  #some((node, _)) -> if node >= 0 && node < zir.nodes.len {
+    match s3_node_at(zir, node).kind {
+      #constVal(cid) -> match zir_const_val(zir, cid) {
+        #some(#int(n)) -> if n >= i64_min() && n <= i64_max() { #constBound(n) } else { #valueBound(vid) },
+        _ -> #valueBound(vid),
+      },
+      _ -> #valueBound(vid),
+    }
+  } else { #valueBound(vid) },
+  #none -> #valueBound(vid),
+};
+
+/// Checks whether [next] is `Add(p, 1)` or `Add(1, p)`.
+local is_add_one(zir: ZirModule, p: ValueId, next: ValueId) -> bool = match val_node(zir, next) {
+  #some((node, _)) -> match node_kind_ins(zir, node) {
+    #some((#prim(#add), ins)) -> if ins.len != 2 { false } else {
+      a = get_int(ins, 0, -1);
+      b = get_int(ins, 1, -1);
+      other = if a == p { b } else if b == p { a } else { -1 };
+      other >= 0 && match resolve_const_or_outer(zir, other) { #constBound(k) -> k == 1, _ -> false }
+    },
+    _ -> false,
+  },
+  #none -> false,
+};
+
+/// Detects a unit-stride `< bound` or `<= bound` induction variable in [ireg].
+detect_inner_iv(zir: ZirModule, ireg: Region) -> #none | #some((int, ValueId, bool)) = if ireg.results.len
+  < 2 { #none } else {
+  match val_node(zir, get_int(ireg.results, 0, -1)) {
+    #none -> #none,
+    #some((cn, _)) -> match node_kind_ins(zir, cn) {
+      #none -> #none,
+      #some((kind, cins)) -> {
+        cmode = match kind { #prim(#lt) -> 0, #prim(#le) -> 1, _ -> -1 };
+        if cins.len != 2 || cmode < 0 { #none } else {
+          lhs = get_int(cins, 0, -1);
+          rhs = get_int(cins, 1, -1);
+          n = if ireg.params.len < ireg.results.len - 1 { ireg.params.len } else { ireg.results.len - 1 };
+          idx = loop i {
+            initial .hit = -1;
+            while i < n && hit < 0;
+            pvid = get_int(ireg.params, i, -1);
+            nvid = get_int(ireg.results, i + 1, -1);
+            if (lhs == nvid || lhs == pvid) && is_add_one(zir, pvid, nvid) {
+              hit' = i;
+            };
+          }.hit;
+          if idx >= 0 { #some((idx, rhs, cmode == 1)) } else { #none }
+        }
+      },
+    },
+  }
+};
+
+/// Maps a `Gamma`-branch region parameter [v] back to its outer forwarded input in [gamma_fwd].
+local unmap_gamma_param(reg: Region, gamma_fwd: [ValueId], active: bool, v: ValueId) -> ValueId {
+  pos = if active { index_of_id(reg.params, v) } else { -1 };
+  if pos >= 0 && pos < gamma_fwd.len { get_int(gamma_fwd, pos, v) } else { v }
+}
+
+/// Matches an inner push-loop `Theta` body and resolves its seed, initial IV, and upper bound.
+local match_theta_body(
+  zir: ZirModule,
+  loc: StepLoc,
+  theta_ins: [ValueId],
+  ureg: Region,
+  gfwd: [ValueId],
+  use_unmap: bool,
+) -> #none | #some(InnerMatch) {
+  if loc.ibody < 0 || loc.ibody >= zir.regions.len || loc.islot < 0 || loc.islot >= theta_ins.len {
+    #none
+  } else {
+    ireg = s3_region_at(zir, loc.ibody);
+    match detect_inner_iv(zir, ireg) {
+      #none -> #none,
+      #some((iv_idx, bound_vid, inclusive)) -> if loc.islot >= ireg.params.len
+        || loc.islot + 1 >= ireg.results.len
+        || iv_idx >= theta_ins.len { #none } else {
+        bpos = index_of_id(ireg.params, bound_vid);
+        bound_raw = if bpos >= 0 && bpos < theta_ins.len { get_int(theta_ins, bpos, -1) } else if bpos < 0
+          && bound_vid >= 0
+          && bound_vid < zir.values.len
+          && s3_vdef_at(zir, bound_vid).region != loc.ibody { bound_vid } else { -1 };
+        if bound_raw < 0 { #none } else {
+          seed_in = get_int(theta_ins, loc.islot, -1);
+          iv_in = get_int(theta_ins, iv_idx, -1);
+          #some(
+            InnerMatch(
+              step_nid: loc.snid,
+              step_pos: loc.spos,
+              inner_nid: loc.inid,
+              inner_body: loc.ibody,
+              inner_slot: loc.islot,
+              inner_pvid: get_int(ireg.params, loc.islot, -1),
+              inner_nvid: get_int(ireg.results, loc.islot + 1, -1),
+              seed_vid: unmap_gamma_param(ureg, gfwd, use_unmap, seed_in),
+              else_br: loc.ebr,
+              iv0: resolve_const_or_outer(zir, unmap_gamma_param(ureg, gfwd, use_unmap, iv_in)),
+              bound: resolve_const_or_outer(zir, unmap_gamma_param(ureg, gfwd, use_unmap, bound_raw)),
+              inclusive:,
+            ),
+          )
+        }
+      },
+    }
+  }
+}
+
+/// Checks one `(else_br, then_br)` ordering of a binary `while`-guard `Gamma` wrapping an inner `Theta`.
+local match_gamma_pair(
+  zir: ZirModule,
+  gnid: int,
+  gpos: int,
+  out_idx: int,
+  gfwd: [ValueId],
+  ebr: int,
+  tbr: int,
+) -> #none | #some(InnerMatch) {
+  if ebr < 0 || ebr >= zir.regions.len || tbr < 0 || tbr >= zir.regions.len || out_idx < 0 { #none } else {
+    ereg = s3_region_at(zir, ebr);
+    treg = s3_region_at(zir, tbr);
+    if out_idx >= ereg.results.len || out_idx >= treg.results.len { #none } else {
+      match val_node(zir, get_int(treg.results, out_idx, -1)) {
+        #none -> #none,
+        #some((inid, islot)) -> match node_kind_ins(zir, inid) {
+          #some((#theta(ibody), tins)) -> {
+            loc = StepLoc(snid: gnid, spos: gpos, inid:, ibody:, islot:, ebr:);
+            match match_theta_body(zir, loc, tins, treg, gfwd, true) {
+              #some(im) -> if unmap_gamma_param(ereg, gfwd, true, get_int(ereg.results, out_idx, -1))
+                == im.seed_vid { #some(im) } else { #none },
+              #none -> #none,
+            }
+          },
+          _ -> #none,
+        },
+      }
+    }
+  }
+}
+
+/// Matches a binary `Gamma`-wrapped inner `Theta` in either branch order.
+local match_gamma_wrapped_theta(
+  zir: ZirModule,
+  gnid: int,
+  gpos: int,
+  out_idx: int,
+  gamma_ins: [ValueId],
+  branches: IdSpan,
+) -> #none | #some(InnerMatch) {
+  brs = s3_branches(zir, branches);
+  if brs.len != 2 { #none } else {
+    (b0, b1) = (get_int(brs, 0, -1), get_int(brs, 1, -1));
+    gfwd = slice_ints(gamma_ins, 1, gamma_ins.len);
+    match match_gamma_pair(zir, gnid, gpos, out_idx, gfwd, b0, b1) {
+      #some(im) -> #some(im),
+      #none -> match_gamma_pair(zir, gnid, gpos, out_idx, gfwd, b1, b0),
+    }
+  }
+}
+
+/// Matches either a direct inner `Theta` or a `while`-guard `Gamma`-wrapped inner `Theta`.
+local match_inner_step(zir: ZirModule, breg: Region, next_vid: ValueId) -> #none
+  | #some(InnerMatch) = match val_node(zir, next_vid) {
+  #none -> #none,
+  #some((snid, out_idx)) -> {
+    spos = index_of_id(breg.nodes, snid);
+    if spos < 0 { #none } else {
+      match node_kind_ins(zir, snid) {
+        #some((#theta(ibody), sins)) -> match_theta_body(
+          zir,
+          StepLoc(snid:, spos:, inid: snid, ibody:, islot: out_idx, ebr: -1),
+          sins,
+          breg,
+          [],
+          false,
+        ),
+        #some((#gamma(brs), sins)) -> match_gamma_wrapped_theta(zir, snid, spos, out_idx, sins, brs),
+        _ -> #none,
+      }
+    }
+  },
+};
+
+/// Verifies that [nvid] is `ArrayPush(pvid, elem)` and [pvid] has exactly one use across [inner_body].
+find_single_push_elem(zir: ZirModule, inner_body: RegionId, pvid: ValueId, nvid: ValueId) -> #none
+  | #some(ValueId) = match val_node(zir, nvid) {
+  #some((push_nid, _)) -> match node_kind_ins(zir, push_nid) {
+    #some((#prim(#arrayPush), pins)) -> if pins.len == 2
+      && get_int(pins, 0, -1) == pvid
+      && count_val_uses_in_subtree(zir, inner_body, pvid) == 1 { #some(get_int(pins, 1, -1)) } else { #none },
+    _ -> #none,
+  },
+  #none -> #none,
+};
+
+/// Classifies `(out_param, elem_vid)` into `(ARRAY_PREALLOC_FLAT_*, ObjTag::Flat*)` when flat `i64`/`f64`.
+classify_flat_pair(zir: ZirModule, opt: ModuleOptPlan, out_param: ValueId, elem_vid: ValueId) -> #none
+  | #some((int, int)) = match module_opt_plan_repr(opt, elem_vid) {
+  #unboxedI64 -> #some((array_prealloc_flat_i64(), obj_tag_flat_i64())),
+  #unboxedF64 -> #some((array_prealloc_flat_f64(), obj_tag_flat_f64())),
+  _ -> match zir_edge_fact(zir, out_param) {
+    #some(f) -> match f.ty {
+      #array(#int) -> #some((array_prealloc_flat_i64(), obj_tag_flat_i64())),
+      #array(#f64) -> #some((array_prealloc_flat_f64(), obj_tag_flat_f64())),
+      _ -> #none,
+    },
+    #none -> #none,
+  },
+};
+
+/// Verifies that [src] is already computed and available as an unboxed `i64` at [seed_pos] in [outer_body].
+bound_available_at_seed(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  outer_body: RegionId,
+  breg: Region,
+  seed_pos: int,
+  src: BoundSource,
+) -> bool = match src {
+  #constBound(_) -> true,
+  #valueBound(vid) -> if module_opt_plan_repr(opt, vid) != #unboxedI64 || vid < 0 || vid >= zir.values.len {
+    false
+  } else {
+    v = s3_vdef_at(zir, vid);
+    if v.region != outer_body { !region_contains(zir, outer_body, v.region) } else {
+      match v.origin {
+        #regionParam(_, _) -> true,
+        #nodeOutput(node, _) -> {
+          p = index_of_id(breg.nodes, node);
+          p >= 0 && p < seed_pos
+        },
+      }
+    }
+  },
+};
+
+/// Analyzes one outer-`Theta` carried slot `(prev_pvid -> next_vid)` for ping-pong double-buffer reuse.
+match_outer_slot(
+  zir: ZirModule,
+  rc: ModuleRcPlan,
+  opt: ModuleOptPlan,
+  outer_body: RegionId,
+  breg: Region,
+  prev_pvid: ValueId,
+  next_vid: ValueId,
+) -> #none | #some(OuterCandidate) = if next_vid == prev_pvid || contains_int(breg.results, prev_pvid) {
+  #none
+} else {
+  match match_inner_step(zir, breg, peel_record_get(zir, next_vid)) {
+    #none -> #none,
+    #some(im) -> match val_node(zir, im.seed_vid) {
+      #none -> #none,
+      #some((seed_nid, _)) -> {
+        seed_pos = index_of_id(breg.nodes, seed_nid);
+        match node_kind_ins(zir, seed_nid) {
+          #some((#prim(#arrayMake), seed_ins)) -> if seed_pos < 0
+            || seed_pos >= im.step_pos
+            || seed_ins.len > max_pingpong_seed_elems()
+            || !bound_available_at_seed(zir, opt, outer_body, breg, seed_pos, im.iv0)
+            || !bound_available_at_seed(zir, opt, outer_body, breg, seed_pos, im.bound)
+            || !seed_only_used_by_step(
+              zir,
+              rc,
+              outer_body,
+              im.seed_vid,
+              im.step_nid,
+              im.inner_nid,
+              im.else_br,
+            ) { #none } else {
+            match find_single_push_elem(zir, im.inner_body, im.inner_pvid, im.inner_nvid) {
+              #none -> #none,
+              #some(ev) -> match classify_flat_pair(zir, opt, im.inner_pvid, ev) {
+                #none -> #none,
+                #some((kind, want_tag)) -> if prev_is_readonly_and_single_dropped(
+                  zir,
+                  rc,
+                  outer_body,
+                  im.step_nid,
+                  im.step_pos,
+                  prev_pvid,
+                ) {
+                  #some(
+                    OuterCandidate(
+                      want_tag:,
+                      kind:,
+                      seed_nid:,
+                      seed_elems: seed_ins,
+                      inner_body: im.inner_body,
+                      inner_slot: im.inner_slot,
+                      iv0: im.iv0,
+                      bound: im.bound,
+                      inclusive: im.inclusive,
+                    ),
+                  )
+                } else { #none },
+              },
+            }
+          },
+          _ -> #none,
+        }
+      },
+    },
+  }
+};
+
+/// Evaluates [src] to an `i64` SSA register in [f] using [vmap], mirroring `eval_bound_source`.
+eval_bound_source_ir(f: IrFunc, vmap: FuncValMap, src: BoundSource) -> #none
+  | #some((IrFunc, int)) = match src {
+  #constBound(k) -> #some(ir_iconst(f, #i64, k)),
+  #valueBound(vid) -> match func_val_map_get(vmap, vid) { #some(#i64Reg(r)) -> #some((f, r)), _ -> #none },
+};
+
+/// Pure reference oracle for overflow-clamped inner-loop trip count.
+compute_trip_count_val(iv0: int, bound_v: int, inclusive: bool) -> int {
+  ok = if inclusive { iv0 <= bound_v } else { iv0 < bound_v };
+  if !ok { 0 } else {
+    raw = if inclusive { bound_v - iv0 + 1 } else { bound_v - iv0 };
+    if raw <= 0 || raw > i64_max() { i64_max() - 8 } else { raw }
+  }
+}
+
+/// Emits overflow-clamped trip-count SSA instructions into [f], mirroring `compute_trip_count`.
+compute_trip_count_ir(f: IrFunc, iv0: int, bound_v: int, inclusive: bool) -> (IrFunc, int) {
+  (f1, zero) = ir_iconst(f, #i64, 0);
+  (f2, ovf) = ir_iconst(f1, #i64, i64_max() - 8);
+  (f3, diff) = ir_emit1(f2, "isub", #i64, [bound_v, iv0], 0, "");
+  (f4, raw) = if inclusive { ir_emit1(f3, "iadd_imm", #i64, [diff], 1, "") } else { (f3, diff) };
+  (f5, no_ovf) = ir_emit1(f4, "icmp_imm", #i8, [raw], 0, "sgt");
+  (f6, safe_raw) = ir_emit1(f5, "select", #i64, [no_ovf, raw, ovf], 0, "");
+  cc = if inclusive { "sle" } else { "slt" };
+  (f7, ok) = ir_emit1(f6, "icmp", #i8, [iv0, bound_v], 0, cc);
+  ir_emit1(f7, "select", #i64, [ok, safe_raw, zero], 0, "")
+}

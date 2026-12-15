@@ -6,9 +6,9 @@ import check.taint.bind_helpers.{bind_for_gen_locals};
 
 import check.taint.bind_helpers_b.{BindLocalState, bind_match_arm_locals, bind_stmt_locals};
 
-import check.taint.call_chains.{call_chain_map_empty};
+import check.taint.call_chains.{call_chain_map_empty, cchain_copy_expr_to_expr};
 
-import check.taint.closure_env_map.{closure_env_map_empty};
+import check.taint.closure_env_map.{closure_env_map_empty, cenv_copy_expr_to_expr};
 
 import check.taint.closure_env_prop.{propagate_call_chain_non_call};
 
@@ -18,17 +18,17 @@ import check.taint.env_arena_a.{env_id_empty, env_id_is_empty};
 
 import check.taint.env_arena_b.{arena_merge_ids};
 
-import check.taint.eval_a.{
-  EvalWork,
-  build_local_by_name,
-  eval_non_call_expr,
-  finish_facet_expr,
-  push_enter_children,
-};
+import check.taint.eval_a.{build_local_by_name, eval_non_call_expr, finish_facet_expr, push_enter_children};
 
 import check.taint.eval_call.{eval_call_taint, eval_infix_taint};
 
 import check.taint.eval_call_a.{eval_method_taint};
+
+import check.taint.field_flow_a.{live_expr_val};
+
+import check.taint.lattice_a.{taint_set_join};
+
+import check.taint.remap_ctrl.{EvalWork};
 
 import check.taint.sink_flow.{TaintBuilder};
 
@@ -42,6 +42,7 @@ import check.taint.transfer_a.{
   TaintVal,
   extract_secret_subset,
   taint_val_clean,
+  taint_val_effective,
   taint_val_from_set,
   taint_val_join,
 };
@@ -50,13 +51,17 @@ import intern.interner.{SymId};
 
 import resolve.model.{DefId};
 
-import syntax.ast.{arena_expr};
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr, arena_expr_span};
 
 import syntax.ast.expr.{Expr};
 
 import syntax.ast.expr_ops.{CallArg};
 
 import syntax.ast.ids.{ExprId};
+
+import syntax.ast.remap.{RemapClause, RemapOutLevel};
 
 /// Finishes a method or mut-method call expression for [finish_call_expr].
 ///
@@ -219,6 +224,7 @@ local finish_expr(
         (sx, tv) = finish_facet_expr(st, eid, expr, expr_vals);
         (sx, tv, violations)
       },
+      #remap(r) -> finish_remap_expr(st, eid, r, in_cs, summaries, expr_vals, violations),
       _ -> {
         (b1, ce1) = propagate_closure_env_non_call(st.b, st.closure_envs, eid);
         cc1 = propagate_call_chain_non_call(b1, eid, expr, st.call_chains);
@@ -229,6 +235,58 @@ local finish_expr(
     (st1, taint_val_join(base_val, computed), v1)
   },
 };
+
+/// Finishes bottom-up taint evaluation for `Expr::Remap`.
+local finish_remap_expr(
+  st: BindLocalState,
+  eid: ExprId,
+  r: RemapClause,
+  in_cs: bool,
+  summaries: [TaintSummary],
+  expr_vals: Map(int, TaintVal),
+  violations: [TaintViolation] | #none,
+) -> (BindLocalState, TaintVal, [TaintViolation] | #none) {
+  (ce1, ar1) = cenv_copy_expr_to_expr(st.closure_envs, st.b.env_arena, r.out_val, eid);
+  cc1 = cchain_copy_expr_to_expr(st.call_chains, r.out_val, eid);
+  st0 = st with { b = st.b with { env_arena = ar1 }, closure_envs = ce1, call_chains = cc1 };
+  src_tv = live_expr_val(st0.b, r.source, expr_vals);
+  def_lv = RemapOutLevel(label: #none, expr: 0, span: span_synthetic());
+  keys_res = loop i {
+    initial .dom = src_tv.domain;
+    initial .res = live_expr_val(st0.b, r.out_val, expr_vals);
+    while i < r.out_keys.len;
+    lv = r.out_keys[i] else #outOfBounds -> def_lv;
+    kv = live_expr_val(st0.b, lv.expr, expr_vals);
+    dom' = taint_set_join(dom, taint_val_effective(kv));
+    res' = taint_val_join(res, kv);
+  };
+  (st2, res2, vx) = match r.reducer {
+    #none -> (st0, keys_res.res, violations),
+    red -> match arena_expr(st0.b.ast, red) {
+      #opFunc(_) -> (st0, keys_res.res, violations),
+      _ -> {
+        sp = match arena_expr_span(st0.b.ast, r.out_val) { #none -> span_synthetic(), s -> s };
+        arg = CallArg(label: #none, value: r.out_val, span: sp);
+        (b2, red_tv, ce2, cc2, v2) = eval_call_taint(
+          st0.b,
+          red,
+          red,
+          [arg, arg],
+          in_cs,
+          summaries,
+          st0.locals,
+          st0.param_paths,
+          expr_vals,
+          st0.closure_envs,
+          st0.call_chains,
+          violations,
+        );
+        (st0 with { b = b2, closure_envs = ce2, call_chains = cc2 }, taint_val_join(keys_res.res, red_tv), v2)
+      },
+    },
+  };
+  (st2, res2 with { domain = taint_set_join(res2.domain, keys_res.dom) }, vx)
+}
 
 /// Result record returned by [eval_expr_tree].
 ///
@@ -277,6 +335,20 @@ local record_root_ret_closure_env(st: BindLocalState, root: ExprId) -> TaintBuil
   }
 };
 
+/// Pushes the joined branch-control taint of [ceid] onto [pc_stack].
+local push_pc_stack(
+  b: TaintBuilder,
+  ceid: ExprId,
+  ev: Map(int, TaintVal),
+  pc_stack: [TaintVal],
+) -> [TaintVal] {
+  next_pc = live_expr_val(b, ceid, ev);
+  joined = if pc_stack.len > 0 {
+    taint_val_join(pc_stack[pc_stack.len - 1] else #outOfBounds -> taint_val_clean(), next_pc)
+  } else { next_pc };
+  pc_stack.push(joined)
+}
+
 /// Strictly iterative bottom-up expression taint evaluation over [root].
 ///
 /// ## Params
@@ -313,6 +385,7 @@ eval_expr_tree(
   );
   run = loop {
     initial stack: [EvalWork] = [#enter(root)];
+    initial pc_stack: [TaintVal] = [];
     initial .st = init_st;
     initial .ev = expr_vals;
     initial .ek = expr_keys;
@@ -320,8 +393,18 @@ eval_expr_tree(
     while stack.len > 0;
     (rest, item) = stack.pop() else #empty -> ([], #finish(root));
     match item {
+      #pushPc(ceid) -> {
+        pc_stack' = push_pc_stack(st.b, ceid, ev, pc_stack);
+        stack' = rest;
+      },
+      #popPc -> {
+        (pcs2, _) = pc_stack.pop() else #empty -> ([], taint_val_clean());
+        pc_stack' = pcs2;
+        stack' = rest;
+      },
       #bindStmt(sid) -> {
-        st' = bind_stmt_locals(st, sid, ev);
+        cur_pc = pc_stack[pc_stack.len - 1] else #outOfBounds -> taint_val_clean();
+        st' = bind_stmt_locals(st, sid, cur_pc, ev);
         stack' = rest;
       },
       #bindMatchArm(pat, src) -> {

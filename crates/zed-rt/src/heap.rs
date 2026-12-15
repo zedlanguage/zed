@@ -142,6 +142,7 @@ pub struct RtHeap {
     pub(crate) atomic_freed_bytes: AtomicU64,
     pub(crate) retire: RetireQueue,
     pub(crate) tuple2_free: IntrusiveDropQueue,
+    pub(crate) flat_slab: crate::flat_vec::flat_slab::FlatSlab,
     pub(crate) retire_quantum: usize,
     pub(crate) resources: Option<Box<crate::abi_resource::RtResourceTable>>,
     pub(crate) pair_slab: Option<Box<crate::pair_slab::PairSlab>>,
@@ -170,6 +171,7 @@ impl RtHeap {
             atomic_freed_bytes: AtomicU64::new(0),
             retire: RetireQueue::new(),
             tuple2_free: IntrusiveDropQueue::new(),
+            flat_slab: crate::flat_vec::flat_slab::FlatSlab::new(),
             retire_quantum: 0,
             resources: None,
             pair_slab: None,
@@ -358,9 +360,9 @@ impl RtHeap {
         let layout = object_layout(hdr.tag, hdr.cap)?;
         let size_u64 = layout.size() as u64;
         let cur_live = self.budget_check_with_retire_relief(layout.size())?;
-        let ptr = if hdr.tag == ObjTag::Tuple
-            && hdr.cap == 2
-            && let Some(recycled) = self.tuple2_free.pop_dead()
+        let ptr = if let Some(recycled) =
+            self.flat_slab
+                .pop_recycled(hdr.tag, hdr.cap, &mut self.tuple2_free)
         {
             recycled
         } else {
@@ -464,10 +466,7 @@ impl Drop for RtHeap {
                 sb.credit(rem);
             }
         }
-        if let Ok(layout) = object_layout(ObjTag::Tuple, 2) {
-            while let Some(ptr) = self.tuple2_free.pop_dead() {
-                crate::iter_drop_raw::dealloc_dead_node(ptr, layout);
-            }
-        }
+        self.flat_slab.drain_dealloc();
+        self.flat_slab.drain_tuple2(&mut self.tuple2_free);
     }
 }
