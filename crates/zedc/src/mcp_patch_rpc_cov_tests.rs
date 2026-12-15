@@ -242,8 +242,10 @@ fn patch_apply_covers_error_reduction_forced_syntax_and_write_failure() -> Resul
     };
     assert!(sess.apply_verified_patch(&same_err).is_err());
 
+    let blocking_dir = dir.path().join("cannot_overwrite_dir");
+    fs::create_dir(&blocking_dir)?;
     let bad_write = PatchApplyRequest {
-        file: Some(dir.path().join("missing_parent_dir/out.zed")),
+        file: Some(blocking_dir),
         ..inline_commit
     };
     assert!(sess.apply_verified_patch(&bad_write).is_err());
