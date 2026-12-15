@@ -169,21 +169,14 @@ fn r7_c_abi_hardware_pmu_scaling_suite() -> BenchRes {
     )?;
     assert_linear(&solve_rep, BytesExpectation::MustAllocate)?;
 
-    // 2. O(N) call-ABI classification across all 6 targets (`MustAllocate`, <= 9.0x).
+    // 2. O(N) call-ABI classification across all 8 targets (`MustAllocate`, <= 9.0x).
     let classify_rep = check_scaling(
         "r7_c_abi_classify_calls_128_to_1024",
         128,
         3,
         build_call_batch_fixture,
         |fx| {
-            let mut caches = [
-                LayoutCache::new(CAbiTarget::SysVAmd64, AbiStandard::C11),
-                LayoutCache::new(CAbiTarget::Aarch64Aapcs64, AbiStandard::C11),
-                LayoutCache::new(CAbiTarget::Win64, AbiStandard::C11),
-                LayoutCache::new(CAbiTarget::Wasm32, AbiStandard::C11),
-                LayoutCache::new(CAbiTarget::Rv32Im, AbiStandard::C11),
-                LayoutCache::new(CAbiTarget::CortexM, AbiStandard::C11),
-            ];
+            let mut caches = ALL_C_ABI_TARGETS.map(|t| LayoutCache::new(t, AbiStandard::C11));
             let mut plans = Vec::with_capacity(fx.sigs.len());
             let mut acc = 0u64;
             for (target, sig) in &fx.sigs {
