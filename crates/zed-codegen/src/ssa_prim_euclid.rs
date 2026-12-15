@@ -1,6 +1,8 @@
 //! Inline Euclidean `div`/`mod` SSA lowering, inline `SmallString`/`SmallBytes`
 //! constant & equality fast paths, and heap-guarded RC emission (`W8` C-parity).
 
+#![forbid(unsafe_code)]
+
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::{FuncId as ClifFuncId, Module};
@@ -22,6 +24,11 @@ pub(crate) fn emit_heap_guarded_rc_call<M: Module>(
     wt: Value,
     wp: Value,
 ) {
+    if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+        let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
+        fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
+        return;
+    }
     let is_heap = fl
         .builder
         .ins()
@@ -77,6 +84,39 @@ pub(crate) fn emit_inline_euclid_div<M: Module>(
     fl.builder.ins().iadd(q, adj)
 }
 
+fn emit_euclid_div_min_ovf<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    a: Value,
+    b: Value,
+    ok_blk: cranelift_codegen::ir::Block,
+    merge_blk: cranelift_codegen::ir::Block,
+) {
+    let ovf_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(ovf_blk);
+    let is_min = fl.builder.ins().icmp_imm_s(IntCC::Equal, a, i64::MIN);
+    let is_neg1 = fl.builder.ins().icmp_imm_s(IntCC::Equal, b, -1);
+    let is_ovf = fl.builder.ins().band(is_min, is_neg1);
+    fl.builder.ins().brif(is_ovf, ovf_blk, &[], ok_blk, &[]);
+    fl.builder.switch_to_block(ovf_blk);
+    fl.builder.seal_block(ovf_blk);
+    let op = fl.builder.ins().iconst(types::I32, 4);
+    let atoms_ptr = fl.atoms_ptr_val();
+    let int_t = fl.builder.ins().iconst(types::I64, tag::INT as i64);
+    let callee = fl
+        .mctx
+        .clif
+        .declare_func_in_func(fl.mctx.rt.prim_binary, fl.builder.func);
+    let call = fl
+        .builder
+        .ins()
+        .call(callee, &[fl.ctx_val, op, atoms_ptr, int_t, a, int_t, b]);
+    let r = fl.builder.inst_results(call);
+    let (rt, rp) = (r[0], r[1]);
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
+}
+
 /// Emits inline guarded Euclidean `i64` division: returns `#divByZero` inline when
 /// `b == 0`, falls back to `zed_jit_prim_binary` for exact `BigInt(2^63)` on
 /// `(i64::MIN, -1)`, and runs straight-line inline `sdiv`/`srem` + adjustment otherwise.
@@ -119,32 +159,8 @@ pub(crate) fn emit_guarded_euclid_div<M: Module>(
             fl.builder.seal_block(next_blk);
         }
     }
-
     if !elide_overflow {
-        let ovf_blk = fl.builder.create_block();
-        fl.builder.set_cold_block(ovf_blk);
-        let is_min = fl.builder.ins().icmp_imm_s(IntCC::Equal, a, i64::MIN);
-        let is_neg1 = fl.builder.ins().icmp_imm_s(IntCC::Equal, b, -1);
-        let is_ovf = fl.builder.ins().band(is_min, is_neg1);
-        fl.builder.ins().brif(is_ovf, ovf_blk, &[], ok_blk, &[]);
-        fl.builder.switch_to_block(ovf_blk);
-        fl.builder.seal_block(ovf_blk);
-        let op = fl.builder.ins().iconst(types::I32, 4);
-        let atoms_ptr = fl.atoms_ptr_val();
-        let int_t = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-        let callee = fl
-            .mctx
-            .clif
-            .declare_func_in_func(fl.mctx.rt.prim_binary, fl.builder.func);
-        let call = fl
-            .builder
-            .ins()
-            .call(callee, &[fl.ctx_val, op, atoms_ptr, int_t, a, int_t, b]);
-        let r = fl.builder.inst_results(call);
-        let (rt, rp) = (r[0], r[1]);
-        fl.builder
-            .ins()
-            .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
+        emit_euclid_div_min_ovf(fl, a, b, ok_blk, merge_blk);
     }
 
     fl.builder.switch_to_block(ok_blk);
@@ -243,6 +259,9 @@ pub(crate) fn emit_i64_div_or_mod<M: Module>(
     {
         return Some(res);
     }
+    if const_b.is_none() && !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+        return None;
+    }
     match op {
         PrimOp::Div => {
             if let Some(d) = const_b {
@@ -297,22 +316,11 @@ pub(crate) fn emit_i64_div_or_mod<M: Module>(
     }
 }
 
-/// Emits an inline fast path for `Eq` / `Ne` on two `BoxedWord`s: compares
-/// `SmallString == SmallString` and `SmallBytes == SmallBytes` directly in registers
-/// with zero C-ABI calls, falling back to `zed_jit_prim_binary` for heap or mixed words.
-pub(crate) fn try_emit_small_word_eq<M: Module>(
+fn emit_small_word_fast_mask<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    op: PrimOp,
     ta: Value,
-    pa: Value,
     tb: Value,
-    pb: Value,
-) -> Option<SsaVal> {
-    let opcode_num: i64 = match op {
-        PrimOp::Eq => 9,
-        PrimOp::Ne => 10,
-        _ => return None,
-    };
+) -> Value {
     let ka = fl.builder.ins().band_imm_u(ta, 0xFF);
     let kb = fl.builder.ins().band_imm_u(tb, 0xFF);
     let a_str = fl
@@ -343,7 +351,29 @@ pub(crate) fn try_emit_small_word_eq<M: Module>(
         .icmp_imm_s(IntCC::Equal, tb, tag::INT as i64);
     let both_int = fl.builder.ins().band(a_int, b_int);
     let fast_sb = fl.builder.ins().bor(both_str, both_bytes);
-    let fast = fl.builder.ins().bor(fast_sb, both_int);
+    fl.builder.ins().bor(fast_sb, both_int)
+}
+
+/// Emits an inline fast path for `Eq` / `Ne` on two `BoxedWord`s: compares
+/// `SmallString == SmallString` and `SmallBytes == SmallBytes` directly in registers
+/// with zero C-ABI calls, falling back to `zed_jit_prim_binary` for heap or mixed words.
+pub(crate) fn try_emit_small_word_eq<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    ta: Value,
+    pa: Value,
+    tb: Value,
+    pb: Value,
+) -> Option<SsaVal> {
+    if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+        return None;
+    }
+    let opcode_num: i64 = match op {
+        PrimOp::Eq => 9,
+        PrimOp::Ne => 10,
+        _ => return None,
+    };
+    let fast = emit_small_word_fast_mask(fl, ta, tb);
 
     let fast_blk = fl.builder.create_block();
     let slow_blk = fl.builder.create_block();

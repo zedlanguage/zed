@@ -5,16 +5,18 @@
 //! passes `zed_zir::validate_module`, `zed_zir::plan_module_rc`, and
 //! `zed_zir::verify_rc_balance` before reaching Cranelift code generation.
 
-use zed_ds::Id;
+#![forbid(unsafe_code)]
+
+use zed_ds::{DenseMap, Id};
 use zed_intern::{Interner, SymId};
-use zed_resolve::ResolvedUnit;
+use zed_resolve::{DefId, ResolvedUnit};
 use zed_span::FileId;
 use zed_syntax::ParseOutput;
 use zed_syntax::ast::{AstArena, DeclId};
 use zed_zir::validate::{ConsumeViolationKind, MustConsumeSpec, validate_must_consume};
 use zed_zir::{
-    EdgeFact, ValueId, ZirError, ZirType, apply_alias_facts, plan_module_rc, validate_module,
-    verify_rc_balance,
+    EdgeFact, FuncId, ValueId, ZirError, ZirType, apply_alias_facts, plan_module_rc,
+    validate_module, verify_rc_balance,
 };
 
 use crate::check_module_source;
@@ -22,7 +24,7 @@ use crate::elab::block_elab::count_blocking_resolve_errors;
 use crate::elab::kernel_bridge::lower_unit_to_kernel;
 use crate::elab::lower_expr_with::lower_unit_to_zir_with_seeds_and_roots;
 use crate::elab::reach::ElabReachRoots;
-use crate::elab::{ElabError, ElaboratedUnit, collect_top_decls};
+use crate::elab::{ElabError, ElaboratedUnit, KernelOracle, collect_top_decls};
 use crate::env::TypedUnit;
 use crate::ports_consume::{MustConsumeDecl, collect_unit_must_consume_decls};
 
@@ -116,7 +118,9 @@ pub fn elaborate_unit_checked_with_roots(
     let kernel = if module.ad_sites.is_empty() {
         lower_unit_to_kernel(ast, top_decls, resolved, typed, interner)?
     } else {
-        crate::elab::zir_to_kernel::zir_module_to_kernel_oracle(&module, interner)?
+        let mut k = crate::elab::zir_to_kernel::zir_module_to_kernel_oracle(&module, interner)?;
+        remap_zir_oracle_defs(&mut k, &func_ids);
+        k
     };
     Ok(ElaboratedUnit {
         module,
@@ -124,6 +128,26 @@ pub fn elaborate_unit_checked_with_roots(
         kernel,
         func_ids,
     })
+}
+
+fn remap_zir_oracle_defs(kernel: &mut KernelOracle, func_ids: &DenseMap<DefId, FuncId>) {
+    let mut by_fid: DenseMap<FuncId, DefId> = DenseMap::with_capacity(func_ids.len());
+    for (did, &fid) in func_ids.iter() {
+        by_fid.insert(fid, did);
+    }
+    let mut rebuilt = DenseMap::with_capacity(kernel.def_terms.len());
+    for (_, did, _) in &mut kernel.functions {
+        let old_did = *did;
+        let target_did = by_fid
+            .get(FuncId::from_u32(old_did.0))
+            .copied()
+            .unwrap_or(old_did);
+        if let Some(&term) = kernel.def_terms.get(old_did) {
+            rebuilt.insert(target_did, term);
+        }
+        *did = target_did;
+    }
+    kernel.def_terms = rebuilt;
 }
 
 fn append_builtin_store_txn_must_consume(

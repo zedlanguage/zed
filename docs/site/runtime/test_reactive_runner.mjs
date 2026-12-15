@@ -228,7 +228,7 @@ unguarded_div + guarded_div
   assert.equal(symSub.ok, true, `degC - K failed: ${symSub.error}`);
   assert.equal(symSub.output, '15 degC');
 
-  // 9. Optional cross-validation JSON bridge when invoked from Rust `r9_docs_live_runner.rs`.
+  // 9. Optional cross-validation JSON bridge when invoked from the Rust live-runner differential harness.
   if (process.env.ZED_CROSS_CHECK_JSON === '1') {
     const snap = {};
     for (const prof of profileNames) {
