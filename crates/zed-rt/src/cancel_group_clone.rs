@@ -345,6 +345,10 @@ fn collect_pvec_raw(heap: &RtHeap, body: PVecRootBody) -> Vec<Word> {
     if body.len == 0 {
         return out;
     }
+    if body.pad == crate::pvec::lazy_flat::PVEC_MODE_LAZY_FLAT {
+        heap.pvec_for_each_lazy_flat(body, |w| out.push(w));
+        return out;
+    }
     if body.pad == PVEC_MODE_CHUNK_TREE {
         let mut stack = Vec::new();
         let mut cur = body.root;
@@ -407,4 +411,60 @@ fn collect_pam_seq_raw(heap: &RtHeap, root: Word) -> Vec<Word> {
         cur = b.right;
     }
     out
+}
+
+#[cfg(test)]
+mod cov_tests {
+    use super::*;
+
+    #[test]
+    fn clone_covers_lazy_flat_flat_arrays_flat_map_and_bytes_slice() {
+        let mut src = RtHeap::new();
+        let mut dst = RtHeap::new();
+        let fi = src
+            .alloc_flat_i64(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 10)
+            .unwrap();
+        let c_fi = materialize_word(&mut dst, snapshot_word(&src, fi));
+        assert_eq!(dst.pvec_len_inner(c_fi).unwrap(), 10);
+        dst.release_live(c_fi);
+
+        src.retain_live(fi);
+        let lf = src.flat_set_inner(fi, 0, Word::int(99)).unwrap();
+        let c_lf = materialize_word(&mut dst, snapshot_word(&src, lf));
+        assert_eq!(dst.pvec_get_inner(c_lf, 0).unwrap(), Word::int(99));
+        dst.release_live(c_lf);
+
+        let fm0 = src.alloc_flat_map_empty().unwrap();
+        let fm = src
+            .flat_map_insert_inner(fm0, Word::int(1), Word::int(10))
+            .unwrap();
+        let fm = src
+            .flat_map_insert_inner(fm, Word::int(2), Word::int(20))
+            .unwrap();
+        let c_fm = materialize_word(&mut dst, snapshot_word(&src, fm));
+        assert_eq!(
+            dst.pmap_get_inner(c_fm, Word::int(2)).unwrap(),
+            Some(Word::int(20))
+        );
+        dst.release_live(c_fm);
+
+        let buf = src.alloc_bytes(&[b'x'; 128]).unwrap();
+        let sl = src.bytes_slice_inner(buf, 10, 100).unwrap();
+        let c_sl = materialize_word(&mut dst, snapshot_word(&src, sl));
+        assert_eq!(dst.bytes_len_inner(c_sl).unwrap(), 90);
+        dst.release_live(c_sl);
+
+        let rng = src.alloc_range(0, 5, 1, false).unwrap();
+        let c_rng = materialize_word(&mut dst, snapshot_word(&src, rng));
+        dst.release_live(c_rng);
+
+        src.release_live(rng);
+        src.release_live(sl);
+        src.release_live(buf);
+        src.release_live(fm);
+        src.release_live(lf);
+        src.release_live(fi);
+        assert_eq!(src.live_objects(), 0);
+        assert_eq!(dst.live_objects(), 0);
+    }
 }

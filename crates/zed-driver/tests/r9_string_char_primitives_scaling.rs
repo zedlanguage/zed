@@ -92,7 +92,7 @@ fn scaling_o1_from_codepoint_and_bitwise_narrowing() -> BenchRes {
     )?;
     log_rep(&rep_cp);
     rep_cp.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
-    rep_cp.assert_bytes(BytesExpectation::MustAllocate)?;
+    rep_cp.assert_bytes(BytesExpectation::ExpectZero)?;
     assert_eq!(ctx.heap.live_objects(), 0);
 
     let (jit_bw, fid_bw) = compile_jit(
@@ -166,7 +166,7 @@ fn scaling_ologn_char_at_and_slice_on_balanced_ropes() -> BenchRes {
     )?;
     log_rep(&rep_char);
     rep_char.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })?;
-    rep_char.assert_bytes(BytesExpectation::MustAllocate)?;
+    rep_char.assert_bytes(BytesExpectation::ExpectZero)?;
 
     let rep_slice = check_scaling(
         "ologn_str_slice_16k_to_128k",

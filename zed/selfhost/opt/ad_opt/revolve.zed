@@ -42,6 +42,9 @@ revolve_beta(slots: int, reps: int) -> int {
   }.acc
 }
 
+/// Maximum loop iteration count accepted by [plan_revolve] (`MAX_REVOLVE_STEPS`).
+max_revolve_steps() -> int = 1000000;
+
 /// Smallest recomputation tier $r \ge 0$ satisfying $\beta(\text{slots}, r) \ge \text{steps}$.
 ///
 /// ## Params
@@ -49,10 +52,7 @@ revolve_beta(slots: int, reps: int) -> int {
 /// - [slots]: Available checkpoint slots $c$.
 ///
 /// ## Returns
-/// Minimal tier $r$ (`0` for `steps <= 1`, `usize::MAX` for `slots <= 0`). Maximum loop iteration count
-/// accepted by [plan_revolve] (`MAX_REVOLVE_STEPS`).
-max_revolve_steps() -> int = 1000000;
-
+/// Minimal tier $r$ (`0` for `steps <= 1`, `usize::MAX` for `slots <= 0`).
 revolve_min_reps(steps: int, slots: int) -> int = if steps <= 1 { 0 } else if slots <= 0 {
   u64_max_val()
 } else if slots == 1 { steps - 1 } else {

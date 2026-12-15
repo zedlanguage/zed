@@ -192,10 +192,10 @@ fn bench_utf8_str_lut() -> BenchRes {
     )?;
     log_rep(&rep_str);
     rep_str.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
-    rep_str.assert_bytes(BytesExpectation::MustAllocate)?;
+    rep_str.assert_bytes(BytesExpectation::ExpectZero)?;
     assert!(matches!(
-        rep_str.assert_bytes(BytesExpectation::ExpectZero),
-        Err(BenchError::UnexpectedAllocation { .. })
+        rep_str.assert_bytes(BytesExpectation::MustAllocate),
+        Err(BenchError::UnexpectedZeroBytes { .. })
     ));
     Ok(())
 }
