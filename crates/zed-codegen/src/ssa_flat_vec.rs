@@ -21,15 +21,10 @@ pub(crate) const FLAT_TAG_OFF: i32 = 8;
 pub(crate) const FLAT_LEN_OFF: i32 = 12;
 pub(crate) const FLAT_CAP_OFF: i32 = 16;
 pub(crate) const FLAT_DATA_OFF: i32 = 24;
-
 const _: () = {
-    assert!(ObjTag::FlatI64 as u64 == 20);
-    assert!(ObjTag::FlatF64 as u64 == 21);
-    assert!(ObjTag::AtomPayload as u64 == 6);
-    assert!(tag::INT == 2);
-    assert!(tag::F64 == 3);
-    assert!((ObjTag::FlatI64 as u64) - 18 == tag::INT);
-    assert!((ObjTag::FlatF64 as u64) - 18 == tag::F64);
+    assert!(ObjTag::FlatI64 as u64 == 20 && ObjTag::FlatF64 as u64 == 21);
+    assert!(ObjTag::AtomPayload as u64 == 6 && tag::INT == 2 && tag::F64 == 3);
+    assert!((ObjTag::FlatI64 as u64) - 18 == tag::INT && (ObjTag::FlatF64 as u64) - 18 == tag::F64);
 };
 
 #[derive(Clone, Copy)]
@@ -38,7 +33,6 @@ pub(crate) enum FlatElemSsa {
     F64(Value),
     Word(Value, Value),
 }
-
 impl FlatElemSsa {
     pub(crate) fn from_ssa(v: SsaVal) -> Option<Self> {
         match v {

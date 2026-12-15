@@ -55,7 +55,7 @@ pub(crate) fn is_non_escaping_array(
                 let kind = zir.nodes.get(nid).map(|n| n.kind);
                 let outs = zir.node_outputs(nid).unwrap_or(&[]);
                 if !kind.is_some_and(|k| {
-                    check_node_use(zir, rid, k, ins, outs, v, &mut tracked, &mut queue)
+                    check_node_use(zir, &all_regions, k, ins, outs, v, &mut tracked, &mut queue)
                 }) {
                     return false;
                 }
@@ -65,8 +65,9 @@ pub(crate) fn is_non_escaping_array(
                     .regions
                     .get(rid)
                     .is_some_and(|reg| reg.results.contains(&v))
+                && !track_region_exit_users(zir, &all_regions, rid, v, &mut tracked, &mut queue)
             {
-                track_region_exit_users(zir, &all_regions, rid, v, &mut tracked, &mut queue);
+                return false;
             }
         }
     }
@@ -79,7 +80,7 @@ pub(crate) fn is_non_escaping_array(
 )]
 fn check_node_use(
     zir: &ZirModule,
-    rid: RegionId,
+    all_regions: &[RegionId],
     kind: NodeKind,
     ins: &[ValueId],
     outs: &[ValueId],
@@ -102,7 +103,7 @@ fn check_node_use(
             let Some(&rec_out) = outs.first() else {
                 return false;
             };
-            record_only_projected_locally(zir, rid, rec_out, tracked, queue)
+            record_only_projected_locally(zir, all_regions, rec_out, tracked, queue)
         }
         NodeKind::Theta { body: tb } => {
             let tparams = zir.regions.get(tb).map_or(&[][..], |r| &r.params);
@@ -188,9 +189,18 @@ fn collect_descendant_regions(zir: &ZirModule, rid: RegionId, out: &mut Vec<Regi
     for &nid in zir.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
         match zir.nodes.get(nid).map(|n| n.kind) {
             Some(NodeKind::Theta { body }) => collect_descendant_regions(zir, body, out),
-            Some(NodeKind::Gamma { branches }) => {
+            Some(
+                NodeKind::Gamma { branches }
+                | NodeKind::ParBool { branches, .. }
+                | NodeKind::ParFork { branches, .. },
+            ) => {
                 for &br in zir.gamma_branches(branches).unwrap_or(&[]) {
                     collect_descendant_regions(zir, br, out);
+                }
+            }
+            Some(NodeKind::DagSchedule { chunks, .. }) => {
+                for &ch in zir.gamma_branches(chunks).unwrap_or(&[]) {
+                    collect_descendant_regions(zir, ch, out);
                 }
             }
             Some(NodeKind::ElseHandle {
@@ -213,30 +223,32 @@ fn collect_descendant_regions(zir: &ZirModule, rid: RegionId, out: &mut Vec<Regi
 
 pub(crate) fn record_only_projected_locally(
     zir: &ZirModule,
-    rid: RegionId,
+    all_regions: &[RegionId],
     rec_out: ValueId,
     tracked: &mut FastHashSet<ValueId>,
     queue: &mut Vec<ValueId>,
 ) -> bool {
-    let Some(reg) = zir.regions.get(rid) else {
-        return false;
-    };
-    if reg.results.contains(&rec_out) {
-        return false;
-    }
-    for &nid in &reg.nodes {
-        let ins = zir.node_inputs(nid).unwrap_or(&[]);
-        if !ins.contains(&rec_out) {
-            continue;
-        }
-        if !matches!(
-            zir.nodes.get(nid).map(|n| n.kind),
-            Some(NodeKind::Prim(PrimOp::RecordGet(_)))
-        ) {
+    for &rid in all_regions {
+        let Some(reg) = zir.regions.get(rid) else {
+            return false;
+        };
+        if reg.results.contains(&rec_out) {
             return false;
         }
-        for &ov in zir.node_outputs(nid).unwrap_or(&[]) {
-            track(ov, tracked, queue);
+        for &nid in &reg.nodes {
+            let ins = zir.node_inputs(nid).unwrap_or(&[]);
+            if !ins.contains(&rec_out) {
+                continue;
+            }
+            if !matches!(
+                zir.nodes.get(nid).map(|n| n.kind),
+                Some(NodeKind::Prim(PrimOp::RecordGet(_)))
+            ) {
+                return false;
+            }
+            for &ov in zir.node_outputs(nid).unwrap_or(&[]) {
+                track(ov, tracked, queue);
+            }
         }
     }
     true
@@ -249,9 +261,9 @@ pub(crate) fn track_region_exit_users(
     v: ValueId,
     tracked: &mut FastHashSet<ValueId>,
     queue: &mut Vec<ValueId>,
-) {
+) -> bool {
     let Some(creg) = zir.regions.get(child_rid) else {
-        return;
+        return false;
     };
     let pos_list: Vec<usize> = creg
         .results
@@ -259,13 +271,19 @@ pub(crate) fn track_region_exit_users(
         .enumerate()
         .filter_map(|(i, &r)| (r == v).then_some(i))
         .collect();
+    let mut matched = false;
     for &prid in all_regions {
         for &nid in zir.regions.get(prid).map_or(&[][..], |r| &r.nodes) {
             let outs = zir.node_outputs(nid).unwrap_or(&[]);
             match zir.nodes.get(nid).map(|n| n.kind) {
                 Some(NodeKind::Theta { body }) if body == child_rid => {
+                    matched = true;
                     for &p in &pos_list {
-                        track_opt(p.checked_sub(1).and_then(|k| outs.get(k)), tracked, queue);
+                        let Some(k) = p.checked_sub(1) else {
+                            return false;
+                        };
+                        track_opt(outs.get(k), tracked, queue);
+                        track_opt(creg.params.get(k), tracked, queue);
                     }
                 }
                 Some(NodeKind::Gamma { branches })
@@ -273,11 +291,22 @@ pub(crate) fn track_region_exit_users(
                         .gamma_branches(branches)
                         .is_some_and(|bs| bs.contains(&child_rid)) =>
                 {
+                    matched = true;
                     for &p in &pos_list {
                         track_opt(outs.get(p), tracked, queue);
                     }
                 }
-                Some(NodeKind::ElseHandle { body, .. }) if body == child_rid => {
+                Some(NodeKind::ElseHandle {
+                    body,
+                    arms,
+                    default_arm,
+                }) if body == child_rid
+                    || default_arm == Some(child_rid)
+                    || zir
+                        .else_arms(arms)
+                        .is_some_and(|al| al.iter().any(|a| a.handler == child_rid)) =>
+                {
+                    matched = true;
                     for &p in &pos_list {
                         track_opt(outs.get(p), tracked, queue);
                     }
@@ -286,6 +315,7 @@ pub(crate) fn track_region_exit_users(
             }
         }
     }
+    matched
 }
 
 /// Returns `true` if `vid` traces back (through `Gamma` / `RecordGet(RecordMake)` / `ElseHandle`)

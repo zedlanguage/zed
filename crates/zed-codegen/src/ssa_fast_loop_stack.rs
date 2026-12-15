@@ -175,6 +175,7 @@ fn analyze_stack_1d_theta<M: Module>(
     let zir = fl.mctx.zir;
     if !fl.mctx.opt.enabled
         || fl.mctx.ext.active_fuel.is_some()
+        || fl.mctx.ext.theta_depth > 0
         || is_cryptosafe_switch_scope(zir, body)
         || body_params.len() < 2
     {
@@ -249,7 +250,13 @@ fn analyze_stack_1d_theta<M: Module>(
                 NodeKind::Apply { .. }
                     | NodeKind::PortCall { .. }
                     | NodeKind::Theta { .. }
+                    | NodeKind::Gamma { .. }
+                    | NodeKind::ElseHandle { .. }
+                    | NodeKind::Lambda { .. }
                     | NodeKind::ParBool { .. }
+                    | NodeKind::ParFork { .. }
+                    | NodeKind::DagSchedule { .. }
+                    | NodeKind::Return
                     | NodeKind::Prim(PrimOp::ArrayGet | PrimOp::ArraySet | PrimOp::ArrayPop)
             )
         ) {
@@ -362,6 +369,7 @@ fn emit_stack_1d_body<M: Module>(
     fl.mctx.ext.o15b.fast_loop_pushes.insert(arr_pvid);
     fl.mctx.ext.theta_depth += 1;
     let body_res = lower_region(fl, body);
+    crate::ssa_lower_frame::drop_frame_scope_slots(fl, body);
     fl.mctx.ext.theta_depth -= 1;
     fl.mctx.ext.o15b.fast_loop_pushes = prev_pushes;
     restore_opt_entry(&mut fl.mctx.ext.o15b.fast_push_guards, arr_pvid, prev_guard);
@@ -418,6 +426,7 @@ fn emit_stack_1d_slow_fallback<M: Module>(
     }
     fl.mctx.ext.theta_depth += 1;
     let body_res = lower_region(fl, body);
+    crate::ssa_lower_frame::drop_frame_scope_slots(fl, body);
     fl.mctx.ext.theta_depth -= 1;
     crate::ssa_o15b_push::restore_theta_scopes(fl, licm_arr, fp_scope);
     let body_res = body_res?;
