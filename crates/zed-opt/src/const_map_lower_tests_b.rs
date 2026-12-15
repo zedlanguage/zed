@@ -320,3 +320,111 @@ fn else_handle_forwarding_is_atom_and_missing_not_found_sym_paths() -> Res {
     assert_eq!(rep.dynamic_ops_lowered, 0);
     Ok(())
 }
+
+#[test]
+fn const_map_covers_helper_funcs_dup_keys_odd_inputs_theta_and_hops() -> Result<(), Box<dyn Error>>
+{
+    let mut interner = Interner::new();
+    let sym_k1 = interner.intern("k1");
+    let sym_nf = interner.intern("notFound");
+    let mut b = ZirBuilder::new();
+    let mut p = |facts: FactSet| ParamDesc {
+        facts,
+        span: sp(),
+        name: None,
+    };
+
+    // Zero-arg const-map helper function (`collect_const_map_funcs` + `ApplyTarget::Direct`).
+    let (f_helper, h_body, _) = b.create_function(
+        interner.intern("const_map_helper"),
+        &[],
+        &[f_unk()],
+        FuncMeta::default(),
+    )?;
+    let hk1 = b
+        .emit_const(h_body, ConstVal::Atom(sym_k1), f_unk(), sp())?
+        .1;
+    let hv1 = b
+        .emit_const(h_body, ConstVal::Int(Int::from(10)), f_int(), sp())?
+        .1;
+    let hv2 = b
+        .emit_const(h_body, ConstVal::Int(Int::from(42)), f_int(), sp())?
+        .1;
+    // Duplicate key (`sym_k1` overwritten 10 -> 42) exercises `entries.iter_mut().find(...)` branch.
+    let hmap = b
+        .emit_prim(
+            h_body,
+            PrimOp::MapMake,
+            &[hk1, hv1, hk1, hv2],
+            f_unk(),
+            sp(),
+        )?
+        .1;
+    b.set_region_results(h_body, &[hmap])?;
+
+    // Non-pure zero-arg function (skipped by `collect_const_map_funcs`).
+    let (f_impure, imp_body, _) = b.create_function(
+        interner.intern("impure_zero_arg"),
+        &[],
+        &[f_int()],
+        FuncMeta::default(),
+    )?;
+    let iz = b
+        .emit_const(imp_body, ConstVal::Int(Int::from(1)), f_int(), sp())?
+        .1;
+    let iadd = b
+        .emit_prim(imp_body, PrimOp::Add, &[iz, iz], f_int(), sp())?
+        .1;
+    b.set_region_results(imp_body, &[iadd])?;
+
+    let (f_main, body, params) = b.create_function(
+        interner.intern("main"),
+        &[p(f_unk()), p(f_int())],
+        &[f_int(), f_int(), f_unk(), f_unk(), f_int()],
+        FuncMeta::default(),
+    )?;
+    let h_call = b
+        .emit_apply_direct(body, f_helper, &[], &[f_unk()], sp())?
+        .1[0];
+    let k1 = b.emit_const(body, ConstVal::Atom(sym_k1), f_unk(), sp())?.1;
+    // Direct helper call resolved through `collect_const_map_funcs` -> folded to `42`.
+    let g_helper = b
+        .emit_prim(body, PrimOp::MapGet, &[h_call, k1], f_int(), sp())?
+        .1;
+    // Loop-invariant Theta forwarding `h_call` (`breg.results[1 + idx] == Some(&vid)`).
+    let (ti_body, tip) = b.create_region(RegionKind::ThetaBody, &[p(f_unk())])?;
+    let ti_cond = b
+        .emit_const(ti_body, ConstVal::Bool(false), f_bool(), sp())?
+        .1;
+    let ti_len = b
+        .emit_prim(ti_body, PrimOp::MapLen, &[tip[0]], f_int(), sp())?
+        .1;
+    b.set_region_results(ti_body, &[ti_cond, tip[0]])?;
+    let ti_res = b.emit_theta(body, ti_body, &[h_call], &[f_unk()], sp())?.1[0];
+    let _ = ti_len;
+    // Odd-length MapMake (malformed) + non-const key + `NodeOutput { index: 1 }` + `Apply` impure.
+    let odd_map = b.emit_prim(body, PrimOp::MapMake, &[k1], f_unk(), sp())?.1;
+    let odd_len = b
+        .emit_prim(body, PrimOp::MapLen, &[odd_map], f_int(), sp())?
+        .1;
+    let imp_val = b
+        .emit_apply_direct(body, f_impure, &[], &[f_int()], sp())?
+        .1[0];
+    let imp_get = b
+        .emit_prim(body, PrimOp::MapGet, &[imp_val, params[1]], f_unk(), sp())?
+        .1;
+    // Dynamic key with `Atom(None)` / `Unknown` result type exercises `type_can_hold_not_found`.
+    let atom_any_f = FactSet::with_type(ZirType::Atom(None));
+    let g_any = b
+        .emit_prim(body, PrimOp::MapGet, &[h_call, params[0]], atom_any_f, sp())?
+        .1;
+    let _ = sym_nf;
+
+    b.set_region_results(body, &[g_helper, odd_len, imp_get, ti_res, g_any])?;
+    b.set_entry(f_main);
+    let mut module = b.finish();
+    let rep = lower_const_maps(&mut module, &interner)?;
+    assert!(rep.const_ops_folded >= 2);
+    assert!(rep.dynamic_ops_lowered >= 1);
+    Ok(())
+}
