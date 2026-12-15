@@ -1947,7 +1947,8 @@ int64_t s1_arr_group(int64_t arr_ptr, int64_t clo_ptr, int64_t key_kind) {
     S1Clo1 fn = (S1Clo1)(uintptr_t)clo[0];
     int64_t env = clo[1];
     uint32_t erc = s1_arr_elem_rc(a);
-    int64_t kv_rc = (key_kind != 0 ? 1 : 0) | 2; /* val is always an array (RC) */
+    int64_t kv_rc = (key_kind != 0 ? 1 : 0) | 2; /* val is always an inner S1MapNode (RC) */
+    int64_t bucket_kv_rc = erc ? 2 : 0;          /* inner key is int (0), val RC iff erc */
     int64_t m = 0;
     for (int64_t i = 0; i < a->len; ++i) {
         int64_t el = s1_arr_at(a, i);
@@ -1955,9 +1956,9 @@ int64_t s1_arr_group(int64_t arr_ptr, int64_t clo_ptr, int64_t key_kind) {
         if (erc) s1_rc_dup(el);
         int64_t k = fn(env, el);
         S1Word cur = s1_map_get(m, k, key_kind, -1);
-        int64_t bucket = (cur.tag == 0) ? cur.val : s1_arr_empty();
+        int64_t bucket = (cur.tag == 0) ? cur.val : 0;
         if (erc) s1_rc_dup(el);
-        bucket = s1_arr_push_rc(bucket, el, (int64_t)erc);
+        bucket = s1_map_set_rc(bucket, i, el, 0, bucket_kv_rc);
         m = s1_map_set_rc(m, k, bucket, key_kind, kv_rc);
     }
     return m;

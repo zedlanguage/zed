@@ -88,7 +88,17 @@ local is_codec_builtin(cname: Utf8String) -> bool = cname == "codec_apply"
   || cname == "escaped"
   || cname == "utf8"
   || cname == "utf16"
-  || cname == "lines";
+  || cname == "lines"
+  || cname == "bin_zigzag_encode"
+  || cname == "bin_zigzag_decode"
+  || cname == "bin_uleb128_size"
+  || cname == "text_escape_needed"
+  || cname == "text_csv_needs_quote"
+  || cname == "text_tsv_forbidden_strict"
+  || cname == "text_tsv_needs_escape"
+  || cname == "int_to_dec"
+  || cname == "bytes_to_hex"
+  || cname == "byte_to_hex";
 
 /// Returns `true` if [cname] is an extended float-format conversion builtin.
 local is_float_fmt_builtin(cname: Utf8String) -> bool = cname == "f4e2m1"
@@ -196,7 +206,40 @@ local is_ad_or_misc_builtin(cname: Utf8String) -> bool = is_float_fmt_builtin(cn
   || cname == "Jet"
   || cname == "sanitize"
   || cname == "sanitize_sql"
-  || cname == "sanitize_html";
+  || cname == "sanitize_html"
+  || cname == "abs_diff"
+  || is_prelude_math_builtin(cname);
+
+/// ASCII vertical bar (`'|'`) delimiter for compact builtin name tables.
+local ASCII_PIPE = 124;
+
+/// Returns `true` iff `|`-delimited [hay] (starting and ending with `|`) contains `|<needle>|`.
+local str_in_pipe_list(needle: Utf8String, hay: Utf8String) -> bool {
+  n = needle.byte_len;
+  h = hay.byte_len;
+  if n <= 0 || h < n + 2 { false } else {
+    loop i {
+      initial .hit = false;
+      while i + n + 1 < h && !hit;
+      if (hay.byte_at(i) else #outOfBounds -> 0) == ASCII_PIPE
+        && (hay.byte_at(i + n + 1) else #outOfBounds -> 0) == ASCII_PIPE {
+        eq = loop j {
+          initial .ok = true;
+          while j < n && ok;
+          ok' = (hay.byte_at(i + 1 + j) else #outOfBounds -> 0) == (needle.byte_at(j) else #outOfBounds -> 0);
+        }.ok;
+        hit' = eq;
+      };
+    }.hit
+  }
+}
+
+/// Returns `true` if [cname] is a prelude numeric, IEEE-754, complex, or linalg builtin.
+local is_prelude_math_builtin(cname: Utf8String) -> bool = str_in_pipe_list(
+  cname,
+  "|expm1|log1p|copysign|csqrt|clog|midpoint|ceil_f64|floor_f64|trunc_f64|"
+    ++ "min_ieee|max_ieee|norm2|frobeniusNorm|cholesky|solve|dot|",
+);
 
 /// Lowers extended full-surface builtin calls (prelude codecs, AD/symbolic calculus, PMU, `from_codepoint`,
 /// `sanitize`, `Map`/`Set`/`Bytes` constructors) not handled by core `try_lower_builtin_call`.
@@ -240,49 +283,14 @@ try_lower_ext_builtin_call(fn_cnt: int, em: Emit, cname: Utf8String, avs: [Lower
 }
 
 /// Returns `true` if [method] on an `#any` receiver lowers via `emit_ext_stub`.
-local is_any_stub_method(method: Utf8String) -> bool = method == "slice"
-  || method == "sliceCodePoints"
-  || method == "startsWith"
-  || method == "endsWith"
-  || method == "contains"
-  || method == "replace"
-  || method == "push"
-  || method == "foldl"
-  || method == "foldr"
-  || method == "scan"
-  || method == "reduce"
-  || method == "group"
-  || method == "sort"
-  || method == "sortBy"
-  || method == "take"
-  || method == "drop"
-  || method == "union"
-  || method == "diff"
-  || method == "intersect"
-  || method == "parse"
-  || method == "parseText"
-  || method == "parseTextRecovering"
-  || method == "serializeText"
-  || method == "format"
-  || method == "encode"
-  || method == "decode"
-  || method == "zip"
-  || method == "then"
-  || method == "parseBytes"
-  || method == "serializeBytes"
-  || method == "zset_negate"
-  || method == "zset_add"
-  || method == "zset_insert"
-  || method == "zset_filter"
-  || method == "zset_map"
-  || method == "zset_distinct"
-  || method == "zset_join"
-  || method == "zset_count"
-  || method == "wave_advance"
-  || method == "empty"
-  || method == "fromRange"
-  || method == "is_empty"
-  || method == "interval_count";
+local is_any_stub_method(method: Utf8String) -> bool = str_in_pipe_list(
+  method,
+  "|slice|sliceCodePoints|startsWith|endsWith|contains|replace|push|pop|set|foldl|foldr|scan|reduce|"
+    ++ "group|sort|sortBy|take|drop|union|diff|intersect|parse|parseText|parseTextRecovering|"
+    ++ "serializeText|format|encode|decode|zip|then|parseBytes|serializeBytes|zset_negate|zset_add|"
+    ++ "zset_insert|zset_filter|zset_map|zset_distinct|zset_join|zset_count|wave_advance|empty|"
+    ++ "fromRange|is_empty|interval_count|",
+);
 
 /// Lowers method calls on `#any`-typed receivers (e.g. untyped closure parameters in `map`/`filter`/`foldl`
 /// pipelines) such as `.split`, `.lower`, `.upper`, `.trim`, `.slice`, `.sliceCodePoints`, `.len`, `.to`,
