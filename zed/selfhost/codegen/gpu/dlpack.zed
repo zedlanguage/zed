@@ -19,6 +19,75 @@ DLPACK_FLAG_READ_ONLY = 1;
 /// DLPack flag bit indicating the tensor was copied rather than shared zero-copy (`1 << 1`).
 DLPACK_FLAG_IS_COPIED = 2;
 
+/// DLPack v1.0 `DLDeviceType` wire codes (zero-alloc scalar constants for `ExpectZero` fast paths).
+local DL_DEV_CPU = 1;
+
+/// Constant `DL_DEV_CUDA` (`2`).
+local DL_DEV_CUDA = 2;
+
+/// Constant `DL_DEV_CUDA_HOST` (`3`).
+local DL_DEV_CUDA_HOST = 3;
+
+/// Constant `DL_DEV_VULKAN` (`7`).
+local DL_DEV_VULKAN = 7;
+
+/// Constant `DL_DEV_METAL` (`8`).
+local DL_DEV_METAL = 8;
+
+/// Constant `DL_DEV_ROCM` (`10`).
+local DL_DEV_ROCM = 10;
+
+/// Constant `DL_DEV_CUDA_MANAGED` (`13`).
+local DL_DEV_CUDA_MANAGED = 13;
+
+/// DLPack v1.0 `DLDataTypeCode` wire discriminants (`0..=15`).
+local DL_DTYPE_CODE = {
+  #int -> 0,
+  #uInt -> 1,
+  #float -> 2,
+  #opaqueHandle -> 3,
+  #bfloat -> 4,
+  #complex -> 5,
+  #bool -> 6,
+  #float8E3m4 -> 7,
+  #float8E4m3 -> 8,
+  #float8E4m3b11fnuz -> 9,
+  #float8E4m3fn -> 10,
+  #float8E4m3fnuz -> 11,
+  #float8E5m2 -> 12,
+  #float4E2m1fn -> 13,
+  #float6E2m3fn -> 14,
+  #float6E3m2fn -> 15,
+};
+
+/// Canonical 64-bit C-ABI sizes and alignments for DLPack v1.0 structs.
+local DL_ABI = {
+  #devSize -> 8,
+  #devAlign -> 4,
+  #dtypeSize -> 4,
+  #dtypeAlign -> 2,
+  #tensorSize -> 48,
+  #tensorAlign -> 8,
+  #managedSize -> 80,
+  #managedAlign -> 8,
+};
+
+/// Field indices into `DlAbiLayout.tensor_field_offsets` and `managed_field_offsets`.
+local DL_FIELD = {
+  #tData -> 0,
+  #tDevice -> 1,
+  #tNdim -> 2,
+  #tDtype -> 3,
+  #tShape -> 4,
+  #tStrides -> 5,
+  #tByteOffset -> 6,
+  #mVersion -> 0,
+  #mCtx -> 1,
+  #mDeleter -> 2,
+  #mFlags -> 3,
+  #mTensor -> 4,
+};
+
 /// Supported DLPack `DLDeviceType` discriminants.
 type DlDeviceType = #cpu | #cuda | #cudaHost | #vulkan | #metal | #rocm | #cudaManaged;
 
@@ -94,46 +163,27 @@ type DlPackError = #invalidDevice(int)
 
 /// Returns the numeric DLPack `DLDeviceType` wire discriminant for [d].
 dl_device_type_code(d: DlDeviceType) -> int = match d {
-  #cpu -> 1,
-  #cuda -> 2,
-  #cudaHost -> 3,
-  #vulkan -> 7,
-  #metal -> 8,
-  #rocm -> 10,
-  #cudaManaged -> 13,
+  #cpu -> DL_DEV_CPU,
+  #cuda -> DL_DEV_CUDA,
+  #cudaHost -> DL_DEV_CUDA_HOST,
+  #vulkan -> DL_DEV_VULKAN,
+  #metal -> DL_DEV_METAL,
+  #rocm -> DL_DEV_ROCM,
+  #cudaManaged -> DL_DEV_CUDA_MANAGED,
 };
 
 /// Decodes a numeric DLPack `device_type` wire code into [DlDeviceType].
-dl_device_type_from_code(code: int) -> #ok(DlDeviceType) | #err(DlPackError) = match code {
-  1 -> #ok(#cpu),
-  2 -> #ok(#cuda),
-  3 -> #ok(#cudaHost),
-  7 -> #ok(#vulkan),
-  8 -> #ok(#metal),
-  10 -> #ok(#rocm),
-  13 -> #ok(#cudaManaged),
-  other -> #err(#invalidDevice(other)),
-};
+dl_device_type_from_code(code: int) -> #ok(DlDeviceType) | #err(DlPackError) = if code == DL_DEV_CPU then #ok(
+  #cpu,
+) else if code == DL_DEV_CUDA then #ok(#cuda) else if code == DL_DEV_CUDA_HOST then #ok(
+  #cudaHost,
+) else if code == DL_DEV_VULKAN then #ok(#vulkan) else if code == DL_DEV_METAL then #ok(#metal) else if code
+  == DL_DEV_ROCM then #ok(#rocm) else if code == DL_DEV_CUDA_MANAGED then #ok(#cudaManaged) else #err(
+  #invalidDevice(code),
+);
 
 /// Returns the numeric DLPack `DLDataTypeCode` discriminant (`0..=15`) for [c].
-dl_dtype_code(c: DlDataTypeCode) -> int = match c {
-  #int -> 0,
-  #uInt -> 1,
-  #float -> 2,
-  #opaqueHandle -> 3,
-  #bfloat -> 4,
-  #complex -> 5,
-  #bool -> 6,
-  #float8E3m4 -> 7,
-  #float8E4m3 -> 8,
-  #float8E4m3b11fnuz -> 9,
-  #float8E4m3fn -> 10,
-  #float8E4m3fnuz -> 11,
-  #float8E5m2 -> 12,
-  #float4E2m1fn -> 13,
-  #float6E2m3fn -> 14,
-  #float6E3m2fn -> 15,
-};
+dl_dtype_code(c: DlDataTypeCode) -> int = DL_DTYPE_CODE[c];
 
 /// Decodes a numeric DLPack dtype code (`0..=15`) into [DlDataTypeCode].
 dl_dtype_from_code(code: int) -> #ok(DlDataTypeCode) | #err(DlPackError) = match code {
@@ -158,10 +208,10 @@ dl_dtype_from_code(code: int) -> #ok(DlDataTypeCode) | #err(DlPackError) = match
 
 /// Returns and verifies the canonical 64-bit C-ABI layout for DLPack v1.0 structs.
 verify_dlpack_c_abi_layout() -> DlAbiLayout = DlAbiLayout(
-  device_size_align: (8, 4),
-  dtype_size_align: (4, 2),
-  tensor_size_align: (48, 8),
-  managed_size_align: (80, 8),
+  device_size_align: (DL_ABI[#devSize], DL_ABI[#devAlign]),
+  dtype_size_align: (DL_ABI[#dtypeSize], DL_ABI[#dtypeAlign]),
+  tensor_size_align: (DL_ABI[#tensorSize], DL_ABI[#tensorAlign]),
+  managed_size_align: (DL_ABI[#managedSize], DL_ABI[#managedAlign]),
   tensor_field_offsets: [0, 8, 16, 20, 24, 32, 40],
   managed_field_offsets: [0, 8, 16, 24, 32],
 );
@@ -195,40 +245,40 @@ emit_dlpack_c_header() -> Utf8String {
     ++ fmt_int(lay.managed_size_align[0])
     ++ ", \"DLManagedTensorVersioned size\");\n";
   p3 = "ZED_SASSERT(offsetof(DLTensor, data) == "
-    ++ g_t(0)
+    ++ g_t(DL_FIELD[#tData])
     ++ ", \"DLTensor.data\");\n"
     ++ "ZED_SASSERT(offsetof(DLTensor, device) == "
-    ++ g_t(1)
+    ++ g_t(DL_FIELD[#tDevice])
     ++ ", \"DLTensor.device\");\n"
     ++ "ZED_SASSERT(offsetof(DLTensor, ndim) == "
-    ++ g_t(2)
+    ++ g_t(DL_FIELD[#tNdim])
     ++ ", \"DLTensor.ndim\");\n"
     ++ "ZED_SASSERT(offsetof(DLTensor, dtype) == "
-    ++ g_t(3)
+    ++ g_t(DL_FIELD[#tDtype])
     ++ ", \"DLTensor.dtype\");\n"
     ++ "ZED_SASSERT(offsetof(DLTensor, shape) == "
-    ++ g_t(4)
+    ++ g_t(DL_FIELD[#tShape])
     ++ ", \"DLTensor.shape\");\n"
     ++ "ZED_SASSERT(offsetof(DLTensor, strides) == "
-    ++ g_t(5)
+    ++ g_t(DL_FIELD[#tStrides])
     ++ ", \"DLTensor.strides\");\n"
     ++ "ZED_SASSERT(offsetof(DLTensor, byte_offset) == "
-    ++ g_t(6)
+    ++ g_t(DL_FIELD[#tByteOffset])
     ++ ", \"DLTensor.byte_offset\");\n";
   p4 = "ZED_SASSERT(offsetof(DLManagedTensorVersioned, version) == "
-    ++ g_m(0)
+    ++ g_m(DL_FIELD[#mVersion])
     ++ ", \"managed.version\");\n"
     ++ "ZED_SASSERT(offsetof(DLManagedTensorVersioned, manager_ctx) == "
-    ++ g_m(1)
+    ++ g_m(DL_FIELD[#mCtx])
     ++ ", \"managed.ctx\");\n"
     ++ "ZED_SASSERT(offsetof(DLManagedTensorVersioned, deleter) == "
-    ++ g_m(2)
+    ++ g_m(DL_FIELD[#mDeleter])
     ++ ", \"managed.deleter\");\n"
     ++ "ZED_SASSERT(offsetof(DLManagedTensorVersioned, flags) == "
-    ++ g_m(3)
+    ++ g_m(DL_FIELD[#mFlags])
     ++ ", \"managed.flags\");\n"
     ++ "ZED_SASSERT(offsetof(DLManagedTensorVersioned, dl_tensor) == "
-    ++ g_m(4)
+    ++ g_m(DL_FIELD[#mTensor])
     ++ ", \"managed.tensor\");\n#endif\n";
   p1 ++ p2 ++ p3 ++ p4
 }

@@ -3,7 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ssa_flat_mut_licm.rs
 
 /// Maximum number of mutable flat arrays hoisted per `Theta` loop preheader.
-MAX_HOISTED_MUT_ARRS: int = 8;
+MAX_HOISTED_MUT_ARRS = 8;
 
 /// Eligibility descriptor for hoisting a loop-carried mutable flat array header (`MutFlatLicmSpec`).
 ///

@@ -6,6 +6,36 @@ import codegen.gpu.tiled_plan.{TiledGpuError};
 
 import num.float.{f64_to_bits};
 
+/// Bitmask extracting the 4-bit quantization carrier seed index (`0..=15`).
+local CARRIER_SEED_MASK = 15;
+
+/// Signed 4-bit integer packing and unpacking bitfield constants.
+local I4_CODEC = { #nibbleMask -> 15, #nibbleShift -> 4, #signBit -> 8, #mod -> 16 };
+
+/// Iterative base-2 exponentiation step width (`2^16 = 65536`).
+local POW2_STEP = 16;
+
+/// IEEE P3109 / OCP `fp8` E4M3FN byte layout and IEEE-754 `f64` sign-shift constants.
+local FP8_E4M3FN = {
+  #absMask -> 127,
+  #nanByte -> 127,
+  #maxFinite -> 126,
+  #signMask -> 128,
+  #expShift -> 3,
+  #expMask -> 15,
+  #mantMask -> 7,
+  #subnormalExp -> -9,
+  #normalBiasShift -> 10,
+  #implicitBit -> 8,
+  #f64SignShift -> 63,
+};
+
+/// OCP `E8M0` shared power-of-two exponent codec constants.
+local E8M0 = { #minExp -> -127, #maxExp -> 127, #bias -> 127, #nanByte -> 255 };
+
+/// OCP MX v1.0 block-32 `MXFP8` lane count and max-exponent offset (`floor(log2(448)) = 8`).
+local MXFP8 = { #blockLen -> 32, #scaleOffset -> 8 };
+
 /// Exhaustive 16-carrier quantization, fixed-point, and minifloat descriptor table.
 type QuantCarrier = #i1
   | #i2
@@ -94,7 +124,7 @@ check_quant_policy(
 }
 
 /// Zero-allocation `O(1)` quantization carrier descriptor lookup (`ExpectZero` PMU fast path).
-lookup_quant_carrier_o1(seed: int) -> int = match bitAnd(seed, 15) {
+lookup_quant_carrier_o1(seed: int) -> int = match bitAnd(seed, CARRIER_SEED_MASK) {
   0 -> 2,
   1 -> 3,
   2 -> 5,
@@ -117,13 +147,23 @@ lookup_quant_carrier_o1(seed: int) -> int = match bitAnd(seed, 15) {
 pack_i4_pair(lo: int, hi: int) -> #ok(int) | #err(TiledGpuError) {
   if lo is not int[-8..=7] || hi is not int[-8..=7] {
     #err(#quantPolicyRejected("i4 value outside [-8, 7]"))
-  } else { #ok(bitOr(bitAnd(lo, 15), shl(bitAnd(hi, 15), 4))) }
+  } else {
+    #ok(
+      bitOr(
+        bitAnd(lo, I4_CODEC[#nibbleMask]),
+        shl(bitAnd(hi, I4_CODEC[#nibbleMask]), I4_CODEC[#nibbleShift]),
+      ),
+    )
+  }
 }
 
 /// Unpacks one signed 4-bit integer (`-8..=7`) from [byte] (`hi == false` -> low nibble).
 unpack_i4(byte: int, hi: bool) -> int {
-  nib = if hi then bitAnd(shr(byte, 4), 15) else bitAnd(byte, 15);
-  if nib >= 8 then nib - 16 else nib
+  nib = if hi then bitAnd(shr(byte, I4_CODEC[#nibbleShift]), I4_CODEC[#nibbleMask]) else bitAnd(
+    byte,
+    I4_CODEC[#nibbleMask],
+  );
+  if nib >= I4_CODEC[#signBit] then nib - I4_CODEC[#mod] else nib
 }
 
 /// Computes exact `2^exp` in `f64` iteratively.
@@ -131,20 +171,24 @@ local pow2_f64(exp: int) -> f64 = loop {
   initial .k = exp;
   initial .v = 1.0;
   while k != 0;
-  dk = if k >= 16 then -16 else if k <= -16 then 16 else if k > 0 then -1 else 1;
-  fac = if k >= 16 { 65536.0 } else if k <= -16 { 0.0000152587890625 } else if k > 0 { 2.0 } else { 0.5 };
+  dk = if k >= POW2_STEP then -POW2_STEP else if k <= -POW2_STEP then POW2_STEP else if k > 0 then -1 else 1;
+  fac = if k >= POW2_STEP { 65536.0 } else if k <= -POW2_STEP { 0.0000152587890625 } else if k > 0 {
+    2.0
+  } else { 0.5 };
   k' = k + dk;
   v' = v * fac;
 }.v;
 
 /// Decodes one IEEE P3109 / OCP `fp8` E4M3FN byte (`0x7F`/`0xFF` = NaN) into exact `f64`.
 decode_fp8_e4m3fn(byte: int) -> f64 {
-  if bitAnd(byte, 127) == 127 { 0.0 / 0.0 } else {
-    e = bitAnd(shr(byte, 3), 15);
-    m = bitAnd(byte, 7);
-    neg = bitAnd(byte, 128) != 0;
+  if bitAnd(byte, FP8_E4M3FN[#absMask]) == FP8_E4M3FN[#nanByte] { 0.0 / 0.0 } else {
+    e = bitAnd(shr(byte, FP8_E4M3FN[#expShift]), FP8_E4M3FN[#expMask]);
+    m = bitAnd(byte, FP8_E4M3FN[#mantMask]);
+    neg = bitAnd(byte, FP8_E4M3FN[#signMask]) != 0;
     if e == 0 && m == 0 { if neg then -0.0 else 0.0 } else {
-      mag = if e == 0 { f64(m) * pow2_f64(-9) } else { f64(8 + m) * pow2_f64(e - 10) };
+      mag = if e == 0 { f64(m) * pow2_f64(FP8_E4M3FN[#subnormalExp]) } else {
+        f64(FP8_E4M3FN[#implicitBit] + m) * pow2_f64(e - FP8_E4M3FN[#normalBiasShift])
+      };
       if neg then -mag else mag
     }
   }
@@ -152,14 +196,14 @@ decode_fp8_e4m3fn(byte: int) -> f64 {
 
 /// Encodes finite `f64` [val] into `fp8` E4M3FN byte (ties-to-even, saturating at `±448.0`).
 encode_fp8_e4m3fn(val: f64) -> int {
-  if val != val { 127 } else {
-    sign = if shr(f64_to_bits(val), 63) != 0 then 128 else 0;
+  if val != val { FP8_E4M3FN[#nanByte] } else {
+    sign = if shr(f64_to_bits(val), FP8_E4M3FN[#f64SignShift]) != 0 then FP8_E4M3FN[#signMask] else 0;
     ax = if val < 0.0 then -val else val;
-    if ax == 0.0 { sign } else if ax >= 448.0 { bitOr(sign, 126) } else {
+    if ax == 0.0 { sign } else if ax >= 448.0 { bitOr(sign, FP8_E4M3FN[#maxFinite]) } else {
       best = loop code {
         initial .bc = 0;
         initial .be = 1.0 / 0.0;
-        while code <= 126;
+        while code <= FP8_E4M3FN[#maxFinite];
         cand = decode_fp8_e4m3fn(code);
         diff = ax - cand;
         err = if diff < 0.0 then -diff else diff;
@@ -176,13 +220,13 @@ encode_fp8_e4m3fn(val: f64) -> int {
 
 /// Encodes shared exponent [exp] (`-127..=127`) into an OCP `E8M0` scale byte (`0..=254`).
 encode_e8m0(exp: int) -> #ok(int) | #err(TiledGpuError) {
-  if exp < -127 || exp > 127 { #err(#quantPolicyRejected("E8M0 exponent outside [-127, 127]")) } else {
-    #ok(exp + 127)
-  }
+  if exp < E8M0[#minExp] || exp > E8M0[#maxExp] {
+    #err(#quantPolicyRejected("E8M0 exponent outside [-127, 127]"))
+  } else { #ok(exp + E8M0[#bias]) }
 }
 
 /// Decodes an OCP `E8M0` scale byte (`255` = NaN) into an exact `f64` power of two.
-decode_e8m0(byte: int) -> f64 = if byte == 255 then 0.0 / 0.0 else pow2_f64(byte - 127);
+decode_e8m0(byte: int) -> f64 = if byte == E8M0[#nanByte] then 0.0 / 0.0 else pow2_f64(byte - E8M0[#bias]);
 
 /// Packed OCP MX v1.0 block-32 `MXFP8` payload (`32` E4M3FN bytes + `1` shared `E8M0` scale byte).
 struct MxFp8Block { e8m0_scale: int, payload: [int] }
@@ -194,10 +238,10 @@ local floor_log2_pos(x: f64) -> int = loop {
   while m >= 2.0 || m < 1.0;
   if m >= 65536.0 {
     m' = m * 0.0000152587890625;
-    e' = e + 16;
+    e' = e + POW2_STEP;
   } else if m < 0.0000152587890625 {
     m' = m * 65536.0;
-    e' = e - 16;
+    e' = e - POW2_STEP;
   } else if m >= 2.0 {
     m' = m * 0.5;
     e' = e + 1;
@@ -209,11 +253,11 @@ local floor_log2_pos(x: f64) -> int = loop {
 
 /// Quantizes 32 finite `f64` values [vals] into an OCP MX v1.0 [MxFp8Block] matching `quant.rs`.
 quantize_mxfp8_block32(vals: [f64]) -> #ok(MxFp8Block) | #err(TiledGpuError) {
-  if vals.len != 32 { #err(#invalidTileShape) } else {
+  if vals.len != MXFP8[#blockLen] { #err(#invalidTileShape) } else {
     scan = loop i {
       initial .mx = 0.0;
       initial .bad = false;
-      while i < 32 && !bad;
+      while i < MXFP8[#blockLen] && !bad;
       v = vals[i] else #outOfBounds -> 0.0;
       if v != v || v == 1.0 / 0.0 || v == -1.0 / 0.0 {
         bad' = true;
@@ -225,15 +269,16 @@ quantize_mxfp8_block32(vals: [f64]) -> #ok(MxFp8Block) | #err(TiledGpuError) {
       };
     };
     if scan.bad { #err(#nonFiniteInput) } else {
-      raw_e = if scan.mx == 0.0 then 0 else floor_log2_pos(scan.mx) - 8;
-      exp = if raw_e < -127 then -127 else if raw_e > 127 then 127 else raw_e;
+      raw_e = if scan.mx == 0.0 then 0 else floor_log2_pos(scan.mx) - MXFP8[#scaleOffset];
+      exp = if raw_e < E8M0[#minExp] then E8M0[#minExp] else if raw_e
+        > E8M0[#maxExp] then E8M0[#maxExp] else raw_e;
       match encode_e8m0(exp) {
         #err(e) -> #err(e),
         #ok(e8m0_scale) -> {
           inv_scale = pow2_f64(-exp);
           payload = loop i {
             initial .acc: [int] = [];
-            while i < 32;
+            while i < MXFP8[#blockLen];
             acc' = acc.push(encode_fp8_e4m3fn((vals[i] else #outOfBounds -> 0.0) * inv_scale));
           }.acc;
           #ok(MxFp8Block(e8m0_scale:, payload:))
@@ -248,7 +293,7 @@ dequantize_mxfp8_block32(block: MxFp8Block) -> [f64] {
   scale = decode_e8m0(block.e8m0_scale);
   loop i {
     initial .out: [f64] = [];
-    while i < 32;
+    while i < MXFP8[#blockLen];
     out' = out.push(decode_fp8_e4m3fn(block.payload[i] else #outOfBounds -> 0) * scale);
   }.out
 }

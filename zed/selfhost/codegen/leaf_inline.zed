@@ -3,13 +3,13 @@
 //! Mirrors: crates/zed-codegen/src/leaf_inline.rs
 
 /// Maximum node count in a leaf callee eligible for automatic ZIR inlining.
-LEAF_INLINE_MAX_NODES: int = 24;
+LEAF_INLINE_MAX_NODES = 24;
 
 /// Maximum module function count before the large-module inline cap throttles inlining.
-LARGE_MODULE_INLINE_CAP: int = 64;
+LARGE_MODULE_INLINE_CAP = 64;
 
 /// Maximum parameter count supported by leaf-function ZIR inlining.
-LEAF_INLINE_MAX_PARAMS: int = 63;
+LEAF_INLINE_MAX_PARAMS = 63;
 
 /// Summary of a candidate leaf callee evaluated for ZIR inlining (`LeafInlineCandidate`).
 ///

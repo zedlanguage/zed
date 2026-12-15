@@ -5,6 +5,27 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ffi_call/ctor_audit_formats.rs
 
+/// Default upper bound on Unix `ar` archive members inspected before fail-closed rejection.
+local DEFAULT_MAX_ARCHIVE_MEMBERS = 4096;
+
+/// Leading magic bytes for ELF64 (`\x7FELF`), Mach-O 64 (`0xFEEDFACF`), PE (`MZ`), and Unix `ar` (`!<ar`).
+local BIN_MAGIC = {
+  #elf0 -> 127,
+  #elf1 -> 69,
+  #elf2 -> 76,
+  #elf3 -> 70,
+  #macho0 -> 207,
+  #macho1 -> 250,
+  #macho2 -> 237,
+  #macho3 -> 254,
+  #pe0 -> 77,
+  #pe1 -> 90,
+  #ar0 -> 33,
+  #ar1 -> 60,
+  #ar2 -> 97,
+  #ar3 -> 114,
+};
+
 /// Binary container format detected during FFI static constructor auditing.
 type CtorBinaryFormat = #elf64 | #machO64 | #peCoff | #unixArchive | #unknown;
 
@@ -25,7 +46,7 @@ struct CtorAuditPolicy { allow_static_ctors: bool, max_archive_members: int }
 /// Strict [CtorAuditPolicy] with `allow_static_ctors = false`.
 ctor_audit_policy_default() -> CtorAuditPolicy = CtorAuditPolicy(
   allow_static_ctors: false,
-  max_archive_members: 4096,
+  max_archive_members: DEFAULT_MAX_ARCHIVE_MEMBERS,
 );
 
 /// Classifies a binary container header from its leading magic bytes.
@@ -38,13 +59,25 @@ ctor_audit_policy_default() -> CtorAuditPolicy = CtorAuditPolicy(
 ///
 /// ## Returns
 /// Detected [CtorBinaryFormat].
-classify_binary_magic(b0: int, b1: int, b2: int, b3: int) -> CtorBinaryFormat = if b0 == 127
-  && b1 == 69
-  && b2 == 76
-  && b3 == 70 { #elf64 } else if b0 == 207 && b1 == 250 && b2 == 237 && b3 == 254
-  || b0 == 254 && b1 == 237 && b2 == 250 && b3 == 207 { #machO64 } else if b0 == 77 && b1 == 90 {
-  #peCoff
-} else if b0 == 33 && b1 == 60 && b2 == 97 && b3 == 114 { #unixArchive } else { #unknown };
+classify_binary_magic(b0: int, b1: int, b2: int, b3: int) -> CtorBinaryFormat {
+  is_elf = b0 == BIN_MAGIC[#elf0]
+    && b1 == BIN_MAGIC[#elf1]
+    && b2 == BIN_MAGIC[#elf2]
+    && b3 == BIN_MAGIC[#elf3];
+  is_macho_le = b0 == BIN_MAGIC[#macho0]
+    && b1 == BIN_MAGIC[#macho1]
+    && b2 == BIN_MAGIC[#macho2]
+    && b3 == BIN_MAGIC[#macho3];
+  is_macho_be = b0 == BIN_MAGIC[#macho3]
+    && b1 == BIN_MAGIC[#macho2]
+    && b2 == BIN_MAGIC[#macho1]
+    && b3 == BIN_MAGIC[#macho0];
+  is_pe = b0 == BIN_MAGIC[#pe0] && b1 == BIN_MAGIC[#pe1];
+  is_ar = b0 == BIN_MAGIC[#ar0] && b1 == BIN_MAGIC[#ar1] && b2 == BIN_MAGIC[#ar2] && b3 == BIN_MAGIC[#ar3];
+  if is_elf { #elf64 } else if is_macho_le || is_macho_be { #machO64 } else if is_pe {
+    #peCoff
+  } else if is_ar { #unixArchive } else { #unknown }
+}
 
 /// Returns `true` when [sec_name] is a forbidden ELF/Mach-O/PE constructor or destructor section.
 ///

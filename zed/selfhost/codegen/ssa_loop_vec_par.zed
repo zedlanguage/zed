@@ -3,7 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ssa_loop_vec_par.rs
 
 /// Minimum trip count required before dispatching a counted loop to multi-core `Heartbeat` chunks.
-PAR_LOOP_MIN_TRIPS: int = 4096;
+PAR_LOOP_MIN_TRIPS = 4096;
 
 /// Supported native Cranelift 128-bit SIMD lane widths (`SimdVecKind`).
 type SimdVecKind = #i64x2 | #i32x4 | #f64x2;

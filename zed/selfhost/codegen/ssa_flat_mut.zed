@@ -8,24 +8,42 @@ import codegen.abi_map.{ValRepr};
 
 import zir.ir_ops.{PrimOp};
 
+/// Runtime heap-object layout offsets, tags, refcount limits, and module inline caps.
+local FLAT_MUT = {
+  #recPayloadOff -> 24,
+  #recFieldStride -> 24,
+  #recValTagOff -> 32,
+  #recValPayOff -> 40,
+  #byteSeqPayloadOff -> 24,
+  #nonAtomicRcLimit -> 9223372036854775806,
+  #smallStrTag -> 6,
+  #ropeLeafTag -> 2,
+  #smallBytesTag -> 7,
+  #bytesBufTag -> 14,
+  #inlineFuncCap -> 64,
+  #inlineNodeCap -> 2048,
+  #smallTagBytes -> 6,
+  #bitsPerByte -> 8,
+};
+
 /// Byte offset of sorted `[RecordField]` payload inside an `ObjTag::Record`.
-rec_payload_off() -> int = 24;
+rec_payload_off() -> int = FLAT_MUT[#recPayloadOff];
 
 /// Stride in bytes of one `#[repr(C)]` `RecordField { key: u32, pad: u32, value: Word }`.
-rec_field_stride() -> int = 24;
+rec_field_stride() -> int = FLAT_MUT[#recFieldStride];
 
 /// Byte offset of `RecordField.value.tag` relative to the record base + `idx * 24`.
-rec_val_tag_off() -> int = 32;
+rec_val_tag_off() -> int = FLAT_MUT[#recValTagOff];
 
 /// Byte offset of `RecordField.value.payload` relative to the record base + `idx * 24`.
-rec_val_pay_off() -> int = 40;
+rec_val_pay_off() -> int = FLAT_MUT[#recValPayOff];
 
 /// Byte offset of raw byte payload inside `ObjTag::RopeLeaf` / `ObjTag::BytesBuf`.
-byte_seq_payload_off() -> int = 24;
+byte_seq_payload_off() -> int = FLAT_MUT[#byteSeqPayloadOff];
 
 /// Exclusive upper bound on shifted non-atomic refcount (`rc - 1` or `rc - 2`) guaranteeing `rc` is live,
 /// non-atomic (bit 63 clear), and non-immortal.
-non_atomic_rc_limit() -> int = 9223372036854775806;
+non_atomic_rc_limit() -> int = FLAT_MUT[#nonAtomicRcLimit];
 
 /// Inline fast-path kind dispatched by `ssa_flat_mut`.
 type FlatMutKind = #recordGet
@@ -53,10 +71,10 @@ classify_flat_mut_op(op: PrimOp, dismantle_take: bool) -> FlatMutKind = match op
 
 /// Returns the `(small_tag, heap_obj_tag)` pair for string or bytes fast paths.
 byte_seq_tags_for(kind: FlatMutKind) -> #none | #some(ByteSeqTags) = match kind {
-  #strByteLen -> #some(ByteSeqTags(small_tag: 6, heap_tag: 2)),
-  #strByteAt -> #some(ByteSeqTags(small_tag: 6, heap_tag: 2)),
-  #bytesLen -> #some(ByteSeqTags(small_tag: 7, heap_tag: 14)),
-  #bytesGet -> #some(ByteSeqTags(small_tag: 7, heap_tag: 14)),
+  #strByteLen -> #some(ByteSeqTags(small_tag: FLAT_MUT[#smallStrTag], heap_tag: FLAT_MUT[#ropeLeafTag])),
+  #strByteAt -> #some(ByteSeqTags(small_tag: FLAT_MUT[#smallStrTag], heap_tag: FLAT_MUT[#ropeLeafTag])),
+  #bytesLen -> #some(ByteSeqTags(small_tag: FLAT_MUT[#smallBytesTag], heap_tag: FLAT_MUT[#bytesBufTag])),
+  #bytesGet -> #some(ByteSeqTags(small_tag: FLAT_MUT[#smallBytesTag], heap_tag: FLAT_MUT[#bytesBufTag])),
   _ -> #none,
 };
 
@@ -65,10 +83,10 @@ byte_seq_tags_for(kind: FlatMutKind) -> #none | #some(ByteSeqTags) = match kind 
 rc_elides_static_scalar(repr: ValRepr) -> bool = match repr { #boxedWord -> false, _ -> true };
 
 /// Maximum function count for emitting inline RC/Record fast paths before deferring to runtime helpers.
-large_module_inline_cap() -> int = 64;
+large_module_inline_cap() -> int = FLAT_MUT[#inlineFuncCap];
 
 /// Maximum ZIR node count for emitting inline RC/Record fast paths before deferring to runtime helpers.
-large_module_node_cap() -> int = 2048;
+large_module_node_cap() -> int = FLAT_MUT[#inlineNodeCap];
 
 /// Returns `true` when [func_count] is within `large_module_inline_cap()` so inline fast paths are preferred.
 prefer_inline_fast_path(func_count: int) -> bool = func_count <= large_module_inline_cap();
@@ -96,9 +114,9 @@ byte_seq_index_eligible(idx_repr: ValRepr) -> bool = match idx_repr {
 
 /// Computes the byte-extraction word selector (`true` = tag word, `false` = payload word) and bit shift for a
 /// `SmallString`/`SmallBytes` inline index `0..14`.
-small_byte_shift_bits(idx: int[0..=13]) -> (bool, int) = if idx < 6 { (true, (idx + 2) * 8) } else {
-  (false, (idx - 6) * 8)
-};
+small_byte_shift_bits(idx: int[0..=13]) -> (bool, int) = if idx < FLAT_MUT[#smallTagBytes] {
+  (true, (idx + 2) * FLAT_MUT[#bitsPerByte])
+} else { (false, (idx - FLAT_MUT[#smallTagBytes]) * FLAT_MUT[#bitsPerByte]) };
 
 /// Computes the byte offset of field slot [mid] inside a sorted `ObjTag::Record`.
 record_slot_offset(mid: int[0..=65535]) -> int = rec_payload_off() + mid * rec_field_stride();

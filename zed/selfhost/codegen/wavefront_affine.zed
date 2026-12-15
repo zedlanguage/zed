@@ -3,7 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/wavefront_affine.rs
 
 /// Default tile side length for `d`-D affine wavefront hyperplane tiling.
-DEFAULT_AFFINE_WAVE_TILE: int = 32;
+DEFAULT_AFFINE_WAVE_TILE = 32;
 
 /// Descriptor for a `d`-D integer-affine wavefront recurrence (`AffineWavefrontSpec`).
 ///

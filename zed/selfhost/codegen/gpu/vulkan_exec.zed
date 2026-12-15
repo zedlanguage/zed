@@ -8,44 +8,72 @@ import codegen.s1_core.str_util.{fmt_int};
 
 import zir.bytes.{le_bytes_to_uint};
 
+/// SPIR-V 32-bit word byte width (standalone singleton for `div`/`mod` narrowing).
+local SPIRV_WORD_BYTES = 4;
+
+/// Number of `uint32_t` words formatted per line in `ZED_SPV_WORDS[]` (standalone singleton for `mod`).
+local WORDS_PER_LINE = 8;
+
+/// SPIR-V binary header framing constants (`0x07230203` little-endian magic, 5-word header).
+local SPIRV_HDR = { #minBytes -> 20, #magic0 -> 3, #magic1 -> 2, #magic2 -> 35, #magic3 -> 7 };
+
+/// Hex nibble extraction bitmask and per-nibble bit shifts for 32-bit unsigned word formatting.
+local U32_HEX = {
+  #nibbleMask -> 15,
+  #s28 -> 28,
+  #s24 -> 24,
+  #s20 -> 20,
+  #s16 -> 16,
+  #s12 -> 12,
+  #s8 -> 8,
+  #s4 -> 4,
+};
+
 /// Canonical SPIR-V binary magic bytes (`0x07230203` little-endian).
-spirv_magic_bytes() -> [int] = [3, 2, 35, 7];
+spirv_magic_bytes() -> [int] = [
+  SPIRV_HDR[#magic0],
+  SPIRV_HDR[#magic1],
+  SPIRV_HDR[#magic2],
+  SPIRV_HDR[#magic3],
+];
 
 /// Returns the companion host launcher path emitted alongside a built `.spv` artifact.
 vulkan_launcher_path(spv_path: Utf8String) -> Utf8String = spv_path ++ ".launcher";
 
 /// Validates SPIR-V header framing (`>= 20` bytes, 4-byte aligned, magic `0x07230203`).
 check_spirv_header(spv_bytes: [int]) -> #ok | #err(Utf8String) {
-  if spv_bytes.len < 20
-    || spv_bytes.len mod 4 != 0
-    || (spv_bytes[0] else #outOfBounds -> 0) != 3
-    || (spv_bytes[1] else #outOfBounds -> 0) != 2
-    || (spv_bytes[2] else #outOfBounds -> 0) != 35
-    || (spv_bytes[3] else #outOfBounds -> 0) != 7 { #err("invalid SPIR-V header or alignment") } else { #ok }
+  if spv_bytes.len < SPIRV_HDR[#minBytes]
+    || spv_bytes.len mod SPIRV_WORD_BYTES != 0
+    || (spv_bytes[0] else #outOfBounds -> 0) != SPIRV_HDR[#magic0]
+    || (spv_bytes[1] else #outOfBounds -> 0) != SPIRV_HDR[#magic1]
+    || (spv_bytes[2] else #outOfBounds -> 0) != SPIRV_HDR[#magic2]
+    || (spv_bytes[3] else #outOfBounds -> 0) != SPIRV_HDR[#magic3] {
+    #err("invalid SPIR-V header or alignment")
+  } else { #ok }
 }
 
 /// Formats a 32-bit unsigned integer as an 8-digit lowercase hex literal `0x00000000u`.
 local fmt_u32_hex(w: int) -> Utf8String {
   "0x"
-    ++ nibble_hex(bitAnd(shr(w, 28), 15))
-    ++ nibble_hex(bitAnd(shr(w, 24), 15))
-    ++ nibble_hex(bitAnd(shr(w, 20), 15))
-    ++ nibble_hex(bitAnd(shr(w, 16), 15))
-    ++ nibble_hex(bitAnd(shr(w, 12), 15))
-    ++ nibble_hex(bitAnd(shr(w, 8), 15))
-    ++ nibble_hex(bitAnd(shr(w, 4), 15))
-    ++ nibble_hex(bitAnd(w, 15))
+    ++ nibble_hex(bitAnd(shr(w, U32_HEX[#s28]), U32_HEX[#nibbleMask]))
+    ++ nibble_hex(bitAnd(shr(w, U32_HEX[#s24]), U32_HEX[#nibbleMask]))
+    ++ nibble_hex(bitAnd(shr(w, U32_HEX[#s20]), U32_HEX[#nibbleMask]))
+    ++ nibble_hex(bitAnd(shr(w, U32_HEX[#s16]), U32_HEX[#nibbleMask]))
+    ++ nibble_hex(bitAnd(shr(w, U32_HEX[#s12]), U32_HEX[#nibbleMask]))
+    ++ nibble_hex(bitAnd(shr(w, U32_HEX[#s8]), U32_HEX[#nibbleMask]))
+    ++ nibble_hex(bitAnd(shr(w, U32_HEX[#s4]), U32_HEX[#nibbleMask]))
+    ++ nibble_hex(bitAnd(w, U32_HEX[#nibbleMask]))
     ++ "u"
 }
 
 /// Renders embedded `ZED_SPV_WORDS[]` C++17 array initializer from validated 4-byte-aligned [spv_bytes].
 render_embedded_spv_words(spv_bytes: [int]) -> Utf8String {
-  nwords = spv_bytes.len div 4;
+  nwords = spv_bytes.len div SPIRV_WORD_BYTES;
   body = loop i {
     initial .out = "static const uint32_t ZED_SPV_WORDS[] = {\n";
     while i < nwords;
-    w = le_bytes_to_uint(spv_bytes, i * 4, 4);
-    nl = if (i + 1) mod 8 == 0 then "\n" else "";
+    w = le_bytes_to_uint(spv_bytes, i * SPIRV_WORD_BYTES, SPIRV_WORD_BYTES);
+    nl = if (i + 1) mod WORDS_PER_LINE == 0 then "\n" else "";
     out' = out ++ fmt_u32_hex(w) ++ "," ++ nl;
   }.out;
   body ++ "\n};\n"

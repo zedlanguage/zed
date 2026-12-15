@@ -132,7 +132,7 @@ sanitize_logical_lib_name(raw: Utf8String) -> Utf8String {
     initial .pos = -1;
     while i < n;
     b = raw.byte_at(i) else #outOfBounds -> 0;
-    if b == 47 || b == 92 {
+    if b is int[47, 92] {
       pos' = i;
     };
   }.pos;

@@ -4,68 +4,161 @@
 
 import num.error.{int_dec_str};
 
+/// Fixed-width integer masks, sign thresholds, limits, and wrap moduli (zero-alloc scalar constants).
+local U8_MASK = 255;
+
+/// Constant `I8_SIGN` (`128`).
+local I8_SIGN = 128;
+
+/// Constant `U8_MOD` (`256`).
+local U8_MOD = 256;
+
+/// Constant `U16_MASK` (`65535`).
+local U16_MASK = 65535;
+
+/// Constant `I16_MAX` (`32767`).
+local I16_MAX = 32767;
+
+/// Constant `I16_MIN` (`-32768`).
+local I16_MIN = -32768;
+
+/// Constant `I16_SIGN` (`32768`).
+local I16_SIGN = 32768;
+
+/// Constant `U16_MOD` (`65536`).
+local U16_MOD = 65536;
+
+/// Constant `U32_MASK` (`4294967295`).
+local U32_MASK = 4294967295;
+
+/// Constant `I32_MAX` (`2147483647`).
+local I32_MAX = 2147483647;
+
+/// Constant `I32_MIN` (`-2147483648`).
+local I32_MIN = -2147483648;
+
+/// Constant `I32_SIGN` (`2147483648`).
+local I32_SIGN = 2147483648;
+
+/// Constant `U32_MOD` (`4294967296`).
+local U32_MOD = 4294967296;
+
+/// Constant `I64_MAX` (`9223372036854775807`).
+local I64_MAX = 9223372036854775807;
+
+/// Constant `I64_MIN` (`-9223372036854775808`).
+local I64_MIN = -9223372036854775808;
+
+/// Bit-width, shift, SWAR popcount, and hexadecimal formatting constants (zero-alloc scalar constants).
+local SHIFT_MASK_64 = 63;
+
+/// Constant `BITS_64` (`64`).
+local BITS_64 = 64;
+
+/// Constant `SIGN_BIT_64` (`63`).
+local SIGN_BIT_64 = 63;
+
+/// Constant `BYTES_PER_U64` (`8`).
+local BYTES_PER_U64 = 8;
+
+/// Constant `BITS_PER_BYTE` (`8`).
+local BITS_PER_BYTE = 8;
+
+/// Constant `SHIFT_BYTE_2` (`16`).
+local SHIFT_BYTE_2 = 16;
+
+/// Constant `SHIFT_BYTE_3` (`24`).
+local SHIFT_BYTE_3 = 24;
+
+/// Constant `SWAR_PAIR_MASK` (`85`).
+local SWAR_PAIR_MASK = 85;
+
+/// Constant `SWAR_QUAD_MASK` (`51`).
+local SWAR_QUAD_MASK = 51;
+
+/// Constant `NIBBLE_MASK` (`15`).
+local NIBBLE_MASK = 15;
+
+/// Constant `NIBBLE_BITS` (`4`).
+local NIBBLE_BITS = 4;
+
+/// Constant `HEX_DIGITS_U64` (`16`).
+local HEX_DIGITS_U64 = 16;
+
+/// Constant `HEX_MAX_IDX` (`15`).
+local HEX_MAX_IDX = 15;
+
+/// Constant `DEC_RADIX` (`10`).
+local DEC_RADIX = 10;
+
+/// Constant `HEX_DEC_BASE` (`48`).
+local HEX_DEC_BASE = 48;
+
+/// Constant `HEX_ALPHA_BASE` (`87`).
+local HEX_ALPHA_BASE = 87;
+
 /// Returns `2^64 - 1`.
-u64_max() -> int = shl(1, 64) - 1;
+u64_max() -> int = shl(1, BITS_64) - 1;
 
 /// Returns `2^63 - 1` (`i64::MAX`).
-i64_max() -> int = 9223372036854775807;
+i64_max() -> int = I64_MAX;
 
 /// Returns `-2^63` (`i64::MIN`).
-i64_min() -> int = -9223372036854775808;
+i64_min() -> int = I64_MIN;
 
 /// Returns `2^32 - 1` (`u32::MAX`).
-u32_max() -> int = 4294967295;
+u32_max() -> int = U32_MASK;
 
 /// Returns `2^31 - 1` (`i32::MAX`).
-i32_max() -> int = 2147483647;
+i32_max() -> int = I32_MAX;
 
 /// Returns `-2^31` (`i32::MIN`).
-i32_min() -> int = -2147483648;
+i32_min() -> int = I32_MIN;
 
 /// Returns `32767` (`i16::MAX`).
-i16_max() -> int = 32767;
+i16_max() -> int = I16_MAX;
 
 /// Returns `-32768` (`i16::MIN`).
-i16_min() -> int = -32768;
+i16_min() -> int = I16_MIN;
 
 /// Masks [x] to unsigned 8 bits (`0..=255`).
-u8_wrap(x: int) -> int = bitAnd(x, 255);
+u8_wrap(x: int) -> int = bitAnd(x, U8_MASK);
 
 /// Masks [x] to unsigned 16 bits (`0..=65535`).
-u16_wrap(x: int) -> int = bitAnd(x, 65535);
+u16_wrap(x: int) -> int = bitAnd(x, U16_MASK);
 
 /// Masks [x] to unsigned 32 bits (`0..=u32::MAX`).
-u32_wrap(x: int) -> int = bitAnd(x, 4294967295);
+u32_wrap(x: int) -> int = bitAnd(x, U32_MASK);
 
 /// Masks [x] to unsigned 64 bits (`0..=u64::MAX`).
-u64_wrap(x: int) -> int = bitAnd(x, shl(1, 64) - 1);
+u64_wrap(x: int) -> int = bitAnd(x, shl(1, BITS_64) - 1);
 
 /// Wraps [x] to two's-complement signed `i8` (`-128..=127`).
 i8_wrap(x: int) -> int {
-  u = bitAnd(x, 255);
-  if u >= 128 then u - 256 else u
+  u = bitAnd(x, U8_MASK);
+  if u >= I8_SIGN then u - U8_MOD else u
 }
 
 /// Wraps [x] to two's-complement signed `i16` (`-32768..=32767`).
 i16_wrap(x: int) -> int {
-  u = bitAnd(x, 65535);
-  if u >= 32768 then u - 65536 else u
+  u = bitAnd(x, U16_MASK);
+  if u >= I16_SIGN then u - U16_MOD else u
 }
 
 /// Wraps [x] to two's-complement signed `i32` (`-2^31..=2^31 - 1`).
 i32_wrap(x: int) -> int {
-  u = bitAnd(x, 4294967295);
-  if u >= 2147483648 then u - 4294967296 else u
+  u = bitAnd(x, U32_MASK);
+  if u >= I32_SIGN then u - U32_MOD else u
 }
 
 /// Wraps [x] to two's-complement signed `i64` (`-2^63..=2^63 - 1`).
 i64_wrap(x: int) -> int {
-  u = bitAnd(x, shl(1, 64) - 1);
-  if u >= shl(1, 63) then u - shl(1, 64) else u
+  u = bitAnd(x, shl(1, BITS_64) - 1);
+  if u >= shl(1, SIGN_BIT_64) then u - shl(1, BITS_64) else u
 }
 
 /// Returns `true` iff [x] fits in signed 64-bit `i64`.
-fits_i64(x: int) -> bool = x >= -9223372036854775808 && x <= 9223372036854775807;
+fits_i64(x: int) -> bool = x >= I64_MIN && x <= I64_MAX;
 
 /// Wrapping 64-bit signed addition.
 i64_wrapping_add(a: int, b: int) -> int = i64_wrap(a + b);
@@ -106,32 +199,32 @@ i64_trunc_div(a: int, b: int) -> int {
 
 /// Wrapping 64-bit left shift (`shift` masked mod 64).
 i64_wrapping_shl(a: int, shift: int) -> int {
-  s = bitAnd(shift, 63);
+  s = bitAnd(shift, SHIFT_MASK_64);
   i64_wrap(shl(u64_wrap(a), s))
 }
 
 /// Wrapping 64-bit arithmetic right shift (`shift` masked mod 64).
 i64_wrapping_shr(a: int, shift: int) -> int {
-  s = bitAnd(shift, 63);
+  s = bitAnd(shift, SHIFT_MASK_64);
   x = i64_wrap(a);
   if x >= 0 { shr(x, s) } else {
-    hi = shl(u64_max(), 64 - s);
+    hi = shl(u64_max(), BITS_64 - s);
     i64_wrap(bitOr(shr(u64_wrap(x), s), hi))
   }
 }
 
 /// Logical unsigned 64-bit right shift (`shift` in `0..=63`).
 u64_ushr(a: int, shift: int) -> int {
-  s = bitAnd(shift, 63);
+  s = bitAnd(shift, SHIFT_MASK_64);
   shr(u64_wrap(a), s)
 }
 
 /// Counts set bits in byte [b] (`0..=255`).
 popcount_u8(b: int) -> int {
-  x = bitAnd(b, 255);
-  a = x - bitAnd(shr(x, 1), 85);
-  c = bitAnd(a, 51) + bitAnd(shr(a, 2), 51);
-  bitAnd(c + shr(c, 4), 15)
+  x = bitAnd(b, U8_MASK);
+  a = x - bitAnd(shr(x, 1), SWAR_PAIR_MASK);
+  c = bitAnd(a, SWAR_QUAD_MASK) + bitAnd(shr(a, 2), SWAR_QUAD_MASK);
+  bitAnd(c + shr(c, NIBBLE_BITS), NIBBLE_MASK)
 }
 
 /// Counts set bits in unsigned 64-bit value [x].
@@ -139,8 +232,8 @@ popcount_u64(x: int) -> int {
   u = u64_wrap(x);
   loop i {
     initial .acc = 0;
-    while i < 8;
-    acc' = acc + popcount_u8(shr(u, i * 8));
+    while i < BYTES_PER_U64;
+    acc' = acc + popcount_u8(shr(u, i * BITS_PER_BYTE));
   }.acc
 }
 
@@ -148,10 +241,10 @@ popcount_u64(x: int) -> int {
 push_u32_le(dst: [int], v: int) -> [int] {
   u = u32_wrap(v);
   dst
-    .push(bitAnd(u, 255))
-    .push(bitAnd(shr(u, 8), 255))
-    .push(bitAnd(shr(u, 16), 255))
-    .push(bitAnd(shr(u, 24), 255))
+    .push(bitAnd(u, U8_MASK))
+    .push(bitAnd(shr(u, BITS_PER_BYTE), U8_MASK))
+    .push(bitAnd(shr(u, SHIFT_BYTE_2), U8_MASK))
+    .push(bitAnd(shr(u, SHIFT_BYTE_3), U8_MASK))
 }
 
 /// Appends 8 little-endian bytes of [v] onto [dst].
@@ -159,27 +252,27 @@ push_u64_le(dst: [int], v: int) -> [int] {
   u = u64_wrap(v);
   loop i {
     initial .out = dst;
-    while i < 8;
-    out' = out.push(bitAnd(shr(u, i * 8), 255));
+    while i < BYTES_PER_U64;
+    out' = out.push(bitAnd(shr(u, i * BITS_PER_BYTE), U8_MASK));
   }.out
 }
 
 /// Decodes an unsigned 32-bit little-endian integer at [off] in [bs].
 read_u32_le(bs: [int], off: int) -> int {
-  b0 = bitAnd(bs[off] else #outOfBounds -> 0, 255);
-  b1 = bitAnd(bs[off + 1] else #outOfBounds -> 0, 255);
-  b2 = bitAnd(bs[off + 2] else #outOfBounds -> 0, 255);
-  b3 = bitAnd(bs[off + 3] else #outOfBounds -> 0, 255);
-  bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+  b0 = bitAnd(bs[off] else #outOfBounds -> 0, U8_MASK);
+  b1 = bitAnd(bs[off + 1] else #outOfBounds -> 0, U8_MASK);
+  b2 = bitAnd(bs[off + 2] else #outOfBounds -> 0, U8_MASK);
+  b3 = bitAnd(bs[off + 3] else #outOfBounds -> 0, U8_MASK);
+  bitOr(bitOr(b0, shl(b1, BITS_PER_BYTE)), bitOr(shl(b2, SHIFT_BYTE_2), shl(b3, SHIFT_BYTE_3)))
 }
 
 /// Decodes an unsigned 64-bit little-endian integer at [off] in [bs].
 read_u64_le(bs: [int], off: int) -> int {
   loop i {
     initial .acc = 0;
-    while i < 8;
-    b = bitAnd(bs[off + i] else #outOfBounds -> 0, 255);
-    acc' = bitOr(acc, shl(b, i * 8));
+    while i < BYTES_PER_U64;
+    b = bitAnd(bs[off + i] else #outOfBounds -> 0, U8_MASK);
+    acc' = bitOr(acc, shl(b, i * BITS_PER_BYTE));
   }.acc
 }
 
@@ -275,16 +368,18 @@ str_join(parts: [Utf8String], sep: Utf8String) -> Utf8String {
 }
 
 /// Formats nibble `n` (`0..=15`) as a lowercase hex character.
-hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
+hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(
+  if n < DEC_RADIX then HEX_DEC_BASE + n else HEX_ALPHA_BASE + n,
+);
 
 /// Formats unsigned 64-bit [v] as 16 lowercase hex digits.
 u64_to_hex16(v: int) -> Utf8String {
   u = u64_wrap(v);
   loop i {
     initial .out = "";
-    while i < 16;
-    sh = (15 - i) * 4;
-    nib = bitAnd(shr(u, max(sh, 0)), 15);
+    while i < HEX_DIGITS_U64;
+    sh = (HEX_MAX_IDX - i) * NIBBLE_BITS;
+    nib = bitAnd(shr(u, max(sh, 0)), NIBBLE_MASK);
     out' = out ++ hex_nibble(nib);
   }.out
 }

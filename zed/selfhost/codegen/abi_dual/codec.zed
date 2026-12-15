@@ -26,6 +26,26 @@ import rt.word_atoms.{
   u64_bits_to_i64,
 };
 
+/// IEEE-754 `f64 -> f32` lossless narrowing bit-layout constants.
+local IEEE_NARROW = {
+  #f64SignShift -> 63,
+  #f64ExpShift -> 52,
+  #f64ExpMask -> 2047,
+  #f64ExpBias -> 1023,
+  #f32SignShift -> 31,
+  #f32ExpShift -> 23,
+  #f32ExpBias -> 127,
+  #f32ExpMax -> 255,
+  #f32PosInfBits -> 2139095040,
+  #f32MinSubnormalExp -> -22,
+  #subnormalDropBase -> 30,
+  #fracDropShift -> 29,
+  #fracDropMask -> 536870911,
+};
+
+/// Single-register ABI width (`8` bytes) and 8-byte heap-pointer alignment mask (`0x7`).
+local REG_ABI = { #singleRegBytes -> 8, #ptrAlignMask -> 7 };
+
 /// 16-byte `(tag, payload)` mirror of runtime `Word` for niche codec verification.
 struct TaggedWord { tag: int, payload: int }
 
@@ -50,21 +70,27 @@ local f64_bits_is_nan(bits: int) -> bool = bitAnd(mask_u64(bits), F64_ABS_MASK) 
 /// Checks exact lossless `f64 -> f32` narrowing and returns the 32-bit `f32` pattern if lossless.
 local exact_f64_bits_to_f32_bits(bits64: int) -> int | #lossy {
   u = mask_u64(bits64);
-  sign = bitAnd(shr(u, 63), 1);
-  exp64 = bitAnd(shr(u, 52), 2047);
-  frac64 = bitAnd(u, shl(1, 52) - 1);
-  if exp64 == 2047 {
-    if frac64 != 0 { CANON_F32_NAN_BITS } else { bitOr(shl(sign, 31), 2139095040) }
-  } else if exp64 == 0 && frac64 == 0 { shl(sign, 31) } else {
-    exp32 = exp64 - 1023 + 127;
-    if exp32 >= 255 || exp32 < -22 { #lossy } else if exp32 <= 0 {
-      drop_bits = 30 - exp32;
+  sign = bitAnd(shr(u, IEEE_NARROW[#f64SignShift]), 1);
+  exp64 = bitAnd(shr(u, IEEE_NARROW[#f64ExpShift]), IEEE_NARROW[#f64ExpMask]);
+  frac64 = bitAnd(u, shl(1, IEEE_NARROW[#f64ExpShift]) - 1);
+  if exp64 == IEEE_NARROW[#f64ExpMask] {
+    if frac64 != 0 { CANON_F32_NAN_BITS } else {
+      bitOr(shl(sign, IEEE_NARROW[#f32SignShift]), IEEE_NARROW[#f32PosInfBits])
+    }
+  } else if exp64 == 0 && frac64 == 0 { shl(sign, IEEE_NARROW[#f32SignShift]) } else {
+    exp32 = exp64 - IEEE_NARROW[#f64ExpBias] + IEEE_NARROW[#f32ExpBias];
+    if exp32 >= IEEE_NARROW[#f32ExpMax] || exp32 < IEEE_NARROW[#f32MinSubnormalExp] { #lossy } else if exp32
+      <= 0 {
+      drop_bits = IEEE_NARROW[#subnormalDropBase] - exp32;
       if bitAnd(frac64, shl(1, drop_bits) - 1) != 0 { #lossy } else {
-        bitOr(shl(sign, 31), shr(bitOr(shl(1, 52), frac64), drop_bits))
+        bitOr(
+          shl(sign, IEEE_NARROW[#f32SignShift]),
+          shr(bitOr(shl(1, IEEE_NARROW[#f64ExpShift]), frac64), drop_bits),
+        )
       }
-    } else if bitAnd(frac64, 536870911) != 0 { #lossy } else {
-      frac32 = shr(frac64, 29);
-      bitOr(bitOr(shl(sign, 31), shl(exp32, 23)), frac32)
+    } else if bitAnd(frac64, IEEE_NARROW[#fracDropMask]) != 0 { #lossy } else {
+      frac32 = shr(frac64, IEEE_NARROW[#fracDropShift]);
+      bitOr(bitOr(shl(sign, IEEE_NARROW[#f32SignShift]), shl(exp32, IEEE_NARROW[#f32ExpShift])), frac32)
     }
   }
 }
@@ -74,7 +100,7 @@ niche_raw_skips_rc(plan: DualNichePlan, raw: int) -> bool = match plan.kind {
   #nichedI64(_) -> true,
   #nichedF64 -> true,
   #unboxedScalar -> true,
-  #nichedPtr(_) -> raw == 0 || bitAnd(raw, 7) != 0,
+  #nichedPtr(_) -> raw == 0 || bitAnd(raw, REG_ABI[#ptrAlignMask]) != 0,
   #unboxedSingleton -> plan.skips_rc_on_sentinels,
   #standardWord -> false,
 };
@@ -102,7 +128,7 @@ local encode_niched_i64(atoms: [int], word: TaggedWord) -> #ok(int) | #err(AbiDu
 local encode_niched_ptr(atoms: [int], word: TaggedWord) -> #ok(int) | #err(AbiDualError) {
   if word.tag == tag_heap_ptr() {
     p = mask_u64(word.payload);
-    if p == 0 || bitAnd(p, 7) != 0 {
+    if p == 0 || bitAnd(p, REG_ABI[#ptrAlignMask]) != 0 {
       #err(#invalidNicheValue("NichedPtr requires non-null 8-byte-aligned heap pointer"))
     } else { #ok(p) }
   } else if word.tag == tag_atom() {
@@ -135,7 +161,7 @@ local encode_niched_f64(atoms: [int], word: TaggedWord) -> #ok(int) | #err(AbiDu
 /// Encodes an unboxed scalar or singleton tagged word into a single 64-bit register pattern.
 local encode_unboxed_scalar_or_singleton(plan: DualNichePlan, word: TaggedWord) -> #ok(int)
   | #err(AbiDualError) {
-  if plan.register_bytes != 8 {
+  if plan.register_bytes != REG_ABI[#singleRegBytes] {
     #err(#invalidNicheValue("16-byte UnboxedSingleton uses two-register Word ABI"))
   } else if word.tag != plan.scalar_word_tag {
     #err(#invalidNicheValue("Word tag does not match unboxed scalar or singleton payload tag"))
@@ -162,7 +188,7 @@ local encode_unboxed_scalar_or_singleton(plan: DualNichePlan, word: TaggedWord) 
 local decode_unboxed_scalar_or_singleton(plan: DualNichePlan, raw: int) -> #ok(TaggedWord)
   | #err(AbiDualError) {
   u = mask_u64(raw);
-  if plan.register_bytes != 8 {
+  if plan.register_bytes != REG_ABI[#singleRegBytes] {
     #err(#invalidNicheRaw("16-byte UnboxedSingleton cannot decode from a single 64-bit register"))
   } else if plan.scalar_is_f32 {
     if u > u32_max() { #err(#invalidNicheRaw("f32 raw register has non-zero upper 32 bits")) } else {
@@ -215,7 +241,7 @@ decode_niche_word(plan: DualNichePlan, raw: int) -> #ok(TaggedWord) | #err(AbiDu
         }
       }
     },
-    #nichedPtr(_) -> if u == 0 || bitAnd(u, 7) != 0 {
+    #nichedPtr(_) -> if u == 0 || bitAnd(u, REG_ABI[#ptrAlignMask]) != 0 {
       if u >= atoms.len { #err(#invalidNicheRaw("NichedPtr sentinel atom unmapped")) } else {
         #ok(tagged_word_atom(atoms[u] else #outOfBounds -> 0))
       }

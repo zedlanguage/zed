@@ -3,13 +3,13 @@
 //! Mirrors: crates/zed-codegen/src/rt_pair.rs
 
 /// Byte size of a compact heap-allocated `NichedPairNode` (`24` bytes: header + 2 fields).
-NICHED_PAIR_NODE_BYTES: int = 24;
+NICHED_PAIR_NODE_BYTES = 24;
 
 /// Byte offset of the left child pointer inside `NichedPairNode`.
-NICHED_PAIR_LEFT_OFF: int = 8;
+NICHED_PAIR_LEFT_OFF = 8;
 
 /// Byte offset of the right child pointer inside `NichedPairNode`.
-NICHED_PAIR_RIGHT_OFF: int = 16;
+NICHED_PAIR_RIGHT_OFF = 16;
 
 /// Returns the byte offset for child slot [idx] (`0` or `1`) in a 24-byte `NichedPairNode`, or `-1`.
 ///

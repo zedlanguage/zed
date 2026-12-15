@@ -3,7 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d_match.rs
 
 /// Maximum number of seed elements in a small `ArrayMake` feeding a 2D inner row builder.
-MAX_2D_MATCH_SEED_ELEMS: int = 4;
+MAX_2D_MATCH_SEED_ELEMS = 4;
 
 /// Returns `true` when a seed `ArrayMake` arity [seed_len] qualifies for 2D ping-pong matching.
 ///

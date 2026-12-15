@@ -2,17 +2,20 @@
 //!
 //! Mirrors: crates/zed-codegen/src/rt_archive_prune.rs
 
+/// ELF64 class, object type, and supported `e_machine` constants for archive pruning.
+local ELF_PRUNE = { #class64 -> 2, #typeRel -> 1, #emX86_64 -> 62, #emAarch64 -> 183 };
+
 /// ELF64 class byte (`ELFCLASS64 = 2`).
 ///
 /// ## Returns
 /// Constant `2`.
-elf_class_64() -> int = 2;
+elf_class_64() -> int = ELF_PRUNE[#class64];
 
 /// ELF64 relocatable object type (`ET_REL = 1`).
 ///
 /// ## Returns
 /// Constant `1`.
-elf_type_rel() -> int = 1;
+elf_type_rel() -> int = ELF_PRUNE[#typeRel];
 
 /// Returns `true` when [sec_name] is a `libstd` panic/OOM backtrace-root section safe to prune in
 /// `panic = "abort"` standalone AOT archives.
@@ -35,4 +38,5 @@ is_prunable_panic_root_section(sec_name: Utf8String) -> bool = sec_name == ".tex
 ///
 /// ## Returns
 /// `true` for `EM_X86_64` (62) or `EM_AARCH64` (183).
-is_supported_prune_arch(machine: int) -> bool = machine == 62 || machine == 183;
+is_supported_prune_arch(machine: int) -> bool = machine == ELF_PRUNE[#emX86_64]
+  || machine == ELF_PRUNE[#emAarch64];

@@ -33,10 +33,13 @@ import zir.niche.{
 
 import zir.niche_flatten.{empty_inline_atoms};
 
+/// Byte sizes and alignments for the canonical Zed runtime `Word` and scalar layouts.
+local WORD_LAYOUT = { #unitBytes -> 0, #boolBytes -> 1, #f32Bytes -> 4, #ptrBytes -> 8, #wordBytes -> 16 };
+
 /// Returns the fail-closed 16-byte `#standardWord` [DualNichePlan].
 standard_word_dual_plan() -> DualNichePlan = DualNichePlan(
   kind: #standardWord,
-  register_bytes: 16,
+  register_bytes: WORD_LAYOUT[#wordBytes],
   tag_bits_eliminated: false,
   skips_rc_on_sentinels: false,
   abi_boundary_materializes_word: true,
@@ -155,29 +158,29 @@ local type_contains_function(root: ZirType) -> bool {
 
 /// Computes `(size, align)` for [ty] and [domain] matching `compute_layout_witness`.
 local layout_size_align(ty: ZirType, domain: OptDomainSummary) -> (int, int) = match ty {
-  #unit -> (0, 1),
-  #state(_) -> (0, 1),
-  #bool -> (1, 1),
-  #f32 -> (4, 4),
-  #f64 -> (8, 8),
-  #atomSym(_) -> (8, 8),
+  (#unit | #state(_)) -> (WORD_LAYOUT[#unitBytes], WORD_LAYOUT[#boolBytes]),
+  #bool -> (WORD_LAYOUT[#boolBytes], WORD_LAYOUT[#boolBytes]),
+  #f32 -> (WORD_LAYOUT[#f32Bytes], WORD_LAYOUT[#f32Bytes]),
   #int -> match domain {
-    #none -> (16, 8),
-    d -> if int_domain_fits_bounds(d, I64_MIN, I64_MAX) then (8, 8) else (16, 8),
+    #none -> (WORD_LAYOUT[#wordBytes], WORD_LAYOUT[#ptrBytes]),
+    d -> if int_domain_fits_bounds(d, I64_MIN, I64_MAX) then (
+      WORD_LAYOUT[#ptrBytes],
+      WORD_LAYOUT[#ptrBytes],
+    ) else (WORD_LAYOUT[#wordBytes], WORD_LAYOUT[#ptrBytes]),
   },
-  #rat -> (8, 8),
-  #str -> (8, 8),
-  #bytes -> (8, 8),
-  #tuple(_) -> (8, 8),
-  #record(_) -> (8, 8),
-  #array(_) -> (8, 8),
-  #map(_, _) -> (8, 8),
-  #set(_) -> (8, 8),
-  #range(_) -> (8, 8),
-  #func(_, _) -> (8, 8),
-  #unknown -> (16, 8),
-  #atomAny -> (16, 8),
-  #union(_) -> (16, 8),
+  (#f64
+  | #atomSym(_)
+  | #rat
+  | #str
+  | #bytes
+  | #tuple(_)
+  | #record(_)
+  | #array(_)
+  | #map(_, _)
+  | #set(_)
+  | #range(_)
+  | #func(_, _)) -> (WORD_LAYOUT[#ptrBytes], WORD_LAYOUT[#ptrBytes]),
+  (#unknown | #atomAny | #union(_)) -> (WORD_LAYOUT[#wordBytes], WORD_LAYOUT[#ptrBytes]),
 };
 
 /// Computes the canonical One-Representation-Per-Type [LayoutWitnessTable] iteratively.

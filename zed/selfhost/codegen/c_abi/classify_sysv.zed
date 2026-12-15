@@ -16,11 +16,26 @@ import codegen.c_abi.types.{
 
 import ds.id.{set_int};
 
+/// System V AMD64 eightbyte size in bytes (standalone singleton for `div` narrowing).
+local EIGHTBYTE_BYTES = 8;
+
+/// Number of bits per byte (standalone singleton for `div` narrowing).
+local BITS_PER_BYTE = 8;
+
+/// Rounding offset (`7 = 8 - 1`) for ceiling division by 8.
+local EIGHTBYTE_ROUND = 7;
+
+/// Maximum aggregate size (`16` bytes = 2 eightbytes) eligible for System V register / x87 return.
+local SYSV_MAX_REG_BYTES = 16;
+
+/// Stable integer discriminants (`0..=3`) for [AbiRegClass].
+local REG_CLASS_TAG = { #noClass -> 0, #integer -> 1, #sse -> 2, #memory -> 3 };
+
 /// Per-eightbyte or register-bank ABI class.
 type AbiRegClass = #noClass | #integer | #sse | #memory;
 
 /// Stable discriminant tag (`0..=3`) for [AbiRegClass].
-abi_reg_class_tag(c: AbiRegClass) -> int = match c { #noClass -> 0, #integer -> 1, #sse -> 2, #memory -> 3 };
+abi_reg_class_tag(c: AbiRegClass) -> int = REG_CLASS_TAG[c];
 
 /// System V AMD64 psABI §3.2.3 eightbyte merge lattice.
 abi_reg_class_merge_sysv(a: AbiRegClass, b: AbiRegClass) -> AbiRegClass = match (a, b) {
@@ -98,19 +113,7 @@ is_wasm_single_scalar_agg(arena: CTypeArena, cache: LayoutCache, root: CTypeId) 
       } else {
         done' = true;
       },
-      #prim(_) -> {
-        ok' = true;
-        done' = true;
-      },
-      #pointer(_) -> {
-        ok' = true;
-        done' = true;
-      },
-      #fnPtr(_) -> {
-        ok' = true;
-        done' = true;
-      },
-      #cEnum(_) -> {
+      (#prim(_) | #pointer(_) | #fnPtr(_) | #cEnum(_)) -> {
         ok' = true;
         done' = true;
       },
@@ -123,7 +126,7 @@ is_wasm_single_scalar_agg(arena: CTypeArena, cache: LayoutCache, root: CTypeId) 
 
 /// Returns `true` iff [root] returns on x87 `st(0)` (`long double` or single-leaf wrapper).
 is_sysv_x87_return(arena: CTypeArena, cache: LayoutCache, root: CTypeId, lay: TypeLayout) -> bool {
-  if lay.size != 16 || lay.has_unaligned_field { false } else {
+  if lay.size != SYSV_MAX_REG_BYTES || lay.has_unaligned_field { false } else {
     empty_stk: [CTypeId] = [];
     r = loop {
       initial stack: [CTypeId] = [root];
@@ -149,15 +152,7 @@ is_sysv_x87_return(arena: CTypeArena, cache: LayoutCache, root: CTypeId, lay: Ty
                 saw' = true;
                 stack' = rest;
               },
-              #cStruct(_) -> {
-                stack' = loop i {
-                  initial .s = rest;
-                  while i < tlay.fields.len;
-                  f = tlay.fields[i] else #outOfBounds -> empty_fl();
-                  s' = s.push(f.ty);
-                }.s;
-              },
-              #cUnion(_) -> {
+              (#cStruct(_) | #cUnion(_)) -> {
                 stack' = loop i {
                   initial .s = rest;
                   while i < tlay.fields.len;
@@ -187,16 +182,19 @@ is_sysv_x87_return(arena: CTypeArena, cache: LayoutCache, root: CTypeId, lay: Ty
 /// Marks eightbyte slots `[start, start + size)` in integer-encoded `[c0, c1]` with [cls_tag].
 local mark_eightbytes_tags(tags: [int], start: int, size: int, cls_tag: int) -> [int] {
   if size <= 0 { tags } else {
-    first = start div 8;
-    end = (start + size + 7) div 8;
+    first = start div EIGHTBYTE_BYTES;
+    end = (start + size + EIGHTBYTE_ROUND) div EIGHTBYTE_BYTES;
+    t_none = REG_CLASS_TAG[#noClass];
+    t_int = REG_CLASS_TAG[#integer];
+    t_sse = REG_CLASS_TAG[#sse];
+    t_mem = REG_CLASS_TAG[#memory];
     loop idx {
       initial .out = tags;
       while idx < end && idx < out.len;
       if idx >= first {
-        cur_t = out[idx] else #outOfBounds -> 0;
-        merged = if cur_t == 0 { cls_tag } else if cls_tag == 0 { cur_t } else if cur_t == 3 || cls_tag == 3 {
-          3
-        } else if cur_t == 1 || cls_tag == 1 { 1 } else { 2 };
+        cur_t = out[idx] else #outOfBounds -> t_none;
+        merged = if cur_t == t_none { cls_tag } else if cls_tag == t_none { cur_t } else if cur_t == t_mem
+          || cls_tag == t_mem { t_mem } else if cur_t == t_int || cls_tag == t_int { t_int } else { t_sse };
         out' = set_int(out, idx, merged);
       };
     }.out
@@ -212,14 +210,17 @@ local step_sysv_node(
   rest: [(CTypeId, int)],
   tags: [int],
 ) -> ([(CTypeId, int)], [int], bool) = match ty {
-  #prim(#longDouble) -> (rest, tags, true),
-  #opaque(_) -> (rest, tags, true),
-  #prim(#f32) -> (rest, mark_eightbytes_tags(tags, base_off, lay.size, 2), false),
-  #prim(#f64) -> (rest, mark_eightbytes_tags(tags, base_off, lay.size, 2), false),
-  #prim(_) -> (rest, mark_eightbytes_tags(tags, base_off, lay.size, 1), false),
-  #pointer(_) -> (rest, mark_eightbytes_tags(tags, base_off, lay.size, 1), false),
-  #fnPtr(_) -> (rest, mark_eightbytes_tags(tags, base_off, lay.size, 1), false),
-  #cEnum(_) -> (rest, mark_eightbytes_tags(tags, base_off, lay.size, 1), false),
+  (#prim(#longDouble) | #opaque(_)) -> (rest, tags, true),
+  (#prim(#f32) | #prim(#f64)) -> (
+    rest,
+    mark_eightbytes_tags(tags, base_off, lay.size, REG_CLASS_TAG[#sse]),
+    false,
+  ),
+  (#prim(_) | #pointer(_) | #fnPtr(_) | #cEnum(_)) -> (
+    rest,
+    mark_eightbytes_tags(tags, base_off, lay.size, REG_CLASS_TAG[#integer]),
+    false,
+  ),
   #array(a) -> match layout_cache_get(cache, a.elem) {
     #none -> (rest, tags, true),
     elay -> if elay.size == 0 || a.len <= 0 { (rest, tags, false) } else {
@@ -239,11 +240,11 @@ local step_sysv_node(
       f = lay.fields[i] else #outOfBounds -> empty_fl();
       match f.bit_field {
         #some(bf) -> {
-          sb = (base_off + f.offset) * 8 + bf.bit_offset;
-          eb = (sb + bf.bit_width + 7) div 8;
-          sbyte = sb div 8;
+          sb = (base_off + f.offset) * BITS_PER_BYTE + bf.bit_offset;
+          eb = (sb + bf.bit_width + EIGHTBYTE_ROUND) div BITS_PER_BYTE;
+          sbyte = sb div BITS_PER_BYTE;
           sz = if eb > sbyte then eb - sbyte else 0;
-          t' = mark_eightbytes_tags(t, sbyte, sz, 1);
+          t' = mark_eightbytes_tags(t, sbyte, sz, REG_CLASS_TAG[#integer]);
         },
         #none -> {
           s' = s.push((f.ty, base_off + f.offset));
@@ -262,7 +263,10 @@ local step_sysv_node(
     (ns, tags, false)
   },
   #taggedUnion(_) -> {
-    t1 = match lay.tag_size { #some(ts) -> mark_eightbytes_tags(tags, base_off, ts, 1), #none -> tags };
+    t1 = match lay.tag_size {
+      #some(ts) -> mark_eightbytes_tags(tags, base_off, ts, REG_CLASS_TAG[#integer]),
+      #none -> tags,
+    };
     ns = loop i {
       initial .s = rest;
       while i < lay.fields.len;
@@ -280,8 +284,9 @@ classify_sysv_eightbytes(
   root: CTypeId,
   root_lay: TypeLayout,
 ) -> [AbiRegClass] {
-  if root_lay.size > 16 || root_lay.has_unaligned_field { [#memory] } else {
-    init_tags = if root_lay.size <= 8 then [0] else [0, 0];
+  if root_lay.size > SYSV_MAX_REG_BYTES || root_lay.has_unaligned_field { [#memory] } else {
+    t_none = REG_CLASS_TAG[#noClass];
+    init_tags = if root_lay.size <= EIGHTBYTE_BYTES then [t_none] else [t_none, t_none];
     empty_stk: [(CTypeId, int)] = [];
     r = loop {
       initial stack: [(CTypeId, int)] = [(root, 0)];
@@ -313,7 +318,7 @@ classify_sysv_eightbytes(
       loop i {
         initial .out: [AbiRegClass] = [];
         while i < r.tags.len;
-        tg = r.tags[i] else #outOfBounds -> 0;
+        tg = r.tags[i] else #outOfBounds -> t_none;
         if tg is int[1..=3] {
           out' = out.push(match tg { 1 -> #integer, 2 -> #sse, 3 -> #memory });
         };
