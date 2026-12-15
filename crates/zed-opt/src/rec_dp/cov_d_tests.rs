@@ -416,6 +416,7 @@ fn direct_plan_domain_and_path_cond_edges() -> Res {
         parent: DenseMap::new(),
         else_parent: DenseMap::new(),
         calls: Vec::new(),
+        max_path_calls: 0,
     };
     for calls in [
         [(root_c0, 0), (root_c0, 1)],
@@ -442,6 +443,7 @@ fn direct_plan_domain_and_path_cond_edges() -> Res {
             parent,
             else_parent: DenseMap::new(),
             calls: vec![ok_c],
+            max_path_calls: 0,
         };
         assert!(!path_conditions(&ctx, &mut arena, &scan, body, &[(ok_c, 0)])[0].exact);
     }
