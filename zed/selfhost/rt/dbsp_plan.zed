@@ -4,7 +4,7 @@
 //! source is a strictly earlier node); recursion enters only through `#nestedReach`, and every node consumed
 //! by a join keeps exactly one shared arrangement.
 
-import rt.dbsp.{DbspError};
+import rt.dbsp.{DbspError, MAX_DELAY_DEPTH};
 
 /// Column selected from a join row `(k, (l, r))`.
 ///
@@ -170,8 +170,8 @@ local op_ok(b: DbspPlanBuilder, op: PlanOp) -> bool = match op {
   #negate(s) -> src_ok(b, s),
   #join(j) -> src_ok(b, j.left) && src_ok(b, j.right),
   #distinct(s) -> src_ok(b, s),
-  #delay(d) -> src_ok(b, d.src) && d.n >= 1,
-  #window(w) -> src_ok(b, w.src) && w.n >= 1,
+  #delay(d) -> src_ok(b, d.src) && d.n >= 1 && d.n <= MAX_DELAY_DEPTH,
+  #window(w) -> src_ok(b, w.src) && w.n >= 1 && w.n <= MAX_DELAY_DEPTH,
   #nestedReach(r) -> src_ok(b, r.edges) && src_ok(b, r.seeds) && r.max_steps >= 1,
 };
 

@@ -49,10 +49,11 @@ fn unpacked_loop_src(n: usize) -> String {
 }
 
 fn dense_1d_src(n: usize) -> String {
+    let mid = n / 2;
     format!(
         "main() -> int {{\n\
            dp[i in 1..={n}] = bitAnd(dp[i - 1] + i, 1073741823) with dp[0] = 1;\n\
-           dp[{n}] else #notFound -> 0\n\
+           (dp[{mid}] else #notFound -> 0) + (dp[{n}] else #notFound -> 0)\n\
          }}\n"
     )
 }

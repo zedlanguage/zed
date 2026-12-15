@@ -113,6 +113,13 @@ impl LinearExpr {
     }
 }
 
+/// Symbol sets distinguishing all loop-variant names from loop-body bound locals.
+#[derive(Clone, Copy)]
+pub(super) struct ParseSyms<'a> {
+    pub(super) variant_syms: &'a FastHashSet<SymId>,
+    pub(super) bound_locals: &'a FastHashSet<SymId>,
+}
+
 /// Step-next value of a variable: exact linear or `floor(num / denom) + offset`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum StepVal {
@@ -128,10 +135,10 @@ pub(super) fn parse_linear(
     ast: &AstArena,
     interner: &Interner,
     root: ExprId,
-    variant_syms: &FastHashSet<SymId>,
+    syms: ParseSyms<'_>,
     step_env: &FastHashMap<SymId, StepVal>,
 ) -> Option<LinearExpr> {
-    match parse_step_val_impl(ast, interner, root, variant_syms, step_env, false)? {
+    match parse_step_val_impl(ast, interner, root, syms, step_env, false)? {
         StepVal::Linear(l) => Some(l),
         StepVal::FloorDiv { .. } => None,
     }
@@ -144,7 +151,7 @@ pub(super) fn parse_until_linear_pair(
     interner: &Interner,
     lhs: ExprId,
     rhs: ExprId,
-    variant_syms: &FastHashSet<SymId>,
+    syms: ParseSyms<'_>,
     step_env: &FastHashMap<SymId, StepVal>,
 ) -> Option<(LinearExpr, LinearExpr)> {
     let (mut primed, mut unprimed) = (FastHashSet::default(), FastHashSet::default());
@@ -173,16 +180,16 @@ pub(super) fn parse_until_linear_pair(
     if !primed.is_empty()
         && unprimed
             .iter()
-            .any(|u| variant_syms.contains(u) || primed.contains(u))
+            .any(|u| syms.variant_syms.contains(u) || primed.contains(u))
     {
         return None;
     }
     let allow_primed = !primed.is_empty();
-    let la = match parse_step_val_impl(ast, interner, lhs, variant_syms, step_env, allow_primed)? {
+    let la = match parse_step_val_impl(ast, interner, lhs, syms, step_env, allow_primed)? {
         StepVal::Linear(l) => l,
         StepVal::FloorDiv { .. } => return None,
     };
-    let ra = match parse_step_val_impl(ast, interner, rhs, variant_syms, step_env, allow_primed)? {
+    let ra = match parse_step_val_impl(ast, interner, rhs, syms, step_env, allow_primed)? {
         StepVal::Linear(l) => l,
         StepVal::FloorDiv { .. } => return None,
     };
@@ -206,17 +213,17 @@ pub(super) fn parse_step_val(
     ast: &AstArena,
     interner: &Interner,
     root: ExprId,
-    variant_syms: &FastHashSet<SymId>,
+    syms: ParseSyms<'_>,
     step_env: &FastHashMap<SymId, StepVal>,
 ) -> Option<StepVal> {
-    parse_step_val_impl(ast, interner, root, variant_syms, step_env, false)
+    parse_step_val_impl(ast, interner, root, syms, step_env, false)
 }
 
 fn parse_step_val_impl(
     ast: &AstArena,
     interner: &Interner,
     root: ExprId,
-    variant_syms: &FastHashSet<SymId>,
+    syms: ParseSyms<'_>,
     step_env: &FastHashMap<SymId, StepVal>,
     allow_primed: bool,
 ) -> Option<StepVal> {
@@ -229,7 +236,7 @@ fn parse_step_val_impl(
                     ast,
                     interner,
                     eid,
-                    variant_syms,
+                    syms,
                     step_env,
                     allow_primed,
                     &mut stack,
@@ -259,13 +266,13 @@ fn parse_step_val_impl(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "iterative step-val parser threads AST, interner, expr id, variant syms, env, primed flag, and stacks"
+    reason = "iterative step-val parser threads AST, interner, expr id, symbol sets, env, primed flag, and stacks"
 )]
 fn push_parse_step(
     ast: &AstArena,
     interner: &Interner,
     eid: ExprId,
-    variant_syms: &FastHashSet<SymId>,
+    syms: ParseSyms<'_>,
     step_env: &FastHashMap<SymId, StepVal>,
     allow_primed: bool,
     stack: &mut Vec<ParseStep>,
@@ -287,6 +294,8 @@ fn push_parse_step(
             };
             if let Some(sv) = step_env.get(&base) {
                 vals.push(sv.clone());
+            } else if syms.bound_locals.contains(&base) {
+                return None;
             } else {
                 vals.push(StepVal::Linear(LinearExpr::var(VarKey::Sym(base))));
             }
@@ -313,7 +322,7 @@ fn push_parse_step(
         Expr::Block { stmts, tail } if stmts.is_empty() => {
             stack.push(ParseStep::Eval((*tail)?));
         }
-        _ if expr_is_loop_invariant(ast, interner, eid, variant_syms) => {
+        _ if expr_is_loop_invariant(ast, interner, eid, syms.variant_syms) => {
             let key = VarKey::InvAtom(cond_fingerprint(ast, interner, eid));
             vals.push(StepVal::Linear(LinearExpr::var(key)));
         }
@@ -385,6 +394,16 @@ mod tests {
         let src = "f(k: int, d: int, b: bool, r: int, xs: [int]) = (k - 1, (k div 2) + (k div 2), -(k div 2), (k div 2) * 2, k * k, k div d, k div 0, (k div 2) div 2, k > 0, k div 2, g(k) + xs[0] + r.x + !b + \"s\" + #ok + (xs[0] else #outOfBounds -> 0) + true, (k div 2) + 1, 1 + (k div 2), (k div 2) - 1, 1 - (k div 2), 2 * k, k * 2, [1]);";
         let mut p = parse_module(FileId(0), src, &mut i);
         let vs: FastHashSet<SymId> = [i.intern("k"), i.intern("d")].into_iter().collect();
+        let bl: FastHashSet<SymId> = FastHashSet::default();
+        let syms = ParseSyms {
+            variant_syms: &vs,
+            bound_locals: &bl,
+        };
+        let bl_d: FastHashSet<SymId> = [i.intern("d")].into_iter().collect();
+        let syms_bound = ParseSyms {
+            variant_syms: &vs,
+            bound_locals: &bl_d,
+        };
         let env: FastHashMap<SymId, StepVal> = FastHashMap::default();
         let xs = p
             .arena
@@ -418,18 +437,19 @@ mod tests {
         lin.add_scaled(&lin_copy, &Int::from(-1));
         let ok = p.errors.is_empty()
             && xs.len() == 18
-            && parse_step_val(&p.arena, &i, blk_step, &vs, &env).is_some()
+            && parse_step_val(&p.arena, &i, blk_step, syms, &env).is_some()
             && xs[1..8]
                 .iter()
-                .all(|&e| parse_step_val(&p.arena, &i, e, &vs, &env).is_none())
-            && parse_linear(&p.arena, &i, xs[9], &vs, &env).is_none()
-            && parse_step_val(&p.arena, &i, xs[11], &vs, &env).is_some()
-            && parse_step_val(&p.arena, &i, xs[12], &vs, &env).is_some()
-            && parse_step_val(&p.arena, &i, xs[13], &vs, &env).is_some()
-            && parse_step_val(&p.arena, &i, xs[14], &vs, &env).is_none()
-            && parse_step_val(&p.arena, &i, xs[15], &vs, &env).is_some()
-            && parse_step_val(&p.arena, &i, xs[16], &vs, &env).is_some()
-            && parse_step_val(&p.arena, &i, xs[17], &vs, &env).is_none()
+                .all(|&e| parse_step_val(&p.arena, &i, e, syms, &env).is_none())
+            && parse_step_val(&p.arena, &i, xs[5], syms_bound, &env).is_none()
+            && parse_linear(&p.arena, &i, xs[9], syms, &env).is_none()
+            && parse_step_val(&p.arena, &i, xs[11], syms, &env).is_some()
+            && parse_step_val(&p.arena, &i, xs[12], syms, &env).is_some()
+            && parse_step_val(&p.arena, &i, xs[13], syms, &env).is_some()
+            && parse_step_val(&p.arena, &i, xs[14], syms, &env).is_none()
+            && parse_step_val(&p.arena, &i, xs[15], syms, &env).is_some()
+            && parse_step_val(&p.arena, &i, xs[16], syms, &env).is_some()
+            && parse_step_val(&p.arena, &i, xs[17], syms, &env).is_none()
             && cond_fingerprint(&p.arena, &i, blk_cond).contains(">:")
             && cond_fingerprint(&p.arena, &i, xs[10]).contains("->")
             && cond_fingerprint(&p.arena, &i, xs[17]).starts_with('E')

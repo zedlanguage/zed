@@ -101,11 +101,11 @@ pub(crate) fn pack_context_bfs(
     let entry_name = spec.functions[start_idx].name.clone();
 
     let mut visited = vec![false; n];
-    let mut queue = VecDeque::new();
+    let mut queue = VecDeque::with_capacity(n);
     visited[start_idx] = true;
     queue.push_back((start_idx, 0usize));
 
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(n);
     let mut omitted = Vec::new();
     let mut tokens_used = 0usize;
     let mut truncated = false;
@@ -223,16 +223,30 @@ fn sorted_diff(a: &[String], b: &[String]) -> Vec<String> {
 }
 
 /// Benchmark helper for `r9_agent_review_cli_scaling`: runs spec extraction +
-/// BFS context packing over an already-compiled unit.
+/// BFS context packing over an already-compiled unit, returning owned outputs so
+/// `zed-benchkit` drops them after stopping the PMU counter.
+#[doc(hidden)]
+pub fn bench_extract_spec_and_context_owned(
+    unit: &CompiledUnit,
+    source_len: usize,
+    budget: usize,
+) -> (usize, usize, Box<dyn std::any::Any>) {
+    let spec = extract_module_spec_from_unit("bench.zed", source_len, "0", unit);
+    let ctx = pack_context_bfs(&spec, Some("main"), budget);
+    let counts = (spec.functions.len(), ctx.items.len());
+    (counts.0, counts.1, Box::new((spec, ctx)))
+}
+
+/// Runs spec extraction + BFS context packing over an already-compiled unit and
+/// returns `(function_count, context_item_count)`.
 #[doc(hidden)]
 pub fn bench_extract_spec_and_context(
     unit: &CompiledUnit,
     source_len: usize,
     budget: usize,
 ) -> (usize, usize) {
-    let spec = extract_module_spec_from_unit("bench.zed", source_len, "0", unit);
-    let ctx = pack_context_bfs(&spec, Some("main"), budget);
-    (spec.functions.len(), ctx.items.len())
+    let (fn_cnt, ctx_cnt, _owned) = bench_extract_spec_and_context_owned(unit, source_len, budget);
+    (fn_cnt, ctx_cnt)
 }
 
 pub(crate) fn format_annot(arena: &AstArena, interner: &Interner, annot: &Annot) -> String {

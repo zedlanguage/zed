@@ -9,7 +9,7 @@ import resolve.deps.arr.{get_int};
 
 import resolve.deps.ast.{AstArena, ast_ty};
 
-import resolve.deps.ast_decl.{AstArrayDim, AstStructField, AstStructFieldTyped};
+import resolve.deps.ast_decl.{AstArrayDim, AstStructField, AstStructFieldTyped, AstStructLaw};
 
 import resolve.deps.ast_ops.{AstTypeArg, AstTypeParamDecl, range_kind_tag};
 
@@ -17,7 +17,13 @@ import resolve.deps.ast_ty.{AstRecordTypeField, AstType};
 
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
 
-import resolve.export_hash_common.{hash_lit, hash_signed_lit, hash_type_params, hash_type_path};
+import resolve.export_hash_common.{
+  hash_lit,
+  hash_signed_lit,
+  hash_type_params,
+  hash_type_path,
+  push_hash_law_body,
+};
 
 import resolve.export_hash_core.{
   AlphaScope,
@@ -238,13 +244,16 @@ hash_step_type(
   },
 };
 
-/// Hashes a `Decl::Struct` declaration (`0x04`) with type params and fields (`0x10`, `0x11`).
+/// Hashes a `Decl::Struct` declaration (`0x04`) with type params, attached struct laws (`0x12`), and fields
+/// (`0x10`, `0x11`).
 ///
 /// ## Params
+/// - [arena]: Source `AstArena`.
 /// - [name]: Struct name symbol.
 /// - [include_name]: `true` to write the public struct name verbatim.
 /// - [type_params]: Generic type parameters.
 /// - [fields]: Struct fields and embedded imports.
+/// - [laws]: Attached struct laws.
 /// - [interner]: String interner.
 /// - [local_env]: Active `LocalHashEnv`.
 /// - [ty_alpha]: Active type-parameter `AlphaScope`.
@@ -254,10 +263,12 @@ hash_step_type(
 /// ## Returns
 /// Triple `(updated_ty_alpha, updated_hasher, updated_work)`.
 hash_struct_decl(
+  arena: AstArena,
   name: SymId,
   include_name: bool,
   type_params: [AstTypeParamDecl],
   fields: [AstStructField],
+  laws: [AstStructLaw],
   interner: StringInterner,
   local_env: LocalHashEnv,
   ty_alpha: AlphaScope,
@@ -270,11 +281,24 @@ hash_struct_decl(
   w0 = push_hw(work, #hwPopTypeScope);
   tp_res = hash_type_params(type_params, interner, ta0, h1);
   ta1 = tp_res[0];
-  h2 = tp_res[1].write_u64(fields.len);
+  hl = tp_res[1].write_u64(laws.len);
+  // Schedule attached struct laws in reverse so fields pop before laws inside the type-param scope.
+  lst = loop i {
+    initial .ch = hl;
+    initial .cw = w0;
+    while i < laws.len;
+    lw: AstStructLaw = laws[laws.len - 1 - i]
+      else #outOfBounds -> AstStructLaw(name: SymId(raw: 0), params: [], body: -1, span: span_synthetic());
+    c0 = ch.write_tag(0x12).write_str(interner_resolve_or_empty(interner, lw.name));
+    lr = push_hash_law_body(arena, lw.params, lw.body, -1, c0, cw);
+    ch' = lr[0];
+    cw' = lr[1];
+  };
+  h2 = lst.ch.write_u64(fields.len);
   // Match Rust exact reverse field loop writing field headers and scheduling types/defaults.
   st = loop i {
     initial .ch = h2;
-    initial .cw = w0;
+    initial .cw = lst.cw;
     while i < fields.len;
     f: AstStructField = fields[fields.len - 1 - i]
       else #outOfBounds -> #sfTyped(

@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
-    WorkExpectation, black_box, check_scaling,
+    WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_diag::{RuleIndex, all_rules, lookup_rule};
 use zed_driver::{CompileConfig, SyntaxMode, compile_source_with_mode};
@@ -152,7 +152,9 @@ fn explain_merkle_and_spec_context_scale_o1_and_linear_1x_to_8x() -> TestRes {
     assert_linear(&merkle_rep, 4.0, PREFERRED_RATIO, PREFERRED_RATIO)?;
 
     // 3. O(N) linear (<= 9.0x, MustAllocate): `spec` + `context` extraction (16 -> 128 functions).
-    let spec_ctx_rep = check_scaling(
+    // Uses `check_scaling_fresh` so `small` and `large` observe identical post-compile heap state
+    // rather than `small` reusing glibc free-list chunks left behind by compiling `large`.
+    let spec_ctx_rep = check_scaling_fresh(
         "r9_spec_and_context_extract_16_to_128",
         16,
         5,
@@ -170,12 +172,12 @@ fn explain_merkle_and_spec_context_scale_o1_and_linear_1x_to_8x() -> TestRes {
             (unit, src_len, n)
         },
         |(unit, src_len, n)| {
-            let (fn_cnt, ctx_cnt) = zedc::bench_extract_spec_and_context(
-                black_box(unit),
-                black_box(*src_len),
+            let (fn_cnt, ctx_cnt, keep_alive) = zedc::bench_extract_spec_and_context_owned(
+                black_box(&unit),
+                black_box(src_len),
                 black_box(n * 32),
             );
-            black_box((fn_cnt, ctx_cnt));
+            black_box((fn_cnt, ctx_cnt, keep_alive, unit))
         },
     )?;
     assert_linear(&spec_ctx_rep, 4.0, PREFERRED_RATIO, PREFERRED_RATIO)?;

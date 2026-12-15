@@ -5,6 +5,10 @@
 use zed_hash::Hasher;
 
 use super::error::{FacetError, check_unique_lattice_names};
+use LatticeLawKind::{
+    Antisymmetric, JoinAbove, JoinLeast, MeetGreatest, NarrowBetween, Reflexive, TopAbove,
+    Transitive, WidenAbove,
+};
 
 /// The nine normative algebraic laws of `Lattice(E)` (`design/04-04 §2.2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -291,37 +295,27 @@ impl FiniteLattice {
     fn verify_order_laws(&self, n: u16) -> Result<(), FacetError> {
         for a in 0..n {
             if !self.le(a, a) {
-                return Err(law_err(
-                    LatticeLawKind::Reflexive,
-                    vec![a],
-                    format!("le({a}, {a}) is false"),
-                ));
+                law_fail(Reflexive, &[a], format!("le({a}, {a}) is false"))?;
             }
             if !self.le(a, self.top) {
-                return Err(law_err(
-                    LatticeLawKind::TopAbove,
-                    vec![a],
+                law_fail(
+                    TopAbove,
+                    &[a],
                     format!("le({a}, top={}) is false", self.top),
-                ));
+                )?;
             }
             for b in 0..n {
                 if self.le(a, b) && self.le(b, a) && a != b {
-                    return Err(law_err(
-                        LatticeLawKind::Antisymmetric,
-                        vec![a, b],
-                        format!("le({a}, {b}) && le({b}, {a}) with {a} != {b}"),
-                    ));
+                    let msg = format!("le({a}, {b}) && le({b}, {a}) with {a} != {b}");
+                    law_fail(Antisymmetric, &[a, b], msg)?;
                 }
                 if !self.le(a, b) {
                     continue;
                 }
                 for c in 0..n {
                     if self.le(b, c) && !self.le(a, c) {
-                        return Err(law_err(
-                            LatticeLawKind::Transitive,
-                            vec![a, b, c],
-                            format!("le({a}, {b}) && le({b}, {c}) but !le({a}, {c})"),
-                        ));
+                        let msg = format!("le({a}, {b}) && le({b}, {c}) but !le({a}, {c})");
+                        law_fail(Transitive, &[a, b, c], msg)?;
                     }
                 }
             }
@@ -334,28 +328,19 @@ impl FiniteLattice {
             for b in 0..n {
                 let j = self.join(a, b);
                 if !self.le(a, j) || !self.le(b, j) {
-                    return Err(law_err(
-                        LatticeLawKind::JoinAbove,
-                        vec![a, b],
-                        format!("join({a}, {b})={j} is not above both operands"),
-                    ));
+                    let msg = format!("join({a}, {b})={j} is not above both operands");
+                    law_fail(JoinAbove, &[a, b], msg)?;
                 }
                 for c in 0..n {
                     if self.le(a, c) && self.le(b, c) && !self.le(j, c) {
-                        return Err(law_err(
-                            LatticeLawKind::JoinLeast,
-                            vec![a, b, c],
-                            format!("join({a}, {b})={j} is not <= upper bound {c}"),
-                        ));
+                        let msg = format!("join({a}, {b})={j} is not <= upper bound {c}");
+                        law_fail(JoinLeast, &[a, b, c], msg)?;
                     }
                 }
                 let w = self.widen(a, b);
                 if !self.le(a, w) || !self.le(b, w) {
-                    return Err(law_err(
-                        LatticeLawKind::WidenAbove,
-                        vec![a, b],
-                        format!("widen({a}, {b})={w} is not above both operands"),
-                    ));
+                    let msg = format!("widen({a}, {b})={w} is not above both operands");
+                    law_fail(WidenAbove, &[a, b], msg)?;
                 }
             }
         }
@@ -368,11 +353,8 @@ impl FiniteLattice {
                 if self.le(b, a) {
                     let nr = self.narrow(a, b);
                     if !self.le(b, nr) || !self.le(nr, a) {
-                        return Err(law_err(
-                            LatticeLawKind::NarrowBetween,
-                            vec![a, b],
-                            format!("narrow({a}, {b})={nr} is not between {b} and {a}"),
-                        ));
+                        let msg = format!("narrow({a}, {b})={nr} is not between {b} and {a}");
+                        law_fail(NarrowBetween, &[a, b], msg)?;
                     }
                 }
                 let Some(m_res) = self.meet(a, b) else {
@@ -382,29 +364,20 @@ impl FiniteLattice {
                     None => {
                         for c in 0..n {
                             if self.le(c, a) && self.le(c, b) {
-                                return Err(law_err(
-                                    LatticeLawKind::MeetGreatest,
-                                    vec![a, b, c],
-                                    format!("meet({a}, {b})=#empty but {c} <= both"),
-                                ));
+                                let msg = format!("meet({a}, {b})=#empty but {c} <= both");
+                                law_fail(MeetGreatest, &[a, b, c], msg)?;
                             }
                         }
                     }
                     Some(d) => {
                         if !self.le(d, a) || !self.le(d, b) {
-                            return Err(law_err(
-                                LatticeLawKind::MeetGreatest,
-                                vec![a, b, d],
-                                format!("meet({a}, {b})={d} is not <= both operands"),
-                            ));
+                            let msg = format!("meet({a}, {b})={d} is not <= both operands");
+                            law_fail(MeetGreatest, &[a, b, d], msg)?;
                         }
                         for c in 0..n {
                             if self.le(c, a) && self.le(c, b) && !self.le(c, d) {
-                                return Err(law_err(
-                                    LatticeLawKind::MeetGreatest,
-                                    vec![a, b, c],
-                                    format!("lower bound {c} is not <= meet({a}, {b})={d}"),
-                                ));
+                                let msg = format!("lower bound {c} is not <= meet({a}, {b})={d}");
+                                law_fail(MeetGreatest, &[a, b, c], msg)?;
                             }
                         }
                     }
@@ -491,10 +464,10 @@ fn default_narrow(n: usize) -> Vec<u16> {
     (0..n).flat_map(|_| (0..n).map(|b| b as u16)).collect()
 }
 
-const fn law_err(law: LatticeLawKind, witness: Vec<u16>, detail: String) -> FacetError {
-    FacetError::LatticeLawViolation {
+fn law_fail(law: LatticeLawKind, witness: &[u16], detail: String) -> Result<(), FacetError> {
+    Err(FacetError::LatticeLawViolation {
         law,
-        witness,
+        witness: witness.to_vec(),
         detail,
-    }
+    })
 }

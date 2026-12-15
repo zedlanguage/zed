@@ -344,7 +344,10 @@ eval_zir_prim_const(
           #or -> match va { #bool(x) -> match vb { #bool(y) -> #bool(x || y), _ -> #none }, _ -> #none },
           _ -> match prim_to_binop(op) {
             #none -> #none,
-            bin -> match apply_binary(bin, va, vb, max_pow_bits) { #ok(v) -> v, #err(_) -> #none },
+            bin -> {
+              cap = if max_pow_bits < DEFAULT_POW_MAX_BITS then max_pow_bits else DEFAULT_POW_MAX_BITS;
+              match apply_binary(bin, va, vb, cap) { #ok(v) -> v, #err(_) -> #none }
+            },
           },
         },
       },

@@ -112,8 +112,12 @@ fn prim_binop_bounds(
         PrimOp::Add => alo.checked_add(blo).zip(ahi.checked_add(bhi)),
         PrimOp::Sub => alo.checked_sub(bhi).zip(ahi.checked_sub(blo)),
         PrimOp::Mul => mul_bounds(alo, ahi, blo, bhi),
-        PrimOp::Div if alo >= 0 && blo >= 1 => Some((alo / bhi, ahi / blo)),
-        PrimOp::Mod if alo >= 0 && blo >= 1 => Some((0, ahi.min(bhi - 1))),
+        PrimOp::Div if blo >= 1 => {
+            let d_lo = if alo >= 0 { bhi } else { blo };
+            let d_hi = if ahi >= 0 { blo } else { bhi };
+            Some((alo.div_euclid(d_lo), ahi.div_euclid(d_hi)))
+        }
+        PrimOp::Mod if blo >= 1 => Some((0, if alo >= 0 { ahi.min(bhi - 1) } else { bhi - 1 })),
         PrimOp::BitAnd if alo >= 0 && blo >= 0 => Some((0, ahi.min(bhi))),
         PrimOp::BitOr | PrimOp::BitXor if alo >= 0 && blo >= 0 => {
             Some((0, nonneg_bit_ceil_mask(ahi | bhi)))

@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value as JsonValue;
@@ -91,6 +92,7 @@ pub struct McpPatchSession {
     last_revision_root: Option<CompileNodeId>,
     edge_count: usize,
     revisions_applied: u64,
+    workspace_root: Option<PathBuf>,
 }
 
 impl McpPatchSession {
@@ -98,6 +100,26 @@ impl McpPatchSession {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an MCP patch session confined strictly under canonical directory `root`.
+    pub fn with_root(root: &Path) -> Result<Self> {
+        let canon = fs::canonicalize(root)
+            .with_context(|| format!("failed to canonicalize MCP `--root` `{}`", root.display()))?;
+        if !canon.is_dir() {
+            bail!("MCP `--root` `{}` is not a directory", canon.display());
+        }
+        Ok(Self {
+            workspace_root: Some(canon),
+            ..Self::default()
+        })
+    }
+
+    /// Borrows the canonical workspace root directory when path confinement is active.
+    #[inline]
+    #[must_use]
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
     }
 
     /// Borrows the live [`CompileDag`] tracking verified patch revisions.
@@ -118,7 +140,12 @@ impl McpPatchSession {
     /// over the live [`CompileDag`], failing closed on hash drift, unsafe repair
     /// tier, malformed spans, or post-patch errors.
     pub fn apply_verified_patch(&mut self, req: &PatchApplyRequest) -> Result<PatchApplyOutcome> {
-        let (label, source) = load_patch_source(req)?;
+        let resolved_file = match (&req.file, self.workspace_root.as_deref()) {
+            (Some(p), Some(root)) => Some(resolve_confined_mcp_path(root, p)?),
+            (Some(p), None) => Some(p.clone()),
+            (None, _) => None,
+        };
+        let (label, source) = load_patch_source(req, resolved_file.as_deref())?;
         let old_hash = hash_source_hex(&source);
         if let Some(exp) = &req.expect_hash {
             let norm = exp.trim().to_ascii_lowercase();
@@ -152,7 +179,7 @@ impl McpPatchSession {
         self.record_revision_in_dag(&label, &patched, &after_unit);
         let mut written = false;
         if !req.dry_run
-            && let Some(path) = &req.file
+            && let Some(path) = resolved_file.as_deref()
         {
             atomic_write_file(path, patched.as_bytes())?;
             written = true;
@@ -335,7 +362,75 @@ fn parse_edits_array(val: Option<&JsonValue>) -> Result<Vec<PatchEditSpec>> {
     Ok(out)
 }
 
-fn load_patch_source(req: &PatchApplyRequest) -> Result<(String, String)> {
+pub(crate) fn resolve_confined_mcp_path(canon_root: &Path, raw: &Path) -> Result<PathBuf> {
+    if raw.as_os_str().is_empty() {
+        bail!("MCP target path must not be empty");
+    }
+    let mut acc = if raw.is_absolute() {
+        PathBuf::new()
+    } else {
+        canon_root.to_path_buf()
+    };
+    let mut uncreated = false;
+    for comp in raw.components() {
+        match comp {
+            Component::Prefix(p) => acc.push(p.as_os_str()),
+            Component::RootDir => acc.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if uncreated {
+                    bail!(
+                        "MCP path `{}` traverses `..` beneath a non-existent directory",
+                        raw.display()
+                    );
+                }
+                acc = fs::canonicalize(&acc)
+                    .with_context(|| format!("failed to canonicalize `{}`", raw.display()))?;
+                if !acc.pop() {
+                    bail!(
+                        "MCP path `{}` escapes workspace root `{}`",
+                        raw.display(),
+                        canon_root.display()
+                    );
+                }
+            }
+            Component::Normal(seg) => {
+                acc.push(seg);
+                if !uncreated {
+                    match fs::symlink_metadata(&acc) {
+                        Ok(_) => {
+                            acc = fs::canonicalize(&acc).with_context(|| {
+                                format!("failed to canonicalize MCP path `{}`", raw.display())
+                            })?;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => uncreated = true,
+                        Err(e) => {
+                            return Err(e)
+                                .with_context(|| format!("failed to stat `{}`", raw.display()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !uncreated {
+        acc = fs::canonicalize(&acc)
+            .with_context(|| format!("failed to canonicalize MCP path `{}`", raw.display()))?;
+    }
+    if !acc.starts_with(canon_root) || acc == canon_root {
+        bail!(
+            "MCP path `{}` escapes workspace root `{}`",
+            raw.display(),
+            canon_root.display()
+        );
+    }
+    Ok(acc)
+}
+
+fn load_patch_source(
+    req: &PatchApplyRequest,
+    resolved_file: Option<&Path>,
+) -> Result<(String, String)> {
     if let Some(src) = &req.source {
         let label = req
             .file
@@ -343,13 +438,14 @@ fn load_patch_source(req: &PatchApplyRequest) -> Result<(String, String)> {
             .map_or_else(|| "<mcp-patch>".to_owned(), |p| p.display().to_string());
         return Ok((label, src.clone()));
     }
-    let path = req
-        .file
-        .as_ref()
-        .context("patch_apply requires either `file` or `source`")?;
+    let path = resolved_file.context("patch_apply requires either `file` or `source`")?;
     let src =
         fs::read_to_string(path).with_context(|| format!("failed to read `{}`", path.display()))?;
-    Ok((path.display().to_string(), src))
+    let label = req
+        .file
+        .as_ref()
+        .map_or_else(|| path.display().to_string(), |p| p.display().to_string());
+    Ok((label, src))
 }
 
 fn select_verified_repair(
@@ -386,3 +482,7 @@ fn select_verified_repair(
     })?;
     Ok((entry.repair.clone(), entry.repair.safety))
 }
+
+#[cfg(test)]
+#[path = "mcp_patch_rpc_cov_tests.rs"]
+mod cov_tests;

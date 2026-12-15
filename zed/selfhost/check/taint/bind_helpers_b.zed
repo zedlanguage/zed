@@ -26,6 +26,8 @@ import check.taint.hof_carry_a.{push_indexed_extra_exprs};
 
 import check.taint.param_flow_a.{ParamPathBind};
 
+import check.taint.remap_ctrl.{eval_push_target_taint};
+
 import check.taint.sink_flow.{TaintBuilder};
 
 import check.taint.sink_flow_a.{binder_def_key};
@@ -235,6 +237,7 @@ bind_target_list(
   value: ExprId,
   sp: Span,
   decl_defs: [DefId],
+  cur_pc: TaintVal,
   expr_vals: Map(int, TaintVal),
 ) -> BindLocalState {
   tv = expr_vals.get(value) else #notFound -> taint_val_clean();
@@ -283,7 +286,8 @@ bind_target_list(
             )
           },
         };
-        loc2 = propagate_primed_sym(c1.b, sym, tv, c1.locals, c1.local_by_name);
+        primed_tv = taint_val_join(tv, cur_pc);
+        loc2 = propagate_primed_sym(c1.b, sym, primed_tv, c1.locals, c1.local_by_name);
         (c1 with { locals = loc2 }, named_idx + 1)
       },
     };
@@ -334,44 +338,59 @@ bind_initial_target(
   }.cur
 }
 
+/// Records local taint, capture flow, closure env, and call chain for an optional [d_opt] on [val_eid].
+local record_indexed_def_opt(
+  st: BindLocalState,
+  d_opt: DefId | #none,
+  val_eid: ExprId,
+  tv: TaintVal,
+) -> BindLocalState = match d_opt {
+  #none -> st,
+  d -> {
+    b1 = record_local_capture_flow(st.b, d, tv);
+    (loc1, lbn1) = insert_local_taint(b1, d, tv, true, st.locals, st.local_by_name);
+    (ce1, ar1) = cenv_copy_expr_to_local(st.closure_envs, b1.env_arena, val_eid, d);
+    cc1 = cchain_copy_expr_to_local(st.call_chains, val_eid, d);
+    st with {
+      b = b1 with { env_arena = ar1 },
+      locals = loc1,
+      local_by_name = lbn1,
+      closure_envs = ce1,
+      call_chains = cc1,
+    }
+  },
+};
+
 /// Binds local state for one statement [sid] during bottom-up expression evaluation.
 ///
 /// ## Params
 /// - [st]: Current local state.
 /// - [sid]: Statement handle.
+/// - [cur_pc]: Enclosing branch-control taint.
 /// - [expr_vals]: Evaluated expression taint map.
 ///
 /// ## Returns
 /// Updated [BindLocalState].
-bind_stmt_locals(st: BindLocalState, sid: StmtId, expr_vals: Map(int, TaintVal)) -> BindLocalState {
+bind_stmt_locals(
+  st: BindLocalState,
+  sid: StmtId,
+  cur_pc: TaintVal,
+  expr_vals: Map(int, TaintVal),
+) -> BindLocalState {
   sp = match arena_stmt_span(st.b.ast, sid) { #none -> span_synthetic(), s -> s };
   match arena_stmt(st.b.ast, sid) {
-    #bind(b) -> bind_target_list(st, b.targets, b.value, sp, [], expr_vals),
+    #bind(b) -> bind_target_list(st, b.targets, b.value, sp, [], cur_pc, expr_vals),
     #initial(ini) -> {
       tv = expr_vals.get(ini.value) else #notFound -> taint_val_clean();
       bind_initial_target(st, ini.target, ini.value, sp, tv)
     },
     #indexedDef(ix) -> {
       tv = eval_indexed_local_val(st.b, ix.keys, ix.value, ix.boundaries, expr_vals);
-      match st.b.binder_defs.get(binder_def_key(ix.name, sp)) {
-        #notFound -> st,
-        d -> {
-          b1 = record_local_capture_flow(st.b, d, tv);
-          (loc1, lbn1) = insert_local_taint(b1, d, tv, true, st.locals, st.local_by_name);
-          (ce1, ar1) = cenv_copy_expr_to_local(st.closure_envs, b1.env_arena, ix.value, d);
-          cc1 = cchain_copy_expr_to_local(st.call_chains, ix.value, d);
-          st with {
-            b = b1 with { env_arena = ar1 },
-            locals = loc1,
-            local_by_name = lbn1,
-            closure_envs = ce1,
-            call_chains = cc1,
-          }
-        },
-      }
+      d_opt: DefId | #none = st.b.binder_defs.get(binder_def_key(ix.name, sp)) else #notFound -> #none;
+      record_indexed_def_opt(st, d_opt, ix.value, tv)
     },
     #push(p) -> if p.target.path.len > 0 {
-      tv = expr_vals.get(p.value) else #notFound -> taint_val_clean();
+      tv = taint_val_join(eval_push_target_taint(st.b, p.target, p.value, expr_vals), cur_pc);
       sym = p.target.path[0] else #outOfBounds -> SymId(raw: 0);
       st with { locals = propagate_primed_sym(st.b, sym, tv, st.locals, st.local_by_name) }
     } else { st },
@@ -385,30 +404,21 @@ bind_stmt_locals(st: BindLocalState, sid: StmtId, expr_vals: Map(int, TaintVal))
           b.value,
           dsp,
           resolved_decl_all_defs(st.b.resolved, inner),
+          cur_pc,
           expr_vals,
         ),
+        #push(p) -> if p.target.path.len > 0 {
+          tv = taint_val_join(eval_push_target_taint(st.b, p.target, p.value, expr_vals), cur_pc);
+          sym = p.target.path[0] else #outOfBounds -> SymId(raw: 0);
+          st with { locals = propagate_primed_sym(st.b, sym, tv, st.locals, st.local_by_name) }
+        } else { st },
         #indexedDef(ix) -> {
           tv = eval_indexed_local_val(st.b, ix.keys, ix.value, ix.boundaries, expr_vals);
           d_opt: DefId | #none = match resolved_decl_def(st.b.resolved, inner) {
             #none -> st.b.binder_defs.get(binder_def_key(ix.name, dsp)) else #notFound -> #none,
             d -> d,
           };
-          match d_opt {
-            #none -> st,
-            d -> {
-              b1 = record_local_capture_flow(st.b, d, tv);
-              (loc1, lbn1) = insert_local_taint(b1, d, tv, true, st.locals, st.local_by_name);
-              (ce1, ar1) = cenv_copy_expr_to_local(st.closure_envs, b1.env_arena, ix.value, d);
-              cc1 = cchain_copy_expr_to_local(st.call_chains, ix.value, d);
-              st with {
-                b = b1 with { env_arena = ar1 },
-                locals = loc1,
-                local_by_name = lbn1,
-                closure_envs = ce1,
-                call_chains = cc1,
-              }
-            },
-          }
+          record_indexed_def_opt(st, d_opt, ix.value, tv)
         },
         _ -> st,
       }

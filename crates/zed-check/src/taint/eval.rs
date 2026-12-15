@@ -21,9 +21,11 @@ use super::transfer::{
     extract_secret_subset,
 };
 
-enum EvalWork {
+pub(super) enum EvalWork {
     Enter(ExprId),
     Finish(ExprId),
+    PushPc(ExprId),
+    PopPc,
     BindStmt(StmtId),
     BindMatchArm {
         pat: PatId,
@@ -47,6 +49,7 @@ impl<'a> TaintBuilder<'a> {
         mut violations: Option<&mut Vec<TaintViolation>>,
     ) -> TaintVal {
         let mut stack = vec![EvalWork::Enter(root)];
+        let mut pc_stack: Vec<TaintVal> = Vec::new();
         let mut kids = Vec::new();
         let mut param_paths: FastHashMap<DefId, ParamPathBind> = FastHashMap::default();
         let mut closure_envs = ClosureEnvMap::default();
@@ -54,15 +57,23 @@ impl<'a> TaintBuilder<'a> {
         let mut local_by_name = self.build_local_by_name(locals);
         while let Some(item) = stack.pop() {
             match item {
-                EvalWork::BindStmt(sid) => self.bind_stmt_locals(
-                    sid,
-                    expr_vals,
-                    locals,
-                    &mut local_by_name,
-                    &mut param_paths,
-                    &mut closure_envs,
-                    &mut call_chains,
-                ),
+                EvalWork::PushPc(ceid) => self.push_pc_val(ceid, expr_vals, &mut pc_stack),
+                EvalWork::PopPc => {
+                    let _ = pc_stack.pop();
+                }
+                EvalWork::BindStmt(sid) => {
+                    let cur_pc = pc_stack.last().cloned().unwrap_or(TaintVal::CLEAN);
+                    self.bind_stmt_locals(
+                        sid,
+                        &cur_pc,
+                        expr_vals,
+                        locals,
+                        &mut local_by_name,
+                        &mut param_paths,
+                        &mut closure_envs,
+                        &mut call_chains,
+                    );
+                }
                 EvalWork::BindMatchArm { pat, src } => self.bind_match_arm_locals(
                     pat,
                     src,
@@ -106,6 +117,19 @@ impl<'a> TaintBuilder<'a> {
         }
         self.record_node_ret_closure_env(root, &closure_envs);
         expr_vals.get(root.0).cloned().unwrap_or(TaintVal::CLEAN)
+    }
+
+    fn push_pc_val(
+        &self,
+        ceid: ExprId,
+        expr_vals: &DenseMap<u32, TaintVal>,
+        pc_stack: &mut Vec<TaintVal>,
+    ) {
+        let next_pc = self.live_val(ceid, expr_vals);
+        let joined = pc_stack
+            .last()
+            .map_or_else(|| next_pc.clone(), |p| p.join(&next_pc));
+        pc_stack.push(joined);
     }
 
     fn record_node_ret_closure_env(&mut self, root: ExprId, closure_envs: &ClosureEnvMap) {
@@ -161,7 +185,11 @@ impl<'a> TaintBuilder<'a> {
                     }
                 }
             }
-            Expr::Match { .. } | Expr::Else { .. } | Expr::For { .. } => {
+            Expr::If { .. }
+            | Expr::Match { .. }
+            | Expr::Else { .. }
+            | Expr::For { .. }
+            | Expr::Remap(_) => {
                 self.push_binder_expr_children(expr, stack);
             }
             _ => {
@@ -173,54 +201,6 @@ impl<'a> TaintBuilder<'a> {
                     }
                 }
             }
-        }
-    }
-
-    fn push_binder_expr_children(&self, expr: &Expr, stack: &mut Vec<EvalWork>) {
-        match expr {
-            Expr::Match { scrutinee, arms } => {
-                for arm in arms.iter().rev() {
-                    if !self.effects.is_branch_dead(arm.body) {
-                        stack.push(EvalWork::Enter(arm.body));
-                    }
-                    if let Some(g) = arm.guard
-                        && !self.effects.is_branch_dead(g)
-                    {
-                        stack.push(EvalWork::Enter(g));
-                    }
-                    stack.push(EvalWork::BindMatchArm {
-                        pat: arm.pat,
-                        src: *scrutinee,
-                    });
-                }
-                stack.push(EvalWork::Enter(*scrutinee));
-            }
-            Expr::Else { expr: base, arms } => {
-                for arm in arms.iter().rev() {
-                    if !self.effects.is_branch_dead(arm.body) {
-                        stack.push(EvalWork::Enter(arm.body));
-                        if let Some(pat) = arm.pat {
-                            stack.push(EvalWork::BindMatchArm { pat, src: *base });
-                        }
-                    }
-                }
-                stack.push(EvalWork::Enter(*base));
-            }
-            Expr::For { gens, guard, body } => {
-                stack.push(EvalWork::Enter(*body));
-                if let Some(g) = guard {
-                    stack.push(EvalWork::Enter(*g));
-                }
-                for g in gens.iter().rev() {
-                    stack.push(EvalWork::BindForGen {
-                        binders: g.binders.clone(),
-                        iter: g.iter,
-                        span: g.span,
-                    });
-                    stack.push(EvalWork::Enter(g.iter));
-                }
-            }
-            _ => {}
         }
     }
 
@@ -275,15 +255,22 @@ impl<'a> TaintBuilder<'a> {
                 apply_with_facet_taint(self.ast, tv, *facet, args, self.interner, &mut self.lattice)
             }
             Expr::Without { base, args, .. } => {
-                closure_envs.copy_expr_to_expr(&mut self.env_arena, *base, eid);
-                call_chains.copy_expr_to_expr(*base, eid);
-                let mut tv = self.live_val(*base, expr_vals);
-                for arg in args.iter().flatten() {
-                    if let Some(v) = arg.value {
-                        tv.join_in_place(&self.live_val(v, expr_vals));
-                    }
-                }
-                tv
+                self.finish_without_expr(eid, *base, args, expr_vals, closure_envs, call_chains)
+            }
+            Expr::Remap(r) => {
+                let r_cloned = (*r).clone();
+                self.finish_remap_expr(
+                    eid,
+                    &r_cloned,
+                    in_cs,
+                    summaries,
+                    locals,
+                    param_paths,
+                    expr_vals,
+                    closure_envs,
+                    call_chains,
+                    violations,
+                )
             }
             _ => {
                 closure_envs.propagate_non_call(
@@ -299,6 +286,26 @@ impl<'a> TaintBuilder<'a> {
             }
         };
         base_val.join(&computed)
+    }
+
+    fn finish_without_expr(
+        &mut self,
+        eid: ExprId,
+        base: ExprId,
+        args: &Option<Vec<zed_syntax::ast::CallArg>>,
+        expr_vals: &DenseMap<u32, TaintVal>,
+        closure_envs: &mut ClosureEnvMap,
+        call_chains: &mut CallChainMap,
+    ) -> TaintVal {
+        closure_envs.copy_expr_to_expr(&mut self.env_arena, base, eid);
+        call_chains.copy_expr_to_expr(base, eid);
+        let mut tv = self.live_val(base, expr_vals);
+        for arg in args.iter().flatten() {
+            if let Some(v) = arg.value {
+                tv.join_in_place(&self.live_val(v, expr_vals));
+            }
+        }
+        tv
     }
 
     #[expect(
@@ -424,8 +431,7 @@ impl<'a> TaintBuilder<'a> {
             | Expr::ParBool { .. }
             | Expr::Display(DisplayExpr::Set(_) | DisplayExpr::Map(_))
             | Expr::StringInterp { .. }
-            | Expr::With { .. }
-            | Expr::Remap(_) => self.eval_container_taint(expr, expr_vals),
+            | Expr::With { .. } => self.eval_container_taint(expr, expr_vals),
             Expr::If { .. }
             | Expr::Match { .. }
             | Expr::Else { .. }
@@ -448,7 +454,9 @@ impl<'a> TaintBuilder<'a> {
             }
             Expr::Display(DisplayExpr::Map(es)) => {
                 for &(k, v) in es {
-                    acc.join_in_place(&self.live_val(k, expr_vals));
+                    let kv = self.live_val(k, expr_vals);
+                    acc.domain = acc.domain.join(kv.effective());
+                    acc.join_in_place(&kv);
                     acc.join_in_place(&self.live_val(v, expr_vals));
                 }
             }
@@ -464,9 +472,6 @@ impl<'a> TaintBuilder<'a> {
                 for u in updates {
                     acc.join_in_place(&self.live_val(u.value, expr_vals));
                 }
-            }
-            Expr::Remap(r) => {
-                r.for_each_child_expr(|c| acc.join_in_place(&self.live_val(c, expr_vals)));
             }
             _ => {}
         }

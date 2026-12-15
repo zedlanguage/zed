@@ -1,14 +1,15 @@
 //! X.509 v3 extension and `AlgorithmIdentifier` DER parsers (`BasicConstraints`,
-//! `KeyUsage`, `SubjectAltName`, and `RSASSA-PSS-params`) (`R9-02c/ring2-crypto`).
+//! `KeyUsage`, `ExtendedKeyUsage`, `SubjectAltName`, and `RSASSA-PSS-params`)
+//! (`R9-02c/ring2-crypto`).
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::tls_chain::der::{DerElem, der_tag, read_der_elem};
+use crate::tls_chain::der::{DerElem, der_tag, read_der_elem, validate_oid_content};
 use crate::tls_chain::sig::{OID_MGF1, OID_RSA_PKCS1_SHA256, OID_RSA_PSS, OID_SHA256, X509SigAlg};
-use crate::tls_chain::{BasicConstraints, KeyUsage, TlsChainError};
+use crate::tls_chain::{BasicConstraints, ExtKeyUsage, KeyUsage, TlsChainError};
 
 const OID_KEY_USAGE: &[u8] = &[85, 29, 15];
 const OID_SAN: &[u8] = &[85, 29, 17];
@@ -17,11 +18,19 @@ const OID_SUBJECT_KEY_ID: &[u8] = &[85, 29, 14];
 const OID_AUTH_KEY_ID: &[u8] = &[85, 29, 35];
 const OID_EXT_KEY_USAGE: &[u8] = &[85, 29, 37];
 
+/// OID `1.3.6.1.5.5.7.3.1` (`id-kp-serverAuth`).
+pub const OID_KP_SERVER_AUTH: &[u8] = &[43, 6, 1, 5, 5, 7, 3, 1];
+/// OID `1.3.6.1.5.5.7.3.2` (`id-kp-clientAuth`).
+pub const OID_KP_CLIENT_AUTH: &[u8] = &[43, 6, 1, 5, 5, 7, 3, 2];
+/// OID `2.5.29.37.0` (`anyExtendedKeyUsage`).
+pub const OID_ANY_EXT_KEY_USAGE: &[u8] = &[85, 29, 37, 0];
+
 /// Decoded X.509 v3 extensions relevant to RFC 5280 chain and RFC 6125 hostname validation.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ParsedExtensions {
     pub basic_constraints: Option<BasicConstraints>,
     pub key_usage: Option<KeyUsage>,
+    pub ext_key_usage: Option<ExtKeyUsage>,
     pub dns_sans: Vec<String>,
     pub ip_sans: Vec<IpAddr>,
 }
@@ -206,8 +215,9 @@ fn parse_single_extension<'a>(
     match oid_bytes {
         OID_BASIC_CONSTRAINTS => out.basic_constraints = Some(parse_basic_constraints(inner)?),
         OID_KEY_USAGE => out.key_usage = Some(parse_key_usage(inner)?),
+        OID_EXT_KEY_USAGE => out.ext_key_usage = Some(parse_ext_key_usage(inner, critical)?),
         OID_SAN => parse_san(inner, &mut out.dns_sans, &mut out.ip_sans)?,
-        OID_SUBJECT_KEY_ID | OID_AUTH_KEY_ID | OID_EXT_KEY_USAGE => {}
+        OID_SUBJECT_KEY_ID | OID_AUTH_KEY_ID => {}
         _ if critical => return Err(TlsChainError::UnsupportedCriticalExtension),
         _ => {}
     }
@@ -279,6 +289,39 @@ fn parse_key_usage(inner: &[u8]) -> Result<KeyUsage, TlsChainError> {
     }
     let bits = body.get(1).copied().unwrap_or(0);
     Ok(KeyUsage::from_raw_bits(bits))
+}
+
+fn parse_ext_key_usage(inner: &[u8], critical: bool) -> Result<ExtKeyUsage, TlsChainError> {
+    let seq = read_der_elem(inner, 0, inner.len())?;
+    if seq.tag != der_tag::SEQUENCE || seq.end != inner.len() || seq.content_start == seq.end {
+        return Err(TlsChainError::MalformedDer(
+            "ExtKeyUsage not non-empty SEQUENCE",
+        ));
+    }
+    let mut eku = ExtKeyUsage {
+        critical,
+        server_auth: false,
+        client_auth: false,
+        any_extended_key_usage: false,
+    };
+    let mut pos = seq.content_start;
+    while pos < seq.end {
+        let kp = read_der_elem(inner, pos, seq.end)?;
+        pos = kp.end;
+        if kp.tag != der_tag::OID {
+            return Err(TlsChainError::MalformedDer("ExtKeyUsage element not OID"));
+        }
+        let oid = kp.content(inner);
+        validate_oid_content(oid)?;
+        if oid == OID_KP_SERVER_AUTH {
+            eku.server_auth = true;
+        } else if oid == OID_KP_CLIENT_AUTH {
+            eku.client_auth = true;
+        } else if oid == OID_ANY_EXT_KEY_USAGE {
+            eku.any_extended_key_usage = true;
+        }
+    }
+    Ok(eku)
 }
 
 fn parse_san(

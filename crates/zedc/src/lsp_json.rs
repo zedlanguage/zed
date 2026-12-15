@@ -20,35 +20,55 @@ pub(crate) enum JsonVal {
 
 impl JsonVal {
     pub(crate) fn as_obj(&self) -> Option<&FastHashMap<String, JsonVal>> {
-        match self {
-            Self::Obj(m) => Some(m),
-            _ => None,
-        }
+        let Self::Obj(m) = self else { return None };
+        Some(m)
     }
 
     pub(crate) fn as_arr(&self) -> Option<&[JsonVal]> {
-        match self {
-            Self::Arr(v) => Some(v),
-            _ => None,
-        }
+        let Self::Arr(v) = self else { return None };
+        Some(v)
     }
 
     pub(crate) fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s.as_str()),
-            _ => None,
-        }
+        let Self::Str(s) = self else { return None };
+        Some(s.as_str())
     }
 
     pub(crate) fn as_usize(&self) -> Option<usize> {
-        match self {
-            Self::Num(s) => s.parse::<usize>().ok(),
-            _ => None,
-        }
+        let Self::Num(s) = self else { return None };
+        s.parse::<usize>().ok()
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&JsonVal> {
         self.as_obj()?.get(key)
+    }
+
+    fn has_children(&self) -> bool {
+        matches!(self, Self::Arr(v) if !v.is_empty())
+            || matches!(self, Self::Obj(m) if !m.is_empty())
+    }
+
+    fn drain_nested(&mut self, stack: &mut Vec<Self>) {
+        match self {
+            Self::Arr(v) => stack.extend(std::mem::take(v).into_iter().filter(Self::has_children)),
+            Self::Obj(m) => {
+                stack.extend(std::mem::take(m).into_values().filter(Self::has_children))
+            }
+            Self::Null | Self::Bool | Self::Num(_) | Self::Str(_) => {}
+        }
+    }
+}
+
+impl Drop for JsonVal {
+    fn drop(&mut self) {
+        if !self.has_children() {
+            return;
+        }
+        let mut stack = Vec::new();
+        self.drain_nested(&mut stack);
+        while let Some(mut node) = stack.pop() {
+            node.drain_nested(&mut stack);
+        }
     }
 }
 
@@ -83,12 +103,8 @@ struct JsonReader<'a> {
 
 impl<'a> JsonReader<'a> {
     fn skip_ws(&mut self) {
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
         }
     }
 
@@ -348,10 +364,11 @@ pub(crate) fn read_lsp_frame(reader: &mut dyn BufRead) -> std::io::Result<Option
         header.clear();
         let n = reader.read_line(&mut header)?;
         if n == 0 {
-            if !saw_any {
-                return Ok(None);
-            }
-            return Err(invalid_frame("unexpected eof in lsp headers"));
+            return if saw_any {
+                Err(invalid_frame("unexpected eof in lsp headers"))
+            } else {
+                Ok(None)
+            };
         }
         let trimmed = header.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -410,23 +427,19 @@ pub(crate) fn line_span_at(source: &str, line_idx: usize) -> Option<LineSpan<'_>
         start += rel + 1;
         cur_line += 1;
     }
-    match bytes[start..].iter().position(|&b| b == b'\n') {
+    let (text_end, has_newline, is_crlf) = match bytes[start..].iter().position(|&b| b == b'\n') {
         Some(rel) => {
             let nl = start + rel;
-            let is_crlf = nl > start && bytes[nl - 1] == b'\r';
-            let text_end = if is_crlf { nl - 1 } else { nl };
-            Some(LineSpan {
-                text: &source[start..text_end],
-                has_newline: true,
-                is_crlf,
-            })
+            let cr = nl > start && bytes[nl - 1] == b'\r';
+            (nl - usize::from(cr), true, cr)
         }
-        None => Some(LineSpan {
-            text: &source[start..],
-            has_newline: false,
-            is_crlf: false,
-        }),
-    }
+        None => (bytes.len(), false, false),
+    };
+    Some(LineSpan {
+        text: &source[start..text_end],
+        has_newline,
+        is_crlf,
+    })
 }
 
 /// Converts an LSP UTF-16 `character` offset on `line` to a Unicode scalar column.
@@ -470,30 +483,17 @@ pub(crate) fn full_doc_end_position(source: &str) -> (usize, usize) {
 /// Converts an LSP `(line, utf16_char)` position into a clamped UTF-8 byte offset.
 #[must_use]
 pub(crate) fn lsp_pos_to_byte_offset(source: &str, line_idx: usize, utf16_col: usize) -> usize {
-    let bytes = source.as_bytes();
-    let mut start = 0usize;
-    for _ in 0..line_idx {
-        let Some(rel) = bytes[start..].iter().position(|&b| b == b'\n') else {
-            return bytes.len();
-        };
-        start += rel + 1;
-    }
-    let nl = bytes[start..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(bytes.len(), |r| start + r);
-    let end = if nl > start && bytes[nl - 1] == b'\r' {
-        nl - 1
-    } else {
-        nl
+    let Some(span) = line_span_at(source, line_idx) else {
+        return source.len();
     };
+    let start = span.text.as_ptr() as usize - source.as_ptr() as usize;
     let mut u16_pos = 0usize;
-    for (byte_i, ch) in source[start..end].char_indices() {
+    for (byte_i, ch) in span.text.char_indices() {
         let w = ch.len_utf16();
         if u16_pos >= utf16_col || u16_pos + w > utf16_col {
             return start + byte_i;
         }
         u16_pos += w;
     }
-    end
+    start + span.text.len()
 }

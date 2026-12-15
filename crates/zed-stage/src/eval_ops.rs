@@ -357,7 +357,8 @@ pub(crate) fn eval_zir_prim_const<'a>(
         },
         (op, &[a, b]) => {
             let bin = prim_to_binop(op)?;
-            apply_binary(bin, lookup(a)?.clone(), lookup(b)?.clone(), max_pow_bits).ok()
+            let cap = max_pow_bits.min(zed_num::DEFAULT_POW_MAX_BITS);
+            apply_binary(bin, lookup(a)?.clone(), lookup(b)?.clone(), cap).ok()
         }
         _ => None,
     }

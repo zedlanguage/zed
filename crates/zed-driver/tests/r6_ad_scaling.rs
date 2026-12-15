@@ -24,7 +24,7 @@ use std::error::Error;
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
     WorkExpectation, WorkMetric, black_box, check_scaling, check_scaling_allocating,
-    measure_with_threads,
+    check_scaling_fresh, measure_with_threads,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_driver::kernel_to_word;
@@ -674,9 +674,9 @@ fn scale_jit_ad_execution_linear_and_expect_zero() -> TestRes {
 
     // 2. Steady-state scalar Theta JVP execution: O(T) work + O(1) constant return-tuple bytes (1.00x)!
     let j_jvp = compile_jit(&jvp_module(&m, &JvpConfig::strict_ieee(nd))?.module, atoms)?;
-    let r_jvp_exec = check_scaling(
-        "r6_ad_jvp_theta_jit_exec_o1_bytes_64_to_512",
-        64,
+    let r_jvp_exec = check_scaling_fresh(
+        "r6_ad_jvp_theta_jit_exec_o1_bytes_512_to_4096",
+        512,
         5,
         |steps| {
             let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
@@ -695,16 +695,18 @@ fn scale_jit_ad_execution_linear_and_expect_zero() -> TestRes {
             }
         },
         |st| {
-            let mut ctx = st.ctx.borrow_mut();
-            let refs = [&st.xw, &st.tw, &st.vxw, &st.vtw];
-            let live = match j_jvp.call_by_name_owned(sym, &mut ctx, &refs) {
-                Ok(out) => {
-                    let _ = ctx.heap.release(out);
-                    ctx.heap.live_objects()
+            let live = {
+                let mut ctx = st.ctx.borrow_mut();
+                let refs = [&st.xw, &st.tw, &st.vxw, &st.vtw];
+                match j_jvp.call_by_name_owned(sym, &mut ctx, &refs) {
+                    Ok(out) => {
+                        let _ = ctx.heap.release(out);
+                        ctx.heap.live_objects()
+                    }
+                    Err(_) => u64::MAX,
                 }
-                Err(_) => u64::MAX,
             };
-            black_box(live)
+            (st, black_box(live))
         },
     )?;
     assert_eq!(r_jvp_exec.metric, WorkMetric::RetiredInstructions);

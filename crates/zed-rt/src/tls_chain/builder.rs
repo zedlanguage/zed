@@ -22,6 +22,8 @@ const OID_KEY_USAGE: &[u8] = &[85, 29, 15];
 const OID_SAN: &[u8] = &[85, 29, 17];
 /// OID `2.5.29.19` (`basicConstraints`).
 const OID_BASIC_CONSTRAINTS: &[u8] = &[85, 29, 19];
+/// OID `2.5.29.37` (`extKeyUsage`).
+const OID_EXT_KEY_USAGE: &[u8] = &[85, 29, 37];
 
 /// Parameters for constructing a canonical RFC 5280 X.509 v3 DER certificate.
 #[derive(Clone, Debug)]
@@ -142,9 +144,26 @@ fn encode_san_ext(dns_sans: &[&str], ip_sans: &[IpAddr]) -> Vec<u8> {
     encode_extension(OID_SAN, false, &seq)
 }
 
+fn encode_eku_ext(critical: bool, oids: &[&[u8]]) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = oids.iter().map(|oid| der_tlv(der_tag::OID, oid)).collect();
+    let refs: Vec<&[u8]> = items.iter().map(Vec::as_slice).collect();
+    let seq = der_seq(&refs);
+    encode_extension(OID_EXT_KEY_USAGE, critical, &seq)
+}
+
 /// Builds and signs a canonical RFC 5280 X.509 v3 DER certificate with `issuer_key`.
 pub fn build_signed_x509_v3_der(
     params: &X509BuildParams<'_>,
+    issuer_key: &RsaPrivateKey,
+) -> Result<Vec<u8>, TlsChainError> {
+    build_signed_x509_v3_der_with_eku(params, None, issuer_key)
+}
+
+/// Builds and signs a canonical RFC 5280 X.509 v3 DER certificate with an optional
+/// `(critical, key_purpose_oids)` `ExtendedKeyUsage` extension (`2.5.29.37`).
+pub fn build_signed_x509_v3_der_with_eku(
+    params: &X509BuildParams<'_>,
+    eku: Option<(bool, &[&[u8]])>,
     issuer_key: &RsaPrivateKey,
 ) -> Result<Vec<u8>, TlsChainError> {
     if params.serial == 0 || params.not_before_utc > params.not_after_utc {
@@ -168,6 +187,9 @@ pub fn build_signed_x509_v3_der(
     }
     if let Some(ku) = params.key_usage {
         exts.push(encode_key_usage_ext(ku));
+    }
+    if let Some((crit, oids)) = eku {
+        exts.push(encode_eku_ext(crit, oids));
     }
     if !params.dns_sans.is_empty() || !params.ip_sans.is_empty() {
         exts.push(encode_san_ext(params.dns_sans, params.ip_sans));

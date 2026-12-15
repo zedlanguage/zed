@@ -92,7 +92,14 @@ struct PatchApplyOutcome {
 /// - [dag_edges]: Cumulative hard dependency edges recorded.
 /// - [has_last_root]: `true` once at least one revision root exists.
 /// - [revisions_applied]: Number of verified patch revisions committed.
-struct McpPatchSession { dag_nodes: int, dag_edges: int, has_last_root: bool, revisions_applied: int }
+/// - [workspace_root]: Optional canonical workspace root directory confining target paths.
+struct McpPatchSession {
+  dag_nodes: int,
+  dag_edges: int,
+  has_last_root: bool,
+  revisions_applied: int,
+  workspace_root: Utf8String | #none,
+}
 
 /// Reads an optional boolean JSON property [key] on object [obj_id] with fallback [def].
 local json_opt_bool(doc: JsonDoc, obj_id: int, key: Utf8String, def: bool) -> bool = match json_get(

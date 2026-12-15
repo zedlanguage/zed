@@ -10,7 +10,7 @@ use super::types::CPrim;
 pub enum CAbiTarget {
     /// x86-64 System V ABI (Linux / BSD / macOS LP64).
     SysVAmd64,
-    /// ARM64 AAPCS64 (Linux / BSD LP64; Apple arm64 is not modeled).
+    /// ARM64 AAPCS64 (Linux / BSD LP64; 16-byte IEEE quad `long double`).
     ///
     /// ```
     /// use zed_codegen::c_abi::{CAbiTarget, CPrim, target_abi_spec};
@@ -26,16 +26,22 @@ pub enum CAbiTarget {
     Rv32Im,
     /// ARM Cortex-M AAPCS32 soft-float embedded ABI (ILP32).
     CortexM,
+    /// Apple ARM64 ABI (macOS / iOS LP64; 8-byte `long double` and natural stack packing).
+    Aarch64Apple,
+    /// Windows ARM64 ABI (MSVC LLP64; 4-byte `long`, 8-byte `long double`, no `__int128`).
+    Aarch64Windows,
 }
 
-/// Complete ordered list of all six supported [`CAbiTarget`] variants.
-pub const ALL_C_ABI_TARGETS: [CAbiTarget; 6] = [
+/// Complete ordered list of all eight supported [`CAbiTarget`] variants.
+pub const ALL_C_ABI_TARGETS: [CAbiTarget; 8] = [
     CAbiTarget::SysVAmd64,
     CAbiTarget::Aarch64Aapcs64,
     CAbiTarget::Win64,
     CAbiTarget::Wasm32,
     CAbiTarget::Rv32Im,
     CAbiTarget::CortexM,
+    CAbiTarget::Aarch64Apple,
+    CAbiTarget::Aarch64Windows,
 ];
 
 impl CAbiTarget {
@@ -50,6 +56,8 @@ impl CAbiTarget {
             Self::Wasm32 => 4,
             Self::Rv32Im => 5,
             Self::CortexM => 6,
+            Self::Aarch64Apple => 7,
+            Self::Aarch64Windows => 8,
         }
     }
 
@@ -64,6 +72,8 @@ impl CAbiTarget {
             Self::Wasm32 => "wasm32",
             Self::Rv32Im => "rv32im",
             Self::CortexM => "cortex-m",
+            Self::Aarch64Apple => "aarch64-apple",
+            Self::Aarch64Windows => "aarch64-windows",
         }
     }
 }
@@ -300,6 +310,42 @@ const CORTEX_M_SPEC: TargetAbiSpec = TargetAbiSpec {
     msvc_bitfield_rules: false,
 };
 
+const AARCH64_APPLE_SPEC: TargetAbiSpec = TargetAbiSpec {
+    target: CAbiTarget::Aarch64Apple,
+    pointer_size: 8,
+    pointer_align: 8,
+    c_long_size: 8,
+    c_long_align: 8,
+    long_double_size: 8,
+    long_double_align: 8,
+    supports_int128: true,
+    max_align: 16,
+    stack_align: 16,
+    endianness: Endianness::Little,
+    int_arg_regs: 8,
+    fp_arg_regs: 8,
+    shadow_space_bytes: 0,
+    msvc_bitfield_rules: false,
+};
+
+const AARCH64_WINDOWS_SPEC: TargetAbiSpec = TargetAbiSpec {
+    target: CAbiTarget::Aarch64Windows,
+    pointer_size: 8,
+    pointer_align: 8,
+    c_long_size: 4,
+    c_long_align: 4,
+    long_double_size: 8,
+    long_double_align: 8,
+    supports_int128: false,
+    max_align: 16,
+    stack_align: 16,
+    endianness: Endianness::Little,
+    int_arg_regs: 8,
+    fp_arg_regs: 8,
+    shadow_space_bytes: 0,
+    msvc_bitfield_rules: true,
+};
+
 /// Returns the constant [`TargetAbiSpec`] for `target` in `O(1)` with zero allocation.
 #[inline]
 #[must_use]
@@ -311,6 +357,8 @@ pub const fn target_abi_spec(target: CAbiTarget) -> TargetAbiSpec {
         CAbiTarget::Wasm32 => WASM32_SPEC,
         CAbiTarget::Rv32Im => RV32IM_SPEC,
         CAbiTarget::CortexM => CORTEX_M_SPEC,
+        CAbiTarget::Aarch64Apple => AARCH64_APPLE_SPEC,
+        CAbiTarget::Aarch64Windows => AARCH64_WINDOWS_SPEC,
     }
 }
 

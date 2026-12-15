@@ -1,33 +1,38 @@
-//! Strictly `O(|AST|)` `@cryptosafe` secret-condition exception pass
-//! (`design/04-04 §7.2`, `design/05-02 §2.5(4)`).
+//! Strictly `O(|AST| + V + E)` `@cryptosafe` secret-condition exception pass
+//! (`design/04-04 §7.1–§7.3`, `design/05-02 §2.5(4)`).
 //!
-//! Inside a `@cryptosafe` scope, any branch whose controlling guard depends on
-//! secret-tainted data (`taint(#secret)` / `secret`) MUST remain live for
+//! Inside a `@cryptosafe` scope (including custom `@cryptosafe(#label, ...)`
+//! labels and context-sensitive transitive callees), any branch whose
+//! controlling guard depends on protected secret data MUST remain live for
 //! branchless `ctselect` and full-scan evaluation, whereas non-secret
 //! compile-time constant branches still prune normally.
 #![forbid(unsafe_code)]
 
+#[path = "cryptosafe_callee.rs"]
+mod callee;
 #[path = "cryptosafe_leak.rs"]
 mod leak;
 #[path = "cryptosafe_width.rs"]
 mod width;
+use self::callee::{or_secret_def_raw, propagate_secret_defs};
 pub(super) use self::leak::check_cryptosafe_secret_leaks;
-use self::leak::propagate_secret_defs;
 pub use self::leak::{E_CRYPTOSAFE_SECRET_INDEX, E_CRYPTOSAFE_SECRET_LOOP};
+use self::leak::{expr_secret_mask, push_crypto_expr_children, record_expr_crypto_sites};
 pub use self::width::E_CRYPTOSAFE_UNBOUNDED_INT;
 pub(super) use self::width::check_cryptosafe_int_width;
 
 use zed_ds::DenseMap;
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_intern::Interner;
-use zed_resolve::{DefId, Resolution, ResolvedUnit};
-use zed_syntax::ast::{AstArena, BinOp, Decl, DeclId, Expr, ExprId, InitTarget, Stmt, StmtId};
+use zed_intern::{Interner, SymId};
+use zed_resolve::{DefId, ResolvedUnit};
+use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Stmt, StmtId};
 
 use crate::env::TypeEnv;
 
 use super::cryptosafe_bind::{
-    annots_have_name, annots_have_secret, ast_type_has_secret, collect_pat_secret_binds,
-    facet_call_is_secret, record_bind_secret, record_init_secret, scan_params_crypto,
+    annots_cryptosafe_mask, annots_secret_mask, ast_type_secret_mask, cryptosafe_call_mask,
+    facet_call_secret_mask, index_struct_field_types, record_bind_secret, record_init_secret,
+    record_push_secret, scan_callable_decl_crypto, scan_params_crypto,
 };
 use super::dead_branch::DeadBranchTable;
 use super::walk::{push_non_block_children, push_stmt_body_exprs};
@@ -37,41 +42,75 @@ pub(super) struct CryptoCtx<'a> {
     pub(super) resolved: &'a ResolvedUnit,
     pub(super) interner: &'a Interner,
 }
+#[derive(Clone)]
+pub(super) struct CryptoFnInfo {
+    pub(super) is_method: bool,
+    pub(super) params: Vec<(SymId, Option<DefId>)>,
+    pub(super) body: ExprId,
+    pub(super) active_cs_mask: u64,
+}
+
+pub(super) struct PrimedBind {
+    pub(super) loop_id: ExprId,
+    pub(super) base_sym: SymId,
+    pub(super) type_mask: u64,
+    pub(super) sources: Vec<ExprId>,
+}
+
 pub(super) struct CryptoScan {
-    pub(super) cryptosafe_exprs: FastHashSet<ExprId>,
-    pub(super) secret_defs: FastHashSet<DefId>,
-    pub(super) direct_secret_exprs: FastHashSet<ExprId>,
+    pub(super) label_bits: FastHashMap<String, u64>,
+    pub(super) next_label_bit: u32,
+    pub(super) cryptosafe_exprs: FastHashMap<ExprId, u64>,
+    pub(super) secret_defs: FastHashMap<DefId, u64>,
+    pub(super) direct_secret_exprs: FastHashMap<ExprId, u64>,
     pub(super) def_rev_deps: FastHashMap<DefId, Vec<DefId>>,
     pub(super) bind_rhss: Vec<(DefId, ExprId)>,
     pub(super) loop_defs: FastHashSet<DefId>,
+    pub(super) init_defs_by_loop: FastHashMap<(ExprId, SymId), DefId>,
+    pub(super) primed_binds: Vec<PrimedBind>,
+    pub(super) lambda_param_defs: FastHashSet<DefId>,
+    pub(super) fn_infos: FastHashMap<DefId, CryptoFnInfo>,
+    pub(super) lambda_infos: FastHashMap<ExprId, CryptoFnInfo>,
+    pub(super) def_lambdas: FastHashMap<DefId, ExprId>,
+    pub(super) call_sites: Vec<ExprId>,
     pub(super) ct_candidates: Vec<(ExprId, ExprId)>,
     pub(super) struct_field_tids: FastHashMap<DefId, Vec<zed_syntax::ast::TypeId>>,
-    pub(super) init_defs_by_loop: FastHashMap<(ExprId, zed_intern::SymId), DefId>,
-    pub(super) primed_binds: Vec<(ExprId, zed_intern::SymId, bool, ExprId)>,
 }
 
 impl CryptoScan {
     fn new() -> Self {
+        let mut label_bits = FastHashMap::default();
+        label_bits.insert("secret".to_owned(), 1);
         Self {
-            cryptosafe_exprs: FastHashSet::default(),
-            secret_defs: FastHashSet::default(),
-            direct_secret_exprs: FastHashSet::default(),
+            label_bits,
+            next_label_bit: 1,
+            cryptosafe_exprs: FastHashMap::default(),
+            secret_defs: FastHashMap::default(),
+            direct_secret_exprs: FastHashMap::default(),
             def_rev_deps: FastHashMap::default(),
             bind_rhss: Vec::new(),
             loop_defs: FastHashSet::default(),
-            ct_candidates: Vec::new(),
-            struct_field_tids: FastHashMap::default(),
             init_defs_by_loop: FastHashMap::default(),
             primed_binds: Vec::new(),
+            lambda_param_defs: FastHashSet::default(),
+            fn_infos: FastHashMap::default(),
+            lambda_infos: FastHashMap::default(),
+            def_lambdas: FastHashMap::default(),
+            call_sites: Vec::new(),
+            ct_candidates: Vec::new(),
+            struct_field_tids: FastHashMap::default(),
         }
     }
 }
 
+pub(super) fn or_secret_def(scan: &mut CryptoScan, def_id: DefId, mask: u64) {
+    let _ = or_secret_def_raw(&mut scan.secret_defs, def_id, mask);
+}
+
 /// Removes dead-branch entries inside `@cryptosafe` scopes whose controlling
-/// guard depends on secret-tainted data (`design/05-02 §2.5(4)`), and returns
+/// guard depends on protected secret data (`design/05-02 §2.5(4)`), and returns
 /// all `@cryptosafe` `Expr::ParBool` nodes whose live operands depend on secret
-/// data and must therefore lower to branch-free full-scan evaluation
-/// (`design/03-02 §2.6`).
+/// data and must lower to branch-free full-scan evaluation (`design/03-02 §2.6`).
 pub(super) fn unprune_cryptosafe_secret_branches(
     env: &TypeEnv,
     ast: &AstArena,
@@ -94,13 +133,14 @@ pub(super) fn unprune_cryptosafe_secret_branches(
     {
         return FastHashSet::default();
     }
-    propagate_secret_defs(ast, resolved, &mut scan);
-    let mut memo: DenseMap<u32, bool> = DenseMap::new();
+    propagate_secret_defs(&ctx, dead, &mut scan);
+
+    let mut memo: DenseMap<u32, u64> = DenseMap::new();
     dead.cryptosafe_exprs
-        .extend(scan.cryptosafe_exprs.iter().copied());
+        .extend(scan.cryptosafe_exprs.keys().copied());
     for &(site, scrut) in &scan.ct_candidates {
-        if scan.cryptosafe_exprs.contains(&site)
-            || expr_depends_on_secret(ast, resolved, &scan, scrut, &mut memo)
+        if scan.cryptosafe_exprs.contains_key(&site)
+            || expr_secret_mask(ast, resolved, &scan, scrut, &mut memo) != 0
         {
             dead.mark_constant_time_site(ast, site);
         }
@@ -110,11 +150,11 @@ pub(super) fn unprune_cryptosafe_secret_branches(
     }
     let mut to_unprune = Vec::new();
     for (&branch, entry) in &dead.entries {
-        if !scan.cryptosafe_exprs.contains(&branch) {
+        let Some(&cs_mask) = scan.cryptosafe_exprs.get(&branch) else {
             continue;
-        }
+        };
         if let Some(guard) = entry.guard_expr
-            && expr_depends_on_secret(ast, resolved, &scan, guard, &mut memo)
+            && (expr_secret_mask(ast, resolved, &scan, guard, &mut memo) & cs_mask) != 0
         {
             to_unprune.push(branch);
         }
@@ -130,18 +170,18 @@ fn collect_cryptosafe_full_scan_par_bools(
     resolved: &ResolvedUnit,
     scan: &CryptoScan,
     dead: &DeadBranchTable,
-    memo: &mut DenseMap<u32, bool>,
+    memo: &mut DenseMap<u32, u64>,
 ) -> FastHashSet<ExprId> {
     let mut full_scan = FastHashSet::default();
-    for &eid in &scan.cryptosafe_exprs {
+    for (&eid, &cs_mask) in &scan.cryptosafe_exprs {
         let Some(Expr::ParBool { operands, .. }) = ast.expr(eid) else {
             continue;
         };
-        // Non-secret compile-time constant folds remain statically folded.
         let non_secret_folded = operands.iter().any(|op| {
             dead.entries.get(op).is_some_and(|e| {
-                e.guard_expr
-                    .is_some_and(|g| !expr_depends_on_secret(ast, resolved, scan, g, memo))
+                e.guard_expr.is_some_and(|g| {
+                    (expr_secret_mask(ast, resolved, scan, g, memo) & cs_mask) == 0
+                })
             })
         });
         if non_secret_folded {
@@ -149,7 +189,7 @@ fn collect_cryptosafe_full_scan_par_bools(
         }
         if operands
             .iter()
-            .any(|&op| expr_depends_on_secret(ast, resolved, scan, op, memo))
+            .any(|&op| (expr_secret_mask(ast, resolved, scan, op, memo) & cs_mask) != 0)
         {
             full_scan.insert(eid);
         }
@@ -162,20 +202,21 @@ fn collect_cryptosafe_and_secrets(
     top_decls: &[DeclId],
     scan: &mut CryptoScan,
 ) {
-    super::cryptosafe_bind::index_struct_field_types(ctx, top_decls, scan);
-    let mut decl_work: Vec<(DeclId, bool, Option<ExprId>)> =
-        top_decls.iter().rev().map(|&d| (d, false, None)).collect();
-    let mut expr_work: Vec<(ExprId, bool, Option<ExprId>)> = Vec::new();
+    index_struct_field_types(ctx, scan);
+    let mut decl_work: Vec<(DeclId, u64, Option<ExprId>)> =
+        top_decls.iter().rev().map(|&d| (d, 0, None)).collect();
+    let mut expr_work: Vec<(ExprId, u64, Vec<ExprId>, Option<ExprId>)> = Vec::new();
     let mut kids: Vec<ExprId> = Vec::new();
     while !decl_work.is_empty() || !expr_work.is_empty() {
-        while let Some((did, in_cs, loop_id)) = decl_work.pop() {
-            scan_decl_crypto(ctx, did, in_cs, loop_id, scan, &mut expr_work);
+        while let Some((did, cs_mask, loop_id)) = decl_work.pop() {
+            scan_decl_crypto(ctx, did, cs_mask, loop_id, scan, &mut expr_work);
         }
-        while let Some((eid, in_cs, loop_id)) = expr_work.pop() {
+        while let Some((eid, cs_mask, pc_guards, loop_id)) = expr_work.pop() {
             scan_expr_crypto(
                 ctx,
                 eid,
-                in_cs,
+                cs_mask,
+                &pc_guards,
                 loop_id,
                 scan,
                 &mut decl_work,
@@ -184,12 +225,14 @@ fn collect_cryptosafe_and_secrets(
             );
         }
     }
-    for (lid, base_sym, type_is_secret, value) in std::mem::take(&mut scan.primed_binds) {
-        if let Some(&init_def) = scan.init_defs_by_loop.get(&(lid, base_sym)) {
-            if type_is_secret {
-                scan.secret_defs.insert(init_def);
+    for pb in std::mem::take(&mut scan.primed_binds) {
+        if let Some(&init_def) = scan.init_defs_by_loop.get(&(pb.loop_id, pb.base_sym)) {
+            if pb.type_mask != 0 {
+                or_secret_def(scan, init_def, pb.type_mask);
             }
-            scan.bind_rhss.push((init_def, value));
+            for src in pb.sources {
+                scan.bind_rhss.push((init_def, src));
+            }
         }
     }
 }
@@ -197,25 +240,25 @@ fn collect_cryptosafe_and_secrets(
 fn scan_decl_crypto(
     ctx: &CryptoCtx<'_>,
     mut did: DeclId,
-    mut in_cs: bool,
+    mut cs_mask: u64,
     loop_id: Option<ExprId>,
     scan: &mut CryptoScan,
-    expr_work: &mut Vec<(ExprId, bool, Option<ExprId>)>,
+    expr_work: &mut Vec<(ExprId, u64, Vec<ExprId>, Option<ExprId>)>,
 ) {
     while let Some(Decl::Annotated { annots, decl }) = ctx.ast.decl(did) {
-        if annots_have_name(annots, ctx.interner, "cryptosafe") {
-            in_cs = true;
-        }
-        if annots_have_secret(ctx.ast, annots, ctx.interner)
+        cs_mask |= annots_cryptosafe_mask(ctx.ast, annots, ctx.interner, scan);
+        let sm = annots_secret_mask(ctx.ast, annots, ctx.interner, scan);
+        if sm != 0
             && let Some(def_id) = ctx.resolved.decl_def(*decl)
         {
-            scan.secret_defs.insert(def_id);
+            or_secret_def(scan, def_id, sm);
         }
         did = *decl;
     }
     let Some(decl) = ctx.ast.decl(did) else {
         return;
     };
+    let is_method = matches!(decl, Decl::Method { .. });
     match decl {
         Decl::Function {
             params,
@@ -229,20 +272,16 @@ fn scan_decl_crypto(
             body,
             ..
         } => {
-            if let Some(rt) = ret_ty
-                && ast_type_has_secret(ctx, *rt, scan)
-                && let Some(def_id) = ctx.resolved.decl_def(did)
-            {
-                scan.secret_defs.insert(def_id);
-            }
-            scan_params_crypto(ctx, params, in_cs, scan, expr_work);
-            expr_work.push((*body, in_cs, None));
+            scan_callable_decl_crypto(
+                ctx, did, is_method, params, *ret_ty, *body, cs_mask, scan, expr_work,
+            );
         }
         Decl::Signature { ty, .. } => {
-            if ast_type_has_secret(ctx, *ty, scan)
+            let sm = ast_type_secret_mask(ctx, *ty, scan);
+            if sm != 0
                 && let Some(def_id) = ctx.resolved.decl_def(did)
             {
-                scan.secret_defs.insert(def_id);
+                or_secret_def(scan, def_id, sm);
             }
         }
         Decl::Bind {
@@ -255,16 +294,20 @@ fn scan_decl_crypto(
                 *value,
                 ctx.resolved.decl_def(did),
                 ctx.ast.decl_span(did),
+                &[],
                 loop_id,
                 scan,
             );
-            expr_work.push((*value, in_cs, loop_id));
+            expr_work.push((*value, cs_mask, Vec::new(), loop_id));
         }
-        Decl::Expr(e) | Decl::IndexedDef { value: e, .. } => expr_work.push((*e, in_cs, loop_id)),
+        Decl::Expr(e) | Decl::IndexedDef { value: e, .. } => {
+            expr_work.push((*e, cs_mask, Vec::new(), loop_id));
+        }
         Decl::Push { target, value } => {
-            expr_work.push((*value, in_cs, loop_id));
+            record_push_secret(ctx, target, *value, &[], loop_id, scan);
+            expr_work.push((*value, cs_mask, Vec::new(), loop_id));
             for &k in &target.keys {
-                expr_work.push((k, in_cs, loop_id));
+                expr_work.push((k, cs_mask, Vec::new(), loop_id));
             }
         }
         _ => {}
@@ -273,113 +316,139 @@ fn scan_decl_crypto(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal cryptosafe AST walker threads enclosing loop scope"
+    reason = "expression scanner tracks cryptosafe bitmask, branch guards, enclosing loop, and worklists"
 )]
 fn scan_expr_crypto(
     ctx: &CryptoCtx<'_>,
     eid: ExprId,
-    mut in_cs: bool,
+    mut cs_mask: u64,
+    pc_guards: &[ExprId],
     loop_id: Option<ExprId>,
     scan: &mut CryptoScan,
-    decl_work: &mut Vec<(DeclId, bool, Option<ExprId>)>,
-    expr_work: &mut Vec<(ExprId, bool, Option<ExprId>)>,
+    decl_work: &mut Vec<(DeclId, u64, Option<ExprId>)>,
+    expr_work: &mut Vec<(ExprId, u64, Vec<ExprId>, Option<ExprId>)>,
     kids: &mut Vec<ExprId>,
 ) {
     let Some(expr) = ctx.ast.expr(eid) else {
         return;
     };
-    if let Expr::WithFacet { facet, args, .. } = expr {
-        if ctx.interner.resolve(*facet) == Some("cryptosafe") {
-            in_cs = true;
-        }
-        if facet_call_is_secret(ctx.ast, *facet, args, ctx.interner) {
-            scan.direct_secret_exprs.insert(eid);
-        }
-    } else if let Expr::Annotated { annots, .. } = expr
-        && annots_have_name(annots, ctx.interner, "cryptosafe")
-    {
-        in_cs = true;
-    }
-    if in_cs {
-        scan.cryptosafe_exprs.insert(eid);
-    }
+    scan_expr_crypto_facets(ctx, eid, expr, &mut cs_mask, scan);
     match expr {
         Expr::Lambda { params, body } => {
-            scan_params_crypto(ctx, params, in_cs, scan, expr_work);
-            expr_work.push((*body, in_cs, None));
+            let pslots = scan_params_crypto(ctx, params, cs_mask, true, scan, expr_work);
+            scan.lambda_infos.insert(
+                eid,
+                CryptoFnInfo {
+                    is_method: false,
+                    params: pslots,
+                    body: *body,
+                    active_cs_mask: cs_mask,
+                },
+            );
+            expr_work.push((*body, cs_mask, Vec::new(), None));
         }
         Expr::Block { stmts, tail } => {
             if let Some(t) = tail {
-                expr_work.push((*t, in_cs, loop_id));
+                expr_work.push((*t, cs_mask, pc_guards.to_vec(), loop_id));
             }
             for &sid in stmts {
-                scan_stmt_crypto(ctx, sid, in_cs, loop_id, scan, decl_work, expr_work, kids);
-            }
-        }
-        Expr::Match { scrutinee, arms } => {
-            scan.ct_candidates.push((eid, *scrutinee));
-            for arm in arms {
-                collect_pat_secret_binds(ctx, arm.pat, *scrutinee, scan);
-            }
-        }
-        Expr::Is { expr: scrut, .. } => scan.ct_candidates.push((eid, *scrut)),
-        Expr::Binary {
-            op: BinOp::In | BinOp::NotIn,
-            lhs,
-            rhs,
-        } => scan.ct_candidates.extend([(eid, *lhs), (eid, *rhs)]),
-        Expr::MethodCall { receiver, args, .. } => {
-            if let [arg] = args.as_slice()
-                && let Some(v) = arg.value
-            {
-                scan.ct_candidates.extend([(eid, *receiver), (eid, v)]);
-            }
-        }
-        Expr::Else { expr: base, arms } => {
-            for arm in arms {
-                if let Some(pat) = arm.pat {
-                    collect_pat_secret_binds(ctx, pat, *base, scan);
-                }
-            }
-        }
-        Expr::For { gens, .. } => {
-            for g in gens {
-                record_bind_secret(
-                    ctx,
-                    &g.binders,
-                    None,
-                    g.iter,
-                    None,
-                    Some(g.span),
-                    loop_id,
-                    scan,
+                scan_stmt_crypto(
+                    ctx, sid, cs_mask, pc_guards, loop_id, scan, decl_work, expr_work, kids,
                 );
             }
         }
-        _ => {}
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            let mut next_g = pc_guards.to_vec();
+            next_g.push(*cond);
+            expr_work.push((*cond, cs_mask, pc_guards.to_vec(), loop_id));
+            expr_work.push((*then_branch, cs_mask, next_g.clone(), loop_id));
+            if let Some(eb) = else_branch {
+                expr_work.push((*eb, cs_mask, next_g, loop_id));
+            }
+        }
+        Expr::Loop { body, .. } => {
+            expr_work.push((*body, cs_mask, Vec::new(), Some(eid)));
+        }
+        _ => {
+            record_expr_crypto_sites(ctx, eid, expr, scan);
+            push_expr_crypto_children(expr, cs_mask, pc_guards, loop_id, expr_work, kids);
+        }
     }
-    if !matches!(expr, Expr::Lambda { .. } | Expr::Block { .. }) {
-        let child_loop = if matches!(expr, Expr::Loop { .. }) {
-            Some(eid)
-        } else {
-            loop_id
-        };
-        push_non_block_flagged(expr, in_cs, child_loop, expr_work, kids);
+}
+
+fn scan_expr_crypto_facets(
+    ctx: &CryptoCtx<'_>,
+    eid: ExprId,
+    expr: &Expr,
+    cs_mask: &mut u64,
+    scan: &mut CryptoScan,
+) {
+    if let Expr::WithFacet { facet, args, .. } = expr {
+        if ctx.interner.resolve(*facet) == Some("cryptosafe") {
+            *cs_mask |= cryptosafe_call_mask(ctx.ast, args, ctx.interner, scan);
+        }
+        let sm = facet_call_secret_mask(ctx.ast, *facet, args, ctx.interner, scan);
+        if sm != 0 {
+            *scan.direct_secret_exprs.entry(eid).or_insert(0) |= sm;
+        }
+    } else if let Expr::Annotated { annots, .. } = expr {
+        *cs_mask |= annots_cryptosafe_mask(ctx.ast, annots, ctx.interner, scan);
+    }
+    if *cs_mask != 0 {
+        *scan.cryptosafe_exprs.entry(eid).or_insert(0) |= *cs_mask;
+    }
+    if matches!(
+        expr,
+        Expr::Call { .. }
+            | Expr::MethodCall { .. }
+            | Expr::MutMethodCall { .. }
+            | Expr::InfixCall { .. }
+    ) {
+        scan.call_sites.push(eid);
+    }
+}
+
+fn push_expr_crypto_children(
+    expr: &Expr,
+    cs_mask: u64,
+    pc_guards: &[ExprId],
+    loop_id: Option<ExprId>,
+    expr_work: &mut Vec<(ExprId, u64, Vec<ExprId>, Option<ExprId>)>,
+    kids: &mut Vec<ExprId>,
+) {
+    kids.clear();
+    push_non_block_children(expr, kids);
+    for &k in kids.iter() {
+        let mut next_g = pc_guards.to_vec();
+        if let Expr::Match { scrutinee, .. }
+        | Expr::Else {
+            expr: scrutinee, ..
+        } = expr
+            && k != *scrutinee
+        {
+            next_g.push(*scrutinee);
+        }
+        expr_work.push((k, cs_mask, next_g, loop_id));
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal cryptosafe AST walker threads enclosing loop scope"
+    reason = "statement scanner tracks cryptosafe bitmask, branch guards, enclosing loop, and worklists"
 )]
 fn scan_stmt_crypto(
     ctx: &CryptoCtx<'_>,
     sid: StmtId,
-    in_cs: bool,
+    cs_mask: u64,
+    pc_guards: &[ExprId],
     loop_id: Option<ExprId>,
     scan: &mut CryptoScan,
-    decl_work: &mut Vec<(DeclId, bool, Option<ExprId>)>,
-    expr_work: &mut Vec<(ExprId, bool, Option<ExprId>)>,
+    decl_work: &mut Vec<(DeclId, u64, Option<ExprId>)>,
+    expr_work: &mut Vec<(ExprId, u64, Vec<ExprId>, Option<ExprId>)>,
     kids: &mut Vec<ExprId>,
 ) {
     match ctx.ast.stmt(sid) {
@@ -392,108 +461,25 @@ fn scan_stmt_crypto(
             *value,
             None,
             ctx.ast.stmt_span(sid),
+            pc_guards,
             loop_id,
             scan,
         ),
+        Some(Stmt::Push { target, value }) => {
+            record_push_secret(ctx, target, *value, pc_guards, loop_id, scan);
+        }
         Some(Stmt::Initial { target, value, .. }) => {
-            let sp = ctx.ast.stmt_span(sid);
-            record_init_secret(ctx, target, *value, sp, loop_id, scan);
-            if let Some(span) = sp {
-                let syms: &[zed_intern::SymId] = match target {
-                    InitTarget::Typed { name, .. } | InitTarget::Indexed { name, .. } => {
-                        std::slice::from_ref(name)
-                    }
-                    InitTarget::Names(syms) => syms,
-                    InitTarget::FrameBoundary { .. } => &[],
-                };
-                for &s in syms {
-                    if let Some(d) = ctx.env.binder_def(s, span) {
-                        scan.loop_defs.insert(d);
-                    }
-                }
-            }
+            record_init_secret(ctx, target, *value, ctx.ast.stmt_span(sid), loop_id, scan);
         }
         _ => {}
     }
     if let Some(Stmt::Decl(did)) = ctx.ast.stmt(sid) {
-        decl_work.push((*did, in_cs, loop_id));
+        decl_work.push((*did, cs_mask, loop_id));
     } else {
         kids.clear();
         push_stmt_body_exprs(ctx.ast, sid, kids);
         for &k in kids.iter() {
-            expr_work.push((k, in_cs, loop_id));
+            expr_work.push((k, cs_mask, pc_guards.to_vec(), loop_id));
         }
-    }
-}
-
-fn push_non_block_flagged(
-    expr: &Expr,
-    in_cs: bool,
-    loop_id: Option<ExprId>,
-    expr_work: &mut Vec<(ExprId, bool, Option<ExprId>)>,
-    kids: &mut Vec<ExprId>,
-) {
-    kids.clear();
-    push_non_block_children(expr, kids);
-    for &k in kids.iter() {
-        expr_work.push((k, in_cs, loop_id));
-    }
-}
-
-fn expr_depends_on_secret(
-    ast: &AstArena,
-    resolved: &ResolvedUnit,
-    scan: &CryptoScan,
-    root: ExprId,
-    memo: &mut DenseMap<u32, bool>,
-) -> bool {
-    let mut stack = vec![(root, false)];
-    let mut kids = Vec::new();
-    while let Some((eid, expanded)) = stack.pop() {
-        if !expanded {
-            if memo.contains_key(eid.0) {
-                continue;
-            }
-            stack.push((eid, true));
-            kids.clear();
-            push_non_lambda_children(ast, eid, &mut kids);
-            for &k in &kids {
-                stack.push((k, false));
-            }
-            continue;
-        }
-        let mut is_sec = scan.direct_secret_exprs.contains(&eid);
-        if !is_sec
-            && let Some(Resolution::Single(def_id)) = resolved.expr_resolution(eid)
-            && scan.secret_defs.contains(def_id)
-        {
-            is_sec = true;
-        }
-        if !is_sec {
-            kids.clear();
-            push_non_lambda_children(ast, eid, &mut kids);
-            is_sec = kids.iter().any(|k| memo.get(k.0).copied().unwrap_or(false));
-        }
-        let _ = memo.insert(eid.0, is_sec);
-    }
-    memo.get(root.0).copied().unwrap_or(false)
-}
-
-fn push_non_lambda_children(ast: &AstArena, eid: ExprId, out: &mut Vec<ExprId>) {
-    let Some(expr) = ast.expr(eid) else {
-        return;
-    };
-    if matches!(expr, Expr::Lambda { .. }) {
-        return;
-    }
-    if let Expr::Block { stmts, tail } = expr {
-        if let Some(t) = tail {
-            out.push(*t);
-        }
-        for &sid in stmts {
-            push_stmt_body_exprs(ast, sid, out);
-        }
-    } else {
-        push_non_block_children(expr, out);
     }
 }

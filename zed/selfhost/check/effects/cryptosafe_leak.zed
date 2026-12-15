@@ -5,9 +5,11 @@
 
 import check.effects.cryptosafe_bind.{CryptoCtx, CryptoScan, crypto_scan_new};
 
-import check.effects.cryptosafe_prop.{propagate_secret_defs};
+import check.effects.cryptosafe_callee.{propagate_secret_defs};
 
-import check.effects.cryptosafe_scan.{collect_cryptosafe_and_secrets, expr_depends_on_secret};
+import check.effects.cryptosafe_prop.{expr_secret_mask};
+
+import check.effects.cryptosafe_scan.{collect_cryptosafe_and_secrets};
 
 import check.effects.dead_types.{DeadBranchTable, dead_is_branch_dead};
 
@@ -32,7 +34,7 @@ E_CRYPTOSAFE_SECRET_LOOP = "E_CRYPTOSAFE_SECRET_LOOP";
 /// Recorded secret leak site `(code, span, message)`.
 local struct LeakSite { code: Utf8String, span: Span, msg: Utf8String }
 
-/// Collects secret-dependent index and `while` leaks across all live `@cryptosafe` expressions (`$O(|AST|)`).
+/// Collects secret-dependent index and `while` leaks across all live `@cryptosafe` expressions.
 local collect_leaks(
   ast: AstArena,
   resolved: ResolvedView,
@@ -41,14 +43,15 @@ local collect_leaks(
 ) -> [LeakSite] {
   n = arena_expr_count(ast);
   loop raw {
-    initial memo: Map(int, bool) = Map();
+    initial memo: Map(int, int) = Map();
     initial .out: [LeakSite] = [];
     while raw < n;
-    if scan.cryptosafe_exprs.contains(raw) && !dead_is_branch_dead(dead, raw) {
+    cs_mask = scan.cryptosafe_exprs.get(raw) else #notFound -> 0;
+    if cs_mask != 0 && !dead_is_branch_dead(dead, raw) {
       (memo', out') = match arena_expr(ast, raw) {
         #index(ix) -> {
-          dep = expr_depends_on_secret(ast, resolved, scan, ix.index, memo);
-          out1 = if dep.depends {
+          dep = expr_secret_mask(ast, resolved, scan, ix.index, memo);
+          out1 = if bitAnd(dep.mask, cs_mask) != 0 {
             sp = match arena_expr_span(ast, ix.index) { #none -> span_synthetic(), s -> s };
             out.push(
               LeakSite(
@@ -71,8 +74,8 @@ local collect_leaks(
             (mm', oo') = match cond_opt {
               #none -> (mm, oo),
               cond -> if !dead_is_branch_dead(dead, cond) {
-                dep = expr_depends_on_secret(ast, resolved, scan, cond, mm);
-                oo1 = if dep.depends {
+                dep = expr_secret_mask(ast, resolved, scan, cond, mm);
+                oo1 = if bitAnd(dep.mask, cs_mask) != 0 {
                   sp = match arena_stmt_span(ast, sid) { #none -> span_synthetic(), s -> s };
                   oo.push(
                     LeakSite(
@@ -96,17 +99,6 @@ local collect_leaks(
 }
 
 /// Emits `E_CRYPTOSAFE_SECRET_INDEX` and `E_CRYPTOSAFE_SECRET_LOOP` for live `@cryptosafe` leaks.
-///
-/// ## Params
-/// - [env]: Active `CheckEnv`.
-/// - [dead]: Finalized `DeadBranchTable`.
-/// - [ast]: Owning `AstArena`.
-/// - [top_decls]: Unit top-level declarations.
-/// - [resolved]: Unit `ResolvedView`.
-/// - [interner]: Shared `StringInterner`.
-///
-/// ## Returns
-/// Updated `CheckEnv`.
 check_cryptosafe_secret_leaks(
   env: CheckEnv,
   dead: DeadBranchTable,
@@ -118,7 +110,7 @@ check_cryptosafe_secret_leaks(
   ctx = CryptoCtx(env:, ast:, resolved:, interner:);
   scan0 = collect_cryptosafe_and_secrets(ctx, top_decls, crypto_scan_new());
   if scan0.cryptosafe_exprs.len == 0 { env } else {
-    scan1 = propagate_secret_defs(ast, resolved, scan0);
+    scan1 = propagate_secret_defs(ctx, dead, scan0);
     found = collect_leaks(ast, resolved, dead, scan1);
     note = "`@cryptosafe` code must not let a secret choose a memory address or a loop trip count"
       ++ " (`design/04-04 §7.3`)";
