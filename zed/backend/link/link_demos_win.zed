@@ -3,7 +3,7 @@
 //!
 //! Pure module (`PortCaps = []`).
 
-import link_bytes.{push_u64};
+import link_bytes.{gb, push_u64};
 
 import link_demos.{add_common_data, words_le};
 
@@ -43,20 +43,42 @@ import unit_image.{
 /// ## Params
 /// - [img]: Image under construction.
 local add_windows_imports(img: UnitImage) -> UnitImage {
-  k = ui_add_import(
-    ui_add_import(ui_add_import(img, LIB_KERNEL32, "GetStdHandle", 0), LIB_KERNEL32, "WriteFile", 0),
-    LIB_KERNEL32,
+  libs = [LIB_KERNEL32, LIB_KERNEL32, LIB_KERNEL32, LIB_WS2_32, LIB_BCRYPT, LIB_NTDLL, LIB_KERNEL32];
+  names = [
+    "GetStdHandle",
+    "WriteFile",
     "ExitProcess",
-    0,
-  );
-  o = ui_add_import(
-    ui_add_import(ui_add_import(k, LIB_WS2_32, "WSAStartup", 0), LIB_BCRYPT, "BCryptGenRandom", 0),
-    LIB_NTDLL,
+    "WSAStartup",
+    "BCryptGenRandom",
     "RtlGetVersion",
-    0,
-  );
-  ui_add_import(o, LIB_KERNEL32, "Sleep", 0)
+    "Sleep",
+  ];
+  loop i {
+    initial .cur = img;
+    while i < libs.len;
+    cur' = ui_add_import(cur, gb(libs, i), names[i] else #outOfBounds -> "", 0);
+  }.cur
 }
+
+/// Appends a flat stride-6 relocation table `[atom, off, kind, tgt, tgt_kind, addend, ...]` onto [img].
+///
+/// ## Params
+/// - [img]: Image under construction.
+/// - [rs]: Flat relocation descriptors.
+local add_relocs(img: UnitImage, rs: [int]) -> UnitImage = loop i {
+  initial .cur = img;
+  while i * 6 + 5 < rs.len;
+  b = i * 6;
+  cur' = ui_add_reloc(
+    cur,
+    gb(rs, b),
+    gb(rs, b + 1),
+    gb(rs, b + 2),
+    gb(rs, b + 3),
+    gb(rs, b + 4),
+    gb(rs, b + 5),
+  );
+}.cur;
 
 /// `x86_64-windows` program: `GetStdHandle` + `WriteFile` via `call [rip + IAT]`, `ExitProcess` via a thunk.
 demo_x64_windows() -> UnitImage {
@@ -203,44 +225,83 @@ demo_x64_windows() -> UnitImage {
     0,
   );
   i3 = ui_add_atom(i2, "unused_fn", SEC_TEXT, [255, 21, 0, 0, 0, 0, 195], 16, 0);
-  r0 = ui_add_reloc(
-    ui_add_reloc(i3, 0, 15, R_X64_PC32, 0, TGT_IMPORT, -4),
-    0,
-    25,
-    R_X64_PC32,
-    1,
-    TGT_ATOM,
-    -4,
+  r5 = add_relocs(
+    i3,
+    [
+      0,
+      15,
+      R_X64_PC32,
+      0,
+      TGT_IMPORT,
+      -4,
+      0,
+      25,
+      R_X64_PC32,
+      1,
+      TGT_ATOM,
+      -4,
+      0,
+      32,
+      R_X64_GOTPCREL,
+      2,
+      TGT_ATOM,
+      -4,
+      0,
+      55,
+      R_X64_PC32,
+      1,
+      TGT_IMPORT,
+      -4,
+      0,
+      62,
+      R_X64_PC32,
+      3,
+      TGT_ATOM,
+      -4,
+      0,
+      69,
+      R_X64_PC32,
+      1,
+      TGT_ATOM,
+      -4,
+      0,
+      90,
+      R_X64_PLT32,
+      2,
+      TGT_IMPORT,
+      -4,
+      5,
+      6,
+      R_X64_PC32,
+      3,
+      TGT_IMPORT,
+      -4,
+      5,
+      12,
+      R_X64_PC32,
+      4,
+      TGT_IMPORT,
+      -4,
+      5,
+      18,
+      R_X64_PC32,
+      5,
+      TGT_IMPORT,
+      -4,
+      6,
+      0,
+      R_X64_ABS64,
+      5,
+      TGT_ATOM,
+      0,
+      7,
+      2,
+      R_X64_PC32,
+      6,
+      TGT_IMPORT,
+      -4,
+    ],
   );
-  r1 = ui_add_reloc(
-    ui_add_reloc(r0, 0, 32, R_X64_GOTPCREL, 2, TGT_ATOM, -4),
-    0,
-    55,
-    R_X64_PC32,
-    1,
-    TGT_IMPORT,
-    -4,
-  );
-  r2 = ui_add_reloc(ui_add_reloc(r1, 0, 62, R_X64_PC32, 3, TGT_ATOM, -4), 0, 69, R_X64_PC32, 1, TGT_ATOM, -4);
-  r3 = ui_add_reloc(
-    ui_add_reloc(r2, 0, 90, R_X64_PLT32, 2, TGT_IMPORT, -4),
-    5,
-    6,
-    R_X64_PC32,
-    3,
-    TGT_IMPORT,
-    -4,
-  );
-  r4 = ui_add_reloc(
-    ui_add_reloc(r3, 5, 12, R_X64_PC32, 4, TGT_IMPORT, -4),
-    5,
-    18,
-    R_X64_PC32,
-    5,
-    TGT_IMPORT,
-    -4,
-  );
-  r5 = ui_add_reloc(ui_add_reloc(r4, 6, 0, R_X64_ABS64, 5, TGT_ATOM, 0), 7, 2, R_X64_PC32, 6, TGT_IMPORT, -4);
   ui_set_entry(ui_add_root(ui_add_unwind(ui_add_unwind(r5, 0, 8, 48, 1), 5, 4, 40, 0), 6), 0)
 }
 

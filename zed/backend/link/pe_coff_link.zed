@@ -363,7 +363,27 @@ local pe_plan(img: UnitImage, gc: GcResult) -> PeLayout | #linkError {
 /// - [rva]: `VirtualAddress`.
 /// - [raw_size]: `SizeOfRawData`.
 /// - [raw_off]: `PointerToRawData`.
-/// - [flags]: `Characteristics`.
+/// - [flags]: `Characteristics`. Appends 16-bit little-endian words onto [buf].
+local push_u16s(buf: [int], xs: [int]) -> [int] = loop i {
+  initial .o = buf;
+  while i < xs.len;
+  o' = push_u16(o, gb(xs, i));
+}.o;
+
+/// Appends 32-bit little-endian words onto [buf].
+local push_u32s(buf: [int], xs: [int]) -> [int] = loop i {
+  initial .o = buf;
+  while i < xs.len;
+  o' = push_u32(o, gb(xs, i));
+}.o;
+
+/// Appends 64-bit little-endian words onto [buf].
+local push_u64s(buf: [int], xs: [int]) -> [int] = loop i {
+  initial .o = buf;
+  while i < xs.len;
+  o' = push_u64(o, gb(xs, i));
+}.o;
+
 local pe_shdr(
   buf: [int],
   name: Utf8String,
@@ -372,10 +392,7 @@ local pe_shdr(
   raw_size: int,
   raw_off: int,
   flags: int,
-) -> [int] {
-  b0 = push_u32(push_u32(push_u32(push_u32(push_fixed_str(buf, name, 8), vsize), rva), raw_size), raw_off);
-  push_u32(push_u32(push_u32(push_u32(b0, 0), 0), 0), flags)
-}
+) -> [int] = push_u32s(push_fixed_str(buf, name, 8), [vsize, rva, raw_size, raw_off, 0, 0, 0, flags]);
 
 /// Serializes a planned layout and patches the PE checksum.
 ///
@@ -396,43 +413,31 @@ local pe_emit(l: PeLayout) -> [int] {
   vs = [vsize(l.text.len), vsize(l.rdata.len), vsize(l.pdata.len), vsize(l.data_vsize), vsize(l.reloc.len)];
   image_size = align_up(gb(l.rvas, 4) + gb(vs, 4), PE_SECT_ALIGN);
   // DOS header (`MZ`, `e_lfanew = 0x80`) + classic 64-byte real-mode stub.
-  dos0 = pad_len(push_u16(push_u16(push_u16(push_u16(push_u16([77, 90], 144), 3), 0), 4), 0), 60);
+  dos0 = pad_len(push_u16s([77, 90], [144, 3, 0, 4, 0]), 60);
   stub = [14, 31, 186, 14, 0, 180, 9, 205, 33, 184, 1, 76, 205, 33];
   dos = pad_len(
     push_str(append(push_u32(dos0, 128), stub), "This program cannot be run in DOS mode.\r\r\n$"),
     128,
   );
   coff = push_u16(
-    push_u32(
-      push_u32(
-        push_u32(push_u16(push_u16(append(dos, [80, 69, 0, 0]), if l.a64 then 43620 else 34404), 5), 0),
-        0,
-      ),
-      0,
-    ),
+    push_u32s(push_u16s(append(dos, [80, 69, 0, 0]), [if l.a64 then 43620 else 34404, 5]), [0, 0, 0]),
     240,
   );
-  opt0 = push_u32(
-    push_u32(
-      push_u32(push_u16(push_u16(coff, 34), 523).push(14).push(0), gb(raw.sizes, 0)),
+  opt0 = push_u32s(
+    push_u16s(coff, [34, 523]).push(14).push(0),
+    [
+      gb(raw.sizes, 0),
       gb(raw.sizes, 1) + gb(raw.sizes, 2) + gb(raw.sizes, 3) + gb(raw.sizes, 4),
-    ),
-    0,
+      0,
+      l.entry_rva,
+      PE_SECT_ALIGN,
+    ],
   );
-  opt1 = push_u32(
-    push_u32(push_u64(push_u32(push_u32(opt0, l.entry_rva), PE_SECT_ALIGN), PE_BASE), PE_SECT_ALIGN),
-    PE_FILE_ALIGN,
-  );
+  opt1 = push_u32s(push_u64(opt0, PE_BASE), [PE_SECT_ALIGN, PE_FILE_ALIGN]);
   sub_minor = if l.a64 then 2 else 0;
-  opt2 = push_u16(push_u16(push_u16(push_u16(push_u16(push_u16(opt1, 6), sub_minor), 0), 0), 6), sub_minor);
-  opt3 = push_u16(
-    push_u16(push_u32(push_u32(push_u32(push_u32(opt2, 0), image_size), PE_HEADERS), 0), 3),
-    33120,
-  );
-  opt4 = push_u32(
-    push_u32(push_u64(push_u64(push_u64(push_u64(opt3, 1048576), 4096), 1048576), 4096), 0),
-    16,
-  );
+  opt2 = push_u16s(opt1, [6, sub_minor, 0, 0, 6, sub_minor]);
+  opt3 = push_u16s(push_u32s(opt2, [0, image_size, PE_HEADERS, 0]), [3, 33120]);
+  opt4 = push_u32s(push_u64s(opt3, [1048576, 4096, 1048576, 4096]), [0, 16]);
   dirs = loop d {
     initial .o = opt4;
     while d < 16;
