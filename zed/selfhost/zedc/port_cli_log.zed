@@ -9,6 +9,52 @@ import zedc.commands.{PortCaps, default_cli_caps, default_stack_limit};
 
 import zedc.core.text.{parse_uint_dec};
 
+/// Nanoseconds per millisecond for `--max-wall-ms` conversion.
+local NS_PER_MS = 1000000;
+
+/// Number of bytes in a little-endian `u64` wire field.
+local U64_BYTES = 8;
+
+/// Bit width of one unsigned byte.
+local BITS_PER_BYTE = 8;
+
+/// Unsigned byte bitmask (`0xFF`).
+local BYTE_MASK = 0xFF;
+
+/// FNV-1a 64-bit prime multiplier (`0x0000_0100_0000_01B3`).
+local FNV1A_PRIME = 0x0000_0100_0000_01B3;
+
+/// Auto-total map of `ZEDRLOG` event wire tags and SplitMix64 shift/frame constants.
+local RLOG_TAG = {
+  #clockNow -> 3,
+  #stdoutWrite -> 4,
+  #stderrWrite -> 5,
+  #fileWrite -> 6,
+  #waveBoundary -> 11,
+  #smShift1 -> 30,
+  #smShift2 -> 27,
+  #smShift3 -> 31,
+  #v3MinBytes -> 25,
+};
+
+/// Returns the 64-bit unsigned bitmask (`2^64 - 1`, exceeds `i64::MAX`).
+local u64_mask() -> int = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Returns the FNV-1a 64-bit offset basis (`0xCBF2_9CE4_8422_2325`).
+local fnv1a_offset() -> int = 0xCBF2_9CE4_8422_2325;
+
+/// Returns the first SplitMix64 mixing multiplier (`0xBF58_476D_1CE4_E5B9`).
+local splitmix_mul1() -> int = 0xBF58_476D_1CE4_E5B9;
+
+/// Returns the second SplitMix64 mixing multiplier (`0x94D0_49BB_1331_11EB`).
+local splitmix_mul2() -> int = 0x94D0_49BB_1331_11EB;
+
+/// Returns the 8-byte ASCII header `"ZEDRLOG2"`.
+local zedrlog2_magic() -> [int] = [90, 69, 68, 82, 76, 79, 71, 50];
+
+/// Returns the 8-byte ASCII header `"ZEDRLOG3"`.
+local zedrlog3_magic() -> [int] = [90, 69, 68, 82, 76, 79, 71, 51];
+
 /// Optional port test-double, replay, and resource-limit flags for `zedc run`.
 ///
 /// Mirrors `port_cli::RunPortArgs`.
@@ -144,7 +190,7 @@ derive_manifest_runtime_policy(options: [Utf8String]) -> RuntimePolicy {
 resolve_run_policy(base_policy: RuntimePolicy, stack_limit: int, port: RunPortArgs) -> RuntimePolicy {
   l0 = base_policy.main_limits;
   l1 = match port.max_steps { #none -> l0, steps -> l0 with { max_steps = steps } };
-  l2 = match port.max_wall_ms { #none -> l1, ms -> l1 with { max_wall_ns = ms * 1000000 } };
+  l2 = match port.max_wall_ms { #none -> l1, ms -> l1 with { max_wall_ns = ms * NS_PER_MS } };
   l3 = match port.max_heap_bytes { #none -> l2, b -> l2 with { max_heap_bytes = b } };
   no_manifest_stack = match l3.max_stack_depth { #none -> true, _ -> false };
   l4 = if stack_limit != default_stack_limit() || no_manifest_stack {
@@ -240,11 +286,11 @@ replay_log_new() -> ReplayLog = ReplayLog(initial_monotonic_ns: #none, events: [
 /// Appends an unsigned 64-bit integer [val] as 8 little-endian bytes onto [dst].
 local push_u64_le(dst: [int], val: int) -> [int] {
   loop i {
-    initial cur = bitAnd(val, 0xFFFF_FFFF_FFFF_FFFF);
+    initial cur = bitAnd(val, u64_mask());
     initial .out = dst;
-    while i < 8;
-    out' = out.push(bitAnd(cur, 0xFF));
-    cur' = shr(cur, 8);
+    while i < U64_BYTES;
+    out' = out.push(bitAnd(cur, BYTE_MASK));
+    cur' = shr(cur, BITS_PER_BYTE);
   }.out
 }
 
@@ -253,7 +299,7 @@ local push_byte_slice(dst: [int], src: [int]) -> [int] {
   loop i {
     initial .out = dst;
     while i < src.len;
-    out' = out.push(bitAnd(src[i] else #outOfBounds -> 0, 0xFF));
+    out' = out.push(bitAnd(src[i] else #outOfBounds -> 0, BYTE_MASK));
   }.out
 }
 
@@ -265,7 +311,7 @@ local push_len_str(dst: [int], text: Utf8String) -> [int] {
   loop i {
     initial .out = d1;
     while i < n;
-    out' = out.push(bitAnd(bs[i] else #outOfBounds -> 0, 0xFF));
+    out' = out.push(bitAnd(bs[i] else #outOfBounds -> 0, BYTE_MASK));
   }.out
 }
 
@@ -282,12 +328,12 @@ local encode_replay_event(dst: [int], ev: ReplayEvent) -> [int] = match ev {
     d1 = push_len_str(dst.push(2), path);
     match content { #none -> d1.push(0), bs -> push_len_bytes(d1.push(1), bs) }
   },
-  #evClockNow(wall_ns, mono_ns) -> push_u64_le(push_u64_le(dst.push(3), wall_ns), mono_ns),
-  #evStdoutWrite(bs) -> push_len_bytes(dst.push(4), bs),
-  #evStderrWrite(bs) -> push_len_bytes(dst.push(5), bs),
-  #evFileWrite(path, bs) -> push_len_bytes(push_len_str(dst.push(6), path), bs),
+  #evClockNow(wall_ns, mono_ns) -> push_u64_le(push_u64_le(dst.push(RLOG_TAG[#clockNow]), wall_ns), mono_ns),
+  #evStdoutWrite(bs) -> push_len_bytes(dst.push(RLOG_TAG[#stdoutWrite]), bs),
+  #evStderrWrite(bs) -> push_len_bytes(dst.push(RLOG_TAG[#stderrWrite]), bs),
+  #evFileWrite(path, bs) -> push_len_bytes(push_len_str(dst.push(RLOG_TAG[#fileWrite]), path), bs),
   #evWaveBoundary(stamp, digest) -> {
-    d1 = push_u64_le(dst.push(11), stamp.wave_epoch);
+    d1 = push_u64_le(dst.push(RLOG_TAG[#waveBoundary]), stamp.wave_epoch);
     push_u64_le(push_u64_le(d1, stamp.arrival_seq), digest)
   },
 };
@@ -300,16 +346,16 @@ local encode_replay_event(dst: [int], ev: ReplayEvent) -> [int] = match ev {
 /// ## Returns
 /// Unsigned 64-bit checksum integer in `0..=0xFFFF_FFFF_FFFF_FFFF`.
 zedrlog3_checksum(bytes: [int]) -> int {
-  mask = 0xFFFF_FFFF_FFFF_FFFF;
+  mask = u64_mask();
   h0 = loop i {
-    initial .h = 0xCBF2_9CE4_8422_2325;
+    initial .h = fnv1a_offset();
     while i < bytes.len;
-    b = bitAnd(bytes[i] else #outOfBounds -> 0, 0xFF);
-    h' = bitAnd(bitXor(h, b) * 0x0000_0100_0000_01B3, mask);
+    b = bitAnd(bytes[i] else #outOfBounds -> 0, BYTE_MASK);
+    h' = bitAnd(bitXor(h, b) * FNV1A_PRIME, mask);
   }.h;
-  h1 = bitAnd(bitXor(h0, shr(h0, 30)) * 0xBF58_476D_1CE4_E5B9, mask);
-  h2 = bitAnd(bitXor(h1, shr(h1, 27)) * 0x94D0_49BB_1331_11EB, mask);
-  bitAnd(bitXor(h2, shr(h2, 31)), mask)
+  h1 = bitAnd(bitXor(h0, shr(h0, RLOG_TAG[#smShift1])) * splitmix_mul1(), mask);
+  h2 = bitAnd(bitXor(h1, shr(h1, RLOG_TAG[#smShift2])) * splitmix_mul2(), mask);
+  bitAnd(bitXor(h2, shr(h2, RLOG_TAG[#smShift3])), mask)
 }
 
 /// Returns `true` iff [log] contains any V3 wave-boundary event requiring `ZEDRLOG3` framing.
@@ -347,7 +393,7 @@ local encode_replay_with_header(log: ReplayLog, header: [int], append_checksum: 
 ///
 /// ## Returns
 /// Encoded `ZEDRLOG3` byte array (`0..=255`).
-encode_v3(log: ReplayLog) -> [int] = encode_replay_with_header(log, [90, 69, 68, 82, 76, 79, 71, 51], true);
+encode_v3(log: ReplayLog) -> [int] = encode_replay_with_header(log, zedrlog3_magic(), true);
 
 /// Serializes [log] using `ZEDRLOG3` when V3 events are present, else `ZEDRLOG2` (`ReplayLog::encode`).
 ///
@@ -357,7 +403,7 @@ encode_v3(log: ReplayLog) -> [int] = encode_replay_with_header(log, [90, 69, 68,
 /// ## Returns
 /// Encoded `ZEDRLOG2` or `ZEDRLOG3` byte array.
 encode_replay_log(log: ReplayLog) -> [int] = if replay_log_requires_v3(log) { encode_v3(log) } else {
-  encode_replay_with_header(log, [90, 69, 68, 82, 76, 79, 71, 50], false)
+  encode_replay_with_header(log, zedrlog2_magic(), false)
 };
 
 /// Verifies the `ZEDRLOG3` magic header and trailing 64-bit integrity checksum of [raw].
@@ -368,21 +414,21 @@ encode_replay_log(log: ReplayLog) -> [int] = if replay_log_requires_v3(log) { en
 /// ## Returns
 /// `true` iff header matches `ZEDRLOG3` and the checksum matches bit-for-bit.
 verify_v3_frame(raw: [int]) -> bool {
-  if raw.len < 25 { false } else {
-    magic = [90, 69, 68, 82, 76, 79, 71, 51];
+  if raw.len < RLOG_TAG[#v3MinBytes] { false } else {
+    magic = zedrlog3_magic();
     hdr_ok = loop i {
       initial .ok = true;
-      while i < 8 && ok;
+      while i < U64_BYTES && ok;
       ok' = (raw[i] else #outOfBounds -> -1) == (magic[i] else #outOfBounds -> -2);
     }.ok;
     if !hdr_ok { false } else {
-      body_len = raw.len - 8;
+      body_len = raw.len - U64_BYTES;
       prefix = raw.slice(0, body_len);
       stored = loop i {
         initial .acc = 0;
-        while i < 8;
-        b = bitAnd(raw[body_len + i] else #outOfBounds -> 0, 0xFF);
-        acc' = bitOr(acc, shl(b, i * 8));
+        while i < U64_BYTES;
+        b = bitAnd(raw[body_len + i] else #outOfBounds -> 0, BYTE_MASK);
+        acc' = bitOr(acc, shl(b, i * BITS_PER_BYTE));
       }.acc;
       stored == zedrlog3_checksum(prefix)
     }

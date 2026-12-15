@@ -4,27 +4,55 @@
 //! byte-slice hexadecimal encoding, and HTML taint sanitization built on Zed's string and bitwise-narrowing
 //! primitives (`from_codepoint`, `shr`, `bitAnd`).
 
+/// Base-10 decimal radix.
+local DEC_RADIX = 10;
+
+/// ASCII code point for `'0'`.
+local ASCII_DIGIT_ZERO = 48;
+
+/// Offset mapping hex nibble `10..=15` to lowercase ASCII `'a'..'f'` (`97 - 10`).
+local ASCII_HEX_LOWER_OFFSET = 87;
+
+/// Offset mapping hex nibble `10..=15` to uppercase ASCII `'A'..'F'` (`65 - 10`).
+local ASCII_HEX_UPPER_OFFSET = 55;
+
+/// Bit shift to extract the upper 4-bit nibble of a byte.
+local NIBBLE_SHIFT = 4;
+
+/// Bit mask for the lower 4-bit nibble of a byte (`0x0F`).
+local NIBBLE_MASK = 15;
+
+/// Maximum signed 64-bit integer (`2^63 - 1`), used to detect `i64::MIN` without overflow.
+local I64_MAX_VAL = 9223372036854775807;
+
 /// Maps 4-bit nibble [n] (`0..=15`) to its lowercase ASCII hex digit (`"0"`..`"f"`).
-hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
+hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(
+  if n < DEC_RADIX then ASCII_DIGIT_ZERO + n else ASCII_HEX_LOWER_OFFSET + n,
+);
 
 /// Maps 4-bit nibble [n] (`0..=15`) to its uppercase ASCII hex digit (`"0"`..`"F"`).
-hex_nibble_upper(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 55 + n);
+hex_nibble_upper(n: int[0..=15]) -> Utf8String = from_codepoint(
+  if n < DEC_RADIX then ASCII_DIGIT_ZERO + n else ASCII_HEX_UPPER_OFFSET + n,
+);
 
 /// Maps base-10 digit [d] (`0..=9`) to its single-character ASCII string (`"0"`..`"9"`).
-dec_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
+dec_digit(d: int[0..=9]) -> Utf8String = from_codepoint(ASCII_DIGIT_ZERO + d);
 
 /// Converts 7-bit ASCII byte [b] (`0..=127`) directly into a 1-character `Utf8String`.
 ascii_str(b: int[0..=127]) -> Utf8String = from_codepoint(b);
 
 /// Formats unsigned byte [b] (`0..=255`) as two lowercase hexadecimal digits.
-byte_to_hex(b: int[0..=255]) -> Utf8String = hex_nibble(shr(b, 4)) ++ hex_nibble(bitAnd(b, 15));
+byte_to_hex(b: int[0..=255]) -> Utf8String = hex_nibble(shr(b, NIBBLE_SHIFT))
+  ++ hex_nibble(bitAnd(b, NIBBLE_MASK));
 
 /// Recursively formats non-negative integer [n] in base 10 (`O(log10(n))` steps).
-local int_to_dec_pos(n: int[0..]) -> Utf8String = if n < 10 then dec_digit(n) else int_to_dec_pos(n div 10)
-  ++ dec_digit(n mod 10);
+local int_to_dec_pos(n: int[0..]) -> Utf8String = if n < DEC_RADIX then dec_digit(n) else int_to_dec_pos(
+  n div DEC_RADIX,
+)
+  ++ dec_digit(n mod DEC_RADIX);
 
 /// Formats signed integer [n] in canonical base-10 decimal notation without a leading `+`.
-int_to_dec(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else if n < 0 {
+int_to_dec(n: int) -> Utf8String = if n == -I64_MAX_VAL - 1 { "-9223372036854775808" } else if n < 0 {
   "-" ++ int_to_dec_pos(-n)
 } else { int_to_dec_pos(n) };
 

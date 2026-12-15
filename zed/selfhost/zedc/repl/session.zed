@@ -169,13 +169,25 @@ repl_join_defs(defs: Map(Utf8String, Utf8String)) -> Utf8String {
   str_join(vals, "\n")
 }
 
+/// ASCII horizontal tab (`\t`).
+local ASCII_TAB = 9;
+
+/// ASCII line feed (`\n`).
+local ASCII_LF = 10;
+
+/// ASCII carriage return (`\r`).
+local ASCII_CR = 13;
+
+/// ASCII space (`' '`).
+local ASCII_SPACE = 32;
+
 /// Strips a leading `local` keyword followed by whitespace from a raw declaration slice.
 local strip_leading_local(raw: Utf8String) -> Utf8String {
   match str_strip_prefix(raw, "local") {
     #none -> raw,
     rest -> if rest.byte_len > 0 {
       b0 = rest.byte_at(0) else #outOfBounds -> 0;
-      is_ws = b0 == 32 || b0 == 9 || b0 == 10 || b0 == 13;
+      is_ws = b0 == ASCII_SPACE || b0 == ASCII_TAB || b0 == ASCII_LF || b0 == ASCII_CR;
       if is_ws then trim_start_ws(rest) else raw
     } else { raw },
   }

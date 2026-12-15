@@ -141,11 +141,116 @@ rpc_id_from_node(doc: JsonDoc, id: int) -> RpcId | #none = match json_node(doc, 
   _ -> #none,
 };
 
+/// ASCII horizontal tab (`\t`) byte.
+local ASCII_TAB = 9;
+
+/// ASCII line feed (`\n`) byte.
+local ASCII_LF = 10;
+
+/// ASCII carriage return (`\r`) byte.
+local ASCII_CR = 13;
+
+/// ASCII backspace (`\b`) code point.
+local ASCII_BS = 8;
+
+/// ASCII form feed (`\f`) code point.
+local ASCII_FF = 12;
+
+/// First printable ASCII byte (`' '`).
+local ASCII_SPACE = 32;
+
+/// ASCII double quote (`"`).
+local ASCII_QUOTE = 34;
+
+/// ASCII plus sign (`+`).
+local ASCII_PLUS = 43;
+
+/// ASCII minus sign (`-`).
+local ASCII_MINUS = 45;
+
+/// ASCII period (`.`).
+local ASCII_DOT = 46;
+
+/// ASCII forward slash (`/`).
+local ASCII_SLASH = 47;
+
+/// ASCII digit `'0'`.
+local ASCII_0 = 48;
+
+/// ASCII digit `'1'`.
+local ASCII_1 = 49;
+
+/// ASCII digit `'9'`.
+local ASCII_9 = 57;
+
+/// ASCII uppercase `'A'`.
+local ASCII_UPPER_A = 65;
+
+/// ASCII uppercase `'E'`.
+local ASCII_UPPER_E = 69;
+
+/// ASCII uppercase `'F'`.
+local ASCII_UPPER_F = 70;
+
+/// ASCII backslash (`\`).
+local ASCII_BACKSLASH = 92;
+
+/// ASCII lowercase `'a'`.
+local ASCII_LOWER_A = 97;
+
+/// ASCII lowercase `'b'`.
+local ASCII_LOWER_B = 98;
+
+/// ASCII lowercase `'e'`.
+local ASCII_LOWER_E = 101;
+
+/// ASCII lowercase `'f'`.
+local ASCII_LOWER_F = 102;
+
+/// ASCII lowercase `'n'`.
+local ASCII_LOWER_N = 110;
+
+/// ASCII lowercase `'r'`.
+local ASCII_LOWER_R = 114;
+
+/// ASCII lowercase `'t'`.
+local ASCII_LOWER_T = 116;
+
+/// ASCII lowercase `'u'`.
+local ASCII_LOWER_U = 117;
+
+/// Offset converting lowercase ASCII hex (`'a'..'f'`) to nibble `10..=15`.
+local HEX_LOWER_OFFSET = 87;
+
+/// Offset converting uppercase ASCII hex (`'A'..'F'`) to nibble `10..=15`.
+local HEX_UPPER_OFFSET = 55;
+
+/// Number of hex digits and bit shift width in a `\uXXXX` escape.
+local HEX4_WIDTH = 4;
+
+/// UTF-16 high-surrogate range start (`0xD800`).
+local UTF16_HIGH_START = 0xD800;
+
+/// UTF-16 high-surrogate range end (`0xDBFF`).
+local UTF16_HIGH_END = 0xDBFF;
+
+/// UTF-16 low-surrogate range start (`0xDC00`).
+local UTF16_LOW_START = 0xDC00;
+
+/// UTF-16 low-surrogate range end (`0xDFFF`).
+local UTF16_LOW_END = 0xDFFF;
+
+/// Unicode supplementary plane base scalar (`0x10000`).
+local UTF16_SUPP_BASE = 0x10000;
+
+/// Bit shift combining high and low UTF-16 surrogate 10-bit payloads.
+local UTF16_SURROGATE_SHIFT = 10;
+
 /// Returns `true` iff [b] is an RFC-8259 JSON whitespace byte.
-local is_json_ws(b: int) -> bool = b == 32 || b == 9 || b == 13 || b == 10;
+local is_json_ws(b: int) -> bool = b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_CR || b == ASCII_LF;
 
 /// Returns `true` for bytes terminating a verbatim JSON string run.
-local is_str_stop(b: int) -> bool = b == 34 || b == 92 || b < 32;
+local is_str_stop(b: int) -> bool = b == ASCII_QUOTE || b == ASCII_BACKSLASH || b < ASCII_SPACE;
 
 /// Advances [pos] past RFC-8259 whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`).
 ///
@@ -166,23 +271,23 @@ skip_json_ws(bs: Bytes, pos: int) -> int {
 
 /// Parses 4 hex digits at `bs[pos..pos+4]` into an unsigned 16-bit integer.
 local parse_hex4(bs: Bytes, pos: int) -> #ok((int, int)) | #err(Utf8String) {
-  if pos + 4 > bs.len { #err("truncated unicode escape") } else {
+  if pos + HEX4_WIDTH > bs.len { #err("truncated unicode escape") } else {
     st = loop i {
       initial .acc = 0;
       initial .ok = true;
-      while i < 4 && ok;
+      while i < HEX4_WIDTH && ok;
       b = bs[pos + i] else #outOfBounds -> 0;
-      if b >= 48 && b <= 57 {
-        acc' = bitOr(shl(acc, 4), b - 48);
-      } else if b >= 97 && b <= 102 {
-        acc' = bitOr(shl(acc, 4), b - 87);
-      } else if b >= 65 && b <= 70 {
-        acc' = bitOr(shl(acc, 4), b - 55);
+      if b >= ASCII_0 && b <= ASCII_9 {
+        acc' = bitOr(shl(acc, HEX4_WIDTH), b - ASCII_0);
+      } else if b >= ASCII_LOWER_A && b <= ASCII_LOWER_F {
+        acc' = bitOr(shl(acc, HEX4_WIDTH), b - HEX_LOWER_OFFSET);
+      } else if b >= ASCII_UPPER_A && b <= ASCII_UPPER_F {
+        acc' = bitOr(shl(acc, HEX4_WIDTH), b - HEX_UPPER_OFFSET);
       } else {
         ok' = false;
       };
     };
-    if st.ok then #ok((st.acc, pos + 4)) else #err("invalid hex digit in unicode escape")
+    if st.ok then #ok((st.acc, pos + HEX4_WIDTH)) else #err("invalid hex digit in unicode escape")
   }
 }
 
@@ -192,23 +297,25 @@ local parse_unicode_escape(bs: Bytes, pos: int) -> #ok((Utf8String, int)) | #err
     #err(e) -> #err(e),
     #ok(pair) -> {
       (unit, p1) = pair;
-      if unit >= 0xD800 && unit <= 0xDBFF {
+      if unit >= UTF16_HIGH_START && unit <= UTF16_HIGH_END {
         is_u = p1 + 2 <= bs.len
-          && (bs[p1] else #outOfBounds -> 0) == 92
-          && (bs[p1 + 1] else #outOfBounds -> 0) == 117;
+          && (bs[p1] else #outOfBounds -> 0) == ASCII_BACKSLASH
+          && (bs[p1 + 1] else #outOfBounds -> 0) == ASCII_LOWER_U;
         if !is_u { #err("unpaired high surrogate") } else {
           match parse_hex4(bs, p1 + 2) {
             #err(e) -> #err(e),
             #ok(lp) -> {
               (low, p2) = lp;
-              if low < 0xDC00 || low > 0xDFFF { #err("invalid low surrogate") } else {
-                code = 0x10000 + shl(unit - 0xD800, 10) + (low - 0xDC00);
+              if low < UTF16_LOW_START || low > UTF16_LOW_END { #err("invalid low surrogate") } else {
+                code = UTF16_SUPP_BASE
+                  + shl(unit - UTF16_HIGH_START, UTF16_SURROGATE_SHIFT)
+                  + (low - UTF16_LOW_START);
                 #ok((scalar_to_str(code), p2))
               }
             },
           }
         }
-      } else if unit >= 0xDC00 && unit <= 0xDFFF { #err("unpaired low surrogate") } else {
+      } else if unit >= UTF16_LOW_START && unit <= UTF16_LOW_END { #err("unpaired low surrogate") } else {
         #ok((scalar_to_str(unit), p1))
       }
     },
@@ -220,13 +327,14 @@ local parse_string_escape(bs: Bytes, pos: int) -> #ok((Utf8String, int)) | #err(
   if pos >= bs.len { #err("dangling escape") } else {
     esc = bs[pos] else #outOfBounds -> 0;
     nxt = pos + 1;
-    if esc == 34 { #ok(("\"", nxt)) } else if esc == 92 { #ok(("\\", nxt)) } else if esc == 47 {
-      #ok(("/", nxt))
-    } else if esc == 98 { #ok((from_codepoint(8), nxt)) } else if esc == 102 {
-      #ok((from_codepoint(12), nxt))
-    } else if esc == 110 { #ok(("\n", nxt)) } else if esc == 114 { #ok(("\r", nxt)) } else if esc == 116 {
+    if esc == ASCII_QUOTE { #ok(("\"", nxt)) } else if esc == ASCII_BACKSLASH { #ok(("\\", nxt)) } else if esc
+      == ASCII_SLASH { #ok(("/", nxt)) } else if esc == ASCII_LOWER_B {
+      #ok((from_codepoint(ASCII_BS), nxt))
+    } else if esc == ASCII_LOWER_F { #ok((from_codepoint(ASCII_FF), nxt)) } else if esc == ASCII_LOWER_N {
+      #ok(("\n", nxt))
+    } else if esc == ASCII_LOWER_R { #ok(("\r", nxt)) } else if esc == ASCII_LOWER_T {
       #ok(("\t", nxt))
-    } else if esc == 117 { parse_unicode_escape(bs, nxt) } else { #err("unknown string escape") }
+    } else if esc == ASCII_LOWER_U { parse_unicode_escape(bs, nxt) } else { #err("unknown string escape") }
   }
 }
 
@@ -240,7 +348,7 @@ local parse_string_escape(bs: Bytes, pos: int) -> #ok((Utf8String, int)) | #err(
 /// `#ok((decoded, next_pos))` or `#err(reason)`.
 parse_json_string(bs: Bytes, start: int) -> #ok((Utf8String, int)) | #err(Utf8String) {
   n = bs.len;
-  if start >= n || (bs[start] else #outOfBounds -> 0) != 34 { #err("expected string quote") } else {
+  if start >= n || (bs[start] else #outOfBounds -> 0) != ASCII_QUOTE { #err("expected string quote") } else {
     st = loop {
       initial .pos = start + 1;
       initial .parts: [Utf8String] = [];
@@ -248,10 +356,10 @@ parse_json_string(bs: Bytes, start: int) -> #ok((Utf8String, int)) | #err(Utf8St
       initial .err: Utf8String | #none = #none;
       while !done && pos < n;
       b = bs[pos] else #outOfBounds -> 0;
-      if b == 34 {
+      if b == ASCII_QUOTE {
         pos' = pos + 1;
         done' = true;
-      } else if b == 92 {
+      } else if b == ASCII_BACKSLASH {
         match parse_string_escape(bs, pos + 1) {
           #err(e) -> {
             err' = e;
@@ -263,7 +371,7 @@ parse_json_string(bs: Bytes, start: int) -> #ok((Utf8String, int)) | #err(Utf8St
             pos' = p2;
           },
         };
-      } else if b < 32 {
+      } else if b < ASCII_SPACE {
         err' = "unescaped control byte in string";
         done' = true;
       } else {
@@ -288,7 +396,7 @@ local eat_ascii_digits(bs: Bytes, pos: int) -> int {
   n = bs.len;
   loop {
     initial .p = pos;
-    while p < n && (bs[p] else #outOfBounds -> 0) >= 48 && (bs[p] else #outOfBounds -> 0) <= 57;
+    while p < n && (bs[p] else #outOfBounds -> 0) >= ASCII_0 && (bs[p] else #outOfBounds -> 0) <= ASCII_9;
     p' = p + 1;
   }.p
 }
@@ -303,10 +411,12 @@ local eat_ascii_digits(bs: Bytes, pos: int) -> int {
 /// `#ok((lexeme, next_pos))` or `#err(reason)`.
 parse_json_number(bs: Bytes, start: int) -> #ok((Utf8String, int)) | #err(Utf8String) {
   n = bs.len;
-  p0 = if start < n && (bs[start] else #outOfBounds -> 0) == 45 then start + 1 else start;
+  p0 = if start < n && (bs[start] else #outOfBounds -> 0) == ASCII_MINUS then start + 1 else start;
   if p0 >= n { #err("invalid number") } else {
     d0 = bs[p0] else #outOfBounds -> 0;
-    p1 = if d0 == 48 { p0 + 1 } else if d0 >= 49 && d0 <= 57 { eat_ascii_digits(bs, p0) } else { -1 };
+    p1 = if d0 == ASCII_0 { p0 + 1 } else if d0 >= ASCII_1 && d0 <= ASCII_9 {
+      eat_ascii_digits(bs, p0)
+    } else { -1 };
     if p1 < 0 { #err("invalid number") } else { parse_json_number_tail(bs, start, p1) }
   }
 }
@@ -314,7 +424,7 @@ parse_json_number(bs: Bytes, start: int) -> #ok((Utf8String, int)) | #err(Utf8St
 /// Parses optional fraction and exponent suffix of a JSON number after the integer part.
 local parse_json_number_tail(bs: Bytes, start: int, p1: int) -> #ok((Utf8String, int)) | #err(Utf8String) {
   n = bs.len;
-  frac_res = if p1 < n && (bs[p1] else #outOfBounds -> 0) == 46 {
+  frac_res = if p1 < n && (bs[p1] else #outOfBounds -> 0) == ASCII_DOT {
     f_end = eat_ascii_digits(bs, p1 + 1);
     if f_end == p1 + 1 then #err("missing fraction digits") else #ok(f_end)
   } else { #ok(p1) };
@@ -322,10 +432,10 @@ local parse_json_number_tail(bs: Bytes, start: int, p1: int) -> #ok((Utf8String,
     #err(e) -> #err(e),
     #ok(p2) -> {
       b2 = if p2 < n then (bs[p2] else #outOfBounds -> 0) else 0;
-      if b2 != 101 && b2 != 69 { #ok((bytes_text(bs, start, p2), p2)) } else {
+      if b2 != ASCII_LOWER_E && b2 != ASCII_UPPER_E { #ok((bytes_text(bs, start, p2), p2)) } else {
         p3 = p2 + 1;
         b3 = if p3 < n then (bs[p3] else #outOfBounds -> 0) else 0;
-        p4 = if b3 == 43 || b3 == 45 then p3 + 1 else p3;
+        p4 = if b3 == ASCII_PLUS || b3 == ASCII_MINUS then p3 + 1 else p3;
         e_end = eat_ascii_digits(bs, p4);
         if e_end == p4 { #err("missing exponent digits") } else { #ok((bytes_text(bs, start, e_end), e_end)) }
       }

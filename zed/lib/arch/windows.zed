@@ -16,19 +16,34 @@ import arch.target.{
 };
 
 /// Win32 `CreateFileW` flag `FILE_FLAG_OPEN_REPARSE_POINT` (`0x00200000 = 2097152`).
-WIN_FILE_FLAG_OPEN_REPARSE_POINT: int = 2097152;
+WIN_FILE_FLAG_OPEN_REPARSE_POINT = 2097152;
 
 /// Win32 `GetFinalPathNameByHandleW` flag `VOLUME_NAME_DOS` (`0`).
-WIN_VOLUME_NAME_DOS: int = 0;
+WIN_VOLUME_NAME_DOS = 0;
 
 /// Win32 UTF-8 console code page (`CP_UTF8 = 65001`).
-WIN_CP_UTF8: int = 65001;
+WIN_CP_UTF8 = 65001;
 
 /// Win64 x64 mandatory caller shadow space in bytes (`32`).
-WIN64_SHADOW_SPACE_BYTES: int = 32;
+WIN64_SHADOW_SPACE_BYTES = 32;
 
 /// Windows `__chkstk` stack-probe page stride in bytes (`4096`).
-WIN_CHKSTK_PAGE_BYTES: int = 4096;
+WIN_CHKSTK_PAGE_BYTES = 4096;
+
+/// ASCII `/` forward-slash path separator.
+local ASCII_SLASH = 47;
+
+/// ASCII `.` path component code unit.
+local ASCII_DOT = 46;
+
+/// ASCII `:` NTFS alternate data stream delimiter.
+local ASCII_COLON = 58;
+
+/// ASCII `\` backslash path separator.
+local ASCII_BACKSLASH = 92;
+
+/// Returns `true` when UTF-16 code unit [c] is a Windows path separator (`\` or `/`).
+local is_win_sep(c: int) -> bool = c == ASCII_BACKSLASH || c == ASCII_SLASH;
 
 /// Returns the Windows UTF-16 reparse-point-safe capability-confined filesystem policy.
 windows_fs_confinement() -> PathConfinementPolicy = PathConfinementPolicy(
@@ -47,11 +62,9 @@ local win_has_dotdot(p: [int]) -> bool {
     while i < n && !found;
     c0 = p[i] else #outOfBounds -> 0;
     c1 = p[i + 1] else #outOfBounds -> 0;
-    prev_sep = i == 0 || (p[i - 1] else #outOfBounds -> 0) == 92 || (p[i - 1] else #outOfBounds -> 0) == 47;
-    next_sep = i + 2 >= n
-      || (p[i + 2] else #outOfBounds -> 0) == 92
-      || (p[i + 2] else #outOfBounds -> 0) == 47;
-    found' = prev_sep && c0 == 46 && c1 == 46 && next_sep;
+    prev_sep = i == 0 || is_win_sep(p[i - 1] else #outOfBounds -> 0);
+    next_sep = i + 2 >= n || is_win_sep(p[i + 2] else #outOfBounds -> 0);
+    found' = prev_sep && c0 == ASCII_DOT && c1 == ASCII_DOT && next_sep;
   }.found
 }
 
@@ -72,7 +85,7 @@ windows_check_confined_path(root_u16: [int], resolved_u16: [int], is_reparse_poi
     has_ads = loop i {
       initial .found = false;
       while i < pn && !found;
-      found' = i >= rn && (resolved_u16[i] else #outOfBounds -> 0) == 58;
+      found' = i >= rn && (resolved_u16[i] else #outOfBounds -> 0) == ASCII_COLON;
     }.found;
     if has_nul || has_ads { #invalidPath } else if win_has_dotdot(resolved_u16) { #pathTraversal } else {
       pref_ok = loop i {
@@ -82,7 +95,7 @@ windows_check_confined_path(root_u16: [int], resolved_u16: [int], is_reparse_poi
       }.ok;
       last_r = root_u16[rn - 1] else #outOfBounds -> 0;
       next_c = resolved_u16[rn] else #outOfBounds -> 0;
-      boundary_ok = pn == rn || last_r == 92 || last_r == 47 || next_c == 92 || next_c == 47;
+      boundary_ok = pn == rn || is_win_sep(last_r) || is_win_sep(next_c);
       if pref_ok && boundary_ok then #ok else #pathTraversal
     }
   }

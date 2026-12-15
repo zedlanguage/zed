@@ -43,6 +43,9 @@ struct RouteMatch { handler_id: int = -1, params: [RouteParam] = [], wildcard: [
 /// Static file entry stored in a confined virtual root.
 struct StaticEntry { path: [int] = [], content_type: [int] = [], body: [int] = [], etag: [int] = [] }
 
+/// Auto-total map of HTTP router path delimiter and forbidden character bytes.
+local RT_CH = { #sp -> 32, #st -> 42, #dt -> 46, #sl -> 47, #co -> 58, #bs -> 92, #dl -> 127, #an -> 7 };
+
 /// Maps an HTTP method span [sp] in [buf] to `0=GET..6=PATCH`, or `-1` if unknown.
 router_method_id(buf: [int], sp: ByteSpan) -> int {
   b0 = buf[sp.off] else #outOfBounds -> 0;
@@ -68,12 +71,12 @@ local rt_split_path(path: [int]) -> [[int]] = loop {
   while pos < path.len;
   s = loop {
     initial .p = pos;
-    while p < path.len && (path[p] else #outOfBounds -> 0) == 47;
+    while p < path.len && (path[p] else #outOfBounds -> 0) == RT_CH[#sl];
     p' = p + 1;
   }.p;
   e = loop {
     initial .p = s;
-    while p < path.len && (path[p] else #outOfBounds -> 0) != 47;
+    while p < path.len && (path[p] else #outOfBounds -> 0) != RT_CH[#sl];
     p' = p + 1;
   }.p;
   segs' = if e > s then segs.push(path.slice(s, e)) else segs;
@@ -111,7 +114,7 @@ router_add(r: Router, method: int[0..=7], pattern: Utf8String, handler_id: int) 
     seg: [int] = segs[i] else #outOfBounds -> [];
     b0 = seg[0] else #outOfBounds -> 0;
     parent = nodes[cur] else #outOfBounds -> RouteNode();
-    if b0 == 42 {
+    if b0 == RT_CH[#st] {
       if parent.wild_child >= 0 {
         cur' = parent.wild_child;
       } else {
@@ -123,7 +126,7 @@ router_add(r: Router, method: int[0..=7], pattern: Utf8String, handler_id: int) 
         );
         cur' = nid;
       };
-    } else if b0 == 58 {
+    } else if b0 == RT_CH[#co] {
       if parent.param_child >= 0 {
         cur' = parent.param_child;
       } else {
@@ -161,7 +164,7 @@ local rt_leaf_match(leaf: RouteNode, method: int[0..=7], params: [RouteParam], w
   | #notFound
   | #methodNotAllowed {
   h_exact = leaf.handlers[method] else #outOfBounds -> -1;
-  h_any = leaf.handlers[7] else #outOfBounds -> -1;
+  h_any = leaf.handlers[RT_CH[#an]] else #outOfBounds -> -1;
   hid = if h_exact >= 0 then h_exact else h_any;
   if hid >= 0 { RouteMatch(handler_id: hid, params:, wildcard: wild) } else {
     has_other = loop k {
@@ -207,7 +210,7 @@ local rt_match_from(
                 initial .acc: [int] = [];
                 while i + j < segs.len;
                 s: [int] = segs[i + j] else #outOfBounds -> [];
-                a1 = if j > 0 then acc.push(47) else acc;
+                a1 = if j > 0 then acc.push(RT_CH[#sl]) else acc;
                 acc' = http_append_bytes(a1, s);
               }.acc;
               wn = nodes[nd.wild_child] else #outOfBounds -> RouteNode();
@@ -242,7 +245,7 @@ static_confine_path(raw_rel: [int]) -> [int] | #forbidden {
         initial .bad = false;
         while i < dec.len && !bad;
         b = dec[i] else #outOfBounds -> 0;
-        bad' = b < 32 || b == 92 || b == 58 || b == 127;
+        bad' = b < RT_CH[#sp] || b == RT_CH[#bs] || b == RT_CH[#co] || b == RT_CH[#dl];
       }.bad;
       if bad_char { #forbidden } else {
         segs = rt_split_path(dec);
@@ -251,17 +254,17 @@ static_confine_path(raw_rel: [int]) -> [int] | #forbidden {
           initial .bad = false;
           while i < segs.len && !bad;
           seg: [int] = segs[i] else #outOfBounds -> [];
-          is_dot = seg.len == 1 && (seg[0] else #outOfBounds -> 0) == 46;
+          is_dot = seg.len == 1 && (seg[0] else #outOfBounds -> 0) == RT_CH[#dt];
           is_dotdot = seg.len == 2
-            && (seg[0] else #outOfBounds -> 0) == 46
-            && (seg[1] else #outOfBounds -> 0) == 46;
+            && (seg[0] else #outOfBounds -> 0) == RT_CH[#dt]
+            && (seg[1] else #outOfBounds -> 0) == RT_CH[#dt];
           if is_dotdot {
             bad' = true;
           } else if !is_dot {
-            out' = http_append_bytes(out.push(47), seg);
+            out' = http_append_bytes(out.push(RT_CH[#sl]), seg);
           };
         };
-        if lp.bad then #forbidden else if lp.out.len == 0 then [47] else lp.out
+        if lp.bad then #forbidden else if lp.out.len == 0 then [RT_CH[#sl]] else lp.out
       }
     },
   }

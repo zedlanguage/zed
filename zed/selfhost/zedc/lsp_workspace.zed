@@ -6,13 +6,61 @@ import zedc.core.text.{path_parent, str_slice_bytes_safe, text_starts_with};
 
 import zedc.lsp_json_lex.{JsonDoc, json_as_arr, json_as_str, json_get};
 
+/// Default maximum directory nesting depth for workspace scanning.
+local DEFAULT_WORKSPACE_MAX_DEPTH = 4;
+
+/// Default maximum `.zed` files auto-loaded per workspace root scan.
+local DEFAULT_WORKSPACE_MAX_FILES = 128;
+
+/// Default maximum individual `.zed` file size auto-loaded (256 KiB).
+local DEFAULT_WORKSPACE_MAX_FILE_BYTES = 262144;
+
+/// Byte length of the `"file://"` URI scheme prefix.
+local FILE_URI_PREFIX_LEN = 7;
+
+/// Byte length of the `"localhost"` authority prefix.
+local LOCALHOST_PREFIX_LEN = 9;
+
+/// Byte length of a `%XX` percent-encoded sequence.
+local PCT_SEQ_LEN = 3;
+
+/// Base-16 hexadecimal radix.
+local HEX_RADIX = 16;
+
+/// Base-10 offset for hexadecimal digits `a..f` / `A..F`.
+local HEX_ALPHA_BASE = 10;
+
+/// ASCII space (`' '`).
+local ASCII_SPACE = 32;
+
+/// ASCII percent (`'%'`).
+local ASCII_PCT = 37;
+
+/// ASCII digit `'0'`.
+local ASCII_0 = 48;
+
+/// ASCII digit `'9'`.
+local ASCII_9 = 57;
+
+/// ASCII uppercase `'A'`.
+local ASCII_UPPER_A = 65;
+
+/// ASCII uppercase `'F'`.
+local ASCII_UPPER_F = 70;
+
+/// ASCII lowercase `'a'`.
+local ASCII_LOWER_A = 97;
+
+/// ASCII lowercase `'f'`.
+local ASCII_LOWER_F = 102;
+
 /// Maximum directory nesting depth when scanning a workspace root for `.zed` files.
 ///
 /// Mirrors `lsp_workspace::WORKSPACE_MAX_DEPTH`.
 ///
 /// ## Returns
 /// Constant maximum scan depth (`4`).
-workspace_max_depth() -> int = 4;
+workspace_max_depth() -> int = DEFAULT_WORKSPACE_MAX_DEPTH;
 
 /// Maximum number of `.zed` files auto-loaded per workspace root scan.
 ///
@@ -20,7 +68,7 @@ workspace_max_depth() -> int = 4;
 ///
 /// ## Returns
 /// Constant maximum file cap (`128`).
-workspace_max_files() -> int = 128;
+workspace_max_files() -> int = DEFAULT_WORKSPACE_MAX_FILES;
 
 /// Maximum individual `.zed` file size auto-loaded during workspace discovery (256 KiB).
 ///
@@ -28,12 +76,12 @@ workspace_max_files() -> int = 128;
 ///
 /// ## Returns
 /// Constant maximum file byte size (`262144`).
-workspace_max_file_bytes() -> int = 262144;
+workspace_max_file_bytes() -> int = DEFAULT_WORKSPACE_MAX_FILE_BYTES;
 
 /// Decodes a single ASCII hexadecimal digit byte into `0..=15`, or `-1` if invalid.
-local hex_val(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 {
-  b - 97 + 10
-} else if b >= 65 && b <= 70 { b - 65 + 10 } else { -1 };
+local hex_val(b: int) -> int = if b >= ASCII_0 && b <= ASCII_9 { b - ASCII_0 } else if b >= ASCII_LOWER_A
+  && b <= ASCII_LOWER_F { b - ASCII_LOWER_A + HEX_ALPHA_BASE } else if b >= ASCII_UPPER_A
+  && b <= ASCII_UPPER_F { b - ASCII_UPPER_A + HEX_ALPHA_BASE } else { -1 };
 
 /// Decodes `%XX` percent-encoded sequences in a `file://` URI path component.
 local percent_decode(input: Utf8String) -> Utf8String {
@@ -44,16 +92,16 @@ local percent_decode(input: Utf8String) -> Utf8String {
     initial .out = "";
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
-    is_pct = b == 37 && i + 2 < n;
+    is_pct = b == ASCII_PCT && i + 2 < n;
     hi = if is_pct then hex_val(bs[i + 1] else #outOfBounds -> 0) else -1;
     lo = if is_pct then hex_val(bs[i + 2] else #outOfBounds -> 0) else -1;
     valid = hi >= 0 && lo >= 0;
-    decoded_byte = hi * 16 + lo;
-    piece = if valid && decoded_byte == 32 { " " } else if valid {
-      str_slice_bytes_safe(input, i, i + 3)
+    decoded_byte = hi * HEX_RADIX + lo;
+    piece = if valid && decoded_byte == ASCII_SPACE { " " } else if valid {
+      str_slice_bytes_safe(input, i, i + PCT_SEQ_LEN)
     } else { str_slice_bytes_safe(input, i, i + 1) };
     out' = out ++ piece;
-    i' = if valid then i + 3 else i + 1;
+    i' = if valid then i + PCT_SEQ_LEN else i + 1;
   };
   st.out
 }
@@ -70,8 +118,10 @@ local percent_decode(input: Utf8String) -> Utf8String {
 file_uri_to_path(uri: Utf8String) -> Utf8String | #none = if !text_starts_with(uri, "file://") {
   #none
 } else {
-  rest = str_slice_bytes_safe(uri, 7, uri.byte_len);
-  raw = if text_starts_with(rest, "localhost") { str_slice_bytes_safe(rest, 9, rest.byte_len) } else { rest };
+  rest = str_slice_bytes_safe(uri, FILE_URI_PREFIX_LEN, uri.byte_len);
+  raw = if text_starts_with(rest, "localhost") {
+    str_slice_bytes_safe(rest, LOCALHOST_PREFIX_LEN, rest.byte_len)
+  } else { rest };
   if raw.byte_len == 0 then #none else percent_decode(raw)
 };
 
@@ -91,7 +141,7 @@ path_to_file_uri(path: Utf8String) -> Utf8String {
     initial .out = "file://";
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
-    piece = if b == 32 then "%20" else str_slice_bytes_safe(path, i, i + 1);
+    piece = if b == ASCII_SPACE then "%20" else str_slice_bytes_safe(path, i, i + 1);
     out' = out ++ piece;
   };
   st.out
