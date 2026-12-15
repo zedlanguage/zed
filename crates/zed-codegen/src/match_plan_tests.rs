@@ -117,6 +117,7 @@ fn match_plan_rejects_missing_region_and_oversized_or_key_expansion() -> TestRes
         opt: &opt,
         val_uses: &uses,
         val_map: &val_map,
+        ct_scopes: None,
     };
     let aliases = FastHashMap::default();
     assert!(
@@ -215,6 +216,7 @@ fn match_plan_rejects_missing_region_and_oversized_or_key_expansion() -> TestRes
         opt: &opt,
         val_uses: &uses,
         val_map: &val_map,
+        ct_scopes: None,
     };
     assert!(scrut_compatible_for_switch(
         &ctx,

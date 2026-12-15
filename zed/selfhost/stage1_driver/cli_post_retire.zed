@@ -196,7 +196,6 @@ parse_fmt_args(args: [Utf8String]) -> (Utf8String, bool) | #usageErr(Utf8String)
 /// Returns `true` iff [tok] is a boolean flag accepted by `test`, `run`, or `bench`.
 local is_single_src_bool_flag(cmd: Utf8String, tok: Utf8String) -> bool = match tok {
   ("--no-cache" | "--dot-assign" | "--deny-warnings" | "--json") -> true,
-  ("--replay-only" | "--mutate" | "--black-box") -> cmd == "test",
   "--require-pmu" -> cmd == "bench",
   ("--single-core"
   | "--no-threads"
@@ -246,6 +245,8 @@ parse_single_source_args(args: [Utf8String], cmd: Utf8String) -> Utf8String | #u
           i' = i + 2;
         };
       };
+    } else if cmd == "test" && (tok == "--replay-only" || tok == "--mutate" || tok == "--black-box") {
+      err' = "stage1 test does not support " ++ tok ++ " yet";
     } else if is_flag(tok) {
       err' = "unknown " ++ cmd ++ " flag: " ++ tok;
     } else if path == "" {

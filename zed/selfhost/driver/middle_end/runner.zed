@@ -262,6 +262,7 @@ local run_release_subpasses(
 ) -> #ok((ZirModule, ModuleRcPlan, [eg_pass.EGraphCertEntry], me_guard.MiddleEndReport)) | #err(DriverError) {
   eg_cfg = eg_pass.egraph_pass_config_default() with {
     run_newton_cost_check = schedule.run_newton_fix,
+    skip_cryptosafe = true,
     newton = eg_newton.newton_config_default(),
   };
   match eg_pass.egraph_pass_with_config(opt0, interner, eg_cfg) {

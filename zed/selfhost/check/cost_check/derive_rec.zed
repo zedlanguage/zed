@@ -193,7 +193,7 @@ lift_self_recursion(
   sc = collect_self_calls(ast, body, self_name);
   if !sc[0] { dc_unbounded() } else if sc[1].len == 0 {
     if in_mutual then dc_unbounded() else body_dc
-  } else if in_mutual { dc_unbounded() } else {
+  } else if in_mutual || !body_has_non_rec_base_case(ast, body, self_name) { dc_unbounded() } else {
     a = sc[1].len;
     match find_descending_param(ast, it, sc[1], scope.param_names) {
       #none -> dc_unbounded(),
@@ -254,4 +254,82 @@ lift_self_recursion(
       },
     }
   }
+}
+
+/// Returns `true` iff every direct child of [eid] is memoized as having a non-recursive base path.
+local kids_all_ok(ast: AstArena, eid: ExprId, memo: Map(int, bool)) -> bool {
+  kids = push_expr_children(ast, eid, []);
+  loop i {
+    initial .all = true;
+    while i < kids.len && all;
+    k = kids[i] else #outOfBounds -> -1;
+    all' = memo.get(k) else #notFound -> true;
+  }.all
+}
+
+/// Returns `true` iff [body] has at least one control-flow path that can exit without calling [self_name].
+local body_has_non_rec_base_case(ast: AstArena, body: ExprId, self_name: SymId) -> bool {
+  st = loop {
+    initial stk: [(ExprId, bool)] = [(body, false)];
+    initial .memo: Map(int, bool) = Map();
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, item) -> {
+        eid = item[0];
+        exp = item[1];
+        if memo.contains(eid) {
+          stk' = rest;
+        } else if !exp {
+          kids = push_expr_children(ast, eid, []);
+          stk' = loop i {
+            initial .s = rest.push((eid, true));
+            while i < kids.len;
+            k = kids[i] else #outOfBounds -> -1;
+            s' = if memo.contains(k) then s else s.push((k, false));
+          }.s;
+        } else {
+          ok = match arena_expr(ast, eid) {
+            #call(c) -> {
+              is_self = match arena_expr(ast, c.callee) { #name(s) -> s.raw == self_name.raw, _ -> false };
+              if is_self { false } else { kids_all_ok(ast, eid, memo) }
+            },
+            #lambda(_) -> true,
+            #if(ix) -> (memo.get(ix.cond) else #notFound -> true)
+              && ((memo.get(ix.then_branch) else #notFound -> true)
+                || match ix.else_branch { #none -> true, eb -> memo.get(eb) else #notFound -> true }),
+            #match(mx) -> (memo.get(mx.scrutinee) else #notFound -> true)
+              && loop i {
+                initial .any = false;
+                while i < mx.arms.len && !any;
+                any' = match mx.arms[i] {
+                  #outOfBounds -> false,
+                  a -> memo.get(a.body) else #notFound -> true,
+                };
+              }.any,
+            #else(ex) -> (memo.get(ex.expr) else #notFound -> true)
+              || loop i {
+                initial .any = false;
+                while i < ex.arms.len && !any;
+                any' = match ex.arms[i] {
+                  #outOfBounds -> false,
+                  a -> memo.get(a.body) else #notFound -> true,
+                };
+              }.any,
+            #binary(b) -> match b.op {
+              #and -> memo.get(b.lhs) else #notFound -> true,
+              #or -> memo.get(b.lhs) else #notFound -> true,
+              _ -> (memo.get(b.lhs) else #notFound -> true) && (memo.get(b.rhs) else #notFound -> true),
+            },
+            _ -> kids_all_ok(ast, eid, memo),
+          };
+          memo' = memo.set(eid, ok);
+          stk' = rest;
+        };
+      },
+    };
+  };
+  st.memo.get(body) else #notFound -> false
 }

@@ -220,9 +220,36 @@ main() -> int {
 }
 ```
 
-### Mandatory Boundedness Rule (Zero Catch-Alls, Zero Character Match Ladders)
+### Mandatory Boundedness, Symbolic Constants & Grouped Maps Rule (Zero Magic Numbers, Zero Catch-Alls, Zero Character Match Ladders)
 
-**NEVER** write unbounded `int` parameters with silent `_ ->` catch-alls or 10–97-arm digit/hex/ASCII `match` ladders (e.g. `✗ bad_hex(n: int) = match n { 0 -> "0", ..., 14 -> "e", _ -> "f" };`). Constrain the domain and use arithmetic, `from_codepoint`, constant `char_at`, or `zed/prelude/text.zed` (`hex_nibble`, `hex_nibble_upper`, `dec_digit`, `ascii_str`, `byte_to_hex`, `int_to_dec`, `bytes_to_hex`):
+1. **Zero bare magic numeric constants:** NEVER write bare integers when a constant has a domain or hardware meaning (e.g. `✗ op == 34 && inst.rn == 31 && inst.rd == 29` or `✗ op <= 3 || op >= 5 && op <= 8 || op == 30 || op == 32`). Every opcode, register, tag, flag, and wire code MUST carry a descriptive name.
+2. **Use bare `#atom`s for internal discriminants; group numeric constant families into maps (or bijective maps `K <-> V`):**
+   - If a tag/enum only exists inside Zed (no external numeric ABI/wire value), use bare atoms directly (`type LogicOp = #bic | #orn | #eon;`) — never integer codes.
+   - If a constant family maps symbolic names to fixed numeric values (opcodes, registers, wire/ELF/Wasm/ABI constants), **NEVER** write flat `A64_LOGIC_BIC = 0; A64_LOGIC_ORN = 1; A64_LOGIC_EON = 2;` clusters — group them into a constant map `A64_LOGIC = { #bic -> 0, #orn -> 1, #eon -> 2 };` (or a bijective map `K <-> V` with `.inv` when reverse code-to-name lookup is also needed) and index via `A64_LOGIC[#bic]`. Universal PE (`S0`) folds constant-key lookups to bare immediates at compile time with zero runtime overhead.
+   - Replace long numeric disjunction chains (`op == 30 || op == 32 || ...`) with named `IntervalSet`s, multi-range `is int[...]`, or atom sets.
+3. **Zero unbounded catch-alls or character match ladders:** **NEVER** write unbounded `int` parameters with silent `_ ->` catch-alls or 10–97-arm digit/hex/ASCII `match` ladders (e.g. `✗ bad_hex(n: int) = match n { 0 -> "0", ..., 14 -> "e", _ -> "f" };`). Constrain the domain (`int[0..=15]`, `int[0..=255]`, `int[0..<n]`, `f64[finite]`) and use arithmetic, `from_codepoint`, constant `char_at`, or `zed/prelude/text.zed` (`hex_nibble`, `hex_nibble_upper`, `dec_digit`, `ascii_str`, `byte_to_hex`, `int_to_dec`, `bytes_to_hex`).
+
+```zed
+// Prefer bare atoms when an internal discriminant needs no wire integer encoding.
+type LogicOp = #bic | #orn | #eon;
+
+// Group related numeric hardware/wire constants into one map (or bijective `K <-> V` map for two-way lookup).
+A64_LOGIC = { #bic -> 0, #orn -> 1, #eon -> 2 };
+
+A64_REG = { #fp -> 29, #lr -> 30, #sp -> 31 };
+
+// Name every hardware/domain constant instead of scattering bare magic integers across conditions.
+is_frame_reg(reg: int[0..=31]) -> bool {
+  fp = A64_REG[#fp] else #notFound -> -1;
+  lr = A64_REG[#lr] else #notFound -> -1;
+  sp = A64_REG[#sp] else #notFound -> -1;
+  reg == fp || reg == lr || reg == sp
+}
+
+logic_code(op: LogicOp) -> int = A64_LOGIC[op] else #notFound -> 0;
+
+main() -> int = logic_code(#orn) + (if is_frame_reg(31) then 10 else 0);
+```
 
 ```zed
 // ✓ IDIOMATIC: bounded `int[0..=15]` + total Unicode scalar `from_codepoint` (zero error union!)
@@ -409,7 +436,9 @@ main() -> int {
    - `xs.set(i, v) else #outOfBounds -> xs` → bounds-check first + `else #outOfBounds -> []` (`RC=1`).
    - `e else fallback`, `e else #a -> 1 else #b -> 2`, or `e else _ -> fallback` → single-`else` explicit atom(s) `e else #a -> 1, #b -> 2` or `e else { #a -> 1, #b -> 2 }` (`E_SYN_BARE_ELSE` / `E_SYNTAX_CHAINED_ELSE`; `else _ ->` is banned in `zed/selfhost/` hygiene).
    - `S(x: x, y: y)` → `S(x:, y:)` (`CanonFmt` punning).
+   - **Zero bare magic numbers & flat integer enum clusters:** Never scatter raw numeric opcodes/registers/tags across conditions (`op == 34 && inst.rn == 31`) or define flat `PREFIX_A = 0; PREFIX_B = 1;` clusters. Use bare `#atom`s for internal discriminants, group related numeric wire/hardware constants into maps (`A64_LOGIC = { #bic -> 0, #orn -> 1, #eon -> 2 }`) or bijective maps (`K <-> V` with `.inv`), and use `IntervalSet` / `is int[...]` / atom sets instead of long `op == ... || op == ...` disjunctions.
    - **No trivial 1-line constructor/method-forwarding wrappers:** Never define tiny boilerplate passthroughs such as `interval_set_empty() = IntervalSet.empty()`, `interval_set_union(a, b) = a.union(b)`, or `foo_new(x) = Foo(x:)` — call `IntervalSet.empty()`, `a.union(b)`, and `Foo(x:)` directly inline at the use site!
+   - **Leverage Zed's declarative compiler pushdowns:** Write `struct ... grammar { ... }` instead of manual byte/text scanners, `.map`/`.where`/`.foldl`/`><`/`for` pipelines (auto-fused in registers with zero intermediate RAM) instead of hand-allocated temp vectors, built-in `vjp`/`jvp`/`grad`/`hvp` and `with units(...)` instead of hand-rolled derivatives/scaling, and clean mathematical recurrences (`fib`, `lev`, affine wavefronts) rather than hand-unrolled C-style boilerplate.
    - `import libzed.foo;` → domain-qualified `import libzed.<domain>.<mod>;` (`core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, `vfs`).
 
 ## 9. Formatting (`CanonFmt`), `ZedDoc` (`--strict-links`), & `zed/selfhost/` Porting Rules ([`02-03 §4–§6`](./02-lexical-and-syntax/03-canonical-formatting.md#4-canonical-layout-spacing-and-punctuation-rules), [`03-06 §6.1`](./03-core-calculus-and-semantics/06-ports-capabilities-and-units.md#61-ports-purity-commit-strength-and-the-determinism-contract), [`06-01 §1.1–§1.2`](./06-tooling-and-architecture/01-tooling-and-ide.md#11-the-zedc-command-line-interface-and-build-modes), [`06-02 §2.1`](./06-tooling-and-architecture/02-self-hosting-and-bootstrap.md#21-bootstrap-philosophy-and-scope))
@@ -462,8 +491,8 @@ main(m: MainArgs) {
 
 1. Zero `local` inside blocks (`x = e;` private; `.x = e;` exposed only in bindable Form 2 blocks).
 2. `if c then a else b` (both expressions) OR `if c { ... } else { ... }` (both blocks); never mixed; `if`/`match` arms agree on exact exposed `.x` fields.
-3. Every integer parameter/field narrowed (`int[0..=15]`, `int[0..=255]`, `int[0..]`, etc.); zero character `match` ladders or catch-alls on closed domains.
-4. Explicit `#atom` handling (`else #outOfBounds -> ...` or `match`); zero bare `else`, zero `else _ ->` in `zed/selfhost/`, zero `-1` sentinels.
+3. Every integer parameter/field narrowed (`int[0..=15]`, `int[0..=255]`, `int[0..]`, etc.); zero character `match` ladders or catch-alls on closed domains; zero bare magic numeric constants or flat `PREFIX_A = 0; PREFIX_B = 1;` clusters (use bare `#atom`s, grouped maps `{ #k -> v }` / bijective maps `K <-> V`, and `IntervalSet` / atom sets).
+4. Explicit `#atom` handling (`else #outOfBounds -> ...`, `else #a -> d1, #b -> d2`, `else { #a -> d1, #_ -> d2 }`, or `match`); zero bare `else`, zero chained `else ... else ...`, zero `else _ ->` in `zed/selfhost/`, zero `-1` sentinels.
 5. Zero redundant `x' = x;` writes (`W_REDUNDANT_SELF_NEXT_ASSIGN`); at most one `x' = ...` per path (`E_DUPLICATE_NEXT_STATE_ASSIGN`).
 6. Zero unused bare locals or discarded expr statements (`W_UNUSED_VALUE`); use `_ = e;` deliberately.
 7. Bounds-check before `.set` with `else #outOfBounds -> []` (`RC=1` in-place reuse); iterative flat-arena algorithms strictly `<= O(n log n)`.

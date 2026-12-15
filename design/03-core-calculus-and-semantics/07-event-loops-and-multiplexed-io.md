@@ -1,5 +1,7 @@
 # 7. Event Loops, Multiplexed I/O, Supervision, and Backpressure
 
+> **Implementation Status (Post-`v0.0.1` — Planned):** `EventLoop`, `LoopGroup`, `Channel`, `BiChannel`, `libzed.sys.event_loop`, and the `E_EVENT_LOOP_*` diagnostics specified in this chapter are planned post-`v0.0.1` features and are not yet implemented in `crates/` or `zed/selfhost/`.
+
 **Related chapters:** [Kernel Calculus](./01-kernel-calculus.md) · [Streams, Waves & DBSP](./05-streams-waves-and-dbsp.md) · [Ports, Capabilities & Units](./06-ports-capabilities-and-units.md) · [Perceus Resources & `idempotentWrite`](../05-compilation-and-runtime/09-perceus-resources-and-idempotency.md) · [Code Generation & Targets](../05-compilation-and-runtime/04-codegen-and-targets.md) · [Runtime & Parallelism](../05-compilation-and-runtime/05-runtime-and-parallelism.md)
 
 This chapter specifies Zed's first-class **Event Loop** (`EventLoop`) and **Multi-Loop Network** (`LoopGroup` + typed `Channel(T)` / `BiChannel(A, B)`) architecture for multiplexing heterogeneous I/O ports, file watchers, timers, OS signals, sockets, and Zed `Stream(T)` pipelines across one or many concurrently running reactors with isolated lifecycles, bounded backpressure, and zero shared mutable state. It serves as the normative foundation for `libzed.sys.event_loop` and Zed's production HTTP/1.1, HTTP/2, HTTP/3 (QUIC), gRPC, and WebSocket server engine ([`docs/TODO.md` §5](../../docs/TODO.md#5-event-loop-reactor-production-web-server-stack--httparena-benchmarks)).

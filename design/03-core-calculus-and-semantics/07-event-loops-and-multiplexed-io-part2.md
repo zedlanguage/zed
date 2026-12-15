@@ -1,5 +1,7 @@
 # Event Loops and Multiplexed I/O (Part 2 (§7.10–§7.11))
 
+> **Implementation Status (Post-`v0.0.1` — Planned):** `EventLoop`, `LoopGroup`, `Channel`, `BiChannel`, `libzed.sys.event_loop`, and the `E_EVENT_LOOP_*` diagnostics specified in this chapter are planned post-`v0.0.1` features and are not yet implemented in `crates/` or `zed/selfhost/`.
+
 > **Previous:** [Part 1 (§7.1–§7.9)](./07-event-loops-and-multiplexed-io.md)
 
 ## 7.10 End-to-End Examples and Web-Server Architecture

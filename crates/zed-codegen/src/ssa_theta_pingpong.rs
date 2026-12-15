@@ -32,7 +32,6 @@ use zed_zir::{NodeId, RegionId, ValueId};
 
 use self::plan::{BoundSource, compute_trip_count, eval_bound_source, match_outer_slot};
 use crate::abi_map::{SsaVal, box_to_word};
-use crate::match_plan::is_cryptosafe_switch_scope;
 use crate::ssa_flat_vec::{FLAT_CAP_OFF, FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF};
 use crate::ssa_lower::FuncLowerCtx;
 
@@ -94,7 +93,7 @@ pub(crate) fn enter_outer_pingpong<M: Module>(
 ) -> PingPongOuterScope {
     let mut entries = Vec::new();
     let zir = fl.mctx.zir;
-    if !fl.mctx.opt.enabled || is_cryptosafe_switch_scope(zir, body) {
+    if !fl.mctx.opt.enabled || fl.mctx.ct_rc_scopes.is_cryptosafe_switch(body) {
         return PingPongOuterScope { entries };
     }
     let Some(breg) = zir.regions.get(body) else {

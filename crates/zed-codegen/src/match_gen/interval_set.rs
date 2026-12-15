@@ -27,7 +27,6 @@ use zed_zir::{
 use crate::CodegenError;
 use crate::abi_map::{INTERNAL_INTERVAL_SET_TAG, SsaVal, ValRepr, convert_repr};
 use crate::closure_gen::pack_words_to_slot;
-use crate::match_plan::is_cryptosafe_switch_scope;
 use crate::ssa_lower::FuncLowerCtx;
 
 /// Returns `true` when a `ZirType::Unit`-typed `ConstVal::Bytes` carries an
@@ -85,7 +84,7 @@ pub(crate) fn emit_test_interval_set_ssa<M: Module>(
             .zir
             .nodes
             .get(nid)
-            .is_some_and(|n| is_cryptosafe_switch_scope(fl.mctx.zir, n.region));
+            .is_some_and(|n| fl.mctx.ct_rc_scopes.is_cryptosafe_switch(n.region));
 
     let (x_i64, is_int_opt) = match fl.val(scrut_vid) {
         SsaVal::I64(x) => (x, None),
