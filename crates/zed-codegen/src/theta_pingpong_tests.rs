@@ -473,5 +473,18 @@ fn pingpong_runtime_jit_covers_reuse_grow_cow_and_empty_seed() -> TestRes {
     Ok(())
 }
 
+#[test]
+fn extract_compiled_debug_returns_none_before_compile() {
+    let ctx = cranelift_codegen::Context::new();
+    let res = crate::ssa_lower_ext::extract_compiled_debug(
+        cranelift_module::FuncId::from_u32(0),
+        "uncompiled".to_owned(),
+        zed_span::Span::synthetic(),
+        &[],
+        &ctx,
+    );
+    assert!(res.is_none());
+}
+
 #[path = "theta_pingpong_bailout_tests.rs"]
 mod bailouts;
