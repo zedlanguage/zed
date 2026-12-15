@@ -70,10 +70,6 @@ struct FzirParityVerdict {
 
 fz_get(v: Vec(int), i: int, fb: int) -> int = v[i] else #outOfBounds -> fb;
 
-local fz_set(v: Vec(int), i: int, val: int) -> Vec(int) = if i >= 0 && i < v.len {
-  v.set(i, val) else #outOfBounds -> []
-} else { v };
-
 local fz_bump(u: Vec(int), idx: int) -> Vec(int) = if idx < 0 || idx >= u.len { u } else {
   nv = fz_get(u, idx, 0) + 1;
   u.set(idx, nv) else #outOfBounds -> []
