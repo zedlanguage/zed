@@ -247,7 +247,9 @@ fn build_matrix_to_rolling_fallbacks(
                 le3,
                 |b, rt| {
                     let s1 = shift(b, rt, pl[0], PrimOp::Sub, 1)?;
-                    call_self(b, rt, fl, &[s1])
+                    let s2 = shift(b, rt, pl[0], PrimOp::Sub, 2)?;
+                    let (v1, v2) = (call_self(b, rt, fl, &[s1])?, call_self(b, rt, fl, &[s2])?);
+                    Ok(b.emit_prim(rt, PrimOp::Add, &[v1, v2], i_f(), sp())?.1)
                 },
                 |b, rf| {
                     let s2 = shift(b, rf, pl[0], PrimOp::Sub, 2)?;
@@ -377,6 +379,7 @@ fn else_handle_calls_and_matrix_to_rolling_fallbacks_match_jit() -> Res {
         parent: DenseMap::new(),
         else_parent: DenseMap::new(),
         calls: vec![cnid],
+        max_path_calls: 0,
     };
     let resolve = |v: ValueId| v;
     let ctx = GuardCtx {
@@ -477,6 +480,7 @@ fn plan_matrix_rejects_post_processing_and_trapping_ops_on_leaf_path() -> Res {
             parent,
             else_parent: DenseMap::new(),
             calls: scan0.calls.clone(),
+            max_path_calls: 0,
         };
         let inp = DomainInput {
             body: body0,

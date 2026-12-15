@@ -462,7 +462,7 @@ fn pmu_scaling_negative_controls_fail_loudly() -> TestRes {
             let mut acc = 0u64;
             for i in 0..n {
                 for j in 0..n {
-                    acc = acc.wrapping_add((i * 31 + j) as u64);
+                    acc = acc.wrapping_add(black_box((i * 31 + j) as u64));
                 }
             }
             black_box(acc)

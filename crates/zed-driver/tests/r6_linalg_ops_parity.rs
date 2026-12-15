@@ -469,7 +469,7 @@ fn r6_linalg_prelude_linking_hygiene_privacy_and_shadowing() -> TestRes {
     assert!(!plain_prep.source.contains("la_gauss_fwd"));
     let norm_prep = prepare_source_with_prelude("main() -> f64 = norm2([3.0, 4.0]);\n", true);
     assert!(norm_prep.prelude_used);
-    assert!(norm_prep.source.contains("__zed_prel_la_sqrt"));
+    assert!(norm_prep.source.contains("__zed_prel_la_nv"));
 
     // Private `local la_sqrt` helper is strictly invisible to user code.
     let priv_u = compile_source(
