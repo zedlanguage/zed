@@ -103,6 +103,8 @@ pub struct LowerModuleCtx<'a, M: Module> {
     pub(crate) slp: ModuleSlpState,
     /// Lowered declarative 2D `Ring2` wavefront families keyed by outer `Theta` `NodeId`.
     pub(crate) wavefront_2d_families: FastHashMap<NodeId, LoweredWavefront2DFamily>,
+    /// Precomputed `O(1)` constant-time RC scope index.
+    pub(crate) ct_rc_scopes: crate::ssa_flat_mut::CtRcScopeIndex,
 }
 
 impl<M: Module> LowerModuleCtx<'_, M> {
@@ -258,6 +260,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         par_bool,
         slp: ModuleSlpState::new(zir, opt.enabled, opts.backends),
         wavefront_2d_families,
+        ct_rc_scopes: crate::ssa_flat_mut::CtRcScopeIndex::build(zir),
     });
     let mut fb_ctx = Box::new(FunctionBuilderContext::new());
     let func_metas: Vec<FuncMeta> = mctx.funcs.iter().map(|(_, &m)| m).collect();
