@@ -103,6 +103,6 @@ fn zir_to_kernel_ops_covers_all_simple_prims_and_string_concat() -> TestRes {
     b.set_entry(fid);
 
     let oracle = zir_module_to_kernel_oracle(&b.finish(), &interner)?;
-    assert!(!oracle.fns.is_empty());
+    assert!(!oracle.functions.is_empty());
     Ok(())
 }
