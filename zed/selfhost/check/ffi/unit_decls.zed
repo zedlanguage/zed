@@ -314,7 +314,7 @@ local is_valid_foreign_library_spec(lib: Utf8String) -> bool {
       initial .colons = 0;
       while i < n && !bad;
       b = lib.byte_at(i) else #outOfBounds -> 0;
-      if b < 32 || b == 127 || b == 92 {
+      if b < 32 || b is int[92, 127] {
         bad' = true;
       } else if b == 47 {
         slashes' = slashes + 1;

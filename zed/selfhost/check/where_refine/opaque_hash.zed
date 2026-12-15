@@ -20,6 +20,78 @@ import types.arena_node.{TypeArena, TypeId};
 
 import types.print.{format_type};
 
+/// Binary operator discriminant tags for opaque predicate hashing.
+local BINOP_TAG_MUL = 3;
+
+/// Constant `BINOP_TAG_DIV` (`4`): binop tag div.
+local BINOP_TAG_DIV = 4;
+
+/// Constant `BINOP_TAG_MOD` (`5`): binop tag mod.
+local BINOP_TAG_MOD = 5;
+
+/// Constant `BINOP_TAG_EQ` (`6`): binop tag eq.
+local BINOP_TAG_EQ = 6;
+
+/// Constant `BINOP_TAG_NE` (`7`): binop tag ne.
+local BINOP_TAG_NE = 7;
+
+/// Constant `BINOP_TAG_LT` (`8`): binop tag lt.
+local BINOP_TAG_LT = 8;
+
+/// Constant `BINOP_TAG_LE` (`9`): binop tag le.
+local BINOP_TAG_LE = 9;
+
+/// Constant `BINOP_TAG_GT` (`10`): binop tag gt.
+local BINOP_TAG_GT = 10;
+
+/// Constant `BINOP_TAG_GE` (`11`): binop tag ge.
+local BINOP_TAG_GE = 11;
+
+/// Constant `BINOP_TAG_AND` (`12`): binop tag and.
+local BINOP_TAG_AND = 12;
+
+/// Constant `BINOP_TAG_OR` (`13`): binop tag or.
+local BINOP_TAG_OR = 13;
+
+/// Predicate expression discriminant tags for opaque predicate hashing.
+local EXPR_TAG_INT = 3;
+
+/// Constant `EXPR_TAG_FLOAT` (`4`): expr tag float.
+local EXPR_TAG_FLOAT = 4;
+
+/// Constant `EXPR_TAG_BOOL` (`5`): expr tag bool.
+local EXPR_TAG_BOOL = 5;
+
+/// Constant `EXPR_TAG_STR` (`6`): expr tag str.
+local EXPR_TAG_STR = 6;
+
+/// Constant `EXPR_TAG_ATOM` (`7`): expr tag atom.
+local EXPR_TAG_ATOM = 7;
+
+/// Constant `EXPR_TAG_LEN` (`8`): expr tag len.
+local EXPR_TAG_LEN = 8;
+
+/// Constant `EXPR_TAG_FIELD` (`9`): expr tag field.
+local EXPR_TAG_FIELD = 9;
+
+/// Constant `EXPR_TAG_UNARY` (`10`): expr tag unary.
+local EXPR_TAG_UNARY = 10;
+
+/// Constant `EXPR_TAG_BINARY` (`11`): expr tag binary.
+local EXPR_TAG_BINARY = 11;
+
+/// Constant `EXPR_TAG_INT_RANGE` (`12`): expr tag int range.
+local EXPR_TAG_INT_RANGE = 12;
+
+/// Constant `EXPR_TAG_INT_SET` (`13`): expr tag int set.
+local EXPR_TAG_INT_SET = 13;
+
+/// Constant `EXPR_TAG_IS_TYPE` (`14`): expr tag is type.
+local EXPR_TAG_IS_TYPE = 14;
+
+/// Constant `EXPR_TAG_CALL` (`15`): expr tag call.
+local EXPR_TAG_CALL = 15;
+
 /// Domain tag for alpha-normalized opaque `where` predicate atoms.
 DOMAIN_OPAQUE_ATOM = "zed.where.opaque.v1";
 
@@ -33,17 +105,17 @@ local unop_tag(op: WhereUnaryOp) -> int = match op { #neg -> 1, #not -> 2 };
 local binop_tag(op: WhereBinOp) -> int = match op {
   #add -> 1,
   #sub -> 2,
-  #mul -> 3,
-  #div -> 4,
-  #modOp -> 5,
-  #eq -> 6,
-  #ne -> 7,
-  #lt -> 8,
-  #le -> 9,
-  #gt -> 10,
-  #ge -> 11,
-  #and -> 12,
-  #or -> 13,
+  #mul -> BINOP_TAG_MUL,
+  #div -> BINOP_TAG_DIV,
+  #modOp -> BINOP_TAG_MOD,
+  #eq -> BINOP_TAG_EQ,
+  #ne -> BINOP_TAG_NE,
+  #lt -> BINOP_TAG_LT,
+  #le -> BINOP_TAG_LE,
+  #gt -> BINOP_TAG_GT,
+  #ge -> BINOP_TAG_GE,
+  #and -> BINOP_TAG_AND,
+  #or -> BINOP_TAG_OR,
 };
 
 /// Resolves [sym] in [it], returning `""` if missing.
@@ -65,33 +137,37 @@ local hash_where_step(
     if sym.raw == binder.raw then h.write_tag(1) else h.write_tag(2).write_str(rsym(interner, sym)),
     rest,
   ),
-  #intLit(n) -> (h.write_tag(3).write_str(diag_int_dec(n)), rest),
-  #floatBits(bits) -> (h.write_tag(4).write_u64(bits), rest),
-  #boolLit(b) -> (h.write_tag(5).write_bool(b), rest),
-  #strLit(s) -> (h.write_tag(6).write_str(s), rest),
-  #atomLit(sym) -> (h.write_tag(7).write_str(rsym(interner, sym)), rest),
-  #len(inner) -> (h.write_tag(8), rest.push(inner)),
-  #field(f) -> (h.write_tag(9).write_str(rsym(interner, f.field)), rest.push(f.base)),
-  #unary(u) -> (h.write_tag(10).write_tag(unop_tag(u.op)), rest.push(u.arg)),
-  #binary(b) -> (h.write_tag(11).write_tag(binop_tag(b.op)), rest.push(b.rhs).push(b.lhs)),
+  #intLit(n) -> (h.write_tag(EXPR_TAG_INT).write_str(diag_int_dec(n)), rest),
+  #floatBits(bits) -> (h.write_tag(EXPR_TAG_FLOAT).write_u64(bits), rest),
+  #boolLit(b) -> (h.write_tag(EXPR_TAG_BOOL).write_bool(b), rest),
+  #strLit(s) -> (h.write_tag(EXPR_TAG_STR).write_str(s), rest),
+  #atomLit(sym) -> (h.write_tag(EXPR_TAG_ATOM).write_str(rsym(interner, sym)), rest),
+  #len(inner) -> (h.write_tag(EXPR_TAG_LEN), rest.push(inner)),
+  #field(f) -> (h.write_tag(EXPR_TAG_FIELD).write_str(rsym(interner, f.field)), rest.push(f.base)),
+  #unary(u) -> (h.write_tag(EXPR_TAG_UNARY).write_tag(unop_tag(u.op)), rest.push(u.arg)),
+  #binary(b) -> (h.write_tag(EXPR_TAG_BINARY).write_tag(binop_tag(b.op)), rest.push(b.rhs).push(b.lhs)),
   #inRange(ir) -> (
-    h.write_tag(12).write_str(diag_int_dec(ir.lo)).write_str(diag_int_dec(ir.hi)).write_bool(ir.inclusive),
+    h
+      .write_tag(EXPR_TAG_INT_RANGE)
+      .write_str(diag_int_dec(ir.lo))
+      .write_str(diag_int_dec(ir.hi))
+      .write_bool(ir.inclusive),
     rest.push(ir.target),
   ),
   #inSet(is2) -> {
     h1 = loop i {
-      initial .hc = h.write_tag(13).write_u64(is2.elems.len);
+      initial .hc = h.write_tag(EXPR_TAG_INT_SET).write_u64(is2.elems.len);
       while i < is2.elems.len;
       hc' = hc.write_str(diag_int_dec(is2.elems[i] else #outOfBounds -> 0));
     }.hc;
     (h1, rest.push(is2.target))
   },
   #isType(it) -> (
-    h.write_tag(14).write_bool(it.negated).write_str(format_type(arena, interner, it.ty.raw)),
+    h.write_tag(EXPR_TAG_IS_TYPE).write_bool(it.negated).write_str(format_type(arena, interner, it.ty.raw)),
     rest.push(it.target),
   ),
   #call(c) -> {
-    h1 = h.write_tag(15).write_str(rsym(interner, c.callee)).write_u64(c.args.len);
+    h1 = h.write_tag(EXPR_TAG_CALL).write_str(rsym(interner, c.callee)).write_u64(c.args.len);
     s1 = loop {
       initial i = c.args.len - 1;
       initial .s = rest;

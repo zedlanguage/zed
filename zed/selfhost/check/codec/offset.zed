@@ -11,7 +11,7 @@ import check.s5a_core.arr.{s5a_int_to_str};
 import intern.interner.{SymId};
 
 /// Maximum unsigned 64-bit integer (`2^64 - 1 = 18446744073709551615`) for checked `u64` parity.
-local U64_MAX: int = 18446744073709551615;
+local u64_max() -> int = 18446744073709551615;
 
 /// Errors returned when constructing or applying a codec layer offset map.
 ///
@@ -68,7 +68,7 @@ layer_offset_affine(base_start: int, stride: int) -> LayerOffsetMap = #affine(ba
 local checked_u64_affine(base: int, delta: int, stride: int) -> #ok(int) | #err(OffsetMapError) {
   if base < 0 || delta < 0 || stride < 0 { #err(#offsetOverflow) } else {
     val = base + delta * stride;
-    if val > U64_MAX then #err(#offsetOverflow) else #ok(val)
+    if val > u64_max() then #err(#offsetOverflow) else #ok(val)
   }
 }
 

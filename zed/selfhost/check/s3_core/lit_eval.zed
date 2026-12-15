@@ -18,6 +18,42 @@ import syntax.ast.{AstArena, arena_expr};
 
 import syntax.ast.ids.{ExprId};
 
+/// ASCII `'-'` byte code.
+local ASCII_MINUS = 45;
+
+/// ASCII `'0'` byte code.
+local ASCII_DIGIT_0 = 48;
+
+/// ASCII `'_'` separator byte code.
+local ASCII_UNDERSCORE = 95;
+
+/// Uppercase hex offset (`'A' - 10 = 55`).
+local HEX_UPPER_OFFSET = 55;
+
+/// Lowercase hex offset (`'a' - 10 = 87`).
+local HEX_LOWER_OFFSET = 87;
+
+/// Octal radix (`8`).
+local RADIX_OCT = 8;
+
+/// Decimal radix (`10`).
+local RADIX_DEC = 10;
+
+/// Hexadecimal radix (`16`).
+local RADIX_HEX = 16;
+
+/// Multiplication operator tag in constant-fold dispatch.
+local OP_TAG_MUL = 3;
+
+/// Integer division operator tag in constant-fold dispatch.
+local OP_TAG_DIV = 4;
+
+/// Modulo operator tag in constant-fold dispatch.
+local OP_TAG_MOD = 5;
+
+/// Signed 64-bit integer maximum (`2^63 - 1`).
+local I64_MAX_VAL = 9223372036854775807;
+
 /// Formats an arbitrary-precision signed integer as canonical base-10 decimal text.
 ///
 /// ## Params
@@ -87,9 +123,9 @@ str_strip_suffix(s: Utf8String, suffix: Utf8String) -> Utf8String | #none {
 /// ## Returns
 /// Digit value `0..<radix`, or `-1`.
 local decode_digit(b: int, radix: int) -> int {
-  d = if b is int[48..=57] { b - 48 } else if b is int[97..=102] { b - 87 } else if b is int[65..=70] {
-    b - 55
-  } else { -1 };
+  d = if b is int[48..=57] { b - ASCII_DIGIT_0 } else if b is int[97..=102] {
+    b - HEX_LOWER_OFFSET
+  } else if b is int[65..=70] { b - HEX_UPPER_OFFSET } else { -1 };
   if d >= 0 && d < radix then d else -1
 }
 
@@ -105,14 +141,14 @@ local decode_digit(b: int, radix: int) -> int {
 parse_int_lexeme(raw: Utf8String) -> int | #none {
   n = raw.byte_len;
   if n == 0 { #none } else {
-    (start, neg) = if (raw.byte_at(0) else #outOfBounds -> 0) == 45 then (1, true) else (0, false);
+    (start, neg) = if (raw.byte_at(0) else #outOfBounds -> 0) == ASCII_MINUS then (1, true) else (0, false);
     rem_len = n - start;
-    (radix, body_start) = if rem_len >= 2 && (raw.byte_at(start) else #outOfBounds -> 0) == 48 {
+    (radix, body_start) = if rem_len >= 2 && (raw.byte_at(start) else #outOfBounds -> 0) == ASCII_DIGIT_0 {
       p = raw.byte_at(start + 1) else #outOfBounds -> 0;
-      if p is int[88, 120] { (16, start + 2) } else if p is int[66, 98] {
+      if p is int[88, 120] { (RADIX_HEX, start + 2) } else if p is int[66, 98] {
         (2, start + 2)
-      } else if p is int[79, 111] { (8, start + 2) } else { (10, start) }
-    } else { (10, start) };
+      } else if p is int[79, 111] { (RADIX_OCT, start + 2) } else { (RADIX_DEC, start) }
+    } else { (RADIX_DEC, start) };
     st = loop {
       initial i = body_start;
       initial .acc = 0;
@@ -120,7 +156,7 @@ parse_int_lexeme(raw: Utf8String) -> int | #none {
       initial .ok = true;
       while i < n && ok;
       b = raw.byte_at(i) else #outOfBounds -> 0;
-      if b != 95 {
+      if b != ASCII_UNDERSCORE {
         d = decode_digit(b, radix);
         if d < 0 {
           ok' = false;
@@ -146,7 +182,7 @@ local type EvalStep = #enter(ExprId) | #neg | #bin(int);
 /// Evaluates one binary operator (`1=+`, `2=-`, `3=*`, `4=div`, `5=mod`), returning `#none` on invalid
 /// divisor.
 local apply_const_bin(tag: int, lhs: int, rhs: int) -> int | #none = if tag == 1 { lhs + rhs } else if tag
-  == 2 { lhs - rhs } else if tag == 3 { lhs * rhs } else if tag == 4 {
+  == 2 { lhs - rhs } else if tag == OP_TAG_MUL { lhs * rhs } else if tag == OP_TAG_DIV {
   if rhs == 0 then #none else lhs div rhs
 } else if rhs <= 0 { #none } else { lhs mod rhs };
 
@@ -167,7 +203,14 @@ local step_enter_const_int(
     #not -> (wrest, vals, false),
   },
   #binary(b) -> {
-    tag = match b.op { #add -> 1, #sub -> 2, #mul -> 3, #intDiv -> 4, #mod -> 5, _ -> 0 };
+    tag = match b.op {
+      #add -> 1,
+      #sub -> 2,
+      #mul -> OP_TAG_MUL,
+      #intDiv -> OP_TAG_DIV,
+      #mod -> OP_TAG_MOD,
+      _ -> 0,
+    };
     if tag == 0 { (wrest, vals, false) } else {
       (wrest.push(#bin(tag)).push(#enter(b.rhs)).push(#enter(b.lhs)), vals, true)
     }
@@ -226,8 +269,8 @@ eval_const_int(ast: AstArena, interner: StringInterner, root: ExprId) -> int | #
 /// ## Returns
 /// Constant 64-bit integer value, or `#none` when non-constant or out of `i64` bounds.
 eval_const_i64(ast: AstArena, interner: StringInterner, root: ExprId) -> int | #none {
-  i64_max = 9223372036854775807;
-  i64_min = -9223372036854775807 - 1;
+  i64_max = I64_MAX_VAL;
+  i64_min = -I64_MAX_VAL - 1;
   match eval_const_int(ast, interner, root) {
     #none -> #none,
     v -> if v >= i64_min && v <= i64_max then v else #none,

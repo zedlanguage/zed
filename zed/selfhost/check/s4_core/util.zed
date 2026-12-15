@@ -27,6 +27,45 @@ import types.float_domain.{FloatKind};
 
 import zir.codec_text_float_parse.{parse_f32_token, parse_f64_token, pow_int};
 
+/// ASCII `'0'` byte code.
+local ASCII_DIGIT_0 = 48;
+
+/// ASCII `'-'` byte code.
+local ASCII_MINUS = 45;
+
+/// ASCII `'.'` byte code.
+local ASCII_DOT = 46;
+
+/// ASCII `'_'` byte code.
+local ASCII_UNDERSCORE = 95;
+
+/// ASCII `'r'` rational suffix byte code.
+local ASCII_LOWER_R = 114;
+
+/// 7-bit ASCII byte mask (`0x7F`).
+local ASCII_MASK_7 = 127;
+
+/// Uppercase hex offset (`'A' - 10 = 55`).
+local HEX_UPPER_OFFSET = 55;
+
+/// Lowercase hex offset (`'a' - 10 = 87`).
+local HEX_LOWER_OFFSET = 87;
+
+/// Octal radix (`8`).
+local RADIX_OCT = 8;
+
+/// Decimal radix (`10`).
+local RADIX_DEC = 10;
+
+/// Hexadecimal radix (`16`).
+local RADIX_HEX = 16;
+
+/// Byte length of 3-character float suffixes (`"f16"`, `"f32"`, `"f64"`).
+local SUFFIX_LEN_FXX = 3;
+
+/// Byte length of the `"bf16"` float suffix.
+local SUFFIX_LEN_BF16 = 4;
+
 /// Packs [sp] into a comparable `(file, start, end)` integer triple for `Map` keys.
 ///
 /// ## Params
@@ -173,17 +212,17 @@ strip_underscores(raw: Utf8String) -> Utf8String = loop i {
   initial .out = "";
   while i < raw.byte_len;
   b = raw.byte_at(i) else #outOfBounds -> 0;
-  if b != 95 {
-    ch = from_codepoint(bitAnd(b, 127));
+  if b != ASCII_UNDERSCORE {
+    ch = from_codepoint(bitAnd(b, ASCII_MASK_7));
     out' = out ++ ch;
   };
 }.out;
 
 /// Decodes one ASCII digit byte in base [radix] (`2..=16`), returning `-1` if invalid.
 local decode_digit(b: int, radix: int) -> int {
-  d = if b is int[48..=57] { b - 48 } else if b is int[65..=70] { b - 55 } else if b is int[97..=102] {
-    b - 87
-  } else { -1 };
+  d = if b is int[48..=57] { b - ASCII_DIGIT_0 } else if b is int[65..=70] {
+    b - HEX_UPPER_OFFSET
+  } else if b is int[97..=102] { b - HEX_LOWER_OFFSET } else { -1 };
   if d >= 0 && d < radix then d else -1
 }
 
@@ -203,11 +242,11 @@ parse_int_lexeme(raw: Utf8String, neg: bool) -> int | #none {
   if n == 0 { #none } else {
     b0 = clean.byte_at(0) else #outOfBounds -> 0;
     b1 = clean.byte_at(1) else #outOfBounds -> 0;
-    (start, radix) = if n >= 2 && b0 == 48 && b1 is int[88, 120] { (2, 16) } else if n >= 2
-      && b0 == 48
-      && b1 is int[66, 98] { (2, 2) } else if n >= 2 && b0 == 48 && b1 is int[79, 111] { (2, 8) } else {
-      (0, 10)
-    };
+    (start, radix) = if n >= 2 && b0 == ASCII_DIGIT_0 && b1 is int[88, 120] { (2, RADIX_HEX) } else if n >= 2
+      && b0 == ASCII_DIGIT_0
+      && b1 is int[66, 98] { (2, 2) } else if n >= 2 && b0 == ASCII_DIGIT_0 && b1 is int[79, 111] {
+      (2, RADIX_OCT)
+    } else { (0, RADIX_DEC) };
     if start >= n { #none } else {
       st = loop i {
         initial .acc = 0;
@@ -252,8 +291,8 @@ parse_rat_lit(raw: Utf8String) -> Rat | #none {
   clean = strip_underscores(raw);
   n0 = clean.byte_len;
   if n0 == 0 { #none } else {
-    end = if (clean.byte_at(n0 - 1) else #outOfBounds -> 0) == 114 then n0 - 1 else n0;
-    (start, neg) = if end > 0 && (clean.byte_at(0) else #outOfBounds -> 0) == 45 { (1, true) } else {
+    end = if (clean.byte_at(n0 - 1) else #outOfBounds -> 0) == ASCII_LOWER_R then n0 - 1 else n0;
+    (start, neg) = if end > 0 && (clean.byte_at(0) else #outOfBounds -> 0) == ASCII_MINUS { (1, true) } else {
       (0, false)
     };
     if start >= end { #none } else {
@@ -266,18 +305,18 @@ parse_rat_lit(raw: Utf8String) -> Rat | #none {
         initial .ok = true;
         while i < end && ok;
         b = clean.byte_at(i) else #outOfBounds -> 0;
-        if b == 46 {
+        if b == ASCII_DOT {
           if seen_dot {
             ok' = false;
           } else {
             seen_dot' = true;
           };
         } else {
-          d = decode_digit(b, 10);
+          d = decode_digit(b, RADIX_DEC);
           if d < 0 {
             ok' = false;
           } else {
-            num' = num * 10 + d;
+            num' = num * RADIX_DEC + d;
             digits' = digits + 1;
             if seen_dot {
               frac' = frac + 1;
@@ -289,7 +328,7 @@ parse_rat_lit(raw: Utf8String) -> Rat | #none {
       if !st.ok || st.digits == 0 { #none } else {
         num_i = int_from_zed(st.num);
         signed_num = if neg then int_neg(num_i) else num_i;
-        den_i = if st.frac == 0 then int_one() else int_from_zed(pow_int(10, st.frac));
+        den_i = if st.frac == 0 then int_one() else int_from_zed(pow_int(RADIX_DEC, st.frac));
         match rat_new(signed_num, den_i) {
           #divByZero -> #none,
           #nonPositiveModulus -> #none,
@@ -315,10 +354,15 @@ parse_rat_lit(raw: Utf8String) -> Rat | #none {
 /// Pair `(core_text, optional_float_kind)`.
 split_float_suffix(clean: Utf8String) -> (Utf8String, FloatKind | #none) {
   n = clean.byte_len;
-  if n >= 4 && clean.slice(n - 4, n) == "bf16" { (clean.slice(0, n - 4), #bf16) } else if n >= 3
-    && clean.slice(n - 3, n) == "f16" { (clean.slice(0, n - 3), #f16) } else if n >= 3
-    && clean.slice(n - 3, n) == "f32" { (clean.slice(0, n - 3), #f32) } else if n >= 3
-    && clean.slice(n - 3, n) == "f64" { (clean.slice(0, n - 3), #f64) } else { (clean, #none) }
+  if n >= SUFFIX_LEN_BF16 && clean.slice(n - SUFFIX_LEN_BF16, n) == "bf16" {
+    (clean.slice(0, n - SUFFIX_LEN_BF16), #bf16)
+  } else if n >= SUFFIX_LEN_FXX && clean.slice(n - SUFFIX_LEN_FXX, n) == "f16" {
+    (clean.slice(0, n - SUFFIX_LEN_FXX), #f16)
+  } else if n >= SUFFIX_LEN_FXX && clean.slice(n - SUFFIX_LEN_FXX, n) == "f32" {
+    (clean.slice(0, n - SUFFIX_LEN_FXX), #f32)
+  } else if n >= SUFFIX_LEN_FXX && clean.slice(n - SUFFIX_LEN_FXX, n) == "f64" {
+    (clean.slice(0, n - SUFFIX_LEN_FXX), #f64)
+  } else { (clean, #none) }
 }
 
 /// Parses a Zed floating-point literal lexeme into `(CanonF64, optional_FloatKind)`.
@@ -347,10 +391,13 @@ parse_float_lexeme(raw: Utf8String, neg: bool) -> (CanonF64, FloatKind | #none) 
 /// introducing `FloatKind` atoms.
 local strip_float_suffix(clean: Utf8String) -> Utf8String {
   n = clean.byte_len;
-  t4 = if n >= 4 then clean.slice(n - 4, n) else "";
-  t3 = if n >= 3 then clean.slice(n - 3, n) else "";
+  t4 = if n >= SUFFIX_LEN_BF16 then clean.slice(n - SUFFIX_LEN_BF16, n) else "";
+  t3 = if n >= SUFFIX_LEN_FXX then clean.slice(n - SUFFIX_LEN_FXX, n) else "";
   is3 = t3 == "f16" || t3 == "f32" || t3 == "f64";
-  if t4 == "bf16" then clean.slice(0, n - 4) else if is3 then clean.slice(0, n - 3) else clean
+  if t4 == "bf16" then clean.slice(0, n - SUFFIX_LEN_BF16) else if is3 then clean.slice(
+    0,
+    n - SUFFIX_LEN_FXX,
+  ) else clean
 }
 
 /// Parses a Zed `f32` literal lexeme into a canonical `CanonF32`.

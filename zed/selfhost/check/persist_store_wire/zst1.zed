@@ -12,15 +12,44 @@ import syntax.ast.{AstArena, arena_decl, arena_expr};
 
 import syntax.ast.expr_ops.{RecordField};
 
+/// Low byte mask and little-endian byte shift amounts.
+local BYTE_MASK = 255;
+
+/// Constant `SHIFT_BYTE_1` (`8`): shift byte 1.
+local SHIFT_BYTE_1 = 8;
+
+/// Constant `SHIFT_BYTE_2` (`16`): shift byte 2.
+local SHIFT_BYTE_2 = 16;
+
+/// Constant `SHIFT_BYTE_3` (`24`): shift byte 3.
+local SHIFT_BYTE_3 = 24;
+
+/// Unsigned 16-bit maximum length for wire-encoded names.
+local U16_MAX = 65535;
+
+/// Wire header magic bytes (`"ZST1"`).
+local ZST1_MAGIC_Z = 90;
+
+/// Constant `ZST1_MAGIC_S` (`83`): zst1 magic s.
+local ZST1_MAGIC_S = 83;
+
+/// Constant `ZST1_MAGIC_T` (`84`): zst1 magic t.
+local ZST1_MAGIC_T = 84;
+
+/// Constant `ZST1_MAGIC_1` (`49`): zst1 magic 1.
+local ZST1_MAGIC_1 = 49;
+
 /// Appends little-endian 32-bit unsigned integer [v] onto byte array [out].
 local push_u32_le(out: [int], v: int) -> [int] = out
-  .push(bitAnd(v, 255))
-  .push(bitAnd(shr(v, 8), 255))
-  .push(bitAnd(shr(v, 16), 255))
-  .push(bitAnd(shr(v, 24), 255));
+  .push(bitAnd(v, BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT_BYTE_1), BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT_BYTE_2), BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT_BYTE_3), BYTE_MASK));
 
 /// Appends little-endian 16-bit unsigned integer [v] onto byte array [out].
-local push_u16_le(out: [int], v: int) -> [int] = out.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+local push_u16_le(out: [int], v: int) -> [int] = out
+  .push(bitAnd(v, BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT_BYTE_1), BYTE_MASK));
 
 /// Flat `$O(N \log N)` (`RC=1`) bottom-up merge sort for `(sym_id, name)` entries by ascending `sym_id`.
 local sort_sym_entries(xs: [(int, Utf8String)]) -> [(int, Utf8String)] = if xs.len <= 1 { xs } else {
@@ -137,13 +166,19 @@ encode_zst1_unit_symbols(sw: StoreWireState, ast: AstArena, it0: StringInterner)
     ps' = match m3.get(k) { #notFound -> ps, nm -> ps.push((k, nm)) };
   }.ps;
   sorted = sort_sym_entries(pairs);
-  hdr = push_u32_le(push_u32_le(push_u32_le([90, 83, 84, 49], ok_sym.raw), cm_sym.raw), sorted.len);
+  hdr = push_u32_le(
+    push_u32_le(
+      push_u32_le([ZST1_MAGIC_Z, ZST1_MAGIC_S, ZST1_MAGIC_T, ZST1_MAGIC_1], ok_sym.raw),
+      cm_sym.raw,
+    ),
+    sorted.len,
+  );
   blob = loop i {
     initial .out = hdr;
     while i < sorted.len;
     pr = sorted[i] else #outOfBounds -> (0, "");
     nm = pr[1];
-    blen = min(nm.byte_len, 65535);
+    blen = min(nm.byte_len, U16_MAX);
     o1 = push_u16_le(push_u32_le(out, pr[0]), blen);
     out' = loop j {
       initial .ob = o1;
