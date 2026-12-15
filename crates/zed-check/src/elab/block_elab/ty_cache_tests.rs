@@ -9,7 +9,7 @@ use zed_num::Int;
 use zed_types::{ArrayLen, MorphismProps, RecordField, RecordRow, TypeArena, TypeId, TypeNode};
 use zed_zir::{DomainSummary, ZirType};
 
-use super::{lower_type_to_edge_fact_dag, TypeFactCache};
+use super::{TypeFactCache, lower_type_to_edge_fact_dag};
 
 fn build_deep_tuple_dag(arena: &mut TypeArena, depth: usize) -> TypeId {
     let mut cur = arena.intern(TypeNode::Int(IntDomain::top()));
