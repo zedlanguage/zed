@@ -399,14 +399,16 @@ fn middle_end_and_pure_zed_cache_error_propagation_edges() -> TestRes {
     bad_sp.stream_plans.push(zed_zir::StreamPlan {
         stages: vec![zed_zir::StreamStage {
             id: zed_zir::StreamStageId(0),
+            region_id: 0,
+            scope: zed_zir::WaveScopeDepth(0),
+            order: zed_zir::OrderTag::Lex,
+            effect: zed_zir::StreamEffect::Pure,
             kind: zed_zir::StreamStageKind::Map {
                 input: zed_zir::StreamStageId(0),
                 op: zed_zir::StreamMapOp::Identity,
                 invertibility: zed_zir::ZirEdgeInvertibility::Bijective,
                 witness: None,
             },
-            key_repr: zed_zir::ZirType::Int,
-            val_repr: zed_zir::ZirType::Int,
         }],
         outputs: vec![zed_zir::StreamStageId(0)],
     });
