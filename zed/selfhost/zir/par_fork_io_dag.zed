@@ -319,18 +319,14 @@ validate_dag_acyclic_and_transitive_reduced(index: int, n: int, edges: [DagChunk
   }
 }
 
-/// Validates strict `VersionRank` monotonicity for a single inter-chunk input.
+/// Resolves forwarded outer inputs for `#dagSchedule` node [node_id], stripping any `#guarded` predicate.
 ///
 /// ## Params
 /// - [m]: Enclosing [ZirModule].
-/// - [plan]: Target [DagSchedulePlan].
-/// - [src]: Input binding source.
-/// - [dst_param]: Consumer chunk parameter value.
-/// - [rank_by_val]: Indexed `ValueId -> VersionRank` map.
+/// - [node_id]: Target `#dagSchedule` node id.
 ///
 /// ## Returns
-/// `#ok` when unranked, outer, or strictly ordered; else `#err(ZirError)`. Resolves forwarded outer inputs
-/// for `#dagSchedule` node [node_id], stripping any `#guarded` predicate.
+/// Forwarded outer [ValueId] list.
 local dag_outer_inputs(m: ZirModule, node_id: NodeId) -> [ValueId] {
   ins: [ValueId] = match zir_node_inputs(m, node_id) { #some(xs) -> xs, #none -> [] };
   if node_id < 0 || node_id >= m.nodes.len { ins } else {
@@ -338,6 +334,18 @@ local dag_outer_inputs(m: ZirModule, node_id: NodeId) -> [ValueId] {
   }
 }
 
+/// Validates strict `VersionRank` monotonicity for a single inter-chunk input.
+///
+/// ## Params
+/// - [m]: Enclosing [ZirModule].
+/// - [plan]: Target [DagSchedulePlan].
+/// - [outer]: Forwarded outer inputs for the `#dagSchedule` node.
+/// - [src]: Input binding source.
+/// - [dst_param]: Consumer chunk parameter value.
+/// - [rank_by_val]: Indexed `ValueId -> VersionRank` map.
+///
+/// ## Returns
+/// `#ok` when unranked, outer, or strictly ordered; else `#err(ZirError)`.
 local check_one_chunk_rank(
   m: ZirModule,
   plan: DagSchedulePlan,

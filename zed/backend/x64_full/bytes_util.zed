@@ -36,11 +36,7 @@ si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
 ///
 /// ## Returns
 /// Array of length `max(n, 0)` filled with [val].
-fill_ints(n: int, val: int) -> [int] = loop i {
-  initial .out: [int] = [];
-  while i < n;
-  out' = out.push(val);
-}.out;
+fill_ints(n: int, val: int) -> [int] = if n <= 0 then [] else for _ in 0..<n { val };
 
 /// Appends all elements of [src] onto [dst] in `O(src.len)`.
 ///

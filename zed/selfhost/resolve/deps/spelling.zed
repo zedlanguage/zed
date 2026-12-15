@@ -10,6 +10,8 @@
 
 import resolve.deps.arr.{get_int};
 
+import resolve.deps.str_bucket_map.{StrBucketMap, str_bucket_new, str_bucket_push, str_bucket_syms};
+
 import resolve.deps.intern.{StringInterner, SymId, SymSet, interner_resolve_or_empty, sym_set_contains};
 
 /// Classification of how a dictionary symbol matched a spelling query.
@@ -36,9 +38,9 @@ struct SpellingSuggestion { sym: SymId, distance: int, kind: MatchKind }
 /// - [fold_buckets]: Underscore-stripped lowercase key to sorted matching raw symbol IDs.
 /// - [indexed]: Set of all symbol IDs inserted so far.
 struct SpellingIndex {
-  exact_buckets: Map(Utf8String, Map(int, bool)),
-  del_buckets: Map(Utf8String, Map(int, bool)),
-  fold_buckets: Map(Utf8String, Map(int, bool)),
+  exact_buckets: StrBucketMap,
+  del_buckets: StrBucketMap,
+  fold_buckets: StrBucketMap,
   indexed: Set(int),
 }
 
@@ -51,15 +53,25 @@ struct SpellingIndex {
 /// Folded key string.
 local fold_ident_key(text: Utf8String) -> Utf8String {
   lowered = text.lower();
-  n = lowered.len;
-  loop i {
-    initial .out = "";
-    while i < n;
-    ch = lowered.char_at(i) else #outOfBounds -> "";
-    if ch != "_" {
-      out' = out ++ ch;
+  nb = lowered.byte_len;
+  has_us = loop i {
+    initial .found = false;
+    while i < nb && !found;
+    if (lowered.byte_at(i) else #outOfBounds -> 0) == 95 {
+      found' = true;
     };
-  }.out
+  }.found;
+  if !has_us { lowered } else {
+    n = lowered.len;
+    loop i {
+      initial .out = "";
+      while i < n;
+      ch = lowered.char_at(i) else #outOfBounds -> "";
+      if ch != "_" {
+        out' = out ++ ch;
+      };
+    }.out
+  }
 }
 
 /// Returns `true` iff [a] and [b] are identical after case-and-underscore folding.
@@ -136,9 +148,9 @@ osa_distance_le_one(a: Utf8String, b: Utf8String) -> int {
 /// ## Returns
 /// Empty spelling index.
 spelling_index_new() -> SpellingIndex = SpellingIndex(
-  exact_buckets: Map(),
-  del_buckets: Map(),
-  fold_buckets: Map(),
+  exact_buckets: str_bucket_new(),
+  del_buckets: str_bucket_new(),
+  fold_buckets: str_bucket_new(),
   indexed: Set(),
 );
 
@@ -151,20 +163,10 @@ spelling_index_new() -> SpellingIndex = SpellingIndex(
 ///
 /// ## Returns
 /// Updated bucket map.
-local bucket_push(m: Map(Utf8String, Map(int, bool)), key: Utf8String, raw: int) -> Map(
-  Utf8String,
-  Map(int, bool),
-) {
-  empty_b: Map(int, bool) = Map();
-  cur = m.get(key) else #notFound -> empty_b;
-  m.set(key, cur.set(raw, true))
-}
+local bucket_push(m: StrBucketMap, key: Utf8String, raw: int) -> StrBucketMap = str_bucket_push(m, key, raw);
 
-/// Returns the sorted raw symbol IDs stored under [key] in [m], or `[]` when absent.
-local bucket_syms(m: Map(Utf8String, Map(int, bool)), key: Utf8String) -> [int] = match m.get(key) {
-  #notFound -> [],
-  b -> b.keys(),
-};
+/// Returns the raw symbol IDs stored under [key] in [m], or `[]` when absent.
+local bucket_syms(m: StrBucketMap, key: Utf8String) -> [int] = str_bucket_syms(m, key);
 
 /// Indexes [sym] (resolved through [it]) into [idx] in `O(L)` time.
 ///
@@ -180,23 +182,22 @@ spelling_index_insert(
   it: StringInterner,
   sym: SymId,
 ) -> SpellingIndex = if idx.indexed.contains(sym.raw) { idx } else {
+  ex0 = idx.exact_buckets;
+  del0 = idx.del_buckets;
+  fold0 = idx.fold_buckets;
+  ind0 = idx.indexed;
   text = interner_resolve_or_empty(it, sym);
   n = text.len;
-  ex1 = bucket_push(idx.exact_buckets, text, sym.raw);
+  ex1 = bucket_push(ex0, text, sym.raw);
   del1 = loop i {
-    initial .dm = idx.del_buckets;
+    initial .dm = del0;
     while i < n;
     deleted = text.slice(0, i) ++ text.slice(i + 1, n);
     dm' = bucket_push(dm, deleted, sym.raw);
   }.dm;
   folded = fold_ident_key(text);
-  fold1 = if folded.byte_len > 0 { bucket_push(idx.fold_buckets, folded, sym.raw) } else { idx.fold_buckets };
-  SpellingIndex(
-    exact_buckets: ex1,
-    del_buckets: del1,
-    fold_buckets: fold1,
-    indexed: idx.indexed.insert(sym.raw),
-  )
+  fold1 = if folded.byte_len > 0 { bucket_push(fold0, folded, sym.raw) } else { fold0 };
+  SpellingIndex(exact_buckets: ex1, del_buckets: del1, fold_buckets: fold1, indexed: ind0.insert(sym.raw))
 };
 
 /// Compares two [SpellingSuggestion] items by canonical `(distance, text, sym.raw)` order.

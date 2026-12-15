@@ -37,6 +37,9 @@ impl RtHeap {
             self.retain_live(body.root);
             return Ok(body.root);
         }
+        if body.pad == crate::pvec::lazy_flat::PVEC_MODE_LAZY_FLAT {
+            return self.lazy_flat_to_chunk_tree_root(body);
+        }
         let tail_off = pvec_tail_offset(body.len);
         let tail_len = body.len - tail_off;
         if tail_off == 0 {
