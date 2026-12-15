@@ -277,13 +277,20 @@ fzir_bench_verify_linear(n: int) -> int {
     rt' = rt.push(s).push(s);
     prev' = s;
   };
-  r = b.ops.len;
-  ops1 = b.ops.push(12);
-  aa1 = b.aa.push(b.prev);
-  ab1 = b.ab.push(0);
-  ranks1 = b.ranks.push(r);
-  rf1 = b.rf.push(b.prev);
-  rt1 = b.rt.push(r);
+  b_ops = b.ops;
+  b_aa = b.aa;
+  b_ab = b.ab;
+  b_ranks = b.ranks;
+  b_rf = b.rf;
+  b_rt = b.rt;
+  b_prev = b.prev;
+  r = b_ops.len;
+  ops1 = b_ops.push(12);
+  aa1 = b_aa.push(b_prev);
+  ab1 = b_ab.push(0);
+  ranks1 = b_ranks.push(r);
+  rf1 = b_rf.push(b_prev);
+  rt1 = b_rt.push(r);
   ah = fzir_compute_alpha_hash(ops1, aa1, ab1, 1, 1);
   m = FzirModule(
     ops: ops1,

@@ -4,7 +4,7 @@
 //! Pure module (`PortCaps = []`). Validates block layout, SSA value references, phi edge types, tail-call
 //! SysV register limits, Lemire ISA feature gates, and `#secret` flow.
 
-import bytes_util.{fill_ints, fits_i32, gi, si};
+import bytes_util.{fill_ints, fits_i32, gi};
 
 import ir.{
   IR_BLOCK_PARAM,
@@ -87,7 +87,7 @@ ir_build_block_map(fn: IrFunc) -> [int] | #invalidIr {
             || is_param && seen_non_param {
             iok' = false;
           } else {
-            vm' = si(vm, idx, b);
+            vm' = vm.set(idx, b) else #outOfBounds -> [];
             if !is_param {
               seen_non_param' = true;
             };
@@ -325,13 +325,15 @@ ir_propagate_secret(fn: IrFunc) -> [int] {
     while e < es.len;
     sv = gi(es, e, -1);
     if sv >= 0 && sv < num_nodes {
-      c' = si(c, sv + 1, gi(c, sv + 1, 0) + 1);
+      nv = gi(c, sv + 1, 0) + 1;
+      c' = c.set(sv + 1, nv) else #outOfBounds -> [];
     };
   }.c;
   offs = loop v {
     initial .o = cnt;
     while v < num_nodes;
-    o' = si(o, v + 1, gi(o, v + 1, 0) + gi(o, v, 0));
+    nv = gi(o, v + 1, 0) + gi(o, v, 0);
+    o' = o.set(v + 1, nv) else #outOfBounds -> [];
   }.o;
   csr = loop e {
     initial .t = fill_ints(es.len, -1);
@@ -340,8 +342,8 @@ ir_propagate_secret(fn: IrFunc) -> [int] {
     sv = gi(es, e, -1);
     if sv >= 0 && sv < num_nodes {
       pos = gi(cur, sv, 0);
-      t' = si(t, pos, gi(ed, e, -1));
-      cur' = si(cur, sv, pos + 1);
+      t' = t.set(pos, gi(ed, e, -1)) else #outOfBounds -> [];
+      cur' = cur.set(sv, pos + 1) else #outOfBounds -> [];
     };
   }.t;
   seeds = loop v {
@@ -369,7 +371,7 @@ ir_propagate_secret(fn: IrFunc) -> [int] {
           qq' = qq.push(w);
         };
       }.qq;
-      taint' = si(taint, u, 1);
+      taint' = taint.set(u, 1) else #outOfBounds -> [];
       q' = pushed;
     };
   }.taint;

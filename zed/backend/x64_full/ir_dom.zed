@@ -6,7 +6,7 @@
 //! `O((B + E) log B)` Lengauer-Tarjan SSA dominance (`R4-B6`, `R5-B3`), and canonical reducible RPO block
 //! layout (`R5-B4`) with zero recursion.
 
-import bytes_util.{fill_ints, gi, si};
+import bytes_util.{fill_ints, gi};
 
 import ir.{
   IR_ADD,
@@ -136,8 +136,9 @@ local cfg_succs(fn: IrFunc) -> CfgSuccs | #invalidIr {
     b_ok = tb0 >= 0 && tb0 < nb && tb1 >= 0 && tb1 < nb;
     ok' = if op == IR_JMP then j_ok else if op == IR_BR_IF then b_ok else ok;
     t_s0 = if op == IR_JMP && j_ok then tj else if op == IR_BR_IF && b_ok then tb0 else -1;
-    s0' = if t_s0 >= 0 then si(s0, b, t_s0) else s0;
-    s1' = if op == IR_BR_IF && b_ok then si(s1, b, if tb1 == tb0 then -1 else tb1) else s1;
+    s0' = if t_s0 >= 0 then (s0.set(b, t_s0) else #outOfBounds -> []) else s0;
+    s1' = if op == IR_BR_IF && b_ok then (s1.set(b, if tb1 == tb0 then -1 else tb1)
+      else #outOfBounds -> []) else s1;
   };
   if st.ok then CfgSuccs(s0: st.s0, s1: st.s1) else #invalidIr
 }
@@ -150,8 +151,8 @@ local cfg_dfs_num(nb: int, s0: [int], s1: [int]) -> DfsNum | #invalidIr {
   res = loop {
     initial .stk_b = fill_ints(nb, 0);
     initial .stk_i = fill_ints(nb, 0);
-    initial .dfn = si(fill_ints(nb, 0), 0, 1);
-    initial .ver = si(fill_ints(nb + 1, 0), 1, 0);
+    initial .dfn = fill_ints(nb, 0).set(0, 1) else #outOfBounds -> [];
+    initial .ver = fill_ints(nb + 1, 0).set(1, 0) else #outOfBounds -> [];
     initial .par = fill_ints(nb + 1, 0);
     initial .sp = 1;
     initial .timer = 1;
@@ -162,14 +163,14 @@ local cfg_dfs_num(nb: int, s0: [int], s1: [int]) -> DfsNum | #invalidIr {
       sp' = sp - 1;
     } else {
       v = if idx == 0 then gi(s0, u, -1) else gi(s1, u, -1);
-      si_u = si(stk_i, sp - 1, idx + 1);
+      si_u = stk_i.set(sp - 1, idx + 1) else #outOfBounds -> [];
       if v >= 0 && gi(dfn, v, 1) == 0 {
         nt = timer + 1;
-        stk_b' = si(stk_b, sp, v);
-        stk_i' = si(si_u, sp, 0);
-        dfn' = si(dfn, v, nt);
-        ver' = si(ver, nt, v);
-        par' = si(par, nt, gi(dfn, u, 1));
+        stk_b' = stk_b.set(sp, v) else #outOfBounds -> [];
+        stk_i' = si_u.set(sp, 0) else #outOfBounds -> [];
+        dfn' = dfn.set(v, nt) else #outOfBounds -> [];
+        ver' = ver.set(nt, v) else #outOfBounds -> [];
+        par' = par.set(nt, gi(dfn, u, 1)) else #outOfBounds -> [];
         sp' = sp + 1;
         timer' = nt;
       } else {
@@ -187,13 +188,16 @@ local cfg_preds_csr(nb: int, s0: [int], s1: [int]) -> ([int], [int]) {
     while b < nb;
     t0 = gi(s0, b, -1);
     t1 = gi(s1, b, -1);
-    c1 = if t0 >= 0 then si(c, t0 + 1, gi(c, t0 + 1, 0) + 1) else c;
-    c' = if t1 >= 0 then si(c1, t1 + 1, gi(c1, t1 + 1, 0) + 1) else c1;
+    v0 = if t0 >= 0 then gi(c, t0 + 1, 0) + 1 else 0;
+    c1 = if t0 >= 0 then (c.set(t0 + 1, v0) else #outOfBounds -> []) else c;
+    v1 = if t1 >= 0 then gi(c1, t1 + 1, 0) + 1 else 0;
+    c' = if t1 >= 0 then (c1.set(t1 + 1, v1) else #outOfBounds -> []) else c1;
   }.c;
   offs = loop v {
     initial .o = cnt;
     while v < nb;
-    o' = si(o, v + 1, gi(o, v + 1, 0) + gi(o, v, 0));
+    nv = gi(o, v + 1, 0) + gi(o, v, 0);
+    o' = o.set(v + 1, nv) else #outOfBounds -> [];
   }.o;
   total = gi(offs, nb, 0);
   csr = loop b {
@@ -203,11 +207,11 @@ local cfg_preds_csr(nb: int, s0: [int], s1: [int]) -> ([int], [int]) {
     t0 = gi(s0, b, -1);
     t1 = gi(s1, b, -1);
     p0 = if t0 >= 0 then gi(cur, t0, 0) else -1;
-    t_a = if t0 >= 0 then si(t, p0, b) else t;
-    c_a = if t0 >= 0 then si(cur, t0, p0 + 1) else cur;
+    t_a = if t0 >= 0 then (t.set(p0, b) else #outOfBounds -> []) else t;
+    c_a = if t0 >= 0 then (cur.set(t0, p0 + 1) else #outOfBounds -> []) else cur;
     p1 = if t1 >= 0 then gi(c_a, t1, 0) else -1;
-    t' = if t1 >= 0 then si(t_a, p1, b) else t_a;
-    cur' = if t1 >= 0 then si(c_a, t1, p1 + 1) else c_a;
+    t' = if t1 >= 0 then (t_a.set(p1, b) else #outOfBounds -> []) else t_a;
+    cur' = if t1 >= 0 then (c_a.set(t1, p1 + 1) else #outOfBounds -> []) else c_a;
   }.t;
   (offs, csr)
 }
@@ -236,7 +240,7 @@ local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [i
       if pv == 0 || gi(d, pv, 0) == 0 {
         ev = if pv == 0 then v_dfn else gi(l, v_dfn, v_dfn);
         se = gi(sm, ev, ev);
-        sm' = if se < gi(sm, w, w) then si(sm, w, se) else sm;
+        sm' = if se < gi(sm, w, w) then (sm.set(w, se) else #outOfBounds -> []) else sm;
       } else {
         wk = loop {
           initial .cur = v_dfn;
@@ -255,8 +259,8 @@ local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [i
           pp = gi(dd, u, 0);
           lu = gi(ll, u, u);
           lp = gi(ll, pp, pp);
-          ll' = if gi(sm, lp, lp) < gi(sm, lu, lu) then si(ll, u, lp) else ll;
-          dd' = si(dd, u, rt);
+          ll' = if gi(sm, lp, lp) < gi(sm, lu, lu) then (ll.set(u, lp) else #outOfBounds -> []) else ll;
+          dd' = dd.set(u, rt) else #outOfBounds -> [];
         };
         d1 = cp.dd;
         l1 = cp.ll;
@@ -264,19 +268,19 @@ local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [i
         se = gi(sm, ev, ev);
         d' = d1;
         l' = l1;
-        sm' = if se < gi(sm, w, w) then si(sm, w, se) else sm;
+        sm' = if se < gi(sm, w, w) then (sm.set(w, se) else #outOfBounds -> []) else sm;
       };
     };
     p1_d = p1.d;
     p1_l = p1.l;
     p1_sm = p1.sm;
     sw = gi(p1_sm, w, w);
-    bn1 = si(b_next, w, gi(b_head, sw, 0));
-    bh1 = si(b_head, sw, w);
+    bn1 = b_next.set(w, gi(b_head, sw, 0)) else #outOfBounds -> [];
+    bh1 = b_head.set(sw, w) else #outOfBounds -> [];
     p = gi(dn.par, w, 1);
-    d_l = si(p1_d, w, p);
+    d_l = p1_d.set(w, p) else #outOfBounds -> [];
     v0 = gi(bh1, p, 0);
-    bh2 = si(bh1, p, 0);
+    bh2 = bh1.set(p, 0) else #outOfBounds -> [];
     fl = loop {
       initial v = v0;
       initial .d = d_l;
@@ -287,7 +291,7 @@ local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [i
       if pv == 0 || gi(d, pv, 0) == 0 {
         u_min = if pv == 0 then v else gi(l, v, v);
         dval = if gi(p1_sm, u_min, u_min) < gi(p1_sm, v, v) then u_min else p;
-        dt' = si(dt, v, dval);
+        dt' = dt.set(v, dval) else #outOfBounds -> [];
         v' = gi(bn1, v, 0);
       } else {
         wk = loop {
@@ -307,8 +311,8 @@ local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [i
           pp = gi(dd, u, 0);
           lu = gi(ll, u, u);
           lp = gi(ll, pp, pp);
-          ll' = if gi(p1_sm, lp, lp) < gi(p1_sm, lu, lu) then si(ll, u, lp) else ll;
-          dd' = si(dd, u, rt);
+          ll' = if gi(p1_sm, lp, lp) < gi(p1_sm, lu, lu) then (ll.set(u, lp) else #outOfBounds -> []) else ll;
+          dd' = dd.set(u, rt) else #outOfBounds -> [];
         };
         d2 = cp.dd;
         l2 = cp.ll;
@@ -316,7 +320,7 @@ local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [i
         dval = if gi(p1_sm, u_min, u_min) < gi(p1_sm, v, v) then u_min else p;
         d' = d2;
         l' = l2;
-        dt' = si(dt, v, dval);
+        dt' = dt.set(v, dval) else #outOfBounds -> [];
         v' = gi(bn1, v, 0);
       };
     };
@@ -337,14 +341,15 @@ local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [i
     while w <= nb;
     if w >= 2 {
       dw = gi(d, w, 0);
-      d' = if dw != gi(bwd_sm, w, 0) then si(d, w, gi(d, dw, 0)) else d;
+      ddw = gi(d, dw, 0);
+      d' = if dw != gi(bwd_sm, w, 0) then (d.set(w, ddw) else #outOfBounds -> []) else d;
     };
   }.d;
   loop w {
     initial .idom = fill_ints(nb, 0);
     while w <= nb;
     if w >= 2 {
-      idom' = si(idom, gi(dn.ver, w, 0), gi(dn.ver, gi(dt, w, 1), 0));
+      idom' = idom.set(gi(dn.ver, w, 0), gi(dn.ver, gi(dt, w, 1), 0)) else #outOfBounds -> [];
     };
   }.idom
 }
@@ -356,13 +361,15 @@ local idom_euler_tour(nb: int, idom: [int]) -> DomTree {
     while b < nb;
     if b > 0 {
       p = gi(idom, b, 0);
-      c' = si(c, p + 1, gi(c, p + 1, 0) + 1);
+      nv = gi(c, p + 1, 0) + 1;
+      c' = c.set(p + 1, nv) else #outOfBounds -> [];
     };
   }.c;
   offs = loop v {
     initial .o = cnt;
     while v < nb;
-    o' = si(o, v + 1, gi(o, v + 1, 0) + gi(o, v, 0));
+    nv = gi(o, v + 1, 0) + gi(o, v, 0);
+    o' = o.set(v + 1, nv) else #outOfBounds -> [];
   }.o;
   ch = loop b {
     initial .t = fill_ints(gi(offs, nb, 0), 0);
@@ -371,14 +378,14 @@ local idom_euler_tour(nb: int, idom: [int]) -> DomTree {
     if b > 0 {
       p = gi(idom, b, 0);
       pos = gi(cur, p, 0);
-      t' = si(t, pos, b);
-      cur' = si(cur, p, pos + 1);
+      t' = t.set(pos, b) else #outOfBounds -> [];
+      cur' = cur.set(p, pos + 1) else #outOfBounds -> [];
     };
   }.t;
   res = loop {
-    initial stk_b = si(fill_ints(nb, 0), 0, 0);
-    initial stk_c = si(fill_ints(nb, 0), 0, gi(offs, 0, 0));
-    initial .tin = si(fill_ints(nb, 0), 0, 1);
+    initial stk_b = fill_ints(nb, 0).set(0, 0) else #outOfBounds -> [];
+    initial stk_c = fill_ints(nb, 0).set(0, gi(offs, 0, 0)) else #outOfBounds -> [];
+    initial .tin = fill_ints(nb, 0).set(0, 1) else #outOfBounds -> [];
     initial .tout = fill_ints(nb, 0);
     initial sp = 1;
     initial clk = 1;
@@ -388,13 +395,14 @@ local idom_euler_tour(nb: int, idom: [int]) -> DomTree {
     if ci < gi(offs, u + 1, 0) {
       v = gi(ch, ci, 0);
       nc = clk + 1;
-      stk_b' = si(stk_b, sp, v);
-      stk_c' = si(si(stk_c, sp - 1, ci + 1), sp, gi(offs, v, 0));
-      tin' = si(tin, v, nc);
+      stk_b' = stk_b.set(sp, v) else #outOfBounds -> [];
+      stk_c1 = stk_c.set(sp - 1, ci + 1) else #outOfBounds -> [];
+      stk_c' = stk_c1.set(sp, gi(offs, v, 0)) else #outOfBounds -> [];
+      tin' = tin.set(v, nc) else #outOfBounds -> [];
       clk' = nc;
       sp' = sp + 1;
     } else {
-      tout' = si(tout, u, clk);
+      tout' = tout.set(u, clk) else #outOfBounds -> [];
       sp' = sp - 1;
     };
   };
