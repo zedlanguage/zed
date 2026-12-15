@@ -1,5 +1,4 @@
-//! Content-addressed BLAKE3 key and bounded deterministic `O(1)` FIFO/LRU cache for runtime `compile`
-//! Futamura projections (`zed/selfhost/stage/rt_compile/cache.zed`, `design/05-02 §3.3, §3.6`).
+//! Content-addressed BLAKE3 key and bounded `O(1)` FIFO/LRU cache (`design/05-02 §3.3, §3.6`).
 //!
 //! Mirrors: crates/zed-stage/src/rt_compile/cache.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
@@ -42,6 +41,12 @@ import stage.rt_compile.policy.{
 
 import zir.ir_ids.{FuncId};
 
+/// Auto-total map of cache hash tags, memory-size weights, and default table capacities.
+local RC_SZ = { #node -> 64, #val -> 32, #reg -> 48, #base -> 128 };
+
+/// Auto-total map of cache table capacities and closure hash tag.
+local RC_CAP = { #clos -> 3, #init -> 16, #defMax -> 256, #logMul -> 4 };
+
 /// Explicit BLAKE3 domain-separation tag for `RtCompileKey`.
 dom_rt_compile_key_bytes() -> [int] = str_utf8_bytes("zed.stage.rt_compile.key.v1");
 
@@ -55,7 +60,6 @@ struct RtCompileKey { digest: Digest }
 rt_compile_key_eq(a: RtCompileKey, b: RtCompileKey) -> bool = digest_eq(a.digest, b.digest);
 
 /// Computes an interning-order-independent framed BLAKE3 `RtCompileKey` matching Rust
-/// `compute_rt_compile_key` bit-for-bit.
 compute_rt_compile_key(
   alpha_inv_zir_digest: Digest,
   target_func: #none | #some(FuncId),
@@ -73,7 +77,7 @@ compute_rt_compile_key(
       #dynamicArg -> h.write_tag(0),
       #constArg(val) -> hash_const_val(h.write_tag(1), val, #some(interner)),
       #refinedArg(d) -> h.write_tag(2).write_digest(d),
-      #closureArg(def) -> h.write_tag(3).write_u32(def.raw),
+      #closureArg(def) -> h.write_tag(RC_CAP[#clos]).write_u32(def.raw),
     };
   }.h;
   static_args_digest = args_h.finish;
@@ -95,16 +99,19 @@ compute_rt_compile_key(
 /// Deterministic byte footprint estimate for a validated `ResidualZir`, including constant payloads.
 estimate_residual_bytes(residual: ResidualZir) -> int {
   m = residual.residual_module;
-  nodes = sat_mul_u64(m.nodes.len, 64);
-  values = sat_mul_u64(m.values.len, 32);
-  regions = sat_mul_u64(m.regions.len, 48);
-  funcs = sat_mul_u64(m.funcs.len, 64);
+  nodes = sat_mul_u64(m.nodes.len, RC_SZ[#node]);
+  values = sat_mul_u64(m.values.len, RC_SZ[#val]);
+  regions = sat_mul_u64(m.regions.len, RC_SZ[#reg]);
+  funcs = sat_mul_u64(m.funcs.len, RC_SZ[#node]);
   consts = loop i {
     initial .acc = 0;
     while i < m.consts.len;
     acc' = sat_add_u64(acc, const_val_mem_bytes(m.consts[i] else #outOfBounds -> #unit));
   }.acc;
-  sat_add_u64(sat_add_u64(sat_add_u64(sat_add_u64(sat_add_u64(nodes, values), regions), funcs), consts), 128)
+  sat_add_u64(
+    sat_add_u64(sat_add_u64(sat_add_u64(sat_add_u64(nodes, values), regions), funcs), consts),
+    RC_SZ[#base],
+  )
 }
 
 /// Deterministic eviction policy for [RtCompileCache].
@@ -222,7 +229,7 @@ rt_cache_new(max_entries: int, max_bytes: int, policy: EvictionPolicy) -> #ok(Rt
       RtCompileCache(
         slots: [],
         free_slots: [],
-        buckets: fill_ints(16, -1),
+        buckets: fill_ints(RC_CAP[#init], -1),
         bucket_filled: 0,
         head: -1,
         tail: -1,
@@ -240,12 +247,12 @@ rt_cache_new(max_entries: int, max_bytes: int, policy: EvictionPolicy) -> #ok(Rt
 rt_cache_default() -> RtCompileCache = RtCompileCache(
   slots: [],
   free_slots: [],
-  buckets: fill_ints(16, -1),
+  buckets: fill_ints(RC_CAP[#init], -1),
   bucket_filled: 0,
   head: -1,
   tail: -1,
   policy: #fifo,
-  max_entries: 256,
+  max_entries: RC_CAP[#defMax],
   max_bytes: default_mem_limit_bytes(),
   stats: rt_cache_stats_zero(),
   evicted_log: [],
@@ -365,7 +372,6 @@ rt_cache_ordered_keys(cache: RtCompileCache) -> [RtCompileKey] {
 }
 
 /// Computes canonical domain-separated BLAKE3 digest over the full cache state matching Rust
-/// `RtCompileCache::state_digest` bit-for-bit.
 rt_cache_state_digest(cache: RtCompileCache) -> Digest {
   pol_b = match cache.policy { #fifo -> 0, #lru -> 1 };
   h0 = hasher_new(#zir)
@@ -440,7 +446,6 @@ local move_to_head(cache0: RtCompileCache, slot_idx: int) -> RtCompileCache {
 }
 
 /// Unlinks [slot_idx] from the doubly-linked list, updates stats/eviction log, and recycles its slot
-/// (`RC=1`).
 local unlink_and_free(cache0: RtCompileCache, slot_idx: int, count_ev: bool) -> RtCompileCache {
   if slot_idx < 0 || slot_idx >= cache0.slots.len { cache0 } else {
     slots0 = cache0.slots;
@@ -474,7 +479,7 @@ local unlink_and_free(cache0: RtCompileCache, slot_idx: int, count_ev: bool) -> 
           evictions = if count_ev then sat_add_u64(c_e.stats.evictions, 1) else c_e.stats.evictions,
         };
         ev_log = if count_ev {
-          log_cap = max_int(sat_mul_u64(c_e.max_entries, 4), 64);
+          log_cap = max_int(sat_mul_u64(c_e.max_entries, RC_CAP[#logMul]), RC_SZ[#node]);
           trimmed = if c_e.evicted_log.len >= log_cap { c_e.evicted_log.slice(1, c_e.evicted_log.len) } else {
             c_e.evicted_log
           };

@@ -134,26 +134,28 @@ local step_load_param(
   const_hit: ConstVal | #none = if pv >= 0 && !eng_is_security_isolated(eng, pv) {
     eng_get_const(eng, pv)
   } else { #none };
-  match (const_hit, cm_hit) {
-    (#none, #none) -> if rw.spliced {
-      p_val = if pv >= 0 then eng_get_val(eng, pv) else -1;
-      mapped = if p_val >= 0 then p_val else get_int_or(rw.spliced_params, index, -1);
-      if mapped >= 0 then eng_bind_entry(eng, out0, mapped, #none) else eng
-    } else {
-      mapped_idx = if rw.is_fn_root {
-        match rw.param_remap { #none -> index, rm -> get_int_or(rm, index, -1) }
-      } else { index };
-      if mapped_idx < 0 { eng } else {
-        (bdg1, _) = mix_budget_charge_mem(eng.budget, node_arena_bytes());
-        e1 = eng with { budget = bdg1 };
-        match builder_emit_load_param(e1.builder, rw.dst_region, mapped_idx, f0, span) {
-          #err(ze) -> eng_latch_zir(e1, ze),
-          (b2, _, nv) -> eng_bind_entry(e1 with { builder = b2 }, out0, nv, #none),
+  match const_hit {
+    #none -> match cm_hit {
+      #none -> if rw.spliced {
+        p_val = if pv >= 0 then eng_get_val(eng, pv) else -1;
+        mapped = if p_val >= 0 then p_val else get_int_or(rw.spliced_params, index, -1);
+        if mapped >= 0 then eng_bind_entry(eng, out0, mapped, #none) else eng
+      } else {
+        mapped_idx = if rw.is_fn_root {
+          match rw.param_remap { #none -> index, rm -> get_int_or(rm, index, -1) }
+        } else { index };
+        if mapped_idx < 0 { eng } else {
+          (bdg1, _) = mix_budget_charge_mem(eng.budget, node_arena_bytes());
+          e1 = eng with { budget = bdg1 };
+          match builder_emit_load_param(e1.builder, rw.dst_region, mapped_idx, f0, span) {
+            #err(ze) -> eng_latch_zir(e1, ze),
+            (b2, _, nv) -> eng_bind_entry(e1 with { builder = b2 }, out0, nv, #none),
+          }
         }
-      }
+      },
+      cmap -> eng_record_const_map(eng, out0, cmap),
     },
-    (#none, cmap) -> eng_record_const_map(eng, out0, cmap),
-    (cval, _) -> eng_record_const_val(eng, out0, cval),
+    cval -> eng_record_const_val(eng, out0, cval),
   }
 }
 

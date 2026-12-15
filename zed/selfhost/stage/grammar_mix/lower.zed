@@ -66,6 +66,9 @@ import zir.ir.{ZirModule};
 
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
+/// Auto-total map of scanner parameter counts, `far` slot index, and budget work charges.
+local GL_CONST = { #scanInts -> 3, #farSlot -> 3, #chargeWork -> 4 };
+
 /// Lowers one rule's parser & printer functions into `(pb, prb, it, bud, plan)`.
 local lower_single_rule_plan(
   pb: ModuleBuilder,
@@ -80,7 +83,7 @@ local lower_single_rule_plan(
   bud: GrammarStageBudget,
 ) -> #ok((ModuleBuilder, ModuleBuilder, StringInterner, GrammarStageBudget, RuleStagePlan))
   | #err(GrammarMixError) {
-  match grammar_budget_charge_work(bud, 4, limits) {
+  match grammar_budget_charge_work(bud, GL_CONST[#chargeWork], limits) {
     #err(e) -> #err(e),
     #ok(b_w) -> match grammar_budget_charge_mem(b_w, bytes_per_zir_func() * 2, limits) {
       #err(e) -> #err(e),
@@ -309,7 +312,7 @@ local emit_all_rule_scanners(
   budget0: GrammarStageBudget,
 ) -> #ok((ModuleBuilder, StringInterner, GrammarStageBudget, [(int, FuncId)])) | #err(GrammarMixError) {
   sp = span_synthetic();
-  scan_ps = bytes_plus_ints(3);
+  scan_ps = bytes_plus_ints(GL_CONST[#scanInts]);
   decl_st = loop i {
     initial .b = b0;
     initial .it = it0;
@@ -422,20 +425,20 @@ local emit_scanner_body(
   input = gm_nth_or(params, 0, 0);
   pos = gm_nth_or(params, 1, 0);
   depth = gm_nth_or(params, 2, 0);
-  far = gm_nth_or(params, 3, 0);
+  far = gm_nth_or(params, GL_CONST[#farSlot], 0);
   (e1, zero) = gm_emit_i(em0, rid, 0);
   (e2, d_ok) = em_emit_prim(e1, rid, #gt, [depth, zero], gm_bool_fact(), sp);
   (e3, p_ok) = em_emit_prim(e2, rid, #ge, [pos, zero], gm_bool_fact(), sp);
   (e4, ok) = em_emit_prim(e3, rid, #and, [d_ok, p_ok], gm_bool_fact(), sp);
-  e5 = em_charge(e4, 4, bytes_per_zir_node() * 4);
-  f_ps = bytes_plus_ints(3);
+  e5 = em_charge(e4, GL_CONST[#chargeWork], bytes_per_zir_node() * GL_CONST[#chargeWork]);
+  f_ps = bytes_plus_ints(GL_CONST[#scanInts]);
   (e6, br_fail, bp_f) = em_create_region(e5, #gammaBranch, f_ps);
-  e7 = em_set_results(e6, br_fail, [gm_nth_or(bp_f, 3, far)]);
+  e7 = em_set_results(e6, br_fail, [gm_nth_or(bp_f, GL_CONST[#farSlot], far)]);
   (e8, br_ok, bp_ok) = em_create_region(e7, #gammaBranch, f_ps);
   b_in = gm_nth_or(bp_ok, 0, input);
   b_pos = gm_nth_or(bp_ok, 1, pos);
   b_dep = gm_nth_or(bp_ok, 2, depth);
-  b_far = gm_nth_or(bp_ok, 3, far);
+  b_far = gm_nth_or(bp_ok, GL_CONST[#farSlot], far);
   (e9, len_v) = em_emit_prim(e8, br_ok, #bytesLen, [b_in], gm_int_fact(), sp);
   env = scan_env_plain(b_in, len_v, b_dep);
   (e10, next_pos, next_far) = emit_expr(e9, ctx, br_ok, env, b_pos, b_far, root);

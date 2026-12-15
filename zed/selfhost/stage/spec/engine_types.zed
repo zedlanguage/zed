@@ -34,6 +34,16 @@ import stage.spec.const_eval.{SpecBudget, spec_budget_charge_bytes, spec_budget_
 
 import stage.spec.eval.{EvalBodyOut, EvalEnv};
 
+/// Auto-total map of specialization-key memory cost estimates (bytes).
+local SE_KEY_BYTES = {
+  #base -> 64,
+  #oob -> 4,
+  #constFloor -> 16,
+  #refined -> 32,
+  #closure -> 8,
+  #dynamic -> 4,
+};
+
 /// Active recursion stack frame enabling knot-tying and loop-invariant-preserving widening.
 struct ActiveSpecFrame { def: DefId, key_hex: Utf8String, args: [SpecArg], spec_id: SpecId }
 
@@ -81,17 +91,17 @@ check_caps_and_charge(st: SpecEngineState, callee_def: DefId, proj: [SpecArg]) -
       #err(r) -> (st, r),
       #ok(b1) -> {
         bytes = loop i {
-          initial .acc = 64;
+          initial .acc = SE_KEY_BYTES[#base];
           while i < proj.len;
           add = match proj[i] {
-            #outOfBounds -> 4,
+            #outOfBounds -> SE_KEY_BYTES[#oob],
             #constArg(v) -> {
               mb = const_val_mem_bytes(v);
-              if mb > 16 then mb else 16
+              if mb > SE_KEY_BYTES[#constFloor] then mb else SE_KEY_BYTES[#constFloor]
             },
-            #refined(_) -> 32,
-            #closure(_) -> 8,
-            #dynamic -> 4,
+            #refined(_) -> SE_KEY_BYTES[#refined],
+            #closure(_) -> SE_KEY_BYTES[#closure],
+            #dynamic -> SE_KEY_BYTES[#dynamic],
           };
           acc' = acc + add;
         }.acc;

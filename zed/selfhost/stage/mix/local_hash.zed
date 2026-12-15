@@ -47,6 +47,12 @@ import zir.par_bool.{par_bool_to_tag};
 
 import zir.par_fork.{fork_mode_to_tag, join_mode_to_tag};
 
+/// Auto-total map of core ZIR node-kind hash tags.
+local LH_CORE = { #loadParam -> 3, #returnNode -> 4, #apply -> 5, #gamma -> 6, #theta -> 7, #lambda -> 8 };
+
+/// Auto-total map of extended ZIR node-kind hash tags.
+local LH_EXT = { #decl -> 9, #port -> 10, #pBool -> 11, #pFork -> 12, #pDisp -> 13, #ind -> 3 };
+
 /// Hashes all nodes in [reg] into `(hn, val_ord, next_ord, child_stack)`.
 local hash_region_nodes(
   h0: FramedHasher,
@@ -106,7 +112,6 @@ local hash_region_nodes(
 }
 
 /// Computes a deterministic α-invariant post-fold `CanonicalSpecHash` for a single specialized function body
-/// in strict $O(|\text{body}|)$ time.
 hash_specialized_body(
   m: ZirModule,
   self_fid: FuncId,
@@ -216,28 +221,35 @@ local hash_local_node_kind(
       (h2, rstack)
     },
     #prim(op) -> (hash_prim_op(h.write_tag(2), op, interner), rstack),
-    #loadParam(index) -> (h.write_tag(3).write_u32(index), rstack),
-    #returnNode -> (h.write_tag(4), rstack),
+    #loadParam(index) -> (h.write_tag(LH_CORE[#loadParam]).write_u32(index), rstack),
+    #returnNode -> (h.write_tag(LH_CORE[#returnNode]), rstack),
     #apply(target) -> (hash_apply_node(h, m, self_fid, target, interner), rstack),
     #gamma(brs) -> {
       rs: [int] = match zir_region_pool_slice(m, brs) { #none -> [], #some(xs) -> xs };
-      push_rev_regions(h.write_tag(6), rs, rstack)
+      push_rev_regions(h.write_tag(LH_CORE[#gamma]), rs, rstack)
     },
-    #theta(body) -> (h.write_tag(7), rstack.push(body)),
-    #lambda(body, pc, rc) -> (h.write_tag(8).write_u32(pc).write_u32(rc), rstack.push(body)),
+    #theta(body) -> (h.write_tag(LH_CORE[#theta]), rstack.push(body)),
+    #lambda(body, pc, rc) -> (h.write_tag(LH_CORE[#lambda]).write_u32(pc).write_u32(rc), rstack.push(body)),
     #elseHandle(body, arms, def_arm) -> hash_else_handle(h, m, body, arms, def_arm, interner, rstack),
     #portCall(port, op) -> {
       op_tag = match op { #read -> 0, #push -> 1, #sync -> 2 };
-      (h.write_tag(10).write_str(interner_resolve_or_empty(interner, port)).write_tag(op_tag), rstack)
+      (
+        h.write_tag(LH_EXT[#port]).write_str(interner_resolve_or_empty(interner, port)).write_tag(op_tag),
+        rstack,
+      )
     },
     #parBool(op, full_scan, brs) -> {
       rs: [int] = match zir_region_pool_slice(m, brs) { #none -> [], #some(xs) -> xs };
-      push_rev_regions(h.write_tag(11).write_tag(par_bool_to_tag(op)).write_bool(full_scan), rs, rstack)
+      push_rev_regions(
+        h.write_tag(LH_EXT[#pBool]).write_tag(par_bool_to_tag(op)).write_bool(full_scan),
+        rs,
+        rstack,
+      )
     },
     #parFork(jm, fm, sm, brs) -> hash_par_fork_node(h, m, nid, jm, fm, sm, brs, rstack),
     #dagSchedule(fm, chunks, si) -> {
       rs: [int] = match zir_region_pool_slice(m, chunks) { #none -> [], #some(xs) -> xs };
-      push_rev_regions(h.write_tag(13).write_tag(fork_mode_to_tag(fm)).write_u32(si), rs, rstack)
+      push_rev_regions(h.write_tag(LH_EXT[#pDisp]).write_tag(fork_mode_to_tag(fm)).write_u32(si), rs, rstack)
     },
   }
 }
@@ -250,12 +262,12 @@ local hash_apply_node(
   target: ApplyTarget,
   interner: StringInterner,
 ) -> FramedHasher {
-  h1 = h.write_tag(5);
+  h1 = h.write_tag(LH_CORE[#apply]);
   match target {
     #direct(f) -> if f == self_fid { h1.write_tag(1) } else {
       hash_callee_identity(h1.write_tag(2), m, f, interner)
     },
-    #indirect -> h1.write_tag(3),
+    #indirect -> h1.write_tag(LH_EXT[#ind]),
   }
 }
 
@@ -270,7 +282,11 @@ local hash_par_fork_node(
   brs: IdSpan,
   rstack: [RegionId],
 ) -> (FramedHasher, [RegionId]) {
-  h1 = h.write_tag(12).write_tag(join_mode_to_tag(jm)).write_tag(fork_mode_to_tag(fm)).write_u32(sm);
+  h1 = h
+    .write_tag(LH_EXT[#pFork])
+    .write_tag(join_mode_to_tag(jm))
+    .write_tag(fork_mode_to_tag(fm))
+    .write_u32(sm);
   h2 = match zir_par_fork_plan_for(m, nid) {
     #none -> h1,
     #some(p) -> h1.write_bool(p.cryptosafe).write_u8(p.spec_mem_headroom_pct),
@@ -290,8 +306,8 @@ local hash_else_handle(
   rstack: [RegionId],
 ) -> (FramedHasher, [RegionId]) {
   (h1, stk1) = match def_arm {
-    #none -> (h.write_tag(9).write_tag(0), rstack),
-    #some(d) -> (h.write_tag(9).write_tag(1), rstack.push(d)),
+    #none -> (h.write_tag(LH_EXT[#decl]).write_tag(0), rstack),
+    #some(d) -> (h.write_tag(LH_EXT[#decl]).write_tag(1), rstack.push(d)),
   };
   arm_slice: [ElseArm] = match zir_else_arms(m, arms) { #none -> [], #some(xs) -> xs };
   st = loop i {
@@ -452,7 +468,6 @@ struct ProjectedSpecParams {
 }
 
 /// Partitions callee parameters into surviving dynamic `ParamSpec`s, surviving indices, remap (`-1` when
-/// eliminated), and static constant bindings.
 project_spec_params(src: ZirModule, old_params: [ValueId], args: [SpecArg]) -> ProjectedSpecParams {
   def_v = ValueDef(region: -1, origin: #regionParam(-1, 0), name: #none);
   res = loop idx {

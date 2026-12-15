@@ -38,6 +38,32 @@ import zir.ir_ids.{NodeId, RegionId};
 
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, PrimOp};
 
+/// Auto-total work-cost map for node-level complexity estimates.
+local RC_NODE_WORK = { #apply -> 128, #theta -> 256, #portCall -> 512, #default -> 16 };
+
+/// Auto-total work-cost map for loop complexity tiers.
+local RC_COMPLEXITY_WORK = { #linear -> 256, #linearLog -> 1_024 };
+
+/// Auto-total work-cost map for primitive operations.
+local RC_PRIM_WORK = { #mul -> 4, #divModPow -> 24, #heavy -> 256, #default -> 16 };
+
+/// Auto-total byte-size map for runtime value types.
+local RC_TYPE_BYTES = {
+  #none -> 16,
+  #scalar8 -> 8,
+  #scalar16 -> 16,
+  #tupleHdr -> 24,
+  #recordHdr -> 32,
+  #slot -> 16,
+  #strBytes -> 64,
+  #collection -> 256,
+  #func -> 48,
+  #default -> 32,
+};
+
+/// Auto-total machine-code size estimates (bytes) by ZIR node kind.
+local RC_CODE_BYTES = { #constVal -> 16, #prim -> 24, #default -> 40 };
+
 /// Maximum finite input domain cardinality for Rule-2B static LUTs (`65536`).
 max_finite_lut_card() -> int = 65_536;
 
@@ -286,10 +312,10 @@ estimate_node_eval_cost(m: ZirModule, nid: NodeId, spec: WaveRootSpec) -> int {
           #loadParam(_) -> 1,
           #returnNode -> 1,
           #prim(op) -> prim_default_cost(op),
-          #apply(_) -> 128,
-          #theta(_) -> 256,
-          #portCall(_, _) -> 512,
-          _ -> 16,
+          #apply(_) -> RC_NODE_WORK[#apply],
+          #theta(_) -> RC_NODE_WORK[#theta],
+          #portCall(_, _) -> RC_NODE_WORK[#portCall],
+          _ -> RC_NODE_WORK[#default],
         }
       } else { 1 }
     },
@@ -301,8 +327,8 @@ estimate_node_eval_cost(m: ZirModule, nid: NodeId, spec: WaveRootSpec) -> int {
 local cost_from_hint(fact: EdgeFact) -> int = match fact.cost {
   #unknown -> -1,
   #constant(c) -> c,
-  #linear -> 256,
-  #linearLog -> 1_024,
+  #linear -> RC_COMPLEXITY_WORK[#linear],
+  #linearLog -> RC_COMPLEXITY_WORK[#linearLog],
   #bounded(work, _) -> work,
   #workSpan(_, work_ub, _, _, _) -> work_ub,
 };
@@ -345,23 +371,23 @@ local prim_default_cost(op: PrimOp) -> int = match op {
   #atomIs(_) -> 2,
   #isAnyAtom -> 2,
   #recordGet(_) -> 2,
-  #mul -> 4,
-  #div -> 24,
-  #mod -> 24,
-  #pow -> 24,
-  #reindex -> 256,
-  #group -> 256,
-  #discard -> 256,
-  #mapInverse -> 256,
-  #mapImage -> 256,
-  #classes -> 256,
-  #seqSort -> 256,
-  #seqChunkBy -> 256,
-  #prefixScan -> 256,
-  #join3 -> 256,
-  #joinDiff -> 256,
-  #joinNWay -> 256,
-  _ -> 16,
+  #mul -> RC_PRIM_WORK[#mul],
+  #div -> RC_PRIM_WORK[#divModPow],
+  #mod -> RC_PRIM_WORK[#divModPow],
+  #pow -> RC_PRIM_WORK[#divModPow],
+  #reindex -> RC_PRIM_WORK[#heavy],
+  #group -> RC_PRIM_WORK[#heavy],
+  #discard -> RC_PRIM_WORK[#heavy],
+  #mapInverse -> RC_PRIM_WORK[#heavy],
+  #mapImage -> RC_PRIM_WORK[#heavy],
+  #classes -> RC_PRIM_WORK[#heavy],
+  #seqSort -> RC_PRIM_WORK[#heavy],
+  #seqChunkBy -> RC_PRIM_WORK[#heavy],
+  #prefixScan -> RC_PRIM_WORK[#heavy],
+  #join3 -> RC_PRIM_WORK[#heavy],
+  #joinDiff -> RC_PRIM_WORK[#heavy],
+  #joinNWay -> RC_PRIM_WORK[#heavy],
+  _ -> RC_PRIM_WORK[#default],
 };
 
 /// Estimates serialized or resident value footprint `S_val(G)` in bytes.
@@ -371,32 +397,36 @@ estimate_value_bytes(m: ZirModule, nid: NodeId) -> int {
     #some(os) -> if os.len == 0 then #none else zir_edge_fact(m, os[0] else #outOfBounds -> -1),
   };
   match ef_opt {
-    #none -> 16,
+    #none -> RC_TYPE_BYTES[#none],
     #some(f) -> match f.ty {
-      #unit -> 8,
-      #bool -> 8,
-      #f32 -> 8,
-      #atomSym(_) -> 8,
-      #state(_) -> 8,
-      #int -> 16,
-      #f64 -> 16,
-      #rat -> 16,
-      #tuple(xs) -> sat_add_u64(24, sat_mul_u64(xs.len, 16)),
-      #record(fs) -> sat_add_u64(32, sat_mul_u64(fs.len, 16)),
-      #str -> 64,
-      #bytes -> 64,
-      #array(_) -> 256,
-      #map(_, _) -> 256,
-      #set(_) -> 256,
-      #range(_) -> 256,
-      #func(_, _) -> 48,
-      _ -> 32,
+      #unit -> RC_TYPE_BYTES[#scalar8],
+      #bool -> RC_TYPE_BYTES[#scalar8],
+      #f32 -> RC_TYPE_BYTES[#scalar8],
+      #atomSym(_) -> RC_TYPE_BYTES[#scalar8],
+      #state(_) -> RC_TYPE_BYTES[#scalar8],
+      #int -> RC_TYPE_BYTES[#scalar16],
+      #f64 -> RC_TYPE_BYTES[#scalar16],
+      #rat -> RC_TYPE_BYTES[#scalar16],
+      #tuple(xs) -> sat_add_u64(RC_TYPE_BYTES[#tupleHdr], sat_mul_u64(xs.len, RC_TYPE_BYTES[#slot])),
+      #record(fs) -> sat_add_u64(RC_TYPE_BYTES[#recordHdr], sat_mul_u64(fs.len, RC_TYPE_BYTES[#slot])),
+      #str -> RC_TYPE_BYTES[#strBytes],
+      #bytes -> RC_TYPE_BYTES[#strBytes],
+      #array(_) -> RC_TYPE_BYTES[#collection],
+      #map(_, _) -> RC_TYPE_BYTES[#collection],
+      #set(_) -> RC_TYPE_BYTES[#collection],
+      #range(_) -> RC_TYPE_BYTES[#collection],
+      #func(_, _) -> RC_TYPE_BYTES[#func],
+      _ -> RC_TYPE_BYTES[#default],
     },
   }
 }
 
 /// Estimates unspecialized machine-code footprint `S_code(G)` in bytes.
-estimate_code_bytes(kind: NodeKind) -> int = match kind { #constVal(_) -> 16, #prim(_) -> 24, _ -> 40 };
+estimate_code_bytes(kind: NodeKind) -> int = match kind {
+  #constVal(_) -> RC_CODE_BYTES[#constVal],
+  #prim(_) -> RC_CODE_BYTES[#prim],
+  _ -> RC_CODE_BYTES[#default],
+};
 
 /// Estimates finite input domain cardinality `K(G)` for Rule-2B Jones's Trick LUTs (`-1` when unbounded).
 estimate_domain_card(m: ZirModule, nid: NodeId, spec: WaveRootSpec) -> int {

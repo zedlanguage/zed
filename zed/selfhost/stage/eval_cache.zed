@@ -28,6 +28,12 @@ import zir.ir_ops.{ConstVal};
 
 import stage.p2_core.limits.{StageLimits};
 
+/// Auto-total map of eval-cache constant value hash tags.
+local EC_CONST_TAG = { #rat -> 3, #f64 -> 4, #f32 -> 5, #str -> 6, #bytes -> 7, #atom -> 8 };
+
+/// Auto-total map of eval-cache key domain tags.
+local EC_KEY_TAG = { #call -> 0x43, #defCall -> 0x44, #state -> 0x53 };
+
 /// Reason why partial evaluation declined to fold an expression into a compile-time constant.
 ///
 /// ## Variants
@@ -112,15 +118,15 @@ hash_const_val(h: Hasher, val: ConstVal, interner: StringInterner | #none) -> Ha
     #bool(b) -> h.write_tag(1).write_bool(b),
     #int(n) -> hash_int_canonical(h.write_tag(2), n),
     #rat(r) -> {
-      h1 = hash_int_canonical(h.write_tag(3), int_to_zed(r.num));
+      h1 = hash_int_canonical(h.write_tag(EC_CONST_TAG[#rat]), int_to_zed(r.num));
       hash_int_canonical(h1, int_to_zed(r.den))
     },
-    #f64(f) -> h.write_tag(4).write_u64(canon_f64_to_bits(f)),
-    #f32(f) -> h.write_tag(5).write_u32(canon_f32_to_bits(f)),
-    #str(s) -> h.write_tag(6).write_str(s),
-    #bytes(bs) -> h.write_tag(7).write_bytes(bs),
+    #f64(f) -> h.write_tag(EC_CONST_TAG[#f64]).write_u64(canon_f64_to_bits(f)),
+    #f32(f) -> h.write_tag(EC_CONST_TAG[#f32]).write_u32(canon_f32_to_bits(f)),
+    #str(s) -> h.write_tag(EC_CONST_TAG[#str]).write_str(s),
+    #bytes(bs) -> h.write_tag(EC_CONST_TAG[#bytes]).write_bytes(bs),
     #atom(sym) -> {
-      h1 = h.write_tag(8);
+      h1 = h.write_tag(EC_CONST_TAG[#atom]);
       text_opt = match interner { #none -> #none, it -> interner_resolve(it, sym) };
       match text_opt { #none -> h1.write_tag(0).write_u32(sym.raw), text -> h1.write_tag(1).write_str(text) }
     },
@@ -187,7 +193,7 @@ pe_cache_key_for_expr(expr: ExprId, deps: [ExprConstDep]) -> Digest {
 /// ## Returns
 /// 256-bit `Digest`.
 pe_cache_key_for_call(callee: DefId, args: [ConstVal], interner: StringInterner | #none) -> Digest {
-  h0 = hasher_new(#value).write_tag(0x43).write_u32(callee.raw).write_u64(args.len);
+  h0 = hasher_new(#value).write_tag(EC_KEY_TAG[#call]).write_u32(callee.raw).write_u64(args.len);
   hf = loop i {
     initial .h = h0;
     while i < args.len;
@@ -220,7 +226,7 @@ pe_cache_key_for_staged_call(
   limits: StageLimits,
   interner: StringInterner,
 ) -> Digest {
-  h0 = hash_def_identity(hasher_new(#value).write_tag(0x44), callee, callee_name);
+  h0 = hash_def_identity(hasher_new(#value).write_tag(EC_KEY_TAG[#defCall]), callee, callee_name);
   h1 = h0
     .write_bytes(env_digest.as_bytes)
     .write_u64(limits.work_limit)
@@ -256,7 +262,7 @@ pe_cache_key_for_staged_eval(
   interner: StringInterner,
 ) -> Digest {
   h0 = hasher_new(#value)
-    .write_tag(0x53)
+    .write_tag(EC_KEY_TAG[#state])
     .write_u32(expr)
     .write_u64(limits.work_limit)
     .write_u64(limits.mem_limit_bytes)

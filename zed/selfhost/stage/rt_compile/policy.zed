@@ -20,6 +20,15 @@ import stage.mix.types.{MixConfig, MixError, mix_config_default, mix_config_with
 
 import zir.bytes.{int_to_le_bytes};
 
+/// Auto-total map of printable ASCII bounds, max label length, and u64 LE byte width.
+local POL_LIMIT = { #asciiSpace -> 32, #asciiDel -> 127, #maxLabelLen -> 128, #u64Bytes -> 8 };
+
+/// Auto-total map of target architecture discriminant tags.
+local POL_ARCH_TAG = { #x86_64 -> 0, #aarch64 -> 1, #riscv64 -> 2, #wasm32 -> 3 };
+
+/// Auto-total map of target operating-system discriminant tags.
+local POL_OS_TAG = { #linux -> 0, #macos -> 1, #windows -> 2, #freestanding -> 3 };
+
 /// Explicit BLAKE3 domain tag for `CompileTargetSpec::digest`.
 dom_rt_compile_target_bytes() -> [int] = str_utf8_bytes("zed.stage.rt_compile.target.v1");
 
@@ -72,7 +81,7 @@ local has_ascii_control(s: Utf8String) -> bool {
     initial .hit = false;
     while i < n && !hit;
     b = s.byte_at(i) else #outOfBounds -> 0;
-    if b < 32 || b == 127 {
+    if b < POL_LIMIT[#asciiSpace] || b == POL_LIMIT[#asciiDel] {
       hit' = true;
     };
   }.hit
@@ -146,7 +155,7 @@ capability_grant_validate_for(g: CompileCapabilityGrant, limits: StageLimits, ne
 type TargetArch = #x86_64 | #aarch64 | #riscv64 | #wasm32;
 
 /// Numeric discriminant matching Rust `TargetArch as u8`.
-target_arch_tag(a: TargetArch) -> int = match a { #x86_64 -> 0, #aarch64 -> 1, #riscv64 -> 2, #wasm32 -> 3 };
+target_arch_tag(a: TargetArch) -> int = POL_ARCH_TAG[a];
 
 /// Canonical lowercase architecture string tag.
 target_arch_str(a: TargetArch) -> Utf8String = match a {
@@ -160,7 +169,7 @@ target_arch_str(a: TargetArch) -> Utf8String = match a {
 type TargetOs = #linux | #macos | #windows | #freestanding;
 
 /// Numeric discriminant matching Rust `TargetOs as u8`.
-target_os_tag(o: TargetOs) -> int = match o { #linux -> 0, #macos -> 1, #windows -> 2, #freestanding -> 3 };
+target_os_tag(o: TargetOs) -> int = POL_OS_TAG[o];
 
 /// Canonical lowercase operating-system string tag.
 target_os_str(o: TargetOs) -> Utf8String = match o {
@@ -195,12 +204,12 @@ compile_target_host_default() -> CompileTargetSpec = CompileTargetSpec(
 compile_target_validate(spec: CompileTargetSpec) -> #ok | #err(RtCompileError) {
   n = spec.target_id.byte_len;
   bad = n == 0
-    || n > 128
+    || n > POL_LIMIT[#maxLabelLen]
     || loop i {
       initial .b_bad = false;
       while i < n && !b_bad;
       b = spec.target_id.byte_at(i) else #outOfBounds -> 0;
-      if b <= 32 || b >= 127 {
+      if b <= POL_LIMIT[#asciiSpace] || b >= POL_LIMIT[#asciiDel] {
         b_bad' = true;
       };
     }.b_bad;
@@ -296,7 +305,7 @@ rt_compile_config_opt_policy_digest(cfg: RtCompileConfig) -> Digest {
       initial .h = ha;
       while i < cfg.equiv_config.probe_ints.len;
       probe = cfg.equiv_config.probe_ints[i] else #outOfBounds -> 0;
-      h' = h.write_bytes(int_to_le_bytes(probe, 8));
+      h' = h.write_bytes(int_to_le_bytes(probe, POL_LIMIT[#u64Bytes]));
     }.h
   } else { h0 };
   h1.write_u8(if cfg.require_specialization_progress then 1 else 0).finish

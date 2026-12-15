@@ -44,6 +44,24 @@ import zir.ir_ids.{NodeId, RegionId};
 
 import zir.ir_ops.{IdSpan};
 
+/// Auto-total map of BTA digest section and call-kind tags.
+local BTA_DIGEST_TAG = { #func -> 0x01, #region -> 0x02, #table -> 0x03, #call -> 0x04, #primDispatch -> 3 };
+
+/// Auto-total map of BTA reason-kind tags.
+local BTA_REASON_TAG = { #cost -> 1, #depth -> 2, #plan -> 3, #zir -> 4, #residual -> 5 };
+
+/// Auto-total map of BTA summary/binding bit-flag values.
+local BTA_FLAG_BIT = {
+  #untrusted -> 4,
+  #secret -> 8,
+  #hint -> 16,
+  #valHint -> 4,
+  #valProof -> 8,
+  #nodeSecret -> 4,
+  #nodeHint -> 8,
+  #nodeProof -> 16,
+};
+
 /// Computes a deterministic, α- and interning-order-invariant BLAKE3 digest of settled BTA classifications,
 /// static hint guards, shape triggers, admitted Jones's Trick entries, and config in $O(V + E)$.
 compute_bta_summary_digest(
@@ -131,7 +149,7 @@ local hash_function_bta(
   fsum: FuncBtaSummary,
   def_opt: DefId | #none,
 ) -> Digest {
-  fh0 = hash_func_summary(hasher_new(#zir).write_tag(0x01).write_bool(exported), fsum);
+  fh0 = hash_func_summary(hasher_new(#zir).write_tag(BTA_DIGEST_TAG[#func]).write_bool(exported), fsum);
   fh1 = match def_opt {
     #none -> fh0,
     def -> hash_def_triggers_and_hints(fh0, def, triggers, hint_reads_by_def),
@@ -156,7 +174,7 @@ local hash_function_bta(
     } else {
       reg = m.regions[rid] else #outOfBounds -> def_reg;
       h_p = loop i {
-        initial .h = fh.write_tag(0x02).write_u64(reg.params.len);
+        initial .h = fh.write_tag(BTA_DIGEST_TAG[#region]).write_u64(reg.params.len);
         while i < reg.params.len;
         pv = reg.params[i] else #outOfBounds -> -1;
         vb = if pv >= 0 && pv < values.len then (values[pv] else #outOfBounds -> def_vb) else def_vb;
@@ -208,7 +226,7 @@ local group_hint_reads(triggers: ShapeTriggerTable) -> Map(int, [int]) {
     mp' = match triggers.hint_reads[i] {
       #outOfBounds -> mp,
       hr -> {
-        tag = match hr.kind { #cost -> 1, #depth -> 2, #plan -> 3, #zir -> 4, #residual -> 5 };
+        tag = BTA_REASON_TAG[hr.kind];
         empty_ts: [int] = [];
         prev = mp.get(hr.func_def.raw) else #notFound -> empty_ts;
         mp.set(hr.func_def.raw, prev.push(tag))
@@ -299,7 +317,7 @@ local hash_def_triggers_and_hints(
   }.out;
   tkeys = sort_trigger_keys(tkeys0);
   h1 = loop i {
-    initial .h = h0.write_tag(0x03).write_u64(tkeys.len);
+    initial .h = h0.write_tag(BTA_DIGEST_TAG[#table]).write_u64(tkeys.len);
     while i < tkeys.len;
     (tag, slot) = tkeys[i] else #outOfBounds -> (0, -1);
     h' = h.write_u8(tag).write_option(slot >= 0, h2 -> h2.write_u64(slot));
@@ -357,22 +375,22 @@ local hash_unbound_triggers(
 local hash_func_summary(h: FramedHasher, f: FuncBtaSummary) -> FramedHasher {
   bits = (if f.is_pure_static_callable then 1 else 0)
     + (if f.is_recursive then 2 else 0)
-    + (if f.introduces_untrusted then 4 else 0)
-    + (if f.introduces_secret then 8 else 0)
-    + (if f.introduces_hint then 16 else 0);
+    + (if f.introduces_untrusted then BTA_FLAG_BIT[#untrusted] else 0)
+    + (if f.introduces_secret then BTA_FLAG_BIT[#secret] else 0)
+    + (if f.introduces_hint then BTA_FLAG_BIT[#hint] else 0);
   h.write_u8(bits).write_u32(f.min_stage.raw)
 }
 
 /// Computes canonical digest of one admitted `FiniteDomainTrick`.
 local hash_trick_canonical(tr: FiniteDomainTrick, interner: StringInterner) -> Digest {
-  h0 = hasher_new(#zir).write_tag(0x04);
+  h0 = hasher_new(#zir).write_tag(BTA_DIGEST_TAG[#call]);
   h1 = match tr.consumer {
     #gammaScrutinee(_, bcnt) -> h0.write_u8(1).write_u64(bcnt),
     #applyStaticParam(_, callee, pidx) -> {
       has_c = match callee { #none -> false, #some(_) -> true };
       h0.write_u8(2).write_bool(has_c).write_u32(pidx)
     },
-    #primDispatch(_, op) -> hash_prim_op(h0.write_u8(3), op, interner),
+    #primDispatch(_, op) -> hash_prim_op(h0.write_u8(BTA_DIGEST_TAG[#primDispatch]), op, interner),
   };
   h2 = h1.write_u64(tr.estimated_work).write_u64(tr.estimated_bytes).write_u64(tr.domain_values.len);
   h3 = loop i {
@@ -389,8 +407,8 @@ local hash_value_bta(h: FramedHasher, vb: ValueBta) -> FramedHasher {
   bt = if vb.bt == #staticBt then 0 else 1;
   flags = (if vb.is_untrusted then 1 else 0)
     + (if vb.is_secret then 2 else 0)
-    + (if vb.is_hint then 4 else 0)
-    + (if vb.is_proof then 8 else 0);
+    + (if vb.is_hint then BTA_FLAG_BIT[#valHint] else 0)
+    + (if vb.is_proof then BTA_FLAG_BIT[#valProof] else 0);
   h.write_u8(bt).write_u32(vb.stage.raw).write_u8(flags)
 }
 
@@ -399,8 +417,8 @@ local hash_node_bta(h: FramedHasher, nb: NodeBta) -> FramedHasher {
   bt = if nb.bt == #staticBt then 0 else 1;
   flags = (if nb.is_pure then 1 else 0)
     + (if nb.is_untrusted then 2 else 0)
-    + (if nb.is_secret then 4 else 0)
-    + (if nb.is_hint then 8 else 0)
-    + (if nb.is_proof then 16 else 0);
+    + (if nb.is_secret then BTA_FLAG_BIT[#nodeSecret] else 0)
+    + (if nb.is_hint then BTA_FLAG_BIT[#nodeHint] else 0)
+    + (if nb.is_proof then BTA_FLAG_BIT[#nodeProof] else 0);
   h.write_u8(bt).write_u32(nb.stage.raw).write_u8(flags)
 }
