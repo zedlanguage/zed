@@ -49,6 +49,9 @@ import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates, ir_op_types_ok};
 
 import isa_tiers.{FEAT_BMI1, FEAT_LZCNT, FEAT_POPCNT, isa_has_features};
 
+/// Typed empty integer array fallback for proven-in-bounds `.set` updates.
+local EMPTY_I: [int] = [];
+
 /// Computes exact `O(N)` block ownership array `vreg_block[i] = b` for every instruction `i`.
 ///
 /// ## Params
@@ -87,7 +90,7 @@ ir_build_block_map(fn: IrFunc) -> [int] | #invalidIr {
             || is_param && seen_non_param {
             iok' = false;
           } else {
-            vm' = vm.set(idx, b) else #outOfBounds -> [];
+            vm' = vm.set(idx, b) else #outOfBounds -> EMPTY_I;
             if !is_param {
               seen_non_param' = true;
             };
@@ -326,14 +329,14 @@ ir_propagate_secret(fn: IrFunc) -> [int] {
     sv = gi(es, e, -1);
     if sv >= 0 && sv < num_nodes {
       nv = gi(c, sv + 1, 0) + 1;
-      c' = c.set(sv + 1, nv) else #outOfBounds -> [];
+      c' = c.set(sv + 1, nv) else #outOfBounds -> EMPTY_I;
     };
   }.c;
   offs = loop v {
     initial .o = cnt;
     while v < num_nodes;
     nv = gi(o, v + 1, 0) + gi(o, v, 0);
-    o' = o.set(v + 1, nv) else #outOfBounds -> [];
+    o' = o.set(v + 1, nv) else #outOfBounds -> EMPTY_I;
   }.o;
   csr = loop e {
     initial .t = fill_ints(es.len, -1);
@@ -342,8 +345,8 @@ ir_propagate_secret(fn: IrFunc) -> [int] {
     sv = gi(es, e, -1);
     if sv >= 0 && sv < num_nodes {
       pos = gi(cur, sv, 0);
-      t' = t.set(pos, gi(ed, e, -1)) else #outOfBounds -> [];
-      cur' = cur.set(sv, pos + 1) else #outOfBounds -> [];
+      t' = t.set(pos, gi(ed, e, -1)) else #outOfBounds -> EMPTY_I;
+      cur' = cur.set(sv, pos + 1) else #outOfBounds -> EMPTY_I;
     };
   }.t;
   seeds = loop v {
@@ -371,7 +374,7 @@ ir_propagate_secret(fn: IrFunc) -> [int] {
           qq' = qq.push(w);
         };
       }.qq;
-      taint' = taint.set(u, 1) else #outOfBounds -> [];
+      taint' = taint.set(u, 1) else #outOfBounds -> EMPTY_I;
       q' = pushed;
     };
   }.taint;
