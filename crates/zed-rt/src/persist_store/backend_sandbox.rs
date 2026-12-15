@@ -138,13 +138,7 @@ impl SandboxedStoreDir {
         }
         let canon_dir = match fs::canonicalize(&norm) {
             Ok(p) => p,
-            Err(e) => {
-                return Err(StoreOpenCapError::Persist(io_err(
-                    "canonicalize_store_dir",
-                    Path::new(&norm),
-                    &e,
-                )));
-            }
+            Err(e) => return Err(io_cap_err("canonicalize_store_dir", Path::new(&norm), &e)),
         };
         if !grants_contain_canonical(&effective_roots, &canon_dir) {
             return Err(StoreOpenCapError::PermissionDenied);
@@ -266,21 +260,14 @@ fn ensure_grant_root_dir(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let target = resolve_write_target(grant, pinned_write_roots)
                 .map_err(|_| StoreOpenCapError::PermissionDenied)?;
-            match fs::create_dir(&target) {
-                Ok(()) => Ok(()),
-                Err(err) => Err(StoreOpenCapError::Persist(io_err(
-                    "create_grant_root",
-                    &target,
-                    &err,
-                ))),
-            }
+            fs::create_dir(&target).map_err(|err| io_cap_err("create_grant_root", &target, &err))
         }
-        Err(e) => Err(StoreOpenCapError::Persist(io_err(
-            "stat_grant_root",
-            Path::new(grant),
-            &e,
-        ))),
+        Err(e) => Err(io_cap_err("stat_grant_root", Path::new(grant), &e)),
     }
+}
+
+fn io_cap_err(op: &str, path: &Path, err: &io::Error) -> StoreOpenCapError {
+    StoreOpenCapError::Persist(io_err(op, path, err))
 }
 
 fn map_fs_open_err(err: FsError) -> StoreOpenCapError {
