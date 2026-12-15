@@ -6,6 +6,8 @@ import intern.interner.{StringInterner, interner_resolve};
 
 import syntax.ast.{AstArena, arena_expr, arena_pat};
 
+import syntax.ast.expr.{ExprElse};
+
 import syntax.ast.expr_ops.{bin_op_as_str};
 
 import syntax.ast.ids.{ExprId, PatId};

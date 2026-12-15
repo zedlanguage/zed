@@ -13,13 +13,11 @@ import check.order_facet.capability_a.{
   first_arg_text,
 };
 
-import check.effects.direct_pure.{builtin_call_effect_detail};
-
 import check.order_facet.order_rules_a.{e_capability_denied, e_capability_main_value};
 
 import check.shared_s1.arr.{s1_join_strs};
 
-import check.shared_s1.effects.{is_builtin_or_unresolved_callee};
+import check.shared_s1.effects.{is_builtin_or_unresolved_callee, is_builtin_write_sink_name};
 
 import check.shared_s1.typed_ctx.{ResolvedUnitCtx, resolved_expr_lookup};
 
@@ -137,11 +135,78 @@ local builtin_ambient_cap_known(name: Utf8String) -> Capability | #none = match 
   _ -> #none,
 };
 
+/// Returns `true` when [name] is an external-effect built-in outside the named capability table.
+local is_extra_effectful_builtin(name: Utf8String) -> bool = is_builtin_write_sink_name(name)
+  || match name {
+    "randomBytes" -> true,
+    "rand" -> true,
+    "random" -> true,
+    "osEntropy" -> true,
+    "envVar" -> true,
+    "getEnv" -> true,
+    "store_get" -> true,
+    "store_txn_get" -> true,
+    "now" -> true,
+    "wallTime" -> true,
+    "clockNow" -> true,
+    "systemZone" -> true,
+    "clock" -> true,
+    "monoTime" -> true,
+    "instant" -> true,
+    "osMonotonicTime" -> true,
+    "readPort" -> true,
+    "recv" -> true,
+    "readFile" -> true,
+    "fileExists" -> true,
+    "readDir" -> true,
+    "readLine" -> true,
+    "readStdinBytes" -> true,
+    "storeRead" -> true,
+    "storeGet" -> true,
+    "storeGen" -> true,
+    "heap_alloc_bytes" -> true,
+    "heap_live_objects" -> true,
+    "spawn" -> true,
+    "run" -> true,
+    "runProc" -> true,
+    "osSpawn" -> true,
+    "osWrite" -> true,
+    "sleep" -> true,
+    "writePort" -> true,
+    "send" -> true,
+    "connect" -> true,
+    "listen" -> true,
+    "netTcpListen" -> true,
+    "netTcpConnect" -> true,
+    "netTcpAccept" -> true,
+    "netTcpRecv" -> true,
+    "netTcpRecvBytes" -> true,
+    "netLocalAddr" -> true,
+    "netUdpBind" -> true,
+    "netUdpRecvFrom" -> true,
+    "storeNew" -> true,
+    "storeNewGen" -> true,
+    "storeBegin" -> true,
+    "policyTimeout" -> true,
+    "policyRetry" -> true,
+    "policyHedge" -> true,
+    "policyBreakerNew" -> true,
+    "policyBreakerCall" -> true,
+    "policyRateNew" -> true,
+    "policyRateAllow" -> true,
+    "policyBoundNew" -> true,
+    "policyBoundPush" -> true,
+    "policyBoundPop" -> true,
+    "pmu_open" -> true,
+    "pmu_start" -> true,
+    "pmu_stop_read" -> true,
+    "pmu_close" -> true,
+    _ -> false,
+  };
+
+/// Returns the ambient capability required by built-in [name], or `#none` when pure.
 builtin_ambient_capability(name: Utf8String) -> Capability | #none = match builtin_ambient_cap_known(name) {
-  #none -> {
-    eff = builtin_call_effect_detail(name).effects;
-    if eff.reads_external || eff.writes_external then #capNamed(name) else #none
-  },
+  #none -> if is_extra_effectful_builtin(name) then #capNamed(name) else #none,
   c -> c,
 };
 
