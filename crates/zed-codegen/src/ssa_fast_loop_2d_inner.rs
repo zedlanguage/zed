@@ -13,24 +13,42 @@ use super::MAX_2D_INNER_NODES;
 use super::plan::{Fast2dPlan, OuterArrayRead};
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr};
+use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_ctrl::ssa_theta_fast_loop::ssa_fast_loop_opt::{
     FastLoopOptPlan, append_fast_header_opt_params, emit_fast_entry_opt_args,
     enter_fast_header_opt, pack_ssa_block_args, plan_fast_loop_opt,
 };
 use crate::ssa_ctrl::ssa_theta_fast_loop::{match_iv_plus_const, record_param_aliases};
-use crate::ssa_flat_licm::HoistedFlatArray;
+use crate::ssa_flat_licm::{FlatLicmCache, HoistedFlatArray};
 use crate::ssa_lower::{FuncLowerCtx, lower_region};
 use crate::ssa_lower_frame::push_child_regions;
 use crate::ssa_o15b_push::FastPushGuard;
 use crate::tail_lower::{append_merge_params, unpack_block_results};
 
-pub(super) fn scan_outer_reads<M: Module>(
-    fl: &FuncLowerCtx<'_, '_, M>,
+#[derive(Clone, Copy)]
+pub(super) struct ScanCtx<'a> {
+    pub(super) zir: &'a ZirModule,
+    pub(super) opt: &'a ModuleOptPlan,
+    pub(super) licm: &'a FlatLicmCache,
+}
+
+impl<'a> ScanCtx<'a> {
+    pub(super) fn from_fl<M: Module>(fl: &'a FuncLowerCtx<'_, '_, M>) -> Self {
+        Self {
+            zir: fl.mctx.zir,
+            opt: fl.mctx.opt,
+            licm: &fl.mctx.ext.active_frame_slots.flat_licm,
+        }
+    }
+}
+
+pub(super) fn scan_outer_reads(
+    sc: ScanCtx<'_>,
     pre_nodes: &[NodeId],
     outer_iv_pvid: ValueId,
     row_pvid: ValueId,
 ) -> Option<Vec<OuterArrayRead>> {
-    let zir = fl.mctx.zir;
+    let zir = sc.zir;
     let mut aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     let mut by_ptr: FastHashMap<Value, (Value, i64)> = FastHashMap::default();
     let mut stack: Vec<RegionId> = Vec::new();
@@ -42,7 +60,7 @@ pub(super) fn scan_outer_reads<M: Module>(
                     NodeKind::Apply { .. } | NodeKind::PortCall { .. } | NodeKind::Theta { .. },
                 ) => return None,
                 Some(NodeKind::Prim(PrimOp::ArrayGet)) => {
-                    record_2d_read(fl, nid, outer_iv_pvid, row_pvid, &aliases, &mut by_ptr)?;
+                    record_2d_read(sc, nid, outer_iv_pvid, row_pvid, &aliases, &mut by_ptr)?;
                 }
                 Some(NodeKind::ElseHandle { body: eb, .. }) => {
                     let ins = zir.node_inputs(nid).unwrap_or(&[]);
@@ -94,19 +112,18 @@ pub(crate) fn parse_array_get(
     Some((arr_v, resolve_alias_2d(arr_v, aliases), out_v, off))
 }
 
-fn record_ext_licm_read<M: Module>(
-    fl: &FuncLowerCtx<'_, '_, M>,
+fn record_ext_licm_read(
+    sc: ScanCtx<'_>,
     arr_v: ValueId,
     root: ValueId,
     out_v: ValueId,
     off: i64,
     by_ptr: &mut FastHashMap<Value, (Value, i64)>,
 ) -> Option<()> {
-    let out_repr = fl.mctx.opt.repr(out_v);
-    let licm = &fl.mctx.ext.active_frame_slots.flat_licm;
-    let h = match licm.lookup(arr_v, out_repr) {
+    let out_repr = sc.opt.repr(out_v);
+    let h = match sc.licm.lookup(arr_v, out_repr) {
         Some(h) => h,
-        None => licm.lookup(root, out_repr)?,
+        None => sc.licm.lookup(root, out_repr)?,
     };
     by_ptr
         .entry(h.ptr)
@@ -115,29 +132,29 @@ fn record_ext_licm_read<M: Module>(
     Some(())
 }
 
-fn record_2d_read<M: Module>(
-    fl: &FuncLowerCtx<'_, '_, M>,
+fn record_2d_read(
+    sc: ScanCtx<'_>,
     nid: NodeId,
     iv_pvid: ValueId,
     row_pvid: ValueId,
     aliases: &FastHashMap<ValueId, ValueId>,
     by_ptr: &mut FastHashMap<Value, (Value, i64)>,
 ) -> Option<()> {
-    let (arr_v, root_arr, out_v, off) = parse_array_get(fl.mctx.zir, nid, iv_pvid, aliases)?;
+    let (arr_v, root_arr, out_v, off) = parse_array_get(sc.zir, nid, iv_pvid, aliases)?;
     if root_arr == row_pvid {
         return None;
     }
-    record_ext_licm_read(fl, arr_v, root_arr, out_v, off, by_ptr)
+    record_ext_licm_read(sc, arr_v, root_arr, out_v, off, by_ptr)
 }
 
-pub(super) fn scan_inner_reads<M: Module>(
-    fl: &FuncLowerCtx<'_, '_, M>,
+pub(super) fn scan_inner_reads(
+    sc: ScanCtx<'_>,
     inner_body: RegionId,
     inner_iv_pvid: ValueId,
     row_pvid: ValueId,
     want_tag: ObjTag,
 ) -> Option<(i64, Vec<OuterArrayRead>)> {
-    let zir = fl.mctx.zir;
+    let zir = sc.zir;
     let mut aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     let mut row_max_off: Option<i64> = None;
     let mut ext_by_ptr: FastHashMap<Value, (Value, i64)> = FastHashMap::default();
@@ -190,7 +207,7 @@ pub(super) fn scan_inner_reads<M: Module>(
                         parse_array_get(zir, nid, inner_iv_pvid, &aliases)?;
                     if root == row_pvid {
                         let out_ok = matches!(
-                            (want_tag, fl.mctx.opt.repr(out_v)),
+                            (want_tag, sc.opt.repr(out_v)),
                             (ObjTag::FlatI64, ValRepr::UnboxedI64 | ValRepr::BoxedWord)
                                 | (ObjTag::FlatF64, ValRepr::UnboxedF64 | ValRepr::BoxedWord)
                         );
@@ -199,7 +216,7 @@ pub(super) fn scan_inner_reads<M: Module>(
                         }
                         row_max_off = Some(row_max_off.map_or(off, |m| m.max(off)));
                     } else {
-                        record_ext_licm_read(fl, arr_v, root, out_v, off, &mut ext_by_ptr)?;
+                        record_ext_licm_read(sc, arr_v, root, out_v, off, &mut ext_by_ptr)?;
                     }
                 }
                 _ => {}
@@ -432,3 +449,7 @@ pub(crate) fn collect_row_aliases(
     }
     out
 }
+
+#[cfg(test)]
+#[path = "ssa_fast_loop_2d_inner_tests.rs"]
+mod tests;

@@ -10,7 +10,7 @@ use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId};
 
 #[path = "ssa_fast_loop_2d_match.rs"]
 pub(in crate::ssa_ctrl::ssa_theta_fast_loop) mod matcher;
-use super::inner::{scan_inner_reads, scan_outer_reads};
+use super::inner::{ScanCtx, scan_inner_reads, scan_outer_reads};
 use super::{MAX_2D_INNER_NODES, MAX_2D_OUTER_NODES};
 use crate::abi_map::{SsaVal, ValRepr};
 use crate::ssa_lower::FuncLowerCtx;
@@ -259,12 +259,13 @@ pub(super) fn analyze_fast_2d_theta<M: Module>(
         .copied()
         .filter(|&nid| nid != seed_make_nid)
         .collect();
-    let outer_reads = scan_outer_reads(fl, &pre_nodes, outer_iv_pvid, row_pvid)?;
+    let sc = ScanCtx::from_fl(fl);
+    let outer_reads = scan_outer_reads(sc, &pre_nodes, outer_iv_pvid, row_pvid)?;
 
     // Scan inner body for `row[j + c]` and outer-invariant hoisted arrays `b[j + c]`.
     let inner_iv_pvid = inner_reg.params[inner_iv_idx];
     let (inner_row_max_off, inner_ext_reads) =
-        scan_inner_reads(fl, inner_body, inner_iv_pvid, row_pvid, want_tag)?;
+        scan_inner_reads(sc, inner_body, inner_iv_pvid, row_pvid, want_tag)?;
 
     Some(Fast2dPlan {
         outer_iv_idx,
