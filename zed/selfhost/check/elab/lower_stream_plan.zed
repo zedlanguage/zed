@@ -33,6 +33,63 @@ import zir.stream_ir_validate.{validate_stream_plan};
 
 import check.s4_core.util.{sort_ints};
 
+/// Stream and Z-set operator discriminant tags for plan hashing.
+local OP_TAG_ZSET_ADD = 3;
+
+/// Constant `OP_TAG_ZSET_NEGATE` (`4`): op tag zset negate.
+local OP_TAG_ZSET_NEGATE = 4;
+
+/// Constant `OP_TAG_ZSET_FILTER` (`5`): op tag zset filter.
+local OP_TAG_ZSET_FILTER = 5;
+
+/// Constant `OP_TAG_ZSET_MAP` (`6`): op tag zset map.
+local OP_TAG_ZSET_MAP = 6;
+
+/// Constant `OP_TAG_ZSET_JOIN` (`7`): op tag zset join.
+local OP_TAG_ZSET_JOIN = 7;
+
+/// Constant `OP_TAG_ZSET_DISTINCT` (`8`): op tag zset distinct.
+local OP_TAG_ZSET_DISTINCT = 8;
+
+/// Constant `OP_TAG_ZSET_COUNT` (`9`): op tag zset count.
+local OP_TAG_ZSET_COUNT = 9;
+
+/// Constant `OP_TAG_STREAM_DELAY` (`10`): op tag stream delay.
+local OP_TAG_STREAM_DELAY = 10;
+
+/// Constant `OP_TAG_STREAM_INTEGRATE` (`11`): op tag stream integrate.
+local OP_TAG_STREAM_INTEGRATE = 11;
+
+/// Constant `OP_TAG_STREAM_DIFFERENTIATE` (`12`): op tag stream differentiate.
+local OP_TAG_STREAM_DIFFERENTIATE = 12;
+
+/// Constant `OP_TAG_STREAM_WINDOW` (`13`): op tag stream window.
+local OP_TAG_STREAM_WINDOW = 13;
+
+/// Constant `OP_TAG_STREAM_SLIDING_WINDOW` (`14`): op tag stream sliding window.
+local OP_TAG_STREAM_SLIDING_WINDOW = 14;
+
+/// Constant `OP_TAG_STREAM_JOIN` (`15`): op tag stream join.
+local OP_TAG_STREAM_JOIN = 15;
+
+/// Constant `OP_TAG_STREAM_DISTINCT` (`16`): op tag stream distinct.
+local OP_TAG_STREAM_DISTINCT = 16;
+
+/// Constant `OP_TAG_STREAM_NESTED_FIX` (`17`): op tag stream nested fix.
+local OP_TAG_STREAM_NESTED_FIX = 17;
+
+/// Constant `OP_TAG_WAVE_ADVANCE` (`18`): op tag wave advance.
+local OP_TAG_WAVE_ADVANCE = 18;
+
+/// Constant `OP_TAG_WAVE_VALIDATE_GRAPH` (`19`): op tag wave validate graph.
+local OP_TAG_WAVE_VALIDATE_GRAPH = 19;
+
+/// Injectivity witness kind IDs for affine key transforms.
+local WITNESS_KEY_ADD = 3;
+
+/// Constant `WITNESS_KEY_SCALE` (`4`): witness key scale.
+local WITNESS_KEY_SCALE = 4;
+
 /// Resolved DBSP / streaming operator classification stored per expression (`StreamOpKind`).
 ///
 /// Mirrors `crates/zed-check/src/stream_ops_types.rs::StreamOpKind`.
@@ -60,23 +117,23 @@ type StreamOpKind = #zsetNew
 stream_op_kind_code(kind: StreamOpKind) -> int = match kind {
   #zsetNew -> 1,
   #zsetInsert -> 2,
-  #zsetAdd -> 3,
-  #zsetNegate -> 4,
-  #zsetFilter -> 5,
-  #zsetMap -> 6,
-  #zsetJoin -> 7,
-  #zsetDistinct -> 8,
-  #zsetCount -> 9,
-  #streamDelay -> 10,
-  #streamIntegrate -> 11,
-  #streamDifferentiate -> 12,
-  #streamWindow -> 13,
-  #streamSlidingWindow -> 14,
-  #streamJoin -> 15,
-  #streamDistinct -> 16,
-  #streamNestedFix -> 17,
-  #waveAdvance -> 18,
-  #waveValidateGraph -> 19,
+  #zsetAdd -> OP_TAG_ZSET_ADD,
+  #zsetNegate -> OP_TAG_ZSET_NEGATE,
+  #zsetFilter -> OP_TAG_ZSET_FILTER,
+  #zsetMap -> OP_TAG_ZSET_MAP,
+  #zsetJoin -> OP_TAG_ZSET_JOIN,
+  #zsetDistinct -> OP_TAG_ZSET_DISTINCT,
+  #zsetCount -> OP_TAG_ZSET_COUNT,
+  #streamDelay -> OP_TAG_STREAM_DELAY,
+  #streamIntegrate -> OP_TAG_STREAM_INTEGRATE,
+  #streamDifferentiate -> OP_TAG_STREAM_DIFFERENTIATE,
+  #streamWindow -> OP_TAG_STREAM_WINDOW,
+  #streamSlidingWindow -> OP_TAG_STREAM_SLIDING_WINDOW,
+  #streamJoin -> OP_TAG_STREAM_JOIN,
+  #streamDistinct -> OP_TAG_STREAM_DISTINCT,
+  #streamNestedFix -> OP_TAG_STREAM_NESTED_FIX,
+  #waveAdvance -> OP_TAG_WAVE_ADVANCE,
+  #waveValidateGraph -> OP_TAG_WAVE_VALIDATE_GRAPH,
 };
 
 /// Checked elaboration plan for one DBSP / streaming expression site.
@@ -182,9 +239,17 @@ local lower_map_op(tag: int | #none, param: int | #none) -> (
         inv: ZirEdgeInvertibility = if p == 1 || p == -1 then #bijective else #injective;
         (#mulConst(p), inv, #some(make_injectivity_witness(#strictMonotone, inv, 2)))
       } else { (#mulConst(0), #backlinked, #none) },
-      3 -> (#keyAffine(1, p), #bijective, #some(make_injectivity_witness(#strictMonotone, #bijective, 3))),
+      3 -> (
+        #keyAffine(1, p),
+        #bijective,
+        #some(make_injectivity_witness(#strictMonotone, #bijective, WITNESS_KEY_ADD)),
+      ),
       4 -> if p != 0 {
-        (#keyAffine(p, 0), #injective, #some(make_injectivity_witness(#strictMonotone, #injective, 4)))
+        (
+          #keyAffine(p, 0),
+          #injective,
+          #some(make_injectivity_witness(#strictMonotone, #injective, WITNESS_KEY_SCALE)),
+        )
       } else { (#identity, #bijective, #some(make_injectivity_witness(#identity, #bijective, 0))) },
       5 -> if p > 0 { (#keyMod(p), #backlinked, #none) } else {
         (#identity, #bijective, #some(make_injectivity_witness(#identity, #bijective, 0)))

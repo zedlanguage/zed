@@ -23,10 +23,10 @@ import types.arena_node.{TypeArena, TypeId, type_id_eq};
 import types.print.{format_type};
 
 /// Maximum number of active domain/narrowing premises attached to one diagnostic (`8`).
-MAX_ACTIVE_CONSTRAINTS: int = 8;
+MAX_ACTIVE_CONSTRAINTS = 8;
 
 /// Hard per-stack scan window guaranteeing strict `O(1)` work per diagnostic (`32`).
-local MAX_CONSTRAINT_SCAN: int = 32;
+local MAX_CONSTRAINT_SCAN = 32;
 
 /// Re-exports `is_refined_domain_type` for callers of `diag_constraints`.
 ///

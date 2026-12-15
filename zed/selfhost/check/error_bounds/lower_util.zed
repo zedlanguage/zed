@@ -25,10 +25,82 @@ import span.types.{Span};
 
 import syntax.ast.expr_ops.{BinOp, UnaryOp};
 
+/// Decimal literal parsing and suffix length constants.
+local RADIX_DEC = 10;
+
+/// Constant `ASCII_MINUS` (`45`): ascii minus.
+local ASCII_MINUS = 45;
+
+/// Constant `ASCII_DOT` (`46`): ascii dot.
+local ASCII_DOT = 46;
+
+/// Constant `ASCII_ZERO` (`48`): ascii zero.
+local ASCII_ZERO = 48;
+
+/// Constant `ASCII_UNDERSCORE` (`95`): ascii underscore.
+local ASCII_UNDERSCORE = 95;
+
+/// Constant `FLOAT_SUFFIX_LEN` (`3`): float suffix len.
+local FLOAT_SUFFIX_LEN = 3;
+
+/// Constant `BF16_SUFFIX_LEN` (`4`): bf16 suffix len.
+local BF16_SUFFIX_LEN = 4;
+
+/// Bounds on decimal exponents, dyadic precision bits, and fixed-point bit widths.
+local MAX_DEC_EXP = 4096;
+
+/// Constant `MAX_PREC_BITS` (`2048`): max prec bits.
+local MAX_PREC_BITS = 2048;
+
+/// Constant `MAX_DEN_BITS` (`2049`): max den bits.
+local MAX_DEN_BITS = 2049;
+
+/// Constant `MAX_FIXED_BITS` (`128`): max fixed bits.
+local MAX_FIXED_BITS = 128;
+
+/// IEEE-754 binary float precision and exponent bounds for exactness checks.
+local F16_PREC = 11;
+
+/// Constant `F16_EMIN` (`-14`): f16 emin.
+local F16_EMIN = -14;
+
+/// Constant `F16_EMAX` (`15`): f16 emax.
+local F16_EMAX = 15;
+
+/// Constant `BF16_PREC` (`8`): bf16 prec.
+local BF16_PREC = 8;
+
+/// Constant `BF16_EMIN` (`-126`): bf16 emin.
+local BF16_EMIN = -126;
+
+/// Constant `BF16_EMAX` (`127`): bf16 emax.
+local BF16_EMAX = 127;
+
+/// Constant `F32_PREC` (`24`): f32 prec.
+local F32_PREC = 24;
+
+/// Constant `F32_EMIN` (`-126`): f32 emin.
+local F32_EMIN = -126;
+
+/// Constant `F32_EMAX` (`127`): f32 emax.
+local F32_EMAX = 127;
+
+/// Constant `F64_PREC` (`53`): f64 prec.
+local F64_PREC = 53;
+
+/// Constant `F64_EMIN` (`-1022`): f64 emin.
+local F64_EMIN = -1022;
+
+/// Constant `F64_EMAX` (`1023`): f64 emax.
+local F64_EMAX = 1023;
+
+/// Arity of fused multiply-add (`fma(a, b, c)`).
+local FMA_ARITY = 3;
+
 /// Computes `10^exp` exactly via iterative squaring.
 local pow10_int(exp: int) -> Int = loop {
   initial rem = exp;
-  initial base = int_from_zed(10);
+  initial base = int_from_zed(RADIX_DEC);
   initial .acc = int_one();
   while rem > 0;
   if bitAnd(rem, 1) == 1 {
@@ -44,9 +116,11 @@ local pow10_int(exp: int) -> Int = loop {
 /// Strips trailing float type suffix (`bf16`/`f16`/`f32`/`f64`) from [raw].
 local strip_float_suffix(raw: Utf8String) -> Utf8String {
   n = raw.byte_len;
-  if n >= 4 && str_slice_bytes(raw, n - 4, n) == "bf16" { str_slice_bytes(raw, 0, n - 4) } else if n >= 3 {
-    s3 = str_slice_bytes(raw, n - 3, n);
-    if s3 == "f16" || s3 == "f32" || s3 == "f64" then str_slice_bytes(raw, 0, n - 3) else raw
+  if n >= BF16_SUFFIX_LEN && str_slice_bytes(raw, n - BF16_SUFFIX_LEN, n) == "bf16" {
+    str_slice_bytes(raw, 0, n - BF16_SUFFIX_LEN)
+  } else if n >= FLOAT_SUFFIX_LEN {
+    s3 = str_slice_bytes(raw, n - FLOAT_SUFFIX_LEN, n);
+    if s3 == "f16" || s3 == "f32" || s3 == "f64" then str_slice_bytes(raw, 0, n - FLOAT_SUFFIX_LEN) else raw
   } else { raw }
 }
 
@@ -69,13 +143,13 @@ parse_decimal_rat(raw: Utf8String) -> Rat | #none {
       en = es.byte_len;
       if en == 0 { #none } else {
         b0 = es.byte_at(0) else #outOfBounds -> 0;
-        e_neg = b0 == 45;
+        e_neg = b0 == ASCII_MINUS;
         e_start = if b0 is int[43, 45] then 1 else 0;
         match parse_int_lexeme(str_slice_bytes(es, e_start, en)) {
           #none -> #none,
           ev -> {
             sv = if e_neg then 0 - ev else ev;
-            if sv < -4096 || sv > 4096 then #none else sv
+            if sv < -MAX_DEC_EXP || sv > MAX_DEC_EXP then #none else sv
           },
         }
       }
@@ -86,7 +160,7 @@ parse_decimal_rat(raw: Utf8String) -> Rat | #none {
         mn = mant_str.byte_len;
         if mn == 0 { #none } else {
           m0 = mant_str.byte_at(0) else #outOfBounds -> 0;
-          neg = m0 == 45;
+          neg = m0 == ASCII_MINUS;
           m_start = if m0 is int[43, 45] then 1 else 0;
           dig = loop {
             initial i = m_start;
@@ -97,11 +171,11 @@ parse_decimal_rat(raw: Utf8String) -> Rat | #none {
             initial .ok = true;
             while i < mn && ok;
             ch = mant_str.byte_at(i) else #outOfBounds -> 0;
-            if ch != 95 {
-              if ch == 46 && !seen_dot {
+            if ch != ASCII_UNDERSCORE {
+              if ch == ASCII_DOT && !seen_dot {
                 seen_dot' = true;
               } else if ch is int[48..=57] {
-                val' = val * 10 + (ch - 48);
+                val' = val * RADIX_DEC + (ch - ASCII_ZERO);
                 cnt' = cnt + 1;
                 if seen_dot {
                   frac' = frac + 1;
@@ -114,7 +188,7 @@ parse_decimal_rat(raw: Utf8String) -> Rat | #none {
           };
           if !dig.ok || dig.cnt == 0 { #none } else {
             tot_exp = exp10 - dig.frac;
-            if tot_exp < -4096 || tot_exp > 4096 { #none } else {
+            if tot_exp < -MAX_DEC_EXP || tot_exp > MAX_DEC_EXP { #none } else {
               m_int = int_from_zed(if neg then 0 - dig.val else dig.val);
               sc = pow10_int(if tot_exp < 0 then 0 - tot_exp else tot_exp);
               if tot_exp >= 0 { rat_from_int(int_mul(m_int, sc)) } else { rat_or_none(rat_new(m_int, sc)) }
@@ -130,7 +204,7 @@ parse_decimal_rat(raw: Utf8String) -> Rat | #none {
 local is_exact_bin_float(num: Int, k: int, prec: int, e_min: int, e_max: int) -> bool {
   abs_n = int_abs(num);
   nb = int_bit_len(abs_n);
-  if nb > 2048 || nb == 0 { false } else {
+  if nb > MAX_PREC_BITS || nb == 0 { false } else {
     e = nb - 1 - k;
     if e > e_max { false } else {
       min_sub = e_min - (prec - 1);
@@ -143,18 +217,18 @@ local is_exact_bin_float(num: Int, k: int, prec: int, e_min: int, e_max: int) ->
 is_exact_const_in_carrier(c: Rat, carrier: NumericCarrier) -> bool {
   if rat_is_zero(c) || carrier is #exact { true } else {
     db = int_bit_len(c.den);
-    if db <= 0 || db > 2049 { false } else {
+    if db <= 0 || db > MAX_DEN_BITS { false } else {
       k = db - 1;
       if !int_eq(c.den, int_pow2(k)) { false } else {
         match carrier {
           #fixed(f) -> {
             tot = f.int_bits + f.frac_bits;
-            (!f.signed || f.int_bits >= 1) && tot >= 1 && tot <= 128 && k <= f.frac_bits
+            (!f.signed || f.int_bits >= 1) && tot >= 1 && tot <= MAX_FIXED_BITS && k <= f.frac_bits
           },
-          #f16 -> is_exact_bin_float(c.num, k, 11, -14, 15),
-          #bf16 -> is_exact_bin_float(c.num, k, 8, -126, 127),
-          #f32 -> is_exact_bin_float(c.num, k, 24, -126, 127),
-          #f64 -> is_exact_bin_float(c.num, k, 53, -1022, 1023),
+          #f16 -> is_exact_bin_float(c.num, k, F16_PREC, F16_EMIN, F16_EMAX),
+          #bf16 -> is_exact_bin_float(c.num, k, BF16_PREC, BF16_EMIN, BF16_EMAX),
+          #f32 -> is_exact_bin_float(c.num, k, F32_PREC, F32_EMIN, F32_EMAX),
+          #f64 -> is_exact_bin_float(c.num, k, F64_PREC, F64_EMIN, F64_EMAX),
         }
       }
     }
@@ -188,7 +262,7 @@ finish_call_op(name: Utf8String, args: [int], span: Span) -> #ok(LoweredOp) | #e
     #ok(#log(a0))
   } else if name == "sin" && args.len == 1 { #ok(#sin(a0)) } else if name == "cos" && args.len == 1 {
     #ok(#cos(a0))
-  } else if name == "fma" && args.len == 3 { #ok(#fma(a0, a1, a2)) } else {
+  } else if name == "fma" && args.len == FMA_ARITY { #ok(#fma(a0, a1, a2)) } else {
     det = "unsupported call `" ++ name ++ "` in `@approx` body";
     #err(#unsupportedExpr(EbDetailInfo(span:, detail: det)))
   }

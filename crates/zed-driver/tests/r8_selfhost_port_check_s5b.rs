@@ -910,8 +910,8 @@ fn check_s5b_live_zed_mutation_negative_control() -> TestRes {
     let ws = StagedWs::new("neg_mutate")?;
     ws.mutate(
         "lit.zed",
-        "if !st.ok { #none } else if neg { -st.acc } else { st.acc }",
-        "if !st.ok { #none } else if neg { -st.acc } else { st.acc + 1 }",
+        "match parse_bytes_balanced(bs, start, radix) { #none -> #none, acc -> if neg then -acc else acc }",
+        "match parse_bytes_balanced(bs, start, radix) { #none -> #none, acc -> if neg then -acc else acc + 1 }",
     )?;
     let oracle = ProbeOracle::compile_with_ws(
         "neg_mutate",

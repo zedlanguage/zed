@@ -26,6 +26,9 @@ import zir.facts.{
   edge_fact_with_domain,
 };
 
+/// Maximum cached type AST nodes before falling back to `#unknown`.
+local MAX_TY_CACHE_NODES = 2048;
+
 /// Internal integer-domain extraction result during DAG memoization.
 local type IntExtract = #nonInt | #empty | #unknown | #dom(IntDomain);
 
@@ -386,7 +389,7 @@ local finish_type_frame(frame: TyFrame, vals: [(ZirType, int)]) -> (
 ) = match frame {
   #unary(kind) -> {
     (rest, popped, tot) = pop_n_ztypes(vals, 1);
-    if tot > 2048 { (rest, (#unknown, 1)) } else {
+    if tot > MAX_TY_CACHE_NODES { (rest, (#unknown, 1)) } else {
       elem = popped[0] else #outOfBounds -> #unknown;
       ty: ZirType = match kind { #array -> #array(elem), #set -> #set(elem), #range -> #range(elem) };
       (rest, (ty, tot))
@@ -394,7 +397,7 @@ local finish_type_frame(frame: TyFrame, vals: [(ZirType, int)]) -> (
   },
   #map -> {
     (rest, popped, tot) = pop_n_ztypes(vals, 2);
-    if tot > 2048 { (rest, (#unknown, 1)) } else {
+    if tot > MAX_TY_CACHE_NODES { (rest, (#unknown, 1)) } else {
       k = popped[0] else #outOfBounds -> #unknown;
       v = popped[1] else #outOfBounds -> #unknown;
       (rest, (#map(k, v), tot))
@@ -402,11 +405,11 @@ local finish_type_frame(frame: TyFrame, vals: [(ZirType, int)]) -> (
   },
   #tuple(n) -> {
     (rest, items, tot) = pop_n_ztypes(vals, n);
-    if tot > 2048 then (rest, (#unknown, 1)) else (rest, (#tuple(items), tot))
+    if tot > MAX_TY_CACHE_NODES then (rest, (#unknown, 1)) else (rest, (#tuple(items), tot))
   },
   #record(names) -> {
     (rest, tys, tot) = pop_n_ztypes(vals, names.len);
-    if tot > 2048 { (rest, (#unknown, 1)) } else {
+    if tot > MAX_TY_CACHE_NODES { (rest, (#unknown, 1)) } else {
       fields = loop i {
         initial .acc: [ZirRecordField] = [];
         while i < names.len;
@@ -419,7 +422,7 @@ local finish_type_frame(frame: TyFrame, vals: [(ZirType, int)]) -> (
   },
   #union(n) -> {
     (rest, raw, tot) = pop_n_ztypes(vals, n);
-    if tot > 2048 { (rest, (#unknown, 1)) } else {
+    if tot > MAX_TY_CACHE_NODES { (rest, (#unknown, 1)) } else {
       dedup = dedup_zir_union(raw);
       ty: ZirType = if dedup.len == 0 { #unknown } else if dedup.len == 1 {
         dedup[0] else #outOfBounds -> #unknown
@@ -433,7 +436,7 @@ local finish_type_frame(frame: TyFrame, vals: [(ZirType, int)]) -> (
     (ret, rsz) = rpair;
     (rest, params, tot0) = pop_n_ztypes(rest0, n);
     tot = tot0 + rsz;
-    if tot > 2048 then (rest, (#unknown, 1)) else (rest, (#func(params, [ret]), tot))
+    if tot > MAX_TY_CACHE_NODES then (rest, (#unknown, 1)) else (rest, (#func(params, [ret]), tot))
   },
 };
 

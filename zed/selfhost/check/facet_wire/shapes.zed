@@ -50,7 +50,7 @@ import syntax.ast.ty_pat.{ShapeDim};
 E_TENSOR_SHAPE_MISMATCH: Utf8String = "E_TENSOR_SHAPE_MISMATCH";
 
 /// Axes printed at each end of a long shape diagnostic.
-local SHAPE_EDGE: int = 4;
+local SHAPE_EDGE = 4;
 
 /// Shaped parameter entry `(ast_ty, owner_decl)`.
 local struct ShapedParam { ty: AstTypeId, owner: DeclId }

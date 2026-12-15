@@ -2,17 +2,49 @@
 //!
 //! Mirrors: crates/zed-check/src/lit.rs
 
+/// ASCII `'0'` byte code.
+local ASCII_DIGIT_0 = 48;
+
+/// Uppercase hex offset (`'A' - 10 = 55`).
+local HEX_UPPER_OFFSET = 55;
+
+/// Lowercase hex offset (`'a' - 10 = 87`).
+local HEX_LOWER_OFFSET = 87;
+
+/// Octal radix (`8`).
+local RADIX_OCT = 8;
+
+/// Decimal radix (`10`).
+local RADIX_DEC = 10;
+
+/// Hexadecimal radix (`16`).
+local RADIX_HEX = 16;
+
+/// Max hex digits fitting in one 60-bit inline chunk.
+local CHUNK_HEX_DIGITS = 15;
+
+/// Max decimal digits fitting in one 60-bit inline chunk.
+local CHUNK_DEC_DIGITS = 18;
+
+/// Max octal digits fitting in one 60-bit inline chunk.
+local CHUNK_OCT_DIGITS = 21;
+
+/// Max binary digits fitting in one 60-bit inline chunk.
+local CHUNK_BIN_DIGITS = 60;
+
 /// Converts one ASCII byte [b] to a digit value in [radix], or `-1` if invalid.
 local radix_digit_val(b: int, radix: int) -> int {
-  d = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 {
-    b - 87
-  } else { -1 };
+  d = if b is int[48..=57] { b - ASCII_DIGIT_0 } else if b is int[65..=70] {
+    b - HEX_UPPER_OFFSET
+  } else if b is int[97..=102] { b - HEX_LOWER_OFFSET } else { -1 };
   if d >= 0 && d < radix then d else -1
 }
 
 /// Balanced divide-and-conquer byte-slice radix parser (`O(n log n)`).
 parse_bytes_balanced(bs: [int], start: int, radix: int) -> int | #none = if start >= bs.len { #none } else {
-  ck = if radix == 16 { 15 } else if radix == 10 { 18 } else if radix == 8 { 21 } else { 60 };
+  ck = if radix == RADIX_HEX { CHUNK_HEX_DIGITS } else if radix == RADIX_DEC {
+    CHUNK_DEC_DIGITS
+  } else if radix == RADIX_OCT { CHUNK_OCT_DIGITS } else { CHUNK_BIN_DIGITS };
   st = loop {
     initial end = bs.len;
     initial .chunks: [int] = [];

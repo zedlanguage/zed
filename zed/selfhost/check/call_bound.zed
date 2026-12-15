@@ -12,7 +12,7 @@ import span.types.{span_synthetic};
 import types.arena_node.{TypeId};
 
 /// Static stack-frame word size in bytes (matches `zed-rt::Word` 16-byte ABI).
-local WORD_BYTES: int = 16;
+local WORD_BYTES = 16;
 
 /// Closed-form recurrence / step complexity bound (`design/05-02 §4.4`).
 ///

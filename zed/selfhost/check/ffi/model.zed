@@ -8,6 +8,30 @@ import span.types.{Span};
 
 import types.arena_node.{TypeId};
 
+/// Pointer and C `long` byte widths on 32-bit and 64-bit targets.
+local PTR_SIZE_32 = 4;
+
+/// Constant `PTR_SIZE_64` (`8`): ptr size 64.
+local PTR_SIZE_64 = 8;
+
+/// Target maximum fundamental alignment in bytes.
+local MAX_ALIGN_CORTEX_M = 8;
+
+/// Constant `MAX_ALIGN_DEFAULT` (`16`): max align default.
+local MAX_ALIGN_DEFAULT = 16;
+
+/// Target ABI discriminant tags.
+local ABI_TAG_WIN64 = 3;
+
+/// Constant `ABI_TAG_WASM32` (`4`): abi tag wasm32.
+local ABI_TAG_WASM32 = 4;
+
+/// Constant `ABI_TAG_RV32IM` (`5`): abi tag rv32im.
+local ABI_TAG_RV32IM = 5;
+
+/// Constant `ABI_TAG_CORTEX_M` (`6`): abi tag cortex m.
+local ABI_TAG_CORTEX_M = 6;
+
 /// Framed `Domain::Type` BLAKE3 tag for verified FFI signature digests.
 FFI_SIG_HASH_DOMAIN = "zed.check.ffi.sig.v1";
 
@@ -19,22 +43,28 @@ type FfiTargetAbi = #sysVAmd64 | #aarch64Aapcs64 | #win64 | #wasm32 | #rv32Im | 
 
 /// Pointer width in bytes (`4` or `8`).
 ffi_target_ptr_size(t: FfiTargetAbi) -> int = match t {
-  #sysVAmd64 -> 8,
-  #aarch64Aapcs64 -> 8,
-  #win64 -> 8,
-  #wasm32 -> 4,
-  #rv32Im -> 4,
-  #cortexM -> 4,
+  #sysVAmd64 -> PTR_SIZE_64,
+  #aarch64Aapcs64 -> PTR_SIZE_64,
+  #win64 -> PTR_SIZE_64,
+  #wasm32 -> PTR_SIZE_32,
+  #rv32Im -> PTR_SIZE_32,
+  #cortexM -> PTR_SIZE_32,
 };
 
 /// Natural pointer alignment in bytes (`4` or `8`).
 ffi_target_ptr_align(t: FfiTargetAbi) -> int = ffi_target_ptr_size(t);
 
 /// Platform `sizeof(long)` in bytes (`8` on LP64, `4` on Win64/ILP32).
-ffi_target_c_long_size(t: FfiTargetAbi) -> int = match t { #sysVAmd64 -> 8, #aarch64Aapcs64 -> 8, _ -> 4 };
+ffi_target_c_long_size(t: FfiTargetAbi) -> int = match t {
+  #sysVAmd64 -> PTR_SIZE_64,
+  #aarch64Aapcs64 -> PTR_SIZE_64,
+  _ -> PTR_SIZE_32,
+};
 
 /// Maximum scalar alignment on [t] (`8` on Cortex-M, `16` elsewhere).
-ffi_target_max_align(t: FfiTargetAbi) -> int = if t is #cortexM then 8 else 16;
+ffi_target_max_align(
+  t: FfiTargetAbi,
+) -> int = if t is #cortexM then MAX_ALIGN_CORTEX_M else MAX_ALIGN_DEFAULT;
 
 /// Returns `true` iff [t] uses MSVC/Win64 bit-field allocation rules.
 ffi_target_msvc_bitfields(t: FfiTargetAbi) -> bool = t is #win64;
@@ -43,10 +73,10 @@ ffi_target_msvc_bitfields(t: FfiTargetAbi) -> bool = t is #win64;
 ffi_target_tag(t: FfiTargetAbi) -> int = match t {
   #sysVAmd64 -> 1,
   #aarch64Aapcs64 -> 2,
-  #win64 -> 3,
-  #wasm32 -> 4,
-  #rv32Im -> 5,
-  #cortexM -> 6,
+  #win64 -> ABI_TAG_WIN64,
+  #wasm32 -> ABI_TAG_WASM32,
+  #rv32Im -> ABI_TAG_RV32IM,
+  #cortexM -> ABI_TAG_CORTEX_M,
 };
 
 /// Canonical display name of [t].

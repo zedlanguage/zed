@@ -642,8 +642,8 @@ main() -> int = carry_chain(4) + sum_arr([1, 2, 3, 4]);
     // Live mutation negative control: break `OP_PMU_OPEN` inside `check/elab/lower_ports.zed`.
     ws.mutate_check(
         "elab/lower_ports.zed",
-        "OP_PMU_OPEN: int = 90;",
-        "OP_PMU_OPEN: int = 99;",
+        "OP_PMU_OPEN = 90;",
+        "OP_PMU_OPEN = 99;",
     )?;
     let mutated = run_ws_probe(&ws, "elab_probe_mut.zed", ELAB_DELTA_PROBE)?;
     assert_ne!(

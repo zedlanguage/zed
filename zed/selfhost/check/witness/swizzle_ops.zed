@@ -15,6 +15,18 @@ import ds.id.{fill_ints, set_int};
 
 import syntax.ast.expr_ops.{BinOp};
 
+/// Width in bits of a 64-bit swizzle word and its half-word split.
+local WORD_BITS = 64;
+
+/// Constant `WORD_HALF_BITS` (`32`): word half bits.
+local WORD_HALF_BITS = 32;
+
+/// Maximum single-step left shift before splitting across two 32-bit shifts.
+local MAX_DIRECT_SHL = 62;
+
+/// Unsigned 64-bit integer upper bound (`2^64 - 1`).
+local u64_max() -> int = 18446744073709551615;
+
 /// Primitive bitwise operator supported by GF(2) swizzle extraction.
 type BitOp = #boXor | #boAnd | #boOr | #boShl | #boShr;
 
@@ -38,7 +50,7 @@ type BitVal = #bvConst(int)
 identity_sym_vec(coord: int) -> BitVal {
   cols = loop j {
     initial .out: [int] = [];
-    while j < 64;
+    while j < WORD_BITS;
     out' = out.push(shl(1, j));
   }.out;
   #bvLin(
@@ -59,17 +71,17 @@ local highest_bit_64(m: int) -> int = if m <= 0 { 0 } else {
 
 /// Masks every column of [a] with exact `u64` mask [mask_int].
 local apply_and_mask(a: SymBitVec, mask_int: int) -> BitVal | #none {
-  max_u64 = 18446744073709551615;
+  max_u64 = u64_max();
   if mask_int < 0 || mask_int > max_u64 { #none } else {
     cols = loop j {
       initial .out: [int] = [];
-      while j < 64;
+      while j < WORD_BITS;
       c = a.cols[j] else #outOfBounds -> 0;
       out' = out.push(bitAnd(c, mask_int));
     }.out;
     next_sfh: int | #none = match a.shifted_from_high {
       #none -> #none,
-      s -> if mask_int == 0 || highest_bit_64(mask_int) + s < 64 then #none else s,
+      s -> if mask_int == 0 || highest_bit_64(mask_int) + s < WORD_BITS then #none else s,
     };
     #bvLin(
       SymBitVec(
@@ -91,14 +103,14 @@ local apply_disjoint_or(a: SymBitVec, b: SymBitVec) -> BitVal | #none {
     st = loop j {
       initial .sa = 0;
       initial .sb = 0;
-      while j < 64;
+      while j < WORD_BITS;
       sa' = bitOr(sa, a.cols[j] else #outOfBounds -> 0);
       sb' = bitOr(sb, b.cols[j] else #outOfBounds -> 0);
     };
     if bitAnd(st.sa, st.sb) != 0 { #none } else {
       cols = loop j {
         initial .out: [int] = [];
-        while j < 64;
+        while j < WORD_BITS;
         ca = a.cols[j] else #outOfBounds -> 0;
         cb = b.cols[j] else #outOfBounds -> 0;
         out' = out.push(bitOr(ca, cb));
@@ -119,14 +131,17 @@ local apply_disjoint_or(a: SymBitVec, b: SymBitVec) -> BitVal | #none {
 
 /// Applies logical right shift by non-negative constant [s].
 local apply_shr(a: SymBitVec, s: int) -> BitVal | #none {
-  if s < 0 || s >= 64 || s > 0 && a.overflowed_u64 { #none } else {
+  if s < 0 || s >= WORD_BITS || s > 0 && a.overflowed_u64 { #none } else {
     cols = loop j {
       initial .out: [int] = [];
-      while j < 64;
+      while j < WORD_BITS;
       c = a.cols[j] else #outOfBounds -> 0;
       out' = out.push(shr(c, s));
     }.out;
-    next_pure: int | #none = match a.pure_shr { #none -> #none, p -> if p + s <= 64 then p + s else #none };
+    next_pure: int | #none = match a.pure_shr {
+      #none -> #none,
+      p -> if p + s <= WORD_BITS then p + s else #none,
+    };
     next_sfh: int | #none = match a.shifted_from_high {
       #none -> if a.high_pass && s > 0 then s else #none,
       p -> p + s,
@@ -146,14 +161,14 @@ local apply_shr(a: SymBitVec, s: int) -> BitVal | #none {
 
 /// Applies logical left shift by non-negative constant [s] within 64-bit width.
 local apply_shl(a: SymBitVec, s: int) -> BitVal | #none {
-  if s < 0 || s >= 64 { #none } else {
-    mask64 = width_mask(64);
+  if s < 0 || s >= WORD_BITS { #none } else {
+    mask64 = width_mask(WORD_BITS);
     st = loop j {
       initial .out: [int] = [];
       initial .ov = a.overflowed_u64;
-      while j < 64;
+      while j < WORD_BITS;
       c = a.cols[j] else #outOfBounds -> 0;
-      shifted = if s <= 62 then shl(c, s) else shl(shl(c, 32), s - 32);
+      shifted = if s <= MAX_DIRECT_SHL then shl(c, s) else shl(shl(c, WORD_HALF_BITS), s - WORD_HALF_BITS);
       if shifted > mask64 {
         ov' = true;
       };
@@ -178,7 +193,7 @@ apply_bit_op(op: BitOp, lhs: BitVal, rhs: BitVal) -> BitVal | #none = match op {
     (#bvLin(a), #bvLin(b)) -> if a.coord != b.coord { #none } else {
       cols = loop j {
         initial .out: [int] = [];
-        while j < 64;
+        while j < WORD_BITS;
         ca = a.cols[j] else #outOfBounds -> 0;
         cb = b.cols[j] else #outOfBounds -> 0;
         out' = out.push(bitXor(ca, cb));
@@ -248,12 +263,12 @@ apply_bin_op(op: BinOp, lhs: BitVal, rhs: BitVal) -> BitVal | #none = match op {
 
 /// Combines outer affine stride `stride * (k >> w) + off` with inner `w`-bit GF(2) swizzle [v].
 local combine_outer_lin(coord: int, w: int, stride: int, offset: int, v: SymBitVec) -> BitVal | #none {
-  if v.coord != coord || v.high_pass || v.overflowed_u64 || w < 1 || w > 64 { #none } else {
+  if v.coord != coord || v.high_pass || v.overflowed_u64 || !(w is int[1..=64]) { #none } else {
     mask = width_mask(w);
     st = loop j {
       initial .ok = true;
       initial .basis = fill_ints(w, 0);
-      while j < 64 && ok;
+      while j < WORD_BITS && ok;
       c = v.cols[j] else #outOfBounds -> 0;
       if j < w {
         if c > mask {
@@ -284,7 +299,7 @@ finalize_bit_val(val: BitVal, domains: [KeyDomain]) -> KeyExpr | #none = match v
         #finite(lo) -> match iv_hi(id.interval) {
           #finite(hi) -> if lo >= 0 && hi >= lo {
             b = if hi == 0 then 1 else highest_bit_64(hi) + 1;
-            if b >= 1 && b <= 64 then b else #none
+            if b is int[1..=64] then b else #none
           } else { #none },
           _ -> #none,
         },

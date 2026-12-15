@@ -15,10 +15,10 @@ import zir.ir_ids.{ValueId};
 import check.elab.lower_expr_step.{ZirLowerer, drain_vals, zir_emit_const, zir_emit_prim};
 
 /// Default runtime-compile work budget (`1_000_000` steps).
-DEFAULT_RT_COMPILE_WORK_LIMIT: int = 1000000;
+DEFAULT_RT_COMPILE_WORK_LIMIT = 1000000;
 
 /// Default runtime-compile memory budget (`64 MiB`).
-DEFAULT_RT_COMPILE_MEM_LIMIT: int = 67108864;
+DEFAULT_RT_COMPILE_MEM_LIMIT = 67108864;
 
 /// User-grammar operation kind (`parseText`, `serializeText`, `parseBytes`, `serializeBytes`,
 /// `parseRecover`).

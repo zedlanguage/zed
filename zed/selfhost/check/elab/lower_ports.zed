@@ -76,22 +76,22 @@ import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const};
 import check.s4_core.ast_walk.{push_expr_children};
 
 /// `PortOp::Sync` sub-op code for `pmu_open` (`90`).
-OP_PMU_OPEN: int = 90;
+OP_PMU_OPEN = 90;
 
 /// `PortOp::Sync` sub-op code for `pmu_start` (`91`).
-OP_PMU_START: int = 91;
+OP_PMU_START = 91;
 
 /// `PortOp::Sync` sub-op code for `pmu_stop_read` (`92`).
-OP_PMU_STOP_READ: int = 92;
+OP_PMU_STOP_READ = 92;
 
 /// `PortOp::Sync` sub-op code for `pmu_close` (`93`).
-OP_PMU_CLOSE: int = 93;
+OP_PMU_CLOSE = 93;
 
 /// `PortOp::Sync` sub-op code for `heap_alloc_bytes` (`94`).
-OP_HEAP_ALLOC_BYTES: int = 94;
+OP_HEAP_ALLOC_BYTES = 94;
 
 /// `PortOp::Sync` sub-op code for `heap_live_objects` (`95`).
-OP_HEAP_LIVE_OBJECTS: int = 95;
+OP_HEAP_LIVE_OBJECTS = 95;
 
 /// Classification of one Phase-2 capability port, store, PMU, or resilience prelude builtin.
 ///

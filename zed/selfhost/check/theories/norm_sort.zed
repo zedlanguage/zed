@@ -21,6 +21,57 @@ import check.theories.norm_sort_cmp.{cmp_int_ord, cmp_theory_expr_total, hash_va
 
 import intern.interner.{SymId};
 
+/// Bit shift for separating expression kind tags from symbol/operator IDs.
+local HASH_SYM_SHIFT = 8;
+
+/// Expression node domain tags for structural normalization hashing.
+local HASH_TAG_VAR = 17;
+
+/// Constant `HASH_TAG_UNARY` (`33`): hash tag unary.
+local HASH_TAG_UNARY = 33;
+
+/// Constant `HASH_TAG_BINARY` (`49`): hash tag binary.
+local HASH_TAG_BINARY = 49;
+
+/// Constant `HASH_TAG_IF` (`65`): hash tag if.
+local HASH_TAG_IF = 65;
+
+/// Constant `HASH_TAG_TUPLE` (`81`): hash tag tuple.
+local HASH_TAG_TUPLE = 81;
+
+/// Constant `HASH_TAG_CALL` (`97`): hash tag call.
+local HASH_TAG_CALL = 97;
+
+/// Constant `HASH_TAG_LET` (`113`): hash tag let.
+local HASH_TAG_LET = 113;
+
+/// Left-rotation bit counts for mixing child hashes.
+local ROT_BIN_LHS = 5;
+
+/// Constant `ROT_UNARY_ARG` (`7`): rot unary arg.
+local ROT_UNARY_ARG = 7;
+
+/// Constant `ROT_TUPLE_STEP` (`9`): rot tuple step.
+local ROT_TUPLE_STEP = 9;
+
+/// Constant `ROT_IF_THEN` (`11`): rot if then.
+local ROT_IF_THEN = 11;
+
+/// Constant `ROT_CALL_ARG` (`13`): rot call arg.
+local ROT_CALL_ARG = 13;
+
+/// Constant `ROT_LET_BODY` (`17`): rot let body.
+local ROT_LET_BODY = 17;
+
+/// Constant `ROT_BIN_RHS` (`19`): rot bin rhs.
+local ROT_BIN_RHS = 19;
+
+/// Constant `ROT_IF_ELSE` (`23`): rot if else.
+local ROT_IF_ELSE = 23;
+
+/// Constant `ROT_CALL_ACC` (`29`): rot call acc.
+local ROT_CALL_ACC = 29;
+
 /// Intermediate bottom-up normalization node holding either a concrete hashed node or flattened AC leaves.
 local struct NormNode { expr: TheoryExpr, hash: int, ac_leaves: #none | #some([(int, TheoryExpr)]) }
 
@@ -84,10 +135,10 @@ local materialize_with_hash(node: NormNode, op: SymId, identity: SymId | #none) 
       leaves = sort_ac_leaves(raw_leaves);
       if leaves.len == 0 {
         id_s = match identity { #none -> op, s -> s };
-        h = mix64(bitXor(97, shl(id_s.raw, 8)));
+        h = mix64(bitXor(HASH_TAG_CALL, shl(id_s.raw, HASH_SYM_SHIFT)));
         (theory_call(id_s, []), h)
       } else {
-        opk = bitXor(97, shl(op.raw, 8));
+        opk = bitXor(HASH_TAG_CALL, shl(op.raw, HASH_SYM_SHIFT));
         last = leaves[leaves.len - 1] else #outOfBounds -> (0, theory_bool_lit(false));
         loop {
           initial i = leaves.len - 2;
@@ -96,7 +147,7 @@ local materialize_with_hash(node: NormNode, op: SymId, identity: SymId | #none) 
           while i >= 0;
           cur = leaves[i] else #outOfBounds -> (0, theory_bool_lit(false));
           acc_e' = theory_call(op, [cur[1], acc_e]);
-          acc_h' = mix64(bitXor(bitXor(opk, rotl64(cur[0], 13)), rotl64(acc_h, 29)));
+          acc_h' = mix64(bitXor(bitXor(opk, rotl64(cur[0], ROT_CALL_ARG)), rotl64(acc_h, ROT_CALL_ACC)));
           i' = i - 1;
           (acc_e', acc_h')
         }
@@ -169,12 +220,12 @@ local step_norm_call_tuple(
   #none -> {
     sp = split_norm_tail(vals, arity);
     built = loop i {
-      initial .h = bitXor(81, arity);
+      initial .h = bitXor(HASH_TAG_TUPLE, arity);
       initial .items: [TheoryExpr] = [];
       while i < sp[1].len;
       raw = sp[1][i] else #outOfBounds -> norm_leaf(theory_bool_lit(false), 0);
       m = materialize_with_hash(raw, op, identity);
-      h' = mix64(bitXor(rotl64(h, 9), m[1]));
+      h' = mix64(bitXor(rotl64(h, ROT_TUPLE_STEP), m[1]));
       items' = items.push(m[0]);
     };
     sp[0].push(norm_leaf(#tuple(built.items), built.h))
@@ -195,12 +246,12 @@ local step_norm_call_tuple(
   } else {
     sp = split_norm_tail(vals, arity);
     built = loop i {
-      initial .h = mix64(bitXor(bitXor(97, shl(func.raw, 8)), arity));
+      initial .h = mix64(bitXor(bitXor(HASH_TAG_CALL, shl(func.raw, HASH_SYM_SHIFT)), arity));
       initial .args: [TheoryExpr] = [];
       while i < sp[1].len;
       raw = sp[1][i] else #outOfBounds -> norm_leaf(theory_bool_lit(false), 0);
       m = materialize_with_hash(raw, op, identity);
-      h' = mix64(bitXor(rotl64(h, 13), m[1]));
+      h' = mix64(bitXor(rotl64(h, ROT_CALL_ARG), m[1]));
       args' = args.push(m[0]);
     };
     sp[0].push(norm_leaf(#call(TheoryCall(func:, args: built.args)), built.h))
@@ -219,7 +270,12 @@ local step_norm_finish(
     #empty -> vals,
     (r0, n0) -> {
       m = materialize_with_hash(n0, op, identity);
-      h = mix64(bitXor(bitXor(33, shl(theory_unop_tag(uop), 8)), rotl64(m[1], 7)));
+      h = mix64(
+        bitXor(
+          bitXor(HASH_TAG_UNARY, shl(theory_unop_tag(uop), HASH_SYM_SHIFT)),
+          rotl64(m[1], ROT_UNARY_ARG),
+        ),
+      );
       r0.push(norm_leaf(theory_unary(uop, m[0]), h))
     },
   },
@@ -230,8 +286,8 @@ local step_norm_finish(
       (r0, nl) -> {
         mr = materialize_with_hash(nr, op, identity);
         ml = materialize_with_hash(nl, op, identity);
-        btag = bitXor(49, shl(theory_binop_tag(bop), 8));
-        h = mix64(bitXor(bitXor(btag, rotl64(ml[1], 5)), rotl64(mr[1], 19)));
+        btag = bitXor(HASH_TAG_BINARY, shl(theory_binop_tag(bop), HASH_SYM_SHIFT));
+        h = mix64(bitXor(bitXor(btag, rotl64(ml[1], ROT_BIN_LHS)), rotl64(mr[1], ROT_BIN_RHS)));
         r0.push(norm_leaf(theory_binary(bop, ml[0], mr[0]), h))
       },
     },
@@ -246,7 +302,12 @@ local step_norm_finish(
           me = materialize_with_hash(ne, op, identity);
           mt = materialize_with_hash(nt, op, identity);
           mc = materialize_with_hash(nc, op, identity);
-          h = mix64(bitXor(bitXor(bitXor(65, mc[1]), rotl64(mt[1], 11)), rotl64(me[1], 23)));
+          h = mix64(
+            bitXor(
+              bitXor(bitXor(HASH_TAG_IF, mc[1]), rotl64(mt[1], ROT_IF_THEN)),
+              rotl64(me[1], ROT_IF_ELSE),
+            ),
+          );
           r0.push(norm_leaf(#ifExpr(TheoryIf(cond: mc[0], then_branch: mt[0], else_branch: me[0])), h))
         },
       },
@@ -261,8 +322,8 @@ local step_norm_finish(
       (r0, nv) -> {
         mb = materialize_with_hash(nb, op, identity);
         mv = materialize_with_hash(nv, op, identity);
-        nk = bitXor(113, shl(name.raw, 8));
-        h = mix64(bitXor(bitXor(nk, rotl64(mv[1], 7)), rotl64(mb[1], 17)));
+        nk = bitXor(HASH_TAG_LET, shl(name.raw, HASH_SYM_SHIFT));
+        h = mix64(bitXor(bitXor(nk, rotl64(mv[1], ROT_UNARY_ARG)), rotl64(mb[1], ROT_LET_BODY)));
         r0.push(norm_leaf(#letExpr(TheoryLet(name:, value: mv[0], body: mb[0])), h))
       },
     },
@@ -287,7 +348,7 @@ normalize_comm_monoid_expr(expr: TheoryExpr, op: SymId, identity: SymId | #none)
           },
           #var(s) -> {
             work' = rest;
-            vs' = vs.push(norm_leaf(#var(s), mix64(bitXor(17, shl(s.raw, 8)))));
+            vs' = vs.push(norm_leaf(#var(s), mix64(bitXor(HASH_TAG_VAR, shl(s.raw, HASH_SYM_SHIFT)))));
           },
           #unary(u) -> {
             work' = rest.push(#finishUnary(u.op)).push(#enter(u.arg));

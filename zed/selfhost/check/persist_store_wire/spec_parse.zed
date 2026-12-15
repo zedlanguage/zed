@@ -20,6 +20,60 @@ import intern.interner.{StringInterner, SymId, interner_get, interner_intern};
 
 import span.types.{Span};
 
+/// ASCII delimiter bytes used in persistent store wire specs.
+local ASCII_BANG = 33;
+
+/// Constant `ASCII_RPAREN` (`41`): ascii rparen.
+local ASCII_RPAREN = 41;
+
+/// Constant `ASCII_PLUS` (`43`): ascii plus.
+local ASCII_PLUS = 43;
+
+/// Constant `ASCII_COMMA` (`44`): ascii comma.
+local ASCII_COMMA = 44;
+
+/// Constant `ASCII_COLON` (`58`): ascii colon.
+local ASCII_COLON = 58;
+
+/// Constant `ASCII_SEMI` (`59`): ascii semi.
+local ASCII_SEMI = 59;
+
+/// Constant `ASCII_EQ` (`61`): ascii eq.
+local ASCII_EQ = 61;
+
+/// Constant `ASCII_PIPE` (`124`): ascii pipe.
+local ASCII_PIPE = 124;
+
+/// Prefix lengths for `str(...)`, `bytes(...)`, and `uniq:` wire spec clauses.
+local STR_PREFIX_LEN = 4;
+
+/// Constant `STR_WRAP_MIN_LEN` (`5`): str wrap min len.
+local STR_WRAP_MIN_LEN = 5;
+
+/// Constant `BYTES_PREFIX_LEN` (`6`): bytes prefix len.
+local BYTES_PREFIX_LEN = 6;
+
+/// Constant `BYTES_WRAP_MIN_LEN` (`7`): bytes wrap min len.
+local BYTES_WRAP_MIN_LEN = 7;
+
+/// Constant `UNIQ_PREFIX_LEN` (`5`): uniq prefix len.
+local UNIQ_PREFIX_LEN = 5;
+
+/// Required colon-separated field counts and indices in a store wire spec.
+local SPEC_MIN_BACKEND_FIELDS = 3;
+
+/// Constant `SPEC_MIN_COMMIT_FIELDS` (`4`): spec min commit fields.
+local SPEC_MIN_COMMIT_FIELDS = 4;
+
+/// Constant `SPEC_MIN_FIELDS` (`5`): spec min fields.
+local SPEC_MIN_FIELDS = 5;
+
+/// Constant `SPEC_IDX_COMMIT` (`3`): spec idx commit.
+local SPEC_IDX_COMMIT = 3;
+
+/// Constant `SPEC_IDX_COLS` (`4`): spec idx cols.
+local SPEC_IDX_COLS = 4;
+
 /// Finds the first byte offset of single-byte delimiter [delim] in [s], or `-1`.
 local find_byte(s: Utf8String, delim: int) -> int = loop i {
   initial .pos = -1;
@@ -89,7 +143,7 @@ local parse_nonneg_dec(s: Utf8String) -> int | #none = if s.byte_len == 0 { #non
     initial .ok = true;
     while i < s.byte_len && ok;
     b = s.byte_at(i) else #outOfBounds -> 0;
-    if b < 48 || b > 57 {
+    if !(b is int[48..=57]) {
       ok' = false;
     };
   }.ok;
@@ -112,14 +166,14 @@ local parse_field_type(s: Utf8String) -> #ok(StoreFieldType) | #err(Utf8String) 
   "ts" -> #ok(#sfTimestamp),
   "timestamp" -> #ok(#sfTimestamp),
   _ -> if s5a_str_starts_with(s, "str(")
-    && s.byte_len >= 5
-    && (s.byte_at(s.byte_len - 1) else #outOfBounds -> 0) == 41 {
-    inner = s.slice(4, s.byte_len - 1);
+    && s.byte_len >= STR_WRAP_MIN_LEN
+    && (s.byte_at(s.byte_len - 1) else #outOfBounds -> 0) == ASCII_RPAREN {
+    inner = s.slice(STR_PREFIX_LEN, s.byte_len - 1);
     match parse_nonneg_dec(inner) { #none -> #err("invalid str(N)"), n -> #ok(#sfUtf8String(n)) }
   } else if s5a_str_starts_with(s, "bytes(")
-    && s.byte_len >= 7
-    && (s.byte_at(s.byte_len - 1) else #outOfBounds -> 0) == 41 {
-    inner = s.slice(6, s.byte_len - 1);
+    && s.byte_len >= BYTES_WRAP_MIN_LEN
+    && (s.byte_at(s.byte_len - 1) else #outOfBounds -> 0) == ASCII_RPAREN {
+    inner = s.slice(BYTES_PREFIX_LEN, s.byte_len - 1);
     match parse_nonneg_dec(inner) { #none -> #err("invalid bytes(N)"), n -> #ok(#sfBytes(n)) }
   } else { #err("unknown column type `" ++ s ++ "`") },
 };
@@ -174,7 +228,7 @@ local parse_schema_columns(cols_raw: Utf8String, span: Span, it0: StringInterner
   StringInterner,
   #ok([StoreColumnSpec]) | #err(Utf8String),
 ) {
-  items = split_all_byte(cols_raw, 44);
+  items = split_all_byte(cols_raw, ASCII_COMMA);
   st = loop i {
     initial .it = it0;
     initial .cols: [StoreColumnSpec] = [];
@@ -182,12 +236,12 @@ local parse_schema_columns(cols_raw: Utf8String, span: Span, it0: StringInterner
     while i < items.len && err is #none;
     t = (items[i] else #outOfBounds -> "").trim;
     if t.byte_len > 0 {
-      match split_once_byte(t, 61) {
+      match split_once_byte(t, ASCII_EQ) {
         #none -> {
           err' = "column spec requires `name=type`";
         },
         pr -> {
-          fparts = split_all_byte(pr[1], 33);
+          fparts = split_all_byte(pr[1], ASCII_BANG);
           ty_s = (fparts[0] else #outOfBounds -> "").trim;
           match parse_field_type(ty_s) {
             #err(e) -> {
@@ -229,7 +283,7 @@ local parse_schema_uniques(uraw: Utf8String, span: Span, it0: StringInterner, al
   StringInterner,
   #ok([UniqueIndexSpec]) | #err(Utf8String),
 ) {
-  entries = split_all_byte(uraw, 59);
+  entries = split_all_byte(uraw, ASCII_SEMI);
   st = loop i {
     initial .it = it0;
     initial .idxs: [UniqueIndexSpec] = [];
@@ -240,8 +294,8 @@ local parse_schema_uniques(uraw: Utf8String, span: Span, it0: StringInterner, al
       if !s5a_str_starts_with(et, "uniq:") {
         err' = "expected `uniq:name=c1+c2`";
       } else {
-        body = et.slice(5, et.byte_len);
-        match split_once_byte(body, 61) {
+        body = et.slice(UNIQ_PREFIX_LEN, et.byte_len);
+        match split_once_byte(body, ASCII_EQ) {
           #none -> {
             err' = "unique index requires `name=c1+c2`";
           },
@@ -252,7 +306,7 @@ local parse_schema_uniques(uraw: Utf8String, span: Span, it0: StringInterner, al
                 it' = it1;
               },
               isym -> {
-                cparts = split_all_byte(pr[1], 43);
+                cparts = split_all_byte(pr[1], ASCII_PLUS);
                 cs = loop j {
                   initial .itc = it1;
                   initial .acc: [SymId] = [];
@@ -281,22 +335,27 @@ local parse_schema_spec_impl(spec: Utf8String, span: Span, it0: StringInterner, 
   StringInterner,
   #ok(VersionedStoreSchema) | #err(Utf8String),
 ) {
-  (main_part, uniq_part) = match split_once_byte(spec, 124) { #none -> (spec, #none), pr -> (pr[0], pr[1]) };
-  parts = splitn_byte(main_part, 58, 5);
+  (main_part, uniq_part) = match split_once_byte(spec, ASCII_PIPE) {
+    #none -> (spec, #none),
+    pr -> (pr[0], pr[1]),
+  };
+  parts = splitn_byte(main_part, ASCII_COLON, SPEC_MIN_FIELDS);
   ver_raw = parts[0] else #outOfBounds -> "";
   ver_s = if s5a_str_starts_with(ver_raw, "v") then ver_raw.slice(1, ver_raw.byte_len) else ver_raw;
   match parse_nonneg_dec(ver_s) {
     #none -> (it0, #err("invalid schema version")),
-    version -> if parts.len < 5 {
-      msg = if parts.len < 2 { "missing store name" } else if parts.len < 3 {
+    version -> if parts.len < SPEC_MIN_FIELDS {
+      msg = if parts.len < 2 { "missing store name" } else if parts.len < SPEC_MIN_BACKEND_FIELDS {
         "missing store kind"
-      } else if parts.len < 4 { "missing commit strength" } else { "missing column specs" };
+      } else if parts.len < SPEC_MIN_COMMIT_FIELDS { "missing commit strength" } else {
+        "missing column specs"
+      };
       (it0, #err(msg))
     } else {
       name_str = parts[1] else #outOfBounds -> "";
       kind_s = parts[2] else #outOfBounds -> "";
-      cs_s = parts[3] else #outOfBounds -> "";
-      cols_raw = parts[4] else #outOfBounds -> "";
+      cs_s = parts[SPEC_IDX_COMMIT] else #outOfBounds -> "";
+      cols_raw = parts[SPEC_IDX_COLS] else #outOfBounds -> "";
       kind_res: #ok(StoreBackendKind) | #err(Utf8String) = match kind_s {
         "file" -> #ok(#storeFile),
         "kv" -> #ok(#storeKv),

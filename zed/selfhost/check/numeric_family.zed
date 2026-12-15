@@ -27,6 +27,33 @@ import types.numeric_family.{
   promote_mixed_accumulator,
 };
 
+/// ASCII `'+'` byte code.
+local ASCII_PLUS = 43;
+
+/// ASCII `'-'` byte code.
+local ASCII_MINUS = 45;
+
+/// ASCII `'.'` byte code.
+local ASCII_DOT = 46;
+
+/// ASCII `'0'` byte code.
+local ASCII_DIGIT_0 = 48;
+
+/// ASCII `'_'` separator byte code.
+local ASCII_UNDERSCORE = 95;
+
+/// 7-bit ASCII byte mask (`0x7F`).
+local ASCII_MASK_7 = 127;
+
+/// Decimal radix (`10`).
+local RADIX_DEC = 10;
+
+/// Exponent magnitude guard separating exact decimal scaling from overflow/underflow.
+local MAX_DEC_EXP = 5000;
+
+/// High-bit flag marking saturating overflow policy in encoded family tags.
+local SATURATE_BIT = 128;
+
 /// Parsed classification of a decimal stem for exact single-step RNE extended-float literal rounding.
 local type DecimalLexeme = #zero | #tinyNonZero | #huge | #exact(int, int);
 
@@ -42,8 +69,8 @@ local strip_underscores_num(raw: Utf8String) -> Utf8String = loop i {
   initial .out = "";
   while i < raw.byte_len;
   b = raw.byte_at(i) else #outOfBounds -> 0;
-  if b != 95 {
-    out' = out ++ from_codepoint(bitAnd(b, 127));
+  if b != ASCII_UNDERSCORE {
+    out' = out ++ from_codepoint(bitAnd(b, ASCII_MASK_7));
   };
 }.out;
 
@@ -89,7 +116,7 @@ split_extended_float_suffix_raw(raw: Utf8String) -> (Utf8String, FloatFormat)
 local pow10_int(exp: int) -> int {
   loop {
     initial e = exp;
-    initial base = 10;
+    initial base = RADIX_DEC;
     initial .acc = 1;
     while e > 0;
     acc' = if bitAnd(e, 1) != 0 then acc * base else acc;
@@ -104,7 +131,9 @@ local parse_signed_exp(s: Utf8String) -> int | #none {
   n = s.byte_len;
   if n == 0 { #none } else {
     b0 = s.byte_at(0) else #outOfBounds -> 0;
-    (start, is_neg) = if b0 == 45 { (1, true) } else if b0 == 43 { (1, false) } else { (0, false) };
+    (start, is_neg) = if b0 == ASCII_MINUS { (1, true) } else if b0 == ASCII_PLUS { (1, false) } else {
+      (0, false)
+    };
     if start >= n { #none } else {
       st = loop i {
         initial .idx = start;
@@ -112,8 +141,8 @@ local parse_signed_exp(s: Utf8String) -> int | #none {
         initial .ok = true;
         while idx < n && ok;
         b = s.byte_at(idx) else #outOfBounds -> 0;
-        if b >= 48 && b <= 57 {
-          val' = val * 10 + (b - 48);
+        if b is int[48..=57] {
+          val' = val * RADIX_DEC + (b - ASCII_DIGIT_0);
           idx' = idx + 1;
         } else {
           ok' = false;
@@ -133,7 +162,7 @@ local parse_decimal_lexeme_ext(stem: Utf8String) -> DecimalLexeme | #none {
     initial .pos = -1;
     while i < n && pos < 0;
     b = stem.byte_at(i) else #outOfBounds -> 0;
-    if b == 101 || b == 69 {
+    if b is int[69, 101] {
       pos' = i;
     };
   }.pos;
@@ -149,14 +178,14 @@ local parse_decimal_lexeme_ext(stem: Utf8String) -> DecimalLexeme | #none {
         initial .ok = true;
         while i < mant.byte_len && ok;
         b = mant.byte_at(i) else #outOfBounds -> 0;
-        if b == 46 {
+        if b == ASCII_DOT {
           if in_frac {
             ok' = false;
           } else {
             in_frac' = true;
           };
-        } else if b >= 48 && b <= 57 {
-          digits' = digits.push(b - 48);
+        } else if b is int[48..=57] {
+          digits' = digits.push(b - ASCII_DIGIT_0);
           if in_frac {
             frac_len' = frac_len + 1;
           };
@@ -179,12 +208,12 @@ local parse_decimal_lexeme_ext(stem: Utf8String) -> DecimalLexeme | #none {
           trail = scan.digits.len - end;
           adj_exp = exp_val - scan.frac_len + trail;
           mag_exp = adj_exp + (end - lead) - 1;
-          if mag_exp > 5000 { #huge } else if mag_exp < -5000 { #tinyNonZero } else {
+          if mag_exp > MAX_DEC_EXP { #huge } else if mag_exp < -MAX_DEC_EXP { #tinyNonZero } else {
             mag = loop i {
               initial .acc = 0;
               while i < end - lead;
               d = scan.digits[lead + i] else #outOfBounds -> 0;
-              acc' = acc * 10 + d;
+              acc' = acc * RADIX_DEC + d;
             }.acc;
             if adj_exp >= 0 then #exact(mag * pow10_int(adj_exp), 1) else #exact(mag, pow10_int(-adj_exp))
           }
@@ -226,7 +255,7 @@ parse_extended_float_lexeme_bits(raw: Utf8String, neg: bool) -> (int, FloatKind)
 /// Encodes `(fmt, overflow)` into its compact 8-bit ZIR/runtime cast tag.
 encode_float_cast_tag(fmt: FloatFormat, overflow: OverflowMode) -> int {
   base = float_format_tag(fmt);
-  match overflow { #nonSaturate -> base, #saturate -> bitOr(base, 128) }
+  match overflow { #nonSaturate -> base, #saturate -> bitOr(base, SATURATE_BIT) }
 }
 
 /// Returns the packed 8-bit `CastFloatFormat` runtime tag for explicit conversion [name], or `#none`.

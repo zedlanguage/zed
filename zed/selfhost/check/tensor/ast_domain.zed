@@ -25,7 +25,7 @@ import syntax.ast.ty_pat.{Type};
 local type AstTypeId = ast_ids.TypeId;
 
 /// Upper cardinality limit matching Rust `i64::MAX` / fail-closed overflow guard.
-local MAX_FINITE_DOMAIN_PROD: int = 9223372036854775807;
+local MAX_FINITE_DOMAIN_PROD = 9223372036854775807;
 
 /// Classification of the host domain of a `with units([...])` facet.
 ///

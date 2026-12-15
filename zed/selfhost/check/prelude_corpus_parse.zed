@@ -25,6 +25,66 @@ import types.arena_node.{TypeArena, TypeId};
 
 import types.subtype.{is_subtype};
 
+/// ASCII byte values for literal scanning.
+local ASCII_QUOTE = 34;
+
+/// Constant `ASCII_MINUS` (`45`): ascii minus.
+local ASCII_MINUS = 45;
+
+/// Constant `ASCII_DOT` (`46`): ascii dot.
+local ASCII_DOT = 46;
+
+/// Constant `ASCII_ZERO` (`48`): ascii zero.
+local ASCII_ZERO = 48;
+
+/// Constant `ASCII_UNDERSCORE` (`95`): ascii underscore.
+local ASCII_UNDERSCORE = 95;
+
+/// Decimal radix for integer literal accumulation.
+local RADIX_DEC = 10;
+
+/// UTF-8 lead-byte bounds, payload masks, and continuation-byte bit shifts.
+local UTF8_ASCII_LIMIT = 128;
+
+/// Constant `UTF8_2B_LO` (`194`): utf8 2b lo.
+local UTF8_2B_LO = 194;
+
+/// Constant `UTF8_2B_HI` (`223`): utf8 2b hi.
+local UTF8_2B_HI = 223;
+
+/// Constant `UTF8_3B_LO` (`224`): utf8 3b lo.
+local UTF8_3B_LO = 224;
+
+/// Constant `UTF8_3B_HI` (`239`): utf8 3b hi.
+local UTF8_3B_HI = 239;
+
+/// Constant `UTF8_4B_LO` (`240`): utf8 4b lo.
+local UTF8_4B_LO = 240;
+
+/// Constant `UTF8_4B_HI` (`244`): utf8 4b hi.
+local UTF8_4B_HI = 244;
+
+/// Constant `UTF8_2B_MASK` (`31`): utf8 2b mask.
+local UTF8_2B_MASK = 31;
+
+/// Constant `UTF8_3B_MASK` (`15`): utf8 3b mask.
+local UTF8_3B_MASK = 15;
+
+/// Constant `UTF8_4B_MASK` (`7`): utf8 4b mask.
+local UTF8_4B_MASK = 7;
+
+/// Constant `UTF8_CONT_MASK` (`63`): utf8 cont mask.
+local UTF8_CONT_MASK = 63;
+
+/// Constant `UTF8_CONT_SHIFT` (`6`): utf8 cont shift.
+local UTF8_CONT_SHIFT = 6;
+
+/// Constant `UTF8_SHIFT_12` (`12`): utf8 shift 12.
+local UTF8_SHIFT_12 = 12;
+
+/// Constant `UTF8_SHIFT_18` (`18`): utf8 shift 18.
+local UTF8_SHIFT_18 = 18;
+
 /// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.
 local sub_ok(arena: TypeArena, sub: TypeId, sup: TypeId) -> bool = match is_subtype(arena, sub.raw, sup.raw) {
   #ok(b) -> b,
@@ -56,7 +116,7 @@ local parse_plain_int(s: Utf8String) -> int | #none {
   n = s.byte_len;
   if n == 0 { #none } else {
     b0 = s.byte_at(0) else #outOfBounds -> 0;
-    neg = b0 == 45;
+    neg = b0 == ASCII_MINUS;
     start = if b0 is int[43, 45] then 1 else 0;
     st = loop {
       initial i = start;
@@ -65,10 +125,10 @@ local parse_plain_int(s: Utf8String) -> int | #none {
       initial .ok = true;
       while i < n && ok;
       b = s.byte_at(i) else #outOfBounds -> 0;
-      if b == 95 {
+      if b == ASCII_UNDERSCORE {
         i' = i + 1;
       } else if b is int[48..=57] {
-        acc' = acc * 10 + (b - 48);
+        acc' = acc * RADIX_DEC + (b - ASCII_ZERO);
         digits' = digits + 1;
         i' = i + 1;
       } else {
@@ -96,14 +156,14 @@ local is_valid_f64_text(s: Utf8String) -> bool {
       if b is int[48..=57] {
         digits' = digits + 1;
         i' = i + 1;
-      } else if b == 46 && !seen_dot && !seen_exp {
+      } else if b == ASCII_DOT && !seen_dot && !seen_exp {
         seen_dot' = true;
         i' = i + 1;
       } else if b is int[69, 101] && !seen_exp && digits > 0 {
         seen_exp' = true;
         nxt = s.byte_at(i + 1) else #outOfBounds -> 0;
         i' = if nxt is int[43, 45] then i + 2 else i + 1;
-      } else if b == 95 {
+      } else if b == ASCII_UNDERSCORE {
         i' = i + 1;
       } else {
         ok' = false;
@@ -117,28 +177,33 @@ local is_valid_f64_text(s: Utf8String) -> bool {
 local unquote_simple_str(raw: Utf8String) -> Utf8String | #none {
   n = raw.byte_len;
   if n < 2
-    || (raw.byte_at(0) else #outOfBounds -> 0) != 34
-    || (raw.byte_at(n - 1) else #outOfBounds -> 0) != 34 { #none } else { raw.slice(1, n - 1) }
+    || (raw.byte_at(0) else #outOfBounds -> 0) != ASCII_QUOTE
+    || (raw.byte_at(n - 1) else #outOfBounds -> 0) != ASCII_QUOTE { #none } else { raw.slice(1, n - 1) }
 }
 
 /// Decodes a single-codepoint UTF-8 string into its scalar value, or `#none` if empty or multi-codepoint.
 local single_utf8_scalar(s: Utf8String) -> int | #none {
   n = s.byte_len;
   b0 = s.byte_at(0) else #outOfBounds -> -1;
-  if n == 1 && b0 >= 0 && b0 < 128 { b0 } else if n == 2 && b0 >= 194 && b0 <= 223 {
+  if n == 1 && b0 >= 0 && b0 < UTF8_ASCII_LIMIT { b0 } else if n == 2
+    && b0 >= UTF8_2B_LO
+    && b0 <= UTF8_2B_HI {
     b1 = s.byte_at(1) else #outOfBounds -> 0;
-    bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63))
-  } else if n == 3 && b0 >= 224 && b0 <= 239 {
+    bitOr(shl(bitAnd(b0, UTF8_2B_MASK), UTF8_CONT_SHIFT), bitAnd(b1, UTF8_CONT_MASK))
+  } else if n == 3 && b0 >= UTF8_3B_LO && b0 <= UTF8_3B_HI {
     b1 = s.byte_at(1) else #outOfBounds -> 0;
     b2 = s.byte_at(2) else #outOfBounds -> 0;
-    bitOr(bitOr(shl(bitAnd(b0, 15), 12), shl(bitAnd(b1, 63), 6)), bitAnd(b2, 63))
-  } else if n == 4 && b0 >= 240 && b0 <= 244 {
+    bitOr(
+      bitOr(shl(bitAnd(b0, UTF8_3B_MASK), UTF8_SHIFT_12), shl(bitAnd(b1, UTF8_CONT_MASK), UTF8_CONT_SHIFT)),
+      bitAnd(b2, UTF8_CONT_MASK),
+    )
+  } else if n == 4 && b0 >= UTF8_4B_LO && b0 <= UTF8_4B_HI {
     b1 = s.byte_at(1) else #outOfBounds -> 0;
     b2 = s.byte_at(2) else #outOfBounds -> 0;
     b3 = s.byte_at(3) else #outOfBounds -> 0;
     bitOr(
-      bitOr(shl(bitAnd(b0, 7), 18), shl(bitAnd(b1, 63), 12)),
-      bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63)),
+      bitOr(shl(bitAnd(b0, UTF8_4B_MASK), UTF8_SHIFT_18), shl(bitAnd(b1, UTF8_CONT_MASK), UTF8_SHIFT_12)),
+      bitOr(shl(bitAnd(b2, UTF8_CONT_MASK), UTF8_CONT_SHIFT), bitAnd(b3, UTF8_CONT_MASK)),
     )
   } else { #none }
 }

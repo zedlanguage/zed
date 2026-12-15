@@ -33,6 +33,24 @@ import types.arena_node.{type_id_eq};
 
 import types.atoms.{extract_atoms};
 
+/// ASCII `'#'` byte code.
+local ASCII_HASH = 35;
+
+/// ASCII `'('` byte code.
+local ASCII_LPAREN = 40;
+
+/// ASCII `')'` byte code.
+local ASCII_RPAREN = 41;
+
+/// ASCII `','` byte code.
+local ASCII_COMMA = 44;
+
+/// ASCII `'0'` byte code.
+local ASCII_DIGIT_0 = 48;
+
+/// Decimal radix (`10`).
+local RADIX_DEC = 10;
+
 /// Returns `true` iff [key_expr] is a lambda whose body contains any sub-expression carrying atoms.
 ///
 /// ## Params
@@ -228,7 +246,7 @@ local parse_nonneg_dec(s: Utf8String) -> int | #none = if s.byte_len == 0 { #non
     while i < s.byte_len && ok;
     b = s.byte_at(i) else #outOfBounds -> 0;
     if b is int[48..=57] {
-      acc' = acc * 10 + (b - 48);
+      acc' = acc * RADIX_DEC + (b - ASCII_DIGIT_0);
     } else {
       ok' = false;
     };
@@ -251,11 +269,11 @@ local push_top_level_tuple_parts(inner: Utf8String, stack: [Utf8String]) -> [Utf
     initial .st = stack;
     while idx < inner.byte_len;
     b = inner.byte_at(idx) else #outOfBounds -> 0;
-    if b == 40 {
+    if b == ASCII_LPAREN {
       depth' = depth + 1;
-    } else if b == 41 {
+    } else if b == ASCII_RPAREN {
       depth' = if depth > 0 then depth - 1 else 0;
-    } else if b == 44 && depth == 0 {
+    } else if b == ASCII_COMMA && depth == 0 {
       st' = st.push(inner.slice(start, idx));
       start' = idx + 1;
     };
@@ -275,7 +293,7 @@ local is_closed_fn_key(resolved: ResolvedUnitCtx, rest: Utf8String) -> bool {
   hash_pos = loop i {
     initial .hit = -1;
     while i < rest.byte_len;
-    if (rest.byte_at(i) else #outOfBounds -> 0) == 35 {
+    if (rest.byte_at(i) else #outOfBounds -> 0) == ASCII_HASH {
       hit' = i;
     };
   }.hit;
@@ -320,9 +338,13 @@ is_exportable_order_fact(resolved: ResolvedUnitCtx, fact: SeqOrderFact) -> bool 
         ok' = false;
       };
       stack' = rest;
-    } else if n > 7 && key.slice(0, 6) == "chunk(" && (key.byte_at(n - 1) else #outOfBounds -> 0) == 41 {
+    } else if n > 7
+      && key.slice(0, 6) == "chunk("
+      && (key.byte_at(n - 1) else #outOfBounds -> 0) == ASCII_RPAREN {
       stack' = rest.push(key.slice(6, n - 1));
-    } else if n > 8 && key.slice(0, 7) == "tuple:(" && (key.byte_at(n - 1) else #outOfBounds -> 0) == 41 {
+    } else if n > 8
+      && key.slice(0, 7) == "tuple:("
+      && (key.byte_at(n - 1) else #outOfBounds -> 0) == ASCII_RPAREN {
       stack' = push_top_level_tuple_parts(key.slice(7, n - 1), rest);
     } else {
       stack' = rest;

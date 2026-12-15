@@ -21,6 +21,93 @@ import syntax.user_grammar.ir.{
 
 import syntax.user_grammar.verify.{GrammarVerifyReport};
 
+/// Byte-packing masks, shifts, and u16/u64 wire bounds.
+local BYTE_MASK = 255;
+
+/// Constant `BITS_PER_BYTE` (`8`): bits per byte.
+local BITS_PER_BYTE = 8;
+
+/// Constant `U64_BYTES` (`8`): u64 bytes.
+local U64_BYTES = 8;
+
+/// Constant `SHIFT_BYTE_1` (`8`): shift byte 1.
+local SHIFT_BYTE_1 = 8;
+
+/// Constant `SHIFT_BYTE_2` (`16`): shift byte 2.
+local SHIFT_BYTE_2 = 16;
+
+/// Constant `SHIFT_BYTE_3` (`24`): shift byte 3.
+local SHIFT_BYTE_3 = 24;
+
+/// Constant `U16_MAX` (`65535`): u16 max.
+local U16_MAX = 65535;
+
+/// Binary scalar type tags for ZUG1 grammar wire encoding.
+local SCALAR_TAG_U32 = 3;
+
+/// Constant `SCALAR_TAG_U64` (`4`): scalar tag u64.
+local SCALAR_TAG_U64 = 4;
+
+/// Constant `SCALAR_TAG_I8` (`5`): scalar tag i8.
+local SCALAR_TAG_I8 = 5;
+
+/// Constant `SCALAR_TAG_I16` (`6`): scalar tag i16.
+local SCALAR_TAG_I16 = 6;
+
+/// Constant `SCALAR_TAG_I32` (`7`): scalar tag i32.
+local SCALAR_TAG_I32 = 7;
+
+/// Constant `SCALAR_TAG_I64` (`8`): scalar tag i64.
+local SCALAR_TAG_I64 = 8;
+
+/// Constant `SCALAR_TAG_F32` (`9`): scalar tag f32.
+local SCALAR_TAG_F32 = 9;
+
+/// Constant `SCALAR_TAG_F64` (`10`): scalar tag f64.
+local SCALAR_TAG_F64 = 10;
+
+/// Constant `SCALAR_TAG_BOOL` (`11`): scalar tag bool.
+local SCALAR_TAG_BOOL = 11;
+
+/// Grammar rule, character-class, repeat, and AST node wire tags.
+local RULE_KIND_UNION = 3;
+
+/// Constant `CHAR_CLASS_SPACE` (`3`): char class space.
+local CHAR_CLASS_SPACE = 3;
+
+/// Constant `CHAR_CLASS_ANY` (`4`): char class any.
+local CHAR_CLASS_ANY = 4;
+
+/// Constant `REPEAT_TAG_OPTIONAL` (`3`): repeat tag optional.
+local REPEAT_TAG_OPTIONAL = 3;
+
+/// Constant `NODE_TAG_SCALAR` (`3`): node tag scalar.
+local NODE_TAG_SCALAR = 3;
+
+/// Constant `NODE_TAG_RULE_REF` (`4`): node tag rule ref.
+local NODE_TAG_RULE_REF = 4;
+
+/// Constant `NODE_TAG_SEQ` (`5`): node tag seq.
+local NODE_TAG_SEQ = 5;
+
+/// Constant `NODE_TAG_ALT` (`6`): node tag alt.
+local NODE_TAG_ALT = 6;
+
+/// Constant `NODE_TAG_REPEAT` (`7`): node tag repeat.
+local NODE_TAG_REPEAT = 7;
+
+/// ZUG1 wire header magic bytes (`"ZUG1"`).
+local ZUG1_MAGIC_Z = 90;
+
+/// Constant `ZUG1_MAGIC_U` (`85`): zug1 magic u.
+local ZUG1_MAGIC_U = 85;
+
+/// Constant `ZUG1_MAGIC_G` (`71`): zug1 magic g.
+local ZUG1_MAGIC_G = 71;
+
+/// Constant `ZUG1_MAGIC_1` (`49`): zug1 magic 1.
+local ZUG1_MAGIC_1 = 49;
+
 /// Appends all integers in [items] onto [dst] in-place (`RC=1`).
 local push_zug_ints(dst: [int], items: [int]) -> [int] = loop i {
   initial .acc = dst;
@@ -29,20 +116,22 @@ local push_zug_ints(dst: [int], items: [int]) -> [int] = loop i {
 }.acc;
 
 /// Appends little-endian 16-bit unsigned integer [v] onto [out].
-local push_u16(out: [int], v: int) -> [int] = out.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+local push_u16(out: [int], v: int) -> [int] = out
+  .push(bitAnd(v, BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT_BYTE_1), BYTE_MASK));
 
 /// Appends little-endian 32-bit unsigned integer [v] onto [out].
 local push_u32(out: [int], v: int) -> [int] = out
-  .push(bitAnd(v, 255))
-  .push(bitAnd(shr(v, 8), 255))
-  .push(bitAnd(shr(v, 16), 255))
-  .push(bitAnd(shr(v, 24), 255));
+  .push(bitAnd(v, BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT_BYTE_1), BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT_BYTE_2), BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT_BYTE_3), BYTE_MASK));
 
 /// Appends little-endian 64-bit signed integer [v] onto [out].
 local push_i64(out: [int], v: int) -> [int] = loop b {
   initial .acc = out;
-  while b < 8;
-  acc' = acc.push(bitAnd(shr(v, b * 8), 255));
+  while b < U64_BYTES;
+  acc' = acc.push(bitAnd(shr(v, b * BITS_PER_BYTE), BYTE_MASK));
 }.acc;
 
 /// Appends all raw UTF-8 bytes of [s] onto [out].
@@ -57,15 +146,15 @@ local encode_scalar(sc: ScalarType) -> int = match sc {
   #int -> 0,
   #u8 -> 1,
   #u16 -> 2,
-  #u32 -> 3,
-  #u64 -> 4,
-  #i8 -> 5,
-  #i16 -> 6,
-  #i32 -> 7,
-  #i64 -> 8,
-  #f32 -> 9,
-  #f64 -> 10,
-  #bool -> 11,
+  #u32 -> SCALAR_TAG_U32,
+  #u64 -> SCALAR_TAG_U64,
+  #i8 -> SCALAR_TAG_I8,
+  #i16 -> SCALAR_TAG_I16,
+  #i32 -> SCALAR_TAG_I32,
+  #i64 -> SCALAR_TAG_I64,
+  #f32 -> SCALAR_TAG_F32,
+  #f64 -> SCALAR_TAG_F64,
+  #bool -> SCALAR_TAG_BOOL,
 };
 
 /// Iteratively collects all captured field `SymId.raw` handles reachable in rule body [root].
@@ -140,10 +229,15 @@ local encode_rules(
         },
         info -> {
           name = spec_sym_str(spec, rule.name);
-          if name.byte_len > 65535 {
+          if name.byte_len > U16_MAX {
             ok' = false;
           } else {
-            k_tag = match info.kind { #structPhrase -> 0, #binaryStruct -> 1, #token -> 2, #union -> 3 };
+            k_tag = match info.kind {
+              #structPhrase -> 0,
+              #binaryStruct -> 1,
+              #token -> 2,
+              #union -> RULE_KIND_UNION,
+            };
             o1 = push_u32(
               push_str_bytes(push_u16(out, name.byte_len), name)
                 .push(k_tag)
@@ -151,7 +245,7 @@ local encode_rules(
               rule.body,
             );
             fsyms = collect_rule_field_syms(spec, rule.body, unit_interner);
-            if fsyms.len > 65535 {
+            if fsyms.len > U16_MAX {
               ok' = false;
             } else {
               out' = loop j {
@@ -186,7 +280,7 @@ local encode_item(
     s -> match interner_get(unit_interner, spec_sym_str(spec, s)) { #none -> u32_max(), us -> us.raw },
   };
   sep_u32 = match sep { #none -> u32_max(), id -> id };
-  o1 = push_u32(push_u32(push_u32(out0.push(7), cap_u32), primary).push(repeat_tag), sep_u32);
+  o1 = push_u32(push_u32(push_u32(out0.push(NODE_TAG_REPEAT), cap_u32), primary).push(repeat_tag), sep_u32);
   fs = spec_item_facets(spec, facets_start, facets_len);
   scan = loop i {
     initial .endian = 0;
@@ -203,7 +297,7 @@ local encode_item(
         ls = match interner_get(unit_interner, spec_sym_str(spec, sym)) { #none -> u32_max(), us -> us.raw };
         (endian, ls, tag_sym, tags_start, tags_len, tags, ok)
       },
-      #tagged(tg) -> if tg.tags.len > 65535 || tags.len > u32_max() {
+      #tagged(tg) -> if tg.tags.len > U16_MAX || tags.len > u32_max() {
         (endian, len_sym, tag_sym, tags_start, tags_len, tags, false)
       } else {
         ts = match interner_get(unit_interner, spec_sym_str(spec, tg.tag_field)) {
@@ -241,35 +335,49 @@ local encode_single_expr(
   tags: [int],
   out: [int],
 ) -> ([int], [int], [int]) | #none = match expr {
-  #literal(s) -> if s.byte_len > 65535 { #none } else {
+  #literal(s) -> if s.byte_len > U16_MAX { #none } else {
     (push_str_bytes(push_u16(out.push(0), s.byte_len), s), children, tags)
   },
-  #bytesLit(bs) -> if bs.len > 65535 { #none } else {
+  #bytesLit(bs) -> if bs.len > U16_MAX { #none } else {
     (push_zug_ints(push_u16(out.push(1), bs.len), bs), children, tags)
   },
   #charClass(cc) -> {
-    tag = match cc { #alpha -> 0, #digit -> 1, #alnum -> 2, #space -> 3, #any -> 4 };
+    tag = match cc {
+      #alpha -> 0,
+      #digit -> 1,
+      #alnum -> 2,
+      #space -> CHAR_CLASS_SPACE,
+      #any -> CHAR_CLASS_ANY,
+    };
     (out.push(2).push(tag), children, tags)
   },
-  #scalar(sc) -> (out.push(3).push(encode_scalar(sc)), children, tags),
+  #scalar(sc) -> (out.push(NODE_TAG_SCALAR).push(encode_scalar(sc)), children, tags),
   #ruleRef(sym) -> match rule_idx_by_name.get(spec_sym_str(spec, sym)) {
     #notFound -> #none,
-    ridx -> (push_u32(out.push(4), ridx), children, tags),
+    ridx -> (push_u32(out.push(NODE_TAG_RULE_REF), ridx), children, tags),
   },
   #seq(sl) -> {
     slice = spec_child_slice(spec, sl.start, sl.len);
-    if slice.len > 65535 || children.len > u32_max() { #none } else {
-      (push_u16(push_u32(out.push(5), children.len), slice.len), push_zug_ints(children, slice), tags)
+    if slice.len > U16_MAX || children.len > u32_max() { #none } else {
+      (
+        push_u16(push_u32(out.push(NODE_TAG_SEQ), children.len), slice.len),
+        push_zug_ints(children, slice),
+        tags,
+      )
     }
   },
   #choice(sl) -> {
     slice = spec_child_slice(spec, sl.start, sl.len);
-    if slice.len > 65535 || children.len > u32_max() { #none } else {
-      (push_u16(push_u32(out.push(6), children.len), slice.len), push_zug_ints(children, slice), tags)
+    if slice.len > U16_MAX || children.len > u32_max() { #none } else {
+      (
+        push_u16(push_u32(out.push(NODE_TAG_ALT), children.len), slice.len),
+        push_zug_ints(children, slice),
+        tags,
+      )
     }
   },
   #item(it) -> {
-    rtag = match it.repeat { #one -> 0, #zeroOrMore -> 1, #oneOrMore -> 2, #optional -> 3 };
+    rtag = match it.repeat { #one -> 0, #zeroOrMore -> 1, #oneOrMore -> 2, #optional -> REPEAT_TAG_OPTIONAL };
     match encode_item(
       spec,
       it.capture,
@@ -313,7 +421,13 @@ encode_zug1(
   }.m;
   mode_b = match report.mode { #text -> 0, #binary -> 1 };
   o0 = push_u32(
-    push_u32(push_u32(push_u32([90, 85, 71, 49, mode_b], syntax_err_sym.raw), pos_sym.raw), expected_sym.raw),
+    push_u32(
+      push_u32(
+        push_u32([ZUG1_MAGIC_Z, ZUG1_MAGIC_U, ZUG1_MAGIC_G, ZUG1_MAGIC_1, mode_b], syntax_err_sym.raw),
+        pos_sym.raw,
+      ),
+      expected_sym.raw,
+    ),
     none_sym.raw,
   );
   match encode_rules(spec, report, unit_interner, o0) {

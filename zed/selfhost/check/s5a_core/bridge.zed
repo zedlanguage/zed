@@ -32,6 +32,36 @@ import types.subtype.{arena_is_subtype};
 
 import zir.facts.{EdgeFact, edge_fact_typed};
 
+/// ASCII `'"'` byte code.
+local ASCII_QUOTE = 34;
+
+/// ASCII `'0'` byte code.
+local ASCII_DIGIT_0 = 48;
+
+/// ASCII `'?'` fallback byte code.
+local ASCII_QUESTION = 63;
+
+/// ASCII `'\'` escape byte code.
+local ASCII_BACKSLASH = 92;
+
+/// ASCII `'_'` separator byte code.
+local ASCII_UNDERSCORE = 95;
+
+/// Uppercase hex offset (`'A' - 10 = 55`).
+local HEX_UPPER_OFFSET = 55;
+
+/// Lowercase hex offset (`'a' - 10 = 87`).
+local HEX_LOWER_OFFSET = 87;
+
+/// Octal radix (`8`).
+local RADIX_OCT = 8;
+
+/// Decimal radix (`10`).
+local RADIX_DEC = 10;
+
+/// Hexadecimal radix (`16`).
+local RADIX_HEX = 16;
+
 /// Extracted single-level collection shape `(guarantee, permission, val, finite, is_array)`.
 ///
 /// ## Fields
@@ -93,12 +123,12 @@ extract_collection_shape(arena: TypeArena, ty: TypeId) -> (TypeArena, CollShape 
 parse_int_lexeme(raw: Utf8String, neg: bool) -> int | #none {
   n = raw.byte_len;
   if n == 0 { #none } else {
-    (base, start) = if n >= 2 && (raw.byte_at(0) else #outOfBounds -> 0) == 48 {
+    (base, start) = if n >= 2 && (raw.byte_at(0) else #outOfBounds -> 0) == ASCII_DIGIT_0 {
       b1 = raw.byte_at(1) else #outOfBounds -> 0;
-      if b1 is int[88, 120] { (16, 2) } else if b1 is int[66, 98] { (2, 2) } else if b1 is int[79, 111] {
-        (8, 2)
-      } else { (10, 0) }
-    } else { (10, 0) };
+      if b1 is int[88, 120] { (RADIX_HEX, 2) } else if b1 is int[66, 98] {
+        (2, 2)
+      } else if b1 is int[79, 111] { (RADIX_OCT, 2) } else { (RADIX_DEC, 0) }
+    } else { (RADIX_DEC, 0) };
     res = loop {
       initial i = start;
       initial .acc = 0;
@@ -106,7 +136,7 @@ parse_int_lexeme(raw: Utf8String, neg: bool) -> int | #none {
       initial .ok = true;
       while i < n && ok;
       ch = raw.byte_at(i) else #outOfBounds -> 0;
-      if ch == 95 {
+      if ch == ASCII_UNDERSCORE {
         i' = i + 1;
       } else {
         d = decode_digit_for_base(ch, base);
@@ -125,9 +155,9 @@ parse_int_lexeme(raw: Utf8String, neg: bool) -> int | #none {
 
 /// Decodes one ASCII byte [ch] in radix [base] (`2`, `8`, `10`, `16`), or `-1` if invalid.
 local decode_digit_for_base(ch: int, base: int) -> int {
-  d = if ch is int[48..=57] { ch - 48 } else if ch is int[97..=102] { ch - 87 } else if ch is int[65..=70] {
-    ch - 55
-  } else { -1 };
+  d = if ch is int[48..=57] { ch - ASCII_DIGIT_0 } else if ch is int[97..=102] {
+    ch - HEX_LOWER_OFFSET
+  } else if ch is int[65..=70] { ch - HEX_UPPER_OFFSET } else { -1 };
   if d >= 0 && d < base then d else -1
 }
 
@@ -140,15 +170,15 @@ local decode_digit_for_base(ch: int, base: int) -> int {
 /// Decoded `Utf8String` or `#none`.
 unescape_string_lit(raw: Utf8String) -> Utf8String | #none {
   n = raw.byte_len;
-  if n < 2 { #none } else if (raw.byte_at(0) else #outOfBounds -> 0) != 34
-    || (raw.byte_at(n - 1) else #outOfBounds -> 0) != 34 { #none } else {
+  if n < 2 { #none } else if (raw.byte_at(0) else #outOfBounds -> 0) != ASCII_QUOTE
+    || (raw.byte_at(n - 1) else #outOfBounds -> 0) != ASCII_QUOTE { #none } else {
     res = loop {
       initial i = 1;
       initial .out = "";
       initial .ok = true;
       while i < n - 1 && ok;
       b = raw.byte_at(i) else #outOfBounds -> 0;
-      if b == 92 {
+      if b == ASCII_BACKSLASH {
         if i + 1 >= n - 1 {
           ok' = false;
         } else {
@@ -159,7 +189,7 @@ unescape_string_lit(raw: Utf8String) -> Utf8String | #none {
             116 -> "\t",
             92 -> "\\",
             34 -> "\"",
-            _ -> from_codepoint(if esc >= 0 && esc <= 127 then esc else 63),
+            _ -> from_codepoint(if esc is int[0..=127] then esc else ASCII_QUESTION),
           };
           out' = out ++ ch;
           i' = i + 2;

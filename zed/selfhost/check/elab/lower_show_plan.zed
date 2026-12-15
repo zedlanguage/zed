@@ -14,7 +14,7 @@ import check.elab.lower_is.{build_type_test_spec};
 /// Maximum structural nesting depth expanded inline for `show(x)`.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_show_plan.rs::MAX_SHOW_DEPTH`.
-MAX_SHOW_DEPTH: int = 12;
+MAX_SHOW_DEPTH = 12;
 
 /// One dispatched arm inside `#unionPlan` of [ShowPlan].
 ///
