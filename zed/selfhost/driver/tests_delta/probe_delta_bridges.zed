@@ -25,9 +25,13 @@ import driver.kernel_port_bridge_state.{bridge_atom_table_from_interner};
 
 import driver.manifest_caps.{default_cli_caps, main_limits_unbounded};
 
+import driver.middle_end_pass_cert.{emit_middle_end_pass_cert, verify_middle_end_pass_cert};
+
 import driver.pin_ops_diamond.{emit_canonical_diamond_pins, parse_and_validate_diamond_pins};
 
 import driver.pin_ops_diamond_model.{DiamondDepSpec};
+
+import driver.pure_zed_fixpoint.{fixpoint_attest_hashes, fixpoint_sidecar_text, fixpoint_verify_sidecar_hash};
 
 import driver.r7_wire_eval.{decode_zug1_header};
 
@@ -126,4 +130,14 @@ probe_delta_bridges_all() -> int {
     #err(_) -> 0,
   };
   dir_ok + sync_ok + dbsp_ok + r7_ok + rpc_ok + jit_ok + pin_ok + hash_ok + bridge_ok + intr_ok
+}
+
+/// Exercises `middle_end_pass_cert` and `pure_zed_fixpoint` selfhost delta-sync mirrors.
+probe_pass_cert_and_fixpoint() -> bool {
+  c = emit_middle_end_pass_cert(#adOpt, 11, 22, 3, 3, true, true, 1);
+  ok_cert = match verify_middle_end_pass_cert(c, 11, 22, 3, 3, true, true) { #ok -> true, #err(_) -> false };
+  ok_fp = fixpoint_attest_hashes("abc", "abc", 42, 42)
+    && fixpoint_verify_sidecar_hash("abc", "abc", "abc", true)
+    && fixpoint_sidecar_text("abc", "abc", 42, 42).len > 0;
+  ok_cert && ok_fp
 }
