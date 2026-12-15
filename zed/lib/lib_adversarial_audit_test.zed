@@ -2,7 +2,7 @@
 
 import dataframe.io_tensor.{IotMatrix, iot_cov_or_corr, iot_ols_fit, iot_zscore};
 
-import math.{abs_f64, sin_det_f64, sqrt_newton_f64};
+import math.{abs_f64, exp_det_f64, sin_det_f64, sqrt_newton_f64};
 
 /// Audit: `iot_zscore`, `iot_cov_or_corr`, and `iot_ols_fit` must fail closed on `NaN` and `+Inf` inputs.
 test_audit_io_tensor_nan_and_inf_fail_closed() -> bool {
@@ -50,4 +50,12 @@ test_audit_math_sqrt_and_sin_signed_zero() -> bool {
     && 1.0 / sn_pz > 0.0
     && sn_nan != sn_nan
     && abs_f64(sn_pi - 1.2246467991473532e-16) < 1.0e-30
+}
+
+/// Audit: `exp_det_f64` must not overflow prematurely at `709.7827` and must preserve Cody-Waite accuracy.
+test_audit_math_exp_det_range_and_precision() -> bool {
+  hi = exp_det_f64(709.7827);
+  e10 = exp_det_f64(10.0);
+  rel = abs_f64(e10 - 22026.465794806718) / 22026.465794806718;
+  hi > 1e308 && hi - hi == 0.0 && rel < 1e-14
 }
