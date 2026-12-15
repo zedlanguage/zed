@@ -12,6 +12,51 @@ import num.float.{CanonF64};
 
 import num.float32.{CanonF32};
 
+/// Named constant `CTF_ASCII_ZERO`.
+local CTF_ASCII_ZERO = 48;
+
+/// Named constant `CTF_DEC_MAX_DIGIT`.
+local CTF_DEC_MAX_DIGIT = 9;
+
+/// Named constant `CTF_DEC_RADIX`.
+local CTF_DEC_RADIX = 10;
+
+/// Named constant `CTF_F64_BIAS`.
+local CTF_F64_BIAS = 1023;
+
+/// Named constant `CTF_F32_BIAS`.
+local CTF_F32_BIAS = 127;
+
+/// Named constant `CTF_F64_EXP_MASK`.
+local CTF_F64_EXP_MASK = 2047;
+
+/// Named constant `CTF_F32_EXP_MASK`.
+local CTF_F32_EXP_MASK = 255;
+
+/// Named constant `CTF_F64_FRAC_BITS`.
+local CTF_F64_FRAC_BITS = 52;
+
+/// Named constant `CTF_F32_FRAC_BITS`.
+local CTF_F32_FRAC_BITS = 23;
+
+/// Named constant `CTF_F32_FRAC_MASK`.
+local CTF_F32_FRAC_MASK = 8388607;
+
+/// Named constant `CTF_F64_SIGN_SHIFT`.
+local CTF_F64_SIGN_SHIFT = 63;
+
+/// Named constant `CTF_F32_SIGN_SHIFT`.
+local CTF_F32_SIGN_SHIFT = 31;
+
+/// Named constant `CTF_UNEQUAL_SCALE`.
+local CTF_UNEQUAL_SCALE = 4;
+
+/// Named constant `CTF_LOG10_2_NUM`.
+local CTF_LOG10_2_NUM = 30103;
+
+/// Named constant `CTF_LOG10_2_DEN`.
+local CTF_LOG10_2_DEN = 100000;
+
 /// Scaled Dragon4 rational state `r / s` with upper/lower rounding margins `mp` and `mm`.
 ///
 /// ## Fields
@@ -40,7 +85,7 @@ local repeat_zeros(count: int) -> Utf8String {
 /// ## Params
 /// - [d]: Digit value.
 local digit_char(d: int) -> Utf8String {
-  if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0"
+  if d >= 0 && d <= CTF_DEC_MAX_DIGIT then from_codepoint(CTF_ASCII_ZERO + d) else "0"
 }
 
 /// Initializes and scales the Dragon4 exact rational interval for a finite positive IEEE-754 float
@@ -50,9 +95,9 @@ local digit_char(d: int) -> Utf8String {
 /// - [bits]: Unsigned finite nonzero IEEE-754 bit pattern.
 /// - [is_f64]: `true` for binary64, `false` for binary32.
 local dragon4_init_scale(bits: int, is_f64: bool) -> Dragon4State {
-  exp_bias = if is_f64 then 1023 else 127;
-  exp_mask = if is_f64 then 2047 else 255;
-  frac_bits = if is_f64 then 52 else 23;
+  exp_bias = if is_f64 then CTF_F64_BIAS else CTF_F32_BIAS;
+  exp_mask = if is_f64 then CTF_F64_EXP_MASK else CTF_F32_EXP_MASK;
+  frac_bits = if is_f64 then CTF_F64_FRAC_BITS else CTF_F32_FRAC_BITS;
   raw_exp = bitAnd(shr(bits, frac_bits), exp_mask);
   raw_frac = bitAnd(bits, shl(1, frac_bits) - 1);
   (mant, e2) = if raw_exp == 0 { (raw_frac, 1 - exp_bias - frac_bits) } else {
@@ -61,14 +106,16 @@ local dragon4_init_scale(bits: int, is_f64: bool) -> Dragon4State {
   even = bitAnd(mant, 1) == 0;
   unequal = raw_frac == 0 && raw_exp > 1;
   (r0, s0, mp0, mm0) = if e2 >= 0 {
-    if unequal { (shl(mant, e2 + 2), 4, shl(1, e2 + 1), shl(1, e2)) } else {
+    if unequal { (shl(mant, e2 + 2), CTF_UNEQUAL_SCALE, shl(1, e2 + 1), shl(1, e2)) } else {
       (shl(mant, e2 + 1), 2, shl(1, e2), shl(1, e2))
     }
-  } else if unequal { (mant * 4, shl(1, 2 - e2), 2, 1) } else { (mant * 2, shl(1, 1 - e2), 1, 1) };
+  } else if unequal { (mant * CTF_UNEQUAL_SCALE, shl(1, 2 - e2), 2, 1) } else {
+    (mant * 2, shl(1, 1 - e2), 1, 1)
+  };
   // Initial power-of-10 estimate `k0 ~ floor(log10(r0 / s0))`.
-  k0 = (int_bit_len(r0) - int_bit_len(s0)) * 30103 div 100000;
-  (r1, s1, mp1, mm1) = if k0 > 0 { (r0, s0 * pow_int(10, k0), mp0, mm0) } else if k0 < 0 {
-    p10 = pow_int(10, -k0);
+  k0 = (int_bit_len(r0) - int_bit_len(s0)) * CTF_LOG10_2_NUM div CTF_LOG10_2_DEN;
+  (r1, s1, mp1, mm1) = if k0 > 0 { (r0, s0 * pow_int(CTF_DEC_RADIX, k0), mp0, mm0) } else if k0 < 0 {
+    p10 = pow_int(CTF_DEC_RADIX, -k0);
     (r0 * p10, s0, mp0 * p10, mm0 * p10)
   } else { (r0, s0, mp0, mm0) };
   // Scale `s` up until `r + mp` falls strictly under `s` (or `<=` when odd).
@@ -76,7 +123,7 @@ local dragon4_init_scale(bits: int, is_f64: bool) -> Dragon4State {
     initial .s = s1;
     initial .k = k0;
     while if even then r1 + mp1 >= s else r1 + mp1 > s;
-    s' = s * 10;
+    s' = s * CTF_DEC_RADIX;
     k' = k + 1;
   };
   // Scale `r, mp, mm` up until `* 10` crosses `up.s`.
@@ -85,10 +132,10 @@ local dragon4_init_scale(bits: int, is_f64: bool) -> Dragon4State {
     initial .mp = mp1;
     initial .mm = mm1;
     initial .k = up.k;
-    while if even then (r + mp) * 10 < up.s else (r + mp) * 10 <= up.s;
-    r' = r * 10;
-    mp' = mp * 10;
-    mm' = mm * 10;
+    while if even then (r + mp) * CTF_DEC_RADIX < up.s else (r + mp) * CTF_DEC_RADIX <= up.s;
+    r' = r * CTF_DEC_RADIX;
+    mp' = mp * CTF_DEC_RADIX;
+    mm' = mm * CTF_DEC_RADIX;
     k' = k - 1;
   };
   Dragon4State(r: sc.r, s: up.s, mp: sc.mp, mm: sc.mm, k: sc.k, even:)
@@ -108,11 +155,11 @@ local dragon4_extract_digits(st: Dragon4State) -> Utf8String {
     initial .out = "";
     initial done = false;
     while !done;
-    r10 = r * 10;
+    r10 = r * CTF_DEC_RADIX;
     q = if s_fin > 0 then r10 div s_fin else 0;
     rem = if s_fin > 0 then r10 mod s_fin else 0;
-    mp10 = mp * 10;
-    mm10 = mm * 10;
+    mp10 = mp * CTF_DEC_RADIX;
+    mm10 = mm * CTF_DEC_RADIX;
     low = if even then rem <= mm10 else rem < mm10;
     high = if even then rem + mp10 >= s_fin else rem + mp10 > s_fin;
     if !low && !high {
@@ -136,7 +183,7 @@ local dragon4_extract_digits(st: Dragon4State) -> Utf8String {
 /// - [bits]: Unsigned finite nonzero IEEE-754 bit pattern.
 /// - [is_f64]: `true` for binary64, `false` for binary32.
 local format_ieee_finite(bits: int, is_f64: bool) -> Utf8String {
-  neg = (if is_f64 then shr(bits, 63) else shr(bits, 31)) != 0;
+  neg = (if is_f64 then shr(bits, CTF_F64_SIGN_SHIFT) else shr(bits, CTF_F32_SIGN_SHIFT)) != 0;
   st = dragon4_init_scale(bits, is_f64);
   digs = dragon4_extract_digits(st);
   pfx = if neg then "-" else "";
@@ -152,10 +199,10 @@ local format_ieee_finite(bits: int, is_f64: bool) -> Utf8String {
 /// - [f]: Canonical IEEE-754 binary64 value.
 format_f64_token(f: CanonF64) -> Utf8String {
   u = f.bits;
-  exp = bitAnd(shr(u, 52), 2047);
-  frac = bitAnd(u, shl(1, 52) - 1);
-  neg = shr(u, 63) != 0;
-  if exp == 2047 && frac != 0 { "nanf64" } else if exp == 2047 {
+  exp = bitAnd(shr(u, CTF_F64_FRAC_BITS), CTF_F64_EXP_MASK);
+  frac = bitAnd(u, shl(1, CTF_F64_FRAC_BITS) - 1);
+  neg = shr(u, CTF_F64_SIGN_SHIFT) != 0;
+  if exp == CTF_F64_EXP_MASK && frac != 0 { "nanf64" } else if exp == CTF_F64_EXP_MASK {
     if neg then "-inff64" else "inff64"
   } else if exp == 0 && frac == 0 { if neg then "-0.0" else "0.0" } else { format_ieee_finite(u, true) }
 }
@@ -167,10 +214,10 @@ format_f64_token(f: CanonF64) -> Utf8String {
 /// - [f]: Canonical IEEE-754 binary32 value.
 format_f32_token(f: CanonF32) -> Utf8String {
   u = f.bits;
-  exp = bitAnd(shr(u, 23), 255);
-  frac = bitAnd(u, 8388607);
-  neg = shr(u, 31) != 0;
-  if exp == 255 && frac != 0 { "nanf32" } else if exp == 255 {
+  exp = bitAnd(shr(u, CTF_F32_FRAC_BITS), CTF_F32_EXP_MASK);
+  frac = bitAnd(u, CTF_F32_FRAC_MASK);
+  neg = shr(u, CTF_F32_SIGN_SHIFT) != 0;
+  if exp == CTF_F32_EXP_MASK && frac != 0 { "nanf32" } else if exp == CTF_F32_EXP_MASK {
     if neg then "-inff32" else "inff32"
   } else if exp == 0 && frac == 0 { if neg then "-0.0" else "0.0" } else { format_ieee_finite(u, false) }
 }

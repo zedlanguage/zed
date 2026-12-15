@@ -10,6 +10,8 @@ import hash.hasher.{hasher_new};
 
 import resolve.deps.arr.{get_int};
 
+local TAG_PINS_LOCKFILE = 177;
+
 /// Entry kind for whole-package dependency byte pinning.
 ///
 /// ## Variants
@@ -154,7 +156,7 @@ local sort_package_entries(entries: [PackageByteEntry]) -> [PackageByteEntry] {
 /// Framed 256-bit `Digest` matching Rust `hash_package_byte_entries` bit-for-bit.
 hash_package_byte_entries(entries: [PackageByteEntry]) -> Digest {
   sorted = sort_package_entries(entries);
-  h0 = hasher_new(#source).write_tag(177).write_u64(sorted.len);
+  h0 = hasher_new(#source).write_tag(TAG_PINS_LOCKFILE).write_u64(sorted.len);
   // Feed each sorted entry into the hasher; order is fixed by the sort above.
   h1 = loop i {
     initial .h = h0;

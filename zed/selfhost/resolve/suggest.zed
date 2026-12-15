@@ -32,6 +32,8 @@ import resolve.overload_slice.{candidate_view_new, candidate_view_to_vec};
 
 import resolve.scopes_types.{LexicalEnv, UfcsCacheEntry, val_entry_new};
 
+local SUGGEST_OVERFETCH_FACTOR = 4;
+
 /// Finds the innermost overloadable non-ambiguous value chain `(list_id, len)` for [name].
 ///
 /// ## Params
@@ -201,7 +203,15 @@ local collect_scoped_suggestions(
     [TypoSuggestion(name: s.sym, distance: s.distance)]
   }
 } else {
-  hits = spelling_query(idx, interner, text, max_results * 4, true, false, sym_set_new());
+  hits = spelling_query(
+    idx,
+    interner,
+    text,
+    max_results * SUGGEST_OVERFETCH_FACTOR,
+    true,
+    false,
+    sym_set_new(),
+  );
   // Convert spelling hits into suggestions, stopping at `max_results`.
   loop i {
     initial .out: [TypoSuggestion] = [];

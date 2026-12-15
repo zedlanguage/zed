@@ -30,6 +30,10 @@ import resolve.prelude_load_core.{LoadedPrelude, compute_prelude_bundle_hash};
 
 import resolve.prelude_scan.{CodeIdentToken, collect_code_ident_tokens_range};
 
+local PIV_UTF8_CONT_MASK = 192;
+
+local PIV_UTF8_CONT_TAG = 128;
+
 /// Symbol identity, kind, and visibility extracted from a top-level prelude declaration.
 struct DeclIdentity { sym: SymId, kind: PreludeDeclKind, is_local: bool }
 
@@ -129,7 +133,7 @@ local is_utf8_char_boundary(src: Utf8String, off: int) -> bool = if off == 0 || 
   true
 } else if off < 0 || off > src.byte_len { false } else {
   // A byte is NOT a UTF-8 char boundary iff it is a continuation byte (`0x80..=0xBF`, top two bits `10`).
-  bitAnd(str_byte(src, off), 192) != 128
+  bitAnd(str_byte(src, off), PIV_UTF8_CONT_MASK) != PIV_UTF8_CONT_TAG
 };
 
 /// Validates that every declaration span in [decls] is in bounds and UTF-8 aligned against [specs].

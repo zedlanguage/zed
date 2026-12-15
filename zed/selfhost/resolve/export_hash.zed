@@ -36,6 +36,10 @@ import resolve.export_hash_local_sort.{
   sort_grouped_summaries,
 };
 
+local TAG_UNIT_SUMMARY_LIST = 0xE1;
+
+local TAG_SINGLETON_DECL = 0xE5;
+
 /// Collects top-level whole-unit import aliases (`import pkg.a [as alias]`) and non-local top-level bound
 /// symbol names for unit-qualifier disambiguation.
 ///
@@ -116,7 +120,7 @@ compute_export_summaries(arena: AstArena, top_decls: [int], interner: StringInte
           pair = bound[bi] else #outOfBounds -> (SymId(raw: 0), 0);
           dig = if multi {
             // Disambiguate each exported name in a multi-target binding (`0xE5`).
-            h0 = hasher_new(#ast).write_tag(0xE5);
+            h0 = hasher_new(#ast).write_tag(TAG_SINGLETON_DECL);
             h0.write_digest(base_digest).write_u64(pair[1]).finish
           } else { base_digest };
           co' = co.push(
@@ -141,7 +145,7 @@ compute_export_summaries(arena: AstArena, top_decls: [int], interner: StringInte
 /// 32-byte `Domain::Module` BLAKE3-256 `Digest`.
 compute_unit_export_address(arena: AstArena, top_decls: [int], interner: StringInterner) -> Digest {
   summaries = compute_export_summaries(arena, top_decls, interner);
-  h0 = hasher_new(#module).write_tag(0xE1).write_u64(summaries.len);
+  h0 = hasher_new(#module).write_tag(TAG_UNIT_SUMMARY_LIST).write_u64(summaries.len);
   dummy = ExportSummary(name: "", kind: "", digest: digest_zero());
   h1 = loop i {
     initial .ch = h0;

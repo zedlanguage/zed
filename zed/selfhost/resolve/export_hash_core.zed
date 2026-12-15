@@ -16,6 +16,8 @@ import resolve.deps.intern.{SymId};
 
 import span.types.{span_synthetic};
 
+local ALPHA_SLOT_MAX_U32 = 4294967295;
+
 /// Summary of a single public exported declaration for re-pin change reports.
 ///
 /// ## Fields
@@ -201,7 +203,7 @@ alpha_pop_scope(sc: AlphaScope) -> AlphaScope = if sc.scope_marks.len <= 1 {
 alpha_bind(sc: AlphaScope, sym: SymId) -> (AlphaScope, int) {
   slot = sc.next_slot;
   // Match Rust `u32::saturating_add(1)` saturation at `0xFFFF_FFFF`.
-  next_s = if slot < 4294967295 then slot + 1 else 4294967295;
+  next_s = if slot < ALPHA_SLOT_MAX_U32 then slot + 1 else ALPHA_SLOT_MAX_U32;
   cur_stk: [int] = sc.bindings.get(sym.raw) else #notFound -> [];
   next_sc = sc with {
     bindings = sc.bindings.set(sym.raw, cur_stk.push(slot)),

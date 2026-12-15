@@ -6,6 +6,28 @@
 
 import resolve.deps.text.{is_ascii_alnum, is_ascii_alpha};
 
+local PS_LF = 10;
+
+local PS_DQUOTE = 34;
+
+local PS_HASH = 35;
+
+local PS_DOLLAR = 36;
+
+local PS_STAR = 42;
+
+local PS_SLASH = 47;
+
+local PS_AT = 64;
+
+local PS_BACKSLASH = 92;
+
+local PS_UNDERSCORE = 95;
+
+local PS_LBRACE = 123;
+
+local PS_RBRACE = 125;
+
 /// Active `${...}` string-interpolation frame on the scanner stack.
 local struct InterpFrame { brace_depth: int, triple: bool }
 
@@ -20,7 +42,7 @@ local byte_at_lim(bs: Bytes, i: int, end_lim: int) -> int = if i < 0 || i >= end
 /// Skips to end of `//` line comment (stopping at `\n` or [end_lim]).
 local skip_line_comment(bs: Bytes, start: int, end_lim: int) -> int = loop {
   initial .i = start;
-  while i < end_lim && byte_at_lim(bs, i, end_lim) != 10;
+  while i < end_lim && byte_at_lim(bs, i, end_lim) != PS_LF;
   i' = i + 1;
 }.i;
 
@@ -31,10 +53,10 @@ local skip_block_comment(bs: Bytes, start: int, end_lim: int) -> int = loop {
   while i < end_lim && depth > 0;
   b0 = byte_at_lim(bs, i, end_lim);
   b1 = byte_at_lim(bs, i + 1, end_lim);
-  if b0 == 47 && b1 == 42 {
+  if b0 == PS_SLASH && b1 == PS_STAR {
     depth' = depth + 1;
     i' = i + 2;
-  } else if b0 == 42 && b1 == 47 {
+  } else if b0 == PS_STAR && b1 == PS_SLASH {
     depth' = depth - 1;
     i' = i + 2;
   } else {
@@ -53,15 +75,18 @@ local scan_string_body(bs: Bytes, start: int, end_lim: int, triple: bool, stk0: 
     initial done = false;
     while i < end_lim && !done;
     b = byte_at_lim(bs, i, end_lim);
-    if triple && b == 34 && byte_at_lim(bs, i + 1, end_lim) == 34 && byte_at_lim(bs, i + 2, end_lim) == 34 {
+    if triple
+      && b == PS_DQUOTE
+      && byte_at_lim(bs, i + 1, end_lim) == PS_DQUOTE
+      && byte_at_lim(bs, i + 2, end_lim) == PS_DQUOTE {
       i' = i + 3;
       done' = true;
-    } else if !triple && (b == 34 || b == 10) {
+    } else if !triple && (b == PS_DQUOTE || b == PS_LF) {
       i' = i + 1;
       done' = true;
-    } else if b == 92 && i + 1 < end_lim {
+    } else if b == PS_BACKSLASH && i + 1 < end_lim {
       i' = i + 2;
-    } else if b == 36 && byte_at_lim(bs, i + 1, end_lim) == 123 {
+    } else if b == PS_DOLLAR && byte_at_lim(bs, i + 1, end_lim) == PS_LBRACE {
       stk' = stk.push(InterpFrame(brace_depth: 1, triple:));
       i' = i + 2;
       done' = true;
@@ -75,7 +100,8 @@ local scan_string_body(bs: Bytes, start: int, end_lim: int, triple: bool, stk0: 
 /// Advances past `[A-Za-z0-9_]*` identifier tail bytes.
 local skip_ident_tail(bs: Bytes, start: int, end_lim: int) -> int = loop {
   initial .i = start;
-  while i < end_lim && (is_ascii_alnum(byte_at_lim(bs, i, end_lim)) || byte_at_lim(bs, i, end_lim) == 95);
+  while i < end_lim
+    && (is_ascii_alnum(byte_at_lim(bs, i, end_lim)) || byte_at_lim(bs, i, end_lim) == PS_UNDERSCORE);
   i' = i + 1;
 }.i;
 
@@ -89,13 +115,13 @@ local step_interp_delim(bs: Bytes, i: int, end_lim: int, b: int, stk: [InterpFra
   def_fr = InterpFrame(brace_depth: 0, triple: false);
   top = stk[top_idx] else #outOfBounds -> def_fr;
   empty_s: [InterpFrame] = [];
-  if !top.triple && b == 10 {
+  if !top.triple && b == PS_LF {
     (rest, _) = stk.pop() else #empty -> (empty_s, def_fr);
     (true, i + 1, rest)
-  } else if b == 123 {
+  } else if b == PS_LBRACE {
     upd = InterpFrame(brace_depth: top.brace_depth + 1, triple: top.triple);
     (true, i + 1, stk.set(top_idx, upd) else #outOfBounds -> empty_s)
-  } else if b == 125 {
+  } else if b == PS_RBRACE {
     nd = top.brace_depth - 1;
     nxt = i + 1;
     if nd == 0 {
@@ -123,19 +149,19 @@ collect_code_ident_tokens_range(bs: Bytes, lo: int, hi: int) -> [CodeIdentToken]
     if st[0] {
       i' = st[1];
       stk' = st[2];
-    } else if b == 47 && byte_at_lim(bs, i + 1, end_lim) == 47 {
+    } else if b == PS_SLASH && byte_at_lim(bs, i + 1, end_lim) == PS_SLASH {
       i' = skip_line_comment(bs, i + 2, end_lim);
-    } else if b == 47 && byte_at_lim(bs, i + 1, end_lim) == 42 {
+    } else if b == PS_SLASH && byte_at_lim(bs, i + 1, end_lim) == PS_STAR {
       i' = skip_block_comment(bs, i + 2, end_lim);
-    } else if b == 34 {
-      triple = byte_at_lim(bs, i + 1, end_lim) == 34 && byte_at_lim(bs, i + 2, end_lim) == 34;
+    } else if b == PS_DQUOTE {
+      triple = byte_at_lim(bs, i + 1, end_lim) == PS_DQUOTE && byte_at_lim(bs, i + 2, end_lim) == PS_DQUOTE;
       body_start = i + (if triple then 3 else 1);
       sb = scan_string_body(bs, body_start, end_lim, triple, stk);
       i' = sb[0];
       stk' = sb[1];
-    } else if b == 35 || b == 64 {
+    } else if b == PS_HASH || b == PS_AT {
       i' = skip_ident_tail(bs, i + 1, end_lim);
-    } else if is_ascii_alpha(b) || b == 95 {
+    } else if is_ascii_alpha(b) || b == PS_UNDERSCORE {
       start = i;
       end = skip_ident_tail(bs, i + 1, end_lim);
       ident = str_from_bytes(bs.slice(start, end)) else #badEncoding -> "";

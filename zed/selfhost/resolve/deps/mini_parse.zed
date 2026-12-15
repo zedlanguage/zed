@@ -35,6 +35,22 @@ import resolve.deps.text.{str_byte, str_slice_bytes};
 
 import span.types.{BytePos, FileId, span_new};
 
+local MP_SPACE = 32;
+
+local MP_BANG = 33;
+
+local MP_DOT = 46;
+
+local MP_LT = 60;
+
+local MP_EQ = 61;
+
+local MP_GT = 62;
+
+local MP_AT = 64;
+
+local MP_IMPORT_DECL_STRIDE = 4;
+
 /// Output of parsing a Zed source file into an `AstArena`.
 ///
 /// ## Fields
@@ -54,13 +70,17 @@ struct MiniParseOutput { arena: AstArena, top_decls: [int], errors: [MiniSyntaxE
 /// `true` for a stand-alone `=`.
 local is_body_eq(source: Utf8String, t: MiniTok) -> bool {
   // Byte before the `=`, or a space (32) at the start of the text.
-  before = if t.start > 0 then str_byte(source, t.start - 1) else 32;
+  before = if t.start > 0 then str_byte(source, t.start - 1) else MP_SPACE;
   // Byte after the `=`, or a space (32) at the end of the text.
-  after = if t.end < source.byte_len then str_byte(source, t.end) else 32;
+  after = if t.end < source.byte_len then str_byte(source, t.end) else MP_SPACE;
   // `=` (61), `!` (33), `<` (60), `>` (62), and `.` (46) glue to a following `=`.
-  glued_before = before == 61 || before == 33 || before == 60 || before == 62 || before == 46;
+  glued_before = before == MP_EQ
+    || before == MP_BANG
+    || before == MP_LT
+    || before == MP_GT
+    || before == MP_DOT;
   // `=` (61) and `>` (62) glue to a preceding `=`.
-  !glued_before && after != 61 && after != 62
+  !glued_before && after != MP_EQ && after != MP_GT
 }
 
 /// Skips one top-level declaration that starts at token [start].
@@ -143,7 +163,7 @@ local skip_non_decl(source: Utf8String, toks: [MiniTok], idx: int) -> int {
   t0 = tok_at(toks, idx);
   is_semi = match t0.kind { #tokSemi -> true, _ -> false };
   // `@` is byte 64; the attribute name follows it, then an optional argument list.
-  is_attr = t0.start < source.byte_len && str_byte(source, t0.start) == 64;
+  is_attr = t0.start < source.byte_len && str_byte(source, t0.start) == MP_AT;
   is_args = match tok_at(toks, idx + 2).kind { #tokLParen -> true, _ -> false };
   if is_semi { idx + 1 } else if is_attr && is_args {
     // Walk the balanced `(...)` argument list that starts at `idx + 2`.
@@ -223,7 +243,7 @@ local parse_manifest_eq_item(
     er = ast_push_expr(arena, vexpr, vsp);
     bind = AstDeclBind(local_kw: false, targets: [#bindName(ir0[1])], ty: -1, value: er[1]);
     dr = ast_push_decl(er[0], #declBind(bind), dsp);
-    (idx + 4, ir1[0], dr[0], decls.push(dr[1]), errs)
+    (idx + MP_IMPORT_DECL_STRIDE, ir1[0], dr[0], decls.push(dr[1]), errs)
   }
 }
 

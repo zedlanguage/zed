@@ -22,6 +22,10 @@ import resolve.pins_model.{
 
 import span.types.{BytePos, FileId, Span, span_new, span_synthetic};
 
+local PINS_LF = 10;
+
+local PINS_SPACE = 32;
+
 /// Creates an empty `PinFile`.
 ///
 /// ## Returns
@@ -109,7 +113,7 @@ local parse_pin_line(
       errors.push(#pinErrMalformed(line_no, line_span, "blank lines are not permitted in `zed.pins`")),
     )
   } else {
-    parts = str_split_byte(line, 32);
+    parts = str_split_byte(line, PINS_SPACE);
     if parts.len != 3 { (seen, entries, errors.push(#pinErrMalformed(line_no, line_span, fmt_msg))) } else {
       kind_raw = parts[0] else #outOfBounds -> "";
       hex_raw = parts[1] else #outOfBounds -> "";
@@ -161,7 +165,7 @@ local parse_pin_line(
 /// ## Returns
 /// `#pinsOk(PinFile)` or `#pinsErr([PinParseError])`.
 pin_file_parse(file_id: FileId, text: Utf8String) -> #pinsOk(PinFile) | #pinsErr([PinParseError]) {
-  lines = str_split_byte(text, 10);
+  lines = str_split_byte(text, PINS_LF);
   total = lines.len;
   // Parse the file line by line; `seen` maps each `(kind, key)` to its first line to detect duplicates.
   st = loop idx {

@@ -16,6 +16,8 @@ import resolve.prelude_names.{embedded_prelude_export_names};
 
 import span.types.{span_synthetic};
 
+local embedded_prelude_dep_masks() -> [int] = [1, 2, 4, 12, 28, 98, 98, 128];
+
 /// First half of sorted public embedded prelude unary functions (`alg_abs..=hex_nibble_upper`).
 local embedded_prelude_unary_funcs_p1() -> [Utf8String] = [
   "alg_abs",
@@ -410,7 +412,7 @@ embedded_prelude_unit_exports() -> [[Utf8String]] = [
 ];
 
 /// Conservative transitive dependency bitmask for each embedded prelude unit `0..=7`.
-embedded_prelude_unit_dep_masks() -> [int] = [1, 2, 4, 12, 28, 98, 98, 128];
+embedded_prelude_unit_dep_masks() -> [int] = embedded_prelude_dep_masks();
 
 /// Returns `true` when [name] is a public export of the embedded standard prelude.
 is_embedded_prelude_export(name: Utf8String) -> bool = binary_search_str_contains(

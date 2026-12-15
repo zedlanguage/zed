@@ -28,6 +28,42 @@ import zir.intrinsics.{
 
 import zir.ir_ids.{FuncId};
 
+/// UTF-8 single-byte ASCII upper bound (`0x80`).
+local UTF8_ASCII_LIMIT = 128;
+
+/// UTF-8 two-byte lead upper bound (`0xE0`).
+local UTF8_2B_LIMIT = 224;
+
+/// UTF-8 three-byte lead upper bound (`0xF0`).
+local UTF8_3B_LIMIT = 240;
+
+/// UTF-8 two-byte lead payload mask (`0x1F`).
+local UTF8_2B_MASK = 31;
+
+/// UTF-8 three-byte lead payload mask (`0x0F`).
+local UTF8_3B_MASK = 15;
+
+/// UTF-8 four-byte lead payload mask (`0x07`).
+local UTF8_4B_MASK = 7;
+
+/// UTF-8 continuation payload mask (`0x3F`).
+local UTF8_CONT_MASK = 63;
+
+/// UTF-8 continuation header mask (`0xC0`).
+local UTF8_CONT_TAG_MASK = 192;
+
+/// UTF-8 continuation header value (`0x80`).
+local UTF8_CONT_TAG = 128;
+
+/// UTF-8 1-continuation multiplier (`2^6`).
+local UTF8_SHIFT_1 = 64;
+
+/// UTF-8 2-continuation multiplier (`2^12`).
+local UTF8_SHIFT_2 = 4096;
+
+/// UTF-8 3-continuation multiplier (`2^18`).
+local UTF8_SHIFT_3 = 262144;
+
 /// Target ISA family for exhaustive intrinsic lowering and `--cpu-tiers` dispatch.
 ///
 /// ## Variants
@@ -115,17 +151,7 @@ cpu_tier_baseline(arch: TargetArch) -> CpuTierSpec {
 /// `true` for U+0009..U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F,
 /// and U+3000.
 local is_unicode_ws(cp: int) -> bool {
-  cp >= 9 && cp <= 13
-    || cp == 32
-    || cp == 133
-    || cp == 160
-    || cp == 5760
-    || cp >= 8192 && cp <= 8202
-    || cp == 8232
-    || cp == 8233
-    || cp == 8239
-    || cp == 8287
-    || cp == 12288
+  cp is int[9..=13, 32, 133, 160, 5760, 8192..=8202, 8232, 8233, 8239, 8287, 12288]
 }
 
 /// Decodes the UTF-8 scalar starting at byte [pos] of [s].
@@ -139,12 +165,14 @@ local is_unicode_ws(cp: int) -> bool {
 local utf8_decode_at(s: Utf8String, pos: int) -> (int, int) {
   b0 = s.byte_at(pos) else #outOfBounds -> 0;
   // Continuation bytes contribute their low 6 bits each.
-  c1 = bitAnd(s.byte_at(pos + 1) else #outOfBounds -> 0, 63);
-  c2 = bitAnd(s.byte_at(pos + 2) else #outOfBounds -> 0, 63);
-  c3 = bitAnd(s.byte_at(pos + 3) else #outOfBounds -> 0, 63);
-  if b0 < 128 { (b0, 1) } else if b0 < 224 { (bitAnd(b0, 31) * 64 + c1, 2) } else if b0 < 240 {
-    (bitAnd(b0, 15) * 4096 + c1 * 64 + c2, 3)
-  } else { (bitAnd(b0, 7) * 262144 + c1 * 4096 + c2 * 64 + c3, 4) }
+  c1 = bitAnd(s.byte_at(pos + 1) else #outOfBounds -> 0, UTF8_CONT_MASK);
+  c2 = bitAnd(s.byte_at(pos + 2) else #outOfBounds -> 0, UTF8_CONT_MASK);
+  c3 = bitAnd(s.byte_at(pos + 3) else #outOfBounds -> 0, UTF8_CONT_MASK);
+  if b0 < UTF8_ASCII_LIMIT { (b0, 1) } else if b0 < UTF8_2B_LIMIT {
+    (bitAnd(b0, UTF8_2B_MASK) * UTF8_SHIFT_1 + c1, 2)
+  } else if b0 < UTF8_3B_LIMIT {
+    (bitAnd(b0, UTF8_3B_MASK) * UTF8_SHIFT_2 + c1 * UTF8_SHIFT_1 + c2, 3)
+  } else { (bitAnd(b0, UTF8_4B_MASK) * UTF8_SHIFT_3 + c1 * UTF8_SHIFT_2 + c2 * UTF8_SHIFT_1 + c3, 4) }
 }
 
 /// Strips leading and trailing Unicode whitespace from [s], exactly as Rust `str::trim` does.
@@ -174,7 +202,7 @@ local trim_unicode(s: Utf8String) -> Utf8String {
     // Step back over continuation bytes (top two bits `10`) to the lead byte of the last scalar.
     lead = loop {
       initial .k = end - 1;
-      while k > lo && bitAnd(s.byte_at(k) else #outOfBounds -> 0, 192) == 128;
+      while k > lo && bitAnd(s.byte_at(k) else #outOfBounds -> 0, UTF8_CONT_TAG_MASK) == UTF8_CONT_TAG;
       k' = k - 1;
     }.k;
     (cp, _w) = utf8_decode_at(s, lead);

@@ -4,8 +4,14 @@
 
 import hash.digest.{Digest, digest_zero};
 
+local pit_magic_bytes() -> [int] = [90, 69, 68, 80, 82, 69, 76, 49];
+
+local PIT_FLAG_PUB_STRUCT = 4;
+
+local PIT_FLAG_UNARY_FUNC = 8;
+
 /// Eight-byte magic header (`"ZEDPREL1"`) framing serialized `PreludeInterface` binaries.
-prelude_interface_magic() -> [int] = [90, 69, 68, 80, 82, 69, 76, 49];
+prelude_interface_magic() -> [int] = pit_magic_bytes();
 
 /// Supported binary format version (`1`) for `PreludeInterface` serialization.
 prelude_interface_version() -> int = 1;
@@ -119,10 +125,10 @@ flag_pub_value() -> int = 1;
 flag_pub_type() -> int = 2;
 
 /// Bitmask flag marking a public struct export in [ExportMeta].
-flag_pub_struct() -> int = 4;
+flag_pub_struct() -> int = PIT_FLAG_PUB_STRUCT;
 
 /// Bitmask flag marking a unary-callable UFCS public function in [ExportMeta].
-flag_unary_func() -> int = 8;
+flag_unary_func() -> int = PIT_FLAG_UNARY_FUNC;
 
 /// Sets bitmask [flag] on every symbol name listed in [names] within [lookup].
 local mark_flags(lookup: Map(Utf8String, ExportMeta), names: [Utf8String], flag: int) -> Map(

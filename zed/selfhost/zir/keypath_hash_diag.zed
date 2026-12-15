@@ -19,17 +19,143 @@ import zir.bytes.{str_to_byte_list};
 
 import num.int.{int_to_zed};
 
+/// Bit width of one 64-bit word.
+local WORD_BITS = 64;
+
+/// Decimal radix base.
+local DEC_BASE = 10;
+
+/// Maximum single decimal digit (`9`).
+local MAX_DEC_DIGIT = 9;
+
+/// Bit width of one hex nibble.
+local NIBBLE_BITS = 4;
+
+/// Bitmask for one hex nibble (`0x0F`).
+local NIBBLE_MASK = 15;
+
+/// Bitmask for one unsigned byte (`0xFF`).
+local BYTE_MASK = 255;
+
+/// Rational numerator for `log10(2)` approximation (`30103 / 100000`).
+local LOG10_2_NUM = 30103;
+
+/// Rational denominator for `log10(2)` approximation.
+local LOG10_2_DEN = 100000;
+
+/// IEEE-754 binary64 significand fraction bit width.
+local F64_FRAC_BITS = 52;
+
+/// IEEE-754 binary64 maximum biased exponent (`0x7FF`).
+local F64_EXP_MAX = 2047;
+
+/// IEEE-754 binary64 sign bit shift.
+local F64_SIGN_SHIFT = 63;
+
+/// IEEE-754 binary64 subnormal base-2 exponent.
+local F64_SUBNORMAL_EXP = -1074;
+
+/// IEEE-754 binary64 normal exponent offset (`bias + frac_bits`).
+local F64_EXP_OFFSET = 1075;
+
+/// IEEE-754 binary32 significand fraction bit width.
+local F32_FRAC_BITS = 23;
+
+/// IEEE-754 binary32 maximum biased exponent (`0xFF`).
+local F32_EXP_MAX = 255;
+
+/// IEEE-754 binary32 fraction mask (`0x7FFFFF`).
+local F32_FRAC_MASK = 8388607;
+
+/// IEEE-754 binary32 implicit leading bit (`1 << 23`).
+local F32_IMPLICIT_BIT = 8388608;
+
+/// IEEE-754 binary32 sign bit shift.
+local F32_SIGN_SHIFT = 31;
+
+/// IEEE-754 binary32 subnormal base-2 exponent.
+local F32_SUBNORMAL_EXP = -149;
+
+/// IEEE-754 binary32 normal exponent offset (`bias + frac_bits`).
+local F32_EXP_OFFSET = 150;
+
+/// UTF-8 single-byte ASCII upper bound (`0x80`).
+local UTF8_ASCII_LIMIT = 128;
+
+/// UTF-8 two-byte lead upper bound (`0xE0`).
+local UTF8_2B_LIMIT = 224;
+
+/// UTF-8 three-byte lead upper bound (`0xF0`).
+local UTF8_3B_LIMIT = 240;
+
+/// UTF-8 two-byte lead payload mask (`0x1F`).
+local UTF8_2B_MASK = 31;
+
+/// UTF-8 three-byte lead payload mask (`0x0F`).
+local UTF8_3B_MASK = 15;
+
+/// UTF-8 four-byte lead payload mask (`0x07`).
+local UTF8_4B_MASK = 7;
+
+/// UTF-8 continuation payload mask (`0x3F`).
+local UTF8_CONT_MASK = 63;
+
+/// UTF-8 continuation payload bit width.
+local UTF8_CONT_BITS = 6;
+
+/// ASCII horizontal tab (`0x09`).
+local ASCII_TAB = 9;
+
+/// ASCII line feed (`0x0A`).
+local ASCII_LF = 10;
+
+/// ASCII carriage return (`0x0D`).
+local ASCII_CR = 13;
+
+/// ASCII space (`0x20`).
+local ASCII_SPACE = 32;
+
+/// ASCII double quote (`"`).
+local ASCII_QUOTE = 34;
+
+/// ASCII digit `'0'`.
+local ASCII_ZERO = 48;
+
+/// Offset for lowercase hex letters (`'a' - 10`).
+local ASCII_HEX_ALPHA_BASE = 87;
+
+/// ASCII backslash (`\`).
+local ASCII_BSLASH = 92;
+
+/// ASCII DEL control byte (`0x7F`).
+local ASCII_DEL = 127;
+
+/// Start of Unicode C1 control block (`U+0080`).
+local C1_CTRL_LO = 128;
+
+/// End of Unicode C1 control block (`U+009F`).
+local C1_CTRL_HI = 159;
+
+/// Highest scalar below UTF-16 surrogates (`U+D7FF`).
+local UNICODE_SURROGATE_LO = 55295;
+
+/// Lowest scalar above UTF-16 surrogates (`U+E000`).
+local UNICODE_SURROGATE_HI = 57344;
+
+/// Maximum Unicode scalar value (`U+10FFFF`).
+local UNICODE_MAX_SCALAR = 1114111;
+
 /// Returns the binary bit length of `|n|` (`0` when `n == 0`).
 local diag_bit_len(n: int) -> int {
   mag = if n < 0 then -n else n;
   if mag == 0 { 0 } else {
-    w64 = shl(1, 64);
+    w64 = shl(1, WORD_BITS);
     chunk = loop {
       initial .rem = mag;
       initial .bits = 0;
       while rem >= w64;
-      rem' = shr(rem, 64);
-      bits' = bits + 64;
+      rem' = shr(rem, WORD_BITS);
+      bits' = bits + WORD_BITS;
     };
     loop {
       initial cur = chunk.rem;
@@ -44,7 +170,7 @@ local diag_bit_len(n: int) -> int {
 /// Computes `10 ^ exp` for non-negative [exp] via binary exponentiation.
 local pow10(exp: int) -> int {
   loop {
-    initial b = 10;
+    initial b = DEC_BASE;
     initial e = if exp < 0 then 0 else exp;
     initial .acc = 1;
     while e > 0;
@@ -67,14 +193,14 @@ local repeat_zero_chars(count: int) -> Utf8String {
 
 /// Formats a single hex nibble (`0..=15`) as a lowercase ASCII hex digit.
 local hex_nibble(n: int) -> Utf8String {
-  c = bitAnd(n, 15);
-  from_codepoint(if c < 10 then 48 + c else 87 + c)
+  c = bitAnd(n, NIBBLE_MASK);
+  from_codepoint(if c < DEC_BASE then ASCII_ZERO + c else ASCII_HEX_ALPHA_BASE + c)
 }
 
 /// Formats a single decimal digit (`0..=9`) as an ASCII character.
 local dec_digit_char(d: int) -> Utf8String {
-  c = bitAnd(d, 15);
-  from_codepoint(48 + (if c > 9 then 0 else c))
+  c = bitAnd(d, NIBBLE_MASK);
+  from_codepoint(ASCII_ZERO + (if c > MAX_DEC_DIGIT then 0 else c))
 }
 
 /// Formats a non-negative integer [n] in lowercase hexadecimal without leading zeros.
@@ -84,8 +210,8 @@ local uint_to_hex(n: int) -> Utf8String {
       initial cur = n;
       initial .out: [int] = [];
       while cur > 0;
-      out' = out.push(bitAnd(cur, 15));
-      cur' = shr(cur, 4);
+      out' = out.push(bitAnd(cur, NIBBLE_MASK));
+      cur' = shr(cur, NIBBLE_BITS);
     }.out;
     len = nibs.len;
     loop i {
@@ -107,7 +233,7 @@ local dragon4_scale(mant: int, e2: int, unequal: bool, even: bool) -> D4State {
     }
   } else if unequal { (mant * 4, shl(1, 2 - e2), 2, 1) } else { (mant * 2, shl(1, 1 - e2), 1, 1) };
   // Initial estimate `k0 ~ floor(log10(r0 / s0))`, then bracket `r + mp` vs `s`.
-  k0 = (diag_bit_len(r0) - diag_bit_len(s0)) * 30103 div 100000;
+  k0 = (diag_bit_len(r0) - diag_bit_len(s0)) * LOG10_2_NUM div LOG10_2_DEN;
   (r1, s1, mp1, mm1) = if k0 > 0 { (r0, s0 * pow10(k0), mp0, mm0) } else if k0 < 0 {
     p10 = pow10(-k0);
     (r0 * p10, s0, mp0 * p10, mm0 * p10)
@@ -116,7 +242,7 @@ local dragon4_scale(mant: int, e2: int, unequal: bool, even: bool) -> D4State {
     initial .s = s1;
     initial .k = k0;
     while if even then r1 + mp1 >= s else r1 + mp1 > s;
-    s' = s * 10;
+    s' = s * DEC_BASE;
     k' = k + 1;
   };
   sc = loop {
@@ -124,10 +250,10 @@ local dragon4_scale(mant: int, e2: int, unequal: bool, even: bool) -> D4State {
     initial .mp = mp1;
     initial .mm = mm1;
     initial .k = up.k;
-    while if even then (r + mp) * 10 < up.s else (r + mp) * 10 <= up.s;
-    r' = r * 10;
-    mp' = mp * 10;
-    mm' = mm * 10;
+    while if even then (r + mp) * DEC_BASE < up.s else (r + mp) * DEC_BASE <= up.s;
+    r' = r * DEC_BASE;
+    mp' = mp * DEC_BASE;
+    mm' = mm * DEC_BASE;
     k' = k - 1;
   };
   D4State(r: sc.r, s: up.s, mp: sc.mp, mm: sc.mm, k: sc.k)
@@ -143,11 +269,11 @@ local dragon4_extract(st: D4State, even: bool) -> Utf8String {
     initial .out = "";
     initial done = false;
     while !done;
-    r10 = r * 10;
+    r10 = r * DEC_BASE;
     q = r10 div s_fin else #divByZero -> 0;
     rem = r10 mod s_fin else #divByZero -> 0;
-    mp10 = mp * 10;
-    mm10 = mm * 10;
+    mp10 = mp * DEC_BASE;
+    mm10 = mm * DEC_BASE;
     low = if even then rem <= mm10 else rem < mm10;
     high = if even then rem + mp10 >= s_fin else rem + mp10 > s_fin;
     if !low && !high {
@@ -177,13 +303,15 @@ local format_d4_decimal(neg: bool, digs: Utf8String, k: int) -> Utf8String {
 /// Formats [f] identically to Rust `f64::Display`.
 local format_f64_diag(f: CanonF64) -> Utf8String {
   u = f.bits;
-  raw_exp = bitAnd(shr(u, 52), 2047);
-  raw_frac = bitAnd(u, shl(1, 52) - 1);
-  neg = shr(u, 63) != 0;
-  if raw_exp == 2047 && raw_frac != 0 { "NaN" } else if raw_exp == 2047 {
+  raw_exp = bitAnd(shr(u, F64_FRAC_BITS), F64_EXP_MAX);
+  raw_frac = bitAnd(u, shl(1, F64_FRAC_BITS) - 1);
+  neg = shr(u, F64_SIGN_SHIFT) != 0;
+  if raw_exp == F64_EXP_MAX && raw_frac != 0 { "NaN" } else if raw_exp == F64_EXP_MAX {
     if neg then "-inf" else "inf"
   } else if raw_exp == 0 && raw_frac == 0 { if neg then "-0" else "0" } else {
-    (mant, e2) = if raw_exp == 0 { (raw_frac, -1074) } else { (shl(1, 52) + raw_frac, raw_exp - 1075) };
+    (mant, e2) = if raw_exp == 0 { (raw_frac, F64_SUBNORMAL_EXP) } else {
+      (shl(1, F64_FRAC_BITS) + raw_frac, raw_exp - F64_EXP_OFFSET)
+    };
     even = bitAnd(mant, 1) == 0;
     unequal = raw_frac == 0 && raw_exp > 1;
     st = dragon4_scale(mant, e2, unequal, even);
@@ -194,13 +322,15 @@ local format_f64_diag(f: CanonF64) -> Utf8String {
 /// Formats [f] identically to Rust `format!("{}f32", f.get())`.
 local format_f32_diag(f: CanonF32) -> Utf8String {
   u = f.bits;
-  raw_exp = bitAnd(shr(u, 23), 255);
-  raw_frac = bitAnd(u, 8388607);
-  neg = shr(u, 31) != 0;
-  body = if raw_exp == 255 && raw_frac != 0 { "NaN" } else if raw_exp == 255 {
+  raw_exp = bitAnd(shr(u, F32_FRAC_BITS), F32_EXP_MAX);
+  raw_frac = bitAnd(u, F32_FRAC_MASK);
+  neg = shr(u, F32_SIGN_SHIFT) != 0;
+  body = if raw_exp == F32_EXP_MAX && raw_frac != 0 { "NaN" } else if raw_exp == F32_EXP_MAX {
     if neg then "-inf" else "inf"
   } else if raw_exp == 0 && raw_frac == 0 { if neg then "-0" else "0" } else {
-    (mant, e2) = if raw_exp == 0 { (raw_frac, -149) } else { (8388608 + raw_frac, raw_exp - 150) };
+    (mant, e2) = if raw_exp == 0 { (raw_frac, F32_SUBNORMAL_EXP) } else {
+      (F32_IMPLICIT_BIT + raw_frac, raw_exp - F32_EXP_OFFSET)
+    };
     even = bitAnd(mant, 1) == 0;
     unequal = raw_frac == 0 && raw_exp > 1;
     st = dragon4_scale(mant, e2, unequal, even);
@@ -212,19 +342,19 @@ local format_f32_diag(f: CanonF32) -> Utf8String {
 /// Decodes one UTF-8 scalar from [bs] starting at [pos], returning `(next_pos, cp)`.
 local next_utf8_cp(bs: [int], pos: int) -> (int, int) {
   n = bs.len;
-  b0 = bitAnd(bs[pos] else #outOfBounds -> 0, 255);
-  if b0 < 128 { (pos + 1, b0) } else if b0 < 224 && pos + 1 < n {
-    b1 = bitAnd(bs[pos + 1] else #outOfBounds -> 0, 63);
-    (pos + 2, shl(bitAnd(b0, 31), 6) + b1)
-  } else if b0 < 240 && pos + 2 < n {
-    b1 = bitAnd(bs[pos + 1] else #outOfBounds -> 0, 63);
-    b2 = bitAnd(bs[pos + 2] else #outOfBounds -> 0, 63);
-    (pos + 3, shl(bitAnd(b0, 15), 12) + shl(b1, 6) + b2)
+  b0 = bitAnd(bs[pos] else #outOfBounds -> 0, BYTE_MASK);
+  if b0 < UTF8_ASCII_LIMIT { (pos + 1, b0) } else if b0 < UTF8_2B_LIMIT && pos + 1 < n {
+    b1 = bitAnd(bs[pos + 1] else #outOfBounds -> 0, UTF8_CONT_MASK);
+    (pos + 2, shl(bitAnd(b0, UTF8_2B_MASK), UTF8_CONT_BITS) + b1)
+  } else if b0 < UTF8_3B_LIMIT && pos + 2 < n {
+    b1 = bitAnd(bs[pos + 1] else #outOfBounds -> 0, UTF8_CONT_MASK);
+    b2 = bitAnd(bs[pos + 2] else #outOfBounds -> 0, UTF8_CONT_MASK);
+    (pos + 3, shl(bitAnd(b0, UTF8_3B_MASK), 12) + shl(b1, UTF8_CONT_BITS) + b2)
   } else if pos + 3 < n {
-    b1 = bitAnd(bs[pos + 1] else #outOfBounds -> 0, 63);
-    b2 = bitAnd(bs[pos + 2] else #outOfBounds -> 0, 63);
-    b3 = bitAnd(bs[pos + 3] else #outOfBounds -> 0, 63);
-    (pos + 4, shl(bitAnd(b0, 7), 18) + shl(b1, 12) + shl(b2, 6) + b3)
+    b1 = bitAnd(bs[pos + 1] else #outOfBounds -> 0, UTF8_CONT_MASK);
+    b2 = bitAnd(bs[pos + 2] else #outOfBounds -> 0, UTF8_CONT_MASK);
+    b3 = bitAnd(bs[pos + 3] else #outOfBounds -> 0, UTF8_CONT_MASK);
+    (pos + 4, shl(bitAnd(b0, UTF8_4B_MASK), 18) + shl(b1, 12) + shl(b2, UTF8_CONT_BITS) + b3)
   } else { (n, 0) }
 }
 
@@ -236,12 +366,16 @@ local format_str_debug(text: Utf8String) -> Utf8String {
     initial .out = "\"";
     while pos < bs.len;
     (nxt, cp) = next_utf8_cp(bs, pos);
-    piece = if cp == 92 { "\\\\" } else if cp == 34 { "\\\"" } else if cp == 9 { "\\t" } else if cp == 13 {
-      "\\r"
-    } else if cp == 10 { "\\n" } else if cp == 0 { "\\0" } else if cp < 32
-      || cp == 127
-      || cp >= 128 && cp <= 159 { "\\u{" ++ uint_to_hex(cp) ++ "}" } else if cp >= 32 && cp <= 55295
-      || cp >= 57344 && cp <= 1114111 { from_codepoint(cp) } else { "\\u{" ++ uint_to_hex(cp) ++ "}" };
+    piece = if cp == ASCII_BSLASH { "\\\\" } else if cp == ASCII_QUOTE { "\\\"" } else if cp == ASCII_TAB {
+      "\\t"
+    } else if cp == ASCII_CR { "\\r" } else if cp == ASCII_LF { "\\n" } else if cp == 0 { "\\0" } else if cp
+      < ASCII_SPACE
+      || cp == ASCII_DEL
+      || cp >= C1_CTRL_LO && cp <= C1_CTRL_HI { "\\u{" ++ uint_to_hex(cp) ++ "}" } else if cp >= ASCII_SPACE
+      && cp <= UNICODE_SURROGATE_LO
+      || cp >= UNICODE_SURROGATE_HI && cp <= UNICODE_MAX_SCALAR { from_codepoint(cp) } else {
+      "\\u{" ++ uint_to_hex(cp) ++ "}"
+    };
     pos' = nxt;
     out' = out ++ piece;
   }.out;
@@ -253,8 +387,8 @@ local format_bytes_diag(bs: [int]) -> Utf8String {
   loop i {
     initial .out = "#x";
     while i < bs.len;
-    b = bitAnd(bs[i] else #outOfBounds -> 0, 255);
-    out' = out ++ hex_nibble(shr(b, 4)) ++ hex_nibble(bitAnd(b, 15));
+    b = bitAnd(bs[i] else #outOfBounds -> 0, BYTE_MASK);
+    out' = out ++ hex_nibble(shr(b, NIBBLE_BITS)) ++ hex_nibble(bitAnd(b, NIBBLE_MASK));
   }.out
 }
 

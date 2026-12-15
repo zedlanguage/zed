@@ -46,6 +46,20 @@ import resolve.export_hash_stmt.{hash_step_stmt};
 
 import resolve.export_hash_ty.{hash_step_type, hash_struct_decl};
 
+local TAG_DECL_TYPE = 0x05;
+
+local TAG_DECL_FN = 0x07;
+
+local TAG_DECL_SIG = 0x08;
+
+local TAG_DECL_PUSH = 0x09;
+
+local TAG_PARAM_FREE = 0x20;
+
+local TAG_PARAM_BOUND = 0x21;
+
+local TAG_PARAM_WILD = 0xA0;
+
 /// Mutable state threaded through the iterative [hash_decl_alpha] worklist loop.
 ///
 /// ## Fields
@@ -197,7 +211,7 @@ local hash_step_non_callable_decl(
   work: [HashWork],
 ) -> (AlphaScope, FramedHasher, [HashWork]) = match decl {
   #declTypeAlias(d) -> {
-    h0 = h.write_tag(0x05);
+    h0 = h.write_tag(TAG_DECL_TYPE);
     h1 = if include_name { h0.write_str(interner_resolve_or_empty(interner, d.name)) } else { h0 };
     ta0 = alpha_push_scope(ty_alpha);
     w0 = push_hw(work, #hwPopTypeScope);
@@ -209,7 +223,7 @@ local hash_step_non_callable_decl(
     (ty_alpha, r[0], r[1])
   },
   #declSignature(d) -> {
-    h0 = h.write_tag(0x07);
+    h0 = h.write_tag(TAG_DECL_FN);
     h1 = if include_name { h0.write_str(interner_resolve_or_empty(interner, d.name)) } else { h0 };
     (ty_alpha, h1, push_hw(work, #hwType(d.ty)))
   },
@@ -238,7 +252,7 @@ local hash_indexed_def_decl(
 ) -> (FramedHasher, [HashWork]) {
   // Tag 0x08 matches the Rust `Decl::IndexedDef` discriminant byte.
   hash_indexed_def(
-    0x08,
+    TAG_DECL_SIG,
     d.local_kw,
     d.name,
     d.keys,
@@ -325,7 +339,7 @@ local hash_step_decl(
         (r[0], alpha, ty_alpha, r[1])
       },
       #declPush(d) -> {
-        r = hash_push(0x09, d.target, d.value, interner, local_env, alpha, h0, work);
+        r = hash_push(TAG_DECL_PUSH, d.target, d.value, interner, local_env, alpha, h0, work);
         (r[0], alpha, ty_alpha, r[1])
       },
       other -> {
@@ -368,13 +382,13 @@ local step_hash_work(
 ) -> DeclHashState = match item {
   #hwBindLocal(sym) -> {
     b = alpha_bind(st.alpha, sym);
-    st with { alpha = b[0], h = st.h.write_tag(0xA0).write_u32(b[1]) }
+    st with { alpha = b[0], h = st.h.write_tag(TAG_PARAM_WILD).write_u32(b[1]) }
   },
   #hwBindParam(bp) -> {
     b = alpha_bind(st.alpha, bp.name);
     nh = if bp.public_name {
-      st.h.write_tag(0x20).write_str(interner_resolve_or_empty(interner, bp.name))
-    } else { st.h.write_tag(0x21).write_u32(b[1]) };
+      st.h.write_tag(TAG_PARAM_FREE).write_str(interner_resolve_or_empty(interner, bp.name))
+    } else { st.h.write_tag(TAG_PARAM_BOUND).write_u32(b[1]) };
     st with { alpha = b[0], h = nh }
   },
   #hwNameRef(sym) -> st with { h = hash_ident_ref(sym, interner, local_env, st.alpha, st.h) },

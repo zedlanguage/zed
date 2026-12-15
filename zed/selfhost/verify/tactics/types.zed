@@ -11,6 +11,33 @@ import verify.linear.{FarkasCert};
 
 import verify.proof_replay.types.{ReplayError};
 
+/// Named constant `OMEGA_DEFAULT_MAX_STEPS`.
+local OMEGA_DEFAULT_MAX_STEPS = 16384;
+
+/// Named constant `OMEGA_DEFAULT_MAX_ROWS`.
+local OMEGA_DEFAULT_MAX_ROWS = 8192;
+
+/// Named constant `OMEGA_DEFAULT_MAX_COEFF_BITS`.
+local OMEGA_DEFAULT_MAX_COEFF_BITS = 256;
+
+/// Named constant `OMEGA_DEFAULT_MAX_BOX_SAMPLES`.
+local OMEGA_DEFAULT_MAX_BOX_SAMPLES = 512;
+
+/// Named constant `OMEGA_CUSTOM_BOX_SAMPLES`.
+local OMEGA_CUSTOM_BOX_SAMPLES = 64;
+
+/// Named constant `BILIN_TOOM3_MULS`.
+local BILIN_TOOM3_MULS = 5;
+
+/// Named constant `BILIN_STRASSEN_MULS`.
+local BILIN_STRASSEN_MULS = 7;
+
+/// Named constant `BILIN_DEGROOTE_QUAT_MULS`.
+local BILIN_DEGROOTE_QUAT_MULS = 8;
+
+/// Named constant `BILIN_TOOM3_DENOM`.
+local BILIN_TOOM3_DENOM = 6;
+
 /// Deterministic zero-wall-clock resource limits guarding the Omega/Presburger tactic.
 ///
 /// ## Fields
@@ -25,10 +52,10 @@ struct OmegaWorkBudget { max_steps: int, max_rows: int, max_coeff_bits: int, max
 /// ## Returns
 /// Default [OmegaWorkBudget] (`16384` steps, `8192` rows, `256` bits, `512` samples).
 omega_work_budget_default() -> OmegaWorkBudget = OmegaWorkBudget(
-  max_steps: 16384,
-  max_rows: 8192,
-  max_coeff_bits: 256,
-  max_box_samples: 512,
+  max_steps: OMEGA_DEFAULT_MAX_STEPS,
+  max_rows: OMEGA_DEFAULT_MAX_ROWS,
+  max_coeff_bits: OMEGA_DEFAULT_MAX_COEFF_BITS,
+  max_box_samples: OMEGA_DEFAULT_MAX_BOX_SAMPLES,
 );
 
 /// Constructs a strict custom [OmegaWorkBudget] for bounded or adversarial runs.
@@ -44,7 +71,12 @@ omega_work_budget_strict(
   max_steps: int,
   max_rows: int,
   max_coeff_bits: int,
-) -> OmegaWorkBudget = OmegaWorkBudget(max_steps:, max_rows:, max_coeff_bits:, max_box_samples: 64);
+) -> OmegaWorkBudget = OmegaWorkBudget(
+  max_steps:,
+  max_rows:,
+  max_coeff_bits:,
+  max_box_samples: OMEGA_CUSTOM_BOX_SAMPLES,
+);
 
 /// Fail-closed refusal reasons returned when Omega/Presburger cannot certify or refute.
 ///
@@ -119,9 +151,9 @@ bilinear_catalog_name(kind: BilinearCatalogKind) -> Utf8String = match kind {
 bilinear_catalog_expected_rank(kind: BilinearCatalogKind) -> int = match kind {
   #gaussComplex3Mul -> 3,
   #karatsuba2Limb -> 3,
-  #toomCook3Way -> 5,
-  #strassenWinograd2x2 -> 7,
-  #deGrooteQuat8Mul -> 8,
+  #toomCook3Way -> BILIN_TOOM3_MULS,
+  #strassenWinograd2x2 -> BILIN_STRASSEN_MULS,
+  #deGrooteQuat8Mul -> BILIN_DEGROOTE_QUAT_MULS,
 };
 
 /// Returns the expected verified positive scale denominator `D` for [kind].
@@ -136,7 +168,7 @@ bilinear_catalog_expected_scale_denom(kind: BilinearCatalogKind) -> int = match 
   #karatsuba2Limb -> 1,
   #strassenWinograd2x2 -> 1,
   #deGrooteQuat8Mul -> 2,
-  #toomCook3Way -> 6,
+  #toomCook3Way -> BILIN_TOOM3_DENOM,
 };
 
 /// Returns the expected `RingScope` returned by `verify_bilinear_cert` for [kind].

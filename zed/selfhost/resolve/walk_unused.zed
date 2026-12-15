@@ -25,6 +25,8 @@ import resolve.walk_ctx.{WalkCtx, grow_ints};
 
 import span.types.{Span};
 
+local WU_UNDERSCORE = 95;
+
 /// Returns `true` when [sym] is explicitly exempt from unused checks via leading `_`.
 ///
 /// ## Params
@@ -35,7 +37,7 @@ import span.types.{Span};
 /// `true` iff the resolved string begins with ASCII `'_'` (`95`).
 is_underscore_exempt(interner: StringInterner, sym: SymId) -> bool = match interner_resolve(interner, sym) {
   #none -> false,
-  text -> str_starts_with_byte(text, 95),
+  text -> str_starts_with_byte(text, WU_UNDERSCORE),
 };
 
 /// Returns `true` when [id] is currently inside its own declaration body.

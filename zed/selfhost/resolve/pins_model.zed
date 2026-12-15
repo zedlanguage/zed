@@ -9,6 +9,16 @@ import resolve.deps.text.{is_ascii_alnum, is_ascii_digit, str_byte};
 
 import span.types.{Span, span_synthetic};
 
+local PM_DASH = 45;
+
+local PM_UNDERSCORE = 95;
+
+local PM_HEX_LOWER_A = 97;
+
+local PM_HEX_LOWER_F = 102;
+
+local PM_DIGEST_HEX_LEN = 64;
+
 /// Structured error returned when parsing a [PinKind] token fails.
 ///
 /// ## Fields
@@ -65,7 +75,7 @@ pin_kind_parse(raw: Utf8String) -> #pinKindOk(PinKind) | #pinKindErr(InvalidPinK
     initial .ok = true;
     while i < raw.byte_len && ok;
     b = str_byte(raw, i);
-    if !(is_ascii_alnum(b) || b == 95 || b == 45) {
+    if !(is_ascii_alnum(b) || b == PM_UNDERSCORE || b == PM_DASH) {
       ok' = false;
     };
   }.ok;
@@ -169,10 +179,10 @@ struct PinFile { entries: [PinEntry] }
 parse_strict_lowercase_hex(raw: Utf8String) -> #hexOk(Digest) | #hexErr {
   // Reject any byte outside `0-9a-f` before delegating to `digest_from_hex`, as Rust does.
   lower = loop i {
-    initial .ok = raw.byte_len == 64;
+    initial .ok = raw.byte_len == PM_DIGEST_HEX_LEN;
     while i < raw.byte_len && ok;
     b = str_byte(raw, i);
-    ok' = is_ascii_digit(b) || b >= 97 && b <= 102;
+    ok' = is_ascii_digit(b) || b >= PM_HEX_LOWER_A && b <= PM_HEX_LOWER_F;
   }.ok;
   if lower then match digest_from_hex(raw) {
     #invalidLength(_) -> #hexErr,

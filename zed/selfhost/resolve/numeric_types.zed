@@ -18,6 +18,18 @@ import resolve.suggest_tier.{CheckedTyLookup, env_lookup_type_checked};
 
 import span.types.{span_synthetic};
 
+local NT_MAX_NAME_LEN = 4;
+
+local NT_ASCII_ZERO = 48;
+
+local NT_DEC_RADIX = 10;
+
+local NT_MAX_BITS = 128;
+
+local NT_ASCII_LOWER_I = 105;
+
+local NT_ASCII_LOWER_U = 117;
+
 /// Result of [lookup_or_builtin_type] pairing the updated [LexicalEnv] with [CheckedTyLookup].
 ///
 /// ## Fields
@@ -28,11 +40,11 @@ struct BuiltinTyLookupOut { env: LexicalEnv, lookup: CheckedTyLookup }
 /// Parses a positive ASCII decimal width in `1..=128` starting at byte index `1` of [name].
 local parse_bit_width(name: Utf8String) -> int {
   n = name.byte_len;
-  if n < 2 || n > 4 {
+  if n < 2 || n > NT_MAX_NAME_LEN {
     return 0;
   };
   first = str_byte(name, 1);
-  if first == 48 {
+  if first == NT_ASCII_ZERO {
     return 0;
   };
   r = loop i {
@@ -41,12 +53,12 @@ local parse_bit_width(name: Utf8String) -> int {
     while i + 1 < n && ok;
     b = str_byte(name, i + 1);
     if is_ascii_digit(b) {
-      acc' = acc * 10 + (b - 48);
+      acc' = acc * NT_DEC_RADIX + (b - NT_ASCII_ZERO);
     } else {
       ok' = false;
     };
   };
-  if r.ok && r.acc >= 1 && r.acc <= 128 { r.acc } else { 0 }
+  if r.ok && r.acc >= 1 && r.acc <= NT_MAX_BITS { r.acc } else { 0 }
 }
 
 /// Returns `true` iff [name] is a built-in extended numeric type (`i1`..`i128`, `u1`..`u128`, `t1_58`, or
@@ -76,7 +88,7 @@ is_builtin_numeric_type_name(name: Utf8String) -> bool {
     return true;
   };
   b0 = str_byte(name, 0);
-  if b0 != 105 && b0 != 117 {
+  if b0 != NT_ASCII_LOWER_I && b0 != NT_ASCII_LOWER_U {
     return false;
   };
   parse_bit_width(name) > 0

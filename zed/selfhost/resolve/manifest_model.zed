@@ -15,6 +15,8 @@ import resolve.deps.text.{
 
 import span.types.{Span};
 
+local MM_UNDERSCORE = 95;
+
 /// Returns the allowed manifest binding keys in canonical sorted order.
 ///
 /// ## Returns
@@ -38,14 +40,14 @@ manifest_keys() -> [Utf8String] = [
 /// `true` iff non-empty and matches ASCII identifier syntax.
 is_valid_zed_name(s: Utf8String) -> bool = if s.byte_len == 0 { false } else {
   b0 = str_byte(s, 0);
-  if !(is_ascii_alpha(b0) || b0 == 95) { false } else {
+  if !(is_ascii_alpha(b0) || b0 == MM_UNDERSCORE) { false } else {
     // Every byte after the first must be ASCII alphanumeric or `_`; stop at the first other byte.
     loop {
       initial i = 1;
       initial .ok = true;
       while i < s.byte_len && ok;
       b = str_byte(s, i);
-      if !(is_ascii_alnum(b) || b == 95) {
+      if !(is_ascii_alnum(b) || b == MM_UNDERSCORE) {
         ok' = false;
       };
       i' = i + 1;

@@ -21,26 +21,36 @@ import resolve.prelude_interface_types.{
   prelude_unit_interface_empty,
 };
 
+local PIE_BYTE_MASK = 255;
+
+local PIE_SHIFT_8 = 8;
+
+local PIE_SHIFT_16 = 16;
+
+local PIE_SHIFT_24 = 24;
+
 /// Computes the framed BLAKE3-256 (`Domain::Module`) integrity digest over serialized payload bytes.
 compute_interface_integrity_digest(payload: [int]) -> Digest {
   hasher_new(#module).write_str(prelude_interface_integrity_domain()).write_bytes(payload).finish
 }
 
 /// Appends [v] as two little-endian bytes onto [buf].
-local enc_u16(buf: [int], v: int) -> [int] = buf.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+local enc_u16(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(v, PIE_BYTE_MASK))
+  .push(bitAnd(shr(v, PIE_SHIFT_8), PIE_BYTE_MASK));
 
 /// Appends [v] as four little-endian bytes onto [buf].
 local enc_u32(buf: [int], v: int) -> [int] = buf
-  .push(bitAnd(v, 255))
-  .push(bitAnd(shr(v, 8), 255))
-  .push(bitAnd(shr(v, 16), 255))
-  .push(bitAnd(shr(v, 24), 255));
+  .push(bitAnd(v, PIE_BYTE_MASK))
+  .push(bitAnd(shr(v, PIE_SHIFT_8), PIE_BYTE_MASK))
+  .push(bitAnd(shr(v, PIE_SHIFT_16), PIE_BYTE_MASK))
+  .push(bitAnd(shr(v, PIE_SHIFT_24), PIE_BYTE_MASK));
 
 /// Appends raw low-byte elements of [xs] onto [buf].
 local enc_raw(buf: [int], xs: [int]) -> [int] = loop i {
   initial .out = buf;
   while i < xs.len;
-  out' = out.push(bitAnd(get_int(xs, i, 0), 255));
+  out' = out.push(bitAnd(get_int(xs, i, 0), PIE_BYTE_MASK));
 }.out;
 
 /// Encodes length-prefixed UTF-8 string [s] onto [buf].

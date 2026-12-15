@@ -11,6 +11,8 @@ import resolve.model.{DefId, Namespace, Resolution, ScopeId, UnitId};
 
 import span.types.{Span, span_synthetic};
 
+local SG_MAX_PATH_LEN = 2147483647;
+
 /// Normative Scope Graph edge label (`design/02-02 §2.5`).
 ///
 /// Mirrors `scope_graph::ScopeEdgeKind`.
@@ -241,7 +243,7 @@ scope_graph_depth(graph: ScopeGraph, scope: ScopeId) -> int = graph.depths[scope
 scope_graph_scope_at_offset(graph: ScopeGraph, byte_offset: int) -> ScopeId {
   st = loop i {
     initial .best = graph.root_scope;
-    initial .best_len = 2147483647;
+    initial .best_len = SG_MAX_PATH_LEN;
     while i < graph.spans.len;
     sp = graph.spans[i] else #outOfBounds -> span_synthetic();
     covers = sp.start.raw <= byte_offset && byte_offset <= sp.end.raw;
