@@ -34,6 +34,7 @@ pub const EXTENDED_FLOAT_CAST_FUNCS: &[&str] = &[
     "f6e2m3",
     "f6e3m2",
     "f4e2m1",
+    "f8e8m0",
     "e8m0",
 ];
 
@@ -53,7 +54,7 @@ pub fn lower_extended_numeric_type_name(arena: &mut TypeArena, name: &str) -> Op
 /// `(numeric_stem, FloatFormat)` (longest suffixes tested first).
 #[must_use]
 pub fn split_extended_float_suffix(clean: &str) -> Option<(&str, FloatFormat)> {
-    const TABLE: [(&str, FloatFormat); 12] = [
+    const TABLE: [(&str, FloatFormat); 13] = [
         ("f8e4m3fnuz", FloatFormat::F8E4M3Fnuz),
         ("f8e5m2fnuz", FloatFormat::F8E5M2Fnuz),
         ("f8e4m3fn", FloatFormat::F8E4M3Fn),
@@ -62,6 +63,7 @@ pub fn split_extended_float_suffix(clean: &str) -> Option<(&str, FloatFormat)> {
         ("f6e2m3", FloatFormat::F6E2M3),
         ("f6e3m2", FloatFormat::F6E3M2),
         ("f4e2m1", FloatFormat::F4E2M1),
+        ("f8e8m0", FloatFormat::E8M0),
         ("e8m0", FloatFormat::E8M0),
         ("f128", FloatFormat::F128),
         ("tf32", FloatFormat::Tf32),
@@ -435,6 +437,10 @@ mod tests {
         assert_eq!(
             parse_extended_float_lexeme("1e-6000e8m0", false),
             Some((2.0_f64.powi(-127), FloatKind::F32))
+        );
+        assert_eq!(
+            parse_extended_float_lexeme("2.0f8e8m0", false),
+            Some((2.0, FloatKind::F32))
         );
         assert!(parse_extended_float_lexeme("1e-6000e8m0", true).is_some_and(|(v, _)| v.is_nan()));
         // Fallback when exponent overflows i64 + invalid lexemes.

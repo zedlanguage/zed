@@ -359,11 +359,17 @@ emit_intrin_op(ws: [int], ra: RegAllocResult, vid: int, id: int, u0: int, u1: in
   } else if id == 1 { emit_w(w0, mk_inst(56, 16, 16, 0, 0, 0, 0, 0)) } else if id == 2 {
     emit_w(emit_w(w0, mk_inst(57, 16, 16, 0, 0, 0, 0, 0)), mk_inst(56, 16, 16, 0, 0, 0, 0, 0))
   } else if id == 3 { emit_w(w0, mk_inst(58, 16, 16, 0, 0, 0, 0, 0)) } else {
-    // Binary vector op (`4=PMULL, 5=SDOT, 6=TBL`): marshal via `d29`/`d30` -> `x16`.
+    // Binary vector op (`4=PMULL, 5=SDOT, 6=TBL`): `SDOT` zeroes accumulator `d29` first.
     a = emit_load_vreg(w0, ra, u1, 17);
-    b = emit_w(emit_w(a, mk_inst(50, 29, 16, 0, 0, 0, 0, 0)), mk_inst(50, 30, 17, 0, 0, 0, 0, 0));
-    v_op = if id == 4 then 64 else if id == 5 then 63 else 62;
-    emit_w(emit_w(b, mk_inst(v_op, 29, 29, 30, 0, 0, 0, 0)), mk_inst(51, 16, 29, 0, 0, 0, 0, 0))
+    if id == 5 {
+      b0 = emit_w(a, mk_inst(50, 29, 31, 0, 0, 0, 0, 0));
+      b1 = emit_w(emit_w(b0, mk_inst(50, 30, 16, 0, 0, 0, 0, 0)), mk_inst(50, 31, 17, 0, 0, 0, 0, 0));
+      emit_w(emit_w(b1, mk_inst(63, 29, 30, 31, 0, 0, 0, 0)), mk_inst(51, 16, 29, 0, 0, 0, 0, 0))
+    } else {
+      b = emit_w(emit_w(a, mk_inst(50, 29, 16, 0, 0, 0, 0, 0)), mk_inst(50, 30, 17, 0, 0, 0, 0, 0));
+      v_op = if id == 4 then 64 else 62;
+      emit_w(emit_w(b, mk_inst(v_op, 29, 29, 30, 0, 0, 0, 0)), mk_inst(51, 16, 29, 0, 0, 0, 0, 0))
+    }
   };
   emit_store_vreg(w1, ra, vid, 16)
 }

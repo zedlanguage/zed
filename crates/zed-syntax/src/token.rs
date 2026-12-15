@@ -229,6 +229,7 @@ impl FloatSuffix {
                 | "f6e2m3"
                 | "f6e3m2"
                 | "f4e2m1"
+                | "f8e8m0"
                 | "e8m0"
         )
     }
@@ -236,7 +237,7 @@ impl FloatSuffix {
     /// Splits a float literal lexeme into `(digits_and_exp, suffix)`.
     #[must_use]
     pub fn split(lexeme: &str) -> (&str, Self) {
-        const TABLE: [(&str, FloatSuffix); 16] = [
+        const TABLE: [(&str, FloatSuffix); 17] = [
             ("f8e4m3fnuz", FloatSuffix::F8E4M3Fnuz),
             ("f8e5m2fnuz", FloatSuffix::F8E5M2Fnuz),
             ("f8e4m3fn", FloatSuffix::F8E4M3Fn),
@@ -245,6 +246,7 @@ impl FloatSuffix {
             ("f6e2m3", FloatSuffix::F6E2M3),
             ("f6e3m2", FloatSuffix::F6E3M2),
             ("f4e2m1", FloatSuffix::F4E2M1),
+            ("f8e8m0", FloatSuffix::E8M0),
             ("e8m0", FloatSuffix::E8M0),
             ("f128", FloatSuffix::F128),
             ("tf32", FloatSuffix::Tf32),
@@ -449,4 +451,17 @@ pub struct Token {
     pub kind: TokenKind,
     /// Byte span in the source file.
     pub span: Span,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn syn_1_f8e8m0_suffix_alias_maps_to_e8m0() {
+        assert!(FloatSuffix::is_valid_suffix("f8e8m0"));
+        assert!(FloatSuffix::is_valid_suffix("e8m0"));
+        assert_eq!(FloatSuffix::split("1.0f8e8m0"), ("1.0", FloatSuffix::E8M0));
+        assert_eq!(FloatSuffix::split("1.0e8m0"), ("1.0", FloatSuffix::E8M0));
+    }
 }
