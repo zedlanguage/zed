@@ -116,90 +116,89 @@ local collect_primed_exposed_flags(ro: LowerRo, body_stmts: [StmtId], names: [Ut
   }.fs
 }
 
+/// Returns `true` if any loop-var exposure flag in [a] or [b] is set.
+local any_exposed_flag(a: [bool], b: [bool]) -> bool = loop k {
+  initial .yes = false;
+  while k < a.len && !yes;
+  if (a[k] else #outOfBounds -> false) || (b[k] else #outOfBounds -> false) {
+    yes' = true;
+  };
+}.yes;
+
 /// Opens the loop header block with flattened `IR_BLOCK_PARAM`s after all `initial` values are evaluated.
 local open_loop_header(ro: LowerRo, m: Machine, lif: LoopInitFrame) -> Machine | CompileErr {
   primed_exposed_flags = collect_primed_exposed_flags(ro, lif.parts.body_stmts, lif.names);
-  _has_exp = loop k {
-    initial .yes = false;
-    while k < lif.exposed_flags.len && !yes;
-    e_base = lif.exposed_flags[k] else #outOfBounds -> false;
-    e_primed = primed_exposed_flags[k] else #outOfBounds -> false;
-    if e_base || e_primed {
-      yes' = true;
-    };
-  }.yes;
-  if false { err_check("cannot mix `initial .x` or `.x'` with bare return expression in loop") } else {
-    flat_inits = flatten_all_vals(lif.init_vals);
-    body_tail = if _has_exp then lif.tail else #none;
-    exit_tail = if _has_exp then #none else lif.tail;
-    track_prev = match exit_tail { #none -> false, _ -> true };
-    (b1, entry_jmp) = irb_emit_jmp_placeholder(m.st.b);
-    (b2, hdr_blk) = irb_open_block(b1);
-    (b3a, hdr_vs) = alloc_block_params_like(b2, flat_inits);
-    b3b = mark_loop_vregs(ro.mod_env, b3a, lif.init_vals, hdr_vs);
-    (b3, prev_hdr_vs) = if track_prev {
-      (b_p, pvs) = alloc_block_params_like(b3b, flat_inits);
-      (mark_loop_vregs(ro.mod_env, b_p, lif.init_vals, pvs), pvs)
-    } else { (b3b, []) };
-    entry_dst = if track_prev then concat_vregs(hdr_vs, prev_hdr_vs) else hdr_vs;
-    entry_src = if track_prev then concat_vregs(flat_inits, flat_inits) else flat_inits;
-    b4 = irb_patch_jmp_phi(b3, entry_jmp, hdr_blk, entry_dst, entry_src);
-    lbf = LoopBodyFrame(
-      outer_env: m.st.env,
-      outer_primed: m.st.primed,
-      outer_written: m.st.primed_written,
-      outer_lvs: m.st.loop_vars,
-      outer_shapes: m.st.loop_shapes,
-      outer_step_var: m.st.loop_step_var,
-      outer_in_loop: m.st.in_loop,
-      outer_bjs: m.st.break_jmps,
-      parts: lif.parts,
-      names: lif.names,
-      shapes: lif.init_vals,
-      exposed_flags: lif.exposed_flags,
-      primed_exposed_flags:,
-      hdr_blk:,
-      hdr_vs:,
-      prev_hdr_vs:,
-      while_br: -1,
-      has_step: lif.has_step,
-      body_tail:,
-      tail: exit_tail,
-      in_tail: lif.in_tail,
-    );
-    hdr_st = LowerSt(
-      b: b4,
-      env: bind_loop_vals(m.st.env, lif.names, lif.init_vals, hdr_vs),
-      primed: Map(),
-      primed_written: Set(),
-      loop_vars: lif.names,
-      loop_shapes: lif.init_vals,
-      loop_step_var: lif.step_name,
-      in_loop: true,
-      break_jmps: [],
-      consts: m.st.consts,
-      exts: m.st.exts,
-      rodata: m.st.rodata,
-      pending_closures: m.st.pending_closures,
-      terminated: false,
-    );
-    match lif.parts.while_cond {
-      #none -> {
-        bf = BlockStepFrame(
-          stmts: lif.parts.body_stmts,
-          idx: 0,
-          exposed: Map(),
-          exp_types: Map(),
-          exp_names: [],
-          exp_slots: [],
-          exp_slot_types: [],
-          tail: body_tail,
-          in_tail: false,
-        );
-        m with { st = hdr_st, frames = m.frames.push(#loopBodyDone(lbf)).push(#blockStep(bf)) }
-      },
-      wc -> m with { st = hdr_st, frames = m.frames.push(#loopWhile(lbf)).push(#eval(wc, false)) },
-    }
+  _has_exp = any_exposed_flag(lif.exposed_flags, primed_exposed_flags);
+  flat_inits = flatten_all_vals(lif.init_vals);
+  body_tail = if _has_exp then lif.tail else #none;
+  exit_tail = if _has_exp then #none else lif.tail;
+  track_prev = match exit_tail { #none -> false, _ -> true };
+  (b1, entry_jmp) = irb_emit_jmp_placeholder(m.st.b);
+  (b2, hdr_blk) = irb_open_block(b1);
+  (b3a, hdr_vs) = alloc_block_params_like(b2, flat_inits);
+  b3b = mark_loop_vregs(ro.mod_env, b3a, lif.init_vals, hdr_vs);
+  (b3, prev_hdr_vs) = if track_prev {
+    (b_p, pvs) = alloc_block_params_like(b3b, flat_inits);
+    (mark_loop_vregs(ro.mod_env, b_p, lif.init_vals, pvs), pvs)
+  } else { (b3b, []) };
+  entry_dst = if track_prev then concat_vregs(hdr_vs, prev_hdr_vs) else hdr_vs;
+  entry_src = if track_prev then concat_vregs(flat_inits, flat_inits) else flat_inits;
+  b4 = irb_patch_jmp_phi(b3, entry_jmp, hdr_blk, entry_dst, entry_src);
+  lbf = LoopBodyFrame(
+    outer_env: m.st.env,
+    outer_primed: m.st.primed,
+    outer_written: m.st.primed_written,
+    outer_lvs: m.st.loop_vars,
+    outer_shapes: m.st.loop_shapes,
+    outer_step_var: m.st.loop_step_var,
+    outer_in_loop: m.st.in_loop,
+    outer_bjs: m.st.break_jmps,
+    parts: lif.parts,
+    names: lif.names,
+    shapes: lif.init_vals,
+    exposed_flags: lif.exposed_flags,
+    primed_exposed_flags:,
+    hdr_blk:,
+    hdr_vs:,
+    prev_hdr_vs:,
+    while_br: -1,
+    has_step: lif.has_step,
+    body_tail:,
+    tail: exit_tail,
+    in_tail: lif.in_tail,
+  );
+  hdr_st = LowerSt(
+    b: b4,
+    env: bind_loop_vals(m.st.env, lif.names, lif.init_vals, hdr_vs),
+    primed: Map(),
+    primed_written: Set(),
+    loop_vars: lif.names,
+    loop_shapes: lif.init_vals,
+    loop_step_var: lif.step_name,
+    in_loop: true,
+    break_jmps: [],
+    consts: m.st.consts,
+    exts: m.st.exts,
+    rodata: m.st.rodata,
+    pending_closures: m.st.pending_closures,
+    terminated: false,
+  );
+  match lif.parts.while_cond {
+    #none -> {
+      bf = BlockStepFrame(
+        stmts: lif.parts.body_stmts,
+        idx: 0,
+        exposed: Map(),
+        exp_types: Map(),
+        exp_names: [],
+        exp_slots: [],
+        exp_slot_types: [],
+        tail: body_tail,
+        in_tail: false,
+      );
+      m with { st = hdr_st, frames = m.frames.push(#loopBodyDone(lbf)).push(#blockStep(bf)) }
+    },
+    wc -> m with { st = hdr_st, frames = m.frames.push(#loopWhile(lbf)).push(#eval(wc, false)) },
   }
 }
 

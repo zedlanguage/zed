@@ -5,11 +5,20 @@ import intern.interner.{StringInterner, interner_resolve_or_empty};
 
 import syntax.ast.{AstArena, arena_expr};
 
-import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.expr_ops.{BinOp, CallArg};
 
 import syntax.ast.ids.{ExprId};
 
-import stage1_driver.static_facets.{FnFacetInfo, StaticTypeMeta, extract_facet_arg_name};
+import stage1_driver.static_facets.{
+  FnFacetInfo,
+  StaticTypeMeta,
+  empty_type_meta,
+  eval_static_int_expr,
+  extract_facet_arg_name,
+  extract_type_meta,
+  is_tainted,
+  static_int_in_range,
+};
 
 import stage1_driver.types.{CompileErr, err_check};
 
@@ -179,5 +188,96 @@ check_order_zip_static(
   };
   if r_ord != "" && a_ord != "" && r_ord != a_ord {
     err_check("E_ORDER_JOIN_CONFLICT: incompatible order facets `" ++ r_ord ++ "` and `" ++ a_ord ++ "`")
+  } else { #ok }
+}
+
+/// Validates call argument [i] facets (`taint`, `unit`, range, `where`) against callee [cname] in [fn_map].
+check_call_arg_facets(
+  arena: AstArena,
+  it: StringInterner,
+  fn_map: Map(Utf8String, FnFacetInfo),
+  cname: Utf8String,
+  i: int,
+  cav: ExprId,
+  at: Utf8String,
+  au: Utf8String,
+) -> #ok | CompileErr = match check_compile_secret_arg(cname, at) {
+  #err(ce) -> #err(ce),
+  #ok -> if cname == "" { #ok } else {
+    match fn_map.get(cname) {
+      #notFound -> if at != "" && (cname == "exec_sql" || cname == "sql_query" || cname == "sink") {
+        err_check("E_TAINT_SINK_VIOLATION: tainted argument passed to `" ++ cname ++ "`")
+      } else { #ok },
+      fi -> match fi.param_metas[i] {
+        #outOfBounds -> #ok,
+        pm -> if is_tainted(at)
+          && !fi.is_sanitizer
+          && cname != "sanitize"
+          && cname != "sanitize_sql"
+          && cname != "sanitize_html"
+          && (!is_tainted(pm.taint) || pm.taint != "taint" && at != pm.taint) {
+          err_check("E_TAINT_PARAM_VIOLATION: tainted arg for untainted param")
+        } else if pm.unit != "" && au != "" && !units_commensurable(au, pm.unit) {
+          err_check("E_UNIT_MISMATCH: unit `" ++ au ++ "` != `" ++ pm.unit ++ "`")
+        } else if pm.has_range {
+          (ok_iv, iv) = eval_static_int_expr(arena, it, cav);
+          if ok_iv && !static_int_in_range(iv, pm) {
+            err_check("E_TYPE_MISMATCH: integer literal outside parameter range")
+          } else { #ok }
+        } else if pm.has_where {
+          err_check("E_WHERE_REFINEMENT_UNPROVED: unproved `where` refinement")
+        } else { #ok },
+      },
+    }
+  },
+};
+
+/// Merges annotated binding metadata for [tid] with inferred `(vt, vu)` and validates range/`where` bounds.
+resolve_and_check_bind_meta(
+  arena: AstArena,
+  it: StringInterner,
+  tid: int,
+  val_eid: ExprId,
+  vt: Utf8String,
+  vu: Utf8String,
+) -> (StaticTypeMeta, CompileErr | #none) {
+  m_ty = if tid < 0 { empty_type_meta() with { taint = vt, unit = vu } } else {
+    match extract_type_meta(arena, it, tid) {
+      #err(_) -> empty_type_meta() with { taint = vt, unit = vu },
+      tm -> tm with {
+        taint = if tm.taint != "" then tm.taint else vt,
+        unit = if tm.unit != "" then tm.unit else vu,
+      },
+    }
+  };
+  r_err: CompileErr | #none = if m_ty.has_range {
+    (ok_iv, iv) = eval_static_int_expr(arena, it, val_eid);
+    if ok_iv && !static_int_in_range(iv, m_ty) {
+      err_check("E_TYPE_MISMATCH: integer literal outside annotated range")
+    } else { #none }
+  } else if m_ty.has_where {
+    err_check("E_WHERE_REFINEMENT_UNPROVED: unproved `where` refinement on binding")
+  } else { #none };
+  (m_ty, r_err)
+}
+
+/// Checks binary operator [op] unit compatibility for inferred unit strings `(lu, ru)`.
+check_binary_units_pair(op: BinOp, lu: Utf8String, ru: Utf8String) -> #ok | CompileErr {
+  is_add_sub = match op { #add -> true, #sub -> true, _ -> false };
+  is_cmp = match op {
+    #eq -> true,
+    #ne -> true,
+    #lt -> true,
+    #le -> true,
+    #gt -> true,
+    #ge -> true,
+    _ -> false,
+  };
+  if lu != "" && ru != "" && lu != ru {
+    if is_add_sub && !is_affine_unit_shift(lu, ru) {
+      err_check("E_UNIT_MISMATCH: incompatible units `" ++ lu ++ "` and `" ++ ru ++ "`")
+    } else if is_cmp && !units_commensurable(lu, ru) {
+      err_check("E_UNIT_COMPARISON_REJECTED: cannot compare `" ++ lu ++ "` with `" ++ ru ++ "`")
+    } else { #ok }
   } else { #ok }
 }

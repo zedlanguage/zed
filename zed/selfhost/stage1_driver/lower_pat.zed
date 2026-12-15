@@ -32,6 +32,8 @@ import stage1_driver.lower_is.{
   resolve_is_target_s1_type,
 };
 
+import stage1_driver.lower_pat_bind.{bind_named_atom_pat_fields, bind_record_pat_fields};
+
 import stage1_driver.s1_types.{S1Type, s1_type_is_tagged, s1_union_members_env};
 
 import stage1_driver.types.{CompileErr, err_check, parse_int_lit_signed};
@@ -73,6 +75,39 @@ local insert_irref_atom_pat(ro: LowerRo, atoms: Set(Utf8String), pid: PatId) -> 
 local cov_has(f: int, b: int) -> bool = f div b mod 2 != 0;
 
 local cov_set(f: int, b: int) -> int = if cov_has(f, b) then f else f + b;
+
+/// Verifies that every union member of [scrut_ty] is covered by match coverage summary
+/// `(fl, atoms, int_cov)`.
+local verify_match_members_covered(
+  ro: LowerRo,
+  scrut_ty: S1Type,
+  fl: int,
+  atoms: Set(Utf8String),
+  int_cov: int,
+) -> #ok | CompileErr {
+  members = s1_union_members_env(ro.mod_env.aliases, scrut_ty);
+  ok = loop k {
+    initial .yes = true;
+    while k < members.len && yes;
+    hit = match members[k] {
+      #outOfBounds -> false,
+      #atom(nm) -> atoms.contains(nm),
+      #atomVal(nm, _) -> atoms.contains(nm),
+      #bool -> cov_has(fl, 4) && cov_has(fl, 8),
+      #tuple(_) -> cov_has(fl, 16),
+      #struct(_) -> cov_has(fl, 32),
+      #record(_) -> cov_has(fl, 32),
+      #int -> int_cov >= 3 || cov_has(fl, 64) || atoms.contains("divByZero"),
+      #str -> cov_has(fl, 64),
+      #f64 -> cov_has(fl, 64),
+      #bytes -> cov_has(fl, 64),
+      #any -> atoms.len > 0 || cov_has(fl, 16) || cov_has(fl, 32) || cov_has(fl, 64),
+      _ -> false,
+    };
+    yes' = hit;
+  }.yes;
+  if ok then #ok else err_check("non-exhaustive `match`: missing pattern coverage")
+}
 
 /// Checks static exhaustiveness and unreachable post-catch-all arms of [arms] against [scrut_ty].
 check_match_exhaustive(ro: LowerRo, arms: [MatchArm], scrut_ty: S1Type) -> #ok | CompileErr {
@@ -143,30 +178,7 @@ check_match_exhaustive(ro: LowerRo, arms: [MatchArm], scrut_ty: S1Type) -> #ok |
     if cov_has(cov.fl, 2) { err_check("unreachable `match` arm after catch-all pattern") } else if cov_has(
       cov.fl,
       1,
-    ) { #ok } else {
-      members = s1_union_members_env(ro.mod_env.aliases, scrut_ty);
-      ok = loop k {
-        initial .yes = true;
-        while k < members.len && yes;
-        hit = match members[k] {
-          #outOfBounds -> false,
-          #atom(nm) -> cov.atoms.contains(nm),
-          #atomVal(nm, _) -> cov.atoms.contains(nm),
-          #bool -> cov_has(cov.fl, 4) && cov_has(cov.fl, 8),
-          #tuple(_) -> cov_has(cov.fl, 16),
-          #struct(_) -> cov_has(cov.fl, 32),
-          #record(_) -> cov_has(cov.fl, 32),
-          #int -> cov.int_cov >= 3 || cov_has(cov.fl, 64) || cov.atoms.contains("divByZero"),
-          #str -> cov_has(cov.fl, 64),
-          #f64 -> cov_has(cov.fl, 64),
-          #bytes -> cov_has(cov.fl, 64),
-          #any -> cov.atoms.len > 0 || cov_has(cov.fl, 16) || cov_has(cov.fl, 32) || cov_has(cov.fl, 64),
-          _ -> false,
-        };
-        yes' = hit;
-      }.yes;
-      if ok then #ok else err_check("non-exhaustive `match`: missing pattern coverage")
-    }
+    ) { #ok } else { verify_match_members_covered(ro, scrut_ty, cov.fl, cov.atoms, cov.int_cov) }
   }
 }
 
@@ -292,6 +304,47 @@ local struct BindStepRes { em: Emit, env: Map(Utf8String, LowerVal), tasks: [Bin
 /// Final pattern-binding output keeping [Emit] and bound environment map separated.
 struct BindVarsRes { em: Emit, env: Map(Utf8String, LowerVal) }
 
+/// Appends `(scrut, pid)` pairs as fresh [BindTask] entries onto [rest].
+local push_sub_bind_tasks(rest: [BindTask], subs: [(LowerVal, PatId)]) -> [BindTask] = loop k {
+  initial .s = rest;
+  while k < subs.len;
+  (flv, spid) = subs[k] else #outOfBounds -> (#void, -1);
+  s' = s.push(BindTask(scrut: flv, pid: spid, covered: Set()));
+}.s;
+
+/// Binds tuple pattern [ps] against [scrut], narrowing tagged union scrutinees to the matching tuple arm.
+local step_bind_tuple_pat(
+  ro: LowerRo,
+  em: Emit,
+  e: Map(Utf8String, LowerVal),
+  rest: [BindTask],
+  scrut: LowerVal,
+  covered: Set(Utf8String),
+  ps: [PatId],
+) -> BindStepRes | CompileErr = match scrut {
+  #tagged(_tv, pv, bty) -> {
+    ms = s1_union_members_env(ro.mod_env.aliases, bty);
+    tup_ty = loop k {
+      initial .found: S1Type | #none = #none;
+      while k < ms.len && match found { #none -> true, _ -> false };
+      mt = ms[k] else #outOfBounds -> #any;
+      if match mt { #tuple(ts) -> ts.len == ps.len, _ -> false } {
+        found' = mt;
+      };
+    }.found;
+    rem_ty = match tup_ty { #none -> narrow_union_after_atoms(ro, bty, covered), t -> t };
+    (em1, tup_lv) = unbox_word_to_val(ro.mod_env, em, pv, rem_ty);
+    match push_tuple_bind_tasks(ro, em1, rest, tup_lv, ps) {
+      #err(er) -> #err(er),
+      (em2, stk2) -> BindStepRes(em: em2, env: e, tasks: stk2),
+    }
+  },
+  other -> match push_tuple_bind_tasks(ro, em, rest, other, ps) {
+    #err(er) -> #err(er),
+    (em1, stk2) -> BindStepRes(em: em1, env: e, tasks: stk2),
+  },
+};
+
 /// Steps one popped [BindTask] for [bind_pat_vars_deep].
 local step_bind_task(
   ro: LowerRo,
@@ -319,90 +372,23 @@ local step_bind_task(
     anm = interner_resolve_or_empty(ro.it, pa.name);
     pty = lookup_atom_payload_ty(ro, val_type_of(task.scrut), anm);
     pv_opt = match task.scrut { #tagged(_tv, pv, _bty) -> pv, #val(pv, #any) -> pv, _ -> -1 };
-    if pv_opt < 0 { BindStepRes(em:, env: e, tasks: rest) } else if pa.ordered.len > 0 {
-      if pa.ordered.len == 1 {
-        sp0 = gi(pa.ordered, 0, -1);
-        if match arena_pat(ro.arena, sp0) { #wild -> false, _ -> true } {
-          (em1, sub_lv) = unbox_word_to_val(ro.mod_env, em, pv_opt, pty);
-          BindStepRes(em: em1, env: e, tasks: rest.push(BindTask(scrut: sub_lv, pid: sp0, covered: Set())))
-        } else { BindStepRes(em:, env: e, tasks: rest) }
-      } else {
-        match push_tuple_bind_tasks(ro, em, rest, #boxed(pv_opt, pty), pa.ordered) {
-          #err(er) -> #err(er),
-          (em1, stk2) -> BindStepRes(em: em1, env: e, tasks: stk2),
-        }
+    if pv_opt < 0 { BindStepRes(em:, env: e, tasks: rest) } else if pa.ordered.len == 1 {
+      sp0 = gi(pa.ordered, 0, -1);
+      if match arena_pat(ro.arena, sp0) { #wild -> false, _ -> true } {
+        (em1, sub_lv) = unbox_word_to_val(ro.mod_env, em, pv_opt, pty);
+        BindStepRes(em: em1, env: e, tasks: rest.push(BindTask(scrut: sub_lv, pid: sp0, covered: Set())))
+      } else { BindStepRes(em:, env: e, tasks: rest) }
+    } else if pa.ordered.len > 1 {
+      match push_tuple_bind_tasks(ro, em, rest, #boxed(pv_opt, pty), pa.ordered) {
+        #err(er) -> #err(er),
+        (em1, stk2) -> BindStepRes(em: em1, env: e, tasks: stk2),
       }
     } else {
-      // Named / shorthand atom fields: `#char(c:)`, `#range(lo:, hi: _)`.
-      etys: [S1Type] = match pty { #tuple(ts) -> ts, _ -> [] };
-      fnames: [Utf8String] = ro.mod_env.atom_fields.get(anm) else #notFound -> [];
-      fres = loop k {
-        initial .cur = em;
-        initial .env2 = e;
-        initial .stk = rest;
-        while k < pa.fields.len;
-        (ncur, nenv, nstk) = match pa.fields[k] {
-          #outOfBounds -> (cur, env2, stk),
-          pf -> {
-            is_wild = match pf.pat {
-              #none -> false,
-              sp -> match arena_pat(ro.arena, sp) { #wild -> true, _ -> false },
-            };
-            if is_wild { (cur, env2, stk) } else {
-              fnm = interner_resolve_or_empty(ro.it, pf.name);
-              slot = loop j {
-                initial .found = -1;
-                while j < fnames.len && found < 0;
-                if (fnames[j] else #outOfBounds -> "") == fnm {
-                  found' = j;
-                };
-              }.found;
-              fidx = if slot >= 0 then slot else k;
-              (em1, sub_lv) = if pa.fields.len == 1 && fnames.len <= 1 {
-                unbox_word_to_val(ro.mod_env, cur, pv_opt, pty)
-              } else {
-                et = etys[fidx] else #outOfBounds -> #any;
-                (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, pv_opt, fidx * 8, et);
-                unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, et)
-              };
-              match pf.pat {
-                #none -> (em1, env2.set(fnm, sub_lv), stk),
-                spid -> (em1, env2, stk.push(BindTask(scrut: sub_lv, pid: spid, covered: Set()))),
-              }
-            }
-          },
-        };
-        cur' = ncur;
-        env2' = nenv;
-        stk' = nstk;
-      };
-      BindStepRes(em: fres.cur, env: fres.env2, tasks: fres.stk)
+      (em1, env1, subs) = bind_named_atom_pat_fields(ro, em, e, pa, anm, pty, pv_opt);
+      BindStepRes(em: em1, env: env1, tasks: push_sub_bind_tasks(rest, subs))
     }
   },
-  #tuple(ps) -> match task.scrut {
-    #tagged(_tv, pv, bty) -> {
-      ms = s1_union_members_env(ro.mod_env.aliases, bty);
-      tup_ty = loop k {
-        initial .found: S1Type | #none = #none;
-        while k < ms.len && match found { #none -> true, _ -> false };
-        mt = ms[k] else #outOfBounds -> #any;
-        hit = match mt { #tuple(ts) -> ts.len == ps.len, _ -> false };
-        if hit {
-          found' = mt;
-        };
-      }.found;
-      rem_ty = match tup_ty { #none -> narrow_union_after_atoms(ro, bty, task.covered), t -> t };
-      (em1, tup_lv) = unbox_word_to_val(ro.mod_env, em, pv, rem_ty);
-      match push_tuple_bind_tasks(ro, em1, rest, tup_lv, ps) {
-        #err(er) -> #err(er),
-        (em2, stk2) -> BindStepRes(em: em2, env: e, tasks: stk2),
-      }
-    },
-    other -> match push_tuple_bind_tasks(ro, em, rest, other, ps) {
-      #err(er) -> #err(er),
-      (em1, stk2) -> BindStepRes(em: em1, env: e, tasks: stk2),
-    },
-  },
+  #tuple(ps) -> step_bind_tuple_pat(ro, em, e, rest, task.scrut, task.covered, ps),
   #is(pi) -> match pi.binder {
     #none -> BindStepRes(em:, env: e, tasks: rest),
     sym -> {
@@ -423,39 +409,11 @@ local step_bind_task(
   },
   #ctor(pc) -> {
     (em1, env1, subs) = bind_ctor_fields_em(ro, em, e, task.scrut, pc);
-    stk1 = loop k {
-      initial .s = rest;
-      while k < subs.len;
-      (flv, spid) = subs[k] else #outOfBounds -> (#void, -1);
-      s' = s.push(BindTask(scrut: flv, pid: spid, covered: Set()));
-    }.s;
-    BindStepRes(em: em1, env: env1, tasks: stk1)
+    BindStepRes(em: em1, env: env1, tasks: push_sub_bind_tasks(rest, subs))
   },
   #record(rfs) -> {
-    pv_opt = match task.scrut { #tagged(_tv, pv, _) -> pv, #boxed(pv, _) -> pv, #val(pv, _) -> pv, _ -> -1 };
-    fres = loop k {
-      initial .cur = em;
-      initial .env2 = e;
-      initial .stk = rest;
-      while k < rfs.len;
-      (ncur, nenv, nstk) = match rfs[k] {
-        #outOfBounds -> (cur, env2, stk),
-        pf -> {
-          (em1, sub_lv) = if pv_opt >= 0 {
-            (b1, wk) = irb_load_i64(cur.b, pv_opt, k * 8);
-            (Emit(b: b1, exts: cur.exts), #val(wk, #any))
-          } else { (cur, #val(0, #any)) };
-          match pf.pat {
-            #none -> (em1, env2.set(interner_resolve_or_empty(ro.it, pf.name), sub_lv), stk),
-            spid -> (em1, env2, stk.push(BindTask(scrut: sub_lv, pid: spid, covered: Set()))),
-          }
-        },
-      };
-      cur' = ncur;
-      env2' = nenv;
-      stk' = nstk;
-    };
-    BindStepRes(em: fres.cur, env: fres.env2, tasks: fres.stk)
+    (em1, env1, subs) = bind_record_pat_fields(ro, em, e, task.scrut, rfs);
+    BindStepRes(em: em1, env: env1, tasks: push_sub_bind_tasks(rest, subs))
   },
   _ -> BindStepRes(em:, env: e, tasks: rest),
 };

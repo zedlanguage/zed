@@ -21,6 +21,8 @@ import stage1_driver.lower_box.{
 
 import stage1_driver.lower_frames.{Emit, LowerVal};
 
+import stage1_driver.lower_rt_coll.{lower_arr_slice_or_ext, lower_bytes_ctor, lower_map_contains_or_remove};
+
 import stage1_driver.lower_rt_str.{
   expect_str_vreg,
   lower_abs_builtin,
@@ -30,7 +32,7 @@ import stage1_driver.lower_rt_str.{
   lower_str_bytes_method,
 };
 
-import stage1_driver.lower_surface.{try_lower_arr_hof_method, try_lower_math_builtin};
+import stage1_driver.lower_surface.{try_lower_math_builtin};
 
 import stage1_driver.lower_surface_ext.{lower_map_map_method, lower_port_push_arr, lower_str_num_parse};
 
@@ -99,44 +101,7 @@ try_lower_builtin_call(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]
 } else if cname == "Set" && avs.len == 0 {
   (b1, z) = irb_const_i64(em.b, 0);
   (Emit(b: b1, exts: em.exts), #val(z, #set(#any)))
-} else if cname == "Bytes" {
-  if avs.len == 0 {
-    (em1, p) = emit_rt_call(fn_cnt, em, "s1_bytes_empty", []);
-    (em1, #val(p, #bytes))
-  } else if avs.len == 1 {
-    match expect_int_vreg(avs[0] else #outOfBounds -> #void, "Bytes(b)") {
-      #err(e) -> #err(e),
-      bv -> {
-        (em1, p) = emit_rt_call(fn_cnt, em, "s1_bytes_single", [bv]);
-        (em1, #val(p, #bytes))
-      },
-    }
-  } else {
-    (b0, sz) = irb_const_i64(em.b, avs.len * 8);
-    (em0, buf) = emit_rt_call(fn_cnt, Emit(b: b0, exts: em.exts), "s1_heap_alloc", [sz]);
-    st = loop k {
-      initial .cur = em0;
-      initial .err: CompileErr | #none = #none;
-      while k < avs.len && match err { #none -> true, _ -> false };
-      match expect_int_vreg(avs[k] else #outOfBounds -> #void, "Bytes(...)") {
-        #err(e) -> {
-          err' = #err(e);
-        },
-        bv -> {
-          cur' = Emit(b: irb_store_i64(cur.b, buf, bv, k * 8), exts: cur.exts);
-        },
-      };
-    };
-    match st.err {
-      #err(e) -> #err(e),
-      #none -> {
-        (b1, nv) = irb_const_i64(st.cur.b, avs.len);
-        (em1, p) = emit_rt_call(fn_cnt, Emit(b: b1, exts: st.cur.exts), "s1_bytes_from_words", [buf, nv]);
-        (em1, #val(p, #bytes))
-      },
-    }
-  }
-} else if cname == "str_from_bytes" {
+} else if cname == "Bytes" { lower_bytes_ctor(fn_cnt, em, avs) } else if cname == "str_from_bytes" {
   if avs.len != 1 { err_check("`str_from_bytes` expects 1 argument") } else {
     match expect_str_vreg(avs[0] else #outOfBounds -> #void, "str_from_bytes") {
       #err(e) -> #err(e),
@@ -236,67 +201,10 @@ local lower_arr_method(
     (em1, tv, pp) = emit_rt_call_word(fn_cnt, Emit(b: b1, exts: em.exts), "s1_arr_pop_checked", [ptr, t_emp]);
     (em1, #tagged(tv, pp, #union([#tuple([#array(ety), ety]), #atom("empty")])))
   }
-} else if method == "slice" {
-  if avs.len == 1 {
-    match avs[0] else #outOfBounds -> #void {
-      #boxed(rp, _) -> {
-        (b1, lo) = irb_load_i64(em.b, rp, 0);
-        (b2, hi) = irb_load_i64(b1, rp, 8);
-        (em1, np) = emit_rt_call(fn_cnt, Emit(b: b2, exts: em.exts), "s1_arr_slice", [ptr, lo, hi]);
-        (em1, #arr(np, ety, -1))
-      },
-      _ -> (em, #arr(ptr, ety, -1)),
-    }
-  } else if avs.len != 2 { err_check("`slice` expects 2 arguments") } else {
-    match expect_int_vreg(avs[0] else #outOfBounds -> #void, "slice lo") {
-      #err(e) -> #err(e),
-      lo -> match expect_int_vreg(avs[1] else #outOfBounds -> #void, "slice hi") {
-        #err(e) -> #err(e),
-        hi -> {
-          (em1, np) = emit_rt_call(fn_cnt, em, "s1_arr_slice", [ptr, lo, hi]);
-          (em1, #arr(np, ety, -1))
-        },
-      },
-    }
-  }
-} else if method == "concat" {
-  if avs.len != 1 { err_check("`concat` expects 1 argument") } else {
-    match avs[0] else #outOfBounds -> #void {
-      #arr(optr, oety, _) -> {
-        ety2 = refine_any(ety, oety);
-        (em1, np) = emit_rt_call(fn_cnt, em, "s1_arr_concat", [ptr, optr]);
-        (em1, #arr(np, ety2, -1))
-      },
-      #val(sep_v, #str) -> {
-        (em1, sp) = emit_rt_call(fn_cnt, em, "s1_str_join", [ptr, sep_v]);
-        (em1, #val(sp, #str))
-      },
-      _ -> err_check("`concat` argument must be an array or string separator"),
-    }
-  }
 } else if method == "len" && avs.len == 0 {
   (b1, lv) = irb_load_i64(em.b, ptr, 0);
   (Emit(b: b1, exts: em.exts), #val(lv, #int))
-} else {
-  if method == "wave_advance" {
-    (em1, rv) = emit_rt_call(fn_cnt, em, "s1_ext_stub1", [ptr]);
-    (em1, #val(rv, #any))
-  } else if method == "integrate"
-    || method == "differentiate"
-    || method == "delay"
-    || method == "stream_join"
-    || method == "stream_distinct"
-    || method == "window"
-    || method == "sliding_window" {
-    (em1, rv) = emit_rt_call(fn_cnt, em, "s1_ext_stub1", [ptr]);
-    (em1, #arr(rv, ety, -1))
-  } else {
-    match try_lower_arr_hof_method(fn_cnt, em, ptr, ety, method, avs) {
-      #notHofMethod -> err_check("unknown array method `" ++ method ++ "`"),
-      res -> res,
-    }
-  }
-};
+} else { lower_arr_slice_or_ext(fn_cnt, em, ptr, ety, method, avs) };
 
 /// Lowers persistent `Map(K, V)` methods (`set`, `get`, `contains`).
 local lower_map_method(
@@ -359,31 +267,9 @@ local lower_map_method(
     }
   }
 } else if method == "contains" {
-  if avs.len != 1 { err_check("Map `contains` expects 1 argument") } else {
-    kv = avs[0] else #outOfBounds -> #void;
-    kty2 = refine_any(kty, val_type_of(kv));
-    match box_val_to_word(fn_cnt, em, kv) {
-      #err(e) -> #err(e),
-      (em1, kw) -> {
-        (b1, kk) = irb_const_i64(em1.b, s1_map_key_kind(kty2));
-        (em2, bv) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em1.exts), "s1_map_contains", [ptr, kw, kk]);
-        (em2, #val(bv, #bool))
-      },
-    }
-  }
+  lower_map_contains_or_remove(fn_cnt, em, ptr, kty, vty, false, avs)
 } else if method == "remove" {
-  if avs.len != 1 { err_check("Map `remove` expects 1 argument") } else {
-    kv = avs[0] else #outOfBounds -> #void;
-    kty2 = refine_any(kty, val_type_of(kv));
-    match box_val_to_word(fn_cnt, em, kv) {
-      #err(e) -> #err(e),
-      (em1, kw) -> {
-        (b1, kk) = irb_const_i64(em1.b, s1_map_key_kind(kty2));
-        (em2, np) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em1.exts), "s1_map_remove", [ptr, kw, kk]);
-        (em2, #val(np, #map(kty2, vty)))
-      },
-    }
-  }
+  lower_map_contains_or_remove(fn_cnt, em, ptr, kty, vty, true, avs)
 } else if method == "len" && avs.len == 0 {
   (em1, lv) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
   (em1, #val(lv, #int))

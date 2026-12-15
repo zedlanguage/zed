@@ -195,6 +195,65 @@ local struct JoinPrepRes { em: Emit, srcs: [[int]], jmps: [int] }
 /// Joined branch result keeping [LowerSt] and result [LowerVal] separated.
 struct JoinRes { st: LowerSt, val: LowerVal }
 
+/// Emits one promotion/boxing/f64-coercion trampoline block for arm jump [orig_j] and value [av].
+local prep_one_arm_trampoline(ro: LowerRo, cur: Emit, tmpl: LowerVal, orig_j: int, av: LowerVal) -> (
+  Emit,
+  [int],
+  int,
+)
+  | CompileErr {
+  needs_tag = match tmpl {
+    #tagged(_, _, _) -> match av { #tagged(_, _, _) -> false, _ -> true },
+    _ -> false,
+  };
+  needs_box = match tmpl {
+    #boxed(_, tty) -> match av {
+      #agg(_) -> true,
+      #boxed(_, aty) -> match tty {
+        #tuple(wt) -> match aty { #tuple(gt) -> tuple_needs_elem_promo(gt, wt), _ -> false },
+        _ -> false,
+      },
+      _ -> false,
+    },
+    _ -> false,
+  };
+  needs_f64 = match tmpl {
+    #val(_, #f64) -> match av { #val(_, #f64) -> false, #val(_, _) -> true, _ -> false },
+    _ -> false,
+  };
+  if !needs_tag && !needs_box && !needs_f64 { (cur, flatten_lower_val(av), orig_j) } else {
+    tramp_blk = cur.b.block_start.len;
+    b1 = irb_patch_jmp_phi(cur.b, orig_j, tramp_blk, [], []);
+    (b2, _tb) = irb_open_block(b1);
+    em2 = Emit(b: b2, exts: cur.exts);
+    if needs_tag {
+      match promote_to_tagged_box(ro.mod_env.fns.len, em2, av) {
+        #err(e) -> #err(e),
+        (em3, tv, pv, _t) -> {
+          (b4, nj) = irb_emit_jmp_placeholder(em3.b);
+          (Emit(b: b4, exts: em3.exts), [tv, pv], nj)
+        },
+      }
+    } else if needs_box {
+      match coerce_and_box_word(ro.mod_env, em2, av, val_type_of(tmpl)) {
+        #err(e) -> #err(e),
+        (em3, wv) -> {
+          (b4, nj) = irb_emit_jmp_placeholder(em3.b);
+          (Emit(b: b4, exts: em3.exts), [wv], nj)
+        },
+      }
+    } else {
+      match coerce_f64_vreg(ro.mod_env.fns.len, em2, av, "branch f64 join") {
+        #err(e) -> #err(e),
+        (em3, fv) -> {
+          (b4, nj) = irb_emit_jmp_placeholder(em3.b);
+          (Emit(b: b4, exts: em3.exts), [fv], nj)
+        },
+      }
+    }
+  }
+}
+
 /// Inserts promotion/boxing trampolines for arms that mix non-tagged with `#tagged` or `#agg` with `#boxed`.
 local prep_arm_trampolines(
   ro: LowerRo,
@@ -211,72 +270,15 @@ local prep_arm_trampolines(
     while a < arm_jmps.len && match err { #none -> true, _ -> false };
     orig_j = gi(arm_jmps, a, -1);
     av = arm_vals[a] else #outOfBounds -> #void;
-    needs_tag = match tmpl {
-      #tagged(_, _, _) -> match av { #tagged(_, _, _) -> false, _ -> true },
-      _ -> false,
-    };
-    needs_box = match tmpl {
-      #boxed(_, tty) -> match av {
-        #agg(_) -> true,
-        #boxed(_, aty) -> match tty {
-          #tuple(wt) -> match aty { #tuple(gt) -> tuple_needs_elem_promo(gt, wt), _ -> false },
-          _ -> false,
-        },
-        _ -> false,
+    match prep_one_arm_trampoline(ro, cur, tmpl, orig_j, av) {
+      #err(e) -> {
+        err' = #err(e);
       },
-      _ -> false,
-    };
-    if needs_tag {
-      tramp_blk = cur.b.block_start.len;
-      b1 = irb_patch_jmp_phi(cur.b, orig_j, tramp_blk, [], []);
-      (b2, _tb) = irb_open_block(b1);
-      match promote_to_tagged_box(ro.mod_env.fns.len, Emit(b: b2, exts: cur.exts), av) {
-        #err(e) -> {
-          err' = #err(e);
-        },
-        (em3, tv, pv, _t) -> {
-          (b4, nj) = irb_emit_jmp_placeholder(em3.b);
-          cur' = Emit(b: b4, exts: em3.exts);
-          srcs' = srcs.push([tv, pv]);
-          jmps' = jmps.push(nj);
-        },
-      };
-    } else if needs_box {
-      tramp_blk = cur.b.block_start.len;
-      b1 = irb_patch_jmp_phi(cur.b, orig_j, tramp_blk, [], []);
-      (b2, _tb) = irb_open_block(b1);
-      match coerce_and_box_word(ro.mod_env, Emit(b: b2, exts: cur.exts), av, val_type_of(tmpl)) {
-        #err(e) -> {
-          err' = #err(e);
-        },
-        (em3, wv) -> {
-          (b4, nj) = irb_emit_jmp_placeholder(em3.b);
-          cur' = Emit(b: b4, exts: em3.exts);
-          srcs' = srcs.push([wv]);
-          jmps' = jmps.push(nj);
-        },
-      };
-    } else if match tmpl {
-      #val(_, #f64) -> match av { #val(_, #f64) -> false, #val(_, _) -> true, _ -> false },
-      _ -> false,
-    } {
-      tramp_blk = cur.b.block_start.len;
-      b1 = irb_patch_jmp_phi(cur.b, orig_j, tramp_blk, [], []);
-      (b2, _tb) = irb_open_block(b1);
-      match coerce_f64_vreg(ro.mod_env.fns.len, Emit(b: b2, exts: cur.exts), av, "branch f64 join") {
-        #err(e) -> {
-          err' = #err(e);
-        },
-        (em3, fv) -> {
-          (b4, nj) = irb_emit_jmp_placeholder(em3.b);
-          cur' = Emit(b: b4, exts: em3.exts);
-          srcs' = srcs.push([fv]);
-          jmps' = jmps.push(nj);
-        },
-      };
-    } else {
-      srcs' = srcs.push(flatten_lower_val(av));
-      jmps' = jmps.push(orig_j);
+      (em3, sv, nj) -> {
+        cur' = em3;
+        srcs' = srcs.push(sv);
+        jmps' = jmps.push(nj);
+      },
     };
   };
   match prep.err { #none -> JoinPrepRes(em: prep.cur, srcs: prep.srcs, jmps: prep.jmps), e -> e }

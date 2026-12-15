@@ -248,6 +248,38 @@ local emit_nested_atom_test(
   }
 }
 
+/// Tests one tuple element [sub_lv] against sub-pattern [spid].
+local emit_tuple_elem_test(
+  ro: LowerRo,
+  em0: Emit,
+  crd: RodataPool,
+  sub_lv: LowerVal,
+  spid: PatId,
+) -> PatTestRes | CompileErr = match arena_pat(ro.arena, spid) {
+  #atom(pa) -> match sub_lv {
+    #tagged(tv, pv, bty) -> emit_nested_atom_test(
+      ro,
+      em0,
+      crd,
+      tv,
+      pv,
+      bty,
+      interner_resolve_or_empty(ro.it, pa.name),
+      pa.ordered,
+    ),
+    _ -> err_check("type mismatch: atom pattern requires tagged element"),
+  },
+  #tuple(_) -> match sub_lv {
+    #tagged(tv, _pv, _bty) -> {
+      (b1, z) = irb_const_i64(em0.b, 0);
+      (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, z, CC_E, 0, 0);
+      PatTestRes(em: Emit(b: b2, exts: em0.exts), rd: crd, pred: eq, always: false)
+    },
+    _ -> PatTestRes(em: em0, rd: crd, pred: -1, always: true),
+  },
+  _ -> emit_leaf_pat_test(ro, em0, crd, sub_lv, spid),
+};
+
 /// Tests a tuple pattern `(p0, p1, ...)` against a `#boxed` or `#agg` tuple scrutinee.
 local emit_tuple_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, ps: [PatId]) -> PatTestRes
   | CompileErr {
@@ -276,49 +308,23 @@ local emit_tuple_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal
         #err(e) -> {
           err' = #err(e);
         },
-        (em0, sub_lv) -> {
-          tr = match arena_pat(ro.arena, spid) {
-            #atom(pa) -> match sub_lv {
-              #tagged(tv, pv, bty) -> emit_nested_atom_test(
-                ro,
-                em0,
-                crd,
-                tv,
-                pv,
-                bty,
-                interner_resolve_or_empty(ro.it, pa.name),
-                pa.ordered,
-              ),
-              _ -> err_check("type mismatch: atom pattern requires tagged element"),
-            },
-            #tuple(_) -> match sub_lv {
-              #tagged(tv, _pv, _bty) -> {
-                (b1, z) = irb_const_i64(em0.b, 0);
-                (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, z, CC_E, 0, 0);
-                PatTestRes(em: Emit(b: b2, exts: em0.exts), rd: crd, pred: eq, always: false)
-              },
-              _ -> PatTestRes(em: em0, rd: crd, pred: -1, always: true),
-            },
-            _ -> emit_leaf_pat_test(ro, em0, crd, sub_lv, spid),
-          };
-          match tr {
-            #err(e) -> {
-              err' = #err(e);
-            },
-            pt -> if pt.always {
-              cur' = pt.em;
-              crd' = pt.rd;
-            } else if pred < 0 {
-              cur' = pt.em;
-              crd' = pt.rd;
-              pred' = pt.pred;
-            } else {
-              (ba, comb) = irb_emit(pt.em.b, IR_AND, TY_I64, pred, pt.pred, 0, 0, 0);
-              cur' = Emit(b: ba, exts: pt.em.exts);
-              crd' = pt.rd;
-              pred' = comb;
-            },
-          };
+        (em0, sub_lv) -> match emit_tuple_elem_test(ro, em0, crd, sub_lv, spid) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          pt -> if pt.always {
+            cur' = pt.em;
+            crd' = pt.rd;
+          } else if pred < 0 {
+            cur' = pt.em;
+            crd' = pt.rd;
+            pred' = pt.pred;
+          } else {
+            (ba, comb) = irb_emit(pt.em.b, IR_AND, TY_I64, pred, pt.pred, 0, 0, 0);
+            cur' = Emit(b: ba, exts: pt.em.exts);
+            crd' = pt.rd;
+            pred' = comb;
+          },
         },
       };
     };
@@ -334,59 +340,60 @@ local emit_tuple_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal
   }
 }
 
+/// Tests an OR-pattern `p0 | p1 | ...` against [scrut].
+local emit_or_pat_test(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, ps: [PatId]) -> PatTestRes
+  | CompileErr {
+  acc = loop k {
+    initial .cur = em;
+    initial .crd = rd;
+    initial .pred = -1;
+    initial .always = false;
+    initial .err: CompileErr | #none = #none;
+    while k < ps.len && !always && match err { #none -> true, _ -> false };
+    spid = gi(ps, k, -1);
+    r = match arena_pat(ro.arena, spid) {
+      #atom(pa) -> match scrut {
+        #tagged(tv, pv, bty) -> emit_nested_atom_test(
+          ro,
+          cur,
+          crd,
+          tv,
+          pv,
+          bty,
+          interner_resolve_or_empty(ro.it, pa.name),
+          pa.ordered,
+        ),
+        _ -> err_check("type mismatch: atom pattern requires tagged scrutinee"),
+      },
+      _ -> emit_leaf_pat_test(ro, cur, crd, scrut, spid),
+    };
+    match r {
+      #err(e) -> {
+        err' = #err(e);
+      },
+      pt -> if pt.always {
+        cur' = pt.em;
+        crd' = pt.rd;
+        always' = true;
+      } else if pred < 0 {
+        cur' = pt.em;
+        crd' = pt.rd;
+        pred' = pt.pred;
+      } else {
+        (b2, ored) = irb_emit(pt.em.b, IR_OR, TY_I64, pred, pt.pred, 0, 0, 0);
+        cur' = Emit(b: b2, exts: pt.em.exts);
+        crd' = pt.rd;
+        pred' = ored;
+      },
+    };
+  };
+  match acc.err { #none -> PatTestRes(em: acc.cur, rd: acc.crd, pred: acc.pred, always: acc.always), e -> e }
+}
+
 /// Emits a boolean predicate vreg (`0` or `1`) testing whether [scrut] matches pattern [pid].
 emit_pat_test_deep(ro: LowerRo, em: Emit, rd: RodataPool, scrut: LowerVal, pid: PatId) -> PatTestRes
   | CompileErr = match arena_pat(ro.arena, pid) {
-  #or(ps) -> {
-    acc = loop k {
-      initial .cur = em;
-      initial .crd = rd;
-      initial .pred = -1;
-      initial .always = false;
-      initial .err: CompileErr | #none = #none;
-      while k < ps.len && !always && match err { #none -> true, _ -> false };
-      spid = gi(ps, k, -1);
-      r = match arena_pat(ro.arena, spid) {
-        #atom(pa) -> match scrut {
-          #tagged(tv, pv, bty) -> emit_nested_atom_test(
-            ro,
-            cur,
-            crd,
-            tv,
-            pv,
-            bty,
-            interner_resolve_or_empty(ro.it, pa.name),
-            pa.ordered,
-          ),
-          _ -> err_check("type mismatch: atom pattern requires tagged scrutinee"),
-        },
-        _ -> emit_leaf_pat_test(ro, cur, crd, scrut, spid),
-      };
-      match r {
-        #err(e) -> {
-          err' = #err(e);
-        },
-        pt -> if pt.always {
-          cur' = pt.em;
-          crd' = pt.rd;
-          always' = true;
-        } else if pred < 0 {
-          cur' = pt.em;
-          crd' = pt.rd;
-          pred' = pt.pred;
-        } else {
-          (b2, ored) = irb_emit(pt.em.b, IR_OR, TY_I64, pred, pt.pred, 0, 0, 0);
-          cur' = Emit(b: b2, exts: pt.em.exts);
-          crd' = pt.rd;
-          pred' = ored;
-        },
-      };
-    };
-    match acc.err {
-      #none -> PatTestRes(em: acc.cur, rd: acc.crd, pred: acc.pred, always: acc.always),
-      e -> e,
-    }
-  },
+  #or(ps) -> emit_or_pat_test(ro, em, rd, scrut, ps),
   #atom(pa) -> match scrut {
     #tagged(tv, pv, bty) -> emit_nested_atom_test(
       ro,

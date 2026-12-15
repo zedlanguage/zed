@@ -235,6 +235,76 @@ is_const_str_idx_total(
   _ -> false,
 };
 
+/// Lowers `Utf8String.sliceCodePoints` with either a boxed range or `(lo, hi)` bounds.
+local lower_str_slice_cp(fn_cnt: int, em: Emit, ptr: int, avs: [LowerVal]) -> (Emit, LowerVal)
+  | CompileErr = if avs.len == 1 {
+  match avs[0] else #outOfBounds -> #void {
+    #boxed(rp, _) -> {
+      (b1, lo) = irb_load_i64(em.b, rp, 0);
+      (b2, hi) = irb_load_i64(b1, rp, 8);
+      (em1, np) = emit_rt_call(fn_cnt, Emit(b: b2, exts: em.exts), "s1_str_slice_cp", [ptr, lo, hi]);
+      (em1, #val(np, #str))
+    },
+    _ -> (em, #val(ptr, #str)),
+  }
+} else if avs.len == 2 {
+  match expect_int_vreg(avs[0] else #outOfBounds -> #void, "sliceCodePoints lo") {
+    #err(e) -> #err(e),
+    lo -> match expect_int_vreg(avs[1] else #outOfBounds -> #void, "sliceCodePoints hi") {
+      #err(e) -> #err(e),
+      hi -> {
+        (em1, np) = emit_rt_call(fn_cnt, em, "s1_str_slice_cp", [ptr, lo, hi]);
+        (em1, #val(np, #str))
+      },
+    },
+  }
+} else { err_check("`sliceCodePoints` expects 1 or 2 arguments") };
+
+/// Lowers indexed `char_at`, `byte_at`, and `get` string/bytes lookups.
+local lower_str_idx_method(
+  fn_cnt: int,
+  em: Emit,
+  ptr: int,
+  is_bytes: bool,
+  method: Utf8String,
+  idx_total: bool,
+  arg0: LowerVal,
+) -> (Emit, LowerVal) | CompileErr = if !is_bytes && method == "char_at" {
+  match expect_int_vreg(arg0, "char_at index") {
+    #err(e) -> #err(e),
+    iv -> if idx_total {
+      (em1, sv) = emit_rt_call(fn_cnt, em, "s1_str_char_at_unchecked", [ptr, iv]);
+      (em1, #val(sv, #str))
+    } else {
+      (b1, t_oob) = irb_const_i64(em.b, atom_tag_id("outOfBounds"));
+      (em1, tv, sv) = emit_rt_call_word(
+        fn_cnt,
+        Emit(b: b1, exts: em.exts),
+        "s1_str_char_at",
+        [ptr, iv, t_oob],
+      );
+      (em1, #tagged(tv, sv, #union([#str, #atom("outOfBounds")])))
+    },
+  }
+} else {
+  match expect_int_vreg(arg0, "byte_at index") {
+    #err(e) -> #err(e),
+    iv -> if !is_bytes && method == "byte_at" && idx_total {
+      (em1, bv) = emit_rt_call(fn_cnt, em, "s1_str_byte_at_unchecked", [ptr, iv]);
+      (em1, #val(bv, #int))
+    } else {
+      (b1, t_oob) = irb_const_i64(em.b, atom_tag_id("outOfBounds"));
+      (em1, tv, bv) = emit_rt_call_word(
+        fn_cnt,
+        Emit(b: b1, exts: em.exts),
+        "s1_str_byte_at",
+        [ptr, iv, t_oob],
+      );
+      (em1, #tagged(tv, bv, #union([#int, #atom("outOfBounds")])))
+    },
+  }
+};
+
 /// Lowers `Utf8String` and `Bytes` methods (`bytes`, `byte_at`, `char_at`, `slice`, `split`, `len`,
 /// `byte_len`, `count`).
 lower_str_bytes_method(
@@ -254,40 +324,8 @@ lower_str_bytes_method(
   } else if !is_bytes && (method == "len" || method == "count") && avs.len == 0 {
     (em1, lv) = emit_rt_call(fn_cnt, em, "s1_str_char_len", [ptr]);
     (em1, #val(lv, #int))
-  } else if !is_bytes && method == "char_at" && avs.len == 1 {
-    match expect_int_vreg(avs[0] else #outOfBounds -> #void, "char_at index") {
-      #err(e) -> #err(e),
-      iv -> if idx_total {
-        (em1, sv) = emit_rt_call(fn_cnt, em, "s1_str_char_at_unchecked", [ptr, iv]);
-        (em1, #val(sv, #str))
-      } else {
-        (b1, t_oob) = irb_const_i64(em.b, atom_tag_id("outOfBounds"));
-        (em1, tv, sv) = emit_rt_call_word(
-          fn_cnt,
-          Emit(b: b1, exts: em.exts),
-          "s1_str_char_at",
-          [ptr, iv, t_oob],
-        );
-        (em1, #tagged(tv, sv, #union([#str, #atom("outOfBounds")])))
-      },
-    }
-  } else if (method == "byte_at" || method == "get") && avs.len == 1 {
-    match expect_int_vreg(avs[0] else #outOfBounds -> #void, "byte_at index") {
-      #err(e) -> #err(e),
-      iv -> if !is_bytes && method == "byte_at" && idx_total {
-        (em1, bv) = emit_rt_call(fn_cnt, em, "s1_str_byte_at_unchecked", [ptr, iv]);
-        (em1, #val(bv, #int))
-      } else {
-        (b1, t_oob) = irb_const_i64(em.b, atom_tag_id("outOfBounds"));
-        (em1, tv, bv) = emit_rt_call_word(
-          fn_cnt,
-          Emit(b: b1, exts: em.exts),
-          "s1_str_byte_at",
-          [ptr, iv, t_oob],
-        );
-        (em1, #tagged(tv, bv, #union([#int, #atom("outOfBounds")])))
-      },
-    }
+  } else if (!is_bytes && method == "char_at" || method == "byte_at" || method == "get") && avs.len == 1 {
+    lower_str_idx_method(fn_cnt, em, ptr, is_bytes, method, idx_total, avs[0] else #outOfBounds -> #void)
   } else if method == "slice" && avs.len == 2 {
     match expect_int_vreg(avs[0] else #outOfBounds -> #void, "slice lo") {
       #err(e) -> #err(e),
@@ -325,30 +363,9 @@ lower_str_bytes_method(
   } else if !is_bytes && method == "upper" && avs.len == 0 {
     (em1, up) = emit_rt_call(fn_cnt, em, "s1_str_upper", [ptr]);
     (em1, #val(up, #str))
-  } else if !is_bytes && method == "sliceCodePoints" {
-    if avs.len == 1 {
-      match avs[0] else #outOfBounds -> #void {
-        #boxed(rp, _) -> {
-          (b1, lo) = irb_load_i64(em.b, rp, 0);
-          (b2, hi) = irb_load_i64(b1, rp, 8);
-          (em1, np) = emit_rt_call(fn_cnt, Emit(b: b2, exts: em.exts), "s1_str_slice_cp", [ptr, lo, hi]);
-          (em1, #val(np, #str))
-        },
-        _ -> (em, #val(ptr, #str)),
-      }
-    } else if avs.len == 2 {
-      match expect_int_vreg(avs[0] else #outOfBounds -> #void, "sliceCodePoints lo") {
-        #err(e) -> #err(e),
-        lo -> match expect_int_vreg(avs[1] else #outOfBounds -> #void, "sliceCodePoints hi") {
-          #err(e) -> #err(e),
-          hi -> {
-            (em1, np) = emit_rt_call(fn_cnt, em, "s1_str_slice_cp", [ptr, lo, hi]);
-            (em1, #val(np, #str))
-          },
-        },
-      }
-    } else { err_check("`sliceCodePoints` expects 1 or 2 arguments") }
-  } else { err_check("unknown string/bytes method `" ++ method ++ "`") }
+  } else if !is_bytes && method == "sliceCodePoints" { lower_str_slice_cp(fn_cnt, em, ptr, avs) } else {
+    err_check("unknown string/bytes method `" ++ method ++ "`")
+  }
 }
 
 /// Lowers pure `min(a, b)` or `max(a, b)` inline via `IR_CMP` + `IR_SELECT` (zero external calls).

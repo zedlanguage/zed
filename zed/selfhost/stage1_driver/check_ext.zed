@@ -297,7 +297,47 @@ extract_struct_default_atom(arena: AstArena, it: StringInterner, def_opt: ExprId
 /// - [st]: `DeclStruct` node.
 ///
 /// ## Returns
-/// Populated [StructLayout] or fail-closed [CompileErr].
+/// Populated [StructLayout] or fail-closed [CompileErr]. Builds a [StructLayout] from `@grammar(...)` field
+/// names when a struct declares no explicit fields.
+local build_grammar_struct_layout(
+  arena: AstArena,
+  it: StringInterner,
+  did: DeclId,
+  sname: Utf8String,
+  is_local: bool,
+) -> StructLayout {
+  gfs: [Utf8String] = match arena_struct_grammar(arena, did) {
+    #none -> [],
+    gsym -> extract_grammar_field_names(interner_resolve_or_empty(it, gsym)),
+  };
+  gl = loop k {
+    initial .fs: [Utf8String] = [];
+    initial .ts: [S1Type] = [];
+    initial .fi: Map(Utf8String, int) = Map();
+    initial .hd: [bool] = [];
+    initial .da: [Utf8String] = [];
+    while k < gfs.len;
+    fnm = gfs[k] else #outOfBounds -> "";
+    if fnm != "" && !fi.contains(fnm) {
+      fs' = fs.push(fnm);
+      ts' = ts.push(#any);
+      fi' = fi.set(fnm, fs.len);
+      hd' = hd.push(false);
+      da' = da.push("");
+    };
+  };
+  StructLayout(
+    name: sname,
+    fields: gl.fs,
+    field_types: gl.ts,
+    field_index: gl.fi,
+    has_defaults: gl.hd,
+    default_atoms: gl.da,
+    is_local:,
+  )
+}
+
+/// Builds a [StructLayout] from a parsed `DeclStruct` (using `@grammar` fields if explicit fields are empty).
 build_struct_layout(
   arena: AstArena,
   it: StringInterner,
@@ -316,86 +356,35 @@ build_struct_layout(
     initial .datoms: [Utf8String] = [];
     initial .err: CompileErr | #none = #none;
     while i < st.fields.len && match err { #none -> true, _ -> false };
-    step = match st.fields[i] {
-      #outOfBounds -> (fields, ftys, fidx, hdefs, datoms, err),
-      #import(_) -> (
-        fields,
-        ftys,
-        fidx,
-        hdefs,
-        datoms,
-        err_check("struct import field not supported in stage1 `" ++ sname ++ "`"),
-      ),
+    match st.fields[i] {
+      #outOfBounds -> {},
+      #import(_) -> {
+        err' = err_check("struct import field not supported in stage1 `" ++ sname ++ "`");
+      },
       #typed(tf) -> {
         fname = interner_resolve_or_empty(it, tf.name);
         if fidx.contains(fname) {
-          (
-            fields,
-            ftys,
-            fidx,
-            hdefs,
-            datoms,
-            err_check("duplicate field `" ++ fname ++ "` in struct `" ++ sname ++ "`"),
-          )
+          err' = err_check("duplicate field `" ++ fname ++ "` in struct `" ++ sname ++ "`");
         } else {
           match resolve_s1_type_with_names(arena, it, snames, aliases, anames, tf.ty) {
-            #unknownType(unm) -> (
-              fields,
-              ftys,
-              fidx,
-              hdefs,
-              datoms,
-              err_check("unknown field type `" ++ unm ++ "` in struct `" ++ sname ++ "`"),
-            ),
+            #unknownType(unm) -> {
+              err' = err_check("unknown field type `" ++ unm ++ "` in struct `" ++ sname ++ "`");
+            },
             ft -> {
               (hd, da) = extract_struct_default_atom(arena, it, tf.default);
-              (
-                fields.push(fname),
-                ftys.push(ft),
-                fidx.set(fname, fields.len),
-                hdefs.push(hd),
-                datoms.push(da),
-                err,
-              )
+              fields' = fields.push(fname);
+              ftys' = ftys.push(ft);
+              fidx' = fidx.set(fname, fields.len);
+              hdefs' = hdefs.push(hd);
+              datoms' = datoms.push(da);
             },
-          }
-        }
+          };
+        };
       },
     };
-    (fields', ftys', fidx', hdefs', datoms', err') = step;
   };
   match res.err {
-    #none -> if res.fields.len == 0 {
-      gfs: [Utf8String] = match arena_struct_grammar(arena, did) {
-        #none -> [],
-        gsym -> extract_grammar_field_names(interner_resolve_or_empty(it, gsym)),
-      };
-      gl = loop k {
-        initial .fs: [Utf8String] = [];
-        initial .ts: [S1Type] = [];
-        initial .fi: Map(Utf8String, int) = Map();
-        initial .hd: [bool] = [];
-        initial .da: [Utf8String] = [];
-        while k < gfs.len;
-        fnm = gfs[k] else #outOfBounds -> "";
-        if fnm != "" && !fi.contains(fnm) {
-          fs' = fs.push(fnm);
-          ts' = ts.push(#any);
-          fi' = fi.set(fnm, fs.len);
-          hd' = hd.push(false);
-          da' = da.push("");
-        };
-      };
-      StructLayout(
-        name: sname,
-        fields: gl.fs,
-        field_types: gl.ts,
-        field_index: gl.fi,
-        has_defaults: gl.hd,
-        default_atoms: gl.da,
-        is_local: st.is_local,
-      )
-    } else {
+    #none -> if res.fields.len == 0 { build_grammar_struct_layout(arena, it, did, sname, st.is_local) } else {
       StructLayout(
         name: sname,
         fields: res.fields,

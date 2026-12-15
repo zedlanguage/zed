@@ -133,26 +133,17 @@ local apply_unit_imports(
   imports: [ImportSpec],
   exp_by_mod: Map(Utf8String, UnitExports),
 ) -> EnvAccum | CompileErr {
-  e_fns: Map(Utf8String, int) = Map();
-  e_structs: Map(Utf8String, int) = Map();
-  e_consts: Map(Utf8String, int) = Map();
-  e_sconsts: Map(Utf8String, Utf8String) = Map();
-  e_fconsts: Map(Utf8String, Utf8String) = Map();
-  e_aliases: Map(Utf8String, S1Type) = Map();
-  e_methods: Map(Utf8String, int) = Map();
-  e_af: Map(Utf8String, [Utf8String]) = Map();
-  e_locs: Set(Utf8String) = Set();
   empty_exp = UnitExports(
-    pub_fns: e_fns,
+    pub_fns: Map(),
     pub_fn_overloads: Map(),
-    pub_structs: e_structs,
-    pub_consts: e_consts,
-    pub_str_consts: e_sconsts,
-    pub_f64_consts: e_fconsts,
-    pub_aliases: e_aliases,
-    pub_methods: e_methods,
-    pub_atom_fields: e_af,
-    local_names: e_locs,
+    pub_structs: Map(),
+    pub_consts: Map(),
+    pub_str_consts: Map(),
+    pub_f64_consts: Map(),
+    pub_aliases: Map(),
+    pub_methods: Map(),
+    pub_atom_fields: Map(),
+    local_names: Set(),
   );
   st = loop i {
     initial .acc = base_acc;

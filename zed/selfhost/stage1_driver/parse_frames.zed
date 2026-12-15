@@ -239,23 +239,15 @@ fp_looks_like_else_arm(p: FastP, offset: int) -> bool {
 ///
 /// ## Returns
 /// Updated [PMach] with `#else` emitted, or fail-closed [CompileErr].
-finish_else_clause(
-  m: PMach,
-  es: [ExprId],
-  sp: Span,
-  base: ExprId,
-  arms: [ElseArm],
-  stop_brace: bool,
-) -> PMach | CompileErr {
+finish_else_clause(m: PMach, es: [ExprId], sp: Span, base: ExprId, arms: [ElseArm], stop_brace: bool) -> PMach
+  | CompileErr {
   has_chained = match fp_cur(m.p) {
     #kw(#else) -> !(stop_brace
       && match fp_tok_at(m.p, 1).kind { #lBrace -> true, _ -> false }
       && !fp_looks_like_else_arm(m.p, 2)),
     _ -> false,
   };
-  if has_chained {
-    err_parse("only one `else` clause is allowed per expression")
-  } else {
+  if has_chained { err_parse("only one `else` clause is allowed per expression") } else {
     emit_expr(m with { exprs = es }, #else(ExprElse(expr: base, arms:)), fp_merge(sp, fp_span(m.p)))
   }
 }
