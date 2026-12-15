@@ -425,8 +425,8 @@ fn mutation_controls_catch_intentional_kernel_bugs() -> TestRes {
         "mut_keypath_tag",
         &hdr_kp,
         "keypath.zed",
-        ".write_tag(0xA1)",
-        ".write_tag(0xA9)",
+        "KP_HASH_TAG_PATH = 0xA1;",
+        "KP_HASH_TAG_PATH = 0xA9;",
         kp_case,
     )?;
     assert_ne!(got1, want1);
@@ -441,8 +441,8 @@ fn mutation_controls_catch_intentional_kernel_bugs() -> TestRes {
         "mut_port_policy_tag",
         &hdr_pp,
         "port_policy.zed",
-        ".write_tag(0x49)",
-        ".write_tag(0x4A)",
+        "TAG_PORT_POLICY = 0x49;",
+        "TAG_PORT_POLICY = 0x4A;",
         pp_case,
     )?;
     assert_ne!(got2, want2);

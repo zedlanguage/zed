@@ -8,6 +8,8 @@
 //! workloads.
 
 import hash.blake3_compress.{
+  B3_BLOCK_BYTES,
+  B3_BYTE_MASK,
   b3_append_words_bytes,
   b3_block_len,
   b3_chunk_len,
@@ -70,7 +72,7 @@ Blake3Output.root_bytes(out_len: int) -> [int] {
     initial .out: [int] = [];
     while out.len < want;
     rem = want - out.len;
-    take = if rem < 64 then rem else 64;
+    take = if rem < B3_BLOCK_BYTES then rem else B3_BLOCK_BYTES;
     words = b3_compress(o.input_cv, o.block_words, blk_ctr, o.block_len, root_flags);
     out' = b3_append_words_bytes(out, words, take);
   }.out
@@ -173,7 +175,7 @@ local chunk_state_update(cs: Blake3ChunkState, input: [int], start: int, end: in
     next_blk = loop k {
       initial .acc: [int] = flushed.block;
       while k < take;
-      acc' = acc.push(bitAnd(input[pos + k] else #outOfBounds -> 0, 0xFF));
+      acc' = acc.push(bitAnd(input[pos + k] else #outOfBounds -> 0, B3_BYTE_MASK));
     }.acc;
     cur' = Blake3ChunkState(
       chaining_value: flushed.chaining_value,

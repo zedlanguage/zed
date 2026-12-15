@@ -6,8 +6,41 @@
 /// Returns the 64-bit unsigned bitmask $2^{64} - 1$.
 ///
 /// ## Returns
-/// `0xFFFF_FFFF_FFFF_FFFF`.
-local u64_mask() -> int = 0xFFFF_FFFF_FFFF_FFFF;
+/// `0xFFFF_FFFF_FFFF_FFFF`. Unsigned 64-bit bitmask (`0xFFFF_FFFF_FFFF_FFFF`).
+local UTIL_U64_MASK = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Unsigned 32-bit bitmask (`0xFFFF_FFFF`).
+local UTIL_U32_MASK = 0xFFFF_FFFF;
+
+/// High-32-bit shift count (`32`).
+local UTIL_U32_BITS = 32;
+
+/// Unsigned 8-bit byte mask (`0xFF`).
+local UTIL_BYTE_MASK = 0xFF;
+
+/// FNV-1a 64-bit offset basis (`0xcbf2_9ce4_8422_2325`).
+local FNV1A_OFFSET_BASIS = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a 64-bit prime (`0x0100_0000_01b3`).
+local FNV1A_PRIME = 0x0100_0000_01b3;
+
+/// SplitMix64 golden-ratio increment (`0x9e37_79b9_7f4a_7c15`).
+local SM64_GAMMA = 0x9e37_79b9_7f4a_7c15;
+
+/// SplitMix64 first avalanche multiplier (`0xbf58_476d_1ce4_e5b9`).
+local SM64_MUL_1 = 0xbf58_476d_1ce4_e5b9;
+
+/// SplitMix64 second avalanche multiplier (`0x94d0_49bb_1331_11eb`).
+local SM64_MUL_2 = 0x94d0_49bb_1331_11eb;
+
+/// SplitMix64 first shift (`30`).
+local SM64_SHIFT_1 = 30;
+
+/// SplitMix64 second shift (`27`).
+local SM64_SHIFT_2 = 27;
+
+/// SplitMix64 third shift (`31`).
+local SM64_SHIFT_3 = 31;
 
 /// Computes modular 64-bit unsigned addition $(a + b) \bmod 2^{64}$.
 ///
@@ -17,7 +50,7 @@ local u64_mask() -> int = 0xFFFF_FFFF_FFFF_FFFF;
 ///
 /// ## Returns
 /// Wrapped 64-bit sum.
-local u64_add(a: int, b: int) -> int = bitAnd(a + b, u64_mask());
+local u64_add(a: int, b: int) -> int = bitAnd(a + b, UTIL_U64_MASK);
 
 /// Computes modular 64-bit unsigned multiplication $(a \cdot b) \bmod 2^{64}$.
 ///
@@ -27,7 +60,7 @@ local u64_add(a: int, b: int) -> int = bitAnd(a + b, u64_mask());
 ///
 /// ## Returns
 /// Wrapped 64-bit product.
-local u64_mul(a: int, b: int) -> int = bitAnd(a * b, u64_mask());
+local u64_mul(a: int, b: int) -> int = bitAnd(a * b, UTIL_U64_MASK);
 
 /// 64-bit FNV-1a hash (offset basis `0xcbf29ce484222325`, prime `0x100000001b3`).
 ///
@@ -39,13 +72,13 @@ local u64_mul(a: int, b: int) -> int = bitAnd(a * b, u64_mask());
 /// ## Returns
 /// Exact 64-bit unsigned FNV-1a hash.
 fnv1a_64(bytes: [int]) -> int {
-  offset_basis = 0xcbf2_9ce4_8422_2325;
-  prime = 0x0100_0000_01b3;
+  offset_basis = FNV1A_OFFSET_BASIS;
+  prime = FNV1A_PRIME;
   // XOR each byte into the low 8 bits and multiply modulo 2^64 by the FNV-1a prime.
   loop i {
     initial .hash = offset_basis;
     while i < bytes.len;
-    byte = bitAnd(bytes[i] else #outOfBounds -> 0, 0xFF);
+    byte = bitAnd(bytes[i] else #outOfBounds -> 0, UTIL_BYTE_MASK);
     hash' = u64_mul(bitXor(hash, byte), prime);
   }.hash
 }
@@ -59,8 +92,8 @@ fnv1a_64(bytes: [int]) -> int {
 /// Exact 64-bit unsigned FNV-1a hash.
 fnv1a_64_str(text: Utf8String) -> int {
   bs = text.bytes();
-  offset_basis = 0xcbf2_9ce4_8422_2325;
-  prime = 0x0100_0000_01b3;
+  offset_basis = FNV1A_OFFSET_BASIS;
+  prime = FNV1A_PRIME;
   loop i {
     initial .hash = offset_basis;
     while i < bs.len;
@@ -87,7 +120,7 @@ struct SplitMix64 { local _tag: #splitMix64 = #splitMix64, state: int }
 ///
 /// ## Returns
 /// Initialized [SplitMix64] generator.
-splitmix64_new(seed: int) -> SplitMix64 = SplitMix64(state: bitAnd(seed, u64_mask()));
+splitmix64_new(seed: int) -> SplitMix64 = SplitMix64(state: bitAnd(seed, UTIL_U64_MASK));
 
 /// Returns the current internal 64-bit generator state of [rng].
 ///
@@ -108,12 +141,12 @@ splitmix64_state(rng: SplitMix64) -> int = rng.state;
 /// ## Returns
 /// Pair `(updated_generator, next_u64)`.
 SplitMix64.next_u64 -> (SplitMix64, int) {
-  gamma = 0x9e37_79b9_7f4a_7c15;
+  gamma = SM64_GAMMA;
   next_state = u64_add(this.state, gamma);
   // Apply Stafford variant-13 mixing polynomial modulo 2^64.
-  z1 = u64_mul(bitXor(next_state, shr(next_state, 30)), 0xbf58_476d_1ce4_e5b9);
-  z2 = u64_mul(bitXor(z1, shr(z1, 27)), 0x94d0_49bb_1331_11eb);
-  out = bitAnd(bitXor(z2, shr(z2, 31)), u64_mask());
+  z1 = u64_mul(bitXor(next_state, shr(next_state, SM64_SHIFT_1)), SM64_MUL_1);
+  z2 = u64_mul(bitXor(z1, shr(z1, SM64_SHIFT_2)), SM64_MUL_2);
+  out = bitAnd(bitXor(z2, shr(z2, SM64_SHIFT_3)), UTIL_U64_MASK);
   (SplitMix64(state: next_state), out)
 }
 
@@ -125,5 +158,5 @@ SplitMix64.next_u64 -> (SplitMix64, int) {
 /// Pair `(updated_generator, next_u32)`.
 SplitMix64.next_u32 -> (SplitMix64, int) {
   (next_rng, w) = this.next_u64;
-  (next_rng, bitAnd(shr(w, 32), 0xFFFF_FFFF))
+  (next_rng, bitAnd(shr(w, UTIL_U32_BITS), UTIL_U32_MASK))
 }

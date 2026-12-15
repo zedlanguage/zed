@@ -13,7 +13,13 @@ import ds.id.{set_int};
 /// Mirrors `zed_ds::BitSet`.
 ///
 /// ## Fields
-/// - [words]: Contiguous array of 60-bit words (`words[k]` covers bits `60*k..60*(k+1)`).
+/// - [words]: Contiguous array of 60-bit words (`words[k]` covers bits `60*k..60*(k+1)`). Bits stored per
+///   packed bitset word (`60`).
+local BS_WORD_WIDTH = 60;
+
+/// Maximum bit offset inside a 60-bit word (`59`).
+local BS_WORD_LAST_BIT = 59;
+
 struct BitSet { words: [int] }
 
 /// Deterministic ascending iterator over set bit indices of a [BitSet].
@@ -92,8 +98,8 @@ bitset_trimmed_len(bs: BitSet) -> int = loop {
 /// ## Returns
 /// Pair `(next_bs, fresh)` where `fresh` is `true` iff [bit] was previously absent.
 bitset_insert(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 { (bs, false) } else {
-  word_idx = bit div 60;
-  mask = shl(1, bit mod 60);
+  word_idx = bit div BS_WORD_WIDTH;
+  mask = shl(1, bit mod BS_WORD_WIDTH);
   // Grow backing words lazily when inserting past the current upper word.
   ws = bs_grow_words(bs.words, word_idx + 1);
   old_w = ws[word_idx] else #outOfBounds -> 0;
@@ -113,9 +119,9 @@ bitset_insert(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 { (bs, false)
 /// ## Returns
 /// Pair `(next_bs, existed)` where `existed` is `true` iff [bit] was previously set.
 bitset_remove(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 { (bs, false) } else {
-  word_idx = bit div 60;
+  word_idx = bit div BS_WORD_WIDTH;
   if word_idx >= bs.words.len { (bs, false) } else {
-    mask = shl(1, bit mod 60);
+    mask = shl(1, bit mod BS_WORD_WIDTH);
     old_w = bs.words[word_idx] else #outOfBounds -> 0;
     existed = bitAnd(old_w, mask) != 0;
     next_ws = set_int(bs.words, word_idx, bitAnd(old_w, bs_word_not(mask)));
@@ -134,10 +140,10 @@ bitset_remove(bs: BitSet, bit: int) -> (BitSet, bool) = if bit < 0 { (bs, false)
 /// ## Returns
 /// `true` iff [bit] is set in [bs].
 bitset_contains(bs: BitSet, bit: int) -> bool = if bit < 0 { false } else {
-  word_idx = bit div 60;
+  word_idx = bit div BS_WORD_WIDTH;
   if word_idx >= bs.words.len { false } else {
     w = bs.words[word_idx] else #outOfBounds -> 0;
-    bitAnd(w, shl(1, bit mod 60)) != 0
+    bitAnd(w, shl(1, bit mod BS_WORD_WIDTH)) != 0
   }
 };
 
@@ -379,7 +385,7 @@ bitset_ones_next(it: BitSetOnes) -> (BitSetOnes, int | #none) {
     // Extract lowest set bit via O(1) ctz and clear it with cur & (cur - 1).
     tz = bs_word_ctz(found.cur);
     rem = bitAnd(found.cur, found.cur - 1);
-    bit = found.wi * 60 + tz;
+    bit = found.wi * BS_WORD_WIDTH + tz;
     (it with { word_idx = found.wi, current = rem }, bit)
   }
 }
@@ -424,15 +430,15 @@ bitset_has_any_in_range(bs: BitSet, lo: int, hi: int) -> bool = if bs.words.len 
   false
 } else {
   clo = if lo < 0 then 0 else lo;
-  w_lo = clo div 60;
+  w_lo = clo div BS_WORD_WIDTH;
   if w_lo >= bs.words.len { false } else {
-    w_hi = hi div 60;
+    w_hi = hi div BS_WORD_WIDTH;
     last_w = if w_hi < bs.words.len - 1 then w_hi else bs.words.len - 1;
     full = bs_word_mask();
-    // Mask bits >= (clo mod 60) inside the starting word.
-    mask_lo = bitAnd(shl(full, clo mod 60), full);
-    // Mask bits <= (hi mod 60) inside the ending word when w_hi lies in bounds.
-    mask_hi = if w_hi == last_w then shr(full, 59 - hi mod 60) else full;
+    // Mask bits >= (clo mod BS_WORD_WIDTH) inside the starting word.
+    mask_lo = bitAnd(shl(full, clo mod BS_WORD_WIDTH), full);
+    // Mask bits <= (hi mod BS_WORD_WIDTH) inside the ending word when w_hi lies in bounds.
+    mask_hi = if w_hi == last_w then shr(full, BS_WORD_LAST_BIT - hi mod BS_WORD_WIDTH) else full;
     if w_lo == last_w {
       bitAnd(bs.words[w_lo] else #outOfBounds -> 0, bitAnd(mask_lo, mask_hi)) != 0
     } else if bitAnd(bs.words[w_lo] else #outOfBounds -> 0, mask_lo) != 0 { true } else {

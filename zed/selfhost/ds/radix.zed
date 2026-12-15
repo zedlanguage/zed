@@ -1,7 +1,7 @@
 //! Stable `$O(n)$` Least-Significant-Digit (LSD) 8-bit radix sort for `u32` and `u64` keys.
 //!
 //! Mirrors `crates/zed-ds/src/radix.rs`:
-//! - Computes all 256-bucket byte histograms in a single `$O(n)$` pass.
+//! - Computes all RADIX_BUCKETS-bucket byte histograms in a single `$O(n)$` pass.
 //! - Skips uniform byte passes in `$O(1)$` (`bucket_counts[b] == n`).
 //! - Ping-pongs `(key, original_index)` pairs in `$O(n)` per active pass.
 //! - Applies the final permutation in place via Knuth TAOCP Vol. 3 §5.2 cycle decomposition in `$O(n)` swaps.
@@ -15,35 +15,49 @@ import ds.id.{fill_ints, set_int};
 /// - [shift]: Bit shift multiple of `8` (`0, 8, 16, ..., 56`).
 ///
 /// ## Returns
-/// Byte bucket index in `$[0, 255]$`.
+/// Byte bucket index in `$[0, 255]$`. Unsigned 8-bit byte mask (`255`).
+local RADIX_BYTE_MASK = 255;
+
+/// Number of 8-bit radix buckets per pass (`RADIX_BUCKETS`).
+local RADIX_BUCKETS = 256;
+
+/// Bits per radix pass (`8`).
+local RADIX_BITS_PER_PASS = 8;
+
+/// Number of 8-bit LSD passes for 32-bit unsigned keys (`4`).
+local RADIX_U32_PASSES = 4;
+
+/// Number of 8-bit LSD passes for 64-bit unsigned keys (`8`).
+local RADIX_U64_PASSES = 8;
+
 local radix_byte_at(k: int, shift: int) -> int {
   s = if shift < 0 then 0 else shift;
   // Masking with 255 keeps only the selected byte, so high bits of the shifted value do not matter.
-  bitAnd(shr(k, s), 255)
+  bitAnd(shr(k, s), RADIX_BYTE_MASK)
 }
 
-/// Computes flat 256-bucket histograms for all [passes] byte lanes in one `$O(n)$` pass.
+/// Computes flat RADIX_BUCKETS-bucket histograms for all [passes] byte lanes in one `$O(n)$` pass.
 ///
-/// Stores bucket `b` of pass `p` at index `p * 256 + b` in the returned array.
+/// Stores bucket `b` of pass `p` at index `p * RADIX_BUCKETS + b` in the returned array.
 ///
 /// ## Params
 /// - [keys]: Extracted unsigned keys of length `n`.
 /// - [passes]: Number of 8-bit passes (`4` for `u32`, `8` for `u64`).
 ///
 /// ## Returns
-/// Flat histogram array of length `passes * 256`.
+/// Flat histogram array of length `passes * RADIX_BUCKETS`.
 local radix_build_histograms(keys: [int], passes: int) -> [int] {
   n = keys.len;
   loop i {
-    // One 256-entry histogram per byte lane, stored back to back.
-    initial .counts = fill_ints(passes * 256, 0);
+    // One RADIX_BUCKETS-entry histogram per byte lane, stored back to back.
+    initial .counts = fill_ints(passes * RADIX_BUCKETS, 0);
     while i < n;
     k = keys[i] else #outOfBounds -> 0;
     // Increment one bucket per byte lane for keys[i].
     counts' = loop p {
       initial .c = counts;
       while p < passes;
-      slot = p * 256 + radix_byte_at(k, p * 8);
+      slot = p * RADIX_BUCKETS + radix_byte_at(k, p * RADIX_BITS_PER_PASS);
       cur = c[slot] else #outOfBounds -> 0;
       c' = set_int(c, slot, cur + 1);
     }.c;
@@ -53,17 +67,17 @@ local radix_build_histograms(keys: [int], passes: int) -> [int] {
 /// Returns `true` when byte pass [pass] is uniform (a single bucket holds all [n] items).
 ///
 /// ## Params
-/// - [counts]: Flat histogram table (`passes * 256`).
+/// - [counts]: Flat histogram table (`passes * RADIX_BUCKETS`).
 /// - [pass]: Zero-based byte pass index.
 /// - [n]: Total element count.
 ///
 /// ## Returns
-/// `true` iff some bucket `b` in pass [pass] has `counts[pass * 256 + b] == n`.
+/// `true` iff some bucket `b` in pass [pass] has `counts[pass * RADIX_BUCKETS + b] == n`.
 local radix_pass_is_uniform(counts: [int], pass: int, n: int) -> bool {
-  base = pass * 256;
+  base = pass * RADIX_BUCKETS;
   loop b {
     initial .uniform = false;
-    while b < 256 && !uniform;
+    while b < RADIX_BUCKETS && !uniform;
     // A bucket holding all n keys means every key has the same byte in this lane.
     if (counts[base + b] else #outOfBounds -> 0) == n {
       uniform' = true;
@@ -71,20 +85,20 @@ local radix_pass_is_uniform(counts: [int], pass: int, n: int) -> bool {
   }.uniform
 }
 
-/// Computes prefix-sum scatter offsets for byte pass [pass] in `$O(256)$` time.
+/// Computes prefix-sum scatter offsets for byte pass [pass] in `$O(RADIX_BUCKETS)$` time.
 ///
 /// ## Params
-/// - [counts]: Flat histogram table (`passes * 256`).
+/// - [counts]: Flat histogram table (`passes * RADIX_BUCKETS`).
 /// - [pass]: Zero-based byte pass index.
 ///
 /// ## Returns
-/// Array of 256 starting write offsets.
+/// Array of RADIX_BUCKETS starting write offsets.
 local radix_pass_offsets(counts: [int], pass: int) -> [int] {
-  base = pass * 256;
+  base = pass * RADIX_BUCKETS;
   loop b {
-    initial .offs = fill_ints(256, 0);
+    initial .offs = fill_ints(RADIX_BUCKETS, 0);
     initial sum = 0;
-    while b < 256;
+    while b < RADIX_BUCKETS;
     // Exclusive prefix sum: bucket b starts after all keys with a smaller byte.
     offs' = set_int(offs, b, sum);
     sum' = sum + (counts[base + b] else #outOfBounds -> 0);
@@ -98,7 +112,7 @@ local radix_pass_offsets(counts: [int], pass: int) -> [int] {
 /// - [src_i]: Source original-index array of length `n`.
 /// - [dst_k]: Destination scratch key array of length `n`.
 /// - [dst_i]: Destination scratch original-index array of length `n`.
-/// - [offs0]: Initial 256-entry bucket write cursors.
+/// - [offs0]: Initial RADIX_BUCKETS-entry bucket write cursors.
 /// - [shift]: Bit shift (`pass * 8`).
 ///
 /// ## Returns
@@ -165,7 +179,7 @@ local radix_sort_order_impl(keys: [int], passes: int) -> [int] {
         sk0 = if sk.len == 0 then fill_ints(n, 0) else sk;
         si0 = if si.len == 0 then fill_ints(n, 0) else si;
         offs = radix_pass_offsets(counts, pass);
-        shift = pass * 8;
+        shift = pass * RADIX_BITS_PER_PASS;
         if in_scratch {
           (nk, ni) = radix_scatter_pass(sk0, si0, ek, ei, offs, shift);
           ek' = nk;
@@ -193,7 +207,7 @@ local radix_sort_order_impl(keys: [int], passes: int) -> [int] {
 ///
 /// ## Returns
 /// Permutation `perm` where `sorted[i] = orig[perm[i]]`.
-radix_sort_order_u32(keys: [int]) -> [int] = radix_sort_order_impl(keys, 4);
+radix_sort_order_u32(keys: [int]) -> [int] = radix_sort_order_impl(keys, RADIX_U32_PASSES);
 
 /// Computes the stable ascending permutation indices for `u64` keys in `$O(n)$`.
 ///
@@ -202,7 +216,7 @@ radix_sort_order_u32(keys: [int]) -> [int] = radix_sort_order_impl(keys, 4);
 ///
 /// ## Returns
 /// Permutation `perm` where `sorted[i] = orig[perm[i]]`.
-radix_sort_order_u64(keys: [int]) -> [int] = radix_sort_order_impl(keys, 8);
+radix_sort_order_u64(keys: [int]) -> [int] = radix_sort_order_impl(keys, RADIX_U64_PASSES);
 
 /// Applies permutation [perm] (`out[i] = items[perm[i]]`) in place via Knuth TAOCP Vol. 3 §5.2 cycle
 /// decomposition in `$O(n)` swaps.

@@ -38,9 +38,39 @@ import kernel.value_types.{FamilyEntry, RecordEntry, TermId, ValArena, ValId, va
 
 import num.error.{int_dec_str};
 
+/// Domain hash tag for `#atom` values in memo-key hashing.
+VAL_HASH_TAG_ATOM = 7;
+
+/// Domain hash tag for `#tuple` values in memo-key hashing.
+VAL_HASH_TAG_TUPLE = 8;
+
+/// Domain hash tag for `#record` values in memo-key hashing.
+VAL_HASH_TAG_RECORD = 9;
+
+/// Domain hash tag for `#keyPath` values in memo-key hashing.
+VAL_HASH_TAG_KEYPATH = 10;
+
+/// Domain hash tag for `#family` values in memo-key hashing.
+VAL_HASH_TAG_FAMILY = 12;
+
+/// Number of digests per `(key, value)` pair in a `#family` hash frame.
+FAMILY_PAIR_STRIDE = 2;
+
+/// BLAKE3 memo-key header tag for `(fn_id, args)` argument tuples.
+MEMO_TAG_ARGS = 0x5B;
+
+/// BLAKE3 memo-key tag introducing captured environment entries.
+MEMO_TAG_CAPTURES = 0x5C;
+
+/// BLAKE3 memo-key tag for a captured closure entry.
+MEMO_TAG_CAP_CLOSURE = 0x5D;
+
+/// BLAKE3 memo-key tag for a captured non-closure value entry.
+MEMO_TAG_CAP_VAL = 0x5E;
+
 /// Distinct BLAKE3 tag for materialized `PVec` (`Array`/`Seq`) memo keys, preventing hash collisions with
-/// `#tuple` (`tag = 8`).
-local MEMO_TAG_PVEC: int = 0x5F;
+/// `#tuple` (`VAL_HASH_TAG_TUPLE`).
+MEMO_TAG_PVEC = 0x5F;
 
 /// Outcome of probing the kernel `@memoized` table on closure invocation (`eval_memo.rs::MemoLookup`).
 ///
@@ -107,14 +137,8 @@ local pop_n_digests(out: [Digest], n: int) -> ([Digest], [Digest]) {
   (popped.rem, elems)
 }
 
-/// Iteratively checks whether [root] contains any [#closure] value (`eval_memo.rs::value_contains_closure`).
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [root]: [ValId].
-///
-/// ## Returns
-/// `bool` result.
+/// Iteratively checks whether [root] in [va] contains any [#closure] value
+/// (`eval_memo.rs::value_contains_closure`).
 value_contains_closure(va: ValArena, root: ValId) -> bool {
   empty_v: [ValId] = [];
   dr = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
@@ -199,8 +223,18 @@ local enter_memo_hash(
       } else { (false, va, work, out) }
     }
   },
-  #tuple(xs) -> (true, va, push_enter_vals_rev(work.push(#finishSeq(tag: 8, n: xs.len)), xs), out),
-  #keyPath(xs) -> (true, va, push_enter_vals_rev(work.push(#finishSeq(tag: 10, n: xs.len)), xs), out),
+  #tuple(xs) -> (
+    true,
+    va,
+    push_enter_vals_rev(work.push(#finishSeq(tag: VAL_HASH_TAG_TUPLE, n: xs.len)), xs),
+    out,
+  ),
+  #keyPath(xs) -> (
+    true,
+    va,
+    push_enter_vals_rev(work.push(#finishSeq(tag: VAL_HASH_TAG_KEYPATH, n: xs.len)), xs),
+    out,
+  ),
   #atom(name, payload) -> (
     true,
     va,
@@ -253,7 +287,7 @@ local finish_memo_hash(step: MemoHashStep, interner: OptInterner, out: [Digest])
     },
     #finishAtom(name, n) -> if out.len < n { (false, out) } else {
       (rem, ds) = pop_n_digests(out, n);
-      h0 = write_sym_opt(hasher_new(#value).write_tag(7), name, interner).write_u64(n);
+      h0 = write_sym_opt(hasher_new(#value).write_tag(VAL_HASH_TAG_ATOM), name, interner).write_u64(n);
       h1 = loop i {
         initial .h = h0;
         while i < n;
@@ -264,7 +298,7 @@ local finish_memo_hash(step: MemoHashStep, interner: OptInterner, out: [Digest])
     #finishRecord(keys) -> if out.len < keys.len { (false, out) } else {
       (rem, ds) = pop_n_digests(out, keys.len);
       h1 = loop i {
-        initial .h = hasher_new(#value).write_tag(9).write_u64(keys.len);
+        initial .h = hasher_new(#value).write_tag(VAL_HASH_TAG_RECORD).write_u64(keys.len);
         while i < keys.len;
         k = keys[i] else #outOfBounds -> SymId(raw: 0);
         d = ds[i] else #outOfBounds -> dz;
@@ -272,19 +306,19 @@ local finish_memo_hash(step: MemoHashStep, interner: OptInterner, out: [Digest])
       }.h;
       (true, rem.push(h1.finish))
     },
-    #finishFamily(n) -> if out.len < n * 2 { (false, out) } else {
-      (rem, flat) = pop_n_digests(out, n * 2);
+    #finishFamily(n) -> if out.len < n * FAMILY_PAIR_STRIDE { (false, out) } else {
+      (rem, flat) = pop_n_digests(out, n * FAMILY_PAIR_STRIDE);
       raw_pairs = loop i {
         initial .acc: [DigestPair] = [];
         while i < n;
-        kd = flat[i * 2] else #outOfBounds -> dz;
-        vd = flat[i * 2 + 1] else #outOfBounds -> dz;
+        kd = flat[i * FAMILY_PAIR_STRIDE] else #outOfBounds -> dz;
+        vd = flat[i * FAMILY_PAIR_STRIDE + 1] else #outOfBounds -> dz;
         acc' = acc.push(DigestPair(kd:, vd:));
       }.acc;
       sorted = sort_digest_pairs(raw_pairs);
       dp_def = DigestPair(kd: dz, vd: dz);
       h1 = loop i {
-        initial .h = hasher_new(#value).write_tag(12).write_u64(sorted.len);
+        initial .h = hasher_new(#value).write_tag(VAL_HASH_TAG_FAMILY).write_u64(sorted.len);
         while i < sorted.len;
         p = sorted[i] else #outOfBounds -> dp_def;
         h' = h.write_digest(p.kd).write_digest(p.vd);
@@ -312,7 +346,7 @@ local hash_memo_value(store: CollStore, va: ValArena, root: ValId, interner: Opt
       initial .out: [Digest] = [];
       initial .ok = true;
       while ok && work.len > 0;
-      (rest, step) = work.pop() else #empty -> (empty_s, #finishSeq(tag: 8, n: 0));
+      (rest, step) = work.pop() else #empty -> (empty_s, #finishSeq(tag: VAL_HASH_TAG_TUPLE, n: 0));
       match step {
         #enter(v) -> {
           (ok1, va1, w1, o1) = enter_memo_hash(store, cur_va, v, interner, rest, out);
@@ -343,19 +377,19 @@ local hash_memo_args_and_caps(
   args: [ValId],
   interner: OptInterner,
 ) -> (ValArena, Digest | #none) {
-  h_base = hasher_new(#value).write_tag(0x5B).write_u32(fn_id);
+  h_base = hasher_new(#value).write_tag(MEMO_TAG_ARGS).write_u32(fn_id);
   cst = if captures.len == 0 { (true, store.vals, h_base) } else {
-    cap_def = RecordEntry(sym: SymId(raw: 0), val: ValId(raw: 0));
+    cap_def = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
     r = loop ci {
       initial .va = store.vals;
-      initial .h = h_base.write_tag(0x5C).write_u64(captures.len);
+      initial .h = h_base.write_tag(MEMO_TAG_CAPTURES).write_u64(captures.len);
       initial .ok = true;
       while ok && ci < captures.len;
       ce = captures[ci] else #outOfBounds -> cap_def;
-      h1 = h.write_u32(ce.sym.raw);
+      h1 = h.write_u32(ce.key.raw);
       match val_get(va, ce.val) {
         #closure(cl) -> {
-          h' = h1.write_tag(0x5D).write_u32(cl.body.raw).write_u64(cl.params.len);
+          h' = h1.write_tag(MEMO_TAG_CAP_CLOSURE).write_u32(cl.body.raw).write_u64(cl.params.len);
         },
         _ -> {
           (rok, va1, d) = hash_memo_value(store, va, ce.val, interner);
@@ -363,7 +397,7 @@ local hash_memo_args_and_caps(
           if !rok {
             ok' = false;
           } else {
-            h' = h1.write_tag(0x5E).write_digest(d);
+            h' = h1.write_tag(MEMO_TAG_CAP_VAL).write_digest(d);
           };
         },
       };
@@ -394,15 +428,7 @@ local memo_cache_key(fn_id: int, key_digest: Digest) -> Utf8String = int_dec_str
   ++ ":"
   ++ key_digest.to_hex;
 
-/// Probes [s]'s `@memoized` cache for closure body [body] and [args] (`EvalSession::lookup_memo_call`).
-///
-/// ## Params
-/// - [s]: [EvalSession].
-/// - [body]: [TermId].
-/// - [args]: Array of [ValId].
-///
-/// ## Returns
-/// `( EvalSession, MemoLookup, )` result.
+/// Probes [s]'s `@memoized` cache for closure [body] and [args] (`EvalSession::lookup_memo_call`).
 session_lookup_memo_call(s: EvalSession, body: TermId, args: [ValId]) -> (
   EvalSession,
   MemoLookup,
@@ -441,17 +467,8 @@ session_lookup_memo_call_with_captures(
   }
 };
 
-/// Stores a completed `@memoized` result [val] under `(fn_id, key_digest)`
+/// Stores a completed `@memoized` result [val] in [s] under `(fn_id, key_digest)`
 /// (`EvalSession::store_memo_result`).
-///
-/// ## Params
-/// - [s]: [EvalSession].
-/// - [fn_id]: `int`.
-/// - [key_digest]: `Digest`.
-/// - [val]: [ValId].
-///
-/// ## Returns
-/// [EvalSession] result.
 session_store_memo_result(
   s: EvalSession,
   fn_id: int,

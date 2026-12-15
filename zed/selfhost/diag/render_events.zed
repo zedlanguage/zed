@@ -10,6 +10,18 @@ import span.source_file.{SourceFile};
 
 import span.types.{LineCol};
 
+/// Number of 8-bit radix buckets (`256`).
+local EV_RADIX_BUCKETS = 256;
+
+/// 8-bit radix byte mask (`255`).
+local EV_RADIX_MASK = 255;
+
+/// Number of 8-bit radix passes for 32-bit line numbers (`4`).
+local EV_RADIX_PASSES = 4;
+
+/// Bits shifted per radix pass (`8`).
+local EV_RADIX_SHIFT_BITS = 8;
+
 /// Maximum consecutive lines printed verbatim for a single multi-line label before eliding middle lines.
 MAX_VERBATIM_MULTILINE = 5;
 
@@ -152,11 +164,11 @@ local event_radix_pass(src: [LineEvent], dst: [LineEvent], shift: int[0..]) -> {
   n = src.len;
   def = LineEvent(line_no: 0, label_idx: 0);
   hist = loop i {
-    initial .counts = zero_int_buf(256);
+    initial .counts = zero_int_buf(EV_RADIX_BUCKETS);
     initial .uniform = false;
     while i < n;
     ev = src[i] else #outOfBounds -> def;
-    b = bitAnd(shr(ev.line_no, shift), 255);
+    b = bitAnd(shr(ev.line_no, shift), EV_RADIX_MASK);
     c = (counts[b] else #outOfBounds -> 0) + 1;
     counts' = counts.set(b, c) else #outOfBounds -> [];
     if c == n {
@@ -170,7 +182,7 @@ local event_radix_pass(src: [LineEvent], dst: [LineEvent], shift: int[0..]) -> {
     offs = loop b {
       initial .cs = hist.counts;
       initial sum = 0;
-      while b < 256;
+      while b < EV_RADIX_BUCKETS;
       v = cs[b] else #outOfBounds -> 0;
       cs' = cs.set(b, sum) else #outOfBounds -> [];
       sum' = sum + v;
@@ -180,7 +192,7 @@ local event_radix_pass(src: [LineEvent], dst: [LineEvent], shift: int[0..]) -> {
       initial cur_offs = offs;
       while i < n;
       ev = src[i] else #outOfBounds -> def;
-      b = bitAnd(shr(ev.line_no, shift), 255);
+      b = bitAnd(shr(ev.line_no, shift), EV_RADIX_MASK);
       pos = cur_offs[b] else #outOfBounds -> 0;
       out' = out.set(pos, ev) else #outOfBounds -> [];
       cur_offs' = cur_offs.set(b, pos + 1) else #outOfBounds -> [];
@@ -202,8 +214,8 @@ local radix_sort_events_by_line(events: [LineEvent]) -> [LineEvent] {
     loop pass {
       initial .cur = events;
       initial buf = zero_event_buf(events.len);
-      while pass < 4;
-      step = event_radix_pass(cur, buf, max(pass * 8, 0));
+      while pass < EV_RADIX_PASSES;
+      step = event_radix_pass(cur, buf, max(pass * EV_RADIX_SHIFT_BITS, 0));
       if !step.skipped {
         buf' = cur;
         cur' = step.out;

@@ -6,6 +6,24 @@
 //! Algebra runs in $O(K_1 + K_2)$, normalization in $O(K \log K)$, and membership in linear scan ($K \le 4$)
 //! or $O(\log K)$ binary search ($K > 4$).
 
+/// Maximum integer span lowered to a single 64-bit bitmask (`64`).
+local IS_BITMASK64_MAX_SPAN = 64;
+
+/// Maximum interval count lowered to linear range checks (`4`).
+local IS_LINEAR_MAX_INTERVALS = 4;
+
+/// Maximum integer span lowered to a `.rodata` bitset (`4096`).
+local IS_RODATA_BITSET_MAX_SPAN = 4096;
+
+/// Minimum intervals required for dense-prefix hybrid lowering (`3`).
+local IS_DENSE_PREFIX_MIN_INTERVALS = 3;
+
+/// Minimum gap triggering dense-prefix splitting (`64`).
+local IS_DENSE_PREFIX_MIN_GAP = 64;
+
+/// Maximum signed 64-bit integer (`2^63 - 1`).
+local IS_I64_MAX = 9223372036854775807;
+
 /// Non-empty closed `i64` interval $[lo, hi]$ with $lo \le hi$.
 /// ## Fields
 /// - [lo]: inclusive lower bound.
@@ -30,25 +48,25 @@ struct IntervalSpanInfo { lo: int, span: int }
 struct CanonicalIntervalSet { intervals: [ClosedInterval] }
 
 /// Maximum total span ($hi - lo + 1$) eligible for a single-word 64-bit bitmask (`64`).
-bitmask64_max_span() -> int = 64;
+bitmask64_max_span() -> int = IS_BITMASK64_MAX_SPAN;
 
 /// Maximum disjoint interval count eligible for inline linear checks (`4`).
-linear_max_intervals() -> int = 4;
+linear_max_intervals() -> int = IS_LINEAR_MAX_INTERVALS;
 
 /// Maximum bounded span ($hi - lo + 1$) eligible for a `.rodata` compact bitset (`4096`).
-rodata_bitset_max_span() -> int = 4096;
+rodata_bitset_max_span() -> int = IS_RODATA_BITSET_MAX_SPAN;
 
 /// Minimum dense-prefix interval count before splitting off a sparse high tail (`3`).
-dense_prefix_min_intervals() -> int = 3;
+dense_prefix_min_intervals() -> int = IS_DENSE_PREFIX_MIN_INTERVALS;
 
 /// Minimum gap (`tail_lo - prefix_hi`) required to trigger a dense-prefix split (`64`).
-dense_prefix_min_gap() -> int = 64;
+dense_prefix_min_gap() -> int = IS_DENSE_PREFIX_MIN_GAP;
 
 /// Exact signed 64-bit minimum value `i64::MIN` ($-2^{63}$).
-i64_min() -> int = -9223372036854775807 - 1;
+i64_min() -> int = -IS_I64_MAX - 1;
 
 /// Exact signed 64-bit maximum value `i64::MAX` ($2^{63} - 1$).
-i64_max() -> int = 9223372036854775807;
+i64_max() -> int = IS_I64_MAX;
 
 /// Constructs closed $[lo, hi]$, returning `#none` if $lo > hi$.
 closed_interval_new(lo: int, hi: int) -> ClosedInterval | #none = if lo <= hi {

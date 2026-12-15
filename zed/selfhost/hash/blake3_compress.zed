@@ -9,35 +9,122 @@
 /// primes $p \in \{2, 3, 5, 7, 11, 13, 17, 19\}$).
 ///
 /// ## Returns
-/// Eight 32-bit unsigned IV words.
-b3_iv() -> [int] = [
-  0x6A09_E667,
-  0xBB67_AE85,
-  0x3C6E_F372,
-  0xA54F_F53A,
-  0x510E_527F,
-  0x9B05_688C,
-  0x1F83_D9AB,
-  0x5BE0_CD19,
-];
+/// Eight 32-bit unsigned IV words. First 32-bit BLAKE3 initialization vector word (fractional part of
+/// $\sqrt{2}$).
+local B3_IV_0 = 0x6A09_E667;
+
+/// Second 32-bit BLAKE3 initialization vector word (fractional part of $\sqrt{3}$).
+local B3_IV_1 = 0xBB67_AE85;
+
+/// Third 32-bit BLAKE3 initialization vector word (fractional part of $\sqrt{5}$).
+local B3_IV_2 = 0x3C6E_F372;
+
+/// Fourth 32-bit BLAKE3 initialization vector word (fractional part of $\sqrt{7}$).
+local B3_IV_3 = 0xA54F_F53A;
+
+/// Fifth 32-bit BLAKE3 initialization vector word (fractional part of $\sqrt{11}$).
+local B3_IV_4 = 0x510E_527F;
+
+/// Sixth 32-bit BLAKE3 initialization vector word (fractional part of $\sqrt{13}$).
+local B3_IV_5 = 0x9B05_688C;
+
+/// Seventh 32-bit BLAKE3 initialization vector word (fractional part of $\sqrt{17}$).
+local B3_IV_6 = 0x1F83_D9AB;
+
+/// Eighth 32-bit BLAKE3 initialization vector word (fractional part of $\sqrt{19}$).
+local B3_IV_7 = 0x5BE0_CD19;
+
+/// Byte size of one BLAKE3 compression block (`64`).
+B3_BLOCK_BYTES = 64;
+
+/// Byte size of one BLAKE3 Merkle leaf chunk (`1024`).
+local B3_CHUNK_BYTES = 1024;
+
+/// Default BLAKE3 digest length in bytes (`32`).
+local B3_OUT_BYTES = 32;
+
+/// BLAKE3 domain flag `CHUNK_END` (`2`).
+local B3_FLAG_CHUNK_END_VAL = 2;
+
+/// BLAKE3 domain flag `PARENT` (`4`).
+local B3_FLAG_PARENT_VAL = 4;
+
+/// BLAKE3 domain flag `ROOT` (`8`).
+local B3_FLAG_ROOT_VAL = 8;
+
+/// BLAKE3 domain flag `KEYED_HASH` (`16`).
+local B3_FLAG_KEYED_HASH_VAL = 16;
+
+/// BLAKE3 domain flag `DERIVE_KEY_CONTEXT` (`32`).
+local B3_FLAG_DERIVE_KEY_CONTEXT_VAL = 32;
+
+/// BLAKE3 domain flag `DERIVE_KEY_MATERIAL` (`64`).
+local B3_FLAG_DERIVE_KEY_MATERIAL_VAL = 64;
+
+/// Unsigned 32-bit mask (`0xFFFF_FFFF`).
+local B3_U32_MASK = 0xFFFF_FFFF;
+
+/// Bit width of a 32-bit BLAKE3 state word (`32`).
+local B3_U32_BITS = 32;
+
+/// Unsigned 8-bit byte mask (`0xFF`).
+B3_BYTE_MASK = 0xFF;
+
+/// Number of bytes per 32-bit little-endian word (`4`).
+local B3_BYTES_PER_WORD = 4;
+
+/// Little-endian byte shift for byte index 1 (`8`).
+local B3_BYTE_SHIFT_1 = 8;
+
+/// Little-endian byte shift for byte index 2 (`16`).
+local B3_BYTE_SHIFT_2 = 16;
+
+/// Little-endian byte shift for byte index 3 (`24`).
+local B3_BYTE_SHIFT_3 = 24;
+
+/// Number of 32-bit words in a BLAKE3 message block (`16`).
+local B3_BLOCK_WORDS = 16;
+
+/// Number of 32-bit words in a BLAKE3 chaining value (`8`).
+local B3_CV_WORDS = 8;
+
+/// Total number of BLAKE3 compression rounds (`7`).
+local B3_ROUNDS = 7;
+
+/// Last round index that applies message schedule permutation (`6`).
+local B3_LAST_PERMUTE_ROUND = 6;
+
+/// First quarter-round right rotation (`16` bits).
+local B3_ROT_1 = 16;
+
+/// Second quarter-round right rotation (`12` bits).
+local B3_ROT_2 = 12;
+
+/// Third quarter-round right rotation (`8` bits).
+local B3_ROT_3 = 8;
+
+/// Fourth quarter-round right rotation (`7` bits).
+local B3_ROT_4 = 7;
+
+b3_iv() -> [int] = [B3_IV_0, B3_IV_1, B3_IV_2, B3_IV_3, B3_IV_4, B3_IV_5, B3_IV_6, B3_IV_7];
 
 /// Byte size of one BLAKE3 compression input block (`64`).
 ///
 /// ## Returns
 /// `64`.
-b3_block_len() -> int = 64;
+b3_block_len() -> int = B3_BLOCK_BYTES;
 
 /// Byte size of one BLAKE3 Merkle leaf chunk (`1024` = 16 blocks).
 ///
 /// ## Returns
 /// `1024`.
-b3_chunk_len() -> int = 1024;
+b3_chunk_len() -> int = B3_CHUNK_BYTES;
 
 /// Standard BLAKE3 digest byte length (`32`).
 ///
 /// ## Returns
 /// `32`.
-b3_out_len() -> int = 32;
+b3_out_len() -> int = B3_OUT_BYTES;
 
 /// Domain flag marking the first 64-byte block of a chunk (`1 << 0`).
 ///
@@ -49,37 +136,37 @@ b3_flag_chunk_start() -> int = 1;
 ///
 /// ## Returns
 /// `2`.
-b3_flag_chunk_end() -> int = 2;
+b3_flag_chunk_end() -> int = B3_FLAG_CHUNK_END_VAL;
 
 /// Domain flag marking an internal Merkle parent merge block (`1 << 2`).
 ///
 /// ## Returns
 /// `4`.
-b3_flag_parent() -> int = 4;
+b3_flag_parent() -> int = B3_FLAG_PARENT_VAL;
 
 /// Domain flag marking the final root output compression (`1 << 3`).
 ///
 /// ## Returns
 /// `8`.
-b3_flag_root() -> int = 8;
+b3_flag_root() -> int = B3_FLAG_ROOT_VAL;
 
 /// Domain flag marking keyed MAC mode (`1 << 4`).
 ///
 /// ## Returns
 /// `16`.
-b3_flag_keyed_hash() -> int = 16;
+b3_flag_keyed_hash() -> int = B3_FLAG_KEYED_HASH_VAL;
 
 /// Domain flag marking stage-1 KDF context hashing (`1 << 5`).
 ///
 /// ## Returns
 /// `32`.
-b3_flag_derive_key_context() -> int = 32;
+b3_flag_derive_key_context() -> int = B3_FLAG_DERIVE_KEY_CONTEXT_VAL;
 
 /// Domain flag marking stage-2 KDF key-material hashing (`1 << 6`).
 ///
 /// ## Returns
 /// `64`.
-b3_flag_derive_key_material() -> int = 64;
+b3_flag_derive_key_material() -> int = B3_FLAG_DERIVE_KEY_MATERIAL_VAL;
 
 /// Computes modular 32-bit unsigned addition $(a + b) \bmod 2^{32}$.
 ///
@@ -89,7 +176,7 @@ b3_flag_derive_key_material() -> int = 64;
 ///
 /// ## Returns
 /// Wrapped 32-bit sum in `0..=0xFFFF_FFFF`.
-b3_u32_add(a: int, b: int) -> int = bitAnd(a + b, 0xFFFF_FFFF);
+b3_u32_add(a: int, b: int) -> int = bitAnd(a + b, B3_U32_MASK);
 
 /// Computes 32-bit right rotation $\operatorname{ROTR}_r(x)$ for $r \in [0, 32]$.
 ///
@@ -100,8 +187,8 @@ b3_u32_add(a: int, b: int) -> int = bitAnd(a + b, 0xFFFF_FFFF);
 /// ## Returns
 /// Rotated 32-bit word in `0..=0xFFFF_FFFF`.
 b3_u32_rotr(x: int, r: int[0..=32]) -> int {
-  u = bitAnd(x, 0xFFFF_FFFF);
-  bitAnd(bitOr(shr(u, r), shl(u, 32 - r)), 0xFFFF_FFFF)
+  u = bitAnd(x, B3_U32_MASK);
+  bitAnd(bitOr(shr(u, r), shl(u, B3_U32_BITS - r)), B3_U32_MASK)
 }
 
 /// Unboxed 16-word internal state matrix for BLAKE3 compression (`4 x 4` 32-bit words).
@@ -162,14 +249,14 @@ struct B3State {
 local b3_g(va: int, vb: int, vc: int, vd: int, mx: int, my: int) -> (int, int, int, int) {
   // First half-round: mix `mx` with rotations 16 and 12.
   a1 = b3_u32_add(b3_u32_add(va, vb), mx);
-  d1 = b3_u32_rotr(bitXor(vd, a1), 16);
+  d1 = b3_u32_rotr(bitXor(vd, a1), B3_ROT_1);
   c1 = b3_u32_add(vc, d1);
-  b1 = b3_u32_rotr(bitXor(vb, c1), 12);
+  b1 = b3_u32_rotr(bitXor(vb, c1), B3_ROT_2);
   // Second half-round: mix `my` with rotations 8 and 7.
   a2 = b3_u32_add(b3_u32_add(a1, b1), my);
-  d2 = b3_u32_rotr(bitXor(d1, a2), 8);
+  d2 = b3_u32_rotr(bitXor(d1, a2), B3_ROT_3);
   c2 = b3_u32_add(c1, d2);
-  b2 = b3_u32_rotr(bitXor(b1, c2), 7);
+  b2 = b3_u32_rotr(bitXor(b1, c2), B3_ROT_4);
   (a2, b2, c2, d2)
 }
 
@@ -277,18 +364,18 @@ b3_compress(cv: [int], block_words: [int], counter: int, block_len: int, flags: 
     s9: iv[1] else #outOfBounds -> 0,
     s10: iv[2] else #outOfBounds -> 0,
     s11: iv[3] else #outOfBounds -> 0,
-    s12: bitAnd(counter, 0xFFFF_FFFF),
-    s13: bitAnd(shr(counter, 32), 0xFFFF_FFFF),
-    s14: bitAnd(block_len, 0xFFFF_FFFF),
-    s15: bitAnd(flags, 0xFFFF_FFFF),
+    s12: bitAnd(counter, B3_U32_MASK),
+    s13: bitAnd(shr(counter, B3_U32_BITS), B3_U32_MASK),
+    s14: bitAnd(block_len, B3_U32_MASK),
+    s15: bitAnd(flags, B3_U32_MASK),
   );
   // Perform 7 full rounds, permuting the message schedule after rounds 0..6.
   final_st = loop r {
     initial .st = st0;
     initial mw = block_words;
-    while r < 7;
+    while r < B3_ROUNDS;
     st' = b3_round(st, mw);
-    mw' = if r < 6 then b3_permute_words(mw) else mw;
+    mw' = if r < B3_LAST_PERMUTE_ROUND then b3_permute_words(mw) else mw;
   }.st;
   // Final feed-forward XOR: `out[i] = st[i] ^ st[i+8]`, `out[i+8] = st[i+8] ^ cv[i]`.
   [
@@ -318,7 +405,7 @@ b3_compress(cv: [int], block_words: [int], counter: int, block_len: int, flags: 
 ///
 /// ## Returns
 /// 8-word chaining value slice.
-b3_first_8_words(words16: [int]) -> [int] = words16.slice(0, 8);
+b3_first_8_words(words16: [int]) -> [int] = words16.slice(0, B3_CV_WORDS);
 
 /// Decodes up to `64` bytes from `bs[start .. start + count]` into 16 little-endian 32-bit unsigned words
 /// (zero-padded beyond [count]).
@@ -331,13 +418,13 @@ b3_first_8_words(words16: [int]) -> [int] = words16.slice(0, 8);
 /// ## Returns
 /// 16 little-endian 32-bit unsigned words.
 b3_words_from_bytes(bs: [int], start: int, count: int) -> [int] {
-  for wi in 0..<16 {
-    base = wi * 4;
-    b0 = if base < count then bitAnd(bs[start + base] else #outOfBounds -> 0, 0xFF) else 0;
-    b1 = if base + 1 < count then bitAnd(bs[start + base + 1] else #outOfBounds -> 0, 0xFF) else 0;
-    b2 = if base + 2 < count then bitAnd(bs[start + base + 2] else #outOfBounds -> 0, 0xFF) else 0;
-    b3 = if base + 3 < count then bitAnd(bs[start + base + 3] else #outOfBounds -> 0, 0xFF) else 0;
-    bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+  for wi in 0..<B3_BLOCK_WORDS {
+    base = wi * B3_BYTES_PER_WORD;
+    b0 = if base < count then bitAnd(bs[start + base] else #outOfBounds -> 0, B3_BYTE_MASK) else 0;
+    b1 = if base + 1 < count then bitAnd(bs[start + base + 1] else #outOfBounds -> 0, B3_BYTE_MASK) else 0;
+    b2 = if base + 2 < count then bitAnd(bs[start + base + 2] else #outOfBounds -> 0, B3_BYTE_MASK) else 0;
+    b3 = if base + 3 < count then bitAnd(bs[start + base + 3] else #outOfBounds -> 0, B3_BYTE_MASK) else 0;
+    bitOr(bitOr(b0, shl(b1, B3_BYTE_SHIFT_1)), bitOr(shl(b2, B3_BYTE_SHIFT_2), shl(b3, B3_BYTE_SHIFT_3)))
   }
 }
 
@@ -348,7 +435,10 @@ b3_words_from_bytes(bs: [int], start: int, count: int) -> [int] {
 ///
 /// ## Returns
 /// 8 little-endian 32-bit unsigned key words.
-b3_words_from_key_bytes(key: [int]) -> [int] = b3_words_from_bytes(key, 0, 32).slice(0, 8);
+b3_words_from_key_bytes(key: [int]) -> [int] = b3_words_from_bytes(key, 0, B3_OUT_BYTES).slice(
+  0,
+  B3_CV_WORDS,
+);
 
 /// Appends [byte_count] little-endian bytes serialized from 32-bit unsigned [words] directly onto [out] in
 /// $O(\text{byte\_count})$ time with zero intermediate chunk allocation.
@@ -365,11 +455,11 @@ b3_append_words_bytes(out: [int], words: [int], byte_count: int) -> [int] {
   loop i {
     initial .acc = out;
     while i < n;
-    w = words[i div 4] else #outOfBounds -> 0;
-    sh = i mod 4 * 8;
+    w = words[i div B3_BYTES_PER_WORD] else #outOfBounds -> 0;
+    sh = i mod B3_BYTES_PER_WORD * B3_BYTE_SHIFT_1;
     // Narrow `sh` explicitly into `0..=24` so `shr` proves non-negative shift count.
     s = if sh < 0 then 0 else sh;
-    acc' = acc.push(bitAnd(shr(w, s), 0xFF));
+    acc' = acc.push(bitAnd(shr(w, s), B3_BYTE_MASK));
   }.acc
 }
 

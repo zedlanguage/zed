@@ -11,6 +11,57 @@
 
 import types.core_rt.fmt_num.{int_to_str};
 
+/// Fixed-point numerator approximating $\log_{10}(2) \cdot 2^{32}$ (`1292913986`).
+local F2D_LOG10_2_NUM = 1292913986;
+
+/// Fixed-point denominator $2^{32}$ (`4294967296`).
+local F2D_LOG10_2_DEN = 4294967296;
+
+/// Decimal radix (`10`).
+local F2D_DEC_BASE = 10;
+
+/// Maximum decimal digit (`9`).
+local F2D_MAX_DIGIT = 9;
+
+/// Binary-16 sign-bit divisor ($2^{15}$ = `32768`).
+local F16_SIGN_DIV = 32768;
+
+/// Binary-32 sign-bit multiplier ($2^{31}$ = `2147483648`).
+local F32_SIGN_MUL = 2147483648;
+
+/// Binary-16 significand modulus ($2^{10}$ = `1024`).
+local F16_FRAC_MOD = 1024;
+
+/// Binary-16 exponent modulus ($2^5$ = `32`).
+local F16_EXP_MOD = 32;
+
+/// Binary-16 all-ones special exponent (`31`).
+local F16_EXP_MAX = 31;
+
+/// Binary-16 subnormal normalization target bit length (`11`).
+local F16_SUBNORM_TARGET_BITS = 11;
+
+/// Binary-32 exponent bias (`127`).
+local F32_EXP_BIAS = 127;
+
+/// Binary-16 subnormal exponent bias (`14`).
+local F16_SUBNORM_BIAS = 14;
+
+/// Difference between binary-32 and binary-16 exponent biases (`127 - 15` = `112`).
+local F16_TO_F32_BIAS_DELTA = 112;
+
+/// Binary-32 significand scale ($2^{23}$ = `8388608`).
+local F32_FRAC_SCALE = 8388608;
+
+/// Binary-16-to-32 significand left-shift multiplier ($2^{13}$ = `8192`).
+local F16_TO_F32_FRAC_MUL = 8192;
+
+/// Binary-32 positive infinity bit pattern (`0x7F80_0000` = `2139095040`).
+local F32_INF_BITS = 2139095040;
+
+/// Binary-32 canonical quiet NaN bit pattern (`0x7FC0_0000` = `2143289344`).
+local F32_QNAN_BITS = 2143289344;
+
 /// Finite nonzero float decoded into the exact scaled interval that rounds back to it.
 ///
 /// The value is `mant * 2^exp`; the lower rounding boundary is `(mant - minus) * 2^exp` and the upper
@@ -139,7 +190,7 @@ flt_decode(frac: int, biased_exp: int, frac_bits: int, bias: int) -> FltDecoded 
 /// `floor((bit_length(high - 1) + exp) * 1292913986 / 2^32)`.
 local estimate_scaling_factor(high: int, exp: int) -> int {
   // `1292913986 == floor(2^32 * log10(2))`; floor division matches Rust's arithmetic right shift.
-  (bit_length(high - 1) + exp) * 1292913986 div 4294967296
+  (bit_length(high - 1) + exp) * F2D_LOG10_2_NUM div F2D_LOG10_2_DEN
 }
 
 /// Multiplies the value and both boundary numerators of a Dragon4 state by ten.
@@ -150,7 +201,7 @@ local estimate_scaling_factor(high: int, exp: int) -> int {
 /// ## Returns
 /// `s` with `mant`, `minus`, and `plus` scaled by `10`.
 local dragon_times10(s: DragonState) -> DragonState {
-  s with { mant = s.mant * 10, minus = s.minus * 10, plus = s.plus * 10 }
+  s with { mant = s.mant * F2D_DEC_BASE, minus = s.minus * F2D_DEC_BASE, plus = s.plus * F2D_DEC_BASE }
 }
 
 /// Builds the initial fractional state `v = mant / scale` with `scale` absorbing `10^k * 2^-exp`.
@@ -168,7 +219,7 @@ local dragon_initial(d: FltDecoded, k: int) -> DragonState {
     DragonState(mant: d.mant * two, minus: d.minus * two, plus: d.plus * two, scale: 1)
   } else { DragonState(mant: d.mant, minus: d.minus, plus: d.plus, scale: two) };
   // Apply `10^-k` the same way: positive `k` grows the denominator, negative `k` the numerators.
-  ten = pow_int(10, abs(k));
+  ten = pow_int(F2D_DEC_BASE, abs(k));
   if k >= 0 { base with { scale = base.scale * ten } } else {
     base with { mant = base.mant * ten, minus = base.minus * ten, plus = base.plus * ten }
   }
@@ -220,7 +271,7 @@ local round_up_digits(digits: [int]) -> [int] {
   // Position of the last digit that is not `9` (`-1` when every digit is `9`).
   pos = loop {
     initial .i = digits.len - 1;
-    while i >= 0 && (digits[i] else #outOfBounds -> 0) == 9;
+    while i >= 0 && (digits[i] else #outOfBounds -> 0) == F2D_MAX_DIGIT;
     i' = i - 1;
   }.i;
   loop {
@@ -309,24 +360,24 @@ digits_to_dec_str(sd: ShortestDigits) -> Utf8String {
 /// Raw `f32` bits of the same value.
 widen_f16_bits_to_f32(bits: int) -> int {
   // Split the 1-bit sign, 5-bit exponent, and 10-bit fraction.
-  sign = bits div 32768 * 2147483648;
-  e = bits div 1024 mod 32;
-  frac = bits mod 1024;
+  sign = bits div F16_SIGN_DIV * F32_SIGN_MUL;
+  e = bits div F16_FRAC_MOD mod F16_EXP_MOD;
+  frac = bits mod F16_FRAC_MOD;
   if e == 0 {
     if frac == 0 {
       // Signed zero keeps only its sign bit.
       sign
     } else {
       // Subnormal: shift the leading fraction bit into the hidden position (`leading_zeros - 21` in Rust).
-      shift = 11 - bit_length(frac);
-      norm_frac = frac * pow_int(2, shift) mod 1024;
-      sign + (127 - 14 - shift) * 8388608 + norm_frac * 8192
+      shift = F16_SUBNORM_TARGET_BITS - bit_length(frac);
+      norm_frac = frac * pow_int(2, shift) mod F16_FRAC_MOD;
+      sign + (F32_EXP_BIAS - F16_SUBNORM_BIAS - shift) * F32_FRAC_SCALE + norm_frac * F16_TO_F32_FRAC_MUL
     }
-  } else if e == 31 {
+  } else if e == F16_EXP_MAX {
     // Infinity keeps its sign; NaN payloads collapse to the canonical quiet NaN.
-    if frac == 0 { sign + 2139095040 } else { 2143289344 }
+    if frac == 0 { sign + F32_INF_BITS } else { F32_QNAN_BITS }
   } else {
     // Normal: rebias the exponent from 15 to 127 and left-align the fraction.
-    sign + (e + 112) * 8388608 + frac * 8192
+    sign + (e + F16_TO_F32_BIAS_DELTA) * F32_FRAC_SCALE + frac * F16_TO_F32_FRAC_MUL
   }
 }

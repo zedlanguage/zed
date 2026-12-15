@@ -47,6 +47,12 @@ import types.dnf_scalar.{
 
 import types.error.{TypeRefusal};
 
+/// Boolean bitmask containing both `false` (bit 0) and `true` (bit 1) (`3`).
+local DNF_BOOL_BOTH = 3;
+
+/// Boolean bitmask value for `true` (bit 1 = `2`).
+local DNF_BOOL_TRUE_BIT = 2;
+
 /// Complete 18-carrier-partitioned DNF for a set-theoretic type expression.
 ///
 /// ## Fields
@@ -127,7 +133,7 @@ dnf_empty() -> Dnf = Dnf(
 /// Universal [Dnf].
 dnf_full() -> Dnf = Dnf(
   unit: true,
-  bool_bits: 3,
+  bool_bits: DNF_BOOL_BOTH,
   int_set: int_set_full(),
   rat: true,
   f16: float_set_full(#f16),
@@ -155,9 +161,9 @@ dnf_full() -> Dnf = Dnf(
 /// ## Returns
 /// Bitwise OR in `0..=3`.
 local bool_bits_or(a: int, b: int) -> int {
-  f = a mod 2 == 1 || b mod 2 == 1;
-  t = a >= 2 || b >= 2;
-  (if f then 1 else 0) + (if t then 2 else 0)
+  f = a mod DNF_BOOL_TRUE_BIT == 1 || b mod DNF_BOOL_TRUE_BIT == 1;
+  t = a >= DNF_BOOL_TRUE_BIT || b >= DNF_BOOL_TRUE_BIT;
+  (if f then 1 else 0) + (if t then DNF_BOOL_TRUE_BIT else 0)
 }
 
 /// Componentwise 2-bit boolean AND (`a & b` over `0..=3`).
@@ -169,9 +175,9 @@ local bool_bits_or(a: int, b: int) -> int {
 /// ## Returns
 /// Bitwise AND in `0..=3`.
 local bool_bits_and(a: int, b: int) -> int {
-  f = a mod 2 == 1 && b mod 2 == 1;
-  t = a >= 2 && b >= 2;
-  (if f then 1 else 0) + (if t then 2 else 0)
+  f = a mod DNF_BOOL_TRUE_BIT == 1 && b mod DNF_BOOL_TRUE_BIT == 1;
+  t = a >= DNF_BOOL_TRUE_BIT && b >= DNF_BOOL_TRUE_BIT;
+  (if f then 1 else 0) + (if t then DNF_BOOL_TRUE_BIT else 0)
 }
 
 /// Componentwise complement `!d` across all 18 disjoint carriers.
@@ -200,7 +206,7 @@ dnf_complement(d: Dnf) -> DnfRes = match int_set_complement(d.int_set) {
                 #ok(nr) -> #ok(
                   Dnf(
                     unit: !d.unit,
-                    bool_bits: 3 - d.bool_bits,
+                    bool_bits: DNF_BOOL_BOTH - d.bool_bits,
                     int_set: ni,
                     rat: !d.rat,
                     f16: float_set_neg(d.f16, #f16),

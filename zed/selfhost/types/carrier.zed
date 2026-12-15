@@ -4,6 +4,33 @@
 //! Mirrors `crates/zed-types/src/carrier.rs` 1-to-1 across all 18 disjoint runtime value carriers
 //! (`CARRIER_COUNT = 18`, $O(1)$ bit operations).
 
+/// Total number of carrier domains (`18`).
+CARRIER_TOTAL = 18;
+
+/// Universal bitmask covering all 18 carriers ($2^{18} - 1$).
+CARRIER_MASK_ALL_BITS = 262143;
+
+/// Bitmask covering the four IEEE float carriers (`f16 | bf16 | f32 | f64`).
+CARRIER_MASK_FLOATS_BITS = 240;
+
+/// Bitmask covering all numeric carriers (`int | rat | f16 | bf16 | f32 | f64`).
+CARRIER_MASK_NUMERIC_BITS = 252;
+
+/// Bitmask covering unconditionally unboxed scalar carriers.
+CARRIER_MASK_UNBOXED_BITS = 243;
+
+/// Bitmask covering unconditionally heap RC carriers.
+CARRIER_MASK_HEAP_RC_BITS = 196360;
+
+/// Lowest compound carrier index (`#tuple` = `10`).
+CARRIER_COMPOUND_LO = 10;
+
+/// Highest contiguous compound carrier index (`#fn` = `15`).
+CARRIER_COMPOUND_HI = 15;
+
+/// Carrier index for `#range` (`17`).
+CARRIER_IDX_RANGE = 17;
+
 /// Disjoint runtime value carrier in Zed's set-theoretic type universe.
 ///
 /// Every concrete runtime value belongs to exactly one [Carrier]; distinct carriers share no values.
@@ -49,7 +76,7 @@ struct CarrierMask { bits: int }
 /// ## Returns
 /// Constant `18`.
 carrier_count() -> int {
-  18
+  CARRIER_TOTAL
 }
 
 /// All 18 [Carrier] variants in canonical ascending bit order.
@@ -103,7 +130,7 @@ value_repr_union(a: ValueRepr, b: ValueRepr) -> ValueRepr {
 /// ## Returns
 /// Matching [Carrier] or `#none`.
 carrier_from_bit(bit: int) -> Carrier | #none {
-  if bit < 0 || bit >= 18 { #none } else {
+  if bit < 0 || bit >= CARRIER_TOTAL { #none } else {
     tbl = all_carriers();
     tbl[bit] else #outOfBounds -> #none
   }
@@ -240,7 +267,7 @@ carrier_is_float(c: Carrier) -> bool {
 /// `true` for `#tuple`, `#struct`, `#array`, `#map`, `#set`, `#fn`, `#range`.
 carrier_is_compound(c: Carrier) -> bool {
   idx = carrier_bit_index(c);
-  idx >= 10 && idx <= 15 || idx == 17
+  idx >= CARRIER_COMPOUND_LO && idx <= CARRIER_COMPOUND_HI || idx == CARRIER_IDX_RANGE
 }
 
 /// Empty carrier mask (`never`, bits `0`).
@@ -252,35 +279,35 @@ carrier_mask_empty() -> CarrierMask {
 
 /// Universal carrier mask containing all 18 carriers (`any`, $2^{18} - 1 = 262143$).
 /// ## Returns
-/// `CarrierMask(bits: 262143)`.
+/// `CarrierMask(bits: CARRIER_MASK_ALL_BITS)`.
 carrier_mask_all() -> CarrierMask {
   CarrierMask(bits: 262143)
 }
 
 /// Mask of all four IEEE float carriers (`f16 | bf16 | f32 | f64`, `240`).
 /// ## Returns
-/// `CarrierMask(bits: 240)`.
+/// `CarrierMask(bits: CARRIER_MASK_FLOATS_BITS)`.
 carrier_mask_floats() -> CarrierMask {
   CarrierMask(bits: 240)
 }
 
 /// Mask of all numeric carriers (`int | rat | f16 | bf16 | f32 | f64`, `252`).
 /// ## Returns
-/// `CarrierMask(bits: 252)`.
+/// `CarrierMask(bits: CARRIER_MASK_NUMERIC_BITS)`.
 carrier_mask_numeric() -> CarrierMask {
   CarrierMask(bits: 252)
 }
 
 /// Mask of all unconditionally unboxed scalar carriers (`243`).
 /// ## Returns
-/// `CarrierMask(bits: 243)`.
+/// `CarrierMask(bits: CARRIER_MASK_UNBOXED_BITS)`.
 carrier_mask_always_unboxed() -> CarrierMask {
   CarrierMask(bits: 243)
 }
 
 /// Mask of all unconditionally heap RC carriers (`196360`).
 /// ## Returns
-/// `CarrierMask(bits: 196360)`.
+/// `CarrierMask(bits: CARRIER_MASK_HEAP_RC_BITS)`.
 carrier_mask_always_heap_rc() -> CarrierMask {
   CarrierMask(bits: 196360)
 }
@@ -316,9 +343,9 @@ carrier_mask_is_empty(m: CarrierMask) -> bool {
 /// ## Params
 /// - [m]: carrier mask.
 /// ## Returns
-/// `true` iff `m.bits == 262143`.
+/// `true` iff `m.bits == CARRIER_MASK_ALL_BITS`.
 carrier_mask_is_all(m: CarrierMask) -> bool {
-  m.bits == 262143
+  m.bits == CARRIER_MASK_ALL_BITS
 }
 
 /// Returns `true` iff [c] is set in [m].
