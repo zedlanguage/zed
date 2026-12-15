@@ -49,13 +49,23 @@ import mop_checks.{
   ct_fp_mop_ok,
   ct_inst_ok,
   decode_with_pcs,
+  is_bad_frame_load,
+  is_bad_frame_store,
   is_fp_reg,
   meets_inst_ok,
   step_rsp_delta,
   verify_branch_targets,
 };
 
+import x64_abi_consts.{STACK_SLOT_ALIGN_MASK, STACK_SLOT_BYTES, SYSV_CALLER_SAVED_GPR_MASK, X64_REG_MASK_ALL};
+
+import x64_enc_consts.{IMM32_BYTES};
+
 import mop_lower.{
+  MOP_FLAG_GPR_TO_XMM,
+  MOP_FLAG_VAR_SHIFT,
+  MOP_FLAG_XMM_TO_GPR,
+  MOP_SYS_JMP_REG,
   MOP_BRANCH,
   MOP_FLAGS,
   MOP_ITE,
@@ -125,7 +135,7 @@ local struct VerifySt {
 /// Updates `#secret` taint and saved-`RBP`/return-address read guards for one `MOP_LOAD`.
 local step_ct_load(st: VerifySt, m: MOp, bad_fp_ld: bool) -> VerifySt {
   bad_addr = bit_is_set(st.gpr_sec, m.src1) || bit_is_set(st.gpr_sec, m.src2);
-  is_slot = m.src1 == REG_RBP && m.src2 < 0 && bitAnd(m.disp, 7) == 0;
+  is_slot = m.src1 == REG_RBP && m.src2 < 0 && bitAnd(m.disp, STACK_SLOT_ALIGN_MASK) == 0;
   t = if is_slot { (st.slot_sec.get(m.disp) else #notFound -> 0) != 0 || st.mem_sec } else if m.src1 < 0
     && m.src2 < 0 { false } else { st.mem_sec || st.any_slot_sec };
   st1 = st with { ok_ct = st.ok_ct && !bad_addr && !bad_fp_ld };
@@ -138,12 +148,12 @@ local step_ct_load(st: VerifySt, m: MOp, bad_fp_ld: bool) -> VerifySt {
 local step_ct_store(st: VerifySt, op: int, m: MOp) -> VerifySt {
   bad_addr = bit_is_set(st.gpr_sec, m.src1);
   vt = m.flag != 1 && (if m.is_xmm then bit_is_set(st.xmm_sec, m.src2) else bit_is_set(st.gpr_sec, m.src2));
-  is_slot = m.src1 == REG_RBP && bitAnd(m.disp, 7) == 0;
-  local_frame = -st.rsp_delta - (if st.rbp_pushed then 8 else 0);
-  bad_rbp_st = m.src1 == REG_RBP && (m.disp > -8 || m.disp < -local_frame || !is_slot);
+  is_slot = m.src1 == REG_RBP && bitAnd(m.disp, STACK_SLOT_ALIGN_MASK) == 0;
+  local_frame = -st.rsp_delta - (if st.rbp_pushed then STACK_SLOT_BYTES else 0);
+  bad_rbp_st = m.src1 == REG_RBP && (m.disp > -STACK_SLOT_BYTES || m.disp < -local_frame || !is_slot);
   bad_rsp_st = m.src1 == REG_RSP
     && op != OP_PUSH_R
-    && (m.disp < 0 || bitAnd(m.disp, 7) != 0 || m.disp + 8 > local_frame);
+    && (m.disp < 0 || bitAnd(m.disp, STACK_SLOT_ALIGN_MASK) != 0 || m.disp + STACK_SLOT_BYTES > local_frame);
   bad_stack = bad_rbp_st || bad_rsp_st || vt && m.src1 == REG_RSP;
   st0 = if is_slot {
     st with { slot_sec = st.slot_sec.set(m.disp, if vt then 1 else 0), any_slot_sec = st.any_slot_sec || vt }
@@ -177,16 +187,15 @@ local step_ct_set_reg(st: VerifySt, m: MOp) -> VerifySt {
       ok_ct = st.ok_ct && !st.flags_fp,
       gpr_sec = bit_set(st.gpr_sec, m.dst, st.flags_sec || bit_is_set(st.gpr_sec, m.src1)),
     }
-  } else if m.flag == 5 {
+  } else if m.flag == MOP_FLAG_VAR_SHIFT {
     bad_cnt = bit_is_set(st.gpr_sec, m.src2);
     t = bit_is_set(st.gpr_sec, m.src1) || bad_cnt;
     st with { ok_ct = st.ok_ct && !bad_cnt, gpr_sec = bit_set(st.gpr_sec, m.dst, t) }
   } else {
-    t = if m.flag == 3 { bit_is_set(st.gpr_sec, m.src1) } else if m.flag == 4 {
-      bit_is_set(st.xmm_sec, m.src1)
-    } else if m.is_xmm { bit_is_set(st.xmm_sec, m.src1) || bit_is_set(st.xmm_sec, m.src2) } else {
-      bit_is_set(st.gpr_sec, m.src1) || bit_is_set(st.gpr_sec, m.src2)
-    };
+    t = if m.flag == MOP_FLAG_GPR_TO_XMM { bit_is_set(st.gpr_sec, m.src1) } else if m.flag
+      == MOP_FLAG_XMM_TO_GPR { bit_is_set(st.xmm_sec, m.src1) } else if m.is_xmm {
+      bit_is_set(st.xmm_sec, m.src1) || bit_is_set(st.xmm_sec, m.src2)
+    } else { bit_is_set(st.gpr_sec, m.src1) || bit_is_set(st.gpr_sec, m.src2) };
     if m.is_xmm { st with { xmm_sec = bit_set(st.xmm_sec, m.dst, t) } } else {
       st with { gpr_sec = bit_set(st.gpr_sec, m.dst, t) }
     }
@@ -209,21 +218,10 @@ local step_ct_mop(
   bad_rsp = writes_gpr && !m.is_xmm && m.dst == REG_RSP && !allow_rsp_mop(op, inst_dst, m);
   bad_rbp_m = writes_gpr && !m.is_xmm && m.dst == REG_RBP && !(fl.rbp_init || fl.rbp_pop_m);
   bad_rbp_c = writes_gpr && !m.is_xmm && m.dst == REG_RBP && !(fl.rbp_init || allow_rbp_pop_ct);
-  local_f = -st.rsp_delta - (if st.rbp_pushed then 8 else 0);
+  local_f = -st.rsp_delta - (if st.rbp_pushed then STACK_SLOT_BYTES else 0);
   fp_ok = ct_fp_mop_ok(op, inst_dst, m, fl, prev_rbp_set, prev_rbp_popped);
-  bad_fp_ld = m.kind == MOP_LOAD
-    && (m.src1 == REG_RBP && (m.disp < -local_f || m.disp > -8 && m.disp < 16)
-      || m.src1 == REG_RSP
-        && op != OP_POP_R
-        && (m.disp < 0 || m.disp + 8 > local_f && m.disp < local_f + 16));
-  bad_fst_m = !cryptosafe
-    && (!fp_ok
-      || bad_fp_ld
-      || m.kind == MOP_STORE
-        && (m.src1 == REG_RBP && (m.disp > -8 || m.disp < -local_f || bitAnd(m.disp, 7) != 0)
-          || m.src1 == REG_RSP
-            && op != OP_PUSH_R
-            && (m.disp < 0 || bitAnd(m.disp, 7) != 0 || m.disp + 8 > local_f)));
+  bad_fp_ld = is_bad_frame_load(op, m, local_f);
+  bad_fst_m = !cryptosafe && (!fp_ok || bad_fp_ld || is_bad_frame_store(op, m, local_f));
   st_m = if bad_rsp || bad_rbp_m || bad_fst_m { st with { ok_meets = false } } else { st };
   if !cryptosafe { st_m } else {
     st_r = if bad_rbp_c || !fp_ok { st_m with { ok_ct = false } } else { st_m };
@@ -259,13 +257,13 @@ local step_ct_mop(
       ok1 = st_r.ok_ct && (m.flag == 0 || !bit_is_set(st_r.gpr_sec, m.src1));
       st_r with {
         ok_ct = ok1,
-        gpr_sec = bitOr(st_r.gpr_sec, 4039),
-        xmm_sec = bitOr(st_r.xmm_sec, 65535),
+        gpr_sec = bitOr(st_r.gpr_sec, SYSV_CALLER_SAVED_GPR_MASK),
+        xmm_sec = bitOr(st_r.xmm_sec, X64_REG_MASK_ALL),
         flags_sec = true,
         flags_fp = true,
         mem_sec = true,
       }
-    } else if m.kind == MOP_SYS && m.flag == 3 {
+    } else if m.kind == MOP_SYS && m.flag == MOP_SYS_JMP_REG {
       bad_t = bit_is_set(st_r.gpr_sec, m.src1)
         || bit_is_set(st_r.gpr_sec, REG_RAX)
         || bit_is_set(st_r.gpr_sec, REG_R10);
@@ -347,7 +345,7 @@ local step_verify_inst(
     isa_inst_req_features(op),
   );
   mops = isa_lower_x64_to_mops(inst, pc, next_pc);
-  has_rel = (rel_set.get(next_pc - 4) else #notFound -> 0) != 0;
+  has_rel = (rel_set.get(next_pc - IMM32_BYTES) else #notFound -> 0) != 0;
   is_rel_jmp = op == OP_JMP_REL32 && has_rel;
   in_ep = st.in_epilogue || op == OP_POP_R || op == OP_ADD_RI && inst.dst == REG_RSP;
   new_rsp = step_rsp_delta(st.rsp_delta, inst);
@@ -366,7 +364,7 @@ local step_verify_inst(
     f_locked: st.frame_locked || lock_now,
     rbp_init: pre_frame
       && st.rbp_pushed
-      && st.rsp_delta == -8
+      && st.rsp_delta == -STACK_SLOT_BYTES
       && st.dirty_count == 0
       && !st.any_slot_sec
       && is_rbp_setup,

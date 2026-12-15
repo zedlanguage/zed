@@ -4,6 +4,23 @@
 //! Pure module (`PortCaps = []`). Bounds-checking before `.set` with `else #outOfBounds -> []` guarantees
 //! unique ownership (`RC=1`) and `O(1)` Perceus in-place buffer reuse.
 
+import x64_enc_consts.{
+  BYTE_MASK,
+  BYTE_RADIX,
+  BYTE_SIGN_BIT,
+  I32_MAX,
+  I32_MIN,
+  I8_MAX,
+  I8_MIN,
+  IMM32_BYTES,
+  SHIFT_BYTE1,
+  SHIFT_BYTE2,
+  SHIFT_BYTE3,
+  SHIFT_WORD32,
+  U32_MAX,
+  U32_RADIX,
+};
+
 /// Safe indexed read from `xs` with fallback [def] on `#outOfBounds`.
 ///
 /// ## Params
@@ -74,7 +91,9 @@ push_zeros(buf: [int], count: int) -> [int] = loop i {
 ///
 /// ## Returns
 /// Extended byte buffer.
-push_u16(buf: [int], v: int) -> [int] = buf.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+push_u16(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(v, BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT_BYTE1), BYTE_MASK));
 
 /// Pushes a 32-bit little-endian integer onto [buf].
 ///
@@ -85,10 +104,10 @@ push_u16(buf: [int], v: int) -> [int] = buf.push(bitAnd(v, 255)).push(bitAnd(shr
 /// ## Returns
 /// Extended byte buffer.
 push_u32(buf: [int], v: int) -> [int] = buf
-  .push(bitAnd(v, 255))
-  .push(bitAnd(shr(v, 8), 255))
-  .push(bitAnd(shr(v, 16), 255))
-  .push(bitAnd(shr(v, 24), 255));
+  .push(bitAnd(v, BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT_BYTE1), BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT_BYTE2), BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT_BYTE3), BYTE_MASK));
 
 /// Pushes a 64-bit little-endian two's-complement integer onto [buf].
 ///
@@ -98,7 +117,7 @@ push_u32(buf: [int], v: int) -> [int] = buf
 ///
 /// ## Returns
 /// Extended byte buffer.
-push_u64(buf: [int], v: int) -> [int] = push_u32(push_u32(buf, v), shr(v, 32));
+push_u64(buf: [int], v: int) -> [int] = push_u32(push_u32(buf, v), shr(v, SHIFT_WORD32));
 
 /// Overwrites 4 little-endian bytes at [off] in [buf] with [v] in-place (`RC=1`).
 ///
@@ -110,10 +129,10 @@ push_u64(buf: [int], v: int) -> [int] = push_u32(push_u32(buf, v), shr(v, 32));
 /// ## Returns
 /// Patched byte buffer.
 patch_i32(buf: [int], off: int, v: int) -> [int] {
-  b0 = si(buf, off, bitAnd(v, 255));
-  b1 = si(b0, off + 1, bitAnd(shr(v, 8), 255));
-  b2 = si(b1, off + 2, bitAnd(shr(v, 16), 255));
-  si(b2, off + 3, bitAnd(shr(v, 24), 255))
+  b0 = si(buf, off, bitAnd(v, BYTE_MASK));
+  b1 = si(b0, off + 1, bitAnd(shr(v, SHIFT_BYTE1), BYTE_MASK));
+  b2 = si(b1, off + 2, bitAnd(shr(v, SHIFT_BYTE2), BYTE_MASK));
+  si(b2, off + 3, bitAnd(shr(v, SHIFT_BYTE3), BYTE_MASK))
 }
 
 /// Overwrites 8 little-endian bytes at [off] in [buf] with [v] in-place (`RC=1`).
@@ -125,7 +144,11 @@ patch_i32(buf: [int], off: int, v: int) -> [int] {
 ///
 /// ## Returns
 /// Patched byte buffer.
-patch_i64(buf: [int], off: int, v: int) -> [int] = patch_i32(patch_i32(buf, off, v), off + 4, shr(v, 32));
+patch_i64(buf: [int], off: int, v: int) -> [int] = patch_i32(
+  patch_i32(buf, off, v),
+  off + IMM32_BYTES,
+  shr(v, SHIFT_WORD32),
+);
 
 /// Sign-extends an unsigned byte (`0..=255`) to signed `i8` (`-128..=127`).
 ///
@@ -134,7 +157,7 @@ patch_i64(buf: [int], off: int, v: int) -> [int] = patch_i32(patch_i32(buf, off,
 ///
 /// ## Returns
 /// Signed integer in `-128..=127`.
-sign_extend_8(b: int) -> int = if b >= 128 then b - 256 else b;
+sign_extend_8(b: int) -> int = if b >= BYTE_SIGN_BIT then b - BYTE_RADIX else b;
 
 /// Reads a signed 32-bit little-endian integer at [off] in [buf] (clamping bytes to `0..=255`).
 ///
@@ -145,12 +168,12 @@ sign_extend_8(b: int) -> int = if b >= 128 then b - 256 else b;
 /// ## Returns
 /// Signed 32-bit integer in `[-2^31, 2^31 - 1]`.
 read_i32_le(buf: [int], off: int) -> int {
-  b0 = bitAnd(gi(buf, off, 0), 255);
-  b1 = bitAnd(gi(buf, off + 1, 0), 255);
-  b2 = bitAnd(gi(buf, off + 2, 0), 255);
-  b3 = bitAnd(gi(buf, off + 3, 0), 255);
-  u = b0 + shl(b1, 8) + shl(b2, 16) + shl(b3, 24);
-  if b3 >= 128 then u - 4294967296 else u
+  b0 = bitAnd(gi(buf, off, 0), BYTE_MASK);
+  b1 = bitAnd(gi(buf, off + 1, 0), BYTE_MASK);
+  b2 = bitAnd(gi(buf, off + 2, 0), BYTE_MASK);
+  b3 = bitAnd(gi(buf, off + 3, 0), BYTE_MASK);
+  u = b0 + shl(b1, SHIFT_BYTE1) + shl(b2, SHIFT_BYTE2) + shl(b3, SHIFT_BYTE3);
+  if b3 >= BYTE_SIGN_BIT then u - U32_RADIX else u
 }
 
 /// Reads an unsigned 32-bit little-endian integer at [off] in [buf] (zero-extended to 64-bit).
@@ -162,11 +185,11 @@ read_i32_le(buf: [int], off: int) -> int {
 /// ## Returns
 /// Unsigned 32-bit integer in `[0, 2^32 - 1]`.
 read_u32_le(buf: [int], off: int) -> int {
-  b0 = bitAnd(gi(buf, off, 0), 255);
-  b1 = bitAnd(gi(buf, off + 1, 0), 255);
-  b2 = bitAnd(gi(buf, off + 2, 0), 255);
-  b3 = bitAnd(gi(buf, off + 3, 0), 255);
-  b0 + shl(b1, 8) + shl(b2, 16) + shl(b3, 24)
+  b0 = bitAnd(gi(buf, off, 0), BYTE_MASK);
+  b1 = bitAnd(gi(buf, off + 1, 0), BYTE_MASK);
+  b2 = bitAnd(gi(buf, off + 2, 0), BYTE_MASK);
+  b3 = bitAnd(gi(buf, off + 3, 0), BYTE_MASK);
+  b0 + shl(b1, SHIFT_BYTE1) + shl(b2, SHIFT_BYTE2) + shl(b3, SHIFT_BYTE3)
 }
 
 /// Reads a signed 64-bit little-endian integer at [off] in [buf] without BigInt promotion.
@@ -178,18 +201,9 @@ read_u32_le(buf: [int], off: int) -> int {
 /// ## Returns
 /// Exact signed 64-bit integer in `[-2^63, 2^63 - 1]`.
 read_i64_le(buf: [int], off: int) -> int {
-  b0 = bitAnd(gi(buf, off, 0), 255);
-  b1 = bitAnd(gi(buf, off + 1, 0), 255);
-  b2 = bitAnd(gi(buf, off + 2, 0), 255);
-  b3 = bitAnd(gi(buf, off + 3, 0), 255);
-  b4 = bitAnd(gi(buf, off + 4, 0), 255);
-  b5 = bitAnd(gi(buf, off + 5, 0), 255);
-  b6 = bitAnd(gi(buf, off + 6, 0), 255);
-  b7 = bitAnd(gi(buf, off + 7, 0), 255);
-  lo = b0 + shl(b1, 8) + shl(b2, 16) + shl(b3, 24);
-  hi_u = b4 + shl(b5, 8) + shl(b6, 16) + shl(b7, 24);
-  hi_s = if b7 >= 128 then hi_u - 4294967296 else hi_u;
-  hi_s * 4294967296 + lo
+  lo = read_u32_le(buf, off);
+  hi_s = read_i32_le(buf, off + IMM32_BYTES);
+  hi_s * U32_RADIX + lo
 }
 
 /// Returns `true` iff [v] fits in signed 8-bit integer range `[-128, 127]`.
@@ -199,7 +213,7 @@ read_i64_le(buf: [int], off: int) -> int {
 ///
 /// ## Returns
 /// `true` iff `-128 <= v <= 127`.
-fits_i8(v: int) -> bool = v >= -128 && v <= 127;
+fits_i8(v: int) -> bool = v >= I8_MIN && v <= I8_MAX;
 
 /// Returns `true` iff [v] fits in signed 32-bit integer range `[-2^31, 2^31 - 1]`.
 ///
@@ -208,7 +222,7 @@ fits_i8(v: int) -> bool = v >= -128 && v <= 127;
 ///
 /// ## Returns
 /// `true` iff `-2147483648 <= v <= 2147483647`.
-fits_i32(v: int) -> bool = v >= -2147483648 && v <= 2147483647;
+fits_i32(v: int) -> bool = v >= I32_MIN && v <= I32_MAX;
 
 /// Returns `true` iff [v] fits in unsigned 32-bit integer range `[0, 2^32 - 1]`.
 ///
@@ -217,7 +231,7 @@ fits_i32(v: int) -> bool = v >= -2147483648 && v <= 2147483647;
 ///
 /// ## Returns
 /// `true` iff `0 <= v <= 4294967295`.
-fits_u32(v: int) -> bool = v >= 0 && v <= 4294967295;
+fits_u32(v: int) -> bool = v >= 0 && v <= U32_MAX;
 
 /// Computes alignment padding needed to advance [len] to a multiple of [align] (power of 2).
 ///

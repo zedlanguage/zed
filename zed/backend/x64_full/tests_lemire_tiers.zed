@@ -2,7 +2,20 @@
 //! 1. `TIER_V3_CORE_MASK` carries `FEAT_SSSE3`, `OP_PSHUFB` accepts SSSE3-only and rejects SSE4.1-only.
 //! 2. `AVX512VL` 128/256-bit EVEX predication is decoupled from 512-bit ZMM lane width (`v4+` only).
 
-import inst.{OP_PSHUFB, OP_VGF2P8AFFINEQB, OP_VPDPBUSD_ZMM, OP_VPERMB, inst_evex};
+import inst.{
+  OP_PSHUFB,
+  OP_VGF2P8AFFINEQB,
+  OP_VPDPBUSD_ZMM,
+  OP_VPERMB,
+  REG_R12,
+  REG_RBP,
+  REG_RBX,
+  REG_RCX,
+  REG_RDX,
+  REG_RSI,
+  REG_RSP,
+  inst_evex,
+};
 
 import isa_tiers.{
   FEAT_AVX512F,
@@ -27,6 +40,32 @@ import isa_tiers.{
   isa_select_tier,
 };
 
+import x64_enc_consts.{EVEX_LL_512};
+
+/// EVEX `LL = 0` for 128-bit XMM vectors.
+local EVEX_LL_128 = 0;
+
+/// EVEX `LL = 1` for 256-bit YMM vectors.
+local EVEX_LL_256 = 1;
+
+/// EVEX `z = 0` (merging predication).
+local EVEX_MERGE = 0;
+
+/// EVEX `z = 1` (zeroing predication).
+local EVEX_ZERO = 1;
+
+/// Sample opmask register `k2` (`aaa = 2`).
+local KMASK_K2 = 2;
+
+/// Sample opmask register `k3` (`aaa = 3`).
+local KMASK_K3 = 3;
+
+/// Sample opmask register `k4` (`aaa = 4`).
+local KMASK_K4 = 4;
+
+/// Sample GFNI affine immediate (`0x0F`).
+local GFNI_IMM_SAMPLE = 15;
+
 /// Verifies `OP_PSHUFB` is strictly `SSSE3`-gated (accepted on SSSE3-only & `v3`, rejected on SSE4.1-only).
 x64_full_pshufb_ssse3_gating() -> bool {
   ssse3_only = bitOr(FEAT_SSE2, FEAT_SSSE3);
@@ -42,12 +81,39 @@ x64_full_pshufb_ssse3_gating() -> bool {
 x64_full_evex_vl_decoupled_from_zmm512() -> bool {
   skx_gfni = bitOr(TIER_V4_SKYLAKE_MASK, FEAT_GFNI);
   vl_vbmi = bitOr(bitOr(FEAT_AVX512F, FEAT_AVX512VL), FEAT_AVX512VBMI);
-  gfni_128_masked = inst_evex(OP_VGF2P8AFFINEQB, 1, 2, 3, 0, 3, 0, 15);
-  gfni_256_masked = inst_evex(OP_VGF2P8AFFINEQB, 1, 2, 3, 1, 3, 1, 15);
-  gfni_512_masked = inst_evex(OP_VGF2P8AFFINEQB, 1, 2, 3, 2, 3, 0, 15);
-  vpermb_256 = inst_evex(OP_VPERMB, 4, 5, 6, 1, 2, 0, 0);
-  vpermb_512 = inst_evex(OP_VPERMB, 4, 5, 6, 2, 2, 0, 0);
-  vpdp_512 = inst_evex(OP_VPDPBUSD_ZMM, 5, 6, 12, 0, 4, 0, 0);
+  gfni_128_masked = inst_evex(
+    OP_VGF2P8AFFINEQB,
+    REG_RCX,
+    REG_RDX,
+    REG_RBX,
+    EVEX_LL_128,
+    KMASK_K3,
+    EVEX_MERGE,
+    GFNI_IMM_SAMPLE,
+  );
+  gfni_256_masked = inst_evex(
+    OP_VGF2P8AFFINEQB,
+    REG_RCX,
+    REG_RDX,
+    REG_RBX,
+    EVEX_LL_256,
+    KMASK_K3,
+    EVEX_ZERO,
+    GFNI_IMM_SAMPLE,
+  );
+  gfni_512_masked = inst_evex(
+    OP_VGF2P8AFFINEQB,
+    REG_RCX,
+    REG_RDX,
+    REG_RBX,
+    EVEX_LL_512,
+    KMASK_K3,
+    EVEX_MERGE,
+    GFNI_IMM_SAMPLE,
+  );
+  vpermb_256 = inst_evex(OP_VPERMB, REG_RSP, REG_RBP, REG_RSI, EVEX_LL_256, KMASK_K2, EVEX_MERGE, 0);
+  vpermb_512 = inst_evex(OP_VPERMB, REG_RSP, REG_RBP, REG_RSI, EVEX_LL_512, KMASK_K2, EVEX_MERGE, 0);
+  vpdp_512 = inst_evex(OP_VPDPBUSD_ZMM, REG_RBP, REG_RSI, REG_R12, EVEX_LL_128, KMASK_K4, EVEX_MERGE, 0);
   isa_select_tier(TIER_V4_SKYLAKE_MASK) == TIER_V3_PLUS
     && isa_select_tier(TIER_V4_PLUS_MASK) == TIER_V4_PLUS
     && isa_allows_evex_vl(TIER_V4_SKYLAKE_MASK)

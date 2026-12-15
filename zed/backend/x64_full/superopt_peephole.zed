@@ -2,7 +2,10 @@
 //! Z3-proved baseline `LEA`/ALU/shift rules, tier-gated BMI1/BMI2 idioms (`ANDN`, `BLSI`, `BLSR`, `BLSMSK`,
 //! `BZHI`, `RORX`), and `@cryptosafe` DOIT `CMOVcc` into `lower.zed`. Pure (`PortCaps = []`).
 
+import x64_enc_consts.{SHIFT_MASK_64};
+
 import bytes_util.{
+  append_ints,
   OP_BMI_ANDN,
   OP_BMI_BLSI,
   OP_BMI_BLSMSK,
@@ -125,12 +128,6 @@ local is_val_avail(fn: IrFunc, ra: RegAllocPlan, ana: X64SuperoptAna, v: int, po
   }
 }
 
-local append_bytes(buf: [int], tail: [int]) -> [int] = loop k {
-  initial .out = buf;
-  while k < tail.len;
-  out' = out.push(gi(tail, k, 0));
-}.out;
-
 local is_c(ana: X64SuperoptAna, v: int) -> bool = gi(ana.const_ok, v, 0) != 0;
 
 local cv(ana: X64SuperoptAna, v: int) -> int = gi(ana.const_val, v, 0);
@@ -139,7 +136,7 @@ local exact_pow2_shift(c: int) -> int = if c <= 1 || bitAnd(c, c - 1) != 0 { -1 
   loop k {
     initial .v = c;
     initial .sh = 0;
-    while k < 63 && v > 1;
+    while k < SHIFT_MASK_64 && v > 1;
     v' = shr(v, 1);
     sh' = sh + 1;
   }.sh
@@ -177,7 +174,7 @@ local emit_bmi1(buf: [int], ra: RegAllocPlan, hf: int, kind: int, dst_v: int, x:
   | #noMatch = match x64_lower_bmi_idiom(hf, kind, REG_RAX, REG_R10, 0, imm) {
   #unsupportedIsa -> #noMatch,
   #invalidInst -> #noMatch,
-  seq -> store_gpr(append_bytes(load_gpr(buf, ra, x, REG_R10), seq), ra, dst_v, REG_RAX),
+  seq -> store_gpr(append_ints(load_gpr(buf, ra, x, REG_R10), seq), ra, dst_v, REG_RAX),
 };
 
 local emit_bmi2(buf: [int], ra: RegAllocPlan, hf: int, kind: int, dst_v: int, a: int, b: int) -> [int]
@@ -185,7 +182,7 @@ local emit_bmi2(buf: [int], ra: RegAllocPlan, hf: int, kind: int, dst_v: int, a:
   #unsupportedIsa -> #noMatch,
   #invalidInst -> #noMatch,
   seq -> store_gpr(
-    append_bytes(load_gpr(load_gpr(buf, ra, a, REG_R10), ra, b, REG_R11), seq),
+    append_ints(load_gpr(load_gpr(buf, ra, a, REG_R10), ra, b, REG_R11), seq),
     ra,
     dst_v,
     REG_RAX,
@@ -214,7 +211,7 @@ local try_mul_superopt(
           #noMatch -> #noMatch,
           #invalidInst -> #noMatch,
           seq -> {
-            b1 = append_bytes(load_gpr(buf, ra, x, REG_R10), seq);
+            b1 = append_ints(load_gpr(buf, ra, x, REG_R10), seq);
             b2 = if neg_m then emit1(b1, mk_inst(OP_NEG_R, REG_RAX, 0, 0, 0, 0, 0, 0)) else b1;
             store_gpr(b2, ra, dst_v, REG_RAX)
           },
@@ -243,11 +240,12 @@ local match_bitnot_src(fn: IrFunc, ana: X64SuperoptAna, v: int) -> int = if gi(f
 
 local is_bzhi_idx_in_range(fn: IrFunc, ana: X64SuperoptAna, n: int) -> bool = if is_c(ana, n) {
   c = cv(ana, n);
-  c >= 0 && c <= 63
+  c >= 0 && c <= SHIFT_MASK_64
 } else if gi(fn.ops, n, -1) == IR_AND {
   a = gi(fn.a0, n, -1);
   b = gi(fn.a1, n, -1);
-  is_c(ana, b) && cv(ana, b) >= 0 && cv(ana, b) <= 63 || is_c(ana, a) && cv(ana, a) >= 0 && cv(ana, a) <= 63
+  is_c(ana, b) && cv(ana, b) >= 0 && cv(ana, b) <= SHIFT_MASK_64
+    || is_c(ana, a) && cv(ana, a) >= 0 && cv(ana, a) <= SHIFT_MASK_64
 } else { false };
 
 local match_bzhi_mask_idx(fn: IrFunc, ana: X64SuperoptAna, v: int) -> int {
@@ -324,7 +322,10 @@ local try_bmi_rorx(
     if !is_c(ana, k_v) || !is_c(ana, m_v) { #noMatch } else {
       k = cv(ana, k_v);
       x = gi(fn.a0, sr, -1);
-      if k < 1 || k > 63 || cv(ana, m_v) != 64 - k || !is_val_avail(fn, ra, ana, x, dst_v) { #noMatch } else {
+      if k < 1
+        || k > SHIFT_MASK_64
+        || cv(ana, m_v) != SHIFT_MASK_64 + 1 - k
+        || !is_val_avail(fn, ra, ana, x, dst_v) { #noMatch } else {
         emit_bmi1(buf, ra, fn.host_features, BMI_RORX, dst_v, x, k)
       }
     }
@@ -395,7 +396,7 @@ local try_bit_shift_imm(
 } else if (op == IR_SHL || op == IR_SAR || op == IR_SHR)
   && is_c(ana, u1)
   && cv(ana, u1) >= 0
-  && cv(ana, u1) <= 63 {
+  && cv(ana, u1) <= SHIFT_MASK_64 {
   k = cv(ana, u1);
   if k == 0 { mov_vreg(buf, ra, u0, dst_v) } else {
     mop = if op == IR_SHL then OP_SHL_RI else if op == IR_SAR then OP_SAR_RI else OP_SHR_RI;
@@ -429,7 +430,7 @@ local try_alu_imm_superopt(
           #noMatch -> #noMatch,
           #invalidInst -> #noMatch,
           seq -> store_gpr(
-            append_bytes(load_gpr(load_gpr(buf, ra, a, REG_R10), ra, b, REG_R11), seq),
+            append_ints(load_gpr(load_gpr(buf, ra, a, REG_R10), ra, b, REG_R11), seq),
             ra,
             dst_v,
             REG_RAX,

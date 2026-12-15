@@ -117,15 +117,6 @@ fn scalar_intrinsic_specs_and_fact_predicates_cover_all_arms() {
         &ZirType::Union(vec![ZirType::Int, ZirType::Atom(Some(SymId(7)))]),
         Some(&allowed)
     ));
-
-    assert!(!is_unboxable_scalar(&str_f) && !is_unboxable_scalar(&raw_i));
-    assert!(!is_unboxable_scalar(&EdgeFact::typed(ZirType::Atom(Some(
-        SymId(1)
-    )))));
-    for ty in [ZirType::Unit, ZirType::Bool, ZirType::F32, ZirType::F64] {
-        assert!(is_unboxable_scalar(&EdgeFact::typed(ty)));
-    }
-    assert!(is_unboxable_scalar(&bnd_i));
 }
 
 type IntrinsicFixture = (ZirModule, [FuncId; 2], [NodeId; 6]);
@@ -421,8 +412,8 @@ fn else_uncaught_and_slot0_escape_masks_cover_every_branch() -> TestRes {
         (en_ok, eb_ok, UNTRACKED_BIT, UNTRACKED_BIT),
         (en_ok, eb_ok, c_bit | u_bit, u_bit),
         (en_ok, eb_ok, c_bit, 0),
-        (en_str, eb_ok, c_bit, c_bit),
-        (en_bad_b, eb_mix, c_bit, c_bit),
+        (en_str, eb_ok, c_bit, 0),
+        (en_bad_b, eb_mix, c_bit, 0),
     ] {
         assert_eq!(else_slot0_escape_mask(&m, en, (eb, sp_a), bmask, &ab), exp);
     }

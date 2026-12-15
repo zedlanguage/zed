@@ -3,7 +3,11 @@
 //!
 //! Mirrors: crates/zed-driver/src/ddg_emit_rec.rs
 
-import driver.ddg_emit_disjoint.{DisjointExtractResult, extract_disjoint_write_witnesses_impl};
+import driver.ddg_emit_disjoint.{
+  DisjointExtractResult,
+  extract_disjoint_write_witnesses_impl,
+  upgrade_rec_cert_with_thetas,
+};
 
 import driver.s1_core.types.{RecEffectScc, RecEffectsTable};
 
@@ -87,7 +91,16 @@ local filter_valid_rec_certs(
             trial = kept.push(tc);
             match verify_termination_certs_against_zir(trial, module, interner) {
               #ok(_) -> trial,
-              #err(_) -> kept,
+              #err(_) -> match upgrade_rec_cert_with_thetas(module, interner, tc) {
+                #none -> kept,
+                up -> {
+                  trial2 = kept.push(up);
+                  match verify_termination_certs_against_zir(trial2, module, interner) {
+                    #ok(_) -> trial2,
+                    #err(_) -> kept,
+                  }
+                },
+              },
             }
           },
         };
