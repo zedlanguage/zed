@@ -525,7 +525,7 @@ One `grammar` declaration on a struct generates both its parser and its canonica
 ```zed
 struct Vec3 grammar { "(" x: f64 "," y: f64 "," z: f64 ")" }
 v = Vec3.parseText("(1.0, 2.0, 3.0)")
-  else #parseError -> Vec3(x: 0.0, y: 0.0, z: 0.0);
+  else #syntaxError -> Vec3(x: 0.0, y: 0.0, z: 0.0);
 s = v.serializeText;
 ```
 
@@ -534,7 +534,7 @@ s = v.serializeText;
 While `::source` exposes the raw concrete syntax tree (with comments and layout) for formatting and diagnostics, **`::zir`** exposes a declaration's canonical, name-resolved, hash-consed DAG as ordinary data. Built-in symbolic algebra and automatic-differentiation operators perform simplification, differentiation (`derivative`), integration (`integral` returning kernel-verified antiderivatives or `#notElementary` / `#notInCarrier`), forward-mode `jvp`, reverse-mode `vjp` and `grad`/`gradient`, and Hessian-vector products `hvp`—propagating SI and affine physical units functorially, using parameter types directly as mathematical assumptions, and surfacing non-differentiable kinks (`#notDifferentiable`) explicitly:
 
 ```zed
-loss = ((w: [f64]) -> w.map(x -> x * x) >< (+))::zir;
+loss(w: [f64]) -> f64 = w.map(x -> x * x) >< (+) else #empty -> 0.0;
 g = gradient(loss);   // canonical ZIR for (w: [f64]) -> w.map(x -> x + x)
 ```
 

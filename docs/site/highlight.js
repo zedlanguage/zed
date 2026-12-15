@@ -8,8 +8,8 @@ const KEYWORDS = new Set([
 ]);
 
 const TYPES = new Set([
-  'int', 'f64', 'f32', 'f16', 'bf16', 'tf32', 'f80', 'f128', 'rat', 'bool', 'Utf8String', 'Bytes',
-  'f4e2m1', 'f6e2m3', 'f6e3m2', 'f8e4m3', 'f8e5m2', 'f8e4m3fnuz', 'f8e5m2fnuz', 'f8e8m0',
+  'int', 'f64', 'f32', 'f16', 'bf16', 'tf32', 'f128', 'rat', 'bool', 'Utf8String', 'Bytes',
+  'f4e2m1', 'f6e2m3', 'f6e3m2', 'f8e4m3', 'f8e4m3fn', 'f8e4m3fnuz', 'f8e5m2', 'bf8', 'f8e5m2fnuz', 'e8m0',
   'u1', 'i1', 't1_58', 'i4', 'u4', 'i7', 'u7', 'i8', 'u8', 'i12', 'u12', 'i16', 'u16',
   'u24', 'i32', 'u32', 'i64', 'u64', 'i128', 'u128',
   'Vec', 'Set', 'Map', 'Range', 'Facet', 'IntervalSet', 'MainArgs', 'TargetSpec', 'never',
