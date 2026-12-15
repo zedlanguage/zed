@@ -243,4 +243,32 @@ mod tests {
         tight.release_live(ok2);
         assert_eq!(tight.live_objects(), 0);
     }
+
+    #[test]
+    fn alloc_flat_from_words_covers_large_vec_and_mixed_bailout() {
+        let mut heap = RtHeap::new();
+        let n = (FLAT_SLAB_MAX_CAP as usize) + 6;
+        let ints: Vec<crate::Word> = (0..n).map(|i| crate::Word::int(i as i64)).collect();
+        let flat = heap
+            .alloc_flat_from_words_inner(&ints)
+            .expect("large flat ok")
+            .expect("homogeneous ints");
+        heap.release_live(flat);
+        assert_eq!(heap.live_objects(), 0);
+
+        let mut mixed = ints;
+        mixed[n - 1] = crate::Word::bool_val(true);
+        assert_eq!(
+            heap.alloc_flat_from_words_inner(&mixed)
+                .expect("mixed returns None"),
+            None
+        );
+        let small_mixed = [crate::Word::int(1), crate::Word::bool_val(false)];
+        assert_eq!(
+            heap.alloc_flat_from_words_inner(&small_mixed)
+                .expect("small mixed returns None"),
+            None
+        );
+        assert_eq!(heap.live_objects(), 0);
+    }
 }
