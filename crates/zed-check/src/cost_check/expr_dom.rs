@@ -218,28 +218,3 @@ fn discharge_poly_deficits(
     }
     true
 }
-
-pub(super) fn expr_may_early_return_without_self(
-    ast: &zed_syntax::ast::AstArena,
-    eid: zed_syntax::ast::ExprId,
-    memo: &zed_hash::FastHashMap<zed_syntax::ast::ExprId, bool>,
-) -> bool {
-    use zed_syntax::ast::{Expr, ExprId, Stmt};
-    let get = |id: ExprId| memo.get(&id).copied().unwrap_or(true);
-    let has_ret = |id: ExprId| {
-        get(id)
-            && matches!(ast.expr(id), Some(Expr::Block { stmts, .. })
-                if stmts.iter().any(|&s| matches!(ast.stmt(s), Some(Stmt::Return(_)))))
-    };
-    match ast.expr(eid) {
-        Some(Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        }) if get(*cond) => has_ret(*then_branch) || else_branch.is_some_and(has_ret),
-        Some(Expr::Match { scrutinee, arms }) if get(*scrutinee) => {
-            arms.iter().any(|a| has_ret(a.body))
-        }
-        _ => false,
-    }
-}

@@ -326,9 +326,9 @@ mod tests {
         // 2. link_aot_object fails closed on empty/invalid object bytes.
         let bad_obj = super::AotObject {
             bytes: Vec::new(),
-            entry_symbol: "zed_aot_main".to_owned(),
             opt_stats: super::OptStats::default(),
             debug_summary: super::DwarfSummary::default(),
+            share_stats: Default::default(),
         };
         assert!(
             super::link_aot_object(&bad_obj, &super::BuildConfig::new(base.join("o"))).is_err()
