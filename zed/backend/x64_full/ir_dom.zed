@@ -212,40 +212,6 @@ local cfg_preds_csr(nb: int, s0: [int], s1: [int]) -> ([int], [int]) {
   (offs, csr)
 }
 
-/// Iteratively compresses the ancestor chain from DFS node [v] up to its forest root.
-local lt_compress(dsu0: [int], label0: [int], semi: [int], v: int) -> ([int], [int]) {
-  walk = loop {
-    initial .cur = v;
-    initial .path: [int] = [];
-    while gi(dsu0, cur, 0) != 0;
-    path' = path.push(cur);
-    cur' = gi(dsu0, cur, 0);
-  };
-  root = walk.cur;
-  plen = walk.path.len;
-  fin = loop idx {
-    initial .dsu = dsu0;
-    initial .label = label0;
-    while idx + 1 < plen;
-    u = gi(walk.path, plen - 2 - idx, 0);
-    p = gi(dsu, u, 0);
-    lu = gi(label, u, u);
-    lp = gi(label, p, p);
-    label' = if gi(semi, lp, lp) < gi(semi, lu, lu) then si(label, u, lp) else label;
-    dsu' = si(dsu, u, root);
-  };
-  (fin.dsu, fin.label)
-}
-
-/// Evaluates Lengauer-Tarjan `eval(v)` with zero-allocation fast paths for forest depth `<= 1`.
-local lt_eval(dsu: [int], label: [int], semi: [int], v: int) -> ([int], [int], int) {
-  p = gi(dsu, v, 0);
-  if p == 0 { (dsu, label, v) } else if gi(dsu, p, 0) == 0 { (dsu, label, gi(label, v, v)) } else {
-    (d2, l2) = lt_compress(dsu, label, semi, v);
-    (d2, l2, gi(l2, v, v))
-  }
-}
-
 /// Computes exact Lengauer-Tarjan immediate dominators `idom[0..nb]` in `O((B + E) log B)` worst-case time.
 local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [int] {
   bwd = loop k {
@@ -266,12 +232,40 @@ local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [i
       initial .sm = semi;
       while lo + j < hi;
       v_dfn = gi(dn.dfn, gi(p_csr, lo + j, 0), 0);
-      (d1, l1, ev) = lt_eval(d, l, sm, v_dfn);
-      se = gi(sm, ev, ev);
-      sw = gi(sm, w, w);
-      d' = d1;
-      l' = l1;
-      sm' = if se < sw then si(sm, w, se) else sm;
+      pv = gi(d, v_dfn, 0);
+      if pv == 0 || gi(d, pv, 0) == 0 {
+        ev = if pv == 0 then v_dfn else gi(l, v_dfn, v_dfn);
+        se = gi(sm, ev, ev);
+        sm' = if se < gi(sm, w, w) then si(sm, w, se) else sm;
+      } else {
+        wk = loop {
+          initial .cur = v_dfn;
+          initial .path: [int] = [];
+          while gi(d, cur, 0) != 0;
+          path' = path.push(cur);
+          cur' = gi(d, cur, 0);
+        };
+        rt = wk.cur;
+        plen = wk.path.len;
+        cp = loop idx {
+          initial .dd = d;
+          initial .ll = l;
+          while idx + 1 < plen;
+          u = gi(wk.path, plen - 2 - idx, 0);
+          pp = gi(dd, u, 0);
+          lu = gi(ll, u, u);
+          lp = gi(ll, pp, pp);
+          ll' = if gi(sm, lp, lp) < gi(sm, lu, lu) then si(ll, u, lp) else ll;
+          dd' = si(dd, u, rt);
+        };
+        d1 = cp.dd;
+        l1 = cp.ll;
+        ev = gi(l1, v_dfn, v_dfn);
+        se = gi(sm, ev, ev);
+        d' = d1;
+        l' = l1;
+        sm' = if se < gi(sm, w, w) then si(sm, w, se) else sm;
+      };
     };
     p1_d = p1.d;
     p1_l = p1.l;
@@ -289,12 +283,42 @@ local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [i
       initial .l = p1_l;
       initial .dt = dom_t;
       while v != 0;
-      (d2, l2, u_min) = lt_eval(d, l, p1_sm, v);
-      dval = if gi(p1_sm, u_min, u_min) < gi(p1_sm, v, v) then u_min else p;
-      d' = d2;
-      l' = l2;
-      dt' = si(dt, v, dval);
-      v' = gi(bn1, v, 0);
+      pv = gi(d, v, 0);
+      if pv == 0 || gi(d, pv, 0) == 0 {
+        u_min = if pv == 0 then v else gi(l, v, v);
+        dval = if gi(p1_sm, u_min, u_min) < gi(p1_sm, v, v) then u_min else p;
+        dt' = si(dt, v, dval);
+        v' = gi(bn1, v, 0);
+      } else {
+        wk = loop {
+          initial .cur = v;
+          initial .path: [int] = [];
+          while gi(d, cur, 0) != 0;
+          path' = path.push(cur);
+          cur' = gi(d, cur, 0);
+        };
+        rt = wk.cur;
+        plen = wk.path.len;
+        cp = loop idx {
+          initial .dd = d;
+          initial .ll = l;
+          while idx + 1 < plen;
+          u = gi(wk.path, plen - 2 - idx, 0);
+          pp = gi(dd, u, 0);
+          lu = gi(ll, u, u);
+          lp = gi(ll, pp, pp);
+          ll' = if gi(p1_sm, lp, lp) < gi(p1_sm, lu, lu) then si(ll, u, lp) else ll;
+          dd' = si(dd, u, rt);
+        };
+        d2 = cp.dd;
+        l2 = cp.ll;
+        u_min = gi(l2, v, v);
+        dval = if gi(p1_sm, u_min, u_min) < gi(p1_sm, v, v) then u_min else p;
+        d' = d2;
+        l' = l2;
+        dt' = si(dt, v, dval);
+        v' = gi(bn1, v, 0);
+      };
     };
     fl_d = fl.d;
     fl_l = fl.l;

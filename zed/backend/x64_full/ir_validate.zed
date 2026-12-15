@@ -49,34 +49,6 @@ import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates, ir_op_types_ok};
 
 import isa_tiers.{FEAT_BMI1, FEAT_LZCNT, FEAT_POPCNT, isa_has_features};
 
-/// Marks instructions in `[bs, bs + bl)` with block index [b], checking terminators and param prefixes.
-local ir_fill_block(fn: IrFunc, vblk: [int], b: int, bs: int, bl: int) -> [int] | #invalidIr {
-  res = loop k {
-    initial .vm = vblk;
-    initial .ok = true;
-    initial .seen_non_param = false;
-    while k < bl && ok;
-    idx = bs + k;
-    op = gi(fn.ops, idx, -1);
-    is_last = k + 1 == bl;
-    is_param = op == IR_PARAM || op == IR_BLOCK_PARAM;
-    bad_t = is_last && !ir_is_term(op) || !is_last && ir_is_term(op);
-    if !ir_op_valid(op)
-      || bad_t
-      || op == IR_PARAM && b != 0
-      || op == IR_BLOCK_PARAM && b == 0
-      || is_param && seen_non_param {
-      ok' = false;
-    } else {
-      vm' = si(vm, idx, b);
-      if !is_param {
-        seen_non_param' = true;
-      };
-    };
-  };
-  if res.ok then res.vm else #invalidIr
-}
-
 /// Computes exact `O(N)` block ownership array `vreg_block[i] = b` for every instruction `i`.
 ///
 /// ## Params
@@ -95,17 +67,38 @@ ir_build_block_map(fn: IrFunc) -> [int] | #invalidIr {
       while b < nb && ok;
       bs = gi(fn.block_start, b, -1);
       bl = gi(fn.block_len, b, -1);
-      step = if bs != cur || bl <= 0 || bs + bl > n { #invalidIr } else {
-        ir_fill_block(fn, vblk, b, bs, bl)
-      };
-      match step {
-        #invalidIr -> {
-          ok' = false;
-        },
-        next_vm -> {
-          vblk' = next_vm;
+      if bs != cur || bl <= 0 || bs + bl > n {
+        ok' = false;
+      } else {
+        inner = loop k {
+          initial .vm = vblk;
+          initial .iok = true;
+          initial .seen_non_param = false;
+          while k < bl && iok;
+          idx = bs + k;
+          op = gi(fn.ops, idx, -1);
+          is_last = k + 1 == bl;
+          is_param = op == IR_PARAM || op == IR_BLOCK_PARAM;
+          bad_t = is_last && !ir_is_term(op) || !is_last && ir_is_term(op);
+          if !ir_op_valid(op)
+            || bad_t
+            || op == IR_PARAM && b != 0
+            || op == IR_BLOCK_PARAM && b == 0
+            || is_param && seen_non_param {
+            iok' = false;
+          } else {
+            vm' = si(vm, idx, b);
+            if !is_param {
+              seen_non_param' = true;
+            };
+          };
+        };
+        if inner.iok {
+          vblk' = inner.vm;
           cur' = bs + bl;
-        },
+        } else {
+          ok' = false;
+        };
       };
     };
     if st.ok && st.cur == n then st.vblk else #invalidIr
