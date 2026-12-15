@@ -286,7 +286,7 @@ fn step_finish_op(env: &mut TypeEnv, inputs: &CheckInputs<'_>, step: Step, vals:
         }
         Step::FinishDisplay { id, is_map, spans } => (
             id,
-            finish_display_expr(env, inputs.interner, id, is_map, &spans, vals),
+            finish_display_expr(env, inputs, id, is_map, &spans, vals),
         ),
         Step::FinishIndex { id } => (id, finish_index_expr(env, inputs, id, vals)),
         other => {

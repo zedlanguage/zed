@@ -478,6 +478,10 @@ pub fn record_single_bind_metadata(
     val_expr: ExprId,
 ) {
     env.orders.bind_def_from_expr(def_id, val_expr);
+    if env.def_types.get(def_id) == env.expr_types.get(val_expr.0) {
+        env.const_maps
+            .bind_def_from_expr(def_id, val_expr, inputs.ast, inputs.resolved);
+    }
     crate::keypath_check::propagate_def_level_names(env, inputs, def_id, val_expr);
     crate::persist_store_wire::record_store_bind_row_type(env, inputs, def_id, val_expr);
     crate::ad::wire::record_local_fn_binding(env, inputs, def_id, val_expr);

@@ -1,0 +1,244 @@
+//! Auto-total map literal `guarantee` synthesis, static `guarantee` preservation for `.set`/`.remove`, and
+//! flow-sensitive `in`/`.contains` narrowing (`zed/selfhost/check/coll_ops/map_guarantee.zed`).
+//!
+//! Mirrors: crates/zed-check/src/coll_ops/map_guarantee.rs
+
+import check.narrow_core.{NarrowCtx, apply_narrowed_type, resolve_single_var};
+
+import check.s5b_core.env.{TypeEnv, env_effective_type};
+
+import check.s5b_core.env_tx.{env_mark_unreachable};
+
+import domains.interval.{iv_as_singleton};
+
+import intern.interner.{interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_bounded_morphism};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_diff, ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.float_domain.{float_domain_key_range};
+
+import types.subtype.{arena_is_subtype, is_disjoint};
+
+/// Returns `true` iff [ty] denotes an exact single-value (cardinality-1) type.
+is_exact_singleton_type(arena: TypeArena, ty: TypeId) -> bool {
+  def_id = TypeId(raw: 0);
+  loop {
+    initial .stack: [TypeId] = [ty];
+    initial .ok = true;
+    while stack.len > 0 && ok;
+    (st0, cur) = stack.pop() else #empty -> (stack, def_id);
+    match arena_get(arena, cur) {
+      #unit -> {
+        stack' = st0;
+      },
+      #boolLit(_) -> {
+        stack' = st0;
+      },
+      #atom(_) -> {
+        stack' = st0;
+      },
+      #int(dom) -> {
+        single = match iv_as_singleton(dom.interval) {
+          #none -> match dom.finite { #none -> false, #some(fs) -> fs.elems.len == 1 },
+          _ -> true,
+        };
+        if !single {
+          ok' = false;
+        };
+        stack' = st0;
+      },
+      #float(fd) -> {
+        single = if fd.iv.may_nan { false } else {
+          match float_domain_key_range(fd) { #none -> false, r -> r.lo == r.hi }
+        };
+        if !single {
+          ok' = false;
+        };
+        stack' = st0;
+      },
+      #atomPayload(_, p) -> {
+        stack' = st0.push(p);
+      },
+      #tuple(elems) -> {
+        stack' = loop i {
+          initial .w = st0;
+          while i < elems.len;
+          w' = w.push(elems[i] else #outOfBounds -> def_id);
+        }.w;
+      },
+      #record(rec) -> if rec.open {
+        ok' = false;
+        stack' = st0;
+      } else {
+        stack' = loop i {
+          initial .w = st0;
+          while i < rec.fields.len;
+          f_ty = match rec.fields[i] { #outOfBounds -> def_id, f -> f.ty };
+          w' = w.push(f_ty);
+        }.w;
+      },
+      _ -> {
+        ok' = false;
+        stack' = st0;
+      },
+    };
+  }.ok
+}
+
+/// Synthesizes an auto-total `bounded_morphism` for a map literal or pure `Map(...)` constructor.
+synthesize_map_guarantee(arena0: TypeArena, keys: [TypeId], vals: [TypeId], allow_guarantee: bool) -> (
+  TypeArena,
+  TypeId,
+) {
+  def_id = TypeId(raw: 0);
+  g_keys = if !allow_guarantee { [] } else {
+    loop i {
+      initial .acc: [TypeId] = [];
+      while i < keys.len;
+      k = keys[i] else #outOfBounds -> def_id;
+      if is_exact_singleton_type(arena0, k) {
+        acc' = acc.push(k);
+      };
+    }.acc
+  };
+  gu = ty_union(arena0, g_keys);
+  ku = ty_union(gu.arena, keys);
+  vu = ty_union(ku.arena, vals);
+  mr = arena_bounded_morphism(vu.arena, gu.id, ku.id, vu.id, true);
+  (mr.arena, mr.id)
+}
+
+/// Computes the resulting bounded morphism type for `m.set(k_ty, v_ty)`, preserving `guarantee` and widening
+/// it when `k_ty` is an exact singleton.
+apply_map_set_guarantee(
+  arena0: TypeArena,
+  guarantee: TypeId,
+  perm: TypeId,
+  val: TypeId,
+  finite: bool,
+  k_ty: TypeId,
+  v_ty: TypeId,
+) -> (TypeArena, TypeId) {
+  (ar1, next_g) = if is_exact_singleton_type(arena0, k_ty) {
+    u = ty_union(arena0, [guarantee, k_ty]);
+    (u.arena, u.id)
+  } else { (arena0, guarantee) };
+  ku = ty_union(ar1, [perm, k_ty]);
+  vu = ty_union(ku.arena, [val, v_ty]);
+  mr = arena_bounded_morphism(vu.arena, next_g, ku.id, vu.id, finite);
+  (mr.arena, mr.id)
+}
+
+/// Computes the resulting bounded morphism type for `m.remove(k_ty)`, preserving `guarantee \ k_ty` and
+/// subtracting singleton `k_ty` from `permission`.
+apply_map_remove_guarantee(
+  arena0: TypeArena,
+  guarantee: TypeId,
+  perm: TypeId,
+  val: TypeId,
+  finite: bool,
+  k_ty: TypeId,
+) -> (TypeArena, TypeId) {
+  gd = ty_diff(arena0, guarantee, k_ty);
+  (ar2, next_p) = if is_exact_singleton_type(gd.arena, k_ty) {
+    pd = ty_diff(gd.arena, perm, k_ty);
+    (pd.arena, pd.id)
+  } else { (gd.arena, perm) };
+  mr = arena_bounded_morphism(ar2, gd.id, next_p, val, finite);
+  (mr.arena, mr.id)
+}
+
+/// Re-attaches failure [atoms] onto [core] when non-`never`.
+local reattach_atoms(arena: TypeArena, core: TypeId, atoms: TypeId) -> (TypeArena, TypeId) = if type_id_eq(
+  atoms,
+  arena.never,
+) { (arena, core) } else {
+  u = ty_union(arena, [core, atoms]);
+  (u.arena, u.id)
+};
+
+/// Applies flow-sensitive `guarantee`/`permission` narrowing for `k in m`, `k not in m`, and `m.contains(k)`
+/// when `k` is an exact singleton type.
+narrow_map_membership(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  key_expr: ExprId,
+  map_expr: ExprId,
+  positive: bool,
+) -> TypeEnv = match resolve_single_var(ast, resolved, map_expr) {
+  #none -> env,
+  map_def -> match env_effective_type(env, map_def) {
+    #none -> env,
+    cur_ty -> match env.expr_types[key_expr] {
+      #notFound -> env,
+      key_ty -> if !is_exact_singleton_type(env.arena, key_ty) { env } else {
+        ea = extract_atoms(env.arena, cur_ty);
+        pu = without_atoms(ea.arena, cur_ty);
+        e1 = env with { arena = pu.arena };
+        match arena_get(e1.arena, pu.id) {
+          #morphism(g, p, v, finite) -> if positive {
+            disj = match is_disjoint(e1.arena, key_ty.raw, p.raw) { #ok(b) -> b, #refusal(_) -> false };
+            if disj { if type_id_eq(ea.id, e1.arena.never) then env_mark_unreachable(e1) else e1 } else {
+              ug = ty_union(e1.arena, [g, key_ty]);
+              up = ty_union(ug.arena, [p, key_ty]);
+              mr = arena_bounded_morphism(up.arena, ug.id, up.id, v, finite);
+              (ar_f, nar) = reattach_atoms(mr.arena, mr.id, ea.id);
+              apply_narrowed_type(e1 with { arena = ar_f }, map_def, nar)
+            }
+          } else {
+            sub = arena_is_subtype(e1.arena, key_ty.raw, g.raw);
+            if sub { if type_id_eq(ea.id, e1.arena.never) then env_mark_unreachable(e1) else e1 } else {
+              dg = ty_diff(e1.arena, g, key_ty);
+              dp = ty_diff(dg.arena, p, key_ty);
+              mr = arena_bounded_morphism(dp.arena, dg.id, dp.id, v, finite);
+              (ar_f, nar) = reattach_atoms(mr.arena, mr.id, ea.id);
+              apply_narrowed_type(e1 with { arena = ar_f }, map_def, nar)
+            }
+          },
+          _ -> e1,
+        }
+      },
+    },
+  },
+};
+
+/// Dispatches `k in m`, `k not in m`, and `m.contains(k)` from `check.narrow`.
+narrow_map_cond(env: TypeEnv, ctx: NarrowCtx, expr_id: ExprId, pol: bool) -> TypeEnv = match arena_expr(
+  ctx.ast,
+  expr_id,
+) {
+  #binary(b) -> match b.op {
+    #in -> narrow_map_membership(env, ctx.ast, ctx.resolved, b.lhs, b.rhs, pol),
+    #notIn -> narrow_map_membership(env, ctx.ast, ctx.resolved, b.lhs, b.rhs, !pol),
+    _ -> env,
+  },
+  #methodCall(mc) -> match interner_resolve(ctx.interner, mc.method) {
+    #none -> env,
+    mname -> if mname == "contains" && mc.args.len == 1 {
+      match mc.args[0] {
+        #outOfBounds -> env,
+        a0 -> match a0.label {
+          #none -> match a0.value {
+            #none -> env,
+            ke -> narrow_map_membership(env, ctx.ast, ctx.resolved, ke, mc.receiver, pol),
+          },
+          _ -> env,
+        },
+      }
+    } else { env },
+  },
+  _ -> env,
+};

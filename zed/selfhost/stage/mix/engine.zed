@@ -239,6 +239,11 @@ local mix_engine_new(
     while i < v_count;
     out' = out.push(#none);
   }.out;
+  val_const_maps = loop i {
+    initial .out: [StaticConstMap | #none] = [];
+    while i < v_count;
+    out' = out.push(#none);
+  }.out;
   MixEngine(
     src:,
     bta:,
@@ -256,6 +261,7 @@ local mix_engine_new(
     hint_guard_set:,
     val_map: fill_ints(v_count, -1),
     val_consts:,
+    val_const_maps:,
     undo_log: [],
     stack: [],
     active_specs: [],

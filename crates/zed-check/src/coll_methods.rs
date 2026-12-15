@@ -5,7 +5,7 @@ use zed_domains::{IntDomain, Interval};
 use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, ExprId};
+use zed_syntax::ast::ExprId;
 use zed_types::{
     LookupOutcome, TypeId, TypeNode, classify_lookup, extract_atoms, is_subtype, without_atoms,
 };
@@ -15,7 +15,7 @@ use crate::calls::ResolvedCallArg;
 use crate::coll_ops::patch_splice::{
     check_array_patch, check_array_splice, check_fn_patch, check_map_patch,
 };
-use crate::coll_ops::{CollectionOp, check_key_type, miss_atom_ty};
+use crate::coll_ops::{CollectionOp, check_key_type, map_guarantee as mg, miss_atom_ty};
 use crate::coll_seq::{
     check_bytes_method, check_range_method, check_slice_args, classify_homogeneous_coll_union,
     expect_arity, require_finite, require_int, split_arg,
@@ -31,13 +31,13 @@ use crate::env::TypeEnv;
 /// `args[0]` is the receiver; remaining entries are explicit call arguments.
 pub(crate) fn try_check_coll_method(
     env: &mut TypeEnv,
-    ast: &AstArena,
-    interner: &Interner,
+    inputs: &crate::infer::CheckInputs<'_>,
     call_id: ExprId,
     method: SymId,
     args: &[ResolvedCallArg],
     span: Span,
 ) -> Option<TypeId> {
+    let (ast, interner) = (inputs.ast, inputs.interner);
     let mname = interner.resolve(method)?;
     let recv_arg = args.first()?;
     let rest = &args[1..];
@@ -56,14 +56,14 @@ pub(crate) fn try_check_coll_method(
                 guarantee,
                 permission,
                 val,
-                ..
+                finite,
             } => check_map_method(
                 env,
-                interner,
+                inputs,
                 call_id,
                 mname,
                 pure_r,
-                (guarantee, permission, val),
+                (guarantee, permission, val, finite),
                 rest,
                 span,
             )?,
@@ -340,40 +340,44 @@ fn check_range_summary_method(
 )]
 fn check_map_method(
     env: &mut TypeEnv,
-    interner: &Interner,
+    inputs: &crate::infer::CheckInputs<'_>,
     call_id: ExprId,
     name: &str,
     recv_ty: TypeId,
-    parts: (TypeId, TypeId, TypeId),
+    parts: (TypeId, TypeId, TypeId, bool),
     args: &[ResolvedCallArg],
     span: Span,
 ) -> Option<(Vec<TypeId>, TypeId)> {
-    let (guarantee, perm, val) = parts;
+    let (g, p, v, _f) = parts;
+    let interner = inputs.interner;
     match name {
         "patch" => Some(check_map_patch(
             env,
             interner,
             call_id,
             recv_ty,
-            (guarantee, perm, val),
+            (g, p, v),
             args,
             span,
         )),
-        "get" => Some(check_map_get(env, call_id, recv_ty, val, args, span)),
+        "get" => Some(check_map_get(env, inputs, call_id, recv_ty, v, args, span)),
         "set" => {
             if !expect_arity(env, name, 2, args.len(), span) {
                 return Some((Vec::new(), recv_ty));
             }
             check_key_type(env, interner, args[0].ty, args[0].span);
-            let next_k = env.arena.union([perm, args[0].ty]);
-            let next_v = env.arena.union([val, args[1].ty]);
             env.coll_ops.insert(call_id, CollectionOp::MapSet);
-            Some((Vec::new(), env.arena.map(next_k, next_v)))
+            let res =
+                mg::apply_map_set_guarantee(env, inputs, call_id, parts, args[0].ty, args[1].ty);
+            Some((Vec::new(), res))
         }
         "remove" => {
-            let _ = expect_arity(env, name, 1, args.len(), span);
+            if !expect_arity(env, name, 1, args.len(), span) {
+                return Some((Vec::new(), recv_ty));
+            }
             env.coll_ops.insert(call_id, CollectionOp::MapRemove);
-            Some((Vec::new(), env.arena.map(perm, val)))
+            let res = mg::apply_map_remove_guarantee(env, inputs, call_id, parts, args[0].ty);
+            Some((Vec::new(), res))
         }
         "contains" => {
             let _ = expect_arity(env, name, 1, args.len(), span);
@@ -384,8 +388,8 @@ fn check_map_method(
             let _ = expect_arity(env, name, 0, args.len(), span);
             require_finite(env, interner, name, recv_ty, span);
             let (cop, ty) = match name {
-                "keys" => (CollectionOp::MapKeys, env.arena.array(perm)),
-                "values" => (CollectionOp::MapValues, env.arena.array(val)),
+                "keys" => (CollectionOp::MapKeys, env.arena.array(p)),
+                "values" => (CollectionOp::MapValues, env.arena.array(v)),
                 _ => (
                     CollectionOp::MapLen,
                     env.arena.int_interval(Interval::at_least(Int::zero())),
@@ -400,6 +404,7 @@ fn check_map_method(
 
 fn check_map_get(
     env: &mut TypeEnv,
+    inputs: &crate::infer::CheckInputs<'_>,
     call_id: ExprId,
     recv_ty: TypeId,
     val: TypeId,
@@ -409,7 +414,8 @@ fn check_map_get(
     if !expect_arity(env, "get", 1, args.len(), span) {
         return (Vec::new(), env.arena.union([val, env.not_found_ty]));
     }
-    let res = match classify_lookup(&mut env.arena, recv_ty, args[0].ty) {
+    let outcome = mg::lookup_map_get(env, inputs, call_id, recv_ty, args[0].ty);
+    let res = match outcome {
         LookupOutcome::Total(val_ty) => val_ty,
         LookupOutcome::Fallible { val, miss } => {
             let m = miss_atom_ty(env, miss);

@@ -105,10 +105,15 @@ impl MixEngine<'_> {
             .copied();
         if let Some(pv) = pvid
             && !self.is_security_isolated(pv)
-            && let Some(cval) = self.get_const(pv).cloned()
         {
-            self.record_const_val(old_outs[0], cval);
-            return;
+            if let Some(cval) = self.get_const(pv).cloned() {
+                self.record_const_val(old_outs[0], cval);
+                return;
+            }
+            if let Some(cm_id) = self.get_const_map_id(pv) {
+                self.bind_const_map_id(old_outs[0], None, cm_id);
+                return;
+            }
         }
         if rw.spliced {
             let fallback = rw.spliced_params.get(index as usize).copied().flatten();
@@ -158,6 +163,9 @@ impl MixEngine<'_> {
                 && self.start_prim_trick(rw, nid, op, old_ins, old_outs, out_facts, span, trick)
             {
                 return true;
+            }
+            if self.try_fold_map_prim(op, old_ins, old_outs) {
+                return false;
             }
             if let Some(folded) = self.try_fold_prim_all_const(op, old_ins) {
                 self.stats.folded_values += 1;
