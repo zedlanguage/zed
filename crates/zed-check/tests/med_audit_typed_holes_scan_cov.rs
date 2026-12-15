@@ -181,11 +181,11 @@ fn typed_holes_scan_all_expr_and_stmt_roots() {
         "f(x: int) -> (bool, bool) = { return (x is ?, false); };",
         "f(a: bool) -> bool = a &&& (1 is ?);",
         "f() = { 1 is ?, true };",
-        "f() -> { int -> bool } = { 1 -> (1 is ?) };",
+        "f() = { 1 -> (1 is ?) };",
         "struct R { a: bool }\nf(r: R) -> R = r with { a = (1 is ?) };",
         "f() -> Utf8String = \"ok=${1 is ?}\";",
-        "f(m: { int -> int }) = m as k -> v into (if 1 is ? { k } else { 0 }) -> v;",
-        "f(m: { int -> int }) = m as k -> v into k -> v >< (if 1 is ? { (+) } else { (+) });",
+        "f(m: Map(int, int)) = m as k -> v into (if 1 is ? { k } else { 0 }) -> v;",
+        "f(m: Map(int, int)) = m as k -> v into k -> v >< (if 1 is ? { (+) } else { (+) });",
         "f(x: int | #e) -> bool = (x is int) else #e -> (1 is ?);",
     ];
     for src in expr_cases {
