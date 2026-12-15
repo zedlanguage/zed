@@ -4,7 +4,6 @@
 use zed_diag::DiagDoc;
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
-use zed_syntax::ast::ExprId;
 use zed_types::{
     TypeArena, TypeId, TypeNode, extract_atoms, format_type, is_disjoint, is_empty, is_subtype,
     without_atoms,
@@ -84,14 +83,7 @@ pub(crate) fn resolve_indirect_call(
         let (params, ret) = &arms[0];
         return check_single_arrow_call(env, inputs, site, callee_atoms, (params, *ret), args);
     }
-    resolve_inter_arrow_call(
-        env,
-        interner,
-        (site.call_id, site.callee_name, site.span),
-        callee_atoms,
-        &arms,
-        args,
-    )
+    resolve_inter_arrow_call(env, inputs, site, callee_atoms, &arms, args)
 }
 
 pub(crate) fn collect_arrow_arms(arena: &TypeArena, ty: TypeId) -> Vec<(Vec<TypeId>, TypeId)> {
@@ -163,15 +155,56 @@ fn check_single_arrow_call(
     union_with_atoms(&mut env.arena, ret, bubbled_ty)
 }
 
-fn resolve_inter_arrow_call(
+pub(crate) fn resolve_inter_arrow_call(
     env: &mut TypeEnv,
-    interner: &Interner,
-    site: (ExprId, SymId, Span),
+    inputs: &CheckInputs<'_>,
+    site: CallSite,
     callee_atoms: TypeId,
     arms: &[(Vec<TypeId>, TypeId)],
     args: &[ResolvedCallArg],
 ) -> TypeId {
-    let (call_id, callee_name, span) = site;
+    let interner = inputs.interner;
+    let (call_id, callee_name, span) = (site.call_id, site.callee_name, site.span);
+    let reordered: Vec<ResolvedCallArg>;
+    let args = if args.iter().any(|a| a.label.is_some()) {
+        let shape = site
+            .callee_expr
+            .map(|ce| crate::arrow_names::sites::resolve_expr_shape(env, inputs, ce))
+            .unwrap_or(crate::arrow_names::ArrowNameShape::None);
+        let pnames = shape.arrow_param_names();
+        let defaults = vec![false; pnames.map_or(args.len(), <[SymId]>::len)];
+        let assigned =
+            match crate::arrow_names::slots::assign_named_slots(pnames, &defaults, args, false) {
+                Ok(s) => s,
+                Err(err) => {
+                    crate::arrow_names::slots::emit_slot_error_diag(
+                        env,
+                        interner,
+                        callee_name,
+                        pnames,
+                        false,
+                        &err,
+                        span,
+                    );
+                    env.set_call_arg_bubbles(call_id, Vec::new());
+                    return env.arena.never;
+                }
+            };
+        let slot_to_arg: Vec<usize> = assigned.into_iter().flatten().collect();
+        if slot_to_arg.iter().enumerate().any(|(slot, &a)| slot != a) {
+            let mut arg_to_slot = vec![0usize; slot_to_arg.len()];
+            for (slot, &arg_idx) in slot_to_arg.iter().enumerate() {
+                arg_to_slot[arg_idx] = slot;
+            }
+            env.arrow_shapes
+                .indirect_call_arg_order
+                .insert(call_id, arg_to_slot);
+        }
+        reordered = slot_to_arg.into_iter().map(|i| args[i]).collect();
+        &reordered
+    } else {
+        args
+    };
     // Phase 1: match raw arguments against the callable domain before stripping any atoms.
     let raw_matched = match_arrow_arms(&env.arena, arms, args);
     if !raw_matched.is_empty() {

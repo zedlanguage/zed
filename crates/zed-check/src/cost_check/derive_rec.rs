@@ -14,7 +14,7 @@ use super::annot::SizeScope;
 use super::derive_call::{BoundArg, bind_call_args_to_slots};
 use super::derive_size::DerivedCost;
 use super::expr::{CostExpr, CostTerm, SizeVar};
-use super::scc::push_expr_children;
+use super::scc::{body_has_non_recursive_base_case, push_expr_children};
 
 enum SelfCalls<'a> {
     None,
@@ -128,6 +128,9 @@ pub(super) fn lift_self_recursion(
         SelfCalls::Unbounded => return DerivedCost::unbounded(),
         SelfCalls::Direct(calls) => calls,
     };
+    if !body_has_non_recursive_base_case(ast, body, self_def, resolved) {
+        return DerivedCost::unbounded();
+    }
     let classified = classify_self_args(ast, interner, resolved, &self_calls, scope, &step);
     let (work_ub, depth_ub) = match classified {
         Some((sv, kind, sub_map)) => {

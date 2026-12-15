@@ -68,12 +68,7 @@ unwrap_op_func(ast: AstArena, expr: ExprId) -> BinOp | #none {
 /// Returns `true` when [op] is a valid reduction combiner for `><`.
 is_reducible_op_func(op: BinOp) -> bool = match op {
   #add -> true,
-  #sub -> true,
   #mul -> true,
-  #div -> true,
-  #intDiv -> true,
-  #mod -> true,
-  #pow -> true,
   #concat -> true,
   #and -> true,
   #or -> true,

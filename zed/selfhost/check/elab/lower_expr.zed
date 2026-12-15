@@ -22,7 +22,7 @@ import check.elab.{ElabError};
 
 import check.elab.lower_call_args.{step_zir_call_args};
 
-import check.elab.lower_discard.{enter_zir_block};
+import check.elab.lower_discard.{enter_zir_block, run_discard_guard_step};
 
 import check.elab.lower_expr_call.{bind_targets, eval_arg_source, finish_call};
 
@@ -145,6 +145,7 @@ local dispatch_lower_step(ctx: ZirLowerer, step: LowerStep, work: [LowerStep], v
     (c1, w1) = enter_zir_block(ctx, sl, tail, pd, fact, sp, work);
     (c1, w1, vals)
   },
+  #discardGuard(dstep) -> run_discard_guard_step(ctx, dstep, work, vals),
   #execStmt(sid) -> {
     (c1, w1) = exec_stmt(ctx, sid, work);
     (c1, w1, vals)
