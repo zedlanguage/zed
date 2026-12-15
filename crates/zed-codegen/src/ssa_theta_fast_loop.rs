@@ -14,6 +14,13 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "ssa_fast_loop_2d.rs"]
+pub(crate) mod ssa_fast_loop_2d;
+#[path = "ssa_fast_loop_opt.rs"]
+pub(crate) mod ssa_fast_loop_opt;
+#[path = "ssa_fast_loop_stack.rs"]
+pub(crate) mod ssa_fast_loop_stack;
+pub(crate) use ssa_fast_loop_opt::{match_iv_plus_const, record_param_aliases};
 #[path = "ssa_min_reassoc.rs"]
 pub(crate) mod ssa_min_reassoc;
 
@@ -21,7 +28,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_zir::{ConstVal, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
+use zed_zir::{NodeKind, PrimOp, RegionId, ValueId};
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
@@ -35,7 +42,7 @@ use crate::ssa_o15b_push::{FastPushGuard, detect_simple_induction, resolve_bound
 use crate::tail_lower::{append_merge_params, jump_with_results, unpack_block_results};
 
 const MAX_FAST_LOOP_NODES: usize = 64;
-const MAX_CONST_IDX_OFFSET: i64 = 8;
+pub(super) const MAX_CONST_IDX_OFFSET: i64 = 8;
 
 /// Preheader-verified fast-loop plan for a single `Theta` body.
 type FastArrMap = FastHashMap<Value, (Value, Value, i64)>;
@@ -75,9 +82,22 @@ pub(crate) fn try_emit_unswitched_fast_theta<M: Module>(
     let Some(plan) = analyze_fast_loop(fl, body, body_params, init_vals) else {
         return Ok(false);
     };
-    let all_fast = emit_preheader_check(fl, &plan);
+    let iv_pvid = body_params[plan.iv_idx];
+    let opt_plan = ssa_fast_loop_opt::plan_fast_loop_opt(
+        fl,
+        body,
+        body_params,
+        init_vals,
+        iv_pvid,
+        &plan.pushes,
+        &plan.arrays,
+    );
+    let pre_ok = emit_preheader_check(fl, &plan);
+    let all_fast = ssa_fast_loop_opt::and_shift_alias_guards(fl, pre_ok, &opt_plan);
     let fast_header = fl.builder.create_block();
     append_merge_params(&mut fl.builder, fast_header, param_reprs);
+    let base_param_count = fl.builder.block_params(fast_header).len();
+    ssa_fast_loop_opt::append_fast_header_opt_params(fl, fast_header, &opt_plan);
     let fast_exit = fl.builder.create_block();
     append_merge_params(&mut fl.builder, fast_exit, out_reprs);
     let slow_entry = fl.builder.create_block();
@@ -90,30 +110,57 @@ pub(crate) fn try_emit_unswitched_fast_theta<M: Module>(
 
     fl.builder.switch_to_block(fast_entry);
     fl.builder.seal_block(fast_entry);
-    jump_with_results(&mut fl.builder, fast_header, init_vals, param_reprs);
+    let mut entry_args = ssa_fast_loop_opt::pack_ssa_block_args(fl, init_vals, param_reprs);
+    entry_args.extend(ssa_fast_loop_opt::emit_fast_entry_opt_args(
+        fl, plan.iv0, &opt_plan,
+    ));
+    fl.builder.ins().jump(fast_header, &entry_args);
 
     fl.builder.switch_to_block(fast_header);
     let carried = unpack_block_results(&fl.builder, fast_header, param_reprs)?;
     for (&pvid, val) in body_params.iter().zip(carried) {
         fl.set_val(pvid, val);
     }
+    let opt_scope =
+        ssa_fast_loop_opt::enter_fast_header_opt(fl, fast_header, base_param_count, &opt_plan);
     let body_res = lower_fast_theta_body(fl, body, &plan);
-
-    let body_res = body_res?;
+    let has_extra = fl.builder.block_params(fast_header).len() > base_param_count;
+    let body_res = match body_res {
+        Ok(res) => res,
+        Err(err) => {
+            opt_scope.restore(fl);
+            return Err(err);
+        }
+    };
     let (&cond_val, next_carried) =
         crate::need(body_res.split_first(), "fast theta missing continue pred")?;
     let cond_val = ssa_lower_par_bool::mask_theta_cond_for_cancel(fl, cond_val);
-    emit_theta_branch_with_fuel(
-        fl,
-        body,
-        cond_val,
-        next_carried,
-        body_params,
-        param_reprs,
-        out_reprs,
-        fast_header,
-        fast_exit,
-    )?;
+    if has_extra && let SsaVal::Bool(cond_b) = cond_val {
+        ssa_fast_loop_opt::emit_fast_branch_with_opt(
+            fl,
+            body,
+            cond_b,
+            next_carried,
+            param_reprs,
+            out_reprs,
+            fast_header,
+            fast_exit,
+            opt_scope,
+        );
+    } else {
+        opt_scope.restore(fl);
+        emit_theta_branch_with_fuel(
+            fl,
+            body,
+            cond_val,
+            next_carried,
+            body_params,
+            param_reprs,
+            out_reprs,
+            fast_header,
+            fast_exit,
+        )?;
+    }
     fl.builder.seal_block(fast_header);
 
     fl.builder.switch_to_block(fast_exit);
@@ -359,78 +406,6 @@ fn record_fast_array_get<M: Module>(
     }
 }
 
-fn record_param_aliases(
-    zir: &ZirModule,
-    rid: RegionId,
-    fwd: &[ValueId],
-    aliases: &mut FastHashMap<ValueId, ValueId>,
-) {
-    for (&pvid, &outer) in zir
-        .regions
-        .get(rid)
-        .map_or(&[][..], |r| &r.params)
-        .iter()
-        .zip(fwd.iter())
-    {
-        let root = resolve_alias(outer, aliases);
-        aliases.insert(pvid, root);
-    }
-}
-
-fn resolve_alias(mut vid: ValueId, aliases: &FastHashMap<ValueId, ValueId>) -> ValueId {
-    for _ in 0..8 {
-        match aliases.get(&vid) {
-            Some(&next) if next != vid => vid = next,
-            _ => break,
-        }
-    }
-    vid
-}
-
-fn match_iv_plus_const(
-    zir: &ZirModule,
-    vid: ValueId,
-    iv_pvid: ValueId,
-    aliases: &FastHashMap<ValueId, ValueId>,
-) -> Option<i64> {
-    let v = resolve_alias(vid, aliases);
-    if v == iv_pvid {
-        return Some(0);
-    }
-    let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(v).map(|d| d.origin) else {
-        return None;
-    };
-    let (Some(NodeKind::Prim(PrimOp::Add)), [a, b]) = (
-        zir.nodes.get(node).map(|n| n.kind),
-        zir.node_inputs(node).unwrap_or(&[]),
-    ) else {
-        return None;
-    };
-    let ra = resolve_alias(*a, aliases);
-    let rb = resolve_alias(*b, aliases);
-    if ra == iv_pvid {
-        const_small_offset(zir, rb)
-    } else if rb == iv_pvid {
-        const_small_offset(zir, ra)
-    } else {
-        None
-    }
-}
-
-fn const_small_offset(zir: &ZirModule, vid: ValueId) -> Option<i64> {
-    let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(vid).map(|d| d.origin) else {
-        return None;
-    };
-    let Some(NodeKind::Const(cid)) = zir.nodes.get(node).map(|n| n.kind) else {
-        return None;
-    };
-    let Some(ConstVal::Int(n)) = zir.const_val(cid) else {
-        return None;
-    };
-    n.to_i64()
-        .filter(|k| (0..=MAX_CONST_IDX_OFFSET).contains(k))
-}
-
 /// Emits either the preheader-unswitched fast `Theta` loop or delegates to
 /// `wavefront_tiled::emit_theta_entry_or_wf_fast_path`.
 #[expect(
@@ -448,6 +423,19 @@ pub(crate) fn emit_theta_entry_or_fast_path<M: Module>(
     header_blk: Block,
     exit_blk: Block,
 ) -> Result<(), CodegenError> {
+    if ssa_fast_loop_2d::try_emit_fast_2d_theta(
+        fl,
+        nid,
+        body,
+        body_params,
+        init_vals,
+        param_reprs,
+        out_reprs,
+        header_blk,
+        exit_blk,
+    )? {
+        return Ok(());
+    }
     if !try_emit_unswitched_fast_theta(
         fl,
         body,
@@ -474,3 +462,7 @@ pub(crate) fn emit_theta_entry_or_fast_path<M: Module>(
 #[cfg(test)]
 #[path = "theta_fast_loop_tests.rs"]
 mod theta_fast_loop_tests;
+
+#[cfg(test)]
+#[path = "fast_loop_beat_c_tests.rs"]
+mod fast_loop_beat_c_tests;

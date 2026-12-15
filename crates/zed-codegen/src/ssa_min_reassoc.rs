@@ -187,21 +187,34 @@ fn collect_min_terms<M: Module>(
             _ => {}
         }
     }
-    let is_carried = matches!(
-        zir.values.get(vid).map(|v| v.origin),
-        Some(ValueOrigin::RegionParam { region, .. }) if region == theta_rid
-    ) || pending_add.is_some_and(|off| {
-        matches!(
-            zir.values.get(off).map(|v| v.origin),
-            Some(ValueOrigin::RegionParam { region, .. }) if region == theta_rid
-        )
-    });
+    let is_carried = is_theta_carried_term(zir, vid, theta_rid)
+        || pending_add.is_some_and(|off| is_theta_carried_term(zir, off, theta_rid));
     out.push(MinTerm {
         base: vid,
         offset: pending_add,
         is_carried,
     });
     Some(())
+}
+
+fn is_theta_carried_term(zir: &ZirModule, vid: ValueId, theta_rid: RegionId) -> bool {
+    let Some(origin) = zir.values.get(vid).map(|v| v.origin) else {
+        return false;
+    };
+    match origin {
+        ValueOrigin::RegionParam { region, .. } => region == theta_rid,
+        ValueOrigin::NodeOutput { node, .. } => {
+            matches!(
+                zir.nodes.get(node).map(|n| n.kind),
+                Some(NodeKind::Prim(PrimOp::Add | PrimOp::Sub))
+            ) && zir.node_inputs(node).unwrap_or(&[]).iter().any(|&op| {
+                matches!(
+                    zir.values.get(op).map(|v| v.origin),
+                    Some(ValueOrigin::RegionParam { region, .. }) if region == theta_rid
+                )
+            })
+        }
+    }
 }
 
 fn is_min_gamma_val(zir: &ZirModule, vid: ValueId) -> bool {
@@ -238,9 +251,47 @@ fn match_min_gamma_parts(
     ) else {
         return None;
     };
-    let is_min = matches!(op, PrimOp::Lt | PrimOp::Le) && *lhs == true_v && *rhs == false_v
-        || matches!(op, PrimOp::Gt | PrimOp::Ge) && *lhs == false_v && *rhs == true_v;
+    let is_min = matches!(op, PrimOp::Lt | PrimOp::Le)
+        && same_pure_expr(zir, *lhs, true_v)
+        && same_pure_expr(zir, *rhs, false_v)
+        || matches!(op, PrimOp::Gt | PrimOp::Ge)
+            && same_pure_expr(zir, *lhs, false_v)
+            && same_pure_expr(zir, *rhs, true_v);
     is_min.then_some((true_v, false_v))
+}
+
+fn same_pure_expr(zir: &ZirModule, a: ValueId, b: ValueId) -> bool {
+    if a == b {
+        return true;
+    }
+    let (
+        Some(ValueOrigin::NodeOutput { node: na, .. }),
+        Some(ValueOrigin::NodeOutput { node: nb, .. }),
+    ) = (
+        zir.values.get(a).map(|v| v.origin),
+        zir.values.get(b).map(|v| v.origin),
+    )
+    else {
+        return false;
+    };
+    let (Some(ka), Some(kb)) = (
+        zir.nodes.get(na).map(|n| n.kind),
+        zir.nodes.get(nb).map(|n| n.kind),
+    ) else {
+        return false;
+    };
+    match (ka, kb) {
+        (NodeKind::Const(ca), NodeKind::Const(cb)) => zir.consts.get(ca) == zir.consts.get(cb),
+        (NodeKind::Prim(pa @ (PrimOp::Add | PrimOp::Sub)), NodeKind::Prim(pb)) if pa == pb => {
+            let (Some(&[a0, a1]), Some(&[b0, b1])) = (zir.node_inputs(na), zir.node_inputs(nb))
+            else {
+                return false;
+            };
+            (same_pure_expr(zir, a0, b0) && same_pure_expr(zir, a1, b1))
+                || (pa == PrimOp::Add && same_pure_expr(zir, a0, b1) && same_pure_expr(zir, a1, b0))
+        }
+        _ => false,
+    }
 }
 
 fn pure_param_result(zir: &ZirModule, br: RegionId, fwd: &[ValueId]) -> Option<ValueId> {

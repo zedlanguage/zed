@@ -15,6 +15,26 @@ import codegen.ssa_flat_else.{can_lower_select_gamma};
 
 import codegen.ssa_flat_header_licm.{HoistedFlatHeaderSpec, can_hoist_flat_header};
 
+import codegen.ssa_fast_loop_2d.{can_use_2d_stack_scratch};
+
+import codegen.ssa_fast_loop_2d_inner.{required_2d_read_len};
+
+import codegen.ssa_fast_loop_2d_match.{is_valid_2d_seed_len};
+
+import codegen.ssa_fast_loop_2d_plan.{Fast2dPlanSummary, fast_2d_plan_eligible};
+
+import codegen.ssa_fast_loop_2d_skew.{can_run_skew_2x_pair};
+
+import codegen.ssa_fast_loop_2d_skew_step.{can_coalesce_skew_carried};
+
+import codegen.ssa_fast_loop_opt.{FastShiftRegPlan, can_plan_shift_reg};
+
+import codegen.ssa_fast_loop_opt_emit.{flat_shift_load_disp, has_fast_header_opt_args};
+
+import codegen.ssa_fast_loop_stack.{STACK_UNIQ_RC_SENTINEL, fits_stack_1d_flat_theta};
+
+import codegen.ssa_fast_loop_stack_escape.{is_local_non_escaping_array};
+
 import codegen.low_float_emit.{gpu_cap_contains};
 
 import codegen.low_float_emit.decoders.{shader_fn_qual};
@@ -347,7 +367,21 @@ delta_sync_extended_score() -> int {
     && can_hoist_flat_header(
       HoistedFlatHeaderSpec(arr_vid: 1, is_captured: true, is_invariant_param: false, has_mutating_op: false),
     ) { 1 } else { 0 };
-  ok0 + ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7
+  ok8 = if can_plan_shift_reg(FastShiftRegPlan(arr_ptr_id: 1, min_off: 0, max_off: 1, is_flat_i64: true))
+    && flat_shift_load_disp(1) == 32
+    && has_fast_header_opt_args(1, 1)
+    && can_use_2d_stack_scratch(20, 1)
+    && fast_2d_plan_eligible(
+      Fast2dPlanSummary(outer_nodes: 8, inner_nodes: 24, seed_len: 1, is_cryptosafe: false),
+    )
+    && is_valid_2d_seed_len(1)
+    && required_2d_read_len(20, 1) == 21
+    && can_run_skew_2x_pair(0, 20, 20)
+    && can_coalesce_skew_carried(1, true)
+    && STACK_UNIQ_RC_SENTINEL == 1073741824
+    && fits_stack_1d_flat_theta(0, 21)
+    && is_local_non_escaping_array(false, false) { 1 } else { 0 };
+  ok0 + ok1 + ok2 + ok3 + ok4 + ok5 + ok6 + ok7 + ok8
 }
 
 /// Exercises outer-`Theta` Perceus ping-pong alias, trip-count plan, and drop-filter state helpers.

@@ -89,6 +89,29 @@ pub(crate) fn emit_array_push_fast<M: Module>(
                 FlatElemSsa::Word(_, _) => zed_rt::ObjTag::Array,
             }
     {
+        if fl.mctx.ext.o15b.fast_loop_opt.capture_push.is_some() {
+            let raw = match elem {
+                FlatElemSsa::I64(v) | FlatElemSsa::Word(_, v) => v,
+                FlatElemSsa::F64(v) => crate::abi_map::canonicalize_f64_ssa(&mut fl.builder, v),
+            };
+            fl.mctx.ext.o15b.fast_loop_opt.capture_push = Some(Some(raw));
+            return unbox_from_word(&mut fl.builder, out_repr, at, ap);
+        }
+        if let Some(&write_base) = fl.mctx.ext.o15b.fast_loop_opt.pinned_push_bases.get(pvid) {
+            let off = fl.builder.ins().ishl_imm_s(iv, 3);
+            let ptr = fl.builder.ins().iadd(write_base, off);
+            let mf = MachMemFlags::trusted();
+            match elem {
+                FlatElemSsa::I64(v) | FlatElemSsa::Word(_, v) => {
+                    fl.builder.ins().store(mf, v, ptr, 0);
+                }
+                FlatElemSsa::F64(v) => {
+                    let canon = crate::abi_map::canonicalize_f64_ssa(&mut fl.builder, v);
+                    fl.builder.ins().store(mf, canon, ptr, 0);
+                }
+            }
+            return unbox_from_word(&mut fl.builder, out_repr, at, ap);
+        }
         let idx = fl.builder.ins().iadd(g.base_off, iv);
         let off = fl.builder.ins().ishl_imm_s(idx, 3);
         let ptr = fl.builder.ins().iadd(ap, off);

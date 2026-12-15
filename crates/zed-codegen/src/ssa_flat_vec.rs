@@ -267,6 +267,14 @@ pub(crate) fn emit_array_get_fast<M: Module>(
                 .and_then(|&v| fl.mctx.ext.hoisted_mut_flat_vecs.get(v))
         })
         .flatten();
+    if let Some(h) = hoisted_arr
+        && idx_ok.is_none()
+        && fl.mctx.ext.o15b.fast_loop_arrs.contains(&h.ptr)
+    {
+        return crate::ssa_ctrl::ssa_theta_fast_loop::ssa_fast_loop_opt::emit_fast_loop_array_get(
+            fl, h, idx_reg, out_repr,
+        );
+    }
     let (slow_blk, merge_blk) = create_slow_merge(fl, out_repr);
     let fast_val = if let Some(h) = hoisted_arr {
         crate::ssa_flat_licm::emit_hoisted_flat_get(fl, h, idx_ok, idx_reg, out_repr, slow_blk)

@@ -199,7 +199,18 @@ pub fn emit_prim<M: Module>(
 ) -> Result<SsaVal, CodegenError> {
     Ok(match op {
         PrimOp::TupleMake => emit_tuple_make_or_niched(fl, inputs, opt.reuse_from, out_repr),
-        PrimOp::ArrayMake => emit_word_seq_alloc(fl, inputs, opt.reuse_from, false),
+        PrimOp::ArrayMake => {
+            if inputs.is_empty()
+                && let Some(sv) =
+                    crate::ssa_ctrl::ssa_theta_fast_loop::ssa_fast_loop_stack::try_emit_stack_empty_array(
+                        fl, nid, out_repr,
+                    )
+            {
+                sv
+            } else {
+                emit_word_seq_alloc(fl, inputs, opt.reuse_from, false)
+            }
+        }
         PrimOp::TupleGet(idx) => o15b::emit_tuple_get_borrowed(
             fl,
             nid,
