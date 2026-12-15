@@ -244,7 +244,7 @@ fn workspace_fs_unit_paths_manifests_and_overlays() -> Result<(), Box<dyn std::e
     assert_eq!(edits.len(), 1);
 
     let mut dot_edits = Vec::new();
-    push_dot_prefixes("_, x', _ok , 9", 0, 14, &mut dot_edits);
+    push_dot_prefixes("_, _ok , x', 9", 0, 14, &mut dot_edits);
     assert_eq!(dot_edits.len(), 1);
     push_dot_prefixes("   ", 0, 3, &mut dot_edits);
     push_dot_prefixes("a", 0, 1, &mut dot_edits);

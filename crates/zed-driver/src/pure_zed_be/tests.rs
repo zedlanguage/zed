@@ -421,9 +421,15 @@ fn pure_zed_cache_and_link_env_subproc() -> Result<(), Box<dyn std::error::Error
     fs::create_dir_all(mini_root.join("zed/backend/x64_full"))?;
     fs::create_dir_all(mini_root.join("zed/backend/arm64_full"))?;
     for (rel, body) in [
-        ("zed/selfhost/stage1_driver/zed.manifest", "version = \"0.1.0\";\n"),
+        (
+            "zed/selfhost/stage1_driver/zed.manifest",
+            "version = \"0.1.0\";\n",
+        ),
         ("zed/selfhost/stage1_driver/rt_shim.c", "/* shim */\n"),
-        ("zed/selfhost/stage1_driver/main.zed", "main() -> int = 0;\n"),
+        (
+            "zed/selfhost/stage1_driver/main.zed",
+            "main() -> int = 0;\n",
+        ),
         ("zed/backend/x64_full/elf64.zed", "x64() -> int = 1;\n"),
         ("zed/backend/arm64_full/suite.zed", "arm() -> int = 1;\n"),
     ] {

@@ -138,7 +138,10 @@ fn pin_ops_bytes_splicing_and_workspace_verify() -> Result<(), Box<dyn std::erro
     fs::create_dir_all(pkg.join("nested_pkg"))?;
     fs::write(pkg.join("a.zed"), "fa() -> int = 1;\n")?;
     fs::write(pkg.join("sub/b.zed"), "fb() -> int = 2;\n")?;
-    fs::write(pkg.join("nested_pkg/zed.manifest"), "version = \"0.1.0\";\n")?;
+    fs::write(
+        pkg.join("nested_pkg/zed.manifest"),
+        "version = \"0.1.0\";\n",
+    )?;
     fs::write(pkg.join("nested_pkg/ignored.zed"), "ig() -> int = 0;\n")?;
     #[cfg(unix)]
     let _sock = {
