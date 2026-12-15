@@ -271,3 +271,7 @@ pub(crate) fn try_define_rest_forwarder<M: Module>(
 #[cfg(test)]
 #[path = "ssa_restitute_fwd_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "ssa_restitute_fwd_extra_tests.rs"]
+mod extra_tests;

@@ -423,18 +423,10 @@ main() -> int {
     verify_four_way_target(
         "x64_full_mop_verify",
         r#"
-import encode.{encode_inst_into};
-import inst.{CC_NE, OP_CMOVCC, OP_MOV_RR, OP_POP_R, OP_PUSH_R, OP_RET, OP_TEST_RR, OP_XOR_RR, REG_RAX, REG_RBP, REG_RDI, REG_RSI, REG_RSP, inst_rr, inst_zero, mk_inst};
 import isa_tiers.{TIER_V3_PLUS_MASK};
 import mop_verify.{verify_machine_code};
 main() -> int {
-  b0 = encode_inst_into([], mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0)) else #invalidInst -> [];
-  b1 = encode_inst_into(b0, inst_rr(OP_MOV_RR, REG_RBP, REG_RSP)) else #invalidInst -> [];
-  b2 = encode_inst_into(b1, inst_rr(OP_TEST_RR, REG_RDI, REG_RDI)) else #invalidInst -> [];
-  b3 = encode_inst_into(b2, mk_inst(OP_CMOVCC, REG_RAX, REG_RSI, 0, 0, CC_NE, 0, 0)) else #invalidInst -> [];
-  b4 = encode_inst_into(b3, inst_rr(OP_XOR_RR, REG_RDI, REG_RDI)) else #invalidInst -> [];
-  b5 = encode_inst_into(b4, mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0)) else #invalidInst -> [];
-  code = encode_inst_into(b5, inst_zero(OP_RET)) else #invalidInst -> [];
+  code = [85, 72, 137, 229, 72, 133, 255, 72, 15, 69, 198, 72, 49, 255, 93, 195];
   match verify_machine_code(code, [], TIER_V3_PLUS_MASK, true, 192, 0) {
     #decodeError -> -1, #isaViolation -> -2, #meetsViolation -> -3, #ctViolation -> -4,
     r -> r.inst_count * 100 + r.cmov_count * 10 + r.wipe_count,
@@ -443,6 +435,47 @@ main() -> int {
 "#,
         "int:711",
     )?;
+
+    let enc_verify_drv = r#"
+import encode.{encode_inst_into};
+import inst.{
+  CC_NE, OP_CMOVCC, OP_MOV_RR, OP_POP_R, OP_PUSH_R, OP_RET, OP_TEST_RR, OP_XOR_RR, REG_RAX,
+  REG_RBP, REG_RDI, REG_RSI, REG_RSP, inst_rr, inst_zero, mk_inst,
+};
+import isa_tiers.{TIER_V3_PLUS_MASK};
+import mop_verify.{verify_machine_code};
+encode_ct_probe() -> [int] {
+  b0 = encode_inst_into([], mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0)) else #invalidInst -> [];
+  b1 = encode_inst_into(b0, inst_rr(OP_MOV_RR, REG_RBP, REG_RSP)) else #invalidInst -> [];
+  b2 = encode_inst_into(b1, inst_rr(OP_TEST_RR, REG_RDI, REG_RDI)) else #invalidInst -> [];
+  cm = mk_inst(OP_CMOVCC, REG_RAX, REG_RSI, 0, 0, CC_NE, 0, 0);
+  b3 = encode_inst_into(b2, cm) else #invalidInst -> [];
+  b4 = encode_inst_into(b3, inst_rr(OP_XOR_RR, REG_RDI, REG_RDI)) else #invalidInst -> [];
+  b5 = encode_inst_into(b4, mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0)) else #invalidInst -> [];
+  encode_inst_into(b5, inst_zero(OP_RET)) else #invalidInst -> []
+}
+main() -> int {
+  code = encode_ct_probe();
+  match verify_machine_code(code, [], TIER_V3_PLUS_MASK, true, 192, 0) {
+    #decodeError -> -1, #isaViolation -> -2, #meetsViolation -> -3, #ctViolation -> -4,
+    r -> r.inst_count * 100 + r.cmov_count * 10 + r.wipe_count,
+  }
+}
+"#;
+    let (_enc_tmp, enc_entry) = stage_with_driver("x64_full_mop_verify_enc", enc_verify_drv)?;
+    let (_enc_linked, enc_unit) = link_and_compile_dot("x64_full_mop_verify_enc", &enc_entry)?;
+    let enc_jit = compile_unit_jit(&enc_unit)?;
+    let mut enc_ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    assert_eq!(
+        call_jit_bytes(&enc_jit, &enc_unit, &mut enc_ctx, "encode_ct_probe", &[])?,
+        vec![
+            85, 72, 137, 229, 72, 133, 255, 72, 15, 69, 198, 72, 49, 255, 93, 195
+        ]
+    );
+    assert_eq!(
+        call_jit_int(&enc_jit, &enc_unit, &mut enc_ctx, "main", &[])?,
+        711
+    );
 
     // Also verify full composed `pipeline.zed` JIT + zero heap leaks (`int:8011349`).
     let entry = x64_full_dir().join("pipeline.zed");

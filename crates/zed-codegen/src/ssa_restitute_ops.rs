@@ -490,3 +490,7 @@ pub(crate) fn release_discarded_else_body_results<M: Module>(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ssa_restitute_ops_direct_tests.rs"]
+mod direct_tests;
