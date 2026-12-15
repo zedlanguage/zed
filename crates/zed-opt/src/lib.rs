@@ -48,6 +48,8 @@ mod fold_plan_zir_map;
 pub mod fuse;
 /// `Gamma` branch-predicate `EdgeFact` domain refinement (`Wave O8`).
 pub mod gamma_refine;
+/// Tuple-returning `Gamma` scalarization into multi-output `Gamma` joins (`Wave O25`).
+pub mod gamma_tuple_split;
 /// Soft-reactive trap-safe RVSDG hoisting pass lifting `InitOnce` and `LoopInvariant` subgraphs (`R9-01c/reactive-engine`).
 pub mod hoist;
 /// Deterministic `O(V + E)` small pure non-recursive leaf-function inlining (`Wave O17`).
@@ -200,6 +202,10 @@ pub use fuse::{
     PipelineOptResult, fuse_module, optimize_module,
 };
 pub use gamma_refine::{GammaRefineReport, refine_gamma_predicates};
+pub use gamma_tuple_split::{
+    GammaTupleSplitReport, MAX_GAMMA_TUPLE_SPLIT_ARITY, split_gamma_tuples,
+    split_gamma_tuples_validated,
+};
 pub use inline_leaf::{InlineLeafReport, inline_small_leaf_calls};
 pub use laws::{
     LawConfig, LawPassResult, LawStats, LawWitness, LawWitnessDetail, OptLevel, PortCommutativity,
@@ -419,83 +425,4 @@ fn eval_const_i64_node(node: &ZirNode, consts: &[Option<i64>]) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn folds_add_sub_mul_and_leaves_overflow_and_other_ops_intact() {
-        let graph = ZirGraph {
-            regions: vec![ZirRegion {
-                nodes: vec![
-                    ZirNode {
-                        op: ZirOp::ConstI64(19),
-                        inputs: vec![],
-                    },
-                    ZirNode {
-                        op: ZirOp::ConstI64(23),
-                        inputs: vec![],
-                    },
-                    ZirNode {
-                        op: ZirOp::AddI64,
-                        inputs: vec![NodeId(0), NodeId(1)],
-                    },
-                    ZirNode {
-                        op: ZirOp::SubI64,
-                        inputs: vec![NodeId(2), NodeId(0)],
-                    },
-                    ZirNode {
-                        op: ZirOp::MulI64,
-                        inputs: vec![NodeId(3), NodeId(0)],
-                    },
-                    ZirNode {
-                        op: ZirOp::ConstBool(true),
-                        inputs: vec![],
-                    },
-                ],
-                result: Some(NodeId(4)),
-            }],
-        };
-        let (opt, cert) = fold_constants(&graph).unwrap();
-        assert_eq!(opt.regions[0].nodes[2].op, ZirOp::ConstI64(42));
-        assert_eq!(opt.regions[0].nodes[3].op, ZirOp::ConstI64(23));
-        assert_eq!(opt.regions[0].nodes[4].op, ZirOp::ConstI64(437));
-        assert_eq!(cert.steps.len(), 1);
-        assert_eq!(cert.initial, graph.content_address());
-        assert_eq!(cert.final_addr, opt.content_address());
-
-        // Second pass on already-folded graph produces zero steps.
-        let (opt2, cert2) = fold_constants(&opt).unwrap();
-        assert_eq!(opt2, opt);
-        assert!(cert2.steps.is_empty());
-
-        // Overflowing constant addition is not folded.
-        let overflow = ZirGraph {
-            regions: vec![ZirRegion {
-                nodes: vec![
-                    ZirNode {
-                        op: ZirOp::ConstI64(i64::MAX),
-                        inputs: vec![],
-                    },
-                    ZirNode {
-                        op: ZirOp::ConstI64(1),
-                        inputs: vec![],
-                    },
-                    ZirNode {
-                        op: ZirOp::AddI64,
-                        inputs: vec![NodeId(0), NodeId(1)],
-                    },
-                ],
-                result: Some(NodeId(2)),
-            }],
-        };
-        let (opt_ovf, cert_ovf) = fold_constants(&overflow).unwrap();
-        assert_eq!(opt_ovf.regions[0].nodes[2].op, ZirOp::AddI64);
-        assert!(cert_ovf.steps.is_empty());
-
-        // Invalid ZIR returns OptError::InvalidZir.
-        assert!(matches!(
-            fold_constants(&ZirGraph::default()),
-            Err(OptError::InvalidZir(_))
-        ));
-    }
-}
+mod lib_const_fold_tests;

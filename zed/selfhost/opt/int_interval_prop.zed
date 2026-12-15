@@ -3,6 +3,8 @@
 //!
 //! Mirrors: crates/zed-opt/src/int_interval_prop.rs, crates/zed-opt/src/int_interval_prop_tests.rs
 //!
+//! Mirrors: crates/zed-opt/src/int_interval_prop_byte_tests.rs
+//!
 //! Mirrors: crates/zed-opt/src/contify_scc_cov_tests.rs
 
 import zir.ir_ops.{PrimOp};
@@ -60,3 +62,20 @@ prim_binary_interval(op: PrimOp, a: IntInterval, b: IntInterval) -> #none | #som
   };
   match cand { #some(iv) -> if interval_fits_i64(iv) then #some(iv) else #none, #none -> #none }
 }
+
+/// Sound runtime upper bound for any in-memory collection length (`2^60`).
+max_runtime_coll_len() -> int = 1152921504606846976;
+
+/// Bounds for length primitives (`ArrayLen`, `StrByteLen`, `BytesLen`) independent of operands.
+prim_len_interval(op: PrimOp) -> #none | #some(IntInterval) = match op {
+  (#arrayLen | #strByteLen | #bytesLen) -> #some(IntInterval(lo: 0, hi: max_runtime_coll_len())),
+  _ -> #none,
+};
+
+/// `ElseHandle` body results produced directly by `StrByteAt` / `BytesGet` are a byte `0..=255` (failure
+/// atoms are routed to the arms), so the success slot joins as a closed byte interval.
+else_body_byte_interval(is_else_body: bool, op: PrimOp) -> #none
+  | #some(IntInterval) = if !is_else_body then #none else match op {
+  (#strByteAt | #bytesGet) -> #some(IntInterval(lo: 0, hi: 255)),
+  _ -> #none,
+};
