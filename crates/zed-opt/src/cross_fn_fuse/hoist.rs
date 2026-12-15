@@ -13,6 +13,7 @@ use zed_zir::{
 use super::clone::{collect_subtree_regions, compute_subtree_uses, topo_reorder_region_nodes};
 use super::hoist_emit::rewrite_producer_with_consumers;
 pub(super) use super::hoist_emit::verify_linear_push_tree;
+pub(super) use super::hoist_parfold::subtree_may_fail;
 use super::hoist_parfold::try_hoist_parfold_chain;
 use super::hoist_range::{collect_exclusive_consumers, scalarize_zero_based_for_ranges};
 use super::hoist_zip::try_deforest_indexable_producer;
@@ -77,6 +78,7 @@ pub(super) struct CountedStreamConsumer {
     pub(super) acc_slots: Vec<ConsumerAccSlot>,
     pub(super) slice_plan: RegionSlicePlan,
     pub(super) captured_outer_vals: Vec<ValueId>,
+    pub(super) may_fail: bool,
 }
 
 /// Iteratively hoists non-escaping counted stream consumers into `ArrayPush`
@@ -145,7 +147,12 @@ fn try_hoist_one_in_tree(
                 pure_funcs,
             ) {
                 let fan_out = consumers.len();
-                if rewrite_producer_with_consumers(module, root, prod, &consumers) {
+                let fallible_stages =
+                    usize::from(subtree_may_fail(module, prod.prod_body, None, None))
+                        + consumers.iter().filter(|c| c.may_fail).count();
+                if fallible_stages <= 1
+                    && rewrite_producer_with_consumers(module, root, prod, &consumers)
+                {
                     topo_reorder_region_nodes(module, rid);
                     stats.intermediates_eliminated += 1;
                     stats.horizontal_fusions += usize::from(fan_out >= 2);

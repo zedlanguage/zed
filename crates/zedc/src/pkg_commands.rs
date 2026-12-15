@@ -320,32 +320,30 @@ pub(crate) fn cmd_build_pkg(
     } else {
         DiagFormat::Plain
     };
-    let (built, remarks) = if let Some(tier_spec) = args.cpu_tiers {
-        if eff_target == Some("c-library") {
-            bail!("conflicting flags: `--cpu-tiers` cannot be combined with `--c-library`");
-        }
-        build_cpu_tiers_pkg(args, tier_spec, &bcfg, remark_filter, deny_warns, diag_fmt)?
+    if args.cpu_tiers.is_some() && eff_target == Some("c-library") {
+        bail!("conflicting flags: `--cpu-tiers` cannot be combined with `--c-library`");
+    }
+    let tiers = args.cpu_tiers.map(parse_cpu_tiers_flag).transpose()?;
+    let cfg = PackageConfig {
+        verify_pins,
+        syntax_mode: args.syntax_mode,
+        middle_end: args.middle_end,
+        ..PackageConfig::default()
+    };
+    let ws = compile_workspace_file(args.file, cfg)?;
+    if ws.has_errors() || (deny_warns && ws.diagnostics.warning_count() > 0) {
+        bail!("{}", ws.render_diagnostics(diag_fmt));
+    }
+    let policy = resolve_build_policy(&ws, args.stack_limit);
+    bcfg.port_caps = policy.port_caps;
+    bcfg.main_limits = policy.main_limits;
+    bcfg.stack_limit = policy
+        .main_limits
+        .max_stack_depth
+        .unwrap_or(args.stack_limit);
+    let (built, remarks) = if let Some(tiers) = tiers {
+        build_cpu_tiers_pkg(args, &tiers, &bcfg, remark_filter)?
     } else {
-        let cfg = PackageConfig {
-            verify_pins,
-            syntax_mode: args.syntax_mode,
-            middle_end: args.middle_end,
-            ..PackageConfig::default()
-        };
-        let ws = compile_workspace_file(args.file, cfg)?;
-        if ws.has_errors() && json {
-            bail!("{}", ws.render_diagnostics(DiagFormat::Json));
-        }
-        if deny_warns && ws.diagnostics.warning_count() > 0 {
-            bail!("{}", ws.render_diagnostics(diag_fmt));
-        }
-        let policy = resolve_build_policy(&ws, args.stack_limit);
-        bcfg.port_caps = policy.port_caps;
-        bcfg.main_limits = policy.main_limits;
-        bcfg.stack_limit = policy
-            .main_limits
-            .max_stack_depth
-            .unwrap_or(args.stack_limit);
         let unit = ws.require_compiled()?;
         let remarks = build_remarks(unit, bcfg.opt_level, bcfg.enable_proof_opts, remark_filter)?;
         if eff_target == Some("c-library") {
@@ -387,24 +385,18 @@ fn make_build_config(args: &BuildArgs<'_>) -> BuildConfig {
 
 fn build_cpu_tiers_pkg(
     args: &BuildArgs<'_>,
-    tier_spec: &str,
+    tiers: &[zed_zir::CpuTierSpec],
     bcfg: &BuildConfig,
     remark_filter: RemarkFilter,
-    deny_warns: bool,
-    diag_fmt: DiagFormat,
 ) -> Result<(zed_driver::BuildOutput, String)> {
-    let tiers = parse_cpu_tiers_flag(tier_spec)?;
     let (fname, src) = read_source(args.file)?;
     let compiled = compile_source_with_cpu_tiers_with_mode(
         &fname,
         &src,
-        &tiers,
+        tiers,
         CompileConfig::at(args.middle_end),
         args.syntax_mode,
     )?;
-    if compiled.unit.has_errors() || (deny_warns && compiled.unit.diagnostics.warning_count() > 0) {
-        bail!("{}", compiled.unit.render_diagnostics(diag_fmt));
-    }
     let remarks = build_remarks(
         &compiled.unit,
         bcfg.opt_level,
