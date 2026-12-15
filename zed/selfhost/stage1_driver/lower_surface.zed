@@ -5,9 +5,9 @@
 //! adding `MainArgs.stdin`, `Utf8String.lower`/`upper`, `[T].last`/`first`/`is_empty`, `Map[k]` indexing,
 //! `**` exponentiation, and `in`/`not in` membership checks.
 
-import inst.{CC_E};
+import inst.{CC_E, CC_NE};
 
-import ir.{IR_AND, IR_CMP, IR_SUB, TY_I64};
+import ir.{IR_AND, IR_CMP, IR_OR, IR_SUB, TY_I64};
 
 import bytes_util.{gi};
 
@@ -294,10 +294,12 @@ step_tagged_eq(
     (em1, tl, pl, _) -> match promote_to_tagged_box(ro.mod_env.fns.len, em1, rv) {
       #err(e) -> #err(e),
       (em2, tr, pr, _) -> {
-        (b1, teq) = irb_emit(em2.b, IR_CMP, TY_I64, tl, tr, CC_E, 0, 0);
-        (b2, peq) = irb_emit(b1, IR_CMP, TY_I64, pl, pr, CC_E, 0, 0);
-        (b3, both) = irb_emit(b2, IR_AND, TY_I64, teq, peq, 0, 0, 0);
-        finish_bool_pred(m, vs, Emit(b: b3, exts: em2.exts), both, is_ne)
+        cc = if is_ne then CC_NE else CC_E;
+        comb = if is_ne then IR_OR else IR_AND;
+        (b1, tc) = irb_emit(em2.b, IR_CMP, TY_I64, tl, tr, cc, 0, 0);
+        (b2, pc) = irb_emit(b1, IR_CMP, TY_I64, pl, pr, cc, 0, 0);
+        (b3, out) = irb_emit(b2, comb, TY_I64, tc, pc, 0, 0, 0);
+        m with { st = m.st with { b = b3, exts = em2.exts }, vals = vs.push(#val(out, #bool)) }
       },
     },
   }
