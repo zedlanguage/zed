@@ -8,9 +8,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use super::PureZedBeError;
-use super::be_io;
+use crate::CompiledUnit;
+use crate::release_targets::ReleaseTargetTriple;
+
+use super::{PureZedBeError, PureZedConfig, be_io, link};
 
 /// Deterministic BLAKE3 attestation proving `stage2 == stage3` byte-for-byte.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,4 +143,78 @@ pub fn verify_fixpoint_sidecar(
         stage3_bytes: bytes.len(),
         fixpoint_matched: true,
     })
+}
+
+pub(crate) fn build_bootstrap_stage_exe(
+    compiler_bin: &Path,
+    ws_root: &Path,
+    rt_shim: &Path,
+    entry_c: &Path,
+    obj_path: &Path,
+    out_exe: &Path,
+    config: &PureZedConfig,
+) -> Result<(), PureZedBeError> {
+    let entry = ws_root.join("stage1_driver/main.zed");
+    link::invoke_hermetic_emit_obj(compiler_bin, ws_root, &entry, obj_path)?;
+    let mut cmd = Command::new("cc");
+    cmd.args([
+        "-O2",
+        "-std=c99",
+        "-no-pie",
+        "-fno-strict-aliasing",
+        "-Wl,--build-id=none",
+    ]);
+    if config.linker == zed_codegen::LinkerKind::Lld {
+        cmd.arg("-fuse-ld=lld");
+    }
+    cmd.args([entry_c, rt_shim, obj_path])
+        .arg("-o")
+        .arg(out_exe);
+    link::run_tool_checked(&mut cmd)?;
+    link::strip_elf_binary(out_exe)?;
+    link::audit_standalone_elf_file(out_exe, None, true)?;
+    Ok(())
+}
+
+const DYNAMIC_CROSS_INPUT_FIELDS: &[&str] = &[
+    "args", "stdin", "env", "files", "clock", "socket", "process", "net", "random",
+];
+
+/// Fails closed when a non-WASM cross-target program reads dynamic runtime inputs
+/// or declares `@foreign`, preventing silent baking of host-JIT replay output (`TOOL-03`).
+pub(crate) fn ensure_cross_replay_eligible(
+    unit: &CompiledUnit,
+    triple: ReleaseTargetTriple,
+) -> Result<(), PureZedBeError> {
+    for raw in 0..unit.staged.parsed.arena.decl_count() {
+        let did = zed_syntax::ast::DeclId(raw as u32);
+        if let Some(zed_syntax::ast::Decl::Annotated { annots, .. }) =
+            unit.staged.parsed.arena.decl(did)
+            && annots
+                .iter()
+                .any(|a| unit.interner.resolve(a.name) == Some("foreign"))
+        {
+            return Err(PureZedBeError::UnsupportedTargetFormat(format!(
+                "cross-target replay for `{}` rejects dynamic `@foreign` declarations; compile natively on target or target `wasm32-wasi`",
+                triple.as_str()
+            )));
+        }
+    }
+    for raw in 0..unit.staged.parsed.arena.expr_count() {
+        let eid = zed_syntax::ast::ExprId(raw as u32);
+        if let Some(
+            zed_syntax::ast::Expr::Field { field, .. }
+            | zed_syntax::ast::Expr::SafeField { field, .. },
+        ) = unit.staged.parsed.arena.expr(eid)
+        {
+            let name = unit.interner.resolve(*field).unwrap_or("");
+            if DYNAMIC_CROSS_INPUT_FIELDS.contains(&name) {
+                return Err(PureZedBeError::UnsupportedTargetFormat(format!(
+                    "cross-target replay for `{}` rejects dynamic runtime input `.{name}`; compile natively on target or target `wasm32-wasi`",
+                    triple.as_str()
+                )));
+            }
+        }
+    }
+    Ok(())
 }

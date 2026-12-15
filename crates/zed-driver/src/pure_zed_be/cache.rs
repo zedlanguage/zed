@@ -437,37 +437,6 @@ pub(crate) fn stage1_port_caps_scoped(read_roots: &[&Path], write_roots: &[&Path
     add(add(PortCaps::stdio(), read_roots, false), write_roots, true)
 }
 
-fn build_bootstrap_stage_exe(
-    compiler_bin: &Path,
-    ws_root: &Path,
-    rt_shim: &Path,
-    entry_c: &Path,
-    obj_path: &Path,
-    out_exe: &Path,
-    config: &PureZedConfig,
-) -> Result<(), PureZedBeError> {
-    let entry = ws_root.join("stage1_driver/main.zed");
-    link::invoke_hermetic_emit_obj(compiler_bin, ws_root, &entry, obj_path)?;
-    let mut cmd = Command::new("cc");
-    cmd.args([
-        "-O2",
-        "-std=c99",
-        "-no-pie",
-        "-fno-strict-aliasing",
-        "-Wl,--build-id=none",
-    ]);
-    if config.linker == zed_codegen::LinkerKind::Lld {
-        cmd.arg("-fuse-ld=lld");
-    }
-    cmd.args([entry_c, rt_shim, obj_path])
-        .arg("-o")
-        .arg(out_exe);
-    link::run_tool_checked(&mut cmd)?;
-    link::strip_elf_binary(out_exe)?;
-    link::audit_standalone_elf_file(out_exe, None, true)?;
-    Ok(())
-}
-
 pub(crate) fn bootstrap_and_install_stage2(
     stage1_bin: &Path,
     ws_root: &Path,
@@ -486,13 +455,13 @@ pub(crate) fn bootstrap_and_install_stage2(
     .map_err(be_io)?;
     let s2_obj = obj_tmp.dir.join("stage2.o");
     let tmp_exe = stage_tmp.dir.join("stage2");
-    build_bootstrap_stage_exe(
+    super::fixpoint::build_bootstrap_stage_exe(
         stage1_bin, ws_root, rt_shim, &entry_c, &s2_obj, &tmp_exe, config,
     )?;
     if config.verify_stage3_fixpoint {
         let s3_obj = obj_tmp.dir.join("stage3.o");
         let s3_exe = stage_tmp.dir.join("stage3");
-        build_bootstrap_stage_exe(
+        super::fixpoint::build_bootstrap_stage_exe(
             &tmp_exe, ws_root, rt_shim, &entry_c, &s3_obj, &s3_exe, config,
         )?;
         let att = super::fixpoint::attest_stage2_stage3_files(&tmp_exe, &s3_exe)?;

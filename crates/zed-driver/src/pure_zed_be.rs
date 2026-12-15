@@ -44,8 +44,7 @@ pub use fixpoint::{
     BootstrapFixpointAttestation, attest_stage2_stage3_bytes, attest_stage2_stage3_files,
 };
 
-/// Environment variable pointing directly to a standalone `stage1`/`stage2`/`stage3`
-/// pure-Zed compiler binary (zero Rust/Cranelift dependency when set).
+/// Env var pointing to a standalone `stage1`/`stage2`/`stage3` pure-Zed compiler binary.
 pub const ENV_PURE_ZED_BACKEND_BIN: &str = "ZED_PURE_ZED_BACKEND_BIN";
 /// Optional environment variable overriding the `zed/` repository root lookup.
 pub const ENV_PURE_ZED_ROOT: &str = "ZED_PURE_ZED_ROOT";
@@ -339,8 +338,7 @@ pub(crate) fn be_io(err: std::io::Error) -> PureZedBeError {
     PureZedBeError::Io(err.to_string())
 }
 
-/// Step 1: Runs full Zed frontend parse/check (`DotAssign`) and fails closed on any
-/// error (or warning when `config.deny_warnings` is set) before invoking pure-Zed codegen.
+/// Step 1: Frontend-checks `entry_file` (`DotAssign`), failing closed before pure-Zed codegen.
 pub fn check_pure_zed_entry_frontend(
     entry_file: &Path,
     config: &PureZedConfig,
@@ -351,15 +349,16 @@ pub fn check_pure_zed_entry_frontend(
         ..PackageConfig::default()
     };
     let ws = compile_workspace_file(entry_file, pkg_cfg)?;
-    if ws.has_errors() {
+    let fail_count = if ws.has_errors() {
+        ws.diagnostics.error_count()
+    } else if config.deny_warnings {
+        ws.diagnostics.warning_count()
+    } else {
+        0
+    };
+    if fail_count > 0 {
         return Err(PureZedBeError::CompileFailed {
-            error_count: ws.diagnostics.error_count(),
-            rendered: ws.render_diagnostics(DiagFormat::Plain),
-        });
-    }
-    if config.deny_warnings && ws.diagnostics.warning_count() > 0 {
-        return Err(PureZedBeError::CompileFailed {
-            error_count: ws.diagnostics.warning_count(),
+            error_count: fail_count,
             rendered: ws.render_diagnostics(DiagFormat::Plain),
         });
     }
@@ -410,16 +409,14 @@ pub(crate) fn detect_entry_abi(
     }
 }
 
-/// Step 2: Resolves an explicit `ZED_PURE_ZED_BACKEND_BIN` override or builds/reuses
-/// the BLAKE3 content-hashed standalone pure-Zed compiler binary.
+/// Step 2: Resolves `ZED_PURE_ZED_BACKEND_BIN` or builds/reuses the cached pure-Zed compiler.
 pub fn discover_or_build_pure_zed_compiler(
     config: &PureZedConfig,
 ) -> Result<PureZedCompilerInfo, PureZedBeError> {
     cache::discover_or_build_compiler(config)
 }
 
-/// Steps 1–3: Frontend-checks `entry_file` and emits a relocatable native `.o` via the
-/// standalone pure-Zed compiler (`X86_64` hermetic `emit-obj`) or `zed/backend/arm64_full/`.
+/// Steps 1–3: Frontend-checks `entry_file` and emits a native `.o` via the pure-Zed backend.
 pub fn emit_pure_zed_object(
     entry_file: &Path,
     config: &PureZedConfig,
@@ -439,22 +436,17 @@ pub fn emit_pure_zed_object(
     }
 }
 
-/// Steps 1–5: Frontend-checks `entry_file`, emits an x86-64 ELF64 `.o` hermetically via
-/// the standalone pure-Zed compiler, links C99 `rt_shim.c`, strips release binaries, and
-/// audits standalone ELF hygiene (`< 1 MB`, `0` compiler symbols, `0` RPATHs) without Cranelift.
+/// Steps 1–5: Frontend-checks `entry_file`, emits an x86-64 ELF64 `.o` via pure-Zed, links
+/// `rt_shim.c`, strips release binaries, and audits standalone ELF hygiene without Cranelift.
 pub fn build_pure_zed_native_aot(
     entry_file: &Path,
     output_path: &Path,
     config: &PureZedConfig,
 ) -> Result<PureZedBuildOutput, PureZedBeError> {
     if config.arch != PureZedArch::X86_64 || config.object_format != PureZedObjectFormat::Elf64 {
+        let (a, f) = (config.arch.as_str(), config.object_format.as_str());
         return Err(PureZedBeError::UnsupportedTargetFormat(format!(
-            concat!(
-                "executable linking requires x86_64 ELF64 (got {}/{}); ",
-                "use emit_pure_zed_object for cross-arch objects"
-            ),
-            config.arch.as_str(),
-            config.object_format.as_str(),
+            "executable linking requires x86_64 ELF64 (got {a}/{f}); use emit_pure_zed_object"
         )));
     }
     let summary = check_pure_zed_entry_frontend(entry_file, config)?;
@@ -482,22 +474,21 @@ pub fn build_pure_zed_c_library(
     link::build_c_library_artifact(&obj, output_path, &compiler, config)
 }
 
-/// Builds `entry_file` through [`build_pure_zed_native_aot`] into a temporary directory
-/// and executes the resulting standalone native ELF with `cli_args`.
+/// Builds `entry_file` via [`build_pure_zed_native_aot`] into a temp dir and executes it.
 pub fn run_pure_zed_native_binary(
     entry_file: &Path,
     cli_args: &[String],
     config: &PureZedConfig,
 ) -> Result<PureZedRunOutput, PureZedBeError> {
     let tmp = TempDirGuard::new("pure_zed_run")?;
-    let exe_path = tmp.dir.join("pure_zed_app");
-    let built = build_pure_zed_native_aot(entry_file, &exe_path, config)?;
-    let out = link::execute_native_binary(&exe_path, cli_args)?;
-    let _ = fs::remove_file(&exe_path);
+    let exe = tmp.dir.join("pure_zed_app");
+    let built = build_pure_zed_native_aot(entry_file, &exe, config)?;
+    let (stdout, stderr, exit_code) = link::execute_native_binary(&exe, cli_args)?;
+    let _ = fs::remove_file(&exe);
     Ok(PureZedRunOutput {
-        stdout: out.0,
-        stderr: out.1,
-        exit_code: out.2,
+        stdout,
+        stderr,
+        exit_code,
         binary_size_bytes: built.size_bytes,
         compiler_bin: built.compiler_bin,
         compiler_origin: built.compiler_origin,

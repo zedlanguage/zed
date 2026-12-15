@@ -225,7 +225,7 @@ pub fn build_cross_target_with_session(
     let (bytes, exit_code) = if let Some(bytes) = real_wasi {
         (bytes, 0)
     } else {
-        ensure_cross_replay_eligible(unit, config.triple)?;
+        super::fixpoint::ensure_cross_replay_eligible(unit, config.triple)?;
         let (stdout_b, stderr_b, exit_code) = eval_cross_program_payload(unit, entry_abi, config)?;
         let ident = derive_codesign_ident(entry_file);
         let bytes = session.link_program(config.triple, &stdout_b, &stderr_b, exit_code, &ident)?;
@@ -372,49 +372,6 @@ fn try_compile_real_wasi_module(
     };
     audit_cross_binary(triple, &bytes)?;
     Ok(Some(bytes))
-}
-
-const DYNAMIC_CROSS_INPUT_FIELDS: &[&str] = &[
-    "args", "stdin", "env", "files", "clock", "socket", "process", "net", "random",
-];
-
-/// Fails closed when a non-WASM cross-target program reads dynamic runtime inputs
-/// or declares `@foreign`, preventing silent baking of host-JIT replay output (`TOOL-03`).
-pub(crate) fn ensure_cross_replay_eligible(
-    unit: &CompiledUnit,
-    triple: ReleaseTargetTriple,
-) -> Result<(), PureZedBeError> {
-    for raw in 0..unit.staged.parsed.arena.decl_count() {
-        let did = zed_syntax::ast::DeclId(raw as u32);
-        if let Some(zed_syntax::ast::Decl::Annotated { annots, .. }) =
-            unit.staged.parsed.arena.decl(did)
-            && annots
-                .iter()
-                .any(|a| unit.interner.resolve(a.name) == Some("foreign"))
-        {
-            return Err(PureZedBeError::UnsupportedTargetFormat(format!(
-                "cross-target replay for `{}` rejects dynamic `@foreign` declarations;                  compile natively on target or target `wasm32-wasi`",
-                triple.as_str()
-            )));
-        }
-    }
-    for raw in 0..unit.staged.parsed.arena.expr_count() {
-        let eid = zed_syntax::ast::ExprId(raw as u32);
-        if let Some(
-            zed_syntax::ast::Expr::Field { field, .. }
-            | zed_syntax::ast::Expr::SafeField { field, .. },
-        ) = unit.staged.parsed.arena.expr(eid)
-        {
-            let name = unit.interner.resolve(*field).unwrap_or("");
-            if DYNAMIC_CROSS_INPUT_FIELDS.contains(&name) {
-                return Err(PureZedBeError::UnsupportedTargetFormat(format!(
-                    "cross-target replay for `{}` rejects dynamic runtime input `.{name}`;                      compile natively on target or target `wasm32-wasi`",
-                    triple.as_str()
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn eval_cross_program_payload(
