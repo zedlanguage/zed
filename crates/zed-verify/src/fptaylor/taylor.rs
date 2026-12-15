@@ -182,6 +182,15 @@ fn check_fixed_node_ranges(
                     interval: pert_d.to_rat_interval(),
                 });
             }
+            if matches!(node.format, FpFormat::ExtFloat(zed_num::FloatFormat::E8M0))
+                && !pert_d.lo.is_positive()
+            {
+                return Err(FpTaylorError::DomainViolation {
+                    op: "e8m0_non_positive",
+                    node: node_id,
+                    interval: pert_d.to_rat_interval(),
+                });
+            }
             continue;
         }
         let FpFormat::Fixed(fmt) = node.format else {
@@ -363,9 +372,11 @@ fn node_rounding_params(
         });
     }
     let free = match &node.op {
-        FpOp::Neg(a) | FpOp::Abs(a) => {
-            neg_abs_is_lossless(dag.nodes[*a as usize].format, node.format)
+        FpOp::Neg(a) => {
+            !matches!(node.format, FpFormat::ExtFloat(zed_num::FloatFormat::E8M0))
+                && neg_abs_is_lossless(dag.nodes[*a as usize].format, node.format)
         }
+        FpOp::Abs(a) => neg_abs_is_lossless(dag.nodes[*a as usize].format, node.format),
         _ => node.is_rounding_free(),
     };
     let mut rel = if free {
