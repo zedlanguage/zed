@@ -150,10 +150,26 @@ fn kernel_eval_memo_resolves_nested_lazy_compounds_and_deep_stacks_iteratively()
     };
     let mut rec_map = BTreeMap::new();
     rec_map.insert(field, pv.clone());
+    rec_map.insert(tag, pb.clone());
     let rec = Value::Record(rec_map);
     let mut fam_map = BTreeMap::new();
     fam_map.insert(Value::Int(Int::from(1)), pv.clone());
     let fam = Value::Family(fam_map);
+
+    // Multi-capture closure key exercises capture sorting comparator (`>= 2` entries).
+    let mut multi_caps = BTreeMap::new();
+    multi_caps.insert(field, pv.clone());
+    multi_caps.insert(tag, Value::Int(Int::from(9)));
+    assert!(
+        hash_memo_call_key(
+            0,
+            &multi_caps,
+            &[Value::Int(Int::from(1))],
+            &fa,
+            Some(&interner)
+        )
+        .is_some()
+    );
 
     for val in [&tup, &kp, &atom, &rec, &fam] {
         assert!(
@@ -169,6 +185,7 @@ fn kernel_eval_memo_resolves_nested_lazy_compounds_and_deep_stacks_iteratively()
     let pv2 = Value::Lazy(fa.alloc_pvec(pv2_root));
     let mut rec2_map = BTreeMap::new();
     rec2_map.insert(field, pv2);
+    rec2_map.insert(tag, pb);
     assert_eq!(
         hash_memo_args(0, std::slice::from_ref(&rec), &fa, Some(&interner)),
         hash_memo_args(0, &[Value::Record(rec2_map)], &fa, Some(&interner))
