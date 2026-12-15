@@ -88,7 +88,10 @@ arena_new() -> TypeArena {
 }
 
 // --- Structural hashing & collision-free hash-consing ---
-hash_mix(h: int, v: int) -> int = bitXor(h * 1315423911 + 2654435761, v * 2246822519);
+hash_mix(h: int, v: int) -> int = bitAnd(
+  bitXor(h * 1315423911 + 2654435761, v * 2246822519),
+  2305843009213693951,
+);
 
 hash_fields(fs: [RecField]) -> int = loop i {
   while i < fs.len;
@@ -134,11 +137,10 @@ arena_intern_raw(arena: TypeArena, node: TyNode, mask: int) -> InternRes {
   hit = find_in_bucket(arena, bucket, node);
   if hit >= 0 { InternRes(arena:, id: hit) } else {
     nid = arena.nodes.len;
-    a1 = TypeArena(
-      nodes: arena.nodes.push(node),
-      masks: arena.masks.push(mask),
-      buckets: arena.buckets.set(h, bucket.push(nid)),
-    );
+    ns = arena.nodes;
+    ms = arena.masks;
+    bs = arena.buckets;
+    a1 = TypeArena(nodes: ns.push(node), masks: ms.push(mask), buckets: bs.set(h, bucket.push(nid)));
     InternRes(arena: a1, id: nid)
   }
 }

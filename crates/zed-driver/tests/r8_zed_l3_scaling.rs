@@ -48,7 +48,8 @@ fn read_l3_module(name: &str) -> Result<String, Box<dyn Error>> {
 fn compile_opt_jit(src: &str) -> Result<JitModule, Box<dyn Error>> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("zed-r8-l3-sc-{}-{seq}", std::process::id()));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("zed-r8-l3-sc-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("stage"))?;
     fs::create_dir_all(dir.join("verify"))?;

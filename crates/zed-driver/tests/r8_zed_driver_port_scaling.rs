@@ -16,7 +16,7 @@ use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
     WorkExpectation, check_scaling,
 };
-use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
+use zed_codegen::{AtomTable, JitArg, JitConfig, JitModule, OptLevel};
 use zed_driver::{
     CompileConfig, DiagFormat, PackageConfig, SyntaxMode, compile_source_with_mode,
     link_workspace_to_source, load_workspace_from_file, render_diagnostics,
@@ -56,8 +56,8 @@ fn link_driver_bench_source(tag: &str, src: &str) -> Result<String, Box<dyn Erro
             body.push('\n');
         }
     }
-    let dir =
-        std::env::temp_dir().join(format!("zed-r8-drv-sc-{tag}-{}-{seq}", std::process::id()));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("zed-r8-drv-sc-{tag}-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;
@@ -315,11 +315,11 @@ setup_workspace_dag(n: int) -> CompileDag = {{
     }}
 }};
 
-bench_body_edit_cutoff(d: CompileDag, uid: int, seq: int) -> int = {{
+bench_body_edit_cutoff(d: CompileDag, uid: int, seq: int) -> CompileDag | int = {{
     ilo = uid * 17 + 3;
     ihi = uid * 19 + 5;
     match dag_apply_edit(d, uid, ilo, ihi, seq * 31 + 1, seq * 37 + 2) {{
-        #editOk(rep) -> if rep.checked_units.len == 1 && rep.early_cutoff && rep.max_check_exec == 1 {{ 1 }} else {{ 0 }},
+        #editOk(rep) -> if rep.checked_units.len == 1 && rep.early_cutoff && rep.max_check_exec == 1 {{ rep.dag }} else {{ 0 }},
         _ -> -1,
     }}
 }};
@@ -367,13 +367,21 @@ main() -> int = 0;
             let uid = OwnedWord::int(g.target_id);
             let seq = OwnedWord::int(g.seq);
             let st = &mut *g;
-            let val =
-                match incr_jit.call_func_owned(f_edit, &mut st.ctx, &[&st.dag_val, &uid, &seq]) {
-                    Ok(out) => out.as_int().unwrap_or(-1),
-                    Err(_) => -1,
-                };
-            assert_eq!(val, 1);
-            val
+            let moved_dag = std::mem::replace(&mut st.dag_val, OwnedWord::unit());
+            let mut args = [
+                JitArg::Move(moved_dag),
+                JitArg::Borrow(&uid),
+                JitArg::Borrow(&seq),
+            ];
+            let out = incr_jit
+                .call_func_move(f_edit, &mut st.ctx, &mut args)
+                .unwrap_or_else(|_| OwnedWord::int(-1));
+            assert!(
+                out.as_int().is_none(),
+                "expected updated CompileDag from early cutoff"
+            );
+            st.dag_val = out;
+            1_i64
         },
     )?;
     assert_report(

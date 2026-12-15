@@ -44,7 +44,8 @@ fn compile_l0_jit(
 ) -> Result<(JitModule, FuncId), Box<dyn Error>> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("zed-r8-l0-scale-{}-{seq}", std::process::id()));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("zed-r8-l0-scale-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("zed.manifest"), "version = \"0.1.0\";\n")?;

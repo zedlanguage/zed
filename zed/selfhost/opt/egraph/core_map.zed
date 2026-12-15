@@ -49,7 +49,7 @@ struct ENodeMapHit { found: bool, val_a: int, val_b: int }
 /// Power-of-two table capacity `>= 16`.
 local next_pow2_cap(n: int) -> int {
   loop {
-    initial .cap = 16;
+    initial .cap = 32;
     while cap < n;
     cap' = cap * 2;
   }.cap
@@ -92,7 +92,7 @@ enode_arr_set(xs: [ENode], idx: int, val: ENode) -> [ENode] {
 /// ## Returns
 /// Fresh empty [ENodeMap] with power-of-two capacity.
 enmap_new(cap_hint: int) -> ENodeMap {
-  cap = next_pow2_cap(cap_hint * 2 + 16);
+  cap = next_pow2_cap(cap_hint * 2 + 32);
   ENodeMap(
     keys: fill_enodes(cap),
     val_a: fill_ints(cap, 0),
@@ -155,29 +155,21 @@ enmap_get(m: ENodeMap, key: ENode) -> ENodeMapHit {
 local enmap_put_raw(m: ENodeMap, key: ENode, va: int, vb: int) -> ENodeMap {
   mask = m.states.len - 1;
   start = bitAnd(enode_hash_key(key), mask);
-  // Track first tombstone while probing to ensure duplicate keys are overwritten cleanly.
-  probe = loop {
+  // Track first tombstone while probing; pack `target * 4 + kind` into one int (zero record alloc).
+  packed = loop {
     initial idx = start;
     initial first_tomb = -1;
-    initial .target = start;
-    initial .kind = 0;
+    initial .res = start * 4;
     initial done = false;
     while !done;
     st = get_int(m.states, idx, 0);
     if st == 0 {
-      if first_tomb >= 0 {
-        target' = first_tomb;
-        kind' = 2;
-      } else {
-        target' = idx;
-        kind' = 0;
-      };
+      res' = if first_tomb >= 0 then first_tomb * 4 + 2 else idx * 4;
       done' = true;
     } else if st == 1 {
       k = m.keys[idx] else #outOfBounds -> enode_empty();
       if enode_eq(k, key) {
-        target' = idx;
-        kind' = 1;
+        res' = idx * 4 + 1;
         done' = true;
       } else {
         idx' = bitAnd(idx + 1, mask);
@@ -188,19 +180,21 @@ local enmap_put_raw(m: ENodeMap, key: ENode, va: int, vb: int) -> ENodeMap {
       };
       idx' = bitAnd(idx + 1, mask);
     };
-  };
+  }.res;
+  target = packed div 4;
+  kind = packed mod 4;
   old_len = m.len;
   old_tombs = m.tombstones;
   k0 = m.keys;
   a0 = m.val_a;
   b0 = m.val_b;
   s0 = m.states;
-  k2 = enode_arr_set(k0, probe.target, key);
-  a2 = set_int(a0, probe.target, va);
-  b2 = set_int(b0, probe.target, vb);
-  s2 = set_int(s0, probe.target, 1);
-  len2 = if probe.kind == 1 then old_len else old_len + 1;
-  tombs2 = if probe.kind == 2 then old_tombs - 1 else old_tombs;
+  k2 = enode_arr_set(k0, target, key);
+  a2 = set_int(a0, target, va);
+  b2 = set_int(b0, target, vb);
+  s2 = set_int(s0, target, 1);
+  len2 = if kind == 1 then old_len else old_len + 1;
+  tombs2 = if kind == 2 then old_tombs - 1 else old_tombs;
   ENodeMap(keys: k2, val_a: a2, val_b: b2, states: s2, len: len2, tombstones: tombs2)
 }
 
@@ -213,25 +207,32 @@ local enmap_put_raw(m: ENodeMap, key: ENode, va: int, vb: int) -> ENodeMap {
 /// ## Returns
 /// Rehashed [ENodeMap] preserving all live entries.
 local enmap_rehash(m: ENodeMap, new_cap: int) -> ENodeMap {
-  fresh = ENodeMap(
-    keys: fill_enodes(new_cap),
-    val_a: fill_ints(new_cap, 0),
-    val_b: fill_ints(new_cap, 0),
-    states: fill_ints(new_cap, 0),
-    len: 0,
-    tombstones: 0,
-  );
-  // Copy only occupied slots (`state == 1`) into the fresh backing arrays.
-  loop i {
-    initial .acc = fresh;
+  mask = new_cap - 1;
+  // Copy only occupied slots (`state == 1`) directly into flat arrays (no per-entry struct alloc).
+  re = loop i {
+    initial .ks = fill_enodes(new_cap);
+    initial .vas = fill_ints(new_cap, 0);
+    initial .vbs = fill_ints(new_cap, 0);
+    initial .ss = fill_ints(new_cap, 0);
+    initial .cnt = 0;
     while i < m.states.len;
     if get_int(m.states, i, 0) == 1 {
       k = m.keys[i] else #outOfBounds -> enode_empty();
       va = get_int(m.val_a, i, 0);
       vb = get_int(m.val_b, i, 0);
-      acc' = enmap_put_raw(acc, k, va, vb);
+      slot = loop {
+        initial .idx = bitAnd(enode_hash_key(k), mask);
+        while get_int(ss, idx, 0) != 0;
+        idx' = bitAnd(idx + 1, mask);
+      }.idx;
+      ks' = enode_arr_set(ks, slot, k);
+      vas' = set_int(vas, slot, va);
+      vbs' = set_int(vbs, slot, vb);
+      ss' = set_int(ss, slot, 1);
+      cnt' = cnt + 1;
     };
-  }.acc
+  };
+  ENodeMap(keys: re.ks, val_a: re.vas, val_b: re.vbs, states: re.ss, len: re.cnt, tombstones: 0)
 }
 
 /// Inserts or updates `(key -> (va, vb))` in [m] in $O(1)$ amortized time.
