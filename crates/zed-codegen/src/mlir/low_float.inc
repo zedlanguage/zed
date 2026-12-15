@@ -47,8 +47,8 @@ FN uint64_t z_fmt_round_mag(
         int shift = 63 - mb;
         uint64_t q = sig64 >> shift;
         uint64_t rem = sig64 & ((1UL << shift) - 1UL);
-        uint64_t half = 1UL << (shift - 1);
-        if (rem > half || (rem == half && (q & 1UL) != 0UL))
+        uint64_t half_ulp = 1UL << (shift - 1);
+        if (rem > half_ulp || (rem == half_ulp && (q & 1UL) != 0UL))
             q += 1UL;
         be = unb_e + bias;
         if (q == (2UL << mb)) {
@@ -66,8 +66,8 @@ FN uint64_t z_fmt_round_mag(
         } else {
             q = sig64 >> shift_i;
             uint64_t rem = sig64 & ((1UL << shift_i) - 1UL);
-            uint64_t half = 1UL << (shift_i - 1);
-            if (rem > half || (rem == half && (q & 1UL) != 0UL))
+            uint64_t half_ulp = 1UL << (shift_i - 1);
+            if (rem > half_ulp || (rem == half_ulp && (q & 1UL) != 0UL))
                 q += 1UL;
         }
         if (q == 0UL)
