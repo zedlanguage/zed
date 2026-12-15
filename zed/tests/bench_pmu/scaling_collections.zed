@@ -100,14 +100,33 @@ local map_roundtrip(n: int[0..=1048576]) -> int {
   }
 }
 
-/// Linear `push`-loop array construction plus a full read pass.
+/// Sums mirrored pairs `xs[i] + xs[xs.len - 1 - i]` so the `push`-grown array must materialize on heap.
+///
+/// ## Params
+/// - [xs]: Materialized integer array.
+///
+/// ## Returns
+/// Exact sum of all elements via mirrored reads.
+local sum_mirrored(xs: [int]) -> int {
+  s = loop i {
+    initial acc = 0;
+    while i < xs.len;
+    a = xs[i] else #outOfBounds -> 0;
+    b = xs[xs.len - 1 - i] else #outOfBounds -> 0;
+    acc' = acc + a + b;
+    acc'
+  };
+  s div 2
+}
+
+/// Linear `push`-loop array construction plus a mirrored bidirectional read pass.
 ///
 /// ## Params
 /// - [n]: Benchmark size.
 ///
 /// ## Returns
 /// Sum of `[0, 4 * n)`.
-bench_alloc_push_sum(n: int[0..=262144]) -> int = sum_ints(iota(n * 4));
+bench_alloc_push_sum(n: int[0..=262144]) -> int = sum_mirrored(iota(n * 4));
 
 /// Linear in-place `.set` rewrite (`RC=1` reuse; an `RC=2` copy would be quadratic).
 ///

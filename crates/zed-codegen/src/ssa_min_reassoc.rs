@@ -286,7 +286,7 @@ pub(crate) fn try_emit_inline_flat_seed_stores<M: Module>(
                 let SsaVal::F64(x) = fl.val(ev) else {
                     return false;
                 };
-                v.push(x);
+                v.push(crate::abi_map::canonicalize_f64_ssa(&mut fl.builder, x));
             }
             (zed_rt::ObjTag::FlatF64 as u8, v)
         }

@@ -108,7 +108,9 @@ local eval_exact_const_node(eg: EGraph, node: ENode) -> (bool, ENode) {
   } else if node.tag == 8 && node.op == 1 {
     (oka, va) = class_int_const(eg, get_int(node.children, 0, 0));
     (okb, vb) = class_int_const(eg, get_int(node.children, 1, 0));
-    if oka && okb then (true, enode_const_int(va - vb)) else (false, enode_empty())
+    if oka && okb && int_bit_len_cap(va) < 4096 && int_bit_len_cap(vb) < 4096 {
+      (true, enode_const_int(va - vb))
+    } else { (false, enode_empty()) }
   } else if node.tag == 9 && node.children.len > 0 && (node.op == 1 || node.op == 2) {
     is_add = node.op == 1;
     res = loop i {
@@ -119,7 +121,16 @@ local eval_exact_const_node(eg: EGraph, node: ENode) -> (bool, ENode) {
       if !has_v {
         ok' = false;
       } else {
-        acc' = if is_add then acc + v else acc * v;
+        al = int_bit_len_cap(acc);
+        vl = int_bit_len_cap(v);
+        over = if is_add { (if al > vl then al else vl) >= 4096 } else {
+          acc != 0 && v != 0 && al + vl > 4096
+        };
+        if over {
+          ok' = false;
+        } else {
+          acc' = if is_add then acc + v else acc * v;
+        };
       };
     };
     if res.ok then (true, enode_const_int(res.acc)) else (false, enode_empty())
@@ -139,6 +150,15 @@ local eval_exact_const_node(eg: EGraph, node: ENode) -> (bool, ENode) {
     if res.ok then (true, enode_const_bool(res.acc)) else (false, enode_empty())
   } else { (false, enode_empty()) }
 }
+
+/// Returns exact bit length of integer [n] (`0` for `0`), capped at 4097 for e-graph folding.
+local int_bit_len_cap(n: int) -> int = loop {
+  initial .bits = 0;
+  initial cur = if n < 0 then -n else n;
+  while cur > 0 && bits <= 4096;
+  cur' = cur div 2;
+  bits' = bits + 1;
+}.bits;
 
 /// Commits one folded constant [folded] into [root], updating taint and merge limits.
 ///

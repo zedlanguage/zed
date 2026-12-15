@@ -111,18 +111,22 @@ pub fn decode_and_verify_trace_jsonl(
         log.events().len(),
     )?;
     let events = verify_event_lines(&lines[1..lines.len() - 1], &log, &chain)?;
+    let stdout = hex_to_bytes(hdr.get("stdout_hex").map_or("", String::as_str))
+        .ok_or_else(|| DriverError::Runtime("corrupt stdout_hex".to_owned()))?;
+    let stderr = hex_to_bytes(hdr.get("stderr_hex").map_or("", String::as_str))
+        .ok_or_else(|| DriverError::Runtime("corrupt stderr_hex".to_owned()))?;
+    let chain_tip =
+        verify_header_matches_log(&hdr, &log, &chain, &stdout, &stderr, initial_monotonic_ns)?;
     let trace = CanonicalTrace {
         source_hash: hdr.get("source_hash").cloned().unwrap_or_default(),
         initial_monotonic_ns,
         return_surface: hdr.get("return_surface").cloned().unwrap_or_default(),
         return_canonical: hdr.get("return_canonical").cloned().unwrap_or_default(),
-        stdout: hex_to_bytes(hdr.get("stdout_hex").map_or("", String::as_str))
-            .ok_or_else(|| DriverError::Runtime("corrupt stdout_hex".to_owned()))?,
-        stderr: hex_to_bytes(hdr.get("stderr_hex").map_or("", String::as_str))
-            .ok_or_else(|| DriverError::Runtime("corrupt stderr_hex".to_owned()))?,
+        stdout,
+        stderr,
         live_objects,
         merkle_root: computed_root,
-        chain_tip: hdr.get("chain_tip").cloned().unwrap_or_default(),
+        chain_tip,
         events,
         replay_log_v3: replay_bytes,
         trace_digest: ftr.get("trace_digest").cloned().unwrap_or_default(),
@@ -135,6 +139,43 @@ pub fn decode_and_verify_trace_jsonl(
         )));
     }
     Ok((trace, log))
+}
+
+fn verify_header_matches_log(
+    hdr: &BTreeMap<String, String>,
+    log: &ReplayLog,
+    chain: &ReplayMerkleChain,
+    stdout: &[u8],
+    stderr: &[u8],
+    initial_monotonic_ns: Option<u64>,
+) -> Result<String, DriverError> {
+    let computed_tip = digest_hex(&chain.chain_tip);
+    let hdr_tip = hdr.get("chain_tip").map_or("", String::as_str);
+    if hdr_tip != computed_tip {
+        return Err(DriverError::Runtime(format!(
+            "trace chain_tip tampered: header={hdr_tip}, computed={computed_tip}"
+        )));
+    }
+    if initial_monotonic_ns != log.initial_monotonic_ns() {
+        return Err(DriverError::Runtime(format!(
+            "trace initial_monotonic_ns tampered: header={initial_monotonic_ns:?}, log={:?}",
+            log.initial_monotonic_ns()
+        )));
+    }
+    let (mut exp_out, mut exp_err) = (Vec::new(), Vec::new());
+    for ev in log.events() {
+        match ev {
+            ReplayEvent::StdoutWrite { bytes } => exp_out.extend_from_slice(bytes),
+            ReplayEvent::StderrWrite { bytes } => exp_err.extend_from_slice(bytes),
+            _ => {}
+        }
+    }
+    if stdout != exp_out.as_slice() || stderr != exp_err.as_slice() {
+        return Err(DriverError::Runtime(
+            "trace stdout/stderr bytes disagree with ZEDRLOG3 payload".to_owned(),
+        ));
+    }
+    Ok(computed_tip)
 }
 
 fn verify_trace_counts_and_meta(
@@ -203,7 +244,7 @@ fn verify_event_lines(
                 "trace event #{idx} step_hash tampered: expected {want}, found {step_hash}"
             )));
         }
-        let (port, op, _) = describe_replay_event(&log.events()[idx]);
+        let (port, op, expected_detail) = describe_replay_event(&log.events()[idx]);
         if ev.get("port").map(String::as_str) != Some(port)
             || ev.get("op").map(String::as_str) != Some(op)
         {
@@ -211,11 +252,17 @@ fn verify_event_lines(
                 "trace event #{idx} port/op mismatch"
             )));
         }
+        let detail = ev.get("detail").cloned().unwrap_or_default();
+        if detail != expected_detail {
+            return Err(DriverError::Runtime(format!(
+                "trace event #{idx} detail tampered: expected {expected_detail}, found {detail}"
+            )));
+        }
         events.push(TraceEventRecord {
             seq: idx,
             port,
             op,
-            detail: ev.get("detail").cloned().unwrap_or_default(),
+            detail,
             step_hash,
         });
     }
