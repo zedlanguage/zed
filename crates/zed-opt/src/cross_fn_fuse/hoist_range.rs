@@ -312,16 +312,58 @@ fn find_scalarizable_range_slot(
             module.nodes.get(n).map(|x| x.kind) == Some(NodeKind::Prim(PrimOp::RangeLen))
                 && module.node_inputs(n) == Some(&[fv])
         })?;
+        let len_out = *module.node_outputs(len_nid)?.first()?;
+        if range_len_guarded_exclusively(module, g_ins, (br_zero, br_run), len_out, uses).is_none()
+        {
+            continue;
+        }
         return Some(RangeScalarizeMatch {
             fi,
             lo_v,
             hi_v,
-            len_out: *module.node_outputs(len_nid)?.first()?,
+            len_out,
             rg_pairs: collect_exclusive_range_gets(module, tb, src_p)?,
             carriers: [pz, pr, src_p, tout_v],
         });
     }
     None
+}
+
+fn range_len_guarded_exclusively(
+    module: &ZirModule,
+    g_ins: &[ValueId],
+    (br_zero, br_run): (RegionId, RegionId),
+    len_out: ValueId,
+    uses: &FastHashMap<ValueId, u32>,
+) -> Option<()> {
+    let ValueOrigin::NodeOutput { node: pn, index: 0 } = module.values.get(*g_ins.first()?)?.origin
+    else {
+        return None;
+    };
+    let pred_ok = match (module.nodes.get(pn)?.kind, module.node_inputs(pn)?) {
+        (NodeKind::Prim(PrimOp::Lt), &[a, b]) => const_i64_of(module, a) == Some(0) && b == len_out,
+        (NodeKind::Prim(PrimOp::Gt), &[a, b]) => a == len_out && const_i64_of(module, b) == Some(0),
+        _ => false,
+    };
+    let zreg = pred_ok.then(|| module.regions.get(br_zero)).flatten()?;
+    let mut fwd = 0u32;
+    for (k, &v) in g_ins[1..].iter().enumerate() {
+        if v == len_out {
+            if zreg
+                .params
+                .get(k)
+                .is_none_or(|p| uses.get(p).copied().unwrap_or(0) != 0)
+            {
+                return None;
+            }
+            fwd += 1;
+        }
+    }
+    let in_run = compute_subtree_uses(module, &collect_subtree_regions(module, br_run))
+        .get(&len_out)
+        .copied()
+        .unwrap_or(0);
+    (uses.get(&len_out).copied() == Some(1 + fwd + in_run)).then_some(())
 }
 
 pub(super) fn try_scalarize_range_for(

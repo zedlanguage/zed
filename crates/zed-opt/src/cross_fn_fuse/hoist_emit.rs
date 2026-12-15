@@ -5,16 +5,16 @@
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::Int;
-use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, IdSpan, Node, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin,
-    ZirModule, ZirType,
+    ConstVal, EdgeFact, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule,
+    ZirType,
 };
 
 use crate::inline_small_clone::{alloc_value_pub, apply_subst_in_region_tree};
 
-use super::clone::push_value_slice;
+use super::clone::{collect_subtree_regions, compute_subtree_uses, push_value_slice};
 use super::hoist::{ArrayPushProducer, CountedStreamConsumer, GuardedOuter};
+use super::hoist_parfold_emit::{emit_binop_in, emit_const_in};
 use super::hoist_slice::clone_consumer_step_slice;
 
 struct ConsumerLayout {
@@ -127,59 +127,6 @@ pub(super) fn splice_node_outputs(
     fresh
 }
 
-fn emit_int_const_node(module: &mut ZirModule, rid: RegionId, val: i64) -> (NodeId, ValueId) {
-    let cid = module.consts.push(ConstVal::Int(Int::from(val)));
-    let next_nid = NodeId(u32::try_from(module.nodes.len()).unwrap_or(u32::MAX));
-    let vid = alloc_value_pub(
-        module,
-        rid,
-        ValueOrigin::NodeOutput {
-            node: next_nid,
-            index: 0,
-        },
-        None,
-        EdgeFact::typed(ZirType::Int),
-    );
-    let out_span = push_value_slice(module, &[vid]);
-    let nid = module.nodes.push(Node {
-        region: rid,
-        kind: NodeKind::Const(cid),
-        inputs: IdSpan::EMPTY,
-        outputs: out_span,
-    });
-    module.node_spans.push(Span::synthetic());
-    (nid, vid)
-}
-
-fn emit_int_add_node(
-    module: &mut ZirModule,
-    rid: RegionId,
-    lhs: ValueId,
-    rhs: ValueId,
-) -> (NodeId, ValueId) {
-    let in_span = push_value_slice(module, &[lhs, rhs]);
-    let next_nid = NodeId(u32::try_from(module.nodes.len()).unwrap_or(u32::MAX));
-    let vid = alloc_value_pub(
-        module,
-        rid,
-        ValueOrigin::NodeOutput {
-            node: next_nid,
-            index: 0,
-        },
-        None,
-        EdgeFact::typed(ZirType::Int),
-    );
-    let out_span = push_value_slice(module, &[vid]);
-    let nid = module.nodes.push(Node {
-        region: rid,
-        kind: NodeKind::Prim(PrimOp::Add),
-        inputs: in_span,
-        outputs: out_span,
-    });
-    module.node_spans.push(Span::synthetic());
-    (nid, vid)
-}
-
 fn build_consumer_layouts(
     module: &mut ZirModule,
     prod_region: RegionId,
@@ -196,7 +143,12 @@ fn build_consumer_layouts(
             new_facts.push(slot.fact.clone());
         }
         let idx_slot = c.uses_idx.then(|| {
-            let (z_nid, z_vid) = emit_int_const_node(module, prod_region, 0);
+            let (z_nid, z_vid) = emit_const_in(
+                module,
+                prod_region,
+                ConstVal::Int(Int::from(0)),
+                ZirType::Int,
+            );
             pre_nodes.push(z_nid);
             let pos = new_inits.len();
             new_inits.push(z_vid);
@@ -357,8 +309,10 @@ fn splice_push_leaf(
             rebuilt.extend(step_nodes);
             out_nexts.extend(c_next);
             if let Some(iv) = c_idx {
-                let (one_n, one_v) = emit_int_const_node(module, cur_rid, 1);
-                let (add_n, next_iv) = emit_int_add_node(module, cur_rid, iv, one_v);
+                let (one_n, one_v) =
+                    emit_const_in(module, cur_rid, ConstVal::Int(Int::from(1)), ZirType::Int);
+                let (add_n, next_iv) =
+                    emit_binop_in(module, cur_rid, PrimOp::Add, iv, one_v, ZirType::Int);
                 rebuilt.extend([one_n, add_n]);
                 out_nexts.push(next_iv);
             }
@@ -395,14 +349,21 @@ fn rewrite_push_tree_region(
                 .node_inputs(node)?
                 .get(1..)?
                 .iter()
-                .position(|&v| v == old_arr_in)?;
+                .position(|&v| v == old_arr_in);
             let g_out_idx = index as usize;
             for br in brs {
-                let (b_old_in, b_old_out) = {
+                let (b_old_in, b_old_out, br_accs) = if let Some(fi) = fwd_idx {
                     let breg = module.regions.get(br)?;
-                    (*breg.params.get(fwd_idx)?, *breg.results.get(g_out_idx)?)
+                    let pair = (*breg.params.get(fi)?, *breg.results.get(g_out_idx)?);
+                    (
+                        pair.0,
+                        pair.1,
+                        splice_region_params(module, br, fi, new_facts)?,
+                    )
+                } else {
+                    let b_out = *module.regions.get(br)?.results.get(g_out_idx)?;
+                    (old_arr_in, b_out, cur_accs.to_vec())
                 };
-                let br_accs = splice_region_params(module, br, fwd_idx, new_facts)?;
                 let br_nexts = rewrite_push_tree_region(
                     module,
                     br,
@@ -416,10 +377,82 @@ fn rewrite_push_tree_region(
                     breg.results = splice_one_for_many(&breg.results, g_out_idx, &br_nexts);
                 }
             }
-            splice_node_inputs(module, node, 1 + fwd_idx, cur_accs);
+            if let Some(fi) = fwd_idx {
+                splice_node_inputs(module, node, 1 + fi, cur_accs);
+            }
             Some(splice_node_outputs(
                 module, cur_rid, node, g_out_idx, new_facts,
             ))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn verify_linear_push_tree(
+    module: &ZirModule,
+    uses: &FastHashMap<ValueId, u32>,
+    rid: RegionId,
+    cur_arr: ValueId,
+    expected_out: ValueId,
+    depth: usize,
+) -> Option<usize> {
+    if depth > 6 {
+        return None;
+    }
+    if cur_arr == expected_out {
+        return (uses.get(&cur_arr).copied() == Some(1)).then_some(0);
+    }
+    let ValueOrigin::NodeOutput { node, index } = module.values.get(expected_out)?.origin else {
+        return None;
+    };
+    if module.nodes.get(node)?.region != rid || uses.get(&expected_out).copied() != Some(1) {
+        return None;
+    }
+    let ins = module.node_inputs(node)?;
+    match module.nodes.get(node)?.kind {
+        NodeKind::Prim(PrimOp::ArrayPush)
+            if index == 0
+                && ins.len() == 2
+                && ins[0] == cur_arr
+                && uses.get(&cur_arr).copied() == Some(1) =>
+        {
+            Some(1)
+        }
+        NodeKind::Gamma { branches } => {
+            let &[b0, b1] = module.gamma_branches(branches)? else {
+                return None;
+            };
+            if let Some(fi) = ins.get(1..)?.iter().position(|&v| v == cur_arr) {
+                if uses.get(&cur_arr).copied() != Some(1) {
+                    return None;
+                }
+                let mut total = 0usize;
+                for br in [b0, b1] {
+                    let breg = module.regions.get(br)?;
+                    total += verify_linear_push_tree(
+                        module,
+                        uses,
+                        br,
+                        *breg.params.get(fi)?,
+                        *breg.results.get(index as usize)?,
+                        depth + 1,
+                    )?;
+                }
+                return Some(total);
+            }
+            let u0 = compute_subtree_uses(module, &collect_subtree_regions(module, b0));
+            let u1 = compute_subtree_uses(module, &collect_subtree_regions(module, b1));
+            let c0 = u0.get(&cur_arr).copied().unwrap_or(0);
+            let c1 = u1.get(&cur_arr).copied().unwrap_or(0);
+            if c0 == 0 || c1 == 0 || uses.get(&cur_arr).copied() != Some(c0 + c1) {
+                return None;
+            }
+            let mut total = 0usize;
+            for (br, sub_u) in [(b0, &u0), (b1, &u1)] {
+                let b_out = *module.regions.get(br)?.results.get(index as usize)?;
+                total += verify_linear_push_tree(module, sub_u, br, cur_arr, b_out, depth + 1)?;
+            }
+            Some(total)
         }
         _ => None,
     }
