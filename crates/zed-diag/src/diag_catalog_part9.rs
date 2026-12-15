@@ -18,11 +18,11 @@ const PREC: RepairSafety = RepairSafety::PrecisionOrOrderRelaxing;
 const WAIVER: RepairSafety = RepairSafety::ProofWaiver;
 
 const SPEC_UNIT_1: &str =
-    "design/04-type-system-and-verification/04-facets-units-and-security.md §4.1";
+    "design/04-type-system-and-verification/04-facets-units-and-security-part2.md §4.1";
 const SPEC_UNIT_7: &str =
-    "design/04-type-system-and-verification/04-facets-units-and-security.md §4.7";
+    "design/04-type-system-and-verification/04-facets-units-and-security-part2.md §4.7";
 const SPEC_UNIT_10: &str =
-    "design/04-type-system-and-verification/04-facets-units-and-security.md §4.10";
+    "design/04-type-system-and-verification/04-facets-units-and-security-part2.md §4.10";
 const SPEC_FACET_2: &str =
     "design/04-type-system-and-verification/04-facets-units-and-security.md §2.2";
 const SPEC_DIAG_1: &str =

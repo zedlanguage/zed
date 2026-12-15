@@ -357,8 +357,12 @@ fn validate_source_or_zir(path: &std::path::Path, mode: SyntaxMode) -> Result<&'
         let mut interner = zed_intern::Interner::new();
         let _ = zed_zir::decode_text(text, &mut interner)
             .with_context(|| format!("invalid text ZIR artifact `{}`", path.display()))?;
+        return Ok("zir-artifact");
     }
-    Ok("zir-artifact")
+    bail!(
+        "unrecognized artifact `{}` (expected `.zed` source, binary ZIR, or `(zir-module ...)` text ZIR)",
+        path.display()
+    )
 }
 
 fn write_str_arr(w: &mut JsonWriter, field: &str, items: &[String]) {
@@ -371,4 +375,47 @@ fn write_str_arr(w: &mut JsonWriter, field: &str, items: &[String]) {
 
 const fn syntax_mode(_dot_assign: bool) -> SyntaxMode {
     SyntaxMode::DotAssign
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zedc_b_06_validate_source_or_zir_rejects_arbitrary_non_zir_text() {
+        let dir = std::env::temp_dir().join("zedc_b06_validate_target_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let bogus = dir.join("not_zir.txt");
+        std::fs::write(&bogus, "hello world not zir").expect("write bogus");
+        assert!(validate_source_or_zir(&bogus, SyntaxMode::DotAssign).is_err());
+
+        let bad_txt = dir.join("bad.zir");
+        std::fs::write(&bad_txt, "(zir-module (version 99))").expect("write bad txt");
+        assert!(validate_source_or_zir(&bad_txt, SyntaxMode::DotAssign).is_err());
+
+        let bad_bin = dir.join("bad_bin.zir");
+        let mut raw_bin = zed_zir::BINARY_MAGIC.to_vec();
+        raw_bin.extend_from_slice(&[0xff, 0xff]);
+        std::fs::write(&bad_bin, &raw_bin).expect("write bad bin");
+        assert!(validate_source_or_zir(&bad_bin, SyntaxMode::DotAssign).is_err());
+
+        let ok_bin = dir.join("ok_bin.zir");
+        let mut it = zed_intern::Interner::new();
+        let m = zed_zir::decode_text(
+            "(zir-module (version 1) (entry none) (consts) (values) (nodes) (regions) (funcs))",
+            &mut it,
+        )
+        .expect("decode minimal text zir");
+        let enc = zed_zir::encode_binary(&m, &it).expect("encode binary zir");
+        std::fs::write(&ok_bin, &enc).expect("write ok bin");
+        assert_eq!(
+            validate_source_or_zir(&ok_bin, SyntaxMode::DotAssign).expect("valid bin zir"),
+            "zir-artifact"
+        );
+
+        for f in [&bogus, &bad_txt, &bad_bin, &ok_bin] {
+            let _ = std::fs::remove_file(f);
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

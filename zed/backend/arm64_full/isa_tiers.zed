@@ -222,7 +222,7 @@ cond_al() -> int = 14;
 // Floating-Point (`D0..D31`) 38=FADD_D 39=FSUB_D 40=FMUL_D 41=FDIV_D 42=FSQRT_D 43=FABS_D 44=FNEG_D
 // 45=FMOV_DD 46=FMADD_D 47=FCMP_D 48=SCVTF_DX 49=FCVTZS_XD 50=FMOV_DX 51=FMOV_XD 52=LDR_D_UOFF 53=STR_D_UOFF
 // 54=STP_D_PRE 55=LDP_D_POST 56..=64 : NEON / Bitwise / Crypto Intrinsics 56=CLZ_X 57=RBIT_X 58=REV_X
-// 59=CNT_8B 60=ADDV_8B 61=UMOV_W_B 62=TBL_16B 63=SDOT_4S 64=PMULL_8B 65..=74 : Control Flow & System 65=B
+// 59=CNT_8B 60=ADDV_8B 61=UMOV_W_B 62=TBL_16B 63=SDOT_4S 64=PMULL_1D 65..=74 : Control Flow & System 65=B
 // 66=BL 67=B_COND 68=CBZ 69=CBNZ 70=BR 71=BLR 72=RET 73=BRK 74=MSR_DIT 75=NOP
 
 /// Sentinel opcode returned when decoding an unrecognized or reserved 32-bit word (`-1`).

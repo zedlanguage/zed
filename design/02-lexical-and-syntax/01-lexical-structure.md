@@ -99,7 +99,10 @@ Number        = (Rational | Float | Integer) !NameChar !('.' '_'+ [0-9])
 Rational      = (Real | Whole) 'r'
 Float         = Real FloatSuffix?
 Real          = Whole '.' Decimal Exponent? | Whole Exponent
-FloatSuffix   = 'f16' | 'f32' | 'f64' | 'bf16'
+FloatSuffix   = 'f16' | 'bf16' | 'f32' | 'f64' | 'f128' | 'tf32'
+              | 'f8e4m3' | 'f8e4m3fn' | 'f8e4m3fnuz'
+              | 'f8e5m2' | 'bf8' | 'f8e5m2fnuz'
+              | 'f6e2m3' | 'f6e3m2' | 'f4e2m1' | 'e8m0' | 'f8e8m0'
 Exponent      = [eE] [+\-]? Decimal
 Integer       = '0' [xX] Hex ('_'? Hex)* | '0' [oO] [0-7] ('_'? [0-7])* | '0' [bB] [01] ('_'? [01])* | Whole
 Hex           = [0-9a-fA-F]
@@ -112,7 +115,7 @@ Normative rules:
 1. **No Leading Zeros in Decimal:** The whole-number part of a decimal integer, float, or rational **MUST** be either `0` alone or begin with `[1-9]`. Forms such as `0755`, `00`, `01.5`, `01e3`, and `03r` **MUST** be rejected as `InvalidNumber` with a verified repair stripping the leading zeros (preventing C-style silent octal misinterpretation). Octal is written exclusively with `0o`/`0O`, hexadecimal with `0x`/`0X`, and binary with `0b`/`0B`.
 2. **Underscore Digit Separators:** `_` **MUST** be immediately preceded and immediately followed by valid digits of that radix. Leading, trailing, or consecutive underscores (`1__000`, `0x_FF`, `10_`, `1_.5`, `1._5`) are `InvalidNumber` errors.
 3. **No Integer Width Suffixes:** Integer literals carry no width suffix; domain inference selects the storage width. Writing a float suffix on a bare integer (`1f64`) **MUST** be rejected with the repair `1.0f64`. Unsuffixed integer literals adapt to any numeric carrier (`int`, `rat`, `f64`, `f32`, `f16`, `bf16`) that represents them exactly, defaulting to `int` when unconstrained.
-4. **Float Literals Require a Leading Digit:** `.5` is **NOT** a float literal (preserving unambiguous `*.` and `?.` tokens); write `0.5`. Digits after `.` and inside exponents **MAY** begin with `0` (`1.05`, `1e-05`). Unsuffixed floats default to `f64` when unconstrained and adapt to float or `rat` carriers expected by context, never to `int`. Float suffixes are strictly `f16`, `bf16`, `f32`, and `f64`.
+4. **Float Literals Require a Leading Digit:** `.5` is **NOT** a float literal (preserving unambiguous `*.` and `?.` tokens); write `0.5`. Digits after `.` and inside exponents **MAY** begin with `0` (`1.05`, `1e-05`). Unsuffixed floats default to `f64` when unconstrained and adapt to float or `rat` carriers expected by context, never to `int`. Float suffixes are strictly the 15 canonical formats (`f16`, `bf16`, `f32`, `f64`, `f128`, `tf32`, `f8e4m3`, `f8e4m3fn`, `f8e4m3fnuz`, `f8e5m2`, `f8e5m2fnuz`, `f6e2m3`, `f6e3m2`, `f4e2m1`, `e8m0`) plus the documented aliases `bf8` (`f8e5m2`) and `f8e8m0` (`e8m0`).
 5. **Exact Rational Literals:** A trailing `r` on a whole or decimal real (`3r`, `0.1r`) produces an exact `rat` literal (`0.1r` is exact `1/10`, never rounded through binary floating point). Non-decimal fractions are written by dividing exact rationals (`1r / 3r`).
 
 ---
