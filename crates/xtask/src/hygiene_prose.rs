@@ -17,7 +17,7 @@ use crate::hygiene_docs::is_banned_model_token;
 pub(crate) fn check_banned_prose(members: &[(String, PathBuf)]) -> Result<()> {
     for (pkg, crate_dir) in members {
         for path in collect_crate_rs_files(crate_dir)? {
-            if is_scanner_self_file(pkg, &path) {
+            if is_scanner_self_file(pkg, crate_dir, &path) {
                 continue;
             }
             let text = std::fs::read_to_string(&path)
@@ -33,14 +33,16 @@ pub(crate) fn check_banned_prose(members: &[(String, PathBuf)]) -> Result<()> {
     Ok(())
 }
 
-fn is_scanner_self_file(pkg: &str, path: &Path) -> bool {
+fn is_scanner_self_file(pkg: &str, crate_dir: &Path, path: &Path) -> bool {
     if pkg != "xtask" {
         return false;
     }
-    matches!(
-        path.file_name().and_then(|n| n.to_str()),
-        Some("hygiene_docs.rs" | "hygiene_prose.rs" | "hygiene_prose_tests.rs")
-    )
+    let Ok(rel) = path.strip_prefix(crate_dir) else {
+        return false;
+    };
+    rel == Path::new("src/hygiene_docs.rs")
+        || rel == Path::new("src/hygiene_prose.rs")
+        || rel == Path::new("src/hygiene_prose_tests.rs")
 }
 
 fn collect_crate_rs_files(crate_dir: &Path) -> Result<Vec<PathBuf>> {

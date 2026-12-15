@@ -3,9 +3,11 @@
 
 import net.grpc.{grpc_parse_route};
 
-import net.hpack.{hpack_encode};
+import net.quic_frame.{quic_decode_frame};
 
-import net.http1.{http1_serialize_response};
+import net.hpack.{hpack_context_new, hpack_encode, hpack_set_max_size};
+
+import net.http1.{http1_decode_chunked, http1_serialize_response};
 
 import net.http1_multipart.{http1_extract_boundary, http1_parse_multipart};
 
@@ -189,3 +191,34 @@ test_grpc_parse_route_rejects_extra_slash() -> bool = match grpc_parse_route(
   #grpcUnimplemented -> true,
   _ -> false,
 };
+
+/// Rejects malformed chunked trailers, chunk extension CTLs, bad status/Connection in response, negative
+/// HPACK max size, and QUIC ACK with `first_ack_range > largest_acked`.
+test_http1_hpack_quic_hardening() -> bool {
+  bad_tr = match http1_decode_chunked(http_str_bytes("0\r\nnot-a-header\r\n\r\n"), 0, 1024) {
+    #badRequest -> true,
+    _ -> false,
+  };
+  bad_ext = match http1_decode_chunked([48, 59, 1, 13, 10, 13, 10], 0, 1024) {
+    #badRequest -> true,
+    _ -> false,
+  };
+  bad_st = match http1_serialize_response(HttpResponse(status: 99, headers: [], body: []), false) {
+    #badRequest -> true,
+    _ -> false,
+  };
+  bad_conn = match http1_serialize_response(
+    HttpResponse(
+      status: 200,
+      headers: [HttpHeader(name: http_str_bytes("Connection"), value: http_str_bytes("close"))],
+      body: [],
+    ),
+    false,
+  ) {
+    #badRequest -> true,
+    _ -> false,
+  };
+  hp = hpack_set_max_size(hpack_context_new(4096), -5);
+  bad_ack = match quic_decode_frame([0x02, 5, 0, 0, 9], 0) { #quicProtocolError -> true, _ -> false };
+  bad_tr && bad_ext && bad_st && bad_conn && hp.max_size == 0 && bad_ack
+}
