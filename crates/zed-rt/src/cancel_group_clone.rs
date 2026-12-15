@@ -424,9 +424,9 @@ mod cov_tests {
             let c = materialize_word(d, snapshot_word(s, w));
             d.release_live(c);
         };
-        let fi = src.alloc_flat_i64(&[1, 2, 3, 4, 5, 6], 6).unwrap();
+        let fi = src.alloc_flat_i64(&[1; 64], 64).unwrap();
         let c_fi = materialize_word(&mut dst, snapshot_word(&src, fi));
-        assert_eq!(dst.pvec_len_inner(c_fi).unwrap(), 6);
+        assert_eq!(dst.pvec_len_inner(c_fi).unwrap(), 64);
         dst.release_live(c_fi);
         src.retain_live(fi);
         let lf = src.flat_set_inner(fi, 0, wi(99)).unwrap();
