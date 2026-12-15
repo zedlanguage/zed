@@ -179,6 +179,32 @@ pub(crate) const STREAM_PRELUDE_FUNCS: &[&str] = &[
     "wave_validate_graph",
 ];
 
+pub(crate) fn zset_int_ty(arena: &mut TypeArena) -> TypeId {
+    let i = arena.int_ty;
+    let triple = arena.tuple([i, i, i]);
+    arena.array(triple)
+}
+
+pub(crate) fn zset_pair_ty(arena: &mut TypeArena) -> TypeId {
+    let i = arena.int_ty;
+    let pair = arena.tuple([i, i]);
+    let triple = arena.tuple([i, pair, i]);
+    arena.array(triple)
+}
+
+pub(crate) fn window_out_ty(arena: &mut TypeArena) -> TypeId {
+    let i = arena.int_ty;
+    let z = zset_int_ty(arena);
+    let win = arena.tuple([i, i, z]);
+    arena.array(win)
+}
+
+pub(crate) fn is_zset_entry_tuple(arena: &TypeArena, ty: TypeId) -> bool {
+    ty == arena.any
+        || ty == arena.never
+        || matches!(arena.get(ty), Some(TypeNode::Tuple(ts)) if ts.len() == 3)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

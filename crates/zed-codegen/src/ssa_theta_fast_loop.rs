@@ -25,7 +25,6 @@ use zed_zir::{ConstVal, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirMod
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
-use crate::match_plan::is_cryptosafe_switch_scope;
 use crate::ssa_ctrl::ssa_lower_par_bool;
 use crate::ssa_flat_vec::FLAT_LEN_OFF;
 use crate::ssa_lower::{FuncLowerCtx, lower_region};
@@ -226,7 +225,7 @@ fn analyze_fast_loop<M: Module>(
     init_vals: &[SsaVal],
 ) -> Option<FastLoopPlan> {
     let zir = fl.mctx.zir;
-    if !fl.mctx.opt.enabled || is_cryptosafe_switch_scope(zir, body) {
+    if !fl.mctx.opt.enabled || fl.mctx.ct_rc_scopes.is_cryptosafe_switch(body) {
         return None;
     }
     let (iv_idx, bound_vid, inclusive, next_vids) =

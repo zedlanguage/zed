@@ -163,6 +163,7 @@ pub(crate) fn try_emit_gamma_switch_chain<M: Module>(
         opt: fl.mctx.opt,
         val_uses: &fl.mctx.val_uses,
         val_map: &fl.val_map,
+        ct_scopes: Some(&fl.mctx.ct_rc_scopes),
     };
     let Some(plan) = collect_switch_chain(&actx, sel_vid, fwd_vids, else0, then0, outputs.len())
     else {
@@ -382,12 +383,14 @@ pub fn analyze_module_switch_plans(
     for (vid, _) in zir.values.iter_enumerated() {
         val_map.insert(vid, SsaVal::Word(dummy, dummy));
     }
+    let ct_scopes = crate::ssa_flat_mut::CtRcScopeIndex::build(zir);
     let ctx = SwitchAnalysisCtx {
         zir,
         rc,
         opt,
         val_uses: &val_uses,
         val_map: &val_map,
+        ct_scopes: Some(&ct_scopes),
     };
     let mut out = Vec::new();
     for fdef in zir.funcs.values() {

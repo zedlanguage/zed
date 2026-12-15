@@ -270,13 +270,13 @@ test_grpc_protobuf_quic_router() -> bool {
 /// Verifies stdlib codecs (`Base64`, `Hex`, `CSV`), `IntervalSet`, and `Rope` indexing.
 test_stdlib_codecs_rope_interval_set() -> bool {
   raw = Bytes(10, 20, 30, 255);
-  b64 = bin_base64().encode(raw) else _ -> Bytes();
-  b64_back = bin_base64().decode(b64) else _ -> Bytes();
-  hx = bin_hex().encode(raw) else _ -> Bytes();
-  hx_back = bin_hex().decode(hx) else _ -> Bytes();
+  b64 = bin_base64().encode(raw) else #_ -> Bytes();
+  b64_back = bin_base64().decode(b64) else #_ -> Bytes();
+  hx = bin_hex().encode(raw) else #_ -> Bytes();
+  hx_back = bin_hex().decode(hx) else #_ -> Bytes();
   rows = [["id", "val"], ["1", "a,b"]];
-  c_enc = csv(#rfc4180).encode(rows) else _ -> "";
-  c_dec = csv(#rfc4180).decode(c_enc) else _ -> [];
+  c_enc = csv(#rfc4180).encode(rows) else #_ -> "";
+  c_dec = csv(#rfc4180).decode(c_enc) else #_ -> [];
   iv = IntervalSet([0..=15, 32..=47]).union(IntervalSet([10..=35]));
   rope = Rope(chunks: [[65, 66], [67, 68, 69], [70]]);
   b64_back == raw

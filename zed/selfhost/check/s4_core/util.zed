@@ -3,6 +3,10 @@
 //!
 //! Mirrors: crates/zed-check/src/lit.rs (literal decoders) plus core dense-table helpers.
 
+import check.numeric_family.{parse_extended_float_lexeme_bits};
+
+import domains.core_float_bits.{f64_to_f32_rn};
+
 import ds.id.{set_bool, set_int};
 
 import intern.interner.{SymId};
@@ -328,10 +332,15 @@ split_float_suffix(clean: Utf8String) -> (Utf8String, FloatKind | #none) {
 /// ## Returns
 /// `(CanonF64, FloatKind | #none)`, or `#none` when malformed.
 parse_float_lexeme(raw: Utf8String, neg: bool) -> (CanonF64, FloatKind | #none) | #none {
-  clean = strip_underscores(raw);
-  (core, kind) = split_float_suffix(clean);
-  tok = if neg then "-" ++ core else core;
-  match parse_f64_token(tok) { #invalid -> #none, v -> (v, kind) }
+  match parse_extended_float_lexeme_bits(raw, neg) {
+    #none -> {
+      clean = strip_underscores(raw);
+      (core, kind) = split_float_suffix(clean);
+      tok = if neg then "-" ++ core else core;
+      match parse_f64_token(tok) { #invalid -> #none, v -> (v, kind) }
+    },
+    (b, k) -> (CanonF64(bits: b), k),
+  }
 }
 
 /// Strips an optional precision suffix (`bf16`, `f16`, `f32`, `f64`) off a cleaned float lexeme without
@@ -353,10 +362,15 @@ local strip_float_suffix(clean: Utf8String) -> Utf8String {
 /// ## Returns
 /// Canonical `CanonF32`, or `#none` when malformed.
 parse_f32_lexeme(raw: Utf8String, neg: bool) -> CanonF32 | #none {
-  clean = strip_underscores(raw);
-  core = strip_float_suffix(clean);
-  tok = if neg then "-" ++ core else core;
-  match parse_f32_token(tok) { #invalid -> #none, v -> v }
+  match parse_extended_float_lexeme_bits(raw, neg) {
+    #none -> {
+      clean = strip_underscores(raw);
+      core = strip_float_suffix(clean);
+      tok = if neg then "-" ++ core else core;
+      match parse_f32_token(tok) { #invalid -> #none, v -> v }
+    },
+    (b, _) -> CanonF32(bits: f64_to_f32_rn(b)),
+  }
 }
 
 /// Decodes a Zed quoted string literal (single-quoted `"..."` or triple-quoted `"""..."""`).

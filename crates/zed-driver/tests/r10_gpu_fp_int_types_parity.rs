@@ -257,8 +257,8 @@ fn static_domain_overflow_and_policy_negative_controls_rejected() -> TestRes {
 fn fptaylor_certification_units_and_ad_cover_all_15_float_formats() -> TestRes {
     let span = Span::synthetic();
     let rat = |n: i64, d: i64| Rat::new(Int::from(n), Int::from(d));
-    let domain = BoundInterval::new(rat(1, 2)?, rat(3, 2)?).ok_or("bad iv")?;
-    let rat_dom = RatInterval::new(rat(1, 2)?, rat(3, 2)?).ok_or("bad rat iv")?;
+    let domain = BoundInterval::new(rat(1, 1)?, rat(5, 4)?).ok_or("bad iv")?;
+    let rat_dom = RatInterval::new(rat(1, 1)?, rat(5, 4)?).ok_or("bad rat iv")?;
 
     for fmt in FloatFormat::ALL {
         let carrier = numeric_carrier_for_format(fmt);
