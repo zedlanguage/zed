@@ -190,7 +190,12 @@ fn scan_sec73_violations(
             }
             Some(Expr::For { gens, guard, .. }) => {
                 let gen_sec = gens.iter().any(|g| {
-                    expr_depends_on_secret(ctx.ast, ctx.resolved, scan, g.iter, &mut memo)
+                    // Fixed-length array literals (`[s1, s2]`) have a public compile-time trip
+                    // count even when their element expressions carry `#secret` taint.
+                    !matches!(
+                        ctx.ast.expr(g.iter),
+                        Some(Expr::Display(DisplayExpr::Array(_)))
+                    ) && expr_depends_on_secret(ctx.ast, ctx.resolved, scan, g.iter, &mut memo)
                 });
                 let guard_sec = guard.is_some_and(|g| {
                     expr_depends_on_secret(ctx.ast, ctx.resolved, scan, g, &mut memo)
