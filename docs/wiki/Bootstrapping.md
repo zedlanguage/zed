@@ -4,7 +4,7 @@ This guide provides crystal-clear, reproducible instructions for both everyday b
 
 1. **Build & self-verify `v0.0.1` from prebuilt 6-target native + WASI release binaries** (zero Rust toolchain required).
 2. **Cross-compile standalone programs across all 6 native OS/ISA targets + WASI** with zero external platform SDKs.
-3. **Run the 103-module pure-Zed selfhost verification and benchmark suites** (`PortCaps = []`).
+3. **Run the 110-module pure-Zed selfhost verification and benchmark suites** (`PortCaps = []`).
 4. **Bootstrap from scratch from the retired Rust genesis compiler (`rust-bootstrap-v0.1`)**, verifying the hermetic bit-identical `stage1 -> stage2 == stage3` fixpoint, Wheeler Diverse Double-Compiling (DDC) equivalence, and Lean 4 (`--trust=0`) proof-kernel soundness.
 
 - **Compiler Repository:** <https://github.com/ZedPL/zedc>
@@ -50,7 +50,7 @@ wasmtime run zedc-wasm32-wasi.wasm version
 
 ### 1.2 Path A: Self-Rebuild `zedc` `v0.0.1` from Pure-Zed Source via Native Seed Binary
 
-With any prebuilt native `zedc` binary (and a standard C99 `cc` for the minimal 658-line bootstrap OS/I/O shim `zed/selfhost/stage1_driver/rt_shim.c`), rebuild `zedc` directly from pure-Zed source and verify a **bit-identical self-compilation fixpoint (`zedc_next == zedc_verify`)** with **zero Rust toolchain**:
+With any prebuilt native `zedc` binary (and a standard C99 `cc` for the temporary 1,657-line C99 bootstrap OS/I/O shim `zed/selfhost/stage1_driver/rt_shim.c`), rebuild `zedc` directly from pure-Zed source and verify a **bit-identical self-compilation fixpoint (`zedc_next == zedc_verify`)** with **zero Rust toolchain**:
 
 ```bash
 git clone https://github.com/ZedPL/zedc.git
@@ -151,9 +151,9 @@ readelf -l build/cross/app-x86_64-linux   # verify zero RWX PT_LOAD & non-exec G
 
 ---
 
-## 3. Running the Pure-Zed Selfhost Verification & Benchmark Suites (103 Modules)
+## 3. Running the Pure-Zed Selfhost Verification & Benchmark Suites (110 Modules)
 
-Zed ships a **15-part, 94-module pure-Zed verification suite** plus a **9-module selfhost benchmark suite** (103 modules total, `PortCaps = []`, zero Rust test harness) that every release artifact executes natively before publication:
+Zed ships a **15-part, 95-module pure-Zed verification suite** plus a **15-module selfhost benchmark suite** (110 modules total, `PortCaps = []`, zero Rust test harness) that every release artifact executes natively before publication:
 
 | Suite Directory | Modules | Focus Areas |
 | --- | ---: | --- |
@@ -171,10 +171,10 @@ Zed ships a **15-part, 94-module pure-Zed verification suite** plus a **9-module
 | `zed/tests/selfhost_suite_part12/` | 8 | Flat-vector tag completeness, SCC contification, byte-fast & LICM lowering, wavefront edges, symbolic unit calculus, low-float/sub-byte ints, 7-target CLI triples & negative controls |
 | `zed/tests/selfhost_suite_part13/` | 7 | Domain-guided arithmetic/congruence/e-graph laws, `Gamma` branch refinement & `Theta` LICM, boxed-int/match-skip & stack-fast workloads, archive/range regressions & fail-closed negative controls |
 | `zed/tests/selfhost_suite_part14/` | 6 | `FlatF64`/`Bytes` fast paths & `Theta` loop-builder preallocation, small-helper inlining & scalar tuple/record returns, algebraic/bitwise e-graph rule replay, arch/PE selfhost closure |
-| `zed/tests/selfhost_suite_part15/` | 6 | LSP JSON-RPC/hover/completion, `CanonFmt` & ZedDoc parity, agent query/edit & dirty-cone, package manifest & capability lattice, diagnostic spans & error recovery, design/wiki nomenclature audit |
-| `zed/tests/selfhost_bench_suite/` | 9 | Scaling & performance benchmarks (`b01`–`b08`, `zedc bench --dot-assign --size 64`) plus `b09_negative_controls.zed` (148 tests) |
+| `zed/tests/selfhost_suite_part15/` | 7 | LSP JSON-RPC/hover/completion, `CanonFmt` & ZedDoc parity, agent query/edit & dirty-cone, package manifest & capability lattice, diagnostic spans & error recovery, design/wiki nomenclature audit, and cross-function stateful fusion parity |
+| `zed/tests/selfhost_bench_suite/` | 15 | Scaling & performance benchmarks (`b01`–`b08`, `b10`–`b15`, `zedc bench --dot-assign --size 64`) plus `b09_negative_controls.zed` |
 
-Run all 103 pure-Zed verification and benchmark modules with strict warning denial and zero test caching:
+Run all 110 pure-Zed verification and benchmark modules with strict warning denial and zero test caching:
 
 ```bash
 ZEDC=./zedc-x86_64-linux
@@ -206,7 +206,7 @@ for dir in \
   done
   test "$matched" -gt 0 || { echo "ERROR: no .zed files found in $dir"; exit 1; }
 done
-for suite in zed/tests/selfhost_bench_suite/b0[1-8]_*.zed; do
+for suite in zed/tests/selfhost_bench_suite/b0[1-8]_*.zed zed/tests/selfhost_bench_suite/b1[0-5]_*.zed; do
   "$ZEDC" bench --dot-assign --size 64 "$suite"
 done
 echo "Passed all $ran pure-Zed selfhost verification and benchmark modules."
@@ -226,7 +226,7 @@ Compiled executables are **never** committed to Git history. Once the Rust boots
 | `zed0-v0.1` | Initial sealed self-hosted `stage2 == stage3` Wheeler-DDC compiler chain |
 
 ```bash
-# Single pinned genesis commit line (update this SHA line when cutting final `rust-bootstrap-v0.1`)
+# Pre-retirement placeholder SHA (update this single line when cutting the final `rust-bootstrap-v0.1` tag)
 RUST_BOOTSTRAP_SHA=96d04e55267b5d28ba0c5eeb716d9fdf40fb6660
 ```
 

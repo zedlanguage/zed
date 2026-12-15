@@ -205,7 +205,7 @@ Each `RewriteStep` carries a compact rule identifier (`RewriteRule`) and minimal
 
 ### 7.2 Independent Verification Boundary (`zed-verify`)
 
-**Normative:** `zed-verify` sits at Layer 3 (independent of peer Layer 3 crates) and depends **exclusively** on Layer 0/1/2 workspace crates `zed-ds`, `zed-hash`, `zed-intern`, `zed-num`, `zed-span`, and `zed-zir`. It must **never** depend on `zed-kernel`, `zed-domains`, `zed-opt`, `zed-stage`, `zed-check`, or `zed-codegen`.
+**Normative:** `zed-verify` sits at Layer 3 (independent of peer Layer 3 crates) and depends **exclusively** on Layer 0/1 workspace crates `zed-ds`, `zed-hash`, `zed-intern`, `zed-num`, `zed-span`, and `zed-zir`. It must **never** depend on `zed-kernel`, `zed-domains`, `zed-opt`, `zed-stage`, `zed-check`, or `zed-codegen`.
 
 1. `zed-verify` re-validates structural well-formedness of both input and output ZIR graphs (`validate_module`), checks exact contiguous hash chaining (`verify_hash_chain`), replays embedded 3-opcode Farkas / Gomory–Chvátal `LinearCert` steps in `O(|cert|)`, and checks each rule witness against the trusted rule kernel.
 2. Verification outputs an explicit evidence grade: `Grade::{Assumed, Checked, Proved, Axiom}`.

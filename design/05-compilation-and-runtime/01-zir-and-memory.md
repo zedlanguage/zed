@@ -96,7 +96,7 @@ ZIR progressively lowers across three well-defined internal dialects while keepi
 ### 1.9 Single-Pass Structural Validation and Legalization
 
 1. **Structural Validator (`zed-zir::validate_module`):** Runs iteratively in `O((V + E) log V)` time, verifying region ownership, intra-region acyclicity, lexical dominance of every value use, exact operand/result arity, valid `IdSpan` bounds, and well-formed state-token linearity.
-2. **Single-Pass Legalization:** Before target codegen, a single linear pass lowers any remaining dialect-specific or unsupported operations (e.g., wide integers, exact `Rat` calls, `f16`/`bf16` soft-float or native ops, target calling conventions, and constant-time masking) into target-legal Low ZIR. No multi-pass fixpoint lowering is required.
+2. **Single-Pass Legalization:** Before target codegen, a single linear pass lowers any remaining dialect-specific or unsupported operations (e.g., wide integers, exact `Rat` calls, the 15-format `FloatFormat` spectrum (`f128`..`f4e2m1`, `e8m0`) and sub-byte/ternary `IntWidth` family (`i1..i7`, `u1..u7`, `t1_58`) via native ops or deterministic software emulation, target calling conventions, and constant-time masking) into target-legal Low ZIR. No multi-pass fixpoint lowering is required.
 
 ### 1.10 Dominator-Based Tail-Lambda Contification (`zed-zir::contify`)
 
