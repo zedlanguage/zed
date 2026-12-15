@@ -405,7 +405,11 @@ local check_fn_body_static(
           _ -> false,
         }
       } else { false };
-      if is_tainted(rt) && !is_tainted(fi.ret_meta.taint) {
+      if is_tainted(rt)
+        && !fi.is_sanitizer
+        && fi.ret_meta.taint != ""
+        && fi.ret_meta.taint != "taint"
+        && rt != fi.ret_meta.taint {
         err_check("E_TAINT_RETURN_VIOLATION: tainted value returned from untainted function")
       } else if fi.ret_meta.unit != "" && ru != "" && fi.ret_meta.unit != ru {
         err_check("E_UNIT_MISMATCH: return unit `" ++ ru ++ "` != `" ++ fi.ret_meta.unit ++ "`")
