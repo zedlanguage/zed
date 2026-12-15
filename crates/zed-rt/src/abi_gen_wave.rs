@@ -23,6 +23,7 @@ pub use crate::abi_gen_wave_family::{
 };
 pub use crate::abi_gen_wave_tiled::{
     WavefrontTile2DCb, zed_rt_wavefront_tiled_2d_run, zed_rt_wavefront_tiled_edit_distance,
+    zed_rt_wavefront_tiled_edit_distance_i64,
 };
 
 /// C-ABI cell evaluation callback for wavefront hyperplane / 2D grid execution.
@@ -40,7 +41,7 @@ pub(crate) struct SyncEnvPtr(pub(crate) *const u8);
 
 #[expect(
     unsafe_code,
-    reason = "SyncEnvPtr carries a caller-guaranteed read-only immutable env buffer across scoped wavefront workers"
+    reason = "SyncEnvPtr shares a caller-guaranteed read-only env buffer across scoped workers"
 )]
 // SAFETY: `zed_rt_wavefront_*` joins all workers before returning, and `env_ptr`
 // is strictly read-only for the duration of the synchronous wave call.
@@ -48,7 +49,7 @@ unsafe impl Sync for SyncEnvPtr {}
 
 #[expect(
     unsafe_code,
-    reason = "SyncEnvPtr carries a caller-guaranteed read-only immutable env buffer across scoped wavefront workers"
+    reason = "SyncEnvPtr shares a caller-guaranteed read-only env buffer across scoped workers"
 )]
 // SAFETY: Read-only pointer valid across the scoped synchronous wavefront call.
 unsafe impl Send for SyncEnvPtr {}

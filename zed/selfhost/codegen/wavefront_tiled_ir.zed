@@ -1,7 +1,10 @@
 //! Pure SSA IR specification builders for `W7` `R x C` tiled 2D wavefront callbacks, inline serial ring-2
 //! fallback kernels, and automatic work-quantum dispatch wrappers.
 //!
-//! Mirrors: crates/zed-codegen/src/wavefront_tiled_ir.rs
+//! Mirrors: crates/zed-codegen/src/wavefront_tiled_ir.rs Mirrors:
+//! crates/zed-codegen/src/wavefront_tiled/o20_ir.rs
+
+import codegen.wavefront_tiled.{WavefrontElemKind, wavefront_elem_byte_size};
 
 import codegen.s3_core.clif_ir.{
   IrFunc,
@@ -154,4 +157,19 @@ build_wavefront_tile_2d_unswitched_cb_ir(symbol: Utf8String, unswitch_interior: 
     f1, _r = ir_emit1(f0, "wf_tile_2d_unswitched", #i64, [], 0, "r0>0&&c0>0");
     f1
   }
+}
+
+/// Emits the IR representation of `{symbol}_tile_cb` parameterized by [elem_kind] with 4x unroll.
+///
+/// ## Params
+/// - [symbol]: Base symbol prefix.
+/// - [elem_kind]: Sequence element representation (`#bytesU8` or `#denseI64`).
+///
+/// ## Returns
+/// Constructed [IrFunc] for the 4x-unrolled cache-resident tile kernel.
+build_wavefront_tile_2d_cb_ir_typed(symbol: Utf8String, elem_kind: WavefrontElemKind) -> IrFunc {
+  stride = wavefront_elem_byte_size(elem_kind);
+  f0 = ir_func_new(symbol ++ "_tile_cb", wavefront_tile_cb_sig());
+  f1, _r = ir_emit1(f0, "wf_tile_2d_cb_u4", #i64, [stride, 4], 0, "");
+  f1
 }

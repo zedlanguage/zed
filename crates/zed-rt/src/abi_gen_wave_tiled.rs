@@ -1,11 +1,11 @@
 //! Safe-delegating C-ABI (`extern "C"`) entrypoints for `R x C` anti-diagonal
-//! tiled 2D hyperplane wavefront execution and tiled Levenshtein edit distance (`W7`).
+//! tiled 2D hyperplane wavefront execution and tiled Levenshtein edit distance (`W7` / `O20`).
 
 use crate::abi::{slice_from_raw, slice_from_raw_mut};
 use crate::abi_gen_wave::{SyncEnvPtr, map_wavefront_result};
 use crate::wavefront::{
-    TileBounds, TileGridLayout, TileSpec, edit_distance_tiled, resolve_wavefront_workers,
-    wavefront_tiled_2d_run,
+    TileBounds, TileGridLayout, TileSpec, edit_distance_tiled, edit_distance_tiled_i64,
+    resolve_wavefront_workers, wavefront_tiled_2d_run,
 };
 
 /// C-ABI tile-level callback for `R x C` anti-diagonal tiled 2D wavefront execution.
@@ -171,7 +171,7 @@ unsafe fn opt_slice_mut<'a>(ptr: *mut i64, len: usize) -> Option<Option<&'a mut 
     }
 }
 
-/// Computes exact Levenshtein edit distance via `R x C` anti-diagonal tiled parallel
+/// Computes exact Levenshtein edit distance (`u8`) via `R x C` anti-diagonal tiled parallel
 /// wavefronts (`O(m + n)` frontier storage; zero-scheduler `O(min(m, n))` serial path
 /// below `65_536` cells or when `workers <= 1`).
 ///
@@ -203,4 +203,233 @@ pub unsafe extern "C" fn zed_rt_wavefront_tiled_edit_distance(
     };
     let tile = TileSpec::or_default(tile_r, tile_c);
     edit_distance_tiled(a, b, tile, workers).unwrap_or(-2)
+}
+
+/// Computes exact Levenshtein edit distance over dense unboxed `FlatI64` (`*const i64`)
+/// symbol sequences via `R x C` anti-diagonal tiled parallel wavefronts.
+///
+/// - `tile_r == 0` / `tile_c == 0` defaults to `256`.
+/// - `workers == 0` resolves via `ZED_THREADS` -> `ZED_RT_WORKERS` -> host `1..=16`.
+/// - Returns edit distance `>= 0`, or `-2` on invalid input.
+///
+/// # Safety
+/// Non-empty `(a_ptr, a_len)` and `(b_ptr, b_len)` must point to aligned readable `i64` slices.
+#[expect(
+    unsafe_code,
+    reason = "C-ABI dense FlatI64 tiled anti-diagonal wavefront edit-distance entrypoint"
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_wavefront_tiled_edit_distance_i64(
+    a_ptr: *const i64,
+    a_len: usize,
+    b_ptr: *const i64,
+    b_len: usize,
+    tile_r: usize,
+    tile_c: usize,
+    workers: usize,
+) -> i64 {
+    // SAFETY: Caller supplies valid aligned `i64` slices `(a_ptr, a_len)` and `(b_ptr, b_len)`.
+    let (Some(a), Some(b)) = (unsafe { slice_from_raw(a_ptr, a_len) }, unsafe {
+        slice_from_raw(b_ptr, b_len)
+    }) else {
+        return -2;
+    };
+    let tile = TileSpec::or_default(tile_r, tile_c);
+    edit_distance_tiled_i64(a, b, tile, workers).unwrap_or(-2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[expect(unsafe_code, reason = "test tile callback for C-ABI coverage")]
+    unsafe extern "C" fn ok_tile_cb(
+        r0: usize,
+        r1: usize,
+        c0: usize,
+        c1: usize,
+        row_buf: *mut i64,
+        left_in: *const i64,
+        right_out: *mut i64,
+        _env_ptr: *const u8,
+        _fail_cell_out: *mut usize,
+    ) -> i64 {
+        let w = c1 - c0;
+        let h = r1 - r0;
+        for k in 0..h {
+            // SAFETY: Test passes valid disjoint slices for tile bounds.
+            let left = unsafe { *left_in.add(k) };
+            // SAFETY: Valid `row_buf[0..=w]`.
+            unsafe { *row_buf = left };
+            for x in 1..=w {
+                // SAFETY: Valid `row_buf[x]`.
+                unsafe { *row_buf.add(x) = left + x as i64 };
+            }
+            if !right_out.is_null() {
+                // SAFETY: Valid `right_out[k]`.
+                unsafe { *right_out.add(k) = left + w as i64 };
+            }
+        }
+        -1
+    }
+
+    #[expect(unsafe_code, reason = "failing test tile callback for C-ABI coverage")]
+    unsafe extern "C" fn fail_tile_cb(
+        _r0: usize,
+        _r1: usize,
+        _c0: usize,
+        _c1: usize,
+        _row_buf: *mut i64,
+        _left_in: *const i64,
+        _right_out: *mut i64,
+        _env_ptr: *const u8,
+        fail_cell_out: *mut usize,
+    ) -> i64 {
+        if !fail_cell_out.is_null() {
+            // SAFETY: Local out pointer passed by `invoke_tile_cb`.
+            unsafe { *fail_cell_out = 42 };
+        }
+        5
+    }
+
+    #[test]
+    fn abi_tiled_edit_and_2d_run_cover_all_paths() {
+        let au = vec![0u8, 1, 2, 3, 1, 0, 2, 3];
+        let bu = vec![0u8, 2, 2, 1, 1, 0, 3, 3];
+        let ai: Vec<i64> = au.iter().copied().map(i64::from).collect();
+        let bi: Vec<i64> = bu.iter().copied().map(i64::from).collect();
+        #[expect(
+            unsafe_code,
+            reason = "exercising C-ABI tiled edit distance entrypoints"
+        )]
+        unsafe {
+            assert_eq!(
+                zed_rt_wavefront_tiled_edit_distance(std::ptr::null(), 4, bu.as_ptr(), 4, 0, 0, 1),
+                -2
+            );
+            let du = zed_rt_wavefront_tiled_edit_distance(
+                au.as_ptr(),
+                au.len(),
+                bu.as_ptr(),
+                bu.len(),
+                0,
+                0,
+                1,
+            );
+            assert_eq!(
+                zed_rt_wavefront_tiled_edit_distance_i64(
+                    std::ptr::null(),
+                    4,
+                    bi.as_ptr(),
+                    4,
+                    0,
+                    0,
+                    1
+                ),
+                -2
+            );
+            let di = zed_rt_wavefront_tiled_edit_distance_i64(
+                ai.as_ptr(),
+                ai.len(),
+                bi.as_ptr(),
+                bi.len(),
+                0,
+                0,
+                1,
+            );
+            assert_eq!(du, di);
+        }
+    }
+
+    #[test]
+    fn abi_tiled_2d_run_rejects_invalid_inputs() {
+        let top = vec![0i64; 16];
+        let left = vec![0i64; 16];
+        let (mut res, mut fw, mut fc) = (0i64, 0usize, 0usize);
+        let unaligned = std::ptr::without_provenance_mut::<i64>(1);
+        let cases = [
+            (4, 0, top.as_ptr(), std::ptr::null_mut()),
+            (usize::MAX, 4, top.as_ptr(), std::ptr::null_mut()),
+            (4, 4, std::ptr::null(), std::ptr::null_mut()),
+            (4, 4, top.as_ptr(), unaligned),
+        ];
+        #[expect(unsafe_code, reason = "exercising C-ABI tiled 2D error paths")]
+        unsafe {
+            for (m, tr, tp, lr) in cases {
+                assert_eq!(
+                    zed_rt_wavefront_tiled_2d_run(
+                        m,
+                        4,
+                        tr,
+                        4,
+                        tp,
+                        left.as_ptr(),
+                        lr,
+                        std::ptr::null_mut(),
+                        1,
+                        ok_tile_cb,
+                        std::ptr::null(),
+                        &raw mut res,
+                        &raw mut fw,
+                        &raw mut fc,
+                    ),
+                    -2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn abi_tiled_2d_run_parallel_and_failure_atom() {
+        #[expect(
+            unsafe_code,
+            reason = "exercising C-ABI tiled 2D parallel & fail paths"
+        )]
+        unsafe {
+            let top = vec![0i64; 261];
+            let left = vec![0i64; 261];
+            let (mut res, mut fw, mut fc) = (0i64, 0usize, 0usize);
+            // Parallel run with null optional out slices (hits HeartbeatScheduler + opt_slice_mut None).
+            assert_eq!(
+                zed_rt_wavefront_tiled_2d_run(
+                    260,
+                    260,
+                    64,
+                    64,
+                    top.as_ptr(),
+                    left.as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    2,
+                    ok_tile_cb,
+                    std::ptr::null(),
+                    &raw mut res,
+                    &raw mut fw,
+                    &raw mut fc
+                ),
+                -1
+            );
+            // Failing tile callback -> returns atom_id 5 and writes fail_cell_out = 42.
+            assert_eq!(
+                zed_rt_wavefront_tiled_2d_run(
+                    8,
+                    8,
+                    4,
+                    4,
+                    top.as_ptr(),
+                    left.as_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    1,
+                    fail_tile_cb,
+                    std::ptr::null(),
+                    &raw mut res,
+                    &raw mut fw,
+                    &raw mut fc
+                ),
+                5
+            );
+            assert_eq!(fc, 42);
+        }
+    }
 }
