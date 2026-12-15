@@ -214,14 +214,15 @@ local emit_elf_sym(buf: [int], name_off: int, info: int, shndx: int, val: int, s
 local elf_aarch64_rtype(kind: int) -> int = if kind == reloc_call26() then 283 else if kind
   == reloc_jump26() then 282 else if kind == reloc_page21() then 275 else 277;
 
-/// Builds the 52-byte ELF64 `.shstrtab` (`\0.text\0.rodata\0.rela.text\0.symtab\0.strtab\0.shstrtab\0`).
+/// Builds the 68-byte ELF64 `.shstrtab` including `.note.GNU-stack` at offset `52`.
 local elf_shstrtab() -> [int] {
   b0 = [0, 46, 116, 101, 120, 116, 0, 46, 114, 111, 100, 97, 116, 97, 0];
   b1 = append_i(b0, [46, 114, 101, 108, 97, 46, 116, 101, 120, 116, 0, 46, 115, 121, 109, 116, 97, 98, 0]);
-  append_i(b1, [46, 115, 116, 114, 116, 97, 98, 0, 46, 115, 104, 115, 116, 114, 116, 97, 98, 0])
+  b2 = append_i(b1, [46, 115, 116, 114, 116, 97, 98, 0, 46, 115, 104, 115, 116, 114, 116, 97, 98, 0]);
+  append_i(b2, [46, 110, 111, 116, 101, 46, 71, 78, 85, 45, 115, 116, 97, 99, 107, 0])
 }
 
-/// Appends all 7 ELF64 section headers (`.text`, `.rodata`, `.rela.text`, `.symtab`, `.strtab`, `.shstrtab`).
+/// Appends all 8 ELF64 section headers including non-executable `.note.GNU-stack`.
 local emit_elf_all_shdrs(
   b_sh: [int],
   code_len: int,
@@ -241,7 +242,8 @@ local emit_elf_all_shdrs(
   s3 = emit_elf_shdr(s2, 15, 4, 64, rela_off, rela_sz, 4, 1, 8, 24);
   s4 = emit_elf_shdr(s3, 26, 2, 0, sym_off, sym_sz, 5, 1, 8, 24);
   s5 = emit_elf_shdr(s4, 34, 3, 0, str_off, str_len, 0, 0, 1, 0);
-  emit_elf_shdr(s5, 42, 3, 0, shstr_off, shstr_len, 0, 0, 1, 0)
+  s6 = emit_elf_shdr(s5, 42, 3, 0, shstr_off, shstr_len, 0, 0, 1, 0);
+  emit_elf_shdr(s6, 52, 1, 0, shstr_off + shstr_len, 0, 0, 0, 1, 0)
 }
 
 /// Emits a relocatable ELF64 AArch64 `.o` (`EM_AARCH64 = 183`) with `.text`, `.rodata`, `.rela.text`,
@@ -295,7 +297,7 @@ arm64_emit_elf64(
   h0: [int] = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
   h1 = push_u32(push_u16(push_u16(h0, 1), 183), 1);
   h2 = push_u32(push_u64(push_u64(push_u64(h1, 0), 0), shdr_off), 0);
-  h3 = push_u16(push_u16(push_u16(push_u16(push_u16(push_u16(h2, 64), 0), 0), 64), 7), 6);
+  h3 = push_u16(push_u16(push_u16(push_u16(push_u16(push_u16(h2, 64), 0), 0), 64), 8), 6);
   b_ro = push_zeros(append_i(push_zeros(append_i(h3, code), text_pad), rodata), rodata_pad);
   b_rela = loop i {
     initial .out = b_ro;

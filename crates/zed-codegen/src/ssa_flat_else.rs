@@ -226,10 +226,10 @@ pub(crate) fn try_emit_fused_else_flat_op<M: Module>(
         opt: fl.mctx.opt,
         share: &fl.mctx.share,
     };
-    let Some((prefix, nid, kind)) = find_flat_body_tail_node(actx, body, outputs) else {
-        return Ok(None);
-    };
-    let Some(&out_repr) = out_reprs.first() else {
+    let (Some((prefix, nid, kind)), Some(&out_repr)) = (
+        find_flat_body_tail_node(actx, body, outputs),
+        out_reprs.first(),
+    ) else {
         return Ok(None);
     };
     if matches!(kind, FusedKind::Get | FusedKind::BytesGet)
@@ -474,6 +474,7 @@ pub(crate) fn try_emit_select_gamma<M: Module>(
         ValRepr::UnboxedI64 => SsaVal::I64(chosen),
         ValRepr::UnboxedF32 => SsaVal::F32(chosen),
         ValRepr::UnboxedF64 => SsaVal::F64(chosen),
+        ValRepr::NichedPtr(sentinel) => SsaVal::NichedPtr(chosen, sentinel),
         _ => SsaVal::Atom(chosen),
     }))
 }
