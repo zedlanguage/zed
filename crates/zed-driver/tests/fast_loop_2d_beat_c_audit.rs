@@ -863,6 +863,31 @@ plan_reject_shapes(a: [int], b: [int], n: int[2..=16]) -> int {
     + (r5[0] else #outOfBounds -> 0) + (r6[0] else #outOfBounds -> 0)
 }
 
+// Aliased stack-1D init_row: read init_row AFTER the 2D loop so Perceus retains it (rc == STACK_UNIQ_RC + 1).
+// Soundness requires the 2D fast path NOT to overwrite init_row in-place when aliased.
+aliased_init_row_2d(m: int[1..=16], n: int[2..=16]) -> int {
+  init = loop j {
+    initial .row: [int] = [];
+    while j <= n;
+    row' = row.push(j * 3 + 7);
+  }.row;
+  fin = loop i {
+    initial .row: [int] = init;
+    while i < m;
+    next = loop j {
+      initial .out: [int] = [i + 1];
+      while j < n;
+      d = row[j] else #outOfBounds -> 0;
+      u = row[j + 1] else #outOfBounds -> 0;
+      out' = out.push(d + u + 1);
+    };
+    row' = next.out;
+  }.row;
+  (init[0] else #outOfBounds -> -1)
+    + (init[n] else #outOfBounds -> -1)
+    + (fin[n] else #outOfBounds -> -1)
+}
+
 main() -> int {
   fa = make_f64_seq(12);
   fsum = f64_shift_1d(fa, 12, 0.5);
@@ -885,7 +910,8 @@ main() -> int {
   fl = fueled_sum(a, 6) else #fuelExhausted -> 0;
   ob = opt_budget_and_set(a, 6, 1, 2, 3, 4, 5, 6, 7, 8, 9);
   pr = plan_reject_shapes(a, b, 4);
-  sk + s_fast + s_slow + rej + fsum + m2 + mr + fl + ob + pr
+  al = aliased_init_row_2d(5, 8);
+  sk + s_fast + s_slow + rej + fsum + m2 + mr + fl + ob + pr + al
 }
 "#;
 

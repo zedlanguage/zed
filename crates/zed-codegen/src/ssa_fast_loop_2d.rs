@@ -163,11 +163,9 @@ fn emit_2d_preheader_check<M: Module>(
     let rcap = b.ins().uload32(mf, plan.row_init_ptr, FLAT_CAP_OFF);
     let rc_eq1 = b.ins().icmp_imm_s(IntCC::Equal, rc, 1);
     let rc_ok = if plan.row_init_stack_uniq {
-        let rc_stk = b.ins().icmp_imm_s(
-            IntCC::SignedGreaterThanOrEqual,
-            rc,
-            super::ssa_fast_loop_stack::STACK_UNIQ_RC >> 1,
-        );
+        let rc_stk =
+            b.ins()
+                .icmp_imm_s(IntCC::Equal, rc, super::ssa_fast_loop_stack::STACK_UNIQ_RC);
         b.ins().bor(rc_eq1, rc_stk)
     } else {
         rc_eq1
