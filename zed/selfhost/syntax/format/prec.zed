@@ -462,9 +462,16 @@ local ends_with_else_of(arena: AstArena, id: ExprId) -> bool = loop i {
   initial .hit = false;
   while !done;
   match arena_expr(arena, cur) {
-    #else(_) -> { done' = true; hit' = true; },
-    #lambda(lam) -> { cur' = lam.body; },
-    _ -> { done' = true; },
+    #else(_) -> {
+      done' = true;
+      hit' = true;
+    },
+    #lambda(lam) -> {
+      cur' = lam.body;
+    },
+    _ -> {
+      done' = true;
+    },
   };
 }.hit;
 
@@ -481,9 +488,7 @@ local ends_with_else_of(arena: AstArena, id: ExprId) -> bool = loop i {
 /// `prec_or()` when [item] ends with `else` before a parenthesized lambda, else `prec_lambda()`.
 comma_item_min_prec_of(arena: AstArena, item: ExprId, next: ExprId | #none) -> int = match next {
   #none -> prec_lambda(),
-  n -> if ends_with_else_of(arena, item) && starts_with_paren_lambda_of(arena, n) {
-    prec_or()
-  } else {
+  n -> if ends_with_else_of(arena, item) && starts_with_paren_lambda_of(arena, n) { prec_or() } else {
     prec_lambda()
   },
 };
