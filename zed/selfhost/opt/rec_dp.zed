@@ -1,7 +1,9 @@
 //! Naive recursion -> bottom-up affine-wavefront DP lowering (`Wave O22A`) in pure `DotAssign` Zed.
 //!
-//! Mirrors:
-//! crates/zed-opt/src/rec_dp/{mod,analyze,analyze_domain,guard,emit,lower_1d,lower_matrix,lower_nd}.rs
+//! Mirrors: crates/zed-opt/src/rec_dp/mod.rs, crates/zed-opt/src/rec_dp/analyze.rs Mirrors:
+//! crates/zed-opt/src/rec_dp/analyze_domain.rs, crates/zed-opt/src/rec_dp/guard.rs Mirrors:
+//! crates/zed-opt/src/rec_dp/emit.rs, crates/zed-opt/src/rec_dp/lower_1d.rs Mirrors:
+//! crates/zed-opt/src/rec_dp/lower_matrix.rs, crates/zed-opt/src/rec_dp/lower_nd.rs
 
 import opt.rec_dp_affine.{AffineWavefrontShape, solve_affine_wavefront};
 
@@ -25,7 +27,7 @@ import zir.ir.{
 
 import zir.validate.{validate_module};
 
-/// Maximum recursion dimensions (`6`), lag (`8`), and matrix lag (`4`).
+/// Maximum recursion dimensions (`6`).
 max_rec_dims() -> int = 6;
 
 /// Maximum recursion lag (`8`).
@@ -94,7 +96,6 @@ dim_range_meet(a: DimRange, b: DimRange) -> DimRange {
   DimRange(has_lo: a.has_lo || b.has_lo, lo:, has_hi: a.has_hi || b.has_hi, hi:)
 }
 
-/// Evaluates `x <op> c`.
 local eval_cmp_op(op: GuardCmpOp, x: int, c: int) -> bool = match op {
   #lt -> x < c,
   #le -> x <= c,
@@ -123,10 +124,8 @@ eval_guard(nodes: [GuardNode], root: int, q: [int]) -> bool = if nodes.len == 0 
   vals[upto] else #outOfBounds -> false
 };
 
-/// Safe integer list read with fallback `fb`.
 local at_i(xs: [int], i: int, fb: int) -> int = xs[i] else #outOfBounds -> fb;
 
-/// Safe 2D integer row read with fallback `[]`.
 local at_row(m: [[int]], i: int) -> [int] = m[i] else #outOfBounds -> [];
 
 /// One recursion index lowered to a DP loop axis (`DimPlan`).
@@ -148,10 +147,8 @@ struct RecDpPlan {
 /// Result returned by [rec_dp_module].
 struct RecDpResult { module: ZirModule, stats: RecDpStats, plans: [RecDpPlan] }
 
-/// Fail-closed rejection category (`Reject`).
 local type Reject = #special | #shape | #notRecursive | #params | #deps | #domain;
 
-/// Records one rejection in [RecDpStats].
 local record_reject(st: RecDpStats, r: Reject) -> RecDpStats = match r {
   #special -> st with { rejected_special = st.rejected_special + 1 },
   #shape -> st with { rejected_shape = st.rejected_shape + 1 },
@@ -192,7 +189,6 @@ rec_dp_prim_allowed(op: PrimOp) -> bool = match op {
   _ -> false,
 };
 
-/// Inspects a single node inside `scan_self_calls`, updating the region stack and call list.
 local scan_self_node(
   m: ZirModule,
   fid: FuncId,
@@ -343,20 +339,29 @@ local affine_arg(m: ZirModule, params: [ValueId], v: ValueId) -> #none | #some((
   }
 }
 
-/// Builds a validated `RecDpPlan` from per-call lag `rows`.
-local build_rec_dp_plan(fid: FuncId, body: RegionId, n_params: int, rows: [[int]]) -> #ok(RecDpPlan)
+local is_int_edge(m: ZirModule, v: ValueId) -> bool = match zir_edge_fact(m, v) {
+  #some(ef) -> match ef.ty { #int -> true, _ -> false },
+  #none -> false,
+};
+
+local build_rec_dp_plan(m: ZirModule, fid: FuncId, body: RegionId, params: [ValueId], rows: [[int]]) -> #ok(
+  RecDpPlan,
+)
   | #err(Reject) {
-  rec_pos = loop j {
+  rp_st = loop j {
     initial .ps: [int] = [];
-    while j < n_params;
+    initial .ok = true;
+    while j < params.len && ok;
     changed = loop ci {
       initial .hit = false;
       while ci < rows.len && !hit;
       hit' = at_i(at_row(rows, ci), j, 0) != 0;
     }.hit;
     ps' = if changed { ps.push(j) } else { ps };
-  }.ps;
-  if rec_pos.len == 0 || rec_pos.len > max_rec_dims() { #err(#params) } else {
+    ok' = !changed || is_int_edge(m, at_i(params, j, -1));
+  };
+  rec_pos = rp_st.ps;
+  if !rp_st.ok || rec_pos.len == 0 || rec_pos.len > max_rec_dims() { #err(#params) } else {
     deps = loop ci {
       initial .ds: [[int]] = [];
       while ci < rows.len;
@@ -370,11 +375,11 @@ local build_rec_dp_plan(fid: FuncId, body: RegionId, n_params: int, rows: [[int]
     match solve_affine_wavefront(rec_pos.len, deps) {
       #err(_) -> #err(#deps),
       #ok(shape) -> {
-        dst = loop ri {
+        ds_st = loop ri {
           initial .ds: [DimPlan] = [];
-          initial .ok = true;
-          while ri < rec_pos.len && ok;
-          ax = loop ci {
+          initial .dok = true;
+          while ri < rec_pos.len && dok;
+          st = loop ci {
             initial .mx = 0;
             initial .nn = true;
             initial .np = true;
@@ -385,28 +390,23 @@ local build_rec_dp_plan(fid: FuncId, body: RegionId, n_params: int, rows: [[int]
             nn' = nn && x >= 0;
             np' = np && x <= 0;
           };
-          if ax.nn && !ax.np {
-            ds' = ds.push(
-              DimPlan(param: at_i(rec_pos, ri, 0), sigma: 1, has_anchor: true, anchor: 0, max_lag: ax.mx),
-            );
-          } else if ax.np && !ax.nn {
-            ds' = ds.push(
-              DimPlan(param: at_i(rec_pos, ri, 0), sigma: -1, has_anchor: true, anchor: 0, max_lag: ax.mx),
-            );
-          } else {
-            ok' = false;
+          sig = if st.nn && !st.np { 1 } else if st.np && !st.nn { -1 } else { 0 };
+          ds' = if sig == 0 { ds } else {
+            ds.push(
+              DimPlan(param: at_i(rec_pos, ri, 0), sigma: sig, has_anchor: true, anchor: 0, max_lag: st.mx),
+            )
           };
+          dok' = sig != 0;
         };
-        if !dst.ok { #err(#deps) } else {
+        if !ds_st.dok { #err(#domain) } else {
           mode: DpMode = if rec_pos.len == 1 { #rolling } else { #slab };
-          #ok(RecDpPlan(func: fid, body:, deps:, dims: dst.ds, shape:, mode:))
+          #ok(RecDpPlan(func: fid, body:, deps:, dims: ds_st.ds, shape:, mode:))
         }
       },
     }
   }
 }
 
-/// Analyzes one function for recursive-to-DP eligibility (fail closed).
 local analyze_rec_dp_func(m: ZirModule, fid: FuncId) -> #ok(RecDpPlan) | #err(Reject) {
   if is_special_rec_dp_func(m, fid) { #err(#special) } else {
     match m.funcs[fid] {
@@ -415,13 +415,7 @@ local analyze_rec_dp_func(m: ZirModule, fid: FuncId) -> #ok(RecDpPlan) | #err(Re
         #outOfBounds -> #err(#shape),
         reg -> {
           res_int = reg.results.len == 1
-            && match reg.results[0] {
-              #outOfBounds -> false,
-              rv -> match zir_edge_fact(m, rv) {
-                #some(ef) -> match ef.ty { #int -> true, _ -> false },
-                #none -> false,
-              },
-            };
+            && match reg.results[0] { #outOfBounds -> false, rv -> is_int_edge(m, rv) };
           if !res_int { #err(#shape) } else {
             match scan_self_calls(m, fid, fdef.body) {
               #err(r) -> #err(r),
@@ -455,7 +449,7 @@ local analyze_rec_dp_func(m: ZirModule, fid: FuncId) -> #ok(RecDpPlan) | #err(Re
                   ok' = row_ok;
                 };
                 if !rows_st.ok { #err(#params) } else {
-                  build_rec_dp_plan(fid, fdef.body, reg.params.len, rows_st.rows)
+                  build_rec_dp_plan(m, fid, fdef.body, reg.params, rows_st.rows)
                 }
               },
             }

@@ -958,25 +958,36 @@ main() -> (int, int, int, int) {
         "tuple:(int:141,int:2,int:1,int:110)",
     )?;
 
-    let ds_graphs = r#"//! 4-way AOT parity for ds CSR DiGraph, TopoSort, Tarjan SCC, Dominators, and WTO.
-import ds.dom.{dom_compute, dom_dominates}; import ds.dom_frontier.{dom_frontiers};
+    let ds_topo_scc = r#"//! 4-way AOT parity for ds CSR DiGraph, TopoSort, and Tarjan SCC.
 import ds.graph.{digraph_from_edges}; import ds.id.{node_id}; import ds.scc.{tarjan_scc};
-import ds.topo.{topo_sort}; import ds.wto.{bourdoncle_wto, wto_flatten_all};
-/// Entry point exercising all ds graph algorithms.
-main() -> (int, int, int, int) {
+import ds.topo.{topo_sort};
+/// Entry point exercising ds TopoSort and Tarjan SCC.
+main() -> (int, int) {
     g = digraph_from_edges(5, [(node_id(0), node_id(1)), (node_id(1), node_id(2)), (node_id(2), node_id(1)), (node_id(2), node_id(3)), (node_id(3), node_id(4)), (node_id(0), node_id(3))]);
     cyc = match topo_sort(g) { #ok(_) -> 0, #cycle(c) -> c.len };
     scc = tarjan_scc(g);
-    dom_ok = match dom_compute(g, node_id(0)) { #capacityOverflow(_) -> 0, #nodeOutOfBounds(_, _) -> 0, d -> if dom_dominates(d, node_id(0), node_id(4)) && dom_frontiers(d, g).len == 5 then 1 else 0 };
-    wto_len = match bourdoncle_wto(g, node_id(0)) { #capacityOverflow(_) -> 0, #nodeOutOfBounds(_, _) -> 0, ws -> wto_flatten_all(ws).len };
-    (cyc, scc.components.len, dom_ok, wto_len)
+    (cyc, scc.components.len)
 }
 "#;
     verify_four_way_subsystem(
-        "ds_graphs_4way",
-        ds_graphs,
-        "tuple:(int:3,int:4,int:1,int:5)",
+        "ds_graphs_topo_scc_4way",
+        ds_topo_scc,
+        "tuple:(int:3,int:4)",
     )?;
+
+    let ds_dom_wto = r#"//! 4-way AOT parity for ds Dominators, Dominance Frontiers, and Bourdoncle WTO.
+import ds.dom.{dom_compute, dom_dominates}; import ds.dom_frontier.{dom_frontiers};
+import ds.graph.{digraph_from_edges}; import ds.id.{node_id};
+import ds.wto.{bourdoncle_wto, wto_flatten_all};
+/// Entry point exercising ds Dominators, Dominance Frontiers, and WTO.
+main() -> (int, int) {
+    g = digraph_from_edges(5, [(node_id(0), node_id(1)), (node_id(1), node_id(2)), (node_id(2), node_id(1)), (node_id(2), node_id(3)), (node_id(3), node_id(4)), (node_id(0), node_id(3))]);
+    dom_ok = match dom_compute(g, node_id(0)) { #capacityOverflow(_) -> 0, #nodeOutOfBounds(_, _) -> 0, d -> if dom_dominates(d, node_id(0), node_id(4)) && dom_frontiers(d, g).len == 5 then 1 else 0 };
+    wto_len = match bourdoncle_wto(g, node_id(0)) { #capacityOverflow(_) -> 0, #nodeOutOfBounds(_, _) -> 0, ws -> wto_flatten_all(ws).len };
+    (dom_ok, wto_len)
+}
+"#;
+    verify_four_way_subsystem("ds_graphs_dom_wto_4way", ds_dom_wto, "tuple:(int:1,int:5)")?;
 
     let intern_src = r#"//! 4-way AOT parity for full zed-intern including SymSpell SpellingIndex and SpellingScope.
 import intern.interner.{interner_intern, interner_new}; import intern.lib.{intern_self_smoke};

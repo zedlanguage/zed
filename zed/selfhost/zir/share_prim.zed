@@ -163,6 +163,7 @@ local prim_is_non_aliasing_query(op: PrimOp) -> bool = match op {
   #strFromBytes -> true,
   #castToF64 -> true,
   #castToF32 -> true,
+  #castFloatFormat -> true,
   #castF32ToStr -> true,
   #strCodepoints -> true,
   #strSplit -> true,

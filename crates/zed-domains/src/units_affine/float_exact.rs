@@ -118,6 +118,52 @@ pub fn cmp_float_scaled_f32(x: f32, p: &Int, y: f32, q: &Int) -> Option<Ordering
     Some(cmp_exact_decomposed(mx, ex, p, my, ey, q))
 }
 
+struct AffineSide<'a> {
+    is_inf: bool,
+    is_neg: bool,
+    scale: &'a Rat,
+    offset: &'a Rat,
+}
+
+impl AffineSide<'_> {
+    fn inf_class(&self) -> Option<i8> {
+        if !self.is_inf {
+            return Some(0);
+        }
+        if self.scale.is_zero() {
+            return None;
+        }
+        Some(if self.is_neg == self.scale.is_negative() {
+            1
+        } else {
+            -1
+        })
+    }
+}
+
+fn cmp_affine_fast(
+    lhs: &AffineSide<'_>,
+    rhs: &AffineSide<'_>,
+    raw_cmp: Option<Ordering>,
+) -> Option<Option<Ordering>> {
+    if lhs.is_inf || rhs.is_inf {
+        return Some(match (lhs.inf_class(), rhs.inf_class()) {
+            (Some(a), Some(b)) => Some(a.cmp(&b)),
+            _ => None,
+        });
+    }
+    if lhs.scale == rhs.scale && lhs.offset == rhs.offset {
+        return Some(if lhs.scale.is_zero() {
+            Some(Ordering::Equal)
+        } else if lhs.scale.is_negative() {
+            raw_cmp.map(Ordering::reverse)
+        } else {
+            raw_cmp
+        });
+    }
+    None
+}
+
 /// Exact comparison of affine readings `x * s1 + o1` vs `y * s2 + o2` on `f64` (`§4.10`).
 #[must_use]
 pub fn cmp_float_affine_f64(
@@ -131,8 +177,20 @@ pub fn cmp_float_affine_f64(
     if x.is_nan() || y.is_nan() {
         return None;
     }
-    if (s1 == s2 && o1 == o2) || x.is_infinite() || y.is_infinite() {
-        return x.partial_cmp(&y);
+    let lhs = AffineSide {
+        is_inf: x.is_infinite(),
+        is_neg: x.is_sign_negative(),
+        scale: s1,
+        offset: o1,
+    };
+    let rhs = AffineSide {
+        is_inf: y.is_infinite(),
+        is_neg: y.is_sign_negative(),
+        scale: s2,
+        offset: o2,
+    };
+    if let Some(res) = cmp_affine_fast(&lhs, &rhs, x.partial_cmp(&y)) {
+        return res;
     }
     let xr = f64_to_exact_rat(x);
     let yr = f64_to_exact_rat(y);
@@ -152,8 +210,20 @@ pub fn cmp_float_affine_f32(
     if x.is_nan() || y.is_nan() {
         return None;
     }
-    if (s1 == s2 && o1 == o2) || x.is_infinite() || y.is_infinite() {
-        return x.partial_cmp(&y);
+    let lhs = AffineSide {
+        is_inf: x.is_infinite(),
+        is_neg: x.is_sign_negative(),
+        scale: s1,
+        offset: o1,
+    };
+    let rhs = AffineSide {
+        is_inf: y.is_infinite(),
+        is_neg: y.is_sign_negative(),
+        scale: s2,
+        offset: o2,
+    };
+    if let Some(res) = cmp_affine_fast(&lhs, &rhs, x.partial_cmp(&y)) {
+        return res;
     }
     let xr = f32_to_exact_rat(x);
     let yr = f32_to_exact_rat(y);

@@ -231,7 +231,6 @@ import ir.{IR_ADD, IR_CONST_I64, IR_PARAM, IR_RET, IrFunc, RegAllocPlan, TY_I64}
 import superopt_peephole.{
   analyze_x64_superopt,
   try_lower_x64_superopt,
-  x64_superopt_roundtrip_check,
 };
 
 local mk_expired_add3_fn() -> IrFunc {
@@ -268,12 +267,11 @@ main() -> int {
     max_out_stack: 0,
     sub_rsp: 0,
   );
-  rt = x64_superopt_roundtrip_check();
   code = match try_lower_x64_superopt([], f, ra, ana, 4, IR_ADD, 2, 3, 0) {
     #noMatch -> [],
     bs -> bs,
   };
-  dec_ok = match decode_stream(code) {
+  match decode_stream(code) {
     #decodeError -> 0,
     insts -> {
       has_lea = loop k {
@@ -284,13 +282,21 @@ main() -> int {
       }.hit;
       if insts.len > 0 && !has_lea then 1 else 0
     },
-  };
-  rt * 10 + dec_ok
+  }
 }
 "#;
     let entry = tmp.0.join("harness.zed");
     fs::write(&entry, harness)?;
-    run_4way_workspace("x64_superopt_liveness", &entry, 71)?;
+    run_4way_workspace("x64_superopt_liveness", &entry, 1)?;
+
+    let rt_harness = r#"//! 4-way regression for Wave O5-A x64_full superopt roundtrip check.
+import superopt_peephole.{x64_superopt_roundtrip_check};
+
+main() -> int = x64_superopt_roundtrip_check();
+"#;
+    let rt_entry = tmp.0.join("rt_harness.zed");
+    fs::write(&rt_entry, rt_harness)?;
+    run_4way_workspace("x64_superopt_roundtrip", &rt_entry, 7)?;
 
     // Also verify full 4-way kernel vs Pre-PE JIT vs Post-PE JIT vs AOT ELF differential on
     // a 3-field struct allocation kernel (exact reproducer for `file_id_new` decode failure).

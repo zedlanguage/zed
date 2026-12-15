@@ -9,7 +9,10 @@ use crate::error::ZirError;
 use crate::ir::{ValueId, ZirModule, checked_u32};
 use crate::keypath::{KeyPath, KeyStep, ValueKeyPath};
 use crate::par_fork::{DagChunkMeta, DagSchedulePlan, ParForkPlan};
+use zed_intern::Interner;
+
 use crate::patch_dynamic::DynamicPatchSpec;
+use crate::patch_hash::compute_patch_plan_digest;
 use crate::remap::NodeRemapInfo;
 
 use super::tables::RemapTables;
@@ -241,6 +244,7 @@ fn remap_patch_plans(
                 if let Some(new_spec) = remap_dynamic_patch("patch_plan", index, spec, maps)? {
                     let mut cloned = plan.clone();
                     cloned.dynamic_delta = Some(new_spec);
+                    cloned.digest = compute_patch_plan_digest(&cloned, &Interner::new());
                     shaken.patch_plans.push(cloned);
                 }
             }
@@ -261,6 +265,8 @@ fn remap_splice_plans(
                 if let Some(new_spec) = remap_dynamic_patch("splice_plan", index, spec, maps)? {
                     let mut cloned = plan.clone();
                     cloned.inner.dynamic_delta = Some(new_spec);
+                    cloned.inner.digest =
+                        compute_patch_plan_digest(&cloned.inner, &Interner::new());
                     shaken.splice_plans.push(cloned);
                 }
             }
