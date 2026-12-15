@@ -1,10 +1,52 @@
 //! Opcode-level 1-bit `#secret` constant-time taint transfer rules for Wasm 2.0, WasmGC, Bulk-Memory, and
 //! SIMD128 (`PortCaps = []`).
 
+import consts.{
+  WASM_OP_DROP,
+  WASM_OP_GLOBAL_GET,
+  WASM_OP_GLOBAL_SET,
+  WASM_OP_I32_CONST,
+  WASM_OP_I32_STORE,
+  WASM_OP_I64_CONST,
+  WASM_OP_LOCAL_GET,
+  WASM_OP_LOCAL_TEE,
+  WASM_OP_MEMORY_GROW,
+  WASM_OP_MEMORY_SIZE,
+  WASM_OP_SELECT,
+};
+
 import leb128.{decode_sleb32, decode_sleb64, decode_uleb32, get_byte, set_byte};
+
+import opcodes_ext.{
+  GC_OP_ARRAY_GET,
+  GC_OP_ARRAY_LEN,
+  GC_OP_ARRAY_NEW_DEFAULT,
+  GC_OP_ARRAY_SET,
+  GC_OP_REF_CAST,
+  GC_OP_STRUCT_GET,
+  GC_OP_STRUCT_NEW,
+  GC_OP_STRUCT_NEW_DEFAULT,
+  GC_OP_STRUCT_SET,
+  MISC_OP_MEMORY_COPY,
+  MISC_OP_MEMORY_FILL,
+  SIMD_OP_I32X4_EXTRACT,
+  SIMD_OP_I8X16_SHR_U,
+  SIMD_OP_I8X16_SHUFFLE,
+  SIMD_OP_I8X16_SWIZZLE,
+  SIMD_OP_V128_CONST,
+  SIMD_OP_V128_LOAD,
+  SIMD_OP_V128_STORE,
+  wasm_op_is_ct_div,
+  wasm_op_is_ct_fp,
+  wasm_op_is_ct_shift,
+  wasm_op_is_ct_unary,
+  wasm_op_is_fp_mem,
+  wasm_op_is_mem_access,
+};
 
 import validate_mod_types.{WasmModMeta, ty_fld};
 
+/// Constant-time taint tracking state for one Wasm function body.
 struct CtBodySt {
   ok: bool,
   pos: int,
@@ -24,13 +66,16 @@ struct CtBodySt {
   fd: int,
 }
 
+/// Marks constant-time validation state [st] as failed.
 fail_ct(st: CtBodySt) -> CtBodySt = st with { ok = false };
 
+/// Pushes 1-bit secret taint [t] onto the constant-time operand stack.
 ct_push(st: CtBodySt, t: int) -> CtBodySt = if !st.ok { st } else {
   ns = if st.sp < st.stk.len then set_byte(st.stk, st.sp, t) else st.stk.push(t);
   st with { stk = ns, sp = st.sp + 1 }
 };
 
+/// Pops one 1-bit secret taint from the constant-time operand stack.
 ct_pop(st: CtBodySt) -> (CtBodySt, int) = if !st.ok { (st, 0) } else {
   h = get_byte(st.fh, st.fd, 0);
   if st.sp > h { (st with { sp = st.sp - 1 }, get_byte(st.stk, st.sp - 1, 0)) } else if get_byte(
@@ -41,6 +86,7 @@ ct_pop(st: CtBodySt) -> (CtBodySt, int) = if !st.ok { (st, 0) } else {
     != 0 { (st, 0) } else { (fail_ct(st), 0) }
 };
 
+/// Marks the current constant-time control frame unreachable.
 ct_unr(st: CtBodySt) -> CtBodySt = st with { sp = get_byte(st.fh, st.fd, 0), fu = set_byte(st.fu, st.fd, 1) };
 
 local ct_set_loc(st: CtBodySt, idx: int, t: int, mono: bool) -> CtBodySt {
@@ -55,14 +101,15 @@ local ct_set_glob(st: CtBodySt, idx: int, t: int) -> CtBodySt {
   st with { glob = set_byte(st.glob, idx, nv), tver = st.tver + (if nv != prev then 1 else 0) }
 }
 
+/// Applies constant-time taint rules for `0xFC` bulk-memory ops (`memory.copy`, `memory.fill`).
 step_ct_bulk_mem(bytes: [int], p: int, st: CtBodySt) -> CtBodySt = match decode_uleb32(bytes, p) {
   #lebDecodeError -> fail_ct(st),
-  sd -> if sd.value == 10 {
+  sd -> if sd.value == MISC_OP_MEMORY_COPY {
     (s1, nt) = ct_pop(st with { pos = sd.next_pos + 2 });
     (s2, srct) = ct_pop(s1);
     (s3, dstt) = ct_pop(s2);
     if nt != 0 || srct != 0 || dstt != 0 then fail_ct(s3) else s3
-  } else if sd.value == 11 {
+  } else if sd.value == MISC_OP_MEMORY_FILL {
     (s1, nt) = ct_pop(st with { pos = sd.next_pos + 1 });
     (s2, vt) = ct_pop(s1);
     (s3, dstt) = ct_pop(s2);
@@ -73,36 +120,41 @@ step_ct_bulk_mem(bytes: [int], p: int, st: CtBodySt) -> CtBodySt = match decode_
   } else { fail_ct(st) },
 };
 
+/// Applies constant-time taint rules for variable, memory, and constant opcodes.
 step_ct_var_mem(bytes: [int], op: int, p: int, st: CtBodySt) -> CtBodySt {
-  if op == 26 { ct_pop(st with { pos = p })[0] } else if op == 27 {
+  if op == WASM_OP_DROP { ct_pop(st with { pos = p })[0] } else if op == WASM_OP_SELECT {
     (s1, tc) = ct_pop(st with { pos = p });
     (s2, t2) = ct_pop(s1);
     (s3, t1) = ct_pop(s2);
     ct_push(s3, bitOr(tc, bitOr(t1, t2)))
-  } else if op >= 32 && op <= 34 {
+  } else if op >= WASM_OP_LOCAL_GET && op <= WASM_OP_LOCAL_TEE {
     match decode_uleb32(bytes, p) {
       #lebDecodeError -> fail_ct(st),
-      ld -> if op == 32 { ct_push(st with { pos = ld.next_pos }, get_byte(st.loc, ld.value, 0)) } else {
+      ld -> if op == WASM_OP_LOCAL_GET {
+        ct_push(st with { pos = ld.next_pos }, get_byte(st.loc, ld.value, 0))
+      } else {
         (s1, tv) = ct_pop(st with { pos = ld.next_pos });
         s2 = ct_set_loc(s1, ld.value, tv, s1.fd > 0);
-        if op == 34 then ct_push(s2, get_byte(s2.loc, ld.value, 0)) else s2
+        if op == WASM_OP_LOCAL_TEE then ct_push(s2, get_byte(s2.loc, ld.value, 0)) else s2
       },
     }
-  } else if op == 35 || op == 36 {
+  } else if op == WASM_OP_GLOBAL_GET || op == WASM_OP_GLOBAL_SET {
     match decode_uleb32(bytes, p) {
       #lebDecodeError -> fail_ct(st),
-      gd -> if op == 35 { ct_push(st with { pos = gd.next_pos }, get_byte(st.glob, gd.value, 0)) } else {
+      gd -> if op == WASM_OP_GLOBAL_GET {
+        ct_push(st with { pos = gd.next_pos }, get_byte(st.glob, gd.value, 0))
+      } else {
         (s1, tv) = ct_pop(st with { pos = gd.next_pos });
         ct_set_glob(s1, gd.value, tv)
       },
     }
-  } else if op is int[40..=62] {
-    if op is int[42..=43, 56..=57] { fail_ct(st) } else {
+  } else if wasm_op_is_mem_access(op) {
+    if wasm_op_is_fp_mem(op) { fail_ct(st) } else {
       match decode_uleb32(bytes, p) {
         #lebDecodeError -> fail_ct(st),
         al -> match decode_uleb32(bytes, al.next_pos) {
           #lebDecodeError -> fail_ct(st),
-          of -> if op >= 54 {
+          of -> if op >= WASM_OP_I32_STORE {
             (s1, vt) = ct_pop(st with { pos = of.next_pos });
             (s2, at) = ct_pop(s1);
             if at != 0 { fail_ct(s2) } else {
@@ -116,15 +168,16 @@ step_ct_var_mem(bytes: [int], op: int, p: int, st: CtBodySt) -> CtBodySt {
         },
       }
     }
-  } else if op == 63 { ct_push(st with { pos = p + 1 }, 0) } else if op == 64 {
+  } else if op == WASM_OP_MEMORY_SIZE { ct_push(st with { pos = p + 1 }, 0) } else if op
+    == WASM_OP_MEMORY_GROW {
     (s1, nt) = ct_pop(st with { pos = p + 1 });
     if nt != 0 then fail_ct(s1) else ct_push(s1, 0)
-  } else if op == 65 {
+  } else if op == WASM_OP_I32_CONST {
     match decode_sleb32(bytes, p) {
       #lebDecodeError -> fail_ct(st),
       d -> ct_push(st with { pos = d.next_pos }, 0),
     }
-  } else if op == 66 {
+  } else if op == WASM_OP_I64_CONST {
     match decode_sleb64(bytes, p) {
       #lebDecodeError -> fail_ct(st),
       d -> ct_push(st with { pos = d.next_pos }, 0),
@@ -132,11 +185,12 @@ step_ct_var_mem(bytes: [int], op: int, p: int, st: CtBodySt) -> CtBodySt {
   } else { fail_ct(st) }
 }
 
+/// Applies constant-time taint rules for scalar numeric and conversion opcodes.
 step_ct_num(op: int, p: int, st: CtBodySt) -> CtBodySt {
-  is_div = op is int[109..=112, 127..=130];
-  is_fp = op is int[91..=102, 139..=166, 168..=171, 174..=191];
-  is_sh = op is int[116..=120, 134..=138];
-  is_un = op is int[69, 80, 103..=105, 121..=123, 167, 172..=173, 192..];
+  is_div = wasm_op_is_ct_div(op);
+  is_fp = wasm_op_is_ct_fp(op);
+  is_sh = wasm_op_is_ct_shift(op);
+  is_un = wasm_op_is_ct_unary(op);
   if is_div || is_fp { fail_ct(st) } else if is_un {
     (s1, t0) = ct_pop(st with { pos = p });
     ct_push(s1, t0)
@@ -153,7 +207,7 @@ local step_ct_gc_arr(bytes: [int], sub: int, q: int, st: CtBodySt) -> CtBodySt =
   q,
 ) {
   #lebDecodeError -> fail_ct(st),
-  td -> if sub == 14 {
+  td -> if sub == GC_OP_ARRAY_SET {
     (s1, vt) = ct_pop(st with { pos = td.next_pos });
     (s2, it) = ct_pop(s1);
     (s3, rt) = ct_pop(s2);
@@ -161,13 +215,13 @@ local step_ct_gc_arr(bytes: [int], sub: int, q: int, st: CtBodySt) -> CtBodySt =
       nm = s3.mem_sec || vt != 0;
       s3 with { mem_sec = nm, tver = s3.tver + (if nm && !s3.mem_sec then 1 else 0) }
     }
-  } else if sub >= 11 {
+  } else if sub >= GC_OP_ARRAY_GET {
     (s1, it) = ct_pop(st with { pos = td.next_pos });
     (s2, rt) = ct_pop(s1);
     if it != 0 || rt != 0 then fail_ct(s2) else ct_push(s2, if s2.mem_sec then 1 else 0)
   } else {
     (s1, lt) = ct_pop(st with { pos = td.next_pos });
-    if lt != 0 { fail_ct(s1) } else if sub == 7 { ct_push(s1, 0) } else {
+    if lt != 0 { fail_ct(s1) } else if sub == GC_OP_ARRAY_NEW_DEFAULT { ct_push(s1, 0) } else {
       (s2, vt) = ct_pop(s1);
       nm = s2.mem_sec || vt != 0;
       ct_push(s2 with { mem_sec = nm, tver = s2.tver + (if nm && !s2.mem_sec then 1 else 0) }, 0)
@@ -175,12 +229,13 @@ local step_ct_gc_arr(bytes: [int], sub: int, q: int, st: CtBodySt) -> CtBodySt =
   },
 };
 
+/// Applies constant-time taint rules for `0xFB` WasmGC opcodes.
 step_ct_gc(bytes: [int], p: int, st: CtBodySt, m: WasmModMeta) -> CtBodySt = match decode_uleb32(bytes, p) {
   #lebDecodeError -> fail_ct(st),
   gd -> {
     sub = gd.value;
     q = gd.next_pos;
-    if sub is int[6..=7, 11..=14] { step_ct_gc_arr(bytes, sub, q, st) } else if sub == 15 {
+    if sub is int[6..=7, 11..=14] { step_ct_gc_arr(bytes, sub, q, st) } else if sub == GC_OP_ARRAY_LEN {
       (s1, rt) = ct_pop(st with { pos = q });
       if rt != 0 then fail_ct(s1) else ct_push(s1, 0)
     } else if sub is int[28..=30] {
@@ -190,7 +245,8 @@ step_ct_gc(bytes: [int], p: int, st: CtBodySt, m: WasmModMeta) -> CtBodySt = mat
       match decode_uleb32(bytes, q) {
         #lebDecodeError -> fail_ct(st),
         td -> {
-          npops = if sub == 0 then ty_fld(m, td.value, 2, 0) else if sub == 1 then 0 else 1;
+          npops = if sub == GC_OP_STRUCT_NEW then ty_fld(m, td.value, 2, 0) else if sub
+            == GC_OP_STRUCT_NEW_DEFAULT then 0 else 1;
           spop = loop k {
             initial .cur = st with { pos = td.next_pos };
             initial .at = 0;
@@ -199,7 +255,7 @@ step_ct_gc(bytes: [int], p: int, st: CtBodySt, m: WasmModMeta) -> CtBodySt = mat
             cur' = ns;
             at' = bitOr(at, t);
           };
-          if sub == 22 && spop.at != 0 { fail_ct(spop.cur) } else if sub == 0 {
+          if sub == GC_OP_REF_CAST && spop.at != 0 { fail_ct(spop.cur) } else if sub == GC_OP_STRUCT_NEW {
             nm = spop.cur.mem_sec || spop.at != 0;
             s3 = spop.cur with {
               mem_sec = nm,
@@ -209,12 +265,12 @@ step_ct_gc(bytes: [int], p: int, st: CtBodySt, m: WasmModMeta) -> CtBodySt = mat
           } else { ct_push(spop.cur, spop.at) }
         },
       }
-    } else if sub >= 2 && sub <= 5 {
+    } else if sub >= GC_OP_STRUCT_GET && sub <= GC_OP_STRUCT_SET {
       match decode_uleb32(bytes, q) {
         #lebDecodeError -> fail_ct(st),
         td -> match decode_uleb32(bytes, td.next_pos) {
           #lebDecodeError -> fail_ct(st),
-          fd -> if sub <= 4 {
+          fd -> if sub < GC_OP_STRUCT_SET {
             (s1, rt) = ct_pop(st with { pos = fd.next_pos });
             if rt != 0 then fail_ct(s1) else ct_push(s1, if s1.mem_sec then 1 else 0)
           } else {
@@ -231,17 +287,19 @@ step_ct_gc(bytes: [int], p: int, st: CtBodySt, m: WasmModMeta) -> CtBodySt = mat
   },
 };
 
+/// Applies constant-time taint rules for `0xFD` SIMD128 opcodes.
 step_ct_simd(bytes: [int], p: int, st: CtBodySt) -> CtBodySt = match decode_uleb32(bytes, p) {
   #lebDecodeError -> fail_ct(st),
   sd -> {
     sub = sd.value;
     q = sd.next_pos;
-    if sub is int[20, 33..=34, 239..=243] { fail_ct(st) } else if sub == 0 || sub == 11 {
+    if sub is int[20, 33..=34, 239..=243] { fail_ct(st) } else if sub == SIMD_OP_V128_LOAD
+      || sub == SIMD_OP_V128_STORE {
       match decode_uleb32(bytes, q) {
         #lebDecodeError -> fail_ct(st),
         al -> match decode_uleb32(bytes, al.next_pos) {
           #lebDecodeError -> fail_ct(st),
-          of -> if sub == 11 {
+          of -> if sub == SIMD_OP_V128_STORE {
             (s1, vt) = ct_pop(st with { pos = of.next_pos });
             (s2, at) = ct_pop(s1);
             if at != 0 { fail_ct(s2) } else {
@@ -254,11 +312,12 @@ step_ct_simd(bytes: [int], p: int, st: CtBodySt) -> CtBodySt = match decode_uleb
           },
         },
       }
-    } else if sub == 12 { ct_push(st with { pos = q + 16 }, 0) } else if sub == 13 {
+    } else if sub == SIMD_OP_V128_CONST { ct_push(st with { pos = q + 16 }, 0) } else if sub
+      == SIMD_OP_I8X16_SHUFFLE {
       (s1, t1) = ct_pop(st with { pos = q + 16 });
       (s2, t0) = ct_pop(s1);
       ct_push(s2, bitOr(t0, t1))
-    } else if sub == 14 || sub == 109 {
+    } else if sub == SIMD_OP_I8X16_SWIZZLE || sub == SIMD_OP_I8X16_SHR_U {
       (s1, t1) = ct_pop(st with { pos = q });
       (s2, t0) = ct_pop(s1);
       if t1 != 0 then fail_ct(s2) else ct_push(s2, t0)
@@ -269,7 +328,7 @@ step_ct_simd(bytes: [int], p: int, st: CtBodySt) -> CtBodySt = match decode_uleb
     } else if sub is int[15, 135..=136] {
       (s1, t0) = ct_pop(st with { pos = q });
       ct_push(s1, t0)
-    } else if sub == 27 {
+    } else if sub == SIMD_OP_I32X4_EXTRACT {
       (s1, t0) = ct_pop(st with { pos = q + 1 });
       ct_push(s1, t0)
     } else { fail_ct(st) }

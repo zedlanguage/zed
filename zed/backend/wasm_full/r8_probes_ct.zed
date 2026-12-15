@@ -1,0 +1,354 @@
+//! Round-8 `@cryptosafe` constant-time exploit probe helpers for `zed/backend/wasm_full/` (`PortCaps = []`).
+
+import consts.{
+  WASM_ALIGN_4,
+  WASM_BLOCK_VOID,
+  WASM_MUT_CONST,
+  WASM_MUT_VAR,
+  WASM_OP_BLOCK,
+  WASM_OP_BR_IF,
+  WASM_OP_CALL,
+  WASM_OP_DROP,
+  WASM_OP_ELSE,
+  WASM_OP_END,
+  WASM_OP_F64_ADD,
+  WASM_OP_GLOBAL_GET,
+  WASM_OP_GLOBAL_SET,
+  WASM_OP_I32_CONST,
+  WASM_OP_I32_LOAD,
+  WASM_OP_I64_DIV_U,
+  WASM_OP_I64_REM_S,
+  WASM_OP_IF,
+  WASM_OP_LOCAL_GET,
+  WASM_OP_LOCAL_SET,
+  WASM_OP_LOCAL_TEE,
+  WASM_OP_LOOP,
+  WASM_OP_PREFIX_GC,
+  WASM_OP_PREFIX_MISC,
+  WASM_OP_SELECT,
+  WASM_PACKED_I8,
+  WASM_TY_ARRAY,
+  WASM_TY_FUNC,
+  WASM_TY_STRUCT,
+  WASM_VAL_ANYREF,
+  WASM_VAL_I32,
+};
+
+import opcodes_ext.{
+  GC_OP_ARRAY_NEW_DEFAULT,
+  GC_OP_REF_CAST,
+  GC_OP_STRUCT_GET,
+  GC_OP_STRUCT_NEW,
+  MISC_OP_MEMORY_COPY,
+  MISC_OP_MEMORY_FILL,
+};
+
+import leb128.{append_bytes};
+
+import sections.{
+  VAL_F64,
+  VAL_I32,
+  VAL_I64,
+  emit_code_section,
+  emit_function_section,
+  emit_global_section,
+  emit_memory_section,
+  emit_type_section,
+  encode_code_body,
+  encode_func_type,
+  encode_i32_global,
+  validate_core_module,
+  wasm_core_header,
+};
+
+import validate_ct.{verify_wasm_module_ct};
+
+local mk_ct_mod(params: [int], res: [int], body: [int], with_mem: bool, with_glob: bool) -> [int] {
+  s_ty = emit_type_section(1, encode_func_type(params, res));
+  s_fn = emit_function_section([0]);
+  s_me = if with_mem then emit_memory_section(1, 1) else [];
+  s_gl = if with_glob then emit_global_section(1, encode_i32_global(true, 0)) else [];
+  s_cd = emit_code_section(1, encode_code_body(body));
+  m0 = append_bytes(append_bytes(wasm_core_header(), s_ty), s_fn);
+  append_bytes(append_bytes(append_bytes(m0, s_me), s_gl), s_cd)
+}
+
+local mod_rej(bytes: [int]) -> bool = match validate_core_module(bytes) {
+  (#wasmBadHeader | #wasmBadSection | #wasmBadOrder | #wasmTruncated | #wasmFuncCodeMismatch) -> true,
+  _ -> false,
+};
+
+local ct_rej(bytes: [int], mask: int) -> bool = match verify_wasm_module_ct(bytes, mask) {
+  #cryptosafeViolation -> true,
+  _ -> false,
+};
+
+/// Probes 0..=2 of the low `@cryptosafe` bitmask (`if/else`, `if (result)`, `block+br_if`).
+local verify_r8_ct_lo_a() -> int {
+  lg = WASM_OP_LOCAL_GET;
+  ls = WASM_OP_LOCAL_SET;
+  ic = WASM_OP_I32_CONST;
+  ld = WASM_OP_I32_LOAD;
+  al = WASM_ALIGN_4;
+  en = WASM_OP_END;
+  m0 = mk_ct_mod(
+    [VAL_I32(), VAL_I32()],
+    [VAL_I32()],
+    [
+      1,
+      1,
+      WASM_VAL_I32,
+      lg,
+      1,
+      WASM_OP_IF,
+      WASM_BLOCK_VOID,
+      lg,
+      0,
+      ls,
+      2,
+      WASM_OP_ELSE,
+      ic,
+      0,
+      ls,
+      2,
+      en,
+      lg,
+      2,
+      ld,
+      al,
+      0,
+      en,
+    ],
+    true,
+    false,
+  );
+  m1 = mk_ct_mod(
+    [VAL_I32(), VAL_I32()],
+    [VAL_I32()],
+    [0, lg, 1, WASM_OP_IF, WASM_VAL_I32, lg, 0, WASM_OP_ELSE, ic, 0, en, ld, al, 0, en],
+    true,
+    false,
+  );
+  m2 = mk_ct_mod(
+    [VAL_I32(), VAL_I32()],
+    [VAL_I32()],
+    [0, WASM_OP_BLOCK, WASM_VAL_I32, lg, 0, lg, 1, WASM_OP_BR_IF, 0, WASM_OP_DROP, ic, 0, en, ld, al, 0, en],
+    true,
+    false,
+  );
+  (if ct_rej(m0, 1) then 1 else 0) + (if ct_rej(m1, 1) then 2 else 0) + (if ct_rej(m2, 1) then 4 else 0)
+}
+
+/// Probes 3..=6 of the low `@cryptosafe` bitmask (`local.tee`, `select`, 2-hop loop, `call`+global).
+local verify_r8_ct_lo_b() -> int {
+  lg = WASM_OP_LOCAL_GET;
+  ls = WASM_OP_LOCAL_SET;
+  ic = WASM_OP_I32_CONST;
+  ld = WASM_OP_I32_LOAD;
+  al = WASM_ALIGN_4;
+  en = WASM_OP_END;
+  m3 = mk_ct_mod(
+    [VAL_I32()],
+    [VAL_I32()],
+    [1, 1, WASM_VAL_I32, lg, 0, WASM_OP_LOCAL_TEE, 1, ld, al, 0, en],
+    true,
+    false,
+  );
+  m4 = mk_ct_mod(
+    [VAL_I32()],
+    [VAL_I32()],
+    [0, ic, 0, ic, 4, lg, 0, WASM_OP_SELECT, ld, al, 0, en],
+    true,
+    false,
+  );
+  m5 = mk_ct_mod(
+    [VAL_I32(), VAL_I32()],
+    [],
+    [
+      1,
+      2,
+      WASM_VAL_I32,
+      WASM_OP_LOOP,
+      WASM_BLOCK_VOID,
+      lg,
+      3,
+      ld,
+      al,
+      0,
+      WASM_OP_DROP,
+      lg,
+      2,
+      ls,
+      3,
+      lg,
+      0,
+      ls,
+      2,
+      lg,
+      1,
+      WASM_OP_BR_IF,
+      0,
+      en,
+      en,
+    ],
+    true,
+    false,
+  );
+  c6_ty = emit_type_section(1, encode_func_type([VAL_I32()], [VAL_I32()]));
+  c6_fn = emit_function_section([0, 0]);
+  c6_me = emit_memory_section(1, 1);
+  c6_gl = emit_global_section(1, encode_i32_global(true, 0));
+  c6_b0 = encode_code_body([0, lg, 0, WASM_OP_GLOBAL_SET, 0, ic, 0, en]);
+  c6_b1 = encode_code_body([0, lg, 0, WASM_OP_CALL, 0, WASM_OP_DROP, WASM_OP_GLOBAL_GET, 0, ld, al, 0, en]);
+  m6 = append_bytes(
+    append_bytes(append_bytes(append_bytes(append_bytes(wasm_core_header(), c6_ty), c6_fn), c6_me), c6_gl),
+    emit_code_section(2, append_bytes(c6_b0, c6_b1)),
+  );
+  (if ct_rej(m3, 1) then 8 else 0)
+    + (if ct_rej(m4, 1) then 16 else 0)
+    + (if ct_rej(m5, 1) then 32 else 0)
+    + (if ct_rej(m6, 1) then 64 else 0)
+}
+
+/// Runs the 7 low Round-8 `@cryptosafe` taint-propagation probes (`0..=6`, returning `127` when all pass).
+///
+/// ## Returns
+/// 7-bit pass bitmask for probes `0..=6`.
+verify_r8_ct_lo() -> int = verify_r8_ct_lo_a() + verify_r8_ct_lo_b();
+
+/// Probes 0..=3 of the high `@cryptosafe` bitmask (cross-fn global, `memory.fill`, `memory.copy`).
+local verify_r8_ct_hi_a() -> int {
+  lg = WASM_OP_LOCAL_GET;
+  ic = WASM_OP_I32_CONST;
+  ld = WASM_OP_I32_LOAD;
+  al = WASM_ALIGN_4;
+  en = WASM_OP_END;
+  mc = WASM_OP_PREFIX_MISC;
+  mf = MISC_OP_MEMORY_FILL;
+  mp = MISC_OP_MEMORY_COPY;
+  c7_ty = emit_type_section(
+    2,
+    append_bytes(encode_func_type([VAL_I32()], []), encode_func_type([], [VAL_I32()])),
+  );
+  c7_b0 = encode_code_body([0, lg, 0, WASM_OP_GLOBAL_SET, 0, en]);
+  c7_b1 = encode_code_body([0, WASM_OP_GLOBAL_GET, 0, ld, al, 0, en]);
+  m7 = append_bytes(
+    append_bytes(
+      append_bytes(
+        append_bytes(append_bytes(wasm_core_header(), c7_ty), emit_function_section([0, 1])),
+        emit_memory_section(1, 1),
+      ),
+      emit_global_section(1, encode_i32_global(true, 0)),
+    ),
+    emit_code_section(2, append_bytes(c7_b0, c7_b1)),
+  );
+  m8a = mk_ct_mod([VAL_I32()], [], [0, lg, 0, ic, 0, ic, 4, mc, mf, 0, en], true, false);
+  m8b = mk_ct_mod([VAL_I32()], [], [0, ic, 0, ic, 0, lg, 0, mc, mf, 0, en], true, false);
+  m9 = mk_ct_mod(
+    [VAL_I32()],
+    [],
+    [
+      0,
+      ic,
+      0,
+      lg,
+      0,
+      ic,
+      4,
+      mc,
+      mf,
+      0,
+      WASM_OP_BLOCK,
+      WASM_BLOCK_VOID,
+      ic,
+      0,
+      ld,
+      al,
+      0,
+      WASM_OP_BR_IF,
+      0,
+      en,
+      en,
+    ],
+    true,
+    false,
+  );
+  m10a = mk_ct_mod([VAL_I32()], [], [0, ic, 16, lg, 0, ic, 4, mc, mp, 0, 0, en], true, false);
+  m10b = mk_ct_mod([VAL_I32()], [], [0, lg, 0, ic, 0, ic, 4, mc, mp, 0, 0, en], true, false);
+  m10c = mk_ct_mod([VAL_I32()], [], [0, ic, 16, ic, 0, lg, 0, mc, mp, 0, 0, en], true, false);
+  pk_ty = emit_type_section(
+    2,
+    append_bytes([WASM_TY_STRUCT, 1, WASM_PACKED_I8, WASM_MUT_CONST], encode_func_type([], [VAL_I32()])),
+  );
+  pk_mod = append_bytes(
+    append_bytes(append_bytes(wasm_core_header(), pk_ty), emit_function_section([1])),
+    emit_code_section(
+      1,
+      encode_code_body(
+        [0, ic, 5, WASM_OP_PREFIX_GC, GC_OP_STRUCT_NEW, 0, WASM_OP_PREFIX_GC, GC_OP_STRUCT_GET, 0, 0, en],
+      ),
+    ),
+  );
+  (if ct_rej(m7, 1) && mod_rej(pk_mod) then 1 else 0)
+    + (if ct_rej(m8a, 1) && ct_rej(m8b, 1) then 2 else 0)
+    + (if ct_rej(m9, 1) then 4 else 0)
+    + (if ct_rej(m10a, 1) && ct_rej(m10b, 1) && ct_rej(m10c, 1) then 8 else 0)
+}
+
+/// Probes 4..=6 of the high `@cryptosafe` bitmask (WasmGC `array.new_default`/`ref.cast`, `f64`/`div`/`rem`,
+/// bulk demo).
+local verify_r8_ct_hi_b(bulk_demo: [int]) -> int {
+  lg = WASM_OP_LOCAL_GET;
+  en = WASM_OP_END;
+  gc = WASM_OP_PREFIX_GC;
+  g_ty = emit_type_section(
+    2,
+    append_bytes([WASM_TY_ARRAY, WASM_VAL_I32, WASM_MUT_VAR], encode_func_type([VAL_I32()], [])),
+  );
+  m11 = append_bytes(
+    append_bytes(append_bytes(wasm_core_header(), g_ty), emit_function_section([1])),
+    emit_code_section(1, encode_code_body([0, lg, 0, gc, GC_OP_ARRAY_NEW_DEFAULT, 0, WASM_OP_DROP, en])),
+  );
+  g2_ty = emit_type_section(
+    2,
+    append_bytes([WASM_TY_STRUCT, 1, WASM_VAL_I32, WASM_MUT_VAR], [WASM_TY_FUNC, 1, WASM_VAL_ANYREF, 0]),
+  );
+  m12 = append_bytes(
+    append_bytes(append_bytes(wasm_core_header(), g2_ty), emit_function_section([1])),
+    emit_code_section(1, encode_code_body([0, lg, 0, gc, GC_OP_REF_CAST, 0, WASM_OP_DROP, en])),
+  );
+  m_f64 = mk_ct_mod(
+    [VAL_F64(), VAL_F64()],
+    [VAL_F64()],
+    [0, lg, 0, lg, 1, WASM_OP_F64_ADD, en],
+    false,
+    false,
+  );
+  m_divu = mk_ct_mod(
+    [VAL_I64(), VAL_I64()],
+    [VAL_I64()],
+    [0, lg, 0, lg, 1, WASM_OP_I64_DIV_U, en],
+    false,
+    false,
+  );
+  m_rems = mk_ct_mod(
+    [VAL_I64(), VAL_I64()],
+    [VAL_I64()],
+    [0, lg, 0, lg, 1, WASM_OP_I64_REM_S, en],
+    false,
+    false,
+  );
+  bulk_ok = !mod_rej(bulk_demo) && !ct_rej(bulk_demo, 1);
+  (if ct_rej(m11, 1) then 16 else 0)
+    + (if ct_rej(m12, 1) then 32 else 0)
+    + (if ct_rej(m_f64, 0) && ct_rej(m_divu, 0) && ct_rej(m_rems, 0) && bulk_ok then 64 else 0)
+}
+
+/// Runs the 7 high Round-8 `@cryptosafe` & bulk-memory probes (`7..=13`, returning `127` when all pass).
+///
+/// ## Params
+/// - [bulk_demo]: Valid constant-time bulk-memory demo module bytes.
+///
+/// ## Returns
+/// 7-bit pass bitmask for probes `7..=13`.
+verify_r8_ct_hi(bulk_demo: [int]) -> int = verify_r8_ct_hi_a() + verify_r8_ct_hi_b(bulk_demo);

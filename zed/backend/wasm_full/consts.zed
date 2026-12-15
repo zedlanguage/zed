@@ -1,0 +1,404 @@
+//! Canonical WebAssembly 2.0, WasmGC, Bulk-Memory, and SIMD128 binary constants and shared opcode
+//! classification predicates for `zed/backend/wasm_full/` (`PortCaps = []`).
+
+// === Core WebAssembly Section IDs (0..=12) ===
+
+/// Custom section ID (`0x00`).
+WASM_SEC_CUSTOM: int[0..=12] = 0;
+
+/// Type section ID (`0x01`).
+WASM_SEC_TYPE: int[0..=12] = 1;
+
+/// Import section ID (`0x02`).
+WASM_SEC_IMPORT: int[0..=12] = 2;
+
+/// Function section ID (`0x03`).
+WASM_SEC_FUNCTION: int[0..=12] = 3;
+
+/// Table section ID (`0x04`).
+WASM_SEC_TABLE: int[0..=12] = 4;
+
+/// Memory section ID (`0x05`).
+WASM_SEC_MEMORY: int[0..=12] = 5;
+
+/// Global section ID (`0x06`).
+WASM_SEC_GLOBAL: int[0..=12] = 6;
+
+/// Export section ID (`0x07`).
+WASM_SEC_EXPORT: int[0..=12] = 7;
+
+/// Start section ID (`0x08`).
+WASM_SEC_START: int[0..=12] = 8;
+
+/// Element section ID (`0x09`).
+WASM_SEC_ELEMENT: int[0..=12] = 9;
+
+/// Code section ID (`0x0A`).
+WASM_SEC_CODE: int[0..=12] = 10;
+
+/// Data section ID (`0x0B`).
+WASM_SEC_DATA: int[0..=12] = 11;
+
+/// DataCount section ID (`0x0C`).
+WASM_SEC_DATACOUNT: int[0..=12] = 12;
+
+// === Value, Reference, Packed Storage, and Block Types ===
+
+/// Empty block type (`0x40`).
+WASM_BLOCK_VOID: int[0..=255] = 64;
+
+/// Nullable concrete reference constructor `(ref null $t)` (`0x63`).
+WASM_REF_NULL: int[0..=255] = 99;
+
+/// Non-nullable concrete reference constructor `(ref $t)` (`0x64`).
+WASM_REF_NONNULL: int[0..=255] = 100;
+
+/// Abstract `arrayref` heap type (`0x6A`).
+WASM_VAL_ARRAYREF: int[0..=255] = 106;
+
+/// Abstract `structref` heap type (`0x6B`).
+WASM_VAL_STRUCTREF: int[0..=255] = 107;
+
+/// Abstract `i31ref` heap type (`0x6C`).
+WASM_VAL_I31REF: int[0..=255] = 108;
+
+/// Abstract `eqref` heap type (`0x6D`).
+WASM_VAL_EQREF: int[0..=255] = 109;
+
+/// Abstract `anyref` heap type (`0x6E`).
+WASM_VAL_ANYREF: int[0..=255] = 110;
+
+/// Abstract `externref` heap type (`0x6F`).
+WASM_VAL_EXTERNREF: int[0..=255] = 111;
+
+/// Abstract `funcref` heap type (`0x70`).
+WASM_VAL_FUNCREF: int[0..=255] = 112;
+
+/// Packed `i16` GC storage type (`0x77`).
+WASM_PACKED_I16: int[0..=255] = 119;
+
+/// Packed `i8` GC storage type (`0x78`).
+WASM_PACKED_I8: int[0..=255] = 120;
+
+/// SIMD128 `v128` value type (`0x7B`).
+WASM_VAL_V128: int[0..=255] = 123;
+
+/// Scalar `f64` value type (`0x7C`).
+WASM_VAL_F64: int[0..=255] = 124;
+
+/// Scalar `f32` value type (`0x7D`).
+WASM_VAL_F32: int[0..=255] = 125;
+
+/// Scalar `i64` value type (`0x7E`).
+WASM_VAL_I64: int[0..=255] = 126;
+
+/// Scalar `i32` value type (`0x7F`).
+WASM_VAL_I32: int[0..=255] = 127;
+
+// === Type Constructors, Composite Kinds, External Kinds, Limits, Mutability ===
+
+/// Recursive type group constructor `rec` (`0x4E`).
+WASM_TY_REC: int[0..=255] = 78;
+
+/// Final subtype constructor `sub_final` (`0x4F`).
+WASM_TY_SUB_FINAL: int[0..=255] = 79;
+
+/// Open subtype constructor `sub` (`0x50`).
+WASM_TY_SUB: int[0..=255] = 80;
+
+/// Array composite type constructor `array` (`0x5E`).
+WASM_TY_ARRAY: int[0..=255] = 94;
+
+/// Struct composite type constructor `struct` (`0x5F`).
+WASM_TY_STRUCT: int[0..=255] = 95;
+
+/// Function composite type constructor `func` (`0x60`).
+WASM_TY_FUNC: int[0..=255] = 96;
+
+/// Internal `WasmModMeta` composite kind tag for `func` types (`0`).
+WASM_TY_KIND_FUNC: int = 0;
+
+/// Internal `WasmModMeta` composite kind tag for `struct` types (`1`).
+WASM_TY_KIND_STRUCT: int = 1;
+
+/// Internal `WasmModMeta` composite kind tag for `array` types (`2`).
+WASM_TY_KIND_ARRAY: int = 2;
+
+/// External import/export kind: function (`0x00`).
+WASM_EXT_FUNC: int = 0;
+
+/// External import/export kind: table (`0x01`).
+WASM_EXT_TABLE: int = 1;
+
+/// External import/export kind: memory (`0x02`).
+WASM_EXT_MEM: int = 2;
+
+/// External import/export kind: global (`0x03`).
+WASM_EXT_GLOBAL: int = 3;
+
+/// Limits flag: minimum bound only (`0x00`).
+WASM_LIMITS_MIN_ONLY: int = 0;
+
+/// Limits flag: both minimum and maximum bounds (`0x01`).
+WASM_LIMITS_MIN_MAX: int = 1;
+
+/// Immutability flag (`0x00`).
+WASM_MUT_CONST: int = 0;
+
+/// Mutability flag (`0x01`).
+WASM_MUT_VAR: int = 1;
+
+// === Module Validator Error Codes & Control Frame Kinds ===
+
+/// Module validation error: bad magic header or version (`1`).
+WASM_MOD_ERR_HEADER: int = 1;
+
+/// Module validation error: invalid or duplicate section (`2`).
+WASM_MOD_ERR_SECTION: int = 2;
+
+/// Module validation error: out-of-order section (`3`).
+WASM_MOD_ERR_ORDER: int = 3;
+
+/// Module validation error: truncated or malformed section body (`4`).
+WASM_MOD_ERR_TRUNC: int = 4;
+
+/// Module validation error: function/code count mismatch (`5`).
+WASM_MOD_ERR_FUNC_CODE: int = 5;
+
+/// Control-stack frame kind: function body (`0`).
+WASM_FRAME_FUNC: int = 0;
+
+/// Control-stack frame kind: `block` (`1`).
+WASM_FRAME_BLOCK: int = 1;
+
+/// Control-stack frame kind: `loop` (`2`).
+WASM_FRAME_LOOP: int = 2;
+
+/// Control-stack frame kind: `if` (`3`).
+WASM_FRAME_IF: int = 3;
+
+/// Control-stack frame kind: `else` (`4`).
+WASM_FRAME_ELSE: int = 4;
+
+// === Core WebAssembly Opcodes ===
+
+/// `unreachable` (`0x00`).
+WASM_OP_UNREACHABLE: int = 0;
+
+/// `nop` (`0x01`).
+WASM_OP_NOP: int = 1;
+
+/// `block` (`0x02`).
+WASM_OP_BLOCK: int = 2;
+
+/// `loop` (`0x03`).
+WASM_OP_LOOP: int = 3;
+
+/// `if` (`0x04`).
+WASM_OP_IF: int = 4;
+
+/// `else` (`0x05`).
+WASM_OP_ELSE: int = 5;
+
+/// `end` (`0x0B`).
+WASM_OP_END: int = 11;
+
+/// `br` (`0x0C`).
+WASM_OP_BR: int = 12;
+
+/// `br_if` (`0x0D`).
+WASM_OP_BR_IF: int = 13;
+
+/// `br_table` (`0x0E`).
+WASM_OP_BR_TABLE: int = 14;
+
+/// `return` (`0x0F`).
+WASM_OP_RETURN: int = 15;
+
+/// `call` (`0x10`).
+WASM_OP_CALL: int = 16;
+
+/// `call_indirect` (`0x11`).
+WASM_OP_CALL_INDIRECT: int = 17;
+
+/// `return_call` (`0x12`).
+WASM_OP_RETURN_CALL: int = 18;
+
+/// `return_call_indirect` (`0x13`).
+WASM_OP_RETURN_CALL_INDIRECT: int = 19;
+
+/// `drop` (`0x1A`).
+WASM_OP_DROP: int = 26;
+
+/// `select` (`0x1B`).
+WASM_OP_SELECT: int = 27;
+
+/// `select t*` (`0x1C`).
+WASM_OP_SELECT_T: int = 28;
+
+/// `local.get` (`0x20`).
+WASM_OP_LOCAL_GET: int = 32;
+
+/// `local.set` (`0x21`).
+WASM_OP_LOCAL_SET: int = 33;
+
+/// `local.tee` (`0x22`).
+WASM_OP_LOCAL_TEE: int = 34;
+
+/// `global.get` (`0x23`).
+WASM_OP_GLOBAL_GET: int = 35;
+
+/// `global.set` (`0x24`).
+WASM_OP_GLOBAL_SET: int = 36;
+
+/// `i32.load` (`0x28`).
+WASM_OP_I32_LOAD: int = 40;
+
+/// `i64.load` (`0x29`).
+WASM_OP_I64_LOAD: int = 41;
+
+/// `f32.load` (`0x2A`).
+WASM_OP_F32_LOAD: int = 42;
+
+/// `f64.load` (`0x2B`).
+WASM_OP_F64_LOAD: int = 43;
+
+/// `i32.load8_u` (`0x2D`).
+WASM_OP_I32_LOAD8_U: int = 45;
+
+/// `i32.store` (`0x36`).
+WASM_OP_I32_STORE: int = 54;
+
+/// `i64.store` (`0x37`).
+WASM_OP_I64_STORE: int = 55;
+
+/// `f32.store` (`0x38`).
+WASM_OP_F32_STORE: int = 56;
+
+/// `f64.store` (`0x39`).
+WASM_OP_F64_STORE: int = 57;
+
+/// `i32.store8` (`0x3A`).
+WASM_OP_I32_STORE8: int = 58;
+
+/// `i64.store32` (`0x3E`, highest core memory store).
+WASM_OP_I64_STORE32: int = 62;
+
+/// `memory.size` (`0x3F`).
+WASM_OP_MEMORY_SIZE: int = 63;
+
+/// `memory.grow` (`0x40`).
+WASM_OP_MEMORY_GROW: int = 64;
+
+/// `i32.const` (`0x41`).
+WASM_OP_I32_CONST: int = 65;
+
+/// `i64.const` (`0x42`).
+WASM_OP_I64_CONST: int = 66;
+
+/// `f32.const` (`0x43`).
+WASM_OP_F32_CONST: int = 67;
+
+/// `f64.const` (`0x44`).
+WASM_OP_F64_CONST: int = 68;
+
+/// `i32.eqz` (`0x45`, first scalar numeric opcode).
+WASM_OP_I32_EQZ: int = 69;
+
+/// `f64.ne` (`0x62`).
+WASM_OP_F64_NE: int = 98;
+
+/// `i32.add` (`0x6A`).
+WASM_OP_I32_ADD: int = 106;
+
+/// `i64.add` (`0x7C`).
+WASM_OP_I64_ADD: int = 124;
+
+/// `i64.extend_i32_s` (`0xAC`).
+WASM_OP_I64_EXTEND_I32_S: int = 172;
+
+/// `i64.extend_i32_u` (`0xAD`).
+WASM_OP_I64_EXTEND_I32_U: int = 173;
+
+/// `i64.extend32_s` (`0xC4`, last scalar numeric opcode).
+WASM_OP_I64_EXTEND32_S: int = 196;
+
+/// `ref.null` (`0xD0`).
+WASM_OP_REF_NULL: int = 208;
+
+/// `ref.is_null` (`0xD1`).
+WASM_OP_REF_IS_NULL: int = 209;
+
+/// `ref.func` (`0xD2`).
+WASM_OP_REF_FUNC: int = 210;
+
+/// WasmGC prefix opcode (`0xFB`).
+WASM_OP_PREFIX_GC: int = 251;
+
+/// Misc / Bulk-Memory prefix opcode (`0xFC`).
+WASM_OP_PREFIX_MISC: int = 252;
+
+/// SIMD128 prefix opcode (`0xFD`).
+WASM_OP_PREFIX_SIMD: int = 253;
+
+// === Memory Alignment Log2 & Binary Header Magic ===
+
+/// Linear memory alignment `log2(1) = 0` (1-byte access).
+WASM_ALIGN_1: int = 0;
+
+/// Linear memory alignment `log2(4) = 2` (4-byte access).
+WASM_ALIGN_4: int = 2;
+
+/// Linear memory alignment `log2(8) = 3` (8-byte access).
+WASM_ALIGN_8: int = 3;
+
+/// Core Wasm binary magic byte 0 (`\0`).
+WASM_MAGIC_0: int = 0;
+
+/// Core Wasm binary magic byte 1 (`'a' = 0x61`).
+WASM_MAGIC_1: int = 97;
+
+/// Core Wasm binary magic byte 2 (`'s' = 0x73`).
+WASM_MAGIC_2: int = 115;
+
+/// Core Wasm binary magic byte 3 (`'m' = 0x6D`).
+WASM_MAGIC_3: int = 109;
+
+/// Core Wasm binary version byte 0 (`0x01`).
+WASM_VER_0: int = 1;
+
+/// Number of standard Zed WasmGC heap types emitted in the `rec` group (`$ZedPair`, `$ZedArrI64`,
+/// `$ZedArrU8`).
+ZED_STD_GC_TYPE_COUNT: int = 3;
+
+// === Additional Core Arithmetic & Bit-Manipulation Opcodes ===
+
+/// Core opcode: `i64.gt_s` (`0x55`).
+WASM_OP_I64_GT_S: int = 85;
+
+/// Core opcode: `i64.clz` (`0x79`).
+WASM_OP_I64_CLZ: int = 121;
+
+/// Core opcode: `i64.ctz` (`0x7A`).
+WASM_OP_I64_CTZ: int = 122;
+
+/// Core opcode: `i64.popcnt` (`0x7B`).
+WASM_OP_I64_POPCNT: int = 123;
+
+/// Core opcode: `i64.sub` (`0x7D`).
+WASM_OP_I64_SUB: int = 125;
+
+/// Core opcode: `i64.div_u` (`0x80`).
+WASM_OP_I64_DIV_U: int = 128;
+
+/// Core opcode: `i64.rem_s` (`0x81`).
+WASM_OP_I64_REM_S: int = 129;
+
+/// Core opcode: `i64.rotl` (`0x89`).
+WASM_OP_I64_ROTL: int = 137;
+
+/// Core opcode: `i64.rotr` (`0x8A`).
+WASM_OP_I64_ROTR: int = 138;
+
+/// Core opcode: `f64.add` (`0xA0`).
+WASM_OP_F64_ADD: int = 160;
