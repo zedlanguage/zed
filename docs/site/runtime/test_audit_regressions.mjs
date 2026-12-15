@@ -15,6 +15,7 @@ import {
 } from './directives.js';
 import { renderSingleOutputWidget } from './controls_ui.js';
 import { parseProgram } from './reactive_parser.js';
+import { attachHoverInspector, renderUnfoldedLinesView } from './inspector_ui.js';
 
 // 1. Deeply nested parenthesized and unary expressions must return a clean
 //    diagnostic `{ ok: false, error }` instead of throwing RangeError.
@@ -131,6 +132,142 @@ import { parseProgram } from './reactive_parser.js';
     '',
   );
   assert.ok(sparkHtml.includes('<svg class="out-sparkline"') && sparkHtml.includes('<polyline'));
+}
+
+
+// 4. Hover inspector must reset overTooltip on hide() (e.g. toggling Show values while
+//    the cursor is over the tooltip), so tooltips never get stuck open afterward.
+{
+  const makeEl = (tag) => {
+    const listeners = new Map();
+    const classes = new Set();
+    const attrs = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      hidden: false,
+      style: {},
+      children: [],
+      isConnected: true,
+      _html: '',
+      get innerHTML() { return this._html; },
+      set innerHTML(v) { this._html = String(v); },
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch: (ev, payload = {}) => {
+        for (const fn of listeners.get(ev) || []) fn(payload);
+      },
+      appendChild: (c) => { el.children.push(c); return c; },
+      remove: () => { el.isConnected = false; },
+      contains: (c) => c === el || el.children.includes(c),
+      querySelectorAll: (sel) => (sel.includes('sym-inspectable') ? el.children : []),
+      getBoundingClientRect: () => ({ left: 10, right: 60, top: 10, bottom: 30, width: 50, height: 20 }),
+      closest: () => null,
+    };
+    return el;
+  };
+
+  const doc = {
+    body: makeEl('body'),
+    defaultView: { innerWidth: 1024, innerHeight: 768 },
+    createElement: (tag) => makeEl(tag),
+    querySelectorAll: () => [],
+  };
+  const container = makeEl('div');
+  container.ownerDocument = doc;
+  const preEl = makeEl('pre');
+  const symSpan = makeEl('span');
+  symSpan.setAttribute('data-sym-idx', '0');
+  symSpan.closest = (sel) => (sel.includes('sym-inspectable') ? symSpan : null);
+  preEl.appendChild(symSpan);
+  container.appendChild(preEl);
+
+  const syms = [{ name: 'speed', kind: 'binding', type: 'f64', units: 'm s^-1', value: '10.0' }];
+  let showVals = false;
+  const hover = attachHoverInspector(container, {
+    preEl,
+    getSymbols: () => syms,
+    isShowValues: () => showVals,
+  });
+
+  // Hover symbol -> tooltip becomes visible
+  container.dispatch('mousemove', { target: symSpan, clientX: 20, clientY: 20 });
+  assert.equal(hover.isVisible(), true);
+  // Move cursor onto tooltip -> overTooltip = true
+  hover.tooltipEl.dispatch('mouseenter');
+  // Toggle Show values -> hides tooltip and must reset overTooltip
+  showVals = true;
+  hover.setShowValues(true);
+  assert.equal(hover.isVisible(), false);
+  // Toggle Show values back off -> hover symbol -> move to empty space -> must hide cleanly
+  showVals = false;
+  hover.setShowValues(false);
+  container.dispatch('mousemove', { target: symSpan, clientX: 20, clientY: 20 });
+  assert.equal(hover.isVisible(), true);
+  container.dispatch('mousemove', { target: container, clientX: 500, clientY: 500 });
+  assert.equal(hover.isVisible(), false, 'tooltip must not stay stuck open after overTooltip reset');
+  hover.destroy();
+}
+
+// 5. Read-only unfolded "Show values" view (landing showcase) must ignore line clicks
+//    and never convert lines into dead <input> fields or clear inspection state.
+{
+  let startEditCalled = false;
+  const container = {
+    _html: '',
+    get innerHTML() { return this._html; },
+    set innerHTML(v) { this._html = String(v); },
+    classList: {
+      classes: new Set(),
+      add(c) { this.classes.add(c); },
+      contains(c) { return this.classes.has(c); },
+    },
+    querySelector: () => { startEditCalled = true; return null; },
+    querySelectorAll: () => [],
+  };
+  const view = renderUnfoldedLinesView(container, {
+    source: 'x = 10;\nx + 5',
+    symbols: [{ name: 'x', kind: 'binding', type: 'int', value: '10', line: 1, start: 0, end: 1 }],
+    lines: [{ line: 1, entries: [{ name: 'x', kind: 'binding', type: 'int', value: '10' }] }],
+    readOnly: true,
+  });
+  assert.equal(container.classList.contains('zed-unfolded-readonly'), true);
+  container.onclick({
+    target: { closest: () => ({ getAttribute: () => '1' }), classList: { contains: () => false } },
+  });
+  view.focus();
+  assert.equal(startEditCalled, false, 'readOnly unfolded view must not start inline editing on click or focus');
+}
+
+// 6. Design spec hygiene: every design/**/*.md file <= 500 LOC and synced to 387 diag rules.
+{
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../..');
+  const designRoot = path.join(repoRoot, 'design');
+  const walkMd = async (dir) => {
+    const out = [];
+    for (const ent of await fs.readdir(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...await walkMd(full));
+      else if (ent.name.endsWith('.md')) out.push(full);
+    }
+    return out;
+  };
+  const mdFiles = await walkMd(designRoot);
+  assert.ok(mdFiles.length >= 44, 'expected design markdown files');
+  for (const f of mdFiles) {
+    const txt = await fs.readFile(f, 'utf8');
+    const loc = txt.split('\n').length - (txt.endsWith('\n') ? 1 : 0);
+    assert.ok(loc <= 500, `${path.relative(repoRoot, f)} exceeds 500 LOC (${loc})`);
+    assert.ok(!/\b386\b/.test(txt), `${path.relative(repoRoot, f)} has stale 386 diagnostic count (expected 387)`);
+  }
 }
 
 console.log('AUDIT_JS_REGRESSIONS_OK');

@@ -19,6 +19,7 @@ use zed_zir::{NodeKind, PrimOp, RegionId, ValueId, ZirModule, ZirType};
 use crate::abi_map::{SsaVal, box_to_word};
 use crate::ssa_flat_vec::{FLAT_LEN_OFF, FLAT_TAG_OFF};
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_str_fast::ssa_str_licm::{ThetaStrLicmState, hoist_theta_strs};
 
 /// Preheader-hoisted `FlatI64`/`FlatF64` header registers for one array pointer.
 ///
@@ -70,6 +71,7 @@ impl HoistedFlatTable {
 pub(crate) struct ThetaLicmState {
     undo: Vec<(Value, Option<HoistedFlatHeader>)>,
     param_bindings: Vec<(usize, HoistedFlatHeader)>,
+    strs: ThetaStrLicmState,
 }
 
 impl ThetaLicmState {
@@ -86,11 +88,13 @@ impl ThetaLicmState {
                 self.undo.push((cp, prev));
             }
         }
+        self.strs.bind_carried(fl, carried);
     }
 
     /// Restores the hoisted table when leaving the `Theta` body.
     pub(crate) fn restore<M: Module>(self, fl: &mut FuncLowerCtx<'_, '_, M>) {
         fl.mctx.ext.hoisted_flat_vecs.restore(self.undo);
+        self.strs.restore(fl);
     }
 }
 
@@ -99,7 +103,7 @@ struct HoistCandidate {
     carried_indices: Vec<usize>,
 }
 
-fn resolve_alias(aliases: &FastHashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
+pub(crate) fn resolve_alias(aliases: &FastHashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
     for _ in 0..16 {
         match aliases.get(&v) {
             Some(&next) if next != v => v = next,
@@ -109,19 +113,21 @@ fn resolve_alias(aliases: &FastHashMap<ValueId, ValueId>, mut v: ValueId) -> Val
     v
 }
 
-struct BodyArrayScan {
-    local_defs: FastHashSet<ValueId>,
-    aliases: FastHashMap<ValueId, ValueId>,
+pub(crate) struct BodyArrayScan {
+    pub(crate) local_defs: FastHashSet<ValueId>,
+    pub(crate) aliases: FastHashMap<ValueId, ValueId>,
     read_arrs: Vec<ValueId>,
     mut_arrs: FastHashSet<ValueId>,
+    pub(crate) read_strs: Vec<ValueId>,
 }
 
-fn scan_theta_body_array_uses(zir: &ZirModule, body: RegionId) -> BodyArrayScan {
+pub(crate) fn scan_theta_body_array_uses(zir: &ZirModule, body: RegionId) -> BodyArrayScan {
     let mut scan = BodyArrayScan {
         local_defs: FastHashSet::default(),
         aliases: FastHashMap::default(),
         read_arrs: Vec::new(),
         mut_arrs: FastHashSet::default(),
+        read_strs: Vec::new(),
     };
     let mut stack = vec![body];
     while let Some(rid) = stack.pop() {
@@ -149,6 +155,7 @@ fn scan_theta_body_array_uses(zir: &ZirModule, body: RegionId) -> BodyArrayScan 
                         scan.read_arrs.push(arr);
                     }
                 }
+                NodeKind::Prim(PrimOp::StrByteAt) => scan.read_strs.extend(nins.first().copied()),
                 NodeKind::Prim(PrimOp::ArraySet | PrimOp::ArrayPush | PrimOp::ArrayPop) => {
                     if let Some(&arr) = nins.first() {
                         scan.mut_arrs.insert(arr);
@@ -276,6 +283,7 @@ fn collect_theta_hoist_candidates(
         aliases,
         read_arrs,
         mut_arrs,
+        ..
     } = scan_theta_body_array_uses(zir, body);
 
     let mut by_pre: FastHashMap<ValueId, usize> = FastHashMap::default();
@@ -377,6 +385,7 @@ fn emit_preheader_flat_header<M: Module>(
 
 /// Emits preheader `FlatI64`/`FlatF64` header loads for all loop-invariant arrays
 /// read inside `Theta` `body` and registers them in `fl.mctx.ext.hoisted_flat_vecs`.
+/// Also hoists loop-invariant `Utf8String` byte views into `hoisted_strs` (`Wave O25`).
 pub(crate) fn hoist_theta_flat_headers<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     body: RegionId,
@@ -387,6 +396,7 @@ pub(crate) fn hoist_theta_flat_headers<M: Module>(
     let mut state = ThetaLicmState {
         undo: Vec::new(),
         param_bindings: Vec::new(),
+        strs: ThetaStrLicmState::default(),
     };
     if !fl.mctx.opt.enabled {
         return state;
@@ -411,6 +421,7 @@ pub(crate) fn hoist_theta_flat_headers<M: Module>(
             state.param_bindings.push((k, hdr));
         }
     }
+    state.strs = hoist_theta_strs(fl, body, body_params, inputs, init_vals);
     state
 }
 

@@ -1,0 +1,82 @@
+//! Pre-retirement parity suite 11: physical units (`m`, `s`, `kg`, derived units across functions & loops),
+//! algebraic reduction laws (`associative`, `commutative`, `idempotent`), `@cryptosafe` & taint propagation.
+//!
+//! - Closes: crates/zed-driver/tests/r6_units.rs
+//! - Closes: crates/zed-driver/tests/r6_units_edges.rs
+//! - Closes: crates/zed-check/tests/cryptosafe_taint_propagation.rs
+
+/// Computes kinetic energy `0.5 * m * v^2` in Joules from mass (`kg`) and velocity (`m/s`).
+local kinetic_energy(mass: f64 with units("kg"), vel: f64 with units("m/s")) -> f64 with units("J") = 0.5
+  * mass
+  * vel
+  * vel;
+
+/// Integrates constant-acceleration distance over [steps] discrete `dt` intervals in a loop.
+local integrate_distance(
+  v0: f64 with units("m/s"),
+  acc: f64 with units("m s^-2"),
+  dt: f64 with units("s"),
+  steps: int,
+) -> f64 with units("m") = loop i {
+  initial .dist = 0.0 with units("m");
+  initial .v = v0;
+  while i < steps;
+  dist' = dist + v * dt;
+  v' = v + acc * dt;
+}.dist;
+
+/// Verifies physical units conversions (`km/h -> m/s`, `B -> bit`), derived units, and loop dimensional
+/// safety.
+test_physical_units_and_loops() -> bool {
+  speed = (72.0 with units("km/h")).to("m/s");
+  ke = kinetic_energy(4.0 with units("kg"), speed);
+  ke_val = ke without units("J");
+  dist = integrate_distance(10.0 with units("m/s"), 2.0 with units("m s^-2"), 1.0 with units("s"), 4);
+  dist_val = dist without units("m");
+  bits = (16 with units("B")).to("bit") without units("bit");
+  // v = 20 m/s -> KE = 0.5 * 4 * 400 = 800 J; dist = 10 + 12 + 14 + 16 = 52 m; 16 B = 128 bit
+  fabs(ke_val - 800.0) <= 1.0e-9 && fabs(dist_val - 52.0) <= 1.0e-9 && bits == 128
+}
+
+/// Verifies associative, commutative, and idempotent reduction laws on `(+)`, `(*)`, `min`, `max`, `bitOr`.
+test_algebraic_reduction_laws() -> bool {
+  xs = [3, 11, 5, 19, 7];
+  ys = [19, 7, 3, 5, 11];
+  // Associativity + commutativity: reordered inputs produce identical sums and products.
+  sum_ok = xs >< (+) == ys >< (+);
+  prod_ok = xs >< (*) == ys >< (*);
+  // Idempotence: duplicating elements does not change min, max, bitOr, or bitAnd.
+  dup = [3, 11, 5, 19, 7, 3, 11, 5, 19, 7];
+  min_ok = xs >< min == dup >< min;
+  max_ok = xs >< max == dup >< max;
+  bor_ok = xs >< bitOr == dup >< bitOr;
+  band_ok = xs >< bitAnd == dup >< bitAnd;
+  sum_ok && prod_ok && min_ok && max_ok && bor_ok && band_ok
+}
+
+/// Constant-time `@cryptosafe` branchless XOR-mask fold over bounded integers.
+@cryptosafe
+local ct_mask_xor(a: int[0..=65535], b: int[0..=65535]) -> int[0..=65535] = bitAnd(bitXor(a, b), 65535);
+
+/// Sanitizes untrusted external input into `#clean`-tainted text via `@sanitizer`.
+@sanitizer
+local sanitize_input(raw: Utf8String) -> Utf8String with taint(#clean) = "OK:" ++ raw.trim;
+
+/// Consumes only `#clean`-tainted strings, verifying taint propagation across calls.
+local clean_byte_len(s: Utf8String with taint(#clean)) -> int = s.byte_len;
+
+/// Verifies `@cryptosafe` constant-time mixing and `@sanitizer` taint propagation boundaries.
+test_cryptosafe_and_taint() -> bool {
+  mixed = ct_mask_xor(4660, 22136);
+  roundtrip = ct_mask_xor(mixed, 22136);
+  cleaned = sanitize_input("  token  ");
+  bitAnd(mixed, 255) == 76 && roundtrip == 4660 && clean_byte_len(cleaned) == 8
+}
+
+/// Runs all pre-retirement parity 11 predicates and returns the passing suite count (`3`).
+main() -> int {
+  c0 = if test_physical_units_and_loops() then 1 else 0;
+  c1 = if test_algebraic_reduction_laws() then 1 else 0;
+  c2 = if test_cryptosafe_and_taint() then 1 else 0;
+  c0 + c1 + c2
+}

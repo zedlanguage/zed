@@ -1,0 +1,144 @@
+//! Pre-retirement parity suite 13: 15-float formats, sub-byte ints, arbitrary-precision `int`/`rat`,
+//! saturation, RNE rounding, NaN/Inf guards, and negative/boundary controls.
+
+/// Absolute floating-point closeness helper.
+local close(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
+
+/// Returns `true` iff [x] is IEEE-754 negative zero (`-0.0`).
+local is_neg_zero(x: f64) -> bool = x == 0.0 && 1.0 / x < 0.0;
+
+/// Returns `true` iff [x] is IEEE-754 positive zero (`+0.0`).
+local is_pos_zero(x: f64) -> bool = x == 0.0 && 1.0 / x > 0.0;
+
+/// Safe float-to-int conversion mapping `#notFinite` (`NaN`, `+-Inf`) to `-999999`.
+checked_f64_to_int(x: f64) -> int = int(x) else #notFinite -> -999999;
+
+/// Safe rational division returning `#divByZero` on zero denominator.
+safe_rat_div(a: rat, b: rat) -> rat | #divByZero = a / b;
+
+/// Combines sub-byte signed, unsigned, and ternary integer carriers into an exact `int`.
+sum_subbyte_carriers(a: i1, b: u1, c: i2, d: u2, e: i4, f: u4, g: i7, h: u7, t: t1_58) -> int = a
+  + b
+  + c
+  + d
+  + e
+  + f
+  + g
+  + h
+  + t;
+
+/// Saturating `i4` (`[-8..=7]`) addition clamping overflow/underflow cleanly.
+sat_add_i4(a: int[-8..=7], b: int[-8..=7]) -> int[-8..=7] {
+  s = a + b;
+  if s > 7 then 7 else if s < -8 then -8 else s
+} test { (5, 6) -> 7, (-5, -6) -> -8, (-8, 7) -> -1, (0, 0) -> 0 }
+
+/// Saturating `u8` (`[0..=255]`) subtraction clamping underflow at `0`.
+sat_sub_u8(a: int[0..=255], b: int[0..=255]) -> int[0..=255] {
+  d = a - b;
+  if d < 0 then 0 else d
+} test { (100, 40) -> 60, (10, 250) -> 0, (255, 0) -> 255 }
+
+/// Verifies representative values, saturation bounds, and FNUZ `-0.0 -> +0.0` across 15-float formats.
+test_float15_formats_saturation_and_fnuz() -> bool {
+  v_f4 = f64(f4e2m1(1.5));
+  v_f4_sat = f64(f4e2m1(999.0));
+  v_f6a = f64(f6e2m3(999.0));
+  v_f6b = f64(f6e3m2(-999.0));
+  v_f8e4 = f64(f8e4m3fn(448.0));
+  v_f8e5 = f64(f8e5m2(-3.5));
+  v_fnuz_zero = f64(f8e4m3fnuz(-0.0));
+  v_e5fnuz_zero = f64(f8e5m2fnuz(-0.0));
+  v_e8m0 = f64(e8m0(8.0));
+  v_tf32 = f64(tf32(3.5));
+  v_bf16 = f64(bf16(3.25));
+  v_f16 = f64(f16(1.625));
+  v_f32 = f64(f32(0.125));
+  v_f128 = f64(f128(2.75));
+  close(v_f4, 1.5, 1.0e-12)
+    && close(v_f4_sat, 6.0, 1.0e-12)
+    && close(v_f6a, 7.5, 1.0e-12)
+    && close(v_f6b, -28.0, 1.0e-12)
+    && close(v_f8e4, 448.0, 1.0e-12)
+    && close(v_f8e5, -3.5, 1.0e-12)
+    && is_pos_zero(v_fnuz_zero)
+    && is_pos_zero(v_e5fnuz_zero)
+    && close(v_e8m0, 8.0, 1.0e-12)
+    && close(v_tf32, 3.5, 1.0e-12)
+    && close(v_bf16, 3.25, 1.0e-12)
+    && close(v_f16, 1.625, 1.0e-12)
+    && close(v_f32, 0.125, 1.0e-12)
+    && close(v_f128, 2.75, 1.0e-12)
+}
+
+/// Verifies IEEE-754 RNE ties-to-even rounding and signed zero preservation in `f32`/`f64`.
+test_rne_ties_and_signed_zero() -> bool {
+  // 2.5 and 3.5 tie-to-even in f4e2m1 (mantissa 1 bit: 2.0, 3.0, 4.0)
+  t1 = f64(f4e2m1(2.5));
+  t2 = f64(f4e2m1(3.5));
+  nz = -0.0;
+  pz = 0.0;
+  close(t1, 2.0, 1.0e-12) && close(t2, 4.0, 1.0e-12) && is_neg_zero(nz) && is_pos_zero(pz)
+}
+
+/// Verifies sub-byte signed, unsigned, and ternary carriers at boundary extrema.
+test_subbyte_carriers_extrema() -> bool {
+  lo = sum_subbyte_carriers(-1, 0, -2, 0, -8, 0, -64, 0, -1);
+  hi = sum_subbyte_carriers(0, 1, 1, 3, 7, 15, 63, 127, 1);
+  lo == -76 && hi == 218
+}
+
+/// Verifies arbitrary-precision `int` beyond `i64::MAX` and exact `rat` field identities.
+test_bigint_and_bigrat_exact_identities() -> bool {
+  big = 1000000000000000000 * 1000000000000000000;
+  back = big div 1000000000000000000;
+  third = 1r / 3r else #divByZero -> 0r;
+  seventh = 1r / 7r else #divByZero -> 0r;
+  sum_rat = third + seventh;
+  prod_ok = third * 3r == 1r && seventh * 7r == 1r;
+  sum_ok = sum_rat == (10r / 21r else #divByZero -> 0r);
+  back == 1000000000000000000 && prod_ok && sum_ok
+}
+
+/// Negative controls: `NaN`, `+Inf`, `-Inf` trigger `#notFinite`, and `rat` division by `0r` triggers
+/// `#divByZero`.
+test_nan_inf_and_divzero_negative_controls() -> bool {
+  nan_v = 0.0 / 0.0;
+  pinf = 1.0 / 0.0;
+  ninf = -1.0 / 0.0;
+  c_nan = checked_f64_to_int(nan_v) == -999999;
+  c_pinf = checked_f64_to_int(pinf) == -999999;
+  c_ninf = checked_f64_to_int(ninf) == -999999;
+  c_ok = checked_f64_to_int(42.0) == 42;
+  c_div0 = (safe_rat_div(5r, 0r) else #divByZero -> -1r) == -1r;
+  c_nan && c_pinf && c_ninf && c_ok && c_div0
+}
+
+/// Verifies Euclidean negative-dividend `div`/`mod` invariants, `int` `#divByZero` controls (including
+/// non-positive `mod` divisors), and negative `rat` canonical reduction.
+test_euclidean_div_mod_and_negative_rat() -> bool {
+  q_neg = -7 div 3;
+  r_neg = -7 mod 3;
+  q_neg_div = 7 div -3;
+  q_both_neg = -7 div -3;
+  euclid_recon = q_neg * 3 + r_neg == -7 && r_neg >= 0 && r_neg < 3;
+  // Negative controls: `div 0`, `mod 0`, and `mod -3` (`<= 0`) all fail with `#divByZero`.
+  div0_caught = (7 div 0 else #divByZero -> -999) == -999;
+  mod0_caught = (7 mod 0 else #divByZero -> -998) == -998;
+  mod_neg_caught = (7 mod -3 else #divByZero -> -997) == -997;
+  // Negative `rat` exact reduction and signed rational arithmetic.
+  neg_r = -6r / 9r else #divByZero -> 0r;
+  canon_r = -2r / 3r else #divByZero -> 0r;
+  five_sixths = 5r / 6r else #divByZero -> 0r;
+  one_sixth = 1r / 6r else #divByZero -> 0r;
+  q_neg == -3
+    && r_neg == 2
+    && q_neg_div == -2
+    && q_both_neg == 3
+    && euclid_recon
+    && div0_caught
+    && mod0_caught
+    && mod_neg_caught
+    && neg_r == canon_r
+    && neg_r + five_sixths == one_sixth
+}
