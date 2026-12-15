@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_domains::{IntDomain, Interval};
+use zed_domains::IntDomain;
 use zed_intern::Interner;
 use zed_num::Int;
 use zed_types::{RecordField, RecordType, TypeArena, TypeId, TypeNode};
@@ -83,18 +83,9 @@ fn type_node_cap_collapses_all_compound_frames_to_unknown() {
 #[test]
 fn domain_extraction_covers_union_inter_diff_empty_and_unknown_arms() {
     let mut arena = TypeArena::new();
-    let d1 = arena.intern(TypeNode::Int(IntDomain::int_interval(Interval::closed(
-        Int::from(1),
-        Int::from(5),
-    ))));
-    let d2 = arena.intern(TypeNode::Int(IntDomain::int_interval(Interval::closed(
-        Int::from(10),
-        Int::from(20),
-    ))));
-    let d3 = arena.intern(TypeNode::Int(IntDomain::int_interval(Interval::closed(
-        Int::from(3),
-        Int::from(12),
-    ))));
+    let d1 = arena.intern(TypeNode::Int(IntDomain::singleton(Int::from(1))));
+    let d2 = arena.intern(TypeNode::Int(IntDomain::singleton(Int::from(10))));
+    let d3 = arena.intern(TypeNode::Int(IntDomain::singleton(Int::from(3))));
     let never = arena.intern(TypeNode::Never);
     let any = arena.intern(TypeNode::Any);
     let b = arena.intern(TypeNode::Bool);
