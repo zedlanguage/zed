@@ -6,6 +6,63 @@ import rt.word_atoms.{mask_u64, tag_atom, tag_bool, tag_f64, tag_unit};
 
 import rt.word_small.{word_is_small_bytes, word_is_small_str, word_unpack_small_bytes};
 
+/// SplitMix64, FNV-1a, per-tag domain seeds, and open-addressing load constants.
+local MIX64_SHIFT_1 = 30;
+
+/// Constant `MIX64_MUL_1` (13_787_848_793_156_543_929) for mix64 mul 1.
+local MIX64_MUL_1 = 13_787_848_793_156_543_929;
+
+/// Constant `MIX64_SHIFT_2` (27) for mix64 shift 2.
+local MIX64_SHIFT_2 = 27;
+
+/// Constant `MIX64_MUL_2` (10_723_151_780_598_845_931) for mix64 mul 2.
+local MIX64_MUL_2 = 10_723_151_780_598_845_931;
+
+/// Constant `MIX64_SHIFT_3` (31) for mix64 shift 3.
+local MIX64_SHIFT_3 = 31;
+
+/// Constant `FNV1A_BYTE_MASK` (255) for fnv1a byte mask.
+local FNV1A_BYTE_MASK = 255;
+
+/// Constant `FNV1A_PRIME_64` (1_099_511_628_211) for fnv1a prime 64.
+local FNV1A_PRIME_64 = 1_099_511_628_211;
+
+/// Constant `HASH_SEED_STR` (13_714_699_805_381_954_668) for hash seed str.
+local HASH_SEED_STR = 13_714_699_805_381_954_668;
+
+/// Constant `HASH_SEED_BYTES` (13_883_517_620_612_518_109) for hash seed bytes.
+local HASH_SEED_BYTES = 13_883_517_620_612_518_109;
+
+/// Constant `HASH_SEED_UNIT` (2_611_923_443_488_327_891) for hash seed unit.
+local HASH_SEED_UNIT = 2_611_923_443_488_327_891;
+
+/// Constant `HASH_SEED_BOOL` (1_376_283_091_369_227_076) for hash seed bool.
+local HASH_SEED_BOOL = 1_376_283_091_369_227_076;
+
+/// Constant `HASH_SEED_F64` (589_684_135_938_649_225) for hash seed f64.
+local HASH_SEED_F64 = 589_684_135_938_649_225;
+
+/// Constant `HASH_SEED_ATOM` (4_983_270_260_364_809_079) for hash seed atom.
+local HASH_SEED_ATOM = 4_983_270_260_364_809_079;
+
+/// Constant `HASH_SEED_INT` (11_820_040_416_388_919_760) for hash seed int.
+local HASH_SEED_INT = 11_820_040_416_388_919_760;
+
+/// Constant `HASH_FIB_MUL` (11_400_714_819_323_198_485) for hash fib mul.
+local HASH_FIB_MUL = 11_400_714_819_323_198_485;
+
+/// Constant `HASH_INT_MIX_SHIFT` (29) for hash int mix shift.
+local HASH_INT_MIX_SHIFT = 29;
+
+/// Constant `FLAT_MAP_INIT_CAP` (8) for flat map init cap.
+local FLAT_MAP_INIT_CAP = 8;
+
+/// Constant `FLAT_MAP_LOAD_NUM` (10) for flat map load num.
+local FLAT_MAP_LOAD_NUM = 10;
+
+/// Constant `FLAT_MAP_LOAD_DEN` (7) for flat map load den.
+local FLAT_MAP_LOAD_DEN = 7;
+
 /// One 40-byte open-addressed Robin-Hood slot (`hash == 0` marks an empty slot).
 ///
 /// ## Fields
@@ -42,9 +99,9 @@ flat_map_empty() -> FlatMapTable = FlatMapTable(slots: [], len: 0);
 /// Non-zero 64-bit hash in `[1, 2^64 - 1]`.
 local mix64_nonzero(raw: int) -> int {
   x0 = mask_u64(raw);
-  x1 = mask_u64(bitXor(x0, shr(x0, 30)) * 13787848793156543929);
-  x2 = mask_u64(bitXor(x1, shr(x1, 27)) * 10723151780598845931);
-  out = mask_u64(bitXor(x2, shr(x2, 31)));
+  x1 = mask_u64(bitXor(x0, shr(x0, MIX64_SHIFT_1)) * MIX64_MUL_1);
+  x2 = mask_u64(bitXor(x1, shr(x1, MIX64_SHIFT_2)) * MIX64_MUL_2);
+  out = mask_u64(bitXor(x2, shr(x2, MIX64_SHIFT_3)));
   if out == 0 then 1 else out
 }
 
@@ -59,8 +116,8 @@ local mix64_nonzero(raw: int) -> int {
 local stream_bytes_hash(seed: int, bytes: [int]) -> int = loop i {
   initial .acc = seed;
   while i < bytes.len;
-  b = bitAnd(bytes[i] else #outOfBounds -> 0, 255);
-  acc' = mask_u64(bitXor(acc, b) * 1099511628211);
+  b = bitAnd(bytes[i] else #outOfBounds -> 0, FNV1A_BYTE_MASK);
+  acc' = mask_u64(bitXor(acc, b) * FNV1A_PRIME_64);
 }.acc;
 
 /// Computes the deterministic non-zero 64-bit scalar hash matching Rust `fast_word_hash`.
@@ -73,25 +130,25 @@ local stream_bytes_hash(seed: int, bytes: [int]) -> int = loop i {
 flat_map_hash_scalar(w: Word) -> int = match word_as_int(w) {
   #none -> if word_is_small_str(w) {
     bs = word_unpack_small_bytes(w);
-    mix64_nonzero(bitXor(stream_bytes_hash(13714699805381954668, bs), bs.len))
+    mix64_nonzero(bitXor(stream_bytes_hash(HASH_SEED_STR, bs), bs.len))
   } else if word_is_small_bytes(w) {
     bs = word_unpack_small_bytes(w);
-    mix64_nonzero(bitXor(stream_bytes_hash(13883517620612518109, bs), bs.len))
-  } else if w.tag == tag_unit() { mix64_nonzero(2611923443488327891) } else if w.tag == tag_bool() {
-    mix64_nonzero(bitXor(1376283091369227076, w.payload))
-  } else if w.tag == tag_f64() { mix64_nonzero(bitXor(589684135938649225, w.payload)) } else if w.tag
-    == tag_atom() { mix64_nonzero(bitXor(4983270260364809079, w.payload)) } else {
+    mix64_nonzero(bitXor(stream_bytes_hash(HASH_SEED_BYTES, bs), bs.len))
+  } else if w.tag == tag_unit() { mix64_nonzero(HASH_SEED_UNIT) } else if w.tag == tag_bool() {
+    mix64_nonzero(bitXor(HASH_SEED_BOOL, w.payload))
+  } else if w.tag == tag_f64() { mix64_nonzero(bitXor(HASH_SEED_F64, w.payload)) } else if w.tag
+    == tag_atom() { mix64_nonzero(bitXor(HASH_SEED_ATOM, w.payload)) } else {
     mix64_nonzero(bitXor(w.tag, w.payload))
   },
   n -> {
-    h_int = 11820040416388919760;
-    h_mul = 11400714819323198485;
+    h_int = HASH_SEED_INT;
+    h_mul = HASH_FIB_MUL;
     if n == 0 { mix64_nonzero(h_int) } else {
       sign = if n > 0 then 1 else 2;
       mag = if n > 0 then n else -n;
       a0 = bitXor(h_int, mask_u64(sign * h_mul));
       a1 = mask_u64(bitXor(a0, mask_u64(mag)) * h_mul);
-      a2 = bitXor(a1, shr(a1, 29));
+      a2 = bitXor(a1, shr(a1, HASH_INT_MIX_SHIFT));
       mix64_nonzero(bitXor(a2, 1))
     }
   },
@@ -189,7 +246,7 @@ local place_new(slots: [FlatMapSlot], h: int, k: Word, v: Word) -> [FlatMapSlot]
 /// ## Returns
 /// Grown [FlatMapTable] with capacity `max(8, 2 * cap)`.
 local flat_map_grow(tbl: FlatMapTable) -> FlatMapTable {
-  new_cap = if tbl.slots.len == 0 then 8 else tbl.slots.len * 2;
+  new_cap = if tbl.slots.len == 0 then FLAT_MAP_INIT_CAP else tbl.slots.len * 2;
   empty_slots = loop i {
     initial .out: [FlatMapSlot] = [];
     while i < new_cap;
@@ -241,7 +298,10 @@ flat_map_insert(tbl: FlatMapTable, key: Word, val: Word) -> FlatMapTable {
     next = tbl.slots.set(existing, FlatMapSlot(hash: h, key:, val:)) else #outOfBounds -> tbl.slots;
     FlatMapTable(slots: next, len: tbl.len)
   } else {
-    t1 = if tbl.slots.len == 0 || (tbl.len + 1) * 10 > tbl.slots.len * 7 then flat_map_grow(tbl) else tbl;
+    t1 = if tbl.slots.len == 0
+      || (tbl.len + 1) * FLAT_MAP_LOAD_NUM > tbl.slots.len * FLAT_MAP_LOAD_DEN then flat_map_grow(
+      tbl,
+    ) else tbl;
     FlatMapTable(slots: place_new(t1.slots, h, key, val), len: t1.len + 1)
   }
 }

@@ -51,13 +51,58 @@ local struct CsvState {
 /// Returns standard RFC-4180 [CsvConfig] (`','`, `'"'`, CRLF, `16 MiB`, `65536` fields).
 ///
 /// ## Returns
+/// Default CSV field separator (`','`, ASCII 44).
+local CSV_DEFAULT_SEP = 44;
+
+/// Default CSV quote byte (`'"'`, ASCII 34).
+local CSV_DEFAULT_QUOTE = 34;
+
+/// Default maximum CSV record byte size (`16 MiB`).
+local CSV_DEFAULT_MAX_REC_BYTES = 16777216;
+
+/// Default maximum CSV fields per record (`65536`).
+local CSV_DEFAULT_MAX_FIELDS = 65536;
+
+/// ASCII horizontal tab (`'\t'`).
+local ASCII_TAB = 9;
+
+/// ASCII line feed (`'\n'`).
+local ASCII_LF = 10;
+
+/// ASCII carriage return (`'\r'`).
+local ASCII_CR = 13;
+
+/// ASCII backslash (`'\\'`).
+local ASCII_BACKSLASH = 92;
+
+/// ASCII lowercase `'n'` for TSV escape sequences.
+local ASCII_LOWER_N = 110;
+
+/// ASCII lowercase `'r'` for TSV escape sequences.
+local ASCII_LOWER_R = 114;
+
+/// ASCII lowercase `'t'` for TSV escape sequences.
+local ASCII_LOWER_T = 116;
+
+/// CSV parser state: inside a quoted field.
+local CSV_STATE_QUOTED = 2;
+
+/// CSV parser state: saw closing quote inside a quoted field.
+local CSV_STATE_QUOTE_END = 3;
+
+/// CSV parser state: saw CR and waiting to consume optional LF.
+local CSV_STATE_AFTER_CR = 4;
+
+/// Byte length of a 2-byte TSV escape sequence (`\t`, `\n`, `\r`, `\\`).
+local TSV_ESC_LEN = 2;
+
 /// Default RFC-4180 [CsvConfig].
 csv_config_rfc4180() -> CsvConfig = CsvConfig(
-  separator: 44,
-  quote: 34,
+  separator: CSV_DEFAULT_SEP,
+  quote: CSV_DEFAULT_QUOTE,
   use_crlf: true,
-  max_record_bytes: 16777216,
-  max_fields: 65536,
+  max_record_bytes: CSV_DEFAULT_MAX_REC_BYTES,
+  max_fields: CSV_DEFAULT_MAX_FIELDS,
 );
 
 /// Validates [cfg] ensuring separator, quote, CR, and LF are distinct and limits are positive.
@@ -68,10 +113,10 @@ csv_config_rfc4180() -> CsvConfig = CsvConfig(
 /// ## Returns
 /// `true` or `#invalidConfig`.
 csv_config_validate(cfg: CsvConfig) -> bool | TextCodecError = if cfg.separator == cfg.quote
-  || cfg.separator == 10
-  || cfg.separator == 13
-  || cfg.quote == 10
-  || cfg.quote == 13
+  || cfg.separator == ASCII_LF
+  || cfg.separator == ASCII_CR
+  || cfg.quote == ASCII_LF
+  || cfg.quote == ASCII_CR
   || cfg.max_record_bytes <= 0
   || cfg.max_fields <= 0 { #invalidConfig } else { true };
 
@@ -87,7 +132,7 @@ local field_needs_quoting(raw: [int], cfg: CsvConfig) -> bool = loop i {
   initial .need = false;
   while i < raw.len && !need;
   b = raw[i] else #outOfBounds -> 0;
-  if b == cfg.separator || b == cfg.quote || b == 10 || b == 13 {
+  if b == cfg.separator || b == cfg.quote || b == ASCII_LF || b == ASCII_CR {
     need' = true;
   };
 }.need;
@@ -125,7 +170,7 @@ encode_csv_row(fields: [Utf8String], cfg: CsvConfig) -> Utf8String
         }.acc;
       };
     }.out;
-    ended = if cfg.use_crlf then body.push(13).push(10) else body.push(10);
+    ended = if cfg.use_crlf then body.push(ASCII_CR).push(ASCII_LF) else body.push(ASCII_LF);
     utf8_bytes_to_string(ended)
   },
 };
@@ -149,16 +194,21 @@ local step_csv_quoted(
   rows: [CsvRow],
   b: int,
   cfg: CsvConfig,
-) -> (CsvState, [int], [Utf8String], [CsvRow]) = if st.state == 2 {
+) -> (CsvState, [int], [Utf8String], [CsvRow]) = if st.state == CSV_STATE_QUOTED {
   if st.rec_bytes + 1 > cfg.max_record_bytes {
     (st with { err = #recordLimitExceeded }, cur_field, cur_row, rows)
   } else if b == cfg.quote {
-    (st with { rec_bytes = st.rec_bytes + 1, state = 3, pos = st.pos + 1 }, cur_field, cur_row, rows)
+    (
+      st with { rec_bytes = st.rec_bytes + 1, state = CSV_STATE_QUOTE_END, pos = st.pos + 1 },
+      cur_field,
+      cur_row,
+      rows,
+    )
   } else {
     (
       st with {
         rec_bytes = st.rec_bytes + 1,
-        line = if b == 10 then st.line + 1 else st.line,
+        line = if b == ASCII_LF then st.line + 1 else st.line,
         pos = st.pos + 1,
       },
       cur_field.push(b),
@@ -168,7 +218,7 @@ local step_csv_quoted(
   }
 } else if b == cfg.quote {
   (
-    st with { rec_bytes = st.rec_bytes + 1, state = 2, pos = st.pos + 1 },
+    st with { rec_bytes = st.rec_bytes + 1, state = CSV_STATE_QUOTED, pos = st.pos + 1 },
     cur_field.push(cfg.quote),
     cur_row,
     rows,
@@ -179,7 +229,7 @@ local step_csv_quoted(
   } else {
     (st with { state = 0, pos = st.pos + 1 }, [], cur_row.push(utf8_bytes_to_string(cur_field)), rows)
   }
-} else if b == 13 || b == 10 {
+} else if b == ASCII_CR || b == ASCII_LF {
   done_row = CsvRow(
     base_offset: st.rec_off,
     line: st.rec_line,
@@ -189,8 +239,8 @@ local step_csv_quoted(
     st with {
       rec_bytes = 0,
       pos = st.pos + 1,
-      line = if b == 10 then st.line + 1 else st.line,
-      state = if b == 13 then 4 else 0,
+      line = if b == ASCII_LF then st.line + 1 else st.line,
+      state = if b == ASCII_CR then CSV_STATE_AFTER_CR else 0,
     },
     [],
     [],
@@ -224,7 +274,12 @@ local step_csv_unquoted(
     st with { rec_off = base_offset + st.pos, rec_line = st.line }
   } else { st };
   if s0.state == 0 && b == cfg.quote {
-    (s0 with { state = 2, rec_bytes = s0.rec_bytes + 1, pos = s0.pos + 1 }, cur_field, cur_row, rows)
+    (
+      s0 with { state = CSV_STATE_QUOTED, rec_bytes = s0.rec_bytes + 1, pos = s0.pos + 1 },
+      cur_field,
+      cur_row,
+      rows,
+    )
   } else if b == cfg.quote { (s0 with { err = #malformedCsv }, cur_field, cur_row, rows) } else if b
     == cfg.separator {
     if cur_row.len + 1 >= cfg.max_fields {
@@ -232,7 +287,7 @@ local step_csv_unquoted(
     } else {
       (s0 with { state = 0, pos = s0.pos + 1 }, [], cur_row.push(utf8_bytes_to_string(cur_field)), rows)
     }
-  } else if b == 13 || b == 10 {
+  } else if b == ASCII_CR || b == ASCII_LF {
     next_rows = if cur_row.len > 0 || cur_field.len > 0 {
       rows.push(
         CsvRow(
@@ -246,8 +301,8 @@ local step_csv_unquoted(
       s0 with {
         rec_bytes = 0,
         pos = s0.pos + 1,
-        line = if b == 10 then s0.line + 1 else s0.line,
-        state = if b == 13 then 4 else 0,
+        line = if b == ASCII_LF then s0.line + 1 else s0.line,
+        state = if b == ASCII_CR then CSV_STATE_AFTER_CR else 0,
       },
       [],
       [],
@@ -290,12 +345,12 @@ decode_csv(input: Utf8String, cfg: CsvConfig, base_offset: int) -> [CsvRow]
       initial .rows: [CsvRow] = [];
       while st.pos < raw.len && st.err == #none;
       b = raw[st.pos] else #outOfBounds -> 0;
-      (ns, nf, nr, nrows) = if st.state == 4 {
-        s1 = if b == 10 { st with { pos = st.pos + 1, line = st.line + 1, state = 0 } } else {
+      (ns, nf, nr, nrows) = if st.state == CSV_STATE_AFTER_CR {
+        s1 = if b == ASCII_LF { st with { pos = st.pos + 1, line = st.line + 1, state = 0 } } else {
           st with { state = 0 }
         };
         (s1, cur_field, cur_row, rows)
-      } else if st.state == 2 || st.state == 3 {
+      } else if st.state == CSV_STATE_QUOTED || st.state == CSV_STATE_QUOTE_END {
         step_csv_quoted(st, cur_field, cur_row, rows, b, cfg)
       } else { step_csv_unquoted(st, cur_field, cur_row, rows, b, cfg, base_offset) };
       st' = ns;
@@ -304,9 +359,9 @@ decode_csv(input: Utf8String, cfg: CsvConfig, base_offset: int) -> [CsvRow]
       rows' = nrows;
     };
     match fin.st.err {
-      #none -> if fin.st.state == 2 { #malformedCsv } else if fin.cur_row.len > 0
+      #none -> if fin.st.state == CSV_STATE_QUOTED { #malformedCsv } else if fin.cur_row.len > 0
         || fin.cur_field.len > 0
-        || fin.st.state == 3 {
+        || fin.st.state == CSV_STATE_QUOTE_END {
         fin.rows.push(
           CsvRow(
             base_offset: fin.st.rec_off,
@@ -333,9 +388,10 @@ tsv_escape_field(field: Utf8String) -> Utf8String {
     initial .acc: [int] = [];
     while i < raw.len;
     b = raw[i] else #outOfBounds -> 0;
-    acc' = if b == 92 { acc.push(92).push(92) } else if b == 9 { acc.push(92).push(116) } else if b == 10 {
-      acc.push(92).push(110)
-    } else if b == 13 { acc.push(92).push(114) } else { acc.push(b) };
+    acc' = if b == ASCII_BACKSLASH { acc.push(ASCII_BACKSLASH).push(ASCII_BACKSLASH) } else if b
+      == ASCII_TAB { acc.push(ASCII_BACKSLASH).push(ASCII_LOWER_T) } else if b == ASCII_LF {
+      acc.push(ASCII_BACKSLASH).push(ASCII_LOWER_N)
+    } else if b == ASCII_CR { acc.push(ASCII_BACKSLASH).push(ASCII_LOWER_R) } else { acc.push(b) };
   }.acc;
   utf8_bytes_to_string(out)
 }
@@ -355,23 +411,23 @@ tsv_unescape_field(escaped: Utf8String) -> Utf8String | TextCodecError {
     initial .bad = false;
     while pos < raw.len && !bad;
     b = raw[pos] else #outOfBounds -> 0;
-    if b == 92 {
+    if b == ASCII_BACKSLASH {
       if pos + 1 >= raw.len {
         bad' = true;
       } else {
         nxt = raw[pos + 1] else #outOfBounds -> 0;
-        if nxt == 92 {
-          out' = out.push(92);
-        } else if nxt == 116 {
-          out' = out.push(9);
-        } else if nxt == 110 {
-          out' = out.push(10);
-        } else if nxt == 114 {
-          out' = out.push(13);
+        if nxt == ASCII_BACKSLASH {
+          out' = out.push(ASCII_BACKSLASH);
+        } else if nxt == ASCII_LOWER_T {
+          out' = out.push(ASCII_TAB);
+        } else if nxt == ASCII_LOWER_N {
+          out' = out.push(ASCII_LF);
+        } else if nxt == ASCII_LOWER_R {
+          out' = out.push(ASCII_CR);
         } else {
           bad' = true;
         };
-        pos' = pos + 2;
+        pos' = pos + TSV_ESC_LEN;
       };
     } else {
       out' = out.push(b);

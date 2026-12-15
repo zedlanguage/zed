@@ -15,13 +15,16 @@ import rt.iter_drop_raw.{
 };
 
 /// Maximum flat-array element capacity eligible for freelist pooling (`64`).
-FLAT_SLAB_MAX_CAP: int = 64;
+FLAT_SLAB_MAX_CAP = 64;
 
 /// Number of exact-capacity buckets (`cap = 1..=64`).
-BUCKET_COUNT: int = 64;
+BUCKET_COUNT = 64;
 
 /// Maximum number of dead blocks retained per exact capacity bucket (`64`).
-BUCKET_POOL_LIMIT: int = 64;
+BUCKET_POOL_LIMIT = 64;
+
+/// Byte width of one runtime word slot in a flat slab payload.
+local FLAT_SLAB_WORD_BYTES = 8;
 
 /// Returns the bucket index (`0..64`) for an exact flat-array capacity (`1 <= cap <= 64`), or `#none`.
 bucket_for_cap(cap: int) -> #none | #some(int) = if cap <= 0 || cap > FLAT_SLAB_MAX_CAP { #none } else {
@@ -32,8 +35,8 @@ bucket_for_cap(cap: int) -> #none | #some(int) = if cap <= 0 || cap > FLAT_SLAB_
 bucket_for_size(bytes: int) -> #none | #some(int) {
   if bytes <= header_size() { #none } else {
     payload = bytes - header_size();
-    if payload mod 8 != 0 { #none } else {
-      cap = payload div 8;
+    if payload mod FLAT_SLAB_WORD_BYTES != 0 { #none } else {
+      cap = payload div FLAT_SLAB_WORD_BYTES;
       if cap <= 0 || cap > BUCKET_COUNT { #none } else { #some(cap - 1) }
     }
   }

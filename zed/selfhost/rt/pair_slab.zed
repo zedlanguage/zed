@@ -4,22 +4,22 @@
 //! `P0-5`).
 
 /// Exact byte size of a `#[repr(C)] NichedPairNode { refcount, left, right }`.
-NICHED_PAIR_NODE_BYTES: int = 24;
+NICHED_PAIR_NODE_BYTES = 24;
 
 /// Required byte alignment of a `NichedPairNode` (low 3 bits guaranteed zero).
-NICHED_PAIR_NODE_ALIGN: int = 8;
+NICHED_PAIR_NODE_ALIGN = 8;
 
 /// Exact byte size of a slab-backed 2-tuple slot (`24 B RcHeader + 2 * 16 B Word`).
-TUPLE2_SLAB_SLOT_BYTES: int = 56;
+TUPLE2_SLAB_SLOT_BYTES = 56;
 
 /// `RcHeader::flags` bit marking a `Tuple2Slab`-allocated 2-tuple (`0x8000`).
-TUPLE2_SLAB_FLAG: int = 32768;
+TUPLE2_SLAB_FLAG = 32768;
 
 /// Nodes allocated per 24-byte `NichedPairNode` slab chunk (`4096 * 24 = 98304 B`).
-NICHED_CHUNK_NODES: int = 4096;
+NICHED_CHUNK_NODES = 4096;
 
 /// Slots allocated per 56-byte `Tuple2Slab` chunk (`2048 * 56 = 114688 B`).
-TUPLE2_CHUNK_SLOTS: int = 2048;
+TUPLE2_CHUNK_SLOTS = 2048;
 
 /// Returns `true` iff [raw] is a `#leaf` (`0`) or low-bit tagged sentinel (not a heap node).
 ///
@@ -28,7 +28,7 @@ TUPLE2_CHUNK_SLOTS: int = 2048;
 ///
 /// ## Returns
 /// `true` when RC inc/dec must skip [raw].
-niched_raw_is_sentinel(raw: int) -> bool = raw <= 0 || raw mod 8 != 0;
+niched_raw_is_sentinel(raw: int) -> bool = raw <= 0 || raw mod NICHED_PAIR_NODE_ALIGN != 0;
 
 /// Encodes a bare atom ID [atom_id] into its 64-bit niched representation relative to [sentinel].
 ///
@@ -39,7 +39,7 @@ niched_raw_is_sentinel(raw: int) -> bool = raw <= 0 || raw mod 8 != 0;
 /// ## Returns
 /// `0` if `atom_id == sentinel`, otherwise `(atom_id * 8) + 1`.
 encode_niched_atom(atom_id: int, sentinel: int) -> int = if atom_id == sentinel { 0 } else {
-  atom_id * 8 + 1
+  atom_id * NICHED_PAIR_NODE_ALIGN + 1
 };
 
 /// Decodes a sentinel or low-bit-tagged bare atom [raw] back into its atom symbol ID.
@@ -50,9 +50,9 @@ encode_niched_atom(atom_id: int, sentinel: int) -> int = if atom_id == sentinel 
 ///
 /// ## Returns
 /// Decoded bare atom symbol ID.
-decode_niched_sentinel(raw: int, sentinel: int) -> int = if raw == 0 { sentinel } else if raw mod 8 == 1 {
-  raw div 8
-} else { sentinel };
+decode_niched_sentinel(raw: int, sentinel: int) -> int = if raw == 0 { sentinel } else if raw
+  mod NICHED_PAIR_NODE_ALIGN
+  == 1 { raw div NICHED_PAIR_NODE_ALIGN } else { sentinel };
 
 /// One 24-byte `NichedPairNode` slot in the pure-Zed selfhost slab model.
 struct NichedNodeSlot { rc: int, left: int, right: int }
@@ -79,10 +79,10 @@ pair_slab_new() -> PairSlabModel = PairSlabModel(
 );
 
 /// Converts a 0-based slot index [idx] into a non-zero 8-byte-aligned niched handle.
-local slot_to_handle(idx: int) -> int = (idx + 1) * 8;
+local slot_to_handle(idx: int) -> int = (idx + 1) * NICHED_PAIR_NODE_ALIGN;
 
 /// Converts a non-zero 8-byte-aligned niched handle [raw] back to its 0-based slot index.
-local handle_to_slot(raw: int) -> int = raw div 8 - 1;
+local handle_to_slot(raw: int) -> int = raw div NICHED_PAIR_NODE_ALIGN - 1;
 
 /// Allocates a 24-byte `NichedPairNode` with children [left] and [right] (`rc = 1`).
 ///

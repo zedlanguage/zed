@@ -50,55 +50,108 @@ import rt.word.{Word, word_as_atom, word_as_bool, word_as_int, word_is_unit, wor
 import rt.word_small.{word_is_small_bytes, word_is_small_str, word_small_len, word_unpack_small_bytes};
 
 /// Lowest reserved internal `ObjTag::AtomPayload` tag (`u32::MAX - 4 = 4294967291`).
-///
-/// ## Returns
+local RESERVED_INTERNAL_ATOM_MIN = 4294967291;
+
+/// Key-path step kind codes (`field`, `gen`, `siteRank`, `seqKey`).
+local STEP_FIELD = 2;
+
+/// Key-path step kind code for `#gen`.
+local STEP_GEN = 3;
+
+/// Key-path step kind code for `#siteRank`.
+local STEP_SITE_RANK = 4;
+
+/// Key-path step kind code for `#seqKey`.
+local STEP_SEQ_KEY = 5;
+
+/// Decimal radix (`10`) and key-path pair stride (`2`).
+local DEC_RADIX = 10;
+
+/// Number of words per `(step_tag, payload)` pair in key-path formatting.
+local PAIR_STRIDE = 2;
+
+/// ASCII codes for key-path and value formatting.
+local ASCII_TAB = 9;
+
+/// ASCII line feed (`'\n'`).
+local ASCII_LF = 10;
+
+/// ASCII carriage return (`'\r'`).
+local ASCII_CR = 13;
+
+/// ASCII double quote (`'"'`).
+local ASCII_DQUOTE = 34;
+
+/// ASCII hash (`'#'`).
+local ASCII_HASH = 35;
+
+/// ASCII open parenthesis (`'('`).
+local ASCII_LPAREN = 40;
+
+/// ASCII close parenthesis (`')'`).
+local ASCII_RPAREN = 41;
+
+/// ASCII minus (`'-'`).
+local ASCII_MINUS = 45;
+
+/// ASCII dot (`'.'`).
+local ASCII_DOT = 46;
+
+/// ASCII zero digit (`'0'`).
+local ASCII_DIGIT_0 = 48;
+
+/// ASCII at-sign (`'@'`).
+local ASCII_AT = 64;
+
+/// ASCII open bracket (`'['`).
+local ASCII_LBRACKET = 91;
+
+/// ASCII backslash (`'\\'`).
+local ASCII_BACKSLASH = 92;
+
+/// ASCII close bracket (`']'`).
+local ASCII_RBRACKET = 93;
+
+/// ASCII lowercase `'n'` (`110`), `'r'` (`114`), `'t'` (`116`).
+local ASCII_LOWER_N = 110;
+
+/// ASCII lowercase `'r'`.
+local ASCII_LOWER_R = 114;
+
+/// ASCII lowercase `'t'`.
+local ASCII_LOWER_T = 116;
+
+/// Zero-arg helper returning ASCII `", "` separator bytes.
+local sep_comma_space() -> [int] = [44, 32];
+
+/// Zero-arg helper returning ASCII `"bytes("`.
+local pfx_bytes() -> [int] = [98, 121, 116, 101, 115, 40];
+
+/// Zero-arg helper returning ASCII `"family("`.
+local pfx_family() -> [int] = [102, 97, 109, 105, 108, 121, 40];
+
 /// Reserved internal atom boundary `4294967291`.
-reserved_internal_atom_min() -> int = 4294967291;
+reserved_internal_atom_min() -> int = RESERVED_INTERNAL_ATOM_MIN;
 
 /// Step kind tag: dynamic collection key value `KeyStep::Key(v)` (`0`).
-///
-/// ## Returns
-/// `0`.
 step_key() -> int = 0;
 
 /// Step kind tag: positional rank `KeyStep::Rank(r)` (`1`).
-///
-/// ## Returns
-/// `1`.
 step_rank() -> int = 1;
 
 /// Step kind tag: record field label `KeyStep::Field(name)` (`2`).
-///
-/// ## Returns
-/// `2`.
-step_field() -> int = 2;
+step_field() -> int = STEP_FIELD;
 
 /// Step kind tag: generation loop step `KeyStep::Gen(t)` (`3`).
-///
-/// ## Returns
-/// `3`.
-step_gen() -> int = 3;
+step_gen() -> int = STEP_GEN;
 
 /// Step kind tag: static site rank `KeyStep::SiteRank(r)` (`4`).
-///
-/// ## Returns
-/// `4`.
-step_site_rank() -> int = 4;
+step_site_rank() -> int = STEP_SITE_RANK;
 
 /// Step kind tag: explicit sequence key `KeyStep::SeqKey(k)` (`5`).
-///
-/// ## Returns
-/// `5`.
-step_seq_key() -> int = 5;
+step_seq_key() -> int = STEP_SEQ_KEY;
 
 /// Returns `true` when [word] is a user-visible loose failure `#atom` (bare or payloaded).
-///
-/// ## Params
-/// - [heap]: Live [RtHeap].
-/// - [word]: Value word to inspect.
-///
-/// ## Returns
-/// `true` for bare atoms and non-reserved `AtomPayload` heap objects.
 is_user_atom(heap: RtHeap, word: Word) -> bool = match word_as_atom(word) {
   #none -> match heap_header(heap, word) {
     #rtErr(_) -> false,
@@ -108,13 +161,6 @@ is_user_atom(heap: RtHeap, word: Word) -> bool = match word_as_atom(word) {
 };
 
 /// Appends [src] bytes onto [dst].
-///
-/// ## Params
-/// - [dst]: Destination buffer.
-/// - [src]: Source bytes.
-///
-/// ## Returns
-/// Extended byte array.
 local push_bytes(dst: [int], src: [int]) -> [int] = loop i {
   initial .out = dst;
   while i < src.len;
@@ -122,47 +168,35 @@ local push_bytes(dst: [int], src: [int]) -> [int] = loop i {
 }.out;
 
 /// Appends decimal ASCII representation of signed integer [n] onto [dst].
-///
-/// ## Params
-/// - [dst]: Owned destination buffer.
-/// - [n]: Signed integer.
-///
-/// ## Returns
-/// Extended byte buffer.
-local push_int_dec(dst: [int], n: int) -> [int] = if n == 0 { dst.push(48) } else {
+local push_int_dec(dst: [int], n: int) -> [int] = if n == 0 { dst.push(ASCII_DIGIT_0) } else {
   neg = n < 0;
   mag = if neg then -n else n;
   rev = loop {
     initial x = mag;
     initial .ds: [int] = [];
     while x > 0;
-    ds' = ds.push(48 + x mod 10);
-    x' = x div 10;
+    ds' = ds.push(ASCII_DIGIT_0 + x mod DEC_RADIX);
+    x' = x div DEC_RADIX;
   }.ds;
-  b0 = if neg then dst.push(45) else dst;
+  b0 = if neg then dst.push(ASCII_MINUS) else dst;
   loop i {
     initial .out = b0;
     while i < rev.len;
-    out' = out.push(rev[rev.len - 1 - i] else #outOfBounds -> 48);
+    out' = out.push(rev[rev.len - 1 - i] else #outOfBounds -> ASCII_DIGIT_0);
   }.out
 };
 
 /// Appends Rust-debug-escaped quoted UTF-8 string bytes (`"..."`) onto [dst].
-///
-/// ## Params
-/// - [dst]: Owned destination buffer.
-/// - [raw]: Raw UTF-8 string bytes.
-///
-/// ## Returns
-/// Extended byte buffer with quotes and escapes (`\"`, `\\`, `\n`, `\r`, `\t`).
 local push_quoted_str(dst: [int], raw: [int]) -> [int] = loop i {
-  initial .out = dst.push(34);
+  initial .out = dst.push(ASCII_DQUOTE);
   while i < raw.len;
   b = raw[i] else #outOfBounds -> 0;
-  out' = if b == 34 { out.push(92).push(34) } else if b == 92 { out.push(92).push(92) } else if b == 10 {
-    out.push(92).push(110)
-  } else if b == 13 { out.push(92).push(114) } else if b == 9 { out.push(92).push(116) } else { out.push(b) };
-}.out.push(34);
+  out' = if b == ASCII_DQUOTE { out.push(ASCII_BACKSLASH).push(ASCII_DQUOTE) } else if b == ASCII_BACKSLASH {
+    out.push(ASCII_BACKSLASH).push(ASCII_BACKSLASH)
+  } else if b == ASCII_LF { out.push(ASCII_BACKSLASH).push(ASCII_LOWER_N) } else if b == ASCII_CR {
+    out.push(ASCII_BACKSLASH).push(ASCII_LOWER_R)
+  } else if b == ASCII_TAB { out.push(ASCII_BACKSLASH).push(ASCII_LOWER_T) } else { out.push(b) };
+}.out.push(ASCII_DQUOTE);
 
 /// Iterative formatting work-stack task mirroring `FmtTask`.
 ///
@@ -172,37 +206,20 @@ local push_quoted_str(dst: [int], raw: [int]) -> [int] = loop i {
 local type FmtTask = #fmtVal(Word) | #fmtText([int]);
 
 /// Pushes `(item0, item1, ...)` formatting tasks onto [stack] and opens `(` in [out].
-///
-/// ## Params
-/// - [out]: Owned byte buffer.
-/// - [items]: Sequence element words.
-/// - [stack]: Iterative work stack.
-///
-/// ## Returns
-/// `(updated_out, updated_stack)`.
 local push_joined_seq(out: [int], items: [Word], stack: [FmtTask]) -> ([int], [FmtTask]) {
-  s0 = stack.push(#fmtText([41]));
+  s0 = stack.push(#fmtText([ASCII_RPAREN]));
   s1 = loop i {
     initial .st = s0;
     while i < items.len;
     idx = items.len - 1 - i;
     w = items[idx] else #outOfBounds -> word_unit();
     st1 = st.push(#fmtVal(w));
-    st' = if idx > 0 then st1.push(#fmtText([44, 32])) else st1;
+    st' = if idx > 0 then st1.push(#fmtText(sep_comma_space())) else st1;
   }.st;
-  (out.push(40), s1)
+  (out.push(ASCII_LPAREN), s1)
 }
 
 /// Formats one heap-pointer [Word] into [out] and pushes child tasks onto [stack].
-///
-/// ## Params
-/// - [heap]: Live [RtHeap].
-/// - [out]: Owned byte buffer.
-/// - [w]: Live heap pointer [Word].
-/// - [stack]: Iterative work stack.
-///
-/// ## Returns
-/// `(updated_out, updated_stack)` or [#rtErr].
 local fmt_heap_word(heap: RtHeap, out: [int], w: Word, stack: [FmtTask]) -> ([int], [FmtTask])
   | RtError = match heap_ptr_of(w) {
   #rtErr(e) -> #rtErr(e),
@@ -217,7 +234,7 @@ local fmt_heap_word(heap: RtHeap, out: [int], w: Word, stack: [FmtTask]) -> ([in
         }
       } else if tag == obj_tag_bytes_buf() || tag == obj_tag_bytes_slice() {
         bs = heap_bytes_slice_from_ptr(heap, addr);
-        (push_int_dec(push_bytes(out, [98, 121, 116, 101, 115, 40]), bs.len).push(41), stack)
+        (push_int_dec(push_bytes(out, pfx_bytes()), bs.len).push(ASCII_RPAREN), stack)
       } else if tag == obj_tag_tuple() || tag == obj_tag_array() {
         push_joined_seq(out, slot.words.slice(0, slot.hdr.len), stack)
       } else if tag == obj_tag_flat_i64() || tag == obj_tag_flat_f64() {
@@ -236,16 +253,16 @@ local fmt_heap_word(heap: RtHeap, out: [int], w: Word, stack: [FmtTask]) -> ([in
           items -> push_joined_seq(out, items, stack),
         }
       } else if tag == obj_tag_flat_map() {
-        (push_int_dec(push_bytes(out, [102, 97, 109, 105, 108, 121, 40]), slot.hdr.len).push(41), stack)
+        (push_int_dec(push_bytes(out, pfx_family()), slot.hdr.len).push(ASCII_RPAREN), stack)
       } else if tag == obj_tag_pmap() {
         match heap_pmap_entries(heap, w) {
           #rtErr(e) -> #rtErr(e),
-          es -> (push_int_dec(push_bytes(out, [102, 97, 109, 105, 108, 121, 40]), es.len).push(41), stack),
+          es -> (push_int_dec(push_bytes(out, pfx_family()), es.len).push(ASCII_RPAREN), stack),
         }
       } else if tag == obj_tag_pset() {
         match heap_pset_to_vec(heap, w) {
           #rtErr(e) -> #rtErr(e),
-          es -> (push_int_dec(push_bytes(out, [102, 97, 109, 105, 108, 121, 40]), es.len).push(41), stack),
+          es -> (push_int_dec(push_bytes(out, pfx_family()), es.len).push(ASCII_RPAREN), stack),
         }
       } else if tag == obj_tag_range() {
         body = slot_read_range(slot);
@@ -259,26 +276,22 @@ local fmt_heap_word(heap: RtHeap, out: [int], w: Word, stack: [FmtTask]) -> ([in
         }
       } else if tag == obj_tag_atom_payload() {
         payload = slot.words[0] else #outOfBounds -> word_unit();
-        b1 = push_int_dec(out.push(35), slot.hdr.len).push(40);
-        (b1, stack.push(#fmtText([41])).push(#fmtVal(payload)))
+        b1 = push_int_dec(out.push(ASCII_HASH), slot.hdr.len).push(ASCII_LPAREN);
+        (b1, stack.push(#fmtText([ASCII_RPAREN])).push(#fmtVal(payload)))
       } else if tag == obj_tag_record() {
-        (push_int_dec(push_bytes(out, [114, 101, 99, 111, 114, 100, 40]), slot.hdr.len).push(41), stack)
+        (
+          push_int_dec(push_bytes(out, [114, 101, 99, 111, 114, 100, 40]), slot.hdr.len).push(ASCII_RPAREN),
+          stack,
+        )
       } else if tag == obj_tag_interval_set() {
         iv_pfx = [73, 110, 116, 101, 114, 118, 97, 108, 83, 101, 116, 40];
-        (push_int_dec(push_bytes(out, iv_pfx), slot.hdr.len).push(41), stack)
-      } else { (push_int_dec(push_bytes(out, [111, 98, 106, 40]), tag).push(41), stack) }
+        (push_int_dec(push_bytes(out, iv_pfx), slot.hdr.len).push(ASCII_RPAREN), stack)
+      } else { (push_int_dec(push_bytes(out, [111, 98, 106, 40]), tag).push(ASCII_RPAREN), stack) }
     },
   },
 };
 
 /// Formats one [Word] into UTF-8 diagnostic bytes matching `format_word_diag`.
-///
-/// ## Params
-/// - [heap]: Live [RtHeap].
-/// - [root]: Value [Word] to format.
-///
-/// ## Returns
-/// UTF-8 byte slice or [#rtErr].
 format_word_diag_bytes(heap: RtHeap, root: Word) -> [int] | RtError {
   st = loop {
     initial .out: [int] = [];
@@ -300,7 +313,7 @@ format_word_diag_bytes(heap: RtHeap, root: Word) -> [int] | RtError {
           out' = push_quoted_str(out, word_unpack_small_bytes(w));
           stack' = rest;
         } else if word_is_small_bytes(w) {
-          out' = push_int_dec(push_bytes(out, [98, 121, 116, 101, 115, 40]), word_small_len(w)).push(41);
+          out' = push_int_dec(push_bytes(out, pfx_bytes()), word_small_len(w)).push(ASCII_RPAREN);
           stack' = rest;
         } else {
           match word_as_bool(w) {
@@ -325,7 +338,7 @@ format_word_diag_bytes(heap: RtHeap, root: Word) -> [int] | RtError {
                   },
                 },
                 aid -> {
-                  out' = push_int_dec(out.push(35), aid);
+                  out' = push_int_dec(out.push(ASCII_HASH), aid);
                   stack' = rest;
                 },
               },
@@ -343,13 +356,6 @@ format_word_diag_bytes(heap: RtHeap, root: Word) -> [int] | RtError {
 }
 
 /// Formats one [Word] in canonical diagnostic notation matching `zed_rt::keypath_fmt::format_word_diag`.
-///
-/// ## Params
-/// - [heap]: Live [RtHeap].
-/// - [root]: Value [Word].
-///
-/// ## Returns
-/// Canonical diagnostic string or [#rtErr].
 format_word_diag(heap: RtHeap, root: Word) -> Utf8String | RtError = match format_word_diag_bytes(
   heap,
   root,
@@ -359,23 +365,15 @@ format_word_diag(heap: RtHeap, root: Word) -> Utf8String | RtError = match forma
 };
 
 /// Formats `(kind, value)` step pairs into canonical `KeyPath::show` notation (`"[...]"`).
-///
-/// ## Params
-/// - [heap]: Live [RtHeap].
-/// - [pairs]: Even-length array of `(kind_word, arg_word)` pairs.
-///
-/// ## Returns
-/// Canonical `"[...]"` string or [#rtErr].
-format_keypath_steps(heap: RtHeap, pairs: [Word]) -> Utf8String | RtError = if pairs.len mod 2 != 0 {
-  rt_err_out_of_bounds(pairs.len, pairs.len)
-} else {
+format_keypath_steps(heap: RtHeap, pairs: [Word]) -> Utf8String | RtError = if pairs.len mod PAIR_STRIDE
+  != 0 { rt_err_out_of_bounds(pairs.len, pairs.len) } else {
   st = loop {
     initial idx = 0;
-    initial .out: [int] = [91];
+    initial .out: [int] = [ASCII_LBRACKET];
     initial .err: RtError | #none = #none;
     initial .has_err = false;
     while idx < pairs.len && !has_err;
-    o0 = if idx > 0 then push_bytes(out, [44, 32]) else out;
+    o0 = if idx > 0 then push_bytes(out, sep_comma_space()) else out;
     kw = pairs[idx] else #outOfBounds -> word_unit();
     arg = pairs[idx + 1] else #outOfBounds -> word_unit();
     match word_as_int(kw) {
@@ -386,7 +384,7 @@ format_keypath_steps(heap: RtHeap, pairs: [Word]) -> Utf8String | RtError = if p
       kind -> {
         if kind == step_rank() {
           r = match word_as_int(arg) { #none -> 0, v -> v };
-          out' = push_int_dec(o0.push(64), r);
+          out' = push_int_dec(o0.push(ASCII_AT), r);
         } else if kind == step_field() {
           match heap_rope_to_utf8_bytes(heap, arg) {
             #rtErr(e) -> {
@@ -394,18 +392,18 @@ format_keypath_steps(heap: RtHeap, pairs: [Word]) -> Utf8String | RtError = if p
               has_err' = true;
             },
             bs -> {
-              out' = push_bytes(o0.push(46), bs);
+              out' = push_bytes(o0.push(ASCII_DOT), bs);
             },
           };
         } else if kind == step_gen() {
           t = match word_as_int(arg) { #none -> 0, v -> v };
-          out' = push_int_dec(push_bytes(o0, [103, 101, 110, 40]), t).push(41);
+          out' = push_int_dec(push_bytes(o0, [103, 101, 110, 40]), t).push(ASCII_RPAREN);
         } else if kind == step_site_rank() {
           r = match word_as_int(arg) { #none -> 0, v -> v };
-          out' = push_int_dec(push_bytes(o0, [115, 105, 116, 101, 40]), r).push(41);
+          out' = push_int_dec(push_bytes(o0, [115, 105, 116, 101, 40]), r).push(ASCII_RPAREN);
         } else if kind == step_seq_key() {
           k = match word_as_int(arg) { #none -> 0, v -> v };
-          out' = push_int_dec(push_bytes(o0, [115, 101, 113, 40]), k).push(41);
+          out' = push_int_dec(push_bytes(o0, [115, 101, 113, 40]), k).push(ASCII_RPAREN);
         } else {
           match format_word_diag_bytes(heap, arg) {
             #rtErr(e) -> {
@@ -417,9 +415,9 @@ format_keypath_steps(heap: RtHeap, pairs: [Word]) -> Utf8String | RtError = if p
             },
           };
         };
-        idx' = idx + 2;
+        idx' = idx + PAIR_STRIDE;
       },
     };
   };
-  match st.err { #none -> utf8_bytes_to_string(st.out.push(93)), #rtErr(e) -> #rtErr(e) }
+  match st.err { #none -> utf8_bytes_to_string(st.out.push(ASCII_RBRACKET)), #rtErr(e) -> #rtErr(e) }
 };

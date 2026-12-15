@@ -6,96 +6,144 @@ import rt.memo.framing.{push_le_bytes};
 
 import rt.word_atoms.{mask_u32};
 
+/// Low-byte mask (`0xFF`).
+local BYTE_MASK = 255;
+
+/// Number of bits per byte (`8`).
+local BITS_PER_BYTE = 8;
+
+/// Bit width of a 32-bit word (`32`).
+local U32_BITS = 32;
+
+/// Number of bytes per 32-bit word (`4`).
+local U32_BYTES = 4;
+
+/// SHA-256 and HMAC-SHA-256 block size (`64`) and digest length (`32`).
+local HMAC_BLOCK_BYTES = 64;
+
+/// SHA-256 digest and HKDF PRK / ChaCha20 key byte length (`32`).
+local SHA256_BYTES = 32;
+
+/// HMAC inner pad byte (`0x36 = 54`).
+local HMAC_IPAD = 54;
+
+/// HMAC outer pad byte (`0x5C = 92`).
+local HMAC_OPAD = 92;
+
+/// Maximum HKDF-Expand output byte length (`255 * 32 = 8160`).
+local HKDF_MAX_OUT = 8160;
+
+/// Maximum TLS 1.3 HKDF label length (`255 - 6 = 249`) and `"tls13 "` prefix length (`6`).
+local TLS13_MAX_LABEL = 249;
+
+/// Length of the `"tls13 "` HKDF label prefix (`6`).
+local TLS13_PREFIX_LEN = 6;
+
+/// Zero-arg helper returning ASCII `"tls13 "` prefix bytes.
+local tls13_label_prefix() -> [int] = [116, 108, 115, 49, 51, 32];
+
+/// Zero-arg helper returning ASCII `"finished"` label bytes.
+local tls13_finished_label() -> [int] = [102, 105, 110, 105, 115, 104, 101, 100];
+
+/// ChaCha20 quarter-round rotation amounts (`16`, `12`, `8`, `7`) and double-round count (`10`).
+local CHACHA_ROTL_16 = 16;
+
+/// ChaCha20 quarter-round rotation (`12`).
+local CHACHA_ROTL_12 = 12;
+
+/// ChaCha20 quarter-round rotation (`7`).
+local CHACHA_ROTL_7 = 7;
+
+/// Number of ChaCha20 double-rounds (`10`, i.e., 20 rounds total).
+local CHACHA_DOUBLE_ROUNDS = 10;
+
+/// ChaCha20 state word count (`16`) and block size (`64` bytes).
+local CHACHA_STATE_WORDS = 16;
+
+/// ChaCha20 32-bit block counter limit (`2^32`).
+local CHACHA_COUNTER_LIMIT = 4294967296;
+
+/// ChaCha20 constant words (`"expand 32-byte k"` in little-endian `u32`).
+local CHACHA_CONST_0 = 1634760805;
+
+/// ChaCha20 constant word 1 (`"nd 3"`).
+local CHACHA_CONST_1 = 857760878;
+
+/// ChaCha20 constant word 2 (`"2-by"`).
+local CHACHA_CONST_2 = 2036477234;
+
+/// ChaCha20 constant word 3 (`"te k"`).
+local CHACHA_CONST_3 = 1797285236;
+
+/// Poly1305 prime exponent (`130`) and offset (`5`, for `p = 2^130 - 5`).
+local POLY1305_PRIME_EXP = 130;
+
+/// Poly1305 prime subtrahend (`5`, for `p = 2^130 - 5`).
+local POLY1305_PRIME_SUB = 5;
+
+/// Poly1305 block and authentication tag size in bytes (`16`).
+local POLY1305_BLOCK_BYTES = 16;
+
+/// Poly1305 `r` clamp masks: high-nibble clear (`0x0F = 15`) and low-2-bits clear (`0xFC = 252`).
+local POLY1305_CLAMP_HI = 15;
+
+/// Poly1305 `r` low-2-bits clamp mask (`0xFC = 252`).
+local POLY1305_CLAMP_LO = 252;
+
 /// Appends [src] onto [dst] in `O(src.len)`.
-///
-/// ## Params
-/// - [dst]: Destination buffer.
-/// - [src]: Source bytes.
-///
-/// ## Returns
-/// Extended buffer.
 local push_b(dst: [int], src: [int]) -> [int] = loop i {
   initial .out = dst;
   while i < src.len;
-  out' = out.push(bitAnd(src[i] else #outOfBounds -> 0, 255));
+  out' = out.push(bitAnd(src[i] else #outOfBounds -> 0, BYTE_MASK));
 }.out;
 
 /// Copies `[start, end)` from [buf].
-///
-/// ## Params
-/// - [buf]: Source buffer.
-/// - [start]: Start index.
-/// - [end]: Exclusive end index.
-///
-/// ## Returns
-/// Copied byte slice.
 local slice_b(buf: [int], start: int, end: int) -> [int] = loop i {
   initial .out: [int] = [];
   while start + i < end;
-  out' = out.push(bitAnd(buf[start + i] else #outOfBounds -> 0, 255));
+  out' = out.push(bitAnd(buf[start + i] else #outOfBounds -> 0, BYTE_MASK));
 }.out;
 
 /// Constant-time-style full-slice equality on byte buffers.
-///
-/// ## Params
-/// - [a]: First slice.
-/// - [b]: Second slice.
-///
-/// ## Returns
-/// `true` iff identical length and contents.
 ct_eq_bytes(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
   diff = loop i {
     initial .acc = 0;
     while i < a.len;
-    x = bitAnd(a[i] else #outOfBounds -> 0, 255);
-    y = bitAnd(b[i] else #outOfBounds -> 0, 255);
+    x = bitAnd(a[i] else #outOfBounds -> 0, BYTE_MASK);
+    y = bitAnd(b[i] else #outOfBounds -> 0, BYTE_MASK);
     acc' = bitOr(acc, bitXor(x, y));
   }.acc;
   diff == 0
 };
 
 /// Computes RFC 2104 / RFC 4231 HMAC-SHA256 matching `zed_rt::tls_tcp::crypto::hmac_sha256`.
-///
-/// ## Params
-/// - [key]: Secret key bytes.
-/// - [msg]: Message bytes.
-///
-/// ## Returns
-/// 32-byte HMAC-SHA256 authentication tag.
 hmac_sha256(key: [int], msg: [int]) -> [int] {
-  k0 = if key.len > 64 then sha256_bytes(key) else key;
+  k0 = if key.len > HMAC_BLOCK_BYTES then sha256_bytes(key) else key;
   block_key = loop i {
     initial .out: [int] = [];
-    while i < 64;
-    out' = out.push(if i < k0.len then bitAnd(k0[i] else #outOfBounds -> 0, 255) else 0);
+    while i < HMAC_BLOCK_BYTES;
+    out' = out.push(if i < k0.len then bitAnd(k0[i] else #outOfBounds -> 0, BYTE_MASK) else 0);
   }.out;
   ipad = loop i {
     initial .out: [int] = [];
-    while i < 64;
-    out' = out.push(bitXor(block_key[i] else #outOfBounds -> 0, 54));
+    while i < HMAC_BLOCK_BYTES;
+    out' = out.push(bitXor(block_key[i] else #outOfBounds -> 0, HMAC_IPAD));
   }.out;
   inner_hash = sha256_bytes(push_b(ipad, msg));
   opad = loop i {
     initial .out: [int] = [];
-    while i < 64;
-    out' = out.push(bitXor(block_key[i] else #outOfBounds -> 0, 92));
+    while i < HMAC_BLOCK_BYTES;
+    out' = out.push(bitXor(block_key[i] else #outOfBounds -> 0, HMAC_OPAD));
   }.out;
   sha256_bytes(push_b(opad, inner_hash))
 }
 
 /// Computes RFC 5869 §2.2 HKDF-Extract using SHA-256 (empty salt uses 32 zero bytes).
-///
-/// ## Params
-/// - [salt]: Optional salt bytes.
-/// - [ikm]: Input keying material.
-///
-/// ## Returns
-/// 32-byte pseudorandom key (PRK).
 hkdf_extract(salt: [int], ikm: [int]) -> [int] {
   eff_salt = if salt.len == 0 {
     loop i {
       initial .zs: [int] = [];
-      while i < 32;
+      while i < SHA256_BYTES;
       zs' = zs.push(0);
     }.zs
   } else { salt };
@@ -103,26 +151,18 @@ hkdf_extract(salt: [int], ikm: [int]) -> [int] {
 }
 
 /// Computes RFC 5869 §2.3 HKDF-Expand producing [out_len] bytes (`<= 8160`).
-///
-/// ## Params
-/// - [prk]: 32-byte pseudorandom key.
-/// - [info]: Context info bytes.
-/// - [out_len]: Desired output byte count (`0..=8160`).
-///
-/// ## Returns
-/// Output key material or `#none` if `prk.len != 32` or `out_len` is out of bounds.
-hkdf_expand(prk: [int], info: [int], out_len: int) -> [int] | #none = if prk.len != 32
+hkdf_expand(prk: [int], info: [int], out_len: int) -> [int] | #none = if prk.len != SHA256_BYTES
   || out_len < 0
-  || out_len > 8160 { #none } else {
+  || out_len > HKDF_MAX_OUT { #none } else {
   loop {
     initial .prev: [int] = [];
     initial .out: [int] = [];
     initial ctr = 1;
     while out.len < out_len;
-    inp = push_b(prev, info).push(bitAnd(ctr, 255));
+    inp = push_b(prev, info).push(bitAnd(ctr, BYTE_MASK));
     nxt = hmac_sha256(prk, inp);
     rem = out_len - out.len;
-    take = if rem < 32 then rem else 32;
+    take = if rem < SHA256_BYTES then rem else SHA256_BYTES;
     out' = push_b(out, slice_b(nxt, 0, take));
     prev' = nxt;
     ctr' = ctr + 1;
@@ -130,125 +170,73 @@ hkdf_expand(prk: [int], info: [int], out_len: int) -> [int] | #none = if prk.len
 };
 
 /// Computes RFC 8446 §7.1 `HKDF-Expand-Label(secret, label, context, out_len)` with `"tls13 "` prefix.
-///
-/// ## Params
-/// - [secret]: 32-byte traffic secret.
-/// - [label]: ASCII label bytes (`1..=249`).
-/// - [context]: Transcript hash or empty context (`0..=255`).
-/// - [out_len]: Desired output byte count (`0..=8160`).
-///
-/// ## Returns
-/// Derived key bytes or `#none` on invalid bounds.
 hkdf_expand_label(secret: [int], label: [int], context: [int], out_len: int) -> [int] | #none = if secret.len
-  != 32
+  != SHA256_BYTES
   || label.len == 0
-  || label.len > 249
-  || context.len > 255
+  || label.len > TLS13_MAX_LABEL
+  || context.len > BYTE_MASK
   || out_len < 0
-  || out_len > 8160 { #none } else {
-  prefix = [116, 108, 115, 49, 51, 32];
-  h0 = [bitAnd(shr(out_len, 8), 255), bitAnd(out_len, 255), 6 + label.len];
+  || out_len > HKDF_MAX_OUT { #none } else {
+  prefix = tls13_label_prefix();
+  h0 = [
+    bitAnd(shr(out_len, BITS_PER_BYTE), BYTE_MASK),
+    bitAnd(out_len, BYTE_MASK),
+    TLS13_PREFIX_LEN + label.len,
+  ];
   h1 = push_b(push_b(h0, prefix), label).push(context.len);
   hkdf_label = push_b(h1, context);
   hkdf_expand(secret, hkdf_label, out_len)
 };
 
 /// Computes RFC 8446 §7.1 `Derive-Secret(secret, label, messages)`.
-///
-/// ## Params
-/// - [secret]: 32-byte secret.
-/// - [label]: ASCII label bytes.
-/// - [messages]: Concatenated handshake transcript messages.
-///
-/// ## Returns
-/// 32-byte derived secret.
 derive_secret(secret: [int], label: [int], messages: [int]) -> [int] = match hkdf_expand_label(
   secret,
   label,
   sha256_bytes(messages),
-  32,
+  SHA256_BYTES,
 ) {
   #none -> [],
   out -> out,
 };
 
 /// Computes RFC 8446 §4.4.4 `Finished` `verify_data` over [transcript].
-///
-/// ## Params
-/// - [base_secret]: 32-byte handshake traffic secret.
-/// - [transcript]: Handshake transcript bytes.
-///
-/// ## Returns
-/// 32-byte `Finished` MAC.
 finished_verify_data(base_secret: [int], transcript: [int]) -> [int] {
-  fin_label = [102, 105, 110, 105, 115, 104, 101, 100];
-  fin_key = match hkdf_expand_label(base_secret, fin_label, [], 32) { #none -> [], k -> k };
+  fin_label = tls13_finished_label();
+  fin_key = match hkdf_expand_label(base_secret, fin_label, [], SHA256_BYTES) { #none -> [], k -> k };
   hmac_sha256(fin_key, sha256_bytes(transcript))
 }
 
 /// Rotates unsigned 32-bit word [x] left by [n] bits.
-///
-/// ## Params
-/// - [x]: 32-bit unsigned integer.
-/// - [n]: Shift count in `1..=31`.
-///
-/// ## Returns
-/// Rotated 32-bit unsigned integer.
-local rotl32(x: int, n: int[0..=31]) -> int = mask_u32(bitOr(shl(x, n), shr(x, 32 - n)));
+local rotl32(x: int, n: int[0..=31]) -> int = mask_u32(bitOr(shl(x, n), shr(x, U32_BITS - n)));
 
 /// Reads a little-endian `u32` from [src] at [off].
-///
-/// ## Params
-/// - [src]: Byte array.
-/// - [off]: Offset.
-///
-/// ## Returns
-/// Unsigned 32-bit word.
 local read_u32_le(src: [int], off: int) -> int {
-  b0 = bitAnd(src[off] else #outOfBounds -> 0, 255);
-  b1 = bitAnd(src[off + 1] else #outOfBounds -> 0, 255);
-  b2 = bitAnd(src[off + 2] else #outOfBounds -> 0, 255);
-  b3 = bitAnd(src[off + 3] else #outOfBounds -> 0, 255);
-  bitOr(b0, bitOr(shl(b1, 8), bitOr(shl(b2, 16), shl(b3, 24))))
+  b0 = bitAnd(src[off] else #outOfBounds -> 0, BYTE_MASK);
+  b1 = bitAnd(src[off + 1] else #outOfBounds -> 0, BYTE_MASK);
+  b2 = bitAnd(src[off + 2] else #outOfBounds -> 0, BYTE_MASK);
+  b3 = bitAnd(src[off + 3] else #outOfBounds -> 0, BYTE_MASK);
+  bitOr(b0, bitOr(shl(b1, BITS_PER_BYTE), bitOr(shl(b2, CHACHA_ROTL_16), shl(b3, 24))))
 }
 
 /// Updates word [idx] in ChaCha20 state [st] without `RC=2` fallback aliasing.
-///
-/// ## Params
-/// - [st]: 16-word ChaCha20 state.
-/// - [idx]: Word index.
-/// - [v]: Replacement 32-bit word.
-///
-/// ## Returns
-/// Updated ChaCha20 state.
 local set_u32_word(st: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < st.len {
   st.set(idx, v) else #outOfBounds -> []
 } else { st };
 
 /// Applies one ChaCha20 quarter-round to state indices `(ia, ib, ic, id)`.
-///
-/// ## Params
-/// - [st]: 16-word ChaCha20 state.
-/// - [ia]: Index `a`.
-/// - [ib]: Index `b`.
-/// - [ic]: Index `c`.
-/// - [id]: Index `d`.
-///
-/// ## Returns
-/// Updated 16-word state.
 local chacha_qr(st: [int], ia: int, ib: int, ic: int, id: int) -> [int] {
   a0 = st[ia] else #outOfBounds -> 0;
   b0 = st[ib] else #outOfBounds -> 0;
   c0 = st[ic] else #outOfBounds -> 0;
   d0 = st[id] else #outOfBounds -> 0;
   a1 = mask_u32(a0 + b0);
-  d1 = rotl32(bitXor(d0, a1), 16);
+  d1 = rotl32(bitXor(d0, a1), CHACHA_ROTL_16);
   c1 = mask_u32(c0 + d1);
-  b1 = rotl32(bitXor(b0, c1), 12);
+  b1 = rotl32(bitXor(b0, c1), CHACHA_ROTL_12);
   a2 = mask_u32(a1 + b1);
-  d2 = rotl32(bitXor(d1, a2), 8);
+  d2 = rotl32(bitXor(d1, a2), BITS_PER_BYTE);
   c2 = mask_u32(c1 + d2);
-  b2 = rotl32(bitXor(b1, c2), 7);
+  b2 = rotl32(bitXor(b1, c2), CHACHA_ROTL_7);
   s1 = set_u32_word(st, ia, a2);
   s2 = set_u32_word(s1, ib, b2);
   s3 = set_u32_word(s2, ic, c2);
@@ -256,20 +244,12 @@ local chacha_qr(st: [int], ia: int, ib: int, ic: int, id: int) -> [int] {
 }
 
 /// Generates one 64-byte RFC 8439 §2.3 ChaCha20 keystream block.
-///
-/// ## Params
-/// - [key]: 32-byte key.
-/// - [counter]: 32-bit block counter.
-/// - [nonce]: 12-byte nonce.
-///
-/// ## Returns
-/// 64-byte keystream block.
 chacha20_block(key: [int], counter: int, nonce: [int]) -> [int] {
   init = [
-    1634760805,
-    857760878,
-    2036477234,
-    1797285236,
+    CHACHA_CONST_0,
+    CHACHA_CONST_1,
+    CHACHA_CONST_2,
+    CHACHA_CONST_3,
     read_u32_le(key, 0),
     read_u32_le(key, 4),
     read_u32_le(key, 8),
@@ -285,7 +265,7 @@ chacha20_block(key: [int], counter: int, nonce: [int]) -> [int] {
   ];
   fin = loop r {
     initial .st = init;
-    while r < 10;
+    while r < CHACHA_DOUBLE_ROUNDS;
     s1 = chacha_qr(st, 0, 4, 8, 12);
     s2 = chacha_qr(s1, 1, 5, 9, 13);
     s3 = chacha_qr(s2, 2, 6, 10, 14);
@@ -297,25 +277,16 @@ chacha20_block(key: [int], counter: int, nonce: [int]) -> [int] {
   }.st;
   loop i {
     initial .out: [int] = [];
-    while i < 16;
+    while i < CHACHA_STATE_WORDS;
     w = mask_u32((fin[i] else #outOfBounds -> 0) + (init[i] else #outOfBounds -> 0));
-    out' = push_le_bytes(out, w, 4);
+    out' = push_le_bytes(out, w, U32_BYTES);
   }.out
 }
 
 /// XORs [input] with ChaCha20 keystream starting at [counter], returning `#none` on counter wrap.
-///
-/// ## Params
-/// - [key]: 32-byte key.
-/// - [counter]: Starting 32-bit block counter.
-/// - [nonce]: 12-byte nonce.
-/// - [input]: Plaintext or ciphertext bytes.
-///
-/// ## Returns
-/// XORed byte array or `#none` on counter overflow.
 chacha20_xor(key: [int], counter: int, nonce: [int], input: [int]) -> [int] | #none {
-  n_blocks = (input.len + 63) div 64;
-  if counter < 0 || counter + n_blocks > 4294967296 { #none } else {
+  n_blocks = (input.len + HMAC_BLOCK_BYTES - 1) div HMAC_BLOCK_BYTES;
+  if counter < 0 || counter + n_blocks > CHACHA_COUNTER_LIMIT { #none } else {
     loop {
       initial off = 0;
       initial blk_idx = 0;
@@ -323,12 +294,12 @@ chacha20_xor(key: [int], counter: int, nonce: [int], input: [int]) -> [int] | #n
       while off < input.len;
       ks = chacha20_block(key, counter + blk_idx, nonce);
       rem = input.len - off;
-      take = if rem < 64 then rem else 64;
+      take = if rem < HMAC_BLOCK_BYTES then rem else HMAC_BLOCK_BYTES;
       out' = loop k {
         initial .acc = out;
         while k < take;
-        ib = bitAnd(input[off + k] else #outOfBounds -> 0, 255);
-        kb = bitAnd(ks[k] else #outOfBounds -> 0, 255);
+        ib = bitAnd(input[off + k] else #outOfBounds -> 0, BYTE_MASK);
+        kb = bitAnd(ks[k] else #outOfBounds -> 0, BYTE_MASK);
         acc' = acc.push(bitXor(ib, kb));
       }.acc;
       off' = off + take;
@@ -338,62 +309,47 @@ chacha20_xor(key: [int], counter: int, nonce: [int], input: [int]) -> [int] | #n
 }
 
 /// Computes the 16-byte RFC 8439 §2.5 Poly1305 authentication tag using exact big-int arithmetic.
-///
-/// ## Params
-/// - [otk]: 32-byte one-time Poly1305 key `(r || s)`.
-/// - [msg]: Authenticated message bytes.
-///
-/// ## Returns
-/// 16-byte Poly1305 tag matching `zed_rt::tls_tcp::crypto::poly1305_mac`.
 poly1305_mac(otk: [int], msg: [int]) -> [int] {
-  p = shl(1, 130) - 5;
+  p = shl(1, POLY1305_PRIME_EXP) - POLY1305_PRIME_SUB;
   r = loop i {
     initial .acc = 0;
-    while i < 16;
-    raw_b = bitAnd(otk[i] else #outOfBounds -> 0, 255);
-    b1 = if i == 3 || i == 7 || i == 11 || i == 15 then bitAnd(raw_b, 15) else raw_b;
-    b = if i == 4 || i == 8 || i == 12 then bitAnd(b1, 252) else b1;
-    acc' = bitOr(acc, shl(b, i * 8));
+    while i < CHACHA_STATE_WORDS;
+    raw_b = bitAnd(otk[i] else #outOfBounds -> 0, BYTE_MASK);
+    b1 = if i is int[3..=3, 7..=7, 11..=11, 15..=15] then bitAnd(raw_b, POLY1305_CLAMP_HI) else raw_b;
+    b = if i is int[4..=4, 8..=8, 12..=12] then bitAnd(b1, POLY1305_CLAMP_LO) else b1;
+    acc' = bitOr(acc, shl(b, i * BITS_PER_BYTE));
   }.acc;
   s = loop i {
     initial .acc = 0;
-    while i < 16;
-    b = bitAnd(otk[16 + i] else #outOfBounds -> 0, 255);
-    acc' = bitOr(acc, shl(b, i * 8));
+    while i < CHACHA_STATE_WORDS;
+    b = bitAnd(otk[POLY1305_BLOCK_BYTES + i] else #outOfBounds -> 0, BYTE_MASK);
+    acc' = bitOr(acc, shl(b, i * BITS_PER_BYTE));
   }.acc;
   acc_final = loop {
     initial off = 0;
     initial .acc = 0;
     while off < msg.len;
     rem = msg.len - off;
-    take = if rem < 16 then rem else 16;
-    t8 = if take > 0 then take * 8 else 0;
+    take = if rem < POLY1305_BLOCK_BYTES then rem else POLY1305_BLOCK_BYTES;
+    t8 = if take > 0 then take * BITS_PER_BYTE else 0;
     n = loop k {
       initial .v = 0;
       while k < take;
-      b = bitAnd(msg[off + k] else #outOfBounds -> 0, 255);
-      v' = bitOr(v, shl(b, k * 8));
+      b = bitAnd(msg[off + k] else #outOfBounds -> 0, BYTE_MASK);
+      v' = bitOr(v, shl(b, k * BITS_PER_BYTE));
     }.v
       + shl(1, t8);
     acc' = (acc + n) * r mod p else #divByZero -> 0;
     off' = off + take;
   }.acc;
   tag_val = acc_final + s;
-  push_le_bytes([], tag_val, 16)
+  push_le_bytes([], tag_val, POLY1305_BLOCK_BYTES)
 }
 
 /// Computes the RFC 8439 §2.8 AEAD Poly1305 tag over `(aad, ct)`.
-///
-/// ## Params
-/// - [otk]: 32-byte one-time key.
-/// - [aad]: Associated authenticated data.
-/// - [ct]: Ciphertext bytes.
-///
-/// ## Returns
-/// 16-byte authentication tag.
 local poly1305_aead_tag(otk: [int], aad: [int], ct: [int]) -> [int] {
-  aad_pad = (16 - aad.len mod 16) mod 16;
-  ct_pad = (16 - ct.len mod 16) mod 16;
+  aad_pad = (POLY1305_BLOCK_BYTES - aad.len mod POLY1305_BLOCK_BYTES) mod POLY1305_BLOCK_BYTES;
+  ct_pad = (POLY1305_BLOCK_BYTES - ct.len mod POLY1305_BLOCK_BYTES) mod POLY1305_BLOCK_BYTES;
   b0 = push_b([], aad);
   b1 = loop i {
     initial .out = b0;
@@ -406,39 +362,20 @@ local poly1305_aead_tag(otk: [int], aad: [int], ct: [int]) -> [int] {
     while i < ct_pad;
     out' = out.push(0);
   }.out;
-  b4 = push_le_bytes(b3, aad.len, 8);
-  mac_in = push_le_bytes(b4, ct.len, 8);
+  b4 = push_le_bytes(b3, aad.len, BITS_PER_BYTE);
+  mac_in = push_le_bytes(b4, ct.len, BITS_PER_BYTE);
   poly1305_mac(otk, mac_in)
 }
 
 /// Seals [plaintext] + [aad] with RFC 8439 §2.8 ChaCha20-Poly1305 AEAD.
-///
-/// ## Params
-/// - [key]: 32-byte key.
-/// - [nonce]: 12-byte nonce.
-/// - [aad]: Associated authenticated data.
-/// - [plaintext]: Plaintext bytes.
-///
-/// ## Returns
-/// `(ciphertext, 16_byte_tag)` or `#none`.
 chacha20_poly1305_seal(key: [int], nonce: [int], aad: [int], plaintext: [int]) -> ([int], [int]) | #none {
-  otk = slice_b(chacha20_block(key, 0, nonce), 0, 32);
+  otk = slice_b(chacha20_block(key, 0, nonce), 0, SHA256_BYTES);
   match chacha20_xor(key, 1, nonce, plaintext) { #none -> #none, ct -> (ct, poly1305_aead_tag(otk, aad, ct)) }
 }
 
 /// Opens and authenticates [ciphertext] + [tag] + [aad] under ChaCha20-Poly1305 AEAD.
-///
-/// ## Params
-/// - [key]: 32-byte key.
-/// - [nonce]: 12-byte nonce.
-/// - [aad]: Associated authenticated data.
-/// - [ciphertext]: Encrypted payload bytes.
-/// - [tag]: 16-byte authentication tag.
-///
-/// ## Returns
-/// Authenticated plaintext or `#none` on tag mismatch.
 chacha20_poly1305_open(key: [int], nonce: [int], aad: [int], ciphertext: [int], tag: [int]) -> [int] | #none {
-  otk = slice_b(chacha20_block(key, 0, nonce), 0, 32);
+  otk = slice_b(chacha20_block(key, 0, nonce), 0, SHA256_BYTES);
   expected = poly1305_aead_tag(otk, aad, ciphertext);
   if !ct_eq_bytes(expected, tag) { #none } else { chacha20_xor(key, 1, nonce, ciphertext) }
 }

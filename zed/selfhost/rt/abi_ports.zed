@@ -25,15 +25,6 @@ import rt.word_atoms.{
 };
 
 /// Deterministic in-memory port host backing capability-enforced `abi_ports` calls.
-///
-/// ## Fields
-/// - [caps]: Granted [PortCaps] (checked fail-closed before every operation).
-/// - [files]: Virtual filesystem keyed by canonical normalized path.
-/// - [stdin_lines]: Scripted FIFO `stdin` lines.
-/// - [stdin_head]: Cursor index into [stdin_lines].
-/// - [stdout_buf]: Captured `stdout` byte stream.
-/// - [stderr_buf]: Captured `stderr` byte stream.
-/// - [clock]: Current deterministic [ClockReading].
 struct MockPortHost {
   caps: PortCaps,
   files: Map(Utf8String, [int]),
@@ -45,19 +36,9 @@ struct MockPortHost {
 }
 
 /// Runtime context pairing [RtHeap] and [MockPortHost] for `abi_ports` entrypoints.
-///
-/// ## Fields
-/// - [heap]: Reference-counted [RtHeap].
-/// - [host]: Capability-enforced [MockPortHost].
 struct PortAbiCtx { heap: RtHeap, host: MockPortHost }
 
 /// Creates an empty [MockPortHost] governed by [caps].
-///
-/// ## Params
-/// - [caps]: Explicit [PortCaps] authority.
-///
-/// ## Returns
-/// Fresh [MockPortHost].
 mock_port_host_new(caps: PortCaps) -> MockPortHost = MockPortHost(
   caps:,
   files: Map(),
@@ -69,23 +50,55 @@ mock_port_host_new(caps: PortCaps) -> MockPortHost = MockPortHost(
 );
 
 /// Maps an [RtErr] kind to its canonical C-ABI failure atom [Word] (`abi.rs::error_atom`).
-///
-/// ## Params
-/// - [e]: Runtime heap error payload.
-///
-/// ## Returns
-/// Failure atom [Word].
 local rt_err_to_word(e: RtErr) -> Word = if e.kind == 1 { word_atom(atom_alloc_failed()) } else if e.kind
   == 5 { word_atom(atom_invalid_utf8()) } else { word_atom(atom_type_mismatch()) };
 
+/// UTF-8 byte-range, continuation-bit, and Unicode scalar bounds.
+local UTF8_BYTE_MAX = 255;
+
+/// Constant `UTF8_ASCII_LIM` (128) for utf8 ascii lim.
+local UTF8_ASCII_LIM = 128;
+
+/// Constant `UTF8_CONT_MASK` (192) for utf8 cont mask.
+local UTF8_CONT_MASK = 192;
+
+/// Constant `UTF8_CONT_PAYLOAD` (63) for utf8 cont payload.
+local UTF8_CONT_PAYLOAD = 63;
+
+/// Constant `UTF8_2B_MIN` (194) for utf8 2b min.
+local UTF8_2B_MIN = 194;
+
+/// Constant `UTF8_2B_MAX` (223) for utf8 2b max.
+local UTF8_2B_MAX = 223;
+
+/// Constant `UTF8_3B_MIN` (224) for utf8 3b min.
+local UTF8_3B_MIN = 224;
+
+/// Constant `UTF8_3B_MAX` (239) for utf8 3b max.
+local UTF8_3B_MAX = 239;
+
+/// Constant `UTF8_4B_MIN` (240) for utf8 4b min.
+local UTF8_4B_MIN = 240;
+
+/// Constant `UTF8_4B_MAX` (244) for utf8 4b max.
+local UTF8_4B_MAX = 244;
+
+/// Constant `UTF8_3B_CP_MIN` (2048) for utf8 3b cp min.
+local UTF8_3B_CP_MIN = 2048;
+
+/// Constant `UTF8_SURR_LO` (55296) for utf8 surr lo.
+local UTF8_SURR_LO = 55296;
+
+/// Constant `UTF8_SURR_HI` (57343) for utf8 surr hi.
+local UTF8_SURR_HI = 57343;
+
+/// Constant `UTF8_4B_CP_MIN` (65536) for utf8 4b cp min.
+local UTF8_4B_CP_MIN = 65536;
+
+/// Constant `UTF8_MAX_CP` (1_114_111) for utf8 max cp.
+local UTF8_MAX_CP = 1_114_111;
+
 /// Validates that [w] is a live rope word and extracts its string within heap budget.
-///
-/// ## Params
-/// - [heap]: Runtime heap instance.
-/// - [w]: Candidate rope [Word].
-///
-/// ## Returns
-/// Extracted `Utf8String` or failure atom [Word].
 local budgeted_rope_str(heap: RtHeap, w: Word) -> Utf8String | #errWord(Word) = match heap_rope_byte_len(
   heap,
   w,
@@ -111,13 +124,6 @@ local budgeted_rope_bytes(heap: RtHeap, w: Word, extra: int) -> [int]
 };
 
 /// Validates that [w] is a live `BytesBuf` or `BytesSlice` word and extracts its raw bytes.
-///
-/// ## Params
-/// - [heap]: Runtime heap instance.
-/// - [w]: Candidate `Bytes` [Word].
-///
-/// ## Returns
-/// Raw byte array (`0..=255`) or failure atom [Word].
 local extract_bytes_word(heap: RtHeap, w: Word) -> [int] | #errWord(Word) = if word_is_small_bytes(w) {
   word_unpack_small_bytes(w)
 } else {
@@ -137,13 +143,6 @@ local extract_bytes_word(heap: RtHeap, w: Word) -> [int] | #errWord(Word) = if w
 };
 
 /// Validates that [w] is a live rope word (typecheck before permission denial).
-///
-/// ## Params
-/// - [heap]: Runtime heap instance.
-/// - [w]: Candidate rope word.
-///
-/// ## Returns
-/// `true` if valid rope, else `#errWord(atom)`.
 local check_rope_operand(heap: RtHeap, w: Word) -> bool | #errWord(Word) = if word_is_small_str(w) {
   true
 } else {
@@ -156,13 +155,6 @@ local check_rope_operand(heap: RtHeap, w: Word) -> bool | #errWord(Word) = if wo
 };
 
 /// Validates that [w] is a live `BytesBuf`/`BytesSlice` word (typecheck before permission denial).
-///
-/// ## Params
-/// - [heap]: Runtime heap instance.
-/// - [w]: Candidate bytes word.
-///
-/// ## Returns
-/// `true` if valid bytes word, else `#errWord(atom)`.
 local check_bytes_operand(heap: RtHeap, w: Word) -> bool | #errWord(Word) = if word_is_small_bytes(w) {
   true
 } else {
@@ -175,13 +167,6 @@ local check_bytes_operand(heap: RtHeap, w: Word) -> bool | #errWord(Word) = if w
 };
 
 /// Appends [src] bytes into [dst] via `O(|src|)` push loop (zero hot-loop `.concat`).
-///
-/// ## Params
-/// - [dst]: Destination byte buffer.
-/// - [src]: Source bytes to append.
-///
-/// ## Returns
-/// Extended destination byte buffer.
 local append_bytes(dst: [int], src: [int]) -> [int] = loop i {
   initial .out = dst;
   while i < src.len;
@@ -189,12 +174,6 @@ local append_bytes(dst: [int], src: [int]) -> [int] = loop i {
 }.out;
 
 /// Validates UTF-8 byte sequence [bs] strictly (RFC 3629, rejecting overlongs and surrogates).
-///
-/// ## Params
-/// - [bs]: Raw byte array (`0..=255`).
-///
-/// ## Returns
-/// Decoded `Utf8String` or `#invalidUtf8`.
 local decode_utf8_strict(bs: [int]) -> Utf8String | #invalidUtf8 {
   st = loop {
     initial idx = 0;
@@ -202,43 +181,52 @@ local decode_utf8_strict(bs: [int]) -> Utf8String | #invalidUtf8 {
     initial .ok = true;
     while idx < bs.len && ok;
     b0 = bs[idx] else #outOfBounds -> 0;
-    if b0 < 0 || b0 > 255 {
+    if b0 < 0 || b0 > UTF8_BYTE_MAX {
       ok' = false;
-    } else if b0 < 128 {
+    } else if b0 < UTF8_ASCII_LIM {
       out' = out ++ from_codepoint(b0);
       idx' = idx + 1;
-    } else if b0 >= 194 && b0 <= 223 && idx + 1 < bs.len {
+    } else if b0 >= UTF8_2B_MIN && b0 <= UTF8_2B_MAX && idx + 1 < bs.len {
       b1 = bs[idx + 1] else #outOfBounds -> 0;
-      if bitAnd(b1, 192) != 128 {
+      if bitAnd(b1, UTF8_CONT_MASK) != UTF8_ASCII_LIM {
         ok' = false;
       } else {
-        cp = bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, 63));
+        cp = bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, UTF8_CONT_PAYLOAD));
         out' = out ++ from_codepoint(cp);
         idx' = idx + 2;
       };
-    } else if b0 >= 224 && b0 <= 239 && idx + 2 < bs.len {
+    } else if b0 >= UTF8_3B_MIN && b0 <= UTF8_3B_MAX && idx + 2 < bs.len {
       b1 = bs[idx + 1] else #outOfBounds -> 0;
       b2 = bs[idx + 2] else #outOfBounds -> 0;
-      cp = bitOr(shl(bitAnd(b0, 15), 12), bitOr(shl(bitAnd(b1, 63), 6), bitAnd(b2, 63)));
-      if bitAnd(b1, 192) != 128 || bitAnd(b2, 192) != 128 || cp < 2048 || cp >= 55296 && cp <= 57343 {
+      cp = bitOr(
+        shl(bitAnd(b0, 15), 12),
+        bitOr(shl(bitAnd(b1, UTF8_CONT_PAYLOAD), 6), bitAnd(b2, UTF8_CONT_PAYLOAD)),
+      );
+      if bitAnd(b1, UTF8_CONT_MASK) != UTF8_ASCII_LIM
+        || bitAnd(b2, UTF8_CONT_MASK) != UTF8_ASCII_LIM
+        || cp < UTF8_3B_CP_MIN
+        || cp >= UTF8_SURR_LO && cp <= UTF8_SURR_HI {
         ok' = false;
       } else {
         out' = out ++ from_codepoint(cp);
         idx' = idx + 3;
       };
-    } else if b0 >= 240 && b0 <= 244 && idx + 3 < bs.len {
+    } else if b0 >= UTF8_4B_MIN && b0 <= UTF8_4B_MAX && idx + 3 < bs.len {
       b1 = bs[idx + 1] else #outOfBounds -> 0;
       b2 = bs[idx + 2] else #outOfBounds -> 0;
       b3 = bs[idx + 3] else #outOfBounds -> 0;
       cp = bitOr(
         shl(bitAnd(b0, 7), 18),
-        bitOr(shl(bitAnd(b1, 63), 12), bitOr(shl(bitAnd(b2, 63), 6), bitAnd(b3, 63))),
+        bitOr(
+          shl(bitAnd(b1, UTF8_CONT_PAYLOAD), 12),
+          bitOr(shl(bitAnd(b2, UTF8_CONT_PAYLOAD), 6), bitAnd(b3, UTF8_CONT_PAYLOAD)),
+        ),
       );
-      if bitAnd(b1, 192) != 128
-        || bitAnd(b2, 192) != 128
-        || bitAnd(b3, 192) != 128
-        || cp < 65536
-        || cp > 1114111 {
+      if bitAnd(b1, UTF8_CONT_MASK) != UTF8_ASCII_LIM
+        || bitAnd(b2, UTF8_CONT_MASK) != UTF8_ASCII_LIM
+        || bitAnd(b3, UTF8_CONT_MASK) != UTF8_ASCII_LIM
+        || cp < UTF8_4B_CP_MIN
+        || cp > UTF8_MAX_CP {
         ok' = false;
       } else {
         out' = out ++ from_codepoint(cp);
@@ -290,13 +278,6 @@ local host_append_stream(host: MockPortHost, bs: [int], is_stderr: bool) -> Mock
 };
 
 /// Mirrors `zed_rt_port_file_read_bytes`: reads raw binary bytes via `PortCaps.read_paths`.
-///
-/// ## Params
-/// - [ctx]: Owned [PortAbiCtx].
-/// - [path_w]: Rope path [Word].
-///
-/// ## Returns
-/// Pair `(updated_ctx, Word)` returning `BytesSlice` or failure atom.
 abi_port_file_read_bytes(ctx: PortAbiCtx, path_w: Word) -> (
   PortAbiCtx,
   Word,
@@ -331,14 +312,6 @@ abi_port_file_read_bytes(ctx: PortAbiCtx, path_w: Word) -> (
 };
 
 /// Mirrors `zed_rt_port_file_write_bytes`: writes raw binary `Bytes` via `PortCaps.write_paths`.
-///
-/// ## Params
-/// - [ctx]: Owned [PortAbiCtx].
-/// - [path_w]: Rope path [Word].
-/// - [data_w]: `BytesSlice` / `BytesBuf` [Word].
-///
-/// ## Returns
-/// Pair `(updated_ctx, Word)` returning `Word::unit()` or failure atom.
 abi_port_file_write_bytes(ctx: PortAbiCtx, path_w: Word, data_w: Word) -> (
   PortAbiCtx,
   Word,
@@ -378,13 +351,6 @@ abi_port_file_write_bytes(ctx: PortAbiCtx, path_w: Word, data_w: Word) -> (
 };
 
 /// Mirrors `zed_rt_port_file_read`: reads UTF-8 rope via `PortCaps.read_paths` (rejects invalid UTF-8).
-///
-/// ## Params
-/// - [ctx]: Owned [PortAbiCtx].
-/// - [path_w]: Rope path [Word].
-///
-/// ## Returns
-/// Pair `(updated_ctx, Word)` returning UTF-8 rope or failure atom.
 abi_port_file_read(ctx: PortAbiCtx, path_w: Word) -> (PortAbiCtx, Word) = if ctx.host.caps.read_paths.len
   == 0 {
   match check_rope_operand(ctx.heap, path_w) {
@@ -417,14 +383,6 @@ abi_port_file_read(ctx: PortAbiCtx, path_w: Word) -> (PortAbiCtx, Word) = if ctx
 };
 
 /// Mirrors `zed_rt_port_file_write`: writes UTF-8 rope content via `PortCaps.write_paths`.
-///
-/// ## Params
-/// - [ctx]: Owned [PortAbiCtx].
-/// - [path_w]: Rope path [Word].
-/// - [content_w]: UTF-8 rope content [Word].
-///
-/// ## Returns
-/// Pair `(updated_ctx, Word)` returning `Word::unit()` or failure atom.
 abi_port_file_write(ctx: PortAbiCtx, path_w: Word, content_w: Word) -> (
   PortAbiCtx,
   Word,
@@ -458,14 +416,6 @@ abi_port_file_write(ctx: PortAbiCtx, path_w: Word, content_w: Word) -> (
 };
 
 /// Mirrors `zed_rt_port_stdout_write` and `zed_rt_port_stderr_write` for [is_stderr].
-///
-/// ## Params
-/// - [ctx]: Owned [PortAbiCtx].
-/// - [text_w]: UTF-8 rope [Word].
-/// - [is_stderr]: `true` for `stderr`, `false` for `stdout`.
-///
-/// ## Returns
-/// Pair `(updated_ctx, Word)` returning `Word::unit()` or failure atom.
 abi_port_stream_write(ctx: PortAbiCtx, text_w: Word, is_stderr: bool) -> (PortAbiCtx, Word) {
   granted = if is_stderr then ctx.host.caps.stderr else ctx.host.caps.stdout;
   if !granted {

@@ -34,6 +34,81 @@ import rt.word_small.{word_is_small_bytes, word_is_small_str};
 
 import rt.word_atoms.{mask_u64, tag_atom, tag_bool, tag_f64, tag_heap_ptr, tag_int, tag_unit};
 
+/// Hash mixing, byte-unpacking, and set-growth constants for canonical word keys.
+local KEY_U64_BYTES = 8;
+
+/// Constant `KEY_BYTE_BITS` (8) for key byte bits.
+local KEY_BYTE_BITS = 8;
+
+/// Constant `KEY_BYTE_MASK` (255) for key byte mask.
+local KEY_BYTE_MASK = 255;
+
+/// Constant `KEY_FX_ROT` (5) for key fx rot.
+local KEY_FX_ROT = 5;
+
+/// Constant `KEY_FX_MUL` (5_871_781_006_564_002_453) for key fx mul.
+local KEY_FX_MUL = 5_871_781_006_564_002_453;
+
+/// Constant `KEY_SET_LOAD_NUM` (10) for key set load num.
+local KEY_SET_LOAD_NUM = 10;
+
+/// Constant `KEY_SET_LOAD_DEN` (7) for key set load den.
+local KEY_SET_LOAD_DEN = 7;
+
+/// Constant `KEY_SET_MIN_CAP` (16) for key set min cap.
+local KEY_SET_MIN_CAP = 16;
+
+/// Constant `KEY_U32_SHIFT` (32) for key u32 shift.
+local KEY_U32_SHIFT = 32;
+
+/// Constant `KEY_MIX_SHIFT` (33) for key mix shift.
+local KEY_MIX_SHIFT = 33;
+
+/// Constant `KEY_MIX_MUL` (18_397_679_294_719_823_053) for key mix mul.
+local KEY_MIX_MUL = 18_397_679_294_719_823_053;
+
+/// Constant `KEY_U64_ROT_MASK` (63) for key u64 rot mask.
+local KEY_U64_ROT_MASK = 63;
+
+/// Constant `KEY_U64_BITS` (64) for key u64 bits.
+local KEY_U64_BITS = 64;
+
+/// Total-order type rank codes for canonical word comparison.
+local TAG_RANK_INT = 2;
+
+/// Constant `TAG_RANK_F64` (3) for tag rank f64.
+local TAG_RANK_F64 = 3;
+
+/// Constant `TAG_RANK_ATOM` (4) for tag rank atom.
+local TAG_RANK_ATOM = 4;
+
+/// Constant `TAG_RANK_STR` (5) for tag rank str.
+local TAG_RANK_STR = 5;
+
+/// Constant `TAG_RANK_BYTES` (6) for tag rank bytes.
+local TAG_RANK_BYTES = 6;
+
+/// Constant `TAG_RANK_TUPLE` (7) for tag rank tuple.
+local TAG_RANK_TUPLE = 7;
+
+/// Constant `TAG_RANK_SEQ` (8) for tag rank seq.
+local TAG_RANK_SEQ = 8;
+
+/// Constant `TAG_RANK_RECORD` (9) for tag rank record.
+local TAG_RANK_RECORD = 9;
+
+/// Constant `TAG_RANK_MAP` (10) for tag rank map.
+local TAG_RANK_MAP = 10;
+
+/// Constant `TAG_RANK_ISET` (11) for tag rank iset.
+local TAG_RANK_ISET = 11;
+
+/// Constant `TAG_RANK_OTHER_HEAP` (12) for tag rank other heap.
+local TAG_RANK_OTHER_HEAP = 12;
+
+/// Constant `TAG_RANK_UNKNOWN` (13) for tag rank unknown.
+local TAG_RANK_UNKNOWN = 13;
+
 /// Hashes one 64-bit key through `PtrHasher` byte-wise FNV/Fx mix + Murmur avalanche.
 ///
 /// ## Params
@@ -45,9 +120,9 @@ local hash_u64_key(k: int) -> int {
   u = mask_u64(k);
   acc = loop i {
     initial .h = 0;
-    while i < 8;
-    b = bitAnd(shr(u, i * 8), 255);
-    h' = mask_u64(bitXor(rotl64(h, 5), b) * 5871781006564002453);
+    while i < KEY_U64_BYTES;
+    b = bitAnd(shr(u, i * KEY_BYTE_BITS), KEY_BYTE_MASK);
+    h' = mask_u64(bitXor(rotl64(h, KEY_FX_ROT), b) * KEY_FX_MUL);
   }.h;
   mix_ptr_hash(acc)
 }
@@ -143,8 +218,8 @@ local ptr_set_grow(set: PtrSet, new_cap: int) -> PtrSet {
 /// ## Returns
 /// Pair `(next_set, was_new)` where `was_new` is `true` iff [key] was absent.
 ptr_set_insert(set: PtrSet, key: int) -> (PtrSet, bool) {
-  s1 = if set.len * 10 >= set.occupied.len * 7 {
-    nc = if set.occupied.len == 0 then 16 else set.occupied.len * 2;
+  s1 = if set.len * KEY_SET_LOAD_NUM >= set.occupied.len * KEY_SET_LOAD_DEN {
+    nc = if set.occupied.len == 0 then KEY_SET_MIN_CAP else set.occupied.len * 2;
     ptr_set_grow(set, nc)
   } else { set };
   mask = s1.occupied.len - 1;
@@ -184,7 +259,7 @@ ptr_set_insert(set: PtrSet, key: int) -> (PtrSet, bool) {
 norm_ptr_pair_key(a: int, b: int) -> int {
   lo = if a <= b then a else b;
   hi = if a <= b then b else a;
-  shl(lo, 32) + hi
+  shl(lo, KEY_U32_SHIFT) + hi
 }
 
 /// Returns canonical cross-type ordering rank (`0..=13`) matching Rust `word_cmp_key::tag_rank`.
@@ -195,24 +270,28 @@ norm_ptr_pair_key(a: int, b: int) -> int {
 ///
 /// ## Returns
 /// Rank integer in `[0, 13]`.
-tag_rank(w: Word, heap_tag: int) -> int = if word_is_small_str(w) { 5 } else if word_is_small_bytes(w) {
-  6
-} else if w.tag == tag_unit() { 0 } else if w.tag == tag_bool() { 1 } else if w.tag == tag_int() {
-  2
-} else if w.tag == tag_f64() { 3 } else if w.tag == tag_atom() { 4 } else if w.tag == tag_heap_ptr() {
-  if heap_tag == obj_tag_bigint() { 2 } else if heap_tag == obj_tag_atom_payload() { 4 } else if heap_tag
-    == obj_tag_rope_leaf()
-    || heap_tag == obj_tag_rope_concat() { 5 } else if heap_tag == obj_tag_bytes_buf()
-    || heap_tag == obj_tag_bytes_slice() { 6 } else if heap_tag == obj_tag_tuple() { 7 } else if heap_tag
-    == obj_tag_array()
+tag_rank(w: Word, heap_tag: int) -> int = if word_is_small_str(w) {
+  TAG_RANK_STR
+} else if word_is_small_bytes(w) { TAG_RANK_BYTES } else if w.tag == tag_unit() { 0 } else if w.tag
+  == tag_bool() { 1 } else if w.tag == tag_int() { 2 } else if w.tag == tag_f64() {
+  TAG_RANK_F64
+} else if w.tag == tag_atom() { TAG_RANK_ATOM } else if w.tag == tag_heap_ptr() {
+  if heap_tag == obj_tag_bigint() { TAG_RANK_INT } else if heap_tag == obj_tag_atom_payload() {
+    TAG_RANK_ATOM
+  } else if heap_tag == obj_tag_rope_leaf() || heap_tag == obj_tag_rope_concat() {
+    TAG_RANK_STR
+  } else if heap_tag == obj_tag_bytes_buf() || heap_tag == obj_tag_bytes_slice() {
+    TAG_RANK_BYTES
+  } else if heap_tag == obj_tag_tuple() { TAG_RANK_TUPLE } else if heap_tag == obj_tag_array()
     || heap_tag == obj_tag_flat_i64()
     || heap_tag == obj_tag_flat_f64()
     || heap_tag == obj_tag_pvec_root()
-    || heap_tag == obj_tag_pam_seq() { 8 } else if heap_tag == obj_tag_record() { 9 } else if heap_tag
-    == obj_tag_pmap()
-    || heap_tag == obj_tag_pset()
-    || heap_tag == obj_tag_flat_map() { 10 } else if heap_tag == obj_tag_interval_set() { 11 } else { 12 }
-} else { 13 };
+    || heap_tag == obj_tag_pam_seq() { TAG_RANK_SEQ } else if heap_tag == obj_tag_record() {
+    TAG_RANK_RECORD
+  } else if heap_tag == obj_tag_pmap() || heap_tag == obj_tag_pset() || heap_tag == obj_tag_flat_map() {
+    TAG_RANK_MAP
+  } else if heap_tag == obj_tag_interval_set() { TAG_RANK_ISET } else { TAG_RANK_OTHER_HEAP }
+} else { TAG_RANK_UNKNOWN };
 
 /// Returns `true` iff [tag] is a leaf orderable object tag containing zero child closures.
 ///
@@ -334,12 +413,12 @@ heap_validate_orderable_key(heap: RtHeap, w: Word) -> bool | RtError = match hea
 /// Mixed unsigned 64-bit hash.
 mix_ptr_hash(x: int) -> int {
   u = mask_u64(x);
-  mask_u64(bitXor(u, shr(u, 33)) * 18397679294719823053)
+  mask_u64(bitXor(u, shr(u, KEY_MIX_SHIFT)) * KEY_MIX_MUL)
 }
 
 /// Rotates the address hash within its 64-bit lane.
 rotl64(x: int, n: int) -> int {
   u = mask_u64(x);
-  k = bitAnd(n, 63);
-  if k == 0 then u else bitOr(mask_u64(shl(u, k)), shr(u, 64 - k))
+  k = bitAnd(n, KEY_U64_ROT_MASK);
+  if k == 0 then u else bitOr(mask_u64(shl(u, k)), shr(u, KEY_U64_BITS - k))
 }
