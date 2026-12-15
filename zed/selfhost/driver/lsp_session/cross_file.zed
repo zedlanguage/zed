@@ -1,0 +1,370 @@
+//! Cross-file symbol resolution for `driver.lsp_session` hover and go-to-definition over already-loaded
+//! sibling `.zed` workspace units.
+//!
+//! Mirrors: crates/zed-driver/src/lsp_session/cross_file.rs
+
+import driver.live_patch.engine.{LivePatchEngine};
+
+import driver.lsp_session.features.{LspHoverInfo, LspLocation, build_hover_info};
+
+import driver.lsp_session.features_sort.{SpanFactEntry};
+
+import driver.lsp_session.state.{WorkspaceUnitSlot};
+
+import driver.s1_core.text.{
+  bytes_rfind_byte,
+  is_ascii_alnum,
+  str_ends_with,
+  str_join,
+  str_slice_byte,
+  str_split_lines,
+  str_starts_with,
+  str_trim,
+  str_trim_start,
+};
+
+/// Parsed import binding extracted from a workspace unit's source declarations.
+///
+/// Mirrors `lsp_session::cross_file::ImportBinding`.
+///
+/// ## Variants
+/// - `#selective(module_path, item_name)`: Selective symbol import `import a.b.{foo};`.
+/// - `#unitAlias(module_path, alias)`: Module import `import a.b as alias;` or `import a.b;`.
+type ImportBinding = #selective(module_path: [Utf8String], item_name: Utf8String)
+  | #unitAlias(module_path: [Utf8String], alias: Utf8String);
+
+/// Returns `true` iff ASCII byte [b] is an identifier character (`[A-Za-z0-9_]`).
+local is_ident_byte(b: int) -> bool = is_ascii_alnum(b) || b == 95;
+
+/// Extracts `(optional_qualifier, ident_name)` at [byte_off] in [source].
+///
+/// Mirrors `lsp_session::cross_file::ident_at_offset`.
+///
+/// ## Params
+/// - [source]: UTF-8 document text.
+/// - [byte_off]: 0-based byte offset in [source].
+///
+/// ## Returns
+/// `(qualifier | #none, name)` or `#none`.
+ident_at_offset(source: Utf8String, byte_off: int) -> (Utf8String | #none, Utf8String) | #none {
+  bs = source.bytes();
+  n = bs.len;
+  if n == 0 { #none } else {
+    p0 = if byte_off < 0 then 0 else if byte_off > n then n else byte_off;
+    at_p0 = if p0 < n then is_ident_byte(bs[p0] else #outOfBounds -> 0) else false;
+    pos = if at_p0 { p0 } else if p0 > 0 && is_ident_byte(bs[p0 - 1] else #outOfBounds -> 0) { p0 - 1 } else {
+      -1
+    };
+    if pos < 0 { #none } else {
+      start = loop {
+        initial .s = pos;
+        while s > 0 && is_ident_byte(bs[s - 1] else #outOfBounds -> 0);
+        s' = s - 1;
+      }.s;
+      end = loop {
+        initial .e = pos + 1;
+        while e < n && is_ident_byte(bs[e] else #outOfBounds -> 0);
+        e' = e + 1;
+      }.e;
+      name = str_slice_byte(source, start, end);
+      qual: Utf8String | #none = if start >= 2
+        && (bs[start - 1] else #outOfBounds -> 0) == 46
+        && is_ident_byte(bs[start - 2] else #outOfBounds -> 0) {
+        qs = loop {
+          initial .q = start - 2;
+          while q > 0 && is_ident_byte(bs[q - 1] else #outOfBounds -> 0);
+          q' = q - 1;
+        }.q;
+        str_slice_byte(source, qs, start - 1)
+      } else { #none };
+      (qual, name)
+    }
+  }
+}
+
+/// Splits a dotted module path [path_str] into non-empty path segments.
+local split_dot_path(path_str: Utf8String) -> [Utf8String] {
+  bs = path_str.bytes();
+  n = bs.len;
+  st = loop i {
+    initial .seg_start = 0;
+    initial .out: [Utf8String] = [];
+    while i <= n;
+    is_sep = i == n || (bs[i] else #outOfBounds -> 0) == 46;
+    seg = if is_sep then str_trim(str_slice_byte(path_str, seg_start, i)) else "";
+    out' = if is_sep && seg.byte_len > 0 then out.push(seg) else out;
+    seg_start' = if is_sep then i + 1 else seg_start;
+  };
+  st.out
+}
+
+/// Splits a comma-separated selective import list [items_str] into trimmed names.
+local split_comma_items(items_str: Utf8String) -> [Utf8String] {
+  bs = items_str.bytes();
+  n = bs.len;
+  st = loop i {
+    initial .seg_start = 0;
+    initial .out: [Utf8String] = [];
+    while i <= n;
+    is_sep = i == n || (bs[i] else #outOfBounds -> 0) == 44;
+    seg = if is_sep then str_trim(str_slice_byte(items_str, seg_start, i)) else "";
+    out' = if is_sep && seg.byte_len > 0 then out.push(seg) else out;
+    seg_start' = if is_sep then i + 1 else seg_start;
+  };
+  st.out
+}
+
+/// Extracts top-level `import` bindings from [source] lines.
+local collect_imports_from_source(source: Utf8String) -> [ImportBinding] {
+  lines = str_split_lines(source);
+  st = loop i {
+    initial .out: [ImportBinding] = [];
+    while i < lines.len;
+    trimmed = str_trim(lines[i] else #outOfBounds -> "");
+    out' = if str_starts_with(trimmed, "import ") {
+      body0 = str_trim(str_slice_byte(trimmed, 7, trimmed.byte_len));
+      body = if str_ends_with(body0, ";") { str_trim(str_slice_byte(body0, 0, body0.byte_len - 1)) } else {
+        body0
+      };
+      lb = bytes_rfind_byte(body.bytes(), 123);
+      rb = bytes_rfind_byte(body.bytes(), 125);
+      if lb > 0 && rb > lb {
+        mod_raw = str_trim(str_slice_byte(body, 0, lb));
+        mod_clean = if str_ends_with(mod_raw, ".") { str_slice_byte(mod_raw, 0, mod_raw.byte_len - 1) } else {
+          mod_raw
+        };
+        mpath = split_dot_path(mod_clean);
+        names = split_comma_items(str_slice_byte(body, lb + 1, rb));
+        loop j {
+          initial .acc = out;
+          while j < names.len;
+          nm = names[j] else #outOfBounds -> "";
+          acc' = if mpath.len > 0 && nm.byte_len > 0 {
+            acc.push(#selective(module_path: mpath, item_name: nm))
+          } else { acc };
+        }.acc
+      } else {
+        as_pos = bytes_rfind_byte(body.bytes(), 32);
+        if as_pos > 3 && str_starts_with(str_slice_byte(body, as_pos - 3, as_pos + 1), " as ") {
+          mpath = split_dot_path(str_trim(str_slice_byte(body, 0, as_pos - 3)));
+          alias = str_trim(str_slice_byte(body, as_pos + 1, body.byte_len));
+          if mpath.len > 0 && alias.byte_len > 0 { out.push(#unitAlias(module_path: mpath, alias:)) } else {
+            out
+          }
+        } else {
+          mpath = split_dot_path(body);
+          last_seg = if mpath.len > 0 then (mpath[mpath.len - 1] else #outOfBounds -> "") else "";
+          if mpath.len > 0 && last_seg.byte_len > 0 {
+            out.push(#unitAlias(module_path: mpath, alias: last_seg))
+          } else { out }
+        }
+      }
+    } else { out };
+  };
+  st.out
+}
+
+/// Locates the index of a loaded sibling unit matching [module_path].
+local find_target_unit_idx(units: [WorkspaceUnitSlot], current_idx: int, module_path: [Utf8String]) -> int
+  | #none {
+  rel_suffix = str_join(module_path, "/") ++ ".zed";
+  slash_suffix = "/" ++ rel_suffix;
+  cur_uri = match units[current_idx] { #outOfBounds -> "", u -> u.uri };
+  slash_pos = bytes_rfind_byte(cur_uri.bytes(), 47);
+  exact_cand: Utf8String | #none = if slash_pos >= 0 {
+    str_slice_byte(cur_uri, 0, slash_pos) ++ slash_suffix
+  } else { #none };
+  exact_idx = match exact_cand {
+    #none -> -1,
+    ex -> loop i {
+      initial .found = -1;
+      while i < units.len && found < 0;
+      found' = match units[i] {
+        #outOfBounds -> found,
+        u -> if i != current_idx && !u.closed && u.uri == ex then i else found,
+      };
+    }.found,
+  };
+  if exact_idx >= 0 { exact_idx } else {
+    fallback = loop i {
+      initial .found = -1;
+      while i < units.len && found < 0;
+      found' = match units[i] {
+        #outOfBounds -> found,
+        u -> if i != current_idx
+          && !u.closed
+          && (u.uri == rel_suffix || str_ends_with(u.uri, slash_suffix)) then i else found,
+      };
+    }.found;
+    if fallback >= 0 then fallback else #none
+  }
+}
+
+/// Finds an exported definition matching [name] inside [target].
+local find_exported_def(target: WorkspaceUnitSlot, name: Utf8String) -> SpanFactEntry | #none {
+  is_local = loop i {
+    initial .loc = false;
+    while i < target.decls.len && !loc;
+    loc' = match target.decls[i] { #outOfBounds -> loc, d -> if d.name == name then d.is_local else loc };
+  }.loc;
+  if is_local { #none } else {
+    idx_typed = loop i {
+      initial .found = -1;
+      while i < target.span_index.len && found < 0;
+      found' = match target.span_index[i] {
+        #outOfBounds -> found,
+        e -> if e.is_def && e.name == name && e.inferred_type != "never" && e.inferred_type is not #none {
+          i
+        } else { found },
+      };
+    }.found;
+    idx_any = if idx_typed >= 0 { idx_typed } else {
+      loop i {
+        initial .found = -1;
+        while i < target.span_index.len && found < 0;
+        found' = match target.span_index[i] {
+          #outOfBounds -> found,
+          e -> if e.is_def && e.name == name then i else found,
+        };
+      }.found
+    };
+    if idx_any >= 0 { match target.span_index[idx_any] { #outOfBounds -> #none, e -> e } } else { #none }
+  }
+}
+
+/// Resolves `(target_slot, def_entry)` for an imported symbol at [byte_off] in `units[current_idx]`.
+local resolve_target_symbol(units: [WorkspaceUnitSlot], current_idx: int, byte_off: int) -> (
+  WorkspaceUnitSlot,
+  SpanFactEntry,
+)
+  | #none = match units[current_idx] {
+  #outOfBounds -> #none,
+  slot -> match ident_at_offset(slot.source, byte_off) {
+    #none -> #none,
+    pair -> {
+      (qual, name) = pair;
+      imports = collect_imports_from_source(slot.source);
+      res_idx = loop i {
+        initial .found_t = -1;
+        while i < imports.len && found_t < 0;
+        matched_path: [Utf8String] | #none = match imports[i] {
+          #outOfBounds -> #none,
+          #selective(module_path:, item_name:) -> match qual {
+            #none -> if item_name == name then module_path else #none,
+            _ -> #none,
+          },
+          #unitAlias(module_path:, alias:) -> match qual {
+            #none -> #none,
+            q -> if alias == q then module_path else #none,
+          },
+        };
+        found_t' = match matched_path {
+          #none -> found_t,
+          mp -> match find_target_unit_idx(units, current_idx, mp) {
+            #none -> found_t,
+            ti -> match units[ti] {
+              #outOfBounds -> found_t,
+              tu -> match find_exported_def(tu, name) { #none -> found_t, _ -> ti },
+            },
+          },
+        };
+      }.found_t;
+      if res_idx < 0 { #none } else {
+        match units[res_idx] {
+          #outOfBounds -> #none,
+          tu -> match find_exported_def(tu, name) { #none -> #none, de -> (tu, de) },
+        }
+      }
+    },
+  },
+};
+
+/// Returns `true` when [local_entry] is absent, unresolved (`never`), on an `import` line, or refers to an
+/// enclosing declaration whose name differs from the identifier at [byte_off].
+///
+/// Mirrors `lsp_session::cross_file::should_try_cross_file`.
+///
+/// ## Params
+/// - [local_entry]: Optional local [SpanFactEntry].
+/// - [source]: UTF-8 document text.
+/// - [byte_off]: 0-based byte offset in [source].
+///
+/// ## Returns
+/// `true` when cross-file symbol resolution should be attempted.
+should_try_cross_file(
+  local_entry: SpanFactEntry | #none,
+  source: Utf8String,
+  byte_off: int,
+) -> bool = match local_entry {
+  #none -> true,
+  entry -> {
+    mismatch: bool = match ident_at_offset(source, byte_off) {
+      #none -> false,
+      (_, ident) -> entry.name != ident,
+    };
+    unresolved = match entry.inferred_type { #none -> true, ty -> ty == "never" };
+    if mismatch || unresolved { true } else {
+      off = if byte_off < 0 then 0 else if byte_off > source.byte_len then source.byte_len else byte_off;
+      prefix = str_slice_byte(source, 0, off);
+      nl = bytes_rfind_byte(prefix.bytes(), 10);
+      ls = if nl >= 0 then nl + 1 else 0;
+      str_starts_with(str_trim_start(str_slice_byte(source, ls, source.byte_len)), "import ")
+    }
+  },
+};
+
+/// Resolves cross-file hover info for an imported symbol at `(line, col)` in `units[current_idx]`.
+///
+/// Mirrors `lsp_session::cross_file::resolve_cross_file_hover`.
+///
+/// ## Params
+/// - [units]: All workspace unit slots.
+/// - [current_idx]: Active unit slot index.
+/// - [line]: 0-based cursor line.
+/// - [col]: 0-based cursor column.
+/// - [byte_off]: 0-based byte offset in active unit.
+/// - [live_engine]: Active [LivePatchEngine].
+///
+/// ## Returns
+/// Resolved [LspHoverInfo] or `#none`.
+resolve_cross_file_hover(
+  units: [WorkspaceUnitSlot],
+  current_idx: int,
+  line: int,
+  col: int,
+  byte_off: int,
+  live_engine: LivePatchEngine,
+) -> LspHoverInfo | #none = match resolve_target_symbol(units, current_idx, byte_off) {
+  #none -> #none,
+  pair -> {
+    (target, def_entry) = pair;
+    info = build_hover_info(def_entry, live_engine, target.decls);
+    info with { line = line, col = col }
+  },
+};
+
+/// Resolves cross-file go-to-definition location for an imported symbol in `units[current_idx]`.
+///
+/// Mirrors `lsp_session::cross_file::resolve_cross_file_definition`.
+///
+/// ## Params
+/// - [units]: All workspace unit slots.
+/// - [current_idx]: Active unit slot index.
+/// - [byte_off]: 0-based byte offset in active unit.
+///
+/// ## Returns
+/// Resolved [LspLocation] or `#none`.
+resolve_cross_file_definition(units: [WorkspaceUnitSlot], current_idx: int, byte_off: int) -> LspLocation
+  | #none = match resolve_target_symbol(units, current_idx, byte_off) {
+  #none -> #none,
+  pair -> {
+    (target, def_entry) = pair;
+    LspLocation(
+      uri: target.uri,
+      line: def_entry.def_line,
+      col: def_entry.def_col,
+      start_byte: def_entry.def_start_byte,
+      end_byte: def_entry.def_end_byte,
+    )
+  },
+};

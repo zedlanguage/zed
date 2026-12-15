@@ -51,6 +51,8 @@ import zedc.lsp_reflow.{
   write_text_edit,
 };
 
+import zedc.lsp_workspace.{discover_roots_for_doc_uri, extract_workspace_roots, merge_workspace_roots};
+
 import zedc.lsp_session_rpc.{
   LspWorkspaceSession,
   dispatch_session_request,
@@ -84,6 +86,7 @@ struct LspArgs { max_width: int, dot_assign: bool, once: bool, live_patch: bool 
 /// - [syntax_mode]: Active `SyntaxMode` polarity (`#legacy` or `#dotAssign`).
 /// - [shutdown_requested]: `true` after receiving `shutdown`.
 /// - [exited]: `true` after receiving `exit`.
+/// - [workspace_roots]: Discovered workspace roots from `initialize` and `didOpen`.
 struct LspServer {
   docs: Map(Utf8String, Utf8String),
   session: LspWorkspaceSession,
@@ -91,6 +94,7 @@ struct LspServer {
   syntax_mode: SyntaxMode,
   shutdown_requested: bool,
   exited: bool,
+  workspace_roots: [Utf8String],
 }
 
 /// Creates a fresh [LspServer] with the given default comment width and syntax mode.
@@ -112,6 +116,7 @@ lsp_server_new(default_max_width: int, syntax_mode: SyntaxMode) -> LspServer {
     syntax_mode:,
     shutdown_requested: false,
     exited: false,
+    workspace_roots: [],
   )
 }
 
@@ -129,15 +134,6 @@ lsp_server_enable_live_patch(srv: LspServer) -> LspServer = srv with {
 };
 
 /// Re-exports `reflow_comment_for_lsp` from `zedc.lsp_reflow`.
-///
-/// ## Params
-/// - [source]: Source document text.
-/// - [cursor_line]: Zero-based cursor line.
-/// - [cursor_utf16_char]: Zero-based UTF-16 cursor character offset.
-/// - [max_width]: Maximum column width.
-///
-/// ## Returns
-/// Computed [LspReflowResult], or `#none`.
 lsp_reflow_comment(
   source: Utf8String,
   cursor_line: int,
@@ -235,7 +231,16 @@ local handle_notification(
         td -> match json_get(doc, td, "text") { #none -> #none, tid -> json_as_str(doc, tid) },
       },
     };
-    match uri { #none -> srv, u -> match txt { #none -> srv, t -> srv with { docs = srv.docs.set(u, t) } } }
+    match uri {
+      #none -> srv,
+      u -> match txt {
+        #none -> srv,
+        t -> srv with {
+          docs = srv.docs.set(u, t),
+          workspace_roots = merge_workspace_roots(srv.workspace_roots, discover_roots_for_doc_uri(u)),
+        },
+      },
+    }
   } else if method == "textDocument/didChange" { apply_did_change(srv, doc, params_id) } else if method
     == "textDocument/didClose" {
     match extract_doc_uri(doc, params_id) {
@@ -365,7 +370,15 @@ lsp_handle_message(srv: LspServer, payload: Utf8String) -> (LspServer, Utf8Strin
       params_id = json_get(doc, doc.root, "params");
       match id_opt {
         #none -> (handle_notification(srv, method, doc, params_id), #none),
-        req_id -> if method == "shutdown" {
+        req_id -> if method == "initialize" {
+          srv1 = srv with {
+            workspace_roots = merge_workspace_roots(
+              srv.workspace_roots,
+              extract_workspace_roots(doc, params_id),
+            ),
+          };
+          (srv1, build_initialize_response(srv1, req_id))
+        } else if method == "shutdown" {
           (srv with { shutdown_requested = true }, json_rpc_null_result(req_id))
         } else {
           (sess2, sess_resp) = dispatch_session_request(
@@ -469,18 +482,7 @@ lsp_serve_transcript_with_live_patch(
   (st.out, st.clean)
 }
 
-/// Processes a framed LSP stdio transcript purely with `enable_live_patch: false`.
-///
-/// Mirrors `serve_lsp_io` with default live-patch disabled.
-///
-/// ## Params
-/// - [stream]: Concatenated `Content-Length` framed input messages.
-/// - [max_width]: Default reflow column width.
-/// - [mode]: Active `SyntaxMode`.
-/// - [once]: Exit after the first frame when `true`.
-///
-/// ## Returns
-/// `(framed_responses, clean_exit)` pair.
+/// Processes a framed LSP stdio transcript purely with `enable_live_patch: false` (mirrors `serve_lsp_io`).
 lsp_serve_transcript(stream: Utf8String, max_width: int, mode: SyntaxMode, once: bool) -> (
   Utf8String,
   bool,

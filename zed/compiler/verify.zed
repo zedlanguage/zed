@@ -258,7 +258,7 @@ local farkas_combine(
     while j < vc;
     initial .out = rc;
     initial .cerr = 0;
-    sc = w1 * vg(rc, r1 * vc + j, 0) + w2 * vg(rc, r2 * vc + j, 0);
+    sc = w1 * vg(out, r1 * vc + j, 0) + w2 * vg(out, r2 * vc + j, 0);
     br = hd != 0 && sc != 0 && vg(vis, j, 0) == 0;
     bd = hd != 0 && sc != 0 && !br && (sc mod dv else #divByZero -> 1) != 0;
     v = if hd != 0 && sc != 0 && !br && !bd { ver_floor_div(sc, dv) } else if br || bd { 0 } else { sc };
@@ -412,10 +412,13 @@ local verify_bench_egraph(n: int, zeros: Vec(int)) -> EGraphCheckResult {
     sl' = sl.push(i + 2);
     sr' = sr.push(i + 1);
   };
+  eg_c1 = eg.c1;
+  eg_sl = eg.sl;
+  eg_sr = eg.sr;
   egt = loop i {
     while i < n - 1;
-    initial .sl = eg.sl;
-    initial .sr = eg.sr;
+    initial .sl = eg_sl;
+    initial .sr = eg_sr;
     initial .sa = lds.fill_ints(n, -1);
     initial .sb = lds.fill_ints(n, -1);
     sl' = sl.push(n + 1);
@@ -428,7 +431,7 @@ local verify_bench_egraph(n: int, zeros: Vec(int)) -> EGraphCheckResult {
     3,
     7,
     [0, 1] ++ lds.fill_ints(n, 2),
-    eg.c1,
+    eg_c1,
     [-1, -1] ++ zeros,
     [0, 7] ++ zeros,
     n + 1,
