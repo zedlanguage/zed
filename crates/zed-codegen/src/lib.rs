@@ -127,11 +127,15 @@ pub(crate) mod scalar_ret_lower;
 pub mod simd;
 mod ssa_bytes_fast;
 mod ssa_coll;
+#[cfg(test)]
+mod ssa_coll_cov_tests;
 mod ssa_coll_pair;
 pub mod ssa_ctrl;
 mod ssa_ctrl_branch;
 pub mod ssa_dbsp;
 mod ssa_entry;
+#[cfg(test)]
+mod ssa_euclid_cov_tests;
 mod ssa_f64_conv;
 mod ssa_fast_div;
 mod ssa_flat_else;
@@ -188,6 +192,8 @@ pub mod ssa_resource;
 mod ssa_restitute;
 mod ssa_restitute_fwd;
 mod ssa_restitute_ops;
+#[cfg(test)]
+mod ssa_restitute_ops_cov_tests;
 pub mod ssa_rpc_split;
 mod ssa_rt_compile;
 mod ssa_select_opt;

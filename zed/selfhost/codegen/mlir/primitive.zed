@@ -137,6 +137,7 @@ mlir_scalar_name(p: PrimOp) -> #none | #some(Utf8String) {
     #isAnyAtom -> #some("isatom"),
     #castToF64 -> #some("as64"),
     #castToF32 -> #some("as32"),
+    #castFloatFormat -> #some("cast_float_fmt"),
     _ -> #none,
   }
 }
