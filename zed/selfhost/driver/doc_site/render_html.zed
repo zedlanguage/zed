@@ -28,6 +28,9 @@ import driver.s1_core.text.{
 
 import syntax.ast.dot_assign.{SyntaxMode};
 
+/// ASCII URL delimiter bytes (`'/'`, `'?'`, `'#'`).
+local URL_DELIM = { #slash -> 47, #query -> 63, #hash -> 35 };
+
 /// Context for rendering Markdown AST nodes inside a module or item card.
 ///
 /// Mirrors `doc_site::render_html::HtmlRenderCtx`.
@@ -335,7 +338,7 @@ local is_safe_link_url(raw: Utf8String) -> bool {
         initial .p = lb.len;
         while i < lb.len && p == lb.len;
         b = lb[i] else #outOfBounds -> 0;
-        if b == 47 || b == 63 || b == 35 {
+        if b == URL_DELIM[#slash] || b == URL_DELIM[#query] || b == URL_DELIM[#hash] {
           p' = i;
         };
       }.p;

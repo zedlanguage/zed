@@ -24,7 +24,52 @@ import zir.ir_ops.{ConstVal, NodeKind, PortOp};
 ///
 /// ## Variants
 /// - [#wasi]: Command module with WASI Preview 1 stdout, stderr, and process exit.
-/// - [#standalone]: Core module exporting `main` and `memory` (importing `zed.write` if effectful).
+/// - [#standalone]: Core module exporting `main` and `memory` (importing `zed.write` if effectful). Wasm32
+///   word size in bytes (`i64`).
+WASM_WORD_BYTES = 8;
+
+/// Linear-memory alignment granularity in bytes.
+WASM_ALIGN_BYTES = 16;
+
+/// Base linear-memory offset for static data segments.
+WASM_STATIC_DATA_BASE = 64;
+
+/// WebAssembly linear-memory page size in bytes (64 KiB).
+WASM_PAGE_BYTES = 65536;
+
+/// Maximum 32-bit WebAssembly linear-memory page count (`65535`).
+WASM_MAX_MEM32_PAGES = 65535;
+
+/// Bit shift for tagged atom IDs in a 64-bit Wasm word.
+local WASM_TAG_SHIFT = 4;
+
+/// Bit shift for `f32` payload bits in a tagged Wasm word.
+local WASM_F32_SHIFT = 32;
+
+/// Tagged Wasm word encoding for `bool` (`false` = 2, `true` = 18).
+WASM_BOOL_WORD = { #false -> 2, #true -> 18 };
+
+/// Tagged Wasm value/object type discriminants.
+WASM_TAG = {
+  #atom -> 3,
+  #unit -> 4,
+  #str -> 5,
+  #bytes -> 6,
+  #array -> 7,
+  #tuple -> 8,
+  #record -> 9,
+  #f32 -> 11,
+};
+
+/// Lane count of a `v128` byte-vector `i8x16.swizzle` table.
+WASM_SWIZZLE_LANES = 16;
+
+/// Minimum signed 8-bit lane value (`-128`).
+WASM_I8_MIN = -128;
+
+/// Maximum signed 8-bit lane value (`127`).
+WASM_I8_MAX = 127;
+
 type WasmHost = #wasi | #standalone;
 
 /// Recoverable WebAssembly lowering failure mirroring `zed_codegen::wasm::WasmLowerError`.
@@ -177,7 +222,7 @@ wf_word(st: WasmFuncState, n: int) -> WasmFuncState = wf_ins(st, "i64.const " ++
 ///
 /// ## Returns
 /// Tagged 64-bit Wasm immediate.
-wf_atom_word(id: int) -> int = bitOr(shl(id, 4), 3);
+wf_atom_word(id: int) -> int = bitOr(shl(id, WASM_TAG_SHIFT), WASM_TAG[#atom]);
 
 /// Appends a 16-byte-aligned static string or byte literal to `st.data` and pushes its tagged handle.
 ///
@@ -190,15 +235,15 @@ wf_atom_word(id: int) -> int = bitOr(shl(id, 4), 3);
 /// Updated [WasmFuncState].
 wf_literal(st: WasmFuncState, bytes: [int], tag: int) -> WasmFuncState {
   cur_len = st.data.len;
-  rem = cur_len mod 16;
-  pad = if rem == 0 then 0 else 16 - rem;
+  rem = cur_len mod WASM_ALIGN_BYTES;
+  pad = if rem == 0 then 0 else WASM_ALIGN_BYTES - rem;
   offset = cur_len + pad;
   d1 = loop i {
     initial .d = st.data;
     while i < pad;
     d' = d.push(0);
   }.d;
-  len_bs = int_to_le_bytes(bytes.len, 8);
+  len_bs = int_to_le_bytes(bytes.len, WASM_WORD_BYTES);
   d2 = loop i {
     initial .d = d1;
     while i < len_bs.len;
@@ -209,7 +254,7 @@ wf_literal(st: WasmFuncState, bytes: [int], tag: int) -> WasmFuncState {
     while i < bytes.len;
     d' = d.push(bytes[i] else #outOfBounds -> 0);
   }.d;
-  wf_word(st with { data = d3 }, bitOr(offset + 64, tag))
+  wf_word(st with { data = d3 }, bitOr(offset + WASM_STATIC_DATA_BASE, tag))
 }
 
 /// Lowers one ZIR `ConstVal` into WAT instructions.
@@ -225,12 +270,12 @@ wf_constant(st: WasmFuncState, val: ConstVal) -> #ok(WasmFuncState) | #err(WasmL
     #ok(wf_ins(st, "i64.const " ++ int_dec_str(n) ++ " call $int"))
   },
   #atom(sym) -> #ok(wf_word(st, wf_atom_word(sym.raw))),
-  #bool(b) -> #ok(wf_word(st, if b then 18 else 2)),
-  #unit -> #ok(wf_word(st, 4)),
+  #bool(b) -> #ok(wf_word(st, if b then WASM_BOOL_WORD[#true] else WASM_BOOL_WORD[#false])),
+  #unit -> #ok(wf_word(st, WASM_TAG[#unit])),
   #f64(cf) -> #ok(wf_ins(wf_word(st, cf.bits), "i64.const 10 call $scalar")),
-  #f32(cf) -> #ok(wf_word(st, bitOr(shl(cf.bits, 32), 11))),
-  #str(s) -> #ok(wf_literal(st, str_to_byte_list(s), 5)),
-  #bytes(bs) -> #ok(wf_literal(st, bs, 6)),
+  #f32(cf) -> #ok(wf_word(st, bitOr(shl(cf.bits, WASM_F32_SHIFT), WASM_TAG[#f32]))),
+  #str(s) -> #ok(wf_literal(st, str_to_byte_list(s), WASM_TAG[#str])),
+  #bytes(bs) -> #ok(wf_literal(st, bs, WASM_TAG[#bytes])),
   #rat(_) -> #err(#invalid("exact rational carrier unavailable")),
 };
 

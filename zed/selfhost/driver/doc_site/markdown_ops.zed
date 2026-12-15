@@ -18,6 +18,18 @@ import driver.s1_core.text.{
   str_trim_start,
 };
 
+/// Minimum delimiter run for thematic breaks (`---`, `***`, `___`).
+local MIN_THEMATIC_RUN = 3;
+
+/// Maximum ATX heading level (`######`).
+local MAX_HEADING_LEVEL = 6;
+
+/// Maximum digits allowed in an ordered Markdown list marker.
+local MAX_OL_DIGITS = 9;
+
+/// ASCII byte constants for Markdown block scanning.
+local BLK_BYTE = { #space -> 32, #hash -> 35, #minus -> 45, #colon -> 58, #tick -> 96, #tilde -> 126 };
+
 /// Column alignment in a GFM Markdown table.
 ///
 /// Mirrors `doc_site::markdown::TableAlign`.
@@ -63,9 +75,9 @@ count_leading_byte(s: Utf8String, ch_b: int) -> int {
 /// Attempts to parse a fenced code block starting at [start].
 try_fenced_code(lines: [Utf8String], start: int) -> (MdBlock, int) | #none {
   trimmed = str_trim_start(lines[start] else #outOfBounds -> "");
-  fence_b = if str_starts_with(trimmed, "```") { 96 } else if str_starts_with(trimmed, "~~~") { 126 } else {
-    0
-  };
+  fence_b = if str_starts_with(trimmed, "```") { BLK_BYTE[#tick] } else if str_starts_with(trimmed, "~~~") {
+    BLK_BYTE[#tilde]
+  } else { 0 };
   if fence_b == 0 { #none } else {
     flen = count_leading_byte(trimmed, fence_b);
     info = str_trim(str_slice_byte(trimmed, flen, trimmed.byte_len));
@@ -99,7 +111,7 @@ local parse_fence_info(info: Utf8String) -> (Utf8String, [Utf8String]) {
       initial .acc: [Utf8String] = [];
       while i < bs.len;
       b = bs[i] else #outOfBounds -> 0;
-      if b == 44 || b == 32 || b == 9 {
+      if b is int[9, 32, 44] {
         i' = i + 1;
       } else {
         end = loop {
@@ -171,8 +183,8 @@ is_thematic_break(trimmed: Utf8String) -> bool {
     initial .ok = true;
     while i < bs.len && ok;
     b = bs[i] else #outOfBounds -> 0;
-    if b != 32 && b != 9 {
-      if b == 45 || b == 42 || b == 95 {
+    if !(b is int[9, 32]) {
+      if b is int[42, 45, 95] {
         if marker == 0 {
           marker' = b;
           count' = count + 1;
@@ -186,22 +198,20 @@ is_thematic_break(trimmed: Utf8String) -> bool {
       };
     };
   };
-  st.ok && st.count >= 3
+  st.ok && st.count >= MIN_THEMATIC_RUN
 }
 
 /// Attempts to parse an ATX heading (`#`..`######`).
 try_atx_heading(trimmed: Utf8String) -> MdBlock | #none {
-  level = count_leading_byte(trimmed, 35);
-  if level < 1 || level > 6 { #none } else {
+  level = count_leading_byte(trimmed, BLK_BYTE[#hash]);
+  if level < 1 || level > MAX_HEADING_LEVEL { #none } else {
     rest = str_slice_byte(trimmed, level, trimmed.byte_len);
     rb = rest.bytes();
-    if rb.len > 0 && (rb[0] else #outOfBounds -> 0) != 32 && (rb[0] else #outOfBounds -> 0) != 9 {
-      #none
-    } else {
+    if rb.len > 0 && !((rb[0] else #outOfBounds -> 0) is int[9, 32]) { #none } else {
       t1 = str_trim(rest);
       end_no_hash = loop {
         initial .p = t1.byte_len;
-        while p > 0 && (t1.byte_at(p - 1) else #outOfBounds -> 0) == 35;
+        while p > 0 && (t1.byte_at(p - 1) else #outOfBounds -> 0) == BLK_BYTE[#hash];
         p' = p - 1;
       }.p;
       content = str_trim(str_slice_byte(t1, 0, end_no_hash));
@@ -289,7 +299,8 @@ local parse_table_delimiter_row(line: Utf8String) -> [TableAlign] | #none {
       while i < cells.len && ok;
       cell = cells[i] else #outOfBounds -> "";
       left = str_starts_with(cell, ":");
-      right = cell.byte_len > 0 && (cell.byte_at(cell.byte_len - 1) else #outOfBounds -> 0) == 58;
+      right = cell.byte_len > 0
+        && (cell.byte_at(cell.byte_len - 1) else #outOfBounds -> 0) == BLK_BYTE[#colon];
       lo = if left then 1 else 0;
       hi0 = if right && cell.byte_len > lo then cell.byte_len - 1 else cell.byte_len;
       core = str_slice_byte(cell, lo, hi0);
@@ -298,7 +309,7 @@ local parse_table_delimiter_row(line: Utf8String) -> [TableAlign] | #none {
         && loop k {
           initial .dok = true;
           while k < cb.len && dok;
-          if (cb[k] else #outOfBounds -> 0) != 45 {
+          if (cb[k] else #outOfBounds -> 0) != BLK_BYTE[#minus] {
             dok' = false;
           };
         }.dok;
@@ -330,14 +341,12 @@ local split_table_cells(line: Utf8String) -> [Utf8String] {
 
 /// Detects an unordered (`- `, `* `, `+ `) or ordered (`1. `, `1) `) list marker on [line].
 detect_list_marker(line: Utf8String) -> ListMarker | #none {
-  indent = count_leading_byte(line, 32);
+  indent = count_leading_byte(line, BLK_BYTE[#space]);
   rest = str_slice_byte(line, indent, line.byte_len);
   bs = rest.bytes();
   if bs.len >= 2
-    && ((bs[0] else #outOfBounds -> 0) == 45
-      || (bs[0] else #outOfBounds -> 0) == 42
-      || (bs[0] else #outOfBounds -> 0) == 43)
-    && ((bs[1] else #outOfBounds -> 0) == 32 || (bs[1] else #outOfBounds -> 0) == 9) {
+    && (bs[0] else #outOfBounds -> 0) is int[42, 43, 45]
+    && (bs[1] else #outOfBounds -> 0) is int[9, 32] {
     ListMarker(indent:, ordered: false, start: 1, content_col: indent + 2)
   } else {
     digits = loop {
@@ -346,7 +355,7 @@ detect_list_marker(line: Utf8String) -> ListMarker | #none {
       d' = d + 1;
     }.d;
     if digits > 0
-      && digits <= 9
+      && digits <= MAX_OL_DIGITS
       && digits + 1 < bs.len
       && ((bs[digits] else #outOfBounds -> 0) == 46 || (bs[digits] else #outOfBounds -> 0) == 41)
       && ((bs[digits + 1] else #outOfBounds -> 0) == 32 || (bs[digits + 1] else #outOfBounds -> 0) == 9) {
@@ -380,7 +389,7 @@ collect_list_items(lines: [Utf8String], start: int, first_m: ListMarker) -> ([[U
           l = lines[k] else #outOfBounds -> "";
           if str_trim(l).byte_len == 0 {
             has_more = k + 1 < lines.len
-              && count_leading_byte(lines[k + 1] else #outOfBounds -> "", 32) >= m.content_col;
+              && count_leading_byte(lines[k + 1] else #outOfBounds -> "", BLK_BYTE[#space]) >= m.content_col;
             if has_more {
               ilines' = ilines.push("");
               k' = k + 1;
@@ -388,7 +397,7 @@ collect_list_items(lines: [Utf8String], start: int, first_m: ListMarker) -> ([[U
               idone' = true;
             };
           } else {
-            li = count_leading_byte(l, 32);
+            li = count_leading_byte(l, BLK_BYTE[#space]);
             if li >= m.content_col {
               c2 = if m.content_col < l.byte_len then m.content_col else l.byte_len;
               ilines' = ilines.push(str_slice_byte(l, c2, l.byte_len));

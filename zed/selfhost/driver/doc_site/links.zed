@@ -34,6 +34,9 @@ import ds.id.{fill_ints, set_int};
 
 import syntax.lexer.scanner.{utf8_char_at};
 
+/// ASCII underscore (`'_'`) and hyphen (`'-'`) bytes allowed in anchor slugs.
+local SLUG_BYTE = { #underscore -> 95, #hyphen -> 45 };
+
 /// Indexed symbol target in [LinkIndex].
 ///
 /// Mirrors `doc_site::links::SymbolEntry`.
@@ -439,7 +442,9 @@ safe_path_segment(s: Utf8String) -> Utf8String {
         prev_dot' = true;
       };
     } else {
-      mapped = if is_ascii_alnum(cp) || cp == 95 || cp == 45 then bytes_slice_str(bs, i, i + step) else "-";
+      mapped = if is_ascii_alnum(cp)
+        || cp == SLUG_BYTE[#underscore]
+        || cp == SLUG_BYTE[#hyphen] then bytes_slice_str(bs, i, i + step) else "-";
       out' = out ++ mapped;
       prev_dot' = false;
     };

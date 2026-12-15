@@ -39,6 +39,9 @@ import zir.ir_ids.{FuncId, NodeId, RegionId};
 
 import zir.rc_model.{ModuleRcPlan, rc_plan_region};
 
+/// Maximum nested region depth accepted by Wasm lowering.
+local WASM_MAX_REGION_DEPTH = 192;
+
 /// Output of lowering one ZIR function to WAT text.
 ///
 /// ## Fields
@@ -175,7 +178,7 @@ local step_ctrl(
 ) -> #ok((WasmFuncState, [DriverItem])) | #err(WasmLowerError) = match w {
   #enterRegion(rid) -> {
     ndepth = st.depth + 1;
-    if ndepth > 192 { #err(#invalid("region nesting exceeds Wasm lowering limit")) } else {
+    if ndepth > WASM_MAX_REGION_DEPTH { #err(#invalid("region nesting exceeds Wasm lowering limit")) } else {
       match rc_plan_region(plan, rid) {
         #none -> #err(#invalid("missing region schedule")),
         #some(rplan) -> {

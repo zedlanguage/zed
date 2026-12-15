@@ -19,6 +19,23 @@ import resolve.deps.text.{is_ascii_digit, str_byte, str_slice_bytes};
 
 import types.arena_node.{TypeArena, TypeId};
 
+/// ASCII byte constants for wire-format normalization.
+local WIRE_BYTE = {
+  #quote -> 34,
+  #lparen -> 40,
+  #rparen -> 41,
+  #comma -> 44,
+  #eq -> 61,
+  #gt -> 62,
+  #rbracket -> 93,
+  #bslash -> 92,
+  #lbrace -> 123,
+  #rbrace -> 125,
+};
+
+/// Wire prefix byte lengths for `set{`/`map{` (5), `array[`/`tuple(` arity key (6/7), and `record{` (8).
+local WIRE_PREFIX = { #short -> 5, #arity_off -> 6, #seq_open -> 7, #record_open -> 8 };
+
 /// Container normalization stack frame for [normalize_canonical_typed].
 local type NormFrame = #nfTuple([TypeId | #none], int, int)
   | #nfUniform(TypeId | #none, int)
@@ -54,16 +71,16 @@ compute_seq_arities(canon: Utf8String) -> Map(int, int) {
     while i < n;
     b = str_byte(canon, i);
     if in_str {
-      in_str' = esc || b != 34;
-      esc' = !esc && b == 92;
-    } else if b == 34 {
+      in_str' = esc || b != WIRE_BYTE[#quote];
+      esc' = !esc && b == WIRE_BYTE[#bslash];
+    } else if b == WIRE_BYTE[#quote] {
       stack' = mark_non_empty(stack);
       in_str' = true;
-    } else if b == 40 || b == 91 {
+    } else if b is int[40, 91] {
       stack' = mark_non_empty(stack).push(#sfSeq(i, 0, false));
-    } else if b == 123 {
+    } else if b == WIRE_BYTE[#lbrace] {
       stack' = mark_non_empty(stack).push(#sfOther);
-    } else if b == 44 {
+    } else if b == WIRE_BYTE[#comma] {
       stack' = match stack.pop() {
         #empty -> stack,
         pair -> {
@@ -71,7 +88,7 @@ compute_seq_arities(canon: Utf8String) -> Map(int, int) {
           match top { #sfSeq(op, cm, _) -> rest.push(#sfSeq(op, cm + 1, true)), #sfOther -> stack }
         },
       };
-    } else if b == 41 || b == 93 || b == 125 {
+    } else if b is int[41, 93, 125] {
       if stack.len > 0 {
         empty_sf: [ScanFrame] = [];
         (rest, top) = stack.pop() else #empty -> (empty_sf, #sfOther);
@@ -90,13 +107,13 @@ compute_seq_arities(canon: Utf8String) -> Map(int, int) {
 /// Parses an `"atom:<digits>("` opening prefix at [start], returning `#some((atom_id, open_end))` or `#none`.
 local parse_atom_open(canon: Utf8String, start: int) -> #none | #some((int, int)) {
   if !str_starts_with_at(canon, start, "atom:") { #none } else {
-    dstart = start + 5;
+    dstart = start + WIRE_PREFIX[#short];
     dend = loop {
       initial .i = dstart;
       while i < canon.byte_len && is_ascii_digit(str_byte(canon, i));
       i' = i + 1;
     }.i;
-    if dend == dstart || str_byte(canon, dend) != 40 { #none } else {
+    if dend == dstart || str_byte(canon, dend) != WIRE_BYTE[#lparen] { #none } else {
       match parse_dec_uint(str_slice_bytes(canon, dstart, dend)) {
         #none -> #none,
         #some(id) -> #some((id, dend + 1)),
@@ -117,23 +134,24 @@ local scan_value_end(canon: Utf8String, start: int) -> int {
     while i < n && !done;
     b = str_byte(canon, i);
     if in_str {
-      in_str' = esc || b != 34;
-      esc' = !esc && b == 92;
+      in_str' = esc || b != WIRE_BYTE[#quote];
+      esc' = !esc && b == WIRE_BYTE[#bslash];
       i' = i + 1;
-    } else if b == 34 {
+    } else if b == WIRE_BYTE[#quote] {
       in_str' = true;
       i' = i + 1;
-    } else if b == 40 || b == 91 || b == 123 {
+    } else if b is int[40, 91, 123] {
       depth' = depth + 1;
       i' = i + 1;
-    } else if b == 41 || b == 93 || b == 125 {
+    } else if b is int[41, 93, 125] {
       if depth == 0 {
         done' = true;
       } else {
         depth' = depth - 1;
         i' = i + 1;
       };
-    } else if depth == 0 && (b == 44 || b == 61 && str_byte(canon, i + 1) == 62) {
+    } else if depth == 0
+      && (b == WIRE_BYTE[#comma] || b == WIRE_BYTE[#eq] && str_byte(canon, i + 1) == WIRE_BYTE[#gt]) {
       done' = true;
     } else {
       i' = i + 1;
@@ -163,7 +181,7 @@ local consume_record_key(
     i' = i + 1;
   }.i;
   sym_opt = parse_dec_uint(str_slice_bytes(canon, start, dend));
-  end_pos = if str_byte(canon, dend) == 61 then dend + 1 else dend;
+  end_pos = if str_byte(canon, dend) == WIRE_BYTE[#eq] then dend + 1 else dend;
   fty = match rec_ty {
     #none -> #none,
     rt -> match sym_opt { #none -> #none, #some(sid) -> lookup_record_field_ty(arena, rt, sid) },
@@ -184,13 +202,13 @@ local enter_seq(st: NormState, canon: Utf8String, arena: TypeArena, arities: Map
   bool,
 ) {
   is_arr = str_starts_with_at(canon, st.pos, "array:[");
-  close = if is_arr then 93 else 41;
-  exact_len = match arities.get(st.pos + 6) { #notFound -> #none, n -> #some(n) };
+  close = if is_arr then WIRE_BYTE[#rbracket] else WIRE_BYTE[#rparen];
+  exact_len = match arities.get(st.pos + WIRE_PREFIX[#arity_off]) { #notFound -> #none, n -> #some(n) };
   match classify_seq_type(st.cur_ty, exact_len, arena) {
     #seqAmbiguous -> emit_ambig(st, canon, errs_id),
     #seqArray(elem_ty) -> {
-      o1 = st.out ++ str_slice_bytes(canon, st.pos, st.pos + 7);
-      p1 = st.pos + 7;
+      o1 = st.out ++ str_slice_bytes(canon, st.pos, st.pos + WIRE_PREFIX[#seq_open]);
+      p1 = st.pos + WIRE_PREFIX[#seq_open];
       if str_byte(canon, p1) == close {
         (st with { pos = p1 + 1, out = o1 ++ str_slice_bytes(canon, p1, p1 + 1) }, false)
       } else {
@@ -204,8 +222,8 @@ local enter_seq(st: NormState, canon: Utf8String, arena: TypeArena, arities: Map
       }
     },
     #seqTuple(elems) -> {
-      o1 = st.out ++ str_slice_bytes(canon, st.pos, st.pos + 7);
-      p1 = st.pos + 7;
+      o1 = st.out ++ str_slice_bytes(canon, st.pos, st.pos + WIRE_PREFIX[#seq_open]);
+      p1 = st.pos + WIRE_PREFIX[#seq_open];
       if str_byte(canon, p1) == close {
         (st with { pos = p1 + 1, out = o1 ++ str_slice_bytes(canon, p1, p1 + 1) }, false)
       } else {
@@ -242,10 +260,10 @@ local push_family_open(
   k_ty: TypeId | #none,
   v_ty: TypeId | #none,
 ) -> (NormState, bool) {
-  o1 = st.out ++ str_slice_bytes(canon, st.pos, st.pos + 5);
-  p1 = st.pos + 5;
-  if str_byte(canon, p1) == 125 { (st with { pos = p1 + 1, out = o1 ++ "}" }, false) } else {
-    frame = if is_set then #nfUniform(k_ty, 125) else #nfMap(k_ty, v_ty);
+  o1 = st.out ++ str_slice_bytes(canon, st.pos, st.pos + WIRE_PREFIX[#short]);
+  p1 = st.pos + WIRE_PREFIX[#short];
+  if str_byte(canon, p1) == WIRE_BYTE[#rbrace] { (st with { pos = p1 + 1, out = o1 ++ "}" }, false) } else {
+    frame = if is_set then #nfUniform(k_ty, WIRE_BYTE[#rbrace]) else #nfMap(k_ty, v_ty);
     (st with { pos = p1, cur_ty = k_ty, frames = st.frames.push(frame), out = o1 }, true)
   }
 }
@@ -260,7 +278,9 @@ local enter_atom(
   open_end: int,
 ) -> (NormState, bool) {
   o1 = st.out ++ str_slice_bytes(canon, st.pos, open_end);
-  if str_byte(canon, open_end) == 41 { (st with { pos = open_end + 1, out = o1 ++ ")" }, false) } else {
+  if str_byte(canon, open_end) == WIRE_BYTE[#rparen] {
+    (st with { pos = open_end + 1, out = o1 ++ ")" }, false)
+  } else {
     pty = match st.cur_ty { #none -> #none, t -> lookup_atom_payload_ty(arena, t, atom_id) };
     arity = arities.get(open_end - 1) else #notFound -> 1;
     if arity >= 2 {
@@ -271,7 +291,7 @@ local enter_atom(
             st with {
               pos = open_end,
               cur_ty = first_ty,
-              frames = st.frames.push(#nfTuple(elems, 0, 41)),
+              frames = st.frames.push(#nfTuple(elems, 0, WIRE_BYTE[#rparen])),
               out = o1,
             },
             true,
@@ -281,14 +301,22 @@ local enter_atom(
           next_s = st with {
             pos = open_end,
             cur_ty = #none,
-            frames = st.frames.push(#nfUniform(#none, 41)),
+            frames = st.frames.push(#nfUniform(#none, WIRE_BYTE[#rparen])),
             out = o1,
           };
           (next_s, true)
         },
       }
     } else {
-      (st with { pos = open_end, cur_ty = pty, frames = st.frames.push(#nfUniform(pty, 41)), out = o1 }, true)
+      (
+        st with {
+          pos = open_end,
+          cur_ty = pty,
+          frames = st.frames.push(#nfUniform(pty, WIRE_BYTE[#rparen])),
+          out = o1,
+        },
+        true,
+      )
     }
   }
 }
@@ -312,8 +340,8 @@ local step_value(
     enter_family(st, canon, arena, errs_id)
   } else if str_starts_with_at(canon, st.pos, "record:{") {
     o1 = st.out ++ "record:{";
-    p1 = st.pos + 8;
-    if str_byte(canon, p1) == 125 { (st with { pos = p1 + 1, out = o1 ++ "}" }, false) } else {
+    p1 = st.pos + WIRE_PREFIX[#record_open];
+    if str_byte(canon, p1) == WIRE_BYTE[#rbrace] { (st with { pos = p1 + 1, out = o1 ++ "}" }, false) } else {
       rec_ty = st.cur_ty;
       s1 = st with { pos = p1, frames = st.frames.push(#nfRecord(rec_ty)), out = o1 };
       (consume_record_key(s1, canon, arena, rec_ty), true)
@@ -347,7 +375,7 @@ local step_frame_delim(
   canon: Utf8String,
   arena: TypeArena,
 ) -> (NormState, bool, bool) = match top {
-  #nfTuple(elems, idx, close) -> if nb == 44 {
+  #nfTuple(elems, idx, close) -> if nb == WIRE_BYTE[#comma] {
     nidx = idx + 1;
     nty = elems[nidx] else #outOfBounds -> #none;
     s1 = cur with {
@@ -361,7 +389,7 @@ local step_frame_delim(
     ch = str_slice_bytes(canon, cur.pos, cur.pos + 1);
     (cur with { pos = cur.pos + 1, frames = rest, out = cur.out ++ ch }, false, false)
   } else { flush_norm_tail(cur, rest, canon) },
-  #nfUniform(ety, close) -> if nb == 44 {
+  #nfUniform(ety, close) -> if nb == WIRE_BYTE[#comma] {
     s1 = cur with {
       pos = cur.pos + 1,
       cur_ty = ety,
@@ -373,7 +401,7 @@ local step_frame_delim(
     ch = str_slice_bytes(canon, cur.pos, cur.pos + 1);
     (cur with { pos = cur.pos + 1, frames = rest, out = cur.out ++ ch }, false, false)
   } else { flush_norm_tail(cur, rest, canon) },
-  #nfMap(kty, vty) -> if nb == 61 && str_byte(canon, cur.pos + 1) == 62 {
+  #nfMap(kty, vty) -> if nb == WIRE_BYTE[#eq] && str_byte(canon, cur.pos + 1) == WIRE_BYTE[#gt] {
     s1 = cur with {
       pos = cur.pos + 2,
       cur_ty = vty,
@@ -381,7 +409,7 @@ local step_frame_delim(
       out = cur.out ++ "=>",
     };
     (s1, true, true)
-  } else if nb == 44 {
+  } else if nb == WIRE_BYTE[#comma] {
     s1 = cur with {
       pos = cur.pos + 1,
       cur_ty = kty,
@@ -389,13 +417,13 @@ local step_frame_delim(
       out = cur.out ++ ",",
     };
     (s1, true, true)
-  } else if nb == 125 {
+  } else if nb == WIRE_BYTE[#rbrace] {
     (cur with { pos = cur.pos + 1, frames = rest, out = cur.out ++ "}" }, false, false)
   } else { flush_norm_tail(cur, rest, canon) },
-  #nfRecord(rty) -> if nb == 44 {
+  #nfRecord(rty) -> if nb == WIRE_BYTE[#comma] {
     s1 = cur with { pos = cur.pos + 1, frames = rest.push(#nfRecord(rty)), out = cur.out ++ "," };
     (consume_record_key(s1, canon, arena, rty), true, true)
-  } else if nb == 125 {
+  } else if nb == WIRE_BYTE[#rbrace] {
     (cur with { pos = cur.pos + 1, frames = rest, out = cur.out ++ "}" }, false, false)
   } else { flush_norm_tail(cur, rest, canon) },
 };
@@ -408,7 +436,7 @@ local advance_after_value(st: NormState, canon: Utf8String, arena: TypeArena) ->
     initial done = false;
     while cur.frames.len > 0 && !done;
     empty_nf: [NormFrame] = [];
-    (rest, top) = cur.frames.pop() else #empty -> (empty_nf, #nfUniform(#none, 41));
+    (rest, top) = cur.frames.pop() else #empty -> (empty_nf, #nfUniform(#none, WIRE_BYTE[#rparen]));
     nb = str_byte(canon, cur.pos);
     (nc, ncont, ndone) = step_frame_delim(cur, rest, top, nb, canon, arena);
     cur' = nc;

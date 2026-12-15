@@ -81,7 +81,7 @@ codec_valid_param(op: int, param: int) -> bool {
 /// `true` when the sequence represents a structured tuple payload.
 codec_seq_is_tuple(op: int, depth: int) -> bool {
   abs_op = if op < 0 then 0 - op else op;
-  (op == 34 || op == 35 || op == 39 || op == 40) && depth == 1 || (abs_op == 37 || abs_op == 38) && depth == 0
+  (op is int[34..=35] || op is int[39..=40]) && depth == 1 || abs_op is int[37..=38] && depth == 0
 }
 
 /// Checks whether integer [v] fits within the codec `|v| <= u64::MAX` magnitude bound.

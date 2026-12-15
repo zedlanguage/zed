@@ -4,7 +4,16 @@
 
 import codegen.s3_core.zir_nav.{s3_branches, s3_else_arms, s3_region_at};
 
-import codegen.wasm.simd.{WasmFuncState, WasmLowerError, wf_atom_word, wf_get, wf_ins, wf_set, wf_word};
+import codegen.wasm.simd.{
+  WASM_BOOL_WORD,
+  WasmFuncState,
+  WasmLowerError,
+  wf_atom_word,
+  wf_get,
+  wf_ins,
+  wf_set,
+  wf_word,
+};
 
 import intern.interner.{sym_id};
 
@@ -186,7 +195,11 @@ local plan_boolean(
 ) -> [WasmWork] {
   regions = s3_branches(zir, arms_span);
   o0 = out[0] else #outOfBounds -> 0;
-  init_items: [WasmWork] = [#emitIns("block"), #emitWord(if absorb then 2 else 18), #emitSet(o0)];
+  init_items: [WasmWork] = [
+    #emitIns("block"),
+    #emitWord(if absorb then WASM_BOOL_WORD[#false] else WASM_BOOL_WORD[#true]),
+    #emitSet(o0),
+  ];
   w1 = loop i {
     initial .acc = init_items;
     while i < regions.len;

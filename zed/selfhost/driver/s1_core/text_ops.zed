@@ -5,6 +5,33 @@
 
 import ds.id.{int_to_str};
 
+/// ASCII case delta between uppercase `'A'` and lowercase `'a'`.
+local ASCII_CASE_DELTA = 32;
+
+/// ASCII line-feed (`'\n'`) and carriage-return (`'\r'`) bytes.
+local BYTE_LF = 10;
+
+/// ASCII carriage-return (`'\r'`) byte.
+local BYTE_CR = 13;
+
+/// ASCII `'0'` byte and decimal radix (`10`).
+local ASCII_ZERO = 48;
+
+/// Decimal radix (`10`) and hex nibble cutoff.
+local DEC_RADIX = 10;
+
+/// ASCII `'a' - 10` offset for lowercase hex digits.
+local ASCII_HEX_LOWER_BASE = 87;
+
+/// Bit shift and mask for 4-bit hex nibbles.
+local NIBBLE_SHIFT = 4;
+
+/// 4-bit nibble mask (`15`).
+local NIBBLE_MASK = 15;
+
+/// HTML-escaped ASCII punctuation byte codes.
+local HTML_BYTE = { #amp -> 38, #lt -> 60, #gt -> 62, #quote -> 34, #apos -> 39 };
+
 /// Extracts exact UTF-8 byte range `[lo, hi)` from [bs] into a `Utf8String`.
 bytes_slice_str_impl(bs: Bytes, lo: int, hi: int) -> Utf8String = if lo < 0 || hi <= lo || hi > bs.len {
   ""
@@ -49,9 +76,9 @@ str_to_lower_ascii_impl(s: Utf8String) -> Utf8String {
     initial .acc = "";
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
-    if b >= 65 && b <= 90 {
-      low = b + 32;
-      ch = if low >= 97 && low <= 122 then from_codepoint(low) else "";
+    if b is int[65..=90] {
+      low = b + ASCII_CASE_DELTA;
+      ch = if low is int[97..=122] then from_codepoint(low) else "";
       acc' = acc ++ bytes_slice_str_impl(bs, start, i) ++ ch;
       start' = i + 1;
     };
@@ -70,15 +97,15 @@ str_split_lines_impl(s: Utf8String) -> [Utf8String] {
       initial .start = 0;
       initial .out: [Utf8String] = [];
       while i < n;
-      if (bs[i] else #outOfBounds -> 0) == 10 {
-        end = if i > start && (bs[i - 1] else #outOfBounds -> 0) == 13 then i - 1 else i;
+      if (bs[i] else #outOfBounds -> 0) == BYTE_LF {
+        end = if i > start && (bs[i - 1] else #outOfBounds -> 0) == BYTE_CR then i - 1 else i;
         out' = out.push(bytes_slice_str_impl(bs, start, end));
         start' = i + 1;
       };
       i' = i + 1;
     };
     if st.start < n {
-      end = if (bs[n - 1] else #outOfBounds -> 0) == 13 then n - 1 else n;
+      end = if (bs[n - 1] else #outOfBounds -> 0) == BYTE_CR then n - 1 else n;
       st.out.push(bytes_slice_str_impl(bs, st.start, end))
     } else { st.out }
   }
@@ -93,10 +120,10 @@ parse_uint_ascii_impl(s: Utf8String) -> int | #none {
       initial .acc = 0;
       while i < bs.len && ok;
       b = bs[i] else #outOfBounds -> 0;
-      if b < 48 || b > 57 {
+      if !(b is int[48..=57]) {
         ok' = false;
       } else {
-        acc' = acc * 10 + (b - 48);
+        acc' = acc * DEC_RADIX + (b - ASCII_ZERO);
       };
     };
     if st.ok then st.acc else #none
@@ -104,11 +131,7 @@ parse_uint_ascii_impl(s: Utf8String) -> int | #none {
 }
 
 /// Returns `true` iff byte [b] is a valid Zed identifier continuation byte (`[A-Za-z0-9_']`).
-local ident_cont_b(b: int) -> bool = b >= 65 && b <= 90
-  || b >= 97 && b <= 122
-  || b >= 48 && b <= 57
-  || b == 95
-  || b == 39;
+local ident_cont_b(b: int) -> bool = b is int[39, 48..=57, 65..=90, 95, 97..=122];
 
 /// Finds the first standalone identifier occurrence of [ident] in [slice].
 find_ident_offset_impl(slice: Utf8String, ident: Utf8String) -> int | #none {
@@ -146,9 +169,10 @@ xml_escape_impl(s: Utf8String) -> Utf8String {
     initial .acc = "";
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
-    rep = if b == 38 { "&amp;" } else if b == 60 { "&lt;" } else if b == 62 { "&gt;" } else if b == 34 {
-      "&quot;"
-    } else if b == 39 { "&#39;" } else { "" };
+    rep = if b == HTML_BYTE[#amp] { "&amp;" } else if b == HTML_BYTE[#lt] { "&lt;" } else if b
+      == HTML_BYTE[#gt] { "&gt;" } else if b == HTML_BYTE[#quote] { "&quot;" } else if b == HTML_BYTE[#apos] {
+      "&#39;"
+    } else { "" };
     if rep.byte_len > 0 {
       acc' = acc ++ bytes_slice_str_impl(bs, start, i) ++ rep;
       start' = i + 1;
@@ -162,13 +186,13 @@ xml_escape_impl(s: Utf8String) -> Utf8String {
 dec_str_impl(n: int) -> Utf8String = int_to_str(n);
 
 /// Formats a nibble `0..=15` as a single lowercase hex character with statically narrowed scalar domain.
-local hex_nibble_char(n: int) -> Utf8String = if n >= 0 && n <= 15 {
-  from_codepoint(if n < 10 then 48 + n else 87 + n)
+local hex_nibble_char(n: int) -> Utf8String = if n >= 0 && n <= NIBBLE_MASK {
+  from_codepoint(if n < DEC_RADIX then ASCII_ZERO + n else ASCII_HEX_LOWER_BASE + n)
 } else { "0" };
 
 /// Formats a byte `0..=255` as two lowercase hex digits.
 hex_byte_lower_impl(b: int) -> Utf8String {
-  hi = bitAnd(shr(b, 4), 15);
-  lo = bitAnd(b, 15);
+  hi = bitAnd(shr(b, NIBBLE_SHIFT), NIBBLE_MASK);
+  lo = bitAnd(b, NIBBLE_MASK);
   hex_nibble_char(hi) ++ hex_nibble_char(lo)
 }

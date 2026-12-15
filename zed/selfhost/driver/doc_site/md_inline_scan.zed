@@ -15,6 +15,27 @@ import driver.s1_core.text.{
 
 import ds.id.{fill_bools};
 
+/// Number of inline emphasis/strike delimiter slots (`*`, `**`, `_`, `__`, `~~`).
+local DELIM_SLOT_COUNT = 5;
+
+/// ASCII byte constants for Markdown inline scanning.
+local MD_BYTE = {
+  #tab -> 9,
+  #lf -> 10,
+  #space -> 32,
+  #dollar -> 36,
+  #lparen -> 40,
+  #rparen -> 41,
+  #comma -> 44,
+  #dot -> 46,
+  #lbracket -> 91,
+  #bslash -> 92,
+  #rbracket -> 93,
+  #under -> 95,
+  #tick -> 96,
+  #rbrace -> 125,
+};
+
 /// Lazily populated `O(N)` lookup tables preventing quadratic re-scans on unmatched delimiters.
 struct InlineIndex {
   brackets_built: bool,
@@ -34,14 +55,11 @@ inline_index_new() -> InlineIndex = InlineIndex(
   ticks_built: false,
   tick_runs: Map(),
   rbrace_fail_until: 0,
-  no_delim: fill_bools(5, false),
+  no_delim: fill_bools(DELIM_SLOT_COUNT, false),
 );
 
 /// Returns `true` for ASCII punctuation bytes matching Rust `u8::is_ascii_punctuation`.
-is_ascii_punct(b: int) -> bool = b >= 33 && b <= 47
-  || b >= 58 && b <= 64
-  || b >= 91 && b <= 96
-  || b >= 123 && b <= 126;
+is_ascii_punct(b: int) -> bool = b is int[33..=47, 58..=64, 91..=96, 123..=126];
 
 /// Ensures bracket and paren match tables are built on [idx] in `O(N)`.
 ensure_brackets(idx: InlineIndex, bs: Bytes) -> InlineIndex {
@@ -54,18 +72,18 @@ ensure_brackets(idx: InlineIndex, bs: Bytes) -> InlineIndex {
       initial .pc: int ->? int = Map();
       while i < bs.len;
       b = bs[i] else #outOfBounds -> 0;
-      if b == 92 {
+      if b == MD_BYTE[#bslash] {
         i' = i + 2;
       } else {
-        if b == 91 {
+        if b == MD_BYTE[#lbracket] {
           b_stk' = b_stk.push(i);
-        } else if b == 93 {
+        } else if b == MD_BYTE[#rbracket] {
           (b_stk', bc') = match b_stk.pop() { #empty -> (b_stk, bc), (br, op) -> (br, bc.set(op, i)) };
-        } else if b == 40 {
+        } else if b == MD_BYTE[#lparen] {
           p_stk' = p_stk.push(i);
-        } else if b == 41 {
+        } else if b == MD_BYTE[#rparen] {
           (p_stk', pc') = match p_stk.pop() { #empty -> (p_stk, pc), (pr, op) -> (pr, pc.set(op, i)) };
-        } else if b == 10 {
+        } else if b == MD_BYTE[#lf] {
           p_stk' = [];
         };
         i' = i + 1;
@@ -83,11 +101,11 @@ local ensure_ticks(idx: InlineIndex, bs: Bytes) -> InlineIndex {
       initial i = 0;
       initial .tr: int ->? [int] = Map();
       while i < bs.len;
-      if (bs[i] else #outOfBounds -> 0) == 96 {
+      if (bs[i] else #outOfBounds -> 0) == MD_BYTE[#tick] {
         start = i;
         end = loop {
           initial .p = i;
-          while p < bs.len && (bs[p] else #outOfBounds -> 0) == 96;
+          while p < bs.len && (bs[p] else #outOfBounds -> 0) == MD_BYTE[#tick];
           p' = p + 1;
         }.p;
         w = end - start;
@@ -127,7 +145,7 @@ local next_tick_match(idx0: InlineIndex, bs: Bytes, start: int, ticks: int) -> (
 try_code_span(bs: Bytes, start: int, idx0: InlineIndex) -> (InlineIndex, (Utf8String, int) | #none) {
   ticks = loop {
     initial .t = 0;
-    while start + t < bs.len && (bs[start + t] else #outOfBounds -> 0) == 96;
+    while start + t < bs.len && (bs[start + t] else #outOfBounds -> 0) == MD_BYTE[#tick];
     t' = t + 1;
   }.t;
   (idx1, close_opt) = next_tick_match(idx0, bs, start, ticks);
@@ -138,13 +156,13 @@ try_code_span(bs: Bytes, start: int, idx0: InlineIndex) -> (InlineIndex, (Utf8St
       has_non_sp = loop k {
         initial .found = false;
         while raw_lo + k < close && !found;
-        if (bs[raw_lo + k] else #outOfBounds -> 0) != 32 {
+        if (bs[raw_lo + k] else #outOfBounds -> 0) != MD_BYTE[#space] {
           found' = true;
         };
       }.found;
       trim_pad = close - raw_lo >= 2
-        && (bs[raw_lo] else #outOfBounds -> 0) == 32
-        && (bs[close - 1] else #outOfBounds -> 0) == 32
+        && (bs[raw_lo] else #outOfBounds -> 0) == MD_BYTE[#space]
+        && (bs[close - 1] else #outOfBounds -> 0) == MD_BYTE[#space]
         && has_non_sp;
       code = if trim_pad { bytes_slice_str(bs, raw_lo + 1, close - 1) } else {
         bytes_slice_str(bs, raw_lo, close)
@@ -158,21 +176,21 @@ try_code_span(bs: Bytes, start: int, idx0: InlineIndex) -> (InlineIndex, (Utf8St
 try_inline_math(bs: Bytes, start: int) -> (Utf8String, int) | #none {
   if start + 1 >= bs.len { #none } else {
     first = bs[start + 1] else #outOfBounds -> 0;
-    if first == 36 || is_ascii_ws(first) { #none } else {
+    if first == MD_BYTE[#dollar] || is_ascii_ws(first) { #none } else {
       st = loop {
         initial j = start + 1;
         initial .hit = -1;
         initial done = false;
         while !done && j < bs.len;
         c = bs[j] else #outOfBounds -> 0;
-        if c == 92 {
+        if c == MD_BYTE[#bslash] {
           j' = if j + 2 < bs.len then j + 2 else bs.len;
-        } else if c == 10 || c == 96 {
+        } else if c == 10 || c == MD_BYTE[#tick] {
           done' = true;
-        } else if c == 36 {
+        } else if c == MD_BYTE[#dollar] {
           prev = bs[j - 1] else #outOfBounds -> 0;
           nxt = if j + 1 < bs.len then (bs[j + 1] else #outOfBounds -> 0) else 0;
-          bad_edge = nxt == 36 || prev == 32 || prev == 9 || is_ascii_digit(nxt);
+          bad_edge = nxt == MD_BYTE[#dollar] || prev is int[9, 32] || is_ascii_digit(nxt);
           inner = bytes_slice_str(bs, start + 1, j);
           if !bad_edge && !looks_like_currency(inner) {
             hit' = j;
@@ -194,12 +212,12 @@ local looks_like_currency(inner: Utf8String) -> bool {
     p = loop {
       initial .i = 0;
       while i < bs.len
-        && (is_ascii_digit(bs[i] else #outOfBounds -> 0) || (bs[i] else #outOfBounds -> 0) == 46);
+        && (is_ascii_digit(bs[i] else #outOfBounds -> 0) || (bs[i] else #outOfBounds -> 0) == MD_BYTE[#dot]);
       i' = i + 1;
     }.i;
     comma_sp = p + 1 < bs.len
-      && (bs[p] else #outOfBounds -> 0) == 44
-      && (bs[p + 1] else #outOfBounds -> 0) == 32;
+      && (bs[p] else #outOfBounds -> 0) == MD_BYTE[#comma]
+      && (bs[p + 1] else #outOfBounds -> 0) == MD_BYTE[#space];
     comma_sp || str_contains(inner, " and ") || str_contains(inner, " or ") || str_contains(inner, " to ")
   }
 }
@@ -217,10 +235,10 @@ try_directive(bs: Bytes, start: int, idx0: InlineIndex) -> (
       initial done = false;
       while !done && j < bs.len;
       c = bs[j] else #outOfBounds -> 0;
-      if c == 125 {
+      if c == MD_BYTE[#rbrace] {
         found' = j;
         done' = true;
-      } else if c == 10 {
+      } else if c == MD_BYTE[#lf] {
         fail_to' = j + 1;
         done' = true;
       } else {
@@ -251,9 +269,9 @@ scan_delim_close(bs: Bytes, inner_start: int, delim: int, doubled: bool, width: 
     initial .hit = -1;
     while j + width <= bs.len && hit < 0;
     c = bs[j] else #outOfBounds -> 0;
-    if c == 92 {
+    if c == MD_BYTE[#bslash] {
       j' = j + 2;
-    } else if c == 96 {
+    } else if c == MD_BYTE[#tick] {
       (idx2, code_opt) = try_code_span(bs, j, idx);
       idx' = idx2;
       j' = match code_opt { #none -> j + 1, (_, next_i) -> next_i };
@@ -262,7 +280,9 @@ scan_delim_close(bs: Bytes, inner_start: int, delim: int, doubled: bool, width: 
         c == delim && (j + 1 >= bs.len || (bs[j + 1] else #outOfBounds -> 0) != delim)
       };
       prev_ok = j > inner_start && !is_ascii_ws(bs[j - 1] else #outOfBounds -> 0);
-      after_ok = !(delim == 95 && j + width < bs.len && is_ascii_alnum(bs[j + width] else #outOfBounds -> 0));
+      after_ok = !(delim == MD_BYTE[#under]
+        && j + width < bs.len
+        && is_ascii_alnum(bs[j + width] else #outOfBounds -> 0));
       if matches_close && prev_ok && after_ok {
         hit' = j;
       } else {

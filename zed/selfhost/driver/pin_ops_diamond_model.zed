@@ -21,6 +21,9 @@ import resolve.pins_hash.{PackageByteEntry, hash_package_byte_entries};
 
 import resolve.pins_model.{PinFile, PinParseError};
 
+/// ASCII underscore (`'_'`) and hyphen (`'-'`) bytes allowed in identifier slugs.
+local SLUG_BYTE = { #underscore -> 95, #hyphen -> 45 };
+
 /// Exact lowercase hexadecimal prefix length required in `<pkg>@<hash8>` keys (`8`).
 ///
 /// ## Returns
@@ -164,7 +167,7 @@ validate_package_name(pkg: Utf8String, full_key: Utf8String) -> #ok | #err(Diamo
         } else {
           seg_len' = 0;
         };
-      } else if is_ascii_alnum(b) || b == 95 || b == 45 {
+      } else if is_ascii_alnum(b) || b == SLUG_BYTE[#underscore] || b == SLUG_BYTE[#hyphen] {
         seg_len' = seg_len + 1;
       } else {
         ok' = false;

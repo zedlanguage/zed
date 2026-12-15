@@ -24,6 +24,9 @@ import span.types.{file_id_new};
 
 import syntax.lexer.scanner.{utf8_char_at};
 
+/// ASCII underscore (`'_'`) and hyphen (`'-'`) bytes allowed in file slugs.
+local SLUG_BYTE = { #underscore -> 95, #hyphen -> 45 };
+
 /// Discovered `.zed` module entry with package and dotted module path.
 ///
 /// Mirrors `doc_site::discover::DiscoveredSource`.
@@ -138,7 +141,9 @@ sanitize_segment(raw: Utf8String) -> Utf8String {
     while i < bs.len;
     (cp, clen) = utf8_char_at(bs, i);
     step = if clen > 0 then clen else 1;
-    ch = if is_ascii_alnum(cp) || cp == 95 || cp == 45 then bytes_slice_str(bs, i, i + step) else "_";
+    ch = if is_ascii_alnum(cp)
+      || cp == SLUG_BYTE[#underscore]
+      || cp == SLUG_BYTE[#hyphen] then bytes_slice_str(bs, i, i + step) else "_";
     acc' = acc ++ ch;
     i' = i + step;
   }.acc;

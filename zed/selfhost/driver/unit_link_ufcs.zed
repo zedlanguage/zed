@@ -28,6 +28,9 @@ import zir.arr.{get_int};
 
 import zir.facts.{ZirType};
 
+/// ASCII whitespace bytes (`' '`, `'\t'`, `'\n'`, `'\r'`).
+local WS_BYTE = { #space -> 32, #tab -> 9, #lf -> 10, #cr -> 13 };
+
 /// Kind tag of a top-level definition fed into [build_mangle_table].
 ///
 /// ## Variants
@@ -238,7 +241,7 @@ local leading_ws_len(s: Utf8String) -> int = loop i {
   initial .c = 0;
   while i < s.byte_len;
   b = str_byte(s, i);
-  if b == 32 || b == 9 || b == 10 || b == 13 {
+  if b == WS_BYTE[#space] || b == WS_BYTE[#tab] || b == WS_BYTE[#lf] || b == WS_BYTE[#cr] {
     c' = c + 1;
   } else {
     break;
