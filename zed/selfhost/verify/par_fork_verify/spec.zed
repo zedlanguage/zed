@@ -27,7 +27,7 @@ import zir.ir.{FuncDef, Node, Region, ZirModule, zir_else_arms, zir_region_pool_
 
 import zir.ir_ids.{FuncId, NodeId, RegionId};
 
-import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, PrimOp};
 
 /// Explicit DFS traversal frame mirroring `spec.rs::SpecFrame`.
 ///
@@ -349,7 +349,7 @@ verify_cancellable_arms(m: ZirModule, nid: NodeId, branches: [RegionId]) -> #ok 
 }
 
 /// Returns `true` when [op] mutates state, runs external runtime/store/codec hooks, or invokes callbacks.
-local is_forbidden_cancellable_prim(op: zir.ir_ops.PrimOp) -> bool = match op {
+local is_forbidden_cancellable_prim(op: PrimOp) -> bool = match op {
   #boxAllocZeroed -> true,
   #writeHoleSlot -> true,
   #storeOp -> true,

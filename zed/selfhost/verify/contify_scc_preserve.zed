@@ -6,17 +6,17 @@
 import zir.arr.{get_int};
 
 import zir.ir.{
-  ConstVal,
-  NodeKind,
   ZirModule,
   zir_const_val,
   zir_else_arms,
-  zir_gamma_branches,
   zir_node_inputs,
   zir_node_outputs,
+  zir_region_pool_slice,
 };
 
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind};
 
 /// Verifies every node inside one paired region, updating the SSA value map and region stack.
 local verify_region_nodes(
@@ -35,39 +35,50 @@ local verify_region_nodes(
     bnid = get_int(bnodes, ni, -1);
     anid = get_int(anodes, ni, -1);
     match (before.nodes[bnid], after.nodes[anid]) {
-      (bn, an) -> {
-        bins = zir_node_inputs(before, bnid);
-        ains = zir_node_inputs(after, anid);
-        bouts = zir_node_outputs(before, bnid);
-        aouts = zir_node_outputs(after, anid);
-        ins_ok = bins.len == ains.len
-          && loop ii {
-            initial .iok = true;
-            while iok && ii < bins.len;
-            bi = get_int(bins, ii, -1);
-            ai = get_int(ains, ii, -1);
-            if match vm.get(bi) { #notFound -> true, mv -> mv != ai } {
-              iok' = false;
-            };
-          }.iok;
-        if !ins_ok || bouts.len != aouts.len {
-          nok' = false;
-        } else {
-          (kok, stk2) = verify_node_kind(before, after, bn.kind, an.kind, stk);
-          if !kok {
-            nok' = false;
-          } else {
-            stk' = stk2;
-            vm' = loop oi {
-              initial .m = vm;
-              while oi < bouts.len;
-              m' = m.set(get_int(bouts, oi, -1), get_int(aouts, oi, -1));
-            }.m;
-          };
-        };
-      },
-      _ -> {
+      (#outOfBounds, _) -> {
         nok' = false;
+      },
+      (_, #outOfBounds) -> {
+        nok' = false;
+      },
+      (bn, an) -> {
+        match (
+          zir_node_inputs(before, bnid),
+          zir_node_inputs(after, anid),
+          zir_node_outputs(before, bnid),
+          zir_node_outputs(after, anid),
+        ) {
+          (#some(bins), #some(ains), #some(bouts), #some(aouts)) -> {
+            ins_ok = bins.len == ains.len
+              && loop ii {
+                initial .iok = true;
+                while iok && ii < bins.len;
+                bi = get_int(bins, ii, -1);
+                ai = get_int(ains, ii, -1);
+                if match vm.get(bi) { #notFound -> true, mv -> mv != ai } {
+                  iok' = false;
+                };
+              }.iok;
+            if !ins_ok || bouts.len != aouts.len {
+              nok' = false;
+            } else {
+              (kok, stk2) = verify_node_kind(before, after, bn.kind, an.kind, stk);
+              if !kok {
+                nok' = false;
+              } else {
+                stk' = stk2;
+                vm' = loop oi {
+                  initial .m = vm;
+                  while oi < bouts.len;
+                  m' = m.set(get_int(bouts, oi, -1), get_int(aouts, oi, -1));
+                }.m;
+              };
+            };
+          },
+          _ -> {
+            nok' = false;
+          },
+        };
       },
     };
   };
@@ -92,6 +103,12 @@ verify_region_equiv_bool(
     (rest, pair) = stack.pop() else #empty -> (empty_p, (-1, -1));
     (brid, arid) = pair;
     match (before.regions[brid], after.regions[arid]) {
+      (#outOfBounds, _) -> {
+        ok' = false;
+      },
+      (_, #outOfBounds) -> {
+        ok' = false;
+      },
       (breg, areg) -> if breg.kind != areg.kind
         || breg.params.len != areg.params.len
         || breg.nodes.len != areg.nodes.len
@@ -123,25 +140,26 @@ verify_region_equiv_bool(
           stack' = stk2;
         };
       },
-      _ -> {
-        ok' = false;
-      },
     };
   }.ok
 }
 
 /// Internal helper.
-local push_region_pairs(bs: [RegionId], as_: [RegionId], stk: [(RegionId, RegionId)]) -> (
-  bool,
-  [(RegionId, RegionId)],
-) {
-  if bs.len != as_.len { (false, stk) } else {
-    s2 = loop i {
-      initial .s = stk;
-      while i < bs.len;
-      s' = s.push((get_int(bs, i, -1), get_int(as_, i, -1)));
-    }.s;
-    (true, s2)
+local push_region_pairs(
+  bs_opt: #none | #some([RegionId]),
+  as_opt: #none | #some([RegionId]),
+  stk: [(RegionId, RegionId)],
+) -> (bool, [(RegionId, RegionId)]) {
+  match (bs_opt, as_opt) {
+    (#some(bs), #some(as_)) -> if bs.len != as_.len { (false, stk) } else {
+      s2 = loop i {
+        initial .s = stk;
+        while i < bs.len;
+        s' = s.push((get_int(bs, i, -1), get_int(as_, i, -1)));
+      }.s;
+      (true, s2)
+    },
+    _ -> (false, stk),
   }
 }
 
@@ -156,29 +174,28 @@ local verify_node_kind(
   match (bk, ak) {
     (#constNode(bc), #constNode(ac)) -> (
       match (zir_const_val(before, bc), zir_const_val(after, ac)) {
-        (#none, _) -> false,
-        (_, #none) -> false,
-        (bv, av) -> bv == av,
+        (#some(bv), #some(av)) -> bv == av,
+        _ -> false,
       },
       stk,
     ),
     (#theta(bb), #theta(ab)) -> (true, stk.push((bb, ab))),
     (#gamma(bb), #gamma(ab)) -> push_region_pairs(
-      zir_gamma_branches(before, bb),
-      zir_gamma_branches(after, ab),
+      zir_region_pool_slice(before, bb),
+      zir_region_pool_slice(after, ab),
       stk,
     ),
     (#lambda(bb, bp, br), #lambda(ab, ap, ar)) -> if bp == ap && br == ar {
       (true, stk.push((bb, ab)))
     } else { (false, stk) },
     (#parBool(bo, bf, bb), #parBool(ao, af, ab)) -> if bo == ao && bf == af {
-      push_region_pairs(zir_gamma_branches(before, bb), zir_gamma_branches(after, ab), stk)
+      push_region_pairs(zir_region_pool_slice(before, bb), zir_region_pool_slice(after, ab), stk)
     } else { (false, stk) },
     (#parFork(bj, bf, bm, bb), #parFork(aj, af, am, ab)) -> if bj == aj && bf == af && bm == am {
-      push_region_pairs(zir_gamma_branches(before, bb), zir_gamma_branches(after, ab), stk)
+      push_region_pairs(zir_region_pool_slice(before, bb), zir_region_pool_slice(after, ab), stk)
     } else { (false, stk) },
     (#dagSchedule(bf, bc, bs), #dagSchedule(af, ac, as_)) -> if bf == af && bs == as_ {
-      push_region_pairs(zir_gamma_branches(before, bc), zir_gamma_branches(after, ac), stk)
+      push_region_pairs(zir_region_pool_slice(before, bc), zir_region_pool_slice(after, ac), stk)
     } else { (false, stk) },
     (#elseHandle(bb, ba, bd), #elseHandle(ab, aa, ad)) -> verify_else_handle(
       before,
@@ -200,35 +217,39 @@ local verify_else_handle(
   before: ZirModule,
   after: ZirModule,
   bb: RegionId,
-  ba: zir.ir_ops.IdSpan,
+  ba: IdSpan,
   bd: #none | #some(RegionId),
   ab: RegionId,
-  aa: zir.ir_ops.IdSpan,
+  aa: IdSpan,
   ad: #none | #some(RegionId),
   stk: [(RegionId, RegionId)],
 ) -> (bool, [(RegionId, RegionId)]) {
-  bs = zir_else_arms(before, ba);
-  as_ = zir_else_arms(after, aa);
   def_ok = match (bd, ad) { (#none, #none) -> true, (#some(_), #some(_)) -> true, _ -> false };
-  if bs.len != as_.len || !def_ok { (false, stk) } else {
-    s0 = stk.push((bb, ab));
-    s1 = match (bd, ad) { (#some(br), #some(ar)) -> s0.push((br, ar)), _ -> s0 };
-    r = loop i {
-      initial .ok = true;
-      initial .s = s1;
-      while ok && i < bs.len;
-      match (bs[i], as_[i]) {
-        (x, y) -> if x.atom.raw != y.atom.raw {
-          ok' = false;
-        } else {
-          s' = s.push((x.handler, y.handler));
-        },
-        _ -> {
-          ok' = false;
-        },
+  match (zir_else_arms(before, ba), zir_else_arms(after, aa)) {
+    (#some(bs), #some(as_)) -> if bs.len != as_.len || !def_ok { (false, stk) } else {
+      s0 = stk.push((bb, ab));
+      s1 = match (bd, ad) { (#some(br), #some(ar)) -> s0.push((br, ar)), _ -> s0 };
+      r = loop i {
+        initial .ok = true;
+        initial .s = s1;
+        while ok && i < bs.len;
+        match (bs[i], as_[i]) {
+          (#outOfBounds, _) -> {
+            ok' = false;
+          },
+          (_, #outOfBounds) -> {
+            ok' = false;
+          },
+          (x, y) -> if x.atom.raw != y.atom.raw {
+            ok' = false;
+          } else {
+            s' = s.push((x.handler, y.handler));
+          },
+        };
       };
-    };
-    (r.ok, r.s)
+      (r.ok, r.s)
+    },
+    _ -> (false, stk),
   }
 }
 

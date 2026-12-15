@@ -5,7 +5,7 @@
 //! `crates/zed-verify/src/fptaylor/fixed.rs` (container sizing) 1-to-1, separated into a leaf module so the
 //! `fptaylor` dependency graph is strictly acyclic.
 
-import num.rat.{Rat, rat_div, rat_ge, rat_is_zero, rat_le, rat_neg, rat_sub, rat_zero};
+import num.rat.{Rat, rat_cmp, rat_div, rat_is_zero, rat_neg, rat_sub, rat_zero};
 
 import verify.codec_int.{int_abs, int_bit_len, rat_den_zed, rat_from_zed, rat_new_zed, rat_num_zed, safe_shl};
 
@@ -409,9 +409,9 @@ local in_fixed_range(c: Rat, fmt: FixedFormat) -> bool {
   ulp = rat_inv_pow2(fmt.frac_bits);
   if fmt.signed {
     lim = rat_pow2(fmt.int_bits - 1);
-    rat_ge(c, rat_neg(lim)) && rat_le(c, rat_sub(lim, ulp))
+    rat_cmp(c, rat_neg(lim)) != #lt && rat_cmp(c, rat_sub(lim, ulp)) != #gt
   } else {
     lim = rat_pow2(fmt.int_bits);
-    rat_ge(c, rat_zero()) && rat_le(c, rat_sub(lim, ulp))
+    rat_cmp(c, rat_zero()) != #lt && rat_cmp(c, rat_sub(lim, ulp)) != #gt
   }
 }
