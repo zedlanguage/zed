@@ -188,9 +188,13 @@ enc_intrin_fields(op: int, rd: int, rn: int, rm: int) -> int {
       ),
     )
   } else {
+    // 64-bit `PMULL Vd.1Q, Vn.1D, Vm.1D` (`size = 11`, requires `FEAT_PMULL`).
     bitOr(
       bf(14, 24, 5),
-      bitOr(bf(1, 21, 1), bitOr(bf(rm, 16, 5), bitOr(bf(56, 10, 6), bitOr(bf(rn, 5, 5), bf(rd, 0, 5))))),
+      bitOr(
+        bf(3, 22, 2),
+        bitOr(bf(1, 21, 1), bitOr(bf(rm, 16, 5), bitOr(bf(56, 10, 6), bitOr(bf(rn, 5, 5), bf(rd, 0, 5))))),
+      ),
     )
   }
 }

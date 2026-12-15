@@ -390,6 +390,39 @@ pub(super) fn compute_widened_loop_carriers(
     updates
 }
 
+/// Per-nest budget on speculative nested-loop body retries to prevent `O(2^d)`
+/// exponential blowup across deeply nested widening loops.
+const MAX_NESTED_LOOP_RETRIES: usize = 64;
+
+/// Returns `true` when the current loop may schedule another speculative retry.
+pub(super) fn should_retry_loop_body(env: &mut TypeEnv) -> bool {
+    if env.gen_plans.active_loops.len() <= 1 {
+        return true;
+    }
+    if env.gen_plans.nested_loop_retries >= MAX_NESTED_LOOP_RETRIES {
+        return false;
+    }
+    env.gen_plans.nested_loop_retries += 1;
+    true
+}
+
+/// Applies widened carrier types directly to `state`, bindings, and active frame.
+pub(super) fn apply_widened_carriers_in_place(
+    env: &mut TypeEnv,
+    state: &mut LoopBodyState,
+    updates: Vec<(SymId, TypeId)>,
+) {
+    for (gv, widened) in updates {
+        state.cur_carriers.insert(gv, widened);
+        bind_carrier_defs(env, state, gv, widened);
+    }
+    let next_frame =
+        build_prelim_frame_ty(env, state.loop_name, &state.summary, &state.cur_carriers);
+    if let Some(ctx) = env.gen_plans.active_loops.last_mut() {
+        ctx.frame_ty = next_frame;
+    }
+}
+
 /// Rolls back the speculative trial and reschedules one full-body pass with
 /// widened carriers (fallback when pre-convergence was skipped or refined).
 pub(super) fn retry_loop_body_with_widened_carriers(
@@ -400,15 +433,7 @@ pub(super) fn retry_loop_body_with_widened_carriers(
 ) {
     env.rollback_tx(state.trial_mark);
     env.gen_plans.rollback_trial_log(state.gen_log_mark);
-    for (gv, widened) in updates {
-        state.cur_carriers.insert(gv, widened);
-        bind_carrier_defs(env, &state, gv, widened);
-    }
-    let next_frame =
-        build_prelim_frame_ty(env, state.loop_name, &state.summary, &state.cur_carriers);
-    if let Some(ctx) = env.gen_plans.active_loops.last_mut() {
-        ctx.frame_ty = next_frame;
-    }
+    apply_widened_carriers_in_place(env, &mut state, updates);
     state.trial_mark = env.begin_tx();
     state.gen_log_mark = env.gen_plans.trial_log.len();
     state.round += 1;
@@ -424,4 +449,34 @@ pub(super) fn retry_loop_body_with_widened_carriers(
         resume_at,
         state: Box::new(state),
     });
+}
+
+#[cfg(test)]
+mod retry_budget_tests {
+    use super::*;
+    use crate::gen_check::state::ActiveLoopCtx;
+
+    #[test]
+    fn should_retry_loop_body_enforces_nested_retry_budget() {
+        let mut interner = zed_intern::Interner::new();
+        let parsed = zed_syntax::parse_module(zed_span::FileId(0), "", &mut interner);
+        let prelude = crate::standard_prelude_with_collections(&mut interner);
+        let resolved =
+            zed_resolve::resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+        let mut env = TypeEnv::new(&resolved, &mut interner);
+        assert!(should_retry_loop_body(&mut env));
+        let dummy = ActiveLoopCtx {
+            loop_name: None,
+            frame_ty: env.arena.unit,
+            is_loop: true,
+            callable_depth: 0,
+        };
+        env.gen_plans.active_loops.push(dummy.clone());
+        assert!(should_retry_loop_body(&mut env));
+        env.gen_plans.active_loops.push(dummy);
+        for _ in 0..MAX_NESTED_LOOP_RETRIES {
+            assert!(should_retry_loop_body(&mut env));
+        }
+        assert!(!should_retry_loop_body(&mut env));
+    }
 }

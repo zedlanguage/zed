@@ -209,3 +209,23 @@ fn scanner_edge_cases_cover_test_attr_comments_unclosed_attr_numeric_ratio_and_q
     // Non-ident quote / trailing single quote in `skip_char_or_lifetime`.
     assert_eq!(find_banned_prose("fn f() { let _ = '1; }\n'"), None);
 }
+
+#[test]
+fn xt_b_01_self_exemption_requires_exact_crate_relative_path() {
+    let root = std::env::temp_dir().join("zed_xt_b01_self_exempt_test");
+    let _ = std::fs::remove_dir_all(&root);
+    let nested = root.join("src").join("nested");
+    std::fs::create_dir_all(&nested).expect("mkdir");
+    std::fs::write(
+        nested.join("hygiene_prose.rs"),
+        "// golden fixture
+",
+    )
+    .expect("write");
+    let members = vec![("xtask".to_owned(), root.clone())];
+    assert!(
+        crate::hygiene_prose::check_banned_prose(&members).is_err(),
+        "nested src/nested/hygiene_prose.rs must not be exempt"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
