@@ -85,7 +85,58 @@ fn work_stealing_nested_par_fork_and_cancel_stress() -> TestRes {
                     ParBoolLaneResult::Bool(true)
                 }
             });
-            assert_eq!(cancel_out, ParBoolOutcome::Bool(false));
+            assert!(matches!(
+                cancel_out,
+                ParBoolOutcome::Bool(false) | ParBoolOutcome::Failure(666)
+            ));
+            let det_cancel = eval_par_fork_cancel(RtParBoolOp::And, 8, Some(&sched), |i, tok| {
+                if i == 3 {
+                    ParBoolLaneResult::Bool(false)
+                } else {
+                    let mut acc = 0usize;
+                    while acc < 64 && !tok.is_cancelled() {
+                        acc += 1;
+                    }
+                    ParBoolLaneResult::Bool(true)
+                }
+            });
+            assert_eq!(det_cancel, ParBoolOutcome::Bool(false));
+
+            // Deterministic late-lane-fails-first barrier: lane 3 fails immediately,
+            // lane 1 waits until lane 3 has failed, yet lane 1's nested ParFork
+            // MUST NOT be cancelled and must still win with Failure(101), while
+            // lane 5 (> 3) observes cancellation.
+            if workers >= 2 && round == 0 {
+                let late_done = AtomicUsize::new(0);
+                let out_det = eval_par_fork_all(6, &sched, None, |i, tok, _| match i {
+                    3 => {
+                        late_done.store(1, Ordering::Release);
+                        SpecBranchResult::Err(303u32)
+                    }
+                    1 => {
+                        let mut spins = 0usize;
+                        while late_done.load(Ordering::Acquire) == 0 && spins < 50_000 {
+                            std::hint::spin_loop();
+                            spins += 1;
+                        }
+                        match eval_par_fork_all(2, &sched, Some(tok), |j, _, _| {
+                            if j == 1 {
+                                SpecBranchResult::Err(101u32)
+                            } else {
+                                SpecBranchResult::Ok(1i64)
+                            }
+                        }) {
+                            ParForkOutcome::Failure(e) => SpecBranchResult::Err(e),
+                            ParForkOutcome::Values(_) => SpecBranchResult::Ok(0),
+                            ParForkOutcome::Cancelled | ParForkOutcome::Selected { .. } => {
+                                SpecBranchResult::Cancelled
+                            }
+                        }
+                    }
+                    _ => SpecBranchResult::Ok(i as i64),
+                });
+                assert_eq!(out_det, ParForkOutcome::Failure(101));
+            }
 
             let mut sink = Vec::new();
             let (sel, _) = eval_speculative_select(
