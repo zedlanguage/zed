@@ -342,6 +342,16 @@ fn stage_s0_workspace(
     Ok((tmp, dst))
 }
 
+fn map_wasi_compile_res(
+    res: Result<Vec<u8>, WasmLowerError>,
+) -> Result<Option<Vec<u8>>, PureZedBeError> {
+    match res {
+        Ok(b) => Ok(Some(b)),
+        Err(WasmLowerError::Tool(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(link_box_err(Box::new(e))),
+    }
+}
+
 fn try_compile_real_wasi_module(
     unit: &CompiledUnit,
     triple: ReleaseTargetTriple,
@@ -350,12 +360,14 @@ fn try_compile_real_wasi_module(
         .elaborated()
         .ok_or(PureZedBeError::MissingEntry)?
         .module;
-    let bytes = match compile_wasm(zir, &unit.interner, unit.atoms, WasmHost::Wasi) {
-        Ok(b) => b,
-        Err(WasmLowerError::Tool(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(e) => return Err(link_box_err(Box::new(e))),
+    let Some(bytes) = map_wasi_compile_res(compile_wasm(
+        zir,
+        &unit.interner,
+        unit.atoms,
+        WasmHost::Wasi,
+    ))?
+    else {
+        return Ok(None);
     };
     audit_cross_binary(triple, &bytes)?;
     Ok(Some(bytes))
