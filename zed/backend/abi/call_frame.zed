@@ -96,13 +96,13 @@ import util.{align_up, gi};
 
 // --- 1. Private Frame Sizing & Wasm32 Opcode Constants ---
 
-local X64_MOV_RBP_RSP_LEN: int = 3;
+local X64_MOV_RBP_RSP_LEN = 3;
 
-local X64_CHKSTK_SEQ_LEN: int = 15;
+local X64_CHKSTK_SEQ_LEN = 15;
 
-local X64_SUB_RI8_LEN: int = 4;
+local X64_SUB_RI8_LEN = 4;
 
-local X64_SUB_RI32_LEN: int = 7;
+local X64_SUB_RI32_LEN = 7;
 
 /// Complete synthesized function frame: prologue/epilogue/`__chkstk` machine bytes, SEH/CFI, and round-trip.
 struct SynthesizedFrame {

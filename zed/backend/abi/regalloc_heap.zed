@@ -11,7 +11,7 @@ import reg_model.{ArchRegModel};
 
 import util.{align_up, fill_i, gi, si};
 
-local PAR_COPY_MISSING_VAL: int = -999999;
+local PAR_COPY_MISSING_VAL = -999999;
 
 // --- 1. `O(log N)` Single-Array `RC=1` Binary Min-Heap ---
 

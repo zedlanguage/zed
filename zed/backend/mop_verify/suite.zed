@@ -22,40 +22,40 @@ import mop.{MOp, cert_decode, cert_encode, mk_mop, mops_eq};
 import x64.{X64_LEA, X64Inst, x64_decode_at, x64_encode_into, x64_eq, x64_inst, x64_samples};
 
 /// Number of bits in an AArch64 instruction word.
-local A64_WORD_BITS: int = 32;
+local A64_WORD_BITS = 32;
 
 /// Packing multiplier for `(samples, accepted_flips)` round-trip digests.
-local DIGEST_SCALE: int = 1000;
+local DIGEST_SCALE = 1000;
 
 /// Knuth multiplicative hash constant for deterministic certificate test immediates.
-local CERT_HASH_MULT: int = 2654435761;
+local CERT_HASH_MULT = 2654435761;
 
 /// Prime modulus for deterministic certificate test immediates.
-local CERT_IMM_MOD: int = 2000003;
+local CERT_IMM_MOD = 2000003;
 
 /// Centering offset for signed certificate test immediates.
-local CERT_IMM_BIAS: int = 1000001;
+local CERT_IMM_BIAS = 1000001;
 
 /// Number of strict-decoding negative controls in [mv_cert_roundtrip].
-local CERT_NEG_CONTROL_COUNT: int = 5;
+local CERT_NEG_CONTROL_COUNT = 5;
 
 /// Bad magic byte (`'Z' + 1`) for negative certificate magic control.
-local CERT_BAD_MAGIC: int = CERT_MAGIC_Z + 1;
+local CERT_BAD_MAGIC = CERT_MAGIC_Z + 1;
 
 /// Overlong LEB128 varint continuation byte (`0x81`, followed by `0x00`).
-local CERT_OVERLONG_VARINT_HI: int = 0x81;
+local CERT_OVERLONG_VARINT_HI = 0x81;
 
 /// Out-of-range `MOp` kind (`MOP_KIND_COUNT = 9`) for negative kind control.
-local CERT_INVALID_KIND: int = MOP_KIND_COUNT;
+local CERT_INVALID_KIND = MOP_KIND_COUNT;
 
 /// Bit-flip outcome: rejected by decoder.
-local FLIP_REJECTED: int = 0;
+local FLIP_REJECTED = 0;
 
 /// Bit-flip outcome: decoded to a distinct instruction.
-local FLIP_DISTINCT: int = 1;
+local FLIP_DISTINCT = 1;
 
 /// Bit-flip outcome: decoded identically to the original (violation).
-local FLIP_VIOLATION: int = 2;
+local FLIP_VIOLATION = 2;
 
 /// Encodes an A64 instruction list into words (`-1` marks an invalid instruction).
 ///

@@ -27,7 +27,7 @@ import opt.interproc_arr_domain_eval.{
 };
 
 /// Maximum interprocedural propagation rounds across the module call graph.
-MAX_INTERPROC_ROUNDS: int = 4;
+MAX_INTERPROC_ROUNDS = 4;
 
 /// Summary of interprocedural array-element domain refinement (`zed_opt::InterprocArrDomainReport`).
 ///
