@@ -396,7 +396,7 @@ fn middle_end_and_pure_zed_cache_error_propagation_edges() -> TestRes {
     // and run_egraph_and_fusion_passes with needs_rc == false, then fails check_ddg_rank_dag).
     let hp_u = compile_off(
         "o17_dup_hp.zed",
-        "keep(x: int, y: int) -> int = bitXor(x, y);\nmain() -> int = 42;\n",
+        "@cryptosafe\nkeep(x: int, y: int) -> int = x - y;\nmain() -> int = 42;\n",
     )?;
     let mut bad_hp = residual_of(&hp_u)?;
     assert!(bad_hp.ddg_ranks.len() >= 2);
