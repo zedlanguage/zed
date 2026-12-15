@@ -443,6 +443,7 @@ local simple_prim_op(op: PrimOp, is_str: bool) -> Prim = match op {
   #strTrim -> #strTrim,
   #castToStr -> #castToStr,
   #castF32ToStr -> #castF32ToStr,
+  #castFloatFormat -> #castFloatFormat,
   #dbspApply -> #dbspApply,
   #rtCompile -> #rtCompile,
   #grammarParse -> #grammarParse,

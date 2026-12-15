@@ -359,7 +359,8 @@ local lower_term_op(st: LowerSt, fn: IrFunc, ra: RegAllocPlan, i: int, cur_blk: 
   } else if op == IR_TAIL_CALL {
     b1 = marshal_call_args(st.buf, fn, ra, u1, u2, -1);
     b2 = emit_epilogue_teardown(b1, ra, fn.cryptosafe, false, true);
-    b3 = emit1(b2, mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0));
+    b2w = if fn.cryptosafe then emit1(b2, inst_rr(OP_XOR_RR, REG_R11, REG_R11)) else b2;
+    b3 = emit1(b2w, mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0));
     add_reloc(st with { buf = b3 }, b3.len - 4, RELOC_PLT32, u0, -4)
   } else {
     b1 = marshal_call_args(st.buf, fn, ra, u1, u2, u0);

@@ -259,9 +259,9 @@ type PrimOp = #add
   | #castToInt
   | #castToF64
   | #castToF32
-  | #castFloatFormat
   | #castToStr
   | #castF32ToStr
+  | #castFloatFormat
   | #strCodepoints
   | #strSplit
   | #strLower
@@ -360,6 +360,7 @@ prim_op_arity(op: PrimOp) -> PrimArity {
     #castToF32 -> #exact(1),
     #castToStr -> #exact(1),
     #castF32ToStr -> #exact(1),
+    #castFloatFormat -> #exact(2),
     #strCodepoints -> #exact(1),
     #strLower -> #exact(1),
     #strUpper -> #exact(1),

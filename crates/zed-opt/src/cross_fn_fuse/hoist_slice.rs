@@ -22,6 +22,7 @@ pub(super) struct SliceCtx<'a> {
     pub(super) j_param: ValueId,
     pub(super) disallowed: &'a FastHashSet<ValueId>,
     pub(super) cons_subtree: &'a FastHashSet<RegionId>,
+    pub(super) dead_guard_regs: [RegionId; 2],
 }
 
 #[expect(
@@ -123,6 +124,9 @@ fn classify_needed_slice_values(
             used_param_indices.push(pi);
         }
         let def_r = module.values.get(v)?.region;
+        if ctx.dead_guard_regs.contains(&def_r) {
+            return None;
+        }
         if !ctx.cons_subtree.contains(&def_r) {
             if !captured_outer.contains(&v) {
                 captured_outer.push(v);
@@ -230,6 +234,9 @@ fn inspect_nested_node_captures(
                 *uses_idx = true;
             }
             let def_r = module.values.get(v)?.region;
+            if ctx.dead_guard_regs.contains(&def_r) {
+                return None;
+            }
             if !nested.contains(&def_r) {
                 if ctx.cons_subtree.contains(&def_r) {
                     needed.insert(v);
