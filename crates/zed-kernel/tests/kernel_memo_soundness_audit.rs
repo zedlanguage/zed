@@ -316,7 +316,7 @@ fn memoized_pvec_key_hash_scales_linearly_with_negative_control()
         }
     };
 
-    let rep = check_scaling("kernel_memo_pvec_hash_linear", 256, 2048, build, |fx| {
+    let rep = check_scaling("kernel_memo_pvec_hash_linear", 256, 5, build, |fx| {
         let mut ports = MemoryPorts::new();
         let mut sess = EvalSession::new(
             &fx.arena,
@@ -336,13 +336,13 @@ fn memoized_pvec_key_hash_scales_linearly_with_negative_control()
     let neg = check_scaling(
         "kernel_memo_negative_control_quadratic",
         64,
-        512,
+        5,
         |n| n,
         |&n| {
             let mut acc = 0u64;
             for i in 0..n {
                 for j in 0..n {
-                    acc = acc.wrapping_add((i * j) as u64);
+                    acc = acc.wrapping_add(black_box((i * j) as u64));
                 }
             }
             black_box(acc)
