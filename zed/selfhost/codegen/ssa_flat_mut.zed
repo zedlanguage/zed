@@ -67,8 +67,16 @@ rc_elides_static_scalar(repr: ValRepr) -> bool = match repr { #boxedWord -> fals
 /// Maximum function count for emitting inline RC/Record fast paths before deferring to runtime helpers.
 large_module_inline_cap() -> int = 64;
 
+/// Maximum ZIR node count for emitting inline RC/Record fast paths before deferring to runtime helpers.
+large_module_node_cap() -> int = 2048;
+
 /// Returns `true` when [func_count] is within `large_module_inline_cap()` so inline fast paths are preferred.
 prefer_inline_fast_path(func_count: int) -> bool = func_count <= large_module_inline_cap();
+
+/// Returns `true` when both [func_count] and [node_count] are within their module inline caps.
+prefer_inline_fast_path_for_module(func_count: int, node_count: int) -> bool = func_count
+  <= large_module_inline_cap()
+  && node_count <= large_module_node_cap();
 
 /// Returns `true` when a non-atomic `rc` value qualifies for inline `rc += 1` (`is_inc == true`:
 /// `1 <= rc <= i64::MAX - 1`) or inline `rc -= 1` (`is_inc == false`: `2 <= rc <= i64::MAX`).
