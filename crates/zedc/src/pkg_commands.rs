@@ -1,4 +1,5 @@
 //! Multi-unit `check`/`run`/`build` and `pin` subcommand handlers for `zedc` (`R2-03`, `R9-04c`).
+#![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -491,3 +492,7 @@ fn resolve_build_target(c_library: bool, target: Option<&str>) -> Result<Option<
     }
     Ok(Some("c-library"))
 }
+
+#[cfg(test)]
+#[path = "pkg_commands_cov_tests.rs"]
+mod cov_tests;

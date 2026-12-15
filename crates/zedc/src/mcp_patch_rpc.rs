@@ -482,3 +482,7 @@ fn select_verified_repair(
     })?;
     Ok((entry.repair.clone(), entry.repair.safety))
 }
+
+#[cfg(test)]
+#[path = "mcp_patch_rpc_cov_tests.rs"]
+mod cov_tests;
