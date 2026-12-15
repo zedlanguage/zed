@@ -155,9 +155,11 @@ pub(super) fn run_wave_o8_and_loop_nest_passes(
     opt: &mut ZirModule,
     report: &mut MiddleEndReport,
 ) -> bool {
+    let rs = zed_opt::sroa_loop_records_validated(opt);
     let gs = zed_opt::split_gamma_tuples_validated(opt);
     report.gamma_tuples_split = gs.gammas_split;
     let (gr, tl) = zed_opt::run_wave_o8_passes(opt);
+    let ad = zed_opt::propagate_interproc_arr_domains_validated(opt);
     report.gamma_facts_refined = gr.facts_refined;
     report.theta_licm_hoisted = tl.nodes_hoisted;
     let ln = zed_opt::optimize_loop_nests(opt, zed_opt::OptLevel::Release);
@@ -167,7 +169,12 @@ pub(super) fn run_wave_o8_and_loop_nest_passes(
     if ln.report.changed {
         *opt = ln.module;
     }
-    (gs.gammas_split > 0) | (gr.facts_refined > 0) | (tl.nodes_hoisted > 0) | ln.report.changed
+    rs.changed()
+        | ad.changed()
+        | (gs.gammas_split > 0)
+        | (gr.facts_refined > 0)
+        | (tl.nodes_hoisted > 0)
+        | ln.report.changed
 }
 pub(super) fn run_contify_scc_pass(
     opt: &mut ZirModule,
@@ -271,3 +278,7 @@ pub(super) fn validate_cryptosafe_entries(module: &ZirModule) -> Result<(), Driv
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "guard_tests.rs"]
+mod tests;
