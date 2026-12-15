@@ -45,3 +45,9 @@ firebase-debug.*.log
 *.swo
 *~
 .DS_Store
+
+# Local agent skill caches and generated wasm playground Cargo.lock.
+/.agents/
+/.claude/
+/skills-lock.json
+/docs/site/wasm/playground_crate/Cargo.lock
