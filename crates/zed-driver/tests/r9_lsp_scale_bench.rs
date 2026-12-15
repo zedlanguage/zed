@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
-    ScalingReport, WorkExpectation, check_scaling,
+    ScalingReport, WorkExpectation, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_driver::{CompileConfig, CompiledUnit, DiagFormat, SyntaxMode, compile_source_with_mode};
@@ -257,15 +257,17 @@ fn bench_unrelated_body_edit(h: &CompiledScaleHarness) -> BenchRes {
 }
 
 fn bench_cold_open_and_index(h: &CompiledScaleHarness) -> BenchRes {
-    let mut ctx = RtContext::default();
-    let rep = check_scaling(
+    let rep = check_scaling_fresh(
         "r9_lsp_cold_open_and_index_128_to_1024",
         128,
         8,
-        |n| OwnedWord::int(n as i64),
-        |arg| call_i64_checked(&h.jit, h.fn_cold_open, &mut ctx, &[arg]),
+        |n| (OwnedWord::int(n as i64), RtContext::default()),
+        |(arg, mut ctx)| {
+            let val = call_i64_checked(&h.jit, h.fn_cold_open, &mut ctx, &[&arg]);
+            assert_eq!(ctx.heap.live_objects(), 0, "RtHeap leak in cold open bench");
+            (ctx, val)
+        },
     )?;
-    assert_eq!(ctx.heap.live_objects(), 0, "RtHeap leak in cold open bench");
     log_report(&rep);
     rep.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
     rep.assert_bytes(BytesExpectation::MustAllocate)?;

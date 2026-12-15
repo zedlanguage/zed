@@ -10,6 +10,7 @@ use zed_hash::Digest;
 use zed_intern::SymId;
 use zed_num::Int;
 use zed_span::Span;
+use zed_verify::{TerminationMemberSpec, TerminationSccCert};
 use zed_zir::{
     DagChunkEdge, DagChunkMeta, DagSchedulePlan, EdgeFact, ElseArm, ForkMode, FuncDef, IdSpan,
     ModuleBuilder, NodeId, ParamSpec, ValueDdgRank, VersionRank, WorkQuantum, ZirType,
@@ -414,5 +415,79 @@ fn extract_disjoint_write_witnesses_covers_all_rejection_and_success_branches() 
         m.ddg_ranks[0].edge_rank,
         DdgEdgeRank::Tier2DisjointWrite { witness_id: 0 }
     ));
+    Ok(())
+}
+
+#[test]
+fn upgrade_rec_cert_with_thetas_covers_non_rec_zero_theta_and_reject_paths() -> TestRes {
+    let mut intr = Interner::new();
+    let sp = Span::synthetic();
+    let int_f = EdgeFact::typed(ZirType::Int);
+    let mut b = ModuleBuilder::new();
+    let (_, f_reg, fp) = b.begin_function(
+        intr.intern("f_th"),
+        &[ParamSpec::new(int_f.clone())],
+        true,
+        sp,
+    )?;
+    let (tb, tbp) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(int_f.clone())])?;
+    let (_, c_false) = b.emit_const(
+        tb,
+        ConstVal::Bool(false),
+        EdgeFact::typed(ZirType::Bool),
+        sp,
+    )?;
+    b.set_region_results(tb, &[c_false, tbp[0]])?;
+    let (_, t_out) = b.emit_theta(f_reg, tb, &[fp[0]], std::slice::from_ref(&int_f), sp)?;
+    b.set_region_results(f_reg, &[t_out[0]])?;
+    let m = b.finish();
+
+    let mk_member = |name: &str| TerminationMemberSpec {
+        name: name.to_owned(),
+        param_count: 1,
+        own_frame_bytes: 16,
+        has_heap_alloc: false,
+        has_combinator_alloc: false,
+        has_negative_mu_call: false,
+        has_indirect_call: false,
+        external_callees: Vec::new(),
+    };
+    let member = mk_member("f_th");
+    let acyc = TerminationCert::new(TerminationSccCert {
+        scc_id: 0,
+        members: vec![member.clone()],
+        call_edges: Vec::new(),
+        proof: TerminationProofWitness::Acyclic,
+        claim_preallocated: false,
+        claimed_static_bytes: None,
+    });
+    assert!(upgrade_rec_cert_with_thetas(&m, &intr, &acyc).is_none());
+
+    let no_match = TerminationCert::new(TerminationSccCert {
+        scc_id: 1,
+        members: vec![mk_member("missing_fn")],
+        call_edges: Vec::new(),
+        proof: TerminationProofWitness::StructuralDescent { member_param: 0 },
+        claim_preallocated: false,
+        claimed_static_bytes: None,
+    });
+    assert!(upgrade_rec_cert_with_thetas(&m, &intr, &no_match).is_none());
+
+    let bogus_rec = TerminationCert::new(TerminationSccCert {
+        scc_id: 2,
+        members: vec![member],
+        call_edges: Vec::new(),
+        proof: TerminationProofWitness::StructuralDescent { member_param: 0 },
+        claim_preallocated: false,
+        claimed_static_bytes: None,
+    });
+    let up = upgrade_rec_cert_with_thetas(&m, &intr, &bogus_rec).ok_or("expected upgrade")?;
+    assert!(matches!(
+        up.scc.proof,
+        TerminationProofWitness::RecursiveWithLoops { .. }
+    ));
+    // Upgraded cert for a non-recursive bogus SCC must still fail full verification (kept.pop()).
+    let kept = filter_valid_rec_certs(&m, &intr, vec![bogus_rec]);
+    assert!(kept.is_empty());
     Ok(())
 }

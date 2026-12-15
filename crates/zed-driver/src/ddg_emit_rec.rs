@@ -6,7 +6,10 @@
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
 use zed_stage::RecEffectsTable;
-use zed_verify::{DisjointWriteWitness, TerminationCert, verify_termination_certs_against_zir};
+use zed_verify::{
+    DisjointWriteWitness, LoopWitnessKind, TerminationCert, TerminationProofWitness,
+    verify_termination_certs_against_zir,
+};
 use zed_zir::{
     ApplyTarget, ConstVal, DdgEdgeRank, FuncId, NodeKind, PrimOp, RegionId, RegionKind, ValueId,
     ValueOrigin, ZirModule,
@@ -25,35 +28,29 @@ pub(crate) fn collect_verified_rec_certs(
         return (Vec::new(), FastHashMap::default());
     }
     let unique_by_name = index_unique_funcs_by_name(module, interner);
-    let mut needed: FastHashSet<&str> = FastHashSet::default();
-    for &fid in &rec_fids {
-        if let Some(func) = module.funcs.get(fid)
-            && let Some(name) = interner.resolve(func.name)
-        {
-            needed.insert(name);
-        }
-    }
+    let mut needed: FastHashSet<&str> = rec_fids
+        .iter()
+        .filter_map(|&fid| interner.resolve(module.funcs.get(fid)?.name))
+        .collect();
     let include = mark_needed_sccs(rec_effects, &unique_by_name, &mut needed);
-    let mut candidates = Vec::new();
-    for (idx, scc) in rec_effects.sccs.iter().enumerate() {
-        if include[idx]
-            && let Some(tc) = &scc.cert
-        {
-            candidates.push(tc.clone());
-        }
-    }
+    let candidates: Vec<_> = rec_effects
+        .sccs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, scc)| include[i].then_some(scc.cert.as_ref())?.cloned())
+        .collect();
     let certs = filter_valid_rec_certs(module, interner, candidates);
-    let mut rec_func_scc: FastHashMap<FuncId, u32> =
-        FastHashMap::with_capacity_and_hasher(rec_fids.len(), Default::default());
-    for tc in &certs {
-        for m in &tc.scc.members {
-            if let Some((fid, _)) = unique_by_name.get(m.name.as_str()).copied().flatten()
-                && rec_fids.contains(&fid)
-            {
-                rec_func_scc.insert(fid, tc.scc.scc_id);
-            }
-        }
-    }
+    let rec_func_scc = certs
+        .iter()
+        .flat_map(|tc| {
+            tc.scc
+                .members
+                .iter()
+                .map(move |m| (m.name.as_str(), tc.scc.scc_id))
+        })
+        .filter_map(|(name, id)| Some((unique_by_name.get(name)?.as_ref()?.0, id)))
+        .filter(|(fid, _)| rec_fids.contains(fid))
+        .collect();
     (certs, rec_func_scc)
 }
 
@@ -70,11 +67,104 @@ fn filter_valid_rec_certs(
     let mut kept = Vec::with_capacity(candidates.len());
     for tc in candidates {
         kept.push(tc);
-        if verify_termination_certs_against_zir(&kept, module, interner).is_err() {
-            kept.pop();
+        if verify_termination_certs_against_zir(&kept, module, interner).is_err()
+            && let Some(orig) = kept.pop()
+            && let Some(upgraded) = upgrade_rec_cert_with_thetas(module, interner, &orig)
+        {
+            kept.push(upgraded);
+            if verify_termination_certs_against_zir(&kept, module, interner).is_err() {
+                kept.pop();
+            }
         }
     }
     kept
+}
+
+fn upgrade_rec_cert_with_thetas(
+    module: &ZirModule,
+    interner: &Interner,
+    tc: &TerminationCert,
+) -> Option<TerminationCert> {
+    use TerminationProofWitness as W;
+    let is_rec = matches!(
+        tc.scc.proof,
+        W::StructuralDescent { .. }
+            | W::NumericDescent { .. }
+            | W::LexicographicRank { .. }
+            | W::ExplicitMeasure { .. }
+    );
+    if !is_rec {
+        return None;
+    }
+    let members: FastHashSet<&str> = tc.scc.members.iter().map(|m| m.name.as_str()).collect();
+    let mut work: Vec<RegionId> = module
+        .funcs
+        .iter_enumerated()
+        .filter(|(_, f)| {
+            interner
+                .resolve(f.name)
+                .is_some_and(|n| members.contains(n))
+        })
+        .map(|(_, f)| f.body)
+        .collect();
+    let (mut k, mut seen) = (0usize, FastHashSet::default());
+    while let Some(rid) = work.pop() {
+        if seen.insert(rid) {
+            for &nid in module.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+                if let Some(node) = module.nodes.get(nid) {
+                    k += usize::from(matches!(node.kind, NodeKind::Theta { .. }));
+                    push_child_regions(module, node.kind, &mut work);
+                }
+            }
+        }
+    }
+    (k > 0).then(|| {
+        let mut scc = tc.scc.clone();
+        let finite = LoopWitnessKind::FiniteFor {
+            domain_is_finite: true,
+        };
+        scc.proof = W::RecursiveWithLoops {
+            recursion: Box::new(tc.scc.proof.clone()),
+            embedded_loops: vec![finite; k],
+        };
+        TerminationCert::new(scc)
+    })
+}
+
+fn push_child_regions(module: &ZirModule, kind: NodeKind, work: &mut Vec<RegionId>) {
+    match kind {
+        NodeKind::Gamma { branches }
+        | NodeKind::ParBool { branches, .. }
+        | NodeKind::ParFork { branches, .. }
+        | NodeKind::DagSchedule {
+            chunks: branches, ..
+        } => {
+            work.extend(
+                module
+                    .gamma_branches(branches)
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            );
+        }
+        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => work.push(body),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            work.push(body);
+            work.extend(
+                module
+                    .else_arms(arms)
+                    .into_iter()
+                    .flatten()
+                    .map(|a| a.handler),
+            );
+            work.extend(default_arm);
+        }
+        _ => {}
+    }
 }
 
 fn index_unique_funcs_by_name<'a>(
@@ -154,13 +244,9 @@ fn find_recursive_funcs(module: &ZirModule) -> FastHashSet<FuncId> {
 
 fn tarjan_recursive_funcs(adj: &[Vec<usize>], has_self: &[bool]) -> FastHashSet<FuncId> {
     let n = adj.len();
-    let mut index_of = vec![u32::MAX; n];
-    let mut low = vec![0u32; n];
-    let mut on_stack = vec![false; n];
-    let mut tarjan_stack: Vec<usize> = Vec::new();
-    let mut dfs_stack: Vec<(usize, usize)> = Vec::new();
-    let mut next_idx: u32 = 0;
-    let mut rec = FastHashSet::default();
+    let (mut index_of, mut low, mut on_stack) = (vec![u32::MAX; n], vec![0u32; n], vec![false; n]);
+    let (mut tarjan_stack, mut dfs_stack) = (Vec::new(), Vec::new());
+    let (mut next_idx, mut rec) = (0u32, FastHashSet::default());
     for start in 0..n {
         if index_of[start] != u32::MAX {
             continue;
@@ -201,11 +287,10 @@ fn tarjan_recursive_funcs(adj: &[Vec<usize>], has_self: &[bool]) -> FastHashSet<
                         }
                     }
                     if comp.len() > 1 || (comp.len() == 1 && has_self[comp[0]]) {
-                        for w in comp {
-                            if let Ok(raw) = u32::try_from(w) {
-                                rec.insert(FuncId(raw));
-                            }
-                        }
+                        rec.extend(
+                            comp.into_iter()
+                                .filter_map(|w| u32::try_from(w).ok().map(FuncId)),
+                        );
                     }
                 }
             }
@@ -230,10 +315,7 @@ fn scan_func_calls(
         if !seen.insert(rid) {
             continue;
         }
-        let Some(reg) = module.regions.get(rid) else {
-            continue;
-        };
-        for &nid in &reg.nodes {
+        for &nid in module.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
             let Some(node) = module.nodes.get(nid) else {
                 continue;
             };
@@ -247,33 +329,7 @@ fn scan_func_calls(
                         has_self[src] = true;
                     }
                 }
-                NodeKind::Gamma { branches }
-                | NodeKind::ParBool { branches, .. }
-                | NodeKind::ParFork { branches, .. }
-                | NodeKind::DagSchedule {
-                    chunks: branches, ..
-                } => {
-                    if let Some(brs) = module.gamma_branches(branches) {
-                        work.extend_from_slice(brs);
-                    }
-                }
-                NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => work.push(body),
-                NodeKind::ElseHandle {
-                    body,
-                    arms,
-                    default_arm,
-                } => {
-                    work.push(body);
-                    if let Some(arm_slice) = module.else_arms(arms) {
-                        for arm in arm_slice {
-                            work.push(arm.handler);
-                        }
-                    }
-                    if let Some(def_r) = default_arm {
-                        work.push(def_r);
-                    }
-                }
-                _ => {}
+                kind => push_child_regions(module, kind, work),
             }
         }
     }
@@ -288,8 +344,8 @@ pub(crate) fn topo_ordered_dag_chunks(
 ) -> Vec<RegionId> {
     let raw = module.dag_schedule_chunks(chunks).unwrap_or(&[]);
     let n = raw.len();
-    if let Some(plan) = module.dag_schedule_plan(schedule_idx)
-        && n > 1
+    if n > 1
+        && let Some(plan) = module.dag_schedule_plan(schedule_idx)
         && plan.chunks.len() == n
     {
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -327,10 +383,10 @@ fn resolve_const_u64(module: &ZirModule, vid: ValueId) -> Option<u64> {
     let NodeKind::Const(cid) = module.nodes.get(node)?.kind else {
         return None;
     };
-    match module.consts.get(cid)? {
-        ConstVal::Int(i) => u64::try_from(i.to_i128()?).ok(),
-        _ => None,
-    }
+    let ConstVal::Int(i) = module.consts.get(cid)? else {
+        return None;
+    };
+    u64::try_from(i.to_i128()?).ok()
 }
 
 /// Extracts Tier-2 disjoint-write witnesses strictly for live reachable
@@ -345,11 +401,11 @@ pub(crate) fn extract_disjoint_write_witnesses(
     let live_theta_bodies: FastHashSet<RegionId> = theta_bodies
         .iter()
         .copied()
-        .filter(|&rid| {
+        .filter(|&r| {
             module
                 .regions
-                .get(rid)
-                .is_some_and(|r| r.kind == RegionKind::ThetaBody)
+                .get(r)
+                .is_some_and(|x| x.kind == RegionKind::ThetaBody)
         })
         .collect();
     if live_theta_bodies.is_empty() {
@@ -361,14 +417,14 @@ pub(crate) fn extract_disjoint_write_witnesses(
             continue;
         };
         keys.sort_unstable();
-        let valid_target = module
+        let ok = module
             .values
             .get(target_value)
             .is_some_and(|v| v.region == rid);
         if keys.len() < 2
             || keys.windows(2).any(|w| w[0] == w[1])
             || claimed.contains(&target_value)
-            || !valid_target
+            || !ok
         {
             continue;
         }
@@ -420,11 +476,8 @@ fn collect_region_const_writes(
         }
         let key = module
             .node_inputs(nid)
-            .and_then(|ins| ins.get(1).copied())
-            .and_then(|kv| resolve_const_u64(module, kv));
-        let target = module
-            .node_outputs(nid)
-            .and_then(|outs| outs.first().copied());
+            .and_then(|i| resolve_const_u64(module, *i.get(1)?));
+        let target = module.node_outputs(nid).and_then(|o| o.first().copied());
         let entry = per_region.entry(node.region).or_insert_with(|| {
             region_order.push(node.region);
             Some((Vec::new(), ValueId(0)))

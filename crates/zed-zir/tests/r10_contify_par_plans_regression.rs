@@ -310,7 +310,7 @@ fn contify_preserves_par_bool_par_fork_dag_schedule_and_attached_plans() -> Test
             .any(|(_, n)| matches!(n.kind, NodeKind::ParBool { .. }))
     );
 
-    // DDG-ranked modules keep local lambdas (`ScopeConflict`) and preserve `ddg_ranks`.
+    // DDG-ranked modules still contify eligible local lambdas and validate cleanly.
     let mut ranked = module;
     ranked.ddg_ranks.push(ValueDdgRank {
         value: ps[1],
@@ -319,11 +319,10 @@ fn contify_preserves_par_bool_par_fork_dag_schedule_and_attached_plans() -> Test
         version_rank: VersionRank { epoch: 0, step: 0 },
     });
     let plan = analyze_contification(&ranked)?;
-    assert_eq!(plan.contifiable_count(), 0);
-    assert_eq!(
-        plan.decisions()[0].1,
-        ContifyDecision::Kept(ContifySkipReason::ScopeConflict)
-    );
+    assert_eq!(plan.contifiable_count(), 1);
+    let (ranked_after, ranked_stats) = contify_module(&ranked)?;
+    assert_eq!(ranked_stats.lambdas_contified, 1);
+    validate_module(&ranked_after)?;
     Ok(())
 }
 
