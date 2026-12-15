@@ -32,6 +32,51 @@ import ds.id.{set_int};
 
 import zir.arr.{get_int, sort_dedup_ints};
 
+/// Unsigned 32-bit radix (`2^32`).
+local U32_BASE = 4294967296;
+
+/// Unsigned 32-bit bitmask (`2^32 - 1`).
+local U32_MASK = 4294967295;
+
+/// Unsigned 16-bit radix (`2^16`).
+local U16_BASE = 65536;
+
+/// Unsigned 16-bit bitmask (`2^16 - 1`).
+local U16_MASK = 65535;
+
+/// `EPatNode::Var` discriminant tag.
+local EPAT_TAG_VAR = 1;
+
+/// `EPatNode::Unary` discriminant tag.
+local EPAT_TAG_UNARY = 7;
+
+/// `EPatNode::Binary` discriminant tag.
+local EPAT_TAG_BINARY = 8;
+
+/// `EPatNode::AcMulti` discriminant tag.
+local EPAT_TAG_AC_MULTI = 9;
+
+/// `EPatNode::CtSelect` discriminant tag.
+local EPAT_TAG_CT_SELECT = 10;
+
+/// `EPatNode::Op` discriminant tag.
+local EPAT_TAG_OP = 11;
+
+/// `OpSym::Unary` discriminant tag.
+local OP_SYM_UNARY = 1;
+
+/// `OpSym::Binary` discriminant tag.
+local OP_SYM_BINARY = 2;
+
+/// `OpSym::AcMulti` discriminant tag.
+local OP_SYM_AC_MULTI = 3;
+
+/// `OpSym::CtSelect` discriminant tag.
+local OP_SYM_CT_SELECT = 4;
+
+/// `OpSym::Op` discriminant tag.
+local OP_SYM_OP = 5;
+
 // --- Constructor Symbols, Position Keys & Diagnostics ---
 
 /// Constructor operator symbol in the weak term-acyclicity dependency graph.
@@ -47,22 +92,10 @@ struct OpSym { tag: int, aux: int }
 op_sym_none() -> OpSym = OpSym(tag: 0, aux: 0);
 
 /// Packs [op] injectively into a non-negative integer key for sorting and deduplication.
-///
-/// ## Params
-/// - [op]: [OpSym] to encode.
-///
-/// ## Returns
-/// Injective integer key.
-local op_sym_to_int(op: OpSym) -> int = op.tag * 4294967296 + bitAnd(op.aux, 4294967295);
+local op_sym_to_int(op: OpSym) -> int = op.tag * U32_BASE + bitAnd(op.aux, U32_MASK);
 
 /// Unpacks an integer key produced by [op_sym_to_int] back to [OpSym].
-///
-/// ## Params
-/// - [k]: packed integer key.
-///
-/// ## Returns
-/// Decoded [OpSym].
-local op_sym_from_int(k: int) -> OpSym = OpSym(tag: shr(k, 32), aux: bitAnd(k, 4294967295));
+local op_sym_from_int(k: int) -> OpSym = OpSym(tag: shr(k, 32), aux: bitAnd(k, U32_MASK));
 
 /// Constructor argument position `(op, pos)` in the dependency graph.
 ///
@@ -75,25 +108,12 @@ struct PositionKey { op: OpSym, pos: int }
 pos_key_empty() -> PositionKey = PositionKey(op: op_sym_none(), pos: 0);
 
 /// Tests exact equality of two [PositionKey]s.
-///
-/// ## Params
-/// - [a]: left key.
-/// - [b]: right key.
-///
-/// ## Returns
-/// `true` iff both `op` and `pos` match.
 local pos_key_eq(a: PositionKey, b: PositionKey) -> bool = a.op.tag == b.op.tag
   && a.op.aux == b.op.aux
   && a.pos == b.pos;
 
 /// Packs [k] injectively into an integer key for $O(1)$ map lookup.
-///
-/// ## Params
-/// - [k]: [PositionKey] to encode.
-///
-/// ## Returns
-/// Injective integer key.
-local pos_key_to_int(k: PositionKey) -> int = op_sym_to_int(k.op) * 65536 + bitAnd(k.pos, 65535);
+local pos_key_to_int(k: PositionKey) -> int = op_sym_to_int(k.op) * U16_BASE + bitAnd(k.pos, U16_MASK);
 
 /// Summary returned when a rule set passes [check_weak_term_acyclicity].
 ///
@@ -225,13 +245,6 @@ local dep_graph_new() -> DepGraph = DepGraph(
 );
 
 /// Interns [key] in [g], returning `(updated_graph, vertex_id)`.
-///
-/// ## Params
-/// - [g]: active [DepGraph].
-/// - [key]: [PositionKey] to intern.
-///
-/// ## Returns
-/// Tuple `(updated_graph, vertex_id)`.
 local dep_intern(g: DepGraph, key: PositionKey) -> (DepGraph, int) {
   pk = pos_key_to_int(key);
   hit = g.pos_to_id.get(pk) else #notFound -> -1;
@@ -247,16 +260,6 @@ local dep_intern(g: DepGraph, key: PositionKey) -> (DepGraph, int) {
 }
 
 /// Adds a directed edge `from -> to` marked [is_special] for [rid] into [g].
-///
-/// ## Params
-/// - [g]: active [DepGraph].
-/// - [from]: source [PositionKey].
-/// - [to]: target [PositionKey].
-/// - [is_special]: `true` for strictly growing edges.
-/// - [rid]: responsible rule id.
-///
-/// ## Returns
-/// Updated [DepGraph].
 local dep_add_edge(g: DepGraph, from: PositionKey, to: PositionKey, is_special: bool, rid: int) -> DepGraph {
   (g1, u) = dep_intern(g, from);
   (g2, v) = dep_intern(g1, to);
@@ -272,27 +275,16 @@ local dep_add_edge(g: DepGraph, from: PositionKey, to: PositionKey, is_special: 
 }
 
 /// Extracts the constructor [OpSym] of [node], returning `(false, op_sym_none())` for leaves.
-///
-/// ## Params
-/// - [node]: candidate `EPatNode`.
-///
-/// ## Returns
-/// Tuple `(is_constructor, op_sym)`.
 local op_sym_of(node: EPatNode) -> (bool, OpSym) {
-  if node.tag == 7 { (true, OpSym(tag: 1, aux: node.op)) } else if node.tag == 8 {
-    (true, OpSym(tag: 2, aux: node.op))
-  } else if node.tag == 9 { (true, OpSym(tag: 3, aux: node.op)) } else if node.tag == 10 {
-    (true, OpSym(tag: 4, aux: 0))
-  } else if node.tag == 11 { (true, OpSym(tag: 5, aux: node.op)) } else { (false, op_sym_none()) }
+  if node.tag == EPAT_TAG_UNARY { (true, OpSym(tag: OP_SYM_UNARY, aux: node.op)) } else if node.tag
+    == EPAT_TAG_BINARY { (true, OpSym(tag: OP_SYM_BINARY, aux: node.op)) } else if node.tag
+    == EPAT_TAG_AC_MULTI { (true, OpSym(tag: OP_SYM_AC_MULTI, aux: node.op)) } else if node.tag
+    == EPAT_TAG_CT_SELECT { (true, OpSym(tag: OP_SYM_CT_SELECT, aux: 0)) } else if node.tag == EPAT_TAG_OP {
+    (true, OpSym(tag: OP_SYM_OP, aux: node.op))
+  } else { (false, op_sym_none()) }
 }
 
 /// Summarizes [pat] iteratively to collect root op, height, constructor ops, and var occurrences.
-///
-/// ## Params
-/// - [pat]: validated `EPat`.
-///
-/// ## Returns
-/// [PatSummary] for dependency-edge emission.
 local summarize_pat(pat: EPat) -> PatSummary {
   (has_root, root_op) = op_sym_of(epat_root_node(pat));
   empty_path: [PositionKey] = [];
@@ -310,7 +302,7 @@ local summarize_pat(pat: EPat) -> PatSummary {
       max_h' = fr.depth;
     };
     nd = pat.nodes[fr.pid] else #outOfBounds -> epat_node_empty();
-    if nd.tag == 1 {
+    if nd.tag == EPAT_TAG_VAR {
       if fr.path.len > 0 {
         pos = fr.path[fr.path.len - 1] else #outOfBounds -> pos_key_empty();
         occs' = occs.push(VarOccurrence(var_id: nd.op, pos:, depth: fr.depth, ancestors: fr.path));
@@ -324,7 +316,7 @@ local summarize_pat(pat: EPat) -> PatSummary {
           initial .sb = sbuf;
           initial .st = t_pop;
           while j < nd.children.len;
-          pos_slot = if op.tag == 3 then 0 else j;
+          pos_slot = if op.tag == OP_SYM_AC_MULTI then 0 else j;
           cpath = fr.path.push(PositionKey(op:, pos: pos_slot));
           cfr = PatWalkFrame(pid: get_int(nd.children, j, 0), path: cpath, depth: fr.depth + 1);
           if st < sb.len {
@@ -351,13 +343,6 @@ local summarize_pat(pat: EPat) -> PatSummary {
 }
 
 /// Validates patterns and emits dependency edges for one [rule] into [g].
-///
-/// ## Params
-/// - [g]: active [DepGraph].
-/// - [rule]: rewrite rule to admit.
-///
-/// ## Returns
-/// Tuple `(updated_graph, err)`.
 local add_rule_edges(g: DepGraph, rule: EGraphRewriteRule) -> (DepGraph, RuleAdmissionError) {
   e1 = epat_validate(rule.lhs, default_max_pat_nodes());
   e2 = if em_err_is_ok(e1) then epat_validate(rule.rhs, default_max_pat_nodes()) else e1;

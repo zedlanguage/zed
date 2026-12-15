@@ -40,6 +40,15 @@ import verify.egraph_verify.types.{flag_exact_boolean_bitwise_bit, flag_exact_in
 
 import zir.arr.{get_int};
 
+/// FNV-1a 64-bit offset basis (`0xcbf2_9ce4_8422_2325`, exceeds `i64::MAX`).
+local fnv1a_offset_basis_64() -> int = 14695981039346656037;
+
+/// SplitMix64 Fibonacci-hash mixing multiplier (`0x9e37_79b9_7f4a_7c15`, exceeds `i64::MAX`).
+local splitmix_mul_64() -> int = 11400714819323198485;
+
+/// Knuth MMIX 64-bit LCG increment (`0x1405_7b7e_f767_814f`).
+local SPLITMIX_INC_64 = 1442695040888963407;
+
 // --- Certificate Limits & Law Flag Constants ---
 
 /// Default maximum proof steps permitted in one emitted certificate (`500_000`).
@@ -272,7 +281,7 @@ local mix64_cn(h: int, v: int) -> int {
   mask = shl(1, 64) - 1;
   // Fold low 64 bits with SplitMix-style avalanche multiplication.
   x = bitAnd(bitXor(h, bitAnd(v, mask)), mask);
-  y = bitAnd(x * 11400714819323198485 + 1442695040888963407, mask);
+  y = bitAnd(x * splitmix_mul_64() + SPLITMIX_INC_64, mask);
   bitAnd(bitXor(y, shr(y, 29)), mask)
 }
 
@@ -300,7 +309,7 @@ local mix_kids(h0: int, kids: [int]) -> int {
 /// ## Returns
 /// Unsigned 64-bit hash integer for open-addressed term hashconsing.
 cn_hash_key(n: CertNode) -> int {
-  base = 14695981039346656037;
+  base = fnv1a_offset_basis_64();
   match n {
     #cnConstInt(v) -> mix64_cn(mix64_cn(mix64_cn(base, 1), v), shr(v, 64)),
     #cnConstRat(r) -> mix64_cn(mix64_cn(mix64_cn(base, 2), int_to_zed(r.num)), int_to_zed(r.den)),

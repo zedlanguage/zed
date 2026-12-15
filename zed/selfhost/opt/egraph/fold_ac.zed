@@ -47,6 +47,27 @@ import ds.union_find.{uf_find_immutable};
 
 import zir.arr.{get_int};
 
+/// `EAcOp::Add` discriminant tag.
+local EAC_OP_ADD = 1;
+
+/// `EAcOp::Mul` discriminant tag.
+local EAC_OP_MUL = 2;
+
+/// `EAcOp::And` discriminant tag.
+local EAC_OP_AND = 8;
+
+/// `EAcOp::Or` discriminant tag.
+local EAC_OP_OR = 9;
+
+/// `EGraphError::SecretInvariantViolation` discriminant tag.
+local EG_ERR_SECRET_VIOLATION = 8;
+
+/// `ENode::AcMulti` discriminant tag.
+local ENODE_TAG_AC_MULTI = 9;
+
+/// Minimum operand count for n-ary AC multiset reduction.
+local MIN_NARY_AC_ARITY = 3;
+
 /// Candidate n-ary AC multiset reduction target.
 ///
 /// ## Fields
@@ -80,17 +101,17 @@ local try_annihilate_nary_ac(eg: EGraph, op: int, args: [int]) -> AcReduceHit {
     initial .found = false;
     while i < args.len && !found;
     c = get_int(args, i, 0);
-    if op == 2 {
+    if op == EAC_OP_MUL {
       (ok, v) = class_int_const(eg, c);
       if ok && v == 0 {
         found' = true;
       };
-    } else if op == 8 {
+    } else if op == EAC_OP_AND {
       (ok, b) = class_bool_const(eg, c);
       if ok && !b {
         found' = true;
       };
-    } else if op == 9 {
+    } else if op == EAC_OP_OR {
       (ok, b) = class_bool_const(eg, c);
       if ok && b {
         found' = true;
@@ -98,9 +119,9 @@ local try_annihilate_nary_ac(eg: EGraph, op: int, args: [int]) -> AcReduceHit {
     };
   }.found;
   if !hit { ac_reduce_none() } else {
-    nd = if op == 2 { enode_const_int(0) } else if op == 8 { enode_const_bool(false) } else {
-      enode_const_bool(true)
-    };
+    nd = if op == EAC_OP_MUL { enode_const_int(0) } else if op == EAC_OP_AND {
+      enode_const_bool(false)
+    } else { enode_const_bool(true) };
     AcReduceHit(
       found: true,
       is_existing: false,
@@ -128,13 +149,13 @@ local filter_ac_identity(eg: EGraph, taint: TaintState, op: int, args: [int]) ->
     c = get_int(args, i, 0);
     rc = uf_find_immutable(eg.uf, c);
     droppable = !taint_is_wipe(taint, rc);
-    is_id = if !droppable { false } else if op == 1 {
+    is_id = if !droppable { false } else if op == EAC_OP_ADD {
       (ok, v) = class_int_const(eg, c);
       ok && v == 0
-    } else if op == 2 {
+    } else if op == EAC_OP_MUL {
       (ok, v) = class_int_const(eg, c);
       ok && v == 1
-    } else if op == 8 {
+    } else if op == EAC_OP_AND {
       (ok, b) = class_bool_const(eg, c);
       ok && b
     } else {
@@ -234,22 +255,19 @@ local try_reduce_nary_ac(
   taint: TaintState,
   active_flags: ProofLawSet,
 ) -> AcReduceHit {
-  flag_ok = if op == 1 || op == 2 { pls_contains(active_flags, plf_exact_int()) } else if op == 8
-    || op == 9
-    || op == 3
-    || op == 4 { pls_contains(active_flags, plf_exact_bool_bit()) } else {
-    op == 6 || op == 7 || op == 10 || op == 11
+  flag_ok = if op is int[1..=2] {
+    pls_contains(active_flags, plf_exact_int())
+  } else if op is int[3..=4, 8..=9] { pls_contains(active_flags, plf_exact_bool_bit()) } else {
+    op is int[6..=7, 10..=11]
   };
   if !flag_ok { ac_reduce_none() } else {
     ann = if !is_secret && !has_wipe { try_annihilate_nary_ac(eg, op, args) } else { ac_reduce_none() };
-    if ann.found { ann } else if op == 1 || op == 2 { filter_ac_identity(eg, taint, op, args) } else if op
-      == 8
-      || op == 9 {
+    if ann.found { ann } else if op is int[1..=2] {
+      filter_ac_identity(eg, taint, op, args)
+    } else if op is int[8..=9] {
       id_hit = filter_ac_identity(eg, taint, op, args);
       if id_hit.found then id_hit else dedup_idempotent_ac(op, args)
-    } else if op == 3 || op == 4 || op == 6 || op == 7 || op == 10 || op == 11 {
-      dedup_idempotent_ac(op, args)
-    } else { ac_reduce_none() }
+    } else if op is int[3..=4, 6..=7, 10..=11] { dedup_idempotent_ac(op, args) } else { ac_reduce_none() }
   }
 }
 
@@ -287,7 +305,7 @@ local commit_ac_reduction(
     seeds = taint_collect_merge_flip_seeds(taint, g1, root, target, false, false);
     u = eg_union(g1, root, target, red.reason);
     if !eg_err_is_ok(u.err) {
-      if u.err.tag == 8 {
+      if u.err.tag == EG_ERR_SECRET_VIOLATION {
         rep2 = report with { skipped_by_guard = report.skipped_by_guard + 1 };
         FoldPassResult(eg: u.eg, taint:, report: rep2, merges:, err: sat_err_ok())
       } else { FoldPassResult(eg: u.eg, taint:, report:, merges:, err: sat_err_egraph(u.err)) }
@@ -342,7 +360,7 @@ apply_nary_ac_reductions(
         skipped' = true;
       } else {
         nd = nodes[ni] else #outOfBounds -> enode_empty();
-        if nd.tag == 9 && nd.children.len >= 3 {
+        if nd.tag == ENODE_TAG_AC_MULTI && nd.children.len >= MIN_NARY_AC_ARITY {
           (is_sec, sec_err) = eg_is_secret_imm(g2, root);
           if !eg_err_is_ok(sec_err) {
             e2' = sat_err_egraph(sec_err);

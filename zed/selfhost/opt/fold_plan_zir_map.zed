@@ -36,6 +36,15 @@ import zir.ir_ids.{RegionId, ValueId};
 
 import zir.ir_ops.{ConstVal, PrimOp, id_span_empty};
 
+/// IEEE-754 binary64 bit pattern for `+1.0` (`0x3ff0_0000_0000_0000`).
+local F64_ONE_BITS = 4607182418800017408;
+
+/// IEEE-754 binary32 bit pattern for `-0.0` (`0x8000_0000`).
+local F32_NEG_ZERO_BITS = 2147483648;
+
+/// IEEE-754 binary32 bit pattern for `+1.0` (`0x3f80_0000`).
+local F32_ONE_BITS = 1065353216;
+
 /// Output of [emit_identity_const] carrying the updated `ModuleBuilder` and optional emitted `ValueId`.
 ///
 /// ## Fields
@@ -149,9 +158,9 @@ loop_policy(spec: MonoidSpec, determinism: Determinism) -> FoldPolicy {
 const_matches_identity(val: ConstVal, id: FoldIdentity) -> bool {
   // Exact IEEE-754 bit patterns: f64 -0.0 / 1.0 and f32 -0.0 / 1.0.
   f64_neg_zero_bits = shl(1, 63);
-  f64_one_bits = 4607182418800017408;
-  f32_neg_zero_bits = 2147483648;
-  f32_one_bits = 1065353216;
+  f64_one_bits = F64_ONE_BITS;
+  f32_neg_zero_bits = F32_NEG_ZERO_BITS;
+  f32_one_bits = F32_ONE_BITS;
   match id {
     #intZero -> match val { #int(i) -> i == 0, _ -> false },
     #intOne -> match val { #int(i) -> i == 1, _ -> false },
@@ -189,9 +198,9 @@ local identity_const_val(identity: FoldIdentity, carrier: FoldCarrier) -> Identi
   none_pair = IdentityConstPair(has_const: false, val: #unit, ty: #unknown);
   // Canonical bit patterns for IEEE -0.0 and 1.0 in binary64 and binary32.
   f64_nz = shl(1, 63);
-  f64_one = 4607182418800017408;
-  f32_nz = 2147483648;
-  f32_one = 1065353216;
+  f64_one = F64_ONE_BITS;
+  f32_nz = F32_NEG_ZERO_BITS;
+  f32_one = F32_ONE_BITS;
   match identity {
     #intZero -> if carrier == #int then IdentityConstPair(
       has_const: true,

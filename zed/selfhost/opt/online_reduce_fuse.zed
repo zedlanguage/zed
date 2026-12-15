@@ -62,6 +62,9 @@ import zir.ml_kernel_fusion.{
 
 import zir.validate.{validate_module};
 
+/// Unsigned 32-bit bitmask (`2^32 - 1`) for unpacking `(buf_id, theta_id)` keys.
+local U32_MASK = 4294967295;
+
 /// Optional `StringInterner` supplied to [plan_reduce_fusion].
 type OptInterner = #none | #some(StringInterner);
 
@@ -382,7 +385,7 @@ plan_reduce_fusion(module: ZirModule, interner: OptInterner, config: ReduceFuseC
       }.ks;
     }.keys;
     groups = sort_dedup_ints(packed);
-    mask32 = 4294967295;
+    mask32 = U32_MASK;
     res = loop {
       initial start = 0;
       initial .plans: [ReduceFusionPlan] = [];

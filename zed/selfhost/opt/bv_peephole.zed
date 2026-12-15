@@ -124,16 +124,16 @@ local trunc_rem(x: int, c: int) -> int | #trap = if c == 0 || x == -shl(1, 63) &
 /// ## Returns
 /// `true` iff [r] is well formed.
 bvp_is_well_formed(r: BvRule) -> bool = match r {
-  #mulLea(shift) -> shift >= 1 && shift <= 3,
-  #mulPow2MinusOne(shift) -> shift >= 2 && shift <= 63,
-  #mulPow2Shl(k) -> k >= 0 && k <= 63,
-  #uDivPow2Shr(k) -> k >= 0 && k <= 63,
-  #uRemPow2Mask(k) -> k >= 0 && k <= 63,
-  #divEuclidPow2Sar(k) -> k >= 0 && k <= 62,
-  #remEuclidPow2Mask(k) -> k >= 0 && k <= 62,
-  #sDivPow2NonNeg(k) -> k >= 0 && k <= 62,
-  #sRemPow2NonNeg(k) -> k >= 0 && k <= 62,
-  #sDivPow2ExactSar(k) -> k >= 0 && k <= 62,
+  #mulLea(shift) -> shift is int[1..=3],
+  #mulPow2MinusOne(shift) -> shift is int[2..=63],
+  #mulPow2Shl(k) -> k is int[0..=63],
+  #uDivPow2Shr(k) -> k is int[0..=63],
+  #uRemPow2Mask(k) -> k is int[0..=63],
+  #divEuclidPow2Sar(k) -> k is int[0..=62],
+  #remEuclidPow2Mask(k) -> k is int[0..=62],
+  #sDivPow2NonNeg(k) -> k is int[0..=62],
+  #sRemPow2NonNeg(k) -> k is int[0..=62],
+  #sDivPow2ExactSar(k) -> k is int[0..=62],
   #remBoundedId(d) -> d > 0,
   _ -> true,
 };
@@ -151,7 +151,7 @@ bvp_admits(r: BvRule, x: int) -> bool = match r {
   #sRemPow2NonNeg(_) -> x >= 0,
   #absNonNegId -> x >= 0,
   #absNonPosNeg -> x <= 0,
-  #sDivPow2ExactSar(k) -> k >= 0 && k <= 62 && bitAnd(to_u(x), pow2_pos(k) - 1) == 0,
+  #sDivPow2ExactSar(k) -> k is int[0..=62] && bitAnd(to_u(x), pow2_pos(k) - 1) == 0,
   #remBoundedId(d) -> d > 0 && x >= 0 && x < d,
   _ -> true,
 };
@@ -351,7 +351,7 @@ bvp_select_mul_const_shift_sub(c: int) -> BvRule | #none {
   match base {
     #none -> if c > 0 {
       k = pow2_exponent(wrap(c + 1));
-      if k >= 2 && k <= 63 then #mulPow2MinusOne(shift: k) else #none
+      if k is int[2..=63] then #mulPow2MinusOne(shift: k) else #none
     } else { #none },
     rule -> rule,
   }
@@ -384,9 +384,8 @@ bvp_select_div_const_refined(kind: BvDivKind, c: int, x_nonneg: bool, x_divisibl
   k = pow2_exponent(c);
   match kind {
     #unsigned -> if k >= 0 then #uDivPow2Shr(k:) else #none,
-    #euclid -> if k >= 0 && k <= 62 then #divEuclidPow2Sar(k:) else #none,
-    #signedTrunc -> if k >= 0 && k <= 62 && x_nonneg then #sDivPow2NonNeg(k:) else if k >= 0
-      && k <= 62
+    #euclid -> if k is int[0..=62] then #divEuclidPow2Sar(k:) else #none,
+    #signedTrunc -> if k is int[0..=62] && x_nonneg then #sDivPow2NonNeg(k:) else if k is int[0..=62]
       && x_divisible_by_c then #sDivPow2ExactSar(k:) else if c == -1 then #sDivNegOne else #none,
   }
 }
@@ -420,10 +419,10 @@ bvp_select_rem_const_refined(kind: BvDivKind, c: int, x_nonneg: bool, x_lt_c: bo
   k = pow2_exponent(c);
   match kind {
     #unsigned -> if k >= 0 then #uRemPow2Mask(k:) else #none,
-    #euclid -> if c > 0 && x_nonneg && x_lt_c then #remBoundedId(d: c) else if k >= 0
-      && k <= 62 then #remEuclidPow2Mask(k:) else #none,
-    #signedTrunc -> if c > 0 && x_nonneg && x_lt_c then #remBoundedId(d: c) else if k >= 0
-      && k <= 62
+    #euclid -> if c > 0 && x_nonneg && x_lt_c then #remBoundedId(
+      d: c,
+    ) else if k is int[0..=62] then #remEuclidPow2Mask(k:) else #none,
+    #signedTrunc -> if c > 0 && x_nonneg && x_lt_c then #remBoundedId(d: c) else if k is int[0..=62]
       && x_nonneg then #sRemPow2NonNeg(k:) else #none,
   }
 }

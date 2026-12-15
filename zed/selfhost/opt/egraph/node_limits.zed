@@ -7,6 +7,18 @@
 //! Invariants: an `EGraphError` with `tag == 0` means success; every other tag names exactly one failure and
 //! carries only the fields that failure uses. Complexity: every constructor is $O(1)$.
 
+/// Default maximum interned e-nodes before failing closed (`1_000_000`).
+local DEFAULT_MAX_NODES = 1000000;
+
+/// Default maximum allocated e-classes before failing closed (`1_000_000`).
+local DEFAULT_MAX_CLASSES = 1000000;
+
+/// Default maximum congruence-closure rebuild steps (`2_000_000`).
+local DEFAULT_MAX_REBUILD_STEPS = 2000000;
+
+/// Default maximum operand arity in a single `AcMulti` node (`4096`).
+local DEFAULT_MAX_AC_ARITY = 4096;
+
 // --- Resource Limits & Structured Errors ---
 
 /// Explicit anti-OOM and bounded-work configuration for an e-graph.
@@ -20,10 +32,10 @@ struct EGraphLimits { max_nodes: int, max_classes: int, max_rebuild_steps: int, 
 
 /// Returns the default [EGraphLimits] (`1M` nodes/classes, `2M` rebuild steps, `4096` AC arity).
 egraph_limits_default() -> EGraphLimits = EGraphLimits(
-  max_nodes: 1000000,
-  max_classes: 1000000,
-  max_rebuild_steps: 2000000,
-  max_ac_arity: 4096,
+  max_nodes: DEFAULT_MAX_NODES,
+  max_classes: DEFAULT_MAX_CLASSES,
+  max_rebuild_steps: DEFAULT_MAX_REBUILD_STEPS,
+  max_ac_arity: DEFAULT_MAX_AC_ARITY,
 );
 
 /// `@cryptosafe` violation: attempted a public-only rewrite on a secret class (`1`).

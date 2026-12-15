@@ -10,8 +10,26 @@
 //! keeping `total_degree` consistent with the merged factor list. Complexity: $O(|a| + |b|)$ for
 //! multiplication and comparison; $O(|m|)$ for powers and hashing.
 
+/// Maximum unsigned 32-bit integer (`2^32 - 1`).
+local U32_MAX_VAL = 4294967295;
+
+/// xxHash32 prime 1 (`0x9e37_79b1`).
+local XXH32_PRIME1 = 2654435761;
+
+/// xxHash32 prime 2 (`0x85eb_ca77`).
+local XXH32_PRIME2 = 2246822519;
+
+/// xxHash32 prime 3 (`0xc2b2_ae3d`).
+local XXH32_PRIME3 = 3266489917;
+
+/// xxHash32 prime 4 (`0x27d4_eb2f`).
+local XXH32_PRIME4 = 668265263;
+
+/// 16-bit Knuth Fibonacci-hash multiplier (`40503`).
+local KNUTH_HASH_16 = 40503;
+
 /// Maximum 32-bit unsigned variable exponent (`u32::MAX = 4294967295`).
-u32_max() -> int = 4294967295;
+u32_max() -> int = U32_MAX_VAL;
 
 /// Maximum 64-bit unsigned total degree (`u64::MAX = 2^64 - 1`).
 u64_max() -> int = shl(1, 64) - 1;
@@ -91,11 +109,11 @@ mono_eq(a: Monomial, b: Monomial) -> bool {
 mono_hash(m: Monomial) -> int {
   mask64 = u64_max();
   loop i {
-    initial .h = bitAnd(m.total_degree * 2654435761 + m.factors.len * 40503, mask64);
+    initial .h = bitAnd(m.total_degree * XXH32_PRIME1 + m.factors.len * KNUTH_HASH_16, mask64);
     while i < m.factors.len;
     f = m.factors[i] else #outOfBounds -> mono_factor_empty();
-    h1 = bitXor(h, f.var_idx * 2246822519 + f.exp * 3266489917);
-    h' = bitAnd(bitXor(h1, shr(h1, 17)) * 668265263, mask64);
+    h1 = bitXor(h, f.var_idx * XXH32_PRIME2 + f.exp * XXH32_PRIME3);
+    h' = bitAnd(bitXor(h1, shr(h1, 17)) * XXH32_PRIME4, mask64);
   }.h
 }
 

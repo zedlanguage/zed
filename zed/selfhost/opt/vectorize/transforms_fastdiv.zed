@@ -13,6 +13,12 @@
 
 import opt.vectorize.types.{VecError};
 
+/// Machine word bit width (`64`) for Granlund-Montgomery fast division.
+local WORD_BITS = 64;
+
+/// Bit index of the signed 64-bit sign/bias bit (`63`).
+local WORD_SIGN_BIT = 63;
+
 /// Exact disjoint 3-region partition of `[0..len)` for a tiled stencil loop (`UnswitchedLoopRegions`).
 ///
 /// ## Fields
@@ -171,7 +177,7 @@ fast_div_compute(divisor: int) -> FastDivPlan | VecError = if divisor <= 0 {
   #nonPositiveFastDivisor(divisor)
 } else {
   // Precompute exact unsigned bias quotient/remainder for `2^63 div d`.
-  bias = shl(1, 63);
+  bias = shl(1, WORD_SIGN_BIT);
   bias_quot = bias div divisor;
   bias_rem = bias mod divisor;
   is_pow2 = bitAnd(divisor, divisor - 1) == 0;
@@ -188,9 +194,9 @@ fast_div_compute(divisor: int) -> FastDivPlan | VecError = if divisor <= 0 {
   } else {
     // Non-power-of-two `d` in `[3..=2^63-1]`: `l = ceil(log2(d))` in `[2..=63]`.
     l = bit_len_pos(divisor - 1);
-    sh = if l >= 0 then 64 + l else 64;
+    sh = if l >= 0 then WORD_BITS + l else WORD_BITS;
     m_full = shl(1, sh) div divisor + 1;
-    magic_mul = m_full - shl(1, 64);
+    magic_mul = m_full - shl(1, WORD_BITS);
     FastDivPlan(
       divisor:,
       is_power_of_two: false,

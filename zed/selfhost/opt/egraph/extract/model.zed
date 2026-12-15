@@ -12,6 +12,27 @@ import opt.egraph.node.{ENode, eac_mul, ebop_div, ebop_mod, ebop_pow, enode_is_w
 
 import zir.arr.{get_int};
 
+/// Default maximum extracted DAG nodes before failing closed.
+local DEFAULT_EXTRACT_MAX_NODES = 100000;
+
+/// Default number of bottom-up DAG-sharing refinement passes.
+local DEFAULT_DAG_REFINE_PASSES = 4;
+
+/// `ENode::Var` discriminant tag.
+local ENODE_TAG_VAR = 6;
+
+/// `ENode::Unary` discriminant tag.
+local ENODE_TAG_UNARY = 7;
+
+/// `ENode::Binary` discriminant tag.
+local ENODE_TAG_BINARY = 8;
+
+/// `ENode::AcMulti` discriminant tag.
+local ENODE_TAG_AC_MULTI = 9;
+
+/// `ENode::CtSelect` discriminant tag.
+local ENODE_TAG_CT_SELECT = 10;
+
 // --- Saturating `u64` Cost Arithmetic ---
 
 /// Maximum representable 64-bit unsigned extraction cost (`2^64 - 1`).
@@ -55,7 +76,10 @@ cost_sat_mul(a: int, b: int) -> int {
 struct ExtractConfig { max_nodes: int, dag_refine_passes: int }
 
 /// Returns the default [ExtractConfig] (`max_nodes = 100000`, `dag_refine_passes = 4`).
-extract_config_default() -> ExtractConfig = ExtractConfig(max_nodes: 100000, dag_refine_passes: 4);
+extract_config_default() -> ExtractConfig = ExtractConfig(
+  max_nodes: DEFAULT_EXTRACT_MAX_NODES,
+  dag_refine_passes: DEFAULT_DAG_REFINE_PASSES,
+);
 
 /// Structured fail-closed errors returned by extraction and DAG verification.
 ///
@@ -218,15 +242,16 @@ default_cost_model() -> DefaultCostModel = DefaultCostModel(
 /// ## Returns
 /// Saturated non-negative local operator cost.
 cost_model_op_cost(m: DefaultCostModel, node: ENode) -> int {
-  if node.tag >= 1 && node.tag <= 5 { m.const_cost } else if node.tag == 6 { m.var_cost } else if node.tag
-    == 7 { if enode_is_wipe(node) then m.wipe_cost else m.unary_cost } else if node.tag == 8 {
+  if node.tag is int[1..=5] { m.const_cost } else if node.tag == ENODE_TAG_VAR { m.var_cost } else if node.tag
+    == ENODE_TAG_UNARY { if enode_is_wipe(node) then m.wipe_cost else m.unary_cost } else if node.tag
+    == ENODE_TAG_BINARY {
     if node.op == ebop_div() || node.op == ebop_mod() { m.div_mod_cost } else if node.op == ebop_pow() {
       m.pow_cost
     } else { m.binary_cost }
-  } else if node.tag == 9 {
+  } else if node.tag == ENODE_TAG_AC_MULTI {
     base = if node.op == eac_mul() then m.mul_base_cost else m.ac_base_cost;
     cost_sat_add(base, cost_sat_mul(m.ac_per_arg_cost, node.children.len))
-  } else if node.tag == 10 { m.ct_select_cost } else {
+  } else if node.tag == ENODE_TAG_CT_SELECT { m.ct_select_cost } else {
     cost_sat_add(m.op_base_cost, cost_sat_mul(m.op_per_arg_cost, node.children.len))
   }
 }

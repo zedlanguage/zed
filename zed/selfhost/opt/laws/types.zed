@@ -21,11 +21,23 @@ import zir.arr.{get_int};
 
 import zir.ir.{ZirModule};
 
+/// Full 28-bit algebraic law enable bitmask (`(1 << 28) - 1`).
+local ALL_LAWS_BITMASK = 268435455;
+
+/// Default fixpoint pass cap for the algebraic law rewriter.
+local DEFAULT_MAX_PASSES = 8;
+
+/// Default total rewrite cap for the algebraic law rewriter.
+local DEFAULT_MAX_REWRITES = 16384;
+
+/// Default recursive unfold node budget for algebraic laws.
+local DEFAULT_MAX_UNFOLD_NODES = 16;
+
 /// Bitmask enabling all 28 algebraic laws (`(1 << 28) - 1 = 268435455`).
 ///
 /// ## Returns
 /// Full 28-bit law enable mask.
-all_laws_mask() -> int = 268435455;
+all_laws_mask() -> int = ALL_LAWS_BITMASK;
 
 /// Returns the deterministic 28-law fixpoint schedule matching `laws.rs::LAW_SCHEDULE`.
 ///
@@ -112,9 +124,9 @@ law_config_default() -> LawConfig {
   LawConfig(
     opt_level: #release,
     determinism: #bitIdentical,
-    max_passes: 8,
-    max_rewrites: 16384,
-    max_unfold_nodes: 16,
+    max_passes: DEFAULT_MAX_PASSES,
+    max_rewrites: DEFAULT_MAX_REWRITES,
+    max_unfold_nodes: DEFAULT_MAX_UNFOLD_NODES,
     enabled_mask: all_laws_mask(),
     port_commutativity: empty_ports,
     not_found_atom: #none,
@@ -150,7 +162,7 @@ law_config_debug_fast() -> LawConfig = law_config_debug();
 /// `true` when bit `algebra_law_number(law_id) - 1` of `cfg.enabled_mask` is set.
 law_config_is_enabled(cfg: LawConfig, law_id: AlgebraLawId) -> bool {
   num = algebra_law_number(law_id);
-  if num < 1 || num > 28 { false } else { bitAnd(cfg.enabled_mask, shl(1, num - 1)) != 0 }
+  if !(num is int[1..=28]) { false } else { bitAnd(cfg.enabled_mask, shl(1, num - 1)) != 0 }
 }
 
 /// Returns a copy of [cfg] enabling only [law_id] for a single pass.
@@ -163,7 +175,7 @@ law_config_is_enabled(cfg: LawConfig, law_id: AlgebraLawId) -> bool {
 /// Single-law, single-pass [LawConfig].
 law_config_only_law(cfg: LawConfig, law_id: AlgebraLawId) -> LawConfig {
   num = algebra_law_number(law_id);
-  mask = if num >= 1 && num <= 28 then shl(1, num - 1) else 0;
+  mask = if num is int[1..=28] then shl(1, num - 1) else 0;
   cfg with { enabled_mask = mask, max_passes = 1 }
 }
 

@@ -201,6 +201,7 @@ pub fn emit_prim<M: Module>(
         PrimOp::TupleMake => emit_tuple_make_or_niched(fl, inputs, opt.reuse_from, out_repr),
         PrimOp::ArrayMake => {
             if inputs.is_empty()
+                && opt.reuse_from.is_none()
                 && let Some(sv) =
                     crate::ssa_ctrl::ssa_theta_fast_loop::ssa_fast_loop_stack::try_emit_stack_empty_array(
                         fl, nid, out_repr,
