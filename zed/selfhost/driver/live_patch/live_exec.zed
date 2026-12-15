@@ -14,7 +14,9 @@ import driver.live_patch.live_exec_zir.{
   ExtractedZirModule,
   build_entry_verified_artifact,
   extract_zir_module_entries,
+  wx_record_unit_slots,
   wx_resolve_callee_slots,
+  wx_tombstone_deleted_unit_slots,
   wx_wire_pending_callees,
 };
 
@@ -82,7 +84,12 @@ struct CooperativeFrameState { fn_slot: FnSlotId, pinned_page_id: #none | #some(
 /// - [code]: Unified W^X [WxCodeTable].
 /// - [values]: Provenance-coned [LiveValueStore].
 /// - [barrier]: Cooperative [SafepointBarrier].
-struct WxLivePatchEngine { code: WxCodeTable, values: LiveValueStore, barrier: SafepointBarrier }
+struct WxLivePatchEngine {
+  code: WxCodeTable,
+  values: LiveValueStore,
+  barrier: SafepointBarrier,
+  unit_slots: Utf8String ->? [FnSlotId],
+}
 
 /// Creates an empty [WxLivePatchEngine] configured with [config].
 ///
@@ -91,11 +98,15 @@ struct WxLivePatchEngine { code: WxCodeTable, values: LiveValueStore, barrier: S
 ///
 /// ## Returns
 /// Empty [WxLivePatchEngine].
-wx_live_patch_engine_new(config: EvalTableConfig) -> WxLivePatchEngine = WxLivePatchEngine(
-  code: wx_code_table_new(config),
-  values: live_value_store_new(),
-  barrier: safepoint_barrier_new(),
-);
+wx_live_patch_engine_new(config: EvalTableConfig) -> WxLivePatchEngine {
+  us: Utf8String ->? [FnSlotId] = Map();
+  WxLivePatchEngine(
+    code: wx_code_table_new(config),
+    values: live_value_store_new(),
+    barrier: safepoint_barrier_new(),
+    unit_slots: us,
+  )
+}
 
 /// Verifies and publishes every function in [zir_mod] as a sealed W^X page inside `eng.code` atomically.
 ///
@@ -145,7 +156,15 @@ wx_engine_register_zir_module(
       err' = ne;
     };
     match st.err {
-      #none -> #ok((eng with { code = wx_wire_pending_callees(st.c, st.pending) }, st.slots)),
+      #none -> #ok(
+        (
+          eng with {
+            code = wx_wire_pending_callees(st.c, st.pending),
+            unit_slots = wx_record_unit_slots(eng.unit_slots, emod.unit_name, st.slots),
+          },
+          st.slots,
+        ),
+      ),
       e -> #err(e),
     }
   },
@@ -173,19 +192,20 @@ wx_engine_apply_reactive_zir_edits(eng: WxLivePatchEngine, cap: WxPatchCap, emod
     initial .c = eng.code;
     initial .edits: [PendingZirEdit] = [];
     initial .added: [(FnSlotId, [Utf8String])] = [];
+    initial .present: [FnSlotId] = [];
     initial .err: LivePatchError | #none = #none;
     while i < emod.entries.len && err is #none;
-    (nc, ned, nadd, ne) = match emod.entries[i] {
-      #outOfBounds -> (c, edits, added, err),
+    (nc, ned, nadd, npres, ne) = match emod.entries[i] {
+      #outOfBounds -> (c, edits, added, present, err),
       ent -> match wx_code_table_slot_by_name(c, ent.spec.name) {
-        #some(sid) -> (c, edits.push(PendingZirEdit(slot: sid, entry: ent)), added, err),
+        #some(sid) -> (c, edits.push(PendingZirEdit(slot: sid, entry: ent)), added, present.push(sid), err),
         #none -> match build_entry_verified_artifact(cap, emod, ent.func_id, ent.spec.name) {
-          #err(e) -> (c, edits, added, e),
+          #err(e) -> (c, edits, added, present, e),
           #ok(art) -> match wx_live_add_verified_fn(c, cap, ent.spec, art) {
-            #err(e) -> (c, edits, added, e),
+            #err(e) -> (c, edits, added, present, e),
             #ok(r3) -> {
               (c2, sid, _) = r3;
-              (c2, edits, added.push((sid, ent.callee_names)), err)
+              (c2, edits, added.push((sid, ent.callee_names)), present.push(sid), err)
             },
           },
         },
@@ -194,15 +214,22 @@ wx_engine_apply_reactive_zir_edits(eng: WxLivePatchEngine, cap: WxPatchCap, emod
     c' = nc;
     edits' = ned;
     added' = nadd;
+    present' = npres;
     err' = ne;
   };
   match p1.err {
-    #none -> apply_pending_zir_edits(
-      eng with { code = wx_wire_pending_callees(p1.c, p1.added) },
-      cap,
-      emod,
-      p1.edits,
-    ),
+    #none -> match wx_tombstone_deleted_unit_slots(p1.c, cap, eng.unit_slots, emod.unit_name, p1.present) {
+      #err(e) -> #err(e),
+      #ok(tr) -> {
+        (c_tomb, us2) = tr;
+        apply_pending_zir_edits(
+          eng with { code = wx_wire_pending_callees(c_tomb, p1.added), unit_slots = us2 },
+          cap,
+          emod,
+          p1.edits,
+        )
+      },
+    },
     e -> #err(e),
   }
 }

@@ -242,6 +242,63 @@ fn scan_region_tree_for_root_and_crypto(
     (found_target, has_crypto)
 }
 
+/// Precomputes the set of all regions enclosed in any `@cryptosafe` function
+/// (or returns `(true, empty)` when a module-wide `cryptosafe_padded_bound`
+/// theta plan applies) in a single `O(|funcs| + |regions| + |nodes|)` pass.
+pub(crate) fn collect_cryptosafe_switch_regions(zir: &ZirModule) -> (bool, FastHashSet<RegionId>) {
+    if zir
+        .theta_plans
+        .iter()
+        .any(|t| t.key_only_split.cryptosafe_padded_bound.is_some())
+    {
+        return (true, FastHashSet::default());
+    }
+    let crypto_nodes: FastHashSet<NodeId> = zir
+        .par_fork_plans
+        .iter()
+        .filter(|p| p.cryptosafe)
+        .map(|p| p.node)
+        .collect();
+    let mut ct_regions: FastHashSet<RegionId> = FastHashSet::default();
+    let mut stack: Vec<RegionId> = Vec::new();
+    let mut func_regions: Vec<RegionId> = Vec::new();
+    let mut seen: FastHashSet<RegionId> = FastHashSet::default();
+    for (fid, fdef) in zir.funcs.iter_enumerated() {
+        stack.clear();
+        func_regions.clear();
+        seen.clear();
+        let mut has_crypto = zir.is_cryptosafe_func(fid);
+        stack.push(fdef.body);
+        while let Some(rid) = stack.pop() {
+            if !seen.insert(rid) {
+                continue;
+            }
+            func_regions.push(rid);
+            for &nid in zir.regions.get(rid).map_or(&[][..], |r| r.nodes.as_slice()) {
+                if crypto_nodes.contains(&nid) {
+                    has_crypto = true;
+                }
+                if let Some(kind) = zir.nodes.get(nid).map(|n| n.kind) {
+                    if matches!(
+                        kind,
+                        NodeKind::ParBool {
+                            full_scan: true,
+                            ..
+                        }
+                    ) {
+                        has_crypto = true;
+                    }
+                    push_child_regions(zir, kind, &mut stack);
+                }
+            }
+        }
+        if has_crypto {
+            ct_regions.extend(func_regions.iter().copied());
+        }
+    }
+    (false, ct_regions)
+}
+
 /// Returns `true` when `root_rid`'s enclosing function carries any ZIR `@cryptosafe`
 /// marker (`ParBool { full_scan: true }`, `ParForkPlan { cryptosafe: true }`, or
 /// `ThetaLoopPlan` with `cryptosafe_padded_bound`), forbidding secret-indexed

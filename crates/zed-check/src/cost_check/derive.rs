@@ -423,6 +423,11 @@ fn expand_loops_and_calls(ws: &mut WalkState<'_>, eid: ExprId, expr: &Expr) {
         } => {
             expand_method(ws, eid, *receiver, *method, args);
         }
+        Expr::Annotated { expr, .. }
+        | Expr::WithFacet { base: expr, .. }
+        | Expr::Without { base: expr, .. } => ws.stack.push(Frame::Eval(*expr)),
+        Expr::ParBool { operands, .. } => push_seq(operands, false, &mut ws.stack),
+        Expr::Remap(_) => ws.vals.push(DerivedCost::unbounded()),
         _ => ws.vals.push(DerivedCost::unit()),
     }
 }
