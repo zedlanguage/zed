@@ -10,7 +10,8 @@ use zed_intern::Interner;
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, ModuleBuilder, NodeKind, ParamSpec, PrimOp, RegionKind, ZirType,
+    ApplyTarget, ConstVal, EdgeFact, ModuleBuilder, NodeKind, ParamSpec, PrimOp, RegionKind,
+    ZirType,
 };
 
 use crate::const_map_lower::lower_const_maps;
@@ -322,25 +323,15 @@ fn else_handle_forwarding_is_atom_and_missing_not_found_sym_paths() -> Res {
 }
 
 #[test]
-fn const_map_covers_helper_funcs_dup_keys_odd_inputs_theta_and_hops() -> Result<(), Box<dyn Error>>
-{
+fn const_map_covers_helper_funcs_dup_keys_odd_inputs_theta_and_hops() -> Res {
     let mut interner = Interner::new();
     let sym_k1 = interner.intern("k1");
-    let sym_nf = interner.intern("notFound");
-    let mut b = ZirBuilder::new();
-    let mut p = |facts: FactSet| ParamDesc {
-        facts,
-        span: sp(),
-        name: None,
-    };
+    let _ = interner.intern("notFound");
+    let mut b = ModuleBuilder::new();
 
     // Zero-arg const-map helper function (`collect_const_map_funcs` + `ApplyTarget::Direct`).
-    let (f_helper, h_body, _) = b.create_function(
-        interner.intern("const_map_helper"),
-        &[],
-        &[f_unk()],
-        FuncMeta::default(),
-    )?;
+    let (f_helper, h_body, _) =
+        b.begin_function(interner.intern("const_map_helper"), &[], false, sp())?;
     let hk1 = b
         .emit_const(h_body, ConstVal::Atom(sym_k1), f_unk(), sp())?
         .1;
@@ -350,7 +341,7 @@ fn const_map_covers_helper_funcs_dup_keys_odd_inputs_theta_and_hops() -> Result<
     let hv2 = b
         .emit_const(h_body, ConstVal::Int(Int::from(42)), f_int(), sp())?
         .1;
-    // Duplicate key (`sym_k1` overwritten 10 -> 42) exercises `entries.iter_mut().find(...)` branch.
+    // Duplicate key (`sym_k1` overwritten 10 -> 42) exercises `entries.iter_mut().find(...)`.
     let hmap = b
         .emit_prim(
             h_body,
@@ -363,12 +354,8 @@ fn const_map_covers_helper_funcs_dup_keys_odd_inputs_theta_and_hops() -> Result<
     b.set_region_results(h_body, &[hmap])?;
 
     // Non-pure zero-arg function (skipped by `collect_const_map_funcs`).
-    let (f_impure, imp_body, _) = b.create_function(
-        interner.intern("impure_zero_arg"),
-        &[],
-        &[f_int()],
-        FuncMeta::default(),
-    )?;
+    let (f_impure, imp_body, _) =
+        b.begin_function(interner.intern("impure_zero_arg"), &[], false, sp())?;
     let iz = b
         .emit_const(imp_body, ConstVal::Int(Int::from(1)), f_int(), sp())?
         .1;
@@ -377,14 +364,14 @@ fn const_map_covers_helper_funcs_dup_keys_odd_inputs_theta_and_hops() -> Result<
         .1;
     b.set_region_results(imp_body, &[iadd])?;
 
-    let (f_main, body, params) = b.create_function(
+    let (f_main, body, params) = b.begin_function(
         interner.intern("main"),
         &[p(f_unk()), p(f_int())],
-        &[f_int(), f_int(), f_unk(), f_unk(), f_int()],
-        FuncMeta::default(),
+        true,
+        sp(),
     )?;
     let h_call = b
-        .emit_apply_direct(body, f_helper, &[], &[f_unk()], sp())?
+        .emit_apply(body, ApplyTarget::Direct(f_helper), &[], &[f_unk()], sp())?
         .1[0];
     let k1 = b.emit_const(body, ConstVal::Atom(sym_k1), f_unk(), sp())?.1;
     // Direct helper call resolved through `collect_const_map_funcs` -> folded to `42`.
@@ -402,23 +389,22 @@ fn const_map_covers_helper_funcs_dup_keys_odd_inputs_theta_and_hops() -> Result<
     b.set_region_results(ti_body, &[ti_cond, tip[0]])?;
     let ti_res = b.emit_theta(body, ti_body, &[h_call], &[f_unk()], sp())?.1[0];
     let _ = ti_len;
-    // Odd-length MapMake (malformed) + non-const key + `NodeOutput { index: 1 }` + `Apply` impure.
+    // Odd-length MapMake (malformed) + non-const key + `Apply` impure.
     let odd_map = b.emit_prim(body, PrimOp::MapMake, &[k1], f_unk(), sp())?.1;
     let odd_len = b
         .emit_prim(body, PrimOp::MapLen, &[odd_map], f_int(), sp())?
         .1;
     let imp_val = b
-        .emit_apply_direct(body, f_impure, &[], &[f_int()], sp())?
+        .emit_apply(body, ApplyTarget::Direct(f_impure), &[], &[f_int()], sp())?
         .1[0];
     let imp_get = b
         .emit_prim(body, PrimOp::MapGet, &[imp_val, params[1]], f_unk(), sp())?
         .1;
-    // Dynamic key with `Atom(None)` / `Unknown` result type exercises `type_can_hold_not_found`.
-    let atom_any_f = FactSet::with_type(ZirType::Atom(None));
+    // Dynamic key with `Atom(None)` result type exercises `type_can_hold_not_found`.
+    let atom_any_f = EdgeFact::typed(ZirType::Atom(None));
     let g_any = b
         .emit_prim(body, PrimOp::MapGet, &[h_call, params[0]], atom_any_f, sp())?
         .1;
-    let _ = sym_nf;
 
     b.set_region_results(body, &[g_helper, odd_len, imp_get, ti_res, g_any])?;
     b.set_entry(f_main);
