@@ -408,6 +408,7 @@ local map_direct_coll_prim(op: PrimOp) -> #none | #some(Prim) = match op {
   #castToF32 -> #some(#castToF32),
   #castToStr -> #some(#castToStr),
   #castF32ToStr -> #some(#castF32ToStr),
+  #castFloatFormat -> #some(#castFloatFormat),
   _ -> #none,
 };
 

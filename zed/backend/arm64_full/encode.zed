@@ -206,9 +206,12 @@ local enc_mem_pair(inst: ArmInst) -> int {
   opc = if is_fp == 1 then 1 else 2;
   is_ld = if op is int[35, 37, 55] then 1 else 0;
   mode = if op is int[34, 54] then 3 else if op is int[35, 55] then 1 else 2;
+  bad_pair = is_ld == 1 && inst.rd == inst.ra
+    || is_fp == 0 && (mode == 1 || mode == 3) && inst.rn != 31 && (inst.rd == inst.rn || inst.ra == inst.rn);
   if !ok_r(inst.rd)
     || !ok_r(inst.ra)
     || !ok_r(inst.rn)
+    || bad_pair
     || inst.imm mod 8 != 0
     || !in_signed(inst.imm div 8, 7) { -1 } else {
     bitOr(

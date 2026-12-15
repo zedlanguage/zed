@@ -171,8 +171,15 @@ local is_always_safe_licm_op(op: PrimOp) -> bool = match op {
   #rangeLen -> true,
   #atomIs(_) -> true,
   #isAnyAtom -> true,
-  #castToF64 -> true,
-  #castToF32 -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [ty] is a total numeric scalar input for `CastToF64`/`CastToF32`.
+local is_numeric_scalar_ty(ty: ZirType) -> bool = match ty {
+  #int -> true,
+  #f32 -> true,
+  #f64 -> true,
+  #rat -> true,
   _ -> false,
 };
 
@@ -194,6 +201,8 @@ is_safe_licm_prim(
 ) -> bool {
   if is_always_safe_licm_op(op) { true } else {
     match op {
+      #castToF64 -> is_numeric_scalar_ty(first_ty),
+      #castToF32 -> is_numeric_scalar_ty(first_ty),
       #tupleGet(_) -> match first_ty { #tuple(_) -> true, _ -> false },
       #recordGet(_) -> match first_ty { #record(_) -> true, _ -> false },
       #div -> div_is_proved_safe(lhs_dom, rhs_dom),

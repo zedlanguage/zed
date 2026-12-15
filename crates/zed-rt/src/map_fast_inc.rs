@@ -25,7 +25,9 @@ impl RtHeap {
         delta: i64,
     ) -> Result<Word, RtError> {
         let (ptr, hdr) = self.live_ptr_and_header(map)?;
-        if hdr.tag == ObjTag::FlatMap && self.is_unique_ptr(ptr) {
+        // Guard `key != map` so self-insertion falls back to persistent AVL conversion
+        // instead of creating an RC cycle (`!need_grow`) or mutating the key (`need_grow`).
+        if hdr.tag == ObjTag::FlatMap && self.is_unique_ptr(ptr) && key != map {
             let (len, cap) = (hdr.len, hdr.cap);
             let hash = self.fast_word_hash(key)?;
             if let Some(idx) = self.flat_map_probe_index(ptr, cap as usize, key, hash) {
@@ -336,6 +338,46 @@ mod tests {
         assert!(h.pmap_inc_or_insert(m2, Word::int(1), 1).is_err());
         h.max_live_bytes = None;
         h.dec_rc_inner(m2).unwrap();
+        assert_eq!(h.live_objects(), 0);
+    }
+
+    #[test]
+    fn self_insert_flat_map_inc_or_insert_avoids_cycle_leak_and_grow_corruption() {
+        // Case 1 (!need_grow): unique FlatMap (cap == 8, len == 1) incremented with itself as key.
+        // Without the `key != map` guard, this creates an RC cycle `m -> m` and leaks permanently.
+        let mut h = RtHeap::new();
+        let m0 = h.alloc_flat_map_empty().unwrap();
+        let m1 = h.pmap_inc_or_insert(m0, Word::int(10), 1).unwrap();
+        let snap1 = h.alloc_flat_map_empty().unwrap();
+        let snap1 = h.pmap_inc_or_insert(snap1, Word::int(10), 1).unwrap();
+        let m2 = h.pmap_inc_or_insert(m1, m1, 7).unwrap();
+        assert_eq!(h.pmap_get_inner(m2, snap1).unwrap(), Some(Word::int(7)));
+        assert_eq!(
+            h.pmap_get_inner(m2, Word::int(10)).unwrap(),
+            Some(Word::int(1))
+        );
+        h.dec_rc_inner(snap1).unwrap();
+        h.dec_rc_inner(m2).unwrap();
+        assert_eq!(h.live_objects(), 0);
+
+        // Case 2 (need_grow): unique FlatMap at load-factor threshold (cap == 8, len == 5)
+        // incremented with itself as key. Without the guard, grow drains `m` and zeroes its len
+        // while keeping it as a key under the stale 5-entry hash.
+        let mut g = h.alloc_flat_map_empty().unwrap();
+        let mut pairs = Vec::new();
+        for k in 0..5i64 {
+            g = h.pmap_inc_or_insert(g, Word::int(k), k + 1).unwrap();
+            pairs.push((Word::int(k), Word::int(k + 1)));
+        }
+        let mut snap5 = h.alloc_flat_map_empty().unwrap();
+        for &(k, v) in &pairs {
+            snap5 = h.pmap_inc_or_insert(snap5, k, v.as_int().unwrap()).unwrap();
+        }
+        let g2 = h.pmap_inc_or_insert(g, g, 42).unwrap();
+        assert_eq!(h.pmap_get_inner(g2, snap5).unwrap(), Some(Word::int(42)));
+        assert_eq!(h.pmap_len_inner(g2).unwrap(), 6);
+        h.dec_rc_inner(snap5).unwrap();
+        h.dec_rc_inner(g2).unwrap();
         assert_eq!(h.live_objects(), 0);
     }
 }

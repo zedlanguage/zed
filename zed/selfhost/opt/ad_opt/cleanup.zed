@@ -224,6 +224,105 @@ local mark_dead_nodes_in_region(
   .stats = res.st;
 }
 
+/// Worklist state for scoping `#reals` simplifications strictly to `use_reals` AD functions.
+local struct RealsWalk { fs: [int], rs: [int], seen_f: Map(int, bool), reals_r: Map(int, bool) }
+
+/// Pushes child regions and private spliced AD helper callees of [nid] onto [w].
+local step_reals_node(src: ZirModule, nid: int, strict_f: Map(int, bool), w: RealsWalk) -> RealsWalk {
+  nd = src.nodes[nid] else #outOfBounds -> empty_zir_node();
+  empty_b: [bool] = [];
+  def_arm_sent = ElseArm(atom: sym_id(0), handler: 0);
+  match nd.kind {
+    #apply(#direct(callee)) -> {
+      fd = src.funcs[callee] else #outOfBounds -> empty_zir_func();
+      is_helper = fd.name.raw >= 2013265920 && fd.name.raw < 2147483647;
+      blocked = (strict_f[callee] else #notFound -> false) || (w.seen_f[callee] else #notFound -> false);
+      if !is_helper || blocked { w } else {
+        w with { fs = w.fs.push(callee), seen_f = w.seen_f.set(callee, true) }
+      }
+    },
+    #gamma(brs) -> {
+      ps = push_span_unexpanded(src, brs, w.rs, empty_b);
+      w with { rs = ps.st_r }
+    },
+    #parBool(_, _, brs) -> {
+      ps = push_span_unexpanded(src, brs, w.rs, empty_b);
+      w with { rs = ps.st_r }
+    },
+    #parFork(_, _, _, brs) -> {
+      ps = push_span_unexpanded(src, brs, w.rs, empty_b);
+      w with { rs = ps.st_r }
+    },
+    #dagSchedule(_, brs, _) -> {
+      ps = push_span_unexpanded(src, brs, w.rs, empty_b);
+      w with { rs = ps.st_r }
+    },
+    #theta(body) -> w with { rs = w.rs.push(body) },
+    #lambda(body, _, _) -> w with { rs = w.rs.push(body) },
+    #elseHandle(body, arms, def_arm) -> {
+      arm_list: [ElseArm] = match zir_else_arms(src, arms) { #none -> [], #some(xs) -> xs };
+      rs1 = loop j {
+        initial .ar = w.rs.push(body);
+        while j < arm_list.len;
+        arm = arm_list[j] else #outOfBounds -> def_arm_sent;
+        ar' = ar.push(arm.handler);
+      }.ar;
+      rs2 = match def_arm { #none -> rs1, #some(d) -> rs1.push(d) };
+      w with { rs = rs2 }
+    },
+    _ -> w,
+  }
+}
+
+/// Computes the set of `RegionId`s owned by `use_reals` AD functions and their private spliced helpers.
+local compute_reals_regions(src: ZirModule) -> Map(int, bool) {
+  strict_f = loop i {
+    initial .sf: Map(int, bool) = Map();
+    while i < src.ad_sites.len;
+    sf' = match src.ad_sites[i] {
+      #outOfBounds -> sf,
+      s -> if !s.use_reals { sf.set(s.func, true) } else { sf },
+    };
+  }.sf;
+  seed = loop i {
+    initial .fs: [int] = [];
+    initial .seen: Map(int, bool) = Map();
+    while i < src.ad_sites.len;
+    (nfs, nseen) = match src.ad_sites[i] {
+      #outOfBounds -> (fs, seen),
+      s -> {
+        skip = (strict_f[s.func] else #notFound -> false) || (seen[s.func] else #notFound -> false);
+        if s.use_reals && !skip { (fs.push(s.func), seen.set(s.func, true)) } else { (fs, seen) }
+      },
+    };
+    fs' = nfs;
+    seen' = nseen;
+  };
+  empty_i: [int] = [];
+  empty_r: Map(int, bool) = Map();
+  w0 = RealsWalk(fs: seed.fs, rs: empty_i, seen_f: seed.seen, reals_r: empty_r);
+  loop {
+    initial .w = w0;
+    while w.rs.len > 0 || w.fs.len > 0;
+    w' = if w.rs.len > 0 {
+      (r_rest, rid) = w.rs.pop() else #empty -> (empty_i, -1);
+      if rid < 0 || (w.reals_r[rid] else #notFound -> false) { w with { rs = r_rest } } else {
+        reg = src.regions[rid] else #outOfBounds -> empty_zir_region();
+        w1 = w with { rs = r_rest, reals_r = w.reals_r.set(rid, true) };
+        loop j {
+          initial .cw = w1;
+          while j < reg.nodes.len;
+          cw' = step_reals_node(src, get_int(reg.nodes, j, -1), strict_f, cw);
+        }.cw
+      }
+    } else {
+      (f_rest, fid) = w.fs.pop() else #empty -> (empty_i, -1);
+      fd = src.funcs[fid] else #outOfBounds -> empty_zir_func();
+      w with { fs = f_rest, rs = w.rs.push(fd.body) }
+    };
+  }.w.reals_r
+}
+
 /// Runs forward alias analysis across all regions and optional backward DCE (`analyze_module`).
 ///
 /// ## Params
@@ -238,10 +337,15 @@ local analyze_module(src: ZirModule, config: AdOptConfig, stats0: AdOptStats) ->
   dead_nodes: Map(int, bool),
   stats: AdOptStats,
 } {
+  scoped = src.ad_sites.len > 0;
+  empty_rr: Map(int, bool) = Map();
+  reals_r = if scoped && config.mode is #reals { compute_reals_regions(src) } else { empty_rr };
   fwd = loop rid {
     initial .aliases: Map(int, int) = Map();
     initial .stats = stats0;
     while rid < src.regions.len;
+    use_r = config.mode is #reals && (!scoped || (reals_r[rid] else #notFound -> false));
+    rcfg = config with { mode = if use_r { #reals } else { #strictIeee } };
     reg = src.regions[rid] else #outOfBounds -> empty_zir_region();
     rv0 = loop j {
       initial .m: Map(int, bool) = Map();
@@ -263,7 +367,7 @@ local analyze_module(src: ZirModule, config: AdOptConfig, stats0: AdOptStats) ->
         m' = m.set(get_int(outs, k, -1), true);
       }.m;
       rv' = rv1;
-      st' = try_alias_node(src, nid, config, rv1, st);
+      st' = try_alias_node(src, nid, rcfg, rv1, st);
     }.st;
     aliases' = reg_step.aliases;
     stats' = reg_step.stats;

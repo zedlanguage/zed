@@ -34,7 +34,14 @@ type DeviceKind = #cuda | #spirv;
 /// - [backend]: Optional compiler backend slug (`cranelift`, `mlir-llvm`, `wami`).
 /// - [gpu_backend]: Optional GPU target format (`#cuda` or `#spirv`).
 /// - [debug_nan_origin]: Whether `--debug-nan-origin` tracing is enabled.
-struct DeviceArgs { backend: Utf8String | #none, gpu_backend: DeviceKind | #none, debug_nan_origin: bool }
+struct DeviceArgs {
+  backend: Utf8String | #none,
+  gpu_backend: DeviceKind | #none,
+  debug_nan_origin: bool,
+  emit_obj: bool,
+  pgo_generate: Utf8String | #none,
+  pgo_use: Utf8String | #none,
+}
 
 /// Decision produced by GPU/MLIR command dispatch analysis.
 ///
@@ -165,14 +172,27 @@ classify_gpu_dispatch(
   is_build: bool,
   is_build_or_run: bool,
 ) -> GpuDispatchDecision {
-  if !is_build_or_run { #delegateDefault } else {
+  has_pgo_gen = match device.pgo_generate { #none -> false, _ -> true };
+  has_pgo_use = match device.pgo_use { #none -> false, _ -> true };
+  has_pgo = has_pgo_gen || has_pgo_use;
+  if device.emit_obj && !is_build { #reject("--emit-obj requires `zedc build`") } else if has_pgo
+    && !is_build { #reject("--pgo-generate and --pgo-use require `zedc build`") } else if has_pgo_gen
+    && has_pgo_use {
+    #reject("conflicting flags: `--pgo-generate` cannot be combined with `--pgo-use`")
+  } else if !is_build_or_run { #delegateDefault } else {
     gpu = match target_id(target) { #none -> false, tid -> tid == "gpu" };
     has_gpu_be = match device.gpu_backend { #none -> false, _ -> true };
-    if has_gpu_be && !gpu { #reject("--gpu-backend requires --target gpu") } else if is_build
-      && !has_gpu_be
-      && !device.debug_nan_origin { #delegateDefault } else if gpu
+    has_be = match device.backend { #none -> false, _ -> true };
+    is_pure = match device.backend { #none -> false, b -> eq_ascii_ci(b, "pure-zed") };
+    if has_gpu_be && !gpu { #reject("--gpu-backend requires --target gpu") } else if has_pgo
+      && has_be
+      && !is_mlir(device.backend) {
+      #reject("`--pgo-generate` / `--pgo-use` require `--backend mlir-llvm`")
+    } else if device.emit_obj && !is_pure {
+      #reject("--emit-obj requires `--backend pure-zed`")
+    } else if is_build && !has_gpu_be && !device.debug_nan_origin && !has_pgo { #delegateDefault } else if gpu
       || is_mlir(device.backend)
-      || device.debug_nan_origin && is_build { #routeDevice(gpu) } else { #delegateDefault }
+      || (device.debug_nan_origin || has_pgo) && is_build { #routeDevice(gpu) } else { #delegateDefault }
   }
 }
 

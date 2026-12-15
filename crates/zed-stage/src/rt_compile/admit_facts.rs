@@ -4,10 +4,15 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashSet;
+use zed_ds::DenseMap;
+use zed_hash::{Digest, Domain, FastHashSet, Hasher};
+use zed_intern::Interner;
 use zed_num::Int;
+use zed_zir::hash::{hash_const, hash_edge_fact, hash_prim_op, hash_region_kind};
 use zed_zir::{
-    ApplyTarget, ConstVal, DomainSummary, FuncId, NodeKind, RegionId, ZirModule, ZirType,
+    AliasClass, ApplyTarget, ConstVal, DomainSummary, FuncId, IdSpan, NodeId, NodeKind, ParBoolOp,
+    PortOp, RegionId, ValueId, ValueOrigin, ZirError, ZirModule, ZirType,
+    alpha_hash_module_with_funcs,
 };
 
 use crate::bta::BtaSeeds;
@@ -199,4 +204,238 @@ fn int_satisfies_domain(n: &Int, dom: &DomainSummary) -> bool {
         }
     }
     dom.finite_set.as_ref().is_none_or(|fset| fset.contains(n))
+}
+
+const DOM_PRE_SPEC_STRUCT: &str = "zed.stage.rt_compile.pre_spec_struct.v1";
+
+/// Computes `(alpha_inv_digest, structural_alpha_digest)` for `pre_spec` in `O(V + E)`.
+///
+/// `structural_alpha_digest` remains strictly independent of binder names, `SymId`
+/// allocation order, and `Span`s while committing to the ordered `funcs`, `regions`,
+/// `nodes`, and `values` tables so `FuncId`/`ValueId`/`NodeId`-indexed cache keys
+/// and `BtaSeeds` cannot collide across reordered or renumbered arenas.
+pub(crate) fn hash_pre_spec_structural(
+    pre_spec: &ZirModule,
+    interner: &Interner,
+) -> Result<(Digest, Digest), ZirError> {
+    let (pre_spec_hash, func_digests) = alpha_hash_module_with_funcs(pre_spec, interner)?;
+    let mut h = Hasher::new(Domain::Zir);
+    h.write_str(DOM_PRE_SPEC_STRUCT);
+    h.write_digest(pre_spec_hash);
+    match pre_spec.entry {
+        None => h.write_tag(0),
+        Some(fid) => {
+            h.write_tag(1);
+            h.write_u32(fid.0);
+        }
+    }
+    h.write_u64(pre_spec.funcs.len() as u64);
+    for (fid, f) in pre_spec.funcs.iter_enumerated() {
+        h.write_u32(f.body.0);
+        h.write_bool(f.exported);
+        if let Some(fd) = func_digests.get(fid) {
+            h.write_digest(*fd);
+        }
+    }
+    hash_ordered_regions_and_nodes(&mut h, pre_spec, interner);
+    hash_ordered_values(&mut h, pre_spec, interner);
+    Ok((pre_spec_hash, h.finish()))
+}
+
+fn hash_ordered_regions_and_nodes(h: &mut Hasher, pre_spec: &ZirModule, interner: &Interner) {
+    h.write_u64(pre_spec.regions.len() as u64);
+    for (_, r) in pre_spec.regions.iter_enumerated() {
+        hash_region_kind(h, r.kind);
+        write_val_ids(h, &r.params);
+        write_node_ids(h, &r.nodes);
+        write_val_ids(h, &r.results);
+    }
+    h.write_u64(pre_spec.nodes.len() as u64);
+    for (nid, n) in pre_spec.nodes.iter_enumerated() {
+        h.write_u32(n.region.0);
+        write_val_ids(h, pre_spec.node_inputs(nid).unwrap_or(&[]));
+        write_val_ids(h, pre_spec.node_outputs(nid).unwrap_or(&[]));
+        hash_structural_node_kind(h, pre_spec, n.kind, interner);
+    }
+}
+
+fn hash_structural_node_kind(
+    h: &mut Hasher,
+    pre_spec: &ZirModule,
+    kind: NodeKind,
+    interner: &Interner,
+) {
+    match kind {
+        NodeKind::Const(cid) => {
+            h.write_tag(0);
+            if let Some(cv) = pre_spec.const_val(cid) {
+                hash_const(h, cv, interner);
+            }
+        }
+        NodeKind::Prim(op) => {
+            h.write_tag(1);
+            hash_prim_op(h, op, interner);
+        }
+        NodeKind::Lambda {
+            body,
+            param_count,
+            result_count,
+        } => {
+            h.write_tag(2);
+            h.write_u32(body.0);
+            h.write_u32(param_count);
+            h.write_u32(result_count);
+        }
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(fid),
+        } => {
+            h.write_tag(3);
+            h.write_u32(fid.0);
+        }
+        NodeKind::Apply {
+            target: ApplyTarget::Indirect,
+        } => h.write_tag(4),
+        NodeKind::PortCall { port, op } => {
+            h.write_tag(11);
+            h.write_str(interner.resolve_or_empty(port));
+            h.write_u8(match op {
+                PortOp::Read => 0,
+                PortOp::Push => 1,
+                PortOp::Sync => 2,
+            });
+        }
+        NodeKind::LoadParam { index } => {
+            h.write_tag(12);
+            h.write_u32(index);
+        }
+        NodeKind::Return => h.write_tag(13),
+        other => hash_structural_ctrl_kind(h, pre_spec, other, interner),
+    }
+}
+
+fn hash_structural_ctrl_kind(
+    h: &mut Hasher,
+    pre_spec: &ZirModule,
+    kind: NodeKind,
+    interner: &Interner,
+) {
+    match kind {
+        NodeKind::Gamma { branches } => {
+            h.write_tag(5);
+            write_region_span(h, pre_spec, branches);
+        }
+        NodeKind::ParBool {
+            op,
+            full_scan,
+            branches,
+        } => {
+            h.write_tag(6);
+            h.write_u8(match op {
+                ParBoolOp::And => 0,
+                ParBoolOp::Or => 1,
+            });
+            h.write_bool(full_scan);
+            write_region_span(h, pre_spec, branches);
+        }
+        NodeKind::ParFork {
+            join_mode,
+            fork_mode,
+            spec_arm_mask,
+            branches,
+        } => {
+            h.write_tag(7);
+            h.write_u8(join_mode.to_tag());
+            h.write_u8(fork_mode.to_tag());
+            h.write_u32(spec_arm_mask);
+            write_region_span(h, pre_spec, branches);
+        }
+        NodeKind::DagSchedule {
+            fork_mode,
+            chunks,
+            schedule_idx,
+        } => {
+            h.write_tag(8);
+            h.write_u8(fork_mode.to_tag());
+            h.write_u32(schedule_idx);
+            write_region_span(h, pre_spec, chunks);
+        }
+        NodeKind::Theta { body } => {
+            h.write_tag(9);
+            h.write_u32(body.0);
+        }
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            h.write_tag(10);
+            h.write_u32(body.0);
+            let arm_list = pre_spec.else_arms(arms).unwrap_or(&[]);
+            h.write_u64(arm_list.len() as u64);
+            for arm in arm_list {
+                h.write_str(interner.resolve_or_empty(arm.atom));
+                h.write_u32(arm.handler.0);
+            }
+            match default_arm {
+                None => h.write_tag(0),
+                Some(d) => {
+                    h.write_tag(1);
+                    h.write_u32(d.0);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn hash_ordered_values(h: &mut Hasher, pre_spec: &ZirModule, interner: &Interner) {
+    let empty_depths: DenseMap<RegionId, u32> = DenseMap::new();
+    h.write_u64(pre_spec.values.len() as u64);
+    for (vid, v) in pre_spec.values.iter_enumerated() {
+        h.write_u32(v.region.0);
+        match v.origin {
+            ValueOrigin::RegionParam { region, index } => {
+                h.write_tag(0);
+                h.write_u32(region.0);
+                h.write_u32(index);
+            }
+            ValueOrigin::NodeOutput { node, index } => {
+                h.write_tag(1);
+                h.write_u32(node.0);
+                h.write_u32(index);
+            }
+        }
+        if let Some(fact) = pre_spec.edge_fact(vid) {
+            hash_edge_fact(h, fact, interner, &empty_depths);
+            match fact.alias {
+                AliasClass::Region(rid) => {
+                    h.write_tag(1);
+                    h.write_u32(rid.0);
+                }
+                _ => h.write_tag(0),
+            }
+        }
+    }
+}
+
+fn write_val_ids(h: &mut Hasher, vals: &[ValueId]) {
+    h.write_u64(vals.len() as u64);
+    for &v in vals {
+        h.write_u32(v.0);
+    }
+}
+
+fn write_node_ids(h: &mut Hasher, nodes: &[NodeId]) {
+    h.write_u64(nodes.len() as u64);
+    for &n in nodes {
+        h.write_u32(n.0);
+    }
+}
+
+fn write_region_span(h: &mut Hasher, pre_spec: &ZirModule, span: IdSpan) {
+    let regs = pre_spec.gamma_branches(span).unwrap_or(&[]);
+    h.write_u64(regs.len() as u64);
+    for &r in regs {
+        h.write_u32(r.0);
+    }
 }

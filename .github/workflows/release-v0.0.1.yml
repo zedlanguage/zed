@@ -193,9 +193,10 @@ jobs:
             zed/tests/stage_pe/*.zed \
             zed/tests/ad_calculus/*.zed \
             zed/tests/effects_caps/*.zed \
+            zed/tests/effects_caps/granted_ports/*.zed \
             zed/tests/bench_pmu/*.zed \
-            zed/tests/diagnostics/repaired_*.zed \
-            zed/tests/pure_zed_gap_closure/*.zed; do
+            zed/tests/bench_pmu/port_harness/*.zed \
+            zed/tests/diagnostics/repaired_*.zed; do
             [ -f "$suite" ] || continue
             "$BIN" check --deny-warnings --dot-assign "$suite"
             "$BIN" test --no-cache --dot-assign "$suite"
@@ -253,7 +254,12 @@ jobs:
             zed/tests/part20_cross_target_and_intrinsics_test.zed \
             zed/tests/part20_lib_prelude_adversarial_audit_test.zed \
             zed/tests/part20_selfhost_fe_audit_test.zed \
-            zed/tests/part21_selfhost_rt_arch_driver_audit_test.zed; do
+            zed/tests/part21_selfhost_rt_arch_driver_audit_test.zed \
+            zed/tests/part22_opt_codegen_soundness_audit_test.zed \
+            zed/tests/part22_cross_fn_fuse_for_scope_test.zed \
+            zed/tests/part22_stage_mix_opt_soundness_audit_test.zed \
+            zed/tests/part22_zir_verify_selfhost_audit_test.zed \
+            zed/tests/cross_fn_zero_ram_fusion_test.zed; do
             "$BIN" check --deny-warnings --dot-assign "$suite"
             "$BIN" test --no-cache --dot-assign "$suite"
             ran_suites=$((ran_suites + 1))
@@ -306,9 +312,10 @@ jobs:
             zed/tests/stage_pe/*.zed \
             zed/tests/ad_calculus/*.zed \
             zed/tests/effects_caps/*.zed \
+            zed/tests/effects_caps/granted_ports/*.zed \
             zed/tests/bench_pmu/*.zed \
-            zed/tests/diagnostics/repaired_*.zed \
-            zed/tests/pure_zed_gap_closure/*.zed; do
+            zed/tests/bench_pmu/port_harness/*.zed \
+            zed/tests/diagnostics/repaired_*.zed; do
             [ -f "$suite" ] || continue
             "$HOST_ZEDC" check --deny-warnings --dot-assign "$suite"
             "$HOST_ZEDC" test --no-cache --dot-assign "$suite"
@@ -331,6 +338,7 @@ jobs:
             zed/tests/selfhost_suite_part14 \
             zed/tests/selfhost_suite_part15 \
             zed/tests/selfhost_bench_suite \
+            zed/tests/pure_zed_gap_closure \
             zed/tests/pure_zed_pre_retire_parity; do
             dir_matched=0
             for suite in "$selfhost_dir"/*.zed; do
@@ -351,7 +359,12 @@ jobs:
             zed/tests/part20_cross_target_and_intrinsics_test.zed \
             zed/tests/part20_lib_prelude_adversarial_audit_test.zed \
             zed/tests/part20_selfhost_fe_audit_test.zed \
-            zed/tests/part21_selfhost_rt_arch_driver_audit_test.zed; do
+            zed/tests/part21_selfhost_rt_arch_driver_audit_test.zed \
+            zed/tests/part22_opt_codegen_soundness_audit_test.zed \
+            zed/tests/part22_cross_fn_fuse_for_scope_test.zed \
+            zed/tests/part22_stage_mix_opt_soundness_audit_test.zed \
+            zed/tests/part22_zir_verify_selfhost_audit_test.zed \
+            zed/tests/cross_fn_zero_ram_fusion_test.zed; do
             "$HOST_ZEDC" check --deny-warnings --dot-assign "$suite"
             "$HOST_ZEDC" test --no-cache --dot-assign "$suite"
             wasi_suites=$((wasi_suites + 1))

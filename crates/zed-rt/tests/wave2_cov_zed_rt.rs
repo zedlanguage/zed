@@ -8,5 +8,7 @@ mod grammar;
 mod grammar_abi;
 #[path = "wave2_cov_zed_rt/persist.rs"]
 mod persist;
+#[path = "wave2_cov_zed_rt/persist_cabi_cov95.rs"]
+mod persist_cabi_cov95;
 #[path = "wave2_cov_zed_rt/rt_compile.rs"]
 mod rt_compile;

@@ -207,7 +207,7 @@ pub(crate) fn eval_store(
     sym_blob: &[u8],
     args: Vec<Value>,
     atoms: BuiltinAtoms,
-    _interner: Option<&Interner>,
+    interner: Option<&Interner>,
 ) -> Value {
     let Some(op) = PersistOpCode::from_u8(op_raw) else {
         return Value::atom(atoms.invalid);
@@ -226,8 +226,11 @@ pub(crate) fn eval_store(
     let Some(reg) = reg_any.downcast_mut::<PersistStoreRegistry>() else {
         return Value::atom(atoms.invalid);
     };
+    let perm_sym = interner
+        .and_then(|i| i.get("permissionDenied"))
+        .unwrap_or(SymId(zed_rt::builtin_atom::PERMISSION_DENIED));
     let out = reg.execute(op, &syms, &rt_args);
-    store_val_to_kernel(&out, &syms, atoms)
+    store_val_to_kernel(&out, &syms, atoms, perm_sym)
 }
 
 fn kernel_to_store_val(val: &Value, none_sym: SymId) -> Option<RtStoreVal> {
@@ -271,7 +274,12 @@ enum StoreToKTask<'a> {
     FinishRecord(Vec<SymId>),
 }
 
-fn store_val_to_kernel(root: &RtStoreVal, syms: &StoreSymTable, atoms: BuiltinAtoms) -> Value {
+fn store_val_to_kernel(
+    root: &RtStoreVal,
+    syms: &StoreSymTable,
+    atoms: BuiltinAtoms,
+    perm_sym: SymId,
+) -> Value {
     let mut work = vec![StoreToKTask::Enter(root)];
     let mut vals: Vec<Value> = Vec::new();
     while let Some(task) = work.pop() {
@@ -287,6 +295,7 @@ fn store_val_to_kernel(root: &RtStoreVal, syms: &StoreSymTable, atoms: BuiltinAt
                     StoreAtomKind::NotFound => atoms.not_found,
                     StoreAtomKind::Collision => atoms.collision,
                     StoreAtomKind::IoError => atoms.io_error,
+                    StoreAtomKind::PermissionDenied => perm_sym,
                     StoreAtomKind::ContractMismatch => SymId(syms.contract_mismatch_sym),
                     StoreAtomKind::Invalid => atoms.invalid,
                     StoreAtomKind::NoneAtom => atoms.none,
@@ -451,7 +460,7 @@ mod tests {
         assert!(r_val.is_some());
         if let Some(rv) = r_val {
             assert!(matches!(
-                store_val_to_kernel(&rv, &syms, atoms),
+                store_val_to_kernel(&rv, &syms, atoms, SymId(11)),
                 Value::Record(_)
             ));
         }
@@ -465,6 +474,7 @@ mod tests {
             (StoreAtomKind::NotFound, atoms.not_found),
             (StoreAtomKind::Collision, atoms.collision),
             (StoreAtomKind::IoError, atoms.io_error),
+            (StoreAtomKind::PermissionDenied, SymId(11)),
             (
                 StoreAtomKind::ContractMismatch,
                 SymId(syms.contract_mismatch_sym),
@@ -473,7 +483,7 @@ mod tests {
             (StoreAtomKind::NoneAtom, atoms.none),
         ] {
             assert_eq!(
-                store_val_to_kernel(&RtStoreVal::Atom(kind), &syms, atoms),
+                store_val_to_kernel(&RtStoreVal::Atom(kind), &syms, atoms, SymId(11)),
                 Value::atom(expect)
             );
         }

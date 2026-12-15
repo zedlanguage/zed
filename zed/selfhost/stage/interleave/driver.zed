@@ -87,6 +87,7 @@ struct UnitDepEdge { src_unit_id: int, dst_unit_id: int }
 ///
 /// Mirrors `InterleaveError`.
 type InterleaveError = #stage(StageError)
+  | #mix(Utf8String)
   | #factWave(FactWaveError)
   | #residualQuery(ResidualQueryError)
   | #waitSccCycle([CycleWitness])

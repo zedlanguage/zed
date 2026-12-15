@@ -46,56 +46,60 @@ pub(super) fn try_deforest_indexable_producer(
     module: &mut ZirModule,
     root: RegionId,
     all_regions: &[RegionId],
+    uses: &FastHashMap<ValueId, u32>,
     prod: ArrayPushProducer,
     pure_funcs: &[bool],
 ) -> bool {
-    let Some(ip) = match_indexable_producer(module, prod, pure_funcs) else {
-        return false;
-    };
-    let Some(reads) = collect_exclusive_len_get_reads(module, all_regions, ip.prod.mid_val) else {
-        return false;
-    };
-    rewrite_indexable_producer(module, root, &ip, &reads).is_some()
+    match_indexable_producer(module, uses, prod, pure_funcs)
+        .and_then(|ip| {
+            let reads = collect_exclusive_len_get_reads(module, all_regions, ip.prod.mid_val)?;
+            rewrite_indexable_producer(module, root, &ip, &reads)
+        })
+        .is_some()
 }
 
 fn match_indexable_producer(
     module: &ZirModule,
+    uses: &FastHashMap<ValueId, u32>,
     prod: ArrayPushProducer,
     pure_funcs: &[bool],
 ) -> Option<IndexableProducer> {
-    if !prod.is_source_free_or_range {
+    if !prod.is_source_free_or_range
+        || module
+            .node_outputs(prod.outer_node)?
+            .iter()
+            .any(|&ov| ov != prod.mid_val && uses.get(&ov).copied().unwrap_or(0) != 0)
+    {
         return None;
     }
     let g = prod.guarded.as_ref()?;
-    let hi_val = module
-        .node_inputs(g.gamma_nid)
-        .and_then(|i| i.first().copied())
-        .and_then(|p| match_gt_zero_bound(module, p))?;
-    let (breg, elem_val) = module.regions.get(prod.prod_body).and_then(|breg| {
-        let push_nid = match breg
-            .results
-            .get(1 + prod.theta_arr_slot)
-            .and_then(|&v| module.values.get(v))
-            .map(|d| d.origin)
+    let hi_val = match module.nodes.get(g.gamma_nid)?.kind {
+        NodeKind::Gamma { branches }
+            if module.gamma_branches(branches) == Some(&[g.br_zero, g.br_run]) =>
         {
-            Some(ValueOrigin::NodeOutput { node, index: 0 }) => node,
-            _ => return None,
-        };
-        module
-            .nodes
-            .get(push_nid)
-            .filter(|n| n.kind == NodeKind::Prim(PrimOp::ArrayPush) && n.region == prod.prod_body)
-            .and_then(|_| module.node_inputs(push_nid))
-            .and_then(|i| i.get(1).copied())
-            .map(|ev| (breg, ev))
-    })?;
+            match_gt_zero_bound(module, *module.node_inputs(g.gamma_nid)?.first()?)?
+        }
+        _ => return None,
+    };
+    let breg = module.regions.get(prod.prod_body)?;
+    let ValueOrigin::NodeOutput { node: pn, index: 0 } = module
+        .values
+        .get(*breg.results.get(1 + prod.theta_arr_slot)?)?
+        .origin
+    else {
+        return None;
+    };
+    let elem_val = module
+        .nodes
+        .get(pn)
+        .filter(|n| n.kind == NodeKind::Prim(PrimOp::ArrayPush) && n.region == prod.prod_body)
+        .and_then(|_| module.node_inputs(pn)?.get(1).copied())?;
     let iv_param = find_counted_iv_slot(module, &prod, g.br_run, g.gamma_nid, hi_val)
         .and_then(|iv_slot| breg.params.get(iv_slot).copied())?;
     let elem_nodes = collect_elem_slice_in_body(
         module,
-        prod.prod_body,
-        elem_val,
-        iv_param,
+        (prod.prod_body, [g.br_zero, g.br_run]),
+        (elem_val, iv_param),
         &breg.params,
         pure_funcs,
     )?;
@@ -222,9 +226,8 @@ fn is_lt_hi(
 
 fn collect_elem_slice_in_body(
     module: &ZirModule,
-    body: RegionId,
-    elem_val: ValueId,
-    iv_param: ValueId,
+    (body, dead_regs): (RegionId, [RegionId; 2]),
+    (elem_val, iv_param): (ValueId, ValueId),
     all_body_params: &[ValueId],
     pure_funcs: &[bool],
 ) -> Option<Vec<NodeId>> {
@@ -240,7 +243,12 @@ fn collect_elem_slice_in_body(
         if !visited_vals.insert(v) {
             continue;
         }
-        if forbidden.contains(&v) {
+        if forbidden.contains(&v)
+            || module
+                .values
+                .get(v)
+                .is_some_and(|d| dead_regs.contains(&d.region))
+        {
             return None;
         }
         if v == iv_param {
@@ -394,17 +402,12 @@ fn rewrite_indexable_producer(
     let prod_rid = ip.prod.region;
     let (z_n, z_v) = emit_const_in(module, prod_rid, ConstVal::Int(Int::from(0)), ZirType::Int);
     let (cmp_n, cmp_v) = emit_binop_in(module, prod_rid, PrimOp::Lt, z_v, ip.hi_val, ZirType::Bool);
-    let br_f = alloc_passthrough_branch(module, &[z_v]);
-    let br_t = alloc_passthrough_branch(module, &[ip.hi_val]);
-    let (len_n, len_outs) = emit_gamma_2way(
-        module,
-        prod_rid,
-        cmp_v,
-        &[],
-        br_f,
-        br_t,
-        &[EdgeFact::typed(ZirType::Int)],
+    let (br_f, br_t) = (
+        alloc_passthrough_branch(module, &[z_v]),
+        alloc_passthrough_branch(module, &[ip.hi_val]),
     );
+    let int_f = [EdgeFact::typed(ZirType::Int)];
+    let (len_n, len_outs) = emit_gamma_2way(module, prod_rid, cmp_v, &[], br_f, br_t, &int_f);
     let len_v = len_outs[0];
     insert_nodes_before(module, prod_rid, ip.prod.outer_node, &[z_n, cmp_n, len_n]);
     let mut subst: FastHashMap<ValueId, ValueId> = FastHashMap::default();
@@ -436,13 +439,15 @@ fn rewrite_indexable_producer(
             }
         }
     }
-    for (rid, dead) in dead_by_reg {
+    for (&rid, dead) in &dead_by_reg {
         if let Some(reg) = module.regions.get_mut(rid) {
             reg.nodes.retain(|n| !dead.contains(n));
         }
-        topo_reorder_region_nodes(module, rid);
     }
     apply_subst_in_region_tree(module, root, &subst);
+    for rid in dead_by_reg.into_keys() {
+        topo_reorder_region_nodes(module, rid);
+    }
     Some(())
 }
 
@@ -464,7 +469,6 @@ fn emit_checked_elem_read(
     let (ge_n, ge_v) = emit_binop_in(module, rid, PrimOp::Ge, idx_val, z_v, ZirType::Bool);
     let (lt_n, lt_v) = emit_binop_in(module, rid, PrimOp::Lt, idx_val, len_v, ZirType::Bool);
     let (inb_n, inb_v) = emit_binop_in(module, rid, PrimOp::And, ge_v, lt_v, ZirType::Bool);
-
     let br_f = alloc_passthrough_branch(module, &[]);
     let mut fb_map = FastHashMap::default();
     let (fb_nodes, fb_res) =
@@ -472,7 +476,6 @@ fn emit_checked_elem_read(
     if let Some(rf) = module.regions.get_mut(br_f) {
         (rf.nodes, rf.results) = (fb_nodes, fb_res);
     }
-
     let br_t = alloc_passthrough_branch(module, &[]);
     let mut elem_map: FastHashMap<ValueId, ValueId> =
         [(ip.iv_param, idx_val)].into_iter().collect();

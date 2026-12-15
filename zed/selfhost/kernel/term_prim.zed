@@ -65,6 +65,7 @@ type Prim = #add
   | #castToF32
   | #castToStr
   | #castF32ToStr
+  | #castFloatFormat
   | #strCodepoints
   | #strSplit
   | #strLower
@@ -208,6 +209,7 @@ prim_debug_name_scalar(prim: Prim) -> Utf8String = match prim {
   #castToF32 -> "CastToF32",
   #castToStr -> "CastToStr",
   #castF32ToStr -> "CastF32ToStr",
+  #castFloatFormat -> "CastFloatFormat",
   #strCodepoints -> "StrCodepoints",
   #strSplit -> "StrSplit",
   #strLower -> "StrLower",
@@ -371,6 +373,7 @@ prim_is_coll_prim(prim: Prim) -> bool = match prim {
   #castToF32 -> true,
   #castToStr -> true,
   #castF32ToStr -> true,
+  #castFloatFormat -> true,
   #strCodepoints -> true,
   #strSplit -> true,
   #strLower -> true,
