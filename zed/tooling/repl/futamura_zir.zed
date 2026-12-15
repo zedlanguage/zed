@@ -70,13 +70,16 @@ struct FzirParityVerdict {
 
 fz_get(v: Vec(int), i: int, fb: int) -> int = v[i] else #outOfBounds -> fb;
 
-local fz_set(v: Vec(int), i: int, val: int) -> Vec(int) = v.set(i, val) else #outOfBounds -> v;
+local FZ_EMPTY_I: Vec(int) = [];
 
-local fz_bump(u: Vec(int), idx: int) -> Vec(int) = if idx < 0 then u else fz_set(
-  u,
-  idx,
-  fz_get(u, idx, 0) + 1,
-);
+local fz_set(v: Vec(int), i: int, val: int) -> Vec(int) = if i >= 0 && i < v.len {
+  v.set(i, val) else #outOfBounds -> FZ_EMPTY_I
+} else { v };
+
+local fz_bump(u: Vec(int), idx: int) -> Vec(int) = if idx < 0 || idx >= u.len { u } else {
+  nv = fz_get(u, idx, 0) + 1;
+  u.set(idx, nv) else #outOfBounds -> FZ_EMPTY_I
+};
 
 local fz_norm_p(v: int) -> int {
   r = v mod 2147483647;

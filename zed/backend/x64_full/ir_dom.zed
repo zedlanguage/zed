@@ -169,11 +169,12 @@ local cfg_dfs_num(nb: int, s0: [int], s1: [int]) -> DfsNum | #invalidIr {
       si_u = stk_i.set(sp - 1, idx + 1) else #outOfBounds -> EMPTY_I;
       if v >= 0 && gi(dfn, v, 1) == 0 {
         nt = timer + 1;
+        du = gi(dfn, u, 1);
         stk_b' = stk_b.set(sp, v) else #outOfBounds -> EMPTY_I;
         stk_i' = si_u.set(sp, 0) else #outOfBounds -> EMPTY_I;
         dfn' = dfn.set(v, nt) else #outOfBounds -> EMPTY_I;
         ver' = ver.set(nt, v) else #outOfBounds -> EMPTY_I;
-        par' = par.set(nt, gi(dfn, u, 1)) else #outOfBounds -> EMPTY_I;
+        par' = par.set(nt, du) else #outOfBounds -> EMPTY_I;
         sp' = sp + 1;
         timer' = nt;
       } else {
