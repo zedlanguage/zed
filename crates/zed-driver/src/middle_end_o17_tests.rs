@@ -262,6 +262,24 @@ fn egraph_fusion_reemits_ddg_after_inlining_unpacking_and_propagates_errors() ->
         .is_err()
     );
 
+    let mut bad_cs = broken(valid.clone())?;
+    bad_cs.cryptosafe_funcs.push(FuncId(0));
+    let mut rc_cs = rc_base.clone();
+    let mut rep_cs = MiddleEndReport::default();
+    assert!(
+        run_egraph_and_fusion_passes(
+            &mut bad_cs,
+            &mut rc_cs,
+            &unit.interner,
+            &schedule,
+            true,
+            &mut rep_cs
+        )
+        .is_err()
+    );
+    assert!(reemit_ddg_and_replan_rc(&mut bad_cs, &mut rc_cs, &unit.interner, false).is_err());
+    assert!(reemit_ddg_and_replan_rc(&mut bad_cs, &mut rc_cs, &unit.interner, true).is_err());
+
     let mut bad2 = broken(valid)?;
     let mut rc2 = rc_base;
     let mut rep2 = MiddleEndReport::default();

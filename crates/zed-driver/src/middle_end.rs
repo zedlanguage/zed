@@ -29,7 +29,7 @@ pub use strategy_driver::{
 pub use guard::unsupported_table;
 use guard::{
     optimize_and_check, run_ad_opt_pass, run_contify_scc_pass, run_reactive_and_stream_passes,
-    run_rec_dp_pass, run_wave_o8_and_loop_nest_passes, validate_cryptosafe_entries,
+    run_rec_dp_pass, run_unsupported_table_path, run_wave_o8_and_loop_nest_passes,
 };
 use zed_intern::Interner;
 use zed_opt::strategy::OptStrategyMode;
@@ -340,6 +340,24 @@ fn validate_and_plan_rc(module: &mut ZirModule) -> Result<ModuleRcPlan, DriverEr
     plan_and_verify_opt_rc(module)
 }
 
+fn reemit_ddg_and_replan_rc(
+    opt: &mut ZirModule,
+    rc: &mut ModuleRcPlan,
+    interner: &Interner,
+    reemit_ddg: bool,
+) -> Result<(), DriverError> {
+    let ddg_res = if reemit_ddg {
+        crate::ddg_emit::emit_module_ddg_ranks(opt, interner).map(|_| ())
+    } else {
+        Ok(())
+    };
+    ddg_res
+        .and_then(|()| validate_and_plan_rc(opt))
+        .map(|new_rc| {
+            *rc = new_rc;
+        })
+}
+
 fn optimize_residual_inner(
     module: &ZirModule,
     interner: &Interner,
@@ -387,6 +405,8 @@ fn optimize_residual_inner(
             allow_rec_transform,
             &mut report,
         )?
+    } else if zed_opt::lower_const_maps_validated(&mut opt, interner).changed() {
+        reemit_ddg_and_replan_rc(&mut opt, &mut rc, interner, false).map(|()| Vec::new())?
     } else {
         Vec::new()
     };
@@ -402,34 +422,6 @@ fn optimize_residual_inner(
         optimized: Some((opt, rc)),
         report,
         egraph_certs,
-    })
-}
-
-fn run_unsupported_table_path(
-    module: &ZirModule,
-    interner: &Interner,
-    table: &'static str,
-    level: MiddleEndLevel,
-    mut report: MiddleEndReport,
-) -> Result<MiddleEndOutput, DriverError> {
-    if table == "cryptosafe_funcs" {
-        validate_cryptosafe_entries(module)?;
-        let fast = validate_cryptosafe_fast_path(host_target_kind())?;
-        report.strategy_digest = fast.strategy_digest;
-        report.codegen_strategy_digest = fast.codegen_strategy_digest;
-        report.proof_unlocks = fast.catalog_unlocks;
-    }
-    report.skipped = Some(table);
-    let has_tier_meta = !module.cpu_tiers.is_empty()
-        || !module.intrinsics.is_empty()
-        || !module.tier_variants.is_empty();
-    if level == MiddleEndLevel::Release && has_tier_meta {
-        vector_par_pass::run_tier_vector_plan_only(module, interner, &mut report)?;
-    }
-    Ok(MiddleEndOutput {
-        optimized: None,
-        report,
-        egraph_certs: Vec::new(),
     })
 }
 
@@ -449,9 +441,12 @@ fn run_egraph_and_fusion_passes(
         report.folded_small_projections += inl.folded_tuple_gets + inl.folded_record_gets;
         needs_rc |= inl.inlined_calls > 0;
     }
-    run_rec_dp_pass(opt, rc, interner, allow_rec_transform, report)?;
-    run_contify_scc_pass(opt, rc, interner, allow_rec_transform, report)?;
-    let fp = apply_fold_plans(opt, Determinism::BitIdentical)?;
+    needs_rc |= zed_opt::lower_const_maps_validated(opt, interner).changed();
+    let fp = run_rec_dp_pass(opt, rc, interner, allow_rec_transform, report)
+        .and_then(|()| run_contify_scc_pass(opt, rc, interner, allow_rec_transform, report))
+        .and_then(|()| {
+            apply_fold_plans(opt, Determinism::BitIdentical).map_err(DriverError::from)
+        })?;
     report.fold_plans = fp.total_plans;
     needs_rc |= fp.changed;
     if needs_rc && !opt.ddg_ranks.is_empty() {
@@ -478,17 +473,17 @@ fn run_egraph_and_fusion_passes(
     });
     needs_rc |= run_reactive_and_stream_passes(opt, rc, interner, report)?;
     needs_rc |= zed_opt::inline_small_leaf_calls(opt).calls_inlined > 0;
+    needs_rc |= zed_opt::lower_const_maps_validated(opt, interner).changed();
     let had_ddg = !opt.ddg_ranks.is_empty();
     needs_rc |= zed_opt::unpack_theta_aggregate_state_validated(opt).slots_unpacked > 0;
     needs_rc |= run_wave_o8_and_loop_nest_passes(opt, report)?;
     report.ml = crate::ml_pass::run_ml_pushdown_planners(opt);
     if needs_rc {
-        if had_ddg || !opt.ddg_ranks.is_empty() {
-            crate::ddg_emit::emit_module_ddg_ranks(opt, interner)?;
-        }
-        *rc = validate_and_plan_rc(opt)?;
+        reemit_ddg_and_replan_rc(opt, rc, interner, had_ddg || !opt.ddg_ranks.is_empty())
+            .map(|()| eg.certs)
+    } else {
+        Ok(eg.certs)
     }
-    Ok(eg.certs)
 }
 
 #[cfg(test)]
