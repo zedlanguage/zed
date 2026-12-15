@@ -134,6 +134,7 @@ fn assert_filter_emit_failures(
             used_param_indices: Vec::new(),
         },
         captured_outer_vals: Vec::new(),
+        may_fail: false,
     };
     assert!(!rewrite_producer_with_consumers(
         &mut m.clone(),
@@ -401,5 +402,35 @@ fn assert_diamond_and_ownership_mutations(
         set_node_input_at(&mut ms, sn, 0, kv);
         assert!(collect_exclusive_consumers(&ms, &regs, &uses, &mk_p(ob), true, &[true]).is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn subtree_may_fail_covers_theta_lambda_default_arm_and_dangling_ids() -> TestRes {
+    let mut b = ModuleBuilder::new();
+    let (_, rb, rps) = b.begin_function(SymId(950), &[pspec(1, f_int())], true, sp())?;
+    let (lb, lps) = b.create_region(RegionKind::Lambda, &[pspec(2, f_int())])?;
+    b.set_region_results(lb, &[lps[0]])?;
+    let _ = b.emit_lambda(rb, lb, 1, 1, &[], EdgeFact::unknown(), sp())?;
+    let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let c1 = c_int(&mut b, eb, 1)?;
+    b.set_region_results(eb, &[c1])?;
+    let (def, _) = b.create_region(RegionKind::ElseHandler, &[pspec(3, EdgeFact::unknown())])?;
+    let (_, div) = b.emit_prim(def, PrimOp::Div, &[rps[0], rps[0]], f_int(), sp())?;
+    b.set_region_results(def, &[div])?;
+    let (_, eout) = b.emit_else_handle(rb, eb, &[], Some(def), &[], &[f_int()], sp())?;
+    b.set_region_results(rb, &[eout[0]])?;
+    let mut m = b.finish();
+    assert!(!super::hoist_parfold::subtree_may_fail(
+        &m,
+        RegionId(999),
+        None,
+        None
+    ));
+    assert!(super::hoist_parfold::subtree_may_fail(&m, rb, None, None));
+    if let Some(reg) = m.regions.get_mut(lb) {
+        reg.nodes.push(NodeId(999));
+    }
+    assert!(super::hoist_parfold::subtree_may_fail(&m, lb, None, None));
     Ok(())
 }
