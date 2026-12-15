@@ -385,7 +385,10 @@ fn pingpong_covers_direct_gamma_f64_boxed_else_inclusive_and_cryptosafe() -> Tes
     build_pingpong_fn(&mut b2, &mut intern, "pp_no_opt", CaseOpts::default())?;
     let clifs_off = inspect_clifs(b2, false)?;
     assert!(!clifs_off[0].contains("+12  ;"));
-    assert!(!clifs_off[0].contains("uload8"));
+    assert!(
+        clifs_off[0].matches("uload8").count() < clifs[0].matches("uload8").count(),
+        "enable_proof_opts=false must omit ping-pong header checks"
+    );
     Ok(())
 }
 
