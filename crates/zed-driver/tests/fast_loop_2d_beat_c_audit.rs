@@ -719,7 +719,7 @@ more_reject_shapes(a: [int], b: [int], n: int[2..=8]) -> int {
   r_tag = loop i {
     initial .row: [f64] = [0.0, 1.0, 2.0, 3.0];
     while i < m;
-    nxt = loop j {
+    _nxt = loop j {
       initial .c: [int] = [i];
       while j < m;
       v = row[j] else #_ -> 0.0;

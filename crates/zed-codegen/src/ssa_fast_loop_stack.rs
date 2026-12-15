@@ -27,7 +27,6 @@ use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin};
 use super::ssa_fast_loop_2d::BoundVal;
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, canonicalize_f64_ssa};
-use crate::match_plan::is_cryptosafe_switch_scope;
 use crate::ssa_flat_vec::{FLAT_CAP_OFF, FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF};
 use crate::ssa_lower::{FuncLowerCtx, lower_region};
 use crate::ssa_o15b_push::{FastPushGuard, detect_simple_induction, resolve_bound_i64};
@@ -180,7 +179,7 @@ fn analyze_stack_1d_theta<M: Module>(
     if !fl.mctx.opt.enabled
         || fl.mctx.ext.active_fuel.is_some()
         || fl.mctx.ext.theta_depth > 0
-        || is_cryptosafe_switch_scope(zir, body)
+        || fl.mctx.ct_rc_scopes.is_cryptosafe_switch(body)
         || body_params.len() < 2
     {
         return None;

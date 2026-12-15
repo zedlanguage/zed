@@ -13,7 +13,6 @@ pub(in crate::ssa_ctrl::ssa_theta_fast_loop) mod matcher;
 use super::inner::{scan_inner_reads, scan_outer_reads};
 use super::{MAX_2D_INNER_NODES, MAX_2D_OUTER_NODES};
 use crate::abi_map::{SsaVal, ValRepr};
-use crate::match_plan::is_cryptosafe_switch_scope;
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_o15b_push::detect_simple_induction;
 pub(crate) use matcher::const_i64_pub;
@@ -83,7 +82,7 @@ pub(super) fn analyze_fast_2d_theta<M: Module>(
     let zir = fl.mctx.zir;
     if !fl.mctx.opt.enabled
         || fl.mctx.ext.active_fuel.is_some()
-        || is_cryptosafe_switch_scope(zir, body)
+        || fl.mctx.ct_rc_scopes.is_cryptosafe_switch(body)
         || body_params.len() < 2
     {
         return None;
