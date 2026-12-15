@@ -429,9 +429,14 @@ fn t05_triples_and_cross_matrix_edge_coverage() -> TestRes {
     let _ = bld(&unit_src, "u.bin", &cfg_pr)?;
     assert!(bld(&p.join("nope.zed"), "x", &cfg_pr).is_err());
     let (no_main, bad_src, main_args_src) = (p.join("nm.zed"), p.join("bad.zed"), p.join("ma.zed"));
+    let main_args_out_src = p.join("ma_out.zed");
     fs::write(&no_main, "helper() -> int = 1;\n")?;
     fs::write(&bad_src, "main() -> int = \"not_an_int\";\n")?;
     fs::write(&main_args_src, "main(m: MainArgs) -> int = m.args.len;\n")?;
+    fs::write(
+        &main_args_out_src,
+        "main(m: MainArgs) -> int { m.stdout <- \"hi\\n\"; 0 }\n",
+    )?;
     assert!(
         bld(&no_main, "nm.bin", &cfg_pr).is_err() && bld(&bad_src, "bad.bin", &cfg_pr).is_err()
     );
@@ -448,7 +453,8 @@ fn t05_triples_and_cross_matrix_edge_coverage() -> TestRes {
         &[],
         &CrossBuildConfig::for_triple(ReleaseTargetTriple::Wasm32Wasi),
     );
-    let _ = bld(&main_args_src, "sub/ma.bin", &cfg_pr)?;
+    assert!(bld(&main_args_src, "sub/ma_dyn.bin", &cfg_pr).is_err());
+    let _ = bld(&main_args_out_src, "sub/ma.bin", &cfg_pr)?;
     let _ = bld(&unit_src, "ue.bin", &cfg_ec)?;
     assert!(parse_explicit_release_triple("native").is_none());
     let sc = BuildEnv::for_triple(ReleaseTargetTriple::X86_64Linux).with_codegen_spec(
