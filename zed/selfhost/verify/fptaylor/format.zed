@@ -5,7 +5,7 @@
 //! `crates/zed-verify/src/fptaylor/fixed.rs` (container sizing) 1-to-1, separated into a leaf module so the
 //! `fptaylor` dependency graph is strictly acyclic.
 
-import num.rat.{Rat, rat_div, rat_is_zero, rat_zero};
+import num.rat.{Rat, rat_div, rat_ge, rat_is_zero, rat_le, rat_neg, rat_sub, rat_zero};
 
 import verify.codec_int.{int_abs, int_bit_len, rat_den_zed, rat_from_zed, rat_new_zed, rat_num_zed, safe_shl};
 
@@ -338,7 +338,7 @@ is_exact_const_in_format(c: Rat, fmt: FpFormat) -> bool {
       if cden != safe_shl(1, k) { false } else {
         cnum = rat_num_zed(c);
         match fmt {
-          #fmtFixed(f) -> fixed_format_is_valid(f) && k <= f.frac_bits,
+          #fmtFixed(f) -> fixed_format_is_valid(f) && k <= f.frac_bits && in_fixed_range(c, f),
           #fmtF16 -> is_exact_binary_float(cnum, k, 11, -14, 15),
           #fmtBf16 -> is_exact_binary_float(cnum, k, 8, -126, 127),
           #fmtF32 -> is_exact_binary_float(cnum, k, 24, -126, 127),
@@ -402,4 +402,16 @@ container_for_bits(bits: int) -> OptIntContainer {
 /// `#some(container)` when [fmt] is valid, otherwise `#none`.
 fixed_container_bits(fmt: FixedFormat) -> OptIntContainer {
   if !fixed_format_is_valid(fmt) { #none } else { container_for_bits(fixed_format_total_bits(fmt)) }
+}
+
+/// Returns `true` when rational [c] lies within the exact representable range of valid [fmt].
+local in_fixed_range(c: Rat, fmt: FixedFormat) -> bool {
+  ulp = rat_inv_pow2(fmt.frac_bits);
+  if fmt.signed {
+    lim = rat_pow2(fmt.int_bits - 1);
+    rat_ge(c, rat_neg(lim)) && rat_le(c, rat_sub(lim, ulp))
+  } else {
+    lim = rat_pow2(fmt.int_bits);
+    rat_ge(c, rat_zero()) && rat_le(c, rat_sub(lim, ulp))
+  }
 }

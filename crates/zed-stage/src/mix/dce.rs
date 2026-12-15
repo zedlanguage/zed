@@ -139,6 +139,15 @@ pub(crate) fn rebuild_live_module_with_rewrites(
     if let Some(err) = c.first_err {
         return Err(err);
     }
+    for tag in &src.intrinsics {
+        c.builder.record_intrinsic(tag.func, tag.id);
+    }
+    for &fid in &src.cryptosafe_funcs {
+        c.builder.record_cryptosafe(fid);
+    }
+    for &fid in &src.memoized_funcs {
+        c.builder.record_memoized(fid);
+    }
     c.builder.copy_ffi_metadata_from(src, Some);
     Ok(c.builder.finish())
 }

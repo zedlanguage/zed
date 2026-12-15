@@ -217,7 +217,7 @@ struct TrickCandidate {
 }
 
 fn evaluate_candidate(ctx: &TrickEvalCtx<'_>, cand: TrickCandidate, out: &mut TrickOutput) {
-    if let Some(reason) = check_security_isolation(&cand, ctx.seeds) {
+    if let Some(reason) = check_security_isolation(&cand, ctx.module, ctx.seeds) {
         push_refusal(out, &cand, reason);
         return;
     }
@@ -304,15 +304,21 @@ const fn check_trick_budget(
     None
 }
 
-fn check_security_isolation(cand: &TrickCandidate, seeds: &BtaSeeds) -> Option<TrickRefusalReason> {
+fn check_security_isolation(
+    cand: &TrickCandidate,
+    module: &ZirModule,
+    seeds: &BtaSeeds,
+) -> Option<TrickRefusalReason> {
     let targets_cs = matches!(
         cand.consumer,
         TrickConsumerKind::ApplyStaticParam { callee: Some(c), .. }
-            if seeds.cryptosafe_funcs.contains(&c)
+            if seeds.cryptosafe_funcs.contains(&c) || module.cryptosafe_funcs.contains(&c)
     );
+    let in_cs =
+        seeds.cryptosafe_funcs.contains(&cand.func) || module.cryptosafe_funcs.contains(&cand.func);
     if cand.vb.is_untrusted {
         Some(TrickRefusalReason::UntrustedTaint)
-    } else if cand.vb.is_secret || seeds.cryptosafe_funcs.contains(&cand.func) || targets_cs {
+    } else if cand.vb.is_secret || in_cs || targets_cs {
         Some(TrickRefusalReason::CryptosafeSecret)
     } else if cand.vb.is_hint || cand.vb.is_proof {
         Some(TrickRefusalReason::HintValue)

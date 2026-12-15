@@ -227,8 +227,12 @@ local eval_f32_prim(op: PrimOp, args: [ConstVal], remaining_mem: int) -> KernelP
   res: ConstVal | #none = if args.len == 1 {
     match args[0] else #outOfBounds -> #unit {
       #f32(f) -> {
-        v = f32_bits_to_f64(canon_f32_to_bits(f));
-        match op { #neg -> round_f32(0.0 - v), #abs -> round_f32(if v < 0.0 then 0.0 - v else v), _ -> #none }
+        bits = canon_f32_to_bits(f);
+        match op {
+          #neg -> #f32(canon_f32_from_bits(bitXor(bits, 0x8000_0000))),
+          #abs -> #f32(canon_f32_from_bits(bitAnd(bits, 0x7FFF_FFFF))),
+          _ -> #none,
+        }
       },
       _ -> #none,
     }

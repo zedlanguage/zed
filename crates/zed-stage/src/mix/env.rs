@@ -355,7 +355,11 @@ impl MixEngine<'_> {
         target_func: Option<FuncId>,
         target_args: &[SpecArg],
     ) -> RootParamProjection {
-        if target_func != Some(fid) || target_args.is_empty() {
+        if target_func != Some(fid)
+            || target_args.is_empty()
+            || self.seeds.cryptosafe_funcs.contains(&fid)
+            || self.src.cryptosafe_funcs.contains(&fid)
+        {
             return RootParamProjection {
                 specs: param_specs_for(self.src, &old_reg.params),
                 param_remap: None,

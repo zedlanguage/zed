@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::contify_scc_preserve::{RegionEquivScratch, verify_region_equiv};
 use thiserror::Error;
 use zed_ds::{DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::{Digest, Domain, FastHashSet, Hasher};
@@ -453,19 +454,12 @@ fn verify_module_preservation(
     after: &ZirModule,
     seen_global: &FastHashSet<FuncId>,
 ) -> Result<(), ContifySccCheckError> {
-    if before.entry != after.entry {
+    if before.entry != after.entry
+        || before.cryptosafe_funcs != after.cryptosafe_funcs
+        || before.memoized_funcs != after.memoized_funcs
+    {
         return Err(ContifySccCheckError::TransitionMismatch {
-            reason: "entry function changed during contify-scc",
-        });
-    }
-    if before.cryptosafe_funcs != after.cryptosafe_funcs {
-        return Err(ContifySccCheckError::TransitionMismatch {
-            reason: "cryptosafe_funcs metadata changed during contify-scc",
-        });
-    }
-    if before.memoized_funcs != after.memoized_funcs {
-        return Err(ContifySccCheckError::TransitionMismatch {
-            reason: "memoized_funcs metadata changed during contify-scc",
+            reason: "module entry or security/memo metadata changed during contify-scc",
         });
     }
     if after.funcs.len() < before.funcs.len() {
@@ -473,6 +467,7 @@ fn verify_module_preservation(
             reason: "functions dropped during contify-scc",
         });
     }
+    let mut scratch = RegionEquivScratch::new(before.values.len());
     for ((fid, bf), (_, af)) in before
         .funcs
         .iter_enumerated()
@@ -491,6 +486,7 @@ fn verify_module_preservation(
                 reason: "non-SCC function signature or export changed during contify-scc",
             });
         }
+        verify_region_equiv(before, after, bf.body, af.body, &mut scratch)?;
     }
     Ok(())
 }

@@ -4,7 +4,6 @@
 //! Mirrors `crates/zed-kernel/src/type_test_dec.rs` 1-to-1.
 //!
 //! Mirrors: crates/zed-kernel/src/type_test_dec.rs
-
 import kernel.coll_store.{CollStore, coll_store_pbytes_root, coll_store_pvec_root};
 
 import kernel.family.{FamilyArena, family_get};
@@ -13,7 +12,9 @@ import kernel.interval_set.{kernel_intervals_contains};
 
 import kernel.pmap.{pmap_to_entries};
 
-import kernel.value.{surface_eq};
+import kernel.type_test_dag.{has_magic_prefix, int_set_ivs_valid, is_acyclic_dag, record_field_syms_unique};
+
+import kernel.value_ord_traits.{val_eq};
 
 import kernel.value_types.{ClosedI64, FamilyEntry, ValArena, ValId, val_get};
 
@@ -40,18 +41,7 @@ kernel_type_test_magic() -> [int] = [90, 69, 68, 84, 89, 1, 0, 0];
 ///
 /// ## Returns
 /// `bool` result.
-has_type_test_magic(raw: [int]) -> bool {
-  magic = kernel_type_test_magic();
-  if raw.len < 8 { false } else {
-    loop i {
-      initial .ok = true;
-      while ok && i < 8;
-      if (raw[i] else #outOfBounds -> -1) != (magic[i] else #outOfBounds -> -2) {
-        ok' = false;
-      };
-    }.ok
-  }
-}
+has_type_test_magic(raw: [int]) -> bool = has_magic_prefix(raw, kernel_type_test_magic());
 
 /// Decoded field entry `(sym_raw, pred_node)` of a `Record` type-test node.
 ///
@@ -103,13 +93,6 @@ type KTypeNode = #carrier(code: int)
 struct KTypeSpec { negated: bool, root: int, nodes: [KTypeNode] }
 
 /// Reads one unsigned byte at `b[c]`, returning `(val, c + 1)` or [#none].
-///
-/// ## Params
-/// - [b]: `[int]`.
-/// - [c]: `int`.
-///
-/// ## Returns
-/// `(int, int)`, or [#none] when absent.
 local read_u8(b: [int], c: int) -> (int, int) | #none = if c < 0 || c >= b.len { #none } else {
   (bitAnd(b[c] else #outOfBounds -> 0, 0xFF), c + 1)
 };
@@ -195,7 +178,7 @@ local decode_int_set(b: [int], c: int) -> (KTypeNode, int) | #none = match read_
         },
       };
     };
-    if st.ok then (#intSet(ivs: st.ivs), st.cur) else #none
+    if st.ok && int_set_ivs_valid(st.ivs) then (#intSet(ivs: st.ivs), st.cur) else #none
   },
 };
 
@@ -225,7 +208,14 @@ local decode_record(b: [int], c: int, count: int) -> (KTypeNode, int) | #none = 
           },
         };
       };
-      if st.ok then (#record(fields: st.fs, open: open_b != 0), st.cur) else #none
+      if st.ok
+        && record_field_syms_unique(
+          loop j {
+            initial .ss: [int] = [];
+            while j < st.fs.len;
+            ss' = ss.push((st.fs[j] else #outOfBounds -> KRecordField(sym_raw: -1, pred_node: 0)).sym_raw);
+          }.ss,
+        ) then (#record(fields: st.fs, open: open_b != 0), st.cur) else #none
     },
   },
 };
@@ -335,7 +325,9 @@ decode_type_spec(bytes: [int]) -> KTypeSpec | #none = if bytes.len < 17 || !has_
             },
           };
         };
-        if st.ok && st.cur == bytes.len then KTypeSpec(negated:, root:, nodes: st.nodes) else #none
+        if st.ok && st.cur == bytes.len && is_acyclic_dag(type_nodes_adj(st.nodes), root) {
+          KTypeSpec(negated:, root:, nodes: st.nodes)
+        } else { #none }
       },
     },
   }
@@ -348,7 +340,7 @@ local all_entries_self_eq(va: ValArena, entries: [FamilyEntry]) -> bool {
     initial .ok = true;
     while ok && i < entries.len;
     e = entries[i] else #outOfBounds -> df;
-    if !surface_eq(va, e.key, e.val) {
+    if !val_eq(va, e.key, e.val) {
       ok' = false;
     };
   }.ok
@@ -484,3 +476,25 @@ matches_float_bound(
   },
   _ -> false,
 };
+
+/// Internal helper.
+local type_nodes_adj(nodes: [KTypeNode]) -> [[int]] = loop i {
+  initial .out: [[int]] = [];
+  while i < nodes.len;
+  ek: [int] = [];
+  kids: [int] = match nodes[i] else #outOfBounds -> #carrier(code: 0) {
+    #atomPayload(_, p) -> [p],
+    #tuple(xs) -> xs,
+    #record(fs, _) -> loop j {
+      initial .ps: [int] = [];
+      while j < fs.len;
+      ps' = ps.push((fs[j] else #outOfBounds -> KRecordField(sym_raw: 0, pred_node: -1)).pred_node);
+    }.ps,
+    #array(e) -> [e],
+    #union(xs) -> xs,
+    #inter(xs) -> xs,
+    #not(x) -> [x],
+    _ -> ek,
+  };
+  out' = out.push(kids);
+}.out;

@@ -313,6 +313,18 @@ verify_cancellable_arms(m: ZirModule, nid: NodeId, branches: [RegionId]) -> #ok 
                       spec_arm_err(nid, branch, inner, "external effect or indirect call in cancellable arm"),
                     );
                   },
+                  #prim(op) -> {
+                    if is_forbidden_cancellable_prim(op) {
+                      ne' = #err(
+                        spec_arm_err(
+                          nid,
+                          branch,
+                          inner,
+                          "impure or callback-bearing prim in cancellable arm",
+                        ),
+                      );
+                    };
+                  },
                   #apply(#direct(fid)) -> {
                     if fid >= 0 && fid < m.funcs.len {
                       f = m.funcs[fid] else #outOfBounds -> def_func();
@@ -335,3 +347,30 @@ verify_cancellable_arms(m: ZirModule, nid: NodeId, branches: [RegionId]) -> #ok 
     err' = res.e;
   }.err
 }
+
+/// Returns `true` when [op] mutates state, runs external runtime/store/codec hooks, or invokes callbacks.
+local is_forbidden_cancellable_prim(op: zir.ir_ops.PrimOp) -> bool = match op {
+  #boxAllocZeroed -> true,
+  #writeHoleSlot -> true,
+  #storeOp -> true,
+  #rtCompile -> true,
+  #dbspApply -> true,
+  #codecApply -> true,
+  #grammarParse -> true,
+  #grammarSerialize -> true,
+  #grammarParseRecover -> true,
+  #reindex -> true,
+  #group -> true,
+  #discard -> true,
+  #classes -> true,
+  #seqSliceByKey -> true,
+  #seqSort -> true,
+  #seqChunkBy -> true,
+  #prefixScan -> true,
+  #join3 -> true,
+  #joinDiff -> true,
+  #joinNWay -> true,
+  #collPatch -> true,
+  #parFold -> true,
+  _ -> false,
+};

@@ -296,8 +296,15 @@ fn codec_bin_text_workspan_intrinsic_ffi_meta_and_ir_helpers() -> Res {
             fail_atom: u32::MAX,
         }),
     };
+    let (fid2, r2, p2) = mb.begin_function(
+        interner.intern("c_ext2_fn"),
+        &[ParamSpec::new(EdgeFact::typed(ZirType::Int))],
+        false,
+        sp,
+    )?;
+    mb.set_region_results(r2, &[p2[0]])?;
     let imp_b = ZirForeignImport {
-        func: fid,
+        func: fid2,
         library: "m".to_owned(),
         symbol: "c_ext2".to_owned(),
         isolated: true,
