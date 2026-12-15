@@ -59,7 +59,7 @@ import lower_ops.{emit_epilogue_ex, emit_load_vreg, emit_mov_imm64, emit_store_v
 
 import regalloc.{RegAllocResult};
 
-local BYTE_MASK: int = 255;
+local BYTE_MASK = 255;
 
 /// Lowers `IR_WIPE` by zeroing the target secret register or spill slot plus scratch registers.
 ///

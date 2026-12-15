@@ -113,37 +113,37 @@ emit_suite_macho64() -> [int] {
   )
 }
 
-local SUITE_WL_ABS_DIFF: int = 0;
+local SUITE_WL_ABS_DIFF = 0;
 
-local SUITE_WL_FACT: int = 1;
+local SUITE_WL_FACT = 1;
 
-local SUITE_WL_FIB: int = 2;
+local SUITE_WL_FIB = 2;
 
-local SUITE_WL_CYCLE_SWAP: int = 3;
+local SUITE_WL_CYCLE_SWAP = 3;
 
-local SUITE_WL_F64_HYPOT: int = 4;
+local SUITE_WL_F64_HYPOT = 4;
 
-local SUITE_WL_TAIL_FACT: int = 5;
+local SUITE_WL_TAIL_FACT = 5;
 
-local SUITE_WL_RODATA_SWITCH: int = 6;
+local SUITE_WL_RODATA_SWITCH = 6;
 
-local SUITE_WL_CT_SELECT: int = 7;
+local SUITE_WL_CT_SELECT = 7;
 
-local SUITE_WL_GUARDED_SDIV: int = 8;
+local SUITE_WL_GUARDED_SDIV = 8;
 
-local SUITE_WL_INTRINSICS: int = 9;
+local SUITE_WL_INTRINSICS = 9;
 
-local SUITE_WL_SUM10: int = 10;
+local SUITE_WL_SUM10 = 10;
 
-local SUITE_WL_RC_WORD: int = 11;
+local SUITE_WL_RC_WORD = 11;
 
-local SUITE_WL_ADV_DEAD_PHI: int = 12;
+local SUITE_WL_ADV_DEAD_PHI = 12;
 
-local SUITE_WL_ADV_WORD_PAIR: int = 13;
+local SUITE_WL_ADV_WORD_PAIR = 13;
 
-local SUITE_WL_ADV_FRAME512: int = 14;
+local SUITE_WL_ADV_FRAME512 = 14;
 
-local SUITE_WL_ADV_CS_TAIL2: int = 15;
+local SUITE_WL_ADV_CS_TAIL2 = 15;
 
 /// Compiles workload [id] (`0..=11`) and returns `[hdr0, code_len, rodata_len, ...code, ...rodata]`.
 ///

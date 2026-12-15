@@ -1,6 +1,51 @@
 //! Single-pass `$O(N)` WebAssembly 2.0 + SIMD128 + WasmGC + Bulk-Memory + Tail-Call function-body stack &
 //! type-polymorphism verifier (`PortCaps = []`).
 
+import consts.{
+  WASM_BLOCK_VOID,
+  WASM_FRAME_ELSE,
+  WASM_FRAME_FUNC,
+  WASM_FRAME_IF,
+  WASM_FRAME_LOOP,
+  WASM_OP_BLOCK,
+  WASM_OP_BR,
+  WASM_OP_BR_IF,
+  WASM_OP_BR_TABLE,
+  WASM_OP_CALL,
+  WASM_OP_CALL_INDIRECT,
+  WASM_OP_DROP,
+  WASM_OP_ELSE,
+  WASM_OP_END,
+  WASM_OP_F32_CONST,
+  WASM_OP_GLOBAL_GET,
+  WASM_OP_GLOBAL_SET,
+  WASM_OP_I32_CONST,
+  WASM_OP_I32_STORE,
+  WASM_OP_I64_CONST,
+  WASM_OP_IF,
+  WASM_OP_LOCAL_GET,
+  WASM_OP_LOCAL_TEE,
+  WASM_OP_LOOP,
+  WASM_OP_MEMORY_GROW,
+  WASM_OP_MEMORY_SIZE,
+  WASM_OP_NOP,
+  WASM_OP_PREFIX_GC,
+  WASM_OP_PREFIX_MISC,
+  WASM_OP_PREFIX_SIMD,
+  WASM_OP_RETURN,
+  WASM_OP_RETURN_CALL,
+  WASM_OP_SELECT,
+  WASM_OP_UNREACHABLE,
+  WASM_TY_KIND_FUNC,
+  WASM_VAL_F32,
+  WASM_VAL_F64,
+  WASM_VAL_FUNCREF,
+  WASM_VAL_I32,
+  WASM_VAL_I64,
+};
+
+import opcodes_ext.{wasm_is_block_valtype};
+
 import leb128.{decode_sleb32, decode_sleb64, get_byte, set_byte};
 
 import validate_body_ext.{
@@ -15,7 +60,6 @@ import validate_body_ext.{
   step_gc_op,
   step_numeric_op,
   step_simd_op,
-  ty_compat,
 };
 
 import validate_mod_types.{
@@ -29,6 +73,7 @@ import validate_mod_types.{
   ty_count,
   ty_fld,
   ty_kind,
+  valtype_compat,
   valtype_in_bounds,
 };
 
@@ -43,11 +88,11 @@ local push_frame(st: BodySt, kind: int, res: int) -> BodySt = if !st.ok { st } e
 
 local label_ty_at(st: BodySt, depth: int) -> int {
   tf = st.fd - depth;
-  if get_byte(st.fk, tf, 0) == 2 then 64 else get_byte(st.fr, tf, 64)
+  if get_byte(st.fk, tf, 0) == WASM_FRAME_LOOP then WASM_BLOCK_VOID else get_byte(st.fr, tf, WASM_BLOCK_VOID)
 }
 
 local step_call_sig(st: BodySt, ti: int, is_tail: bool, fn_ty_idx: int, m: WasmModMeta) -> BodySt {
-  if !st.ok || ti < 0 || ti >= ty_count(m) || ty_kind(m, ti) != 0 { fail_body(st) } else {
+  if !st.ok || ti < 0 || ti >= ty_count(m) || ty_kind(m, ti) != WASM_TY_KIND_FUNC { fail_body(st) } else {
     po = ty_fld(m, ti, 1, 0);
     pl = ty_fld(m, ti, 2, 0);
     ro = ty_fld(m, ti, 3, 0);
@@ -64,7 +109,7 @@ local step_call_sig(st: BodySt, ti: int, is_tail: bool, fn_ty_idx: int, m: WasmM
         && loop k {
           initial .eq = true;
           while k < rl && eq;
-          if !ty_compat(get_byte(m.ty_pool, ro + k, 0), get_byte(m.ty_pool, c_ro + k, 0), m) {
+          if !valtype_compat(get_byte(m.ty_pool, ro + k, 0), get_byte(m.ty_pool, c_ro + k, 0), m) {
             eq' = false;
           };
         }.eq;
@@ -73,7 +118,7 @@ local step_call_sig(st: BodySt, ti: int, is_tail: bool, fn_ty_idx: int, m: WasmM
       loop k {
         initial .cur = s1;
         while k < rl && cur.ok;
-        cur' = push_ty(cur, get_byte(m.ty_pool, ro + k, 64));
+        cur' = push_ty(cur, get_byte(m.ty_pool, ro + k, WASM_BLOCK_VOID));
       }.cur
     }
   }
@@ -105,7 +150,7 @@ local step_br_table(bytes: [int], p: int, end: int, st: BodySt, m: WasmModMeta) 
     if dpk < 0 || pk_val(dpk) > st.fd { fail_body(st) } else {
       def_lt = label_ty_at(st, pk_val(dpk));
       if ts.first_lt >= 0 && ts.first_lt != def_lt { fail_body(st) } else {
-        s1 = pop_ty(set_pos(st, pk_pos(dpk)), 127, m)[0];
+        s1 = pop_ty(set_pos(st, pk_pos(dpk)), WASM_VAL_I32, m)[0];
         mark_unr(pop_ty(s1, def_lt, m)[0])
       }
     }
@@ -121,44 +166,44 @@ local step_ctrl_op(
   fn_ty_idx: int,
   m: WasmModMeta,
 ) -> BodySt {
-  if op == 0 { mark_unr(set_pos(st, p)) } else if op == 1 { set_pos(st, p) } else if op == 2
-    || op == 3
-    || op == 4 {
+  if op == WASM_OP_UNREACHABLE { mark_unr(set_pos(st, p)) } else if op == WASM_OP_NOP {
+    set_pos(st, p)
+  } else if op == WASM_OP_BLOCK || op == WASM_OP_LOOP || op == WASM_OP_IF {
     bt = if p < end then get_byte(bytes, p, -1) else -1;
-    if !(bt == 64 || bt >= 123 && bt <= 127) { fail_body(st) } else {
-      s0 = if op == 4 then pop_ty(set_pos(st, p + 1), 127, m)[0] else set_pos(st, p + 1);
+    if !wasm_is_block_valtype(bt) { fail_body(st) } else {
+      s0 = if op == WASM_OP_IF then pop_ty(set_pos(st, p + 1), WASM_VAL_I32, m)[0] else set_pos(st, p + 1);
       push_frame(s0, op - 1, bt)
     }
-  } else if op == 5 {
-    if st.fd <= 0 || get_byte(st.fk, st.fd, 0) != 3 { fail_body(st) } else {
-      s1 = pop_ty(set_pos(st, p), get_byte(st.fr, st.fd, 64), m)[0];
+  } else if op == WASM_OP_ELSE {
+    if st.fd <= 0 || get_byte(st.fk, st.fd, 0) != WASM_FRAME_IF { fail_body(st) } else {
+      s1 = pop_ty(set_pos(st, p), get_byte(st.fr, st.fd, WASM_BLOCK_VOID), m)[0];
       if !s1.ok || s1.sp != get_byte(s1.fh, s1.fd, -1) { fail_body(s1) } else {
         s1 with {
-          fk = set_byte(s1.fk, s1.fd, 4),
+          fk = set_byte(s1.fk, s1.fd, WASM_FRAME_ELSE),
           fu = set_byte(s1.fu, s1.fd, 0),
           sp = get_byte(s1.fh, s1.fd, 0),
         }
       }
     }
-  } else if op == 11 {
-    res = get_byte(st.fr, st.fd, 64);
-    if get_byte(st.fk, st.fd, 0) == 3 && res != 64 { fail_body(st) } else {
+  } else if op == WASM_OP_END {
+    res = get_byte(st.fr, st.fd, WASM_BLOCK_VOID);
+    if get_byte(st.fk, st.fd, 0) == WASM_FRAME_IF && res != WASM_BLOCK_VOID { fail_body(st) } else {
       s1 = pop_ty(set_pos(st, p), res, m)[0];
       if !s1.ok || s1.sp != get_byte(s1.fh, s1.fd, -1) { fail_body(s1) } else if s1.fd == 0 {
         s1 with { fd = -1 }
       } else { push_ty(s1 with { fd = s1.fd - 1 }, res) }
     }
-  } else if op == 12 || op == 13 {
+  } else if op == WASM_OP_BR || op == WASM_OP_BR_IF {
     bpk = read_u32_pk(bytes, p, end);
     if bpk < 0 || pk_val(bpk) > st.fd { fail_body(st) } else {
       lt = label_ty_at(st, pk_val(bpk));
       s0 = set_pos(st, pk_pos(bpk));
-      if op == 12 { mark_unr(pop_ty(s0, lt, m)[0]) } else {
-        s1 = pop_ty(s0, 127, m)[0];
+      if op == WASM_OP_BR { mark_unr(pop_ty(s0, lt, m)[0]) } else {
+        s1 = pop_ty(s0, WASM_VAL_I32, m)[0];
         push_ty(pop_ty(s1, lt, m)[0], lt)
       }
     }
-  } else if op == 14 { step_br_table(bytes, p, end, st, m) } else if op == 15 {
+  } else if op == WASM_OP_BR_TABLE { step_br_table(bytes, p, end, st, m) } else if op == WASM_OP_RETURN {
     ro = ty_fld(m, fn_ty_idx, 3, 0);
     rl = ty_fld(m, fn_ty_idx, 4, 0);
     s1 = loop k {
@@ -167,26 +212,34 @@ local step_ctrl_op(
       cur' = pop_ty(cur, get_byte(m.ty_pool, ro + rl - 1 - k, 0), m)[0];
     }.cur;
     mark_unr(s1)
-  } else if op >= 16 && op <= 18 {
+  } else if op >= WASM_OP_CALL && op <= WASM_OP_RETURN_CALL {
     pk1 = read_u32_pk(bytes, p, end);
-    if pk1 < 0 { fail_body(st) } else if op == 17 {
+    if pk1 < 0 { fail_body(st) } else if op == WASM_OP_CALL_INDIRECT {
       bpk = read_u32_pk(bytes, pk_pos(pk1), end);
-      tbl_ok = bpk >= 0 && pk_val(bpk) < m.tbl_tys.len && get_byte(m.tbl_tys, pk_val(bpk), -1) == 112;
+      tbl_ok = bpk >= 0
+        && pk_val(bpk) < m.tbl_tys.len
+        && get_byte(m.tbl_tys, pk_val(bpk), -1) == WASM_VAL_FUNCREF;
       if !tbl_ok { fail_body(st) } else {
-        step_call_sig(pop_ty(set_pos(st, pk_pos(bpk)), 127, m)[0], pk_val(pk1), false, fn_ty_idx, m)
+        step_call_sig(pop_ty(set_pos(st, pk_pos(bpk)), WASM_VAL_I32, m)[0], pk_val(pk1), false, fn_ty_idx, m)
       }
     } else if pk_val(pk1) >= m.fn_ty.len { fail_body(st) } else {
-      step_call_sig(set_pos(st, pk_pos(pk1)), get_byte(m.fn_ty, pk_val(pk1), -1), op == 18, fn_ty_idx, m)
+      step_call_sig(
+        set_pos(st, pk_pos(pk1)),
+        get_byte(m.fn_ty, pk_val(pk1), -1),
+        op == WASM_OP_RETURN_CALL,
+        fn_ty_idx,
+        m,
+      )
     }
   } else { fail_body(st) }
 }
 
 /// Returns packed `max_align + val_type * 8 + is_store * 2048` for linear memory opcodes (`0x28..=0x3E`).
 local mem_op_pack(op: int) -> int {
-  st_b = if op >= 54 then 2048 else 0;
-  vt = if op is int[40, 44..=47, 54, 58..=59] { 127 } else if op is int[42, 56] {
-    125
-  } else if op is int[43, 57] { 124 } else { 126 };
+  st_b = if op >= WASM_OP_I32_STORE then 2048 else 0;
+  vt = if op is int[40, 44..=47, 54, 58..=59] { WASM_VAL_I32 } else if op is int[42, 56] {
+    WASM_VAL_F32
+  } else if op is int[43, 57] { WASM_VAL_F64 } else { WASM_VAL_I64 };
   ma = if op is int[41, 43, 55, 57] { 3 } else if op is int[40, 42, 52..=54, 56, 62] {
     2
   } else if op is int[46..=47, 50..=51, 59, 61] { 1 } else { 0 };
@@ -203,8 +256,8 @@ local step_var_mem_const(
   locals: [int],
   m: WasmModMeta,
 ) -> BodySt {
-  if op == 26 { pop_ty(set_pos(st, p), 0, m)[0] } else if op == 27 {
-    s1 = pop_ty(set_pos(st, p), 127, m)[0];
+  if op == WASM_OP_DROP { pop_ty(set_pos(st, p), 0, m)[0] } else if op == WASM_OP_SELECT {
+    s1 = pop_ty(set_pos(st, p), WASM_VAL_I32, m)[0];
     (s2, t2) = pop_ty(s1, 0, m);
     (s3, t1) = pop_ty(s2, 0, m);
     t1_num = t1 is int[0, 123..=127];
@@ -217,20 +270,19 @@ local step_var_mem_const(
     if lpk < 0 || pk_val(lpk) >= locals.len { fail_body(st) } else {
       lt = get_byte(locals, pk_val(lpk), 0);
       s0 = set_pos(st, pk_pos(lpk));
-      if op == 32 { push_ty(s0, lt) } else {
+      if op == WASM_OP_LOCAL_GET { push_ty(s0, lt) } else {
         s1 = pop_ty(s0, lt, m)[0];
-        if op == 34 then push_ty(s1, lt) else s1
+        if op == WASM_OP_LOCAL_TEE then push_ty(s1, lt) else s1
       }
     }
-  } else if op == 35 || op == 36 {
+  } else if op == WASM_OP_GLOBAL_GET || op == WASM_OP_GLOBAL_SET {
     gpk = read_u32_pk(bytes, p, end);
     if gpk < 0 || pk_val(gpk) >= glob_count(m) { fail_body(st) } else {
       gi = pk_val(gpk);
       gt = get_byte(m.globs, gi * 2, 0);
       s0 = set_pos(st, pk_pos(gpk));
-      if op == 35 { push_ty(s0, gt) } else if bitAnd(get_byte(m.globs, gi * 2 + 1, 0), 1) != 1 {
-        fail_body(s0)
-      } else { pop_ty(s0, gt, m)[0] }
+      if op == WASM_OP_GLOBAL_GET { push_ty(s0, gt) } else if bitAnd(get_byte(m.globs, gi * 2 + 1, 0), 1)
+        != 1 { fail_body(s0) } else { pop_ty(s0, gt, m)[0] }
     }
   } else if op is int[40..=62] {
     pk = mem_op_pack(op);
@@ -238,20 +290,27 @@ local step_var_mem_const(
     vt = bitAnd(shr(pk, 3), 255);
     is_st = pk >= 2048;
     np = check_memarg(bytes, p, end, ma, m);
-    if np < 0 { fail_body(st) } else if is_st { pop_ty(pop_ty(set_pos(st, np), vt, m)[0], 127, m)[0] } else {
-      push_ty(pop_ty(set_pos(st, np), 127, m)[0], vt)
-    }
-  } else if op == 63 || op == 64 {
+    if np < 0 { fail_body(st) } else if is_st {
+      pop_ty(pop_ty(set_pos(st, np), vt, m)[0], WASM_VAL_I32, m)[0]
+    } else { push_ty(pop_ty(set_pos(st, np), WASM_VAL_I32, m)[0], vt) }
+  } else if op == WASM_OP_MEMORY_SIZE || op == WASM_OP_MEMORY_GROW {
     if p >= end || get_byte(bytes, p, -1) != 0 || m.mem_cnt == 0 { fail_body(st) } else {
-      s0 = if op == 64 then pop_ty(set_pos(st, p + 1), 127, m)[0] else set_pos(st, p + 1);
-      push_ty(s0, 127)
+      s0 = if op == WASM_OP_MEMORY_GROW then pop_ty(set_pos(st, p + 1), WASM_VAL_I32, m)[0] else set_pos(
+        st,
+        p + 1,
+      );
+      push_ty(s0, WASM_VAL_I32)
     }
   } else if op is int[65..=68] {
-    np = if op == 65 { match decode_sleb32(bytes, p) { #lebDecodeError -> -1, d -> d.next_pos } } else if op
-      == 66 { match decode_sleb64(bytes, p) { #lebDecodeError -> -1, d -> d.next_pos } } else {
-      p + (if op == 67 then 4 else 8)
-    };
-    if np < 0 || np > end then fail_body(st) else push_ty(set_pos(st, np), 127 - (op - 65))
+    np = if op == WASM_OP_I32_CONST {
+      match decode_sleb32(bytes, p) { #lebDecodeError -> -1, d -> d.next_pos }
+    } else if op == WASM_OP_I64_CONST {
+      match decode_sleb64(bytes, p) { #lebDecodeError -> -1, d -> d.next_pos }
+    } else { p + (if op == WASM_OP_F32_CONST then 4 else 8) };
+    if np < 0 || np > end then fail_body(st) else push_ty(
+      set_pos(st, np),
+      WASM_VAL_I32 - (op - WASM_OP_I32_CONST),
+    )
   } else { fail_body(st) }
 }
 
@@ -298,8 +357,22 @@ local verify_one_body(bytes: [int], body_start: int, body_end: int, fn_ty_idx: i
   (locals, code_p) = build_func_locals(bytes, body_start, body_end, fn_ty_idx, m);
   rl = ty_fld(m, fn_ty_idx, 4, 0);
   if code_p < 0 || rl > 1 { false } else {
-    fn_res = if rl == 0 then 64 else get_byte(m.ty_pool, ty_fld(m, fn_ty_idx, 3, 0), 64);
-    st0 = BodySt(ok: true, pos: code_p, stk: [], sp: 0, fk: [0], fr: [fn_res], fh: [0], fu: [0], fd: 0);
+    fn_res = if rl == 0 then WASM_BLOCK_VOID else get_byte(
+      m.ty_pool,
+      ty_fld(m, fn_ty_idx, 3, 0),
+      WASM_BLOCK_VOID,
+    );
+    st0 = BodySt(
+      ok: true,
+      pos: code_p,
+      stk: [],
+      sp: 0,
+      fk: [WASM_FRAME_FUNC],
+      fr: [fn_res],
+      fh: [0],
+      fu: [0],
+      fd: 0,
+    );
     fin = loop {
       initial .st = st0;
       while st.ok && st.pos < body_end && st.fd >= 0;
@@ -309,16 +382,16 @@ local verify_one_body(bytes: [int], body_start: int, body_end: int, fn_ty_idx: i
         (is int[0..=18]) -> step_ctrl_op(bytes, op, p, body_end, st, fn_ty_idx, m),
         (is int[26..=68]) -> step_var_mem_const(bytes, op, p, body_end, st, locals, m),
         (is int[69..=196]) -> step_numeric_op(set_pos(st, p), op, m),
-        251 -> step_gc_op(bytes, p, body_end, st, m),
-        252 -> step_bulk_mem_op(bytes, p, body_end, st, m),
-        253 -> step_simd_op(bytes, p, body_end, st, m),
-        _ -> fail_body(st),
+        _ -> if op == WASM_OP_PREFIX_GC { step_gc_op(bytes, p, body_end, st, m) } else if op
+          == WASM_OP_PREFIX_MISC { step_bulk_mem_op(bytes, p, body_end, st, m) } else if op
+          == WASM_OP_PREFIX_SIMD { step_simd_op(bytes, p, body_end, st, m) } else { fail_body(st) },
       };
     }.st;
     fin.ok && fin.fd == -1 && fin.pos == body_end
   }
 }
 
+/// Validates every function body in the Code section of [bytes] against parsed metadata [m].
 verify_all_code_bodies(bytes: [int], m: WasmModMeta) -> bool = if m.code_cnt == 0 {
   m.code_start < 0 || m.code_start == m.code_end
 } else if m.code_start < 0 || m.code_end < m.code_start { false } else {

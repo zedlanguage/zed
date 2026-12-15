@@ -93,11 +93,11 @@ import isa_tiers.{cond_eq, cond_gt, cond_le, cond_lt, cond_mi, cond_ne};
 
 import regalloc.{RegAllocResult};
 
-local A64_SIGN_BIT_HI16: int = 32768;
+local A64_SIGN_BIT_HI16 = 32768;
 
-local DIV_GUARD_SKIP_ZERO: int = 12;
+local DIV_GUARD_SKIP_ZERO = 12;
 
-local DIV_GUARD_SKIP_OVF: int = 24;
+local DIV_GUARD_SKIP_OVF = 24;
 
 local ew(ws: [int], inst: ArmInst) -> [int] = ws.push(encode_inst(inst));
 
