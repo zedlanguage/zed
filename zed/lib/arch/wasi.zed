@@ -24,7 +24,7 @@ wasi_fs_confinement() -> PathConfinementPolicy = PathConfinementPolicy(
 );
 
 /// Validates a relative path against a WASI preopened directory FD (`preopen_fd >= 3`), rejecting absolute
-/// paths, `..` escapes, symlinks, and embedded NUL bytes.
+/// paths, `..` escapes, symlinks, backslashes (`\`), and embedded NUL bytes.
 wasi_check_preopen_path(preopen_fd: int, rel_bytes: [int], has_symlink_hop: bool) -> #ok
   | #symlinkEscape
   | #pathTraversal
@@ -34,11 +34,11 @@ wasi_check_preopen_path(preopen_fd: int, rel_bytes: [int], has_symlink_hop: bool
     else #outOfBounds -> 0)
     == 47 { #pathTraversal } else if has_symlink_hop { #symlinkEscape } else {
     st = loop i {
-      initial .bad_nul = false;
+      initial .bad_ch = false;
       initial .bad_dd = false;
-      while i < n && !bad_nul && !bad_dd;
+      while i < n && !bad_ch && !bad_dd;
       b = rel_bytes[i] else #outOfBounds -> 0;
-      bad_nul' = b == 0;
+      bad_ch' = b == 0 || b == 92;
       prev_sep = i == 0 || (rel_bytes[i - 1] else #outOfBounds -> 0) == 47;
       next_sep = i + 2 == n || (rel_bytes[i + 2] else #outOfBounds -> 0) == 47;
       bad_dd' = prev_sep
@@ -47,7 +47,7 @@ wasi_check_preopen_path(preopen_fd: int, rel_bytes: [int], has_symlink_hop: bool
         && (rel_bytes[i + 1] else #outOfBounds -> 0) == 46
         && next_sep;
     };
-    if st.bad_nul { #invalidPath } else if st.bad_dd { #pathTraversal } else { #ok }
+    if st.bad_ch { #invalidPath } else if st.bad_dd { #pathTraversal } else { #ok }
   }
 }
 

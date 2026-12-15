@@ -233,6 +233,8 @@ pub struct GenTable {
     pub(crate) active_loops: Vec<ActiveLoopCtx>,
     /// Pending iterative continuation frames keyed by `check_expr_iter`'s `work.len()`.
     pub(crate) frames: Vec<GenFrame>,
+    /// Speculative retry count consumed inside the current top-level loop nest.
+    pub(crate) nested_loop_retries: usize,
 }
 
 impl GenTable {
@@ -257,6 +259,7 @@ impl GenTable {
             decl_loops_indexed: false,
             active_loops: Vec::new(),
             frames: Vec::new(),
+            nested_loop_retries: 0,
         }
     }
 
