@@ -186,25 +186,14 @@ fn range_open_and_negative_controls_return_bounds_atom() {
     assert_eq!(
         build_and_run_int(|b, r| {
             let s = c_int(b, r, 10);
-            let open = b
-                .emit_prim(r, P::RangeMakeOpen, &[s], unk_f(), sp())
-                .unwrap()
-                .1;
+            let open = ep(b, r, P::RangeMakeOpen, &[s], unk_f());
             let i4 = c_int(b, r, 4);
-            let v14 = b
-                .emit_prim(r, P::RangeGet, &[open, i4], int_f(), sp())
-                .unwrap()
-                .1;
+            let v14 = ep(b, r, P::RangeGet, &[open, i4], int_f());
             let c2 = c_int(b, r, 2);
             let c5 = c_int(b, r, 5);
-            let sl = b
-                .emit_prim(r, P::RangeSlice, &[open, c2, c5], unk_f(), sp())
-                .unwrap()
-                .1;
-            let sl_len = b.emit_prim(r, P::RangeLen, &[sl], int_f(), sp()).unwrap().1;
-            b.emit_prim(r, P::Add, &[v14, sl_len], int_f(), sp())
-                .unwrap()
-                .1
+            let sl = ep(b, r, P::RangeSlice, &[open, c2, c5], unk_f());
+            let sl_len = ep(b, r, P::RangeLen, &[sl], int_f());
+            ep(b, r, P::Add, &[v14, sl_len], int_f())
         }),
         "17"
     );
@@ -213,42 +202,18 @@ fn range_open_and_negative_controls_return_bounds_atom() {
         build_and_run_int(|b, r| {
             let s = c_int(b, r, 3);
             let e = c_int(b, r, 5);
-            let open = b
-                .emit_prim(r, P::RangeMakeOpen, &[s], unk_f(), sp())
-                .unwrap()
-                .1;
-            let fin = b
-                .emit_prim(r, P::RangeMake { inclusive: false }, &[s, e], unk_f(), sp())
-                .unwrap()
-                .1;
-            let bad_len = b
-                .emit_prim(r, P::RangeLen, &[open], unk_f(), sp())
-                .unwrap()
-                .1;
+            let open = ep(b, r, P::RangeMakeOpen, &[s], unk_f());
+            let fin = ep(b, r, P::RangeMake { inclusive: false }, &[s, e], unk_f());
+            let bad_len = ep(b, r, P::RangeLen, &[open], unk_f());
             let neg1 = c_int(b, r, -1);
             let oob2 = c_int(b, r, 2);
-            let bad_neg = b
-                .emit_prim(r, P::RangeGet, &[fin, neg1], unk_f(), sp())
-                .unwrap()
-                .1;
-            let bad_oob = b
-                .emit_prim(r, P::RangeGet, &[fin, oob2], unk_f(), sp())
-                .unwrap()
-                .1;
-            let a1 = b
-                .emit_prim(r, P::IsAnyAtom, &[bad_len], bool_f(), sp())
-                .unwrap()
-                .1;
-            let a2 = b
-                .emit_prim(r, P::IsAnyAtom, &[bad_neg], bool_f(), sp())
-                .unwrap()
-                .1;
-            let a3 = b
-                .emit_prim(r, P::IsAnyAtom, &[bad_oob], bool_f(), sp())
-                .unwrap()
-                .1;
-            let p1 = b.emit_prim(r, P::And, &[a1, a2], bool_f(), sp()).unwrap().1;
-            b.emit_prim(r, P::And, &[p1, a3], bool_f(), sp()).unwrap().1
+            let bad_neg = ep(b, r, P::RangeGet, &[fin, neg1], unk_f());
+            let bad_oob = ep(b, r, P::RangeGet, &[fin, oob2], unk_f());
+            let a1 = ep(b, r, P::IsAnyAtom, &[bad_len], bool_f());
+            let a2 = ep(b, r, P::IsAnyAtom, &[bad_neg], bool_f());
+            let a3 = ep(b, r, P::IsAnyAtom, &[bad_oob], bool_f());
+            let p1 = ep(b, r, P::And, &[a1, a2], bool_f());
+            ep(b, r, P::And, &[p1, a3], bool_f())
         }),
         "true"
     );
@@ -266,17 +231,36 @@ fn dyn_add_unknown_operands_emits_add_dyn_and_executes() {
                 .emit_const(r, ConstVal::Int(23.into()), unk_f(), sp())
                 .unwrap()
                 .1;
-            let rng = b
-                .emit_prim(r, P::RangeMake { inclusive: false }, &[a, c], unk_f(), sp())
-                .unwrap()
-                .1;
-            let len = b
-                .emit_prim(r, P::RangeLen, &[rng], unk_f(), sp())
-                .unwrap()
-                .1;
-            b.emit_prim(r, P::Add, &[a, len], unk_f(), sp()).unwrap().1
+            let rng = ep(b, r, P::RangeMake { inclusive: false }, &[a, c], unk_f());
+            let len = ep(b, r, P::RangeLen, &[rng], unk_f());
+            ep(b, r, P::Add, &[a, len], unk_f())
         }),
         "23"
+    );
+    assert_eq!(
+        build_and_run_int(|b, r| {
+            let s1 = b
+                .emit_const(r, ConstVal::Str("ab".into()), unk_f(), sp())
+                .unwrap()
+                .1;
+            let s2 = b
+                .emit_const(r, ConstVal::Str("cde".into()), unk_f(), sp())
+                .unwrap()
+                .1;
+            let sc = ep(b, r, P::SeqConcat, &[s1, s2], unk_f());
+            let sl = ep(b, r, P::StrLen, &[sc], int_f());
+            let x1 = c_int(b, r, 10);
+            let x2 = c_int(b, r, 20);
+            let a1 = ep(b, r, P::ArrayMake, &[x1], unk_f());
+            let a2 = ep(b, r, P::ArrayMake, &[x2], unk_f());
+            let ac = ep(b, r, P::SeqConcat, &[a1, a2], unk_f());
+            let al = ep(b, r, P::ArrayLen, &[ac], int_f());
+            let i1 = c_int(b, r, 1);
+            let av = ep(b, r, P::ArrayGet, &[ac, i1], int_f());
+            let t = ep(b, r, P::Add, &[sl, al], int_f());
+            ep(b, r, P::Add, &[t, av], int_f())
+        }),
+        "27"
     );
 }
 
