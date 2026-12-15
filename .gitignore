@@ -1,15 +1,21 @@
 # All generated build, compiler cache, and coverage artifacts stay under build/.
 .zed-cache/
+.zedc-cache/
 /build/
 /scratch/
 
-# Rust and profiling artifacts, should any tool write outside build/.
-/target/
+# Rust, Cargo, and profiling/coverage artifacts (should any tool write outside build/).
+target/
+**/target/
+/docs/site/wasm/playground_crate/Cargo.lock
+/docs/site/wasm/pkg/
 **/*.rs.bk
 *.pdb
 *.profraw
 *.profdata
 lcov.info
+*.lcov
+/coverage/
 perf.data
 perf.data.old
 flamegraph.svg
@@ -18,36 +24,110 @@ flamegraph.svg
 /docs/api/
 zeddoc/
 
-# Compiled objects, archives, native ELFs, and Wasm modules
+# Compiled objects, archives, native executables/libraries, and Wasm modules
 # (keep checked-in static playground fixtures under docs/site/wasm/).
 *.o
+*.obj
 *.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
 *.elf
+*.macho
 *.wasm
 !docs/site/wasm/*.wasm
+*.dSYM/
+*.ilk
+*.exp
+/zedc-stage1
+/zedc-stage2
+/zedc-stage3
 
 # Lean 4 build caches.
 verify/lean/.lake/
 *.olean
 *.ilean
+*.c.hash
+*.trace
 
 # Node.js, Firebase Hosting cache, and VS Code extension packaging artifacts.
 node_modules/
+.npm/
+.pnpm-store/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
 .firebase/
 firebase-debug.log
 firebase-debug.*.log
+firestore-debug.log
+ui-debug.log
+pubsub-debug.log
 *.vsix
+zed/tooling/vscode_ext/dist/
 
-# Editors and operating systems.
+# Local AI/agent tool configs, skill caches, and lockfiles.
+.agents/
+.claude/
+.codex/
+.cursor/
+.gemini/
+.windsurf/
+.copilot/
+.aider*
+skills-lock.json
+
+# Secrets, environment files, keys, and credentials.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+serviceAccountKey*.json
+*credentials*.json
+
+# Temporary archives, patches, logs, and backup files.
+*.zip
+*.tar.gz
+*.tgz
+*.tar.xz
+*.tar.zst
+*.patch
+*.rej
+*.orig
+*.log
+*.tmp
+*.bak
+
+# Python scratch caches and virtual environments.
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editors, operating systems, and crash dumps.
 .idea/
 .vscode/
+*.sublime-*
 *.swp
 *.swo
 *~
 .DS_Store
-
-# Local agent skill caches and generated wasm playground Cargo.lock.
-/.agents/
-/.claude/
-/skills-lock.json
-/docs/site/wasm/playground_crate/Cargo.lock
+._*
+Thumbs.db
+Desktop.ini
+*.stackdump
+core.[0-9]*
