@@ -337,29 +337,20 @@ main() -> int {
 fn t05_release_v0_0_1_workflow_covers_all_top_level_part_suites_in_native_and_wasi() -> TestRes {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let wf = fs::read_to_string(root.join(".github/workflows/release-v0.0.1.yml"))?;
-    for pat in [
-        "\"$BIN\" check --deny-warnings --dot-assign \"$suite\"",
-        "\"$BIN\" test --no-cache --dot-assign \"$suite\"",
-        "\"$HOST_ZEDC\" check --deny-warnings --dot-assign \"$suite\"",
-        "\"$HOST_ZEDC\" test --no-cache --dot-assign \"$suite\"",
-    ] {
-        assert!(wf.contains(pat), "missing workflow loop command: {pat}");
+    for bin in ["\"$BIN\"", "\"$HOST_ZEDC\""] {
+        assert!(wf.contains(&format!(
+            "{bin} check --deny-warnings --dot-assign \"$suite\""
+        )));
+        assert!(wf.contains(&format!("{bin} test --no-cache --dot-assign \"$suite\"")));
     }
-    for suite in [
-        "zed/tests/part16_waves_o8_o17_audit_test.zed",
-        "zed/tests/part17_pre_retirement_closure_test.zed",
-        "zed/tests/part18_cli_flags_and_reject_parity_test.zed",
-        "zed/tests/part19_backend_adversarial_audit_test.zed",
-        "zed/tests/part19_wave_opts_and_runtime_parity_test.zed",
-        "zed/tests/part20_cross_target_and_intrinsics_test.zed",
-        "zed/tests/part20_lib_prelude_adversarial_audit_test.zed",
-        "zed/tests/part20_selfhost_fe_audit_test.zed",
-        "zed/tests/part21_selfhost_rt_arch_driver_audit_test.zed",
-        "zed/tests/part22_opt_codegen_soundness_audit_test.zed",
-        "zed/tests/cross_fn_zero_ram_fusion_test.zed",
-        "zed/tests/pure_zed_gap_closure",
-    ] {
-        assert!(wf.matches(suite).count() >= 2, "missing {suite}");
+    let suites = "part16_waves_o8_o17_audit_test.zed part17_pre_retirement_closure_test.zed \
+        part18_cli_flags_and_reject_parity_test.zed part19_backend_adversarial_audit_test.zed \
+        part19_wave_opts_and_runtime_parity_test.zed part20_cross_target_and_intrinsics_test.zed \
+        part20_lib_prelude_adversarial_audit_test.zed part20_selfhost_fe_audit_test.zed \
+        part21_selfhost_rt_arch_driver_audit_test.zed part22_opt_codegen_soundness_audit_test.zed \
+        cross_fn_zero_ram_fusion_test.zed pure_zed_gap_closure";
+    for s in suites.split_whitespace() {
+        assert!(wf.matches(&format!("zed/tests/{s}")).count() >= 2, "{s}");
     }
     Ok(())
 }
