@@ -51,6 +51,7 @@ type StoreAtomKind = #saOk
   | #saNotFound
   | #saCollision
   | #saIoError
+  | #saPermissionDenied
   | #saContractMismatch
   | #saInvalid
   | #saNoneAtom;
@@ -282,6 +283,7 @@ local store_atom_sym(kind: StoreAtomKind, syms: StoreSymTable, atoms: BuiltinAto
   #saNotFound -> atoms.not_found,
   #saCollision -> atoms.collision,
   #saIoError -> atoms.io_error,
+  #saPermissionDenied -> sym_id(11),
   #saContractMismatch -> sym_id(syms.contract_mismatch_sym),
   #saInvalid -> atoms.invalid,
   #saNoneAtom -> atoms.none,

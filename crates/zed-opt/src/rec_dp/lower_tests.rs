@@ -38,7 +38,7 @@ pub(super) fn iv_fact(lo: Option<i64>, hi: Option<i64>) -> EdgeFact {
     i_f().with_domain(DomainSummary::from_interval(iv))
 }
 
-fn eval_jit(
+pub(super) fn eval_jit(
     module: &ZirModule,
     interner: &Interner,
     sym: SymId,
@@ -475,5 +475,6 @@ fn slab_2d_skewed_unanchored_descending_3d_and_4d_wavefronts_match_jit() -> Res 
     assert_jit_eq(&before, &after, &it, sk_dn, &[4, 2])?;
     assert_jit_eq(&before, &after, &it, dn2, &[1, 3])?;
     assert_jit_eq(&before, &after, &it, p4_sym, &[2, 2, 2, 2])?;
+    assert_jit_eq(&before, &after, &it, p4_sym, &[0, 1000, 1000, 10])?;
     Ok(())
 }
