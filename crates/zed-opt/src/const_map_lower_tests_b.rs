@@ -389,11 +389,7 @@ fn const_map_covers_helper_funcs_dup_keys_odd_inputs_theta_and_hops() -> Res {
     b.set_region_results(ti_body, &[ti_cond, tip[0]])?;
     let ti_res = b.emit_theta(body, ti_body, &[h_call], &[f_unk()], sp())?.1[0];
     let _ = ti_len;
-    // Odd-length MapMake (malformed) + non-const key + `Apply` impure.
-    let odd_map = b.emit_prim(body, PrimOp::MapMake, &[k1], f_unk(), sp())?.1;
-    let odd_len = b
-        .emit_prim(body, PrimOp::MapLen, &[odd_map], f_int(), sp())?
-        .1;
+    // `Apply` impure zero-arg helper (skipped by `collect_const_map_funcs`).
     let imp_val = b
         .emit_apply(body, ApplyTarget::Direct(f_impure), &[], &[f_int()], sp())?
         .1[0];
@@ -406,9 +402,20 @@ fn const_map_covers_helper_funcs_dup_keys_odd_inputs_theta_and_hops() -> Res {
         .emit_prim(body, PrimOp::MapGet, &[h_call, params[0]], atom_any_f, sp())?
         .1;
 
-    b.set_region_results(body, &[g_helper, odd_len, imp_get, ti_res, g_any])?;
+    b.set_region_results(body, &[g_helper, imp_get, ti_res, g_any])?;
     b.set_entry(f_main);
     let mut module = b.finish();
+    // Direct unit checks for `extract_map_make_entries` non-MapMake and odd-arity guards.
+    let mut ob = ModuleBuilder::new();
+    let (of, obody, _) = ob.begin_function(interner.intern("odd"), &[], true, sp())?;
+    let (ok_nid, ok_v) = ob.emit_const(obody, ConstVal::Atom(sym_k1), f_unk(), sp())?;
+    let (om_nid, om_v) = ob.emit_prim(obody, PrimOp::MapMake, &[ok_v], f_unk(), sp())?;
+    ob.set_region_results(obody, &[om_v])?;
+    ob.set_entry(of);
+    let odd_mod = ob.finish();
+    assert!(crate::const_map_lower::extract_map_make_entries(&odd_mod, ok_nid).is_none());
+    assert!(crate::const_map_lower::extract_map_make_entries(&odd_mod, om_nid).is_none());
+
     let rep = lower_const_maps(&mut module, &interner)?;
     assert!(rep.const_ops_folded >= 2);
     assert!(rep.dynamic_ops_lowered >= 1);
