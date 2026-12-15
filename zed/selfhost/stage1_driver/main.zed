@@ -140,26 +140,35 @@ local run_emit_path(in_path: Utf8String, out_path: Utf8String) -> CliOutcome = m
 };
 
 /// Runs `build` using validated [opts] (emits verified ELF64 object for x86-64 Linux targets).
-local run_build_opts(opts: BuildOpts) -> CliOutcome = match load_workspace_from_disk(opts.in_path) {
-  #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
-  #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
-  dw -> match compile_workspace_to_elf64_obj(dw.sources, dw.entry_name) {
+local run_build_opts(opts: BuildOpts) -> CliOutcome = if opts.target != "x86_64-unknown-linux-gnu" {
+  #fail(
+    2,
+    "error: stage1 build does not support target '"
+      ++ opts.target
+      ++ "' yet (only x86_64-unknown-linux-gnu)\n",
+  )
+} else {
+  match load_workspace_from_disk(opts.in_path) {
+    #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
     #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
-    elf_bytes -> match write_binary_file(opts.out_path, elf_bytes) {
-      #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
-      #ok -> #ok(
-        "ok: built "
-          ++ opts.out_path
-          ++ " target="
-          ++ opts.target
-          ++ " opt="
-          ++ opts.opt_tier
-          ++ " bytes="
-          ++ span_int_to_dec(elf_bytes.len)
-          ++ "\n",
-      ),
+    dw -> match compile_workspace_to_elf64_obj(dw.sources, dw.entry_name) {
+      #err(d) -> #fail(1, compile_err_message(#err(d)) ++ "\n"),
+      elf_bytes -> match write_binary_file(opts.out_path, elf_bytes) {
+        #ioErr(msg) -> #fail(1, "error: " ++ msg ++ "\n"),
+        #ok -> #ok(
+          "ok: built "
+            ++ opts.out_path
+            ++ " target="
+            ++ opts.target
+            ++ " opt="
+            ++ opts.opt_tier
+            ++ " bytes="
+            ++ span_int_to_dec(elf_bytes.len)
+            ++ "\n",
+        ),
+      },
     },
-  },
+  }
 };
 
 /// Runs `check-exe` against binary [bin_path].

@@ -1,7 +1,4 @@
-//! Typechecking and static fail-closed parameter validation for surface
-//! `Stream(T)`, `ZSet(K, V)`, `.window(...)`, `.sliding_window(...)`,
-//! `delay`, `integrate`, `differentiate`, `stream_join`, `nested_fix`, and
-//! scoped wave operations (`R5-02a`, `R5-03`).
+//! Typechecking & fail-closed validation for `Stream`, `ZSet`, windows, and waves (`R5-02a`/`03`).
 
 #![forbid(unsafe_code)]
 
@@ -20,8 +17,8 @@ use crate::infer::CheckInputs;
 pub(crate) use crate::stream_ops_types::{
     STREAM_PRELUDE_FUNCS, StreamOpKind, StreamOpPlan, StreamTable, is_stream_array_receiver,
 };
+use crate::stream_ops_types::{is_zset_entry_tuple, window_out_ty, zset_int_ty, zset_pair_ty};
 
-/// Returns `true` iff `name` is one of the built-in DBSP / streaming free function names.
 #[inline]
 #[must_use]
 pub(crate) fn is_builtin_stream_fn_name(name: &str) -> bool {
@@ -165,7 +162,15 @@ fn dispatch_stream_kind(
         | StreamOpKind::ZSetNegate
         | StreamOpKind::ZSetDistinct
         | StreamOpKind::ZSetCount => {
-            let _ = expect_arity(env, name, 1, args.len(), span);
+            if expect_arity(env, name, 1, args.len(), span) {
+                req_arr(
+                    env,
+                    interner,
+                    name,
+                    &args[0],
+                    "expected ZSet or array argument",
+                );
+            }
             let ret = if kind == StreamOpKind::ZSetCount {
                 env.arena.int_ty
             } else {
@@ -174,7 +179,14 @@ fn dispatch_stream_kind(
             (None, None, ret)
         }
         StreamOpKind::ZSetInsert | StreamOpKind::ZSetAdd | StreamOpKind::ZSetJoin => {
-            let _ = expect_arity(env, name, 2, args.len(), span);
+            if expect_arity(env, name, 2, args.len(), span) {
+                req_arr(env, interner, name, &args[0], "expected ZSet argument");
+                if kind == StreamOpKind::ZSetInsert {
+                    req_zset_entry(env, interner, name, &args[1]);
+                } else {
+                    req_arr(env, interner, name, &args[1], "expected ZSet argument");
+                }
+            }
             let ret = if kind == StreamOpKind::ZSetJoin {
                 zset_pair_ty(&mut env.arena)
             } else {
@@ -189,7 +201,9 @@ fn dispatch_stream_kind(
         StreamOpKind::StreamIntegrate
         | StreamOpKind::StreamDifferentiate
         | StreamOpKind::StreamDistinct => {
-            let _ = expect_arity(env, name, 1, args.len(), span);
+            if expect_arity(env, name, 1, args.len(), span) {
+                req_arr(env, interner, name, &args[0], "expected Stream argument");
+            }
             let z = zset_int_ty(&mut env.arena);
             (None, None, env.arena.array(z))
         }
@@ -198,14 +212,26 @@ fn dispatch_stream_kind(
             check_sliding_window_op(env, interner, name, args, span)
         }
         StreamOpKind::StreamJoin => {
-            let _ = expect_arity(env, name, 2, args.len(), span);
+            if expect_arity(env, name, 2, args.len(), span) {
+                req_arr(env, interner, name, &args[0], "expected Stream argument");
+                req_arr(env, interner, name, &args[1], "expected Stream argument");
+            }
             let zp = zset_pair_ty(&mut env.arena);
             (None, None, env.arena.array(zp))
         }
         StreamOpKind::StreamNestedFix => check_nested_fix_op(env, interner, name, args, span),
         StreamOpKind::WaveAdvance => check_wave_advance_op(env, interner, name, args, span),
         StreamOpKind::WaveValidateGraph => {
-            let _ = expect_arity(env, name, 2, args.len(), span);
+            if expect_arity(env, name, 2, args.len(), span) {
+                req_arr(env, interner, name, &args[0], "expected node scope array");
+                req_arr(
+                    env,
+                    interner,
+                    name,
+                    &args[1],
+                    "expected edge descriptor array",
+                );
+            }
             let ret = env.arena.union([env.arena.bool_ty, env.streams.invalid_ty]);
             (None, None, ret)
         }
@@ -446,34 +472,28 @@ pub(crate) fn lower_zset_or_map(
     }
 }
 
-fn zset_int_ty(arena: &mut TypeArena) -> TypeId {
-    let i = arena.int_ty;
-    let triple = arena.tuple([i, i, i]);
-    arena.array(triple)
+fn emit_stream_err(env: &mut TypeEnv, it: &Interner, sp: Span, op: &str, ty: TypeId, msg: &str) {
+    let d = invalid_op_diag(&env.arena, it, sp, op, &[ty], msg);
+    push_constrained_diag(env, it, d);
 }
 
-fn zset_pair_ty(arena: &mut TypeArena) -> TypeId {
-    let i = arena.int_ty;
-    let pair = arena.tuple([i, i]);
-    let triple = arena.tuple([i, pair, i]);
-    arena.array(triple)
+fn req_arr(env: &mut TypeEnv, it: &Interner, op: &str, arg: &ResolvedCallArg, msg: &str) {
+    let (_, pure) = split_arg(env, arg.ty);
+    if !is_stream_array_receiver(&env.arena, pure) {
+        emit_stream_err(env, it, arg.span, op, pure, msg);
+    }
 }
 
-fn window_out_ty(arena: &mut TypeArena) -> TypeId {
-    let i = arena.int_ty;
-    let z = zset_int_ty(arena);
-    let win = arena.tuple([i, i, z]);
-    arena.array(win)
-}
-
-fn emit_stream_err(
-    env: &mut TypeEnv,
-    interner: &Interner,
-    span: Span,
-    op: &str,
-    ty: TypeId,
-    msg: &str,
-) {
-    let d = invalid_op_diag(&env.arena, interner, span, op, &[ty], msg);
-    push_constrained_diag(env, interner, d);
+fn req_zset_entry(env: &mut TypeEnv, it: &Interner, op: &str, arg: &ResolvedCallArg) {
+    let (_, p) = split_arg(env, arg.ty);
+    if !is_zset_entry_tuple(&env.arena, p) {
+        emit_stream_err(
+            env,
+            it,
+            arg.span,
+            op,
+            p,
+            "expected `(key, value, weight)` 3-tuple entry",
+        );
+    }
 }

@@ -268,3 +268,8 @@ is_stream_array_receiver(arena: TypeArena, pure_ty: TypeId) -> bool = match aren
   #diff(_, _) -> is_stream_array_compound(arena, pure_ty),
   _ -> false,
 };
+
+/// Returns `true` iff [ty] is `any`, `never`, or a 3-tuple `(key, value, weight)`.
+is_zset_entry_tuple(arena: TypeArena, ty: TypeId) -> bool = ty.raw == arena.any.raw
+  || ty.raw == arena.never.raw
+  || match arena_get(arena, ty) { #tuple(ts) -> ts.len == 3, _ -> false };

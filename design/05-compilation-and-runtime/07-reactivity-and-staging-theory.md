@@ -43,7 +43,7 @@ Two generalizations turn textbook partial evaluation into Zed's complete compila
 2. **Strict `O(n log n)` / Deterministic `StageLimits(W, M)` Termination:** Specialization never relies on wall-clock timeouts or unbounded unfolding; exceeding budget deterministically leaves the subgraph residual at a later stratum ($`\mathbf{I}_1`$ or $`\mathbf{W}_D`$) with identical semantics.
 3. **Hard `@cryptosafe` / `#secret` Barrier ($`\mathbf{H}_\infty`$):** Secret-tainted values are statically forbidden from driving branches, specialization keys, code clones, or `.rodata` LUT lookups — preserving hardware constant-time guarantees (Intel DOIT / Arm DIT / RISC-V `Zkt`).
 4. **Trap & Effect Purity:** Impure port operations never reorder or duplicate across stages, and fallible expressions never hoist out of zero-trip loops unless proved total or guarded behind a one-shot lazy slot.
-5. **Inspectable Residuals (`::zir`, `::residual`, `zedc explain --pe`, `zedc inspect`):** Every specialization, `.rodata` LUT, hoisted slot, residual check, lowered IR/disassembly (`zedc inspect --emit clif|vcode`), and active target law table (`zedc inspect --relevant-laws <TARGET>`) is deterministic and inspectable by both humans and automated agents.
+5. **Inspectable Residuals (`::zir`, `::residual`, `zedc inspect`, and planned post-`v0.0.1` `zedc explain --pe`):** Every specialization, `.rodata` LUT, hoisted slot, residual check, lowered IR/disassembly (`zedc inspect --emit clif|vcode`), and active target law table (`zedc inspect --relevant-laws <TARGET>`) is deterministic and inspectable by both humans and automated agents.
 
 ---
 

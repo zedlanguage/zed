@@ -58,27 +58,21 @@ fn record_res_edges(
     seen: &mut FastHashSet<usize>,
     out: &mut Vec<usize>,
 ) {
-    match resolved.expr_resolution(eid) {
-        Some(Resolution::Single(did)) => {
-            if let Some(&target) = def_to_idx.get(did)
-                && seen.insert(target)
-            {
-                out.push(target);
-            }
+    let mut add = |did: DefId| {
+        if let Some(&t) = def_to_idx.get(&did)
+            && seen.insert(t)
+        {
+            out.push(t);
         }
-        Some(
-            Resolution::Overload(set_id)
-            | Resolution::Ufcs {
-                candidates: set_id, ..
-            },
-        ) => {
-            for &did in resolved.overload_candidates(*set_id) {
-                if let Some(&target) = def_to_idx.get(&did)
-                    && seen.insert(target)
-                {
-                    out.push(target);
-                }
-            }
+    };
+    match resolved.expr_resolution(eid) {
+        Some(Resolution::Single(did)) => add(*did),
+        Some(Resolution::Overload(id) | Resolution::Ufcs { candidates: id, .. }) => {
+            resolved
+                .overload_candidates(*id)
+                .iter()
+                .copied()
+                .for_each(add);
         }
         _ => {}
     }
@@ -89,13 +83,10 @@ pub(super) fn push_expr_children(ast: &AstArena, expr: &Expr, stack: &mut Vec<Ex
     match expr {
         Expr::Unary { operand, .. } | Expr::Is { expr: operand, .. } => stack.push(*operand),
         Expr::Binary { lhs, rhs, .. } | Expr::InfixCall { lhs, rhs, .. } => {
-            stack.push(*rhs);
-            stack.push(*lhs);
+            stack.extend([*rhs, *lhs]);
         }
         Expr::Range { start, end, .. } => {
-            if let Some(e) = end {
-                stack.push(*e);
-            }
+            stack.extend(end.iter().copied());
             stack.push(*start);
         }
         Expr::StringInterp { parts, .. } => {
@@ -356,47 +347,149 @@ pub(super) fn fn_subject_digest(
 }
 
 fn hash_expr_tag(h: &mut Hasher, expr: &Expr, interner: &Interner) {
-    let tag: u8 = match expr {
-        Expr::Int(s) => {
-            h.write_tag(1);
-            h.write_str(interner.resolve(*s).unwrap_or(""));
-            return;
-        }
-        Expr::Name(s) => {
-            h.write_tag(2);
-            h.write_str(interner.resolve(*s).unwrap_or(""));
-            return;
-        }
+    let (tag, sym, arity) = match expr {
+        Expr::Int(s) => (1u8, Some(*s), None),
+        Expr::Name(s) => (2, Some(*s), None),
         Expr::Binary { op, .. } => {
             h.write_tag(3);
             h.write_u32(*op as u32);
             return;
         }
-        Expr::Call { args, .. } => {
-            h.write_tag(4);
-            h.write_u64(args.len() as u64);
-            return;
-        }
-        Expr::MethodCall { method, args, .. } => {
-            h.write_tag(5);
-            h.write_str(interner.resolve(*method).unwrap_or(""));
-            h.write_u64(args.len() as u64);
-            return;
-        }
-        Expr::If { .. } => 6,
-        Expr::Block { .. } => 7,
-        Expr::For { .. } => 8,
-        Expr::Loop { .. } => 9,
-        Expr::Match { .. } => 10,
-        Expr::Array(_) => 11,
-        Expr::Tuple(_) => 12,
-        Expr::Record(_) => 13,
-        Expr::ReadFacet { facet, .. } => {
-            h.write_tag(14);
-            h.write_str(interner.resolve(*facet).unwrap_or(""));
-            return;
-        }
-        _ => 15,
+        Expr::Call { args, .. } => (4, None, Some(args.len() as u64)),
+        Expr::MethodCall { method, args, .. } => (5, Some(*method), Some(args.len() as u64)),
+        Expr::If { .. } => (6, None, None),
+        Expr::Block { .. } => (7, None, None),
+        Expr::For { .. } => (8, None, None),
+        Expr::Loop { .. } => (9, None, None),
+        Expr::Match { .. } => (10, None, None),
+        Expr::Array(_) => (11, None, None),
+        Expr::Tuple(_) => (12, None, None),
+        Expr::Record(_) => (13, None, None),
+        Expr::ReadFacet { facet, .. } => (14, Some(*facet), None),
+        _ => (15, None, None),
     };
     h.write_tag(tag);
+    if let Some(s) = sym {
+        h.write_str(interner.resolve(s).unwrap_or(""));
+    }
+    if let Some(n) = arity {
+        h.write_u64(n);
+    }
+}
+
+/// Returns `true` iff `body` has at least one control-flow path that can exit
+/// without invoking `self_def` (sound base-case check for `@cost` recurrences).
+pub(super) fn body_has_non_recursive_base_case(
+    ast: &AstArena,
+    body: ExprId,
+    self_def: DefId,
+    resolved: &ResolvedUnit,
+) -> bool {
+    let mut memo = zed_hash::FastHashMap::default();
+    let mut stack = vec![(body, false)];
+    let mut kids = Vec::new();
+    while let Some((eid, expanded)) = stack.pop() {
+        if memo.contains_key(&eid) {
+            continue;
+        }
+        if !expanded {
+            stack.push((eid, true));
+            kids.clear();
+            if let Some(ex) = ast.expr(eid) {
+                push_expr_children(ast, ex, &mut kids);
+            }
+            stack.extend(
+                kids.iter()
+                    .copied()
+                    .filter(|k| !memo.contains_key(k))
+                    .map(|k| (k, false)),
+            );
+            continue;
+        }
+        let ok = eval_expr_has_base_case(ast, eid, self_def, resolved, &memo, &mut kids);
+        memo.insert(eid, ok);
+    }
+    memo.get(&body).copied().unwrap_or(false)
+}
+
+fn eval_expr_has_base_case(
+    ast: &AstArena,
+    eid: ExprId,
+    self_def: DefId,
+    resolved: &ResolvedUnit,
+    memo: &zed_hash::FastHashMap<ExprId, bool>,
+    kids: &mut Vec<ExprId>,
+) -> bool {
+    let get = |id: ExprId| memo.get(&id).copied().unwrap_or(true);
+    let Some(expr) = ast.expr(eid) else {
+        return true;
+    };
+    match expr {
+        Expr::Call { callee, args } => {
+            !matches!(resolved.expr_resolution(*callee), Some(Resolution::Single(d)) if *d == self_def)
+                && get(*callee)
+                && args.iter().filter_map(|a| a.value).all(get)
+        }
+        Expr::Lambda { .. } => true,
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => get(*cond) && (get(*then_branch) || else_branch.is_none_or(get)),
+        Expr::Match { scrutinee, arms } => get(*scrutinee) && arms.iter().any(|a| get(a.body)),
+        Expr::Else { expr: inner, arms } => get(*inner) || arms.iter().any(|a| get(a.body)),
+        Expr::Binary {
+            op: zed_syntax::ast::BinOp::And | zed_syntax::ast::BinOp::Or,
+            lhs,
+            ..
+        } => get(*lhs),
+        Expr::Block { stmts, tail } => {
+            for &sid in stmts {
+                match ast.stmt(sid) {
+                    Some(Stmt::Return(es)) => return es.iter().copied().all(get),
+                    Some(Stmt::Expr(e)) if expr_may_early_return_without_self(ast, *e, memo) => {
+                        return true;
+                    }
+                    Some(_) => {
+                        kids.clear();
+                        push_stmt_children(ast, sid, kids);
+                        if !kids.iter().copied().all(get) {
+                            return false;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            tail.is_none_or(get)
+        }
+        _ => {
+            kids.clear();
+            push_expr_children(ast, expr, kids);
+            kids.iter().copied().all(get)
+        }
+    }
+}
+
+fn expr_may_early_return_without_self(
+    ast: &AstArena,
+    eid: ExprId,
+    memo: &zed_hash::FastHashMap<ExprId, bool>,
+) -> bool {
+    let get = |id: ExprId| memo.get(&id).copied().unwrap_or(true);
+    let has_ret = |id: ExprId| {
+        get(id)
+            && matches!(ast.expr(id), Some(Expr::Block { stmts, .. })
+                if stmts.iter().any(|&s| matches!(ast.stmt(s), Some(Stmt::Return(_)))))
+    };
+    match ast.expr(eid) {
+        Some(Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        }) if get(*cond) => has_ret(*then_branch) || else_branch.is_some_and(has_ret),
+        Some(Expr::Match { scrutinee, arms }) if get(*scrutinee) => {
+            arms.iter().any(|a| has_ret(a.body))
+        }
+        _ => false,
+    }
 }

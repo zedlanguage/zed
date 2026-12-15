@@ -374,7 +374,12 @@ pub fn verify_cli_differential_with_mode(
         cmd.args(&cli_args[1..]);
     }
     let aot_exec = cmd.output().map_err(io_err)?;
-    let aot_code = aot_exec.status.code().unwrap_or(-1);
+    let Some(aot_code) = aot_exec.status.code() else {
+        return Err(DriverError::Runtime(format!(
+            "AOT executable terminated by signal (status: {})",
+            aot_exec.status
+        )));
+    };
     assert_cli_four_way_parity(
         (&k_out, &pre_out, &post_out, &aot_exec.stdout),
         (&k_err, &pre_err, &post_err, &aot_exec.stderr),
@@ -396,19 +401,27 @@ pub fn verify_cli_differential_with_mode(
     })
 }
 
+fn assert_bytes_parity(stage: &str, left: &[u8], right: &[u8]) -> Result<(), DriverError> {
+    if left != right {
+        return Err(DriverError::Runtime(format!(
+            "CLI differential parity mismatch ({stage}): {left:?} != {right:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn assert_cli_four_way_parity(
     outs: (&[u8], &[u8], &[u8], &[u8]),
     errs: (&[u8], &[u8], &[u8], &[u8]),
     codes: (i32, i32, i32, i32),
 ) -> Result<(), DriverError> {
-    let s = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let n = |c: i32| (c & 0xff).to_string();
-    assert_parity("kernel vs Pre-PE JIT stdout", &s(outs.0), &s(outs.1))?;
-    assert_parity("Pre-PE vs Post-PE JIT stdout", &s(outs.1), &s(outs.2))?;
-    assert_parity("Post-PE JIT vs AOT stdout", &s(outs.2), &s(outs.3))?;
-    assert_parity("kernel vs Pre-PE JIT stderr", &s(errs.0), &s(errs.1))?;
-    assert_parity("Pre-PE vs Post-PE JIT stderr", &s(errs.1), &s(errs.2))?;
-    assert_parity("Post-PE JIT vs AOT stderr", &s(errs.2), &s(errs.3))?;
+    assert_bytes_parity("kernel vs Pre-PE JIT stdout", outs.0, outs.1)?;
+    assert_bytes_parity("Pre-PE vs Post-PE JIT stdout", outs.1, outs.2)?;
+    assert_bytes_parity("Post-PE JIT vs AOT stdout", outs.2, outs.3)?;
+    assert_bytes_parity("kernel vs Pre-PE JIT stderr", errs.0, errs.1)?;
+    assert_bytes_parity("Pre-PE vs Post-PE JIT stderr", errs.1, errs.2)?;
+    assert_bytes_parity("Post-PE JIT vs AOT stderr", errs.2, errs.3)?;
     assert_parity("kernel vs Pre-PE JIT exit_code", &n(codes.0), &n(codes.1))?;
     assert_parity("Pre-PE vs Post-PE JIT exit_code", &n(codes.1), &n(codes.2))?;
     assert_parity("Post-PE JIT vs AOT exit_code", &n(codes.2), &n(codes.3))?;
@@ -427,3 +440,17 @@ fn check_aot_budget(strip_aot: bool, size_bytes: u64, max_bytes: u64) -> Result<
 #[cfg(test)]
 #[path = "oracle_cli_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn assert_cli_four_way_parity_reports_all_mismatches() {
+    let (z, a, b) = (b"".as_slice(), b"a".as_slice(), b"b".as_slice());
+    assert!(assert_cli_four_way_parity((a, b, b, b), (z, z, z, z), (0, 0, 0, 0)).is_err());
+    assert!(assert_cli_four_way_parity((a, a, b, b), (z, z, z, z), (0, 0, 0, 0)).is_err());
+    assert!(assert_cli_four_way_parity((z, z, z, z), (a, z, z, z), (0, 0, 0, 0)).is_err());
+    assert!(assert_cli_four_way_parity((z, z, z, z), (z, a, z, z), (0, 0, 0, 0)).is_err());
+    assert!(assert_cli_four_way_parity((z, z, z, z), (z, z, z, a), (0, 0, 0, 0)).is_err());
+    assert!(assert_cli_four_way_parity((z, z, z, z), (z, z, z, z), (1, 0, 0, 0)).is_err());
+    assert!(assert_cli_four_way_parity((z, z, z, z), (z, z, z, z), (0, 1, 0, 0)).is_err());
+    assert!(assert_cli_four_way_parity((z, z, z, z), (z, z, z, z), (0, 0, 0, 1)).is_err());
+}
