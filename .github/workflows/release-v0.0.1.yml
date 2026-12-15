@@ -258,6 +258,7 @@ jobs:
             zed/tests/part22_opt_codegen_soundness_audit_test.zed \
             zed/tests/part22_cross_fn_fuse_for_scope_test.zed \
             zed/tests/part22_stage_mix_opt_soundness_audit_test.zed \
+            zed/tests/part22_zir_verify_selfhost_audit_test.zed \
             zed/tests/cross_fn_zero_ram_fusion_test.zed; do
             "$BIN" check --deny-warnings --dot-assign "$suite"
             "$BIN" test --no-cache --dot-assign "$suite"
@@ -362,6 +363,7 @@ jobs:
             zed/tests/part22_opt_codegen_soundness_audit_test.zed \
             zed/tests/part22_cross_fn_fuse_for_scope_test.zed \
             zed/tests/part22_stage_mix_opt_soundness_audit_test.zed \
+            zed/tests/part22_zir_verify_selfhost_audit_test.zed \
             zed/tests/cross_fn_zero_ram_fusion_test.zed; do
             "$HOST_ZEDC" check --deny-warnings --dot-assign "$suite"
             "$HOST_ZEDC" test --no-cache --dot-assign "$suite"
