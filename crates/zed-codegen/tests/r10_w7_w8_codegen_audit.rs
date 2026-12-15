@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![expect(clippy::expect_used, reason = "integration test assertions")]
 
+use cranelift_module::Module;
 use zed_codegen::wavefront_tiled::{
     WavefrontElemKind, compile_wavefront_tiled_2d_jit_ex, dump_wavefront_tiled_2d_clif_ex,
     emit_wavefront_tiled_2d_object_ex, exec_wavefront_tiled_flat_i64_jit,
@@ -134,4 +135,84 @@ fn c04_wavefront_elem_kind_mismatch_and_ex_emitters_fail_closed() {
         digest: Digest::from_bytes([0u8; 32]),
     });
     assert!(dump_wavefront_tiled_2d_clif(&bad_struct_plan).is_err());
+
+    // Pre-declared `rt_tiled_2d_fid = Some(fid)` and incompatible-declaration fail-closed paths.
+    let isa = zed_codegen::host_isa_pic(OptLevel::Speed).expect("host isa");
+    let ob = cranelift_object::ObjectBuilder::new(
+        isa,
+        "wf_emit_neg",
+        cranelift_module::default_libcall_names(),
+    )
+    .expect("obj builder");
+    let mut obj_mod = cranelift_object::ObjectModule::new(ob);
+    let mut rt_sig = obj_mod.make_signature();
+    for _ in 0..14 {
+        rt_sig.params.push(cranelift_codegen::ir::AbiParam::new(
+            cranelift_codegen::ir::types::I64,
+        ));
+    }
+    rt_sig.returns.push(cranelift_codegen::ir::AbiParam::new(
+        cranelift_codegen::ir::types::I64,
+    ));
+    let rt_fid = obj_mod
+        .declare_function(
+            "zed_rt_wavefront_tiled_2d_run",
+            cranelift_module::Linkage::Import,
+            &rt_sig,
+        )
+        .expect("declare rt");
+    let ok_plan = default_plan("wf_predecl_ok");
+    let _ = zed_codegen::wavefront_tiled::lower_wavefront_tiled_2d_into_module(
+        &mut obj_mod,
+        Some(rt_fid),
+        &ok_plan,
+    )
+    .expect("lower with Some(rt_fid)");
+
+    let empty_sig = obj_mod.make_signature();
+    let _ = obj_mod
+        .declare_function(
+            "wf_dup_cb_tile_cb",
+            cranelift_module::Linkage::Local,
+            &empty_sig,
+        )
+        .expect("dup cb");
+    assert!(
+        zed_codegen::wavefront_tiled::lower_wavefront_tiled_2d_into_module(
+            &mut obj_mod,
+            Some(rt_fid),
+            &default_plan("wf_dup_cb"),
+        )
+        .is_err()
+    );
+    let _ = obj_mod
+        .declare_function(
+            "wf_dup_ser_serial",
+            cranelift_module::Linkage::Local,
+            &empty_sig,
+        )
+        .expect("dup ser");
+    assert!(
+        zed_codegen::wavefront_tiled::lower_wavefront_tiled_2d_into_module(
+            &mut obj_mod,
+            Some(rt_fid),
+            &default_plan("wf_dup_ser"),
+        )
+        .is_err()
+    );
+    let _ = obj_mod
+        .declare_function(
+            "wf_dup_disp_dispatch",
+            cranelift_module::Linkage::Export,
+            &empty_sig,
+        )
+        .expect("dup disp");
+    assert!(
+        zed_codegen::wavefront_tiled::lower_wavefront_tiled_2d_into_module(
+            &mut obj_mod,
+            Some(rt_fid),
+            &default_plan("wf_dup_disp"),
+        )
+        .is_err()
+    );
 }
