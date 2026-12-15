@@ -257,13 +257,13 @@ mod tests {
         assert_eq!(heap.live_objects(), 0);
 
         let mut mixed = ints;
-        mixed[n - 1] = crate::Word::bool_val(true);
+        mixed[n - 1] = crate::Word::bool(true);
         assert_eq!(
             heap.alloc_flat_from_words_inner(&mixed)
                 .expect("mixed returns None"),
             None
         );
-        let small_mixed = [crate::Word::int(1), crate::Word::bool_val(false)];
+        let small_mixed = [crate::Word::int(1), crate::Word::bool(false)];
         assert_eq!(
             heap.alloc_flat_from_words_inner(&small_mixed)
                 .expect("small mixed returns None"),

@@ -366,18 +366,18 @@ fn pingpong_covers_direct_gamma_f64_boxed_else_inclusive_and_cryptosafe() -> Tes
     )?;
     let clifs = inspect_clifs(b, true)?;
     assert_eq!(clifs.len(), 7);
-    // Ping-pong emits two extra `(rc ^ 1) | (tag ^ want)` checks (reuse + recycle) on top of
-    // inner `ssa_o15b_push` (at most 2 `bxor_imm` when ping-pong is inactive).
+    // Ping-pong emits two extra `(rc ^ 1) | (tag ^ want)` (`bor `) checks (reuse + recycle) on top
+    // of inner `ssa_o15b_push` (at most 1 `bor ` when ping-pong is inactive).
     assert!(
-        clifs[0].contains("+12  ;") && clifs[0].matches("bxor_imm").count() >= 4,
+        clifs[0].contains("+12  ;") && clifs[0].matches("bor ").count() >= 3,
         "direct i64 should ping-pong"
     );
     assert!(
-        clifs[2].contains("+12  ;") && clifs[2].matches("bxor_imm").count() >= 4,
+        clifs[2].contains("+12  ;") && clifs[2].matches("bor ").count() >= 3,
         "gamma+rec f64 should ping-pong"
     );
     assert!(
-        clifs[5].matches("bxor_imm").count() <= 2,
+        clifs[5].matches("bor ").count() <= 1,
         "@cryptosafe must skip ping-pong"
     );
 
@@ -385,7 +385,7 @@ fn pingpong_covers_direct_gamma_f64_boxed_else_inclusive_and_cryptosafe() -> Tes
     build_pingpong_fn(&mut b2, &mut intern, "pp_no_opt", CaseOpts::default())?;
     let clifs_off = inspect_clifs(b2, false)?;
     assert!(!clifs_off[0].contains("+12  ;"));
-    assert_eq!(clifs_off[0].matches("bxor_imm").count(), 0);
+    assert_eq!(clifs_off[0].matches("bor ").count(), 0);
     Ok(())
 }
 
