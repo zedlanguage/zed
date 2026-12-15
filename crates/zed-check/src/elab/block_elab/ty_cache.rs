@@ -492,3 +492,6 @@ fn meet_inter_domains(iter: impl Iterator<Item = IntExtract>) -> IntExtract {
         acc.map_or(IntExtract::NonInt, IntExtract::Domain)
     }
 }
+
+#[cfg(test)]
+mod ty_cache_tests;
