@@ -52,10 +52,10 @@ test_licm4_loop_casts_str_and_numeric() -> bool {
 }
 
 /// Guarded division predicate exercising short-circuit `&&` and `||` with failing RHS (`SYM-1`).
-local safe_div_eq(d: int, target: int) -> bool = d != 0 && (10 div d else #divByZero -> -999) == target;
+local safe_div_eq(d: int, target: int) -> bool = d != 0 && (10 div d) == target;
 
 /// Guarded short-circuit `||` where `d == 0` must short-circuit before division (`SYM-1`).
-local zero_or_div_eq(d: int, target: int) -> bool = d == 0 || (10 div d else #divByZero -> -999) == target;
+local zero_or_div_eq(d: int, target: int) -> bool = d == 0 || (10 div d) == target;
 
 /// 3. `SYM-1`: short-circuit `&&` / `||` preserve lazy RHS evaluation when RHS may fail.
 test_sym1_shortcircuit_bool_soundness() -> bool {
