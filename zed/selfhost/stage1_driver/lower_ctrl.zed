@@ -316,6 +316,29 @@ local patch_join_edges(
   b' = irb_patch_jmp_phi(b, jidx, jblk, phi_dsts, full_s);
 }.b;
 
+/// Returns `true` iff two flattened SSA vreg slices have identical length and element IDs.
+local same_vreg_vec(a: [int], b: [int]) -> bool = a.len == b.len
+  && loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    if gi(a, i, -1) != gi(b, i, -2) {
+      eq' = false;
+    };
+  }.eq;
+
+/// Returns `true` iff branch arm map [arm_p] modified loop variable [lv_nm] relative to [base_primed].
+local primed_differs_from_base(
+  base_primed: Map(Utf8String, LowerVal),
+  arm_p: Map(Utf8String, LowerVal),
+  lv_nm: Utf8String,
+) -> bool = match arm_p.get(lv_nm) {
+  #notFound -> false,
+  av -> match base_primed.get(lv_nm) {
+    #notFound -> true,
+    bv -> !same_vreg_vec(flatten_lower_val(av), flatten_lower_val(bv)),
+  },
+};
+
 /// Joins 1 or more non-terminated branch arms `(arm_jmps, arm_vals, arm_primeds)` at a new join block with
 /// `IR_BLOCK_PARAM`s for both the branch result and any modified outer loop state variables.
 join_multi_arms(
@@ -350,7 +373,7 @@ join_multi_arms(
         any_chg = loop a {
           initial .yes = false;
           while a < arm_primeds.len && !yes;
-          if (arm_primeds[a] else #outOfBounds -> Map()).contains(lv_nm) {
+          if primed_differs_from_base(base_primed, arm_primeds[a] else #outOfBounds -> Map(), lv_nm) {
             yes' = true;
           };
         }.yes;
