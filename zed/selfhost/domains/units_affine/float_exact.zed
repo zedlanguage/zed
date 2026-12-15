@@ -172,10 +172,33 @@ cmp_float_scaled_f32(x: CanonF32, p: int, y: CanonF32, q: int) -> Ordering | #no
 ///
 /// ## Returns
 /// Exact `Ordering` or [#none] on NaN.
+local affine_inf_class(is_inf: bool, is_neg: bool, scale: Rat) -> int | #none = if !is_inf {
+  0
+} else if scale.num == 0 { #none } else if is_neg == scale.num < 0 { 1 } else { -1 };
+
+local reverse_ord(o: Ordering | #none) -> Ordering | #none = match o {
+  #lt -> #gt,
+  #eq -> #eq,
+  #gt -> #lt,
+  #none -> #none,
+};
+
+local cmp_affine_inf(x_inf: bool, x_neg: bool, s1: Rat, y_inf: bool, y_neg: bool, s2: Rat) -> Ordering
+  | #none {
+  match affine_inf_class(x_inf, x_neg, s1) {
+    #none -> #none,
+    a -> match affine_inf_class(y_inf, y_neg, s2) { #none -> #none, b -> int_cmp(a, b) },
+  }
+}
+
 cmp_float_affine_f64(x: CanonF64, s1: Rat, o1: Rat, y: CanonF64, s2: Rat, o2: Rat) -> Ordering
-  | #none = if f64_is_nan(x) || f64_is_nan(y) { #none } else if rat_eq(s1, s2) && rat_eq(o1, o2)
-  || f64_is_inf(x)
-  || f64_is_inf(y) { f64_partial_cmp(x, y) } else {
+  | #none = if f64_is_nan(x) || f64_is_nan(y) { #none } else if f64_is_inf(x) || f64_is_inf(y) {
+  cmp_affine_inf(f64_is_inf(x), f64_is_sign_neg(x), s1, f64_is_inf(y), f64_is_sign_neg(y), s2)
+} else if rat_eq(s1, s2) && rat_eq(o1, o2) {
+  if s1.num == 0 { #eq } else if s1.num < 0 { reverse_ord(f64_partial_cmp(x, y)) } else {
+    f64_partial_cmp(x, y)
+  }
+} else {
   xr = f64_to_exact_rat(x);
   yr = f64_to_exact_rat(y);
   rat_cmp(rat_add(rat_mul(xr, s1), o1), rat_add(rat_mul(yr, s2), o2))
@@ -188,18 +211,22 @@ cmp_float_affine_f64(x: CanonF64, s1: Rat, o1: Rat, y: CanonF64, s2: Rat, o2: Ra
 ///
 /// ## Params
 /// - [x]: Left binary32 reading.
-/// - [s1]: Positive rational scale of left point unit.
+/// - [s1]: Rational scale of left point unit.
 /// - [o1]: Rational offset of left point unit.
 /// - [y]: Right binary32 reading.
-/// - [s2]: Positive rational scale of right point unit.
+/// - [s2]: Rational scale of right point unit.
 /// - [o2]: Rational offset of right point unit.
 ///
 /// ## Returns
 /// Exact `Ordering` or [#none] on NaN.
 cmp_float_affine_f32(x: CanonF32, s1: Rat, o1: Rat, y: CanonF32, s2: Rat, o2: Rat) -> Ordering
-  | #none = if f32_is_nan(x) || f32_is_nan(y) { #none } else if rat_eq(s1, s2) && rat_eq(o1, o2)
-  || f32_is_inf(x)
-  || f32_is_inf(y) { f32_partial_cmp(x, y) } else {
+  | #none = if f32_is_nan(x) || f32_is_nan(y) { #none } else if f32_is_inf(x) || f32_is_inf(y) {
+  cmp_affine_inf(f32_is_inf(x), f32_is_sign_neg(x), s1, f32_is_inf(y), f32_is_sign_neg(y), s2)
+} else if rat_eq(s1, s2) && rat_eq(o1, o2) {
+  if s1.num == 0 { #eq } else if s1.num < 0 { reverse_ord(f32_partial_cmp(x, y)) } else {
+    f32_partial_cmp(x, y)
+  }
+} else {
   xr = f32_to_exact_rat(x);
   yr = f32_to_exact_rat(y);
   rat_cmp(rat_add(rat_mul(xr, s1), o1), rat_add(rat_mul(yr, s2), o2))

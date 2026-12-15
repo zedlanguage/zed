@@ -75,6 +75,7 @@ prim_ext_simple_meta(op: PrimOp) -> PrimSimpleMeta | #none {
     #castToF32 -> PrimSimpleMeta(tag: 101, name: "cast-to-f32"),
     #castToStr -> PrimSimpleMeta(tag: 102, name: "cast-to-str"),
     #castF32ToStr -> PrimSimpleMeta(tag: 103, name: "cast-f32-to-str"),
+    #castFloatFormat -> PrimSimpleMeta(tag: 123, name: "cast-float-format"),
     #strCodepoints -> PrimSimpleMeta(tag: 104, name: "str-codepoints"),
     #strSplit -> PrimSimpleMeta(tag: 105, name: "str-split"),
     #strLower -> PrimSimpleMeta(tag: 106, name: "str-lower"),
@@ -143,7 +144,7 @@ local prim_from_ext_tag_lo(tag: int) -> PrimOp | #none = match tag {
   _ -> #none,
 };
 
-/// Decodes extended binary wire tags `91..=122` in `O(1)` with zero heap allocation.
+/// Decodes extended binary wire tags `91..=123` in `O(1)` with zero heap allocation.
 local prim_from_ext_tag_hi(tag: int) -> PrimOp | #none = match tag {
   91 -> #strFromCodepoint,
   92 -> #strCharAt,
@@ -177,10 +178,11 @@ local prim_from_ext_tag_hi(tag: int) -> PrimOp | #none = match tag {
   120 -> #grammarSerialize,
   121 -> #grammarParseRecover,
   122 -> #storeOp,
+  123 -> #castFloatFormat,
   _ -> #none,
 };
 
-/// Ordered canonical S-expression names aligned with tags `50..=122` (slot `40` is `""`).
+/// Ordered canonical S-expression names aligned with tags `50..=123` (slot `40` is `""`).
 local ext_name_table() -> [Utf8String] {
   [
     "set-make",
@@ -256,10 +258,11 @@ local ext_name_table() -> [Utf8String] {
     "grammar-serialize",
     "grammar-parse-recover",
     "store-op",
+    "cast-float-format",
   ]
 }
 
-/// Decodes extended binary wire tag (`50..=89` or `91..=122`) in `O(1)` with zero allocation.
+/// Decodes extended binary wire tag (`50..=89` or `91..=123`) in `O(1)` with zero allocation.
 ///
 /// ## Params
 /// - [tag]: Wire discriminant byte.
@@ -267,7 +270,7 @@ local ext_name_table() -> [Utf8String] {
 /// ## Returns
 /// Decoded [PrimOp], or `#none`.
 prim_from_ext_tag(tag: int) -> PrimOp | #none {
-  if tag < 50 || tag > 122 { #none } else if tag <= 89 { prim_from_ext_tag_lo(tag) } else {
+  if tag < 50 || tag > 123 { #none } else if tag <= 89 { prim_from_ext_tag_lo(tag) } else {
     prim_from_ext_tag_hi(tag)
   }
 }

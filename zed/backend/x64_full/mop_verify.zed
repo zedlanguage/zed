@@ -31,6 +31,9 @@ import inst.{
   OP_VPERMB,
   OP_XORPD,
   OP_XOR_RR,
+  REG_R10,
+  REG_R11,
+  REG_RAX,
   REG_RBP,
   REG_RSP,
   X64Inst,
@@ -224,9 +227,15 @@ local step_ct_mop(
   st_m = if bad_rsp || bad_rbp_m || bad_fst_m { st with { ok_meets = false } } else { st };
   if !cryptosafe { st_m } else {
     st_r = if bad_rbp_c || !fp_ok { st_m with { ok_ct = false } } else { st_m };
-    if m.kind == MOP_BRANCH && m.flag == 1 { st_r with { ok_ct = false } } else if m.kind == MOP_LOAD {
-      step_ct_load(st_r, m, bad_fp_ld)
-    } else if m.kind == MOP_STORE { step_ct_store(st_r, op, m) } else if m.kind == MOP_OPAQUE {
+    if m.kind == MOP_BRANCH && m.flag == 1 { st_r with { ok_ct = false } } else if m.kind == MOP_BRANCH
+      && fl.is_rel_jmp {
+      bad_t = bit_is_set(st_r.gpr_sec, REG_RAX)
+        || bit_is_set(st_r.gpr_sec, REG_R10)
+        || bit_is_set(st_r.gpr_sec, REG_R11);
+      st_r with { ok_ct = st_r.ok_ct && !bad_t && st_r.dirty_count == 0 }
+    } else if m.kind == MOP_LOAD { step_ct_load(st_r, m, bad_fp_ld) } else if m.kind == MOP_STORE {
+      step_ct_store(st_r, op, m)
+    } else if m.kind == MOP_OPAQUE {
       sm = if m.is_xmm then st_r.xmm_sec else st_r.gpr_sec;
       bad_ctrl = m.flag == 1 && bit_is_set(sm, m.src1);
       t = bit_is_set(sm, m.dst) || bit_is_set(sm, m.src1) || bit_is_set(sm, m.src2);
@@ -257,7 +266,10 @@ local step_ct_mop(
         mem_sec = true,
       }
     } else if m.kind == MOP_SYS && m.flag == 3 {
-      st_r with { ok_ct = st_r.ok_ct && !bit_is_set(st_r.gpr_sec, m.src1) && st_r.dirty_count == 0 }
+      bad_t = bit_is_set(st_r.gpr_sec, m.src1)
+        || bit_is_set(st_r.gpr_sec, REG_RAX)
+        || bit_is_set(st_r.gpr_sec, REG_R10);
+      st_r with { ok_ct = st_r.ok_ct && !bad_t && st_r.dirty_count == 0 }
     } else if m.kind == MOP_SYS && m.flag == 2 {
       st_r with { ok_ct = st_r.ok_ct && st_r.dirty_count == 0 }
     } else { st_r }

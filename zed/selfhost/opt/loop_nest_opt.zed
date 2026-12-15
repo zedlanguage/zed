@@ -245,7 +245,9 @@ classify_theta_par_vec(inp: LoopPlanInput, cfg: LoopNestOptConfig) -> LoopParVec
         chunks = effective_parallel_chunks(cfg);
         if inp.is_disjoint_array_write {
           if !inp.reads_only_current_iv { #rejected(#crossIterationDependence) } else {
-            #dataParallel(lanes, chunks, cfg.min_work_quantum)
+            if lanes <= 1 && chunks <= 1 { #rejected(#scalarOnlyTarget) } else {
+              #dataParallel(lanes, chunks, cfg.min_work_quantum)
+            }
           }
         } else {
           if !inp.is_additive_reduction { #rejected(#crossIterationDependence) } else {

@@ -17,6 +17,8 @@ import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId, TypeId};
 
 import syntax.format.decl.{fmt_expand_decl, fmt_expand_stmt};
 
+import syntax.format.doc.{canon_indent_width};
+
 import syntax.format.expr.{fmt_expand_expr};
 
 import syntax.format.fmt_core.{
@@ -59,7 +61,7 @@ local fmt_run(f_init: Fmt) -> Utf8String {
           #str(s) -> f1 with { chunks = f1.chunks.push(s) },
           #sym(s) -> f1 with { chunks = f1.chunks.push(fmt_sym(f1, s)) },
           #indent(level) -> if level > 0 then f1 with {
-            chunks = f1.chunks.push(repeat_spaces(level * 2)),
+            chunks = f1.chunks.push(repeat_spaces(level * canon_indent_width())),
           } else f1,
           #expr(e) -> fmt_flush_pending(
             fmt_expand_expr(f1, e.id, e.min_prec, e.ind, e.in_head, e.in_match_arm),

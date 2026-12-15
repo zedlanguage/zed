@@ -13,6 +13,8 @@ import kernel.prim.{eval_prim_scalar};
 
 import kernel.prim_carrier.{CarrierKind, carrier_kind_eq, validate_prim_carrier};
 
+import kernel.reduce_exact.{exact_sum_finish, exact_sum_new, exact_sum_push};
+
 import kernel.term.{FoldPolicy};
 
 import kernel.term_prim.{Prim, prim_is_associative_fold};
@@ -328,6 +330,16 @@ fold_f64_values(
       #ok(va1, fv)
     } else { #err(#typeMismatch(prim)) }
   },
+  #exact -> {
+    es = loop i {
+      initial .acc = exact_sum_new();
+      while i < values.len;
+      v = values[i] else #outOfBounds -> ValId(raw: 0);
+      acc' = match val_get(va, v) { #f64(x) -> exact_sum_push(acc, x), _ -> acc };
+    }.acc;
+    (va1, fv) = val_f64(va, exact_sum_finish(es));
+    #ok(va1, fv)
+  },
   _ -> fold_canonical_tree_prim(va, prim, values, atoms),
 };
 
@@ -360,7 +372,7 @@ scan_fold_carriers(
   identity: OptVal,
   policy: FoldPolicy,
 ) -> FoldScan {
-  is_comp = match policy { #compensated -> true, _ -> false };
+  is_comp = match policy { #compensated -> true, #exact -> true, _ -> false };
   init_atoms: [ValId] = [];
   init_has_k = false;
   init_k: CarrierKind = #int;
@@ -438,7 +450,7 @@ fold_values_prim(
   policy: FoldPolicy,
   atoms: BuiltinAtoms,
 ) -> ValRes {
-  is_comp = match policy { #compensated -> true, _ -> false };
+  is_comp = match policy { #compensated -> true, #exact -> true, _ -> false };
   is_add = match prim { #add -> true, _ -> false };
   if !prim_is_associative_fold(prim) || is_comp && !is_add { #err(#typeMismatch(prim)) } else {
     sc = scan_fold_carriers(va, prim, values, identity, policy);

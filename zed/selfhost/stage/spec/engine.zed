@@ -56,6 +56,7 @@ import stage.spec.engine_types.{
   SpecEngineState,
   check_active_stack,
   check_caps_and_charge,
+  push_limit_fb,
 };
 
 import stage.spec.eval.{EvalBodyOut, EvalEnv, eval_specialized_body};
@@ -66,6 +67,21 @@ import stage.spec.mask.{FnParamInfo, collect_unit_fns, compute_spec_masks};
 
 /// Worklist item for iterative specialization spawning.
 local type EngineWork = #popActive | #resolveCall(SpecId | #none, int, CompileNodeId | #none, LiveCallSite);
+
+/// Pushes live call sites onto the specialization worklist in reverse order.
+local push_live_calls(
+  wk0: [EngineWork],
+  cs: SpecId | #none,
+  cf: int,
+  cd: CompileNodeId | #none,
+  calls: [LiveCallSite],
+) -> [EngineWork] = loop {
+  initial j = calls.len - 1;
+  initial .w = wk0;
+  while j >= 0;
+  w' = match calls[j] { #outOfBounds -> w, c -> w.push(#resolveCall(cs, cf, cd, c)) };
+  j' = j - 1;
+}.w;
 
 /// Resolves or spawns a specialization clone for call `(callee_def, raw_args)`.
 local resolve_or_spawn_call(
@@ -195,16 +211,7 @@ local commit_spawned_clone(
       ActiveSpecFrame(def: callee_def, key_hex: khex, args: proj, spec_id:),
     ),
   };
-  w1 = loop {
-    initial i = body_out.live_calls.len - 1;
-    initial .w = work0.push(#popActive);
-    while i >= 0;
-    w' = match body_out.live_calls[i] {
-      #outOfBounds -> w,
-      call -> w.push(#resolveCall(spec_id, -1, dag_node, call)),
-    };
-    i' = i - 1;
-  }.w;
+  w1 = push_live_calls(work0.push(#popActive), spec_id, -1, dag_node, body_out.live_calls);
   (st1, w1, spec_id)
 }
 
@@ -278,34 +285,57 @@ local spawn_clone(
   }
 }
 
-/// Seeds initial top-level call sites into the worklist from [top_decls].
-local seed_top_level_work(st0: SpecEngineState, top_decls: [DeclId]) -> [EngineWork] = loop {
-  initial i = top_decls.len - 1;
-  initial .wk: [EngineWork] = [];
-  while i >= 0;
-  raw_id = top_decls[i] else #outOfBounds -> -1;
-  inner = unwrap_decl_id(st0.env.ast, raw_id);
-  root_e = match arena_decl(st0.env.ast, inner) {
-    #bind(b) -> b.value,
-    #expr(e) -> e,
-    #push(p) -> p.value,
-    _ -> -1,
+/// Scans base function [fi] once, populating `st.base_direct[fi]` and enqueuing its live callees.
+local scan_base_fn(st: SpecEngineState, fi: int, wk0: [EngineWork]) -> (SpecEngineState, [EngineWork]) {
+  already = match st.base_direct[fi] else #outOfBounds -> #none { #none -> false, _ -> true };
+  if already || fi < 0 || fi >= st.env.fns.len { (st, wk0) } else {
+    def_fi = FnParamInfo(def: DefId(raw: 0), decl: 0, body: -1, param_defs: [], param_names: []);
+    info = st.env.fns[fi] else #outOfBounds -> def_fi;
+    raw_decl = match st.raw_decls.get(info.def.raw) { #notFound -> #none, d -> d };
+    (b1, bout) = eval_specialized_body(st.env, raw_decl, info, [], info.body, st.env_consts, st.budget);
+    bd1 = st.base_direct.set(fi, bout) else #outOfBounds -> st.base_direct;
+    st1 = push_limit_fb(st with { budget = b1, base_direct = bd1 }, info.def, bout.limit_hit);
+    wk1 = push_live_calls(wk0, #none, fi, #none, bout.live_calls);
+    (st1, wk1)
+  }
+}
+
+/// Seeds initial top-level call sites and empty-mask base functions into the worklist.
+local seed_top_level_work(st0: SpecEngineState, top_decls: [DeclId]) -> (SpecEngineState, [EngineWork]) {
+  s1 = loop {
+    initial i = top_decls.len - 1;
+    initial .st = st0;
+    initial .wk: [EngineWork] = [];
+    while i >= 0;
+    raw_id = top_decls[i] else #outOfBounds -> -1;
+    inner = unwrap_decl_id(st.env.ast, raw_id);
+    root_e = match arena_decl(st.env.ast, inner) {
+      #bind(b) -> b.value,
+      #expr(e) -> e,
+      #push(p) -> p.value,
+      _ -> -1,
+    };
+    if root_e >= 0 {
+      (b1, bout) = eval_specialized_body(st.env, raw_id, #none, [], root_e, st.env_consts, st.budget);
+      rdef = st.env.resolved.decl_defs.get(inner) else #notFound -> DefId(raw: 0);
+      st' = push_limit_fb(st with { budget = b1 }, rdef, bout.limit_hit);
+      wk' = push_live_calls(wk, #none, -1, #none, bout.live_calls);
+    };
+    i' = i - 1;
   };
-  if root_e >= 0 {
-    (_, bout) = eval_specialized_body(st0.env, raw_id, #none, [], root_e, st0.env_consts, st0.budget);
-    wk' = loop {
-      initial j = bout.live_calls.len - 1;
-      initial .w = wk;
-      while j >= 0;
-      w' = match bout.live_calls[j] {
-        #outOfBounds -> w,
-        call -> w.push(#resolveCall(#none, -1, #none, call)),
-      };
-      j' = j - 1;
-    }.w;
+  def_fi = FnParamInfo(def: DefId(raw: 0), decl: 0, body: -1, param_defs: [], param_names: []);
+  s2 = loop {
+    initial fi = s1.st.env.fns.len - 1;
+    initial .st = s1.st;
+    initial .wk = s1.wk;
+    while fi >= 0;
+    def = (st.env.fns[fi] else #outOfBounds -> def_fi).def;
+    empty_m = match st.masks.get(def.raw) { #notFound -> true, m -> spec_mask_is_empty(m) };
+    (st', wk') = if empty_m { scan_base_fn(st, fi, wk) } else { (st, wk) };
+    fi' = fi - 1;
   };
-  i' = i - 1;
-}.wk;
+  (s2.st, s2.wk)
+}
 
 /// Initializes and executes the specialization worklist over [top_decls], returning [SpecEngineState] ready
 /// for `stage.spec.solve`.
@@ -361,7 +391,8 @@ run_spec_engine(
     fallbacks: [],
     spec_nodes_spawned: 0,
   );
-  drain_engine_worklist(st0, seed_top_level_work(st0, top_decls))
+  (st1, wk0) = seed_top_level_work(st0, top_decls);
+  drain_engine_worklist(st1, wk0)
 }
 
 /// Drains the specialization worklist iteratively, wiring `DynamicDemand` edges into `st.dag`.
@@ -386,6 +417,13 @@ local drain_engine_worklist(st0: SpecEngineState, wk0: [EngineWork]) -> SpecEngi
         },
         #resolveCall(caller_spec, caller_fn, caller_dag, call) -> {
           (st1, wk1, target) = resolve_or_spawn_call(st, call.callee_def, call.args, rest);
+          (st2, wk2) = match target {
+            #base(d) -> match st1.env.fn_by_def.get(d.raw) {
+              #notFound -> (st1, wk1),
+              tfi -> scan_base_fn(st1, tfi, wk1),
+            },
+            _ -> (st1, wk1),
+          };
           edge = ResolvedCallEdge(
             call_expr: call.call_expr,
             target:,
@@ -395,9 +433,9 @@ local drain_engine_worklist(st0: SpecEngineState, wk0: [EngineWork]) -> SpecEngi
             live_cb_effects: call.live_cb_effects,
             live_cb_facts: call.live_cb_facts,
           );
-          st2 = st1 with { callsite_targets = st1.callsite_targets.set(call.call_expr, target) };
-          st' = record_resolved_edge(st2, caller_spec, caller_fn, caller_dag, edge);
-          wk' = wk1;
+          st3 = st2 with { callsite_targets = st2.callsite_targets.set(call.call_expr, target) };
+          st' = record_resolved_edge(st3, caller_spec, caller_fn, caller_dag, edge);
+          wk' = wk2;
         },
       },
     };

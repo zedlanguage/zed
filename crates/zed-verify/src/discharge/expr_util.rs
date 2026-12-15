@@ -41,22 +41,79 @@ enum SubstTask<'a> {
     RebuildTuple(usize),
     RebuildCall(SymId, usize),
     ShadowVar(SymId),
-    RebuildLet(SymId, Option<ProofExpr>),
+    BindVar(SymId, ProofExpr),
+    RebuildLet {
+        orig_name: SymId,
+        bound_name: SymId,
+        prev: Option<ProofExpr>,
+    },
 }
 
 /// Strictly iterative capture-avoiding substitution over `ProofExpr`.
+fn max_sym_in_expr(root: &ProofExpr) -> u32 {
+    let mut stack = vec![root];
+    let mut max_sym = 0u32;
+    while let Some(node) = stack.pop() {
+        match node {
+            ProofExpr::Val(_) => {}
+            ProofExpr::Var(s) => max_sym = max_sym.max(s.0),
+            ProofExpr::Unary { arg, .. } => stack.push(arg),
+            ProofExpr::Binary { lhs, rhs, .. } => {
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+            ProofExpr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                stack.push(cond);
+                stack.push(then_branch);
+                stack.push(else_branch);
+            }
+            ProofExpr::Tuple(es) => stack.extend(es.iter()),
+            ProofExpr::Call { func, args } => {
+                max_sym = max_sym.max(func.0);
+                stack.extend(args.iter());
+            }
+            ProofExpr::Let { name, value, body } => {
+                max_sym = max_sym.max(name.0);
+                stack.push(value);
+                stack.push(body);
+            }
+        }
+    }
+    max_sym
+}
+
+fn would_capture(name: SymId, active: &FastHashMap<SymId, ProofExpr>) -> bool {
+    active
+        .iter()
+        .any(|(&k, v)| k != name && collect_vars(v).contains(&name))
+}
+
 pub(super) fn subst_expr(root: &ProofExpr, bindings: &FastHashMap<SymId, ProofExpr>) -> ProofExpr {
     if bindings.is_empty() {
         return root.clone();
     }
+    let mut max_sym = max_sym_in_expr(root);
+    for (&k, v) in bindings {
+        max_sym = max_sym.max(k.0).max(max_sym_in_expr(v));
+    }
+    let mut next_fresh = max_sym.saturating_add(1);
     let mut active = bindings.clone();
     let mut tasks = vec![SubstTask::Visit(root)];
     let mut out: Vec<ProofExpr> = Vec::new();
     while let Some(task) = tasks.pop() {
         match task {
-            SubstTask::Visit(node) => push_subst_visit(node, &active, &mut tasks, &mut out),
+            SubstTask::Visit(node) => {
+                push_subst_visit(node, &active, &mut next_fresh, &mut tasks, &mut out);
+            }
             SubstTask::ShadowVar(sym) => {
                 active.remove(&sym);
+            }
+            SubstTask::BindVar(sym, expr) => {
+                active.insert(sym, expr);
             }
             SubstTask::RebuildUnary(op) => {
                 if let Some(a) = out.pop() {
@@ -87,15 +144,19 @@ pub(super) fn subst_expr(root: &ProofExpr, bindings: &FastHashMap<SymId, ProofEx
                 let args = out.split_off(start);
                 out.push(ProofExpr::Call { func, args });
             }
-            SubstTask::RebuildLet(name, prev) => {
+            SubstTask::RebuildLet {
+                orig_name,
+                bound_name,
+                prev,
+            } => {
                 if let Some(p) = prev {
-                    active.insert(name, p);
+                    active.insert(orig_name, p);
                 } else {
-                    active.remove(&name);
+                    active.remove(&orig_name);
                 }
                 if let (Some(b), Some(v)) = (out.pop(), out.pop()) {
                     out.push(ProofExpr::Let {
-                        name,
+                        name: bound_name,
                         value: Box::new(v),
                         body: Box::new(b),
                     });
@@ -112,6 +173,7 @@ pub(super) fn subst_expr(root: &ProofExpr, bindings: &FastHashMap<SymId, ProofEx
 fn push_subst_visit<'a>(
     node: &'a ProofExpr,
     active: &FastHashMap<SymId, ProofExpr>,
+    next_fresh: &mut u32,
     tasks: &mut Vec<SubstTask<'a>>,
     out: &mut Vec<ProofExpr>,
 ) {
@@ -151,9 +213,24 @@ fn push_subst_visit<'a>(
         }
         ProofExpr::Let { name, value, body } => {
             let prev = active.get(name).cloned();
-            tasks.push(SubstTask::RebuildLet(*name, prev));
+            let bound_name = if would_capture(*name, active) {
+                let fresh = SymId(*next_fresh);
+                *next_fresh = next_fresh.saturating_add(1);
+                fresh
+            } else {
+                *name
+            };
+            tasks.push(SubstTask::RebuildLet {
+                orig_name: *name,
+                bound_name,
+                prev,
+            });
             tasks.push(SubstTask::Visit(body));
-            tasks.push(SubstTask::ShadowVar(*name));
+            if bound_name != *name {
+                tasks.push(SubstTask::BindVar(*name, ProofExpr::Var(bound_name)));
+            } else {
+                tasks.push(SubstTask::ShadowVar(*name));
+            }
             tasks.push(SubstTask::Visit(value));
         }
     }
@@ -402,29 +479,6 @@ fn materialize_tuple_domain(
     }
     Some(out)
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn expr_util_domain_edge_cases() {
-        let empty_range = BinderDomain::IntRange {
-            lo: Int::from(5),
-            hi: Int::from(1),
-        };
-        assert!(default_domain_val(&empty_range).is_none());
-        let mut next_idx = 0i64;
-        assert!(materialize_finite_domain(&BinderDomain::Int, 8, &mut next_idx).is_none());
-        let big = BinderDomain::IntRange {
-            lo: Int::from(0),
-            hi: Int::from(10),
-        };
-        assert!(materialize_finite_domain(&big, 4, &mut next_idx).is_none());
-        let tup = BinderDomain::Tuple(vec![BinderDomain::Bool, empty_range]);
-        assert_eq!(
-            materialize_finite_domain(&tup, 8, &mut next_idx),
-            Some(Vec::new())
-        );
-    }
-}
+#[path = "expr_util_tests.rs"]
+mod tests;

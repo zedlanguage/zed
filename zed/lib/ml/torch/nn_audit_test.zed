@@ -1,0 +1,51 @@
+//! Deep pre-`v0.0.1` regression tests for confirmed `zed/lib/ml/torch/nn.zed` bug fixes
+//! (`zed/lib/ml/torch/nn_audit_test.zed`, `PortCaps = []`).
+
+import nn.{conv1d_forward, conv2d_forward, online_softmax_rows, softmax_rows};
+
+import tensor.{Tensor, tensor_from_data};
+
+local empty_t() -> Tensor = Tensor(shape: [], strides: [], offset: 0, data: []);
+
+/// Verifies [online_softmax_rows] matches [softmax_rows] on `+Inf`, `-Inf`, finite, and `NaN` rows.
+test_online_softmax_rows_pos_inf_parity() -> bool {
+  pinf = 1.0 / 0.0;
+  ninf = -1.0 / 0.0;
+  x = tensor_from_data([2, 4], [1.0, pinf, pinf, ninf, 0.0, 0.0, 0.0, 0.0]) else #shapeMismatch -> empty_t();
+  ref = softmax_rows(x) else #shapeMismatch -> empty_t();
+  got = online_softmax_rows(x) else #shapeMismatch -> empty_t();
+  r0 = got.data[0] else #outOfBounds -> -1.0;
+  r1 = got.data[1] else #outOfBounds -> -1.0;
+  r2 = got.data[2] else #outOfBounds -> -1.0;
+  r3 = got.data[3] else #outOfBounds -> -1.0;
+  f0 = got.data[4] else #outOfBounds -> -1.0;
+  ref1 = ref.data[1] else #outOfBounds -> -1.0;
+  inf_ok = r0 == 0.0 && r1 == 0.5 && r2 == 0.5 && r3 == 0.0 && r1 == ref1;
+  fin_ok = f0 > 0.249999 && f0 < 0.250001;
+  x_nan = tensor_from_data([1, 2], [0.0 / 0.0, 1.0]) else #shapeMismatch -> empty_t();
+  gn = online_softmax_rows(x_nan) else #shapeMismatch -> empty_t();
+  nv = gn.data[0] else #outOfBounds -> 0.0;
+  inf_ok && fin_ok && nv != nv
+}
+
+/// Verifies [conv1d_forward] and [conv2d_forward] reject `in + 2*pad < kernel` with `#invalidKernel`.
+test_conv1d_and_conv2d_reject_oversized_kernel() -> bool {
+  x1 = tensor_from_data([1, 2], [1.0, 2.0]) else #shapeMismatch -> empty_t();
+  w1 = tensor_from_data([1, 1, 3], [1.0, 1.0, 1.0]) else #shapeMismatch -> empty_t();
+  b = tensor_from_data([1], [0.5]) else #shapeMismatch -> empty_t();
+  c1_bad = match conv1d_forward(x1, w1, b, 2, 0) { #invalidKernel -> true, _ -> false };
+  x2 = tensor_from_data([1, 2, 2], [1.0, 2.0, 3.0, 4.0]) else #shapeMismatch -> empty_t();
+  w2 = tensor_from_data([1, 1, 3, 3], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    else #shapeMismatch -> empty_t();
+  c2_bad = match conv2d_forward(x2, w2, b, 2, 0) { #invalidKernel -> true, _ -> false };
+  c1_ok = match conv1d_forward(x1, w1, b, 1, 1) {
+    #shapeMismatch -> false,
+    #invalidKernel -> false,
+    out -> out.shape == [1, 2],
+  };
+  c1_bad && c2_bad && c1_ok
+}
+
+/// Runs all `nn.zed` audit regression checks and returns `0` on full pass.
+main() -> int = if test_online_softmax_rows_pos_inf_parity()
+  && test_conv1d_and_conv2d_reject_oversized_kernel() then 0 else 1;
