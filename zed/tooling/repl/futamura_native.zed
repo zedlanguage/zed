@@ -267,14 +267,10 @@ fzir_bench_verify_linear(n: int) -> int {
   aa1 = for k in 0..<total {
     if k == 0 then 0 else if k == total - 1 then last_s else if k mod 2 == 1 then k div 2 + 1 else k - 2
   };
-  ab1 = for k in 0..<total {
-    if k == 0 || k == total - 1 || k mod 2 == 1 then 0 else k - 1
-  };
+  ab1 = for k in 0..<total { if k == 0 || k == total - 1 || k mod 2 == 1 then 0 else k - 1 };
   ranks1 = for k in 0..<total { k };
   rf1 = for k in 0..<edges { k };
-  rt1 = for k in 0..<edges {
-    if k == edges - 1 then total - 1 else (k div 2 + 1) * 2
-  };
+  rt1 = for k in 0..<edges { if k == edges - 1 then total - 1 else (k div 2 + 1) * 2 };
   ah = fzir_compute_alpha_hash(ops1, aa1, ab1, 1, 1);
   m = FzirModule(
     ops: ops1,

@@ -373,13 +373,18 @@ assert.strictEqual(el3.textContent, "hello");
   const stubClient = {
     hover: async () => ({ contents: { value: "inc: int -> int" } }),
     definition: async () => ({ uri: "file:///a.zed", range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } } }),
-    completion: async () => ({ items: [{ label: "inc", kind: 3, detail: "int -> int" }] }),
+    completion: async () => ({ items: [{ label: "inc", kind: 3, detail: "int -> int", insertText: "inc($1)", sortText: "00000", documentation: { kind: "markdown", value: "Increment" } }] }),
   };
   const dcoll = providers.registerLspLanguageProviders(mockLspVs, { subscriptions: regSubs }, () => stubClient);
   assert.ok(dcoll && hoverProv && defProv && compProv);
   assert.strictEqual((await hoverProv.provideHover(mockVs.mockEditor.document, new mockVs.Position(0, 1))).contents, "inc: int -> int");
   assert.strictEqual((await defProv.provideDefinition(mockVs.mockEditor.document, new mockVs.Position(0, 1))).length, 1);
-  assert.strictEqual((await compProv.provideCompletionItems(mockVs.mockEditor.document, new mockVs.Position(0, 1)))[0].label, "inc");
+  const compItems = await compProv.provideCompletionItems(mockVs.mockEditor.document, new mockVs.Position(0, 1));
+  assert.strictEqual(compItems[0].label, "inc");
+  assert.strictEqual(compItems[0].insertText, "inc($1)");
+  assert.strictEqual(compItems[0].sortText, "00000");
+  assert.strictEqual(compItems[0].documentation, "Increment");
+  assert.strictEqual(providers.mapCompletionKind({ CompletionItem: class {} }, 3), 2);
   providers.applyPublishedDiagnostics(mockLspVs, dcoll, {
     uri: "file:///a.zed",
     diagnostics: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }, message: "E_TEST", severity: 1 }],

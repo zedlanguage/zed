@@ -9,14 +9,56 @@ struct Dec { need: int, cp: int, min: int, out: Utf8String }
 
 type Tok = #char(c: char32) | #byte(b: int);
 
+ASCII_ZERO = 48;
+
+ASCII_NINE = 57;
+
+ASCII_UPPER_A = 65;
+
+ASCII_UPPER_F = 70;
+
+ASCII_UPPER_HEX_BIAS = 55;
+
+ASCII_LOWER_A = 97;
+
+ASCII_LOWER_F = 102;
+
+ASCII_LOWER_HEX_BIAS = 87;
+
+UTF8_ASCII_LIMIT = 128;
+
+UTF8_CONT_LIMIT = 192;
+
+UTF8_2BYTE_LIMIT = 224;
+
+UTF8_3BYTE_LIMIT = 240;
+
+UTF8_4BYTE_LIMIT = 248;
+
+UTF8_2BYTE_MASK = 32;
+
+UTF8_3BYTE_MASK = 16;
+
+UTF8_4BYTE_MASK = 8;
+
+UTF8_3BYTE_MIN = 2048;
+
+UTF8_4BYTE_MIN = 65536;
+
+UTF8_CONT_RADIX = 64;
+
+HEX_RADIX = 16;
+
+PCT_ESCAPE_FOLLOW = 2;
+
 // the value of a hexadecimal digit, by its code point; 0 for any other character and past the end of the line
 hexVal(c: char32 | #outOfBounds) -> int = match c {
   #outOfBounds -> 0,
   ch -> {
     n = int(ch);
-    if 48 <= n && n <= 57 { n - 48 }  // 0 to 9
-    else if 65 <= n && n <= 70 { n - 55 }  // A to F
-    else if 97 <= n && n <= 102 { n - 87 }  // a to f
+    if ASCII_ZERO <= n && n <= ASCII_NINE { n - ASCII_ZERO }  // 0 to 9
+    else if ASCII_UPPER_A <= n && n <= ASCII_UPPER_F { n - ASCII_UPPER_HEX_BIAS }  // A to F
+    else if ASCII_LOWER_A <= n && n <= ASCII_LOWER_F { n - ASCII_LOWER_HEX_BIAS }  // a to f
     else { 0 }
   },
 };
@@ -24,21 +66,22 @@ hexVal(c: char32 | #outOfBounds) -> int = match c {
 // Scalar text of code point n; returns "" for surrogates or values above U+10FFFF.
 codePointText(n: int) -> Utf8String = match char32(n) { #invalid -> "", c -> from_codepoint(c) };
 
-// UTF-8 decoder step: decodes 1..4-byte lead prefixes (`<128/224/240/248`) and shifts 6-bit continuation
-// payloads (`cp * 64 + b mod 64`), dropping overlong forms (`cp < d.min`).
+// UTF-8 decoder step: decodes 1..4-byte lead prefixes and shifts 6-bit continuation payloads, dropping
+// overlong forms (`cp < d.min`).
 step(d: Dec, t: Tok) -> Dec = match t {
   #char(c:) -> Dec(need: 0, cp: 0, min: 0, out: from_codepoint(c)),
   #byte(b:) -> if d.need == 0 {
-    if b < 128 { Dec(need: 0, cp: 0, min: 0, out: codePointText(b)) } else if b < 192 {
-      Dec(need: 0, cp: 0, min: 0, out: "")
-    }  // a stray continuation byte
-    else if b < 224 { Dec(need: 1, cp: b mod 32, min: 128, out: "") } else if b < 240 {
-      Dec(need: 2, cp: b mod 16, min: 2048, out: "")
-    } else if b < 248 { Dec(need: 3, cp: b mod 8, min: 65536, out: "") } else {
-      Dec(need: 0, cp: 0, min: 0, out: "")
-    }  // starts no sequence
+    if b < UTF8_ASCII_LIMIT { Dec(need: 0, cp: 0, min: 0, out: codePointText(b)) } else if b
+      < UTF8_CONT_LIMIT { Dec(need: 0, cp: 0, min: 0, out: "") }  // a stray continuation byte
+    else if b < UTF8_2BYTE_LIMIT {
+      Dec(need: 1, cp: b mod UTF8_2BYTE_MASK, min: UTF8_ASCII_LIMIT, out: "")
+    } else if b < UTF8_3BYTE_LIMIT {
+      Dec(need: 2, cp: b mod UTF8_3BYTE_MASK, min: UTF8_3BYTE_MIN, out: "")
+    } else if b < UTF8_4BYTE_LIMIT {
+      Dec(need: 3, cp: b mod UTF8_4BYTE_MASK, min: UTF8_4BYTE_MIN, out: "")
+    } else { Dec(need: 0, cp: 0, min: 0, out: "") }  // starts no sequence
   } else {
-    cp = d.cp * 64 + b mod 64;
+    cp = d.cp * UTF8_CONT_RADIX + b mod UTF8_CONT_RADIX;
     if d.need == 1 {
       Dec(need: 0, cp: 0, min: 0, out: if cp < d.min { "" } else { codePointText(cp) })
     } else { Dec(need: d.need - 1, cp:, min: d.min, out: "") }
@@ -48,12 +91,12 @@ step(d: Dec, t: Tok) -> Dec = match t {
 // Fuses `%XX` escape skipping (`skip`) with stateful UTF-8 decoding (`st`).
 decode(s: Utf8String) -> Utf8String {
   cps = s::codepoints;
-  skip[i in 0..<cps::len] = if (cps[i] else #outOfBounds -> 0) == char32("%") && skip[i - 1] == 0 { 2 } else {
-    max(skip[i - 1] - 1, 0)
-  }
+  skip[i in 0..<cps::len] = if (cps[i] else #outOfBounds -> 0) == char32("%") && skip[i - 1] == 0 {
+    PCT_ESCAPE_FOLLOW
+  } else { max(skip[i - 1] - 1, 0) }
     with skip[-1] = 0;  // skip[i]: characters after i that belong to i's escape
   toks = for i -> c in cps where (skip[i - 1] else #notFound -> 0) == 0 {
-    if c == char32("%") { #byte(b: hexVal(cps[i + 1]) * 16 + hexVal(cps[i + 2])) } else { #char(c:) }
+    if c == char32("%") { #byte(b: hexVal(cps[i + 1]) * HEX_RADIX + hexVal(cps[i + 2])) } else { #char(c:) }
   }.orderedValues;
   st[k in 0..<toks::len] = step(st[k - 1], toks[k] else #outOfBounds -> #char(c: char32(" ")))
     with st[-1] = Dec(need: 0, cp: 0, min: 0, out: "");
