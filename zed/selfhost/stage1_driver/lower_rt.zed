@@ -40,11 +40,14 @@ import stage1_driver.lower_util.{expect_int_vreg};
 
 import stage1_driver.rc_lower.{emit_mark_tagged_ty, unwrap_tagged_container_hit};
 
-import stage1_driver.rc_meta.{s1_type_word_is_rc};
+import stage1_driver.rc_meta.{s1_type_word_is_rc, WORD_BYTES};
 
 import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_is_tagged, s1_union_merge};
 
 import stage1_driver.types.{CompileErr, ModuleEnv, err_check, err_lower};
+
+/// Byte size of a 2-word runtime tuple allocation.
+local PAIR_ALLOC_BYTES = 16;
 
 /// Refines `#any` element/key/value type [old_ty] using concrete [got_ty] on first insertion.
 local refine_any(old_ty: S1Type, got_ty: S1Type) -> S1Type = match old_ty { #any -> got_ty, _ -> old_ty };
@@ -141,10 +144,10 @@ try_lower_builtin_call(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]
   lower_f64_conv_builtin(fn_cnt, em, cname, avs)
 } else if cname == "len" { lower_len_builtin(fn_cnt, em, avs) } else if cname == "clockNow" && avs.len == 0 {
   (em1, cv) = emit_rt_call(fn_cnt, em, "s1_clock_now", []);
-  (b1, sz) = irb_const_i64(em1.b, 16);
+  (b1, sz) = irb_const_i64(em1.b, PAIR_ALLOC_BYTES);
   (em2, tp) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em1.exts), "zed_s1_alloc", [sz]);
   b2 = irb_store_i64(em2.b, tp, cv, 0);
-  b3 = irb_store_i64(b2, tp, cv, 8);
+  b3 = irb_store_i64(b2, tp, cv, WORD_BYTES);
   (Emit(b: b3, exts: em2.exts), #boxed(tp, #tuple([#int, #int])))
 } else {
   match try_lower_math_builtin(fn_cnt, em, cname, avs) { #notMathBuiltin -> #notBuiltin, res -> res }

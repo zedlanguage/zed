@@ -21,6 +21,42 @@ import syntax.ast.ty_pat_arena.{arena_type_bracket_refines, arena_type_where_ref
 
 import stage1_driver.types.{CompileErr, err_check, err_crypto};
 
+/// ASCII double-quote byte (`'"'`).
+local ASCII_DQUOTE = 34;
+
+/// ASCII left-parenthesis byte (`'('`).
+local ASCII_LPAREN = 40;
+
+/// ASCII right-parenthesis byte (`')'`).
+local ASCII_RPAREN = 41;
+
+/// ASCII asterisk byte (`'*'`).
+local ASCII_STAR = 42;
+
+/// ASCII plus byte (`'+'`).
+local ASCII_PLUS = 43;
+
+/// ASCII minus byte (`'-'`).
+local ASCII_MINUS = 45;
+
+/// ASCII `'0'` byte.
+local ASCII_DIGIT_0 = 48;
+
+/// ASCII `'9'` byte.
+local ASCII_DIGIT_9 = 57;
+
+/// ASCII question-mark byte (`'?'`).
+local ASCII_QMARK = 63;
+
+/// ASCII underscore byte (`'_'`).
+local ASCII_UNDERSCORE = 95;
+
+/// Decimal integer radix (`10`).
+local DEC_RADIX = 10;
+
+/// Maximum signed 64-bit integer ($2^{63} - 1$) for open-ended upper range bounds.
+local I64_MAX = 9223372036854775807;
+
 /// Extracted static facet metadata (`taint`, `unit`, range bounds, `where` refinement) for a type expression.
 struct StaticTypeMeta {
   taint: Utf8String,
@@ -49,7 +85,7 @@ empty_type_meta() -> StaticTypeMeta = StaticTypeMeta(
 
 /// Parses a decimal integer literal string [s] with optional `-` sign into `int | #none`.
 parse_static_int_str(s: Utf8String) -> (bool, int) = if s.len == 0 { (false, 0) } else {
-  neg = (s.byte_at(0) else #outOfBounds -> 0) == 45;
+  neg = (s.byte_at(0) else #outOfBounds -> 0) == ASCII_MINUS;
   start = if neg then 1 else 0;
   if start >= s.len { (false, 0) } else {
     st = loop i {
@@ -58,10 +94,10 @@ parse_static_int_str(s: Utf8String) -> (bool, int) = if s.len == 0 { (false, 0) 
       initial .ok = true;
       while idx < s.len && ok;
       b = s.byte_at(idx) else #outOfBounds -> 0;
-      if b == 95 {
+      if b == ASCII_UNDERSCORE {
         idx' = idx + 1;
-      } else if b >= 48 && b <= 57 {
-        acc' = acc * 10 + (b - 48);
+      } else if b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9 {
+        acc' = acc * DEC_RADIX + (b - ASCII_DIGIT_0);
         idx' = idx + 1;
       } else {
         ok' = false;
@@ -93,7 +129,10 @@ extract_facet_arg_name(arena: AstArena, it: StringInterner, eid: ExprId) -> Utf8
   #atom(sym) -> interner_resolve_or_empty(it, sym),
   #string(sym) -> {
     raw = interner_resolve_or_empty(it, sym);
-    if raw.len >= 2 && (raw.byte_at(0) else #outOfBounds -> 0) == 34 then raw.slice(1, raw.len - 1) else raw
+    if raw.len >= 2 && (raw.byte_at(0) else #outOfBounds -> 0) == ASCII_DQUOTE then raw.slice(
+      1,
+      raw.len - 1,
+    ) else raw
   },
   #binary(b) -> {
     ls = extract_facet_arg_name(arena, it, b.lhs);
@@ -122,7 +161,7 @@ local apply_range_bound_meta(
   (lok, lo_v) = eval_opt_int_expr(arena, it, low);
   (hok, hi_v) = eval_opt_int_expr(arena, it, high);
   if lok && !hok {
-    meta with { has_range = true, range_lo = lo_v, range_hi = 9223372036854775807, range_incl = true }
+    meta with { has_range = true, range_lo = lo_v, range_hi = I64_MAX, range_incl = true }
   } else if !lok || !hok { meta } else if if incl then lo_v > hi_v else lo_v >= hi_v {
     err_check("E_INVALID_RANGE: empty integer range bound")
   } else { meta with { has_range = true, range_lo = lo_v, range_hi = hi_v, range_incl = incl } }
@@ -223,17 +262,7 @@ extract_type_meta(arena: AstArena, it: StringInterner, tid: TypeId) -> StaticTyp
     },
   };
   (taint0, unit0, order0) = f_res;
-  base_meta = StaticTypeMeta(
-    taint: taint0,
-    unit: unit0,
-    order: order0,
-    has_range: false,
-    range_lo: 0,
-    range_hi: 0,
-    range_incl: true,
-    has_where: has_w,
-    has_len_range: false,
-  );
+  base_meta = empty_type_meta() with { taint = taint0, unit = unit0, order = order0, has_where = has_w };
   match arena_ty(arena, tid) {
     #range(tr) -> apply_range_bound_meta(
       arena,
@@ -261,15 +290,7 @@ is_unbounded_int_type(arena: AstArena, it: StringInterner, tid: TypeId) -> bool 
   _ -> false,
 };
 
-/// Validates annotations on top-level declaration [did]: `@capability(...)` and `@ensure(false)`.
-///
-/// ## Params
-/// - [arena]: Parsed module `AstArena`.
-/// - [it]: Module `StringInterner`.
-/// - [did]: Top-level `DeclId`.
-///
-/// ## Returns
-/// `#ok` or fail-closed [CompileErr].
+/// Validates annotations on top-level declaration [did]: `@capability(...)` and `@ensure`/`@require`.
 check_decl_annots_static(arena: AstArena, it: StringInterner, did: DeclId) -> #ok
   | CompileErr = match arena_decl(arena, did) {
   #annotated(da) -> {
@@ -347,11 +368,7 @@ unwrap_decl_annots_static(arena: AstArena, it: StringInterner, did: DeclId) -> (
             #outOfBounds -> (f_cs, f_san, f_pure),
             an -> {
               nm = interner_resolve_or_empty(it, an.name);
-              (
-                if nm == "cryptosafe" then true else f_cs,
-                if nm == "sanitizer" then true else f_san,
-                if nm == "pure" then true else f_pure,
-              )
+              (f_cs || nm == "cryptosafe", f_san || nm == "sanitizer", f_pure || nm == "pure")
             },
           };
           f_cs' = ncs;
@@ -372,14 +389,6 @@ unwrap_decl_annots_static(arena: AstArena, it: StringInterner, did: DeclId) -> (
 }
 
 /// Validates struct `matching` PEG grammar for nullable star repetitions (e.g. `("a"?)*`, `("")*`).
-///
-/// ## Params
-/// - [arena]: Parsed module `AstArena`.
-/// - [it]: Module `StringInterner`.
-/// - [did]: Inner struct `DeclId`.
-///
-/// ## Returns
-/// `#ok` or fail-closed `E_USER_GRAMMAR_INVALID` [CompileErr].
 check_struct_grammar_static(arena: AstArena, it: StringInterner, did: DeclId) -> #ok
   | CompileErr = match arena_struct_grammar(arena, did) {
   #none -> #ok,
@@ -389,27 +398,23 @@ check_struct_grammar_static(arena: AstArena, it: StringInterner, did: DeclId) ->
       initial .hit = false;
       while i < g.len && !hit;
       b = g.byte_at(i) else #outOfBounds -> 0;
-      if b == 42 || b == 43 {
+      if b == ASCII_STAR || b == ASCII_PLUS {
         // Check for `?*`, `**`, `""*`, `)*` where preceding group contains `?` or `*` or `""`.
         prev = if i > 0 then (g.byte_at(i - 1) else #outOfBounds -> 0) else 0;
-        if prev == 63 || prev == 42 {
+        if prev == ASCII_QMARK || prev == ASCII_STAR {
           hit' = true;
-        } else if prev == 41 {
+        } else if prev == ASCII_RPAREN {
           has_null = loop j {
             initial .k = i - 2;
             initial .nh = false;
-            while k >= 0 && !nh && (g.byte_at(k) else #outOfBounds -> 0) != 40;
+            while k >= 0 && !nh && (g.byte_at(k) else #outOfBounds -> 0) != ASCII_LPAREN;
             ck = g.byte_at(k) else #outOfBounds -> 0;
-            if ck == 63 || ck == 42 {
-              nh' = true;
-            } else if ck == 34 && k > 0 && (g.byte_at(k - 1) else #outOfBounds -> 0) == 34 {
-              nh' = true;
-            };
+            nh' = ck == ASCII_QMARK
+              || ck == ASCII_STAR
+              || ck == ASCII_DQUOTE && k > 0 && (g.byte_at(k - 1) else #outOfBounds -> 0) == ASCII_DQUOTE;
             k' = k - 1;
           }.nh;
-          if has_null {
-            hit' = true;
-          };
+          hit' = has_null;
         };
       };
     }.hit;
@@ -458,14 +463,10 @@ collect_fn_facet_info(
   match pst.err {
     #err(e) -> #err(e),
     #none -> {
-      rtid = f.ret_ty else #none -> -1;
-      if rtid < 0 {
-        FnFacetInfo(param_metas: pst.metas, ret_meta: empty_type_meta(), is_sanitizer: is_san, is_pure:)
-      } else {
-        match extract_type_meta(arena, it, rtid) {
-          #err(e) -> #err(e),
-          rm -> FnFacetInfo(param_metas: pst.metas, ret_meta: rm, is_sanitizer: is_san, is_pure:),
-        }
+      rm_res = match f.ret_ty { #none -> empty_type_meta(), rtid -> extract_type_meta(arena, it, rtid) };
+      match rm_res {
+        #err(e) -> #err(e),
+        rm -> FnFacetInfo(param_metas: pst.metas, ret_meta: rm, is_sanitizer: is_san, is_pure:),
       }
     },
   }

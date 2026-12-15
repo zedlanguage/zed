@@ -14,6 +14,8 @@ import stage1_driver.s1_types.{S1Type};
 
 import stage1_driver.types.{CompileErr, err_check};
 
+import stage1_driver.rc_meta.{WORD_BYTES};
+
 /// Refines `#any` element/key/value type [old_ty] using concrete [got_ty] on first insertion.
 local refine_any_coll(old_ty: S1Type, got_ty: S1Type) -> S1Type = match old_ty {
   #any -> got_ty,
@@ -33,7 +35,7 @@ lower_bytes_ctor(fn_cnt: int, em: Emit, avs: [LowerVal]) -> (Emit, LowerVal) | C
     },
   }
 } else {
-  (b0, sz) = irb_const_i64(em.b, avs.len * 8);
+  (b0, sz) = irb_const_i64(em.b, avs.len * WORD_BYTES);
   (em0, buf) = emit_rt_call(fn_cnt, Emit(b: b0, exts: em.exts), "s1_heap_alloc", [sz]);
   st = loop k {
     initial .cur = em0;
@@ -44,7 +46,7 @@ lower_bytes_ctor(fn_cnt: int, em: Emit, avs: [LowerVal]) -> (Emit, LowerVal) | C
         err' = #err(e);
       },
       bv -> {
-        cur' = Emit(b: irb_store_i64(cur.b, buf, bv, k * 8), exts: cur.exts);
+        cur' = Emit(b: irb_store_i64(cur.b, buf, bv, k * WORD_BYTES), exts: cur.exts);
       },
     };
   };
@@ -68,7 +70,7 @@ lower_arr_slice_or_ext(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, method: Utf
     match avs[0] else #outOfBounds -> #void {
       #boxed(rp, _) -> {
         (b1, lo) = irb_load_i64(em.b, rp, 0);
-        (b2, hi) = irb_load_i64(b1, rp, 8);
+        (b2, hi) = irb_load_i64(b1, rp, WORD_BYTES);
         (em1, np) = emit_rt_call(fn_cnt, Emit(b: b2, exts: em.exts), "s1_arr_slice", [ptr, lo, hi]);
         (em1, #arr(np, ety, -1))
       },

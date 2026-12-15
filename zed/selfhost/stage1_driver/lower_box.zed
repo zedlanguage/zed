@@ -39,7 +39,7 @@ import stage1_driver.rc_lower.{
   emit_mark_word_ty,
 };
 
-import stage1_driver.rc_meta.{s1_types_rc_flags};
+import stage1_driver.rc_meta.{s1_types_rc_flags, WORD_BYTES};
 
 import stage1_driver.lower_frames.{AggVal, Emit, LowerVal, ext_pool_intern};
 
@@ -53,6 +53,9 @@ import stage1_driver.s1_types.{
 };
 
 import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, StructLayout, empty_struct_layout, err_check};
+
+/// Maximum arity for unboxed multi-word scalar tuple passing.
+local MAX_UNBOXED_TUPLE_ARITY = 3;
 
 /// Returns `true` iff struct [sl] uses zero-allocation inline SSA scalarization (`<= 2` `int`/`bool` fields
 /// and zero field defaults).
@@ -72,7 +75,8 @@ s1_struct_is_scalarized(sl: StructLayout) -> bool = sl.fields.len <= 2
 s1_map_key_kind(kty: S1Type) -> int = match kty {
   #str -> 1,
   #bytes -> 1,
-  #tuple(ts) -> if ts.len == 2 then 2 else if ts.len == 3 then 3 else 0,
+  #tuple(ts) -> if ts.len == 2 then 2 else if ts.len
+    == MAX_UNBOXED_TUPLE_ARITY then MAX_UNBOXED_TUPLE_ARITY else 0,
   _ -> 0,
 };
 
@@ -140,7 +144,7 @@ emit_rt_call_word(fn_cnt: int, em: Emit, cname: Utf8String, args: [int]) -> (Emi
   (Emit(b: b1, exts: ex2), lo, hi)
 }
 
-/// Allocates a heap-boxed `n`-word object storing [words] contiguously at `k * 8`.
+/// Allocates a heap-boxed `n`-word object storing [words] contiguously at `k * WORD_BYTES`.
 emit_alloc_words(fn_cnt: int, em: Emit, words: [int]) -> (Emit, int) {
   n = words.len;
   (b0, nw) = irb_const_i64(em.b, if n > 0 then n else 1);
@@ -148,7 +152,7 @@ emit_alloc_words(fn_cnt: int, em: Emit, words: [int]) -> (Emit, int) {
   b_done = loop k {
     initial .cur = em1.b;
     while k < n;
-    cur' = irb_store_i64(cur, ptr, gi(words, k, 0), k * 8);
+    cur' = irb_store_i64(cur, ptr, gi(words, k, 0), k * WORD_BYTES);
   }.cur;
   (Emit(b: b_done, exts: em1.exts), ptr)
 }
@@ -213,7 +217,7 @@ unbox_word_to_val(mod_env: ModuleEnv, em: Emit, wv: int, ty: S1Type) -> (
           (em, #agg(make_scalar_struct_agg(sl, [])))
         } else if sl.fields.len == 1 { (em, #agg(make_scalar_struct_agg(sl, [wv]))) } else {
           (b1, f0) = irb_load_i64(em.b, wv, 0);
-          (b2, f1) = irb_load_i64(b1, wv, 8);
+          (b2, f1) = irb_load_i64(b1, wv, WORD_BYTES);
           (Emit(b: b2, exts: em.exts), #agg(make_scalar_struct_agg(sl, [f0, f1])))
         }
       },
@@ -274,7 +278,7 @@ local promote_tuple_slot_to_tagged(mod_env: ModuleEnv, em: Emit, wk: int, gt: S1
           while j < iwt.len;
           sgt = inner_gt[j] else #outOfBounds -> #any;
           swt = iwt[j] else #outOfBounds -> #any;
-          (b1, sw) = emit_load_typed_word(mod_env, cur.b, wk, j * 8, sgt);
+          (b1, sw) = emit_load_typed_word(mod_env, cur.b, wk, j * WORD_BYTES, sgt);
           if s1_type_is_tagged(swt) && !s1_type_is_tagged(sgt) {
             (b2, z) = irb_const_i64(b1, 0);
             (em1, pw) = emit_box_pair_for_ty(mod_env, Emit(b: b2, exts: cur.exts), z, sw, swt);
@@ -306,7 +310,7 @@ local coerce_tuple_elems(mod_env: ModuleEnv, em: Emit, lv: LowerVal, want_ts: [S
         while k < want_ts.len;
         gt = got_ts[k] else #outOfBounds -> #any;
         wt = want_ts[k] else #outOfBounds -> #any;
-        (b1, wk) = emit_load_typed_word(mod_env, cur.b, ptr, k * 8, gt);
+        (b1, wk) = emit_load_typed_word(mod_env, cur.b, ptr, k * WORD_BYTES, gt);
         if s1_type_is_tagged(wt) && !s1_type_is_tagged(gt) {
           (em1, pw) = promote_tuple_slot_to_tagged(mod_env, Emit(b: b1, exts: cur.exts), wk, gt, wt);
           cur' = em1;

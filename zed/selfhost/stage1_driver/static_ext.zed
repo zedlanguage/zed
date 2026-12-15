@@ -22,11 +22,23 @@ import stage1_driver.static_facets.{
 
 import stage1_driver.types.{CompileErr, err_check};
 
+/// Byte length of the `log` unit prefix.
+local LOG_UNIT_PREFIX_LEN = 3;
+
+/// ASCII `'l'`.
+local ASCII_LOWER_L = 108;
+
+/// ASCII `'o'`.
+local ASCII_LOWER_O = 111;
+
+/// ASCII `'g'`.
+local ASCII_LOWER_G = 103;
+
 /// Returns `true` if [u] starts with `"log"` (logarithmic unit forbidden under differentiation).
-local is_log_unit(u: Utf8String) -> bool = u.len >= 3
-  && (u.byte_at(0) else #outOfBounds -> 0) == 108
-  && (u.byte_at(1) else #outOfBounds -> 0) == 111
-  && (u.byte_at(2) else #outOfBounds -> 0) == 103;
+local is_log_unit(u: Utf8String) -> bool = u.len >= LOG_UNIT_PREFIX_LEN
+  && (u.byte_at(0) else #outOfBounds -> 0) == ASCII_LOWER_L
+  && (u.byte_at(1) else #outOfBounds -> 0) == ASCII_LOWER_O
+  && (u.byte_at(2) else #outOfBounds -> 0) == ASCII_LOWER_G;
 
 /// Returns `true` if adding or subtracting units [lu] and [ru] is a valid affine temperature shift (`degC`
 /// +/- `K` or `degF` +/- `K`).

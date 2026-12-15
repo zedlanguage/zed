@@ -18,6 +18,8 @@ import stage1_driver.rc_lower.{emit_load_typed_word};
 
 import stage1_driver.s1_types.{S1Type};
 
+import stage1_driver.rc_meta.{WORD_BYTES};
+
 /// Binds named/shorthand fields of atom pattern [pa] against payload word [pv_opt] and returns
 /// `(updated_em, updated_env, pushed_sub_pat_pairs)`.
 bind_named_atom_pat_fields(
@@ -57,7 +59,7 @@ bind_named_atom_pat_fields(
             unbox_word_to_val(ro.mod_env, cur, pv_opt, pty)
           } else {
             et = etys[fidx] else #outOfBounds -> #any;
-            (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, pv_opt, fidx * 8, et);
+            (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, pv_opt, fidx * WORD_BYTES, et);
             unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, et)
           };
           match pf.pat {
@@ -93,7 +95,7 @@ bind_record_pat_fields(
       #outOfBounds -> (cur, env2, subs),
       pf -> {
         (em1, sub_lv) = if pv_opt >= 0 {
-          (b1, wk) = irb_load_i64(cur.b, pv_opt, k * 8);
+          (b1, wk) = irb_load_i64(cur.b, pv_opt, k * WORD_BYTES);
           (Emit(b: b1, exts: cur.exts), #val(wk, #any))
         } else { (cur, #val(0, #any)) };
         match pf.pat {

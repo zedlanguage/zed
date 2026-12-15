@@ -16,6 +16,27 @@ import syntax.ast.ty_pat.{TypeArg};
 
 import stage1_driver.s1_types.{S1Type, s1_type_is_tagged, s1_union_merge};
 
+/// Maximum byte length of a fixed-width integer type name (e.g. `u128`).
+local INT_TYPE_NAME_MAX_LEN = 4;
+
+/// ASCII `'i'` (signed integer type prefix).
+local ASCII_LOWER_I = 105;
+
+/// ASCII `'u'` (unsigned integer type prefix).
+local ASCII_LOWER_U = 117;
+
+/// ASCII `'0'`.
+local ASCII_DIGIT_0 = 48;
+
+/// ASCII `'9'`.
+local ASCII_DIGIT_9 = 57;
+
+/// ASCII `'A'`.
+local ASCII_UPPER_A = 65;
+
+/// ASCII `'Z'`.
+local ASCII_UPPER_Z = 90;
+
 /// Worklist frame for strictly iterative AST `TypeId` resolution (`O(1)` native stack).
 local type RFrame = #res(TypeId)
   | #mkArr
@@ -58,14 +79,14 @@ local is_builtin_int_ty(nm: Utf8String) -> bool = nm == "int"
 /// Returns `true` iff [nm] is an arbitrary-width integer type `i<N>` or `u<N>` (`1 <= N <= 128`).
 local is_arb_width_int_ty(nm: Utf8String) -> bool {
   n = nm.byte_len;
-  if n < 2 || n > 4 { false } else {
+  if n < 2 || n > INT_TYPE_NAME_MAX_LEN { false } else {
     b0 = nm.byte_at(0) else #outOfBounds -> 0;
-    if b0 != 105 && b0 != 117 { false } else {
+    if b0 != ASCII_LOWER_I && b0 != ASCII_LOWER_U { false } else {
       loop k {
         initial .ok = true;
         while k < n && ok;
         bk = nm.byte_at(k) else #outOfBounds -> 0;
-        if k > 0 && (bk < 48 || bk > 57) {
+        if k > 0 && (bk < ASCII_DIGIT_0 || bk > ASCII_DIGIT_9) {
           ok' = false;
         };
       }.ok
@@ -132,8 +153,8 @@ local resolve_named_ty(
   || nm == "Dual"
   || nm == "Jet"
   || nm.byte_len == 1
-    && (nm.byte_at(0) else #outOfBounds -> 0) >= 65
-    && (nm.byte_at(0) else #outOfBounds -> 0) <= 90 { #any } else { #unknownType(nm) };
+    && (nm.byte_at(0) else #outOfBounds -> 0) >= ASCII_UPPER_A
+    && (nm.byte_at(0) else #outOfBounds -> 0) <= ASCII_UPPER_Z { #any } else { #unknownType(nm) };
 
 /// Pops the last [n] resolved [S1Type]s from [vals] preserving original order.
 local pop_n_tys(vals: [S1Type], n: int) -> ([S1Type], [S1Type]) {

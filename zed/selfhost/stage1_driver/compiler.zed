@@ -36,11 +36,53 @@ import stage1_driver.static_check.{run_unit_static_checks};
 
 import stage1_driver.types.{CheckSummary, CompileErr, FnSig, empty_fn_sig, err_backend, err_crypto};
 
+/// Maximum callee-saved GPRs allocated by `x64_full` register allocator.
+local RA_MAX_CALLEE_GPRS = 5;
+
+/// Maximum caller-saved GPRs allocated by `x64_full` register allocator.
+local RA_MAX_CALLER_GPRS = 4;
+
+/// Maximum XMM registers allocated by `x64_full` register allocator.
+local RA_MAX_XMMS = 13;
+
+/// Maximum unsigned 8-bit byte value (`0xFF`).
+local U8_MAX = 255;
+
+/// Byte width of an x86-64 `rel32` relocation patch slot.
+local RELOC_SLOT_BYTES = 4;
+
+/// Negative benchmark status code for `#parse` errors.
+local ERR_CODE_PARSE = -1;
+
+/// Negative benchmark status code for `#check` errors.
+local ERR_CODE_CHECK = -2;
+
+/// Negative benchmark status code for `#lower` errors.
+local ERR_CODE_LOWER = -3;
+
+/// Negative benchmark status code for `#backend` errors.
+local ERR_CODE_BACKEND = -4;
+
+/// Negative benchmark status code for `#crypto` errors.
+local ERR_CODE_CRYPTO = -5;
+
+/// Negative benchmark status code for `#format` errors.
+local ERR_CODE_FORMAT = -6;
+
+/// Negative benchmark status code for `#importCycle` errors.
+local ERR_CODE_IMPORT_CYCLE = -7;
+
+/// Deterministic probe key passed to `bench_o1_classify_probe` during self-check.
+local SELF_CHECK_PROBE_KEY = 7;
+
+/// Minimum expected ELF64 `.o` byte length for the self-check smoke module.
+local SELF_CHECK_MIN_ELF_BYTES = 256;
+
+/// Decimal shift multiplier packing `elf_len` above `o1` probe digest in `stage1_pure_self_check`.
+local SELF_CHECK_DIGEST_SCALE = 10000;
+
 /// Result of draining lifted closures keeping `IrFunc` map, `ExtPool`, and `RodataPool` separated.
 local struct DrainOut { ir_m: Map(int, IrFunc), exts: ExtPool, rd: RodataPool }
-
-/// Result of emitting function-ref wrapper thunks keeping `IrFunc` map and `ExtPool` separated.
-local struct ThunksOut { ir_m: Map(int, IrFunc), exts: ExtPool, rd: RodataPool }
 
 /// Drains all queued [PendingClosure]s iteratively (including nested closures) into [ir0].
 local drain_pending_closures(
@@ -95,7 +137,7 @@ local emit_all_fnref_thunks(
   ir0: Map(int, IrFunc),
   exts0: ExtPool,
   rd0: RodataPool,
-) -> ThunksOut | CompileErr {
+) -> DrainOut | CompileErr {
   st = loop k {
     initial .ir_m = ir0;
     initial .exts = exts0;
@@ -120,7 +162,7 @@ local emit_all_fnref_thunks(
       },
     };
   };
-  match st.err { #err(e) -> #err(e), #none -> ThunksOut(ir_m: st.ir_m, exts: st.exts, rd: st.rd) }
+  match st.err { #err(e) -> #err(e), #none -> DrainOut(ir_m: st.ir_m, exts: st.exts, rd: st.rd) }
 }
 
 /// Lowers every user function, lifted closure, and function-reference thunk across all modules in [ws0].
@@ -183,9 +225,9 @@ local lower_workspace_fns(ws0: WorkspaceEnv) -> ([FnSig], [IrFunc], ExtPool, Rod
 /// Compiles and independently verifies one lowered `IrFunc` via `x64_full`'s `compile_and_verify_fn`.
 local compile_one_verified(irf: IrFunc, sig: FnSig) -> UnitImage | CompileErr = match compile_and_verify_fn(
   irf,
-  5,
-  4,
-  13,
+  RA_MAX_CALLEE_GPRS,
+  RA_MAX_CALLER_GPRS,
+  RA_MAX_XMMS,
   sig.init_sec_gpr,
   0,
 ) {
@@ -205,7 +247,7 @@ local to_u8_bytes_checked(raw: [int]) -> [int[0..=255]] | CompileErr {
     initial .ok = true;
     while i < raw.len && ok;
     b = gi(raw, i, -1);
-    if b >= 0 && b <= 255 {
+    if b >= 0 && b <= U8_MAX {
       out' = out.push(b);
     } else {
       ok' = false;
@@ -221,7 +263,7 @@ local validate_composed_relocs(comp: ComposedText, total_global_syms: int) -> bo
   roff = gi(comp.reloc_offs, i, -1);
   rsym = gi(comp.reloc_syms, i, -2);
   sym_ok = rsym == RELOC_SYM_RODATA || rsym >= 0 && rsym < total_global_syms;
-  if roff < 0 || roff + 4 > comp.code.len || !sym_ok {
+  if roff < 0 || roff + RELOC_SLOT_BYTES > comp.code.len || !sym_ok {
     ok' = false;
   };
 }.ok;
@@ -409,37 +451,23 @@ check_source(src: Utf8String) -> CheckSummary | CompileErr = check_workspace(
 /// Maps a [CompileErr] to a distinct negative integer status code for pure benchmark wrappers.
 local err_to_neg_code(err: CompileErr) -> int = match err {
   #err(d) -> match d.kind {
-    #parse -> -1,
-    #check -> -2,
-    #lower -> -3,
-    #backend -> -4,
-    #crypto -> -5,
-    #format -> -6,
-    #importCycle -> -7,
+    #parse -> ERR_CODE_PARSE,
+    #check -> ERR_CODE_CHECK,
+    #lower -> ERR_CODE_LOWER,
+    #backend -> ERR_CODE_BACKEND,
+    #crypto -> ERR_CODE_CRYPTO,
+    #format -> ERR_CODE_FORMAT,
+    #importCycle -> ERR_CODE_IMPORT_CYCLE,
   },
 };
 
 /// Pure benchmark helper compiling single module [src] into an ELF64 `.o` and returning its byte length.
-///
-/// ## Params
-/// - [src]: UTF-8 Zed source text.
-///
-/// ## Returns
-/// Emitted ELF64 `.o` byte length (`> 0`), or negative error code on failure.
 bench_compile_source_elf_len(src: Utf8String) -> int = match compile_source_to_elf64_obj(src) {
   #err(d) -> err_to_neg_code(#err(d)),
   elf -> elf.len,
 };
 
-/// Pure benchmark helper compiling a pre-built multi-module workspace [sources] from [entry_name] into an
-/// ELF64 `.o` and returning its byte length (zero setup noise inside measured closure).
-///
-/// ## Params
-/// - [sources]: Pre-built map from dotted module name to UTF-8 `.zed` source.
-/// - [entry_name]: Entry module name.
-///
-/// ## Returns
-/// Emitted ELF64 `.o` byte length (`> 0`), or negative error code on failure.
+/// Pure benchmark helper compiling workspace [sources] from [entry_name] into ELF64 `.o` byte length.
 bench_compile_workspace_elf_len(
   sources: Map(Utf8String, Utf8String),
   entry_name: Utf8String,
@@ -455,6 +483,6 @@ bench_compile_workspace_elf_len(
 stage1_pure_self_check() -> int {
   src = "add2(a: int, b: int) -> int = a + b * 2;\nmain() -> int = add2(10, 16);\n";
   elf_len = bench_compile_source_elf_len(src);
-  o1 = bench_o1_classify_probe(7);
-  if elf_len > 256 then elf_len * 10000 + o1 else -1
+  o1 = bench_o1_classify_probe(SELF_CHECK_PROBE_KEY);
+  if elf_len > SELF_CHECK_MIN_ELF_BYTES then elf_len * SELF_CHECK_DIGEST_SCALE + o1 else -1
 }

@@ -150,6 +150,27 @@ fp_is_word(p: FastP, word: Utf8String) -> bool = match fp_cur(p) {
   _ -> false,
 };
 
+/// Binary operator precedence: logical OR (`||`).
+local PREC_OR = 1;
+
+/// Binary operator precedence: logical AND (`&&`).
+local PREC_AND = 2;
+
+/// Binary operator precedence: equality (`==`, `!=`).
+local PREC_EQ = 3;
+
+/// Binary operator precedence: ordering comparisons (`<`, `<=`, `>`, `>=`).
+local PREC_CMP = 4;
+
+/// Binary operator precedence: additive and concatenation (`+`, `-`, `++`).
+local PREC_ADD = 5;
+
+/// Binary operator precedence: multiplicative (`*`, `/`, `div`, `mod`).
+local PREC_MUL = 6;
+
+/// Token lookahead offset past `{ ident :` when distinguishing a block from a record literal.
+local REC_LOOKAHEAD_OFF = 3;
+
 /// Maps a binary operator `TokenKind` to `(BinOp, precedence)` (`1..=5`), or `#none`.
 ///
 /// ## Params
@@ -158,21 +179,21 @@ fp_is_word(p: FastP, word: Utf8String) -> bool = match fp_cur(p) {
 /// ## Returns
 /// `(BinOp, precedence)` or `#none`.
 fp_tok_binop(k: TokenKind) -> (BinOp, int) | #none = match k {
-  #pipePipe -> (#or, 1),
-  #ampAmp -> (#and, 2),
-  #eqEq -> (#eq, 3),
-  #notEq -> (#ne, 3),
-  #lt -> (#lt, 4),
-  #le -> (#le, 4),
-  #gt -> (#gt, 4),
-  #ge -> (#ge, 4),
-  #plus -> (#add, 5),
-  #minus -> (#sub, 5),
-  #plusPlus -> (#concat, 5),
-  #star -> (#mul, 6),
-  #slash -> (#div, 6),
-  #kw(#div) -> (#intDiv, 6),
-  #kw(#mod) -> (#mod, 6),
+  #pipePipe -> (#or, PREC_OR),
+  #ampAmp -> (#and, PREC_AND),
+  #eqEq -> (#eq, PREC_EQ),
+  #notEq -> (#ne, PREC_EQ),
+  #lt -> (#lt, PREC_CMP),
+  #le -> (#le, PREC_CMP),
+  #gt -> (#gt, PREC_CMP),
+  #ge -> (#ge, PREC_CMP),
+  #plus -> (#add, PREC_ADD),
+  #minus -> (#sub, PREC_ADD),
+  #plusPlus -> (#concat, PREC_ADD),
+  #star -> (#mul, PREC_MUL),
+  #slash -> (#div, PREC_MUL),
+  #kw(#div) -> (#intDiv, PREC_MUL),
+  #kw(#mod) -> (#mod, PREC_MUL),
   _ -> #none,
 };
 
@@ -209,7 +230,7 @@ fp_looks_like_block(p: FastP) -> bool {
       #ident(_) -> match k2 {
         #colon -> {
           loop {
-            initial j = p.pos + 3;
+            initial j = p.pos + REC_LOOKAHEAD_OFF;
             initial .saw_eq = false;
             initial done = false;
             while j < close && !done;

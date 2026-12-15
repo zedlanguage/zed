@@ -20,10 +20,10 @@ import stage1_driver.const_eval.{unwrap_decl_annots};
 import stage1_driver.types.{parse_int_lit_signed};
 
 /// Maximum evaluation steps per test or `main()` invocation (prevents non-termination).
-local MAX_EVAL_STEPS: int = 100000;
+local MAX_EVAL_STEPS = 100000;
 
 /// Maximum call-frame nesting depth for pure function calls.
-local MAX_CALL_DEPTH: int = 32;
+local MAX_CALL_DEPTH = 32;
 
 /// Runtime value produced by the pure iterative evaluator.
 ///

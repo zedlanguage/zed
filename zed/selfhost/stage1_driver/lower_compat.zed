@@ -14,6 +14,8 @@ import syntax.ast.dot_assign_arena.{arena_is_stmt_exposed, arena_stmt_exposed_na
 
 import syntax.ast.gen.{primed_base_of};
 
+import syntax.ast.expr_ops.{CallArg};
+
 import syntax.ast.ids.{ExprId, StmtId};
 
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
@@ -23,6 +25,12 @@ import stage1_driver.s1_types.{S1Type, atom_tag_id};
 import stage1_driver.parse_f64.{parse_f64_lit_bits};
 
 import stage1_driver.types.{FnSig, parse_int_lit_signed};
+
+/// Emits a zero fallback default value of type [pty].
+local eval_default_zero(em: Emit, pty: S1Type) -> (Emit, LowerVal) {
+  (b1, zv) = irb_const_i64(em.b, 0);
+  (Emit(b: b1, exts: em.exts), #val(zv, pty))
+}
 
 /// Evaluates a simple constant default parameter expression into a lowered [LowerVal].
 local eval_default_expr(ro: LowerRo, em: Emit, eid: ExprId, pty: S1Type) -> (
@@ -56,32 +64,14 @@ local eval_default_expr(ro: LowerRo, em: Emit, eid: ExprId, pty: S1Type) -> (
         (b1, v) = irb_const_i64(em.b, iv);
         (Emit(b: b1, exts: em.exts), #val(v, #int))
       },
-      _ -> {
-        (b1, zv) = irb_const_i64(em.b, 0);
-        (Emit(b: b1, exts: em.exts), #val(zv, pty))
-      },
+      _ -> eval_default_zero(em, pty),
     },
-    _ -> {
-      (b1, zv) = irb_const_i64(em.b, 0);
-      (Emit(b: b1, exts: em.exts), #val(zv, pty))
-    },
+    _ -> eval_default_zero(em, pty),
   },
-  _ -> {
-    (b1, zv) = irb_const_i64(em.b, 0);
-    (Emit(b: b1, exts: em.exts), #val(zv, pty))
-  },
+  _ -> eval_default_zero(em, pty),
 };
 
 /// Pads omitted trailing call arguments [avs] with declared parameter defaults when `avs.len < sig.arity`.
-///
-/// ## Params
-/// - [ro]: Immutable lowering context.
-/// - [em]: Current [Emit] state.
-/// - [sig]: Resolved callee signature.
-/// - [avs]: Caller-supplied argument values.
-///
-/// ## Returns
-/// Updated `(Emit, [LowerVal])` with defaults appended when all omitted parameters declare defaults.
 pad_default_args(ro: LowerRo, em: Emit, sig: FnSig, avs: [LowerVal]) -> (Emit, [LowerVal]) = if avs.len
   >= sig.arity
   || sig.decl_id < 0 { (em, avs) } else {
@@ -117,20 +107,56 @@ pad_default_args(ro: LowerRo, em: Emit, sig: FnSig, avs: [LowerVal]) -> (Emit, [
   }
 };
 
+/// ASCII horizontal tab byte (`'\t'`).
+local ASCII_TAB = 9;
+
+/// ASCII line-feed byte (`'\n'`).
+local ASCII_LF = 10;
+
+/// ASCII carriage-return byte (`'\r'`).
+local ASCII_CR = 13;
+
+/// ASCII space byte (`' '`).
+local ASCII_SPACE = 32;
+
+/// ASCII double-quote byte (`'"'`).
+local ASCII_DQUOTE = 34;
+
+/// ASCII `'0'` byte.
+local ASCII_DIGIT_0 = 48;
+
+/// ASCII `'9'` byte.
+local ASCII_DIGIT_9 = 57;
+
+/// ASCII colon byte (`':'`).
+local ASCII_COLON = 58;
+
+/// ASCII `'A'` byte.
+local ASCII_UPPER_A = 65;
+
+/// ASCII `'Z'` byte.
+local ASCII_UPPER_Z = 90;
+
+/// ASCII backslash byte (`'\\'`).
+local ASCII_BACKSLASH = 92;
+
+/// ASCII underscore byte (`'_'`).
+local ASCII_UNDERSCORE = 95;
+
+/// ASCII `'a'` byte.
+local ASCII_LOWER_A = 97;
+
+/// ASCII `'z'` byte.
+local ASCII_LOWER_Z = 122;
+
 /// Returns `true` if ASCII byte [b] is an identifier start or continuation character (`a-z`, `A-Z`, `0-9`,
 /// `_`).
-local is_g_ident_byte(b: int) -> bool = b >= 97 && b <= 122
-  || b >= 65 && b <= 90
-  || b >= 48 && b <= 57
-  || b == 95;
+local is_g_ident_byte(b: int) -> bool = b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z
+  || b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z
+  || b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9
+  || b == ASCII_UNDERSCORE;
 
 /// Extracts declared field names (`ident:`) from a normalized `struct Name grammar { ... }` body string.
-///
-/// ## Params
-/// - [body]: Normalized grammar body text from `arena_struct_grammar`.
-///
-/// ## Returns
-/// Ordered list of field names declared before `:` outside quoted literals.
 extract_grammar_field_names(body: Utf8String) -> [Utf8String] {
   n = body.len;
   loop {
@@ -142,15 +168,15 @@ extract_grammar_field_names(body: Utf8String) -> [Utf8String] {
     while i < n;
     b = body.byte_at(i) else #outOfBounds -> 0;
     if in_str {
-      if b == 92 && i + 1 < n {
+      if b == ASCII_BACKSLASH && i + 1 < n {
         i' = i + 2;
       } else {
-        if b == 34 {
+        if b == ASCII_DQUOTE {
           in_str' = false;
         };
         i' = i + 1;
       };
-    } else if b == 34 {
+    } else if b == ASCII_DQUOTE {
       in_str' = true;
       tok_start' = -1;
       tok_end' = -1;
@@ -161,7 +187,7 @@ extract_grammar_field_names(body: Utf8String) -> [Utf8String] {
         tok_end' = -1;
       };
       i' = i + 1;
-    } else if b == 58 && tok_start >= 0 {
+    } else if b == ASCII_COLON && tok_start >= 0 {
       te = if tok_end >= 0 then tok_end else i;
       if te > tok_start {
         nm = body.slice(tok_start, te);
@@ -172,7 +198,7 @@ extract_grammar_field_names(body: Utf8String) -> [Utf8String] {
       tok_start' = -1;
       tok_end' = -1;
       i' = i + 1;
-    } else if b == 32 || b == 9 || b == 10 || b == 13 {
+    } else if b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_LF || b == ASCII_CR {
       if tok_start >= 0 && tok_end < 0 {
         tok_end' = i;
       };
@@ -185,6 +211,20 @@ extract_grammar_field_names(body: Utf8String) -> [Utf8String] {
   }.out
 }
 
+/// Pushes all value expressions from [args] onto [stk].
+local push_call_args_stk(stk: [ExprId], args: [CallArg]) -> [ExprId] = loop k {
+  initial .s = stk;
+  while k < args.len;
+  s' = match args[k] { #outOfBounds -> s, ca -> match ca.value { #none -> s, e -> s.push(e) } };
+}.s;
+
+/// Pushes all expression IDs [es] onto [stk].
+local push_expr_ids_stk(stk: [ExprId], es: [ExprId]) -> [ExprId] = loop k {
+  initial .s = stk;
+  while k < es.len;
+  s' = s.push(gi(es, k, -1));
+}.s;
+
 /// Collects all primed identifier names (`a'`) referenced anywhere inside expression [root_eid].
 local collect_primed_reads_expr(arena: AstArena, it: StringInterner, root_eid: ExprId) -> [Utf8String] {
   loop {
@@ -193,68 +233,30 @@ local collect_primed_reads_expr(arena: AstArena, it: StringInterner, root_eid: E
     while stk.len > 0;
     empty_s: [ExprId] = [];
     (rest, eid) = match stk.pop() { #empty -> (empty_s, -1), pair -> pair };
-    match arena_expr(arena, eid) {
-      #name(sym) -> {
-        stk' = rest;
-        out' = out.push(interner_resolve_or_empty(it, sym));
-      },
-      #unary(u) -> {
-        stk' = rest.push(u.operand);
-      },
-      #binary(b) -> {
-        stk' = rest.push(b.lhs).push(b.rhs);
-      },
+    (stk', out') = match arena_expr(arena, eid) {
+      #name(sym) -> (rest, out.push(interner_resolve_or_empty(it, sym))),
+      #unary(u) -> (rest.push(u.operand), out),
+      #binary(b) -> (rest.push(b.lhs).push(b.rhs), out),
       #if(ief) -> {
         s1 = rest.push(ief.cond).push(ief.then_branch);
-        stk' = match ief.else_branch { #none -> s1, eb -> s1.push(eb) };
+        (match ief.else_branch { #none -> s1, eb -> s1.push(eb) }, out)
       },
-      #call(ec) -> {
-        stk' = loop k {
-          initial .s = rest.push(ec.callee);
-          while k < ec.args.len;
-          s' = match ec.args[k] { #outOfBounds -> s, ca -> match ca.value { #none -> s, e -> s.push(e) } };
-        }.s;
-      },
-      #methodCall(mc) -> {
-        stk' = loop k {
-          initial .s = rest.push(mc.receiver);
-          while k < mc.args.len;
-          s' = match mc.args[k] { #outOfBounds -> s, ca -> match ca.value { #none -> s, e -> s.push(e) } };
-        }.s;
-      },
-      #field(ef) -> {
-        stk' = rest.push(ef.receiver);
-      },
-      #index(ix) -> {
-        stk' = rest.push(ix.receiver).push(ix.index);
-      },
-      #tuple(es) -> {
-        stk' = loop k {
-          initial .s = rest;
-          while k < es.len;
-          s' = s.push(gi(es, k, -1));
-        }.s;
-      },
-      #array(es) -> {
-        stk' = loop k {
-          initial .s = rest;
-          while k < es.len;
-          s' = s.push(gi(es, k, -1));
-        }.s;
-      },
-      #else(ee) -> {
-        stk' = rest.push(ee.expr);
-      },
-      #stringInterp(si) -> {
-        stk' = loop k {
+      #call(ec) -> (push_call_args_stk(rest.push(ec.callee), ec.args), out),
+      #methodCall(mc) -> (push_call_args_stk(rest.push(mc.receiver), mc.args), out),
+      #field(ef) -> (rest.push(ef.receiver), out),
+      #index(ix) -> (rest.push(ix.receiver).push(ix.index), out),
+      #tuple(es) -> (push_expr_ids_stk(rest, es), out),
+      #array(es) -> (push_expr_ids_stk(rest, es), out),
+      #else(ee) -> (rest.push(ee.expr), out),
+      #stringInterp(si) -> (
+        loop k {
           initial .s = rest;
           while k < si.parts.len;
           s' = match si.parts[k] { #hole(he) -> s.push(he), _ -> s };
-        }.s;
-      },
-      _ -> {
-        stk' = rest;
-      },
+        }.s,
+        out,
+      ),
+      _ -> (rest, out),
     };
   }.out
 }

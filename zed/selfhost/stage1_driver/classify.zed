@@ -34,6 +34,63 @@ KW_CLASS_DECL = 3;
 /// Keyword class tag for scalar literal/operator keywords (`true`, `false`, `div`, `mod`).
 KW_CLASS_SCALAR = 4;
 
+/// 5-bit mask mapping arbitrary token codes into the compact `0..=31` keyword tag table.
+local KW_CODE_MASK = 31;
+
+/// Inclusive upper token-tag bound for `KW_CLASS_BRANCH` (`0..=3`).
+local KW_BRANCH_MAX = 3;
+
+/// Inclusive lower token-tag bound for `KW_CLASS_LOOP` (`4..=8`).
+local KW_LOOP_MIN = 4;
+
+/// Inclusive upper token-tag bound for `KW_CLASS_LOOP` (`4..=8`).
+local KW_LOOP_MAX = 8;
+
+/// Inclusive lower token-tag bound for `KW_CLASS_DECL` (`9..=13`).
+local KW_DECL_MIN = 9;
+
+/// Inclusive upper token-tag bound for `KW_CLASS_DECL` (`9..=13`).
+local KW_DECL_MAX = 13;
+
+/// Inclusive lower token-tag bound for `KW_CLASS_SCALAR` (`14..=17`).
+local KW_SCALAR_MIN = 14;
+
+/// Inclusive upper token-tag bound for `KW_CLASS_SCALAR` (`14..=17`).
+local KW_SCALAR_MAX = 17;
+
+/// Opcode property bit 0: valid Low-ZIR opcode (`0..=47`).
+local OP_BIT_VALID = 1;
+
+/// Opcode property bit 1: block terminator instruction.
+local OP_BIT_TERM = 2;
+
+/// Opcode property bit 2: produces an SSA virtual-register result.
+local OP_BIT_PRODUCES_VAL = 4;
+
+/// Opcode property bit 3: non-tail call instruction.
+local OP_BIT_CALL = 8;
+
+/// Opcode property bit 4: consumes operand `a0`.
+local OP_BIT_USES_A0 = 16;
+
+/// Opcode property bit 5: consumes operand `a1`.
+local OP_BIT_USES_A1 = 32;
+
+/// Opcode property bit 6: consumes operand `a2`.
+local OP_BIT_USES_A2 = 64;
+
+/// Opcode property bit 7: consumes `call_args`.
+local OP_BIT_USES_CALL_ARGS = 128;
+
+/// Opcode property bit 8: DOIT-safe in `@cryptosafe` functions.
+local OP_BIT_DOIT_SAFE = 256;
+
+/// Total Low-ZIR opcode slot count used for modulo probe wrapping.
+local IR_OPCODE_COUNT = 48;
+
+/// Bit-shift multiplier (`1 << 10`) packing keyword class above the 9-bit opcode property bitmask.
+local PROBE_CLASS_SCALE = 1024;
+
 /// Classifies a compact keyword/token ID [tok_code] (`0..=31`) into its semantic front-end class in `O(1)`
 /// with zero heap allocations.
 ///
@@ -43,9 +100,11 @@ KW_CLASS_SCALAR = 4;
 /// ## Returns
 /// Semantic keyword class (`1..=4`), or `0` for non-keyword tokens.
 classify_keyword_o1(tok_code: int) -> int {
-  k = bitAnd(tok_code, 31);
-  if k >= 0 && k <= 3 { KW_CLASS_BRANCH } else if k >= 4 && k <= 8 { KW_CLASS_LOOP } else if k >= 9
-    && k <= 13 { KW_CLASS_DECL } else if k >= 14 && k <= 17 { KW_CLASS_SCALAR } else { 0 }
+  k = bitAnd(tok_code, KW_CODE_MASK);
+  if k >= 0 && k <= KW_BRANCH_MAX { KW_CLASS_BRANCH } else if k >= KW_LOOP_MIN && k <= KW_LOOP_MAX {
+    KW_CLASS_LOOP
+  } else if k >= KW_DECL_MIN && k <= KW_DECL_MAX { KW_CLASS_DECL } else if k >= KW_SCALAR_MIN
+    && k <= KW_SCALAR_MAX { KW_CLASS_SCALAR } else { 0 }
 }
 
 /// Computes an `O(1)` zero-allocation bitfield summarizing Low-ZIR opcode [op] properties.
@@ -67,21 +126,21 @@ classify_keyword_o1(tok_code: int) -> int {
 /// ## Returns
 /// Packed 9-bit property bitmask (`0` when invalid).
 lookup_ir_opcode_o1(op: int) -> int = if !ir_op_valid(op) { 0 } else {
-  b0 = 1;
-  b1 = if ir_is_term(op) then 2 else 0;
-  b2 = if ir_produces_val(op) then 4 else 0;
-  b3 = if ir_is_call(op) then 8 else 0;
-  b4 = if ir_uses_a0(op) then 16 else 0;
-  b5 = if ir_uses_a1(op) then 32 else 0;
-  b6 = if ir_uses_a2(op) then 64 else 0;
-  b7 = if ir_uses_call_args(op) then 128 else 0;
+  b0 = OP_BIT_VALID;
+  b1 = if ir_is_term(op) then OP_BIT_TERM else 0;
+  b2 = if ir_produces_val(op) then OP_BIT_PRODUCES_VAL else 0;
+  b3 = if ir_is_call(op) then OP_BIT_CALL else 0;
+  b4 = if ir_uses_a0(op) then OP_BIT_USES_A0 else 0;
+  b5 = if ir_uses_a1(op) then OP_BIT_USES_A1 else 0;
+  b6 = if ir_uses_a2(op) then OP_BIT_USES_A2 else 0;
+  b7 = if ir_uses_call_args(op) then OP_BIT_USES_CALL_ARGS else 0;
   non_doit = op == IR_DIV
     || op == IR_MOD
     || op == IR_LOAD_I64
     || op == IR_STORE_I64
     || op == IR_RODATA_LUT_LOAD
     || op >= IR_FADD && op <= IR_FMA;
-  b8 = if non_doit then 0 else 256;
+  b8 = if non_doit then 0 else OP_BIT_DOIT_SAFE;
   bitOr(bitOr(bitOr(b0, b1), bitOr(b2, b3)), bitOr(bitOr(b4, b5), bitOr(bitOr(b6, b7), b8)))
 };
 
@@ -94,8 +153,8 @@ lookup_ir_opcode_o1(op: int) -> int = if !ir_op_valid(op) { 0 } else {
 /// Deterministic non-negative integer digest (`0` heap allocations).
 bench_o1_classify_probe(key: int) -> int {
   k = if key < 0 then 0 - key else key;
-  kw = classify_keyword_o1(bitAnd(k, 31));
-  op = k - k div 48 * 48;
+  kw = classify_keyword_o1(bitAnd(k, KW_CODE_MASK));
+  op = k - k div IR_OPCODE_COUNT * IR_OPCODE_COUNT;
   props = lookup_ir_opcode_o1(op);
-  kw * 1024 + props
+  kw * PROBE_CLASS_SCALE + props
 }

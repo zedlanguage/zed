@@ -43,6 +43,18 @@ import stage1_driver.parse_types.{fp_parse_type};
 
 import stage1_driver.types.{CompileErr, err_parse};
 
+/// Operator precedence for `is [not] Type` type-test expressions.
+local PREC_IS = 3;
+
+/// Operator precedence for range expressions (`..<`, `..=`).
+local PREC_RANGE = 4;
+
+/// Right-hand operand minimum precedence for range expressions (`PREC_RANGE + 1`).
+local PREC_RANGE_RHS = 5;
+
+/// Operator precedence for unary prefix operators (`-`, `!`).
+local PREC_UNARY = 7;
+
 /// Parses a compound primary (`(`, `[`, `{`, `if`, `match`, `loop`) at `#expr(min_prec, stop_brace)`.
 local step_compound_primary(m: PMach, min_prec: int, stop_brace: bool) -> PMach | CompileErr {
   p = m.p;
@@ -131,14 +143,14 @@ local step_primary(m: PMach, min_prec: int, stop_brace: bool) -> PMach | Compile
       frames = m.frames
         .push(#afterAtom(min_prec, stop_brace))
         .push(#mkUnary(#neg, sp))
-        .push(#expr(7, stop_brace)),
+        .push(#expr(PREC_UNARY, stop_brace)),
     },
     #bang -> m with {
       p = fp_bump(p),
       frames = m.frames
         .push(#afterAtom(min_prec, stop_brace))
         .push(#mkUnary(#not, sp))
-        .push(#expr(7, stop_brace)),
+        .push(#expr(PREC_UNARY, stop_brace)),
     },
     #intLit -> {
       (p1, sym) = fp_intern_span(p, sp);
@@ -267,7 +279,7 @@ local step_is_or_range_suffix(m: PMach, min_prec: int, stop_brace: bool) -> PMac
   p = m.p;
   sp = fp_span(p);
   match fp_cur(p) {
-    #kw(#is) -> if min_prec <= 3 {
+    #kw(#is) -> if min_prec <= PREC_IS {
       match pop_expr(m) {
         #err(e) -> #err(e),
         (es, lhs) -> {
@@ -287,7 +299,7 @@ local step_is_or_range_suffix(m: PMach, min_prec: int, stop_brace: bool) -> PMac
         },
       }
     } else { m },
-    #dotDotLt -> if min_prec <= 4 {
+    #dotDotLt -> if min_prec <= PREC_RANGE {
       match pop_expr(m) {
         #err(e) -> #err(e),
         (es, lhs) -> m with {
@@ -296,11 +308,11 @@ local step_is_or_range_suffix(m: PMach, min_prec: int, stop_brace: bool) -> PMac
           frames = m.frames
             .push(#afterAtom(min_prec, stop_brace))
             .push(#mkRange(#below, lhs, sp))
-            .push(#expr(5, stop_brace)),
+            .push(#expr(PREC_RANGE_RHS, stop_brace)),
         },
       }
     } else { m },
-    #dotDotEq -> if min_prec <= 4 {
+    #dotDotEq -> if min_prec <= PREC_RANGE {
       match pop_expr(m) {
         #err(e) -> #err(e),
         (es, lhs) -> m with {
@@ -309,7 +321,7 @@ local step_is_or_range_suffix(m: PMach, min_prec: int, stop_brace: bool) -> PMac
           frames = m.frames
             .push(#afterAtom(min_prec, stop_brace))
             .push(#mkRange(#through, lhs, sp))
-            .push(#expr(5, stop_brace)),
+            .push(#expr(PREC_RANGE_RHS, stop_brace)),
         },
       }
     } else { m },

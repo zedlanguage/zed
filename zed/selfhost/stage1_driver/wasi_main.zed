@@ -33,6 +33,9 @@ import stage1_driver.test_runner.{run_source_main, run_source_tests};
 
 import stage1_driver.types.{CheckSummary, compile_err_message};
 
+/// Expected argv length for `<cmd> <input.zed> <flag-or-output>`.
+local WASI_THREE_ARGC = 3;
+
 /// Outcome returned by WASI CLI subcommand dispatch before `main` writes `stdout`/`stderr`.
 local type WasiCliOutcome = #ok(Utf8String) | #fail(int, Utf8String);
 
@@ -157,17 +160,17 @@ local dispatch_wasi(args: [Utf8String]) -> WasiCliOutcome {
   cmd = if raw_cmd == "--format" then "fmt" else raw_cmd;
   if cmd == "version" || cmd == "--version" || cmd == "-V" {
     flag = args[2] else #outOfBounds -> "";
-    if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
+    if args.len <= WASI_THREE_ARGC && (flag == "" || flag == "--json") then #ok(
       render_wasi_ver(flag == "--json"),
     ) else #fail(2, "usage: zedc-wasi version [--json]\n")
   } else if cmd == "targets" {
     flag = args[2] else #outOfBounds -> "";
-    if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
+    if args.len <= WASI_THREE_ARGC && (flag == "" || flag == "--json") then #ok(
       if flag == "--json" then render_targets_json() else render_targets_list(),
     ) else #fail(2, "usage: zedc-wasi targets [--json]\n")
   } else if cmd == "info" {
     flag = args[2] else #outOfBounds -> "";
-    if args.len <= 3 && (flag == "" || flag == "--json") then #ok(
+    if args.len <= WASI_THREE_ARGC && (flag == "" || flag == "--json") then #ok(
       render_wasi_info(flag == "--json"),
     ) else #fail(2, "usage: zedc-wasi info [--json]\n")
   } else if cmd == "check" {
@@ -188,7 +191,7 @@ local dispatch_wasi(args: [Utf8String]) -> WasiCliOutcome {
     }
   } else if cmd == "emit-summary" {
     in_path = args[2] else #outOfBounds -> "";
-    if args.len != 3 || in_path == "" then #fail(
+    if args.len != WASI_THREE_ARGC || in_path == "" then #fail(
       2,
       "usage: zedc-wasi emit-summary <in.zed>\n",
     ) else run_wasi_emit_summary(in_path)

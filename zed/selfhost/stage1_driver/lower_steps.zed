@@ -11,7 +11,7 @@ import stage1_driver.ir_build.{irb_const_i64, irb_load_i64};
 
 import stage1_driver.ir_build_ext.{irb_mark_rc};
 
-import stage1_driver.rc_meta.{RC_PTR};
+import stage1_driver.rc_meta.{RC_PTR, WORD_BYTES};
 
 import stage1_driver.lower_agg.{finish_array_lit, finish_index_access, finish_tuple_lit_em};
 
@@ -252,7 +252,7 @@ local apply_with_boxed(
           match ft {
             #struct(sub_sn) -> {
               p_cur = gi(ptrs, k, 0);
-              (b1a, child_p) = irb_load_i64(cur.b, p_cur, fpos * 8);
+              (b1a, child_p) = irb_load_i64(cur.b, p_cur, fpos * WORD_BYTES);
               b1 = irb_mark_rc(b1a, child_p, RC_PTR);
               cur' = Emit(b: b1, exts: cur.exts);
               ptrs' = ptrs.push(child_p);

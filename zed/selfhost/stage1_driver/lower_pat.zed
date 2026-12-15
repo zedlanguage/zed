@@ -72,6 +72,33 @@ local insert_irref_atom_pat(ro: LowerRo, atoms: Set(Utf8String), pid: PatId) -> 
   _ -> atoms,
 };
 
+/// Coverage bit: catch-all (`_` or bare variable) arm seen.
+local COV_CATCH_ALL = 1;
+
+/// Coverage bit: unreachable arm detected after an unconditional catch-all.
+local COV_UNREACHABLE = 2;
+
+/// Coverage bit: literal `true` arm seen.
+local COV_BOOL_TRUE = 4;
+
+/// Coverage bit: literal `false` arm seen.
+local COV_BOOL_FALSE = 8;
+
+/// Coverage bit: irrefutable tuple pattern seen.
+local COV_TUPLE = 16;
+
+/// Coverage bit: struct constructor or record pattern seen.
+local COV_STRUCT_REC = 32;
+
+/// Coverage bit: open scalar (`#range` / `#is`) coverage arm seen.
+local COV_SCALAR = 64;
+
+/// Minimum distinct integer literal arms accepted as heuristic `#int` coverage.
+local MIN_INT_LIT_ARMS = 3;
+
+/// Word stride in bytes (`8`) for tuple slot loads.
+local SLOT_STRIDE_BYTES = 8;
+
 local cov_has(f: int, b: int) -> bool = f div b mod 2 != 0;
 
 local cov_set(f: int, b: int) -> int = if cov_has(f, b) then f else f + b;
@@ -93,15 +120,18 @@ local verify_match_members_covered(
       #outOfBounds -> false,
       #atom(nm) -> atoms.contains(nm),
       #atomVal(nm, _) -> atoms.contains(nm),
-      #bool -> cov_has(fl, 4) && cov_has(fl, 8),
-      #tuple(_) -> cov_has(fl, 16),
-      #struct(_) -> cov_has(fl, 32),
-      #record(_) -> cov_has(fl, 32),
-      #int -> int_cov >= 3 || cov_has(fl, 64) || atoms.contains("divByZero"),
-      #str -> cov_has(fl, 64),
-      #f64 -> cov_has(fl, 64),
-      #bytes -> cov_has(fl, 64),
-      #any -> atoms.len > 0 || cov_has(fl, 16) || cov_has(fl, 32) || cov_has(fl, 64),
+      #bool -> cov_has(fl, COV_BOOL_TRUE) && cov_has(fl, COV_BOOL_FALSE),
+      #tuple(_) -> cov_has(fl, COV_TUPLE),
+      #struct(_) -> cov_has(fl, COV_STRUCT_REC),
+      #record(_) -> cov_has(fl, COV_STRUCT_REC),
+      #int -> int_cov >= MIN_INT_LIT_ARMS || cov_has(fl, COV_SCALAR) || atoms.contains("divByZero"),
+      #str -> cov_has(fl, COV_SCALAR),
+      #f64 -> cov_has(fl, COV_SCALAR),
+      #bytes -> cov_has(fl, COV_SCALAR),
+      #any -> atoms.len > 0
+        || cov_has(fl, COV_TUPLE)
+        || cov_has(fl, COV_STRUCT_REC)
+        || cov_has(fl, COV_SCALAR),
       _ -> false,
     };
     yes' = hit;
@@ -118,38 +148,46 @@ check_match_exhaustive(ro: LowerRo, arms: [MatchArm], scrut_ty: S1Type) -> #ok |
       initial .rng_lo = 1;
       initial .rng_hi = 0;
       initial .int_cov = 0;
-      while i < arms.len && !cov_has(fl, 2);
-      step = if cov_has(fl, 1) { (cov_set(fl, 2), atoms, rng_lo, rng_hi, int_cov) } else {
+      while i < arms.len && !cov_has(fl, COV_UNREACHABLE);
+      step = if cov_has(fl, COV_CATCH_ALL) {
+        (cov_set(fl, COV_UNREACHABLE), atoms, rng_lo, rng_hi, int_cov)
+      } else {
         match arms[i] {
           #outOfBounds -> (fl, atoms, rng_lo, rng_hi, int_cov),
           arm -> match arm.guard {
             #none -> match arena_pat(ro.arena, arm.pat) {
-              #wild -> (cov_set(fl, 1), atoms, rng_lo, rng_hi, int_cov),
-              #name(_) -> (cov_set(fl, 1), atoms, rng_lo, rng_hi, int_cov),
+              #wild -> (cov_set(fl, COV_CATCH_ALL), atoms, rng_lo, rng_hi, int_cov),
+              #name(_) -> (cov_set(fl, COV_CATCH_ALL), atoms, rng_lo, rng_hi, int_cov),
               #tuple(ps) -> (
-                if all_pats_irrefutable(ro, ps) then cov_set(fl, 16) else fl,
+                if all_pats_irrefutable(ro, ps) then cov_set(fl, COV_TUPLE) else fl,
                 atoms,
                 rng_lo,
                 rng_hi,
                 int_cov,
               ),
-              #ctor(_) -> (cov_set(fl, 32), atoms, rng_lo, rng_hi, int_cov),
-              #record(_) -> (cov_set(fl, 32), atoms, rng_lo, rng_hi, int_cov),
+              #ctor(_) -> (cov_set(fl, COV_STRUCT_REC), atoms, rng_lo, rng_hi, int_cov),
+              #record(_) -> (cov_set(fl, COV_STRUCT_REC), atoms, rng_lo, rng_hi, int_cov),
               #int(pi) -> {
                 iv = parse_int_lit_signed(interner_resolve_or_empty(ro.it, pi.text), pi.neg)
                   else #badInt -> 0;
-                if cov_has(fl, 64) && rng_lo <= rng_hi && iv >= rng_lo && iv <= rng_hi {
-                  (cov_set(fl, 2), atoms, rng_lo, rng_hi, int_cov)
+                if cov_has(fl, COV_SCALAR) && rng_lo <= rng_hi && iv >= rng_lo && iv <= rng_hi {
+                  (cov_set(fl, COV_UNREACHABLE), atoms, rng_lo, rng_hi, int_cov)
                 } else { (fl, atoms, rng_lo, rng_hi, int_cov + 1) }
               },
               #range(pr) -> {
                 (lo_v, hi_v) = pat_range_int_bounds(ro, pr);
-                if lo_v <= hi_v { (cov_set(fl, 64), atoms, lo_v, hi_v, int_cov) } else {
-                  (cov_set(fl, 64), atoms, rng_lo, rng_hi, int_cov)
+                if lo_v <= hi_v { (cov_set(fl, COV_SCALAR), atoms, lo_v, hi_v, int_cov) } else {
+                  (cov_set(fl, COV_SCALAR), atoms, rng_lo, rng_hi, int_cov)
                 }
               },
-              #is(_) -> (cov_set(fl, 64), atoms, rng_lo, rng_hi, int_cov),
-              #bool(flag) -> (cov_set(fl, if flag then 4 else 8), atoms, rng_lo, rng_hi, int_cov),
+              #is(_) -> (cov_set(fl, COV_SCALAR), atoms, rng_lo, rng_hi, int_cov),
+              #bool(flag) -> (
+                cov_set(fl, if flag then COV_BOOL_TRUE else COV_BOOL_FALSE),
+                atoms,
+                rng_lo,
+                rng_hi,
+                int_cov,
+              ),
               #atom(_) -> (fl, insert_irref_atom_pat(ro, atoms, arm.pat), rng_lo, rng_hi, int_cov),
               #or(ps) -> {
                 sub = loop j {
@@ -159,9 +197,9 @@ check_match_exhaustive(ro: LowerRo, arms: [MatchArm], scrut_ty: S1Type) -> #ok |
                   while j < ps.len;
                   (sa', sf', si') = match arena_pat(ro.arena, gi(ps, j, -1)) {
                     #atom(_) -> (insert_irref_atom_pat(ro, sa, gi(ps, j, -1)), sf, si),
-                    #bool(b) -> (sa, cov_set(sf, if b then 4 else 8), si),
+                    #bool(b) -> (sa, cov_set(sf, if b then COV_BOOL_TRUE else COV_BOOL_FALSE), si),
                     #int(_) -> (sa, sf, si + 1),
-                    #range(_) -> (sa, cov_set(sf, 64), si),
+                    #range(_) -> (sa, cov_set(sf, COV_SCALAR), si),
                     _ -> (sa, sf, si),
                   };
                 };
@@ -175,10 +213,11 @@ check_match_exhaustive(ro: LowerRo, arms: [MatchArm], scrut_ty: S1Type) -> #ok |
       };
       (fl', atoms', rng_lo', rng_hi', int_cov') = step;
     };
-    if cov_has(cov.fl, 2) { err_check("unreachable `match` arm after catch-all pattern") } else if cov_has(
-      cov.fl,
-      1,
-    ) { #ok } else { verify_match_members_covered(ro, scrut_ty, cov.fl, cov.atoms, cov.int_cov) }
+    if cov_has(cov.fl, COV_UNREACHABLE) {
+      err_check("unreachable `match` arm after catch-all pattern")
+    } else if cov_has(cov.fl, COV_CATCH_ALL) { #ok } else {
+      verify_match_members_covered(ro, scrut_ty, cov.fl, cov.atoms, cov.int_cov)
+    }
   }
 }
 
@@ -255,7 +294,7 @@ local push_tuple_bind_tasks(ro: LowerRo, em: Emit, stk: [BindTask], tup_lv: Lowe
       while k < ps.len;
       spid = gi(ps, k, -1);
       if match arena_pat(ro.arena, spid) { #wild -> false, _ -> true } {
-        (b1, wk) = irb_load_i64(cur.b, ptr, k * 8);
+        (b1, wk) = irb_load_i64(cur.b, ptr, k * SLOT_STRIDE_BYTES);
         cur' = Emit(b: b1, exts: cur.exts);
         s' = s.push(BindTask(scrut: #val(wk, #any), pid: spid, covered: Set()));
       };
@@ -271,7 +310,7 @@ local push_tuple_bind_tasks(ro: LowerRo, em: Emit, stk: [BindTask], tup_lv: Lowe
       spid = gi(ps, k, -1);
       if match arena_pat(ro.arena, spid) { #wild -> false, _ -> true } {
         et = etys[k] else #outOfBounds -> #any;
-        (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, ptr, k * 8, et);
+        (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, ptr, k * SLOT_STRIDE_BYTES, et);
         (em2, lv_k) = unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, et);
         cur' = em2;
         s' = s.push(BindTask(scrut: lv_k, pid: spid, covered: Set()));

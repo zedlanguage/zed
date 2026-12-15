@@ -62,6 +62,8 @@ import stage1_driver.s1_types.{S1Type};
 
 import stage1_driver.types.{CompileErr, err_check, err_lower};
 
+import stage1_driver.rc_meta.{WORD_BYTES};
+
 /// Schedules Form 3 loop tail evaluation (with env restore) or pushes Form 2 exposed [ag].
 local finish_loop_tail(
   lbf: LoopBodyFrame,
@@ -371,7 +373,7 @@ local push_multi_init_tuple(
       initial .efs = lif.exposed_flags;
       while j < tnames.len;
       et = etys[j] else #outOfBounds -> #any;
-      (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, ptr, j * 8, et);
+      (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, ptr, j * WORD_BYTES, et);
       (em2, lv_j) = unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, et);
       cur' = em2;
       ns' = ns.push(tnames[j] else #outOfBounds -> "");

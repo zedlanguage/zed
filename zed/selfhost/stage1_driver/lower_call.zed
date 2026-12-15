@@ -1,8 +1,4 @@
-//! Function call, method call, property method, `@foreign("c", ...)` FFI call, tail-call, return ABI, tagged
-//! atom constructor, and bitwise builtin lowering for `zed/selfhost/stage1_driver/`.
-//!
-//! Pure module (`PortCaps = []`). Operates strictly over compact [Emit] `(b, exts)` and passes `fn_cnt` /
-//! `mod_env` without propagating `AstArena` through low-level boxing helpers.
+//! Call, method, FFI, tail-call, return ABI, atom ctor, and bitwise builtin lowering (`PortCaps = []`).
 
 import bytes_util.{gi};
 
@@ -81,6 +77,12 @@ import stage1_driver.types.{
   err_check,
   err_lower,
 };
+
+/// Bit shift count for sign-extending 32-bit C `int` FFI returns to 64-bit.
+local I32_SIGN_EXT_SHIFT = 32;
+
+/// Maximum register-passed integer arguments in the System V AMD64 / AAPCS64 C ABI.
+local C_ABI_MAX_GPR_ARGS = 6;
 
 /// Emits scalarized or boxed struct return ABI for `#struct(sname)`.
 local emit_struct_return_em(ro: LowerRo, em: Emit, sname: Utf8String, val: LowerVal) -> Emit | CompileErr {
@@ -275,7 +277,7 @@ local emit_foreign_fn_call(mod_env: ModuleEnv, em: Emit, sig: FnSig, flat_args: 
     flat_args,
   ) else emit_rt_call(mod_env.fns.len, em, sig.foreign_c_name, flat_args);
   (b2, res_v) = if sig.foreign_ret_i32 {
-    (ba, s32) = irb_const_i64(em1.b, 32);
+    (ba, s32) = irb_const_i64(em1.b, I32_SIGN_EXT_SHIFT);
     (bb, hi) = irb_emit(ba, IR_SHL, TY_I64, raw_r, s32, 0, 0, 0);
     irb_emit(bb, IR_SAR, TY_I64, hi, s32, 0, 0, 0)
   } else { (em1.b, raw_r) };
@@ -343,7 +345,7 @@ local emit_resolved_fn_call(
       can_tail = in_tail
         && !is_cs
         && !is_f64_ret
-        && flat_args.len <= 6
+        && flat_args.len <= C_ABI_MAX_GPR_ARGS
         && s1_assignable_env(mod_env.aliases, sig.ret_type, caller_ret)
         && !s1_type_is_tagged(caller_ret)
         && match caller_ret {
