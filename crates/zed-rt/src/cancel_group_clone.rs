@@ -421,9 +421,9 @@ mod cov_tests {
     fn clone_covers_lazy_flat_flat_arrays_flat_map_and_bytes_slice() {
         let mut src = RtHeap::new();
         let mut dst = RtHeap::new();
-        let mut rt = |s: &RtHeap, w: Word| {
-            let c = materialize_word(&mut dst, snapshot_word(s, w));
-            dst.release_live(c);
+        let rt = |s: &RtHeap, d: &mut RtHeap, w: Word| {
+            let c = materialize_word(d, snapshot_word(s, w));
+            d.release_live(c);
         };
         let fi = src
             .alloc_flat_i64(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 10)
@@ -445,7 +445,7 @@ mod cov_tests {
         let fm = src
             .flat_map_insert_inner(fm, Word::int(2), Word::int(20))
             .unwrap();
-        rt(&src, fm);
+        rt(&src, &mut dst, fm);
 
         let buf = src.alloc_bytes(&[b'x'; 128]).unwrap();
         let sl = src.bytes_slice_inner(buf, 10, 100).unwrap();
@@ -474,7 +474,7 @@ mod cov_tests {
             rc, rb, ra, ps, cl, ap, bn, bp, b0, emp_sl, ct, pv1, emp_pv, rng, sl, buf, fm, lf, fi,
         ];
         for &w in &vals {
-            rt(&src, w);
+            rt(&src, &mut dst, w);
         }
         for w in vals {
             src.release_live(w);
