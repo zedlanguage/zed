@@ -32,6 +32,15 @@ max_eval_points() -> int = 65536;
 /// `4096`.
 max_case_arms() -> int = 4096;
 
+/// Hard ceiling on exact integer bit width during proof evaluation (`65_536`).
+max_proof_int_bits() -> int = 65536;
+
+/// Hard ceiling on total evaluator worklist steps executed by one `#eval` (`1_048_576`).
+max_eval_steps() -> int = 1048576;
+
+/// Hard ceiling on total proof-checker worklist steps executed by one `verify_proof` (`262_144`).
+max_proof_steps() -> int = 262144;
+
 /// Framed `Domain::Cert` BLAKE3 tag for sealed [Theorem] digests mirroring `THEOREM_HASH_TAG`.
 ///
 /// ## Returns

@@ -9,7 +9,7 @@
 //!
 //! Mirrors: crates/zed-zir/src/par_fork_io.rs
 
-import zir.ir.{Region, ZirModule, zir_dag_schedule_plan, zir_region_pool_slice};
+import zir.ir.{Region, ZirModule, zir_dag_schedule_plan, zir_edge_fact, zir_region_pool_slice};
 
 import zir.ir_ops.{ForkMode, IdSpan, JoinMode, NodeKind};
 
@@ -85,17 +85,36 @@ par_node_fwd_inputs(kind: NodeKind, inputs: [ValueId]) -> [ValueId] {
   if strip_pred { slice_ints(inputs, 1, inputs.len) } else { inputs }
 }
 
+/// Resolves whether branch [br_idx] of a `#speculativeSelect` flows to `outputs[0]`.
+local spec_select_target_out(m: ZirModule, br_idx: int, breg: Region, outputs: [ValueId]) -> #none
+  | #some(ValueId) {
+  flows = if br_idx >= 1 { true } else {
+    if breg.results.len > 0 {
+      rv = breg.results[0] else #outOfBounds -> -1;
+      match zir_edge_fact(m, rv) {
+        #some(ef) -> match ef.ty { #unknown -> true, #atomAny -> true, #atomSym(_) -> true, _ -> false },
+        #none -> false,
+      }
+    } else { false }
+  };
+  if flows && outputs.len > 0 { #some(outputs[0] else #outOfBounds -> -1) } else { #none }
+}
+
 /// Resolves the target outer output slot for branch [br_idx] under [join_mode].
-local par_fork_target_output(join_mode: JoinMode, br_idx: int, outputs: [ValueId]) -> #none | #some(ValueId) {
+local par_fork_target_output(
+  m: ZirModule,
+  join_mode: JoinMode,
+  br_idx: int,
+  breg: Region,
+  outputs: [ValueId],
+) -> #none | #some(ValueId) {
   match join_mode {
     #all -> if br_idx >= 0 && br_idx < outputs.len { #some(outputs[br_idx] else #outOfBounds -> -1) } else {
       #none
     },
     #cancelOnFalse -> if outputs.len > 0 { #some(outputs[0] else #outOfBounds -> -1) } else { #none },
     #cancelOnTrue -> if outputs.len > 0 { #some(outputs[0] else #outOfBounds -> -1) } else { #none },
-    #speculativeSelect -> if br_idx >= 1 && outputs.len > 0 {
-      #some(outputs[0] else #outOfBounds -> -1)
-    } else { #none },
+    #speculativeSelect -> spec_select_target_out(m, br_idx, breg, outputs),
   }
 }
 
@@ -131,7 +150,7 @@ local try_for_each_par_fork_directed(
       // Connect first branch result to its target output slot when applicable.
       if breg.results.len > 0 {
         bres = breg.results[0] else #outOfBounds -> -1;
-        out' = match par_fork_target_output(join_mode, br_idx, outputs) {
+        out' = match par_fork_target_output(m, join_mode, br_idx, breg, outputs) {
           #some(ov) -> after_in.push(ParDirectedEdge(src: bres, dst: ov, is_output_edge: true)),
           #none -> after_in,
         };
