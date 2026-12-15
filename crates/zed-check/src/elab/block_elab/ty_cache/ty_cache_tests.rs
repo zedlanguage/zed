@@ -91,8 +91,12 @@ fn type_node_cap_collapses_all_compound_frames_to_unknown() {
         arena.intern(TypeNode::Bytes),
         arena.intern(TypeNode::AnyAtom),
         arena.intern(TypeNode::Atom(f0)),
-        arena.intern(TypeNode::Float(zed_types::FloatDomain::f64_top())),
-        arena.intern(TypeNode::Float(zed_types::FloatDomain::f32_top())),
+        arena.intern(TypeNode::Float(zed_types::FloatDomain::top(
+            zed_types::FloatKind::F64,
+        ))),
+        arena.intern(TypeNode::Float(zed_types::FloatDomain::top(
+            zed_types::FloatKind::F32,
+        ))),
         arena.intern(TypeNode::Array {
             elem: int_ty,
             len: None,
