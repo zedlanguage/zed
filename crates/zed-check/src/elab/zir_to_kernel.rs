@@ -14,9 +14,11 @@ use zed_num::Int;
 use zed_resolve::DefId;
 use zed_span::Span;
 use zed_zir::{
-    ApplyTarget, FuncId, NodeId, NodeKind, PortOp, RegionId, ValueId, ZirModule, ZirType,
+    ApplyTarget, ConstVal, FuncId, NodeId, NodeKind, PortOp, PrimOp, RegionId, ValueId, ZirModule,
+    ZirType,
 };
 
+use crate::elab::zir_to_kernel_coll::{apply_z_fixed, lower_par_bool, wrap_z_combinator};
 use crate::elab::zir_to_kernel_ops::{
     lower_const, lower_else_handle, lower_gamma, lower_lambda, lower_port_push, lower_prim,
     lower_theta,
@@ -34,14 +36,16 @@ pub(crate) const fn val_sym(vid: ValueId) -> SymId {
 pub(crate) struct ZirKernelCtx<'a> {
     pub(crate) module: &'a ZirModule,
     pub(crate) arena: TermArena,
+    pub(crate) atom_syms: Vec<SymId>,
     next_fresh: u32,
 }
 
 impl<'a> ZirKernelCtx<'a> {
-    fn new(module: &'a ZirModule) -> Self {
+    fn new(module: &'a ZirModule, interner: &Interner) -> Self {
         Self {
             module,
             arena: TermArena::new(),
+            atom_syms: collect_module_atoms(module, interner),
             next_fresh: 0xC000_0000,
         }
     }
@@ -104,9 +108,9 @@ impl<'a> ZirKernelCtx<'a> {
 /// iterative `O(V + E)` time (zero native recursion).
 pub fn zir_module_to_kernel_oracle(
     module: &ZirModule,
-    _interner: &Interner,
+    interner: &Interner,
 ) -> Result<KernelOracle, ElabError> {
-    let mut ctx = ZirKernelCtx::new(module);
+    let mut ctx = ZirKernelCtx::new(module, interner);
     let func_count = module.funcs.len();
     let mut gb = DiGraphBuilder::with_nodes(func_count);
     for (fid, fdef) in module.funcs.iter_enumerated() {
@@ -236,6 +240,12 @@ fn reachable_funcs(module: &ZirModule, graph: &zed_ds::DiGraph) -> Vec<bool> {
     if stack.is_empty() {
         return vec![true; n];
     }
+    stack.extend(
+        module
+            .funcs
+            .iter_enumerated()
+            .filter_map(|(fid, fdef)| fdef.exported.then_some(DsNodeId(fid.0))),
+    );
     let mut seen = vec![false; n];
     while let Some(u) = stack.pop() {
         if let Some(slot @ false) = seen.get_mut(u.0 as usize) {
@@ -404,20 +414,20 @@ fn lower_node(
             let pvid = reg.and_then(|r| r.params.get(index as usize)).copied();
             Ok(ctx.val_var(pvid.unwrap_or(ValueId(0)), span))
         }
-        NodeKind::Prim(op) => lower_prim(ctx, op, ins, span),
+        NodeKind::Prim(op) => lower_prim(ctx, nid, op, ins, span),
         NodeKind::Apply {
             target: ApplyTarget::Direct(fid),
         } => {
-            let callee = ctx.var(func_sym(fid), span);
             let args = ins.iter().map(|&v| ctx.val_var(v, span)).collect();
+            let callee = ctx.var(func_sym(fid), span);
             Ok(ctx.app(callee, args, span))
         }
         NodeKind::Apply {
             target: ApplyTarget::Indirect,
         } => {
             let (&callee_v, rest) = ins.split_first().unwrap_or((&ValueId(0), &[]));
-            let callee = ctx.val_var(callee_v, span);
             let args = rest.iter().map(|&v| ctx.val_var(v, span)).collect();
+            let callee = ctx.val_var(callee_v, span);
             Ok(ctx.app(callee, args, span))
         }
         NodeKind::Lambda {
@@ -431,6 +441,13 @@ fn lower_node(
             span,
         )),
         NodeKind::Gamma { branches } => Ok(lower_gamma(ctx, branches, ins, reg_terms, span)),
+        NodeKind::ParBool {
+            op,
+            full_scan,
+            branches,
+        } => Ok(lower_par_bool(
+            ctx, op, full_scan, branches, reg_terms, span,
+        )),
         NodeKind::Theta { body } => Ok(lower_theta(ctx, body, ins, reg_terms, span)),
         NodeKind::ElseHandle {
             body,
@@ -456,45 +473,23 @@ fn lower_node(
     }
 }
 
-pub(crate) fn wrap_z_combinator(
-    ctx: &mut ZirKernelCtx<'_>,
-    fn_sym: SymId,
-    inner_lam: TermId,
-    arity: Option<usize>,
-    span: Span,
-) -> TermId {
-    let gen_f = ctx.lam(vec![fn_sym], inner_lam, span);
-    apply_z_fixed(ctx, gen_f, arity, span)
-}
-
-fn apply_z_fixed(
-    ctx: &mut ZirKernelCtx<'_>,
-    gen_term: TermId,
-    arity: Option<usize>,
-    span: Span,
-) -> TermId {
-    let f_sym = ctx.fresh_sym();
-    let (h1, h2) = (
-        z_half(ctx, f_sym, arity, span),
-        z_half(ctx, f_sym, arity, span),
-    );
-    let app = ctx.app(h1, vec![h2], span);
-    ctx.wrap_lets(&[(f_sym, gen_term)], app, span)
-}
-
-fn z_half(ctx: &mut ZirKernelCtx<'_>, f_sym: SymId, arity: Option<usize>, span: Span) -> TermId {
-    let x_sym = ctx.fresh_sym();
-    let (x1, x2) = (ctx.var(x_sym, span), ctx.var(x_sym, span));
-    let xx = ctx.app(x1, vec![x2], span);
-    let wrapped = if let Some(n) = arity {
-        let arg_syms: Vec<SymId> = (0..n).map(|_| ctx.fresh_sym()).collect();
-        let fwd_args = arg_syms.iter().map(|&s| ctx.var(s, span)).collect();
-        let eta_body = ctx.app(xx, fwd_args, span);
-        ctx.lam(arg_syms, eta_body, span)
-    } else {
-        ctx.lam(Vec::new(), xx, span)
-    };
-    let f_ref = ctx.var(f_sym, span);
-    let call_f = ctx.app(f_ref, vec![wrapped], span);
-    ctx.lam(vec![x_sym], call_f, span)
+fn collect_module_atoms(module: &ZirModule, interner: &Interner) -> Vec<SymId> {
+    let mut syms: Vec<SymId> = module.else_arm_pool.iter().map(|a| a.atom).collect();
+    for n in module.nodes.values() {
+        if let NodeKind::Prim(PrimOp::AtomWrap(s) | PrimOp::AtomIs(s)) = n.kind {
+            syms.push(s);
+        }
+    }
+    for c in module.consts.values() {
+        if let ConstVal::Atom(s) = c {
+            syms.push(*s);
+        } else if let ConstVal::Str(t) = c
+            && let Some(n) = t.strip_prefix('#').and_then(|r| r.strip_suffix('('))
+        {
+            syms.extend(interner.get(n));
+        }
+    }
+    syms.sort_unstable();
+    syms.dedup();
+    syms
 }

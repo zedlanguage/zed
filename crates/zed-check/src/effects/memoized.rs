@@ -1,18 +1,19 @@
 //! Static purity and `@cryptosafe` admission checking for `@memoized`
 //! declarations (`R5-02b/fact-cache`, `design/05-05 §4.1(4)`, `design/05-07 §5(2)`).
 //!
-//! Strictly iterative `O(|AST|)` traversal (explicit worklist, zero recursion):
+//! Strictly iterative `O(|AST| + |E_call|)` traversal (explicit worklist, zero recursion):
 //! - Rejects `@memoized` on any function or method carrying direct or transitive
 //!   external reads/writes (`readsExternal || writesExternal`) or `@foreign`
 //!   with [`E_MEMOIZED_IMPURE`].
-//! - Rejects `@memoized` combined with `@cryptosafe` (cache hit/miss timing
-//!   channel) with [`E_MEMOIZED_CRYPTOSAFE`].
+//! - Rejects `@memoized` combined directly or transitively with `@cryptosafe`
+//!   (cache hit/miss timing channel) with [`E_MEMOIZED_CRYPTOSAFE`].
 
 #![forbid(unsafe_code)]
 
 use zed_diag::DiagDoc;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
-use zed_resolve::ResolvedUnit;
+use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{AstArena, Decl, DeclId, Expr, ExprId, Stmt};
 
@@ -65,31 +66,36 @@ fn unwrap_decl(ast: &AstArena, mut decl_id: DeclId) -> DeclId {
     decl_id
 }
 
-/// Validates every `@memoized` declaration (top-level and local) in `top_decls`,
-/// emitting [`E_MEMOIZED_IMPURE`] and/or [`E_MEMOIZED_CRYPTOSAFE`] fail-closed.
-pub(crate) fn check_memoized_decls(
-    env: &mut TypeEnv,
+fn decl_body(ast: &AstArena, inner_id: DeclId) -> Option<ExprId> {
+    match ast.decl(inner_id) {
+        Some(
+            Decl::Function { body, .. }
+            | Decl::Method { body, .. }
+            | Decl::Bind { value: body, .. }
+            | Decl::Expr(body)
+            | Decl::IndexedDef { value: body, .. },
+        ) => Some(*body),
+        _ => None,
+    }
+}
+
+fn collect_all_decls(
     ast: &AstArena,
     top_decls: &[DeclId],
-    resolved: &ResolvedUnit,
-    interner: &Interner,
-) {
+) -> Vec<(DeclId, DeclId, Option<ExprId>)> {
+    let mut out = Vec::new();
     let mut decl_work: Vec<DeclId> = top_decls.iter().rev().copied().collect();
     let mut expr_work: Vec<ExprId> = Vec::new();
     let mut kids: Vec<ExprId> = Vec::new();
-    let mut diags: Vec<DiagDoc> = Vec::new();
 
     while !decl_work.is_empty() || !expr_work.is_empty() {
         while let Some(raw_id) = decl_work.pop() {
-            inspect_decl(
-                env,
-                ast,
-                resolved,
-                interner,
-                raw_id,
-                &mut expr_work,
-                &mut diags,
-            );
+            let inner_id = unwrap_decl(ast, raw_id);
+            let body_opt = decl_body(ast, inner_id);
+            if let Some(b) = body_opt {
+                expr_work.push(b);
+            }
+            out.push((raw_id, inner_id, body_opt));
         }
         while let Some(eid) = expr_work.pop() {
             let Some(expr) = ast.expr(eid) else {
@@ -115,6 +121,132 @@ pub(crate) fn check_memoized_decls(
             }
         }
     }
+    out
+}
+
+fn collect_body_callee_defs(
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    root: ExprId,
+    out: &mut Vec<DefId>,
+) {
+    let mut stack = vec![root];
+    let mut kids = Vec::new();
+    while let Some(eid) = stack.pop() {
+        let Some(expr) = ast.expr(eid) else {
+            continue;
+        };
+        let target_eid = match expr {
+            Expr::Call { callee, .. } => Some(*callee),
+            Expr::MethodCall { .. }
+            | Expr::MutMethodCall { .. }
+            | Expr::InfixCall { .. }
+            | Expr::Field { .. }
+            | Expr::SafeField { .. }
+            | Expr::Name(_) => Some(eid),
+            _ => None,
+        };
+        if let Some(tid) = target_eid {
+            match resolved.expr_resolution(tid) {
+                Some(Resolution::Single(d)) => out.push(*d),
+                Some(Resolution::Overload(s) | Resolution::Ufcs { candidates: s, .. }) => {
+                    out.extend(resolved.overload_candidates(*s).iter().copied());
+                }
+                _ => {}
+            }
+        }
+        if let Expr::Block { stmts, tail } = expr {
+            if let Some(t) = tail {
+                stack.push(*t);
+            }
+            for &sid in stmts {
+                kids.clear();
+                push_stmt_body_exprs(ast, sid, &mut kids);
+                stack.extend(kids.iter().copied());
+            }
+        } else {
+            kids.clear();
+            push_non_block_children(expr, &mut kids);
+            stack.extend(kids.iter().copied());
+        }
+    }
+}
+
+fn compute_transitive_cryptosafe(
+    ast: &AstArena,
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+    decls: &[(DeclId, DeclId, Option<ExprId>)],
+) -> FastHashSet<DefId> {
+    let mut crypto_defs: FastHashSet<DefId> = FastHashSet::default();
+    let mut work: Vec<DefId> = Vec::new();
+    let mut rev_calls: FastHashMap<DefId, Vec<DefId>> = FastHashMap::default();
+    let mut callees: Vec<DefId> = Vec::new();
+
+    for &(raw_id, inner_id, body_opt) in decls {
+        let Some(def_id) = resolved.decl_def(inner_id) else {
+            continue;
+        };
+        let direct = decl_has_cryptosafe_annot(ast, interner, raw_id)
+            || body_opt.is_some_and(|b| expr_contains_cryptosafe(ast, interner, b));
+        if direct && crypto_defs.insert(def_id) {
+            work.push(def_id);
+        }
+    }
+    if work.is_empty() {
+        return crypto_defs;
+    }
+    for &(_, inner_id, body_opt) in decls {
+        let (Some(def_id), Some(b)) = (resolved.decl_def(inner_id), body_opt) else {
+            continue;
+        };
+        callees.clear();
+        collect_body_callee_defs(ast, resolved, b, &mut callees);
+        for &callee in &callees {
+            rev_calls.entry(callee).or_default().push(def_id);
+        }
+    }
+    while let Some(cur) = work.pop() {
+        if let Some(callers) = rev_calls.get(&cur) {
+            for &caller in callers {
+                if crypto_defs.insert(caller) {
+                    work.push(caller);
+                }
+            }
+        }
+    }
+    crypto_defs
+}
+
+/// Validates every `@memoized` declaration (top-level and local) in `top_decls`,
+/// emitting [`E_MEMOIZED_IMPURE`] and/or [`E_MEMOIZED_CRYPTOSAFE`] fail-closed.
+pub(crate) fn check_memoized_decls(
+    env: &mut TypeEnv,
+    ast: &AstArena,
+    top_decls: &[DeclId],
+    resolved: &ResolvedUnit,
+    interner: &Interner,
+) {
+    let decls = collect_all_decls(ast, top_decls);
+    if !decls
+        .iter()
+        .any(|&(raw_id, _, _)| decl_has_memoized_annot(ast, interner, raw_id).is_some())
+    {
+        return;
+    }
+    let crypto_defs = compute_transitive_cryptosafe(ast, resolved, interner, &decls);
+    let mut diags: Vec<DiagDoc> = Vec::new();
+    for &(raw_id, inner_id, body_opt) in &decls {
+        inspect_decl(
+            env,
+            ast,
+            resolved,
+            interner,
+            &crypto_defs,
+            (raw_id, inner_id, body_opt),
+            &mut diags,
+        );
+    }
     for d in diags {
         env.diags.push(d);
     }
@@ -125,23 +257,11 @@ fn inspect_decl(
     ast: &AstArena,
     resolved: &ResolvedUnit,
     interner: &Interner,
-    raw_id: DeclId,
-    expr_work: &mut Vec<ExprId>,
+    crypto_defs: &FastHashSet<DefId>,
+    decl: (DeclId, DeclId, Option<ExprId>),
     diags: &mut Vec<DiagDoc>,
 ) {
-    let inner_id = unwrap_decl(ast, raw_id);
-    let body_opt = match ast.decl(inner_id) {
-        Some(Decl::Function { body, .. } | Decl::Method { body, .. }) => {
-            expr_work.push(*body);
-            Some(*body)
-        }
-        Some(Decl::Bind { value, .. } | Decl::Expr(value) | Decl::IndexedDef { value, .. }) => {
-            expr_work.push(*value);
-            Some(*value)
-        }
-        _ => None,
-    };
-
+    let (raw_id, inner_id, body_opt) = decl;
     let Some(memo_span) = decl_has_memoized_annot(ast, interner, raw_id) else {
         return;
     };
@@ -151,9 +271,8 @@ fn inspect_decl(
         memo_span
     };
 
-    let eff = resolved
-        .decl_def(inner_id)
-        .map_or(ExternalEffects::PURE, |d| env.effects.def_effects(d));
+    let def_opt = resolved.decl_def(inner_id);
+    let eff = def_opt.map_or(ExternalEffects::PURE, |d| env.effects.def_effects(d));
     let is_foreign = decl_annot_span(ast, interner, raw_id, "foreign").is_some();
     if !eff.is_pure() || is_foreign {
         let reason = if is_foreign {
@@ -173,6 +292,7 @@ fn inspect_decl(
     }
 
     let is_crypto = decl_has_cryptosafe_annot(ast, interner, raw_id)
+        || def_opt.is_some_and(|d| crypto_defs.contains(&d))
         || body_opt.is_some_and(|b| expr_contains_cryptosafe(ast, interner, b));
     if is_crypto {
         diags.push(DiagDoc::error(

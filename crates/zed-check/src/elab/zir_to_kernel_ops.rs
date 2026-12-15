@@ -9,11 +9,12 @@ use zed_kernel::{MatchArm, Pattern, PortOp as KernelPortOp, Prim, Term, TermId, 
 use zed_num::Int;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, IdSpan, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
+    ConstVal, IdSpan, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
 };
 
 use crate::elab::ElabError;
-use crate::elab::zir_to_kernel::{ZirKernelCtx, val_sym, wrap_z_combinator};
+use crate::elab::zir_to_kernel::{ZirKernelCtx, val_sym};
+use crate::elab::zir_to_kernel_coll::{lower_coll_or_reduce_prim, wrap_z_combinator};
 
 pub(crate) fn lower_const(
     ctx: &mut ZirKernelCtx<'_>,
@@ -285,6 +286,7 @@ pub(crate) fn lower_else_handle(
 
 pub(crate) fn lower_prim(
     ctx: &mut ZirKernelCtx<'_>,
+    nid: NodeId,
     op: PrimOp,
     ins: &[ValueId],
     span: Span,
@@ -322,7 +324,10 @@ pub(crate) fn lower_prim(
         }
         // String interpolation concatenates with a `Str`-typed `Add`.
         PrimOp::Add if ctx.is_str(ins.first()) => Ok(ctx.prim(Prim::Concat, args, span)),
-        other => lower_simple_prim(ctx, other, args, span),
+        other => match map_simple_prim(other) {
+            Some(prim) => Ok(ctx.prim(prim, args, span)),
+            None => lower_coll_or_reduce_prim(ctx, nid, other, ins, args, span),
+        },
     }
 }
 
@@ -414,13 +419,8 @@ fn extract_atom_const(module: &ZirModule, vid: ValueId) -> Option<SymId> {
     }
 }
 
-fn lower_simple_prim(
-    ctx: &mut ZirKernelCtx<'_>,
-    op: PrimOp,
-    args: Vec<TermId>,
-    span: Span,
-) -> Result<TermId, ElabError> {
-    let prim = match op {
+const fn map_simple_prim(op: PrimOp) -> Option<Prim> {
+    Some(match op {
         PrimOp::Add => Prim::Add,
         PrimOp::Sub => Prim::Sub,
         PrimOp::Mul => Prim::Mul,
@@ -471,14 +471,8 @@ fn lower_simple_prim(
         PrimOp::CastFloatFormat => Prim::CastFloatFormat,
         PrimOp::CastToStr => Prim::CastToStr,
         PrimOp::CastF32ToStr => Prim::CastF32ToStr,
-        _ => {
-            return Err(ElabError::UnsupportedExpr {
-                kind: "unsupported PrimOp in AD kernel oracle",
-                span,
-            });
-        }
-    };
-    Ok(ctx.alloc(Term::Prim { prim, args }, span))
+        _ => return None,
+    })
 }
 
 pub(crate) fn lower_port_push(
