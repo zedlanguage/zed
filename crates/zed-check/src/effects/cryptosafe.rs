@@ -34,7 +34,8 @@ use crate::env::TypeEnv;
 
 use super::cryptosafe_bind::{
     annots_have_name, annots_have_secret, ast_type_has_secret, collect_pat_secret_binds,
-    facet_call_is_secret, record_bind_secret, record_init_secret, scan_params_crypto,
+    facet_call_is_secret, push_non_lambda_children, record_bind_secret, record_init_secret,
+    scan_params_crypto,
 };
 use super::dead_branch::DeadBranchTable;
 use super::walk::{push_non_block_children, push_stmt_body_exprs};
