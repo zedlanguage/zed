@@ -146,9 +146,10 @@ fn audit_package_tree(
     roots: Vec<String>,
 ) -> TestRes {
     let rust_prod = collect_rust_prod_files(rust_base)?;
-    assert!(
-        rust_prod.len() >= expected_rust,
-        "{pkg}: expected at least {expected_rust} non-test Rust files, got {}",
+    assert_eq!(
+        rust_prod.len(),
+        expected_rust,
+        "{pkg}: expected exact {expected_rust} non-test Rust files, got {}",
         rust_prod.len()
     );
     let mirror_prefix = format!(
@@ -266,7 +267,7 @@ fn delta_sync_224_of_224_mirrors_hygiene_reachability_and_strict_docs() -> TestR
     audit_package_tree(
         "driver",
         &repo_root().join("crates/zed-driver/src"),
-        209,
+        211,
         &drv_dir,
         drv_roots,
     )?;
