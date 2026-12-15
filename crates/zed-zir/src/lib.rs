@@ -3,6 +3,8 @@
 //! iterative structural validation, lossless text/binary codecs, and static
 //! memory ownership planning.
 
+#![forbid(unsafe_code)]
+
 /// Forward-mode automatic differentiation (`jvp`) dual-number RVSDG ZIR pass (`R6-02b/fwd-jvp`).
 pub mod ad_jvp;
 /// Strictly iterative `O(V + E)` RVSDG function-subgraph splicer for AD/symbolic lowering (`R6-02b`).
@@ -35,9 +37,13 @@ mod contify_flow;
 mod contify_hierarchy;
 mod contify_lower;
 mod contify_meta;
+mod contify_par;
 mod contify_plan;
 mod contify_region_ops;
 mod contify_rewrite;
+#[cfg(test)]
+#[path = "../tests/contify_unit_cov/mod.rs"]
+mod contify_unit_cov;
 mod ddg_codec;
 mod ddg_hash;
 /// Three-tier algebraic DDG stratification and exact version-rank metadata (`R5-03/ddg-zir-ir`).

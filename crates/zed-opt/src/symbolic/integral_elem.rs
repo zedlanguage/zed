@@ -445,7 +445,7 @@ fn div_by_rat(arena: &mut SymArena, expr: SymId, a: &Rat, carrier: SymCarrier) -
         SymCarrier::Int | SymCarrier::Bool => arena.int(a.num_ref().clone()),
         SymCarrier::Rat => arena.rat(a.clone()),
         SymCarrier::F64 => arena.f64(CanonF64::new(a.to_f64_rne())),
-        SymCarrier::F32 => arena.f32(CanonF32::new(a.to_f64_rne() as f32)),
+        SymCarrier::F32 => arena.f32(CanonF32::new(a.to_f32_rne())),
     };
     arena.div(expr, c)
 }

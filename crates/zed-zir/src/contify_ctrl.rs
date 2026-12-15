@@ -83,6 +83,9 @@ impl Rewriter<'_> {
             }
             FinishFrame::ElseHandle(eh) => self.finish_else_handle(*eh),
             FinishFrame::ThetaLoop(tl) => self.finish_theta_loop(*tl),
+            FinishFrame::ParBool(pb) => self.finish_par_bool(*pb),
+            FinishFrame::ParFork(pf) => self.finish_par_fork(*pf),
+            FinishFrame::DagSchedule(ds) => self.finish_dag_schedule(*ds),
             FinishFrame::DeliverDirectBranch { dst_region, vals } => {
                 self.set_region_results(dst_region, &vals);
             }

@@ -23,9 +23,9 @@ const SPEC_RES_1: &str =
 const SPEC_SCAN: &str =
     "design/03-core-calculus-and-semantics/03-collections-and-remapping.md §3.4";
 const SPEC_STORE: &str =
-    "design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md §6.8";
+    "design/03-core-calculus-and-semantics/06-ports-capabilities-and-units-part2.md §6.8";
 const SPEC_TAINT: &str =
-    "design/04-type-system-and-verification/04-facets-units-and-security.md §6.1";
+    "design/04-type-system-and-verification/04-facets-units-and-security-part2.md §6.1";
 const SPEC_INTRIN_5: &str = "design/05-compilation-and-runtime/04-codegen-and-targets.md §5b.5";
 const SPEC_TENSOR: &str = "design/04-type-system-and-verification/05-numerics-and-approx.md §8.4";
 const SPEC_THEORY_1: &str = "design/04-type-system-and-verification/01-set-theoretic-types.md §8.1";
@@ -34,13 +34,13 @@ const SPEC_OBL_2: &str = "design/04-type-system-and-verification/06-contracts-an
 const SPEC_DIAG_3: &str =
     "design/04-type-system-and-verification/07-diagnostics-and-repairs.md §3.1";
 const SPEC_UNIT_2: &str =
-    "design/04-type-system-and-verification/04-facets-units-and-security.md §4.2";
+    "design/04-type-system-and-verification/04-facets-units-and-security-part2.md §4.2";
 const SPEC_UNIT_6: &str =
-    "design/04-type-system-and-verification/04-facets-units-and-security.md §4.6";
+    "design/04-type-system-and-verification/04-facets-units-and-security-part2.md §4.6";
 const SPEC_UNIT_9: &str =
-    "design/04-type-system-and-verification/04-facets-units-and-security.md §4.9";
+    "design/04-type-system-and-verification/04-facets-units-and-security-part2.md §4.9";
 const SPEC_UNIT_11: &str =
-    "design/04-type-system-and-verification/04-facets-units-and-security.md §4.11";
+    "design/04-type-system-and-verification/04-facets-units-and-security-part2.md §4.11";
 const SPEC_FACET_3: &str =
     "design/04-type-system-and-verification/04-facets-units-and-security.md §2.3";
 

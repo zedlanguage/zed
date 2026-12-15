@@ -6,11 +6,107 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use zed_diag::{DiagDoc, Severity, render_plain_batch};
-use zed_intern::Interner;
+use zed_intern::{Interner, SymId};
 use zed_kernel::Value;
 use zed_span::SourceMap;
+use zed_types::{TypeArena, TypeId, TypeNode};
 
 use crate::inspect::{InspectionReport, push_inspection_fields};
+
+/// Optional static type context used to distinguish `[T]` arrays from `(T, ...)`
+/// tuples (both represented as `Value::Tuple` in `zed-kernel`), matching `zed-rt`.
+#[derive(Clone, Copy)]
+pub struct TypeGuide<'a> {
+    pub ty: TypeId,
+    pub arena: &'a TypeArena,
+}
+
+impl<'a> TypeGuide<'a> {
+    pub fn opt(ty: Option<TypeId>, arena: &'a TypeArena) -> Option<Self> {
+        ty.map(|ty| Self { ty, arena })
+    }
+
+    fn with_ty(self, ty: Option<TypeId>) -> Option<Self> {
+        ty.map(|ty| Self {
+            ty,
+            arena: self.arena,
+        })
+    }
+}
+
+fn visit_type_nodes(arena: &TypeArena, root: TypeId, mut visit: impl FnMut(&TypeNode)) {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        match arena.get(cur) {
+            Some(TypeNode::Union(members)) => stack.extend(members.iter().copied()),
+            Some(TypeNode::Mu { body, .. }) => stack.push(*body),
+            Some(node) => visit(node),
+            None => {}
+        }
+    }
+}
+
+fn merge_slot(slot: &mut Option<Option<TypeId>>, ty: TypeId) {
+    *slot = match *slot {
+        None => Some(Some(ty)),
+        Some(Some(prev)) if prev == ty => Some(Some(prev)),
+        Some(_) => Some(None),
+    };
+}
+
+fn classify_seq(guide: Option<TypeGuide<'_>>, len: usize) -> (bool, Vec<Option<TypeId>>) {
+    let Some(g) = guide else {
+        return (false, vec![None; len]);
+    };
+    let (mut has_arr, mut arr_elem) = (false, None);
+    let (mut has_tup, mut slots): (bool, Vec<Option<Option<TypeId>>>) = (false, vec![None; len]);
+    visit_type_nodes(g.arena, g.ty, |node| match node {
+        TypeNode::Array { elem, .. } => {
+            has_arr = true;
+            merge_slot(&mut arr_elem, *elem);
+        }
+        TypeNode::Tuple(elems) if elems.len() == len => {
+            has_tup = true;
+            for (slot, &et) in slots.iter_mut().zip(elems.iter()) {
+                merge_slot(slot, et);
+            }
+        }
+        _ => {}
+    });
+    if has_arr && !has_tup {
+        (true, vec![arr_elem.flatten(); len])
+    } else if has_tup && !has_arr {
+        (false, slots.into_iter().map(Option::flatten).collect())
+    } else {
+        (false, vec![None; len])
+    }
+}
+
+fn field_guide(guide: Option<TypeGuide<'_>>, field: SymId) -> Option<TypeGuide<'_>> {
+    let g = guide?;
+    let mut found: Option<Option<TypeId>> = None;
+    visit_type_nodes(g.arena, g.ty, |node| {
+        if let TypeNode::Record(rec) = node
+            && let Some(fty) = rec.field(field)
+        {
+            merge_slot(&mut found, fty);
+        }
+    });
+    g.with_ty(found.flatten())
+}
+
+fn atom_payload_guide(guide: Option<TypeGuide<'_>>, tag: SymId) -> Option<TypeGuide<'_>> {
+    let g = guide?;
+    let mut found: Option<Option<TypeId>> = None;
+    visit_type_nodes(g.arena, g.ty, |node| {
+        if let TypeNode::AtomPayload { tag: t, payload } = node
+            && *t == tag
+        {
+            merge_slot(&mut found, *payload);
+        }
+    });
+    g.with_ty(found.flatten())
+}
 
 pub fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
@@ -31,6 +127,14 @@ pub fn push_json_str(out: &mut String, s: &str) {
 }
 
 pub fn format_surface(val: &Value, interner: &Interner) -> String {
+    format_surface_guided(val, None, interner)
+}
+
+pub fn format_surface_guided(
+    val: &Value,
+    guide: Option<TypeGuide<'_>>,
+    interner: &Interner,
+) -> String {
     match val {
         Value::Unit => "()".to_owned(),
         Value::Bool(b) => b.to_string(),
@@ -39,12 +143,23 @@ pub fn format_surface(val: &Value, interner: &Interner) -> String {
         Value::F64(f) => format_f64_surface(f.get()),
         Value::Str(s) => format!("{s:?}"),
         Value::Bytes(bs) => format!("bytes[{}]", bs.len()),
-        Value::Atom { name, payload } => format_atom_surface(*name, payload, interner),
+        Value::Atom { name, payload } => format_atom_surface(*name, payload, guide, interner),
         Value::Tuple(items) => {
-            let parts: Vec<String> = items.iter().map(|v| format_surface(v, interner)).collect();
-            format!("({})", parts.join(", "))
+            let (is_arr, elem_tys) = classify_seq(guide, items.len());
+            let parts: Vec<String> = items
+                .iter()
+                .zip(elem_tys)
+                .map(|(v, ety)| {
+                    format_surface_guided(v, guide.and_then(|g| g.with_ty(ety)), interner)
+                })
+                .collect();
+            if is_arr {
+                format!("[{}]", parts.join(", "))
+            } else {
+                format!("({})", parts.join(", "))
+            }
         }
-        Value::Record(map) => format_record_surface(map, interner),
+        Value::Record(map) => format_record_surface(map, guide, interner),
         Value::KeyPath(kp) => kp
             .iter()
             .map(|v| format!("[{}]", format_surface(v, interner)))
@@ -70,20 +185,32 @@ fn format_f64_surface(x: f64) -> String {
     }
 }
 
-fn format_atom_surface(name: zed_intern::SymId, payload: &[Value], interner: &Interner) -> String {
+fn format_atom_surface(
+    name: SymId,
+    payload: &[Value],
+    guide: Option<TypeGuide<'_>>,
+    interner: &Interner,
+) -> String {
     let nm = interner.resolve_or_empty(name);
     if payload.is_empty() {
         format!("#{nm}")
     } else {
+        let pg = (payload.len() == 1)
+            .then(|| atom_payload_guide(guide, name))
+            .flatten();
         let args: Vec<String> = payload
             .iter()
-            .map(|v| format_surface(v, interner))
+            .map(|v| format_surface_guided(v, pg, interner))
             .collect();
         format!("#{nm}({})", args.join(", "))
     }
 }
 
-fn format_record_surface(map: &BTreeMap<zed_intern::SymId, Value>, interner: &Interner) -> String {
+fn format_record_surface(
+    map: &BTreeMap<SymId, Value>,
+    guide: Option<TypeGuide<'_>>,
+    interner: &Interner,
+) -> String {
     if map.is_empty() {
         return "{}".to_owned();
     }
@@ -93,7 +220,7 @@ fn format_record_surface(map: &BTreeMap<zed_intern::SymId, Value>, interner: &In
             format!(
                 "{}: {}",
                 interner.resolve_or_empty(*k),
-                format_surface(v, interner)
+                format_surface_guided(v, field_guide(guide, *k), interner)
             )
         })
         .collect();
@@ -133,7 +260,11 @@ fn format_family_surface(m: &BTreeMap<Value, Value>, interner: &Interner) -> Str
     }
 }
 
-pub fn format_canonical(val: &Value, interner: &Interner) -> String {
+pub fn format_canonical_guided(
+    val: &Value,
+    guide: Option<TypeGuide<'_>>,
+    interner: &Interner,
+) -> String {
     match val {
         Value::Unit => "unit".to_owned(),
         Value::Bool(b) => format!("bool:{b}"),
@@ -147,19 +278,30 @@ pub fn format_canonical(val: &Value, interner: &Interner) -> String {
             if payload.is_empty() {
                 format!("atom:#{nm}")
             } else {
+                let pg = (payload.len() == 1)
+                    .then(|| atom_payload_guide(guide, *name))
+                    .flatten();
                 let args: Vec<String> = payload
                     .iter()
-                    .map(|v| format_canonical(v, interner))
+                    .map(|v| format_canonical_guided(v, pg, interner))
                     .collect();
                 format!("atom:#{nm}({})", args.join(","))
             }
         }
         Value::Tuple(items) => {
+            let (is_arr, elem_tys) = classify_seq(guide, items.len());
             let parts: Vec<String> = items
                 .iter()
-                .map(|v| format_canonical(v, interner))
+                .zip(elem_tys)
+                .map(|(v, ety)| {
+                    format_canonical_guided(v, guide.and_then(|g| g.with_ty(ety)), interner)
+                })
                 .collect();
-            format!("tuple:({})", parts.join(","))
+            if is_arr {
+                format!("array:[{}]", parts.join(","))
+            } else {
+                format!("tuple:({})", parts.join(","))
+            }
         }
         Value::Record(map) => {
             let parts: Vec<String> = map
@@ -168,7 +310,7 @@ pub fn format_canonical(val: &Value, interner: &Interner) -> String {
                     format!(
                         "{}={}",
                         interner.resolve_or_empty(*k),
-                        format_canonical(v, interner)
+                        format_canonical_guided(v, field_guide(guide, *k), interner)
                     )
                 })
                 .collect();
@@ -181,18 +323,18 @@ pub fn format_canonical(val: &Value, interner: &Interner) -> String {
                 .map(|(k, v)| {
                     format!(
                         "{}=>{}",
-                        format_canonical(k, interner),
-                        format_canonical(v, interner)
+                        format_canonical_guided(k, None, interner),
+                        format_canonical_guided(v, None, interner)
                     )
                 })
                 .collect();
             format!("family:[{}]", parts.join(","))
         }
-        other => format_surface(other, interner),
+        other => format_surface_guided(other, guide, interner),
     }
 }
 
-fn is_seq_family(m: &std::collections::BTreeMap<Value, Value>) -> bool {
+fn is_seq_family(m: &BTreeMap<Value, Value>) -> bool {
     if m.is_empty() {
         return true;
     }
@@ -201,7 +343,7 @@ fn is_seq_family(m: &std::collections::BTreeMap<Value, Value>) -> bool {
         .all(|(i, k)| matches!(k, Value::Int(n) if n.to_i64() == Some(i as i64)))
 }
 
-fn value_kind(val: &Value) -> &'static str {
+fn value_kind(val: &Value, guide: Option<TypeGuide<'_>>) -> &'static str {
     match val {
         Value::Unit => "unit",
         Value::Bool(_) => "bool",
@@ -211,6 +353,7 @@ fn value_kind(val: &Value) -> &'static str {
         Value::Str(_) => "str",
         Value::Bytes(_) => "bytes",
         Value::Atom { .. } => "atom",
+        Value::Tuple(items) if classify_seq(guide, items.len()).0 => "list",
         Value::Tuple(_) => "tuple",
         Value::Record(_) => "record",
         Value::Family(m) if is_seq_family(m) => "list",
@@ -231,17 +374,22 @@ fn value_number(val: &Value) -> Option<f64> {
     }
 }
 
-fn push_field_entry(out: &mut String, val: &Value, interner: &Interner) {
+fn push_field_entry(
+    out: &mut String,
+    val: &Value,
+    guide: Option<TypeGuide<'_>>,
+    interner: &Interner,
+) {
     out.push_str("{\"surface\":");
     let surf = match val {
         Value::Str(s) => s.clone(),
-        other => format_surface(other, interner),
+        other => format_surface_guided(other, guide, interner),
     };
     push_json_str(out, &surf);
     out.push_str(",\"canonical\":");
-    push_json_str(out, &format_canonical(val, interner));
+    push_json_str(out, &format_canonical_guided(val, guide, interner));
     out.push_str(",\"kind\":");
-    push_json_str(out, value_kind(val));
+    push_json_str(out, value_kind(val, guide));
     if let Some(num) = value_number(val) {
         let _ = write!(out, ",\"number\":{num}");
     }
@@ -251,8 +399,10 @@ fn push_field_entry(out: &mut String, val: &Value, interner: &Interner) {
     out.push('}');
 }
 
+#[expect(clippy::too_many_arguments, reason = "internal JSON envelope builder")]
 pub fn encode_success(
     val: &Value,
+    guide: Option<TypeGuide<'_>>,
     stdout: &str,
     inlays: &[String],
     warnings: &[DiagDoc],
@@ -262,13 +412,13 @@ pub fn encode_success(
 ) -> String {
     let mut out = String::with_capacity(1024);
     out.push_str("{\"ok\":true,\"value\":");
-    push_json_str(&mut out, &format_surface(val, interner));
+    push_json_str(&mut out, &format_surface_guided(val, guide, interner));
     out.push_str(",\"canonical\":");
-    push_json_str(&mut out, &format_canonical(val, interner));
+    push_json_str(&mut out, &format_canonical_guided(val, guide, interner));
     out.push_str(",\"stdout\":");
     push_json_str(&mut out, stdout);
     out.push_str(",\"fields\":{\"result\":");
-    push_field_entry(&mut out, val, interner);
+    push_field_entry(&mut out, val, guide, interner);
     if let Value::Record(map) = val {
         for (k, v) in map {
             let name = interner.resolve_or_empty(*k);
@@ -278,7 +428,7 @@ pub fn encode_success(
             out.push(',');
             push_json_str(&mut out, name);
             out.push(':');
-            push_field_entry(&mut out, v, interner);
+            push_field_entry(&mut out, v, field_guide(guide, *k), interner);
         }
     }
     out.push_str("},\"inlays\":[");

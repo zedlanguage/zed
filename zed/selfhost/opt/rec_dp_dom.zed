@@ -1,0 +1,200 @@
+//! Domain-return and path-overlap checks for `Wave O22A` recursive-to-DP planning.
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/analyze_domain.rs, crates/zed-opt/src/rec_dp/guard.rs
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/lower_matrix.rs, crates/zed-opt/src/rec_dp/lower_nd.rs
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+/// Maximum total cells evaluated across a `d >= 2` DP box before falling back to recursion.
+max_dp_table_cells() -> int = 4194304;
+
+/// Safe integer list read with fallback `fb`.
+local dom_at(xs: [int], i: int, fb: int) -> int = xs[i] else #outOfBounds -> fb;
+
+/// Updates index `idx` of `xs` to `val` when in bounds.
+local dom_set(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> xs;
+
+/// Allocates a list of `n` copies of `fill`.
+local fill_ints(n: int, fill: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(fill);
+}.out;
+
+/// Returns the maximum `live[r]` across `rids`.
+local max_branch_live(live: [int], rids: [RegionId]) -> int = loop i {
+  initial .mx = 0;
+  while i < rids.len;
+  c = dom_at(live, dom_at(rids, i, -1), 0);
+  mx' = if c > mx { c } else { mx };
+}.mx;
+
+/// Pushes child regions of `nid` onto `s0` and records `Gamma` branch parents in `gp`.
+local push_children(m: ZirModule, nid: NodeId, s0: [RegionId], gp: [NodeId]) -> ([RegionId], [NodeId]) {
+  match m.nodes[nid] {
+    #outOfBounds -> (s0, gp),
+    node -> match node.kind {
+      #gamma(brs_span) -> match zir_region_pool_slice(m, brs_span) {
+        #none -> (s0, gp),
+        #some(brs) -> {
+          st = loop k {
+            initial .s: [RegionId] = s0;
+            initial .p: [NodeId] = gp;
+            while k < brs.len;
+            br = dom_at(brs, k, -1);
+            s' = s.push(br);
+            p' = dom_set(p, br, nid);
+          };
+          (st.s, st.p)
+        },
+      },
+      #elseHandle(eb, arms_span, def_arm) -> match zir_else_arms(m, arms_span) {
+        #none -> (s0, gp),
+        #some(arms) -> {
+          s1 = loop k {
+            initial .acc: [RegionId] = s0.push(eb);
+            while k < arms.len;
+            acc' = match arms[k] { #outOfBounds -> acc, a -> acc.push(a.handler) };
+          }.acc;
+          s2 = match def_arm { #none -> s1, #some(d) -> s1.push(d) };
+          (s2, gp)
+        },
+      },
+      _ -> (s0, gp),
+    },
+  }
+}
+
+/// Collects top-down region `order` and `Gamma` branch parent node table from `body`.
+local collect_region_tree(m: ZirModule, body: RegionId) -> ([RegionId], [NodeId]) {
+  empty_r: [RegionId] = [];
+  st = loop {
+    initial .stack: [RegionId] = [body];
+    initial .order: [RegionId] = [];
+    initial .gp: [NodeId] = fill_ints(m.regions.len, -1);
+    while stack.len > 0;
+    (s0, rid) = stack.pop() else #empty -> (empty_r, -1);
+    (s1, gp1) = match m.regions[rid] {
+      #outOfBounds -> (s0, gp),
+      reg -> {
+        rs = loop i {
+          initial .cs: [RegionId] = s0;
+          initial .cp: [NodeId] = gp;
+          while i < reg.nodes.len;
+          (ns, np) = push_children(m, dom_at(reg.nodes, i, -1), cs, cp);
+          cs' = ns;
+          cp' = np;
+        };
+        (rs.cs, rs.cp)
+      },
+    };
+    stack' = s1;
+    order' = order.push(rid);
+    gp' = gp1;
+  };
+  (st.order, st.gp)
+}
+
+/// Direct self-call contribution of `nid` given child-region `live` counts.
+local node_path_calls(m: ZirModule, fid: FuncId, nid: NodeId, live: [int]) -> int = match m.nodes[nid] {
+  #outOfBounds -> 0,
+  node -> match node.kind {
+    #apply(#direct(callee)) -> if callee == fid { 1 } else { 0 },
+    #gamma(brs_span) -> match zir_region_pool_slice(m, brs_span) {
+      #none -> 0,
+      #some(brs) -> max_branch_live(live, brs),
+    },
+    #elseHandle(eb, arms_span, def_arm) -> {
+      arm_rids: [RegionId] = match zir_else_arms(m, arms_span) {
+        #none -> [],
+        #some(arms) -> loop k {
+          initial .rs: [RegionId] = [];
+          while k < arms.len;
+          rs' = match arms[k] { #outOfBounds -> rs, a -> rs.push(a.handler) };
+        }.rs,
+      };
+      all_arms = match def_arm { #none -> arm_rids, #some(d) -> arm_rids.push(d) };
+      dom_at(live, eb, 0) + max_branch_live(live, all_arms)
+    },
+    _ -> 0,
+  },
+};
+
+/// Maximum direct self-calls executed along any single control-flow path through `body`.
+max_path_self_calls(m: ZirModule, fid: FuncId, body: RegionId) -> int {
+  (order, _) = collect_region_tree(m, body);
+  live = loop oi {
+    initial .lv: [int] = fill_ints(m.regions.len, 0);
+    while oi < order.len;
+    rid = dom_at(order, order.len - 1 - oi, -1);
+    cnt = match m.regions[rid] {
+      #outOfBounds -> 0,
+      reg -> loop ni {
+        initial .s = 0;
+        while ni < reg.nodes.len;
+        s' = s + node_path_calls(m, fid, dom_at(reg.nodes, ni, -1), lv);
+      }.s,
+    };
+    lv' = dom_set(lv, rid, cnt);
+  }.lv;
+  dom_at(live, body, 0)
+}
+
+/// Sole result `ValueId` of `body`, or `#none`.
+local body_sole_result(m: ZirModule, body: RegionId) -> #none | #some(ValueId) = match m.regions[body] {
+  #outOfBounds -> #none,
+  reg -> if reg.results.len != 1 { #none } else {
+    match reg.results[0] { #outOfBounds -> #none, v -> #some(v) }
+  },
+};
+
+/// Advances `cur` one step down a direct `Gamma` return chain `(g, br)`.
+local step_gamma_return(m: ZirModule, cur: ValueId, g: NodeId, br: RegionId) -> #none | #some(ValueId) {
+  out: #none | #some(ValueId) = match m.values[cur] {
+    #outOfBounds -> #none,
+    vd -> match vd.origin {
+      #nodeOutput(node, idx) -> if node != g { #none } else {
+        reg_res: #none | #some(ValueId) = match m.regions[br] {
+          #outOfBounds -> #none,
+          reg -> match reg.results[idx] { #outOfBounds -> #none, v -> #some(v) },
+        };
+        reg_res
+      },
+      _ -> #none,
+    },
+  };
+  out
+}
+
+/// Returns `leaf`'s result iff it flows directly through `Gamma` outputs to `body` with zero post-processing.
+matrix_leaf_return_val(m: ZirModule, body: RegionId, leaf: RegionId) -> #none | #some(ValueId) {
+  if leaf == body { #none } else {
+    (_, gp) = collect_region_tree(m, body);
+    ch = loop step {
+      initial .r = leaf;
+      initial .gs: [NodeId] = [];
+      initial .rs: [RegionId] = [];
+      initial .ok = true;
+      while r != body && ok && step <= m.regions.len;
+      g = dom_at(gp, r, -1);
+      nr = match m.nodes[g] { #outOfBounds -> -1, gn -> gn.region };
+      ok' = g >= 0 && nr >= 0;
+      gs' = if g >= 0 && nr >= 0 { gs.push(g) } else { gs };
+      rs' = if g >= 0 && nr >= 0 { rs.push(r) } else { rs };
+      r' = if g >= 0 && nr >= 0 { nr } else { r };
+    };
+    init_cur = if !ch.ok || ch.r != body { #none } else { body_sole_result(m, body) };
+    loop k {
+      initial .cur: #none | #some(ValueId) = init_cur;
+      while k < ch.gs.len;
+      idx = ch.gs.len - 1 - k;
+      cur' = match cur {
+        #none -> #none,
+        #some(v) -> step_gamma_return(m, v, dom_at(ch.gs, idx, -1), dom_at(ch.rs, idx, -1)),
+      };
+    }.cur
+  }
+}

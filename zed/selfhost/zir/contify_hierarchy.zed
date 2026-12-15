@@ -462,24 +462,34 @@ classify_calls(
 ) -> ([OptSkipReason], [TailCallSite]) {
   def_sr: OptSkipReason = #none;
   empty_sk: [OptSkipReason] = [];
-  sk0 = loop i {
-    initial .acc: [OptSkipReason] = [];
-    while i < lambdas.len;
-    esc = escaped[i] else #outOfBounds -> false;
-    acc' = acc.push(if esc then #some(#escapes) else def_sr);
-  }.acc;
-  scan = loop rid {
-    initial .st = CallScan(sk: sk0, calls: [], counts: fill_ints(lambdas.len, 0));
-    while rid < m.regions.len;
-    st' = classify_region_calls(m, hierarchy, lambdas, val_flow, rid, st);
-  }.st;
-  final_sk = loop i {
-    initial .s = scan.sk;
-    while i < lambdas.len;
-    unset = match s[i] else #outOfBounds -> def_sr { #none -> true, #some(_) -> false };
-    if (scan.counts[i] else #outOfBounds -> 0) == 0 && unset {
-      s' = s.set(i, #some(#uncalled)) else #outOfBounds -> empty_sk;
-    };
-  }.s;
-  (final_sk, scan.calls)
+  empty_calls: [TailCallSite] = [];
+  if m.ddg_ranks.len > 0 {
+    sk_ddg = loop i {
+      initial .acc: [OptSkipReason] = [];
+      while i < lambdas.len;
+      acc' = acc.push(#some(#scopeConflict));
+    }.acc;
+    (sk_ddg, empty_calls)
+  } else {
+    sk0 = loop i {
+      initial .acc: [OptSkipReason] = [];
+      while i < lambdas.len;
+      esc = escaped[i] else #outOfBounds -> false;
+      acc' = acc.push(if esc then #some(#escapes) else def_sr);
+    }.acc;
+    scan = loop rid {
+      initial .st = CallScan(sk: sk0, calls: [], counts: fill_ints(lambdas.len, 0));
+      while rid < m.regions.len;
+      st' = classify_region_calls(m, hierarchy, lambdas, val_flow, rid, st);
+    }.st;
+    final_sk = loop i {
+      initial .s = scan.sk;
+      while i < lambdas.len;
+      unset = match s[i] else #outOfBounds -> def_sr { #none -> true, #some(_) -> false };
+      if (scan.counts[i] else #outOfBounds -> 0) == 0 && unset {
+        s' = s.set(i, #some(#uncalled)) else #outOfBounds -> empty_sk;
+      };
+    }.s;
+    (final_sk, scan.calls)
+  }
 }

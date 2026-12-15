@@ -52,6 +52,10 @@ fn kernel_eval_memo_caches_calls_and_skips_closures() {
     assert!(table.is_empty());
     table.fn_bodies.insert(body, 0);
     assert!(!table.is_empty());
+    assert!(format!("{table:?}").contains("fn_bodies"));
+    assert_eq!(table, table.clone());
+    let st = FuncMemoState::new(table.clone());
+    assert!(format!("{:?}", st.clone()).contains("hits"));
 
     let mut ports = MemoryPorts::new();
     let mut sess = EvalSession::new(
@@ -146,10 +150,26 @@ fn kernel_eval_memo_resolves_nested_lazy_compounds_and_deep_stacks_iteratively()
     };
     let mut rec_map = BTreeMap::new();
     rec_map.insert(field, pv.clone());
+    rec_map.insert(tag, pb.clone());
     let rec = Value::Record(rec_map);
     let mut fam_map = BTreeMap::new();
     fam_map.insert(Value::Int(Int::from(1)), pv.clone());
     let fam = Value::Family(fam_map);
+
+    // Multi-capture closure key exercises capture sorting comparator (`>= 2` entries).
+    let mut multi_caps = BTreeMap::new();
+    multi_caps.insert(field, pv.clone());
+    multi_caps.insert(tag, Value::Int(Int::from(9)));
+    assert!(
+        hash_memo_call_key(
+            0,
+            &multi_caps,
+            &[Value::Int(Int::from(1))],
+            &fa,
+            Some(&interner)
+        )
+        .is_some()
+    );
 
     for val in [&tup, &kp, &atom, &rec, &fam] {
         assert!(
@@ -158,15 +178,30 @@ fn kernel_eval_memo_resolves_nested_lazy_compounds_and_deep_stacks_iteratively()
         );
     }
 
-    // Matching materialized Tuple produces the exact same memo digest as Lazy(pvec) inside Record.
-    let mut mat_rec_map = BTreeMap::new();
-    mat_rec_map.insert(
-        field,
-        Value::Tuple(vec![Value::Int(Int::from(10)), Value::Int(Int::from(20))]),
-    );
+    // Two distinct Lazy(pvec) handles with identical elements produce the same memo digest.
+    let pv2_root = fa
+        .pvecs
+        .build_from_vec(vec![Value::Int(Int::from(10)), Value::Int(Int::from(20))]);
+    let pv2 = Value::Lazy(fa.alloc_pvec(pv2_root));
+    let mut rec2_map = BTreeMap::new();
+    rec2_map.insert(field, pv2);
+    rec2_map.insert(tag, pb);
     assert_eq!(
+        hash_memo_args(0, std::slice::from_ref(&rec), &fa, Some(&interner)),
+        hash_memo_args(0, &[Value::Record(rec2_map)], &fa, Some(&interner))
+    );
+
+    // Array (Lazy(pvec)) and Tuple with identical elements MUST NOT collide in @memoized cache.
+    let mut tup_rec_map = BTreeMap::new();
+    let tup_val = Value::Tuple(vec![Value::Int(Int::from(10)), Value::Int(Int::from(20))]);
+    tup_rec_map.insert(field, tup_val.clone());
+    assert_ne!(
+        hash_memo_args(0, &[pv], &fa, Some(&interner)),
+        hash_memo_args(0, &[tup_val], &fa, Some(&interner))
+    );
+    assert_ne!(
         hash_memo_args(0, &[rec], &fa, Some(&interner)),
-        hash_memo_args(0, &[Value::Record(mat_rec_map)], &fa, Some(&interner))
+        hash_memo_args(0, &[Value::Record(tup_rec_map)], &fa, Some(&interner))
     );
 
     // Unresolvable lazy handle nested inside Tuple still fails closed (returns None).
@@ -187,5 +222,12 @@ fn kernel_eval_memo_resolves_nested_lazy_compounds_and_deep_stacks_iteratively()
             assert!(digest.is_some());
         })?;
     handle.join().map_err(|_| "deep memo thread panicked")?;
+    let tbl = FuncMemoTable::new();
+    assert!(tbl.is_empty());
+    assert_eq!(tbl.clone(), tbl);
+    assert!(format!("{tbl:?}").contains("FuncMemoTable"));
+    let st = FuncMemoState::new(tbl);
+    let st_cloned = st.clone();
+    assert!(format!("{st_cloned:?}").contains("FuncMemoState"));
     Ok(())
 }
