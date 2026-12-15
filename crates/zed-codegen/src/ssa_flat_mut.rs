@@ -6,6 +6,8 @@
 //! - Inline non-atomic `RcOp::Dup` / `RcOp::Drop` (`rc > 1`) fast paths with
 //!   static scalar elision.
 
+#![forbid(unsafe_code)]
+
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
@@ -32,6 +34,18 @@ const LARGE_MODULE_INLINE_CAP: usize = 64;
 
 pub(crate) fn prefer_inline_fast_path<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -> bool {
     fl.mctx.zir.funcs.len() <= LARGE_MODULE_INLINE_CAP
+}
+
+pub(crate) fn in_hot_loop<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -> bool {
+    fl.mctx.ext.theta_depth > 0
+        || fl
+            .tail_loop
+            .as_ref()
+            .is_some_and(|tl| tl.plan.has_self_tail())
+}
+
+pub(crate) fn in_hot_loop_or_small_module<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -> bool {
+    prefer_inline_fast_path(fl) || in_hot_loop(fl)
 }
 
 fn guard_heap_tag_nonempty<M: Module>(

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use super::*;
 use crate::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_intern::Interner;
@@ -323,4 +325,91 @@ fn flat_field_load_executes_unboxed_bytes_i64_f32_and_non_int_fallback() {
     ctx.heap.release(res).expect("rel_res");
     ctx.heap.release(buf).expect("rel_buf");
     assert_eq!(ctx.heap.live_objects(), 0);
+}
+
+#[test]
+fn coll_may_be_array_or_bytes_covers_unions_unknown_and_large_module_non_loop() {
+    let arr_t = ZirType::Array(Box::new(ZirType::Int));
+    assert_eq!(coll_may_be_array_or_bytes(&arr_t), (true, false));
+    assert_eq!(coll_may_be_array_or_bytes(&ZirType::Bytes), (false, true));
+    assert_eq!(coll_may_be_array_or_bytes(&ZirType::Unknown), (true, true));
+    assert_eq!(coll_may_be_array_or_bytes(&ZirType::Int), (false, false));
+    assert_eq!(
+        coll_may_be_array_or_bytes(&ZirType::Union(vec![arr_t.clone(), ZirType::Atom(None)])),
+        (true, false)
+    );
+    assert_eq!(
+        coll_may_be_array_or_bytes(&ZirType::Union(vec![arr_t, ZirType::Bytes])),
+        (true, true)
+    );
+
+    // Execute both Unknown `(true, true)` field load (small module) and `> 64`-func non-loop gating.
+    for pad_funcs in [0usize, 65usize] {
+        let mut it = Interner::new();
+        let sp = Span::synthetic();
+        let i_f = EdgeFact::typed(ZirType::Int);
+        let unk_f = EdgeFact::default();
+        let mut mb = ModuleBuilder::new();
+        for k in 0..pad_funcs {
+            let (_, rp, _) = mb
+                .begin_function(it.intern(&format!("pad_fld_{k}")), &[], true, sp)
+                .expect("pad");
+            let (_, z) = mb
+                .emit_const(rp, ConstVal::Int(0.into()), i_f.clone(), sp)
+                .expect("z");
+            mb.set_region_results(rp, &[z]).expect("pad_res");
+        }
+        let (mfid, r, ps) = mb
+            .begin_function(
+                it.intern("probe_unk"),
+                std::slice::from_ref(&ParamSpec::new(unk_f.clone())),
+                true,
+                sp,
+            )
+            .expect("probe_unk");
+        mb.set_entry(mfid);
+        let (_, idx0) = mb
+            .emit_const(r, ConstVal::Int(0.into()), i_f.clone(), sp)
+            .expect("idx0");
+        let (_, tg) = mb
+            .emit_prim(r, PrimOp::TupleGet(0), &[ps[0]], unk_f, sp)
+            .expect("tg");
+        let (_, elem) = mb
+            .emit_prim(r, PrimOp::ArrayGet, &[tg, idx0], i_f, sp)
+            .expect("elem");
+        mb.set_region_results(r, &[elem]).expect("res");
+        let zir = mb.finish();
+        let rc = plan_module_rc(&zir).expect("rc");
+        let jit = JitModule::compile(
+            &zir,
+            &rc,
+            JitConfig {
+                atoms: AtomTable::from_interner(&mut it),
+                opt_level: OptLevel::Speed,
+                enable_proof_opts: true,
+            },
+        )
+        .expect("jit");
+        let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+        let v42 = OwnedWord::int(42);
+        let arr = ctx.heap.alloc_array_owned(&[&v42]).expect("arr");
+        let tup_a = ctx.heap.alloc_tuple_owned(&[&arr]).expect("tup_a");
+        let out_a = jit
+            .call_by_name_owned(it.intern("probe_unk"), &mut ctx, &[&tup_a])
+            .expect("call_a");
+        assert_eq!(out_a.as_int(), Some(42));
+        let bytes = ctx
+            .heap
+            .alloc_bytes_owned(b"Z0123456789ABCDEF")
+            .expect("bytes");
+        let tup_b = ctx.heap.alloc_tuple_owned(&[&bytes]).expect("tup_b");
+        let out_b = jit
+            .call_by_name_owned(it.intern("probe_unk"), &mut ctx, &[&tup_b])
+            .expect("call_b");
+        assert_eq!(out_b.as_int(), Some(i64::from(b'Z')));
+        for w in [out_a, out_b, tup_a, tup_b, arr, bytes] {
+            ctx.heap.release(w).expect("rel");
+        }
+        assert_eq!(ctx.heap.live_objects(), 0);
+    }
 }

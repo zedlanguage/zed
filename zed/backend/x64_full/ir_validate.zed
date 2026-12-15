@@ -258,10 +258,10 @@ local ir_check_operands(fn: IrFunc, vblk: [int], dom: DomTree, bp_cnt: [int]) ->
   }.ok
 }
 
-/// Collects every `#secret` def-use edge `src -> dst` (operands, call args, phi copies, and
-/// `IR_STORE_I64 -> mem_node (n) -> IR_LOAD_I64` memory taint edges).
+/// Collects `#secret` def-use and CFG memory-state (`n + i`) taint edges `src -> dst` for [fn].
 local ir_secret_edges(fn: IrFunc) -> ([int], [int]) {
   n = fn.ops.len;
+  nb = fn.num_blocks;
   res = loop i {
     initial .es: [int] = [];
     initial .ed: [int] = [];
@@ -277,13 +277,28 @@ local ir_secret_edges(fn: IrFunc) -> ([int], [int]) {
     d1 = if s1 then d0.push(i) else d0;
     e2 = if s2 then e1.push(gi(fn.a2, i, 0)) else e1;
     d2 = if s2 then d1.push(i) else d1;
+    m_in = n + i;
+    m_nx = m_in + 1;
+    ft = !ir_is_term(op);
+    e3 = if ft then e2.push(m_in) else e2;
+    d3 = if ft then d2.push(m_nx) else d2;
+    b0_a = if op == IR_BR_IF then gi(fn.a1, i, -1) else -1;
+    b0 = if op == IR_JMP then gi(fn.a0, i, -1) else b0_a;
+    s_b0 = if b0 >= 0 && b0 < nb then gi(fn.block_start, b0, -1) else -1;
+    e4 = if s_b0 >= 0 && s_b0 < n then e3.push(m_in) else e3;
+    d4 = if s_b0 >= 0 && s_b0 < n then d3.push(n + s_b0) else d3;
+    b1 = if op == IR_BR_IF then gi(fn.a2, i, -1) else -1;
+    s_b1 = if b1 >= 0 && b1 < nb then gi(fn.block_start, b1, -1) else -1;
+    e5 = if s_b1 >= 0 && s_b1 < n then e4.push(m_in) else e4;
+    d5 = if s_b1 >= 0 && s_b1 < n then d4.push(n + s_b1) else d4;
     is_cm = ir_is_call(op);
-    em = if op == IR_STORE_I64 { e2.push(gi(fn.a1, i, 0)) } else if op == IR_LOAD_I64 {
-      e2.push(n)
-    } else if is_cm { e2.push(i) } else { e2 };
-    dm = if op == IR_STORE_I64 { d2.push(n) } else if op == IR_LOAD_I64 { d2.push(i) } else if is_cm {
-      d2.push(n)
-    } else { d2 };
+    rd_m = op == IR_LOAD_I64 || is_cm;
+    e6 = if rd_m then e5.push(m_in) else e5;
+    d6 = if rd_m then d5.push(i) else d5;
+    wr_m = op == IR_STORE_I64 || is_cm;
+    w_src = if op == IR_STORE_I64 then gi(fn.a1, i, 0) else i;
+    em = if wr_m then e6.push(w_src) else e6;
+    dm = if wr_m then d6.push(m_nx) else d6;
     is_phi = op == IR_JMP;
     ln = if is_phi || pv && ir_uses_call_args(op) then gi(fn.a2, i, 0) else 0;
     base = gi(fn.a1, i, 0);
@@ -301,7 +316,7 @@ local ir_secret_edges(fn: IrFunc) -> ([int], [int]) {
 }
 
 /// Propagates `#secret` taint to a fixpoint in exact `O(N + E)` via a CSR def-use worklist (no pass cap),
-/// including virtual memory node `n` bridging `IR_STORE_I64 -> IR_LOAD_I64`.
+/// including CFG memory-state nodes `n + i` across stores, loads, and calls.
 ///
 /// ## Params
 /// - [fn]: Validated `IrFunc`.
@@ -310,7 +325,7 @@ local ir_secret_edges(fn: IrFunc) -> ([int], [int]) {
 /// Taint bit vector (`0` public, `1` `#secret`) of length `fn.ops.len`.
 ir_propagate_secret(fn: IrFunc) -> [int] {
   n = fn.ops.len;
-  num_nodes = n + 1;
+  num_nodes = n * 2 + 1;
   es, ed = ir_secret_edges(fn);
   cnt = loop e {
     initial .c = fill_ints(num_nodes + 1, 0);

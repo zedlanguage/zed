@@ -30,6 +30,8 @@ import ds.id.{fill_ints};
 
 import intern.interner.{sym_id};
 
+import zir.ffi_meta_mod.{zir_is_foreign_import};
+
 import zir.ir.{
   Node,
   Region,
@@ -66,7 +68,7 @@ local seed_all_taint(m: ZirModule, region_calls: [bool], func_guarded: [bool], p
     body = match m.funcs[fid] { #outOfBounds -> -1, f -> f.body };
     if body >= 0 && body < m.regions.len {
       reg = m.regions[body] else #outOfBounds -> def_reg;
-      is_g = func_guarded[fid] else #outOfBounds -> true;
+      is_g = (func_guarded[fid] else #outOfBounds -> true) || zir_is_foreign_import(m, fid);
       (ab1, m1, w1) = if is_g {
         (mx, wx) = mark_taint_slice(reg.results, untracked_bit(), masks, work);
         (ab, mx, wx)
