@@ -283,6 +283,40 @@ fn emit_stage_chain_step(
     Some(gouts)
 }
 
+fn rewrite_parfold_push_node(
+    module: &mut ZirModule,
+    cur_rid: RegionId,
+    node: NodeId,
+    cur_accs: &[ValueId],
+    new_facts: &[EdgeFact],
+    chain: &ParFoldChain,
+) -> Option<Vec<ValueId>> {
+    let elem = module.node_inputs(node).and_then(|i| i.get(1).copied())?;
+    let orig = module.regions.get(cur_rid)?.nodes.clone();
+    let mut rebuilt = Vec::with_capacity(orig.len() + 8);
+    let mut next_accs = None;
+    for nid in orig {
+        if nid != node {
+            rebuilt.push(nid);
+        } else {
+            next_accs = emit_stage_chain_step(
+                module,
+                cur_rid,
+                &chain.stages,
+                chain,
+                elem,
+                cur_accs,
+                new_facts,
+                &mut rebuilt,
+            );
+        }
+    }
+    if let Some(reg) = module.regions.get_mut(cur_rid) {
+        reg.nodes = rebuilt;
+    }
+    next_accs
+}
+
 fn rewrite_parfold_push_tree(
     module: &mut ZirModule,
     cur_rid: RegionId,
@@ -301,45 +335,27 @@ fn rewrite_parfold_push_tree(
     };
     match module.nodes.get(node).map(|n| n.kind) {
         Some(NodeKind::Prim(PrimOp::ArrayPush)) => {
-            let elem = module.node_inputs(node).and_then(|i| i.get(1).copied())?;
-            let orig = module.regions.get(cur_rid)?.nodes.clone();
-            let mut rebuilt = Vec::with_capacity(orig.len() + 8);
-            let mut next_accs = None;
-            for nid in orig {
-                if nid != node {
-                    rebuilt.push(nid);
-                } else {
-                    next_accs = emit_stage_chain_step(
-                        module,
-                        cur_rid,
-                        &chain.stages,
-                        chain,
-                        elem,
-                        cur_accs,
-                        new_facts,
-                        &mut rebuilt,
-                    );
-                }
-            }
-            if let Some(reg) = module.regions.get_mut(cur_rid) {
-                reg.nodes = rebuilt;
-            }
-            next_accs
+            rewrite_parfold_push_node(module, cur_rid, node, cur_accs, new_facts, chain)
         }
         Some(NodeKind::Gamma { branches }) => {
             let brs: Vec<RegionId> = module.gamma_branches(branches).unwrap_or(&[]).to_vec();
             let fwd_idx = module
                 .node_inputs(node)
                 .and_then(|i| i.get(1..))
-                .and_then(|s| s.iter().position(|&v| v == old_arr_in))?;
+                .and_then(|s| s.iter().position(|&v| v == old_arr_in));
             let g_out_idx = index as usize;
             for br in brs {
-                let (b_in, b_out) = module
-                    .regions
-                    .get(br)
-                    .and_then(|r| r.params.get(fwd_idx).zip(r.results.get(g_out_idx)))
-                    .map(|(&p, &o)| (p, o))?;
-                let br_accs = splice_region_params(module, br, fwd_idx, new_facts)?;
+                let (b_in, b_out, br_accs) = if let Some(fi) = fwd_idx {
+                    let (p, o) = module
+                        .regions
+                        .get(br)
+                        .and_then(|r| r.params.get(fi).zip(r.results.get(g_out_idx)))
+                        .map(|(&p, &o)| (p, o))?;
+                    (p, o, splice_region_params(module, br, fi, new_facts)?)
+                } else {
+                    let o = *module.regions.get(br)?.results.get(g_out_idx)?;
+                    (old_arr_in, o, cur_accs.to_vec())
+                };
                 let br_nexts = rewrite_parfold_push_tree(
                     module,
                     br,
@@ -352,7 +368,9 @@ fn rewrite_parfold_push_tree(
                     breg.results = splice_one_for_many(&breg.results, g_out_idx, &br_nexts);
                 }
             }
-            splice_node_inputs(module, node, 1 + fwd_idx, cur_accs);
+            if let Some(fi) = fwd_idx {
+                splice_node_inputs(module, node, 1 + fi, cur_accs);
+            }
             Some(splice_node_outputs(
                 module, cur_rid, node, g_out_idx, new_facts,
             ))

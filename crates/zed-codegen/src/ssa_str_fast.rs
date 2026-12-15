@@ -13,6 +13,10 @@ use crate::ssa_coll::unbox_owned_word;
 use crate::ssa_flat_vec::{FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_TAG_OFF, guard_step};
 use crate::ssa_lower::FuncLowerCtx;
 
+/// Preheader `Utf8String` `(data_ptr, byte_len)` view hoisting out of `Theta` loops.
+#[path = "ssa_str_licm.rs"]
+pub(crate) mod ssa_str_licm;
+
 const _: () = {
     assert!(ObjTag::RopeLeaf as u64 == 2);
     assert!(tag::SMALL_STR == 6);
@@ -123,6 +127,13 @@ pub(crate) fn emit_str_byte_at_fast<M: Module>(
         guard_step(&mut fl.builder, idx_int, slow_blk);
     } else if !matches!(ival, SsaVal::I64(_)) {
         fl.builder.ins().jump(slow_blk, &[]);
+        return finish_str_byte_at_slow(fl, st, sp, it, ip, slow_blk, merge_blk, out_repr);
+    }
+    if let Some(view) = fl.mctx.ext.hoisted_strs.get((st, sp)) {
+        let byte = ssa_str_licm::emit_str_view_load(&mut fl.builder, view, ip, slow_blk);
+        let it0 = fl.builder.ins().iconst(types::I64, tag::INT as i64);
+        let args = [BlockArg::Value(it0), BlockArg::Value(byte)];
+        fl.builder.ins().jump(merge_blk, &args);
         return finish_str_byte_at_slow(fl, st, sp, it, ip, slow_blk, merge_blk, out_repr);
     }
 

@@ -37,13 +37,31 @@ struct LinalgCallSite { m: int | #none, k: int | #none, n: int | #none, layout: 
 /// - [#symDiff]: Symbolic derivative `diff` / `derivative`.
 /// - [#symSimplify]: Symbolic algebraic simplification `simplify`.
 /// - [#symExpand]: Symbolic polynomial expansion `expand`.
-type AdSurfaceKind = #jvp | #vjp | #grad | #hvp | #symDiff | #symSimplify | #symExpand;
+type AdSurfaceKind = #jvp
+  | #vjp
+  | #grad
+  | #hvp
+  | #symDiff
+  | #symSimplify
+  | #symExpand
+  | #symIntegral
+  | #symNnf
+  | #symAnf
+  | #symDnf
+  | #symCnf
+  | #symCollect;
 
 /// Returns `true` for symbolic algebra operators (`diff`/`derivative`/`simplify`/`expand`).
 ad_kind_is_symbolic(k: AdSurfaceKind) -> bool = match k {
   #symDiff -> true,
   #symSimplify -> true,
   #symExpand -> true,
+  #symIntegral -> true,
+  #symNnf -> true,
+  #symAnf -> true,
+  #symDnf -> true,
+  #symCnf -> true,
+  #symCollect -> true,
   _ -> false,
 };
 
@@ -56,6 +74,12 @@ ad_kind_name(k: AdSurfaceKind) -> Utf8String = match k {
   #symDiff -> "diff",
   #symSimplify -> "simplify",
   #symExpand -> "expand",
+  #symIntegral -> "integral",
+  #symNnf -> "nnf",
+  #symAnf -> "anf",
+  #symDnf -> "dnf",
+  #symCnf -> "cnf",
+  #symCollect -> "collect",
 };
 
 /// Invocation mode of a surface AD / symbolic call expression.

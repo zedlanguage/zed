@@ -64,6 +64,7 @@ fn hoist_slice_outer_dedup_gamma_spans_and_branch_failures() -> TestRes {
         elem_vals: &cons.elem_vals,
         j_param: breg.params[0],
         disallowed: &empty_dis,
+        dead_guard_regs: [RegionId(u32::MAX), RegionId(u32::MAX)],
         cons_subtree: &cons_sub,
     };
     let acc_target = breg.results[4];

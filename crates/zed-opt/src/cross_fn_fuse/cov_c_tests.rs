@@ -400,6 +400,7 @@ fn check_negative_consumer_and_slice_guards(
         elem_vals: &cons.elem_vals,
         j_param: j_p,
         disallowed: &disallow,
+        dead_guard_regs: [RegionId(u32::MAX), RegionId(u32::MAX)],
         cons_subtree: &cons_sub,
     };
     let (mut ui, mut co, mut pc) = (false, Vec::new(), Vec::new());
