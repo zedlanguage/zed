@@ -14,7 +14,7 @@ import zedc.agent_commands.{
 
 import zedc.core.text.{parse_uint_dec};
 
-import zedc.zedc_lib_parse_tools.{cli_need_val, parse_file_json_dot};
+import zedc.zedc_lib_parse_tools.{cli_is_flag, cli_need_val, parse_file_json_dot};
 
 import zedc.zedc_lib_types.{Command};
 
@@ -42,6 +42,8 @@ local parse_skills_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
           i' = i + 2;
         },
       };
+    } else if cli_is_flag(tok) {
+      err' = "unknown `skills` flag `" ++ tok ++ "`";
     } else {
       match sub {
         #none -> {
@@ -116,6 +118,8 @@ local parse_view_cmd(args: [Utf8String]) -> #ok(Command) | #err(Utf8String) {
           };
         },
       };
+    } else if cli_is_flag(tok) {
+      err' = "unknown `view` flag `" ++ tok ++ "`";
     } else {
       file' = tok;
       i' = i + 1;
@@ -183,7 +187,9 @@ local step_query_tok(s: QueryScan, args: [Utf8String], i: int) -> #ok((QueryScan
         #ok((s with { handle = v }, i + 2))
       },
     }
-  } else { #ok((s with { file = tok }, i + 1)) }
+  } else if cli_is_flag(tok) { #err("unknown `query` flag `" ++ tok ++ "`") } else {
+    #ok((s with { file = tok }, i + 1))
+  }
 }
 
 /// Parses `zedc query` flags.
@@ -284,7 +290,9 @@ local step_edit_tok(s: EditScan, args: [Utf8String], i: int) -> #ok((EditScan, i
         #ok((s with { def = v }, i + 2))
       },
     }
-  } else { #ok((s with { file = tok }, i + 1)) }
+  } else if cli_is_flag(tok) { #err("unknown `edit` flag `" ++ tok ++ "`") } else {
+    #ok((s with { file = tok }, i + 1))
+  }
 }
 
 /// Parses `zedc edit` flags.

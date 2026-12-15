@@ -242,7 +242,9 @@ local dispatch_stage1(raw_args: [Utf8String]) -> CliOutcome {
   args = expand_eq_args(raw_args);
   raw_cmd = args[1] else #outOfBounds -> "";
   cmd = if raw_cmd == "--format" then "fmt" else raw_cmd;
-  if cmd == "version" || cmd == "--version" || cmd == "-V" {
+  if cmd == "--help" || cmd == "-h" {
+    #ok("usage: stage1 <version|info|targets|check|fmt|test|run|build|check-exe|bench|emit-obj> [args...]\n")
+  } else if cmd == "version" || cmd == "--version" || cmd == "-V" {
     flag = args[2] else #outOfBounds -> "";
     if args.len <= SIMPLE_CMD_MAX_ARGC && (flag == "" || flag == "--json") then #ok(
       if flag == "--json" then "{\"compiler\":\"zed-stage1\",\"version\":\"0.1.0\"}\n" else VERSION_BANNER,

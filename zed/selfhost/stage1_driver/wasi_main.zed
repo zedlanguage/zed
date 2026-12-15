@@ -154,11 +154,46 @@ local render_wasi_info(json_mode: bool) -> Utf8String {
   if json_mode { j } else { t }
 }
 
-/// Dispatches WASI CLI arguments [args] with full pure-Zed post-retirement CLI parity.
-local dispatch_wasi(args: [Utf8String]) -> WasiCliOutcome {
+/// Splits `--flag=val` tokens into `["--flag", "val"]` before WASI subcommand dispatch.
+local expand_wasi_eq_args(raw: [Utf8String]) -> [Utf8String] = loop i {
+  initial .out: [Utf8String] = [];
+  initial after_sep = false;
+  while i < raw.len;
+  tok = raw[i] else #outOfBounds -> "";
+  if after_sep || i <= 1 {
+    out' = out.push(tok);
+  } else if tok == "--" {
+    after_sep' = true;
+    out' = out.push(tok);
+  } else {
+    bs = tok.bytes();
+    eq = if bs.len >= 4 && (bs[0] else #outOfBounds -> 0) == 45 && (bs[1] else #outOfBounds -> 0) == 45 {
+      loop j {
+        initial .pos = -1;
+        while j < bs.len && pos < 0;
+        if (bs[j] else #outOfBounds -> 0) == 61 {
+          pos' = j;
+        };
+      }.pos
+    } else { -1 };
+    if eq >= 3 {
+      k = str_from_bytes(bs.slice(0, eq)) else #badEncoding -> tok;
+      v = str_from_bytes(bs.slice(eq + 1, bs.len)) else #badEncoding -> "";
+      out' = out.push(k).push(v);
+    } else {
+      out' = out.push(tok);
+    };
+  };
+}.out;
+
+/// Dispatches WASI CLI arguments [raw_args] with full pure-Zed post-retirement CLI parity.
+local dispatch_wasi(raw_args: [Utf8String]) -> WasiCliOutcome {
+  args = expand_wasi_eq_args(raw_args);
   raw_cmd = args[1] else #outOfBounds -> "";
   cmd = if raw_cmd == "--format" then "fmt" else raw_cmd;
-  if cmd == "version" || cmd == "--version" || cmd == "-V" {
+  if cmd == "--help" || cmd == "-h" {
+    #ok("usage: zedc-wasi <version|info|targets|check|fmt|test|run|bench|emit-summary> [args...]\n")
+  } else if cmd == "version" || cmd == "--version" || cmd == "-V" {
     flag = args[2] else #outOfBounds -> "";
     if args.len <= WASI_THREE_ARGC && (flag == "" || flag == "--json") then #ok(
       render_wasi_ver(flag == "--json"),

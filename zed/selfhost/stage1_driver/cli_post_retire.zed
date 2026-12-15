@@ -1,5 +1,4 @@
-//! Pure post-retirement `v0.0.1` CLI argument parsing, target catalog, `info`, and `check-exe` binary
-//! verification (`zed/selfhost/stage1_driver/cli_post_retire.zed`, `PortCaps = []`).
+//! Pure post-retirement `v0.0.1` CLI parsing, target catalog, `info`, and `check-exe` (`PortCaps = []`).
 
 import span.types.{span_int_to_dec};
 
@@ -141,7 +140,9 @@ local is_pos_int_str(s: Utf8String) -> bool = if s.byte_len <= 0 { false } else 
   st.ok && st.nz
 };
 
-local is_valid_opt_tier(t: Utf8String) -> bool = t == "fast" || t == "speed" || t == "release";
+local is_valid_opt_tier(t: Utf8String) -> bool = if t == "off" || t == "debug" then true else t == "fast"
+  || t == "speed"
+  || t == "release";
 
 /// Parses
 /// `check [--deny-warnings] [--dot-assign] [--no-cache] [--json] [--format <fmt>] [--opt <tier>] <in.zed>`.
@@ -311,6 +312,7 @@ local validate_build_kv(tok: Utf8String, v: Utf8String) -> Utf8String = if tok =
   && !is_valid_opt_tier(v) { "invalid optimization tier: " ++ v } else if tok == "--output-mode"
   && v != "print"
   && v != "exit"
+  && v != "exit-code"
   && v != "silent" { "invalid --output-mode: " ++ v } else if tok == "--stack-limit" && !is_pos_int_str(v) {
   "--stack-limit requires a positive integer: " ++ v
 } else if tok == "--backend" && v != "pure-zed" && v != "cranelift" && v != "mlir-llvm" && v != "wami" {

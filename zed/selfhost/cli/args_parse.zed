@@ -157,7 +157,7 @@ parse_test_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
     mutate: false,
     max_mutants: -1,
     black_box: false,
-    stack_limit: 1024,
+    stack_limit: 4096,
   );
   st = loop {
     initial i = 0;
@@ -244,7 +244,7 @@ parse_run_args(args: [Utf8String], g_target: Utf8String | #none) -> #ok(CliComma
     debug_nan_origin: false,
     target: g_target,
     spec_flags: default_target_flags(),
-    stack_limit: 1024,
+    stack_limit: 4096,
     prog_args: [],
   );
   st = loop {
@@ -348,7 +348,7 @@ parse_build_args(
     deny_warnings: false,
     wasi: g_wasi,
     standalone: g_standalone,
-    stack_limit: 1024,
+    stack_limit: 4096,
     output_mode: #print,
     verify_pins: false,
     remarks: #none,

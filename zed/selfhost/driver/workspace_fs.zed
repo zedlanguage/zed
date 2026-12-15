@@ -252,7 +252,9 @@ unit_path_from_file(root: Utf8String, file: Utf8String) -> #ok([Utf8String]) | #
 /// Nearest package root path, or `#none`.
 discover_package_root_virtual(start: Utf8String, is_dir: bool, manifest_dirs: Set(Utf8String)) -> Utf8String
   | #none {
-  init_dir = if is_dir { match str_strip_suffix(start, "/") { #none -> start, r -> r } } else {
+  init_dir = if is_dir {
+    if start == "/" { "/" } else { match str_strip_suffix(start, "/") { #none -> start, r -> r } }
+  } else {
     idx = str_rfind_byte(start, 47);
     if idx < 0 then "" else if idx == 0 then "/" else str_slice_bytes(start, 0, idx)
   };
