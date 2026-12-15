@@ -148,8 +148,8 @@ test_maps_crud_and_persistence() -> bool {
   m2 = m1.set("alpha", 15).remove("beta");
   (sum0, miss0) = probe_map(m0, ["alpha", "beta", "gamma"]);
   (sum2, miss2) = probe_map(m2, ["alpha", "beta", "gamma", "delta"]);
-  (m0["alpha"] else #notFound -> 0) == 10
-    && (m2["alpha"] else #notFound -> 0) == 15
+  m0["alpha"] == 10
+    && m2["alpha"] == 15
     && (m2["beta"] else #notFound -> -9) == -9
     && sum0 == 30
     && miss0 == 1
