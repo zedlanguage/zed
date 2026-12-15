@@ -166,7 +166,7 @@ local render_doc_with_palette(diag: DiagDoc, sources: SourceMap, p: Palette) -> 
   head = sev_color
     ++ severity_as_str(diag.severity)
     ++ "["
-    ++ diag.code.raw
+    ++ sanitize_inline(diag.code.raw)
     ++ "]"
     ++ p.reset
     ++ ": "

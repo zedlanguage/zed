@@ -213,7 +213,7 @@ pub struct ThreePointReport {
 pub fn nlogn_ratio_limit(n: usize, tolerance: f64) -> f64 {
     let log2_n = (n.max(2) as f64).log2();
     let exact_ratio = (FACTOR as f64) * (1.0 + (FACTOR as f64).log2() / log2_n);
-    exact_ratio * (1.0 + sanitize_tolerance(tolerance))
+    (exact_ratio * (1.0 + sanitize_tolerance(tolerance))).min(f64::MAX)
 }
 
 /// Verifies that `report` satisfies the caller's [`BytesExpectation`].
@@ -250,25 +250,27 @@ pub fn assert_work_expectation(
     report: &ScalingReport,
     expected: WorkExpectation,
 ) -> Result<(), BenchError> {
+    let r = report.work_ratio;
+    let ok = r.is_finite() && r > 0.0;
     match expected {
         WorkExpectation::Linear { min_ratio } => {
-            if report.work_ratio >= min_ratio {
+            if ok && min_ratio.is_finite() && min_ratio > 0.0 && r >= min_ratio {
                 Ok(())
             } else {
                 Err(BenchError::WorkBelowMinimum {
                     name: report.name.clone(),
-                    work_ratio: report.work_ratio,
+                    work_ratio: r,
                     min_ratio,
                 })
             }
         }
         WorkExpectation::Sublinear { max_ratio } => {
-            if report.work_ratio <= max_ratio {
+            if ok && max_ratio.is_finite() && max_ratio > 0.0 && r <= max_ratio {
                 Ok(())
             } else {
                 Err(BenchError::SublinearLimitExceeded {
                     name: report.name.clone(),
-                    work_ratio: report.work_ratio,
+                    work_ratio: r,
                     max_ratio,
                 })
             }
@@ -445,9 +447,7 @@ pub fn check_scaling_allocating<I, R>(
 /// input via `setup(size)` *outside* the timed and counted region for every
 /// warmup and measured repetition.
 ///
-/// Use this for APIs that take inputs by value (such as `into_sorted` or
-/// in-place Perceus collection updates) so setup cloning never contaminates
-/// measured CPU instructions or allocated bytes.
+/// Use for by-value APIs so setup cloning never contaminates measured work.
 pub fn check_scaling_fresh<I, R>(
     name: &str,
     n: usize,

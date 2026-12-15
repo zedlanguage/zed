@@ -35,11 +35,12 @@ impl DiGraphBuilder {
         }
     }
 
-    /// Creates a builder pre-sized with `node_count` vertices `0..node_count`.
+    /// Creates a builder pre-sized with `node_count` vertices `0..node_count`
+    /// (clamped to `MAX_DIGRAPH_NODES` for consistency with [`Self::build`]).
     #[must_use]
     pub fn with_nodes(node_count: usize) -> Self {
         Self {
-            node_count,
+            node_count: node_count.min(MAX_DIGRAPH_NODES),
             edges: Vec::new(),
         }
     }
@@ -162,24 +163,41 @@ impl DiGraph {
     /// Prefer [`Self::try_from_edges`] when out-of-bounds edges must be rejected.
     #[must_use]
     pub fn from_edges(node_count: usize, edges: &[(NodeId, NodeId)]) -> Self {
+        Self::from_edges_with_cap(node_count, edges, u32::MAX)
+    }
+
+    pub(crate) fn from_edges_with_cap(
+        node_count: usize,
+        edges: &[(NodeId, NodeId)],
+        max_edges: u32,
+    ) -> Self {
         let safe_nodes = node_count.min(MAX_DIGRAPH_NODES);
         let mut offsets = vec![0u32; safe_nodes + 1];
+        let mut accepted = 0u32;
         for &(from, to) in edges {
             if from.index() < safe_nodes && to.index() < safe_nodes {
-                offsets[from.index() + 1] = offsets[from.index() + 1].saturating_add(1);
+                if accepted == max_edges {
+                    break;
+                }
+                accepted += 1;
+                offsets[from.index() + 1] += 1;
             }
         }
         for i in 1..=safe_nodes {
-            offsets[i] = offsets[i].saturating_add(offsets[i - 1]);
+            offsets[i] += offsets[i - 1];
         }
-        let edge_len = offsets[safe_nodes] as usize;
-        let mut targets = vec![NodeId(0); edge_len];
+        let mut targets = vec![NodeId(0); accepted as usize];
         let mut cursor = offsets[..safe_nodes].to_vec();
+        let mut written = 0u32;
         for &(from, to) in edges {
             if from.index() < safe_nodes && to.index() < safe_nodes {
+                if written == accepted {
+                    break;
+                }
                 let slot = cursor[from.index()] as usize;
                 cursor[from.index()] += 1;
                 targets[slot] = to;
+                written += 1;
             }
         }
         Self { offsets, targets }
@@ -375,5 +393,36 @@ mod tests {
         b.add_edge(NodeId(0), NodeId(u32::MAX - 1));
         b.add_edge(NodeId(u32::MAX - 1), NodeId(0));
         assert_eq!(b.build().node_count(), 0);
+    }
+
+    #[test]
+    fn with_nodes_clamps_and_from_edges_respects_edge_cap() {
+        let mut b = DiGraphBuilder::with_nodes(usize::MAX);
+        assert_eq!(
+            b.try_add_edge(NodeId(0), NodeId(u32::MAX - 1)),
+            Err(DsError::NodeOutOfBounds {
+                node: NodeId(u32::MAX - 1),
+                node_count: MAX_DIGRAPH_NODES,
+            })
+        );
+        assert_eq!(
+            b.try_add_edge(NodeId(0), NodeId(u32::MAX)),
+            Err(DsError::NodeOutOfBounds {
+                node: NodeId(u32::MAX),
+                node_count: MAX_DIGRAPH_NODES,
+            })
+        );
+
+        let edges = [
+            (NodeId(0), NodeId(1)),
+            (NodeId(1), NodeId(0)),
+            (NodeId(0), NodeId(0)),
+            (NodeId(1), NodeId(1)),
+        ];
+        let g = DiGraph::from_edges_with_cap(2, &edges, 2);
+        assert_eq!(g.node_count(), 2);
+        assert_eq!(g.edge_count(), 2);
+        assert_eq!(g.successors(NodeId(0)), &[NodeId(1)]);
+        assert_eq!(g.successors(NodeId(1)), &[NodeId(0)]);
     }
 }

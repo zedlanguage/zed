@@ -375,6 +375,30 @@ pub(super) fn handle_collapsed_ineq(
     }
 }
 
+fn normalize_primitive_affine(expr: &AffineSize) -> AffineSize {
+    let mut g = expr.constant.abs();
+    for (_, c) in &expr.terms {
+        g = g.gcd(&c.abs());
+    }
+    if g.is_zero() {
+        return AffineSize::zero();
+    }
+    let flip = expr.terms.first().is_some_and(|(_, c)| *c < Int::zero());
+    let mut new_const = expr.constant.div_floor(&g).unwrap_or(Int::zero());
+    if flip {
+        new_const = new_const.neg();
+    }
+    let mut terms = Vec::with_capacity(expr.terms.len());
+    for (v, c) in &expr.terms {
+        let mut nc = c.div_floor(&g).unwrap_or(Int::zero());
+        if flip {
+            nc = nc.neg();
+        }
+        terms.push((*v, nc));
+    }
+    AffineSize::new(new_const, terms)
+}
+
 pub(super) fn verify_solved_singletons(
     bounds: &[Interval],
     equalities: &[AffineSize],
@@ -385,6 +409,24 @@ pub(super) fn verify_solved_singletons(
     }
     for (ex, op) in inequalities {
         check_fixed_constraint(bounds, ex, *op)?;
+    }
+    if !equalities.is_empty() && inequalities.iter().any(|(_, op)| *op == CmpOp::Ne) {
+        let norm_eqs: Vec<AffineSize> = equalities
+            .iter()
+            .filter(|eq| !eq.terms.is_empty())
+            .map(normalize_primitive_affine)
+            .collect();
+        for (ex, op) in inequalities {
+            if *op == CmpOp::Ne && !ex.terms.is_empty() {
+                let norm = normalize_primitive_affine(ex);
+                if norm_eqs.contains(&norm) {
+                    return Err(unsat_err(
+                        format!("`{ex} != 0` directly contradicts active equality"),
+                        format!("size constraint `{ex} Ne 0` contradicts equality"),
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }

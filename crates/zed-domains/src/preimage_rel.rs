@@ -317,6 +317,9 @@ fn collect_relational_constraints<'a>(
         }
         let ucs = guard_to_utvpi(g);
         if !ucs.is_empty() {
+            if matches!(g, Guard::Linear(_)) {
+                has_multi_var_utvpi = true;
+            }
             for c in ucs {
                 if matches!(
                     c,

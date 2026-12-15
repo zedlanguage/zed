@@ -109,7 +109,9 @@ digraph_builder_new() -> DiGraphBuilder = DiGraphBuilder(node_count: 0, edges: [
 /// ## Returns
 /// Builder containing [node_count] isolated vertices and `0` edges.
 digraph_builder_with_nodes(node_count: int) -> DiGraphBuilder = DiGraphBuilder(
-  node_count: if node_count < 0 then 0 else node_count,
+  node_count: if node_count < 0 { 0 } else if node_count > max_digraph_nodes() { max_digraph_nodes() } else {
+    node_count
+  },
   edges: [],
 );
 

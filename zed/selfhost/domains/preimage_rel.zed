@@ -147,7 +147,7 @@ local collect_relational_constraints(env: [ScalarDomain], guards: [Guard]) -> Co
       if ucs.len > 0 {
         step = loop j {
           initial .u_acc = utv;
-          initial .mv = has_mv;
+          initial .mv = has_mv || match g { #linear(_) -> true, _ -> false };
           while j < ucs.len;
           c = ucs[j] else #outOfBounds -> def_u;
           is_mv = match c {

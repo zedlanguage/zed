@@ -227,8 +227,8 @@ local plan_point_cmp(
     base_id = BaseExpansion(
       base_vec: l_exp.base_vec,
       rational_factor: rat_one(),
-      pi_power: rat_zero(),
-      fractional_factors: [],
+      pi_power: l_exp.pi_power,
+      fractional_factors: l_exp.fractional_factors,
     );
     ls_o = bexp_rational_ratio_to(l_exp, base_id);
     lu_o = bexp_rational_ratio_to(l_uexp, base_id);
