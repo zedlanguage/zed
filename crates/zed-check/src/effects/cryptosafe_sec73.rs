@@ -23,7 +23,7 @@ use zed_intern::Interner;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{
-    Annotation, AstArena, BinOp, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, Stmt, UnaryOp,
+    Annot, AstArena, BinOp, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, Stmt, UnaryOp,
 };
 use zed_types::TypeNode;
 
@@ -78,7 +78,7 @@ pub(in super::super) fn check_cryptosafe_sec73(
     }
 }
 
-fn annots_have_name(annots: &[Annotation], interner: &Interner, name: &str) -> bool {
+fn annots_have_name(annots: &[Annot], interner: &Interner, name: &str) -> bool {
     annots
         .iter()
         .any(|a| interner.resolve(a.name) == Some(name))
