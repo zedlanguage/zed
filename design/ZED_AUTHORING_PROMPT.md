@@ -223,32 +223,33 @@ main() -> int {
 ### Mandatory Boundedness, Symbolic Constants & Grouped Maps Rule (Zero Magic Numbers, Zero Catch-Alls, Zero Character Match Ladders)
 
 1. **Zero bare magic numeric constants:** NEVER write bare integers when a constant has a domain or hardware meaning (e.g. `✗ op == 34 && inst.rn == 31 && inst.rd == 29` or `✗ op <= 3 || op >= 5 && op <= 8 || op == 30 || op == 32`). Every opcode, register, tag, flag, and wire code MUST carry a descriptive name.
-2. **Use bare `#atom`s for internal discriminants; group numeric constant families into maps (or bijective maps `K <-> V`):**
+2. **Use bare `#atom`s for internal discriminants; group numeric constant families into auto-total maps (or bijective maps `K <-> V`):**
    - If a tag/enum only exists inside Zed (no external numeric ABI/wire value), use bare atoms directly (`type LogicOp = #bic | #orn | #eon;`) — never integer codes.
-   - If a constant family maps symbolic names to fixed numeric values (opcodes, registers, wire/ELF/Wasm/ABI constants), **NEVER** write flat `A64_LOGIC_BIC = 0; A64_LOGIC_ORN = 1; A64_LOGIC_EON = 2;` clusters — group them into a constant map `A64_LOGIC = { #bic -> 0, #orn -> 1, #eon -> 2 };` (or a bijective map `K <-> V` with `.inv` when reverse code-to-name lookup is also needed) and index via `A64_LOGIC[#bic]`. Universal PE (`S0`) folds constant-key lookups to bare immediates at compile time with zero runtime overhead.
+   - If a constant family maps symbolic names to fixed numeric values (opcodes, registers, wire/ELF/Wasm/ABI constants), **NEVER** write flat `A64_LOGIC_BIC = 0; A64_LOGIC_ORN = 1; A64_LOGIC_EON = 2;` clusters — group them into a constant map `A64_LOGIC = { #bic -> 0, #orn -> 1, #eon -> 2 };` (or a bijective map `K <-> V` with `.inv` when reverse code-to-name lookup is also needed) and index directly via `A64_LOGIC[#bic]` or `A64_LOGIC[op]`. The static checker automatically proves in-domain lookups total (zero `#notFound`, zero `else` boilerplate), and universal PE (`S0`) folds constant-key lookups to bare immediates at compile time with zero runtime overhead.
    - Replace long numeric disjunction chains (`op == 30 || op == 32 || ...`) with named `IntervalSet`s, multi-range `is int[...]`, or atom sets.
-3. **Zero unbounded catch-alls or character match ladders:** **NEVER** write unbounded `int` parameters with silent `_ ->` catch-alls or 10–97-arm digit/hex/ASCII `match` ladders (e.g. `✗ bad_hex(n: int) = match n { 0 -> "0", ..., 14 -> "e", _ -> "f" };`). Constrain the domain (`int[0..=15]`, `int[0..=255]`, `int[0..<n]`, `f64[finite]`) and use arithmetic, `from_codepoint`, constant `char_at`, or `zed/prelude/text.zed` (`hex_nibble`, `hex_nibble_upper`, `dec_digit`, `ascii_str`, `byte_to_hex`, `int_to_dec`, `bytes_to_hex`).
+3. **Preserve exact singleton types on named constants:** ALWAYS omit widening `: int` or `: int[lo..=hi]` annotations on top-level integer constants (write `A64_INSN_BYTES = 4;`, NEVER `A64_INSN_BYTES: int = 4;`) so `zed-check` retains exact singleton types (`int[4..=4]`) across workspace flattening without spurious `#divByZero` or shift-bound diagnostics.
+4. **Zero unbounded catch-alls or character match ladders:** **NEVER** write unbounded `int` parameters with silent `_ ->` catch-alls or 10–97-arm digit/hex/ASCII `match` ladders (e.g. `✗ bad_hex(n: int) = match n { 0 -> "0", ..., 14 -> "e", _ -> "f" };`). Constrain the domain (`int[0..=15]`, `int[0..=255]`, `int[0..<n]`, `f64[finite]`) and use arithmetic, `from_codepoint`, constant `char_at`, or `zed/prelude/text.zed` (`hex_nibble`, `hex_nibble_upper`, `dec_digit`, `ascii_str`, `byte_to_hex`, `int_to_dec`, `bytes_to_hex`).
 
 ```zed
 // Prefer bare atoms when an internal discriminant needs no wire integer encoding.
 type LogicOp = #bic | #orn | #eon;
 
-// Group related numeric hardware/wire constants into one map (or bijective `K <-> V` map for two-way lookup).
+// Group related numeric hardware/wire constants into auto-total maps (zero `#notFound` on in-domain keys!).
 A64_LOGIC = { #bic -> 0, #orn -> 1, #eon -> 2 };
 
 A64_REG = { #fp -> 29, #lr -> 30, #sp -> 31 };
 
 // Name every hardware/domain constant instead of scattering bare magic integers across conditions.
 is_frame_reg(reg: int[0..=31]) -> bool {
-  fp = A64_REG[#fp] else #notFound -> -1;
-  lr = A64_REG[#lr] else #notFound -> -1;
-  sp = A64_REG[#sp] else #notFound -> -1;
+  fp = A64_REG[#fp];
+  lr = A64_REG[#lr];
+  sp = A64_REG[#sp];
   reg == fp || reg == lr || reg == sp
 }
 
-logic_code(op: LogicOp) -> int = A64_LOGIC[op] else #notFound -> 0;
+logic_code(op: LogicOp) -> int = A64_LOGIC[op];
 
-main() -> int = logic_code(#orn) + (if is_frame_reg(31) then 10 else 0);
+main() -> int = logic_code(#orn) + (if is_frame_reg(A64_REG[#sp]) then 10 else 0);
 ```
 
 ```zed
