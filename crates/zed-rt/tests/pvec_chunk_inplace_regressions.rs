@@ -344,7 +344,7 @@ fn chunk_unique_radix_growth_and_oom_restitutes() -> TestRes {
 
         // Sweep OOM right at the `shift = 5 -> 10` (1024 -> 1025) unique chunk growth boundary.
         let (mut ok_cnt, mut oom_cnt) = (0usize, 0usize);
-        for extra in (0..=2_048usize).step_by(64) {
+        for extra in (0..=2_048usize).step_by(16) {
             let mut h = RtHeap::with_memory_limit(128 * 1024);
             let mut u = make_unique_chunk_pvec(&mut h, 100, 1, 99)?;
             // `slice(100, 1, 99)` rightmost leaf has len 3; pushing 1021 fills it to exact 1024!
