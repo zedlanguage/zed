@@ -348,6 +348,20 @@ mod tests {
             ));
             let cfg_dir = super::BuildConfig::new(&dir_dest);
             assert!(super::try_build_minimal_static_elf(&u, &cfg_dir).is_err());
+            let min_out = base.join("nested_min").join("ok_bin");
+            assert!(super::build_aot(&u, &super::BuildConfig::new(&min_out)).is_ok());
+            assert!(min_out.exists());
+        }
+        if let Ok(u_nonmin) = crate::compile_source(
+            "nonmin_cov.zed",
+            "main(xs: [int]) -> int = xs.len;\n",
+            crate::CompileConfig::default(),
+        ) {
+            let cfg_nm = super::BuildConfig::new(base.join("nm_bin"));
+            assert!(matches!(
+                super::try_build_minimal_static_elf(&u_nonmin, &cfg_nm),
+                Ok(None)
+            ));
         }
         let _ = std::fs::remove_dir_all(&base);
     }

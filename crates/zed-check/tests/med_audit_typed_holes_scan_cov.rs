@@ -180,7 +180,7 @@ fn typed_holes_scan_all_expr_and_stmt_roots() {
         "f(x: int) -> int = { g(v: ?) -> int = 1; g(x) };",
         "f(x: int) -> (bool, bool) = { return (x is ?, false); };",
         "f(a: bool) -> bool = a &&& (1 is ?);",
-        "f() -> { bool } = { 1 is ? };",
+        "f() = { 1 is ?, true };",
         "f() -> { int -> bool } = { 1 -> (1 is ?) };",
         "struct R { a: bool }\nf(r: R) -> R = r with { a = (1 is ?) };",
         "f() -> Utf8String = \"ok=${1 is ?}\";",

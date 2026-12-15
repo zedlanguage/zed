@@ -275,11 +275,19 @@ rec_match_scrut_self(n: int[0..]) -> int = {
 };
 
 @cost(O(n))
+mut_a(n: int[0..]) -> int = if n <= 0 { 0 } else { mut_b(n - 1) };
+
+@cost(O(n))
+mut_b(n: int[0..]) -> int = if n <= 0 { 1 } else { mut_a(n - 1) };
+
+@cost(O(n))
 rich_ast_callees(xs: [int], n: int[0..=10]) -> int = {
   @pure
   helper_local(v: int) -> int = v + 1;
-  r = { a: ov_step(n), b: n.ov_step() };
+  r = { a: ov_step(x: n), b: n.ov_step() };
   r2 = r with { a = helper_local(n) };
+  _tp = (n, ov_step(n));
+  _lp = loop { break; };
   _st = { 1, 2 };
   _mp = { 1 -> 2 };
   _s = "n=${n}";

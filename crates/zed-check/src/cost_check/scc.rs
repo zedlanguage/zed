@@ -58,27 +58,21 @@ fn record_res_edges(
     seen: &mut FastHashSet<usize>,
     out: &mut Vec<usize>,
 ) {
-    match resolved.expr_resolution(eid) {
-        Some(Resolution::Single(did)) => {
-            if let Some(&target) = def_to_idx.get(did)
-                && seen.insert(target)
-            {
-                out.push(target);
-            }
+    let mut add = |did: DefId| {
+        if let Some(&t) = def_to_idx.get(&did)
+            && seen.insert(t)
+        {
+            out.push(t);
         }
-        Some(
-            Resolution::Overload(set_id)
-            | Resolution::Ufcs {
-                candidates: set_id, ..
-            },
-        ) => {
-            for &did in resolved.overload_candidates(*set_id) {
-                if let Some(&target) = def_to_idx.get(&did)
-                    && seen.insert(target)
-                {
-                    out.push(target);
-                }
-            }
+    };
+    match resolved.expr_resolution(eid) {
+        Some(Resolution::Single(did)) => add(*did),
+        Some(Resolution::Overload(id) | Resolution::Ufcs { candidates: id, .. }) => {
+            resolved
+                .overload_candidates(*id)
+                .iter()
+                .copied()
+                .for_each(add);
         }
         _ => {}
     }
@@ -89,13 +83,10 @@ pub(super) fn push_expr_children(ast: &AstArena, expr: &Expr, stack: &mut Vec<Ex
     match expr {
         Expr::Unary { operand, .. } | Expr::Is { expr: operand, .. } => stack.push(*operand),
         Expr::Binary { lhs, rhs, .. } | Expr::InfixCall { lhs, rhs, .. } => {
-            stack.push(*rhs);
-            stack.push(*lhs);
+            stack.extend([*rhs, *lhs]);
         }
         Expr::Range { start, end, .. } => {
-            if let Some(e) = end {
-                stack.push(*e);
-            }
+            stack.extend(end.iter().copied());
             stack.push(*start);
         }
         Expr::StringInterp { parts, .. } => {
