@@ -3,15 +3,16 @@
 #![forbid(unsafe_code)]
 #![expect(clippy::expect_used, reason = "integration test assertions")]
 
-use zed_codegen::loop_gen_body::{LoopBodyKind, LoopBodyOp, LoopBodyProgram};
 use zed_codegen::wavefront_tiled::{
     WavefrontElemKind, compile_wavefront_tiled_2d_jit_ex, dump_wavefront_tiled_2d_clif_ex,
     emit_wavefront_tiled_2d_object_ex, exec_wavefront_tiled_flat_i64_jit,
 };
 use zed_codegen::{
-    OptLevel, WavefrontDispatchPolicy, WavefrontTiled2DPlan, compile_wavefront_tiled_2d_jit,
-    dump_wavefront_tiled_2d_clif, exec_wavefront_tiled_edit_jit,
+    BodyInst, LoopBodyKind, LoopBodyProgram, OptLevel, WavefrontDispatchPolicy,
+    WavefrontTiled2DPlan, compile_wavefront_tiled_2d_jit, dump_wavefront_tiled_2d_clif,
+    exec_wavefront_tiled_edit_jit,
 };
+use zed_hash::Digest;
 use zed_rt::{HyperplaneSchedule, WavefrontError};
 
 fn default_plan(sym: &str) -> WavefrontTiled2DPlan {
@@ -115,16 +116,22 @@ fn c04_wavefront_elem_kind_mismatch_and_ex_emitters_fail_closed() {
     bad_kind_plan.body = Some(LoopBodyProgram {
         kind: LoopBodyKind::Stencil1D,
         param_count: 1,
-        ops: vec![LoopBodyOp::Param(0)],
-        result_node: 0,
+        insts: vec![BodyInst::Param(0)],
+        result_slot: 0,
+        has_guard_fail: false,
+        module_alpha_digest: Digest::from_bytes([0u8; 32]),
+        digest: Digest::from_bytes([0u8; 32]),
     });
     assert!(dump_wavefront_tiled_2d_clif(&bad_kind_plan).is_err());
     let mut bad_struct_plan = default_plan("wf_bad_struct");
     bad_struct_plan.body = Some(LoopBodyProgram {
         kind: LoopBodyKind::Wavefront2D,
         param_count: 7,
-        ops: Vec::new(),
-        result_node: 0,
+        insts: Vec::new(),
+        result_slot: 0,
+        has_guard_fail: false,
+        module_alpha_digest: Digest::from_bytes([0u8; 32]),
+        digest: Digest::from_bytes([0u8; 32]),
     });
     assert!(dump_wavefront_tiled_2d_clif(&bad_struct_plan).is_err());
 }
