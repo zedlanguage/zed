@@ -37,7 +37,7 @@ struct TcYamlStep {
   act_ind: [int] = [],
   act_map: [int] = [],
   act_pend: [int] = [],
-  act_open: Map(int, int) = Map(),
+  act_open: [int] = [],
   hash: int = 2166136261,
   err: int = 0,
 }
@@ -247,7 +247,7 @@ local tc_scan_yaml_line(
       }.r;
       if ae <= q + 1 { sc with { lerr = 1 } } else {
         aidx = tc_find_anchor(buf, st.a_offs, st.a_lens, st.a_next, st.a_bkt, q + 1, ae);
-        if aidx < 0 { sc with { lerr = 3 } } else if (st.act_open[aidx] else #notFound -> 0) > 0 {
+        if aidx < 0 { sc with { lerr = 3 } } else if tc_get(st.act_open, aidx, 0) > 0 {
           sc with { lerr = 2 }
         } else {
           nw = sc.lw + tc_get(st.a_weights, aidx, 1);
@@ -296,7 +296,7 @@ local tc_yaml_pop_closed(
     id,
     tc_cap_add(tc_get(s.a_weights, id, 1), pw, max_nodes + 1),
   ) else s.a_weights;
-  oc = (s.act_open[id] else #notFound -> 0) - 1;
+  oc = tc_get(s.act_open, id, 0) - 1;
   nap = tc_pop_i(s.act_pend);
   nap2 = if nap.len() > 0 && pw > 0 then tc_set(
     nap,
@@ -309,7 +309,11 @@ local tc_yaml_pop_closed(
     act_ind = tc_pop_i(s.act_ind),
     act_map = tc_pop_i(s.act_map),
     act_pend = nap2,
-    act_open = s.act_open.set(id, if oc > 0 then oc else 0),
+    act_open = if id >= 0 && id < s.act_open.len() then tc_set(
+      s.act_open,
+      id,
+      if oc > 0 then oc else 0,
+    ) else s.act_open,
   };
 }.s;
 
@@ -364,10 +368,9 @@ local tc_yaml_commit_line(
     act_ind = if has_def then st.act_ind.push(ind) else st.act_ind,
     act_map = if has_def then st.act_map.push(if is_dash then 0 else 1) else st.act_map,
     act_pend = if has_def then ap1.push(0) else ap1,
-    act_open = if has_def then st.act_open.set(
-      new_id,
-      (st.act_open[new_id] else #notFound -> 0) + 1,
-    ) else st.act_open,
+    act_open = if !has_def { st.act_open } else if existing >= 0 {
+      tc_set(st.act_open, existing, tc_get(st.act_open, existing, 0) + 1)
+    } else { st.act_open.push(1) },
     hash = lh,
   }
 }

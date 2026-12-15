@@ -10,9 +10,9 @@
 //! refuses once it exceeds `max(256, 8 * budget.limit)` nodes. Complexity: at most 8 rounds of
 //! $O(|\text{DAG}|)$ rule applications.
 
-import hash.digest.{digest_zero};
+import ds.id.{fill_ints, set_int};
 
-import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_len, fast_set_new};
+import hash.digest.{digest_zero};
 
 import opt.symbolic.arena.{
   SymArena,
@@ -135,8 +135,10 @@ local sstk_push(stk: [SimpFrame], sp: int, v: SimpFrame) -> ([SimpFrame], int) {
 local postorder_nodes(arena: SymArena, root: int, budget: WorkBudget) -> ([SimpFrame], SymRefusal) {
   cap_raw = budget.limit * 8;
   node_cap = if cap_raw > 256 then cap_raw else 256;
+  n_ar = arena.nodes.len;
   res = loop {
-    initial state = fast_set_new();
+    initial seen = fill_ints(n_ar, 0);
+    initial seen_cnt = 0;
     initial stk = [SimpFrame(id: root, ready: false, node: sym_node_empty())];
     initial sp = 1;
     initial .order: [SimpFrame] = [];
@@ -147,12 +149,12 @@ local postorder_nodes(arena: SymArena, root: int, budget: WorkBudget) -> ([SimpF
     if top.ready {
       order' = order.push(top);
       sp' = sp1;
-    } else if fast_set_contains(state, top.id) {
+    } else if top.id >= 0 && top.id < n_ar && get_int(seen, top.id, 0) != 0 {
       sp' = sp1;
     } else {
-      st1 = fast_set_insert(state, top.id);
-      state' = st1;
-      n_seen = fast_set_len(st1);
+      n_seen = seen_cnt + 1;
+      seen' = if top.id >= 0 && top.id < n_ar then set_int(seen, top.id, 1) else seen;
+      seen_cnt' = n_seen;
       if n_seen > node_cap {
         err' = ref_budget_exceeded("simplify", n_seen, budget.limit);
         sp' = sp1;
@@ -196,22 +198,22 @@ local postorder_nodes(arena: SymArena, root: int, budget: WorkBudget) -> ([SimpF
 ///
 /// ## Returns
 /// `(updated_arena, rebuilt_sym_id)`.
-local rebuild_with_children(arena: SymArena, orig_id: int, node: SymNode, map: Map(int, int)) -> (
-  SymArena,
-  int,
-) {
-  a = map.get(node.lhs) else #notFound -> node.lhs;
-  b = map.get(node.rhs) else #notFound -> node.rhs;
+local rebuild_with_children(arena: SymArena, orig_id: int, node: SymNode, map: [int]) -> (SymArena, int) {
+  ma = get_int(map, node.lhs, -1);
+  mb = get_int(map, node.rhs, -1);
+  a = if ma >= 0 then ma else node.lhs;
+  b = if mb >= 0 then mb else node.rhs;
   t = node.tag;
-  if t == sn_neg() { sym_neg(arena, a) } else if t == sn_add() { sym_add(arena, a, b) } else if t
-    == sn_sub() { sym_sub(arena, a, b) } else if t == sn_mul() { sym_mul(arena, a, b) } else if t
-    == sn_div() { sym_div(arena, a, b) } else if t == sn_mod() { sym_rem(arena, a, b) } else if t
-    == sn_pow() { sym_pow(arena, a, b) } else if t == sn_exp() { sym_exp(arena, a) } else if t == sn_log() {
-    sym_log(arena, a)
-  } else if t == sn_sin() { sym_sin(arena, a) } else if t == sn_cos() { sym_cos(arena, a) } else if t
-    == sn_not() { sym_not(arena, a) } else if t == sn_and() { sym_and(arena, a, b) } else if t == sn_or() {
-    sym_or(arena, a, b)
-  } else if t == sn_xor() { sym_xor(arena, a, b) } else { (arena, orig_id) }
+  if a == node.lhs && b == node.rhs { (arena, orig_id) } else if t == sn_neg() { sym_neg(arena, a) } else if t
+    == sn_add() { sym_add(arena, a, b) } else if t == sn_sub() { sym_sub(arena, a, b) } else if t
+    == sn_mul() { sym_mul(arena, a, b) } else if t == sn_div() { sym_div(arena, a, b) } else if t
+    == sn_mod() { sym_rem(arena, a, b) } else if t == sn_pow() { sym_pow(arena, a, b) } else if t
+    == sn_exp() { sym_exp(arena, a) } else if t == sn_log() { sym_log(arena, a) } else if t == sn_sin() {
+    sym_sin(arena, a)
+  } else if t == sn_cos() { sym_cos(arena, a) } else if t == sn_not() { sym_not(arena, a) } else if t
+    == sn_and() { sym_and(arena, a, b) } else if t == sn_or() { sym_or(arena, a, b) } else if t == sn_xor() {
+    sym_xor(arena, a, b)
+  } else { (arena, orig_id) }
 }
 
 /// Determines whether [node] (at [id]) may yield a failure atom using cached child risks.
@@ -272,9 +274,10 @@ local simplify_round(
 ) -> (SymArena, int, [SymRewriteStep], int, SymRefusal) {
   (order, oerr) = postorder_nodes(arena, root, budget);
   if refusal_is_err(oerr) { (arena, root, [], sem_exact(), oerr) } else {
+    n_nodes = arena.nodes.len;
     res = loop i {
       initial .ar = arena;
-      initial .map: Map(int, int) = Map();
+      initial .map = fill_ints(n_nodes, -1);
       initial may_fail: Map(int, int) = Map();
       initial .steps: [SymRewriteStep] = [];
       initial .sem = sem_exact();
@@ -300,10 +303,11 @@ local simplify_round(
         fails = node_may_fail(a2, after_id, aft_nd, assumptions, may_fail);
         ar' = a2;
         may_fail' = may_fail.set(after_id, if fails then 1 else 0);
-        map' = map.set(fr.id, after_id);
+        map' = set_int(map, fr.id, after_id);
       };
     };
-    out_id = res.map.get(root) else #notFound -> root;
+    mapped_root = get_int(res.map, root, -1);
+    out_id = if mapped_root >= 0 then mapped_root else root;
     (res.ar, out_id, res.steps, res.sem, res.err)
   }
 }
@@ -345,18 +349,20 @@ simplify(
           ar' = a1;
           err' = rerr;
         } else {
-          steps_next = loop j {
-            initial .acc = steps;
-            while j < rsteps.len;
-            st = rsteps[j]
-              else #outOfBounds -> SymRewriteStep(
-                rule: rule_none(),
-                before: digest_zero(),
-                after: digest_zero(),
-                semantic_change: sem_exact(),
-              );
-            acc' = acc.push(st);
-          }.acc;
+          steps_next = if steps.len == 0 { rsteps } else if rsteps.len == 0 { steps } else {
+            loop j {
+              initial .acc = steps;
+              while j < rsteps.len;
+              st = rsteps[j]
+                else #outOfBounds -> SymRewriteStep(
+                  rule: rule_none(),
+                  before: digest_zero(),
+                  after: digest_zero(),
+                  semantic_change: sem_exact(),
+                );
+              acc' = acc.push(st);
+            }.acc
+          };
           ar' = a1;
           steps' = steps_next;
           sem' = sem_join(sem, rsem);

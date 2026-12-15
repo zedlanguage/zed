@@ -10,6 +10,8 @@ import rt.heap_tags.{RtErr, RtError};
 
 import rt.pvec.chunk_ops_ext.{pvec_visit_chunk_tree};
 
+import rt.pvec.lazy_flat.{lazy_flat_get, pvec_mode_lazy_flat};
+
 import rt.pvec_node.{
   heap_alloc_pvec_empty,
   heap_pvec_root_body,
@@ -116,7 +118,15 @@ local pvec_visit_body(
   init: [Word],
   visit: ([Word], Word) -> [Word],
 ) -> [Word] {
-  if body.pad == pvec_mode_chunk_tree() { pvec_visit_chunk_tree(heap, body.root, init, visit) } else {
+  if body.pad == pvec_mode_chunk_tree() {
+    pvec_visit_chunk_tree(heap, body.root, init, visit)
+  } else if body.pad == pvec_mode_lazy_flat() {
+    loop i {
+      initial .acc = init;
+      while i < body.len;
+      acc' = visit(acc, lazy_flat_get(heap, body, i));
+    }.acc
+  } else {
     // Visit radix trie leaves iteratively using an explicit LIFO stack.
     root_addr = heap_opt_ptr(body.root);
     empty_frame = RadixWalkFrame(addr: 0, level: 0);

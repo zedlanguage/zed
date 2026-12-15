@@ -59,7 +59,7 @@ The 7-generator pure semantic kernel, values, keypaths, collections, generations
 | [III.5](03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md) | Streams, Waves & DBSP Incrementality | Ordered streams, bounded epoch waves, `Z^-1` delay, differential delta operators, arrangement sharing, push-pull fusion |
 | [III.5b](03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md) | Default-Local & Dot-Exposed Blocks | Default-local `x = e` vs dot-exposed `.x = e`, block-level `local` retirement, outer-scope `x' = f(x)` bare-return exception, single-mutation loop lattice, nested `if..else` three-form trichotomy, `.x` lifting & union return typing |
 | [III.6](03-core-calculus-and-semantics/06-ports-capabilities-and-units.md) | Ports, Capabilities, Codecs & Units | Pure-by-default I/O via `MainArgs`, capability grants, replay determinism, lossless codecs, unit/module system & `@hash` pinning |
-| [III.7](03-core-calculus-and-semantics/07-event-loops-and-multiplexed-io.md) | Event Loops & Multiplexed I/O | Multi-port/stream `EventLoop` reactor, `WaitMode` (`#registered`/`#poll`/`#blocking`), chronological sequencing, keep-alive, reopen backoff supervision, port liveness FSM, `#serial`/`#concurrent`/`#keyed` dispatch, two-tier backpressure |
+| [III.7](03-core-calculus-and-semantics/07-event-loops-and-multiplexed-io.md) | Event Loops & Multiplexed I/O *(Post-`v0.0.1` — Planned)* | Multi-port/stream `EventLoop` reactor, `WaitMode` (`#registered`/`#poll`/`#blocking`), chronological sequencing, keep-alive, reopen backoff supervision, port liveness FSM, `#serial`/`#concurrent`/`#keyed` dispatch, two-tier backpressure |
 
 ### [Part IV — Type System, Domains, Facets and Verification](04-type-system-and-verification/README.md)
 

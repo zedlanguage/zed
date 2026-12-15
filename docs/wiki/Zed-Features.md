@@ -341,10 +341,10 @@ prefix_and_total(xs: [EvenByte]) -> ([int], int, int) {
   (ps, sum_par, sum_seq)
 }
 
-// Named atom family + exact bijective map (`<->`) with co-indexed `.inv`
+// Named atom family + exact lookup map (`<->` bijective map with `.inv` planned post-v0.0.1)
 type JoinKind = #inner | #left | #right | #outer;
-JOIN_CODE: JoinKind <-> int = { #inner <-> 0, #left <-> 1, #right <-> 2, #outer <-> 3 };
-decode_join(code: int) -> JoinKind | #notFound = JOIN_CODE.inv[code];
+JOIN_CODE: JoinKind ->? int = { #inner -> 0, #left -> 1, #right -> 2, #outer -> 3 };
+encode_join(kind: JoinKind) -> int | #notFound = JOIN_CODE[kind];
 
 // Default-local DotAssign block + Form 2 record + single-origin `acc'` loop
 summarize(xs: [int]) {
@@ -365,10 +365,10 @@ summarize(xs: [int]) {
   .sum = total;
 }
 
-// Declarative multi-level remap & named-axis sort (descending count, then word)
+// Declarative multi-level remap & named-axis sort (by count, then word)
 word_lines(words: [Utf8String]) -> [Utf8String] {
-  counts = words.group(w -> w.lower).count;
-  (counts as (w -> n) into (desc n -> w -> "${w}: ${n}")).orderedValues
+  counts = words.group(w -> w.lower).map(g -> g.count);
+  (counts as (w -> n) into ((n, w) -> "${w}: ${n}")).orderedValues
 }
 ```
 
@@ -526,7 +526,7 @@ Zed is engineered from first principles to match or beat `-O3` C on single-core 
 
 | Backend | Architecture & Role |
 | --- | --- |
-| **Pure-Zed Self-Hosted (`zed/backend/`, 203 modules)** | 100% pure Zed SSA with block parameters, Wimmer–Franz $O(N \log N)$ linear-scan regalloc + coalescing, list scheduler, `MOp` post-emit verifier, and **built-in ELF64, Mach-O 64 (chained fixups + ad-hoc `LC_CODE_SIGNATURE`), PE32+/COFF (`IAT`/SEH), and Wasm32 linkers** — cross-compiling all 6 native targets + `wasm32-wasip1` from any host with zero external SDKs. |
+| **Pure-Zed Self-Hosted (`zed/backend/`, 205 modules)** | 100% pure Zed SSA with block parameters, Wimmer–Franz $O(N \log N)$ linear-scan regalloc + coalescing, list scheduler, `MOp` post-emit verifier, and **built-in ELF64, Mach-O 64 (chained fixups + ad-hoc `LC_CODE_SIGNATURE`), PE32+/COFF (`IAT`/SEH), and Wasm32 linkers** — cross-compiling all 6 native targets + `wasm32-wasip1` from any host with zero external SDKs. |
 | **Cranelift SSA (`zed-codegen`)** | Bootstrap native JIT (`zedc run`/`test`) & AOT ELF/object emission with `ld.lld`/`mold`/system linker + sealed symbol boundary (`< 1 MB` stripped binaries, zero compiler symbols). |
 | **WAMI Direct Wasm (`zed-codegen/wasm`, `zed/backend/wasm_full`)** | Lowers structured RVSDG `Gamma`/`Theta` straight to structured Wasm `if`/`block`/`loop` with zero Relooper/Stackifier overhead (`wasm32-wasip1`, WasmGC, SIMD128). |
 | **MLIR / LLVM Optimizing & GPU Path (`zed-codegen/{mlir,gpu}`, `zed/backend/{mlir_llvm,gpu_full}`)** | Lowers Mid/Low ZIR through `arith`/`scf`/`linalg`/`vector`/`gpu`/`llvm` dialects to CUDA PTX, validated Vulkan SPIR-V, and LLVM HPC vectorization + cross-language `.bc` inlining. |
@@ -568,4 +568,4 @@ Every backend declares an **exhaustive, wildcard-free 12-variant `TargetProfile`
 
 ---
 
-*See also: [Solving the Multicore Dilemma](Solving-the-Multicore-Dilemma.md) · [Motivations and Design Philosophy Behind Zed](Motivations-and-Design-Philosophy-Behind-Zed.md) · [Partial Evaluation](Partial-Evaluation.md) · [Bootstrapping](Bootstrapping.md) · [Full 34-Chapter Language Specification (`design/README.md`)](https://github.com/ZedPL/zedc/blob/main/design/README.md) · [Interactive Playground (`zedpl.org`)](https://zedpl.org/)*
+*See also: [Solving the Multicore Dilemma](Solving-the-Multicore-Dilemma.md) · [Motivations and Design Philosophy Behind Zed](Motivations-and-Design-Philosophy-Behind-Zed.md) · [Partial Evaluation](Partial-Evaluation.md) · [Bootstrapping](Bootstrapping.md) · [Full 35-Chapter Language Specification (`design/README.md`)](https://github.com/ZedPL/zedc/blob/main/design/README.md) · [Interactive Playground (`zedpl.org`)](https://zedpl.org/)*

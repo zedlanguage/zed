@@ -10,6 +10,8 @@ import rt.heap_tags.{RtErr, RtError, rt_err_out_of_bounds};
 
 import rt.pvec.chunk_ops_ext.{pvec_set_chunk_tree};
 
+import rt.pvec.lazy_flat.{lazy_flat_set, pvec_mode_lazy_flat};
+
 import rt.pvec_node.{
   PVecTarget,
   heap_alloc_pvec_root_raw,
@@ -50,6 +52,8 @@ heap_pvec_set_impl(heap: RtHeap, old: Word, idx: int, val: Word) -> (RtHeap, Wor
       #rtErr(e) -> #rtErr(e),
       _ -> if body.pad == pvec_mode_chunk_tree() {
         pvec_set_chunk_tree(heap, old, old_addr, body, idx, val)
+      } else if body.pad == pvec_mode_lazy_flat() {
+        lazy_flat_set(heap, old, old_addr, body, idx, val)
       } else {
         tail_addr = heap_opt_ptr(body.tail);
         if tail_addr <= 0 { rt_err_out_of_bounds(idx, 0) } else {
