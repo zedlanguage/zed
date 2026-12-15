@@ -3,6 +3,8 @@
 //! Pure module (`PortCaps = []`). Verifies that `validate_core_module` accepts valid `array.new_fixed`
 //! (`0xFB 0x08`) instructions emitted by `wasmgc.emit_array_new_fixed` and rejects stack underflow.
 
+import consts.{WASM_EXT_FUNC, WASM_OP_END, WASM_OP_I64_CONST, ZED_STD_GC_TYPE_COUNT};
+
 import leb128.{append_bytes};
 
 import sections.{
@@ -25,15 +27,15 @@ local build_array_new_fixed_mod(elem_count: int[0..], push_count: int[0..]) -> [
   rec_grp = emit_zed_std_gc_rec_group();
   fn_ty = encode_func_type([], [VAL_I32()]);
   sec_ty = emit_type_section(2, append_bytes(rec_grp, fn_ty));
-  sec_fn = emit_function_section([3]);
-  sec_ex = emit_export_section(1, encode_export_entry("mk_arr", 0, 0));
+  sec_fn = emit_function_section([ZED_STD_GC_TYPE_COUNT]);
+  sec_ex = emit_export_section(1, encode_export_entry("mk_arr", WASM_EXT_FUNC, 0));
   b0 = loop i {
     initial .out: [int] = [0];
     while i < push_count;
-    out' = out.push(66).push(i);
+    out' = out.push(WASM_OP_I64_CONST).push(i);
   }.out;
   b1 = append_bytes(b0, emit_array_new_fixed(1, elem_count));
-  body = append_bytes(b1, emit_array_len()).push(11);
+  body = append_bytes(b1, emit_array_len()).push(WASM_OP_END);
   sec_cd = emit_code_section(1, encode_code_body(body));
   m0 = append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn);
   append_bytes(append_bytes(m0, sec_ex), sec_cd)
