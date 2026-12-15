@@ -32,6 +32,33 @@ import opt.egraph.node_limits.{
 
 import zir.arr.{get_int, sort_ints};
 
+/// `ENode::ConstRat` discriminant tag.
+local ENODE_TAG_CONST_RAT = 2;
+
+/// `ENode::ConstBool` discriminant tag.
+local ENODE_TAG_CONST_BOOL = 5;
+
+/// `ENode::Var` discriminant tag.
+local ENODE_TAG_VAR = 6;
+
+/// `ENode::AcMulti` discriminant tag.
+local ENODE_TAG_AC_MULTI = 9;
+
+/// `ENode::CtSelect` discriminant tag.
+local ENODE_TAG_CT_SELECT = 10;
+
+/// 30-bit inline hash mask (`2^30 - 1`).
+local HASH_MASK_30 = 1073741823;
+
+/// 30-bit LCG hash multiplier keeping products below `2^60`.
+local HASH_LCG_MUL_30 = 506952113;
+
+/// Numerical Recipes 32-bit LCG increment (`1013904223`).
+local HASH_LCG_INC_30 = 1013904223;
+
+/// Initial 30-bit structural hash seed for `ENode` hashconsing.
+local HASH_SEED_30 = 81196261;
+
 /// Compares two integers, returning `-1`, `0`, or `1`.
 ///
 /// ## Params
@@ -73,12 +100,12 @@ ints_cmp(a: [int], b: [int]) -> int {
 /// ## Returns
 /// `true` iff variant tag, operator, payload, and child ids all match.
 enode_eq(a: ENode, b: ENode) -> bool {
-  if a.tag != b.tag { false } else if a.tag == 1 || a.tag == 3 || a.tag == 4 {
-    a.i_val == b.i_val
-  } else if a.tag == 2 { rat_eq(a.r_val, b.r_val) } else if a.tag == 5 { a.b_val == b.b_val } else if a.tag
-    == 6 { a.op == b.op } else if a.tag == 10 { ints_eq(a.children, b.children) } else {
-    a.op == b.op && ints_eq(a.children, b.children)
-  }
+  if a.tag != b.tag { false } else if a.tag is int[1, 3..=4] { a.i_val == b.i_val } else if a.tag
+    == ENODE_TAG_CONST_RAT { rat_eq(a.r_val, b.r_val) } else if a.tag == ENODE_TAG_CONST_BOOL {
+    a.b_val == b.b_val
+  } else if a.tag == ENODE_TAG_VAR { a.op == b.op } else if a.tag == ENODE_TAG_CT_SELECT {
+    ints_eq(a.children, b.children)
+  } else { a.op == b.op && ints_eq(a.children, b.children) }
 }
 
 /// Deterministic total ordering `-1`, `0`, `1` between two `ENode`s.
@@ -91,10 +118,12 @@ enode_eq(a: ENode, b: ENode) -> bool {
 /// `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
 enode_cmp(a: ENode, b: ENode) -> int {
   tc = cmp_int(a.tag, b.tag);
-  if tc != 0 { tc } else if a.tag == 1 || a.tag == 3 || a.tag == 4 { cmp_int(a.i_val, b.i_val) } else if a.tag
-    == 2 { ord_to_int(rat_cmp(a.r_val, b.r_val)) } else if a.tag == 5 {
+  if tc != 0 { tc } else if a.tag is int[1, 3..=4] { cmp_int(a.i_val, b.i_val) } else if a.tag
+    == ENODE_TAG_CONST_RAT { ord_to_int(rat_cmp(a.r_val, b.r_val)) } else if a.tag == ENODE_TAG_CONST_BOOL {
     cmp_int(if a.b_val then 1 else 0, if b.b_val then 1 else 0)
-  } else if a.tag == 6 { cmp_int(a.op, b.op) } else if a.tag == 10 { ints_cmp(a.children, b.children) } else {
+  } else if a.tag == ENODE_TAG_VAR { cmp_int(a.op, b.op) } else if a.tag == ENODE_TAG_CT_SELECT {
+    ints_cmp(a.children, b.children)
+  } else {
     oc = cmp_int(a.op, b.op);
     if oc != 0 then oc else ints_cmp(a.children, b.children)
   }
@@ -109,10 +138,10 @@ enode_cmp(a: ENode, b: ENode) -> int {
 /// ## Returns
 /// Updated 30-bit unsigned hash accumulator (`< 2^30`).
 local mix64(h: int, v: int) -> int {
-  mask = 1073741823;
+  mask = HASH_MASK_30;
   // Keep every intermediate product strictly below 2^60 so Zed stays in inline small-int arithmetic.
   x = bitAnd(bitXor(h, bitAnd(v, mask)), mask);
-  y = bitAnd(x * 506952113 + 1013904223, mask);
+  y = bitAnd(x * HASH_LCG_MUL_30 + HASH_LCG_INC_30, mask);
   bitAnd(bitXor(y, shr(y, 13)), mask)
 }
 
@@ -124,12 +153,12 @@ local mix64(h: int, v: int) -> int {
 /// ## Returns
 /// Non-negative hash integer suitable for open-addressed hashcons probing.
 enode_hash_key(n: ENode) -> int {
-  h0 = mix64(mix64(81196261, n.tag), n.op);
+  h0 = mix64(mix64(HASH_SEED_30, n.tag), n.op);
   // Fold variant-specific literal payload into `h1`.
-  h1 = if n.tag == 1 || n.tag == 3 || n.tag == 4 { mix64(mix64(h0, n.i_val), shr(n.i_val, 30)) } else if n.tag
-    == 2 { mix64(mix64(h0, int_to_zed(n.r_val.num)), int_to_zed(n.r_val.den)) } else if n.tag == 5 {
-    mix64(h0, if n.b_val then 1 else 0)
-  } else { h0 };
+  h1 = if n.tag is int[1, 3..=4] { mix64(mix64(h0, n.i_val), shr(n.i_val, 30)) } else if n.tag
+    == ENODE_TAG_CONST_RAT {
+    mix64(mix64(h0, int_to_zed(n.r_val.num)), int_to_zed(n.r_val.den))
+  } else if n.tag == ENODE_TAG_CONST_BOOL { mix64(h0, if n.b_val then 1 else 0) } else { h0 };
   // Fold child e-class ids left-to-right.
   loop i {
     initial .acc = mix64(h1, n.children.len);
@@ -155,7 +184,7 @@ enode_canonicalize_imm(n: ENode, uf: UnionFind) -> ENode {
       c = get_int(n.children, i, 0);
       out' = out.push(uf_find_immutable(uf, c));
     }.out;
-    final_cs = if n.tag == 9 then sort_ints(resolved) else resolved;
+    final_cs = if n.tag == ENODE_TAG_AC_MULTI then sort_ints(resolved) else resolved;
     n with { children = final_cs }
   }
 }
@@ -180,7 +209,7 @@ enode_canonicalize(n: ENode, uf: UnionFind) -> (UnionFind, ENode) {
       u' = u1;
       out' = out.push(root);
     };
-    final_cs = if n.tag == 9 then sort_ints(res.out) else res.out;
+    final_cs = if n.tag == ENODE_TAG_AC_MULTI then sort_ints(res.out) else res.out;
     (res.u, n with { children = final_cs })
   }
 }

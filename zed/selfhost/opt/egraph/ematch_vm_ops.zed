@@ -27,6 +27,18 @@ import ds.union_find.{uf_find_immutable};
 
 import zir.arr.{get_int};
 
+/// FNV-1a 64-bit offset basis (`0xcbf2_9ce4_8422_2325`, exceeds `i64::MAX`).
+local fnv1a_offset_basis_64() -> int = 14695981039346656037;
+
+/// SplitMix64 Fibonacci-hash mixing multiplier (`0x9e37_79b9_7f4a_7c15`, exceeds `i64::MAX`).
+local splitmix_mul_64() -> int = 11400714819323198485;
+
+/// Knuth MMIX 64-bit LCG increment (`0x1405_7b7e_f767_814f`).
+local SPLITMIX_INC_64 = 1442695040888963407;
+
+/// `RootFilter::Any` wildcard tag.
+local ROOT_FILTER_ANY = 0;
+
 // --- E-Match Substitution Hit & Open-Addressed Deduplication Set ---
 
 /// One e-match substitution hit associating a root `EClassId` with canonical variable bindings.
@@ -58,12 +70,12 @@ ematch_hit_eq(a: EmatchHit, b: EmatchHit) -> bool = a.root == b.root && ints_eq(
 /// Unsigned 64-bit hash integer.
 local ematch_hit_hash(hit: EmatchHit) -> int {
   mask = shl(1, 64) - 1;
-  h0 = bitAnd(bitXor(14695981039346656037, hit.root) * 11400714819323198485, mask);
+  h0 = bitAnd(bitXor(fnv1a_offset_basis_64(), hit.root) * splitmix_mul_64(), mask);
   loop i {
     initial .h = h0;
     while i < hit.subst.len;
     x = bitAnd(bitXor(h, get_int(hit.subst, i, 0)), mask);
-    y = bitAnd(x * 11400714819323198485 + 1442695040888963407, mask);
+    y = bitAnd(x * splitmix_mul_64() + SPLITMIX_INC_64, mask);
     h' = bitAnd(bitXor(y, shr(y, 29)), mask);
   }.h
 }
@@ -302,7 +314,7 @@ egraph_index_nodes_of(index: EGraphIndex, root: int) -> [ENode] {
 /// ## Returns
 /// Candidate root `EClassId` array.
 egraph_index_candidates(index: EGraphIndex, filter: RootFilter) -> [int] {
-  if filter.tag == 0 { index.live_roots } else {
+  if filter.tag == ROOT_FILTER_ANY { index.live_roots } else {
     slot = index.by_root_op_map.get(rf_to_key(filter)) else #notFound -> -1;
     if slot < 0 then [] else (index.by_root_op_buf[slot] else #outOfBounds -> [])
   }

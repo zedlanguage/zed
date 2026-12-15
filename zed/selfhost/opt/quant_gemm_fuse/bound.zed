@@ -19,6 +19,18 @@ import zir.arr.{OptInt};
 
 import zir.ml_kernel.{QuantKernelPlan, ReductionOrder, quant_codec_mask_i64};
 
+/// Maximum finite magnitude of OCP FP8 E4M3 (`448`).
+local FP8_E4M3_MAX_MAG = 448;
+
+/// Maximum finite magnitude of OCP FP4 E2M1 (`6`, shared by MXFP4 and NVFP4).
+local FP4_E2M1_MAX_MAG = 6;
+
+/// Minimum signed 8-bit quantized integer code (`-128`).
+local I8_MIN_CODE = -128;
+
+/// Maximum signed 8-bit quantized integer code (`127`).
+local I8_MAX_CODE = 127;
+
 /// Configuration for `plan_quant_kernels`.
 ///
 /// ## Fields
@@ -57,12 +69,12 @@ struct QuantErrorBound { block_len: int, abs_error: Rat, within_budget: bool }
 
 /// Exact decoded-value enclosure of one code of [plan]'s format.
 local decode_range(plan: QuantKernelPlan) -> OptRatInterval = match plan.format {
-  #fp8E4m3 -> rat_iv_from_i64_range(-448, 448),
-  #mxFp4 -> rat_iv_from_i64_range(-6, 6),
-  #nvFp4 -> rat_iv_from_i64_range(-6, 6),
+  #fp8E4m3 -> rat_iv_from_i64_range(-FP8_E4M3_MAX_MAG, FP8_E4M3_MAX_MAG),
+  #mxFp4 -> rat_iv_from_i64_range(-FP4_E2M1_MAX_MAG, FP4_E2M1_MAX_MAG),
+  #nvFp4 -> rat_iv_from_i64_range(-FP4_E2M1_MAX_MAG, FP4_E2M1_MAX_MAG),
   _ -> {
     c = plan.codec;
-    if c.mask == 0 { rat_iv_from_i64_range(-128 - c.zero_point, 127 - c.zero_point) } else {
+    if c.mask == 0 { rat_iv_from_i64_range(I8_MIN_CODE - c.zero_point, I8_MAX_CODE - c.zero_point) } else {
       rat_iv_from_i64_range(-c.zero_point, quant_codec_mask_i64(c) - c.zero_point)
     }
   },

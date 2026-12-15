@@ -257,8 +257,6 @@ refine_domain(existing: OptDomainSummary, constraints: [PredConstraint]) -> Refi
   if already_bot {
     RefineOutcome(changed: false, domain: domain_summary_bottom(), is_exact: false, is_non_zero: false)
   } else {
-    i64_max = 9223372036854775807;
-    i64_min = -9223372036854775807 - 1;
     base_lo: OptInt = match existing {
       #none -> #none,
       d -> match d.interval { #none -> #none, iv -> iv.lo },
@@ -279,11 +277,11 @@ refine_domain(existing: OptDomainSummary, constraints: [PredConstraint]) -> Refi
       while i < constraints.len;
       c = constraints[i] else #outOfBounds -> #ge(0);
       lo_ov = match c {
-        #ne(k) -> match lo { #some(lv) -> lv == k && k == i64_max, #none -> false },
+        #ne(k) -> match lo { #some(lv) -> lv == k && k == I64_MAX, #none -> false },
         _ -> false,
       };
       hi_ov = match c {
-        #ne(k) -> match hi { #some(hv) -> hv == k && k == i64_min, #none -> false },
+        #ne(k) -> match hi { #some(hv) -> hv == k && k == I64_MIN, #none -> false },
         _ -> false,
       };
       empty' = empty || lo_ov || hi_ov;
@@ -292,7 +290,7 @@ refine_domain(existing: OptDomainSummary, constraints: [PredConstraint]) -> Refi
         #ge(k) -> tighten_lo(lo, k),
         #le(_) -> lo,
         #ne(k) -> match lo {
-          #some(lv) -> if lv == k && k < i64_max then #some(k + 1) else #some(lv),
+          #some(lv) -> if lv == k && k < I64_MAX then #some(k + 1) else #some(lv),
           #none -> #none,
         },
       };
@@ -301,7 +299,7 @@ refine_domain(existing: OptDomainSummary, constraints: [PredConstraint]) -> Refi
         #ge(_) -> hi,
         #le(k) -> tighten_hi(hi, k),
         #ne(k) -> match hi {
-          #some(hv) -> if hv == k && k > i64_min then #some(k - 1) else #some(hv),
+          #some(hv) -> if hv == k && k > I64_MIN then #some(k - 1) else #some(hv),
           #none -> #none,
         },
       };

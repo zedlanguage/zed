@@ -330,7 +330,7 @@ fn selfhost_contify_rewrites_par_bool_par_fork_dag_and_preserves_plans() -> Test
          main() -> (Utf8String, int, int, int, int, int) {{\n  \
            match decode_binary_impl([{}], interner_new()) {{\n    \
              #err(_) -> (\"dec_err\", 0, 0, 0, 0, 0),\n    \
-             (int1, mod0) -> match contify_module(mod0) {{\n      \
+             (int1, mod0) -> match contify_module(mod0 with {{ memoized_funcs = [0] }}) {{\n      \
                #err(_) -> (\"contify_err\", 0, 0, 0, 0, 0),\n      \
                (mod1, st) -> match alpha_hash_module(mod1, int1) {{\n        \
                  #err(_) -> (\"hash_err\", 0, 0, 0, 0, 0),\n        \

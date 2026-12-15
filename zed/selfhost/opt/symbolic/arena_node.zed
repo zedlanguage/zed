@@ -23,6 +23,48 @@ import num.rat.{Rat, rat_eq, rat_zero};
 
 import opt.symbolic.types.{carrier_tag};
 
+/// `SymNode::Var` discriminant tag.
+local SYM_TAG_VAR = 0;
+
+/// `SymNode::ConstInt` discriminant tag.
+local SYM_TAG_CONST_INT = 1;
+
+/// `SymNode::ConstRat` discriminant tag.
+local SYM_TAG_CONST_RAT = 2;
+
+/// `SymNode::ConstF64` discriminant tag.
+local SYM_TAG_CONST_F64 = 3;
+
+/// `SymNode::ConstF32` discriminant tag.
+local SYM_TAG_CONST_F32 = 4;
+
+/// `SymNode::ConstBool` discriminant tag.
+local SYM_TAG_CONST_BOOL = 5;
+
+/// xxHash32 prime 1 (`0x9e37_79b1`).
+local XXH32_PRIME1 = 2654435761;
+
+/// xxHash32 prime 2 (`0x85eb_ca77`).
+local XXH32_PRIME2 = 2246822519;
+
+/// xxHash32 prime 3 (`0xc2b2_ae3d`).
+local XXH32_PRIME3 = 3266489917;
+
+/// xxHash32 prime 4 (`0x27d4_eb2f`).
+local XXH32_PRIME4 = 668265263;
+
+/// xxHash32 prime 5 (`0x1656_67b1`).
+local XXH32_PRIME5 = 374761393;
+
+/// Numerical Recipes 32-bit LCG increment (`1013904223`).
+local LCG_INC_32 = 1013904223;
+
+/// Mixing constant for `ConstBool(true)` structural hash.
+local BOOL_TRUE_MIX = 1140071481;
+
+/// Final avalanche multiplier for `sym_node_hash`.
+local FINAL_MIX_MUL = 73244475;
+
 /// BLAKE3 custom domain separator matching Rust `SYM_HASH_DOMAIN`.
 sym_hash_domain() -> Utf8String = "zed.opt.symbolic.v1";
 
@@ -215,7 +257,7 @@ mk_node_binary(tag: int, a: int, b: int) -> SymNode = sym_node_empty() with { ta
 ///
 /// ## Returns
 /// `true` for `Neg`, `Exp`, `Log`, `Sin`, `Cos`, `Not`.
-sym_tag_is_unary(tag: int) -> bool = tag == 6 || tag >= 13 && tag <= 17;
+sym_tag_is_unary(tag: int) -> bool = tag is int[6, 13..=17];
 
 /// Returns `true` iff [tag] denotes a binary symbolic operator.
 ///
@@ -224,7 +266,7 @@ sym_tag_is_unary(tag: int) -> bool = tag == 6 || tag >= 13 && tag <= 17;
 ///
 /// ## Returns
 /// `true` for `Add`, `Sub`, `Mul`, `Div`, `Mod`, `Pow`, `And`, `Or`, `Xor`.
-sym_tag_is_binary(tag: int) -> bool = tag >= 7 && tag <= 12 || tag >= 18 && tag <= 20;
+sym_tag_is_binary(tag: int) -> bool = tag is int[7..=12, 18..=20];
 
 /// Returns the direct child `SymId` list of [node] in left-to-right order.
 ///
@@ -250,13 +292,13 @@ sym_node_children(node: SymNode) -> [int] {
 /// ## Returns
 /// `true` iff [a] and [b] represent identical symbolic nodes.
 sym_node_eq(a: SymNode, b: SymNode) -> bool {
-  if a.tag != b.tag { false } else if a.tag == 0 {
+  if a.tag != b.tag { false } else if a.tag == SYM_TAG_VAR {
     a.var_idx == b.var_idx && a.var_carrier == b.var_carrier
-  } else if a.tag == 1 || a.tag == 3 || a.tag == 4 { a.int_val == b.int_val } else if a.tag == 2 {
+  } else if a.tag is int[1, 3..=4] { a.int_val == b.int_val } else if a.tag == SYM_TAG_CONST_RAT {
     rat_eq(a.rat_val, b.rat_val)
-  } else if a.tag == 5 { a.bool_val == b.bool_val } else if sym_tag_is_unary(a.tag) { a.lhs == b.lhs } else {
-    a.lhs == b.lhs && a.rhs == b.rhs
-  }
+  } else if a.tag == SYM_TAG_CONST_BOOL { a.bool_val == b.bool_val } else if sym_tag_is_unary(a.tag) {
+    a.lhs == b.lhs
+  } else { a.lhs == b.lhs && a.rhs == b.rhs }
 }
 
 /// Mixes a signed arbitrary-precision integer [x] into a 64-bit hash key.
@@ -271,8 +313,8 @@ local hash_big_int(x: int) -> int {
   low = bitAnd(x, mask64);
   bl = int_bit_len(int_from_zed(x));
   sgn = if x < 0 then 1 else 0;
-  h0 = bitXor(low, bl * 2654435761 + sgn * 1013904223);
-  bitAnd(bitXor(h0, shr(h0, 17)) * 668265263, mask64)
+  h0 = bitXor(low, bl * XXH32_PRIME1 + sgn * LCG_INC_32);
+  bitAnd(bitXor(h0, shr(h0, 17)) * XXH32_PRIME4, mask64)
 }
 
 /// Computes a fast 64-bit structural hash of [node] for $O(1)$ arena interning lookups.
@@ -284,22 +326,21 @@ local hash_big_int(x: int) -> int {
 /// Non-negative 64-bit hash code.
 sym_node_hash(node: SymNode) -> int {
   mask64 = shl(1, 64) - 1;
-  base = node.tag * 2246822519 + 374761393;
-  raw = if node.tag == 0 {
-    bitXor(base, node.var_idx * 3266489917 + node.var_carrier * 668265263)
-  } else if node.tag == 1 || node.tag == 3 || node.tag == 4 {
-    bitXor(base, hash_big_int(node.int_val))
-  } else if node.tag == 2 {
+  base = node.tag * XXH32_PRIME2 + XXH32_PRIME5;
+  raw = if node.tag == SYM_TAG_VAR {
+    bitXor(base, node.var_idx * XXH32_PRIME3 + node.var_carrier * XXH32_PRIME4)
+  } else if node.tag is int[1, 3..=4] { bitXor(base, hash_big_int(node.int_val)) } else if node.tag
+    == SYM_TAG_CONST_RAT {
     hn = hash_big_int(int_to_zed(node.rat_val.num));
     hd = hash_big_int(int_to_zed(node.rat_val.den));
     bitXor(base, hn * 31 + hd)
-  } else if node.tag == 5 {
-    bitXor(base, if node.bool_val then 1140071481 else 2654435761)
-  } else if sym_tag_is_unary(node.tag) { bitXor(base, node.lhs * 3266489917) } else {
-    bitXor(base, node.lhs * 3266489917 + node.rhs * 668265263)
+  } else if node.tag == SYM_TAG_CONST_BOOL {
+    bitXor(base, if node.bool_val then BOOL_TRUE_MIX else XXH32_PRIME1)
+  } else if sym_tag_is_unary(node.tag) { bitXor(base, node.lhs * XXH32_PRIME3) } else {
+    bitXor(base, node.lhs * XXH32_PRIME3 + node.rhs * XXH32_PRIME4)
   };
   h1 = bitAnd(raw, mask64);
-  bitAnd(bitXor(h1, shr(h1, 16)) * 73244475, mask64)
+  bitAnd(bitXor(h1, shr(h1, 16)) * FINAL_MIX_MUL, mask64)
 }
 
 /// Writes exact `Int` [val] into [h] matching Rust `hash_int_canon`.
@@ -329,13 +370,14 @@ local hash_int_canon(h: Hasher, val: Int) -> Hasher = match int_as_small(val) {
 /// 32-byte `Digest` bit-identical to Rust `SymArena::compute_digest`.
 compute_node_digest(digests: [Digest], node: SymNode, carrier: int) -> Digest {
   h1 = hasher_with_domain(sym_hash_domain()).write_tag(node.tag).write_u8(carrier_tag(carrier));
-  h2 = if node.tag == 0 { h1.write_u32(node.var_idx) } else if node.tag == 1 {
+  h2 = if node.tag == SYM_TAG_VAR { h1.write_u32(node.var_idx) } else if node.tag == SYM_TAG_CONST_INT {
     hash_int_canon(h1, int_from_zed(node.int_val))
-  } else if node.tag == 2 {
+  } else if node.tag == SYM_TAG_CONST_RAT {
     hash_int_canon(hash_int_canon(h1, node.rat_val.num), node.rat_val.den)
-  } else if node.tag == 3 { h1.write_u64(node.int_val) } else if node.tag == 4 {
-    h1.write_u32(node.int_val)
-  } else if node.tag == 5 { h1.write_bool(node.bool_val) } else if sym_tag_is_unary(node.tag) {
+  } else if node.tag == SYM_TAG_CONST_F64 { h1.write_u64(node.int_val) } else if node.tag
+    == SYM_TAG_CONST_F32 { h1.write_u32(node.int_val) } else if node.tag == SYM_TAG_CONST_BOOL {
+    h1.write_bool(node.bool_val)
+  } else if sym_tag_is_unary(node.tag) {
     da = digests[node.lhs] else #outOfBounds -> digest_zero();
     h1.write_digest(da)
   } else {

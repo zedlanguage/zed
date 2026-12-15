@@ -18,6 +18,21 @@ import num.float.{CANON_F64_NAN_BITS, f64_from_bits, f64_to_bits};
 
 import zir.arr.{get_int};
 
+/// Unsigned 32-bit limb mask (`2^32 - 1`).
+local LIMB_MASK_32 = 4294967295;
+
+/// Unsigned 32-bit limb radix (`2^32`).
+local LIMB_BASE_32 = 4294967296;
+
+/// IEEE-754 binary64 fraction bit count (`52`).
+local F64_FRAC_BITS = 52;
+
+/// IEEE-754 binary64 52-bit fraction mask (`2^52 - 1`).
+local F64_FRAC_MASK = 4503599627370495;
+
+/// IEEE-754 binary64 biased exponent for infinity/NaN (`2047`).
+local F64_EXP_INF = 2047;
+
 /// Special-value classification of an [ExactF64Accumulator] (`Class`).
 ///
 /// ## Variants
@@ -73,19 +88,19 @@ local exact_limb_count() -> int = 68;
 ///
 /// ## Returns
 /// `4294967295`.
-local exact_limb_mask() -> int = 4294967295;
+local exact_limb_mask() -> int = LIMB_MASK_32;
 
 /// Base $2^{32}$ (`4294967296`) for 32-bit limb borrow arithmetic.
 ///
 /// ## Returns
 /// `4294967296`.
-local exact_limb_base() -> int = 4294967296;
+local exact_limb_base() -> int = LIMB_BASE_32;
 
 /// Fraction bitmask `0x000F_FFFF_FFFF_FFFF` (`2^52 - 1`) for IEEE binary64 mantissas.
 ///
 /// ## Returns
 /// `4503599627370495`.
-local exact_frac_mask() -> int = 4503599627370495;
+local exact_frac_mask() -> int = F64_FRAC_MASK;
 
 /// Constructs a zero-limb [ExactF64Accumulator] tagged with [class].
 ///
@@ -167,7 +182,7 @@ local add_shifted(limbs: [int], mant: int, shift: int, neg: bool) -> [int] {
 local push_finite(acc: ExactF64Accumulator, value: f64) -> ExactF64Accumulator {
   bits = f64_to_bits(value);
   neg = bitAnd(shr(bits, 63), 1) != 0;
-  exp = bitAnd(shr(bits, 52), 2047);
+  exp = bitAnd(shr(bits, F64_FRAC_BITS), F64_EXP_INF);
   frac = bitAnd(bits, exact_frac_mask());
   if exp == 0 && frac == 0 {
     // `+0.0` flips the sign-of-zero tracker; `-0.0` is the true additive identity.
@@ -375,7 +390,7 @@ local round_to_f64(limbs: [int], pos_zero: bool) -> f64 {
         s1 = sig0 + 1;
         if s1 == shl(1, 53) then (shr(s1, 1), exp0 + 1) else (s1, exp0)
       } else { (sig0, exp0) };
-      if biased_exp >= 2047 { if neg then -1.0 / 0.0 else 1.0 / 0.0 } else {
+      if biased_exp >= F64_EXP_INF { if neg then -1.0 / 0.0 else 1.0 / 0.0 } else {
         f64_from_bits(bitOr(sign, bitOr(shl(biased_exp, 52), bitAnd(sig, exact_frac_mask()))))
       }
     }
