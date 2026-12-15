@@ -110,8 +110,8 @@ fn deep_value_codec_roundtrip_surface_and_bit_eq_are_stack_safe_and_leak_free() 
     for v in [
         Value::Int(Int::from(1i128 << 100)),
         Value::Rat(zed_num::Rat::new(Int::from(1), Int::from(3))?),
-        Value::Str("oom".into()),
-        Value::Bytes(vec![1, 2, 3]),
+        Value::Str("oom-exceeds-inline-small-string-threshold-0123456789abcdef".into()),
+        Value::Bytes(vec![1u8; 64]),
         Value::IntervalSet(vec![(1, 2)]),
     ] {
         assert!(kernel_to_word(&mut oom_ctx, &v).is_err());

@@ -147,7 +147,7 @@ fn step_eval_affine(
                 });
             } else {
                 let l_int = const_eval_int(ast, interner, *lhs)?;
-                vals.push(AffineExpr::Const(l_int.div_floor(&d_int).ok()?));
+                vals.push(AffineExpr::Const(l_int.div_euclid(&d_int).ok()?));
             }
         }
         _ => return None,

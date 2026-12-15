@@ -18,8 +18,8 @@ use zed_benchkit::{
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_driver::{
-    CompileConfig, DiagFormat, PackageConfig, compile_source_with_mode, link_workspace_to_source,
-    load_workspace_from_file, render_diagnostics,
+    CompileConfig, DiagFormat, PackageConfig, compile_source_with_mode, discover_libzed_root,
+    link_workspace_to_source, load_workspace_from_file, render_diagnostics,
 };
 use zed_rt::{DEFAULT_STACK_LIMIT, RtContext};
 use zed_syntax::SyntaxMode;
@@ -93,6 +93,10 @@ fn compile_workspace_jit(
     main_src: &str,
 ) -> Result<JitModule, Box<dyn Error>> {
     let dir = TempDirGuard::new(tag)?;
+    let libzed = discover_libzed_root(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .ok_or("external sibling `../libzed` repository not found")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&libzed, dir.path().join("libzed"))?;
     fs::write(dir.path().join("zed.manifest"), "version = \"0.1.0\";\n")?;
     for (name, body) in files {
         let dst = dir.path().join(name);

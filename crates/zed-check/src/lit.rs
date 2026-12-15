@@ -1,5 +1,4 @@
-//! Exact numeric literal lexeme parsers and constant bound evaluators shared
-//! across type lowering, occurrence narrowing, and expression synthesis.
+//! Exact numeric literal lexeme parsers and constant bound evaluators.
 
 use std::cmp::Ordering;
 
@@ -18,8 +17,7 @@ pub(crate) use self::range::{
     ConstRangeVal, RangeSpec, eval_const_bound, lower_range_refinement, singleton_const_from_env,
 };
 
-/// Validates and lowers a bounded morphism arrow `L .. U -> R` into
-/// `TypeNode::Morphism { guarantee: L, permission: U, val: R, finite: false }`.
+/// Lowers a bounded morphism arrow `L .. U -> R`.
 pub(crate) fn lower_bounded_arrow(
     env: &mut crate::env::TypeEnv,
     interner: &Interner,
@@ -119,29 +117,53 @@ pub fn parse_int_lexeme(raw: &str, neg: bool) -> Option<Int> {
         let val = Int::from(v);
         return Some(if neg { val.neg() } else { val });
     }
-    let base = Int::from(i64::from(radix));
-    let mut acc = Int::zero();
-    for ch in digits.chars() {
-        let d = ch.to_digit(radix)?;
-        acc = acc.mul(&base).add(&Int::from(i64::from(d)));
-    }
+    let acc = parse_big_int_balanced(digits, radix)?;
     Some(if neg { acc.neg() } else { acc })
 }
 
-/// Splits an optional precision suffix (`bf16`, `f16`, `f32`, `f64`) off a
-/// cleaned floating-point literal lexeme.
-pub(crate) fn split_float_suffix(clean: &str) -> (&str, Option<FloatKind>) {
-    if let Some(s) = clean.strip_suffix("bf16") {
-        (s, Some(FloatKind::Bf16))
-    } else if let Some(s) = clean.strip_suffix("f16") {
-        (s, Some(FloatKind::F16))
-    } else if let Some(s) = clean.strip_suffix("f32") {
-        (s, Some(FloatKind::F32))
-    } else if let Some(s) = clean.strip_suffix("f64") {
-        (s, Some(FloatKind::F64))
-    } else {
-        (clean, None)
+fn parse_big_int_balanced(digits: &str, radix: u32) -> Option<Int> {
+    let ck: usize = [(16, 15), (10, 18), (8, 21), (2, 60)]
+        .into_iter()
+        .find(|&(r, _)| r == radix)?
+        .1;
+    if !digits.is_ascii() {
+        return None;
     }
+    let (mut chunks, mut end) = (Vec::with_capacity(digits.len().div_ceil(ck)), digits.len());
+    while end > 0 {
+        let start = end.saturating_sub(ck);
+        chunks.push(Int::from(
+            u64::from_str_radix(&digits[start..end], radix).ok()?,
+        ));
+        end = start;
+    }
+    let mut scale = Int::from(u64::from(radix)).pow(ck as u32);
+    while chunks.len() > 1 {
+        chunks = chunks
+            .chunks(2)
+            .map(|p| {
+                p.get(1)
+                    .map_or_else(|| p[0].clone(), |hi| hi.mul(&scale).add(&p[0]))
+            })
+            .collect();
+        if chunks.len() > 1 {
+            scale = scale.mul(&scale);
+        }
+    }
+    chunks.pop()
+}
+
+/// Splits an optional precision suffix (`bf16`/`f16`/`f32`/`f64`) off a float lexeme.
+pub(crate) fn split_float_suffix(clean: &str) -> (&str, Option<FloatKind>) {
+    [
+        ("bf16", FloatKind::Bf16),
+        ("f16", FloatKind::F16),
+        ("f32", FloatKind::F32),
+        ("f64", FloatKind::F64),
+    ]
+    .into_iter()
+    .find_map(|(suf, k)| clean.strip_suffix(suf).map(|s| (s, Some(k))))
+    .unwrap_or((clean, None))
 }
 
 /// Parses a Zed floating-point literal lexeme (`1.5`, `1.5f32`, `1.5f16`,
@@ -240,8 +262,7 @@ pub fn parse_float_pat_type(arena: &mut TypeArena, raw: &str, neg: bool) -> Opti
     Some(arena.float(dom))
 }
 
-/// Maps every built-in primitive and fixed-width refined integer name to its
-/// canonical [`TypeId`].
+/// Maps every built-in primitive and fixed-width refined integer name to its canonical [`TypeId`].
 #[must_use]
 pub fn lower_builtin_type_name(arena: &mut TypeArena, name: &str) -> Option<TypeId> {
     match name {
@@ -297,11 +318,8 @@ pub fn parse_rat_lit(raw: &str) -> Option<Rat> {
         combined.push_str(whole);
         combined.push_str(frac);
         let num = parse_int_lexeme(&combined, neg)?;
-        let mut den = Int::one();
-        let ten = Int::from(10);
-        for _ in 0..frac.len() {
-            den = den.mul(&ten);
-        }
+        let exp = u32::try_from(frac.len()).ok()?;
+        let den = Int::from(10u64).pow(exp);
         Rat::new(num, den).ok()
     } else {
         let num = parse_int_lexeme(body, neg)?;

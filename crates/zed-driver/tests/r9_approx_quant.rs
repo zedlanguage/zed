@@ -910,17 +910,17 @@ main() -> int {
     fnuz_nan = fp8_e4m3fnuz_encode_f64(0.0 / 0.0);
     fnuz_nz = fp8_e4m3fnuz_encode_f64(-0.0);
     fp4_tie = fp4_e2m1_encode_f64(1.25);
-    fx = fixed_quantize_ties_even(5, 1, 4, 4) else #fixedOverflow -> -1 else #unknownFormat -> -2;
+    fx = fixed_quantize_ties_even(5, 1, 4, 4) else #fixedOverflow -> -1, #unknownFormat -> -2;
     mx_s = e8m0_encode_exp(3) else #invalidScale -> -1;
     fm_r = if fast_exp_remez(0.0) == 1.0 then 1 else 0;
     mods = ozaki_int8_moduli_16();
     invs = ozaki_compute_garner_invs(mods);
     d1 = ozaki_dot_int8_exact([1000003, -2000007], [3000011, 4000013], mods, invs)
-        else #invalidOzakiTable -> 0
-        else #ozakiInputOutOfRange -> -2;
+        else #invalidOzakiTable -> 0,
+        #ozakiInputOutOfRange -> -2;
     d2 = ozaki_dot_fp8_karatsuba_exact([1000003, -2000007], [3000011, 4000013], mods, invs)
-        else #invalidOzakiTable -> -1
-        else #ozakiInputOutOfRange -> -3;
+        else #invalidOzakiTable -> -1,
+        #ozakiInputOutOfRange -> -3;
     eq = if d1 == d2 then 1 else 0;
     sc + fnuz_nan + fnuz_nz + fp4_tie + fx + mx_s + fm_r + eq * 100
 }

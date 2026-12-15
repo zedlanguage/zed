@@ -80,14 +80,14 @@ test_binary_grammar_with_negatives() -> bool {
 /// Verifies composable binary/text codecs (`bin_u16`, `bin_sleb128`, `bin_base64`, `escaped`).
 test_codec_pipelines() -> bool {
   framed = bin_length_prefixed(#w2, #big).then(bin_sleb128());
-  enc = framed.encode(-129) else _ -> Bytes();
-  dec = framed.decode(enc) else _ -> 0;
+  enc = framed.encode(-129) else #_ -> Bytes();
+  dec = framed.decode(enc) else #_ -> 0;
   armor = bin_base64().then(bin_hex());
   payload = Bytes(10, 20, 250, 0, 99);
-  a_enc = armor.encode(payload) else _ -> Bytes();
-  rt = armor.decode(a_enc) else _ -> Bytes();
-  esc_enc = escaped().encode("line1\t\"ok\"") else _ -> "";
-  esc_rt = escaped().decode(esc_enc) else _ -> "";
+  a_enc = armor.encode(payload) else #_ -> Bytes();
+  rt = armor.decode(a_enc) else #_ -> Bytes();
+  esc_enc = escaped().encode("line1\t\"ok\"") else #_ -> "";
+  esc_rt = escaped().decode(esc_enc) else #_ -> "";
   dec == -129 && rt == payload && esc_rt == "line1\t\"ok\""
 }
 

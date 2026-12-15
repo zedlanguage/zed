@@ -70,14 +70,6 @@ struct FzirParityVerdict {
 
 fz_get(v: Vec(int), i: int, fb: int) -> int = v[i] else #outOfBounds -> fb;
 
-local fz_set(v: Vec(int), i: int, val: int) -> Vec(int) = v.set(i, val) else #outOfBounds -> v;
-
-local fz_bump(u: Vec(int), idx: int) -> Vec(int) = if idx < 0 then u else fz_set(
-  u,
-  idx,
-  fz_get(u, idx, 0) + 1,
-);
-
 local fz_norm_p(v: int) -> int {
   r = v mod 2147483647;
   if r < 0 then r + 2147483647 else r
@@ -169,13 +161,6 @@ local fz_edge_cnt(op: int) -> int = if op is int[2..=8] { 2 } else if op == 9 {
   3
 } else if op is int[11..=12] { 1 } else { 0 };
 
-local fz_bump_op(u: Vec(int), op: int, a: int, b: int, ti: int, fi: int) -> Vec(int) {
-  u1 = if op is int[2..=9, 11..=12] then fz_bump(u, a) else u;
-  if op is int[2..=8] { fz_bump(u1, b) } else if op == 9 && b >= 0 { fz_bump(fz_bump(u1, ti), fi) } else {
-    u1
-  }
-}
-
 local fz_count_dups(u: Vec(int)) -> int = loop i {
   while i < u.len;
   initial .d = 0;
@@ -184,14 +169,15 @@ local fz_count_dups(u: Vec(int)) -> int = loop i {
 }.d;
 
 local fz_verify_ssa_and_ranks(m: FzirModule) -> FzVerifyScan {
-  empty: Vec(int) = [];
+  empty_fb: Vec(int) = [];
+  n = m.ops.len;
   st = loop i {
-    while i < m.ops.len;
+    while i < n;
     initial .ok = true;
     initial .has_vt = false;
     initial .edges = 0;
-    initial .tys = empty;
-    initial .u = empty;
+    initial .tys = for _ in 0..<n { 0 };
+    initial .u = for _ in 0..<n { 0 };
     op = fz_get(m.ops, i, -1);
     a = fz_get(m.arg_a, i, -1);
     b = fz_get(m.arg_b, i, -1);
@@ -200,8 +186,20 @@ local fz_verify_ssa_and_ranks(m: FzirModule) -> FzVerifyScan {
     ok' = ok && fz_step_ok(m, tys, i, op, a, b);
     has_vt' = has_vt || op is int[5..=6, 9];
     edges' = edges + fz_edge_cnt(op);
-    tys' = tys.push(fz_out_ty(op, fz_get(tys, ti, 0), m.ret_ty));
-    u' = fz_bump_op(u.push(0), op, a, b, ti, fi);
+    out_t = fz_out_ty(op, fz_get(tys, ti, 0), m.ret_ty);
+    tys' = tys.set(i, out_t) else #outOfBounds -> empty_fb;
+    do_a = op is int[2..=9, 11..=12] && a >= 0 && a <= i;
+    na = if do_a then fz_get(u, a, 0) + 1 else 0;
+    u1 = if do_a then (u.set(a, na) else #outOfBounds -> empty_fb) else u;
+    do_b = op is int[2..=8] && b >= 0 && b <= i;
+    nb = if do_b then fz_get(u1, b, 0) + 1 else 0;
+    u2 = if do_b then (u1.set(b, nb) else #outOfBounds -> empty_fb) else u1;
+    do_ti = op == 9 && b >= 0 && ti >= 0 && ti <= i;
+    nti = if do_ti then fz_get(u2, ti, 0) + 1 else 0;
+    u3 = if do_ti then (u2.set(ti, nti) else #outOfBounds -> empty_fb) else u2;
+    do_fi = op == 9 && b >= 0 && fi >= 0 && fi <= i;
+    nfi = if do_fi then fz_get(u3, fi, 0) + 1 else 0;
+    u' = if do_fi then (u3.set(fi, nfi) else #outOfBounds -> empty_fb) else u3;
   };
   FzVerifyScan(ok: st.ok, has_vt: st.has_vt, ssa_edges: st.edges, derived_dups: fz_count_dups(st.u))
 }

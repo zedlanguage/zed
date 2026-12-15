@@ -176,7 +176,7 @@ pub(super) fn is_pure_hof_combinator(name: &str) -> bool {
 /// Direct external effects of calling a prelude/unresolved built-in function,
 /// distinguishing `orderIndependentRead` vs `readsOrderDependentExternal` and
 /// `#keypath` stream writes vs general external writes (`design/03-06 §6.1`).
-pub(super) fn builtin_call_effect_detail(name: &str) -> DirectEffectDetail {
+pub(crate) fn builtin_call_effect_detail(name: &str) -> DirectEffectDetail {
     if is_builtin_write_sink_name(name) {
         return if is_keypath_builtin_write_name(name) {
             DirectEffectDetail::WRITES_KEYPATH
@@ -185,19 +185,21 @@ pub(super) fn builtin_call_effect_detail(name: &str) -> DirectEffectDetail {
         };
     }
     match name {
-        "randomBytes" | "rand" | "random" | "envVar" | "getEnv" | "store_get" | "store_txn_get" => {
-            DirectEffectDetail::READS_ORDER_INDEP
-        }
+        "randomBytes" | "rand" | "random" | "osEntropy" | "envVar" | "getEnv" | "store_get"
+        | "store_txn_get" => DirectEffectDetail::READS_ORDER_INDEP,
         "now" | "wallTime" | "clockNow" | "systemZone" | "clock" | "monoTime" | "instant"
-        | "readFile" | "readBytes" | "readFileBytes" | "fileExists" | "readDir" | "readLine"
-        | "readStdinBytes" | "storeRead" | "storeGet" | "storeGen" | "heap_alloc_bytes"
-        | "heap_live_objects" => DirectEffectDetail::READS_ORDER_DEP,
-        "spawn" | "run" | "runProc" | "connect" | "listen" | "netTcpListen" | "netTcpConnect"
-        | "netTcpAccept" | "netTcpRecv" | "netTcpRecvBytes" | "netLocalAddr" | "netUdpBind"
-        | "netUdpRecvFrom" | "storeNew" | "storeNewGen" | "storeBegin" | "policyTimeout"
-        | "policyRetry" | "policyHedge" | "policyBreakerNew" | "policyBreakerCall"
-        | "policyRateNew" | "policyRateAllow" | "policyBoundNew" | "policyBoundPush"
-        | "policyBoundPop" | "pmu_open" | "pmu_start" | "pmu_stop_read" | "pmu_close" => {
+        | "osMonotonicTime" | "readFile" | "readBytes" | "readFileBytes" | "fileExists"
+        | "readDir" | "readLine" | "readStdinBytes" | "readPort" | "recv" | "storeRead"
+        | "storeGet" | "storeGen" | "heap_alloc_bytes" | "heap_live_objects" => {
+            DirectEffectDetail::READS_ORDER_DEP
+        }
+        "spawn" | "run" | "runProc" | "osSpawn" | "osWrite" | "sleep" | "writePort" | "send"
+        | "connect" | "listen" | "netTcpListen" | "netTcpConnect" | "netTcpAccept"
+        | "netTcpRecv" | "netTcpRecvBytes" | "netLocalAddr" | "netUdpBind" | "netUdpRecvFrom"
+        | "storeNew" | "storeNewGen" | "storeBegin" | "policyTimeout" | "policyRetry"
+        | "policyHedge" | "policyBreakerNew" | "policyBreakerCall" | "policyRateNew"
+        | "policyRateAllow" | "policyBoundNew" | "policyBoundPush" | "policyBoundPop"
+        | "pmu_open" | "pmu_start" | "pmu_stop_read" | "pmu_close" => {
             DirectEffectDetail::READ_WRITE
         }
         _ => DirectEffectDetail::PURE,

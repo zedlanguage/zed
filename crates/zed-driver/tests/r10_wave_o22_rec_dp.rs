@@ -385,7 +385,7 @@ fn assert_scaling_negative_controls() -> TestRes {
             let mut s = 0u64;
             for i in 0..n {
                 for j in 0..n {
-                    s = s.wrapping_add((i * j) as u64);
+                    s = s.wrapping_add(black_box((i * j) as u64));
                 }
             }
             black_box(s);
