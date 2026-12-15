@@ -99,12 +99,10 @@ union_recv(c: bool, z: ZSet(int, int)) -> int =
 any_and_never_entries(
   z: ZSet(int, int),
   s: [ZSet(int, int)],
-  e: any,
   nv: never,
 ) -> ZSet(int, int) = {
   _d = delay(s, nv);
-  z1 = zset_insert(z, e);
-  zset_insert(z1, nv)
+  zset_insert(z, nv)
 };
 
 dynamic_and_bigint_params(
@@ -137,6 +135,7 @@ dynamic_and_bigint_params(
 #[test]
 fn stream_ops_all_error_arity_type_and_domain_guards() {
     let bad_cases = [
+        "f(z: ZSet(int, int), e: any) -> ZSet(int, int) = zset_insert(z, e);",
         "f() = (42).zset_count();",
         "f() = (42).delay(1);",
         "f() = zset.bogus();",
@@ -284,7 +283,7 @@ rich_ast_callees(xs: [int], n: int[0..=10]) -> int = {
   _st = { 1, 2 };
   _mp = { 1 -> 2 };
   _s = "n=${n}";
-  _rg = 0..n;
+  _rg = 0 .. n;
   _ys = for x in xs where x > 0 { x + 1 };
   m = match n {
     k where k > 0 -> k,
