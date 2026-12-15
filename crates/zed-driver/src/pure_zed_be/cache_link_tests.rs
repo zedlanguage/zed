@@ -440,3 +440,58 @@ fn pure_zed_cache_lifecycle_link_and_clib_edges() {
         .is_ok()
     );
 }
+
+#[test]
+fn link_main_args_and_clib_with_shim_undef() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDirGuard::new("pz_clib_shim")?;
+    let ma_c = tmp.dir.join("ma.c");
+    let ma_o = tmp.dir.join("ma.o");
+    fs::write(
+        &ma_c,
+        "#include <stdint.h>\nint64_t zed_main(int64_t m) { return m; }\n",
+    )?;
+    let st = Command::new("cc")
+        .args(["-c", "-O2", "-fPIC"])
+        .arg(&ma_c)
+        .arg("-o")
+        .arg(&ma_o)
+        .status()?;
+    assert!(st.success());
+    let obj_undef = PureZedObjectOutput {
+        bytes: fs::read(&ma_o)?,
+        arch: PureZedArch::X86_64,
+        format: PureZedObjectFormat::Elf64,
+        compiler_bin: None,
+        compiler_origin: None,
+        defined_symbols: vec!["zed_main".to_owned()],
+        undefined_symbols: vec!["s1_init_argv".to_owned()],
+        text_bytes: 16,
+        rodata_bytes: 0,
+    };
+    let compiler = PureZedCompilerInfo {
+        compiler_bin: PathBuf::from("/bin/true"),
+        origin: PureZedCompilerOrigin::EnvOverride,
+        fingerprint: "cov".to_owned(),
+        rt_shim_path: None,
+    };
+    let cfg = PureZedConfig {
+        strip: false,
+        linker: LinkerKind::SystemDriver,
+        ..PureZedConfig::default()
+    };
+    let exe = link::link_pure_zed_executable(
+        &obj_undef,
+        PureZedEntryAbi::MainArgsExit,
+        &tmp.dir.join("ma_exe"),
+        &compiler,
+        &cfg,
+    )?;
+    assert!(exe.size_bytes > 0);
+    let lib_a =
+        link::build_c_library_artifact(&obj_undef, &tmp.dir.join("libma.a"), &compiler, &cfg)?;
+    assert!(lib_a.size_bytes > 0);
+    let lib_so =
+        link::build_c_library_artifact(&obj_undef, &tmp.dir.join("libma.so"), &compiler, &cfg)?;
+    assert!(lib_so.size_bytes > 0);
+    Ok(())
+}

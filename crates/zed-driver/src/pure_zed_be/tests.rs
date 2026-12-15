@@ -5,7 +5,8 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use zed_codegen::{AotOutputMode, LinkerKind};
 use zed_diag::TargetBlockerStage;
@@ -15,9 +16,12 @@ use crate::agent_targets::{
     find_target_spec, validate_spec_pair, validate_target_with_toolchain,
 };
 use crate::oracle::TempDirGuard;
+use crate::pure_zed_be::private_dir::seed_verified_cached_binary_io;
 use crate::pure_zed_be::{
-    PureZedArch, PureZedBeError, PureZedCompilerInfo, PureZedCompilerOrigin, PureZedConfig,
-    PureZedEntryAbi, PureZedObjectFormat, PureZedObjectOutput, arm64, build_pure_zed_c_library,
+    ENV_PURE_BE_ROOT_ALIAS, ENV_PURE_ZED_ALLOW_CWD_ROOT, ENV_PURE_ZED_BACKEND_BIN,
+    ENV_PURE_ZED_CACHE_DIR, ENV_PURE_ZED_ROOT, ENV_PURE_ZED_RT_SHIM, PureZedArch, PureZedBeError,
+    PureZedCompilerInfo, PureZedCompilerOrigin, PureZedConfig, PureZedEntryAbi,
+    PureZedObjectFormat, PureZedObjectOutput, arm64, build_pure_zed_c_library,
     build_pure_zed_native_aot, cache, check_pure_zed_entry_frontend,
     compute_pure_zed_compiler_fingerprint, discover_or_build_pure_zed_compiler,
     discover_pure_zed_root, emit_pure_zed_object, link,
@@ -355,4 +359,141 @@ fn pure_zed_frontend_abi_harness_and_validators_cover_all_branches() {
         ),
         Err(PureZedBeError::MissingEntry)
     ));
+}
+
+const PZ_ENV_CHILD_MODE: &str = "ZED_PZ_CACHE_LINK_CHILD_MODE";
+
+fn run_pz_env_child(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = PureZedConfig::default();
+    match mode {
+        "root_and_discover" => {
+            let root = discover_pure_zed_root()?;
+            assert!(root.join("zed/selfhost/stage1_driver/main.zed").is_file());
+            assert!(cache::resolve_and_ensure_cache_dir(&cfg)?.is_dir());
+            let info = discover_or_build_pure_zed_compiler(&cfg)?;
+            assert_eq!(info.origin, PureZedCompilerOrigin::CachedStage1);
+            let stub_obj = PureZedObjectOutput {
+                bytes: vec![0x7f, b'E', b'L', b'F'],
+                arch: PureZedArch::X86_64,
+                format: PureZedObjectFormat::Elf64,
+                compiler_bin: None,
+                compiler_origin: None,
+                defined_symbols: vec!["zed_main".to_owned()],
+                undefined_symbols: Vec::new(),
+                text_bytes: 0,
+                rodata_bytes: 0,
+            };
+            let out =
+                link::build_c_library_artifact(&stub_obj, Path::new("bare_clib.o"), &info, &cfg)?;
+            assert_eq!(out.size_bytes, 4);
+        }
+        "alias_and_bin_override" => {
+            let root = discover_pure_zed_root()?;
+            assert!(root.join("zed/backend/x64_full/elf64.zed").is_file());
+            let info = discover_or_build_pure_zed_compiler(&cfg)?;
+            assert_eq!(info.origin, PureZedCompilerOrigin::EnvOverride);
+            assert!(info.rt_shim_path.is_some());
+        }
+        "blocked_env_fallbacks" => {
+            assert!(discover_or_build_pure_zed_compiler(&cfg).is_err());
+            let fb = cache::resolve_cache_dir_with(&cfg, None);
+            assert!(fb.ends_with("zed-pure-be-cache"));
+            assert!(cache::resolve_and_ensure_cache_dir(&cfg).is_err());
+            let ov = cache::resolve_explicit_override_with(std::env::current_exe()?, None)?;
+            assert!(ov.rt_shim_path.is_none());
+        }
+        other => return Err(format!("unknown child mode `{other}`").into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn pure_zed_cache_and_link_env_subproc() -> Result<(), Box<dyn std::error::Error>> {
+    if let Ok(mode) = std::env::var(PZ_ENV_CHILD_MODE) {
+        return run_pz_env_child(&mode);
+    }
+    let tmp = TempDirGuard::new("pz_env_sub")?;
+    let (work_dir, mini_root) = (tmp.dir.join("work"), tmp.dir.join("mini_root"));
+    fs::create_dir_all(&work_dir)?;
+    for pkg in ["span", "intern", "hash", "ds", "syntax", "stage1_driver"] {
+        fs::create_dir_all(mini_root.join("zed/selfhost").join(pkg))?;
+    }
+    fs::create_dir_all(mini_root.join("zed/backend/x64_full"))?;
+    fs::create_dir_all(mini_root.join("zed/backend/arm64_full"))?;
+    for (rel, body) in [
+        ("zed/selfhost/stage1_driver/zed.manifest", "version = \"0.1.0\";\n"),
+        ("zed/selfhost/stage1_driver/rt_shim.c", "/* shim */\n"),
+        ("zed/selfhost/stage1_driver/main.zed", "main() -> int = 0;\n"),
+        ("zed/backend/x64_full/elf64.zed", "x64() -> int = 1;\n"),
+        ("zed/backend/arm64_full/suite.zed", "arm() -> int = 1;\n"),
+    ] {
+        fs::write(mini_root.join(rel), body)?;
+    }
+
+    let exe = std::env::current_exe()?;
+    let fp = compute_pure_zed_compiler_fingerprint(&mini_root)?;
+    let seeded_cache = tmp.dir.join("seeded_cache");
+    let s1_seed = seeded_cache.join(format!("stage1-{}", &fp[..16]));
+    seed_verified_cached_binary_io(&exe, &s1_seed)?;
+    let (blocker, shim_file) = (tmp.dir.join("blocker_file"), tmp.dir.join("custom_shim.c"));
+    fs::write(&blocker, b"not-a-dir")?;
+    fs::write(&shim_file, "/* custom */\n")?;
+
+    let spawn = |mode: &str, envs: &[(&str, &OsStr)]| -> Result<(), Box<dyn std::error::Error>> {
+        let mut cmd = Command::new(&exe);
+        cmd.arg("pure_zed_cache_and_link_env_subproc")
+            .current_dir(&work_dir)
+            .env(PZ_ENV_CHILD_MODE, mode);
+        for key in [
+            ENV_PURE_ZED_ROOT,
+            ENV_PURE_BE_ROOT_ALIAS,
+            ENV_PURE_ZED_ALLOW_CWD_ROOT,
+            ENV_PURE_ZED_BACKEND_BIN,
+            ENV_PURE_ZED_CACHE_DIR,
+            ENV_PURE_ZED_RT_SHIM,
+        ] {
+            cmd.env_remove(key);
+        }
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output()?;
+        let so = String::from_utf8_lossy(&out.stdout);
+        let se = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && so.contains("1 passed"),
+            "child `{mode}`:\n{so}\n{se}"
+        );
+        Ok(())
+    };
+
+    spawn(
+        "root_and_discover",
+        &[
+            (ENV_PURE_ZED_ROOT, mini_root.as_os_str()),
+            (ENV_PURE_ZED_ALLOW_CWD_ROOT, OsStr::new("1")),
+            (ENV_PURE_ZED_CACHE_DIR, seeded_cache.as_os_str()),
+        ],
+    )?;
+    spawn(
+        "alias_and_bin_override",
+        &[
+            (ENV_PURE_ZED_ROOT, OsStr::new("")),
+            (ENV_PURE_BE_ROOT_ALIAS, mini_root.as_os_str()),
+            (ENV_PURE_ZED_ALLOW_CWD_ROOT, OsStr::new("0")),
+            (ENV_PURE_ZED_BACKEND_BIN, exe.as_os_str()),
+            (ENV_PURE_ZED_RT_SHIM, shim_file.as_os_str()),
+        ],
+    )?;
+    spawn(
+        "blocked_env_fallbacks",
+        &[
+            (ENV_PURE_ZED_ROOT, blocker.as_os_str()),
+            ("XDG_RUNTIME_DIR", blocker.as_os_str()),
+            ("XDG_CACHE_HOME", blocker.as_os_str()),
+            ("HOME", blocker.as_os_str()),
+            ("TMPDIR", blocker.as_os_str()),
+        ],
+    )?;
+    Ok(())
 }
