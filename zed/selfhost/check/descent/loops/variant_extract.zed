@@ -65,7 +65,7 @@ local expr_has_non_int_literal(ast: AstArena, root: ExprId) -> bool = loop {
         work' = rest.push(b.rhs).push(b.lhs);
       },
       #block(bl) -> {
-        work' = if bl.stmts.len == 0 && bl.tail is not #none then rest.push(bl.tail) else rest;
+        work' = if bl.stmts.len == 0 { match bl.tail { #none -> rest, t -> rest.push(t) } } else { rest };
       },
       _ -> {
         work' = rest;

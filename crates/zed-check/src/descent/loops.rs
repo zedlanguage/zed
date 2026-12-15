@@ -134,11 +134,10 @@ fn expr_has_non_int_literal(ast: &AstArena, root: ExprId) -> bool {
                 work.push(*lhs);
                 work.push(*rhs);
             }
-            Some(Expr::Block { stmts, tail }) if stmts.is_empty() => {
-                if let Some(t) = tail {
-                    work.push(*t);
-                }
-            }
+            Some(Expr::Block {
+                stmts,
+                tail: Some(t),
+            }) if stmts.is_empty() => work.push(*t),
             _ => {}
         }
     }
