@@ -11,8 +11,9 @@ use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
 
 const NICHE_LEFT_OFF: i32 = 8;
 const NICHE_RIGHT_OFF: i32 = 16;
-const RC_ATOMIC_BIT: i64 = 1_i64 << 63;
 const RC_SATURATE_LIMIT: i64 = (1_i64 << 62) - 1;
+const RC_INC_FAST_BOUND: i64 = RC_SATURATE_LIMIT - 1;
+const RC_DEC_FAST_BOUND: i64 = RC_SATURATE_LIMIT - 2;
 
 /// Encodes a compile-time bare atom ID into a 64-bit niched value (`0` for `sentinel`,
 /// `((atom_id as i64) << 3) | 1` for any other atom such as `#stack_overflow`).
@@ -139,15 +140,12 @@ pub(crate) fn emit_niched_pair_inc_rc<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M
     fl.builder.seal_block(inc_blk);
     let mem = MachMemFlags::trusted();
     let rc = fl.builder.ins().load(types::I64, mem, raw, 0);
-    let is_atomic = fl.builder.ins().band_imm_u(rc, RC_ATOMIC_BIT);
-    let is_local = fl.builder.ins().icmp_imm_s(IntCC::Equal, is_atomic, 0);
-    let under_cap = fl
+    // Single unsigned range check: `1 <= rc < RC_SATURATE_LIMIT` (excludes 0 and atomic bit).
+    let rc_m1 = fl.builder.ins().iadd_imm_s(rc, -1);
+    let ok = fl
         .builder
         .ins()
-        .icmp_imm_u(IntCC::UnsignedLessThan, rc, RC_SATURATE_LIMIT);
-    let rc_live = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, rc, 0);
-    let ok0 = fl.builder.ins().band(is_local, under_cap);
-    let ok = fl.builder.ins().band(ok0, rc_live);
+        .icmp_imm_u(IntCC::UnsignedLessThan, rc_m1, RC_INC_FAST_BOUND);
     fl.builder.ins().brif(ok, store_blk, &[], done_blk, &[]);
 
     fl.builder.switch_to_block(store_blk);
@@ -185,14 +183,11 @@ pub(crate) fn emit_niched_pair_dec_rc_raw<M: Module>(
     builder.seal_block(check_blk);
     let mem = MachMemFlags::trusted();
     let rc = builder.ins().load(types::I64, mem, raw, 0);
-    let is_atomic = builder.ins().band_imm_u(rc, RC_ATOMIC_BIT);
-    let is_local = builder.ins().icmp_imm_s(IntCC::Equal, is_atomic, 0);
-    let gt_one = builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, rc, 1);
-    let under_cap = builder
+    // Single unsigned range check: `2 <= rc < RC_SATURATE_LIMIT` (excludes 0, 1, and atomic bit).
+    let rc_m2 = builder.ins().iadd_imm_s(rc, -2);
+    let fast_ok = builder
         .ins()
-        .icmp_imm_u(IntCC::UnsignedLessThan, rc, RC_SATURATE_LIMIT);
-    let ok0 = builder.ins().band(is_local, gt_one);
-    let fast_ok = builder.ins().band(ok0, under_cap);
+        .icmp_imm_u(IntCC::UnsignedLessThan, rc_m2, RC_DEC_FAST_BOUND);
     builder.ins().brif(fast_ok, fast_blk, &[], drop_blk, &[]);
 
     builder.switch_to_block(fast_blk);

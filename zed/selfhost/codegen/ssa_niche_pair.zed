@@ -25,3 +25,24 @@ niched_ptr_op_is_zero_rc(spec: NichedPtrLowerSpec) -> bool = match spec.op {
   #tupleGet -> spec.borrowed,
   _ -> false,
 };
+
+/// Upper exclusive bound for inline fast-path `NichedPtr` refcount increment (`1 <= rc < saturate`).
+RC_NICHE_SATURATE_LIMIT = 4611686018427387903;
+
+/// Returns `true` iff [rc] is eligible for single-instruction inline `NichedPtr` increment.
+///
+/// ## Params
+/// - [rc]: Loaded 64-bit `NichedPairNode` refcount word.
+///
+/// ## Returns
+/// `true` iff `1 <= rc < RC_NICHE_SATURATE_LIMIT`.
+niched_rc_fast_inc_eligible(rc: int) -> bool = rc >= 1 && rc < RC_NICHE_SATURATE_LIMIT;
+
+/// Returns `true` iff [rc] is eligible for single-instruction inline `NichedPtr` decrement.
+///
+/// ## Params
+/// - [rc]: Loaded 64-bit `NichedPairNode` refcount word.
+///
+/// ## Returns
+/// `true` iff `2 <= rc < RC_NICHE_SATURATE_LIMIT`.
+niched_rc_fast_dec_eligible(rc: int) -> bool = rc >= 2 && rc < RC_NICHE_SATURATE_LIMIT;
