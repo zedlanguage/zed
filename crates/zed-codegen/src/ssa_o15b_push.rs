@@ -88,7 +88,7 @@ pub(crate) fn setup_prealloc_fast_pushes<M: Module>(
             continue;
         };
         let kind = classify_flat_kind(zir, fl.mctx.opt, pvid, elem_vid);
-        if !seed_elems.is_empty() {
+        if !seed_elems.is_empty() && !fl.mctx.ext.pingpong.is_claimed(body, idx) {
             prealloc_seeded_array(fl, idx, kind, &seed_elems, trips, init_vals);
         }
         let want_tag = match kind {

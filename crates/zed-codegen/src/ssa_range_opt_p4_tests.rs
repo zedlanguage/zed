@@ -46,6 +46,7 @@ fn with_fl_ctx(
     fctx.func.signature = make_sig(&clif, &[types::I64], &[types::I64]);
     let mut mctx = LowerModuleCtx {
         wavefront_2d_families: Default::default(),
+        ct_rc_scopes: crate::ssa_flat_mut::CtRcScopeIndex::default(),
         zir,
         rc: &rc,
         opt: &opt,

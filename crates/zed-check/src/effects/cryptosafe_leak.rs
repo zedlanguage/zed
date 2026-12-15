@@ -149,7 +149,17 @@ pub(super) fn record_expr_crypto_sites(
         }
         Expr::For { gens, .. } => {
             for g in gens {
-                record_bind_secret(ctx, &g.binders, None, g.iter, None, Some(g.span), &[], scan);
+                record_bind_secret(
+                    ctx,
+                    &g.binders,
+                    None,
+                    g.iter,
+                    None,
+                    Some(g.span),
+                    &[],
+                    None,
+                    scan,
+                );
             }
         }
         Expr::Remap(r) => record_remap_secret(ctx, r, scan),

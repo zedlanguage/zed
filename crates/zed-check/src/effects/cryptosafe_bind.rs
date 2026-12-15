@@ -13,7 +13,7 @@ use zed_syntax::ast::{
     TypeId as AstTypeId,
 };
 
-use super::cryptosafe::{CryptoCtx, CryptoScan, or_secret_def};
+use super::cryptosafe::{CryptoCtx, CryptoScan, PrimedBind, or_secret_def};
 use super::facts::push_ast_type_children;
 
 /// Allocates or looks up the bitmask (`1 << k`, `k <= 61`) for a taint/secret label.
@@ -93,7 +93,7 @@ pub(super) fn scan_params_crypto(
     cs_mask: u64,
     is_lambda: bool,
     scan: &mut CryptoScan,
-    expr_work: &mut Vec<(ExprId, u64, Vec<ExprId>)>,
+    expr_work: &mut Vec<(ExprId, u64, Vec<ExprId>, Option<ExprId>)>,
 ) -> Vec<(SymId, Option<DefId>)> {
     let mut out = Vec::with_capacity(params.len());
     for p in params {
@@ -110,7 +110,7 @@ pub(super) fn scan_params_crypto(
             }
         }
         if let Some(d) = p.default {
-            expr_work.push((d, cs_mask, Vec::new()));
+            expr_work.push((d, cs_mask, Vec::new(), None));
         }
         out.push((p.name, pdef));
     }
@@ -119,7 +119,7 @@ pub(super) fn scan_params_crypto(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "binding recorder handles declared types, lambda aliases, and primed loop-state updates"
+    reason = "binding recorder handles declared types, lambda aliases, and loop-scoped primed updates"
 )]
 pub(super) fn record_bind_secret(
     ctx: &CryptoCtx<'_>,
@@ -129,6 +129,7 @@ pub(super) fn record_bind_secret(
     decl_def: Option<DefId>,
     span: Option<Span>,
     pc_guards: &[ExprId],
+    loop_id: Option<ExprId>,
     scan: &mut CryptoScan,
 ) {
     let type_mask = ty.map_or(0, |tid| ast_type_secret_mask(ctx, tid, scan));
@@ -153,7 +154,7 @@ pub(super) fn record_bind_secret(
             }
             scan.bind_rhss.push((def_id, value));
         }
-        link_primed_loop_sym(ctx, sym, type_mask, &[value], pc_guards, scan);
+        link_primed_loop_sym(ctx, sym, type_mask, &[value], pc_guards, loop_id, scan);
     }
 }
 
@@ -162,6 +163,7 @@ pub(super) fn record_push_secret(
     target: &PushTarget,
     value: ExprId,
     pc_guards: &[ExprId],
+    loop_id: Option<ExprId>,
     scan: &mut CryptoScan,
 ) {
     let Some(&sym) = target.path.first() else {
@@ -170,7 +172,7 @@ pub(super) fn record_push_secret(
     let mut sources = Vec::with_capacity(1 + target.keys.len());
     sources.push(value);
     sources.extend(target.keys.iter().copied());
-    link_primed_loop_sym(ctx, sym, 0, &sources, pc_guards, scan);
+    link_primed_loop_sym(ctx, sym, 0, &sources, pc_guards, loop_id, scan);
 }
 
 fn link_primed_loop_sym(
@@ -179,25 +181,29 @@ fn link_primed_loop_sym(
     type_mask: u64,
     sources: &[ExprId],
     pc_guards: &[ExprId],
+    loop_id: Option<ExprId>,
     scan: &mut CryptoScan,
 ) {
-    let Some(base) = ctx.interner.resolve(sym).and_then(|r| r.strip_suffix('\'')) else {
+    let Some(lid) = loop_id else {
         return;
     };
-    let Some(defs) = scan.loop_defs_by_name.get(base).cloned() else {
+    let Some(base_sym) = ctx
+        .interner
+        .resolve(sym)
+        .and_then(|r| r.strip_suffix('\''))
+        .and_then(|b| ctx.interner.get(b))
+    else {
         return;
     };
-    for d in defs {
-        if type_mask != 0 {
-            or_secret_def(scan, d, type_mask);
-        }
-        for &src in sources {
-            scan.bind_rhss.push((d, src));
-        }
-        for &g in pc_guards {
-            scan.bind_rhss.push((d, g));
-        }
-    }
+    let mut all_sources = Vec::with_capacity(sources.len() + pc_guards.len());
+    all_sources.extend_from_slice(sources);
+    all_sources.extend_from_slice(pc_guards);
+    scan.primed_binds.push(PrimedBind {
+        loop_id: lid,
+        base_sym,
+        type_mask,
+        sources: all_sources,
+    });
 }
 
 fn peel_lambda_expr(ast: &AstArena, mut eid: ExprId) -> Option<ExprId> {
@@ -242,6 +248,7 @@ pub(super) fn record_init_secret(
     target: &InitTarget,
     value: ExprId,
     span: Option<Span>,
+    loop_id: Option<ExprId>,
     scan: &mut CryptoScan,
 ) {
     let Some(sp) = span else {
@@ -264,11 +271,8 @@ pub(super) fn record_init_secret(
     for &sym in syms {
         if let Some(def_id) = ctx.env.binder_def(sym, sp) {
             scan.loop_defs.insert(def_id);
-            if let Some(name) = ctx.interner.resolve(sym) {
-                scan.loop_defs_by_name
-                    .entry(name.to_owned())
-                    .or_default()
-                    .push(def_id);
+            if let Some(lid) = loop_id {
+                scan.init_defs_by_loop.insert((lid, sym), def_id);
             }
             scan.bind_rhss.push((def_id, value));
         }
@@ -436,7 +440,7 @@ pub(super) fn scan_callable_decl_crypto(
     body: ExprId,
     cs_mask: u64,
     scan: &mut CryptoScan,
-    expr_work: &mut Vec<(ExprId, u64, Vec<ExprId>)>,
+    expr_work: &mut Vec<(ExprId, u64, Vec<ExprId>, Option<ExprId>)>,
 ) {
     if let Some(rt) = ret_ty {
         let sm = ast_type_secret_mask(ctx, rt, scan);
@@ -458,5 +462,5 @@ pub(super) fn scan_callable_decl_crypto(
             },
         );
     }
-    expr_work.push((body, cs_mask, Vec::new()));
+    expr_work.push((body, cs_mask, Vec::new(), None));
 }
