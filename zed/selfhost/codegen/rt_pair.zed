@@ -1,0 +1,25 @@
+//! Pure C-ABI runtime shims for compact 24-byte `NichedPairNode` allocation, access, and RC.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_pair.rs
+
+/// Byte size of a compact heap-allocated `NichedPairNode` (`24` bytes: header + 2 fields).
+NICHED_PAIR_NODE_BYTES: int = 24;
+
+/// Byte offset of the left child pointer inside `NichedPairNode`.
+NICHED_PAIR_LEFT_OFF: int = 8;
+
+/// Byte offset of the right child pointer inside `NichedPairNode`.
+NICHED_PAIR_RIGHT_OFF: int = 16;
+
+/// Returns the byte offset for child slot [idx] (`0` or `1`) in a 24-byte `NichedPairNode`, or `-1`.
+///
+/// ## Params
+/// - [idx]: Tuple child index (`0` for left, `1` for right).
+///
+/// ## Returns
+/// Byte offset (`8` or `16`), or `-1` when out of range.
+niched_pair_field_offset(idx: int) -> int = match idx {
+  0 -> NICHED_PAIR_LEFT_OFF,
+  1 -> NICHED_PAIR_RIGHT_OFF,
+  _ -> -1,
+};

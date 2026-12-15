@@ -1,0 +1,22 @@
+//! Uniform 6-register C-ABI JIT kernel invocation bridge shared by SIMD and wavefront launchers.
+//!
+//! Mirrors: crates/zed-codegen/src/jit_entry6.rs
+
+/// Descriptor for a 6-argument C-ABI JIT kernel entry point (`JitEntry6Spec`).
+///
+/// ## Fields
+/// - [arg_count]: Number of machine-word arguments passed in registers (must be `6`).
+/// - [ptr_is_valid]: `true` when the compiled entry pointer is non-null.
+struct JitEntry6Spec { arg_count: int, ptr_is_valid: bool }
+
+/// Returns the fixed register-argument arity of the uniform C-ABI kernel bridge (`6`).
+jit_entry6_arity() -> int = 6;
+
+/// Validates that [spec] matches the 6-argument C-ABI entry contract.
+///
+/// ## Params
+/// - [spec]: Candidate [JitEntry6Spec].
+///
+/// ## Returns
+/// `true` iff [spec] has arity `6` and a non-null entry pointer.
+jit_entry6_is_valid(spec: JitEntry6Spec) -> bool = spec.arg_count == 6 && spec.ptr_is_valid;

@@ -1,0 +1,27 @@
+//! Native Cranelift 128-bit SIMD (`I64X2`/`I32X4`) SSA IR builders for counted loop kernels.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_loop_vec_par_ir.rs
+
+/// Strip-mining schedule for a 128-bit SIMD loop kernel (`SimdStripPlan`).
+///
+/// ## Fields
+/// - [total_iters]: Total scalar iterations of the loop.
+/// - [lanes]: SIMD lane count (`2` or `4`).
+/// - [vec_iters]: Number of full vector iterations (`total_iters div lanes`).
+/// - [tail_iters]: Number of scalar epilogue iterations (`total_iters - vec_iters * lanes`).
+struct SimdStripPlan { total_iters: int, lanes: int, vec_iters: int, tail_iters: int }
+
+/// Computes the deterministic vector + scalar epilogue strip plan for [total_iters] and [lanes].
+///
+/// ## Params
+/// - [total_iters]: Non-negative iteration count.
+/// - [lanes]: Positive SIMD lane count (`2` or `4`).
+///
+/// ## Returns
+/// [SimdStripPlan] with exact `vec_iters * lanes + tail_iters == total_iters`.
+plan_simd_strip(total_iters: int, lanes: int) -> SimdStripPlan = if total_iters <= 0 || lanes <= 0 {
+  SimdStripPlan(total_iters: 0, lanes: 1, vec_iters: 0, tail_iters: 0)
+} else {
+  vec_iters = total_iters div lanes;
+  SimdStripPlan(total_iters:, lanes:, vec_iters:, tail_iters: total_iters - vec_iters * lanes)
+};

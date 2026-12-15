@@ -1,0 +1,31 @@
+//! Pre-indexed `O(1)` restitution-preservation guard and static in-place safety checks for leaf inlining.
+//!
+//! Mirrors: crates/zed-codegen/src/leaf_inline_restitute.rs
+
+/// Bitmask capacity for tracked formal parameters in the restitution guard (`64` bits).
+RESTITUTE_MASK_BITS: int = 64;
+
+/// Pre-indexed restitution guard state for one caller-callee pair (`LeafRestituteGuard`).
+///
+/// ## Fields
+/// - [parent_param_count]: Number of formal parameters on the caller function.
+/// - [callee_param_count]: Number of formal parameters on the leaf callee.
+/// - [has_guarded_drop]: `true` when the callee carries a guarded or unhandled drop.
+/// - [forwards_owned_param]: `true` when an owned caller parameter is forwarded into the callee.
+struct LeafRestituteGuard {
+  parent_param_count: int,
+  callee_param_count: int,
+  has_guarded_drop: bool,
+  forwards_owned_param: bool,
+}
+
+/// Returns `true` when [g] preserves all Perceus restitution bitmask invariants after leaf inlining.
+///
+/// ## Params
+/// - [g]: Candidate [LeafRestituteGuard].
+///
+/// ## Returns
+/// `true` iff parameter counts fit within 64 bits and no guarded drop is invalidated.
+leaf_inline_preserves_restitution(g: LeafRestituteGuard) -> bool = g.parent_param_count < RESTITUTE_MASK_BITS
+  && g.callee_param_count < RESTITUTE_MASK_BITS
+  && !(g.has_guarded_drop && g.forwards_owned_param);

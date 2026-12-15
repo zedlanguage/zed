@@ -1,0 +1,21 @@
+//! Scalar ZIR expression lowerer for declarative 2D wavefront family inner recurrence bodies.
+//!
+//! Mirrors: crates/zed-codegen/src/wavefront_tiled/extract_body.rs
+
+/// Supported scalar operators inside an extracted 2D wavefront recurrence body (`WaveBodyOp`).
+type WaveBodyOp = #add | #sub | #mul | #min | #max | #selectEq;
+
+/// Returns `true` when [op] is associative and commutative for tiled wavefront scheduling.
+///
+/// ## Params
+/// - [op]: [WaveBodyOp].
+///
+/// ## Returns
+/// `true` for `#add`, `#mul`, `#min`, and `#max`; `false` otherwise.
+wave_body_op_is_assoc_comm(op: WaveBodyOp) -> bool = match op {
+  #add -> true,
+  #mul -> true,
+  #min -> true,
+  #max -> true,
+  _ -> false,
+};

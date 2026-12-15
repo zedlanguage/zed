@@ -1,0 +1,25 @@
+//! Inline Cranelift SSA fast paths for 2-tuple slab allocation, `TupleGet`, and `AtomIs`.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_coll_pair.rs
+
+/// Maximum module function count for emitting the ultra-compact 2-tuple fast path (`32`).
+TUPLE_PAIR_FAST_MOD_CAP: int = 32;
+
+/// Descriptor for an inline 2-tuple `TupleGet` lowering site (`TuplePairGetPlan`).
+///
+/// ## Fields
+/// - [idx]: Tuple element index (`0` or `1`).
+/// - [borrowed]: `true` when Perceus proved the extracted child is borrowed (no RC inc).
+/// - [dismantle_take]: `true` when dismantling a unique tuple without RC inc.
+/// - [module_funcs]: Function count of the enclosing module.
+struct TuplePairGetPlan { idx: int, borrowed: bool, dismantle_take: bool, module_funcs: int }
+
+/// Returns `true` when [p] should emit the inline 2-tuple fast load path.
+///
+/// ## Params
+/// - [p]: Candidate [TuplePairGetPlan].
+///
+/// ## Returns
+/// `true` iff `!dismantle_take` and either borrowed or within the small-module cap.
+use_tuple_pair_inline_fast(p: TuplePairGetPlan) -> bool = !p.dismantle_take
+  && (p.borrowed || p.module_funcs <= TUPLE_PAIR_FAST_MOD_CAP);

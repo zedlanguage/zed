@@ -1,0 +1,27 @@
+//! Inline Cranelift SSA lowering for 1-register `ValRepr::NichedPtr(sentinel)` pair-tree values.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_niche_pair.rs
+
+/// Lowering mode for a `ValRepr::NichedPtr` value (`NichedPtrOpKind`).
+type NichedPtrOpKind = #atomIs | #tupleGet | #tupleMake | #boxWord | #unboxWord;
+
+/// Decision record for lowering a `NichedPtr` operation (`NichedPtrLowerSpec`).
+///
+/// ## Fields
+/// - [op]: Target [NichedPtrOpKind].
+/// - [sentinel_atom_id]: Bare sentinel atom identifier encoded as null pointer (`0`).
+/// - [borrowed]: `true` when `TupleGet` elides RC increment on the extracted child.
+struct NichedPtrLowerSpec { op: NichedPtrOpKind, sentinel_atom_id: int, borrowed: bool }
+
+/// Returns `true` when [spec] emits a zero-RC inline sequence (sentinel comparison or borrowed load).
+///
+/// ## Params
+/// - [spec]: Candidate [NichedPtrLowerSpec].
+///
+/// ## Returns
+/// `true` iff no runtime RC call is required.
+niched_ptr_op_is_zero_rc(spec: NichedPtrLowerSpec) -> bool = match spec.op {
+  #atomIs -> true,
+  #tupleGet -> spec.borrowed,
+  _ -> false,
+};

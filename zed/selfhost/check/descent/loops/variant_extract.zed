@@ -32,7 +32,7 @@ struct LoopMeta {
   variant_syms: Map(int, bool),
 }
 
-/// Checks syntactically whether [root] contains a non-integer literal (used only when [expr_types] lacks an
+/// Checks syntactically whether [root] contains a non-integer literal (used only when `expr_types` lacks an
 /// entry, such as top-level `IndexedDef` loop bodies checked in `indexed_top` after `descent`).
 local expr_has_non_int_literal(ast: AstArena, root: ExprId) -> bool = loop {
   initial work: [ExprId] = [root];
@@ -74,7 +74,7 @@ local expr_has_non_int_literal(ast: AstArena, root: ExprId) -> bool = loop {
   };
 }.found;
 
-/// Checks whether [eid] has an inhabited integer subtype in [expr_types] (or no non-integer literals when
+/// Checks whether [eid] has an inhabited integer subtype in `expr_types` (or no non-integer literals when
 /// unchecked).
 expr_is_int(
   arena: TypeArena,
