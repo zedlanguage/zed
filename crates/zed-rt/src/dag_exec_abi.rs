@@ -423,14 +423,10 @@ pub(crate) fn make_lane_ctx_shared(
     shared_budget: Option<&Arc<SharedMemBudget>>,
     tok: &CancelToken,
 ) -> RtContext {
-    let mut lane_ctx = match shared_budget {
-        Some(sb) => {
-            let mut ctx = RtContext::with_limits(stack_limit, sb.limit());
-            ctx.heap.set_shared_budget(Arc::clone(sb));
-            ctx
-        }
-        None => RtContext::new(stack_limit),
-    };
+    let mut lane_ctx = RtContext::new(stack_limit);
+    if let Some(sb) = shared_budget {
+        lane_ctx.heap.set_shared_budget(Arc::clone(sb));
+    }
     let _ = lane_ctx.set_cancel_token(Some(tok.clone()));
     lane_ctx
 }

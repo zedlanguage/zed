@@ -226,7 +226,7 @@ unsafe extern "C" fn lane_hold_shared_at_barriers(
     reason = "testing C-ABI ParFork and RtHeap retire backpressure"
 )]
 fn heap_wiring_shared_budget_retire_relief_and_local_post_drain_oom() -> TestRes {
-    let mut local = RtHeap::with_memory_limit(1_000);
+    let mut local = RtHeap::with_memory_limit(1_200);
     local.set_retire_quantum(1);
     let live_keep = local.alloc_bytes(&[0xAAu8; 500])?;
     let retired = build_chain(&mut local, 8)?;
@@ -234,7 +234,7 @@ fn heap_wiring_shared_budget_retire_relief_and_local_post_drain_oom() -> TestRes
     unsafe { local.dec_rc(retired)? };
     assert!(local.retire_pending() > 0);
     assert!(matches!(
-        local.alloc_bytes(&[0xBBu8; 600]),
+        local.alloc_bytes(&[0xBBu8; 800]),
         Err(RtError::OutOfMemory { .. })
     ));
     // SAFETY: `live_keep` belongs to `local`.

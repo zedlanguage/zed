@@ -86,8 +86,8 @@ fn memo_table_collisions_lr_generations_wraparound_and_grow_eviction() {
     let mut tbl = RtMemoTable::new(4);
     assert_eq!(tbl.slots.len(), 64);
     assert_eq!(tbl.mask, 63);
-    assert_eq!(tbl.get(0, 0), None);
-    assert_eq!(tbl.get(0, 99), None);
+    assert!(tbl.get(0, 0).is_none());
+    assert!(tbl.get(0, 99).is_none());
 
     // Out-of-bounds `bump_lr_gen` is a safe no-op; `ACTIVE_GEN - 1` wraps back to `0`.
     tbl.bump_lr_gen(99);
