@@ -137,7 +137,11 @@ fn c04_wavefront_elem_kind_mismatch_and_ex_emitters_fail_closed() {
     assert!(dump_wavefront_tiled_2d_clif(&bad_struct_plan).is_err());
 
     // Pre-declared `rt_tiled_2d_fid = Some(fid)` and incompatible-declaration fail-closed paths.
-    let isa = zed_codegen::host_isa_pic(OptLevel::Speed).expect("host isa");
+    let flags = cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder());
+    let isa = cranelift_native::builder()
+        .expect("native isa")
+        .finish(flags)
+        .expect("finish isa");
     let ob = cranelift_object::ObjectBuilder::new(
         isa,
         "wf_emit_neg",
