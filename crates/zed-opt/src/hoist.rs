@@ -16,6 +16,7 @@
 mod model;
 mod pass;
 mod region;
+pub(crate) use region::is_fallible_kind;
 
 pub use model::{
     DOM_HOIST_REPORT_V1, HoistDirective, HoistError, HoistKind, HoistOutcome, HoistPlan,

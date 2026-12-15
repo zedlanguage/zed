@@ -320,7 +320,7 @@ const fn is_total_coll_or_str_prim(op: PrimOp) -> bool {
     )
 }
 
-pub(super) const fn is_fallible_kind(kind: NodeKind) -> bool {
+pub(crate) const fn is_fallible_kind(kind: NodeKind) -> bool {
     match kind {
         NodeKind::Const(_) => false,
         NodeKind::Prim(op) => !(is_total_scalar_or_agg_prim(op) || is_total_coll_or_str_prim(op)),
