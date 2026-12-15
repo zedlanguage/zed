@@ -262,7 +262,7 @@ struct Cli { target: Utf8String | #none, device: DeviceArgs, wasi: bool, standal
 /// Mirrors `syntax_mode_flag`.
 ///
 /// ## Params
-/// - [dot_assign]: `true` for `#dotAssign`, `false` for `#legacy`.
+/// - [_dot_assign]: Legacy compatibility flag (always returns `#dotAssign`).
 ///
 /// ## Returns
 /// Corresponding `SyntaxMode`.
