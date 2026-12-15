@@ -297,3 +297,7 @@ fn emit_cond_dec_rc<M: Module>(
     fl.builder.switch_to_block(n_blk);
     fl.builder.seal_block(n_blk);
 }
+
+#[cfg(test)]
+#[path = "../pmu_sweep_cov_tests.rs"]
+mod pmu_sweep_cov_tests;
