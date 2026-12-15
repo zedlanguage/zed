@@ -4,6 +4,31 @@
 //! Performs exact Garner mixed-radix CRT reconstruction, INT8 and 2-limb Karatsuba FP8 residue dot products,
 //! Neumaier compensated `f64` summation, and cert-gated `f64` emulation.
 
+// Ozaki II CRT, Karatsuba, and scaling constants
+local OZE_POW2_STEP = 16;
+
+local OZE_POW2_STEP_F64 = 65536.0;
+
+local OZE_POW2_INV_STEP_F64 = 0.0000152587890625;
+
+local OZE_MIN_MODULUS = 2;
+
+local OZE_MAX_MODULUS_I8 = 251;
+
+local OZE_KMAX_INT8 = 65536;
+
+local OZE_KMAX_FP8 = 32768;
+
+local OZE_KARATSUBA_RADIX = 16;
+
+local OZE_KARATSUBA_RADIX_SQ = 256;
+
+local OZE_SPLIT_HI_BITS = 50;
+
+local OZE_CERT_FRAC_BITS = 20;
+
+local OZE_CERT_UNSCALE_EXP = -40;
+
 /// Safe integer array lookup with explicit `#outOfBounds` default.
 local oze_get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
@@ -15,8 +40,12 @@ local oze_pow2_f64(exp: int) -> f64 = loop {
   initial k = exp;
   initial v = 1.0;
   while k != 0;
-  dk = if k >= 16 then -16 else if k <= -16 then 16 else if k > 0 then -1 else 1;
-  fac = if k >= 16 then 65536.0 else if k <= -16 then 0.0000152587890625 else if k > 0 then 2.0 else 0.5;
+  dk = if k >= OZE_POW2_STEP { -OZE_POW2_STEP } else if k <= -OZE_POW2_STEP { OZE_POW2_STEP } else if k > 0 {
+    -1
+  } else { 1 };
+  fac = if k >= OZE_POW2_STEP { OZE_POW2_STEP_F64 } else if k <= -OZE_POW2_STEP {
+    OZE_POW2_INV_STEP_F64
+  } else if k > 0 { 2.0 } else { 0.5 };
   k' = k + dk;
   v' = v * fac;
   v'
@@ -57,7 +86,7 @@ oze_garner_reconstruct(moduli: [int], invs: [int], residues: [int]) -> int | #in
       mj = oze_get_i(moduli, j, 0);
       inv_j = oze_get_i(invs, j, 0);
       rj = oze_get_i(residues, j, 0);
-      if mj < 2 {
+      if mj < OZE_MIN_MODULUS {
         bad' = true;
       } else {
         ok = if j == 0 then inv_j == 1 else inv_j > 0 && inv_j < mj && p mod mj * inv_j mod mj == 1;
@@ -81,7 +110,7 @@ local oze_crt_range_ok(ma: [int], mb: [int], moduli: [int]) -> bool {
     initial .ok = moduli.len > 0;
     while j < moduli.len && ok;
     mj = oze_get_i(moduli, j, 0);
-    if mj < 2 || mj > 251 {
+    if mj < OZE_MIN_MODULUS || mj > OZE_MAX_MODULUS_I8 {
       ok' = false;
     } else {
       p' = p * mj;
@@ -104,14 +133,14 @@ local oze_crt_range_ok(ma: [int], mb: [int], moduli: [int]) -> bool {
 /// Bit-exact INT8 CRT dot product over verified [moduli] for 53-bit integer vectors [a] and [b].
 oze_dot_int8_crt(a: [int], b: [int], moduli: [int], invs: [int]) -> int | #invalidTableShape {
   if a.len != b.len
-    || a.len > 65536
+    || a.len > OZE_KMAX_INT8
     || moduli.len < 1
     || invs.len != moduli.len
     || !oze_crt_range_ok(a, b, moduli) { #invalidTableShape } else {
     res_v = loop s {
       initial out: [int] = [];
       while s < moduli.len;
-      ms = oze_get_i(moduli, s, 2);
+      ms = oze_get_i(moduli, s, OZE_MIN_MODULUS);
       ds = loop k {
         initial acc = 0;
         while k < a.len;
@@ -128,14 +157,14 @@ oze_dot_int8_crt(a: [int], b: [int], moduli: [int], invs: [int]) -> int | #inval
 /// Bit-exact 2-limb Karatsuba FP8 (`rank=3`, radix `16`) CRT dot product over verified [moduli].
 oze_dot_fp8_karatsuba_crt(a: [int], b: [int], moduli: [int], invs: [int]) -> int | #invalidTableShape {
   if a.len != b.len
-    || a.len > 32768
+    || a.len > OZE_KMAX_FP8
     || moduli.len < 1
     || invs.len != moduli.len
     || !oze_crt_range_ok(a, b, moduli) { #invalidTableShape } else {
     res_v = loop s {
       initial out: [int] = [];
       while s < moduli.len;
-      ms = oze_get_i(moduli, s, 2);
+      ms = oze_get_i(moduli, s, OZE_MIN_MODULUS);
       kacc = loop k {
         initial .p0 = 0;
         initial .p1 = 0;
@@ -143,15 +172,17 @@ oze_dot_fp8_karatsuba_crt(a: [int], b: [int], moduli: [int], invs: [int]) -> int
         while k < a.len;
         ra = oze_center_mod(oze_get_i(a, k, 0), ms);
         rb = oze_center_mod(oze_get_i(b, k, 0), ms);
-        a0 = oze_center_mod(ra, 16);
-        a1 = (ra - a0) div 16;
-        b0 = oze_center_mod(rb, 16);
-        b1 = (rb - b0) div 16;
+        a0 = oze_center_mod(ra, OZE_KARATSUBA_RADIX);
+        a1 = (ra - a0) div OZE_KARATSUBA_RADIX;
+        b0 = oze_center_mod(rb, OZE_KARATSUBA_RADIX);
+        b1 = (rb - b0) div OZE_KARATSUBA_RADIX;
         p0' = p0 + a0 * b0;
         p1' = p1 + a1 * b1;
         p2' = p2 + (a0 + a1) * (b0 + b1);
       };
-      out' = out.push(kacc.p0 + 16 * (kacc.p2 - kacc.p0 - kacc.p1) + 256 * kacc.p1);
+      out' = out.push(
+        kacc.p0 + OZE_KARATSUBA_RADIX * (kacc.p2 - kacc.p0 - kacc.p1) + OZE_KARATSUBA_RADIX_SQ * kacc.p1,
+      );
       out'
     };
     oze_garner_reconstruct(moduli, invs, res_v)
@@ -185,7 +216,7 @@ oze_split_f64_scaled(xs: [f64], frac_bits: int[0..=30]) -> [int] {
     av = if neg then -v else v;
     q = loop {
       initial lo = 0;
-      initial hi = shl(1, 50);
+      initial hi = shl(1, OZE_SPLIT_HI_BITS);
       while lo < hi;
       mid = (lo + hi + 1) div 2;
       if oze_int_to_f64(mid) <= av {
@@ -205,7 +236,7 @@ oze_split_f64_scaled(xs: [f64], frac_bits: int[0..=30]) -> [int] {
 /// Returns `true` iff every element of [xs] is finite and fits inside `|x| * 2^frac_bits <= 2^50`.
 local oze_vec_in_range(xs: [f64], frac_bits: int[0..=30]) -> bool {
   scale = oze_pow2_f64(frac_bits);
-  lim = oze_pow2_f64(50);
+  lim = oze_pow2_f64(OZE_SPLIT_HI_BITS);
   loop i {
     initial ok = true;
     while i < xs.len && ok;
@@ -230,16 +261,19 @@ oze_certified_fp64_dot(
 ) -> f64 | #silentPrecisionDowngrade | #unverifiedOzakiCert | #invalidTableShape {
   if !explicit_opt_in { #silentPrecisionDowngrade } else if !cert_verified {
     #unverifiedOzakiCert
-  } else if a.len != b.len || !oze_vec_in_range(a, 20) || !oze_vec_in_range(b, 20) {
-    #invalidTableShape
-  } else {
-    ma = oze_split_f64_scaled(a, 20);
-    mb = oze_split_f64_scaled(b, 20);
+  } else if a.len != b.len
+    || !oze_vec_in_range(a, OZE_CERT_FRAC_BITS)
+    || !oze_vec_in_range(b, OZE_CERT_FRAC_BITS) { #invalidTableShape } else {
+    ma = oze_split_f64_scaled(a, OZE_CERT_FRAC_BITS);
+    mb = oze_split_f64_scaled(b, OZE_CERT_FRAC_BITS);
     if !oze_crt_range_ok(ma, mb, moduli) { #invalidTableShape } else {
       exact = if use_karatsuba_fp8 { oze_dot_fp8_karatsuba_crt(ma, mb, moduli, invs) } else {
         oze_dot_int8_crt(ma, mb, moduli, invs)
       };
-      match exact { #invalidTableShape -> #invalidTableShape, raw -> oze_int_to_f64(raw) * oze_pow2_f64(-40) }
+      match exact {
+        #invalidTableShape -> #invalidTableShape,
+        raw -> oze_int_to_f64(raw) * oze_pow2_f64(OZE_CERT_UNSCALE_EXP),
+      }
     }
   }
 }

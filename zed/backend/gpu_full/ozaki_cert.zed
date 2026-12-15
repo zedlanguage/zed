@@ -5,6 +5,110 @@
 //! `sm_86`/Blackwell/Hopper/CDNA4/Metal; blocking FP8/FP6/FP4 on Hopper/Ampere/Metal), and exact bilinear
 //! multiplication tensors `sum_r U[i,r]*V[j,r]*W[k,r] == D * (i + j == k)`.
 
+local OZ_SKU_BLACKWELL = 1;
+
+local OZ_SKU_CDNA4 = 3;
+
+local OZ_SKU_UNVERIFIED = 6;
+
+local OZ_ALPHA_INT8 = 1;
+
+local OZ_ALPHA_FP8_E4M3 = 2;
+
+local OZ_ALPHA_FP6_E2M3 = 3;
+
+local OZ_ALPHA_FP4_E2M1 = 4;
+
+local OZ_KMAX_FP4 = 16384;
+
+local OZ_KMAX_FP8 = 32768;
+
+local OZ_KMAX_INT8_FP6 = 65536;
+
+local OZ_LIMBS_INT8 = 1;
+
+local OZ_LIMBS_FP8 = 2;
+
+local OZ_LIMBS_FP6_FP4 = 3;
+
+local OZ_RANK_INT8 = 1;
+
+local OZ_RANK_FP8 = 3;
+
+local OZ_RANK_FP6 = 5;
+
+local OZ_RANK_FP4 = 6;
+
+local OZ_SCALE_UNIT = 1;
+
+local OZ_SCALE_TOOM3 = 6;
+
+local OZ_ACCUM_INT8_BITS = 31;
+
+local OZ_ACCUM_FP_BITS = 24;
+
+local OZ_MAX_LIMBS = 4;
+
+local OZ_MAX_RANK = 16;
+
+local OZ_MAX_MODULI_STD = 16;
+
+local OZ_MAX_MODULI_FP4 = 24;
+
+local OZ_MAX_RETENTION_BITS = 128;
+
+local OZ_F64_RETENTION_BITS = 53;
+
+local OZ_MIN_MODULUS = 2;
+
+local OZ_MAX_M_STD = 251;
+
+local OZ_MAX_M_FP4 = 83;
+
+local OZ_MAX_LIMB_I8 = 127;
+
+local OZ_MAX_LIMB_FP8 = 8;
+
+local OZ_MAX_LIMB_LOW = 2;
+
+local OZ_MAX_EXACT_FP8 = 16;
+
+local OZ_MAX_EXACT_LOW = 4;
+
+local OZ_CHK_OK = 0;
+
+local OZ_CHK_NON_COPRIME = 1;
+
+local OZ_CHK_BAD_INV = 2;
+
+local OZ_CHK_BAD_SHAPE = 3;
+
+local OZ_DIG_SKU_MUL = 1009;
+
+local OZ_DIG_ALPHA_MUL = 131;
+
+local OZ_DIG_LEN_MUL = 37;
+
+local OZ_DIG_RET_MUL = 7;
+
+local OZ_DIG_MOD = 1000000007;
+
+local OZ_MODULI_STD = [251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 167];
+
+local OZ_U_INT8 = [1];
+
+local OZ_U_FP8 = [1, 0, 1, 0, 1, 1];
+
+local OZ_U_FP6 = [1, 1, 1, 1, 0, 0, 1, -1, -2, 0, 0, 1, 1, 4, 1];
+
+local OZ_U_FP4 = [1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 1];
+
+local OZ_W_INT8 = [1];
+
+local OZ_W_FP8 = [1, 0, 0, -1, -1, 1, 0, 1, 0];
+
+local OZ_W_FP6 = [6, 0, 0, 0, 0, 3, 2, -6, 1, -12, -6, 3, 3, 0, -6, -3, 1, 3, -1, 12, 0, 0, 0, 0, 6];
+
 /// Hardware SKU discriminant (`1=Blackwell, 2=Hopper, 3=Cdna4, 4=Metal, 5=Ampere_SM86, 6=Unverified`).
 type OzSkuId = int[1..=6];
 
@@ -88,46 +192,48 @@ oz_garner_invs(moduli: [int]) -> [int] = loop j {
 };
 
 /// Checked-in pairwise-coprime CRT moduli for Ozaki II alphabet [alpha].
-oz_moduli_for(alpha: OzAlphaId) -> [int] = if alpha == 4 {
+oz_moduli_for(alpha: OzAlphaId) -> [int] = if alpha == OZ_ALPHA_FP4_E2M1 {
   [83, 81, 79, 73, 71, 67, 64, 61, 59, 53, 49, 47, 43, 41, 37, 31, 29, 25, 23, 19, 17, 13, 11]
-} else { [251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 167] };
+} else { OZ_MODULI_STD };
 
 /// Exactness cap `K_max` for built-in Ozaki II alphabet [alpha].
-oz_kmax_for(alpha: OzAlphaId) -> int = match alpha { 4 -> 16384, 2 -> 32768, (1 | 3) -> 65536 };
+oz_kmax_for(alpha: OzAlphaId) -> int = if alpha == OZ_ALPHA_FP4_E2M1 { OZ_KMAX_FP4 } else if alpha
+  == OZ_ALPHA_FP8_E4M3 { OZ_KMAX_FP8 } else { OZ_KMAX_INT8_FP6 };
 
 /// Number of limbs `dim_l` for built-in Ozaki II alphabet [alpha].
-oz_limbs_for(alpha: OzAlphaId) -> int = match alpha { 1 -> 1, 2 -> 2, (3 | 4) -> 3 };
+oz_limbs_for(alpha: OzAlphaId) -> int = if alpha == OZ_ALPHA_INT8 { OZ_LIMBS_INT8 } else if alpha
+  == OZ_ALPHA_FP8_E4M3 { OZ_LIMBS_FP8 } else { OZ_LIMBS_FP6_FP4 };
 
 /// Bilinear multiplication rank `R` for built-in Ozaki II alphabet [alpha].
-oz_rank_for(alpha: OzAlphaId) -> int = match alpha { 1 -> 1, 2 -> 3, 3 -> 5, 4 -> 6 };
+oz_rank_for(alpha: OzAlphaId) -> int = if alpha == OZ_ALPHA_INT8 { OZ_RANK_INT8 } else if alpha
+  == OZ_ALPHA_FP8_E4M3 { OZ_RANK_FP8 } else if alpha == OZ_ALPHA_FP6_E2M3 { OZ_RANK_FP6 } else {
+  OZ_RANK_FP4
+};
 
 /// Bilinear tensor scale denominator `D` (`6` for Toom-Cook 3-way, `1` otherwise).
-oz_scale_for(alpha: OzAlphaId) -> int = if alpha == 3 then 6 else 1;
+oz_scale_for(alpha: OzAlphaId) -> int = if alpha == OZ_ALPHA_FP6_E2M3 { OZ_SCALE_TOOM3 } else {
+  OZ_SCALE_UNIT
+};
 
 /// Row-major `dim_l x rank` left bilinear factor `U` matching `zed_verify::BilinearCert`.
-oz_u_for(alpha: OzAlphaId) -> [int] = match alpha {
-  1 -> [1],
-  2 -> [1, 0, 1, 0, 1, 1],
-  3 -> [1, 1, 1, 1, 0, 0, 1, -1, -2, 0, 0, 1, 1, 4, 1],
-  4 -> [1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 1],
-};
+oz_u_for(alpha: OzAlphaId) -> [int] = if alpha == OZ_ALPHA_INT8 { OZ_U_INT8 } else if alpha
+  == OZ_ALPHA_FP8_E4M3 { OZ_U_FP8 } else if alpha == OZ_ALPHA_FP6_E2M3 { OZ_U_FP6 } else { OZ_U_FP4 };
 
 /// Row-major `dim_l x rank` right bilinear factor `V` (symmetric to [oz_u_for]).
 oz_v_for(alpha: OzAlphaId) -> [int] = oz_u_for(alpha);
 
 /// Row-major `(2 * dim_l - 1) x rank` recombination factor `W` matching `zed_verify::BilinearCert`.
-oz_w_for(alpha: OzAlphaId) -> [int] = match alpha {
-  1 -> [1],
-  2 -> [1, 0, 0, -1, -1, 1, 0, 1, 0],
-  3 -> [6, 0, 0, 0, 0, 3, 2, -6, 1, -12, -6, 3, 3, 0, -6, -3, 1, 3, -1, 12, 0, 0, 0, 0, 6],
-  4 -> [1, 0, 0, 0, 0, 0, -1, -1, 0, 1, 0, 0, -1, 1, -1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0],
+oz_w_for(alpha: OzAlphaId) -> [int] = if alpha == OZ_ALPHA_INT8 { OZ_W_INT8 } else if alpha
+  == OZ_ALPHA_FP8_E4M3 { OZ_W_FP8 } else if alpha == OZ_ALPHA_FP6_E2M3 { OZ_W_FP6 } else {
+  [1, 0, 0, 0, 0, 0, -1, -1, 0, 1, 0, 0, -1, 1, -1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0]
 };
 
 /// Hardware SKU accumulator manifest (`31` INT8 incl. `sm_86`, `24` Blackwell/CDNA4 FP8/FP4).
 oz_sku_accum_bits(sku_id: int, alpha_id: int) -> int[24..=31] | #targetBlocker {
-  if !(sku_id is int[1..=6]) || !(alpha_id is int[1..=2, 4]) { #targetBlocker } else if alpha_id == 1 {
-    if sku_id == 6 then #targetBlocker else 31
-  } else if sku_id is int[1, 3] { 24 } else { #targetBlocker }
+  if !(sku_id is int[1..=6]) || !(alpha_id is int[1..=2, 4]) { #targetBlocker } else if alpha_id
+    == OZ_ALPHA_INT8 {
+    if sku_id == OZ_SKU_UNVERIFIED then #targetBlocker else OZ_ACCUM_INT8_BITS
+  } else if sku_id == OZ_SKU_BLACKWELL || sku_id == OZ_SKU_CDNA4 { OZ_ACCUM_FP_BITS } else { #targetBlocker }
 }
 
 /// Fail-closed IEEE-exact default policy gate enforcing explicit opt-in and `@cryptosafe` exclusion.
@@ -148,9 +254,9 @@ oz_verify_bilinear_form(
 ) -> bool {
   k_dim = 2 * dim_l - 1;
   if dim_l < 1
-    || dim_l > 4
+    || dim_l > OZ_MAX_LIMBS
     || rank < 1
-    || rank > 16
+    || rank > OZ_MAX_RANK
     || scale < 1
     || u_flat.len != dim_l * rank
     || v_flat.len != dim_l * rank
@@ -200,18 +306,20 @@ local oz_max_eval(dim_l: int, rank: int, fac: [int], max_limb: int) -> int = loo
 /// Checks pairwise coprimality, scale coprimality, ceiling `<= max_m`, and Garner inverses.
 local oz_check_moduli(moduli: [int], invs: [int], max_m: int, scale: int) -> (int, int) {
   st = loop i {
-    initial .err = 0;
+    initial .err = OZ_CHK_OK;
     initial .prod = 1;
-    while i < moduli.len && err == 0;
+    while i < moduli.len && err == OZ_CHK_OK;
     mi = oz_get_i(moduli, i, 0);
     inv_i = oz_get_i(invs, i, -1);
-    cp_prev = i == 0 || mi >= 2 && oz_gcd(mi, prod mod mi) == 1;
-    scale_cp = mi >= 2 && oz_gcd(mi, scale) == 1;
+    cp_prev = i == 0 || mi >= OZ_MIN_MODULUS && oz_gcd(mi, prod mod mi) == 1;
+    scale_cp = mi >= OZ_MIN_MODULUS && oz_gcd(mi, scale) == 1;
     inv_ok = if i == 0 { inv_i == 1 } else {
-      mi >= 2 && inv_i > 0 && inv_i < mi && prod mod mi * inv_i mod mi == 1
+      mi >= OZ_MIN_MODULUS && inv_i > 0 && inv_i < mi && prod mod mi * inv_i mod mi == 1
     };
-    err' = if mi > max_m { 3 } else if mi < 2 || !cp_prev || !scale_cp { 1 } else if !inv_ok { 2 } else { 0 };
-    prod' = if mi >= 2 then prod * mi else prod;
+    err' = if mi > max_m { OZ_CHK_BAD_SHAPE } else if mi < OZ_MIN_MODULUS || !cp_prev || !scale_cp {
+      OZ_CHK_NON_COPRIME
+    } else if !inv_ok { OZ_CHK_BAD_INV } else { OZ_CHK_OK };
+    prod' = if mi >= OZ_MIN_MODULUS then prod * mi else prod;
   };
   (st.err, st.prod)
 }
@@ -231,20 +339,29 @@ local oz_finalize_cert(
   u_flat: [int],
   v_flat: [int],
 ) -> OzVerifiedCert | OzError {
-  max_limb = if alpha_id == 1 then 127 else if alpha_id == 2 then 8 else 2;
-  max_exact = if alpha_id == 1 then 127 else if alpha_id == 2 then 16 else 4;
+  max_limb = if alpha_id == OZ_ALPHA_INT8 { OZ_MAX_LIMB_I8 } else if alpha_id == OZ_ALPHA_FP8_E4M3 {
+    OZ_MAX_LIMB_FP8
+  } else { OZ_MAX_LIMB_LOW };
+  max_exact = if alpha_id == OZ_ALPHA_INT8 { OZ_MAX_LIMB_I8 } else if alpha_id == OZ_ALPHA_FP8_E4M3 {
+    OZ_MAX_EXACT_FP8
+  } else { OZ_MAX_EXACT_LOW };
   me_u = oz_max_eval(dim_l, rank, u_flat, max_limb);
   me_v = oz_max_eval(dim_l, rank, v_flat, max_limb);
   if me_u > max_exact || me_v > max_exact || k_max * me_u * me_v > oz_pow2(acc_bits) - 1 {
     #targetBlocker
   } else {
-    chk = oz_check_moduli(moduli, garner_invs, if alpha_id == 4 then 83 else 251, scale);
-    if chk[0] == 3 { #invalidTableShape } else if chk[0] == 1 { #nonCoprimeModuli } else if chk[0] == 2 {
-      #invalidGarnerInverse
-    } else if retention_bits < 1 || chk[1] <= 2 * k_max * oz_pow2(2 * retention_bits) {
-      #insufficientLimbs
-    } else {
-      dig = (sku_id * 1009 + alpha_id * 131 + moduli.len * 37 + k_max + retention_bits * 7) mod 1000000007;
+    max_m = if alpha_id == OZ_ALPHA_FP4_E2M1 then OZ_MAX_M_FP4 else OZ_MAX_M_STD;
+    chk = oz_check_moduli(moduli, garner_invs, max_m, scale);
+    if chk[0] == OZ_CHK_BAD_SHAPE { #invalidTableShape } else if chk[0] == OZ_CHK_NON_COPRIME {
+      #nonCoprimeModuli
+    } else if chk[0] == OZ_CHK_BAD_INV { #invalidGarnerInverse } else if retention_bits < 1
+      || chk[1] <= 2 * k_max * oz_pow2(2 * retention_bits) { #insufficientLimbs } else {
+      dig = (sku_id * OZ_DIG_SKU_MUL
+        + alpha_id * OZ_DIG_ALPHA_MUL
+        + moduli.len * OZ_DIG_LEN_MUL
+        + k_max
+        + retention_bits * OZ_DIG_RET_MUL)
+        mod OZ_DIG_MOD;
       OzVerifiedCert(
         sku_id:,
         alphabet_id: alpha_id,
@@ -276,18 +393,18 @@ oz_verify_table_cert(
   v_flat: [int],
   w_flat: [int],
 ) -> OzVerifiedCert | OzError {
-  if sku_id < 1 || sku_id > 6 || alpha_id < 1 || alpha_id > 4 { #targetBlocker } else {
+  if !(sku_id is int[1..=6]) || !(alpha_id is int[1..=4]) { #targetBlocker } else {
     match oz_sku_accum_bits(sku_id, alpha_id) {
       #targetBlocker -> #targetBlocker,
       acc_bits -> {
-        max_m_cnt = if alpha_id == 4 then 24 else 16;
+        max_m_cnt = if alpha_id == OZ_ALPHA_FP4_E2M1 then OZ_MAX_MODULI_FP4 else OZ_MAX_MODULI_STD;
         bad_shape = moduli.len < 1
           || moduli.len > max_m_cnt
           || garner_invs.len != moduli.len
           || k_max < 1
           || k_max > oz_kmax_for(alpha_id)
           || retention_bits < 1
-          || retention_bits > 128
+          || retention_bits > OZ_MAX_RETENTION_BITS
           || scale < 1;
         if bad_shape { #invalidTableShape } else if dim_l < oz_limbs_for(alpha_id) {
           #insufficientLimbs
@@ -324,7 +441,7 @@ oz_verify_builtin(sku_id: OzSkuId, alpha_id: OzAlphaId) -> OzVerifiedCert | OzEr
     mods,
     invs,
     oz_kmax_for(alpha_id),
-    53,
+    OZ_F64_RETENTION_BITS,
     oz_limbs_for(alpha_id),
     oz_rank_for(alpha_id),
     oz_scale_for(alpha_id),

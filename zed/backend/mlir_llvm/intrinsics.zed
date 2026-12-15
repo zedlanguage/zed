@@ -4,6 +4,127 @@
 //! (`0=X86_64, 1=Aarch64, 2=ArmSoftfp, 3=Wasm32, 4=Riscv64`) with `@cryptosafe` `DIT_DOIT` enforcement and
 //! fail-closed soft-FP fallback.
 
+// TargetArch IDs (0..=4)
+local MTI_ARCH_X86_64 = 0;
+
+local MTI_ARCH_AARCH64 = 1;
+
+local MTI_ARCH_ARM_SOFTFP = 2;
+
+local MTI_ARCH_WASM32 = 3;
+
+local MTI_ARCH_RISCV64 = 4;
+
+local MTI_ARCH_INVALID_TEST = 9;
+
+// Canonical IntrinsicId constants (0..=25)
+local MTI_ID_CTPOP = 0;
+
+local MTI_ID_CTLZ = 1;
+
+local MTI_ID_CTTZ = 2;
+
+local MTI_ID_FSHL = 3;
+
+local MTI_ID_FSHR = 4;
+
+local MTI_ID_BSWAP = 5;
+
+local MTI_ID_BITREV = 6;
+
+local MTI_ID_SQRT = 7;
+
+local MTI_ID_FMA = 8;
+
+local MTI_ID_ABSF = 9;
+
+local MTI_ID_FLOOR = 10;
+
+local MTI_ID_CEIL = 11;
+
+local MTI_ID_TRUNC = 12;
+
+local MTI_ID_ROUNDEVEN = 13;
+
+local MTI_ID_COPYSIGN = 14;
+
+local MTI_ID_MINF = 15;
+
+local MTI_ID_MAXF = 16;
+
+local MTI_ID_CRC32 = 17;
+
+local MTI_ID_AESENC = 18;
+
+local MTI_ID_AESDEC = 19;
+
+local MTI_ID_SHA256 = 20;
+
+local MTI_ID_PMULL = 21;
+
+local MTI_ID_CMPEQ_I8 = 22;
+
+local MTI_ID_UTF8_VAL = 23;
+
+local MTI_ID_SWIZZLE = 24;
+
+local MTI_ID_DOT_I8 = 25;
+
+local MTI_ID_COUNT = 26;
+
+// 25-bit ISA capability mask bits & self-check masks
+local MTI_MASK_NONE = 0;
+
+local MTI_MASK_UNSUPPORTED = -1;
+
+local MTI_MASK_SSE2 = 1;
+
+local MTI_MASK_SSE41 = 2;
+
+local MTI_MASK_SSE42 = 4;
+
+local MTI_MASK_POPCNT = 8;
+
+local MTI_MASK_LZCNT = 16;
+
+local MTI_MASK_BMI1 = 32;
+
+local MTI_MASK_AVX2 = 256;
+
+local MTI_MASK_FMA = 512;
+
+local MTI_MASK_AESNI = 2048;
+
+local MTI_MASK_SHANI = 4096;
+
+local MTI_MASK_PCLMUL = 8192;
+
+local MTI_MASK_NEON = 16384;
+
+local MTI_MASK_ARM_VFP_SIMD = 16896;
+
+local MTI_MASK_ARM_CRC = 32768;
+
+local MTI_MASK_ARM_AES = 65536;
+
+local MTI_MASK_ARM_SHA2 = 131072;
+
+local MTI_MASK_ARM_PMULL = 262144;
+
+local MTI_MASK_ARM_DOTPROD = 524288;
+
+local MTI_MASK_WASM_SIMD128 = 1048576;
+
+local MTI_MASK_RV_FD = 2097152;
+
+local MTI_MASK_RV_ZBB = 4194304;
+
+local MTI_MASK_SSSE3 = 33554432;
+
+local MTI_TEST_X86_BASE = 1023;
+
+local MTI_TEST_AARCH64_ALL = 1032192;
+
 /// MLIR/LLVM target intrinsic lowering disposition returned by [mlir_ti_effective_lowering].
 ///
 /// ## Fields
@@ -22,59 +143,77 @@ struct MlirTiLowering {
   op_name: Utf8String,
 }
 
-local mti_is_ct(id: int) -> bool = id is int[0..=6, 17..=21, 24..=25];
+local mti_is_ct(id: int) -> bool = id >= MTI_ID_CTPOP && id <= MTI_ID_BITREV
+  || id >= MTI_ID_CRC32 && id <= MTI_ID_PMULL
+  || id == MTI_ID_SWIZZLE
+  || id == MTI_ID_DOT_I8;
 
-local mti_dit_req(id: int) -> bool = !(id is int[22..=23]);
+local mti_dit_req(id: int) -> bool = !(id == MTI_ID_CMPEQ_I8 || id == MTI_ID_UTF8_VAL);
+
+local mti_x86_mask(id: int) -> int = if id == MTI_ID_CTPOP { MTI_MASK_POPCNT } else if id == MTI_ID_CTLZ {
+  MTI_MASK_LZCNT
+} else if id == MTI_ID_CTTZ { MTI_MASK_BMI1 } else if id >= MTI_ID_FSHL && id <= MTI_ID_BITREV {
+  MTI_MASK_NONE
+} else if id == MTI_ID_SQRT || id == MTI_ID_ABSF || id >= MTI_ID_COPYSIGN && id <= MTI_ID_MAXF {
+  MTI_MASK_SSE2
+} else if id == MTI_ID_FMA { MTI_MASK_FMA } else if id >= MTI_ID_FLOOR && id <= MTI_ID_ROUNDEVEN {
+  MTI_MASK_SSE41
+} else if id == MTI_ID_SWIZZLE { MTI_MASK_SSSE3 } else if id == MTI_ID_CRC32 { MTI_MASK_SSE42 } else if id
+  == MTI_ID_AESENC
+  || id == MTI_ID_AESDEC { MTI_MASK_AESNI } else if id == MTI_ID_SHA256 { MTI_MASK_SHANI } else if id
+  == MTI_ID_PMULL { MTI_MASK_PCLMUL } else { MTI_MASK_AVX2 };
+
+local mti_aarch64_mask(id: int) -> int = if id <= MTI_ID_MAXF
+  || id >= MTI_ID_CMPEQ_I8 && id <= MTI_ID_SWIZZLE { MTI_MASK_NEON } else if id == MTI_ID_CRC32 {
+  MTI_MASK_ARM_CRC
+} else if id == MTI_ID_AESENC || id == MTI_ID_AESDEC { MTI_MASK_ARM_AES } else if id == MTI_ID_SHA256 {
+  MTI_MASK_ARM_SHA2
+} else if id == MTI_ID_PMULL { MTI_MASK_ARM_PMULL } else { MTI_MASK_ARM_DOTPROD };
 
 /// Returns the canonical 25-bit ISA capability mask required for [arch] and intrinsic [id], or `-1` if
 /// unsupported.
-mlir_ti_req_mask(arch: int, id: int) -> int = if !(id is int[0..=25]) { -1 } else {
-  match arch {
-    0 -> if id == 0 then 8 else if id == 1 then 16 else if id
-      == 2 then 32 else if id is int[3..=6] then 0 else if id is int[7, 9, 14..=16] then 1 else if id
-      == 8 then 512 else if id is int[10..=13] then 2 else if id == 24 then 33554432 else if id
-      == 17 then 4 else if id is int[18..=19] then 2048 else if id == 20 then 4096 else if id
-      == 21 then 8192 else 256,
-    1 -> if id is int[0..=16, 22..=24] then 16384 else if id
-      == 17 then 32768 else if id is int[18..=19] then 65536 else if id == 20 then 131072 else if id
-      == 21 then 262144 else 524288,
-    2 -> if id is int[1..=6] then 0 else if id is int[0, 7..=16, 22..=25] then 16896 else -1,
-    3 -> if id is int[0..=4, 7, 9..=16] then 0 else if id is int[22..=25] then 1048576 else -1,
-    4 -> if id is int[0..=6] then 4194304 else if id is int[7..=9, 14..=16] then 2097152 else -1,
-    _ -> -1,
-  }
-};
+mlir_ti_req_mask(arch: int, id: int) -> int = if id < MTI_ID_CTPOP || id >= MTI_ID_COUNT {
+  MTI_MASK_UNSUPPORTED
+} else if arch == MTI_ARCH_X86_64 { mti_x86_mask(id) } else if arch == MTI_ARCH_AARCH64 {
+  mti_aarch64_mask(id)
+} else if arch == MTI_ARCH_ARM_SOFTFP {
+  if id >= MTI_ID_CTLZ && id <= MTI_ID_BITREV { MTI_MASK_NONE } else if id == MTI_ID_CTPOP
+    || id >= MTI_ID_SQRT && id <= MTI_ID_MAXF
+    || id >= MTI_ID_CMPEQ_I8 { MTI_MASK_ARM_VFP_SIMD } else { MTI_MASK_UNSUPPORTED }
+} else if arch == MTI_ARCH_WASM32 {
+  if id <= MTI_ID_FSHR || id == MTI_ID_SQRT || id >= MTI_ID_ABSF && id <= MTI_ID_MAXF {
+    MTI_MASK_NONE
+  } else if id >= MTI_ID_CMPEQ_I8 { MTI_MASK_WASM_SIMD128 } else { MTI_MASK_UNSUPPORTED }
+} else if arch == MTI_ARCH_RISCV64 {
+  if id <= MTI_ID_BITREV { MTI_MASK_RV_ZBB } else if id >= MTI_ID_SQRT && id <= MTI_ID_ABSF
+    || id >= MTI_ID_COPYSIGN && id <= MTI_ID_MAXF { MTI_MASK_RV_FD } else { MTI_MASK_UNSUPPORTED }
+} else { MTI_MASK_UNSUPPORTED };
 
 /// Returns the canonical MLIR/LLVM dialect op name for [arch] and intrinsic [id].
-mlir_ti_op_name(arch: int, id: int) -> Utf8String = match id {
-  0 -> "llvm.intr.ctpop",
-  1 -> "llvm.intr.ctlz",
-  2 -> "llvm.intr.cttz",
-  3 -> "llvm.intr.fshl",
-  4 -> "llvm.intr.fshr",
-  5 -> "llvm.intr.bswap",
-  6 -> "llvm.intr.bitreverse",
-  7 -> "math.sqrt",
-  8 -> "math.fma",
-  9 -> "math.absf",
-  10 -> "math.floor",
-  11 -> "math.ceil",
-  12 -> "math.trunc",
-  13 -> "math.roundeven",
-  14 -> "math.copysign",
-  15 -> "arith.minimumf",
-  16 -> "arith.maximumf",
-  17 -> if arch == 1 then "llvm.aarch64.crc32cx" else "llvm.x86.sse42.crc32.64.64",
-  18 -> if arch == 1 then "llvm.aarch64.crypto.aese" else "llvm.x86.aesni.aesenc",
-  19 -> if arch == 1 then "llvm.aarch64.crypto.aesd" else "llvm.x86.aesni.aesdec",
-  20 -> if arch == 1 then "llvm.aarch64.crypto.sha256h" else "llvm.x86.sha256rnds2",
-  21 -> if arch == 1 then "llvm.aarch64.crypto.pmull64" else "llvm.x86.pclmulqdq",
-  22 -> "func.call @zed_simd_cmpeq_i8",
-  23 -> "func.call @zed_simd_utf8_validate",
-  24 -> "func.call @zed_simd_swizzle_u8x16",
-  25 -> if arch == 1 then "llvm.aarch64.neon.sdot.v4i32.v16i8" else "func.call @zed_simd_dot_i8",
-  _ -> "",
-};
+mlir_ti_op_name(arch: int, id: int) -> Utf8String = if id == MTI_ID_CTPOP { "llvm.intr.ctpop" } else if id
+  == MTI_ID_CTLZ { "llvm.intr.ctlz" } else if id == MTI_ID_CTTZ { "llvm.intr.cttz" } else if id
+  == MTI_ID_FSHL { "llvm.intr.fshl" } else if id == MTI_ID_FSHR { "llvm.intr.fshr" } else if id
+  == MTI_ID_BSWAP { "llvm.intr.bswap" } else if id == MTI_ID_BITREV { "llvm.intr.bitreverse" } else if id
+  == MTI_ID_SQRT { "math.sqrt" } else if id == MTI_ID_FMA { "math.fma" } else if id == MTI_ID_ABSF {
+  "math.absf"
+} else if id == MTI_ID_FLOOR { "math.floor" } else if id == MTI_ID_CEIL { "math.ceil" } else if id
+  == MTI_ID_TRUNC { "math.trunc" } else if id == MTI_ID_ROUNDEVEN { "math.roundeven" } else if id
+  == MTI_ID_COPYSIGN { "math.copysign" } else if id == MTI_ID_MINF { "arith.minimumf" } else if id
+  == MTI_ID_MAXF { "arith.maximumf" } else if id == MTI_ID_CRC32 {
+  if arch == MTI_ARCH_AARCH64 then "llvm.aarch64.crc32cx" else "llvm.x86.sse42.crc32.64.64"
+} else if id == MTI_ID_AESENC {
+  if arch == MTI_ARCH_AARCH64 then "llvm.aarch64.crypto.aese" else "llvm.x86.aesni.aesenc"
+} else if id == MTI_ID_AESDEC {
+  if arch == MTI_ARCH_AARCH64 then "llvm.aarch64.crypto.aesd" else "llvm.x86.aesni.aesdec"
+} else if id == MTI_ID_SHA256 {
+  if arch == MTI_ARCH_AARCH64 then "llvm.aarch64.crypto.sha256h" else "llvm.x86.sha256rnds2"
+} else if id == MTI_ID_PMULL {
+  if arch == MTI_ARCH_AARCH64 then "llvm.aarch64.crypto.pmull64" else "llvm.x86.pclmulqdq"
+} else if id == MTI_ID_CMPEQ_I8 { "func.call @zed_simd_cmpeq_i8" } else if id == MTI_ID_UTF8_VAL {
+  "func.call @zed_simd_utf8_validate"
+} else if id == MTI_ID_SWIZZLE { "func.call @zed_simd_swizzle_u8x16" } else if id == MTI_ID_DOT_I8 {
+  if arch == MTI_ARCH_AARCH64 then "llvm.aarch64.neon.sdot.v4i32.v16i8" else "func.call @zed_simd_dot_i8"
+} else { "" };
 
 /// Computes fail-closed [MlirTiLowering] for [arch], [tier_mask], [ct_dit_active], [id], and [in_cryptosafe].
 mlir_ti_effective_lowering(
@@ -83,11 +222,15 @@ mlir_ti_effective_lowering(
   ct_dit_active: bool,
   id: int,
   in_cryptosafe: bool,
-) -> MlirTiLowering = if arch < 0 || arch > 4 || id < 0 || id >= 26 || tier_mask < 0 {
+) -> MlirTiLowering = if arch < MTI_ARCH_X86_64
+  || arch > MTI_ARCH_RISCV64
+  || id < MTI_ID_CTPOP
+  || id >= MTI_ID_COUNT
+  || tier_mask < 0 {
   MlirTiLowering(
     valid: false,
     is_native: false,
-    req_mask: -1,
+    req_mask: MTI_MASK_UNSUPPORTED,
     const_time_safe: false,
     dit_required: true,
     op_name: "",
@@ -124,83 +267,91 @@ local mti_sig_params(arch: int, id: int) -> Utf8String {
   v16 = "vector<16xi8>";
   v2 = "vector<2xi64>";
   v4 = "vector<4xi32>";
-  match id {
-    (is int[0..=2, 5..=6]) -> "(%a: i64) -> i64",
-    (is int[3..=4]) -> "(%a: i64, %b: i64) -> i64",
-    (is int[7, 9..=13]) -> "(%a: f64) -> f64",
-    8 -> "(%a: f64, %b: f64, %c: f64) -> f64",
-    (is int[14..=16]) -> "(%a: f64, %b: f64) -> f64",
-    17 -> if arch == 1 then "(%a: i32, %b: i64) -> i32" else "(%a: i64, %b: i64) -> i64",
-    (18 | 19) -> {
-      t = if arch == 1 then v16 else v2;
-      "(%a: " ++ t ++ ", %b: " ++ t ++ ") -> " ++ t
-    },
-    20 -> "(%a: " ++ v4 ++ ", %b: " ++ v4 ++ ", %c: " ++ v4 ++ ") -> " ++ v4,
-    21 -> if arch == 1 { "(%a: i64, %b: i64) -> " ++ v16 } else {
-      "(%a: " ++ v2 ++ ", %b: " ++ v2 ++ ", %imm: i8) -> " ++ v2
-    },
-    22 -> "(%a: " ++ v16 ++ ", %b: i64) -> i64",
-    23 -> "(%a: " ++ v16 ++ ") -> i1",
-    24 -> "(%a: " ++ v16 ++ ", %b: " ++ v16 ++ ") -> " ++ v16,
-    _ -> if arch == 1 { "(%a: " ++ v4 ++ ", %b: " ++ v16 ++ ", %c: " ++ v16 ++ ") -> " ++ v4 } else {
-      "(%a: " ++ v16 ++ ", %b: " ++ v16 ++ ") -> i64"
-    },
-  }
+  is_arm = arch == MTI_ARCH_AARCH64;
+  if id <= MTI_ID_CTTZ || id == MTI_ID_BSWAP || id == MTI_ID_BITREV { "(%a: i64) -> i64" } else if id
+    == MTI_ID_FSHL
+    || id == MTI_ID_FSHR { "(%a: i64, %b: i64) -> i64" } else if id == MTI_ID_SQRT
+    || id >= MTI_ID_ABSF && id <= MTI_ID_ROUNDEVEN { "(%a: f64) -> f64" } else if id == MTI_ID_FMA {
+    "(%a: f64, %b: f64, %c: f64) -> f64"
+  } else if id >= MTI_ID_COPYSIGN && id <= MTI_ID_MAXF { "(%a: f64, %b: f64) -> f64" } else if id
+    == MTI_ID_CRC32 { if is_arm then "(%a: i32, %b: i64) -> i32" else "(%a: i64, %b: i64) -> i64" } else if id
+    == MTI_ID_AESENC
+    || id == MTI_ID_AESDEC {
+    t = if is_arm then v16 else v2;
+    "(%a: " ++ t ++ ", %b: " ++ t ++ ") -> " ++ t
+  } else if id == MTI_ID_SHA256 {
+    "(%a: " ++ v4 ++ ", %b: " ++ v4 ++ ", %c: " ++ v4 ++ ") -> " ++ v4
+  } else if id == MTI_ID_PMULL {
+    if is_arm then "(%a: i64, %b: i64) -> " ++ v16 else "(%a: "
+      ++ v2
+      ++ ", %b: "
+      ++ v2
+      ++ ", %imm: i8) -> "
+      ++ v2
+  } else if id == MTI_ID_CMPEQ_I8 { "(%a: " ++ v16 ++ ", %b: i64) -> i64" } else if id == MTI_ID_UTF8_VAL {
+    "(%a: " ++ v16 ++ ") -> i1"
+  } else if id == MTI_ID_SWIZZLE { "(%a: " ++ v16 ++ ", %b: " ++ v16 ++ ") -> " ++ v16 } else if is_arm {
+    "(%a: " ++ v4 ++ ", %b: " ++ v16 ++ ", %c: " ++ v16 ++ ") -> " ++ v4
+  } else { "(%a: " ++ v16 ++ ", %b: " ++ v16 ++ ") -> i64" }
 }
 
 local mti_call_sig(arch: int, id: int) -> Utf8String {
   v16 = "vector<16xi8>";
   v2 = "vector<2xi64>";
   v4 = "vector<4xi32>";
-  match id {
-    (is int[0..=2, 5..=6]) -> "(%a) : (i64) -> i64",
-    (is int[3..=4]) -> "(%a, %b) : (i64, i64) -> i64",
-    (is int[7, 9..=13]) -> "(%a) : (f64) -> f64",
-    8 -> "(%a, %b, %c) : (f64, f64, f64) -> f64",
-    (is int[14..=16]) -> "(%a, %b) : (f64, f64) -> f64",
-    17 -> if arch == 1 then "(%a, %b) : (i32, i64) -> i32" else "(%a, %b) : (i64, i64) -> i64",
-    (18 | 19) -> {
-      t = if arch == 1 then v16 else v2;
-      "(%a, %b) : (" ++ t ++ ", " ++ t ++ ") -> " ++ t
-    },
-    20 -> "(%a, %b, %c) : (" ++ v4 ++ ", " ++ v4 ++ ", " ++ v4 ++ ") -> " ++ v4,
-    21 -> if arch == 1 { "(%a, %b) : (i64, i64) -> " ++ v16 } else {
-      "(%a, %b, %imm) : (" ++ v2 ++ ", " ++ v2 ++ ", i8) -> " ++ v2
-    },
-    22 -> "(%a, %b) : (" ++ v16 ++ ", i64) -> i64",
-    23 -> "(%a) : (" ++ v16 ++ ") -> i1",
-    24 -> "(%a, %b) : (" ++ v16 ++ ", " ++ v16 ++ ") -> " ++ v16,
-    _ -> if arch == 1 { "(%a, %b, %c) : (" ++ v4 ++ ", " ++ v16 ++ ", " ++ v16 ++ ") -> " ++ v4 } else {
-      "(%a, %b) : (" ++ v16 ++ ", " ++ v16 ++ ") -> i64"
-    },
-  }
+  is_arm = arch == MTI_ARCH_AARCH64;
+  if id <= MTI_ID_CTTZ || id == MTI_ID_BSWAP || id == MTI_ID_BITREV { "(%a) : (i64) -> i64" } else if id
+    == MTI_ID_FSHL
+    || id == MTI_ID_FSHR { "(%a, %b) : (i64, i64) -> i64" } else if id == MTI_ID_SQRT
+    || id >= MTI_ID_ABSF && id <= MTI_ID_ROUNDEVEN { "(%a) : (f64) -> f64" } else if id == MTI_ID_FMA {
+    "(%a, %b, %c) : (f64, f64, f64) -> f64"
+  } else if id >= MTI_ID_COPYSIGN && id <= MTI_ID_MAXF { "(%a, %b) : (f64, f64) -> f64" } else if id
+    == MTI_ID_CRC32 {
+    if is_arm then "(%a, %b) : (i32, i64) -> i32" else "(%a, %b) : (i64, i64) -> i64"
+  } else if id == MTI_ID_AESENC || id == MTI_ID_AESDEC {
+    t = if is_arm then v16 else v2;
+    "(%a, %b) : (" ++ t ++ ", " ++ t ++ ") -> " ++ t
+  } else if id == MTI_ID_SHA256 {
+    "(%a, %b, %c) : (" ++ v4 ++ ", " ++ v4 ++ ", " ++ v4 ++ ") -> " ++ v4
+  } else if id == MTI_ID_PMULL {
+    if is_arm then "(%a, %b) : (i64, i64) -> " ++ v16 else "(%a, %b, %imm) : ("
+      ++ v2
+      ++ ", "
+      ++ v2
+      ++ ", i8) -> "
+      ++ v2
+  } else if id == MTI_ID_CMPEQ_I8 { "(%a, %b) : (" ++ v16 ++ ", i64) -> i64" } else if id == MTI_ID_UTF8_VAL {
+    "(%a) : (" ++ v16 ++ ") -> i1"
+  } else if id == MTI_ID_SWIZZLE { "(%a, %b) : (" ++ v16 ++ ", " ++ v16 ++ ") -> " ++ v16 } else if is_arm {
+    "(%a, %b, %c) : (" ++ v4 ++ ", " ++ v16 ++ ", " ++ v16 ++ ") -> " ++ v4
+  } else { "(%a, %b) : (" ++ v16 ++ ", " ++ v16 ++ ") -> i64" }
 }
 
-local mti_ret_ty(arch: int, id: int) -> Utf8String = match id {
-  (is int[7..=16]) -> "f64",
-  17 -> if arch == 1 then "i32" else "i64",
-  (18 | 19) -> if arch == 1 then "vector<16xi8>" else "vector<2xi64>",
-  20 -> "vector<4xi32>",
-  21 -> if arch == 1 then "vector<16xi8>" else "vector<2xi64>",
-  23 -> "i1",
-  24 -> "vector<16xi8>",
-  25 -> if arch == 1 then "vector<4xi32>" else "i64",
-  _ -> "i64",
-};
+local mti_ret_ty(arch: int, id: int) -> Utf8String = if id >= MTI_ID_SQRT && id <= MTI_ID_MAXF {
+  "f64"
+} else if id == MTI_ID_CRC32 { if arch == MTI_ARCH_AARCH64 then "i32" else "i64" } else if id == MTI_ID_AESENC
+  || id == MTI_ID_AESDEC
+  || id == MTI_ID_PMULL { if arch == MTI_ARCH_AARCH64 then "vector<16xi8>" else "vector<2xi64>" } else if id
+  == MTI_ID_SHA256 { "vector<4xi32>" } else if id == MTI_ID_UTF8_VAL { "i1" } else if id == MTI_ID_SWIZZLE {
+  "vector<16xi8>"
+} else if id == MTI_ID_DOT_I8 { if arch == MTI_ARCH_AARCH64 then "vector<4xi32>" else "i64" } else { "i64" };
 
-local mti_native_body(arch: int, id: int, op: Utf8String) -> Utf8String = match id {
-  (is int[0, 5..=6]) -> "%r = \"" ++ op ++ "\"(%a) : (i64) -> i64",
-  (is int[1..=2]) -> "%r = \"" ++ op ++ "\"(%a) <{is_zero_poison = false}> : (i64) -> i64",
-  (is int[3..=4]) -> "%r = \"" ++ op ++ "\"(%a, %a, %b) : (i64, i64, i64) -> i64",
-  (is int[7, 9..=13]) -> "%r = " ++ op ++ " %a : f64",
-  8 -> "%r = " ++ op ++ " %a, %b, %c : f64",
-  (is int[14..=16]) -> "%r = " ++ op ++ " %a, %b : f64",
-  (is int[17..=21]) -> "%r = llvm.call_intrinsic \"" ++ op ++ "\"" ++ mti_call_sig(arch, id),
-  (is int[22..=24]) -> "%r = " ++ op ++ mti_call_sig(arch, id),
-  _ -> if arch == 1 then "%r = llvm.call_intrinsic \"" ++ op ++ "\"" ++ mti_call_sig(arch, id) else "%r = "
-    ++ op
-    ++ mti_call_sig(arch, id),
-};
+local mti_native_body(arch: int, id: int, op: Utf8String) -> Utf8String = if id == MTI_ID_CTPOP
+  || id == MTI_ID_BSWAP
+  || id == MTI_ID_BITREV { "%r = \"" ++ op ++ "\"(%a) : (i64) -> i64" } else if id == MTI_ID_CTLZ
+  || id == MTI_ID_CTTZ { "%r = \"" ++ op ++ "\"(%a) <{is_zero_poison = false}> : (i64) -> i64" } else if id
+  == MTI_ID_FSHL
+  || id == MTI_ID_FSHR { "%r = \"" ++ op ++ "\"(%a, %a, %b) : (i64, i64, i64) -> i64" } else if id
+  == MTI_ID_SQRT
+  || id >= MTI_ID_ABSF && id <= MTI_ID_ROUNDEVEN { "%r = " ++ op ++ " %a : f64" } else if id == MTI_ID_FMA {
+  "%r = " ++ op ++ " %a, %b, %c : f64"
+} else if id >= MTI_ID_COPYSIGN && id <= MTI_ID_MAXF { "%r = " ++ op ++ " %a, %b : f64" } else if id
+  >= MTI_ID_CRC32
+  && id <= MTI_ID_PMULL { "%r = llvm.call_intrinsic \"" ++ op ++ "\"" ++ mti_call_sig(arch, id) } else if id
+  >= MTI_ID_CMPEQ_I8
+  && id <= MTI_ID_SWIZZLE { "%r = " ++ op ++ mti_call_sig(arch, id) } else if arch == MTI_ARCH_AARCH64 {
+  "%r = llvm.call_intrinsic \"" ++ op ++ "\"" ++ mti_call_sig(arch, id)
+} else { "%r = " ++ op ++ mti_call_sig(arch, id) };
 
 /// Emits a type-accurate MLIR `func.func` for [arch], [tier_mask], [ct_dit_active], [id], and
 /// [in_cryptosafe].
@@ -224,18 +375,18 @@ mlir_emit_ti_func(
 /// Self-check verifying [mlir_ti_effective_lowering] and [mlir_emit_ti_func] across all 5 target
 /// architectures.
 mlir_intrinsics_self_check() -> int {
-  x_pop = mlir_ti_effective_lowering(0, 1023, true, 0, true);
-  x_pop_nodit = mlir_ti_effective_lowering(0, 1023, false, 0, true);
-  x_sqrt_cs = mlir_ti_effective_lowering(0, 1023, true, 7, true);
-  x_fma = mlir_ti_effective_lowering(0, 1023, true, 8, false);
-  a_aes = mlir_ti_effective_lowering(1, 1032192, true, 18, true);
-  s_softfp = mlir_ti_effective_lowering(2, 0, true, 7, false);
-  w_swiz = mlir_ti_effective_lowering(3, 1048576, true, 24, true);
-  r_pop = mlir_ti_effective_lowering(4, 4194304, true, 0, false);
-  bad = mlir_ti_effective_lowering(9, 0, true, 0, false);
-  ir_pop = mlir_emit_ti_func(0, 1023, true, 0, true);
-  ir_fma = mlir_emit_ti_func(0, 1023, true, 8, false);
-  ir_fb = mlir_emit_ti_func(0, 1023, true, 7, true);
+  x_pop = mlir_ti_effective_lowering(MTI_ARCH_X86_64, MTI_TEST_X86_BASE, true, MTI_ID_CTPOP, true);
+  x_pop_nodit = mlir_ti_effective_lowering(MTI_ARCH_X86_64, MTI_TEST_X86_BASE, false, MTI_ID_CTPOP, true);
+  x_sqrt_cs = mlir_ti_effective_lowering(MTI_ARCH_X86_64, MTI_TEST_X86_BASE, true, MTI_ID_SQRT, true);
+  x_fma = mlir_ti_effective_lowering(MTI_ARCH_X86_64, MTI_TEST_X86_BASE, true, MTI_ID_FMA, false);
+  a_aes = mlir_ti_effective_lowering(MTI_ARCH_AARCH64, MTI_TEST_AARCH64_ALL, true, MTI_ID_AESENC, true);
+  s_softfp = mlir_ti_effective_lowering(MTI_ARCH_ARM_SOFTFP, MTI_MASK_NONE, true, MTI_ID_SQRT, false);
+  w_swiz = mlir_ti_effective_lowering(MTI_ARCH_WASM32, MTI_MASK_WASM_SIMD128, true, MTI_ID_SWIZZLE, true);
+  r_pop = mlir_ti_effective_lowering(MTI_ARCH_RISCV64, MTI_MASK_RV_ZBB, true, MTI_ID_CTPOP, false);
+  bad = mlir_ti_effective_lowering(MTI_ARCH_INVALID_TEST, MTI_MASK_NONE, true, MTI_ID_CTPOP, false);
+  ir_pop = mlir_emit_ti_func(MTI_ARCH_X86_64, MTI_TEST_X86_BASE, true, MTI_ID_CTPOP, true);
+  ir_fma = mlir_emit_ti_func(MTI_ARCH_X86_64, MTI_TEST_X86_BASE, true, MTI_ID_FMA, false);
+  ir_fb = mlir_emit_ti_func(MTI_ARCH_X86_64, MTI_TEST_X86_BASE, true, MTI_ID_SQRT, true);
   exp_fma = "func.func @zed_ti_call(%a: f64, %b: f64, %c: f64) -> f64 {\n"
     ++ "  %r = math.fma %a, %b, %c : f64\n  func.return %r : f64\n}";
   exp_fb = "func.func @zed_ti_call(%a: f64) -> f64 {\n"
@@ -264,6 +415,6 @@ mlir_intrinsics_self_check() -> int {
     && ir_pop != ""
     && ir_fma == exp_fma
     && ir_fb == exp_fb
-    && mlir_emit_ti_func(0, -1, true, 0, false) == "";
+    && mlir_emit_ti_func(MTI_ARCH_X86_64, MTI_MASK_UNSUPPORTED, true, MTI_ID_CTPOP, false) == "";
   if ok then 1 else 0
 }
