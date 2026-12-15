@@ -95,7 +95,7 @@ local pat_fingerprint(ast: AstArena, it: StringInterner, root: PatId) -> Utf8Str
 local type FpItem = #node(ExprId) | #tok(Utf8String);
 
 /// Fingerprints `#else(ee)` arms and pushes branch bodies onto [rest].
-local step_fp_else(ast: AstArena, it: StringInterner, ee: ElseExpr, rest: [FpItem], out: Utf8String) -> (
+local step_fp_else(ast: AstArena, it: StringInterner, ee: ExprElse, rest: [FpItem], out: Utf8String) -> (
   [FpItem],
   Utf8String,
 ) {
