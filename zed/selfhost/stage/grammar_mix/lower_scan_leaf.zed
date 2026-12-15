@@ -27,6 +27,43 @@ import zir.facts.{EdgeFact, edge_fact_typed};
 
 import zir.ir_ids.{RegionId, ValueId};
 
+/// Auto-total map of ASCII character bounds and scan parameter slot indices.
+local SL_ASCII = {
+  #digit0 -> 48,
+  #digit9 -> 57,
+  #upperA -> 65,
+  #upperZ -> 90,
+  #lowerA -> 97,
+  #lowerZ -> 122,
+  #space -> 32,
+  #tab -> 9,
+  #cr -> 13,
+  #lf -> 10,
+  #minus -> 45,
+  #dot -> 46,
+};
+
+/// Bits per byte for fixed-width binary scalar scanning.
+local SL_BITS_PER_BYTE = 8;
+
+/// ZIR node budget charge for character-class scan step.
+local SL_CHARGE_CHAR = 3;
+
+/// ZIR node budget charge for integer-literal scan step.
+local SL_CHARGE_INT = 4;
+
+/// Parameter slot index for current scan position / best result.
+local SL_PARAM_POS = 3;
+
+/// Parameter slot index for saved position in alternation retry.
+local SL_PARAM_SAVED = 4;
+
+/// ASCII bytes of `"true"`.
+local sl_bytes_true() -> [int] = [116, 114, 117, 101];
+
+/// ASCII bytes of `"false"`.
+local sl_bytes_false() -> [int] = [102, 97, 108, 115, 101];
+
 /// Standard `#int` `EdgeFact`.
 gm_int_fact() -> EdgeFact = edge_fact_typed(#int);
 
@@ -120,10 +157,10 @@ emit_match_char_class(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId
   (e8, next_p) = em_emit_prim(e7, br_yes, #add, [b_pos, one], gm_int_fact(), sp);
   (e9, matched) = match cc {
     #alpha -> emit_is_alpha(e8, br_yes, b),
-    #digit -> emit_in_range(e8, br_yes, b, 48, 57),
+    #digit -> emit_in_range(e8, br_yes, b, SL_ASCII[#digit0], SL_ASCII[#digit9]),
     #alnum -> {
       (ea, a) = emit_is_alpha(e8, br_yes, b);
-      (eb, d) = emit_in_range(ea, br_yes, b, 48, 57);
+      (eb, d) = emit_in_range(ea, br_yes, b, SL_ASCII[#digit0], SL_ASCII[#digit9]);
       em_emit_prim(eb, br_yes, #or, [a, d], gm_bool_fact(), sp)
     },
     #space -> emit_is_space(e8, br_yes, b),
@@ -134,7 +171,7 @@ emit_match_char_class(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId
   };
   (e10, neg1_y) = gm_emit_i(e9, br_yes, -1);
   (e11, out) = emit_select_int(e10, br_yes, matched, neg1_y, next_p);
-  e12 = em_charge(em_set_results(e11, br_yes, [out]), 3, bytes_per_zir_node() * 3);
+  e12 = em_charge(em_set_results(e11, br_yes, [out]), SL_CHARGE_CHAR, bytes_per_zir_node() * SL_CHARGE_CHAR);
   (e13, g) = em_emit_gamma(e12, rid, in_bounds, [env.input, pos], [br_no, br_yes], [gm_int_fact()], sp);
   (e13, gm_nth_or(g, 0, pos))
 }
@@ -149,19 +186,19 @@ emit_match_scalar(
   sc: ScalarType,
 ) -> (ZirEmitter, ValueId) {
   if mode == #binary {
-    bits = match scalar_type_binary_bit_width(sc) { #none -> 8, w -> w };
-    emit_advance_fixed_bytes(em0, rid, env, pos, bits div 8)
+    bits = match scalar_type_binary_bit_width(sc) { #none -> SL_BITS_PER_BYTE, w -> w };
+    emit_advance_fixed_bytes(em0, rid, env, pos, bits div SL_BITS_PER_BYTE)
   } else {
     match sc {
       #bool -> {
-        (e1, t) = emit_match_bytes(em0, rid, env, pos, [116, 114, 117, 101]);
+        (e1, t) = emit_match_bytes(em0, rid, env, pos, sl_bytes_true());
         emit_choice_step(
           e1,
           rid,
           env,
           t,
           pos,
-          (e, br, b_env, saved) -> emit_match_bytes(e, br, b_env, saved, [102, 97, 108, 115, 101]),
+          (e, br, b_env, saved) -> emit_match_bytes(e, br, b_env, saved, sl_bytes_false()),
         )
       },
       #f64 -> emit_scan_text_float(em0, rid, env, pos),
@@ -183,7 +220,7 @@ local emit_scan_text_float(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: Va
     env,
     after_int,
     (e, br, b_env, bp) -> {
-      (ea, dot) = emit_match_bytes(e, br, b_env, bp, [46]);
+      (ea, dot) = emit_match_bytes(e, br, b_env, bp, [SL_ASCII[#dot]]);
       (eb, frac) = emit_guarded_pos(
         ea,
         br,
@@ -203,7 +240,7 @@ local emit_scan_text_int(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: Valu
   ZirEmitter,
   ValueId,
 ) {
-  (e1, minus) = emit_match_bytes(em0, rid, env, pos, [45]);
+  (e1, minus) = emit_match_bytes(em0, rid, env, pos, [SL_ASCII[#minus]]);
   (e2, z) = gm_emit_i(e1, rid, 0);
   (e3, has_m) = em_emit_prim(e2, rid, #ge, [minus, z], gm_bool_fact(), span_synthetic());
   (e4, start) = emit_select_int(e3, rid, has_m, pos, minus);
@@ -301,7 +338,7 @@ emit_scan_terminated(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId,
     [gm_nth_or(g, 0, in_b), ti, tl, gm_nth_or(g, 1, tpos), gm_nth_or(g, 2, tpos)],
   );
   (e19, neg1_init) = gm_emit_i(e18, rid, -1);
-  e20 = em_charge(e19, 4, bytes_per_zir_node() * 4);
+  e20 = em_charge(e19, SL_CHARGE_INT, bytes_per_zir_node() * SL_CHARGE_INT);
   (e21, outs) = em_emit_theta(
     e20,
     rid,
@@ -310,7 +347,7 @@ emit_scan_terminated(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId,
     [gm_bytes_fact(), gm_int_fact(), gm_int_fact(), gm_int_fact()],
     sp,
   );
-  (e21, gm_nth_or(outs, 3, neg1_init))
+  (e21, gm_nth_or(outs, SL_PARAM_POS, neg1_init))
 }
 
 /// Advances [pos] by fixed [width] bytes if `pos + width <= env.len`, else returns `-1`.
@@ -349,7 +386,7 @@ emit_guarded_pos(
   e5 = em_set_results(e4, br_fail, [neg1]);
   (e6, br_ok, bp) = em_create_region(e5, #gammaBranch, ps);
   b_env = scan_env_plain(gm_nth_or(bp, 0, env.input), gm_nth_or(bp, 1, env.len), gm_nth_or(bp, 2, env.depth));
-  (e7, next) = body_fn(e6, br_ok, b_env, gm_nth_or(bp, 3, pos));
+  (e7, next) = body_fn(e6, br_ok, b_env, gm_nth_or(bp, SL_PARAM_POS, pos));
   e8 = em_set_results(e7, br_ok, [next]);
   (e9, g) = em_emit_gamma(
     e8,
@@ -397,21 +434,21 @@ local emit_in_range(em0: ZirEmitter, rid: RegionId, b: ValueId, lo: int, hi: int
 
 /// Emits ASCII letter check (`A-Z` or `a-z`).
 local emit_is_alpha(em0: ZirEmitter, rid: RegionId, b: ValueId) -> (ZirEmitter, ValueId) {
-  (e1, up) = emit_in_range(em0, rid, b, 65, 90);
-  (e2, lo) = emit_in_range(e1, rid, b, 97, 122);
+  (e1, up) = emit_in_range(em0, rid, b, SL_ASCII[#upperA], SL_ASCII[#upperZ]);
+  (e2, lo) = emit_in_range(e1, rid, b, SL_ASCII[#lowerA], SL_ASCII[#lowerZ]);
   em_emit_prim(e2, rid, #or, [up, lo], gm_bool_fact(), span_synthetic())
 }
 
 /// Emits ASCII whitespace check (`' '`, `'\t'`, `'\r'`, `'\n'`).
 local emit_is_space(em0: ZirEmitter, rid: RegionId, b: ValueId) -> (ZirEmitter, ValueId) {
   sp = span_synthetic();
-  (e1, c0) = gm_emit_i(em0, rid, 32);
+  (e1, c0) = gm_emit_i(em0, rid, SL_ASCII[#space]);
   (e2, eq0) = em_emit_prim(e1, rid, #eq, [b, c0], gm_bool_fact(), sp);
-  (e3, c1) = gm_emit_i(e2, rid, 9);
+  (e3, c1) = gm_emit_i(e2, rid, SL_ASCII[#tab]);
   (e4, eq1) = em_emit_prim(e3, rid, #eq, [b, c1], gm_bool_fact(), sp);
-  (e5, c2) = gm_emit_i(e4, rid, 13);
+  (e5, c2) = gm_emit_i(e4, rid, SL_ASCII[#cr]);
   (e6, eq2) = em_emit_prim(e5, rid, #eq, [b, c2], gm_bool_fact(), sp);
-  (e7, c3) = gm_emit_i(e6, rid, 10);
+  (e7, c3) = gm_emit_i(e6, rid, SL_ASCII[#lf]);
   (e8, eq3) = em_emit_prim(e7, rid, #eq, [b, c3], gm_bool_fact(), sp);
   (e9, o0) = em_emit_prim(e8, rid, #or, [eq0, eq1], gm_bool_fact(), sp);
   (e10, o1) = em_emit_prim(e9, rid, #or, [eq2, eq3], gm_bool_fact(), sp);
@@ -438,14 +475,14 @@ emit_choice_step(
     param_spec_new(gm_int_fact()),
   ];
   (e3, br_keep, bp_k) = em_create_region(e2, #gammaBranch, ps);
-  e4 = em_set_results(e3, br_keep, [gm_nth_or(bp_k, 3, cur_best)]);
+  e4 = em_set_results(e3, br_keep, [gm_nth_or(bp_k, SL_PARAM_POS, cur_best)]);
   (e5, br_try, bp_t) = em_create_region(e4, #gammaBranch, ps);
   b_env = scan_env_plain(
     gm_nth_or(bp_t, 0, env.input),
     gm_nth_or(bp_t, 1, env.len),
     gm_nth_or(bp_t, 2, env.depth),
   );
-  (e6, next_best) = try_next(e5, br_try, b_env, gm_nth_or(bp_t, 4, saved_pos));
+  (e6, next_best) = try_next(e5, br_try, b_env, gm_nth_or(bp_t, SL_PARAM_SAVED, saved_pos));
   e7 = em_charge(em_set_results(e6, br_try, [next_best]), 2, bytes_per_zir_node() * 2);
   (e8, outs) = em_emit_gamma(
     e7,

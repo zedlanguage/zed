@@ -25,6 +25,9 @@ import syntax.format.{format_module};
 
 import syntax.parser.{parse_expr, parse_module};
 
+/// Auto-total map of synthetic file ID and ASCII template splice delimiters.
+local RW_ASCII = { #spliceFileId -> 3, #quote -> 34, #dollar -> 36, #backslash -> 92 };
+
 /// Result of applying a structural AST rewrite-by-example to Zed source code.
 struct RewritePlan { rewritten_source: Utf8String, match_count: int, matched_spans: [Span] }
 
@@ -106,7 +109,7 @@ apply_structural_rewrite(
               out' = match edits[i] { #outOfBounds -> out, e -> out.push(e.span) };
             }.out;
             spliced = apply_edits_bytes(source, edits);
-            (it4, reparsed) = parse_module(file_id_new(3), spliced, it3);
+            (it4, reparsed) = parse_module(file_id_new(RW_ASCII[#spliceFileId]), spliced, it3);
             if reparsed.errors.len > 0 { (it4, #err("rewritten source failed to re-parse cleanly")) } else {
               formatted = format_module(reparsed.arena, it4, reparsed.top_decls);
               plan = RewritePlan(rewritten_source: formatted, match_count: edits.len, matched_spans: spans);
@@ -284,18 +287,18 @@ local preprocess_metavars(src: Utf8String) -> (Utf8String, [(Utf8String, Utf8Str
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
     if in_str {
-      if b == 92 && i + 1 < n {
+      if b == RW_ASCII[#backslash] && i + 1 < n {
         i' = i + 2;
       } else {
-        if b == 34 {
+        if b == RW_ASCII[#quote] {
           in_str' = false;
         };
         i' = i + 1;
       };
-    } else if b == 34 {
+    } else if b == RW_ASCII[#quote] {
       in_str' = true;
       i' = i + 1;
-    } else if b == 36 && i + 1 < n && is_ident_start(bs[i + 1] else #outOfBounds -> 0) {
+    } else if b == RW_ASCII[#dollar] && i + 1 < n && is_ident_start(bs[i + 1] else #outOfBounds -> 0) {
       end_i = loop {
         initial .k = i + 1;
         while k < n && is_ident_cont(bs[k] else #outOfBounds -> 0);
@@ -405,18 +408,18 @@ local render_template_walk(
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
     if in_str {
-      if b == 92 && i + 1 < n {
+      if b == RW_ASCII[#backslash] && i + 1 < n {
         i' = i + 2;
       } else {
-        if b == 34 {
+        if b == RW_ASCII[#quote] {
           in_str' = false;
         };
         i' = i + 1;
       };
-    } else if b == 34 {
+    } else if b == RW_ASCII[#quote] {
       in_str' = true;
       i' = i + 1;
-    } else if b == 36 && i + 1 < n && is_ident_start(bs[i + 1] else #outOfBounds -> 0) {
+    } else if b == RW_ASCII[#dollar] && i + 1 < n && is_ident_start(bs[i + 1] else #outOfBounds -> 0) {
       end_i = loop {
         initial .k = i + 1;
         while k < n && is_ident_cont(bs[k] else #outOfBounds -> 0);

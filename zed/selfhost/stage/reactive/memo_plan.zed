@@ -31,6 +31,22 @@ import zir.ir.{ZirModule};
 
 import zir.ir_ids.{NodeId};
 
+/// Auto-total map of memoization cost-model parameters and scaling factors.
+local MEMO_COST = {
+  #lookupBase -> 24,
+  #hashBase -> 8,
+  #valBytesShift -> 8,
+  #overhead -> 16,
+  #floor -> 48,
+  #entryHdr -> 32,
+  #hitNarrowPct -> 75,
+  #hitWidePct -> 50,
+  #cutoffNarrowPct -> 60,
+  #cutoffWidePct -> 15,
+  #pctScale -> 100,
+  #densityScale -> 1_000,
+};
+
 /// Staged Rule-4 memo checkpoint candidate awaiting global density knapsack selection.
 struct MemoCandidate {
   node: NodeId,
@@ -75,7 +91,16 @@ stage_memo_candidate(
   } else if profile.memo_budget_bytes == 0 || profile.mem_weight == u64_max() {
     (mk_remark(nid, stratum, #inlineRecompute, 0, 0, #memoBudgetExhausted), candidates)
   } else {
-    tau_memo = max_int(sat_add_u64(sat_add_u64(24, sat_add_u64(8, s_val div 8)), 16), 48);
+    tau_memo = max_int(
+      sat_add_u64(
+        sat_add_u64(
+          MEMO_COST[#lookupBase],
+          sat_add_u64(MEMO_COST[#hashBase], s_val div MEMO_COST[#valBytesShift]),
+        ),
+        MEMO_COST[#overhead],
+      ),
+      MEMO_COST[#floor],
+    );
     if c_eval < tau_memo {
       (mk_remark(nid, stratum, #inlineRecompute, 0, 0, #belowMemoComputeFloor), candidates)
     } else {
@@ -113,20 +138,24 @@ local score_memo_candidate(
   profile: ReactivityProfile,
   candidates: [MemoCandidate],
 ) -> (ReactiveRemark, [MemoCandidate]) {
-  s_entry = sat_add_u64(sat_add_u64(32, s_val), 32);
+  s_entry = sat_add_u64(sat_add_u64(MEMO_COST[#entryHdr], s_val), MEMO_COST[#entryHdr]);
   narrow = is_narrow_waist(m, nid, spec);
-  p_hit = if narrow then 75 else 50;
-  p_cutoff = if narrow then 60 else 15;
-  gross_saved = sat_mul_u64(sat_mul_u64(profile.expected_waves, p_hit), sat_sub_u64(c_eval, 24)) div 100;
-  cost = sat_add_u64(48, sat_mul_u64(profile.mem_weight, s_entry));
+  p_hit = if narrow then MEMO_COST[#hitNarrowPct] else MEMO_COST[#hitWidePct];
+  p_cutoff = if narrow then MEMO_COST[#cutoffNarrowPct] else MEMO_COST[#cutoffWidePct];
+  gross_saved = sat_mul_u64(
+    sat_mul_u64(profile.expected_waves, p_hit),
+    sat_sub_u64(c_eval, MEMO_COST[#lookupBase]),
+  )
+    div MEMO_COST[#pctScale];
+  cost = sat_add_u64(MEMO_COST[#floor], sat_mul_u64(profile.mem_weight, s_entry));
   if gross_saved <= cost {
     (mk_remark(nid, stratum, #inlineRecompute, 0, 0, #insufficientMemoBenefit), candidates)
   } else {
     net_saved = sat_sub_u64(gross_saved, cost);
-    cutoff_bonus = sat_mul_u64(downstream_cost, p_cutoff) div 100;
+    cutoff_bonus = sat_mul_u64(downstream_cost, p_cutoff) div MEMO_COST[#pctScale];
     total_benefit = sat_add_u64(net_saved, cutoff_bonus);
     denom = max_int(s_entry, 1);
-    density_score = sat_mul_u64(total_benefit, 1_000) div denom else #divByZero -> 0;
+    density_score = sat_mul_u64(total_benefit, MEMO_COST[#densityScale]) div denom else #divByZero -> 0;
     budget_entries = max_int(profile.memo_budget_bytes div denom else #divByZero -> 1, 1);
     max_entries = if is_untrusted { min_int(budget_entries, profile.max_untrusted_entries) } else {
       budget_entries

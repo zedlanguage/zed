@@ -25,6 +25,21 @@ import syntax.ast.remap.{remap_child_exprs};
 
 import zir.bytes.{byte_list_to_str};
 
+/// Auto-total map of ASCII delimiter and prefix characters for literal parsing.
+local AST_ASCII = {
+  #quote -> 34,
+  #minus -> 45,
+  #zero -> 48,
+  #backslash -> 92,
+  #underscore -> 95,
+  #tab -> 9,
+  #lf -> 10,
+  #cr -> 13,
+};
+
+/// Auto-total map of integer literal radices and hex digit offsets.
+local AST_RADIX = { #bin -> 2, #oct -> 8, #dec -> 10, #hex -> 16, #hexLowerOff -> 87, #hexUpperOff -> 55 };
+
 /// Lightweight resolution lookup view over the real `syntax.ast` and `intern.interner` IDs.
 ///
 /// ## Fields
@@ -334,16 +349,17 @@ parse_int_lexeme_str(raw: Utf8String) -> int | #none {
   n = raw.byte_len;
   if n == 0 { #none } else {
     first = raw.byte_at(0) else #outOfBounds -> 0;
-    neg = first == 45;
+    neg = first == AST_ASCII[#minus];
     start0 = if neg then 1 else 0;
     if start0 >= n { #none } else {
       b0 = raw.byte_at(start0) else #outOfBounds -> 0;
       b1 = if start0 + 1 < n then (raw.byte_at(start0 + 1) else #outOfBounds -> 0) else 0;
-      (radix, start) = if b0 == 48 && b1 is int[88, 120] then (16, start0 + 2) else if b0 == 48
-        && b1 is int[66, 98] then (2, start0 + 2) else if b0 == 48 && b1 is int[79, 111] then (
-        8,
+      (radix, start) = if b0 == AST_ASCII[#zero] && b1 is int[88, 120] then (
+        AST_RADIX[#hex],
         start0 + 2,
-      ) else (10, start0);
+      ) else if b0 == AST_ASCII[#zero] && b1 is int[66, 98] then (AST_RADIX[#bin], start0 + 2) else if b0
+        == AST_ASCII[#zero]
+        && b1 is int[79, 111] then (AST_RADIX[#oct], start0 + 2) else (AST_RADIX[#dec], start0);
       st = loop {
         initial i = start;
         initial .acc = 0;
@@ -351,9 +367,9 @@ parse_int_lexeme_str(raw: Utf8String) -> int | #none {
         initial .ok = true;
         while i < n && ok;
         ch = raw.byte_at(i) else #outOfBounds -> 0;
-        if ch != 95 {
-          d = if ch is int[48..=57] then ch - 48 else if ch is int[97..=102] then ch
-            - 87 else if ch is int[65..=70] then ch - 55 else -1;
+        if ch != AST_ASCII[#underscore] {
+          d = if ch is int[48..=57] then ch - AST_ASCII[#zero] else if ch is int[97..=102] then ch
+            - AST_RADIX[#hexLowerOff] else if ch is int[65..=70] then ch - AST_RADIX[#hexUpperOff] else -1;
           if d < 0 || d >= radix {
             ok' = false;
           } else {
@@ -380,20 +396,27 @@ unescape_string_lit_str(raw: Utf8String) -> Utf8String | #none {
   if n < 2 { #none } else {
     q0 = raw.byte_at(0) else #outOfBounds -> 0;
     q1 = raw.byte_at(n - 1) else #outOfBounds -> 0;
-    if q0 != 34 || q1 != 34 { #none } else {
+    if q0 != AST_ASCII[#quote] || q1 != AST_ASCII[#quote] { #none } else {
       st = loop {
         initial i = 1;
         initial .bs: [int] = [];
         initial .ok = true;
         while i < n - 1 && ok;
         b = raw.byte_at(i) else #outOfBounds -> 0;
-        if b == 92 {
+        if b == AST_ASCII[#backslash] {
           if i + 1 >= n - 1 {
             ok' = false;
             i' = n;
           } else {
             esc = raw.byte_at(i + 1) else #outOfBounds -> 0;
-            decoded = match esc { 110 -> 10, 114 -> 13, 116 -> 9, 92 -> 92, 34 -> 34, _ -> -1 };
+            decoded = match esc {
+              110 -> AST_ASCII[#lf],
+              114 -> AST_ASCII[#cr],
+              116 -> AST_ASCII[#tab],
+              92 -> AST_ASCII[#backslash],
+              34 -> AST_ASCII[#quote],
+              _ -> -1,
+            };
             if decoded < 0 {
               ok' = false;
             } else {

@@ -47,6 +47,27 @@ import syntax.ast.expr_ops.{BinOp, UnaryOp};
 
 import zir.ir_ops.{ConstVal};
 
+/// Auto-total map of synthetic kernel atom slot offsets above `synth_atom_base()`.
+local SYNTH_ATOM_OFF = {
+  #empty -> 3,
+  #none -> 4,
+  #errs -> 5,
+  #boundary -> 6,
+  #invalid -> 7,
+  #ok -> 8,
+  #full -> 9,
+  #ioError -> 10,
+  #collision -> 11,
+  #assertEmpty -> 12,
+  #left -> 13,
+  #right -> 14,
+  #removed -> 15,
+  #changed -> 16,
+  #added -> 17,
+  #badEncoding -> 18,
+  #notFinite -> 19,
+};
+
 /// Disjoint high sentinel symbol base for uninterned built-in atoms (`0xFFFF_FF00`).
 synth_atom_base() -> int = 4294967040;
 
@@ -57,33 +78,31 @@ local get_atom_or_synth(interner: StringInterner, name: Utf8String, off: int) ->
 
 /// Constructs a `BuiltinAtoms` table from a read-only [interner] without mutating it.
 ///
-/// Mirrors `builtin_atoms_from_ref`.
 builtin_atoms_from_ref(interner: StringInterner) -> BuiltinAtoms = BuiltinAtoms(
   div_by_zero: get_atom_or_synth(interner, "divByZero", 0),
   out_of_bounds: get_atom_or_synth(interner, "outOfBounds", 1),
   not_found: get_atom_or_synth(interner, "notFound", 2),
-  empty: get_atom_or_synth(interner, "empty", 3),
-  none: get_atom_or_synth(interner, "none", 4),
-  errs: get_atom_or_synth(interner, "errs", 5),
-  boundary: get_atom_or_synth(interner, "boundary", 6),
-  invalid: get_atom_or_synth(interner, "invalid", 7),
-  ok: get_atom_or_synth(interner, "ok", 8),
-  full: get_atom_or_synth(interner, "full", 9),
-  io_error: get_atom_or_synth(interner, "ioError", 10),
-  collision: get_atom_or_synth(interner, "collision", 11),
-  assert_empty: get_atom_or_synth(interner, "assertEmpty", 12),
-  left: get_atom_or_synth(interner, "left", 13),
-  right: get_atom_or_synth(interner, "right", 14),
-  removed: get_atom_or_synth(interner, "removed", 15),
-  changed: get_atom_or_synth(interner, "changed", 16),
-  added: get_atom_or_synth(interner, "added", 17),
-  bad_encoding: get_atom_or_synth(interner, "badEncoding", 18),
-  not_finite: get_atom_or_synth(interner, "notFinite", 19),
+  empty: get_atom_or_synth(interner, "empty", SYNTH_ATOM_OFF[#empty]),
+  none: get_atom_or_synth(interner, "none", SYNTH_ATOM_OFF[#none]),
+  errs: get_atom_or_synth(interner, "errs", SYNTH_ATOM_OFF[#errs]),
+  boundary: get_atom_or_synth(interner, "boundary", SYNTH_ATOM_OFF[#boundary]),
+  invalid: get_atom_or_synth(interner, "invalid", SYNTH_ATOM_OFF[#invalid]),
+  ok: get_atom_or_synth(interner, "ok", SYNTH_ATOM_OFF[#ok]),
+  full: get_atom_or_synth(interner, "full", SYNTH_ATOM_OFF[#full]),
+  io_error: get_atom_or_synth(interner, "ioError", SYNTH_ATOM_OFF[#ioError]),
+  collision: get_atom_or_synth(interner, "collision", SYNTH_ATOM_OFF[#collision]),
+  assert_empty: get_atom_or_synth(interner, "assertEmpty", SYNTH_ATOM_OFF[#assertEmpty]),
+  left: get_atom_or_synth(interner, "left", SYNTH_ATOM_OFF[#left]),
+  right: get_atom_or_synth(interner, "right", SYNTH_ATOM_OFF[#right]),
+  removed: get_atom_or_synth(interner, "removed", SYNTH_ATOM_OFF[#removed]),
+  changed: get_atom_or_synth(interner, "changed", SYNTH_ATOM_OFF[#changed]),
+  added: get_atom_or_synth(interner, "added", SYNTH_ATOM_OFF[#added]),
+  bad_encoding: get_atom_or_synth(interner, "badEncoding", SYNTH_ATOM_OFF[#badEncoding]),
+  not_finite: get_atom_or_synth(interner, "notFinite", SYNTH_ATOM_OFF[#notFinite]),
 );
 
 /// Constructs a synthetic `BuiltinAtoms` table for interner-free constant folds.
 ///
-/// Mirrors `synthetic_builtin_atoms`.
 synthetic_builtin_atoms() -> BuiltinAtoms = builtin_atoms_from_ref(interner_new());
 
 /// Converts a ZIR `ConstVal` into a `ValArena` value (`const_to_kernel_value`).
@@ -188,7 +207,6 @@ local is_runtime_failure_atom(sym: SymId, atoms: BuiltinAtoms) -> bool {
 
 /// Evaluates surface equality via `zed-kernel`'s `Prim::Eq` (`-0.0 == +0.0`, `NaN != NaN`).
 ///
-/// Mirrors `eval_surface_eq_kernel`.
 eval_surface_eq_kernel(a: ConstVal, b: ConstVal) -> bool = match run_kernel_prim(
   #eq,
   [a, b],
@@ -202,7 +220,6 @@ eval_surface_eq_kernel(a: ConstVal, b: ConstVal) -> bool = match run_kernel_prim
 
 /// Evaluates unary R1 operators (`-`, `!`) via metered `zed-kernel`.
 ///
-/// Mirrors `eval_unary_metered`.
 eval_unary_metered(op: UnaryOp, val: ConstVal, atoms: BuiltinAtoms, limits: StageLimits) -> #ok(ConstVal)
   | #err(ResidualReason) {
   spec: (Prim, bool) | #none = match op {
@@ -223,7 +240,6 @@ eval_unary_metered(op: UnaryOp, val: ConstVal, atoms: BuiltinAtoms, limits: Stag
 
 /// Returns `true` when integer `+`, `-`, or `*` provably exceeds [max_bits].
 ///
-/// Mirrors `int_arith_exceeds_bit_budget`.
 int_arith_exceeds_bit_budget(op: BinOp, lhs: ConstVal, rhs: ConstVal, max_bits: int) -> bool {
   match (lhs, rhs) {
     (#int(a), #int(b)) -> {
@@ -241,7 +257,6 @@ int_arith_exceeds_bit_budget(op: BinOp, lhs: ConstVal, rhs: ConstVal, max_bits: 
 
 /// Returns `true` when integer exponentiation `base ^ exp` provably exceeds [max_bits].
 ///
-/// Mirrors `pow_exceeds_bit_budget`.
 pow_exceeds_bit_budget(base: int, exp: int, max_bits: int) -> bool {
   if exp == 0 || base is int[-1..=1] { false } else if exp < 0 { true } else {
     bl = int_bit_len(int_from_zed(if base < 0 then -base else base));
@@ -301,7 +316,6 @@ local classify_binary_kernel_prim(op: BinOp, lhs: ConstVal, rhs: ConstVal) -> #o
 
 /// Evaluates binary R1 operators via metered `zed-kernel` with Figueroa-exact `f32` and `Pow` bit-budgeting.
 ///
-/// Mirrors `eval_binary_metered`.
 eval_binary_metered(
   op: BinOp,
   lhs: ConstVal,
@@ -412,9 +426,6 @@ local eval_unary_prelude_metered(
 
 /// Evaluates pure R1 prelude functions (`abs`, `min`, `max`, `len`, `Utf8String`, `int`, `f64`, `f32`,
 /// `show`, `bitAnd`, `bitOr`, `bitXor`, `bitNot`, `shl`, `shr`, `from_codepoint`, `str_from_bytes`) via
-/// metered `zed-kernel`.
-///
-/// Mirrors `eval_prelude_metered`.
 eval_prelude_metered(
   name: Utf8String,
   args: [ConstVal],

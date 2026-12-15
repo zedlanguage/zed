@@ -11,6 +11,58 @@ import zir.error.{ZirError};
 
 import zir.ir_ids.{NodeId, ValueId};
 
+/// Stratum tier code for wave-reactive nodes.
+local STRATUM_TIER_WAVE = 3;
+
+/// Stratum tier code for hot-transient nodes.
+local STRATUM_TIER_HOT = 4;
+
+/// Maximum sentinel depth for hot-transient strata (`u16::MAX`).
+local STRATUM_HOT_DEPTH = 65_535;
+
+/// Auto-total map of hoist/memo decision reason codes.
+local RM_REASON_TAG = {
+  #initOnceHoisted -> 3,
+  #loopInvariantHoisted -> 4,
+  #loopInvariantLazyGuarded -> 5,
+  #fallibleZeroTripRefused -> 6,
+  #hoistMemoryCostTooHigh -> 7,
+  #memoCheckpointAdmitted -> 8,
+  #reactiveDisabled -> 9,
+  #belowMemoComputeFloor -> 10,
+  #insufficientMemoBenefit -> 11,
+  #memoBudgetExhausted -> 12,
+  #secretOrCryptosafeCeiling -> 13,
+  #impureEffectCeiling -> 14,
+  #structuralControlNode -> 15,
+};
+
+/// Auto-total map of profile compile work budgets.
+local RM_WORK_BUDGET = {
+  #fast -> 100_000,
+  #balanced -> 10_000_000,
+  #max -> 100_000_000,
+  #reactive -> 500_000,
+};
+
+/// Auto-total map of profile LUT code budgets (bytes).
+local RM_LUT_BYTES = { #fast -> 4_096, #balanced -> 65_536, #max -> 1_048_576, #reactive -> 32_768 };
+
+/// Auto-total map of profile memo budgets (bytes).
+local RM_MEMO_BYTES = { #balanced -> 4_194_304, #max -> 67_108_864, #reactive -> 16_777_216 };
+
+/// Auto-total map of profile untrusted-entry caps.
+local RM_UNTRUSTED_CAP = { #balanced -> 1_024, #max -> 16_384, #reactive -> 4_096 };
+
+/// Auto-total map of profile expected run counts.
+local RM_EXPECTED_RUNS = { #fast -> 64, #balanced -> 256, #max -> 1_024, #reactive -> 128 };
+
+/// Auto-total map of profile expected wave counts.
+local RM_EXPECTED_WAVES = { #balanced -> 64, #max -> 256, #reactive -> 128 };
+
+/// Auto-total map of profile compile and code-size weights.
+local RM_WEIGHT = { #compile -> 4, #codeFast -> 16, #codeBalanced -> 4, #codeReactive -> 8 };
+
 /// Five-tier totally ordered variability stratum lattice (`design/05-07 §2`).
 ///
 /// ## Variants
@@ -27,8 +79,8 @@ stratum_order_key(s: ChangeStratum) -> (int, int) {
     #staticStratum -> (0, 0),
     #initOnce -> (1, 0),
     #loopInvariant(d) -> (2, d),
-    #waveReactive(d) -> (3, d),
-    #hotTransient -> (4, 65_535),
+    #waveReactive(d) -> (STRATUM_TIER_WAVE, d),
+    #hotTransient -> (STRATUM_TIER_HOT, STRATUM_HOT_DEPTH),
   }
 }
 
@@ -91,61 +143,61 @@ struct ReactivityProfile {
 /// Built-in `#tiny` profile (`design/05-07 §3.1`): folding + scalar hoisting only, `0 B` memo.
 profile_tiny() -> ReactivityProfile = ReactivityProfile(
   kind: #tiny,
-  compile_work_budget: 100_000,
-  compile_weight: 4,
-  lut_code_budget_bytes: 4_096,
-  code_size_weight: 16,
+  compile_work_budget: RM_WORK_BUDGET[#fast],
+  compile_weight: RM_WEIGHT[#compile],
+  lut_code_budget_bytes: RM_LUT_BYTES[#fast],
+  code_size_weight: RM_WEIGHT[#codeFast],
   memo_budget_bytes: 0,
   mem_weight: u64_max(),
   max_untrusted_entries: 0,
   reactive_enabled: false,
-  expected_runs: 64,
+  expected_runs: RM_EXPECTED_RUNS[#fast],
   expected_waves: 0,
 );
 
 /// Built-in `#balanced` profile (`design/05-07 §3.1`, default).
 profile_balanced() -> ReactivityProfile = ReactivityProfile(
   kind: #balanced,
-  compile_work_budget: 10_000_000,
+  compile_work_budget: RM_WORK_BUDGET[#balanced],
   compile_weight: 2,
-  lut_code_budget_bytes: 65_536,
-  code_size_weight: 4,
-  memo_budget_bytes: 4_194_304,
+  lut_code_budget_bytes: RM_LUT_BYTES[#balanced],
+  code_size_weight: RM_WEIGHT[#codeBalanced],
+  memo_budget_bytes: RM_MEMO_BYTES[#balanced],
   mem_weight: 2,
-  max_untrusted_entries: 1_024,
+  max_untrusted_entries: RM_UNTRUSTED_CAP[#balanced],
   reactive_enabled: true,
-  expected_runs: 256,
-  expected_waves: 64,
+  expected_runs: RM_EXPECTED_RUNS[#balanced],
+  expected_waves: RM_EXPECTED_WAVES[#balanced],
 );
 
 /// Built-in `#throughput` profile (`design/05-07 §3.1`).
 profile_throughput() -> ReactivityProfile = ReactivityProfile(
   kind: #throughput,
-  compile_work_budget: 100_000_000,
+  compile_work_budget: RM_WORK_BUDGET[#max],
   compile_weight: 1,
-  lut_code_budget_bytes: 1_048_576,
+  lut_code_budget_bytes: RM_LUT_BYTES[#max],
   code_size_weight: 1,
-  memo_budget_bytes: 67_108_864,
+  memo_budget_bytes: RM_MEMO_BYTES[#max],
   mem_weight: 1,
-  max_untrusted_entries: 16_384,
+  max_untrusted_entries: RM_UNTRUSTED_CAP[#max],
   reactive_enabled: true,
-  expected_runs: 1_024,
-  expected_waves: 256,
+  expected_runs: RM_EXPECTED_RUNS[#max],
+  expected_waves: RM_EXPECTED_WAVES[#max],
 );
 
 /// Built-in `#playground` profile (`design/05-07 §3.1`): fast compile + responsive waves.
 profile_playground() -> ReactivityProfile = ReactivityProfile(
   kind: #playground,
-  compile_work_budget: 500_000,
-  compile_weight: 4,
-  lut_code_budget_bytes: 32_768,
-  code_size_weight: 8,
-  memo_budget_bytes: 16_777_216,
+  compile_work_budget: RM_WORK_BUDGET[#reactive],
+  compile_weight: RM_WEIGHT[#compile],
+  lut_code_budget_bytes: RM_LUT_BYTES[#reactive],
+  code_size_weight: RM_WEIGHT[#codeReactive],
+  memo_budget_bytes: RM_MEMO_BYTES[#reactive],
   mem_weight: 1,
-  max_untrusted_entries: 4_096,
+  max_untrusted_entries: RM_UNTRUSTED_CAP[#reactive],
   reactive_enabled: true,
-  expected_runs: 128,
-  expected_waves: 128,
+  expected_runs: RM_EXPECTED_RUNS[#reactive],
+  expected_waves: RM_EXPECTED_WAVES[#reactive],
 );
 
 /// Returns the default [ReactivityProfile] (`#balanced`).
@@ -250,19 +302,19 @@ reactive_reason_tag(r: ReactiveReason) -> int = match r {
   #staticFoldProfitable -> 0,
   #staticLutProfitable -> 1,
   #compileOrLutBudgetExhausted -> 2,
-  #initOnceHoisted -> 3,
-  #loopInvariantHoisted -> 4,
-  #loopInvariantLazyGuarded -> 5,
-  #fallibleZeroTripRefused -> 6,
-  #hoistMemoryCostTooHigh -> 7,
-  #memoCheckpointAdmitted -> 8,
-  #reactiveDisabled -> 9,
-  #belowMemoComputeFloor -> 10,
-  #insufficientMemoBenefit -> 11,
-  #memoBudgetExhausted -> 12,
-  #secretOrCryptosafeCeiling -> 13,
-  #impureEffectCeiling -> 14,
-  #structuralControlNode -> 15,
+  #initOnceHoisted -> RM_REASON_TAG[#initOnceHoisted],
+  #loopInvariantHoisted -> RM_REASON_TAG[#loopInvariantHoisted],
+  #loopInvariantLazyGuarded -> RM_REASON_TAG[#loopInvariantLazyGuarded],
+  #fallibleZeroTripRefused -> RM_REASON_TAG[#fallibleZeroTripRefused],
+  #hoistMemoryCostTooHigh -> RM_REASON_TAG[#hoistMemoryCostTooHigh],
+  #memoCheckpointAdmitted -> RM_REASON_TAG[#memoCheckpointAdmitted],
+  #reactiveDisabled -> RM_REASON_TAG[#reactiveDisabled],
+  #belowMemoComputeFloor -> RM_REASON_TAG[#belowMemoComputeFloor],
+  #insufficientMemoBenefit -> RM_REASON_TAG[#insufficientMemoBenefit],
+  #memoBudgetExhausted -> RM_REASON_TAG[#memoBudgetExhausted],
+  #secretOrCryptosafeCeiling -> RM_REASON_TAG[#secretOrCryptosafeCeiling],
+  #impureEffectCeiling -> RM_REASON_TAG[#impureEffectCeiling],
+  #structuralControlNode -> RM_REASON_TAG[#structuralControlNode],
 };
 
 /// Canonical debug name matching Rust `Debug` for `ReactiveReason`.

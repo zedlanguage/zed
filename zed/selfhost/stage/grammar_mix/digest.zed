@@ -59,8 +59,62 @@ import zir.facts.{EdgeFact};
 
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
+/// Auto-total tag map for grammar mode discriminants.
+local GM_MODE_TAG = { #text -> 0x01, #binary -> 0x02 };
+
+/// Auto-total tag map for grammar rule kinds.
+local GM_RULE_KIND_TAG = { #structPhrase -> 0x01, #token -> 0x02, #union -> 0x03, #binaryStruct -> 0x04 };
+
+/// Auto-total tag map for grammar expression and section hash tags.
+local GM_DIG_A = { #spec -> 0xFF, #rule -> 0x11, #seq -> 0x21, #alt -> 0x22, #item -> 0x23 };
+
+/// Auto-total tag map for grammar leaf-expression hash tags.
+local GM_DIG_B = { #lit -> 0x24, #bytes -> 0x25, #cc -> 0x26, #sc -> 0x27, #ref -> 0x28 };
+
+/// Auto-total tag map for grammar repeat quantifiers.
+local GM_REPEAT_TAG = { #one -> 0x01, #zeroOrMore -> 0x02, #oneOrMore -> 0x03, #optional -> 0x04 };
+
+/// Auto-total tag map for character-class discriminants.
+local GM_CHAR_CLASS_TAG = { #alpha -> 0x01, #digit -> 0x02, #alnum -> 0x03, #space -> 0x04, #any -> 0x05 };
+
+/// Auto-total tag map for scalar-type discriminants.
+local GM_SCALAR_TYPE_TAG = {
+  #int -> 0x01,
+  #bool -> 0x02,
+  #f64 -> 0x03,
+  #f32 -> 0x04,
+  #u8 -> 0x05,
+  #u16 -> 0x06,
+  #u32 -> 0x07,
+  #u64 -> 0x08,
+  #i8 -> 0x09,
+  #i16 -> 0x0A,
+  #i32 -> 0x0B,
+  #i64 -> 0x0C,
+};
+
+/// Auto-total tag map for binary-grammar facet discriminants.
+local GM_FACET_TAG = {
+  #bits -> 0x41,
+  #endian -> 0x42,
+  #bitOrder -> 0x43,
+  #length -> 0x44,
+  #tagged -> 0x45,
+  #at -> 0x46,
+  #terminated -> 0x47,
+  #hintAlt -> 0x48,
+};
+
+/// Auto-total tag map for endianness discriminants.
+local GM_ENDIAN_TAG = { #big -> 0x01, #little -> 0x02 };
+
+/// Auto-total tag map for bit-order discriminants.
+local GM_BIT_ORDER_TAG = { #msb -> 0x01, #lsb -> 0x02 };
+
+/// Auto-total map of grammar parameter slot offsets and UTF-8 continuation constants.
+local GM_SLOT = { #sccStart -> 3, #sccBests -> 4, #utf8Cont -> 128, #utf8Mask -> 192 };
+
 /// Computes a canonical BLAKE3 digest of [spec] independent of top-level rule declaration order and symbol
-/// interning IDs while preserving ordered-choice alternative order.
 compute_spec_digest(spec: UserGrammarSpec, mode: GrammarMode) -> Digest {
   raw = loop i {
     initial .ds: [Digest] = [];
@@ -71,7 +125,7 @@ compute_spec_digest(spec: UserGrammarSpec, mode: GrammarMode) -> Digest {
     };
   }.ds;
   sorted = sort_digests(raw);
-  mtag = match mode { #text -> 0x01, #binary -> 0x02 };
+  mtag = GM_MODE_TAG[mode];
   h0 = hasher_new(#zir).write_tag(dom_user_grammar_plan()).write_tag(mtag).write_u64(sorted.len);
   h_end = loop i {
     initial .h = h0;
@@ -88,10 +142,10 @@ compute_combined_plan_digest(
   parser_zir_digest: Digest,
   printer_zir_digest: Digest,
 ) -> Digest {
-  mtag = match mode { #text -> 0x01, #binary -> 0x02 };
+  mtag = GM_MODE_TAG[mode];
   hasher_new(#zir)
     .write_tag(dom_user_grammar_plan())
-    .write_tag(0xFF)
+    .write_tag(GM_DIG_A[#spec])
     .write_tag(mtag)
     .write_digest(spec_digest)
     .write_digest(parser_zir_digest)
@@ -100,8 +154,8 @@ compute_combined_plan_digest(
 
 /// Hashes one grammar rule's name, kind, and expression tree iteratively.
 local hash_single_rule(spec: UserGrammarSpec, name: SymId, kind: RuleKind, body: GExprId) -> Digest {
-  ktag = match kind { #structPhrase -> 0x01, #token -> 0x02, #union -> 0x03, #binaryStruct -> 0x04 };
-  h0 = hasher_new(#zir).write_tag(0x11).write_str(spec_sym_str(spec, name)).write_tag(ktag);
+  ktag = GM_RULE_KIND_TAG[kind];
+  h0 = hasher_new(#zir).write_tag(GM_DIG_A[#rule]).write_str(spec_sym_str(spec, name)).write_tag(ktag);
   hash_expr_iterative(spec, body, h0).finish
 }
 
@@ -116,12 +170,12 @@ local hash_expr_iterative(spec: UserGrammarSpec, root: GExprId, h0: FramedHasher
     match spec.exprs[id] else #outOfBounds -> #literal("") {
       #choice(sl) -> {
         kids = spec_child_slice(spec, sl.start, sl.len);
-        h' = h.write_tag(0x21).write_u32(sl.len);
+        h' = h.write_tag(GM_DIG_A[#seq]).write_u32(sl.len);
         stk' = push_gexprs_rev(kids, rest);
       },
       #seq(sl) -> {
         kids = spec_child_slice(spec, sl.start, sl.len);
-        h' = h.write_tag(0x22).write_u32(sl.len);
+        h' = h.write_tag(GM_DIG_A[#alt]).write_u32(sl.len);
         stk' = push_gexprs_rev(kids, rest);
       },
       #item(it) -> {
@@ -131,23 +185,23 @@ local hash_expr_iterative(spec: UserGrammarSpec, root: GExprId, h0: FramedHasher
         stk' = s1.push(it.primary);
       },
       #literal(s) -> {
-        h' = h.write_tag(0x24).write_str(s);
+        h' = h.write_tag(GM_DIG_B[#lit]).write_str(s);
         stk' = rest;
       },
       #bytesLit(bs) -> {
-        h' = h.write_tag(0x25).write_bytes(bs);
+        h' = h.write_tag(GM_DIG_B[#bytes]).write_bytes(bs);
         stk' = rest;
       },
       #charClass(cc) -> {
-        h' = h.write_tag(0x26).write_tag(char_class_tag(cc));
+        h' = h.write_tag(GM_DIG_B[#cc]).write_tag(GM_CHAR_CLASS_TAG[cc]);
         stk' = rest;
       },
       #scalar(sc) -> {
-        h' = h.write_tag(0x27).write_tag(scalar_type_tag(sc));
+        h' = h.write_tag(GM_DIG_B[#sc]).write_tag(GM_SCALAR_TYPE_TAG[sc]);
         stk' = rest;
       },
       #ruleRef(sym) -> {
-        h' = h.write_tag(0x28).write_str(spec_sym_str(spec, sym));
+        h' = h.write_tag(GM_DIG_B[#ref]).write_str(spec_sym_str(spec, sym));
         stk' = rest;
       },
     };
@@ -173,12 +227,12 @@ local hash_item_header(
   facets_len: int,
   h0: FramedHasher,
 ) -> FramedHasher {
-  h1 = h0.write_tag(0x23);
+  h1 = h0.write_tag(GM_DIG_A[#item]);
   h2 = match capture {
     #none -> h1.write_bool(false),
     sym -> h1.write_bool(true).write_str(spec_sym_str(spec, sym)),
   };
-  rtag = match repeat { #one -> 0x01, #zeroOrMore -> 0x02, #oneOrMore -> 0x03, #optional -> 0x04 };
+  rtag = GM_REPEAT_TAG[repeat];
   facets = spec_item_facets(spec, facets_start, facets_len);
   h3 = h2.write_tag(rtag).write_bool(has_sep).write_u32(facets.len);
   loop i {
@@ -188,49 +242,27 @@ local hash_item_header(
   }.h
 }
 
-/// Canonical tag byte for `CharClass`.
-local char_class_tag(cc: CharClass) -> int = match cc {
-  #alpha -> 0x01,
-  #digit -> 0x02,
-  #alnum -> 0x03,
-  #space -> 0x04,
-  #any -> 0x05,
-};
-
-/// Canonical tag byte for `ScalarType`.
-local scalar_type_tag(sc: ScalarType) -> int = match sc {
-  #int -> 0x01,
-  #bool -> 0x02,
-  #f64 -> 0x03,
-  #f32 -> 0x04,
-  #u8 -> 0x05,
-  #u16 -> 0x06,
-  #u32 -> 0x07,
-  #u64 -> 0x08,
-  #i8 -> 0x09,
-  #i16 -> 0x0A,
-  #i32 -> 0x0B,
-  #i64 -> 0x0C,
-};
-
 /// Hashes one `GrammarFacet` into [h].
 local hash_facet(spec: UserGrammarSpec, facet: GrammarFacet, h: FramedHasher) -> FramedHasher {
   match facet {
-    #bits(b) -> h.write_tag(0x41).write_u32(b),
-    #endian(e) -> h.write_tag(0x42).write_tag(match e { #big -> 0x01, #little -> 0x02 }),
-    #bitOrder(bo) -> h.write_tag(0x43).write_tag(match bo { #msb -> 0x01, #lsb -> 0x02 }),
-    #length(f) -> h.write_tag(0x44).write_str(spec_sym_str(spec, f)),
+    #bits(b) -> h.write_tag(GM_FACET_TAG[#bits]).write_u32(b),
+    #endian(e) -> h.write_tag(GM_FACET_TAG[#endian]).write_tag(GM_ENDIAN_TAG[e]),
+    #bitOrder(bo) -> h.write_tag(GM_FACET_TAG[#bitOrder]).write_tag(GM_BIT_ORDER_TAG[bo]),
+    #length(f) -> h.write_tag(GM_FACET_TAG[#length]).write_str(spec_sym_str(spec, f)),
     #tagged(tg) -> {
-      h1 = h.write_tag(0x45).write_str(spec_sym_str(spec, tg.tag_field)).write_u64(tg.tags.len);
+      h1 = h
+        .write_tag(GM_FACET_TAG[#tagged])
+        .write_str(spec_sym_str(spec, tg.tag_field))
+        .write_u64(tg.tags.len);
       loop i {
         initial .ht = h1;
         while i < tg.tags.len;
         ht' = ht.write_i64(tg.tags[i] else #outOfBounds -> 0);
       }.ht
     },
-    #at(off) -> h.write_tag(0x46).write_u64(off),
-    #terminated(b) -> h.write_tag(0x47).write_tag(b),
-    #hintAlt(w) -> h.write_tag(0x48).write_str(spec_sym_str(spec, w)),
+    #at(off) -> h.write_tag(GM_FACET_TAG[#at]).write_u64(off),
+    #terminated(b) -> h.write_tag(GM_FACET_TAG[#terminated]).write_tag(b),
+    #hintAlt(w) -> h.write_tag(GM_FACET_TAG[#hintAlt]).write_str(spec_sym_str(spec, w)),
   }
 }
 
@@ -271,16 +303,16 @@ env_from_params(template: ScanEnv, bp: [ValueId]) -> (ScanEnv, int) {
     gm_nth_or(bp, 2, template.depth),
   );
   match template.scc_start {
-    #none -> (base, 3),
+    #none -> (base, GM_SLOT[#sccStart]),
     spos -> {
-      s_val = gm_nth_or(bp, 3, spos);
+      s_val = gm_nth_or(bp, GM_SLOT[#sccStart], spos);
       bests = loop j {
         initial .out: [ValueId] = [];
         while j < template.scc_bests.len;
         def_b = template.scc_bests[j] else #outOfBounds -> 0;
-        out' = out.push(gm_nth_or(bp, 4 + j, def_b));
+        out' = out.push(gm_nth_or(bp, GM_SLOT[#sccBests] + j, def_b));
       }.out;
-      (base with { scc_start = s_val, scc_bests = bests }, 4 + template.scc_bests.len)
+      (base with { scc_start = s_val, scc_bests = bests }, GM_SLOT[#sccBests] + template.scc_bests.len)
     },
   }
 }
@@ -361,10 +393,10 @@ emit_utf8_cp_offset(em0: ZirEmitter, rid: RegionId, input: ValueId, byte_pos: Va
   ti = gm_nth_or(tp, 0, b_in);
   tlim = gm_nth_or(tp, 1, b_lim);
   tidx = gm_nth_or(tp, 2, zero);
-  tcp = gm_nth_or(tp, 3, zero);
+  tcp = gm_nth_or(tp, GM_SLOT[#sccStart], zero);
   (e8, b) = em_emit_prim(e7, tbody, #bytesGet, [ti, tidx], gm_int_fact(), sp);
-  (e9, c128) = gm_emit_i(e8, tbody, 128);
-  (e10, c192) = gm_emit_i(e9, tbody, 192);
+  (e9, c128) = gm_emit_i(e8, tbody, GM_SLOT[#utf8Cont]);
+  (e10, c192) = gm_emit_i(e9, tbody, GM_SLOT[#utf8Mask]);
   (e11, lt128) = em_emit_prim(e10, tbody, #lt, [b, c128], gm_bool_fact(), sp);
   (e12, ge192) = em_emit_prim(e11, tbody, #ge, [b, c192], gm_bool_fact(), sp);
   (e13, is_lead) = em_emit_prim(e12, tbody, #or, [lt128, ge192], gm_bool_fact(), sp);
@@ -383,7 +415,7 @@ emit_utf8_cp_offset(em0: ZirEmitter, rid: RegionId, input: ValueId, byte_pos: Va
     [gm_bytes_fact(), gm_int_fact(), gm_int_fact(), gm_int_fact()],
     sp,
   );
-  e22 = em_set_results(e21, br_nz, [gm_nth_or(t_outs, 3, z_in)]);
+  e22 = em_set_results(e21, br_nz, [gm_nth_or(t_outs, GM_SLOT[#sccStart], z_in)]);
   (e23, g) = em_emit_gamma(e22, rid, pos_gt0, [input, byte_pos], [br_z, br_nz], [gm_int_fact()], sp);
   (e23, gm_nth_or(g, 0, zero))
 }

@@ -37,38 +37,50 @@ import stage.p2_core.dag_types.{
   node_status_is_ready_pe,
 };
 
+/// Auto-total map of synthetic key tag prefixes and bitmasks.
+local CB_KEY = {
+  #declTag -> 0x8000_0000,
+  #declMask -> 0x3FFF_FFFF,
+  #peTag -> 0xC000_0000,
+  #sccTag -> 0xE000_0000,
+  #smallMask -> 0x1FFF_FFFF,
+};
+
+/// Auto-total map of cone final-state digest tags.
+local CB_FINAL_TAG = {
+  #finalDynamic -> 3,
+  #finalStatic -> 4,
+  #residualized -> 5,
+  #pruned -> 6,
+  #refused -> 7,
+  #poisoned -> 8,
+};
+
 /// Encodes a fallback discriminant key `(tag_bits | masked_val)`.
 local fk(tag: int, val: int, mask: int) -> int = bitOr(tag, bitAnd(val, mask));
 
 /// Maps every [CompileNodeKind] variant to a deterministic `def_id` ordering discriminant (`DefId` first,
-/// then `DeclId`, then `ExprId`, then SCC index).
-///
-/// Mirrors `canonical_kind_def_key`.
 canonical_kind_def_key(kind: CompileNodeKind) -> int = match kind {
   #resolve(d) -> d.raw,
   #sig(d) -> d.raw,
   #peSpecialize(ps) -> ps.def.raw,
-  #checkDecl(cd) -> match cd.def { #some(d) -> d.raw, #none -> fk(0x8000_0000, cd.decl, 0x3FFF_FFFF) },
-  #evalPe(ep) -> match ep.def { #some(d) -> d.raw, #none -> fk(0xC000_0000, ep.expr, 0x1FFF_FFFF) },
-  #evalTypeExpr(et) -> match et.def { #some(d) -> d.raw, #none -> fk(0x8000_0000, et.decl, 0x3FFF_FFFF) },
-  #checkExpr(ce) -> fk(0x8000_0000, ce.decl, 0x3FFF_FFFF),
-  #guardSelect(gs) -> fk(0x8000_0000, gs.decl, 0x3FFF_FFFF),
-  #elab(decl) -> fk(0x8000_0000, decl, 0x3FFF_FFFF),
-  #domains(scc) -> fk(0xE000_0000, scc, 0x1FFF_FFFF),
-  #effects(scc) -> fk(0xE000_0000, scc, 0x1FFF_FFFF),
+  #checkDecl(cd) -> match cd.def {
+    #some(d) -> d.raw,
+    #none -> fk(CB_KEY[#declTag], cd.decl, CB_KEY[#declMask]),
+  },
+  #evalPe(ep) -> match ep.def { #some(d) -> d.raw, #none -> fk(CB_KEY[#peTag], ep.expr, CB_KEY[#smallMask]) },
+  #evalTypeExpr(et) -> match et.def {
+    #some(d) -> d.raw,
+    #none -> fk(CB_KEY[#declTag], et.decl, CB_KEY[#declMask]),
+  },
+  #checkExpr(ce) -> fk(CB_KEY[#declTag], ce.decl, CB_KEY[#declMask]),
+  #guardSelect(gs) -> fk(CB_KEY[#declTag], gs.decl, CB_KEY[#declMask]),
+  #elab(decl) -> fk(CB_KEY[#declTag], decl, CB_KEY[#declMask]),
+  #domains(scc) -> fk(CB_KEY[#sccTag], scc, CB_KEY[#smallMask]),
+  #effects(scc) -> fk(CB_KEY[#sccTag], scc, CB_KEY[#smallMask]),
 };
 
 /// Derives a [CanonicalNodeKey] for [node_id] inside [dag] under [unit_id].
-///
-/// Mirrors `CanonicalNodeKey::for_node`.
-///
-/// ## Params
-/// - [dag]: Compilation DAG.
-/// - [unit_id]: Stable compilation-unit identifier.
-/// - [node_id]: Target node handle.
-///
-/// ## Returns
-/// [CanonicalNodeKey].
 canonical_key_for_node(dag: CompileDag, unit_id: int, node_id: CompileNodeId) -> CanonicalNodeKey {
   def_id = match compile_dag_node(dag, node_id) {
     #none -> dsid.u32_max(),
@@ -78,15 +90,6 @@ canonical_key_for_node(dag: CompileDag, unit_id: int, node_id: CompileNodeId) ->
 }
 
 /// Computes [CanonicalNodeKey]s for every vertex in [dag].
-///
-/// Mirrors `build_canonical_keys`.
-///
-/// ## Params
-/// - [dag]: Compilation DAG.
-/// - [unit_ids]: Optional per-node unit ID array (defaults to `0` when empty).
-///
-/// ## Returns
-/// Dense `[CanonicalNodeKey]` vector aligned with `dag.nodes`.
 build_canonical_keys(dag: CompileDag, unit_ids: [int]) -> [CanonicalNodeKey] {
   n = compile_dag_len(dag);
   loop i {
@@ -194,20 +197,6 @@ struct ExtractBatchOut {
 }
 
 /// Extracts the next disjoint ready `#once` batch, strictly prioritizing `ready_pe_q` ahead of
-/// `ready_check_q` (`design/05-02 §2.3, §2.9`).
-///
-/// Mirrors `extract_disjoint_once_batch`.
-///
-/// ## Params
-/// - [status]: Node status table.
-/// - [pe_dirty_preds]: Active PE barrier counts.
-/// - [keys]: Canonical keys aligned with `status`.
-/// - [ready_pe_q]: Pending PE frontier entries.
-/// - [ready_once_q]: Ready `#once` check min-heap.
-/// - [ready_iter_q]: Ready single-node `#iterable` check min-heap.
-///
-/// ## Returns
-/// [ExtractBatchOut] with updated queues and optional [DisjointOnceBatch].
 extract_disjoint_once_batch(
   status: [NodeStatus],
   pe_dirty_preds: [int],
@@ -284,15 +273,6 @@ extract_disjoint_once_batch(
 }
 
 /// Discovers bottom purely `#iterable` waiting SCCs dynamically formed after `DynamicDemand` additions.
-///
-/// Mirrors `find_bottom_iterable_sccs`.
-///
-/// ## Params
-/// - [dag]: Compilation DAG.
-/// - [waiting]: Dense waiting flags.
-///
-/// ## Returns
-/// Sorted list of purely `#iterable` cyclic SCC member arrays.
 find_bottom_iterable_sccs(dag: CompileDag, waiting: [bool]) -> [[CompileNodeId]] {
   n = compile_dag_len(dag);
   mapped = loop i {
@@ -415,16 +395,6 @@ local is_bottom_pure_iter(
 }
 
 /// Computes the canonical `Domain::Zir` BLAKE3 digest over `(CanonicalNodeKey, NodeStatus)` and cycles.
-///
-/// Mirrors `crates/zed-stage/src/interleave/cone_batch.rs::compute_schedule_digest` bit-for-bit.
-///
-/// ## Params
-/// - [keys]: Canonical node keys.
-/// - [statuses]: Settled node statuses.
-/// - [cycles]: Refused cycle witnesses.
-///
-/// ## Returns
-/// Canonical 256-bit `Digest` (bit-identical across `1` vs `N` workers).
 compute_schedule_digest(keys: [CanonicalNodeKey], statuses: [NodeStatus], cycles: [CycleWitness]) -> Digest {
   def_k = CanonicalNodeKey(unit_id: 0, def_id: 0, node_id: CompileNodeId(raw: 0));
   hs = loop i {
@@ -443,12 +413,12 @@ compute_schedule_digest(keys: [CanonicalNodeKey], statuses: [NodeStatus], cycles
     ha = h.write_u32(k.unit_id).write_u32(k.def_id).write_u32(k.node_id.raw);
     st = statuses[idx] else #outOfBounds -> #pending;
     h' = match st {
-      #finalDynamic -> ha.write_tag(3),
-      #finalStatic(v) -> hash_const_val(ha.write_tag(4), v, #none),
-      #residualized -> ha.write_tag(5),
-      #pruned -> ha.write_tag(6),
-      #refused -> ha.write_tag(7),
-      #poisoned -> ha.write_tag(8),
+      #finalDynamic -> ha.write_tag(CB_FINAL_TAG[#finalDynamic]),
+      #finalStatic(v) -> hash_const_val(ha.write_tag(CB_FINAL_TAG[#finalStatic]), v, #none),
+      #residualized -> ha.write_tag(CB_FINAL_TAG[#residualized]),
+      #pruned -> ha.write_tag(CB_FINAL_TAG[#pruned]),
+      #refused -> ha.write_tag(CB_FINAL_TAG[#refused]),
+      #poisoned -> ha.write_tag(CB_FINAL_TAG[#poisoned]),
       _ -> ha.write_tag(0),
     };
   }.h;
@@ -470,13 +440,6 @@ compute_schedule_digest(keys: [CanonicalNodeKey], statuses: [NodeStatus], cycles
 }
 
 /// Deterministic single-threaded batch execution (`SerialConeRunner::run_batch`, `worker_count == 1`).
-///
-/// ## Params
-/// - [items]: Disjoint ready `#once` items.
-/// - [eval_fn]: Pure per-item evaluator.
-///
-/// ## Returns
-/// Output vector in exact index order of [items].
 serial_cone_run_batch(items: [ReadyConeItem], eval_fn: ReadyConeItem -> int) -> [int] = loop i {
   initial .out: [int] = [];
   while i < items.len;

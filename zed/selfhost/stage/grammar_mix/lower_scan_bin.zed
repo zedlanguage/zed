@@ -36,6 +36,16 @@ import zir.builder.{param_spec_new};
 
 import zir.ir_ids.{RegionId, ValueId};
 
+/// Auto-total map of binary scanner field widths, charges, and byte-shift constants.
+local SB_CONST = {
+  #chargeNodes -> 4,
+  #factCount -> 3,
+  #u32Bytes -> 4,
+  #byteRadix -> 256,
+  #maxSubWord -> 7,
+  #bitsPerByte -> 8,
+};
+
 /// Deferred `Gamma` completion frame shared by guarded-position, choice, and tagged transitions.
 struct GuardClose {
   parent_rid: RegionId,
@@ -238,7 +248,7 @@ open_counted_repeat(
   cur_rem = gm_nth_or(tp, off + 2, p_cnt);
   (_, theta_ins) = env_params_and_ins(p_env, [p_pos, p_far, p_cnt]);
   (_, nn_ins) = env_params_and_ins(nn_env, [nn_pos, nn_far, nn_cnt]);
-  e14 = em_charge(e13, 4, bytes_per_zir_node() * 4);
+  e14 = em_charge(e13, SB_CONST[#chargeNodes], bytes_per_zir_node() * SB_CONST[#chargeNodes]);
   cc = CountedClose(
     tbody:,
     t_env:,
@@ -282,8 +292,12 @@ close_counted_repeat(em0: ZirEmitter, cc: CountedClose, tried_pos: ValueId, trie
   (e5, more) = em_emit_prim(e4, cc.tbody, #gt, [rem_next, zero], gm_bool_fact(), sp);
   (e6, keep) = em_emit_prim(e5, cc.tbody, #and, [step_ok, more], gm_bool_fact(), sp);
   res_vals = push_env_ins(cc.t_env, [keep]).push(tried_pos).push(tried_far).push(rem_next);
-  e7 = em_charge(em_set_results(e6, cc.tbody, res_vals), 4, bytes_per_zir_node() * 4);
-  facts = env_facts(cc.t_env, 3);
+  e7 = em_charge(
+    em_set_results(e6, cc.tbody, res_vals),
+    SB_CONST[#chargeNodes],
+    bytes_per_zir_node() * SB_CONST[#chargeNodes],
+  );
+  facts = env_facts(cc.t_env, SB_CONST[#factCount]);
   (e8, outs) = em_emit_theta(e7, cc.br_pos, cc.tbody, cc.theta_ins, facts, sp);
   pos_res = gm_nth_or(outs, cc.env_arity, gm_nth_or(cc.theta_ins, cc.env_arity, 0));
   far_res = gm_nth_or(outs, cc.env_arity + 1, gm_nth_or(cc.theta_ins, cc.env_arity + 1, 0));
@@ -347,8 +361,8 @@ captured_bin_int_spec(spec: UserGrammarSpec, eid: GExprId, ref_fields: Set(Utf8S
                 #i8 -> (1, true),
                 #u16 -> (2, false),
                 #i16 -> (2, true),
-                #u32 -> (4, false),
-                #i32 -> (4, true),
+                #u32 -> (SB_CONST[#u32Bytes], false),
+                #i32 -> (SB_CONST[#u32Bytes], true),
                 _ -> #none,
               };
               match ws {
@@ -407,7 +421,7 @@ emit_read_bin_int(em0: ZirEmitter, rid: RegionId, env: ScanEnv, cur: ValueId, ca
   b_in = gm_nth_or(bp, 0, env.input);
   b_pos = gm_nth_or(bp, 1, cur);
   (e11, acc0) = gm_emit_i(e10, br_yes, 0);
-  (e12, c256) = gm_emit_i(e11, br_yes, 256);
+  (e12, c256) = gm_emit_i(e11, br_yes, SB_CONST[#byteRadix]);
   rd = loop k {
     initial .e = e12;
     initial .acc = acc0;
@@ -427,15 +441,19 @@ emit_read_bin_int(em0: ZirEmitter, rid: RegionId, env: ScanEnv, cur: ValueId, ca
     };
   };
   w_cap = cap.width;
-  (e13, final_acc) = if cap.is_signed && w_cap > 0 && w_cap <= 7 {
-    bits = w_cap * 8;
+  (e13, final_acc) = if cap.is_signed && w_cap > 0 && w_cap <= SB_CONST[#maxSubWord] {
+    bits = w_cap * SB_CONST[#bitsPerByte];
     (ea, half) = gm_emit_i(rd.e, br_yes, shl(1, bits - 1));
     (eb, full) = gm_emit_i(ea, br_yes, shl(1, bits));
     (ec, is_neg) = em_emit_prim(eb, br_yes, #ge, [rd.acc, half], gm_bool_fact(), sp);
     (ed, adj) = em_emit_prim(ec, br_yes, #sub, [rd.acc, full], gm_int_fact(), sp);
     emit_select_int(ed, br_yes, is_neg, rd.acc, adj)
   } else { (rd.e, rd.acc) };
-  e14 = em_charge(em_set_results(e13, br_yes, [final_acc]), cap.width * 2 + 2, bytes_per_zir_node() * 4);
+  e14 = em_charge(
+    em_set_results(e13, br_yes, [final_acc]),
+    cap.width * 2 + 2,
+    bytes_per_zir_node() * SB_CONST[#chargeNodes],
+  );
   (e15, outs) = em_emit_gamma(e14, rid, ok, [env.input, cur], [br_no, br_yes], [gm_int_fact()], sp);
   (e15, gm_nth_or(outs, 0, cur))
 }

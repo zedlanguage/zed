@@ -35,6 +35,9 @@ import zir.rc_verify.{verify_rc_balance};
 
 import zir.tree_shake.types.{TreeShakeStats};
 
+/// Auto-total map of bitmask width bounds and closure-arg hash tag.
+local CT_CONST = { #oobIdx -> 64, #inlineMaskBits -> 62, #closureArgTag -> 3 };
+
 /// Default work limit `W = 10^8` steps for partial evaluation.
 default_work_limit() -> int = 100_000_000;
 
@@ -160,8 +163,8 @@ spec_mask_from_indices(arity: int, raw_params: [int]) -> SpecMask {
   low_bits = loop i {
     initial .bits = 0;
     while i < params.len;
-    idx = params[i] else #outOfBounds -> 64;
-    if idx >= 0 && idx < 62 {
+    idx = params[i] else #outOfBounds -> CT_CONST[#oobIdx];
+    if idx >= 0 && idx < CT_CONST[#inlineMaskBits] {
       bits' = bitOr(bits, shl(1, idx));
     };
   }.bits;
@@ -173,7 +176,7 @@ spec_mask_is_empty(mask: SpecMask) -> bool = mask.params.len == 0;
 
 /// Returns `true` iff parameter [idx] belongs to [mask] in `O(1)` for `idx < 62`, else `O(log n)`.
 spec_mask_is_relevant(mask: SpecMask, idx: int) -> bool {
-  if idx < 0 || idx >= mask.arity { false } else if idx < 62 {
+  if idx < 0 || idx >= mask.arity { false } else if idx < CT_CONST[#inlineMaskBits] {
     bitAnd(mask.low_bits, shl(1, idx)) != 0
   } else { binary_search_int(mask.params, idx) }
 }
@@ -202,7 +205,7 @@ compute_spec_key(def: DefId, projected_args: [SpecArg], interner: StringInterner
       #dynamicArg -> h.write_tag(0),
       #constArg(cv) -> hash_const_val(h.write_tag(1), cv, #some(interner)),
       #refinedArg(d) -> h.write_tag(2).write_bytes(d.as_bytes),
-      #closureArg(g) -> h.write_tag(3).write_u32(g.raw),
+      #closureArg(g) -> h.write_tag(CT_CONST[#closureArgTag]).write_u32(g.raw),
     };
   }.h;
   SpecKey(def:, args_hash: h_end.finish)

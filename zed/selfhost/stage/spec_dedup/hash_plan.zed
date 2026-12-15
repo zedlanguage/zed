@@ -51,12 +51,23 @@ import stage.spec_dedup.fold.{CandidateOutput};
 
 import stage.spec_dedup.meta.{SpecDedupInput};
 
+/// Auto-total map of specialization deduplication domain hash tags.
+local SD_TAG = {
+  #node -> 0x7B,
+  #out -> 0x7C,
+  #region -> 0x7D,
+  #selfCall -> 0x7E,
+  #sccCall -> 0x7F,
+  #extCall -> 0x80,
+};
+
+/// Auto-total map of deduplication node-kind u8 tags.
+local SD_KIND = { #prim -> 3, #apply -> 4, #other -> 5, #parBool -> 6 };
+
 /// Candidate function role: base top-level function or specialized clone index.
 type CandRole = #baseRole(int) | #cloneRole(int);
 
 /// Finalized Level-2 deduplication plan ready for compact `ResidualZir` emission.
-///
-/// Mirrors `DedupPlan`.
 struct DedupPlan {
   table: SpecDedupTable,
   shared_reps: [FuncId],
@@ -75,9 +86,6 @@ local set_entry_slot(xs: [SpecDedupEntry], idx: int, val: SpecDedupEntry) -> [Sp
 }
 
 /// Assembles a deterministic topological [DedupPlan] merging duplicate clones with identical
-/// [CanonicalSpecHash] onto shared [CanonicalSpecId] entries.
-///
-/// Mirrors `crates/zed-stage/src/spec_dedup/hash_plan.rs::assemble_dedup_plan`.
 assemble_dedup_plan(
   input: SpecDedupInput,
   cand: CandidateOutput,
@@ -329,7 +337,6 @@ local register_shared_clone(
 }
 
 /// Registers one lowered clone `(ci, cfid)` into [plan], merging onto base or an existing shared entry when
-/// its [CanonicalSpecHash] matches.
 local register_clone(
   input: SpecDedupInput,
   cand: CandidateOutput,
@@ -400,7 +407,6 @@ local register_clone(
 }
 
 /// Context for iterative callee-bound dataflow hashing when a function invokes distinct callees that share
-/// identical local α-invariant ZIR digests.
 struct DataflowHashCtx {
   module: ZirModule,
   topo: ModuleTopoDeps,
@@ -413,14 +419,12 @@ struct DataflowHashCtx {
 }
 
 /// Computes an α-invariant callee-bound dataflow digest for [fid] in `O(V + E)`.
-///
-/// Mirrors `hash_callee_bound_dataflow`.
 hash_callee_bound_dataflow(ctx: DataflowHashCtx, fid: FuncId) -> Digest {
   match ctx.module.funcs[fid] {
     #outOfBounds -> digest_zero(),
     func -> {
       nodes = topo_order_region_nodes_with_deps(ctx.module, func.body, ctx.topo);
-      h0 = hasher_new(#zir).write_tag(0x7D).write_u64(nodes.len);
+      h0 = hasher_new(#zir).write_tag(SD_TAG[#region]).write_u64(nodes.len);
       res = loop i {
         initial .h = h0;
         initial vals: Map(int, Digest) = Map();
@@ -433,7 +437,7 @@ hash_callee_bound_dataflow(ctx: DataflowHashCtx, fid: FuncId) -> Digest {
           initial .vm = vals;
           while oi < outs.len;
           ov = get_int(outs, oi, -1);
-          od = hasher_new(#zir).write_tag(0x7C).write_digest(nd).write_u64(oi).finish;
+          od = hasher_new(#zir).write_tag(SD_TAG[#out]).write_digest(nd).write_u64(oi).finish;
           vm' = vm.set(ov, od);
         }.vm;
       };
@@ -444,26 +448,35 @@ hash_callee_bound_dataflow(ctx: DataflowHashCtx, fid: FuncId) -> Digest {
 
 /// Hashes one node [nid] binding direct callee identities to self/peer/external canonical hashes.
 local hash_df_node_simple(ctx: DataflowHashCtx, nid: NodeId, vals: Map(int, Digest)) -> Digest {
-  h0 = hasher_new(#zir).write_tag(0x7B);
+  h0 = hasher_new(#zir).write_tag(SD_TAG[#node]);
   h1 = match ctx.module.nodes[nid] {
-    #outOfBounds -> h0.write_u8(5),
+    #outOfBounds -> h0.write_u8(SD_KIND[#other]),
     nd -> match nd.kind {
       #constVal(cid) -> match zir_const_val(ctx.module, cid) {
         #none -> h0.write_u8(1),
         #some(cv) -> hash_const_val(h0.write_u8(1), cv, ctx.interner),
       },
       #loadParam(idx) -> h0.write_u8(2).write_u32(idx),
-      #prim(_) -> h0.write_u8(3),
+      #prim(_) -> h0.write_u8(SD_KIND[#prim]),
       #apply(#direct(callee)) -> {
-        ha = h0.write_u8(4);
-        if callee == ctx.caller_idx { ha.write_tag(0x7E) } else if get_int(ctx.scc_stamp, callee, -1)
-          == ctx.cur_stamp { ha.write_tag(0x7F).write_u32(get_int(ctx.scc_ranks, callee, 0)) } else {
+        ha = h0.write_u8(SD_KIND[#apply]);
+        if callee == ctx.caller_idx { ha.write_tag(SD_TAG[#selfCall]) } else if get_int(
+          ctx.scc_stamp,
+          callee,
+          -1,
+        )
+          == ctx.cur_stamp {
+          ha.write_tag(SD_TAG[#sccCall]).write_u32(get_int(ctx.scc_ranks, callee, 0))
+        } else {
           ch = ctx.canon_hashes[callee] else #outOfBounds -> CanonicalSpecHash(digest: digest_zero());
-          ha.write_tag(0x80).write_digest(ch.digest)
+          ha.write_tag(SD_TAG[#extCall]).write_digest(ch.digest)
         }
       },
-      #parBool(op, fs, _) -> h0.write_u8(6).write_u8(if op == #and then 0 else 1).write_bool(fs),
-      _ -> h0.write_u8(5),
+      #parBool(op, fs, _) -> h0
+        .write_u8(SD_KIND[#parBool])
+        .write_u8(if op == #and then 0 else 1)
+        .write_bool(fs),
+      _ -> h0.write_u8(SD_KIND[#other]),
     },
   };
   ins = match zir_node_inputs(ctx.module, nid) { #none -> [], #some(xs) -> xs };

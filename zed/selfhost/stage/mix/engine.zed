@@ -57,6 +57,7 @@ import stage.mix.types.{
   MixRegionWork,
   MixRunRaw,
   RootRegionTask,
+  StaticConstMap,
   TrickChainState,
   mix_budget_charge_work,
   mix_budget_new,

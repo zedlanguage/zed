@@ -37,6 +37,39 @@ import zir.ir_ops.{ConstVal};
 
 import zir.type_test_types.{is_type_test_spec_bytes};
 
+/// Canonical hash tag for `#rat` constants.
+local HASH_TAG_RAT = 3;
+
+/// Canonical hash tag for `#f64` constants.
+local HASH_TAG_F64 = 4;
+
+/// Canonical hash tag for `#f32` constants.
+local HASH_TAG_F32 = 5;
+
+/// Canonical hash tag for `#str` constants.
+local HASH_TAG_STR = 6;
+
+/// Canonical hash tag for `#bytes` constants.
+local HASH_TAG_BYTES = 7;
+
+/// Canonical hash tag for `#atom` constants.
+local HASH_TAG_ATOM = 8;
+
+/// Bit rounding offset for ceiling bit-to-byte conversion.
+local CONST_ROUND_BITS = 7;
+
+/// Number of bits per byte for integer payload accounting.
+local CONST_BITS_PER_BYTE = 8;
+
+/// Base inline footprint in bytes for scalar `ConstVal` variants.
+local CONST_SCALAR_BYTES = 16;
+
+/// Base header footprint in bytes for heap-backed `ConstVal` variants.
+local CONST_HEAP_HDR_BYTES = 24;
+
+/// Base footprint in bytes for rational `ConstVal` variants.
+local CONST_RAT_BASE_BYTES = 32;
+
 /// Optional interner handle passed into [hash_const_val].
 type OptStageInterner = #none | #some(StringInterner);
 
@@ -63,15 +96,15 @@ hash_const_val(h: FramedHasher, val: ConstVal, interner_opt: OptStageInterner) -
     #bool(b) -> h.write_tag(1).write_bool(b),
     #int(n) -> hash_int_canonical(h.write_tag(2), n),
     #rat(r) -> {
-      h1 = hash_int_canonical(h.write_tag(3), int_to_zed(rat_num(r)));
+      h1 = hash_int_canonical(h.write_tag(HASH_TAG_RAT), int_to_zed(rat_num(r)));
       hash_int_canonical(h1, int_to_zed(rat_den(r)))
     },
-    #f64(f) -> h.write_tag(4).write_u64(canon_f64_to_bits(f)),
-    #f32(f) -> h.write_tag(5).write_u32(canon_f32_to_bits(f)),
-    #str(s) -> h.write_tag(6).write_str(s),
-    #bytes(bs) -> h.write_tag(7).write_bytes(bs),
+    #f64(f) -> h.write_tag(HASH_TAG_F64).write_u64(canon_f64_to_bits(f)),
+    #f32(f) -> h.write_tag(HASH_TAG_F32).write_u32(canon_f32_to_bits(f)),
+    #str(s) -> h.write_tag(HASH_TAG_STR).write_str(s),
+    #bytes(bs) -> h.write_tag(HASH_TAG_BYTES).write_bytes(bs),
     #atom(sym) -> {
-      h1 = h.write_tag(8);
+      h1 = h.write_tag(HASH_TAG_ATOM);
       match interner_opt {
         #none -> h1.write_tag(0).write_u32(sym.raw),
         #some(it) -> match interner_resolve(it, sym) {
@@ -88,8 +121,8 @@ local int_payload_bytes(n: int) -> int {
   ni = int_from_zed(n);
   bits = int_bit_len(ni);
   neg_add = if int_is_negative(ni) then 1 else 0;
-  bytes = (bits + 7) div 8 + neg_add;
-  if int_fits_i64(n) then bytes else 24 + bytes
+  bytes = (bits + CONST_ROUND_BITS) div CONST_BITS_PER_BYTE + neg_add;
+  if int_fits_i64(n) then bytes else CONST_HEAP_HDR_BYTES + bytes
 }
 
 /// Estimates heap/word footprint of [val] in bytes in `O(1)` time for `StageLimits::mem_limit_bytes`.
@@ -103,15 +136,17 @@ local int_payload_bytes(n: int) -> int {
 /// Deterministic byte estimate matching Rust.
 const_val_mem_bytes(val: ConstVal) -> int {
   match val {
-    #unit -> 16,
-    #bool(_) -> 16,
-    #f64(_) -> 16,
-    #f32(_) -> 16,
-    #atom(_) -> 16,
-    #int(n) -> 16 + int_payload_bytes(n),
-    #rat(r) -> 32 + int_payload_bytes(int_to_zed(rat_num(r))) + int_payload_bytes(int_to_zed(rat_den(r))),
-    #str(s) -> 24 + s.byte_len,
-    #bytes(bs) -> 24 + bs.len,
+    #unit -> CONST_SCALAR_BYTES,
+    #bool(_) -> CONST_SCALAR_BYTES,
+    #f64(_) -> CONST_SCALAR_BYTES,
+    #f32(_) -> CONST_SCALAR_BYTES,
+    #atom(_) -> CONST_SCALAR_BYTES,
+    #int(n) -> CONST_SCALAR_BYTES + int_payload_bytes(n),
+    #rat(r) -> CONST_RAT_BASE_BYTES
+      + int_payload_bytes(int_to_zed(rat_num(r)))
+      + int_payload_bytes(int_to_zed(rat_den(r))),
+    #str(s) -> CONST_HEAP_HDR_BYTES + s.byte_len,
+    #bytes(bs) -> CONST_HEAP_HDR_BYTES + bs.len,
   }
 }
 
