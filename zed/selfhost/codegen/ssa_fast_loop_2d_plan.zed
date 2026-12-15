@@ -3,10 +3,10 @@
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d_plan.rs
 
 /// Maximum outer node budget for 2D row-swapping `Theta` versioning.
-MAX_2D_OUTER_NODE_BUDGET: int = 32;
+MAX_2D_OUTER_NODE_BUDGET = 32;
 
 /// Maximum inner loop node budget for 2D row-swapping `Theta` versioning.
-MAX_2D_INNER_NODE_BUDGET: int = 64;
+MAX_2D_INNER_NODE_BUDGET = 64;
 
 /// Summary of a candidate 2D row-swapping `Theta` loop nest.
 struct Fast2dPlanSummary { outer_nodes: int, inner_nodes: int, seed_len: int, is_cryptosafe: bool }

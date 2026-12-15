@@ -34,27 +34,54 @@ import codegen.s2_core.bits.{
 
 import ds.id.{set_int};
 
+/// Number of bits in one byte (standalone singleton for `div`/`mod` narrowing).
+local BITS_PER_BYTE = 8;
+
+/// Number of 2-bit packed elements per byte (standalone singleton for `div`/`mod` narrowing).
+local TWO_BIT_ELEMS_PER_BYTE = 4;
+
+/// Number of 4-bit nibbles per byte (standalone singleton for `div`/`mod` narrowing).
+local NIBBLES_PER_BYTE = 2;
+
+/// Full 8-bit unsigned byte mask (`0xFF`).
+local BYTE_MASK = 255;
+
+/// Base-3 5-trits-per-byte codec constants (`3^5 = 243`, fast Barrett reciprocal `171 / 512`).
+local BASE3_CODEC = {
+  #tritsPerByte -> 5,
+  #barrettMul -> 171,
+  #barrettShift -> 9,
+  #radix -> 3,
+  #limit -> 243,
+};
+
+/// Bitfield constants for 2-bit and 4-bit packed LUT weight extraction.
+local SUBBYTE_MASK = { #twoBitWidth -> 2, #twoBitMask -> 3, #nibbleShift -> 4, #nibbleMask -> 15 };
+
+/// Maximum shift amounts for 32-bit and 64-bit ties-to-even rounding shifts.
+local ROUND_SHIFT_MAX = { #i32 -> 31, #i64 -> 63 };
+
 /// Bit-exact scalar reference oracle for `#i1` XNOR + POPCNT binary dot product.
 eval_i1_xnor_dot_ref(a: [int], b: [int], n_bits: int) -> #ok(int) | #err(QuantLowerError) {
-  need_bytes = div_ceil_nonneg(n_bits, 8);
+  need_bytes = div_ceil_nonneg(n_bits, BITS_PER_BYTE);
   if a.len < need_bytes || b.len < need_bytes {
     #err(#executionMismatch("i1 bit-packed input shorter than ceil(n_bits / 8)"))
   } else {
-    full_bytes = n_bits div 8;
-    rem_bits = n_bits mod 8;
+    full_bytes = n_bits div BITS_PER_BYTE;
+    rem_bits = n_bits mod BITS_PER_BYTE;
     m0 = loop i {
       initial .acc = 0;
       while i < full_bytes;
       av = u8_wrap(a[i] else #outOfBounds -> 0);
       bv = u8_wrap(b[i] else #outOfBounds -> 0);
-      xnor = bitXor(255, bitXor(av, bv));
+      xnor = bitXor(BYTE_MASK, bitXor(av, bv));
       acc' = acc + popcount_u8(xnor);
     }.acc;
     matches = if rem_bits > 0 {
       mask = shl(1, rem_bits) - 1;
       av = u8_wrap(a[full_bytes] else #outOfBounds -> 0);
       bv = u8_wrap(b[full_bytes] else #outOfBounds -> 0);
-      xnor = bitAnd(bitXor(255, bitXor(av, bv)), mask);
+      xnor = bitAnd(bitXor(BYTE_MASK, bitXor(av, bv)), mask);
       m0 + popcount_u8(xnor)
     } else { m0 };
     #ok(2 * matches - n_bits)
@@ -66,9 +93,9 @@ decode_base3_byte(byte_in: int) -> [int] {
   loop k {
     initial b = u8_wrap(byte_in);
     initial .out: [int] = [];
-    while k < 5;
-    q = shr(b * 171, 9);
-    r = b - 3 * q;
+    while k < BASE3_CODEC[#tritsPerByte];
+    q = shr(b * BASE3_CODEC[#barrettMul], BASE3_CODEC[#barrettShift]);
+    r = b - BASE3_CODEC[#radix] * q;
     out' = out.push(r - 1);
     b' = q;
   }.out
@@ -85,7 +112,7 @@ eval_t1_58_dot_ref(pack: TernaryPack, weights: [int], acts: [int]) -> #ok(int) |
       && loop i {
         initial .hit = false;
         while i < need_bytes && !hit;
-        if (weights[i] else #outOfBounds -> 0) >= 243 {
+        if (weights[i] else #outOfBounds -> 0) >= BASE3_CODEC[#limit] {
           hit' = true;
         };
       }.hit;
@@ -94,8 +121,11 @@ eval_t1_58_dot_ref(pack: TernaryPack, weights: [int], acts: [int]) -> #ok(int) |
         #twoBit -> loop idx {
           initial .s = 0;
           while idx < acts.len;
-          wb = weights[idx div 4] else #outOfBounds -> 0;
-          code = bitAnd(shr(wb, idx mod 4 * 2), 3);
+          wb = weights[idx div TWO_BIT_ELEMS_PER_BYTE] else #outOfBounds -> 0;
+          code = bitAnd(
+            shr(wb, idx mod TWO_BIT_ELEMS_PER_BYTE * SUBBYTE_MASK[#twoBitWidth]),
+            SUBBYTE_MASK[#twoBitMask],
+          );
           w = lut_format_decode_two_bit(#t158Pair, code);
           s' = s + w * (acts[idx] else #outOfBounds -> 0);
         }.s,
@@ -105,8 +135,8 @@ eval_t1_58_dot_ref(pack: TernaryPack, weights: [int], acts: [int]) -> #ok(int) |
           trits = decode_base3_byte(weights[b_idx] else #outOfBounds -> 0);
           s' = loop lane {
             initial .acc = s;
-            while lane < 5;
-            eidx = b_idx * 5 + lane;
+            while lane < BASE3_CODEC[#tritsPerByte];
+            eidx = b_idx * BASE3_CODEC[#tritsPerByte] + lane;
             if eidx < acts.len {
               acc' = acc + (trits[lane] else #outOfBounds -> 0) * (acts[eidx] else #outOfBounds -> 0);
             };
@@ -125,7 +155,7 @@ eval_lut_quant_dot_ref(fmt: LutQuantFormat, weights: [int], acts: [int]) -> #ok(
   if weights.len < need_bytes {
     #err(#executionMismatch("packed LUT weight slice shorter than required bytes"))
   } else {
-    bits = 8 div epb else #divByZero -> 2;
+    bits = BITS_PER_BYTE div epb else #divByZero -> SUBBYTE_MASK[#twoBitWidth];
     mask = if bits >= 0 then shl(1, bits) - 1 else 0;
     sum = loop idx {
       initial .s = 0;
@@ -134,7 +164,7 @@ eval_lut_quant_dot_ref(fmt: LutQuantFormat, weights: [int], acts: [int]) -> #ok(
       sh = (if epb >= 1 then idx mod epb else 0) * bits;
       sh_nn = if sh >= 0 then sh else 0;
       code = bitAnd(shr(weights[bi] else #outOfBounds -> 0, sh_nn), mask);
-      w = if epb == 4 { lut_format_decode_two_bit(fmt, code) } else {
+      w = if epb == TWO_BIT_ELEMS_PER_BYTE { lut_format_decode_two_bit(fmt, code) } else {
         lut_format_decode_nibble_scalar(fmt, code)
       };
       s' = s + w * (acts[idx] else #outOfBounds -> 0);
@@ -157,7 +187,7 @@ eval_lut_matvec_ref(
   } else {
     epn = lut_format_elems_per_nibble(fmt);
     n_groups = div_ceil_nonneg(cols, epn);
-    n_pairs = div_ceil_nonneg(n_groups, 2);
+    n_pairs = div_ceil_nonneg(n_groups, NIBBLES_PER_BYTE);
     if packed_w.len < n_pairs * rows {
       #err(#executionMismatch("packed_w buffer shorter than ceil(n_groups / 2) * rows"))
     } else {
@@ -167,12 +197,14 @@ eval_lut_matvec_ref(
         acc = loop g {
           initial .s = 0;
           while g < n_groups;
-          byte = packed_w[g div 2 * rows + r] else #outOfBounds -> 0;
-          nib = if g mod 2 == 0 then bitAnd(byte, 15) else bitAnd(shr(byte, 4), 15);
+          byte = packed_w[g div NIBBLES_PER_BYTE * rows + r] else #outOfBounds -> 0;
+          nib = if g mod NIBBLES_PER_BYTE == 0 { bitAnd(byte, SUBBYTE_MASK[#nibbleMask]) } else {
+            bitAnd(shr(byte, SUBBYTE_MASK[#nibbleShift]), SUBBYTE_MASK[#nibbleMask])
+          };
           (w0, w1) = lut_format_decode_nibble_weights(fmt, nib);
           c0 = g * epn;
           s1 = if c0 < cols { i32_wrap(s + w0 * (acts[c0] else #outOfBounds -> 0)) } else { s };
-          s' = if epn == 2 && c0 + 1 < cols {
+          s' = if epn == NIBBLES_PER_BYTE && c0 + 1 < cols {
             i32_wrap(s1 + w1 * (acts[c0 + 1] else #outOfBounds -> 0))
           } else { s1 };
         }.s;
@@ -232,7 +264,7 @@ local floor_shr_signed(x: int, s: int) -> int {
 /// Exact unbiased ties-to-even arithmetic right shift for 32-bit widening products (`0 <= shift <= 15`).
 round_shift_ties_to_even_i32(acc: int, shift: int) -> int {
   if shift <= 0 { i32_wrap(acc) } else {
-    s = if shift >= 31 then 31 else shift;
+    s = if shift >= ROUND_SHIFT_MAX[#i32] then ROUND_SHIFT_MAX[#i32] else shift;
     bias = shl(1, s - 1) - 1;
     q_lsb = bitAnd(floor_shr_signed(acc, s), 1);
     i32_wrap(floor_shr_signed(acc + bias + q_lsb, s))
@@ -242,7 +274,7 @@ round_shift_ties_to_even_i32(acc: int, shift: int) -> int {
 /// Exact unbiased ties-to-even arithmetic right shift for 64-bit widening products (`0 <= shift <= 31`).
 round_shift_ties_to_even_i64(acc: int, shift: int) -> int {
   if shift <= 0 { i64_wrap(acc) } else {
-    s = if shift >= 63 then 63 else shift;
+    s = if shift >= ROUND_SHIFT_MAX[#i64] then ROUND_SHIFT_MAX[#i64] else shift;
     bias64 = shl(1, s - 1) - 1;
     q_lsb = bitAnd(floor_shr_signed(acc, s), 1);
     i64_wrap(floor_shr_signed(acc + bias64 + q_lsb, s))

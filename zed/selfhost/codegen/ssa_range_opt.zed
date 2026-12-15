@@ -5,6 +5,15 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_select_opt.rs
 
+/// Maximum signed 64-bit integer (`2^63 - 1`).
+local I64_MAX_VAL = 9223372036854775807;
+
+/// Unsigned 64-bit wrap modulus (`2^64`; exact singleton for modulo verification).
+local U64_MOD_VAL = 18446744073709551616;
+
+/// Branchless `select` depth, arm-op, and shift-width caps.
+local SELECT_CAP = { #maxGammaDepth -> 2, #maxArmOps -> 3, #i64BitWidth -> 64 };
+
 /// Fused single-unsigned-compare range check plan (`(x - base) <cc_u> width`).
 struct RangeCheckPlan {
   /// Offset subtracted from `x`.
@@ -36,11 +45,9 @@ fuse_range_bounds(
   hi_op: #lt | #le | #gt | #ge,
   hi_c: int,
 ) -> #none | #some(RangeCheckPlan) {
-  i64_max = 9223372036854775807;
   if is_and {
-    base_opt: #none | #some(int) = if lo_op == #ge { #some(lo_c) } else if lo_op == #gt && lo_c < i64_max {
-      #some(lo_c + 1)
-    } else { #none };
+    base_opt: #none | #some(int) = if lo_op == #ge { #some(lo_c) } else if lo_op == #gt
+      && lo_c < I64_MAX_VAL { #some(lo_c + 1) } else { #none };
     match base_opt {
       #none -> #none,
       #some(base) -> if base > hi_c { #none } else if hi_op == #le {
@@ -50,9 +57,8 @@ fuse_range_bounds(
       } else { #none },
     }
   } else {
-    base_opt: #none | #some(int) = if lo_op == #lt { #some(lo_c) } else if lo_op == #le && lo_c < i64_max {
-      #some(lo_c + 1)
-    } else { #none };
+    base_opt: #none | #some(int) = if lo_op == #lt { #some(lo_c) } else if lo_op == #le
+      && lo_c < I64_MAX_VAL { #some(lo_c + 1) } else { #none };
     match base_opt {
       #none -> #none,
       #some(base) -> if base > hi_c { #none } else if hi_op == #gt {
@@ -78,28 +84,29 @@ is_congruent_zero_bitmask(mask: int, rem: int, modulus: int) -> bool = rem == 0
   && bitAnd(mask, modulus - 1) == mask;
 
 /// Returns `#some((shift, add_self))` for LEA-friendly multiplier `k ∈ {2, 3, 4, 5, 8, 9}`.
-lea_scale_factor(k: int) -> #none | #some((int, bool)) {
-  if k == 2 { #some((1, false)) } else if k == 3 { #some((1, true)) } else if k == 4 {
-    #some((2, false))
-  } else if k == 5 { #some((2, true)) } else if k == 8 { #some((3, false)) } else if k == 9 {
-    #some((3, true))
-  } else { #none }
-}
+lea_scale_factor(k: int) -> #none | #some((int, bool)) = match k {
+  2 -> #some((1, false)),
+  3 -> #some((1, true)),
+  4 -> #some((2, false)),
+  5 -> #some((2, true)),
+  8 -> #some((3, false)),
+  9 -> #some((3, true)),
+  _ -> #none,
+};
 
 /// Evaluates a [RangeCheckPlan] on [x] using exact 64-bit unsigned wrap semantics.
 eval_range_plan(p: RangeCheckPlan, x: int) -> bool {
-  u64_mod = 18446744073709551616;
-  diff = (x - p.base) mod u64_mod;
-  w = p.width mod u64_mod;
+  diff = (x - p.base) mod U64_MOD_VAL;
+  w = p.width mod U64_MOD_VAL;
   if !p.outside && p.inclusive { diff <= w } else if !p.outside && !p.inclusive { diff < w } else if p.outside
     && p.inclusive { diff > w } else { diff >= w }
 }
 
 /// Maximum nesting depth for speculative branchless `select` lowering (`MAX_SELECT_GAMMA_DEPTH`).
-max_select_gamma_depth() -> int = 2;
+max_select_gamma_depth() -> int = SELECT_CAP[#maxGammaDepth];
 
 /// Maximum cheap ALU nodes per arm of a branchless `select` `Gamma` (`MAX_SELECT_ARM_OPS`).
-max_select_arm_ops() -> int = 3;
+max_select_arm_ops() -> int = SELECT_CAP[#maxArmOps];
 
 /// Primitive operator class for `ssa_select_opt` pure-arm eligibility.
 type SelectPrimOp = #add
@@ -127,7 +134,7 @@ is_pure_select_prim_op(
   #mul -> elide_overflow,
   #neg -> elide_overflow,
   #abs -> elide_overflow,
-  #shr -> match const_rhs { #some(k) -> k >= 0 && k < 64, #none -> false },
+  #shr -> match const_rhs { #some(k) -> k >= 0 && k < SELECT_CAP[#i64BitWidth], #none -> false },
   #bitwise -> true,
   #cmp -> true,
   #logic -> true,

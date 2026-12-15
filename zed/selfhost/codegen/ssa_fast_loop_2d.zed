@@ -3,7 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d.rs
 
 /// Maximum number of 64-bit elements eligible for stack-resident 2D ping-pong scratch storage.
-MAX_2D_STACK_SCRATCH_ELEMS: int = 64;
+MAX_2D_STACK_SCRATCH_ELEMS = 64;
 
 /// Returns `true` when a 2D row-swapping loop nest can place its ping-pong scratch buffer on the stack.
 ///

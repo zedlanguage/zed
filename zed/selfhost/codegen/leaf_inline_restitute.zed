@@ -3,7 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/leaf_inline_restitute.rs
 
 /// Bitmask capacity for tracked formal parameters in the restitution guard (`64` bits).
-RESTITUTE_MASK_BITS: int = 64;
+RESTITUTE_MASK_BITS = 64;
 
 /// Pre-indexed restitution guard state for one caller-callee pair (`LeafRestituteGuard`).
 ///

@@ -4,7 +4,7 @@
 
 /// Canonical quiet-NaN IEEE-754 bit pattern enforced across all Zed `f64` arithmetic
 /// (`0x7ff8_0000_0000_0000`).
-CANON_F64_QNAN_BITS: int = 9221120237041090560;
+CANON_F64_QNAN_BITS = 9221120237041090560;
 
 /// Returns `true` when an IEEE-754 `f64` bit pattern [bits] represents any NaN (exponent all-ones, non-zero
 /// mantissa).

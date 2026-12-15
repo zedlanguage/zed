@@ -16,6 +16,46 @@ import domains.low_float.{FloatFormat, float_format_preferred_acc};
 
 import types.numeric_family.{IntWidth, int_width_layout};
 
+/// Deterministic 12-bit GPU capability mask flags (`GpuCapMask`).
+local GPU_CAP = {
+  #none -> 0,
+  #fp64 -> 1,
+  #fp16 -> 2,
+  #bf16 -> 4,
+  #tf32 -> 8,
+  #fp8Ocp -> 16,
+  #fp8Fnuz -> 32,
+  #fp6Mx -> 64,
+  #fp4Mx -> 128,
+  #e8m0 -> 256,
+  #int8Dp4a -> 512,
+  #int4Mma -> 1024,
+  #int1Bmma -> 2048,
+};
+
+/// Precomputed composite capability bitmasks for the 16 named GPU architecture profiles.
+local GPU_PROFILE_CAPS = {
+  #sm70 -> 515,
+  #sm75 -> 3587,
+  #sm80 -> 3599,
+  #sm89 -> 3615,
+  #sm90 -> 3615,
+  #sm100 -> 4063,
+  #gfx90a -> 519,
+  #gfx942 -> 551,
+  #gfx950 -> 1015,
+  #vulkanBase -> 0,
+  #vulkanFp16 -> 2,
+  #vulkanBf16 -> 6,
+  #vulkanFp8Ext -> 534,
+  #vulkanFull -> 535,
+  #apple78 -> 6,
+  #apple9Plus -> 6,
+};
+
+/// Integer bit-width thresholds governing native vs. packed/software lowering.
+local INT_WIDTH_CAP = { #b1 -> 1, #b4 -> 4, #b8 -> 8, #b64 -> 64, #b128 -> 128 };
+
 /// Compilation target architecture matching `zed_codegen::strategy::TargetKind`.
 type NumericTargetKind = #x86_64Avx2
   | #x86_64Avx512
@@ -75,19 +115,19 @@ gpu_cap_contains(caps: int, need: int) -> bool = bitAnd(caps, need) == need;
 
 /// Returns the deterministic 12-bit capability bit for a named capability tag.
 gpu_cap_bit(cap_name: Utf8String) -> int = match cap_name {
-  "FP64" -> 1,
-  "FP16" -> 2,
-  "BF16" -> 4,
-  "TF32" -> 8,
-  "FP8_OCP" -> 16,
-  "FP8_FNUZ" -> 32,
-  "FP6_MX" -> 64,
-  "FP4_MX" -> 128,
-  "E8M0" -> 256,
-  "INT8_DP4A" -> 512,
-  "INT4_MMA" -> 1024,
-  "INT1_BMMA" -> 2048,
-  _ -> 0,
+  "FP64" -> GPU_CAP[#fp64],
+  "FP16" -> GPU_CAP[#fp16],
+  "BF16" -> GPU_CAP[#bf16],
+  "TF32" -> GPU_CAP[#tf32],
+  "FP8_OCP" -> GPU_CAP[#fp8Ocp],
+  "FP8_FNUZ" -> GPU_CAP[#fp8Fnuz],
+  "FP6_MX" -> GPU_CAP[#fp6Mx],
+  "FP4_MX" -> GPU_CAP[#fp4Mx],
+  "E8M0" -> GPU_CAP[#e8m0],
+  "INT8_DP4A" -> GPU_CAP[#int8Dp4a],
+  "INT4_MMA" -> GPU_CAP[#int4Mma],
+  "INT1_BMMA" -> GPU_CAP[#int1Bmma],
+  _ -> GPU_CAP[#none],
 };
 
 /// Constructs a [GpuArchProfile] record.
@@ -101,30 +141,60 @@ local mk_gpu_profile(
 /// Resolves any of the 16 named GPU architecture profiles (`sm_70`..`sm_100`, `gfx90a`..`gfx950`, `vulkan_*`,
 /// `apple7_8`, `apple9_plus`).
 gpu_arch_profile_by_name(name: Utf8String) -> GpuArchProfile | #none = match name {
-  "sm_70" -> mk_gpu_profile("sm_70", #cuda, 515, false),
-  "sm_75" -> mk_gpu_profile("sm_75", #cuda, 3587, false),
-  "sm_80" -> mk_gpu_profile("sm_80", #cuda, 3599, false),
-  "sm_89" -> mk_gpu_profile("sm_89", #cuda, 3615, false),
-  "sm_90" -> mk_gpu_profile("sm_90", #cuda, 3615, false),
-  "sm_100" -> mk_gpu_profile("sm_100", #cuda, 4063, false),
-  "gfx90a" -> mk_gpu_profile("gfx90a", #rocm, 519, false),
-  "gfx942" -> mk_gpu_profile("gfx942", #rocm, 551, false),
-  "gfx950" -> mk_gpu_profile("gfx950", #rocm, 1015, false),
-  ("vulkan_base" | "VulkanBase") -> mk_gpu_profile("vulkan_base", #vulkan, 0, false),
-  ("vulkan_fp16" | "VulkanFp16") -> mk_gpu_profile("vulkan_fp16", #vulkan, 2, false),
-  ("vulkan_bf16" | "VulkanBf16") -> mk_gpu_profile("vulkan_bf16", #vulkan, 6, false),
-  ("vulkan_fp8_ext" | "VulkanFp8Ext") -> mk_gpu_profile("vulkan_fp8_ext", #vulkan, 534, false),
-  ("vulkan_full" | "VulkanFull") -> mk_gpu_profile("vulkan_full", #vulkan, 535, false),
-  ("apple7" | "apple8" | "apple7_8") -> mk_gpu_profile("apple7_8", #metal, 6, false),
-  ("apple9" | "apple9+" | "apple9_plus") -> mk_gpu_profile("apple9_plus", #metal, 6, true),
+  "sm_70" -> mk_gpu_profile("sm_70", #cuda, GPU_PROFILE_CAPS[#sm70], false),
+  "sm_75" -> mk_gpu_profile("sm_75", #cuda, GPU_PROFILE_CAPS[#sm75], false),
+  "sm_80" -> mk_gpu_profile("sm_80", #cuda, GPU_PROFILE_CAPS[#sm80], false),
+  "sm_89" -> mk_gpu_profile("sm_89", #cuda, GPU_PROFILE_CAPS[#sm89], false),
+  "sm_90" -> mk_gpu_profile("sm_90", #cuda, GPU_PROFILE_CAPS[#sm90], false),
+  "sm_100" -> mk_gpu_profile("sm_100", #cuda, GPU_PROFILE_CAPS[#sm100], false),
+  "gfx90a" -> mk_gpu_profile("gfx90a", #rocm, GPU_PROFILE_CAPS[#gfx90a], false),
+  "gfx942" -> mk_gpu_profile("gfx942", #rocm, GPU_PROFILE_CAPS[#gfx942], false),
+  "gfx950" -> mk_gpu_profile("gfx950", #rocm, GPU_PROFILE_CAPS[#gfx950], false),
+  ("vulkan_base" | "VulkanBase") -> mk_gpu_profile(
+    "vulkan_base",
+    #vulkan,
+    GPU_PROFILE_CAPS[#vulkanBase],
+    false,
+  ),
+  ("vulkan_fp16" | "VulkanFp16") -> mk_gpu_profile(
+    "vulkan_fp16",
+    #vulkan,
+    GPU_PROFILE_CAPS[#vulkanFp16],
+    false,
+  ),
+  ("vulkan_bf16" | "VulkanBf16") -> mk_gpu_profile(
+    "vulkan_bf16",
+    #vulkan,
+    GPU_PROFILE_CAPS[#vulkanBf16],
+    false,
+  ),
+  ("vulkan_fp8_ext" | "VulkanFp8Ext") -> mk_gpu_profile(
+    "vulkan_fp8_ext",
+    #vulkan,
+    GPU_PROFILE_CAPS[#vulkanFp8Ext],
+    false,
+  ),
+  ("vulkan_full" | "VulkanFull") -> mk_gpu_profile(
+    "vulkan_full",
+    #vulkan,
+    GPU_PROFILE_CAPS[#vulkanFull],
+    false,
+  ),
+  ("apple7" | "apple8" | "apple7_8") -> mk_gpu_profile("apple7_8", #metal, GPU_PROFILE_CAPS[#apple78], false),
+  ("apple9" | "apple9+" | "apple9_plus") -> mk_gpu_profile(
+    "apple9_plus",
+    #metal,
+    GPU_PROFILE_CAPS[#apple9Plus],
+    true,
+  ),
   _ -> #none,
 };
 
 /// Returns the default flagship [GpuArchProfile] for a GPU target, or `#none`.
 gpu_default_profile_for_target(target: NumericTargetKind) -> GpuArchProfile | #none = match target {
-  #gpuCuda -> mk_gpu_profile("sm_100", #cuda, 4063, false),
-  #gpuRocm -> mk_gpu_profile("gfx950", #rocm, 1015, false),
-  #gpuMetal -> mk_gpu_profile("apple9_plus", #metal, 6, true),
+  #gpuCuda -> mk_gpu_profile("sm_100", #cuda, GPU_PROFILE_CAPS[#sm100], false),
+  #gpuRocm -> mk_gpu_profile("gfx950", #rocm, GPU_PROFILE_CAPS[#gfx950], false),
+  #gpuMetal -> mk_gpu_profile("apple9_plus", #metal, GPU_PROFILE_CAPS[#apple9Plus], true),
   _ -> #none,
 };
 
@@ -132,15 +202,15 @@ gpu_default_profile_for_target(target: NumericTargetKind) -> GpuArchProfile | #n
 gpu_profile_supports_float(profile: GpuArchProfile, fmt: FloatFormat) -> bool = match fmt {
   #f32 -> true,
   (#f128 | #f8e4m3) -> false,
-  #f64 -> gpu_cap_contains(profile.caps, 1),
-  #f16 -> gpu_cap_contains(profile.caps, 2),
-  #bf16 -> gpu_cap_contains(profile.caps, 4),
-  #tf32 -> gpu_cap_contains(profile.caps, 8),
-  (#f8e4m3fn | #f8e5m2) -> gpu_cap_contains(profile.caps, 16),
-  (#f8e4m3fnuz | #f8e5m2fnuz) -> gpu_cap_contains(profile.caps, 32),
-  (#f6e2m3 | #f6e3m2) -> gpu_cap_contains(profile.caps, 64),
-  #f4e2m1 -> gpu_cap_contains(profile.caps, 128),
-  #e8m0 -> gpu_cap_contains(profile.caps, 256),
+  #f64 -> gpu_cap_contains(profile.caps, GPU_CAP[#fp64]),
+  #f16 -> gpu_cap_contains(profile.caps, GPU_CAP[#fp16]),
+  #bf16 -> gpu_cap_contains(profile.caps, GPU_CAP[#bf16]),
+  #tf32 -> gpu_cap_contains(profile.caps, GPU_CAP[#tf32]),
+  (#f8e4m3fn | #f8e5m2) -> gpu_cap_contains(profile.caps, GPU_CAP[#fp8Ocp]),
+  (#f8e4m3fnuz | #f8e5m2fnuz) -> gpu_cap_contains(profile.caps, GPU_CAP[#fp8Fnuz]),
+  (#f6e2m3 | #f6e3m2) -> gpu_cap_contains(profile.caps, GPU_CAP[#fp6Mx]),
+  #f4e2m1 -> gpu_cap_contains(profile.caps, GPU_CAP[#fp4Mx]),
+  #e8m0 -> gpu_cap_contains(profile.caps, GPU_CAP[#e8m0]),
 };
 
 /// Returns the bit-exact GPU shader software codec symbol for [fmt].
@@ -251,8 +321,10 @@ plan_float_lowering(target: NumericTargetKind, fmt: FloatFormat) -> FloatTargetP
 /// Selects the GPU integer lowering mode for [profile] and [width].
 local select_gpu_int_mode(profile: GpuArchProfile, width: IntWidth) -> IntLoweringMode {
   lay = int_width_layout(width);
-  if lay.bit_width > 64 { #softwareBitPacked(128) } else if !lay.is_sub_byte {
-    if lay.bit_width == 8 && gpu_cap_contains(profile.caps, 512) {
+  if lay.bit_width > INT_WIDTH_CAP[#b64] {
+    #softwareBitPacked(INT_WIDTH_CAP[#b128])
+  } else if !lay.is_sub_byte {
+    if lay.bit_width == INT_WIDTH_CAP[#b8] && gpu_cap_contains(profile.caps, GPU_CAP[#int8Dp4a]) {
       isa = match profile.backend {
         #cuda -> "dp4a.s32 / mma.sync.s8",
         #rocm -> "amdgpu_v_dot4_i32_i8",
@@ -261,11 +333,15 @@ local select_gpu_int_mode(profile: GpuArchProfile, width: IntWidth) -> IntLoweri
       };
       #nativeHardware(isa)
     } else { #nativeHardware("gpu_int_native") }
-  } else if !lay.is_ternary && lay.bit_width == 1 && gpu_cap_contains(profile.caps, 2048) {
+  } else if !lay.is_ternary
+    && lay.bit_width == INT_WIDTH_CAP[#b1]
+    && gpu_cap_contains(profile.caps, GPU_CAP[#int1Bmma]) {
     #nativeHardware("bmma.sync.b1.xor.popc")
-  } else if !lay.is_ternary && lay.bit_width == 4 && gpu_cap_contains(profile.caps, 1024) {
-    #nativeHardware("mma.sync.s4")
-  } else { #softwareBitPacked(lay.register_bits) }
+  } else if !lay.is_ternary
+    && lay.bit_width == INT_WIDTH_CAP[#b4]
+    && gpu_cap_contains(profile.caps, GPU_CAP[#int4Mma]) { #nativeHardware("mma.sync.s4") } else {
+    #softwareBitPacked(lay.register_bits)
+  }
 }
 
 /// Resolves the capability-gated GPU lowering plan for `(target, profile, width)`.
@@ -292,14 +368,14 @@ plan_int_lowering(target: NumericTargetKind, width: IntWidth) -> IntTargetPlan {
     #none -> {
       (ptx_desc, spirv_desc, avx512_desc, neon_desc) = int_width_descriptors(width);
       lay = int_width_layout(width);
-      mode = if !lay.is_sub_byte && lay.bit_width <= 64 {
+      mode = if !lay.is_sub_byte && lay.bit_width <= INT_WIDTH_CAP[#b64] {
         isa = match target {
           (#x86_64Avx512 | #x86_64Avx2) -> "x86_int_native",
           (#arm64Neon | #arm64Sve) -> "arm64_int_native",
           _ -> "scalar_int_native",
         };
         #nativeHardware(isa)
-      } else if lay.bit_width > 64 { #softwareBitPacked(128) } else {
+      } else if lay.bit_width > INT_WIDTH_CAP[#b64] { #softwareBitPacked(INT_WIDTH_CAP[#b128]) } else {
         match target {
           #x86_64Avx512 -> #packedSimdLut(avx512_desc, lay.bit_width),
           (#arm64Neon | #arm64Sve) -> #packedSimdLut(neon_desc, lay.bit_width),

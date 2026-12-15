@@ -27,6 +27,65 @@ import num.int.{I64_MAX};
 
 import rt.word_atoms.{u64_max};
 
+/// Scalar bit-width, lane-cap, and byte-rounding constants for DLPack dtype validation.
+local DL_BITS = {
+  #b4 -> 4,
+  #b6 -> 6,
+  #b8 -> 8,
+  #b16 -> 16,
+  #b32 -> 32,
+  #b64 -> 64,
+  #b128 -> 128,
+  #maxLanes -> 64,
+  #byteRoundUp -> 7,
+};
+
+/// Canonical 64-bit DLPack v1.0 wire header length and word offsets (`11 + 2 * ndim`).
+local DL_WIRE = {
+  #hdrWords -> 11,
+  #offMajor -> 0,
+  #offMinor -> 1,
+  #offFlags -> 2,
+  #offDevType -> 3,
+  #offDevId -> 4,
+  #offDtypeCode -> 5,
+  #offDtypeBits -> 6,
+  #offDtypeLanes -> 7,
+  #offNdim -> 8,
+  #offByteOffset -> 9,
+  #offReqBytes -> 10,
+};
+
+/// Bitmasks, packing scales, and bit widths for the `O(1)` DLPack fast-path probe (zero-alloc scalars).
+local DL_PROBE_DEV_MASK = 3;
+
+/// Constant `DL_PROBE_DTYPE_MASK` (`15`).
+local DL_PROBE_DTYPE_MASK = 15;
+
+/// Constant `DL_PROBE_DEV_SCALE` (`100`).
+local DL_PROBE_DEV_SCALE = 100;
+
+/// Constant `DL_PROBE_DTYPE_SCALE` (`10`).
+local DL_PROBE_DTYPE_SCALE = 10;
+
+/// Constant `DL_PROBE_B4` (`4`).
+local DL_PROBE_B4 = 4;
+
+/// Constant `DL_PROBE_B6` (`6`).
+local DL_PROBE_B6 = 6;
+
+/// Constant `DL_PROBE_B8` (`8`).
+local DL_PROBE_B8 = 8;
+
+/// Constant `DL_PROBE_B16` (`16`).
+local DL_PROBE_B16 = 16;
+
+/// Constant `DL_PROBE_B32` (`32`).
+local DL_PROBE_B32 = 32;
+
+/// Constant `DL_PROBE_B64` (`64`).
+local DL_PROBE_B64 = 64;
+
 /// Validates a `DlDataType` against bit-width rules and target `DlDeviceType`.
 validate_dtype(device: DlDeviceType, dtype: DlDataType) -> #ok | #err(DlPackError) {
   b = dtype.bits;
@@ -34,27 +93,28 @@ validate_dtype(device: DlDeviceType, dtype: DlDataType) -> #ok | #err(DlPackErro
     #int -> b is int[1, 2, 4, 8, 16, 32, 64, 128],
     #uInt -> b is int[1, 2, 4, 8, 16, 32, 64, 128],
     #float -> b is int[16, 32, 64],
-    #opaqueHandle -> b == 64,
-    #bfloat -> b == 16,
+    #opaqueHandle -> b == DL_BITS[#b64],
+    #bfloat -> b == DL_BITS[#b16],
     #complex -> b is int[64, 128],
-    #bool -> b == 8,
-    #float8E3m4 -> b == 8,
-    #float8E4m3 -> b == 8,
-    #float8E4m3b11fnuz -> b == 8,
-    #float8E4m3fn -> b == 8,
-    #float8E4m3fnuz -> b == 8,
-    #float8E5m2 -> b == 8,
-    #float4E2m1fn -> b == 4,
-    #float6E2m3fn -> b == 6,
-    #float6E3m2fn -> b == 6,
+    #bool -> b == DL_BITS[#b8],
+    #float8E3m4 -> b == DL_BITS[#b8],
+    #float8E4m3 -> b == DL_BITS[#b8],
+    #float8E4m3b11fnuz -> b == DL_BITS[#b8],
+    #float8E4m3fn -> b == DL_BITS[#b8],
+    #float8E4m3fnuz -> b == DL_BITS[#b8],
+    #float8E5m2 -> b == DL_BITS[#b8],
+    #float4E2m1fn -> b == DL_BITS[#b4],
+    #float6E2m3fn -> b == DL_BITS[#b6],
+    #float6E3m2fn -> b == DL_BITS[#b6],
   };
-  if !valid_bits || dtype.lanes <= 0 || dtype.lanes > 64 {
+  if !valid_bits || dtype.lanes <= 0 || dtype.lanes > DL_BITS[#maxLanes] {
     #err(#invalidDtype(dl_dtype_code(dtype.code), dtype.bits, dtype.lanes))
   } else {
-    metal_f64 = device == #metal && (dtype.code == #float && b == 64 || dtype.code == #complex && b == 128);
+    metal_f64 = device == #metal
+      && (dtype.code == #float && b == DL_BITS[#b64] || dtype.code == #complex && b == DL_BITS[#b128]);
     gpu_i128 = (device == #vulkan || device == #metal)
       && (dtype.code == #int || dtype.code == #uInt)
-      && b == 128;
+      && b == DL_BITS[#b128];
     if metal_f64 || gpu_i128 { #err(#unsupportedDeviceDtype(device, dtype)) } else { #ok }
   }
 }
@@ -167,7 +227,7 @@ local compute_span_and_elems(item_bits: int, shape: [int], strides: [int], byte_
   if st.ovf { #err(#overflow) } else if st.has_zero { #ok((byte_offset, 0)) } else {
     span_elems = if shape.len == 0 then 1 else st.max_idx + 1;
     total_bits = span_elems * item_bits;
-    payload = (total_bits + 7) div 8;
+    payload = (total_bits + DL_BITS[#byteRoundUp]) div DL_BITS[#b8];
     req = byte_offset + payload;
     if span_elems > u64m || total_bits > u64m || req > u64m { #err(#overflow) } else { #ok((req, st.elems)) }
   }
@@ -235,7 +295,7 @@ local finish_dlpack_managed(
   flags: int,
 ) -> #ok(DlManagedTensorDesc) | #err(DlPackError) {
   item_bits = dtype.bits * dtype.lanes;
-  raw_align = item_bits div 8;
+  raw_align = item_bits div DL_BITS[#b8];
   align = if raw_align < 1 then 1 else raw_align;
   if byte_offset < 0 || byte_offset mod align != 0 { #err(#unalignedByteOffset(byte_offset, align)) } else {
     match compute_span_and_elems(item_bits, shape, strides, byte_offset) {
@@ -302,47 +362,48 @@ encode_dlpack_words(mt: DlManagedTensorDesc) -> [int] {
 
 /// Decodes and re-verifies canonical DLPack wire [words] against [backing_bytes]; fails closed on tamper.
 verify_dlpack_words(words: [int], backing_bytes: int) -> #ok(int) | #err(DlPackError) {
-  if words.len < 11 { #err(#invalidHeader) } else {
-    ndim = words[8] else #outOfBounds -> -1;
-    if (words[0] else #outOfBounds -> -1) != DLPACK_MAJOR_VERSION
-      || (words[1] else #outOfBounds -> -1) != DLPACK_MINOR_VERSION
+  if words.len < DL_WIRE[#hdrWords] { #err(#invalidHeader) } else {
+    ndim = words[DL_WIRE[#offNdim]] else #outOfBounds -> -1;
+    if (words[DL_WIRE[#offMajor]] else #outOfBounds -> -1) != DLPACK_MAJOR_VERSION
+      || (words[DL_WIRE[#offMinor]] else #outOfBounds -> -1) != DLPACK_MINOR_VERSION
       || ndim < 0
       || ndim > DLPACK_MAX_NDIM
-      || words.len != 11 + 2 * ndim { #err(#invalidHeader) } else {
-      match dl_device_type_from_code(words[3] else #outOfBounds -> -1) {
+      || words.len != DL_WIRE[#hdrWords] + 2 * ndim { #err(#invalidHeader) } else {
+      match dl_device_type_from_code(words[DL_WIRE[#offDevType]] else #outOfBounds -> -1) {
         #err(e) -> #err(e),
-        #ok(dt_dev) -> match dl_dtype_from_code(words[5] else #outOfBounds -> -1) {
+        #ok(dt_dev) -> match dl_dtype_from_code(words[DL_WIRE[#offDtypeCode]] else #outOfBounds -> -1) {
           #err(e) -> #err(e),
           #ok(dcode) -> {
             shape = loop i {
               initial .acc: [int] = [];
               while i < ndim;
-              acc' = acc.push(words[11 + i] else #outOfBounds -> 0);
+              acc' = acc.push(words[DL_WIRE[#hdrWords] + i] else #outOfBounds -> 0);
             }.acc;
             strides = loop i {
               initial .acc: [int] = [];
               while i < ndim;
-              acc' = acc.push(words[11 + ndim + i] else #outOfBounds -> 0);
+              acc' = acc.push(words[DL_WIRE[#hdrWords] + ndim + i] else #outOfBounds -> 0);
             }.acc;
-            dev = DlDevice(device_type: dt_dev, device_id: words[4] else #outOfBounds -> -1);
+            dev = DlDevice(device_type: dt_dev, device_id: words[DL_WIRE[#offDevId]] else #outOfBounds -> -1);
             dtype = DlDataType(
               code: dcode,
-              bits: words[6] else #outOfBounds -> 0,
-              lanes: words[7] else #outOfBounds -> 0,
+              bits: words[DL_WIRE[#offDtypeBits]] else #outOfBounds -> 0,
+              lanes: words[DL_WIRE[#offDtypeLanes]] else #outOfBounds -> 0,
             );
             match build_dlpack_managed(
               dev,
               dtype,
               shape,
               strides,
-              words[9] else #outOfBounds -> 0,
+              words[DL_WIRE[#offByteOffset]] else #outOfBounds -> 0,
               backing_bytes,
-              words[2] else #outOfBounds -> 0,
+              words[DL_WIRE[#offFlags]] else #outOfBounds -> 0,
             ) {
               #err(e) -> #err(e),
-              #ok(built) -> if built.required_bytes != (words[10] else #outOfBounds -> -1) {
-                #err(#invalidHeader)
-              } else { #ok(built.required_bytes) },
+              #ok(built) -> if built.required_bytes
+                != (words[DL_WIRE[#offReqBytes]] else #outOfBounds -> -1) { #err(#invalidHeader) } else {
+                #ok(built.required_bytes)
+              },
             }
           },
         },
@@ -353,9 +414,21 @@ verify_dlpack_words(words: [int], backing_bytes: int) -> #ok(int) | #err(DlPackE
 
 /// Zero-allocation `O(1)` DLPack device + dtype descriptor lookup (`ExpectZero` PMU fast path).
 lookup_dlpack_descriptor_o1(seed: int) -> int {
-  d_idx = bitAnd(seed, 3);
-  dev_code = match d_idx { 0 -> 1, 1 -> 2, 2 -> 7, 3 -> 10 };
-  code_raw = bitAnd(seed, 15);
-  bits = match code_raw { (0..=2) -> 32, (3 | 5) -> 64, 4 -> 16, (6..=12) -> 8, 13 -> 4, (14..=15) -> 6 };
-  dev_code * 100 + code_raw * 10 + bits + 1
+  d_idx = bitAnd(seed, DL_PROBE_DEV_MASK);
+  dev_code = match d_idx {
+    0 -> dl_device_type_code(#cpu),
+    1 -> dl_device_type_code(#cuda),
+    2 -> dl_device_type_code(#vulkan),
+    3 -> dl_device_type_code(#rocm),
+  };
+  code_raw = bitAnd(seed, DL_PROBE_DTYPE_MASK);
+  bits = match code_raw {
+    (0..=2) -> DL_PROBE_B32,
+    (3 | 5) -> DL_PROBE_B64,
+    4 -> DL_PROBE_B16,
+    (6..=12) -> DL_PROBE_B8,
+    13 -> DL_PROBE_B4,
+    (14..=15) -> DL_PROBE_B6,
+  };
+  dev_code * DL_PROBE_DEV_SCALE + code_raw * DL_PROBE_DTYPE_SCALE + bits + 1
 }

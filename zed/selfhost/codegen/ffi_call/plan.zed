@@ -46,7 +46,7 @@ is_valid_c_ident(raw: Utf8String, allow_hyphen: bool) -> bool {
         initial .ok = true;
         while i < n && ok;
         b = raw.byte_at(i) else #outOfBounds -> 0;
-        good = is_ascii_alnum(b) || b == 95 || allow_hyphen && (b == 45 || b == 46);
+        good = is_ascii_alnum(b) || b == 95 || allow_hyphen && b is int[45..=46];
         if !good {
           ok' = false;
         };

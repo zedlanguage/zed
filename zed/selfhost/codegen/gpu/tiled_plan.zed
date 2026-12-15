@@ -28,6 +28,45 @@ type TiledGpuError = #invalidTileShape
 /// GPU hardware architecture family for tile & occupancy planning.
 type GpuArch = #ampereSm86 | #hopperSm90 | #blackwellSm100 | #vulkan;
 
+/// Hardware warp width (`32` threads; exact singleton for divisor verification).
+local WARP_SIZE = 32;
+
+/// Shared-memory bank count (`32` banks; exact singleton for modulo verification).
+local SMEM_BANKS = 32;
+
+/// Shared-memory bank word width (`4` bytes; exact singleton for divisor verification).
+local BANK_WORD_BYTES = 4;
+
+/// Shared-memory byte cap per SM/workgroup by [GpuArch].
+local SMEM_LIMIT_BY_ARCH = {
+  #ampereSm86 -> 49152,
+  #hopperSm90 -> 98304,
+  #blackwellSm100 -> 131072,
+  #vulkan -> 32768,
+};
+
+/// Maximum concurrent threads per SM/workgroup by [GpuArch].
+local MAX_THREADS_BY_ARCH = {
+  #ampereSm86 -> 1536,
+  #hopperSm90 -> 2048,
+  #blackwellSm100 -> 2048,
+  #vulkan -> 1024,
+};
+
+/// Maximum concurrent threadblocks per SM by [GpuArch].
+local MAX_BLOCKS_BY_ARCH = { #ampereSm86 -> 16, #hopperSm90 -> 32, #blackwellSm100 -> 32, #vulkan -> 16 };
+
+/// Total 32-bit registers per SM by [GpuArch].
+local REGS_PER_SM_BY_ARCH = {
+  #ampereSm86 -> 65536,
+  #hopperSm90 -> 65536,
+  #blackwellSm100 -> 65536,
+  #vulkan -> 32768,
+};
+
+/// Threadblock, register, padding, and percentage scaling caps.
+local GPU_CAP = { #maxPad -> 8, #maxBlockThreads -> 1024, #maxRegsPerThread -> 255, #pctScale -> 100 };
+
 /// Per-SM / per-workgroup hardware resource caps for [GpuArch].
 struct ArchLimits {
   arch: GpuArch,
@@ -39,40 +78,14 @@ struct ArchLimits {
 }
 
 /// Returns canonical hardware resource limits for [arch].
-arch_limits(arch: GpuArch) -> ArchLimits = match arch {
-  #ampereSm86 -> ArchLimits(
-    arch:,
-    smem_limit_bytes: 49152,
-    max_threads_per_sm: 1536,
-    max_blocks_per_sm: 16,
-    regs_per_sm: 65536,
-    warp_size: 32,
-  ),
-  #hopperSm90 -> ArchLimits(
-    arch:,
-    smem_limit_bytes: 98304,
-    max_threads_per_sm: 2048,
-    max_blocks_per_sm: 32,
-    regs_per_sm: 65536,
-    warp_size: 32,
-  ),
-  #blackwellSm100 -> ArchLimits(
-    arch:,
-    smem_limit_bytes: 131072,
-    max_threads_per_sm: 2048,
-    max_blocks_per_sm: 32,
-    regs_per_sm: 65536,
-    warp_size: 32,
-  ),
-  #vulkan -> ArchLimits(
-    arch:,
-    smem_limit_bytes: 32768,
-    max_threads_per_sm: 1024,
-    max_blocks_per_sm: 16,
-    regs_per_sm: 32768,
-    warp_size: 32,
-  ),
-};
+arch_limits(arch: GpuArch) -> ArchLimits = ArchLimits(
+  arch:,
+  smem_limit_bytes: SMEM_LIMIT_BY_ARCH[arch],
+  max_threads_per_sm: MAX_THREADS_BY_ARCH[arch],
+  max_blocks_per_sm: MAX_BLOCKS_BY_ARCH[arch],
+  regs_per_sm: REGS_PER_SM_BY_ARCH[arch],
+  warp_size: WARP_SIZE,
+);
 
 /// Planned multi-block tiled GEMM launch geometry and bank-conflict-free shared-memory layout.
 struct TileSchedule {
@@ -125,18 +138,18 @@ struct GemmPlanRequest {
 smem_col_conflicts(rows: int, cols: int, pad: int, elem_bytes: int) -> #ok(int) | #err(TiledGpuError) {
   valid_eb = elem_bytes is int[1, 2, 4, 8];
   if rows <= 0 || cols <= 0 || pad < 0 || !valid_eb { #err(#invalidTileShape) } else {
-    lanes = min(rows, 32);
+    lanes = min(rows, WARP_SIZE);
     stride_bytes = (cols + pad) * elem_bytes;
     z32 = loop i {
       initial .acc: [int] = [];
-      while i < 32;
+      while i < SMEM_BANKS;
       acc' = acc.push(0);
     }.acc;
     max_c = loop r {
       initial .counts = z32;
       initial .mx = 1;
       while r < lanes;
-      bank = r * stride_bytes div 4 mod 32;
+      bank = r * stride_bytes div BANK_WORD_BYTES mod SMEM_BANKS;
       nv = (counts[bank] else #outOfBounds -> 0) + 1;
       counts' = set_int(counts, bank, nv);
       if nv > mx {
@@ -151,8 +164,8 @@ smem_col_conflicts(rows: int, cols: int, pad: int, elem_bytes: int) -> #ok(int) 
 choose_bank_free_pad(rows: int, cols: int, elem_bytes: int) -> int {
   found = loop p {
     initial .f = -1;
-    while p <= 8 && f == -1;
-    c = match smem_col_conflicts(rows, cols, p, elem_bytes) { #ok(v) -> v, #err(_) -> 32 };
+    while p <= GPU_CAP[#maxPad] && f == -1;
+    c = match smem_col_conflicts(rows, cols, p, elem_bytes) { #ok(v) -> v, #err(_) -> SMEM_BANKS };
     if c <= 1 {
       f' = p;
     };
@@ -175,8 +188,8 @@ plan_gemm_schedule(req: GemmPlanRequest) -> #ok(TileSchedule) | #err(TiledGpuErr
     || tm <= 0
     || tn <= 0
     || tk <= 0
-    || threads > 1024
-    || threads mod 32 != 0
+    || threads > GPU_CAP[#maxBlockThreads]
+    || threads mod WARP_SIZE != 0
     || !valid_eb { #err(#invalidTileShape) } else {
     pad_a = match req.explicit_pad { #some(p) -> p, #none -> choose_bank_free_pad(tm, tk, req.elem_bytes) };
     pad_b = match req.explicit_pad { #some(p) -> p, #none -> choose_bank_free_pad(tk, tn, req.elem_bytes) };
@@ -223,9 +236,10 @@ compute_occupancy(sched: TileSchedule, regs_per_thread: int, elem_bytes: int) ->
   lim = arch_limits(sched.arch);
   threads = sched.block_x * sched.block_y;
   smem_b = sched.smem_bytes;
-  if regs_per_thread <= 0 || regs_per_thread > 255 || threads < 32 || elem_bytes <= 0 {
-    #err(#invalidTileShape)
-  } else {
+  if regs_per_thread <= 0
+    || regs_per_thread > GPU_CAP[#maxRegsPerThread]
+    || threads < WARP_SIZE
+    || elem_bytes <= 0 { #err(#invalidTileShape) } else {
     reg_blk = regs_per_thread * threads;
     if reg_blk > lim.regs_per_sm { #err(#regLimitExceeded(reg_blk, lim.regs_per_sm)) } else {
       by_thr = lim.max_threads_per_sm div threads;
@@ -233,13 +247,13 @@ compute_occupancy(sched: TileSchedule, regs_per_thread: int, elem_bytes: int) ->
       by_reg = lim.regs_per_sm div reg_blk;
       m1 = min(lim.max_blocks_per_sm, by_thr);
       act = min(min(m1, by_smem), by_reg);
-      max_warps = lim.max_threads_per_sm div 32;
-      act_warps = act * (threads div 32);
+      max_warps = lim.max_threads_per_sm div WARP_SIZE;
+      act_warps = act * (threads div WARP_SIZE);
       bytes_io = (sched.tile_m * sched.tile_k + sched.tile_k * sched.tile_n) * elem_bytes;
-      ai_x100 = if bytes_io > 0 { 2 * sched.tile_m * sched.tile_n * sched.tile_k * 100 div bytes_io } else {
-        0
-      };
-      occ_pct = if max_warps > 0 { act_warps * 100 div max_warps } else { 0 };
+      ai_x100 = if bytes_io > 0 {
+        2 * sched.tile_m * sched.tile_n * sched.tile_k * GPU_CAP[#pctScale] div bytes_io
+      } else { 0 };
+      occ_pct = if max_warps > 0 { act_warps * GPU_CAP[#pctScale] div max_warps } else { 0 };
       #ok(
         OccupancyReport(
           blocks_by_threads: by_thr,

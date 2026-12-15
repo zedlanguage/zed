@@ -6,6 +6,63 @@ import codegen.c_abi.prim.{CPrim, c_prim_is_integer};
 
 import rt.word_atoms.{u64_max};
 
+/// Number of bits in one byte.
+local BITS_PER_BYTE = 8;
+
+/// Maximum signed 64-bit integer (`2^63 - 1`), used as a fast pre-check before `u64_max()`.
+local I64_MAX_VAL = 9223372036854775807;
+
+/// Stable BLAKE3 digest discriminants (`1..=8`) for supported [CAbiTarget] variants (zero-alloc scalars).
+local TAG_SYSV_AMD64 = 1;
+
+/// Constant `TAG_AARCH64_AAPCS64` (`2`).
+local TAG_AARCH64_AAPCS64 = 2;
+
+/// Constant `TAG_WIN64` (`3`).
+local TAG_WIN64 = 3;
+
+/// Constant `TAG_WASM32` (`4`).
+local TAG_WASM32 = 4;
+
+/// Constant `TAG_RV32IM` (`5`).
+local TAG_RV32IM = 5;
+
+/// Constant `TAG_CORTEX_M` (`6`).
+local TAG_CORTEX_M = 6;
+
+/// Constant `TAG_AARCH64_APPLE` (`7`).
+local TAG_AARCH64_APPLE = 7;
+
+/// Constant `TAG_AARCH64_WINDOWS` (`8`).
+local TAG_AARCH64_WINDOWS = 8;
+
+/// Stable discriminant tags for [AbiStandard] (`1` C11, `2` C++11).
+local ABI_STD_C11 = 1;
+
+/// Constant `ABI_STD_CPP11` (`2`).
+local ABI_STD_CPP11 = 2;
+
+/// Stable discriminant tags for [Endianness] (`1` little, `2` big).
+local ENDIAN_LITTLE = 1;
+
+/// Constant `ENDIAN_BIG` (`2`).
+local ENDIAN_BIG = 2;
+
+/// Stable discriminant tags for [FieldEndian] (`0` native, `1` little, `2` big).
+local FIELD_ENDIAN_NATIVE = 0;
+
+/// Constant `FIELD_ENDIAN_LITTLE` (`1`).
+local FIELD_ENDIAN_LITTLE = 1;
+
+/// Constant `FIELD_ENDIAN_BIG` (`2`).
+local FIELD_ENDIAN_BIG = 2;
+
+/// Standard ABI byte widths and shadow-space sizes.
+local ABI_BYTES = { #b1 -> 1, #b2 -> 2, #b4 -> 4, #b8 -> 8, #b16 -> 16, #win64Shadow -> 32 };
+
+/// Standard psABI integer and floating-point argument register counts.
+local ABI_ARG_REGS = { #none -> 0, #four -> 4, #six -> 6, #eight -> 8 };
+
 /// Supported native and embedded C ABI targets.
 type CAbiTarget = #sysVAmd64
   | #aarch64Aapcs64
@@ -30,14 +87,14 @@ all_c_abi_targets() -> [CAbiTarget] = [
 
 /// Stable integer discriminant (`1..=8`) for canonical BLAKE3 digests.
 c_abi_target_tag(t: CAbiTarget) -> int = match t {
-  #sysVAmd64 -> 1,
-  #aarch64Aapcs64 -> 2,
-  #win64 -> 3,
-  #wasm32 -> 4,
-  #rv32Im -> 5,
-  #cortexM -> 6,
-  #aarch64Apple -> 7,
-  #aarch64Windows -> 8,
+  #sysVAmd64 -> TAG_SYSV_AMD64,
+  #aarch64Aapcs64 -> TAG_AARCH64_AAPCS64,
+  #win64 -> TAG_WIN64,
+  #wasm32 -> TAG_WASM32,
+  #rv32Im -> TAG_RV32IM,
+  #cortexM -> TAG_CORTEX_M,
+  #aarch64Apple -> TAG_AARCH64_APPLE,
+  #aarch64Windows -> TAG_AARCH64_WINDOWS,
 };
 
 /// Canonical stable target identifier string for [t].
@@ -56,7 +113,7 @@ c_abi_target_name(t: CAbiTarget) -> Utf8String = match t {
 type AbiStandard = #c11 | #cpp11;
 
 /// Stable discriminant tag for [std] (`1` for C11, `2` for C++11).
-abi_standard_tag(std: AbiStandard) -> int = match std { #c11 -> 1, #cpp11 -> 2 };
+abi_standard_tag(std: AbiStandard) -> int = match std { #c11 -> ABI_STD_C11, #cpp11 -> ABI_STD_CPP11 };
 
 /// Canonical display identifier for [std].
 abi_standard_name(std: AbiStandard) -> Utf8String = match std { #c11 -> "c11", #cpp11 -> "c++11" };
@@ -65,7 +122,7 @@ abi_standard_name(std: AbiStandard) -> Utf8String = match std { #c11 -> "c11", #
 type Endianness = #little | #big;
 
 /// Stable discriminant tag for [e] (`1` little, `2` big).
-endianness_tag(e: Endianness) -> int = match e { #little -> 1, #big -> 2 };
+endianness_tag(e: Endianness) -> int = match e { #little -> ENDIAN_LITTLE, #big -> ENDIAN_BIG };
 
 /// Explicit per-field byte-order annotation (`with endian(#big|#little)`).
 type FieldEndian = #native | #little | #big;
@@ -80,7 +137,11 @@ field_endian_needs_byte_swap(fe: FieldEndian, host: Endianness) -> bool = match 
 };
 
 /// Stable discriminant tag for [fe] (`0` native, `1` little, `2` big).
-field_endian_tag(fe: FieldEndian) -> int = match fe { #native -> 0, #little -> 1, #big -> 2 };
+field_endian_tag(fe: FieldEndian) -> int = match fe {
+  #native -> FIELD_ENDIAN_NATIVE,
+  #little -> FIELD_ENDIAN_LITTLE,
+  #big -> FIELD_ENDIAN_BIG,
+};
 
 /// Complete target psABI metric table for a [CAbiTarget].
 struct TargetAbiSpec {
@@ -132,45 +193,43 @@ local make_le_spec(
 );
 
 /// Returns the constant [TargetAbiSpec] for [target] in `O(1)`.
-target_abi_spec(target: CAbiTarget) -> TargetAbiSpec = match target {
-  #sysVAmd64 -> make_le_spec(target, 8, 8, 16, true, 16, 6, 8, 0, false),
-  #aarch64Aapcs64 -> make_le_spec(target, 8, 8, 16, true, 16, 8, 8, 0, false),
-  #win64 -> make_le_spec(target, 8, 4, 8, false, 16, 4, 4, 32, true),
-  #wasm32 -> make_le_spec(target, 4, 4, 16, false, 16, 0, 0, 0, false),
-  #rv32Im -> make_le_spec(target, 4, 4, 16, false, 16, 8, 0, 0, false),
-  #cortexM -> make_le_spec(target, 4, 4, 8, false, 8, 4, 0, 0, false),
-  #aarch64Apple -> make_le_spec(target, 8, 8, 8, true, 16, 8, 8, 0, false),
-  #aarch64Windows -> make_le_spec(target, 8, 4, 8, false, 16, 8, 8, 0, true),
-};
+target_abi_spec(target: CAbiTarget) -> TargetAbiSpec {
+  b4 = ABI_BYTES[#b4];
+  b8 = ABI_BYTES[#b8];
+  b16 = ABI_BYTES[#b16];
+  r0 = ABI_ARG_REGS[#none];
+  r4 = ABI_ARG_REGS[#four];
+  r6 = ABI_ARG_REGS[#six];
+  r8 = ABI_ARG_REGS[#eight];
+  match target {
+    #sysVAmd64 -> make_le_spec(target, b8, b8, b16, true, b16, r6, r8, 0, false),
+    #aarch64Aapcs64 -> make_le_spec(target, b8, b8, b16, true, b16, r8, r8, 0, false),
+    #win64 -> make_le_spec(target, b8, b4, b8, false, b16, r4, r4, ABI_BYTES[#win64Shadow], true),
+    #wasm32 -> make_le_spec(target, b4, b4, b16, false, b16, r0, r0, 0, false),
+    #rv32Im -> make_le_spec(target, b4, b4, b16, false, b16, r8, r0, 0, false),
+    #cortexM -> make_le_spec(target, b4, b4, b8, false, b8, r4, r0, 0, false),
+    #aarch64Apple -> make_le_spec(target, b8, b8, b8, true, b16, r8, r8, 0, false),
+    #aarch64Windows -> make_le_spec(target, b8, b4, b8, false, b16, r8, r8, 0, true),
+  }
+}
 
 /// Returns `(size, align)` in bytes for [prim] on [spec], or `#none` if `Void` or unsupported.
 target_prim_layout(spec: TargetAbiSpec, prim: CPrim) -> (int, int) | #none = match prim {
   #void -> #none,
-  #bool -> (1, 1),
-  #i8 -> (1, 1),
-  #u8 -> (1, 1),
-  #i16 -> (2, 2),
-  #u16 -> (2, 2),
-  #i32 -> (4, 4),
-  #u32 -> (4, 4),
-  #f32 -> (4, 4),
-  #i64 -> (8, 8),
-  #u64 -> (8, 8),
-  #f64 -> (8, 8),
-  #i128 -> if spec.supports_int128 then (16, 16) else #none,
-  #u128 -> if spec.supports_int128 then (16, 16) else #none,
-  #cLong -> (spec.c_long_size, spec.c_long_align),
-  #cULong -> (spec.c_long_size, spec.c_long_align),
-  #sizeT -> (spec.pointer_size, spec.pointer_align),
-  #sSizeT -> (spec.pointer_size, spec.pointer_align),
-  #ptrDiffT -> (spec.pointer_size, spec.pointer_align),
+  (#bool | #i8 | #u8) -> (ABI_BYTES[#b1], ABI_BYTES[#b1]),
+  (#i16 | #u16) -> (ABI_BYTES[#b2], ABI_BYTES[#b2]),
+  (#i32 | #u32 | #f32) -> (ABI_BYTES[#b4], ABI_BYTES[#b4]),
+  (#i64 | #u64 | #f64) -> (ABI_BYTES[#b8], ABI_BYTES[#b8]),
+  (#i128 | #u128) -> if spec.supports_int128 then (ABI_BYTES[#b16], ABI_BYTES[#b16]) else #none,
+  (#cLong | #cULong) -> (spec.c_long_size, spec.c_long_align),
+  (#sizeT | #sSizeT | #ptrDiffT) -> (spec.pointer_size, spec.pointer_align),
   #longDouble -> (spec.long_double_size, spec.long_double_align),
 };
 
 /// Returns the value bit width of integer primitive [prim] on [spec] (`#bool` is `1`).
 target_int_prim_bits(spec: TargetAbiSpec, prim: CPrim) -> int | #none {
   if prim == #bool { 1 } else if !c_prim_is_integer(prim) { #none } else {
-    match target_prim_layout(spec, prim) { #none -> #none, (bytes, _) -> bytes * 8 }
+    match target_prim_layout(spec, prim) { #none -> #none, (bytes, _) -> bytes * BITS_PER_BYTE }
   }
 }
 
@@ -187,18 +246,18 @@ align_up_checked(offset: int, align: int) -> int | #none {
   if offset < 0 || !is_valid_alignment(align) { #none } else {
     mask = align - 1;
     sum = offset + mask;
-    if sum > 9223372036854775807 && sum > u64_max() { #none } else { sum - bitAnd(sum, mask) }
+    if sum > I64_MAX_VAL && sum > u64_max() { #none } else { sum - bitAnd(sum, mask) }
   }
 }
 
 /// Overflow-checked unsigned 64-bit addition returning `#none` above `u64::MAX`.
 checked_add_u64(a: int, b: int) -> int | #none {
   s = a + b;
-  if a < 0 || b < 0 || s > 9223372036854775807 && s > u64_max() then #none else s
+  if a < 0 || b < 0 || s > I64_MAX_VAL && s > u64_max() then #none else s
 }
 
 /// Overflow-checked unsigned 64-bit multiplication returning `#none` above `u64::MAX`.
 checked_mul_u64(a: int, b: int) -> int | #none {
   p = a * b;
-  if a < 0 || b < 0 || p > 9223372036854775807 && p > u64_max() then #none else p
+  if a < 0 || b < 0 || p > I64_MAX_VAL && p > u64_max() then #none else p
 }

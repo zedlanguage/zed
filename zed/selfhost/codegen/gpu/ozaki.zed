@@ -4,15 +4,46 @@
 
 import codegen.gpu.tiled_plan.{OzakiAlphabet, OzakiSku, TiledGpuError};
 
+/// Verified hardware accumulator bit widths and Ozaki II CRT verification bounds.
+local OZAKI = {
+  #accumInt8 -> 31,
+  #accumLowFloat -> 24,
+  #maxModuli -> 16,
+  #defaultKMax -> 65536,
+  #defaultRetentionBits -> 53,
+  #maxModulusFp4 -> 83,
+  #maxModulusInt8 -> 251,
+};
+
+/// Returns the default 16-prime pairwise-coprime INT8 Ozaki II CRT moduli table.
+local default_int8_moduli() -> [int] = [
+  251,
+  241,
+  239,
+  233,
+  229,
+  227,
+  223,
+  211,
+  199,
+  197,
+  193,
+  191,
+  181,
+  179,
+  173,
+  167,
+];
+
 /// Returns verified hardware accumulator bit precision, or blocks unsupported `(sku, alpha)` pairs.
 sku_accum_bits(sku: OzakiSku, alpha: OzakiAlphabet) -> #ok(int) | #err(TiledGpuError) = match (sku, alpha) {
   (#unverified, _) -> #err(#unsupportedSkuAlphabet(sku, alpha)),
   (_, #fp6E2m3) -> #err(#unsupportedSkuAlphabet(sku, alpha)),
-  (_, #int8) -> #ok(31),
-  (#blackwellSm100, #fp8E4m3) -> #ok(24),
-  (#blackwellSm100, #fp4E2m1) -> #ok(24),
-  (#cdna4, #fp8E4m3) -> #ok(24),
-  (#cdna4, #fp4E2m1) -> #ok(24),
+  (_, #int8) -> #ok(OZAKI[#accumInt8]),
+  (#blackwellSm100, #fp8E4m3) -> #ok(OZAKI[#accumLowFloat]),
+  (#blackwellSm100, #fp4E2m1) -> #ok(OZAKI[#accumLowFloat]),
+  (#cdna4, #fp8E4m3) -> #ok(OZAKI[#accumLowFloat]),
+  (#cdna4, #fp4E2m1) -> #ok(OZAKI[#accumLowFloat]),
   _ -> #err(#unsupportedSkuAlphabet(sku, alpha)),
 };
 
@@ -93,14 +124,14 @@ compute_garner_inverses(moduli: [int]) -> [int] = loop j {
 
 /// Default 16-modulus pairwise-coprime INT8 Ozaki II CRT specification (`K_max = 65536`, `53` bits).
 default_ozaki_int8_spec(sku: OzakiSku) -> OzakiCertSpec {
-  moduli = [251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 167];
+  moduli = default_int8_moduli();
   OzakiCertSpec(
     sku:,
     alphabet: #int8,
     moduli:,
     garner_invs: compute_garner_inverses(moduli),
-    k_max: 65536,
-    retention_bits: 53,
+    k_max: OZAKI[#defaultKMax],
+    retention_bits: OZAKI[#defaultRetentionBits],
   )
 }
 
@@ -172,11 +203,11 @@ verify_ozaki_cert_with(
         if !bytes_eq(cert_bytes, expected_cert_bytes) {
           #err(#unverifiedOzakiCert("bilinear certificate does not match emitted limb product"))
         } else if spec.moduli.len == 0
-          || spec.moduli.len > 16
+          || spec.moduli.len > OZAKI[#maxModuli]
           || spec.moduli.len != spec.garner_invs.len
           || spec.k_max <= 0
           || rb <= 0 { #err(#invalidOzakiTable) } else {
-          max_m = if spec.alphabet == #fp4E2m1 then 83 else 251;
+          max_m = if spec.alphabet == #fp4E2m1 then OZAKI[#maxModulusFp4] else OZAKI[#maxModulusInt8];
           match verify_moduli_and_garner(spec.moduli, spec.garner_invs, max_m) {
             #err(e) -> #err(e),
             #ok(prod) -> {

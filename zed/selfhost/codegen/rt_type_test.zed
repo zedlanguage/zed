@@ -37,6 +37,56 @@ import rt.heap_tags.{
 
 import rt.word.{Word, word_as_atom, word_as_bool, word_unit};
 
+/// `ZEDTY\x01\x00\x00` binary descriptor header bytes and field offsets.
+local TT_HDR = {
+  #minBytes -> 17,
+  #asciiZ -> 90,
+  #asciiE -> 69,
+  #asciiD -> 68,
+  #asciiT -> 84,
+  #asciiY -> 89,
+  #ver -> 1,
+  #offE -> 1,
+  #offD -> 2,
+  #offT -> 3,
+  #offY -> 4,
+  #offVer -> 5,
+  #offPad0 -> 6,
+  #offPad1 -> 7,
+  #offFlags -> 8,
+  #offRoot -> 9,
+  #offCount -> 13,
+};
+
+/// Dynamic type-test bytecode node opcodes (`0..=14`).
+local TT_OP = {
+  #carrier -> 0,
+  #boolLit -> 1,
+  #intBound -> 2,
+  #intMod -> 3,
+  #intSet -> 4,
+  #floatBound -> 5,
+  #atomAny -> 6,
+  #atomBare -> 7,
+  #atomPayload -> 8,
+  #tuple -> 9,
+  #record -> 10,
+  #array -> 11,
+  #union -> 12,
+  #inter -> 13,
+  #not -> 14,
+};
+
+/// Wire-encoding field offsets and element strides inside `ZEDTY` bytecode nodes.
+local TT_WIRE = {
+  #u32Bytes -> 4,
+  #childOff -> 5,
+  #recLenOff -> 2,
+  #recSymOff -> 6,
+  #recChildOff -> 10,
+  #recEntryBytes -> 8,
+};
+
 /// Returns `true` iff heap tag [tag] represents a fixed `Array`, `FlatI64`, or `FlatF64` buffer.
 local is_array_or_flat_tag(tag: int) -> bool = tag == obj_tag_array()
   || tag == obj_tag_flat_i64()
@@ -54,15 +104,15 @@ type TypeTestTask = #eval(int, Word)
 
 /// Validates the 8-byte `ZEDTY\x01\x00\x00` magic prefix on [bytes].
 local has_type_test_magic(bytes: [int]) -> bool {
-  bytes.len >= 17
-    && (bytes[0] else #outOfBounds -> 0) == 90
-    && (bytes[1] else #outOfBounds -> 0) == 69
-    && (bytes[2] else #outOfBounds -> 0) == 68
-    && (bytes[3] else #outOfBounds -> 0) == 84
-    && (bytes[4] else #outOfBounds -> 0) == 89
-    && (bytes[5] else #outOfBounds -> 0) == 1
-    && (bytes[6] else #outOfBounds -> 0) == 0
-    && (bytes[7] else #outOfBounds -> 0) == 0
+  bytes.len >= TT_HDR[#minBytes]
+    && (bytes[0] else #outOfBounds -> 0) == TT_HDR[#asciiZ]
+    && (bytes[TT_HDR[#offE]] else #outOfBounds -> 0) == TT_HDR[#asciiE]
+    && (bytes[TT_HDR[#offD]] else #outOfBounds -> 0) == TT_HDR[#asciiD]
+    && (bytes[TT_HDR[#offT]] else #outOfBounds -> 0) == TT_HDR[#asciiT]
+    && (bytes[TT_HDR[#offY]] else #outOfBounds -> 0) == TT_HDR[#asciiY]
+    && (bytes[TT_HDR[#offVer]] else #outOfBounds -> 0) == TT_HDR[#ver]
+    && (bytes[TT_HDR[#offPad0]] else #outOfBounds -> 0) == 0
+    && (bytes[TT_HDR[#offPad1]] else #outOfBounds -> 0) == 0
 }
 
 /// Extracts `(atom_tag, payload_word)` from a heap `ObjTag::AtomPayload` word, if any.
@@ -107,46 +157,40 @@ local step_eval_node(heap: RtHeap, b: [int], offs: [int], node: int, word: Word,
 ) {
   pos = offs[node] else #outOfBounds -> -1;
   op = b[pos] else #outOfBounds -> -1;
-  match op {
-    0 -> (#some(matches_carrier(heap, b[pos + 1] else #outOfBounds -> -1, word)), stk),
-    1 -> {
-      want = (b[pos + 1] else #outOfBounds -> 0) != 0;
-      hit = match word_as_bool(word) { #none -> false, bv -> bv == want };
-      (#some(hit), stk)
-    },
-    2 -> (#some(matches_int_bound(heap, b, pos, word)), stk),
-    3 -> (#some(matches_int_mod(heap, b, pos, word)), stk),
-    4 -> (#some(matches_int_set(heap, b, pos, word)), stk),
-    5 -> (#some(matches_float_bound(b, pos, word)), stk),
-    6 -> {
-      want = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> -1 };
-      hit = match user_atom_id_of(heap, word) { #some(id) -> id == want, #none -> false };
-      (#some(hit), stk)
-    },
-    7 -> {
-      want = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> -1 };
-      hit = match word_as_atom(word) { #none -> false, id -> id == want };
-      (#some(hit), stk)
-    },
-    8 -> {
-      want = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> -1 };
-      child = match read_u32_at(b, pos + 5) { #some(v) -> v, #none -> -1 };
-      match heap_atom_payload_parts(heap, word) {
-        #some((id, pay)) -> if id == want
-          && id != INTERNAL_MULTI_PAYLOAD_TAG
-          && child >= 0
-          && child < offs.len { (#none, stk.push(#eval(child, pay))) } else { (#some(false), stk) },
-        #none -> (#some(false), stk),
-      }
-    },
-    14 -> {
-      child = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> -1 };
-      if child >= 0 && child < offs.len { (#none, stk.push(#notOp).push(#eval(child, word))) } else {
-        (#some(false), stk)
-      }
-    },
-    _ -> step_eval_compound(heap, b, offs, node, pos, op, word, stk),
-  }
+  if op == TT_OP[#carrier] {
+    (#some(matches_carrier(heap, b[pos + 1] else #outOfBounds -> -1, word)), stk)
+  } else if op == TT_OP[#boolLit] {
+    want = (b[pos + 1] else #outOfBounds -> 0) != 0;
+    hit = match word_as_bool(word) { #none -> false, bv -> bv == want };
+    (#some(hit), stk)
+  } else if op == TT_OP[#intBound] { (#some(matches_int_bound(heap, b, pos, word)), stk) } else if op
+    == TT_OP[#intMod] { (#some(matches_int_mod(heap, b, pos, word)), stk) } else if op == TT_OP[#intSet] {
+    (#some(matches_int_set(heap, b, pos, word)), stk)
+  } else if op == TT_OP[#floatBound] { (#some(matches_float_bound(b, pos, word)), stk) } else if op
+    == TT_OP[#atomAny] {
+    want = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> -1 };
+    hit = match user_atom_id_of(heap, word) { #some(id) -> id == want, #none -> false };
+    (#some(hit), stk)
+  } else if op == TT_OP[#atomBare] {
+    want = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> -1 };
+    hit = match word_as_atom(word) { #none -> false, id -> id == want };
+    (#some(hit), stk)
+  } else if op == TT_OP[#atomPayload] {
+    want = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> -1 };
+    child = match read_u32_at(b, pos + TT_WIRE[#childOff]) { #some(v) -> v, #none -> -1 };
+    match heap_atom_payload_parts(heap, word) {
+      #some((id, pay)) -> if id == want
+        && id != INTERNAL_MULTI_PAYLOAD_TAG
+        && child >= 0
+        && child < offs.len { (#none, stk.push(#eval(child, pay))) } else { (#some(false), stk) },
+      #none -> (#some(false), stk),
+    }
+  } else if op == TT_OP[#not] {
+    child = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> -1 };
+    if child >= 0 && child < offs.len { (#none, stk.push(#notOp).push(#eval(child, word))) } else {
+      (#some(false), stk)
+    }
+  } else { step_eval_compound(heap, b, offs, node, pos, op, word, stk) }
 }
 
 /// Evaluates compound nodes (`Tuple=9`, `Record=10`, `Array=11`, `Union=12`, `Inter=13`).
@@ -160,73 +204,60 @@ local step_eval_compound(
   word: Word,
   stk: [TypeTestTask],
 ) -> (#none | #some(bool), [TypeTestTask]) {
-  match op {
-    (12 | 13) -> {
-      len = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> 0 };
-      if len == 0 { (#some(op == 13), stk) } else {
-        first = match read_u32_at(b, pos + 5) { #some(v) -> v, #none -> -1 };
-        if first < 0 || first >= offs.len { (#some(false), stk) } else {
-          cont = if op == 12 then #any(node, 1, word) else #all(node, 1, word);
-          (#none, stk.push(cont).push(#eval(first, word)))
+  if op == TT_OP[#union] || op == TT_OP[#inter] {
+    len = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> 0 };
+    if len == 0 { (#some(op == TT_OP[#inter]), stk) } else {
+      first = match read_u32_at(b, pos + TT_WIRE[#childOff]) { #some(v) -> v, #none -> -1 };
+      if first < 0 || first >= offs.len { (#some(false), stk) } else {
+        cont = if op == TT_OP[#union] then #any(node, 1, word) else #all(node, 1, word);
+        (#none, stk.push(cont).push(#eval(first, word)))
+      }
+    }
+  } else if op == TT_OP[#tuple] {
+    len = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> 0 };
+    match heap_tuple_words(heap, word) {
+      #none -> (#some(false), stk),
+      #some(items) -> if items.len != len { (#some(false), stk) } else if len == 0 {
+        (#some(true), stk)
+      } else {
+        c0 = match read_u32_at(b, pos + TT_WIRE[#childOff]) { #some(v) -> v, #none -> -1 };
+        if c0 < 0 || c0 >= offs.len { (#some(false), stk) } else {
+          (#none, stk.push(#tuple(node, 1, word)).push(#eval(c0, items[0] else #outOfBounds -> word_unit())))
         }
-      }
-    },
-    9 -> {
-      len = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> 0 };
-      match heap_tuple_words(heap, word) {
-        #none -> (#some(false), stk),
-        #some(items) -> if items.len != len { (#some(false), stk) } else if len == 0 {
-          (#some(true), stk)
-        } else {
-          c0 = match read_u32_at(b, pos + 5) { #some(v) -> v, #none -> -1 };
-          if c0 < 0 || c0 >= offs.len { (#some(false), stk) } else {
-            (
-              #none,
-              stk.push(#tuple(node, 1, word)).push(#eval(c0, items[0] else #outOfBounds -> word_unit())),
-            )
+      },
+    }
+  } else if op == TT_OP[#record] {
+    open_f = (b[pos + 1] else #outOfBounds -> 0) != 0;
+    len = match read_u32_at(b, pos + TT_WIRE[#recLenOff]) { #some(v) -> v, #none -> 0 };
+    match heap_record_parts(heap, word) {
+      #none -> (#some(false), stk),
+      #some((syms, _)) -> if !open_f && syms.len != len || syms.len < len { (#some(false), stk) } else if len
+        == 0 { (#some(true), stk) } else { (#none, stk.push(#record(node, 0, word))) },
+    }
+  } else if op == TT_OP[#array] {
+    elem_n = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> -1 };
+    if elem_n < 0 || elem_n >= offs.len { (#some(false), stk) } else {
+      match heap_header(heap, word) {
+        #rtErr(_) -> (#some(false), stk),
+        h -> if is_array_or_flat_tag(h.tag) {
+          xs = seq_items_vec(heap, word);
+          if xs.len == 0 { (#some(true), stk) } else {
+            (#none, stk.push(#arr(elem_n, 1, xs)).push(#eval(elem_n, xs[0] else #outOfBounds -> word_unit())))
           }
-        },
-      }
-    },
-    10 -> {
-      open_f = (b[pos + 1] else #outOfBounds -> 0) != 0;
-      len = match read_u32_at(b, pos + 2) { #some(v) -> v, #none -> 0 };
-      match heap_record_parts(heap, word) {
-        #none -> (#some(false), stk),
-        #some((syms, _)) -> if !open_f && syms.len != len || syms.len < len {
-          (#some(false), stk)
-        } else if len == 0 { (#some(true), stk) } else { (#none, stk.push(#record(node, 0, word))) },
-      }
-    },
-    11 -> {
-      elem_n = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> -1 };
-      if elem_n < 0 || elem_n >= offs.len { (#some(false), stk) } else {
-        match heap_header(heap, word) {
-          #rtErr(_) -> (#some(false), stk),
-          h -> if is_array_or_flat_tag(h.tag) {
-            xs = seq_items_vec(heap, word);
-            if xs.len == 0 { (#some(true), stk) } else {
+        } else if h.tag == obj_tag_pam_seq() {
+          match heap_pam_seq_to_vec(heap, word) {
+            #rtErr(_) -> (#some(false), stk),
+            xs -> if xs.len == 0 { (#some(true), stk) } else {
               (
                 #none,
                 stk.push(#arr(elem_n, 1, xs)).push(#eval(elem_n, xs[0] else #outOfBounds -> word_unit())),
               )
-            }
-          } else if h.tag == obj_tag_pam_seq() {
-            match heap_pam_seq_to_vec(heap, word) {
-              #rtErr(_) -> (#some(false), stk),
-              xs -> if xs.len == 0 { (#some(true), stk) } else {
-                (
-                  #none,
-                  stk.push(#arr(elem_n, 1, xs)).push(#eval(elem_n, xs[0] else #outOfBounds -> word_unit())),
-                )
-              },
-            }
-          } else { (#some(false), stk) },
-        }
+            },
+          }
+        } else { (#some(false), stk) },
       }
-    },
-    _ -> (#some(false), stk),
-  }
+    }
+  } else { (#some(false), stk) }
 }
 
 /// Binary-searches sorted record [syms] for [want_sym], returning matching index or `-1`.
@@ -259,7 +290,10 @@ local step_cont_task(
     pos = offs[node] else #outOfBounds -> 0;
     len = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> 0 };
     if idx < len {
-      ch = match read_u32_at(b, pos + 5 + idx * 4) { #some(v) -> v, #none -> 0 };
+      ch = match read_u32_at(b, pos + TT_WIRE[#childOff] + idx * TT_WIRE[#u32Bytes]) {
+        #some(v) -> v,
+        #none -> 0,
+      };
       (false, stk.push(#any(node, idx + 1, word)).push(#eval(ch, word)))
     } else { (false, stk) }
   },
@@ -267,7 +301,10 @@ local step_cont_task(
     pos = offs[node] else #outOfBounds -> 0;
     len = match read_u32_at(b, pos + 1) { #some(v) -> v, #none -> 0 };
     if idx < len {
-      ch = match read_u32_at(b, pos + 5 + idx * 4) { #some(v) -> v, #none -> 0 };
+      ch = match read_u32_at(b, pos + TT_WIRE[#childOff] + idx * TT_WIRE[#u32Bytes]) {
+        #some(v) -> v,
+        #none -> 0,
+      };
       (true, stk.push(#all(node, idx + 1, word)).push(#eval(ch, word)))
     } else { (true, stk) }
   },
@@ -277,7 +314,10 @@ local step_cont_task(
     if idx < len {
       match heap_tuple_words(heap, tw) {
         #some(items) -> {
-          ch = match read_u32_at(b, pos + 5 + idx * 4) { #some(v) -> v, #none -> 0 };
+          ch = match read_u32_at(b, pos + TT_WIRE[#childOff] + idx * TT_WIRE[#u32Bytes]) {
+            #some(v) -> v,
+            #none -> 0,
+          };
           (
             true,
             stk.push(#tuple(node, idx + 1, tw)).push(#eval(ch, items[idx] else #outOfBounds -> word_unit())),
@@ -289,13 +329,19 @@ local step_cont_task(
   },
   #record(node, idx, rw) -> if idx > 0 && !cur_res { (false, stk) } else {
     pos = offs[node] else #outOfBounds -> 0;
-    len = match read_u32_at(b, pos + 2) { #some(v) -> v, #none -> 0 };
+    len = match read_u32_at(b, pos + TT_WIRE[#recLenOff]) { #some(v) -> v, #none -> 0 };
     if idx < len {
       match heap_record_parts(heap, rw) {
         #none -> (false, stk),
         #some((syms, vals)) -> {
-          want_sym = match read_u32_at(b, pos + 6 + idx * 8) { #some(v) -> v, #none -> -1 };
-          ch = match read_u32_at(b, pos + 10 + idx * 8) { #some(v) -> v, #none -> 0 };
+          want_sym = match read_u32_at(b, pos + TT_WIRE[#recSymOff] + idx * TT_WIRE[#recEntryBytes]) {
+            #some(v) -> v,
+            #none -> -1,
+          };
+          ch = match read_u32_at(b, pos + TT_WIRE[#recChildOff] + idx * TT_WIRE[#recEntryBytes]) {
+            #some(v) -> v,
+            #none -> 0,
+          };
           fi = find_record_field_idx(syms, want_sym);
           if fi < 0 { (false, stk) } else {
             (
@@ -316,9 +362,9 @@ local step_cont_task(
 /// Evaluates canonical `ZEDTY\x01\x00\x00` wire descriptor [bytes] against live `Word` [root_word].
 zed_jit_type_test(heap: RtHeap, bytes: [int], root_word: Word) -> bool {
   if !has_type_test_magic(bytes) { false } else {
-    negated = bitAnd(bytes[8] else #outOfBounds -> 0, 1) != 0;
-    root = match read_u32_at(bytes, 9) { #some(v) -> v, #none -> -1 };
-    count = match read_u32_at(bytes, 13) { #some(v) -> v, #none -> 0 };
+    negated = bitAnd(bytes[TT_HDR[#offFlags]] else #outOfBounds -> 0, 1) != 0;
+    root = match read_u32_at(bytes, TT_HDR[#offRoot]) { #some(v) -> v, #none -> -1 };
+    count = match read_u32_at(bytes, TT_HDR[#offCount]) { #some(v) -> v, #none -> 0 };
     if count <= 0 || root < 0 || root >= count { false } else {
       match index_node_offsets(bytes, count) {
         #none -> false,

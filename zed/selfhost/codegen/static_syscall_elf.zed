@@ -23,37 +23,130 @@ struct MinimalStaticPlan { writes: [StaticWrite], exit_code: int }
 /// Internal record for one active write's `.rodata` placement.
 local struct WriteLayout { fd: int, rel_off: int, len: int }
 
+/// Low-byte mask (`0xFF`), 16-bit mask (`0xFFFF`), and 32-bit unsigned max (`0xFFFF_FFFF`).
+local BYTE_MASK = 255;
+
+/// Low 16-bit mask (`0xFFFF`) for AArch64 `MOVZ`/`MOVK` immediate fields.
+local U16_MASK = 65535;
+
+/// Maximum 32-bit unsigned payload length (`0xFFFF_FFFF`).
+local U32_MAX = 4294967295;
+
+/// Bit shifts for little-endian packing and AArch64 `imm16` encoding.
+local SHIFT = { #imm5 -> 5, #byte1 -> 8, #byte2 -> 16, #byte3 -> 24, #word1 -> 32 };
+
+/// ELF `e_machine` codes (`EM_X86_64 = 62`, `EM_AARCH64 = 183`).
+local ELF_MACHINE = { #x86_64 -> 62, #aarch64 -> 183 };
+
+/// `PT_LOAD` page alignments (`4 KiB` x86_64, `64 KiB` aarch64).
+local ELF_PAGE_ALIGN = { #x86_64 -> 4096, #aarch64 -> 65536 };
+
+/// Fixed machine-code byte length of one `SYS_write` retry stub per ISA.
+local WRITE_STUB_BYTES = { #x86_64 -> 50, #aarch64 -> 64 };
+
+/// Fixed machine-code byte length of the trailing `SYS_exit_group` epilogue (`12` bytes on both ISAs).
+local EXIT_EPILOGUE_BYTES = 12;
+
+/// ELF64 header structural fields and sizes.
+local ELF64 = {
+  #etExec -> 2,
+  #evCurrent -> 1,
+  #ehdrSize -> 64,
+  #phdrSize -> 56,
+  #phNum -> 2,
+  #shdrSize -> 64,
+  #shNum -> 4,
+  #shstrndx -> 3,
+  #shdrAlign -> 8,
+  #codeAlign -> 16,
+  #stackAlign -> 16,
+};
+
+/// ELF64 program header `p_type` and `p_flags` values.
+local ELF_PHDR = { #ptLoad -> 1, #ptGnuStack -> 1685382481, #pfRx -> 5, #pfRw -> 6 };
+
+/// ELF64 section header `sh_type`, `sh_flags`, and `.shstrtab` name offsets.
+local ELF_SHDR = {
+  #shtNull -> 0,
+  #shtProgbits -> 1,
+  #shtStrtab -> 3,
+  #shfAlloc -> 2,
+  #shfAllocExec -> 6,
+  #nameText -> 1,
+  #nameRodata -> 7,
+  #nameShstrtab -> 15,
+};
+
+/// x86_64 opcode bytes and immediate lengths for the raw `SYS_write` / `SYS_exit_group` stubs.
+local X86 = {
+  #leaRipLen -> 7,
+  #rexW -> 76,
+  #leaOp -> 141,
+  #modrmR12Rip -> 37,
+  #rexB -> 65,
+  #movR13dImm -> 189,
+  #movEaxImm -> 184,
+  #movEdiImm -> 191,
+  #sysWrite -> 1,
+  #sysExitGroup -> 231,
+  #syscallB0 -> 15,
+  #syscallB1 -> 5,
+};
+
+/// AArch64 base instruction words for the raw `SYS_write` / `SYS_exit_group` stubs.
+local A64 = {
+  #movzX19 -> 3531603987,
+  #movkX19Lsl16 -> 4070572051,
+  #movzX20 -> 3531603988,
+  #movkX20Lsl16 -> 4070572052,
+  #movzX8SysWrite -> 3531606024,
+  #movzX8SysExitGroup -> 3531606984,
+  #movzX0 -> 3531603968,
+  #movX1X19 -> 2853372897,
+  #movX2X20 -> 2853438434,
+  #svc0 -> 3556769793,
+  #cmnX0Imm4 -> 2969571359,
+  #bEqRetry -> 1426063168,
+  #cmpX0Imm0 -> 4043309087,
+  #bLeDone -> 1409286285,
+  #addX19X19X0 -> 2332033651,
+  #subsX20X20X0 -> 3942646420,
+  #bNeRetry -> 1426063009,
+};
+
 /// ELF `e_machine` code for [arch] (`62` = `EM_X86_64`, `183` = `EM_AARCH64`).
-arch_e_machine(arch: StaticElfArch) -> int = match arch { #x86_64 -> 62, #aarch64 -> 183 };
+arch_e_machine(arch: StaticElfArch) -> int = ELF_MACHINE[arch];
 
 /// `PT_LOAD` page alignment for [arch] (`4 KiB` x86_64, `64 KiB` aarch64).
-arch_page_align(arch: StaticElfArch) -> int = match arch { #x86_64 -> 4096, #aarch64 -> 65536 };
+arch_page_align(arch: StaticElfArch) -> int = ELF_PAGE_ALIGN[arch];
 
 /// Fixed machine-code byte length of one `SYS_write` retry stub for [arch].
-arch_write_stub_bytes(arch: StaticElfArch) -> int = match arch { #x86_64 -> 50, #aarch64 -> 64 };
+arch_write_stub_bytes(arch: StaticElfArch) -> int = WRITE_STUB_BYTES[arch];
 
 /// Rounds [v] up to the next multiple of [align].
 local align_up(v: int, align: int) -> int = if align <= 1 then v else (v + align - 1) div align * align;
 
 /// Appends a 16-bit little-endian integer onto [buf].
-local push_u16(buf: [int], v: int) -> [int] = buf.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+local push_u16(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(v, BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT[#byte1]), BYTE_MASK));
 
 /// Appends a 32-bit little-endian integer onto [buf].
 local push_u32(buf: [int], v: int) -> [int] = buf
-  .push(bitAnd(v, 255))
-  .push(bitAnd(shr(v, 8), 255))
-  .push(bitAnd(shr(v, 16), 255))
-  .push(bitAnd(shr(v, 24), 255));
+  .push(bitAnd(v, BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT[#byte1]), BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT[#byte2]), BYTE_MASK))
+  .push(bitAnd(shr(v, SHIFT[#byte3]), BYTE_MASK));
 
 /// Appends a 64-bit little-endian integer onto [buf].
-local push_u64(buf: [int], v: int) -> [int] = push_u32(push_u32(buf, v), shr(v, 32));
+local push_u64(buf: [int], v: int) -> [int] = push_u32(push_u32(buf, v), shr(v, SHIFT[#word1]));
 
 /// Appends every byte of [src] onto [dst].
 local append_bytes(dst: [int], src: [int]) -> [int] = loop i {
   initial .out = dst;
   while i < src.len;
   b = src[i] else #outOfBounds -> 0;
-  out' = out.push(bitAnd(b, 255));
+  out' = out.push(bitAnd(b, BYTE_MASK));
 }.out;
 
 /// Appends [n] zero bytes onto [buf].
@@ -62,6 +155,69 @@ local push_zeros(buf: [int], n: int) -> [int] = loop i {
   while i < n;
   out' = out.push(0);
 }.out;
+
+/// Returns the 16-byte ELF64 little-endian `e_ident` prefix (`\x7fELF`, class 64, LSB, v1).
+local elf64_ident() -> [int] = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// Returns the static `.shstrtab` table (`\0.text\0.rodata\0.shstrtab\0`).
+local static_shstrtab() -> [int] = [
+  0,
+  46,
+  116,
+  101,
+  120,
+  116,
+  0,
+  46,
+  114,
+  111,
+  100,
+  97,
+  116,
+  97,
+  0,
+  46,
+  115,
+  104,
+  115,
+  116,
+  114,
+  116,
+  97,
+  98,
+  0,
+];
+
+/// Returns the x86_64 `SYS_write` EINTR + short-write retry loop tail bytes.
+local x86_write_retry_tail() -> [int] = [
+  76,
+  137,
+  230,
+  76,
+  137,
+  234,
+  15,
+  5,
+  72,
+  131,
+  248,
+  252,
+  116,
+  232,
+  72,
+  133,
+  192,
+  126,
+  8,
+  73,
+  1,
+  196,
+  73,
+  41,
+  197,
+  117,
+  219,
+];
 
 /// Appends a non-empty constant write onto [writes], coalescing adjacent same-fd writes.
 push_static_write(writes: [StaticWrite], fd: int, payload: [int]) -> [StaticWrite] {
@@ -77,10 +233,19 @@ push_static_write(writes: [StaticWrite], fd: int, payload: [int]) -> [StaticWrit
 
 /// Emits the 64-byte `Elf64_Ehdr`.
 local emit_elf64_header(buf: [int], arch: StaticElfArch, entry: int, sh_off: int) -> [int] {
-  b0 = append_bytes(buf, [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-  b1 = push_u32(push_u16(push_u16(b0, 2), arch_e_machine(arch)), 1);
-  b2 = push_u32(push_u64(push_u64(push_u64(b1, entry), 64), sh_off), 0);
-  push_u16(push_u16(push_u16(push_u16(push_u16(push_u16(b2, 64), 56), 2), 64), 4), 3)
+  b0 = append_bytes(buf, elf64_ident());
+  b1 = push_u32(push_u16(push_u16(b0, ELF64[#etExec]), arch_e_machine(arch)), ELF64[#evCurrent]);
+  b2 = push_u32(push_u64(push_u64(push_u64(b1, entry), ELF64[#ehdrSize]), sh_off), 0);
+  push_u16(
+    push_u16(
+      push_u16(
+        push_u16(push_u16(push_u16(b2, ELF64[#ehdrSize]), ELF64[#phdrSize]), ELF64[#phNum]),
+        ELF64[#shdrSize],
+      ),
+      ELF64[#shNum],
+    ),
+    ELF64[#shstrndx],
+  )
 }
 
 /// Emits one 56-byte `Elf64_Phdr`.
@@ -115,50 +280,28 @@ local emit_shdr(
 
 /// Emits the `x86_64` raw `SYS_write` (`EINTR` + short-write retry) + `SYS_exit_group` code section.
 local emit_x86_64_code(buf: [int], layouts: [WriteLayout], rodata_off: int, exit_code: int) -> [int] {
-  tail_bytes = [
-    76,
-    137,
-    230,
-    76,
-    137,
-    234,
-    15,
-    5,
-    72,
-    131,
-    248,
-    252,
-    116,
-    232,
-    72,
-    133,
-    192,
-    126,
-    8,
-    73,
-    1,
-    196,
-    73,
-    41,
-    197,
-    117,
-    219,
-  ];
+  tail_bytes = x86_write_retry_tail();
   after_writes = loop i {
     initial .out = buf;
     while i < layouts.len;
     w = layouts[i] else #outOfBounds -> WriteLayout(fd: 1, rel_off: 0, len: 0);
     cur_va = STATIC_ELF_BASE_VA + out.len;
     payload_va = STATIC_ELF_BASE_VA + rodata_off + w.rel_off;
-    disp = payload_va - (cur_va + 7);
-    b1 = push_u32(out.push(76).push(141).push(37), disp);
-    b2 = push_u32(b1.push(65).push(189), w.len);
-    b3 = b2.push(184).push(1).push(0).push(0).push(0).push(191);
+    disp = payload_va - (cur_va + X86[#leaRipLen]);
+    b1 = push_u32(out.push(X86[#rexW]).push(X86[#leaOp]).push(X86[#modrmR12Rip]), disp);
+    b2 = push_u32(b1.push(X86[#rexB]).push(X86[#movR13dImm]), w.len);
+    b3 = b2.push(X86[#movEaxImm]).push(X86[#sysWrite]).push(0).push(0).push(0).push(X86[#movEdiImm]);
     b4 = push_u32(b3, w.fd);
     out' = append_bytes(b4, tail_bytes);
   }.out;
-  e0 = after_writes.push(184).push(231).push(0).push(0).push(0).push(191);
-  push_u32(e0, bitAnd(exit_code, 255)).push(15).push(5)
+  e0 = after_writes
+    .push(X86[#movEaxImm])
+    .push(X86[#sysExitGroup])
+    .push(0)
+    .push(0)
+    .push(0)
+    .push(X86[#movEdiImm]);
+  push_u32(e0, bitAnd(exit_code, BYTE_MASK)).push(X86[#syscallB0]).push(X86[#syscallB1])
 }
 
 /// Emits the `aarch64` raw `SYS_write` (`EINTR` + short-write retry) + `SYS_exit_group` code section.
@@ -168,12 +311,12 @@ local emit_aarch64_code(buf: [int], layouts: [WriteLayout], rodata_off: int, exi
     while i < layouts.len;
     w = layouts[i] else #outOfBounds -> WriteLayout(fd: 1, rel_off: 0, len: 0);
     va = STATIC_ELF_BASE_VA + rodata_off + w.rel_off;
-    w0 = bitOr(3531603987, shl(bitAnd(va, 65535), 5));
-    w1 = bitOr(4070572051, shl(bitAnd(shr(va, 16), 65535), 5));
-    w2 = bitOr(3531603988, shl(bitAnd(w.len, 65535), 5));
-    w3 = bitOr(4070572052, shl(bitAnd(shr(w.len, 16), 65535), 5));
-    w4 = 3531606024;
-    w5 = bitOr(3531603968, shl(bitAnd(w.fd, 65535), 5));
+    w0 = bitOr(A64[#movzX19], shl(bitAnd(va, U16_MASK), SHIFT[#imm5]));
+    w1 = bitOr(A64[#movkX19Lsl16], shl(bitAnd(shr(va, SHIFT[#byte2]), U16_MASK), SHIFT[#imm5]));
+    w2 = bitOr(A64[#movzX20], shl(bitAnd(w.len, U16_MASK), SHIFT[#imm5]));
+    w3 = bitOr(A64[#movkX20Lsl16], shl(bitAnd(shr(w.len, SHIFT[#byte2]), U16_MASK), SHIFT[#imm5]));
+    w4 = A64[#movzX8SysWrite];
+    w5 = bitOr(A64[#movzX0], shl(bitAnd(w.fd, U16_MASK), SHIFT[#imm5]));
     words = [
       w0,
       w1,
@@ -181,16 +324,16 @@ local emit_aarch64_code(buf: [int], layouts: [WriteLayout], rodata_off: int, exi
       w3,
       w4,
       w5,
-      2853372897,
-      2853438434,
-      3556769793,
-      2969571359,
-      1426063168,
-      4043309087,
-      1409286285,
-      2332033651,
-      3942646420,
-      1426063009,
+      A64[#movX1X19],
+      A64[#movX2X20],
+      A64[#svc0],
+      A64[#cmnX0Imm4],
+      A64[#bEqRetry],
+      A64[#cmpX0Imm0],
+      A64[#bLeDone],
+      A64[#addX19X19X0],
+      A64[#subsX20X20X0],
+      A64[#bNeRetry],
     ];
     out' = loop j {
       initial .b = out;
@@ -199,9 +342,9 @@ local emit_aarch64_code(buf: [int], layouts: [WriteLayout], rodata_off: int, exi
       b' = push_u32(b, word);
     }.b;
   }.out;
-  e0 = push_u32(after_writes, 3531606984);
-  e1 = push_u32(e0, bitOr(3531603968, shl(bitAnd(exit_code, 255), 5)));
-  push_u32(e1, 3556769793)
+  e0 = push_u32(after_writes, A64[#movzX8SysExitGroup]);
+  e1 = push_u32(e0, bitOr(A64[#movzX0], shl(bitAnd(exit_code, BYTE_MASK), SHIFT[#imm5])));
+  push_u32(e1, A64[#svc0])
 }
 
 /// Emits a self-contained, stripped, zero-dependency static Linux ELF64 executable implementing [plan] for
@@ -214,57 +357,58 @@ emit_minimal_static_elf(plan: MinimalStaticPlan, arch: StaticElfArch) -> [int] {
     initial .rodata: [int] = [];
     while i < plan.writes.len;
     w = plan.writes[i] else #outOfBounds -> StaticWrite(fd: 1, bytes: []);
-    if w.bytes.len > 0 && w.bytes.len <= 4294967295 {
+    if w.bytes.len > 0 && w.bytes.len <= U32_MAX {
       layouts' = layouts.push(WriteLayout(fd: w.fd, rel_off: rodata.len, len: w.bytes.len));
       rodata' = append_bytes(rodata, w.bytes);
     };
   };
   layouts = packed.layouts;
   rodata = packed.rodata;
-  code_len = layouts.len * arch_write_stub_bytes(arch) + 12;
+  code_len = layouts.len * arch_write_stub_bytes(arch) + EXIT_EPILOGUE_BYTES;
   rodata_off = CODE_FILE_OFF + code_len;
   load_end = rodata_off + rodata.len;
-  shstrtab = [
-    0,
-    46,
-    116,
-    101,
-    120,
-    116,
-    0,
-    46,
-    114,
-    111,
-    100,
-    97,
-    116,
-    97,
-    0,
-    46,
-    115,
-    104,
-    115,
-    116,
-    114,
-    116,
-    97,
-    98,
-    0,
-  ];
+  shstrtab = static_shstrtab();
   shstr_off = load_end;
-  sh_off = align_up(shstr_off + shstrtab.len, 8);
+  sh_off = align_up(shstr_off + shstrtab.len, ELF64[#shdrAlign]);
 
   b0 = emit_elf64_header([], arch, STATIC_ELF_BASE_VA + CODE_FILE_OFF, sh_off);
-  b1 = emit_phdr(b0, 1, 5, 0, STATIC_ELF_BASE_VA, load_end, load_end, arch_page_align(arch));
-  b2 = emit_phdr(b1, 1685382481, 6, 0, 0, 0, 0, 16);
+  b1 = emit_phdr(
+    b0,
+    ELF_PHDR[#ptLoad],
+    ELF_PHDR[#pfRx],
+    0,
+    STATIC_ELF_BASE_VA,
+    load_end,
+    load_end,
+    arch_page_align(arch),
+  );
+  b2 = emit_phdr(b1, ELF_PHDR[#ptGnuStack], ELF_PHDR[#pfRw], 0, 0, 0, 0, ELF64[#stackAlign]);
   b3 = match arch {
     #x86_64 -> emit_x86_64_code(b2, layouts, rodata_off, plan.exit_code),
     #aarch64 -> emit_aarch64_code(b2, layouts, rodata_off, plan.exit_code),
   };
   b4 = append_bytes(append_bytes(b3, rodata), shstrtab);
   b5 = push_zeros(b4, sh_off - b4.len);
-  s0 = emit_shdr(b5, 0, 0, 0, 0, 0, 0, 0);
-  s1 = emit_shdr(s0, 1, 1, 6, STATIC_ELF_BASE_VA + CODE_FILE_OFF, CODE_FILE_OFF, code_len, 16);
-  s2 = emit_shdr(s1, 7, 1, 2, STATIC_ELF_BASE_VA + rodata_off, rodata_off, rodata.len, 1);
-  emit_shdr(s2, 15, 3, 0, 0, shstr_off, shstrtab.len, 1)
+  s0 = emit_shdr(b5, 0, ELF_SHDR[#shtNull], 0, 0, 0, 0, 0);
+  s1 = emit_shdr(
+    s0,
+    ELF_SHDR[#nameText],
+    ELF_SHDR[#shtProgbits],
+    ELF_SHDR[#shfAllocExec],
+    STATIC_ELF_BASE_VA + CODE_FILE_OFF,
+    CODE_FILE_OFF,
+    code_len,
+    ELF64[#codeAlign],
+  );
+  s2 = emit_shdr(
+    s1,
+    ELF_SHDR[#nameRodata],
+    ELF_SHDR[#shtProgbits],
+    ELF_SHDR[#shfAlloc],
+    STATIC_ELF_BASE_VA + rodata_off,
+    rodata_off,
+    rodata.len,
+    1,
+  );
+  emit_shdr(s2, ELF_SHDR[#nameShstrtab], ELF_SHDR[#shtStrtab], 0, 0, shstr_off, shstrtab.len, 1)
 }

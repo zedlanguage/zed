@@ -37,6 +37,9 @@ port_caps_deny_all() -> PortCaps {
   )
 }
 
+/// ASCII delimiter and forbidden bytes for capability path and env validation.
+local PORT_ASCII = { #nul -> 0, #slash -> 47, #eq -> 61, #backslash -> 92 };
+
 /// Normalizes a capability path, rejecting empty, NUL, backslash, or `..` segments.
 normalize_port_path(raw: Utf8String) -> #ok(Utf8String) | #err(Utf8String) {
   if raw.byte_len == 0 { #err("empty path") } else {
@@ -44,12 +47,12 @@ normalize_port_path(raw: Utf8String) -> #ok(Utf8String) | #err(Utf8String) {
       initial .bad = false;
       while i < raw.byte_len && !bad;
       b = raw.byte_at(i) else #outOfBounds -> 0;
-      if b == 0 || b == 92 {
+      if b == PORT_ASCII[#nul] || b == PORT_ASCII[#backslash] {
         bad' = true;
       };
     }.bad;
     if bad_char { #err("invalid char in path") } else {
-      abs = (raw.byte_at(0) else #outOfBounds -> 0) == 47;
+      abs = (raw.byte_at(0) else #outOfBounds -> 0) == PORT_ASCII[#slash];
       segs = raw.split("/");
       st = loop i {
         initial .parts: [Utf8String] = [];
@@ -76,7 +79,7 @@ validate_env_name(name: Utf8String) -> bool {
       initial .ok = true;
       while i < name.byte_len && ok;
       b = name.byte_at(i) else #outOfBounds -> 0;
-      if b == 0 || b == 61 {
+      if b == PORT_ASCII[#nul] || b == PORT_ASCII[#eq] {
         ok' = false;
       };
     }.ok

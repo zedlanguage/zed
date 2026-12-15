@@ -3,7 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ssa_coll_pair.rs
 
 /// Maximum module function count for emitting the ultra-compact 2-tuple fast path (`32`).
-TUPLE_PAIR_FAST_MOD_CAP: int = 32;
+TUPLE_PAIR_FAST_MOD_CAP = 32;
 
 /// Descriptor for an inline 2-tuple `TupleGet` lowering site (`TuplePairGetPlan`).
 ///

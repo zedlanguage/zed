@@ -4,10 +4,10 @@
 
 /// Sentinel reference count (`1 << 30`) stamped on stack-allocated arrays so `dec_rc` never frees stack
 /// memory.
-STACK_UNIQ_RC_SENTINEL: int = 1073741824;
+STACK_UNIQ_RC_SENTINEL = 1073741824;
 
 /// Maximum element count for stack-allocated 1D flat-push `Theta` loops.
-MAX_STACK_1D_ELEM_CAP: int = 64;
+MAX_STACK_1D_ELEM_CAP = 64;
 
 /// Returns `true` when a 1D flat-push loop with initial IV [iv0] and exclusive bound [bound_excl] fits on
 /// stack.

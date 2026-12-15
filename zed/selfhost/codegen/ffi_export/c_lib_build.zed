@@ -56,13 +56,16 @@ struct CLibraryArtifactPlan {
   abi_json_src: Utf8String,
 }
 
+/// ASCII bytes for static archive extension checks (`'.'`, `'a'`, `'A'`).
+local ARCHIVE_EXT = { #dot -> 46, #lowerA -> 97, #upperA -> 65 };
+
 /// Checks whether [path] requests a static archive (ends with `".a"` or `".A"`).
 is_static_library_path(path: Utf8String) -> bool {
   n = path.byte_len;
   if n < 2 { false } else {
     b0 = path.byte_at(n - 2) else #outOfBounds -> 0;
     b1 = path.byte_at(n - 1) else #outOfBounds -> 0;
-    b0 == 46 && (b1 == 97 || b1 == 65)
+    b0 == ARCHIVE_EXT[#dot] && (b1 == ARCHIVE_EXT[#lowerA] || b1 == ARCHIVE_EXT[#upperA])
   }
 }
 

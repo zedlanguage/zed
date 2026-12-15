@@ -44,61 +44,115 @@ import rt.word_f64.{f64_bits_total_cmp};
 
 import zir.bytes.{le_bytes_to_sint, le_bytes_to_uint};
 
+/// Wire-encoding widths, node sizes, offsets, and flag bits for `ZEDTY\x01\x00\x00` nodes.
+local TT_WIRE = {
+  #u32Bytes -> 4,
+  #i64Bytes -> 8,
+  #hdrBytes -> 17,
+  #lenCarrierOrBool -> 2,
+  #lenBound -> 18,
+  #lenMod -> 17,
+  #lenU32Arg -> 5,
+  #lenAtomPayload -> 9,
+  #hdrChildList -> 5,
+  #hdrRecord -> 6,
+  #offRecLen -> 2,
+  #setIntervalBytes -> 16,
+  #recFieldBytes -> 8,
+  #offBoundHi -> 10,
+  #offModRem -> 9,
+  #flagLo -> 1,
+  #flagHi -> 2,
+  #flagNan -> 4,
+  #internalRatTag -> 4294967294,
+};
+
+/// Dynamic type-test bytecode node opcodes (`0..=14`).
+local TT_OP = {
+  #carrier -> 0,
+  #boolLit -> 1,
+  #intBound -> 2,
+  #intMod -> 3,
+  #intSet -> 4,
+  #floatBound -> 5,
+  #atomAny -> 6,
+  #atomBare -> 7,
+  #atomPayload -> 8,
+  #tuple -> 9,
+  #record -> 10,
+  #array -> 11,
+  #union -> 12,
+  #inter -> 13,
+  #not -> 14,
+};
+
 /// Reads an unsigned 32-bit LE integer at byte offset [pos] in [b], or `#none` on EOF.
 read_u32_at(b: [int], pos: int) -> #none | #some(int) {
-  if pos < 0 || pos + 4 > b.len { #none } else { #some(le_bytes_to_uint(b, pos, 4)) }
+  if pos < 0 || pos + TT_WIRE[#u32Bytes] > b.len { #none } else {
+    #some(le_bytes_to_uint(b, pos, TT_WIRE[#u32Bytes]))
+  }
 }
 
 /// Reads a signed 64-bit LE integer at byte offset [pos] in [b], or `#none` on EOF.
 read_i64_at(b: [int], pos: int) -> #none | #some(int) {
-  if pos < 0 || pos + 8 > b.len { #none } else { #some(le_bytes_to_sint(b, pos, 8)) }
+  if pos < 0 || pos + TT_WIRE[#i64Bytes] > b.len { #none } else {
+    #some(le_bytes_to_sint(b, pos, TT_WIRE[#i64Bytes]))
+  }
 }
 
 /// Reads an unsigned 64-bit LE integer at byte offset [pos] in [b], or `#none` on EOF.
 read_u64_at(b: [int], pos: int) -> #none | #some(int) {
-  if pos < 0 || pos + 8 > b.len { #none } else { #some(le_bytes_to_uint(b, pos, 8)) }
+  if pos < 0 || pos + TT_WIRE[#i64Bytes] > b.len { #none } else {
+    #some(le_bytes_to_uint(b, pos, TT_WIRE[#i64Bytes]))
+  }
 }
 
 /// Computes the byte offset immediately following one encoded `TypeTestNode` at [pos].
 skip_type_test_node(b: [int], pos: int) -> #none | #some(int) {
   if pos < 0 || pos >= b.len { #none } else {
     op = b[pos] else #outOfBounds -> -1;
-    match op {
-      (0 | 1) -> if pos + 2 <= b.len then #some(pos + 2) else #none,
-      (2 | 5) -> if pos + 18 <= b.len then #some(pos + 18) else #none,
-      3 -> if pos + 17 <= b.len then #some(pos + 17) else #none,
-      4 -> match read_u32_at(b, pos + 1) {
+    if op == TT_OP[#carrier] || op == TT_OP[#boolLit] {
+      if pos + TT_WIRE[#lenCarrierOrBool] <= b.len then #some(pos + TT_WIRE[#lenCarrierOrBool]) else #none
+    } else if op == TT_OP[#intBound] || op == TT_OP[#floatBound] {
+      if pos + TT_WIRE[#lenBound] <= b.len then #some(pos + TT_WIRE[#lenBound]) else #none
+    } else if op == TT_OP[#intMod] {
+      if pos + TT_WIRE[#lenMod] <= b.len then #some(pos + TT_WIRE[#lenMod]) else #none
+    } else if op == TT_OP[#intSet] {
+      match read_u32_at(b, pos + 1) {
         #none -> #none,
         #some(n) -> {
-          end = pos + 5 + n * 16;
+          end = pos + TT_WIRE[#hdrChildList] + n * TT_WIRE[#setIntervalBytes];
           if end <= b.len then #some(end) else #none
         },
-      },
-      (6 | 7 | 11 | 14) -> if pos + 5 <= b.len then #some(pos + 5) else #none,
-      8 -> if pos + 9 <= b.len then #some(pos + 9) else #none,
-      (9 | 12 | 13) -> match read_u32_at(b, pos + 1) {
+      }
+    } else if op == TT_OP[#atomAny] || op == TT_OP[#atomBare] || op == TT_OP[#array] || op == TT_OP[#not] {
+      if pos + TT_WIRE[#lenU32Arg] <= b.len then #some(pos + TT_WIRE[#lenU32Arg]) else #none
+    } else if op == TT_OP[#atomPayload] {
+      if pos + TT_WIRE[#lenAtomPayload] <= b.len then #some(pos + TT_WIRE[#lenAtomPayload]) else #none
+    } else if op == TT_OP[#tuple] || op == TT_OP[#union] || op == TT_OP[#inter] {
+      match read_u32_at(b, pos + 1) {
         #none -> #none,
         #some(n) -> {
-          end = pos + 5 + n * 4;
+          end = pos + TT_WIRE[#hdrChildList] + n * TT_WIRE[#u32Bytes];
           if end <= b.len then #some(end) else #none
         },
-      },
-      10 -> match read_u32_at(b, pos + 2) {
+      }
+    } else if op == TT_OP[#record] {
+      match read_u32_at(b, pos + TT_WIRE[#offRecLen]) {
         #none -> #none,
         #some(n) -> {
-          end = pos + 6 + n * 8;
+          end = pos + TT_WIRE[#hdrRecord] + n * TT_WIRE[#recFieldBytes];
           if end <= b.len then #some(end) else #none
         },
-      },
-      _ -> #none,
-    }
+      }
+    } else { #none }
   }
 }
 
 /// Scans wire [bytes] from offset `17` into [count] exact node offsets, failing on trailing/short data.
 index_node_offsets(bytes: [int], count: int) -> #none | #some([int]) {
   st = loop i {
-    initial .cur = 17;
+    initial .cur = TT_WIRE[#hdrBytes];
     initial .offs: [int] = [];
     initial .ok = true;
     while i < count && ok;
@@ -136,7 +190,7 @@ matches_carrier(heap: RtHeap, code: int, word: Word) -> bool = match code {
   1 -> word.tag == tag_bool(),
   2 -> word_is_int(word)
     || match heap_header(heap, word) { #rtErr(_) -> false, h -> h.tag == obj_tag_bigint() },
-  3 -> is_internal_payload(heap, word, 4294967294),
+  3 -> is_internal_payload(heap, word, TT_WIRE[#internalRatTag]),
   4 -> word.tag == tag_f64(),
   5 -> word_is_small_str(word) || is_heap_rope(heap, word),
   6 -> word_is_small_bytes(word)
@@ -174,11 +228,11 @@ matches_int_bound(heap: RtHeap, b: [int], pos: int, word: Word) -> bool {
     #none -> false,
     #some(v) -> {
       flags = b[pos + 1] else #outOfBounds -> 0;
-      lo_ok = if bitAnd(flags, 1) != 0 {
-        match read_i64_at(b, pos + 2) { #some(lo) -> v >= lo, #none -> false }
+      lo_ok = if bitAnd(flags, TT_WIRE[#flagLo]) != 0 {
+        match read_i64_at(b, pos + TT_WIRE[#offRecLen]) { #some(lo) -> v >= lo, #none -> false }
       } else { true };
-      hi_ok = if bitAnd(flags, 2) != 0 {
-        match read_i64_at(b, pos + 10) { #some(hi) -> v <= hi, #none -> false }
+      hi_ok = if bitAnd(flags, TT_WIRE[#flagHi]) != 0 {
+        match read_i64_at(b, pos + TT_WIRE[#offBoundHi]) { #some(hi) -> v <= hi, #none -> false }
       } else { true };
       lo_ok && hi_ok
     },
@@ -192,7 +246,7 @@ matches_int_mod(heap: RtHeap, b: [int], pos: int, word: Word) -> bool {
     #some(v) -> match read_i64_at(b, pos + 1) {
       #none -> false,
       #some(m) -> if m <= 0 { false } else {
-        match read_i64_at(b, pos + 9) {
+        match read_i64_at(b, pos + TT_WIRE[#offModRem]) {
           #none -> false,
           #some(rem) -> {
             r0 = v mod m;
@@ -218,9 +272,9 @@ matches_int_set(heap: RtHeap, b: [int], pos: int, word: Word) -> bool {
           initial .hit = false;
           while lo < hi && !hit;
           mid = (lo + hi) div 2;
-          base = pos + 5 + mid * 16;
+          base = pos + TT_WIRE[#hdrChildList] + mid * TT_WIRE[#setIntervalBytes];
           lo_v = match read_i64_at(b, base) { #some(x) -> x, #none -> 0 };
-          hi_v = match read_i64_at(b, base + 8) { #some(x) -> x, #none -> -1 };
+          hi_v = match read_i64_at(b, base + TT_WIRE[#i64Bytes]) { #some(x) -> x, #none -> -1 };
           if v < lo_v {
             hi' = mid;
           } else if v > hi_v {
@@ -240,15 +294,15 @@ matches_float_bound(b: [int], pos: int, word: Word) -> bool {
     #none -> false,
     bits -> {
       flags = b[pos + 1] else #outOfBounds -> 0;
-      if canon_f64_is_nan(canon_f64_from_bits(bits)) { bitAnd(flags, 4) != 0 } else {
-        lo_ok = if bitAnd(flags, 1) != 0 {
-          match read_u64_at(b, pos + 2) {
+      if canon_f64_is_nan(canon_f64_from_bits(bits)) { bitAnd(flags, TT_WIRE[#flagNan]) != 0 } else {
+        lo_ok = if bitAnd(flags, TT_WIRE[#flagLo]) != 0 {
+          match read_u64_at(b, pos + TT_WIRE[#offRecLen]) {
             #some(lb) -> match f64_bits_total_cmp(bits, lb) { #lt -> false, _ -> true },
             #none -> false,
           }
         } else { true };
-        hi_ok = if bitAnd(flags, 2) != 0 {
-          match read_u64_at(b, pos + 10) {
+        hi_ok = if bitAnd(flags, TT_WIRE[#flagHi]) != 0 {
+          match read_u64_at(b, pos + TT_WIRE[#offBoundHi]) {
             #some(hb) -> match f64_bits_total_cmp(bits, hb) { #gt -> false, _ -> true },
             #none -> false,
           }

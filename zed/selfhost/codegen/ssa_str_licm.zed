@@ -3,7 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ssa_str_licm.rs
 
 /// Maximum number of loop-invariant `Utf8String` byte views hoisted per `Theta` loop.
-MAX_HOISTED_STR_VIEWS: int = 8;
+MAX_HOISTED_STR_VIEWS = 8;
 
 /// Eligibility descriptor for hoisting a loop-invariant `Utf8String` byte view (`StrLicmCandidate`).
 ///

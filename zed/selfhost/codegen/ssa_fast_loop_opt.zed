@@ -3,7 +3,7 @@
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_opt.rs
 
 /// Maximum constant offset supported for scalar shift-register forwarding.
-FAST_LOOP_MAX_SHIFT_OFFSET: int = 2;
+FAST_LOOP_MAX_SHIFT_OFFSET = 2;
 
 /// Descriptor for a single hoisted array shift-register candidate inside a fast loop.
 struct FastShiftRegPlan { arr_ptr_id: int, min_off: int, max_off: int, is_flat_i64: bool }
