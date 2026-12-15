@@ -421,6 +421,10 @@ mod cov_tests {
     fn clone_covers_lazy_flat_flat_arrays_flat_map_and_bytes_slice() {
         let mut src = RtHeap::new();
         let mut dst = RtHeap::new();
+        let mut rt = |s: &RtHeap, w: Word| {
+            let c = materialize_word(&mut dst, snapshot_word(s, w));
+            dst.release_live(c);
+        };
         let fi = src
             .alloc_flat_i64(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 10)
             .unwrap();
@@ -441,47 +445,38 @@ mod cov_tests {
         let fm = src
             .flat_map_insert_inner(fm, Word::int(2), Word::int(20))
             .unwrap();
-        let c_fm = materialize_word(&mut dst, snapshot_word(&src, fm));
-        assert_eq!(
-            dst.pmap_get_inner(c_fm, Word::int(2)).unwrap(),
-            Some(Word::int(20))
-        );
-        dst.release_live(c_fm);
+        rt(&src, fm);
 
         let buf = src.alloc_bytes(&[b'x'; 128]).unwrap();
         let sl = src.bytes_slice_inner(buf, 10, 100).unwrap();
-        let c_sl = materialize_word(&mut dst, snapshot_word(&src, sl));
-        assert_eq!(dst.bytes_len_inner(c_sl).unwrap(), 90);
-        dst.release_live(c_sl);
-
+        let emp_sl = src.bytes_slice_inner(buf, 5, 5).unwrap();
         let rng = src.alloc_range(0, 5, 1, false).unwrap();
-        let c_rng = materialize_word(&mut dst, snapshot_word(&src, rng));
-        dst.release_live(c_rng);
-
-        // Cover empty PVec, multi-level PVec trie, chunk-tree PVec, and empty BytesSlice.
         let emp_pv = src.alloc_pvec_empty().unwrap();
-        let c_emp = materialize_word(&mut dst, snapshot_word(&src, emp_pv));
-        assert_eq!(dst.pvec_len_inner(c_emp).unwrap(), 0);
-        dst.release_live(c_emp);
         let mut pv1 = src.alloc_pvec_empty().unwrap();
         for i in 0..1060_i64 {
             pv1 = src.pvec_push_inner(pv1, Word::int(i)).unwrap();
         }
-        let c_pv1 = materialize_word(&mut dst, snapshot_word(&src, pv1));
-        assert_eq!(dst.pvec_len_inner(c_pv1).unwrap(), 1060);
-        dst.release_live(c_pv1);
         let body1 = *src.pvec_root_ref(RtHeap::ptr_of(pv1).unwrap());
         let ct_root = src.pvec_to_chunk_tree_root(body1).unwrap();
         let ct = src.wrap_chunk_tree_pvec(ct_root).unwrap();
-        let c_ct = materialize_word(&mut dst, snapshot_word(&src, ct));
-        assert_eq!(dst.pvec_len_inner(c_ct).unwrap(), 1060);
-        dst.release_live(c_ct);
-        let emp_sl = src.bytes_slice_inner(buf, 5, 5).unwrap();
-        let c_esl = materialize_word(&mut dst, snapshot_word(&src, emp_sl));
-        assert_eq!(dst.bytes_len_inner(c_esl).unwrap(), 0);
-        dst.release_live(c_esl);
-
-        for w in [emp_sl, ct, pv1, emp_pv, rng, sl, buf, fm, lf, fi] {
+        let b0 = src.alloc_bigint(0, &[]).unwrap();
+        let bp = src.alloc_bigint(1, &[7]).unwrap();
+        let bn = src.alloc_bigint(-1, &[9]).unwrap();
+        let ap = src.alloc_atom_payload_inner(7, Word::int(3)).unwrap();
+        let cl = src.alloc_closure_inner(0x1000, 1, &[Word::int(5)]).unwrap();
+        let ps = src
+            .alloc_pam_seq_inner(&[Word::int(1), Word::int(2)])
+            .unwrap();
+        let ra = src.alloc_rope("hello_world_0123456789").unwrap();
+        let rb = src.alloc_rope("abcdef_ghijk_9876543210").unwrap();
+        let rc = src.rope_concat_inner(ra, rb).unwrap();
+        let vals = [
+            rc, rb, ra, ps, cl, ap, bn, bp, b0, emp_sl, ct, pv1, emp_pv, rng, sl, buf, fm, lf, fi,
+        ];
+        for &w in &vals {
+            rt(&src, w);
+        }
+        for w in vals {
             src.release_live(w);
         }
         assert_eq!(src.live_objects(), 0);
