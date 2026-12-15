@@ -231,7 +231,7 @@ atom_bubble_guarded_val(m: ZirModule, nid: NodeId, brs: [RegionId]) -> OptInt {
     if err_rid < 0 || err_rid >= m.regions.len { #none } else {
       match m.regions[err_rid] {
         #outOfBounds -> #none,
-        err_reg -> if err_reg.nodes.len > 0 || err_reg.results.len == 0 { #none } else {
+        err_reg -> if err_reg.nodes.len > 0 || err_reg.results.len != 1 { #none } else {
           err_val = err_reg.results[0] else #outOfBounds -> -1;
           match zir_node_inputs(m, nid) {
             #none -> #none,

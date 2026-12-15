@@ -6,6 +6,8 @@
 
 import zir.contify_flow_uses.{UseGraph};
 
+import zir.contify_hierarchy_tail.{dynamic_patch_vals};
+
 import zir.contify_types.{LambdaInfo, ValFlow};
 
 import zir.contify_types_ops.{rid_idx, val_flow_eq, val_flow_merge, vid_idx};
@@ -110,13 +112,14 @@ flow_state_new(m: ZirModule, lambdas: [LambdaInfo], uses: UseGraph) -> FlowState
     initial .s = st1;
     while rid < m.regions.len;
     region = m.regions[rid] else #outOfBounds -> def_region;
-    if !bitset_contains(uses.has_parent, rid_idx(rid)) {
+    is_par = match region.kind { (#parBoolBranch | #parForkBranch | #dagChunk) -> true, _ -> false };
+    if !bitset_contains(uses.has_parent, rid_idx(rid)) || is_par {
       s' = flow_state_set_flow_all(s, region.params, #many);
     } else if region.params.len > 0 && match region.kind { #elseHandler -> true, _ -> false } {
       s' = flow_state_set_flow(s, region.params[0] else #outOfBounds -> -1, #many);
     };
   }.s;
-  loop nid {
+  st3 = loop nid {
     initial .s = st2;
     while nid < m.nodes.len;
     seeds_many = match get_node(m, nid) {
@@ -126,6 +129,13 @@ flow_state_new(m: ZirModule, lambdas: [LambdaInfo], uses: UseGraph) -> FlowState
     if seeds_many {
       s' = flow_state_set_flow_all(s, vals_or_empty(zir_node_outputs(m, nid)), #many);
     };
+  }.s;
+  dyn_vs = dynamic_patch_vals(m);
+  loop k {
+    initial .s = st3;
+    while k < dyn_vs.len;
+    vi = vid_idx(dyn_vs[k] else #outOfBounds -> -1);
+    s' = flow_state_escape_if_lambda(s, s.val_flow[vi] else #outOfBounds -> def_vf);
   }.s
 }
 

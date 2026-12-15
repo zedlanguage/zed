@@ -16,6 +16,7 @@ import opt.laws.guards.{
   debug_filter_allows,
   is_pure_total_lambda_val,
   is_pure_total_region,
+  lambda_arity,
   reindex_identity_preserves_repr,
 };
 
@@ -217,11 +218,15 @@ local match_reindex_chain(
           in1 = node_inputs_arr(m, n1);
           r1 = get_int(in1, 1, -1);
           r2 = get_int(in2, 1, -1);
+          r1_unary = match lambda_arity(m, idx, r1) { #some((1, 1)) -> true, _ -> false };
+          r2_unary = match lambda_arity(m, idx, r2) { #some((1, 1)) -> true, _ -> false };
           is_r1 = match nd1.kind { #prim(#reindex) -> true, _ -> false };
           ok = nd1.region == rid
             && is_r1
             && is_plain_reindex(info1)
             && in1.len == 2
+            && r1_unary
+            && r2_unary
             && is_pure_total_lambda_val(m, idx, r1)
             && is_pure_total_lambda_val(m, idx, r2);
           if ok {

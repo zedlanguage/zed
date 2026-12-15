@@ -6,7 +6,7 @@
 
 use zed_hash::{Digest, Domain, Hasher};
 use zed_intern::Interner;
-use zed_zir::{FuncId, ZirModule, alpha_hash_module, validate_module};
+use zed_zir::{FuncId, ZirModule, validate_module};
 
 use crate::StageError;
 use crate::bta::{BtaSeeds, analyze_bta};
@@ -16,7 +16,9 @@ use crate::rt_compile::admit::{
     RtCompileError, RtCompileRefusal, check_taint, collect_target_param_taints, hash_bta_seeds,
     validate_admission,
 };
-use crate::rt_compile::admit_facts::has_transitive_secret_or_cryptosafe;
+use crate::rt_compile::admit_facts::{
+    has_transitive_secret_or_cryptosafe, hash_pre_spec_structural,
+};
 use crate::rt_compile::cache::RtCompileCache;
 use crate::rt_compile::policy::{CompileCapabilityGrant, InputTaint, RtCompileConfig, StaticInput};
 use crate::rt_compile::project::{RtCompileOutcome, RtCompileRequest, project_rt_compile};
@@ -179,8 +181,8 @@ pub fn rt_compile_second_projection(
             check_taint(ptaint, Some(p))?;
         }
     }
-    let interp_alpha_digest =
-        alpha_hash_module(req.interp_zir, interner).map_err(StageError::InvalidZir)?;
+    let (interp_alpha_digest, interp_structural_digest) =
+        hash_pre_spec_structural(req.interp_zir, interner).map_err(StageError::InvalidZir)?;
     let bta = analyze_bta(
         req.interp_zir,
         req.seeds,
@@ -191,7 +193,7 @@ pub fn rt_compile_second_projection(
     let bta_digest = bta.digest;
     let seeds_digest = hash_bta_seeds(req.seeds, interner);
     let compiler_digest = compute_compiler_digest(
-        interp_alpha_digest,
+        interp_structural_digest,
         bta_digest,
         seeds_digest,
         req.interp_func,

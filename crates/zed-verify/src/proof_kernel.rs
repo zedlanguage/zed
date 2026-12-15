@@ -52,3 +52,9 @@ pub use term::{
 pub const MAX_EVAL_POINTS: u32 = 65_536;
 /// Hard ceiling on finite case arms in one [`ProofTerm::Cases`].
 pub const MAX_CASE_ARMS: usize = 4_096;
+/// Hard ceiling on exact integer bit width (`|n|`) during proof evaluation.
+pub const MAX_PROOF_INT_BITS: u64 = 65_536;
+/// Hard ceiling on total evaluator worklist steps executed by one [`ProofTerm::Eval`].
+pub const MAX_EVAL_STEPS: u64 = 1_048_576;
+/// Hard ceiling on total proof-checker worklist steps executed by one [`ProofKernel::verify`].
+pub const MAX_PROOF_STEPS: u64 = 262_144;
