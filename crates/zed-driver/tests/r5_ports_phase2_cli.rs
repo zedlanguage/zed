@@ -167,7 +167,7 @@ main() -> (Utf8String, Utf8String, bool, int, Utf8String) = {{
 main() -> int = {
   _a = now() else _ -> 0;
   _b = now() else _ -> 0;
-  now() else #timeout -> -77 else _ -> 0
+  now() else #timeout -> -77, _ -> 0
 };
 "#,
     )?;

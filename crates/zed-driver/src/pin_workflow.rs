@@ -5,18 +5,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use zed_diag::Severity;
+use zed_diag::{DiagBag, DiagDoc, Severity};
 use zed_hash::Digest;
+use zed_intern::Interner;
 use zed_resolve::{PinFile, PinKind, PinMismatch, PinSource};
-use zed_span::{FileId, Span};
+use zed_span::{FileId, SourceMap, Span};
 
-use crate::DriverError;
 use crate::diag_bridge::{DiagFormat, render_diagnostics};
-use crate::pin_ops::{PinReport, compute_package_bytes_digest, splice_inline_hash_pins};
+use crate::pin_ops::{
+    PinReport, UnitPinMeta, compute_package_bytes_digest, splice_inline_hash_pins,
+    verify_pin_file_entries, verify_unit_inline_pins,
+};
+use crate::pin_ops_diamond::verify_hash_scoped_lockfile_entries;
+use crate::workspace_diags::{pin_mismatch_to_doc, pin_parse_error_to_doc};
 use crate::workspace_fs::atomic_write_file;
 use crate::workspace_loader::{
-    LoadedWorkspace, PackageConfig, discover_package_root, load_workspace_from_file,
+    LoadedUnit, LoadedWorkspace, PackageConfig, discover_package_root, load_workspace_for_repin,
+    load_workspace_from_file,
 };
+use crate::{DriverError, io_err};
 
 /// Computes and writes (or verifies under `check_only`) canonical `zed.pins`
 /// and inline `@hash("...")` import annotations for a `.zed` file or package
@@ -27,13 +34,15 @@ pub fn pin_workspace(
     repin: bool,
 ) -> Result<PinReport, DriverError> {
     let (entry_file, pkg_root) = resolve_pin_entry(entry_or_root)?;
-    let ws = load_workspace_from_file(
-        &entry_file,
-        &PackageConfig {
-            verify_pins: check_only,
-            ..PackageConfig::default()
-        },
-    )?;
+    let pkg_cfg = PackageConfig {
+        verify_pins: check_only,
+        ..PackageConfig::default()
+    };
+    let ws = if repin && !check_only {
+        load_workspace_for_repin(&entry_file, &pkg_cfg)?
+    } else {
+        load_workspace_from_file(&entry_file, &pkg_cfg)?
+    };
     check_blocking_workspace_errors(&ws)?;
 
     let pins_path = pkg_root.join("zed.pins");
@@ -275,4 +284,183 @@ fn find_first_root_zed_file(root: &Path) -> Option<PathBuf> {
     }
     files.sort();
     files.into_iter().next()
+}
+
+pub(crate) struct PreloadedPins {
+    pub(crate) has_package_root: bool,
+    pub(crate) file_present: bool,
+    pub(crate) parsed: Option<PinFile>,
+}
+
+pub(crate) fn preload_root_pins(
+    package_root: Option<&Path>,
+    sources: &mut SourceMap,
+    diagnostics: &mut DiagBag,
+) -> Result<PreloadedPins, DriverError> {
+    let Some(root) = package_root else {
+        return Ok(PreloadedPins {
+            has_package_root: false,
+            file_present: false,
+            parsed: None,
+        });
+    };
+    let pins_path = root.join("zed.pins");
+    if !pins_path.is_file() {
+        return Ok(PreloadedPins {
+            has_package_root: true,
+            file_present: false,
+            parsed: None,
+        });
+    }
+    let text = fs::read_to_string(&pins_path).map_err(io_err)?;
+    let pins_fid = sources
+        .add_file_raw(pins_path.display().to_string(), &text)
+        .map_err(io_err)?;
+    match PinFile::parse(pins_fid, &text) {
+        Ok(pf) => Ok(PreloadedPins {
+            has_package_root: true,
+            file_present: true,
+            parsed: Some(pf),
+        }),
+        Err(errs) => {
+            for err in &errs {
+                diagnostics.push(pin_parse_error_to_doc(err));
+            }
+            Ok(PreloadedPins {
+                has_package_root: true,
+                file_present: true,
+                parsed: None,
+            })
+        }
+    }
+}
+
+/// Lazily hashes `unit_pkg_root` (only when `zed.pins` parsed cleanly or `verify_pins` is set)
+/// and returns `Ok(true)` when `halt_on_tampered` is enabled and `zed.pins` rejects `dep_key`'s bytes.
+pub(crate) fn precheck_dep_bytes_before_lex(
+    preloaded: &PreloadedPins,
+    dep_key: &str,
+    unit_pkg_root: &Path,
+    verify_pins: bool,
+    halt_on_tampered: bool,
+    dep_byte_hashes: &mut BTreeMap<String, Digest>,
+) -> Result<bool, DriverError> {
+    if preloaded.parsed.is_none() && !verify_pins {
+        return Ok(false);
+    }
+    let actual = if let Some(&cached) = dep_byte_hashes.get(dep_key) {
+        cached
+    } else {
+        let digest = compute_package_bytes_digest(unit_pkg_root)?;
+        dep_byte_hashes.insert(dep_key.to_owned(), digest);
+        digest
+    };
+    let Some(pf) = preloaded.parsed.as_ref().filter(|_| halt_on_tampered) else {
+        return Ok(false);
+    };
+    let single = BTreeMap::from([(dep_key.to_owned(), actual)]);
+    let mut tampered = BTreeSet::new();
+    let mut mm = Vec::new();
+    let mut diags = Vec::new();
+    verify_hash_scoped_lockfile_entries(pf, &single, &mut tampered, &mut mm, &mut diags);
+    verify_pin_file_entries(pf, &BTreeMap::new(), None, &single, &mut tampered, &mut mm);
+    Ok(tampered.contains(dep_key))
+}
+
+type PinClosureMaps<'a> = (
+    BTreeMap<String, Digest>,
+    Option<(String, Digest)>,
+    Vec<UnitPinMeta<'a>>,
+);
+
+fn build_unit_pin_metas<'a>(units: &'a [LoadedUnit]) -> PinClosureMaps<'a> {
+    let mut hash_by_unit = BTreeMap::new();
+    let mut prelude_unit: Option<(String, Digest)> = None;
+    let mut metas = Vec::with_capacity(units.len());
+    for u in units {
+        hash_by_unit.insert(u.dotted.clone(), u.export_address);
+        if u.is_prelude {
+            prelude_unit = Some((u.dotted.clone(), u.export_address));
+        }
+        metas.push(UnitPinMeta {
+            #[cfg(test)]
+            dotted: &u.dotted,
+            file_id: u.file_id,
+            source: &u.source,
+            arena: &u.parsed.arena,
+            top_decls: &u.parsed.top_decls,
+            #[cfg(test)]
+            export_address: u.export_address,
+            #[cfg(test)]
+            is_prelude: u.is_prelude,
+        });
+    }
+    (hash_by_unit, prelude_unit, metas)
+}
+
+pub(crate) fn verify_preloaded_workspace_pins(
+    preloaded: &PreloadedPins,
+    units: &[LoadedUnit],
+    dep_byte_hashes: &BTreeMap<String, Digest>,
+    interner: &Interner,
+    verify_pins: bool,
+    diagnostics: &mut DiagBag,
+) -> Vec<PinMismatch> {
+    let mut mismatches = Vec::new();
+    let mut diags: Vec<DiagDoc> = Vec::new();
+    let (hash_by_unit, prelude_unit, metas) = build_unit_pin_metas(units);
+    let mut tampered_deps = BTreeSet::new();
+    if !preloaded.file_present {
+        if verify_pins && preloaded.has_package_root {
+            record_missing_lockfile_pins(
+                &hash_by_unit,
+                prelude_unit.as_ref(),
+                dep_byte_hashes,
+                &mut mismatches,
+            );
+        }
+    } else if let Some(pf) = &preloaded.parsed {
+        verify_hash_scoped_lockfile_entries(
+            pf,
+            dep_byte_hashes,
+            &mut tampered_deps,
+            &mut mismatches,
+            &mut diags,
+        );
+        verify_pin_file_entries(
+            pf,
+            &hash_by_unit,
+            prelude_unit.as_ref(),
+            dep_byte_hashes,
+            &mut tampered_deps,
+            &mut mismatches,
+        );
+    }
+    for u in &metas {
+        verify_unit_inline_pins(
+            u,
+            &hash_by_unit,
+            &tampered_deps,
+            interner,
+            verify_pins,
+            &mut mismatches,
+            &mut diags,
+        );
+    }
+    if verify_pins && let Some(pf) = &preloaded.parsed {
+        check_missing_strict_entries(
+            pf,
+            &hash_by_unit,
+            prelude_unit.as_ref(),
+            dep_byte_hashes,
+            &mut mismatches,
+        );
+    }
+    for mm in &mismatches {
+        diags.push(pin_mismatch_to_doc(mm));
+    }
+    for doc in diags {
+        diagnostics.push(doc);
+    }
+    mismatches
 }

@@ -187,21 +187,34 @@ fn collect_min_terms<M: Module>(
             _ => {}
         }
     }
-    let is_carried = matches!(
-        zir.values.get(vid).map(|v| v.origin),
-        Some(ValueOrigin::RegionParam { region, .. }) if region == theta_rid
-    ) || pending_add.is_some_and(|off| {
-        matches!(
-            zir.values.get(off).map(|v| v.origin),
-            Some(ValueOrigin::RegionParam { region, .. }) if region == theta_rid
-        )
-    });
+    let is_carried = is_theta_carried_term(zir, vid, theta_rid)
+        || pending_add.is_some_and(|off| is_theta_carried_term(zir, off, theta_rid));
     out.push(MinTerm {
         base: vid,
         offset: pending_add,
         is_carried,
     });
     Some(())
+}
+
+fn is_theta_carried_term(zir: &ZirModule, vid: ValueId, theta_rid: RegionId) -> bool {
+    let Some(origin) = zir.values.get(vid).map(|v| v.origin) else {
+        return false;
+    };
+    match origin {
+        ValueOrigin::RegionParam { region, .. } => region == theta_rid,
+        ValueOrigin::NodeOutput { node, .. } => {
+            matches!(
+                zir.nodes.get(node).map(|n| n.kind),
+                Some(NodeKind::Prim(PrimOp::Add | PrimOp::Sub))
+            ) && zir.node_inputs(node).unwrap_or(&[]).iter().any(|&op| {
+                matches!(
+                    zir.values.get(op).map(|v| v.origin),
+                    Some(ValueOrigin::RegionParam { region, .. }) if region == theta_rid
+                )
+            })
+        }
+    }
 }
 
 fn is_min_gamma_val(zir: &ZirModule, vid: ValueId) -> bool {
@@ -238,9 +251,47 @@ fn match_min_gamma_parts(
     ) else {
         return None;
     };
-    let is_min = matches!(op, PrimOp::Lt | PrimOp::Le) && *lhs == true_v && *rhs == false_v
-        || matches!(op, PrimOp::Gt | PrimOp::Ge) && *lhs == false_v && *rhs == true_v;
+    let is_min = matches!(op, PrimOp::Lt | PrimOp::Le)
+        && same_pure_expr(zir, *lhs, true_v)
+        && same_pure_expr(zir, *rhs, false_v)
+        || matches!(op, PrimOp::Gt | PrimOp::Ge)
+            && same_pure_expr(zir, *lhs, false_v)
+            && same_pure_expr(zir, *rhs, true_v);
     is_min.then_some((true_v, false_v))
+}
+
+fn same_pure_expr(zir: &ZirModule, a: ValueId, b: ValueId) -> bool {
+    if a == b {
+        return true;
+    }
+    let (
+        Some(ValueOrigin::NodeOutput { node: na, .. }),
+        Some(ValueOrigin::NodeOutput { node: nb, .. }),
+    ) = (
+        zir.values.get(a).map(|v| v.origin),
+        zir.values.get(b).map(|v| v.origin),
+    )
+    else {
+        return false;
+    };
+    let (Some(ka), Some(kb)) = (
+        zir.nodes.get(na).map(|n| n.kind),
+        zir.nodes.get(nb).map(|n| n.kind),
+    ) else {
+        return false;
+    };
+    match (ka, kb) {
+        (NodeKind::Const(ca), NodeKind::Const(cb)) => zir.consts.get(ca) == zir.consts.get(cb),
+        (NodeKind::Prim(pa @ (PrimOp::Add | PrimOp::Sub)), NodeKind::Prim(pb)) if pa == pb => {
+            let (Some(&[a0, a1]), Some(&[b0, b1])) = (zir.node_inputs(na), zir.node_inputs(nb))
+            else {
+                return false;
+            };
+            (same_pure_expr(zir, a0, b0) && same_pure_expr(zir, a1, b1))
+                || (pa == PrimOp::Add && same_pure_expr(zir, a0, b1) && same_pure_expr(zir, a1, b0))
+        }
+        _ => false,
+    }
 }
 
 fn pure_param_result(zir: &ZirModule, br: RegionId, fwd: &[ValueId]) -> Option<ValueId> {
@@ -336,45 +387,107 @@ mod bounds_tests {
     use zed_num::Int;
     use zed_span::Span;
     use zed_zir::{
-        ConstVal, DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ParamSpec, ZirType,
+        ConstVal, DomainSummary, EdgeFact, IntInterval, ModuleBuilder, ParamSpec, RegionKind,
+        ZirType,
     };
 
     #[test]
-    fn no_i64_add_overflow_rejects_near_max_and_unbounded_accepts_safe_const() {
-        let mut it = Interner::new();
-        let mut b = ModuleBuilder::new();
-        let sp = Span::synthetic();
-        let safe = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
-            IntInterval::closed(Int::from(0), Int::from(100)),
-        ));
-        let near_max = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
-            IntInterval::closed(Int::from(0), Int::from(i64::MAX)),
-        ));
-        let unb = EdgeFact::typed(ZirType::Int);
+    fn min_reassoc_bounds_pure_expr_carried_and_gt_gamma() {
+        let (mut it, mut b, sp) = (Interner::new(), ModuleBuilder::new(), Span::synthetic());
+        let fi = EdgeFact::typed(ZirType::Int);
+        let fb = EdgeFact::typed(ZirType::Bool);
+        let safe = fi
+            .clone()
+            .with_domain(DomainSummary::from_interval(IntInterval::closed(
+                Int::from(0),
+                Int::from(100),
+            )));
+        let near = fi
+            .clone()
+            .with_domain(DomainSummary::from_interval(IntInterval::closed(
+                Int::from(0),
+                Int::from(i64::MAX),
+            )));
+        let ps_in = [
+            ParamSpec::new(safe),
+            ParamSpec::new(near),
+            ParamSpec::new(fi.clone()),
+        ];
         let (_, r, ps) = b
-            .begin_function(
-                it.intern("f"),
-                &[
-                    ParamSpec::new(safe),
-                    ParamSpec::new(near_max),
-                    ParamSpec::new(unb),
-                ],
-                false,
-                sp,
-            )
+            .begin_function(it.intern("f"), &ps_in, false, sp)
             .expect("fn");
-        let (_, c1) = b
-            .emit_const(
-                r,
-                ConstVal::Int(Int::from(1)),
-                EdgeFact::typed(ZirType::Int),
-                sp,
-            )
-            .expect("c1");
-        b.set_region_results(r, &[ps[0]]).expect("res");
+        let (tb, tps) = b
+            .create_region(RegionKind::ThetaBody, &[ParamSpec::new(fi.clone())])
+            .expect("tb");
+        let c1a = b
+            .emit_const(tb, ConstVal::Int(Int::from(1)), fi.clone(), sp)
+            .expect("c1a")
+            .1;
+        let c1b = b
+            .emit_const(tb, ConstVal::Int(Int::from(1)), fi.clone(), sp)
+            .expect("c1b")
+            .1;
+        let c2 = b
+            .emit_const(tb, ConstVal::Int(Int::from(2)), fi.clone(), sp)
+            .expect("c2")
+            .1;
+        let add1 = b
+            .emit_prim(tb, PrimOp::Add, &[tps[0], c1a], fi.clone(), sp)
+            .expect("add1")
+            .1;
+        let add2 = b
+            .emit_prim(tb, PrimOp::Add, &[c1b, tps[0]], fi.clone(), sp)
+            .expect("add2")
+            .1;
+        let sub1 = b
+            .emit_prim(tb, PrimOp::Sub, &[ps[0], c1a], fi.clone(), sp)
+            .expect("sub1")
+            .1;
+        let sub2 = b
+            .emit_prim(tb, PrimOp::Sub, &[ps[0], c1b], fi.clone(), sp)
+            .expect("sub2")
+            .1;
+        let mul1 = b
+            .emit_prim(tb, PrimOp::Mul, &[ps[0], c2], fi.clone(), sp)
+            .expect("mul1")
+            .1;
+        let gt = b
+            .emit_prim(tb, PrimOp::Gt, &[add1, sub1], fb.clone(), sp)
+            .expect("gt")
+            .1;
+        let (bf, bfp) = b
+            .create_region(RegionKind::GammaBranch, &[ParamSpec::new(fi.clone())])
+            .expect("bf");
+        b.set_region_results(bf, &[bfp[0]]).expect("bf res");
+        let (bt, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bt");
+        b.set_region_results(bt, &[sub2]).expect("bt res");
+        let g_out = b
+            .emit_gamma(tb, gt, &[add2], &[bf, bt], std::slice::from_ref(&fi), sp)
+            .expect("gamma")
+            .1;
+        let dn = b
+            .emit_const(tb, ConstVal::Bool(false), fb, sp)
+            .expect("dn")
+            .1;
+        b.set_region_results(tb, &[dn, g_out[0]]).expect("tb res");
+        let th = b
+            .emit_theta(r, tb, &[ps[0]], std::slice::from_ref(&fi), sp)
+            .expect("theta")
+            .1;
+        b.set_region_results(r, &[th[0]]).expect("r res");
         let m = b.finish();
-        assert!(no_i64_add_overflow(&m, ps[0], c1));
-        assert!(!no_i64_add_overflow(&m, ps[1], c1));
-        assert!(!no_i64_add_overflow(&m, ps[2], c1));
+        assert!(no_i64_add_overflow(&m, ps[0], c1a));
+        assert!(!no_i64_add_overflow(&m, ps[1], c1a) && !no_i64_add_overflow(&m, ps[2], c1a));
+        assert!(same_pure_expr(&m, c1a, c1b) && !same_pure_expr(&m, c1a, c2));
+        assert!(same_pure_expr(&m, add1, add2) && same_pure_expr(&m, sub1, sub2));
+        assert!(!same_pure_expr(&m, add1, mul1) && !same_pure_expr(&m, ps[0], add1));
+        assert!(is_theta_carried_term(&m, tps[0], tb) && is_theta_carried_term(&m, add1, tb));
+        assert!(!is_theta_carried_term(&m, sub1, tb) && !is_theta_carried_term(&m, ps[0], tb));
+        assert!(is_min_gamma_val(&m, g_out[0]) && !is_min_gamma_val(&m, add1));
+        assert!(!is_min_gamma_val(&m, ps[0]));
+        assert_eq!(
+            match_min_gamma_parts(&m, gt, bf, bt, &[add2]),
+            Some((sub2, add2))
+        );
     }
 }

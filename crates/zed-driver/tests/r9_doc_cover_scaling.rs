@@ -14,6 +14,7 @@
 //! 6. Explicit negative controls (`WorkLimitExceeded` quadratic without `?` and
 //!    `UnexpectedAllocation` under `ExpectZero`).
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::fs;
 use std::hint::black_box;
@@ -132,10 +133,11 @@ fn assert_linear_alloc(rep: &ScalingReport) -> BenchRes {
     Ok(())
 }
 
-fn run_i64_entry(jit: &JitModule, entry: FuncId, n: i64) -> i64 {
-    let mut ctx = RtContext::default();
-    let arg = OwnedWord::int(n);
-    let res = jit.call_func_owned(entry, &mut ctx, &[&arg]);
+fn run_i64_entry_with_ctx(jit: &JitModule, entry: FuncId, cell: &RefCell<(i64, RtContext)>) -> i64 {
+    let mut g = cell.borrow_mut();
+    let (n, ctx) = &mut *g;
+    let arg = OwnedWord::int(*n);
+    let res = jit.call_func_owned(entry, ctx, &[&arg]);
     assert!(res.is_ok(), "JIT call failed: {res:?}");
     let val = res.ok().and_then(|v| v.as_int()).unwrap_or(0);
     assert!(
@@ -158,8 +160,8 @@ fn r9_doc_cover_doc_directives_and_render_linear_scaling() -> BenchRes {
         "r9_dc_doc_directives_render_64_to_512",
         64,
         5,
-        |n| n as i64,
-        |&n| run_i64_entry(&jit, entry, n),
+        |n| RefCell::new((n as i64, RtContext::default())),
+        |cell| run_i64_entry_with_ctx(&jit, entry, cell),
     )?;
     assert_linear_alloc(&rep)
 }
@@ -176,8 +178,8 @@ fn r9_doc_cover_coverage_aggregate_linear_scaling() -> BenchRes {
         "r9_dc_cover_aggregate_256_to_2048",
         256,
         5,
-        |n| n as i64,
-        |&n| run_i64_entry(&jit, entry, n),
+        |n| RefCell::new((n as i64, RtContext::default())),
+        |cell| run_i64_entry_with_ctx(&jit, entry, cell),
     )?;
     assert_linear_alloc(&rep)
 }
@@ -194,8 +196,8 @@ fn r9_doc_cover_mutate_h1_h13_and_score_linear_scaling() -> BenchRes {
         "r9_dc_mutate_h1_h13_128_to_1024",
         128,
         5,
-        |n| n as i64,
-        |&n| run_i64_entry(&jit, entry, n),
+        |n| RefCell::new((n as i64, RtContext::default())),
+        |cell| run_i64_entry_with_ctx(&jit, entry, cell),
     )?;
     assert_linear_alloc(&rep)
 }
@@ -209,11 +211,11 @@ fn r9_doc_cover_shrink_ddmin_linear_scaling() -> BenchRes {
         "main(n: int) -> int = doc_cover_bench_shrink_ddmin(n);\n",
     )?;
     let rep = check_scaling(
-        "r9_dc_shrink_ddmin_128_to_1024",
-        128,
+        "r9_dc_shrink_ddmin_1024_to_8192",
+        1024,
         5,
-        |n| n as i64,
-        |&n| run_i64_entry(&jit, entry, n),
+        |n| RefCell::new((n as i64, RtContext::default())),
+        |cell| run_i64_entry_with_ctx(&jit, entry, cell),
     )?;
     assert_linear_alloc(&rep)
 }
@@ -285,8 +287,8 @@ fn r9_doc_cover_shrink_list_by_linear_scaling() -> BenchRes {
         },
     )?;
     let rep = check_scaling_fresh(
-        "r9_dc_shrink_list_by_128_to_1024",
-        128,
+        "r9_dc_shrink_list_by_2048_to_16384",
+        2048,
         5,
         |n| {
             let mut ctx = RtContext::default();

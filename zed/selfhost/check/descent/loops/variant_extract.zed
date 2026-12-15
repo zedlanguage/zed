@@ -4,7 +4,7 @@
 
 import check.descent.loops.variant_fp.{cond_fingerprint};
 
-import check.descent.loops.variant_linear.{StepVal, lin_sym_key, lin_var, parse_step_val};
+import check.descent.loops.variant_linear.{ParseSyms, StepVal, lin_sym_key, lin_var, parse_step_val};
 
 import check.ports_consume.walk.{collect_pat_binders};
 
@@ -16,6 +16,10 @@ import syntax.ast.gen.{LoopSyntaxSummary, is_primed_name};
 
 import syntax.ast.ids.{ExprId, StmtId};
 
+import types.arena_node.{TypeArena, TypeId};
+
+import types.subtype.{arena_is_subtype};
+
 /// Maximum synchronized conditional paths explored per loop variant check.
 MAX_SYNC_PATHS = 32;
 
@@ -24,8 +28,63 @@ struct LoopMeta {
   summary: LoopSyntaxSummary,
   initialized: Map(int, bool),
   step_locals: Map(int, bool),
+  bound_locals: Map(int, bool),
   variant_syms: Map(int, bool),
 }
+
+/// Checks syntactically whether [root] contains a non-integer literal (used only when `expr_types` lacks an
+/// entry, such as top-level `IndexedDef` loop bodies checked in `indexed_top` after `descent`).
+local expr_has_non_int_literal(ast: AstArena, root: ExprId) -> bool = loop {
+  initial work: [ExprId] = [root];
+  initial .found = false;
+  while work.len > 0 && !found;
+  match work.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, eid) -> match arena_expr(ast, eid) {
+      #rat(_) -> {
+        found' = true;
+      },
+      #float(_) -> {
+        found' = true;
+      },
+      #string(_) -> {
+        found' = true;
+      },
+      #bool(_) -> {
+        found' = true;
+      },
+      #atom(_) -> {
+        found' = true;
+      },
+      #unary(u) -> {
+        work' = rest.push(u.operand);
+      },
+      #binary(b) -> {
+        work' = rest.push(b.rhs).push(b.lhs);
+      },
+      #block(bl) -> {
+        work' = if bl.stmts.len == 0 { match bl.tail { #none -> rest, t -> rest.push(t) } } else { rest };
+      },
+      _ -> {
+        work' = rest;
+      },
+    },
+  };
+}.found;
+
+/// Checks whether [eid] has an inhabited integer subtype in `expr_types` (or no non-integer literals when
+/// unchecked).
+expr_is_int(
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  ast: AstArena,
+  eid: ExprId,
+) -> bool = match expr_types.get(eid) {
+  #notFound -> !expr_has_non_int_literal(ast, eid),
+  ty -> ty.raw != arena.never.raw && arena_is_subtype(arena, ty.raw, arena.int_ty.raw),
+};
 
 /// Conditional update branch: conjunction of `(cond_key, polarity)` paired with [StepVal].
 struct GuardedVal { conds: [(Utf8String, bool)], val: StepVal }
@@ -102,7 +161,7 @@ local extract_expr_branches(
   ast: AstArena,
   it: StringInterner,
   root: ExprId,
-  variant_syms: Map(int, bool),
+  syms: ParseSyms,
   step_env: Map(int, StepVal),
 ) -> [GuardedVal] | #none {
   st = loop {
@@ -159,7 +218,7 @@ local extract_expr_branches(
             },
             _ -> {
               work' = rest;
-              match parse_step_val(ast, it, inner, variant_syms, step_env) {
+              match parse_step_val(ast, it, inner, syms, step_env) {
                 #none -> {
                   ok' = false;
                 },
@@ -178,6 +237,8 @@ local extract_expr_branches(
 
 /// Extracts primed variable updates and rolling step-local substitutions from [top_stmts].
 extract_var_updates(
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
   ast: AstArena,
   it: StringInterner,
   top_stmts: [StmtId],
@@ -185,6 +246,7 @@ extract_var_updates(
   carry_set: Map(int, bool),
 ) -> Map(int, [GuardedVal]) {
   _ = carry_set;
+  syms = ParseSyms(variant_syms: meta.variant_syms, bound_locals: meta.bound_locals);
   upd_counts = loop i {
     initial .cnt: Map(int, int) = Map();
     initial .non_b: Map(int, bool) = Map();
@@ -221,10 +283,12 @@ extract_var_updates(
           #wild -> (step_env, out),
           #name(sym) -> match is_primed_name(it, sym) {
             #none -> if !gset.contains(sym.raw) {
-              se2 = match parse_step_val(ast, it, sb.value, meta.variant_syms, step_env) {
-                #none -> step_env.remove(sym.raw),
-                sv -> step_env.set(sym.raw, sv),
-              };
+              se2 = if expr_is_int(arena, expr_types, ast, sb.value) {
+                match parse_step_val(ast, it, sb.value, syms, step_env) {
+                  #none -> step_env.remove(sym.raw),
+                  sv -> step_env.set(sym.raw, sv),
+                }
+              } else { step_env.remove(sym.raw) };
               (se2, out)
             } else { (step_env, out) },
             base -> {
@@ -232,8 +296,9 @@ extract_var_updates(
               if c == 1
                 && !upd_counts.non_b.contains(base.raw)
                 && meta.initialized.contains(base.raw)
-                && !meta.step_locals.contains(base.raw) {
-                o2 = match extract_expr_branches(ast, it, sb.value, meta.variant_syms, step_env) {
+                && !meta.bound_locals.contains(base.raw)
+                && expr_is_int(arena, expr_types, ast, sb.value) {
+                o2 = match extract_expr_branches(ast, it, sb.value, syms, step_env) {
                   #none -> out,
                   brs -> out.set(base.raw, brs),
                 };

@@ -3,12 +3,15 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashSet;
+use zed_ds::DenseMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
-use zed_syntax::ast::{Expr, ExprId, TypeId};
+use zed_resolve::DefId;
+use zed_syntax::ast::{Decl, Expr, ExprId, PushTarget, RemapClause, Stmt, StmtId, TypeId};
 
 use super::analyze::TaintBuilder;
-use super::transfer::direct_external_source_taint;
+use super::sink_nested::PatFlowBind;
+use super::transfer::{TaintVal, direct_external_source_taint};
 
 pub(super) fn merge_excluded(dst: &mut Vec<Vec<SymId>>, other: &[Vec<SymId>]) -> bool {
     let next = intersect_excluded_paths(dst, other);
@@ -243,6 +246,173 @@ fn expr_has_taint_relevance(
                     .is_some_and(|n| sink_or_san.contains(n))
         }
         _ => false,
+    }
+}
+
+impl<'a> TaintBuilder<'a> {
+    pub(super) fn propagate_push_primed(
+        &self,
+        target: &PushTarget,
+        value: ExprId,
+        cur_pc: &TaintVal,
+        expr_vals: &DenseMap<u32, TaintVal>,
+        locals: &mut FastHashMap<DefId, TaintVal>,
+        local_by_name: &mut FastHashMap<&'a str, Vec<DefId>>,
+    ) {
+        let tv = self
+            .eval_push_target_taint(target, value, expr_vals)
+            .join(cur_pc);
+        if let Some(&sym) = target.path.first() {
+            self.propagate_primed_sym(sym, &tv, locals, local_by_name);
+        }
+    }
+
+    pub(super) fn eval_push_target_taint(
+        &self,
+        target: &PushTarget,
+        value: ExprId,
+        expr_vals: &DenseMap<u32, TaintVal>,
+    ) -> TaintVal {
+        let mut tv = self.live_val(value, expr_vals);
+        for &k in &target.keys {
+            let kv = self.live_val(k, expr_vals);
+            tv.domain = tv.domain.join(kv.effective());
+            tv.join_in_place(&kv);
+        }
+        tv
+    }
+
+    pub(super) fn path_has_prime(&self, path: &[SymId]) -> bool {
+        path.iter()
+            .any(|&s| self.interner.resolve(s).is_some_and(|n| n.ends_with('\'')))
+    }
+
+    pub(super) fn seed_remap_pat_flow_binds(&mut self, r: &RemapClause, owner_nid: Option<u32>) {
+        for b in r.key_binders.iter().chain(std::iter::once(&r.val_binder)) {
+            if let Some(sym) = b.name
+                && let Some(&def_id) = self.binder_defs.get(&(sym, b.span))
+            {
+                self.flows.pat_flow_binds.push(PatFlowBind {
+                    def_id,
+                    src: r.source,
+                    path: Vec::new(),
+                    owner_nid,
+                });
+            }
+        }
+    }
+
+    /// Classifies whether an expression statement (`Stmt::Expr` / `Decl::Expr`)
+    /// contains a live primed state mutation / `return` (`out.0`) or an
+    /// unenclosed `break` (`out.1`).
+    pub(super) fn expr_block_stmt_effect(&self, root: ExprId) -> (bool, bool) {
+        let mut mutates_or_returns = false;
+        let mut breaks_loop = false;
+        let mut stack = vec![root];
+        while let Some(eid) = stack.pop() {
+            if self.effects.is_branch_dead(eid) {
+                continue;
+            }
+            let Some(expr) = self.ast.expr(eid) else {
+                continue;
+            };
+            match expr {
+                Expr::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    stack.push(*then_branch);
+                    if let Some(eb) = else_branch {
+                        stack.push(*eb);
+                    }
+                }
+                Expr::Match { arms, .. } => {
+                    stack.extend(arms.iter().map(|a| a.body));
+                }
+                Expr::Else { expr: inner, arms } => {
+                    stack.push(*inner);
+                    stack.extend(arms.iter().map(|a| a.body));
+                }
+                Expr::Annotated { expr: inner, .. }
+                | Expr::WithFacet { base: inner, .. }
+                | Expr::Without { base: inner, .. } => stack.push(*inner),
+                Expr::Block { stmts, tail } => {
+                    if let Some(t) = tail {
+                        stack.push(*t);
+                    }
+                    self.scan_block_stmts_effect(
+                        stmts,
+                        &mut mutates_or_returns,
+                        &mut breaks_loop,
+                        &mut stack,
+                    );
+                }
+                _ => {}
+            }
+        }
+        (mutates_or_returns, breaks_loop)
+    }
+
+    pub(super) fn eval_expr_stmt_block_taint(
+        &self,
+        e: ExprId,
+        expr_vals: &DenseMap<u32, TaintVal>,
+    ) -> TaintVal {
+        let (mutates_or_returns, breaks_loop) = self.expr_block_stmt_effect(e);
+        if breaks_loop {
+            let mut ev = self.live_val(e, expr_vals);
+            ev.domain = ev.domain.join(ev.val);
+            ev
+        } else if mutates_or_returns {
+            self.live_val(e, expr_vals)
+        } else {
+            TaintVal::CLEAN
+        }
+    }
+
+    fn scan_block_stmts_effect(
+        &self,
+        stmts: &[StmtId],
+        mutates_or_returns: &mut bool,
+        breaks_loop: &mut bool,
+        stack: &mut Vec<ExprId>,
+    ) {
+        for &sid in stmts {
+            match self.ast.stmt(sid) {
+                Some(Stmt::Break) => *breaks_loop = true,
+                Some(Stmt::Return(_)) => *mutates_or_returns = true,
+                Some(Stmt::Bind { targets, value, .. }) => {
+                    if self.targets_have_prime(targets) {
+                        *mutates_or_returns = true;
+                    }
+                    stack.push(*value);
+                }
+                Some(Stmt::Push { target, .. }) if self.path_has_prime(&target.path) => {
+                    *mutates_or_returns = true;
+                }
+                Some(Stmt::Expr(e)) => stack.push(*e),
+                Some(&Stmt::Decl(mut did)) => {
+                    while let Some(Decl::Annotated { decl, .. }) = self.ast.decl(did) {
+                        did = *decl;
+                    }
+                    match self.ast.decl(did) {
+                        Some(Decl::Bind { targets, value, .. }) => {
+                            if self.targets_have_prime(targets) {
+                                *mutates_or_returns = true;
+                            }
+                            stack.push(*value);
+                        }
+                        Some(Decl::Push { target, .. }) if self.path_has_prime(&target.path) => {
+                            *mutates_or_returns = true;
+                        }
+                        Some(Decl::Expr(e)) => stack.push(*e),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 

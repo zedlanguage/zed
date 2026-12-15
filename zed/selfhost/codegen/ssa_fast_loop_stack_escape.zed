@@ -1,0 +1,14 @@
+//! Escape analysis and origin tracing for stack-allocated non-escaping arrays.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_fast_loop_stack_escape.rs
+
+/// Returns `true` when an array value with [returned_from_fn] and [passed_to_call] flags does not escape.
+///
+/// ## Params
+/// - [returned_from_fn]: Whether the array or a transitive projection reaches a function result.
+/// - [passed_to_call]: Whether the array is passed to an `Apply` or `PortCall` node.
+///
+/// ## Returns
+/// `true` when neither escape condition holds.
+is_local_non_escaping_array(returned_from_fn: bool, passed_to_call: bool) -> bool = !returned_from_fn
+  && !passed_to_call;

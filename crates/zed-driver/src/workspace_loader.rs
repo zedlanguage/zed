@@ -1,6 +1,8 @@
 //! Multi-file unit discovery, `zed.manifest` loading, canonical Tarjan SCC
 //! cycle checks, capability grant enforcement, and pin verification.
 
+mod resolve_grants;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,27 +11,27 @@ use zed_diag::DiagBag;
 use zed_hash::Digest;
 use zed_intern::Interner;
 use zed_resolve::{
-    GrantPolicy, PackageManifest, PinMismatch, PreludeConfig, ResolvedWorkspace, UnitGraph, UnitId,
-    WorkspaceUnitInput, canonical_import_cycles, compute_unit_export_address,
-    extract_all_imports_from_ast, extract_imports_from_ast, resolve_workspace_with_prelude,
+    GrantPolicy, PackageManifest, PinMismatch, ResolvedWorkspace, UnitGraph, UnitId,
+    canonical_import_cycles, compute_unit_export_address, extract_all_imports_from_ast,
 };
 use zed_span::{FileId, SourceMap, Span};
 use zed_stage::StageLimits;
 use zed_syntax::{ParseOutput, SyntaxMode};
 
-use crate::diag_bridge::{resolve_errors_to_docs, syntax_errors_to_docs};
-use crate::pin_ops::verify_loaded_unit_pins;
-use crate::workspace_diags::{
-    check_reserved_user_decls, grant_violation_to_doc, import_cycle_to_doc, missing_manifest_doc,
-    missing_unit_file_doc,
+use self::resolve_grants::{populate_import_graphs, resolve_and_check_grants};
+use crate::diag_bridge::syntax_errors_to_docs;
+use crate::pin_workflow::{
+    PreloadedPins, precheck_dep_bytes_before_lex, preload_root_pins,
+    verify_preloaded_workspace_pins,
 };
+use crate::workspace_diags::{import_cycle_to_doc, missing_manifest_doc, missing_unit_file_doc};
 use crate::workspace_ext::{
-    LIBZED_PKG_NAME, WorkspaceGrantCtx, canonicalize_import_segs, check_workspace_all_grants,
-    expected_dep_display, resolve_dep_unit_file_for_pkg, rewrite_import_spec,
+    LIBZED_PKG_NAME, canonicalize_import_segs, expected_dep_display, resolve_dep_unit_file_for_pkg,
 };
 use crate::workspace_fs::{
-    compute_entry_unit_path, discover_all_zed_units, effective_workspace_mode, load_root_manifest,
-    parse_unit_with_libzed_compat, read_unit_source, record_dependency_package_with_ext,
+    compute_dependency_package_key, compute_entry_unit_path, discover_all_zed_units,
+    effective_workspace_mode, load_root_manifest, parse_unit_with_libzed_compat, read_unit_source,
+    record_dependency_package_with_ext,
 };
 pub use crate::workspace_fs::{discover_package_root, resolve_unit_file, unit_path_from_file};
 use crate::{DriverError, io_err};
@@ -148,6 +150,10 @@ struct LoaderState<'a> {
     loaded_by_dotted: BTreeMap<String, UnitId>,
     dep_roots: BTreeMap<String, PathBuf>,
     dep_manifests: BTreeMap<PathBuf, PackageManifest>,
+    dep_byte_hashes: BTreeMap<String, Digest>,
+    preloaded_pins: PreloadedPins,
+    prelex_tampered_deps: BTreeSet<String>,
+    halt_on_tampered_dep_bytes: bool,
     diagnostics: DiagBag,
     overlays: &'a BTreeMap<PathBuf, String>,
     allow_test_harness: bool,
@@ -165,14 +171,37 @@ pub fn load_workspace_from_file(
     load_workspace_with_overlays_opts(entry_file, config, &BTreeMap::new(), false)
 }
 
+pub(crate) fn load_workspace_for_repin(
+    entry_file: &Path,
+    config: &PackageConfig,
+) -> Result<LoadedWorkspace, DriverError> {
+    load_workspace_inner(entry_file, config, &BTreeMap::new(), false, false)
+}
+
 pub(crate) fn load_workspace_with_overlays_opts(
     entry_file: &Path,
     config: &PackageConfig,
     overlays: &BTreeMap<PathBuf, String>,
     allow_test_harness: bool,
 ) -> Result<LoadedWorkspace, DriverError> {
+    load_workspace_inner(entry_file, config, overlays, allow_test_harness, true)
+}
+
+fn load_workspace_inner(
+    entry_file: &Path,
+    config: &PackageConfig,
+    overlays: &BTreeMap<PathBuf, String>,
+    allow_test_harness: bool,
+    halt_on_tampered_dep_bytes: bool,
+) -> Result<LoadedWorkspace, DriverError> {
     let abs_entry = fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
-    let mut st = new_loader_state(&abs_entry, config, overlays, allow_test_harness);
+    let mut st = new_loader_state(
+        &abs_entry,
+        config,
+        overlays,
+        allow_test_harness,
+        halt_on_tampered_dep_bytes,
+    )?;
     let (manifest, manifest_file_id, manifest_source) = load_root_manifest(
         st.package_root.as_deref(),
         &mut st.sources,
@@ -181,7 +210,8 @@ pub(crate) fn load_workspace_with_overlays_opts(
     st.root_is_libzed =
         manifest.as_ref().and_then(|m| m.cprefix.as_deref()) == Some(LIBZED_PKG_NAME);
     let entry_path = compute_entry_unit_path(st.package_root.as_deref(), &abs_entry);
-    let entry_unit = register_and_load_unit(&entry_path, &abs_entry, false, &mut st)?;
+    let entry_unit =
+        register_and_load_unit(&entry_path, &abs_entry, false, &mut st)?.unwrap_or(UnitId(0));
     let mut queue = VecDeque::from([(entry_path, false)]);
     let missing_prelude = enqueue_manifest_prelude(manifest.as_ref(), &mut st, &mut queue)?;
     let missing_count = missing_prelude + discover_transitive_units(&mut st, &mut queue)?;
@@ -189,7 +219,8 @@ pub(crate) fn load_workspace_with_overlays_opts(
     let cycles = canonical_import_cycles(&cycle_graph, &st.interner);
     st.diagnostics
         .extend_docs(cycles.iter().map(|r| import_cycle_to_doc(r, &st.interner)));
-    let (resolved, compile_order) = if cycles.is_empty() && missing_count == 0 {
+    let can_resolve = cycles.is_empty() && missing_count == 0 && st.prelex_tampered_deps.is_empty();
+    let (resolved, compile_order) = if can_resolve {
         resolve_and_check_grants(
             entry_unit,
             manifest.as_ref(),
@@ -202,15 +233,14 @@ pub(crate) fn load_workspace_with_overlays_opts(
     } else {
         (None, Vec::new())
     };
-    let pin_mismatches = verify_loaded_unit_pins(
-        st.package_root.as_deref(),
+    let pin_mismatches = verify_preloaded_workspace_pins(
+        &st.preloaded_pins,
         &st.units,
-        &st.dep_roots,
+        &st.dep_byte_hashes,
         &st.interner,
-        &mut st.sources,
         config.verify_pins,
         &mut st.diagnostics,
-    )?;
+    );
     st.diagnostics.sort_and_dedup();
     let syntax_mode = effective_workspace_mode(st.config.syntax_mode, &st.units);
     Ok(LoadedWorkspace {
@@ -238,46 +268,32 @@ fn new_loader_state<'a>(
     config: &'a PackageConfig,
     overlays: &'a BTreeMap<PathBuf, String>,
     allow_test_harness: bool,
-) -> LoaderState<'a> {
-    LoaderState {
-        package_root: discover_package_root(abs_entry),
-        sources: SourceMap::new(),
+    halt_on_tampered_dep_bytes: bool,
+) -> Result<LoaderState<'a>, DriverError> {
+    let package_root = discover_package_root(abs_entry);
+    let mut sources = SourceMap::new();
+    let mut diagnostics = DiagBag::new();
+    let preloaded_pins =
+        preload_root_pins(package_root.as_deref(), &mut sources, &mut diagnostics)?;
+    Ok(LoaderState {
+        package_root,
+        sources,
         interner: Interner::new(),
         graph: UnitGraph::new(),
         units: Vec::new(),
         loaded_by_dotted: BTreeMap::new(),
         dep_roots: BTreeMap::new(),
         dep_manifests: BTreeMap::new(),
-        diagnostics: DiagBag::new(),
+        dep_byte_hashes: BTreeMap::new(),
+        preloaded_pins,
+        prelex_tampered_deps: BTreeSet::new(),
+        halt_on_tampered_dep_bytes,
+        diagnostics,
         overlays,
         allow_test_harness,
         config,
         root_is_libzed: false,
-    }
-}
-
-fn populate_import_graphs(st: &mut LoaderState<'_>, entry_unit: UnitId) -> UnitGraph {
-    let mut cycle_graph = UnitGraph::new();
-    for u in &st.units {
-        let syms: Vec<_> = u.path.iter().map(|s| st.interner.intern(s)).collect();
-        let cid = cycle_graph.add_unit(syms);
-        for spec in extract_imports_from_ast(&u.parsed.arena, &u.parsed.top_decls) {
-            let spec = rewrite_import_spec(&u.path, spec, &mut st.interner);
-            st.graph.add_import(u.id, spec);
-        }
-        for spec in extract_all_imports_from_ast(&u.parsed.arena, &u.parsed.top_decls) {
-            let spec = rewrite_import_spec(&u.path, spec, &mut st.interner);
-            cycle_graph.add_import(cid, spec);
-        }
-        check_reserved_user_decls(
-            &u.parsed.arena,
-            &u.parsed.top_decls,
-            &st.interner,
-            st.allow_test_harness && u.id == entry_unit,
-            &mut st.diagnostics,
-        );
-    }
-    cycle_graph
+    })
 }
 
 fn enqueue_manifest_prelude(
@@ -303,8 +319,9 @@ fn enqueue_manifest_prelude(
             .push(missing_unit_file_doc(&p_dotted, &p_disp, span, &avail));
         return Ok(1);
     }
-    if !st.loaded_by_dotted.contains_key(&p_dotted) {
-        let _ = register_and_load_unit(prelude_segs, &p_file, true, st)?;
+    if !st.loaded_by_dotted.contains_key(&p_dotted)
+        && register_and_load_unit(prelude_segs, &p_file, true, st)?.is_some()
+    {
         queue.push_back((prelude_segs.clone(), true));
     }
     Ok(0)
@@ -352,80 +369,12 @@ fn discover_transitive_units(
                 continue;
             };
             let dep_is_prelude = is_prelude && dep_segs.first().is_some_and(|s| s == "prelude");
-            let _ = register_and_load_unit(&dep_segs, &dep_file, dep_is_prelude, st)?;
-            queue.push_back((dep_segs, dep_is_prelude));
+            if register_and_load_unit(&dep_segs, &dep_file, dep_is_prelude, st)?.is_some() {
+                queue.push_back((dep_segs, dep_is_prelude));
+            }
         }
     }
     Ok(missing_reported.len())
-}
-
-fn select_workspace_prelude(
-    manifest: Option<&PackageManifest>,
-    st: &mut LoaderState<'_>,
-) -> (PreludeConfig, Vec<UnitId>) {
-    let manifest_prelude_uid = manifest
-        .and_then(|m| m.prelude.as_ref())
-        .and_then(|segs| st.loaded_by_dotted.get(&segs.join(".")).copied());
-    let mut cfg = zed_check::standard_prelude_with_collections(&mut st.interner);
-    if let Some(pid) = manifest_prelude_uid {
-        (cfg, vec![pid])
-    } else {
-        let emb = PreludeConfig::embedded_standard(&mut st.interner);
-        cfg.unit_types = emb.unit_types;
-        cfg.unit_structs = emb.unit_structs;
-        cfg.unit_values = emb.unit_values;
-        (cfg, Vec::new())
-    }
-}
-
-fn resolve_and_check_grants(
-    entry_unit: UnitId,
-    manifest: Option<&PackageManifest>,
-    manifest_file_id: Option<FileId>,
-    manifest_source: Option<&str>,
-    grant_policy: GrantPolicy,
-    cycle_graph: &UnitGraph,
-    st: &mut LoaderState<'_>,
-) -> (Option<ResolvedWorkspace>, Vec<UnitId>) {
-    let (prelude, prelude_units) = select_workspace_prelude(manifest, st);
-    let inputs: Vec<WorkspaceUnitInput<'_>> = st
-        .units
-        .iter()
-        .map(|u| WorkspaceUnitInput {
-            unit: u.id,
-            arena: &u.parsed.arena,
-            top_decls: &u.parsed.top_decls,
-        })
-        .collect();
-    let ws_res = resolve_workspace_with_prelude(
-        &mut st.graph,
-        &inputs,
-        &st.interner,
-        &prelude,
-        &prelude_units,
-    );
-    let compile_order = ws_res.compile_order.clone();
-    st.diagnostics
-        .extend_docs(resolve_errors_to_docs(&ws_res.errors, &st.interner));
-    if let Some(root_pkg) = st.package_root.as_deref() {
-        let violations = check_workspace_all_grants(&WorkspaceGrantCtx {
-            entry_unit,
-            root_pkg,
-            manifest,
-            grant_policy,
-            cycle_graph,
-            ws_res: &ws_res,
-            units: &st.units,
-            dep_manifests: &st.dep_manifests,
-            interner: &st.interner,
-        });
-        st.diagnostics.extend_docs(
-            violations
-                .iter()
-                .map(|v| grant_violation_to_doc(v, manifest, manifest_file_id, manifest_source)),
-        );
-    }
-    (Some(ws_res), compile_order)
 }
 
 fn register_and_load_unit(
@@ -433,7 +382,42 @@ fn register_and_load_unit(
     disk_path: &Path,
     is_prelude: bool,
     st: &mut LoaderState<'_>,
-) -> Result<UnitId, DriverError> {
+) -> Result<Option<UnitId>, DriverError> {
+    let root_pkg = st.package_root.as_deref();
+    let unit_pkg_root = discover_package_root(disk_path)
+        .or_else(|| root_pkg.map(Path::to_path_buf))
+        .unwrap_or_else(|| {
+            disk_path
+                .parent()
+                .map_or_else(PathBuf::new, Path::to_path_buf)
+        });
+    let is_dependency = root_pkg.is_some_and(|r| unit_pkg_root != r);
+    if is_dependency {
+        let ext_pkg = segs.first().map(String::as_str);
+        if let Some(dep_key) = compute_dependency_package_key(root_pkg, &unit_pkg_root, ext_pkg) {
+            st.dep_roots.insert(dep_key.clone(), unit_pkg_root.clone());
+            if precheck_dep_bytes_before_lex(
+                &st.preloaded_pins,
+                &dep_key,
+                &unit_pkg_root,
+                st.config.verify_pins,
+                st.halt_on_tampered_dep_bytes,
+                &mut st.dep_byte_hashes,
+            )? {
+                st.prelex_tampered_deps.insert(dep_key);
+                return Ok(None);
+            }
+        }
+        record_dependency_package_with_ext(
+            root_pkg,
+            &unit_pkg_root,
+            ext_pkg,
+            &mut st.dep_roots,
+            &mut st.dep_manifests,
+            &mut st.sources,
+            &mut st.diagnostics,
+        )?;
+    }
     let canon = fs::canonicalize(disk_path).unwrap_or_else(|_| disk_path.to_path_buf());
     let source = read_unit_source(st.overlays, &canon, disk_path)?;
     let file_id = st
@@ -457,27 +441,6 @@ fn register_and_load_unit(
         .add_unit(segs.iter().map(|s| st.interner.intern(s)).collect());
     let dotted = segs.join(".");
     st.loaded_by_dotted.insert(dotted.clone(), uid);
-
-    let root_pkg = st.package_root.as_deref();
-    let unit_pkg_root = discover_package_root(disk_path)
-        .or_else(|| root_pkg.map(Path::to_path_buf))
-        .unwrap_or_else(|| {
-            disk_path
-                .parent()
-                .map_or_else(PathBuf::new, Path::to_path_buf)
-        });
-    let is_dependency = root_pkg.is_some_and(|r| unit_pkg_root != r);
-    if is_dependency {
-        record_dependency_package_with_ext(
-            root_pkg,
-            &unit_pkg_root,
-            segs.first().map(String::as_str),
-            &mut st.dep_roots,
-            &mut st.dep_manifests,
-            &mut st.sources,
-            &mut st.diagnostics,
-        )?;
-    }
     st.units.push(LoadedUnit {
         id: uid,
         path: segs.to_vec(),
@@ -491,5 +454,5 @@ fn register_and_load_unit(
         is_prelude,
         export_address,
     });
-    Ok(uid)
+    Ok(Some(uid))
 }

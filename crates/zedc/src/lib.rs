@@ -15,6 +15,8 @@ mod agent_review_pack;
 mod bench_cmd;
 mod bench_eval;
 mod cli_args;
+#[cfg(test)]
+mod cli_security_cov_tests;
 mod commands;
 #[cfg(test)]
 mod commands_tests;
@@ -425,7 +427,7 @@ pub fn run_cli() -> ExitCode {
 #[doc(hidden)]
 pub use abi_and_proof::bindings::bench_emit_abi_bindings;
 #[doc(hidden)]
-pub use agent_review_pack::bench_extract_spec_and_context;
+pub use agent_review_pack::{bench_extract_spec_and_context, bench_extract_spec_and_context_owned};
 #[doc(hidden)]
 pub use cover_and_ports::bench_cover_probes;
 #[doc(hidden)]

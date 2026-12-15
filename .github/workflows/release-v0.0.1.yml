@@ -444,7 +444,7 @@ jobs:
             echo "## Build Attestation & Artifact Checksums (\`${TAG_NAME}\`)"
             echo ""
             echo "- Repository: https://github.com/ZedPL/zedc"
-            echo "- Documentation: https://zedlang.org/"
+            echo "- Documentation: https://zedpl.org/"
             echo "- Commit: \`${GITHUB_SHA}\`"
             echo ""
             echo '```text'

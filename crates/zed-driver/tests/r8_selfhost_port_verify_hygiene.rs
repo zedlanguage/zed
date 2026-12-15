@@ -137,7 +137,13 @@ fn every_zed_verify_rust_file_is_mirrored_by_a_zed_module() -> TestRes {
     }
     let missing: Vec<&String> = rust
         .iter()
-        .filter(|r| !mirrored.contains(*r) && r.as_str() != "compact_side_tables_tests.rs")
+        .filter(|r| {
+            !mirrored.contains(*r)
+                && !matches!(
+                    r.as_str(),
+                    "compact_side_tables_tests.rs" | "discharge/expr_util_tests.rs"
+                )
+        })
         .collect();
     assert!(
         missing.is_empty(),

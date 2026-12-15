@@ -296,8 +296,8 @@ fn docs_site_files_exist_and_satisfy_hygiene_and_loc_budgets() -> Result<(), Str
         "https://github.com/ZedPL/libzed",
         "https://github.com/ZedPL/zed-benchmarks",
         "https://github.com/ZedPL/make-no-mistakes",
-        "https://zedlang.org/",
-        "https://marketplace.visualstudio.com/items?itemName=zedlang.zed",
+        "https://zedpl.org/",
+        "https://marketplace.visualstudio.com/items?itemName=zedpl.zed",
     ];
 
     for rel in required {

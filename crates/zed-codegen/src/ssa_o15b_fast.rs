@@ -26,6 +26,9 @@ pub(crate) struct O15bLowerState {
     pub(crate) fast_push_guards: FastHashMap<ValueId, crate::ssa_o15b_push::FastPushGuard>,
     pub(crate) fast_loop_arrs: FastHashSet<Value>,
     pub(crate) fast_loop_pushes: FastHashSet<ValueId>,
+    pub(crate) fast_loop_opt:
+        crate::ssa_ctrl::ssa_theta_fast_loop::ssa_fast_loop_opt::FastLoopOptState,
+    pub(crate) stack_uniq_vids: FastHashSet<ValueId>,
 }
 
 impl O15bLowerState {
@@ -39,6 +42,8 @@ impl O15bLowerState {
         self.fast_push_guards.clear();
         self.fast_loop_arrs.clear();
         self.fast_loop_pushes.clear();
+        self.fast_loop_opt.clear();
+        self.stack_uniq_vids.clear();
     }
 }
 
@@ -107,7 +112,7 @@ pub(crate) fn hoist_self_tail_flat_headers(
 
 fn collect_invariant_array_gets(
     zir: &ZirModule,
-    _opt: &ModuleOptPlan,
+    opt: &ModuleOptPlan,
     body: RegionId,
     invariant: &FastHashSet<ValueId>,
 ) -> (FastHashMap<ValueId, ObjTag>, FastHashMap<ValueId, ValueId>) {
@@ -130,11 +135,7 @@ fn collect_invariant_array_gets(
                     {
                         let root = aliases.get(&arr).copied().unwrap_or(arr);
                         if invariant.contains(&root) {
-                            let want = match zir.edge_facts.get(out.0 as usize).map(|f| &f.ty) {
-                                Some(zed_zir::ZirType::Int) => Some(ObjTag::FlatI64),
-                                Some(zed_zir::ZirType::F64) => Some(ObjTag::FlatF64),
-                                _ => None,
-                            };
+                            let want = crate::ssa_flat_licm::expected_flat_tag(zir, opt, out, root);
                             if let Some(wt) = want {
                                 wants.entry(root).or_insert(wt);
                             }

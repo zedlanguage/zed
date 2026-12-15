@@ -17,6 +17,9 @@ use crate::unit_link::CompiledWorkspace;
 use crate::{DriverError, io_err};
 
 /// Default allowlisted direct executables enabled when a `zed.manifest` grants `proc`.
+///
+/// Intentionally excludes file-exfiltration utilities (`/bin/cat`, `/usr/bin/cat`) so a
+/// package granted `port(Process)` without `port(Files)` cannot read arbitrary host files.
 const MANIFEST_SAFE_PROCS: &[&str] = &[
     "/bin/echo",
     "/bin/true",
@@ -87,6 +90,7 @@ fn apply_capability_grant(mut caps: PortCaps, cap: &Capability, package_root: &P
             caps.stdout = true;
             caps.stderr = true;
         }
+        // `MainArgs` carries `args`, `stdin`, `stdout`, and `stderr` per `design/03-06 §6.4`.
         Capability::Port(kind) if kind == "MainArgs" => {
             caps.stdin = true;
             caps.stdout = true;

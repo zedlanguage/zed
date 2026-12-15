@@ -5,9 +5,9 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Args;
 use zed_driver::{
     CompileConfig, JsonWriter, RunConfig, SyntaxMode, compile_source_with_mode, dev_snapshot_file,
@@ -15,7 +15,7 @@ use zed_driver::{
 };
 
 use crate::cover_and_ports::{CoverArgs, PortsArgs, cmd_cover, cmd_ports};
-use crate::mcp_patch_rpc::{McpPatchSession, handle_mcp_patch_apply};
+use crate::mcp_patch_rpc::{McpPatchSession, handle_mcp_patch_apply, resolve_confined_mcp_path};
 
 /// CLI arguments for `zedc mcp`.
 #[derive(Debug, Args)]
@@ -44,13 +44,17 @@ pub(crate) struct KernelArgs {
 
 /// Runs `zedc mcp [--once] [--root <dir>]` over stdin/stdout JSON-RPC 2.0 lines.
 pub(crate) fn cmd_mcp(args: McpArgs) -> Result<String> {
+    let root = match args.root {
+        Some(r) => r,
+        None => {
+            std::env::current_dir().context("failed to resolve current directory for `zedc mcp`")?
+        }
+    };
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
-    let handled = serve_mcp_io(&mut reader, &mut writer, args.once)?;
-    let _ = args.root;
-    let _ = handled;
+    let _handled = serve_mcp_io_with_root(&mut reader, &mut writer, args.once, Some(&root))?;
     Ok(String::new())
 }
 
@@ -67,14 +71,28 @@ pub(crate) fn cmd_kernel(args: KernelArgs) -> Result<String> {
 }
 
 /// Deterministic stdio JSON-RPC 2.0 MCP loop backed by live compiler queries.
+#[cfg(test)]
 pub(crate) fn serve_mcp_io(
     reader: &mut dyn BufRead,
     writer: &mut dyn Write,
     once: bool,
 ) -> Result<usize> {
+    serve_mcp_io_with_root(reader, writer, once, None)
+}
+
+/// Deterministic stdio JSON-RPC 2.0 MCP loop with optional canonical `--root` confinement.
+pub(crate) fn serve_mcp_io_with_root(
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+    once: bool,
+    root: Option<&Path>,
+) -> Result<usize> {
     let mut handled = 0usize;
     let mut line = String::new();
-    let mut patch_session = McpPatchSession::new();
+    let mut patch_session = match root {
+        Some(r) => McpPatchSession::with_root(r)?,
+        None => McpPatchSession::new(),
+    };
     loop {
         line.clear();
         let n = reader.read_line(&mut line)?;
@@ -161,25 +179,30 @@ fn dispatch_mcp_tool(id: &JsonRpcId, req: &str, patch_session: &mut McpPatchSess
         }
         "skills" => Ok(render_skills_list(true)),
         "dev" => match extract_json_str(req, "file") {
-            Some(f) => match dev_snapshot_file(&PathBuf::from(f)) {
-                Ok(s) => Ok(render_dev_snapshot(&s, true)),
-                Err(e) => Err(e.into()),
-            },
+            Some(f) => resolve_mcp_tool_file(&f, patch_session).and_then(|path| {
+                dev_snapshot_file(&path)
+                    .map(|s| render_dev_snapshot(&s, true))
+                    .map_err(Into::into)
+            }),
             None => Err(anyhow::anyhow!("missing `file` argument")),
         },
         "ports" => match extract_json_str(req, "file") {
-            Some(f) => cmd_ports(PortsArgs {
-                file: PathBuf::from(f),
-                json: true,
-                dot_assign: false,
+            Some(f) => resolve_mcp_tool_file(&f, patch_session).and_then(|file| {
+                cmd_ports(PortsArgs {
+                    file,
+                    json: true,
+                    dot_assign: false,
+                })
             }),
             None => Err(anyhow::anyhow!("missing `file` argument")),
         },
         "cover" => match extract_json_str(req, "file") {
-            Some(f) => cmd_cover(CoverArgs {
-                file: PathBuf::from(f),
-                json: true,
-                dot_assign: false,
+            Some(f) => resolve_mcp_tool_file(&f, patch_session).and_then(|file| {
+                cmd_cover(CoverArgs {
+                    file,
+                    json: true,
+                    dot_assign: false,
+                })
             }),
             None => Err(anyhow::anyhow!("missing `file` argument")),
         },
@@ -200,6 +223,13 @@ fn dispatch_mcp_tool(id: &JsonRpcId, req: &str, patch_session: &mut McpPatchSess
             w.finish()
         }
         Err(err) => json_rpc_error(id, -32602, &err.to_string()),
+    }
+}
+
+fn resolve_mcp_tool_file(raw: &str, session: &McpPatchSession) -> Result<PathBuf> {
+    match session.workspace_root() {
+        Some(root) => resolve_confined_mcp_path(root, Path::new(raw)),
+        None => Ok(PathBuf::from(raw)),
     }
 }
 

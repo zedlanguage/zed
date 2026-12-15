@@ -347,17 +347,23 @@ local rs_unwrap_sess(
 rsess_build_sized_session(n: int) -> RsessState {
   bits = loop {
     initial .b = 6;
-    while rs_pow2(b) < n * 4 && b < 20;
+    while rs_pow2(b) < n * 2 && b < 20;
     b' = b + 1;
   }.b;
   init_s = rs_empty_state(n + 8, rs_pow2(bits), 0, 0, 0, 0);
   loop i {
     while i < n;
     initial .cur = init_s;
-    cur' = rs_unwrap_sess(
-      rsess_commit_cell(cur, i, rs_mix(1000003, i + 1), 0, i * 3 + 7, -1, -1, 1, 0, 0),
-      cur,
-    );
+    cur' = match rsess_commit_cell(cur, i, rs_mix(1000003, i + 1), 0, i * 3 + 7, -1, -1, 1, 0, 0) {
+      #invalidCapability -> rs_empty_state(1, 4, 0, 0, 0, 0),
+      #permissionDenied -> rs_empty_state(1, 4, 0, 0, 0, 0),
+      #invalidSymbol -> rs_empty_state(1, 4, 0, 0, 0, 0),
+      #unboundSymbol -> rs_empty_state(1, 4, 0, 0, 0, 0),
+      #typeError -> rs_empty_state(1, 4, 0, 0, 0, 0),
+      #divByZero -> rs_empty_state(1, 4, 0, 0, 0, 0),
+      #cyclicDependency -> rs_empty_state(1, 4, 0, 0, 0, 0),
+      r -> r.session,
+    };
   }.cur
 }
 

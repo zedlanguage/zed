@@ -2,6 +2,8 @@
 //!
 //! Mirrors: crates/zed-check/src/erased/index.rs
 
+import check.effects.direct_pure.{builtin_call_effect_detail};
+
 import check.erased.model.{ErasedRefusal, SpecContext, erased_sym_str};
 
 import check.erased.type_scope.{
@@ -47,38 +49,8 @@ is_builtin_write_sink_name(name: Utf8String) -> bool = name == "print"
 
 /// Returns `true` iff [sym] names an external-effect built-in forbidden inside `@erased` expressions.
 is_builtin_impure_name(interner: StringInterner, sym: SymId) -> bool {
-  name = erased_sym_str(interner, sym);
-  if is_builtin_write_sink_name(name) { true } else {
-    name == "readPort"
-      || name == "writePort"
-      || name == "send"
-      || name == "recv"
-      || name == "randomBytes"
-      || name == "rand"
-      || name == "random"
-      || name == "envVar"
-      || name == "getEnv"
-      || name == "now"
-      || name == "wallTime"
-      || name == "systemZone"
-      || name == "clock"
-      || name == "monoTime"
-      || name == "instant"
-      || name == "readFile"
-      || name == "readLine"
-      || name == "readDir"
-      || name == "storeRead"
-      || name == "storeGet"
-      || name == "spawn"
-      || name == "run"
-      || name == "osSpawn"
-      || name == "osWrite"
-      || name == "osEntropy"
-      || name == "osMonotonicTime"
-      || name == "sleep"
-      || name == "connect"
-      || name == "listen"
-  }
+  eff = builtin_call_effect_detail(erased_sym_str(interner, sym)).effects;
+  eff.reads_external || eff.writes_external
 }
 
 /// Returns the set of struct field `SymId.raw` explicitly supplied by [args].

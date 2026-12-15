@@ -103,8 +103,10 @@ struct RuntimePolicy { port_caps: PortCaps, main_limits: MainLimits, pmu_enabled
 
 /// Default allowlisted direct executables enabled when a `zed.manifest` grants `proc`.
 ///
+/// Excludes `/bin/cat` and `/usr/bin/cat` so `port(Process)` cannot bypass `Files` confinement.
+///
 /// ## Returns
-/// Exact 6-element allowlist matching `MANIFEST_SAFE_PROCS` (no file readers).
+/// Exact 6-element allowlist matching `MANIFEST_SAFE_PROCS`.
 manifest_safe_procs() -> [Utf8String] = [
   "/bin/echo",
   "/bin/true",

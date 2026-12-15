@@ -101,6 +101,7 @@ impl ThetaLicmState {
 struct HoistCandidate {
     preheader_vid: ValueId,
     carried_indices: Vec<usize>,
+    needs_len: bool,
 }
 
 pub(crate) fn resolve_alias(aliases: &FastHashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
@@ -117,6 +118,7 @@ pub(crate) struct BodyArrayScan {
     pub(crate) local_defs: FastHashSet<ValueId>,
     pub(crate) aliases: FastHashMap<ValueId, ValueId>,
     read_arrs: Vec<ValueId>,
+    len_arrs: FastHashSet<ValueId>,
     mut_arrs: FastHashSet<ValueId>,
     pub(crate) read_strs: Vec<ValueId>,
 }
@@ -126,6 +128,7 @@ pub(crate) fn scan_theta_body_array_uses(zir: &ZirModule, body: RegionId) -> Bod
         local_defs: FastHashSet::default(),
         aliases: FastHashMap::default(),
         read_arrs: Vec::new(),
+        len_arrs: FastHashSet::default(),
         mut_arrs: FastHashSet::default(),
         read_strs: Vec::new(),
     };
@@ -153,6 +156,10 @@ pub(crate) fn scan_theta_body_array_uses(zir: &ZirModule, body: RegionId) -> Bod
                 NodeKind::Prim(PrimOp::ArrayGet | PrimOp::ArrayLen) => {
                     if let Some(&arr) = nins.first() {
                         scan.read_arrs.push(arr);
+                        if matches!(node.kind, NodeKind::Prim(PrimOp::ArrayLen)) {
+                            scan.len_arrs.insert(arr);
+                            scan.len_arrs.insert(resolve_alias(&scan.aliases, arr));
+                        }
                     }
                 }
                 NodeKind::Prim(PrimOp::StrByteAt) => scan.read_strs.extend(nins.first().copied()),
@@ -282,6 +289,7 @@ fn collect_theta_hoist_candidates(
         local_defs,
         aliases,
         read_arrs,
+        len_arrs,
         mut_arrs,
         ..
     } = scan_theta_body_array_uses(zir, body);
@@ -309,7 +317,10 @@ fn collect_theta_hoist_candidates(
         {
             continue;
         }
+        let needs_len =
+            len_arrs.contains(&raw) || len_arrs.contains(&root) || len_arrs.contains(&pre_vid);
         if let Some(&slot) = by_pre.get(&pre_vid) {
+            out[slot].needs_len |= needs_len;
             if let Some(k) = carried_idx
                 && !out[slot].carried_indices.contains(&k)
             {
@@ -320,6 +331,7 @@ fn collect_theta_hoist_candidates(
             out.push(HoistCandidate {
                 preheader_vid: pre_vid,
                 carried_indices: carried_idx.into_iter().collect(),
+                needs_len,
             });
         }
     }
@@ -403,6 +415,17 @@ pub(crate) fn hoist_theta_flat_headers<M: Module>(
     }
     let cands = collect_theta_hoist_candidates(fl.mctx.zir, body, body_params, inputs);
     for cand in cands {
+        if !cand.needs_len
+            && cand.carried_indices.is_empty()
+            && fl
+                .mctx
+                .ext
+                .active_frame_slots
+                .flat_licm
+                .has_any(cand.preheader_vid)
+        {
+            continue;
+        }
         let pre_val = cand
             .carried_indices
             .first()

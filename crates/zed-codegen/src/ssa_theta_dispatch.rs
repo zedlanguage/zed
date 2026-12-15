@@ -330,6 +330,17 @@ pub(crate) fn try_emit_state_machine_theta<M: Module>(
         .regions
         .get(body)
         .map_or_else(Vec::new, |r| r.params.clone());
+    if let Some(res) =
+        crate::ssa_ctrl::ssa_theta_fast_loop::ssa_fast_loop_stack::try_emit_stack_1d_flat_theta(
+            fl,
+            body,
+            inputs,
+            outputs,
+            &body_params,
+        )?
+    {
+        return Ok(Some(res));
+    }
     let Some(plan) = match_state_machine_theta(fl, body, &body_params) else {
         return Ok(None);
     };

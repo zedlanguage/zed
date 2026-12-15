@@ -313,10 +313,15 @@ derived_cryptosafe_compute(m: ZirModule, policy: ParForkVerifyPolicy) -> Derived
     while i < policy.cryptosafe_regions.len;
     bs' = bitset_insert(bs, get_int(policy.cryptosafe_regions, i, -1))[0];
   }.bs;
-  sf0 = loop i {
+  sf_pol = loop i {
     initial .bs = bitset_with_capacity(m.funcs.len);
     while i < policy.cryptosafe_funcs.len;
     bs' = bitset_insert(bs, get_int(policy.cryptosafe_funcs, i, -1))[0];
+  }.bs;
+  sf0 = loop i {
+    initial .bs = sf_pol;
+    while i < m.cryptosafe_funcs.len;
+    bs' = bitset_insert(bs, get_int(m.cryptosafe_funcs, i, -1))[0];
   }.bs;
   sec0 = loop i {
     initial .bs = bitset_with_capacity(m.values.len);

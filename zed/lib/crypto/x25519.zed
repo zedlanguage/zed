@@ -10,12 +10,6 @@ struct Fe { l0: int = 0, l1: int = 0, l2: int = 0, l3: int = 0, l4: int = 0 }
 /// The two outputs of a conditional field-element swap.
 struct FePair { lo: Fe, hi: Fe }
 
-/// Returns the radix-2^51 limb mask.
-local fe_m51() -> int = 0x7_FFFF_FFFF_FFFF;
-
-/// Returns the carry-extended limb mask.
-local fe_m52() -> int = 0xF_FFFF_FFFF_FFFF;
-
 /// Division-free branchless carry chain reducing 5 bounded `< 2^115` accumulators to `< 2^52`.
 @cryptosafe
 fe_carry(
@@ -191,7 +185,7 @@ local fe_load_le64(u: [int], off: int) -> int {
 /// Decodes a 32-byte little-endian `u`-coordinate into 5x51-bit limbs, masking bit 255 per RFC 7748.
 @cryptosafe
 fe_from_bytes(u: [int]) -> Fe {
-  m51 = fe_m51();
+  m51 = 0x7_FFFF_FFFF_FFFF;
   Fe(
     l0: bitAnd(fe_load_le64(u, 0), m51),
     l1: bitAnd(shr(fe_load_le64(u, 6), 3), m51),
@@ -205,7 +199,7 @@ fe_from_bytes(u: [int]) -> Fe {
 @cryptosafe
 local fe_canonical(a: Fe) -> Fe {
   m51 = 0x7_FFFF_FFFF_FFFF;
-  m52 = fe_m52();
+  m52 = 0xF_FFFF_FFFF_FFFF;
   r = fe_carry(bitAnd(a.l0, m52), bitAnd(a.l1, m52), bitAnd(a.l2, m52), bitAnd(a.l3, m52), bitAnd(a.l4, m52));
   r2 = fe_carry(
     bitAnd(r.l0, m52),
@@ -295,7 +289,7 @@ local x25519_is_all_zero(b: [int]) -> int {
   lp = loop i {
     initial .acc = 0;
     while i < 32;
-    acc' = bitOr(acc, bitAnd(b[i] else #outOfBounds -> 0, 0xFF));
+    acc' = bitOr(bitAnd(acc, 0xFF), bitAnd(b[i] else #outOfBounds -> 0, 0xFF));
   };
   bitAnd(shr(0x1_0000_0000 - bitAnd(lp.acc, 0xFFFF_FFFF), 32), 1)
 }
@@ -356,8 +350,8 @@ x25519_scalarmult(scalar_bytes: [int], u_bytes: [int]) -> [int] | #invalidKey {
   }
 }
 
-/// Computes an RFC 7748 §6.1 shared secret, rejecting low-order all-zero outputs (`#invalidKey`).
-@cryptosafe
+/// Public RFC 7748 §6.1 shared-secret envelope: delegates scalar multiplication and all-zero folding to
+/// `@cryptosafe` primitives and branches only on the final low-order `#invalidKey` rejection verdict.
 x25519(scalar: [int], u: [int]) -> [int] | #invalidKey {
   match x25519_scalarmult(scalar, u) {
     #invalidKey -> #invalidKey,

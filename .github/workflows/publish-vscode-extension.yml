@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   publish:
-    name: Verify, Package & Publish (zedlang.zed)
+    name: Verify, Package & Publish (zedpl.zed)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -51,7 +51,7 @@ jobs:
           node -e '
             const fs = require("node:fs");
             const pkg = JSON.parse(fs.readFileSync("zed/tooling/vscode_ext/package.json", "utf8"));
-            if (pkg.publisher !== "zedlang") throw new Error("Expected publisher zedlang, got " + pkg.publisher);
+            if (pkg.publisher !== "zedpl") throw new Error("Expected publisher zedpl, got " + pkg.publisher);
             const tag = process.env.GITHUB_REF_NAME || "";
             if (tag.startsWith("vscode-v")) {
               const expected = tag.slice("vscode-v".length);

@@ -427,7 +427,7 @@ fn scan_plan_test_case(idx: usize) -> (Value, Value, Value) {
         4 => (
             Value::Tuple(vec![iv(0), iv(1), iv(0)]),
             iv(1),
-            Value::Tuple(vec![iv(1), iv(1), iv(1)]),
+            Value::Tuple(vec![iv(1), iv(0), iv(0)]),
         ),
         _ => (
             Value::Tuple(vec![pair(2, 2), pair(3, 3), pair(4, 4)]),

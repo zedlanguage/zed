@@ -259,7 +259,7 @@ local rs_cache_rehash(c: RsCache, new_cap: int) -> RsCache {
 }
 
 rs_cache_insert_or_inc(c: RsCache, key: int, val: int, ty: int) -> RsCache {
-  c0 = if (c.live + c.tomb + 1) * 2 >= c.cap then rs_cache_rehash(
+  c0 = if (c.live + c.tomb + 1) * 2 > c.cap then rs_cache_rehash(
     c,
     if c.live * 4 < c.cap then c.cap else c.cap * 2,
   ) else c;

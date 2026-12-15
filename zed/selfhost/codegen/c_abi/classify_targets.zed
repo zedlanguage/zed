@@ -150,36 +150,40 @@ local classify_sysv_param(
   }
 }
 
-/// Classifies one parameter under AArch64 AAPCS64.
-local classify_aapcs64_param(ty_opt: CType | #none, layout: TypeLayout, regs: RegAllocator) -> #ok(
-  (RegAllocator, ParamPassing),
-)
-  | #err(CLayoutError) {
-  is_ld = match ty_opt { #prim(#longDouble) -> true, _ -> false };
+/// Classifies one parameter under ARM64 (AAPCS64, Apple ARM64, or Windows ARM64).
+local classify_arm64_param(
+  ty_opt: CType | #none,
+  layout: TypeLayout,
+  slot_min: int,
+  allow_fp_regs: bool,
+  regs: RegAllocator,
+) -> #ok((RegAllocator, ParamPassing)) | #err(CLayoutError) {
+  is_ld = allow_fp_regs && match ty_opt { #prim(#longDouble) -> true, _ -> false };
   if is_ld {
     if regs.fp_used < 8 {
       r = regs.fp_used;
       #ok((regs with { fp_used = r + 1 }, #directRegs([#sse], [r])))
     } else {
-      match alloc_stack(regs with { fp_used = 8 }, layout.size, layout.align, 8) {
+      match alloc_stack(regs with { fp_used = 8 }, layout.size, layout.align, slot_min) {
         #err(e) -> #err(e),
         #ok((nr, off)) -> {
-          al = if layout.align > 8 then layout.align else 8;
+          al = if layout.align > slot_min then layout.align else slot_min;
           #ok((nr, #stackMemory(off, layout.size, al)))
         },
       }
     }
   } else {
-    match layout.hfa {
+    hfa_opt = if allow_fp_regs then layout.hfa else #none;
+    match hfa_opt {
       #some(hfa) -> if regs.fp_used + hfa.count <= 8 {
         start = regs.fp_used;
         nr = regs with { fp_used = start + hfa.count };
         #ok((nr, #directRegs(repeat_reg_class(#sse, hfa.count), reg_range(start, hfa.count))))
       } else {
-        match alloc_stack(regs with { fp_used = 8 }, layout.size, layout.align, 8) {
+        match alloc_stack(regs with { fp_used = 8 }, layout.size, layout.align, slot_min) {
           #err(e) -> #err(e),
           #ok((nr, off)) -> {
-            al = if layout.align > 8 then layout.align else 8;
+            al = if layout.align > slot_min then layout.align else slot_min;
             #ok((nr, #stackMemory(off, layout.size, al)))
           },
         }
@@ -201,10 +205,10 @@ local classify_aapcs64_param(ty_opt: CType | #none, layout: TypeLayout, regs: Re
           nr = regs with { int_used = iu0 + need };
           #ok((nr, #directRegs(repeat_reg_class(#integer, need), reg_range(iu0, need))))
         } else {
-          match alloc_stack(regs with { int_used = 8 }, layout.size, layout.align, 8) {
+          match alloc_stack(regs with { int_used = 8 }, layout.size, layout.align, slot_min) {
             #err(e) -> #err(e),
             #ok((nr, off)) -> {
-              al = if layout.align > 8 then layout.align else 8;
+              al = if layout.align > slot_min then layout.align else slot_min;
               #ok((nr, #stackMemory(off, layout.size, al)))
             },
           }
@@ -312,12 +316,13 @@ local classify_cortex_m_param(layout: TypeLayout, regs: RegAllocator) -> #ok((Re
   }
 }
 
-/// Dispatches parameter passing classification for [pid] across all 6 targets.
+/// Dispatches parameter passing classification for [pid] across all 8 targets.
 classify_param(
   arena: CTypeArena,
   cache: LayoutCache,
   pid: CTypeId,
   layout: TypeLayout,
+  variadic: bool,
   regs: RegAllocator,
 ) -> #ok((RegAllocator, ParamPassing)) | #err(CLayoutError) {
   if layout.is_zero_sized { #ok((regs, #zeroSized)) } else {
@@ -325,7 +330,9 @@ classify_param(
     is_agg = is_aggregate(ty_opt);
     match cache.spec.target {
       #sysVAmd64 -> classify_sysv_param(arena, cache, pid, layout, regs),
-      #aarch64Aapcs64 -> classify_aapcs64_param(ty_opt, layout, regs),
+      #aarch64Aapcs64 -> classify_arm64_param(ty_opt, layout, 8, true, regs),
+      #aarch64Apple -> classify_arm64_param(ty_opt, layout, 1, true, regs),
+      #aarch64Windows -> classify_arm64_param(ty_opt, layout, 8, !variadic, regs),
       #win64 -> classify_win64_param(ty_opt, is_agg, layout, regs),
       #wasm32 -> if is_agg && !is_wasm_single_scalar_agg(arena, cache, pid) {
         #ok((regs, #indirectByPtr(#none)))

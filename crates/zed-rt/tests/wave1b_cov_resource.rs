@@ -315,3 +315,20 @@ fn perceus_resource_cabi_entrypoints_and_negative_controls() {
     }
     assert_eq!(ctx.heap.live_objects(), 0);
 }
+
+#[test]
+fn perceus_resource_acquire_release_cycles_reuse_single_slot_without_leaking() {
+    let mut ctx = RtContext::default();
+    for i in 0..10_000u64 {
+        let res = ctx
+            .acquire_resource_with_finalizer(7, i, None, false, |_payload| {})
+            .expect("acquire resource");
+        ctx.heap.release(res).expect("release resource");
+    }
+    assert_eq!(ctx.heap.live_objects(), 0);
+    assert_eq!(ctx.heap.allocated_resource_slots(), 1);
+    let stats = ctx.resource_stats();
+    assert_eq!(stats.init_count, 10_000);
+    assert_eq!(stats.physical_close_count, 10_000);
+    assert!(stats.is_conserved());
+}

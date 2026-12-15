@@ -163,7 +163,7 @@ Changing a collection's keys in a way that could map two values onto the same ke
 // Accepted: colliding values combine explicitly with (+)
 daily = revenue
   as (region -> day -> sku -> r)
-  into (region -> day -> sku >< (+) -> r);
+  into (region -> day -> r >< (+));
 ```
 
 A fixed, decidable catalog of one-to-one key transforms (such as keeping the original index as an inner key: `byLower = words into (w.lower -> i -> w);`) needs no reducer. Anything outside the catalog produces a deterministic rejection listing every valid resolution: retain the key, supply a reducer, prove injectivity, or group into `#collision` on duplicates. Because reduction is the only operation that merges values, concurrent writes to a key can never race.
@@ -225,7 +225,7 @@ Conditionals (`if`, `is`, `is not`, `match`) narrow types directly by set arithm
 
 Null pointers and unchecked exceptions fail at run time when a caller forgets a check. In Zed, every partial operation declares its failure outcomes directly in its return union using named *atoms* such as `#divByZero`, `#outOfBounds`, `#notFound`, or `#parseError`:
 
-```zed
+```text
 (div) : ((int, int \ 0) -> int) & ((int, 0) -> #divByZero)
 ```
 
@@ -286,7 +286,7 @@ To parallelize `xs >< op` across CPU cores, the checker proves algebraic laws (a
 
 Because IEEE 754 floating-point addition is not associative, naive parallel summation varies by thread count. By default, Zed evaluates every floating-point reduction over a **canonical balanced binary tree** determined solely by input length, delivering **bit-identical results across 1, 8, or 128 cores** at logarithmic parallel depth, with no hidden FMA contraction and correctly rounded elementary functions. When you explicitly want a different point on the accuracy-versus-speed curve, you write it directly on the reduction:
 
-```zed
+```text
 // Canonical tree: bit-identical at every core count
 total   = readings >< (+);
 // Neumaier compensated summation on the canonical tree
@@ -336,7 +336,7 @@ main(m: MainArgs) {
 
 Because ports are ordinary values, tests substitute any port with plain data without a mock framework:
 
-```zed
+```text
 late(deadline: Instant) -> bool = now().s > deadline.s
   test with now = () -> Instant(s: 3600r) {
     Instant(s: 3599r) -> true,
@@ -419,8 +419,8 @@ Applying Zed's reactive theory to the `Source -> ZIR -> Native` pipeline itself 
 Units of measure, taint, sort order, layout hints, idempotency, and numeric precision are all instances of one mechanism—well-typed *facets* (`Facet(E, V)` and `Reduction(E, R, V)`) checked uniformly alongside types. Physical units track rational exponents over base dimensions (`ℚⁿ`) with lossless compile-time rescaling, distinct quantity kinds (so torque and energy cannot be added), and affine temperature rules:
 
 ```zed
-noon = 20.0f64 with units("°C");
-morning = 12.5f64 with units("degC");
+noon: f64 with units("°C") = 20.0f64 with units("°C");
+morning: f64 with units("degC") = 12.5f64 with units("degC");
 rise = noon - morning;      // 7.5 with units("K")
 absolute = noon.to("K");    // 293.15 with units("K")
 // Compile error: cannot add two affine point readings
@@ -494,7 +494,13 @@ A `law` asserts a property for all inputs of its parameter types and is checked 
 law sixDivides(x: int) = (x^3 - x) mod 6 == 0;   // proved
 law fourDivides(x: int) = (x^3 - x) mod 4 == 0;  // refuted at x = 2
 
-@invariant(2 * s == i * (i + 1) && i <= n)
+sum_to(n: int[0..]) -> int = loop i {
+  while i < n;
+  initial s = 0;
+  @invariant(2 * s == i * (i + 1) && i <= n);
+  s' = s + (i + 1);
+  s'
+};
 ```
 
 Lightweight unit tests sit right beside functions as typed input-output tables (`double(x) = x * 2 test { 0 -> 0, 2 -> 4 }`), paired with compile-time negative controls (`test reject <DiagRuleId>`), scope-exact branch coverage with witness synthesis (`zedc cover`), full-domain checking over small types (`@exhaustive`), boundary-and-spec mutation testing (`zedc test --mutate`), and persistent α-invariant ZIR-hash test verdict caching (skipping unchanged pure or mocked tests automatically across formatting, renames, or branch switches).

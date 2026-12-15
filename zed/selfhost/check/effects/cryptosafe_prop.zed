@@ -1,47 +1,137 @@
-//! `$O(|AST|)` binding secret-dependence propagation backing `effects.cryptosafe_scan`.
+//! `O(|AST| + V + E)` secret-mask evaluation and lexical binding secret propagation backing
+//! `effects.cryptosafe_callee` and `effects.cryptosafe_scan`.
 //!
-//! Mirrors: crates/zed-check/src/effects/cryptosafe.rs
+//! Mirrors: crates/zed-check/src/effects/cryptosafe_callee.rs
 
-import check.effects.cryptosafe_bind.{CryptoScan};
+import check.effects.cryptosafe_bind.{CryptoCtx, CryptoScan, ast_type_secret_mask, or_int_map, or_secret_def};
 
 import check.effects.walk.{push_non_block_children, push_stmt_body_exprs};
 
-import check.s3_core.env.{ResolvedView, rv_expr_resolution};
+import check.s3_core.env.{ResolvedView, check_env_binder_def, rv_expr_resolution, rv_pat_resolution};
+
+import intern.interner.{SymId};
 
 import resolve.model.{DefId};
 
-import syntax.ast.{AstArena, arena_expr};
+import span.types.{Span, span_new, span_synthetic};
 
-import syntax.ast.ids.{ExprId};
+import syntax.ast.{AstArena, arena_expr, arena_pat, arena_pat_span};
 
-/// Appends non-lambda children of [eid] onto [out].
-///
-/// ## Params
-/// - [ast]: Owning `AstArena`.
-/// - [eid]: Expression handle.
-/// - [out]: Destination expression stack.
-///
-/// ## Returns
-/// Updated `[ExprId]`.
-push_non_lambda_children(ast: AstArena, eid: ExprId, out: [ExprId]) -> [ExprId] = match arena_expr(ast, eid) {
-  #none -> out,
-  #lambda(_) -> out,
-  #block(blk) -> {
-    o1 = match blk.tail { #none -> out, t -> out.push(t) };
-    loop i {
-      initial .acc = o1;
-      while i < blk.stmts.len;
-      acc' = push_stmt_body_exprs(ast, blk.stmts[i] else #outOfBounds -> 0, acc);
-    }.acc
-  },
-  other -> push_non_block_children(other, out),
-};
+import syntax.ast.gen_keys.{InitTarget};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+import syntax.ast.remap.{RemapBinder, RemapClause};
+
+import syntax.ast.ty_pat.{PatField};
+
+/// Result of memoized secret-mask query [expr_secret_mask].
+struct SecretMaskOut { mask: int, memo: Map(int, int) }
+
+/// Appends children of [eid] (including lambda default expressions and lambda body) onto [out].
+push_crypto_expr_children(ast: AstArena, eid: ExprId, out: [ExprId]) -> [ExprId] {
+  match arena_expr(ast, eid) {
+    #none -> out,
+    #lambda(lam) -> {
+      o1 = loop i {
+        initial .acc = out;
+        while i < lam.params.len;
+        acc' = match lam.params[i] {
+          #outOfBounds -> acc,
+          p -> match p.default { #none -> acc, d -> acc.push(d) },
+        };
+      }.acc;
+      o1.push(lam.body)
+    },
+    #block(blk) -> {
+      o1 = match blk.tail { #none -> out, t -> out.push(t) };
+      loop i {
+        initial .acc = o1;
+        while i < blk.stmts.len;
+        acc' = push_stmt_body_exprs(ast, blk.stmts[i] else #outOfBounds -> 0, acc);
+      }.acc
+    },
+    other -> push_non_block_children(other, out),
+  }
+}
+
+/// Iteratively computes the combined secret-label bitmask of [root] with memoization (`O(|AST|)`).
+expr_secret_mask(
+  ast: AstArena,
+  resolved: ResolvedView,
+  scan: CryptoScan,
+  root: ExprId,
+  memo: Map(int, int),
+) -> SecretMaskOut {
+  es: [(ExprId, bool)] = [];
+  m_out = loop {
+    initial stack: [(ExprId, bool)] = [(root, false)];
+    initial .mm = memo;
+    while stack.len > 0;
+    (srest, pair) = stack.pop() else #empty -> (es, (0, false));
+    (eid, expanded) = pair;
+    if !expanded {
+      if mm.contains(eid) {
+        stack' = srest;
+      } else {
+        kids = push_crypto_expr_children(ast, eid, []);
+        stack' = loop i {
+          initial .ns = srest.push((eid, true));
+          while i < kids.len;
+          ns' = ns.push((kids[i] else #outOfBounds -> 0, false));
+        }.ns;
+      };
+    } else {
+      m0 = scan.direct_secret_exprs.get(eid) else #notFound -> 0;
+      m1 = match rv_expr_resolution(resolved, eid) {
+        #resSingle(def_id) -> bitOr(m0, scan.secret_defs.get(def_id.raw) else #notFound -> 0),
+        _ -> m0,
+      };
+      kids = push_crypto_expr_children(ast, eid, []);
+      m2 = loop i {
+        initial .acc = m1;
+        while i < kids.len;
+        acc' = bitOr(acc, mm.get(kids[i] else #outOfBounds -> 0) else #notFound -> 0);
+      }.acc;
+      mm' = mm.set(eid, m2);
+      stack' = srest;
+    };
+  }.mm;
+  SecretMaskOut(mask: m_out.get(root) else #notFound -> 0, memo: m_out)
+}
 
 /// Inserts reverse edge `src -> dst` into `def_rev_deps`.
 local add_rev_dep(deps: Map(int, [DefId]), src: DefId, dst: DefId) -> Map(int, [DefId]) {
   empty_d: [DefId] = [];
   cur = deps.get(src.raw) else #notFound -> empty_d;
   deps.set(src.raw, empty_d).set(src.raw, cur.push(dst))
+}
+
+/// Flushes a `(DefId, mask)` seed queue across [deps] into [sdefs0].
+flush_rev_dep_queue(deps: Map(int, [DefId]), sdefs0: Map(int, int), seeds: [(DefId, int)]) -> Map(int, int) {
+  empty_d: [DefId] = [];
+  ep: [(DefId, int)] = [];
+  loop {
+    initial q = seeds;
+    initial .sd = sdefs0;
+    while q.len > 0;
+    (qrest, item) = q.pop() else #empty -> (ep, (DefId(raw: 0), 0));
+    (d, mask) = item;
+    outs = deps.get(d.raw) else #notFound -> empty_d;
+    step = loop j {
+      initial .s = sd;
+      initial .nq = qrest;
+      while j < outs.len;
+      dep = outs[j] else #outOfBounds -> DefId(raw: 0);
+      (s2, chg) = or_int_map(s, dep.raw, mask);
+      s' = s2;
+      if chg {
+        nq' = nq.push((dep, mask));
+      };
+    };
+    sd' = step.s;
+    q' = step.nq;
+  }.sd
 }
 
 /// Walks one binding RHS subtree to wire reverse dependencies into `(deps, sdefs, visited)`.
@@ -53,9 +143,9 @@ local walk_rhs_rev_deps(
   def_id: DefId,
   rhs: ExprId,
   deps0: Map(int, [DefId]),
-  sdefs0: Set(int),
+  sdefs0: Map(int, int),
   vis0: Set(int),
-) -> (Map(int, [DefId]), Set(int), Set(int)) {
+) -> (Map(int, [DefId]), Map(int, int), Set(int)) {
   empty_d: [DefId] = [];
   ee: [ExprId] = [];
   sub = loop {
@@ -77,27 +167,23 @@ local walk_rhs_rev_deps(
       stack' = srest;
     } else {
       vis' = vis.insert(eid);
-      sd' = if scan.direct_secret_exprs.contains(eid) then sd.insert(def_id.raw) else sd;
+      dm = scan.direct_secret_exprs.get(eid) else #notFound -> 0;
+      (sd1, _) = or_int_map(sd, def_id.raw, dm);
+      sd' = sd1;
       d' = match rv_expr_resolution(resolved, eid) {
-        #resSingle(used) -> add_rev_dep(d, used, def_id),
+        #resSingle(used) -> if !scan.lambda_param_defs.contains(used.raw) {
+          add_rev_dep(d, used, def_id)
+        } else { d },
         _ -> d,
       };
-      stack' = push_non_lambda_children(ast, eid, srest);
+      stack' = push_crypto_expr_children(ast, eid, srest);
     };
   };
   (sub.d, sub.sd, sub.vis)
 }
 
-/// Propagates secret dependence across bindings in strictly `$O(|AST|)` time.
-///
-/// ## Params
-/// - [ast]: Owning `AstArena`.
-/// - [resolved]: Unit `ResolvedView`.
-/// - [scan]: Populated `CryptoScan`.
-///
-/// ## Returns
-/// Updated `CryptoScan` with closed `secret_defs`.
-propagate_secret_defs(ast: AstArena, resolved: ResolvedView, scan: CryptoScan) -> CryptoScan {
+/// Propagates lexical binding secret bitmasks across `scan.bind_rhss` in `$O(|AST| + V + E)`.
+propagate_lexical_bindings(ast: AstArena, resolved: ResolvedView, scan: CryptoScan) -> CryptoScan {
   empty_d: [DefId] = [];
   rhs_owners = loop i {
     initial .m: Map(int, [DefId]) = Map();
@@ -123,36 +209,166 @@ propagate_secret_defs(ast: AstArena, resolved: ResolvedView, scan: CryptoScan) -
       visited' = vis1;
     };
   };
-  init_q = loop i {
-    initial .q: [DefId] = [];
+  seeds0 = loop i {
+    initial .q: [(DefId, int)] = [];
     while i < resolved.defs.len;
-    q' = if built.sdefs.contains(i) then q.push(DefId(raw: i)) else q;
+    m = built.sdefs.get(i) else #notFound -> 0;
+    q' = if m != 0 then q.push((DefId(raw: i), m)) else q;
   }.q;
-  init_q2 = loop i {
-    initial .q = init_q;
+  seeds1 = loop i {
+    initial .q = seeds0;
     while i < scan.bind_rhss.len;
     (def_id, _) = scan.bind_rhss[i] else #outOfBounds -> (DefId(raw: 0), 0);
-    q' = if built.sdefs.contains(def_id.raw) then q.push(def_id) else q;
+    m = built.sdefs.get(def_id.raw) else #notFound -> 0;
+    q' = if m != 0 then q.push((def_id, m)) else q;
   }.q;
-  ed: [DefId] = [];
-  final_sd = loop {
-    initial q = init_q2;
-    initial .sd = built.sdefs;
-    while q.len > 0;
-    (qrest, d) = q.pop() else #empty -> (ed, DefId(raw: 0));
-    outs = built.deps.get(d.raw) else #notFound -> empty_d;
-    step = loop j {
-      initial .s = sd;
-      initial .nq = qrest;
-      while j < outs.len;
-      dep = outs[j] else #outOfBounds -> DefId(raw: 0);
-      if !s.contains(dep.raw) {
-        s' = s.insert(dep.raw);
-        nq' = nq.push(dep);
-      };
-    };
-    sd' = step.s;
-    q' = step.nq;
-  }.sd;
+  final_sd = flush_rev_dep_queue(built.deps, built.sdefs, seeds1);
   scan with { def_rev_deps = built.deps, secret_defs = final_sd }
+}
+
+/// Appends one `(def_id, value)` binding dependency if `(sym, sp)` resolves in `ctx.env`.
+local push_binder_rhs(
+  ctx: CryptoCtx,
+  sym: SymId,
+  sp: Span,
+  value: ExprId,
+  scan: CryptoScan,
+) -> CryptoScan = match check_env_binder_def(ctx.env, sym, sp) {
+  #none -> scan,
+  def_id -> scan with { bind_rhss = scan.bind_rhss.push((def_id, value)) },
+};
+
+/// Records binder dependencies for `Expr::Remap` key and value binders.
+record_remap_secret(ctx: CryptoCtx, r: RemapClause, scan: CryptoScan) -> CryptoScan {
+  all_b = r.key_binders.push(r.val_binder);
+  def_rb = RemapBinder(name: #none, span: span_synthetic());
+  loop i {
+    initial .sc = scan;
+    while i < all_b.len;
+    rb = all_b[i] else #outOfBounds -> def_rb;
+    sc' = match rb.name { #none -> sc, sym -> push_binder_rhs(ctx, sym, rb.span, r.source, sc) };
+  }.sc
+}
+
+/// Records secret type/value dependencies for loop `initial` target [target].
+record_init_secret(
+  ctx: CryptoCtx,
+  target: InitTarget,
+  value: ExprId,
+  span: Span | #none,
+  scan: CryptoScan,
+) -> CryptoScan = match span {
+  #none -> scan,
+  sp -> match target {
+    #typed(t) -> {
+      (sc0, sm) = ast_type_secret_mask(ctx, t.ty, scan);
+      sc1 = if sm != 0 {
+        match check_env_binder_def(ctx.env, t.name, sp) { #none -> sc0, d -> or_secret_def(sc0, d.raw, sm) }
+      } else { sc0 };
+      push_binder_rhs(ctx, t.name, sp, value, sc1)
+    },
+    #names(syms) -> loop i {
+      initial .sc = scan;
+      while i < syms.len;
+      sc' = push_binder_rhs(ctx, syms[i] else #outOfBounds -> SymId(raw: -1), sp, value, sc);
+    }.sc,
+    #indexed(ix) -> push_binder_rhs(ctx, ix.name, sp, value, scan),
+    #frameBoundary(_) -> scan,
+  },
+};
+
+/// Collects pattern-field binders into [stack] and [scan].
+local collect_pat_field_binds(
+  ctx: CryptoCtx,
+  fields: [PatField],
+  source_expr: ExprId,
+  stack: [PatId],
+  scan: CryptoScan,
+) -> ([PatId], CryptoScan) {
+  st = loop i {
+    initial .sk = stack;
+    initial .sc = scan;
+    while i < fields.len;
+    (sk', sc') = match fields[i] {
+      #outOfBounds -> (sk, sc),
+      f -> match f.pat {
+        #none -> (sk, push_binder_rhs(ctx, f.name, f.span, source_expr, sc)),
+        sub -> (sk.push(sub), sc),
+      },
+    };
+  };
+  (st.sk, st.sc)
+}
+
+/// Iteratively collects all pattern bindings under [root_pat] depending on [source_expr].
+collect_pat_secret_binds(
+  ctx: CryptoCtx,
+  root_pat: PatId,
+  source_expr: ExprId,
+  scan: CryptoScan,
+) -> CryptoScan {
+  ep: [PatId] = [];
+  loop {
+    initial stack: [PatId] = [root_pat];
+    initial .sc = scan;
+    while stack.len > 0;
+    (srest, pid) = stack.pop() else #empty -> (ep, 0);
+    match arena_pat(ctx.ast, pid) {
+      #none -> {
+        stack' = srest;
+      },
+      #name(_) -> {
+        stack' = srest;
+        sc' = match rv_pat_resolution(ctx.resolved, pid) {
+          #resSingle(def_id) -> sc with { bind_rhss = sc.bind_rhss.push((def_id, source_expr)) },
+          _ -> sc,
+        };
+      },
+      #is(pi) -> {
+        stack' = srest;
+        sc' = match pi.binder {
+          #none -> sc,
+          _ -> match rv_pat_resolution(ctx.resolved, pid) {
+            #resSingle(def_id) -> sc with { bind_rhss = sc.bind_rhss.push((def_id, source_expr)) },
+            _ -> sc,
+          },
+        };
+      },
+      #atom(pa) -> {
+        (sk1, sc1) = collect_pat_field_binds(ctx, pa.fields, source_expr, srest, sc);
+        stack' = sk1 ++ pa.ordered;
+        sc' = sc1;
+      },
+      #record(fs) -> {
+        (sk1, sc1) = collect_pat_field_binds(ctx, fs, source_expr, srest, sc);
+        stack' = sk1;
+        sc' = sc1;
+      },
+      #ctor(pc) -> {
+        (sk1, sc1) = collect_pat_field_binds(ctx, pc.fields, source_expr, srest, sc);
+        stack' = sk1;
+        sc' = sc1;
+      },
+      #list(pl) -> {
+        sc' = match pl.rest {
+          #none -> sc,
+          sym -> {
+            sp = match arena_pat_span(ctx.ast, pid) { #none -> span_synthetic(), s -> s };
+            rest_sp = if pl.items.len == 0 then sp else span_new(sp.file, sp.end, sp.end);
+            push_binder_rhs(ctx, sym, rest_sp, source_expr, sc)
+          },
+        };
+        stack' = srest ++ pl.items;
+      },
+      #tuple(items) -> {
+        stack' = srest ++ items;
+      },
+      #or(items) -> {
+        stack' = srest ++ items;
+      },
+      _ -> {
+        stack' = srest;
+      },
+    };
+  }.sc
 }

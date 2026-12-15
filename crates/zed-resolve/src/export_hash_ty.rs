@@ -434,13 +434,15 @@ pub(crate) fn hash_type_path(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "struct alpha-hasher hashes header, fields, and local type imports into shared hasher"
+    reason = "struct alpha-hasher hashes header, laws, fields, and local type imports into shared hasher"
 )]
 pub(crate) fn hash_struct_decl(
+    arena: &AstArena,
     name: SymId,
     include_name: bool,
     type_params: &[TypeParamDecl],
     fields: &[StructField],
+    laws: &[zed_syntax::ast::StructLaw],
     interner: &StringInterner,
     local_env: &LocalHashEnv<'_>,
     ty_alpha: &mut AlphaScope,
@@ -454,6 +456,12 @@ pub(crate) fn hash_struct_decl(
     ty_alpha.push_scope();
     work.push(HashWork::PopTypeScope);
     hash_type_params(type_params, interner, ty_alpha, h);
+    h.write_u64(u64::try_from(laws.len()).unwrap_or(u64::MAX));
+    for law in laws.iter().rev() {
+        h.write_tag(0x12);
+        h.write_str(interner.resolve_or_empty(law.name));
+        crate::export_hash_expr::push_hash_law_body(arena, &law.params, law.body, None, h, work);
+    }
     h.write_u64(u64::try_from(fields.len()).unwrap_or(u64::MAX));
     for field in fields.iter().rev() {
         match field {

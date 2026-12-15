@@ -130,16 +130,16 @@ zir_graph_validate(g: ZirGraph) -> #ok | #err(ZirError) {
         } else {
           // Verify every input references an earlier node in topological order.
           bad_inp = loop i {
-            initial .found = -1;
-            while i < nd.inputs.len && found < 0;
+            initial .found: #none | #some(int) = #none;
+            while i < nd.inputs.len && match found { #none -> true, #some(_) -> false };
             inp = nd.inputs[i] else #outOfBounds -> 0;
             if inp < 0 || inp >= n_idx {
-              found' = inp;
+              found' = #some(inp);
             };
           }.found;
-          if bad_inp >= 0 {
-            nfailed' = true;
-            nerr' = #nonTopologicalInput(r_idx, n_idx, bad_inp);
+          (nfailed', nerr') = match bad_inp {
+            #none -> (nfailed, nerr),
+            #some(bi) -> (true, #nonTopologicalInput(r_idx, n_idx, bi)),
           };
         };
       };
@@ -148,12 +148,12 @@ zir_graph_validate(g: ZirGraph) -> #ok | #err(ZirError) {
         err_val' = nres.nerr;
       } else {
         bad_res = match reg.result {
-          #some(rnode) -> if rnode < 0 || rnode >= reg.nodes.len then rnode else -1,
-          #none -> -1,
+          #some(rnode) -> if rnode < 0 || rnode >= reg.nodes.len then #some(rnode) else #none,
+          #none -> #none,
         };
-        if bad_res >= 0 {
-          failed' = true;
-          err_val' = #invalidResult(r_idx, bad_res);
+        (failed', err_val') = match bad_res {
+          #none -> (failed, err_val),
+          #some(br) -> (true, #invalidResult(r_idx, br)),
         };
       };
     };

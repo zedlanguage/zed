@@ -4,8 +4,8 @@
 
 <p align="center">
   <strong>Deterministic, race-free, pause-free dataflow systems &amp; numerical programming</strong><br>
-  <a href="https://zedlang.org/">Playground &amp; Lessons</a> ·
-  <a href="https://zedlang.org/benchmarks.html">Benchmarks</a> ·
+  <a href="https://zedpl.org/">Playground &amp; Lessons</a> ·
+  <a href="https://zedpl.org/benchmarks.html">Benchmarks</a> ·
   <a href="https://github.com/ZedPL/zedc/wiki">Wiki</a> ·
   <a href="design/README.md">Language Spec</a> ·
   <a href="design/ZED_AUTHORING_PROMPT.md">Authoring Prompt</a> ·
@@ -115,11 +115,11 @@ main() -> bool = ad_totals(2.0) == 41.0;
 ## `v0.0.1` Implementation, Targets, & Self-Hosting Status
 
 - **Prebuilt `v0.0.1` Release Binaries (6 Native + WASI):** [`ZedPL/zedc` Releases](https://github.com/ZedPL/zedc/releases) publishes 7 self-tested distribution artifacts (`zedc-x86_64-linux`, `zedc-aarch64-linux`, `zedc-x86_64-macos`, `zedc-aarch64-macos`, `zedc-x86_64-windows.exe`, `zedc-aarch64-windows.exe`, and universal portable `zedc-wasm32-wasi.wasm`) plus `SHA256SUMS.txt`. See [`docs/RELEASE_NOTES_v0.0.1.md`](docs/RELEASE_NOTES_v0.0.1.md) and [`docs/BOOTSTRAPPING.md`](docs/BOOTSTRAPPING.md).
-- **Self-Hosting & Wheeler-DDC Fixpoint:** The pure-Zed self-hosting compiler (`zed/selfhost/`, `zed/backend/`, and `zed/bootstrap_full/`) is verified at a hermetic, bit-identical `stage1 -> stage2 == stage3` fixpoint (`env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0`, validated with Wheeler Diverse Double-Compiling) alongside a **15-part, 94-module pure-Zed verification suite** plus a **9-module benchmark suite** (103 modules total: `zed/tests/selfhost_suite*` and `zed/tests/selfhost_bench_suite`, `PortCaps = []`). The Rust bootstrap compiler (`crates/`, `stage0`) remains preserved at `rust-bootstrap-v0.1` and active on `main` per [`BOOTSTRAP.md`](BOOTSTRAP.md) §7; the active backlog lives in [`docs/TODO.md`](docs/TODO.md).
+- **Self-Hosting & Wheeler-DDC Fixpoint:** The pure-Zed self-hosting compiler (`zed/selfhost/`, `zed/backend/`, and `zed/bootstrap_full/`) is verified at a hermetic, bit-identical `stage1 -> stage2 == stage3` fixpoint (`env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0`, validated with Wheeler Diverse Double-Compiling) alongside a **15-part, 95-module pure-Zed verification suite** plus a **15-module benchmark suite** (110 modules total: `zed/tests/selfhost_suite*` and `zed/tests/selfhost_bench_suite`, `PortCaps = []`). The Rust bootstrap compiler (`crates/`, `stage0`) remains preserved at `rust-bootstrap-v0.1` and active on `main` per [`BOOTSTRAP.md`](BOOTSTRAP.md) §7; the active backlog lives in [`docs/TODO.md`](docs/TODO.md).
 - **4-Way Differential Oracle & Lean 4 Soundness:** Across 22 modular Rust bootstrap crates in a strictly acyclic DAG (Layers 0–4 compiler/runtime + Layer 5 tooling; [`RUST_STANDARDS.md`](RUST_STANDARDS.md)), all 31/31 falsification corpus programs pass 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == standalone stripped AOT ELF < 1 MB`, `0` leaked compiler symbols, `0` host RPATHs, `live_objects() == 0`), `O(n log n)` hardware-PMU scaling (`zed-benchkit`), and **`374` Lean 4 (`--trust=0`) verified proof-kernel soundness theorems** (`186` `#print axioms` guards, `0` `sorry`/`admit`; [`verify/lean/ZedVerify.lean`](verify/lean/ZedVerify.lean)).
-- **Authoring Specification & Prompt:** The complete 7-part, 34-chapter language specification lives in [`design/README.md`](design/README.md), paired with the dense, copy-paste-ready authoring reference in **[`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md)** (also embedded verbatim in `zedc skill --full`).
+- **Authoring Specification & Prompt:** The complete 7-part, 35-chapter language specification lives in [`design/README.md`](design/README.md), paired with the dense, copy-paste-ready authoring reference in **[`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md)** (also embedded verbatim in `zedc skill --full`).
 - **Active vs. Planned Targets:** Active (`release`) targets cover all **7 zero-external-SDK distribution targets** (`{linux, macos, windows} x {x86_64, aarch64}` + `wasm32-wasip1` / `wasm32-wasi` via built-in pure-Zed linkers in `zed/backend/link/`), **`cpu`** (`cranelift` + `pthreads` multicore work-stealing, `--backend pure-zed`, and $`\mathbf{S}_0`$ runtime pruning via `--single-core`, `--no-threads`, and `--freestanding`), **`wasm`** (`wami`, `--wasi` / `--standalone`), **`gpu`** (`mlir-llvm` with `--gpu-backend cuda|spirv` for CUDA PTX & Vulkan SPIR-V), **`c-library`** (`--c-library`), and **`--backend mlir-llvm`**. Targets **`mcu`**, **`hdl`**, and **`cluster`** remain planned (failing closed via `TargetBlocker`).
-- **`zedc` CLI Surface:** Supports `check`, `run` (including binary `readBytes`/`writeBytes`), `build`, `test` (`--no-cache`, `--distrust`, `--hostile`, `--fault-all`, `--mutate`, `--replay-only`, `--bench`), `bench` (`--require-pmu`), `fmt` (`110`-col `CanonFmt(DotAssign)`), `doc` (`--out`, `--test`, `--strict-links`), `explain --json` (`387`-code offline catalog), `skill --full`, `skills`, `spec --json`, `context --budget`, `check-exe`, `diff --json --dry-run` (`capability_escalation`), `query` (`--holes --json`, `--type`, `--refs`, `--calls`, `--by-hash`, `--duplicates`), `view`, `edit`, `dev`, `rewrite`, `targets`, `inspect`, `mem`, `size`, `cover`, `ports`, `proof`, `abi`, `lsp`, `mcp`, `repl` (lexically hardened `MultiLineBuffer`), `live-debug`, `merge-driver`, `replay`, `pin`, `kernel`, and `info`.
+- **`zedc` CLI Surface:** Supports `check`, `run` (including binary `readBytes`/`writeBytes`), `build`, `test` (`--no-cache`, `--distrust`, `--hostile`, `--fault-all`, `--mutate`, `--replay-only`, `--bench`), `bench` (`--require-pmu`), `fmt` (`110`-col `CanonFmt(DotAssign)`), `doc` (`--out`, `--test`, `--strict-links`), `explain --json` (`387`-code offline catalog), `skill --full`, `skills`, `spec --json`, `context --budget`, `check-exe`, `diff --json --dry-run` (`capability_escalation`), `query` (`--holes --json`, `--type`, `--refs`, `--calls`, `--by-hash`, `--duplicates`), `view`, `edit`, `dev`, `rewrite`, `targets`, `inspect`, `mem`, `size`, `cover`, `ports`, `proof`, `abi`, `lsp`, `mcp`, `repl` (lexically hardened `MultiLineBuffer`), `live-debug`, `merge-driver`, `replay`, `trace`, `pin`, `kernel`, and `info`.
 
 ---
 
@@ -174,12 +174,12 @@ cargo run -p zedc -- info
 3. **[Zed Features](docs/wiki/Zed-Features.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Zed-Features)) — Inverted-pyramid catalog of Zed's language, zero-RAM cross-function fusion, verification (`374` Lean 4 theorems), numeric, and 5-layer performance capabilities.
 4. **[Partial Evaluation](docs/wiki/Partial-Evaluation.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Partial-Evaluation)) — Concrete before/after guide unifying static/dynamic checking, `mix` staging, Futamura projections, `TargetSpec` runtime collapse (`< 1 MB` / `536 B`), units, and ML compiler-pushdown.
 5. **[Motivations and Design Philosophy Behind Zed](docs/wiki/Motivations-and-Design-Philosophy-Behind-Zed.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed)) — Architectural walkthrough of design goals `G1`–`G10`, Three-Tier Acyclic DDGs, `PerceusResource`, set-theoretic refinement types, EOP without monads, and CWE/CVE elimination.
-6. **[Bootstrapping](docs/wiki/Bootstrapping.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Bootstrapping)) — Reproducible `v0.0.1` self-rebuild (6 native targets + `wasm32-wasip1`), 7-target cross-compilation, 103-module pure-Zed verification, and from-scratch `rust-bootstrap-v0.1` Wheeler-DDC fixpoint proof.
+6. **[Bootstrapping](docs/wiki/Bootstrapping.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Bootstrapping)) — Reproducible `v0.0.1` self-rebuild (6 native targets + `wasm32-wasip1`), 7-target cross-compilation, 110-module pure-Zed verification, and from-scratch `rust-bootstrap-v0.1` Wheeler-DDC fixpoint proof.
 
 ### Companion Websites & `ZedPL/*` Repositories
 
-- **[zedlang.org](https://zedlang.org/)** — Interactive browser playground featuring an **8-lesson simplest-to-most-complex showcase with live symbol hover inspector and `"Show values"` toggle**, plus 26 runnable lessons and 12 visualizers
-- **[zedlang.org/benchmarks.html](https://zedlang.org/benchmarks.html)** — Cross-language performance & scaling results
+- **[zedpl.org](https://zedpl.org/)** — Interactive browser playground featuring an **8-lesson simplest-to-most-complex showcase with live symbol hover inspector and `"Show values"` toggle**, plus 26 runnable lessons and 12 visualizers
+- **[zedpl.org/benchmarks.html](https://zedpl.org/benchmarks.html)** — Cross-language performance & scaling results
 - **[`ZedPL/zedc`](https://github.com/ZedPL/zedc)** — Zed compiler, self-hosted pure-Zed backend/linkers, Lean 4 proofs, and runtime
 - **[`ZedPL/libzed`](https://github.com/ZedPL/libzed)** — 8-domain pure-Zed standard library (`core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, `vfs`)
 - **[`ZedPL/zed-benchmarks`](https://github.com/ZedPL/zed-benchmarks)** — Reproducible cross-language benchmark suite
@@ -190,15 +190,15 @@ cargo run -p zedc -- info
 ## Repository Layout
 
 - [`crates/`](crates/) — 22 modular Rust bootstrap crates in a strictly acyclic DAG (Layers 0–4 compiler/runtime + Layer 5 tooling; see [`design/06-tooling-and-architecture/03-compiler-architecture.md`](design/06-tooling-and-architecture/03-compiler-architecture.md))
-- [`design/`](design/README.md) — complete 7-part, 34-chapter language specification, compiler architecture, and authoring prompt ([`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md))
+- [`design/`](design/README.md) — complete 7-part, 35-chapter language specification, compiler architecture, and authoring prompt ([`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md))
 - [`docs/`](docs/) — roadmap and backlog ([`docs/TODO.md`](docs/TODO.md)), bootstrapping guide ([`docs/BOOTSTRAPPING.md`](docs/BOOTSTRAPPING.md)), `v0.0.1` release notes ([`docs/RELEASE_NOTES_v0.0.1.md`](docs/RELEASE_NOTES_v0.0.1.md)), synchronized wiki guides ([`docs/wiki/`](docs/wiki/Home.md)), interactive playground & 8-lesson showcase site ([`docs/site/`](docs/site/)), and artwork ([`docs/assets/banner.svg`](docs/assets/banner.svg))
 - [`verify/lean/`](verify/lean/) — `374` machine-checked Lean 4 (`--trust=0`) kernel soundness theorems (`186` `#print axioms` guards, `0` `sorry`/`admit`) for `zed-verify` certificate verification ([`verify/lean/ZedVerify.lean`](verify/lean/ZedVerify.lean))
 - [`zed/grammar/`](zed/grammar/) — PEG lexical, surface syntax, and notation grammars
 - [`zed/prelude/`](zed/prelude/) — standard Zed prelude (`core.zed`, `math.zed`, `text.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`), embedded at compile time
-- [`zed/corpus/`](zed/corpus/) — 31 end-to-end reference Zed programs, input/output fixtures, and standalone Rust reference oracle (`zed/corpus/ref/`)
+- [`zed/corpus/`](zed/corpus/) — 39 end-to-end reference Zed programs (25 top-level; 31 falsification corpus entries), input/output fixtures, and standalone Rust reference oracle (`zed/corpus/ref/`)
 - [`zed/lib/`](zed/lib/) — pure-Zed protocol, OS/ISA (`zed/lib/arch/`), and flagship library modules, including declarative TCP/IP + HTTP/1.1–3 / gRPC / WebSocket / `HttpArena` (`zed/lib/net/`) and deterministic ML reference libraries (`zed/lib/ml/{llama,torch,jax}/`)
 - [`zed/selfhost/`](zed/selfhost/) & [`zed/backend/`](zed/backend/) — pure-Zed self-hosting compiler, native/Wasm/GPU emitters, and 7-target zero-external-SDK pure-Zed linkers (`zed/backend/link/`)
-- [`zed/tests/`](zed/tests/) — 15-part pure-Zed selfhost verification suite (`zed/tests/selfhost_suite*`, 94 modules), 9-module selfhost benchmark suite (`zed/tests/selfhost_bench_suite`), and diagnostic/domain regression suites
+- [`zed/tests/`](zed/tests/) — 15-part pure-Zed selfhost verification suite (`zed/tests/selfhost_suite*`, 95 modules), 15-module selfhost benchmark suite (`zed/tests/selfhost_bench_suite`), and diagnostic/domain regression suites
 
 ---
 
@@ -209,5 +209,5 @@ Licensed under the [MIT License](LICENSE).
 ## Naming Style Guide
 
 - **The name of this language is Zed, not ZedLang.** Please refer to this language simply as "Zed".
-- "ZedPL" should be used where necessary to differentiate the Zed programming language from any other Zeds (yes, we're aware).
-- "ZedLang" is used in the official X/Twitter handle ([@ZedLang](https://twitter.com/ZedLang)) and domain ([zedlang.org](https://zedlang.org/)) only because `@zedpl` / `zedpl` handles were already taken.
+- "ZedPL" should be used where necessary to differentiate the Zed programming language from any other Zeds (yes, we're aware); the official domain is [zedpl.org](https://zedpl.org/) and the GitHub org is [ZedPL](https://github.com/ZedPL).
+- "ZedLang" is used only in the official X/Twitter handle ([@ZedLang](https://twitter.com/ZedLang)) because `@zedpl` was already taken.

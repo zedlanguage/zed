@@ -307,7 +307,8 @@ main() -> (int, int, bool, int, int, int) {
     && prim_aliases_slot(#keypathOriginShow, 0)
     && match prim_op_arity(#dbspApply) { #exact(4) -> true, _ -> false }
     && match prim_op_arity(#rtCompile) { #atLeast(4) -> true, _ -> false }
-    && match prim_from_ext_tag(123) { #none -> true, _ -> false };
+    && match prim_from_ext_tag(123) { #castFloatFormat -> true, _ -> false }
+    && match prim_from_ext_tag(124) { #none -> true, _ -> false };
 
   m_v2p = match cpu_tier_from_name("v2+", #x86_64) { #err(_) -> -1, t -> t.req_mask };
   m_v3p = match cpu_tier_from_name("v3+", #x86_64) { #err(_) -> -1, t -> t.req_mask };

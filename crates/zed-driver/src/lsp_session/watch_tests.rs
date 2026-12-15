@@ -120,6 +120,58 @@ main() -> int = 0;
 }
 
 #[test]
+fn legacy_and_dot_assign_watch_probes_bound_infinite_loops_and_reject_foreign_calls() {
+    let mut cache = BTreeMap::new();
+    let hash_loop = Digest::from_bytes([13u8; 32]);
+    let loop_src = r#"
+loop_forever(n: int) -> int = loop_forever(n + 1);
+
+//> loop_forever(0)
+main() -> int = 0;
+"#;
+    let hash_ffi = Digest::from_bytes([14u8; 32]);
+    let ffi_src = r#"
+@foreign("c", "labs")
+c_labs: (i64) -> i64;
+
+call_foreign(x: i64) -> i64 = c_labs(x);
+pure_ok(n: int) -> int = n + 7;
+
+//> c_labs(-5)
+//> call_foreign(-9)
+//> pure_ok(35)
+main() -> int = 0;
+"#;
+    for mode in [SyntaxMode::Legacy, SyntaxMode::DotAssign] {
+        let loop_res = eval_pure_watch_probes(loop_src, hash_loop, &mut cache, mode);
+        assert_eq!(loop_res.len(), 1);
+        assert!(
+            matches!(&loop_res[0].status, WatchProbeStatus::EvalError { .. }),
+            "infinite loop in {mode:?} must terminate with EvalError, got {:?}",
+            loop_res[0].status
+        );
+
+        let res = eval_pure_watch_probes(ffi_src, hash_ffi, &mut cache, mode);
+        assert_eq!(res.len(), 3);
+        assert!(
+            matches!(&res[0].status, WatchProbeStatus::RejectedImpure { .. }),
+            "direct @foreign call in {mode:?} must fail closed, got {:?}",
+            res[0].status
+        );
+        assert!(
+            matches!(&res[1].status, WatchProbeStatus::RejectedImpure { .. }),
+            "transitive @foreign call in {mode:?} must fail closed, got {:?}",
+            res[1].status
+        );
+        assert!(
+            matches!(&res[2].status, WatchProbeStatus::Ok { surface, .. } if surface == "42"),
+            "pure probe in unreached @foreign unit must succeed in {mode:?}, got {:?}",
+            res[2].status
+        );
+    }
+}
+
+#[test]
 fn strip_main_preserves_decls_after_block_bodied_main_with_strings_and_comments() {
     let mut cache = BTreeMap::new();
     let hash = Digest::from_bytes([11u8; 32]);
@@ -167,7 +219,12 @@ fn comment_only_edit_preserves_unit_image_hot_patch_epochs() {
 
     // 2. Comment/whitespace-only edit shifts line numbers without changing atom hashes:
     //    must preserve `hot_patch_count == 1` and `f.epoch == 2` while refreshing `line`.
-    let v3 = "// leading comment\n\nf(x: int) -> int = x * 3 + 2;\ng(x: int) -> int = x * 2;\nmain(n: int) -> int = f(n) + g(n);\n";
+    let v3 = concat!(
+        "// leading comment\n\n",
+        "f(x: int) -> int = x * 3 + 2;\n",
+        "g(x: int) -> int = x * 2;\n",
+        "main(n: int) -> int = f(n) + g(n);\n",
+    );
     let r3 = sess.apply_unit_edit(uri, v3).expect("comment edit");
     assert!(r3.unit_patch.is_none());
     let img_after_comment = sess.units[0].unit_image.as_ref().expect("img");
@@ -181,21 +238,38 @@ fn comment_only_edit_preserves_unit_image_hot_patch_epochs() {
     assert_eq!(f_atom.line, 3);
 
     // 3. Negative controls: renamed atom, added atom, and multi-function edit replace image cleanly.
-    let v3_rename = "// leading comment\n\nf(x: int) -> int = x * 3 + 2;\nh(x: int) -> int = x * 2;\nmain(n: int) -> int = f(n) + h(n);\n";
+    let v3_rename = concat!(
+        "// leading comment\n\n",
+        "f(x: int) -> int = x * 3 + 2;\n",
+        "h(x: int) -> int = x * 2;\n",
+        "main(n: int) -> int = f(n) + h(n);\n",
+    );
     assert!(
         sess.apply_unit_edit(uri, v3_rename)
             .expect("rename")
             .unit_patch
             .is_none()
     );
-    let v3_add = "// leading comment\n\nf(x: int) -> int = x * 3 + 2;\ng(x: int) -> int = x * 2;\nk(x: int) -> int = x;\nmain(n: int) -> int = f(n) + g(n) + k(n);\n";
+    let v3_add = concat!(
+        "// leading comment\n\n",
+        "f(x: int) -> int = x * 3 + 2;\n",
+        "g(x: int) -> int = x * 2;\n",
+        "k(x: int) -> int = x;\n",
+        "main(n: int) -> int = f(n) + g(n) + k(n);\n",
+    );
     assert!(
         sess.apply_unit_edit(uri, v3_add)
             .expect("add")
             .unit_patch
             .is_none()
     );
-    let v4 = "// leading comment\n\nf(x: int) -> int = x * 3 + x + 2;\ng(x: int) -> int = x * 2 + x + 1;\nk(x: int) -> int = x;\nmain(n: int) -> int = f(n) + g(n) + k(n);\n";
+    let v4 = concat!(
+        "// leading comment\n\n",
+        "f(x: int) -> int = x * 3 + x + 2;\n",
+        "g(x: int) -> int = x * 2 + x + 1;\n",
+        "k(x: int) -> int = x;\n",
+        "main(n: int) -> int = f(n) + g(n) + k(n);\n",
+    );
     let r4 = sess.apply_unit_edit(uri, v4).expect("multi edit");
     assert!(r4.unit_patch.is_none());
     assert_eq!(

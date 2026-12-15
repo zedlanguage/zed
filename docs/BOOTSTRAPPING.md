@@ -4,7 +4,7 @@ This guide documents how to independently reproduce the self-hosted Zed compiler
 
 - **Repository:** <https://github.com/ZedPL/zedc>
 - **Standard Library:** <https://github.com/ZedPL/libzed>
-- **Documentation & Live Playground:** <https://zedlang.org/>
+- **Documentation & Live Playground:** <https://zedpl.org/>
 
 ---
 

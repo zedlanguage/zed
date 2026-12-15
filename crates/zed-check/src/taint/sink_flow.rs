@@ -294,6 +294,7 @@ impl TaintBuilder<'_> {
                     }
                 }
             }
+            Expr::Remap(r) => self.seed_remap_pat_flow_binds(r, owner_nid),
             _ => {}
         }
     }

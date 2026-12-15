@@ -10,10 +10,9 @@
 use std::ptr::NonNull;
 
 use crate::heap::{ObjTag, RcHeader, RtError, RtHeap};
-use crate::map_fast_hash::sort_kv_checked;
+use crate::map_fast_hash::{select_kth_kv_checked, sort_kv_checked};
 use crate::word::Word;
 
-pub use crate::map_fast_hash::FlatMapSlot;
 pub(crate) use crate::map_fast_hash::read_flat_map_child_word;
 
 #[inline]
@@ -154,9 +153,9 @@ impl RtHeap {
         cap: usize,
         key: Word,
         hash: u64,
-    ) -> Option<usize> {
+    ) -> Result<Option<usize>, RtError> {
         if cap == 0 {
-            return None;
+            return Ok(None);
         }
         let slots = self.flat_map_slots_raw(ptr, cap);
         let mask = cap - 1;
@@ -165,10 +164,10 @@ impl RtHeap {
         loop {
             let slot = slots[idx];
             if slot.hash == 0 || dist > probe_dist(idx, slot.hash, mask) {
-                return None;
+                return Ok(None);
             }
-            if slot.hash == hash && self.keys_equal_fast(key, slot.key).unwrap_or(false) {
-                return Some(idx);
+            if slot.hash == hash && self.keys_equal_fast(key, slot.key)? {
+                return Ok(Some(idx));
             }
             idx = (idx + 1) & mask;
             dist += 1;
@@ -182,7 +181,7 @@ impl RtHeap {
         if len == 0 {
             return Ok(None);
         }
-        let Some(idx) = self.flat_map_probe_index(ptr, cap as usize, key, hash) else {
+        let Some(idx) = self.flat_map_probe_index(ptr, cap as usize, key, hash)? else {
             return Ok(None);
         };
         Ok(Some(self.flat_map_slots_raw(ptr, cap as usize)[idx].val))
@@ -210,7 +209,15 @@ impl RtHeap {
         if !self.is_unique_ptr(ptr) {
             return self.flat_map_insert_shared(old, key, val);
         }
-        if let Some(found) = self.flat_map_probe_index(ptr, cap as usize, key, hash) {
+        let probed = match self.flat_map_probe_index(ptr, cap as usize, key, hash) {
+            Ok(p) => p,
+            Err(err) => {
+                self.release_live(key);
+                self.release_live(val);
+                return Err(err);
+            }
+        };
+        if let Some(found) = probed {
             let old_val = {
                 let slots = self.flat_map_slots_mut_raw(ptr, cap as usize);
                 let prev = slots[found].val;
@@ -322,7 +329,7 @@ impl RtHeap {
         if len == 0 {
             return Ok((old, None));
         }
-        let Some(found) = self.flat_map_probe_index(ptr, cap as usize, key, hash) else {
+        let Some(found) = self.flat_map_probe_index(ptr, cap as usize, key, hash)? else {
             return Ok((old, None));
         };
         if !self.is_unique_ptr(ptr) {
@@ -407,12 +414,22 @@ impl RtHeap {
     }
 
     pub(crate) fn flat_map_kth_inner(&self, map: Word, rank: u64) -> Result<(Word, Word), RtError> {
-        let entries = self.flat_map_entries_sorted_inner(map)?;
+        let (ptr, len, cap) = self.flat_map_header(map)?;
+        let total = len as usize;
         let idx = usize::try_from(rank).unwrap_or(usize::MAX);
-        entries.get(idx).copied().ok_or(RtError::OutOfBounds {
-            index: idx,
-            len: entries.len(),
-        })
+        if idx >= total {
+            return Err(RtError::OutOfBounds {
+                index: idx,
+                len: total,
+            });
+        }
+        let mut entries = Vec::with_capacity(total);
+        for slot in self.flat_map_slots_raw(ptr, cap as usize) {
+            if slot.hash != 0 {
+                entries.push((slot.key, slot.val));
+            }
+        }
+        select_kth_kv_checked(self, &mut entries, idx)
     }
 
     /// Returns `true` iff `word` is a live [`ObjTag::FlatMap`].
@@ -449,39 +466,13 @@ impl RtHeap {
     }
 }
 
-/// Byte size of one inline [`FlatMapSlot`] entry (`40` bytes).
-pub const FLAT_MAP_SLOT_SIZE: usize = std::mem::size_of::<FlatMapSlot>();
-/// Byte offset of `FlatMapSlot::hash` (`0`).
-pub const FLAT_MAP_SLOT_HASH_OFF: usize = std::mem::offset_of!(FlatMapSlot, hash);
-/// Byte offset of `FlatMapSlot::key` (`8`).
-pub const FLAT_MAP_SLOT_KEY_OFF: usize = std::mem::offset_of!(FlatMapSlot, key);
-/// Byte offset of `FlatMapSlot::val` (`24`).
-pub const FLAT_MAP_SLOT_VAL_OFF: usize = std::mem::offset_of!(FlatMapSlot, val);
-/// Byte offset of `RcHeader::len` (`12`) inside an [`ObjTag::FlatMap`] object.
-pub const FLAT_MAP_HDR_LEN_OFF: usize = std::mem::offset_of!(RcHeader, len);
-/// Byte offset of `RcHeader::cap` (`16`) inside an [`ObjTag::FlatMap`] object.
-pub const FLAT_MAP_HDR_CAP_OFF: usize = std::mem::offset_of!(RcHeader, cap);
-/// Byte offset of the first [`FlatMapSlot`] after [`RcHeader`] (`24`).
-pub const FLAT_MAP_SLOTS_OFF: usize = std::mem::size_of::<RcHeader>();
-/// Canonical 64-bit hash seed for `Int` keys (matches `map_fast_hash::H_INT`).
-pub const FLAT_MAP_H_INT: u64 = 0xa409_3822_299f_31d0;
-/// Canonical 64-bit hash seed for `SmallString`/`Rope` keys (matches `map_fast_hash::H_STR`).
-pub const FLAT_MAP_H_STR: u64 = 0xbe54_66cf_34e9_0c6c;
-/// Canonical 64-bit multiplicative mixer constant (matches `map_fast_hash::H_MUL`).
-pub const FLAT_MAP_H_MUL: u64 = 0x9e37_79b9_7f4a_7c15;
-/// Canonical 64-bit FNV-1a prime for byte streaming (matches `map_fast_hash`).
-pub const FLAT_MAP_FNV_PRIME: u64 = 0x0100_0000_01b3;
-/// Canonical SplitMix64 finalizer constants (matches `map_fast_hash::mix64`).
-pub const FLAT_MAP_MIX1: u64 = 0xbf58_476d_1ce4_e5b9;
-/// Second SplitMix64 finalizer multiplier.
-pub const FLAT_MAP_MIX2: u64 = 0x94d0_49bb_1331_11eb;
-
-const _: () = {
-    assert!(FLAT_MAP_SLOT_SIZE == 40);
-    assert!(FLAT_MAP_SLOT_HASH_OFF == 0);
-    assert!(FLAT_MAP_SLOT_KEY_OFF == 8);
-    assert!(FLAT_MAP_SLOT_VAL_OFF == 24);
-    assert!(FLAT_MAP_HDR_LEN_OFF == 12);
-    assert!(FLAT_MAP_HDR_CAP_OFF == 16);
-    assert!(FLAT_MAP_SLOTS_OFF == 24);
+pub use crate::map_fast_hash::{
+    FLAT_MAP_FNV_PRIME, FLAT_MAP_H_INT, FLAT_MAP_H_MUL, FLAT_MAP_H_STR, FLAT_MAP_HDR_CAP_OFF,
+    FLAT_MAP_HDR_LEN_OFF, FLAT_MAP_MIX1, FLAT_MAP_MIX2, FLAT_MAP_SLOT_HASH_OFF,
+    FLAT_MAP_SLOT_KEY_OFF, FLAT_MAP_SLOT_SIZE, FLAT_MAP_SLOT_VAL_OFF, FLAT_MAP_SLOTS_OFF,
+    FlatMapSlot,
 };
+
+#[cfg(test)]
+#[path = "map_fast_tests.rs"]
+mod tests;

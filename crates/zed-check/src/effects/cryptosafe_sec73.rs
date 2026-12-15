@@ -23,18 +23,14 @@ use zed_intern::Interner;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
 use zed_syntax::ast::{
-    AstArena, BinOp, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, Stmt, UnaryOp,
+    Annotation, AstArena, BinOp, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, Stmt, UnaryOp,
 };
 use zed_types::TypeNode;
 
 use crate::env::TypeEnv;
 
-use super::super::cryptosafe_bind::annots_have_name;
-use super::leak::E_CRYPTOSAFE_SECRET_LOOP;
-use super::{
-    CryptoCtx, CryptoScan, collect_cryptosafe_and_secrets, expr_depends_on_secret,
-    propagate_secret_defs,
-};
+use super::leak::{E_CRYPTOSAFE_SECRET_LOOP, expr_secret_mask};
+use super::{CryptoCtx, CryptoScan, collect_cryptosafe_and_secrets, propagate_secret_defs};
 
 /// Permanent diagnostic code for non-DIT division/modulo/exponentiation on secrets.
 pub const E_CRYPTOSAFE_SECRET_DIV: &str = "E_CRYPTOSAFE_SECRET_DIV";
@@ -71,7 +67,7 @@ pub(in super::super) fn check_cryptosafe_sec73(
         if scan.cryptosafe_exprs.is_empty() {
             return;
         }
-        propagate_secret_defs(ast, resolved, &mut scan);
+        propagate_secret_defs(&ctx, &ctx.env.effects.dead_branches, &mut scan);
         let foreign_defs = collect_non_cs_foreign_defs(ast, resolved, interner);
         scan_sec73_violations(&ctx, &scan, &foreign_defs)
     };
@@ -80,6 +76,12 @@ pub(in super::super) fn check_cryptosafe_sec73(
             "`@cryptosafe` forbids variable-time or secret-dependent operations (`design/04-04 §7.3`)",
         ));
     }
+}
+
+fn annots_have_name(annots: &[Annotation], interner: &Interner, name: &str) -> bool {
+    annots
+        .iter()
+        .any(|a| interner.resolve(a.name) == Some(name))
 }
 
 fn collect_non_cs_foreign_defs(
@@ -128,15 +130,26 @@ fn expr_is_float(env: &TypeEnv, eid: ExprId) -> bool {
     matches!(env.arena.get(ty), Some(TypeNode::Float(_)))
 }
 
+fn expr_depends_on_secret(
+    ctx: &CryptoCtx<'_>,
+    scan: &CryptoScan,
+    eid: ExprId,
+    cs_mask: u64,
+    memo: &mut DenseMap<u32, u64>,
+) -> bool {
+    (expr_secret_mask(ctx.ast, ctx.resolved, scan, eid, memo) & cs_mask) != 0
+}
+
 fn any_arg_secret(
     ctx: &CryptoCtx<'_>,
     scan: &CryptoScan,
     args: &[CallArg],
-    memo: &mut DenseMap<u32, bool>,
+    cs_mask: u64,
+    memo: &mut DenseMap<u32, u64>,
 ) -> bool {
     args.iter().any(|a| {
         a.value
-            .is_some_and(|v| expr_depends_on_secret(ctx.ast, ctx.resolved, scan, v, memo))
+            .is_some_and(|v| expr_depends_on_secret(ctx, scan, v, cs_mask, memo))
     })
 }
 
@@ -146,17 +159,22 @@ fn scan_sec73_violations(
     foreign_defs: &FastHashSet<DefId>,
 ) -> Vec<(&'static str, Span, &'static str)> {
     let dead = &ctx.env.effects.dead_branches;
-    let mut memo: DenseMap<u32, bool> = DenseMap::new();
+    let mut memo: DenseMap<u32, u64> = DenseMap::new();
     let mut out = Vec::new();
     for raw in 0..ctx.ast.expr_count() {
         let eid = ExprId(raw as u32);
-        if !scan.cryptosafe_exprs.contains(&eid) || dead.is_branch_dead(eid) {
+        let Some(&cs_mask) = scan.cryptosafe_exprs.get(&eid) else {
+            continue;
+        };
+        if cs_mask == 0 || dead.is_branch_dead(eid) {
             continue;
         }
         let span = ctx.ast.expr_span(eid).unwrap_or_else(Span::synthetic);
         match ctx.ast.expr(eid) {
             Some(Expr::Binary { op, lhs, rhs }) => {
-                check_binary_sec73(ctx, scan, *op, *lhs, *rhs, span, &mut memo, &mut out);
+                check_binary_sec73(
+                    ctx, scan, *op, *lhs, *rhs, cs_mask, span, &mut memo, &mut out,
+                );
             }
             Some(Expr::Call { callee, args }) => {
                 check_call_sec73(
@@ -165,6 +183,7 @@ fn scan_sec73_violations(
                     foreign_defs,
                     *callee,
                     args,
+                    cs_mask,
                     span,
                     &mut memo,
                     &mut out,
@@ -172,14 +191,16 @@ fn scan_sec73_violations(
             }
             Some(Expr::MethodCall { method, args, .. }) => {
                 let name = ctx.interner.resolve(*method).unwrap_or("");
-                if PORT_METHOD_NAMES.contains(&name) && any_arg_secret(ctx, scan, args, &mut memo) {
+                if PORT_METHOD_NAMES.contains(&name)
+                    && any_arg_secret(ctx, scan, args, cs_mask, &mut memo)
+                {
                     out.push((
                         E_CRYPTOSAFE_SECRET_PORT,
                         span,
                         "secret argument in port operation inside `@cryptosafe`",
                     ));
                 } else if ALLOC_KEY_METHODS.contains(&name)
-                    && any_arg_secret(ctx, scan, args, &mut memo)
+                    && any_arg_secret(ctx, scan, args, cs_mask, &mut memo)
                 {
                     out.push((
                         E_CRYPTOSAFE_SECRET_ALLOC,
@@ -193,11 +214,10 @@ fn scan_sec73_violations(
                     // Fixed-length array literals (`[s1, s2]`) have a public compile-time trip
                     // count even when their element expressions carry `#secret` taint.
                     !matches!(ctx.ast.expr(g.iter), Some(Expr::Array(_)))
-                        && expr_depends_on_secret(ctx.ast, ctx.resolved, scan, g.iter, &mut memo)
+                        && expr_depends_on_secret(ctx, scan, g.iter, cs_mask, &mut memo)
                 });
-                let guard_sec = guard.is_some_and(|g| {
-                    expr_depends_on_secret(ctx.ast, ctx.resolved, scan, g, &mut memo)
-                });
+                let guard_sec =
+                    guard.is_some_and(|g| expr_depends_on_secret(ctx, scan, g, cs_mask, &mut memo));
                 if gen_sec || guard_sec {
                     out.push((
                         E_CRYPTOSAFE_SECRET_LOOP,
@@ -207,9 +227,9 @@ fn scan_sec73_violations(
                 }
             }
             Some(Expr::Display(DisplayExpr::Set(items)))
-                if items.iter().any(|&it| {
-                    expr_depends_on_secret(ctx.ast, ctx.resolved, scan, it, &mut memo)
-                }) =>
+                if items
+                    .iter()
+                    .any(|&it| expr_depends_on_secret(ctx, scan, it, cs_mask, &mut memo)) =>
             {
                 out.push((
                     E_CRYPTOSAFE_SECRET_ALLOC,
@@ -218,9 +238,9 @@ fn scan_sec73_violations(
                 ));
             }
             Some(Expr::Display(DisplayExpr::Map(entries)))
-                if entries.iter().any(|&(k, _)| {
-                    expr_depends_on_secret(ctx.ast, ctx.resolved, scan, k, &mut memo)
-                }) =>
+                if entries
+                    .iter()
+                    .any(|&(k, _)| expr_depends_on_secret(ctx, scan, k, cs_mask, &mut memo)) =>
             {
                 out.push((
                     E_CRYPTOSAFE_SECRET_ALLOC,
@@ -231,7 +251,7 @@ fn scan_sec73_violations(
             Some(Expr::Block { stmts, .. }) => {
                 for &sid in stmts {
                     if let Some(Stmt::Push { value, .. }) = ctx.ast.stmt(sid)
-                        && expr_depends_on_secret(ctx.ast, ctx.resolved, scan, *value, &mut memo)
+                        && expr_depends_on_secret(ctx, scan, *value, cs_mask, &mut memo)
                     {
                         let sp = ctx.ast.stmt_span(sid).unwrap_or(span);
                         out.push((
@@ -258,12 +278,13 @@ fn check_binary_sec73(
     op: BinOp,
     lhs: ExprId,
     rhs: ExprId,
+    cs_mask: u64,
     span: Span,
-    memo: &mut DenseMap<u32, bool>,
+    memo: &mut DenseMap<u32, u64>,
     out: &mut Vec<(&'static str, Span, &'static str)>,
 ) {
-    let lhs_s = expr_depends_on_secret(ctx.ast, ctx.resolved, scan, lhs, memo);
-    let rhs_s = expr_depends_on_secret(ctx.ast, ctx.resolved, scan, rhs, memo);
+    let lhs_s = expr_depends_on_secret(ctx, scan, lhs, cs_mask, memo);
+    let rhs_s = expr_depends_on_secret(ctx, scan, rhs, cs_mask, memo);
     if !lhs_s && !rhs_s {
         return;
     }
@@ -312,11 +333,12 @@ fn check_call_sec73(
     foreign_defs: &FastHashSet<DefId>,
     callee: ExprId,
     args: &[CallArg],
+    cs_mask: u64,
     span: Span,
-    memo: &mut DenseMap<u32, bool>,
+    memo: &mut DenseMap<u32, u64>,
     out: &mut Vec<(&'static str, Span, &'static str)>,
 ) {
-    if !any_arg_secret(ctx, scan, args, memo) {
+    if !any_arg_secret(ctx, scan, args, cs_mask, memo) {
         return;
     }
     if let Some(Expr::Name(sym)) = ctx.ast.expr(callee)

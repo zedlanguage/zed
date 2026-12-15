@@ -17,7 +17,7 @@ local rules_part3_c1() -> [RuleExplain] = [
     #error,
     "A block may either expose record fields via leading `.` (Form 2) or return a bare expression"
       ++ " (Form 3), never both in the same block.",
-    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md \u{00a7}2.1",
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part2.md \u{00a7}2.1",
     "f() { .x = 1; x + 2 }",
     "f() { x = 1; x + 2 }",
     #behaviorPreserving,
@@ -29,7 +29,7 @@ local rules_part3_c1() -> [RuleExplain] = [
     #error,
     "Every reachable Form 2 branch of an `if..else` or `match` must expose the exact same set of "
       ++ "dot-prefixed field names, and a one-armed `if` cannot expose fields.",
-    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md \u{00a7}4.2",
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part3.md \u{00a7}4.2",
     "if c { .a = 1; .b = 2; } else { .a = 3; }",
     "if c { .a = 1; .b = 2; } else { .a = 3; .b = 0; }",
     #behaviorPreserving,
@@ -42,7 +42,7 @@ local rules_part3_c1() -> [RuleExplain] = [
     "Leading `.` exposure is only allowed inside a Form 2 block whose record value is bound or co"
       ++ "nsumed; statement-position blocks, `for` statements, and `return`-diverging blocks cannot ex"
       ++ "port fields.",
-    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md \u{00a7}2.1",
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part2.md \u{00a7}2.1",
     "f() { { .x = 1; }; 0 }",
     "f() { r = { .x = 1; }; r.x }",
     #behaviorPreserving,
@@ -84,7 +84,7 @@ local rules_part3_c2() -> [RuleExplain] = [
     #error,
     "Each reachable control-flow path through a single loop iteration may assign `x' = ...` at mo"
       ++ "st once per loop-carried variable.",
-    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md \u{00a7}3.4",
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part2.md \u{00a7}3.4",
     "loop i { initial .x = 0; while i < 4; x' = x + 1; x' = x + 2; }",
     "loop i { initial .x = 0; while i < 4; x' = x + 2; }",
     #localControlOrFallback,
@@ -272,7 +272,7 @@ local rules_part3_c5() -> [RuleExplain] = [
     #warning,
     "Unwritten loop-carried variables automatically carry forward across iterations; writing `x' "
       ++ "= x;` on an unshadowed loop variable is redundant and can be removed.",
-    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md \u{00a7}3.4",
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part2.md \u{00a7}3.4",
     "loop i { initial .x = 0; while i < 4; if i == 0 { x' = 1; } else { x' = x; }; }",
     "loop i { initial .x = 0; while i < 4; if i == 0 { x' = 1; }; }",
     #behaviorPreserving,
@@ -291,7 +291,7 @@ local rules_part3_c6() -> [RuleExplain] = [
     #warning,
     "A local binding or non-`Empty` expression statement produces a value that has no reachable d"
       ++ "ownstream consumer; expose it with `.`, read it, or discard explicitly with `_ = ...;`.",
-    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md \u{00a7}4.4",
+    "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part3.md \u{00a7}4.4",
     "f(x: int) -> int { tmp = x + 1; x }",
     "f(x: int) -> int { _ = x + 1; x }",
     #behaviorPreserving,

@@ -67,6 +67,7 @@ import check.s4_core.util.{get_int_or};
 import check.s4_core.zir_step_types.{
   CallFinishKind,
   CollStep,
+  DiscardGuardStep,
   ElseBuildState,
   FuncMeta,
   MatchBuildState,
@@ -96,6 +97,7 @@ type LowerStep = #enterExpr(ExprId)
   | #finishCall(ExprId, CallFinishKind, int, EdgeFact, Span)
   | #callArgs(ZirCallArgsState)
   | #enterBlock(BlockStmtSlice, ExprId | #none, ExprId | #none, EdgeFact, Span)
+  | #discardGuard(DiscardGuardStep)
   | #execStmt(StmtId)
   | #finishBindStmt([BindTarget], Span)
   | #finishReturnStmt(int, EdgeFact, Span)
@@ -192,21 +194,9 @@ pop_val(vals: [ValueId]) -> ([ValueId], ValueId) = vals.pop() else #empty -> ([]
 
 /// Drains the top [count] `ValueId`s from [vals] in push order (`O(count)`, `RC=1` safe).
 drain_vals(vals: [ValueId], count: int) -> ([ValueId], [ValueId]) {
-  k = min(count, vals.len);
-  popped = loop i {
-    initial .cur = vals;
-    initial .rev: [ValueId] = [];
-    while i < k;
-    (r, v) = pop_val(cur);
-    cur' = r;
-    rev' = rev.push(v);
-  };
-  out = loop i {
-    initial .acc: [ValueId] = [];
-    while i < popped.rev.len;
-    acc' = acc.push(popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> 0);
-  }.acc;
-  (popped.cur, out)
+  n = vals.len;
+  k = min(count, n);
+  (vals.slice(0, n - k), vals.slice(n - k, n))
 }
 
 /// Captures a `ScopeMark` for the current undo-log depths of [ctx].
@@ -283,34 +273,32 @@ zir_create_region(ctx: ZirLowerer, kind: RegionKind, params: [ParamSpec]) -> (
 };
 
 /// Sets the result values yielded by [rid] on [ctx].
-zir_set_region_results(ctx: ZirLowerer, rid: RegionId, results: [ValueId]) -> ZirLowerer {
-  match builder_set_region_results(ctx.builder, rid, results) {
-    #err(ze) -> ctx with { err = #zir(ze) },
-    b1 -> ctx with { builder = b1 },
-  }
-}
+zir_set_region_results(
+  ctx: ZirLowerer,
+  rid: RegionId,
+  results: [ValueId],
+) -> ZirLowerer = match builder_set_region_results(ctx.builder, rid, results) {
+  #err(ze) -> ctx with { err = #zir(ze) },
+  b1 -> ctx with { builder = b1 },
+};
 
 /// Emits a `Const` node into [rid] on [ctx].
 zir_emit_const(ctx: ZirLowerer, rid: RegionId, val: ConstVal, fact: EdgeFact, span: Span) -> (
   ZirLowerer,
   ValueId,
-) {
-  match builder_emit_const(ctx.builder, rid, val, fact, span) {
-    #err(ze) -> (ctx with { err = #zir(ze) }, 0),
-    (b1, _, vid) -> (ctx with { builder = b1 }, vid),
-  }
-}
+) = match builder_emit_const(ctx.builder, rid, val, fact, span) {
+  #err(ze) -> (ctx with { err = #zir(ze) }, 0),
+  (b1, _, vid) -> (ctx with { builder = b1 }, vid),
+};
 
 /// Emits a `Prim` node into [rid] on [ctx].
 zir_emit_prim(ctx: ZirLowerer, rid: RegionId, op: PrimOp, inputs: [ValueId], fact: EdgeFact, span: Span) -> (
   ZirLowerer,
   ValueId,
-) {
-  match builder_emit_prim(ctx.builder, rid, op, inputs, fact, span) {
-    #err(ze) -> (ctx with { err = #zir(ze) }, 0),
-    (b1, _, vid) -> (ctx with { builder = b1 }, vid),
-  }
-}
+) = match builder_emit_prim(ctx.builder, rid, op, inputs, fact, span) {
+  #err(ze) -> (ctx with { err = #zir(ze) }, 0),
+  (b1, _, vid) -> (ctx with { builder = b1 }, vid),
+};
 
 /// Ensures [rid] holds an active linear `ZirType::State(port)` token for [port], minting a zero-cost seed
 /// when absent.
@@ -405,12 +393,10 @@ zir_emit_gamma(
   branches: [RegionId],
   fact: EdgeFact,
   span: Span,
-) -> (ZirLowerer, ValueId) {
-  match builder_emit_gamma(ctx.builder, rid, pred, fwd, branches, [fact], span) {
-    #err(ze) -> (ctx with { err = #zir(ze) }, 0),
-    (b1, _, outs) -> (ctx with { builder = b1 }, get_int_or(outs, 0, 0)),
-  }
-}
+) -> (ZirLowerer, ValueId) = match builder_emit_gamma(ctx.builder, rid, pred, fwd, branches, [fact], span) {
+  #err(ze) -> (ctx with { err = #zir(ze) }, 0),
+  (b1, _, outs) -> (ctx with { builder = b1 }, get_int_or(outs, 0, 0)),
+};
 
 /// Emits a `Lambda` node into [rid] on [ctx].
 zir_emit_lambda(
@@ -421,12 +407,19 @@ zir_emit_lambda(
   captures: [ValueId],
   fact: EdgeFact,
   span: Span,
-) -> (ZirLowerer, ValueId) {
-  match builder_emit_lambda(ctx.builder, rid, body, param_count, 1, captures, fact, span) {
-    #err(ze) -> (ctx with { err = #zir(ze) }, 0),
-    (b1, _, vid) -> (ctx with { builder = b1 }, vid),
-  }
-}
+) -> (ZirLowerer, ValueId) = match builder_emit_lambda(
+  ctx.builder,
+  rid,
+  body,
+  param_count,
+  1,
+  captures,
+  fact,
+  span,
+) {
+  #err(ze) -> (ctx with { err = #zir(ze) }, 0),
+  (b1, _, vid) -> (ctx with { builder = b1 }, vid),
+};
 
 /// Emits a `Theta` node into [rid] on [ctx].
 zir_emit_theta(
@@ -436,12 +429,10 @@ zir_emit_theta(
   carried: [ValueId],
   out_facts: [EdgeFact],
   span: Span,
-) -> (ZirLowerer, [ValueId]) {
-  match builder_emit_theta(ctx.builder, rid, body, carried, out_facts, span) {
-    #err(ze) -> (ctx with { err = #zir(ze) }, []),
-    (b1, _, outs) -> (ctx with { builder = b1 }, outs),
-  }
-}
+) -> (ZirLowerer, [ValueId]) = match builder_emit_theta(ctx.builder, rid, body, carried, out_facts, span) {
+  #err(ze) -> (ctx with { err = #zir(ze) }, []),
+  (b1, _, outs) -> (ctx with { builder = b1 }, outs),
+};
 
 /// Emits an `ElseHandle` node into [rid] on [ctx].
 zir_emit_else(
@@ -452,12 +443,19 @@ zir_emit_else(
   default_arm: OptRegionId,
   fact: EdgeFact,
   span: Span,
-) -> (ZirLowerer, ValueId) {
-  match builder_emit_else_handle(ctx.builder, rid, body, arms, default_arm, [], [fact], span) {
-    #err(ze) -> (ctx with { err = #zir(ze) }, 0),
-    (b1, _, outs) -> (ctx with { builder = b1 }, get_int_or(outs, 0, 0)),
-  }
-}
+) -> (ZirLowerer, ValueId) = match builder_emit_else_handle(
+  ctx.builder,
+  rid,
+  body,
+  arms,
+  default_arm,
+  [],
+  [fact],
+  span,
+) {
+  #err(ze) -> (ctx with { err = #zir(ze) }, 0),
+  (b1, _, outs) -> (ctx with { builder = b1 }, get_int_or(outs, 0, 0)),
+};
 
 /// Emits a `#parBool` node into [rid] on [ctx].
 zir_emit_par_bool(

@@ -1,0 +1,23 @@
+//! General escape-free stack allocation (`STACK_UNIQ_RC`) for non-escaping `[]` and small 1D flat-push loops.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_fast_loop_stack.rs
+
+/// Sentinel reference count (`1 << 30`) stamped on stack-allocated arrays so `dec_rc` never frees stack
+/// memory.
+STACK_UNIQ_RC_SENTINEL: int = 1073741824;
+
+/// Maximum element count for stack-allocated 1D flat-push `Theta` loops.
+MAX_STACK_1D_ELEM_CAP: int = 64;
+
+/// Returns `true` when a 1D flat-push loop with initial IV [iv0] and exclusive bound [bound_excl] fits on
+/// stack.
+///
+/// ## Params
+/// - [iv0]: Initial induction variable value.
+/// - [bound_excl]: Exclusive trip count.
+///
+/// ## Returns
+/// `true` when `iv0 == 0` and `1 <= bound_excl <= MAX_STACK_1D_ELEM_CAP`.
+fits_stack_1d_flat_theta(iv0: int, bound_excl: int) -> bool = iv0 == 0
+  && bound_excl > 0
+  && bound_excl <= MAX_STACK_1D_ELEM_CAP;

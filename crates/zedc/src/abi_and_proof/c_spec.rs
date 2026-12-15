@@ -25,7 +25,19 @@ pub(crate) const fn host_c_abi_target() -> CAbiTarget {
     {
         CAbiTarget::Win64
     }
-    #[cfg(all(not(target_os = "windows"), target_arch = "aarch64"))]
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        CAbiTarget::Aarch64Windows
+    }
+    #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+    {
+        CAbiTarget::Aarch64Apple
+    }
+    #[cfg(all(
+        not(target_os = "windows"),
+        not(target_vendor = "apple"),
+        target_arch = "aarch64"
+    ))]
     {
         CAbiTarget::Aarch64Aapcs64
     }
@@ -35,7 +47,7 @@ pub(crate) const fn host_c_abi_target() -> CAbiTarget {
     }
     #[cfg(not(any(
         all(target_os = "windows", target_arch = "x86_64"),
-        all(not(target_os = "windows"), target_arch = "aarch64"),
+        target_arch = "aarch64",
         target_arch = "wasm32"
     )))]
     {
@@ -48,12 +60,15 @@ pub(crate) fn parse_target_abi(raw: &str) -> Result<CAbiTarget> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "sysv-amd64" | "sysv" | "x86_64" => Ok(CAbiTarget::SysVAmd64),
         "aarch64-aapcs64" | "aarch64" | "arm64" => Ok(CAbiTarget::Aarch64Aapcs64),
+        "aarch64-apple" | "apple-arm64" | "macos-arm64" => Ok(CAbiTarget::Aarch64Apple),
+        "aarch64-windows" | "windows-arm64" | "win-arm64" => Ok(CAbiTarget::Aarch64Windows),
         "win64" | "msvc" => Ok(CAbiTarget::Win64),
         "wasm32" | "wasm" => Ok(CAbiTarget::Wasm32),
         "rv32im" | "riscv32" => Ok(CAbiTarget::Rv32Im),
         "cortex-m" | "cortexm" => Ok(CAbiTarget::CortexM),
         other => bail!(
-            "unsupported `--target-abi` `{other}`; expected one of: sysv-amd64, aarch64-aapcs64, win64, wasm32, rv32im, cortex-m"
+            "unsupported `--target-abi` `{other}`; expected one of: sysv-amd64, aarch64-aapcs64, \
+             aarch64-apple, aarch64-windows, win64, wasm32, rv32im, cortex-m"
         ),
     }
 }
@@ -71,7 +86,7 @@ pub(crate) fn parse_abi_standard(raw: &str) -> Result<AbiStandard> {
 /// [`ExportModuleSpec`], failing closed on any unknown or non-C-ABI type.
 #[expect(
     clippy::too_many_arguments,
-    reason = "export spec construction takes arena, AST, decls, interner, prefix, target, standard, and export filter"
+    reason = "export spec builder takes arena, AST, decls, interner, prefix, target, std, filter"
 )]
 pub(crate) fn build_export_spec_checked(
     arena: &mut CTypeArena,
@@ -269,3 +284,7 @@ fn is_arena_heap_return(ast: &AstArena, tid: AstTypeId, interner: &Interner) -> 
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "c_spec_tests.rs"]
+mod tests;

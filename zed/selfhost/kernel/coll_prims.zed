@@ -125,6 +125,7 @@ eval_interval_set_make_store(store: CollStore, args: [ValId], atoms: BuiltinAtom
   items: [ValId] = if args.len == 1 {
     a0 = args[0] else #outOfBounds -> ValId(raw: 0);
     match val_get(store.vals, a0) {
+      #unit -> [],
       #tuple(xs) -> xs,
       #lazy(_) -> {
         pv = coll_store_resolve_pvec(store, a0);

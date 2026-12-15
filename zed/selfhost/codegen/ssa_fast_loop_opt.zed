@@ -1,0 +1,20 @@
+//! Fast-loop strength reduction, shift-register forwarding, and IV offset matching.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_fast_loop_opt.rs
+
+/// Maximum constant offset supported for scalar shift-register forwarding.
+FAST_LOOP_MAX_SHIFT_OFFSET: int = 2;
+
+/// Descriptor for a single hoisted array shift-register candidate inside a fast loop.
+struct FastShiftRegPlan { arr_ptr_id: int, min_off: int, max_off: int, is_flat_i64: bool }
+
+/// Returns `true` when [plan] spans a contiguous window `[0, 1]` eligible for scalar shift forwarding.
+///
+/// ## Params
+/// - [plan]: Candidate [FastShiftRegPlan].
+///
+/// ## Returns
+/// `true` when `min_off == 0` and `max_off == 1` within `FAST_LOOP_MAX_SHIFT_OFFSET`.
+can_plan_shift_reg(plan: FastShiftRegPlan) -> bool = plan.min_off == 0
+  && plan.max_off == 1
+  && plan.max_off <= FAST_LOOP_MAX_SHIFT_OFFSET;

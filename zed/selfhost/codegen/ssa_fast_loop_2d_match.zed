@@ -1,0 +1,15 @@
+//! Pattern-matching helpers for 2D row-swapping `Theta` loop analysis.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d_match.rs
+
+/// Maximum number of seed elements in a small `ArrayMake` feeding a 2D inner row builder.
+MAX_2D_MATCH_SEED_ELEMS: int = 4;
+
+/// Returns `true` when a seed `ArrayMake` arity [seed_len] qualifies for 2D ping-pong matching.
+///
+/// ## Params
+/// - [seed_len]: Number of seed elements.
+///
+/// ## Returns
+/// `true` when `1 <= seed_len <= MAX_2D_MATCH_SEED_ELEMS`.
+is_valid_2d_seed_len(seed_len: int) -> bool = seed_len >= 1 && seed_len <= MAX_2D_MATCH_SEED_ELEMS;

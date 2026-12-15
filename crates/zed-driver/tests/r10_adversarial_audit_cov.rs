@@ -281,7 +281,12 @@ main() -> (bool, f64) {
     )?;
     assert!(!unit.has_errors(), "{:?}", unit.diagnostics);
     let run = run_jit(&unit, &RunConfig::default(), None)?;
-    assert_eq!(run.surface, "(true, 9.0)");
+    assert_eq!(run.surface, "(true, 9)");
+    assert!(
+        run.canonical.contains("f64:") && !run.canonical.contains("int:"),
+        "expected F64(9.0) carrier, got {}",
+        run.canonical
+    );
     let d2 = verify_differential_with_mode(
         "scoped_reals_ieee_diff.zed",
         reals_src,
@@ -383,7 +388,7 @@ fn par_bool_combined_with_tail_called_local_lambda_executes_4way() -> TestRes {
     let src = r#"
 compute_with_par_and_tail_lambda(n: int) -> int {
     ok = (n > 0) &&& ((n < 100) ||| (n == 200));
-    finish = x -> x * 3 + 1;
+    finish = (x: int) -> x * 3 + 1;
     if ok { finish(n + 2) } else { finish(0) }
 }
 

@@ -338,6 +338,7 @@ local prim_default_cost(op: PrimOp) -> int = match op {
   #strByteLen -> 2,
   #castToF64 -> 2,
   #castToF32 -> 2,
+  #castFloatFormat -> 2,
   #rangeLen -> 2,
   #atomTag -> 2,
   #atomPayload -> 2,

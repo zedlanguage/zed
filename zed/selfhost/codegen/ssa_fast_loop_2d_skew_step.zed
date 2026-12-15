@@ -1,0 +1,14 @@
+//! Outer-row setup, context construction, and single-step inner lowering for skewed 2x unroll-and-jam.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d_skew_step.rs
+
+/// Returns `true` when a single carried inner-loop scalar can be coalesced with `mid1` in `skew_hdr`.
+///
+/// ## Params
+/// - [carried_count]: Number of non-IV, non-array loop-carried slots.
+/// - [equals_push_elem]: Whether the carried slot's next value equals the pushed element.
+///
+/// ## Returns
+/// `true` when `carried_count == 1` and [equals_push_elem] is `true`.
+can_coalesce_skew_carried(carried_count: int, equals_push_elem: bool) -> bool = carried_count == 1
+  && equals_push_elem;

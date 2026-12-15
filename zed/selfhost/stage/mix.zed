@@ -98,7 +98,8 @@ mix_function(
         if !spec_arg_is_dynamic(arg)
           && !seeds_e.untrusted_params.contains((target, idx))
           && !seeds_e.secret_params.contains((target, idx))
-          && !seeds_e.cryptosafe_funcs.contains(target) {
+          && !seeds_e.cryptosafe_funcs.contains(target)
+          && !has_cryptosafe_func(pre_spec.cryptosafe_funcs, target) {
           sp' = sp.set((target, idx), stage_level_compile_time());
         };
       }.sp;
@@ -237,3 +238,12 @@ local finalize_mix_output(
     },
   }
 }
+
+/// Internal helper.
+local has_cryptosafe_func(xs: [FuncId], target: FuncId) -> bool = loop i {
+  initial .hit = false;
+  while i < xs.len && !hit;
+  if (xs[i] else #outOfBounds -> -1) == target {
+    hit' = true;
+  };
+}.hit;

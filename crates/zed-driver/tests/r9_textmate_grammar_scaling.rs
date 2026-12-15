@@ -75,7 +75,11 @@ fn load_grammar_tables() -> Result<CompiledTables, Box<dyn Error>> {
     }
     let mut types = FxHashMap::default();
     for ty in BUILTIN_TYPES.split_ascii_whitespace() {
-        assert!(raw.contains(ty), "grammar missing builtin type `{ty}`");
+        let covered = raw.contains(ty)
+            || ((ty.starts_with('i') || ty.starts_with('u'))
+                && ty[1..].parse::<u16>().is_ok_and(|w| (1..=128).contains(&w))
+                && raw.contains("[iu](?:12[0-8]|1[01][0-9]|[1-9][0-9]?)"));
+        assert!(covered, "grammar missing builtin type `{ty}`");
         types.insert(ty.to_string(), ScopeKind::TypeName);
     }
     let mut repo_scopes = FxHashMap::default();

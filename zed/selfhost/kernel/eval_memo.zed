@@ -336,26 +336,57 @@ local hash_memo_value(store: CollStore, va: ValArena, root: ValId, interner: Opt
 }
 
 /// Computes the canonical BLAKE3 memoization key digest for `(fn_id, args)` (`eval_memo.rs::hash_memo_args`).
-local hash_memo_args(store: CollStore, fn_id: int, args: [ValId], interner: OptInterner) -> (
-  ValArena,
-  Digest | #none,
-) {
-  h0 = hasher_new(#value).write_tag(0x5B).write_u32(fn_id).write_u64(args.len);
-  st = loop i {
-    initial .va = store.vals;
-    initial .h = h0;
-    initial .ok = true;
-    while ok && i < args.len;
-    arg = args[i] else #outOfBounds -> ValId(raw: 0);
-    (res_ok, va1, d) = hash_memo_value(store, va, arg, interner);
-    va' = va1;
-    if !res_ok {
-      ok' = false;
-    } else {
-      h' = h.write_digest(d);
+local hash_memo_args_and_caps(
+  store: CollStore,
+  fn_id: int,
+  captures: [RecordEntry],
+  args: [ValId],
+  interner: OptInterner,
+) -> (ValArena, Digest | #none) {
+  h_base = hasher_new(#value).write_tag(0x5B).write_u32(fn_id);
+  cst = if captures.len == 0 { (true, store.vals, h_base) } else {
+    cap_def = RecordEntry(sym: SymId(raw: 0), val: ValId(raw: 0));
+    r = loop ci {
+      initial .va = store.vals;
+      initial .h = h_base.write_tag(0x5C).write_u64(captures.len);
+      initial .ok = true;
+      while ok && ci < captures.len;
+      ce = captures[ci] else #outOfBounds -> cap_def;
+      h1 = h.write_u32(ce.sym.raw);
+      match val_get(va, ce.val) {
+        #closure(cl) -> {
+          h' = h1.write_tag(0x5D).write_u32(cl.body.raw).write_u64(cl.params.len);
+        },
+        _ -> {
+          (rok, va1, d) = hash_memo_value(store, va, ce.val, interner);
+          va' = va1;
+          if !rok {
+            ok' = false;
+          } else {
+            h' = h1.write_tag(0x5E).write_digest(d);
+          };
+        },
+      };
     };
+    (r.ok, r.va, r.h)
   };
-  if st.ok then (st.va, st.h.finish) else (st.va, #none)
+  if !cst[0] { (cst[1], #none) } else {
+    st = loop i {
+      initial .va = cst[1];
+      initial .h = cst[2].write_u64(args.len);
+      initial .ok = true;
+      while ok && i < args.len;
+      arg = args[i] else #outOfBounds -> ValId(raw: 0);
+      (res_ok, va1, d) = hash_memo_value(store, va, arg, interner);
+      va' = va1;
+      if !res_ok {
+        ok' = false;
+      } else {
+        h' = h.write_digest(d);
+      };
+    };
+    if st.ok then (st.va, st.h.finish) else (st.va, #none)
+  }
 }
 
 /// Builds a canonical string map key for `(fn_id, key_digest)`.
@@ -375,12 +406,20 @@ local memo_cache_key(fn_id: int, key_digest: Digest) -> Utf8String = int_dec_str
 session_lookup_memo_call(s: EvalSession, body: TermId, args: [ValId]) -> (
   EvalSession,
   MemoLookup,
-) = if !s.func_memo.active { (s, #notMemoized) } else {
+) = session_lookup_memo_call_with_captures(s, body, [], args);
+
+/// Probes [s]'s `@memoized` cache for closure body [body], [captures], and [args].
+session_lookup_memo_call_with_captures(
+  s: EvalSession,
+  body: TermId,
+  captures: [RecordEntry],
+  args: [ValId],
+) -> (EvalSession, MemoLookup) = if !s.func_memo.active { (s, #notMemoized) } else {
   st = s.func_memo.state;
   match st.table.fn_bodies.get(body.raw) {
     #notFound -> (s, #notMemoized),
     fn_id -> {
-      (va1, d_opt) = hash_memo_args(s.store, fn_id, args, s.interner);
+      (va1, d_opt) = hash_memo_args_and_caps(s.store, fn_id, captures, args, s.interner);
       s1 = session_with_va(s, va1);
       match d_opt {
         #none -> (s1, #skip),

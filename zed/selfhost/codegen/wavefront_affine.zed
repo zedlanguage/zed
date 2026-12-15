@@ -1,0 +1,29 @@
+//! Automatic `d`-D tiled integer-affine hyperplane wavefront dispatch and tiling planner.
+//!
+//! Mirrors: crates/zed-codegen/src/wavefront_affine.rs
+
+/// Default tile side length for `d`-D affine wavefront hyperplane tiling.
+DEFAULT_AFFINE_WAVE_TILE: int = 32;
+
+/// Descriptor for a `d`-D integer-affine wavefront recurrence (`AffineWavefrontSpec`).
+///
+/// ## Fields
+/// - [dims]: Spatial dimensionality (`1`, `2`, or `3`).
+/// - [tile_size]: Positive tile side length along each spatial axis.
+/// - [is_unimodular]: `true` when the skew transform determinant is `+-1`.
+/// - [is_cryptosafe]: `true` when `@cryptosafe` forbids tiled wavefront dispatch.
+struct AffineWavefrontSpec { dims: int, tile_size: int, is_unimodular: bool, is_cryptosafe: bool }
+
+/// Returns `true` when [s] qualifies for tiled integer-affine hyperplane wavefront dispatch.
+///
+/// ## Params
+/// - [s]: Candidate [AffineWavefrontSpec].
+///
+/// ## Returns
+/// `true` iff dimensionality is `2..=3`, tile size is positive, transform is unimodular, and not
+/// `@cryptosafe`.
+can_dispatch_affine_wavefront(s: AffineWavefrontSpec) -> bool = !s.is_cryptosafe
+  && s.is_unimodular
+  && s.dims >= 2
+  && s.dims <= 3
+  && s.tile_size >= 4;

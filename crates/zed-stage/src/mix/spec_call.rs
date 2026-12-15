@@ -91,7 +91,9 @@ impl MixEngine<'_> {
     }
 
     fn should_specialize_call(&self, callee: FuncId, old_ins: &[ValueId]) -> bool {
-        if self.seeds.cryptosafe_funcs.contains(&callee) {
+        if self.seeds.cryptosafe_funcs.contains(&callee)
+            || self.src.cryptosafe_funcs.contains(&callee)
+        {
             return false;
         }
         let Some(fsum) = self.bta.func_summary(callee) else {

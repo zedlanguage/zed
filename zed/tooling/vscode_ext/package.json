@@ -1,12 +1,12 @@
 {
-  "name": "zed",
-  "displayName": "Zed Language",
+  "name": "zed-language-server",
+  "displayName": "Zed Programming Language",
   "description": "Official Zed language support: zedc LSP (diagnostics, hover, goto-definition, completion, formatting, live comment reflow), TextMate syntax grammar, visual DAG margin, pure watch probes, and reactive .znb sketchbook notebooks.",
   "version": "0.1.0",
-  "publisher": "zedlang",
+  "publisher": "zedpl",
   "license": "MIT",
   "icon": "images/icon.png",
-  "homepage": "https://zedlang.org/",
+  "homepage": "https://zedpl.org/",
   "repository": {
     "type": "git",
     "url": "https://github.com/ZedPL/zedc.git"
@@ -20,7 +20,7 @@
   },
   "keywords": [
     "zed",
-    "zedlang",
+    "zedpl",
     "lsp",
     "language-server",
     "notebook",
@@ -36,7 +36,6 @@
     "Visualization"
   ],
   "activationEvents": [
-    "onLanguage:zed",
     "onNotebook:zed-sketchbook-notebook"
   ],
   "main": "./src/extension.js",

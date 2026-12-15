@@ -1,0 +1,120 @@
+//! Release middle-end bridge for inter-procedural producer-consumer collection deforestation (`Wave O24`).
+//!
+//! Mirrors: crates/zed-driver/src/middle_end/cross_fn_fuse_pass.rs in pure `DotAssign` Zed (`PortCaps = []`).
+
+import driver.ddg_emit.{emit_module_ddg_ranks};
+
+import driver.middle_end.guard.{plan_and_verify_opt_rc};
+
+import driver.s1_core.error.{driver_error_display};
+
+import driver.s2_core.types.{DriverError};
+
+import intern.interner.{StringInterner};
+
+import zir.error_show.{zir_error_show};
+
+import zir.ir.{ZirModule};
+
+import zir.rc_model.{ModuleRcPlan};
+
+import zir.validate.{validate_module};
+
+/// Summary counters returned by [run_cross_fn_fuse_pass] (`CrossFnFusePassStats`).
+///
+/// ## Fields
+/// - [cross_fn_collections_fused]: Producer-consumer collection clusters fused across call boundaries.
+/// - [cross_fn_intermediate_arrays_eliminated]: Intermediate heap arrays eliminated by deforestation.
+struct CrossFnFusePassStats { cross_fn_collections_fused: int, cross_fn_intermediate_arrays_eliminated: int }
+
+/// Zeroed default [CrossFnFusePassStats].
+///
+/// ## Returns
+/// Zeroed [CrossFnFusePassStats].
+cross_fn_fuse_stats_zero() -> CrossFnFusePassStats = CrossFnFusePassStats(
+  cross_fn_collections_fused: 0,
+  cross_fn_intermediate_arrays_eliminated: 0,
+);
+
+/// Returns `true` when [m] is eligible for inter-procedural collection deforestation under
+/// [allow_rec_transform] (`!allow_rec_transform || !m.cryptosafe_funcs.is_empty()` skips).
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [allow_rec_transform]: Whether recursive/inter-procedural transforms are allowed on this unit.
+///
+/// ## Returns
+/// `true` iff [allow_rec_transform] holds and `m.cryptosafe_funcs` is empty.
+can_run_cross_fn_fuse_pass(m: ZirModule, allow_rec_transform: bool) -> bool = allow_rec_transform
+  && m.cryptosafe_funcs.len == 0;
+
+/// Applies a candidate cross-function collection fusion outcome (`candidate` + [stats]) over [m] and [rc],
+/// refreshing DDG ranks when `m.ddg_ranks` was populated and re-planning RC balance fail-closed.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/cross_fn_fuse_pass.rs::run_cross_fn_fuse_pass`.
+///
+/// ## Params
+/// - [m]: Input `ZirModule`.
+/// - [rc]: Current `ModuleRcPlan`.
+/// - [candidate]: Post-fusion `ZirModule`.
+/// - [stats]: Reported fusion counters for [candidate].
+/// - [interner]: Active `StringInterner`.
+/// - [allow_rec_transform]: Whether recursive/inter-procedural transforms are enabled.
+///
+/// ## Returns
+/// `#ok((module, rc_plan, stats, changed))` or `#err(DriverError)`.
+run_cross_fn_fuse_pass_with(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  candidate: ZirModule,
+  stats: CrossFnFusePassStats,
+  interner: StringInterner,
+  allow_rec_transform: bool,
+) -> #ok((ZirModule, ModuleRcPlan, CrossFnFusePassStats, bool))
+  | #err(DriverError) = if !can_run_cross_fn_fuse_pass(m, allow_rec_transform) {
+  #ok((m, rc, cross_fn_fuse_stats_zero(), false))
+} else if stats.cross_fn_collections_fused == 0 { #ok((m, rc, stats, false)) } else {
+  ddg_res: #ok(ZirModule) | #err(DriverError) = if m.ddg_ranks.len > 0 {
+    match emit_module_ddg_ranks(candidate, interner) {
+      #err(e) -> #err(#errRuntime(driver_error_display(e))),
+      #ok(ddg) -> #ok(ddg.module),
+    }
+  } else { #ok(candidate) };
+  match ddg_res {
+    #err(e) -> #err(e),
+    #ok(m_next) -> match validate_module(m_next) {
+      #err(e) -> #err(#errOpt(zir_error_show(e))),
+      #ok -> match plan_and_verify_opt_rc(m_next) {
+        #err(e) -> #err(e),
+        #ok((m_valid, new_rc)) -> #ok((m_valid, new_rc, stats, true)),
+      },
+    },
+  }
+};
+
+/// Runs inter-procedural collection deforestation over [m] and [rc] in release mode.
+///
+/// Mirrors `crates/zed-driver/src/middle_end/cross_fn_fuse_pass.rs::run_cross_fn_fuse_pass`.
+///
+/// ## Params
+/// - [m]: Input `ZirModule`.
+/// - [rc]: Current `ModuleRcPlan`.
+/// - [interner]: Active `StringInterner`.
+/// - [allow_rec_transform]: Whether recursive/inter-procedural transforms are enabled.
+///
+/// ## Returns
+/// `#ok((module, rc_plan, stats, changed))` or `#err(DriverError)`.
+run_cross_fn_fuse_pass(
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  interner: StringInterner,
+  allow_rec_transform: bool,
+) -> #ok((ZirModule, ModuleRcPlan, CrossFnFusePassStats, bool))
+  | #err(DriverError) = run_cross_fn_fuse_pass_with(
+  m,
+  rc,
+  m,
+  cross_fn_fuse_stats_zero(),
+  interner,
+  allow_rec_transform,
+);

@@ -407,8 +407,15 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(debug_assertions)]
     #[should_panic(expected = "unrouted Step variant")]
     fn unrouted_step_panics_in_debug_builds() {
+        unrouted_step("test_router", &Step::PopDiscard);
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn unrouted_step_is_noop_in_release_builds() {
         unrouted_step("test_router", &Step::PopDiscard);
     }
 }

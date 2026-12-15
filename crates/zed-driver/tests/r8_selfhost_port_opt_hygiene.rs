@@ -39,7 +39,9 @@ const SUBSYSTEM_GROUPS: [&[&str]; 15] = [
         "cross_fn_fuse",
         "gamma_refine",
         "inline_leaf",
+        "interproc_arr_domain",
         "loop_nest_opt",
+        "loop_record_sroa",
         "theta_licm",
         "theta_unpack_state",
     ],
@@ -195,6 +197,10 @@ fn every_zed_opt_rust_file_is_mirrored_by_a_zed_module() -> TestRes {
                         | "laws/cryptosafe_tests.rs"
                         | "slp_vec_tests.rs"
                         | "contify_scc_tests.rs"
+                        | "cross_fn_fuse/cov_p_tests.rs"
+                        | "gamma_tuple_split_tests.rs"
+                        | "lib_const_fold_tests.rs"
+                        | "theta_acc_arr_tests.rs"
                 )
         })
         .collect();

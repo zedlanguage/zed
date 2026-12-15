@@ -183,6 +183,12 @@ pub enum ThetaError {
     /// `ForParallelFam` loop illegally declares runtime stops or break checkpoints.
     #[error("ForParallelFam loop cannot carry runtime stops, non-Presburger guards, or breaks")]
     ForParallelFamHasRuntimeStops,
+    /// Attached hyperplane wavefront schedule violates rank or causality invariants.
+    #[error("invalid ThetaWavefrontSpec: {reason}")]
+    InvalidWavefront {
+        /// Human-readable wavefront validation failure reason.
+        reason: &'static str,
+    },
     /// Plan digest did not match its recomputed α-invariant BLAKE3 hash.
     #[error("ThetaLoopPlan digest mismatch")]
     DigestMismatch,
@@ -214,6 +220,43 @@ pub fn validate_theta_plan(plan: &ThetaLoopPlan) -> Result<(), ThetaError> {
     let assigned_level = validate_checkpoints(plan)?;
     validate_step_locals(plan, &assigned_level)?;
     validate_key_only_split(plan)?;
+    validate_wavefront(plan)?;
+    Ok(())
+}
+
+fn validate_wavefront(plan: &ThetaLoopPlan) -> Result<(), ThetaError> {
+    let Some(wf) = &plan.wavefront else {
+        return Ok(());
+    };
+    if wf.normal.is_empty() || wf.normal.iter().all(|&c| c == 0) {
+        return Err(ThetaError::InvalidWavefront {
+            reason: "wavefront normal must be non-empty and non-zero",
+        });
+    }
+    for dep in &wf.dependence_vectors {
+        if dep.len() != wf.normal.len() {
+            return Err(ThetaError::InvalidWavefront {
+                reason: "dependence vector rank does not match wavefront normal",
+            });
+        }
+        let mut dot: i128 = 0;
+        for (&n, &d) in wf.normal.iter().zip(dep.iter()) {
+            let prod =
+                i128::from(n)
+                    .checked_mul(i128::from(d))
+                    .ok_or(ThetaError::InvalidWavefront {
+                        reason: "wavefront causality dot product overflow",
+                    })?;
+            dot = dot.checked_add(prod).ok_or(ThetaError::InvalidWavefront {
+                reason: "wavefront causality dot product overflow",
+            })?;
+        }
+        if dot < 1 {
+            return Err(ThetaError::InvalidWavefront {
+                reason: "dependence vector violates causality (n . d < 1)",
+            });
+        }
+    }
     Ok(())
 }
 

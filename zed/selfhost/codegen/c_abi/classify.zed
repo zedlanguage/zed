@@ -76,6 +76,8 @@ local classify_return(arena: CTypeArena, cache: LayoutCache, ret_id: CTypeId) ->
             if classes_has_memory(classes) then #indirectSret(true) else #directRegs(classes)
           },
           #aarch64Aapcs64 -> classify_aapcs64_return(ty_opt, lay),
+          #aarch64Apple -> classify_aapcs64_return(ty_opt, lay),
+          #aarch64Windows -> classify_aapcs64_return(ty_opt, lay),
           #win64 -> classify_win64_return(ty_opt, is_agg, lay),
           #wasm32 -> if is_agg && !is_wasm_single_scalar_agg(arena, c1, ret_id) {
             #indirectSret(false)
@@ -110,7 +112,7 @@ classify_call_abi(arena: CTypeArena, cache: LayoutCache, sig: CFnPtrSig) -> #ok(
           #err(e) -> {
             err' = #some(e);
           },
-          #ok((c2, lay)) -> match classify_param(arena, c2, pid, lay, regs) {
+          #ok((c2, lay)) -> match classify_param(arena, c2, pid, lay, sig.variadic, regs) {
             #err(e) -> {
               err' = #some(e);
               cur_c' = c2;

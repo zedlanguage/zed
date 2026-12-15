@@ -7,8 +7,8 @@ use zed_hash::FastHashSet;
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_syntax::ast::{
-    AstArena, BindTarget, Decl, DeclId, Expr, ExprId, InitTarget, Stmt, StructField,
-    Type as AstType, TypeId as AstTypeId,
+    AstArena, BindTarget, Decl, DeclId, DisplayExpr, Expr, ExprId, InitTarget, Stmt, StringPart,
+    StructField, Type as AstType, TypeId as AstTypeId,
 };
 
 use crate::env::TypeEnv;
@@ -269,8 +269,11 @@ fn push_decl_type_roots(
         }
         Decl::Struct { name, fields, .. } => {
             for f in fields.iter().rev() {
-                if let StructField::Typed { ty, .. } = f {
+                if let StructField::Typed { ty, default, .. } = f {
                     out.push((*ty, Some(*name)));
+                    if let Some(d) = default {
+                        expr_stack.push((*d, Some(*name)));
+                    }
                 }
             }
         }
@@ -305,6 +308,9 @@ fn drain_expr_type_roots(
                         if let Some(pt) = p.ty {
                             out.push((pt, owner));
                         }
+                        if let Some(def) = p.default {
+                            expr_stack.push((def, owner));
+                        }
                     }
                     expr_stack.push((*body, owner));
                 }
@@ -328,11 +334,111 @@ fn drain_expr_type_roots(
                     }
                     expr_stack.push((*scrutinee, owner));
                 }
+                Expr::For { gens, guard, body } => {
+                    expr_stack.push((*body, owner));
+                    if let Some(g) = guard {
+                        expr_stack.push((*g, owner));
+                    }
+                    for g in gens.iter().rev() {
+                        expr_stack.push((g.iter, owner));
+                    }
+                }
                 Expr::Loop { body, .. }
-                | Expr::For { body, .. }
+                | Expr::Unary { operand: body, .. }
                 | Expr::Annotated { expr: body, .. }
                 | Expr::Field { receiver: body, .. }
-                | Expr::SafeField { receiver: body, .. } => expr_stack.push((*body, owner)),
+                | Expr::SafeField { receiver: body, .. }
+                | Expr::ReadFacet { receiver: body, .. } => expr_stack.push((*body, owner)),
+                Expr::Binary { lhs, rhs, .. }
+                | Expr::InfixCall { lhs, rhs, .. }
+                | Expr::Index {
+                    receiver: lhs,
+                    index: rhs,
+                } => {
+                    expr_stack.push((*rhs, owner));
+                    expr_stack.push((*lhs, owner));
+                }
+                Expr::Range { start, end, .. } => {
+                    if let Some(e) = end {
+                        expr_stack.push((*e, owner));
+                    }
+                    expr_stack.push((*start, owner));
+                }
+                Expr::Call { callee: base, args }
+                | Expr::MethodCall {
+                    receiver: base,
+                    args,
+                    ..
+                }
+                | Expr::MutMethodCall {
+                    receiver: base,
+                    args,
+                    ..
+                }
+                | Expr::WithFacet { base, args, .. } => {
+                    for a in args.iter().rev() {
+                        if let Some(v) = a.value {
+                            expr_stack.push((v, owner));
+                        }
+                    }
+                    expr_stack.push((*base, owner));
+                }
+                Expr::Without { base, args, .. } => {
+                    if let Some(alist) = args {
+                        for a in alist.iter().rev() {
+                            if let Some(v) = a.value {
+                                expr_stack.push((v, owner));
+                            }
+                        }
+                    }
+                    expr_stack.push((*base, owner));
+                }
+                Expr::Tuple(xs) | Expr::Array(xs) | Expr::ParBool { operands: xs, .. } => {
+                    for &x in xs.iter().rev() {
+                        expr_stack.push((x, owner));
+                    }
+                }
+                Expr::Record(fs) => {
+                    for f in fs.iter().rev() {
+                        if let Some(v) = f.value {
+                            expr_stack.push((v, owner));
+                        }
+                    }
+                }
+                Expr::Display(DisplayExpr::Set(xs)) => {
+                    for &x in xs.iter().rev() {
+                        expr_stack.push((x, owner));
+                    }
+                }
+                Expr::Display(DisplayExpr::Map(ps)) => {
+                    for &(k, v) in ps.iter().rev() {
+                        expr_stack.push((v, owner));
+                        expr_stack.push((k, owner));
+                    }
+                }
+                Expr::With { base, updates } => {
+                    for u in updates.iter().rev() {
+                        expr_stack.push((u.value, owner));
+                    }
+                    expr_stack.push((*base, owner));
+                }
+                Expr::StringInterp { parts, .. } => {
+                    for p in parts.iter().rev() {
+                        if let StringPart::Hole(h) = p {
+                            expr_stack.push((*h, owner));
+                        }
+                    }
+                }
+                Expr::Remap(r) => {
+                    if let Some(red) = r.reducer {
+                        expr_stack.push((red, owner));
+                    }
+                    expr_stack.push((r.out_val, owner));
+                    for k in r.out_keys.iter().rev() {
+                        expr_stack.push((k.expr, owner));
+                    }
+                    expr_stack.push((r.source, owner));
+                }
                 Expr::Else { expr: base, arms } => {
                     for a in arms.iter().rev() {
                         expr_stack.push((a.body, owner));

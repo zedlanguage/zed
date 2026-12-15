@@ -86,6 +86,17 @@ refine_logical_singleton(
   _ -> core,
 };
 
+/// Computes the result type when a short-circuit `&&` / `||` expression never evaluates its RHS.
+local short_circuit_only_ty(arena: TypeArena, op: BinOp, pure_lhs: TypeId) -> TypeId = match op {
+  #and -> if arena_is_subtype(
+    arena,
+    pure_lhs.raw,
+    arena.bool_true.raw,
+  ) then arena.never else arena.bool_false,
+  #or -> if arena_is_subtype(arena, pure_lhs.raw, arena.bool_false.raw) then arena.never else arena.bool_true,
+  _ -> arena.never,
+};
+
 /// Finishes a short-circuit `&&` / `||` expression, rolling back RHS branch narrowings and combining live
 /// failure atoms.
 ///
@@ -101,16 +112,6 @@ refine_logical_singleton(
 ///
 /// ## Returns
 /// Pair `(updated_env, result_ty)`.
-local short_circuit_only_ty(arena: TypeArena, op: BinOp, pure_lhs: TypeId) -> TypeId = match op {
-  #and -> if arena_is_subtype(
-    arena,
-    pure_lhs.raw,
-    arena.bool_true.raw,
-  ) then arena.never else arena.bool_false,
-  #or -> if arena_is_subtype(arena, pure_lhs.raw, arena.bool_false.raw) then arena.never else arena.bool_true,
-  _ -> arena.never,
-};
-
 finish_short_circuit_expr(
   env0: TypeEnv,
   inputs: CheckInputs,

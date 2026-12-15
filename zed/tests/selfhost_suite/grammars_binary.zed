@@ -57,16 +57,16 @@ test_binary_packet_fail_closed() -> bool {
 /// Verifies built-in binary codec combinators (`bin_u16`, `bin_sleb128`, `bin_length_prefixed`, `bin_base64`,
 /// `bin_hex`).
 test_binary_codec_pipelines_and_errors() -> bool {
-  u16_le = bin_u16(#little).encode(0x1234) else _ -> Bytes();
+  u16_le = bin_u16(#little).encode(0x1234) else #_ -> Bytes();
   framed = bin_length_prefixed(#w2, #big).then(bin_sleb128());
-  f_enc = framed.encode(-300) else _ -> Bytes();
-  f_dec = framed.decode(f_enc) else _ -> 0;
+  f_enc = framed.encode(-300) else #_ -> Bytes();
+  f_dec = framed.decode(f_enc) else #_ -> 0;
   armor = bin_base64().then(bin_hex());
   raw = Bytes(0, 127, 128, 255);
-  a_enc = armor.encode(raw) else _ -> Bytes();
-  a_dec = armor.decode(a_enc) else _ -> Bytes();
-  bad_hex = bin_hex().decode(Bytes(48, 71)) else _ -> Bytes(99);
-  bad_uleb = bin_uleb128().decode(Bytes(128)) else _ -> -999;
+  a_enc = armor.encode(raw) else #_ -> Bytes();
+  a_dec = armor.decode(a_enc) else #_ -> Bytes();
+  bad_hex = bin_hex().decode(Bytes(48, 71)) else #_ -> Bytes(99);
+  bad_uleb = bin_uleb128().decode(Bytes(128)) else #_ -> -999;
   u16_le == Bytes(52, 18) && f_dec == -300 && a_dec == raw && bad_hex == Bytes(99) && bad_uleb == -999
 }
 

@@ -127,7 +127,7 @@ exact_sum_push(acc: ExactSum, value: CanonF64) -> ExactSum {
         l2 = if shifted_hi == 0 { l1 } else if sign { sub_u64_at(l1, limb_idx + 2, shifted_hi, 0) } else {
           add_u64_at(l1, limb_idx + 2, shifted_hi, 0)
         };
-        acc with { limbs = l2, kind = #finite }
+        acc with { limbs = l2, kind = #finite, has_pos_zero = true }
       },
     }
   }

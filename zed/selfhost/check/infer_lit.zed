@@ -247,23 +247,53 @@ local int_exact_in_float_kind(val: int, kind: FloatKind) -> bool {
   }
 }
 
-/// Checks a signed float literal with unsuffixed `rat` / `f32` / `f16` / `bf16` adoption.
+/// Returns `true` when [s] strictly ends with [sfx] (with at least one leading byte).
+local has_float_suffix(s: Utf8String, sfx: Utf8String) -> bool {
+  n = s.byte_len;
+  m = sfx.byte_len;
+  n > m && s.slice(n - m, n) == sfx
+}
+
+/// Returns `#f128`, `#f32`, or `#none` when [raw] carries an extended GPU/CPU float literal suffix.
+local extended_float_carrier(raw: Utf8String) -> #f128 | #f32 | #none {
+  if has_float_suffix(raw, "f128") { #f128 } else if has_float_suffix(raw, "tf32")
+    || has_float_suffix(raw, "bf8")
+    || has_float_suffix(raw, "f8e4m3")
+    || has_float_suffix(raw, "f8e4m3fn")
+    || has_float_suffix(raw, "f8e4m3fnuz")
+    || has_float_suffix(raw, "f8e5m2")
+    || has_float_suffix(raw, "f8e5m2fnuz")
+    || has_float_suffix(raw, "f6e2m3")
+    || has_float_suffix(raw, "f6e3m2")
+    || has_float_suffix(raw, "f4e2m1")
+    || has_float_suffix(raw, "e8m0") { #f32 } else { #none }
+}
+
+/// Checks a signed float literal with unsuffixed `rat` / `f32` / `f16` / `bf16` adoption and extended-float
+/// suffix carrier parity (`#f128` -> `f64`, all other extended formats -> `f32`).
 local check_float_lit_signed(env: TypeEnv, inputs: CheckInputs, sym: SymId, neg: bool, mode: CheckMode) -> (
   TypeEnv,
   TypeId,
 ) {
   _ = neg;
   raw = interner_resolve(inputs.interner, sym) else #none -> "";
-  (_, suf) = float_suffix_split(raw);
-  default_ty = match suf {
-    #f16 -> env.arena.f16_ty,
-    #bf16 -> env.arena.bf16_ty,
-    #f32 -> env.arena.f32_ty,
-    _ -> env.arena.f64_ty,
+  (default_ty, has_explicit_suffix) = match extended_float_carrier(raw) {
+    #none -> {
+      (_, suf) = float_suffix_split(raw);
+      ty = match suf {
+        #f16 -> env.arena.f16_ty,
+        #bf16 -> env.arena.bf16_ty,
+        #f32 -> env.arena.f32_ty,
+        _ -> env.arena.f64_ty,
+      };
+      (ty, suf != #default)
+    },
+    #f128 -> (env.arena.f64_ty, true),
+    #f32 -> (env.arena.f32_ty, true),
   };
   match mode {
     #synth -> (env, default_ty),
-    #check(expected) -> if arena_is_subtype(env.arena, default_ty.raw, expected.raw) || suf != #default {
+    #check(expected) -> if arena_is_subtype(env.arena, default_ty.raw, expected.raw) || has_explicit_suffix {
       (env, default_ty)
     } else {
       ep = without_atoms(env.arena, expected);

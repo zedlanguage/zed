@@ -12,7 +12,7 @@ use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
 use zed_syntax::ast::CallArg;
 
-use crate::effects::is_builtin_write_sink_name;
+use crate::effects::builtin_call_effect_detail;
 
 mod arrow;
 pub mod check;
@@ -42,43 +42,8 @@ pub use model::{
 /// and non-erasable inside `@diagnostic` regions.
 pub(crate) fn is_builtin_impure_name(interner: &Interner, sym: SymId) -> bool {
     let name = interner.resolve(sym).unwrap_or("");
-    if is_builtin_write_sink_name(name) {
-        return true;
-    }
-    matches!(
-        name,
-        "readPort"
-            | "writePort"
-            | "send"
-            | "recv"
-            | "randomBytes"
-            | "rand"
-            | "random"
-            | "envVar"
-            | "getEnv"
-            | "now"
-            | "wallTime"
-            | "systemZone"
-            | "clock"
-            | "monoTime"
-            | "instant"
-            | "readFile"
-            | "readBytes"
-            | "readFileBytes"
-            | "readLine"
-            | "readDir"
-            | "storeRead"
-            | "storeGet"
-            | "spawn"
-            | "run"
-            | "osSpawn"
-            | "osWrite"
-            | "osEntropy"
-            | "osMonotonicTime"
-            | "sleep"
-            | "connect"
-            | "listen"
-    )
+    let detail = builtin_call_effect_detail(name);
+    detail.effects.reads_external || detail.effects.writes_external
 }
 
 /// Returns the set of struct fields explicitly supplied by `args`, applying

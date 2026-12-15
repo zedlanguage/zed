@@ -22,7 +22,7 @@ use crate::word::Word;
 
 /// Shared flat arrays longer than one PVec leaf (`32`) promote to persistent
 /// `PVec` on copy-on-write mutation so repeated shared updates stay `O(log_32 n)`.
-const FLAT_SHARED_PROMOTE_THRESHOLD: usize = 16;
+const FLAT_SHARED_PROMOTE_THRESHOLD: usize = 8;
 
 impl RtHeap {
     /// Allocates a fresh flat array of `src.kind` copying `n` elements starting at
@@ -121,6 +121,12 @@ impl RtHeap {
             if !val.is_scalar() {
                 self.header_inner(val)?;
             }
+            if !Self::flat_is_unique(v.ptr)
+                && v.len >= FLAT_SHARED_PROMOTE_THRESHOLD
+                && v.len <= i32::MAX as usize
+            {
+                return self.flat_shared_set_lazy(old, v.len, i, val);
+            }
             return self.flat_promote_with(old, v, |words| words[i] = val);
         };
         if Self::flat_is_unique(v.ptr) {
@@ -128,8 +134,8 @@ impl RtHeap {
             self.bump_reuse_count();
             return Ok(old);
         }
-        if v.len >= FLAT_SHARED_PROMOTE_THRESHOLD {
-            return self.flat_promote_with(old, v, |words| words[i] = val);
+        if v.len >= FLAT_SHARED_PROMOTE_THRESHOLD && v.len <= i32::MAX as usize {
+            return self.flat_shared_set_lazy(old, v.len, i, val);
         }
         let fresh = self.flat_clone_range(v, 0, v.len, v.len)?;
         self.flat_bits_mut_raw(fresh, v.len)[i] = bits;

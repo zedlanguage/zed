@@ -9,7 +9,7 @@ use zed_ds::{DenseMap, DiGraph, DiGraphBuilder, NodeId as DsNodeId};
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 use zed_resolve::{DefId, Resolution};
-use zed_syntax::ast::{CallArg, Decl, Expr, ExprId, Stmt, StmtId};
+use zed_syntax::ast::{BindTarget, CallArg, Decl, Expr, ExprId, Stmt, StmtId};
 
 use crate::effects::{push_non_block_children, push_stmt_body_exprs};
 
@@ -451,15 +451,11 @@ impl<'a> TaintBuilder<'a> {
                 targets,
                 value,
                 ..
-            }) if (!*local && no_tail) || self.targets_have_prime(targets) => get(*value),
-            Some(Stmt::Push { target, value })
-                if target
-                    .path
-                    .iter()
-                    .any(|&s| self.interner.resolve(s).is_some_and(|n| n.ends_with('\''))) =>
-            {
-                get(*value)
+            }) => self.bind_stmt_block_taint(*local, no_tail, targets, *value, expr_vals),
+            Some(Stmt::Push { target, value }) if self.path_has_prime(&target.path) => {
+                self.eval_push_target_taint(target, *value, expr_vals)
             }
+            Some(Stmt::Expr(e)) => self.eval_expr_stmt_block_taint(*e, expr_vals),
             Some(&Stmt::Decl(mut did)) => {
                 while let Some(Decl::Annotated { decl, .. }) = self.ast.decl(did) {
                     did = *decl;
@@ -470,11 +466,30 @@ impl<'a> TaintBuilder<'a> {
                         targets,
                         value,
                         ..
-                    }) if (!*local && no_tail) || self.targets_have_prime(targets) => get(*value),
+                    }) => self.bind_stmt_block_taint(*local, no_tail, targets, *value, expr_vals),
+                    Some(Decl::Push { target, value }) if self.path_has_prime(&target.path) => {
+                        self.eval_push_target_taint(target, *value, expr_vals)
+                    }
+                    Some(Decl::Expr(e)) => self.eval_expr_stmt_block_taint(*e, expr_vals),
                     _ => TaintVal::CLEAN,
                 }
             }
             _ => TaintVal::CLEAN,
+        }
+    }
+
+    fn bind_stmt_block_taint(
+        &self,
+        local: bool,
+        no_tail: bool,
+        targets: &[BindTarget],
+        value: ExprId,
+        expr_vals: &DenseMap<u32, TaintVal>,
+    ) -> TaintVal {
+        if (!local && no_tail) || self.targets_have_prime(targets) {
+            self.live_val(value, expr_vals)
+        } else {
+            self.eval_expr_stmt_block_taint(value, expr_vals)
         }
     }
 }

@@ -182,10 +182,13 @@ fn finish_struct_with_ty(
     for (raw, fty) in plan.raw_fields.into_iter().zip(field_tys) {
         if let Some((idx, prev_imported)) = seen.get_mut(&raw.name) {
             let was_imported = *prev_imported;
-            if !raw.from_import {
+            let from_import = raw.from_import;
+            let fname = raw.name;
+            let ast_ty = raw.ast_ty;
+            if !from_import {
                 *prev_imported = false;
             }
-            handle_duplicate_struct_field(
+            if handle_duplicate_struct_field(
                 env,
                 interner,
                 sname,
@@ -193,7 +196,21 @@ fn finish_struct_with_ty(
                 was_imported,
                 raw,
                 fty,
-            );
+            ) && !from_import
+            {
+                crate::where_refine::record_struct_field_refinement(
+                    env,
+                    plan.def_id,
+                    fname,
+                    ast_ty,
+                );
+                crate::arrow_names::sites::record_struct_field_shape(
+                    env,
+                    plan.def_id,
+                    fname,
+                    ast_ty,
+                );
+            }
             continue;
         }
         let idx = fields.len();
@@ -248,7 +265,7 @@ fn handle_duplicate_struct_field(
     prev_imported: bool,
     raw: RawStructField,
     fty: TypeId,
-) {
+) -> bool {
     let fname = interner.resolve(raw.name).unwrap_or("?");
     if prev_imported || raw.from_import {
         if is_equiv(&env.arena, existing.ty, fty).unwrap_or(false) {
@@ -261,6 +278,7 @@ fn handle_duplicate_struct_field(
             if (!raw.from_import && raw.default.is_some()) || existing.default.is_none() {
                 existing.default = raw.default;
             }
+            return true;
         } else {
             let prev_s = format_type(&env.arena, interner, existing.ty);
             let cur_s = format_type(&env.arena, interner, fty);
@@ -277,6 +295,7 @@ fn handle_duplicate_struct_field(
             format!("duplicate field `{fname}` in struct `{sname}`"),
         ));
     }
+    false
 }
 
 /// Checks default value expressions on a lowered `Decl::Struct` in declaration

@@ -7,12 +7,28 @@ import codegen.c_abi.prim.{CPrim, c_prim_is_integer};
 import rt.word_atoms.{u64_max};
 
 /// Supported native and embedded C ABI targets.
-type CAbiTarget = #sysVAmd64 | #aarch64Aapcs64 | #win64 | #wasm32 | #rv32Im | #cortexM;
+type CAbiTarget = #sysVAmd64
+  | #aarch64Aapcs64
+  | #win64
+  | #wasm32
+  | #rv32Im
+  | #cortexM
+  | #aarch64Apple
+  | #aarch64Windows;
 
-/// Complete ordered list of all six supported [CAbiTarget] variants.
-all_c_abi_targets() -> [CAbiTarget] = [#sysVAmd64, #aarch64Aapcs64, #win64, #wasm32, #rv32Im, #cortexM];
+/// Complete ordered list of all eight supported [CAbiTarget] variants.
+all_c_abi_targets() -> [CAbiTarget] = [
+  #sysVAmd64,
+  #aarch64Aapcs64,
+  #win64,
+  #wasm32,
+  #rv32Im,
+  #cortexM,
+  #aarch64Apple,
+  #aarch64Windows,
+];
 
-/// Stable integer discriminant (`1..=6`) for canonical BLAKE3 digests.
+/// Stable integer discriminant (`1..=8`) for canonical BLAKE3 digests.
 c_abi_target_tag(t: CAbiTarget) -> int = match t {
   #sysVAmd64 -> 1,
   #aarch64Aapcs64 -> 2,
@@ -20,6 +36,8 @@ c_abi_target_tag(t: CAbiTarget) -> int = match t {
   #wasm32 -> 4,
   #rv32Im -> 5,
   #cortexM -> 6,
+  #aarch64Apple -> 7,
+  #aarch64Windows -> 8,
 };
 
 /// Canonical stable target identifier string for [t].
@@ -30,6 +48,8 @@ c_abi_target_name(t: CAbiTarget) -> Utf8String = match t {
   #wasm32 -> "wasm32",
   #rv32Im -> "rv32im",
   #cortexM -> "cortex-m",
+  #aarch64Apple -> "aarch64-apple",
+  #aarch64Windows -> "aarch64-windows",
 };
 
 /// C vs C++ ABI standard governing empty-struct sizing and assertion syntax.
@@ -119,6 +139,8 @@ target_abi_spec(target: CAbiTarget) -> TargetAbiSpec = match target {
   #wasm32 -> make_le_spec(target, 4, 4, 16, false, 16, 0, 0, 0, false),
   #rv32Im -> make_le_spec(target, 4, 4, 16, false, 16, 8, 0, 0, false),
   #cortexM -> make_le_spec(target, 4, 4, 8, false, 8, 4, 0, 0, false),
+  #aarch64Apple -> make_le_spec(target, 8, 8, 8, true, 16, 8, 8, 0, false),
+  #aarch64Windows -> make_le_spec(target, 8, 4, 8, false, 16, 8, 8, 0, true),
 };
 
 /// Returns `(size, align)` in bytes for [prim] on [spec], or `#none` if `Void` or unsupported.

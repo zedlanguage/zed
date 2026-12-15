@@ -275,11 +275,14 @@ fn oracle_sink() -> Res<Vec<i128>> {
     for inputs in &calls {
         out.extend(call(&mut h, inputs)?);
     }
-    let bad: [&[i64]; 4] = [
+    let bad: [&[i64]; 5] = [
         &[0, 0, 0],
         &[42, 0, 0, 0, 0, 0, 0],
         &[0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 9, 0, 0, 0],
         &[0, 0, 0, 0, 0, 0, 0, 7, 0, -1, 0, 0, 0, 0],
+        &[
+            0, 0, 0, 0, 0, 0, 0, 7, 0, 65537, 0, 0, 0, 0, 10, 1, 0, 0, 0, 0, 0,
+        ],
     ];
     for spec in bad {
         out.push(decode_plan_spec(spec).err().map_or(0, |e| code(&e)));
@@ -340,7 +343,13 @@ fn surface_nested_fix_edge_waves_issue8_table_4way_parity() -> TestRes {
         .replace("    edges =", "    local edges =")
         .replace("    seeds =", "    local seeds =")
         .replace("[]\n}\n", "[]\n};\n");
-    let want = "array:[array:[tuple:(int:1,int:0,int:1),tuple:(int:2,int:0,int:1),tuple:(int:3,int:0,int:1)],array:[tuple:(int:2,int:0,int:-1),tuple:(int:3,int:0,int:-1)],array:[tuple:(int:2,int:0,int:1),tuple:(int:3,int:0,int:1)],array:[tuple:(int:1,int:0,int:-1),tuple:(int:4,int:0,int:1)]]";
+    let want = concat!(
+        "array:[",
+        "array:[tuple:(int:1,int:0,int:1),tuple:(int:2,int:0,int:1),tuple:(int:3,int:0,int:1)],",
+        "array:[tuple:(int:2,int:0,int:-1),tuple:(int:3,int:0,int:-1)],",
+        "array:[tuple:(int:2,int:0,int:1),tuple:(int:3,int:0,int:1)],",
+        "array:[tuple:(int:1,int:0,int:-1),tuple:(int:4,int:0,int:1)]]",
+    );
     let cfg = OracleConfig::default();
     for (mode, suffix, src) in [
         (SyntaxMode::Legacy, "legacy", legacy.as_str()),

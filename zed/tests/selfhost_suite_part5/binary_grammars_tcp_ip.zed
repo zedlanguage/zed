@@ -229,10 +229,10 @@ test_tcp_ip_fail_closed_rejection() -> bool {
 
 /// Verifies BE/LE binary codec combinators for 16-bit and 32-bit network/host integers.
 test_be_le_codec_invariants() -> bool {
-  be16 = bin_u16(#big).encode(0x0800) else _ -> Bytes();
-  le16 = bin_u16(#little).encode(0x0800) else _ -> Bytes();
-  be32 = bin_u32(#big).encode(0xC0A8010A) else _ -> Bytes();
-  le32 = bin_u32(#little).encode(0xC0A8010A) else _ -> Bytes();
+  be16 = bin_u16(#big).encode(0x0800) else #_ -> Bytes();
+  le16 = bin_u16(#little).encode(0x0800) else #_ -> Bytes();
+  be32 = bin_u32(#big).encode(0xC0A8010A) else #_ -> Bytes();
+  le32 = bin_u32(#little).encode(0xC0A8010A) else #_ -> Bytes();
   be16 == Bytes(8, 0)
     && le16 == Bytes(0, 8)
     && be32 == Bytes(192, 168, 1, 10)

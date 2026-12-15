@@ -7,11 +7,12 @@ use zed_hash::Hasher;
 use zed_intern::{StringInterner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
-    BindTarget, CallArg, Decl, DeclId, Expr, ExprId, InterfaceMember, Param, PushTarget, StructLaw,
-    TypeParamDecl,
+    AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, InterfaceMember, Param, PushTarget,
+    StructLaw, TypeParamDecl,
 };
 
 use crate::export_hash::{HashWork, LocalHashEnv};
+use crate::export_hash_expr::push_hash_law_body;
 use crate::export_hash_gen::{hash_push, push_ref_push};
 use crate::export_hash_refs::{RefWork, push_call_arg_refs};
 use crate::export_hash_ty::{
@@ -276,6 +277,7 @@ pub(crate) fn hash_without_expr(
 }
 
 pub(crate) fn hash_spec_decl(
+    arena: &AstArena,
     decl: &Decl,
     include_name: bool,
     interner: &StringInterner,
@@ -318,7 +320,7 @@ pub(crate) fn hash_spec_decl(
                     } => {
                         h.write_tag(0x03);
                         h.write_str(interner.resolve_or_empty(*lnm));
-                        push_hash_law_body(params, *body, None, h, work);
+                        push_hash_law_body(arena, params, *body, None, h, work);
                     }
                 }
             }
@@ -334,7 +336,7 @@ pub(crate) fn hash_spec_decl(
             if include_name {
                 h.write_str(interner.resolve_or_empty(*name));
             }
-            push_hash_law_body(params, *body, *proof, h, work);
+            push_hash_law_body(arena, params, *body, *proof, h, work);
         }
         Decl::Proof {
             name, params, body, ..
@@ -344,36 +346,10 @@ pub(crate) fn hash_spec_decl(
             if include_name && let Some(sym) = name {
                 h.write_str(interner.resolve_or_empty(*sym));
             }
-            push_hash_law_body(params, *body, None, h, work);
+            push_hash_law_body(arena, params, *body, None, h, work);
         }
         _ => {}
     }
-}
-
-fn push_hash_law_body(
-    params: &[Param],
-    body: ExprId,
-    proof: Option<ExprId>,
-    h: &mut Hasher,
-    work: &mut Vec<HashWork>,
-) {
-    h.write_u64(u64::try_from(params.len()).unwrap_or(u64::MAX));
-    h.write_bool(proof.is_some());
-    work.push(HashWork::PopScope);
-    if let Some(p) = proof {
-        work.push(HashWork::Expr(p));
-    }
-    work.push(HashWork::Expr(body));
-    for p in params.iter().rev() {
-        work.push(HashWork::BindLocal(p.name));
-        if let Some(d) = p.default {
-            work.push(HashWork::Expr(d));
-        }
-        if let Some(t) = p.ty {
-            work.push(HashWork::Type(t));
-        }
-    }
-    work.push(HashWork::PushScope);
 }
 
 pub(crate) fn push_scan_ctrl_children(expr: &Expr, work: &mut Vec<crate::grants_scan::ScanWork>) {

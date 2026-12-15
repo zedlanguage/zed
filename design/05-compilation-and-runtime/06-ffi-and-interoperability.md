@@ -295,7 +295,7 @@ variants = "x86_64-linux = linux, aarch64-linux = linux, aarch64-macos = macos, 
 - **Mach-O 64:** Rejects non-empty `__DATA,__mod_init_func`, `__DATA_CONST,__mod_init_func`, `__DATA,__mod_term_func`, and `LC_ROUTINES_64`.
 - **PE/COFF:** Rejects `.CRT$XC*`, `.CRT$XI*`, and TLS callback tables.
 
-Any violation fails linking closed unless the foreign library runs inside a sandboxed `isolate: true` process boundary (§6) or carries an explicit audited waiver in `zed.manifest`.
+Any violation fails linking closed unless the foreign library runs inside a sandboxed `isolate: true` process boundary (§7.1) or carries an explicit audited waiver in `zed.manifest`.
 
 ### 10.4 Cross-Language `@foreign` FFI Scope Graphs
 

@@ -455,35 +455,44 @@ dag_apply_edit(
   if cls < 0 { #editInvalidUnit } else {
     imps = dag_adj(dag.rev_adj, unit_id);
     if cls == 0 { dag_finish_edit(dag, [], [unit_id], imps.len, 0) } else {
-      ilo1 = dag_set(dag.iface_lo, unit_id, new_ilo);
-      ihi1 = dag_set(dag.iface_hi, unit_id, new_ihi);
-      blo1 = dag_set(dag.body_lo, unit_id, new_blo);
-      bhi1 = dag_set(dag.body_hi, unit_id, new_bhi);
-      ev = dag_eval_at(
-        unit_id,
-        ilo1,
-        ihi1,
-        blo1,
-        bhi1,
+      (num_units, topo_order, topo_rank) = (dag.num_units, dag.topo_order, dag.topo_rank);
+      (fwd_adj, rev_adj) = (dag.fwd_adj, dag.rev_adj);
+      (ilo0, ihi0, eilo0, eihi0) = (dag.iface_lo, dag.iface_hi, dag.eff_iface_lo, dag.eff_iface_hi);
+      (blo0, bhi0, alo0, ahi0) = (dag.body_lo, dag.body_hi, dag.art_lo, dag.art_hi);
+      (reexp, we, lm, tc, tcut) = (
         dag.reexports_deps,
-        dag.fwd_adj,
-        dag.eff_iface_lo,
-        dag.eff_iface_hi,
+        dag.wave_epoch,
+        dag.last_max_check_exec,
+        dag.total_checked,
+        dag.total_cutoffs,
       );
-      d1 = dag with {
-        body_lo = blo1,
-        body_hi = bhi1,
-        art_lo = dag_set(dag.art_lo, unit_id, ev[0]),
-        art_hi = dag_set(dag.art_hi, unit_id, ev[1]),
-      };
+      ilo1 = if cls == 1 { ilo0 } else { dag_set(ilo0, unit_id, new_ilo) };
+      ihi1 = if cls == 1 { ihi0 } else { dag_set(ihi0, unit_id, new_ihi) };
+      blo1 = dag_set(blo0, unit_id, new_blo);
+      bhi1 = dag_set(bhi0, unit_id, new_bhi);
+      ev = dag_eval_at(unit_id, ilo1, ihi1, blo1, bhi1, reexp, fwd_adj, eilo0, eihi0);
+      d1 = CompileDag(
+        num_units:,
+        topo_order:,
+        topo_rank:,
+        fwd_adj:,
+        rev_adj:,
+        iface_lo: ilo1,
+        iface_hi: ihi1,
+        eff_iface_lo: if cls == 1 { eilo0 } else { dag_set(eilo0, unit_id, ev[2]) },
+        eff_iface_hi: if cls == 1 { eihi0 } else { dag_set(eihi0, unit_id, ev[3]) },
+        body_lo: blo1,
+        body_hi: bhi1,
+        art_lo: dag_set(alo0, unit_id, ev[0]),
+        art_hi: dag_set(ahi0, unit_id, ev[1]),
+        reexports_deps: reexp,
+        wave_epoch: we,
+        last_max_check_exec: lm,
+        total_checked: tc,
+        total_cutoffs: tcut,
+      );
       if cls == 1 { dag_finish_edit(d1, [unit_id], [unit_id], imps.len, 1) } else {
-        d2 = d1 with {
-          iface_lo = ilo1,
-          iface_hi = ihi1,
-          eff_iface_lo = dag_set(dag.eff_iface_lo, unit_id, ev[2]),
-          eff_iface_hi = dag_set(dag.eff_iface_hi, unit_id, ev[3]),
-        };
-        dag_run_dirty_wave(d2, unit_id, imps)
+        dag_run_dirty_wave(d1, unit_id, imps)
       }
     }
   }

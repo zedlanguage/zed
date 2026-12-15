@@ -2,7 +2,7 @@
 
 Zed `v0.0.1` is the first multi-platform release of the bootstrapped Zed compiler (`zedc`) and runtime across **7 distribution targets** (6 native OS/architecture binaries plus portable `wasm32-wasi`).
 
-- **Website & Interactive Docs:** <https://zedlang.org/>
+- **Website & Interactive Docs:** <https://zedpl.org/>
 - **Compiler Repository:** <https://github.com/ZedPL/zedc>
 - **Standard Library:** <https://github.com/ZedPL/libzed>
 - **Benchmarks:** <https://github.com/ZedPL/zed-benchmarks>

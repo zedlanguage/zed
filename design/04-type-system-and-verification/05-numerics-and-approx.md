@@ -192,7 +192,7 @@ Zed unifies the complete fixed-width and sub-byte integer spectrum (`crates/zed-
 
 | Format | Alphabet | Bits/Elem | Memory vs `f32` | Primary Hardware Kernels (`IntSimdKind` / `TensorCoreMma`) |
 |---|---|---:|---:|---|
-| `i1` / `u1` (`#i1`, Binary) | $\lbrace -1, +1 \rbrace$ / $\lbrace 0, 1 \rbrace$ | 1.0 | 32× | `XnorPopcnt` / `Bmma1Bit`: `XOR`/`XNOR` + `POPCNT` (`bmma`, AVX-512 `VPOPCNTD`) |
+| `i1` / `u1` (`#i1` bipolar, Binary) | `i1`: $\lbrace -1, 0 \rbrace$ (`#i1` bipolar codec: $`\lbrace -1, +1 \rbrace`$) / `u1`: $\lbrace 0, 1 \rbrace$ | 1.0 | 32× | `XnorPopcnt` / `Bmma1Bit`: `XOR`/`XNOR` + `POPCNT` (`bmma`, AVX-512 `VPOPCNTD`) |
 | `t1_58` (`#t1_58`, BitNet ternary) | $\lbrace -1, 0, +1 \rbrace$ | $`\log_2 3 \approx 1.585`$ (packed 1.6 or 2.0) | 16–20× | `TernaryLut`: multiplier-free add/sub or SIMD LUT (`PSHUFB`/`VPERMB`/`TBL`, `T-MAC`) |
 | `i2..i7` / `u2..u7` (Sub-byte, e.g. `i2`, `i4`/`u4`, `i7`/`u7`) | $[-2^{N-1}, 2^{N-1}-1]$ or $[0, 2^N-1]$ | $2.0$–$7.0$ (+ scale) | ~5–16× | `NibbleLut` / `ImmaInt4`: `W4A16` register dequant (Marlin/CUTLASS), `PSHUFB`/`TBL`/`LUTI4`, `mma.sync .s4/.u4` |
 | `i8` / `u8` (8-bit integer) | $[-128, 127]$ or $[0, 255]$ | 8.0 (+ scale) | 4× | `Int8Dot` / `ImmaInt8`: `dp4a`, `IMMA`/`wgmma`/`tcgen05`, `VPDPBUSD`, AMX-INT8, `SDOT`/`UDOT`, Wasm `i32x4.dot` |

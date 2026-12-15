@@ -134,7 +134,6 @@ impl RtHeap {
             (*ptr.as_ptr()).refcount.load(Ordering::Relaxed)
         }
     }
-
     /// Returns `true` iff `word` is a live heap object currently in atomic-RC mode.
     pub(crate) fn is_atomic_rc_inner(&self, word: Word) -> Result<bool, RtError> {
         if word.is_scalar() {
@@ -145,7 +144,6 @@ impl RtHeap {
         check_rc_live(raw, "header accessed after refcount reached zero")?;
         Ok(rc_is_atomic(raw))
     }
-
     /// Transitively marks `word` and all reachable heap descendants with
     /// [`RC_ATOMIC_BIT`] so subsequent RC ops can safely execute across worker
     /// threads. Re-promoting an already-promoted object returns in `O(1)` with
@@ -332,7 +330,6 @@ impl SharedHeapView<'_> {
     }
 
     /// Returns the element count of a promoted `PVec`.
-    ///
     /// # Safety
     /// `vec` must be a live promoted `ObjTag::PVecRoot` in this heap.
     pub unsafe fn pvec_len(&self, vec: Word) -> Result<u64, RtError> {
@@ -340,8 +337,7 @@ impl SharedHeapView<'_> {
         Ok(self.0.pvec_root_ref(ptr).len)
     }
 
-    /// Reads element `idx` of a promoted `PVec` concurrently without taking `&mut RtHeap`.
-    ///
+    /// Reads element `idx` of a promoted `PVec` concurrently.
     /// # Safety
     /// `vec` must be a live promoted `ObjTag::PVecRoot` in this heap.
     pub unsafe fn pvec_get(&self, vec: Word, idx: u64) -> Result<Word, RtError> {
@@ -353,8 +349,12 @@ impl SharedHeapView<'_> {
                 len: usize::try_from(body.len).unwrap_or(usize::MAX),
             });
         }
-        if body.pad == PVEC_MODE_CHUNK_TREE {
-            return self.pvec_get_chunk_tree(body.root, idx);
+        match body.pad {
+            PVEC_MODE_CHUNK_TREE => return self.pvec_get_chunk_tree(body.root, idx),
+            crate::pvec::lazy_flat::PVEC_MODE_LAZY_FLAT => {
+                return Ok(self.0.pvec_get_lazy_flat(body, idx));
+            }
+            _ => {}
         }
         let tail_off = pvec_tail_offset(body.len);
         if idx >= tail_off {

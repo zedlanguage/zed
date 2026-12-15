@@ -1,0 +1,44 @@
+//! General small leaf-function ZIR inliner (`Wave O15`).
+//!
+//! Mirrors: crates/zed-codegen/src/leaf_inline.rs
+
+/// Maximum node count in a leaf callee eligible for automatic ZIR inlining.
+LEAF_INLINE_MAX_NODES: int = 24;
+
+/// Maximum module function count before the large-module inline cap throttles inlining.
+LARGE_MODULE_INLINE_CAP: int = 64;
+
+/// Maximum parameter count supported by leaf-function ZIR inlining.
+LEAF_INLINE_MAX_PARAMS: int = 63;
+
+/// Summary of a candidate leaf callee evaluated for ZIR inlining (`LeafInlineCandidate`).
+///
+/// ## Fields
+/// - [module_funcs]: Total functions in the enclosing `ZirModule`.
+/// - [callee_nodes]: Total ZIR nodes in the callee body region.
+/// - [param_count]: Number of formal parameters of the callee.
+/// - [is_leaf]: `true` when the callee contains no direct or indirect calls.
+/// - [is_cryptosafe]: `true` when the callee or caller is `@cryptosafe`.
+/// - [has_restitution_conflict]: `true` when inlining would violate restitution ownership.
+struct LeafInlineCandidate {
+  module_funcs: int,
+  callee_nodes: int,
+  param_count: int,
+  is_leaf: bool,
+  is_cryptosafe: bool,
+  has_restitution_conflict: bool,
+}
+
+/// Returns `true` when [cand] satisfies all size, purity, and restitution guards for leaf inlining.
+///
+/// ## Params
+/// - [cand]: Candidate [LeafInlineCandidate].
+///
+/// ## Returns
+/// `true` iff the callee can be safely inlined into its call site.
+can_inline_leaf_callee(cand: LeafInlineCandidate) -> bool = cand.is_leaf
+  && !cand.is_cryptosafe
+  && !cand.has_restitution_conflict
+  && cand.module_funcs <= LARGE_MODULE_INLINE_CAP
+  && cand.callee_nodes <= LEAF_INLINE_MAX_NODES
+  && cand.param_count <= LEAF_INLINE_MAX_PARAMS;

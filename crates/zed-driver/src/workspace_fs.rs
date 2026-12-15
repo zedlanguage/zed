@@ -2,7 +2,7 @@
 //! helpers backing [`crate::workspace_loader`].
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use zed_diag::DiagBag;
@@ -10,6 +10,7 @@ use zed_hash::{Domain, Hasher};
 use zed_resolve::{PackageManifest, is_valid_zed_name, parse_manifest};
 use zed_span::{FileId, SourceMap};
 
+use crate::pure_zed_be::private_dir::{open_lock_file_nofollow, resolve_default_private_dir};
 pub(crate) use crate::workspace_atomic::atomic_write_batch;
 pub use crate::workspace_atomic::atomic_write_file;
 #[cfg(test)]
@@ -19,28 +20,31 @@ use crate::workspace_ext::{LIBZED_PKG_NAME, prefix_external_manifest};
 use crate::{DriverError, io_err};
 
 /// Advisory exclusive file lock guard backed by a canonical-path-keyed lockfile
-/// in `std::env::temp_dir()`, ensuring concurrent writers contend on a single
-/// stable inode across atomic `rename()` replacements without polluting user
-/// package directories.
+/// inside a per-user `0700` lock directory, ensuring concurrent writers contend
+/// on a single stable inode across atomic `rename()` replacements without
+/// polluting user package directories or trusting shared `/tmp` symlinks.
 pub(crate) struct FileLockGuard {
     _file: File,
 }
 
 /// Acquires an exclusive blocking advisory lock for `path`.
 pub(crate) fn acquire_path_lock(path: &Path) -> Result<FileLockGuard, DriverError> {
+    let lock_dir =
+        resolve_default_private_dir(Some("zedc-locks"), "locks", "zedc-locks").map_err(io_err)?;
+    acquire_path_lock_in_dir(path, &lock_dir)
+}
+
+pub(crate) fn acquire_path_lock_in_dir(
+    path: &Path,
+    lock_dir: &Path,
+) -> Result<FileLockGuard, DriverError> {
     let key = canonical_lock_key(path);
     let mut hasher = Hasher::new(Domain::Source);
     hasher.write_str("zedc_path_lock_v1");
     hasher.write_str(&key);
     let hex = hasher.finish().to_hex();
-    let lock_path = std::env::temp_dir().join(format!("zedc-lock-{}.lock", &hex[..32]));
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(io_err)?;
+    let lock_path = lock_dir.join(format!("zedc-lock-{}.lock", &hex[..32]));
+    let file = open_lock_file_nofollow(&lock_path).map_err(io_err)?;
     file.lock().map_err(io_err)?;
     Ok(FileLockGuard { _file: file })
 }
@@ -193,6 +197,26 @@ pub(crate) fn record_dependency_package(
     )
 }
 
+pub(crate) fn compute_dependency_package_key(
+    root_pkg: Option<&Path>,
+    unit_pkg_root: &Path,
+    external_pkg_name: Option<&str>,
+) -> Option<String> {
+    if let Some(root) = root_pkg
+        && let Ok(rel_pkg) = unit_pkg_root.strip_prefix(root)
+    {
+        let dep_key = rel_pkg
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(".");
+        return (!dep_key.is_empty()).then_some(dep_key);
+    }
+    external_pkg_name
+        .filter(|ext_name| !ext_name.is_empty())
+        .map(str::to_owned)
+}
+
 pub(crate) fn record_dependency_package_with_ext(
     root_pkg: Option<&Path>,
     unit_pkg_root: &Path,
@@ -202,24 +226,16 @@ pub(crate) fn record_dependency_package_with_ext(
     sources: &mut SourceMap,
     diagnostics: &mut DiagBag,
 ) -> Result<(), DriverError> {
+    let is_nested = root_pkg.is_some_and(|root| unit_pkg_root.strip_prefix(root).is_ok());
     let mut external_prefix: Option<&str> =
         (external_pkg_name == Some(LIBZED_PKG_NAME)).then_some(LIBZED_PKG_NAME);
-    if let Some(root) = root_pkg
-        && let Ok(rel_pkg) = unit_pkg_root.strip_prefix(root)
+    if let Some(dep_key) =
+        compute_dependency_package_key(root_pkg, unit_pkg_root, external_pkg_name)
     {
-        let dep_key = rel_pkg
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join(".");
-        if !dep_key.is_empty() {
-            dep_roots.insert(dep_key, unit_pkg_root.to_path_buf());
+        dep_roots.insert(dep_key, unit_pkg_root.to_path_buf());
+        if !is_nested && let Some(ext_name) = external_pkg_name {
+            external_prefix = Some(ext_name);
         }
-    } else if let Some(ext_name) = external_pkg_name
-        && !ext_name.is_empty()
-    {
-        dep_roots.insert(ext_name.to_owned(), unit_pkg_root.to_path_buf());
-        external_prefix = Some(ext_name);
     }
     if !dep_manifests.contains_key(unit_pkg_root) {
         let dep_mpath = unit_pkg_root.join("zed.manifest");
@@ -447,30 +463,6 @@ pub(crate) fn push_dot_prefixes(
         }
     }
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn covers_fs_ident_and_edit_helpers() {
-        assert_eq!(find_ident_offset("foo_bar foo", "foo"), Some(8));
-        assert_eq!(find_ident_offset("foobar", "foo"), None);
-        assert_eq!(apply_non_overlapping_edits("abc", Vec::new()), "abc");
-        let patched = apply_non_overlapping_edits(
-            "abcdef",
-            vec![
-                (1, 2, "X".to_owned()),
-                (1, 4, "LONG".to_owned()),
-                (2, 3, "SKIP".to_owned()),
-            ],
-        );
-        assert_eq!(patched, "aLONGef");
-        assert_eq!(
-            compute_entry_unit_path(None, Path::new("/")),
-            vec!["main".to_owned()]
-        );
-        assert!(discover_package_root(Path::new("/")).is_none());
-        assert!(discover_all_zed_units(Path::new("/nonexistent_zed_dir_xyz")).is_empty());
-    }
-}
+#[path = "workspace_fs_tests.rs"]
+mod tests;

@@ -31,6 +31,14 @@ fn all_funcs_cryptosafe(m: &ZirModule) -> bool {
     if m.cryptosafe_funcs.len() < n {
         return false;
     }
+    if m.cryptosafe_funcs.len() == n
+        && m.cryptosafe_funcs
+            .iter()
+            .enumerate()
+            .all(|(i, fid)| fid.0 as usize == i)
+    {
+        return true;
+    }
     let mut covered = vec![false; n];
     let mut count = 0usize;
     for &fid in &m.cryptosafe_funcs {
@@ -171,10 +179,12 @@ pub(super) fn run_wave_o8_and_loop_nest_passes(
     opt: &mut ZirModule,
     report: &mut MiddleEndReport,
 ) -> Result<bool, DriverError> {
+    let rs = zed_opt::sroa_loop_records_validated(opt);
     let gs = zed_opt::split_gamma_tuples_validated(opt);
     report.gamma_tuples_split = gs.gammas_split;
     let before_o8 = opt.clone();
     let (gr, tl) = zed_opt::run_wave_o8_passes(opt);
+    let ad = zed_opt::propagate_interproc_arr_domains_validated(opt);
     report.gamma_facts_refined = gr.facts_refined;
     report.theta_licm_hoisted = tl.nodes_hoisted;
     let o8_changes = gr.facts_refined + tl.nodes_hoisted;
@@ -200,7 +210,7 @@ pub(super) fn run_wave_o8_and_loop_nest_passes(
         report.cert_steps += 1;
         *opt = ln.module;
     }
-    Ok((gs.gammas_split > 0) | (o8_changes > 0) | ln.report.changed)
+    Ok(rs.changed() | ad.changed() | (gs.gammas_split > 0) | (o8_changes > 0) | ln.report.changed)
 }
 pub(super) fn run_contify_scc_pass(
     opt: &mut ZirModule,
@@ -304,3 +314,7 @@ pub(super) fn validate_cryptosafe_entries(module: &ZirModule) -> Result<(), Driv
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "guard_tests.rs"]
+mod tests;

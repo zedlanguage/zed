@@ -1,0 +1,47 @@
+//! Import-graph population, prelude selection, multi-unit resolution, and transitive capability grant
+//! checking helpers for `driver.workspace_loader`.
+//!
+//! Mirrors: crates/zed-driver/src/workspace_loader/resolve_grants.rs in pure `DotAssign` Zed
+//! (`PortCaps = []`).
+
+import driver.workspace_fs.{join_unit_path};
+
+import resolve.manifest_model.{PackageManifest};
+
+import resolve.model.{UnitId};
+
+/// Selects the explicit manifest-configured prelude `UnitId` list when [manifest] binds `prelude` and its
+/// dotted unit path is present in [loaded_by_dotted] (`select_workspace_prelude`).
+///
+/// Mirrors `crates/zed-driver/src/workspace_loader/resolve_grants.rs::select_workspace_prelude`.
+///
+/// ## Params
+/// - [manifest]: Optional parsed root `PackageManifest`.
+/// - [loaded_by_dotted]: Map from dotted unit path to loaded `UnitId`.
+///
+/// ## Returns
+/// Single-element `[pid]` when `manifest.prelude` resolves in [loaded_by_dotted], else `[]`.
+select_manifest_prelude_units(
+  manifest: PackageManifest | #none,
+  loaded_by_dotted: Map(Utf8String, UnitId),
+) -> [UnitId] = match manifest {
+  #none -> [],
+  m -> if !m.has_prelude { [] } else {
+    dotted = join_unit_path(m.prelude);
+    match loaded_by_dotted[dotted] { #notFound -> [], uid -> [uid] }
+  },
+};
+
+/// Returns `true` iff transitive capability grant verification applies to a workspace with [package_root].
+///
+/// Mirrors the `if let Some(root_pkg) = st.package_root.as_deref()` guard in `resolve_and_check_grants`.
+///
+/// ## Params
+/// - [package_root]: Discovered root package directory or `#none` for solo files.
+///
+/// ## Returns
+/// `true` when [package_root] is present (`!= #none`).
+should_check_workspace_grants(package_root: Utf8String | #none) -> bool = match package_root {
+  #none -> false,
+  _ -> true,
+};
