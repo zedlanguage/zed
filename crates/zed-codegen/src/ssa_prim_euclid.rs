@@ -24,6 +24,11 @@ pub(crate) fn emit_heap_guarded_rc_call<M: Module>(
     wt: Value,
     wp: Value,
 ) {
+    if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+        let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
+        fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
+        return;
+    }
     let is_heap = fl
         .builder
         .ins()
@@ -253,6 +258,9 @@ pub(crate) fn emit_i64_div_or_mod<M: Module>(
             crate::ssa_prim_domain::try_emit_domain_div_mod(fl, op, inputs, a, b, false)
     {
         return Some(res);
+    }
+    if const_b.is_none() && !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+        return None;
     }
     match op {
         PrimOp::Div => {
