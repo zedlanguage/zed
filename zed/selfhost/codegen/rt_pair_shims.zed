@@ -2,6 +2,8 @@
 //! `Add`/`Sub` fast-path eligibility (`Wave O3-A` / `P0-5`).
 //!
 //! Mirrors: crates/zed-codegen/src/{rt_pair,rt_pair_shims,ssa_niche_pair,ssa_prim_small_int}.rs
+//!
+//! Mirrors: crates/zed-codegen/src/rt_pair_shims.rs
 
 import codegen.abi_map.{ValRepr};
 

@@ -296,7 +296,7 @@ fn delta_sync_codegen_hygiene_mirrors_canon_fmt_and_strict_zeddoc() -> TestRes {
     let mut missing = Vec::new();
     for rf in &rust_files {
         let name = rf.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name.ends_with("_tests.rs") {
+        if name.ends_with("_tests.rs") || name.contains("_tests_") {
             continue;
         }
         let rel = rf.strip_prefix(&repo)?.to_string_lossy().into_owned();

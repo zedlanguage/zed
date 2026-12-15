@@ -1,0 +1,26 @@
+//! Cranelift SSA fast-path call emitter for extracted declarative 2D tiled wavefront families.
+//!
+//! Mirrors: crates/zed-codegen/src/wavefront_tiled/dispatch.rs
+
+/// Dispatch descriptor for a 2D tiled `Ring2` wavefront kernel (`TiledWaveDispatchSpec`).
+///
+/// ## Fields
+/// - [rows]: Number of rows in the 2D recurrence domain.
+/// - [cols]: Number of columns in the 2D recurrence domain.
+/// - [tile_rows]: Tile height along the row dimension.
+/// - [tile_cols]: Tile width along the column dimension.
+struct TiledWaveDispatchSpec { rows: int, cols: int, tile_rows: int, tile_cols: int }
+
+/// Returns `true` when [s] is large enough to benefit from tiled 2D wavefront dispatch.
+///
+/// ## Params
+/// - [s]: Candidate [TiledWaveDispatchSpec].
+///
+/// ## Returns
+/// `true` iff dimensions and tile sizes are strictly positive and cover at least one tile.
+should_dispatch_tiled_wave2d(s: TiledWaveDispatchSpec) -> bool = s.rows > 0
+  && s.cols > 0
+  && s.tile_rows > 0
+  && s.tile_cols > 0
+  && s.rows >= s.tile_rows
+  && s.cols >= s.tile_cols;

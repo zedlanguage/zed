@@ -319,7 +319,7 @@ wavefront_tile_input_spec_u8() -> WavefrontTileInputSpec = WavefrontTileInputSpe
 /// - [c0]: Zero-based tile start column.
 ///
 /// ## Returns
-/// `true` when [classify_tile_region] yields `#interior`.
+/// `true` when `classify_tile_region` yields `#interior`.
 wavefront_tile_region_is_interior(r0: int, c0: int) -> bool = match classify_tile_region(r0, c0) {
   #interior -> true,
   #border -> false,

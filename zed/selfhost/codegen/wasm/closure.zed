@@ -1,0 +1,33 @@
+//! Wasm32 closure environment packing, `funcref` table dispatch, and indirect call lowering.
+//!
+//! Mirrors: crates/zed-codegen/src/wasm/closure.rs
+
+/// Descriptor for a Wasm32 closure environment and `funcref` table entry (`WasmClosureSpec`).
+///
+/// ## Fields
+/// - [table_slot]: Index into the Wasm32 `funcref` indirect call table.
+/// - [captured_words]: Number of 16-byte `Word` captures packed into the environment buffer.
+/// - [arity]: Number of explicit parameters accepted by the closure (excluding env pointer).
+struct WasmClosureSpec { table_slot: int, captured_words: int, arity: int }
+
+/// Computes the byte size of the linear-memory closure environment for [captured_words] captures.
+///
+/// ## Params
+/// - [captured_words]: Non-negative number of captured `Word` values.
+///
+/// ## Returns
+/// Environment payload byte size (`8` header bytes + `16 * captured_words`).
+wasm_closure_env_bytes(captured_words: int) -> int = if captured_words <= 0 { 8 } else {
+  8 + captured_words * 16
+};
+
+/// Returns `true` when [spec] has a valid non-negative table slot, capture count, and arity.
+///
+/// ## Params
+/// - [spec]: Candidate [WasmClosureSpec].
+///
+/// ## Returns
+/// `true` iff all indices and counts are non-negative.
+wasm_closure_spec_valid(spec: WasmClosureSpec) -> bool = spec.table_slot >= 0
+  && spec.captured_words >= 0
+  && spec.arity >= 0;

@@ -1,0 +1,30 @@
+//! Native Cranelift SIMD (`I64X2`/`I32X4`) and multi-core `Heartbeat` parallel loop lowering.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_loop_vec_par.rs
+
+/// Minimum trip count required before dispatching a counted loop to multi-core `Heartbeat` chunks.
+PAR_LOOP_MIN_TRIPS: int = 4096;
+
+/// Supported native Cranelift 128-bit SIMD lane widths (`SimdVecKind`).
+type SimdVecKind = #i64x2 | #i32x4 | #f64x2;
+
+/// Returns the lane count for [k].
+///
+/// ## Params
+/// - [k]: [SimdVecKind].
+///
+/// ## Returns
+/// `2` for 64-bit lanes (`#i64x2`, `#f64x2`) or `4` for 32-bit lanes (`#i32x4`).
+simd_vec_lanes(k: SimdVecKind) -> int = match k { #i64x2 -> 2, #f64x2 -> 2, #i32x4 -> 4 };
+
+/// Returns `true` when a counted loop of [trip_count] iterations with [is_pure] body qualifies for multi-core
+/// parallel dispatch.
+///
+/// ## Params
+/// - [trip_count]: Known or runtime iteration count.
+/// - [is_pure]: `true` when the loop body is side-effect free and non-`@cryptosafe`.
+///
+/// ## Returns
+/// `true` iff parallel dispatch is profitable and sound.
+should_parallelize_counted_loop(trip_count: int, is_pure: bool) -> bool = is_pure
+  && trip_count >= PAR_LOOP_MIN_TRIPS;

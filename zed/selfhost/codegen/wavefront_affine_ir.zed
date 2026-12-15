@@ -1,0 +1,21 @@
+//! Native Cranelift SIMD (`I64X2`/`I32X4`) wavefront strip kernel IR planner.
+//!
+//! Mirrors: crates/zed-codegen/src/wavefront_affine_ir.rs
+
+/// Strip geometry for one anti-diagonal SIMD wavefront pass (`WavefrontStripGeom`).
+///
+/// ## Fields
+/// - [diag_len]: Number of independent cells along the current anti-diagonal.
+/// - [lanes]: SIMD lane count (`2` for `I64X2`, `4` for `I32X4`).
+struct WavefrontStripGeom { diag_len: int, lanes: int }
+
+/// Returns the number of full SIMD vector steps executed along the anti-diagonal in [g].
+///
+/// ## Params
+/// - [g]: [WavefrontStripGeom].
+///
+/// ## Returns
+/// Non-negative count of full vector steps (`diag_len div lanes`).
+wavefront_strip_vec_steps(g: WavefrontStripGeom) -> int = if g.diag_len <= 0 || g.lanes <= 0 { 0 } else {
+  g.diag_len div g.lanes else #divByZero -> 0
+};

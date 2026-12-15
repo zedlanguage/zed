@@ -1,0 +1,20 @@
+//! Compact forwarding stubs for top-level functions that already emit an internal restitution body.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_restitute_fwd.rs
+
+/// Descriptor for a compact top-level restitution forwarding stub (`RestituteFwdStubSpec`).
+///
+/// ## Fields
+/// - [param_count]: Number of formal parameters forwarded to the internal restitution entry.
+/// - [has_restitute_body]: `true` when the internal restitution-enabled body was emitted.
+/// - [is_exported]: `true` when the public symbol must remain callable via standard ABI.
+struct RestituteFwdStubSpec { param_count: int, has_restitute_body: bool, is_exported: bool }
+
+/// Returns `true` when [s] should emit a thin forwarding stub instead of duplicating the function body.
+///
+/// ## Params
+/// - [s]: Candidate [RestituteFwdStubSpec].
+///
+/// ## Returns
+/// `true` iff the restitution body exists and fits within the 64-parameter mask limit.
+should_emit_restitute_fwd_stub(s: RestituteFwdStubSpec) -> bool = s.has_restitute_body && s.param_count < 64;

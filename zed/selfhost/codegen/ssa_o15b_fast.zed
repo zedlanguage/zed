@@ -1,0 +1,30 @@
+//! Wave O15-B general codegen optimizations: self-tail-call `FlatVec` LICM and borrowed `TupleGet` RC
+//! elision.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_o15b_fast.rs
+
+/// Eligibility record for borrowed `TupleGet` RC elision (`BorrowedTupleGetCandidate`).
+///
+/// ## Fields
+/// - [same_region_drop]: `true` when Perceus inserts exactly one `RcOp::Drop` in the defining region.
+/// - [dup_count]: Number of `RcOp::Dup` operations on the extracted value (must be `0`).
+/// - [only_pure_preds]: `true` when every use is a pure read-only predicate (`AtomIs`/`IsAnyAtom`).
+/// - [escapes_region]: `true` when the value appears in the region's results.
+struct BorrowedTupleGetCandidate {
+  same_region_drop: bool,
+  dup_count: int,
+  only_pure_preds: bool,
+  escapes_region: bool,
+}
+
+/// Returns `true` when [c] can elide both the `TupleGet` RC increment and its matching `RcOp::Drop`.
+///
+/// ## Params
+/// - [c]: Candidate [BorrowedTupleGetCandidate].
+///
+/// ## Returns
+/// `true` iff borrowed RC elision is sound.
+can_elide_borrowed_tuple_get_rc(c: BorrowedTupleGetCandidate) -> bool = c.same_region_drop
+  && c.dup_count == 0
+  && c.only_pure_preds
+  && !c.escapes_region;

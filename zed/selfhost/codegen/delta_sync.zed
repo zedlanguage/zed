@@ -1,6 +1,8 @@
 //! Unified Delta-Sync umbrella importing all 47 newly synced modules, `proof_taint_intrinsics`, and
 //! `pure_zed_dispatch` inside `zed/selfhost/codegen/` (`PortCaps = []`).
 
+import codegen.delta_sync_ext.{delta_sync_ext_smoke};
+
 import codegen.ffi_call.ctor_audit.{is_forbidden_ctor_section};
 
 import codegen.jit_move.{count_moved_jit_args};

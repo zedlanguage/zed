@@ -363,7 +363,7 @@ local step_exec_stmt(
   }
 }
 
-/// Lowers a non-compound surface AST pattern [pid] into [PatArena].
+/// Lowers a non-compound surface AST pattern [pid] into `PatArena`.
 local lower_s5a_leaf_pat(ast: AstArena, arena: TypeArena, pats: PatArena, pid: PatId) -> (
   PatArena,
   int,
@@ -402,7 +402,7 @@ local lower_s5a_leaf_pat(ast: AstArena, arena: TypeArena, pats: PatArena, pid: P
   },
 };
 
-/// Lowers a surface AST pattern [pid] into [PatArena] for `s5a_core` exhaustiveness tracking.
+/// Lowers a surface AST pattern [pid] into `PatArena` for `s5a_core` exhaustiveness tracking.
 local lower_s5a_pat(ast: AstArena, arena: TypeArena, pats: PatArena, pid: PatId) -> (
   PatArena,
   int,
@@ -461,7 +461,7 @@ local check_s5a_match_arm(
   }
 }
 
-/// Pre-checks match arms with [MatchTracker] for reachability, narrowing, and exhaustiveness.
+/// Pre-checks match arms with `MatchTracker` for reachability, narrowing, and exhaustiveness.
 local precheck_s5a_match(env: TypeEnv, inputs: CheckInputs, id: ExprId, arms: [MatchArm], sty: TypeId) -> (
   TypeEnv,
   [TypeId],

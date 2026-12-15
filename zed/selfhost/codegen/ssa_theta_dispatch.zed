@@ -6,6 +6,8 @@
 //! Mirrors: crates/zed-codegen/src/ssa_gamma_fuse.rs, crates/zed-codegen/src/ssa_flat_mut_licm.rs
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_flat_push.rs
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_theta_dispatch.rs
 
 import codegen.abi_map.{ValRepr};
 

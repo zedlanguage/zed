@@ -1,0 +1,29 @@
+//! Preheader affine bounds-check elision for hoisted mutable flat vector loops.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_mut_bce.rs
+
+/// Affine index expression `coeff * iv + offset` checked against a hoisted array length (`AffineBceKey`).
+///
+/// ## Fields
+/// - [coeff]: Loop-induction multiplier (must be `>= 1` for monotone forward sweeps).
+/// - [offset]: Constant additive offset from `coeff * iv`.
+/// - [iv_start]: Inclusive initial value of the induction variable.
+/// - [iv_limit]: Exclusive upper bound of the induction variable.
+/// - [arr_len]: Proven length of the hoisted flat array.
+struct AffineBceKey { coeff: int, offset: int, iv_start: int, iv_limit: int, arr_len: int }
+
+/// Returns `true` when `coeff * iv + offset` stays strictly within `0..<arr_len` for all `iv` in
+/// `[iv_start, iv_limit)`.
+///
+/// ## Params
+/// - [k]: Candidate [AffineBceKey].
+///
+/// ## Returns
+/// `true` iff the bounds check can be elided in the loop body.
+affine_bce_in_bounds(k: AffineBceKey) -> bool = if k.iv_limit <= k.iv_start { true } else {
+  if k.coeff < 0 || k.arr_len <= 0 { false } else {
+    lo = k.coeff * k.iv_start + k.offset;
+    hi = k.coeff * (k.iv_limit - 1) + k.offset;
+    lo >= 0 && hi < k.arr_len
+  }
+};

@@ -1,0 +1,32 @@
+//! Preheader-hoisted fixed-length mutable `FlatI64`/`FlatF64` header LICM for `Theta` loops.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_mut_licm.rs
+
+/// Maximum number of mutable flat arrays hoisted per `Theta` loop preheader.
+MAX_HOISTED_MUT_ARRS: int = 8;
+
+/// Eligibility descriptor for hoisting a loop-carried mutable flat array header (`MutFlatLicmSpec`).
+///
+/// ## Fields
+/// - [is_unique_owned]: `true` when Perceus proves unique ownership (`rc == 1`) at entry.
+/// - [preserves_length]: `true` when the loop only performs in-place `ArraySet` (no push/pop).
+/// - [is_flat_numeric]: `true` when the carrier is `FlatI64` or `FlatF64`.
+/// - [hoisted_count]: Number of arrays already hoisted in this `Theta` preheader.
+struct MutFlatLicmSpec {
+  is_unique_owned: bool,
+  preserves_length: bool,
+  is_flat_numeric: bool,
+  hoisted_count: int,
+}
+
+/// Returns `true` when [s] can hoist the mutable flat array data pointer and length into the preheader.
+///
+/// ## Params
+/// - [s]: Candidate [MutFlatLicmSpec].
+///
+/// ## Returns
+/// `true` iff all uniqueness, fixed-length, and budget invariants hold.
+can_hoist_mut_flat_header(s: MutFlatLicmSpec) -> bool = s.is_unique_owned
+  && s.preserves_length
+  && s.is_flat_numeric
+  && s.hoisted_count < MAX_HOISTED_MUT_ARRS;

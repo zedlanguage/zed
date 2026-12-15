@@ -1,0 +1,29 @@
+//! Wave O15-B preallocated `Theta` fast-push lowering (`FlatI64`/`FlatF64` unchecked append).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_o15b_push.rs
+
+/// Preheader guard parameters for a preallocated `Theta` fast-push loop (`FastPushGuardSpec`).
+///
+/// ## Fields
+/// - [is_unique_seed]: `true` when the seed array is uniquely owned (`rc == 1`).
+/// - [prealloc_cap]: Preallocated element capacity of the flat buffer.
+/// - [known_trip_count]: Proven upper bound on loop iterations.
+/// - [is_flat_numeric]: `true` when the array carrier is `FlatI64` or `FlatF64`.
+struct FastPushGuardSpec {
+  is_unique_seed: bool,
+  prealloc_cap: int,
+  known_trip_count: int,
+  is_flat_numeric: bool,
+}
+
+/// Returns `true` when [g] can emit inline unchecked `FlatVec` pushes without capacity growth checks.
+///
+/// ## Params
+/// - [g]: Candidate [FastPushGuardSpec].
+///
+/// ## Returns
+/// `true` iff capacity covers every iteration and ownership is unique.
+can_emit_fast_theta_push(g: FastPushGuardSpec) -> bool = g.is_unique_seed
+  && g.is_flat_numeric
+  && g.known_trip_count >= 0
+  && g.prealloc_cap >= g.known_trip_count;
