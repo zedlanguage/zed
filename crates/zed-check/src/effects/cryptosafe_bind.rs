@@ -280,3 +280,22 @@ pub(super) fn facet_call_is_secret(
         _ => false,
     }
 }
+
+pub(super) fn push_non_lambda_children(ast: &AstArena, eid: ExprId, out: &mut Vec<ExprId>) {
+    let Some(expr) = ast.expr(eid) else {
+        return;
+    };
+    if matches!(expr, Expr::Lambda { .. }) {
+        return;
+    }
+    if let Expr::Block { stmts, tail } = expr {
+        if let Some(t) = tail {
+            out.push(*t);
+        }
+        for &sid in stmts {
+            super::walk::push_stmt_body_exprs(ast, sid, out);
+        }
+    } else {
+        super::walk::push_non_block_children(expr, out);
+    }
+}

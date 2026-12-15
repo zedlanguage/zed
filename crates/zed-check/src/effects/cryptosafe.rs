@@ -463,7 +463,7 @@ fn expr_depends_on_secret(
             }
             stack.push((eid, true));
             kids.clear();
-            push_non_lambda_children(ast, eid, &mut kids);
+            super::cryptosafe_bind::push_non_lambda_children(ast, eid, &mut kids);
             for &k in &kids {
                 stack.push((k, false));
             }
@@ -478,29 +478,10 @@ fn expr_depends_on_secret(
         }
         if !is_sec {
             kids.clear();
-            push_non_lambda_children(ast, eid, &mut kids);
+            super::cryptosafe_bind::push_non_lambda_children(ast, eid, &mut kids);
             is_sec = kids.iter().any(|k| memo.get(k.0).copied().unwrap_or(false));
         }
         let _ = memo.insert(eid.0, is_sec);
     }
     memo.get(root.0).copied().unwrap_or(false)
-}
-
-fn push_non_lambda_children(ast: &AstArena, eid: ExprId, out: &mut Vec<ExprId>) {
-    let Some(expr) = ast.expr(eid) else {
-        return;
-    };
-    if matches!(expr, Expr::Lambda { .. }) {
-        return;
-    }
-    if let Expr::Block { stmts, tail } = expr {
-        if let Some(t) = tail {
-            out.push(*t);
-        }
-        for &sid in stmts {
-            push_stmt_body_exprs(ast, sid, out);
-        }
-    } else {
-        push_non_block_children(expr, out);
-    }
 }
