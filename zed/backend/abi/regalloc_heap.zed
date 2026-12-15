@@ -5,9 +5,13 @@
 //! Pure module (`PortCaps = []`). Every heap swap binds child/parent scalars before calling `si` on the
 //! uniquely owned heap buffer (`RC=1`), guaranteeing zero copy-on-write cloning during sift-up/sift-down.
 
+import consts.{NO_REG, RA_CLOBBER_SCAN_LIMIT, STACK_ALIGN_BYTES, VEC_SPILL_BYTES, WORD_BYTES};
+
 import reg_model.{ArchRegModel};
 
 import util.{align_up, fill_i, gi, si};
+
+local PAR_COPY_MISSING_VAL: int = -999999;
 
 // --- 1. `O(log N)` Single-Array `RC=1` Binary Min-Heap ---
 
@@ -88,7 +92,7 @@ range_hits_sorted(positions: [int], start_p: int, end_p: int) -> bool {
       initial r = positions.len;
       while l < r;
       mid = shr(l + r, 1);
-      if gi(positions, mid, -1) <= start_p {
+      if gi(positions, mid, NO_REG) <= start_p {
         l' = mid + 1;
       } else {
         r' = mid;
@@ -106,7 +110,7 @@ range_clobber_mask(pos_arr: [int], mask_arr: [int], start_p: int, end_p: int) ->
       initial r = pos_arr.len;
       while l < r;
       mid = shr(l + r, 1);
-      if gi(pos_arr, mid, -1) <= start_p {
+      if gi(pos_arr, mid, NO_REG) <= start_p {
         l' = mid + 1;
       } else {
         r' = mid;
@@ -115,7 +119,7 @@ range_clobber_mask(pos_arr: [int], mask_arr: [int], start_p: int, end_p: int) ->
     loop idx {
       initial .acc = 0;
       initial cur = lo;
-      while cur < pos_arr.len && gi(pos_arr, cur, end_p + 1) <= end_p && idx < 32;
+      while cur < pos_arr.len && gi(pos_arr, cur, end_p + 1) <= end_p && idx < RA_CLOBBER_SCAN_LIMIT;
       acc' = bitOr(acc, gi(mask_arr, cur, 0));
       cur' = cur + 1;
     }.acc
@@ -124,9 +128,9 @@ range_clobber_mask(pos_arr: [int], mask_arr: [int], start_p: int, end_p: int) ->
 
 /// Builds a physical-register-to-pool-slot lookup array (`-1` for non-pool registers).
 build_phys_to_slot(pool_regs: [int], width: int) -> [int] = loop i {
-  initial .m = fill_i(if width > 0 then width else 1, -1);
+  initial .m = fill_i(if width > 0 then width else 1, NO_REG);
   while i < pool_regs.len;
-  m' = si(m, gi(pool_regs, i, -1), i);
+  m' = si(m, gi(pool_regs, i, NO_REG), i);
 }.m;
 
 // --- 2. `8 B` GPR / `16 B` Vec Spill Layout + Win64 `32 B` Shadow Space ---
@@ -151,8 +155,8 @@ compute_spill_layout(
   out_arg_bytes: int,
 ) -> SpillLayout {
   shadow = model.abi.shadow_space_bytes;
-  out_area = align_up(if out_arg_bytes > shadow then out_arg_bytes else shadow, 16);
-  vec_base = align_up(out_area, 16);
+  out_area = align_up(if out_arg_bytes > shadow then out_arg_bytes else shadow, STACK_ALIGN_BYTES);
+  vec_base = align_up(out_area, STACK_ALIGN_BYTES);
   gpr_base = vec_base + vec_spill_count * model.vec_spill_bytes;
   total = align_up(gpr_base + gpr_spill_count * model.gpr_spill_bytes, model.abi.stack_align_bytes);
   SpillLayout(
@@ -168,8 +172,8 @@ compute_spill_layout(
 
 /// Computes exact `[sp + off]` byte offset for spill slot [slot] (`is_vec` selects `16 B` vs `8 B` stride).
 spill_slot_offset(layout: SpillLayout, slot: int, is_vec: bool) -> int = if is_vec {
-  layout.vec_spill_base + slot * 16
-} else { layout.gpr_spill_base + slot * 8 };
+  layout.vec_spill_base + slot * VEC_SPILL_BYTES
+} else { layout.gpr_spill_base + slot * WORD_BYTES };
 
 // --- 3. Cycle-Safe `O(k log k)` Parallel-Copy (`par_copy`) Lowering ---
 
@@ -210,7 +214,7 @@ local drain_par_ready(
     initial head = 0;
     initial .rm = wk.rem;
     while head < rdy.len;
-    m = gi(rdy, head, -1);
+    m = gi(rdy, head, NO_REG);
     head' = head + 1;
     if m >= 0 && gi(dn, m, 1) == 0 {
       s_loc = gi(srcs, m, 0);
@@ -219,7 +223,7 @@ local drain_par_ready(
       ms' = nms;
       dn' = si(dn, m, 1);
       rm' = rm - 1;
-      w = writer.get(s_loc) else #notFound -> -1;
+      w = writer.get(s_loc) else #notFound -> NO_REG;
       if w >= 0 && gi(dn, w, 1) == 0 {
         nv = gi(iu, w, 1) - 1;
         iu' = si(iu, w, nv);
@@ -265,7 +269,7 @@ local break_par_cycle(
       (nmd, nms) = emit_move_pair(md, ms, d_loc, s_loc, reg_lim, mem_tmp);
       md' = nmd;
       ms' = nms;
-      nxt = writer.get(s_loc) else #notFound -> -1;
+      nxt = writer.get(s_loc) else #notFound -> NO_REG;
       if nxt < 0 || gi(dn, nxt, 1) != 0 {
         active' = false;
       } else {
@@ -305,7 +309,7 @@ lower_par_copy(model: ArchRegModel, dsts: [int], srcs: [int], is_vec: bool) -> P
       initial .iu = fill_i(k, 0);
       while j < k;
       if gi(w_res.dn, j, 0) == 0 {
-        w = w_res.wm.get(gi(srcs, j, 0)) else #notFound -> -1;
+        w = w_res.wm.get(gi(srcs, j, 0)) else #notFound -> NO_REG;
         if w >= 0 {
           old = gi(iu, w, 0);
           iu' = si(iu, w, old + 1);
@@ -352,22 +356,22 @@ verify_par_copy_semantics(dsts: [int], srcs: [int], plan: ParCopyPlan, init_vals
   after = loop i {
     initial .st = init_vals;
     while i < plan.moves_dst.len;
-    d = gi(plan.moves_dst, i, -1);
-    s = gi(plan.moves_src, i, -1);
-    v = gi(st, s, -999999);
+    d = gi(plan.moves_dst, i, NO_REG);
+    s = gi(plan.moves_src, i, NO_REG);
+    v = gi(st, s, PAR_COPY_MISSING_VAL);
     st' = si(st, d, v);
   }.st;
   is_dst = loop i {
     initial .m = fill_i(init_vals.len, 0);
     while i < dsts.len;
-    m' = si(m, gi(dsts, i, -1), 1);
+    m' = si(m, gi(dsts, i, NO_REG), 1);
   }.m;
   ok_dsts = loop i {
     initial .ok = true;
     while i < dsts.len && ok;
-    d = gi(dsts, i, -1);
-    s = gi(srcs, i, -1);
-    if gi(after, d, -1) != gi(init_vals, s, -2) {
+    d = gi(dsts, i, NO_REG);
+    s = gi(srcs, i, NO_REG);
+    if gi(after, d, NO_REG) != gi(init_vals, s, -2) {
       ok' = false;
     };
   }.ok;
@@ -377,7 +381,7 @@ verify_par_copy_semantics(dsts: [int], srcs: [int], plan: ParCopyPlan, init_vals
     if gi(is_dst, loc, 0) == 0
       && loc != plan.scratch_reg
       && loc != plan.scratch_mem_reg
-      && gi(after, loc, -1) != gi(init_vals, loc, -2) {
+      && gi(after, loc, NO_REG) != gi(init_vals, loc, -2) {
       ok' = false;
     };
   }.ok

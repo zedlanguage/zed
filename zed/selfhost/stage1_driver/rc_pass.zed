@@ -1,0 +1,482 @@
+//! SSA CFG Perceus RC type inference and backward liveness analysis for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Infers per-vreg RC kinds (`RC_NONE`, `RC_PTR`, `RC_TAG_*`) from lowering
+//! annotations, user/runtime call signatures, and phi fixed-point propagation, then computes exact per-block
+//! RC liveness sets (`live_in`, `live_out`) and predecessor counts.
+
+import bytes_util.{gi, si};
+
+import ir.{
+  IR_BLOCK_PARAM,
+  IR_BR_IF,
+  IR_CALL,
+  IR_CALL_INDIRECT,
+  IR_CALL_WORD,
+  IR_JMP,
+  IR_LOAD_I64,
+  IR_RET,
+  IR_RET_WORD,
+  IR_RODATA_ADDR,
+  IR_SELECT,
+  IR_STORE_I64,
+  IR_TAIL_CALL,
+  IR_TAIL_CALL_INDIRECT,
+  IR_WORD_HI,
+};
+
+import stage1_driver.ir_build.{IrBuilder};
+
+import stage1_driver.ir_build_ext.{irb_flush_rc_tables};
+
+import stage1_driver.lower_frames.{ExtPool};
+
+import stage1_driver.rc_meta.{
+  RC_NONE,
+  RC_PTR,
+  RC_TAG_IN,
+  RC_TAG_NOTIN,
+  RC_TAG_ZERO,
+  rt_call_rc_sig,
+  s1_tagged_rc_info,
+  s1_type_word_is_rc,
+};
+
+import stage1_driver.rodata.{RodataPool, rodata_intern_u64s};
+
+import stage1_driver.s1_types.{s1_type_is_tagged};
+
+import stage1_driver.types.{ModuleEnv, empty_fn_sig};
+
+/// Complete RC metadata and CFG liveness analysis result for one lowered [IrBuilder].
+///
+/// ## Fields
+/// - [has_rc]: `true` iff at least one SSA vreg in the function is refcounted.
+/// - [vrc]: Per-vreg RC kind (`RC_NONE`, `RC_PTR`, `RC_TAG_*`).
+/// - [vtag]: Per-vreg tag vreg ID for `RC_TAG_*`, else `-1`.
+/// - [vaux]: Per-vreg `aux_tag` (`RC_TAG_EQ`) or `.rodata` byte offset (`RC_TAG_IN`/`RC_TAG_NOTIN`).
+/// - [live_in]: Per-block set of RC vregs live at block entry (including `IR_BLOCK_PARAM`s).
+/// - [live_out]: Per-block set of RC vregs live after block terminator.
+/// - [pred_cnt]: Predecessor count per block (`0..<num_blocks`).
+/// - [single_br_pred]: For blocks with `pred_cnt == 1` from `IR_BR_IF`, the predecessor block ID, else `-1`.
+struct RcAnalysis {
+  has_rc: bool,
+  vrc: [int],
+  vtag: [int],
+  vaux: [int],
+  live_in: [Set(int)],
+  live_out: [Set(int)],
+  pred_cnt: [int],
+  single_br_pred: [int],
+}
+
+/// Returns `true` iff vreg [v] is a deferred `.rodata` table pointer (non-RC).
+local is_rc_patch_vreg(b: IrBuilder, v: int) -> bool = loop k {
+  initial .hit = false;
+  while k < b.rc_patch_vreg.len && !hit;
+  if gi(b.rc_patch_vreg, k, -1) == v {
+    hit' = true;
+  };
+}.hit;
+
+/// Resolves `.rodata` table offsets into `vaux` for any pre-marked `RC_TAG_IN`/`RC_TAG_NOTIN` vregs.
+local resolve_premarked_vaux(b: IrBuilder, tbl_offs: [int]) -> [int] = loop v {
+  initial .out = b.vreg_rc_aux;
+  while v < b.ops.len;
+  k = gi(b.vreg_rc, v, 0);
+  if k == RC_TAG_IN || k == RC_TAG_NOTIN {
+    tidx = gi(b.vreg_rc_aux, v, 0);
+    out' = si(out, v, gi(tbl_offs, tidx, 0));
+  };
+}.out;
+
+/// Infers initial `vrc`/`vtag`/`vaux` from opcodes (`IR_RODATA_ADDR`, `IR_CALL`, `IR_WORD_HI`).
+local infer_op_rc(b: IrBuilder, mod_env: ModuleEnv, exts: ExtPool, rd: RodataPool, tbl_offs: [int]) -> (
+  [int],
+  [int],
+  [int],
+  RodataPool,
+) {
+  fn_cnt = mod_env.fns.len;
+  vaux0 = resolve_premarked_vaux(b, tbl_offs);
+  st = loop v {
+    initial .vrc = b.vreg_rc;
+    initial .vtag = b.vreg_rc_tag;
+    initial .vaux = vaux0;
+    initial .cur_rd = rd;
+    while v < b.ops.len;
+    if gi(vrc, v, 0) == RC_NONE {
+      op = gi(b.ops, v, 0);
+      if op == IR_RODATA_ADDR && !is_rc_patch_vreg(b, v) {
+        vrc' = si(vrc, v, RC_PTR);
+      } else if op == IR_CALL {
+        sym = gi(b.a0, v, -1);
+        if sym >= 0 && sym < fn_cnt {
+          sig = mod_env.fns[sym] else #outOfBounds -> empty_fn_sig();
+          if !s1_type_is_tagged(sig.ret_type) && s1_type_word_is_rc(mod_env, sig.ret_type) {
+            vrc' = si(vrc, v, RC_PTR);
+          };
+        } else if sym >= fn_cnt {
+          nm = exts.names[sym - fn_cnt] else #outOfBounds -> "";
+          if rt_call_rc_sig(nm).ret_mode == 1 {
+            vrc' = si(vrc, v, RC_PTR);
+          };
+        };
+      } else if op == IR_WORD_HI {
+        lo = gi(b.a0, v, -1);
+        sym = if lo >= 0 then gi(b.a0, lo, -1) else -1;
+        if sym >= 0 && sym < fn_cnt {
+          sig = mod_env.fns[sym] else #outOfBounds -> empty_fn_sig();
+          if s1_type_is_tagged(sig.ret_type) {
+            info = s1_tagged_rc_info(mod_env, sig.ret_type);
+            if info.kind != RC_NONE {
+              vrc' = si(vrc, v, info.kind);
+              vtag' = si(vtag, v, lo);
+              if info.kind == RC_TAG_IN || info.kind == RC_TAG_NOTIN {
+                (rd2, off) = rodata_intern_u64s(cur_rd, info.tag_list);
+                cur_rd' = rd2;
+                vaux' = si(vaux, v, off);
+              } else {
+                vaux' = si(vaux, v, info.aux_tag);
+              };
+            };
+          };
+        } else if sym >= fn_cnt {
+          nm = exts.names[sym - fn_cnt] else #outOfBounds -> "";
+          if rt_call_rc_sig(nm).ret_mode == 2 {
+            vrc' = si(vrc, v, RC_TAG_ZERO);
+            vtag' = si(vtag, v, lo);
+          };
+        };
+      };
+    };
+  };
+  (st.vrc, st.vtag, st.vaux, st.cur_rd)
+}
+
+/// Finds the destination `IR_BLOCK_PARAM` in phi slice `[pstart..pstart+plen)` receiving [src_tag].
+local find_phi_tag_dst(b: IrBuilder, pstart: int, plen: int, src_tag: int) -> int = loop k {
+  initial .res = -1;
+  while k < plen && res < 0;
+  if gi(b.phi_srcs, pstart + k, -1) == src_tag {
+    res' = gi(b.phi_dsts, pstart + k, -1);
+  };
+}.res;
+
+/// Propagates RC kinds across `IR_SELECT` and `IR_JMP` phi edges to fixed point.
+local propagate_phi_rc(b: IrBuilder, vrc0: [int], vtag0: [int], vaux0: [int]) -> ([int], [int], [int]) {
+  n = b.ops.len;
+  fin = loop {
+    initial .vrc = vrc0;
+    initial .vtag = vtag0;
+    initial .vaux = vaux0;
+    initial changed = true;
+    while changed;
+    step = loop v {
+      initial .rc = vrc;
+      initial .tg = vtag;
+      initial .ax = vaux;
+      initial .ch = false;
+      while v < n;
+      op = gi(b.ops, v, 0);
+      if op == IR_SELECT && gi(rc, v, 0) == RC_NONE {
+        t = gi(b.a1, v, -1);
+        f = gi(b.a2, v, -1);
+        src = if t >= 0 && gi(rc, t, 0) != RC_NONE then t else f;
+        if src >= 0 && gi(rc, src, 0) != RC_NONE {
+          rc' = si(rc, v, gi(rc, src, 0));
+          tg' = si(tg, v, gi(tg, src, -1));
+          ax' = si(ax, v, gi(ax, src, 0));
+          ch' = true;
+        };
+      } else if op == IR_JMP {
+        ps = gi(b.a1, v, 0);
+        pl = gi(b.a2, v, 0);
+        ph = loop k {
+          initial .rc2 = rc;
+          initial .tg2 = tg;
+          initial .ax2 = ax;
+          initial .ch2 = ch;
+          while k < pl;
+          d = gi(b.phi_dsts, ps + k, -1);
+          s = gi(b.phi_srcs, ps + k, -1);
+          sk = if s >= 0 then gi(rc2, s, 0) else 0;
+          if d >= 0 && gi(rc2, d, 0) == RC_NONE && sk != RC_NONE {
+            if sk >= RC_TAG_ZERO {
+              st_v = gi(tg2, s, -1);
+              dt_v = find_phi_tag_dst(b, ps, pl, st_v);
+              b0_len = gi(b.block_len, 0, 0);
+              safe_tag = if dt_v >= 0 then dt_v else if st_v >= 0 && st_v < b0_len then st_v else -1;
+              if safe_tag >= 0 {
+                rc2' = si(rc2, d, sk);
+                ax2' = si(ax2, d, gi(ax2, s, 0));
+                tg2' = si(tg2, d, safe_tag);
+                ch2' = true;
+              };
+            } else {
+              rc2' = si(rc2, d, sk);
+              ax2' = si(ax2, d, gi(ax2, s, 0));
+              ch2' = true;
+            };
+          };
+        };
+        rc' = ph.rc2;
+        tg' = ph.tg2;
+        ax' = ph.ax2;
+        ch' = ph.ch2;
+      };
+    };
+    vrc' = step.rc;
+    vtag' = step.tg;
+    vaux' = step.ax;
+    changed' = step.ch;
+  };
+  (fin.vrc, fin.vtag, fin.vaux)
+}
+
+/// Inserts [v] into [uses] when [v] is an RC vreg not already in [defs].
+local add_rc_use(uses: Set(int), defs: Set(int), vrc: [int], v: int) -> Set(int) = if v >= 0
+  && gi(vrc, v, 0) != RC_NONE
+  && !defs.contains(v) then uses.insert(v) else uses;
+
+/// Collects per-block RC `use` and `def` sets for instruction [i] in [b].
+local scan_inst_rc_uses(b: IrBuilder, vrc: [int], i: int, uses: Set(int), defs: Set(int)) -> Set(int) {
+  op = gi(b.ops, i, 0);
+  if op == IR_LOAD_I64 || op == IR_RET { add_rc_use(uses, defs, vrc, gi(b.a0, i, -1)) } else if op
+    == IR_STORE_I64
+    || op == IR_RET_WORD {
+    u1 = add_rc_use(uses, defs, vrc, gi(b.a0, i, -1));
+    add_rc_use(u1, defs, vrc, gi(b.a1, i, -1))
+  } else if op == IR_SELECT {
+    u1 = add_rc_use(uses, defs, vrc, gi(b.a1, i, -1));
+    add_rc_use(u1, defs, vrc, gi(b.a2, i, -1))
+  } else if op == IR_CALL
+    || op == IR_CALL_INDIRECT
+    || op == IR_CALL_WORD
+    || op == IR_TAIL_CALL
+    || op == IR_TAIL_CALL_INDIRECT {
+    cs = gi(b.a1, i, 0);
+    cl = gi(b.a2, i, 0);
+    loop k {
+      initial .u = uses;
+      while k < cl;
+      u' = add_rc_use(u, defs, vrc, gi(b.call_args, cs + k, -1));
+    }.u
+  } else if op == IR_JMP {
+    ps = gi(b.a1, i, 0);
+    pl = gi(b.a2, i, 0);
+    loop k {
+      initial .u = uses;
+      while k < pl;
+      u' = add_rc_use(u, defs, vrc, gi(b.phi_srcs, ps + k, -1));
+    }.u
+  } else if op >= 4 && op <= 16 {
+    u1 = add_rc_use(uses, defs, vrc, gi(b.a0, i, -1));
+    add_rc_use(u1, defs, vrc, gi(b.a1, i, -1))
+  } else { uses }
+}
+
+/// Computes block `use`/`def`/`block_params`, predecessor counts, and `IR_BR_IF` single-pred links.
+local build_cfg_sets(b: IrBuilder, vrc: [int]) -> ([Set(int)], [Set(int)], [Set(int)], [int], [int]) {
+  nb = b.block_start.len;
+  z_pred = loop k {
+    initial .p: [int] = [];
+    initial .sb: [int] = [];
+    while k < nb;
+    p' = p.push(0);
+    sb' = sb.push(-1);
+  };
+  st = loop blk {
+    initial .b_use: [Set(int)] = [];
+    initial .b_def: [Set(int)] = [];
+    initial .b_bp: [Set(int)] = [];
+    initial .pcnt = z_pred.p;
+    initial .sbr = z_pred.sb;
+    while blk < nb;
+    bs = gi(b.block_start, blk, 0);
+    bl = gi(b.block_len, blk, 0);
+    scan = loop j {
+      initial .u: Set(int) = Set();
+      initial .d: Set(int) = Set();
+      initial .bp: Set(int) = Set();
+      while j < bl;
+      idx = bs + j;
+      u' = scan_inst_rc_uses(b, vrc, idx, u, d);
+      if gi(vrc, idx, 0) != RC_NONE {
+        d' = d.insert(idx);
+        if gi(b.ops, idx, 0) == IR_BLOCK_PARAM {
+          bp' = bp.insert(idx);
+        };
+      };
+    };
+    b_use' = b_use.push(scan.u);
+    b_def' = b_def.push(scan.d);
+    b_bp' = b_bp.push(scan.bp);
+    if bl > 0 {
+      ti = bs + bl - 1;
+      top = gi(b.ops, ti, 0);
+      if top == IR_JMP {
+        t = gi(b.a0, ti, -1);
+        if t >= 0 && t < nb {
+          pcnt' = si(pcnt, t, gi(pcnt, t, 0) + 1);
+          sbr' = si(sbr, t, -1);
+        };
+      } else if top == IR_BR_IF {
+        t1 = gi(b.a1, ti, -1);
+        t2 = gi(b.a2, ti, -1);
+        p1 = if t1 >= 0 && t1 < nb then si(pcnt, t1, gi(pcnt, t1, 0) + 1) else pcnt;
+        s1 = if t1 >= 0 && t1 < nb then si(sbr, t1, if gi(p1, t1, 0) == 1 then blk else -1) else sbr;
+        p2 = if t2 >= 0 && t2 < nb then si(p1, t2, gi(p1, t2, 0) + 1) else p1;
+        s2 = if t2 >= 0 && t2 < nb then si(s1, t2, if gi(p2, t2, 0) == 1 then blk else -1) else s1;
+        pcnt' = p2;
+        sbr' = s2;
+      };
+    };
+  };
+  (st.b_use, st.b_def, st.b_bp, st.pcnt, st.sbr)
+}
+
+/// Inserts all elements of [src] (excluding [excl]) into [dst], returning `(new_dst, grew)`.
+local union_set_excl(dst: Set(int), src: Set(int), excl: Set(int), all_rc: [int]) -> (Set(int), bool) {
+  st = loop k {
+    initial .out = dst;
+    initial .grew = false;
+    while k < all_rc.len;
+    v = gi(all_rc, k, -1);
+    if src.contains(v) && !excl.contains(v) && !out.contains(v) {
+      out' = out.insert(v);
+      grew' = true;
+    };
+  };
+  (st.out, st.grew)
+}
+
+/// Runs backward fixed-point liveness over all RC vregs in [b].
+local solve_rc_liveness(b: IrBuilder, vrc: [int], b_use: [Set(int)], b_def: [Set(int)], b_bp: [Set(int)]) -> (
+  [Set(int)],
+  [Set(int)],
+) {
+  nb = b.block_start.len;
+  all_rc = loop v {
+    initial .out: [int] = [];
+    while v < b.ops.len;
+    if gi(vrc, v, 0) != RC_NONE {
+      out' = out.push(v);
+    };
+  }.out;
+  init_out = loop k {
+    initial .s: [Set(int)] = [];
+    while k < nb;
+    s' = s.push(Set());
+  }.s;
+  fin = loop {
+    initial .lin = b_use;
+    initial .lout = init_out;
+    initial changed = true;
+    while changed;
+    step = loop rev {
+      initial .ci = lin;
+      initial .co = lout;
+      initial .ch = false;
+      while rev < nb;
+      blk = nb - 1 - rev;
+      bs = gi(b.block_start, blk, 0);
+      bl = gi(b.block_len, blk, 0);
+      o0 = co[blk] else #outOfBounds -> Set();
+      (o1, ch1) = if bl > 0 {
+        ti = bs + bl - 1;
+        top = gi(b.ops, ti, 0);
+        if top == IR_JMP {
+          t = gi(b.a0, ti, -1);
+          if t >= 0 && t < nb {
+            union_set_excl(o0, ci[t] else #outOfBounds -> Set(), b_bp[t] else #outOfBounds -> Set(), all_rc)
+          } else { (o0, false) }
+        } else if top == IR_BR_IF {
+          t1 = gi(b.a1, ti, -1);
+          t2 = gi(b.a2, ti, -1);
+          (oa, ca) = if t1 >= 0 && t1 < nb {
+            union_set_excl(o0, ci[t1] else #outOfBounds -> Set(), b_bp[t1] else #outOfBounds -> Set(), all_rc)
+          } else { (o0, false) };
+          (ob, cb) = if t2 >= 0 && t2 < nb {
+            union_set_excl(oa, ci[t2] else #outOfBounds -> Set(), b_bp[t2] else #outOfBounds -> Set(), all_rc)
+          } else { (oa, false) };
+          (ob, ca || cb)
+        } else { (o0, false) }
+      } else { (o0, false) };
+      i0 = ci[blk] else #outOfBounds -> Set();
+      (i1, ch2) = union_set_excl(i0, o1, b_def[blk] else #outOfBounds -> Set(), all_rc);
+      if ch1 {
+        co' = co.set(blk, o1) else #outOfBounds -> co;
+      };
+      if ch2 {
+        ci' = ci.set(blk, i1) else #outOfBounds -> ci;
+      };
+      if ch1 || ch2 {
+        ch' = true;
+      };
+    };
+    lin' = step.ci;
+    lout' = step.co;
+    changed' = step.ch;
+  };
+  (fin.lin, fin.lout)
+}
+
+/// Runs full Perceus RC inference and backward CFG liveness analysis on [b0].
+///
+/// ## Params
+/// - [b0]: Completed [IrBuilder] right before `irb_finish`.
+/// - [mod_env]: Active module environment.
+/// - [exts]: External runtime symbol pool.
+/// - [rd]: Active [RodataPool].
+///
+/// ## Returns
+/// Triple `(flushed_builder, updated_rodata, rc_analysis)`.
+rc_analyze_fn(b0: IrBuilder, mod_env: ModuleEnv, exts: ExtPool, rd: RodataPool) -> (
+  IrBuilder,
+  RodataPool,
+  RcAnalysis,
+) {
+  (b1, rd1, tbl_offs) = irb_flush_rc_tables(b0, rd);
+  (vrc1, vtag1, vaux1, rd2) = infer_op_rc(b1, mod_env, exts, rd1, tbl_offs);
+  (vrc, vtag, vaux) = propagate_phi_rc(b1, vrc1, vtag1, vaux1);
+  has_rc = loop v {
+    initial .yes = false;
+    while v < vrc.len && !yes;
+    if gi(vrc, v, 0) != RC_NONE {
+      yes' = true;
+    };
+  }.yes;
+  if !has_rc {
+    (
+      b1,
+      rd2,
+      RcAnalysis(
+        has_rc: false,
+        vrc:,
+        vtag:,
+        vaux:,
+        live_in: [],
+        live_out: [],
+        pred_cnt: [],
+        single_br_pred: [],
+      ),
+    )
+  } else {
+    (b_use, b_def, b_bp, pcnt, sbr) = build_cfg_sets(b1, vrc);
+    (lin, lout) = solve_rc_liveness(b1, vrc, b_use, b_def, b_bp);
+    (
+      b1,
+      rd2,
+      RcAnalysis(
+        has_rc: true,
+        vrc:,
+        vtag:,
+        vaux:,
+        live_in: lin,
+        live_out: lout,
+        pred_cnt: pcnt,
+        single_br_pred: sbr,
+      ),
+    )
+  }
+}

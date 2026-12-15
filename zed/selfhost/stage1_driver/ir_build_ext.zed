@@ -3,7 +3,7 @@
 //!
 //! Pure module (`PortCaps = []`). Keeps [stage1_driver.ir_build] compact while sharing its exact [IrBuilder].
 
-import bytes_util.{gi};
+import bytes_util.{gi, si};
 
 import ir.{
   IR_BLOCK_PARAM,
@@ -11,12 +11,17 @@ import ir.{
   IR_CONST_F64,
   IR_FSUB,
   IR_PARAM,
+  IR_RODATA_ADDR,
   IR_SYM_ADDR_PC32,
   TY_F64,
   TY_I64,
 };
 
 import stage1_driver.ir_build.{IrBuilder, irb_emit, irb_push_call_args};
+
+import stage1_driver.rc_meta.{RC_TAG_IN, RC_TAG_NOTIN, TaggedRcInfo};
+
+import stage1_driver.rodata.{RodataPool, rodata_intern_u64s};
 
 /// Emits a 64-bit IEEE-754 `f64` constant with raw signed bit pattern [bits].
 irb_const_f64(b: IrBuilder, bits: int) -> (IrBuilder, int) = irb_emit(
@@ -91,4 +96,60 @@ irb_emit_call_indirect(b: IrBuilder, fn_ptr: int, args: [int], ret_ty: int) -> (
 irb_emit_f64_neg(b: IrBuilder, v: int) -> (IrBuilder, int) {
   (b1, nz) = irb_const_f64(b, -9223372036854775807 - 1);
   irb_emit(b1, IR_FSUB, TY_F64, nz, v, 0, 0, 0)
+}
+
+/// Marks SSA vreg [v] with Perceus RC kind [kind] (`RC_NONE` or `RC_PTR`).
+irb_mark_rc(b: IrBuilder, v: int, kind: int) -> IrBuilder = if v >= 0 && v < b.vreg_rc.len then b with {
+  vreg_rc = si(b.vreg_rc, v, kind),
+} else b;
+
+/// Registers a 64-bit `.rodata` table [words] on [b] and returns `(updated_builder, table_idx)`.
+irb_add_rc_table(b: IrBuilder, words: [int]) -> (IrBuilder, int) {
+  idx = b.rc_tables.len;
+  (b with { rc_tables = b.rc_tables.push(words) }, idx)
+}
+
+/// Marks tagged payload vreg [pay_v] with [info] linked to tag vreg [tag_v].
+irb_mark_rc_tagged(b: IrBuilder, pay_v: int, tag_v: int, info: TaggedRcInfo) -> IrBuilder = if pay_v < 0
+  || pay_v >= b.vreg_rc.len { b } else if info.kind == RC_TAG_IN || info.kind == RC_TAG_NOTIN {
+  (b1, tidx) = irb_add_rc_table(b, info.tag_list);
+  b1 with {
+    vreg_rc = si(b1.vreg_rc, pay_v, info.kind),
+    vreg_rc_tag = si(b1.vreg_rc_tag, pay_v, tag_v),
+    vreg_rc_aux = si(b1.vreg_rc_aux, pay_v, tidx),
+  }
+} else {
+  b with {
+    vreg_rc = si(b.vreg_rc, pay_v, info.kind),
+    vreg_rc_tag = si(b.vreg_rc_tag, pay_v, tag_v),
+    vreg_rc_aux = si(b.vreg_rc_aux, pay_v, info.aux_tag),
+  }
+};
+
+/// Emits a non-RC `IR_RODATA_ADDR` referencing deferred `u64` table [words], patched at finish time.
+irb_emit_rc_table_addr(b: IrBuilder, words: [int]) -> (IrBuilder, int) {
+  (b1, tidx) = irb_add_rc_table(b, words);
+  (b2, v) = irb_emit(b1, IR_RODATA_ADDR, TY_I64, 0, 0, 0, 0, 0);
+  (b2 with { rc_patch_vreg = b2.rc_patch_vreg.push(v), rc_patch_tbl = b2.rc_patch_tbl.push(tidx) }, v)
+}
+
+/// Flushes all deferred `rc_tables` in [b] into [rd], patching placeholder `IR_RODATA_ADDR` immediates.
+irb_flush_rc_tables(b: IrBuilder, rd: RodataPool) -> (IrBuilder, RodataPool, [int]) {
+  st = loop t {
+    initial .cur_rd = rd;
+    initial .offs: [int] = [];
+    while t < b.rc_tables.len;
+    (rd2, off) = rodata_intern_u64s(cur_rd, b.rc_tables[t] else #outOfBounds -> []);
+    cur_rd' = rd2;
+    offs' = offs.push(off);
+  };
+  im2 = loop k {
+    initial .im = b.imm;
+    while k < b.rc_patch_vreg.len;
+    v = gi(b.rc_patch_vreg, k, -1);
+    tidx = gi(b.rc_patch_tbl, k, -1);
+    off = gi(st.offs, tidx, 0);
+    im' = if v >= 0 && v < im.len then si(im, v, off) else im;
+  }.im;
+  (b with { imm = im2 }, st.cur_rd, st.offs)
 }

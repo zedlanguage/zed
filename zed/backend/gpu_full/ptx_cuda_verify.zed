@@ -2,6 +2,72 @@
 //! tracked `@%p bra`/`@%p ret` vs `bar.sync`/`barrier.sync` uniformity) verifier
 //! (`zed/backend/gpu_full/ptx_cuda_verify.zed`, `PortCaps = []`, `design/05-04 §4.3`).
 
+local PCV_CH_TAB = 9;
+
+local PCV_CH_LF = 10;
+
+local PCV_CH_SP = 32;
+
+local PCV_CH_BANG = 33;
+
+local PCV_CH_DOLLAR = 36;
+
+local PCV_CH_PCT = 37;
+
+local PCV_CH_ZERO = 48;
+
+local PCV_CH_NINE = 57;
+
+local PCV_CH_COLON = 58;
+
+local PCV_CH_SEMI = 59;
+
+local PCV_CH_AT = 64;
+
+local PCV_CH_A = 65;
+
+local PCV_CH_Z = 90;
+
+local PCV_CH_LBRACK = 91;
+
+local PCV_CH_USCORE = 95;
+
+local PCV_CH_LA = 97;
+
+local PCV_CH_LP = 112;
+
+local PCV_CH_LZ = 122;
+
+local PCV_CH_LBRACE = 123;
+
+local PCV_CH_RBRACE = 125;
+
+local PCV_DEC_BASE = 10;
+
+local PCV_HASH_LEN_MUL = 1315423911;
+
+local PCV_HASH_SEED = 2166136261;
+
+local PCV_HASH_STEP = 131;
+
+local PCV_HASH_MOD = 2305843009213693951;
+
+local PCV_BRA_LEN = 3;
+
+local PCV_UNI_LEN = 4;
+
+local PCV_SMEM_LIMIT_48K = 49152;
+
+local PCV_ERR_SMEM = 4;
+
+local PCV_ERR_BAR = 5;
+
+local PCV_PTX_ERR_TGT = 1;
+
+local PCV_PTX_ERR_SMEM = 2;
+
+local PCV_PTX_ERR_BAR = 3;
+
 local pcv_get(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
 local pcv_match_at(hay: [int], start: int, end: int, needle: [int]) -> bool = if start < 0
@@ -40,6 +106,12 @@ local pcv_bytes(s: Utf8String) -> [int] {
   }.out
 }
 
+local pcv_find_eol(bs: [int], pos: int, n: int) -> int = loop {
+  initial .p = pos;
+  while p < n && pcv_get(bs, p, PCV_CH_LF) != PCV_CH_LF;
+  p' = p + 1;
+}.p;
+
 local pcv_line_has_tid(bs: [int], lo: int, hi: int) -> bool = pcv_has(bs, lo, hi, pcv_bytes("threadIdx"))
   || pcv_has(bs, lo, hi, pcv_bytes("row"))
   || pcv_has(bs, lo, hi, pcv_bytes("col"))
@@ -60,14 +132,15 @@ local pcv_brace_delta(bs: [int], lo: int, hi: int) -> int = loop {
   initial .d = 0;
   while i < hi;
   c = pcv_get(bs, i, 0);
-  if c == 123 {
+  if c == PCV_CH_LBRACE {
     d' = d + 1;
-  } else if c == 125 {
+  } else if c == PCV_CH_RBRACE {
     d' = d - 1;
   };
   i' = i + 1;
 }.d;
 
+/// Verifies CUDA `.cu` source [src] for `__syncthreads()` uniformity; returns barrier count or error.
 kv_verify_cuda_uniformity(src: Utf8String) -> int | #divergentBarrier {
   bs = pcv_bytes(src);
   n = bs.len;
@@ -84,17 +157,13 @@ kv_verify_cuda_uniformity(src: Utf8String) -> int | #divergentBarrier {
     initial .bars = 0;
     initial .bad = false;
     while pos < n && !bad;
-    eol = loop {
-      initial .p = pos;
-      while p < n && pcv_get(bs, p, 10) != 10;
-      p' = p + 1;
-    }.p;
+    eol = pcv_find_eol(bs, pos, n);
     is_div_ctrl = pcv_line_has_ctrl(bs, pos, eol) && pcv_line_has_tid(bs, pos, eol);
     is_else = pcv_has(bs, pos, eol, tok_else);
     has_sync = pcv_has(bs, pos, eol, tok_sync);
     has_ret = pcv_has(bs, pos, eol, tok_ret);
-    has_ob = pcv_has(bs, pos, eol, [123]);
-    has_semi = pcv_has(bs, pos, eol, [59]);
+    has_ob = pcv_has(bs, pos, eol, [PCV_CH_LBRACE]);
+    has_semi = pcv_has(bs, pos, eol, [PCV_CH_SEMI]);
     delta = pcv_brace_delta(bs, pos, eol);
     nd = depth + delta;
     in_div_now = div_at >= 0 || pend_div || is_div_ctrl || closed_div && is_else;
@@ -114,10 +183,7 @@ kv_verify_cuda_uniformity(src: Utf8String) -> int | #divergentBarrier {
           div_at' = if div_at < 0 then depth else div_at;
           pend_div' = false;
           closed_div' = false;
-        } else if has_ob && delta == 0 {
-          pend_div' = false;
-          closed_div' = true;
-        } else if has_semi {
+        } else if has_ob && delta == 0 || has_semi {
           pend_div' = false;
           closed_div' = true;
         } else {
@@ -150,61 +216,57 @@ local pcv_parse_uint(bs: [int], pos: int, hi: int) -> int = loop {
   initial .val = 0;
   while p < hi;
   c = pcv_get(bs, p, 0);
-  if c < 48 || c > 57 {
+  if c < PCV_CH_ZERO || c > PCV_CH_NINE {
     break;
   };
-  val' = val * 10 + (c - 48);
+  val' = val * PCV_DEC_BASE + (c - PCV_CH_ZERO);
   p' = p + 1;
 }.val;
 
-local pcv_is_lbl_char(c: int) -> bool = c >= 48 && c <= 57
-  || c >= 65 && c <= 90
-  || c >= 97 && c <= 122
-  || c == 95
-  || c == 36;
+local pcv_is_lbl_char(c: int) -> bool = c >= PCV_CH_ZERO && c <= PCV_CH_NINE
+  || c >= PCV_CH_A && c <= PCV_CH_Z
+  || c >= PCV_CH_LA && c <= PCV_CH_LZ
+  || c == PCV_CH_USCORE
+  || c == PCV_CH_DOLLAR;
+
+local pcv_skip_ws(bs: [int], pos: int, eol: int) -> int = loop {
+  initial .p = pos;
+  while p < eol && (pcv_get(bs, p, 0) == PCV_CH_SP || pcv_get(bs, p, 0) == PCV_CH_TAB);
+  p' = p + 1;
+}.p;
+
+local pcv_scan_lbl(bs: [int], pos: int, eol: int) -> int = loop {
+  initial .p = pos;
+  while p < eol && pcv_is_lbl_char(pcv_get(bs, p, 0));
+  p' = p + 1;
+}.p;
 
 local pcv_hash_lbl(bs: [int], lo: int, hi: int) -> int = if hi <= lo { 0 } else {
   loop {
     initial p = lo;
-    initial .h = (hi - lo) * 1315423911 + 2166136261;
+    initial .h = (hi - lo) * PCV_HASH_LEN_MUL + PCV_HASH_SEED;
     while p < hi;
-    h' = (h * 131 + pcv_get(bs, p, 0) + 1) mod 2305843009213693951;
+    h' = (h * PCV_HASH_STEP + pcv_get(bs, p, 0) + 1) mod PCV_HASH_MOD;
     p' = p + 1;
   }.h
     + 1
 };
 
 local pcv_parse_def_label(bs: [int], pos: int, eol: int) -> int {
-  s0 = loop {
-    initial .p = pos;
-    while p < eol && (pcv_get(bs, p, 0) == 32 || pcv_get(bs, p, 0) == 9);
-    p' = p + 1;
-  }.p;
-  s1 = loop {
-    initial .p = s0;
-    while p < eol && pcv_is_lbl_char(pcv_get(bs, p, 0));
-    p' = p + 1;
-  }.p;
-  if s1 > s0 && s1 < eol && pcv_get(bs, s1, 0) == 58 then pcv_hash_lbl(bs, s0, s1) else 0
+  s0 = pcv_skip_ws(bs, pos, eol);
+  s1 = pcv_scan_lbl(bs, s0, eol);
+  if s1 > s0 && s1 < eol && pcv_get(bs, s1, 0) == PCV_CH_COLON then pcv_hash_lbl(bs, s0, s1) else 0
 }
 
 local pcv_parse_bra_target(bs: [int], pos: int, eol: int) -> int {
   p_bra = pcv_find_slice(bs, pos, eol, pcv_bytes("bra"));
   if p_bra < 0 { 0 } else {
-    q0 = p_bra + 3;
-    q1 = if pcv_match_at(bs, q0, eol, pcv_bytes(".uni")) then q0 + 4 else q0;
+    q0 = p_bra + PCV_BRA_LEN;
+    q1 = if pcv_match_at(bs, q0, eol, pcv_bytes(".uni")) then q0 + PCV_UNI_LEN else q0;
     c = pcv_get(bs, q1, 0);
-    if c != 32 && c != 9 { 0 } else {
-      t0 = loop {
-        initial .p = q1;
-        while p < eol && (pcv_get(bs, p, 0) == 32 || pcv_get(bs, p, 0) == 9);
-        p' = p + 1;
-      }.p;
-      t1 = loop {
-        initial .p = t0;
-        while p < eol && pcv_is_lbl_char(pcv_get(bs, p, 0));
-        p' = p + 1;
-      }.p;
+    if c != PCV_CH_SP && c != PCV_CH_TAB { 0 } else {
+      t0 = pcv_skip_ws(bs, q1, eol);
+      t1 = pcv_scan_lbl(bs, t0, eol);
       pcv_hash_lbl(bs, t0, t1)
     }
   }
@@ -213,7 +275,7 @@ local pcv_parse_bra_target(bs: [int], pos: int, eol: int) -> int {
 local pcv_ptx_shared_bytes(bs: [int], pos: int, eol: int) -> int {
   lb = loop {
     initial .p = pos;
-    while p < eol && pcv_get(bs, p, 0) != 91;
+    while p < eol && pcv_get(bs, p, 0) != PCV_CH_LBRACK;
     p' = p + 1;
   }.p;
   cnt = if lb + 1 < eol then pcv_parse_uint(bs, lb + 1, eol) else 1;
@@ -248,15 +310,11 @@ local pcv_clear_tgt(tgts: [int], lbl_h: int) -> [int] = loop i {
 }.out;
 
 local pcv_parse_guard_pred(bs: [int], pos: int, eol: int) -> int {
-  at = pcv_find_slice(bs, pos, eol, [64]);
+  at = pcv_find_slice(bs, pos, eol, [PCV_CH_AT]);
   if at < 0 { 0 } else {
-    p0 = if pcv_get(bs, at + 1, 0) == 33 then at + 2 else at + 1;
-    if pcv_get(bs, p0, 0) != 37 { 0 } else {
-      p1 = loop {
-        initial .p = p0 + 1;
-        while p < eol && pcv_is_lbl_char(pcv_get(bs, p, 0));
-        p' = p + 1;
-      }.p;
+    p0 = if pcv_get(bs, at + 1, 0) == PCV_CH_BANG then at + 2 else at + 1;
+    if pcv_get(bs, p0, 0) != PCV_CH_PCT { 0 } else {
+      p1 = pcv_scan_lbl(bs, p0 + 1, eol);
       pcv_hash_lbl(bs, p0, p1)
     }
   }
@@ -267,31 +325,26 @@ local pcv_step_ptx_taint(bs: [int], pos: int, eol: int, div_r: Map(int, int), de
   Map(int, int),
 ) {
   has_tid = pcv_has(bs, pos, eol, pcv_bytes("%tid"));
-  at = pcv_find_slice(bs, pos, eol, [64]);
+  at = pcv_find_slice(bs, pos, eol, [PCV_CH_AT]);
   scan0 = if at >= 0 {
     loop {
       initial .p = at + 1;
-      while p < eol && pcv_get(bs, p, 0) != 32 && pcv_get(bs, p, 0) != 9;
+      while p < eol && pcv_get(bs, p, 0) != PCV_CH_SP && pcv_get(bs, p, 0) != PCV_CH_TAB;
       p' = p + 1;
     }.p
   } else { pos };
-  // Collect first `%token` (dst) and check whether any subsequent `%token` (src) is in `div_r`.
   st = loop {
     initial p = scan0;
     initial .dst_h = 0;
     initial .dst_is_p = false;
     initial .src_div = has_tid;
     while p < eol;
-    if pcv_get(bs, p, 0) == 37 {
-      q = loop {
-        initial .k = p + 1;
-        while k < eol && pcv_is_lbl_char(pcv_get(bs, k, 0));
-        k' = k + 1;
-      }.k;
+    if pcv_get(bs, p, 0) == PCV_CH_PCT {
+      q = pcv_scan_lbl(bs, p + 1, eol);
       h = pcv_hash_lbl(bs, p, q);
       if dst_h == 0 {
         dst_h' = h;
-        dst_is_p' = pcv_get(bs, p + 1, 0) == 112;
+        dst_is_p' = pcv_get(bs, p + 1, 0) == PCV_CH_LP;
       } else if (div_r.get(h) else #notFound -> 0) != 0 {
         src_div' = true;
       };
@@ -308,39 +361,30 @@ local pcv_step_ptx_taint(bs: [int], pos: int, eol: int, div_r: Map(int, int), de
 }
 
 local struct PtxVerSt {
-  in_ent: bool,
-  saw_tid: bool,
-  div_ret: bool,
-  div_tgts: [int],
-  seen_lbls: Map(int, int),
-  div_r: Map(int, int),
-  def_p: Map(int, int),
-  mod_smem: int,
-  cur_smem: int,
-  bars: int,
-  err: int,
+  in_ent: bool = false,
+  saw_tid: bool = false,
+  div_ret: bool = false,
+  div_tgts: [int] = [],
+  seen_lbls: Map(int, int) = Map(),
+  div_r: Map(int, int) = Map(),
+  def_p: Map(int, int) = Map(),
+  mod_smem: int = 0,
+  cur_smem: int = 0,
+  bars: int = 0,
+  err: int = 0,
 }
 
 local pcv_step_ptx_line(s: PtxVerSt, bs: [int], pos: int, eol: int) -> PtxVerSt {
   if pcv_has(bs, pos, eol, pcv_bytes(".entry ")) {
-    s with {
-      in_ent = true,
-      saw_tid = false,
-      div_ret = false,
-      div_tgts = [],
-      seen_lbls = Map(),
-      div_r = Map(),
-      def_p = Map(),
-      cur_smem = 0,
-    }
+    PtxVerSt(in_ent: true, mod_smem: s.mod_smem, bars: s.bars)
   } else if pcv_has(bs, pos, eol, pcv_bytes(".shared ")) {
     add_b = pcv_ptx_shared_bytes(bs, pos, eol);
     if s.in_ent {
       ns = s.cur_smem + add_b;
-      if s.mod_smem + ns > 49152 then s with { err = 4 } else s with { cur_smem = ns }
+      if s.mod_smem + ns > PCV_SMEM_LIMIT_48K then s with { err = PCV_ERR_SMEM } else s with { cur_smem = ns }
     } else {
       nm = s.mod_smem + add_b;
-      if nm > 49152 then s with { err = 4 } else s with { mod_smem = nm }
+      if nm > PCV_SMEM_LIMIT_48K then s with { err = PCV_ERR_SMEM } else s with { mod_smem = nm }
     }
   } else {
     st_tid = s.saw_tid || pcv_has(bs, pos, eol, pcv_bytes("%tid"));
@@ -356,7 +400,7 @@ local pcv_step_ptx_line(s: PtxVerSt, bs: [int], pos: int, eol: int) -> PtxVerSt 
     tgts1 = if bra_h != 0 && back_bars < 0 then tgts0.push(bra_h) else tgts0;
     dret = s.div_ret || gp_div && pcv_has(bs, pos, eol, pcv_bytes("ret;"));
     is_bar = pcv_has(bs, pos, eol, pcv_bytes("bar.sync")) || pcv_has(bs, pos, eol, pcv_bytes("barrier.sync"));
-    if back_div_bar || is_bar && (tgts1.len > 0 || dret) { s with { err = 5 } } else {
+    if back_div_bar || is_bar && (tgts1.len > 0 || dret) { s with { err = PCV_ERR_BAR } } else {
       (dr1, dp1) = if def_h != 0 || bra_h != 0 || is_bar then (s.div_r, s.def_p) else pcv_step_ptx_taint(
         bs,
         pos,
@@ -377,36 +421,22 @@ local pcv_step_ptx_line(s: PtxVerSt, bs: [int], pos: int, eol: int) -> PtxVerSt 
   }
 }
 
+/// Verifies PTX 8.x text [ptx] for `sm_86` target, `.shared <= 48 KB`, and barrier uniformity.
 kv_verify_ptx_text(ptx: Utf8String) -> int | #invalidPtxTarget | #smemLimitExceeded | #divergentBarrier {
   bs = pcv_bytes(ptx);
   n = bs.len;
   if !pcv_has(bs, 0, n, pcv_bytes(".target sm_86")) { #invalidPtxTarget } else {
-    s0 = PtxVerSt(
-      in_ent: false,
-      saw_tid: false,
-      div_ret: false,
-      div_tgts: [],
-      seen_lbls: Map(),
-      div_r: Map(),
-      def_p: Map(),
-      mod_smem: 0,
-      cur_smem: 0,
-      bars: 0,
-      err: 0,
-    );
     fin = loop {
       initial pos = 0;
-      initial .s = s0;
+      initial .s = PtxVerSt();
       while pos < n && s.err == 0;
-      eol = loop {
-        initial .p = pos;
-        while p < n && pcv_get(bs, p, 10) != 10;
-        p' = p + 1;
-      }.p;
+      eol = pcv_find_eol(bs, pos, n);
       s' = pcv_step_ptx_line(s, bs, pos, eol);
       pos' = if eol < n then eol + 1 else n;
     }.s;
-    if fin.err == 4 { #smemLimitExceeded } else if fin.err == 5 { #divergentBarrier } else { fin.bars }
+    if fin.err == PCV_ERR_SMEM { #smemLimitExceeded } else if fin.err == PCV_ERR_BAR {
+      #divergentBarrier
+    } else { fin.bars }
   }
 }
 
@@ -416,12 +446,13 @@ local pcv_cuda_div(src: Utf8String) -> bool = match kv_verify_cuda_uniformity(sr
 };
 
 local pcv_ptx_err(src: Utf8String) -> int = match kv_verify_ptx_text(src) {
-  #invalidPtxTarget -> 1,
-  #smemLimitExceeded -> 2,
-  #divergentBarrier -> 3,
+  #invalidPtxTarget -> PCV_PTX_ERR_TGT,
+  #smemLimitExceeded -> PCV_PTX_ERR_SMEM,
+  #divergentBarrier -> PCV_PTX_ERR_BAR,
   (is int) -> 0,
 };
 
+/// Runs CR-4 CUDA & PTX uniformity/SMEM self-check bitmask (returns `4095` when all probes pass).
 kv_cr4_self_check() -> int {
   b0 = if pcv_cuda_div("void k() { if (threadIdx.x < 16) {\n __syncthreads();\n }\n}\n") then 1 else 0;
   b1 = match kv_verify_cuda_uniformity("void k() {\n __syncthreads();\n}\n") {
@@ -431,10 +462,10 @@ kv_cr4_self_check() -> int {
   b2 = if pcv_ptx_err(
     ".target sm_86\n.entry k() {\n mov.u32 %r1, %tid.x;\n @%p1 bra L1;\n bar.sync 0;\n L1:\n}\n",
   )
-    == 3 then 4 else 0;
-  b3 = if pcv_ptx_err(".target sm_70\n") == 1 then 8 else 0;
+    == PCV_PTX_ERR_BAR then 4 else 0;
+  b3 = if pcv_ptx_err(".target sm_70\n") == PCV_PTX_ERR_TGT then 8 else 0;
   b4 = if pcv_ptx_err(".target sm_86\n.entry k() {\n .shared .align 4 .f32 s[20000];\n}\n")
-    == 2 then 16 else 0;
+    == PCV_PTX_ERR_SMEM then 16 else 0;
   b5 = match kv_verify_ptx_text(
     ".target sm_86\n.entry k() {\n .shared .align 4 .f32 s[64];\n bar.sync 0;\n}\n",
   ) {
@@ -442,13 +473,13 @@ kv_cr4_self_check() -> int {
     n -> if n == 1 then 32 else 0,
   };
   b6 = if pcv_ptx_err(".target sm_86\n.entry k() {\n .shared .align 8 .f64 s[7000];\n}\n")
-    == 2 then 64 else 0;
+    == PCV_PTX_ERR_SMEM then 64 else 0;
   b7 = if pcv_ptx_err(
     ".target sm_86\n.entry k() {\n mov.u32 %r1, %tid.x;\n @%p1 bra\tL1;\n DUMMY:\n bar.sync 0;\n L1:\n}\n",
   )
-    == 3 then 128 else 0;
+    == PCV_PTX_ERR_BAR then 128 else 0;
   b8 = if pcv_ptx_err(".target sm_86\n.entry k() {\n mov.u32 %r1, %tid.x;\n @%p1 ret;\n bar.sync 0;\n}\n")
-    == 3 then 256 else 0;
+    == PCV_PTX_ERR_BAR then 256 else 0;
   b9 = if pcv_cuda_div("void k() {\n if (threadIdx.x < 16)\n __syncthreads();\n}\n") then 512 else 0;
   b10 = if pcv_cuda_div(
     "void k() {\n if (threadIdx.x < 16) {\n x = 1;\n } else {\n __syncthreads();\n }\n}\n",

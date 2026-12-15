@@ -353,7 +353,7 @@ const SINGLE_FILE_PROGRAMS: &[(&str, &str, i64, &str, bool)] = &[
     ),
     (
         "07_cryptosafe_cmov_select",
-        "@cryptosafe\nct_select(cond: int with taint(#secret), a: int with taint(#secret), b: int with taint(#secret)) -> int = if cond != 0 then a else b;\nmain() -> int = ct_select(1, 1337, 9999) + ct_select(0, 1337, 42);\n",
+        "@cryptosafe\nct_select(cond: int[-1000000..=1000000] with taint(#secret), a: int[-1000000..=1000000] with taint(#secret), b: int[-1000000..=1000000] with taint(#secret)) -> int = if cond != 0 then a else b;\nmain() -> int = ct_select(1, 1337, 9999) + ct_select(0, 1337, 42);\n",
         1379,
         "extern int64_t ct_select(int64_t, int64_t, int64_t); if (ct_select(1, 1337, 9999) != 1337 || ct_select(0, 1337, 9999) != 9999 || ct_select(-7, -55, 88) != -55) return 16;",
         false,
@@ -482,7 +482,7 @@ const REAL_SELFHOST_CRATE_DRIVERS: &[(&str, &str, i64)] = &[
     ),
     (
         "selfhost_resolve",
-        "import resolve.cycles_sort.{CycleEdge, sort_cycle_edges};\nimport resolve.model.{DefId, UnitId, def_id_display, unit_id_display};\nimport span.types.{span_synthetic};\nmain() -> int {\n  sp = span_synthetic();\n  edges = [\n    CycleEdge(dst: UnitId(raw: 2), span: sp),\n    CycleEdge(dst: UnitId(raw: 0), span: sp),\n    CycleEdge(dst: UnitId(raw: 1), span: sp),\n  ];\n  names = [\"alpha\", \"beta\", \"gamma\"];\n  sorted = sort_cycle_edges(edges, names);\n  e0 = (sorted[0] else #outOfBounds -> CycleEdge(dst: UnitId(raw: 9), span: sp)).dst.raw;\n  e1 = (sorted[1] else #outOfBounds -> CycleEdge(dst: UnitId(raw: 9), span: sp)).dst.raw;\n  e2 = (sorted[2] else #outOfBounds -> CycleEdge(dst: UnitId(raw: 9), span: sp)).dst.raw;\n  dlen = def_id_display(DefId(raw: 42)).byte_len + unit_id_display(UnitId(raw: 7)).byte_len;\n  e0 * 1000 + e1 * 100 + e2 * 10 + dlen\n}\n",
+        "import resolve.cycles_sort.{CycleEdge, sort_cycle_edges};\nimport resolve.model.{DefId, UnitId, def_id_display, unit_id_display};\nimport span.types.{span_synthetic};\nmain() -> int {\n  sp = span_synthetic();\n  edges = [\n    CycleEdge(dst: UnitId(raw: 2), span: sp),\n    CycleEdge(dst: UnitId(raw: 0), span: sp),\n    CycleEdge(dst: UnitId(raw: 1), span: sp),\n  ];\n  names = [[\"alpha\"], [\"beta\"], [\"gamma\"]];\n  sorted = sort_cycle_edges(edges, names);\n  e0 = (sorted[0] else #outOfBounds -> CycleEdge(dst: UnitId(raw: 9), span: sp)).dst.raw;\n  e1 = (sorted[1] else #outOfBounds -> CycleEdge(dst: UnitId(raw: 9), span: sp)).dst.raw;\n  e2 = (sorted[2] else #outOfBounds -> CycleEdge(dst: UnitId(raw: 9), span: sp)).dst.raw;\n  dlen = def_id_display(DefId(raw: 42)).byte_len + unit_id_display(UnitId(raw: 7)).byte_len;\n  e0 * 1000 + e1 * 100 + e2 * 10 + dlen\n}\n",
         132,
     ),
 ];
@@ -815,7 +815,7 @@ fn verify_fail_closed_negatives(stage1_exe: &Path, work: &Path) -> TestRes {
         ),
         (
             "neg_mixed_if_then_block",
-            "main() -> int = if true then 1 else { 2 };\n",
+            "main() -> int = if true then 1 else { x = 2; x };\n",
             "parse error:",
         ),
         (

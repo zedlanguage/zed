@@ -3,73 +3,166 @@
 //! exact interval bit-width inference. All checks execute in strictly O(1) time with zero heap allocation
 //! (ExpectZero).
 
-HDL_TARGET_FPGA_LUT6() -> int = 1;
+// HDL target IDs & hardware limits
+local HT_FPGA_LUT6 = 1;
 
-HDL_TARGET_ASIC_STDCELL() -> int = 2;
+local HT_ASIC_STDCELL = 2;
 
-HDL_TARGET_SIM_VERILATOR() -> int = 3;
+local HT_SIM_VERILATOR = 3;
 
-HDL_PORT_FIFO_PIN() -> int = 1;
+local HT_TARGET_COUNT = 3;
 
-HDL_PORT_CLOCK() -> int = 2;
+local HT_DEPTH_FPGA = 6;
 
-HDL_PORT_STDIO() -> int = 3;
+local HT_DEPTH_ASIC = 8;
 
-HDL_PORT_FS() -> int = 4;
+local HT_DEPTH_SIM = 16;
 
-HDL_PORT_NET() -> int = 5;
+local HT_WIDTH_FPGA = 64;
 
-HDL_PORT_PROCESS() -> int = 6;
+local HT_WIDTH_ASIC = 128;
 
-HDL_PORT_FOREIGN_C() -> int = 7;
+local HT_WIDTH_SIM = 64;
 
-HDL_PORT_GPU_BUF() -> int = 8;
+local HT_MAX_WIRE_BITS = 128;
+
+local HT_FIFO_FPGA = 4096;
+
+local HT_FIFO_ASIC = 2048;
+
+local HT_FIFO_SIM = 16384;
+
+local HT_DSP_FPGA = 25;
+
+local HT_DSP_ASIC = 32;
+
+local HT_DSP_SIM = 64;
+
+// Port capability kinds
+local HT_PORT_FIFO_PIN = 1;
+
+local HT_PORT_CLOCK = 2;
+
+local HT_PORT_STDIO = 3;
+
+local HT_PORT_FS = 4;
+
+local HT_PORT_NET = 5;
+
+local HT_PORT_PROCESS = 6;
+
+local HT_PORT_FOREIGN_C = 7;
+
+local HT_PORT_GPU_BUF = 8;
+
+// Admissibility error codes & self-check constants
+local HT_ADM_OK = 0;
+
+local HT_ADM_BAD_TARGET = 1;
+
+local HT_ADM_NON_TOTAL = 2;
+
+local HT_ADM_DYN_ALLOC = 3;
+
+local HT_ADM_UNBOUNDED = 4;
+
+local HT_ADM_HOST_PORT = 5;
+
+local HT_ADM_BAD_PORT = 6;
+
+local HT_ADM_FLOAT_OP = 7;
+
+local HT_ADM_WIDTH_OVF = 8;
+
+local HT_ADM_QUEUE_OVF = 9;
+
+local HT_PROBE_WIDTH = 16;
+
+local HT_PROBE_QUEUE = 32;
+
+local HT_PROBE_MIN_I8 = -128;
+
+local HT_PROBE_MAX_I8 = 127;
+
+local HT_SELF_SEED = 17;
+
+local HT_SELF_QUEUE = 4;
+
+local HT_SELF_OVF_WIDTH = 65;
+
+local HT_SELF_OVF_FIFO = 2049;
+
+/// Target ID for FPGA LUT6 hardware synthesis (`1`).
+HDL_TARGET_FPGA_LUT6() -> int = HT_FPGA_LUT6;
+
+/// Target ID for ASIC standard-cell hardware synthesis (`2`).
+HDL_TARGET_ASIC_STDCELL() -> int = HT_ASIC_STDCELL;
+
+/// Target ID for Verilator simulation target (`3`).
+HDL_TARGET_SIM_VERILATOR() -> int = HT_SIM_VERILATOR;
+
+/// Port kind for native SDF elastic FIFO pin (`1`).
+HDL_PORT_FIFO_PIN() -> int = HT_PORT_FIFO_PIN;
+
+/// Port kind for hardware cycle-counter clock (`2`).
+HDL_PORT_CLOCK() -> int = HT_PORT_CLOCK;
+
+/// Port kind for host stdio (`3`, rejected on HDL).
+HDL_PORT_STDIO() -> int = HT_PORT_STDIO;
+
+/// Port kind for host filesystem (`4`, rejected on HDL).
+HDL_PORT_FS() -> int = HT_PORT_FS;
+
+/// Port kind for host network (`5`, rejected on HDL).
+HDL_PORT_NET() -> int = HT_PORT_NET;
+
+/// Port kind for host process (`6`, rejected on HDL).
+HDL_PORT_PROCESS() -> int = HT_PORT_PROCESS;
+
+/// Port kind for foreign C FFI (`7`, rejected on HDL).
+HDL_PORT_FOREIGN_C() -> int = HT_PORT_FOREIGN_C;
+
+/// Port kind for GPU buffer (`8`, rejected on HDL).
+HDL_PORT_GPU_BUF() -> int = HT_PORT_GPU_BUF;
 
 /// Maximum combinational logic depth per clock cycle by hardware target.
-hdl_target_max_depth(target_id: int) -> int | #invalidHdlTarget = match target_id {
-  1 -> 6,
-  2 -> 8,
-  3 -> 16,
-  _ -> #invalidHdlTarget,
-};
+hdl_target_max_depth(target_id: int) -> int | #invalidHdlTarget = if target_id == HT_FPGA_LUT6 {
+  HT_DEPTH_FPGA
+} else if target_id == HT_ASIC_STDCELL { HT_DEPTH_ASIC } else if target_id == HT_SIM_VERILATOR {
+  HT_DEPTH_SIM
+} else { #invalidHdlTarget };
 
 /// Maximum wire bit-width permitted on each hardware target.
-hdl_target_max_width(target_id: int) -> int | #invalidHdlTarget = match target_id {
-  1 -> 64,
-  2 -> 128,
-  3 -> 64,
-  _ -> #invalidHdlTarget,
-};
+hdl_target_max_width(target_id: int) -> int | #invalidHdlTarget = if target_id == HT_FPGA_LUT6 {
+  HT_WIDTH_FPGA
+} else if target_id == HT_ASIC_STDCELL { HT_WIDTH_ASIC } else if target_id == HT_SIM_VERILATOR {
+  HT_WIDTH_SIM
+} else { #invalidHdlTarget };
 
 /// Maximum statically sized SDF elastic FIFO depth permitted on each target.
-hdl_target_max_fifo(target_id: int) -> int | #invalidHdlTarget = match target_id {
-  1 -> 4096,
-  2 -> 2048,
-  3 -> 16384,
-  _ -> #invalidHdlTarget,
-};
+hdl_target_max_fifo(target_id: int) -> int | #invalidHdlTarget = if target_id == HT_FPGA_LUT6 {
+  HT_FIFO_FPGA
+} else if target_id == HT_ASIC_STDCELL { HT_FIFO_ASIC } else if target_id == HT_SIM_VERILATOR {
+  HT_FIFO_SIM
+} else { #invalidHdlTarget };
 
 /// Native hardware multiplier (DSP slice / Booth cell) bit-width.
-hdl_target_dsp_width(target_id: int) -> int | #invalidHdlTarget = match target_id {
-  1 -> 25,
-  2 -> 32,
-  3 -> 64,
-  _ -> #invalidHdlTarget,
-};
+hdl_target_dsp_width(target_id: int) -> int | #invalidHdlTarget = if target_id == HT_FPGA_LUT6 {
+  HT_DSP_FPGA
+} else if target_id == HT_ASIC_STDCELL { HT_DSP_ASIC } else if target_id == HT_SIM_VERILATOR {
+  HT_DSP_SIM
+} else { #invalidHdlTarget };
 
 /// Hardware synthesis targets are FPU-less; floats must lower to `Fixed(m, n)` first.
-hdl_target_supports_f64(target_id: int) -> bool | #invalidHdlTarget = match target_id {
-  (1 | 2 | 3) -> false,
-  _ -> #invalidHdlTarget,
-};
+hdl_target_supports_f64(target_id: int) -> bool | #invalidHdlTarget = if target_id >= HT_FPGA_LUT6
+  && target_id <= HT_SIM_VERILATOR { false } else { #invalidHdlTarget };
 
 /// Exhaustive wildcard-free port-kind capability matrix for `#hdl`: only native SDF `fifo_pin` and hardware
 /// cycle-counter `clock` ports are admissible.
-hdl_check_port_kind(port_kind: int) -> int | #hostPortRejected | #invalidPortKind = match port_kind {
-  (1 | 2) -> port_kind,
-  (3 | 4 | 5 | 6 | 7 | 8) -> #hostPortRejected,
-  _ -> #invalidPortKind,
-};
+hdl_check_port_kind(port_kind: int) -> int | #hostPortRejected | #invalidPortKind = if port_kind
+  == HT_PORT_FIFO_PIN
+  || port_kind == HT_PORT_CLOCK { port_kind } else if port_kind >= HT_PORT_STDIO
+  && port_kind <= HT_PORT_GPU_BUF { #hostPortRejected } else { #invalidPortKind };
 
 /// Fail-closed static-shape `--total` bounded-queue hardware admissibility check. Rejects dynamic allocation,
 /// unbounded loops, host I/O ports, floats, and limit overflows.
@@ -91,9 +184,11 @@ hdl_check_admissible(
   | #invalidPortKind
   | #floatOpRejected
   | #bitWidthOverflow
-  | #queueBoundExceeded = if !(target_id is int[1..=3]) { #invalidHdlTarget } else if !is_total {
-  #nonTotalRejected
-} else if has_dyn_alloc { #dynamicAllocRejected } else if has_unbounded_loop { #unboundedLoopRejected } else {
+  | #queueBoundExceeded = if target_id < HT_FPGA_LUT6 || target_id > HT_SIM_VERILATOR {
+  #invalidHdlTarget
+} else if !is_total { #nonTotalRejected } else if has_dyn_alloc {
+  #dynamicAllocRejected
+} else if has_unbounded_loop { #unboundedLoopRejected } else {
   max_w = hdl_target_max_width(target_id) else #invalidHdlTarget -> 0;
   max_q = hdl_target_max_fifo(target_id) else #invalidHdlTarget -> 0;
   match hdl_check_port_kind(port_kind) {
@@ -106,11 +201,14 @@ hdl_check_admissible(
 };
 
 local hdl_unsigned_bits(hi: int, w: int[1..=128]) -> int | #bitWidthOverflow = if hi
-  <= shl(1, w) - 1 then w else if w < 128 then hdl_unsigned_bits(hi, w + 1) else #bitWidthOverflow;
+  <= shl(1, w) - 1 then w else if w < HT_MAX_WIRE_BITS then hdl_unsigned_bits(
+  hi,
+  w + 1,
+) else #bitWidthOverflow;
 
 local hdl_signed_bits(lo: int, hi: int, w: int[1..=128]) -> int | #bitWidthOverflow {
   half = shl(1, w - 1);
-  if lo >= -half && hi <= half - 1 then w else if w < 128 then hdl_signed_bits(
+  if lo >= -half && hi <= half - 1 then w else if w < HT_MAX_WIRE_BITS then hdl_signed_bits(
     lo,
     hi,
     w + 1,
@@ -124,11 +222,20 @@ hdl_min_bit_width(lo: int, hi: int) -> int | #invalidRange | #bitWidthOverflow =
 
 /// O(1) zero-allocation benchmark probe exercising TargetHooks, port, and bit-width checks.
 hdl_targets_bench_o1_probe(seed: int) -> int {
-  t_id = seed mod 3 + 1;
+  t_id = seed mod HT_TARGET_COUNT + 1;
   depth = hdl_target_max_depth(t_id) else #invalidHdlTarget -> 0;
   dsp = hdl_target_dsp_width(t_id) else #invalidHdlTarget -> 0;
   p_ok = hdl_check_port_kind(seed mod 2 + 1) else (#hostPortRejected | #invalidPortKind) -> 0;
-  adm = hdl_check_admissible(t_id, true, false, false, HDL_PORT_FIFO_PIN(), false, 16, 32)
+  adm = hdl_check_admissible(
+    t_id,
+    true,
+    false,
+    false,
+    HT_PORT_FIFO_PIN,
+    false,
+    HT_PROBE_WIDTH,
+    HT_PROBE_QUEUE,
+  )
     else (#invalidHdlTarget
     | #nonTotalRejected
     | #dynamicAllocRejected
@@ -138,7 +245,8 @@ hdl_targets_bench_o1_probe(seed: int) -> int {
     | #floatOpRejected
     | #bitWidthOverflow
     | #queueBoundExceeded) -> 0;
-  bw = hdl_min_bit_width(-128, seed mod 127 + 1) else (#invalidRange | #bitWidthOverflow) -> 0;
+  bw = hdl_min_bit_width(HT_PROBE_MIN_I8, seed mod HT_PROBE_MAX_I8 + 1)
+    else (#invalidRange | #bitWidthOverflow) -> 0;
   depth + dsp + p_ok + adm + bw
 }
 
@@ -154,27 +262,98 @@ local hdl_adm_code(
     | #bitWidthOverflow
     | #queueBoundExceeded,
 ) -> int = match r {
-  #invalidHdlTarget -> 1,
-  #nonTotalRejected -> 2,
-  #dynamicAllocRejected -> 3,
-  #unboundedLoopRejected -> 4,
-  #hostPortRejected -> 5,
-  #invalidPortKind -> 6,
-  #floatOpRejected -> 7,
-  #bitWidthOverflow -> 8,
-  #queueBoundExceeded -> 9,
-  (is int) -> 0,
+  #invalidHdlTarget -> HT_ADM_BAD_TARGET,
+  #nonTotalRejected -> HT_ADM_NON_TOTAL,
+  #dynamicAllocRejected -> HT_ADM_DYN_ALLOC,
+  #unboundedLoopRejected -> HT_ADM_UNBOUNDED,
+  #hostPortRejected -> HT_ADM_HOST_PORT,
+  #invalidPortKind -> HT_ADM_BAD_PORT,
+  #floatOpRejected -> HT_ADM_FLOAT_OP,
+  #bitWidthOverflow -> HT_ADM_WIDTH_OVF,
+  #queueBoundExceeded -> HT_ADM_QUEUE_OVF,
+  (is int) -> HT_ADM_OK,
 };
+
+local ht_chk_adm(
+  t: int,
+  f: bool,
+  d: bool,
+  u: bool,
+  p: int,
+  r: bool,
+  w: int,
+  q: int,
+  want: int,
+) -> int = if hdl_adm_code(hdl_check_admissible(t, f, d, u, p, r, w, q)) == want then 1 else 0;
 
 /// Self-check covering target probes and every fail-closed admissibility rejection atom.
 hdl_targets_self_check() -> int {
-  p0 = hdl_targets_bench_o1_probe(17);
-  r_dyn = if hdl_adm_code(hdl_check_admissible(1, true, true, false, 1, false, 16, 4)) == 3 then 1 else 0;
-  r_loop = if hdl_adm_code(hdl_check_admissible(1, true, false, true, 1, false, 16, 4)) == 4 then 1 else 0;
-  r_port = if hdl_adm_code(hdl_check_admissible(1, true, false, false, HDL_PORT_STDIO(), false, 16, 4))
-    == 5 then 1 else 0;
-  r_fpu = if hdl_adm_code(hdl_check_admissible(1, true, false, false, 1, true, 16, 4)) == 7 then 1 else 0;
-  r_w = if hdl_adm_code(hdl_check_admissible(1, true, false, false, 1, false, 65, 4)) == 8 then 1 else 0;
-  r_q = if hdl_adm_code(hdl_check_admissible(2, true, false, false, 1, false, 16, 2049)) == 9 then 1 else 0;
+  p0 = hdl_targets_bench_o1_probe(HT_SELF_SEED);
+  r_dyn = ht_chk_adm(
+    HT_FPGA_LUT6,
+    true,
+    true,
+    false,
+    HT_PORT_FIFO_PIN,
+    false,
+    HT_PROBE_WIDTH,
+    HT_SELF_QUEUE,
+    HT_ADM_DYN_ALLOC,
+  );
+  r_loop = ht_chk_adm(
+    HT_FPGA_LUT6,
+    true,
+    false,
+    true,
+    HT_PORT_FIFO_PIN,
+    false,
+    HT_PROBE_WIDTH,
+    HT_SELF_QUEUE,
+    HT_ADM_UNBOUNDED,
+  );
+  r_port = ht_chk_adm(
+    HT_FPGA_LUT6,
+    true,
+    false,
+    false,
+    HT_PORT_STDIO,
+    false,
+    HT_PROBE_WIDTH,
+    HT_SELF_QUEUE,
+    HT_ADM_HOST_PORT,
+  );
+  r_fpu = ht_chk_adm(
+    HT_FPGA_LUT6,
+    true,
+    false,
+    false,
+    HT_PORT_FIFO_PIN,
+    true,
+    HT_PROBE_WIDTH,
+    HT_SELF_QUEUE,
+    HT_ADM_FLOAT_OP,
+  );
+  r_w = ht_chk_adm(
+    HT_FPGA_LUT6,
+    true,
+    false,
+    false,
+    HT_PORT_FIFO_PIN,
+    false,
+    HT_SELF_OVF_WIDTH,
+    HT_SELF_QUEUE,
+    HT_ADM_WIDTH_OVF,
+  );
+  r_q = ht_chk_adm(
+    HT_ASIC_STDCELL,
+    true,
+    false,
+    false,
+    HT_PORT_FIFO_PIN,
+    false,
+    HT_PROBE_WIDTH,
+    HT_SELF_OVF_FIFO,
+    HT_ADM_QUEUE_OVF,
+  );
   p0 + r_dyn + r_loop + r_port + r_fpu + r_w + r_q
 }

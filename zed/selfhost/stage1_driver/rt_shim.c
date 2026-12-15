@@ -1,13 +1,14 @@
 /* Minimal standalone C99 runtime shim for self-compiled Zed `stage2`/`stage3` executables.
- * Zero Rust runtime, zero Cranelift, zero non-determinism.
- * Provides: deterministic BiBOP mark-sweep GC, persistent 8-way vector trie (`[T]`),
+ * Zero Rust runtime, zero Cranelift, zero GC, zero stack scanning, zero non-determinism.
+ * Provides: exact deterministic Perceus reference counting + `rc == 1` in-place reuse
+ * (`g_s1_live_objects == 0` on clean exit), persistent 8-way vector trie (`[T]`),
  * persistent AVL tree (`Map`/`Set`), inline UTF-8 strings & `Bytes`, and POSIX CLI/FS I/O. */
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
 #include <fcntl.h>
-#include <setjmp.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -16,358 +17,430 @@
 
 typedef struct S1Word { int64_t tag; int64_t val; } S1Word;
 
-/* --- 1. Deterministic Non-Moving BiBOP Conservative Mark-Sweep GC --- */
-#define S1_BLK_SHIFT 16u
-#define S1_BLK_SIZE  (1u << S1_BLK_SHIFT)
-#define S1_BLK_MASK  (~(uintptr_t)(S1_BLK_SIZE - 1u))
-#define S1_BLK_HDR   1280u
-#define S1_GC_NCLS   14u
-#define S1_GC_MIN_THRESH (64u * 1024u * 1024u)
+/* --- 1. Exact Deterministic Perceus Reference Counting (Zero GC) --- */
+#define S1_RC_IMMORTAL    UINT64_MAX
 
-static const uint16_t k_s1_cls_sz[S1_GC_NCLS] = {
-    16, 24, 32, 40, 48, 64, 72, 96, 128, 160, 192, 256, 384, 512
-};
+#define S1_KIND_STR       0u  /* Atomic UTF-8 / Bytes / raw buffer: 0 RC children */
+#define S1_KIND_ARR       1u  /* S1Arr header; aux bit 0 = elem_rc */
+#define S1_KIND_ARR_LEAF  2u  /* S1ArrNode leaf (slots[0..used]); aux bit 0 = elem_rc */
+#define S1_KIND_ARR_INNER 3u  /* S1ArrNode inner (8 child S1ArrNode* slots); aux bit 0 = elem_rc */
+#define S1_KIND_MAP_NODE  4u  /* S1MapNode; aux bit 0 = key_rc, bit 1 = val_rc */
+#define S1_KIND_BOX       5u  /* Struct/Tuple/Record/Env (nwords <= 48): aux = nwords, hi48 = ptr_mask */
+#define S1_KIND_PAIR      6u  /* 2-word pair [w0, w1]; aux = rc mode (0..6), hi48 = tag if mode 6 */
+#define S1_KIND_BOX_BIG   7u  /* Box with nwords > 48: aux = nwords, trailing uint64_t bitmap after payload */
 
-typedef struct S1GcBlk {
-    struct S1GcBlk *next;
-    uint16_t obj_size;
-    uint16_t cap;
-    uint8_t cls;
-    uint8_t no_scan;
-    uint16_t pad;
-    uint64_t alloc_bits[64];
-    uint64_t mark_bits[64];
-} S1GcBlk;
+#define S1_PAIR_NONE      0u
+#define S1_PAIR_W0_RC     1u
+#define S1_PAIR_W1_RC     2u
+#define S1_PAIR_BOTH_RC   3u
+#define S1_PAIR_TAG_ZERO  4u  /* w1 is RC iff w0 == 0 */
+#define S1_PAIR_TAG_NZ    5u  /* w1 is RC iff w0 != 0 */
+#define S1_PAIR_TAG_EQ    6u  /* w1 is RC iff w0 == (int64_t)hi48 */
+#define S1_PAIR_TAG_IN    7u  /* w1 is RC iff w0 is in rodata tag list at hi48 */
+#define S1_PAIR_TAG_NOTIN 8u  /* w1 is RC iff w0 is NOT in rodata tag list at hi48 */
 
-typedef struct S1GcLarge {
-    struct S1GcLarge *next;
-    size_t size;
-    uint8_t marked;
-    uint8_t no_scan;
-    uint16_t pad16;
-    uint32_t pad32;
-    uint64_t data[];
-} S1GcLarge;
+/* 16-byte Perceus RC header directly preceding every heap and static `.rodata` payload. */
+typedef struct S1RcHdr {
+    uint64_t rc;
+    uint64_t meta;
+} S1RcHdr;
 
-typedef struct S1GcMarkItem {
-    const uintptr_t *lo;
-    const uintptr_t *hi;
-} S1GcMarkItem;
+static inline uint64_t s1_meta_pack(uint32_t kind, uint32_t aux12, uint64_t hi48) {
+    return ((uint64_t)(kind & 7u)) | (((uint64_t)(aux12 & 0xFFFu)) << 3) | (hi48 << 16);
+}
+static inline uint32_t s1_hdr_kind(const S1RcHdr *h) { return (uint32_t)(h->meta & 7u); }
+static inline uint32_t s1_hdr_aux(const S1RcHdr *h) { return (uint32_t)((h->meta >> 3) & 0xFFFu); }
+static inline uint64_t s1_hdr_hi48(const S1RcHdr *h) { return h->meta >> 16; }
+static inline S1RcHdr *s1_hdr(void *p) { return ((S1RcHdr *)p) - 1; }
+static inline const S1RcHdr *s1_chdr(const void *p) { return ((const S1RcHdr *)p) - 1; }
+static inline int s1_is_unique(const void *p) {
+    return p != NULL && s1_chdr(p)->rc == 1u;
+}
 
-static S1GcBlk *g_gc_blks = NULL;
-static S1GcLarge *g_gc_large = NULL;
-static void *g_gc_free[S1_GC_NCLS][2];
-static S1GcBlk **g_gc_ht = NULL;
-static size_t g_gc_ht_cap = 0u;
-static unsigned g_gc_ht_bits = 0u;
-static size_t g_gc_nblks = 0u;
-static uintptr_t g_gc_min_addr = ~(uintptr_t)0u;
-static uintptr_t g_gc_max_addr = 0u;
-static S1GcMarkItem *g_gc_mstack = NULL;
-static size_t g_gc_mstack_len = 0u;
-static size_t g_gc_mstack_cap = 0u;
-static size_t g_gc_bytes_since_gc = 0u;
-static size_t g_gc_thresh = S1_GC_MIN_THRESH;
-static uintptr_t g_stack_hi = 0u;
-static int g_gc_in_progress = 0;
+static inline int s1_tag_in_list(int64_t tag, uint64_t list_ptr) {
+    if (list_ptr == 0u) return 0;
+    const int64_t *tbl = (const int64_t *)(uintptr_t)list_ptr;
+    int64_t n = tbl[0];
+    for (int64_t i = 0; i < n; ++i) {
+        if (tbl[i + 1] == tag) return 1;
+    }
+    return 0;
+}
+
+static int64_t g_s1_live_objects = 0;
+static void **g_drop_stk = NULL;
+static size_t g_drop_stk_cap = 0u;
 static int g_atexit_reg = 0;
 
-static void s1_gc_teardown(void) {
-    S1GcBlk *b = g_gc_blks;
-    g_gc_blks = NULL;
-    while (b != NULL) { S1GcBlk *nx = b->next; free(b); b = nx; }
-    S1GcLarge *lg = g_gc_large;
-    g_gc_large = NULL;
-    while (lg != NULL) { S1GcLarge *nx = lg->next; free(lg); lg = nx; }
-    free(g_gc_ht); g_gc_ht = NULL; g_gc_ht_cap = 0u;
-    free(g_gc_mstack); g_gc_mstack = NULL; g_gc_mstack_len = 0u; g_gc_mstack_cap = 0u;
-}
+/* Forward declarations of container payload types needed by iterative drop. */
+typedef struct S1Str { int64_t len; uint8_t bytes[]; } S1Str;
+typedef struct S1ArrNode { int64_t slots[8]; int64_t used; } S1ArrNode;
+typedef struct S1Arr {
+    int64_t len;
+    union {
+        struct { uintptr_t rs; S1ArrNode *tail; } t;
+        int64_t inl[2];
+    } u;
+} S1Arr;
+typedef struct S1MapNode {
+    int32_t size, height;
+    int64_t key, val;
+    struct S1MapNode *left, *right;
+} S1MapNode;
 
-static inline size_t s1_gc_ht_slot(uintptr_t key, unsigned bits) {
-    uint64_t h = ((uint64_t)key >> S1_BLK_SHIFT) * 11400714819323198485ULL;
-    return (size_t)(h >> (64u - bits));
-}
+static inline S1ArrNode *s1_arr_root(const S1Arr *a) { return (S1ArrNode *)(a->u.t.rs & ~(uintptr_t)7u); }
 
-static void s1_gc_ht_rebuild(size_t min_cap) {
-    size_t cap = 2048u;
-    unsigned bits = 11u;
-    while (cap < min_cap) { cap <<= 1; bits++; }
-    S1GcBlk **ht = (S1GcBlk **)calloc(cap, sizeof(S1GcBlk *));
-    if (ht == NULL) abort();
-    size_t mask = cap - 1u;
-    uintptr_t lo = ~(uintptr_t)0u, hi = 0u;
-    for (S1GcBlk *b = g_gc_blks; b != NULL; b = b->next) {
-        uintptr_t k = (uintptr_t)b;
-        if (k < lo) lo = k;
-        if (k + S1_BLK_SIZE > hi) hi = k + S1_BLK_SIZE;
-        size_t s = s1_gc_ht_slot(k, bits);
-        while (ht[s] != NULL) s = (s + 1u) & mask;
-        ht[s] = b;
-    }
-    for (S1GcLarge *lg = g_gc_large; lg != NULL; lg = lg->next) {
-        uintptr_t a = (uintptr_t)lg->data;
-        if (a < lo) lo = a;
-        if (a + lg->size > hi) hi = a + lg->size;
-    }
-    free(g_gc_ht);
-    g_gc_ht = ht; g_gc_ht_cap = cap; g_gc_ht_bits = bits;
-    g_gc_min_addr = lo; g_gc_max_addr = hi;
-}
-
-static void s1_gc_ht_insert(S1GcBlk *b) {
-    if (g_gc_ht == NULL || (g_gc_nblks + 1u) * 2u >= g_gc_ht_cap) {
-        size_t need = g_gc_ht_cap == 0u ? 2048u : g_gc_ht_cap * 2u;
-        s1_gc_ht_rebuild(need);
-        return;
-    }
-    uintptr_t k = (uintptr_t)b;
-    if (k < g_gc_min_addr) g_gc_min_addr = k;
-    if (k + S1_BLK_SIZE > g_gc_max_addr) g_gc_max_addr = k + S1_BLK_SIZE;
-    size_t mask = g_gc_ht_cap - 1u;
-    size_t s = s1_gc_ht_slot(k, g_gc_ht_bits);
-    while (g_gc_ht[s] != NULL) s = (s + 1u) & mask;
-    g_gc_ht[s] = b;
-}
-
-static inline S1GcBlk *s1_gc_ht_find(uintptr_t blk_addr) {
-    if (g_gc_ht == NULL) return NULL;
-    size_t mask = g_gc_ht_cap - 1u;
-    size_t s = s1_gc_ht_slot(blk_addr, g_gc_ht_bits);
-    for (;;) {
-        S1GcBlk *b = g_gc_ht[s];
-        if (b == NULL) return NULL;
-        if ((uintptr_t)b == blk_addr) return b;
-        s = (s + 1u) & mask;
+static void s1_rc_atexit(void) {
+    free(g_drop_stk);
+    g_drop_stk = NULL;
+    g_drop_stk_cap = 0u;
+    const char *v = getenv("ZED_S1_VERIFY_LIVE_ZERO");
+    if (v != NULL && v[0] == '1' && g_s1_live_objects != 0) {
+        fprintf(stderr, "zed-s1-rc: leak detected: g_s1_live_objects=%lld\n", (long long)g_s1_live_objects);
+        _exit(86);
     }
 }
 
-static void s1_gc_mpush(const uintptr_t *lo, const uintptr_t *hi) {
-    if (lo >= hi) return;
-    if (g_gc_mstack_len == g_gc_mstack_cap) {
-        size_t ncap = g_gc_mstack_cap == 0u ? 4096u : g_gc_mstack_cap * 2u;
-        S1GcMarkItem *ns = (S1GcMarkItem *)realloc(g_gc_mstack, ncap * sizeof(S1GcMarkItem));
-        if (ns == NULL) abort();
-        g_gc_mstack = ns; g_gc_mstack_cap = ncap;
-    }
-    g_gc_mstack[g_gc_mstack_len].lo = lo;
-    g_gc_mstack[g_gc_mstack_len].hi = hi;
-    g_gc_mstack_len++;
+static void *s1_rc_alloc_raw(size_t payload_bytes, uint64_t meta) {
+    if (!g_atexit_reg) { g_atexit_reg = 1; atexit(s1_rc_atexit); }
+    S1RcHdr *h = (S1RcHdr *)malloc(sizeof(S1RcHdr) + payload_bytes);
+    if (h == NULL) abort();
+    h->rc = 1u;
+    h->meta = meta;
+    g_s1_live_objects += 1;
+    return (void *)(h + 1);
 }
 
-static void s1_gc_mark_word(uintptr_t w) {
-    uintptr_t p = w & ~(uintptr_t)7u;
-    if (p < g_gc_min_addr || p >= g_gc_max_addr) return;
-    S1GcBlk *b = s1_gc_ht_find(p & S1_BLK_MASK);
-    if (b != NULL) {
-        uintptr_t base = (uintptr_t)b + S1_BLK_HDR;
-        if (p < base) return;
-        uint32_t idx = (uint32_t)((p - base) / (uintptr_t)b->obj_size);
-        if (idx >= (uint32_t)b->cap) return;
-        uint64_t bit = (uint64_t)1u << (idx & 63u);
-        uint32_t wi = idx >> 6;
-        if ((b->alloc_bits[wi] & bit) == 0u || (b->mark_bits[wi] & bit) != 0u) return;
-        b->mark_bits[wi] |= bit;
-        if (!b->no_scan) {
-            uintptr_t obj = base + (uintptr_t)idx * (uintptr_t)b->obj_size;
-            s1_gc_mpush((const uintptr_t *)obj, (const uintptr_t *)(obj + (uintptr_t)b->obj_size));
-        }
-        return;
-    }
-    for (S1GcLarge *lg = g_gc_large; lg != NULL; lg = lg->next) {
-        uintptr_t a = (uintptr_t)lg->data;
-        if (p >= a && p < a + lg->size) {
-            if (!lg->marked) {
-                lg->marked = 1u;
-                if (!lg->no_scan) {
-                    s1_gc_mpush((const uintptr_t *)a, (const uintptr_t *)(a + (lg->size & ~(size_t)7u)));
-                }
-            }
+static inline void s1_rc_free_node(void *p) {
+    g_s1_live_objects -= 1;
+    free(s1_hdr(p));
+}
+
+int64_t s1_rc_live_objects(void) { return g_s1_live_objects; }
+
+void s1_rc_dup(int64_t p_i64) {
+    if (p_i64 == 0) return;
+    S1RcHdr *h = s1_hdr((void *)(uintptr_t)p_i64);
+    if (h->rc != S1_RC_IMMORTAL) h->rc += 1u;
+}
+
+static inline void s1_drop_push_child(
+    int64_t child_i64,
+    void **local_stk,
+    size_t *sp,
+    int *use_heap
+) {
+    if (child_i64 == 0) return;
+    void *cp = (void *)(uintptr_t)child_i64;
+    S1RcHdr *ch = s1_hdr(cp);
+    if (ch->rc == S1_RC_IMMORTAL) return;
+    if (--ch->rc > 0u) return;
+    if (!*use_heap) {
+        if (*sp < 64u) {
+            local_stk[(*sp)++] = cp;
             return;
         }
+        if (g_drop_stk_cap < 256u) {
+            void **ns = (void **)realloc(g_drop_stk, 256u * sizeof(void *));
+            if (ns == NULL) abort();
+            g_drop_stk = ns;
+            g_drop_stk_cap = 256u;
+        }
+        memcpy(g_drop_stk, local_stk, 64u * sizeof(void *));
+        *use_heap = 1;
     }
+    if (*sp == g_drop_stk_cap) {
+        size_t ncap = g_drop_stk_cap * 2u;
+        void **ns = (void **)realloc(g_drop_stk, ncap * sizeof(void *));
+        if (ns == NULL) abort();
+        g_drop_stk = ns;
+        g_drop_stk_cap = ncap;
+    }
+    g_drop_stk[(*sp)++] = cp;
 }
 
-static void s1_gc_scan_range(const uintptr_t *lo, const uintptr_t *hi) {
-    for (const uintptr_t *q = lo; q < hi; ++q) s1_gc_mark_word(*q);
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
-static void s1_gc_collect(void) {
-    if (g_stack_hi == 0u || g_gc_in_progress) return;
-    g_gc_in_progress = 1;
-    jmp_buf jb;
-    (void)setjmp(jb);
-    uintptr_t sp_lo = (uintptr_t)&jb;
-    uintptr_t lo = sp_lo < g_stack_hi ? sp_lo : g_stack_hi;
-    uintptr_t hi = sp_lo < g_stack_hi ? g_stack_hi : sp_lo;
-    lo = (lo + 7u) & ~(uintptr_t)7u;
-    hi = hi & ~(uintptr_t)7u;
-    s1_gc_scan_range((const uintptr_t *)(const void *)&jb,
-                     (const uintptr_t *)(const void *)((const uint8_t *)&jb + (sizeof(jb) & ~(size_t)7u)));
-    s1_gc_scan_range((const uintptr_t *)lo, (const uintptr_t *)hi);
-    while (g_gc_mstack_len > 0u) {
-        S1GcMarkItem it = g_gc_mstack[--g_gc_mstack_len];
-        s1_gc_scan_range(it.lo, it.hi);
-    }
-    memset(g_gc_free, 0, sizeof(g_gc_free));
-    size_t live_bytes = 0u;
-    int freed_any = 0;
-    S1GcBlk **bp = &g_gc_blks;
-    while (*bp != NULL) {
-        S1GcBlk *b = *bp;
-        uint64_t any_live = 0u;
-        for (uint32_t wi = 0u; wi < 64u; ++wi) {
-            uint64_t m = b->alloc_bits[wi] & b->mark_bits[wi];
-            b->alloc_bits[wi] = m;
-            b->mark_bits[wi] = 0u;
-            any_live |= m;
-        }
-        if (any_live == 0u) {
-            *bp = b->next;
-            free(b);
-            g_gc_nblks--;
-            freed_any = 1;
-            continue;
-        }
-        uintptr_t base = (uintptr_t)b + S1_BLK_HDR;
-        uint32_t cap = (uint32_t)b->cap;
-        uintptr_t osz = (uintptr_t)b->obj_size;
-        void **fl = &g_gc_free[b->cls][b->no_scan];
-        for (uint32_t i = 0u; i < cap; ++i) {
-            if ((b->alloc_bits[i >> 6] & ((uint64_t)1u << (i & 63u))) != 0u) {
-                live_bytes += (size_t)osz;
+/* Iterative O(1)-C-stack Perceus drop; never overflows C stack on deep tries/maps/ASTs. */
+static void s1_rc_drop_slow(void *root_p) {
+    void *local_stk[64];
+    size_t sp = 1u;
+    int use_heap = 0;
+    local_stk[0] = root_p;
+    while (sp > 0u) {
+        void *p = use_heap ? g_drop_stk[--sp] : local_stk[--sp];
+        S1RcHdr *h = s1_hdr(p);
+        uint32_t kind = s1_hdr_kind(h);
+        uint32_t aux = s1_hdr_aux(h);
+        if (kind == S1_KIND_STR) {
+            /* 0 children */
+        } else if (kind == S1_KIND_ARR) {
+            const S1Arr *a = (const S1Arr *)p;
+            if (a->len <= 2) {
+                if ((aux & 1u) != 0u) {
+                    if (a->len >= 1) s1_drop_push_child(a->u.inl[0], local_stk, &sp, &use_heap);
+                    if (a->len >= 2) s1_drop_push_child(a->u.inl[1], local_stk, &sp, &use_heap);
+                }
             } else {
-                void *slot = (void *)(base + (uintptr_t)i * osz);
-                *(void **)slot = *fl;
-                *fl = slot;
+                s1_drop_push_child((int64_t)(uintptr_t)s1_arr_root(a), local_stk, &sp, &use_heap);
+                s1_drop_push_child((int64_t)(uintptr_t)a->u.t.tail, local_stk, &sp, &use_heap);
+            }
+        } else if (kind == S1_KIND_ARR_LEAF) {
+            if ((aux & 1u) != 0u) {
+                const S1ArrNode *n = (const S1ArrNode *)p;
+                int64_t lim = n->used;
+                if (lim > 8) lim = 8;
+                for (int64_t i = 0; i < lim; ++i) {
+                    s1_drop_push_child(n->slots[i], local_stk, &sp, &use_heap);
+                }
+            }
+        } else if (kind == S1_KIND_ARR_INNER) {
+            const S1ArrNode *n = (const S1ArrNode *)p;
+            for (int i = 0; i < 8; ++i) {
+                if (n->slots[i] != 0) s1_drop_push_child(n->slots[i], local_stk, &sp, &use_heap);
+            }
+        } else if (kind == S1_KIND_MAP_NODE) {
+            const S1MapNode *m = (const S1MapNode *)p;
+            if ((aux & 1u) != 0u) s1_drop_push_child(m->key, local_stk, &sp, &use_heap);
+            if ((aux & 2u) != 0u) s1_drop_push_child(m->val, local_stk, &sp, &use_heap);
+            s1_drop_push_child((int64_t)(uintptr_t)m->left, local_stk, &sp, &use_heap);
+            s1_drop_push_child((int64_t)(uintptr_t)m->right, local_stk, &sp, &use_heap);
+        } else if (kind == S1_KIND_BOX) {
+            uint64_t mask = s1_hdr_hi48(h);
+            const int64_t *ws = (const int64_t *)p;
+            uint32_t k = 0u;
+            while (mask != 0u) {
+                if ((mask & 1u) != 0u) s1_drop_push_child(ws[k], local_stk, &sp, &use_heap);
+                mask >>= 1u;
+                k += 1u;
+            }
+        } else if (kind == S1_KIND_PAIR) {
+            const int64_t *ws = (const int64_t *)p;
+            if (aux == S1_PAIR_W0_RC) {
+                s1_drop_push_child(ws[0], local_stk, &sp, &use_heap);
+            } else if (aux == S1_PAIR_W1_RC) {
+                s1_drop_push_child(ws[1], local_stk, &sp, &use_heap);
+            } else if (aux == S1_PAIR_BOTH_RC) {
+                s1_drop_push_child(ws[0], local_stk, &sp, &use_heap);
+                s1_drop_push_child(ws[1], local_stk, &sp, &use_heap);
+            } else if (aux == S1_PAIR_TAG_ZERO) {
+                if (ws[0] == 0) s1_drop_push_child(ws[1], local_stk, &sp, &use_heap);
+            } else if (aux == S1_PAIR_TAG_NZ) {
+                if (ws[0] != 0) s1_drop_push_child(ws[1], local_stk, &sp, &use_heap);
+            } else if (aux == S1_PAIR_TAG_EQ) {
+                if (ws[0] == (int64_t)s1_hdr_hi48(h)) s1_drop_push_child(ws[1], local_stk, &sp, &use_heap);
+            } else if (aux == S1_PAIR_TAG_IN) {
+                if (s1_tag_in_list(ws[0], s1_hdr_hi48(h))) s1_drop_push_child(ws[1], local_stk, &sp, &use_heap);
+            } else if (aux == S1_PAIR_TAG_NOTIN) {
+                if (!s1_tag_in_list(ws[0], s1_hdr_hi48(h))) s1_drop_push_child(ws[1], local_stk, &sp, &use_heap);
+            }
+        } else if (kind == S1_KIND_BOX_BIG) {
+            const int64_t *ws = (const int64_t *)p;
+            const uint64_t *bm = (const uint64_t *)(ws + aux);
+            for (uint32_t k = 0u; k < aux; ++k) {
+                if (((bm[k >> 6] >> (k & 63u)) & 1u) != 0u) {
+                    s1_drop_push_child(ws[k], local_stk, &sp, &use_heap);
+                }
             }
         }
-        bp = &b->next;
+        s1_rc_free_node(p);
     }
-    S1GcLarge **lp = &g_gc_large;
-    while (*lp != NULL) {
-        S1GcLarge *lg = *lp;
-        if (!lg->marked) {
-            *lp = lg->next;
-            free(lg);
-            freed_any = 1;
-        } else {
-            lg->marked = 0u;
-            live_bytes += lg->size;
-            lp = &lg->next;
-        }
-    }
-    if (freed_any) s1_gc_ht_rebuild(g_gc_nblks * 2u + 16u);
-    g_gc_bytes_since_gc = 0u;
-    g_gc_thresh = live_bytes > S1_GC_MIN_THRESH ? live_bytes : S1_GC_MIN_THRESH;
-    g_gc_in_progress = 0;
 }
 
-static inline uint8_t s1_gc_size_cls(size_t nb) {
-    if (nb <= 48u) return (uint8_t)((nb <= 16u) ? 0u : ((nb - 9u) >> 3));
-    if (nb <= 72u) return (uint8_t)(nb <= 64u ? 5u : 6u);
-    if (nb <= 192u) return (uint8_t)(7u + ((nb - 65u) >> 5));
-    if (nb <= 256u) return 11u;
-    return (uint8_t)(nb <= 384u ? 12u : 13u);
+void s1_rc_drop(int64_t p_i64) {
+    if (p_i64 == 0) return;
+    void *p = (void *)(uintptr_t)p_i64;
+    S1RcHdr *h = s1_hdr(p);
+    if (h->rc == S1_RC_IMMORTAL) return;
+    if (--h->rc == 0u) s1_rc_drop_slow(p);
 }
 
-static void s1_gc_refill(uint8_t cls, uint8_t no_scan) {
-    void *raw = NULL;
-    if (posix_memalign(&raw, S1_BLK_SIZE, S1_BLK_SIZE) != 0 || raw == NULL) abort();
-    S1GcBlk *b = (S1GcBlk *)raw;
-    memset(b, 0, sizeof(S1GcBlk));
-    uint16_t osz = k_s1_cls_sz[cls];
-    uint16_t cap = (uint16_t)((S1_BLK_SIZE - S1_BLK_HDR) / (size_t)osz);
-    b->obj_size = osz; b->cap = cap; b->cls = cls; b->no_scan = no_scan;
-    b->next = g_gc_blks; g_gc_blks = b; g_gc_nblks++;
-    s1_gc_ht_insert(b);
-    uintptr_t base = (uintptr_t)b + S1_BLK_HDR;
-    void *fl = g_gc_free[cls][no_scan];
-    for (int i = (int)cap - 1; i >= 0; --i) {
-        void *slot = (void *)(base + (uintptr_t)i * (uintptr_t)osz);
-        *(void **)slot = fl;
-        fl = slot;
-    }
-    g_gc_free[cls][no_scan] = fl;
+static inline int s1_tagged_is_rc(int64_t tag, int64_t mode_enc) {
+    if (mode_enc == 0) return tag == 0;
+    if (mode_enc == 1) return tag != 0;
+    if (mode_enc >= 2) return tag == (mode_enc >> 2);
+    return 0;
 }
 
-static void *s1_alloc_raw(size_t nbytes, uint8_t no_scan) {
-    size_t aligned = (nbytes + 7u) & ~(size_t)7u;
-    if (aligned < 16u) aligned = 16u;
-    if (!g_atexit_reg) { g_atexit_reg = 1; atexit(s1_gc_teardown); }
-    if (g_gc_bytes_since_gc >= g_gc_thresh && g_stack_hi != 0u && !g_gc_in_progress) {
-        s1_gc_collect();
-    }
-    if (aligned <= 512u) {
-        uint8_t cls = s1_gc_size_cls(aligned);
-        if (g_gc_free[cls][no_scan] == NULL) s1_gc_refill(cls, no_scan);
-        void *p = g_gc_free[cls][no_scan];
-        g_gc_free[cls][no_scan] = *(void **)p;
-        S1GcBlk *b = (S1GcBlk *)((uintptr_t)p & S1_BLK_MASK);
-        uint32_t idx = (uint32_t)(((uintptr_t)p - ((uintptr_t)b + S1_BLK_HDR)) / (uintptr_t)b->obj_size);
-        b->alloc_bits[idx >> 6] |= ((uint64_t)1u << (idx & 63u));
-        if (!no_scan && (size_t)b->obj_size > aligned) {
-            memset((uint8_t *)p + aligned, 0, (size_t)b->obj_size - aligned);
-        }
-        g_gc_bytes_since_gc += (size_t)b->obj_size;
-        return p;
-    }
-    S1GcLarge *lg = (S1GcLarge *)malloc(sizeof(S1GcLarge) + aligned);
-    if (lg == NULL) abort();
-    lg->next = g_gc_large; lg->size = aligned; lg->marked = 0u; lg->no_scan = no_scan;
-    lg->pad16 = 0u; lg->pad32 = 0u;
-    g_gc_large = lg;
-    uintptr_t a = (uintptr_t)lg->data;
-    if (a < g_gc_min_addr) g_gc_min_addr = a;
-    if (a + aligned > g_gc_max_addr) g_gc_max_addr = a + aligned;
-    g_gc_bytes_since_gc += aligned;
-    return (void *)lg->data;
+void s1_rc_dup_tagged(int64_t tag, int64_t pay, int64_t mode_enc) {
+    if (s1_tagged_is_rc(tag, mode_enc)) s1_rc_dup(pay);
 }
 
-static void *s1_alloc_bytes(size_t nbytes) { return s1_alloc_raw(nbytes, 0u); }
-static void *s1_alloc_atomic(size_t nbytes) { return s1_alloc_raw(nbytes, 1u); }
+void s1_rc_drop_tagged(int64_t tag, int64_t pay, int64_t mode_enc) {
+    if (s1_tagged_is_rc(tag, mode_enc)) s1_rc_drop(pay);
+}
 
-int64_t zed_s1_alloc(int64_t nwords) {
+void s1_rc_dup_taglist(int64_t tag, int64_t pay, int64_t list_ptr, int64_t is_neg) {
+    int hit = s1_tag_in_list(tag, (uint64_t)(uintptr_t)list_ptr);
+    if (is_neg ? !hit : hit) s1_rc_dup(pay);
+}
+
+void s1_rc_drop_taglist(int64_t tag, int64_t pay, int64_t list_ptr, int64_t is_neg) {
+    int hit = s1_tag_in_list(tag, (uint64_t)(uintptr_t)list_ptr);
+    if (is_neg ? !hit : hit) s1_rc_drop(pay);
+}
+
+/* --- Box & Pair Allocation + `rc == 1` In-Place Reuse --- */
+int64_t s1_box_alloc(int64_t nwords, int64_t ptr_mask48) {
     if (nwords <= 0) nwords = 1;
     size_t nb = (size_t)nwords * 8u;
-    void *p = s1_alloc_bytes(nb);
+    uint64_t meta = s1_meta_pack(S1_KIND_BOX, (uint32_t)nwords, (uint64_t)ptr_mask48);
+    void *p = s1_rc_alloc_raw(nb, meta);
     memset(p, 0, nb);
     return (int64_t)(uintptr_t)p;
 }
 
-int64_t s1_box_clone(int64_t src_ptr, int64_t nwords) {
-    if (nwords <= 0) return zed_s1_alloc(1);
-    size_t nb = (size_t)nwords * 8u;
-    void *dst = s1_alloc_bytes(nb);
-    if (src_ptr != 0) memcpy(dst, (const void *)(uintptr_t)src_ptr, nb);
-    else memset(dst, 0, nb);
+int64_t s1_box_alloc_big(int64_t nwords, int64_t rodata_bm_ptr) {
+    if (nwords <= 0) nwords = 1;
+    size_t nw = (size_t)nwords;
+    size_t bm_words = (nw + 63u) / 64u;
+    size_t total = (nw + bm_words) * 8u;
+    uint64_t meta = s1_meta_pack(S1_KIND_BOX_BIG, (uint32_t)nw, 0u);
+    int64_t *p = (int64_t *)s1_rc_alloc_raw(total, meta);
+    memset(p, 0, nw * 8u);
+    if (rodata_bm_ptr != 0) {
+        memcpy(p + nw, (const void *)(uintptr_t)rodata_bm_ptr, bm_words * 8u);
+    } else {
+        memset(p + nw, 0, bm_words * 8u);
+    }
+    return (int64_t)(uintptr_t)p;
+}
+
+int64_t zed_s1_alloc(int64_t nwords) { return s1_box_alloc(nwords, 0); }
+
+int64_t s1_heap_alloc(int64_t nbytes) {
+    if (nbytes <= 0) nbytes = 8;
+    size_t nb = ((size_t)nbytes + 7u) & ~(size_t)7u;
+    void *p = s1_rc_alloc_raw(nb, s1_meta_pack(S1_KIND_STR, 0u, 0u));
+    memset(p, 0, nb);
+    return (int64_t)(uintptr_t)p;
+}
+
+static inline int s1_box_slot_is_rc(const S1RcHdr *h, const int64_t *ws, uint32_t fpos) {
+    uint32_t kind = s1_hdr_kind(h);
+    if (kind == S1_KIND_BOX) {
+        return fpos < 48u && (((s1_hdr_hi48(h) >> fpos) & 1u) != 0u);
+    }
+    if (kind == S1_KIND_BOX_BIG) {
+        uint32_t nw = s1_hdr_aux(h);
+        if (fpos >= nw) return 0;
+        const uint64_t *bm = (const uint64_t *)(ws + nw);
+        return ((bm[fpos >> 6] >> (fpos & 63u)) & 1u) != 0u;
+    }
+    return 0;
+}
+
+/* Perceus `rc == 1` in-place struct/record `with` update.
+ * Ownership: `src_ptr` OWNED, `val_w` OWNED; returns OWNED updated box. */
+int64_t s1_box_set(int64_t src_ptr, int64_t nwords, int64_t fpos, int64_t val_w) {
+    if (src_ptr == 0 || nwords <= 0) {
+        int64_t dst = s1_box_alloc(nwords > 0 ? nwords : 1, 0);
+        if (fpos >= 0 && fpos < (nwords > 0 ? nwords : 1)) {
+            ((int64_t *)(uintptr_t)dst)[fpos] = val_w;
+        }
+        return dst;
+    }
+    int64_t *src = (int64_t *)(uintptr_t)src_ptr;
+    S1RcHdr *h = s1_hdr(src);
+    if (h->rc == 1u) {
+        if (s1_box_slot_is_rc(h, src, (uint32_t)fpos)) {
+            int64_t old = src[fpos];
+            src[fpos] = val_w;
+            s1_rc_drop(old);
+        } else {
+            src[fpos] = val_w;
+        }
+        return src_ptr;
+    }
+    uint32_t kind = s1_hdr_kind(h);
+    size_t nw = (size_t)nwords;
+    int64_t *dst = NULL;
+    if (kind == S1_KIND_BOX_BIG) {
+        size_t bm_words = (nw + 63u) / 64u;
+        dst = (int64_t *)s1_rc_alloc_raw((nw + bm_words) * 8u, h->meta);
+        memcpy(dst, src, (nw + bm_words) * 8u);
+        const uint64_t *bm = (const uint64_t *)(dst + nw);
+        for (uint32_t k = 0u; k < (uint32_t)nw; ++k) {
+            if (k != (uint32_t)fpos && (((bm[k >> 6] >> (k & 63u)) & 1u) != 0u)) {
+                s1_rc_dup(dst[k]);
+            }
+        }
+    } else {
+        dst = (int64_t *)s1_rc_alloc_raw(nw * 8u, h->meta);
+        memcpy(dst, src, nw * 8u);
+        uint64_t mask = s1_hdr_hi48(h);
+        for (uint32_t k = 0u; mask != 0u; ++k, mask >>= 1u) {
+            if (k != (uint32_t)fpos && (mask & 1u) != 0u) s1_rc_dup(dst[k]);
+        }
+    }
+    dst[fpos] = val_w;
+    s1_rc_drop(src_ptr);
     return (int64_t)(uintptr_t)dst;
 }
 
-int64_t s1_box_pair(int64_t a, int64_t b) {
-    int64_t *p = (int64_t *)s1_alloc_bytes(16u);
+int64_t s1_box_clone(int64_t src_ptr, int64_t nwords) {
+    if (nwords <= 0) return s1_box_alloc(1, 0);
+    if (src_ptr == 0) return s1_box_alloc(nwords, 0);
+    int64_t *src = (int64_t *)(uintptr_t)src_ptr;
+    const S1RcHdr *h = s1_chdr(src);
+    size_t nw = (size_t)nwords;
+    if (s1_hdr_kind(h) == S1_KIND_BOX_BIG) {
+        size_t bm_words = (nw + 63u) / 64u;
+        int64_t *dst = (int64_t *)s1_rc_alloc_raw((nw + bm_words) * 8u, h->meta);
+        memcpy(dst, src, (nw + bm_words) * 8u);
+        const uint64_t *bm = (const uint64_t *)(dst + nw);
+        for (uint32_t k = 0u; k < (uint32_t)nw; ++k) {
+            if (((bm[k >> 6] >> (k & 63u)) & 1u) != 0u) s1_rc_dup(dst[k]);
+        }
+        return (int64_t)(uintptr_t)dst;
+    }
+    int64_t *dst = (int64_t *)s1_rc_alloc_raw(nw * 8u, h->meta);
+    memcpy(dst, src, nw * 8u);
+    uint64_t mask = s1_hdr_hi48(h);
+    for (uint32_t k = 0u; mask != 0u; ++k, mask >>= 1u) {
+        if ((mask & 1u) != 0u) s1_rc_dup(dst[k]);
+    }
+    return (int64_t)(uintptr_t)dst;
+}
+
+/* Packed pair RC flags: low 4 bits = mode (0..6), bits 4..35 = tag if mode 6. */
+int64_t s1_box_pair_rc(int64_t a, int64_t b, int64_t rc_enc) {
+    uint32_t mode = (uint32_t)(rc_enc & 0xFu);
+    uint64_t hi = (uint64_t)((uint64_t)rc_enc >> 4);
+    uint64_t meta = s1_meta_pack(S1_KIND_PAIR, mode, hi);
+    int64_t *p = (int64_t *)s1_rc_alloc_raw(16u, meta);
+    p[0] = a;
+    p[1] = b;
+    return (int64_t)(uintptr_t)p;
+}
+
+int64_t s1_box_pair_taglist(int64_t a, int64_t b, int64_t list_ptr, int64_t is_neg) {
+    uint32_t mode = is_neg ? S1_PAIR_TAG_NOTIN : S1_PAIR_TAG_IN;
+    uint64_t meta = s1_meta_pack(S1_KIND_PAIR, mode, (uint64_t)(uintptr_t)list_ptr);
+    int64_t *p = (int64_t *)s1_rc_alloc_raw(16u, meta);
     p[0] = a; p[1] = b;
     return (int64_t)(uintptr_t)p;
 }
 
-/* --- 2. UTF-8 Strings & Bytes (exact `.rodata` inline layout) --- */
-typedef struct S1Str { int64_t len; uint8_t bytes[]; } S1Str;
-static const struct { int64_t len; uint8_t bytes[8]; } g_empty_str = {0, {0}};
+int64_t s1_box_pair(int64_t a, int64_t b) { return s1_box_pair_rc(a, b, S1_PAIR_NONE); }
+
+/* --- 2. UTF-8 Strings & Bytes (exact `.rodata` inline layout with 16B immortal header) --- */
+static const struct { S1RcHdr hdr; int64_t len; uint8_t bytes[8]; } g_empty_str_obj = {
+    { S1_RC_IMMORTAL, S1_KIND_STR }, 0, {0}
+};
+#define g_empty_str_ptr ((const S1Str *)(const void *)&g_empty_str_obj.len)
 
 static S1Str *s1_str_alloc(int64_t len) {
-    if (len <= 0) return (S1Str *)(uintptr_t)&g_empty_str;
-    S1Str *s = (S1Str *)s1_alloc_atomic(sizeof(S1Str) + (size_t)len + 1u);
-    s->len = len; s->bytes[len] = 0u;
+    if (len <= 0) return (S1Str *)(uintptr_t)g_empty_str_ptr;
+    S1Str *s = (S1Str *)s1_rc_alloc_raw(sizeof(S1Str) + (size_t)len + 1u, s1_meta_pack(S1_KIND_STR, 0u, 0u));
+    s->len = len;
+    s->bytes[len] = 0u;
     return s;
 }
 
 static const S1Str *s1_as_str(int64_t p) {
-    return p != 0 ? (const S1Str *)(uintptr_t)p : (const S1Str *)(uintptr_t)&g_empty_str;
+    return p != 0 ? (const S1Str *)(uintptr_t)p : g_empty_str_ptr;
 }
 
-int64_t s1_bytes_empty(void) { return (int64_t)(uintptr_t)&g_empty_str; }
+int64_t s1_bytes_empty(void) { return (int64_t)(uintptr_t)g_empty_str_ptr; }
 
 int64_t s1_bytes_single(int64_t b) {
     S1Str *s = s1_str_alloc(1);
@@ -377,8 +450,8 @@ int64_t s1_bytes_single(int64_t b) {
 
 int64_t s1_str_concat(int64_t a_ptr, int64_t b_ptr) {
     const S1Str *a = s1_as_str(a_ptr), *b = s1_as_str(b_ptr);
-    if (a->len == 0) return (int64_t)(uintptr_t)b;
-    if (b->len == 0) return (int64_t)(uintptr_t)a;
+    if (a->len == 0) { s1_rc_dup((int64_t)(uintptr_t)b); return (int64_t)(uintptr_t)b; }
+    if (b->len == 0) { s1_rc_dup((int64_t)(uintptr_t)a); return (int64_t)(uintptr_t)a; }
     S1Str *out = s1_str_alloc(a->len + b->len);
     memcpy(out->bytes, a->bytes, (size_t)a->len);
     memcpy(out->bytes + a->len, b->bytes, (size_t)b->len);
@@ -454,15 +527,18 @@ S1Word s1_str_char_at(int64_t s_ptr, int64_t idx, int64_t oob_tag) {
 
 int64_t s1_str_char_at_unchecked(int64_t s_ptr, int64_t idx) {
     S1Word w = s1_str_char_at(s_ptr, idx, 1);
-    return w.tag == 0 ? w.val : (int64_t)(uintptr_t)&g_empty_str;
+    return w.tag == 0 ? w.val : (int64_t)(uintptr_t)g_empty_str_ptr;
 }
 
 int64_t s1_bytes_slice(int64_t s_ptr, int64_t lo, int64_t hi) {
     const S1Str *s = s1_as_str(s_ptr);
     if (lo < 0) lo = 0;
     if (hi > s->len) hi = s->len;
-    if (lo >= hi) return (int64_t)(uintptr_t)&g_empty_str;
-    if (lo == 0 && hi == s->len) return (int64_t)(uintptr_t)s;
+    if (lo >= hi) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    if (lo == 0 && hi == s->len) {
+        s1_rc_dup((int64_t)(uintptr_t)s);
+        return (int64_t)(uintptr_t)s;
+    }
     S1Str *out = s1_str_alloc(hi - lo);
     memcpy(out->bytes, s->bytes + lo, (size_t)(hi - lo));
     return (int64_t)(uintptr_t)out;
@@ -471,7 +547,7 @@ int64_t s1_bytes_slice(int64_t s_ptr, int64_t lo, int64_t hi) {
 int64_t s1_str_slice(int64_t s_ptr, int64_t lo, int64_t hi) {
     const S1Str *s = s1_as_str(s_ptr);
     if (lo < 0) lo = 0;
-    if (hi <= lo || s->len == 0) return (int64_t)(uintptr_t)&g_empty_str;
+    if (hi <= lo || s->len == 0) return (int64_t)(uintptr_t)g_empty_str_ptr;
     int64_t off = 0, cur = 0, b_lo = -1, b_hi = s->len;
     while (off < s->len) {
         if (cur == lo) b_lo = off;
@@ -481,8 +557,11 @@ int64_t s1_str_slice(int64_t s_ptr, int64_t lo, int64_t hi) {
         off += cw;
         cur += 1;
     }
-    if (b_lo < 0 || b_lo >= b_hi) return (int64_t)(uintptr_t)&g_empty_str;
-    if (b_lo == 0 && b_hi == s->len) return (int64_t)(uintptr_t)s;
+    if (b_lo < 0 || b_lo >= b_hi) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    if (b_lo == 0 && b_hi == s->len) {
+        s1_rc_dup((int64_t)(uintptr_t)s);
+        return (int64_t)(uintptr_t)s;
+    }
     S1Str *out = s1_str_alloc(b_hi - b_lo);
     memcpy(out->bytes, s->bytes + b_lo, (size_t)(b_hi - b_lo));
     return (int64_t)(uintptr_t)out;
@@ -501,8 +580,11 @@ int64_t s1_str_trim(int64_t s_ptr) {
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0x0b || c == 0x0c) hi -= 1;
         else break;
     }
-    if (lo == 0 && hi == s->len) return (int64_t)(uintptr_t)s;
-    if (lo >= hi) return (int64_t)(uintptr_t)&g_empty_str;
+    if (lo == 0 && hi == s->len) {
+        s1_rc_dup((int64_t)(uintptr_t)s);
+        return (int64_t)(uintptr_t)s;
+    }
+    if (lo >= hi) return (int64_t)(uintptr_t)g_empty_str_ptr;
     S1Str *out = s1_str_alloc(hi - lo);
     memcpy(out->bytes, s->bytes + lo, (size_t)(hi - lo));
     return (int64_t)(uintptr_t)out;
@@ -548,12 +630,13 @@ static int s1_valid_utf8(const uint8_t *p, int64_t n) {
 S1Word s1_str_from_bytes(int64_t bs_ptr, int64_t bad_tag) {
     const S1Str *bs = s1_as_str(bs_ptr);
     if (!s1_valid_utf8(bs->bytes, bs->len)) { S1Word w = {bad_tag, 0}; return w; }
+    s1_rc_dup((int64_t)(uintptr_t)bs);
     S1Word w = {0, (int64_t)(uintptr_t)bs};
     return w;
 }
 
 int64_t s1_str_from_codepoint(int64_t cp) {
-    if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return (int64_t)(uintptr_t)&g_empty_str;
+    if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return (int64_t)(uintptr_t)g_empty_str_ptr;
     if (cp < 0x80) { S1Str *s = s1_str_alloc(1); s->bytes[0] = (uint8_t)cp; return (int64_t)(uintptr_t)s; }
     if (cp < 0x800) {
         S1Str *s = s1_str_alloc(2);
@@ -573,81 +656,106 @@ int64_t s1_str_from_codepoint(int64_t cp) {
     return (int64_t)(uintptr_t)s;
 }
 
-/* --- 3. Persistent 8-way Bitmapped Vector Trie (`[T]`, inline <=2 elems, 24B header) --- */
-typedef struct S1ArrNode { int64_t slots[8]; int64_t used; } S1ArrNode;
-typedef struct S1Arr {
-    int64_t len;
-    union {
-        struct { uintptr_t rs; S1ArrNode *tail; } t;
-        int64_t inl[2];
-    } u;
-} S1Arr;
-static const S1Arr g_empty_arr = {0, {{0, NULL}}};
+/* --- 3. Persistent 8-way Vector Trie (`[T]`, Perceus RC + `rc == 1` In-Place Reuse) --- */
+static const struct { S1RcHdr hdr; S1Arr arr; } g_empty_arr_obj = {
+    { S1_RC_IMMORTAL, S1_KIND_ARR }, { 0, {{0, NULL}} }
+};
+#define g_empty_arr_ptr (&g_empty_arr_obj.arr)
 
-static inline S1ArrNode *s1_arr_root(const S1Arr *a) { return (S1ArrNode *)(a->u.t.rs & ~(uintptr_t)7u); }
 static inline int64_t s1_arr_shift(const S1Arr *a) { return (int64_t)((a->u.t.rs & (uintptr_t)7u) * 3u); }
 static inline uintptr_t s1_pack_rs(S1ArrNode *root, int64_t shift) {
     return ((uintptr_t)root) | (uintptr_t)((shift / 3) & 7);
 }
+static inline uint32_t s1_arr_elem_rc(const S1Arr *a) { return s1_hdr_aux(s1_chdr(a)) & 1u; }
+static inline int64_t s1_tail_off(int64_t len) { return len <= 0 ? 0 : (((len - 1) >> 3) << 3); }
 
-static S1ArrNode *s1_node_alloc(void) {
-    S1ArrNode *n = (S1ArrNode *)s1_alloc_bytes(sizeof(S1ArrNode));
+static S1ArrNode *s1_leaf_alloc(uint32_t elem_rc) {
+    S1ArrNode *n = (S1ArrNode *)s1_rc_alloc_raw(sizeof(S1ArrNode), s1_meta_pack(S1_KIND_ARR_LEAF, elem_rc & 1u, 0u));
     memset(n, 0, sizeof(S1ArrNode));
     return n;
 }
 
-static S1ArrNode *s1_inner_alloc(void) {
-    S1ArrNode *n = (S1ArrNode *)s1_alloc_bytes(64u);
-    memset(n, 0, 64u);
+static S1ArrNode *s1_inner_alloc(uint32_t elem_rc) {
+    S1ArrNode *n = (S1ArrNode *)s1_rc_alloc_raw(sizeof(S1ArrNode), s1_meta_pack(S1_KIND_ARR_INNER, elem_rc & 1u, 0u));
+    memset(n, 0, sizeof(S1ArrNode));
     return n;
 }
 
-static S1ArrNode *s1_inner_clone(const S1ArrNode *src) {
-    S1ArrNode *n = (S1ArrNode *)s1_alloc_bytes(64u);
-    if (src != NULL) memcpy(n, src, 64u);
-    else memset(n, 0, 64u);
+static S1ArrNode *s1_leaf_clone_rc(const S1ArrNode *src, int64_t used, uint32_t elem_rc) {
+    S1ArrNode *n = s1_leaf_alloc(elem_rc);
+    if (src != NULL) {
+        if (used > 8) used = 8;
+        for (int64_t i = 0; i < used; ++i) {
+            n->slots[i] = src->slots[i];
+            if (elem_rc) s1_rc_dup(n->slots[i]);
+        }
+        n->used = used;
+    }
     return n;
 }
 
-static S1ArrNode *s1_node_clone(const S1ArrNode *src) {
-    S1ArrNode *n = (S1ArrNode *)s1_alloc_bytes(sizeof(S1ArrNode));
-    if (src != NULL) memcpy(n, src, sizeof(S1ArrNode));
-    else memset(n, 0, sizeof(S1ArrNode));
+static S1ArrNode *s1_inner_clone_rc(const S1ArrNode *src, uint32_t elem_rc) {
+    S1ArrNode *n = s1_inner_alloc(elem_rc);
+    if (src != NULL) {
+        for (int i = 0; i < 8; ++i) {
+            n->slots[i] = src->slots[i];
+            if (n->slots[i] != 0) s1_rc_dup(n->slots[i]);
+        }
+    }
     return n;
 }
 
-static S1Arr *s1_arr_alloc_tree(int64_t len, int64_t shift, S1ArrNode *root, S1ArrNode *tail) {
-    S1Arr *a = (S1Arr *)s1_alloc_bytes(sizeof(S1Arr));
-    a->len = len; a->u.t.rs = s1_pack_rs(root, shift); a->u.t.tail = tail;
+static S1Arr *s1_arr_alloc_tree(int64_t len, int64_t shift, S1ArrNode *root, S1ArrNode *tail, uint32_t elem_rc) {
+    S1Arr *a = (S1Arr *)s1_rc_alloc_raw(sizeof(S1Arr), s1_meta_pack(S1_KIND_ARR, elem_rc & 1u, 0u));
+    a->len = len;
+    a->u.t.rs = s1_pack_rs(root, shift);
+    a->u.t.tail = tail;
     return a;
 }
 
-static S1Arr *s1_arr_alloc_inl(int64_t len, int64_t v0, int64_t v1) {
-    S1Arr *a = (S1Arr *)s1_alloc_bytes(sizeof(S1Arr));
-    a->len = len; a->u.inl[0] = v0; a->u.inl[1] = v1;
+static S1Arr *s1_arr_alloc_inl(int64_t len, int64_t v0, int64_t v1, uint32_t elem_rc) {
+    S1Arr *a = (S1Arr *)s1_rc_alloc_raw(sizeof(S1Arr), s1_meta_pack(S1_KIND_ARR, elem_rc & 1u, 0u));
+    a->len = len;
+    a->u.inl[0] = v0;
+    a->u.inl[1] = v1;
     return a;
 }
 
-static inline int64_t s1_tail_off(int64_t len) { return len <= 0 ? 0 : (((len - 1) >> 3) << 3); }
-
-static S1ArrNode *s1_new_path(int64_t level, S1ArrNode *leaf) {
+static S1ArrNode *s1_new_path(int64_t level, S1ArrNode *leaf, uint32_t elem_rc) {
     S1ArrNode *cur = leaf;
     for (int64_t lv = 3; lv <= level; lv += 3) {
-        S1ArrNode *p = s1_inner_alloc();
+        S1ArrNode *p = s1_inner_alloc(elem_rc);
         p->slots[0] = (int64_t)(uintptr_t)cur;
         cur = p;
     }
     return cur;
 }
 
-static S1ArrNode *s1_push_tail(int64_t level, S1ArrNode *parent, int64_t toff, S1ArrNode *leaf) {
+/* Consumes owned `parent` (or NULL) and owned `leaf`; reuses `parent` in place when rc == 1. */
+static S1ArrNode *s1_push_tail_owned(
+    int64_t level,
+    S1ArrNode *parent,
+    int64_t toff,
+    S1ArrNode *leaf,
+    uint32_t elem_rc
+) {
     int64_t sub = (toff >> level) & 7;
-    S1ArrNode *ret = s1_inner_clone(parent);
-    if (level == 3) { ret->slots[sub] = (int64_t)(uintptr_t)leaf; }
-    else {
-        S1ArrNode *ch = (parent != NULL) ? (S1ArrNode *)(uintptr_t)parent->slots[sub] : NULL;
-        ret->slots[sub] = (int64_t)(uintptr_t)(ch ? s1_push_tail(level - 3, ch, toff, leaf)
-                                                  : s1_new_path(level - 3, leaf));
+    S1ArrNode *ret = NULL;
+    int reused = (parent != NULL && s1_is_unique(parent));
+    if (reused) {
+        ret = parent;
+    } else {
+        ret = s1_inner_clone_rc(parent, elem_rc);
+        if (parent != NULL) s1_rc_drop((int64_t)(uintptr_t)parent);
+    }
+    if (level == 3) {
+        if (ret->slots[sub] != 0) s1_rc_drop(ret->slots[sub]);
+        ret->slots[sub] = (int64_t)(uintptr_t)leaf;
+    } else {
+        S1ArrNode *ch = (S1ArrNode *)(uintptr_t)ret->slots[sub];
+        ret->slots[sub] = 0; /* transfer ownership of ch into recursive call */
+        ret->slots[sub] = (int64_t)(uintptr_t)(ch ? s1_push_tail_owned(level - 3, ch, toff, leaf, elem_rc)
+                                                  : s1_new_path(level - 3, leaf, elem_rc));
     }
     return ret;
 }
@@ -665,206 +773,445 @@ static inline int64_t s1_arr_at(const S1Arr *a, int64_t idx) {
     return s1_leaf_for(a, idx)->slots[idx & 7];
 }
 
-static S1ArrNode *s1_do_assoc(int64_t level, const S1ArrNode *node, int64_t idx, int64_t val) {
-    S1ArrNode *ret = s1_inner_clone(node);
-    if (level == 0) { ret->slots[idx & 7] = val; }
-    else {
-        int64_t sub = (idx >> level) & 7;
-        ret->slots[sub] = (int64_t)(uintptr_t)s1_do_assoc(
-            level - 3, (const S1ArrNode *)(uintptr_t)node->slots[sub], idx, val);
+/* Consumes owned `node` and owned `val`; reuses `node` in place when rc == 1. */
+static S1ArrNode *s1_do_assoc_owned(
+    int64_t level,
+    S1ArrNode *node,
+    int64_t idx,
+    int64_t val,
+    uint32_t elem_rc
+) {
+    if (level == 0) {
+        S1ArrNode *ret = NULL;
+        if (s1_is_unique(node)) {
+            ret = node;
+            if (elem_rc) s1_rc_drop(ret->slots[idx & 7]);
+        } else {
+            ret = s1_leaf_clone_rc(node, node->used, elem_rc);
+            if (elem_rc) s1_rc_drop(ret->slots[idx & 7]);
+            s1_rc_drop((int64_t)(uintptr_t)node);
+        }
+        ret->slots[idx & 7] = val;
+        return ret;
     }
+    int64_t sub = (idx >> level) & 7;
+    S1ArrNode *ret = NULL;
+    if (s1_is_unique(node)) {
+        ret = node;
+    } else {
+        ret = s1_inner_clone_rc(node, elem_rc);
+        s1_rc_drop((int64_t)(uintptr_t)node);
+    }
+    S1ArrNode *ch = (S1ArrNode *)(uintptr_t)ret->slots[sub];
+    ret->slots[sub] = 0;
+    ret->slots[sub] = (int64_t)(uintptr_t)s1_do_assoc_owned(level - 3, ch, idx, val, elem_rc);
     return ret;
 }
 
-static S1ArrNode *s1_pop_tail(int64_t level, const S1ArrNode *node, int64_t idx) {
+/* Consumes owned `node`; reuses in place when rc == 1. Drops the popped leaf slot only if `drop_leaf`. */
+static S1ArrNode *s1_pop_tail_owned(int64_t level, S1ArrNode *node, int64_t idx, uint32_t elem_rc) {
     int64_t sub = (idx >> level) & 7;
+    S1ArrNode *ret = NULL;
+    if (s1_is_unique(node)) {
+        ret = node;
+    } else {
+        ret = s1_inner_clone_rc(node, elem_rc);
+        s1_rc_drop((int64_t)(uintptr_t)node);
+    }
     if (level > 3) {
-        S1ArrNode *nc = s1_pop_tail(level - 3, (const S1ArrNode *)(uintptr_t)node->slots[sub], idx);
-        if (nc == NULL && sub == 0) return NULL;
-        S1ArrNode *ret = s1_inner_clone(node);
+        S1ArrNode *ch = (S1ArrNode *)(uintptr_t)ret->slots[sub];
+        ret->slots[sub] = 0;
+        S1ArrNode *nc = s1_pop_tail_owned(level - 3, ch, idx, elem_rc);
+        if (nc == NULL && sub == 0) {
+            s1_rc_drop((int64_t)(uintptr_t)ret);
+            return NULL;
+        }
         ret->slots[sub] = (int64_t)(uintptr_t)nc;
         return ret;
     }
-    if (sub == 0) return NULL;
-    S1ArrNode *ret = s1_inner_clone(node);
+    /* At level == 3, slots[sub] was extracted as the new tail (caller already holds a ref to it). */
+    s1_rc_drop(ret->slots[sub]);
     ret->slots[sub] = 0;
+    if (sub == 0) {
+        s1_rc_drop((int64_t)(uintptr_t)ret);
+        return NULL;
+    }
     return ret;
 }
 
-int64_t s1_arr_empty(void) { return (int64_t)(uintptr_t)&g_empty_arr; }
+int64_t s1_arr_empty(void) { return (int64_t)(uintptr_t)g_empty_arr_ptr; }
 
-int64_t zed_s1_arr_push(int64_t a_ptr, int64_t val) {
-    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
+/* Perceus `rc == 1` in-place array push.
+ * Ownership: `a_ptr` OWNED, `val` OWNED; returns OWNED updated array. */
+int64_t s1_arr_push_rc(int64_t a_ptr, int64_t val, int64_t elem_rc_i) {
+    uint32_t elem_rc = (uint32_t)(elem_rc_i != 0 ? 1u : 0u);
+    if (a_ptr == 0) a_ptr = s1_arr_empty();
+    S1Arr *a = (S1Arr *)(uintptr_t)a_ptr;
     int64_t len = a->len;
-    if (len == 0) return (int64_t)(uintptr_t)s1_arr_alloc_inl(1, val, 0);
-    if (len == 1) return (int64_t)(uintptr_t)s1_arr_alloc_inl(2, a->u.inl[0], val);
+    if (len == 0) {
+        s1_rc_drop(a_ptr);
+        return (int64_t)(uintptr_t)s1_arr_alloc_inl(1, val, 0, elem_rc);
+    }
+    if (elem_rc == 0u) elem_rc = s1_arr_elem_rc(a);
+    int uniq = s1_is_unique(a);
+    if (len == 1) {
+        if (uniq) {
+            a->len = 2; a->u.inl[1] = val;
+            return a_ptr;
+        }
+        int64_t v0 = a->u.inl[0];
+        if (elem_rc) s1_rc_dup(v0);
+        s1_rc_drop(a_ptr);
+        return (int64_t)(uintptr_t)s1_arr_alloc_inl(2, v0, val, elem_rc);
+    }
     if (len == 2) {
-        S1ArrNode *nt = s1_node_alloc();
+        S1ArrNode *nt = s1_leaf_alloc(elem_rc);
         nt->slots[0] = a->u.inl[0]; nt->slots[1] = a->u.inl[1]; nt->slots[2] = val; nt->used = 3;
-        return (int64_t)(uintptr_t)s1_arr_alloc_tree(3, 0, NULL, nt);
+        if (uniq) {
+            a->len = 3; a->u.t.rs = 0; a->u.t.tail = nt;
+            return a_ptr;
+        }
+        if (elem_rc) { s1_rc_dup(nt->slots[0]); s1_rc_dup(nt->slots[1]); }
+        s1_rc_drop(a_ptr);
+        return (int64_t)(uintptr_t)s1_arr_alloc_tree(3, 0, NULL, nt, elem_rc);
     }
     int64_t toff = s1_tail_off(len);
     S1ArrNode *root = s1_arr_root(a);
     int64_t shift = s1_arr_shift(a);
+    S1ArrNode *old_tail = a->u.t.tail;
     if (len - toff < 8) {
         int64_t slot = len - toff;
-        S1ArrNode *nt = a->u.t.tail;
-        if (nt == NULL || nt->used != slot) nt = s1_node_clone(a->u.t.tail);
+        S1ArrNode *nt = NULL;
+        if (uniq && s1_is_unique(old_tail) && old_tail->used == slot) {
+            nt = old_tail;
+            nt->slots[slot] = val;
+            nt->used = slot + 1;
+            a->len = len + 1;
+            return a_ptr;
+        }
+        nt = s1_leaf_clone_rc(old_tail, slot, elem_rc);
         nt->slots[slot] = val;
         nt->used = slot + 1;
-        return (int64_t)(uintptr_t)s1_arr_alloc_tree(len + 1, shift, root, nt);
+        if (uniq) {
+            s1_rc_drop((int64_t)(uintptr_t)old_tail);
+            a->len = len + 1; a->u.t.tail = nt;
+            return a_ptr;
+        }
+        if (root != NULL) s1_rc_dup((int64_t)(uintptr_t)root);
+        s1_rc_drop(a_ptr);
+        return (int64_t)(uintptr_t)s1_arr_alloc_tree(len + 1, shift, root, nt, elem_rc);
     }
-    S1ArrNode *nt = s1_node_alloc();
+    S1ArrNode *nt = s1_leaf_alloc(elem_rc);
     nt->slots[0] = val; nt->used = 1;
-    if (root == NULL) return (int64_t)(uintptr_t)s1_arr_alloc_tree(len + 1, 0, a->u.t.tail, nt);
+    S1ArrNode *moved_tail = old_tail;
+    S1ArrNode *moved_root = root;
+    if (!uniq) {
+        s1_rc_dup((int64_t)(uintptr_t)moved_tail);
+        if (moved_root != NULL) s1_rc_dup((int64_t)(uintptr_t)moved_root);
+        s1_rc_drop(a_ptr);
+    } else {
+        a->u.t.rs = 0; a->u.t.tail = NULL;
+    }
+    if (moved_root == NULL) {
+        if (uniq) {
+            a->len = len + 1; a->u.t.rs = s1_pack_rs(moved_tail, 0); a->u.t.tail = nt;
+            return a_ptr;
+        }
+        return (int64_t)(uintptr_t)s1_arr_alloc_tree(len + 1, 0, moved_tail, nt, elem_rc);
+    }
     int64_t nshift = shift;
     S1ArrNode *nroot;
     if ((toff >> 3) >= ((int64_t)1 << nshift)) {
-        nroot = s1_inner_alloc();
-        nroot->slots[0] = (int64_t)(uintptr_t)root;
-        nroot->slots[1] = (int64_t)(uintptr_t)s1_new_path(nshift, a->u.t.tail);
+        nroot = s1_inner_alloc(elem_rc);
+        nroot->slots[0] = (int64_t)(uintptr_t)moved_root;
+        nroot->slots[1] = (int64_t)(uintptr_t)s1_new_path(nshift, moved_tail, elem_rc);
         nshift += 3;
     } else {
-        nroot = s1_push_tail(nshift, root, toff, a->u.t.tail);
+        nroot = s1_push_tail_owned(nshift, moved_root, toff, moved_tail, elem_rc);
     }
-    return (int64_t)(uintptr_t)s1_arr_alloc_tree(len + 1, nshift, nroot, nt);
+    if (uniq) {
+        a->len = len + 1; a->u.t.rs = s1_pack_rs(nroot, nshift); a->u.t.tail = nt;
+        return a_ptr;
+    }
+    return (int64_t)(uintptr_t)s1_arr_alloc_tree(len + 1, nshift, nroot, nt, elem_rc);
 }
 
-static void s1_arr_push_into(S1Arr *a, int64_t val) {
-    int64_t len = a->len;
-    if (len == 0) { a->len = 1; a->u.inl[0] = val; a->u.inl[1] = 0; return; }
-    if (len == 1) { a->len = 2; a->u.inl[1] = val; return; }
-    if (len == 2) {
-        S1ArrNode *nt = s1_node_alloc();
-        nt->slots[0] = a->u.inl[0]; nt->slots[1] = a->u.inl[1]; nt->slots[2] = val; nt->used = 3;
-        a->len = 3; a->u.t.rs = 0; a->u.t.tail = nt; return;
+int64_t zed_s1_arr_push(int64_t a_ptr, int64_t val) {
+    uint32_t erc = (a_ptr != 0) ? s1_arr_elem_rc((const S1Arr *)(uintptr_t)a_ptr) : 0u;
+    return s1_arr_push_rc(a_ptr, val, (int64_t)erc);
+}
+
+int64_t s1_arr_from_words_rc(int64_t buf_ptr, int64_t len, int64_t elem_rc) {
+    if (len <= 0) { s1_rc_drop(buf_ptr); return s1_arr_empty(); }
+    const int64_t *ws = (const int64_t *)(uintptr_t)buf_ptr;
+    int64_t out = s1_arr_empty();
+    for (int64_t i = 0; i < len; ++i) {
+        out = s1_arr_push_rc(out, ws[i], elem_rc);
     }
-    int64_t toff = s1_tail_off(len);
-    S1ArrNode *root = s1_arr_root(a);
-    int64_t shift = s1_arr_shift(a);
-    if (len - toff < 8) {
-        int64_t slot = len - toff;
-        S1ArrNode *nt = a->u.t.tail;
-        if (nt == NULL || nt->used != slot) nt = s1_node_clone(a->u.t.tail);
-        nt->slots[slot] = val; nt->used = slot + 1;
-        a->len = len + 1; a->u.t.tail = nt; return;
-    }
-    S1ArrNode *nt = s1_node_alloc();
-    nt->slots[0] = val; nt->used = 1;
-    if (root == NULL) { a->len = len + 1; a->u.t.rs = s1_pack_rs(a->u.t.tail, 0); a->u.t.tail = nt; return; }
-    int64_t nshift = shift;
-    S1ArrNode *nroot;
-    if ((toff >> 3) >= ((int64_t)1 << nshift)) {
-        nroot = s1_inner_alloc();
-        nroot->slots[0] = (int64_t)(uintptr_t)root;
-        nroot->slots[1] = (int64_t)(uintptr_t)s1_new_path(nshift, a->u.t.tail);
-        nshift += 3;
-    } else {
-        nroot = s1_push_tail(nshift, root, toff, a->u.t.tail);
-    }
-    a->len = len + 1; a->u.t.rs = s1_pack_rs(nroot, nshift); a->u.t.tail = nt;
+    s1_rc_drop(buf_ptr);
+    return out;
 }
 
 int64_t s1_arr_from_words(int64_t buf_ptr, int64_t len) {
-    if (len <= 0) return s1_arr_empty();
-    const int64_t *ws = (const int64_t *)(uintptr_t)buf_ptr;
-    S1Arr *out = s1_arr_alloc_inl(0, 0, 0);
-    for (int64_t i = 0; i < len; ++i) s1_arr_push_into(out, ws[i]);
-    return (int64_t)(uintptr_t)out;
+    return s1_arr_from_words_rc(buf_ptr, len, 0);
 }
 
 int64_t s1_arr_get_unchecked(int64_t a_ptr, int64_t idx) {
-    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
-    return s1_arr_at(a, idx);
+    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
+    int64_t v = s1_arr_at(a, idx);
+    if (s1_arr_elem_rc(a)) s1_rc_dup(v);
+    return v;
 }
 
 S1Word s1_arr_get_checked(int64_t a_ptr, int64_t idx, int64_t oob_tag) {
-    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
+    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
     if (idx < 0 || idx >= a->len) { S1Word w = {oob_tag, 0}; return w; }
-    S1Word w = {0, s1_arr_at(a, idx)};
+    int64_t v = s1_arr_at(a, idx);
+    if (s1_arr_elem_rc(a)) s1_rc_dup(v);
+    S1Word w = {0, v};
     return w;
 }
 
+/* Perceus `rc == 1` in-place array set.
+ * Ownership: `a_ptr` OWNED, `val` OWNED; returns OWNED updated array or OOB. */
 S1Word s1_arr_set_checked(int64_t a_ptr, int64_t idx, int64_t val, int64_t oob_tag) {
-    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
-    if (idx < 0 || idx >= a->len) { S1Word w = {oob_tag, 0}; return w; }
-    if (s1_arr_at(a, idx) == val) { S1Word w = {0, a_ptr}; return w; }
+    if (a_ptr == 0) a_ptr = s1_arr_empty();
+    S1Arr *a = (S1Arr *)(uintptr_t)a_ptr;
+    uint32_t elem_rc = s1_arr_elem_rc(a);
+    if (idx < 0 || idx >= a->len) {
+        s1_rc_drop(a_ptr);
+        if (elem_rc) s1_rc_drop(val);
+        S1Word w = {oob_tag, 0};
+        return w;
+    }
+    if (s1_arr_at(a, idx) == val) {
+        if (elem_rc) s1_rc_drop(val);
+        S1Word w = {0, a_ptr};
+        return w;
+    }
+    int uniq = s1_is_unique(a);
     if (a->len <= 2) {
+        if (uniq) {
+            if (elem_rc) s1_rc_drop(a->u.inl[idx]);
+            a->u.inl[idx] = val;
+            S1Word w = {0, a_ptr};
+            return w;
+        }
         int64_t v0 = idx == 0 ? val : a->u.inl[0];
         int64_t v1 = idx == 1 ? val : a->u.inl[1];
-        S1Word w = {0, (int64_t)(uintptr_t)s1_arr_alloc_inl(a->len, v0, v1)};
+        if (elem_rc) {
+            if (idx != 0 && a->len >= 1) s1_rc_dup(v0);
+            if (idx != 1 && a->len >= 2) s1_rc_dup(v1);
+        }
+        s1_rc_drop(a_ptr);
+        S1Word w = {0, (int64_t)(uintptr_t)s1_arr_alloc_inl(a->len, v0, v1, elem_rc)};
         return w;
     }
     S1ArrNode *root = s1_arr_root(a);
     int64_t shift = s1_arr_shift(a);
-    if (idx >= s1_tail_off(a->len)) {
-        S1ArrNode *nt = s1_node_clone(a->u.t.tail);
+    int64_t toff = s1_tail_off(a->len);
+    if (idx >= toff) {
+        S1ArrNode *old_tail = a->u.t.tail;
+        if (uniq && s1_is_unique(old_tail)) {
+            if (elem_rc) s1_rc_drop(old_tail->slots[idx & 7]);
+            old_tail->slots[idx & 7] = val;
+            S1Word w = {0, a_ptr};
+            return w;
+        }
+        int64_t tlen = a->len - toff;
+        S1ArrNode *nt = s1_leaf_clone_rc(old_tail, tlen, elem_rc);
+        if (elem_rc) s1_rc_drop(nt->slots[idx & 7]);
         nt->slots[idx & 7] = val;
-        nt->used = a->len - s1_tail_off(a->len);
-        S1Word w = {0, (int64_t)(uintptr_t)s1_arr_alloc_tree(a->len, shift, root, nt)};
+        if (uniq) {
+            s1_rc_drop((int64_t)(uintptr_t)old_tail);
+            a->u.t.tail = nt;
+            S1Word w = {0, a_ptr};
+            return w;
+        }
+        if (root != NULL) s1_rc_dup((int64_t)(uintptr_t)root);
+        s1_rc_drop(a_ptr);
+        S1Word w = {0, (int64_t)(uintptr_t)s1_arr_alloc_tree(a->len, shift, root, nt, elem_rc)};
         return w;
     }
-    S1ArrNode *nr = s1_do_assoc(shift, root, idx, val);
-    S1Word w = {0, (int64_t)(uintptr_t)s1_arr_alloc_tree(a->len, shift, nr, a->u.t.tail)};
+    S1ArrNode *moved_root = root;
+    S1ArrNode *old_tail = a->u.t.tail;
+    int64_t len = a->len;
+    if (!uniq) {
+        s1_rc_dup((int64_t)(uintptr_t)moved_root);
+        s1_rc_dup((int64_t)(uintptr_t)old_tail);
+        s1_rc_drop(a_ptr);
+    } else {
+        a->u.t.rs = 0;
+    }
+    S1ArrNode *nr = s1_do_assoc_owned(shift, moved_root, idx, val, elem_rc);
+    if (uniq) {
+        a->u.t.rs = s1_pack_rs(nr, shift);
+        S1Word w = {0, a_ptr};
+        return w;
+    }
+    S1Word w = {0, (int64_t)(uintptr_t)s1_arr_alloc_tree(len, shift, nr, old_tail, elem_rc)};
     return w;
 }
 
+/* Perceus `rc == 1` in-place array pop.
+ * Ownership: `a_ptr` OWNED; returns OWNED pair `(new_arr, last_elem)` or `empty_tag`. */
 S1Word s1_arr_pop_checked(int64_t a_ptr, int64_t empty_tag) {
-    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
-    if (a->len <= 0) { S1Word w = {empty_tag, 0}; return w; }
-    if (a->len == 1) { S1Word w = {0, s1_box_pair(s1_arr_empty(), a->u.inl[0])}; return w; }
+    if (a_ptr == 0) a_ptr = s1_arr_empty();
+    S1Arr *a = (S1Arr *)(uintptr_t)a_ptr;
+    uint32_t elem_rc = s1_arr_elem_rc(a);
+    int64_t pair_mode = elem_rc ? (int64_t)S1_PAIR_BOTH_RC : (int64_t)S1_PAIR_W0_RC;
+    if (a->len <= 0) {
+        s1_rc_drop(a_ptr);
+        S1Word w = {empty_tag, 0};
+        return w;
+    }
+    int uniq = s1_is_unique(a);
+    if (a->len == 1) {
+        int64_t last = a->u.inl[0];
+        if (uniq) {
+            a->len = 0; a->u.inl[0] = 0;
+            s1_rc_drop(a_ptr);
+        } else {
+            if (elem_rc) s1_rc_dup(last);
+            s1_rc_drop(a_ptr);
+        }
+        S1Word w = {0, s1_box_pair_rc(s1_arr_empty(), last, pair_mode)};
+        return w;
+    }
     if (a->len == 2) {
-        S1Word w = {0, s1_box_pair((int64_t)(uintptr_t)s1_arr_alloc_inl(1, a->u.inl[0], 0), a->u.inl[1])};
+        int64_t last = a->u.inl[1];
+        if (uniq) {
+            a->len = 1; a->u.inl[1] = 0;
+            S1Word w = {0, s1_box_pair_rc(a_ptr, last, pair_mode)};
+            return w;
+        }
+        int64_t v0 = a->u.inl[0];
+        if (elem_rc) { s1_rc_dup(v0); s1_rc_dup(last); }
+        s1_rc_drop(a_ptr);
+        S1Word w = {0, s1_box_pair_rc((int64_t)(uintptr_t)s1_arr_alloc_inl(1, v0, 0, elem_rc), last, pair_mode)};
         return w;
     }
     if (a->len == 3) {
         S1ArrNode *tl = a->u.t.tail;
-        S1Word w = {0, s1_box_pair((int64_t)(uintptr_t)s1_arr_alloc_inl(2, tl->slots[0], tl->slots[1]), tl->slots[2])};
+        int64_t v0 = tl->slots[0], v1 = tl->slots[1], last = tl->slots[2];
+        if (elem_rc) { s1_rc_dup(v0); s1_rc_dup(v1); s1_rc_dup(last); }
+        s1_rc_drop(a_ptr);
+        S1Word w = {0, s1_box_pair_rc((int64_t)(uintptr_t)s1_arr_alloc_inl(2, v0, v1, elem_rc), last, pair_mode)};
         return w;
     }
     int64_t nlen = a->len - 1;
-    int64_t last = a->u.t.tail->slots[nlen & 7];
+    int64_t toff = s1_tail_off(a->len);
+    S1ArrNode *old_tail = a->u.t.tail;
+    int64_t last = old_tail->slots[nlen & 7];
     S1ArrNode *root = s1_arr_root(a);
     int64_t shift = s1_arr_shift(a);
-    if (nlen > s1_tail_off(a->len)) {
-        S1Word w = {0, s1_box_pair((int64_t)(uintptr_t)s1_arr_alloc_tree(nlen, shift, root, a->u.t.tail), last)};
+    if (nlen > toff) {
+        if (uniq && s1_is_unique(old_tail)) {
+            old_tail->slots[nlen & 7] = 0;
+            old_tail->used = nlen - toff;
+            a->len = nlen;
+            S1Word w = {0, s1_box_pair_rc(a_ptr, last, pair_mode)};
+            return w;
+        }
+        if (elem_rc) s1_rc_dup(last);
+        S1ArrNode *nt = s1_leaf_clone_rc(old_tail, nlen - toff, elem_rc);
+        if (uniq) {
+            s1_rc_drop((int64_t)(uintptr_t)old_tail);
+            a->len = nlen; a->u.t.tail = nt;
+            S1Word w = {0, s1_box_pair_rc(a_ptr, last, pair_mode)};
+            return w;
+        }
+        if (root != NULL) s1_rc_dup((int64_t)(uintptr_t)root);
+        s1_rc_drop(a_ptr);
+        S1Word w = {0, s1_box_pair_rc((int64_t)(uintptr_t)s1_arr_alloc_tree(nlen, shift, root, nt, elem_rc), last, pair_mode)};
         return w;
     }
+    if (elem_rc) s1_rc_dup(last);
     S1ArrNode *nt = s1_leaf_for(a, nlen - 1);
+    s1_rc_dup((int64_t)(uintptr_t)nt);
     int64_t nshift = shift;
-    S1ArrNode *nroot = (nshift == 0) ? NULL : s1_pop_tail(nshift, root, nlen - 1);
-    if (nroot != NULL && nshift > 0 && nroot->slots[1] == 0) {
-        nroot = (S1ArrNode *)(uintptr_t)nroot->slots[0]; nshift -= 3;
+    S1ArrNode *moved_root = root;
+    if (!uniq) {
+        if (moved_root != NULL) s1_rc_dup((int64_t)(uintptr_t)moved_root);
+        s1_rc_drop(a_ptr);
+    } else {
+        s1_rc_drop((int64_t)(uintptr_t)old_tail);
+        a->u.t.rs = 0; a->u.t.tail = NULL;
     }
-    S1Word w = {0, s1_box_pair((int64_t)(uintptr_t)s1_arr_alloc_tree(nlen, nshift, nroot, nt), last)};
+    S1ArrNode *nroot = NULL;
+    if (nshift == 0) {
+        if (moved_root != NULL) s1_rc_drop((int64_t)(uintptr_t)moved_root);
+        nroot = NULL;
+    } else {
+        nroot = s1_pop_tail_owned(nshift, moved_root, nlen - 1, elem_rc);
+    }
+    if (nroot != NULL && nshift > 0 && nroot->slots[1] == 0) {
+        S1ArrNode *child0 = (S1ArrNode *)(uintptr_t)nroot->slots[0];
+        if (s1_is_unique(nroot)) {
+            nroot->slots[0] = 0;
+            s1_rc_drop((int64_t)(uintptr_t)nroot);
+        } else {
+            s1_rc_dup((int64_t)(uintptr_t)child0);
+            s1_rc_drop((int64_t)(uintptr_t)nroot);
+        }
+        nroot = child0;
+        nshift -= 3;
+    }
+    if (uniq) {
+        a->len = nlen; a->u.t.rs = s1_pack_rs(nroot, nshift); a->u.t.tail = nt;
+        S1Word w = {0, s1_box_pair_rc(a_ptr, last, pair_mode)};
+        return w;
+    }
+    S1Word w = {0, s1_box_pair_rc((int64_t)(uintptr_t)s1_arr_alloc_tree(nlen, nshift, nroot, nt, elem_rc), last, pair_mode)};
     return w;
 }
 
 int64_t s1_arr_slice(int64_t a_ptr, int64_t lo, int64_t hi) {
-    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
+    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
     if (lo < 0) lo = 0;
     if (hi > a->len) hi = a->len;
     if (lo >= hi) return s1_arr_empty();
-    if (lo == 0 && hi == a->len) return (int64_t)(uintptr_t)a;
-    S1Arr *out = s1_arr_alloc_inl(0, 0, 0);
-    for (int64_t i = lo; i < hi; ++i) s1_arr_push_into(out, s1_arr_at(a, i));
-    return (int64_t)(uintptr_t)out;
+    if (lo == 0 && hi == a->len) {
+        s1_rc_dup((int64_t)(uintptr_t)a);
+        return (int64_t)(uintptr_t)a;
+    }
+    uint32_t erc = s1_arr_elem_rc(a);
+    int64_t out = s1_arr_empty();
+    for (int64_t i = lo; i < hi; ++i) {
+        int64_t v = s1_arr_at(a, i);
+        if (erc) s1_rc_dup(v);
+        out = s1_arr_push_rc(out, v, (int64_t)erc);
+    }
+    return out;
 }
 
 int64_t s1_arr_concat(int64_t a_ptr, int64_t b_ptr) {
-    const S1Arr *b = b_ptr != 0 ? (const S1Arr *)(uintptr_t)b_ptr : &g_empty_arr;
-    if (b->len == 0) return a_ptr != 0 ? a_ptr : s1_arr_empty();
-    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
-    S1Arr *out = (S1Arr *)s1_alloc_bytes(sizeof(S1Arr));
-    *out = *a;
-    for (int64_t i = 0; i < b->len; ++i) s1_arr_push_into(out, s1_arr_at(b, i));
-    return (int64_t)(uintptr_t)out;
+    const S1Arr *b = b_ptr != 0 ? (const S1Arr *)(uintptr_t)b_ptr : g_empty_arr_ptr;
+    if (b->len == 0) {
+        int64_t r = a_ptr != 0 ? a_ptr : s1_arr_empty();
+        s1_rc_dup(r);
+        return r;
+    }
+    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
+    if (a->len == 0) {
+        s1_rc_dup((int64_t)(uintptr_t)b);
+        return (int64_t)(uintptr_t)b;
+    }
+    uint32_t erc = s1_arr_elem_rc(a) | s1_arr_elem_rc(b);
+    int64_t out = (int64_t)(uintptr_t)a;
+    s1_rc_dup(out);
+    for (int64_t i = 0; i < b->len; ++i) {
+        int64_t v = s1_arr_at(b, i);
+        if (erc) s1_rc_dup(v);
+        out = s1_arr_push_rc(out, v, (int64_t)erc);
+    }
+    return out;
 }
 
 int64_t s1_arr_eq(int64_t a_ptr, int64_t b_ptr) {
     if (a_ptr == b_ptr) return 1;
-    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : &g_empty_arr;
-    const S1Arr *b = b_ptr != 0 ? (const S1Arr *)(uintptr_t)b_ptr : &g_empty_arr;
+    const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
+    const S1Arr *b = b_ptr != 0 ? (const S1Arr *)(uintptr_t)b_ptr : g_empty_arr_ptr;
     if (a->len != b->len) return 0;
     for (int64_t i = 0; i < a->len; ++i) {
         if (s1_arr_at(a, i) != s1_arr_at(b, i)) return 0;
@@ -875,24 +1222,21 @@ int64_t s1_arr_eq(int64_t a_ptr, int64_t b_ptr) {
 int64_t s1_str_split(int64_t s_ptr, int64_t sep_ptr) {
     const S1Str *s = s1_as_str(s_ptr), *sep = s1_as_str(sep_ptr);
     int64_t out = s1_arr_empty();
-    if (sep->len == 0) return zed_s1_arr_push(out, (int64_t)(uintptr_t)s);
+    if (sep->len == 0) {
+        s1_rc_dup((int64_t)(uintptr_t)s);
+        return s1_arr_push_rc(out, (int64_t)(uintptr_t)s, 1);
+    }
     int64_t start = 0, i = 0;
     while (i + sep->len <= s->len) {
         if (memcmp(s->bytes + i, sep->bytes, (size_t)sep->len) == 0) {
-            out = zed_s1_arr_push(out, s1_bytes_slice((int64_t)(uintptr_t)s, start, i));
+            out = s1_arr_push_rc(out, s1_bytes_slice((int64_t)(uintptr_t)s, start, i), 1);
             i += sep->len; start = i;
         } else { i += 1; }
     }
-    return zed_s1_arr_push(out, s1_bytes_slice((int64_t)(uintptr_t)s, start, s->len));
+    return s1_arr_push_rc(out, s1_bytes_slice((int64_t)(uintptr_t)s, start, s->len), 1);
 }
 
-/* --- 4. Persistent AVL Tree (`Map` and `Set`, O(log N), 100% deterministic) --- */
-typedef struct S1MapNode {
-    int32_t size, height;
-    int64_t key, val;
-    struct S1MapNode *left, *right;
-} S1MapNode;
-
+/* --- 4. Persistent AVL Tree (`Map` and `Set`, Perceus RC + `rc == 1` In-Place Reuse) --- */
 static int s1_key_cmp(int64_t a, int64_t b, int64_t kkind) {
     if (kkind == 1) {
         const S1Str *sa = s1_as_str(a), *sb = s1_as_str(b);
@@ -911,82 +1255,167 @@ static int s1_key_cmp(int64_t a, int64_t b, int64_t kkind) {
 
 static inline int64_t s1_m_h(const S1MapNode *n) { return n ? n->height : 0; }
 static inline int64_t s1_m_sz(const S1MapNode *n) { return n ? n->size : 0; }
+static inline uint32_t s1_m_flags(const S1MapNode *n) { return n ? (s1_hdr_aux(s1_chdr(n)) & 3u) : 0u; }
 
-static S1MapNode *s1_m_make(int64_t k, int64_t v, S1MapNode *l, S1MapNode *r) {
-    S1MapNode *n = (S1MapNode *)s1_alloc_bytes(sizeof(S1MapNode));
-    int64_t hl = s1_m_h(l), hr = s1_m_h(r);
-    n->size = (int32_t)(1 + s1_m_sz(l) + s1_m_sz(r));
+static inline void s1_m_fix(S1MapNode *n) {
+    int64_t hl = s1_m_h(n->left), hr = s1_m_h(n->right);
+    n->size = (int32_t)(1 + s1_m_sz(n->left) + s1_m_sz(n->right));
     n->height = (int32_t)(1 + (hl > hr ? hl : hr));
+}
+
+/* Takes ownership of `k`, `v`, `l`, `r`. */
+static S1MapNode *s1_m_make(int64_t k, int64_t v, S1MapNode *l, S1MapNode *r, uint32_t kv_rc) {
+    S1MapNode *n = (S1MapNode *)s1_rc_alloc_raw(sizeof(S1MapNode), s1_meta_pack(S1_KIND_MAP_NODE, kv_rc & 3u, 0u));
     n->key = k; n->val = v; n->left = l; n->right = r;
+    s1_m_fix(n);
     return n;
 }
 
-static S1MapNode *s1_m_rot_r(const S1MapNode *y) {
-    S1MapNode *x = y->left;
-    return s1_m_make(x->key, x->val, x->left, s1_m_make(y->key, y->val, x->right, y->right));
+/* Returns a unique (rc == 1) copy of `n`, consuming owned `n`. */
+static S1MapNode *s1_m_ensure_unique(S1MapNode *n, uint32_t kv_rc) {
+    if (s1_is_unique(n)) return n;
+    if ((kv_rc & 1u) != 0u) s1_rc_dup(n->key);
+    if ((kv_rc & 2u) != 0u) s1_rc_dup(n->val);
+    if (n->left != NULL) s1_rc_dup((int64_t)(uintptr_t)n->left);
+    if (n->right != NULL) s1_rc_dup((int64_t)(uintptr_t)n->right);
+    S1MapNode *c = s1_m_make(n->key, n->val, n->left, n->right, kv_rc);
+    s1_rc_drop((int64_t)(uintptr_t)n);
+    return c;
 }
 
-static S1MapNode *s1_m_rot_l(const S1MapNode *x) {
-    S1MapNode *y = x->right;
-    return s1_m_make(y->key, y->val, s1_m_make(x->key, x->val, x->left, y->left), y->right);
+/* Consumes unique `y` (rc == 1); rotates right in place if `y->left` is unique, else clones `y->left`. */
+static S1MapNode *s1_m_rot_r_owned(S1MapNode *y, uint32_t kv_rc) {
+    S1MapNode *x = s1_m_ensure_unique(y->left, kv_rc);
+    y->left = x->right;
+    x->right = y;
+    s1_m_fix(y);
+    s1_m_fix(x);
+    return x;
 }
 
-static S1MapNode *s1_m_balance(int64_t k, int64_t v, S1MapNode *l, S1MapNode *r) {
-    int64_t bf = s1_m_h(l) - s1_m_h(r);
+static S1MapNode *s1_m_rot_l_owned(S1MapNode *x, uint32_t kv_rc) {
+    S1MapNode *y = s1_m_ensure_unique(x->right, kv_rc);
+    x->right = y->left;
+    y->left = x;
+    s1_m_fix(x);
+    s1_m_fix(y);
+    return y;
+}
+
+/* Rebalances unique `n` (rc == 1) in place. */
+static S1MapNode *s1_m_balance_owned(S1MapNode *n, uint32_t kv_rc) {
+    s1_m_fix(n);
+    int64_t bf = s1_m_h(n->left) - s1_m_h(n->right);
     if (bf > 1) {
-        if (s1_m_h(l->right) > s1_m_h(l->left)) l = s1_m_rot_l(l);
-        S1MapNode tmp = {0, 0, k, v, l, r};
-        return s1_m_rot_r(&tmp);
+        if (s1_m_h(n->left->right) > s1_m_h(n->left->left)) {
+            n->left = s1_m_rot_l_owned(s1_m_ensure_unique(n->left, kv_rc), kv_rc);
+        }
+        return s1_m_rot_r_owned(n, kv_rc);
     }
     if (bf < -1) {
-        if (s1_m_h(r->left) > s1_m_h(r->right)) r = s1_m_rot_r(r);
-        S1MapNode tmp = {0, 0, k, v, l, r};
-        return s1_m_rot_l(&tmp);
+        if (s1_m_h(n->right->left) > s1_m_h(n->right->right)) {
+            n->right = s1_m_rot_r_owned(s1_m_ensure_unique(n->right, kv_rc), kv_rc);
+        }
+        return s1_m_rot_l_owned(n, kv_rc);
     }
-    return s1_m_make(k, v, l, r);
+    return n;
 }
 
-static S1MapNode *s1_m_insert(S1MapNode *n, int64_t k, int64_t v, int64_t kkind) {
-    if (n == NULL) return s1_m_make(k, v, NULL, NULL);
+/* Consumes owned `n`, owned `k`, owned `v`; reuses `rc == 1` nodes in place! */
+static S1MapNode *s1_m_insert_owned(S1MapNode *n, int64_t k, int64_t v, int64_t kkind, uint32_t kv_rc) {
+    if (n == NULL) return s1_m_make(k, v, NULL, NULL, kv_rc);
     int c = s1_key_cmp(k, n->key, kkind);
-    if (c == 0) return (n->val == v) ? n : s1_m_make(k, v, n->left, n->right);
-    if (c < 0) {
-        S1MapNode *nl = s1_m_insert(n->left, k, v, kkind);
-        return (nl == n->left) ? n : s1_m_balance(n->key, n->val, nl, n->right);
+    if (c == 0) {
+        if (n->val == v) {
+            if ((kv_rc & 1u) != 0u) s1_rc_drop(k);
+            if ((kv_rc & 2u) != 0u) s1_rc_drop(v);
+            return n;
+        }
+        S1MapNode *u = s1_m_ensure_unique(n, kv_rc);
+        if ((kv_rc & 1u) != 0u) s1_rc_drop(k);
+        if ((kv_rc & 2u) != 0u) s1_rc_drop(u->val);
+        u->val = v;
+        return u;
     }
-    S1MapNode *nr = s1_m_insert(n->right, k, v, kkind);
-    return (nr == n->right) ? n : s1_m_balance(n->key, n->val, n->left, nr);
+    S1MapNode *u = s1_m_ensure_unique(n, kv_rc);
+    if (c < 0) {
+        u->left = s1_m_insert_owned(u->left, k, v, kkind, kv_rc);
+    } else {
+        u->right = s1_m_insert_owned(u->right, k, v, kkind, kv_rc);
+    }
+    return s1_m_balance_owned(u, kv_rc);
 }
 
-static S1MapNode *s1_m_pop_min(S1MapNode *n, S1MapNode **out_min) {
-    if (n->left == NULL) { *out_min = n; return n->right; }
-    return s1_m_balance(n->key, n->val, s1_m_pop_min(n->left, out_min), n->right);
+/* Consumes owned `n`; extracts owned min key/val into `*out_k`, `*out_v`. */
+static S1MapNode *s1_m_pop_min_owned(S1MapNode *n, int64_t *out_k, int64_t *out_v, uint32_t kv_rc) {
+    S1MapNode *u = s1_m_ensure_unique(n, kv_rc);
+    if (u->left == NULL) {
+        *out_k = u->key;
+        *out_v = u->val;
+        S1MapNode *r = u->right;
+        u->key = 0; u->val = 0; u->right = NULL;
+        s1_rc_free_node(u);
+        return r;
+    }
+    u->left = s1_m_pop_min_owned(u->left, out_k, out_v, kv_rc);
+    return s1_m_balance_owned(u, kv_rc);
 }
 
-static S1MapNode *s1_m_remove(S1MapNode *n, int64_t k, int64_t kkind) {
+/* Consumes owned `n`; `k` is BORROWED. Reuses `rc == 1` nodes in place! */
+static S1MapNode *s1_m_remove_owned(S1MapNode *n, int64_t k, int64_t kkind, uint32_t kv_rc) {
     if (n == NULL) return NULL;
     int c = s1_key_cmp(k, n->key, kkind);
     if (c < 0) {
-        S1MapNode *nl = s1_m_remove(n->left, k, kkind);
-        return (nl == n->left) ? n : s1_m_balance(n->key, n->val, nl, n->right);
+        if (n->left == NULL) return n;
+        S1MapNode *u = s1_m_ensure_unique(n, kv_rc);
+        u->left = s1_m_remove_owned(u->left, k, kkind, kv_rc);
+        return s1_m_balance_owned(u, kv_rc);
     }
     if (c > 0) {
-        S1MapNode *nr = s1_m_remove(n->right, k, kkind);
-        return (nr == n->right) ? n : s1_m_balance(n->key, n->val, n->left, nr);
+        if (n->right == NULL) return n;
+        S1MapNode *u = s1_m_ensure_unique(n, kv_rc);
+        u->right = s1_m_remove_owned(u->right, k, kkind, kv_rc);
+        return s1_m_balance_owned(u, kv_rc);
     }
-    if (n->left == NULL) return n->right;
-    if (n->right == NULL) return n->left;
-    S1MapNode *succ = NULL;
-    S1MapNode *nr = s1_m_pop_min(n->right, &succ);
-    return s1_m_balance(succ->key, succ->val, n->left, nr);
+    S1MapNode *u = s1_m_ensure_unique(n, kv_rc);
+    if ((kv_rc & 1u) != 0u) s1_rc_drop(u->key);
+    if ((kv_rc & 2u) != 0u) s1_rc_drop(u->val);
+    if (u->left == NULL) {
+        S1MapNode *r = u->right;
+        s1_rc_free_node(u);
+        return r;
+    }
+    if (u->right == NULL) {
+        S1MapNode *l = u->left;
+        s1_rc_free_node(u);
+        return l;
+    }
+    int64_t sk = 0, sv = 0;
+    u->right = s1_m_pop_min_owned(u->right, &sk, &sv, kv_rc);
+    u->key = sk;
+    u->val = sv;
+    return s1_m_balance_owned(u, kv_rc);
 }
 
 int64_t s1_map_len(int64_t m_ptr) { return s1_m_sz((const S1MapNode *)(uintptr_t)m_ptr); }
-int64_t s1_map_set(int64_t m_ptr, int64_t k, int64_t v, int64_t kkind) {
-    return (int64_t)(uintptr_t)s1_m_insert((S1MapNode *)(uintptr_t)m_ptr, k, v, kkind);
+
+int64_t s1_map_set_rc(int64_t m_ptr, int64_t k, int64_t v, int64_t kkind, int64_t kv_rc_i) {
+    S1MapNode *m = (S1MapNode *)(uintptr_t)m_ptr;
+    uint32_t kv_rc = (uint32_t)(kv_rc_i & 3);
+    if (kv_rc == 0u && m != NULL) kv_rc = s1_m_flags(m);
+    return (int64_t)(uintptr_t)s1_m_insert_owned(m, k, v, kkind, kv_rc);
 }
+
+int64_t s1_map_set(int64_t m_ptr, int64_t k, int64_t v, int64_t kkind) {
+    S1MapNode *m = (S1MapNode *)(uintptr_t)m_ptr;
+    uint32_t kv_rc = m != NULL ? s1_m_flags(m) : (kkind != 0 ? 1u : 0u);
+    return s1_map_set_rc(m_ptr, k, v, kkind, (int64_t)kv_rc);
+}
+
 int64_t s1_map_remove(int64_t m_ptr, int64_t k, int64_t kkind) {
-    return (int64_t)(uintptr_t)s1_m_remove((S1MapNode *)(uintptr_t)m_ptr, k, kkind);
+    S1MapNode *m = (S1MapNode *)(uintptr_t)m_ptr;
+    if (m == NULL) return 0;
+    return (int64_t)(uintptr_t)s1_m_remove_owned(m, k, kkind, s1_m_flags(m));
 }
 
 int64_t s1_map_contains(int64_t m_ptr, int64_t k, int64_t kkind) {
@@ -1003,7 +1432,11 @@ S1Word s1_map_get(int64_t m_ptr, int64_t k, int64_t kkind, int64_t nf_tag) {
     const S1MapNode *cur = (const S1MapNode *)(uintptr_t)m_ptr;
     while (cur != NULL) {
         int c = s1_key_cmp(k, cur->key, kkind);
-        if (c == 0) { S1Word w = {0, cur->val}; return w; }
+        if (c == 0) {
+            if ((s1_m_flags(cur) & 2u) != 0u) s1_rc_dup(cur->val);
+            S1Word w = {0, cur->val};
+            return w;
+        }
         cur = c < 0 ? cur->left : cur->right;
     }
     S1Word w = {nf_tag, 0};
@@ -1014,13 +1447,9 @@ S1Word s1_map_get(int64_t m_ptr, int64_t k, int64_t kkind, int64_t nf_tag) {
 static int g_argc = 0;
 static char **g_argv = NULL;
 void s1_init_argv(int argc, char **argv) {
-    g_argc = argc; g_argv = argv;
-#if defined(__GNUC__) || defined(__clang__)
-    g_stack_hi = (uintptr_t)__builtin_frame_address(0);
-#else
-    volatile uintptr_t anchor = 0u;
-    g_stack_hi = (uintptr_t)&anchor;
-#endif
+    g_argc = argc;
+    g_argv = argv;
+    if (!g_atexit_reg) { g_atexit_reg = 1; atexit(s1_rc_atexit); }
 }
 
 int64_t s1_argv_get(void) {
@@ -1030,7 +1459,7 @@ int64_t s1_argv_get(void) {
         size_t len = strlen(arg);
         S1Str *s = s1_str_alloc((int64_t)len);
         if (len > 0u) memcpy(s->bytes, arg, len);
-        arr = zed_s1_arr_push(arr, (int64_t)(uintptr_t)s);
+        arr = s1_arr_push_rc(arr, (int64_t)(uintptr_t)s, 1);
     }
     return arr;
 }
@@ -1093,7 +1522,7 @@ S1Word s1_fs_file_exists(int64_t path_ptr, int64_t perm_tag, int64_t io_tag) {
     return w;
 }
 
-/* --- 7. Full-Surface Runtime Helpers (stdin, case, pow, join, bytes, contains, clock) --- */
+/* --- 6. Full-Surface Runtime Helpers (stdin, case, pow, join, bytes, contains, clock) --- */
 int64_t s1_str_lower(int64_t s_ptr) {
     const S1Str *a = s1_as_str(s_ptr);
     S1Str *out = s1_str_alloc(a->len);
@@ -1123,19 +1552,19 @@ int64_t s1_bytes_from_words(int64_t buf_ptr, int64_t len) {
 }
 
 int64_t s1_str_join(int64_t arr_ptr, int64_t sep_ptr) {
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     const S1Str *sep = s1_as_str(sep_ptr);
-    if (a->len <= 0) return (int64_t)(uintptr_t)&g_empty_str;
+    if (a->len <= 0) return (int64_t)(uintptr_t)g_empty_str_ptr;
     int64_t total = 0;
     for (int64_t i = 0; i < a->len; ++i) {
-        const S1Str *el = s1_as_str(s1_arr_get_unchecked(arr_ptr, i));
+        const S1Str *el = s1_as_str(s1_arr_at(a, i));
         total += el->len;
         if (i + 1 < a->len) total += sep->len;
     }
     S1Str *out = s1_str_alloc(total);
     int64_t pos = 0;
     for (int64_t i = 0; i < a->len; ++i) {
-        const S1Str *el = s1_as_str(s1_arr_get_unchecked(arr_ptr, i));
+        const S1Str *el = s1_as_str(s1_arr_at(a, i));
         if (el->len > 0) { memcpy(out->bytes + pos, el->bytes, (size_t)el->len); pos += el->len; }
         if (i + 1 < a->len && sep->len > 0) {
             memcpy(out->bytes + pos, sep->bytes, (size_t)sep->len); pos += sep->len;
@@ -1166,14 +1595,14 @@ int64_t s1_stdin_lines(void) {
             size_t end = (i > start && buf[i - 1] == '\r') ? (i - 1) : i;
             S1Str *line = s1_str_alloc((int64_t)(end - start));
             if (end > start) memcpy(line->bytes, buf + start, end - start);
-            acc = zed_s1_arr_push(acc, (int64_t)(uintptr_t)line);
+            acc = s1_arr_push_rc(acc, (int64_t)(uintptr_t)line, 1);
             start = i + 1;
         }
     }
     if (start < len) {
         S1Str *line = s1_str_alloc((int64_t)(len - start));
         memcpy(line->bytes, buf + start, len - start);
-        acc = zed_s1_arr_push(acc, (int64_t)(uintptr_t)line);
+        acc = s1_arr_push_rc(acc, (int64_t)(uintptr_t)line, 1);
     }
     free(buf);
     return acc;
@@ -1190,11 +1619,10 @@ int64_t s1_int_pow(int64_t base, int64_t exp) {
     return (int64_t)r;
 }
 
-
 int64_t s1_arr_contains(int64_t arr_ptr, int64_t val, int64_t is_str) {
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     for (int64_t i = 0; i < a->len; ++i) {
-        int64_t el = s1_arr_get_unchecked(arr_ptr, i);
+        int64_t el = s1_arr_at(a, i);
         if (is_str ? (s1_str_eq(el, val) != 0) : (el == val)) return 1;
     }
     return 0;
@@ -1206,55 +1634,89 @@ int64_t s1_clock_now(void) {
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
-/* --- 8. Higher-Order Array Methods & Standard Math Builtins --- */
+/* --- 7. Higher-Order Array Methods & Standard Math Builtins --- */
 typedef int64_t (*S1Clo1)(int64_t env, int64_t a0);
 typedef int64_t (*S1Clo2)(int64_t env, int64_t a0, int64_t a1);
 
-int64_t s1_arr_map(int64_t arr_ptr, int64_t clo_ptr) {
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
+int64_t s1_arr_map_rc(int64_t arr_ptr, int64_t clo_ptr, int64_t out_rc) {
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     const int64_t *clo = (const int64_t *)(uintptr_t)clo_ptr;
     S1Clo1 fn = (S1Clo1)(uintptr_t)clo[0];
     int64_t env = clo[1];
+    uint32_t in_rc = s1_arr_elem_rc(a);
     int64_t out = s1_arr_empty();
-    for (int64_t i = 0; i < a->len; ++i) out = zed_s1_arr_push(out, fn(env, s1_arr_get_unchecked(arr_ptr, i)));
+    for (int64_t i = 0; i < a->len; ++i) {
+        int64_t el = s1_arr_at(a, i);
+        s1_rc_dup(env);
+        if (in_rc) s1_rc_dup(el);
+        out = s1_arr_push_rc(out, fn(env, el), out_rc);
+    }
     return out;
 }
 
+int64_t s1_arr_map(int64_t arr_ptr, int64_t clo_ptr) {
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
+    return s1_arr_map_rc(arr_ptr, clo_ptr, (int64_t)s1_arr_elem_rc(a));
+}
+
 int64_t s1_arr_where(int64_t arr_ptr, int64_t clo_ptr) {
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     const int64_t *clo = (const int64_t *)(uintptr_t)clo_ptr;
     S1Clo1 fn = (S1Clo1)(uintptr_t)clo[0];
     int64_t env = clo[1];
+    uint32_t erc = s1_arr_elem_rc(a);
     int64_t out = s1_arr_empty();
     for (int64_t i = 0; i < a->len; ++i) {
-        int64_t el = s1_arr_get_unchecked(arr_ptr, i);
-        if (fn(env, el) != 0) out = zed_s1_arr_push(out, el);
+        int64_t el = s1_arr_at(a, i);
+        s1_rc_dup(env);
+        if (erc) s1_rc_dup(el);
+        if (fn(env, el) != 0) {
+            if (erc) s1_rc_dup(el);
+            out = s1_arr_push_rc(out, el, (int64_t)erc);
+        }
     }
     return out;
 }
 
 int64_t s1_arr_foldl(int64_t arr_ptr, int64_t init, int64_t clo_ptr) {
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     const int64_t *clo = (const int64_t *)(uintptr_t)clo_ptr;
     S1Clo2 fn = (S1Clo2)(uintptr_t)clo[0];
     int64_t env = clo[1];
-    int64_t acc = init;
-    for (int64_t i = 0; i < a->len; ++i) acc = fn(env, acc, s1_arr_get_unchecked(arr_ptr, i));
+    uint32_t erc = s1_arr_elem_rc(a);
+    int64_t acc = init; /* init is OWNED by foldl */
+    for (int64_t i = 0; i < a->len; ++i) {
+        int64_t el = s1_arr_at(a, i);
+        s1_rc_dup(env);
+        if (erc) s1_rc_dup(el);
+        acc = fn(env, acc, el);
+    }
     return acc;
 }
 
-int64_t s1_arr_scan(int64_t arr_ptr, int64_t init, int64_t clo_ptr) {
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
+int64_t s1_arr_scan_rc(int64_t arr_ptr, int64_t init, int64_t clo_ptr, int64_t acc_rc) {
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     const int64_t *clo = (const int64_t *)(uintptr_t)clo_ptr;
     S1Clo2 fn = (S1Clo2)(uintptr_t)clo[0];
     int64_t env = clo[1];
+    uint32_t erc = s1_arr_elem_rc(a);
     int64_t acc = init;
     int64_t out = s1_arr_empty();
     for (int64_t i = 0; i < a->len; ++i) {
-        acc = fn(env, acc, s1_arr_get_unchecked(arr_ptr, i));
-        out = zed_s1_arr_push(out, acc);
+        int64_t el = s1_arr_at(a, i);
+        s1_rc_dup(env);
+        if (erc) s1_rc_dup(el);
+        acc = fn(env, acc, el);
+        if (acc_rc) s1_rc_dup(acc);
+        out = s1_arr_push_rc(out, acc, acc_rc);
     }
+    if (acc_rc) s1_rc_drop(acc);
     return out;
+}
+
+int64_t s1_arr_scan(int64_t arr_ptr, int64_t init, int64_t clo_ptr) {
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
+    return s1_arr_scan_rc(arr_ptr, init, clo_ptr, (int64_t)s1_arr_elem_rc(a));
 }
 
 /* Self-contained IEEE-754 double math (zero -lm link dependency). */
@@ -1351,18 +1813,15 @@ double s1_f64_atan2(double y, double x) {
     return a;
 }
 
-/* Part 2 full-surface runtime helpers (min/max f64, char32, codepoints, op_closure, scan1, reduce, sort, group). */
 double s1_f64_min(double a, double b) { return a < b ? a : b; }
 double s1_f64_max(double a, double b) { return a > b ? a : b; }
 
 S1Word s1_char32_checked(int64_t cp, int64_t invalid_tag) {
     S1Word out;
     if (cp >= 0 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)) {
-        out.tag = 0;
-        out.val = cp;
+        out.tag = 0; out.val = cp;
     } else {
-        out.tag = invalid_tag;
-        out.val = 0;
+        out.tag = invalid_tag; out.val = 0;
     }
     return out;
 }
@@ -1386,7 +1845,7 @@ int64_t s1_str_codepoints(int64_t str_ptr) {
         } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < n) {
             cp = ((int64_t)(b0 & 0x07u) << 18) | ((int64_t)(p[i + 1] & 0x3Fu) << 12) | ((int64_t)(p[i + 2] & 0x3Fu) << 6) | (int64_t)(p[i + 3] & 0x3Fu); step = 4;
         }
-        out = zed_s1_arr_push(out, cp);
+        out = s1_arr_push_rc(out, cp, 0);
         i += step;
     }
     return out;
@@ -1411,42 +1870,48 @@ static int64_t s1_op_trampoline(int64_t op_code, int64_t a, int64_t b) {
 }
 
 int64_t s1_op_closure(int64_t op_code) {
-    int64_t *box = (int64_t *)(uintptr_t)zed_s1_alloc(2);
-    box[0] = (int64_t)(uintptr_t)&s1_op_trampoline;
-    box[1] = op_code;
-    return (int64_t)(uintptr_t)box;
+    return s1_box_pair_rc((int64_t)(uintptr_t)&s1_op_trampoline, op_code, S1_PAIR_NONE);
 }
 
 int64_t s1_arr_scan1(int64_t arr_ptr, int64_t clo_ptr) {
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     if (a->len <= 0) return s1_arr_empty();
     const int64_t *clo = (const int64_t *)(uintptr_t)clo_ptr;
     S1Clo2 fn = (S1Clo2)(uintptr_t)clo[0];
     int64_t env = clo[1];
-    int64_t acc = s1_arr_get_unchecked(arr_ptr, 0);
-    int64_t out = zed_s1_arr_push(s1_arr_empty(), acc);
+    uint32_t erc = s1_arr_elem_rc(a);
+    int64_t acc = s1_arr_at(a, 0);
+    if (erc) { s1_rc_dup(acc); s1_rc_dup(acc); }
+    int64_t out = s1_arr_push_rc(s1_arr_empty(), acc, (int64_t)erc);
     for (int64_t i = 1; i < a->len; ++i) {
-        acc = fn(env, acc, s1_arr_get_unchecked(arr_ptr, i));
-        out = zed_s1_arr_push(out, acc);
+        int64_t el = s1_arr_at(a, i);
+        s1_rc_dup(env);
+        if (erc) s1_rc_dup(el);
+        acc = fn(env, acc, el);
+        if (erc) s1_rc_dup(acc);
+        out = s1_arr_push_rc(out, acc, (int64_t)erc);
     }
+    if (erc) s1_rc_drop(acc);
     return out;
 }
 
 S1Word s1_arr_reduce(int64_t arr_ptr, int64_t clo_ptr, int64_t none_tag) {
     S1Word out;
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
-    if (a->len <= 0) {
-        out.tag = none_tag;
-        out.val = 0;
-        return out;
-    }
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
+    if (a->len <= 0) { out.tag = none_tag; out.val = 0; return out; }
     const int64_t *clo = (const int64_t *)(uintptr_t)clo_ptr;
     S1Clo2 fn = (S1Clo2)(uintptr_t)clo[0];
     int64_t env = clo[1];
-    int64_t acc = s1_arr_get_unchecked(arr_ptr, 0);
-    for (int64_t i = 1; i < a->len; ++i) acc = fn(env, acc, s1_arr_get_unchecked(arr_ptr, i));
-    out.tag = 0;
-    out.val = acc;
+    uint32_t erc = s1_arr_elem_rc(a);
+    int64_t acc = s1_arr_at(a, 0);
+    if (erc) s1_rc_dup(acc);
+    for (int64_t i = 1; i < a->len; ++i) {
+        int64_t el = s1_arr_at(a, i);
+        s1_rc_dup(env);
+        if (erc) s1_rc_dup(el);
+        acc = fn(env, acc, el);
+    }
+    out.tag = 0; out.val = acc;
     return out;
 }
 
@@ -1456,53 +1921,76 @@ static int s1_cmp_i64(const void *pa, const void *pb) {
 }
 
 int64_t s1_arr_sort(int64_t arr_ptr) {
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
-    if (a->len <= 1) return arr_ptr != 0 ? arr_ptr : s1_arr_empty();
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
+    if (a->len <= 1) {
+        int64_t r = arr_ptr != 0 ? arr_ptr : s1_arr_empty();
+        s1_rc_dup(r);
+        return r;
+    }
+    uint32_t erc = s1_arr_elem_rc(a);
     int64_t *tmp = (int64_t *)malloc((size_t)a->len * sizeof(int64_t));
-    if (!tmp) return arr_ptr;
-    for (int64_t i = 0; i < a->len; ++i) tmp[i] = s1_arr_get_unchecked(arr_ptr, i);
+    if (!tmp) abort();
+    for (int64_t i = 0; i < a->len; ++i) tmp[i] = s1_arr_at(a, i);
     qsort(tmp, (size_t)a->len, sizeof(int64_t), s1_cmp_i64);
     int64_t out = s1_arr_empty();
-    for (int64_t i = 0; i < a->len; ++i) out = zed_s1_arr_push(out, tmp[i]);
+    for (int64_t i = 0; i < a->len; ++i) {
+        if (erc) s1_rc_dup(tmp[i]);
+        out = s1_arr_push_rc(out, tmp[i], (int64_t)erc);
+    }
     free(tmp);
     return out;
 }
 
 int64_t s1_arr_group(int64_t arr_ptr, int64_t clo_ptr, int64_t key_kind) {
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     const int64_t *clo = (const int64_t *)(uintptr_t)clo_ptr;
     S1Clo1 fn = (S1Clo1)(uintptr_t)clo[0];
     int64_t env = clo[1];
+    uint32_t erc = s1_arr_elem_rc(a);
+    int64_t kv_rc = (key_kind != 0 ? 1 : 0) | 2; /* val is always an array (RC) */
     int64_t m = 0;
     for (int64_t i = 0; i < a->len; ++i) {
-        int64_t el = s1_arr_get_unchecked(arr_ptr, i);
+        int64_t el = s1_arr_at(a, i);
+        s1_rc_dup(env);
+        if (erc) s1_rc_dup(el);
         int64_t k = fn(env, el);
         S1Word cur = s1_map_get(m, k, key_kind, -1);
         int64_t bucket = (cur.tag == 0) ? cur.val : s1_arr_empty();
-        bucket = zed_s1_arr_push(bucket, el);
-        m = s1_map_set(m, k, bucket, key_kind);
+        if (erc) s1_rc_dup(el);
+        bucket = s1_arr_push_rc(bucket, el, (int64_t)erc);
+        m = s1_map_set_rc(m, k, bucket, key_kind, kv_rc);
     }
     return m;
 }
 
-static S1MapNode *s1_map_map_rec(const S1MapNode *n, S1Clo1 fn, int64_t env) {
+static S1MapNode *s1_map_map_rec(const S1MapNode *n, S1Clo1 fn, int64_t env, uint32_t in_flags, uint32_t out_flags) {
     if (!n) return NULL;
-    S1MapNode *out = (S1MapNode *)(uintptr_t)zed_s1_alloc(6);
-    out->size = n->size;
-    out->height = n->height;
-    out->key = n->key;
-    out->val = fn(env, n->val);
-    out->left = s1_map_map_rec(n->left, fn, env);
-    out->right = s1_map_map_rec(n->right, fn, env);
-    return out;
+    int64_t k = n->key;
+    if ((in_flags & 1u) != 0u) s1_rc_dup(k);
+    int64_t v = n->val;
+    s1_rc_dup(env);
+    if ((in_flags & 2u) != 0u) s1_rc_dup(v);
+    int64_t nv = fn(env, v);
+    S1MapNode *nl = s1_map_map_rec(n->left, fn, env, in_flags, out_flags);
+    S1MapNode *nr = s1_map_map_rec(n->right, fn, env, in_flags, out_flags);
+    return s1_m_make(k, nv, nl, nr, out_flags);
+}
+
+int64_t s1_map_map_vals_rc(int64_t map_ptr, int64_t clo_ptr, int64_t out_val_rc) {
+    if (map_ptr == 0) return 0;
+    const S1MapNode *m = (const S1MapNode *)(uintptr_t)map_ptr;
+    const int64_t *clo = (const int64_t *)(uintptr_t)clo_ptr;
+    S1Clo1 fn = (S1Clo1)(uintptr_t)clo[0];
+    int64_t env = clo[1];
+    uint32_t in_f = s1_m_flags(m);
+    uint32_t out_f = (in_f & 1u) | (out_val_rc != 0 ? 2u : 0u);
+    return (int64_t)(uintptr_t)s1_map_map_rec(m, fn, env, in_f, out_f);
 }
 
 int64_t s1_map_map_vals(int64_t map_ptr, int64_t clo_ptr) {
     if (map_ptr == 0) return 0;
-    const int64_t *clo = (const int64_t *)(uintptr_t)clo_ptr;
-    S1Clo1 fn = (S1Clo1)(uintptr_t)clo[0];
-    int64_t env = clo[1];
-    return (int64_t)(uintptr_t)s1_map_map_rec((const S1MapNode *)(uintptr_t)map_ptr, fn, env);
+    const S1MapNode *m = (const S1MapNode *)(uintptr_t)map_ptr;
+    return s1_map_map_vals_rc(map_ptr, clo_ptr, (int64_t)((s1_m_flags(m) >> 1) & 1u));
 }
 
 S1Word s1_str_to_int(int64_t str_ptr, int64_t invalid_tag) {
@@ -1516,8 +2004,7 @@ S1Word s1_str_to_int(int64_t str_ptr, int64_t invalid_tag) {
     char *end = NULL;
     long long v = strtoll(buf, &end, 10);
     if (end == buf || *end != '\0') { out.tag = invalid_tag; out.val = 0; return out; }
-    out.tag = 0;
-    out.val = (int64_t)v;
+    out.tag = 0; out.val = (int64_t)v;
     return out;
 }
 
@@ -1534,16 +2021,15 @@ S1Word s1_str_to_f64(int64_t str_ptr, int64_t invalid_tag) {
     if (end == buf || *end != '\0') { out.tag = invalid_tag; out.val = 0; return out; }
     int64_t bits = 0;
     memcpy(&bits, &d, 8);
-    out.tag = 0;
-    out.val = bits;
+    out.tag = 0; out.val = bits;
     return out;
 }
 
 int64_t s1_port_push_lines(int64_t is_stderr, int64_t arr_ptr) {
     int fd = is_stderr ? 2 : 1;
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     for (int64_t i = 0; i < a->len; ++i) {
-        const S1Str *s = s1_as_str(s1_arr_get_unchecked(arr_ptr, i));
+        const S1Str *s = s1_as_str(s1_arr_at(a, i));
         if (s->len > 0) { ssize_t _w = write(fd, s->bytes, (size_t)s->len); (void)_w; }
         { char nl = '\n'; ssize_t _w = write(fd, &nl, 1); (void)_w; }
     }
@@ -1551,17 +2037,17 @@ int64_t s1_port_push_lines(int64_t is_stderr, int64_t arr_ptr) {
 }
 
 int64_t s1_arr_sum_i64(int64_t arr_ptr) {
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     int64_t acc = 0;
-    for (int64_t i = 0; i < a->len; ++i) acc += s1_arr_get_unchecked(arr_ptr, i);
+    for (int64_t i = 0; i < a->len; ++i) acc += s1_arr_at(a, i);
     return acc;
 }
 
 double s1_arr_sum_f64(int64_t arr_ptr) {
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     double acc = 0.0;
     for (int64_t i = 0; i < a->len; ++i) {
-        int64_t bits = s1_arr_get_unchecked(arr_ptr, i);
+        int64_t bits = s1_arr_at(a, i);
         double d = 0.0;
         memcpy(&d, &bits, 8);
         acc += d;
@@ -1570,10 +2056,15 @@ double s1_arr_sum_f64(int64_t arr_ptr) {
 }
 
 int64_t s1_arr_take(int64_t arr_ptr, int64_t n) {
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     int64_t lim = n < 0 ? 0 : (n < a->len ? n : a->len);
+    uint32_t erc = s1_arr_elem_rc(a);
     int64_t out = s1_arr_empty();
-    for (int64_t i = 0; i < lim; ++i) out = zed_s1_arr_push(out, s1_arr_get_unchecked(arr_ptr, i));
+    for (int64_t i = 0; i < lim; ++i) {
+        int64_t v = s1_arr_at(a, i);
+        if (erc) s1_rc_dup(v);
+        out = s1_arr_push_rc(out, v, (int64_t)erc);
+    }
     return out;
 }
 
@@ -1584,51 +2075,66 @@ static int s1_cmp_sort_item(const void *pa, const void *pb) {
 }
 
 int64_t s1_arr_sort_by(int64_t arr_ptr, int64_t clo_ptr) {
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
-    if (a->len <= 1) return arr_ptr != 0 ? arr_ptr : s1_arr_empty();
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
+    if (a->len <= 1) {
+        int64_t r = arr_ptr != 0 ? arr_ptr : s1_arr_empty();
+        s1_rc_dup(r);
+        return r;
+    }
     const int64_t *clo = (const int64_t *)(uintptr_t)clo_ptr;
     S1Clo1 fn = (S1Clo1)(uintptr_t)clo[0];
     int64_t env = clo[1];
+    uint32_t erc = s1_arr_elem_rc(a);
     S1SortItem *tmp = (S1SortItem *)malloc((size_t)a->len * sizeof(S1SortItem));
-    if (!tmp) return arr_ptr;
+    if (!tmp) abort();
     for (int64_t i = 0; i < a->len; ++i) {
-        int64_t el = s1_arr_get_unchecked(arr_ptr, i);
+        int64_t el = s1_arr_at(a, i);
+        s1_rc_dup(env);
+        if (erc) s1_rc_dup(el);
         tmp[i].key = fn(env, el);
         tmp[i].val = el;
     }
     qsort(tmp, (size_t)a->len, sizeof(S1SortItem), s1_cmp_sort_item);
     int64_t out = s1_arr_empty();
-    for (int64_t i = 0; i < a->len; ++i) out = zed_s1_arr_push(out, tmp[i].val);
+    for (int64_t i = 0; i < a->len; ++i) {
+        if (erc) s1_rc_dup(tmp[i].val);
+        out = s1_arr_push_rc(out, tmp[i].val, (int64_t)erc);
+    }
     free(tmp);
     return out;
 }
 
 int64_t s1_arr_drop(int64_t arr_ptr, int64_t n) {
-    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : &g_empty_arr;
+    const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     int64_t start = n < 0 ? 0 : (n > a->len ? a->len : n);
+    uint32_t erc = s1_arr_elem_rc(a);
     int64_t out = s1_arr_empty();
-    for (int64_t i = start; i < a->len; ++i) out = zed_s1_arr_push(out, s1_arr_get_unchecked(arr_ptr, i));
+    for (int64_t i = start; i < a->len; ++i) {
+        int64_t v = s1_arr_at(a, i);
+        if (erc) s1_rc_dup(v);
+        out = s1_arr_push_rc(out, v, (int64_t)erc);
+    }
     return out;
 }
 
-static int64_t s1_map_vals_rec(const S1MapNode *n, int64_t out) {
+static int64_t s1_map_vals_rec(const S1MapNode *n, int64_t out, uint32_t val_rc) {
     if (!n) return out;
-    out = s1_map_vals_rec(n->left, out);
-    out = zed_s1_arr_push(out, n->val);
-    out = s1_map_vals_rec(n->right, out);
+    out = s1_map_vals_rec(n->left, out, val_rc);
+    if (val_rc) s1_rc_dup(n->val);
+    out = s1_arr_push_rc(out, n->val, (int64_t)val_rc);
+    out = s1_map_vals_rec(n->right, out, val_rc);
     return out;
 }
 
 int64_t s1_map_to_vals_arr(int64_t map_ptr) {
-    return s1_map_vals_rec((const S1MapNode *)(uintptr_t)map_ptr, s1_arr_empty());
+    const S1MapNode *m = (const S1MapNode *)(uintptr_t)map_ptr;
+    uint32_t val_rc = m != NULL ? ((s1_m_flags(m) >> 1) & 1u) : 0u;
+    return s1_map_vals_rec(m, s1_arr_empty(), val_rc);
 }
 
-int64_t s1_str_empty(void) { return (int64_t)(uintptr_t)s1_str_alloc(0); }
+int64_t s1_str_empty(void) { return (int64_t)(uintptr_t)g_empty_str_ptr; }
 
-/* Part 3 full-surface string, collection, and extended builtin helpers. */
-int64_t s1_str_slice_cp(int64_t sp, int64_t lo, int64_t hi) {
-    return s1_str_slice(sp, lo, hi);
-}
+int64_t s1_str_slice_cp(int64_t sp, int64_t lo, int64_t hi) { return s1_str_slice(sp, lo, hi); }
 
 int64_t s1_from_codepoint(int64_t cp) {
     if (cp < 0 || cp > 0x10FFFF) return s1_str_empty();
@@ -1638,11 +2144,9 @@ int64_t s1_from_codepoint(int64_t cp) {
 int64_t s1_arr_domain(int64_t ap) {
     int64_t n = ap ? *(const int64_t *)(uintptr_t)ap : 0;
     if (n < 0) n = 0;
-    int64_t *dst = (int64_t *)s1_alloc_atomic((size_t)(n + 2) * sizeof(int64_t));
-    dst[0] = n;
-    dst[1] = n;
-    for (int64_t i = 0; i < n; i++) dst[2 + i] = i;
-    return (int64_t)(uintptr_t)dst;
+    int64_t out = s1_arr_empty();
+    for (int64_t i = 0; i < n; ++i) out = s1_arr_push_rc(out, i, 0);
+    return out;
 }
 
 int64_t s1_ext_stub1(int64_t a0) { return a0; }
@@ -1651,7 +2155,7 @@ int64_t s1_ext_stub3(int64_t a0, int64_t a1, int64_t a2) { (void)a1; (void)a2; r
 
 int64_t s1_str_first_cp(int64_t sp) {
     if (!sp) return 0;
-    int64_t len = *(const int64_t *)(uintptr_t)sp;
-    if (len <= 0) return 0;
-    return (int64_t)(unsigned char)(*(const char *)(uintptr_t)(sp + 8));
+    const S1Str *s = (const S1Str *)(uintptr_t)sp;
+    if (s->len <= 0) return 0;
+    return (int64_t)s->bytes[0];
 }

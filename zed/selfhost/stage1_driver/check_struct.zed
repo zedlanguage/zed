@@ -1,0 +1,54 @@
+//! `@grammar(...)` struct layout construction helper (`PortCaps = []`) for `check_ext.zed`.
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.ids.{DeclId};
+
+import syntax.ast.side.{arena_struct_grammar};
+
+import stage1_driver.lower_compat.{extract_grammar_field_names};
+
+import stage1_driver.s1_types.{S1Type};
+
+import stage1_driver.types.{StructLayout};
+
+/// Builds a [StructLayout] from `@grammar(...)` field names when a struct declares no explicit fields.
+build_grammar_struct_layout(
+  arena: AstArena,
+  it: StringInterner,
+  did: DeclId,
+  sname: Utf8String,
+  is_local: bool,
+) -> StructLayout {
+  gfs: [Utf8String] = match arena_struct_grammar(arena, did) {
+    #none -> [],
+    gsym -> extract_grammar_field_names(interner_resolve_or_empty(it, gsym)),
+  };
+  gl = loop k {
+    initial .fs: [Utf8String] = [];
+    initial .ts: [S1Type] = [];
+    initial .fi: Map(Utf8String, int) = Map();
+    initial .hd: [bool] = [];
+    initial .da: [Utf8String] = [];
+    while k < gfs.len;
+    fnm = gfs[k] else #outOfBounds -> "";
+    if fnm != "" && !fi.contains(fnm) {
+      fs' = fs.push(fnm);
+      ts' = ts.push(#any);
+      fi' = fi.set(fnm, fs.len);
+      hd' = hd.push(false);
+      da' = da.push("");
+    };
+  };
+  StructLayout(
+    name: sname,
+    fields: gl.fs,
+    field_types: gl.ts,
+    field_index: gl.fi,
+    has_defaults: gl.hd,
+    default_atoms: gl.da,
+    is_local:,
+  )
+}

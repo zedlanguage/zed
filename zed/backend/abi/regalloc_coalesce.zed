@@ -6,6 +6,17 @@
 //! `x0..x7` on AAPCS64, `rcx`/`rdx`/`r8`/`r9` on Win64) while preserving deterministic tie-breaking,
 //! `O(N log N)` scan complexity, call-clobber safety, and reserved-register exclusion (`x18`, `rsp`, `rbp`).
 
+import consts.{
+  NO_REG,
+  RA_END_SHIFT,
+  RA_HINT_PROP_PASSES,
+  RA_SLOT_MASK,
+  RA_SLOT_MULT,
+  RA_SLOT_SHIFT,
+  RA_VID_MASK,
+  RA_VID_MULT,
+};
+
 import reg_model.{
   ArchRegModel,
   arch_fixed_clobber_mask,
@@ -32,27 +43,16 @@ import regalloc_heap.{
 import util.{fill_i, gi, mask_has, si};
 
 /// Preferential move-coalescing and ABI register hints for [RaProgram].
-///
-/// ## Fields
-/// - [copy_dst]: Destination virtual register per copy/phi edge (`dst <- src`).
-/// - [copy_src]: Source virtual register per copy/phi edge (`dst <- src`).
-/// - [pref_reg]: Per-vreg preferred physical ABI call/return register (`-1` when unconstrained).
 struct RaMoveHints { copy_dst: [int], copy_src: [int], pref_reg: [int] }
 
 /// Register-allocation result paired with exact move-coalescing metrics.
-///
-/// ## Fields
-/// - [res]: Verified [RaResult] with physical registers, spill slots, and frame layout.
-/// - [total_moves]: Total copy/phi edges plus explicit ABI register preferences.
-/// - [coalesced_moves]: Number of moves eliminated by matching physical registers.
-/// - [emitted_moves]: Remaining register-to-register `mov` instructions required (`total - coalesced`).
 struct RaCoalesceResult { res: RaResult, total_moves: int, coalesced_moves: int, emitted_moves: int }
 
 /// Builds an empty [RaMoveHints] for [num_vregs] intervals.
 ra_move_hints_empty(num_vregs: int) -> RaMoveHints = RaMoveHints(
   copy_dst: [],
   copy_src: [],
-  pref_reg: fill_i(num_vregs, -1),
+  pref_reg: fill_i(num_vregs, NO_REG),
 );
 
 /// Counts how many copy/phi and ABI preference moves still require a register-to-register `mov` under [res].
@@ -61,11 +61,11 @@ count_emitted_moves(res: RaResult, hints: RaMoveHints) -> (int, int, int) {
     initial .tot = 0;
     initial .coal = 0;
     while i < hints.copy_dst.len && i < hints.copy_src.len;
-    d = gi(hints.copy_dst, i, -1);
-    s = gi(hints.copy_src, i, -1);
+    d = gi(hints.copy_dst, i, NO_REG);
+    s = gi(hints.copy_src, i, NO_REG);
     if d >= 0 && s >= 0 {
-      pd = gi(res.vreg_phys, d, -1);
-      ps = gi(res.vreg_phys, s, -1);
+      pd = gi(res.vreg_phys, d, NO_REG);
+      ps = gi(res.vreg_phys, s, NO_REG);
       tot' = tot + 1;
       if pd >= 0 && pd == ps {
         coal' = coal + 1;
@@ -76,10 +76,10 @@ count_emitted_moves(res: RaResult, hints: RaMoveHints) -> (int, int, int) {
     initial .tot = c1.tot;
     initial .coal = c1.coal;
     while v < hints.pref_reg.len;
-    pr = gi(hints.pref_reg, v, -1);
+    pr = gi(hints.pref_reg, v, NO_REG);
     if pr >= 0 {
       tot' = tot + 1;
-      if gi(res.vreg_phys, v, -1) == pr {
+      if gi(res.vreg_phys, v, NO_REG) == pr {
         coal' = coal + 1;
       };
     };
@@ -90,7 +90,7 @@ count_emitted_moves(res: RaResult, hints: RaMoveHints) -> (int, int, int) {
 local check_fixed_valid(model: ArchRegModel, prog: RaProgram) -> bool = loop i {
   initial .ok = true;
   while i < prog.num_vregs && ok;
-  fr = gi(prog.fixed_reg, i, -1);
+  fr = gi(prog.fixed_reg, i, NO_REG);
   if fr >= 0 {
     iv = gi(prog.is_vec, i, 0) != 0;
     allowed = if iv then arch_vec_is_allocatable(model, fr) else arch_gpr_is_allocatable(model, fr);
@@ -104,19 +104,19 @@ local propagate_hints(prog: RaProgram, hints: RaMoveHints) -> ([int], [int]) {
   n = prog.num_vregs;
   m = if hints.copy_dst.len < hints.copy_src.len then hints.copy_dst.len else hints.copy_src.len;
   p0 = loop v {
-    initial .arr = fill_i(n, -1);
+    initial .arr = fill_i(n, NO_REG);
     while v < n;
-    pr = gi(hints.pref_reg, v, -1);
+    pr = gi(hints.pref_reg, v, NO_REG);
     if pr >= 0 {
       arr' = si(arr, v, pr);
     };
   }.arr;
   partner = loop i {
-    initial .ps = fill_i(n, -1);
+    initial .ps = fill_i(n, NO_REG);
     while i < m;
-    d = gi(hints.copy_dst, i, -1);
-    s = gi(hints.copy_src, i, -1);
-    if d >= 0 && d < n && s >= 0 && s < n && gi(ps, d, -1) < 0 {
+    d = gi(hints.copy_dst, i, NO_REG);
+    s = gi(hints.copy_src, i, NO_REG);
+    if d >= 0 && d < n && s >= 0 && s < n && gi(ps, d, NO_REG) < 0 {
       if gi(prog.is_vec, d, 0) == gi(prog.is_vec, s, 0) {
         ps' = si(ps, d, s);
       };
@@ -124,15 +124,15 @@ local propagate_hints(prog: RaProgram, hints: RaMoveHints) -> ([int], [int]) {
   }.ps;
   eff = loop pass {
     initial .ep = p0;
-    while pass < 3;
+    while pass < RA_HINT_PROP_PASSES;
     ep1 = loop i {
       initial .cur = ep;
       while i < m;
-      d = gi(hints.copy_dst, i, -1);
-      s = gi(hints.copy_src, i, -1);
+      d = gi(hints.copy_dst, i, NO_REG);
+      s = gi(hints.copy_src, i, NO_REG);
       if d >= 0 && d < n && s >= 0 && s < n && gi(prog.is_vec, d, 0) == gi(prog.is_vec, s, 0) {
-        pd = gi(cur, d, -1);
-        ps = gi(cur, s, -1);
+        pd = gi(cur, d, NO_REG);
+        ps = gi(cur, s, NO_REG);
         if pd >= 0 && ps < 0 {
           cur' = si(cur, s, pd);
         } else if ps >= 0 && pd < 0 {
@@ -158,13 +158,13 @@ local expire_active(hd: [int], hlen: int, av: [int], ae: [int], ac: int, cur_sta
     initial .v = av;
     initial .e = ae;
     initial .c = ac;
-    while hl > 0 && shr(gi(d, 0, 0), 25) < cur_start;
+    while hl > 0 && shr(gi(d, 0, 0), RA_END_SHIFT) < cur_start;
     top = gi(d, 0, 0);
-    vid = bitAnd(shr(top, 5), 1048575);
-    sl = bitAnd(top, 31);
-    if gi(v, sl, -1) == vid {
-      v' = si(v, sl, -1);
-      e' = si(e, sl, -1);
+    vid = bitAnd(shr(top, RA_SLOT_SHIFT), RA_VID_MASK);
+    sl = bitAnd(top, RA_SLOT_MASK);
+    if gi(v, sl, NO_REG) == vid {
+      v' = si(v, sl, NO_REG);
+      e' = si(e, sl, NO_REG);
       c' = c - 1;
     };
     (nd, nhl) = iheap_pop(d, hl);
@@ -175,9 +175,9 @@ local expire_active(hd: [int], hlen: int, av: [int], ae: [int], ac: int, cur_sta
 }
 
 local find_free_slot(av: [int], pool_regs: [int], lo: int, hi: int, avoid: int) -> int = loop s {
-  initial .found = -1;
+  initial .found = NO_REG;
   while s < hi && found < 0;
-  if s >= lo && gi(av, s, -1) < 0 && !mask_has(avoid, gi(pool_regs, s, -1)) {
+  if s >= lo && gi(av, s, NO_REG) < 0 && !mask_has(avoid, gi(pool_regs, s, NO_REG)) {
     found' = s;
   };
 }.found;
@@ -191,11 +191,11 @@ local find_victim_slot(
   avoid: int,
   min_e: int,
 ) -> int = loop s {
-  initial .best_s = -1;
+  initial .best_s = NO_REG;
   initial .best_e = min_e;
   while s < hi;
-  e = gi(ae, s, -1);
-  if s >= lo && gi(av, s, -1) >= 0 && !mask_has(avoid, gi(pool_regs, s, -1)) && e > best_e {
+  e = gi(ae, s, NO_REG);
+  if s >= lo && gi(av, s, NO_REG) >= 0 && !mask_has(avoid, gi(pool_regs, s, NO_REG)) && e > best_e {
     best_s' = s;
     best_e' = e;
   };
@@ -213,19 +213,19 @@ local pick_slot(
   crosses: bool,
   avoid: int,
 ) -> int {
-  if req_reg >= 0 { gi(p2s, req_reg, -1) } else {
+  if req_reg >= 0 { gi(p2s, req_reg, NO_REG) } else {
     hslot = if hint_reg >= 0 && !mask_has(avoid, hint_reg) {
-      hs = gi(p2s, hint_reg, -1);
-      if hs >= 0 && gi(av, hs, -1) < 0 && (!crosses || hs >= caller_cnt) then hs else -1
-    } else { -1 };
+      hs = gi(p2s, hint_reg, NO_REG);
+      if hs >= 0 && gi(av, hs, NO_REG) < 0 && (!crosses || hs >= caller_cnt) then hs else NO_REG
+    } else { NO_REG };
     f_clr = if hslot >= 0 { hslot } else if !crosses {
       find_free_slot(av, pool_regs, 0, caller_cnt, avoid)
-    } else { -1 };
+    } else { NO_REG };
     free_sl = if f_clr >= 0 then f_clr else find_free_slot(av, pool_regs, caller_cnt, pool_regs.len, avoid);
     if free_sl >= 0 { free_sl } else {
       v_cal = find_victim_slot(av, ae, pool_regs, caller_cnt, pool_regs.len, avoid, end_i);
       e_cal = if v_cal >= 0 then gi(ae, v_cal, end_i) else end_i;
-      v_clr = if !crosses then find_victim_slot(av, ae, pool_regs, 0, caller_cnt, avoid, e_cal) else -1;
+      v_clr = if !crosses then find_victim_slot(av, ae, pool_regs, 0, caller_cnt, avoid, e_cal) else NO_REG;
       if v_clr >= 0 then v_clr else v_cal
     }
   }
@@ -243,17 +243,19 @@ local struct CoalCfg {
   scan_vec: bool,
 }
 
-local sanitize_hint(model: ArchRegModel, scan_vec: bool, h: int) -> int = if h < 0 { -1 } else if scan_vec {
-  if arch_vec_is_allocatable(model, h) then h else -1
-} else if arch_gpr_is_allocatable(model, h) { h } else { -1 };
+local sanitize_hint(model: ArchRegModel, scan_vec: bool, h: int) -> int = if h < 0 {
+  NO_REG
+} else if scan_vec {
+  if arch_vec_is_allocatable(model, h) then h else NO_REG
+} else if arch_gpr_is_allocatable(model, h) { h } else { NO_REG };
 
 local query_coalesced(cfg: CoalCfg, vp: [int], vid: int) -> (int, int, int, bool, int, int, int, int, int) {
   s_pos = gi(cfg.prog.start_pos, vid, 0);
   e_pos = gi(cfg.prog.end_pos, vid, s_pos);
   opc = gi(cfg.prog.op_class, vid, 0);
   crosses = range_hits_sorted(cfg.prog.call_positions, s_pos, e_pos);
-  efix = gi(cfg.prog.fixed_reg, vid, -1);
-  req = if efix >= 0 then efix else if cfg.scan_vec || crosses then -1 else arch_fixed_dst_reg(
+  efix = gi(cfg.prog.fixed_reg, vid, NO_REG);
+  req = if efix >= 0 then efix else if cfg.scan_vec || crosses then NO_REG else arch_fixed_dst_reg(
     cfg.model,
     opc,
   );
@@ -262,16 +264,16 @@ local query_coalesced(cfg: CoalCfg, vp: [int], vid: int) -> (int, int, int, bool
   };
   op_c = if cfg.scan_vec || req >= 0 then 0 else arch_fixed_clobber_mask(cfg.model, opc);
   avoid = if crosses then bitOr(clob, cfg.clob_call) else bitOr(clob, op_c);
-  ps = gi(cfg.partner_src, vid, -1);
-  ps_r = if ps >= 0 && gi(cfg.prog.end_pos, ps, s_pos) < s_pos then gi(vp, ps, -1) else -1;
-  s0 = gi(cfg.prog.src0_vreg, vid, -1);
-  s0_r = if s0 >= 0 then gi(vp, s0, -1) else -1;
-  s0_e = if s0 >= 0 then gi(cfg.prog.end_pos, s0, -1) else -1;
+  ps = gi(cfg.partner_src, vid, NO_REG);
+  ps_r = if ps >= 0 && gi(cfg.prog.end_pos, ps, s_pos) < s_pos then gi(vp, ps, NO_REG) else NO_REG;
+  s0 = gi(cfg.prog.src0_vreg, vid, NO_REG);
+  s0_r = if s0 >= 0 then gi(vp, s0, NO_REG) else NO_REG;
+  s0_e = if s0 >= 0 then gi(cfg.prog.end_pos, s0, NO_REG) else NO_REG;
   h_copy = sanitize_hint(cfg.model, cfg.scan_vec, ps_r);
-  h_abi = sanitize_hint(cfg.model, cfg.scan_vec, gi(cfg.eff_pref, vid, -1));
+  h_abi = sanitize_hint(cfg.model, cfg.scan_vec, gi(cfg.eff_pref, vid, NO_REG));
   h_2a = if cfg.model.is_two_address && s0 >= 0 && s0_e <= s_pos {
     sanitize_hint(cfg.model, cfg.scan_vec, s0_r)
-  } else { -1 };
+  } else { NO_REG };
   hint = if h_copy >= 0 then h_copy else if h_abi >= 0 then h_abi else h_2a;
   (s_pos, e_pos, opc, crosses, req, avoid, hint, s0_r, if s0 >= 0 && s0_e > s_pos then 1 else 0)
 }
@@ -281,14 +283,14 @@ local sort_intervals_min_heap(prog: RaProgram) -> [int] {
   raw = loop i {
     initial .out: [int] = [];
     while i < n;
-    out' = out.push(gi(prog.start_pos, i, 0) * 1048576 + i);
+    out' = out.push(gi(prog.start_pos, i, 0) * RA_VID_MULT + i);
   }.out;
   loop {
     initial h = iheap_build(raw);
     initial hl = n;
     initial .order: [int] = [];
     while hl > 0;
-    vid = bitAnd(gi(h, 0, 0), 1048575);
+    vid = bitAnd(gi(h, 0, 0), RA_VID_MASK);
     (h1, hl1) = iheap_pop(h, hl);
     h' = h1;
     hl' = hl1;
@@ -311,8 +313,8 @@ local scan_coalesced_bank(cfg: CoalCfg, sorted_order: [int], vp_in: [int], vs_in
     initial .vs = vs_in;
     initial hd: [int] = [];
     initial hl = 0;
-    initial av = fill_i(k, -1);
-    initial ae = fill_i(k, -1);
+    initial av = fill_i(k, NO_REG);
+    initial ae = fill_i(k, NO_REG);
     initial .su = fill_i(k, 0);
     initial ac = 0;
     initial .ml = 0;
@@ -334,9 +336,9 @@ local scan_coalesced_bank(cfg: CoalCfg, sorted_order: [int], vp_in: [int], vs_in
         ae' = ae1;
         ac' = ac1;
       } else {
-        phys = gi(cfg.pool, slot, -1);
-        old_v = gi(av1, slot, -1);
-        (hd2, hl2) = iheap_push(hd1, hl1, (e_pos * 1048576 + vid) * 32 + slot);
+        phys = gi(cfg.pool, slot, NO_REG);
+        old_v = gi(av1, slot, NO_REG);
+        (hd2, hl2) = iheap_push(hd1, hl1, (e_pos * RA_VID_MULT + vid) * RA_SLOT_MULT + slot);
         hd' = hd2;
         hl' = hl2;
         av' = si(av1, slot, vid);
@@ -349,7 +351,7 @@ local scan_coalesced_bank(cfg: CoalCfg, sorted_order: [int], vp_in: [int], vs_in
           vp' = si(vp, vid, phys);
         } else {
           ac' = ac1;
-          vp' = si(si(vp, old_v, -1), vid, phys);
+          vp' = si(si(vp, old_v, NO_REG), vid, phys);
           vs' = si(vs, old_v, sp);
           sp' = sp + 1;
         };
@@ -359,7 +361,7 @@ local scan_coalesced_bank(cfg: CoalCfg, sorted_order: [int], vp_in: [int], vs_in
         f_inc = (if req >= 0 && phys == req then 1 else 0)
           + (if !cfg.scan_vec
             && arch_fixed_src1_reg(cfg.model, opc) >= 0
-            && gi(cfg.prog.src1_vreg, vid, -1) >= 0 then 1 else 0);
+            && gi(cfg.prog.src1_vreg, vid, NO_REG) >= 0 then 1 else 0);
         fix_ok' = fix_ok + f_inc;
       };
     };
@@ -394,7 +396,12 @@ wimmer_franz_alloc_coalesced(model: ArchRegModel, prog: RaProgram, hints: RaMove
       clob_call: model.call_clobber_gpr_mask,
       scan_vec: false,
     );
-    (vp1, vs1, g_su, g_sp, g_ml, g_2a, g_fx) = scan_coalesced_bank(g_cfg, sord, fill_i(n, -1), fill_i(n, -1));
+    (vp1, vs1, g_su, g_sp, g_ml, g_2a, g_fx) = scan_coalesced_bank(
+      g_cfg,
+      sord,
+      fill_i(n, NO_REG),
+      fill_i(n, NO_REG),
+    );
     v_cfg = CoalCfg(
       model:,
       prog:,
@@ -409,9 +416,9 @@ wimmer_franz_alloc_coalesced(model: ArchRegModel, prog: RaProgram, hints: RaMove
     (vp2, vs2, v_su, v_sp, v_ml, v_2a, v_fx) = scan_coalesced_bank(v_cfg, sord, vp1, vs1);
     layout = compute_spill_layout(model, g_sp, v_sp, prog.out_arg_bytes);
     sp_offs = loop i {
-      initial .out = fill_i(n, -1);
+      initial .out = fill_i(n, NO_REG);
       while i < n;
-      sl = gi(vs2, i, -1);
+      sl = gi(vs2, i, NO_REG);
       if sl >= 0 {
         out' = si(out, i, spill_slot_offset(layout, sl, gi(prog.is_vec, i, 0) != 0));
       };

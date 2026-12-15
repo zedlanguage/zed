@@ -12,6 +12,8 @@ import syntax.ast.{AstArena, arena_decl, arena_expr};
 
 import syntax.ast.ids.{ExprId};
 
+import stage1_driver.rc_pass_emit.{rc_finish_fn};
+
 import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit, irb_finish};
 
 import stage1_driver.ir_build_ext.{irb_const_f64};
@@ -360,12 +362,8 @@ local run_lower_body(ro: LowerRo, st0: LowerSt, body_eid: ExprId, is_closure: bo
   };
   match run.err {
     #none -> if run.mach.st.terminated {
-      LowerBodyOut(
-        irf: irb_finish(run.mach.st.b),
-        exts: run.mach.st.exts,
-        rd: run.mach.st.rodata,
-        closures: run.mach.st.pending_closures,
-      )
+      (irf, ex2, rd2) = rc_finish_fn(run.mach.st.b, ro.mod_env, run.mach.st.exts, run.mach.st.rodata);
+      LowerBodyOut(irf:, exts: ex2, rd: rd2, closures: run.mach.st.pending_closures)
     } else {
       ret_lv = match run.mach.vals.pop() { #empty -> dummy_lval(), (_r, v) -> v };
       if is_closure {
@@ -375,22 +373,18 @@ local run_lower_body(ro: LowerRo, st0: LowerSt, body_eid: ExprId, is_closure: bo
           ret_lv,
         ) {
           #err(e) -> #err(e),
-          em_fin -> LowerBodyOut(
-            irf: irb_finish(em_fin.b),
-            exts: em_fin.exts,
-            rd: run.mach.st.rodata,
-            closures: run.mach.st.pending_closures,
-          ),
+          em_fin -> {
+            (irf, ex2, rd2) = rc_finish_fn(em_fin.b, ro.mod_env, em_fin.exts, run.mach.st.rodata);
+            LowerBodyOut(irf:, exts: ex2, rd: rd2, closures: run.mach.st.pending_closures)
+          },
         }
       } else {
         match emit_fn_return(ro, run.mach.st, ret_lv) {
           #err(e) -> #err(e),
-          st_fin -> LowerBodyOut(
-            irf: irb_finish(st_fin.b),
-            exts: st_fin.exts,
-            rd: st_fin.rodata,
-            closures: st_fin.pending_closures,
-          ),
+          st_fin -> {
+            (irf, ex2, rd2) = rc_finish_fn(st_fin.b, ro.mod_env, st_fin.exts, st_fin.rodata);
+            LowerBodyOut(irf:, exts: ex2, rd: rd2, closures: st_fin.pending_closures)
+          },
         }
       }
     },
