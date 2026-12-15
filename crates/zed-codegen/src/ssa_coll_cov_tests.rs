@@ -381,7 +381,7 @@ fn exercise_direct_on_module<M: Module>(clif: &mut M, zir: &ZirModule, rc: &Modu
     }
 
     assert!(ssa_prim_euclid::try_emit_small_const(&mut fl, &ConstVal::Unit).is_none());
-    let _ = ssa_prim_euclid::emit_guarded_euclid_div(&mut fl, vi, vi, Some(3), true, true, true);
+    let _ = ssa_prim_euclid::emit_guarded_euclid_div(&mut fl, vi, vi, Some(3), true, false, true);
     assert!(
         ssa_prim_euclid::emit_i64_div_or_mod(
             &mut fl,

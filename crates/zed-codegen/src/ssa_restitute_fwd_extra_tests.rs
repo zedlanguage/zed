@@ -274,8 +274,10 @@ fn exercise_forwarder_paths<M: Module>(clif: &mut M, fx: &FwdFixture) {
     let opt = analyze_module_opts(&fx.zir, &rc, true);
     let rt = declare_rt_symbols(clif).expect("rt");
     let share = ShareLowerIndex::build(&fx.zir, None, false).expect("share");
-    let mut ext = LowerExtState::default();
-    ext.tail_borrow = TailBorrowPlan::build(&fx.zir, &rc);
+    let ext = LowerExtState {
+        tail_borrow: TailBorrowPlan::build(&fx.zir, &rc),
+        ..LowerExtState::default()
+    };
 
     let mut sig = Signature::new(CallConv::Tail);
     sig.params.push(AbiParam::new(types::I64));
