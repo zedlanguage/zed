@@ -57,6 +57,7 @@ pub(crate) struct LowerExtState {
     pub(crate) hoisted_flat_vecs: crate::ssa_flat_header_licm::HoistedFlatTable,
     pub(crate) o15b: crate::ssa_o15b_fast::O15bLowerState,
     pub(crate) hoisted_mut_flat_vecs: crate::ssa_flat_mut_licm::HoistedMutFlatTable,
+    pub(crate) hoisted_strs: crate::ssa_str_fast::ssa_str_licm::HoistedStrTable,
 }
 
 impl LowerExtState {

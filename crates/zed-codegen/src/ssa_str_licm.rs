@@ -1,0 +1,328 @@
+//! Loop-invariant `Utf8String` byte-view hoisting (`LICM`) out of `Theta` loops
+//! (`Wave O25`).
+//!
+//! When an immutable string is read via `StrByteAt` inside a `Theta` body (either
+//! through an invariant carried `body_params[k]` or a directly captured outer
+//! `ValueId`), its `(data_ptr, byte_len)` view is computed once in the preheader:
+//!
+//! * `SmallString` (`0..=14` inline bytes): both `Word` registers are spilled to a
+//!   16-byte stack slot so the inline bytes become contiguous at `slot + 2`.
+//! * `HEAP_PTR -> ObjTag::RopeLeaf`: direct `sp + FLAT_DATA_OFF` with the `u32` length.
+//! * Anything else (`RopeConcat`, non-string): `(0, 0)`, so every `idx < byte_len`
+//!   check fails and the runtime slow path handles it exactly as before.
+//!
+//! Inside the loop each `StrByteAt` becomes `icmp ult` + `iadd` + `uload8`.
+
+#![forbid(unsafe_code)]
+
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{
+    Block, InstBuilder, MachMemFlags, StackSlotData, StackSlotKind, Value, types,
+};
+use cranelift_frontend::FunctionBuilder;
+use cranelift_module::Module;
+use zed_hash::FastHashMap;
+use zed_rt::{ObjTag, SMALL_INLINE_CAP, tag};
+use zed_zir::{RegionId, ValueId, ZirModule, ZirType};
+
+use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
+use crate::ssa_flat_header_licm::{
+    is_gamma_invariant_carried, resolve_alias, scan_theta_body_array_uses,
+};
+use crate::ssa_flat_push::extract_fused_index;
+use crate::ssa_flat_vec::{FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_TAG_OFF, guard_step, jump_ssa};
+use crate::ssa_lower::FuncLowerCtx;
+use crate::tail_lower::append_merge_params;
+
+/// Byte offset of inline `SmallString` data inside the spilled `(tag, payload)` slot.
+pub(crate) const SMALL_STR_DATA_OFF: i32 = 2;
+
+/// Preheader-hoisted contiguous byte view of one `Utf8String`.
+///
+/// `data_ptr == 0 && byte_len == 0` marks a non-flat string (slow path only).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HoistedStrView {
+    pub(crate) data_ptr: Value,
+    pub(crate) byte_len: Value,
+}
+
+/// Active per-loop table keyed by the string `Word` registers `(tag, payload)`.
+#[derive(Default)]
+pub(crate) struct HoistedStrTable {
+    entries: FastHashMap<(Value, Value), HoistedStrView>,
+}
+
+type StrUndo = Vec<((Value, Value), Option<HoistedStrView>)>;
+
+impl HoistedStrTable {
+    #[must_use]
+    pub(crate) fn get(&self, key: (Value, Value)) -> Option<HoistedStrView> {
+        self.entries.get(&key).copied()
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        key: (Value, Value),
+        view: HoistedStrView,
+    ) -> Option<HoistedStrView> {
+        self.entries.insert(key, view)
+    }
+
+    pub(crate) fn restore(&mut self, undo: StrUndo) {
+        for (key, prev) in undo.into_iter().rev() {
+            match prev {
+                Some(v) => {
+                    self.entries.insert(key, v);
+                }
+                None => {
+                    self.entries.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// Scope guard returned by [`hoist_theta_strs`] for one `Theta`.
+#[derive(Default)]
+pub(crate) struct ThetaStrLicmState {
+    undo: StrUndo,
+    bindings: Vec<(usize, HoistedStrView)>,
+}
+
+impl ThetaStrLicmState {
+    /// Registers hoisted views for loop-invariant `header_blk` `carried` params.
+    pub(crate) fn bind_carried<M: Module>(
+        &mut self,
+        fl: &mut FuncLowerCtx<'_, '_, M>,
+        carried: &[SsaVal],
+    ) {
+        for (k, view) in std::mem::take(&mut self.bindings) {
+            if let Some(&SsaVal::Word(st, sp)) = carried.get(k) {
+                let prev = fl.mctx.ext.hoisted_strs.insert((st, sp), view);
+                self.undo.push(((st, sp), prev));
+            }
+        }
+    }
+
+    /// Restores the hoisted table when leaving the `Theta` body.
+    pub(crate) fn restore<M: Module>(self, fl: &mut FuncLowerCtx<'_, '_, M>) {
+        fl.mctx.ext.hoisted_strs.restore(self.undo);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StrHoistCandidate {
+    pub(crate) pre_vid: ValueId,
+    pub(crate) carried: Vec<usize>,
+}
+
+/// Collects loop-invariant `Str` values read by `StrByteAt` inside `body`.
+pub(crate) fn collect_str_candidates(
+    zir: &ZirModule,
+    body: RegionId,
+    body_params: &[ValueId],
+    inputs: &[ValueId],
+) -> Vec<StrHoistCandidate> {
+    let Some(reg) = zir.regions.get(body) else {
+        return Vec::new();
+    };
+    let next = reg.results.get(1..).unwrap_or(&[]);
+    let mut inv: FastHashMap<ValueId, (ValueId, usize)> = FastHashMap::default();
+    for (k, ((&p, &iv), &nv)) in body_params.iter().zip(inputs).zip(next).enumerate() {
+        if is_gamma_invariant_carried(zir, p, nv) {
+            inv.insert(p, (iv, k));
+        }
+    }
+    let scan = scan_theta_body_array_uses(zir, body);
+    let mut out: Vec<StrHoistCandidate> = Vec::new();
+    for raw in scan.read_strs {
+        let root = resolve_alias(&scan.aliases, raw);
+        let (pre, k) = match inv.get(&root) {
+            Some(&(iv, k)) => (iv, Some(k)),
+            None if !scan.local_defs.contains(&root) => (root, None),
+            None => continue,
+        };
+        if !zir
+            .edge_fact(pre)
+            .is_some_and(|f| matches!(f.ty, ZirType::Str))
+        {
+            continue;
+        }
+        if let Some(c) = out.iter_mut().find(|c| c.pre_vid == pre) {
+            if let Some(k) = k
+                && !c.carried.contains(&k)
+            {
+                c.carried.push(k);
+            }
+        } else {
+            out.push(StrHoistCandidate {
+                pre_vid: pre,
+                carried: k.into_iter().collect(),
+            });
+        }
+    }
+    out
+}
+
+/// Emits the `(data_ptr, byte_len)` view of the string `Word` `(st, sp)`.
+pub(crate) fn emit_str_view(b: &mut FunctionBuilder<'_>, st: Value, sp: Value) -> HoistedStrView {
+    let done = b.create_block();
+    b.append_block_param(done, types::I64);
+    b.append_block_param(done, types::I64);
+    let none = b.create_block();
+    b.set_cold_block(none);
+    let (small, heap) = (b.create_block(), b.create_block());
+    let low = b.ins().band_imm_u(st, 0xFF);
+    let is_small = b.ins().icmp_imm_s(IntCC::Equal, low, tag::SMALL_STR as i64);
+    b.ins().brif(is_small, small, &[], heap, &[]);
+
+    b.switch_to_block(small);
+    b.seal_block(small);
+    let sh8 = b.ins().ushr_imm_u(st, 8);
+    let slen = b.ins().band_imm_u(sh8, 0xFF);
+    let cap_ok = b.ins().icmp_imm_u(
+        IntCC::UnsignedLessThanOrEqual,
+        slen,
+        SMALL_INLINE_CAP as i64,
+    );
+    guard_step(b, cap_ok, none);
+    let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+    b.ins().stack_store(types::I64, st, slot, 0);
+    b.ins().stack_store(types::I64, sp, slot, 8);
+    let sptr = b.ins().stack_addr(types::I64, slot, SMALL_STR_DATA_OFF);
+    b.ins().jump(done, &[sptr.into(), slen.into()]);
+
+    b.switch_to_block(heap);
+    b.seal_block(heap);
+    let is_heap = b.ins().icmp_imm_s(IntCC::Equal, st, tag::HEAP_PTR as i64);
+    guard_step(b, is_heap, none);
+    let mf = MachMemFlags::trusted();
+    let otag = b.ins().uload8(types::I64, mf, sp, FLAT_TAG_OFF);
+    let is_leaf = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, otag, ObjTag::RopeLeaf as i64);
+    guard_step(b, is_leaf, none);
+    let rlen = b.ins().uload32(mf, sp, FLAT_LEN_OFF);
+    let dptr = b.ins().iadd_imm_s(sp, i64::from(FLAT_DATA_OFF));
+    b.ins().jump(done, &[dptr.into(), rlen.into()]);
+
+    b.switch_to_block(none);
+    b.seal_block(none);
+    let zero = b.ins().iconst(types::I64, 0);
+    b.ins().jump(done, &[zero.into(), zero.into()]);
+
+    b.switch_to_block(done);
+    b.seal_block(done);
+    let ps = b.block_params(done);
+    HoistedStrView {
+        data_ptr: ps[0],
+        byte_len: ps[1],
+    }
+}
+
+/// Emits a bounds-checked `uload8 [data_ptr + idx]`, jumping to `slow` when
+/// `idx >= byte_len` (unsigned, so negative indices and `(0, 0)` views fail).
+pub(crate) fn emit_str_view_load(
+    b: &mut FunctionBuilder<'_>,
+    view: HoistedStrView,
+    idx: Value,
+    slow: Block,
+) -> Value {
+    let in_b = b.ins().icmp(IntCC::UnsignedLessThan, idx, view.byte_len);
+    guard_step(b, in_b, slow);
+    let addr = b.ins().iadd(view.data_ptr, idx);
+    b.ins().uload8(types::I64, MachMemFlags::trusted(), addr, 0)
+}
+
+/// Emits preheader views for all loop-invariant strings read inside `Theta` `body`.
+pub(crate) fn hoist_theta_strs<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    body: RegionId,
+    body_params: &[ValueId],
+    inputs: &[ValueId],
+    init_vals: &[SsaVal],
+) -> ThetaStrLicmState {
+    let mut state = ThetaStrLicmState::default();
+    if !fl.mctx.opt.enabled {
+        return state;
+    }
+    for cand in collect_str_candidates(fl.mctx.zir, body, body_params, inputs) {
+        let pre_val = cand
+            .carried
+            .first()
+            .and_then(|&k| init_vals.get(k).copied())
+            .unwrap_or_else(|| fl.val(cand.pre_vid));
+        let (st, sp) = box_to_word(&mut fl.builder, pre_val);
+        let view = if let Some(v) = fl.mctx.ext.hoisted_strs.get((st, sp)) {
+            v
+        } else {
+            let v = emit_str_view(&mut fl.builder, st, sp);
+            let prev = fl.mctx.ext.hoisted_strs.insert((st, sp), v);
+            state.undo.push(((st, sp), prev));
+            v
+        };
+        state
+            .bindings
+            .extend(cand.carried.iter().map(|&k| (k, view)));
+    }
+    state
+}
+
+/// Calls the runtime `str_ops.byte_at` slow path, returning its result `Word`.
+pub(crate) fn call_str_byte_at_rt<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    st: Value,
+    sp: Value,
+    it: Value,
+    ip: Value,
+) -> (Value, Value) {
+    let atoms_ptr = fl.atoms_ptr_val();
+    let callee = fl
+        .mctx
+        .clif
+        .declare_func_in_func(fl.mctx.rt.str_ops.byte_at, fl.builder.func);
+    let call = fl
+        .builder
+        .ins()
+        .call(callee, &[fl.ctx_val, atoms_ptr, st, sp, it, ip]);
+    let r = fl.builder.inst_results(call);
+    (r[0], r[1])
+}
+
+/// Emits fused `ElseHandle(StrByteAt)`: the in-bounds byte jumps straight to
+/// `merge_blk` (typed `out_reprs`); the cold runtime result word is returned for
+/// the caller's `#outOfBounds` arm dispatch.
+pub(crate) fn emit_fused_str_byte_at<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    out_repr: ValRepr,
+    out_reprs: &[ValRepr],
+) -> (Block, Value, Value) {
+    let sval = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
+    let ival = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
+    let (idx_ok, idx_reg, _) = extract_fused_index(&mut fl.builder, ival, false);
+    let (st, sp) = box_to_word(&mut fl.builder, sval);
+    let (it, ip) = box_to_word(&mut fl.builder, ival);
+    let merge_blk = fl.builder.create_block();
+    append_merge_params(&mut fl.builder, merge_blk, out_reprs);
+    let slow_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(slow_blk);
+    if let Some(ok) = idx_ok {
+        guard_step(&mut fl.builder, ok, slow_blk);
+    }
+    let view = match fl.mctx.ext.hoisted_strs.get((st, sp)) {
+        Some(v) => v,
+        None => emit_str_view(&mut fl.builder, st, sp),
+    };
+    let byte = emit_str_view_load(&mut fl.builder, view, idx_reg, slow_blk);
+    let fast = convert_repr(&mut fl.builder, SsaVal::I64(byte), out_repr);
+    jump_ssa(&mut fl.builder, merge_blk, fast);
+    fl.builder.switch_to_block(slow_blk);
+    fl.builder.seal_block(slow_blk);
+    let (rt, rp) = call_str_byte_at_rt(fl, st, sp, it, ip);
+    (merge_blk, rt, rp)
+}
+
+#[cfg(test)]
+#[path = "ssa_str_licm_tests.rs"]
+mod tests;
