@@ -7,6 +7,9 @@ mod control;
 mod lower;
 mod module;
 mod prim;
+mod range;
+#[cfg(test)]
+mod range_tests;
 mod simd;
 
 use std::io::{self, Write};

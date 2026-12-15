@@ -123,3 +123,64 @@ wat_template_simd() -> Utf8String = join_wat_chunks(wat_simd_chunks());
 /// ## Returns
 /// Exact `f32.wat` text.
 wat_template_f32() -> Utf8String = join_wat_chunks(wat_f32_chunks());
+
+/// Chunks for the integer-range helpers in `collections.wat`.
+///
+/// ## Returns
+/// Exact WAT snippet.
+local wat_range_chunks() -> [Utf8String] = [
+  "(func $range_make (param $lo i64) (param $hi i64) (param $fl i64) (res",
+  "ult i64)\n  (local $r i64)\n  i32.const 3 i32.const 8 i64.const 4 call $",
+  "seq local.tee $r call $data local.get $lo call $int i64.store\n  local.",
+  "get $r call $data local.get $hi call $int i64.store offset=8\n  local.g",
+  "et $r call $data local.get $fl call $int i64.store offset=16 local.get",
+  " $r)\n(func $range_span (param $lo i64) (param $hi i64) (param $fl i64)",
+  " (result i64)\n  local.get $fl i64.const 1 i64.eq if (result i64)\n    l",
+  "ocal.get $hi local.get $lo i64.lt_s if (result i64) i64.const 0\n    el",
+  "se local.get $hi local.get $lo i64.sub i64.const 1 i64.add end\n  else\n",
+  "    local.get $hi local.get $lo i64.le_s if (result i64) i64.const 0\n ",
+  "   else local.get $hi local.get $lo i64.sub end\n  end)\n(func $range_le",
+  "n (param $r i64) (result i64)\n  (local $fl i64)\n  local.get $r i32.con",
+  "st 2 call $slot i64.load call $integer local.tee $fl\n  i64.const 2 i64",
+  ".eq if global.get $bounds return end\n  local.get $r i32.const 0 call $",
+  "slot i64.load call $integer\n  local.get $r i32.const 1 call $slot i64.",
+  "load call $integer\n  local.get $fl call $range_span call $int)\n(func $",
+  "range_get (param $r i64) (param $idx i64) (result i64)\n  (local $lo i6",
+  "4) (local $hi i64) (local $fl i64)\n  local.get $idx i64.const 0 i64.lt",
+  "_s if global.get $bounds return end\n  local.get $r i32.const 0 call $s",
+  "lot i64.load call $integer local.set $lo\n  local.get $r i32.const 1 ca",
+  "ll $slot i64.load call $integer local.set $hi\n  local.get $r i32.const",
+  " 2 call $slot i64.load call $integer local.tee $fl\n  i64.const 2 i64.n",
+  "e if\n    local.get $idx local.get $lo local.get $hi local.get $fl call",
+  " $range_span i64.ge_s\n    if global.get $bounds return end\n  end\n  loc",
+  "al.get $lo local.get $idx call $add call $int)\n(func $range_contains (",
+  "param $r i64) (param $v i64) (result i64)\n  (local $lo i64) (local $hi",
+  " i64) (local $fl i64)\n  local.get $r i32.const 0 call $slot i64.load c",
+  "all $integer local.set $lo\n  local.get $r i32.const 1 call $slot i64.l",
+  "oad call $integer local.set $hi\n  local.get $r i32.const 2 call $slot ",
+  "i64.load call $integer local.set $fl\n  local.get $v local.get $lo i64.",
+  "lt_s if i32.const 0 call $bool return end\n  local.get $fl i64.const 2 ",
+  "i64.eq if i32.const 1 call $bool return end\n  local.get $fl i64.const ",
+  "1 i64.eq if (result i32)\n    local.get $v local.get $hi i64.le_s\n  els",
+  "e\n    local.get $v local.get $hi i64.lt_s\n  end call $bool)\n(func $ran",
+  "ge_slice (param $r i64) (param $s i64) (param $e i64) (result i64)\n  (",
+  "local $lo i64) (local $hi i64) (local $rlo i64) (local $rhi i64) (loca",
+  "l $fl i64) (local $len i64)\n  local.get $s i64.const 0 i64.lt_s if (re",
+  "sult i64) i64.const 0 else local.get $s end local.tee $lo\n  local.get ",
+  "$e i64.gt_s if (result i64) local.get $lo else local.get $e end local.",
+  "set $hi\n  local.get $r i32.const 0 call $slot i64.load call $integer l",
+  "ocal.set $rlo\n  local.get $r i32.const 1 call $slot i64.load call $int",
+  "eger local.set $rhi\n  local.get $r i32.const 2 call $slot i64.load cal",
+  "l $integer local.tee $fl\n  i64.const 2 i64.ne if\n    local.get $rlo lo",
+  "cal.get $rhi local.get $fl call $range_span local.set $len\n    local.g",
+  "et $lo local.get $len i64.gt_s if local.get $len local.set $lo end\n   ",
+  " local.get $hi local.get $len i64.gt_s if local.get $len local.set $hi",
+  " end\n  end\n  local.get $rlo local.get $lo call $add local.get $rlo loc",
+  "al.get $hi call $add i64.const 0 call $range_make)\n",
+];
+
+/// Returns the exact `$range_*` WAT runtime helpers.
+///
+/// ## Returns
+/// Exact range WAT text.
+wat_template_range() -> Utf8String = join_wat_chunks(wat_range_chunks());

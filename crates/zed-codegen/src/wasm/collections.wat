@@ -141,7 +141,7 @@
       i32.const 5 i32.const 1 i64.const 5 call $seq local.tee $r call $data i64.const 0x65736c6166 i64.store
     end local.get $r return
   end
-  local.get $k i32.const 4 i32.eq if
+  local.get $v i64.const 4 i64.eq if
     i32.const 2 i32.const 1 i64.const 5 call $seq local.tee $r call $data i32.const 0x2928 i32.store16
     local.get $r return
   end
@@ -262,3 +262,59 @@
   local.get $res
   local.get $s local.get $start i64.extend_i32_u local.get $n i64.extend_i32_u i32.const 1 call $slice
   call $array_push)
+(func $range_make (param $lo i64) (param $hi i64) (param $fl i64) (result i64)
+  (local $r i64)
+  i32.const 3 i32.const 8 i64.const 4 call $seq local.tee $r call $data local.get $lo call $int i64.store
+  local.get $r call $data local.get $hi call $int i64.store offset=8
+  local.get $r call $data local.get $fl call $int i64.store offset=16 local.get $r)
+(func $range_span (param $lo i64) (param $hi i64) (param $fl i64) (result i64)
+  local.get $fl i64.const 1 i64.eq if (result i64)
+    local.get $hi local.get $lo i64.lt_s if (result i64) i64.const 0
+    else local.get $hi local.get $lo i64.sub i64.const 1 i64.add end
+  else
+    local.get $hi local.get $lo i64.le_s if (result i64) i64.const 0
+    else local.get $hi local.get $lo i64.sub end
+  end)
+(func $range_len (param $r i64) (result i64)
+  (local $fl i64)
+  local.get $r i32.const 2 call $slot i64.load call $integer local.tee $fl
+  i64.const 2 i64.eq if global.get $bounds return end
+  local.get $r i32.const 0 call $slot i64.load call $integer
+  local.get $r i32.const 1 call $slot i64.load call $integer
+  local.get $fl call $range_span call $int)
+(func $range_get (param $r i64) (param $idx i64) (result i64)
+  (local $lo i64) (local $hi i64) (local $fl i64)
+  local.get $idx i64.const 0 i64.lt_s if global.get $bounds return end
+  local.get $r i32.const 0 call $slot i64.load call $integer local.set $lo
+  local.get $r i32.const 1 call $slot i64.load call $integer local.set $hi
+  local.get $r i32.const 2 call $slot i64.load call $integer local.tee $fl
+  i64.const 2 i64.ne if
+    local.get $idx local.get $lo local.get $hi local.get $fl call $range_span i64.ge_s
+    if global.get $bounds return end
+  end
+  local.get $lo local.get $idx call $add call $int)
+(func $range_contains (param $r i64) (param $v i64) (result i64)
+  (local $lo i64) (local $hi i64) (local $fl i64)
+  local.get $r i32.const 0 call $slot i64.load call $integer local.set $lo
+  local.get $r i32.const 1 call $slot i64.load call $integer local.set $hi
+  local.get $r i32.const 2 call $slot i64.load call $integer local.set $fl
+  local.get $v local.get $lo i64.lt_s if i32.const 0 call $bool return end
+  local.get $fl i64.const 2 i64.eq if i32.const 1 call $bool return end
+  local.get $fl i64.const 1 i64.eq if (result i32)
+    local.get $v local.get $hi i64.le_s
+  else
+    local.get $v local.get $hi i64.lt_s
+  end call $bool)
+(func $range_slice (param $r i64) (param $s i64) (param $e i64) (result i64)
+  (local $lo i64) (local $hi i64) (local $rlo i64) (local $rhi i64) (local $fl i64) (local $len i64)
+  local.get $s i64.const 0 i64.lt_s if (result i64) i64.const 0 else local.get $s end local.tee $lo
+  local.get $e i64.gt_s if (result i64) local.get $lo else local.get $e end local.set $hi
+  local.get $r i32.const 0 call $slot i64.load call $integer local.set $rlo
+  local.get $r i32.const 1 call $slot i64.load call $integer local.set $rhi
+  local.get $r i32.const 2 call $slot i64.load call $integer local.tee $fl
+  i64.const 2 i64.ne if
+    local.get $rlo local.get $rhi local.get $fl call $range_span local.set $len
+    local.get $lo local.get $len i64.gt_s if local.get $len local.set $lo end
+    local.get $hi local.get $len i64.gt_s if local.get $len local.set $hi end
+  end
+  local.get $rlo local.get $lo call $add local.get $rlo local.get $hi call $add i64.const 0 call $range_make)

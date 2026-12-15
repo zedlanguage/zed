@@ -228,7 +228,9 @@
   local.get $kind i32.const 4 i32.le_u local.get $a local.get $b i64.eq i32.and if i32.const 1 return end
   local.get $kind i32.const 1 i32.eq if
     local.get $a call $integer local.get $b call $integer i64.eq return end
-  local.get $kind i32.const 5 i32.lt_u if i32.const 0 return end
+  local.get $kind i32.const 4 i32.lt_u
+  local.get $kind i32.const 4 i32.eq local.get $a i64.const 4 i64.eq local.get $b i64.const 4 i64.eq i32.or i32.and
+  i32.or if i32.const 0 return end
   local.get $a call $len local.tee $n local.get $b call $len i32.ne if i32.const 0 return end
   block $done loop $item local.get $i local.get $n i32.ge_u br_if $done
     local.get $kind i32.const 9 i32.eq if
@@ -250,7 +252,7 @@
       i32.const -1 i32.eq if i32.const 0 return end
       local.get $i i32.const 1 i32.add local.set $i br $item
     end
-    local.get $kind i32.const 6 i32.le_u if (result i32)
+    local.get $kind i32.const 5 i32.eq local.get $kind i32.const 6 i32.eq i32.or if (result i32)
       local.get $a call $data local.get $i i32.add i32.load8_u
       local.get $b call $data local.get $i i32.add i32.load8_u i32.eq
     else
