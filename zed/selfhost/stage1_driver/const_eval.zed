@@ -420,6 +420,12 @@ eval_str_const_expr(
   match st.err { #none -> join_str_chunks(st.chunks), e -> e }
 }
 
+/// Returns `true` when [eid] is a top-level empty-array literal `[]`.
+is_empty_arr_const_expr(arena: AstArena, eid: ExprId) -> bool = match arena_expr(arena, eid) {
+  #array(es) -> es.len == 0,
+  _ -> false,
+};
+
 /// Returns `true` when [eid] is a top-level uppercase constructor call (e.g. `IntervalSet(...)`, `Set(...)`)
 /// that should be typed `#any` rather than folded as a `0` integer constant.
 is_ctor_const_expr(arena: AstArena, it: StringInterner, eid: ExprId) -> bool = match arena_expr(arena, eid) {

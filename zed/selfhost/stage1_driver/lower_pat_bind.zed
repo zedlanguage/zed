@@ -1,0 +1,110 @@
+//! Named-atom and record pattern field binding helpers (`PortCaps = []`) for `lower_pat.zed`.
+
+import intern.interner.{interner_resolve_or_empty};
+
+import syntax.ast.{arena_pat};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.ty_pat.{PatAtom, PatField};
+
+import stage1_driver.ir_build.{irb_load_i64};
+
+import stage1_driver.lower_box.{unbox_word_to_val};
+
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+
+import stage1_driver.rc_lower.{emit_load_typed_word};
+
+import stage1_driver.s1_types.{S1Type};
+
+/// Binds named/shorthand fields of atom pattern [pa] against payload word [pv_opt] and returns
+/// `(updated_em, updated_env, pushed_sub_pat_pairs)`.
+bind_named_atom_pat_fields(
+  ro: LowerRo,
+  em: Emit,
+  e: Map(Utf8String, LowerVal),
+  pa: PatAtom,
+  anm: Utf8String,
+  pty: S1Type,
+  pv_opt: int,
+) -> (Emit, Map(Utf8String, LowerVal), [(LowerVal, PatId)]) {
+  etys: [S1Type] = match pty { #tuple(ts) -> ts, _ -> [] };
+  fnames: [Utf8String] = ro.mod_env.atom_fields.get(anm) else #notFound -> [];
+  fres = loop k {
+    initial .cur = em;
+    initial .env2 = e;
+    initial .subs: [(LowerVal, PatId)] = [];
+    while k < pa.fields.len;
+    (ncur, nenv, nsubs) = match pa.fields[k] {
+      #outOfBounds -> (cur, env2, subs),
+      pf -> {
+        is_wild = match pf.pat {
+          #none -> false,
+          sp -> match arena_pat(ro.arena, sp) { #wild -> true, _ -> false },
+        };
+        if is_wild { (cur, env2, subs) } else {
+          fnm = interner_resolve_or_empty(ro.it, pf.name);
+          slot = loop j {
+            initial .found = -1;
+            while j < fnames.len && found < 0;
+            if (fnames[j] else #outOfBounds -> "") == fnm {
+              found' = j;
+            };
+          }.found;
+          fidx = if slot >= 0 then slot else k;
+          (em1, sub_lv) = if pa.fields.len == 1 && fnames.len <= 1 {
+            unbox_word_to_val(ro.mod_env, cur, pv_opt, pty)
+          } else {
+            et = etys[fidx] else #outOfBounds -> #any;
+            (b1, wk) = emit_load_typed_word(ro.mod_env, cur.b, pv_opt, fidx * 8, et);
+            unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: cur.exts), wk, et)
+          };
+          match pf.pat {
+            #none -> (em1, env2.set(fnm, sub_lv), subs),
+            spid -> (em1, env2, subs.push((sub_lv, spid))),
+          }
+        }
+      },
+    };
+    cur' = ncur;
+    env2' = nenv;
+    subs' = nsubs;
+  };
+  (fres.cur, fres.env2, fres.subs)
+}
+
+/// Binds record pattern fields [rfs] against scrutinee [scrut] and returns
+/// `(updated_em, updated_env, pushed_sub_pat_pairs)`.
+bind_record_pat_fields(
+  ro: LowerRo,
+  em: Emit,
+  e: Map(Utf8String, LowerVal),
+  scrut: LowerVal,
+  rfs: [PatField],
+) -> (Emit, Map(Utf8String, LowerVal), [(LowerVal, PatId)]) {
+  pv_opt = match scrut { #tagged(_tv, pv, _) -> pv, #boxed(pv, _) -> pv, #val(pv, _) -> pv, _ -> -1 };
+  fres = loop k {
+    initial .cur = em;
+    initial .env2 = e;
+    initial .subs: [(LowerVal, PatId)] = [];
+    while k < rfs.len;
+    (ncur, nenv, nsubs) = match rfs[k] {
+      #outOfBounds -> (cur, env2, subs),
+      pf -> {
+        (em1, sub_lv) = if pv_opt >= 0 {
+          (b1, wk) = irb_load_i64(cur.b, pv_opt, k * 8);
+          (Emit(b: b1, exts: cur.exts), #val(wk, #any))
+        } else { (cur, #val(0, #any)) };
+        match pf.pat {
+          #none -> (em1, env2.set(interner_resolve_or_empty(ro.it, pf.name), sub_lv), subs),
+          spid -> (em1, env2, subs.push((sub_lv, spid))),
+        }
+      },
+    };
+    cur' = ncur;
+    env2' = nenv;
+    subs' = nsubs;
+  };
+  (fres.cur, fres.env2, fres.subs)
+}

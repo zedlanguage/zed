@@ -1,0 +1,500 @@
+//! Perceus RC `dup`/`drop` instruction emitter, critical-edge splitter, and SSA remapper for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Consumes [RcAnalysis] from [stage1_driver.rc_pass] and produces a validated
+//! `IrFunc` with exact deterministic Perceus RC calls and `rc == 1` ownership transfer.
+
+import bytes_util.{gi, si};
+
+import ir.{
+  IR_BLOCK_PARAM,
+  IR_BR_IF,
+  IR_CALL,
+  IR_CALL_INDIRECT,
+  IR_CALL_WORD,
+  IR_JMP,
+  IR_LOAD_I64,
+  IR_PARAM,
+  IR_RET,
+  IR_RET_WORD,
+  IR_RODATA_ADDR,
+  IR_SELECT,
+  IR_STORE_I64,
+  IR_TAIL_CALL,
+  IR_TAIL_CALL_INDIRECT,
+  IR_WORD_HI,
+  IrFunc,
+  TY_I64,
+};
+
+import stage1_driver.ir_build.{
+  IrBuilder,
+  irb_close_block,
+  irb_const_i64,
+  irb_emit,
+  irb_finish,
+  irb_emit_jmp_placeholder,
+  irb_patch_jmp_phi,
+  irb_new,
+  irb_open_block,
+  irb_push_call_args,
+};
+
+import stage1_driver.lower_frames.{ExtPool, ext_pool_intern};
+
+import stage1_driver.rc_meta.{
+  RC_NONE,
+  RC_PTR,
+  RC_TAG_EQ,
+  RC_TAG_IN,
+  RC_TAG_NOTIN,
+  RC_TAG_NZ,
+  RC_TAG_ZERO,
+  s1_tagged_mode_enc,
+};
+
+import stage1_driver.rc_pass.{RcAnalysis, rc_analyze_fn};
+
+import stage1_driver.rc_pass_live.{
+  br_if_edge_drops,
+  plan_blk_map,
+  set_diff_list,
+  compute_block_live_after,
+  inst_rc_operands,
+};
+
+import stage1_driver.rodata.{RodataPool};
+
+import stage1_driver.types.{ModuleEnv};
+
+/// Returns a typed empty `Set(int)`.
+local empty_iset() -> Set(int) = Set();
+
+/// Mutable rewrite state threaded while emitting Perceus-instrumented Low-ZIR blocks.
+struct RcEmitSt { nb: IrBuilder, exts: ExtPool, vmap: [int] }
+
+/// Emits one `s1_rc_dup*` or `s1_rc_drop*` runtime call for old RC vreg [u] (using mapped vregs).
+local emit_rc_op(fn_cnt: int, st: RcEmitSt, an: RcAnalysis, u: int, is_dup: bool) -> RcEmitSt {
+  k = gi(an.vrc, u, 0);
+  if k == RC_NONE { st } else {
+    nu = gi(st.vmap, u, -1);
+    if nu < 0 { st } else if k == RC_PTR {
+      cname = if is_dup then "s1_rc_dup" else "s1_rc_drop";
+      (ex2, sym) = ext_pool_intern(st.exts, fn_cnt, cname);
+      (b1, cs, cl) = irb_push_call_args(st.nb, [nu]);
+      (b2, _) = irb_emit(b1, IR_CALL, TY_I64, sym, cs, cl, 0, 0);
+      st with { nb = b2, exts = ex2 }
+    } else {
+      nt = gi(st.vmap, gi(an.vtag, u, -1), -1);
+      if nt < 0 { st } else if k == RC_TAG_IN || k == RC_TAG_NOTIN {
+        cname = if is_dup then "s1_rc_dup_taglist" else "s1_rc_drop_taglist";
+        (ex2, sym) = ext_pool_intern(st.exts, fn_cnt, cname);
+        (b1, tbl_v) = irb_emit(st.nb, IR_RODATA_ADDR, TY_I64, 0, 0, 0, gi(an.vaux, u, 0), 0);
+        (b2, neg_v) = irb_const_i64(b1, if k == RC_TAG_NOTIN then 1 else 0);
+        (b3, cs, cl) = irb_push_call_args(b2, [nt, nu, tbl_v, neg_v]);
+        (b4, _) = irb_emit(b3, IR_CALL, TY_I64, sym, cs, cl, 0, 0);
+        st with { nb = b4, exts = ex2 }
+      } else {
+        cname = if is_dup then "s1_rc_dup_tagged" else "s1_rc_drop_tagged";
+        (ex2, sym) = ext_pool_intern(st.exts, fn_cnt, cname);
+        (b1, mv) = irb_const_i64(st.nb, s1_tagged_mode_enc(k, gi(an.vaux, u, 0)));
+        (b2, cs, cl) = irb_push_call_args(b1, [nt, nu, mv]);
+        (b3, _) = irb_emit(b2, IR_CALL, TY_I64, sym, cs, cl, 0, 0);
+        st with { nb = b3, exts = ex2 }
+      }
+    }
+  }
+}
+
+/// Emits `cnt` copies of `s1_rc_dup*` for old vreg [u].
+local emit_rc_dup_n(fn_cnt: int, st: RcEmitSt, an: RcAnalysis, u: int, cnt: int) -> RcEmitSt = loop k {
+  initial .cur = st;
+  while k < cnt;
+  cur' = emit_rc_op(fn_cnt, cur, an, u, true);
+}.cur;
+
+/// Emits `s1_rc_drop*` for every old vreg in [vs].
+local emit_rc_drop_list(fn_cnt: int, st: RcEmitSt, an: RcAnalysis, vs: [int]) -> RcEmitSt = loop k {
+  initial .cur = st;
+  while k < vs.len;
+  cur' = emit_rc_op(fn_cnt, cur, an, gi(vs, k, -1), false);
+}.cur;
+
+/// Emits required `dup`s for owned operand list [ow] given post-instruction live set [la].
+local emit_owned_dups(fn_cnt: int, st: RcEmitSt, an: RcAnalysis, ow: [int], la: Set(int)) -> (
+  RcEmitSt,
+  Set(int),
+) {
+  cnts = loop k {
+    initial .m: Map(int, int) = Map();
+    initial .ord: [int] = [];
+    while k < ow.len;
+    u = gi(ow, k, -1);
+    prev = m.get(u) else #notFound -> 0;
+    if prev == 0 {
+      ord' = ord.push(u);
+    };
+    m' = m.set(u, prev + 1);
+  };
+  st2 = loop k {
+    initial .cur = st;
+    while k < cnts.ord.len;
+    u = gi(cnts.ord, k, -1);
+    c = cnts.m.get(u) else #notFound -> 0;
+    ndup = if la.contains(u) then c else c - 1;
+    if ndup > 0 {
+      cur' = emit_rc_dup_n(fn_cnt, cur, an, u, ndup);
+    };
+  }.cur;
+  own_set = loop k {
+    initial .s: Set(int) = Set();
+    while k < cnts.ord.len;
+    s' = s.insert(gi(cnts.ord, k, -1));
+  }.s;
+  (st2, own_set)
+}
+
+/// Emits `drop`s for dead borrowed operands in [br] not already consumed in [own_set] and not in [la].
+local emit_dead_borrowed_drops(
+  fn_cnt: int,
+  st: RcEmitSt,
+  an: RcAnalysis,
+  br: [int],
+  own_set: Set(int),
+  la: Set(int),
+) -> RcEmitSt = loop k {
+  initial .cur = st;
+  initial .seen: Set(int) = empty_iset();
+  while k < br.len;
+  u = gi(br, k, -1);
+  if !own_set.contains(u) && !la.contains(u) && !seen.contains(u) {
+    seen' = seen.insert(u);
+    cur' = emit_rc_op(fn_cnt, cur, an, u, false);
+  };
+}.cur;
+
+/// Upgrades `s1_box_pair(a, b)` calls to exact `s1_box_pair_rc` or `s1_box_pair_taglist` using `an.vrc`.
+local emit_upgraded_box_pair(
+  fn_cnt: int,
+  st: RcEmitSt,
+  an: RcAnalysis,
+  idx: int,
+  oa: int,
+  ob: int,
+) -> RcEmitSt {
+  ma = gi(st.vmap, oa, oa);
+  mb = gi(st.vmap, ob, ob);
+  ka = gi(an.vrc, oa, 0);
+  kb = gi(an.vrc, ob, 0);
+  same_tag = gi(an.vtag, ob, -1) == oa;
+  if same_tag && (kb == RC_TAG_IN || kb == RC_TAG_NOTIN) {
+    (ex2, sym) = ext_pool_intern(st.exts, fn_cnt, "s1_box_pair_taglist");
+    (b1, tbl_v) = irb_emit(st.nb, IR_RODATA_ADDR, TY_I64, 0, 0, 0, gi(an.vaux, ob, 0), 0);
+    (b2, neg_v) = irb_const_i64(b1, if kb == RC_TAG_NOTIN then 1 else 0);
+    (b3, cs, cl) = irb_push_call_args(b2, [ma, mb, tbl_v, neg_v]);
+    (b4, nv) = irb_emit(b3, IR_CALL, TY_I64, sym, cs, cl, 0, 0);
+    st with { nb = b4, exts = ex2, vmap = si(st.vmap, idx, nv) }
+  } else {
+    enc = if same_tag && kb == RC_TAG_ZERO { 4 } else if same_tag && kb == RC_TAG_NZ { 5 } else if same_tag
+      && kb == RC_TAG_EQ { 6 + gi(an.vaux, ob, 0) * 16 } else {
+      (if ka == RC_PTR then 1 else 0) + (if kb == RC_PTR then 2 else 0)
+    };
+    (ex2, sym) = ext_pool_intern(st.exts, fn_cnt, "s1_box_pair_rc");
+    (b1, ev) = irb_const_i64(st.nb, enc);
+    (b2, cs, cl) = irb_push_call_args(b1, [ma, mb, ev]);
+    (b3, nv) = irb_emit(b2, IR_CALL, TY_I64, sym, cs, cl, 0, 0);
+    st with { nb = b3, exts = ex2, vmap = si(st.vmap, idx, nv) }
+  }
+}
+
+/// Clones one non-terminator instruction [idx] from [b] into `st.nb` with remapped operands.
+local clone_inst(b: IrBuilder, an: RcAnalysis, fn_cnt: int, st: RcEmitSt, idx: int) -> RcEmitSt {
+  op = gi(b.ops, idx, 0);
+  ty = gi(b.types, idx, TY_I64);
+  u0 = gi(b.a0, idx, 0);
+  u1 = gi(b.a1, idx, 0);
+  u2 = gi(b.a2, idx, 0);
+  im = gi(b.imm, idx, 0);
+  sec = gi(b.secret, idx, 0);
+  if op == IR_CALL
+    && u0 >= fn_cnt
+    && u2 == 2
+    && (st.exts.names[u0 - fn_cnt] else #outOfBounds -> "") == "s1_box_pair" {
+    emit_upgraded_box_pair(fn_cnt, st, an, idx, gi(b.call_args, u1, 0), gi(b.call_args, u1 + 1, 0))
+  } else if op == IR_CALL || op == IR_CALL_WORD || op == IR_CALL_INDIRECT {
+    args = loop k {
+      initial .out: [int] = [];
+      while k < u2;
+      out' = out.push(gi(st.vmap, gi(b.call_args, u1 + k, 0), 0));
+    }.out;
+    (b1, cs, cl) = irb_push_call_args(st.nb, args);
+    m0 = if op == IR_CALL_INDIRECT then gi(st.vmap, u0, 0) else u0;
+    (b2, nv) = irb_emit(b1, op, ty, m0, cs, cl, im, sec);
+    st with { nb = b2, vmap = si(st.vmap, idx, nv) }
+  } else {
+    m0 = if op == IR_CONST_I64
+      || op == IR_PARAM
+      || op == IR_BLOCK_PARAM
+      || op == IR_RODATA_ADDR
+      || op == 1
+      || op == 33
+      || op == 35
+      || op == 36 { u0 } else { gi(st.vmap, u0, u0) };
+    m1 = if op >= 4 && op <= 11 || op >= 13 && op <= 21 || op == 23 || op == 26 || op == IR_STORE_I64 {
+      gi(st.vmap, u1, u1)
+    } else { u1 };
+    m2 = if op == IR_SELECT || op == 26 { gi(st.vmap, u2, u2) } else { u2 };
+    (b1, nv) = irb_emit(st.nb, op, ty, m0, m1, m2, im, sec);
+    st with { nb = b1, vmap = si(st.vmap, idx, nv) }
+  }
+}
+
+/// Constant `IR_CONST_I64` opcode (`0`) for operand remap guard.
+local IR_CONST_I64 = 0;
+
+/// Emits one inline critical-edge trampoline block dropping [drops] and jumping to [new_tgt].
+local emit_inline_tramp(fn_cnt: int, st: RcEmitSt, an: RcAnalysis, new_tgt: int, drops: [int]) -> RcEmitSt {
+  (nb1, _tid) = irb_open_block(st.nb);
+  s2 = emit_rc_drop_list(fn_cnt, st with { nb = nb1 }, an, drops);
+  (nb2, jidx) = irb_emit_jmp_placeholder(s2.nb);
+  s2 with { nb = irb_patch_jmp_phi(nb2, jidx, new_tgt, [], []) }
+}
+
+/// Emits an `IR_JMP` terminator with phi operand dups and dead-value drops.
+local emit_jmp_term(
+  b: IrBuilder,
+  an: RcAnalysis,
+  fn_cnt: int,
+  blk_map: [int],
+  all_rc: [int],
+  st: RcEmitSt,
+  blk: int,
+  ti: int,
+  alive_before: Set(int),
+) -> RcEmitSt {
+  tgt = gi(b.a0, ti, 0);
+  ps = gi(b.a1, ti, 0);
+  pl = gi(b.a2, ti, 0);
+  tgt_keep = an.live_out[blk] else #outOfBounds -> empty_iset();
+  ow = loop k {
+    initial .out: [int] = [];
+    while k < pl;
+    d = gi(b.phi_dsts, ps + k, -1);
+    s = gi(b.phi_srcs, ps + k, -1);
+    if d >= 0 && gi(an.vrc, d, 0) != RC_NONE && s >= 0 && gi(an.vrc, s, 0) != RC_NONE {
+      out' = out.push(s);
+    };
+  }.out;
+  (st1, _own_s) = emit_owned_dups(fn_cnt, st, an, ow, tgt_keep);
+  keep_all = loop k {
+    initial .s: Set(int) = tgt_keep;
+    while k < ow.len;
+    s' = s.insert(gi(ow, k, -1));
+  }.s;
+  st2 = emit_rc_drop_list(fn_cnt, st1, an, set_diff_list(alive_before, keep_all, all_rc));
+  ph = loop k {
+    initial .ds: [int] = [];
+    initial .ss: [int] = [];
+    while k < pl;
+    ds' = ds.push(gi(b.phi_dsts, ps + k, 0));
+    ss' = ss.push(gi(st2.vmap, gi(b.phi_srcs, ps + k, 0), 0));
+  };
+  (b0, jidx) = irb_emit_jmp_placeholder(st2.nb);
+  st2 with { nb = irb_patch_jmp_phi(b0, jidx, gi(blk_map, tgt, tgt), ph.ds, ph.ss) }
+}
+
+/// Emits terminator [ti] of block [blk] with Perceus dups/drops and inline RPO trampolines.
+local emit_terminator(
+  b: IrBuilder,
+  an: RcAnalysis,
+  fn_cnt: int,
+  blk_map: [int],
+  all_rc: [int],
+  st: RcEmitSt,
+  blk: int,
+  ti: int,
+  alive_before: Set(int),
+) -> RcEmitSt {
+  op = gi(b.ops, ti, 0);
+  if op == IR_RET {
+    rv = gi(b.a0, ti, 0);
+    keep = if rv >= 0 && gi(an.vrc, rv, 0) != RC_NONE then empty_iset().insert(rv) else empty_iset();
+    st1 = emit_rc_drop_list(fn_cnt, st, an, set_diff_list(alive_before, keep, all_rc));
+    (b1, nv) = irb_emit(st1.nb, IR_RET, TY_I64, gi(st1.vmap, rv, rv), 0, 0, 0, 0);
+    st1 with { nb = irb_close_block(b1), vmap = si(st1.vmap, ti, nv) }
+  } else if op == IR_RET_WORD {
+    lo = gi(b.a0, ti, 0);
+    hi = gi(b.a1, ti, 0);
+    keep = if hi >= 0 && gi(an.vrc, hi, 0) != RC_NONE then empty_iset().insert(hi) else empty_iset();
+    st1 = emit_rc_drop_list(fn_cnt, st, an, set_diff_list(alive_before, keep, all_rc));
+    (b1, nv) = irb_emit(st1.nb, IR_RET_WORD, TY_I64, gi(st1.vmap, lo, lo), gi(st1.vmap, hi, hi), 0, 0, 0);
+    st1 with { nb = irb_close_block(b1), vmap = si(st1.vmap, ti, nv) }
+  } else if op == IR_TAIL_CALL || op == IR_TAIL_CALL_INDIRECT {
+    cs = gi(b.a1, ti, 0);
+    cl = gi(b.a2, ti, 0);
+    ow = loop k {
+      initial .out: [int] = [];
+      while k < cl;
+      u = gi(b.call_args, cs + k, -1);
+      if u >= 0 && gi(an.vrc, u, 0) != RC_NONE {
+        out' = out.push(u);
+      };
+    }.out;
+    (st1, own_s) = emit_owned_dups(fn_cnt, st, an, ow, empty_iset());
+    st2 = emit_rc_drop_list(fn_cnt, st1, an, set_diff_list(alive_before, own_s, all_rc));
+    args = loop k {
+      initial .out: [int] = [];
+      while k < cl;
+      out' = out.push(gi(st2.vmap, gi(b.call_args, cs + k, 0), 0));
+    }.out;
+    (b1, ncs, ncl) = irb_push_call_args(st2.nb, args);
+    m0 = if op == IR_TAIL_CALL_INDIRECT then gi(st2.vmap, gi(b.a0, ti, 0), 0) else gi(b.a0, ti, 0);
+    (b2, nv) = irb_emit(b1, op, TY_I64, m0, ncs, ncl, 0, 0);
+    st2 with { nb = irb_close_block(b2), vmap = si(st2.vmap, ti, nv) }
+  } else if op == IR_JMP {
+    emit_jmp_term(b, an, fn_cnt, blk_map, all_rc, st, blk, ti, alive_before)
+  } else if op == IR_BR_IF {
+    cond = gi(b.a0, ti, 0);
+    t1 = gi(b.a1, ti, 0);
+    t2 = gi(b.a2, ti, 0);
+    (l_any, dead1, dead2) = br_if_edge_drops(an, all_rc, t1, t2);
+    st1 = emit_rc_drop_list(fn_cnt, st, an, set_diff_list(alive_before, l_any, all_rc));
+    need1 = dead1.len > 0 && gi(an.pred_cnt, t1, 0) > 1;
+    need2 = dead2.len > 0 && gi(an.pred_cnt, t2, 0) > 1;
+    cur_bid = gi(blk_map, blk, blk);
+    nt1 = if need1 then cur_bid + 1 else gi(blk_map, t1, t1);
+    nt2 = if need2 then cur_bid + (if need1 then 2 else 1) else gi(blk_map, t2, t2);
+    (b1, nv) = irb_emit(st1.nb, IR_BR_IF, TY_I64, gi(st1.vmap, cond, cond), nt1, nt2, 0, 0);
+    st2 = st1 with { nb = irb_close_block(b1), vmap = si(st1.vmap, ti, nv) };
+    st3 = if need1 then emit_inline_tramp(fn_cnt, st2, an, gi(blk_map, t1, t1), dead1) else st2;
+    if need2 then emit_inline_tramp(fn_cnt, st3, an, gi(blk_map, t2, t2), dead2) else st3
+  } else {
+    st1 = clone_inst(b, an, fn_cnt, st, ti);
+    st1 with { nb = irb_close_block(st1.nb) }
+  }
+}
+
+/// Emits one complete basic block [blk] with exact Perceus `dup`/`drop` instrumentation.
+local emit_rc_block(
+  b: IrBuilder,
+  an: RcAnalysis,
+  fn_cnt: int,
+  blk_map: [int],
+  all_rc: [int],
+  st0: RcEmitSt,
+  blk: int,
+) -> RcEmitSt {
+  st = if blk == 0 { st0 } else {
+    (nb1, _bid) = irb_open_block(st0.nb);
+    st0 with { nb = nb1 }
+  };
+  bs = gi(b.block_start, blk, 0);
+  bl = gi(b.block_len, blk, 0);
+  if bl == 0 { st with { nb = irb_close_block(st.nb) } } else {
+    la_arr = compute_block_live_after(b, an, blk);
+    hdr = loop j {
+      initial .cur = st;
+      initial .dead_hdr: [int] = [];
+      initial .cnt = 0;
+      initial done = false;
+      while j < bl && !done;
+      idx = bs + j;
+      op = gi(b.ops, idx, 0);
+      if op == IR_PARAM || op == IR_BLOCK_PARAM {
+        cur' = clone_inst(b, an, fn_cnt, cur, idx);
+        la = la_arr[j] else #outOfBounds -> empty_iset();
+        if gi(an.vrc, idx, 0) != RC_NONE && !la.contains(idx) {
+          dead_hdr' = dead_hdr.push(idx);
+        };
+        cnt' = cnt + 1;
+      } else {
+        done' = true;
+      };
+    };
+    hdr_end = hdr.cnt;
+    sbr = gi(an.single_br_pred, blk, -1);
+    st_e = if sbr >= 0 {
+      pout = an.live_out[sbr] else #outOfBounds -> empty_iset();
+      cin = an.live_in[blk] else #outOfBounds -> empty_iset();
+      emit_rc_drop_list(fn_cnt, hdr.cur, an, set_diff_list(pout, cin, all_rc))
+    } else { hdr.cur };
+    st_h = emit_rc_drop_list(fn_cnt, st_e, an, hdr.dead_hdr);
+    body = loop {
+      initial .j = hdr_end;
+      initial .cur = st_h;
+      while j < bl - 1;
+      idx = bs + j;
+      op = gi(b.ops, idx, 0);
+      is_cw_pair = op == IR_CALL_WORD && j + 1 < bl - 1 && gi(b.ops, idx + 1, 0) == IR_WORD_HI;
+      la = la_arr[if is_cw_pair then j + 1 else j] else #outOfBounds -> empty_iset();
+      (ow, br) = inst_rc_operands(b, an, fn_cnt, cur.exts, idx);
+      (s1, own_s) = emit_owned_dups(fn_cnt, cur, an, ow, la);
+      s2 = clone_inst(b, an, fn_cnt, s1, idx);
+      s3 = if is_cw_pair then clone_inst(b, an, fn_cnt, s2, idx + 1) else s2;
+      def_v = if is_cw_pair then idx + 1 else idx;
+      s4 = if (op == IR_LOAD_I64 || op == IR_SELECT) && gi(an.vrc, def_v, 0) != RC_NONE {
+        if la.contains(def_v) then emit_rc_op(fn_cnt, s3, an, def_v, true) else s3
+      } else if gi(an.vrc, def_v, 0) != RC_NONE && !la.contains(def_v) {
+        emit_rc_op(fn_cnt, s3, an, def_v, false)
+      } else { s3 };
+      cur' = emit_dead_borrowed_drops(fn_cnt, s4, an, br, own_s, la);
+      j' = j + (if is_cw_pair then 2 else 1);
+    };
+    ti = bs + bl - 1;
+    alive_pre_t = if bl >= 2 then (la_arr[bl - 2] else #outOfBounds -> empty_iset()) else (an.live_in[blk]
+      else #outOfBounds -> empty_iset());
+    emit_terminator(b, an, fn_cnt, blk_map, all_rc, body.cur, blk, ti, alive_pre_t)
+  }
+}
+
+/// Runs the full Perceus RC pass on lowered [b0] and returns `(irf, updated_exts, updated_rd)`.
+///
+/// Pure-scalar and `@cryptosafe` functions bypass instrumentation with zero overhead.
+///
+/// ## Params
+/// - [b0]: Completed [IrBuilder] from function or closure lowering.
+/// - [mod_env]: Active module environment.
+/// - [exts]: External runtime symbol pool.
+/// - [rd]: Active [RodataPool].
+///
+/// ## Returns
+/// Triple `(perceus_ir_func, updated_exts, updated_rodata)`.
+rc_finish_fn(b0: IrBuilder, mod_env: ModuleEnv, exts: ExtPool, rd: RodataPool) -> (
+  IrFunc,
+  ExtPool,
+  RodataPool,
+) {
+  if b0.cryptosafe { (irb_finish(b0), exts, rd) } else {
+    (b, rd1, an) = rc_analyze_fn(b0, mod_env, exts, rd);
+    if !an.has_rc { (irb_finish(b), exts, rd1) } else {
+      fn_cnt = mod_env.fns.len;
+      orig_nb = b.block_start.len;
+      all_rc = loop v {
+        initial .out: [int] = [];
+        while v < b.ops.len;
+        if gi(an.vrc, v, 0) != RC_NONE {
+          out' = out.push(v);
+        };
+      }.out;
+      vmap0 = loop v {
+        initial .m: [int] = [];
+        while v < b.ops.len;
+        m' = m.push(-1);
+      }.m;
+      blk_map = plan_blk_map(b, an, all_rc);
+      st_blks = loop blk {
+        initial .cur = RcEmitSt(nb: irb_new(false), exts:, vmap: vmap0);
+        while blk < orig_nb;
+        cur' = emit_rc_block(b, an, fn_cnt, blk_map, all_rc, cur, blk);
+      }.cur;
+      remapped_pd = loop k {
+        initial .out: [int] = [];
+        while k < st_blks.nb.phi_dsts.len;
+        old_d = gi(st_blks.nb.phi_dsts, k, 0);
+        out' = out.push(gi(st_blks.vmap, old_d, old_d));
+      }.out;
+      nb_fin = st_blks.nb with { phi_dsts = remapped_pd };
+      (irb_finish(nb_fin), st_blks.exts, rd1)
+    }
+  }
+}

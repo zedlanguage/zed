@@ -1,0 +1,256 @@
+//! Perceus RC-aware lowering helpers for heap allocation, tagged pair boxing, typed field loads, and
+//! parameter/result RC marking in `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Keeps existing 500-LOC lowering modules compact while supplying exact
+//! `S1_KIND_BOX`, `S1_KIND_BOX_BIG`, and `S1_KIND_PAIR` metadata to `rt_shim.c` and `rc_pass`.
+
+import bytes_util.{gi};
+
+import inst.{CC_E};
+
+import ir.{IR_CALL, IR_CMP, TY_I64};
+
+import stage1_driver.ir_build.{
+  IrBuilder,
+  irb_block_param,
+  irb_const_i64,
+  irb_emit,
+  irb_emit_br_placeholder,
+  irb_emit_jmp_placeholder,
+  irb_load_i64,
+  irb_open_block,
+  irb_patch_br_else,
+  irb_patch_jmp_phi,
+  irb_push_call_args,
+  irb_store_i64,
+};
+
+import stage1_driver.ir_build_ext.{irb_emit_rc_table_addr, irb_mark_rc, irb_mark_rc_tagged};
+
+import stage1_driver.lower_frames.{Emit, LowerVal, ext_pool_intern};
+
+import stage1_driver.rc_meta.{
+  RC_NONE,
+  RC_PTR,
+  RC_TAG_IN,
+  RC_TAG_NOTIN,
+  RC_TAG_ZERO,
+  TaggedRcInfo,
+  s1_box_big_bitmap,
+  s1_box_mask48,
+  s1_pair_enc_from_tagged,
+  s1_tagged_rc_info,
+  s1_type_word_is_rc,
+};
+
+import stage1_driver.s1_types.{S1Type, s1_union_merge};
+
+import stage1_driver.types.{ModuleEnv};
+
+/// Local helper emitting a 1-word runtime C call returning `TY_I64`.
+local rc_rt_call(fn_cnt: int, em: Emit, cname: Utf8String, args: [int]) -> (Emit, int) {
+  (ex2, sym) = ext_pool_intern(em.exts, fn_cnt, cname);
+  (b1, cs, cl) = irb_push_call_args(em.b, args);
+  (b2, res) = irb_emit(b1, IR_CALL, TY_I64, sym, cs, cl, 0, 0);
+  (Emit(b: b2, exts: ex2), res)
+}
+
+/// Allocates a Perceus-typed heap box (`s1_box_alloc` for `<= 48` words, `s1_box_alloc_big` for `> 48`) with
+/// exact child RC pointer flags [rc_flags], and initializes all slots from [words].
+///
+/// ## Params
+/// - [fn_cnt]: Total user function count (symbol index base for runtime externs).
+/// - [em]: Active [Emit] state.
+/// - [words]: Ordered 64-bit word vregs to store at `k * 8`.
+/// - [rc_flags]: Per-word boolean flags (`true` iff slot `k` holds an RC pointer).
+///
+/// ## Returns
+/// Pair `(updated_emit, box_ptr_vreg)`.
+emit_alloc_words_rc(fn_cnt: int, em: Emit, words: [int], rc_flags: [bool]) -> (Emit, int) {
+  n = words.len;
+  nw_i = if n > 0 then n else 1;
+  (em1, ptr) = if nw_i <= 48 {
+    (b0, nw) = irb_const_i64(em.b, nw_i);
+    (b1, mv) = irb_const_i64(b0, s1_box_mask48(rc_flags));
+    rc_rt_call(fn_cnt, Emit(b: b1, exts: em.exts), "s1_box_alloc", [nw, mv])
+  } else {
+    (b0, nw) = irb_const_i64(em.b, nw_i);
+    (b1, bm_ptr) = irb_emit_rc_table_addr(b0, s1_box_big_bitmap(rc_flags));
+    rc_rt_call(fn_cnt, Emit(b: b1, exts: em.exts), "s1_box_alloc_big", [nw, bm_ptr])
+  };
+  b_done = loop k {
+    initial .cur = em1.b;
+    while k < n;
+    cur' = irb_store_i64(cur, ptr, gi(words, k, 0), k * 8);
+  }.cur;
+  (Emit(b: b_done, exts: em1.exts), ptr)
+}
+
+/// Allocates a temporary raw zero-child word buffer (`s1_heap_alloc(n * 8)`) storing [words] at `k * 8`.
+///
+/// Used by `finish_array_lit` right before `s1_arr_from_words_rc`, which moves the stored elements into the
+/// persistent array and drops the temporary buffer.
+///
+/// ## Params
+/// - [fn_cnt]: Total user function count.
+/// - [em]: Active [Emit] state.
+/// - [words]: Ordered element word vregs.
+///
+/// ## Returns
+/// Pair `(updated_emit, temp_buf_ptr_vreg)`.
+emit_temp_words_buf(fn_cnt: int, em: Emit, words: [int]) -> (Emit, int) {
+  n = words.len;
+  (b0, nb) = irb_const_i64(em.b, if n > 0 then n * 8 else 8);
+  (em1, buf) = rc_rt_call(fn_cnt, Emit(b: b0, exts: em.exts), "s1_heap_alloc", [nb]);
+  b_done = loop k {
+    initial .cur = em1.b;
+    while k < n;
+    cur' = irb_store_i64(cur, buf, gi(words, k, 0), k * 8);
+  }.cur;
+  (Emit(b: b_done, exts: em1.exts), buf)
+}
+
+/// Boxes an unboxed 2-word `#tagged(tv, pv, ty)` into a Perceus-typed `S1_KIND_PAIR` heap object.
+///
+/// ## Params
+/// - [mod_env]: Active module environment.
+/// - [em]: Active [Emit] state.
+/// - [tv]: Tag word vreg.
+/// - [pv]: Payload word vreg.
+/// - [ty]: Static tagged union [S1Type].
+///
+/// ## Returns
+/// Pair `(updated_emit, pair_ptr_vreg)`.
+emit_box_pair_for_ty(mod_env: ModuleEnv, em: Emit, tv: int, pv: int, ty: S1Type) -> (Emit, int) {
+  fn_cnt = mod_env.fns.len;
+  info = s1_tagged_rc_info(mod_env, ty);
+  if info.kind == RC_TAG_IN || info.kind == RC_TAG_NOTIN {
+    (b1, tbl_v) = irb_emit_rc_table_addr(em.b, info.tag_list);
+    (b2, neg_v) = irb_const_i64(b1, if info.kind == RC_TAG_NOTIN then 1 else 0);
+    rc_rt_call(fn_cnt, Emit(b: b2, exts: em.exts), "s1_box_pair_taglist", [tv, pv, tbl_v, neg_v])
+  } else {
+    (b1, enc_v) = irb_const_i64(em.b, s1_pair_enc_from_tagged(info));
+    rc_rt_call(fn_cnt, Emit(b: b1, exts: em.exts), "s1_box_pair_rc", [tv, pv, enc_v])
+  }
+}
+
+/// Loads a single 64-bit word at `[ptr + off]` and marks it `RC_PTR` when [ty] is a boxed RC word.
+///
+/// ## Params
+/// - [mod_env]: Active module environment.
+/// - [b]: Active [IrBuilder].
+/// - [ptr]: Base heap pointer vreg.
+/// - [off]: Byte offset (`slot * 8`).
+/// - [ty]: Static [S1Type] of the loaded word.
+///
+/// ## Returns
+/// Pair `(updated_builder, loaded_word_vreg)`.
+emit_load_typed_word(mod_env: ModuleEnv, b: IrBuilder, ptr: int, off: int, ty: S1Type) -> (IrBuilder, int) {
+  (b1, wv) = irb_load_i64(b, ptr, off);
+  b2 = if s1_type_word_is_rc(mod_env, ty) then irb_mark_rc(b1, wv, RC_PTR) else b1;
+  (b2, wv)
+}
+
+/// Loads a boxed 2-word tagged pair `(tag, pay)` from `[ptr + 0]` and `[ptr + 8]` and marks `pay` with its
+/// exact [TaggedRcInfo] for [ty].
+///
+/// ## Params
+/// - [mod_env]: Active module environment.
+/// - [b]: Active [IrBuilder].
+/// - [ptr]: Heap `S1_KIND_PAIR` pointer vreg.
+/// - [ty]: Static tagged union [S1Type].
+///
+/// ## Returns
+/// Triple `(updated_builder, tag_vreg, pay_vreg)`.
+emit_load_tagged_pair(mod_env: ModuleEnv, b: IrBuilder, ptr: int, ty: S1Type) -> (IrBuilder, int, int) {
+  (b1, tv) = irb_load_i64(b, ptr, 0);
+  (b2, pv) = irb_load_i64(b1, ptr, 8);
+  info = s1_tagged_rc_info(mod_env, ty);
+  b3 = if info.kind != RC_NONE then irb_mark_rc_tagged(b2, pv, tv, info) else b2;
+  (b3, tv, pv)
+}
+
+/// Marks a single-word SSA vreg [v] (`IR_PARAM`, `IR_CALL_INDIRECT`, polymorphic container get) as `RC_PTR`
+/// when [ty] is an RC word.
+///
+/// ## Params
+/// - [mod_env]: Active module environment.
+/// - [b]: Active [IrBuilder].
+/// - [v]: SSA vreg ID.
+/// - [ty]: Static [S1Type].
+///
+/// ## Returns
+/// Updated [IrBuilder].
+emit_mark_word_ty(mod_env: ModuleEnv, b: IrBuilder, v: int, ty: S1Type) -> IrBuilder = if s1_type_word_is_rc(
+  mod_env,
+  ty,
+) then irb_mark_rc(b, v, RC_PTR) else b;
+
+/// Marks the payload vreg [pv] of an unboxed `#tagged(tv, pv, ty)` with its exact [TaggedRcInfo].
+///
+/// ## Params
+/// - [mod_env]: Active module environment.
+/// - [b]: Active [IrBuilder].
+/// - [tv]: Tag word vreg ID.
+/// - [pv]: Payload word vreg ID.
+/// - [ty]: Static tagged union [S1Type].
+///
+/// ## Returns
+/// Updated [IrBuilder].
+emit_mark_tagged_ty(mod_env: ModuleEnv, b: IrBuilder, tv: int, pv: int, ty: S1Type) -> IrBuilder {
+  info = s1_tagged_rc_info(mod_env, ty);
+  if info.kind != RC_NONE then irb_mark_rc_tagged(b, pv, tv, info) else b
+}
+
+/// Marks every RC-owning SSA vreg inside [lv] (used for `IR_BLOCK_PARAM` merges and loop headers) with its
+/// exact static [S1Type] and same-block tag vreg.
+emit_mark_lower_val(mod_env: ModuleEnv, b: IrBuilder, lv: LowerVal) -> IrBuilder = match lv {
+  #val(v, ty) -> emit_mark_word_ty(mod_env, b, v, ty),
+  #boxed(v, ty) -> emit_mark_word_ty(mod_env, b, v, ty),
+  #arr(v, _et, _n) -> irb_mark_rc(b, v, RC_PTR),
+  #tagged(tv, pv, ty) -> emit_mark_tagged_ty(mod_env, b, tv, pv, ty),
+  #agg(ag) -> loop k {
+    initial .cur = b;
+    while k < ag.slots.len;
+    cur' = emit_mark_word_ty(mod_env, cur, gi(ag.slots, k, 0), ag.slot_types[k] else #outOfBounds -> #any);
+  }.cur,
+  _ -> b,
+};
+
+/// Unwraps a boxed tagged container hit (`tv == 0` -> load inner `(tag, pay)` from boxed `S1_KIND_PAIR*`
+/// [pv], else keep miss `(tv, 0)`) and merges into `(p_tv, p_pv)` with exact RC marking on both [pv] and
+/// `p_pv`.
+unwrap_tagged_container_hit(
+  mod_env: ModuleEnv,
+  em: Emit,
+  tv: int,
+  pv: int,
+  val_ty: S1Type,
+  miss_atom: Utf8String,
+) -> (Emit, LowerVal) {
+  b_pv = irb_mark_rc_tagged(em.b, pv, tv, TaggedRcInfo(kind: RC_TAG_ZERO, aux_tag: 0, tag_list: []));
+  (b0, z) = irb_const_i64(b_pv, 0);
+  (b1, is_hit) = irb_emit(b0, IR_CMP, TY_I64, tv, z, CC_E, 0, 0);
+  hit_blk = b1.block_start.len;
+  (b2, br_i) = irb_emit_br_placeholder(b1, is_hit, hit_blk);
+  (b3, _hb) = irb_open_block(b2);
+  (b5, itv, ipv) = emit_load_tagged_pair(mod_env, b3, pv, val_ty);
+  (b6, j_hit) = irb_emit_jmp_placeholder(b5);
+  miss_blk = b6.block_start.len;
+  b7 = irb_patch_br_else(b6, br_i, miss_blk);
+  (b8, _mb) = irb_open_block(b7);
+  (b9, j_miss) = irb_emit_jmp_placeholder(b8);
+  (b10, jblk) = irb_open_block(b9);
+  (b11, p_tv) = irb_block_param(b10);
+  (b12a, p_pv) = irb_block_param(b11);
+  uty = s1_union_merge(val_ty, #atom(miss_atom));
+  b12 = emit_mark_tagged_ty(mod_env, b12a, p_tv, p_pv, uty);
+  b13 = irb_patch_jmp_phi(
+    irb_patch_jmp_phi(b12, j_hit, jblk, [p_tv, p_pv], [itv, ipv]),
+    j_miss,
+    jblk,
+    [p_tv, p_pv],
+    [tv, z],
+  );
+  (Emit(b: b13, exts: em.exts), #tagged(p_tv, p_pv, uty))
+}

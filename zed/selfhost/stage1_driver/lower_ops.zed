@@ -24,7 +24,7 @@ import stage1_driver.ir_build.{
 
 import stage1_driver.ir_build_ext.{irb_emit_f64_neg};
 
-import stage1_driver.lower_box.{box_val_to_word, emit_rt_call};
+import stage1_driver.lower_box.{box_val_to_word_env, emit_rt_call};
 
 import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
 
@@ -45,7 +45,7 @@ import stage1_driver.lower_util.{
   pop_val,
 };
 
-import stage1_driver.s1_types.{s1_is_bool_compat, s1_is_int_compat, s1_type_is_tagged};
+import stage1_driver.s1_types.{S1Type, s1_is_bool_compat, s1_is_int_compat, s1_type_is_tagged};
 
 import stage1_driver.types.{CompileErr, err_check, err_lower};
 
@@ -239,6 +239,73 @@ local emit_rt_str_cmp(
   _ -> err_check("type mismatch in string comparison"),
 };
 
+/// Returns `true` when [lv] is a composite aggregate, boxed tuple/struct, map, or set value.
+local is_composite_eq_val(lv: LowerVal) -> bool = match lv {
+  #agg(_) -> true,
+  #boxed(_, _) -> true,
+  #val(_, #map(_, _)) -> true,
+  #val(_, #set(_)) -> true,
+  _ -> false,
+};
+
+/// Completes equality/inequality for arrays, tagged unions, and composite boxed/map/set values.
+local step_eq_non_scalar(
+  ro: LowerRo,
+  m: Machine,
+  vs: [LowerVal],
+  cc: int,
+  lhs_lv: LowerVal,
+  rv: LowerVal,
+  lt: S1Type,
+  rt: S1Type,
+  is_ne: bool,
+  is_arr: bool,
+) -> Machine | CompileErr = if is_arr {
+  match lhs_lv {
+    #arr(pl, _, _) -> match rv {
+      #arr(pr, _, _) -> emit_rt_eq_cmp(ro, m, vs, "s1_arr_eq", pl, pr, is_ne),
+      #val(pr, #any) -> emit_rt_eq_cmp(ro, m, vs, "s1_arr_eq", pl, pr, is_ne),
+      _ -> err_check("type mismatch in array equality comparison"),
+    },
+    #val(pl, #any) -> match rv {
+      #arr(pr, _, _) -> emit_rt_eq_cmp(ro, m, vs, "s1_arr_eq", pl, pr, is_ne),
+      _ -> err_check("type mismatch in array equality comparison"),
+    },
+    _ -> err_check("type mismatch in array equality comparison"),
+  }
+} else if s1_type_is_tagged(lt) && s1_type_is_tagged(rt) {
+  match lhs_lv {
+    #tagged(tl, pl, _) -> match rv {
+      #tagged(tr, pr, _) -> {
+        (b1, tc) = irb_emit(m.st.b, IR_CMP, TY_I64, tl, tr, cc, 0, 0);
+        (b2, pc) = irb_emit(b1, IR_CMP, TY_I64, pl, pr, cc, 0, 0);
+        comb = if is_ne then IR_OR else IR_AND;
+        (b3, out) = irb_emit(b2, comb, TY_I64, tc, pc, 0, 0, 0);
+        m with { st = m.st with { b = b3 }, vals = vs.push(#val(out, #bool)) }
+      },
+      _ -> err_check("type mismatch in equality comparison"),
+    },
+    _ -> err_check("type mismatch in equality comparison"),
+  }
+} else {
+  em0 = Emit(b: m.st.b, exts: m.st.exts);
+  match box_val_to_word_env(ro.mod_env, em0, lhs_lv) {
+    #err(e) -> #err(e),
+    (em1, wl) -> match box_val_to_word_env(ro.mod_env, em1, rv) {
+      #err(e) -> #err(e),
+      (em2, wr) -> emit_rt_eq_cmp(
+        ro,
+        m with { st = m.st with { b = em2.b, exts = em2.exts } },
+        vs,
+        "s1_ext_stub2",
+        wl,
+        wr,
+        is_ne,
+      ),
+    },
+  }
+};
+
 /// Completes binary comparison `#binOp` (`==`, `!=`, `<`, `<=`, `>`, `>=`) with strict type checking.
 local step_bin_cmp(
   ro: LowerRo,
@@ -275,64 +342,12 @@ local step_bin_cmp(
     && (match lhs_lv { #tagged(_, _, _) -> true, _ -> false }
       || match rv { #tagged(_, _, _) -> true, _ -> false }) {
     step_tagged_eq(ro, m, vs, lhs_lv, rv, is_ne)
-  } else if is_eq && is_arr {
-    match lhs_lv {
-      #arr(pl, _, _) -> match rv {
-        #arr(pr, _, _) -> emit_rt_eq_cmp(ro, m, vs, "s1_arr_eq", pl, pr, is_ne),
-        #val(pr, #any) -> emit_rt_eq_cmp(ro, m, vs, "s1_arr_eq", pl, pr, is_ne),
-        _ -> err_check("type mismatch in array equality comparison"),
-      },
-      #val(pl, #any) -> match rv {
-        #arr(pr, _, _) -> emit_rt_eq_cmp(ro, m, vs, "s1_arr_eq", pl, pr, is_ne),
-        _ -> err_check("type mismatch in array equality comparison"),
-      },
-      _ -> err_check("type mismatch in array equality comparison"),
-    }
-  } else if is_eq && s1_type_is_tagged(lt) && s1_type_is_tagged(rt) {
-    match lhs_lv {
-      #tagged(tl, pl, _) -> match rv {
-        #tagged(tr, pr, _) -> {
-          (b1, tc) = irb_emit(m.st.b, IR_CMP, TY_I64, tl, tr, cc, 0, 0);
-          (b2, pc) = irb_emit(b1, IR_CMP, TY_I64, pl, pr, cc, 0, 0);
-          comb = if is_ne then IR_OR else IR_AND;
-          (b3, out) = irb_emit(b2, comb, TY_I64, tc, pc, 0, 0, 0);
-          m with { st = m.st with { b = b3 }, vals = vs.push(#val(out, #bool)) }
-        },
-        _ -> err_check("type mismatch in equality comparison"),
-      },
-      _ -> err_check("type mismatch in equality comparison"),
-    }
   } else if is_eq
-    && (match lhs_lv {
-      #agg(_) -> true,
-      #boxed(_, _) -> true,
-      #val(_, #map(_, _)) -> true,
-      #val(_, #set(_)) -> true,
-      _ -> false,
-    }
-      || match rv {
-        #agg(_) -> true,
-        #boxed(_, _) -> true,
-        #val(_, #map(_, _)) -> true,
-        #val(_, #set(_)) -> true,
-        _ -> false,
-      }) {
-    em0 = Emit(b: m.st.b, exts: m.st.exts);
-    match box_val_to_word(ro.mod_env.fns.len, em0, lhs_lv) {
-      #err(e) -> #err(e),
-      (em1, wl) -> match box_val_to_word(ro.mod_env.fns.len, em1, rv) {
-        #err(e) -> #err(e),
-        (em2, wr) -> emit_rt_eq_cmp(
-          ro,
-          m with { st = m.st with { b = em2.b, exts = em2.exts } },
-          vs,
-          "s1_ext_stub2",
-          wl,
-          wr,
-          is_ne,
-        ),
-      },
-    }
+    && (is_arr
+      || s1_type_is_tagged(lt) && s1_type_is_tagged(rt)
+      || is_composite_eq_val(lhs_lv)
+      || is_composite_eq_val(rv)) {
+    step_eq_non_scalar(ro, m, vs, cc, lhs_lv, rv, lt, rt, is_ne, is_arr)
   } else if is_eq && (match lt { #unit -> true, _ -> false } || match rt { #unit -> true, _ -> false }) {
     (b1, out) = irb_const_i64(m.st.b, if is_ne then 0 else 1);
     m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #bool)) }

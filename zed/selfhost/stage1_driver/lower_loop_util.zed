@@ -25,11 +25,15 @@ import stage1_driver.ir_build.{
 
 import stage1_driver.ir_build_ext.{alloc_block_params_like};
 
-import stage1_driver.lower_box.{box_val_to_word, val_type_of};
+import stage1_driver.lower_box.{box_val_to_word_env, val_type_of};
 
 import stage1_driver.lower_frames.{AggVal, Emit, LoopBodyFrame, LoopParts, LowerRo, LowerSt, LowerVal};
 
 import stage1_driver.lower_util.{flatten_lower_val, lookup_loop_val, unflatten_lower_val};
+
+import stage1_driver.rc_lower.{emit_mark_lower_val};
+
+import stage1_driver.types.{ModuleEnv};
 
 import stage1_driver.s1_types.{S1Type};
 
@@ -183,7 +187,7 @@ local build_exposed_loop_agg(ro: LowerRo, em_in: Emit, fr: LoopBodyFrame, final_
     is_pexp = fr.primed_exposed_flags[k] else #outOfBounds -> false;
     if is_exp || is_pexp {
       ty = val_type_of(sh);
-      match box_val_to_word(ro.mod_env.fns.len, cur, lv) {
+      match box_val_to_word_env(ro.mod_env, cur, lv) {
         #err(e) -> {
           err' = #err(e);
         },
@@ -222,6 +226,17 @@ local build_exposed_loop_agg(ro: LowerRo, em_in: Emit, fr: LoopBodyFrame, final_
   }
 }
 
+/// Marks every RC-owning `IR_BLOCK_PARAM` in [vregs] according to loop variable [shapes].
+mark_loop_vregs(mod_env: ModuleEnv, b: IrBuilder, shapes: [LowerVal], vregs: [int]) -> IrBuilder = loop k {
+  initial .cur = b;
+  initial off = 0;
+  while k < shapes.len;
+  sh = shapes[k] else #outOfBounds -> #void;
+  (lv, noff) = unflatten_lower_val(sh, vregs, off);
+  cur' = emit_mark_lower_val(mod_env, cur, lv);
+  off' = noff;
+}.cur;
+
 /// Concatenates two flat vreg arrays [a] and [b] in `O(|b|)`.
 concat_vregs(a: [int], b: [int]) -> [int] = loop j {
   initial .out = a;
@@ -255,9 +270,11 @@ close_loop_exit_block(
     } else { (b_after, -1) };
     (b_ex, exit_blk) = irb_open_block(b_wt);
     (b_ex1a, exit_phis) = alloc_block_params_like(b_ex, fr.hdr_vs);
-    (b_ex1, prev_phis) = if track_prev { alloc_block_params_like(b_ex1a, fr.prev_hdr_vs) } else {
-      (b_ex1a, [])
-    };
+    b_ex1b = mark_loop_vregs(ro.mod_env, b_ex1a, fr.shapes, exit_phis);
+    (b_ex1, prev_phis) = if track_prev {
+      (b_p, pvs) = alloc_block_params_like(b_ex1b, fr.prev_hdr_vs);
+      (mark_loop_vregs(ro.mod_env, b_p, fr.shapes, pvs), pvs)
+    } else { (b_ex1b, []) };
     all_phis = if track_prev then concat_vregs(exit_phis, prev_phis) else exit_phis;
     w_src = if track_prev then concat_vregs(fr.hdr_vs, fr.prev_hdr_vs) else fr.hdr_vs;
     u_src = if track_prev then concat_vregs(next_vs, fr.hdr_vs) else next_vs;

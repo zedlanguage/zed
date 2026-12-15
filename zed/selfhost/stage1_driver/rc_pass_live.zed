@@ -1,0 +1,208 @@
+//! Per-instruction RC operand classification and intra-block backward liveness for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Shared helper for [stage1_driver.rc_pass_emit].
+
+import bytes_util.{gi};
+
+import ir.{
+  IR_BR_IF,
+  IR_CALL,
+  IR_CALL_INDIRECT,
+  IR_CALL_WORD,
+  IR_JMP,
+  IR_LOAD_I64,
+  IR_RET,
+  IR_RET_WORD,
+  IR_SELECT,
+  IR_STORE_I64,
+  IR_TAIL_CALL,
+  IR_TAIL_CALL_INDIRECT,
+};
+
+import stage1_driver.ir_build.{IrBuilder};
+
+import stage1_driver.lower_frames.{ExtPool};
+
+import stage1_driver.rc_meta.{RC_NONE, rt_call_rc_sig};
+
+import stage1_driver.rc_pass.{RcAnalysis};
+
+/// Returns a typed empty `Set(int)`.
+local empty_iset() -> Set(int) = Set();
+
+/// Returns `(owned_rc_uses, borrowed_rc_uses)` for non-terminator instruction [i] in [b].
+inst_rc_operands(b: IrBuilder, an: RcAnalysis, fn_cnt: int, exts: ExtPool, i: int) -> ([int], [int]) {
+  op = gi(b.ops, i, 0);
+  if op == IR_STORE_I64 {
+    base = gi(b.a0, i, -1);
+    val = gi(b.a1, i, -1);
+    ow = if val >= 0 && gi(an.vrc, val, 0) != RC_NONE then [val] else [];
+    br = if base >= 0 && gi(an.vrc, base, 0) != RC_NONE then [base] else [];
+    (ow, br)
+  } else if op == IR_CALL || op == IR_CALL_WORD {
+    sym = gi(b.a0, i, -1);
+    cs = gi(b.a1, i, 0);
+    cl = gi(b.a2, i, 0);
+    own_m = if sym >= 0 && sym < fn_cnt { -1 } else if sym >= fn_cnt {
+      rt_call_rc_sig(exts.names[sym - fn_cnt] else #outOfBounds -> "").owned_mask
+    } else { 0 };
+    st = loop k {
+      initial .ow: [int] = [];
+      initial .br: [int] = [];
+      while k < cl;
+      u = gi(b.call_args, cs + k, -1);
+      if u >= 0 && gi(an.vrc, u, 0) != RC_NONE {
+        is_own = own_m < 0 || bitAnd(shr(own_m, k), 1) != 0;
+        if is_own {
+          ow' = ow.push(u);
+        } else {
+          br' = br.push(u);
+        };
+      };
+    };
+    (st.ow, st.br)
+  } else if op == IR_CALL_INDIRECT {
+    cs = gi(b.a1, i, 0);
+    cl = gi(b.a2, i, 0);
+    ow = loop k {
+      initial .out: [int] = [];
+      while k < cl;
+      u = gi(b.call_args, cs + k, -1);
+      if u >= 0 && gi(an.vrc, u, 0) != RC_NONE {
+        out' = out.push(u);
+      };
+    }.out;
+    (ow, [])
+  } else if op == IR_LOAD_I64 {
+    base = gi(b.a0, i, -1);
+    ([], if base >= 0 && gi(an.vrc, base, 0) != RC_NONE then [base] else [])
+  } else if op == IR_SELECT {
+    t = gi(b.a1, i, -1);
+    f = gi(b.a2, i, -1);
+    b1: [int] = if t >= 0 && gi(an.vrc, t, 0) != RC_NONE then [t] else [];
+    b2 = if f >= 0 && gi(an.vrc, f, 0) != RC_NONE then b1.push(f) else b1;
+    ([], b2)
+  } else if op >= 4 && op <= 16 {
+    x = gi(b.a0, i, -1);
+    y = gi(b.a1, i, -1);
+    b1: [int] = if x >= 0 && gi(an.vrc, x, 0) != RC_NONE then [x] else [];
+    b2 = if y >= 0 && gi(an.vrc, y, 0) != RC_NONE then b1.push(y) else b1;
+    ([], b2)
+  } else { ([], []) }
+}
+
+/// Computes `live_after[j]` (`0..bl-1`) inside block [blk] by walking instructions backward from
+/// `live_out[blk]`.
+compute_block_live_after(b: IrBuilder, an: RcAnalysis, blk: int) -> [Set(int)] {
+  bs = gi(b.block_start, blk, 0);
+  bl = gi(b.block_len, blk, 0);
+  if bl == 0 { [] } else {
+    rev = loop k {
+      initial .cur: Set(int) = an.live_out[blk] else #outOfBounds -> empty_iset();
+      initial .arr: [Set(int)] = [];
+      while k < bl;
+      idx = bs + bl - 1 - k;
+      arr' = arr.push(cur);
+      op = gi(b.ops, idx, 0);
+      c1 = if gi(an.vrc, idx, 0) != RC_NONE then cur.remove(idx) else cur;
+      c2 = if op == IR_LOAD_I64 || op == IR_RET {
+        u = gi(b.a0, idx, -1);
+        if u >= 0 && gi(an.vrc, u, 0) != RC_NONE then c1.insert(u) else c1
+      } else if op == IR_STORE_I64 || op == IR_RET_WORD {
+        u0 = gi(b.a0, idx, -1);
+        u1 = gi(b.a1, idx, -1);
+        ca = if u0 >= 0 && gi(an.vrc, u0, 0) != RC_NONE then c1.insert(u0) else c1;
+        if u1 >= 0 && gi(an.vrc, u1, 0) != RC_NONE then ca.insert(u1) else ca
+      } else if op == IR_SELECT {
+        u1 = gi(b.a1, idx, -1);
+        u2 = gi(b.a2, idx, -1);
+        ca = if u1 >= 0 && gi(an.vrc, u1, 0) != RC_NONE then c1.insert(u1) else c1;
+        if u2 >= 0 && gi(an.vrc, u2, 0) != RC_NONE then ca.insert(u2) else ca
+      } else if op == IR_CALL
+        || op == IR_CALL_INDIRECT
+        || op == IR_CALL_WORD
+        || op == IR_TAIL_CALL
+        || op == IR_TAIL_CALL_INDIRECT {
+        cs = gi(b.a1, idx, 0);
+        cl = gi(b.a2, idx, 0);
+        loop m {
+          initial .s = c1;
+          while m < cl;
+          u = gi(b.call_args, cs + m, -1);
+          if u >= 0 && gi(an.vrc, u, 0) != RC_NONE {
+            s' = s.insert(u);
+          };
+        }.s
+      } else if op == IR_JMP {
+        ps = gi(b.a1, idx, 0);
+        pl = gi(b.a2, idx, 0);
+        loop m {
+          initial .s = c1;
+          while m < pl;
+          u = gi(b.phi_srcs, ps + m, -1);
+          if u >= 0 && gi(an.vrc, u, 0) != RC_NONE {
+            s' = s.insert(u);
+          };
+        }.s
+      } else if op >= 4 && op <= 16 {
+        u0 = gi(b.a0, idx, -1);
+        u1 = gi(b.a1, idx, -1);
+        ca = if u0 >= 0 && gi(an.vrc, u0, 0) != RC_NONE then c1.insert(u0) else c1;
+        if u1 >= 0 && gi(an.vrc, u1, 0) != RC_NONE then ca.insert(u1) else ca
+      } else { c1 };
+      cur' = c2;
+    }.arr;
+    loop j {
+      initial .fwd: [Set(int)] = [];
+      while j < bl;
+      fwd' = fwd.push(rev[bl - 1 - j] else #outOfBounds -> empty_iset());
+    }.fwd
+  }
+}
+
+/// Collects ordered list of RC vregs in [all_rc] that are in [s] and NOT in [excl].
+set_diff_list(s: Set(int), excl: Set(int), all_rc: [int]) -> [int] = loop k {
+  initial .out: [int] = [];
+  while k < all_rc.len;
+  v = gi(all_rc, k, -1);
+  if s.contains(v) && !excl.contains(v) {
+    out' = out.push(v);
+  };
+}.out;
+
+/// Computes `(live_in_union, dead_on_t1, dead_on_t2)` for an `IR_BR_IF` to `(t1, t2)`.
+br_if_edge_drops(an: RcAnalysis, all_rc: [int], t1: int, t2: int) -> (Set(int), [int], [int]) {
+  li1: Set(int) = an.live_in[t1] else #outOfBounds -> empty_iset();
+  li2: Set(int) = an.live_in[t2] else #outOfBounds -> empty_iset();
+  l_any = loop k {
+    initial .s: Set(int) = li1;
+    while k < all_rc.len;
+    v = gi(all_rc, k, -1);
+    if li2.contains(v) {
+      s' = s.insert(v);
+    };
+  }.s;
+  (l_any, set_diff_list(l_any, li1, all_rc), set_diff_list(l_any, li2, all_rc))
+}
+
+/// Precomputes RPO-preserving new block IDs (`blk_map[old_blk]`) reserving inline trampoline slots right
+/// after each `IR_BR_IF` block that splits a critical edge.
+plan_blk_map(b: IrBuilder, an: RcAnalysis, all_rc: [int]) -> [int] = loop blk {
+  initial .bm: [int] = [];
+  initial cur = 0;
+  while blk < b.block_start.len;
+  bm' = bm.push(cur);
+  bs = gi(b.block_start, blk, 0);
+  bl = gi(b.block_len, blk, 0);
+  extra = if bl > 0 && gi(b.ops, bs + bl - 1, 0) == IR_BR_IF {
+    ti = bs + bl - 1;
+    t1 = gi(b.a1, ti, 0);
+    t2 = gi(b.a2, ti, 0);
+    (_la, d1, d2) = br_if_edge_drops(an, all_rc, t1, t2);
+    e1 = if d1.len > 0 && gi(an.pred_cnt, t1, 0) > 1 then 1 else 0;
+    e2 = if d2.len > 0 && gi(an.pred_cnt, t2, 0) > 1 then 1 else 0;
+    e1 + e2
+  } else { 0 };
+  cur' = cur + 1 + extra;
+}.bm;
