@@ -26,11 +26,11 @@ import diag.sanitize.{
   window_span_pad_and_width,
 };
 
-import span.source_file.{SourceFile};
+import span.source_file.{SourceFile, bytes_utf8_slice};
 
 import span.types.{LineCol};
 
-import diag.text_util.{diag_int_dec, pad_left, repeat_str, str_slice_bytes};
+import diag.text_util.{diag_int_dec, pad_left, repeat_str};
 
 /// Minimum line-number gutter width in columns (`2`).
 local MIN_GUTTER_WIDTH = 2;
@@ -266,7 +266,7 @@ local render_source_line(
       .e = re;
     },
   };
-  raw_line = str_slice_bytes(file.text, rng.s, rng.e);
+  raw_line = bytes_utf8_slice(file.raw_bytes, rng.s, rng.e) else #none -> "";
   spans = loop i {
     initial .out: [LineSpan] = [];
     while i < line_events.len;

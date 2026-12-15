@@ -27,33 +27,8 @@ import domains.interval.{
 
 import domains.product_scalar.{ScalarDomain, sdom_eq, sdom_is_subset_of, sdom_join, sdom_narrow, sdom_widen};
 
-/// Merges two adjacent sorted runs `cur[lo..mid)` and `cur[mid..hi)` directly onto [out] in
-/// $O(\text{hi} - \text{lo})$ time with zero intermediate slice or `.concat` allocations.
-///
-/// ## Params
-/// - [cur]: Source integer array containing both runs.
-/// - [lo]: Inclusive start of left run.
-/// - [mid]: Exclusive end of left run / start of right run.
-/// - [hi]: Exclusive end of right run.
-/// - [out]: Owned destination accumulator.
-///
-/// ## Returns
-/// [out] extended with the sorted merged run.
-local merge_int_run_into(cur: [int], lo: int, mid: int, hi: int, out: [int]) -> [int] = loop {
-  initial l = lo;
-  initial r = mid;
-  initial .acc = out;
-  while l < mid || r < hi;
-  if l < mid && (r >= hi || get_int(cur, l, 0) <= get_int(cur, r, 0)) {
-    acc' = acc.push(get_int(cur, l, 0));
-    l' = l + 1;
-  } else {
-    acc' = acc.push(get_int(cur, r, 0));
-    r' = r + 1;
-  };
-}.acc;
-
-/// Sorts and deduplicates integer landmarks in $O(L \log L)$ using iterative bottom-up merge sort.
+/// Sorts and deduplicates integer landmarks in $O(L \log L)$ time and $O(L)$ auxiliary space using iterative
+/// bottom-up ping-pong merge sort over two owned buffers.
 ///
 /// ## Params
 /// - [xs]: Unsorted landmark list.
@@ -61,19 +36,47 @@ local merge_int_run_into(cur: [int], lo: int, mid: int, hi: int, out: [int]) -> 
 /// ## Returns
 /// Strictly ascending deduplicated landmarks.
 local sort_dedup_landmarks(xs: [int]) -> [int] = if xs.len <= 1 { xs } else {
+  n = xs.len;
+  a0 = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    acc' = acc.push(get_int(xs, i, 0));
+  }.acc;
+  b0 = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    acc' = acc.push(0);
+  }.acc;
   sorted = loop {
     initial width = 1;
-    initial .cur = xs;
-    while width < cur.len;
-    cur' = loop {
+    initial .cur = a0;
+    initial .buf = b0;
+    while width < n;
+    nxt = loop {
       initial pos = 0;
-      initial .nxt: [int] = [];
-      while pos < cur.len;
-      mid = if pos + width < cur.len then pos + width else cur.len;
-      end = if pos + width * 2 < cur.len then pos + width * 2 else cur.len;
-      nxt' = merge_int_run_into(cur, pos, mid, end, nxt);
+      initial .dst = buf;
+      while pos < n;
+      mid = if pos + width < n then pos + width else n;
+      end = if pos + width * 2 < n then pos + width * 2 else n;
+      dst' = loop {
+        initial l = pos;
+        initial r = mid;
+        initial k = pos;
+        initial .d = dst;
+        while k < end;
+        if l < mid && (r >= end || get_int(cur, l, 0) <= get_int(cur, r, 0)) {
+          d' = d.set(k, get_int(cur, l, 0)) else #outOfBounds -> [];
+          l' = l + 1;
+        } else {
+          d' = d.set(k, get_int(cur, r, 0)) else #outOfBounds -> [];
+          r' = r + 1;
+        };
+        k' = k + 1;
+      }.d;
       pos' = end;
-    }.nxt;
+    }.dst;
+    buf' = cur;
+    cur' = nxt;
     width' = width * 2;
   }.cur;
   loop i {
