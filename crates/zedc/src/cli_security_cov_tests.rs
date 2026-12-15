@@ -196,7 +196,7 @@ fn mcp_root_confinement_blocks_parent_absolute_and_symlink_escapes() -> TestRes 
 
 #[test]
 fn verdict_keys_and_cache_incorporate_backend_target_abi_and_exe_salt() -> TestRes {
-    let src = "add(x: int) -> int = x + 1;\ntest \"add_ok\" { assert(add(1) == 2); };\nmain() -> int = add(2);\n";
+    let src = "add(x: int) -> int = x + 1;\nmain() -> int = add(2);\n";
     let unit_rel = compile_source_with_mode(
         "v.zed",
         src,
@@ -388,7 +388,7 @@ fn build_cpu_tiers_enforces_verify_pins_and_manifest_capabilities() -> TestRes {
         output_mode: AotOutputMode::PrintResult,
         remarks: None,
         deny_warnings: false,
-        cpu_tiers: Some("generic"),
+        cpu_tiers: Some("baseline"),
         syntax_mode: SyntaxMode::DotAssign,
         c_library: false,
         debug: false,

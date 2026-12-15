@@ -77,9 +77,9 @@ import resolve.deps.ast_ops.{AstAnnot, AstCallArg, AstParam};
 import resolve.deps.intern.{interner_intern, interner_new};
 import resolve.export_hash.{compute_unit_export_address};
 import resolve.grants_caps_base.{collect_annot_caps};
-import span.types.{byte_pos_new, file_id_new, span_new};
+import span.types.{Span, byte_pos_new, file_id_new, span_new};
 
-sp(lo: int) -> span.types.Span = span_new(file_id_new(0), byte_pos_new(lo), byte_pos_new(lo + 1));
+sp(lo: int) -> Span = span_new(file_id_new(0), byte_pos_new(lo), byte_pos_new(lo + 1));
 
 main() -> Utf8String {
   (it0, s_int) = interner_intern(interner_new(), "int");
