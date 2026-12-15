@@ -1,0 +1,108 @@
+//! Iterative 3-color cycle detector and structural validators for `ZEDTY\x01\x00\x00` type-test descriptors
+//! (`crates/zed-kernel/src/type_test_dec.rs::is_acyclic_type_dag`).
+
+import kernel.value_types.{ClosedI64};
+
+/// Verifies that the directed graph represented by adjacency list [adj] starting from [root] is a finite
+/// acyclic DAG using iterative 3-color DFS (`0` = unvisited, `1` = on stack, `2` = done).
+is_acyclic_dag(adj: [[int]], root: int) -> bool {
+  n = adj.len;
+  if root < 0 || root >= n { false } else {
+    color0 = loop i {
+      initial .c: [int] = [];
+      while i < n;
+      c' = c.push(0);
+    }.c;
+    empty_stk: [(int, bool)] = [];
+    empty_kids: [int] = [];
+    loop {
+      initial .ok = true;
+      initial .color = color0;
+      initial .stk: [(int, bool)] = [(root, false)];
+      while ok && stk.len > 0;
+      (rest, top) = stk.pop() else #empty -> (empty_stk, (-1, true));
+      (u, done) = top;
+      if u < 0 || u >= n {
+        ok' = false;
+      } else if done {
+        color' = color.set(u, 2) else #outOfBounds -> color;
+        stk' = rest;
+      } else {
+        cu = color[u] else #outOfBounds -> 0;
+        if cu == 2 {
+          stk' = rest;
+        } else if cu == 1 {
+          ok' = false;
+        } else {
+          c1 = color.set(u, 1) else #outOfBounds -> color;
+          color' = c1;
+          kids = adj[u] else #outOfBounds -> empty_kids;
+          s1 = rest.push((u, true));
+          step = loop ki {
+            initial .kok = true;
+            initial .s: [(int, bool)] = s1;
+            while kok && ki < kids.len;
+            v = kids[ki] else #outOfBounds -> -1;
+            if v < 0 || v >= n {
+              kok' = false;
+            } else {
+              cv = c1[v] else #outOfBounds -> 0;
+              if cv == 1 {
+                kok' = false;
+              } else if cv == 0 {
+                s' = s.push((v, false));
+              };
+            };
+          };
+          if !step.kok {
+            ok' = false;
+          } else {
+            stk' = step.s;
+          };
+        };
+      };
+    }.ok
+  }
+}
+
+/// Returns `true` when [ivs] is strictly sorted and disjoint (`prev.hi < cur.lo` and `lo <= hi`).
+int_set_ivs_valid(ivs: [ClosedI64]) -> bool {
+  def_iv = ClosedI64(lo: 0, hi: -1);
+  loop i {
+    initial .ok = true;
+    initial .prev_hi = 0;
+    while ok && i < ivs.len;
+    iv = ivs[i] else #outOfBounds -> def_iv;
+    if iv.lo > iv.hi || i > 0 && iv.lo <= prev_hi {
+      ok' = false;
+    } else {
+      prev_hi' = iv.hi;
+    };
+  }.ok
+}
+
+/// Returns `true` when [syms] contains no duplicate field symbol IDs.
+record_field_syms_unique(syms: [int]) -> bool {
+  loop i {
+    initial .ok = true;
+    initial .seen: Map(int, bool) = Map();
+    while ok && i < syms.len;
+    s = syms[i] else #outOfBounds -> -1;
+    if seen.contains(s) {
+      ok' = false;
+    } else {
+      seen' = seen.set(s, true);
+    };
+  }.ok
+}
+
+/// Returns `true` when [raw] starts with the 8-byte [magic] prefix.
+has_magic_prefix(raw: [int], magic: [int]) -> bool = if raw.len < magic.len { false } else {
+  loop i {
+    initial .ok = true;
+    while ok && i < magic.len;
+    if (raw[i] else #outOfBounds -> -1) != (magic[i] else #outOfBounds -> -2) {
+      ok' = false;
+    };
+  }.ok
+};

@@ -65,7 +65,8 @@ compute_func_summaries(m: ZirModule, rmeta: RegionTreeMeta, seeds: BtaSeeds) -> 
     while fid < f_count;
     s = func_bta_summary_default() with {
       is_pure_static_callable = !seeds.impure_funcs.contains(fid) && !zir_is_foreign_import(m, fid),
-      introduces_secret = seeds.cryptosafe_funcs.contains(fid),
+      introduces_secret = seeds.cryptosafe_funcs.contains(fid)
+        || has_cryptosafe_func(m.cryptosafe_funcs, fid),
     };
     out' = out.push(s);
   }.out;
@@ -310,3 +311,12 @@ local region_local_summary(
     }.sum
   }
 }
+
+/// Internal helper.
+local has_cryptosafe_func(xs: [FuncId], target: FuncId) -> bool = loop i {
+  initial .hit = false;
+  while i < xs.len && !hit;
+  if (xs[i] else #outOfBounds -> -1) == target {
+    hit' = true;
+  };
+}.hit;

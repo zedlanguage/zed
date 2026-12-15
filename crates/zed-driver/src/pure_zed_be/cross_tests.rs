@@ -193,19 +193,38 @@ fn wasi_real_module_success_and_error_paths() -> TestRes {
     let u_lib = c("lib.zed", "type OnlyType = int;\n")?;
     let u_wasi = c("ok.zed", "main(m: MainArgs) -> int = m.args.len;\n")?;
     assert!(matches!(
-        compile_real_wasi_module(&bad_u, ReleaseTargetTriple::Wasm32Wasi),
+        try_compile_real_wasi_module(&bad_u, ReleaseTargetTriple::Wasm32Wasi),
         Err(PureZedBeError::MissingEntry)
     ));
     assert!(matches!(
-        compile_real_wasi_module(&u_lib, ReleaseTargetTriple::Wasm32Wasi),
+        try_compile_real_wasi_module(&u_lib, ReleaseTargetTriple::Wasm32Wasi),
         Err(PureZedBeError::LinkFailed(_))
     ));
-    let wasm = compile_real_wasi_module(&u_wasi, ReleaseTargetTriple::Wasm32Wasi)?;
-    assert_eq!(&wasm[..8], b"\x00asm\x01\x00\x00\x00");
+    let has_wat2wasm = Command::new("wat2wasm")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(
+        map_wasi_compile_res(Err(WasmLowerError::Tool(std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        ))))?
+        .is_none()
+    );
     assert!(matches!(
-        compile_real_wasi_module(&u_wasi, ReleaseTargetTriple::X86_64Linux),
-        Err(PureZedBeError::ElfAuditFailed(_))
+        map_wasi_compile_res(Err(WasmLowerError::Invalid("bad"))),
+        Err(PureZedBeError::LinkFailed(_))
     ));
+    let wasm_opt = try_compile_real_wasi_module(&u_wasi, ReleaseTargetTriple::Wasm32Wasi)?;
+    if has_wat2wasm {
+        let wasm = wasm_opt.ok_or("expected real wasi module when wat2wasm is on PATH")?;
+        assert_eq!(&wasm[..8], b"\x00asm\x01\x00\x00\x00");
+        assert!(matches!(
+            try_compile_real_wasi_module(&u_wasi, ReleaseTargetTriple::X86_64Linux),
+            Err(PureZedBeError::ElfAuditFailed(_))
+        ));
+    } else {
+        assert!(wasm_opt.is_none());
+    }
     Ok(())
 }
 
@@ -292,7 +311,14 @@ fn build_and_run_seven_targets_and_error_guards() -> TestRes {
     let wasi_ma = tmp.dir.join("wasi_ma.zed");
     fs::write(&wasi_ma, "main(m: MainArgs) -> int = m.args.len;\n")?;
     let built_w = build_cross_target(&wasi_ma, &tmp.dir.join("real.wasm"), &wasi_cfg)?;
-    assert!(built_w.size_bytes > 200 && built_w.ptr_bits == 32 && !built_w.has_threads);
+    assert!(built_w.size_bytes > 0 && built_w.ptr_bits == 32 && !built_w.has_threads);
+    if Command::new("wat2wasm")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        assert!(built_w.size_bytes > 200);
+    }
 
     let bad_1arg = tmp.dir.join("bad_1arg.zed");
     fs::write(&bad_1arg, "main(x: int) -> int = x + 1;\n")?;

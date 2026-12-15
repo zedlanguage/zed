@@ -257,8 +257,10 @@ impl QuantCodec {
     pub fn extract(self, words: &[i64], index: usize) -> i64 {
         let cpw = self.codes_per_word.max(1) as usize;
         let word = words.get(index / cpw).copied().unwrap_or(0);
-        let shift = u32::try_from(index % cpw).unwrap_or(0) * self.code_bits().min(63);
-        ((word >> shift.min(63)) & self.mask_i64()) - self.zero_point
+        let shift = u32::try_from(index % cpw)
+            .unwrap_or(0)
+            .saturating_mul(self.code_bits().min(63));
+        ((word >> shift.min(63)) & self.mask_i64()).wrapping_sub(self.zero_point)
     }
 }
 
@@ -321,8 +323,11 @@ impl QuantKernelPlan {
                 lanes: self.lanes,
             });
         }
+        let packed_bits =
+            u64::from(self.codec.codes_per_word).saturating_mul(u64::from(self.format.code_bits()));
         let codec_ok = self.codec.lut == self.format.lut_decoded()
             && self.codec.codes_per_word >= 1
+            && packed_bits <= 64
             && (self.codec.mask == 0 || self.codec.code_bits() == self.format.code_bits())
             && (self.super_block == 0
                 || (self.block != 0 && self.super_block.is_multiple_of(self.block)));

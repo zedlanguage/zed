@@ -36,7 +36,7 @@ pub(crate) fn has_transitive_secret_or_cryptosafe(
         if !visited.insert(fid) {
             continue;
         }
-        if seeds.cryptosafe_funcs.contains(&fid) {
+        if seeds.cryptosafe_funcs.contains(&fid) || pre_spec.cryptosafe_funcs.contains(&fid) {
             return true;
         }
         let Some(fdef) = pre_spec.funcs.get(fid) else {

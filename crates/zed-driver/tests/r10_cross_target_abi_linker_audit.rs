@@ -343,14 +343,16 @@ fn t05_release_v0_0_1_workflow_covers_all_top_level_part_suites_in_native_and_wa
         )));
         assert!(wf.contains(&format!("{bin} test --no-cache --dot-assign \"$suite\"")));
     }
-    let suites = "part16_waves_o8_o17_audit_test.zed part17_pre_retirement_closure_test.zed \
+    assert!(wf.matches("for suite in zed/tests/*.zed; do").count() >= 2);
+    assert!(wf.matches("zed/tests/pure_zed_gap_closure").count() >= 2);
+    let top_suites = "part16_waves_o8_o17_audit_test.zed part17_pre_retirement_closure_test.zed \
         part18_cli_flags_and_reject_parity_test.zed part19_backend_adversarial_audit_test.zed \
         part19_wave_opts_and_runtime_parity_test.zed part20_cross_target_and_intrinsics_test.zed \
         part20_lib_prelude_adversarial_audit_test.zed part20_selfhost_fe_audit_test.zed \
         part21_selfhost_rt_arch_driver_audit_test.zed part22_opt_codegen_soundness_audit_test.zed \
-        cross_fn_zero_ram_fusion_test.zed pure_zed_gap_closure";
-    for s in suites.split_whitespace() {
-        assert!(wf.matches(&format!("zed/tests/{s}")).count() >= 2, "{s}");
+        cross_fn_zero_ram_fusion_test.zed";
+    for s in top_suites.split_whitespace() {
+        assert!(root.join("zed/tests").join(s).is_file(), "missing {s}");
     }
     Ok(())
 }

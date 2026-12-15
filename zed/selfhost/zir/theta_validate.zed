@@ -96,6 +96,7 @@ type ThetaError = #invalidGenVarSlot(ThetaExpectedGotErr)
   | #untilOnlyZeroMinSteps
   | #missingPrevCheckpointDep(int, int)
   | #forParallelFamHasRuntimeStops
+  | #invalidWavefront(Utf8String)
   | #digestMismatch
   | #codec(Utf8String)
   | #eval(Utf8String)
@@ -103,9 +104,6 @@ type ThetaError = #invalidGenVarSlot(ThetaExpectedGotErr)
   | #rcPlan(RcPlanError);
 
 /// Empty [ThetaGenVarSpec](theta.zed) for bounds-guarded indexing.
-///
-/// ## Returns
-/// Default [ThetaGenVarSpec](theta.zed).
 local empty_gen_var() -> ThetaGenVarSpec = ThetaGenVarSpec(
   slot: 0,
   ty: #unknown,
@@ -118,9 +116,6 @@ local empty_gen_var() -> ThetaGenVarSpec = ThetaGenVarSpec(
 );
 
 /// Empty [ThetaStepLocalSpec](theta.zed) for bounds-guarded indexing.
-///
-/// ## Returns
-/// Default [ThetaStepLocalSpec](theta.zed).
 local empty_step_local() -> ThetaStepLocalSpec = ThetaStepLocalSpec(
   slot: 0,
   ty: #unknown,
@@ -133,9 +128,6 @@ local empty_step_local() -> ThetaStepLocalSpec = ThetaStepLocalSpec(
 );
 
 /// Empty [ThetaCheckpointSlot](theta.zed) preserving typed empty arrays.
-///
-/// ## Returns
-/// Default [ThetaCheckpointSlot](theta.zed).
 local empty_checkpoint() -> ThetaCheckpointSlot = ThetaCheckpointSlot(
   level: 0,
   break_count: 0,
@@ -145,9 +137,6 @@ local empty_checkpoint() -> ThetaCheckpointSlot = ThetaCheckpointSlot(
 );
 
 /// Empty [ThetaStopSpec](theta.zed) for bounds-guarded indexing.
-///
-/// ## Returns
-/// Default [ThetaStopSpec](theta.zed).
 local empty_stop() -> ThetaStopSpec = ThetaStopSpec(
   kind: #whileBefore,
   is_presburger: true,
@@ -195,7 +184,7 @@ validate_theta_plan(plan: ThetaLoopPlan) -> #ok | #err(ThetaError) = match valid
       #err(e) -> #err(e),
       #ok(assigned) -> match validate_step_locals(plan, assigned) {
         #err(e) -> #err(e),
-        #ok -> validate_key_only_split(plan),
+        #ok -> match validate_key_only_split(plan) { #err(e) -> #err(e), #ok -> validate_wavefront(plan) },
       },
     },
   },
@@ -462,3 +451,41 @@ local validate_key_only_split(plan: ThetaLoopPlan) -> #ok | #err(ThetaError) {
     }
   }
 }
+
+/// Validates optional hyperplane wavefront schedule (`normal` non-empty/non-zero, matching dependence-vector
+/// ranks, and causal dot product `n . d >= 1`).
+local validate_wavefront(plan: ThetaLoopPlan) -> #ok | #err(ThetaError) = match plan.wavefront {
+  #none -> #ok,
+  #some(wf) -> {
+    all_zero = loop i {
+      initial .z = true;
+      while i < wf.normal.len && z;
+      if get_int(wf.normal, i, 0) != 0 {
+        z' = false;
+      };
+    }.z;
+    if wf.normal.len == 0 || all_zero {
+      #err(#invalidWavefront("wavefront normal must be non-empty and non-zero"))
+    } else {
+      res = loop k {
+        initial .err: #none | #some(ThetaError) = #none;
+        while k < wf.dependence_vectors.len && match err { #none -> true, #some(_) -> false };
+        empty_d: [int] = [];
+        dep = wf.dependence_vectors[k] else #outOfBounds -> empty_d;
+        if dep.len != wf.normal.len {
+          err' = #some(#invalidWavefront("dependence vector rank does not match wavefront normal"));
+        } else {
+          dot = loop j {
+            initial .acc = 0;
+            while j < wf.normal.len;
+            acc' = acc + get_int(wf.normal, j, 0) * get_int(dep, j, 0);
+          }.acc;
+          if dot < 1 {
+            err' = #some(#invalidWavefront("dependence vector violates causality (n . d < 1)"));
+          };
+        };
+      }.err;
+      match res { #none -> #ok, #some(e) -> #err(e) }
+    }
+  },
+};

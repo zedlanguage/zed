@@ -26,6 +26,8 @@ import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
 
 import num.int.{int_from_zed, int_to_zed};
 
+import num.low_float.{round_f64_by_format_tag, round_int_by_format_tag, round_rat_by_format_tag};
+
 import num.rat.{rat_den, rat_num};
 
 import stage.core_const.{const_val_mem_bytes};
@@ -48,6 +50,7 @@ finish_const_outcome(value: ConstVal, remaining_mem: int) -> KernelPrimOutcome {
 is_pure_non_trapping_cast_or_str_op(op: PrimOp) -> bool = match op {
   #castToF64 -> true,
   #castToF32 -> true,
+  #castFloatFormat -> true,
   #castToStr -> true,
   #castF32ToStr -> true,
   #strCodepoints -> true,
@@ -78,7 +81,9 @@ local fold_cast_to_str(arg: ConstVal, is_f32: bool) -> ConstVal | #none {
 /// Attempts compile-time folding of cast (`CastTo*`) and unary string transformation (`StrLower`, `StrUpper`,
 /// `StrTrim`) primitives over constants.
 try_eval_cast_or_str_ext(op: PrimOp, args: [ConstVal], remaining_mem: int) -> KernelPrimOutcome | #none {
-  if args.len != 1 { #none } else {
+  if match op { #castFloatFormat -> true, _ -> false } {
+    eval_cast_float_format_const(args, remaining_mem)
+  } else if args.len != 1 { #none } else {
     arg = args[0] else #outOfBounds -> #unit;
     is_atom = match arg { #atom(_) -> true, _ -> false };
     if is_atom {
@@ -134,6 +139,36 @@ try_eval_cast_or_str_ext(op: PrimOp, args: [ConstVal], remaining_mem: int) -> Ke
           _ -> #none,
         };
         match folded { #none -> #residualize, c -> finish_const_outcome(c, remaining_mem) }
+      }
+    }
+  }
+}
+
+/// Folds `#castFloatFormat(val, format_tag)` over constant scalar inputs (`06a99a14`).
+local eval_cast_float_format_const(args: [ConstVal], remaining_mem: int) -> KernelPrimOutcome | #none {
+  if args.len != 2 { #none } else {
+    arg = args[0] else #outOfBounds -> #unit;
+    fmt_arg = args[1] else #outOfBounds -> #unit;
+    is_atom = match arg { #atom(_) -> true, _ -> false } || match fmt_arg { #atom(_) -> true, _ -> false };
+    if is_atom { #residualize } else {
+      match fmt_arg {
+        #int(tag_int) -> {
+          tag = tag_int;
+          if tag < 0 || tag > 255 { #residualize } else {
+            rounded = match arg {
+              #f64(f) -> round_f64_by_format_tag(canon_f64_get(f), tag),
+              #f32(f) -> round_f64_by_format_tag(f32_bits_to_f64(canon_f32_to_bits(f)), tag),
+              #int(n) -> round_int_by_format_tag(int_from_zed(n), tag),
+              #rat(r) -> round_rat_by_format_tag(r, tag),
+              _ -> #none,
+            };
+            match rounded {
+              #none -> #residualize,
+              v -> finish_const_outcome(#f64(canon_f64_new(v)), remaining_mem),
+            }
+          }
+        },
+        _ -> #residualize,
       }
     }
   }

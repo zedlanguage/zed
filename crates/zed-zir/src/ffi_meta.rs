@@ -222,19 +222,54 @@ impl ZirModule {
 /// Validates all [`ZirForeignImport`] and [`ZirCExport`] side-table entries.
 pub(crate) fn validate_ffi_metadata(module: &ZirModule) -> Result<(), ZirError> {
     let fcount = module.funcs.len();
-    for imp in &module.foreign_imports {
-        if imp.func.index() >= fcount {
+    let mut seen_imp = vec![false; fcount];
+    for (index, imp) in module.foreign_imports.iter().enumerate() {
+        let fi = imp.func.index();
+        if fi >= fcount {
             return Err(ZirError::FuncOutOfBounds {
                 func: imp.func,
                 count: fcount,
             });
         }
+        if std::mem::replace(&mut seen_imp[fi], true) {
+            return Err(ZirError::InvalidAttachedPlan {
+                kind: "foreign_import",
+                index,
+                detail: "duplicate foreign_import for function".to_owned(),
+            });
+        }
+        if imp.param_consumes.len() != imp.params.len() {
+            return Err(ZirError::InvalidAttachedPlan {
+                kind: "foreign_import",
+                index,
+                detail: "param_consumes length does not match params length".to_owned(),
+            });
+        }
+        if let Some(rr) = imp.ret_refinement
+            && let (Some(lo), Some(hi)) = (rr.min, rr.max)
+            && lo > hi
+        {
+            return Err(ZirError::InvalidAttachedPlan {
+                kind: "foreign_import",
+                index,
+                detail: "ret_refinement min exceeds max".to_owned(),
+            });
+        }
     }
-    for exp in &module.c_exports {
-        if exp.func.index() >= fcount {
+    let mut seen_exp = vec![false; fcount];
+    for (index, exp) in module.c_exports.iter().enumerate() {
+        let fi = exp.func.index();
+        if fi >= fcount {
             return Err(ZirError::FuncOutOfBounds {
                 func: exp.func,
                 count: fcount,
+            });
+        }
+        if std::mem::replace(&mut seen_exp[fi], true) {
+            return Err(ZirError::InvalidAttachedPlan {
+                kind: "c_export",
+                index,
+                detail: "duplicate c_export for function".to_owned(),
             });
         }
     }
