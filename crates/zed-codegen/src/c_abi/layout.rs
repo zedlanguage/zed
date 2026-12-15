@@ -373,6 +373,17 @@ fn compute_prim_layout(spec: TargetAbiSpec, prim: CPrim) -> Result<TypeLayout, C
                 count: 1,
             })
         }
+        CPrim::LongDouble
+            if matches!(
+                spec.target,
+                CAbiTarget::Aarch64Apple | CAbiTarget::Aarch64Windows
+            ) && size == 8 =>
+        {
+            Some(HfaSummary {
+                base: HfaBase::F64,
+                count: 1,
+            })
+        }
         _ => None,
     };
     Ok(scalar_layout(size, align, hfa))

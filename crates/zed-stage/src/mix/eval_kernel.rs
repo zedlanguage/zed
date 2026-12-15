@@ -10,7 +10,7 @@ use zed_intern::Interner;
 use zed_kernel::{
     BuiltinAtoms, EvalConfig, MemoryPorts, Prim, Term, TermArena, Value, eval_with_ports,
 };
-use zed_num::{CanonF32, Int};
+use zed_num::{CanonF32, DEFAULT_POW_MAX_BITS, Int};
 use zed_zir::{ConstVal, PrimOp, ValueId};
 
 use crate::eval_ops::{
@@ -125,12 +125,18 @@ fn try_eval_non_kernel_scalar_prim(
                 .then_some(KernelPrimOutcome::MemoryLimitExceeded)
         }
         (PrimOp::Pow, [ConstVal::Int(a), ConstVal::Int(b)]) if !b.is_negative() => {
-            let cap =
-                (remaining_mem.saturating_mul(8) as u64).clamp(64, zed_num::DEFAULT_POW_MAX_BITS);
-            a.pow_checked(b, cap)
-                .map_or(Some(KernelPrimOutcome::MemoryLimitExceeded), |n| {
-                    Some(finish_const_outcome(ConstVal::Int(n), remaining_mem))
-                })
+            let mem_bits = (remaining_mem.saturating_mul(8) as u64).max(64);
+            let cap_bits = mem_bits.min(DEFAULT_POW_MAX_BITS);
+            match a.pow_checked(b, cap_bits) {
+                Ok(n) => Some(finish_const_outcome(ConstVal::Int(n), remaining_mem)),
+                Err(_)
+                    if cap_bits < DEFAULT_POW_MAX_BITS
+                        && a.pow_checked(b, DEFAULT_POW_MAX_BITS).is_ok() =>
+                {
+                    Some(KernelPrimOutcome::MemoryLimitExceeded)
+                }
+                Err(_) => Some(KernelPrimOutcome::Residualize),
+            }
         }
         _ => None,
     }
@@ -426,12 +432,10 @@ mod tests {
 
     #[test]
     fn eval_zir_unbound_prim_and_local_hash_extract_const_rejections() {
-        let mut interner = Interner::new();
-        let sp = Span::synthetic();
-        let int_f = EdgeFact::typed(ZirType::Int);
-        let fn_n = interner.intern("ev4");
+        let (mut interner, sp) = (Interner::new(), Span::synthetic());
+        let (int_f, fn_n) = (EdgeFact::typed(ZirType::Int), interner.intern("ev4"));
 
-        // Unbound Prim input -> eval_zir step_prim collect_vals None (L214).
+        // Unbound Prim input -> eval_zir step_prim collect_vals None.
         let mut bp = ModuleBuilder::new();
         let (pf, pr, _) = bp.begin_function(fn_n, &[], true, sp).expect("pf");
         let (_, c1) = bp
@@ -442,17 +446,16 @@ mod tests {
             .expect("po");
         bp.set_region_results(pr, &[po]).expect("res");
         let mut mp = bp.finish();
-        if let Some(nd) = mp.nodes.get(pnid) {
-            let s = nd.inputs.start as usize;
-            if s < mp.value_pool.len() {
-                mp.value_pool[s] = ValueId(999);
-            }
+        if let Some(nd) = mp.nodes.get(pnid)
+            && (nd.inputs.start as usize) < mp.value_pool.len()
+        {
+            mp.value_pool[nd.inputs.start as usize] = ValueId(999);
         }
         assert_eq!(
             eval_zir_func_metered(&mp, pf, &[], &mut interner, StageLimits::default()),
             Err(ZirEvalStop::UnsupportedOp)
         );
-        // extract_pure_const_body rejections: missing result ValueId (L195), missing node (L199), impure node (L244).
+        // extract_pure_const_body rejections: missing result, missing node, impure node.
         let mut mc = ModuleBuilder::new();
         let (_, cr, _) = mc.begin_function(fn_n, &[], true, sp).expect("cr");
         let mut imp_f = int_f.clone();
@@ -465,7 +468,6 @@ mod tests {
         mc.set_region_results(cr, &[ck]).expect("res");
         let mut m_imp = mc.finish();
         assert!(extract_pure_const_body(&m_imp, cr).is_none());
-
         if let Some(v) = m_imp.values.get_mut(ck) {
             v.origin = ValueOrigin::NodeOutput {
                 node: NodeId(999),

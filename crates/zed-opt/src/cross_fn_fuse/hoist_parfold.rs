@@ -104,10 +104,16 @@ fn match_parfold_chain(
                 arms,
                 default_arm: None,
             } => {
+                if !parfold_failure_order_safe(module, prod.prod_body, &stages) {
+                    return None;
+                }
                 dead_nodes.insert(user);
                 return match_else_parfold(module, user, body, arms, cur, stages, dead_nodes);
             }
             NodeKind::Prim(PrimOp::ParFold) if ins.len() == 2 && ins[0] == cur => {
+                if !parfold_failure_order_safe(module, prod.prod_body, &stages) {
+                    return None;
+                }
                 dead_nodes.insert(user);
                 return match_bare_parfold(module, user, cur, ins[1], stages, dead_nodes);
             }
@@ -338,4 +344,80 @@ fn validate_and_build_chain(
         terminal_out,
         dead_nodes,
     })
+}
+
+fn parfold_failure_order_safe(
+    module: &ZirModule,
+    prod_body: RegionId,
+    stages: &[ChainStage],
+) -> bool {
+    let fallible = usize::from(subtree_may_fail(module, prod_body, None, None))
+        + stages
+            .iter()
+            .filter(|s| {
+                let r = match *s {
+                    ChainStage::Filter(r) | ChainStage::Map(r) => r,
+                };
+                subtree_may_fail(module, *r, None, None)
+            })
+            .count();
+    fallible <= 1
+}
+
+/// Conservatively returns `true` when any live node in `root`'s region subtree
+/// (excluding `ignore_nodes`, such as consumer `mid[j]` reads eliminated by
+/// hoisting) may emit a runtime failure atom or trap.
+pub(super) fn subtree_may_fail(
+    module: &ZirModule,
+    root: RegionId,
+    ignore_nodes: Option<&FastHashSet<NodeId>>,
+    live_root_nodes: Option<&FastHashSet<NodeId>>,
+) -> bool {
+    let mut stack = vec![(root, live_root_nodes)];
+    while let Some((rid, live_filter)) = stack.pop() {
+        let Some(reg) = module.regions.get(rid) else {
+            continue;
+        };
+        for &nid in &reg.nodes {
+            if live_filter.is_some_and(|s| !s.contains(&nid))
+                || ignore_nodes.is_some_and(|s| s.contains(&nid))
+            {
+                continue;
+            }
+            match module.nodes.get(nid).map(|n| n.kind) {
+                Some(NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Return) => {}
+                Some(NodeKind::Gamma { branches }) => {
+                    for &br in module.gamma_branches(branches).unwrap_or(&[]) {
+                        stack.push((br, None));
+                    }
+                }
+                Some(NodeKind::Theta { body } | NodeKind::Lambda { body, .. }) => {
+                    stack.push((body, None));
+                }
+                Some(NodeKind::ElseHandle {
+                    body,
+                    arms,
+                    default_arm,
+                }) => {
+                    stack.push((body, None));
+                    for arm in module.else_arms(arms).unwrap_or(&[]) {
+                        stack.push((arm.handler, None));
+                    }
+                    if let Some(def) = default_arm {
+                        stack.push((def, None));
+                    }
+                }
+                Some(NodeKind::Prim(PrimOp::Div | PrimOp::Mod))
+                    if module
+                        .node_inputs(nid)
+                        .and_then(|ins| ins.get(1).copied())
+                        .and_then(|rhs| const_i64_of(module, rhs))
+                        .is_some_and(|d| d > 0) => {}
+                Some(kind) if crate::hoist::is_fallible_kind(kind) => return true,
+                Some(_) => {}
+                None => return true,
+            }
+        }
+    }
+    false
 }

@@ -51,6 +51,7 @@ pub(super) fn classify_param(
     cache: &LayoutCache,
     pid: CTypeId,
     layout: &TypeLayout,
+    variadic: bool,
     regs: &mut RegAllocator,
 ) -> Result<ParamPassing, CLayoutError> {
     if layout.is_zero_sized {
@@ -60,7 +61,11 @@ pub(super) fn classify_param(
     let is_agg = is_aggregate(arena.get(pid));
     match spec.target {
         CAbiTarget::SysVAmd64 => classify_sysv_param(arena, cache, pid, layout, regs),
-        CAbiTarget::Aarch64Aapcs64 => classify_aapcs64_param(arena.get(pid), layout, regs),
+        CAbiTarget::Aarch64Aapcs64 => classify_arm64_param(arena.get(pid), layout, 8, true, regs),
+        CAbiTarget::Aarch64Apple => classify_arm64_param(arena.get(pid), layout, 1, true, regs),
+        CAbiTarget::Aarch64Windows => {
+            classify_arm64_param(arena.get(pid), layout, 8, !variadic, regs)
+        }
         CAbiTarget::Win64 => classify_win64_param(arena.get(pid), is_agg, layout, regs),
         CAbiTarget::Wasm32 => {
             if is_agg && !is_wasm_single_scalar_agg(arena, cache, pid) {
@@ -116,12 +121,14 @@ fn classify_sysv_param(
     })
 }
 
-fn classify_aapcs64_param(
+fn classify_arm64_param(
     ty: Option<&CType>,
     layout: &TypeLayout,
+    slot_min: u64,
+    allow_fp_regs: bool,
     regs: &mut RegAllocator,
 ) -> Result<ParamPassing, CLayoutError> {
-    if matches!(ty, Some(CType::Prim(CPrim::LongDouble))) {
+    if allow_fp_regs && matches!(ty, Some(CType::Prim(CPrim::LongDouble))) {
         if regs.fp_used < 8 {
             let r = regs.fp_used;
             regs.fp_used += 1;
@@ -131,14 +138,14 @@ fn classify_aapcs64_param(
             });
         }
         regs.fp_used = 8;
-        let offset = regs.alloc_stack(layout.size, layout.align, 8)?;
+        let offset = regs.alloc_stack(layout.size, layout.align, slot_min)?;
         return Ok(ParamPassing::StackMemory {
             offset,
             size: layout.size,
-            align: layout.align.max(8),
+            align: layout.align.max(slot_min),
         });
     }
-    if let Some(hfa) = layout.hfa {
+    if allow_fp_regs && let Some(hfa) = layout.hfa {
         let count = hfa.count;
         if regs.fp_used + count <= 8 {
             let start = regs.fp_used;
@@ -149,11 +156,11 @@ fn classify_aapcs64_param(
             });
         }
         regs.fp_used = 8;
-        let offset = regs.alloc_stack(layout.size, layout.align, 8)?;
+        let offset = regs.alloc_stack(layout.size, layout.align, slot_min)?;
         return Ok(ParamPassing::StackMemory {
             offset,
             size: layout.size,
-            align: layout.align.max(8),
+            align: layout.align.max(slot_min),
         });
     }
     if layout.size > 16 {
@@ -180,11 +187,11 @@ fn classify_aapcs64_param(
         });
     }
     regs.int_used = 8;
-    let offset = regs.alloc_stack(layout.size, layout.align, 8)?;
+    let offset = regs.alloc_stack(layout.size, layout.align, slot_min)?;
     Ok(ParamPassing::StackMemory {
         offset,
         size: layout.size,
-        align: layout.align.max(8),
+        align: layout.align.max(slot_min),
     })
 }
 

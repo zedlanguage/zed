@@ -130,6 +130,22 @@ fn emit_hash_small_str_key(b: &mut FunctionBuilder<'_>, kt: Value, kp: Value, le
     emit_mix64(b, final_x)
 }
 
+fn call_map_rt_word<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    sym: ClifFuncId,
+    rest: &[Value],
+) -> (Value, Value) {
+    let atoms_ptr = fl.atoms_ptr_val();
+    let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
+    let mut args = Vec::with_capacity(2 + rest.len());
+    args.push(fl.ctx_val);
+    args.push(atoms_ptr);
+    args.extend_from_slice(rest);
+    let call = fl.builder.ins().call(callee, &args);
+    let r = fl.builder.inst_results(call);
+    (r[0], r[1])
+}
+
 /// Emits an inline `MapLen` fast path for [`ObjTag::FlatMap`]: always checks
 /// `mt == tag::HEAP_PTR` first, verifies non-null and `ObjTag::FlatMap`, then
 /// loads `RcHeader::len` directly with cold fallback to `zed_jit_len`.
@@ -140,6 +156,10 @@ pub(crate) fn emit_flat_map_len_fast<M: Module>(
 ) -> SsaVal {
     let base_v = inputs.first().map_or(SsaVal::Unit, |&vid| fl.val(vid));
     let (mt, mp) = box_to_word(&mut fl.builder, base_v);
+    if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+        let (rt, rp) = call_map_rt_word(fl, fl.mctx.rt.len, &[mt, mp]);
+        return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
+    }
     let slow_blk = fl.builder.create_block();
     let merge_blk = fl.builder.create_block();
     fl.builder.set_cold_block(slow_blk);
@@ -169,19 +189,7 @@ pub(crate) fn emit_flat_map_len_fast<M: Module>(
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
-    let atoms_ptr = fl.atoms_ptr_val();
-    let callee = fl
-        .mctx
-        .clif
-        .declare_func_in_func(fl.mctx.rt.len, fl.builder.func);
-    let call = fl
-        .builder
-        .ins()
-        .call(callee, &[fl.ctx_val, atoms_ptr, mt, mp]);
-    let (st, sp) = {
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
-    };
+    let (st, sp) = call_map_rt_word(fl, fl.mctx.rt.len, &[mt, mp]);
     fl.builder
         .ins()
         .jump(merge_blk, &[BlockArg::Value(st), BlockArg::Value(sp)]);
@@ -299,6 +307,10 @@ pub(crate) fn emit_flat_map_get_fast<M: Module>(
     let key_v = inputs.get(1).map_or(SsaVal::Unit, |&vid| fl.val(vid));
     let (mt, mp) = box_to_word(&mut fl.builder, map_v);
     let (kt, kp) = box_to_word(&mut fl.builder, key_v);
+    if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+        let (rt, rp) = call_map_rt_word(fl, slow_sym, &[mt, mp, kt, kp]);
+        return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
+    }
 
     let slow_blk = fl.builder.create_block();
     let merge_blk = fl.builder.create_block();
@@ -324,32 +336,12 @@ pub(crate) fn emit_flat_map_get_fast<M: Module>(
     let has_cap = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, cap, 0);
     guard_step(&mut fl.builder, has_cap, slow_blk);
 
-    let hash = emit_key_hash_dispatch(&mut fl.builder, kt, kp, slow_blk);
-    let mask = fl.builder.ins().iadd_imm_s(cap, -1);
-    let slot_idx = fl.builder.ins().band(hash, mask);
-    let slot_off = fl.builder.ins().imul_imm_u(slot_idx, SLOT_SIZE_I64);
-    let slots_base = fl.builder.ins().iadd_imm_s(mp, i64::from(FLAT_DATA_OFF));
-    let slot_ptr = fl.builder.ins().iadd(slots_base, slot_off);
-
-    let s_hash = fl
-        .builder
-        .ins()
-        .load(types::I64, mf, slot_ptr, SLOT_HASH_OFF);
-    let hash_eq = fl.builder.ins().icmp(IntCC::Equal, s_hash, hash);
-    guard_step(&mut fl.builder, hash_eq, slow_blk);
-    let s_kt = fl
-        .builder
-        .ins()
-        .load(types::I64, mf, slot_ptr, SLOT_KEY_TAG_OFF);
-    let kt_eq = fl.builder.ins().icmp(IntCC::Equal, s_kt, kt);
-    guard_step(&mut fl.builder, kt_eq, slow_blk);
-    let s_kp = fl
-        .builder
-        .ins()
-        .load(types::I64, mf, slot_ptr, SLOT_KEY_PAY_OFF);
-    let kp_eq = fl.builder.ins().icmp(IntCC::Equal, s_kp, kp);
-    guard_step(&mut fl.builder, kp_eq, slow_blk);
-
+    let hash = if matches!(key_v, SsaVal::I64(_)) {
+        emit_hash_i64_key(&mut fl.builder, kp)
+    } else {
+        emit_key_hash_dispatch(&mut fl.builder, kt, kp, slow_blk)
+    };
+    let slot_ptr = probe_flat_map_slot(&mut fl.builder, mf, mp, cap, hash, (kt, kp), slow_blk);
     let vt = fl
         .builder
         .ins()
@@ -362,16 +354,7 @@ pub(crate) fn emit_flat_map_get_fast<M: Module>(
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
-    let atoms_ptr = fl.atoms_ptr_val();
-    let callee = fl.mctx.clif.declare_func_in_func(slow_sym, fl.builder.func);
-    let call = fl
-        .builder
-        .ins()
-        .call(callee, &[fl.ctx_val, atoms_ptr, mt, mp, kt, kp]);
-    let (st, sp) = {
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
-    };
+    let (st, sp) = call_map_rt_word(fl, slow_sym, &[mt, mp, kt, kp]);
     fl.builder
         .ins()
         .jump(merge_blk, &[BlockArg::Value(st), BlockArg::Value(sp)]);
@@ -383,6 +366,32 @@ pub(crate) fn emit_flat_map_get_fast<M: Module>(
     unbox_from_word(&mut fl.builder, out_repr, rt, rp)
 }
 
+fn probe_flat_map_slot(
+    b: &mut FunctionBuilder<'_>,
+    mf: MachMemFlags,
+    mp: Value,
+    cap: Value,
+    hash: Value,
+    (kt, kp): (Value, Value),
+    slow_blk: Block,
+) -> Value {
+    let mask = b.ins().iadd_imm_s(cap, -1);
+    let slot_idx = b.ins().band(hash, mask);
+    let slot_off = b.ins().imul_imm_u(slot_idx, SLOT_SIZE_I64);
+    let slots_base = b.ins().iadd_imm_s(mp, i64::from(FLAT_DATA_OFF));
+    let slot_ptr = b.ins().iadd(slots_base, slot_off);
+    let s_hash = b.ins().load(types::I64, mf, slot_ptr, SLOT_HASH_OFF);
+    let h_eq = b.ins().icmp(IntCC::Equal, s_hash, hash);
+    guard_step(b, h_eq, slow_blk);
+    let s_kt = b.ins().load(types::I64, mf, slot_ptr, SLOT_KEY_TAG_OFF);
+    let kt_eq = b.ins().icmp(IntCC::Equal, s_kt, kt);
+    guard_step(b, kt_eq, slow_blk);
+    let s_kp = b.ins().load(types::I64, mf, slot_ptr, SLOT_KEY_PAY_OFF);
+    let kp_eq = b.ins().icmp(IntCC::Equal, s_kp, kp);
+    guard_step(b, kp_eq, slow_blk);
+    slot_ptr
+}
+
 /// Inline `MapSet` in-place update fast path for uniquely-owned (`rc == 1`)
 /// [`ObjTag::FlatMap`] with `Int`/`SmallString` key and non-heap old/new values,
 /// falling back coldly to `zed_jit_pmap_set_owned` on miss, collision, `rc > 1`, or heap values.
@@ -392,12 +401,16 @@ pub(crate) fn emit_flat_map_set_fast<M: Module>(
     slow_sym: ClifFuncId,
     out_repr: ValRepr,
 ) -> SsaVal {
-    let map_val = fl.val(inputs[0]);
-    let key_val = fl.val(inputs[1]);
-    let val_val = fl.val(inputs[2]);
+    let map_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
+    let key_val = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
+    let val_val = inputs.get(2).map_or(SsaVal::Unit, |&v| fl.val(v));
     let (mt, mp) = box_to_word(&mut fl.builder, map_val);
     let (kt, kp) = box_to_word(&mut fl.builder, key_val);
     let (vt, vp) = box_to_word(&mut fl.builder, val_val);
+    if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+        let (rt, rp) = call_map_rt_word(fl, slow_sym, &[mt, mp, kt, kp, vt, vp]);
+        return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
+    }
     let b = &mut fl.builder;
     let slow_blk = b.create_block();
     let merge_blk = b.create_block();
@@ -426,21 +439,12 @@ pub(crate) fn emit_flat_map_set_fast<M: Module>(
     let has_cap = b.ins().icmp_imm_s(IntCC::NotEqual, cap, 0);
     guard_step(b, has_cap, slow_blk);
 
-    let hash = emit_key_hash_dispatch(b, kt, kp, slow_blk);
-    let mask = b.ins().iadd_imm_s(cap, -1);
-    let slot_idx = b.ins().band(hash, mask);
-    let slot_off = b.ins().imul_imm_u(slot_idx, SLOT_SIZE_I64);
-    let slots_base = b.ins().iadd_imm_s(mp, i64::from(FLAT_DATA_OFF));
-    let slot_ptr = b.ins().iadd(slots_base, slot_off);
-    let s_hash = b.ins().load(types::I64, mf, slot_ptr, SLOT_HASH_OFF);
-    let h_eq = b.ins().icmp(IntCC::Equal, s_hash, hash);
-    guard_step(b, h_eq, slow_blk);
-    let s_kt = b.ins().load(types::I64, mf, slot_ptr, SLOT_KEY_TAG_OFF);
-    let kt_eq = b.ins().icmp(IntCC::Equal, s_kt, kt);
-    guard_step(b, kt_eq, slow_blk);
-    let s_kp = b.ins().load(types::I64, mf, slot_ptr, SLOT_KEY_PAY_OFF);
-    let kp_eq = b.ins().icmp(IntCC::Equal, s_kp, kp);
-    guard_step(b, kp_eq, slow_blk);
+    let hash = if matches!(key_val, SsaVal::I64(_)) {
+        emit_hash_i64_key(b, kp)
+    } else {
+        emit_key_hash_dispatch(b, kt, kp, slow_blk)
+    };
+    let slot_ptr = probe_flat_map_slot(b, mf, mp, cap, hash, (kt, kp), slow_blk);
     let old_vt = b.ins().load(types::I64, mf, slot_ptr, SLOT_VAL_TAG_OFF);
     let old_scalar = b
         .ins()
@@ -453,16 +457,7 @@ pub(crate) fn emit_flat_map_set_fast<M: Module>(
 
     b.switch_to_block(slow_blk);
     b.seal_block(slow_blk);
-    let atoms_ptr = fl.atoms_ptr_val();
-    let callee = fl.mctx.clif.declare_func_in_func(slow_sym, fl.builder.func);
-    let call = fl
-        .builder
-        .ins()
-        .call(callee, &[fl.ctx_val, atoms_ptr, mt, mp, kt, kp, vt, vp]);
-    let (st, sp) = {
-        let r = fl.builder.inst_results(call);
-        (r[0], r[1])
-    };
+    let (st, sp) = call_map_rt_word(fl, slow_sym, &[mt, mp, kt, kp, vt, vp]);
     fl.builder
         .ins()
         .jump(merge_blk, &[BlockArg::Value(st), BlockArg::Value(sp)]);
@@ -477,13 +472,5 @@ pub(crate) fn emit_flat_map_set_fast<M: Module>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn const_mix64_runtime_matches_compile_time_eval() {
-        assert_eq!(const_mix64(0), const { const_mix64(0) });
-        assert_eq!(const_mix64(1), const { const_mix64(1) });
-        assert_ne!(const_mix64(0x517c_c1b7_2722_0a95), 0);
-    }
-}
+#[path = "ssa_flat_map_tests.rs"]
+mod tests;

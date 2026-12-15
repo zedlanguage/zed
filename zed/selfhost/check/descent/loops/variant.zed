@@ -7,11 +7,13 @@ import check.descent.loops.variant_extract.{
   LoopMeta,
   MAX_SYNC_PATHS,
   collect_carry_forward_vars,
+  expr_is_int,
   extract_var_updates,
 };
 
 import check.descent.loops.variant_linear.{
   LinearExpr,
+  ParseSyms,
   StepVal,
   lin_add,
   lin_add_scaled,
@@ -33,11 +35,15 @@ import syntax.ast.expr_ops.{BinOp};
 
 import syntax.ast.ids.{ExprId, StmtId};
 
+import types.arena_node.{TypeArena, TypeId};
+
 /// Top-level stop statement kind inside a `loop` body.
 type TopStopKind = #whileStop | #untilStop;
 
 /// Extracts a positive linear bound `V >= 1` from a single comparison stop guard.
 local extract_cmp_bound(
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
   ast: AstArena,
   it: StringInterner,
   op: BinOp,
@@ -45,15 +51,16 @@ local extract_cmp_bound(
   is_until: bool,
   lhs: ExprId,
   rhs: ExprId,
-  variant_syms: Map(int, bool),
-) -> LinearExpr | #none {
+  syms: ParseSyms,
+) -> LinearExpr | #none = if !expr_is_int(arena, expr_types, ast, lhs)
+  || !expr_is_int(arena, expr_types, ast, rhs) { #none } else {
   empty_env: Map(int, StepVal) = Map();
   pair: (LinearExpr, LinearExpr) | #none = if is_until {
-    parse_until_linear_pair(ast, it, lhs, rhs, variant_syms, empty_env)
+    parse_until_linear_pair(ast, it, lhs, rhs, syms, empty_env)
   } else {
-    match parse_linear(ast, it, lhs, variant_syms, empty_env) {
+    match parse_linear(ast, it, lhs, syms, empty_env) {
       #none -> #none,
-      la -> match parse_linear(ast, it, rhs, variant_syms, empty_env) { #none -> #none, ra -> (la, ra) },
+      la -> match parse_linear(ast, it, rhs, syms, empty_env) { #none -> #none, ra -> (la, ra) },
     }
   };
   match pair {
@@ -68,14 +75,16 @@ local extract_cmp_bound(
       } else if op is #ge && pos || op is #lt && !pos { lin_add(lin_sub(la, ra), one) } else { #none }
     },
   }
-}
+};
 
 /// Collects candidate linear stop bounds from top-level `while` / `until` clauses.
 local collect_stop_bounds(
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
   ast: AstArena,
   it: StringInterner,
   top_stops: [(TopStopKind, ExprId)],
-  variant_syms: Map(int, bool),
+  syms: ParseSyms,
 ) -> [LinearExpr] {
   w0 = loop i {
     initial .w: [(ExprId, bool, bool)] = [];
@@ -110,7 +119,18 @@ local collect_stop_bounds(
           w' = rest.push((b.rhs, false, item[2])).push((b.lhs, false, item[2]));
         } else {
           w' = rest;
-          out' = match extract_cmp_bound(ast, it, b.op, item[1], item[2], b.lhs, b.rhs, variant_syms) {
+          out' = match extract_cmp_bound(
+            arena,
+            expr_types,
+            ast,
+            it,
+            b.op,
+            item[1],
+            item[2],
+            b.lhs,
+            b.rhs,
+            syms,
+          ) {
             #none -> out,
             lin -> out.push(lin),
           };
@@ -272,7 +292,7 @@ local verify_candidate(
         #outOfBounds -> {
           ok' = false;
         },
-        vp -> if !meta.initialized.contains(vp[0].raw) || meta.step_locals.contains(vp[0].raw) {
+        vp -> if !meta.initialized.contains(vp[0].raw) || meta.bound_locals.contains(vp[0].raw) {
           ok' = false;
         } else {
           match updates.get(vp[0].raw) {
@@ -313,6 +333,8 @@ local verify_candidate(
 
 /// Synthesizes or validates a multi-variable linear/halving loop variant (`Some(is_log)` or `#none`).
 verify_multi_var_loop_variant(
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
   ast: AstArena,
   it: StringInterner,
   top_stmts: [StmtId],
@@ -321,12 +343,13 @@ verify_multi_var_loop_variant(
   explicit_measure: ExprId | #none,
 ) -> bool | #none {
   carry = collect_carry_forward_vars(ast, meta);
-  upds = extract_var_updates(ast, it, top_stmts, meta, carry);
-  sbs = collect_stop_bounds(ast, it, top_stops, meta.variant_syms);
+  upds = extract_var_updates(arena, expr_types, ast, it, top_stmts, meta, carry);
+  syms = ParseSyms(variant_syms: meta.variant_syms, bound_locals: meta.bound_locals);
+  sbs = collect_stop_bounds(arena, expr_types, ast, it, top_stops, syms);
   empty_env: Map(int, StepVal) = Map();
   cands: [LinearExpr] = match explicit_measure {
     #none -> sbs,
-    me -> match parse_linear(ast, it, me, meta.variant_syms, empty_env) {
+    me -> match parse_linear(ast, it, me, syms, empty_env) {
       #none -> [],
       ml -> loop i {
         initial .a: [LinearExpr] = [];

@@ -8,7 +8,7 @@ use zed_zir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModul
 use super::clone::{collect_subtree_regions, const_i64_of, sanitize_cloned_fact};
 use super::hoist::{
     ConsumerAccSlot, CountedStreamConsumer, find_sole_theta_only, region_has_only_consts,
-    subtree_is_pure_no_load_param,
+    subtree_is_pure_no_load_param, subtree_may_fail,
 };
 use super::hoist_range::{
     elem_type_cannot_trigger_else, equal_init_vals, match_consumer_pre_guard,
@@ -51,36 +51,28 @@ pub(super) fn match_counted_stream_consumer(
     let brs = module.gamma_branches(branches)?;
     let g_ins = module.node_inputs(cand_nid)?;
     let g_outs = module.node_outputs(cand_nid)?;
-    if brs.len() != 2 || g_ins.is_empty() {
-        return None;
-    }
+    let &[br_zero, br_run] = brs else { return None };
     let (pre_len_node, pre_cmp_node, len_pre) =
-        match_consumer_pre_guard(module, rid, mid, g_ins[0])?;
-    let (br_zero, br_run) = (brs[0], brs[1]);
-    if !region_has_only_consts(module, br_zero) {
-        return None;
-    }
+        match_consumer_pre_guard(module, rid, mid, *g_ins.first()?)?;
     let (cons_theta, cons_body) = find_sole_theta_only(module, br_run)?;
-    if !subtree_is_pure_no_load_param(module, cons_body, pure_funcs) {
+    if !region_has_only_consts(module, br_zero)
+        || !subtree_is_pure_no_load_param(module, cons_body, pure_funcs)
+    {
         return None;
     }
-    extract_consumer_from_theta(
-        module,
-        uses,
-        mid,
-        &ConsumerGuardHeader {
-            cand_nid,
-            pre_len_node,
-            pre_cmp_node,
-            len_pre,
-            g_fwd: &g_ins[1..],
-            g_outs,
-            br_zero,
-            br_run,
-            cons_theta,
-            cons_body,
-        },
-    )
+    let hdr = ConsumerGuardHeader {
+        cand_nid,
+        pre_len_node,
+        pre_cmp_node,
+        len_pre,
+        g_fwd: &g_ins[1..],
+        g_outs,
+        br_zero,
+        br_run,
+        cons_theta,
+        cons_body,
+    };
+    extract_consumer_from_theta(module, uses, mid, &hdr)
 }
 
 fn extract_consumer_from_theta(
@@ -112,8 +104,7 @@ fn extract_consumer_from_theta(
     if const_i64_of(module, res_br(rreg, t_ins[0])) != Some(0) {
         return None;
     }
-    let mut acc_slots = Vec::new();
-    let mut live_t_slots: FastHashSet<usize> = FastHashSet::default();
+    let (mut acc_slots, mut live_t_slots) = (Vec::new(), FastHashSet::default());
     for (g_slot, &g_out) in hdr.g_outs.iter().enumerate() {
         if uses.get(&g_out).copied().unwrap_or(0) == 0 {
             continue;
@@ -121,8 +112,13 @@ fn extract_consumer_from_theta(
         let init_z = res_br(zreg, *zreg.results.get(g_slot)?);
         let rv = *rreg.results.get(g_slot)?;
         let t_slot = t_outs.iter().position(|&o| o == rv)?;
+        let dead_init = module
+            .values
+            .get(init_z)
+            .is_none_or(|d| d.region == hdr.br_zero || d.region == hdr.br_run);
         if t_slot == 0
             || !live_t_slots.insert(t_slot)
+            || dead_init
             || !equal_init_vals(module, init_z, res_br(rreg, t_ins[t_slot]))
         {
             return None;
@@ -135,10 +131,9 @@ fn extract_consumer_from_theta(
             fact: sanitize_cloned_fact(module.edge_fact(breg.params[t_slot])),
         });
     }
-    if acc_slots.is_empty() {
-        return None;
-    }
-    build_consumer_body_plan(module, mid, hdr, rreg, &live_t_slots, acc_slots)
+    (!acc_slots.is_empty())
+        .then(|| build_consumer_body_plan(module, mid, hdr, rreg, &live_t_slots, acc_slots))
+        .flatten()
 }
 
 fn slot_is_loop_invariant(
@@ -148,11 +143,8 @@ fn slot_is_loop_invariant(
     next_v: ValueId,
     depth: usize,
 ) -> bool {
-    if param_v == next_v {
-        return true;
-    }
-    if depth >= 4 {
-        return false;
+    if param_v == next_v || depth >= 4 {
+        return param_v == next_v;
     }
     let Some(ValueOrigin::NodeOutput { node: gn, index }) =
         module.values.get(next_v).map(|d| d.origin)
@@ -216,16 +208,16 @@ fn classify_theta_invariant_slots(
         let body_param = breg.params[s];
         let is_invariant =
             slot_is_loop_invariant(module, hdr.cons_body, body_param, breg.results[1 + s], 0);
-        if outer_v == mid {
+        if outer_v == mid || outer_v == hdr.len_pre {
             if !is_invariant {
                 return None;
             }
-            mid_aliases.insert(body_param);
-        } else if outer_v == hdr.len_pre {
-            if !is_invariant {
-                return None;
-            }
-            len_aliases.insert(body_param);
+            let target = if outer_v == mid {
+                &mut mid_aliases
+            } else {
+                &mut len_aliases
+            };
+            target.insert(body_param);
         } else if matches!(module.values.get(outer_v)?.region, r if r == hdr.br_run || r == hdr.br_zero)
         {
             disallowed_mutated.push(body_param);
@@ -275,8 +267,7 @@ fn build_consumer_body_plan(
         .into_iter()
         .collect();
     let mut disallowed = inv.mid_aliases;
-    disallowed.extend(inv.len_aliases);
-    disallowed.extend(inv.disallowed_mutated);
+    disallowed.extend(inv.len_aliases.into_iter().chain(inv.disallowed_mutated));
     let (slice_plan, uses_idx, captured_outer_vals) = slice_with_internal_state_closure(
         module,
         hdr.cons_body,
@@ -291,6 +282,12 @@ fn build_consumer_body_plan(
         },
         &mut acc_slots,
     )?;
+    let may_fail = subtree_may_fail(
+        module,
+        hdr.cons_body,
+        Some(&allowed_mid_nodes),
+        Some(&slice_plan.live_nodes),
+    );
     Some(CountedStreamConsumer {
         outer_node: hdr.cand_nid,
         pre_len_node: hdr.pre_len_node,
@@ -303,6 +300,7 @@ fn build_consumer_body_plan(
         acc_slots,
         slice_plan,
         captured_outer_vals,
+        may_fail,
     })
 }
 
@@ -382,23 +380,20 @@ fn verify_gamma_step_lt(
     depth: usize,
     is_valid_len: impl Fn(ValueId) -> bool,
 ) -> bool {
-    let (
-        Some(ValueOrigin::NodeOutput {
-            node: gn0,
-            index: 0,
-        }),
-        Some(ValueOrigin::NodeOutput {
-            node: gn1,
-            index: 1,
-        }),
-    ) = (
-        module.values.get(cont_val).map(|d| d.origin),
-        module.values.get(next_j_val).map(|d| d.origin),
-    )
+    let Some(ValueOrigin::NodeOutput {
+        node: gn0,
+        index: 0,
+    }) = module.values.get(cont_val).map(|d| d.origin)
     else {
         return false;
     };
-    if gn0 != gn1 || module.nodes.get(gn0).map(|n| n.region) != Some(rid) {
+    if module.values.get(next_j_val).map(|d| d.origin)
+        != Some(ValueOrigin::NodeOutput {
+            node: gn0,
+            index: 1,
+        })
+        || module.nodes.get(gn0).map(|n| n.region) != Some(rid)
+    {
         return false;
     }
     let Some(NodeKind::Gamma { branches }) = module.nodes.get(gn0).map(|n| n.kind) else {
@@ -490,6 +485,7 @@ pub(super) fn collect_body_elem_reads(
                     && i == j_param
                 {
                     elem_vals.push(*module.node_outputs(nid)?.first()?);
+                    allowed_nodes.insert(nid);
                     allowed_nodes.insert(ag_nid);
                 }
             }

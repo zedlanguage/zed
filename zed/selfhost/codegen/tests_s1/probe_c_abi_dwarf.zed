@@ -38,14 +38,16 @@ import codegen.s1_core.str_util.{fmt_int};
 
 import span.types.{span_synthetic};
 
-/// Selects [CAbiTarget] from integer index `0..=5`.
+/// Selects [CAbiTarget] from integer index `0..=7`.
 local target_of(idx: int) -> CAbiTarget = match idx {
   0 -> #sysVAmd64,
   1 -> #aarch64Aapcs64,
   2 -> #win64,
   3 -> #wasm32,
   4 -> #rv32Im,
-  _ -> #cortexM,
+  5 -> #cortexM,
+  6 -> #aarch64Apple,
+  _ -> #aarch64Windows,
 };
 
 /// Solves a canonical struct `{ u8 a; i64 b; u32 flags:5; u32 mode:3; }` on [target_idx].

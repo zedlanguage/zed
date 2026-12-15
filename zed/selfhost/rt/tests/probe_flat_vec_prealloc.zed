@@ -1,5 +1,18 @@
 //! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
 
+import rt.flat_slab.{
+  FLAT_SLAB_MAX_CAP,
+  bucket_for_cap,
+  bucket_for_size,
+  flat_slab_default,
+  flat_slab_drain_dealloc,
+  flat_slab_drain_tuple2,
+  flat_slab_new,
+  flat_slab_pooled_len,
+  flat_slab_pop_recycled,
+  flat_slab_try_recycle,
+};
+
 import rt.flat_vec_prealloc.{
   array_prealloc_boxed,
   array_prealloc_flat_f64,
@@ -9,7 +22,47 @@ import rt.flat_vec_prealloc.{
 
 import rt.heap.{heap_new, heap_release_live, rt_heap_live_objects};
 
-/// Exercises budget-clamped loop-builder preallocation across all three array kinds.
+import rt.heap_raw.{RtHeap, heap_opt_ptr};
+
+import rt.heap_tags.{header_size, obj_tag_flat_f64, obj_tag_flat_i64};
+
+import rt.iter_drop_raw.{intrusive_queue_new};
+
+/// Verifies `FlatSlab` bucket mapping, cross-tag recycling, and teardown draining on dead slots.
+local check_flat_slab_invariants(heap: RtHeap, dead_a: int, dead_b: int) -> bool {
+  b_ok = match (
+    bucket_for_cap(0),
+    bucket_for_cap(1),
+    bucket_for_cap(FLAT_SLAB_MAX_CAP),
+    bucket_for_cap(FLAT_SLAB_MAX_CAP + 1),
+    bucket_for_size(header_size()),
+    bucket_for_size(header_size() + 4),
+    bucket_for_size(header_size() + 8),
+    bucket_for_size(header_size() + FLAT_SLAB_MAX_CAP * 8),
+    bucket_for_size(header_size() + (FLAT_SLAB_MAX_CAP + 1) * 8),
+  ) {
+    (#none, #some(0), #some(63), #none, #none, #none, #some(0), #some(63), #none) -> true,
+    _ -> false,
+  };
+  sz4 = header_size() + 4 * 8;
+  (h1, s1, rec1) = flat_slab_try_recycle(heap, flat_slab_new(), dead_a, obj_tag_flat_i64(), sz4);
+  (pop1, s2, tq1) = flat_slab_pop_recycled(h1, s1, obj_tag_flat_f64(), 4, intrusive_queue_new());
+  (h2, s3, rec2) = flat_slab_try_recycle(h1, s2, dead_b, obj_tag_flat_f64(), sz4);
+  (h3, s4) = flat_slab_drain_dealloc(h2, s3);
+  (h4, tq2) = flat_slab_drain_tuple2(h3, tq1);
+  b_ok
+    && rec1
+    && rec2
+    && flat_slab_pooled_len(s1) == 1
+    && pop1 == dead_a
+    && flat_slab_pooled_len(s2) == 0
+    && flat_slab_pooled_len(s4) == 0
+    && flat_slab_pooled_len(flat_slab_default()) == 0
+    && tq2.len == 0
+    && rt_heap_live_objects(h4) == 0
+}
+
+/// Exercises budget-clamped loop-builder preallocation across all three array kinds and `FlatSlab` pooling.
 probe_flat_vec_prealloc(cap: int) -> [int] = match heap_alloc_array_with_capacity(
   heap_new(),
   array_prealloc_flat_i64(),
@@ -21,8 +74,10 @@ probe_flat_vec_prealloc(cap: int) -> [int] = match heap_alloc_array_with_capacit
     (h2, w2) -> match heap_alloc_array_with_capacity(h2, array_prealloc_boxed(), cap) {
       #rtErr(_) -> [-3],
       (h3, w3) -> {
+        a1 = heap_opt_ptr(w1);
+        a2 = heap_opt_ptr(w2);
         h4 = heap_release_live(heap_release_live(heap_release_live(h3, w1), w2), w3);
-        [rt_heap_live_objects(h4), cap]
+        if check_flat_slab_invariants(h4, a1, a2) { [rt_heap_live_objects(h4), cap] } else { [-4] }
       },
     },
   },

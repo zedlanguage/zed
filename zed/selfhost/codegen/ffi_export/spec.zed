@@ -120,6 +120,8 @@ fp_isolation_for_target(target: CAbiTarget) -> FpIsolationPlan = match target {
   #sysVAmd64 -> #saveRestoreMxcsr,
   #win64 -> #saveRestoreMxcsr,
   #aarch64Aapcs64 -> #saveRestoreFpcr,
+  #aarch64Apple -> #saveRestoreFpcr,
+  #aarch64Windows -> #saveRestoreFpcr,
   #rv32Im -> #saveRestoreFcsr,
   #cortexM -> #saveRestoreFpscr,
   #wasm32 -> #wasmFixedIeee,

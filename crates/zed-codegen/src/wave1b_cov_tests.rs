@@ -141,6 +141,7 @@ fn ssa_emit_helpers_reactive_resource_rpc_lower_cleanly_to_object() -> TestRes {
 
     let mut mctx = LowerModuleCtx {
         wavefront_2d_families: Default::default(),
+        ct_rc_scopes: crate::ssa_flat_mut::CtRcScopeIndex::default(),
         zir: &zir,
         rc: &rc,
         opt: &opt,

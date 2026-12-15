@@ -97,6 +97,18 @@ fn enter_expr(
                 stack.push(WalkItem::Enter(first.iter));
             }
         }
+        Expr::Remap(r) => {
+            stack.push(WalkItem::LeaveLoop);
+            if let Some(red) = r.reducer {
+                stack.push(WalkItem::Enter(red));
+            }
+            stack.push(WalkItem::Enter(r.out_val));
+            for k in r.out_keys.iter().rev() {
+                stack.push(WalkItem::Enter(k.expr));
+            }
+            stack.push(WalkItem::EnterLoop);
+            stack.push(WalkItem::Enter(r.source));
+        }
         _ => {
             kids.clear();
             push_non_block_children(expr, kids);

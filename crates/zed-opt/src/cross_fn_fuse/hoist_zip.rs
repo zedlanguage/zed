@@ -20,7 +20,7 @@ use super::clone::{
     clone_region_nodes_full, clone_single_node_full, collect_subtree_regions, const_i64_of,
     handler_is_param_free, insert_nodes_before, sanitize_cloned_fact, topo_reorder_region_nodes,
 };
-use super::hoist::{ArrayPushProducer, subtree_is_pure_no_load_param};
+use super::hoist::{ArrayPushProducer, subtree_is_pure_no_load_param, subtree_may_fail};
 use super::hoist_parfold_emit::{
     alloc_passthrough_branch, emit_binop_in, emit_const_in, emit_gamma_2way,
 };
@@ -64,9 +64,9 @@ fn match_indexable_producer(
     prod: ArrayPushProducer,
     pure_funcs: &[bool],
 ) -> Option<IndexableProducer> {
+    let outs = module.node_outputs(prod.outer_node)?;
     if !prod.is_source_free_or_range
-        || module
-            .node_outputs(prod.outer_node)?
+        || outs
             .iter()
             .any(|&ov| ov != prod.mid_val && uses.get(&ov).copied().unwrap_or(0) != 0)
     {
@@ -236,9 +236,8 @@ fn collect_elem_slice_in_body(
         .copied()
         .filter(|&p| p != iv_param)
         .collect();
-    let mut need: FastHashSet<NodeId> = FastHashSet::default();
+    let (mut need, mut visited_vals) = (FastHashSet::default(), FastHashSet::default());
     let mut work = vec![elem_val];
-    let mut visited_vals: FastHashSet<ValueId> = FastHashSet::default();
     while let Some(v) = work.pop() {
         if !visited_vals.insert(v) {
             continue;
@@ -283,8 +282,10 @@ fn collect_elem_slice_in_body(
             }
         }
     }
-    let nodes = module.regions.get(body).map_or(&[][..], |r| &r.nodes[..]);
-    Some(nodes.iter().copied().filter(|n| need.contains(n)).collect())
+    (!subtree_may_fail(module, body, None, Some(&need))).then(|| {
+        let nodes = module.regions.get(body).map_or(&[][..], |r| &r.nodes[..]);
+        nodes.iter().copied().filter(|n| need.contains(n)).collect()
+    })
 }
 
 fn collect_exclusive_len_get_reads(

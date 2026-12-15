@@ -16,10 +16,10 @@ use crate::{CodegenError, dwarf_err};
 pub fn inspect_dwarf5_lines(elf_bytes: &[u8]) -> Result<Vec<DecodedLineEntry>, CodegenError> {
     let file = object::File::parse(elf_bytes).map_err(dwarf_err)?;
     let is_reloc = file.kind() == ObjectKind::Relocatable;
-    let text_bases = if is_reloc {
-        build_text_section_bases(&file)
+    let (text_bases, live_text_ranges) = if is_reloc {
+        (build_text_section_bases(&file), Vec::new())
     } else {
-        FastHashMap::default()
+        (FastHashMap::default(), collect_live_text_ranges(&file))
     };
 
     let load_sec = |id: GimliSection| -> Result<Vec<u8>, CodegenError> {
@@ -57,6 +57,15 @@ pub fn inspect_dwarf5_lines(elf_bytes: &[u8]) -> Result<Vec<DecodedLineEntry>, C
             if row.end_sequence() {
                 continue;
             }
+            let addr = row.address();
+            if !is_reloc
+                && !live_text_ranges.is_empty()
+                && !live_text_ranges
+                    .iter()
+                    .any(|&(lo, hi)| addr >= lo && addr < hi)
+            {
+                continue;
+            }
             let file_name = lh
                 .file(row.file_index())
                 .and_then(|fe| dwarf.attr_string(&unit, fe.path_name()).ok())
@@ -71,7 +80,7 @@ pub fn inspect_dwarf5_lines(elf_bytes: &[u8]) -> Result<Vec<DecodedLineEntry>, C
                 file: file_name,
                 line,
                 column,
-                address: row.address(),
+                address: addr,
             });
         }
     }
@@ -83,6 +92,13 @@ pub fn inspect_dwarf5_lines(elf_bytes: &[u8]) -> Result<Vec<DecodedLineEntry>, C
         )));
     }
     Ok(entries)
+}
+
+fn collect_live_text_ranges(file: &object::File<'_>) -> Vec<(u64, u64)> {
+    file.sections()
+        .filter(|s| s.kind() == SectionKind::Text && s.size() > 0 && s.address() > 0)
+        .map(|s| (s.address(), s.address().saturating_add(s.size())))
+        .collect()
 }
 
 fn build_text_section_bases(file: &object::File<'_>) -> FastHashMap<SectionIndex, u64> {

@@ -8,7 +8,7 @@
 //! Invariants: every cost is a `u64` value that saturates at `cost_u64_max()` and never wraps. Complexity:
 //! `cost_model_node_cost` is $O(k)$ in the child count; everything else is $O(1)$.
 
-import opt.egraph.node.{ENode, enode_is_wipe};
+import opt.egraph.node.{ENode, eac_mul, ebop_div, ebop_mod, ebop_pow, enode_is_wipe};
 
 import zir.arr.{get_int};
 
@@ -167,8 +167,11 @@ extract_config_validate(cfg: ExtractConfig) -> ExtractError {
 /// - [var_cost]: cost of an opaque variable leaf (`Var`).
 /// - [unary_cost]: cost of a standard unary operator (`Neg`/`Not`/`Abs`/etc.).
 /// - [wipe_cost]: cost of a `@cryptosafe` `Wipe` barrier node.
-/// - [binary_cost]: cost of a non-AC binary operator (`Sub`/`Div`/`Pow`/etc.).
-/// - [ac_base_cost]: base cost of an associative-commutative `AcMulti` operator.
+/// - [binary_cost]: cost of a cheap non-AC binary operator (`Sub`/`Shl`/`Shr`/comparisons).
+/// - [div_mod_cost]: cost of division or modulo (`Div`/`Mod`).
+/// - [pow_cost]: cost of exponentiation (`Pow`).
+/// - [ac_base_cost]: base cost of a lightweight `AcMulti` operator (`Add`/bitwise/etc.).
+/// - [mul_base_cost]: base cost of an `AcMulti` multiplication (`Mul`).
 /// - [ac_per_arg_cost]: marginal cost per operand of an `AcMulti` operator.
 /// - [ct_select_cost]: cost of a branch-free `CtSelect` operator.
 /// - [op_base_cost]: base cost of an extensible tagged `Op` node.
@@ -179,7 +182,10 @@ struct DefaultCostModel {
   unary_cost: int,
   wipe_cost: int,
   binary_cost: int,
+  div_mod_cost: int,
+  pow_cost: int,
   ac_base_cost: int,
+  mul_base_cost: int,
   ac_per_arg_cost: int,
   ct_select_cost: int,
   op_base_cost: int,
@@ -193,7 +199,10 @@ default_cost_model() -> DefaultCostModel = DefaultCostModel(
   unary_cost: 2,
   wipe_cost: 2,
   binary_cost: 3,
-  ac_base_cost: 2,
+  div_mod_cost: 12,
+  pow_cost: 16,
+  ac_base_cost: 1,
+  mul_base_cost: 3,
   ac_per_arg_cost: 1,
   ct_select_cost: 3,
   op_base_cost: 3,
@@ -211,9 +220,12 @@ default_cost_model() -> DefaultCostModel = DefaultCostModel(
 cost_model_op_cost(m: DefaultCostModel, node: ENode) -> int {
   if node.tag >= 1 && node.tag <= 5 { m.const_cost } else if node.tag == 6 { m.var_cost } else if node.tag
     == 7 { if enode_is_wipe(node) then m.wipe_cost else m.unary_cost } else if node.tag == 8 {
-    m.binary_cost
+    if node.op == ebop_div() || node.op == ebop_mod() { m.div_mod_cost } else if node.op == ebop_pow() {
+      m.pow_cost
+    } else { m.binary_cost }
   } else if node.tag == 9 {
-    cost_sat_add(m.ac_base_cost, cost_sat_mul(m.ac_per_arg_cost, node.children.len))
+    base = if node.op == eac_mul() then m.mul_base_cost else m.ac_base_cost;
+    cost_sat_add(base, cost_sat_mul(m.ac_per_arg_cost, node.children.len))
   } else if node.tag == 10 { m.ct_select_cost } else {
     cost_sat_add(m.op_base_cost, cost_sat_mul(m.op_per_arg_cost, node.children.len))
   }

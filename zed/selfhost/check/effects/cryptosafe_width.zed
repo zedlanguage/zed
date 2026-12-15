@@ -8,9 +8,11 @@
 
 import check.effects.cryptosafe_bind.{CryptoCtx, CryptoScan, crypto_scan_new};
 
-import check.effects.cryptosafe_prop.{propagate_secret_defs};
+import check.effects.cryptosafe_callee.{propagate_secret_defs};
 
-import check.effects.cryptosafe_scan.{collect_cryptosafe_and_secrets, expr_depends_on_secret};
+import check.effects.cryptosafe_prop.{expr_secret_mask};
+
+import check.effects.cryptosafe_scan.{collect_cryptosafe_and_secrets};
 
 import check.effects.cryptosafe_width_bounds.{
   IntBound,
@@ -22,6 +24,8 @@ import check.effects.cryptosafe_width_bounds.{
   ib_meet,
   type_bound,
 };
+
+import check.effects.dead_types.{DeadBranchTable};
 
 import check.s3_core.env.{CheckEnv, ResolvedView, check_env_expr_ty, check_env_push_diag, rv_expr_resolution};
 
@@ -295,17 +299,18 @@ local collect_offender_spans(
   expr_bounds: Map(int, IntBound),
   ordered: [ExprId],
 ) -> [Span] = loop i {
-  initial sec_memo: Map(int, bool) = Map();
+  initial sec_memo: Map(int, int) = Map();
   initial reported: Set(int) = Set();
   initial .out: [Span] = [];
   while i < ordered.len;
   eid = ordered[i] else #outOfBounds -> 0;
   if is_checked_int_op(ctx.ast, ctx.interner, eid) && expr_is_int_carrier(ctx.env, eid) {
     is_top = match expr_bounds.get(eid) { #notFound -> false, #top -> true, #fin(_, _) -> false };
-    if is_top {
-      dep = expr_depends_on_secret(ctx.ast, ctx.resolved, scan, eid, sec_memo);
+    cs_mask = scan.cryptosafe_exprs.get(eid) else #notFound -> 0;
+    if is_top && cs_mask != 0 {
+      dep = expr_secret_mask(ctx.ast, ctx.resolved, scan, eid, sec_memo);
       sec_memo' = dep.memo;
-      if dep.depends {
+      if bitAnd(dep.mask, cs_mask) != 0 {
         kids = push_bound_children(ctx.ast, eid, []);
         child_hit = loop j {
           initial .h = false;
@@ -335,6 +340,7 @@ local collect_offender_spans(
 /// Updated `CheckEnv`.
 check_cryptosafe_int_width(
   env: CheckEnv,
+  dead: DeadBranchTable,
   ast: AstArena,
   top_decls: [DeclId],
   resolved: ResolvedView,
@@ -343,7 +349,7 @@ check_cryptosafe_int_width(
   ctx = CryptoCtx(env:, ast:, resolved:, interner:);
   scan0 = collect_cryptosafe_and_secrets(ctx, top_decls, crypto_scan_new());
   if scan0.cryptosafe_exprs.len == 0 { env } else {
-    scan = propagate_secret_defs(ast, resolved, scan0);
+    scan = propagate_secret_defs(ctx, dead, scan0);
     bind_map = loop i {
       initial .m: Map(int, ExprId) = Map();
       while i < scan.bind_rhss.len;
@@ -353,7 +359,7 @@ check_cryptosafe_int_width(
     cs_list = loop raw {
       initial .out: [ExprId] = [];
       while raw < arena_expr_count(ast);
-      out' = if scan.cryptosafe_exprs.contains(raw) then out.push(raw) else out;
+      out' = if (scan.cryptosafe_exprs.get(raw) else #notFound -> 0) != 0 then out.push(raw) else out;
     }.out;
     ordered = sort_exprs_by_span(ast, cs_list);
     eval_res = loop i {
