@@ -353,3 +353,128 @@ fn flat_vec_hoisted_header_without_flat_licm_and_restitute_slow_set() {
     ctx.heap.release(arr).expect("rel_arr");
     assert_eq!(ctx.heap.live_objects(), 0);
 }
+
+#[test]
+fn large_module_non_loop_and_theta_loop_fast_path_gating_parity() {
+    let mut it = Interner::new();
+    let sp = Span::synthetic();
+    let oob = it.intern("outOfBounds");
+    let tag_sym = it.intern("okTag");
+    let mut mb = ModuleBuilder::new();
+    for k in 0..65 {
+        let (_, rp, _) = mb
+            .begin_function(it.intern(&format!("pad_vec_{k}")), &[], true, sp)
+            .expect("pad");
+        let (_, z) = mb
+            .emit_const(rp, ConstVal::Int(0.into()), i_f(), sp)
+            .expect("z");
+        mb.set_region_results(rp, &[z]).expect("pad_res");
+    }
+
+    let (mfid, r, ps) = mb
+        .begin_function(
+            it.intern("large_entry"),
+            &[ParamSpec::new(box_f()), ParamSpec::new(box_f())],
+            true,
+            sp,
+        )
+        .expect("large_entry");
+    mb.set_entry(mfid);
+    let (_, c0) = mb
+        .emit_const(r, ConstVal::Int(0.into()), i_f(), sp)
+        .expect("c0");
+    let (_, c1) = mb
+        .emit_const(r, ConstVal::Int(1.into()), i_f(), sp)
+        .expect("c1");
+    let (_, c9) = mb
+        .emit_const(r, ConstVal::Int(9.into()), i_f(), sp)
+        .expect("c9");
+
+    // Non-loop ArrayMake, ArrayPush, ArraySet, ArrayGet, ArrayLen, TupleGet, AtomIs, Eq, ElseHandle
+    let (_, a0) = mb
+        .emit_prim(r, PrimOp::ArrayMake, &[c1], ai_f(), sp)
+        .expect("a0");
+    let (_, a1) = mb
+        .emit_prim(r, PrimOp::ArrayPush, &[a0, c9], ai_f(), sp)
+        .expect("a1");
+    let (_, a2) = mb
+        .emit_prim(r, PrimOp::ArraySet, &[a1, c0, c9], ai_f(), sp)
+        .expect("a2");
+    let (_, alen) = mb
+        .emit_prim(r, PrimOp::ArrayLen, &[a2], i_f(), sp)
+        .expect("alen");
+    let (_, tup) = mb
+        .emit_prim(r, PrimOp::TupleMake, &[a2, alen, c1], box_f(), sp)
+        .expect("tup");
+    let (_, t_arr) = mb
+        .emit_prim(r, PrimOp::TupleGet(0), &[tup], ai_f(), sp)
+        .expect("t_arr");
+    let (_, _is_ok) = mb
+        .emit_prim(r, PrimOp::AtomIs(tag_sym), &[ps[0]], b_f(), sp)
+        .expect("is_ok");
+    let (_, _eq_w) = mb
+        .emit_prim(r, PrimOp::Eq, &[ps[0], ps[1]], b_f(), sp)
+        .expect("eq_w");
+
+    let (eb, _) = mb.create_region(RegionKind::ElseBody, &[]).expect("eb");
+    let (_, gv) = mb
+        .emit_prim(eb, PrimOp::ArrayGet, &[t_arr, c0], box_f(), sp)
+        .expect("gv");
+    mb.set_region_results(eb, &[gv]).expect("eb_res");
+    let (eh, _) = mb
+        .create_region(RegionKind::ElseHandler, &[ParamSpec::new(box_f())])
+        .expect("eh");
+    mb.set_region_results(eh, &[c0]).expect("eh_res");
+    let (_, eh_out) = mb
+        .emit_else_handle(
+            r,
+            eb,
+            &[ElseArm {
+                atom: oob,
+                handler: eh,
+            }],
+            None,
+            &[],
+            &[i_f()],
+            sp,
+        )
+        .expect("eh_out");
+
+    // Hot Theta loop inside the 66-function module (`in_hot_loop == true`)
+    let (tb, tps) = mb
+        .create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::new(i_f()), ParamSpec::new(i_f())],
+        )
+        .expect("tb");
+    let (_, lv) = mb
+        .emit_prim(tb, PrimOp::ArrayGet, &[t_arr, tps[0]], i_f(), sp)
+        .expect("lv");
+    let (_, ni) = mb
+        .emit_prim(tb, PrimOp::Add, &[tps[0], c1], i_f(), sp)
+        .expect("ni");
+    let (_, nacc) = mb
+        .emit_prim(tb, PrimOp::Add, &[tps[1], lv], i_f(), sp)
+        .expect("nacc");
+    let (_, cond) = mb
+        .emit_prim(tb, PrimOp::Lt, &[ni, alen], b_f(), sp)
+        .expect("cond");
+    mb.set_region_results(tb, &[cond, ni, nacc])
+        .expect("tb_res");
+    let (_, tout) = mb
+        .emit_theta(r, tb, &[c0, eh_out[0]], &[i_f(), i_f()], sp)
+        .expect("theta");
+    mb.set_region_results(r, &[tout[1]]).expect("res");
+
+    let zir = mb.finish();
+    let jit = compile_speed_jit(&zir, AtomTable::from_interner(&mut it));
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let w_atom = OwnedWord::atom(tag_sym.0);
+    let w_int = OwnedWord::int(9);
+    let res = jit
+        .call_by_name_owned(it.intern("large_entry"), &mut ctx, &[&w_atom, &w_int])
+        .expect("call");
+    assert_eq!(res.as_int(), Some(27));
+    ctx.heap.release(res).expect("rel");
+    assert_eq!(ctx.heap.live_objects(), 0);
+}
