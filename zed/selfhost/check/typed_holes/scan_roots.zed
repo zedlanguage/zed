@@ -79,8 +79,8 @@ local push_expr_list(xs: [ExprId], owner: SymId | #none, stack: [(ExprId, SymId 
   i' = i - 1;
 }.s;
 
-/// Steps one expression node [eid] while draining expression type roots.
-local step_expr_type_root(
+/// Pushes control-flow expression children (`#block`, `#lambda`, `#match`, `#for`, `#else`) onto stacks.
+local step_expr_ctrl_root(
   ast: AstArena,
   eid: ExprId,
   owner: SymId | #none,
@@ -92,7 +92,6 @@ local step_expr_type_root(
   def_ma = MatchArm(pat: -1, guard: #none, body: -1, span: span_synthetic());
   def_ea = ElseArm(pat: #none, body: -1, span: span_synthetic());
   match arena_expr(ast, eid) {
-    #is(ix) -> (ds, rest.push((ix.expr, owner)), out.push((ix.ty, owner))),
     #block(blk) -> {
       e0 = match blk.tail { #none -> rest, t -> rest.push((t, owner)) };
       sub = loop {
@@ -120,10 +119,6 @@ local step_expr_type_root(
       }.o;
       (ds, rest.push((lm.body, owner)), o1)
     },
-    #if(ix) -> {
-      e1 = match ix.else_branch { #none -> rest, eb -> rest.push((eb, owner)) };
-      (ds, e1.push((ix.then_branch, owner)).push((ix.cond, owner)), out)
-    },
     #match(mx) -> {
       e1 = loop {
         initial i = mx.arms.len - 1;
@@ -136,7 +131,6 @@ local step_expr_type_root(
       }.e;
       (ds, e1.push((mx.scrutinee, owner)), out)
     },
-    #loop(l) -> (ds, rest.push((l.body, owner)), out),
     #for(f) -> {
       e0 = rest.push((f.body, owner));
       e1 = match f.guard { #none -> e0, g -> e0.push((g, owner)) };
@@ -148,83 +142,6 @@ local step_expr_type_root(
         i' = i - 1;
       }.e;
       (ds, e2, out)
-    },
-    #unary(u) -> (ds, rest.push((u.operand, owner)), out),
-    #annotated(a) -> (ds, rest.push((a.expr, owner)), out),
-    #field(f) -> (ds, rest.push((f.receiver, owner)), out),
-    #safeField(f) -> (ds, rest.push((f.receiver, owner)), out),
-    #readFacet(rf) -> (ds, rest.push((rf.receiver, owner)), out),
-    #binary(b) -> (ds, rest.push((b.rhs, owner)).push((b.lhs, owner)), out),
-    #infixCall(ic) -> (ds, rest.push((ic.rhs, owner)).push((ic.lhs, owner)), out),
-    #index(ix) -> (ds, rest.push((ix.index, owner)).push((ix.receiver, owner)), out),
-    #range(r) -> {
-      e1 = match r.end { #none -> rest, en -> rest.push((en, owner)) };
-      (ds, e1.push((r.start, owner)), out)
-    },
-    #call(c) -> (ds, push_call_args(c.args, owner, rest).push((c.callee, owner)), out),
-    #methodCall(mc) -> (ds, push_call_args(mc.args, owner, rest).push((mc.receiver, owner)), out),
-    #mutMethodCall(mc) -> (ds, push_call_args(mc.args, owner, rest).push((mc.receiver, owner)), out),
-    #withFacet(wf) -> (ds, push_call_args(wf.args, owner, rest).push((wf.base, owner)), out),
-    #without(wo) -> {
-      e1 = match wo.args { #none -> rest, al -> push_call_args(al, owner, rest) };
-      (ds, e1.push((wo.base, owner)), out)
-    },
-    #tuple(xs) -> (ds, push_expr_list(xs, owner, rest), out),
-    #array(xs) -> (ds, push_expr_list(xs, owner, rest), out),
-    #parBool(pb) -> (ds, push_expr_list(pb.operands, owner, rest), out),
-    #record(fs) -> {
-      e1 = loop {
-        initial i = fs.len - 1;
-        initial .e = rest;
-        while i >= 0;
-        e' = match fs[i] { #outOfBounds -> e, f -> match f.value { #none -> e, v -> e.push((v, owner)) } };
-        i' = i - 1;
-      }.e;
-      (ds, e1, out)
-    },
-    #display(dp) -> match dp {
-      #empty -> (ds, rest, out),
-      #set(xs) -> (ds, push_expr_list(xs, owner, rest), out),
-      #map(ps) -> {
-        e1 = loop {
-          initial i = ps.len - 1;
-          initial .e = rest;
-          while i >= 0;
-          e' = match ps[i] { #outOfBounds -> e, kv -> e.push((kv[1], owner)).push((kv[0], owner)) };
-          i' = i - 1;
-        }.e;
-        (ds, e1, out)
-      },
-    },
-    #with(w) -> {
-      e1 = loop {
-        initial i = w.updates.len - 1;
-        initial .e = rest;
-        while i >= 0;
-        e' = match w.updates[i] { #outOfBounds -> e, u -> e.push((u.value, owner)) };
-        i' = i - 1;
-      }.e;
-      (ds, e1.push((w.base, owner)), out)
-    },
-    #stringInterp(si) -> {
-      e1 = loop {
-        initial i = si.parts.len - 1;
-        initial .e = rest;
-        while i >= 0;
-        e' = match si.parts[i] { #outOfBounds -> e, #hole(h) -> e.push((h, owner)), _ -> e };
-        i' = i - 1;
-      }.e;
-      (ds, e1, out)
-    },
-    #remap(rm) -> {
-      e0 = match rm.reducer { #none -> rest, rd -> rest.push((rd, owner)) };
-      e1 = loop j {
-        initial .st = e0.push((rm.out_val, owner));
-        while j < rm.out_keys.len;
-        idx = rm.out_keys.len - 1 - j;
-        st' = match rm.out_keys[idx] { #outOfBounds -> st, k -> st.push((k.expr, owner)) };
-      }.st;
-      (ds, e1.push((rm.source, owner)), out)
     },
     #else(ex) -> {
       e1 = loop {
@@ -240,6 +157,120 @@ local step_expr_type_root(
     _ -> (ds, rest, out),
   }
 }
+
+/// Pushes aggregate/collection expression children (`#record`, `#display`, `#with`, `#stringInterp`,
+/// `#remap`).
+local step_expr_agg_root(
+  ast: AstArena,
+  eid: ExprId,
+  owner: SymId | #none,
+  rest: [(ExprId, SymId | #none)],
+  ds: [(DeclId, SymId | #none)],
+  out: [(AstTypeId, SymId | #none)],
+) -> ([(DeclId, SymId | #none)], [(ExprId, SymId | #none)], [(AstTypeId, SymId | #none)]) = match arena_expr(
+  ast,
+  eid,
+) {
+  #record(fs) -> {
+    e1 = loop {
+      initial i = fs.len - 1;
+      initial .e = rest;
+      while i >= 0;
+      e' = match fs[i] { #outOfBounds -> e, f -> match f.value { #none -> e, v -> e.push((v, owner)) } };
+      i' = i - 1;
+    }.e;
+    (ds, e1, out)
+  },
+  #display(dp) -> match dp {
+    #empty -> (ds, rest, out),
+    #set(xs) -> (ds, push_expr_list(xs, owner, rest), out),
+    #map(ps) -> {
+      e1 = loop {
+        initial i = ps.len - 1;
+        initial .e = rest;
+        while i >= 0;
+        e' = match ps[i] { #outOfBounds -> e, kv -> e.push((kv[1], owner)).push((kv[0], owner)) };
+        i' = i - 1;
+      }.e;
+      (ds, e1, out)
+    },
+  },
+  #with(w) -> {
+    e1 = loop {
+      initial i = w.updates.len - 1;
+      initial .e = rest;
+      while i >= 0;
+      e' = match w.updates[i] { #outOfBounds -> e, u -> e.push((u.value, owner)) };
+      i' = i - 1;
+    }.e;
+    (ds, e1.push((w.base, owner)), out)
+  },
+  #stringInterp(si) -> {
+    e1 = loop {
+      initial i = si.parts.len - 1;
+      initial .e = rest;
+      while i >= 0;
+      e' = match si.parts[i] { #outOfBounds -> e, #hole(h) -> e.push((h, owner)), _ -> e };
+      i' = i - 1;
+    }.e;
+    (ds, e1, out)
+  },
+  #remap(rm) -> {
+    e0 = match rm.reducer { #none -> rest, rd -> rest.push((rd, owner)) };
+    e1 = loop j {
+      initial .st = e0.push((rm.out_val, owner));
+      while j < rm.out_keys.len;
+      idx = rm.out_keys.len - 1 - j;
+      st' = match rm.out_keys[idx] { #outOfBounds -> st, k -> st.push((k.expr, owner)) };
+    }.st;
+    (ds, e1.push((rm.source, owner)), out)
+  },
+  _ -> step_expr_ctrl_root(ast, eid, owner, rest, ds, out),
+};
+
+/// Steps one expression node [eid] while draining expression type roots.
+local step_expr_type_root(
+  ast: AstArena,
+  eid: ExprId,
+  owner: SymId | #none,
+  rest: [(ExprId, SymId | #none)],
+  ds: [(DeclId, SymId | #none)],
+  out: [(AstTypeId, SymId | #none)],
+) -> ([(DeclId, SymId | #none)], [(ExprId, SymId | #none)], [(AstTypeId, SymId | #none)]) = match arena_expr(
+  ast,
+  eid,
+) {
+  #is(ix) -> (ds, rest.push((ix.expr, owner)), out.push((ix.ty, owner))),
+  #if(ix) -> {
+    e1 = match ix.else_branch { #none -> rest, eb -> rest.push((eb, owner)) };
+    (ds, e1.push((ix.then_branch, owner)).push((ix.cond, owner)), out)
+  },
+  #loop(l) -> (ds, rest.push((l.body, owner)), out),
+  #unary(u) -> (ds, rest.push((u.operand, owner)), out),
+  #annotated(a) -> (ds, rest.push((a.expr, owner)), out),
+  #field(f) -> (ds, rest.push((f.receiver, owner)), out),
+  #safeField(f) -> (ds, rest.push((f.receiver, owner)), out),
+  #readFacet(rf) -> (ds, rest.push((rf.receiver, owner)), out),
+  #binary(b) -> (ds, rest.push((b.rhs, owner)).push((b.lhs, owner)), out),
+  #infixCall(ic) -> (ds, rest.push((ic.rhs, owner)).push((ic.lhs, owner)), out),
+  #index(ix) -> (ds, rest.push((ix.index, owner)).push((ix.receiver, owner)), out),
+  #range(r) -> {
+    e1 = match r.end { #none -> rest, en -> rest.push((en, owner)) };
+    (ds, e1.push((r.start, owner)), out)
+  },
+  #call(c) -> (ds, push_call_args(c.args, owner, rest).push((c.callee, owner)), out),
+  #methodCall(mc) -> (ds, push_call_args(mc.args, owner, rest).push((mc.receiver, owner)), out),
+  #mutMethodCall(mc) -> (ds, push_call_args(mc.args, owner, rest).push((mc.receiver, owner)), out),
+  #withFacet(wf) -> (ds, push_call_args(wf.args, owner, rest).push((wf.base, owner)), out),
+  #without(wo) -> {
+    e1 = match wo.args { #none -> rest, al -> push_call_args(al, owner, rest) };
+    (ds, e1.push((wo.base, owner)), out)
+  },
+  #tuple(xs) -> (ds, push_expr_list(xs, owner, rest), out),
+  #array(xs) -> (ds, push_expr_list(xs, owner, rest), out),
+  #parBool(pb) -> (ds, push_expr_list(pb.operands, owner, rest), out),
+  _ -> step_expr_agg_root(ast, eid, owner, rest, ds, out),
+};
 
 /// Drains expression stack [expr_stack0] collecting embedded type annotations and local decls.
 drain_expr_type_roots(
