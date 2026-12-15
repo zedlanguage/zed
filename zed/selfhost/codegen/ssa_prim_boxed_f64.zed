@@ -1,0 +1,21 @@
+//! Inline `BoxedWord` `tag::F64` arithmetic and comparison fast paths.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_prim_boxed_f64.rs
+
+/// Supported inline boxed-`f64` binary operations (`BoxedF64BinOp`).
+type BoxedF64BinOp = #add | #sub | #mul | #div | #lt | #le | #gt | #ge | #eq | #ne;
+
+/// Returns `true` when [op] produces a boxed `bool` word rather than a canonicalized `f64` word.
+///
+/// ## Params
+/// - [op]: [BoxedF64BinOp].
+///
+/// ## Returns
+/// `true` for comparison ops, `false` for arithmetic ops.
+boxed_f64_op_returns_bool(op: BoxedF64BinOp) -> bool = match op {
+  #add -> false,
+  #sub -> false,
+  #mul -> false,
+  #div -> false,
+  _ -> true,
+};

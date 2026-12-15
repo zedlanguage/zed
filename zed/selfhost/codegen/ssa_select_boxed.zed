@@ -1,0 +1,29 @@
+//! Speculative branchless `select` for boxed-`int` two-arm `Gamma`s (`Wave O21`).
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_select_boxed.rs
+
+/// Candidate two-arm boxed-`int` `Gamma` tested for speculative branchless `select` (`SelectBoxedSpec`).
+///
+/// ## Fields
+/// - [both_arms_pure]: `true` when neither branch allocates, calls, or traps.
+/// - [both_arms_i64_word]: `true` when both arms yield `tag::INT` boxed words.
+/// - [max_arm_nodes]: Maximum ZIR node count across the two branches.
+/// - [has_rc_ops]: `true` when either branch contains Perceus RC operations.
+struct SelectBoxedSpec {
+  both_arms_pure: bool,
+  both_arms_i64_word: bool,
+  max_arm_nodes: int,
+  has_rc_ops: bool,
+}
+
+/// Returns `true` when [s] can lower to branchless `select` over boxed integer payloads.
+///
+/// ## Params
+/// - [s]: Candidate [SelectBoxedSpec].
+///
+/// ## Returns
+/// `true` iff both arms are pure, RC-free, and within the speculative node budget (`<= 2`).
+can_lower_select_boxed_int(s: SelectBoxedSpec) -> bool = s.both_arms_pure
+  && s.both_arms_i64_word
+  && !s.has_rc_ops
+  && s.max_arm_nodes <= 2;

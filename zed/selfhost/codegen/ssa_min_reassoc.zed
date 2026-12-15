@@ -1,0 +1,23 @@
+//! Critical-path `min` reassociation for loop-carried `UnboxedI64` `Gamma` chains.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_min_reassoc.rs
+
+/// Descriptor for a 3-way `min(min(a, b), c)` critical-path reassociation site (`MinReassocPlan`).
+///
+/// ## Fields
+/// - [lhs_is_loop_carried]: `true` when the inner `min` operand is the loop-carried recurrence.
+/// - [rhs_operands_invariant]: `true` when the two non-carried operands are independent of the recurrence.
+/// - [is_f64]: `true` when operating on `f64` (requires NaN canonicalization before flat seed stores).
+struct MinReassocPlan { lhs_is_loop_carried: bool, rhs_operands_invariant: bool, is_f64: bool }
+
+/// Returns `true` when [p] can reassociate `min(min(acc, x), y)` into `min(acc, min(x, y))` to shorten the
+/// loop-carried dependency chain.
+///
+/// ## Params
+/// - [p]: Candidate [MinReassocPlan].
+///
+/// ## Returns
+/// `true` iff reassociation is semantically exact (`UnboxedI64`, non-NaN-sensitive).
+can_reassociate_min_chain(p: MinReassocPlan) -> bool = p.lhs_is_loop_carried
+  && p.rhs_operands_invariant
+  && !p.is_f64;

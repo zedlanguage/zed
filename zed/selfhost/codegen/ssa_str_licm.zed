@@ -1,0 +1,25 @@
+//! Loop-invariant `Utf8String` byte-view hoisting (`LICM`) out of `Theta` loops.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_str_licm.rs
+
+/// Maximum number of loop-invariant `Utf8String` byte views hoisted per `Theta` loop.
+MAX_HOISTED_STR_VIEWS: int = 8;
+
+/// Eligibility descriptor for hoisting a loop-invariant `Utf8String` byte view (`StrLicmCandidate`).
+///
+/// ## Fields
+/// - [is_loop_invariant]: `true` when the string value is defined outside the `Theta` body.
+/// - [uses_byte_indexing]: `true` when the loop inspects `StrByteAt` or `StrByteLen`.
+/// - [hoisted_count]: Number of string views already hoisted in this loop.
+struct StrLicmCandidate { is_loop_invariant: bool, uses_byte_indexing: bool, hoisted_count: int }
+
+/// Returns `true` when [c] can hoist `(ptr, byte_len)` of the `Utf8String` into the `Theta` preheader.
+///
+/// ## Params
+/// - [c]: Candidate [StrLicmCandidate].
+///
+/// ## Returns
+/// `true` iff invariance, byte-indexing usage, and slot budget hold.
+can_hoist_str_byte_view(c: StrLicmCandidate) -> bool = c.is_loop_invariant
+  && c.uses_byte_indexing
+  && c.hoisted_count < MAX_HOISTED_STR_VIEWS;
