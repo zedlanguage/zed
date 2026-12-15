@@ -51,27 +51,27 @@ test_binary_frame_invalid_rejected() -> bool {
 
 /// Composed binary codecs (`bin_u16`, `bin_length_prefixed`, `bin_sleb128`, `bin_base64`, `bin_hex`).
 test_binary_codec_combinators() -> bool {
-  u16_enc = bin_u16(#little).encode(4660) else _ -> Bytes();
+  u16_enc = bin_u16(#little).encode(4660) else #_ -> Bytes();
   framed = bin_length_prefixed(#w2, #big).then(bin_sleb128());
-  f_enc = framed.encode(-65) else _ -> Bytes();
-  f_dec = framed.decode(Bytes(0, 2, 129, 1)) else _ -> 0;
+  f_enc = framed.encode(-65) else #_ -> Bytes();
+  f_dec = framed.decode(Bytes(0, 2, 129, 1)) else #_ -> 0;
   armor = bin_base64().then(bin_hex());
   src = Bytes(0, 255, 17, 42);
-  a_enc = armor.encode(src) else _ -> Bytes();
-  a_dec = armor.decode(a_enc) else _ -> Bytes();
+  a_enc = armor.encode(src) else #_ -> Bytes();
+  a_dec = armor.decode(a_enc) else #_ -> Bytes();
   u16_enc == Bytes(52, 18) && f_enc == Bytes(0, 2, 129, 1) && f_dec == -65 && a_dec == src
 }
 
 /// Text codecs (`csv`, `tsv`, `escaped`) round-trip quoted commas, embedded quotes, tabs, and backslashes.
 test_text_codec_combinators() -> bool {
   rows = [["a,b", "quote\""], ["zed", "line"]];
-  csv_enc = csv(#rfc4180).encode(rows) else _ -> "";
-  csv_dec = csv(#rfc4180).decode(csv_enc) else _ -> [];
+  csv_enc = csv(#rfc4180).encode(rows) else #_ -> "";
+  csv_dec = csv(#rfc4180).decode(csv_enc) else #_ -> [];
   t_rows = [["a\tb", "back\\slash"]];
-  tsv_enc = tsv(#ianaEscaped).encode(t_rows) else _ -> "";
-  tsv_dec = tsv(#ianaEscaped).decode(tsv_enc) else _ -> [];
-  esc_enc = escaped().encode("x\ty") else _ -> "";
-  esc_dec = escaped().decode(esc_enc) else _ -> "";
+  tsv_enc = tsv(#ianaEscaped).encode(t_rows) else #_ -> "";
+  tsv_dec = tsv(#ianaEscaped).decode(tsv_enc) else #_ -> [];
+  esc_enc = escaped().encode("x\ty") else #_ -> "";
+  esc_dec = escaped().decode(esc_enc) else #_ -> "";
   csv_dec == rows && tsv_dec == t_rows && esc_dec == "x\ty"
 }
 
