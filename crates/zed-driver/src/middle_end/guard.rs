@@ -84,7 +84,7 @@ pub(super) fn run_ad_opt_pass(
     if module.ad_sites.is_empty() {
         return Ok(None);
     }
-    let ad_cfg = if module.ad_sites.iter().all(|s| s.use_reals) {
+    let ad_cfg = if module.ad_sites.iter().any(|s| s.use_reals) {
         zed_opt::ad_opt::AdOptConfig::reals()
     } else {
         zed_opt::ad_opt::AdOptConfig::strict_ieee()

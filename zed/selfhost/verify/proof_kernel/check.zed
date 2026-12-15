@@ -34,6 +34,7 @@ import verify.proof_kernel.context.{
   grade_tag,
   law_context_get,
   law_context_reflect_proc,
+  max_proof_steps,
   theorem_hash_tag,
   theorem_seal,
 };
@@ -147,6 +148,9 @@ local check_chain(
   work: [Work],
 ) -> #ok([Work]) | #err(ProofError) = if steps.len == 0 || claims.len != steps.len + 1 {
   #err(#invalidChainStructure)
+} else if steps.len > max_proof_steps() {
+  msg = "proof verification step budget exceeded";
+  #err(#evalFailed(msg))
 } else {
   expected_op = chain_op(kind);
   match goal {
@@ -376,6 +380,7 @@ verify_proof(ctx: LawContext, goal: ProofExpr, term: ProofTerm) -> #ok(Theorem) 
   res = loop {
     initial .st = check_state_new(ctx);
     initial work: [Work] = [#verify(VerifyWork(goal:, term:))];
+    initial steps_used = 0;
     initial .ok = true;
     initial .err: ProofError = #emptyAssumeReason;
     while work.len > 0 && ok;
@@ -383,23 +388,30 @@ verify_proof(ctx: LawContext, goal: ProofExpr, term: ProofTerm) -> #ok(Theorem) 
       #empty -> {
         break;
       },
-      (rest, item) -> match item {
-        #verify(v) -> match step_verify(st, v.goal, v.term, rest) {
-          #err(e) -> {
-            ok' = false;
-            err' = e;
-            work' = rest;
+      (rest, item) -> if steps_used >= max_proof_steps() {
+        ok' = false;
+        err' = #evalFailed("proof verification step budget exceeded");
+        work' = rest;
+      } else {
+        steps_used' = steps_used + 1;
+        match item {
+          #verify(v) -> match step_verify(st, v.goal, v.term, rest) {
+            #err(e) -> {
+              ok' = false;
+              err' = e;
+              work' = rest;
+            },
+            #ok(next) -> {
+              st' = next.state;
+              work' = next.work;
+            },
           },
-          #ok(next) -> {
+          other -> {
+            next = step_control_work(st, other, rest);
             st' = next.state;
             work' = next.work;
           },
-        },
-        other -> {
-          next = step_control_work(st, other, rest);
-          st' = next.state;
-          work' = next.work;
-        },
+        };
       },
     };
   };

@@ -46,9 +46,10 @@ mod reject_tests;
 mod tests;
 
 use thiserror::Error;
+use zed_ds::Id;
 use zed_intern::Interner;
 use zed_zir::{
-    EdgeFact, ModuleBuilder, PrimOp, RegionId, RegionKind, ValueId, ZirError, ZirModule,
+    EdgeFact, FuncId, ModuleBuilder, PrimOp, RegionId, RegionKind, ValueId, ZirError, ZirModule,
     validate_module,
 };
 
@@ -57,7 +58,7 @@ pub use affine_wf::{
     verify_affine_wavefront_shape,
 };
 
-use self::analyze::{DpMode, ElseKind, RecDpPlan, Reject, analyze_func, special_func_mask};
+use self::analyze::{DpMode, ElseKind, RecDpPlan, Reject, analyze_func};
 use self::emit::{CallImpl, Em, clone_body, dummy_value};
 use crate::OptError;
 use crate::contify_scc_clone::{get_region, region_param_specs, sanitize_fact};
@@ -303,4 +304,27 @@ pub(super) fn emit_in_domain(
         Some(v) => v,
         None => em.bool_const(r, true),
     }
+}
+
+/// Marks functions whose bodies must never be rewritten (tags and boundaries).
+pub(crate) fn special_func_mask(module: &ZirModule) -> Vec<bool> {
+    let n = module.funcs.len();
+    let mut special = vec![false; n];
+    let mut mark = |fid: FuncId| {
+        if let Some(slot) = special.get_mut(fid.index()) {
+            *slot = true;
+        }
+    };
+    module.cryptosafe_funcs.iter().for_each(|&f| mark(f));
+    module.memoized_funcs.iter().for_each(|&f| mark(f));
+    module.intrinsics.iter().for_each(|t| mark(t.func));
+    module.c_exports.iter().for_each(|e| mark(e.func));
+    module.foreign_imports.iter().for_each(|i| mark(i.func));
+    module.linalg_tags.iter().for_each(|t| mark(t.func));
+    module.ad_sites.iter().for_each(|s| mark(s.func));
+    for tv in &module.tier_variants {
+        mark(tv.base_func);
+        mark(tv.variant_func);
+    }
+    special
 }

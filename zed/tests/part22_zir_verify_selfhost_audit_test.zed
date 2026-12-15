@@ -1,0 +1,70 @@
+//! Part 22 pure-Zed pre-`v0.0.1` ZIR & Verify selfhost parity audit regression suite covering:
+//! 1. `SH-ZIR-1` (`zed/selfhost/zir/port_ops.zed`): `atom_bubble_guarded_val` requires `results.len == 1`
+//!    (rejects multi-result error branches).
+//! 2. `SH-ZIR-2` (`zed/selfhost/zir/par_fork_io.zed`): `spec_select_target_out` routes branch-0 results of
+//!    type `#unknown | #atomAny | #atomSym(_)` to `outputs[0]` for `#speculativeSelect`.
+//! 3. `SH-ZIR-3` (`zed/selfhost/zir/par_fork_io_dag.zed`): `check_one_chunk_rank` enforces strict
+//!    `VersionRank` monotonicity on ranked `#outerInput(oi)` sources.
+
+/// Mirrors `atom_bubble_guarded_val` arity guard: only single-result empty error branches qualify.
+local is_valid_atom_bubble_err_branch(node_count: int, result_count: int) -> bool = node_count == 0
+  && result_count == 1;
+
+/// Mirrors `spec_select_target_out` flow predicate for `#speculativeSelect` branch `br_idx`. `ty_kind`: 0 =
+/// #int, 1 = #unknown, 2 = #atomAny, 3 = #atomSym.
+local spec_select_branch_flows(br_idx: int, ty_kind: int, has_result: bool, has_output: bool) -> bool {
+  flows = if br_idx >= 1 { true } else { has_result && (ty_kind == 1 || ty_kind == 2 || ty_kind == 3) };
+  flows && has_output
+}
+
+/// Mirrors `check_one_chunk_rank` on `#outerInput(oi)` with `rank_by_val` map.
+local check_outer_input_rank(outer: [int], oi: int, dst_param: int, ranks: Map(int, int)) -> bool {
+  if !ranks.contains(dst_param) { true } else {
+    if oi < 0 || oi >= outer.len { true } else {
+      ov = outer[oi] else #outOfBounds -> -1;
+      if !ranks.contains(ov) { true } else {
+        sr = ranks.get(ov) else #notFound -> 0;
+        dr = ranks.get(dst_param) else #notFound -> 0;
+        sr < dr
+      }
+    }
+  }
+}
+
+/// 1. Verifies `SH-ZIR-1` rejects empty error branches with 0 or >= 2 results.
+test_sh_zir_1_atom_bubble_requires_single_result() -> bool {
+  !is_valid_atom_bubble_err_branch(0, 0)
+    && is_valid_atom_bubble_err_branch(0, 1)
+    && !is_valid_atom_bubble_err_branch(0, 2)
+    && !is_valid_atom_bubble_err_branch(1, 1)
+}
+
+/// 2. Verifies `SH-ZIR-2` routes branch-0 `#unknown` and `#atom*` results to `outputs[0]`.
+test_sh_zir_2_spec_select_branch_zero_atom_or_unknown_flows() -> bool {
+  !spec_select_branch_flows(0, 0, true, true)
+    && spec_select_branch_flows(0, 1, true, true)
+    && spec_select_branch_flows(0, 2, true, true)
+    && spec_select_branch_flows(0, 3, true, true)
+    && !spec_select_branch_flows(0, 1, false, true)
+    && spec_select_branch_flows(1, 0, true, true)
+    && !spec_select_branch_flows(1, 0, true, false)
+}
+
+/// 3. Verifies `SH-ZIR-3` enforces `rank(outer[oi]) < rank(dst_param)` for `#outerInput(oi)`.
+test_sh_zir_3_dag_outer_input_rank_monotonicity() -> bool {
+  ranks = Map().set(10, 5).set(20, 5).set(21, 7).set(22, 3);
+  outer = [10, 11];
+  !check_outer_input_rank(outer, 0, 20, ranks)
+    && check_outer_input_rank(outer, 0, 21, ranks)
+    && !check_outer_input_rank(outer, 0, 22, ranks)
+    && check_outer_input_rank(outer, 1, 22, ranks)
+    && check_outer_input_rank(outer, 0, 99, ranks)
+}
+
+/// Entry point returning `0` when all three selfhost ZIR audit checks pass.
+main() -> int {
+  ok = test_sh_zir_1_atom_bubble_requires_single_result()
+    && test_sh_zir_2_spec_select_branch_zero_atom_or_unknown_flows()
+    && test_sh_zir_3_dag_outer_input_rank_monotonicity();
+  if ok then 0 else 1
+}

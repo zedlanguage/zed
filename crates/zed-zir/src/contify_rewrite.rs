@@ -4,10 +4,12 @@
 use zed_ds::Id;
 use zed_span::Span;
 
+use crate::attached_plans::copy_attached_plans;
 use crate::builder::{ModuleBuilder, ParamSpec};
 use crate::contify::{PlannedContify, rid_idx};
 use crate::contify_lower::{ExitId, ExitSpec, ExitTable, WrapStep, vid_idx};
 use crate::contify_meta::{ContifyMetaIndex, TailReachIndex};
+use crate::contify_par::{DagScheduleFinish, ParBoolFinish, ParForkFinish};
 use crate::contify_region_ops::{make_param_specs, pair_params};
 use crate::error::ZirError;
 use crate::facts::EdgeFact;
@@ -32,6 +34,13 @@ pub(crate) fn rewrite_module(
     let mut out = rw.builder.finish();
     crate::intrinsics_tiers::remap_intrinsics_metadata(module, &func_remap, &mut out);
     crate::linalg_ad_meta::remap_linalg_ad_metadata(module, &func_remap, &mut out);
+    let ev = &rw.ever_val_map;
+    copy_attached_plans(
+        module,
+        &mut out,
+        |v| ev.get(vid_idx(v)).copied().flatten(),
+        |fid| func_remap.get(fid.index()).copied().flatten(),
+    );
     Ok(out)
 }
 
@@ -44,6 +53,7 @@ pub(crate) struct Rewriter<'a> {
     pub(crate) func_map: Vec<FuncId>,
     pub(crate) region_map: Vec<Option<RegionId>>,
     pub(crate) val_map: Vec<Option<ValueId>>,
+    pub(crate) ever_val_map: Vec<Option<ValueId>>,
     pub(crate) undo: Vec<(ValueId, Option<ValueId>)>,
     pub(crate) stack: Vec<WorkFrame>,
     pub(crate) meta: ContifyMetaIndex,
@@ -86,6 +96,9 @@ pub(crate) enum FinishFrame {
     },
     ElseHandle(Box<ElseHandleFinish>),
     ThetaLoop(Box<ThetaLoopFinish>),
+    ParBool(Box<ParBoolFinish>),
+    ParFork(Box<ParForkFinish>),
+    DagSchedule(Box<DagScheduleFinish>),
     DeliverDirectBranch {
         dst_region: RegionId,
         vals: Vec<ValueId>,
@@ -203,6 +216,7 @@ impl<'a> Rewriter<'a> {
             func_map,
             region_map,
             val_map: vec![None; src.values.len()],
+            ever_val_map: vec![None; src.values.len()],
             undo: Vec::new(),
             stack: Vec::new(),
             meta: ContifyMetaIndex::build(src),
@@ -269,6 +283,7 @@ impl<'a> Rewriter<'a> {
         let prev = self.val_map[idx];
         self.undo.push((old, prev));
         self.val_map[idx] = Some(new_v);
+        self.ever_val_map[idx] = Some(new_v);
     }
 
     pub(crate) fn restore_to(&mut self, mark: usize) {
@@ -470,6 +485,9 @@ impl<'a> Rewriter<'a> {
                 default_arm,
             } => self.step_else_handle(rf, nid, body, arms, default_arm, is_tail, span),
             NodeKind::Theta { body } => self.step_theta(rf, nid, body, span),
+            NodeKind::ParBool { .. } | NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. } => {
+                self.step_parallel_node(rf, nid, kind, span)
+            }
             NodeKind::LoadParam { index } => self.step_load_param(rf, nid, index, span),
             NodeKind::Return => self.step_return(rf, nid, span),
             _ => {

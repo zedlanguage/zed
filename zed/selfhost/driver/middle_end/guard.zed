@@ -425,7 +425,7 @@ type AdOptMode = #adStrictIeee | #adReals;
 /// Configuration for the middle-end automatic differentiation optimization pass.
 ///
 /// ## Fields
-/// - [mode]: Active [AdOptMode] (`#adReals` iff all `ad_sites` set `use_reals`).
+/// - [mode]: Active [AdOptMode] (`#adReals` when any `ad_sites` entry sets `use_reals`).
 /// - [prune_dead_tangents]: Eliminates dead derivative nodes when `true`.
 struct AdOptConfig { mode: AdOptMode, prune_dead_tangents: bool }
 
@@ -455,12 +455,12 @@ ad_opt_config_reals() -> AdOptConfig = AdOptConfig(mode: #adReals, prune_dead_ta
 run_ad_opt_pass(m: ZirModule, report: MiddleEndReport) -> #ok((#none | #some(ZirModule), MiddleEndReport))
   | #err(DriverError) {
   if m.ad_sites.len == 0 { #ok((#none, report)) } else {
-    all_reals = loop i {
-      initial .ok = true;
-      while i < m.ad_sites.len && ok;
-      ok' = match m.ad_sites[i] { #outOfBounds -> false, s -> s.use_reals };
-    }.ok;
-    cfg = if all_reals then ad_opt_config_reals() else ad_opt_config_strict_ieee();
+    any_reals = loop i {
+      initial .hit = false;
+      while i < m.ad_sites.len && !hit;
+      hit' = match m.ad_sites[i] { #outOfBounds -> false, s -> s.use_reals };
+    }.hit;
+    cfg = if any_reals then ad_opt_config_reals() else ad_opt_config_strict_ieee();
     match validate_module(m) {
       #err(e) -> #err(#errRuntime("AD middle-end pass failed: " ++ zir_error_show(e))),
       #ok -> {

@@ -137,6 +137,7 @@ fn compute_euler_tour(children: &[Vec<usize>], has_parent: &[bool]) -> (Vec<u32>
 pub(crate) struct ContifyMetaIndex {
     remap_by_node: FastHashMap<NodeId, usize>,
     keypath_by_val: FastHashMap<ValueId, usize>,
+    par_fork_by_node: FastHashMap<NodeId, usize>,
 }
 
 impl ContifyMetaIndex {
@@ -155,9 +156,17 @@ impl ContifyMetaIndex {
                 keypath_by_val.insert(kp.value, idx);
             }
         }
+        let mut par_fork_by_node = FastHashMap::default();
+        if !src.par_fork_plans.is_empty() {
+            par_fork_by_node.reserve(src.par_fork_plans.len());
+            for (idx, plan) in src.par_fork_plans.iter().enumerate() {
+                par_fork_by_node.insert(plan.node, idx);
+            }
+        }
         Self {
             remap_by_node,
             keypath_by_val,
+            par_fork_by_node,
         }
     }
 
@@ -167,6 +176,10 @@ impl ContifyMetaIndex {
 
     pub(crate) fn keypath_index(&self, old_val: ValueId) -> Option<usize> {
         self.keypath_by_val.get(&old_val).copied()
+    }
+
+    pub(crate) fn par_fork_index(&self, old_node: NodeId) -> Option<usize> {
+        self.par_fork_by_node.get(&old_node).copied()
     }
 }
 
