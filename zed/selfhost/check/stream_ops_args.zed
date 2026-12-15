@@ -1,4 +1,6 @@
 //! Argument carrier validators for DBSP / `Stream` / `ZSet` built-in operations.
+//!
+//! Mirrors: crates/zed-check/src/stream_ops.rs
 
 import check.coll_seq.{expect_arity, split_arg};
 
