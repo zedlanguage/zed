@@ -2,6 +2,80 @@
 //! descriptor builder, and occupancy cost model (`zed/backend/gpu_full/tile_schedule.zed`, `PortCaps = []`,
 //! `design/05-04 §4.3`).
 
+// Architecture IDs & per-SM hardware resource constants
+local TS_ARCH_AMPERE_SM86 = 1;
+
+local TS_ARCH_HOPPER_SM90 = 2;
+
+local TS_ARCH_BLACKWELL_SM100 = 3;
+
+local TS_ARCH_VULKAN = 4;
+
+local TS_WARP_SIZE = 32;
+
+local TS_SMEM_BANKS = 32;
+
+local TS_BANK_WIDTH_BYTES = 4;
+
+local TS_MAX_BLOCK_THREADS = 1024;
+
+local TS_SMEM_32K = 32768;
+
+local TS_SMEM_48K = 49152;
+
+local TS_SMEM_96K = 98304;
+
+local TS_SMEM_128K = 131072;
+
+local TS_THR_1024 = 1024;
+
+local TS_THR_1536 = 1536;
+
+local TS_THR_2048 = 2048;
+
+local TS_BLK_16 = 16;
+
+local TS_BLK_32 = 32;
+
+local TS_REGS_32K = 32768;
+
+local TS_REGS_64K = 65536;
+
+// Scheduling, WMMA, occupancy, and benchmark constants
+local TS_PAD_SEARCH_MAX = 8;
+
+local TS_SHUFFLE_STEPS_32 = 5;
+
+local TS_WMMA_DIM = 16;
+
+local TS_WMMA_FRAG_ELEMS = 256;
+
+local TS_WMMA_MODE_I8 = 3;
+
+local TS_WMMA_PAD_I8 = 16;
+
+local TS_WMMA_PAD_F16 = 8;
+
+local TS_MAX_REGS_PER_THREAD = 255;
+
+local TS_LIM_THREADS = 1;
+
+local TS_LIM_SMEM = 2;
+
+local TS_LIM_REGS = 3;
+
+local TS_LIM_MAX_BLOCKS = 4;
+
+local TS_PCT_SCALE = 100;
+
+local TS_BENCH_BASE_DIM = 64;
+
+local TS_BENCH_STRIDE_DIM = 32;
+
+local TS_BENCH_DIM_CYCLE = 4;
+
+local TS_BENCH_MOD = 1000000007;
+
 /// GPU architecture discriminant (`1=Ampere_SM86, 2=Hopper_SM90, 3=Blackwell_SM100, 4=Vulkan`).
 type TsArchId = int[1..=4];
 
@@ -93,57 +167,57 @@ local ts_ceil_div(a: int, b: int[1..]) -> int = (a + b - 1) div b;
 local ts_min(a: int, b: int) -> int = if a < b then a else b;
 
 /// Returns hardware per-SM limits for GPU architecture [arch].
-ts_arch_spec(arch: TsArchId) -> TsArchSpec = match arch {
-  1 -> TsArchSpec(
-    arch_id: 1,
-    smem_limit_bytes: 49152,
-    max_threads_per_sm: 1536,
-    max_blocks_per_sm: 16,
-    regs_per_sm: 65536,
-    warp_size: 32,
-    smem_banks: 32,
-  ),
-  2 -> TsArchSpec(
-    arch_id: 2,
-    smem_limit_bytes: 98304,
-    max_threads_per_sm: 2048,
-    max_blocks_per_sm: 32,
-    regs_per_sm: 65536,
-    warp_size: 32,
-    smem_banks: 32,
-  ),
-  3 -> TsArchSpec(
-    arch_id: 3,
-    smem_limit_bytes: 131072,
-    max_threads_per_sm: 2048,
-    max_blocks_per_sm: 32,
-    regs_per_sm: 65536,
-    warp_size: 32,
-    smem_banks: 32,
-  ),
-  4 -> TsArchSpec(
-    arch_id: 4,
-    smem_limit_bytes: 32768,
-    max_threads_per_sm: 1024,
-    max_blocks_per_sm: 16,
-    regs_per_sm: 32768,
-    warp_size: 32,
-    smem_banks: 32,
-  ),
+ts_arch_spec(arch: TsArchId) -> TsArchSpec = if arch == TS_ARCH_AMPERE_SM86 {
+  TsArchSpec(
+    arch_id: TS_ARCH_AMPERE_SM86,
+    smem_limit_bytes: TS_SMEM_48K,
+    max_threads_per_sm: TS_THR_1536,
+    max_blocks_per_sm: TS_BLK_16,
+    regs_per_sm: TS_REGS_64K,
+    warp_size: TS_WARP_SIZE,
+    smem_banks: TS_SMEM_BANKS,
+  )
+} else if arch == TS_ARCH_HOPPER_SM90 {
+  TsArchSpec(
+    arch_id: TS_ARCH_HOPPER_SM90,
+    smem_limit_bytes: TS_SMEM_96K,
+    max_threads_per_sm: TS_THR_2048,
+    max_blocks_per_sm: TS_BLK_32,
+    regs_per_sm: TS_REGS_64K,
+    warp_size: TS_WARP_SIZE,
+    smem_banks: TS_SMEM_BANKS,
+  )
+} else if arch == TS_ARCH_BLACKWELL_SM100 {
+  TsArchSpec(
+    arch_id: TS_ARCH_BLACKWELL_SM100,
+    smem_limit_bytes: TS_SMEM_128K,
+    max_threads_per_sm: TS_THR_2048,
+    max_blocks_per_sm: TS_BLK_32,
+    regs_per_sm: TS_REGS_64K,
+    warp_size: TS_WARP_SIZE,
+    smem_banks: TS_SMEM_BANKS,
+  )
+} else {
+  TsArchSpec(
+    arch_id: TS_ARCH_VULKAN,
+    smem_limit_bytes: TS_SMEM_32K,
+    max_threads_per_sm: TS_THR_1024,
+    max_blocks_per_sm: TS_BLK_16,
+    regs_per_sm: TS_REGS_32K,
+    warp_size: TS_WARP_SIZE,
+    smem_banks: TS_SMEM_BANKS,
+  )
 };
 
 /// Simulates worst-case 32-bank conflict degree for a warp reading column 0 across [rows] rows of a
 /// shared-memory tile with row stride `(cols + pad)` elements (`elem_bytes` per element).
 ts_smem_col_conflicts(rows: int, cols: int, pad: int, elem_bytes: int) -> int | #invalidTileShape {
-  if rows < 1
-    || cols < 1
-    || pad < 0
-    || elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8 { #invalidTileShape } else {
-    lanes = if rows < 32 then rows else 32;
+  if rows < 1 || cols < 1 || pad < 0 || !(elem_bytes is int[1, 2, 4, 8]) { #invalidTileShape } else {
+    lanes = if rows < TS_WARP_SIZE then rows else TS_WARP_SIZE;
     stride_bytes = (cols + pad) * elem_bytes;
     init_banks = loop i {
       initial out: [int] = [];
-      while i < 32;
+      while i < TS_SMEM_BANKS;
       out' = out.push(0);
       out'
     };
@@ -151,7 +225,7 @@ ts_smem_col_conflicts(rows: int, cols: int, pad: int, elem_bytes: int) -> int | 
       initial .counts = init_banks;
       initial .max_c = 1;
       while r < lanes;
-      bank = r * stride_bytes div 4 mod 32;
+      bank = r * stride_bytes div TS_BANK_WIDTH_BYTES mod TS_SMEM_BANKS;
       nxt = ts_get_i(counts, bank, 0) + 1;
       counts' = ts_set_i(counts, bank, nxt);
       if nxt > max_c {
@@ -167,8 +241,8 @@ ts_choose_bank_free_pad(rows: int, cols: int, elem_bytes: int) -> int {
   st = loop p {
     initial .best = 0;
     initial .found = false;
-    while p <= 8 && !found;
-    c = ts_smem_col_conflicts(rows, cols, p, elem_bytes) else #invalidTileShape -> 32;
+    while p <= TS_PAD_SEARCH_MAX && !found;
+    c = ts_smem_col_conflicts(rows, cols, p, elem_bytes) else #invalidTileShape -> TS_SMEM_BANKS;
     if c <= 1 {
       best' = p;
       found' = true;
@@ -200,13 +274,13 @@ ts_plan_gemm_schedule(
     || tile_m < 1
     || tile_n < 1
     || tile_k < 1
-    || tile_m * tile_n > 1024
+    || tile_m * tile_n > TS_MAX_BLOCK_THREADS
     || tile_m * tile_n mod spec.warp_size != 0
-    || elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4 && elem_bytes != 8 { #invalidTileShape } else {
+    || !(elem_bytes is int[1, 2, 4, 8]) { #invalidTileShape } else {
     pad_a = if explicit_pad >= 0 then explicit_pad else ts_choose_bank_free_pad(tile_m, tile_k, elem_bytes);
     pad_b = if explicit_pad >= 0 then explicit_pad else ts_choose_bank_free_pad(tile_k, tile_n, elem_bytes);
-    ca = ts_smem_col_conflicts(tile_m, tile_k, pad_a, elem_bytes) else #invalidTileShape -> 32;
-    cb = ts_smem_col_conflicts(tile_k, tile_n, pad_b, elem_bytes) else #invalidTileShape -> 32;
+    ca = ts_smem_col_conflicts(tile_m, tile_k, pad_a, elem_bytes) else #invalidTileShape -> TS_SMEM_BANKS;
+    cb = ts_smem_col_conflicts(tile_k, tile_n, pad_b, elem_bytes) else #invalidTileShape -> TS_SMEM_BANKS;
     stages = if double_buf then 2 else 1;
     smem_bytes = stages * (tile_m * (tile_k + pad_a) + tile_k * (tile_n + pad_b)) * elem_bytes;
     if smem_bytes > spec.smem_limit_bytes { #smemLimitExceeded } else if ca > 1 || cb > 1 {
@@ -240,16 +314,16 @@ ts_plan_warp_reduce(arch: TsArchId, n_elems: int, block_threads: int, elem_bytes
   | #smemLimitExceeded {
   spec = ts_arch_spec(arch);
   if n_elems < 1
-    || block_threads < 32
-    || block_threads > 1024
-    || block_threads mod 32 != 0
-    || elem_bytes != 4 && elem_bytes != 8 { #invalidTileShape } else {
-    warps = block_threads div 32;
+    || block_threads < TS_WARP_SIZE
+    || block_threads > TS_MAX_BLOCK_THREADS
+    || block_threads mod TS_WARP_SIZE != 0
+    || !(elem_bytes is int[4, 8]) { #invalidTileShape } else {
+    warps = block_threads div TS_WARP_SIZE;
     scratch = warps * elem_bytes;
     if scratch > spec.smem_limit_bytes { #smemLimitExceeded } else {
       TsWarpReducePlan(
-        warp_size: 32,
-        shuffle_steps: 5,
+        warp_size: TS_WARP_SIZE,
+        shuffle_steps: TS_SHUFFLE_STEPS_32,
         block_threads:,
         warps_per_block: warps,
         grid_blocks: ts_ceil_div(n_elems, block_threads),
@@ -270,29 +344,29 @@ ts_plan_wmma_16x16x16(
   double_buf: bool,
 ) -> TsWmmaTileDesc | #invalidWmmaShape | #smemLimitExceeded {
   spec = ts_arch_spec(arch);
-  if tile_m < 16
-    || tile_n < 16
-    || tile_k < 16
-    || tile_m mod 16 != 0
-    || tile_n mod 16 != 0
-    || tile_k mod 16 != 0 { #invalidWmmaShape } else {
-    ab_bytes = if elem_mode == 3 then 1 else 2;
+  if tile_m < TS_WMMA_DIM
+    || tile_n < TS_WMMA_DIM
+    || tile_k < TS_WMMA_DIM
+    || tile_m mod TS_WMMA_DIM != 0
+    || tile_n mod TS_WMMA_DIM != 0
+    || tile_k mod TS_WMMA_DIM != 0 { #invalidWmmaShape } else {
+    ab_bytes = if elem_mode == TS_WMMA_MODE_I8 then 1 else 2;
     stages = if double_buf then 2 else 1;
-    pad = if elem_mode == 3 then 16 else 8;
+    pad = if elem_mode == TS_WMMA_MODE_I8 then TS_WMMA_PAD_I8 else TS_WMMA_PAD_F16;
     smem = stages * (tile_m * (tile_k + pad) + tile_k * (tile_n + pad)) * ab_bytes;
     if smem > spec.smem_limit_bytes { #smemLimitExceeded } else {
       TsWmmaTileDesc(
-        mma_m: 16,
-        mma_n: 16,
-        mma_k: 16,
+        mma_m: TS_WMMA_DIM,
+        mma_n: TS_WMMA_DIM,
+        mma_k: TS_WMMA_DIM,
         elem_mode:,
-        warps_m: tile_m div 16,
-        warps_n: tile_n div 16,
-        k_steps: tile_k div 16,
+        warps_m: tile_m div TS_WMMA_DIM,
+        warps_n: tile_n div TS_WMMA_DIM,
+        k_steps: tile_k div TS_WMMA_DIM,
         smem_bytes: smem,
-        frag_a_elems: 256,
-        frag_b_elems: 256,
-        frag_c_elems: 256,
+        frag_a_elems: TS_WMMA_FRAG_ELEMS,
+        frag_b_elems: TS_WMMA_FRAG_ELEMS,
+        frag_c_elems: TS_WMMA_FRAG_ELEMS,
       )
     }
   }
@@ -304,22 +378,32 @@ ts_compute_occupancy(sched: TsGemmSchedule, regs_per_thread: int, elem_bytes: in
   | #invalidTileShape {
   spec = ts_arch_spec(sched.arch_id);
   threads = sched.block_x * sched.block_y;
-  if regs_per_thread < 1 || regs_per_thread > 255 || threads < 32 || elem_bytes < 1 {
-    #invalidTileShape
-  } else if regs_per_thread * threads > spec.regs_per_sm { #regLimitExceeded } else {
+  if regs_per_thread < 1
+    || regs_per_thread > TS_MAX_REGS_PER_THREAD
+    || threads < TS_WARP_SIZE
+    || elem_bytes < 1 { #invalidTileShape } else if regs_per_thread * threads > spec.regs_per_sm {
+    #regLimitExceeded
+  } else {
     sb = sched.smem_bytes;
     reg_blk = regs_per_thread * threads;
     by_thr = spec.max_threads_per_sm div threads;
     by_smem = if sb > 0 then spec.smem_limit_bytes div sb else spec.max_blocks_per_sm;
     by_reg = if reg_blk > 0 then spec.regs_per_sm div reg_blk else 0;
     act = ts_min(spec.max_blocks_per_sm, ts_min(by_thr, ts_min(by_smem, by_reg)));
-    lim = if act == by_smem && by_smem < by_thr && by_smem <= by_reg { 2 } else if act == by_reg
-      && by_reg < by_thr { 3 } else if act == by_thr && by_thr <= spec.max_blocks_per_sm { 1 } else { 4 };
+    lim = if act == by_smem && by_smem < by_thr && by_smem <= by_reg { TS_LIM_SMEM } else if act == by_reg
+      && by_reg < by_thr { TS_LIM_REGS } else if act == by_thr && by_thr <= spec.max_blocks_per_sm {
+      TS_LIM_THREADS
+    } else { TS_LIM_MAX_BLOCKS };
     max_warps = spec.max_threads_per_sm div spec.warp_size;
     act_warps = act * (threads div spec.warp_size);
-    occ_pct = if max_warps > 0 then act_warps * 100 div max_warps else 0;
+    occ_pct = if max_warps > 0 then act_warps * TS_PCT_SCALE div max_warps else 0;
     bytes_io = (sched.tile_m * sched.tile_k + sched.tile_k * sched.tile_n) * elem_bytes;
-    ai_x100 = if bytes_io > 0 then 2 * sched.tile_m * sched.tile_n * sched.tile_k * 100 div bytes_io else 0;
+    ai_x100 = if bytes_io > 0 then 2
+      * sched.tile_m
+      * sched.tile_n
+      * sched.tile_k
+      * TS_PCT_SCALE
+      div bytes_io else 0;
     TsOccupancyBound(
       blocks_by_threads: by_thr,
       blocks_by_smem: by_smem,
@@ -339,8 +423,20 @@ ts_bench_plan_batch_linear(n: int) -> int {
   loop i {
     initial acc = 0;
     while i < n;
-    dim = 64 + i mod 4 * 32;
-    s = ts_plan_gemm_schedule(1, dim, dim, dim, 1, 16, 16, 16, 4, true, -1);
+    dim = TS_BENCH_BASE_DIM + i mod TS_BENCH_DIM_CYCLE * TS_BENCH_STRIDE_DIM;
+    s = ts_plan_gemm_schedule(
+      TS_ARCH_AMPERE_SM86,
+      dim,
+      dim,
+      dim,
+      1,
+      TS_WMMA_DIM,
+      TS_WMMA_DIM,
+      TS_WMMA_DIM,
+      TS_BANK_WIDTH_BYTES,
+      true,
+      -1,
+    );
     score = match s {
       #invalidTileShape -> 0,
       #smemLimitExceeded -> 0,
@@ -348,7 +444,7 @@ ts_bench_plan_batch_linear(n: int) -> int {
       #bankConflict -> 0,
       #invalidWmmaShape -> 0,
       sc -> {
-        occ = ts_compute_occupancy(sc, 32, 4);
+        occ = ts_compute_occupancy(sc, TS_WARP_SIZE, TS_BANK_WIDTH_BYTES);
         ov = match occ {
           #regLimitExceeded -> 0,
           #invalidTileShape -> 0,
@@ -357,7 +453,7 @@ ts_bench_plan_batch_linear(n: int) -> int {
         sc.grid_x * sc.grid_y + sc.smem_bytes + ov
       },
     };
-    acc' = (acc + score) mod 1000000007;
+    acc' = (acc + score) mod TS_BENCH_MOD;
     acc'
   }
 }
