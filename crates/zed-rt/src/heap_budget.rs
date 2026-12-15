@@ -256,3 +256,7 @@ impl RtHeap {
         BudgetHold::from_debited(sb, before.saturating_sub(after))
     }
 }
+
+#[cfg(test)]
+#[path = "heap_budget_tests.rs"]
+mod tests;

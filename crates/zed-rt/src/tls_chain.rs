@@ -462,3 +462,5 @@ fn verify_chain_links(
 mod cov_tests;
 #[cfg(test)]
 mod cov_tests_ext;
+#[cfg(test)]
+mod cov_tests_ext2;

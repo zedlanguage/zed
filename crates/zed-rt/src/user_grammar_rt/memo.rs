@@ -315,3 +315,7 @@ impl Drop for RtGrammarVal {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "memo_tests.rs"]
+mod tests;
