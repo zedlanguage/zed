@@ -29,6 +29,9 @@ import resolve.deps.text.{int_to_str, is_ascii_alnum, str_byte, str_slice_bytes}
 
 import types.arena_node.{TypeArena, TypeId};
 
+/// ASCII underscore (`'_'`) and hyphen (`'-'`) bytes allowed in oracle tags.
+local SLUG_BYTE = { #underscore -> 95, #hyphen -> 45 };
+
 /// Explicit per-invocation deterministic resource bounds (`zed_rt::MainLimits`).
 ///
 /// ## Fields
@@ -139,7 +142,9 @@ sanitize_oracle_tag(tag: Utf8String) -> Utf8String {
     initial cnt = 0;
     while i < tag.byte_len && cnt < 64;
     b = str_byte(tag, i);
-    ch = if is_ascii_alnum(b) || b == 95 || b == 45 { str_slice_bytes(tag, i, i + 1) } else { "_" };
+    ch = if is_ascii_alnum(b) || b == SLUG_BYTE[#underscore] || b == SLUG_BYTE[#hyphen] {
+      str_slice_bytes(tag, i, i + 1)
+    } else { "_" };
     out' = out ++ ch;
     cnt' = cnt + 1;
   }.out;

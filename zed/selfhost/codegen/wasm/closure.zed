@@ -7,7 +7,13 @@
 /// ## Fields
 /// - [table_slot]: Index into the Wasm32 `funcref` indirect call table.
 /// - [captured_words]: Number of 16-byte `Word` captures packed into the environment buffer.
-/// - [arity]: Number of explicit parameters accepted by the closure (excluding env pointer).
+/// - [arity]: Number of explicit parameters accepted by the closure (excluding env pointer). Byte size of the
+///   linear-memory closure environment header.
+local WASM_CLOSURE_HDR_BYTES = 8;
+
+/// Byte stride per captured `Word` pair in a closure environment.
+local WASM_CAPTURE_STRIDE_BYTES = 16;
+
 struct WasmClosureSpec { table_slot: int, captured_words: int, arity: int }
 
 /// Computes the byte size of the linear-memory closure environment for [captured_words] captures.
@@ -17,8 +23,8 @@ struct WasmClosureSpec { table_slot: int, captured_words: int, arity: int }
 ///
 /// ## Returns
 /// Environment payload byte size (`8` header bytes + `16 * captured_words`).
-wasm_closure_env_bytes(captured_words: int) -> int = if captured_words <= 0 { 8 } else {
-  8 + captured_words * 16
+wasm_closure_env_bytes(captured_words: int) -> int = if captured_words <= 0 { WASM_CLOSURE_HDR_BYTES } else {
+  WASM_CLOSURE_HDR_BYTES + captured_words * WASM_CAPTURE_STRIDE_BYTES
 };
 
 /// Returns `true` when [spec] has a valid non-negative table slot, capture count, and arity.

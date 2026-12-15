@@ -19,6 +19,37 @@ import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
 
 import syntax.format.{format_type};
 
+/// Domain-separation tags for canonical AST structural hashing.
+local AST_TAG = {
+  #fnDecl -> 0x03,
+  #typeAlias -> 0x04,
+  #otherDecl -> 0x0F,
+  #letStmt -> 0x20,
+  #exprStmt -> 0x21,
+  #retStmt -> 0x22,
+  #breakStmt -> 0x23,
+  #otherStmt -> 0x2F,
+  #boundVar -> 0x30,
+  #freeVar -> 0x31,
+  #intLit -> 0x32,
+  #floatLit -> 0x33,
+  #strLit -> 0x34,
+  #boolLit -> 0x35,
+  #atomLit -> 0x36,
+  #unary -> 0x37,
+  #binary -> 0x38,
+  #call -> 0x39,
+  #ifExpr -> 0x3A,
+  #block -> 0x3B,
+  #tuple -> 0x3C,
+  #field -> 0x3D,
+  #array -> 0x3E,
+  #otherExpr -> 0x3F,
+  #ratLit -> 0x40,
+  #method -> 0x41,
+  #index -> 0x42,
+};
+
 /// Worklist frame for iterative de Bruijn α-invariant AST hashing.
 ///
 /// Mirrors `agent_query_ast_hash::HashFrame`.
@@ -152,12 +183,16 @@ local seed_decl_hash(
     (h1, env1, work.push(#expr(m.body)))
   },
   #bind(b) -> {
-    h0 = h.write_tag(0x03);
+    h0 = h.write_tag(AST_TAG[#fnDecl]);
     h1 = match b.ty { #none -> h0, tid -> h0.write_str(format_type(arena, interner, tid)) };
     (h1, env, work.push(#expr(b.value)))
   },
-  #typeAlias(ta) -> (h.write_tag(0x04).write_str(format_type(arena, interner, ta.ty)), env, work),
-  _ -> (h.write_tag(0x0F), env, work),
+  #typeAlias(ta) -> (
+    h.write_tag(AST_TAG[#typeAlias]).write_str(format_type(arena, interner, ta.ty)),
+    env,
+    work,
+  ),
+  _ -> (h.write_tag(AST_TAG[#otherDecl]), env, work),
 };
 
 /// Hashes parameter count, types, and optional return type while pushing parameter names into [env].
@@ -196,7 +231,7 @@ local hash_stmt_step(
   work: [HashFrame],
 ) -> (Hasher, [HashFrame]) = match arena_stmt(arena, sid) {
   #bind(b) -> {
-    h0 = h.write_tag(0x20);
+    h0 = h.write_tag(AST_TAG[#letStmt]);
     h1 = match b.ty { #none -> h0, tid -> h0.write_str(format_type(arena, interner, tid)) };
     syms = loop i {
       initial .acc: [SymId] = [];
@@ -206,12 +241,12 @@ local hash_stmt_step(
     w1 = if syms.len > 0 then work.push(#pushBinders(syms)) else work;
     (h1, w1.push(#expr(b.value)))
   },
-  #expr(e) -> (h.write_tag(0x21), work.push(#expr(e))),
-  #while(e) -> (h.write_tag(0x21), work.push(#expr(e))),
-  #until(e) -> (h.write_tag(0x21), work.push(#expr(e))),
-  #return(es) -> (h.write_tag(0x22), push_exprs_rev(es, work)),
-  #break -> (h.write_tag(0x23), work),
-  _ -> (h.write_tag(0x2F), work),
+  #expr(e) -> (h.write_tag(AST_TAG[#exprStmt]), work.push(#expr(e))),
+  #while(e) -> (h.write_tag(AST_TAG[#exprStmt]), work.push(#expr(e))),
+  #until(e) -> (h.write_tag(AST_TAG[#exprStmt]), work.push(#expr(e))),
+  #return(es) -> (h.write_tag(AST_TAG[#retStmt]), push_exprs_rev(es, work)),
+  #break -> (h.write_tag(AST_TAG[#breakStmt]), work),
+  _ -> (h.write_tag(AST_TAG[#otherStmt]), work),
 };
 
 /// Processes one expression frame [eid] in the AST hash walk.
@@ -225,17 +260,17 @@ local hash_expr_step(
 ) -> (Hasher, [HashFrame]) = match arena_expr(arena, eid) {
   #name(sym) -> {
     idx = find_binder_rev(env, sym);
-    if idx >= 0 { (h.write_tag(0x30).write_u64(idx), work) } else {
-      (h.write_tag(0x31).write_str(interner_resolve_or_empty(interner, sym)), work)
+    if idx >= 0 { (h.write_tag(AST_TAG[#boundVar]).write_u64(idx), work) } else {
+      (h.write_tag(AST_TAG[#freeVar]).write_str(interner_resolve_or_empty(interner, sym)), work)
     }
   },
-  #int(s) -> (h.write_tag(0x32).write_str(interner_resolve_or_empty(interner, s)), work),
-  #float(s) -> (h.write_tag(0x33).write_str(interner_resolve_or_empty(interner, s)), work),
-  #string(s) -> (h.write_tag(0x34).write_str(interner_resolve_or_empty(interner, s)), work),
-  #bool(b) -> (h.write_tag(0x35).write_bool(b), work),
-  #atom(s) -> (h.write_tag(0x36).write_str(interner_resolve_or_empty(interner, s)), work),
-  #rat(s) -> (h.write_tag(0x40).write_str(interner_resolve_or_empty(interner, s)), work),
-  #none -> (h.write_tag(0x3F), work),
+  #int(s) -> (h.write_tag(AST_TAG[#intLit]).write_str(interner_resolve_or_empty(interner, s)), work),
+  #float(s) -> (h.write_tag(AST_TAG[#floatLit]).write_str(interner_resolve_or_empty(interner, s)), work),
+  #string(s) -> (h.write_tag(AST_TAG[#strLit]).write_str(interner_resolve_or_empty(interner, s)), work),
+  #bool(b) -> (h.write_tag(AST_TAG[#boolLit]).write_bool(b), work),
+  #atom(s) -> (h.write_tag(AST_TAG[#atomLit]).write_str(interner_resolve_or_empty(interner, s)), work),
+  #rat(s) -> (h.write_tag(AST_TAG[#ratLit]).write_str(interner_resolve_or_empty(interner, s)), work),
+  #none -> (h.write_tag(AST_TAG[#otherExpr]), work),
   other -> hash_expr_compound(other, interner, h, env, work),
 };
 
@@ -250,39 +285,42 @@ local hash_expr_compound(
 ) -> (Hasher, [HashFrame]) = match expr {
   #unary(u) -> {
     op_b = match u.op { #neg -> 0, #not -> 1 };
-    (h.write_tag(0x37).write_u8(op_b), work.push(#expr(u.operand)))
+    (h.write_tag(AST_TAG[#unary]).write_u8(op_b), work.push(#expr(u.operand)))
   },
   #binary(b) -> (
-    h.write_tag(0x38).write_str(bin_op_as_str(b.op)),
+    h.write_tag(AST_TAG[#binary]).write_str(bin_op_as_str(b.op)),
     work.push(#expr(b.rhs)).push(#expr(b.lhs)),
   ),
   #call(c) -> (
-    h.write_tag(0x39).write_u64(c.args.len),
+    h.write_tag(AST_TAG[#call]).write_u64(c.args.len),
     push_call_args_rev(c.args, work).push(#expr(c.callee)),
   ),
   #if(ix) -> {
     w1 = match ix.else_branch { #none -> work, eb -> work.push(#expr(eb)) };
-    (h.write_tag(0x3A), w1.push(#expr(ix.then_branch)).push(#expr(ix.cond)))
+    (h.write_tag(AST_TAG[#ifExpr]), w1.push(#expr(ix.then_branch)).push(#expr(ix.cond)))
   },
   #block(bl) -> {
     w1 = work.push(#popScope(env.len));
     w2 = match bl.tail { #none -> w1, t -> w1.push(#expr(t)) };
-    (h.write_tag(0x3B), push_stmts_rev(bl.stmts, w2))
+    (h.write_tag(AST_TAG[#block]), push_stmts_rev(bl.stmts, w2))
   },
-  #tuple(items) -> (h.write_tag(0x3C).write_u64(items.len), push_exprs_rev(items, work)),
-  #array(items) -> (h.write_tag(0x3E).write_u64(items.len), push_exprs_rev(items, work)),
+  #tuple(items) -> (h.write_tag(AST_TAG[#tuple]).write_u64(items.len), push_exprs_rev(items, work)),
+  #array(items) -> (h.write_tag(AST_TAG[#array]).write_u64(items.len), push_exprs_rev(items, work)),
   #field(f) -> (
-    h.write_tag(0x3D).write_str(interner_resolve_or_empty(interner, f.field)),
+    h.write_tag(AST_TAG[#field]).write_str(interner_resolve_or_empty(interner, f.field)),
     work.push(#expr(f.receiver)),
   ),
   #safeField(f) -> (
-    h.write_tag(0x3D).write_str(interner_resolve_or_empty(interner, f.field)),
+    h.write_tag(AST_TAG[#field]).write_str(interner_resolve_or_empty(interner, f.field)),
     work.push(#expr(f.receiver)),
   ),
   #methodCall(m) -> {
-    h1 = h.write_tag(0x41).write_str(interner_resolve_or_empty(interner, m.method)).write_u64(m.args.len);
+    h1 = h
+      .write_tag(AST_TAG[#method])
+      .write_str(interner_resolve_or_empty(interner, m.method))
+      .write_u64(m.args.len);
     (h1, push_call_args_rev(m.args, work).push(#expr(m.receiver)))
   },
-  #index(ix) -> (h.write_tag(0x42), work.push(#expr(ix.index)).push(#expr(ix.receiver))),
-  _ -> (h.write_tag(0x3F), work),
+  #index(ix) -> (h.write_tag(AST_TAG[#index]), work.push(#expr(ix.index)).push(#expr(ix.receiver))),
+  _ -> (h.write_tag(AST_TAG[#otherExpr]), work),
 };

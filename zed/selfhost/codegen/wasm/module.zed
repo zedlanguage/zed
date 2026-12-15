@@ -17,7 +17,17 @@ import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_region_at};
 
 import codegen.wasm.lower.{wasm_emit_func};
 
-import codegen.wasm.simd.{WasmHost, WasmLowerError, wasm_simd_kernel, wf_atom_word, wf_val_ty};
+import codegen.wasm.simd.{
+  WASM_ALIGN_BYTES,
+  WASM_MAX_MEM32_PAGES,
+  WASM_PAGE_BYTES,
+  WASM_STATIC_DATA_BASE,
+  WasmHost,
+  WasmLowerError,
+  wasm_simd_kernel,
+  wf_atom_word,
+  wf_val_ty,
+};
 
 import intern.interner.{StringInterner, interner_get};
 
@@ -39,8 +49,27 @@ import zir.rc_model.{ModuleRcPlan};
 /// - [n]: Nibble in `0..=15`.
 ///
 /// ## Returns
-/// Single-character lowercase hex string.
-local hex_nib(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
+/// Single-character lowercase hex string. Decimal digit cutoff for hex nibble encoding.
+local HEX_DEC_LIMIT = 10;
+
+/// ASCII codepoint for `'0'`.
+local ASCII_ZERO = 48;
+
+/// Offset mapping hex nibble `10..=15` to lowercase ASCII `'a'..'f'`.
+local ASCII_HEX_LOWER_BASE = 87;
+
+/// Bitmask extracting the low 8 bits of a byte.
+local BYTE_MASK = 255;
+
+/// Bit shift isolating the high nibble of a byte.
+local NIBBLE_SHIFT = 4;
+
+/// Bitmask extracting a 4-bit nibble.
+local NIBBLE_MASK = 15;
+
+local hex_nib(n: int[0..=15]) -> Utf8String = from_codepoint(
+  if n < HEX_DEC_LIMIT then ASCII_ZERO + n else ASCII_HEX_LOWER_BASE + n,
+);
 
 /// Formats one byte (`0..=255`) as a 2-digit lowercase hex escape `"\\xx"`.
 ///
@@ -50,10 +79,12 @@ local hex_nib(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 +
 /// ## Returns
 /// Three-character WAT data escape `"\\xx"`.
 local wat_escape_byte(b: int) -> Utf8String {
-  clamped = bitAnd(b, 255);
-  hi = bitAnd(shr(clamped, 4), 15);
-  lo = bitAnd(clamped, 15);
-  if hi >= 0 && hi <= 15 && lo >= 0 && lo <= 15 { "\\" ++ hex_nib(hi) ++ hex_nib(lo) } else { "\\00" }
+  clamped = bitAnd(b, BYTE_MASK);
+  hi = bitAnd(shr(clamped, NIBBLE_SHIFT), NIBBLE_MASK);
+  lo = bitAnd(clamped, NIBBLE_MASK);
+  if hi >= 0 && hi <= NIBBLE_MASK && lo >= 0 && lo <= NIBBLE_MASK {
+    "\\" ++ hex_nib(hi) ++ hex_nib(lo)
+  } else { "\\00" }
 }
 
 /// Validates entry function signature returning `(result_vid, is_cli_main_args)`.
@@ -110,11 +141,11 @@ local emit_imports(host: WasmHost, cli: bool, ports: bool) -> Utf8String {
 /// ## Returns
 /// `#ok((wat_text, heap_start))` or `#err(WasmLowerError)`.
 local emit_memory(data: [int], atoms: AtomTable) -> #ok((Utf8String, int)) | #err(WasmLowerError) {
-  raw_end = 64 + data.len;
-  rem = raw_end mod 16;
-  start = if rem == 0 then raw_end else raw_end + (16 - rem);
-  pages = (start + 65535) div 65536;
-  if pages > 65535 { #err(#invalid("static data exceeds memory32")) } else {
+  raw_end = WASM_STATIC_DATA_BASE + data.len;
+  rem = raw_end mod WASM_ALIGN_BYTES;
+  start = if rem == 0 then raw_end else raw_end + (WASM_ALIGN_BYTES - rem);
+  pages = (start + WASM_MAX_MEM32_PAGES) div WASM_PAGE_BYTES;
+  if pages > WASM_MAX_MEM32_PAGES { #err(#invalid("static data exceeds memory32")) } else {
     g_specs = [
       ("bounds", atoms.out_of_bounds),
       ("zero", atoms.div_by_zero),

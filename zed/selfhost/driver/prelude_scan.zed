@@ -12,6 +12,24 @@ import resolve.prelude_names.{embedded_prelude_export_names};
 
 import span.types.{Span};
 
+/// Lexical byte constants for scanning Zed prelude references.
+local SCAN_BYTE = {
+  #lf -> 10,
+  #quote -> 34,
+  #hash -> 35,
+  #dollar -> 36,
+  #star -> 42,
+  #slash -> 47,
+  #at -> 64,
+  #bslash -> 92,
+  #under -> 95,
+  #lbrace -> 123,
+  #rbrace -> 125,
+};
+
+/// Byte width of a triple-quoted string delimiter (`"""`).
+local TRIPLE_QUOTE_LEN = 3;
+
 /// Hygienic identifier prefix reserved for mangled internal or shadowed prelude items (`"__zed_prel_"`).
 ///
 /// ## Returns
@@ -32,7 +50,7 @@ local struct InterpFrame { brace_depth: int, triple: bool }
 /// Skips to the newline terminating a `//` line comment.
 local skip_line_comment(source: Utf8String, start: int) -> int = loop {
   initial .i = start;
-  while i < source.byte_len && str_byte(source, i) != 10;
+  while i < source.byte_len && str_byte(source, i) != SCAN_BYTE[#lf];
   i' = i + 1;
 }.i;
 
@@ -43,10 +61,10 @@ local skip_block_comment(source: Utf8String, start: int) -> int = loop {
   while i < source.byte_len && depth > 0;
   b0 = str_byte(source, i);
   b1 = str_byte(source, i + 1);
-  if b0 == 47 && b1 == 42 {
+  if b0 == SCAN_BYTE[#slash] && b1 == SCAN_BYTE[#star] {
     depth' = depth + 1;
     i' = i + 2;
-  } else if b0 == 42 && b1 == 47 {
+  } else if b0 == SCAN_BYTE[#star] && b1 == SCAN_BYTE[#slash] {
     depth' = depth - 1;
     i' = i + 2;
   } else {
@@ -57,7 +75,8 @@ local skip_block_comment(source: Utf8String, start: int) -> int = loop {
 /// Skips identifier continuation bytes `[A-Za-z0-9_]*`.
 local skip_ident_tail(source: Utf8String, start: int) -> int = loop {
   initial .i = start;
-  while i < source.byte_len && (is_ascii_alnum(str_byte(source, i)) || str_byte(source, i) == 95);
+  while i < source.byte_len
+    && (is_ascii_alnum(str_byte(source, i)) || str_byte(source, i) == SCAN_BYTE[#under]);
   i' = i + 1;
 }.i;
 
@@ -72,15 +91,18 @@ local scan_string_body(source: Utf8String, start: int, triple: bool, interp: [In
     initial done = false;
     while i < source.byte_len && !done;
     b = str_byte(source, i);
-    if triple && b == 34 && str_byte(source, i + 1) == 34 && str_byte(source, i + 2) == 34 {
-      i' = i + 3;
+    if triple
+      && b == SCAN_BYTE[#quote]
+      && str_byte(source, i + 1) == SCAN_BYTE[#quote]
+      && str_byte(source, i + 2) == SCAN_BYTE[#quote] {
+      i' = i + TRIPLE_QUOTE_LEN;
       done' = true;
-    } else if !triple && (b == 34 || b == 10) {
+    } else if !triple && (b == SCAN_BYTE[#quote] || b == SCAN_BYTE[#lf]) {
       i' = i + 1;
       done' = true;
-    } else if b == 92 && i + 1 < source.byte_len {
+    } else if b == SCAN_BYTE[#bslash] && i + 1 < source.byte_len {
       i' = i + 2;
-    } else if b == 36 && str_byte(source, i + 1) == 123 {
+    } else if b == SCAN_BYTE[#dollar] && str_byte(source, i + 1) == SCAN_BYTE[#lbrace] {
       ist' = ist.push(InterpFrame(brace_depth: 1, triple:));
       i' = i + 2;
       done' = true;
@@ -109,13 +131,13 @@ scan_code_ident_tokens(source: Utf8String) -> [ScannedIdent] {
     if ist.len > 0 {
       empty_ist: [InterpFrame] = [];
       (rest, top) = ist.pop() else #empty -> (empty_ist, InterpFrame(brace_depth: 0, triple: false));
-      if !top.triple && b == 10 {
+      if !top.triple && b == SCAN_BYTE[#lf] {
         ist' = rest;
         i' = i + 1;
-      } else if b == 123 {
+      } else if b == SCAN_BYTE[#lbrace] {
         ist' = rest.push(top with { brace_depth = top.brace_depth + 1 });
         i' = i + 1;
-      } else if b == 125 {
+      } else if b == SCAN_BYTE[#rbrace] {
         if top.brace_depth <= 1 {
           (i2, ist2) = scan_string_body(source, i + 1, top.triple, rest);
           ist' = ist2;
@@ -146,14 +168,17 @@ local step_normal_byte(source: Utf8String, i: int, b: int, ist: [InterpFrame], o
   [ScannedIdent],
 ) {
   b1 = str_byte(source, i + 1);
-  if b == 47 && b1 == 47 { (skip_line_comment(source, i + 2), ist, out) } else if b == 47 && b1 == 42 {
+  if b == SCAN_BYTE[#slash] && b1 == SCAN_BYTE[#slash] {
+    (skip_line_comment(source, i + 2), ist, out)
+  } else if b == SCAN_BYTE[#slash] && b1 == SCAN_BYTE[#star] {
     (skip_block_comment(source, i + 2), ist, out)
-  } else if b == 34 {
-    triple = b1 == 34 && str_byte(source, i + 2) == 34;
-    (i2, ist2) = scan_string_body(source, i + (if triple then 3 else 1), triple, ist);
+  } else if b == SCAN_BYTE[#quote] {
+    triple = b1 == SCAN_BYTE[#quote] && str_byte(source, i + 2) == SCAN_BYTE[#quote];
+    (i2, ist2) = scan_string_body(source, i + (if triple then TRIPLE_QUOTE_LEN else 1), triple, ist);
     (i2, ist2, out)
-  } else if b == 35 || b == 64 { (skip_ident_tail(source, i + 1), ist, out) } else if is_ascii_alpha(b)
-    || b == 95 {
+  } else if b == SCAN_BYTE[#hash] || b == SCAN_BYTE[#at] {
+    (skip_ident_tail(source, i + 1), ist, out)
+  } else if is_ascii_alpha(b) || b == SCAN_BYTE[#under] {
     end = skip_ident_tail(source, i + 1);
     tok = str_slice_bytes(source, i, end);
     (end, ist, out.push(ScannedIdent(text: tok, start: i, end:)))
@@ -210,7 +235,7 @@ rewrite_prelude_decl(raw: Utf8String, mangled_names: Set(Utf8String)) -> Utf8Str
     initial .i = 0;
     while i < raw.byte_len;
     b = str_byte(raw, i);
-    if b == 32 || b == 9 || b == 10 || b == 13 {
+    if b is int[9..=10, 13, 32] {
       i' = i + 1;
     } else {
       break;

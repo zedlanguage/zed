@@ -15,6 +15,21 @@ import driver.s1_core.text_ops.{
   xml_escape_impl,
 };
 
+/// ASCII byte constants for lexical classification and hex formatting.
+local BYTE_LF = 10;
+
+/// ASCII codepoint for `'_'`.
+local BYTE_UNDERSCORE = 95;
+
+/// ASCII codepoint for `'''`.
+local BYTE_APOS = 39;
+
+/// Bit shift isolating the high byte of a 16-bit unsigned integer.
+local U16_HIGH_SHIFT = 8;
+
+/// Bitmask extracting the low 8 bits of an integer.
+local BYTE_MASK = 255;
+
 /// Extracts exact UTF-8 byte range `[lo, hi)` from [bs] into a `Utf8String`.
 bytes_slice_str(bs: Bytes, lo: int, hi: int) -> Utf8String = bytes_slice_str_impl(bs, lo, hi);
 
@@ -135,29 +150,29 @@ str_split_once(s: Utf8String, sep: Utf8String) -> (Utf8String, Utf8String) | #no
 }
 
 /// Returns `true` iff byte [b] is ASCII whitespace.
-is_ascii_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12;
+is_ascii_ws(b: int) -> bool = b is int[9..=13, 32];
 
 /// Returns `true` iff byte [b] is an ASCII decimal digit `'0'..='9'`.
-is_ascii_digit(b: int) -> bool = b >= 48 && b <= 57;
+is_ascii_digit(b: int) -> bool = b is int[48..=57];
 
 /// Returns `true` iff byte [b] is an ASCII letter (`A..Z` or `a..z`).
-is_ascii_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+is_ascii_alpha(b: int) -> bool = b is int[65..=90, 97..=122];
 
 /// Returns `true` iff byte [b] is an ASCII alphanumeric byte.
 is_ascii_alnum(b: int) -> bool = is_ascii_alpha(b) || is_ascii_digit(b);
 
 /// Returns `true` iff byte [b] is an ASCII hexadecimal digit.
-is_ascii_hex(b: int) -> bool = is_ascii_digit(b) || b >= 65 && b <= 70 || b >= 97 && b <= 102;
+is_ascii_hex(b: int) -> bool = b is int[48..=57, 65..=70, 97..=102];
 
 /// Returns `true` iff byte [b] is a valid Zed identifier continuation byte (`[A-Za-z0-9_']`).
-is_ident_cont(b: int) -> bool = is_ascii_alnum(b) || b == 95 || b == 39;
+is_ident_cont(b: int) -> bool = is_ascii_alnum(b) || b == BYTE_UNDERSCORE || b == BYTE_APOS;
 
 /// Returns `true` iff [s] is a valid non-empty ASCII Zed identifier.
 is_valid_zed_ident(s: Utf8String) -> bool {
   bs = s.bytes();
   if bs.len == 0 { false } else {
     b0 = bs[0] else #outOfBounds -> 0;
-    if !is_ascii_alpha(b0) && b0 != 95 { false } else {
+    if !is_ascii_alpha(b0) && b0 != BYTE_UNDERSCORE { false } else {
       loop i {
         initial .ok = true;
         while i < bs.len && ok;
@@ -212,7 +227,7 @@ str_trim_end_nl(s: Utf8String) -> Utf8String {
   bs = s.bytes();
   hi = loop {
     initial .j = bs.len;
-    while j > 0 && (bs[j - 1] else #outOfBounds -> 0) == 10;
+    while j > 0 && (bs[j - 1] else #outOfBounds -> 0) == BYTE_LF;
     j' = j - 1;
   }.j;
   bytes_slice_str_impl(bs, 0, hi)
@@ -270,5 +285,5 @@ dec_str(n: int) -> Utf8String = dec_str_impl(n);
 hex_byte_lower(b: int) -> Utf8String = hex_byte_lower_impl(b);
 
 /// Formats a 16-bit integer `0..=65535` as 4 lowercase hex digits (`\uXXXX`).
-hex_u16_lower(n: int) -> Utf8String = hex_byte_lower_impl(bitAnd(shr(n, 8), 255))
-  ++ hex_byte_lower_impl(bitAnd(n, 255));
+hex_u16_lower(n: int) -> Utf8String = hex_byte_lower_impl(bitAnd(shr(n, U16_HIGH_SHIFT), BYTE_MASK))
+  ++ hex_byte_lower_impl(bitAnd(n, BYTE_MASK));

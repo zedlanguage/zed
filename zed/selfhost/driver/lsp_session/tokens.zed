@@ -14,6 +14,29 @@ import syntax.lexer.{lex_recovering};
 
 import syntax.token.{TokenKind};
 
+/// UTF-8 byte thresholds for UTF-16 code-unit counting.
+local UTF8_SURROGATE_MIN = 240;
+
+/// Exclusive upper bound of 7-bit ASCII bytes.
+local ASCII_LIMIT = 128;
+
+/// Lower bound of UTF-8 multi-byte lead bytes.
+local UTF8_LEAD_MIN = 192;
+
+/// ASCII line-feed (`'\n'`) byte.
+local BYTE_LF = 10;
+
+/// LSP semantic token type legend indices.
+local SEM_TOK = {
+  #type -> 2,
+  #variable -> 4,
+  #number -> 5,
+  #string -> 6,
+  #operator -> 7,
+  #atom -> 8,
+  #decorator -> 9,
+};
+
 /// Canonical LSP semantic-token legend aligned with VS Code / LSP 3.17.
 ///
 /// Mirrors `lsp_session::tokens::SEMANTIC_TOKEN_TYPES`.
@@ -62,9 +85,9 @@ local count_utf16_units(bs: Bytes, start: int, end: int) -> int {
       initial .cnt = 0;
       while i < end;
       b = bs[i] else #outOfBounds -> 0;
-      if b >= 240 {
+      if b >= UTF8_SURROGATE_MIN {
         cnt' = cnt + 2;
-      } else if b < 128 || b >= 192 {
+      } else if b < ASCII_LIMIT || b >= UTF8_LEAD_MIN {
         cnt' = cnt + 1;
       };
       i' = i + 1;
@@ -77,7 +100,7 @@ local utf16_col_before(bs: Bytes, byte_off: int) -> int {
   clamped = if byte_off < 0 { 0 } else if byte_off > bs.len { bs.len } else { byte_off };
   line_start = loop {
     initial .p = clamped;
-    while p > 0 && (bs[p - 1] else #outOfBounds -> 0) != 10;
+    while p > 0 && (bs[p - 1] else #outOfBounds -> 0) != BYTE_LF;
     p' = p - 1;
   }.p;
   count_utf16_units(bs, line_start, clamped)
@@ -97,39 +120,39 @@ local utf16_col_before(bs: Bytes, byte_off: int) -> int {
 classify_token_type(kind: TokenKind, interner: StringInterner, def_kinds: Map(Utf8String, int)) -> int
   | #none = match kind {
   #kw(_) -> 0,
-  #ident(sym) -> def_kinds.get(interner_resolve_or_empty(interner, sym)) else #notFound -> 4,
-  #intLit -> 5,
-  #ratLit -> 5,
-  #floatLit -> 5,
-  #stringLit -> 6,
-  #atom(_) -> 8,
-  #wildAtom -> 8,
-  #annot(_) -> 9,
-  #plus -> 7,
-  #plusPlus -> 7,
-  #minus -> 7,
-  #star -> 7,
-  #starDot -> 7,
-  #slash -> 7,
-  #caret -> 7,
-  #eq -> 7,
-  #eqEq -> 7,
-  #notEq -> 7,
-  #lt -> 7,
-  #le -> 7,
-  #gt -> 7,
-  #ge -> 7,
-  #amp -> 7,
-  #ampAmp -> 7,
-  #ampAmpAmp -> 7,
-  #pipe -> 7,
-  #pipePipe -> 7,
-  #pipePipePipe -> 7,
-  #bang -> 7,
-  #leftArrow -> 7,
-  #arrow -> 7,
-  #partialArrow -> 7,
-  #infix(_) -> 7,
+  #ident(sym) -> def_kinds.get(interner_resolve_or_empty(interner, sym)) else #notFound -> SEM_TOK[#variable],
+  #intLit -> SEM_TOK[#number],
+  #ratLit -> SEM_TOK[#number],
+  #floatLit -> SEM_TOK[#number],
+  #stringLit -> SEM_TOK[#string],
+  #atom(_) -> SEM_TOK[#atom],
+  #wildAtom -> SEM_TOK[#atom],
+  #annot(_) -> SEM_TOK[#decorator],
+  #plus -> SEM_TOK[#operator],
+  #plusPlus -> SEM_TOK[#operator],
+  #minus -> SEM_TOK[#operator],
+  #star -> SEM_TOK[#operator],
+  #starDot -> SEM_TOK[#operator],
+  #slash -> SEM_TOK[#operator],
+  #caret -> SEM_TOK[#operator],
+  #eq -> SEM_TOK[#operator],
+  #eqEq -> SEM_TOK[#operator],
+  #notEq -> SEM_TOK[#operator],
+  #lt -> SEM_TOK[#operator],
+  #le -> SEM_TOK[#operator],
+  #gt -> SEM_TOK[#operator],
+  #ge -> SEM_TOK[#operator],
+  #amp -> SEM_TOK[#operator],
+  #ampAmp -> SEM_TOK[#operator],
+  #ampAmpAmp -> SEM_TOK[#operator],
+  #pipe -> SEM_TOK[#operator],
+  #pipePipe -> SEM_TOK[#operator],
+  #pipePipePipe -> SEM_TOK[#operator],
+  #bang -> SEM_TOK[#operator],
+  #leftArrow -> SEM_TOK[#operator],
+  #arrow -> SEM_TOK[#operator],
+  #partialArrow -> SEM_TOK[#operator],
+  #infix(_) -> SEM_TOK[#operator],
   _ -> #none,
 };
 
@@ -148,7 +171,7 @@ def_kinds_from_decls(decls: [DeclEntry]) -> Map(Utf8String, int) = loop i {
     d -> {
       tt = if d.kind == "function" || d.kind == "method" then 1 else if d.kind == "struct"
         || d.kind == "type"
-        || d.kind == "interface" then 2 else 4;
+        || d.kind == "interface" then SEM_TOK[#type] else SEM_TOK[#variable];
       m.set(d.name, tt)
     },
   };

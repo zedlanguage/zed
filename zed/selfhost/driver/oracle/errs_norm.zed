@@ -7,6 +7,30 @@ import driver.s2_core.text.{str_starts_with_at, utf8_width_at};
 
 import resolve.deps.text.{int_to_str, is_ascii_alnum, str_byte, str_slice_bytes};
 
+/// ASCII byte constants for canonicalizing `errs` diagnostic wire payloads.
+local ERR_BYTE = {
+  #quote -> 34,
+  #rparen -> 41,
+  #comma -> 44,
+  #eq -> 61,
+  #gt -> 62,
+  #bslash -> 92,
+  #under -> 95,
+  #rbrace -> 125,
+};
+
+/// Upper bound (exclusive) of 7-bit ASCII bytes.
+local ASCII_LIMIT = 128;
+
+/// Prefix byte lengths for `errs(#`, `errs(`, and `errs` tokens.
+local PREFIX_LEN_ERRS_HASH = 7;
+
+/// Prefix byte length for `errs(` token.
+local PREFIX_LEN_ERRS_OPEN = 6;
+
+/// Prefix byte length for `errs` token.
+local PREFIX_LEN_ERRS_SHORT = 5;
+
 /// Active `#errs` map-payload frame tracked on the bottom-up rewrite stack.
 local struct ErrsFrame {
   map_pos: int,
@@ -56,7 +80,7 @@ local finish_errs_frame(
   f1 = if frame.valid {
     if out.byte_len == frame.body_start { frame with { valid = false } } else { record_entry(frame, out) }
   } else { frame };
-  has_close_paren = str_byte(canon, pos + 1) == 41;
+  has_close_paren = str_byte(canon, pos + 1) == ERR_BYTE[#rparen];
   if f1.valid && has_close_paren {
     kept = loop idx {
       initial .acc = "";
@@ -105,20 +129,20 @@ local step_errs_frame_byte(
       ),
     );
   b = str_byte(canon, pos);
-  if b == 40 || b == 91 || b == 123 {
+  if b is int[40, 91, 123] {
     (out ++ str_slice_bytes(canon, pos, pos + 1), pos + 1, rest.push(top with { depth = top.depth + 1 }))
-  } else if top.depth > 0 && (b == 41 || b == 93 || b == 125) {
+  } else if top.depth > 0 && b is int[41, 93, 125] {
     (out ++ str_slice_bytes(canon, pos, pos + 1), pos + 1, rest.push(top with { depth = top.depth - 1 }))
-  } else if top.depth == 0 && b == 61 && str_byte(canon, pos + 1) == 62 {
+  } else if top.depth == 0 && b == ERR_BYTE[#eq] && str_byte(canon, pos + 1) == ERR_BYTE[#gt] {
     t1 = record_arrow(top, out);
     (out ++ "=>", pos + 2, rest.push(t1))
-  } else if top.depth == 0 && b == 44 {
+  } else if top.depth == 0 && b == ERR_BYTE[#comma] {
     t1 = record_entry(top, out);
     out1 = out ++ ",";
     (out1, pos + 1, rest.push(t1 with { entry_start = out1.byte_len }))
-  } else if top.depth == 0 && b == 125 {
+  } else if top.depth == 0 && b == ERR_BYTE[#rbrace] {
     finish_errs_frame(top, out, canon, pos, set_prefix, rest)
-  } else if top.depth == 0 && (b == 41 || b == 93) {
+  } else if top.depth == 0 && b is int[41, 93] {
     (out ++ str_slice_bytes(canon, pos, pos + 1), pos + 1, rest.push(top with { valid = false }))
   } else {
     w = utf8_width_at(canon, pos);
@@ -149,10 +173,10 @@ normalize_errs_set_canonical(canon: Utf8String, errs_id: int) -> Utf8String {
     while i < clen;
     b = str_byte(canon, i);
     if in_str {
-      if b < 128 {
+      if b < ASCII_LIMIT {
         out' = out ++ str_slice_bytes(canon, i, i + 1);
-        in_str' = esc || b != 34;
-        esc' = !esc && b == 92;
+        in_str' = esc || b != ERR_BYTE[#quote];
+        esc' = !esc && b == ERR_BYTE[#bslash];
         i' = i + 1;
       } else {
         w = utf8_width_at(canon, i);
@@ -160,13 +184,13 @@ normalize_errs_set_canonical(canon: Utf8String, errs_id: int) -> Utf8String {
         esc' = false;
         i' = i + w;
       };
-    } else if b == 34 {
+    } else if b == ERR_BYTE[#quote] {
       out' = out ++ "\"";
       in_str' = true;
       i' = i + 1;
     } else {
       prev_b = str_byte(canon, i - 1);
-      at_bound = i == 0 || !(is_ascii_alnum(prev_b) || prev_b == 95);
+      at_bound = i == 0 || !(is_ascii_alnum(prev_b) || prev_b == ERR_BYTE[#under]);
       if at_bound && str_starts_with_at(canon, i, needle) {
         map_pos = out.byte_len;
         out1 = out ++ needle;
@@ -219,10 +243,10 @@ normalize_any_canon(s: Utf8String) -> Utf8String {
     while i < slen;
     b = str_byte(s, i);
     if in_str {
-      if b < 128 {
+      if b < ASCII_LIMIT {
         out' = out ++ str_slice_bytes(s, i, i + 1);
-        in_str' = esc || b != 34;
-        esc' = !esc && b == 92;
+        in_str' = esc || b != ERR_BYTE[#quote];
+        esc' = !esc && b == ERR_BYTE[#bslash];
         i' = i + 1;
       } else {
         w = utf8_width_at(s, i);
@@ -230,32 +254,32 @@ normalize_any_canon(s: Utf8String) -> Utf8String {
         esc' = false;
         i' = i + w;
       };
-    } else if b == 34 {
+    } else if b == ERR_BYTE[#quote] {
       out' = out ++ "\"";
       in_str' = true;
       i' = i + 1;
     } else if str_starts_with_at(s, i, "array:[") {
       out' = out ++ "tuple:(";
       stack' = stack.push(#afArr);
-      i' = i + 7;
+      i' = i + PREFIX_LEN_ERRS_HASH;
     } else if str_starts_with_at(s, i, "set:{}") {
       out' = out ++ "map:{}";
-      i' = i + 6;
+      i' = i + PREFIX_LEN_ERRS_OPEN;
     } else if str_starts_with_at(s, i, "set:{") {
       out1 = out ++ "map:{";
       out' = out1;
       stack' = stack.push(#afSet(out1.byte_len));
-      i' = i + 5;
-    } else if b == 40 || b == 91 || b == 123 {
+      i' = i + PREFIX_LEN_ERRS_SHORT;
+    } else if b is int[40, 91, 123] {
       out' = out ++ str_slice_bytes(s, i, i + 1);
       stack' = stack.push(#afPlain);
       i' = i + 1;
-    } else if b == 44 {
+    } else if b == ERR_BYTE[#comma] {
       (o1, s1) = step_any_comma(out, stack);
       out' = o1;
       stack' = s1;
       i' = i + 1;
-    } else if b == 41 || b == 93 || b == 125 {
+    } else if b is int[41, 93, 125] {
       (o1, s1) = step_any_close(s, i, out, stack);
       out' = o1;
       stack' = s1;

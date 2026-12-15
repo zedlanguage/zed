@@ -31,6 +31,12 @@ import resolve.deps.text.{
 
 import zir.arr.{get_str};
 
+/// ASCII carriage-return (`'\r'`) and line-feed (`'\n'`) bytes.
+local BYTE_CR = 13;
+
+/// ASCII line-feed (`'\n'`) byte.
+local BYTE_LF = 10;
+
 /// Sanitizes [raw] into a valid lowercase Zed identifier (`[a-z_][a-z0-9_]*`, `'r'` prefix if empty/digit).
 ///
 /// Mirrors `crates/zed-driver/src/rpc_split/codegen.rs::sanitize_ident` byte-for-byte.
@@ -68,7 +74,7 @@ local sanitize_comment_line(raw: Utf8String) -> Utf8String = loop {
   initial .out = "";
   while i < raw.byte_len;
   b = str_byte(raw, i);
-  if b == 13 || b == 10 {
+  if b == BYTE_CR || b == BYTE_LF {
     out' = out ++ " ";
     i' = i + 1;
   } else {
@@ -100,7 +106,7 @@ escape_zed_string_lit(raw: Utf8String) -> Utf8String = loop {
   } else if b == 36 {
     out' = out ++ "\\$";
     i' = i + 1;
-  } else if b == 13 || b == 10 {
+  } else if b == BYTE_CR || b == BYTE_LF {
     out' = out ++ " ";
     i' = i + 1;
   } else {

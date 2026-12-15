@@ -21,6 +21,9 @@ import resolve.deps.text.{str_byte, str_strip_prefix, str_trim};
 
 import zir.arr.{get_str};
 
+/// ASCII printable boundary and disallowed identifier-escape bytes (`DEL`, `'"'`, `'\\'`, `'$'`).
+local SAFE_TEXT = { #space -> 32, #del -> 127, #quote -> 34, #backslash -> 92, #dollar -> 36 };
+
 /// Validated sorted capabilities and store pins returned by [validate_capabilities_and_stores].
 ///
 /// ## Fields
@@ -40,7 +43,11 @@ has_forbidden_wire_lit_chars(s: Utf8String) -> bool = loop i {
   initial .bad = false;
   while i < s.byte_len && !bad;
   b = str_byte(s, i);
-  if b < 32 || b == 127 || b == 34 || b == 92 || b == 36 {
+  if b < SAFE_TEXT[#space]
+    || b == SAFE_TEXT[#del]
+    || b == SAFE_TEXT[#quote]
+    || b == SAFE_TEXT[#backslash]
+    || b == SAFE_TEXT[#dollar] {
     bad' = true;
   };
 }.bad;

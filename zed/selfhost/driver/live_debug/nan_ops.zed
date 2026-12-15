@@ -33,6 +33,58 @@ import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{PrimOp};
 
+/// IEEE 754 binary64/binary32 bit-layout shifts, masks, and exponent biases.
+local IEEE_BITS = {
+  #f64_sign_shift -> 63,
+  #f64_exp_shift -> 52,
+  #f64_exp_mask -> 2047,
+  #f64_exp_bias -> 1023,
+  #f64_subnorm_exp -> -1074,
+  #f64_norm_bias -> 1075,
+  #f32_exp_shift -> 23,
+  #f32_exp_mask -> 255,
+  #f32_exp_bias -> 127,
+  #f32_exp_max -> 127,
+  #f32_carry_bit -> 8388608,
+  #f32_bias_plus_one -> 128,
+  #f64_to_f32_q_shift -> 29,
+  #f64_to_f32_g_shift -> 28,
+  #f64_to_f32_sticky_mask -> 268435455,
+};
+
+/// Binary32 minimum normal exponent (`-126`).
+local F32_EXP_MIN = -126;
+
+/// Binary32 minimum subnormal exponent (`-150`).
+local F32_SUBNORM_MIN = -150;
+
+/// Binary64-to-binary32 subnormal right-shift base (`-97`).
+local F32_SUBNORM_SHIFT_BASE = -97;
+
+/// Series iteration bounds and mathematical constants for `ln` / `exp` approximations.
+local LN_SERIES_TERMS = 14;
+
+/// Taylor series iteration bound for `exp(r)`.
+local EXP_SERIES_TERMS = 20;
+
+/// Natural logarithm of 2 (`ln(2)`).
+local LN_2 = 0.6931471805599453;
+
+/// Reciprocal of `ln(2)` (`1 / ln(2)`).
+local INV_LN_2 = 1.4426950408889634;
+
+/// Square root of 2 (`sqrt(2)`).
+local SQRT_2 = 1.4142135623730951;
+
+/// Overflow and underflow cutoffs for `exp(y)` in binary64.
+local EXP_OVERFLOW_CUTOFF = 709.782712893384;
+
+/// Underflow cutoff for `exp(y)` in binary64.
+local EXP_UNDERFLOW_CUTOFF = -745.1332191019412;
+
+/// Half-scaling factor (`0.5`).
+local HALF = 0.5;
+
 /// Lightweight numerical value carrier tracked by the `--debug-nan-origin` ZIR tracer.
 ///
 /// Mirrors `nan_ops::TraceVal`.
@@ -93,31 +145,38 @@ prim_op_label(op: PrimOp) -> Utf8String = match op {
 /// Rounds IEEE-754 `f64` [x] to raw 32-bit IEEE-754 `f32` bits with single round-to-nearest-ties-to-even.
 local f64_round_to_f32_bits(x: f64) -> int {
   bits = f64_to_bits(x);
-  sign = if shr(bits, 63) != 0 then F32_SIGN_MASK else 0;
-  exp = bitAnd(shr(bits, 52), 2047);
+  sign = if shr(bits, IEEE_BITS[#f64_sign_shift]) != 0 then F32_SIGN_MASK else 0;
+  exp = bitAnd(shr(bits, IEEE_BITS[#f64_exp_shift]), IEEE_BITS[#f64_exp_mask]);
   frac = bitAnd(bits, F64_FRAC_MASK);
-  if exp == 2047 { if frac != 0 then CANON_F32_NAN_BITS else bitOr(sign, F32_POS_INF_BITS) } else if exp == 0
-    && frac == 0 { sign } else {
-    unb = exp - 1023;
-    if unb > 127 { bitOr(sign, F32_POS_INF_BITS) } else if unb >= -126 {
-      q0 = shr(frac, 29);
-      guard = bitAnd(shr(frac, 28), 1) != 0;
-      sticky = bitAnd(frac, 268435455) != 0;
+  if exp == IEEE_BITS[#f64_exp_mask] {
+    if frac != 0 then CANON_F32_NAN_BITS else bitOr(sign, F32_POS_INF_BITS)
+  } else if exp == 0 && frac == 0 { sign } else {
+    unb = exp - IEEE_BITS[#f64_exp_bias];
+    if unb > IEEE_BITS[#f32_exp_max] { bitOr(sign, F32_POS_INF_BITS) } else if unb >= F32_EXP_MIN {
+      q0 = shr(frac, IEEE_BITS[#f64_to_f32_q_shift]);
+      guard = bitAnd(shr(frac, IEEE_BITS[#f64_to_f32_g_shift]), 1) != 0;
+      sticky = bitAnd(frac, IEEE_BITS[#f64_to_f32_sticky_mask]) != 0;
       up = guard && (sticky || bitAnd(q0, 1) != 0);
       q1 = if up then q0 + 1 else q0;
-      if q1 == 8388608 {
-        e1 = unb + 128;
-        if e1 >= 255 then bitOr(sign, F32_POS_INF_BITS) else bitOr(sign, shl(e1, 23))
-      } else { bitOr(sign, bitOr(shl(unb + 127, 23), q1)) }
-    } else if unb >= -150 {
-      sig = bitOr(shl(1, 52), frac);
-      sh = -97 - unb;
+      if q1 == IEEE_BITS[#f32_carry_bit] {
+        e1 = unb + IEEE_BITS[#f32_bias_plus_one];
+        if e1 >= IEEE_BITS[#f32_exp_mask] then bitOr(sign, F32_POS_INF_BITS) else bitOr(
+          sign,
+          shl(e1, IEEE_BITS[#f32_exp_shift]),
+        )
+      } else { bitOr(sign, bitOr(shl(unb + IEEE_BITS[#f32_exp_bias], IEEE_BITS[#f32_exp_shift]), q1)) }
+    } else if unb >= F32_SUBNORM_MIN {
+      sig = bitOr(shl(1, IEEE_BITS[#f64_exp_shift]), frac);
+      sh = F32_SUBNORM_SHIFT_BASE - unb;
       q0 = shr(sig, sh);
       guard = bitAnd(shr(sig, sh - 1), 1) != 0;
       sticky = bitAnd(sig, shl(1, sh - 1) - 1) != 0;
       up = guard && (sticky || bitAnd(q0, 1) != 0);
       q1 = if up then q0 + 1 else q0;
-      if q1 == 8388608 then bitOr(sign, shl(1, 23)) else bitOr(sign, q1)
+      if q1 == IEEE_BITS[#f32_carry_bit] then bitOr(sign, shl(1, IEEE_BITS[#f32_exp_shift])) else bitOr(
+        sign,
+        q1,
+      )
     } else { sign }
   }
 }
@@ -125,18 +184,18 @@ local f64_round_to_f32_bits(x: f64) -> int {
 /// Normalizes a finite positive `f64` into `(sig_53bit, unbiased_lsb_exp)` such that `x = sig * 2^exp`.
 local f64_pos_sig_exp(x: f64) -> (int, int) {
   bits = f64_to_bits(x);
-  exp = bitAnd(shr(bits, 52), 2047);
+  exp = bitAnd(shr(bits, IEEE_BITS[#f64_exp_shift]), IEEE_BITS[#f64_exp_mask]);
   frac = bitAnd(bits, F64_FRAC_MASK);
   if exp == 0 {
     st = loop {
       initial .s = frac;
-      initial .e = -1074;
-      while s < shl(1, 52);
+      initial .e = IEEE_BITS[#f64_subnorm_exp];
+      while s < shl(1, IEEE_BITS[#f64_exp_shift]);
       s' = shl(s, 1);
       e' = e - 1;
     };
     (st.s, st.e)
-  } else { (bitOr(shl(1, 52), frac), exp - 1075) }
+  } else { (bitOr(shl(1, IEEE_BITS[#f64_exp_shift]), frac), exp - IEEE_BITS[#f64_norm_bias]) }
 }
 
 /// Computes exact IEEE-754 floating-point remainder `a % b` (`libm::fmod`).
@@ -144,7 +203,7 @@ local f64_rem_ieee(a: f64, b: f64) -> f64 {
   pos_inf = 1.0 / 0.0;
   if a != a || b != b || a == pos_inf || a == -pos_inf || b == 0.0 { 0.0 / 0.0 } else if b == pos_inf
     || b == -pos_inf { a } else {
-    neg = shr(f64_to_bits(a), 63) != 0;
+    neg = shr(f64_to_bits(a), IEEE_BITS[#f64_sign_shift]) != 0;
     ax = if a < 0.0 then -a else a;
     ay = if b < 0.0 then -b else b;
     if ax < ay { a } else if ax == ay { if neg then -0.0 else 0.0 } else {
@@ -169,44 +228,44 @@ local f64_rem_ieee(a: f64, b: f64) -> f64 {
 /// Natural logarithm `ln(a)` for finite `a > 0.0` via exponent extraction and `atanh` series.
 local f64_ln_pos(a: f64) -> f64 {
   bits = f64_to_bits(a);
-  exp0 = bitAnd(shr(bits, 52), 2047) - 1023;
+  exp0 = bitAnd(shr(bits, IEEE_BITS[#f64_exp_shift]), IEEE_BITS[#f64_exp_mask]) - IEEE_BITS[#f64_exp_bias];
   m0 = f64_scale_pow2(a, -exp0);
   norm = loop {
     initial .m = m0;
     initial .e = exp0;
     while m >= 2.0 || m < 1.0;
     if m >= 2.0 {
-      m' = m * 0.5;
+      m' = m * HALF;
       e' = e + 1;
     } else {
       m' = m * 2.0;
       e' = e - 1;
     };
   };
-  (m1, e1) = if norm.m > 1.4142135623730951 then (norm.m * 0.5, norm.e + 1) else (norm.m, norm.e);
+  (m1, e1) = if norm.m > SQRT_2 then (norm.m * HALF, norm.e + 1) else (norm.m, norm.e);
   t = (m1 - 1.0) / (m1 + 1.0);
   t2 = t * t;
   series = loop k {
     initial .acc = 0.0;
     initial term = t;
-    while k < 14;
+    while k < LN_SERIES_TERMS;
     denom = int_to_f64_round(int_from_zed(2 * k + 1));
     acc' = acc + term / denom;
     term' = term * t2;
   }.acc;
-  2.0 * series + int_to_f64_round(int_from_zed(e1)) * 0.6931471805599453
+  2.0 * series + int_to_f64_round(int_from_zed(e1)) * LN_2
 }
 
 /// Exponential `exp(y)` for finite `y` via range reduction `y = k * ln(2) + r` and Taylor series.
 local f64_exp_finite(y: f64) -> f64 {
-  if y > 709.782712893384 { 1.0 / 0.0 } else if y < -745.1332191019412 { 0.0 } else {
-    inv_ln2 = 1.4426950408889634;
+  if y > EXP_OVERFLOW_CUTOFF { 1.0 / 0.0 } else if y < EXP_UNDERFLOW_CUTOFF { 0.0 } else {
+    inv_ln2 = INV_LN_2;
     k_int = match f64_to_int_trunc(y * inv_ln2) { #none -> 0, ki -> int_to_zed(ki) };
-    r = y - int_to_f64_round(int_from_zed(k_int)) * 0.6931471805599453;
+    r = y - int_to_f64_round(int_from_zed(k_int)) * LN_2;
     poly = loop n {
       initial .acc = 1.0;
       initial term = 1.0;
-      while n < 20;
+      while n < EXP_SERIES_TERMS;
       d = int_to_f64_round(int_from_zed(n + 1));
       nxt = term * r / d;
       acc' = acc + nxt;

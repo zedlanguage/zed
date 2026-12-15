@@ -10,6 +10,35 @@ import driver.s1_core.text.{str_cmp, str_starts_with};
 
 import driver.s1_core.types.{max_standalone_aot_bytes};
 
+/// ELF64 magic bytes (`\x7fELF`) and identification header offsets.
+local ELF_MAGIC = { #len -> 4, #b0 -> 127, #b1 -> 69, #b2 -> 76, #b3 -> 70, #class_off -> 4, #data_off -> 5 };
+
+/// Little-endian integer decoding shifts and byte offsets.
+local LE_SHIFT = { #b1 -> 8, #b2 -> 16, #b3 -> 24, #hi32 -> 32, #u32_bytes -> 4, #b3_off -> 3 };
+
+/// ELF64 file header size and field offsets.
+local ELF64_HDR = { #size -> 64, #shoff -> 40, #shentsize -> 58, #shnum -> 60, #shstrndx -> 62 };
+
+/// ELF64 section header (`Elf64_Shdr`) field offsets and minimum size.
+local ELF64_SH = {
+  #size -> 64,
+  #type_off -> 4,
+  #flags_off -> 8,
+  #offset_off -> 24,
+  #size_off -> 32,
+  #link_off -> 40,
+  #entsize_off -> 56,
+};
+
+/// Byte width of one ELF64 `Elf64_Sym` entry (`24`).
+local ELF64_SYM_SIZE = 24;
+
+/// ELF64 symbol table (`Elf64_Sym`) field offsets and type mask.
+local ELF64_SYM = { #info_off -> 4, #shndx_off -> 6, #size_off -> 16, #type_mask -> 15 };
+
+/// ELF64 section types (`SHT_SYMTAB`, `SHT_NOBITS`, `SHT_DYNSYM`) and `SHF_EXECINSTR`.
+local ELF_SHT = { #symtab -> 2, #nobits -> 8, #dynsym -> 11, #shf_exec -> 4 };
+
 /// Single defined symbol extracted from an ELF64 `.symtab` or `.dynsym` table.
 ///
 /// Mirrors `agent_elf::ElfSymEntry`.
@@ -63,17 +92,17 @@ local struct SectionHdr {
 ///
 /// ## Returns
 /// `true` iff `bytes[0..4] == [127, 69, 76, 70]`.
-is_elf_magic(bytes: [int]) -> bool = bytes.len >= 4
-  && (bytes[0] else #outOfBounds -> 0) == 127
-  && (bytes[1] else #outOfBounds -> 0) == 69
-  && (bytes[2] else #outOfBounds -> 0) == 76
-  && (bytes[3] else #outOfBounds -> 0) == 70;
+is_elf_magic(bytes: [int]) -> bool = bytes.len >= ELF_MAGIC[#len]
+  && (bytes[0] else #outOfBounds -> 0) == ELF_MAGIC[#b0]
+  && (bytes[1] else #outOfBounds -> 0) == ELF_MAGIC[#b1]
+  && (bytes[2] else #outOfBounds -> 0) == ELF_MAGIC[#b2]
+  && (bytes[LE_SHIFT[#b3_off]] else #outOfBounds -> 0) == ELF_MAGIC[#b3];
 
 /// Reads a little-endian unsigned 16-bit integer from [bs] at [off].
 local le_u16(bs: [int], off: int) -> int {
   b0 = bs[off] else #outOfBounds -> 0;
   b1 = bs[off + 1] else #outOfBounds -> 0;
-  b0 + shl(b1, 8)
+  b0 + shl(b1, LE_SHIFT[#b1])
 }
 
 /// Reads a little-endian unsigned 32-bit integer from [bs] at [off].
@@ -81,12 +110,13 @@ local le_u32(bs: [int], off: int) -> int {
   b0 = bs[off] else #outOfBounds -> 0;
   b1 = bs[off + 1] else #outOfBounds -> 0;
   b2 = bs[off + 2] else #outOfBounds -> 0;
-  b3 = bs[off + 3] else #outOfBounds -> 0;
-  b0 + shl(b1, 8) + shl(b2, 16) + shl(b3, 24)
+  b3 = bs[off + LE_SHIFT[#b3_off]] else #outOfBounds -> 0;
+  b0 + shl(b1, LE_SHIFT[#b1]) + shl(b2, 16) + shl(b3, 24)
 }
 
 /// Reads a little-endian unsigned 64-bit integer from [bs] at [off].
-local le_u64(bs: [int], off: int) -> int = le_u32(bs, off) + shl(le_u32(bs, off + 4), 32);
+local le_u64(bs: [int], off: int) -> int = le_u32(bs, off)
+  + shl(le_u32(bs, off + LE_SHIFT[#u32_bytes]), LE_SHIFT[#hi32]);
 
 /// Returns the standard malformed-ELF error.
 local elf_err() -> DriverError = rt_err("malformed or truncated ELF64 image");
@@ -111,7 +141,7 @@ local read_cstr(bytes: [int], tab_lo: int, tab_hi: int, off: int) -> Utf8String 
         initial acc = "";
         while i < raw_bs.len;
         b = raw_bs[i] else #outOfBounds -> 0;
-        ch = if b >= 0 && b <= 127 then from_codepoint(b) else "?";
+        ch = if b is int[0..=127] then from_codepoint(b) else "?";
         acc' = acc ++ ch;
         acc'
       }
@@ -130,12 +160,12 @@ local parse_section_headers(bytes: [int], shoff: int, shentsize: int, shnum: int
       base = shoff + idx * shentsize;
       hdr = SectionHdr(
         name_off: le_u32(bytes, base),
-        sh_type: le_u32(bytes, base + 4),
-        flags: le_u64(bytes, base + 8),
-        offset: le_u64(bytes, base + 24),
-        size: le_u64(bytes, base + 32),
-        link: le_u32(bytes, base + 40),
-        entsize: le_u64(bytes, base + 56),
+        sh_type: le_u32(bytes, base + ELF64_SH[#type_off]),
+        flags: le_u64(bytes, base + ELF64_SH[#flags_off]),
+        offset: le_u64(bytes, base + ELF64_SH[#offset_off]),
+        size: le_u64(bytes, base + ELF64_SH[#size_off]),
+        link: le_u32(bytes, base + ELF64_SH[#link_off]),
+        entsize: le_u64(bytes, base + ELF64_SH[#entsize_off]),
       );
       out' = out.push(hdr);
       out'
@@ -163,9 +193,9 @@ local parse_symtab(
       match section_range(bytes, str_sec) {
         #none -> #err(elf_err()),
         (str_lo, str_hi) -> {
-          stride = if sec.entsize == 0 then 24 else sec.entsize;
+          stride = if sec.entsize == 0 then ELF64_SYM_SIZE else sec.entsize;
           tlen = tab_hi - tab_lo;
-          if stride < 24 || tlen mod stride != 0 { #err(elf_err()) } else {
+          if stride < ELF64_SYM_SIZE || tlen mod stride != 0 { #err(elf_err()) } else {
             count = tlen div stride;
             st = loop i {
               initial .dm = def_map;
@@ -174,16 +204,16 @@ local parse_symtab(
               while i < count;
               base = tab_lo + i * stride;
               st_name = le_u32(bytes, base);
-              st_info = bytes[base + 4] else #outOfBounds -> 0;
-              st_shndx = le_u16(bytes, base + 6);
-              st_size = le_u64(bytes, base + 16);
+              st_info = bytes[base + ELF64_SYM[#info_off]] else #outOfBounds -> 0;
+              st_shndx = le_u16(bytes, base + ELF64_SYM[#shndx_off]);
+              st_size = le_u64(bytes, base + ELF64_SYM[#size_off]);
               nm = read_cstr(bytes, str_lo, str_hi, st_name);
               if nm.byte_len > 0 {
                 if st_shndx == 0 {
                   ud' = ud.push(nm);
                 } else {
                   sname = sec_names[st_shndx] else #outOfBounds -> "";
-                  key = (nm, sname, bitAnd(st_info, 15));
+                  key = (nm, sname, bitAnd(st_info, ELF64_SYM[#type_mask]));
                   if dm.contains(key) {
                     prev = dm.get(key) else #notFound -> 0;
                     if st_size > prev {
@@ -283,8 +313,8 @@ local collect_elf_sections_and_syms(bytes: [int], sections: [SectionHdr], sec_na
     nm = sec_names[idx] else #outOfBounds -> "";
     if str_starts_with(nm, ".debug_") {
       debug_b' = debug_b + sec.size;
-    } else if sec.sh_type != 8 && bitAnd(sec.flags, 2) != 0 {
-      if bitAnd(sec.flags, 4) != 0 {
+    } else if sec.sh_type != ELF_SHT[#nobits] && bitAnd(sec.flags, 2) != 0 {
+      if bitAnd(sec.flags, ELF_SHT[#shf_exec]) != 0 {
         text_b' = text_b + sec.size;
       } else if bitAnd(sec.flags, 1) != 0 {
         data_b' = data_b + sec.size;
@@ -292,7 +322,7 @@ local collect_elf_sections_and_syms(bytes: [int], sections: [SectionHdr], sec_na
         rodata_b' = rodata_b + sec.size;
       };
     };
-    if sec.sh_type == 2 || sec.sh_type == 11 {
+    if sec.sh_type == ELF_SHT[#symtab] || sec.sh_type == ELF_SHT[#dynsym] {
       match parse_symtab(bytes, sec, sections, sec_names, dm, dk, ud) {
         #ok(res) -> {
           (dm2, dk2, ud2) = res;
@@ -342,16 +372,19 @@ local collect_elf_sections_and_syms(bytes: [int], sections: [SectionHdr], sec_na
 /// ## Returns
 /// `#ok(ElfInspect)` or `#err(DriverError)` on malformed/truncated inputs.
 inspect_elf64(bytes: [int]) -> #ok(ElfInspect) | #err(DriverError) {
-  if bytes.len < 64 || !is_elf_magic(bytes) {
+  if bytes.len < ELF64_HDR[#size] || !is_elf_magic(bytes) {
     #err(rt_err("input is not a valid ELF file"))
-  } else if (bytes[4] else #outOfBounds -> 0) != 2 || (bytes[5] else #outOfBounds -> 0) != 1 {
+  } else if (bytes[ELF_MAGIC[#class_off]] else #outOfBounds -> 0) != 2
+    || (bytes[ELF_MAGIC[#data_off]] else #outOfBounds -> 0) != 1 {
     #err(rt_err("only little-endian ELF64 images are supported"))
   } else {
-    shoff = le_u64(bytes, 40);
-    shentsize = le_u16(bytes, 58);
-    shnum = le_u16(bytes, 60);
-    shstrndx = le_u16(bytes, 62);
-    if shentsize < 64 && shnum > 0 { #err(rt_err("truncated ELF64 section header entry")) } else {
+    shoff = le_u64(bytes, ELF64_HDR[#shoff]);
+    shentsize = le_u16(bytes, ELF64_HDR[#shentsize]);
+    shnum = le_u16(bytes, ELF64_HDR[#shnum]);
+    shstrndx = le_u16(bytes, ELF64_HDR[#shstrndx]);
+    if shentsize < ELF64_SH[#size] && shnum > 0 {
+      #err(rt_err("truncated ELF64 section header entry"))
+    } else {
       match parse_section_headers(bytes, shoff, shentsize, shnum) {
         #ok(sections) -> finish_elf64(bytes, sections, shnum, shstrndx),
         #err(e) -> #err(e),
@@ -368,7 +401,7 @@ local finish_elf64(bytes: [int], sections: [SectionHdr], shnum: int, shstrndx: i
     initial .ok = true;
     while i < sections.len && ok;
     sec = sections[i] else #outOfBounds -> def_sec;
-    if sec.sh_type != 8 && sec.size > 0 {
+    if sec.sh_type != ELF_SHT[#nobits] && sec.size > 0 {
       if section_range(bytes, sec) is #none {
         ok' = false;
       };

@@ -3,6 +3,8 @@
 //! Mirrors: crates/zed-driver/src/workspace_diags.rs (`collect_legacy_block_local_strip_edits` and
 //! `push_dot_prefixes`) iteratively in `O(|AST|)` time (`PortCaps = []`).
 
+import driver.s2_core.text.{str_starts_with_at};
+
 import driver.workspace_fs.{TextSpanEdit, is_ident_byte, push_valid_edit};
 
 import resolve.deps.text.{is_ascii_alpha, str_byte};
@@ -27,8 +29,14 @@ import syntax.ast.ids.{DeclId};
 
 import zir.arr.{get_int};
 
+/// ASCII byte constants for DotAssign autofix scanning.
+local FIX_BYTE = { #apos -> 39, #comma -> 44, #under -> 95 };
+
+/// Keyword byte lengths for legacy `local`, `let`, and `initial` tokens.
+local KW_LEN = { #let -> 3, #local -> 5, #initial -> 7 };
+
 /// Matches Rust `u8::is_ascii_whitespace` (`' '`, `'\t'`, `'\n'`, `'\x0C'`, `'\r'`).
-local is_rust_ascii_ws(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 12 || b == 13;
+local is_rust_ascii_ws(b: int) -> bool = b is int[9..=10, 12..=13, 32];
 
 /// Returns `true` iff [targets] is `[#wild]`.
 local is_single_wild(targets: [BindTarget]) -> bool = if targets.len != 1 { false } else {
@@ -71,7 +79,7 @@ local push_dot_prefixes(source: Utf8String, start: int, end: int, edits: [TextSp
       p' = p + 1;
     }.p;
     b0 = if i1 < lim then str_byte(source, i1) else 0;
-    if i1 >= lim || !(is_ascii_alpha(b0) || b0 == 95) {
+    if i1 >= lim || !(is_ascii_alpha(b0) || b0 == FIX_BYTE[#under]) {
       done' = true;
     } else {
       i2 = loop {
@@ -79,8 +87,8 @@ local push_dot_prefixes(source: Utf8String, start: int, end: int, edits: [TextSp
         while p < lim && is_ident_byte(str_byte(source, p));
         p' = p + 1;
       }.p;
-      is_wild = i2 - i1 == 1 && str_byte(source, i1) == 95;
-      is_prime = i2 < source.byte_len && str_byte(source, i2) == 39;
+      is_wild = i2 - i1 == 1 && str_byte(source, i1) == FIX_BYTE[#under];
+      is_prime = i2 < source.byte_len && str_byte(source, i2) == FIX_BYTE[#apos];
       eds1 = if !is_wild && !is_prime { push_valid_edit(source, i1, i1, ".", eds) } else { eds };
       i3 = loop {
         initial .p = i2;
@@ -88,7 +96,7 @@ local push_dot_prefixes(source: Utf8String, start: int, end: int, edits: [TextSp
         p' = p + 1;
       }.p;
       eds' = eds1;
-      if i3 < lim && str_byte(source, i3) == 44 {
+      if i3 < lim && str_byte(source, i3) == FIX_BYTE[#comma] {
         i' = i3 + 1;
       } else {
         done' = true;
@@ -98,31 +106,13 @@ local push_dot_prefixes(source: Utf8String, start: int, end: int, edits: [TextSp
 }
 
 /// Returns `true` iff `source[pos..pos+5] == "local"` in `O(1)` with zero heap allocations.
-local matches_local_at(source: Utf8String, pos: int) -> bool = pos >= 0
-  && pos + 5 <= source.byte_len
-  && str_byte(source, pos) == 108
-  && str_byte(source, pos + 1) == 111
-  && str_byte(source, pos + 2) == 99
-  && str_byte(source, pos + 3) == 97
-  && str_byte(source, pos + 4) == 108;
+local matches_local_at(source: Utf8String, pos: int) -> bool = str_starts_with_at(source, pos, "local");
 
 /// Returns `true` iff `source[pos..pos+3] == "let"` in `O(1)` with zero heap allocations.
-local matches_let_at(source: Utf8String, pos: int) -> bool = pos >= 0
-  && pos + 3 <= source.byte_len
-  && str_byte(source, pos) == 108
-  && str_byte(source, pos + 1) == 101
-  && str_byte(source, pos + 2) == 116;
+local matches_let_at(source: Utf8String, pos: int) -> bool = str_starts_with_at(source, pos, "let");
 
 /// Returns `true` iff `source[pos..pos+7] == "initial"` in `O(1)` with zero heap allocations.
-local matches_initial_at(source: Utf8String, pos: int) -> bool = pos >= 0
-  && pos + 7 <= source.byte_len
-  && str_byte(source, pos) == 105
-  && str_byte(source, pos + 1) == 110
-  && str_byte(source, pos + 2) == 105
-  && str_byte(source, pos + 3) == 116
-  && str_byte(source, pos + 4) == 105
-  && str_byte(source, pos + 5) == 97
-  && str_byte(source, pos + 6) == 108;
+local matches_initial_at(source: Utf8String, pos: int) -> bool = str_starts_with_at(source, pos, "initial");
 
 /// Scans `source[lo..hi]` in `O(hi - lo)` with zero allocations for whole-word `local`, returning its byte
 /// offset or `lo` if absent.
@@ -131,9 +121,9 @@ local find_local_ident_at(source: Utf8String, lo: int, hi: int) -> int {
   loop {
     initial p = lo;
     initial .hit = -1;
-    while p + 5 <= lim && hit < 0;
+    while p + KW_LEN[#local] <= lim && hit < 0;
     before_ok = p == lo || !is_ident_byte(str_byte(source, p - 1));
-    after_ok = p + 5 == lim || !is_ident_byte(str_byte(source, p + 5));
+    after_ok = p + KW_LEN[#local] == lim || !is_ident_byte(str_byte(source, p + KW_LEN[#local]));
     if before_ok && after_ok && matches_local_at(source, p) {
       hit' = p;
     };
@@ -163,10 +153,10 @@ local strip_local_keyword_edit(
       }
     };
     if matches_local_at(source, probe)
-      && probe + 5 < source.byte_len
-      && is_rust_ascii_ws(str_byte(source, probe + 5)) {
+      && probe + KW_LEN[#local] < source.byte_len
+      && is_rust_ascii_ws(str_byte(source, probe + KW_LEN[#local])) {
       end_pos = loop {
-        initial .e = probe + 5;
+        initial .e = probe + KW_LEN[#local];
         while e < source.byte_len && is_rust_ascii_ws(str_byte(source, e));
         e' = e + 1;
       }.e;
@@ -193,8 +183,8 @@ local collect_block_stmt_bridge_edits(
           sp -> {
             s = sp.start.raw;
             is_let = matches_let_at(source, s)
-              && s + 3 < source.byte_len
-              && is_rust_ascii_ws(str_byte(source, s + 3));
+              && s + KW_LEN[#let] < source.byte_len
+              && is_rust_ascii_ws(str_byte(source, s + KW_LEN[#let]));
             if is_let then edits else push_dot_prefixes(source, s, sp.end.raw, edits)
           },
         }
@@ -205,9 +195,9 @@ local collect_block_stmt_bridge_edits(
         #none -> edits,
         sp -> {
           s = sp.start.raw;
-          if matches_initial_at(source, s) { push_dot_prefixes(source, s + 7, sp.end.raw, edits) } else {
-            edits
-          }
+          if matches_initial_at(source, s) {
+            push_dot_prefixes(source, s + KW_LEN[#initial], sp.end.raw, edits)
+          } else { edits }
         },
       }
     } else { edits },

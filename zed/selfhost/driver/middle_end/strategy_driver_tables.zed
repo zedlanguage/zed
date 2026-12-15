@@ -3,6 +3,29 @@
 //!
 //! Mirrors: crates/zed-driver/src/middle_end/strategy_driver.rs in pure `DotAssign` Zed (`PortCaps = []`).
 
+/// Unlock ID for speculative select (disallowed under `@cryptosafe`).
+local UNLOCK_SPECULATIVE_SELECT = 12;
+
+/// Strategy mode discriminants (`debug`, `cryptosafe`).
+local MODE_CODE = { #debug -> 3, #cryptosafe -> 4 };
+
+/// Target-kind wire discriminants for backend selection.
+local TARGET_CODE = {
+  #arm64Neon -> 3,
+  #arm64Sve -> 4,
+  #wasmSimd128 -> 5,
+  #wasmScalar -> 6,
+  #mcuCortexM -> 7,
+  #mcuRv32im -> 8,
+  #hdlVerilog -> 9,
+  #gpuCuda -> 10,
+  #gpuRocm -> 11,
+  #gpuMetal -> 12,
+};
+
+/// Cranelift lowering phase numbers (`isel`, `regalloc`, `frame/abi`).
+local CLIF_PHASE = { #isel -> 4, #regalloc -> 5, #abi -> 6 };
+
 /// Exhaustive compilation optimization strategy modes (`zed_opt::strategy::OptStrategyMode`).
 ///
 /// ## Variants
@@ -22,8 +45,8 @@ type OptStrategyMode = #osmR7EGraphSpeed | #osmR9PureZedBackend | #osmDebug | #o
 opt_strategy_mode_tag(mode: OptStrategyMode) -> int = match mode {
   #osmR7EGraphSpeed -> 1,
   #osmR9PureZedBackend -> 2,
-  #osmDebug -> 3,
-  #osmCryptosafe -> 4,
+  #osmDebug -> MODE_CODE[#debug],
+  #osmCryptosafe -> MODE_CODE[#cryptosafe],
 };
 
 /// Canonical middle-end optimization stage identifiers (`zed_opt::strategy::OptStageId`, indices `0..=15`).
@@ -163,7 +186,7 @@ opt_pipeline_for_mode(mode: OptStrategyMode) -> [OptStageId] = match mode {
 ///
 /// ## Returns
 /// `true` iff constant-time admissible.
-unlock_cryptosafe_admissible(uid: int) -> bool = uid != 12;
+unlock_cryptosafe_admissible(uid: int) -> bool = uid != UNLOCK_SPECULATIVE_SELECT;
 
 /// Target architecture category validated by `zed_codegen::strategy` (`TargetKind`).
 type TargetKind = #tkX86_64Avx2
@@ -189,16 +212,16 @@ type TargetKind = #tkX86_64Avx2
 target_kind_tag(kind: TargetKind) -> int = match kind {
   #tkX86_64Avx2 -> 1,
   #tkX86_64Avx512 -> 2,
-  #tkArm64Neon -> 3,
-  #tkArm64Sve -> 4,
-  #tkWasmSimd128 -> 5,
-  #tkWasmScalar -> 6,
-  #tkMcuCortexM -> 7,
-  #tkMcuRv32im -> 8,
-  #tkHdlVerilog -> 9,
-  #tkGpuCuda -> 10,
-  #tkGpuRocm -> 11,
-  #tkGpuMetal -> 12,
+  #tkArm64Neon -> TARGET_CODE[#arm64Neon],
+  #tkArm64Sve -> TARGET_CODE[#arm64Sve],
+  #tkWasmSimd128 -> TARGET_CODE[#wasmSimd128],
+  #tkWasmScalar -> TARGET_CODE[#wasmScalar],
+  #tkMcuCortexM -> TARGET_CODE[#mcuCortexM],
+  #tkMcuRv32im -> TARGET_CODE[#mcuRv32im],
+  #tkHdlVerilog -> TARGET_CODE[#hdlVerilog],
+  #tkGpuCuda -> TARGET_CODE[#gpuCuda],
+  #tkGpuRocm -> TARGET_CODE[#gpuRocm],
+  #tkGpuMetal -> TARGET_CODE[#gpuMetal],
 };
 
 /// Returns `true` iff [kind] provides a hardware floating-point unit.
@@ -270,11 +293,11 @@ local mk_clif_pass(phase: int, name: Utf8String) -> LoweringPassDesc = LoweringP
 lowering_pass_descriptor(pass: LoweringPassId) -> LoweringPassDesc = match pass {
   #lpClifPreopt -> mk_clif_pass(0, "clif.preopt"),
   #lpClifEgraphMidEnd -> mk_clif_pass(2, "clif.egraph_gvn_licm_remat"),
-  #lpClifIsleSelect -> mk_clif_pass(4, "clif.isle_isel"),
-  #lpClifRegalloc2Backtrack -> mk_clif_pass(5, "clif.regalloc2_backtracking"),
-  #lpClifRegalloc2Fastalloc -> mk_clif_pass(5, "clif.regalloc2_fastalloc"),
-  #lpClifFrameSlotLower -> mk_clif_pass(6, "clif.frame_slot_lower"),
-  #lpClifAbiTailCall -> mk_clif_pass(6, "clif.abi_tail_call"),
+  #lpClifIsleSelect -> mk_clif_pass(CLIF_PHASE[#isel], "clif.isle_isel"),
+  #lpClifRegalloc2Backtrack -> mk_clif_pass(CLIF_PHASE[#regalloc], "clif.regalloc2_backtracking"),
+  #lpClifRegalloc2Fastalloc -> mk_clif_pass(CLIF_PHASE[#regalloc], "clif.regalloc2_fastalloc"),
+  #lpClifFrameSlotLower -> mk_clif_pass(CLIF_PHASE[#abi], "clif.frame_slot_lower"),
+  #lpClifAbiTailCall -> mk_clif_pass(CLIF_PHASE[#abi], "clif.abi_tail_call"),
 };
 
 /// Default Cranelift release/cryptosafe lowering pass pipeline.

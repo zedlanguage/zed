@@ -7,6 +7,11 @@ import codegen.s3_core.zir_nav.{s3_node_at, s3_node_ins};
 import codegen.wasm.range.{wasm_emit_range_ops, wasm_emit_seq_concat};
 
 import codegen.wasm.simd.{
+  WASM_I8_MAX,
+  WASM_I8_MIN,
+  WASM_SWIZZLE_LANES,
+  WASM_TAG,
+  WASM_WORD_BYTES,
   WasmFuncState,
   WasmLowerError,
   wf_atom_word,
@@ -37,8 +42,13 @@ import zir.ir_ops.{PrimOp};
 /// ## Returns
 /// Updated [WasmFuncState].
 local emit_sequence(st: WasmFuncState, p: PrimOp, a: [ValueId], out: ValueId) -> WasmFuncState {
-  stride = match p { #bytesMake -> 1, _ -> 8 };
-  tag = match p { #bytesMake -> 6, #arrayMake -> 7, #recordMake -> 9, _ -> 8 };
+  stride = match p { #bytesMake -> 1, _ -> WASM_WORD_BYTES };
+  tag = match p {
+    #bytesMake -> WASM_TAG[#bytes],
+    #arrayMake -> WASM_TAG[#array],
+    #recordMake -> WASM_TAG[#record],
+    _ -> WASM_TAG[#tuple],
+  };
   hdr = "i32.const "
     ++ int_dec_str(a.len)
     ++ " i32.const "
@@ -55,7 +65,7 @@ local emit_sequence(st: WasmFuncState, p: PrimOp, a: [ValueId], out: ValueId) ->
     c1 = wf_get(wf_ins(wf_get(cur, out), "call $data"), v);
     cur' = if stride == 1 {
       wf_ins(wf_ins(c1, "call $integer"), "i64.store8 offset=" ++ int_dec_str(i))
-    } else { wf_ins(c1, "i64.store offset=" ++ int_dec_str(i * 8)) };
+    } else { wf_ins(c1, "i64.store offset=" ++ int_dec_str(i * WASM_WORD_BYTES)) };
   }.cur;
   wf_get(s2, out)
 }
@@ -166,12 +176,10 @@ local emit_record(zir: ZirModule, st: WasmFuncState, a: [ValueId], out: ValueId)
 }
 
 /// Attempts to fuse a dynamic gather from a static `<= 16`-byte signed table into `i8x16.swizzle`.
-///
 /// ## Params
 /// - [zir]: ZIR module.
 /// - [st]: Function state.
 /// - [a]: `ArrayGet` inputs `[arr, idx]`.
-///
 /// ## Returns
 /// `#some(updated_state)` if fused, else `#none`.
 local try_lookup_table(zir: ZirModule, st: WasmFuncState, a: [ValueId]) -> #none | #some(WasmFuncState) {
@@ -183,18 +191,18 @@ local try_lookup_table(zir: ZirModule, st: WasmFuncState, a: [ValueId]) -> #none
       #some(nid) -> match s3_node_at(zir, nid).kind {
         #prim(#arrayMake) -> {
           vals = s3_node_ins(zir, nid);
-          if vals.len == 0 || vals.len > 16 { #none } else {
+          if vals.len == 0 || vals.len > WASM_SWIZZLE_LANES { #none } else {
             res = loop i {
               initial .lanes: [int] = [];
               initial .ok = true;
-              while i < 16 && ok;
+              while i < WASM_SWIZZLE_LANES && ok;
               if i < vals.len {
                 v = vals[i] else #outOfBounds -> 0;
                 b_opt: #none | #some(int) = match wf_producer(zir, v) {
                   #none -> #none,
                   #some(cnid) -> match s3_node_at(zir, cnid).kind {
                     #constVal(cid) -> match zir_const_val(zir, cid) {
-                      #some(#int(n)) -> if n >= -128 && n <= 127 then #some(n) else #none,
+                      #some(#int(n)) -> if n >= WASM_I8_MIN && n <= WASM_I8_MAX then #some(n) else #none,
                       _ -> #none,
                     },
                     _ -> #none,
@@ -217,7 +225,7 @@ local try_lookup_table(zir: ZirModule, st: WasmFuncState, a: [ValueId]) -> #none
               s1 = wf_ins(s0, "i64.lt_u if (result i64)");
               vline = loop i {
                 initial .s = "v128.const i8x16";
-                while i < 16;
+                while i < WASM_SWIZZLE_LANES;
                 s' = s ++ " " ++ int_dec_str(res.lanes[i] else #outOfBounds -> 0);
               }.s;
               s2 = wf_get(wf_ins(s1, vline), a1);
@@ -234,14 +242,12 @@ local try_lookup_table(zir: ZirModule, st: WasmFuncState, a: [ValueId]) -> #none
 }
 
 /// Lowers floating-point arithmetic and comparisons (`f64` or `f32`).
-///
 /// ## Params
 /// - [st]: Function state.
 /// - [id]: Node ID.
 /// - [p]: Primitive op.
 /// - [a]: Operand `ValueId`s.
 /// - [ty]: `"f64"` or `"f32"`.
-///
 /// ## Returns
 /// `#ok(updated_state)` or `#err(WasmLowerError)`.
 local emit_float(st: WasmFuncState, id: NodeId, p: PrimOp, a: [ValueId], ty: Utf8String) -> #ok(WasmFuncState)
@@ -276,7 +282,6 @@ local emit_float(st: WasmFuncState, id: NodeId, p: PrimOp, a: [ValueId], ty: Utf
 }
 
 /// Lowers integer, float, and string-concat numeric primitives.
-///
 /// ## Params
 /// - [zir]: ZIR module.
 /// - [st]: Function state.
@@ -284,7 +289,6 @@ local emit_float(st: WasmFuncState, id: NodeId, p: PrimOp, a: [ValueId], ty: Utf
 /// - [p]: Primitive op.
 /// - [a]: Operand `ValueId`s.
 /// - [out]: Output `ValueId`.
-///
 /// ## Returns
 /// `#ok(updated_state)` or `#err(WasmLowerError)`.
 local emit_numeric(
@@ -369,7 +373,6 @@ local emit_numeric(
 }
 
 /// Lowers scalar atom, equality, cast, and boolean primitives.
-///
 /// ## Params
 /// - [zir]: ZIR module.
 /// - [st]: Function state.
@@ -377,7 +380,6 @@ local emit_numeric(
 /// - [p]: Primitive op.
 /// - [a]: Operand `ValueId`s.
 /// - [out]: Output `ValueId`.
-///
 /// ## Returns
 /// `#ok(updated_state)` or `#err(WasmLowerError)`.
 local emit_scalar(
@@ -441,7 +443,6 @@ local emit_scalar(
 }
 
 /// Lowers one ZIR `PrimOp` node into Wasm32 WAT instructions.
-///
 /// ## Params
 /// - [zir]: ZIR module.
 /// - [st]: Function state.
@@ -449,7 +450,6 @@ local emit_scalar(
 /// - [p]: Primitive operation.
 /// - [a]: Input `ValueId`s.
 /// - [out]: Output `ValueId`.
-///
 /// ## Returns
 /// `#ok(updated_state)` or `#err(WasmLowerError)`.
 wasm_emit_prim(zir: ZirModule, st: WasmFuncState, id: NodeId, p: PrimOp, a: [ValueId], out: ValueId) -> #ok(

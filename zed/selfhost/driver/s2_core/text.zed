@@ -7,6 +7,54 @@ import resolve.deps.text.{is_ascii_digit, is_ascii_upper, str_byte, str_slice_by
 
 import zir.arr.{get_int};
 
+/// Upper bound (exclusive) of 7-bit ASCII bytes.
+local ASCII_LIMIT = 128;
+
+/// ASCII case delta between uppercase `'A'` and lowercase `'a'`.
+local ASCII_CASE_DELTA = 32;
+
+/// UTF-8 lead-byte cutoffs for 2-byte and 3-byte sequences.
+local UTF8_3BYTE_MIN = 224;
+
+/// UTF-8 lead-byte cutoff for 4-byte sequences.
+local UTF8_4BYTE_MIN = 240;
+
+/// UTF-8 3-byte and 4-byte sequence lengths.
+local UTF8_LEN_3 = 3;
+
+/// UTF-8 4-byte sequence length.
+local UTF8_LEN_4 = 4;
+
+/// Byte width in bits and low-byte bitmask.
+local BITS_PER_BYTE = 8;
+
+/// Bitmask extracting the low 8 bits of an integer.
+local BYTE_MASK = 255;
+
+/// Decimal radix (`10`) and ASCII `'0'`, `'-'`, `'\n'`, `'\r'`.
+local DEC_RADIX = 10;
+
+/// ASCII `'0'` byte.
+local ASCII_ZERO = 48;
+
+/// ASCII `'-'` byte.
+local BYTE_MINUS = 45;
+
+/// ASCII `'\n'` byte.
+local BYTE_LF = 10;
+
+/// ASCII `'\r'` byte.
+local BYTE_CR = 13;
+
+/// Nibble width in bits, mask, and lowercase hex ASCII base (`'a' - 10`).
+local BITS_PER_NIBBLE = 4;
+
+/// 4-bit nibble bitmask (`15`).
+local NIBBLE_MASK = 15;
+
+/// Offset mapping hex nibble `10..=15` to lowercase ASCII `'a'..'f'`.
+local ASCII_HEX_LOWER_BASE = 87;
+
 /// Returns `true` iff [s] contains [needle] starting at byte offset [pos].
 ///
 /// ## Params
@@ -121,9 +169,9 @@ str_to_ascii_lower(s: Utf8String) -> Utf8String {
     initial .out = "";
     while i < n;
     b = str_byte(s, i);
-    if b < 128 {
-      c = if is_ascii_upper(b) then b + 32 else b;
-      cp = if c >= 0 && c <= 127 then c else 0;
+    if b < ASCII_LIMIT {
+      c = if is_ascii_upper(b) then b + ASCII_CASE_DELTA else b;
+      cp = if c is int[0..=127] then c else 0;
       out' = out ++ from_codepoint(cp);
       i' = i + 1;
     } else {
@@ -144,7 +192,9 @@ str_to_ascii_lower(s: Utf8String) -> Utf8String {
 /// Byte width in `1..=4`.
 utf8_width_at(s: Utf8String, pos: int) -> int {
   b0 = str_byte(s, pos);
-  if b0 < 0 || b0 < 128 { 1 } else if b0 < 224 { 2 } else if b0 < 240 { 3 } else { 4 }
+  if b0 < 0 || b0 < ASCII_LIMIT { 1 } else if b0 < UTF8_3BYTE_MIN { 2 } else if b0 < UTF8_4BYTE_MIN {
+    UTF8_LEN_3
+  } else { UTF8_LEN_4 }
 }
 
 /// Converts UTF-8 string [s] into its raw byte array (`0..=255`).
@@ -157,7 +207,7 @@ utf8_width_at(s: Utf8String, pos: int) -> int {
 str_to_byte_list(s: Utf8String) -> [int] = loop i {
   initial .out: [int] = [];
   while i < s.byte_len;
-  out' = out.push(bitAnd(str_byte(s, i), 255));
+  out' = out.push(bitAnd(str_byte(s, i), BYTE_MASK));
 }.out;
 
 /// Returns `true` iff integer byte arrays [a] and [b] are element-for-element equal.
@@ -191,9 +241,9 @@ uint_to_be_bytes(v: int, width: int) -> [int] {
   loop i {
     initial .out: [int] = [];
     while i < w;
-    raw_shift = (w - 1 - i) * 8;
+    raw_shift = (w - 1 - i) * BITS_PER_BYTE;
     shift = if raw_shift >= 0 then raw_shift else 0;
-    out' = out.push(bitAnd(shr(v, shift), 255));
+    out' = out.push(bitAnd(shr(v, shift), BYTE_MASK));
   }.out
 }
 
@@ -209,8 +259,8 @@ uint_to_be_bytes(v: int, width: int) -> [int] {
 be_bytes_to_uint(bs: [int], off: int, width: int) -> int = loop i {
   initial .acc = 0;
   while i < width;
-  b = bitAnd(get_int(bs, off + i, 0), 255);
-  acc' = shl(acc, 8) + b;
+  b = bitAnd(get_int(bs, off + i, 0), BYTE_MASK);
+  acc' = shl(acc, BITS_PER_BYTE) + b;
 }.acc;
 
 /// Parses a non-empty ASCII unsigned decimal integer string [s].
@@ -227,7 +277,7 @@ parse_dec_uint(s: Utf8String) -> #some(int) | #none = if s.byte_len == 0 { #none
     while i < s.byte_len && ok;
     b = str_byte(s, i);
     if is_ascii_digit(b) {
-      acc' = acc * 10 + (b - 48);
+      acc' = acc * DEC_RADIX + (b - ASCII_ZERO);
     } else {
       ok' = false;
     };
@@ -243,7 +293,7 @@ parse_dec_uint(s: Utf8String) -> #some(int) | #none = if s.byte_len == 0 { #none
 /// ## Returns
 /// `#some(int)` on valid signed digits, or `#none`.
 parse_dec_int(s: Utf8String) -> #some(int) | #none = if s.byte_len == 0 { #none } else if str_byte(s, 0)
-  == 45 {
+  == BYTE_MINUS {
   match parse_dec_uint(str_slice_bytes(s, 1, s.byte_len)) { #none -> #none, #some(v) -> #some(-v) }
 } else { parse_dec_uint(s) };
 
@@ -257,7 +307,7 @@ parse_dec_int(s: Utf8String) -> #some(int) | #none = if s.byte_len == 0 { #none 
 str_trim_end_nl(s: Utf8String) -> Utf8String {
   end = loop {
     initial .j = s.byte_len;
-    while j > 0 && str_byte(s, j - 1) == 10;
+    while j > 0 && str_byte(s, j - 1) == BYTE_LF;
     j' = j - 1;
   }.j;
   str_slice_bytes(s, 0, end)
@@ -270,9 +320,8 @@ str_trim_end_nl(s: Utf8String) -> Utf8String {
 ///
 /// ## Returns
 /// Line without trailing carriage return.
-str_strip_trailing_cr(s: Utf8String) -> Utf8String = if s.byte_len > 0 && str_byte(s, s.byte_len - 1) == 13 {
-  str_slice_bytes(s, 0, s.byte_len - 1)
-} else { s };
+str_strip_trailing_cr(s: Utf8String) -> Utf8String = if s.byte_len > 0
+  && str_byte(s, s.byte_len - 1) == BYTE_CR { str_slice_bytes(s, 0, s.byte_len - 1) } else { s };
 
 /// Trims trailing ASCII whitespace from [s] (matching Rust `str::trim_end`).
 ///
@@ -286,7 +335,7 @@ str_trim_end_ascii(s: Utf8String) -> Utf8String {
     initial .j = s.byte_len;
     while j > 0;
     b = str_byte(s, j - 1);
-    if b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12 {
+    if b is int[9..=13, 32] {
       j' = j - 1;
     } else {
       break;
@@ -306,7 +355,7 @@ str_is_blank(s: Utf8String) -> bool = loop i {
   initial .ok = true;
   while i < s.byte_len && ok;
   b = str_byte(s, i);
-  if !(b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12) {
+  if !(b is int[9..=13, 32]) {
     ok' = false;
   };
 }.ok;
@@ -324,10 +373,11 @@ uint_to_hex_padded(v: int, width: int) -> Utf8String {
   loop i {
     initial .out = "";
     while i < w;
-    raw_shift = (w - 1 - i) * 4;
+    raw_shift = (w - 1 - i) * BITS_PER_NIBBLE;
     shift = if raw_shift >= 0 then raw_shift else 0;
-    nib = bitAnd(shr(v, shift), 15);
-    cp = if nib >= 0 && nib <= 9 then 48 + nib else if nib >= 10 && nib <= 15 then 87 + nib else 48;
-    out' = out ++ from_codepoint(if cp >= 48 && cp <= 102 then cp else 48);
+    nib = bitAnd(shr(v, shift), NIBBLE_MASK);
+    cp = if nib is int[0..=9] then ASCII_ZERO + nib else if nib is int[10..=15] then ASCII_HEX_LOWER_BASE
+      + nib else ASCII_ZERO;
+    out' = out ++ from_codepoint(if cp is int[48..=102] then cp else ASCII_ZERO);
   }.out
 }
