@@ -31,21 +31,36 @@ type PolicyRes = #ok(unit: int) | #err(err: KernelError);
 /// - [raw]: `[int]`.
 ///
 /// ## Returns
+/// Number of bytes in one 32-bit little-endian lane.
+U32_BYTE_COUNT = 4;
+
+/// Low-byte extraction mask (`0xFF`).
+BYTE_MASK = 0xFF;
+
+/// Number of bits per byte.
+BITS_PER_BYTE = 8;
+
+/// 32-bit unsigned radix (`2^32`) for combining two `u32` lanes into a `u64`.
+U32_RADIX = 4294967296;
+
+/// BLAKE3 domain tag for deterministic port-policy selection hashes.
+TAG_PORT_POLICY = 0x49;
+
 /// `Int` result.
 u64_le_bytes_to_int(raw: [int]) -> Int {
   lo32 = loop i {
     initial .acc = 0;
-    while i < 4;
-    b = bitAnd(raw[i] else #outOfBounds -> 0, 0xFF);
-    acc' = bitOr(acc, shl(b, i * 8));
+    while i < U32_BYTE_COUNT;
+    b = bitAnd(raw[i] else #outOfBounds -> 0, BYTE_MASK);
+    acc' = bitOr(acc, shl(b, i * BITS_PER_BYTE));
   }.acc;
   hi32 = loop i {
     initial .acc = 0;
-    while i < 4;
-    b = bitAnd(raw[4 + i] else #outOfBounds -> 0, 0xFF);
-    acc' = bitOr(acc, shl(b, i * 8));
+    while i < U32_BYTE_COUNT;
+    b = bitAnd(raw[U32_BYTE_COUNT + i] else #outOfBounds -> 0, BYTE_MASK);
+    acc' = bitOr(acc, shl(b, i * BITS_PER_BYTE));
   }.acc;
-  int_add(int_mul(int_from_zed(hi32), int_from_zed(4294967296)), int_from_zed(lo32))
+  int_add(int_mul(int_from_zed(hi32), int_from_zed(U32_RADIX)), int_from_zed(lo32))
 }
 
 /// Derives a deterministic, interner-independent integer draw for an [#interchangeable] port from
@@ -60,7 +75,7 @@ u64_le_bytes_to_int(raw: [int]) -> Int {
 /// ## Returns
 /// `Int` result.
 derive_interchangeable_int(va: ValArena, seed: int, keypath: [ValId], interner: OptInterner) -> Int {
-  h0 = hasher_new(#value).write_tag(0x49).write_u64(seed).write_u64(keypath.len);
+  h0 = hasher_new(#value).write_tag(TAG_PORT_POLICY).write_u64(seed).write_u64(keypath.len);
   h1 = loop i {
     initial .h = h0;
     while i < keypath.len;

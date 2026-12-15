@@ -65,7 +65,10 @@ import intern.sym_set.{
 ///
 /// ## Fields
 /// - [buckets]: Unified flat-arena AVL forest storing `Exact`, `Del`, `DelAt`, and `Folded` keys.
-/// - [indexed]: Dense [SymSet] recording every symbol currently indexed.
+/// - [indexed]: Dense [SymSet] recording every symbol currently indexed. Average estimated characters per
+///   interned symbol for initial bucket reservation (`8`).
+local SPELLING_AVG_CHARS_PER_SYM = 8;
+
 struct SpellingIndex { buckets: OrderedBuckets, indexed: SymSet }
 
 /// Creates an empty [SpellingIndex].
@@ -315,7 +318,7 @@ spelling_index_from_interner(it: StringInterner) -> SpellingIndex {
 spelling_index_from_subset(it: StringInterner, visible: SymSet) -> SpellingIndex {
   // Index only the visible symbols, in ascending id order.
   syms = sym_set_iter(visible);
-  init = spelling_index_with_capacity(syms.len, syms.len * 8);
+  init = spelling_index_with_capacity(syms.len, syms.len * SPELLING_AVG_CHARS_PER_SYM);
   loop i {
     initial .idx = init;
     while i < syms.len;

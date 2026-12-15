@@ -9,8 +9,19 @@
 /// Used as the sentinel value for [file_id_synthetic] and the upper bound for [SpanError] diagnostics.
 ///
 /// ## Returns
-/// Exact integer `0xFFFF_FFFF` (`4294967295`).
-u32_max() -> int = 0xFFFF_FFFF;
+/// Exact integer `SPAN_U32_MAX` (`4294967295`). Maximum 32-bit unsigned integer (`SPAN_U32_MAX`).
+local SPAN_U32_MAX = 0xFFFF_FFFF;
+
+/// Decimal radix (`10`).
+local SPAN_DEC_BASE = 10;
+
+/// 4-bit nibble mask (`15`).
+local SPAN_NIBBLE_MASK = 15;
+
+/// ASCII `'0'` codepoint (`48`).
+local SPAN_ASCII_ZERO = 48;
+
+u32_max() -> int = SPAN_U32_MAX;
 
 /// Formats an arbitrary-precision signed integer as canonical base-10 decimal text.
 ///
@@ -30,8 +41,8 @@ span_int_to_dec(n: int) -> Utf8String {
       initial rem = n;
       initial .rev: [int] = [];
       while rem > 0;
-      rev' = rev.push(rem mod 10);
-      rem' = rem div 10;
+      rev' = rev.push(rem mod SPAN_DEC_BASE);
+      rem' = rem div SPAN_DEC_BASE;
     }.rev;
     // Pop digits from most-significant to least-significant into UTF-8 text.
     loop {
@@ -39,8 +50,8 @@ span_int_to_dec(n: int) -> Utf8String {
       initial .out = "";
       while i >= 0;
       // Mask to `0..=15` and guard `< 10` so `from_codepoint` is statically total.
-      d = bitAnd(digits[i] else #outOfBounds -> 0, 15);
-      ch = from_codepoint(if d < 10 then 48 + d else 48);
+      d = bitAnd(digits[i] else #outOfBounds -> 0, SPAN_NIBBLE_MASK);
+      ch = from_codepoint(if d < SPAN_DEC_BASE then SPAN_ASCII_ZERO + d else SPAN_ASCII_ZERO);
       out' = out ++ ch;
       i' = i - 1;
     }.out
@@ -50,29 +61,29 @@ span_int_to_dec(n: int) -> Utf8String {
 /// Compact identifier for a loaded source file in a compilation session.
 ///
 /// Mirrors `zed_span::FileId(pub u32)`. Dense zero-based indices permit $O(1)$ array lookup in
-/// [span.source.SourceMap], while `0xFFFF_FFFF` denotes compiler-synthetic locations.
+/// [span.source.SourceMap], while `SPAN_U32_MAX` denotes compiler-synthetic locations.
 ///
 /// ## Fields
 /// - [_tag]: Nominal structural brand tag `#fileId`.
-/// - [raw]: Unsigned 32-bit file index (`0..=0xFFFF_FFFF`).
+/// - [raw]: Unsigned 32-bit file index (`0..=SPAN_U32_MAX`).
 struct FileId { local _tag: #fileId = #fileId, raw: int }
 
 /// Constructs a [FileId] by masking [raw] into the unsigned 32-bit range.
 ///
 /// ## Params
-/// - [raw]: Zero-based dense file index or `0xFFFF_FFFF` sentinel.
+/// - [raw]: Zero-based dense file index or `SPAN_U32_MAX` sentinel.
 ///
 /// ## Returns
-/// Normalized [FileId] whose [raw] field lies in `0..=0xFFFF_FFFF`.
-file_id_new(raw: int) -> FileId = FileId(raw: bitAnd(raw, 0xFFFF_FFFF));
+/// Normalized [FileId] whose [raw] field lies in `0..=SPAN_U32_MAX`.
+file_id_new(raw: int) -> FileId = FileId(raw: bitAnd(raw, SPAN_U32_MAX));
 
 /// Sentinel [FileId] for synthetic or compiler-generated source locations.
 ///
 /// Mirrors `FileId::SYNTHETIC = FileId(u32::MAX)`.
 ///
 /// ## Returns
-/// [FileId] with `raw == 0xFFFF_FFFF`.
-file_id_synthetic() -> FileId = FileId(raw: 0xFFFF_FFFF);
+/// [FileId] with `raw == SPAN_U32_MAX`.
+file_id_synthetic() -> FileId = FileId(raw: SPAN_U32_MAX);
 
 /// Returns the raw zero-based index for dense table indexing.
 ///
@@ -87,8 +98,8 @@ FileId.index -> int = this.raw;
 /// Mirrors `FileId::is_synthetic`.
 ///
 /// ## Returns
-/// `true` iff `this.raw == 0xFFFF_FFFF`.
-FileId.is_synthetic -> bool = this.raw == 0xFFFF_FFFF;
+/// `true` iff `this.raw == SPAN_U32_MAX`.
+FileId.is_synthetic -> bool = this.raw == SPAN_U32_MAX;
 
 /// Checks exact equality of two [FileId] values.
 ///
@@ -116,7 +127,7 @@ file_id_cmp(a: FileId, b: FileId) -> int = if a.raw < b.raw then -1 else if a.ra
 ///
 /// ## Fields
 /// - [_tag]: Nominal structural brand tag `#bytePos`.
-/// - [raw]: Unsigned 32-bit UTF-8 byte offset (`0..=0xFFFF_FFFF`).
+/// - [raw]: Unsigned 32-bit UTF-8 byte offset (`0..=SPAN_U32_MAX`).
 struct BytePos { local _tag: #bytePos = #bytePos, raw: int }
 
 /// Constructs a [BytePos] masked into the unsigned 32-bit range.
@@ -125,8 +136,8 @@ struct BytePos { local _tag: #bytePos = #bytePos, raw: int }
 /// - [raw]: Zero-based UTF-8 byte offset.
 ///
 /// ## Returns
-/// Normalized [BytePos] in `0..=0xFFFF_FFFF`.
-byte_pos_new(raw: int) -> BytePos = BytePos(raw: bitAnd(raw, 0xFFFF_FFFF));
+/// Normalized [BytePos] in `0..=SPAN_U32_MAX`.
+byte_pos_new(raw: int) -> BytePos = BytePos(raw: bitAnd(raw, SPAN_U32_MAX));
 
 /// Returns the default zero offset (`BytePos(0)`).
 ///

@@ -32,7 +32,10 @@ checked_uf_next_id(len: int) -> int | DsError = if len < 0
 ///
 /// ## Fields
 /// - [parent]: Parent pointer array (`parent[r] == r` iff `r` is a root).
-/// - [rank]: Upper bound on tree height for union-by-rank balancing (`0..=255`).
+/// - [rank]: Upper bound on tree height for union-by-rank balancing (`0..=255`). Saturating maximum
+///   union-by-rank value (`u8::MAX`, `255`).
+local UF_MAX_RANK = 255;
+
 struct UnionFind { parent: [int], rank: [int] }
 
 /// Creates an empty [UnionFind] forest.
@@ -193,7 +196,7 @@ uf_union_changed(uf: UnionFind, a: int, b: int) -> (UnionFind, int, bool) {
       loser = if ra > rb then ra else rb;
       cur_rank = uf2.rank[winner] else #outOfBounds -> 0;
       // Ranks saturate at 255, matching the Rust `u8` rank.
-      next_rank = if cur_rank < 255 then cur_rank + 1 else 255;
+      next_rank = if cur_rank < UF_MAX_RANK then cur_rank + 1 else UF_MAX_RANK;
       par2 = set_int(uf2.parent, loser, winner);
       rnk2 = set_int(uf2.rank, winner, next_rank);
       (UnionFind(parent: par2, rank: rnk2), winner, true)

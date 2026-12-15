@@ -18,7 +18,10 @@ import intern.interner.{SymId};
 ///
 /// ## Fields
 /// - [words]: Contiguous 60-bit word storage (`words[k]` covers `SymId(60*k..60*(k+1))`).
-/// - [len]: Exact number of set bits cached in `$O(1)$`.
+/// - [len]: Exact number of set bits cached in `$O(1)$`. Number of usable bits per packed `SymSet` word
+///   (`60`).
+local SYM_SET_WORD_BITS = 60;
+
 struct SymSet { words: [int], len: int }
 
 /// Ascending [SymId] iterator over a [SymSet].
@@ -121,9 +124,10 @@ local sym_set_grow(words: [int], need_words: int) -> [int] = if words.len >= nee
 sym_set_insert(s: SymSet, id: SymId) -> (SymSet, bool) = if id.raw < 0 || id.raw >= u32_max() {
   (s, false)
 } else {
-  // Bit `raw` lives in word `raw div 60` at offset `raw mod 60` (60 payload bits per word).
-  word_idx = id.raw div 60;
-  mask = shl(1, id.raw mod 60);
+  // Bit `raw` lives in word `raw div SYM_SET_WORD_BITS` at offset `raw mod SYM_SET_WORD_BITS` (60 payload
+  // bits per word).
+  word_idx = id.raw div SYM_SET_WORD_BITS;
+  mask = shl(1, id.raw mod SYM_SET_WORD_BITS);
   // Grow first so the target word exists; new words are zero and do not change `len`.
   ws = sym_set_grow(s.words, word_idx + 1);
   old_w = ws[word_idx] else #outOfBounds -> 0;
@@ -147,10 +151,10 @@ sym_set_insert(s: SymSet, id: SymId) -> (SymSet, bool) = if id.raw < 0 || id.raw
 /// ## Returns
 /// Pair `(next_set, existed)` where `existed` is `true` iff [id] was present.
 sym_set_remove(s: SymSet, id: SymId) -> (SymSet, bool) = if id.raw < 0 { (s, false) } else {
-  word_idx = id.raw div 60;
+  word_idx = id.raw div SYM_SET_WORD_BITS;
   // A word past the end holds no members, so there is nothing to remove.
   if word_idx >= s.words.len { (s, false) } else {
-    mask = shl(1, id.raw mod 60);
+    mask = shl(1, id.raw mod SYM_SET_WORD_BITS);
     old_w = s.words[word_idx] else #outOfBounds -> 0;
     present = bitAnd(old_w, mask) != 0;
     // Clear the bit and decrement the count only when the bit was set.
@@ -172,10 +176,10 @@ sym_set_remove(s: SymSet, id: SymId) -> (SymSet, bool) = if id.raw < 0 { (s, fal
 /// ## Returns
 /// `true` iff [id] is present.
 sym_set_contains(s: SymSet, id: SymId) -> bool = if id.raw < 0 { false } else {
-  word_idx = id.raw div 60;
+  word_idx = id.raw div SYM_SET_WORD_BITS;
   // Words past the end are implicitly zero.
   if word_idx >= s.words.len { false } else {
-    bitAnd(s.words[word_idx] else #outOfBounds -> 0, shl(1, id.raw mod 60)) != 0
+    bitAnd(s.words[word_idx] else #outOfBounds -> 0, shl(1, id.raw mod SYM_SET_WORD_BITS)) != 0
   }
 };
 
@@ -363,7 +367,7 @@ sym_set_iter_next(it: SymSetIter) -> (SymSetIter, SymId | #none) = if it.remaini
     // Yield the lowest set bit, then clear it from the current word with `w & (w - 1)`.
     bit = bs_word_ctz(found.cur);
     rem = bitAnd(found.cur, found.cur - 1);
-    id = SymId(raw: found.wi * 60 + bit);
+    id = SymId(raw: found.wi * SYM_SET_WORD_BITS + bit);
     nxt = it with { word_idx = found.wi, current = rem, remaining = it.remaining - 1 };
     (nxt, id)
   }

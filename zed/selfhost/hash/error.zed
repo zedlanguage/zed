@@ -18,7 +18,21 @@ type DigestParseError = #invalidLength(actual: int) | #invalidHexByte(index: int
 /// - [n]: Signed integer to render.
 ///
 /// ## Returns
-/// Decimal `Utf8String`.
+/// Decimal `Utf8String`. Decimal radix (`10`).
+local HASH_DEC_BASE = 10;
+
+/// 4-bit nibble mask (`15`).
+local HASH_NIBBLE_MASK = 15;
+
+/// Bit shift for high nibble of a byte (`4`).
+local HASH_NIBBLE_SHIFT = 4;
+
+/// ASCII `'0'` codepoint (`48`).
+local HASH_ASCII_ZERO = 48;
+
+/// Unsigned 8-bit byte mask (`0xFF`).
+local HASH_BYTE_MASK = 0xFF;
+
 hash_int_to_dec(n: int) -> Utf8String {
   if n == 0 { "0" } else if n < 0 { "-" ++ hash_int_to_dec(0 - n) } else {
     // Extract decimal digits least-significant first.
@@ -26,16 +40,16 @@ hash_int_to_dec(n: int) -> Utf8String {
       initial rem = n;
       initial .rev: [int] = [];
       while rem > 0;
-      rev' = rev.push(rem mod 10);
-      rem' = rem div 10;
+      rev' = rev.push(rem mod HASH_DEC_BASE);
+      rem' = rem div HASH_DEC_BASE;
     }.rev;
     // Emit ASCII `'0'..'9'` from most-significant digit down.
     loop {
       initial i = digits.len - 1;
       initial .out = "";
       while i >= 0;
-      d = bitAnd(digits[i] else #outOfBounds -> 0, 15);
-      ch = from_codepoint(if d < 10 then 48 + d else 48);
+      d = bitAnd(digits[i] else #outOfBounds -> 0, HASH_NIBBLE_MASK);
+      ch = from_codepoint(if d < HASH_DEC_BASE then HASH_ASCII_ZERO + d else HASH_ASCII_ZERO);
       out' = out ++ ch;
       i' = i - 1;
     }.out
@@ -52,7 +66,7 @@ hash_int_to_dec(n: int) -> Utf8String {
 ///
 /// ## Returns
 /// One-character lowercase hex string (`"0"`..`"f"`).
-hash_nibble_to_hex(n: int) -> Utf8String = "0123456789abcdef".char_at(bitAnd(n, 15));
+hash_nibble_to_hex(n: int) -> Utf8String = "0123456789abcdef".char_at(bitAnd(n, HASH_NIBBLE_MASK));
 
 /// Formats an unsigned byte (`0..=255`) as two lowercase ASCII hexadecimal characters.
 ///
@@ -62,8 +76,8 @@ hash_nibble_to_hex(n: int) -> Utf8String = "0123456789abcdef".char_at(bitAnd(n, 
 /// ## Returns
 /// Two-character lowercase hex string (e.g. `0x67` -> `"67"`, `0x0a` -> `"0a"`).
 hash_byte_to_hex(b: int) -> Utf8String {
-  u = bitAnd(b, 0xFF);
-  hash_nibble_to_hex(shr(u, 4)) ++ hash_nibble_to_hex(bitAnd(u, 15))
+  u = bitAnd(b, HASH_BYTE_MASK);
+  hash_nibble_to_hex(shr(u, HASH_NIBBLE_SHIFT)) ++ hash_nibble_to_hex(bitAnd(u, HASH_NIBBLE_MASK))
 }
 
 /// Renders the exact human-readable error message for a [DigestParseError].

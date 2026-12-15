@@ -11,8 +11,52 @@ import hash.error.{DigestParseError, hash_byte_to_hex};
 /// Mirrors `Digest::LEN`.
 ///
 /// ## Returns
-/// `32`.
-digest_len() -> int = 32;
+/// `32`. Length of a BLAKE3-256 digest in bytes (`32`).
+local DIGEST_BYTE_LEN = 32;
+
+/// Length of a lowercase hex-encoded digest string (`64`).
+local DIGEST_HEX_CHAR_LEN = 64;
+
+/// Number of leading hex characters emitted by [Digest.short_hex] (`8`).
+local DIGEST_SHORT_HEX_LEN = 8;
+
+/// Unsigned 8-bit byte mask (`0xFF`).
+local DIGEST_BYTE_MASK = 0xFF;
+
+/// Number of hex characters per byte (`2`).
+local HEX_CHARS_PER_BYTE = 2;
+
+/// Bit shift for high hex nibble (`4`).
+local HEX_NIBBLE_SHIFT = 4;
+
+/// ASCII `'0'` codepoint (`48`).
+local ASCII_DIGIT_0 = 48;
+
+/// ASCII `'9'` codepoint (`57`).
+local ASCII_DIGIT_9 = 57;
+
+/// ASCII `'a'` codepoint (`97`).
+local ASCII_LOWER_A = 97;
+
+/// ASCII `'f'` codepoint (`102`).
+local ASCII_LOWER_F = 102;
+
+/// Offset mapping lowercase ASCII `'a'..'f'` to `10..15` (`87`).
+local ASCII_LOWER_HEX_OFFSET = 87;
+
+/// ASCII `'A'` codepoint (`65`).
+local ASCII_UPPER_A = 65;
+
+/// ASCII `'F'` codepoint (`70`).
+local ASCII_UPPER_F = 70;
+
+/// Offset mapping uppercase ASCII `'A'..'F'` to `10..15` (`55`).
+local ASCII_UPPER_HEX_OFFSET = 55;
+
+/// Distinct out-of-bounds sentinel for right-hand digest byte comparison (`-2`).
+local DIGEST_OOB_RHS = -2;
+
+digest_len() -> int = DIGEST_BYTE_LEN;
 
 /// Hexadecimal character length of a formatted [Digest] (`64`).
 ///
@@ -20,7 +64,7 @@ digest_len() -> int = 32;
 ///
 /// ## Returns
 /// `64`.
-digest_hex_len() -> int = 64;
+digest_hex_len() -> int = DIGEST_HEX_CHAR_LEN;
 
 /// 256-bit BLAKE3 content digest for sources, ASTs, types, values, ZIR, and certificates.
 ///
@@ -43,7 +87,7 @@ type ContentAddress = Digest;
 /// ## Returns
 /// [Digest] whose 32 bytes are all `0`.
 digest_zero() -> Digest {
-  bs = for _i in 0..<32 { 0 };
+  bs = for _i in 0..<DIGEST_BYTE_LEN { 0 };
   Digest(bytes: bs)
 }
 
@@ -58,7 +102,7 @@ digest_zero() -> Digest {
 /// ## Returns
 /// Canonical 32-byte [Digest].
 digest_from_bytes(raw: [int]) -> Digest {
-  bs = for i in 0..<32 { bitAnd(raw[i] else #outOfBounds -> 0, 0xFF) };
+  bs = for i in 0..<DIGEST_BYTE_LEN { bitAnd(raw[i] else #outOfBounds -> 0, DIGEST_BYTE_MASK) };
   Digest(bytes: bs)
 }
 
@@ -89,7 +133,7 @@ Digest.to_hex -> Utf8String {
   // Append two lowercase hex characters for each of the 32 digest bytes.
   loop i {
     initial .out = "";
-    while i < 32;
+    while i < DIGEST_BYTE_LEN;
     b = d.bytes[i] else #outOfBounds -> 0;
     out' = out ++ hash_byte_to_hex(b);
   }.out
@@ -106,7 +150,7 @@ Digest.to_short_hex -> Utf8String {
   // Format bytes `0..8` matching `&digest.to_hex()[..16]`.
   loop i {
     initial .out = "";
-    while i < 8;
+    while i < DIGEST_SHORT_HEX_LEN;
     b = d.bytes[i] else #outOfBounds -> 0;
     out' = out ++ hash_byte_to_hex(b);
   }.out
@@ -134,8 +178,9 @@ Digest.to_string -> Utf8String = this.to_hex;
 /// ## Fails
 /// - [#invalidHexByte]: Returned when [byte] is not an ASCII hexadecimal digit.
 local decode_nibble(byte: int, index: int) -> int | DigestParseError {
-  if byte >= 48 && byte <= 57 { byte - 48 } else if byte >= 97 && byte <= 102 { byte - 87 } else if byte >= 65
-    && byte <= 70 { byte - 55 } else { #invalidHexByte(index:, byte:) }
+  if byte >= ASCII_DIGIT_0 && byte <= ASCII_DIGIT_9 { byte - ASCII_DIGIT_0 } else if byte >= ASCII_LOWER_A
+    && byte <= ASCII_LOWER_F { byte - ASCII_LOWER_HEX_OFFSET } else if byte >= ASCII_UPPER_A
+    && byte <= ASCII_UPPER_F { byte - ASCII_UPPER_HEX_OFFSET } else { #invalidHexByte(index:, byte:) }
 }
 
 /// Parses a 64-character ASCII hexadecimal string (lowercase or uppercase) into a [Digest].
@@ -160,8 +205,8 @@ digest_from_hex(hex: Utf8String) -> Digest | DigestParseError {
       initial .out: [int] = [];
       initial .bad_idx = -1;
       initial .bad_byte = 0;
-      while i < 32 && bad_idx < 0;
-      hi_idx = i * 2;
+      while i < DIGEST_BYTE_LEN && bad_idx < 0;
+      hi_idx = i * HEX_CHARS_PER_BYTE;
       lo_idx = hi_idx + 1;
       hi_raw = raw.get(hi_idx) else #outOfBounds -> 0;
       lo_raw = raw.get(lo_idx) else #outOfBounds -> 0;
@@ -184,7 +229,7 @@ digest_from_hex(hex: Utf8String) -> Digest | DigestParseError {
             bad_byte' = lo_raw;
           },
           lo -> {
-            out' = out.push(bitOr(shl(hi, 4), lo));
+            out' = out.push(bitOr(shl(hi, HEX_NIBBLE_SHIFT), lo));
           },
         },
       };
@@ -221,9 +266,9 @@ digest_from_str(s: Utf8String) -> Digest | DigestParseError = digest_from_hex(s)
 digest_eq(a: Digest, b: Digest) -> bool {
   loop i {
     initial .eq = true;
-    while i < 32 && eq;
+    while i < DIGEST_BYTE_LEN && eq;
     ba = a.bytes[i] else #outOfBounds -> -1;
-    bb = b.bytes[i] else #outOfBounds -> -2;
+    bb = b.bytes[i] else #outOfBounds -> DIGEST_OOB_RHS;
     eq' = ba == bb;
   }.eq
 }
@@ -241,7 +286,7 @@ digest_eq(a: Digest, b: Digest) -> bool {
 digest_cmp(a: Digest, b: Digest) -> int {
   loop i {
     initial .ord = 0;
-    while i < 32 && ord == 0;
+    while i < DIGEST_BYTE_LEN && ord == 0;
     ba = a.bytes[i] else #outOfBounds -> 0;
     bb = b.bytes[i] else #outOfBounds -> 0;
     ord' = if ba < bb then -1 else if ba > bb then 1 else 0;

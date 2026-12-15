@@ -11,6 +11,9 @@ import diag.target_blocker.{TargetBlocker, target_blocker_cmp};
 
 import diag.text_util.{str_cmp_bytes};
 
+/// Severity rank for `#remark` diagnostics (`3`).
+local SEVERITY_RANK_REMARK = 3;
+
 /// Deterministic collector of diagnostics with sorted, deduplicated emission.
 ///
 /// ## Fields
@@ -289,7 +292,7 @@ diag_bag_warning_count(bag: DiagBag) -> int = diag_bag_count_rank(bag, 1);
 ///
 /// ## Returns
 /// Number of remark diagnostics.
-diag_bag_remark_count(bag: DiagBag) -> int = diag_bag_count_rank(bag, 3);
+diag_bag_remark_count(bag: DiagBag) -> int = diag_bag_count_rank(bag, SEVERITY_RANK_REMARK);
 
 /// Merges two adjacent sorted runs of [DiagDoc] in canonical [diag_doc_cmp] order.
 ///

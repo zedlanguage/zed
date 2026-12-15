@@ -8,6 +8,9 @@
 
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
 
+/// Inline small-array deduplication threshold before spilling to a hash set (`16`).
+local SEEN_INLINE_CAP = 16;
+
 /// Classification of how a dictionary symbol matched a spelling query.
 ///
 /// Mirrors `zed_intern::MatchKind`.
@@ -117,7 +120,7 @@ seen_syms_contains(seen: SeenSyms, sym: SymId) -> bool = if !seen.spilled then i
 /// Pair `(next_seen, fresh)` where `fresh` is `true` iff [sym] was absent.
 seen_syms_insert(seen: SeenSyms, sym: SymId) -> (SeenSyms, bool) = if !seen.spilled {
   // Inline mode: a duplicate is rejected, and new symbols fill the 16-entry array first.
-  if inline_has(seen.inline, sym.raw) { (seen, false) } else if seen.inline.len < 16 {
+  if inline_has(seen.inline, sym.raw) { (seen, false) } else if seen.inline.len < SEEN_INLINE_CAP {
     (seen with { inline = seen.inline.push(sym.raw), spilled = false }, true)
   } else {
     // Spill all 16 inline entries plus the new symbol into the O(1) map.

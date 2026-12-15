@@ -6,8 +6,29 @@
 /// Returns the 64-bit unsigned bitmask $2^{64} - 1$.
 ///
 /// ## Returns
-/// `0xFFFF_FFFF_FFFF_FFFF`.
-local u64_mask() -> int = 0xFFFF_FFFF_FFFF_FFFF;
+/// `0xFFFF_FFFF_FFFF_FFFF`. Unsigned 64-bit bitmask (`0xFFFF_FFFF_FFFF_FFFF`).
+local FX_U64_MASK = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Bit width of a 64-bit word (`64`).
+local FX_U64_BITS = 64;
+
+/// Unsigned 8-bit byte mask (`0xFF`).
+local FX_BYTE_MASK = 0xFF;
+
+/// Bits per byte (`8`).
+local FX_BITS_PER_BYTE = 8;
+
+/// Bytes per 64-bit word (`8`).
+local FX_WORD_BYTES = 8;
+
+/// FxHash 64-bit golden-ratio multiplier (`0x517c_c1b7_2722_0a95`).
+local FX_K = 0x517c_c1b7_2722_0a95;
+
+/// FxHash left rotation per word (`5` bits).
+local FX_ROTL_BITS = 5;
+
+/// String terminator word (`0xFF`).
+local FX_STR_TERM = 0xFF;
 
 /// Computes modular 64-bit unsigned multiplication $(a \cdot b) \bmod 2^{64}$.
 ///
@@ -17,7 +38,7 @@ local u64_mask() -> int = 0xFFFF_FFFF_FFFF_FFFF;
 ///
 /// ## Returns
 /// Wrapped 64-bit product.
-local u64_mul(a: int, b: int) -> int = bitAnd(a * b, u64_mask());
+local u64_mul(a: int, b: int) -> int = bitAnd(a * b, FX_U64_MASK);
 
 /// Computes 64-bit left rotation $\operatorname{ROTL}_r(x)$ for $r \in [0, 64]$.
 ///
@@ -28,8 +49,8 @@ local u64_mul(a: int, b: int) -> int = bitAnd(a * b, u64_mask());
 /// ## Returns
 /// Rotated 64-bit unsigned word.
 local u64_rotl(x: int, r: int[0..=64]) -> int {
-  u = bitAnd(x, u64_mask());
-  bitAnd(bitOr(shl(u, r), shr(u, 64 - r)), u64_mask())
+  u = bitAnd(x, FX_U64_MASK);
+  bitAnd(bitOr(shl(u, r), shr(u, FX_U64_BITS - r)), FX_U64_MASK)
 }
 
 /// Decodes up to 8 bytes from `bs[start .. start + count]` into a little-endian 64-bit word.
@@ -46,8 +67,8 @@ local u64_from_le_slice(bs: [int], start: int, count: int) -> int {
   loop i {
     initial .acc = 0;
     while i < count;
-    b = bitAnd(bs[start + i] else #outOfBounds -> 0, 0xFF);
-    acc' = bitOr(acc, shl(b, i * 8));
+    b = bitAnd(bs[start + i] else #outOfBounds -> 0, FX_BYTE_MASK);
+    acc' = bitOr(acc, shl(b, i * FX_BITS_PER_BYTE));
   }.acc
 }
 
@@ -74,9 +95,8 @@ fx_hasher_new() -> FxHasher = FxHasher(hash: 0);
 /// Updated [FxHasher].
 FxHasher.add_word(word: int) -> FxHasher {
   // FxHash 64-bit mixing step: rotate left 5 bits, XOR word, multiply mod 2^64 by K.
-  fx_k = 0x517c_c1b7_2722_0a95;
-  w = bitAnd(word, u64_mask());
-  next = u64_mul(bitXor(u64_rotl(this.hash, 5), w), fx_k);
+  w = bitAnd(word, FX_U64_MASK);
+  next = u64_mul(bitXor(u64_rotl(this.hash, FX_ROTL_BITS), w), FX_K);
   FxHasher(hash: next)
 }
 
@@ -90,16 +110,16 @@ FxHasher.add_word(word: int) -> FxHasher {
 FxHasher.add_bytes(bs: [int]) -> FxHasher {
   h = this;
   n = bs.len;
-  full = n div 8;
+  full = n div FX_WORD_BYTES;
   // Absorb complete 8-byte little-endian words first for throughput.
   h1 = loop i {
     initial .cur = h;
     while i < full;
-    cur' = cur.add_word(u64_from_le_slice(bs, i * 8, 8));
+    cur' = cur.add_word(u64_from_le_slice(bs, i * FX_WORD_BYTES, FX_WORD_BYTES));
   }.cur;
   // Fold any trailing 1..=7 bytes zero-padded to a single 64-bit word.
-  rem = n mod 8;
-  if rem > 0 then h1.add_word(u64_from_le_slice(bs, full * 8, rem)) else h1
+  rem = n mod FX_WORD_BYTES;
+  if rem > 0 then h1.add_word(u64_from_le_slice(bs, full * FX_WORD_BYTES, rem)) else h1
 }
 
 /// Absorbs a UTF-8 string into this [FxHasher].
@@ -113,7 +133,7 @@ FxHasher.add_str(text: Utf8String) -> FxHasher {
   bs = text.bytes();
   arr = for i in 0..<bs.len { bs.get(i) else #outOfBounds -> 0 };
   // Append Rust's `0xFF` UTF-8 string terminator so concatenated strings stay domain-separated.
-  this.add_bytes(arr).add_word(0xFF)
+  this.add_bytes(arr).add_word(FX_STR_TERM)
 }
 
 /// Returns the current 64-bit FxHash value.

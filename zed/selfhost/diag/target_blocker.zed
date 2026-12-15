@@ -6,6 +6,18 @@
 
 import diag.text_util.{json_quote_str, str_cmp_bytes, str_trim};
 
+/// Blocker stage rank for `#lower` (`2`).
+local BLOCKER_RANK_LOWER = 2;
+
+/// Blocker stage rank for `#buildability` (`3`).
+local BLOCKER_RANK_BUILDABILITY = 3;
+
+/// Blocker stage rank for `#toolchain` (`4`).
+local BLOCKER_RANK_TOOLCHAIN = 4;
+
+/// Blocker stage rank for `#emit` (`5`).
+local BLOCKER_RANK_EMIT = 5;
+
 /// Stable diagnostic code emitted whenever target/backend buildability is refused.
 E_TARGET_BLOCKED = "E_TARGET_BLOCKED";
 
@@ -76,10 +88,10 @@ target_blocker_stage_rank(s: TargetBlockerStage) -> int = match s {
   // Ranks follow declaration order, which is the derived `Ord` order in Rust.
   #backendSelection -> 0,
   #targetSelection -> 1,
-  #lower -> 2,
-  #buildability -> 3,
-  #toolchain -> 4,
-  #emit -> 5,
+  #lower -> BLOCKER_RANK_LOWER,
+  #buildability -> BLOCKER_RANK_BUILDABILITY,
+  #toolchain -> BLOCKER_RANK_TOOLCHAIN,
+  #emit -> BLOCKER_RANK_EMIT,
 };
 
 /// Parses a [TargetBlockerStage] from kebab-case, snake_case, or PascalCase text.

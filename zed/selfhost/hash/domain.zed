@@ -35,16 +35,39 @@ domain_all() -> [Domain] = [#source, #ast, #type, #value, #kernelTerm, #zir, #mo
 /// - [d]: Compiler artifact [Domain].
 ///
 /// ## Returns
-/// Stable discriminant byte in `1..=8`.
+/// Stable discriminant byte in `1..=8`. Domain wire tag for `#source` (`1`).
+local DOMAIN_TAG_SOURCE = 1;
+
+/// Domain wire tag for `#ast` (`2`).
+local DOMAIN_TAG_AST = 2;
+
+/// Domain wire tag for `#type` (`3`).
+local DOMAIN_TAG_TYPE = 3;
+
+/// Domain wire tag for `#value` (`4`).
+local DOMAIN_TAG_VALUE = 4;
+
+/// Domain wire tag for `#kernelTerm` (`5`).
+local DOMAIN_TAG_KERNEL_TERM = 5;
+
+/// Domain wire tag for `#zir` (`6`).
+local DOMAIN_TAG_ZIR = 6;
+
+/// Domain wire tag for `#module` (`7`).
+local DOMAIN_TAG_MODULE = 7;
+
+/// Domain wire tag for `#cert` (`8`).
+local DOMAIN_TAG_CERT = 8;
+
 domain_tag(d: Domain) -> int = match d {
-  #source -> 1,
-  #ast -> 2,
-  #type -> 3,
-  #value -> 4,
-  #kernelTerm -> 5,
-  #zir -> 6,
-  #module -> 7,
-  #cert -> 8,
+  #source -> DOMAIN_TAG_SOURCE,
+  #ast -> DOMAIN_TAG_AST,
+  #type -> DOMAIN_TAG_TYPE,
+  #value -> DOMAIN_TAG_VALUE,
+  #kernelTerm -> DOMAIN_TAG_KERNEL_TERM,
+  #zir -> DOMAIN_TAG_ZIR,
+  #module -> DOMAIN_TAG_MODULE,
+  #cert -> DOMAIN_TAG_CERT,
 };
 
 /// Returns the versioned BLAKE3 key-derivation context string for [d].
