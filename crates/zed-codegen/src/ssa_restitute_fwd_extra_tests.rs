@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, Signature, types};
+use cranelift_codegen::ir::{AbiParam, Function, Signature, types};
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -258,7 +258,7 @@ fn build_fwd_fixture() -> FwdFixture {
         .expect("res_memo");
 
     let mut zir = mb.finish();
-    zir.record_memoized(fid_memo);
+    zir.memoized_funcs.push(fid_memo);
     FwdFixture {
         zir,
         f_big: (fid_big, r_big),

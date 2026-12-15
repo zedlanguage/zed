@@ -123,7 +123,6 @@ fn multi_output_else_handle_releases_discarded_results_in_jit_and_aot() {
         let sh_obj = emit_module_object_with_share_roots(
             &zir,
             &rc,
-            &roots,
             None,
             Some(&it),
             &AotConfig {
@@ -131,6 +130,7 @@ fn multi_output_else_handle_releases_discarded_results_in_jit_and_aot() {
                 opt_level: OptLevel::Fast,
                 ..AotConfig::default()
             },
+            &roots,
         )
         .expect("sh_aot");
         assert!(!sh_obj.bytes.is_empty());
