@@ -392,8 +392,7 @@ mod bounds_tests {
     };
 
     #[test]
-    fn min_reassoc_bounds_pure_expr_carried_and_gt_gamma() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn min_reassoc_bounds_pure_expr_carried_and_gt_gamma() {
         let (mut it, mut b, sp) = (Interner::new(), ModuleBuilder::new(), Span::synthetic());
         let fi = EdgeFact::typed(ZirType::Int);
         let fb = EdgeFact::typed(ZirType::Bool);
@@ -414,46 +413,68 @@ mod bounds_tests {
             ParamSpec::new(near),
             ParamSpec::new(fi.clone()),
         ];
-        let (_, r, ps) = b.begin_function(it.intern("f"), &ps_in, false, sp)?;
-        let (tb, tps) = b.create_region(RegionKind::ThetaBody, &[ParamSpec::new(fi.clone())])?;
+        let (_, r, ps) = b
+            .begin_function(it.intern("f"), &ps_in, false, sp)
+            .expect("fn");
+        let (tb, tps) = b
+            .create_region(RegionKind::ThetaBody, &[ParamSpec::new(fi.clone())])
+            .expect("tb");
         let c1a = b
-            .emit_const(tb, ConstVal::Int(Int::from(1)), fi.clone(), sp)?
+            .emit_const(tb, ConstVal::Int(Int::from(1)), fi.clone(), sp)
+            .expect("c1a")
             .1;
         let c1b = b
-            .emit_const(tb, ConstVal::Int(Int::from(1)), fi.clone(), sp)?
+            .emit_const(tb, ConstVal::Int(Int::from(1)), fi.clone(), sp)
+            .expect("c1b")
             .1;
         let c2 = b
-            .emit_const(tb, ConstVal::Int(Int::from(2)), fi.clone(), sp)?
+            .emit_const(tb, ConstVal::Int(Int::from(2)), fi.clone(), sp)
+            .expect("c2")
             .1;
         let add1 = b
-            .emit_prim(tb, PrimOp::Add, &[tps[0], c1a], fi.clone(), sp)?
+            .emit_prim(tb, PrimOp::Add, &[tps[0], c1a], fi.clone(), sp)
+            .expect("add1")
             .1;
         let add2 = b
-            .emit_prim(tb, PrimOp::Add, &[c1b, tps[0]], fi.clone(), sp)?
+            .emit_prim(tb, PrimOp::Add, &[c1b, tps[0]], fi.clone(), sp)
+            .expect("add2")
             .1;
         let sub1 = b
-            .emit_prim(tb, PrimOp::Sub, &[ps[0], c1a], fi.clone(), sp)?
+            .emit_prim(tb, PrimOp::Sub, &[ps[0], c1a], fi.clone(), sp)
+            .expect("sub1")
             .1;
         let sub2 = b
-            .emit_prim(tb, PrimOp::Sub, &[ps[0], c1b], fi.clone(), sp)?
+            .emit_prim(tb, PrimOp::Sub, &[ps[0], c1b], fi.clone(), sp)
+            .expect("sub2")
             .1;
         let mul1 = b
-            .emit_prim(tb, PrimOp::Mul, &[ps[0], c2], fi.clone(), sp)?
+            .emit_prim(tb, PrimOp::Mul, &[ps[0], c2], fi.clone(), sp)
+            .expect("mul1")
             .1;
         let gt = b
-            .emit_prim(tb, PrimOp::Gt, &[add1, sub1], fb.clone(), sp)?
+            .emit_prim(tb, PrimOp::Gt, &[add1, sub1], fb.clone(), sp)
+            .expect("gt")
             .1;
-        let (bf, bfp) = b.create_region(RegionKind::GammaBranch, &[ParamSpec::new(fi.clone())])?;
-        b.set_region_results(bf, &[bfp[0]])?;
-        let (bt, _) = b.create_region(RegionKind::GammaBranch, &[])?;
-        b.set_region_results(bt, &[sub2])?;
+        let (bf, bfp) = b
+            .create_region(RegionKind::GammaBranch, &[ParamSpec::new(fi.clone())])
+            .expect("bf");
+        b.set_region_results(bf, &[bfp[0]]).expect("bf res");
+        let (bt, _) = b.create_region(RegionKind::GammaBranch, &[]).expect("bt");
+        b.set_region_results(bt, &[sub2]).expect("bt res");
         let g_out = b
-            .emit_gamma(tb, gt, &[add2], &[bf, bt], &[fi.clone()], sp)?
+            .emit_gamma(tb, gt, &[add2], &[bf, bt], std::slice::from_ref(&fi), sp)
+            .expect("gamma")
             .1;
-        let dn = b.emit_const(tb, ConstVal::Bool(false), fb, sp)?.1;
-        b.set_region_results(tb, &[dn, g_out[0]])?;
-        let th = b.emit_theta(r, tb, &[ps[0]], &[fi], sp)?.1;
-        b.set_region_results(r, &[th[0]])?;
+        let dn = b
+            .emit_const(tb, ConstVal::Bool(false), fb, sp)
+            .expect("dn")
+            .1;
+        b.set_region_results(tb, &[dn, g_out[0]]).expect("tb res");
+        let th = b
+            .emit_theta(r, tb, &[ps[0]], std::slice::from_ref(&fi), sp)
+            .expect("theta")
+            .1;
+        b.set_region_results(r, &[th[0]]).expect("r res");
         let m = b.finish();
         assert!(no_i64_add_overflow(&m, ps[0], c1a));
         assert!(!no_i64_add_overflow(&m, ps[1], c1a) && !no_i64_add_overflow(&m, ps[2], c1a));
@@ -468,6 +489,5 @@ mod bounds_tests {
             match_min_gamma_parts(&m, gt, bf, bt, &[add2]),
             Some((sub2, add2))
         );
-        Ok(())
     }
 }
