@@ -249,16 +249,6 @@ fn atoms_within(ty: &ZirType, allowed: Option<&FastHashSet<SymId>>) -> bool {
     true
 }
 
-/// Returns `true` when `fact` lowers to a non-atom unboxed register scalar.
-fn is_unboxable_scalar(fact: &EdgeFact) -> bool {
-    !fact.needs_rc()
-        && match &fact.ty {
-            ZirType::Unit | ZirType::Bool | ZirType::F32 | ZirType::F64 => true,
-            ZirType::Int => fact.domain.as_ref().is_some_and(domain_fits_signed_i64),
-            _ => false,
-        }
-}
-
 fn node_is_pure_scalar(module: &ZirModule, nid: NodeId, kind: NodeKind, safe: &[bool]) -> bool {
     let kind_ok = match kind {
         NodeKind::Const(_) | NodeKind::Prim(_) | NodeKind::LoadParam { .. } => true,
@@ -371,24 +361,6 @@ pub(super) fn else_body_uncaught_fact_mask(
         })
 }
 
-fn else_body_fact_within_arms(module: &ZirModule, body: RegionId, arms: IdSpan) -> bool {
-    let caught: FastHashSet<SymId> = module
-        .else_arms(arms)
-        .unwrap_or(&[])
-        .iter()
-        .map(|a| a.atom)
-        .collect();
-    module
-        .regions
-        .get(body)
-        .and_then(|r| r.results.first())
-        .is_some_and(|&b0| {
-            module
-                .edge_fact(b0)
-                .is_some_and(|f| atoms_within(&f.ty, Some(&caught)))
-        })
-}
-
 /// Computes the monotone taint bitmask escaping slot 0 of a default-free
 /// `ElseHandle` given its body result's current `body_mask`.
 pub(super) fn else_slot0_escape_mask(
@@ -405,20 +377,8 @@ pub(super) fn else_slot0_escape_mask(
     let arms_mask = list
         .iter()
         .fold(0u64, |acc, a| acc | atom_bits.lookup(a.atom));
-    let escaping = body_mask & !arms_mask;
-    if escaping != 0 {
-        return escaping;
-    }
-    let out_ok = module
-        .node_outputs(enid)
-        .and_then(|o| o.first())
-        .and_then(|&o0| module.edge_fact(o0))
-        .is_some_and(is_unboxable_scalar);
-    if out_ok && else_body_fact_within_arms(module, body, arms) {
-        0
-    } else {
-        body_mask
-    }
+    let _ = (enid, body);
+    body_mask & !arms_mask
 }
 
 #[inline]
@@ -494,3 +454,23 @@ pub(super) fn is_phantom_state_value(module: &ZirModule, vid: ValueId) -> bool {
 #[cfg(test)]
 #[path = "proof_taint_refine_tests.rs"]
 mod tests;
+
+/// Seeds taint for untyped or atom-union outputs of a non-`AtomWrap` `Prim` node.
+pub(super) fn seed_prim_output_taint(
+    module: &ZirModule,
+    outs: &[ValueId],
+    atom_bits: &mut AtomBits,
+    masks: &mut [u64],
+    work: &mut Vec<ValueId>,
+) {
+    for &ovid in outs {
+        if is_untyped_any(module, ovid) {
+            mark(ovid, UNTRACKED_BIT, masks, work);
+        } else if is_atom_union(module, ovid) {
+            let bits = module
+                .edge_fact(ovid)
+                .map_or(UNTRACKED_BIT, |f| atom_bits.mask_for_type(&f.ty));
+            mark(ovid, bits, masks, work);
+        }
+    }
+}

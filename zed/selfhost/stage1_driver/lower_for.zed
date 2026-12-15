@@ -35,6 +35,10 @@ import stage1_driver.lower_frames.{Emit, ForActiveLoop, ForFrame, LowerFrame, Lo
 
 import stage1_driver.lower_util.{expect_bool_vreg, expect_int_vreg, pop_val};
 
+import stage1_driver.rc_lower.{emit_mark_word_ty};
+
+import stage1_driver.rc_meta.{s1_type_word_is_rc};
+
 import stage1_driver.s1_types.{S1Type};
 
 import stage1_driver.types.{CompileErr, err_check, err_lower};
@@ -195,7 +199,8 @@ local step_for_iter_val(ro: LowerRo, m: Machine, fr: ForFrame, binders: [BindTar
           (em1, #val(bv, #int))
         } else {
           (em1, wv) = emit_rt_call(fn_cnt, em0, "s1_arr_get_unchecked", [ptr, cur_i]);
-          unbox_word_to_val(ro.mod_env, em1, wv, ety)
+          b_m = emit_mark_word_ty(ro.mod_env, em1.b, wv, ety);
+          unbox_word_to_val(ro.mod_env, Emit(b: b_m, exts: em1.exts), wv, ety)
         };
         match bind_for_gen_targets(ro, m.st.env, binders, #val(cur_i, kty), elem_lv) {
           #err(e) -> #err(e),
@@ -225,7 +230,10 @@ local step_for_body_done(ro: LowerRo, m: Machine, fr: ForFrame) -> Machine | Com
     res_p = if b_term { (Emit(b: m.st.b, exts: m.st.exts), fr.cur_acc) } else {
       match box_val_to_word(fn_cnt, Emit(b: m.st.b, exts: m.st.exts), body_lv) {
         #err(e) -> #err(e),
-        (em1, wv) -> emit_rt_call(fn_cnt, em1, "zed_s1_arr_push", [fr.cur_acc, wv]),
+        (em1, wv) -> {
+          (b1, erc) = irb_const_i64(em1.b, if s1_type_word_is_rc(ro.mod_env, elem_ty2) then 1 else 0);
+          emit_rt_call(fn_cnt, Emit(b: b1, exts: em1.exts), "s1_arr_push_rc", [fr.cur_acc, wv, erc])
+        },
       }
     };
     match res_p {

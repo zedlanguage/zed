@@ -32,7 +32,29 @@ import inst.{
 
 import isa_tiers.{isa_inst_is_doit_safe};
 
-import mop_lower.{MOP_FLAGS, MOP_ITE, MOP_LOAD, MOP_OPAQUE, MOP_SET_REG, MOP_STORE, MOP_SYS, MOp};
+import x64_abi_consts.{
+  FRAME_INCOMING_ARG_OFF,
+  STACK_SLOT_ALIGN_MASK,
+  STACK_ALIGN_MASK,
+  STACK_SLOT_BYTES,
+  X64_REG_MASK_ALL,
+  X64_REG_MAX,
+};
+
+import x64_enc_consts.{IMM32_BYTES};
+
+import mop_lower.{
+  MOP_FLAG_GPR_TO_XMM,
+  MOP_FLAG_XMM_TO_GPR,
+  MOP_FLAGS,
+  MOP_ITE,
+  MOP_LOAD,
+  MOP_OPAQUE,
+  MOP_SET_REG,
+  MOP_STORE,
+  MOP_SYS,
+  MOp,
+};
 
 /// Decoded instruction stream plus valid instruction boundary map.
 ///
@@ -83,13 +105,13 @@ decode_with_pcs(buf: [int]) -> DecodedStream | #decodeError {
 }
 
 /// Returns `true` iff bit [r] (`0..=15`) is set in bitmask [mask].
-bit_is_set(mask: int, r: int) -> bool = r >= 0 && r <= 15 && bitAnd(shr(mask, r), 1) != 0;
+bit_is_set(mask: int, r: int) -> bool = r >= 0 && r <= X64_REG_MAX && bitAnd(shr(mask, r), 1) != 0;
 
 /// Sets or clears bit [r] (`0..=15`) in bitmask [mask].
-bit_set(mask: int, r: int, on: bool) -> int = if r < 0 || r > 15 then mask else if on then bitOr(
+bit_set(mask: int, r: int, on: bool) -> int = if r < 0 || r > X64_REG_MAX then mask else if on then bitOr(
   mask,
   shl(1, r),
-) else bitAnd(mask, bitXor(65535, shl(1, r)));
+) else bitAnd(mask, bitXor(X64_REG_MASK_ALL, shl(1, r)));
 
 /// Returns `true` iff GPR [r] is a stack/frame pointer (`REG_RBP` or `REG_RSP`).
 is_fp_reg(r: int) -> bool = r == REG_RBP || r == REG_RSP;
@@ -136,7 +158,9 @@ ct_fp_mop_ok(
   rbp_set: bool,
   rbp_popped: bool,
 ) -> bool = if m.kind == MOP_SET_REG {
-  if m.flag == 3 { !is_fp_reg(m.src1) } else if !m.is_xmm && m.flag != 1 && m.flag != 4 {
+  if m.flag == MOP_FLAG_GPR_TO_XMM { !is_fp_reg(m.src1) } else if !m.is_xmm
+    && m.flag != 1
+    && m.flag != MOP_FLAG_XMM_TO_GPR {
     !(is_fp_reg(m.src1) || is_fp_reg(m.src2)) || fl.rbp_init || allow_rsp_mop(op, inst_dst, m)
   } else { true }
 } else if m.kind == MOP_FLAGS {
@@ -178,10 +202,10 @@ ct_inst_ok(
 /// Computes the updated tracked `rsp` delta for [inst] under authorized stack instructions.
 step_rsp_delta(cur_rsp: int, inst: X64Inst) -> int {
   op = inst.op;
-  if op == OP_PUSH_R { cur_rsp - 8 } else if op == OP_POP_R { cur_rsp + 8 } else if op == OP_SUB_RI
-    && inst.dst == REG_RSP { cur_rsp - inst.imm } else if op == OP_ADD_RI && inst.dst == REG_RSP {
-    cur_rsp + inst.imm
-  } else { cur_rsp }
+  if op == OP_PUSH_R { cur_rsp - STACK_SLOT_BYTES } else if op == OP_POP_R {
+    cur_rsp + STACK_SLOT_BYTES
+  } else if op == OP_SUB_RI && inst.dst == REG_RSP { cur_rsp - inst.imm } else if op == OP_ADD_RI
+    && inst.dst == REG_RSP { cur_rsp + inst.imm } else { cur_rsp }
 }
 
 /// Evaluates instruction-level `Meets` stack, `RBP` integrity, alignment, relocation, and guard safety.
@@ -206,8 +230,10 @@ meets_inst_ok(
       && fl.new_rsp == fl.f_depth
       && (pc_set.get(next_pc + inst.disp) else #notFound -> 0) != 0;
   call_ok = op != OP_CALL_REL32 && op != OP_CALL_REG
-    || !fl.in_ep && bitAnd(fl.new_rsp + 8, 15) == 0 && (op != OP_CALL_REL32 || fl.is_rel_call);
-  rbp_slot_ok = !(rbp_pushed && !rbp_popped && !fl.rbp_pop_m) || fl.new_rsp <= -8;
+    || !fl.in_ep
+      && bitAnd(fl.new_rsp + STACK_SLOT_BYTES, STACK_ALIGN_MASK) == 0
+      && (op != OP_CALL_REL32 || fl.is_rel_call);
+  rbp_slot_ok = !(rbp_pushed && !rbp_popped && !fl.rbp_pop_m) || fl.new_rsp <= -STACK_SLOT_BYTES;
   post_pushed = rbp_pushed || fl.push_rbp;
   post_set = rbp_set || fl.rbp_init;
   post_popped = rbp_popped || fl.rbp_pop_m;
@@ -240,10 +266,42 @@ verify_branch_targets(ds: DecodedStream, rel_set: Map(int, int), entry_ok: Map(i
     inst = ds.insts[k] else #outOfBounds -> empty_i;
     op = inst.op;
     npc = gi(ds.next_pcs, k, 0);
-    is_rel = (rel_set.get(npc - 4) else #notFound -> 0) != 0;
+    is_rel = (rel_set.get(npc - IMM32_BYTES) else #notFound -> 0) != 0;
     is_intra = op == OP_JCC_REL32 || op == OP_JMP_REL32 && !is_rel;
     if is_intra && (entry_ok.get(npc + inst.disp) else #notFound -> 0) == 0 {
       ok' = false;
     };
   }.ok
 }
+
+/// Returns `true` iff [m] is a stack-frame `MOP_LOAD` violating saved-`rbp`/return-address bounds.
+///
+/// ## Params
+/// - [op]: Decoded `X64Inst.op`.
+/// - [m]: Lowered micro-operation.
+/// - [local_f]: Active local stack-frame byte size.
+///
+/// ## Returns
+/// `true` iff [m] reads outside valid local/incoming frame bounds.
+is_bad_frame_load(op: int, m: MOp, local_f: int) -> bool = m.kind == MOP_LOAD
+  && (m.src1 == REG_RBP
+    && (m.disp < -local_f || m.disp > -STACK_SLOT_BYTES && m.disp < FRAME_INCOMING_ARG_OFF)
+    || m.src1 == REG_RSP
+      && op != OP_POP_R
+      && (m.disp < 0 || m.disp + STACK_SLOT_BYTES > local_f && m.disp < local_f + FRAME_INCOMING_ARG_OFF));
+
+/// Returns `true` iff [m] is a stack-frame `MOP_STORE` violating saved-`rbp`/slot-alignment bounds.
+///
+/// ## Params
+/// - [op]: Decoded `X64Inst.op`.
+/// - [m]: Lowered micro-operation.
+/// - [local_f]: Active local stack-frame byte size.
+///
+/// ## Returns
+/// `true` iff [m] writes outside valid aligned local frame bounds.
+is_bad_frame_store(op: int, m: MOp, local_f: int) -> bool = m.kind == MOP_STORE
+  && (m.src1 == REG_RBP
+    && (m.disp > -STACK_SLOT_BYTES || m.disp < -local_f || bitAnd(m.disp, STACK_SLOT_ALIGN_MASK) != 0)
+    || m.src1 == REG_RSP
+      && op != OP_PUSH_R
+      && (m.disp < 0 || bitAnd(m.disp, STACK_SLOT_ALIGN_MASK) != 0 || m.disp + STACK_SLOT_BYTES > local_f));

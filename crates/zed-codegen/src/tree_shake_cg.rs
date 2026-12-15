@@ -87,7 +87,8 @@ pub(crate) fn compute_func_stack_guards_and_leaves(
     let mut guarded = vec![false; n];
     for (fid, fdef) in zir.funcs.iter_enumerated() {
         if rest_funcs.contains(&fid) {
-            guarded[fid.index()] = true;
+            guarded[fid.index()] =
+                region_calls.is_none_or(|rc| rc.get(fdef.body.index()).copied().unwrap_or(true));
         } else if let Some(tp) = tail_plans[fid.index()].as_ref() {
             guarded[fid.index()] =
                 region_has_non_tail_calls_inner(zir, None, fdef.body, tp, Some(&is_leaf));

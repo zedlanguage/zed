@@ -30,6 +30,17 @@ import stage1_driver.ir_build.{
 
 import stage1_driver.ir_build_ext.{irb_param_ty};
 
+import stage1_driver.rc_lower.{
+  emit_alloc_words_rc,
+  emit_box_pair_for_ty,
+  emit_load_tagged_pair,
+  emit_load_typed_word,
+  emit_mark_tagged_ty,
+  emit_mark_word_ty,
+};
+
+import stage1_driver.rc_meta.{s1_types_rc_flags};
+
 import stage1_driver.lower_frames.{AggVal, Emit, LowerVal, ext_pool_intern};
 
 import stage1_driver.s1_types.{
@@ -142,6 +153,21 @@ emit_alloc_words(fn_cnt: int, em: Emit, words: [int]) -> (Emit, int) {
   (Emit(b: b_done, exts: em1.exts), ptr)
 }
 
+/// Converts any [LowerVal] into a single 64-bit SSA word with exact Perceus RC metadata using [mod_env].
+box_val_to_word_env(mod_env: ModuleEnv, em: Emit, lv: LowerVal) -> (Emit, int) | CompileErr = match lv {
+  #tagged(tv, pv, ty) -> emit_box_pair_for_ty(mod_env, em, tv, pv, ty),
+  #agg(ag) -> {
+    n = ag.slots.len;
+    if n == 0 {
+      (b1, z) = irb_const_i64(em.b, 0);
+      (Emit(b: b1, exts: em.exts), z)
+    } else if n == 1 && match ag.ty { #struct(_) -> true, _ -> false } { (em, gi(ag.slots, 0, 0)) } else {
+      emit_alloc_words_rc(mod_env.fns.len, em, ag.slots, s1_types_rc_flags(mod_env, ag.slot_types))
+    }
+  },
+  _ -> box_val_to_word(mod_env.fns.len, em, lv),
+};
+
 /// Converts any [LowerVal] into a single 64-bit SSA word vreg for storage in arrays, maps, tuples, boxed
 /// structs, or tagged atom payloads.
 box_val_to_word(fn_cnt: int, em: Emit, lv: LowerVal) -> (Emit, int) | CompileErr = match lv {
@@ -170,8 +196,7 @@ unbox_word_to_val(mod_env: ModuleEnv, em: Emit, wv: int, ty: S1Type) -> (
   Emit,
   LowerVal,
 ) = if s1_type_is_tagged(ty) {
-  (b1, tv) = irb_load_i64(em.b, wv, 0);
-  (b2, pv) = irb_load_i64(b1, wv, 8);
+  (b2, tv, pv) = emit_load_tagged_pair(mod_env, em.b, wv, ty);
   (Emit(b: b2, exts: em.exts), #tagged(tv, pv, ty))
 } else {
   match ty {
@@ -235,28 +260,24 @@ local find_union_tuple_target(aliases: Map(Utf8String, S1Type), wt: S1Type, n: i
 }
 
 /// Promotes one tuple element word [wk] of type [gt] into target tagged union [wt], including nested tuples.
-local promote_tuple_slot_to_tagged(
-  aliases: Map(Utf8String, S1Type),
-  fn_cnt: int,
-  em: Emit,
-  wk: int,
-  gt: S1Type,
-  wt: S1Type,
-) -> (Emit, int) {
+local promote_tuple_slot_to_tagged(mod_env: ModuleEnv, em: Emit, wk: int, gt: S1Type, wt: S1Type) -> (
+  Emit,
+  int,
+) {
   (em0, pay_w) = match gt {
     #tuple(inner_gt) -> {
-      iwt = find_union_tuple_target(aliases, wt, inner_gt.len);
+      iwt = find_union_tuple_target(mod_env.aliases, wt, inner_gt.len);
       if iwt.len > 0 && tuple_needs_elem_promo(inner_gt, iwt) {
         reb = loop j {
           initial .cur = em;
           initial .ws: [int] = [];
           while j < iwt.len;
-          (b1, sw) = irb_load_i64(cur.b, wk, j * 8);
           sgt = inner_gt[j] else #outOfBounds -> #any;
           swt = iwt[j] else #outOfBounds -> #any;
+          (b1, sw) = emit_load_typed_word(mod_env, cur.b, wk, j * 8, sgt);
           if s1_type_is_tagged(swt) && !s1_type_is_tagged(sgt) {
             (b2, z) = irb_const_i64(b1, 0);
-            (em1, pw) = emit_rt_call(fn_cnt, Emit(b: b2, exts: cur.exts), "s1_box_pair", [z, sw]);
+            (em1, pw) = emit_box_pair_for_ty(mod_env, Emit(b: b2, exts: cur.exts), z, sw, swt);
             cur' = em1;
             ws' = ws.push(pw);
           } else {
@@ -264,23 +285,18 @@ local promote_tuple_slot_to_tagged(
             ws' = ws.push(sw);
           };
         };
-        emit_alloc_words(fn_cnt, reb.cur, reb.ws)
+        emit_alloc_words_rc(mod_env.fns.len, reb.cur, reb.ws, s1_types_rc_flags(mod_env, iwt))
       } else { (em, wk) }
     },
     _ -> (em, wk),
   };
   (b2, z) = irb_const_i64(em0.b, 0);
-  emit_rt_call(fn_cnt, Emit(b: b2, exts: em0.exts), "s1_box_pair", [z, pay_w])
+  emit_box_pair_for_ty(mod_env, Emit(b: b2, exts: em0.exts), z, pay_w, wt)
 }
 
 /// Promotes any non-tagged element slot `k` of tuple [lv] where `want_ts[k]` is tagged (`T | #none`).
-local coerce_tuple_elems(
-  aliases: Map(Utf8String, S1Type),
-  fn_cnt: int,
-  em: Emit,
-  lv: LowerVal,
-  want_ts: [S1Type],
-) -> (Emit, LowerVal) | CompileErr = match lv {
+local coerce_tuple_elems(mod_env: ModuleEnv, em: Emit, lv: LowerVal, want_ts: [S1Type]) -> (Emit, LowerVal)
+  | CompileErr = match lv {
   #boxed(ptr, ty) -> {
     got_ts: [S1Type] = match ty { #tuple(ts) -> ts, _ -> [] };
     if !tuple_needs_elem_promo(got_ts, want_ts) { (em, #boxed(ptr, #tuple(want_ts))) } else {
@@ -288,11 +304,11 @@ local coerce_tuple_elems(
         initial .cur = em;
         initial .ws: [int] = [];
         while k < want_ts.len;
-        (b1, wk) = irb_load_i64(cur.b, ptr, k * 8);
         gt = got_ts[k] else #outOfBounds -> #any;
         wt = want_ts[k] else #outOfBounds -> #any;
+        (b1, wk) = emit_load_typed_word(mod_env, cur.b, ptr, k * 8, gt);
         if s1_type_is_tagged(wt) && !s1_type_is_tagged(gt) {
-          (em1, pw) = promote_tuple_slot_to_tagged(aliases, fn_cnt, Emit(b: b1, exts: cur.exts), wk, gt, wt);
+          (em1, pw) = promote_tuple_slot_to_tagged(mod_env, Emit(b: b1, exts: cur.exts), wk, gt, wt);
           cur' = em1;
           ws' = ws.push(pw);
         } else {
@@ -300,7 +316,7 @@ local coerce_tuple_elems(
           ws' = ws.push(wk);
         };
       };
-      (em2, np) = emit_alloc_words(fn_cnt, reb.cur, reb.ws);
+      (em2, np) = emit_alloc_words_rc(mod_env.fns.len, reb.cur, reb.ws, s1_types_rc_flags(mod_env, want_ts));
       (em2, #boxed(np, #tuple(want_ts)))
     }
   },
@@ -313,30 +329,25 @@ local coerce_tuple_elems(
       gt = ag.slot_types[k] else #outOfBounds -> #int;
       wt = want_ts[k] else #outOfBounds -> #any;
       if s1_type_is_tagged(wt) && !s1_type_is_tagged(gt) {
-        (em1, pw) = promote_tuple_slot_to_tagged(aliases, fn_cnt, cur, wk, gt, wt);
+        (em1, pw) = promote_tuple_slot_to_tagged(mod_env, cur, wk, gt, wt);
         cur' = em1;
         ws' = ws.push(pw);
       } else {
         ws' = ws.push(wk);
       };
     };
-    (em2, np) = emit_alloc_words(fn_cnt, reb.cur, reb.ws);
+    (em2, np) = emit_alloc_words_rc(mod_env.fns.len, reb.cur, reb.ws, s1_types_rc_flags(mod_env, want_ts));
     (em2, #boxed(np, #tuple(want_ts)))
   },
   _ -> (em, lv),
 };
 
 /// Promotes tuple element slots inside [lv] before tagging [lv] into union [want_ty].
-local coerce_tuple_before_tag(
-  aliases: Map(Utf8String, S1Type),
-  fn_cnt: int,
-  em: Emit,
-  lv: LowerVal,
-  want_ty: S1Type,
-) -> (Emit, LowerVal) | CompileErr = match val_type_of(lv) {
+local coerce_tuple_before_tag(mod_env: ModuleEnv, em: Emit, lv: LowerVal, want_ty: S1Type) -> (Emit, LowerVal)
+  | CompileErr = match val_type_of(lv) {
   #tuple(gt) -> {
-    wt = find_union_tuple_target(aliases, want_ty, gt.len);
-    if wt.len > 0 && tuple_needs_elem_promo(gt, wt) { coerce_tuple_elems(aliases, fn_cnt, em, lv, wt) } else {
+    wt = find_union_tuple_target(mod_env.aliases, want_ty, gt.len);
+    if wt.len > 0 && tuple_needs_elem_promo(gt, wt) { coerce_tuple_elems(mod_env, em, lv, wt) } else {
       (em, lv)
     }
   },
@@ -345,17 +356,12 @@ local coerce_tuple_before_tag(
 
 /// Validates [lv] against expected [want_ty] and refines polymorphic empty containers (`[]`, `Map()`,
 /// `Set()`) or boxes scalar aggregates when [want_ty] expects `#boxed` / `#tagged`.
-coerce_val_to_type(
-  aliases: Map(Utf8String, S1Type),
-  fn_cnt: int,
-  em: Emit,
-  lv: LowerVal,
-  want_ty: S1Type,
-) -> (Emit, LowerVal) | CompileErr {
+coerce_val_to_type(mod_env: ModuleEnv, em: Emit, lv: LowerVal, want_ty: S1Type) -> (Emit, LowerVal)
+  | CompileErr {
   got_ty = val_type_of(lv);
   both_union = match got_ty { #union(_) -> true, _ -> false }
     && match want_ty { #union(_) -> true, _ -> false };
-  if !both_union && !s1_assignable_env(aliases, got_ty, want_ty) {
+  if !both_union && !s1_assignable_env(mod_env.aliases, got_ty, want_ty) {
     err_check(
       "type mismatch: expected `"
         ++ s1_type_describe(want_ty)
@@ -364,9 +370,9 @@ coerce_val_to_type(
         ++ "`",
     )
   } else if s1_type_is_tagged(want_ty) {
-    match coerce_tuple_before_tag(aliases, fn_cnt, em, lv, want_ty) {
+    match coerce_tuple_before_tag(mod_env, em, lv, want_ty) {
       #err(e) -> #err(e),
-      (em0, lv0) -> match promote_to_tagged_box(fn_cnt, em0, lv0) {
+      (em0, lv0) -> match promote_to_tagged_box(mod_env.fns.len, em0, lv0) {
         #err(e) -> #err(e),
         (em1, tv, pv, _t) -> (em1, #tagged(tv, pv, want_ty)),
       },
@@ -376,62 +382,30 @@ coerce_val_to_type(
       #array(we) -> match lv { #arr(p, _ge, sl) -> (em, #arr(p, we, sl)), _ -> (em, lv) },
       #map(_, _) -> match lv { #val(p, _) -> (em, #val(p, want_ty)), _ -> (em, lv) },
       #set(_) -> match lv { #val(p, _) -> (em, #val(p, want_ty)), _ -> (em, lv) },
-      #tuple(ts) -> coerce_tuple_elems(aliases, fn_cnt, em, lv, ts),
+      #tuple(ts) -> coerce_tuple_elems(mod_env, em, lv, ts),
       _ -> (em, lv),
     }
   }
 }
 
 /// Validates [lv] against [want_ty] and boxes it into one 64-bit SSA word in one step.
-coerce_and_box_word(
-  aliases: Map(Utf8String, S1Type),
-  fn_cnt: int,
-  em: Emit,
-  lv: LowerVal,
-  want_ty: S1Type,
-) -> (Emit, int) | CompileErr = match coerce_val_to_type(aliases, fn_cnt, em, lv, want_ty) {
+coerce_and_box_word(mod_env: ModuleEnv, em: Emit, lv: LowerVal, want_ty: S1Type) -> (Emit, int)
+  | CompileErr = match coerce_val_to_type(mod_env, em, lv, want_ty) {
   #err(e) -> #err(e),
-  (em1, cv) -> box_val_to_word(fn_cnt, em1, cv),
+  (em1, cv) -> box_val_to_word_env(mod_env, em1, cv),
 };
 
-/// Unwraps inner boxed tagged union `(inner_tv, inner_pv)` on a `tv == 0` hit when reading a tagged value
-/// from `[T]` or `Map(K, V)`, preserving `(tv, pv)` (`#outOfBounds` / `#notFound`) on miss.
-unwrap_tagged_container_hit(em: Emit, tv: int, pv: int, val_ty: S1Type, miss_atom: Utf8String) -> (
-  Emit,
-  LowerVal,
-) {
-  (b0, z) = irb_const_i64(em.b, 0);
-  (b1, is_hit) = irb_emit(b0, IR_CMP, TY_I64, tv, z, CC_E, 0, 0);
-  hit_blk = b1.block_start.len;
-  (b2, br_i) = irb_emit_br_placeholder(b1, is_hit, hit_blk);
-  (b3, _hb) = irb_open_block(b2);
-  (b4, itv) = irb_load_i64(b3, pv, 0);
-  (b5, ipv) = irb_load_i64(b4, pv, 8);
-  (b6, j_hit) = irb_emit_jmp_placeholder(b5);
-  miss_blk = b6.block_start.len;
-  b7 = irb_patch_br_else(b6, br_i, miss_blk);
-  (b8, _mb) = irb_open_block(b7);
-  (b9, j_miss) = irb_emit_jmp_placeholder(b8);
-  (b10, jblk) = irb_open_block(b9);
-  (b11, p_tv) = irb_block_param(b10);
-  (b12, p_pv) = irb_block_param(b11);
-  b13 = irb_patch_jmp_phi(
-    irb_patch_jmp_phi(b12, j_hit, jblk, [p_tv, p_pv], [itv, ipv]),
-    j_miss,
-    jblk,
-    [p_tv, p_pv],
-    [tv, pv],
-  );
-  (Emit(b: b13, exts: em.exts), #tagged(p_tv, p_pv, s1_union_merge(val_ty, #atom(miss_atom))))
-}
-
 /// Allocates one single-slot incoming `IR_PARAM` (`TY_F64` for `#f64`, `TY_I64` otherwise) and wraps it.
-local emit_single_param_slot(b: IrBuilder, pidx: int, psec: int, pty: S1Type, wipes: [int]) -> (
-  IrBuilder,
-  LowerVal,
-  [int],
-) {
-  (b1, pv) = match pty { #f64 -> irb_param_ty(b, pidx, TY_F64, psec), _ -> irb_param(b, pidx, psec) };
+local emit_single_param_slot(
+  mod_env: ModuleEnv,
+  b: IrBuilder,
+  pidx: int,
+  psec: int,
+  pty: S1Type,
+  wipes: [int],
+) -> (IrBuilder, LowerVal, [int]) {
+  (b0, pv) = match pty { #f64 -> irb_param_ty(b, pidx, TY_F64, psec), _ -> irb_param(b, pidx, psec) };
+  b1 = emit_mark_word_ty(mod_env, b0, pv, pty);
   w2 = if psec != 0 then wipes.push(pv) else wipes;
   lv = match pty {
     #tuple(ts) -> if ts.len == 0 then #val(pv, #unit) else #boxed(pv, pty),
@@ -457,7 +431,7 @@ emit_fn_params_box(mod_env: ModuleEnv, sig: FnSig) -> (IrBuilder, Map(Utf8String
     if s1_type_is_tagged(pty) {
       (b1, tv) = irb_param(b, pidx, psec);
       (b2, pv) = irb_param(b1, pidx + 1, psec);
-      b' = b2;
+      b' = emit_mark_tagged_ty(mod_env, b2, tv, pv, pty);
       env' = env.set(pname, #tagged(tv, pv, pty));
       wipes' = if psec != 0 then wipes.push(tv).push(pv) else wipes;
       pidx' = pidx + 2;
@@ -471,7 +445,7 @@ emit_fn_params_box(mod_env: ModuleEnv, sig: FnSig) -> (IrBuilder, Map(Utf8String
       };
       match sc_sl {
         #none -> {
-          (b1, lv, w2) = emit_single_param_slot(b, pidx, psec, pty, wipes);
+          (b1, lv, w2) = emit_single_param_slot(mod_env, b, pidx, psec, pty, wipes);
           b' = b1;
           env' = env.set(pname, lv);
           wipes' = w2;

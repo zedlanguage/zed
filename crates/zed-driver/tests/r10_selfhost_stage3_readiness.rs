@@ -7,9 +7,7 @@
 //! 2. 4-way differential parity (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF
 //!    < 1 MB`, `live_objects() == 0`) on Wave O5-A indirect-operand superopt liveness guards
 //!    (`x64_full` `x64_lower_add3` + `decode(encode)` roundtrip and 3-field struct allocation).
-//! 3. Live hermetic `Stage1 -> Stage2 == Stage3` bit-identical self-compilation + `Stage2` CLI
-//!    subcommand verification (`--version`, `targets`, `check --deny-warnings --dot-assign`,
-//!    `fmt --check`, and fail-closed drift/usage/syntax negative controls).
+//! 3. Live hermetic `Stage1 -> Stage2 == Stage3` self-compilation, zero-GC Perceus RC, & CLI.
 
 #![forbid(unsafe_code)]
 
@@ -199,6 +197,11 @@ fn r10_stage3_modified_modules_hygiene() -> Res<()> {
         "zed/backend/x64_full/lower.zed",
         "zed/backend/arm64_full/superopt_peephole.zed",
         "zed/selfhost/stage1_driver/main.zed",
+        "zed/selfhost/stage1_driver/rc_lower.zed",
+        "zed/selfhost/stage1_driver/rc_meta.zed",
+        "zed/selfhost/stage1_driver/rc_pass.zed",
+        "zed/selfhost/stage1_driver/rc_pass_emit.zed",
+        "zed/selfhost/stage1_driver/rc_pass_live.zed",
     ] {
         check_zed_hygiene(rel)?;
     }
@@ -322,11 +325,7 @@ main() -> int {
     Ok(())
 }
 
-/// Live hermetic `Stage1 -> Stage2 == Stage3` self-compilation and `Stage2` CLI readiness test.
-/// Verifies `Stage2` itself executes `--version`, `targets`, `check --deny-warnings --dot-assign`,
-/// `fmt --check` (both pass and fail-closed drift negative control), invalid-subcommand negative
-/// control, and compiles `Stage3` bit-identically (`SHA256(Stage2.o) == SHA256(Stage3.o)` and
-/// `SHA256(Stage2) == SHA256(Stage3)`).
+/// Live hermetic `Stage1 -> Stage2 == Stage3` fixpoint, `ZED_S1_VERIFY_LIVE_ZERO=1`, & CLI checks.
 #[test]
 fn r10_stage3_live_bootstrap_and_cli_readiness() -> Res<()> {
     let s1 = ensure_native_stage1_exe(Stage1Config::ReleaseLld)?;
@@ -346,26 +345,26 @@ fn r10_stage3_live_bootstrap_and_cli_readiness() -> Res<()> {
     link_stage_cli_exe(&work.0, "stage2", &s2_o, &s2_exe, true)?;
 
     // Stage 2 CLI checks (zero Rust compiler invoked):
-    let ver = Command::new(&s2_exe).arg("--version").output()?;
+    let ver = Command::new(&s2_exe)
+        .env("ZED_S1_VERIFY_LIVE_ZERO", "1")
+        .arg("--version")
+        .output()?;
     assert!(ver.status.success());
     assert!(String::from_utf8(ver.stdout)?.contains("zed-stage1 0.1.0"));
 
     let tgts = Command::new(&s2_exe).arg("targets").output()?;
     assert!(tgts.status.success());
     let tgts_out = String::from_utf8(tgts.stdout)?;
-    for t in [
-        "x86_64-linux",
-        "aarch64-linux",
-        "x86_64-macos",
-        "aarch64-macos",
-        "x86_64-windows",
-        "aarch64-windows",
-        "wasm32-wasi",
-    ] {
+    let expected_tgts = concat!(
+        "x86_64-linux aarch64-linux x86_64-macos aarch64-macos ",
+        "x86_64-windows aarch64-windows wasm32-wasi"
+    );
+    for t in expected_tgts.split(' ') {
         assert!(tgts_out.contains(t), "stage2 targets missing `{t}`");
     }
 
     let chk = Command::new(&s2_exe)
+        .env("ZED_S1_VERIFY_LIVE_ZERO", "1")
         .args(["check", "--deny-warnings", "--dot-assign"])
         .arg(ws_a.path().join("stage1_driver/main.zed"))
         .output()?;
@@ -408,13 +407,25 @@ fn r10_stage3_live_bootstrap_and_cli_readiness() -> Res<()> {
     // Hermetic Stage 2 -> Stage 3 bit-identical fixpoint:
     let s3_o = work.0.join("stage3.o");
     let s3_exe = work.0.join("stage3");
-    run_hermetic_emit(
-        "r10_s2_to_s3",
-        &s2_exe,
-        ws_b.path(),
-        &ws_b.path().join("stage1_driver/main.zed"),
-        &s3_o,
-    )?;
+    let s3_run = Command::new(&s2_exe)
+        .current_dir(ws_b.path())
+        .env_clear()
+        .envs([
+            ("PATH", "/nonexistent"),
+            ("SOURCE_DATE_EPOCH", "0"),
+            ("ZED_S1_VERIFY_LIVE_ZERO", "1"),
+        ])
+        .args([
+            "emit-obj",
+            &ws_b.path().join("stage1_driver/main.zed").to_string_lossy(),
+            &s3_o.to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        s3_run.status.success(),
+        "[r10_s2_to_s3] failed: {}",
+        String::from_utf8_lossy(&s3_run.stderr)
+    );
     link_stage_cli_exe(&work.0, "stage3", &s3_o, &s3_exe, true)?;
 
     let s2_o_sha = sha256_hex(&s2_o)?;
@@ -424,5 +435,65 @@ fn r10_stage3_live_bootstrap_and_cli_readiness() -> Res<()> {
     assert_ne!(s1.sha256, s2_sha, "Stage1 must differ from Stage2");
     assert_eq!(s2_o_sha, s3_o_sha, "Stage2.o != Stage3.o");
     assert_eq!(s2_sha, s3_sha, "Stage2 != Stage3");
+    Ok(())
+}
+
+/// Verifies `rt_shim.c` has zero GC / `setjmp`, compiles with `-std=c99 -O2 -Wall -Wextra -Werror`,
+/// exits `0` on balanced drop, and exits `86` on a leak when `ZED_S1_VERIFY_LIVE_ZERO=1`.
+#[test]
+fn r10_stage3_rt_shim_zero_gc_perceus_rc() -> Res<()> {
+    let shim = repo_root().join("zed/selfhost/stage1_driver/rt_shim.c");
+    let src = fs::read_to_string(&shim)?;
+    for bad in [
+        "s1_gc_collect",
+        "setjmp",
+        "S1GcBlk",
+        "S1GcLarge",
+        "g_stack_hi",
+    ] {
+        assert!(!src.contains(bad), "rt_shim.c still contains `{bad}`");
+    }
+    for req in [
+        "s1_rc_dup",
+        "s1_rc_drop",
+        "s1_rc_live_objects",
+        "s1_box_set",
+        "S1_RC_IMMORTAL",
+        "ZED_S1_VERIFY_LIVE_ZERO",
+    ] {
+        assert!(src.contains(req), "rt_shim.c missing `{req}`");
+    }
+    let tmp = TempDir::new("rt_shim_rc")?;
+    let (drv, bin) = (tmp.0.join("drv.c"), tmp.0.join("rc_neg"));
+    let drv_c = concat!(
+        "extern long long s1_box_alloc(long long,long long);extern void s1_rc_drop(long long);\n",
+        "int main(int c,char**v){(void)v;long long p=s1_box_alloc(2,0);if(c==1)s1_rc_drop(p);return 0;}\n"
+    );
+    fs::write(&drv, drv_c)?;
+    let cc = Command::new("cc")
+        .args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .args([&shim, &drv])
+        .arg("-o")
+        .arg(&bin)
+        .output()?;
+    assert!(
+        cc.status.success(),
+        "cc failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    assert!(
+        Command::new(&bin)
+            .env("ZED_S1_VERIFY_LIVE_ZERO", "1")
+            .status()?
+            .success()
+    );
+    assert_eq!(
+        Command::new(&bin)
+            .env("ZED_S1_VERIFY_LIVE_ZERO", "1")
+            .arg("leak")
+            .status()?
+            .code(),
+        Some(86)
+    );
     Ok(())
 }

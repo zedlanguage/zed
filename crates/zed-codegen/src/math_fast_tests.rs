@@ -440,6 +440,12 @@ fn math_fast_classifies_cody_waite_trig_and_lowers_all_arg_reprs()
         sp,
     )?;
     let (_, f32_c) = b.emit_const(caller_reg, ConstVal::F32(CanonF32::new(1.5)), f32_f, sp)?;
+    let (_, z2) = b.emit_const(
+        caller_reg,
+        ConstVal::F64(CanonF64::new(2.0)),
+        f64_f.clone(),
+        sp,
+    )?;
     let (_, r1) = b.emit_apply(
         caller_reg,
         ApplyTarget::Direct(sin_fid),
@@ -480,6 +486,20 @@ fn math_fast_classifies_cody_waite_trig_and_lowers_all_arg_reprs()
         Some(FastMathOp::Cos)
     );
     assert_eq!(classify_prelude_math_func(&zir, caller_fid), None);
+    assert_eq!(
+        classify_prelude_trig_cw_call(&zir, cw_h, z0),
+        Some(FastMathOp::Sin)
+    );
+    assert_eq!(
+        classify_prelude_trig_cw_call(&zir, cw_h, z1),
+        Some(FastMathOp::Cos)
+    );
+    assert_eq!(classify_prelude_trig_cw_call(&zir, cw_h, f32_c), None);
+    assert_eq!(classify_prelude_trig_cw_call(&zir, cw_h, caller_p[0]), None);
+    assert_eq!(classify_prelude_trig_cw_call(&zir, cw_h, r1[0]), None);
+    assert_eq!(classify_prelude_trig_cw_call(&zir, cw_h, z2), None);
+    assert_eq!(classify_prelude_trig_cw_call(&zir, sin_fid, z0), None);
+    assert_eq!(classify_prelude_trig_cw_call(&zir, FuncId(999), z0), None);
 
     let rc = plan_module_rc(&zir)?;
     let clifs = inspect_module_codegen(

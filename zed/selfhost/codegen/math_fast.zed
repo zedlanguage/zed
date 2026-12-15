@@ -191,3 +191,38 @@ classify_prelude_math_func(zir: ZirModule, fid: FuncId) -> FastMathOp | #none = 
     },
   },
 };
+
+/// Classifies a direct 2-arg call to prelude `alg_trig_cw(x, mode)` after `inline_small` inlined `sin`/`cos`.
+///
+/// Mirrors `crates/zed-codegen/src/math_fast.rs::classify_prelude_trig_cw_call`.
+classify_prelude_trig_cw_call(zir: ZirModule, fid: FuncId, mode_bits: int) -> FastMathOp | #none {
+  b = (x: f64) -> canon_f64_new(x).bits;
+  kind = if mode_bits == b(0.0) { #fastSin } else if mode_bits == b(1.0) { #fastCos } else { #none };
+  match kind {
+    #none -> #none,
+    k -> match zir.funcs[fid] {
+      #outOfBounds -> #none,
+      f -> match zir.regions[f.body] {
+        #outOfBounds -> #none,
+        reg -> if reg.params.len != 2 || reg.results.len != 1 { #none } else {
+          p0_ok = match zir_edge_fact(zir, reg.params[0] else #outOfBounds -> -1) {
+            #some(ef) -> match ef.ty { #f64 -> true, #f32 -> true, _ -> false },
+            #none -> false,
+          };
+          r0_ok = match zir_edge_fact(zir, reg.results[0] else #outOfBounds -> -1) {
+            #some(ef) -> match ef.ty { #f64 -> true, #f32 -> true, _ -> false },
+            #none -> false,
+          };
+          if !p0_ok || !r0_ok { #none } else {
+            match scan_func_shape(zir, fid) {
+              #none -> #none,
+              scan -> if has_int(scan.consts, b(1.5707963109016418))
+                && has_int(scan.consts, b(1.5893254712295857e-8))
+                && has_int(scan.consts, b(6.123233932053594e-17)) { k } else { #none },
+            }
+          }
+        },
+      },
+    },
+  }
+}

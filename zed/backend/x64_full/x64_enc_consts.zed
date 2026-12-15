@@ -1,0 +1,472 @@
+//! Shared x86-64 hardware encoding, prefix, opcode, and ModRM/SIB/VEX/EVEX constants for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Centralizes hardware wire bytes and bitfield masks/shifts so encoders and
+//! decoders contain zero bare magic numbers while preserving compile-time constant folding in hot loops.
+
+// --- 1. Byte, Bitwidth, & Signed/Unsigned Range Bounds ---
+
+/// Low 8-bit byte mask (`0xFF`).
+BYTE_MASK = 255;
+
+/// Unsigned byte radix (`2^8 = 256`).
+BYTE_RADIX = 256;
+
+/// Signed 8-bit sign-bit threshold (`0x80 = 128`).
+BYTE_SIGN_BIT = 128;
+
+/// Minimum signed 8-bit displacement/immediate (`-128`).
+I8_MIN = -128;
+
+/// Maximum signed 8-bit displacement/immediate (`127`).
+I8_MAX = 127;
+
+/// Minimum signed 32-bit immediate/displacement (`-2^31`).
+I32_MIN = -2147483648;
+
+/// Maximum signed 32-bit immediate/displacement (`2^31 - 1`).
+I32_MAX = 2147483647;
+
+/// Maximum unsigned 32-bit immediate (`2^32 - 1`).
+U32_MAX = 4294967295;
+
+/// Unsigned 32-bit radix (`2^32`).
+U32_RADIX = 4294967296;
+
+/// Maximum signed 64-bit integer (`2^63 - 1`).
+I64_MAX = 9223372036854775807;
+
+/// Bit shift for byte 1 (`8`).
+SHIFT_BYTE1 = 8;
+
+/// Bit shift for byte 2 (`16`).
+SHIFT_BYTE2 = 16;
+
+/// Bit shift for byte 3 (`24`).
+SHIFT_BYTE3 = 24;
+
+/// Bit shift for high 32-bit half (`32`).
+SHIFT_WORD32 = 32;
+
+/// 64-bit shift count mask (`0..=63`).
+SHIFT_MASK_64 = 63;
+
+/// Byte width of a 32-bit immediate/displacement (`4`).
+IMM32_BYTES = 4;
+
+/// Byte width of a 64-bit immediate/word (`8`).
+IMM64_BYTES = 8;
+
+// --- 2. Register Bitfields & Condition-Code Bounds ---
+
+/// Low 3-bit register field mask (`0x07`).
+REG_LOW3_MASK = 7;
+
+/// Bit shift separating high REX/VEX register bit (`bit 3`) from low 3 bits (`3`).
+REG_HI_SHIFT = 3;
+
+/// Multiplier for high REX/VEX register bit (`8`).
+REG_HI_STEP = 8;
+
+/// Low 4-bit register/condition-code mask (`0x0F`).
+REG4_MASK = 15;
+
+/// Maximum x86-64 condition code index (`0..=15`).
+CC_MAX = 15;
+
+/// First GPR requiring explicit REX prefix for 8-bit low byte (`spl=4`, `bpl=5`, `sil=6`, `dil=7`).
+REG_SPL_FIRST = 4;
+
+// --- 3. REX, ModRM, SIB, VEX, & EVEX Bitfield Constants ---
+
+/// Base REX prefix byte (`0x40`).
+REX_BASE = 64;
+
+/// Maximum REX prefix byte (`0x4F`).
+REX_MAX = 79;
+
+/// Canonical `REX.W` prefix byte (`0x48`).
+REX_W_BYTE = 72;
+
+/// REX.W bit weight (`8`).
+REX_W_BIT = 8;
+
+/// REX.R bit weight (`4`).
+REX_R_BIT = 4;
+
+/// REX.X bit weight (`2`).
+REX_X_BIT = 2;
+
+/// REX.B bit weight (`1`).
+REX_B_BIT = 1;
+
+/// REX.W bit shift (`3`).
+REX_W_SHIFT = 3;
+
+/// REX.R bit shift (`2`).
+REX_R_SHIFT = 2;
+
+/// ModRM `mod = 00` (no displacement, `0x00`).
+MODRM_MOD_DISP0 = 0;
+
+/// ModRM `mod = 01` (8-bit displacement, `0x40`).
+MODRM_MOD_DISP8 = 64;
+
+/// ModRM `mod = 10` (32-bit displacement, `0x80`).
+MODRM_MOD_DISP32 = 128;
+
+/// ModRM `mod = 11` (register-register, `0xC0`).
+MODRM_MOD_REG = 192;
+
+/// ModRM `mod` field shift (`6`).
+MODRM_MOD_SHIFT = 6;
+
+/// ModRM `mod == 3` (`11b`, register-direct mode).
+MODRM_MOD_REG_VAL = 3;
+
+/// ModRM `reg` field shift (`3`).
+MODRM_REG_SHIFT = 3;
+
+/// ModRM `reg` field multiplier (`8`).
+MODRM_REG_STEP = 8;
+
+/// ModRM `rm == 4` indicating SIB byte follows (`rsp`/`r12`).
+MODRM_RM_SIB = 4;
+
+/// ModRM `rm == 5` indicating `[rip + disp32]` when `mod == 0` (`rbp`/`r13`).
+MODRM_RM_RIP = 5;
+
+/// SIB scale field shift (`6`).
+SIB_SCALE_SHIFT = 6;
+
+/// SIB scale multiplier (`64`).
+SIB_SCALE_STEP = 64;
+
+/// Maximum valid SIB scale exponent (`0..=3`, representing `*1..*8`).
+SIB_SCALE_MAX = 3;
+
+/// SIB `index == 4` indicating no index register (`rsp` slot).
+SIB_INDEX_NONE = 4;
+
+/// Canonical SIB byte for `[rsp + disp]` / `[r12 + disp]` with no index (`0x24 = 36`).
+SIB_NO_INDEX_RSP = 36;
+
+/// Legacy operand-size override prefix (`0x66`).
+PFX_66 = 102;
+
+/// Legacy `REPNE` / scalar `f64` prefix (`0xF2`).
+PFX_F2 = 242;
+
+/// Legacy `REPE` / bitmanip prefix (`0xF3`).
+PFX_F3 = 243;
+
+/// Two-byte opcode escape prefix (`0x0F`).
+ESC_0F = 15;
+
+/// Three-byte opcode escape `0F 38` (`0x38`).
+ESC_0F38 = 56;
+
+/// Three-byte opcode escape `0F 3A` (`0x3A`).
+ESC_0F3A = 58;
+
+/// 2-byte VEX prefix lead byte (`0xC5`).
+VEX2_BYTE = 197;
+
+/// 3-byte VEX prefix lead byte (`0xC4`).
+VEX3_BYTE = 196;
+
+/// 4-byte EVEX prefix lead byte (`0x62`).
+EVEX_BYTE = 98;
+
+/// VEX/EVEX `map` 5-bit mask (`0x1F = 31`).
+VEX_MAP_MASK = 31;
+
+/// VEX/EVEX `map` selector for `0F` (`1`).
+VEX_MAP_0F = 1;
+
+/// VEX/EVEX `map` selector for `0F 38` (`2`).
+VEX_MAP_0F38 = 2;
+
+/// VEX/EVEX `map` selector for `0F 3A` (`3`).
+VEX_MAP_0F3A = 3;
+
+/// VEX/EVEX `pp` 2-bit mask (`3`).
+VEX_PP_MASK = 3;
+
+/// VEX/EVEX `pp` encoding for no prefix (`0`).
+VEX_PP_NONE = 0;
+
+/// VEX/EVEX `pp` encoding for `0x66` (`1`).
+VEX_PP_66 = 1;
+
+/// VEX/EVEX `pp` encoding for `0xF2` (`3`).
+VEX_PP_F2 = 3;
+
+/// VEX/EVEX `R` / `W` / `z` bit shift (`7`).
+VEX_BIT7_SHIFT = 7;
+
+/// VEX/EVEX bit 7 weight (`128`).
+VEX_BIT7 = 128;
+
+/// VEX/EVEX bit 6 (`X` / fixed `1`) weight (`64`).
+VEX_BIT6 = 64;
+
+/// VEX/EVEX bit 5 (`B` / `LL`) weight (`32`).
+VEX_BIT5 = 32;
+
+/// VEX/EVEX `X` bit shift (`6`), `B`/`LL` shift (`5`), `R'` shift (`4`), `vvvv`/`z0` shift (`3`), `L` shift
+/// (`2`).
+VEX_X_SHIFT = 6;
+
+/// VEX/EVEX `B` / `LL` bit shift (`5`).
+EVEX_LL_SHIFT = 5;
+
+/// EVEX `P0` `R'` bit shift (`4`).
+EVEX_RP_SHIFT = 4;
+
+/// VEX/EVEX `vvvv` / `z0` bit shift (`3`).
+VEX_VVVV_SHIFT = 3;
+
+/// VEX `L` / EVEX `P1` fixed-1 bit shift (`2`).
+VEX_L_SHIFT = 2;
+
+/// EVEX `P0` fixed `R' = 1` bit (`16`, bit 4).
+EVEX_RPRIME_BIT = 16;
+
+/// EVEX `P1` fixed bit 2 (`4`).
+EVEX_P1_FIXED_BIT = 4;
+
+/// EVEX `P2` fixed `V' = 1` bit (`8`, bit 3).
+EVEX_VPRIME_BIT = 8;
+
+/// EVEX `P2` mask covering `b` (bit 4) and `V'` (bit 3) (`24 = 0x18`).
+EVEX_P2_VP_B_MASK = 24;
+
+/// EVEX `LL = 2` for 512-bit ZMM vectors.
+EVEX_LL_512 = 2;
+
+/// EVEX reserved `LL = 3` encoding.
+EVEX_LL_RESERVED = 3;
+
+/// EVEX `P0` `mm` 2-bit mask (`3`).
+EVEX_MM_MASK = 3;
+
+// --- 4. Primary, `0F`, SSE2, BMI, VEX, & EVEX Hardware Opcode Bytes ---
+
+/// Primary opcode `add r/m64, r64` (`0x01`).
+X64_OPC_ADD_RR = 1;
+
+/// Primary opcode `or r/m64, r64` (`0x09`).
+X64_OPC_OR_RR = 9;
+
+/// Primary opcode `and r/m64, r64` (`0x21`).
+X64_OPC_AND_RR = 33;
+
+/// Primary opcode `sub r/m64, r64` (`0x29`).
+X64_OPC_SUB_RR = 41;
+
+/// Primary opcode `xor r/m64, r64` (`0x31`).
+X64_OPC_XOR_RR = 49;
+
+/// Primary opcode `cmp r/m64, r64` (`0x39`).
+X64_OPC_CMP_RR = 57;
+
+/// Primary opcode base `push r64` (`0x50 + rd`).
+X64_OPC_PUSH_BASE = 80;
+
+/// Primary opcode base `pop r64` (`0x58 + rd`).
+X64_OPC_POP_BASE = 88;
+
+/// Primary opcode max `pop r64` (`0x5F`).
+X64_OPC_POP_MAX = 95;
+
+/// Primary opcode base `jcc rel8` (`0x70 + cc`).
+X64_OPC_JCC_REL8_BASE = 112;
+
+/// Primary opcode `alu r/m64, imm32` (`0x81`).
+X64_OPC_ALU_RI32 = 129;
+
+/// Primary opcode `alu r/m64, imm8` (`0x83`).
+X64_OPC_ALU_RI8 = 131;
+
+/// Primary opcode `test r/m64, r64` (`0x85`).
+X64_OPC_TEST_RR = 133;
+
+/// Primary opcode `mov r/m64, r64` (`0x89`).
+X64_OPC_MOV_MR = 137;
+
+/// Primary opcode `mov r64, r/m64` (`0x8B`).
+X64_OPC_MOV_RM = 139;
+
+/// Primary opcode `lea r64, m` (`0x8D`).
+X64_OPC_LEA = 141;
+
+/// Primary opcode `nop` (`0x90`).
+X64_OPC_NOP = 144;
+
+/// Primary opcode `cqo` (`0x99` following `REX.W`).
+X64_OPC_CQO = 153;
+
+/// Primary opcode base `movabs r64, imm64` / `mov eax, imm32` (`0xB8 + rd`).
+X64_OPC_MOVABS_BASE = 184;
+
+/// Primary opcode max `movabs r64, imm64` (`0xBF`).
+X64_OPC_MOVABS_MAX = 191;
+
+/// Primary opcode `shift r/m64, imm8` (`0xC1`).
+X64_OPC_SHIFT_RI8 = 193;
+
+/// Primary opcode `ret` (`0xC3`).
+X64_OPC_RET = 195;
+
+/// Primary opcode `mov r/m64, imm32` (`0xC7`).
+X64_OPC_MOV_MI32 = 199;
+
+/// Primary opcode `shift r/m64, cl` (`0xD3`).
+X64_OPC_SHIFT_CL = 211;
+
+/// Primary opcode `call rel32` (`0xE8`).
+X64_OPC_CALL_REL32 = 232;
+
+/// Primary opcode `jmp rel32` (`0xE9`).
+X64_OPC_JMP_REL32 = 233;
+
+/// Primary opcode `jmp rel8` (`0xEB`).
+X64_OPC_JMP_REL8 = 235;
+
+/// Primary opcode Group 3 (`neg` /3, `idiv` /7, `0xF7`).
+X64_OPC_GRP3 = 247;
+
+/// Primary opcode Group 5 (`call r/m64` /2, `jmp r/m64` /4, `0xFF`).
+X64_OPC_GRP5 = 255;
+
+/// `0F` second byte `ud2` (`0x0B`).
+X64_0F_UD2 = 11;
+
+/// `0F` second byte base `cmovcc` (`0x40 + cc`).
+X64_0F_CMOVCC_BASE = 64;
+
+/// `0F` second byte max `cmovcc` (`0x4F`).
+X64_0F_CMOVCC_MAX = 79;
+
+/// `0F` second byte base `jcc rel32` (`0x80 + cc`).
+X64_0F_JCC_REL32_BASE = 128;
+
+/// `0F` second byte max `jcc rel32` (`0x8F`).
+X64_0F_JCC_REL32_MAX = 143;
+
+/// `0F` second byte base `setcc` (`0x90 + cc`).
+X64_0F_SETCC_BASE = 144;
+
+/// `0F` second byte max `setcc` (`0x9F`).
+X64_0F_SETCC_MAX = 159;
+
+/// `0F` second byte `imul r64, r/m64` (`0xAF`).
+X64_0F_IMUL_RR = 175;
+
+/// `0F` second byte `movzx r64, r/m8` (`0xB6`).
+X64_0F_MOVZX_R8 = 182;
+
+/// `F3 0F` second byte `popcnt` (`0xB8`).
+X64_0F_POPCNT = 184;
+
+/// `F3 0F` second byte `tzcnt` (`0xBC`).
+X64_0F_TZCNT = 188;
+
+/// `F3 0F` second byte `lzcnt` (`0xBD`).
+X64_0F_LZCNT = 189;
+
+/// SSE2 `movsd xmm, xmm/m64` (`0x10`).
+X64_SSE_MOVSD_LOAD = 16;
+
+/// SSE2 `movsd m64, xmm` (`0x11`).
+X64_SSE_MOVSD_STORE = 17;
+
+/// SSE2 `cvtsi2sd` (`0x2A`).
+X64_SSE_CVTSI2SD = 42;
+
+/// SSE2 `cvttsd2si` (`0x2C`).
+X64_SSE_CVTTSD2SI = 44;
+
+/// SSE2 `ucomisd` (`0x2E`).
+X64_SSE_UCOMISD = 46;
+
+/// SSE2 `sqrtsd` (`0x51`).
+X64_SSE_SQRTSD = 81;
+
+/// SSE2/AVX `xorpd`/`vxorpd` (`0x57`).
+X64_SSE_XORPD = 87;
+
+/// SSE2 `addsd` (`0x58`).
+X64_SSE_ADDSD = 88;
+
+/// SSE2 `mulsd` (`0x59`).
+X64_SSE_MULSD = 89;
+
+/// SSE2 `subsd` (`0x5C`).
+X64_SSE_SUBSD = 92;
+
+/// SSE2 `divsd` (`0x5E`).
+X64_SSE_DIVSD = 94;
+
+/// SSE2 `movq xmm, r64` (`0x6E`).
+X64_SSE_MOVQ_TO_XMM = 110;
+
+/// SSE2 `movq r64, xmm` (`0x7E`).
+X64_SSE_MOVQ_FROM_XMM = 126;
+
+/// `66 0F 3A` `pclmulqdq` (`0x44`).
+X64_3A_PCLMULQDQ = 68;
+
+/// `66 0F 38` `pshufb` (`0x00`).
+X64_38_PSHUFB = 0;
+
+/// VEX `0F 38` `vfmadd213sd` (`0xA9`).
+X64_VEX_VFMADD213SD = 169;
+
+/// EVEX `0F 3A` `vgf2p8affineqb` (`0xCE`).
+X64_EVEX_VGF2P8AFFINEQB = 206;
+
+/// EVEX `0F 38` `vpermb` (`0x8D`).
+X64_EVEX_VPERMB = 141;
+
+/// EVEX `0F 38` `vpdpbusd` (`0x50`).
+X64_EVEX_VPDPBUSD = 80;
+
+/// BMI1 `andn` (`0xF2`).
+X64_BMI_OPC_ANDN = 242;
+
+/// BMI1 `blsi`/`blsr`/`blsmsk` group opcode (`0xF3`).
+X64_BMI_OPC_GRP = 243;
+
+/// BMI2 `bzhi` (`0xF5`).
+X64_BMI_OPC_BZHI = 245;
+
+/// BMI2 `rorx` (`0xF0`).
+X64_BMI_OPC_RORX = 240;
+
+// --- 5. ModRM `/r` Opcode Extension Digits ---
+
+/// ModRM `/0` (`add`, `mov imm32`).
+MODRM_EXT_ADD = 0;
+
+/// ModRM `/1` (`blsr`).
+MODRM_EXT_BLSR = 1;
+
+/// ModRM `/2` (`call r/m64`, `blsmsk`).
+MODRM_EXT_CALL = 2;
+
+/// ModRM `/3` (`neg`, `blsi`).
+MODRM_EXT_NEG = 3;
+
+/// ModRM `/4` (`and`, `shl`, `jmp r/m64`).
+MODRM_EXT_AND_SHL = 4;
+
+/// ModRM `/5` (`sub`, `shr`).
+MODRM_EXT_SUB_SHR = 5;
+
+/// ModRM `/6` (`xor`).
+MODRM_EXT_XOR = 6;
+
+/// ModRM `/7` (`cmp`, `idiv`, `sar`).
+MODRM_EXT_CMP_SAR = 7;

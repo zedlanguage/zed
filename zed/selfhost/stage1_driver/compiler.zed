@@ -40,7 +40,7 @@ import stage1_driver.types.{CheckSummary, CompileErr, FnSig, empty_fn_sig, err_b
 local struct DrainOut { ir_m: Map(int, IrFunc), exts: ExtPool, rd: RodataPool }
 
 /// Result of emitting function-ref wrapper thunks keeping `IrFunc` map and `ExtPool` separated.
-local struct ThunksOut { ir_m: Map(int, IrFunc), exts: ExtPool }
+local struct ThunksOut { ir_m: Map(int, IrFunc), exts: ExtPool, rd: RodataPool }
 
 /// Drains all queued [PendingClosure]s iteratively (including nested closures) into [ir0].
 local drain_pending_closures(
@@ -94,10 +94,12 @@ local emit_all_fnref_thunks(
   fnrefs: [FnRefPlan],
   ir0: Map(int, IrFunc),
   exts0: ExtPool,
+  rd0: RodataPool,
 ) -> ThunksOut | CompileErr {
   st = loop k {
     initial .ir_m = ir0;
     initial .exts = exts0;
+    initial .rd = rd0;
     initial .err: CompileErr | #none = #none;
     while k < fnrefs.len && match err { #none -> true, _ -> false };
     fp = fnrefs[k] else #outOfBounds -> FnRefPlan(orig_fidx: -1, sym_idx: -1);
@@ -106,18 +108,19 @@ local emit_all_fnref_thunks(
       #outOfBounds -> {
         err' = err_backend("missing unit for function-ref thunk");
       },
-      unit -> match emit_fnref_thunk_ir(unit.scope, orig_sig, exts) {
+      unit -> match emit_fnref_thunk_ir(unit.scope, orig_sig, exts, rd) {
         #err(e) -> {
           err' = #err(e);
         },
         th -> {
           ir_m' = ir_m.set(fp.sym_idx, th.irf);
           exts' = th.exts;
+          rd' = th.rd;
         },
       },
     };
   };
-  match st.err { #err(e) -> #err(e), #none -> ThunksOut(ir_m: st.ir_m, exts: st.exts) }
+  match st.err { #err(e) -> #err(e), #none -> ThunksOut(ir_m: st.ir_m, exts: st.exts, rd: st.rd) }
 }
 
 /// Lowers every user function, lifted closure, and function-reference thunk across all modules in [ws0].
@@ -158,12 +161,12 @@ local lower_workspace_fns(ws0: WorkspaceEnv) -> ([FnSig], [IrFunc], ExtPool, Rod
     #err(e) -> #err(e),
     #none -> match drain_pending_closures(ws, st.ir_by_sym, st.queue, st.exts, st.rd) {
       #err(e) -> #err(e),
-      dr -> match emit_all_fnref_thunks(ws, plan.fnrefs, dr.ir_m, dr.exts) {
+      dr -> match emit_all_fnref_thunks(ws, plan.fnrefs, dr.ir_m, dr.exts, dr.rd) {
         #err(e) -> #err(e),
         tk -> {
           ir_f = tk.ir_m;
           ex_f = tk.exts;
-          rd_c = dr.rd;
+          rd_c = tk.rd;
           stub = emit_empty_stub_ir();
           ordered = loop k {
             initial .out: [IrFunc] = [];

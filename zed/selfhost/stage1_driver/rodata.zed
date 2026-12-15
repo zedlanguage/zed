@@ -1,9 +1,10 @@
 //! Deduplicated `.rodata` string literal pool and Zed string-literal escape decoder for
 //! `zed/selfhost/stage1_driver/`.
 //!
-//! Pure module (`PortCaps = []`). Encodes each unique UTF-8 string literal in exact `S1Str` layout
-//! (`[u64 byte_len, utf8_bytes..., 0]` padded to 8-byte alignment) so `IR_RODATA_ADDR` yields a ready-to-use
-//! `S1Str*` pointer with zero runtime allocation.
+//! Pure module (`PortCaps = []`). Encodes each unique UTF-8 string literal with a 16-byte immortal `S1RcHdr`
+//! prefix (`rc = UINT64_MAX, meta = S1_KIND_STR`) directly before `S1Str`
+//! (`[u64 byte_len, utf8_bytes..., 0]`) so `IR_RODATA_ADDR` yields a ready-to-use immortal `S1Str*` with zero
+//! allocation.
 
 import bytes_util.{align_pad, push_u64, push_zeros};
 
@@ -175,9 +176,10 @@ rodata_intern_str(pool: RodataPool, decoded: Utf8String) -> (RodataPool, int) = 
   #notFound -> {
     pad0 = align_pad(pool.bytes.len, 8);
     b0 = push_zeros(pool.bytes, pad0);
-    off = b0.len;
+    b_hdr = push_u64(push_u64(b0, -1), 0);
+    off = b_hdr.len;
     blen = decoded.byte_len;
-    b1 = push_u64(b0, blen);
+    b1 = push_u64(b_hdr, blen);
     b2 = loop i {
       initial .cur = b1;
       while i < blen;
@@ -203,3 +205,24 @@ rodata_intern_str_lit(pool: RodataPool, raw: Utf8String) -> (RodataPool, int) = 
   pool,
   decode_str_lit(raw),
 );
+
+/// Appends an 8-byte-aligned array of 64-bit words [words] into [pool] (used for big-box RC bitmaps and
+/// mixed-union RC tag lists), returning `(updated_pool, rodata_byte_offset)`.
+///
+/// ## Params
+/// - [pool]: Active [RodataPool].
+/// - [words]: Ordered 64-bit integer words to emit in little-endian layout.
+///
+/// ## Returns
+/// Pair `(updated_pool, offset)` where `offset` is 8-byte aligned in `pool.bytes`.
+rodata_intern_u64s(pool: RodataPool, words: [int]) -> (RodataPool, int) {
+  pad0 = align_pad(pool.bytes.len, 8);
+  b0 = push_zeros(pool.bytes, pad0);
+  off = b0.len;
+  b1 = loop i {
+    initial .cur = b0;
+    while i < words.len;
+    cur' = push_u64(cur, words[i] else #outOfBounds -> 0);
+  }.cur;
+  (RodataPool(bytes: b1, str_offs: pool.str_offs), off)
+}

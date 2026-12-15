@@ -78,7 +78,7 @@ import phi_moves.{resolve_parallel_moves};
 
 import regalloc.{RegAllocResult};
 
-local A64_IMM16_MASK: int = 65535;
+local A64_IMM16_MASK = 65535;
 
 /// Encodes [inst] and appends the 32-bit machine word to [ws].
 emit_w(ws: [int], inst: ArmInst) -> [int] = ws.push(encode_inst(inst));

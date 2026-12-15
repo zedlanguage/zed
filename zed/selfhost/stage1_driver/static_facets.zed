@@ -110,15 +110,87 @@ local eval_opt_int_expr(arena: AstArena, it: StringInterner, opt: ExprId | #none
   eid -> eval_static_int_expr(arena, it, eid),
 };
 
-/// Extracts [StaticTypeMeta] from type expression [tid] and validates static range invariants (`lo <= hi`).
-///
-/// ## Params
-/// - [arena]: Parsed module `AstArena`.
-/// - [it]: Module `StringInterner`.
-/// - [tid]: Surface `TypeId` to inspect.
-///
-/// ## Returns
-/// Extracted [StaticTypeMeta] or fail-closed [CompileErr] (`E_INVALID_RANGE`).
+/// Applies a range bound `(low, high, kind)` onto [meta], rejecting empty integer ranges (`E_INVALID_RANGE`).
+local apply_range_bound_meta(
+  arena: AstArena,
+  it: StringInterner,
+  meta: StaticTypeMeta,
+  low: ExprId | #none,
+  high: ExprId | #none,
+  incl: bool,
+) -> StaticTypeMeta | CompileErr {
+  (lok, lo_v) = eval_opt_int_expr(arena, it, low);
+  (hok, hi_v) = eval_opt_int_expr(arena, it, high);
+  if lok && !hok {
+    meta with { has_range = true, range_lo = lo_v, range_hi = 9223372036854775807, range_incl = true }
+  } else if !lok || !hok { meta } else if if incl then lo_v > hi_v else lo_v >= hi_v {
+    err_check("E_INVALID_RANGE: empty integer range bound")
+  } else { meta with { has_range = true, range_lo = lo_v, range_hi = hi_v, range_incl = incl } }
+}
+
+/// Applies bracket refinement clauses for [tid] onto [base_meta].
+local apply_bracket_refines_meta(
+  arena: AstArena,
+  it: StringInterner,
+  tid: TypeId,
+  base_meta: StaticTypeMeta,
+) -> StaticTypeMeta | CompileErr = match arena_type_bracket_refines(arena, tid) {
+  #none -> base_meta,
+  grps -> {
+    st = loop gi_idx {
+      initial .meta = base_meta;
+      initial .err: CompileErr | #none = #none;
+      while gi_idx < grps.len && match err { #none -> true, _ -> false };
+      (nm, ne) = match grps[gi_idx] {
+        #outOfBounds -> (meta, err),
+        items -> {
+          ist = loop ii {
+            initial .m2 = meta;
+            initial .e2: CompileErr | #none = #none;
+            while ii < items.len && match e2 { #none -> true, _ -> false };
+            (nm2, ne2) = match items[ii] {
+              #outOfBounds -> (m2, e2),
+              #range(br) -> match apply_range_bound_meta(
+                arena,
+                it,
+                m2,
+                br.low,
+                br.high,
+                match br.kind { #below -> false, _ -> true },
+              ) {
+                #err(e) -> (m2, #err(e)),
+                m3 -> (m3, e2),
+              },
+              #measure(bm) -> match bm.constraint {
+                #range(mr) -> {
+                  (lok, lo_v) = eval_opt_int_expr(arena, it, mr.low);
+                  (hok, hi_v) = eval_opt_int_expr(arena, it, mr.high);
+                  if lok && hok {
+                    incl = match mr.kind { #below -> false, _ -> true };
+                    (
+                      m2 with { has_len_range = true, range_lo = lo_v, range_hi = hi_v, range_incl = incl },
+                      e2,
+                    )
+                  } else { (m2, e2) }
+                },
+                _ -> (m2, e2),
+              },
+              _ -> (m2, e2),
+            };
+            m2' = nm2;
+            e2' = ne2;
+          };
+          (ist.m2, ist.e2)
+        },
+      };
+      meta' = nm;
+      err' = ne;
+    };
+    match st.err { #err(e) -> #err(e), #none -> st.meta }
+  },
+};
+
+/// Extracts static facets (`taint`, `unit`, range bounds, `where`) from type [tid].
 extract_type_meta(arena: AstArena, it: StringInterner, tid: TypeId) -> StaticTypeMeta | CompileErr {
   has_w = match arena_type_where_refines(arena, tid) { #none -> false, _ -> true };
   f_res = match arena_type_facets(arena, tid) {
@@ -163,97 +235,15 @@ extract_type_meta(arena: AstArena, it: StringInterner, tid: TypeId) -> StaticTyp
     has_len_range: false,
   );
   match arena_ty(arena, tid) {
-    #range(tr) -> {
-      (lok, lo_v) = eval_opt_int_expr(arena, it, tr.low);
-      (hok, hi_v) = eval_opt_int_expr(arena, it, tr.high);
-      if lok && !hok {
-        base_meta with {
-          has_range = true,
-          range_lo = lo_v,
-          range_hi = 9223372036854775807,
-          range_incl = true,
-        }
-      } else if !lok || !hok { base_meta } else {
-        incl = match tr.kind { #below -> false, _ -> true };
-        empty_r = if incl then lo_v > hi_v else lo_v >= hi_v;
-        if empty_r { err_check("E_INVALID_RANGE: empty integer range bound") } else {
-          base_meta with { has_range = true, range_lo = lo_v, range_hi = hi_v, range_incl = incl }
-        }
-      }
-    },
-    _ -> match arena_type_bracket_refines(arena, tid) {
-      #none -> base_meta,
-      grps -> {
-        st = loop gi_idx {
-          initial .meta = base_meta;
-          initial .err: CompileErr | #none = #none;
-          while gi_idx < grps.len && match err { #none -> true, _ -> false };
-          (nm, ne) = match grps[gi_idx] {
-            #outOfBounds -> (meta, err),
-            items -> {
-              ist = loop ii {
-                initial .m2 = meta;
-                initial .e2: CompileErr | #none = #none;
-                while ii < items.len && match e2 { #none -> true, _ -> false };
-                (nm2, ne2) = match items[ii] {
-                  #outOfBounds -> (m2, e2),
-                  #range(br) -> {
-                    (lok, lo_v) = eval_opt_int_expr(arena, it, br.low);
-                    (hok, hi_v) = eval_opt_int_expr(arena, it, br.high);
-                    if lok && hok {
-                      incl = match br.kind { #below -> false, _ -> true };
-                      empty_r = if incl then lo_v > hi_v else lo_v >= hi_v;
-                      if empty_r { (m2, err_check("E_INVALID_RANGE: empty integer range bound")) } else {
-                        (
-                          m2 with { has_range = true, range_lo = lo_v, range_hi = hi_v, range_incl = incl },
-                          e2,
-                        )
-                      }
-                    } else if lok {
-                      (
-                        m2 with {
-                          has_range = true,
-                          range_lo = lo_v,
-                          range_hi = 9223372036854775807,
-                          range_incl = true,
-                        },
-                        e2,
-                      )
-                    } else { (m2, e2) }
-                  },
-                  #measure(bm) -> match bm.constraint {
-                    #range(mr) -> {
-                      (lok, lo_v) = eval_opt_int_expr(arena, it, mr.low);
-                      (hok, hi_v) = eval_opt_int_expr(arena, it, mr.high);
-                      if lok && hok {
-                        incl = match mr.kind { #below -> false, _ -> true };
-                        (
-                          m2 with {
-                            has_len_range = true,
-                            range_lo = lo_v,
-                            range_hi = hi_v,
-                            range_incl = incl,
-                          },
-                          e2,
-                        )
-                      } else { (m2, e2) }
-                    },
-                    _ -> (m2, e2),
-                  },
-                  _ -> (m2, e2),
-                };
-                m2' = nm2;
-                e2' = ne2;
-              };
-              (ist.m2, ist.e2)
-            },
-          };
-          meta' = nm;
-          err' = ne;
-        };
-        match st.err { #err(e) -> #err(e), #none -> st.meta }
-      },
-    },
+    #range(tr) -> apply_range_bound_meta(
+      arena,
+      it,
+      base_meta,
+      tr.low,
+      tr.high,
+      match tr.kind { #below -> false, _ -> true },
+    ),
+    _ -> apply_bracket_refines_meta(arena, it, tid, base_meta),
   }
 }
 

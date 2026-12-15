@@ -4,6 +4,8 @@
 //! Pure module (`PortCaps = []`). Models multi-block SSA with block parameters (`Gamma` branches, `Theta`
 //! loops, `f64`, multi-function & tail calls, closures, `.rodata` LUTs, and 16-byte `Word`).
 
+import inst.{REG_R8, REG_R9, REG_RCX, REG_RDI, REG_RDX, REG_RSI};
+
 // --- 1. Value Type Tags (`0..=2`) ---
 
 /// 64-bit integer / boolean / address value allocated in a GPR (`0`).
@@ -291,7 +293,15 @@ ir_uses_call_args(op: int) -> bool = ir_is_call(op) || op == IR_TAIL_CALL || op 
 ///
 /// ## Returns
 /// Physical GPR index, or `-1` for stack-passed arguments (`idx >= 6`).
-ra_sysv_gpr_arg(idx: int) -> int = match idx { 0 -> 7, 1 -> 6, 2 -> 2, 3 -> 1, 4 -> 8, 5 -> 9, _ -> -1 };
+ra_sysv_gpr_arg(idx: int) -> int = match idx {
+  0 -> REG_RDI,
+  1 -> REG_RSI,
+  2 -> REG_RDX,
+  3 -> REG_RCX,
+  4 -> REG_R8,
+  5 -> REG_R9,
+  _ -> -1,
+};
 
 /// Register allocation plan and SysV AMD64 stack-frame layout for one `IrFunc`.
 ///

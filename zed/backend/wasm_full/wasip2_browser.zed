@@ -5,6 +5,17 @@
 //! arithmetic expression compiler/evaluator with Euclidean division, overflow guards, recursion-depth cap
 //! `64`, and comment-aware lexer).
 
+import consts.{
+  WASM_EXT_FUNC,
+  WASM_EXT_MEM,
+  WASM_OP_END,
+  WASM_OP_GLOBAL_GET,
+  WASM_OP_I32_CONST,
+  WASM_OP_I64_CONST,
+  WASM_OP_I64_GT_S,
+  WASM_OP_LOCAL_GET,
+};
+
 import leb128.{append_bytes, decode_hex_bytes, push_sleb_unchecked};
 
 import sections.{
@@ -99,7 +110,10 @@ local z0_body_parse_factor() -> [int] {
       ++ "3048200341394a720d01200341306bad2101200042",
   );
   c1 = push_sleb_unchecked(head, 922337203685477580);
-  c2 = push_sleb_unchecked(append_bytes(c1, [85, 32, 0, 66]), 922337203685477580);
+  c2 = push_sleb_unchecked(
+    append_bytes(c1, [WASM_OP_I64_GT_S, WASM_OP_LOCAL_GET, 0, WASM_OP_I64_CONST]),
+    922337203685477580,
+  );
   append_bytes(
     c2,
     decode_hex_bytes("512001420755717204404103240442000f0b2000420a7e20017c2100230241016a24020c000b0b20000b"),
@@ -136,20 +150,38 @@ eval_expr_wasm() -> [int] {
   );
   sec_gl = emit_global_section(6, globs);
   exps_a = append_bytes(
-    append_bytes(encode_export_entry("memory", 2, 0), encode_export_entry("zed_alloc", 0, 0)),
-    append_bytes(encode_export_entry("zed_free", 0, 1), encode_export_entry("zed_handle_count", 0, 2)),
+    append_bytes(
+      encode_export_entry("memory", WASM_EXT_MEM, 0),
+      encode_export_entry("zed_alloc", WASM_EXT_FUNC, 0),
+    ),
+    append_bytes(
+      encode_export_entry("zed_free", WASM_EXT_FUNC, 1),
+      encode_export_entry("zed_handle_count", WASM_EXT_FUNC, 2),
+    ),
   );
   exps_b = append_bytes(
-    append_bytes(encode_export_entry("zed_last_err", 0, 3), encode_export_entry("zed_abi_version", 0, 4)),
-    append_bytes(encode_export_entry("zed_lex_count", 0, 6), encode_export_entry("eval_expr_wasm", 0, 10)),
+    append_bytes(
+      encode_export_entry("zed_last_err", WASM_EXT_FUNC, 3),
+      encode_export_entry("zed_abi_version", WASM_EXT_FUNC, 4),
+    ),
+    append_bytes(
+      encode_export_entry("zed_lex_count", WASM_EXT_FUNC, 6),
+      encode_export_entry("eval_expr_wasm", WASM_EXT_FUNC, 10),
+    ),
   );
   sec_ex = emit_export_section(8, append_bytes(exps_a, exps_b));
   c_a = append_bytes(
     append_bytes(encode_code_body(z0_body_alloc()), encode_code_body(z0_body_free())),
-    append_bytes(encode_code_body([0, 35, 1, 11]), encode_code_body([0, 35, 4, 11])),
+    append_bytes(
+      encode_code_body([0, WASM_OP_GLOBAL_GET, 1, WASM_OP_END]),
+      encode_code_body([0, WASM_OP_GLOBAL_GET, 4, WASM_OP_END]),
+    ),
   );
   c_b = append_bytes(
-    append_bytes(encode_code_body([0, 65, ZED0_ABI_VERSION(), 11]), encode_code_body(z0_body_skip_ws())),
+    append_bytes(
+      encode_code_body([0, WASM_OP_I32_CONST, ZED0_ABI_VERSION(), WASM_OP_END]),
+      encode_code_body(z0_body_skip_ws()),
+    ),
     append_bytes(encode_code_body(z0_body_lex_count()), encode_code_body(z0_body_parse_expr())),
   );
   c_c = append_bytes(
