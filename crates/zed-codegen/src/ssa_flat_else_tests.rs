@@ -430,3 +430,63 @@ fn theta_hoisted_flat_licm_else_get_and_elided_bounds() {
     b.set_region_results(r, &[tout[3]]).expect("r res");
     compile_speed(b, atoms);
 }
+
+#[test]
+fn fused_flat_set_non_heap_param_and_or_range_check_gamma() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut it = Interner::new();
+    let (atoms, oob, sp) = (
+        AtomTable::from_interner(&mut it),
+        it.intern("outOfBounds"),
+        Span::synthetic(),
+    );
+    let arr_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let (idx_f, bool_f) = (bounded(0, 16), EdgeFact::typed(ZirType::Bool));
+    let mut b = ModuleBuilder::new();
+    let (_, r, ps) = b.begin_function(
+        it.intern("f_sr"),
+        &[ParamSpec::new(arr_f.clone()), ParamSpec::new(idx_f)],
+        true,
+        sp,
+    )?;
+    let (_, c0) = b.emit_const(r, ConstVal::Int(Int::from(0)), bounded(0, 0), sp)?;
+    let (_, c10) = b.emit_const(r, ConstVal::Int(Int::from(10)), bounded(10, 10), sp)?;
+    let (_, ct) = b.emit_const(r, ConstVal::Bool(true), bool_f.clone(), sp)?;
+    let (_, lt0) = b.emit_prim(r, PrimOp::Lt, &[ps[1], c0], bool_f.clone(), sp)?;
+    let (br_f, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let (_, gt10) = b.emit_prim(br_f, PrimOp::Gt, &[ps[1], c10], bool_f.clone(), sp)?;
+    b.set_region_results(br_f, &[gt10])?;
+    let (br_t, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(br_t, &[ct])?;
+    b.emit_gamma(r, lt0, &[], &[br_f, br_t], &[bool_f], sp)?;
+    let (eb, _) = b.create_region(RegionKind::ElseBody, &[])?;
+    let (_, sv) = b.emit_prim(
+        eb,
+        PrimOp::ArraySet,
+        &[ps[0], ps[1], c10],
+        arr_f.clone(),
+        sp,
+    )?;
+    b.set_region_results(eb, &[sv])?;
+    let (eh, _) = b.create_region(
+        RegionKind::ElseHandler,
+        &[ParamSpec::new(EdgeFact::default())],
+    )?;
+    let (_, fb) = b.emit_prim(eh, PrimOp::ArrayMake, &[c0], arr_f.clone(), sp)?;
+    b.set_region_results(eh, &[fb])?;
+    let (_, out) = b.emit_else_handle(
+        r,
+        eb,
+        &[ElseArm {
+            atom: oob,
+            handler: eh,
+        }],
+        None,
+        &[],
+        &[arr_f],
+        sp,
+    )?;
+    b.set_region_results(r, &[out[0]])?;
+    compile_speed(b, atoms);
+    Ok(())
+}

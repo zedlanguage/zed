@@ -201,6 +201,28 @@ fn push_compound_children(ast: &AstArena, expr: &Expr, stack: &mut Vec<ExprId>) 
             }
             stack.push(*base);
         }
+        Expr::Without { base, args, .. } => {
+            if let Some(xs) = args {
+                for a in xs {
+                    if let Some(v) = a.value {
+                        stack.push(v);
+                    }
+                }
+            }
+            stack.push(*base);
+        }
+        Expr::ParBool { operands, .. } => stack.extend(operands.iter().copied()),
+        Expr::Annotated { expr, .. } => stack.push(*expr),
+        Expr::Remap(clause) => {
+            if let Some(r) = clause.reducer {
+                stack.push(r);
+            }
+            stack.push(clause.out_val);
+            for k in &clause.out_keys {
+                stack.push(k.expr);
+            }
+            stack.push(clause.source);
+        }
         Expr::For { gens, guard, body } => {
             stack.push(*body);
             if let Some(g) = guard {
@@ -231,7 +253,14 @@ fn push_stmt_children(ast: &AstArena, sid: zed_syntax::ast::StmtId, stack: &mut 
             while let Some(Decl::Annotated { decl, .. }) = ast.decl(cur) {
                 cur = *decl;
             }
-            if let Some(Decl::Expr(e) | Decl::Bind { value: e, .. }) = ast.decl(cur) {
+            if let Some(
+                Decl::Expr(e)
+                | Decl::Bind { value: e, .. }
+                | Decl::Function { body: e, .. }
+                | Decl::Method { body: e, .. }
+                | Decl::IndexedDef { value: e, .. },
+            ) = ast.decl(cur)
+            {
                 stack.push(*e);
             }
         }
