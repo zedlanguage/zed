@@ -347,7 +347,9 @@ function activate(context, vscodeOverride) {
   context.subscriptions.push(
     vs.workspace.onDidOpenTextDocument((doc) => {
       if (doc.languageId === "zed") {
-        getClient(vs).didOpen(doc.uri.toString(), doc.getText());
+        const client = getClient(vs);
+        client.initialize().catch(() => {});
+        client.didOpen(doc.uri.toString(), doc.getText());
         const editor = vs.window.activeTextEditor;
         if (editor && editor.document === doc) {
           activeDagMargin.refreshEditor(editor);

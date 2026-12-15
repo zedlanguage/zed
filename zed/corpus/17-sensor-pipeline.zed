@@ -8,6 +8,8 @@
 // when empty, each holding its readings under their source keys.
 struct Reading { t: int, sensor: Utf8String, v: int }
 
+WINDOW_WIDTH = 10;
+
 // Parses `"t sensor value"`; uses `t = -1` / `v = -1` sentinels to drop malformed lines.
 parse(l: Utf8String) -> Reading {
   w = l.split(" ");
@@ -20,7 +22,7 @@ parse(l: Utf8String) -> Reading {
 
 main(m: MainArgs) {
   rs = m.stdin.map(l -> parse(l)).where(r -> r.t >= 0 && r.v >= 0);
-  wins = rs.window(width: 10, time: r -> r.t);
+  wins = rs.window(width: WINDOW_WIDTH, time: r -> r.t);
   m.stdout <- for w -> win in wins {
     parts = for s -> g in win.group(r -> r.sensor) {
       vs = g.map(r -> r.v);

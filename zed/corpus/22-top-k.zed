@@ -4,6 +4,8 @@
 // wrong entries on a tie, or drops the tie order, prints a different list. Input lines: "name score".
 struct Entry { name: Utf8String, score: int }
 
+TOP_K = 3;
+
 main(m: MainArgs) {
   es = m.stdin.map(
     l -> {
@@ -14,6 +16,6 @@ main(m: MainArgs) {
       )
     },
   ).orderedValues;
-  top = es.sortBy(e -> (-e.score, e.name)).take(3);
+  top = es.sortBy(e -> (-e.score, e.name)).take(TOP_K);
   m.stdout <- for i -> e in top { "${i + 1} ${e.name} ${e.score}" };
 }
