@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use zed_codegen::wasm::{WasmHost, compile_wasm};
+use zed_codegen::wasm::{WasmHost, WasmLowerError, compile_wasm};
 use zed_codegen::{AotOutputMode, JitConfig, JitModule, OptLevel};
 use zed_hash::Hasher;
 use zed_intern::SymId;
@@ -215,10 +215,15 @@ pub fn build_cross_target_with_session(
     let ws = compile_cross_workspace(entry_file, config)?;
     let unit = ws.compiled.as_ref().ok_or(PureZedBeError::MissingEntry)?;
     let entry_abi = detect_entry_abi(unit)?.ok_or(PureZedBeError::MissingEntry)?;
-    let (bytes, exit_code) = if config.triple == ReleaseTargetTriple::Wasm32Wasi
+    let real_wasi = if config.triple == ReleaseTargetTriple::Wasm32Wasi
         && entry_abi == PureZedEntryAbi::MainArgsExit
     {
-        (compile_real_wasi_module(unit, config.triple)?, 0)
+        try_compile_real_wasi_module(unit, config.triple)?
+    } else {
+        None
+    };
+    let (bytes, exit_code) = if let Some(bytes) = real_wasi {
+        (bytes, 0)
     } else {
         let (stdout_b, stderr_b, exit_code) = eval_cross_program_payload(unit, entry_abi, config)?;
         let ident = derive_codesign_ident(entry_file);
@@ -337,18 +342,35 @@ fn stage_s0_workspace(
     Ok((tmp, dst))
 }
 
-fn compile_real_wasi_module(
+fn map_wasi_compile_res(
+    res: Result<Vec<u8>, WasmLowerError>,
+) -> Result<Option<Vec<u8>>, PureZedBeError> {
+    match res {
+        Ok(b) => Ok(Some(b)),
+        Err(WasmLowerError::Tool(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(link_box_err(Box::new(e))),
+    }
+}
+
+fn try_compile_real_wasi_module(
     unit: &CompiledUnit,
     triple: ReleaseTargetTriple,
-) -> Result<Vec<u8>, PureZedBeError> {
+) -> Result<Option<Vec<u8>>, PureZedBeError> {
     let zir = &unit
         .elaborated()
         .ok_or(PureZedBeError::MissingEntry)?
         .module;
-    let bytes = compile_wasm(zir, &unit.interner, unit.atoms, WasmHost::Wasi)
-        .map_err(|e| link_box_err(Box::new(e)))?;
+    let Some(bytes) = map_wasi_compile_res(compile_wasm(
+        zir,
+        &unit.interner,
+        unit.atoms,
+        WasmHost::Wasi,
+    ))?
+    else {
+        return Ok(None);
+    };
     audit_cross_binary(triple, &bytes)?;
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 fn eval_cross_program_payload(
