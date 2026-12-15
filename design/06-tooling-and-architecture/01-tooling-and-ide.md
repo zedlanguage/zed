@@ -46,6 +46,7 @@ The `zedc` driver SHALL expose a deterministic, scriptable command surface whose
 | `zedc abi dump --json` | Emit canonical C ABI metadata (structs, explicit `_pad` offsets, `TypeNamePlan` shape IDs, exported symbols, and `ABI_HASH`) for `--c-library` targets. |
 | `zedc cover` | Perform static reachability analysis, deterministic witness synthesis, and failure-atom exit-site auditing (§1.3). |
 | `zedc ports` | Walk the static call graph and report every port, capability, isolation domain, shortest reachability path, cross-target `linkPlan` host-path leak audit, and structured `scope`/`premises` TCB summary (§1.3). |
+| `zedc trace <file>` | Record a deterministic canonical JSONL execution and port trace (`-o`/`--out`, `--stack-limit`, `--mock-ports`, `--mock-spec`, `--json`, `--dot-assign`) for bit-for-bit verification with `zedc replay --check <trace> <file>`. |
 | `zedc replay` | Re-execute a recorded port trace (and optional live-edit sequence) bit-for-bit against the recorded `--option` set. |
 | `zedc pin` | Lock transitive package digests, `zed.proof` digests, native library closures, and external toolchain digests in `zed.pins`. |
 | `zedc kernel` | Run the Jupyter execution and inspection kernel over ZeroMQ (§1.5). |
