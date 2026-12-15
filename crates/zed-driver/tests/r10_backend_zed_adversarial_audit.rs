@@ -406,10 +406,10 @@ bench_utf8(bs: [int]) -> int = if is_valid_utf8_bytes(bs) then bs.len else 0;
             black_box(res);
         },
     )?;
-    assert_linear_scaling(&rep, BytesExpectation::MustAllocate)?;
+    assert_linear_scaling(&rep, BytesExpectation::ExpectZero)?;
     assert!(
-        rep.bytes_ratio.unwrap_or(99.0) <= 1.5,
-        "expected O(1) heap bytes: {:?}",
+        rep.bytes_ratio.is_none(),
+        "expected 0->0 heap bytes: {:?}",
         rep.bytes_ratio
     );
     Ok(())

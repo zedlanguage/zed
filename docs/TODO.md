@@ -38,12 +38,16 @@ This document is the single consolidated roadmap and backlog for [`ZedPL/zedc`](
 
 ---
 
-## 4. First-Class Bijective Maps (`K <-> V`) & Enum/Wrapper Sweeps
+## 4. First-Class Bijective Maps (`K <-> V`), Total Constant Maps & Repo-Wide Idiomatic Zed Sweep
 
-- [ ] **First-class bijective maps (`K <-> V` with `.inv`):**
-  - Surface syntax, type checking, and static/dynamic collision safety (`#collision` or injectivity witness) for two-way maps supporting forward `m[k]` and inverse `m.inv[v]`.
-  - **Universal PE (`S0`) lowering:** Static bijective maps compile both forward and inverse lookups into zero-heap `.rodata` perfect hashes or dense lookup tables (`0 B` heap, `O(1)` lookup); dynamic bijective maps use a co-indexed Perceus-managed runtime structure.
-- [ ] **Enum & trivial wrapper sweeps:** Audit prelude, `libzed`, and `zed/selfhost/` to remove unnecessary trivial wrapper functions/types (enforcing the anti-wrapper rule) and verify zero-overhead niche unboxing across singleton-payload atom wrappers and algebraic unions.
+- [ ] **First-class bijective maps (`K <-> V` with `.inv`) & total singleton-key constant maps (`K -> V`):**
+  - Surface syntax, type checking, and static/dynamic collision safety (`#collision` or injectivity witness) for two-way maps supporting forward `m[k]` and inverse `m.inv[v]`; overwrite semantics remove any prior colliding `k1 <-> v2` entry cleanly before inserting `k2 <-> v2`.
+  - **Total singleton-key map literals:** Extend `{ #bic -> 0, #orn -> 1, #eon -> 2 }` map display typing (`infer_facet.rs`) to synthesize exact `guarantee = K` (total `K -> V`) whenever all literal keys are statically known exact singletons — matching total bijective maps `{ #bic <-> 0, #orn <-> 1, #eon <-> 2 }` so `A64_LOGIC[#bic]` needs zero `else #notFound` boilerplate.
+  - **Universal PE (`S0`) lowering:** Static maps and bijective maps compile both forward and inverse lookups into zero-heap `.rodata` perfect hashes, dense lookup tables, or folded compile-time immediates (`0 B` heap, `O(1)` lookup); dynamic bijective maps use a co-indexed Perceus-managed runtime structure.
+- [ ] **Repo-wide Idiomatic Zed, Magic-Number, Grouped Constant-Map / BiMap & Anti-Wrapper Sweep (`zedc`, `libzed`, `zed-benchmarks`):**
+  - Eliminate all bare magic numeric constants (`84` files / `1,515` comparisons — starting with `zed/backend/arm64_full/{mop_rules,ct_verify_rules,ct_verify,encode,encode_ext,decode,mop_verify,ir,ir_cfg_verify,lib,lower*}.zed`, `zed/backend/x64_full/*`, `zed/backend/wasm_full/*`, `zed/backend/{abi,link,mop_verify}/*`, `zed/selfhost/opt/egraph/*`, `zed/bootstrap/stage1/*`, `zed/lib/net/tls13/*`, `zed/lib/ml/llama/*`) and all flat `PREFIX_A = 0; PREFIX_B = 1;` integer constant clusters (`57` files / `757` constants) by converting internal discriminants to bare `#atom`s and grouping numeric opcode/register/wire/ABI families into constant maps (`{ #bic -> 0, ... }`) or bijective maps (`{ #add <-> 0, ... }` with `.inv`) plus `IntervalSet` / atom sets instead of long numeric disjunction chains.
+  - Fix any other non-Zed-idiomatic patterns found across `zedc`, `libzed`, and `zed-benchmarks` (removing remaining trivial 1-line wrappers, `RC=2` `.set` fallbacks, manual loops where declarative pipelines/grammars belong, and updating `design/ZED_AUTHORING_PROMPT.md` + `crates/zed-driver/src/skills/*.md` snippets to use total `A64_LOGIC[#bic]` and `K <-> V` once BiMaps land).
+  - Verify zero-overhead niche unboxing across singleton-payload atom wrappers and algebraic unions.
 
 ---
 
