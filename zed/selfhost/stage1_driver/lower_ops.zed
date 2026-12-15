@@ -45,7 +45,7 @@ import stage1_driver.lower_util.{
   pop_val,
 };
 
-import stage1_driver.s1_types.{s1_is_bool_compat, s1_is_int_compat, s1_type_is_tagged};
+import stage1_driver.s1_types.{S1Type, s1_is_bool_compat, s1_is_int_compat, s1_type_is_tagged};
 
 import stage1_driver.types.{CompileErr, err_check, err_lower};
 
