@@ -246,23 +246,33 @@ local rdag_enq_deps(
   (lp.e1, lp.q1)
 }
 
+local RDAG_ERR_INIT_ONCE_MUT = 7;
+
+local rdag_has_bad_io(
+  st0: RdagState,
+  chg_slots: Vec(int),
+  chg_tags: Vec(int),
+  chg_vals: Vec(int),
+) -> int = loop i {
+  initial .bad = 0;
+  while i < chg_slots.len && bad == 0;
+  si = rdag_slot_find(st0.slots.ids, st0.slots.ht, rdag_gi(chg_slots, i, 0));
+  t_ch = rdag_gi(st0.slot_val_tag, si, 0) != rdag_gi(chg_tags, i, 1);
+  d_ch = rdag_gi(st0.slot_val_data, si, 0) != rdag_gi(chg_vals, i, 0);
+  if si >= 0 && (t_ch || d_ch) && rdag_gi(st0.slots.is_io, si, 0) != 0 {
+    bad' = 1;
+  };
+}.bad;
+
 local rdag_eval_incr(
   st0: RdagState,
   chg_slots: Vec(int),
   chg_tags: Vec(int),
   chg_vals: Vec(int),
 ) -> RdagWaveRes {
-  bad_io = loop i {
-    initial .bad = 0;
-    while i < chg_slots.len && bad == 0;
-    si = rdag_slot_find(st0.slots.ids, st0.slots.ht, rdag_gi(chg_slots, i, 0));
-    t_ch = rdag_gi(st0.slot_val_tag, si, 0) != rdag_gi(chg_tags, i, 1);
-    d_ch = rdag_gi(st0.slot_val_data, si, 0) != rdag_gi(chg_vals, i, 0);
-    if si >= 0 && (t_ch || d_ch) && rdag_gi(st0.slots.is_io, si, 0) != 0 {
-      bad' = 1;
-    };
-  }.bad;
-  if bad_io != 0 { rdag_collect_res(st0, 7, 0, 0, 0, 0, 0, 0, 0) } else {
+  if rdag_has_bad_io(st0, chg_slots, chg_tags, chg_vals) != 0 {
+    rdag_collect_res(st0, RDAG_ERR_INIT_ONCE_MUT, 0, 0, 0, 0, 0, 0, 0)
+  } else {
     wid = st0.wave_id + 1;
     app = loop i {
       initial .st, .sd, .ep = (st0.slot_val_tag, st0.slot_val_data, st0.dirty_epoch);
