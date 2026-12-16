@@ -1,5 +1,6 @@
-//! Tests and negative controls for hint-driven SSA move coalescing (`regalloc_coalesce.zed`). Pure test
-//! module (`PortCaps = []`).
+//! Tests and negative controls for hint-driven SSA move coalescing (`regalloc_coalesce.zed`), loop-depth
+//! spill weighting, rematerialization, and call-boundary splitting (`regalloc_opt.zed`). Pure test module
+//! (`PortCaps = []`).
 
 import consts.{A64_X18, NO_REG, X64_IDIV_CLOBBER_MASK, X64_RAX, X64_RDI, X64_RDX};
 
@@ -7,7 +8,16 @@ import reg_model.{ArchRegModel, OP_CLASS_ALU, arch_reg_model_from_abi};
 
 import regalloc.{RaProgram, verify_ra_result, wimmer_franz_alloc};
 
-import regalloc_coalesce.{RaMoveHints, count_emitted_moves, wimmer_franz_alloc_coalesced};
+import regalloc_coalesce.{
+  RaMoveHints,
+  count_emitted_moves,
+  ra_move_hints_empty,
+  wimmer_franz_alloc_coalesced,
+};
+
+import regalloc_opt.{verify_ra_opt_result, wimmer_franz_alloc_opt};
+
+import regalloc_split.{RaSpillPolicy, spill_weight_for_depth};
 
 import spec.{
   TARGET_AARCH64_LINUX,
@@ -21,6 +31,14 @@ import spec.{
 import util.{fill_i, gi};
 
 local WORKLOAD_VREGS = 10;
+
+local HOT_LOOP_DEPTH = 2;
+
+local PRESSURE_EXTRA = 3;
+
+local CALL_SPLIT_EXTRA = 2;
+
+local MISSING_PHYS = -2;
 
 /// Builds a loop + 4-arg call + return workload for [target_id].
 local loop_call_workload(target_id: int) -> (ArchRegModel, RaProgram, RaMoveHints) | #invalidTarget {
@@ -100,6 +118,189 @@ test_regalloc_move_coalescing_reduces_moves() -> bool {
     };
   }.all_ok
 }
+
+/// Verifies bidirectional coalescing when a phi header (`dst`) starts before its latch value (`src`).
+test_regalloc_phi_backedge_coalescing() -> bool = match abi_spec_for_target(TARGET_X86_64_LINUX) {
+  #invalidTarget -> false,
+  sp -> {
+    m = arch_reg_model_from_abi(sp);
+    prog = RaProgram(
+      num_vregs: 3,
+      start_pos: [0, 2, 10],
+      end_pos: [6, 14, 16],
+      is_vec: [0, 0, 0],
+      fixed_reg: [NO_REG, NO_REG, NO_REG],
+      op_class: [OP_CLASS_ALU, OP_CLASS_ALU, OP_CLASS_ALU],
+      src0_vreg: [NO_REG, NO_REG, NO_REG],
+      src1_vreg: [NO_REG, NO_REG, NO_REG],
+      call_positions: [],
+      clobber_pos: [],
+      clobber_mask: [],
+      out_arg_bytes: 0,
+    );
+    hints = RaMoveHints(copy_dst: [0], copy_src: [2], pref_reg: [NO_REG, NO_REG, NO_REG]);
+    match wimmer_franz_alloc_coalesced(m, prog, hints) {
+      #reservedRegViolation -> false,
+      c -> verify_ra_result(m, prog, c.res)
+        && gi(c.res.vreg_phys, 0, NO_REG) >= 0
+        && gi(c.res.vreg_phys, 0, NO_REG) == gi(c.res.vreg_phys, 2, MISSING_PHYS)
+        && c.coalesced_moves == 1,
+    }
+  },
+};
+
+/// Verifies loop-depth spill weighting protects hot inner-loop intervals over cold outer intervals.
+test_regalloc_loop_depth_spill_weighting() -> bool = match abi_spec_for_target(TARGET_X86_64_LINUX) {
+  #invalidTarget -> false,
+  sp -> {
+    m = arch_reg_model_from_abi(sp);
+    k = m.pool_gpr_regs.len;
+    n = k + PRESSURE_EXTRA;
+    starts = loop i {
+      initial .o: [int] = [];
+      while i < n;
+      o' = o.push(i);
+    }.o;
+    ends = loop i {
+      initial .o: [int] = [];
+      while i < n;
+      o' = o.push(if i < PRESSURE_EXTRA then n + 10 else n + 40 + i);
+    }.o;
+    depths = loop i {
+      initial .o: [int] = [];
+      while i < n;
+      o' = o.push(if i < PRESSURE_EXTRA then 0 else HOT_LOOP_DEPTH);
+    }.o;
+    prog = RaProgram(
+      num_vregs: n,
+      start_pos: starts,
+      end_pos: ends,
+      is_vec: fill_i(n, 0),
+      fixed_reg: fill_i(n, NO_REG),
+      op_class: fill_i(n, OP_CLASS_ALU),
+      src0_vreg: fill_i(n, NO_REG),
+      src1_vreg: fill_i(n, NO_REG),
+      call_positions: [],
+      clobber_pos: [],
+      clobber_mask: [],
+      out_arg_bytes: 0,
+    );
+    policy = RaSpillPolicy(loop_depth: depths, is_remat: fill_i(n, 0), enable_call_split: false);
+    match wimmer_franz_alloc_opt(m, prog, ra_move_hints_empty(n), policy) {
+      #reservedRegViolation -> false,
+      opt -> {
+        hot_in_regs = loop i {
+          initial .ok = true;
+          while i < n && ok;
+          if i >= PRESSURE_EXTRA && gi(opt.res.vreg_phys, i, NO_REG) < 0 {
+            ok' = false;
+          };
+        }.ok;
+        verify_ra_opt_result(m, policy, opt)
+          && hot_in_regs
+          && opt.weighted_spill_cost == PRESSURE_EXTRA * spill_weight_for_depth(0)
+      },
+    }
+  },
+};
+
+/// Verifies rematerializable constants/addresses consume 0 stack spill slots and 0 weighted spill cost.
+test_regalloc_remat_zero_spill_slots() -> bool = match abi_spec_for_target(TARGET_X86_64_LINUX) {
+  #invalidTarget -> false,
+  sp -> {
+    m = arch_reg_model_from_abi(sp);
+    k = m.pool_gpr_regs.len;
+    n = k + PRESSURE_EXTRA;
+    starts = loop i {
+      initial .o: [int] = [];
+      while i < n;
+      o' = o.push(i);
+    }.o;
+    ends = loop i {
+      initial .o: [int] = [];
+      while i < n;
+      o' = o.push(n + 20 + i);
+    }.o;
+    remat_flags = loop i {
+      initial .o: [int] = [];
+      while i < n;
+      o' = o.push(if i < PRESSURE_EXTRA then 1 else 0);
+    }.o;
+    prog = RaProgram(
+      num_vregs: n,
+      start_pos: starts,
+      end_pos: ends,
+      is_vec: fill_i(n, 0),
+      fixed_reg: fill_i(n, NO_REG),
+      op_class: fill_i(n, OP_CLASS_ALU),
+      src0_vreg: fill_i(n, NO_REG),
+      src1_vreg: fill_i(n, NO_REG),
+      call_positions: [],
+      clobber_pos: [],
+      clobber_mask: [],
+      out_arg_bytes: 0,
+    );
+    policy = RaSpillPolicy(loop_depth: fill_i(n, 0), is_remat: remat_flags, enable_call_split: false);
+    match wimmer_franz_alloc_opt(m, prog, ra_move_hints_empty(n), policy) {
+      #reservedRegViolation -> false,
+      opt -> {
+        bad_pol = RaSpillPolicy(loop_depth: fill_i(n, 0), is_remat: fill_i(n, 0), enable_call_split: false);
+        verify_ra_opt_result(m, policy, opt)
+          && !verify_ra_opt_result(m, bad_pol, opt)
+          && opt.remat_count == PRESSURE_EXTRA
+          && opt.res.spill_layout.gpr_spill_count == 0
+          && opt.weighted_spill_cost == 0
+      },
+    }
+  },
+};
+
+/// Verifies call-boundary splitting allocates caller-saved registers when callee-saved regs saturate.
+test_regalloc_call_boundary_splitting() -> bool = match abi_spec_for_target(TARGET_X86_64_LINUX) {
+  #invalidTarget -> false,
+  sp -> {
+    m = arch_reg_model_from_abi(sp);
+    cal_cnt = m.pool_gpr_regs.len - m.pool_gpr_caller_count;
+    n = cal_cnt + CALL_SPLIT_EXTRA;
+    call_p = n + 5;
+    starts = loop i {
+      initial .o: [int] = [];
+      while i < n;
+      o' = o.push(i);
+    }.o;
+    ends = loop i {
+      initial .o: [int] = [];
+      while i < n;
+      o' = o.push(call_p + 10 + i);
+    }.o;
+    prog = RaProgram(
+      num_vregs: n,
+      start_pos: starts,
+      end_pos: ends,
+      is_vec: fill_i(n, 0),
+      fixed_reg: fill_i(n, NO_REG),
+      op_class: fill_i(n, OP_CLASS_ALU),
+      src0_vreg: fill_i(n, NO_REG),
+      src1_vreg: fill_i(n, NO_REG),
+      call_positions: [call_p],
+      clobber_pos: [],
+      clobber_mask: [],
+      out_arg_bytes: 0,
+    );
+    pol_no = RaSpillPolicy(loop_depth: fill_i(n, 0), is_remat: fill_i(n, 0), enable_call_split: false);
+    pol_yes = RaSpillPolicy(loop_depth: fill_i(n, 0), is_remat: fill_i(n, 0), enable_call_split: true);
+    match wimmer_franz_alloc_opt(m, prog, ra_move_hints_empty(n), pol_no) {
+      #reservedRegViolation -> false,
+      unsplit -> match wimmer_franz_alloc_opt(m, prog, ra_move_hints_empty(n), pol_yes) {
+        #reservedRegViolation -> false,
+        split -> verify_ra_opt_result(m, pol_yes, split)
+          && split.split_count == CALL_SPLIT_EXTRA
+          && unsplit.res.spill_layout.gpr_spill_count == CALL_SPLIT_EXTRA
+          && split.res.spill_layout.gpr_spill_count == 0,
+      },
+    }
+  },
+};
 
 /// Verifies reserved x18, call-clobber, and idiv-clobber hints are safely rejected.
 test_regalloc_coalescing_negative_controls() -> bool {

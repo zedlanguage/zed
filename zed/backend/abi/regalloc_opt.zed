@@ -1,0 +1,471 @@
+//! Weighted, Rematerializing, Call-Splitting `O((N + M) log N)` Wimmer–Franz Register Allocator
+//! (`zed/backend/abi/regalloc_opt.zed`).
+//!
+//! Pure module (`PortCaps = []`). Extends `regalloc.zed` and `regalloc_coalesce.zed` with:
+//! - Loop-depth spill weighting (`8^depth` capped at depth `5`) protecting hot inner-loop values;
+//! - Zero-spill-slot constant/address rematerialization (preferred victim, `0 B` stack frame cost);
+//! - `O((N + C) log C)` call-boundary live-range splitting when callee-saved registers saturate;
+//! - Bidirectional SSA move/phi-backedge coalescing and independent `O(N)` result verification.
+
+import consts.{NO_REG, RA_MAX_PHYS_REGS, RA_SLOT_MULT, RA_VID_MULT, STACK_ALIGN_MASK, WORD_ALIGN_MASK};
+
+import reg_model.{
+  ArchRegModel,
+  arch_fixed_clobber_mask,
+  arch_fixed_dst_reg,
+  arch_fixed_src1_reg,
+  arch_gpr_is_allocatable,
+  arch_is_destructive_op,
+  arch_vec_is_allocatable,
+};
+
+import regalloc.{RaProgram, RaResult};
+
+import regalloc_coalesce.{RaMoveHints, count_emitted_moves};
+
+import regalloc_heap.{
+  build_phys_to_slot,
+  compute_spill_layout,
+  iheap_push,
+  range_clobber_mask,
+  range_hits_sorted,
+  spill_slot_offset,
+};
+
+import regalloc_split.{
+  RaSpillPolicy,
+  check_opt_fixed_valid,
+  collect_opt_callee,
+  expire_opt_active,
+  find_opt_free_slot,
+  propagate_hints_bidir,
+  sort_opt_intervals_heap,
+  split_at_call_boundaries,
+  vreg_spill_cost,
+};
+
+import util.{fill_i, gi, mask_has, mask_set, si};
+
+/// Sentinel cost above any valid spill weight (`1 << 20`).
+local RA_INF_COST = 1048576;
+
+/// Optimized register-allocation output with rematerialization, call-splitting, and coalescing metrics.
+struct RaOptResult {
+  res: RaResult,
+  effective_prog: RaProgram,
+  remat_vregs: [int],
+  remat_count: int,
+  split_vregs: [int],
+  split_count: int,
+  weighted_spill_cost: int,
+  total_moves: int,
+  coalesced_moves: int,
+  emitted_moves: int,
+}
+
+local struct OptCfg {
+  model: ArchRegModel,
+  prog: RaProgram,
+  policy: RaSpillPolicy,
+  eff_pref: [int],
+  partner_src: [int],
+  p2s: [int],
+  pool: [int],
+  caller_cnt: int,
+  clob_call: int,
+  scan_vec: bool,
+}
+
+local find_weighted_victim(
+  av: [int],
+  ae: [int],
+  acost: [int],
+  pool_regs: [int],
+  lo: int,
+  hi: int,
+  avoid: int,
+  cur_cost: int,
+  cur_end: int,
+) -> int = loop s {
+  initial .best_s = NO_REG;
+  initial .best_c = cur_cost;
+  initial .best_e = cur_end;
+  while s < hi;
+  if s >= lo && gi(av, s, NO_REG) >= 0 && !mask_has(avoid, gi(pool_regs, s, NO_REG)) {
+    c = gi(acost, s, RA_INF_COST);
+    e = gi(ae, s, NO_REG);
+    if c < best_c || c == best_c && e > best_e {
+      best_s' = s;
+      best_c' = c;
+      best_e' = e;
+    };
+  };
+}.best_s;
+
+local pick_weighted_slot(
+  av: [int],
+  ae: [int],
+  acost: [int],
+  p2s: [int],
+  pool_regs: [int],
+  caller_cnt: int,
+  end_i: int,
+  cur_cost: int,
+  req_reg: int,
+  hint_reg: int,
+  crosses: bool,
+  avoid: int,
+) -> int {
+  if req_reg >= 0 { gi(p2s, req_reg, NO_REG) } else {
+    hslot = if hint_reg >= 0 && !mask_has(avoid, hint_reg) {
+      hs = gi(p2s, hint_reg, NO_REG);
+      if hs >= 0 && gi(av, hs, NO_REG) < 0 && (!crosses || hs >= caller_cnt) then hs else NO_REG
+    } else { NO_REG };
+    f_clr = if hslot >= 0 { hslot } else if !crosses {
+      find_opt_free_slot(av, pool_regs, 0, caller_cnt, avoid)
+    } else { NO_REG };
+    free_sl = if f_clr >= 0 then f_clr else find_opt_free_slot(
+      av,
+      pool_regs,
+      caller_cnt,
+      pool_regs.len,
+      avoid,
+    );
+    if free_sl >= 0 { free_sl } else {
+      v_cal = find_weighted_victim(
+        av,
+        ae,
+        acost,
+        pool_regs,
+        caller_cnt,
+        pool_regs.len,
+        avoid,
+        cur_cost,
+        end_i,
+      );
+      b_cost = if v_cal >= 0 then gi(acost, v_cal, cur_cost) else cur_cost;
+      b_end = if v_cal >= 0 then gi(ae, v_cal, end_i) else end_i;
+      v_clr = if !crosses {
+        find_weighted_victim(av, ae, acost, pool_regs, 0, caller_cnt, avoid, b_cost, b_end)
+      } else { NO_REG };
+      if v_clr >= 0 then v_clr else v_cal
+    }
+  }
+}
+
+local sanitize_hint(model: ArchRegModel, scan_vec: bool, h: int) -> int = if h < 0 {
+  NO_REG
+} else if scan_vec {
+  if arch_vec_is_allocatable(model, h) then h else NO_REG
+} else if arch_gpr_is_allocatable(model, h) { h } else { NO_REG };
+
+local query_opt(cfg: OptCfg, vp: [int], vid: int) -> (int, int, int, bool, int, int, int, int, int) {
+  s_pos = gi(cfg.prog.start_pos, vid, 0);
+  e_pos = gi(cfg.prog.end_pos, vid, s_pos);
+  opc = gi(cfg.prog.op_class, vid, 0);
+  crosses = range_hits_sorted(cfg.prog.call_positions, s_pos, e_pos);
+  efix = gi(cfg.prog.fixed_reg, vid, NO_REG);
+  req = if efix >= 0 then efix else if cfg.scan_vec || crosses then NO_REG else arch_fixed_dst_reg(
+    cfg.model,
+    opc,
+  );
+  clob = if cfg.scan_vec { 0 } else {
+    range_clobber_mask(cfg.prog.clobber_pos, cfg.prog.clobber_mask, s_pos, e_pos)
+  };
+  op_c = if cfg.scan_vec || req >= 0 then 0 else arch_fixed_clobber_mask(cfg.model, opc);
+  avoid = if crosses then bitOr(clob, cfg.clob_call) else bitOr(clob, op_c);
+  ps = gi(cfg.partner_src, vid, NO_REG);
+  ps_r = if ps >= 0 && gi(cfg.prog.end_pos, ps, s_pos) < s_pos then gi(vp, ps, NO_REG) else NO_REG;
+  s0 = gi(cfg.prog.src0_vreg, vid, NO_REG);
+  s0_r = if s0 >= 0 then gi(vp, s0, NO_REG) else NO_REG;
+  s0_e = if s0 >= 0 then gi(cfg.prog.end_pos, s0, NO_REG) else NO_REG;
+  h_copy = sanitize_hint(cfg.model, cfg.scan_vec, ps_r);
+  h_abi = sanitize_hint(cfg.model, cfg.scan_vec, gi(cfg.eff_pref, vid, NO_REG));
+  h_2a = if cfg.model.is_two_address && s0 >= 0 && s0_e <= s_pos {
+    sanitize_hint(cfg.model, cfg.scan_vec, s0_r)
+  } else { NO_REG };
+  hint = if h_copy >= 0 then h_copy else if h_abi >= 0 then h_abi else h_2a;
+  (s_pos, e_pos, opc, crosses, req, avoid, hint, s0_r, if s0 >= 0 && s0_e > s_pos then 1 else 0)
+}
+
+local struct BankState {
+  vp: [int],
+  vs: [int],
+  vr: [int],
+  hd: [int],
+  hl: int,
+  av: [int],
+  ae: [int],
+  acost: [int],
+  su: [int],
+  ac: int,
+  ml: int,
+  sp: int,
+  rm_cnt: int,
+  wcost: int,
+  two_a: int,
+  fix_ok: int,
+}
+
+local record_unassigned(
+  st: BankState,
+  vid: int,
+  cur_c: int,
+  hd1: [int],
+  hl1: int,
+  av1: [int],
+  ae1: [int],
+  ac1: int,
+) -> BankState = if cur_c == 0 {
+  st with { vr = si(st.vr, vid, 1), rm_cnt = st.rm_cnt + 1, hd = hd1, hl = hl1, av = av1, ae = ae1, ac = ac1 }
+} else {
+  st with {
+    vs = si(st.vs, vid, st.sp),
+    sp = st.sp + 1,
+    wcost = st.wcost + cur_c,
+    hd = hd1,
+    hl = hl1,
+    av = av1,
+    ae = ae1,
+    ac = ac1,
+  }
+};
+
+local step_opt_vreg(cfg: OptCfg, st: BankState, vid: int) -> BankState {
+  (s_pos, e_pos, opc, crosses, req, avoid, hint, s0_r, s0_live) = query_opt(cfg, st.vp, vid);
+  cur_c = vreg_spill_cost(cfg.policy, vid);
+  (hd1, hl1, av1, ae1, ac1) = expire_opt_active(st.hd, st.hl, st.av, st.ae, st.ac, s_pos);
+  slot = pick_weighted_slot(
+    av1,
+    ae1,
+    st.acost,
+    cfg.p2s,
+    cfg.pool,
+    cfg.caller_cnt,
+    e_pos,
+    cur_c,
+    req,
+    hint,
+    crosses,
+    avoid,
+  );
+  if slot < 0 { record_unassigned(st, vid, cur_c, hd1, hl1, av1, ae1, ac1) } else {
+    phys = gi(cfg.pool, slot, NO_REG);
+    old_v = gi(av1, slot, NO_REG);
+    (hd2, hl2) = iheap_push(hd1, hl1, (e_pos * RA_VID_MULT + vid) * RA_SLOT_MULT + slot);
+    t2 = if arch_is_destructive_op(cfg.model, opc) && s0_live == 1 && phys != s0_r then 1 else 0;
+    fx = (if req >= 0 && phys == req then 1 else 0)
+      + (if !cfg.scan_vec
+        && arch_fixed_src1_reg(cfg.model, opc) >= 0
+        && gi(cfg.prog.src1_vreg, vid, NO_REG) >= 0 then 1 else 0);
+    if old_v < 0 {
+      nac = ac1 + 1;
+      st with {
+        vp = si(st.vp, vid, phys),
+        hd = hd2,
+        hl = hl2,
+        av = si(av1, slot, vid),
+        ae = si(ae1, slot, e_pos),
+        acost = si(st.acost, slot, cur_c),
+        su = si(st.su, slot, 1),
+        ac = nac,
+        ml = if nac > st.ml then nac else st.ml,
+        two_a = st.two_a + t2,
+        fix_ok = st.fix_ok + fx,
+      }
+    } else {
+      old_c = vreg_spill_cost(cfg.policy, old_v);
+      st with {
+        vp = si(si(st.vp, old_v, NO_REG), vid, phys),
+        vs = if old_c == 0 then st.vs else si(st.vs, old_v, st.sp),
+        vr = if old_c == 0 then si(st.vr, old_v, 1) else st.vr,
+        hd = hd2,
+        hl = hl2,
+        av = si(av1, slot, vid),
+        ae = si(ae1, slot, e_pos),
+        acost = si(st.acost, slot, cur_c),
+        su = si(st.su, slot, 1),
+        ac = ac1,
+        sp = if old_c == 0 then st.sp else st.sp + 1,
+        rm_cnt = if old_c == 0 then st.rm_cnt + 1 else st.rm_cnt,
+        wcost = st.wcost + old_c,
+        two_a = st.two_a + t2,
+        fix_ok = st.fix_ok + fx,
+      }
+    }
+  }
+}
+
+local scan_opt_bank(cfg: OptCfg, sorted_order: [int], vp_in: [int], vs_in: [int], vr_in: [int]) -> BankState {
+  k = cfg.pool.len;
+  init_st = BankState(
+    vp: vp_in,
+    vs: vs_in,
+    vr: vr_in,
+    hd: [],
+    hl: 0,
+    av: fill_i(k, NO_REG),
+    ae: fill_i(k, NO_REG),
+    acost: fill_i(k, RA_INF_COST),
+    su: fill_i(k, 0),
+    ac: 0,
+    ml: 0,
+    sp: 0,
+    rm_cnt: 0,
+    wcost: 0,
+    two_a: 0,
+    fix_ok: 0,
+  );
+  loop idx {
+    initial .st = init_st;
+    while idx < sorted_order.len;
+    vid = gi(sorted_order, idx, 0);
+    if (gi(cfg.prog.is_vec, vid, 0) != 0) == cfg.scan_vec {
+      st' = step_opt_vreg(cfg, st, vid);
+    };
+  }.st
+}
+
+/// Runs loop-depth-weighted, rematerializing, call-splitting, move-coalescing Wimmer–Franz allocation in
+/// `O((N + M) log N)`. Fails closed with `#reservedRegViolation` on reserved fixed-register constraints.
+wimmer_franz_alloc_opt(
+  model: ArchRegModel,
+  prog: RaProgram,
+  hints: RaMoveHints,
+  policy: RaSpillPolicy,
+) -> RaOptResult | #reservedRegViolation {
+  if !check_opt_fixed_valid(model, prog) { #reservedRegViolation } else {
+    (ep, eh, epol, split_v, split_c) = split_at_call_boundaries(model, prog, hints, policy);
+    n = ep.num_vregs;
+    sord = sort_opt_intervals_heap(ep);
+    (eff_pref, partner_src) = propagate_hints_bidir(ep, eh);
+    g_cfg = OptCfg(
+      model:,
+      prog: ep,
+      policy: epol,
+      eff_pref:,
+      partner_src:,
+      p2s: build_phys_to_slot(model.pool_gpr_regs, model.abi.gpr_count),
+      pool: model.pool_gpr_regs,
+      caller_cnt: model.pool_gpr_caller_count,
+      clob_call: model.call_clobber_gpr_mask,
+      scan_vec: false,
+    );
+    gs = scan_opt_bank(g_cfg, sord, fill_i(n, NO_REG), fill_i(n, NO_REG), fill_i(n, 0));
+    v_cfg = OptCfg(
+      model:,
+      prog: ep,
+      policy: epol,
+      eff_pref:,
+      partner_src:,
+      p2s: build_phys_to_slot(model.pool_vec_regs, model.abi.vec_count),
+      pool: model.pool_vec_regs,
+      caller_cnt: model.pool_vec_caller_count,
+      clob_call: model.call_clobber_vec_mask,
+      scan_vec: true,
+    );
+    vs = scan_opt_bank(v_cfg, sord, gs.vp, gs.vs, gs.vr);
+    layout = compute_spill_layout(model, gs.sp, vs.sp, ep.out_arg_bytes);
+    sp_offs = loop i {
+      initial .out = fill_i(n, NO_REG);
+      while i < n;
+      sl = gi(vs.vs, i, NO_REG);
+      if sl >= 0 {
+        out' = si(out, i, spill_slot_offset(layout, sl, gi(ep.is_vec, i, 0) != 0));
+      };
+    }.out;
+    ra = RaResult(
+      vreg_phys: vs.vp,
+      vreg_spill: vs.vs,
+      vreg_spill_off: sp_offs,
+      sorted_order: sord,
+      used_callee_gprs: collect_opt_callee(model.pool_gpr_regs, model.pool_gpr_is_callee, gs.su),
+      used_callee_vecs: collect_opt_callee(model.pool_vec_regs, model.pool_vec_is_callee, vs.su),
+      two_addr_copies: gs.two_a + vs.two_a,
+      fixed_constraints_satisfied: gs.fix_ok + vs.fix_ok,
+      max_live_gpr: gs.ml,
+      max_live_vec: vs.ml,
+      spill_layout: layout,
+    );
+    (tot, coal, rem) = count_emitted_moves(ra, eh);
+    RaOptResult(
+      res: ra,
+      effective_prog: ep,
+      remat_vregs: vs.vr,
+      remat_count: gs.rm_cnt + vs.rm_cnt,
+      split_vregs: split_v,
+      split_count: split_c,
+      weighted_spill_cost: gs.wcost + vs.wcost,
+      total_moves: tot,
+      coalesced_moves: coal,
+      emitted_moves: rem,
+    )
+  }
+}
+
+/// Independent `O(N)` verifier checking canonical order, reserved/callee/interference safety, spill
+/// alignment, and rematerialization soundness (`remat => is_remat && no phys && no stack spill slot`).
+verify_ra_opt_result(model: ArchRegModel, policy: RaSpillPolicy, opt: RaOptResult) -> bool {
+  prog = opt.effective_prog;
+  res = opt.res;
+  n = prog.num_vregs;
+  cal_g = loop i {
+    initial .m = 0;
+    while i < res.used_callee_gprs.len;
+    m' = mask_set(m, gi(res.used_callee_gprs, i, NO_REG));
+  }.m;
+  cal_v = loop i {
+    initial .m = 0;
+    while i < res.used_callee_vecs.len;
+    m' = mask_set(m, gi(res.used_callee_vecs, i, NO_REG));
+  }.m;
+  loop idx {
+    initial seen = fill_i(n, 0);
+    initial prev_key = NO_REG;
+    initial g_end = fill_i(RA_MAX_PHYS_REGS, NO_REG);
+    initial v_end = fill_i(RA_MAX_PHYS_REGS, NO_REG);
+    initial .ok = res.vreg_phys.len == n
+      && res.vreg_spill.len == n
+      && res.sorted_order.len == n
+      && opt.remat_vregs.len == n
+      && res.spill_layout.shadow_space_bytes == model.abi.shadow_space_bytes
+      && bitAnd(res.spill_layout.frame_bytes, STACK_ALIGN_MASK) == 0;
+    while idx < n && ok;
+    vid = gi(res.sorted_order, idx, NO_REG);
+    s_pos = gi(prog.start_pos, vid, 0);
+    key = s_pos * RA_VID_MULT + vid;
+    if vid < 0 || vid >= n || gi(seen, vid, 1) != 0 || key <= prev_key {
+      ok' = false;
+    } else {
+      seen' = si(seen, vid, 1);
+      prev_key' = key;
+      e_pos = gi(prog.end_pos, vid, s_pos);
+      is_v = gi(prog.is_vec, vid, 0) != 0;
+      r = gi(res.vreg_phys, vid, NO_REG);
+      sl = gi(res.vreg_spill, vid, NO_REG);
+      rm = gi(opt.remat_vregs, vid, 0) != 0;
+      off = gi(res.vreg_spill_off, vid, NO_REG);
+      crosses = range_hits_sorted(prog.call_positions, s_pos, e_pos);
+      if r >= 0 {
+        alloc_ok = if is_v then arch_vec_is_allocatable(model, r) else arch_gpr_is_allocatable(model, r);
+        prev_e = if is_v then gi(v_end, r, NO_REG) else gi(g_end, r, NO_REG);
+        cal_ok = !crosses || (if is_v then mask_has(cal_v, r) else mask_has(cal_g, r));
+        if !alloc_ok || prev_e >= s_pos || !cal_ok || sl >= 0 || rm {
+          ok' = false;
+        } else if is_v {
+          v_end' = si(v_end, r, e_pos);
+        } else {
+          g_end' = si(g_end, r, e_pos);
+        };
+      } else if rm {
+        if sl >= 0 || gi(policy.is_remat, vid, 0) == 0 {
+          ok' = false;
+        };
+      } else if sl < 0
+        || off < model.abi.shadow_space_bytes
+        || bitAnd(off, if is_v then STACK_ALIGN_MASK else WORD_ALIGN_MASK) != 0 {
+        ok' = false;
+      };
+    };
+  }.ok
+}
