@@ -188,8 +188,8 @@ fn plan_point_cmp(
     let base_id = BaseExpansion {
         base_vec: l_exp.base_vec.clone(),
         rational_factor: Rat::one(),
-        pi_power: Rat::zero(),
-        fractional_factors: Vec::new(),
+        pi_power: l_exp.pi_power.clone(),
+        fractional_factors: l_exp.fractional_factors.clone(),
     };
     let (Some(ls), Some(lu), Some(rs), Some(ru)) = (
         l_exp.rational_ratio_to(&base_id),

@@ -49,6 +49,9 @@ impl OffsetUnionFind {
     /// Read-only iterative find (no path compression) for solved queries.
     pub(super) fn find_const(&self, x: SizeVarId) -> (SizeVarId, Int) {
         let mut cur = x.0 as usize;
+        if cur >= self.parent.len() {
+            return (x, Int::zero());
+        }
         let mut acc = Int::zero();
         while self.parent[cur] as usize != cur {
             acc = acc.add(&self.delta[cur]);

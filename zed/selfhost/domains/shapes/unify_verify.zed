@@ -165,7 +165,83 @@ local check_fixed_constraint(bounds: [Interval], expr: AffineSize, op: CmpOp) ->
 /// - [inequalities]: Original affine inequalities.
 ///
 /// ## Returns
-/// `#ok` if all singleton constraints hold, or `#err(err:)`.
+/// `#ok` if all singleton constraints hold, or `#err(err:)`. Reduces a non-zero [AffineSize] to primitive
+/// canonical form with positive leading coefficient.
+local normalize_primitive_affine(expr: AffineSize) -> AffineSize {
+  g = loop i {
+    initial .acc = abs(expr.constant);
+    while i < expr.terms.len();
+    t = expr.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+    acc' = gcd(acc, abs(t.coeff));
+  }.acc;
+  if g == 0 { aff_zero() } else {
+    flip = match expr.terms[0] { #outOfBounds -> false, first -> first.coeff < 0 };
+    c0 = floor_div(expr.constant, g) else #divByZero -> 0;
+    new_const = if flip then -c0 else c0;
+    terms = loop i {
+      initial .acc: [AffineTerm] = [];
+      while i < expr.terms.len();
+      t = expr.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+      q = floor_div(t.coeff, g) else #divByZero -> 0;
+      nc = if flip then -q else q;
+      acc' = acc.push(AffineTerm(var: t.var, coeff: nc));
+    }.acc;
+    aff_new(new_const, terms)
+  }
+}
+
+/// Returns `true` when normalized affine expressions [a] and [b] are identical.
+local aff_eq(a: AffineSize, b: AffineSize) -> bool = if a.constant != b.constant
+  || a.terms.len() != b.terms.len() { false } else {
+  loop i {
+    initial .same = true;
+    while i < a.terms.len() && same;
+    ta = a.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+    tb = b.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+    if ta.var.raw != tb.var.raw || ta.coeff != tb.coeff {
+      same' = false;
+    };
+  }.same
+};
+
+/// Checks for direct `expr == 0 && k * expr != 0` contradictions across active constraints.
+local check_eq_ne_contradictions(equalities: [AffineSize], inequalities: [ShapeIneq]) -> #ok
+  | #err(err: ShapeError) = if equalities.len() == 0 { #ok } else {
+  norm_eqs = loop i {
+    initial .acc: [AffineSize] = [];
+    while i < equalities.len();
+    eq = equalities[i] else #outOfBounds -> aff_zero();
+    if eq.terms.len() > 0 {
+      acc' = acc.push(normalize_primitive_affine(eq));
+    };
+  }.acc;
+  loop i {
+    initial .res: #ok | #err(err: ShapeError) = #ok;
+    while i < inequalities.len() && shape_res_is_ok(res);
+    iq = inequalities[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
+    if iq.op == #ne && iq.expr.terms.len() > 0 {
+      norm = normalize_primitive_affine(iq.expr);
+      hit = loop j {
+        initial .found = false;
+        while j < norm_eqs.len() && !found;
+        ne = norm_eqs[j] else #outOfBounds -> aff_zero();
+        if aff_eq(norm, ne) {
+          found' = true;
+        };
+      }.found;
+      if hit {
+        es = aff_display(iq.expr);
+        res' = #err(
+          err: shape_unsat_err(
+            "`" ++ es ++ " != 0` directly contradicts active equality",
+            "size constraint `" ++ es ++ " Ne 0` contradicts equality",
+          ),
+        );
+      };
+    };
+  }.res
+};
+
 verify_solved_singletons(bounds: [Interval], equalities: [AffineSize], inequalities: [ShapeIneq]) -> #ok
   | #err(err: ShapeError) {
   r1 = loop i {
@@ -176,11 +252,14 @@ verify_solved_singletons(bounds: [Interval], equalities: [AffineSize], inequalit
   }.res;
   match r1 {
     #err(e) -> #err(err: e),
-    #ok -> loop i {
-      initial .res: #ok | #err(err: ShapeError) = #ok;
-      while i < inequalities.len() && shape_res_is_ok(res);
-      iq = inequalities[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
-      res' = check_fixed_constraint(bounds, iq.expr, iq.op);
-    }.res,
+    #ok -> {
+      r2 = loop i {
+        initial .res: #ok | #err(err: ShapeError) = #ok;
+        while i < inequalities.len() && shape_res_is_ok(res);
+        iq = inequalities[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
+        res' = check_fixed_constraint(bounds, iq.expr, iq.op);
+      }.res;
+      match r2 { #err(e) -> #err(err: e), #ok -> check_eq_ne_contradictions(equalities, inequalities) }
+    },
   }
 }

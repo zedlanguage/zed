@@ -126,13 +126,9 @@ impl DiagnosticFixPlan {
             self.diagnostics_without_repairs,
         );
         for (idx, item) in self.entries.iter().enumerate() {
-            let _ = write!(
-                out,
-                "  {}. [{}] [{}] ",
-                idx + 1,
-                item.code.as_str(),
-                item.repair.safety.as_str(),
-            );
+            let _ = write!(out, "  {}. [", idx + 1);
+            push_sanitized_inline(&mut out, item.code.as_str());
+            let _ = write!(out, "] [{}] ", item.repair.safety.as_str());
             push_sanitized_inline(&mut out, &item.repair.description);
             let _ = writeln!(out, " ({} edit(s))", item.repair.edits.len());
             for edit in &item.repair.edits {

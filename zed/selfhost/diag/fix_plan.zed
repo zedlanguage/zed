@@ -249,7 +249,7 @@ fix_plan_render_plain(plan: DiagnosticFixPlan, sources: SourceMap) -> Utf8String
         line1 = "  "
           ++ diag_int_dec(idx + 1)
           ++ ". ["
-          ++ item.code.raw
+          ++ sanitize_inline(item.code.raw)
           ++ "] ["
           ++ repair_safety_as_str(item.repair.safety)
           ++ "] "

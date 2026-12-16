@@ -121,14 +121,9 @@ fn render_batch_with_style(diags: &[DiagDoc], sources: &SourceMap, style: Render
 
 fn write_doc(out: &mut String, diag: &DiagDoc, sources: &SourceMap, p: Palette) {
     let sev_color = p.severity_color(diag.severity);
-    let _ = write!(
-        out,
-        "{sev_color}{}[{}]{}: {}",
-        diag.severity.as_str(),
-        diag.code.as_str(),
-        p.reset,
-        p.bold,
-    );
+    let _ = write!(out, "{sev_color}{}[", diag.severity.as_str());
+    push_sanitized_inline(out, diag.code.as_str());
+    let _ = write!(out, "]{}: {}", p.reset, p.bold);
     push_sanitized_inline(out, &diag.headline);
     out.push_str(p.reset);
     out.push('\n');
