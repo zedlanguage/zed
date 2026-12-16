@@ -477,3 +477,6 @@ fn lsp_workspace_caps_commands_legacy_args_and_repl_session_edges() {
 
 #[path = "security_audit_cov_tests.rs"]
 mod cov_extra;
+
+#[path = "audit_cov_tests.rs"]
+mod audit_cov;

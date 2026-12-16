@@ -9,7 +9,7 @@ use zed_codegen::c_abi::{AbiStandard, CAbiTarget, CPrim, CTypeArena, CTypeId};
 use zed_codegen::ffi_export::{
     ExportFnSpec, ExportKind, ExportModuleSpec, ExportParam, ExportParamContract, ExportReturnMode,
 };
-use zed_hash::FxHashMap;
+use zed_hash::{FastHashSet, FxHashMap};
 use zed_intern::Interner;
 use zed_syntax::ast::{Annot, AstArena, Decl, DeclId, Type as AstType, TypeId as AstTypeId};
 
@@ -82,6 +82,23 @@ pub(crate) fn parse_abi_standard(raw: &str) -> Result<AbiStandard> {
     }
 }
 
+/// Validates that `raw` is a safe ASCII C11/Python identifier (`[A-Za-z_][A-Za-z0-9_]*`, `<= 128` bytes).
+pub(super) fn validate_abi_ident(kind: &str, raw: &str) -> Result<()> {
+    const MAX_ABI_IDENT_LEN: usize = 128;
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_ABI_IDENT_LEN {
+        bail!("invalid {kind} identifier `{raw}`: length must be 1..={MAX_ABI_IDENT_LEN}");
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        || !bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        bail!("invalid {kind} identifier `{raw}`: expected ASCII [A-Za-z_][A-Za-z0-9_]*");
+    }
+    Ok(())
+}
+
 /// Strictly lowers parsed AST structs and exported functions into an
 /// [`ExportModuleSpec`], failing closed on any unknown or non-C-ABI type.
 #[expect(
@@ -98,6 +115,7 @@ pub(crate) fn build_export_spec_checked(
     standard: AbiStandard,
     only_annotated_exports: bool,
 ) -> Result<ExportModuleSpec> {
+    validate_abi_ident("--prefix", prefix)?;
     let mut ctx = LowerSpecCtx {
         arena,
         ast,
@@ -171,6 +189,7 @@ fn build_exported_fn_spec_checked(
     let custom_name =
         export_annot.and_then(|a| extract_str_named(ctx.ast, &a.args, "name", ctx.interner));
     let c_symbol = custom_name.unwrap_or_else(|| format!("{}_{fname}", ctx.prefix));
+    validate_abi_ident("@export(\"c\", name = ...)", &c_symbol)?;
 
     let mut c_params = Vec::with_capacity(params.len());
     for p in params {
@@ -229,7 +248,7 @@ fn lower_export_return(
     fname: &str,
 ) -> Result<(CTypeId, ExportReturnMode, Vec<String>)> {
     if is_arena {
-        let mut atoms = Vec::new();
+        let (mut atoms, mut seen_atoms) = (Vec::new(), FastHashSet::default());
         let mut payloads = Vec::new();
         let mut stack = vec![ret_tid];
         while let Some(tid) = stack.pop() {
@@ -237,7 +256,8 @@ fn lower_export_return(
                 Some(AstType::Or(arms)) => stack.extend(arms.iter().rev().copied()),
                 Some(AstType::Atom(sym)) => {
                     let aname = ctx.interner.resolve_or_empty(*sym).to_owned();
-                    if !atoms.contains(&aname) {
+                    validate_abi_ident("failure atom", &aname)?;
+                    if seen_atoms.insert(aname.clone()) {
                         atoms.push(aname);
                     }
                 }

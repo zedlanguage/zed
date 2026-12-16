@@ -86,3 +86,22 @@ pub(crate) fn read_lsp_frame(reader: &mut dyn BufRead) -> std::io::Result<Option
         .map(Some)
         .map_err(|_| invalid_frame("non-utf8 lsp body"))
 }
+
+/// Opens a regular file and reads at most `max_bytes` of valid UTF-8, failing closed
+/// on non-regular files (directories/FIFOs/devices), size overflow, or invalid UTF-8.
+pub(crate) fn read_bounded_utf8_file(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid_frame("path is not a regular file"));
+    }
+    let limit = max_bytes.saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(invalid_frame("file exceeds maximum allowed size"));
+    }
+    String::from_utf8(buf).map_err(|_| invalid_frame("file is not valid utf-8"))
+}

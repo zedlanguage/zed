@@ -439,8 +439,9 @@ fn load_patch_source(
         return Ok((label, src.clone()));
     }
     let path = resolved_file.context("patch_apply requires either `file` or `source`")?;
-    let src =
-        fs::read_to_string(path).with_context(|| format!("failed to read `{}`", path.display()))?;
+    const MAX_MCP_PATCH_FILE_BYTES: u64 = 8 * 1024 * 1024;
+    let src = crate::lsp_framing::read_bounded_utf8_file(path, MAX_MCP_PATCH_FILE_BYTES)
+        .with_context(|| format!("failed to read `{}`", path.display()))?;
     let label = req
         .file
         .as_ref()
@@ -453,18 +454,22 @@ fn select_verified_repair(
     req: &PatchApplyRequest,
 ) -> Result<(RepairOption, RepairSafety)> {
     if !req.edits.is_empty() {
-        let text_edits: Vec<TextEdit> = req
-            .edits
-            .iter()
-            .map(|e| {
-                let s = u32::try_from(e.start).unwrap_or(u32::MAX);
-                let end = u32::try_from(e.end).unwrap_or(u32::MAX);
-                TextEdit {
-                    span: Span::new(unit.file_id, BytePos(s), BytePos(end)),
-                    replacement: e.replacement.clone(),
-                }
-            })
-            .collect();
+        let mut text_edits = Vec::with_capacity(req.edits.len());
+        for e in &req.edits {
+            if e.start > e.end {
+                bail!(
+                    "invalid MCP edit range: start ({}) > end ({})",
+                    e.start,
+                    e.end
+                );
+            }
+            let s = u32::try_from(e.start).context("MCP edit start exceeds u32::MAX")?;
+            let end = u32::try_from(e.end).context("MCP edit end exceeds u32::MAX")?;
+            text_edits.push(TextEdit {
+                span: Span::new(unit.file_id, BytePos(s), BytePos(end)),
+                replacement: e.replacement.clone(),
+            });
+        }
         return Ok((
             RepairOption::multi("mcp patch_apply edit", text_edits).with_safety(req.max_safety),
             req.max_safety,

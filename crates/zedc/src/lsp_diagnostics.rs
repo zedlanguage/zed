@@ -14,21 +14,36 @@ use crate::lsp_session_rpc::{
     write_semantic_capabilities, write_text_edit,
 };
 
-/// Converts a UTF-8 byte offset inside `source` into 0-based `(line, utf16_character)`.
-#[must_use]
-pub(crate) fn byte_offset_to_lsp_pos(source: &str, byte_offset: usize) -> (usize, usize) {
-    let clamped = source.floor_char_boundary(byte_offset.min(source.len()));
-    let mut line = 0usize;
-    let mut col_utf16 = 0usize;
-    for ch in source[..clamped].chars() {
-        if ch == '\n' {
-            line += 1;
-            col_utf16 = 0;
-        } else if ch != '\r' {
-            col_utf16 += ch.len_utf16();
+/// Precomputed line-start byte offsets enabling `O(log L + line_len)` UTF-16 position lookups.
+struct LineIndex {
+    line_starts: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(source: &str) -> Self {
+        let mut line_starts = vec![0usize];
+        for (i, &b) in source.as_bytes().iter().enumerate() {
+            if b == b'\n' {
+                line_starts.push(i + 1);
+            }
         }
+        Self { line_starts }
     }
-    (line, col_utf16)
+
+    fn byte_offset_to_lsp_pos(&self, source: &str, byte_offset: usize) -> (usize, usize) {
+        let clamped = source.floor_char_boundary(byte_offset.min(source.len()));
+        let line = self
+            .line_starts
+            .partition_point(|&start| start <= clamped)
+            .saturating_sub(1);
+        let line_start = self.line_starts[line];
+        let col_utf16 = source[line_start..clamped]
+            .chars()
+            .filter(|&c| c != '\r')
+            .map(char::len_utf16)
+            .sum();
+        (line, col_utf16)
+    }
 }
 
 /// Maps `zed_diag::Severity` to LSP `DiagnosticSeverity` (`1..=4`).
@@ -51,12 +66,12 @@ pub(crate) fn write_diagnostic_capability(w: &mut JsonWriter) {
 }
 
 /// Writes a single LSP `Diagnostic` object into an open JSON array.
-fn write_lsp_diagnostic(w: &mut JsonWriter, source: &str, diag: &DiagDoc) {
+fn write_lsp_diagnostic(w: &mut JsonWriter, source: &str, index: &LineIndex, diag: &DiagDoc) {
     let (start_b, end_b) = diag
         .primary_span()
         .map_or((0usize, 0usize), |s| (s.start.0 as usize, s.end.0 as usize));
-    let (sl, sc) = byte_offset_to_lsp_pos(source, start_b);
-    let (el, ec) = byte_offset_to_lsp_pos(source, end_b.max(start_b));
+    let (sl, sc) = index.byte_offset_to_lsp_pos(source, start_b);
+    let (el, ec) = index.byte_offset_to_lsp_pos(source, end_b.max(start_b));
     w.begin_obj();
     w.begin_field_obj("range");
     w.begin_field_obj("start");
@@ -89,8 +104,11 @@ pub(crate) fn build_publish_diagnostics_notification(
     w.begin_field_obj("params");
     w.field_str("uri", uri);
     w.begin_field_arr("diagnostics");
-    for d in diags {
-        write_lsp_diagnostic(&mut w, source, d);
+    if !diags.is_empty() {
+        let index = LineIndex::new(source);
+        for d in diags {
+            write_lsp_diagnostic(&mut w, source, &index, d);
+        }
     }
     w.end_arr();
     w.end_obj();
@@ -109,8 +127,11 @@ pub(crate) fn build_pull_diagnostics_response(
     w.begin_field_obj("result");
     w.field_str("kind", "full");
     w.begin_field_arr("items");
-    for d in diags {
-        write_lsp_diagnostic(&mut w, source, d);
+    if !diags.is_empty() {
+        let index = LineIndex::new(source);
+        for d in diags {
+            write_lsp_diagnostic(&mut w, source, &index, d);
+        }
     }
     w.end_arr();
     w.end_obj();

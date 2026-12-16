@@ -50,14 +50,15 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub(crate) use crate::lsp_framing::{read_bounded_line, read_lsp_frame};
+pub(crate) use crate::lsp_framing::{read_bounded_line, read_bounded_utf8_file, read_lsp_frame};
 
-/// Converts a `file://` URI into a local filesystem [`PathBuf`], rejecting NUL bytes.
+/// Converts a local `file://` URI into a filesystem [`PathBuf`], rejecting remote
+/// host authorities and NUL bytes.
 #[must_use]
 pub(crate) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let raw = rest.strip_prefix("localhost").unwrap_or(rest);
-    if raw.is_empty() {
+    if !raw.starts_with('/') {
         return None;
     }
     let decoded = percent_decode(raw);
@@ -89,11 +90,13 @@ pub(crate) fn path_to_file_uri(path: &Path) -> String {
 #[must_use]
 pub(crate) fn extract_workspace_roots(params: Option<&JsonVal>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
+    let mut seen = FastHashSet::default();
     let Some(p) = params else {
         return roots;
     };
     if let Some(uri) = p.get("rootUri").and_then(JsonVal::as_str)
         && let Some(path) = file_uri_to_path(uri)
+        && seen.insert(path.clone())
     {
         roots.push(path);
     }
@@ -101,7 +104,7 @@ pub(crate) fn extract_workspace_roots(params: Option<&JsonVal>) -> Vec<PathBuf> 
         for folder in folders {
             if let Some(uri) = folder.get("uri").and_then(JsonVal::as_str)
                 && let Some(path) = file_uri_to_path(uri)
-                && !roots.contains(&path)
+                && seen.insert(path.clone())
             {
                 roots.push(path);
             }
@@ -190,10 +193,9 @@ fn is_mod_ident_byte(b: u8) -> bool {
 /// top-level `import` declarations in `source` in `O(source.len())` time.
 #[must_use]
 pub(crate) fn extract_import_module_paths(source: &str) -> Vec<String> {
-    let mut out = Vec::new();
+    let (mut out, mut seen) = (Vec::new(), FastHashSet::default());
     for raw_line in source.lines() {
-        let trimmed = raw_line.trim_start();
-        let Some(rest) = trimmed.strip_prefix("import ") else {
+        let Some(rest) = raw_line.trim_start().strip_prefix("import ") else {
             continue;
         };
         let rest = rest.trim_start();
@@ -207,7 +209,7 @@ pub(crate) fn extract_import_module_paths(source: &str) -> Vec<String> {
             continue;
         }
         let rel = raw_mod.replace('.', "/");
-        if !out.contains(&rel) {
+        if seen.insert(rel.clone()) {
             out.push(rel);
         }
     }
@@ -314,7 +316,7 @@ pub(crate) fn load_scoped_imports_for_doc(
             let dep_uri = path_to_file_uri(&canon);
             let dep_src = if let Some(existing) = docs.get(&dep_uri) {
                 existing.clone()
-            } else if let Ok(text) = fs::read_to_string(&canon) {
+            } else if let Ok(text) = read_bounded_utf8_file(&canon, WORKSPACE_MAX_FILE_BYTES) {
                 docs.insert(dep_uri.clone(), text.clone());
                 text
             } else {
@@ -344,10 +346,7 @@ pub(crate) fn load_doc_on_demand(
         .filter_map(|r| fs::canonicalize(r).ok())
         .collect();
     let canon = is_path_within_allowed_roots(&path, &allowed)?;
-    if !fs::metadata(&canon).is_ok_and(|m| m.len() <= WORKSPACE_MAX_FILE_BYTES) {
-        return None;
-    }
-    let text = fs::read_to_string(&canon).ok()?;
+    let text = read_bounded_utf8_file(&canon, WORKSPACE_MAX_FILE_BYTES).ok()?;
     docs.insert(uri.to_owned(), text.clone());
     Some(load_scoped_imports_for_doc(
         uri,

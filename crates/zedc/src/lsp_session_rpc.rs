@@ -243,7 +243,11 @@ fn handle_definition(
     } else if let Some(s) = session.unit_source(&loc.uri) {
         Some(s)
     } else if let Some(p) = crate::lsp_workspace::file_uri_to_path(&loc.uri) {
-        disk_src = std::fs::read_to_string(p).ok();
+        disk_src = crate::lsp_workspace::read_bounded_utf8_file(
+            &p,
+            crate::lsp_workspace::WORKSPACE_MAX_FILE_BYTES,
+        )
+        .ok();
         disk_src.as_deref()
     } else {
         None

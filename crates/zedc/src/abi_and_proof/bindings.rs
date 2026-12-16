@@ -57,6 +57,48 @@ pub fn bench_emit_abi_bindings(source: &str, prefix: &str, lang: &str) -> Result
     emit_bindings(target_lang, &arena, &cache, &manifest)
 }
 
+fn validate_manifest_for_codegen(arena: &CTypeArena, manifest: &ExportManifest) -> Result<()> {
+    use super::c_spec::validate_abi_ident;
+    validate_abi_ident("manifest prefix", &manifest.prefix)?;
+    if !manifest
+        .version
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'.' | b'-' | b'+' | b'_'))
+    {
+        bail!(
+            "invalid manifest version `{}` for codegen",
+            manifest.version
+        );
+    }
+    for entry in &manifest.type_plan.ordered_types {
+        validate_abi_ident("exported type", &entry.canonical_name)?;
+        match arena.get(entry.tid) {
+            Some(CType::Struct(sd)) => {
+                for f in &sd.fields {
+                    validate_abi_ident("struct field", &f.name)?;
+                }
+            }
+            Some(CType::Enum(ed)) => {
+                for v in &ed.variants {
+                    validate_abi_ident("enum variant", &v.name)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    for f in &manifest.functions {
+        validate_abi_ident("exported C symbol", &f.spec.c_symbol)?;
+        validate_abi_ident("exported function", &f.spec.zed_name)?;
+        for p in &f.spec.params {
+            validate_abi_ident("exported parameter", &p.name)?;
+        }
+        for atom in &f.spec.failure_atoms {
+            validate_abi_ident("failure atom", atom)?;
+        }
+    }
+    Ok(())
+}
+
 /// Emits C11 or Python `ctypes` bindings for `manifest`.
 pub(crate) fn emit_bindings(
     lang: BindingsLang,
@@ -64,6 +106,7 @@ pub(crate) fn emit_bindings(
     cache: &LayoutCache,
     manifest: &ExportManifest,
 ) -> Result<String> {
+    validate_manifest_for_codegen(arena, manifest)?;
     match lang {
         BindingsLang::C => emit_c_bindings(arena, cache, manifest),
         BindingsLang::Python => Ok(super::bindings_py::emit_python_bindings(arena, manifest)),
