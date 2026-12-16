@@ -1,4 +1,4 @@
-//! Core iterative block and flexbox box-model layout pass and geometry report formatter.
+//! Core iterative block and flexbox box-model layout pass and `$O(N)` geometry report formatter.
 //!
 //! Property slots: `0=width`, `1=height`, `2=padding`, `3=margin`, `4=display` (`0=block,1=flex,2=none`),
 //! `5=flex-direction` (`0=row,1=column`), `6=gap`.
@@ -9,7 +9,29 @@ import css_parse.{Stylesheet};
 
 import html.{DomTree};
 
-import util.{fill_ints, get_int, get_str, max_int, set_int};
+import util.{
+  DISP_FLEX,
+  DISP_NONE,
+  FLEX_ROW,
+  PROP_DISPLAY,
+  PROP_FLEX_DIR,
+  PROP_GAP,
+  PROP_HEIGHT,
+  PROP_MARGIN,
+  PROP_PADDING,
+  PROP_WIDTH,
+  fill_ints,
+  get_int,
+  get_str,
+  max_int,
+  set_int,
+};
+
+/// Monospace character advance width in pixels for `#text` measurement.
+local CHAR_WIDTH_PX = 8;
+
+/// Monospace line height in pixels for non-empty `#text` nodes.
+local LINE_HEIGHT_PX = 20;
 
 /// Full computed layout state for a parsed HTML/CSS document.
 ///
@@ -50,18 +72,18 @@ struct LayoutState {
 /// ## Returns
 /// Pair `(w, h)` giving node [u]'s border-box dimensions.
 measure_node(dom: DomTree, styles: [int], ws: [int], hs: [int], viewport_w: int, u: int) -> (int, int) {
-  disp = style_get(styles, u, 4);
-  if disp == 2 { (0, 0) } else {
+  disp = style_get(styles, u, PROP_DISPLAY);
+  if disp == DISP_NONE { (0, 0) } else {
     tag = get_str(dom.tags, u, "");
-    sw = style_get(styles, u, 0);
-    sh = style_get(styles, u, 1);
-    inset = style_get(styles, u, 2) * 2;
+    sw = style_get(styles, u, PROP_WIDTH);
+    sh = style_get(styles, u, PROP_HEIGHT);
+    inset = style_get(styles, u, PROP_PADDING) * 2;
     if tag == "#text" {
       tlen = get_str(dom.texts, u, "").len;
-      (tlen * 8, if tlen > 0 then 20 else 0)
+      (tlen * CHAR_WIDTH_PX, if tlen > 0 then LINE_HEIGHT_PX else 0)
     } else {
-      is_flex_row = disp == 1 && style_get(styles, u, 5) == 0;
-      eff_gap = if disp == 1 then style_get(styles, u, 6) else 0;
+      is_flex_row = disp == DISP_FLEX && style_get(styles, u, PROP_FLEX_DIR) == FLEX_ROW;
+      eff_gap = if disp == DISP_FLEX then style_get(styles, u, PROP_GAP) else 0;
       agg = loop {
         initial c = get_int(dom.first_child, u, -1);
         initial .sum_w = 0;
@@ -70,8 +92,8 @@ measure_node(dom: DomTree, styles: [int], ws: [int], hs: [int], viewport_w: int,
         initial .max_h = 0;
         initial .vis = 0;
         while c >= 0;
-        if style_get(styles, c, 4) != 2 {
-          cm = style_get(styles, c, 3) * 2;
+        if style_get(styles, c, PROP_DISPLAY) != DISP_NONE {
+          cm = style_get(styles, c, PROP_MARGIN) * 2;
           cw = get_int(ws, c, 0) + cm;
           ch = get_int(hs, c, 0) + cm;
           sum_w' = sum_w + cw;
@@ -109,12 +131,12 @@ position_children(dom: DomTree, styles: [int], xs0: [int], ys0: [int], ws: [int]
   [int],
   [int],
 ) {
-  disp = style_get(styles, u, 4);
-  pad = style_get(styles, u, 2);
+  disp = style_get(styles, u, PROP_DISPLAY);
+  pad = style_get(styles, u, PROP_PADDING);
   ox = get_int(xs0, u, 0) + pad;
   oy = get_int(ys0, u, 0) + pad;
-  is_flex_row = disp == 1 && style_get(styles, u, 5) == 0;
-  eff_gap = if disp == 1 then style_get(styles, u, 6) else 0;
+  is_flex_row = disp == DISP_FLEX && style_get(styles, u, PROP_FLEX_DIR) == FLEX_ROW;
+  eff_gap = if disp == DISP_FLEX then style_get(styles, u, PROP_GAP) else 0;
   st = loop {
     initial c = get_int(dom.first_child, u, -1);
     initial cur_x = ox;
@@ -122,11 +144,11 @@ position_children(dom: DomTree, styles: [int], xs0: [int], ys0: [int], ws: [int]
     initial .xs = xs0;
     initial .ys = ys0;
     while c >= 0;
-    if style_get(styles, c, 4) == 2 {
+    if style_get(styles, c, PROP_DISPLAY) == DISP_NONE {
       xs' = set_int(xs, c, 0);
       ys' = set_int(ys, c, 0);
     } else {
-      m = style_get(styles, c, 3);
+      m = style_get(styles, c, PROP_MARGIN);
       if is_flex_row {
         xs' = set_int(xs, c, cur_x + m);
         ys' = set_int(ys, c, oy + m);
@@ -163,7 +185,7 @@ local struct BfsReq { root: int, only_vis: bool }
 /// Single shared BFS implementation over [dom] and [styles] configured by [req].
 local subtree_bfs_req(dom: DomTree, styles: [int], req: BfsReq) -> [int] = if req.root < 0
   || req.root >= dom.tags.len
-  || req.only_vis && style_get(styles, req.root, 4) == 2 { [] } else {
+  || req.only_vis && style_get(styles, req.root, PROP_DISPLAY) == DISP_NONE { [] } else {
   loop {
     initial .q: [int] = [req.root];
     initial head = 0;
@@ -173,7 +195,7 @@ local subtree_bfs_req(dom: DomTree, styles: [int], req: BfsReq) -> [int] = if re
       initial c = get_int(dom.first_child, u, -1);
       initial .q2 = q;
       while c >= 0;
-      if !req.only_vis || style_get(styles, c, 4) != 2 {
+      if !req.only_vis || style_get(styles, c, PROP_DISPLAY) != DISP_NONE {
         q2' = q2.push(c);
       };
       c' = get_int(dom.next_sibling, c, -1);
@@ -248,7 +270,7 @@ layout_states_equal(a: LayoutState, b: LayoutState) -> bool {
         && get_int(a.ys, i, 0) == get_int(b.ys, i, 0)
         && get_int(a.ws, i, 0) == get_int(b.ws, i, 0)
         && get_int(a.hs, i, 0) == get_int(b.hs, i, 0)
-        && style_get(a.styles, i, 4) == style_get(b.styles, i, 4);
+        && style_get(a.styles, i, PROP_DISPLAY) == style_get(b.styles, i, PROP_DISPLAY);
       if !same {
         ok' = false;
       };
@@ -256,7 +278,7 @@ layout_states_equal(a: LayoutState, b: LayoutState) -> bool {
   }
 }
 
-/// Renders a structured line-by-line geometry report for [state].
+/// Renders a structured line-by-line geometry report for [state] in `$O(N)$` time.
 ///
 /// ## Params
 /// - [state]: Completed layout state.
@@ -279,14 +301,13 @@ format_layout_report(state: LayoutState) -> Utf8String {
     ++ " cutoffs="
     ++ Utf8String(state.early_cutoffs)
     ++ "\n";
-  loop i {
-    initial .out = hdr;
+  lines = loop i {
+    initial .out: [Utf8String] = [hdr];
     while i < n;
     tag = get_str(state.dom.tags, i, "");
     did = get_str(state.dom.dom_ids, i, "");
     id_tok = if did.byte_len > 0 then did else "-";
-    d = style_get(state.styles, i, 4);
-    dname = if d == 1 then "flex" else if d == 2 then "none" else "block";
+    dname = match style_get(state.styles, i, PROP_DISPLAY) { 1 -> "flex", 2 -> "none", _ -> "block" };
     line = "BOX node="
       ++ Utf8String(i)
       ++ " tag="
@@ -304,6 +325,7 @@ format_layout_report(state: LayoutState) -> Utf8String {
       ++ " display="
       ++ dname
       ++ "\n";
-    out' = out ++ line;
-  }.out
+    out' = out.push(line);
+  }.out;
+  lines.concat("")
 }

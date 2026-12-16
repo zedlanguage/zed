@@ -23,7 +23,7 @@ import util.{
   skip_ws,
 };
 
-/// Parses one RFC-4180 quoted field starting at the opening `"` at byte offset [start].
+/// Parses one RFC-4180 quoted field starting at the opening `"` at byte offset [start] in `$O(N)$` time.
 ///
 /// ## Params
 /// - [bs]: Input UTF-8 byte buffer.
@@ -38,17 +38,17 @@ local parse_quoted_field(bs: Bytes, start: int, delim: int[0..=255]) -> #ok((Utf
   st = loop {
     initial .p = start + 1;
     initial seg = start + 1;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     initial .closed = false;
     while p < n && !closed;
     if b_get(bs, p) == 34 {
       chunk = b_str(bs, seg, p);
       if p + 1 < n && b_get(bs, p + 1) == 34 {
-        out' = out ++ chunk ++ "\"";
+        parts' = parts.push(chunk).push("\"");
         p' = p + 2;
         seg' = p + 2;
       } else {
-        out' = out ++ chunk;
+        parts' = parts.push(chunk);
         p' = p + 1;
         closed' = true;
       };
@@ -56,15 +56,16 @@ local parse_quoted_field(bs: Bytes, start: int, delim: int[0..=255]) -> #ok((Utf
       p' = p + 1;
     };
   };
+  val = st.parts.concat("");
   if !st.closed { #parseError("unclosed quoted CSV/TSV field") } else if st.p >= n {
-    #ok((st.out, n, true))
+    #ok((val, n, true))
   } else {
     nxt = b_get(bs, st.p);
-    if nxt == delim { #ok((st.out, st.p + 1, false)) } else if nxt == 10 {
-      #ok((st.out, st.p + 1, true))
+    if nxt == delim { #ok((val, st.p + 1, false)) } else if nxt == 10 {
+      #ok((val, st.p + 1, true))
     } else if nxt == 13 {
       adv = if st.p + 1 < n && b_get(bs, st.p + 1) == 10 then st.p + 2 else st.p + 1;
-      #ok((st.out, adv, true))
+      #ok((val, adv, true))
     } else { #parseError("unexpected character after closing quote in CSV/TSV field") }
   }
 }
@@ -197,21 +198,22 @@ parse_delimited(text: Utf8String, delim: int[0..=255]) -> Table | #parseError(Ut
 /// ## Fields
 /// - [p]: Byte cursor.
 /// - [seg]: Start of unescaped run.
-/// - [out]: Decoded prefix.
+/// - [parts]: Accumulated decoded string segments (`$O(N)` final `.concat("")`).
 /// - [closed]: Closing `"` flag.
 /// - [err]: First parse error (`""` if ok).
-local struct JsonStrSt { p: int, seg: int, out: Utf8String, closed: bool, err: Utf8String }
+local struct JsonStrSt { p: int, seg: int, parts: [Utf8String], closed: bool, err: Utf8String }
 
 /// Advances [st] across one byte or escape sequence inside JSON string [bs].
 local step_json_str(bs: Bytes, st: JsonStrSt) -> JsonStrSt {
   n = bs.len;
   b = b_get(bs, st.p);
-  if b == 34 { st with { out = st.out ++ b_str(bs, st.seg, st.p), p = st.p + 1, closed = true } } else if b
-    == 92 {
+  if b == 34 {
+    st with { parts = st.parts.push(b_str(bs, st.seg, st.p)), p = st.p + 1, closed = true }
+  } else if b == 92 {
     if st.p + 1 >= n { st with { err = "unterminated JSON escape" } } else {
       rep = decode_json_escape(b_get(bs, st.p + 1));
       if rep.byte_len == 0 { st with { err = "unsupported JSON escape sequence" } } else {
-        st with { out = st.out ++ b_str(bs, st.seg, st.p) ++ rep, p = st.p + 2, seg = st.p + 2 }
+        st with { parts = st.parts.push(b_str(bs, st.seg, st.p)).push(rep), p = st.p + 2, seg = st.p + 2 }
       }
     }
   } else if b < 32 { st with { err = "unescaped control character in JSON string" } } else {
@@ -219,7 +221,7 @@ local step_json_str(bs: Bytes, st: JsonStrSt) -> JsonStrSt {
   }
 }
 
-/// Parses a JSON double-quoted string starting at `"` at byte offset [start].
+/// Parses a JSON double-quoted string starting at `"` at byte offset [start] in `$O(N)` time.
 ///
 /// ## Params
 /// - [bs]: JSON line UTF-8 bytes.
@@ -230,7 +232,7 @@ local step_json_str(bs: Bytes, st: JsonStrSt) -> JsonStrSt {
 local parse_json_string(bs: Bytes, start: int) -> #ok((Utf8String, int)) | #parseError(Utf8String) {
   n = bs.len;
   if start >= n || b_get(bs, start) != 34 { #parseError("expected JSON string") } else {
-    init_st = JsonStrSt(p: start + 1, seg: start + 1, out: "", closed: false, err: "");
+    init_st = JsonStrSt(p: start + 1, seg: start + 1, parts: [], closed: false, err: "");
     fin = loop {
       initial .st = init_st;
       while st.p < n && !st.closed && st.err.byte_len == 0;
@@ -238,7 +240,7 @@ local parse_json_string(bs: Bytes, start: int) -> #ok((Utf8String, int)) | #pars
     }.st;
     if fin.err.byte_len > 0 then #parseError(fin.err) else if !fin.closed then #parseError(
       "unclosed JSON string",
-    ) else #ok((fin.out, fin.p))
+    ) else #ok((fin.parts.concat(""), fin.p))
   }
 }
 

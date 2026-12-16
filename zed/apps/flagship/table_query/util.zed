@@ -412,7 +412,7 @@ is_valid_json_number(tok: Utf8String) -> bool {
   }
 }
 
-/// Repeats single-character string [ch] exactly [n] times.
+/// Repeats string [ch] exactly [n] times in `$O(n)$` total bytes via binary doubling.
 ///
 /// ## Params
 /// - [ch]: String unit to repeat.
@@ -420,11 +420,21 @@ is_valid_json_number(tok: Utf8String) -> bool {
 ///
 /// ## Returns
 /// Repeated string (`""` when `n <= 0`).
-repeat_str(ch: Utf8String, n: int) -> Utf8String = loop i {
-  initial .out = "";
-  while i < n;
-  out' = out ++ ch;
-}.out;
+repeat_str(ch: Utf8String, n: int) -> Utf8String = if n <= 0 { "" } else {
+  loop {
+    initial rem = n;
+    initial cur = ch;
+    initial .out = "";
+    while rem > 0;
+    if rem mod 2 == 1 {
+      out' = out ++ cur;
+    };
+    rem' = rem div 2;
+    if rem > 1 {
+      cur' = cur ++ cur;
+    };
+  }.out
+};
 
 /// Scans an unquoted CSV/TSV field starting at [pos] until [delim], CR, LF, or EOF.
 ///
@@ -456,12 +466,6 @@ has_quote_in_span(bs: Bytes, start: int, end_f: int) -> bool = loop {
 }.q;
 
 /// Decodes one RFC-8259 escape byte following `\` into its replacement string (`""` if unsupported).
-///
-/// ## Params
-/// - [eb]: Escaped ASCII byte.
-///
-/// ## Returns
-/// Decoded replacement string or `""`.
 decode_json_escape(eb: int[0..=255]) -> Utf8String = match eb {
   34 -> "\"",
   92 -> "\\",

@@ -4,7 +4,7 @@
 //! `#f`, `#s`), preserving exact 64-bit integer precision (`i64::MIN..=i64::MAX`, `|x| > 2^53`) with zero
 //! floating-point rounding loss and minimal allocation overhead.
 
-import util.{get_bool, get_int, get_str, parse_f64_strict, parse_int_strict};
+import util.{b_get, b_str, get_bool, get_int, get_str, parse_f64_strict, parse_int_strict};
 
 /// Tagged value stored inside a columnar [Table] cell.
 type CellVal = #null | #i(int) | #f(f64) | #s(Utf8String);
@@ -194,4 +194,164 @@ table_gather_rows(t: Table, row_ids: [int]) -> Table {
     }.acc;
   }.out;
   Table(col_names: t.col_names, col_types: t.col_types, n_rows: m, n_cols: t.n_cols, cells: cs)
+}
+
+/// ASCII code for `'!'`.
+local BYTE_BANG = 33;
+
+/// ASCII code for `'"'`.
+local BYTE_DQUOTE = 34;
+
+/// ASCII code for `'&'`.
+local BYTE_AMP = 38;
+
+/// ASCII code for `'<'`.
+local BYTE_LT = 60;
+
+/// ASCII code for `'='`.
+local BYTE_EQ = 61;
+
+/// ASCII code for `'>'`.
+local BYTE_GT = 62;
+
+/// Evaluates comparison operator [op] (`0:==, 1:!=, 2:<=, 3:>=, 4:<, 5:>`) on ordering sign [cmp].
+///
+/// ## Params
+/// - [op]: Operator code in `0..=5` matching `["==", "!=", "<=", ">=", "<", ">"]`.
+/// - [cmp]: Ordering sign (`-1`, `0`, or `1`).
+///
+/// ## Returns
+/// `true` iff [cmp] satisfies [op].
+eval_op(op: int[0..=5], cmp: int) -> bool = match op {
+  0 -> cmp == 0,
+  1 -> cmp != 0,
+  2 -> cmp <= 0,
+  3 -> cmp >= 0,
+  4 -> cmp < 0,
+  5 -> cmp > 0,
+};
+
+/// Deterministic total-order comparison of IEEE-754 `f64` values [a] and [b], ordering `NaN` last.
+///
+/// ## Params
+/// - [a]: Left `f64` value.
+/// - [b]: Right `f64` value.
+///
+/// ## Returns
+/// `-1` if `a < b`, `0` if equal (or both `NaN`), `1` if `a > b`.
+cmp_f64_total(a: f64, b: f64) -> int {
+  na = a != a;
+  nb = b != b;
+  if na && nb then 0 else if na then 1 else if nb then -1 else if a < b then -1 else if a > b then 1 else 0
+}
+
+/// Splits conjunction [expr] on `&&` strictly outside double-quoted string literals.
+///
+/// Fails closed with `#queryError` if [expr] contains an unclosed double-quoted literal.
+///
+/// ## Params
+/// - [expr]: Filter conjunction expression string.
+///
+/// ## Returns
+/// `#ok(clauses)` or `#queryError(msg)` on unclosed string literal.
+split_filter_clauses(expr: Utf8String) -> #ok([Utf8String]) | #queryError(Utf8String) {
+  bs = expr.bytes();
+  n = bs.len;
+  st = loop {
+    initial p = 0;
+    initial .seg = 0;
+    initial .in_q = false;
+    initial .out: [Utf8String] = [];
+    while p < n;
+    b = b_get(bs, p);
+    if b == BYTE_DQUOTE {
+      in_q' = !in_q;
+      p' = p + 1;
+    } else if !in_q && b == BYTE_AMP && p + 1 < n && b_get(bs, p + 1) == BYTE_AMP {
+      out' = out.push(b_str(bs, seg, p));
+      seg' = p + 2;
+      p' = p + 2;
+    } else {
+      p' = p + 1;
+    };
+  };
+  if st.in_q then #queryError("unclosed string literal in filter") else #ok(st.out.push(b_str(bs, st.seg, n)))
+}
+
+/// Matches comparison operator starting at [p] in [bs], returning `(op_code, op_len)` or `(-1, 0)`.
+local match_filter_op(bs: Bytes, p: int, n: int) -> (int[-1..=5], int[0..=2]) {
+  b = b_get(bs, p);
+  b1 = if p + 1 < n then b_get(bs, p + 1) else 0;
+  if b == BYTE_EQ && b1 == BYTE_EQ then (0, 2) else if b == BYTE_BANG && b1 == BYTE_EQ then (1, 2) else if b
+    == BYTE_LT
+    && b1 == BYTE_EQ then (2, 2) else if b == BYTE_GT && b1 == BYTE_EQ then (3, 2) else if b == BYTE_LT then (
+    4,
+    1,
+  ) else if b == BYTE_GT then (5, 1) else (-1, 0)
+}
+
+/// Parses a single filter clause `<col> <op> <lit>` into `(col, op_code, lit)` or `#queryError(msg)`.
+///
+/// Scans left-to-right outside double-quoted string literals so operators inside quoted values (such as
+/// `name != "a==b"`) never hijack the split.
+///
+/// ## Params
+/// - [clause]: Trimmed predicate clause string.
+///
+/// ## Returns
+/// `#ok((col_name, op_code, literal))` or `#queryError(msg)`.
+parse_filter_clause(clause: Utf8String) -> #ok((Utf8String, int[0..=5], Utf8String))
+  | #queryError(Utf8String) {
+  bs = clause.bytes();
+  n = bs.len;
+  st = loop {
+    initial p = 0;
+    initial .in_q = false;
+    initial .op: int[-1..=5] = -1;
+    initial .pos = -1;
+    initial .olen = 0;
+    while p < n && op < 0;
+    if b_get(bs, p) == BYTE_DQUOTE {
+      in_q' = !in_q;
+      p' = p + 1;
+    } else if !in_q {
+      (mo, ml) = match_filter_op(bs, p, n);
+      if mo >= 0 {
+        op' = mo;
+        pos' = p;
+        olen' = ml;
+      } else {
+        p' = p + 1;
+      };
+    } else {
+      p' = p + 1;
+    };
+  };
+  sop = st.op;
+  if st.in_q { #queryError("unclosed string literal in filter") } else if sop < 0 {
+    #queryError("invalid filter clause `" ++ clause ++ "`")
+  } else {
+    lhs = b_str(bs, 0, st.pos).trim();
+    rhs = b_str(bs, st.pos + st.olen, n).trim();
+    if lhs.byte_len == 0 || rhs.byte_len == 0 {
+      #queryError("invalid filter clause `" ++ clause ++ "`")
+    } else { #ok((lhs, sop, rhs)) }
+  }
+}
+
+/// Unwraps optional outer double quotes from a string filter literal [lit], rejecting unmatched quotes.
+///
+/// ## Params
+/// - [lit]: Trimmed right-hand side filter literal.
+///
+/// ## Returns
+/// `#ok(unquoted)` or `#queryError(msg)` on unmatched quote.
+unquote_filter_str(lit: Utf8String) -> #ok(Utf8String) | #queryError(Utf8String) {
+  lbs = lit.bytes();
+  nb = lbs.len;
+  starts_q = nb >= 1 && b_get(lbs, 0) == BYTE_DQUOTE;
+  ends_q = nb >= 1 && b_get(lbs, nb - 1) == BYTE_DQUOTE;
+  if starts_q && ends_q && nb >= 2 { #ok(b_str(lbs, 1, nb - 1)) } else if starts_q || ends_q {
+    #queryError("unclosed string literal in filter")
+  } else { #ok(lit) }
 }

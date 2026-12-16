@@ -8,7 +8,19 @@ import css_parse.{Stylesheet, parse_decl_block};
 
 import html.{DomTree};
 
-import util.{b_str, class_list_contains_all, get_int, get_str, scan_ws, set_int};
+import util.{
+  DISP_BLOCK,
+  FLEX_ROW,
+  PROP_AUTO,
+  PROP_STRIDE,
+  PROP_UNSET,
+  b_str,
+  class_list_contains_all,
+  get_int,
+  get_str,
+  scan_ws,
+  set_int,
+};
 
 /// Running cascade priority accumulator over the 7 CSS property slots.
 ///
@@ -27,7 +39,7 @@ local struct CascadeAcc { vals: [int], best_s: [int], best_o: [int] }
 ///
 /// ## Returns
 /// Computed integer value for `(nid, slot)`.
-style_get(styles: [int], nid: int, slot: int) -> int = get_int(styles, nid * 7 + slot, 0);
+style_get(styles: [int], nid: int, slot: int) -> int = get_int(styles, nid * PROP_STRIDE + slot, 0);
 
 /// Writes 7 computed properties [vals] for node [nid] into [styles] in place (`RC=1`).
 ///
@@ -39,10 +51,10 @@ style_get(styles: [int], nid: int, slot: int) -> int = get_int(styles, nid * 7 +
 /// ## Returns
 /// Updated stride-7 computed styles table.
 style_set_node(styles: [int], nid: int, vals: [int]) -> [int] {
-  base = nid * 7;
+  base = nid * PROP_STRIDE;
   loop j {
     initial .out = styles;
-    while j < 7;
+    while j < PROP_STRIDE;
     out' = set_int(out, base + j, get_int(vals, j, 0));
   }.out
 }
@@ -75,14 +87,14 @@ local apply_rule_if_match(
     && (rc.byte_len == 0 || class_list_contains_all(cls, rc));
   if !ok { acc } else {
     sp = get_int(sheet.spec, rid, 0);
-    base = rid * 7;
+    base = rid * PROP_STRIDE;
     st = loop j {
       initial .vs = acc.vals;
       initial .bs = acc.best_s;
       initial .bo = acc.best_o;
-      while j < 7;
-      rv = get_int(sheet.props, base + j, -2);
-      if rv != -2 {
+      while j < PROP_STRIDE;
+      rv = get_int(sheet.props, base + j, PROP_UNSET);
+      if rv != PROP_UNSET {
         cur_s = get_int(bs, j, -1);
         cur_o = get_int(bo, j, -1);
         if sp > cur_s || sp == cur_s && rid >= cur_o {
@@ -172,12 +184,13 @@ local apply_class_buckets(
 /// Length-7 array `[w, h, pad, margin, disp, fdir, gap]`.
 compute_node_style(dom: DomTree, sheet: Stylesheet, nid: int) -> [int] {
   tag = get_str(dom.tags, nid, "");
-  if tag == "#root" || tag == "#text" { [-1, -1, 0, 0, 0, 0, 0] } else {
+  default_vals: [int] = [PROP_AUTO, PROP_AUTO, 0, 0, DISP_BLOCK, FLEX_ROW, 0];
+  if tag == "#root" || tag == "#text" { default_vals } else {
     dom_id = get_str(dom.dom_ids, nid, "");
     cls = get_str(dom.classes, nid, "");
     inl = get_str(dom.inline_styles, nid, "");
     acc0 = CascadeAcc(
-      vals: [-1, -1, 0, 0, 0, 0, 0],
+      vals: default_vals,
       best_s: [-1, -1, -1, -1, -1, -1, -1],
       best_o: [-1, -1, -1, -1, -1, -1, -1],
     );
@@ -198,9 +211,9 @@ compute_node_style(dom: DomTree, sheet: Stylesheet, nid: int) -> [int] {
       ib = parse_decl_block(inl);
       loop j {
         initial .vs = acc4.vals;
-        while j < 7;
-        iv = get_int(ib.props, j, -2);
-        if iv != -2 {
+        while j < PROP_STRIDE;
+        iv = get_int(ib.props, j, PROP_UNSET);
+        if iv != PROP_UNSET {
           vs' = set_int(vs, j, iv);
         };
       }.vs
@@ -224,7 +237,7 @@ compute_styles(dom: DomTree, sheet: Stylesheet) -> [int] {
     ns = compute_node_style(dom, sheet, i);
     out' = loop j {
       initial .acc = out;
-      while j < 7;
+      while j < PROP_STRIDE;
       acc' = acc.push(get_int(ns, j, 0));
     }.acc;
   }.out

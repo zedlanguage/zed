@@ -2,11 +2,21 @@
 //!
 //! All operators are strictly iterative (`<= O(n log n)` worst-case) and preserve deterministic ordering.
 
-import table.{CellVal, Table, get_cell, table_cell_str, table_col_index, table_gather_rows};
+import table.{
+  CellVal,
+  Table,
+  cmp_f64_total,
+  eval_op,
+  get_cell,
+  parse_filter_clause,
+  split_filter_clauses,
+  table_cell_str,
+  table_col_index,
+  table_gather_rows,
+  unquote_filter_str,
+};
 
 import util.{
-  b_get,
-  b_str,
   cmp_str,
   fill_ints,
   get_f64,
@@ -19,78 +29,14 @@ import util.{
   set_int,
 };
 
-/// Evaluates comparison operator [op] (`0:==, 1:!=, 2:<=, 3:>=, 4:<, 5:>`) on ordering sign [cmp].
-///
-/// ## Params
-/// - [op]: Operator code in `0..=5` matching `["==", "!=", "<=", ">=", "<", ">"]`.
-/// - [cmp]: Ordering sign (`-1`, `0`, or `1`).
-///
-/// ## Returns
-/// `true` iff [cmp] satisfies [op].
-local eval_op(op: int[0..=5], cmp: int) -> bool = match op {
-  0 -> cmp == 0,
-  1 -> cmp != 0,
-  2 -> cmp <= 0,
-  3 -> cmp >= 0,
-  4 -> cmp < 0,
-  5 -> cmp > 0,
-};
+/// Column type tag for `int` columns.
+local COL_INT = 0;
 
-/// Matches comparison operator starting at [p] in [bs], returning `(op_code, op_len)` or `(-1, 0)`.
-local match_filter_op(bs: Bytes, p: int, n: int) -> (int[-1..=5], int[0..=2]) {
-  b = b_get(bs, p);
-  b1 = if p + 1 < n then b_get(bs, p + 1) else 0;
-  if b == 61 && b1 == 61 then (0, 2) else if b == 33 && b1 == 61 then (1, 2) else if b == 60
-    && b1 == 61 then (2, 2) else if b == 62 && b1 == 61 then (3, 2) else if b == 60 then (4, 1) else if b
-    == 62 then (5, 1) else (-1, 0)
-}
+/// Column type tag for `f64` columns.
+local COL_FLOAT = 1;
 
-/// Parses a single filter clause `<col> <op> <lit>` into `(col, op_code, lit)` or `#queryError(msg)`.
-///
-/// Scans left-to-right outside double-quoted string literals so operators inside quoted values (such as
-/// `name != "a==b"`) never hijack the split.
-///
-/// ## Params
-/// - [clause]: Trimmed predicate clause string.
-///
-/// ## Returns
-/// `#ok((col_name, op_code, literal))` or `#queryError(msg)`.
-local parse_filter_clause(clause: Utf8String) -> #ok((Utf8String, int[0..=5], Utf8String))
-  | #queryError(Utf8String) {
-  bs = clause.bytes();
-  n = bs.len;
-  st = loop {
-    initial p = 0;
-    initial in_q = false;
-    initial .op: int[-1..=5] = -1;
-    initial .pos = -1;
-    initial .olen = 0;
-    while p < n && op < 0;
-    if b_get(bs, p) == 34 {
-      in_q' = !in_q;
-      p' = p + 1;
-    } else if !in_q {
-      (mo, ml) = match_filter_op(bs, p, n);
-      if mo >= 0 {
-        op' = mo;
-        pos' = p;
-        olen' = ml;
-      } else {
-        p' = p + 1;
-      };
-    } else {
-      p' = p + 1;
-    };
-  };
-  sop = st.op;
-  if sop < 0 { #queryError("invalid filter clause `" ++ clause ++ "`") } else {
-    lhs = b_str(bs, 0, st.pos).trim();
-    rhs = b_str(bs, st.pos + st.olen, n).trim();
-    if lhs.byte_len == 0 || rhs.byte_len == 0 {
-      #queryError("invalid filter clause `" ++ clause ++ "`")
-    } else { #ok((lhs, sop, rhs)) }
-  }
-}
+/// Column type tag for `Utf8String` columns.
+local COL_STR = 2;
 
 /// Returns `true` iff [cell] is `#null`.
 local is_null_cell(cell: CellVal) -> bool = match cell { #null -> true, (#i(_) | #f(_) | #s(_)) -> false };
@@ -98,7 +44,7 @@ local is_null_cell(cell: CellVal) -> bool = match cell { #null -> true, (#i(_) |
 /// Compares non-null [cell] against typed literal [rhs] returning `-1`, `0`, or `1`.
 local cmp_cell_val(cell: CellVal, rhs: CellVal) -> int = match cell {
   #i(a) -> match rhs { #i(b) -> if a < b then -1 else if a > b then 1 else 0, (#f(_) | #s(_) | #null) -> 0 },
-  #f(a) -> match rhs { #f(b) -> if a < b then -1 else if a > b then 1 else 0, (#i(_) | #s(_) | #null) -> 0 },
+  #f(a) -> match rhs { #f(b) -> cmp_f64_total(a, b), (#i(_) | #s(_) | #null) -> 0 },
   #s(a) -> match rhs { #s(b) -> cmp_str(a, b), (#i(_) | #f(_) | #null) -> 0 },
   #null -> 0,
 };
@@ -113,28 +59,21 @@ local cmp_cell_val(cell: CellVal, rhs: CellVal) -> int = match cell {
 /// - [lit]: Literal operand string.
 ///
 /// ## Returns
-/// Filtered row indices or `#queryError(msg)` on type mismatch.
+/// Filtered row indices or `#queryError(msg)` on type mismatch or unclosed quote.
 local apply_one_filter(t: Table, keep: [int], col: int, op: int[0..=5], lit: Utf8String) -> [int]
   | #queryError(Utf8String) {
-  ct = get_int(t.col_types, col, 2);
-  parsed: #ok(CellVal) | #queryError(Utf8String) = if ct == 0 {
+  ct = get_int(t.col_types, col, COL_STR);
+  parsed: #ok(CellVal) | #queryError(Utf8String) = if ct == COL_INT {
     match parse_int_strict(lit) {
       #invalidNum -> #queryError("expected integer literal for int column, got `" ++ lit ++ "`"),
       iv -> #ok(#i(iv)),
     }
-  } else if ct == 1 {
+  } else if ct == COL_FLOAT {
     match parse_f64_strict(lit) {
       #invalidNum -> #queryError("expected float literal for float column, got `" ++ lit ++ "`"),
       fv -> #ok(#f(fv)),
     }
-  } else {
-    lbs = lit.bytes();
-    nb = lbs.len;
-    unq = if nb >= 2 && b_get(lbs, 0) == 34 && b_get(lbs, nb - 1) == 34 { b_str(lbs, 1, nb - 1) } else {
-      lit
-    };
-    #ok(#s(unq))
-  };
+  } else { match unquote_filter_str(lit) { #queryError(m) -> #queryError(m), #ok(unq) -> #ok(#s(unq)) } };
   match parsed {
     #queryError(m) -> #queryError(m),
     #ok(rhs) -> {
@@ -174,33 +113,51 @@ local eval_filter_clause(t: Table, keep: [int], cl: Utf8String) -> [int]
 
 /// Filters [t] by a `&&`-conjunction of typed predicates `<col> <op> <lit>` in `$O(R \cdot P)$` time.
 ///
+/// Splits conjunctions outside double-quoted string literals and fails closed on unclosed quotes.
+///
 /// ## Params
 /// - [t]: Source table.
-/// - [expr]: Predicate expression string (e.g. `"dept == eng && score >= 80"`).
+/// - [expr]: Predicate expression string (e.g. `"dept == \"R&&D\" && score >= 80"`).
 ///
 /// ## Returns
 /// Filtered [Table] or `#queryError(msg)`.
-table_filter(t: Table, expr: Utf8String) -> Table | #queryError(Utf8String) {
-  clauses = expr.split("&&");
-  init_rows = loop r {
-    initial .out: [int] = [];
-    while r < t.n_rows;
-    out' = out.push(r);
-  }.out;
-  st = loop i {
-    initial .keep = init_rows;
-    initial .err = "";
-    while i < clauses.len && err.byte_len == 0;
-    match eval_filter_clause(t, keep, get_str(clauses, i, "").trim()) {
-      #queryError(m) -> {
-        err' = m;
-      },
-      next_keep -> {
-        keep' = next_keep;
-      },
+table_filter(t: Table, expr: Utf8String) -> Table | #queryError(Utf8String) = match split_filter_clauses(
+  expr,
+) {
+  #queryError(m) -> #queryError(m),
+  #ok(clauses) -> {
+    init_rows = loop r {
+      initial .out: [int] = [];
+      while r < t.n_rows;
+      out' = out.push(r);
+    }.out;
+    st = loop i {
+      initial .keep = init_rows;
+      initial .err = "";
+      while i < clauses.len && err.byte_len == 0;
+      match eval_filter_clause(t, keep, get_str(clauses, i, "").trim()) {
+        #queryError(m) -> {
+          err' = m;
+        },
+        next_keep -> {
+          keep' = next_keep;
+        },
+      };
     };
-  };
-  if st.err.byte_len > 0 then #queryError(st.err) else table_gather_rows(t, st.keep)
+    if st.err.byte_len > 0 then #queryError(st.err) else table_gather_rows(t, st.keep)
+  },
+};
+
+/// Copies columns [cids] from [t] into a compact column-major [CellVal] slab.
+local gather_projected_cells(t: Table, cids: [int]) -> [CellVal] {
+  nr = t.n_rows;
+  if nr <= 0 { [] } else {
+    for k in 0..<cids.len * nr {
+      ci = k div nr;
+      r = k mod nr;
+      get_cell(t.cells, get_int(cids, ci, 0) * nr + r)
+    }
+  }
 }
 
 /// Projects and reorders unique columns [cols] from [t] in `$O(R \cdot K)$` time.
@@ -234,7 +191,7 @@ table_project(t: Table, cols: [Utf8String]) -> Table | #queryError(Utf8String) =
           seen' = seen.set(nm, 1);
           cids' = cids.push(cidx);
           names' = names.push(nm);
-          types' = types.push(get_int(t.col_types, cidx, 2));
+          types' = types.push(get_int(t.col_types, cidx, COL_STR));
         },
       };
     };
@@ -250,20 +207,7 @@ table_project(t: Table, cols: [Utf8String]) -> Table | #queryError(Utf8String) =
   }
 };
 
-/// Accumulator holding per-group Neumaier aggregates during `table_group_by`.
-
-/// Copies columns [cids] from [t] into a compact column-major [CellVal] slab.
-local gather_projected_cells(t: Table, cids: [int]) -> [CellVal] {
-  nr = t.n_rows;
-  if nr <= 0 { [] } else {
-    for k in 0..<cids.len * nr {
-      ci = k div nr;
-      r = k mod nr;
-      get_cell(t.cells, get_int(cids, ci, 0) * nr + r)
-    }
-  }
-}
-
+/// Accumulator holding per-group Neumaier aggregates during [table_group_by].
 ///
 /// ## Fields
 /// - [gmap]: Map from group key string to dense group index.
@@ -359,7 +303,7 @@ table_group_by(t: Table, key_col: Utf8String, val_col: Utf8String) -> Table
   #notFound -> #queryError("unknown group_by key column `" ++ key_col ++ "`"),
   kc -> match table_col_index(t, val_col) {
     #notFound -> #queryError("unknown group_by value column `" ++ val_col ++ "`"),
-    vc -> if get_int(t.col_types, vc, 2) == 2 {
+    vc -> if get_int(t.col_types, vc, COL_STR) == COL_STR {
       #queryError("group_by value column `" ++ val_col ++ "` must be numeric")
     } else {
       kbase = kc * t.n_rows;
@@ -381,7 +325,7 @@ table_group_by(t: Table, key_col: Utf8String, val_col: Utf8String) -> Table
       }.a;
       Table(
         col_names: [key_col, "count", "sum", "min", "max", "mean"],
-        col_types: [2, 0, 1, 1, 1, 1],
+        col_types: [COL_STR, COL_INT, COL_FLOAT, COL_FLOAT, COL_FLOAT, COL_FLOAT],
         n_rows: acc.gkeys.len,
         n_cols: 6,
         cells: build_group_cells(acc),

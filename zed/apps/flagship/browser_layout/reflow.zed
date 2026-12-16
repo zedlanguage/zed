@@ -10,7 +10,24 @@ import html.{DomTree};
 
 import layout.{LayoutState, measure_node, position_children, subtree_bfs};
 
-import util.{get_int, get_str, set_int, set_str};
+import util.{
+  DISP_NONE,
+  PROP_DISPLAY,
+  PROP_FLEX_DIR,
+  PROP_GAP,
+  PROP_MARGIN,
+  PROP_PADDING,
+  get_int,
+  get_str,
+  set_int,
+  set_str,
+};
+
+/// Queue tag forcing full visible-subtree repositioning during multi-level unhiding.
+local TAG_FORCE_SUBTREE = -2;
+
+/// Queue tag marking a moved non-chain container.
+local TAG_MOVED_NODE = -1;
 
 /// Returns `true` iff any strict ancestor of [u] has `display: none` (`$O(\text{depth})$`).
 ///
@@ -25,7 +42,7 @@ local has_hidden_ancestor(dom: DomTree, styles: [int], u: int) -> bool = loop {
   initial cur = get_int(dom.parent, u, -1);
   initial .hidden = false;
   while cur >= 0 && !hidden;
-  if style_get(styles, cur, 4) == 2 {
+  if style_get(styles, cur, PROP_DISPLAY) == DISP_NONE {
     hidden' = true;
   } else {
     cur' = get_int(dom.parent, cur, -1);
@@ -97,8 +114,8 @@ local measure_shown_subtree(dom: DomTree, styles: [int], state: LayoutState, nod
 /// Top-down dirty-cone repositioning from [root_u] in `$O(\text{cone})$` without scanning [chain].
 ///
 /// Encodes per-node traversal state in a single parallel tag `q_tag`: `>= 0` is the node's index in [chain]
-/// (giving `$O(1)$` lookup of the sole dirty child `chain[ci - 1]`), `-1` is a moved non-chain container, and
-/// `-2` forces repositioning of the entire visible subtree (used when unhiding multi-level subtrees).
+/// (giving `$O(1)$` lookup of the sole dirty child `chain[ci - 1]`), `TAG_MOVED_NODE` is a moved non-chain
+/// container, and `TAG_FORCE_SUBTREE` forces repositioning of the entire visible subtree.
 ///
 /// ## Params
 /// - [dom]: DOM tree.
@@ -124,7 +141,7 @@ local reposition_dirty_cone(
   chain: [int],
   force_sub: int,
 ) -> ([int], [int], int) {
-  root_tag = if root_u == force_sub then -2 else chain.len - 1;
+  root_tag = if root_u == force_sub then TAG_FORCE_SUBTREE else chain.len - 1;
   st = loop {
     initial q: [int] = [root_u];
     initial q_tag: [int] = [root_tag];
@@ -134,24 +151,24 @@ local reposition_dirty_cone(
     initial .touched = 0;
     while head < q.len;
     u = get_int(q, head, 0);
-    tag = get_int(q_tag, head, -1);
+    tag = get_int(q_tag, head, TAG_MOVED_NODE);
     next_c = if tag > 0 then get_int(chain, tag - 1, -1) else -1;
-    if style_get(styles, u, 4) != 2 && get_int(dom.first_child, u, -1) >= 0 {
+    if style_get(styles, u, PROP_DISPLAY) != DISP_NONE && get_int(dom.first_child, u, -1) >= 0 {
       (nx, ny) = position_children(dom, styles, xs, ys, ws, hs, u);
       enq = loop {
         initial c = get_int(dom.first_child, u, -1);
         initial .q2 = q;
         initial .t2 = q_tag;
         while c >= 0;
-        cf = tag == -2 || c == force_sub;
+        cf = tag == TAG_FORCE_SUBTREE || c == force_sub;
         is_ch = c == next_c;
         moved = cf
           || is_ch
           || get_int(nx, c, 0) != get_int(xs, c, 0)
           || get_int(ny, c, 0) != get_int(ys, c, 0);
-        if moved && style_get(styles, c, 4) != 2 && get_int(dom.first_child, c, -1) >= 0 {
+        if moved && style_get(styles, c, PROP_DISPLAY) != DISP_NONE && get_int(dom.first_child, c, -1) >= 0 {
           q2' = q2.push(c);
-          t2' = t2.push(if cf then -2 else if is_ch then tag - 1 else -1);
+          t2' = t2.push(if cf then TAG_FORCE_SUBTREE else if is_ch then tag - 1 else TAG_MOVED_NODE);
         };
         c' = get_int(dom.next_sibling, c, -1);
       };
@@ -269,15 +286,17 @@ reflow_inline_style(state: LayoutState, node_id: int, new_inline_style: Utf8Stri
     if has_hidden_ancestor(dom1, styles1, node_id) {
       state with { dom = dom1, styles = styles1, recomputed = 1, early_cutoffs = state.early_cutoffs + 1 }
     } else {
-      old_disp = style_get(state.styles, node_id, 4);
-      new_disp = get_int(ns, 4, 0);
-      hid = old_disp != 2 && new_disp == 2;
-      shown = old_disp == 2 && new_disp != 2;
-      parent_dirty = style_get(state.styles, node_id, 3) != get_int(ns, 3, 0) || hid || shown;
+      old_disp = style_get(state.styles, node_id, PROP_DISPLAY);
+      new_disp = get_int(ns, PROP_DISPLAY, 0);
+      hid = old_disp != DISP_NONE && new_disp == DISP_NONE;
+      shown = old_disp == DISP_NONE && new_disp != DISP_NONE;
+      parent_dirty = style_get(state.styles, node_id, PROP_MARGIN) != get_int(ns, PROP_MARGIN, 0)
+        || hid
+        || shown;
       kids_dirty = shown
-        || style_get(state.styles, node_id, 2) != get_int(ns, 2, 0)
-        || style_get(state.styles, node_id, 5) != get_int(ns, 5, 0)
-        || style_get(state.styles, node_id, 6) != get_int(ns, 6, 0)
+        || style_get(state.styles, node_id, PROP_PADDING) != get_int(ns, PROP_PADDING, 0)
+        || style_get(state.styles, node_id, PROP_FLEX_DIR) != get_int(ns, PROP_FLEX_DIR, 0)
+        || style_get(state.styles, node_id, PROP_GAP) != get_int(ns, PROP_GAP, 0)
         || old_disp != new_disp;
       prep = if hid {
         (xs1, ys1, ws1, hs1, cnt) = zero_hidden_subtree(dom1, styles1, state, node_id);
@@ -341,7 +360,8 @@ reflow_text(state: LayoutState, node_id: int, new_text: Utf8String) -> LayoutSta
     };
     if target < 0 { state } else {
       dom1 = state.dom with { texts = set_str(state.dom.texts, target, new_text.trim()) };
-      if style_get(state.styles, target, 4) == 2 || has_hidden_ancestor(dom1, state.styles, target) {
+      if style_get(state.styles, target, PROP_DISPLAY) == DISP_NONE
+        || has_hidden_ancestor(dom1, state.styles, target) {
         state with { dom = dom1, recomputed = 1, early_cutoffs = state.early_cutoffs + 1 }
       } else {
         spec = DirtyConeSpec(

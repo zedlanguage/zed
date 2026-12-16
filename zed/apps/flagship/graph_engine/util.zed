@@ -358,11 +358,10 @@ split_ws_tokens(s: Utf8String) -> [Utf8String] {
 /// ## Returns
 /// Concatenated string.
 join_ints(xs: [int], sep: Utf8String) -> Utf8String = loop i {
-  initial .out = "";
+  initial .parts: [Utf8String] = [];
   while i < xs.len;
-  pre = if i > 0 then sep else "";
-  out' = out ++ pre ++ Utf8String(get_int(xs, i, 0));
-}.out;
+  parts' = parts.push(Utf8String(get_int(xs, i, 0)));
+}.parts.concat(sep);
 
 /// Regression test: `parse_int_strict` accepts `i64::MIN` and rejects trailing-digit overflow
 /// (`"-92233720368547758080"`).

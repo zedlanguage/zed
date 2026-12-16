@@ -2,9 +2,37 @@
 //!
 //! Parses standard elements (`div`, `p`, `section`, `span`, and arbitrary ASCII tag names), attributes (`id`,
 //! `class`, `style`), self-closing and void elements, comments (`<!-- ... -->`), and arbitrary UTF-8 text
-//! nodes in a single `Bytes`-backed `$O(N \log K)$` pass with zero native recursion.
+//! nodes in a single `Bytes`-backed `$O(N \log K)$` pass with zero native recursion and bounded nesting
+//! depth.
 
 import util.{b_get, b_str, find_byte, get_int, is_ascii_ws, scan_name_end, scan_ws, set_int};
+
+/// Maximum open-element nesting depth below `#root` preventing deep-nesting DoS.
+MAX_DOM_DEPTH = 256;
+
+/// ASCII code for `'!'`.
+local BYTE_BANG = 33;
+
+/// ASCII code for `'"'`.
+local BYTE_DQUOTE = 34;
+
+/// ASCII code for `'\''`.
+local BYTE_SQUOTE = 39;
+
+/// ASCII code for `'-'`.
+local BYTE_DASH = 45;
+
+/// ASCII code for `'/'`.
+local BYTE_SLASH = 47;
+
+/// ASCII code for `'<'`.
+local BYTE_LT = 60;
+
+/// ASCII code for `'='`.
+local BYTE_EQ = 61;
+
+/// ASCII code for `'>'`.
+local BYTE_GT = 62;
 
 /// Flat-arena DOM tree indexed by dense non-negative node IDs (`0` is always `#root`).
 ///
@@ -19,7 +47,7 @@ import util.{b_get, b_str, find_byte, get_int, is_ascii_ws, scan_name_end, scan_
 /// - [last_child]: Last child index (`-1` when childless).
 /// - [next_sibling]: Next sibling index (`-1` when last child).
 /// - [id_index]: Map from non-empty HTML `id` attribute to its node index.
-/// - [recovered_errors]: Number of malformed-tag/quote/comment recoveries performed during parsing.
+/// - [recovered_errors]: Number of malformed-tag/quote/comment/depth recoveries performed during parsing.
 struct DomTree {
   tags: [Utf8String],
   dom_ids: [Utf8String],
@@ -61,12 +89,15 @@ local struct ParsedTagAttrs {
 ///
 /// ## Returns
 /// `true` for void elements (`br`, `hr`, `img`, `input`, `meta`, `link`).
-local is_void_tag(tag: Utf8String) -> bool = tag == "br"
-  || tag == "hr"
-  || tag == "img"
-  || tag == "input"
-  || tag == "meta"
-  || tag == "link";
+local is_void_tag(tag: Utf8String) -> bool = match tag {
+  "br" -> true,
+  "hr" -> true,
+  "img" -> true,
+  "input" -> true,
+  "meta" -> true,
+  "link" -> true,
+  _ -> false,
+};
 
 /// Creates an empty [DomTree] seeded with synthetic `#root` at node index `0`.
 ///
@@ -159,13 +190,13 @@ local parse_attr_val(bs: Bytes, pos: int) -> (Utf8String, int, int) {
   p0 = scan_ws(bs, pos, true);
   if p0 >= n { ("", n, 1) } else {
     q = b_get(bs, p0);
-    if q == 34 || q == 39 {
+    if q == BYTE_DQUOTE || q == BYTE_SQUOTE {
       end_q = find_byte(bs, p0 + 1, q);
       if end_q < n then (b_str(bs, p0 + 1, end_q), end_q + 1, 0) else (b_str(bs, p0 + 1, n), n, 1)
     } else {
       end_u = loop {
         initial .k = p0;
-        while k < n && !is_ascii_ws(b_get(bs, k)) && b_get(bs, k) != 62 && b_get(bs, k) != 47;
+        while k < n && !is_ascii_ws(b_get(bs, k)) && b_get(bs, k) != BYTE_GT && b_get(bs, k) != BYTE_SLASH;
         k' = k + 1;
       }.k;
       (b_str(bs, p0, end_u), end_u, 0)
@@ -186,26 +217,28 @@ local step_tag_attr(bs: Bytes, st: ParsedTagAttrs) -> ParsedTagAttrs {
   q = scan_ws(bs, st.next_pos, true);
   if q >= n { st with { errors = st.errors + 1, next_pos = n, done = true } } else {
     b = b_get(bs, q);
-    if b == 62 { st with { next_pos = q + 1, done = true } } else if b == 47 {
-      if q + 1 < n && b_get(bs, q + 1) == 62 {
+    match b {
+      62 -> st with { next_pos = q + 1, done = true },
+      47 -> if q + 1 < n && b_get(bs, q + 1) == BYTE_GT {
         st with { self_closing = true, next_pos = q + 2, done = true }
-      } else { st with { errors = st.errors + 1, next_pos = q + 1 } }
-    } else {
-      ne = scan_name_end(bs, q);
-      if ne == q { st with { errors = st.errors + 1, next_pos = q + 1 } } else {
-        attr = b_str(bs, q, ne).lower();
-        after_name = scan_ws(bs, ne, true);
-        if after_name < n && b_get(bs, after_name) == 61 {
-          (av, next_p, av_err) = parse_attr_val(bs, after_name + 1);
-          st with {
-            dom_id = if attr == "id" then av else st.dom_id,
-            cls = if attr == "class" then av else st.cls,
-            style = if attr == "style" then av else st.style,
-            errors = st.errors + av_err,
-            next_pos = next_p,
-          }
-        } else { st with { next_pos = after_name } }
-      }
+      } else { st with { errors = st.errors + 1, next_pos = q + 1 } },
+      _ -> {
+        ne = scan_name_end(bs, q);
+        if ne == q { st with { errors = st.errors + 1, next_pos = q + 1 } } else {
+          attr = b_str(bs, q, ne).lower();
+          after_name = scan_ws(bs, ne, true);
+          if after_name < n && b_get(bs, after_name) == BYTE_EQ {
+            (av, next_p, av_err) = parse_attr_val(bs, after_name + 1);
+            st with {
+              dom_id = if attr == "id" then av else st.dom_id,
+              cls = if attr == "class" then av else st.cls,
+              style = if attr == "style" then av else st.style,
+              errors = st.errors + av_err,
+              next_pos = next_p,
+            }
+          } else { st with { next_pos = after_name } }
+        }
+      },
     }
   }
 }
@@ -251,7 +284,7 @@ local skip_comment(bs: Bytes, pos: int) -> (int, int) {
     initial .k = pos + 4;
     initial .closed = false;
     while k + 2 < n && !closed;
-    if b_get(bs, k) == 45 && b_get(bs, k + 1) == 45 && b_get(bs, k + 2) == 62 {
+    if b_get(bs, k) == BYTE_DASH && b_get(bs, k + 1) == BYTE_DASH && b_get(bs, k + 2) == BYTE_GT {
       closed' = true;
       k' = k + 3;
     } else {
@@ -328,6 +361,9 @@ local struct HtmlParseSt { dom: DomTree, stack: [int], counts: Map(Utf8String, i
 
 /// Processes one `<...>` markup construct starting at `st.pos` in [bs].
 ///
+/// Caps open-element nesting depth at `MAX_DOM_DEPTH`, attaching deeper children at the capped parent and
+/// recording each capped push in `st.errs`.
+///
 /// ## Params
 /// - [bs]: HTML UTF-8 byte buffer.
 /// - [st]: Incoming [HtmlParseSt].
@@ -337,13 +373,16 @@ local struct HtmlParseSt { dom: DomTree, stack: [int], counts: Map(Utf8String, i
 local step_html_tag(bs: Bytes, st: HtmlParseSt) -> HtmlParseSt {
   n = bs.len;
   p = st.pos;
-  if p + 3 < n && b_get(bs, p + 1) == 33 && b_get(bs, p + 2) == 45 && b_get(bs, p + 3) == 45 {
+  if p + 3 < n
+    && b_get(bs, p + 1) == BYTE_BANG
+    && b_get(bs, p + 2) == BYTE_DASH
+    && b_get(bs, p + 3) == BYTE_DASH {
     (next_p, cm_err) = skip_comment(bs, p);
     st with { errs = st.errs + cm_err, pos = next_p }
-  } else if p + 1 < n && b_get(bs, p + 1) == 47 {
+  } else if p + 1 < n && b_get(bs, p + 1) == BYTE_SLASH {
     ns = scan_ws(bs, p + 2, true);
     ne = scan_name_end(bs, ns);
-    gt = find_byte(bs, ne, 62);
+    gt = find_byte(bs, ne, BYTE_GT);
     ctag = b_str(bs, ns, ne).lower();
     np = if gt < n then gt + 1 else n;
     if ctag.byte_len == 0 { st with { errs = st.errs + 1, pos = np } } else {
@@ -359,11 +398,13 @@ local step_html_tag(bs: Bytes, st: HtmlParseSt) -> HtmlParseSt {
       new_id = st.dom.tags.len;
       dom2 = dom_push_node(st.dom, par, tag, attrs.dom_id, attrs.cls, attrs.style, "");
       push_open = !attrs.self_closing && !is_void_tag(tag);
+      depth_capped = push_open && st.stack.len > MAX_DOM_DEPTH;
+      can_push = push_open && !depth_capped;
       HtmlParseSt(
         dom: dom2,
-        stack: if push_open then st.stack.push(new_id) else st.stack,
-        counts: if push_open then bump_open_count(st.counts, tag, 1) else st.counts,
-        errs: st.errs + attrs.errors,
+        stack: if can_push then st.stack.push(new_id) else st.stack,
+        counts: if can_push then bump_open_count(st.counts, tag, 1) else st.counts,
+        errs: st.errs + attrs.errors + (if depth_capped then 1 else 0),
         pos: attrs.next_pos,
       )
     }
@@ -372,8 +413,8 @@ local step_html_tag(bs: Bytes, st: HtmlParseSt) -> HtmlParseSt {
 
 /// Parses an HTML document string [src] into a flat-arena [DomTree] in `$O(N \log K)$` time.
 ///
-/// Recovers cleanly from unclosed tags, mismatched closing tags, stray `</tag>`, unclosed comments, and
-/// unclosed attribute quotes, recording the recovery count in `recovered_errors`.
+/// Recovers cleanly from unclosed tags, mismatched closing tags, stray `</tag>`, unclosed comments, unclosed
+/// attribute quotes, and nesting depths beyond `MAX_DOM_DEPTH`, recording recoveries in `recovered_errors`.
 ///
 /// ## Params
 /// - [src]: Raw HTML markup string (arbitrary valid UTF-8).
@@ -388,10 +429,10 @@ parse_html(src: Utf8String) -> DomTree {
   fin = loop {
     initial .st = init_st;
     while st.pos < n;
-    if b_get(bs, st.pos) == 60 {
+    if b_get(bs, st.pos) == BYTE_LT {
       st' = step_html_tag(bs, st);
     } else {
-      te = find_byte(bs, st.pos, 60);
+      te = find_byte(bs, st.pos, BYTE_LT);
       txt = b_str(bs, st.pos, te).trim();
       dom2 = if txt.byte_len > 0 {
         dom_push_node(st.dom, get_int(st.stack, st.stack.len - 1, 0), "#text", "", "", "", txt)

@@ -1,7 +1,67 @@
-//! Shared `RC=1` flat-arena array helpers and UTF-8-safe `Bytes` scanning primitives for the layout engine.
+//! Shared `RC=1` flat-arena array helpers, CSS/HTML constants, and UTF-8-safe `Bytes` scanning primitives.
 //!
 //! All helpers stay strictly pure (`PortCaps = []`) and bounds-check before `.set` so Perceus reuses uniquely
 //! owned buffers in `$O(1)$` time without copy-on-write aliasing.
+
+/// Flat stride-7 CSS property slot for `width`.
+PROP_WIDTH = 0;
+
+/// Flat stride-7 CSS property slot for `height`.
+PROP_HEIGHT = 1;
+
+/// Flat stride-7 CSS property slot for `padding`.
+PROP_PADDING = 2;
+
+/// Flat stride-7 CSS property slot for `margin`.
+PROP_MARGIN = 3;
+
+/// Flat stride-7 CSS property slot for `display`.
+PROP_DISPLAY = 4;
+
+/// Flat stride-7 CSS property slot for `flex-direction`.
+PROP_FLEX_DIR = 5;
+
+/// Flat stride-7 CSS property slot for `gap`.
+PROP_GAP = 6;
+
+/// Number of CSS property slots stored per node and per stylesheet rule.
+PROP_STRIDE = 7;
+
+/// Sentinel marking an unset CSS property in a declaration block or rule.
+PROP_UNSET = -2;
+
+/// Sentinel marking an `auto` CSS dimension (`width: auto` or `height: auto`).
+PROP_AUTO = -1;
+
+/// Computed `display: block` enum code.
+DISP_BLOCK = 0;
+
+/// Computed `display: flex` enum code.
+DISP_FLEX = 1;
+
+/// Computed `display: none` enum code.
+DISP_NONE = 2;
+
+/// Computed `flex-direction: row` enum code.
+FLEX_ROW = 0;
+
+/// Computed `flex-direction: column` enum code.
+FLEX_COLUMN = 1;
+
+/// Maximum integer accepted by [parse_nonneg_int].
+MAX_NONNEG_INT = 1_000_000_000;
+
+/// Maximum ASCII digit length accepted by [parse_nonneg_int].
+MAX_NONNEG_DIGITS = 10;
+
+/// ASCII code for `'0'`.
+BYTE_ZERO = 48;
+
+/// ASCII code for `'p'`.
+BYTE_LOWER_P = 112;
+
+/// ASCII code for `'x'`.
+BYTE_LOWER_X = 120;
 
 /// Reads `xs[idx]` or returns [fallback] when out of bounds.
 ///
@@ -184,15 +244,15 @@ scan_name_end(bs: Bytes, from: int) -> int {
 parse_nonneg_int(raw: Utf8String) -> int | #invalidInt {
   bs = raw.trim().bytes();
   n = bs.len;
-  if n == 0 || n > 10 { #invalidInt } else {
+  if n == 0 || n > MAX_NONNEG_DIGITS { #invalidInt } else {
     st = loop i {
       initial .acc = 0;
       initial .ok = true;
       while i < n && ok;
       b = b_get(bs, i);
       if b is int[48..=57] {
-        nxt = acc * 10 + (b - 48);
-        if nxt > 1_000_000_000 {
+        nxt = acc * 10 + (b - BYTE_ZERO);
+        if nxt > MAX_NONNEG_INT {
           ok' = false;
         } else {
           acc' = nxt;
@@ -219,7 +279,7 @@ parse_px_int(raw: Utf8String) -> int | #invalidInt {
   s = raw.trim().lower();
   bs = s.bytes();
   n = bs.len;
-  has_px = n >= 2 && b_get(bs, n - 2) == 112 && b_get(bs, n - 1) == 120;
+  has_px = n >= 2 && b_get(bs, n - 2) == BYTE_LOWER_P && b_get(bs, n - 1) == BYTE_LOWER_X;
   if has_px && n >= 3 && is_ascii_ws(b_get(bs, n - 3)) { #invalidInt } else {
     body = if has_px then b_str(bs, 0, n - 2) else s;
     parse_nonneg_int(body)

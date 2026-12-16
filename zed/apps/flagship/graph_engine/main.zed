@@ -3,7 +3,7 @@
 //! Usage:
 //! `graph_engine <dijkstra|scc|topo|mst|pagerank|all> <edges|adj> <directed|undirected> <data> [src] [dst]`.
 
-import csr.{CsrGraph, parse_adj_list, parse_edge_list};
+import csr.{CsrGraph, build_csr, parse_adj_list, parse_edge_list};
 
 import dijkstra.{dijkstra_shortest_paths, reconstruct_path};
 
@@ -12,6 +12,21 @@ import mst_pr.{kruskal_mst, pagerank};
 import scc_topo.{kahn_topo_sort, tarjan_scc};
 
 import util.{get_bool, get_f64, get_int, get_str, join_ints, parse_int_strict};
+
+/// Default PageRank damping factor (`0.85`).
+local PR_DAMPING = 0.85;
+
+/// Default PageRank convergence tolerance (`1.0e-9`).
+local PR_TOL = 1.0e-9;
+
+/// Default maximum PageRank iterations (`100`).
+local PR_MAX_ITERS = 100;
+
+/// Scale factor for deterministic micro-unit PageRank display (`1e6`).
+local PR_MICRO_SCALE = 1000000.0;
+
+/// Half-unit rounding offset for micro-unit PageRank display.
+local PR_ROUND_HALF = 0.5;
 
 /// Formats Dijkstra shortest paths and target path reconstruction for `(g, src, dst)`.
 ///
@@ -31,12 +46,11 @@ local format_dijkstra(g: CsrGraph, src: int, dst: int, has_dst: bool) -> #ok(Utf
     #graphError(m) -> #err("dijkstra error: " ++ m ++ "\n"),
     res -> {
       dists = loop u {
-        initial .s = "";
+        initial .parts: [Utf8String] = [];
         while u < g.n_verts;
-        pre = if u > 0 then "," else "";
         tok = if get_bool(res.reachable, u, false) then Utf8String(get_f64(res.dist, u, 0.0)) else "inf";
-        s' = s ++ pre ++ Utf8String(u) ++ ":" ++ tok;
-      }.s;
+        parts' = parts.push(Utf8String(u) ++ ":" ++ tok);
+      }.parts.concat(",");
       path_line = if has_dst {
         match reconstruct_path(res, dst) {
           #unreachable -> "PATH dst=" ++ Utf8String(dst) ++ " dist=inf path=none\n",
@@ -64,13 +78,12 @@ local format_dijkstra(g: CsrGraph, src: int, dst: int, has_dst: bool) -> #ok(Utf
 local format_scc(g: CsrGraph) -> Utf8String {
   r = tarjan_scc(g);
   body = loop c {
-    initial .s = "";
+    initial .parts: [Utf8String] = [];
     while c < r.comp_count;
     lo = get_int(r.comp_offsets, c, 0);
     hi = get_int(r.comp_offsets, c + 1, lo);
-    pre = if c > 0 then ";" else "";
-    s' = s ++ pre ++ "[" ++ join_ints(r.comp_nodes.slice(lo, hi), ",") ++ "]";
-  }.s;
+    parts' = parts.push("[" ++ join_ints(r.comp_nodes.slice(lo, hi), ",") ++ "]");
+  }.parts.concat(";");
   "SCC count=" ++ Utf8String(r.comp_count) ++ " comps=" ++ body ++ "\n"
 }
 
@@ -96,17 +109,15 @@ local format_topo(g: CsrGraph) -> Utf8String = match kahn_topo_sort(g) {
 local format_mst(g: CsrGraph) -> Utf8String {
   r = kruskal_mst(g);
   elist = loop i {
-    initial .s = "";
+    initial .parts: [Utf8String] = [];
     while i < r.edge_u.len;
-    pre = if i > 0 then "," else "";
-    s' = s
-      ++ pre
-      ++ Utf8String(get_int(r.edge_u, i, 0))
+    item = Utf8String(get_int(r.edge_u, i, 0))
       ++ "-"
       ++ Utf8String(get_int(r.edge_v, i, 0))
       ++ ":"
       ++ Utf8String(get_f64(r.edge_w, i, 0.0));
-  }.s;
+    parts' = parts.push(item);
+  }.parts.concat(",");
   "MST edges="
     ++ Utf8String(r.edge_u.len)
     ++ " components="
@@ -126,15 +137,14 @@ local format_mst(g: CsrGraph) -> Utf8String {
 /// ## Returns
 /// Formatted PageRank summary line.
 local format_pagerank(g: CsrGraph) -> Utf8String {
-  r = pagerank(g, 0.85, 1.0e-9, 100);
+  r = pagerank(g, PR_DAMPING, PR_TOL, PR_MAX_ITERS);
   scores = loop u {
-    initial .s = "";
+    initial .parts: [Utf8String] = [];
     while u < r.scores.len;
-    pre = if u > 0 then "," else "";
     // Scale by 1e6 and round to nearest micro-unit for clean deterministic display.
-    scaled = int(get_f64(r.scores, u, 0.0) * 1000000.0 + 0.5) else #notFinite -> 0;
-    s' = s ++ pre ++ Utf8String(u) ++ ":" ++ Utf8String(scaled);
-  }.s;
+    scaled = int(get_f64(r.scores, u, 0.0) * PR_MICRO_SCALE + PR_ROUND_HALF) else #notFinite -> 0;
+    parts' = parts.push(Utf8String(u) ++ ":" ++ Utf8String(scaled));
+  }.parts.concat(",");
   conv_s = if r.converged then "true" else "false";
   "PAGERANK iters="
     ++ Utf8String(r.iterations)
@@ -177,10 +187,11 @@ dispatch_cli(args: [Utf8String]) -> #ok(Utf8String) | #err(Utf8String) = if args
     #err("error: expected `directed` or `undirected`, got `" ++ dir_s ++ "`\n")
   } else {
     directed = dir_s == "directed";
-    parsed = if fmt == "edges" then parse_edge_list(data, directed) else if fmt == "adj" then parse_adj_list(
-      data,
-      directed,
-    ) else #graphError("unsupported format `" ++ fmt ++ "`");
+    parsed = match fmt {
+      "edges" -> parse_edge_list(data, directed),
+      "adj" -> parse_adj_list(data, directed),
+      _ -> #graphError("unsupported format `" ++ fmt ++ "`"),
+    };
     match parsed {
       #graphError(m) -> #err("parse error: " ++ m ++ "\n"),
       g -> match opt_int_arg(args, 5, 0) {
@@ -227,3 +238,86 @@ main(m: MainArgs) -> int = match dispatch_cli(m.args) {
     1
   },
 };
+
+/// PageRank damping factor for regression checks.
+local TEST_DAMPING = 0.85;
+
+/// PageRank tolerance for regression checks.
+local TEST_TOL = 1.0e-9;
+
+/// PageRank iteration limit for regression checks.
+local TEST_MAX_ITER = 100;
+
+/// Adversarial negative control: Dijkstra fails closed on negative, `NaN`, and `+Inf` edge weights.
+test_dijkstra_rejects_negative_and_non_finite_weights() -> bool {
+  g_neg = CsrGraph(
+    n_verts: 2,
+    directed: true,
+    offsets: [0, 1, 1],
+    targets: [1],
+    weights: [-1.0],
+    raw_u: [0],
+    raw_v: [1],
+    raw_w: [-1.0],
+  );
+  neg_ok = match dijkstra_shortest_paths(g_neg, 0) { #graphError(_) -> true, _ -> false };
+  g_nan = CsrGraph(
+    n_verts: 2,
+    directed: true,
+    offsets: [0, 1, 1],
+    targets: [1],
+    weights: [0.0 / 0.0],
+    raw_u: [0],
+    raw_v: [1],
+    raw_w: [0.0 / 0.0],
+  );
+  nan_ok = match dijkstra_shortest_paths(g_nan, 0) { #graphError(_) -> true, _ -> false };
+  g_inf = CsrGraph(
+    n_verts: 2,
+    directed: true,
+    offsets: [0, 1, 1],
+    targets: [1],
+    weights: [1.0 / 0.0],
+    raw_u: [0],
+    raw_v: [1],
+    raw_w: [1.0 / 0.0],
+  );
+  inf_ok = match dijkstra_shortest_paths(g_inf, 0) { #graphError(_) -> true, _ -> false };
+  neg_ok && nan_ok && inf_ok
+}
+
+/// Regression: disconnected graphs preserve unreachable status, multi-component MSF, and PageRank sum.
+test_disconnected_graph_edge_cases() -> bool {
+  src = "# café comment\n0 1 2.5\n2 3 1.5\n";
+  match parse_edge_list(src, false) {
+    #graphError(_) -> false,
+    g -> {
+      dijk_ok = match dijkstra_shortest_paths(g, 0) {
+        #graphError(_) -> false,
+        res -> {
+          unreach = match reconstruct_path(res, 3) { #unreachable -> true, _ -> false };
+          get_bool(res.reachable, 1, false) && !get_bool(res.reachable, 2, true) && unreach
+        },
+      };
+      mst = kruskal_mst(g);
+      pr = pagerank(g, TEST_DAMPING, TEST_TOL, TEST_MAX_ITER);
+      pr_sum = get_f64(pr.scores, 0, 0.0)
+        + get_f64(pr.scores, 1, 0.0)
+        + get_f64(pr.scores, 2, 0.0)
+        + get_f64(pr.scores, 3, 0.0);
+      dijk_ok && mst.components == 2 && mst.total_weight == 4.0 && pr_sum > 0.99 && pr_sum < 1.01
+    },
+  }
+}
+
+/// Regression: cycle witness in `kahn_topo_sort`, Tarjan SCC count, and linear `join_ints`.
+test_cycle_scc_and_join_ints() -> bool {
+  match build_csr(3, true, [0, 1, 2], [1, 2, 0], [1.0, 1.0, 1.0]) {
+    #graphError(_) -> false,
+    g -> {
+      scc = tarjan_scc(g);
+      cyc_ok = match kahn_topo_sort(g) { #topoCycle(w) -> w.len >= 3, #topoOk(_) -> false };
+      scc.comp_count == 1 && cyc_ok && join_ints([10, 20, 30], "->") == "10->20->30"
+    },
+  }
+}

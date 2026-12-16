@@ -178,14 +178,17 @@ local relax_neighbors(g: CsrGraph, st0: DijkState, u: int, du: f64) -> DijkState
 dijkstra_shortest_paths(g: CsrGraph, src: int) -> DijkstraResult | #graphError(Utf8String) {
   n = g.n_verts;
   if src < 0 || src >= n { #graphError("source vertex out of range") } else {
-    has_neg = loop i {
-      initial .bad = false;
-      while i < g.weights.len && !bad;
-      if get_f64(g.weights, i, 0.0) < 0.0 {
-        bad' = true;
+    w_err = loop i {
+      initial .err: Utf8String = "";
+      while i < g.weights.len && err.len == 0;
+      w = get_f64(g.weights, i, 0.0);
+      if w != w || w - w != 0.0 {
+        err' = "non-finite edge weight not allowed in Dijkstra";
+      } else if w < 0.0 {
+        err' = "negative edge weight not allowed in Dijkstra";
       };
-    }.bad;
-    if has_neg { #graphError("negative edge weight not allowed in Dijkstra") } else {
+    }.err;
+    if w_err.len > 0 { #graphError(w_err) } else {
       st0 = DijkState(
         heap: MinHeap(dists: [0.0], nodes: [src]),
         dist: fill_f64s(n, 0.0),

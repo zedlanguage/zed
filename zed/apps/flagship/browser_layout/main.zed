@@ -4,6 +4,8 @@
 //! dirty-subtree reflow (`--reflow` / `--reflow-text`) with built-in parity verification against full batch
 //! re-layout.
 
+import css_cascade.{compute_styles, style_get};
+
 import css_parse.{parse_css};
 
 import html.{dom_find_by_id, parse_html};
@@ -12,7 +14,10 @@ import layout.{format_layout_report, layout_full, layout_states_equal};
 
 import reflow.{reflow_inline_style, reflow_text};
 
-import util.{parse_nonneg_int};
+import util.{PROP_WIDTH, get_str, parse_nonneg_int};
+
+/// Default viewport width in pixels when omitted from CLI arguments.
+local DEFAULT_VIEWPORT_W = 800;
 
 /// Parses an optional viewport width argument (`default = 800`), rejecting invalid or zero widths.
 ///
@@ -23,7 +28,7 @@ import util.{parse_nonneg_int};
 /// ## Returns
 /// Positive viewport width in pixels or [#invalidViewport].
 local parse_viewport_arg(args: [Utf8String], idx: int) -> int | #invalidViewport = if idx >= args.len {
-  800
+  DEFAULT_VIEWPORT_W
 } else {
   raw = args[idx] else #outOfBounds -> "";
   match parse_nonneg_int(raw) { #invalidInt -> #invalidViewport, v -> if v > 0 then v else #invalidViewport }
@@ -110,8 +115,10 @@ dispatch_cli(args: [Utf8String]) -> #ok(Utf8String) | #err(Utf8String) = if args
   #err("usage: browser_layout [--reflow|--reflow-text] <html> <css> ...\n")
 } else {
   mode = args[1] else #outOfBounds -> "";
-  if mode == "--reflow" || mode == "--reflow-text" { dispatch_reflow(args, mode == "--reflow-text") } else {
-    dispatch_full(args)
+  match mode {
+    "--reflow" -> dispatch_reflow(args, false),
+    "--reflow-text" -> dispatch_reflow(args, true),
+    _ -> dispatch_full(args),
   }
 };
 
@@ -132,3 +139,113 @@ main(m: MainArgs) -> int = match dispatch_cli(m.args) {
     1
   },
 };
+
+/// Depth exceeding `MAX_DOM_DEPTH` used to test nesting-depth DoS capping.
+local EXCESS_DEPTH = 300;
+
+/// Number of CSS comments used to test linear-time comment stripping.
+local COMMENT_BURST = 500;
+
+/// Number of classes in an adversarial selector-bomb rule (`> MAX_SEL_CLASSES`).
+local BOMB_CLASSES = 120;
+
+/// Width in pixels assigned to the `#id` rule in the selector-bomb test.
+local ID_RULE_WIDTH = 200;
+
+/// Width in pixels assigned to the adversarial class-bomb rule.
+local BOMB_RULE_WIDTH = 999;
+
+/// Viewport width in pixels used for layout regression tests.
+local TEST_VIEWPORT_W = 800;
+
+/// Expected DOM depth cap enforced by `html.parse_html`.
+local EXPECTED_MAX_DOM_DEPTH = 256;
+
+/// Returns `true` iff [needle] occurs as a byte substring inside [hay].
+local has_sub(hay: Utf8String, needle: Utf8String) -> bool {
+  hb = hay.bytes();
+  nb = needle.bytes();
+  if nb.len == 0 { true } else if nb.len > hb.len { false } else {
+    limit = hb.len - nb.len + 1;
+    loop i {
+      initial .found = false;
+      while i < limit && !found;
+      eq = loop j {
+        initial .ok = true;
+        while j < nb.len && ok;
+        a = hb.get(i + j) else #outOfBounds -> -1;
+        b = nb.get(j) else #outOfBounds -> -2;
+        if a != b {
+          ok' = false;
+        };
+      }.ok;
+      if eq {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Repeats [unit] [count] times in `$O(count)` via array `.concat("")`.
+local repeat_piece(unit: Utf8String, count: int) -> Utf8String = loop i {
+  initial .parts: [Utf8String] = [];
+  while i < count;
+  parts' = parts.push(unit);
+}.parts.concat("");
+
+/// Regression: nesting deeper than `MAX_DOM_DEPTH` is capped and counted in `recovered_errors`.
+test_html_deep_nesting_capped() -> bool {
+  opens = repeat_piece("<div>", EXCESS_DEPTH);
+  closes = repeat_piece("</div>", EXCESS_DEPTH);
+  dom = parse_html(opens ++ "<p id=\"leaf\">ok</p>" ++ closes);
+  leaf_id = match dom_find_by_id(dom, "leaf") { #notFound -> -1, nid -> nid };
+  leaf_id > 0 && dom.recovered_errors >= EXCESS_DEPTH - EXPECTED_MAX_DOM_DEPTH
+}
+
+/// Regression: multi-byte UTF-8 text and attributes before delimiters parse without index drift.
+test_html_utf8_and_unclosed_recovery() -> bool {
+  src = "<div id=\"café\" class=\"αβ\">日本語 &lt;ok&gt;<!-- unclosed";
+  dom = parse_html(src);
+  nid = match dom_find_by_id(dom, "café") { #notFound -> -1, v -> v };
+  nid > 0 && get_str(dom.classes, nid, "") == "αβ" && dom.recovered_errors > 0
+}
+
+/// Regression: 500 CSS comments strip linearly and preserve the following rule.
+test_css_comment_burst_and_unclosed() -> bool {
+  comments = repeat_piece("/*c*/", COMMENT_BURST);
+  sheet = parse_css(comments ++ "#box { width: 120px; } /* dangling");
+  dom = parse_html("<div id=\"box\">hi</div>");
+  styles = compute_styles(dom, sheet);
+  nid = match dom_find_by_id(dom, "box") { #notFound -> -1, v -> v };
+  nid > 0 && style_get(styles, nid, PROP_WIDTH) == 120
+}
+
+/// Adversarial negative control: 120-class selector bomb is capped at `MAX_SEL_CLASSES` and cannot beat
+/// `#id`.
+test_css_selector_bomb_cannot_beat_id() -> bool {
+  bomb_sel = "div" ++ repeat_piece(".c", BOMB_CLASSES);
+  css = "#target { width: "
+    ++ Utf8String(ID_RULE_WIDTH)
+    ++ "px; } "
+    ++ bomb_sel
+    ++ " { width: "
+    ++ Utf8String(BOMB_RULE_WIDTH)
+    ++ "px; }";
+  sheet = parse_css(css);
+  dom = parse_html("<div id=\"target\" class=\"c\">x</div>");
+  styles = compute_styles(dom, sheet);
+  nid = match dom_find_by_id(dom, "target") { #notFound -> -1, v -> v };
+  nid > 0
+    && sheet.spec.len == 1
+    && sheet.recovered_errors >= 1
+    && style_get(styles, nid, PROP_WIDTH) == ID_RULE_WIDTH
+}
+
+/// Regression: `format_layout_report` renders multi-node UTF-8 layout state deterministically.
+test_layout_report_linear_output() -> bool {
+  dom = parse_html("<div id=\"r\"><p>héllo</p><p>世界</p></div>");
+  sheet = parse_css("#r { width: 320px; }");
+  st = layout_full(dom, sheet, TEST_VIEWPORT_W);
+  rep = format_layout_report(st);
+  has_sub(rep, "SUMMARY nodes=") && has_sub(rep, "w=320")
+}

@@ -3,7 +3,65 @@
 //! Property slots: `0=width`, `1=height`, `2=padding`, `3=margin`, `4=display` (`0=block,1=flex,2=none`),
 //! `5=flex-direction` (`0=row,1=column`), `6=gap`; `-2` marks an unset property and `-1` marks `auto`.
 
-import util.{b_get, b_str, find_byte, is_name_byte, parse_px_int, scan_name_end, scan_ws, set_int};
+import util.{
+  DISP_BLOCK,
+  DISP_FLEX,
+  DISP_NONE,
+  FLEX_COLUMN,
+  FLEX_ROW,
+  PROP_AUTO,
+  PROP_DISPLAY,
+  PROP_FLEX_DIR,
+  PROP_GAP,
+  PROP_HEIGHT,
+  PROP_MARGIN,
+  PROP_PADDING,
+  PROP_STRIDE,
+  PROP_UNSET,
+  PROP_WIDTH,
+  b_get,
+  b_str,
+  find_byte,
+  is_name_byte,
+  parse_px_int,
+  scan_name_end,
+  scan_ws,
+  set_int,
+};
+
+/// W3C specificity weight for `#id` selectors (`10000`).
+local SPEC_ID = 10000;
+
+/// W3C specificity weight per `.class` selector (`100`).
+local SPEC_CLASS = 100;
+
+/// W3C specificity weight for `tag` selectors (`1`).
+local SPEC_TAG = 1;
+
+/// Maximum `.class` tokens allowed in one compound selector (`64 * 100 < 10000` prevents specificity
+/// overflow).
+MAX_SEL_CLASSES = 64;
+
+/// ASCII code for `'#'`.
+local BYTE_HASH = 35;
+
+/// ASCII code for `'*'`.
+local BYTE_STAR = 42;
+
+/// ASCII code for `'.'`.
+local BYTE_DOT = 46;
+
+/// ASCII code for `'/'`.
+local BYTE_SLASH = 47;
+
+/// ASCII code for `':'`.
+local BYTE_COLON = 58;
+
+/// ASCII code for `'{'`.
+local BYTE_LBRACE = 123;
+
+/// ASCII code for `'}'`.
+local BYTE_RBRACE = 125;
 
 /// Parsed CSS declaration block storing 7 property slots (`-2` = unset, `-1` = `auto`, `>= 0` = value).
 ///
@@ -63,6 +121,17 @@ stylesheet_empty() -> Stylesheet {
   )
 }
 
+/// Parses a CSS dimension value (`"auto"` or pixel length) for [slot], returning `(-1, 0)` on error.
+local parse_dim_val(slot: int, val: Utf8String) -> (int, int) = if val == "auto" { (slot, PROP_AUTO) } else {
+  match parse_px_int(val) { #invalidInt -> (-1, 0), px -> (slot, px) }
+};
+
+/// Parses a non-negative CSS pixel property value for [slot], returning `(-1, 0)` on error.
+local parse_px_slot(slot: int, val: Utf8String) -> (int, int) = match parse_px_int(val) {
+  #invalidInt -> (-1, 0),
+  px -> (slot, px),
+};
+
 /// Parses a single CSS property `(prop, val)` into `(slot, value)` (`slot == -1` on invalid declaration).
 ///
 /// ## Params
@@ -71,24 +140,25 @@ stylesheet_empty() -> Stylesheet {
 ///
 /// ## Returns
 /// Pair `(slot, value)` where `slot` is in `0..=6` on success or `-1` on error.
-local parse_prop_pair(prop: Utf8String, val: Utf8String) -> (int, int) {
-  if prop == "width" || prop == "height" {
-    slot = if prop == "width" then 0 else 1;
-    if val == "auto" { (slot, -1) } else {
-      match parse_px_int(val) { #invalidInt -> (-1, 0), px -> (slot, px) }
-    }
-  } else if prop == "padding" || prop == "margin" || prop == "gap" {
-    slot = if prop == "padding" then 2 else if prop == "margin" then 3 else 6;
-    match parse_px_int(val) { #invalidInt -> (-1, 0), px -> (slot, px) }
-  } else if prop == "display" {
-    if val == "block" then (4, 0) else if val == "flex" then (4, 1) else if val == "none" then (4, 2) else (
-      -1,
-      0,
-    )
-  } else if prop == "flex-direction" {
-    if val == "row" then (5, 0) else if val == "column" then (5, 1) else (-1, 0)
-  } else { (-1, 0) }
-}
+local parse_prop_pair(prop: Utf8String, val: Utf8String) -> (int, int) = match prop {
+  "width" -> parse_dim_val(PROP_WIDTH, val),
+  "height" -> parse_dim_val(PROP_HEIGHT, val),
+  "padding" -> parse_px_slot(PROP_PADDING, val),
+  "margin" -> parse_px_slot(PROP_MARGIN, val),
+  "gap" -> parse_px_slot(PROP_GAP, val),
+  "display" -> match val {
+    "block" -> (PROP_DISPLAY, DISP_BLOCK),
+    "flex" -> (PROP_DISPLAY, DISP_FLEX),
+    "none" -> (PROP_DISPLAY, DISP_NONE),
+    _ -> (-1, 0),
+  },
+  "flex-direction" -> match val {
+    "row" -> (PROP_FLEX_DIR, FLEX_ROW),
+    "column" -> (PROP_FLEX_DIR, FLEX_COLUMN),
+    _ -> (-1, 0),
+  },
+  _ -> (-1, 0),
+};
 
 /// Parses a semicolon-separated CSS declaration list (`prop: val; ...`) into a [DeclBlock].
 ///
@@ -100,14 +170,22 @@ local parse_prop_pair(prop: Utf8String, val: Utf8String) -> (int, int) {
 parse_decl_block(body: Utf8String) -> DeclBlock {
   parts = body.split(";");
   st = loop i {
-    initial .props: [int] = [-2, -2, -2, -2, -2, -2, -2];
+    initial .props: [int] = [
+      PROP_UNSET,
+      PROP_UNSET,
+      PROP_UNSET,
+      PROP_UNSET,
+      PROP_UNSET,
+      PROP_UNSET,
+      PROP_UNSET,
+    ];
     initial .errs = 0;
     while i < parts.len;
     item = (parts[i] else #outOfBounds -> "").trim();
     if item.byte_len > 0 {
       bs = item.bytes();
       n = bs.len;
-      colon = find_byte(bs, 0, 58);
+      colon = find_byte(bs, 0, BYTE_COLON);
       if colon > 0 && colon + 1 < n {
         k = b_str(bs, 0, colon).trim().lower();
         v_raw = b_str(bs, colon + 1, n).trim().lower();
@@ -127,7 +205,8 @@ parse_decl_block(body: Utf8String) -> DeclBlock {
 
 /// Parses one simple or compound CSS selector (`tag`, `.a.b`, `#id`, `tag#id.a.b`, or `*`).
 ///
-/// Lowercases HTML tag names while preserving exact case for `#id` and `.class` tokens.
+/// Lowercases HTML tag names while preserving exact case for `#id` and `.class` tokens. Fails closed when a
+/// selector exceeds `MAX_SEL_CLASSES` classes so class specificity can never overflow into `#id` specificity.
 ///
 /// ## Params
 /// - [raw]: Trimmed selector token.
@@ -142,27 +221,27 @@ local parse_selector(raw: Utf8String) -> (bool, Utf8String, Utf8String, Utf8Stri
     st = loop {
       initial p = 0;
       initial .tag = "";
-      initial .cls = "";
-      initial .cls_cnt = 0;
+      initial .cls_parts: [Utf8String] = [];
       initial .id = "";
       initial .ok = true;
       while p < n && ok;
       b = b_get(bs, p);
-      if b == 35 || b == 46 {
+      if b == BYTE_HASH || b == BYTE_DOT {
         e = scan_name_end(bs, p + 1);
         if e == p + 1 {
           ok' = false;
         } else {
           nm = b_str(bs, p + 1, e);
-          if b == 35 {
+          if b == BYTE_HASH {
             if id.byte_len > 0 {
               ok' = false;
             } else {
               id' = nm;
             };
+          } else if cls_parts.len >= MAX_SEL_CLASSES {
+            ok' = false;
           } else {
-            cls' = if cls.byte_len == 0 then nm else cls ++ " " ++ nm;
-            cls_cnt' = cls_cnt + 1;
+            cls_parts' = cls_parts.push(nm);
           };
           p' = e;
         };
@@ -174,10 +253,10 @@ local parse_selector(raw: Utf8String) -> (bool, Utf8String, Utf8String, Utf8Stri
         ok' = false;
       };
     };
-    sp = (if st.id.byte_len > 0 then 10000 else 0)
-      + st.cls_cnt * 100
-      + (if st.tag.byte_len > 0 then 1 else 0);
-    (st.ok, st.tag, st.cls, st.id, sp)
+    sp = (if st.id.byte_len > 0 then SPEC_ID else 0)
+      + st.cls_parts.len * SPEC_CLASS
+      + (if st.tag.byte_len > 0 then SPEC_TAG else 0);
+    (st.ok, st.tag, st.cls_parts.concat(" "), st.id, sp)
   }
 }
 
@@ -204,8 +283,8 @@ local push_css_rule(
   rid = sheet.spec.len;
   props1 = loop j {
     initial .p = sheet.props;
-    while j < 7;
-    p' = p.push(blk.props[j] else #outOfBounds -> -2);
+    while j < PROP_STRIDE;
+    p' = p.push(blk.props[j] else #outOfBounds -> PROP_UNSET);
   }.p;
   has_id = id.byte_len > 0;
   has_cls = !has_id && cls.byte_len > 0;
@@ -246,14 +325,14 @@ local strip_css_comments(src: Utf8String) -> (Utf8String, int) {
     initial p = 0;
     initial .seg = 0;
     initial .in_cm = false;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while p < n;
     b = b_get(bs, p);
-    if !in_cm && b == 47 && p + 1 < n && b_get(bs, p + 1) == 42 {
-      out' = out ++ b_str(bs, seg, p) ++ " ";
+    if !in_cm && b == BYTE_SLASH && p + 1 < n && b_get(bs, p + 1) == BYTE_STAR {
+      parts' = parts.push(b_str(bs, seg, p));
       in_cm' = true;
       p' = p + 2;
-    } else if in_cm && b == 42 && p + 1 < n && b_get(bs, p + 1) == 47 {
+    } else if in_cm && b == BYTE_STAR && p + 1 < n && b_get(bs, p + 1) == BYTE_SLASH {
       in_cm' = false;
       seg' = p + 2;
       p' = p + 2;
@@ -261,7 +340,7 @@ local strip_css_comments(src: Utf8String) -> (Utf8String, int) {
       p' = p + 1;
     };
   };
-  if st.in_cm then (st.out, 1) else (st.out ++ b_str(bs, st.seg, n), 0)
+  if st.in_cm then (st.parts.concat(" ") ++ " ", 1) else (st.parts.push(b_str(bs, st.seg, n)).concat(" "), 0)
 }
 
 /// Parses a CSS stylesheet [src] into a bucket-indexed [Stylesheet] in `$O(N)$` time.
@@ -280,14 +359,14 @@ parse_css(src: Utf8String) -> Stylesheet {
     initial .errs = cm_errs;
     initial p = 0;
     while p < n;
-    open_b = find_byte(bs, p, 123);
+    open_b = find_byte(bs, p, BYTE_LBRACE);
     if open_b >= n {
       if b_str(bs, p, n).trim().byte_len > 0 {
         errs' = errs + 1;
       };
       p' = n;
     } else {
-      close_b = find_byte(bs, open_b + 1, 125);
+      close_b = find_byte(bs, open_b + 1, BYTE_RBRACE);
       blk = parse_decl_block(b_str(bs, open_b + 1, close_b));
       sels = b_str(bs, p, open_b).trim().split(",");
       added = loop j {

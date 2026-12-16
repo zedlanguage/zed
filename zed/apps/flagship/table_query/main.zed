@@ -9,9 +9,15 @@ import parse.{parse_delimited, parse_json_lines};
 
 import query.{table_filter, table_group_by, table_order_by, table_project};
 
-import table.{Table};
+import table.{Table, cmp_f64_total, get_cell, split_filter_clauses, table_cell_str, unquote_filter_str};
 
-import util.{get_str};
+import util.{get_str, repeat_str};
+
+/// ASCII code for CSV comma delimiter `','`.
+local BYTE_COMMA = 44;
+
+/// ASCII code for TSV tab delimiter `'\t'`.
+local BYTE_TAB = 9;
 
 /// Parsed CLI query plan options.
 ///
@@ -35,12 +41,14 @@ local struct CliPlan {
 
 /// Applies one parsed CLI option `(flag, val)` onto [plan], rejecting unknown flags fail-closed.
 local apply_cli_flag(plan: CliPlan, flag: Utf8String, val: Utf8String) -> #ok(CliPlan)
-  | #err(Utf8String) = if flag == "--filter" { #ok(plan with { filter_expr = val }) } else if flag
-  == "--group" { #ok(plan with { group_spec = val }) } else if flag == "--select" {
-  #ok(plan with { select_spec = val })
-} else if flag == "--order" { #ok(plan with { order_spec = val }) } else if flag == "--out" {
-  #ok(plan with { out_fmt = val })
-} else { #err("unknown option `" ++ flag ++ "`\n") };
+  | #err(Utf8String) = match flag {
+  "--filter" -> #ok(plan with { filter_expr = val }),
+  "--group" -> #ok(plan with { group_spec = val }),
+  "--select" -> #ok(plan with { select_spec = val }),
+  "--order" -> #ok(plan with { order_spec = val }),
+  "--out" -> #ok(plan with { out_fmt = val }),
+  _ -> #err("unknown option `" ++ flag ++ "`\n"),
+};
 
 /// Parses CLI arguments [args] into a [CliPlan], rejecting unknown or incomplete flags.
 ///
@@ -139,21 +147,22 @@ local run_pipeline(t0: Table, p: CliPlan) -> Table | #queryError(Utf8String) {
 dispatch_cli(args: [Utf8String]) -> #ok(Utf8String) | #err(Utf8String) = match parse_cli_args(args) {
   #err(m) -> #err(m),
   #ok(p) -> {
-    parsed = if p.fmt == "csv" then parse_delimited(p.data, 44) else if p.fmt == "tsv" then parse_delimited(
-      p.data,
-      9,
-    ) else if p.fmt == "jsonl" then parse_json_lines(p.data) else #parseError(
-      "unsupported input format `" ++ p.fmt ++ "`",
-    );
+    parsed = match p.fmt {
+      "csv" -> parse_delimited(p.data, BYTE_COMMA),
+      "tsv" -> parse_delimited(p.data, BYTE_TAB),
+      "jsonl" -> parse_json_lines(p.data),
+      _ -> #parseError("unsupported input format `" ++ p.fmt ++ "`"),
+    };
     match parsed {
       #parseError(m) -> #err("parse error: " ++ m ++ "\n"),
       t0 -> match run_pipeline(t0, p) {
         #queryError(m) -> #err("query error: " ++ m ++ "\n"),
-        t_out -> if p.out_fmt == "csv" then #ok(format_csv(t_out)) else if p.out_fmt == "json" then #ok(
-          format_json(t_out),
-        ) else if p.out_fmt == "table" then #ok(format_ascii_table(t_out)) else #err(
-          "unsupported output format `" ++ p.out_fmt ++ "`\n",
-        ),
+        t_out -> match p.out_fmt {
+          "csv" -> #ok(format_csv(t_out)),
+          "json" -> #ok(format_json(t_out)),
+          "table" -> #ok(format_ascii_table(t_out)),
+          _ -> #err("unsupported output format `" ++ p.out_fmt ++ "`\n"),
+        },
       },
     }
   },
@@ -176,3 +185,100 @@ main(m: MainArgs) -> int = match dispatch_cli(m.args) {
     1
   },
 };
+
+/// Repetition count for binary-doubling `repeat_str` check.
+local REPEAT_COUNT = 257;
+
+/// Returns `true` iff [needle] occurs as a byte substring inside [hay].
+local has_sub(hay: Utf8String, needle: Utf8String) -> bool {
+  hb = hay.bytes();
+  nb = needle.bytes();
+  if nb.len == 0 { true } else if nb.len > hb.len { false } else {
+    limit = hb.len - nb.len + 1;
+    loop i {
+      initial .found = false;
+      while i < limit && !found;
+      eq = loop j {
+        initial .ok = true;
+        while j < nb.len && ok;
+        a = hb.get(i + j) else #outOfBounds -> -1;
+        b = nb.get(j) else #outOfBounds -> -2;
+        if a != b {
+          ok' = false;
+        };
+      }.ok;
+      if eq {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Regression: `split_filter_clauses` preserves `&&` inside quoted string literals.
+test_filter_quoted_and_operator() -> bool {
+  csv = "dept,score\n\"R&&D\",95\n\"Sales\",80\n";
+  match parse_delimited(csv, BYTE_COMMA) {
+    #parseError(_) -> false,
+    t -> match table_filter(t, "dept == \"R&&D\" && score >= 90") {
+      #queryError(_) -> false,
+      f -> f.n_rows == 1 && table_cell_str(f, 0, 0) == "R&&D",
+    },
+  }
+}
+
+/// Adversarial negative control: unclosed string literal in filter fails closed with `#queryError`.
+test_filter_unclosed_quote_rejected() -> bool {
+  bad_split = match split_filter_clauses("dept == \"unclosed") { #queryError(_) -> true, #ok(_) -> false };
+  bad_unq = match unquote_filter_str("\"dangling") { #queryError(_) -> true, #ok(_) -> false };
+  bad_split && bad_unq
+}
+
+/// Regression: `format_json` emits RFC-8259 `null` for `NaN` and `Inf` floats rather than invalid tokens.
+test_format_json_non_finite_guarded() -> bool {
+  nan_val = 0.0 / 0.0;
+  inf_val = 1.0 / 0.0;
+  t = Table(
+    n_rows: 3,
+    n_cols: 1,
+    col_names: ["x"],
+    col_types: [1],
+    cells: [#f(nan_val), #f(inf_val), #f(2.5)],
+  );
+  js = format_json(t);
+  has_sub(js, "{\"x\":null}") && has_sub(js, "{\"x\":2.5}") && !has_sub(js, "NaN")
+}
+
+/// Regression: `cmp_f64_total` and `table_order_by` place `NaN` deterministically without panic or drift.
+test_order_by_nan_total_order() -> bool {
+  nan_val = 0.0 / 0.0;
+  t = Table(n_rows: 3, n_cols: 1, col_names: ["v"], col_types: [1], cells: [#f(3.0), #f(nan_val), #f(1.0)]);
+  asc_ok = match table_order_by(t, "v", false) {
+    #queryError(_) -> false,
+    s -> {
+      ok0 = match get_cell(s.cells, 0) { #f(v) -> v == 1.0, _ -> false };
+      ok1 = match get_cell(s.cells, 1) { #f(v) -> v == 3.0, _ -> false };
+      ok2 = match get_cell(s.cells, 2) { #f(v) -> v != v, _ -> false };
+      ok0 && ok1 && ok2
+    },
+  };
+  cmp_ok = cmp_f64_total(nan_val, nan_val) == 0
+    && cmp_f64_total(1.0, nan_val) < 0
+    && cmp_f64_total(nan_val, 1.0) > 0;
+  asc_ok && cmp_ok
+}
+
+/// Regression: UTF-8 CSV/JSONL parsing, RFC-4180 quote escaping, and binary-doubling `repeat_str`.
+test_utf8_csv_jsonl_and_repeat_str() -> bool {
+  csv = "name,note\n\"café\",\"a\"\"b\"\"c\"\n";
+  csv_ok = match parse_delimited(csv, BYTE_COMMA) {
+    #parseError(_) -> false,
+    t -> has_sub(format_csv(t), "\"a\"\"b\"\"c\"") && table_cell_str(t, 0, 0) == "café",
+  };
+  jsonl = "{\"city\":\"東京\",\"msg\":\"line1\\nline2\"}\n";
+  jsonl_ok = match parse_json_lines(jsonl) {
+    #parseError(_) -> false,
+    t -> t.n_rows == 1 && table_cell_str(t, 0, 0) == "東京",
+  };
+  rep = repeat_str("x", REPEAT_COUNT);
+  csv_ok && jsonl_ok && rep.len == REPEAT_COUNT
+}
