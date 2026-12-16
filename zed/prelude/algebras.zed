@@ -460,9 +460,8 @@ csqrt(z: ComplexF64) -> ComplexF64 {
   inf = 1.0 / 0.0;
   if b == inf || b == -inf { complex(inf, b) } else if a != a || b != b {
     complex(0.0 / 0.0, 0.0 / 0.0)
-  } else if a == inf { complex(inf, if b == 0.0 then b else 0.0) } else if a == -inf {
-    complex(0.0, if b < 0.0 || b == 0.0 && 1.0 / b < 0.0 then -inf else inf)
-  } else {
+  } else if a == inf { complex(inf, if b < 0.0 || b == 0.0 && 1.0 / b < 0.0 then -0.0 else 0.0) } else if a
+    == -inf { complex(0.0, if b < 0.0 || b == 0.0 && 1.0 / b < 0.0 then -inf else inf) } else {
     r = hypot(a, b);
     u = sqrt(r * 0.5 + fabs(a) * 0.5);
     if r == 0.0 { complex(0.0, b) } else if a >= 0.0 { complex(u, b * 0.5 / u) } else {
@@ -481,7 +480,9 @@ clog(z: ComplexF64) -> ComplexF64 = complex(log(hypot(z.c_re, z.c_im)), alg_atan
 cpow(z: ComplexF64, w: ComplexF64) -> ComplexF64 {
   if z.c_re != 0.0 || z.c_im != 0.0 { cexp(alg_mul(w, clog(z))) } else if w.c_re == 0.0 && w.c_im == 0.0 {
     complex(1.0, 0.0)
-  } else if w.c_re > 0.0 { complex(0.0, 0.0) } else { complex(0.0 / 0.0, 0.0 / 0.0) }
+  } else if w.c_re > 0.0 && w.c_im - w.c_im == 0.0 { complex(0.0, 0.0) } else {
+    complex(0.0 / 0.0, 0.0 / 0.0)
+  }
 }
 
 /// Exact flooring integer square root, `k`-th root, base-2 log, and base-`b` log.

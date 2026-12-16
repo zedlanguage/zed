@@ -124,13 +124,26 @@ mcp_scan_digits(bs: Bytes, pos0: int, acc0: int, seen0: int) -> McpDigits {
   )
 }
 
+local mcp_ascii_lower(b: int) -> int = if b is int[65..=90] then b + 32 else b;
+
+local mcp_is_cl_header_at(bs: Bytes, pos: int) -> bool {
+  hdr = "content-length:";
+  pos >= 0
+    && pos + 15 <= bs.len
+    && loop i {
+      initial .ok = true;
+      while ok && i < 15;
+      ok' = mcp_ascii_lower(mcp_byte(bs, pos + i)) == (hdr.byte_at(i) else #outOfBounds -> -2);
+    }.ok
+}
+
 local mcp_scan_extra_headers(bs: Bytes, pos0: int) -> int {
   lp = loop {
     initial .p = pos0;
     initial .done = false;
     initial .bad = false;
     while !done && !bad;
-    if p + 2 > bs.len || p + 16 <= bs.len && mcp_has_cl_prefix(bs.slice(p, bs.len)) {
+    if p + 2 > bs.len || mcp_is_cl_header_at(bs, p) {
       bad' = true;
     } else if mcp_byte(bs, p) == 13 && mcp_byte(bs, p + 1) == 10 {
       p' = p + 2;
@@ -217,7 +230,7 @@ mcp_parse_stdio_frame(bs: Bytes) -> McpFrame = if bs.len == 0 {
     b = mcp_byte(bs, i);
     no_nl' = no_nl && !(b is int[10, 13]);
   };
-  if !lp.no_nl || !mcp_body_well_formed(bs, 0, trim2) {
+  if trim2 > mcp_max_frame_bytes() || !lp.no_nl || !mcp_body_well_formed(bs, 0, trim2) {
     McpFrame(ok: false, err_code: mcp_err_parse(), mode: 0, body_start: 0, body_len: 0)
   } else { McpFrame(ok: true, err_code: mcp_ok(), mode: mcp_frame_ndjson(), body_start: 0, body_len: trim2) }
 } else { McpFrame(ok: false, err_code: mcp_err_parse(), mode: 0, body_start: 0, body_len: 0) };
