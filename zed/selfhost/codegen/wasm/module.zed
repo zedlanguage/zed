@@ -43,13 +43,7 @@ import zir.ir_ids.{FuncId, ValueId};
 
 import zir.rc_model.{ModuleRcPlan};
 
-/// Formats one bounded hex nibble (`0..=15`) as lowercase ASCII (`"0".."f"`).
-///
-/// ## Params
-/// - [n]: Nibble in `0..=15`.
-///
-/// ## Returns
-/// Single-character lowercase hex string. Decimal digit cutoff for hex nibble encoding.
+/// Decimal digit cutoff for hex nibble encoding.
 local HEX_DEC_LIMIT = 10;
 
 /// ASCII codepoint for `'0'`.
@@ -67,6 +61,13 @@ local NIBBLE_SHIFT = 4;
 /// Bitmask extracting a 4-bit nibble.
 local NIBBLE_MASK = 15;
 
+/// Formats one bounded hex nibble (`0..=15`) as lowercase ASCII (`"0".."f"`).
+///
+/// ## Params
+/// - [n]: Nibble in `0..=15`.
+///
+/// ## Returns
+/// Single-character lowercase hex string.
 local hex_nib(n: int[0..=15]) -> Utf8String = from_codepoint(
   if n < HEX_DEC_LIMIT then ASCII_ZERO + n else ASCII_HEX_LOWER_BASE + n,
 );

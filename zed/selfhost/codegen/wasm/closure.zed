@@ -2,18 +2,18 @@
 //!
 //! Mirrors: crates/zed-codegen/src/wasm/closure.rs
 
-/// Descriptor for a Wasm32 closure environment and `funcref` table entry (`WasmClosureSpec`).
-///
-/// ## Fields
-/// - [table_slot]: Index into the Wasm32 `funcref` indirect call table.
-/// - [captured_words]: Number of 16-byte `Word` captures packed into the environment buffer.
-/// - [arity]: Number of explicit parameters accepted by the closure (excluding env pointer). Byte size of the
-///   linear-memory closure environment header.
+/// Byte size of the linear-memory closure environment header.
 local WASM_CLOSURE_HDR_BYTES = 8;
 
 /// Byte stride per captured `Word` pair in a closure environment.
 local WASM_CAPTURE_STRIDE_BYTES = 16;
 
+/// Descriptor for a Wasm32 closure environment and `funcref` table entry (`WasmClosureSpec`).
+///
+/// ## Fields
+/// - [table_slot]: Index into the Wasm32 `funcref` indirect call table.
+/// - [captured_words]: Number of 16-byte `Word` captures packed into the environment buffer.
+/// - [arity]: Number of explicit parameters accepted by the closure (excluding env pointer).
 struct WasmClosureSpec { table_slot: int, captured_words: int, arity: int }
 
 /// Computes the byte size of the linear-memory closure environment for [captured_words] captures.

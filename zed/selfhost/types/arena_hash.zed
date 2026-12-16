@@ -17,7 +17,7 @@ import types.float_domain.{FloatDomain, float_domain_eq, float_domain_key_range,
 /// 60-bit arena hash modulus ($2^{60}$).
 local ARENA_HASH_MOD = 1152921504606846976;
 
-/// Knuth 32-bit golden-ratio mixing multiplier (`2654435761`).
+/// Knuth 32-bit Fibonacci-hash mixing multiplier (`2654435761`).
 local ARENA_HASH_MUL = 2654435761;
 
 /// FNV-inspired additive salt (`1469598103`).

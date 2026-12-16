@@ -20,12 +20,7 @@ import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{ConstVal, NodeKind, PortOp};
 
-/// Host interface of a generated WebAssembly module.
-///
-/// ## Variants
-/// - [#wasi]: Command module with WASI Preview 1 stdout, stderr, and process exit.
-/// - [#standalone]: Core module exporting `main` and `memory` (importing `zed.write` if effectful). Wasm32
-///   word size in bytes (`i64`).
+/// Wasm32 word size in bytes (`i64`).
 WASM_WORD_BYTES = 8;
 
 /// Linear-memory alignment granularity in bytes.
@@ -70,6 +65,11 @@ WASM_I8_MIN = -128;
 /// Maximum signed 8-bit lane value (`127`).
 WASM_I8_MAX = 127;
 
+/// Host interface of a generated WebAssembly module.
+///
+/// ## Variants
+/// - [#wasi]: Command module with WASI Preview 1 stdout, stderr, and process exit.
+/// - [#standalone]: Core module exporting `main` and `memory` (importing `zed.write` if effectful).
 type WasmHost = #wasi | #standalone;
 
 /// Recoverable WebAssembly lowering failure mirroring `zed_codegen::wasm::WasmLowerError`.
