@@ -108,8 +108,18 @@ impl<V> SymMap<V> {
     /// Returns a mutable reference to `id`'s value, inserting `f()` if absent.
     ///
     /// Unwind-safe: `self.len` is incremented only after `f()` returns normally.
-    /// Callers must pass valid interned [`SymId`] handles (never the `SymId(u32::MAX)` sentinel).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is the reserved `SymId(u32::MAX)` overflow sentinel (matching
+    /// `DenseMap::get_or_insert_with` so overflow sentinels cannot trigger multi-GiB
+    /// slot growth or 32-bit `idx + 1` wrap).
     pub fn get_or_insert_with(&mut self, id: SymId, f: impl FnOnce() -> V) -> &mut V {
+        assert_ne!(
+            id.0,
+            u32::MAX,
+            "SymMap::get_or_insert_with cannot insert reserved u32::MAX overflow sentinel"
+        );
         let idx = id.index();
         if idx >= self.slots.len() {
             self.slots.resize_with(idx + 1, || None);
@@ -418,5 +428,12 @@ mod tests {
         assert_eq!(map.get(SymId(u32::MAX)), None);
         assert_eq!(map.insert(SymId(3), 9), None);
         assert_eq!(map.get(SymId(3)), Some(&9));
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved u32::MAX overflow sentinel")]
+    fn get_or_insert_with_rejects_u32_max_sentinel() {
+        let mut map: SymMap<u32> = SymMap::new();
+        let _ = map.get_or_insert_with(SymId(u32::MAX), || 1);
     }
 }

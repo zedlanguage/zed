@@ -9,7 +9,7 @@ use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, PREFERRED_RATIO,
     ScalingReport, WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
-use zed_intern::{SpellingIndex, SpellingScope, StringInterner, SymSet};
+use zed_intern::{SpellingIndex, SpellingScope, StringInterner, SymId, SymMap, SymSet};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -80,6 +80,94 @@ fn assert_report(report: &ScalingReport, expect_alloc: bool, max_ratio: f64) {
             report.name
         );
     }
+}
+
+fn bench_dense_sym_map_and_set() -> Result<(), BenchError> {
+    let report = check_scaling(
+        "zed_intern_dense_map_and_set",
+        2_048,
+        3,
+        |n| (0..n as u32).map(SymId).collect::<Vec<_>>(),
+        |ids| {
+            let mut set = SymSet::new();
+            let mut map = SymMap::new();
+            for &id in ids {
+                let _ = set.insert(id);
+                let _ = map.insert(id, id.raw().wrapping_mul(3));
+            }
+            let mut acc = 0u64;
+            for id in set.iter() {
+                if let Some(&val) = map.get(id) {
+                    acc = acc.wrapping_add(u64::from(val));
+                }
+            }
+            black_box((set, map, acc))
+        },
+    )?;
+    assert_report(&report, true, PREFERRED_RATIO);
+    Ok(())
+}
+
+fn bench_sym_map_and_set_eq_sparse_tail_o1() -> Result<(), BenchError> {
+    // C1-14: `SymMap::eq` and `SymSet::eq` iterate `O(min(len_a, len_b))` rather than
+    // scanning cleared high-index tails (`O(max)`). Reverting `min` to `max` jumps ~8x.
+    let report = check_scaling(
+        "sym_map_and_set_eq_sparse_tail_o1",
+        8_192,
+        3,
+        |n| {
+            let mut sparse_map = SymMap::new();
+            sparse_map.insert(SymId(0), 7u32);
+            sparse_map.insert(SymId(n as u32), 99u32);
+            assert_eq!(sparse_map.remove(SymId(n as u32)), Some(99u32));
+
+            let mut compact_map = SymMap::new();
+            compact_map.insert(SymId(0), 7u32);
+
+            let mut sparse_set = SymSet::new();
+            let _ = sparse_set.insert(SymId(0));
+            let _ = sparse_set.insert(SymId(n as u32));
+            assert!(sparse_set.remove(SymId(n as u32)));
+
+            let mut compact_set = SymSet::new();
+            let _ = compact_set.insert(SymId(0));
+
+            (sparse_map, compact_map, sparse_set, compact_set)
+        },
+        |(sm, cm, ss, cs)| {
+            let mut eq_count = 0usize;
+            for _ in 0..4_096 {
+                assert_eq!(sm, cm);
+                assert_eq!(cm, sm);
+                assert_eq!(ss, cs);
+                assert_eq!(cs, ss);
+                eq_count += 4;
+            }
+            black_box(eq_count)
+        },
+    )?;
+    println!(
+        "{}: metric={:?} work={}->{} ({:.2}x) bytes={}->{} ({:?})",
+        report.name,
+        report.metric,
+        report.work_small,
+        report.work_large,
+        report.work_ratio,
+        report.bytes_small,
+        report.bytes_large,
+        report.bytes_ratio
+    );
+    assert!(
+        report
+            .assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })
+            .is_ok(),
+        "C1-14 SymMap/SymSet sparse-tail equality must be O(1) (<= 1.5x): {report:?}"
+    );
+    assert!(
+        report.assert_bytes(BytesExpectation::ExpectZero).is_ok(),
+        "C1-14 SymMap/SymSet sparse-tail equality must allocate 0 bytes: {report:?}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -173,6 +261,9 @@ fn zed_intern_phase_c_pmu_scaling_suite() -> Result<(), BenchError> {
         },
     )?;
     assert_report(&prune_rep, false, PREFERRED_RATIO);
+
+    bench_dense_sym_map_and_set()?;
+    bench_sym_map_and_set_eq_sparse_tail_o1()?;
 
     // 3. Negative controls: work-limit and zero-allocation checks both fail closed.
     let quad_err = check_scaling(
