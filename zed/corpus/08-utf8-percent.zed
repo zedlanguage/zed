@@ -9,45 +9,23 @@ struct Dec { need: int, cp: int, min: int, out: Utf8String }
 
 type Tok = #char(c: char32) | #byte(b: int);
 
-ASCII_ZERO = 48;
+ASCII_HEX = {
+  #zero -> 48,
+  #nine -> 57,
+  #upperA -> 65,
+  #upperF -> 70,
+  #upperBias -> 55,
+  #lowerA -> 97,
+  #lowerF -> 102,
+  #lowerBias -> 87,
+  #radix -> 16,
+};
 
-ASCII_NINE = 57;
+UTF8_LIMIT = { #ascii -> 128, #cont -> 192, #b2 -> 224, #b3 -> 240, #b4 -> 248 };
 
-ASCII_UPPER_A = 65;
+UTF8_MASK = { #b2 -> 32, #b3 -> 16, #b4 -> 8, #contRadix -> 64 };
 
-ASCII_UPPER_F = 70;
-
-ASCII_UPPER_HEX_BIAS = 55;
-
-ASCII_LOWER_A = 97;
-
-ASCII_LOWER_F = 102;
-
-ASCII_LOWER_HEX_BIAS = 87;
-
-UTF8_ASCII_LIMIT = 128;
-
-UTF8_CONT_LIMIT = 192;
-
-UTF8_2BYTE_LIMIT = 224;
-
-UTF8_3BYTE_LIMIT = 240;
-
-UTF8_4BYTE_LIMIT = 248;
-
-UTF8_2BYTE_MASK = 32;
-
-UTF8_3BYTE_MASK = 16;
-
-UTF8_4BYTE_MASK = 8;
-
-UTF8_3BYTE_MIN = 2048;
-
-UTF8_4BYTE_MIN = 65536;
-
-UTF8_CONT_RADIX = 64;
-
-HEX_RADIX = 16;
+UTF8_MIN = { #b2 -> 128, #b3 -> 2048, #b4 -> 65536 };
 
 PCT_ESCAPE_FOLLOW = 2;
 
@@ -56,9 +34,9 @@ hexVal(c: char32 | #outOfBounds) -> int = match c {
   #outOfBounds -> 0,
   ch -> {
     n = int(ch);
-    if ASCII_ZERO <= n && n <= ASCII_NINE { n - ASCII_ZERO }  // 0 to 9
-    else if ASCII_UPPER_A <= n && n <= ASCII_UPPER_F { n - ASCII_UPPER_HEX_BIAS }  // A to F
-    else if ASCII_LOWER_A <= n && n <= ASCII_LOWER_F { n - ASCII_LOWER_HEX_BIAS }  // a to f
+    if ASCII_HEX[#zero] <= n && n <= ASCII_HEX[#nine] { n - ASCII_HEX[#zero] }  // 0 to 9
+    else if ASCII_HEX[#upperA] <= n && n <= ASCII_HEX[#upperF] { n - ASCII_HEX[#upperBias] }  // A to F
+    else if ASCII_HEX[#lowerA] <= n && n <= ASCII_HEX[#lowerF] { n - ASCII_HEX[#lowerBias] }  // a to f
     else { 0 }
   },
 };
@@ -66,22 +44,24 @@ hexVal(c: char32 | #outOfBounds) -> int = match c {
 // Scalar text of code point n; returns "" for surrogates or values above U+10FFFF.
 codePointText(n: int) -> Utf8String = match char32(n) { #invalid -> "", c -> from_codepoint(c) };
 
+// Starts a fresh UTF-8 sequence from lead byte `b` (drops stray continuations and invalid lead bytes).
+startByte(b: int) -> Dec = if b < UTF8_LIMIT[#ascii] {
+  Dec(need: 0, cp: 0, min: 0, out: codePointText(b))
+} else if b < UTF8_LIMIT[#cont] { Dec(need: 0, cp: 0, min: 0, out: "") }  // a stray continuation byte
+else if b < UTF8_LIMIT[#b2] { Dec(need: 1, cp: b mod UTF8_MASK[#b2], min: UTF8_MIN[#b2], out: "") } else if b
+  < UTF8_LIMIT[#b3] { Dec(need: 2, cp: b mod UTF8_MASK[#b3], min: UTF8_MIN[#b3], out: "") } else if b
+  < UTF8_LIMIT[#b4] { Dec(need: 3, cp: b mod UTF8_MASK[#b4], min: UTF8_MIN[#b4], out: "") } else {
+  Dec(need: 0, cp: 0, min: 0, out: "")
+};  // starts no sequence
+
 // UTF-8 decoder step: decodes 1..4-byte lead prefixes and shifts 6-bit continuation payloads, dropping
-// overlong forms (`cp < d.min`).
+// truncated sequences on non-continuation bytes and overlong forms (`cp < d.min`).
 step(d: Dec, t: Tok) -> Dec = match t {
   #char(c:) -> Dec(need: 0, cp: 0, min: 0, out: from_codepoint(c)),
-  #byte(b:) -> if d.need == 0 {
-    if b < UTF8_ASCII_LIMIT { Dec(need: 0, cp: 0, min: 0, out: codePointText(b)) } else if b
-      < UTF8_CONT_LIMIT { Dec(need: 0, cp: 0, min: 0, out: "") }  // a stray continuation byte
-    else if b < UTF8_2BYTE_LIMIT {
-      Dec(need: 1, cp: b mod UTF8_2BYTE_MASK, min: UTF8_ASCII_LIMIT, out: "")
-    } else if b < UTF8_3BYTE_LIMIT {
-      Dec(need: 2, cp: b mod UTF8_3BYTE_MASK, min: UTF8_3BYTE_MIN, out: "")
-    } else if b < UTF8_4BYTE_LIMIT {
-      Dec(need: 3, cp: b mod UTF8_4BYTE_MASK, min: UTF8_4BYTE_MIN, out: "")
-    } else { Dec(need: 0, cp: 0, min: 0, out: "") }  // starts no sequence
+  #byte(b:) -> if d.need == 0 { startByte(b) } else if b < UTF8_LIMIT[#ascii] || b >= UTF8_LIMIT[#cont] {
+    startByte(b)
   } else {
-    cp = d.cp * UTF8_CONT_RADIX + b mod UTF8_CONT_RADIX;
+    cp = d.cp * UTF8_MASK[#contRadix] + b mod UTF8_MASK[#contRadix];
     if d.need == 1 {
       Dec(need: 0, cp: 0, min: 0, out: if cp < d.min { "" } else { codePointText(cp) })
     } else { Dec(need: d.need - 1, cp:, min: d.min, out: "") }
@@ -96,7 +76,9 @@ decode(s: Utf8String) -> Utf8String {
   } else { max(skip[i - 1] - 1, 0) }
     with skip[-1] = 0;  // skip[i]: characters after i that belong to i's escape
   toks = for i -> c in cps where (skip[i - 1] else #notFound -> 0) == 0 {
-    if c == char32("%") { #byte(b: hexVal(cps[i + 1]) * HEX_RADIX + hexVal(cps[i + 2])) } else { #char(c:) }
+    if c == char32("%") { #byte(b: hexVal(cps[i + 1]) * ASCII_HEX[#radix] + hexVal(cps[i + 2])) } else {
+      #char(c:)
+    }
   }.orderedValues;
   st[k in 0..<toks::len] = step(st[k - 1], toks[k] else #outOfBounds -> #char(c: char32(" ")))
     with st[-1] = Dec(need: 0, cp: 0, min: 0, out: "");

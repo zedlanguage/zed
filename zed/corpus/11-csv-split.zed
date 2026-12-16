@@ -6,19 +6,23 @@
 // quotes, 2 a quote seen inside quotes (the end of the quoted part, or the first half of "").
 struct Next3 { a: int, b: int, c: int }  // next state from state 0, 1, 2
 
-pick(t: Next3, s: int) -> int = if s == 0 { t.a } else if s == 1 { t.b } else { t.c };
+CSV_STATE = { #outside -> 0, #inside -> 1, #quoteIn -> 2 };
+
+pick(t: Next3, s: int) -> int = if s == CSV_STATE[#outside] { t.a } else if s == CSV_STATE[#inside] {
+  t.b
+} else { t.c };
 
 compose(f: Next3, g: Next3) -> Next3 = // f, then g
 Next3(a: pick(g, f.a), b: pick(g, f.b), c: pick(g, f.c));
 
-// Transition tables for `"` vs. any non-quote character over states (0, 1, 2).
-quote = Next3(a: 1, b: 2, c: 1);
+// Transition tables for `"` vs. any non-quote character over states (outside, inside, quoteIn).
+quote = Next3(a: CSV_STATE[#inside], b: CSV_STATE[#quoteIn], c: CSV_STATE[#inside]);
 
-other = Next3(a: 0, b: 1, c: 0);
+other = Next3(a: CSV_STATE[#outside], b: CSV_STATE[#inside], c: CSV_STATE[#outside]);
 
-idNext3 = Next3(a: 0, b: 1, c: 2);
+idNext3 = Next3(a: CSV_STATE[#outside], b: CSV_STATE[#inside], c: CSV_STATE[#quoteIn]);
 
-// Splits line `l` on commas whose preceding quote state (`after[i - 1]`) is not 1 (in quotes).
+// Splits line `l` on commas whose preceding quote state (`after[i - 1]`) is not inside quotes.
 fields(l: Utf8String) -> [Utf8String] {
   cps = l::codepoints;
   after = cps
@@ -26,7 +30,8 @@ fields(l: Utf8String) -> [Utf8String] {
     .scan(idNext3, compose)
     .map(t -> t.a).orderedValues;
   sep = for i -> c in cps {
-    c == char32(",") && (after[i - 1] else (#ioError | #outOfBounds) -> 0) != 1
+    c == char32(",")
+      && (after[i - 1] else (#ioError | #outOfBounds) -> CSV_STATE[#outside]) != CSV_STATE[#inside]
   };  // the state before i
   cuts = [-1] ++ for i -> s in sep where s { i }.orderedValues ++ [cps::len];
   for k in 0..<cuts::len - 1 {
