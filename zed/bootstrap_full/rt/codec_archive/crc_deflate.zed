@@ -57,9 +57,8 @@ local cd_pow2(n: int) -> int = loop i {
   p' = p * 2;
 }.p;
 
-local cd_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int = if out_len > max_out {
-  arc_cd_err_output_limit()
-} else if max_ratio > 0 && out_len > 16384 {
+local cd_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int = if out_len < 0
+  || out_len > max_out { arc_cd_err_output_limit() } else if max_ratio > 0 && out_len > 16384 {
   denom = if in_len > 0 { in_len } else { 1 };
   cap_d = 9223372036854775807 div max_ratio;
   if denom <= cap_d && out_len > denom * max_ratio { arc_cd_err_ratio() } else { 0 }

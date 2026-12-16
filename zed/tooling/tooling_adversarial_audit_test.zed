@@ -3,6 +3,8 @@
 //! Covers every pre-v0.0.1 bug fixed across `agent_review`, `doc_cover`, `lsp_core`, `live_debug`,
 //! `agent_api`, and `tooling_tests/merge_driver`, including negative and boundary controls.
 
+import agent_api.mcp_stdio.{mcp_parse_stdio_frame};
+
 import agent_api.repair_rpc.{rpc_hex8};
 
 import agent_review.codec.{int_to_dec};
@@ -177,4 +179,45 @@ test_audit_prelude_extreme_i64_bounds() -> bool {
   ok_zz = bin_zigzag_decode(i64_max) == -4611686018427387904 && bin_zigzag_decode(1) == -1;
   sh = shrink_list_sum_gt([1, 2, 10, 3, 4], 9);
   ok_mid && ok_gcd && ok_dec && ok_zz && sh.failed && sh.minimal == [10]
+}
+
+/// Audit 12: Prelude `csqrt(+inf, -1.0)` preserves C99 `-0.0` imaginary sign and `cpow(0, 2+NaN*i)` yields
+/// NaN.
+test_audit_prelude_complex_branch_cuts_and_cpow_nan() -> bool {
+  inf = 1.0 / 0.0;
+  nan = 0.0 / 0.0;
+  r_neg = csqrt(complex(inf, -1.0));
+  r_pos = csqrt(complex(inf, 1.0));
+  p_nan = cpow(complex(0.0, 0.0), complex(2.0, nan));
+  p_inf = cpow(complex(0.0, 0.0), complex(2.0, inf));
+  p_fin = cpow(complex(0.0, 0.0), complex(2.0, 0.0));
+  r_neg.c_re == inf
+    && r_neg.c_im == 0.0
+    && 1.0 / r_neg.c_im < 0.0
+    && r_pos.c_re == inf
+    && r_pos.c_im == 0.0
+    && 1.0 / r_pos.c_im > 0.0
+    && p_nan.c_re != p_nan.c_re
+    && p_nan.c_im != p_nan.c_im
+    && p_inf.c_re != p_inf.c_re
+    && p_inf.c_im != p_inf.c_im
+    && p_fin.c_re == 0.0
+    && p_fin.c_im == 0.0
+}
+
+/// Audit 13: LSP and MCP frame parsers reject case-insensitive and no-space duplicate `Content-Length`
+/// headers.
+test_audit_lsp_and_mcp_case_insensitive_dup_content_length() -> bool {
+  dup_lower = "Content-Length: 2\r\ncontent-length: 2\r\n\r\n{}".bytes();
+  dup_upper = "Content-Length: 2\r\nCONTENT-LENGTH: 99\r\n\r\n{}".bytes();
+  dup_nospace = "Content-Length: 2\r\nContent-Length:2\r\n\r\n{}".bytes();
+  valid_ct = "Content-Length: 2\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}".bytes();
+  !lsp_parse_frame_header(dup_lower).ok
+    && !lsp_parse_frame_header(dup_upper).ok
+    && !lsp_parse_frame_header(dup_nospace).ok
+    && lsp_parse_frame_header(valid_ct).ok
+    && !mcp_parse_stdio_frame(dup_lower).ok
+    && !mcp_parse_stdio_frame(dup_upper).ok
+    && !mcp_parse_stdio_frame(dup_nospace).ok
+    && mcp_parse_stdio_frame(valid_ct).ok
 }

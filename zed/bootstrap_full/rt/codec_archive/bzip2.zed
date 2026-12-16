@@ -63,11 +63,11 @@ local bz_pow2(n: int) -> int = loop i {
 
 local bz_rotl1_u32(v: int) -> int = bitAnd(v * 2, 4294967295) + v div 2147483648;
 
-local bz_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int = if out_len > max_out {
-  arc_bz_err_output_limit()
-} else if max_ratio > 0 && out_len > 16384 {
+local bz_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int = if out_len < 0
+  || out_len > max_out { arc_bz_err_output_limit() } else if max_ratio > 0 && out_len > 16384 {
   d = if in_len > 0 { in_len } else { 1 };
-  if out_len > d * max_ratio { arc_bz_err_ratio() } else { 0 }
+  cap_d = 9223372036854775807 div max_ratio;
+  if d <= cap_d && out_len > d * max_ratio { arc_bz_err_ratio() } else { 0 }
 } else { 0 };
 
 /// Computes bzip2 MSB-first CRC-32 (polynomial `0x04C11DB7`).

@@ -64,11 +64,11 @@ local tar_append(a: Vec(int), b: Vec(int)) -> Vec(int) = loop i {
   o' = o.push(tar_get(b, i, 0));
 }.o;
 
-local tar_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int = if out_len > max_out {
-  arc_tar_err_output_limit()
-} else if max_ratio > 0 && out_len > 16384 {
+local tar_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int = if out_len < 0
+  || out_len > max_out { arc_tar_err_output_limit() } else if max_ratio > 0 && out_len > 16384 {
   d = if in_len > 0 { in_len } else { 1 };
-  if out_len > d * max_ratio { arc_tar_err_ratio() } else { 0 }
+  cap_d = 9223372036854775807 div max_ratio;
+  if d <= cap_d && out_len > d * max_ratio { arc_tar_err_ratio() } else { 0 }
 } else { 0 };
 
 local tar_find_byte(d: Vec(int), s: int, e: int, b: int) -> int = loop {
