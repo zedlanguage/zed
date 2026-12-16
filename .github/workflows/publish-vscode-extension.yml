@@ -38,11 +38,13 @@ jobs:
 
       - name: Verify TextMate grammar and language configuration sync
         run: |
+          set -euo pipefail
           diff -u editors/textmate/zed.tmLanguage.json zed/tooling/vscode_ext/syntaxes/zed.tmLanguage.json
           diff -u editors/textmate/language-configuration.json zed/tooling/vscode_ext/language-configuration.json
 
       - name: Run TextMate and VS Code extension smoke tests
         run: |
+          set -euo pipefail
           node editors/textmate/verify_grammar.mjs
           node zed/tooling/vscode_ext/test/smoke.test.js
 
@@ -64,9 +66,12 @@ jobs:
 
       - name: Package VSIX
         working-directory: zed/tooling/vscode_ext
+        env:
+          PRE_RELEASE: ${{ inputs.pre_release }}
         run: |
+          set -euo pipefail
           PRE_FLAG=""
-          if [ "${{ inputs.pre_release }}" = "true" ]; then
+          if [ "$PRE_RELEASE" = "true" ]; then
             PRE_FLAG="--pre-release"
           fi
           npx --yes @vscode/vsce@latest package --no-dependencies $PRE_FLAG --out zed-vscode.vsix
@@ -84,9 +89,11 @@ jobs:
         working-directory: zed/tooling/vscode_ext
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          PRE_RELEASE: ${{ inputs.pre_release }}
         run: |
+          set -euo pipefail
           PRE_FLAG=""
-          if [ "${{ inputs.pre_release }}" = "true" ]; then
+          if [ "$PRE_RELEASE" = "true" ]; then
             PRE_FLAG="--pre-release"
           fi
           if [ -n "$VSCE_PAT" ]; then
@@ -102,6 +109,7 @@ jobs:
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: |
+          set -euo pipefail
           if [ -n "$OVSX_PAT" ]; then
             npx --yes ovsx@latest publish zed-vscode.vsix -p "$OVSX_PAT"
           else

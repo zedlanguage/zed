@@ -39,6 +39,7 @@ version = "0.1.0"
 edition = "2024"
 license-file = "LICENSE"
 repository = "https://github.com/ZedPL/zedc"
+homepage = "https://zedpl.org"
 publish = false
 
 [workspace.dependencies]

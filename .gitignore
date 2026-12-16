@@ -38,6 +38,7 @@ zeddoc/
 *.elf
 *.macho
 *.wasm
+*.cwasm
 !docs/site/wasm/*.wasm
 *.dSYM/
 *.ilk

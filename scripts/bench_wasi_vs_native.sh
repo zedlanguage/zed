@@ -44,15 +44,22 @@ usage() {
     sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'
 }
 
+need_arg() {
+    if [[ "$2" -lt 2 ]]; then
+        echo "error: option '$1' requires a value" >&2
+        exit 2
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --native)      NATIVE_BIN="${2:-}"; shift 2 ;;
-        --wasi)        WASI_WASM="${2:-}"; shift 2 ;;
-        --cwasm)       WASI_CWASM="${2:-}"; shift 2 ;;
+        --native)      need_arg "$1" "$#"; NATIVE_BIN="$2"; shift 2 ;;
+        --wasi)        need_arg "$1" "$#"; WASI_WASM="$2"; shift 2 ;;
+        --cwasm)       need_arg "$1" "$#"; WASI_CWASM="$2"; shift 2 ;;
         --build-wasi)  BUILD_WASI=1; shift ;;
-        --scope)       SCOPE="${2:-}"; shift 2 ;;
-        --samples)     SAMPLES="${2:-}"; shift 2 ;;
-        --out-md)      OUT_MD="${2:-}"; shift 2 ;;
+        --scope)       need_arg "$1" "$#"; SCOPE="$2"; shift 2 ;;
+        --samples)     need_arg "$1" "$#"; SAMPLES="$2"; shift 2 ;;
+        --out-md)      need_arg "$1" "$#"; OUT_MD="$2"; shift 2 ;;
         --require-pmu) REQUIRE_PMU=1; shift ;;
         -h|--help)     usage; exit 0 ;;
         *)             echo "error: unknown option '$1'" >&2; usage >&2; exit 2 ;;
@@ -222,7 +229,7 @@ run_wasi_aot_corpus() {
 export ROOT_DIR NATIVE_BIN WASI_WASM WASI_CWASM CORPUS_LIST
 export -f run_native_corpus run_wasi_jit_corpus run_wasi_aot_corpus
 
-NATIVE_BYTES="$(stat -c%s "$NATIVE_BIN")"
+NATIVE_BYTES="$(wc -c < "$NATIVE_BIN" | tr -d ' ')"
 read -r NAT_MS NAT_RSS NAT_INSNS NAT_CYC NAT_SHA < <(measure_runner native bash -c run_native_corpus)
 
 WASI_JIT_ROW="| WASI JIT (\`wasmtime run\`) | skipped (provide \`--wasi\` + \`wasmtime\`) | - | - | - | - | - | - |"
@@ -230,7 +237,7 @@ WASI_AOT_ROW="| WASI AOT (\`.cwasm\`) | skipped (provide \`--wasi\`/\`--cwasm\` 
 PARITY_STATUS="native-only"
 
 if [[ "$HAVE_WASI" -eq 1 ]]; then
-    WASM_BYTES="$(stat -c%s "$WASI_WASM")"
+    WASM_BYTES="$(wc -c < "$WASI_WASM" | tr -d ' ')"
     read -r JIT_MS JIT_RSS JIT_INSNS JIT_CYC JIT_SHA < <(measure_runner wasi_jit bash -c run_wasi_jit_corpus)
     JIT_RATIO="$(awk -v w="$JIT_MS" -v n="$NAT_MS" 'BEGIN { if (n > 0) printf "%.2fx", w / n; else print "n/a" }')"
     if [[ "$JIT_SHA" != "$NAT_SHA" ]]; then
@@ -242,7 +249,7 @@ if [[ "$HAVE_WASI" -eq 1 ]]; then
 fi
 
 if [[ "$HAVE_CWASM" -eq 1 ]]; then
-    CWASM_BYTES="$(stat -c%s "$WASI_CWASM")"
+    CWASM_BYTES="$(wc -c < "$WASI_CWASM" | tr -d ' ')"
     read -r AOT_MS AOT_RSS AOT_INSNS AOT_CYC AOT_SHA < <(measure_runner wasi_aot bash -c run_wasi_aot_corpus)
     AOT_RATIO="$(awk -v w="$AOT_MS" -v n="$NAT_MS" 'BEGIN { if (n > 0) printf "%.2fx", w / n; else print "n/a" }')"
     if [[ "$AOT_SHA" != "$NAT_SHA" ]]; then
