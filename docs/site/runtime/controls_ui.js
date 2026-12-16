@@ -210,16 +210,47 @@ function splitTopLevelItems(inner) {
   return items;
 }
 
+function findTopLevelEntrySep(part) {
+  let depth = 0;
+  let inStr = false;
+  let colonIdx = -1;
+  let eqIdx = -1;
+  for (let i = 0; i < part.length; i += 1) {
+    const ch = part[i];
+    if (inStr) {
+      if (ch === '\\' && i + 1 < part.length) {
+        i += 1;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+    } else if (ch === '{' || ch === '[' || ch === '(') {
+      depth += 1;
+    } else if (ch === '}' || ch === ']' || ch === ')') {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0) {
+      if (ch === '-' && part[i + 1] === '>') return { idx: i, len: 2 };
+      if (ch === ':' && colonIdx === -1) colonIdx = i;
+      if (ch === '=' && eqIdx === -1) eqIdx = i;
+    }
+  }
+  if (colonIdx !== -1) return { idx: colonIdx, len: 1 };
+  if (eqIdx !== -1) return { idx: eqIdx, len: 1 };
+  return null;
+}
+
 function renderTableWidget(label, surface, unit) {
   const trimmed = surface.trim();
   let rows = [];
   if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
     const inner = trimmed.slice(1, -1).trim();
     for (const part of splitTopLevelItems(inner)) {
-      const sep = part.includes('->') ? '->' : '=';
-      const idx = part.indexOf(sep);
-      if (idx !== -1) {
-        rows.push([part.slice(0, idx).trim(), part.slice(idx + sep.length).trim()]);
+      const sep = findTopLevelEntrySep(part);
+      if (sep) {
+        rows.push([part.slice(0, sep.idx).trim(), part.slice(sep.idx + sep.len).trim()]);
       } else {
         rows.push(['item', part]);
       }

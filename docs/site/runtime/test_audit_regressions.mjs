@@ -15,7 +15,7 @@ import {
 } from './directives.js';
 import { renderSingleOutputWidget } from './controls_ui.js';
 import { parseProgram } from './reactive_parser.js';
-import { attachHoverInspector, renderUnfoldedLinesView } from './inspector_ui.js';
+import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } from './inspector_ui.js';
 
 // 1. Deeply nested parenthesized and unary expressions must return a clean
 //    diagnostic `{ ok: false, error }` instead of throwing RangeError.
@@ -268,6 +268,51 @@ import { attachHoverInspector, renderUnfoldedLinesView } from './inspector_ui.js
     assert.ok(loc <= 500, `${path.relative(repoRoot, f)} exceeds 500 LOC (${loc})`);
     assert.ok(!/\b386\b/.test(txt), `${path.relative(repoRoot, f)} has stale 386 diagnostic count (expected 387)`);
   }
+}
+
+// 7. renderTableWidget must split Zed record surfaces (`key: val`) and ignore
+//    separators inside quoted string values while escaping HTML safely.
+{
+  const spec = { name: 'stats', display: 'table', label: 'Stats', unit: '' };
+  const recHtml = renderSingleOutputWidget(
+    spec,
+    { surface: '{ count: 5, msg: "a -> b: c", xss: "<img src=x>" }' },
+    '',
+  );
+  assert.ok(recHtml.includes('<th>count</th><td>5</td>'), 'record field must split on top-level colon');
+  assert.ok(
+    recHtml.includes('<th>msg</th><td>&quot;a -&gt; b: c&quot;</td>'),
+    'must not split on -> inside quoted string',
+  );
+  assert.ok(!recHtml.includes('<th>item</th>'), 'record fields must not fall back to item');
+  assert.ok(!recHtml.includes('<img '), 'HTML tags in record values must be escaped');
+
+  const cardHtml = renderInspectorCard({
+    name: "acc'",
+    kind: 'loopVar',
+    type: "int' <script>",
+    value: "'ok'",
+  });
+  assert.ok(cardHtml.includes('&#39;'), 'inspector card must escape single quotes');
+  assert.ok(!cardHtml.includes('<script>'), 'inspector card must escape script tags');
+}
+
+// 8. benchmarks.html and landing.js static security & eager-loading checks.
+{
+  const siteRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const benchHtml = await fs.readFile(path.join(siteRoot, 'benchmarks.html'), 'utf8');
+  assert.ok(
+    !/<img[^>]*id="lightbox-img"[^>]*src=""/i.test(benchHtml),
+    'lightbox-img must not have empty src="" attribute',
+  );
+  assert.ok(
+    /<img[^>]*id="scaling-chart-img"[^>]*loading="eager"/i.test(benchHtml),
+    'hidden scaling-chart-img must use loading="eager" so browsers actually fetch it',
+  );
+  assert.ok(benchHtml.includes('escapeHtml(b.title)'), 'benchmarks.html must escape card titles');
+
+  const landingJs = await fs.readFile(path.join(siteRoot, 'landing.js'), 'utf8');
+  assert.ok(landingJs.includes('escapeHtml(ex.tab)'), 'landing.js must escape showcase tab labels');
 }
 
 console.log('AUDIT_JS_REGRESSIONS_OK');

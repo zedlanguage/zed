@@ -35,6 +35,7 @@ const state = {
   activeIndex: 0,
   expandedTiers: new Set(),
   showValues: false,
+  cleanupTopic: null,
 };
 
 function getPlayground() {
@@ -318,6 +319,8 @@ function mountVisualizer(container, vizSpec) {
 
 function renderTopic(index) {
   if (index < 0 || index >= state.flatTopics.length) return;
+  state.cleanupTopic?.();
+  state.cleanupTopic = null;
   state.activeIndex = index;
   const { tier, topic } = state.flatTopics[index];
   state.expandedTiers.add(tier.id);
@@ -391,6 +394,10 @@ function renderTopic(index) {
   let activeCtrlHandle = { syncFromCode() {} };
   let requestSeq = 0;
   let debounceTimer = null;
+  state.cleanupTopic = () => {
+    clearTimeout(debounceTimer);
+    requestSeq += 1;
+  };
 
   const editor = mountCodeEditor(editorHost, activeSpec.visibleCode, {
     ariaLabel: 'Editable Zed code example',
@@ -522,6 +529,10 @@ function renderTopic(index) {
 
 function setViewMode(mode) {
   const isHome = mode === 'home';
+  if (isHome) {
+    state.cleanupTopic?.();
+    state.cleanupTopic = null;
+  }
   for (const tip of document.querySelectorAll('.zed-hover-tooltip')) tip.hidden = true;
   const landing = document.getElementById('landing-view');
   const layout = document.getElementById('docs-layout');

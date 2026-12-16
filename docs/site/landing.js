@@ -4,6 +4,7 @@
 // compiler, and must produce exactly `expected`; `output` is the friendly rendering of that value.
 import { highlightZed, highlightZedWithSymbols } from './highlight.js';
 import { attachHoverInspector, renderUnfoldedLinesView } from './runtime/inspector_ui.js';
+import { escapeHtml } from './visualizers/map_table.js';
 
 export const SHOWCASE_EXAMPLES = [
   {
@@ -314,7 +315,7 @@ export function initLandingShowcase(getPlayground) {
 
   tabsRoot.innerHTML = SHOWCASE_EXAMPLES.map(
     (ex, i) =>
-      `<button class="showcase-tab${i === 0 ? ' is-active' : ''}" type="button" role="tab" aria-selected="${i === 0}" data-showcase-idx="${i}">${ex.tab}</button>`,
+      `<button class="showcase-tab${i === 0 ? ' is-active' : ''}" type="button" role="tab" aria-selected="${i === 0}" data-showcase-idx="${i}">${escapeHtml(ex.tab)}</button>`,
   ).join('');
 
   tabsRoot.addEventListener('click', (ev) => {

@@ -109,7 +109,7 @@
             <span class="bench-tag">Hardware PMU &bull; Deterministic 1-Core == N-Core</span>
           </div>
           <div class="bench-img-frame">
-            <img id="scaling-chart-img" src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/scaling_1to16.png" alt="Seaborn 1 to 16 core hardware-PMU scaling curves" loading="lazy">
+            <img id="scaling-chart-img" src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/scaling_1to16.png" alt="Seaborn 1 to 16 core hardware-PMU scaling curves" loading="eager">
           </div>
           <figcaption>Auto-updated by <code>scripts/run_scaling_1to16.py</code> after every multicore optimization update.</figcaption>
         </figure>
@@ -138,7 +138,7 @@
       <strong id="lightbox-title"></strong>
       <button id="lightbox-close" class="action-btn" type="button">Close</button>
     </div>
-    <img id="lightbox-img" src="" alt="">
+    <img id="lightbox-img" alt="">
   </dialog>
 
   <script>
@@ -166,9 +166,19 @@
         themeBtn.textContent = next === 'dark' ? 'Light Mode' : 'Dark Mode';
       });
 
+      function escapeHtml(value) {
+        return String(value ?? '')
+          .replaceAll('&', '&amp;')
+          .replaceAll('<', '&lt;')
+          .replaceAll('>', '&gt;')
+          .replaceAll('"', '&quot;')
+          .replaceAll("'", '&#39;');
+      }
+
       const scalingSection = document.getElementById('scaling-section');
       const scalingImg = document.getElementById('scaling-chart-img');
       if (scalingImg && scalingSection) {
+        if (scalingImg.complete && scalingImg.naturalWidth > 0) scalingSection.hidden = false;
         scalingImg.addEventListener('load', () => { scalingSection.hidden = false; });
         scalingImg.addEventListener('error', () => { scalingSection.hidden = true; });
       }
@@ -200,20 +210,22 @@
         fig.className = 'bench-card';
         fig.dataset.cat = b.cat;
         const src = `${RAW}${b.id}.png`;
+        const loading = b.optional ? 'eager' : 'lazy';
         fig.innerHTML = `
           <div class="bench-card-head">
-            <h3>${b.title}</h3>
-            <a class="bench-src-link" href="${REPO}${b.id}" target="_blank" rel="noopener noreferrer">Source &rarr;</a>
+            <h3>${escapeHtml(b.title)}</h3>
+            <a class="bench-src-link" href="${escapeHtml(REPO + b.id)}" target="_blank" rel="noopener noreferrer">Source &rarr;</a>
           </div>
           <div class="bench-img-frame">
-            <img src="${src}" alt="${b.title} Seaborn benchmark comparison across languages" loading="lazy">
+            <img src="${escapeHtml(src)}" alt="${escapeHtml(b.title)} Seaborn benchmark comparison across languages" loading="${loading}">
           </div>
-          <figcaption>${b.desc}</figcaption>
+          <figcaption>${escapeHtml(b.desc)}</figcaption>
         `;
         const img = fig.querySelector('img');
         img.addEventListener('click', () => openLightbox(src, `${b.title} — Language Comparison`));
         if (b.optional) {
           fig.hidden = true;
+          if (img.complete && img.naturalWidth > 0) { fig.hidden = false; fig.dataset.available = 'true'; }
           img.addEventListener('load', () => { fig.hidden = false; fig.dataset.available = 'true'; });
           img.addEventListener('error', () => { fig.hidden = true; fig.dataset.available = 'false'; });
         } else {
