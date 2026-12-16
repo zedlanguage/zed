@@ -210,7 +210,22 @@ ac_identity_reduction_ok(
 ///
 /// ## Returns
 /// `true` iff [op] is idempotent under [flags] and both leaf sets have identical unique sets.
-ac_idempotent_reduction_ok(flags: CertLawFlags, op: CertAcOp, src_leaves: [int], dst_leaves: [int]) -> bool {
+local filter_wipe_leaves(ta: TermAnalysis, xs: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < xs.len;
+  t = get_int(xs, i, 0);
+  if get_bool(ta.has_wipe, t, false) {
+    out' = out.push(t);
+  };
+}.out;
+
+ac_idempotent_reduction_ok(
+  ta: TermAnalysis,
+  flags: CertLawFlags,
+  op: CertAcOp,
+  src_leaves: [int],
+  dst_leaves: [int],
+) -> bool {
   ok_op = match op {
     #caAnd -> law_flags_contains(flags, flag_exact_boolean_bitwise_bit()),
     #caOr -> law_flags_contains(flags, flag_exact_boolean_bitwise_bit()),
@@ -223,9 +238,11 @@ ac_idempotent_reduction_ok(flags: CertLawFlags, op: CertAcOp, src_leaves: [int],
     _ -> false,
   };
   if !ok_op || dst_leaves.len >= src_leaves.len { false } else {
-    s_set = dedup_sorted_ints(sort_ints(src_leaves));
-    d_set = dedup_sorted_ints(sort_ints(dst_leaves));
-    arr_eq_int(s_set, d_set)
+    ss = sort_ints(src_leaves);
+    ds = sort_ints(dst_leaves);
+    if !arr_eq_int(filter_wipe_leaves(ta, ss), filter_wipe_leaves(ta, ds)) { false } else {
+      arr_eq_int(dedup_sorted_ints(ss), dedup_sorted_ints(ds))
+    }
   }
 }
 

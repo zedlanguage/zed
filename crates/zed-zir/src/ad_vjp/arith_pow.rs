@@ -90,16 +90,21 @@ fn emit_pow_base_coef(
     span: Span,
 ) -> ValueId {
     let base_ty = carrier.to_zir_type();
-    if let Some(cval) = lookup_const_val(st.src, orig_b).cloned()
-        && let Some((c_m1, exp_ty)) = dec_const_exp(&cval, carrier)
-    {
-        let em1 = st.builder.emit_const_ty(rev_rid, c_m1, exp_ty, span);
-        let ap = st
-            .builder
-            .emit_prim_ty(rev_rid, PrimOp::Pow, &[pa, em1], base_ty.clone(), span);
-        return st
-            .builder
-            .emit_prim_ty(rev_rid, PrimOp::Mul, &[pb, ap], base_ty, span);
+    if let Some(cval) = lookup_const_val(st.src, orig_b).cloned() {
+        if is_zero_const_exp(&cval, carrier) {
+            return st
+                .builder
+                .emit_const_ty(rev_rid, carrier.zero_const(), base_ty, span);
+        }
+        if let Some((c_m1, exp_ty)) = dec_const_exp(&cval, carrier) {
+            let em1 = st.builder.emit_const_ty(rev_rid, c_m1, exp_ty, span);
+            let ap =
+                st.builder
+                    .emit_prim_ty(rev_rid, PrimOp::Pow, &[pa, em1], base_ty.clone(), span);
+            return st
+                .builder
+                .emit_prim_ty(rev_rid, PrimOp::Mul, &[pb, ap], base_ty, span);
+        }
     }
     let one_v = st
         .builder
@@ -241,7 +246,18 @@ fn dec_const_exp(cval: &ConstVal, carrier: ScalarCarrier) -> Option<(ConstVal, Z
         ConstVal::F32(f) if carrier == ScalarCarrier::F32 => {
             Some((ConstVal::F32(CanonF32::new(f.get() - 1.0)), ZirType::F32))
         }
-        ConstVal::Rat(r) => Some((ConstVal::Rat(r.sub(&Rat::one())), ZirType::Rat)),
+        ConstVal::Rat(r) if carrier == ScalarCarrier::Rat => {
+            Some((ConstVal::Rat(r.sub(&Rat::one())), ZirType::Rat))
+        }
         _ => None,
+    }
+}
+
+fn is_zero_const_exp(cval: &ConstVal, carrier: ScalarCarrier) -> bool {
+    match cval {
+        ConstVal::F64(f) if carrier == ScalarCarrier::F64 => f.get() == 0.0,
+        ConstVal::F32(f) if carrier == ScalarCarrier::F32 => f.get() == 0.0,
+        ConstVal::Rat(r) if carrier == ScalarCarrier::Rat => r.is_zero(),
+        _ => false,
     }
 }

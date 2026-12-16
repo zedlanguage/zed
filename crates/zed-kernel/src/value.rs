@@ -363,6 +363,7 @@ fn cmp_step(ord: Ordering) -> Option<SurfaceOrdering> {
 
 fn compare_values(lhs: &Value, rhs: &Value, signed_zero_distinct: bool) -> Option<SurfaceOrdering> {
     let mut first_ord: Option<SurfaceOrdering> = None;
+    let (mut any_left_nan, mut any_right_nan) = (false, false);
     let mut stack: Vec<(&Value, &Value)> = vec![(lhs, rhs)];
     while let Some((a, b)) = stack.pop() {
         let ord = match (a, b) {
@@ -372,13 +373,11 @@ fn compare_values(lhs: &Value, rhs: &Value, signed_zero_distinct: bool) -> Optio
             (Value::Str(x), Value::Str(y)) => cmp_step(x.cmp(y)),
             (Value::Bytes(x), Value::Bytes(y)) => cmp_step(x.cmp(y)),
             (Value::F64(x), Value::F64(y)) => {
-                let x_nan = x.get().is_nan();
-                let y_nan = y.get().is_nan();
+                let (x_nan, y_nan) = (x.get().is_nan(), y.get().is_nan());
                 if x_nan || y_nan {
-                    Some(SurfaceOrdering::UnorderedNan {
-                        left_nan: x_nan,
-                        right_nan: y_nan,
-                    })
+                    any_left_nan |= x_nan;
+                    any_right_nan |= y_nan;
+                    None
                 } else {
                     let o = if signed_zero_distinct {
                         x.cmp(y)
@@ -388,10 +387,7 @@ fn compare_values(lhs: &Value, rhs: &Value, signed_zero_distinct: bool) -> Optio
                     cmp_step(o)
                 }
             }
-            (Value::Tuple(xs), Value::Tuple(ys)) => {
-                if xs.len() != ys.len() {
-                    return None;
-                }
+            (Value::Tuple(xs), Value::Tuple(ys)) if xs.len() == ys.len() => {
                 stack.extend(xs.iter().zip(ys.iter()).rev());
                 None
             }
@@ -400,6 +396,12 @@ fn compare_values(lhs: &Value, rhs: &Value, signed_zero_distinct: bool) -> Optio
         if first_ord.is_none() {
             first_ord = ord;
         }
+    }
+    if any_left_nan || any_right_nan {
+        return Some(SurfaceOrdering::UnorderedNan {
+            left_nan: any_left_nan,
+            right_nan: any_right_nan,
+        });
     }
     Some(first_ord.unwrap_or(SurfaceOrdering::Equal))
 }
@@ -439,7 +441,8 @@ fn surface_extremum(lhs: &Value, rhs: &Value, pick_min: bool) -> Option<Value> {
             } else if matches!(lhs, Value::F64(_)) {
                 Some(Value::F64(CanonF64::new(f64::NAN)))
             } else {
-                Some(lhs.clone())
+                let pick_lhs = (lhs.cmp(rhs) != Ordering::Greater) == pick_min;
+                Some(if pick_lhs { lhs.clone() } else { rhs.clone() })
             }
         }
     }

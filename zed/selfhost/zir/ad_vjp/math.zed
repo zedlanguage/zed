@@ -240,7 +240,7 @@ local emit_minmax_call_vjp(
   is_max: bool,
   cotans: CotanMap,
   span: Span,
-) -> VjpCotanRes = if cotan_is_zero_or_unit(u) {
+) -> VjpCotanRes = if match u { #unit -> true, #zero -> can_elide_zero_cotan(st, carrier), _ -> false } {
   st1 = st with { stats = st.stats with { zero_cotangents_elided = st.stats.zero_cotangents_elided + 1 } };
   #ok((st1, cotans))
 } else {

@@ -148,7 +148,11 @@ fn check_prim_arity(
             got: inputs.len(),
         });
     }
-    if matches!(op, crate::ir::PrimOp::MapMake) && !inputs.len().is_multiple_of(2) {
+    if matches!(
+        op,
+        crate::ir::PrimOp::MapMake | crate::ir::PrimOp::RecordMake
+    ) && !inputs.len().is_multiple_of(2)
+    {
         return Err(ZirError::ArityMismatch {
             region: rid,
             node: nid,

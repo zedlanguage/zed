@@ -93,7 +93,9 @@ pub(crate) fn emit_math_call_vjp(
             span,
         ),
         JvpMathOp::Min | JvpMathOp::Max => {
-            if matches!(u, CotanVal::Zero | CotanVal::Unit) {
+            if matches!(u, CotanVal::Unit)
+                || (u == CotanVal::Zero && can_elide_zero_cotan(st, carrier))
+            {
                 st.stats.zero_cotangents_elided += 1;
                 return Ok(());
             }

@@ -14,7 +14,7 @@ import kernel.value_coll_sort.{val_family_new};
 
 import kernel.value_ord_sort.{val_contains_closure};
 
-import kernel.value_ord_traits.{cmp_bool, cmp_int_slice, cmp_interval_slice, cmp_str, val_eq};
+import kernel.value_ord_traits.{cmp_bool, cmp_int_slice, cmp_interval_slice, cmp_str, val_cmp, val_eq};
 
 import kernel.value_types.{
   FamilyEntry,
@@ -224,24 +224,9 @@ try_surface_eq(va: ValArena, lhs: ValId, rhs: ValId) -> bool | #none {
 surface_eq(va: ValArena, lhs: ValId, rhs: ValId) -> bool = try_surface_eq(va, lhs, rhs) else #none -> false;
 
 /// Converts a total `Ord` into a [SurfaceOrdering] or [#cont] when equal.
-///
-/// ## Params
-/// - [o]: `Ord`.
-///
-/// ## Returns
-/// `SurfaceOrdering | #cont` result.
 ord_to_surf(o: Ord) -> SurfaceOrdering | #cont = match o { #lt -> #less, #gt -> #greater, #eq -> #cont };
 
 /// Compares one surface-value pair step, returning updated `(stack, out)` status.
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [pair]: [ValPair].
-/// - [rest]: Array of [ValPair].
-/// - [signed_zero_distinct]: `bool`.
-///
-/// ## Returns
-/// `( [ValPair], #running | #found(SurfaceOrdering) | #mismatch, )` result.
 step_surface_cmp(va: ValArena, pair: ValPair, rest: [ValPair], signed_zero_distinct: bool) -> (
   [ValPair],
   #running | #found(SurfaceOrdering) | #mismatch,
@@ -273,21 +258,14 @@ step_surface_cmp(va: ValArena, pair: ValPair, rest: [ValPair], signed_zero_disti
 }
 
 /// Shared iterative implementation of [surface_order] and [ieee_order].
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [lhs]: [ValId].
-/// - [rhs]: [ValId].
-/// - [signed_zero_distinct]: `bool`.
-///
-/// ## Returns
-/// [SurfaceOrdering], or [#none] when absent.
 compare_surface_values(va: ValArena, lhs: ValId, rhs: ValId, signed_zero_distinct: bool) -> SurfaceOrdering
   | #none {
   empty_p: [ValPair] = [];
   res = loop {
     initial .stack: [ValPair] = [ValPair(a: lhs, b: rhs)];
     initial .first_ord: #none | #some(SurfaceOrdering) = #none;
+    initial .any_l = false;
+    initial .any_r = false;
     initial .mismatch = false;
     while stack.len > 0 && !mismatch;
     (rest, pair) = stack.pop() else #empty -> (empty_p, ValPair(a: ValId(raw: 0), b: ValId(raw: 0)));
@@ -296,6 +274,11 @@ compare_surface_values(va: ValArena, lhs: ValId, rhs: ValId, signed_zero_distinc
       #mismatch -> {
         stack' = [];
         mismatch' = true;
+      },
+      #found(#unorderedNan(ln, rn)) -> {
+        stack' = s1;
+        any_l' = any_l || ln;
+        any_r' = any_r || rn;
       },
       #found(s) -> {
         stack' = s1;
@@ -306,7 +289,9 @@ compare_surface_values(va: ValArena, lhs: ValId, rhs: ValId, signed_zero_distinc
       },
     };
   };
-  if res.mismatch { #none } else { match res.first_ord { #none -> #equal, #some(s) -> s } }
+  if res.mismatch { #none } else if res.any_l || res.any_r { #unorderedNan(res.any_l, res.any_r) } else {
+    match res.first_ord { #none -> #equal, #some(s) -> s }
+  }
 }
 
 /// Surface order for numeric values, strings, bytes, booleans, and equal-length tuples (`-0.0 < +0.0`, NaN
@@ -347,13 +332,6 @@ ieee_order(va: ValArena, lhs: ValId, rhs: ValId) -> SurfaceOrdering | #none = co
 );
 
 /// Returns `true` iff [val] is a numeric scalar or nested tuple of numeric scalars (`min`/`max`).
-///
-/// ## Params
-/// - [va]: [ValArena].
-/// - [val]: [ValId].
-///
-/// ## Returns
-/// `bool` result.
 is_min_max_carrier(va: ValArena, val: ValId) -> bool {
   empty_v: [ValId] = [];
   loop {
@@ -398,7 +376,10 @@ surface_extremum(va: ValArena, lhs: ValId, rhs: ValId, pick_min: bool) -> (ValAr
         && !left_nan { (va, rhs) } else {
         match val_get(va, lhs) {
           #f64(_) -> val_f64(va, canon_f64_from_bits(CANON_F64_NAN_BITS)),
-          _ -> (va, lhs),
+          _ -> {
+            pick_lhs = !ord_is_gt(val_cmp(va, lhs, rhs)) == pick_min;
+            (va, if pick_lhs then lhs else rhs)
+          },
         }
       },
     }

@@ -89,28 +89,34 @@ impl EvalSession<'_, '_> {
         init_opt: Option<Value>,
         cfg: ScanCfg,
     ) -> Result<EvalOutcome, EvalBreak> {
-        let mut out = Vec::with_capacity(elems.len());
+        let n = elems.len();
+        let mut out = Vec::with_capacity(n);
         let mut acc: Option<Value> = if cfg.has_init { init_opt } else { None };
-        for elem in elems {
+        for (idx, elem) in elems.into_iter().enumerate() {
             if cfg.exclusive {
+                if !cfg.allow_atom_acc && elem.is_atom() {
+                    return Ok(EvalOutcome::Value(elem));
+                }
                 let cur = acc.clone().ok_or(KernelError::TypeMismatch {
                     prim: Prim::PrefixScan,
                 })?;
                 out.push(cur.clone());
-                let next = match self.apply_scan_step(
-                    cfg.fast_op,
-                    cfg.allow_atom_acc,
-                    &step_fn,
-                    cur,
-                    elem,
-                )? {
-                    EvalOutcome::Value(v) => v,
-                    dep @ EvalOutcome::UndefinedDep { .. } => return Ok(dep),
-                };
-                if !cfg.allow_atom_acc && next.is_atom() {
-                    return Ok(EvalOutcome::Value(next));
+                if idx + 1 < n {
+                    let next = match self.apply_scan_step(
+                        cfg.fast_op,
+                        cfg.allow_atom_acc,
+                        &step_fn,
+                        cur,
+                        elem,
+                    )? {
+                        EvalOutcome::Value(v) => v,
+                        dep @ EvalOutcome::UndefinedDep { .. } => return Ok(dep),
+                    };
+                    if !cfg.allow_atom_acc && next.is_atom() {
+                        return Ok(EvalOutcome::Value(next));
+                    }
+                    acc = Some(next);
                 }
-                acc = Some(next);
             } else {
                 let next = match acc {
                     None => {

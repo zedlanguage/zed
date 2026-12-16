@@ -293,30 +293,45 @@ fn check_non_vacuous_premises(
             });
         }
     }
-    if witness.problem.premises.len() == 1
-        && is_tautological_copy_of(&witness.problem.premises[0], expected_goal)
+    if witness
+        .problem
+        .premises
+        .iter()
+        .all(|p| is_tautological_copy_of(p, expected_goal) || is_const_tautology(p))
+        && witness
+            .problem
+            .premises
+            .iter()
+            .any(|p| is_tautological_copy_of(p, expected_goal))
     {
         return Err(TerminationVerifyError::VacuousLinearPremise {
-            detail: "linear witness assumes the goal itself as its sole premise",
+            detail: "linear witness assumes only the goal itself and trivial tautologies",
         });
     }
-    if reject_sole_cited_copy {
-        let mut cited: FastHashSet<u32> = FastHashSet::default();
-        for step in &witness.cert.steps {
-            if let FarkasStep::Premise(id) = step {
-                cited.insert(*id);
+    let mut cited: FastHashSet<u32> = FastHashSet::default();
+    for step in &witness.cert.steps {
+        if let FarkasStep::Premise(id) = step {
+            cited.insert(*id);
+        }
+    }
+    if !cited.is_empty() {
+        let mut has_copy = false;
+        let mut all_vacuous = true;
+        for &id in &cited {
+            let Some(p) = witness.problem.premises.get(id as usize) else {
+                all_vacuous = false;
+                break;
+            };
+            if is_tautological_copy_of(p, expected_goal) {
+                has_copy = true;
+            } else if !is_const_tautology(p) {
+                all_vacuous = false;
+                break;
             }
         }
-        if cited.len() == 1
-            && let Some(&sole) = cited.iter().next()
-            && witness
-                .problem
-                .premises
-                .get(sole as usize)
-                .is_some_and(|p| is_tautological_copy_of(p, expected_goal))
-        {
+        if has_copy && all_vacuous && (reject_sole_cited_copy || cited.len() > 1) {
             return Err(TerminationVerifyError::VacuousLinearPremise {
-                detail: "floor witness derives the goal solely from itself",
+                detail: "linear witness derives the goal solely from itself and trivial tautologies",
             });
         }
     }
@@ -393,4 +408,8 @@ pub(crate) fn build_measure_decrease_goal(
     }
     let bound = caller_m.constant.sub(&callee_m.constant).sub(&Int::one());
     Ok(LinearIneq { terms, bound })
+}
+
+fn is_const_tautology(ineq: &LinearIneq) -> bool {
+    ineq.terms.is_empty() && !ineq.bound.is_negative()
 }

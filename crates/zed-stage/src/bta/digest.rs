@@ -67,16 +67,17 @@ pub(crate) fn compute_bta_summary_digest(
         triggers,
         hint_reads_by_def: &hint_reads_by_def,
     };
-    let mut func_digests: Vec<Digest> = Vec::with_capacity(module.funcs.len());
     let mut rstack: Vec<RegionId> = Vec::new();
     let mut kids: Vec<RegionId> = Vec::new();
+    h.write_u64(module.funcs.len() as u64);
     for (fid, func) in module.funcs.iter_enumerated() {
         let fsum = funcs.get(fid.index()).copied().unwrap_or_default();
         let def_opt = func_defs.get(&fid).copied();
         if let Some(def) = def_opt {
             bound_defs.insert(def);
         }
-        func_digests.push(hash_function_bta(
+        h.write_u32(fid.0);
+        h.write_digest(hash_function_bta(
             &ctx,
             func.body,
             func.exported,
@@ -85,11 +86,6 @@ pub(crate) fn compute_bta_summary_digest(
             &mut rstack,
             &mut kids,
         ));
-    }
-    func_digests.sort_unstable();
-    h.write_u64(func_digests.len() as u64);
-    for fd in func_digests {
-        h.write_digest(fd);
     }
 
     hash_unbound_triggers(&mut h, triggers, &hint_reads_by_def, &bound_defs);
@@ -268,6 +264,7 @@ fn hash_func_summary(h: &mut Hasher, f: FuncBtaSummary) {
 fn hash_trick_canonical(tr: &FiniteDomainTrick, interner: &Interner) -> Digest {
     let mut h = Hasher::new(Domain::Zir);
     h.write_tag(TAG_TRICK);
+    h.write_u32(tr.value.0);
     match tr.consumer {
         TrickConsumerKind::GammaScrutinee { branch_count, .. } => {
             h.write_u8(1);
@@ -280,6 +277,9 @@ fn hash_trick_canonical(tr: &FiniteDomainTrick, interner: &Interner) -> Digest {
         } => {
             h.write_u8(2);
             h.write_bool(callee.is_some());
+            if let Some(fid) = callee {
+                h.write_u32(fid.0);
+            }
             h.write_u32(param_index);
         }
         TrickConsumerKind::PrimDispatch { op, .. } => {

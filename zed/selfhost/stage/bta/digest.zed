@@ -92,7 +92,7 @@ compute_bta_summary_digest(
   hint_reads_by_def = group_hint_reads(triggers);
   def_f = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
   fn_step = loop fid {
-    initial .digs: [Digest] = [];
+    initial .h = h0.write_u64(m.funcs.len);
     initial .bound: Set(int) = Set();
     while fid < m.funcs.len;
     f = m.funcs[fid] else #outOfBounds -> def_f;
@@ -100,27 +100,21 @@ compute_bta_summary_digest(
     fsum = if fid < funcs.len then (funcs[fid] else #outOfBounds -> def_fs) else def_fs;
     def_opt: DefId | #none = match func_defs.get(fid) { #notFound -> #none, d -> d };
     bound' = match def_opt { #none -> bound, d -> bound.insert(d.raw) };
-    digs' = digs.push(
-      hash_function_bta(
-        m,
-        values,
-        nodes,
-        is_guard,
-        triggers,
-        hint_reads_by_def,
-        f.body,
-        f.exported,
-        fsum,
-        def_opt,
-      ),
+    fd = hash_function_bta(
+      m,
+      values,
+      nodes,
+      is_guard,
+      triggers,
+      hint_reads_by_def,
+      f.body,
+      f.exported,
+      fsum,
+      def_opt,
     );
+    h' = h.write_u32(fid).write_digest(fd);
   };
-  sorted_fds = sort_digests(fn_step.digs);
-  h1 = loop i {
-    initial .h = h0.write_u64(sorted_fds.len);
-    while i < sorted_fds.len;
-    h' = h.write_digest(sorted_fds[i] else #outOfBounds -> digest_zero());
-  }.h;
+  h1 = fn_step.h;
   h2 = hash_unbound_triggers(h1, triggers, hint_reads_by_def, fn_step.bound);
   tdigs = loop i {
     initial .ds: [Digest] = [];
@@ -383,12 +377,12 @@ local hash_func_summary(h: FramedHasher, f: FuncBtaSummary) -> FramedHasher {
 
 /// Computes canonical digest of one admitted `FiniteDomainTrick`.
 local hash_trick_canonical(tr: FiniteDomainTrick, interner: StringInterner) -> Digest {
-  h0 = hasher_new(#zir).write_tag(BTA_DIGEST_TAG[#call]);
+  h0 = hasher_new(#zir).write_tag(BTA_DIGEST_TAG[#call]).write_u32(tr.value);
   h1 = match tr.consumer {
     #gammaScrutinee(_, bcnt) -> h0.write_u8(1).write_u64(bcnt),
-    #applyStaticParam(_, callee, pidx) -> {
-      has_c = match callee { #none -> false, #some(_) -> true };
-      h0.write_u8(2).write_bool(has_c).write_u32(pidx)
+    #applyStaticParam(_, callee, pidx) -> match callee {
+      #none -> h0.write_u8(2).write_bool(false).write_u32(pidx),
+      #some(fid) -> h0.write_u8(2).write_bool(true).write_u32(fid).write_u32(pidx),
     },
     #primDispatch(_, op) -> hash_prim_op(h0.write_u8(BTA_DIGEST_TAG[#primDispatch]), op, interner),
   };

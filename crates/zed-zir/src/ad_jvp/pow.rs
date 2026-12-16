@@ -47,11 +47,17 @@ pub(crate) fn emit_pow_jvp(
     }
     if matches!(tb, TangentVal::Zero | TangentVal::Unit)
         && let Some(cval) = lookup_const_val(st.src, orig_b).cloned()
-        && let Some((c_m1, exp_ty)) = dec_const_exponent(&cval, carrier)
     {
-        return Ok(emit_pow_const_scalar(
-            st, jvp_rid, carrier, pa, pb, ta, &ta_ty, py, c_m1, exp_ty, span,
-        ));
+        if is_zero_const_exponent(&cval, carrier) {
+            return Ok(emit_pow_zero_const(
+                st, jvp_rid, carrier, ta, &ta_ty, py, span,
+            ));
+        }
+        if let Some((c_m1, exp_ty)) = dec_const_exponent(&cval, carrier) {
+            return Ok(emit_pow_const_scalar(
+                st, jvp_rid, carrier, pa, pb, ta, &ta_ty, py, c_m1, exp_ty, span,
+            ));
+        }
     }
     emit_pow_general(
         st, jvp_rid, orig_nid, carrier, pa, ta, &ta_ty, pb, tb, &tb_ty, py, span,
@@ -316,4 +322,38 @@ fn dec_const_exponent(cval: &ConstVal, carrier: ScalarCarrier) -> Option<(ConstV
         }
         _ => None,
     }
+}
+
+fn is_zero_const_exponent(cval: &ConstVal, carrier: ScalarCarrier) -> bool {
+    match cval {
+        ConstVal::F64(f) if carrier == ScalarCarrier::F64 => f.get() == 0.0,
+        ConstVal::F32(f) if carrier == ScalarCarrier::F32 => f.get() == 0.0,
+        ConstVal::Rat(r) if carrier == ScalarCarrier::Rat => r.is_zero(),
+        _ => false,
+    }
+}
+
+fn emit_pow_zero_const(
+    st: &mut JvpState<'_>,
+    jvp_rid: RegionId,
+    carrier: ScalarCarrier,
+    ta: TangentVal,
+    ta_ty: &ZirType,
+    py: ValueId,
+    span: Span,
+) -> (ValueId, TangentVal, ZirType) {
+    let base_ty = carrier.to_zir_type();
+    if can_elide_zero(st, carrier) {
+        st.stats.zero_tangents_elided += 1;
+        return (py, TangentVal::Zero, base_ty);
+    }
+    let zero = st
+        .builder
+        .emit_const_ty(jvp_rid, carrier.zero_const(), base_ty, span);
+    let da = materialize_tangent(&mut st.builder, jvp_rid, ta, ta_ty, span);
+    let dy_ty = join_scalar_tangent_ty(carrier, Some(ta_ty), None, st.config.not_diff_atom());
+    let dy = st
+        .builder
+        .emit_prim_ty(jvp_rid, PrimOp::Mul, &[zero, da], dy_ty.clone(), span);
+    (py, TangentVal::Val(dy), dy_ty)
 }

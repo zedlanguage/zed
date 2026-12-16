@@ -316,11 +316,20 @@ local enter_record_add(
     while i < fa.len;
     idx = fa.len - 1 - i;
     rfa = fa[idx] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
-    rfb = fb[idx] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+    tfb = loop j {
+      initial .found = rfa.ty;
+      initial .done = false;
+      while j < fb.len && !done;
+      f = fb[j] else #outOfBounds -> ZirRecordField(field: sym_id(0), ty: #unit);
+      if f.field.raw == rfa.field.raw {
+        found' = f.ty;
+        done' = true;
+      };
+    }.found;
     ga = vb_emit_prim_ty(cur_b, reg, #recordGet(rfa.field), [va], rfa.ty, span);
-    gb = vb_emit_prim_ty(ga.b, reg, #recordGet(rfa.field), [vb], rfb.ty, span);
+    gb = vb_emit_prim_ty(ga.b, reg, #recordGet(rfa.field), [vb], tfb, span);
     cur_b' = gb.b;
-    cur_f' = cur_f.push(#enter(AddEnter(reg:, va: ga.val, ta: rfa.ty, vb: gb.val, tb: rfb.ty)));
+    cur_f' = cur_f.push(#enter(AddEnter(reg:, va: ga.val, ta: rfa.ty, vb: gb.val, tb: tfb)));
   };
   (res.cur_b, res.cur_f, built)
 }

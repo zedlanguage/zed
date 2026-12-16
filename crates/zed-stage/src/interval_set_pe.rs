@@ -167,6 +167,9 @@ fn region_is_pure(
                 NodeKind::Gamma { branches } => {
                     stack.extend_from_slice(module.gamma_branches(branches).unwrap_or(&[]));
                 }
+                NodeKind::ParBool { branches, .. } => {
+                    stack.extend_from_slice(module.par_bool_branches(branches).unwrap_or(&[]));
+                }
                 NodeKind::ElseHandle {
                     body,
                     arms,

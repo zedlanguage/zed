@@ -16,6 +16,8 @@ import stage.core_types.{CanonicalSpecHash, SpecArg, dom_spec_residual_bytes};
 
 import stage.mix.eval_cast_const.{is_pure_non_trapping_cast_or_str_op};
 
+import stage.mix.local_hash_plans.{hash_dag_schedule_plan_meta, hash_par_fork_plan_meta};
+
 import zir.builder.{ParamSpec};
 
 import zir.facts.{edge_fact_unknown, edge_fact_with_alias};
@@ -35,7 +37,6 @@ import zir.ir.{
   zir_else_arms,
   zir_node_inputs,
   zir_node_outputs,
-  zir_par_fork_plan_for,
   zir_region_pool_slice,
 };
 
@@ -248,8 +249,10 @@ local hash_local_node_kind(
     },
     #parFork(jm, fm, sm, brs) -> hash_par_fork_node(h, m, nid, jm, fm, sm, brs, rstack),
     #dagSchedule(fm, chunks, si) -> {
+      h1 = h.write_tag(LH_EXT[#pDisp]).write_tag(fork_mode_to_tag(fm));
+      h2 = hash_dag_schedule_plan_meta(h1, m, si);
       rs: [int] = match zir_region_pool_slice(m, chunks) { #none -> [], #some(xs) -> xs };
-      push_rev_regions(h.write_tag(LH_EXT[#pDisp]).write_tag(fork_mode_to_tag(fm)).write_u32(si), rs, rstack)
+      push_rev_regions(h2, rs, rstack)
     },
   }
 }
@@ -287,10 +290,7 @@ local hash_par_fork_node(
     .write_tag(join_mode_to_tag(jm))
     .write_tag(fork_mode_to_tag(fm))
     .write_u32(sm);
-  h2 = match zir_par_fork_plan_for(m, nid) {
-    #none -> h1,
-    #some(p) -> h1.write_bool(p.cryptosafe).write_u8(p.spec_mem_headroom_pct),
-  };
+  h2 = hash_par_fork_plan_meta(h1, m, nid);
   rs: [int] = match zir_region_pool_slice(m, brs) { #none -> [], #some(xs) -> xs };
   push_rev_regions(h2, rs, rstack)
 }

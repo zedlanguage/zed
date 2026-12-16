@@ -12,7 +12,7 @@ use crate::facts::{EdgeFact, ZirType};
 use crate::ir::{ConstVal, NodeId, PrimOp, RegionId, RegionKind, ValueId};
 
 use super::arith::require_diff_input;
-use super::cotan::{CotanMap, CotanVal, materialize_cotan};
+use super::cotan::{CotanMap, CotanVal, can_elide_zero_cotan, materialize_cotan};
 use super::ctrl::{RevCtx, VjpState};
 use super::{JvpKinkPolicy, VjpError};
 
@@ -33,7 +33,7 @@ pub(crate) fn emit_abs_vjp(
         .expect_n(orig_inputs, orig_nid, "Abs expects 1 input");
     require_diff_input(st, orig_x, orig_nid)?;
     let (u, u_ty) = cotans.get_with_ty(st, orig_out, &carrier.to_zir_type());
-    if matches!(u, CotanVal::Zero | CotanVal::Unit) {
+    if matches!(u, CotanVal::Unit) || (u == CotanVal::Zero && can_elide_zero_cotan(st, carrier)) {
         st.stats.zero_cotangents_elided += 1;
         return Ok(());
     }

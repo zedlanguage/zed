@@ -164,7 +164,12 @@ fn enter_cotan_add(
             );
             let names: Vec<SymId> = fa.iter().map(|(k, _)| *k).collect();
             frames.push(AddFrame::MakeRecord(reg, names, joined));
-            for ((name, tfa), (_, tfb)) in fa.into_iter().zip(fb).rev() {
+            for (name, tfa) in fa.into_iter().rev() {
+                let tfb = fb
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map_or(&tfa, |(_, t)| t)
+                    .clone();
                 let ga =
                     builder.emit_prim_ty(reg, PrimOp::RecordGet(name), &[va], tfa.clone(), span);
                 let gb =

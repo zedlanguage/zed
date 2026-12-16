@@ -737,6 +737,15 @@ fn forged_rec_fuse_cert_hoisting_untrusted_unknown_or_typed_prims() -> TestRes {
                 matches!(res, Err(RecFuseCheckError::InvalidStepWitness { .. })),
                 "valid case kind={kind} must pass FailureOrderViolation (got {res:?})"
             );
+        } else if kind == 0 {
+            assert!(
+                matches!(
+                    res,
+                    Err(RecFuseCheckError::FailureOrderViolation { .. }
+                        | RecFuseCheckError::InvalidZir(zed_zir::ZirError::ArityMismatch { .. }))
+                ),
+                "untrusted case kind=0 must fail FailureOrderViolation or ArityMismatch (got {res:?})"
+            );
         } else {
             assert!(
                 matches!(res, Err(RecFuseCheckError::FailureOrderViolation { .. })),
