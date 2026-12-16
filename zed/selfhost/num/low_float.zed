@@ -1,7 +1,9 @@
 //! Complete 15-format modern CPU/GPU floating-point spectrum (`f128`..`f4e2m1` + `e8m0`) with bit-exact
 //! IEEE-754 / OCP-MX / CDNA3 FNUZ round-to-nearest-even format conversion.
 //!
-//! Mirrors: crates/zed-num/src/low_float.rs, crates/zed-num/src/low_float/spec.rs
+//! Mirrors: crates/zed-num/src/low_float.rs
+//!
+//! Mirrors: crates/zed-num/src/low_float/spec.rs
 
 import num.consts.{
   BITS_64,

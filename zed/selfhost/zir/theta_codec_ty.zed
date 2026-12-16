@@ -21,6 +21,9 @@ max_decode_items() -> int {
   1048576
 }
 
+/// Low 8-bit byte mask (`0xFF`) for binary codec framing.
+local THETA_BYTE_MASK = 0xFF;
+
 /// Appends one unsigned byte (`v & 0xff`) onto [buf].
 ///
 /// ## Params
@@ -30,7 +33,7 @@ max_decode_items() -> int {
 /// ## Returns
 /// Extended byte buffer.
 push_u8(buf: [int], v: int) -> [int] {
-  buf.push(bitAnd(v, 255))
+  buf.push(bitAnd(v, THETA_BYTE_MASK))
 }
 
 /// Appends a boolean byte (`0` or `1`) onto [buf].

@@ -342,6 +342,9 @@ f32_is_inf(v: CanonF32) -> bool {
   exp == F32_EXP_MASK && frac == 0
 }
 
+/// Bit mask clearing the IEEE-754 `f32` sign bit (`0x7FFF_FFFF`).
+local F32_ABS_MASK = 0x7FFF_FFFF;
+
 /// Returns `true` iff [v] is `+0.0f32` or `-0.0f32`.
 ///
 /// ## Params
@@ -349,7 +352,7 @@ f32_is_inf(v: CanonF32) -> bool {
 ///
 /// ## Returns
 /// `true` when bits `0..31` are all zero.
-f32_is_zero(v: CanonF32) -> bool = bitAnd(v.bits, 2147483647) == 0;
+f32_is_zero(v: CanonF32) -> bool = bitAnd(v.bits, F32_ABS_MASK) == 0;
 
 /// Returns `true` iff the sign bit (bit 31) of [v] is set.
 ///

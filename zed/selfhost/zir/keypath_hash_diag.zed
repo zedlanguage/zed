@@ -103,6 +103,12 @@ local UTF8_CONT_MASK = 63;
 /// UTF-8 continuation payload bit width.
 local UTF8_CONT_BITS = 6;
 
+/// Bit shift for the leading byte of a 3-byte UTF-8 sequence (or byte 1 of a 4-byte sequence).
+local UTF8_SHIFT_12 = 12;
+
+/// Bit shift for the leading byte of a 4-byte UTF-8 sequence.
+local UTF8_SHIFT_18 = 18;
+
 /// ASCII horizontal tab (`0x09`).
 local ASCII_TAB = 9;
 
@@ -349,12 +355,15 @@ local next_utf8_cp(bs: [int], pos: int) -> (int, int) {
   } else if b0 < UTF8_3B_LIMIT && pos + 2 < n {
     b1 = bitAnd(bs[pos + 1] else #outOfBounds -> 0, UTF8_CONT_MASK);
     b2 = bitAnd(bs[pos + 2] else #outOfBounds -> 0, UTF8_CONT_MASK);
-    (pos + 3, shl(bitAnd(b0, UTF8_3B_MASK), 12) + shl(b1, UTF8_CONT_BITS) + b2)
+    (pos + 3, shl(bitAnd(b0, UTF8_3B_MASK), UTF8_SHIFT_12) + shl(b1, UTF8_CONT_BITS) + b2)
   } else if pos + 3 < n {
     b1 = bitAnd(bs[pos + 1] else #outOfBounds -> 0, UTF8_CONT_MASK);
     b2 = bitAnd(bs[pos + 2] else #outOfBounds -> 0, UTF8_CONT_MASK);
     b3 = bitAnd(bs[pos + 3] else #outOfBounds -> 0, UTF8_CONT_MASK);
-    (pos + 4, shl(bitAnd(b0, UTF8_4B_MASK), 18) + shl(b1, 12) + shl(b2, UTF8_CONT_BITS) + b3)
+    (
+      pos + 4,
+      shl(bitAnd(b0, UTF8_4B_MASK), UTF8_SHIFT_18) + shl(b1, UTF8_SHIFT_12) + shl(b2, UTF8_CONT_BITS) + b3,
+    )
   } else { (n, 0) }
 }
 

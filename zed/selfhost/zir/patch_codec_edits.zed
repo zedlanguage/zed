@@ -168,6 +168,12 @@ local decode_opt_i64(r: Reader) -> ReadOpt64Res = match decode_opt_u64(r) {
   },
 };
 
+/// Bit width of a 64-bit integer word.
+local U64_BITS = 64;
+
+/// Sign-bit position of a two's-complement 64-bit integer.
+local I64_SIGN_BIT = 63;
+
 /// Reinterprets an unsigned 64-bit value as signed two's-complement (`u64::cast_signed`).
 ///
 /// ## Params
@@ -175,7 +181,7 @@ local decode_opt_i64(r: Reader) -> ReadOpt64Res = match decode_opt_u64(r) {
 ///
 /// ## Returns
 /// Value in `i64::MIN..=i64::MAX`.
-local u64_cast_signed(u: int) -> int = if u >= shl(1, 63) then u - shl(1, 64) else u;
+local u64_cast_signed(u: int) -> int = if u >= shl(1, I64_SIGN_BIT) then u - shl(1, U64_BITS) else u;
 
 /// Reads a `u64` and reinterprets it as `i64`, mapping reader failures to [PatchPlanError].
 ///

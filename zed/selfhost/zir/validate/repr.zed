@@ -94,6 +94,32 @@ check_boundary_reprs(m: ZirModule) -> #ok | #err(ZirError) {
   }.res
 }
 
+/// Checks that a `#loadParam` node output representation matches its enclosing region parameter.
+///
+/// ## Params
+/// - [m]: Target `ZirModule`.
+/// - [rid]: Enclosing `RegionId`.
+/// - [nid]: Boundary `NodeId`.
+/// - [index]: Region parameter index.
+/// - [outputs]: Node output values.
+///
+/// ## Returns
+/// `#ok` or `#err(ZirError)`.
+local check_load_param_repr(m: ZirModule, rid: RegionId, nid: NodeId, index: int, outputs: [ValueId]) -> #ok
+  | #err(ZirError) = match region_at(m, rid) {
+  #none -> #ok,
+  #some(reg) -> if index >= 0 && index < reg.params.len && outputs.len > 0 {
+    check_repr_pair(
+      rid,
+      nid,
+      "load-param",
+      index,
+      val_repr(m, get_int(reg.params, index, 0)),
+      val_repr(m, get_int(outputs, 0, 0)),
+    )
+  } else { #ok },
+};
+
 /// Dispatches boundary `ValueRepr` verification for one node by kind.
 ///
 /// ## Params
@@ -175,19 +201,7 @@ local check_node_boundary(
   #constVal(_) -> #ok,
   #prim(_) -> #ok,
   #portCall(_, _) -> #ok,
-  #loadParam(index) -> match region_at(m, rid) {
-    #none -> #ok,
-    #some(reg) -> if index >= 0 && index < reg.params.len && outputs.len > 0 {
-      check_repr_pair(
-        rid,
-        nid,
-        "load-param",
-        index,
-        val_repr(m, get_int(reg.params, index, 0)),
-        val_repr(m, get_int(outputs, 0, 0)),
-      )
-    } else { #ok },
-  },
+  #loadParam(index) -> check_load_param_repr(m, rid, nid, index, outputs),
   #returnNode -> #ok,
 };
 

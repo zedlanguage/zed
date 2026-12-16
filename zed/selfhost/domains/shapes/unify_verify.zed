@@ -221,6 +221,7 @@ local check_eq_ne_contradictions(equalities: [AffineSize], inequalities: [ShapeI
   }.res
 };
 
+/// Checks that every solved singleton dimension bound satisfies all [equalities] and [inequalities].
 verify_solved_singletons(bounds: [Interval], equalities: [AffineSize], inequalities: [ShapeIneq]) -> #ok
   | #err(err: ShapeError) {
   r1 = loop i {

@@ -68,6 +68,9 @@ local push_if_declared(
   };
 }.out;
 
+/// ASCII codepoint for `'0'` (`48`) rejecting leading-zero power tails.
+local ASCII_DIGIT_0 = 48;
+
 /// Splits a trailing non-zero-led ASCII digit run from [name] (e.g. `"m2"` -> `"m"` + `"2"`, `"s3"` ->
 /// `"s"` + `"3"`), returning [#none] for `"m0"`, `"123"`, or non-digit endings.
 ///
@@ -102,8 +105,8 @@ local split_implicit_power(name: Utf8String) -> ImplicitPowerSplit {
   if st.tail_start <= 0 { #none } else {
     n = name.len();
     digits = name.slice(st.tail_start, n);
-    first_digit_byte = digits.byte_at(0) else #outOfBounds -> 48;
-    if first_digit_byte == 48 { #none } else { #some(stem: name.slice(0, st.tail_start), digits:) }
+    first_digit_byte = digits.byte_at(0) else #outOfBounds -> ASCII_DIGIT_0;
+    if first_digit_byte == ASCII_DIGIT_0 { #none } else { #some(stem: name.slice(0, st.tail_start), digits:) }
   }
 }
 

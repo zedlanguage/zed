@@ -1,8 +1,10 @@
 //! Port-state slot and host-result linearity safety checks for candidate contification host groups.
 //!
-//! Mirrors: crates/zed-zir/src/contify.rs (`check_group_state_slots`), crates/zed-zir/src/contify_dom.rs
-//! (`reject_unsafe_state_groups`), and crates/zed-zir/src/contify_lower.rs (`group_results_risky`,
-//! `record_slot_ty`).
+//! Mirrors: crates/zed-zir/src/contify.rs (`check_group_state_slots`)
+//!
+//! Mirrors: crates/zed-zir/src/contify_dom.rs (`reject_unsafe_state_groups`)
+//!
+//! Mirrors: crates/zed-zir/src/contify_lower.rs (`group_results_risky`, `record_slot_ty`)
 
 import zir.contify_plan_ops.{
   HostEntry,

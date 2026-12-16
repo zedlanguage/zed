@@ -110,6 +110,9 @@ check_par_bool_arity(
   }
 }
 
+/// Structural ZIR node hash tag for `ParBool` (`13`).
+local TAG_PAR_BOOL_NODE = 13;
+
 /// α-invariantly hashes `#parBool` under tag `13` using precomputed `region_digests`.
 hash_par_bool_node(
   h: FramedHasher,
@@ -122,7 +125,11 @@ hash_par_bool_node(
   match zir_region_pool_slice(m, branches) {
     #none -> #err(#poolRangeOutOfBounds("region_pool", branches.start, branches.len, m.region_pool.len)),
     #some(slice) -> {
-      h0 = h.write_tag(13).write_tag(par_bool_to_tag(op)).write_bool(full_scan).write_u64(slice.len);
+      h0 = h
+        .write_tag(TAG_PAR_BOOL_NODE)
+        .write_tag(par_bool_to_tag(op))
+        .write_bool(full_scan)
+        .write_u64(slice.len);
       res = loop i {
         initial .cur = h0;
         initial .ok = true;

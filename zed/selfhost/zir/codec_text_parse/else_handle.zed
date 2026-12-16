@@ -56,6 +56,9 @@ local parse_one_else_arm(lex: TextLexer, it: StringInterner) -> (TextLexer, Stri
   }
 }
 
+/// ASCII byte for `'r'` starting a ZIR region reference token (`r<id>`).
+local ASCII_LOWER_R = 114;
+
 /// Parses the `(default none|rD)` clause that ends an `else-handle` node kind.
 ///
 /// ## Params
@@ -71,7 +74,7 @@ local parse_else_default(lex: TextLexer) -> (TextLexer, OptRegionId) | #err(Code
       (l2, tok) -> {
         bad = text_lexer_err(l2, "invalid default region `" ++ tok ++ "`");
         parsed: OptRegionId | #err(CodecError) = if tok == "none" { #none } else if tok.byte_len < 2
-          || (tok.byte_at(0) else #outOfBounds -> 0) != 114 { #err(bad) } else {
+          || (tok.byte_at(0) else #outOfBounds -> 0) != ASCII_LOWER_R { #err(bad) } else {
           match parse_uint_bounded(tok.slice(1, tok.len), u32_max()) { #invalid -> #err(bad), v -> #some(v) }
         };
         match parsed {

@@ -104,10 +104,10 @@ local rank_cmp(a: AliasRank, b: AliasRank) -> Ordering {
   ord_then(p_ord, ord_then(int_cmp(a.prelude_idx, b.prelude_idx), str_cmp(a.name, b.name)))
 }
 
-/// Dummy placeholder [IndexedAlias] for array indexing fallback arms.
+/// Sentinel [IndexedAlias] for array indexing fallback arms.
 ///
 /// ## Returns
-/// Empty placeholder [IndexedAlias].
+/// Empty sentinel [IndexedAlias].
 dummy_alias() -> IndexedAlias = IndexedAlias(
   name: "",
   rank: AliasRank(is_program: true, prelude_idx: 0, name: ""),

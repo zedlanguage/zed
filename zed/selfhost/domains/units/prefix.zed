@@ -187,6 +187,30 @@ lookup_prefix(sym: Utf8String) -> PrefixDef | #none {
   }.res
 }
 
+/// Upper bound of single-byte ASCII UTF-8 code points (`0x80`).
+local UTF8_ASCII_LIMIT = 128;
+
+/// Leading-byte base for 2-byte UTF-8 sequences (`0xC0`).
+local UTF8_2B_BASE = 192;
+
+/// Upper bound of 2-byte UTF-8 leading bytes (`0xE0`).
+local UTF8_2B_LIMIT = 224;
+
+/// Upper bound of 3-byte UTF-8 leading bytes (`0xF0`).
+local UTF8_3B_LIMIT = 240;
+
+/// Payload radix for one, two, and three UTF-8 continuation bytes (`64`, `4096`, `262144`).
+local UTF8_CONT_RADIX_1 = 64;
+
+/// Payload radix for two UTF-8 continuation bytes (`64^2`).
+local UTF8_CONT_RADIX_2 = 4096;
+
+/// Payload radix for three UTF-8 continuation bytes (`64^3`).
+local UTF8_CONT_RADIX_3 = 262144;
+
+/// Maximum BMP code point below the UTF-16 surrogate range (`0xD7FF`).
+local BMP_NON_SURROGATE_MAX = 0xD7FF;
+
 /// Decodes the first Unicode scalar code point of non-empty UTF-8 string [s].
 ///
 /// ## Params
@@ -196,18 +220,23 @@ lookup_prefix(sym: Utf8String) -> PrefixDef | #none {
 /// Scalar code point in `0..=0x10FFFF`, or `-1` if [s] is empty.
 local first_codepoint(s: Utf8String) -> int {
   b0 = s.byte_at(0) else #outOfBounds -> -1;
-  if b0 < 0 { -1 } else if b0 < 128 { b0 } else if b0 < 224 {
-    b1 = s.byte_at(1) else #outOfBounds -> 128;
-    (b0 - 192) * 64 + (b1 - 128)
-  } else if b0 < 240 {
-    b1 = s.byte_at(1) else #outOfBounds -> 128;
-    b2 = s.byte_at(2) else #outOfBounds -> 128;
-    (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+  if b0 < 0 { -1 } else if b0 < UTF8_ASCII_LIMIT { b0 } else if b0 < UTF8_2B_LIMIT {
+    b1 = s.byte_at(1) else #outOfBounds -> UTF8_ASCII_LIMIT;
+    (b0 - UTF8_2B_BASE) * UTF8_CONT_RADIX_1 + (b1 - UTF8_ASCII_LIMIT)
+  } else if b0 < UTF8_3B_LIMIT {
+    b1 = s.byte_at(1) else #outOfBounds -> UTF8_ASCII_LIMIT;
+    b2 = s.byte_at(2) else #outOfBounds -> UTF8_ASCII_LIMIT;
+    (b0 - UTF8_2B_LIMIT) * UTF8_CONT_RADIX_2
+      + (b1 - UTF8_ASCII_LIMIT) * UTF8_CONT_RADIX_1
+      + (b2 - UTF8_ASCII_LIMIT)
   } else {
-    b1 = s.byte_at(1) else #outOfBounds -> 128;
-    b2 = s.byte_at(2) else #outOfBounds -> 128;
-    b3 = s.byte_at(3) else #outOfBounds -> 128;
-    (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+    b1 = s.byte_at(1) else #outOfBounds -> UTF8_ASCII_LIMIT;
+    b2 = s.byte_at(2) else #outOfBounds -> UTF8_ASCII_LIMIT;
+    b3 = s.byte_at(3) else #outOfBounds -> UTF8_ASCII_LIMIT;
+    (b0 - UTF8_3B_LIMIT) * UTF8_CONT_RADIX_3
+      + (b1 - UTF8_ASCII_LIMIT) * UTF8_CONT_RADIX_2
+      + (b2 - UTF8_ASCII_LIMIT) * UTF8_CONT_RADIX_1
+      + (b3 - UTF8_ASCII_LIMIT)
   }
 }
 
@@ -219,9 +248,8 @@ local first_codepoint(s: Utf8String) -> int {
 ///
 /// ## Returns
 /// Single-character `Utf8String`.
-local safe_bmp_char(v: int, fallback: Utf8String) -> Utf8String = if v >= 0 && v <= 55295 then from_codepoint(
-  v,
-) else fallback;
+local safe_bmp_char(v: int, fallback: Utf8String) -> Utf8String = if v >= 0
+  && v <= BMP_NON_SURROGATE_MAX then from_codepoint(v) else fallback;
 
 /// Uppercases one Unicode scalar [cp] matching Rust `char::to_uppercase` across ASCII, Latin-1 Supplement
 /// (including `å`->`Å`, `ø`->`Ø`, `ß`->`"SS"`, `µ`->`Μ`, `ÿ`->`Ÿ`), Greek, and Cyrillic.

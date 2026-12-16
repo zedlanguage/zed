@@ -172,7 +172,7 @@ type KeyDomain = #intDom(id: IntDomain)
 /// - [#wRat]: Exact rational value.
 /// - [#wOpaqueIdx]: Distinct symbolic member `#idx` of a non-numeric domain.
 /// - [#wTag]: Tagged atom `#tag(payload)`.
-/// - [#wTuple]: Positional tuple value.
+/// - [#wTuple]: Indexed tuple value.
 /// - [#wOpaqueVal]: Invariant opaque value confirmed independent of differing coordinates.
 type WitnessVal = #wInt(v: int)
   | #wRat(v: Rat)

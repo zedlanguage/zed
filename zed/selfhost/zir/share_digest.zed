@@ -9,6 +9,9 @@ import hash.hasher.{Hasher, hasher_new};
 
 import zir.share.{ShareMode, SharePlan, promote_kind_tag, share_mode_tag};
 
+/// Domain-separation hash tag for a `SharePlan` digest (`0x5A`).
+local TAG_SHARE_PLAN = 0x5A;
+
 /// Computes the framed BLAKE3 digest over all plan tables (byte-identical to the Rust `compute_digest`).
 ///
 /// ## Params
@@ -17,7 +20,7 @@ import zir.share.{ShareMode, SharePlan, promote_kind_tag, share_mode_tag};
 /// ## Returns
 /// The plan `Digest`.
 share_plan_compute_digest(p: SharePlan) -> Digest {
-  h0 = hasher_new(#zir).write_tag(90).write_u64(p.value_modes.len);
+  h0 = hasher_new(#zir).write_tag(TAG_SHARE_PLAN).write_u64(p.value_modes.len);
   h1 = loop v {
     initial .h = h0;
     while v < p.value_modes.len;

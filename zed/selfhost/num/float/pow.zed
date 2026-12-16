@@ -257,6 +257,9 @@ local dd_pow_pos(base_abs: f64, exp: int, invert: bool) -> f64 {
   }
 }
 
+/// IEEE-754 `f64` sign-bit shift (`63`).
+local F64_SIGN_SHIFT = 63;
+
 /// Computes faithfully rounded ($< 1\text{ ulp}$) $base^{exp}$ for IEEE `f64` [base] and exact [Int] [exp].
 ///
 /// Propagates `NaN` before checking `exp == 0` (`NaN ^ 0 == NaN` per Zed semantics). Mirrors
@@ -271,7 +274,7 @@ local dd_pow_pos(base_abs: f64, exp: int, invert: bool) -> f64 {
 float_pow_int(base: f64, exp: Int) -> f64 {
   if base != base { f64_from_bits(CANON_F64_NAN_BITS) } else if int_is_zero(exp) { 1.0 } else {
     odd = int_is_odd(exp);
-    neg_sign = shr(f64_to_bits(base), 63) != 0;
+    neg_sign = shr(f64_to_bits(base), F64_SIGN_SHIFT) != 0;
     neg_result = neg_sign && odd;
     if base == 1.0 { 1.0 } else if base == -1.0 { if odd then -1.0 else 1.0 } else if base == 0.0 {
       mag = if int_is_positive(exp) then 0.0 else 1.0 / 0.0;

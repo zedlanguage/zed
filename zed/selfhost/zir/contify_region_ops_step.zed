@@ -1,7 +1,9 @@
 //! Lowering steps for structural and parallel control nodes (`Gamma`, `ElseHandle`, `Theta`, `ParBool`,
 //! `ParFork`, and `DagSchedule`) in the contification rewriter.
 //!
-//! Mirrors: crates/zed-zir/src/contify_region_ops.rs, crates/zed-zir/src/contify_par.rs
+//! Mirrors: crates/zed-zir/src/contify_region_ops.rs
+//!
+//! Mirrors: crates/zed-zir/src/contify_par.rs
 
 import zir.contify_ctrl.{rewriter_remap_node_out_facts};
 

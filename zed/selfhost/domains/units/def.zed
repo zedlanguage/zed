@@ -163,7 +163,7 @@ struct ResolvedUnitDef {
 /// - [val]: Resolved declaration record (only meaningful when [has] is `true`).
 struct OptResolvedDef { has: bool, val: ResolvedUnitDef }
 
-/// Constructs an absent [OptResolvedDef] using a deterministic placeholder record.
+/// Constructs an absent [OptResolvedDef] using a deterministic sentinel record.
 ///
 /// ## Params
 /// - [empty_exp]: Identity `BaseExpansion` (`bexp_one()`).

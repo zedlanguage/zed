@@ -1,7 +1,9 @@
 //! Shared leaf data structures, edge labels, scratch buffers, and deterministic comparators/sorters for
 //! mutually recursive SCC canonicalization (`zir.hash.scc*`).
 //!
-//! Mirrors: crates/zed-zir/src/hash/scc.rs, crates/zed-zir/src/hash/scc/dead.rs.
+//! Mirrors: crates/zed-zir/src/hash/scc.rs
+//!
+//! Mirrors: crates/zed-zir/src/hash/scc/dead.rs
 
 import ds.id.{fill_bools, fill_ints, set_int};
 

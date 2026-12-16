@@ -176,6 +176,7 @@ local affine_inf_class(is_inf: bool, is_neg: bool, scale: Rat) -> int | #none = 
   0
 } else if scale.num == 0 { #none } else if is_neg == scale.num < 0 { 1 } else { -1 };
 
+/// Reverses an optional [Ordering] (`#lt` <-> `#gt`), preserving `#eq` and `#none`.
 local reverse_ord(o: Ordering | #none) -> Ordering | #none = match o {
   #lt -> #gt,
   #eq -> #eq,
@@ -183,6 +184,7 @@ local reverse_ord(o: Ordering | #none) -> Ordering | #none = match o {
   #none -> #none,
 };
 
+/// Compares two affine-transformed floats when at least one operand is infinite.
 local cmp_affine_inf(x_inf: bool, x_neg: bool, s1: Rat, y_inf: bool, y_neg: bool, s2: Rat) -> Ordering
   | #none {
   match affine_inf_class(x_inf, x_neg, s1) {
@@ -191,6 +193,7 @@ local cmp_affine_inf(x_inf: bool, x_neg: bool, s1: Rat, y_inf: bool, y_neg: bool
   }
 }
 
+/// Exactly compares `s1 * x + o1` against `s2 * y + o2` for canonical `f64` operands.
 cmp_float_affine_f64(x: CanonF64, s1: Rat, o1: Rat, y: CanonF64, s2: Rat, o2: Rat) -> Ordering
   | #none = if f64_is_nan(x) || f64_is_nan(y) { #none } else if f64_is_inf(x) || f64_is_inf(y) {
   cmp_affine_inf(f64_is_inf(x), f64_is_sign_neg(x), s1, f64_is_inf(y), f64_is_sign_neg(y), s2)

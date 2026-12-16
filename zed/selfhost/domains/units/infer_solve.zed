@@ -179,7 +179,7 @@ local update_fill_in(
   (st.cr, st.cd)
 }
 
-/// Inactive empty [SparseRow] placeholder with typed empty `lhs`.
+/// Inactive empty [SparseRow] sentinel with typed empty `lhs`.
 ///
 /// ## Returns
 /// Inactive empty [SparseRow].

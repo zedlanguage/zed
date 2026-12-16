@@ -119,6 +119,21 @@ local treap_prio_lt(a: UnitAxisId, b: UnitAxisId) -> bool {
   ha < hb || ha == hb && a.raw < b.raw
 }
 
+/// Primary 64-bit domain seed for small `i64` treap hashing.
+local TREAP_INT_SEED_1 = 2611923443488327891;
+
+/// Secondary 64-bit domain seed for small `i64` treap hashing.
+local TREAP_INT_SEED_2 = 1376283091369227076;
+
+/// Primary 64-bit domain seed for multi-precision decimal treap hashing.
+local TREAP_BIG_SEED_1 = 5871781006564002453;
+
+/// Secondary 64-bit domain seed for multi-precision decimal treap hashing.
+local TREAP_BIG_SEED_2 = 11820042282909446608;
+
+/// Rolling byte multiplier for secondary multi-precision decimal treap hashing.
+local TREAP_DEC_MIX_MUL = 31;
+
 /// Hashes an arbitrary-precision integer [n] into a pair of 64-bit words matching Rust `treap::hash_int_pair`
 /// bit-for-bit across both small `i64` and big-int paths.
 ///
@@ -130,20 +145,20 @@ local treap_prio_lt(a: UnitAxisId, b: UnitAxisId) -> bool {
 local hash_int_pair(n: int) -> (int, int) = if n >= I64_MIN && n <= I64_MAX {
   // Small `i64` fast path: convert signed 64-bit value to two's-complement `u64`.
   u = if n < 0 then n + POW2_64 else n;
-  h1 = mix64(bitXor(u, 2611923443488327891));
-  h2 = mix64(bitXor(u64_wrap(u * SPLITMIX_GAMMA), 1376283091369227076));
+  h1 = mix64(bitXor(u, TREAP_INT_SEED_1));
+  h2 = mix64(bitXor(u64_wrap(u * SPLITMIX_GAMMA), TREAP_INT_SEED_2));
   (h1, h2)
 } else {
   // Multi-precision fallback hashes canonical decimal ASCII bytes identically to Rust.
   s = int_to_dec(n);
   len = s.byte_len();
   st = loop i {
-    initial .h1 = 5871781006564002453;
-    initial .h2 = 11820042282909446608;
+    initial .h1 = TREAP_BIG_SEED_1;
+    initial .h2 = TREAP_BIG_SEED_2;
     while i < len;
     b = s.byte_at(i) else #outOfBounds -> 0;
     h1' = mix64(bitXor(h1, b));
-    h2' = mix64(u64_wrap(h2 * 31 + b));
+    h2' = mix64(u64_wrap(h2 * TREAP_DEC_MIX_MUL + b));
   };
   (st.h1, st.h2)
 };

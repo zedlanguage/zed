@@ -295,6 +295,9 @@ cpu_tier_from_name(name: Utf8String, arch: TargetArch) -> CpuTierSpec | #err(Utf
   }
 }
 
+/// ASCII byte for `','` separating `--cpu-tiers` entries.
+local ASCII_COMMA = 44;
+
 /// Splits [s] on ASCII comma (`','`) into raw segment strings.
 local split_comma(s: Utf8String) -> [Utf8String] {
   n = s.byte_len;
@@ -312,7 +315,7 @@ local split_comma(s: Utf8String) -> [Utf8String] {
   last_start = loop k {
     initial .pos = 0;
     while k < n;
-    if (s.byte_at(k) else #outOfBounds -> 0) == 44 {
+    if (s.byte_at(k) else #outOfBounds -> 0) == ASCII_COMMA {
       pos' = k + 1;
     };
   }.pos;

@@ -49,6 +49,9 @@ write_sorted_opt_func_digests(
   }.acc
 }
 
+/// Domain-separation hash tag for mixing `@memoized` function metadata into the module digest (`0xA8`).
+local TAG_MEMOIZED_MIX = 0xA8;
+
 /// Mixes `@memoized` function digests α-invariantly into [base] under tag `0xA8`, or returns [base] unchanged
 /// when [funcs] is empty.
 ///
@@ -61,7 +64,7 @@ write_sorted_opt_func_digests(
 /// Updated `Digest` incorporating `@memoized` metadata, or [base] when [funcs] is empty.
 mix_memoized_digest(base: Digest, funcs: [FuncId], func_digests: int ->? Digest) -> Digest {
   if funcs.len == 0 { base } else {
-    h0 = hasher_new(#zir).write_tag(168).write_digest(base);
+    h0 = hasher_new(#zir).write_tag(TAG_MEMOIZED_MIX).write_digest(base);
     write_sorted_opt_func_digests(h0, funcs, func_digests).finish
   }
 }

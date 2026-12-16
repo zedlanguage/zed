@@ -1,8 +1,9 @@
 //! Scalar carriers, binary operators, semirings, execution strategies and lowering phases for prefix scans.
 //! Wire tags are stable and each lookup takes constant time.
 //!
-//! Mirrors: crates/zed-zir/src/scan.rs (enums and their `tag` methods) and crates/zed-zir/src/scan_lower.rs
-//! (`BlellochPhase`).
+//! Mirrors: crates/zed-zir/src/scan.rs (enums and their `tag` methods)
+//!
+//! Mirrors: crates/zed-zir/src/scan_lower.rs (`BlellochPhase`)
 
 /// Prefix-scan output alignment (`Inclusive` vs `Exclusive`).
 ///

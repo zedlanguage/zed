@@ -26,6 +26,18 @@ layout_dim_var_show(v: LayoutDimVar) -> Utf8String {
   "d" ++ int_dec_str(v)
 }
 
+/// Four-bit hexadecimal nibble mask (`0xF`).
+local HEX_NIBBLE_MASK = 0xF;
+
+/// Four-bit hexadecimal nibble shift.
+local HEX_NIBBLE_SHIFT = 4;
+
+/// ASCII codepoint for `'0'` (`48`).
+local ASCII_DIGIT_0 = 48;
+
+/// Offset mapping hex nibble `10..=15` to lowercase ASCII `'a'..'f'` (`97 - 10 = 87`).
+local ASCII_HEX_LOWER_BASE = 87;
+
 /// Formats a non-negative integer [n] in lowercase hexadecimal without `"0x"` prefix.
 ///
 /// Matches Rust `format!("{n:x}")` for `u64` kernel collision vectors.
@@ -42,10 +54,10 @@ local uint_to_hex_lower(n: int) -> Utf8String {
       initial rem = n;
       initial .acc = "";
       while rem > 0;
-      nib = bitAnd(rem, 15);
-      ch = from_codepoint(if nib < 10 then 48 + nib else 87 + nib);
+      nib = bitAnd(rem, HEX_NIBBLE_MASK);
+      ch = from_codepoint(if nib < 10 then ASCII_DIGIT_0 + nib else ASCII_HEX_LOWER_BASE + nib);
       acc' = ch ++ acc;
-      rem' = shr(rem, 4);
+      rem' = shr(rem, HEX_NIBBLE_SHIFT);
     }.acc
   }
 }

@@ -5,7 +5,9 @@
 //! `eval_val_to_vm`, and `vm_to_eval_val` from `crates/zed-zir/src/patch_interp/fn_vm.rs` 1-to-1 in a
 //! strictly acyclic leaf module shared across `patch_interp` and `patch_eval/fn_overlay`.
 //!
-//! Mirrors: crates/zed-zir/src/patch_interp.rs, crates/zed-zir/src/patch_interp/fn_vm.rs
+//! Mirrors: crates/zed-zir/src/patch_interp.rs
+//!
+//! Mirrors: crates/zed-zir/src/patch_interp/fn_vm.rs
 
 import zir.ir.{ZirModule};
 

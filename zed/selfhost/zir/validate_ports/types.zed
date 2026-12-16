@@ -4,7 +4,9 @@
 //! Mirrors the core solver types and error helpers of `crates/zed-zir/src/validate_ports.rs` and
 //! `crates/zed-zir/src/validate_ports/summary.rs`.
 //!
-//! Mirrors: crates/zed-zir/src/validate_ports.rs, crates/zed-zir/src/validate_ports/summary.rs.
+//! Mirrors: crates/zed-zir/src/validate_ports.rs
+//!
+//! Mirrors: crates/zed-zir/src/validate_ports/summary.rs
 
 import zir.validate_ports.state_graph.{CallableIndex};
 

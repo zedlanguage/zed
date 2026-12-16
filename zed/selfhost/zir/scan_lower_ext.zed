@@ -1,7 +1,8 @@
 //! Constant emission, `Gamma`-based selection, and extended-integer arithmetic for the scan lowering.
 //!
-//! Mirrors: crates/zed-zir/src/scan_lower_ext.rs, crates/zed-zir/src/scan_lower_ops.rs
-//! (`emit_semiring_const`)
+//! Mirrors: crates/zed-zir/src/scan_lower_ext.rs
+//!
+//! Mirrors: crates/zed-zir/src/scan_lower_ops.rs (`emit_semiring_const`)
 //!
 //! Extended carriers encode `{-inf, finite, +inf}` as a `(kind, value)` tuple with kind `-1`, `0`, or `1`.
 //! [emit_semiring_const] lives here rather than in [scan_lower_ops](scan_lower_ops.zed) because this file

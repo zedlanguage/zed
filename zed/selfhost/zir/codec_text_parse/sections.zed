@@ -88,6 +88,18 @@ parse_module_header(lex: TextLexer) -> (TextLexer, #none | #some(FuncId)) | #err
   }
 }
 
+/// Trailing-section seen-bit for `(keypaths ...)`.
+local SEC_KEYPATHS_BIT = 1;
+
+/// Trailing-section seen-bit for `(remaps ...)`.
+local SEC_REMAPS_BIT = 2;
+
+/// Trailing-section seen-bit for `(ddg-ranks ...)`.
+local SEC_DDG_RANKS_BIT = 4;
+
+/// Trailing-section seen-bit for `(attached-plans ...)`.
+local SEC_ATTACHED_PLANS_BIT = 8;
+
 /// Parses one trailing section body after its keyword; [seen] is the bit mask of sections already read.
 ///
 /// ## Params
@@ -106,16 +118,25 @@ local parse_trailing_section(
   name: Utf8String,
   seen: int,
 ) -> (TextLexer, ZirModule, StringInterner, int) | #err(CodecError) {
-  if name == "keypaths" && bitAnd(seen, 1) == 0 {
-    match parse_keypaths_body(lex, m, it) { #err(e) -> #err(e), (l1, m1, i1) -> (l1, m1, i1, bitOr(seen, 1)) }
-  } else if name == "remaps" && bitAnd(seen, 2) == 0 {
-    match parse_remaps_body(lex, m, it) { #err(e) -> #err(e), (l1, m1, i1) -> (l1, m1, i1, bitOr(seen, 2)) }
-  } else if name == "ddg-ranks" && bitAnd(seen, 4) == 0 {
-    match parse_ddg_ranks_body(lex, m) { #err(e) -> #err(e), (l1, m1) -> (l1, m1, it, bitOr(seen, 4)) }
-  } else if name == "attached-plans" && bitAnd(seen, 8) == 0 {
+  if name == "keypaths" && bitAnd(seen, SEC_KEYPATHS_BIT) == 0 {
+    match parse_keypaths_body(lex, m, it) {
+      #err(e) -> #err(e),
+      (l1, m1, i1) -> (l1, m1, i1, bitOr(seen, SEC_KEYPATHS_BIT)),
+    }
+  } else if name == "remaps" && bitAnd(seen, SEC_REMAPS_BIT) == 0 {
+    match parse_remaps_body(lex, m, it) {
+      #err(e) -> #err(e),
+      (l1, m1, i1) -> (l1, m1, i1, bitOr(seen, SEC_REMAPS_BIT)),
+    }
+  } else if name == "ddg-ranks" && bitAnd(seen, SEC_DDG_RANKS_BIT) == 0 {
+    match parse_ddg_ranks_body(lex, m) {
+      #err(e) -> #err(e),
+      (l1, m1) -> (l1, m1, it, bitOr(seen, SEC_DDG_RANKS_BIT)),
+    }
+  } else if name == "attached-plans" && bitAnd(seen, SEC_ATTACHED_PLANS_BIT) == 0 {
     match parse_attached_plans_body(lex, m, it) {
       #err(e) -> #err(e),
-      (l1, m1, i1) -> (l1, m1, i1, bitOr(seen, 8)),
+      (l1, m1, i1) -> (l1, m1, i1, bitOr(seen, SEC_ATTACHED_PLANS_BIT)),
     }
   } else { #err(text_lexer_err(lex, "unexpected trailing section `" ++ name ++ "`")) }
 }

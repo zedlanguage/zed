@@ -2,8 +2,12 @@
 //! signed big-endian encode/decode, UTF-8 byte-list conversion, integer range predicates, and the
 //! `BigRational::new` constructor used by the binary and text decoders.
 //!
-//! Mirrors: crates/zed-zir/src/codec_bin.rs, crates/zed-zir/src/codec_bin_dec_reader.rs (the
-//! `u32::to_le_bytes`, `u64::from_le_bytes`, `BigInt::to_signed_bytes_be`, and `str::from_utf8` call sites).
+//! Mirrors: crates/zed-zir/src/codec_bin.rs
+//!
+//! Mirrors: crates/zed-zir/src/codec_bin_dec_reader.rs
+//!
+//! Covers the `u32::to_le_bytes`, `u64::from_le_bytes`, `BigInt::to_signed_bytes_be`, and `str::from_utf8`
+//! call sites.
 
 import num.int.{I64_MAX, I64_MIN, int_from_zed};
 

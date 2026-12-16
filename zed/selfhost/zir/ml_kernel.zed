@@ -172,6 +172,27 @@ quant_format_canonical_codec(f: QuantFormat) -> QuantCodec {
   )
 }
 
+/// OCP FP8 `E4M3` exponent bit shift (3 mantissa bits below).
+local E4M3_EXP_SHIFT = 3;
+
+/// OCP FP8 `E4M3` 4-bit exponent field mask (`0xF`).
+local E4M3_EXP_MASK = 0xF;
+
+/// OCP FP8 `E4M3` 3-bit mantissa field mask (`0x7`).
+local E4M3_MAN_MASK = 0x7;
+
+/// OCP FP8 `E4M3` sign bit mask (`0x80`).
+local E4M3_SIGN_MASK = 0x80;
+
+/// OCP FP4 `E2M1` 4-bit code mask (`0xF`).
+local E2M1_CODE_MASK = 0xF;
+
+/// OCP FP4 `E2M1` 2-bit exponent field mask (`0x3`).
+local E2M1_EXP_MASK = 0x3;
+
+/// OCP FP4 `E2M1` sign bit mask (`0x8`).
+local E2M1_SIGN_MASK = 0x8;
+
 /// Exact OCP FP8 `E4M3` decode (bias 7, no infinities, `S.1111.111` is NaN).
 ///
 /// ## Params
@@ -181,11 +202,11 @@ quant_format_canonical_codec(f: QuantFormat) -> QuantCodec {
 /// Exact decoded `f64` value.
 local decode_e4m3(code: int) -> f64 {
   c = bitAnd(code, BYTE_MASK);
-  exp_v = bitAnd(shr(c, 3), 15);
-  man = bitAnd(c, 7);
-  if exp_v == 15 && man == 7 { f64_from_bits(CANON_F64_NAN_BITS) } else {
+  exp_v = bitAnd(shr(c, E4M3_EXP_SHIFT), E4M3_EXP_MASK);
+  man = bitAnd(c, E4M3_MAN_MASK);
+  if exp_v == E4M3_EXP_MASK && man == E4M3_MAN_MASK { f64_from_bits(CANON_F64_NAN_BITS) } else {
     mag = if exp_v == 0 then f64_scale_pow2(f64(man), -9) else f64_scale_pow2(f64(8 + man), exp_v - 10);
-    if bitAnd(c, 128) == 0 then mag else -mag
+    if bitAnd(c, E4M3_SIGN_MASK) == 0 then mag else -mag
   }
 }
 
@@ -197,11 +218,11 @@ local decode_e4m3(code: int) -> f64 {
 /// ## Returns
 /// Exact decoded `f64` value.
 local decode_e2m1(code: int) -> f64 {
-  c = bitAnd(code, 15);
-  exp_v = bitAnd(shr(c, 1), 3);
+  c = bitAnd(code, E2M1_CODE_MASK);
+  exp_v = bitAnd(shr(c, 1), E2M1_EXP_MASK);
   man = bitAnd(c, 1);
   mag = if exp_v == 0 then f64(man) * 0.5 else f64_scale_pow2(f64(2 + man), exp_v - 2);
-  if bitAnd(c, 8) == 0 then mag else -mag
+  if bitAnd(c, E2M1_SIGN_MASK) == 0 then mag else -mag
 }
 
 /// Exact decoded value of one raw [code] before block scaling (`QuantFormat::decode`).

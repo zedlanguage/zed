@@ -3,8 +3,13 @@
 //! `dis_err`, and `mode_err`, `check_rc_target` in `rc_verify_modes.rs`, and the `ModuleRcPlan` lookups the
 //! verifier uses.
 //!
-//! Mirrors: crates/zed-zir/src/rc_verify_ext.rs, crates/zed-zir/src/rc_verify_ops.rs,
-//! crates/zed-zir/src/rc_verify_dismantle.rs, crates/zed-zir/src/rc_verify_modes.rs
+//! Mirrors: crates/zed-zir/src/rc_verify_ext.rs
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_ops.rs
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_dismantle.rs
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_modes.rs
 //!
 //! The Rust verifier modules import each other in a cycle (`rc_verify_ext` calls into `rc_verify_dismantle`
 //! and `rc_verify_restitute`, which read `VerifyExt`). Zed rejects unit import cycles, so the shared items

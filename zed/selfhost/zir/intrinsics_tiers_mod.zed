@@ -109,6 +109,15 @@ local write_sorted_digests(h: FramedHasher, ds: [Digest]) -> FramedHasher {
   }.acc
 }
 
+/// Domain-separation hash tag for mixing intrinsic/tier metadata into the module digest (`0xA7`).
+local TAG_INTRINSIC_MIX = 0xA7;
+
+/// Domain-separation hash tag for an intrinsic tag entry (`0x5B`).
+local TAG_INTRINSIC_ENTRY = 0x5B;
+
+/// Domain-separation hash tag for a tier-variant entry (`0x5C`).
+local TAG_TIER_VARIANT_ENTRY = 0x5C;
+
 /// Mixes intrinsic, `@cryptosafe`, `@memoized`, and multi-tier side-tables α-invariantly into [base] (returns
 /// [base] unchanged when all five tables are empty).
 ///
@@ -124,12 +133,12 @@ mix_intrinsics_digest(base: Digest, m: ZirModule, func_digests: int ->? Digest) 
     && m.cryptosafe_funcs.len == 0
     && m.cpu_tiers.len == 0
     && m.tier_variants.len == 0 { base } else {
-    h0 = hasher_new(#zir).write_tag(167).write_digest(base);
+    h0 = hasher_new(#zir).write_tag(TAG_INTRINSIC_MIX).write_digest(base);
     intr_ds = loop i {
       initial .acc: [Digest] = [];
       while i < m.intrinsics.len;
       t = m.intrinsics[i] else #outOfBounds -> IntrinsicTag(func: 0, id: #bitPopcount);
-      eh = write_opt_fdig(hasher_new(#zir).write_tag(91), func_digests, t.func);
+      eh = write_opt_fdig(hasher_new(#zir).write_tag(TAG_INTRINSIC_ENTRY), func_digests, t.func);
       acc' = acc.push(eh.write_u32(intrinsic_to_u16(t.id)).finish);
     }.acc;
     h1 = write_sorted_digests(h0, intr_ds);
@@ -157,7 +166,11 @@ mix_intrinsics_digest(base: Digest, m: ZirModule, func_digests: int ->? Digest) 
       while i < m.tier_variants.len;
       tv = m.tier_variants[i]
         else #outOfBounds -> TierVariantEntry(base_func: 0, tier_idx: 0, variant_func: 0);
-      eh0 = write_opt_fdig(hasher_new(#zir).write_tag(92), func_digests, tv.base_func).write_u32(tv.tier_idx);
+      eh0 = write_opt_fdig(
+        hasher_new(#zir).write_tag(TAG_TIER_VARIANT_ENTRY),
+        func_digests,
+        tv.base_func,
+      ).write_u32(tv.tier_idx);
       acc' = acc.push(write_opt_fdig(eh0, func_digests, tv.variant_func).finish);
     }.acc;
     write_sorted_digests(h3, tv_ds).finish

@@ -93,6 +93,9 @@ bin_reader_read_slice(r: BinReader, len: int) -> (BinReader, [int]) | #err(Codec
   }
 }
 
+/// Low 8-bit byte mask (`0xFF`) for binary reader framing.
+local READER_BYTE_MASK = 0xFF;
+
 /// Reads a single unsigned byte (`0..=255`) from [r].
 ///
 /// ## Params
@@ -104,7 +107,7 @@ bin_reader_read_u8(r: BinReader) -> (BinReader, int) | #err(CodecError) {
   // Avoid allocating a 1-element slice on the hot byte path.
   rem = bin_reader_remaining(r);
   if rem < 1 { #err(#truncated(r.pos, 1, rem)) } else {
-    b = bitAnd(r.bytes[r.pos] else #outOfBounds -> 0, 255);
+    b = bitAnd(r.bytes[r.pos] else #outOfBounds -> 0, READER_BYTE_MASK);
     (BinReader(bytes: r.bytes, pos: r.pos + 1), b)
   }
 }

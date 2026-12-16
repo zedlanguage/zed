@@ -297,6 +297,9 @@ local parse_origin_text(lex: TextLexer, interner: StringInterner) -> (
   }
 }
 
+/// ASCII byte for `'v'` starting a ZIR value reference token (`v<id>`).
+local ASCII_LOWER_V = 118;
+
 /// Parses one `(kp v<id> (source ...) (transform ...) (steps ...) (origin ...))` entry.
 local parse_one_keypath_text(lex: TextLexer, interner: StringInterner) -> (
   TextLexer,
@@ -319,7 +322,8 @@ local parse_one_keypath_text(lex: TextLexer, interner: StringInterner) -> (
               (l6, src_tok) -> {
                 src_res: (#none | #some(int)) | #err(CodecError) = if src_tok == "none" {
                   #none
-                } else if src_tok.byte_len >= 2 && (src_tok.byte_at(0) else #outOfBounds -> 0) == 118 {
+                } else if src_tok.byte_len >= 2
+                  && (src_tok.byte_at(0) else #outOfBounds -> 0) == ASCII_LOWER_V {
                   match parse_uint_bounded(src_tok.slice(1, src_tok.len), u32_max()) {
                     #invalid -> #err(text_lexer_err(l6, "invalid keypath source `" ++ src_tok ++ "`")),
                     raw -> #some(raw),

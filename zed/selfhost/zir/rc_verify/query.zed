@@ -2,7 +2,9 @@
 //! `else_body_result_node`, `single_owned_call_slot`, and `value_used_after_node_in_region` in
 //! `crates/zed-zir/src/rc_verify_ext.rs` and `resolve_else_body_value` in `rc_verify_ops.rs`.
 //!
-//! Mirrors: crates/zed-zir/src/rc_verify_ext.rs, crates/zed-zir/src/rc_verify_ops.rs
+//! Mirrors: crates/zed-zir/src/rc_verify_ext.rs
+//!
+//! Mirrors: crates/zed-zir/src/rc_verify_ops.rs
 //!
 //! These sit in a leaf unit because the Rust modules that define them and the modules that call them import
 //! each other.

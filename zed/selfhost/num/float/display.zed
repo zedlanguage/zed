@@ -3,8 +3,8 @@
 //!
 //! Mirrors the four `impl fmt::Display` blocks in `crates/zed-num/src/float.rs` and
 //! `crates/zed-num/src/float16.rs`. Those print the wrapped value with Rust `core` float formatting and no
-//! precision: the shortest digit string that reads back to the same value, written positionally (never in
-//! exponent form), with `NaN`, `inf`, `-inf`, and `-0` for the special values. `CanonF16` and `CanonBf16`
+//! precision: the shortest digit string that reads back to the same value, written in fixed-point form (never
+//! in exponent form), with `NaN`, `inf`, `-inf`, and `-0` for the special values. `CanonF16` and `CanonBf16`
 //! print their exact `f32` widening. Digits come from the Steele-White/Dragon4 shortest algorithm (as in
 //! `core::num::flt2dec::strategy::dragon::format_shortest`) over exact `int` arithmetic, including the `core`
 //! decoder's narrow lower interval for every power-of-two significand.
@@ -252,7 +252,7 @@ local shortest_digits(d: Decoded) -> ShortestDigits {
   } else { ShortestDigits(digits: st.digits, k:) }
 }
 
-/// Writes digits $0.d_1 \ldots d_n \times 10^{k}$ in positional notation with no exponent and no trailing
+/// Writes digits $0.d_1 \ldots d_n \times 10^{k}$ in fixed-point notation with no exponent and no trailing
 /// fraction digits (`core::num::flt2dec::digits_to_dec_str` with `frac_digits = 0`).
 ///
 /// ## Params
@@ -283,7 +283,7 @@ local digits_to_dec_str(digits: [int], k: int) -> Utf8String {
 /// - [exp_bits]: Exponent field width (`11` for `f64`, `8` for `f32`).
 ///
 /// ## Returns
-/// `NaN`, `inf`, `-inf`, `0`, `-0`, or the signed shortest positional decimal string.
+/// `NaN`, `inf`, `-inf`, `0`, `-0`, or the signed shortest fixed-point decimal string.
 local ieee_bits_to_string(bits: int, frac_bits: int[1..], exp_bits: int[1..]) -> Utf8String {
   // Split the sign, exponent, and fraction fields.
   exp_all = shl(1, exp_bits) - 1;
@@ -305,7 +305,7 @@ local ieee_bits_to_string(bits: int, frac_bits: int[1..], exp_bits: int[1..]) ->
 /// - [x]: Canonical [CanonF64].
 ///
 /// ## Returns
-/// The shortest round-trip positional decimal string, or `NaN`, `inf`, `-inf`, `-0`.
+/// The shortest round-trip fixed-point decimal string, or `NaN`, `inf`, `-inf`, `-0`.
 canon_f64_to_string(x: CanonF64) -> Utf8String = ieee_bits_to_string(x.bits, F64_FRAC_BITS, F64_EXP_BITS);
 
 /// Formats [x] as `impl fmt::Display for CanonF32` does.
@@ -314,7 +314,7 @@ canon_f64_to_string(x: CanonF64) -> Utf8String = ieee_bits_to_string(x.bits, F64
 /// - [x]: Canonical [CanonF32].
 ///
 /// ## Returns
-/// The shortest `f32` round-trip positional decimal string, or `NaN`, `inf`, `-inf`, `-0`.
+/// The shortest `f32` round-trip fixed-point decimal string, or `NaN`, `inf`, `-inf`, `-0`.
 canon_f32_to_string(x: CanonF32) -> Utf8String = ieee_bits_to_string(x.bits, F32_FRAC_BITS, F32_EXP_BITS);
 
 /// Formats [x] as `impl fmt::Display for CanonF16` does: the `f32` widening printed as an `f32`.
@@ -323,7 +323,7 @@ canon_f32_to_string(x: CanonF32) -> Utf8String = ieee_bits_to_string(x.bits, F32
 /// - [x]: Canonical [CanonF16].
 ///
 /// ## Returns
-/// The shortest `f32` round-trip positional decimal string of the widened value.
+/// The shortest `f32` round-trip fixed-point decimal string of the widened value.
 canon_f16_to_string(x: CanonF16) -> Utf8String = ieee_bits_to_string(
   canon_f16_to_f32_bits(x),
   F32_FRAC_BITS,
@@ -336,7 +336,7 @@ canon_f16_to_string(x: CanonF16) -> Utf8String = ieee_bits_to_string(
 /// - [x]: Canonical [CanonBf16].
 ///
 /// ## Returns
-/// The shortest `f32` round-trip positional decimal string of the widened value.
+/// The shortest `f32` round-trip fixed-point decimal string of the widened value.
 canon_bf16_to_string(x: CanonBf16) -> Utf8String = ieee_bits_to_string(
   canon_bf16_to_f32_bits(x),
   F32_FRAC_BITS,

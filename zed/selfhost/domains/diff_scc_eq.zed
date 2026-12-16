@@ -45,7 +45,7 @@ type EqForestOut = #eqOk(eq: EqForest) | #eqWitness(witness: DiffUnsatWitness);
 /// - [#ceWitness]: Exact simple negative cycle discovered on an intra-component edge.
 type ContractedOut = #ceOk(edges: [ContractedEdge]) | #ceWitness(witness: DiffUnsatWitness);
 
-/// Returns a placeholder [ContractedEdge] for total array fallback paths.
+/// Returns a sentinel [ContractedEdge] for total array fallback paths.
 ///
 /// ## Returns
 /// Zeroed [ContractedEdge].

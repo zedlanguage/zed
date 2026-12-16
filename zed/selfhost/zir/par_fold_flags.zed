@@ -95,6 +95,9 @@ flag_empty_atom() -> int = PFF_FLAG_EMPTY_ATOM;
 /// - [empty_returns_atom]: `true` when empty input produces `#empty` instead of an identity.
 struct ParFoldFlags { op: int, policy: int, carrier: int, empty_returns_atom: bool }
 
+/// Two-bit field mask (`0x3`) for the packed policy and carrier fields.
+local PFF_TWO_BIT_MASK = 0x3;
+
 /// Encodes [f] into its canonical packed 9-bit non-negative integer flag word.
 ///
 /// ## Params
@@ -106,7 +109,10 @@ par_fold_flags_encode(f: ParFoldFlags) -> int {
   // Pack op (4b), policy (2b), carrier (2b), and optional empty-atom flag (bit 8).
   base = bitOr(
     bitAnd(f.op, PFF_OP_MASK),
-    bitOr(shl(bitAnd(f.policy, 3), PFF_POLICY_SHIFT), shl(bitAnd(f.carrier, 3), PFF_CARRIER_SHIFT)),
+    bitOr(
+      shl(bitAnd(f.policy, PFF_TWO_BIT_MASK), PFF_POLICY_SHIFT),
+      shl(bitAnd(f.carrier, PFF_TWO_BIT_MASK), PFF_CARRIER_SHIFT),
+    ),
   );
   if f.empty_returns_atom then bitOr(base, flag_empty_atom()) else base
 }

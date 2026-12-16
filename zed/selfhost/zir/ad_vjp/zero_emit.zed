@@ -5,7 +5,9 @@
 //! `emit_zero_array_by_len`, and `elem_ty_of` from `crates/zed-zir/src/ad_vjp/array_ops.rs` in a lower-layer
 //! leaf module so both `cotan` and `array_ops` stay strictly acyclic.
 //!
-//! Mirrors: crates/zed-zir/src/ad_jvp/zero.rs, crates/zed-zir/src/ad_vjp/array_ops.rs.
+//! Mirrors: crates/zed-zir/src/ad_jvp/zero.rs
+//!
+//! Mirrors: crates/zed-zir/src/ad_vjp/array_ops.rs
 
 import zir.ad_jvp.shared.{scalar_carrier_of, scalar_carrier_zero_const};
 

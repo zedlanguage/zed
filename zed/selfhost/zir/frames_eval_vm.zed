@@ -32,6 +32,12 @@ import zir.ir_ids.{ConstId, RegionId, ValueId};
 /// - [#array]: Contiguous array of nested [ZVal] elements.
 type ZVal = #bool(bool) | #int(int) | #atom(SymId) | #tuple([ZVal]) | #array([ZVal]);
 
+/// Bit width of a two's-complement 64-bit integer.
+local I64_BITS = 64;
+
+/// Sign-bit position of a two's-complement 64-bit integer.
+local I64_SIGN_BIT = 63;
+
 /// Wraps an arbitrary integer into signed two's-complement 64-bit range `[i64::MIN..=i64::MAX]`.
 ///
 /// Matches Rust `i64::wrapping_add` / `i64::wrapping_sub`.
@@ -42,10 +48,10 @@ type ZVal = #bool(bool) | #int(int) | #atom(SymId) | #tuple([ZVal]) | #array([ZV
 /// ## Returns
 /// Equivalent signed 64-bit integer.
 wrap_i64(n: int) -> int {
-  mask = shl(1, 64) - 1;
+  mask = shl(1, I64_BITS) - 1;
   u = bitAnd(n, mask);
-  sign = shl(1, 63);
-  if u >= sign then u - shl(1, 64) else u
+  sign = shl(1, I64_SIGN_BIT);
+  if u >= sign then u - shl(1, I64_BITS) else u
 }
 
 /// Computes Rust `i64::wrapping_rem(a, b)` (truncation toward zero, returning `0` on `b == 0` or `MIN % -1`).

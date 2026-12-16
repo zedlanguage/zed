@@ -157,6 +157,7 @@ float_format_preferred_acc(fmt: FloatFormat) -> FloatFormat = match fmt {
   _ -> #f32,
 };
 
+/// Constructs a [FloatFormatSpec] with the given bit-width, exponent bias, and NaN/zero encoding.
 local mk_spec(
   fmt: FloatFormat,
   total_bits: int,
@@ -248,6 +249,7 @@ float_format_spec(fmt: FloatFormat) -> FloatFormatSpec = match fmt {
   #e8m0 -> mk_spec(#e8m0, 8, 8, 0, 8, 0, 127, 127, false, true, false, #scaleAllOnes0xFF, 255),
 };
 
+/// Computes `2^exp` as an IEEE-754 `f64` by repeated doubling or halving.
 local pow2_f64(exp: int) -> f64 {
   if exp >= 0 {
     loop {

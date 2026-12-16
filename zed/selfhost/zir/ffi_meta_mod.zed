@@ -207,13 +207,25 @@ local write_opt_atom_name(h: FramedHasher, interner: StringInterner, raw: int) -
   h.write_bool(true).write_str(interner_resolve_or_empty(interner, SymId(raw:)))
 };
 
+/// Domain-separation hash tag for a `ZirForeignImport` record (`0x5D`).
+local TAG_FFI_IMPORT = 0x5D;
+
+/// Domain-separation hash tag for a `ZirCExport` record (`0x5E`).
+local TAG_FFI_EXPORT = 0x5E;
+
+/// Domain-separation hash tag for a foreign-import return refinement (`0x5F`).
+local TAG_FFI_RET_REFINEMENT = 0x5F;
+
+/// Domain-separation hash tag for mixing FFI side-tables into the module digest (`0xA9`).
+local TAG_FFI_MIX = 0xA9;
+
 /// Hashes one [ZirForeignImport] α-invariantly under tag `0x5D` (`93`).
 local hash_foreign_import(
   imp: ZirForeignImport,
   interner: StringInterner,
   func_digests: int ->? Digest,
 ) -> Digest {
-  h0 = hasher_new(#zir).write_tag(93);
+  h0 = hasher_new(#zir).write_tag(TAG_FFI_IMPORT);
   h1 = match func_digests.get(imp.func) {
     #notFound -> h0.write_option(false, hn -> hn),
     d -> h0.write_option(true, hh -> hh.write_digest(d)),
@@ -241,7 +253,7 @@ local hash_foreign_import(
   hh = match imp.ret_refinement {
     #none -> hg,
     #some(rr) -> {
-      r0 = hg.write_tag(95);
+      r0 = hg.write_tag(TAG_FFI_RET_REFINEMENT);
       r1 = match rr.min { #none -> r0.write_bool(false), #some(v) -> r0.write_bool(true).write_i64(v) };
       r2 = match rr.max { #none -> r1.write_bool(false), #some(v) -> r1.write_bool(true).write_i64(v) };
       write_opt_atom_name(r2.write_bool(rr.non_empty), interner, rr.fail_atom)
@@ -279,7 +291,7 @@ mix_ffi_digest(base: Digest, m: ZirModule, interner: StringInterner, func_digest
         acc' = match m.c_exports[i] {
           #outOfBounds -> acc,
           exp -> {
-            eh0 = hasher_new(#zir).write_tag(94);
+            eh0 = hasher_new(#zir).write_tag(TAG_FFI_EXPORT);
             eh1 = match func_digests.get(exp.func) {
               #notFound -> eh0.write_option(false, hn -> hn),
               d -> eh0.write_option(true, hh -> hh.write_digest(d)),
@@ -289,7 +301,7 @@ mix_ffi_digest(base: Digest, m: ZirModule, interner: StringInterner, func_digest
         };
       }.acc,
     );
-    h0 = hasher_new(#zir).write_tag(169).write_digest(base);
+    h0 = hasher_new(#zir).write_tag(TAG_FFI_MIX).write_digest(base);
     h1 = loop i {
       initial .h = h0.write_u64(imp_ds.len);
       while i < imp_ds.len;

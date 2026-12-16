@@ -283,12 +283,16 @@ local NLA_PACKED: [int] = [
   0x1F170 * 2097152 + 0x1F189,
 ];
 
+/// Minimum Unicode scalar value in the `NON_LETTER_ALPHABETIC` table.
 local NLA_MIN_CP = 0x0345;
 
+/// Maximum Unicode scalar value in the `NON_LETTER_ALPHABETIC` table.
 local NLA_MAX_CP = 0x1F189;
 
+/// 21-bit mask extracting the high endpoint from a packed `(lo, hi)` codepoint range.
 local NLA_CP_MASK = 0x1F_FFFF;
 
+/// Bit shift extracting the low endpoint from a packed `(lo, hi)` codepoint range.
 local NLA_LO_SHIFT = 21;
 
 /// Returns `true` iff [cp] lies inside `NON_LETTER_ALPHABETIC` (`Nl` letter numbers and `Other_Alphabetic`

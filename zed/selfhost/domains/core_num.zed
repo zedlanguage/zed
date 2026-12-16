@@ -90,6 +90,9 @@ local nat_to_str(n: int) -> Utf8String = loop {
   rem' = rem div 10;
 }.out;
 
+/// Coarse limb width in bits for `int_bit_len` stripping.
+local BIT_LEN_LIMB_BITS = 64;
+
 /// Computes the exact binary bit length $\lfloor \log_2 |n| \rfloor + 1$ (`0` for `0`).
 ///
 /// Strips 64-bit limbs coarsely before finishing the low limb bit-by-bit.
@@ -103,13 +106,13 @@ int_bit_len(n: int) -> int {
   mag = abs(n);
   if mag == 0 { 0 } else {
     // Coarsely strip 64-bit limbs until the remaining value fits below 2^64.
-    limb_limit = shl(1, 64);
+    limb_limit = shl(1, BIT_LEN_LIMB_BITS);
     coarse = loop {
       initial .cur = mag;
       initial .bits = 0;
       while cur >= limb_limit;
-      cur' = shr(cur, 64);
-      bits' = bits + 64;
+      cur' = shr(cur, BIT_LEN_LIMB_BITS);
+      bits' = bits + BIT_LEN_LIMB_BITS;
     };
     // Finish the remaining low limb (< 64 bits) one bit at a time.
     loop {

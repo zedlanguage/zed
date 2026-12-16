@@ -397,9 +397,26 @@ local strip_f32_suffix(tok: Utf8String) -> Utf8String {
     b0 = tok.byte_at(n - 3) else #outOfBounds -> 0;
     b1 = tok.byte_at(n - 2) else #outOfBounds -> 0;
     b2 = tok.byte_at(n - 1) else #outOfBounds -> 0;
-    if b0 == 102 && b1 == 51 && b2 == 50 { tok.slice(0, tok.len - 3) } else { tok }
+    if b0 == ASCII_LOWER_F && b1 == ASCII_DIGIT_3 && b2 == ASCII_DIGIT_2 { tok.slice(0, tok.len - 3) } else {
+      tok
+    }
   } else { tok }
 }
+
+/// ASCII byte for `'f'`, `'3'`, and `'2'` in the `f32` literal suffix.
+local ASCII_LOWER_F = 102;
+
+/// ASCII byte for `'3'`.
+local ASCII_DIGIT_3 = 51;
+
+/// ASCII byte for `'2'`.
+local ASCII_DIGIT_2 = 50;
+
+/// IEEE-754 `f32` all-ones biased exponent field (`0xFF`).
+local F32_INF_EXP = 0xFF;
+
+/// IEEE-754 `f32` exponent bit shift (`23`).
+local F32_EXP_SHIFT = 23;
 
 /// Parses a ZIR text `f32` literal token into canonical `CanonF32`.
 ///
@@ -413,8 +430,8 @@ local strip_f32_suffix(tok: Utf8String) -> Utf8String {
 /// ## Returns
 /// The canonical value, or `#invalid` when Rust would reject the token.
 parse_f32_token(tok: Utf8String) -> CanonF32 | #invalid {
-  pos_inf = shl(255, 23);
-  neg_inf = shl(1, 31) + pos_inf;
+  pos_inf = shl(F32_INF_EXP, F32_EXP_SHIFT);
+  neg_inf = shl(1, F32_SIGN_SHIFT) + pos_inf;
   if tok == "nanf32" || tok == "nan" { canon_f32_from_bits(CANON_F32_NAN_BITS) } else if tok == "inff32"
     || tok == "inf"
     || tok == "+inff32"

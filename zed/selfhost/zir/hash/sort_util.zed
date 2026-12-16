@@ -1,7 +1,9 @@
 //! Iterative $O(n \log n)$ digest and `ElseHandle` arm sorting and comparison helpers shared across
 //! `zir.hash_facts`, `zir.hash_region`, `zir.hash.scc*`, and `zir.hash`.
 //!
-//! Mirrors: crates/zed-zir/src/hash_facts.rs, crates/zed-zir/src/hash.rs.
+//! Mirrors: crates/zed-zir/src/hash_facts.rs
+//!
+//! Mirrors: crates/zed-zir/src/hash.rs
 
 import zir.hash_facts_core.{utf8_cmp};
 

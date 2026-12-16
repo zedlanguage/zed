@@ -97,6 +97,12 @@ local write_edge_rank_text(rank: DdgEdgeRank) -> Utf8String {
   }
 }
 
+/// ASCII byte for `'v'` starting a ZIR value reference token (`v<id>`).
+local ASCII_LOWER_V = 118;
+
+/// Maximum unsigned 16-bit wave `delta_scope` (`0xFFFF`).
+local U16_MAX_VAL = 0xFFFF;
+
 /// Parses the `(source vN|none)` clause of one rank entry.
 ///
 /// ## Params
@@ -116,7 +122,7 @@ local parse_rank_source(lex: TextLexer) -> (TextLexer, OptValueId) | #err(CodecE
         #err(e) -> #err(e),
         (l3, src_tok) -> {
           // Mirrors `strip_prefix('v').and_then(|s| s.parse::<u32>().ok())`.
-          has_v = (src_tok.byte_at(0) else #outOfBounds -> 0) == 118;
+          has_v = (src_tok.byte_at(0) else #outOfBounds -> 0) == ASCII_LOWER_V;
           parsed: #none | #some(int) | #invalid = if src_tok == "none" { #none } else if has_v {
             match parse_uint_bounded(src_tok.slice(1, src_tok.len), u32_max()) {
               #invalid -> #invalid,
@@ -256,7 +262,7 @@ parse_ddg_ranks_body(lex: TextLexer, m: ZirModule) -> (TextLexer, ZirModule) | #
 local parse_wave_delay(lex: TextLexer) -> (TextLexer, DdgEdgeRank) | #err(CodecError) {
   match text_lexer_parse_u32(lex) {
     #err(e) -> #err(e),
-    (l1, scope_u32) -> if scope_u32 > 65535 {
+    (l1, scope_u32) -> if scope_u32 > U16_MAX_VAL {
       #err(text_lexer_err(l1, "wave delta_scope `" ++ int_dec_str(scope_u32) ++ "` exceeds u16"))
     } else {
       match text_lexer_parse_u32(l1) {

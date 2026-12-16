@@ -1,9 +1,12 @@
 //! Flat integer-array helpers shared across the ZIR passes: default-on-miss reads, half-open slicing,
 //! concatenation, membership, and deterministic `O(n log n)` sort and sort-dedupe.
 //!
-//! Mirrors: crates/zed-zir/src/hash/scc_canon.rs, crates/zed-zir/src/rc_liveness.rs (the
-//! `slice::get(..).copied().unwrap_or(..)`, `slice::sort_unstable`, `Vec::dedup`, and
-//! `Vec::extend_from_slice` call sites used throughout `crates/zed-zir/src/`). Live `ds.id` provides
+//! Mirrors: crates/zed-zir/src/hash/scc_canon.rs
+//!
+//! Mirrors: crates/zed-zir/src/rc_liveness.rs
+//!
+//! Covers the `slice::get(..).copied().unwrap_or(..)`, `slice::sort_unstable`, `Vec::dedup`, and
+//! `Vec::extend_from_slice` call sites used throughout `crates/zed-zir/src/`. Live `ds.id` provides
 //! `set_int`, `fill_ints`, `iota_ints`, and `reverse_ints`; this unit adds only what `ds` does not provide.
 
 /// Optional integer mirroring Rust `Option<u32>` / `Option<usize>` fields.

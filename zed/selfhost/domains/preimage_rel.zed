@@ -325,11 +325,11 @@ local seed_utvpi_bounds(env: [ScalarDomain], local_to_global: [int]) -> #ok(sv: 
     lv = VarId(id: i);
     step_out = match get_sdom(env, g_raw) {
       #intDom(d) -> {
-        s1_out = match iv_lo(d.interval) {
+        step1_out = match iv_lo(d.interval) {
           #finite(lo) -> step_utvpi_add(sv, utvpi_lower(lv, lo)),
           _ -> #ok(sv:),
         };
-        match s1_out {
+        match step1_out {
           #err(e) -> #err(err: e),
           #ok(s1) -> match iv_hi(d.interval) {
             #finite(hi) -> step_utvpi_add(s1, utvpi_upper(lv, hi)),

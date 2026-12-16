@@ -1,8 +1,14 @@
 //! Core data structures for Fluet-Weeks dominator-based RVSDG contification.
 //!
-//! Mirrors: crates/zed-zir/src/contify.rs, crates/zed-zir/src/contify_flow.rs,
-//! crates/zed-zir/src/contify_hierarchy.rs, crates/zed-zir/src/contify_dom.rs (data types only). Keeping the
-//! types apart from the algorithm modules keeps the import graph acyclic.
+//! Mirrors: crates/zed-zir/src/contify.rs (data types only)
+//!
+//! Mirrors: crates/zed-zir/src/contify_flow.rs (data types only)
+//!
+//! Mirrors: crates/zed-zir/src/contify_hierarchy.rs (data types only)
+//!
+//! Mirrors: crates/zed-zir/src/contify_dom.rs (data types only)
+//!
+//! Keeping the types apart from the algorithm modules keeps the import graph acyclic.
 
 import ds.dense_map.{DenseMap};
 
