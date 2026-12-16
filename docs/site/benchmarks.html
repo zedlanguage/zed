@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zed Benchmarks — Cross-Language Performance &amp; Hardware PMU Charts</title>
-  <meta name="description" content="Auto-updated Seaborn performance charts comparing Zed against C, C++, Rust, Go, Java, JavaScript, and Python on wall time, retired CPU instructions (hardware counters), peak memory (RSS), and binary size.">
+  <meta name="description" content="Auto-updated pure-Zed libzed.charting SVG performance charts comparing Zed against C, C++, Rust, Go, Java, JavaScript, and Python on wall time, retired CPU instructions (hardware counters), peak memory (RSS), and binary size.">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -43,13 +43,13 @@
   <main class="landing-view" role="main">
     <div class="landing-shell bench-shell">
       <section class="bench-hero">
-        <div class="hero-eyebrow">Hardware Counter Verified &bull; Auto-Updated Seaborn Charts</div>
+        <div class="hero-eyebrow">Hardware Counter Verified &bull; Pure-Zed libzed.charting SVG Charts</div>
         <h1 class="hero-title">
           Cross-Language Benchmarks.<br>
           <span class="hero-gradient">Every optimization, measured transparently.</span>
         </h1>
         <p class="hero-subtitle">
-          Every chart below is generated automatically with Seaborn from pinned Linux
+          Every chart below is generated automatically in pure Zed with <code>libzed.charting</code> v2 (fail-closed audited SVG) from pinned Linux
           <code>perf_event_open</code> runs in
           <a href="https://github.com/ZedPL/zed-benchmarks" target="_blank" rel="noopener noreferrer">ZedPL/zed-benchmarks</a>,
           comparing Zed against C (GCC <code>-O3</code>), C++, Rust, Go, Java, JavaScript (Node),
@@ -69,7 +69,7 @@
             <span class="topic-kicker">Suite Summary</span>
             <h2 id="overview-heading">Zed vs. GCC -O3 C &amp; Binary Footprint</h2>
           </div>
-          <a class="section-link" href="https://github.com/ZedPL/zed-benchmarks/blob/main/scripts/plot_charts.py" target="_blank" rel="noopener noreferrer">Chart generator (plot_charts.py) &rarr;</a>
+          <a class="section-link" href="https://github.com/ZedPL/zed-benchmarks/blob/main/scripts/plot_charts.zed" target="_blank" rel="noopener noreferrer">Chart generator (plot_charts.zed) &rarr;</a>
         </div>
         <div class="bench-overview-grid">
           <figure class="bench-card">
@@ -78,7 +78,7 @@
               <span class="bench-tag">Wall Time &bull; Retired Instructions &bull; Peak RSS</span>
             </div>
             <div class="bench-img-frame">
-              <img src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/overview_vs_c.png" alt="Seaborn overview chart comparing Zed against C, C++, Rust, Go, Java, JS, and Python relative to C" loading="eager">
+              <img src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/overview_vs_c.svg" alt="Pure-Zed SVG overview chart comparing Zed against C, C++, Rust, Go, Java, JS, and Python relative to C" loading="eager">
             </div>
             <figcaption>Lower is faster/smaller. Values above 1.0&times; show remaining optimization headroom relative to GCC <code>-O3</code> C.</figcaption>
           </figure>
@@ -88,7 +88,7 @@
               <span class="bench-tag">Stripped Native Binaries</span>
             </div>
             <div class="bench-img-frame">
-              <img src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/binary_size.png" alt="Seaborn chart of standalone binary sizes across compiled languages" loading="eager">
+              <img src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/binary_size.svg" alt="Pure-Zed SVG chart of standalone binary sizes across compiled languages" loading="eager">
             </div>
             <figcaption>Zed compiles to standalone native binaries under 1 MB with no external runtime or garbage collector.</figcaption>
           </figure>
@@ -101,7 +101,7 @@
             <span class="topic-kicker">Multicore Curve</span>
             <h2 id="scaling-heading">1 to 16 Core Hardware-PMU Scaling</h2>
           </div>
-          <a class="section-link" href="https://github.com/ZedPL/zed-benchmarks/blob/main/scripts/run_scaling_1to16.py" target="_blank" rel="noopener noreferrer">Scaling harness &rarr;</a>
+          <a class="section-link" href="https://github.com/ZedPL/zed-benchmarks/blob/main/scripts/run_scaling_1to16.zed" target="_blank" rel="noopener noreferrer">Scaling harness &rarr;</a>
         </div>
         <figure class="bench-card">
           <div class="bench-card-head">
@@ -109,9 +109,9 @@
             <span class="bench-tag">Hardware PMU &bull; Deterministic 1-Core == N-Core</span>
           </div>
           <div class="bench-img-frame">
-            <img id="scaling-chart-img" src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/scaling_1to16.png" alt="Seaborn 1 to 16 core hardware-PMU scaling curves" loading="eager">
+            <img id="scaling-chart-img" src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/scaling_1to16.svg" alt="Pure-Zed SVG 1 to 16 core hardware-PMU scaling curves" loading="eager">
           </div>
-          <figcaption>Auto-updated by <code>scripts/run_scaling_1to16.py</code> after every multicore optimization update.</figcaption>
+          <figcaption>Auto-updated by pure-Zed <code>scripts/run_scaling_1to16.zed</code> and <code>scripts/plot_charts.zed</code> after every multicore optimization update.</figcaption>
         </figure>
       </section>
 
@@ -209,7 +209,7 @@
         const fig = document.createElement('figure');
         fig.className = 'bench-card';
         fig.dataset.cat = b.cat;
-        const src = `${RAW}${b.id}.png`;
+        const src = `${RAW}${b.id}.svg`;
         const loading = b.optional ? 'eager' : 'lazy';
         fig.innerHTML = `
           <div class="bench-card-head">
@@ -217,7 +217,7 @@
             <a class="bench-src-link" href="${escapeHtml(REPO + b.id)}" target="_blank" rel="noopener noreferrer">Source &rarr;</a>
           </div>
           <div class="bench-img-frame">
-            <img src="${escapeHtml(src)}" alt="${escapeHtml(b.title)} Seaborn benchmark comparison across languages" loading="${loading}">
+            <img src="${escapeHtml(src)}" alt="${escapeHtml(b.title)} pure-Zed SVG benchmark comparison across languages" loading="${loading}">
           </div>
           <figcaption>${escapeHtml(b.desc)}</figcaption>
         `;

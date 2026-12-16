@@ -176,6 +176,7 @@ cargo run -p zedc -- info
 4. **[Partial Evaluation](docs/wiki/Partial-Evaluation.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Partial-Evaluation)) — Concrete before/after guide unifying static/dynamic checking, `mix` staging, Futamura projections, `TargetSpec` runtime collapse (`< 1 MB` / `536 B`), units, and ML compiler-pushdown.
 5. **[Motivations and Design Philosophy Behind Zed](docs/wiki/Motivations-and-Design-Philosophy-Behind-Zed.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed)) — Architectural walkthrough of design goals `G1`–`G10`, Three-Tier Acyclic DDGs, `PerceusResource`, set-theoretic refinement types, EOP without monads, and CWE/CVE elimination.
 6. **[Bootstrapping](docs/wiki/Bootstrapping.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Bootstrapping)) — Reproducible `v0.0.1` self-rebuild (6 native targets + `wasm32-wasip1`), 7-target cross-compilation, 146-module pure-Zed verification, and from-scratch `rust-bootstrap-v0.1` Wheeler-DDC fixpoint proof.
+7. **[Fuzzing & Concolic Testing](docs/wiki/Fuzzing-and-Concolic-Testing.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Fuzzing-and-Concolic-Testing)) — Structure-aware compiler and binary-format fuzzing, deterministic path-solving (`libzed.fuzz_smt` + `libzed.smt`), and 1-minimal reproducer shrinking.
 
 ### Companion Websites & `ZedPL/*` Repositories
 
