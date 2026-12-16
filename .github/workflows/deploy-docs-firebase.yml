@@ -11,6 +11,9 @@ on:
       - ".github/workflows/deploy-docs-firebase.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   deploy:
     name: Verify & Deploy zed-live-docs

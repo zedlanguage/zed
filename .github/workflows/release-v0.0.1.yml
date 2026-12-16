@@ -110,7 +110,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update && sudo apt-get install -y wabt
-          curl -sSf https://wasmtime.dev/install.sh | bash
+          curl --proto '=https' --tlsv1.2 -sSf https://wasmtime.dev/install.sh | bash
           echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
 
       # Matches rust-toolchain.toml so CI and local builds run the exact same compiler.
