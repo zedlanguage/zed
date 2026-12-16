@@ -247,7 +247,7 @@ add_k(k: int, x: int) -> int = if k > 0 { x + k } else { log <- Utf8String(x); x
 
 @cryptosafe
 cs_pick(pub_flag: bool, s: int[0..=65535] with taint(#secret)) -> int =
-    if pub_flag { s + 1 } else { log <- Utf8String(s); s };
+    if pub_flag { s + 1 } else { log <- Utf8String(0); s };
 @sanitizer
 san_pick(pub_flag: bool, x: int with taint(#sql)) -> int =
     if pub_flag { x + 1 } else { log <- Utf8String(x); x };
@@ -299,6 +299,30 @@ main() -> int = u1(5) + u2(5) + u4(5) + u6(5) + u7(5) + u8(5);
     assert_ne!(c_cs, c_pl);
     assert!(dedup.table.entry(c_cs).ok_or("e")?.is_cryptosafe);
     assert!(!dedup.table.entry(c_pl).ok_or("e")?.is_cryptosafe);
+    // Negative control (`design/04-04 §7.3`): pushing a `#secret` value to a port inside
+    // `@cryptosafe` must be rejected with `E_CRYPTOSAFE_SECRET_PORT`.
+    let bad_cs_src = r#"
+@cryptosafe
+bad_cs(pub_flag: bool, s: int[0..=65535] with taint(#secret)) -> int =
+    if pub_flag { s + 1 } else { log <- Utf8String(s); s };
+"#;
+    let mut bad_interner = Interner::new();
+    let bad_staged = compile_unit_interleaved(
+        FileId(0),
+        bad_cs_src,
+        &mut bad_interner,
+        StageLimits::default(),
+    )?;
+    assert!(
+        bad_staged
+            .typed
+            .diags
+            .as_slice()
+            .iter()
+            .any(|d| d.code.0 == "E_CRYPTOSAFE_SECRET_PORT"),
+        "expected E_CRYPTOSAFE_SECRET_PORT, got: {:?}",
+        bad_staged.typed.diags
+    );
     let wn_def = def_by_name(&staged, &interner, "wrap_net")?;
     let wp_def = def_by_name(&staged, &interner, "wrap_pure")?;
     assert_ne!(

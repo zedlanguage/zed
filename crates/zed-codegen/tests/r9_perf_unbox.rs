@@ -297,7 +297,10 @@ fn untracked_guarded_callee_atom_keeps_else_boxed_and_bubbles() -> TestRes {
 fn else_exemption_requires_unboxable_scalar_output() -> TestRes {
     let mut names = Interner::new();
     let oob = names.intern("outOfBounds");
-    let boxed_outs = [EdgeFact::typed(ZirType::Int), EdgeFact::typed(named(oob))];
+    let boxed_outs = [
+        EdgeFact::typed(ZirType::Int),
+        EdgeFact::typed(ZirType::Atom(None)),
+    ];
     for fact in boxed_outs {
         let spec = ElseSpec {
             out_fact: fact.clone(),
@@ -310,6 +313,8 @@ fn else_exemption_requires_unboxable_scalar_output() -> TestRes {
         (EdgeFact::typed(ZirType::F64), ValRepr::UnboxedF64),
         (EdgeFact::typed(ZirType::F32), ValRepr::UnboxedF32),
         (EdgeFact::typed(ZirType::Bool), ValRepr::UnboxedBool),
+        (EdgeFact::typed(named(oob)), ValRepr::UnboxedAtom),
+        (EdgeFact::typed(ZirType::Unit), ValRepr::UnboxedUnit),
     ] {
         let spec = ElseSpec {
             out_fact: fact,
