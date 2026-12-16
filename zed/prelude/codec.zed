@@ -54,8 +54,20 @@ struct CodecLayer {
   steps: [(int, int)] = [],
 }
 
-/// Numeric rank for the `#bijective` invertibility tier.
+/// Numeric ranks for [`CodecClass`] and [`InvertibilityTier`] lattices.
+local RANK_CANONICAL = 2;
+
+local RANK_CODEC = 1;
+
+local RANK_LOSSY = 0;
+
 local RANK_BIJECTIVE = 3;
+
+local RANK_INJECTIVE = 2;
+
+local RANK_FINITELY_INVERTIBLE = 1;
+
+local RANK_BACKLINKED = 0;
 
 /// Codec runtime opcode for rebasing inner `#badEncoding` byte offsets.
 local OP_REBASE_OFFSET = 38;
@@ -64,13 +76,21 @@ local OP_REBASE_OFFSET = 38;
 local codec_rank_min(a: int, b: int) -> int = if a <= b then a else b;
 
 /// Maps codec class [c] to its numeric rank (`2` canonical, `1` lossless, `0` lossy).
-codec_class_rank(c: CodecClass) -> int = match c { #canonicalCodec -> 2, #codec -> 1, #lossyCodec -> 0 };
+codec_class_rank(c: CodecClass) -> int = match c {
+  #canonicalCodec -> RANK_CANONICAL,
+  #codec -> RANK_CODEC,
+  #lossyCodec -> RANK_LOSSY,
+};
 
 /// Lattice meet over [`CodecClass`]: sequential composition of [a] and [b] inherits the weaker class.
-codec_class_meet(a: CodecClass, b: CodecClass) -> CodecClass {
-  r = codec_rank_min(codec_class_rank(a), codec_class_rank(b));
-  if r == 2 { #canonicalCodec } else if r == 1 { #codec } else { #lossyCodec }
-}
+codec_class_meet(a: CodecClass, b: CodecClass) -> CodecClass = match codec_rank_min(
+  codec_class_rank(a),
+  codec_class_rank(b),
+) {
+  2 -> #canonicalCodec,
+  1 -> #codec,
+  _ -> #lossyCodec,
+};
 
 /// Returns the default [`InvertibilityTier`] corresponding to codec class [c].
 codec_class_tier(c: CodecClass) -> InvertibilityTier = match c {
@@ -88,18 +108,21 @@ codec_is_canonical(c: CodecClass) -> bool = match c { #canonicalCodec -> true, _
 /// Maps invertibility tier [t] to its numeric rank (`3` bijective down to `0` backlinked).
 invertibility_rank(t: InvertibilityTier) -> int = match t {
   #bijective -> RANK_BIJECTIVE,
-  #injective -> 2,
-  #finitelyInvertible -> 1,
-  #backlinked -> 0,
+  #injective -> RANK_INJECTIVE,
+  #finitelyInvertible -> RANK_FINITELY_INVERTIBLE,
+  #backlinked -> RANK_BACKLINKED,
 };
 
 /// Lattice meet over [`InvertibilityTier`]: sequential composition of [a] and [b] inherits the weaker tier.
-invertibility_meet(a: InvertibilityTier, b: InvertibilityTier) -> InvertibilityTier {
-  r = codec_rank_min(invertibility_rank(a), invertibility_rank(b));
-  if r == RANK_BIJECTIVE { #bijective } else if r == 2 { #injective } else if r == 1 {
-    #finitelyInvertible
-  } else { #backlinked }
-}
+invertibility_meet(a: InvertibilityTier, b: InvertibilityTier) -> InvertibilityTier = match codec_rank_min(
+  invertibility_rank(a),
+  invertibility_rank(b),
+) {
+  3 -> #bijective,
+  2 -> #injective,
+  1 -> #finitelyInvertible,
+  _ -> #backlinked,
+};
 
 /// Composes outer offset [base_byte] with inner offset [local_byte].
 codec_compose_offset(base_byte: int, local_byte: int) -> int = base_byte + local_byte;
@@ -131,40 +154,66 @@ codec_rebase_bad_encoding(err: BadEncoding, base_byte: int) -> BadEncoding = mat
 /// Composes codec layer [first] followed by [second] (`first.then(second)`).
 then(first: CodecLayer, second: CodecLayer) -> CodecLayer = codec_then_layer(first, second);
 
-/// Walks codec [steps] in [direction] (`+1` encode, `-1` decode) transforming [value].
-local codec_walk(steps: [(int, int)], i: int, direction: int, value: Any) -> Any = if i < 0
+/// Rejects invalid or reserved opcodes (`<= 0` or `OP_REBASE_OFFSET`) fail-closed.
+local codec_valid_op(op: int) -> bool = op > 0 && op != OP_REBASE_OFFSET;
+
+/// Walks codec [steps] in reverse encoding order, short-circuiting on codec error atoms.
+local codec_encode_walk(steps: [(int, int)], i: int, layer_name: Utf8String, value: Any) -> Any = if i < 0
   || i >= steps.len() { value } else {
   step = steps[i] else #outOfBounds -> (0, 0);
-  codec_walk(steps, i - direction, direction, codec_apply(direction * step[0], step[1], value))
-};
-
-/// Encodes [value] into wire representation using [layer].
-encode(layer: CodecLayer, value: Any) -> Any = codec_walk(layer.steps, layer.steps.len() - 1, 1, value);
-
-/// Recursively decodes [wire] across [steps] from index [i], rebasing inner `#badEncoding` byte offsets.
-local codec_decode_walk(steps: [(int, int)], i: int, wire: Any) -> Any = if i >= steps.len() { wire } else {
-  step = steps[i] else #outOfBounds -> (0, 0);
-  decoded = codec_apply(-step[0], step[1], wire);
-  if i + 1 >= steps.len() { decoded } else {
-    match decoded {
-      #badEncoding(_, _, _) -> decoded,
-      _ -> {
-        inner = codec_decode_walk(steps, i + 1, decoded);
-        match inner {
-          #badEncoding(at, layer, why) -> #badEncoding(
-            codec_apply(OP_REBASE_OFFSET, step[0], (step[1], wire, decoded, at)),
-            layer,
-            why,
-          ),
-          _ -> inner,
-        }
-      },
+  if !codec_valid_op(step[0]) { #badEncoding(0, layer_name, "invalid codec opcode") } else {
+    encoded = codec_apply(step[0], step[1], value);
+    match encoded {
+      #badEncoding(_, _, _) -> encoded,
+      #syntaxError(_, _, _) -> encoded,
+      #parseError(_, _, _, _) -> encoded,
+      #invalid -> encoded,
+      _ -> codec_encode_walk(steps, i - 1, layer_name, encoded),
     }
   }
 };
 
-/// Decodes [wire] into a value (or [`CodecError`]) using [layer].
-decode(layer: CodecLayer, wire: Any) -> Any = codec_decode_walk(layer.steps, 0, wire);
+/// Encodes [value] into wire representation using [layer].
+encode(layer: CodecLayer, value: Any) -> Any = codec_encode_walk(
+  layer.steps,
+  layer.steps.len() - 1,
+  layer.name,
+  value,
+);
+
+/// Recursively decodes [wire] across [steps] from index [i], rebasing inner `#badEncoding` byte offsets.
+local codec_decode_walk(steps: [(int, int)], i: int, layer_name: Utf8String, wire: Any) -> Any = if i
+  >= steps.len() { wire } else {
+  step = steps[i] else #outOfBounds -> (0, 0);
+  if !codec_valid_op(step[0]) { #badEncoding(0, layer_name, "invalid codec opcode") } else {
+    decoded = codec_apply(-step[0], step[1], wire);
+    if i + 1 >= steps.len() { decoded } else {
+      match decoded {
+        #badEncoding(_, _, _) -> decoded,
+        #syntaxError(_, _, _) -> decoded,
+        #parseError(_, _, _, _) -> decoded,
+        #invalid -> decoded,
+        _ -> {
+          inner = codec_decode_walk(steps, i + 1, layer_name, decoded);
+          match inner {
+            #badEncoding(at, layer, why) -> {
+              rebased = codec_apply(OP_REBASE_OFFSET, step[0], (step[1], wire, decoded, at));
+              match rebased {
+                #badEncoding(_, _, _) -> #badEncoding(at, layer, why),
+                #invalid -> #badEncoding(at, layer, why),
+                _ -> #badEncoding(rebased, layer, why),
+              }
+            },
+            _ -> inner,
+          }
+        },
+      }
+    }
+  }
+};
+
+/// Decodes [wire] into a value (or [`CodecError`]) using [layer] (offsets already rebased to root stream).
+decode(layer: CodecLayer, wire: Any) -> Any = codec_decode_walk(layer.steps, 0, layer.name, wire);
 
 /// Infix/UFCS decode combinator applying [layer] to [wire] (`wire via layer`).
 via(wire: Any, layer: CodecLayer) -> Any = decode(layer, wire);

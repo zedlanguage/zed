@@ -157,17 +157,42 @@ text_tsv_forbidden_strict(cp: int) -> bool = cp == CP_TAB || cp == CP_LF || cp =
 /// Returns `true` when [cp] must be escaped in escaped TSV (`TAB`, `LF`, `CR`, or `\`).
 text_tsv_needs_escape(cp: int) -> bool = text_tsv_forbidden_strict(cp) || cp == CP_BACKSLASH;
 
+/// Step discriminants for strict/replace UTF decoding and CSV dialects.
+local TEXT_INVALID_STRICT = 1;
+
+local TEXT_INVALID_REPLACE = 2;
+
+local TEXT_ENDIAN_BIG = 1;
+
+local TEXT_ENDIAN_LITTLE = -1;
+
+local CSV_RFC4180 = 0;
+
+local CSV_STRICT = 1;
+
 /// Packs [endian] and [mode] into the signed codec step parameter.
 local text_mode_param(endian: Endian, mode: InvalidMode) -> int = (if bin_is_big_endian(
   endian,
-) then 1 else -1)
-  * (if text_is_strict_invalid(mode) then 1 else 2);
+) then TEXT_ENDIAN_BIG else TEXT_ENDIAN_LITTLE)
+  * (if text_is_strict_invalid(mode) then TEXT_INVALID_STRICT else TEXT_INVALID_REPLACE);
 
 /// Canonical strict UTF-8 text codec layer (`#bijective`).
-utf8Text() -> CodecLayer = text_layer("utf8Text", #canonicalCodec, #bijective, OP_UTF8_TEXT, 1);
+utf8Text() -> CodecLayer = text_layer(
+  "utf8Text",
+  #canonicalCodec,
+  #bijective,
+  OP_UTF8_TEXT,
+  TEXT_INVALID_STRICT,
+);
 
 /// Lossless-on-valid UTF-8 text codec layer substituting invalid bytes with U+FFFD (`#injective`).
-utf8TextReplace() -> CodecLayer = text_layer("utf8TextReplace", #codec, #injective, OP_UTF8_TEXT, 2);
+utf8TextReplace() -> CodecLayer = text_layer(
+  "utf8TextReplace",
+  #codec,
+  #injective,
+  OP_UTF8_TEXT,
+  TEXT_INVALID_REPLACE,
+);
 
 /// UTF-16 text codec layer parameterized by [endian] and invalid-sequence [mode].
 utf16Text(endian: Endian, mode: InvalidMode) -> CodecLayer = text_layer(
@@ -204,8 +229,8 @@ textLines() -> CodecLayer = codec_then_layer(utf8Text(), lines());
 
 /// CSV codec layer for quoting dialect [quote].
 csv(quote: CsvQuote) -> CodecLayer = match quote {
-  #rfc4180 -> text_layer("csv_rfc4180", #codec, #injective, OP_CSV, 0),
-  #strict -> text_layer("csv_strict", #canonicalCodec, #bijective, OP_CSV, 1),
+  #rfc4180 -> text_layer("csv_rfc4180", #codec, #injective, OP_CSV, CSV_RFC4180),
+  #strict -> text_layer("csv_strict", #canonicalCodec, #bijective, OP_CSV, CSV_STRICT),
 };
 
 /// TSV codec layer for dialect [mode].

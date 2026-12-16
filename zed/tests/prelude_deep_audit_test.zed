@@ -1,0 +1,177 @@
+//! Deep security, numerical stability, and soundness regression suite for `zed/prelude/**`.
+//!
+//! Covers every confirmed bug fix across `core.zed`, `text.zed`, `codec.zed`, `codec_bin.zed`,
+//! `codec_text.zed`, `math.zed`, `algebras.zed`, and `linalg.zed` (`PortCaps = []`).
+
+local is_neg_zero(x: f64) -> bool = x == 0.0 && 1.0 / x < 0.0;
+
+local is_pos_zero(x: f64) -> bool = x == 0.0 && 1.0 / x > 0.0;
+
+local is_nan(x: f64) -> bool = x != x;
+
+local is_fin(x: f64) -> bool = x - x == 0.0;
+
+local mat_at(m: [[f64]], r: int, c: int) -> f64 {
+  row: [f64] = m[r] else #outOfBounds -> [];
+  row[c] else #outOfBounds -> 0.0
+}
+
+local pow10(k: int, acc: int[0..]) -> int[0..] = if k <= 0 then acc else pow10(k - 1, acc * 10);
+
+/// `core.zed`: `cursor_parent` must reject self-loop (`parent == pos`) fail-closed as `#atRoot`.
+test_core_cursor_parent_self_loop_guard() -> bool {
+  n0 = CursorNode(kind: "root", name: "n0", summary: "", parent: 0, children: [1]);
+  n1 = CursorNode(kind: "leaf", name: "n1", summary: "", parent: 0, children: []);
+  nodes = [n0, n1];
+  c_self = Cursor(nodes:, pos: 0);
+  c_child = Cursor(nodes:, pos: 1);
+  ok_self = match cursor_parent(c_self) { #atRoot -> true, _ -> false };
+  ok_child = match cursor_parent(c_child) { #atRoot -> false, p -> p.pos == 0 };
+  ok_self && ok_child
+}
+
+/// `text.zed`: tail-recursive `int_to_dec` handles `i64::MIN` and huge 40-digit BigInts without stack
+/// overflow.
+test_text_int_to_dec_and_html_sanitize() -> bool {
+  big = pow10(40, 1) + 42;
+  s_big = int_to_dec(big);
+  s_min = int_to_dec(-9223372036854775807 - 1);
+  s_zero = int_to_dec(0);
+  s_neg = int_to_dec(-12345);
+  ok_dec = s_min == "-9223372036854775808"
+    && s_zero == "0"
+    && s_neg == "-12345"
+    && s_big.len == 41
+    && s_big == "10000000000000000000000000000000000000042";
+  san = sanitize("<script>a&b=\"c\"'d'</script>");
+  ok_san = san == "&lt;script&gt;a&amp;b=&quot;c&quot;&#39;d&#39;&lt;/script&gt;";
+  ok_dec && ok_san
+}
+
+/// `codec.zed`: lattice meets are commutative/associative; error rebasing shifts offsets accurately.
+test_codec_lattice_and_rebase() -> bool {
+  e0 = codec_bad_encoding(7, "utf8", "truncated");
+  e1 = codec_rebase_bad_encoding(e0, 100);
+  ok_err = codec_error_pos(e0) == 7 && codec_error_pos(e1) == 107;
+  ok_lat = codec_class_meet(#canonicalCodec, #lossyCodec) == #lossyCodec
+    && codec_class_meet(#lossyCodec, #canonicalCodec) == #lossyCodec
+    && codec_class_meet(#codec, #canonicalCodec) == #codec
+    && invertibility_meet(#bijective, #injective) == #injective
+    && invertibility_meet(#injective, #bijective) == #injective
+    && invertibility_meet(#backlinked, #bijective) == #backlinked;
+  ok_err && ok_lat
+}
+
+/// `codec_bin.zed` & `codec_text.zed`: zigzag bijection, `bin_uleb128_size`, and text codec round-trips.
+test_codec_bin_and_text_invariants() -> bool {
+  ok_zz = bin_zigzag_decode(bin_zigzag_encode(0)) == 0
+    && bin_zigzag_decode(bin_zigzag_encode(-1)) == -1
+    && bin_zigzag_decode(bin_zigzag_encode(1)) == 1
+    && bin_zigzag_decode(bin_zigzag_encode(-2)) == -2
+    && bin_zigzag_decode(bin_zigzag_encode(9223372036854775807)) == 9223372036854775807
+    && bin_zigzag_decode(bin_zigzag_encode(-9223372036854775807 - 1)) == -9223372036854775807 - 1;
+  ok_uleb = bin_uleb128_size(0) == 1 && bin_uleb128_size(127) == 1 && bin_uleb128_size(128) == 2;
+  utf8 = utf8Text();
+  ok_utf8 = match encode(utf8, "hello") {
+    #badEncoding(_, _, _) -> false,
+    b -> match decode(utf8, b) { #badEncoding(_, _, _) -> false, s -> s == "hello" },
+  };
+  ok_zz && ok_uleb && ok_utf8
+}
+
+/// `math.zed`: overflow-safe exact-endpoint `lerp`, IEEE `clamp`, signed-zero `sign`, and tail-rec
+/// `factorial`.
+test_math_lerp_clamp_sign_factorial() -> bool {
+  nan = 0.0 / 0.0;
+  ok_lerp = lerp(1.0e308, -1.0e308, 0.5) == 0.0
+    && lerp(1.0e308, 1.0e308, 0.5) == 1.0e308
+    && lerp(-1.0e308, -1.0e308, 0.5) == -1.0e308
+    && lerp(3.0, 7.0, 0.0) == 3.0
+    && lerp(3.0, 7.0, 1.0) == 7.0
+    && is_nan(lerp(nan, 1.0, 0.5));
+  ok_clamp = is_nan(clamp(5.0, nan, 10.0))
+    && is_nan(clamp(5.0, 0.0, nan))
+    && is_nan(clamp(nan, 0.0, 10.0))
+    && is_pos_zero(clamp(-0.0, 0.0, 1.0))
+    && is_neg_zero(clamp(0.0, -1.0, -0.0));
+  ok_sign = is_neg_zero(sign(-0.0))
+    && is_pos_zero(sign(0.0))
+    && sign(-4.2) == -1.0
+    && sign(4.2) == 1.0
+    && is_nan(sign(nan));
+  ok_fact = factorial(0) == 1
+    && factorial(1) == 1
+    && factorial(20) == 2432902008176640000
+    && int_to_dec(factorial(30)) == "265252859812191058636308480000000";
+  ok_lerp && ok_clamp && ok_sign && ok_fact
+}
+
+/// `algebras.zed`: overflow/subnormal-safe `inv`/`alg_div`/`csqrt`/`clog`/`cexp`, Cody-Waite `exp`, `isqrt`,
+/// `im(Oct)`.
+test_algebras_complex_scaling_and_exact_int() -> bool {
+  inf = 1.0 / 0.0;
+  ninf = -1.0 / 0.0;
+  nan = 0.0 / 0.0;
+  z_sub = complex(1.0e-200, 1.0e-200);
+  iz_sub = inv(z_sub);
+  ok_sub_inv = is_fin(iz_sub.c_re)
+    && is_fin(iz_sub.c_im)
+    && fabs(iz_sub.c_re - 5.0e199) < 1.0e186
+    && fabs(iz_sub.c_im + 5.0e199) < 1.0e186;
+  z_big = complex(1.0e200, 1.0e200);
+  iz_big = inv(z_big);
+  ok_big_inv = is_fin(iz_big.c_re)
+    && is_fin(iz_big.c_im)
+    && fabs(iz_big.c_re - 5.0e-201) < 1.0e-214
+    && fabs(iz_big.c_im + 5.0e-201) < 1.0e-214;
+  iz_inf = inv(complex(inf, 1.0));
+  ok_inf_inv = is_pos_zero(iz_inf.c_re) && is_neg_zero(iz_inf.c_im);
+  sq_sub = csqrt(complex(1.0e-310, 0.0));
+  sq_big = csqrt(complex(1.0e300, 0.0));
+  sq_pinf_nan = csqrt(complex(inf, nan));
+  sq_ninf_nan = csqrt(complex(ninf, nan));
+  ok_csqrt = fabs(sq_sub.c_re - 1.0e-155) < 1.0e-168
+    && fabs(sq_big.c_re - 1.0e150) < 1.0e136
+    && sq_pinf_nan.c_re == inf
+    && is_nan(sq_pinf_nan.c_im)
+    && is_nan(sq_ninf_nan.c_re)
+    && (sq_ninf_nan.c_im == inf || sq_ninf_nan.c_im == ninf);
+  lg_big = clog(complex(1.0e300, 1.0e300));
+  lg_unit = clog(complex(0.6, 0.8));
+  ok_clog = is_fin(lg_big.c_re)
+    && fabs(lg_big.c_re - 691.1221014884937) < 1.0e-11
+    && fabs(lg_unit.c_re) < 1.0e-15;
+  ce_q3 = cexp(complex(-1000.0, 2.5));
+  ok_cexp = is_neg_zero(ce_q3.c_re) && is_pos_zero(ce_q3.c_im);
+  ok_int = isqrt(0) == 0
+    && isqrt(1) == 1
+    && isqrt(pow10(30, 1)) == pow10(15, 1)
+    && im(oct8(1, 2, 3, 4, 5, 6, 7, 8)) == [2, 3, 4, 5, 6, 7, 8];
+  ok_sub_inv && ok_big_inv && ok_inf_inv && ok_csqrt && ok_clog && ok_cexp && ok_int
+}
+
+/// `linalg.zed`: `la_ts` singular-before-div, `O(n^3)` dense `inv`, `Orthogonal` matmul shape guard, norms.
+test_linalg_inv_orthogonal_and_singular_guards() -> bool {
+  a = [[4.0, 1.0, 0.0, 0.0], [1.0, 4.0, 1.0, 0.0], [0.0, 1.0, 4.0, 1.0], [0.0, 0.0, 1.0, 4.0]];
+  ok_inv = match inv(a) {
+    #singularMatrix -> false,
+    #dimensionMismatch -> false,
+    ai -> match matmul(a, ai) {
+      #dimensionMismatch -> false,
+      prod -> fabs(mat_at(prod, 0, 0) - 1.0) < 1.0e-12
+        && fabs(mat_at(prod, 1, 1) - 1.0) < 1.0e-12
+        && fabs(mat_at(prod, 2, 2) - 1.0) < 1.0e-12
+        && fabs(mat_at(prod, 3, 3) - 1.0) < 1.0e-12
+        && fabs(mat_at(prod, 0, 1)) < 1.0e-12
+        && fabs(mat_at(prod, 2, 3)) < 1.0e-12,
+    },
+  };
+  u_sing = UpperTriangular(rows: [[0.0, 1.0], [0.0, 2.0]]);
+  ok_sing = match solve(u_sing, [1.0, 2.0]) { #singularMatrix -> true, _ -> false };
+  bad_o1 = Orthogonal(rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+  bad_o2 = Orthogonal(rows: [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]]);
+  ok_orth = match matmul(bad_o1, bad_o2) { #dimensionMismatch -> true, _ -> false };
+  ok_norm = fabs(norm2([3.0e200, 4.0e200]) - 5.0e200) < 1.0e186
+    && fabs(norm2([3.0e-200, 4.0e-200]) - 5.0e-200) < 1.0e-214;
+  ok_inv && ok_sing && ok_orth && ok_norm
+}

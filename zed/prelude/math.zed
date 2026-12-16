@@ -4,10 +4,8 @@
 /// IEEE-754 binary64 integer-rounding magic offset `2^52`.
 local TWO_POW_52 = 4503599627370496.0;
 
-/// IEEE-754 binary64 half-ULP reciprocal `2^53`.
-local TWO_POW_53 = 9007199254740992.0;
-
-/// Veltkamp-Dekker 27-bit splitting factor `2^27 + 1` for exact `f64` products.
+/// IEEE-754 binary64 half-ULP reciprocal `2^53`. Veltkamp-Dekker 27-bit splitting factor `2^27 + 1` for exact
+/// `f64` products.
 local VELTKAMP_SPLIT = 134217729.0;
 
 /// Half-ULP at `[0.5, 1.0)` (`2^-53`) for correctly rounded square root refinement.
@@ -52,6 +50,29 @@ local FMA_DIFF_LIMIT = 110;
 /// Exponent used to construct the sticky-bit magnitude `2^-112` in software FMA.
 local FMA_TINY_EXP = -112;
 
+/// Canonical IEEE-754 quiet NaN, positive infinity, and hoisted FMA binary-scaling powers.
+local F64_NAN = 0.0 / 0.0;
+
+local F64_INF = 1.0 / 0.0;
+
+local TWO_POW_64 = TWO_POW_16 * TWO_POW_16 * TWO_POW_16 * TWO_POW_16;
+
+local TWO_POW_256 = TWO_POW_64 * TWO_POW_64 * TWO_POW_64 * TWO_POW_64;
+
+local INV_TWO_POW_16 = 1.0 / TWO_POW_16;
+
+local INV_TWO_POW_64 = 1.0 / TWO_POW_64;
+
+local INV_TWO_POW_256 = 1.0 / TWO_POW_256;
+
+local FMA_STEP_256 = 256;
+
+local FMA_STEP_64 = 64;
+
+local FMA_STEP_16 = 16;
+
+local FMA_STEP_4 = 4;
+
 /// Returns the non-negative magnitude of integer [n].
 local abs_nonneg(n: int) -> int = if n < 0 then -n else n;
 
@@ -61,14 +82,14 @@ local gcd_pos(a: int, b: int) -> int = if b <= 0 then a else gcd_pos(b, a mod b)
 /// Clamps integer [x] to the closed interval `[lo..=hi]`.
 clamp(x: int, lo: int, hi: int) -> int = if x < lo then lo else if x > hi then hi else x;
 
-/// Clamps `f64` [x] to the closed interval `[lo..=hi]`.
-clamp(x: f64, lo: f64, hi: f64) -> f64 = if x < lo then lo else if x > hi then hi else x;
+/// Clamps `f64` [x] to `[lo..=hi]` with IEEE-754 NaN propagation and signed-zero ordering.
+clamp(x: f64, lo: f64, hi: f64) -> f64 = min_ieee(max_ieee(x, lo), hi);
 
 /// Returns `-1`, `0`, or `1` matching the sign of integer [x].
 sign(x: int) -> int = if x < 0 then -1 else if x > 0 then 1 else 0;
 
-/// Returns `-1.0`, `0.0`, or `1.0` matching the sign of `f64` [x].
-sign(x: f64) -> f64 = if x != x then x else if x < 0.0 then -1.0 else if x > 0.0 then 1.0 else 0.0;
+/// Returns `-1.0`, `1.0`, or [x] (`±0.0`/`NaN`) matching the sign of `f64` [x].
+sign(x: f64) -> f64 = if x != x then x else if x < 0.0 then -1.0 else if x > 0.0 then 1.0 else x;
 
 /// Returns `true` iff integer [n] is even.
 is_even(n: int) -> bool = n mod 2 == 0;
@@ -100,8 +121,12 @@ cube(x: int) -> int = x * x * x;
 /// Floors the midpoint `(a + b) / 2` of [a] and [b] toward `-inf` via Euclidean `div 2`.
 midpoint(a: int, b: int) -> int = a div 2 + b div 2 + (a mod 2 + b mod 2) div 2;
 
-/// Linearly interpolates from [a] (`t = 0.0`) to [b] (`t = 1.0`) at parameter [t].
-lerp(a: f64, b: f64, t: f64) -> f64 = a + (b - a) * t;
+/// Exact-endpoint, overflow-safe linear interpolation from [a] (`t = 0.0`) to [b] (`t = 1.0`).
+lerp(a: f64, b: f64, t: f64) -> f64 = if a != a || b != b || t != t { F64_NAN } else if a <= 0.0 && b >= 0.0
+  || a >= 0.0 && b <= 0.0 { t * b + (1.0 - t) * a } else if t == 1.0 { b } else {
+  x = a + t * (b - a);
+  if t > 1.0 == b > a then if b > x then b else x else if b < x then b else x
+};
 
 /// Returns the non-negative greatest common divisor of integers [a] and [b].
 gcd(a: int, b: int) -> int = gcd_pos(abs_nonneg(a), abs_nonneg(b));
@@ -117,8 +142,11 @@ pow_int(base: int, exp: int) -> int = if exp <= 0 { 1 } else if is_even(exp) {
   half * half
 } else { base * pow_int(base, exp - 1) };
 
+/// Tail-recursive factorial accumulator (`O(1)` stack).
+local fact_acc(n: int, acc: int) -> int = if n <= 1 then acc else fact_acc(n - 1, acc * n);
+
 /// Exact integer factorial of [n] (`1` for `n <= 1`).
-factorial(n: int) -> int = if n <= 1 then 1 else n * factorial(n - 1);
+factorial(n: int) -> int = fact_acc(n, 1);
 
 /// Saturating integer subtraction `max(a - b, 0)` of [a] and [b].
 sat_sub(a: int, b: int) -> int = if a > b then a - b else 0;
@@ -223,34 +251,29 @@ sqrt(x: f64) -> f64 = if x != x { x } else if x < 0.0 { 0.0 / 0.0 } else if x ==
 local fma_abs(x: f64) -> f64 = if x < 0.0 then -x else x;
 
 /// Scales finite [x] by `2^k` in logarithmic steps without intermediate overflow.
-local fma_scale(x: f64, k: int) -> f64 {
-  p16 = TWO_POW_16;
-  p64 = p16 * p16 * p16 * p16;
-  p256 = p64 * p64 * p64 * p64;
-  if k >= 256 { fma_scale(x * p256, k - 256) } else if k <= -256 {
-    fma_scale(x * (1.0 / p256), k + 256)
-  } else if k >= 64 { fma_scale(x * p64, k - 64) } else if k <= -64 {
-    fma_scale(x * (1.0 / p64), k + 64)
-  } else if k >= 16 { fma_scale(x * p16, k - 16) } else if k <= -16 {
-    fma_scale(x * (1.0 / p16), k + 16)
-  } else if k >= 4 { fma_scale(x * 16.0, k - 4) } else if k <= -4 { fma_scale(x * 0.0625, k + 4) } else if k
-    > 0 { fma_scale(x * 2.0, k - 1) } else if k < 0 { fma_scale(x * 0.5, k + 1) } else { x }
-}
+local fma_scale(x: f64, k: int) -> f64 = if k >= FMA_STEP_256 {
+  fma_scale(x * TWO_POW_256, k - FMA_STEP_256)
+} else if k <= -FMA_STEP_256 { fma_scale(x * INV_TWO_POW_256, k + FMA_STEP_256) } else if k >= FMA_STEP_64 {
+  fma_scale(x * TWO_POW_64, k - FMA_STEP_64)
+} else if k <= -FMA_STEP_64 { fma_scale(x * INV_TWO_POW_64, k + FMA_STEP_64) } else if k >= FMA_STEP_16 {
+  fma_scale(x * TWO_POW_16, k - FMA_STEP_16)
+} else if k <= -FMA_STEP_16 { fma_scale(x * INV_TWO_POW_16, k + FMA_STEP_16) } else if k >= FMA_STEP_4 {
+  fma_scale(x * 16.0, k - FMA_STEP_4)
+} else if k <= -FMA_STEP_4 { fma_scale(x * 0.0625, k + FMA_STEP_4) } else if k > 0 {
+  fma_scale(x * 2.0, k - 1)
+} else if k < 0 { fma_scale(x * 0.5, k + 1) } else { x };
 
 /// Normalizes non-zero finite [x] into `[1.0, 2.0)` returning `(mantissa, exponent)` offset by [e].
 local fma_norm(x: f64, e: int) -> (f64, int) {
   ax = fma_abs(x);
-  p16 = TWO_POW_16;
-  p64 = p16 * p16 * p16 * p16;
-  p256 = p64 * p64 * p64 * p64;
-  if ax >= p256 { fma_norm(x * (1.0 / p256), e + 256) } else if ax < 1.0 / p256 {
-    fma_norm(x * p256, e - 256)
-  } else if ax >= p64 { fma_norm(x * (1.0 / p64), e + 64) } else if ax < 1.0 / p64 {
-    fma_norm(x * p64, e - 64)
-  } else if ax >= p16 { fma_norm(x * (1.0 / p16), e + 16) } else if ax < 1.0 / p16 {
-    fma_norm(x * p16, e - 16)
-  } else if ax >= 16.0 { fma_norm(x * 0.0625, e + 4) } else if ax < 0.0625 {
-    fma_norm(x * 16.0, e - 4)
+  if ax >= TWO_POW_256 { fma_norm(x * INV_TWO_POW_256, e + FMA_STEP_256) } else if ax < INV_TWO_POW_256 {
+    fma_norm(x * TWO_POW_256, e - FMA_STEP_256)
+  } else if ax >= TWO_POW_64 { fma_norm(x * INV_TWO_POW_64, e + FMA_STEP_64) } else if ax < INV_TWO_POW_64 {
+    fma_norm(x * TWO_POW_64, e - FMA_STEP_64)
+  } else if ax >= TWO_POW_16 { fma_norm(x * INV_TWO_POW_16, e + FMA_STEP_16) } else if ax < INV_TWO_POW_16 {
+    fma_norm(x * TWO_POW_16, e - FMA_STEP_16)
+  } else if ax >= 16.0 { fma_norm(x * 0.0625, e + FMA_STEP_4) } else if ax < 0.0625 {
+    fma_norm(x * 16.0, e - FMA_STEP_4)
   } else if ax >= 2.0 { fma_norm(x * 0.5, e + 1) } else if ax < 1.0 { fma_norm(x * 2.0, e - 1) } else {
     (x, e)
   }
@@ -260,12 +283,10 @@ local fma_norm(x: f64, e: int) -> (f64, int) {
 local fma_round_odd(w: f64, r: f64) -> f64 = if r == 0.0 || w == 0.0 { w } else {
   wm, we = fma_norm(w, 0);
   am = fma_abs(wm);
-  half_u = 1.0 / TWO_POW_53;
-  ulp = 1.0 / TWO_POW_52;
-  if am + half_u != am { w } else {
-    adj = if r > 0.0 { if wm == -1.0 then wm + half_u else wm + ulp } else if wm == 1.0 { wm - half_u } else {
-      wm - ulp
-    };
+  if am + F64_HALF_ULP != am { w } else {
+    adj = if r > 0.0 { if wm == -1.0 then wm + F64_HALF_ULP else wm + F64_ULP } else if wm == 1.0 {
+      wm - F64_HALF_ULP
+    } else { wm - F64_ULP };
     fma_scale(adj, we)
   }
 };
@@ -274,15 +295,13 @@ local fma_round_odd(w: f64, r: f64) -> f64 = if r == 0.0 || w == 0.0 { w } else 
 local fma_finish_scaled(res_hi: f64, rem: f64, em: int) -> f64 = if res_hi == 0.0 { 0.0 } else {
   sm, se = fma_norm(res_hi, 0);
   ef = em + se;
-  if ef > F64_MAX_EXP { if res_hi < 0.0 then -1.0 / 0.0 else 1.0 / 0.0 } else if ef >= F64_MIN_NORMAL_EXP {
+  if ef > F64_MAX_EXP { if res_hi < 0.0 then -F64_INF else F64_INF } else if ef >= F64_MIN_NORMAL_EXP {
     fma_scale(res_hi, em)
   } else if ef < F64_MIN_SUBNORMAL_EXP { if res_hi < 0.0 then -0.0 else 0.0 } else {
     sub_in = if ef == F64_SUBNORMAL_BOUNDARY_EXP {
       am = fma_abs(sm);
-      half_u = 1.0 / TWO_POW_53;
-      ulp = 1.0 / TWO_POW_52;
-      if rem != 0.0 && am + half_u != am {
-        adj = if rem > 0.0 then sm + ulp else sm - ulp;
+      if rem != 0.0 && am + F64_HALF_ULP != am {
+        adj = if rem > 0.0 then sm + F64_ULP else sm - F64_ULP;
         fma_scale(adj, F64_MIN_NORMAL_EXP)
       } else { fma_scale(sm, F64_MIN_NORMAL_EXP) }
     } else { fma_scale(fma_round_odd(res_hi, rem), F64_MIN_NORMAL_EXP - se) };

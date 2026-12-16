@@ -1,0 +1,56 @@
+//! 4-way differential parity driver exercising all 8 audited `zed/prelude/**` modules (`PortCaps = []`).
+//!
+//! Must produce the exact same integer checksum across `--interp`, `--opt off`, `--opt release`, and stripped
+//! AOT ELF (`< 1 MB`, `0` compiler symbols, `0` RPATH, `0` DWARF).
+
+local mat_at(m: [[f64]], r: int, c: int) -> f64 {
+  row: [f64] = m[r] else #outOfBounds -> [];
+  row[c] else #outOfBounds -> 0.0
+}
+
+local check_core() -> int {
+  n0 = CursorNode(kind: "root", name: "n0", summary: "", parent: 0, children: []);
+  match cursor_parent(Cursor(nodes: [n0], pos: 0)) { #atRoot -> 11, _ -> 0 }
+}
+
+local check_text() -> int {
+  s1 = int_to_dec(-9223372036854775807 - 1);
+  s2 = sanitize("<a>&\"b\"'c'");
+  (if s1 == "-9223372036854775808" then 17 else 0)
+    + (if s2 == "&lt;a&gt;&amp;&quot;b&quot;&#39;c&#39;" then 19 else 0)
+}
+
+local check_codecs() -> int {
+  e = codec_rebase_bad_encoding(codec_bad_encoding(5, "utf8", "eof"), 40);
+  a = if codec_error_pos(e) == 45 then 23 else 0;
+  b = if bin_zigzag_decode(bin_zigzag_encode(-12345)) == -12345 then 29 else 0;
+  c = if codec_class_meet(#canonicalCodec, #lossyCodec) == #lossyCodec then 31 else 0;
+  a + b + c
+}
+
+local check_math_and_algebras() -> int {
+  m1 = if lerp(1.0e308, -1.0e308, 0.5) == 0.0 then 37 else 0;
+  m2 = if factorial(10) == 3628800 then 41 else 0;
+  m3 = if isqrt(1000000000000) == 1000000 then 43 else 0;
+  iz = inv(complex(1.0e-200, 1.0e-200));
+  m4 = if fabs(iz.c_re - 5.0e199) < 1.0e186 then 47 else 0;
+  lg = clog(complex(1.0e300, 1.0e300));
+  m5 = if fabs(lg.c_re - 691.1221014884937) < 1.0e-11 then 53 else 0;
+  m1 + m2 + m3 + m4 + m5
+}
+
+local check_linalg() -> int {
+  a = [[4.0, 1.0, 0.0], [1.0, 4.0, 1.0], [0.0, 1.0, 4.0]];
+  l1 = match inv(a) {
+    #singularMatrix -> 0,
+    #dimensionMismatch -> 0,
+    ai -> match matmul(a, ai) {
+      #dimensionMismatch -> 0,
+      p -> if fabs(mat_at(p, 0, 0) - 1.0) < 1.0e-12 && fabs(mat_at(p, 1, 2)) < 1.0e-12 then 59 else 0,
+    },
+  };
+  l2 = if fabs(norm2([3.0e200, 4.0e200]) - 5.0e200) < 1.0e186 then 61 else 0;
+  l1 + l2
+}
+
+main() -> int = check_core() + check_text() + check_codecs() + check_math_and_algebras() + check_linalg();

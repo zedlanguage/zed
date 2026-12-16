@@ -29,6 +29,12 @@ local alg_oi(lo: QuatInt, hi: QuatInt) -> OctInt = OctInt(o_lo: lo, o_hi: hi);
 
 local alg_of(lo: QuatF64, hi: QuatF64) -> OctF64 = OctF64(o_lo: lo, o_hi: hi);
 
+local ALG_INF = 1.0 / 0.0;
+
+local ALG_NAN = 0.0 / 0.0;
+
+local alg_is_neg(x: f64) -> bool = x < 0.0 || x == 0.0 && 1.0 / x < 0.0;
+
 local alg_scale2(v: f64, k: int) -> f64 {
   if k == 0 { v } else if k >= 24 { alg_scale2(v * 16777216.0, k - 24) } else if k < -1022 {
     alg_scale2(v, k + 1022) * 2.2250738585072014e-308
@@ -46,11 +52,11 @@ local alg_exp_p(x: f64) -> f64 {
 }
 
 local alg_exp_r(x: f64, k: int) -> f64 {
-  if x > 11.090354888959125 { alg_exp_r(x - 11.090354888959125, k + 16) } else if x < -11.090354888959125 {
-    alg_exp_r(x + 11.090354888959125, k - 16)
-  } else if x > 0.34657359027997264 { alg_exp_r(x - 0.6931471805599453, k + 1) } else if x
-    < -0.34657359027997264 { alg_exp_r(x + 0.6931471805599453, k - 1) } else {
-    alg_scale2(1.0 + x * alg_exp_p(x), k)
+  ax = fabs(x);
+  if ax <= 0.34657359027997264 { alg_scale2(1.0 + x * alg_exp_p(x), k) } else {
+    m, n = if ax > 11.090354888959125 then (16.0, 16) else (1.0, 1);
+    s = if x < 0.0 then -m else m;
+    alg_exp_r(x - s * 0.6931471803691238 - s * 1.9082149292705877e-10, k + (if x < 0.0 then -n else n))
   }
 }
 
@@ -70,11 +76,8 @@ local alg_ln_r(m: f64, k: f64) -> f64 {
 
 local alg_tau_s(ax: f64, s: f64) -> f64 = if s <= ax * 0.5 then alg_tau_s(ax, s * 2.0) else s;
 
-local alg_tau_r(ax: f64, s: f64, t: f64) -> f64 {
-  if ax < t { ax } else if s < t || ax >= s && ax - s == ax { 0.0 } else {
-    alg_tau_r(if ax >= s then ax - s else ax, s * 0.5, t)
-  }
-}
+local alg_tau_r(ax: f64, s: f64, t: f64) -> f64 = if ax < t then ax else if s < t
+  || ax >= s && ax - s == ax then 0.0 else alg_tau_r(if ax >= s then ax - s else ax, s * 0.5, t);
 
 local alg_sin_p(r: f64) -> f64 {
   q = r * r;
@@ -118,66 +121,52 @@ local alg_atan_u(u: f64) -> f64 {
   4.0 * v * (1.0 + q * (-0.3333333333333333 + q * (0.2 + q * (-0.14285714285714285 + q * h))))
 }
 
-local alg_atan(x: f64) -> f64 = if fabs(x) > 1.0 {
-  (if x < 0.0 then -1.5707963267948966 else 1.5707963267948966) - alg_atan_u(1.0 / x)
-} else { alg_atan_u(x) };
+local alg_atan(x: f64) -> f64 = if fabs(x) <= 1.0 then alg_atan_u(x) else (if x
+  < 0.0 then -1.5707963267948966 else 1.5707963267948966)
+  - alg_atan_u(1.0 / x);
 
 local alg_atan2(y: f64, x: f64) -> f64 {
-  pi = 3.141592653589793;
-  inf = 1.0 / 0.0;
-  ny = y < 0.0 || y == 0.0 && 1.0 / y < 0.0;
-  if x != x || y != y { 0.0 / 0.0 } else if y == inf || y == -inf {
-    (if y > 0.0 then 1.0 else -1.0)
-      * (if x == inf then 0.7853981633974483 else if x == -inf then 2.356194490192345 else 1.5707963267948966)
-  } else if x == inf { if ny then -0.0 else 0.0 } else if x == -inf { if ny then -pi else pi } else if x
-    > 0.0 { alg_atan(y / x) } else if x < 0.0 { alg_atan(y / x) + (if ny then -pi else pi) } else if y > 0.0 {
-    1.5707963267948966
-  } else if y < 0.0 { -1.5707963267948966 } else if x == 0.0 && 1.0 / x < 0.0 {
-    if ny then -pi else pi
-  } else { if ny then -0.0 else 0.0 }
+  pi, hp, ny = (3.141592653589793, 1.5707963267948966, alg_is_neg(y));
+  if x != x || y != y then ALG_NAN else if y == ALG_INF || y == -ALG_INF then (if y > 0.0 then 1.0 else -1.0)
+    * (if x == ALG_INF then 0.7853981633974483 else if x == -ALG_INF then 2.356194490192345 else hp) else if x
+    == ALG_INF then if ny then -0.0 else 0.0 else if x == -ALG_INF then if ny then -pi else pi else if x
+    > 0.0 then alg_atan(y / x) else if x < 0.0 then alg_atan(y / x) + (if ny then -pi else pi) else if y
+    > 0.0 then hp else if y < 0.0 then -hp else if alg_is_neg(
+    x,
+  ) then if ny then -pi else pi else if ny then -0.0 else 0.0
 }
 
 local alg_i(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
 
 local alg_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
 
-local alg_ilog2(n: int, a: int) -> int = if n < 2 then a else alg_ilog2(n div 2, a + 1);
+local alg_ilog2(n: int, a: int[0..]) -> int[0..] = if n < 2 then a else alg_ilog2(n div 2, a + 1);
 
-local alg_ilog(b: int, n: int, a: int) -> int = if n < b then a else alg_ilog(
-  b,
-  n div b else #divByZero -> 0,
-  a + 1,
-);
-
-local alg_pow2(k: int) -> int = if k <= 0 then 1 else 2 * alg_pow2(k - 1);
+local alg_ilog(b: int, n: int, a: int) -> int {
+  if n < b then a else alg_ilog(b, n div b else #divByZero -> 0, a + 1)
+}
 
 local alg_isqrt_newton(n: int, x: int) -> int {
   nx = (x + (n div x else #divByZero -> 0)) div 2;
   if nx >= x then x else alg_isqrt_newton(n, nx)
 }
 
-local alg_ipow_gt(a: int, b: int, e: int, lim: int) -> bool {
-  if e <= 0 { a > lim } else {
-    lb = lim div b else #divByZero -> 0;
-    o = e mod 2 == 1;
-    if o && a > lb { true } else if o && e == 1 { false } else if b > lb { true } else {
-      alg_ipow_gt(if o then a * b else a, b * b, e div 2, lim)
-    }
-  }
-}
+local alg_ipow_gt(a: int, b: int, e: int, lim: int) -> bool = if e <= 0 { a > lim } else {
+  lb, o = (lim div b else #divByZero -> 0, e mod 2 == 1);
+  if o && a > lb || !(o && e == 1) && b > lb then true else if o && e == 1 then false else alg_ipow_gt(
+    if o then a * b else a,
+    b * b,
+    e div 2,
+    lim,
+  )
+};
 
-local alg_ir_hi(k: int, n: int, hi: int) -> int = if alg_ipow_gt(1, hi, k, n) then hi else alg_ir_hi(
-  k,
-  n,
-  hi * 2,
-);
+local alg_rh(k: int, n: int, h: int) -> int = if alg_ipow_gt(1, h, k, n) then h else alg_rh(k, n, h * 2);
 
-local alg_ir_bs(k: int, n: int, lo: int, hi: int) -> int {
-  if lo + 1 >= hi { lo } else {
-    mid = lo + (hi - lo) div 2;
-    if alg_ipow_gt(1, mid, k, n) then alg_ir_bs(k, n, lo, mid) else alg_ir_bs(k, n, mid, hi)
-  }
-}
+local alg_ir_bs(k: int, n: int, lo: int, hi: int) -> int = if lo + 1 >= hi { lo } else {
+  mid = lo + (hi - lo) div 2;
+  if alg_ipow_gt(1, mid, k, n) then alg_ir_bs(k, n, lo, mid) else alg_ir_bs(k, n, mid, hi)
+};
 
 /// Constructs a [`ComplexInt`] or [`ComplexF64`] from real [r] and imaginary [i] parts.
 complex(r: int, i: int) -> ComplexInt = ComplexInt(c_re: r, c_im: i);
@@ -195,22 +184,26 @@ quat(r: int, imVec: [int]) -> QuatInt = quat4(r, alg_i(imVec, 0), alg_i(imVec, 1
 quat(r: f64, imVec: [f64]) -> QuatF64 = quat4(r, alg_f(imVec, 0), alg_f(imVec, 1), alg_f(imVec, 2));
 
 /// Constructs an [`OctInt`] or [`OctF64`] from eight basis coordinates.
-oct8(e0: int, e1: int, e2: int, e3: int, e4: int, e5: int, e6: int, e7: int) -> OctInt {
-  alg_oi(quat4(e0, e1, e2, e3), quat4(e4, e5, e6, e7))
-}
+oct8(e0: int, e1: int, e2: int, e3: int, e4: int, e5: int, e6: int, e7: int) -> OctInt = alg_oi(
+  quat4(e0, e1, e2, e3),
+  quat4(e4, e5, e6, e7),
+);
 
-oct8(e0: f64, e1: f64, e2: f64, e3: f64, e4: f64, e5: f64, e6: f64, e7: f64) -> OctF64 {
-  alg_of(quat4(e0, e1, e2, e3), quat4(e4, e5, e6, e7))
-}
+oct8(e0: f64, e1: f64, e2: f64, e3: f64, e4: f64, e5: f64, e6: f64, e7: f64) -> OctF64 = alg_of(
+  quat4(e0, e1, e2, e3),
+  quat4(e4, e5, e6, e7),
+);
 
 /// Constructs an [`OctInt`] or [`OctF64`] from scalar [r] and 7-element imaginary vector [imVec].
-oct(r: int, imVec: [int]) -> OctInt {
-  alg_oi(quat(r, imVec), quat4(alg_i(imVec, 3), alg_i(imVec, 4), alg_i(imVec, 5), alg_i(imVec, 6)))
-}
+oct(r: int, v: [int]) -> OctInt = alg_oi(
+  quat(r, v),
+  quat4(alg_i(v, 3), alg_i(v, 4), alg_i(v, 5), alg_i(v, 6)),
+);
 
-oct(r: f64, imVec: [f64]) -> OctF64 {
-  alg_of(quat(r, imVec), quat4(alg_f(imVec, 3), alg_f(imVec, 4), alg_f(imVec, 5), alg_f(imVec, 6)))
-}
+oct(r: f64, v: [f64]) -> OctF64 = alg_of(
+  quat(r, v),
+  quat4(alg_f(v, 3), alg_f(v, 4), alg_f(v, 5), alg_f(v, 6)),
+);
 
 /// Returns the real part of a division-algebra value.
 re(z: ComplexInt) -> int = z.c_re;
@@ -234,9 +227,15 @@ im(q: QuatInt) -> [int] = [q.q_lo.c_im, q.q_hi.c_re, q.q_hi.c_im];
 
 im(q: QuatF64) -> [f64] = [q.q_lo.c_im, q.q_hi.c_re, q.q_hi.c_im];
 
-im(o: OctInt) -> [int] = im(o.o_lo).concat([o.o_hi.q_lo.c_re]).concat(im(o.o_hi));
+im(o: OctInt) -> [int] {
+  a, b = (o.o_lo, o.o_hi);
+  [a.q_lo.c_im, a.q_hi.c_re, a.q_hi.c_im, b.q_lo.c_re, b.q_lo.c_im, b.q_hi.c_re, b.q_hi.c_im]
+}
 
-im(o: OctF64) -> [f64] = im(o.o_lo).concat([o.o_hi.q_lo.c_re]).concat(im(o.o_hi));
+im(o: OctF64) -> [f64] {
+  a, b = (o.o_lo, o.o_hi);
+  [a.q_lo.c_im, a.q_hi.c_re, a.q_hi.c_im, b.q_lo.c_re, b.q_lo.c_im, b.q_hi.c_re, b.q_hi.c_im]
+}
 
 /// Exact structural equality for integer division-algebra values.
 alg_eq(x: ComplexInt, y: ComplexInt) -> bool = x.c_re == y.c_re && x.c_im == y.c_im;
@@ -322,31 +321,23 @@ alg_mul(x: ComplexF64, y: ComplexF64) -> ComplexF64 {
 }
 
 alg_mul(p: QuatInt, q: QuatInt) -> QuatInt {
-  alg_qi(
-    alg_sub(alg_mul(p.q_lo, q.q_lo), alg_mul(conj(q.q_hi), p.q_hi)),
-    alg_add(alg_mul(q.q_hi, p.q_lo), alg_mul(p.q_hi, conj(q.q_lo))),
-  )
+  a, b, c, d = (p.q_lo, p.q_hi, q.q_lo, q.q_hi);
+  alg_qi(alg_sub(alg_mul(a, c), alg_mul(conj(d), b)), alg_add(alg_mul(d, a), alg_mul(b, conj(c))))
 }
 
 alg_mul(p: QuatF64, q: QuatF64) -> QuatF64 {
-  alg_qf(
-    alg_sub(alg_mul(p.q_lo, q.q_lo), alg_mul(conj(q.q_hi), p.q_hi)),
-    alg_add(alg_mul(q.q_hi, p.q_lo), alg_mul(p.q_hi, conj(q.q_lo))),
-  )
+  a, b, c, d = (p.q_lo, p.q_hi, q.q_lo, q.q_hi);
+  alg_qf(alg_sub(alg_mul(a, c), alg_mul(conj(d), b)), alg_add(alg_mul(d, a), alg_mul(b, conj(c))))
 }
 
 alg_mul(p: OctInt, q: OctInt) -> OctInt {
-  alg_oi(
-    alg_sub(alg_mul(p.o_lo, q.o_lo), alg_mul(conj(q.o_hi), p.o_hi)),
-    alg_add(alg_mul(q.o_hi, p.o_lo), alg_mul(p.o_hi, conj(q.o_lo))),
-  )
+  a, b, c, d = (p.o_lo, p.o_hi, q.o_lo, q.o_hi);
+  alg_oi(alg_sub(alg_mul(a, c), alg_mul(conj(d), b)), alg_add(alg_mul(d, a), alg_mul(b, conj(c))))
 }
 
 alg_mul(p: OctF64, q: OctF64) -> OctF64 {
-  alg_of(
-    alg_sub(alg_mul(p.o_lo, q.o_lo), alg_mul(conj(q.o_hi), p.o_hi)),
-    alg_add(alg_mul(q.o_hi, p.o_lo), alg_mul(p.o_hi, conj(q.o_lo))),
-  )
+  a, b, c, d = (p.o_lo, p.o_hi, q.o_lo, q.o_hi);
+  alg_of(alg_sub(alg_mul(a, c), alg_mul(conj(d), b)), alg_add(alg_mul(d, a), alg_mul(b, conj(c))))
 }
 
 /// Multiplicative squared norm `normSq(x*y) == normSq(x) * normSq(y)`.
@@ -366,15 +357,12 @@ normSq(o: OctInt) -> int = normSq(o.o_lo) + normSq(o.o_hi);
 
 normSq(o: OctF64) -> f64 = normSq(o.o_lo) + normSq(o.o_hi);
 
-local alg_rcp(r: f64) -> f64 = if r > 0.0 && 1.0 / r < 1.0 / 0.0 then 1.0 / r else 0.0;
+local alg_rcp(r: f64) -> f64 = if r > 0.0 && 1.0 / r < ALG_INF then 1.0 / r else 0.0;
 
 /// Overflow/underflow-safe multiplicative inverse across all four division algebras.
 inv(x: f64) -> f64 = 1.0 / x;
 
-inv(z: ComplexF64) -> ComplexF64 {
-  s = alg_rcp(alg_abs(z));
-  if s > 0.0 then alg_scale(alg_scale(conj(z), s), s) else alg_scale(conj(z), 1.0 / normSq(z))
-}
+inv(z: ComplexF64) -> ComplexF64 = alg_div(complex(1.0, 0.0), z);
 
 inv(q: QuatF64) -> QuatF64 {
   s = alg_rcp(alg_abs(q));
@@ -387,8 +375,14 @@ inv(o: OctF64) -> OctF64 {
 }
 
 alg_div(x: ComplexF64, y: ComplexF64) -> ComplexF64 {
-  s = alg_rcp(alg_abs(y));
-  if s > 0.0 then alg_mul(alg_scale(x, s), alg_scale(conj(y), s)) else alg_mul(x, inv(y))
+  m = if fabs(y.c_re) >= fabs(y.c_im) then fabs(y.c_re) else fabs(y.c_im);
+  if m > 0.0 && m < ALG_INF {
+    u, v = (y.c_re / m, y.c_im / m);
+    d = (u * u + v * v) * m;
+    complex((x.c_re * u + x.c_im * v) / d, (x.c_im * u - x.c_re * v) / d)
+  } else if m == ALG_INF && x.c_re == 1.0 && x.c_im == 0.0 {
+    complex(if alg_is_neg(y.c_re) then -0.0 else 0.0, if alg_is_neg(-y.c_im) then -0.0 else 0.0)
+  } else { alg_mul(x, alg_scale(conj(y), 1.0 / normSq(y))) }
 }
 
 /// Norm magnitude `|x|` on `f64` and floating division algebras.
@@ -401,44 +395,34 @@ alg_abs(q: QuatF64) -> f64 = hypot(hypot(q.q_lo.c_re, q.q_lo.c_im), hypot(q.q_hi
 alg_abs(o: OctF64) -> f64 = hypot(alg_abs(o.o_lo), alg_abs(o.o_hi));
 
 /// Power-associative integer exponentiation `z^n` on [`ComplexInt`], [`QuatInt`], and [`OctInt`].
-alg_pow(z: ComplexInt, n: int) -> ComplexInt {
-  if n <= 0 { complex(1, 0) } else if n mod 2 == 0 {
-    h = alg_pow(z, n div 2);
-    alg_mul(h, h)
-  } else { alg_mul(z, alg_pow(z, n - 1)) }
-}
+alg_pow(z: ComplexInt, n: int) -> ComplexInt = if n <= 0 { complex(1, 0) } else if n mod 2 == 0 {
+  h = alg_pow(z, n div 2);
+  alg_mul(h, h)
+} else { alg_mul(z, alg_pow(z, n - 1)) };
 
-alg_pow(q: QuatInt, n: int) -> QuatInt {
-  if n <= 0 { quat4(1, 0, 0, 0) } else if n mod 2 == 0 {
-    h = alg_pow(q, n div 2);
-    alg_mul(h, h)
-  } else { alg_mul(q, alg_pow(q, n - 1)) }
-}
+alg_pow(q: QuatInt, n: int) -> QuatInt = if n <= 0 { quat4(1, 0, 0, 0) } else if n mod 2 == 0 {
+  h = alg_pow(q, n div 2);
+  alg_mul(h, h)
+} else { alg_mul(q, alg_pow(q, n - 1)) };
 
-alg_pow(o: OctInt, n: int) -> OctInt {
-  if n <= 0 { oct8(1, 0, 0, 0, 0, 0, 0, 0) } else if n mod 2 == 0 {
-    h = alg_pow(o, n div 2);
-    alg_mul(h, h)
-  } else { alg_mul(o, alg_pow(o, n - 1)) }
-}
+alg_pow(o: OctInt, n: int) -> OctInt = if n <= 0 { oct8(1, 0, 0, 0, 0, 0, 0, 0) } else if n mod 2 == 0 {
+  h = alg_pow(o, n div 2);
+  alg_mul(h, h)
+} else { alg_mul(o, alg_pow(o, n - 1)) };
 
 /// Overflow-safe Euclidean hypotenuse `sqrt(x^2 + y^2)`.
-hypot(x: f64, y: f64) -> f64 {
-  inf = 1.0 / 0.0;
-  if x == inf || x == -inf || y == inf || y == -inf { inf } else if x != x || y != y { 0.0 / 0.0 } else {
-    m = if fabs(x) >= fabs(y) then fabs(x) else fabs(y);
-    if m == 0.0 then 0.0 else m * sqrt(x / m * (x / m) + y / m * (y / m))
-  }
-}
+hypot(x: f64, y: f64) -> f64 = if x == ALG_INF || x == -ALG_INF || y == ALG_INF || y == -ALG_INF {
+  ALG_INF
+} else if x != x || y != y { ALG_NAN } else {
+  m = if fabs(x) >= fabs(y) then fabs(x) else fabs(y);
+  if m == 0.0 then 0.0 else m * sqrt(x / m * (x / m) + y / m * (y / m))
+};
 
 /// Cancellation-safe `exp(x) - 1` and `ln(1 + x)`.
 expm1(x: f64) -> f64 = if x != x then x else if fabs(x) < 0.5 then x * alg_exp_p(x) else exp(x) - 1.0;
 
-log1p(x: f64) -> f64 {
-  if x != x { x } else if x < -1.0 { 0.0 / 0.0 } else if x == -1.0 { -1.0 / 0.0 } else if fabs(x) < 0.35 {
-    alg_atanh_p(x / (2.0 + x))
-  } else { log(1.0 + x) }
-}
+log1p(x: f64) -> f64 = if x != x then x else if x < -1.0 then ALG_NAN else if x
+  == -1.0 then -ALG_INF else if fabs(x) < 0.35 then alg_atanh_p(x / (2.0 + x)) else log(1.0 + x);
 
 /// Real elementary functions `sin`, `cos`, `tan`, `exp`, and `log`.
 sin(x: f64) -> f64 = alg_trig_cw(x, 0.0);
@@ -447,52 +431,61 @@ cos(x: f64) -> f64 = alg_trig_cw(x, 1.0);
 
 tan(x: f64) -> f64 = if x == 0.0 then x else sin(x) / cos(x);
 
-exp(x: f64) -> f64 = if x != x then x else if x > 709.782712893384 then 1.0 / 0.0 else if x
+exp(x: f64) -> f64 = if x != x then x else if x > 709.782712893384 then ALG_INF else if x
   < -745.1332191019412 then 0.0 else alg_exp_r(x, 0);
 
-log(x: f64) -> f64 = if x != x || x == 1.0 / 0.0 then x else if x < 0.0 then 0.0 / 0.0 else if x
-  == 0.0 then -1.0 / 0.0 else alg_ln_r(x, 0.0);
+log(x: f64) -> f64 = if x != x || x == ALG_INF then x else if x < 0.0 then ALG_NAN else if x
+  == 0.0 then -ALG_INF else alg_ln_r(x, 0.0);
 
 /// C99 principal-branch complex square root, exponential, logarithm, and power.
 csqrt(z: ComplexF64) -> ComplexF64 {
   a: f64 = z.c_re;
   b: f64 = z.c_im;
-  inf = 1.0 / 0.0;
-  if b == inf || b == -inf { complex(inf, b) } else if a != a || b != b {
-    complex(0.0 / 0.0, 0.0 / 0.0)
-  } else if a == inf { complex(inf, if b < 0.0 || b == 0.0 && 1.0 / b < 0.0 then -0.0 else 0.0) } else if a
-    == -inf { complex(0.0, if b < 0.0 || b == 0.0 && 1.0 / b < 0.0 then -inf else inf) } else {
-    r = hypot(a, b);
-    u = sqrt(r * 0.5 + fabs(a) * 0.5);
-    if r == 0.0 { complex(0.0, b) } else if a >= 0.0 { complex(u, b * 0.5 / u) } else {
-      complex(fabs(b) * 0.5 / u, if b < 0.0 || b == 0.0 && 1.0 / b < 0.0 then -u else u)
-    }
+  if b == ALG_INF || b == -ALG_INF { complex(ALG_INF, if alg_is_neg(b) then -ALG_INF else ALG_INF) } else if a
+    == ALG_INF { complex(ALG_INF, if b != b then ALG_NAN else if alg_is_neg(b) then -0.0 else 0.0) } else if a
+    == -ALG_INF {
+    complex(if b != b then ALG_NAN else 0.0, if alg_is_neg(b) then -ALG_INF else ALG_INF)
+  } else if a != a || b != b { complex(ALG_NAN, ALG_NAN) } else {
+    mx = if fabs(a) >= fabs(b) then fabs(a) else fabs(b);
+    sc = if mx > 1.0e150 then 0.25 else if mx > 0.0 && mx < 1.0e-150 then 18014398509481984.0 else 1.0;
+    us = if sc < 1.0 then 2.0 else if sc > 1.0 then 7.450580596923828e-9 else 1.0;
+    r = hypot(a * sc, b * sc);
+    u = sqrt(r * 0.5 + fabs(a * sc) * 0.5);
+    v = b * sc * 0.5 / u * us;
+    w: f64 = (if alg_is_neg(b) then -u else u) * us;
+    if r == 0.0 then complex(0.0, if alg_is_neg(b) then -0.0 else 0.0) else if a >= 0.0 then complex(
+      u * us,
+      v,
+    ) else complex(fabs(v), w)
   }
 }
 
 cexp(z: ComplexF64) -> ComplexF64 {
   ea = exp(z.c_re);
-  if z.c_im == 0.0 { complex(ea, z.c_im) } else if ea == 0.0 { complex(0.0, 0.0) } else {
-    complex(ea * cos(z.c_im), ea * sin(z.c_im))
-  }
+  if z.c_im == 0.0 { complex(ea, z.c_im) } else if ea == 0.0 && z.c_im - z.c_im == 0.0 {
+    complex(0.0 * cos(z.c_im), 0.0 * sin(z.c_im))
+  } else if ea == 0.0 { complex(0.0, 0.0) } else { complex(ea * cos(z.c_im), ea * sin(z.c_im)) }
 }
 
-clog(z: ComplexF64) -> ComplexF64 = complex(log(hypot(z.c_re, z.c_im)), alg_atan2(z.c_im, z.c_re));
+clog(z: ComplexF64) -> ComplexF64 {
+  ax, ay = (fabs(z.c_re), fabs(z.c_im));
+  mx, mn = if ax >= ay then (ax, ay) else (ay, ax);
+  rp = if mx > 1.0e154 || mx > 0.0 && mx < 1.0e-154 then log(mx) + 0.5 * log1p(mn / mx * (mn / mx)) else if mx
+    > 0.7
+    && mx < 1.4 then 0.5 * log1p((mx - 1.0) * (mx + 1.0) + mn * mn) else log(hypot(z.c_re, z.c_im));
+  complex(rp, alg_atan2(z.c_im, z.c_re))
+}
 
 cpow(z: ComplexF64, w: ComplexF64) -> ComplexF64 {
   if z.c_re != 0.0 || z.c_im != 0.0 { cexp(alg_mul(w, clog(z))) } else if w.c_re == 0.0 && w.c_im == 0.0 {
     complex(1.0, 0.0)
-  } else if w.c_re > 0.0 && w.c_im - w.c_im == 0.0 { complex(0.0, 0.0) } else {
-    complex(0.0 / 0.0, 0.0 / 0.0)
-  }
+  } else if w.c_re > 0.0 && w.c_im - w.c_im == 0.0 { complex(0.0, 0.0) } else { complex(ALG_NAN, ALG_NAN) }
 }
 
 /// Exact flooring integer square root, `k`-th root, base-2 log, and base-`b` log.
-isqrt(n: int[0..]) -> int = if n <= 1 then n else alg_isqrt_newton(n, alg_pow2(alg_ilog2(n, 0) div 2 + 1));
+isqrt(n: int[0..]) -> int = if n <= 1 then n else alg_isqrt_newton(n, shl(1, alg_ilog2(n, 0) div 2 + 1));
 
-iroot(k: int[1..], n: int[0..]) -> int {
-  if n <= 1 || k == 1 then n else alg_ir_bs(k, n, 1, alg_ir_hi(k, n, 2))
-}
+iroot(k: int[1..], n: int[0..]) -> int = if n <= 1 || k == 1 then n else alg_ir_bs(k, n, 1, alg_rh(k, n, 2));
 
 ilog2(n: int[1..]) -> int = alg_ilog2(n, 0);
 

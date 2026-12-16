@@ -1,0 +1,91 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmarks for audited `zed/prelude/**` kernels (`PortCaps = []`).
+//!
+//! Covers `O(1)` (`bench_o1_*`, `ExpectZero`), `O(log n)` (`bench_ologn_zero_*`, `ExpectZero`), linear
+//! zero-alloc math/algebras (`bench_zero_*`, `ExpectZero`), and linear allocating workloads (`bench_alloc_*`,
+//! `MustAllocate`), with `test_*` functional predicates.
+
+local math_scalar_step(i: int, lim: int, acc: f64) -> f64 {
+  if i >= lim { acc } else {
+    t = 0.25 + (if i mod 2 == 0 then 0.1 else 0.2);
+    x = lerp(1.0, 9.0, t);
+    c = clamp(x, 0.0, 10.0);
+    math_scalar_step(i + 1, lim, acc + hypot(c, 0.5) + sign(c))
+  }
+}
+
+local csqrt_step(i: int, lim: int, acc: f64) -> f64 {
+  if i >= lim { acc } else {
+    c = if i mod 2 == 0 then 4.0 else 9.0;
+    z = csqrt(complex(c, 0.5));
+    csqrt_step(i + 1, lim, acc + z.c_re)
+  }
+}
+
+local build_vec(i: int, n: int, acc: [f64]) -> [f64] {
+  if i >= n then acc else build_vec(i + 1, n, acc.push(if i mod 2 == 0 then 1.5 else 2.5))
+}
+
+local build_chain(i: int, n: int, acc: [CursorNode]) -> [CursorNode] {
+  if i >= n { acc } else {
+    nd = CursorNode(kind: "n", name: "n", summary: "", parent: if i == 0 then -1 else i - 1, children: []);
+    build_chain(i + 1, n, acc.push(nd))
+  }
+}
+
+local walk_parents(c: Cursor, steps: int) -> int {
+  match cursor_parent(c) { #atRoot -> steps, p -> walk_parents(p, steps + 1) }
+}
+
+local zigzag_sum(i: int, n: int, acc: int) -> int {
+  if i >= n { acc } else {
+    v = if i mod 2 == 0 then i else -i;
+    zigzag_sum(i + 1, n, acc + bin_zigzag_decode(bin_zigzag_encode(v)))
+  }
+}
+
+/// `O(1)` constant-time prelude math + complex check (`ExpectZero`, `<= 1.5x`).
+bench_o1_math_lerp_clamp(n: int[0..=65536]) -> int {
+  v = lerp(1.0, 5.0, 0.5) + clamp(3.0, 0.0, 4.0) + sign(-2.0);
+  if v > 0.0 && n >= 0 then 1 else 0
+}
+
+/// `O(log n)` exact integer square root via `shl` seed (`ExpectZero`, `<= 2.0x`).
+bench_ologn_zero_isqrt(n: int[0..=65536]) -> int = isqrt(n);
+
+/// Linear zero-alloc prelude scalar math kernel (`ExpectZero`, `< 10.5x`).
+bench_zero_math_scalar_loop(n: int[0..=65536]) -> int {
+  s = math_scalar_step(0, n, 0.0);
+  if s >= 0.0 then n else 0
+}
+
+/// Linear allocating prelude complex `csqrt` kernel (`MustAllocate`, `< 10.5x`).
+bench_alloc_algebras_csqrt_loop(n: int[0..=65536]) -> int {
+  s = csqrt_step(0, n, 0.0);
+  if s >= 0.0 then n else 0
+}
+
+/// Linear zero-alloc binary zigzag codec round-trip (`ExpectZero`, `< 10.5x`).
+bench_zero_codec_zigzag(n: int[0..=65536]) -> int = zigzag_sum(0, n, 0);
+
+/// Linear allocating prelude `dot` + `norm2` kernel (`MustAllocate`, `< 10.5x`).
+bench_alloc_linalg_dot_norm2(n: int[0..=65536]) -> int {
+  v = build_vec(0, n, []);
+  d = match dot(v, v) { #dimensionMismatch -> 0.0, r -> r };
+  nm = norm2(v);
+  if d >= 0.0 && nm >= 0.0 then v.len else 0
+}
+
+/// Linear allocating prelude `Cursor` + `cursor_parent` walk (`MustAllocate`, `< 10.5x`).
+bench_alloc_core_cursor_walk(n: int[0..=65536]) -> int {
+  if n <= 0 { 0 } else { walk_parents(Cursor(nodes: build_chain(0, n, []), pos: n - 1), 0) }
+}
+
+test_prelude_pmu_kernels() -> bool {
+  bench_o1_math_lerp_clamp(16) == 1
+    && bench_ologn_zero_isqrt(16) == 4
+    && bench_zero_math_scalar_loop(16) == 16
+    && bench_alloc_algebras_csqrt_loop(16) == 16
+    && bench_zero_codec_zigzag(16) == -8
+    && bench_alloc_linalg_dot_norm2(16) == 16
+    && bench_alloc_core_cursor_walk(16) == 15
+}

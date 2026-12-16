@@ -297,6 +297,9 @@ cursor_enter(c: Cursor, idx: int) -> Cursor | #outOfBounds = match c.nodes[c.pos
   },
 };
 
+/// Sentinel index returned by cursor lookup helpers when no matching entry exists.
+local CURSOR_NOT_FOUND = -1;
+
 /// Searches [children] from index [i] for a visible node in [nodes] whose `name == target`.
 local cursor_find_child(
   nodes: [CursorNode],
@@ -304,9 +307,9 @@ local cursor_find_child(
   i: int,
   rem: int,
   target: Utf8String,
-) -> int = if rem <= 0 || i >= children.len { -1 } else {
+) -> int = if rem <= 0 || i >= children.len { CURSOR_NOT_FOUND } else {
   match children[i] {
-    #outOfBounds -> -1,
+    #outOfBounds -> CURSOR_NOT_FOUND,
     cid -> match nodes[cid] {
       #outOfBounds -> cursor_find_child(nodes, children, i + 1, rem - 1, target),
       child -> if child.name == target { cid } else {
@@ -328,17 +331,17 @@ cursor_enter_named(c: Cursor, target: Utf8String) -> Cursor | #notFound = match 
 /// Moves [c] up to its parent node, or `#atRoot` when already at the root.
 cursor_parent(c: Cursor) -> Cursor | #atRoot = match c.nodes[c.pos] {
   #outOfBounds -> #atRoot,
-  node -> if node.parent >= 0 && node.parent < c.nodes.len { Cursor(nodes: c.nodes, pos: node.parent) } else {
-    #atRoot
-  },
+  node -> if node.parent >= 0 && node.parent < c.nodes.len && node.parent != c.pos {
+    Cursor(nodes: c.nodes, pos: node.parent)
+  } else { #atRoot },
 };
 
 /// Locates [needle] inside [xs] starting at index [i].
 local cursor_index_of(xs: [int], i: int, rem: int, needle: int) -> int = if rem <= 0 || i >= xs.len {
-  -1
+  CURSOR_NOT_FOUND
 } else {
   match xs[i] {
-    #outOfBounds -> -1,
+    #outOfBounds -> CURSOR_NOT_FOUND,
     v -> if v == needle { i } else { cursor_index_of(xs, i + 1, rem - 1, needle) },
   }
 };

@@ -91,10 +91,23 @@ local OP_ARCHIVE_RAR = 39;
 /// Codec opcode for compressed RAR archive layer.
 local OP_ARCHIVE_RAR_COMPRESSED = 40;
 
+/// Byte widths `1` and `2`, endian sign tags, and 8-bit integer codec opcodes.
+local BIN_WIDTH_1 = 1;
+
+local BIN_WIDTH_2 = 2;
+
+local ENDIAN_BIG = 1;
+
+local ENDIAN_LITTLE = -1;
+
+local OP_BIN_U8 = 1;
+
+local OP_BIN_I8 = 2;
+
 /// Returns the byte count for width tag [w].
 local bin_width_bytes(w: BinWidth) -> int = match w {
-  #w1 -> 1,
-  #w2 -> 2,
+  #w1 -> BIN_WIDTH_1,
+  #w2 -> BIN_WIDTH_2,
   #w4 -> BIN_WIDTH_4,
   #w8 -> BIN_WIDTH_8,
 };
@@ -118,7 +131,7 @@ local bin_canon(n: Utf8String, op: int, param: int, off: int) -> CodecLayer = Co
 );
 
 /// Encodes endianness [e] as `1` (big-endian) or `-1` (little-endian).
-local bin_order(e: Endian) -> int = match e { #big -> 1, #little -> -1 };
+local bin_order(e: Endian) -> int = match e { #big -> ENDIAN_BIG, #little -> ENDIAN_LITTLE };
 
 /// Builds an endian-parameterized canonical integer codec layer.
 local bin_int(p: Utf8String, op: int, e: Endian) -> CodecLayer = bin_canon(
@@ -144,19 +157,19 @@ bin_is_big_endian(e: Endian) -> bool = match e { #big -> true, #little -> false 
 bin_length_prefix_width(w: BinWidth) -> int = bin_width_bytes(w);
 
 /// ZigZag bijection mapping signed integer [v] (`0, -1, 1, -2, ...`) to unsigned `0, 1, 2, 3, ...`.
-bin_zigzag_encode(v: int) -> int = if v >= 0 then v * 2 else -(v * 2) - 1;
+bin_zigzag_encode(v: int) -> int[0..] = if v >= 0 then v * 2 else -(v * 2) - 1;
 
-/// Inverse ZigZag bijection mapping unsigned integer [u] back to its signed value.
-bin_zigzag_decode(u: int) -> int = if u mod 2 == 0 then u div 2 else -(u div 2) - 1;
+/// Inverse ZigZag bijection mapping non-negative unsigned integer [u] back to its signed value.
+bin_zigzag_decode(u: int[0..]) -> int = if u mod 2 == 0 then u div 2 else -(u div 2) - 1;
 
 /// Returns the unsigned LEB128 byte length of [u] (`1` for `u <= 0`).
 bin_uleb128_size(u: int) -> int = if u <= 0 then 1 else bin_uleb128_steps(u, 1);
 
 /// Canonical 8-bit unsigned integer codec layer.
-bin_u8() -> CodecLayer = bin_canon("u8", 1, 0, 0);
+bin_u8() -> CodecLayer = bin_canon("u8", OP_BIN_U8, 0, 0);
 
 /// Canonical 8-bit signed integer codec layer.
-bin_i8() -> CodecLayer = bin_canon("i8", 2, 0, 0);
+bin_i8() -> CodecLayer = bin_canon("i8", OP_BIN_I8, 0, 0);
 
 /// Canonical 16-bit unsigned integer codec layer with byte order [endian].
 bin_u16(endian: Endian) -> CodecLayer = bin_int("u16", OP_BIN_U16, endian);
@@ -219,6 +232,15 @@ local archive_layer(n: Utf8String, op: int) -> CodecLayer = CodecLayer(
 
 /// Injective gzip compression codec layer.
 gzip() -> CodecLayer = archive_layer("gzip", OP_ARCHIVE_GZIP);
+
+/// Injective gzip compression codec layer enforcing a per-call [max_bytes] decompression bomb cap.
+gzipWithLimit(max_bytes: int[1..]) -> CodecLayer = CodecLayer(
+  name: "gzip",
+  class: #codec,
+  tier: #injective,
+  base_offset: 0,
+  steps: [(OP_ARCHIVE_GZIP, max_bytes)],
+);
 
 /// Injective bzip2 compression codec layer.
 bzip2() -> CodecLayer = archive_layer("bzip2", OP_ARCHIVE_BZIP2);
