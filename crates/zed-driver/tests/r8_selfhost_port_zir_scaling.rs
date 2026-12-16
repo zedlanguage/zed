@@ -509,10 +509,10 @@ fn scaling_zir_negative_controls() -> BenchRes {
             let mut acc = 0u64;
             for i in 0..n {
                 for j in 0..n {
-                    acc = acc.wrapping_add((i * 31 + j) as u64);
+                    acc = acc.wrapping_add(std::hint::black_box((i * 31 + j) as u64));
                 }
             }
-            black_box(acc)
+            std::hint::black_box(acc)
         },
     );
     assert!(matches!(quad, Err(BenchError::WorkLimitExceeded { .. })));
@@ -523,8 +523,9 @@ fn scaling_zir_negative_controls() -> BenchRes {
         3,
         |n| n,
         |n| {
-            let buf: Vec<u64> = (0..n).map(|i| i as u64).collect();
-            black_box(buf.len())
+            let buf: Vec<u64> = (0..n).map(|i| std::hint::black_box(i as u64)).collect();
+            std::hint::black_box(buf.as_ptr());
+            std::hint::black_box(buf.len())
         },
     )?;
     assert!(matches!(
@@ -540,9 +541,9 @@ fn scaling_zir_negative_controls() -> BenchRes {
         |v| {
             let mut sum = 0_i64;
             for &x in &v {
-                sum = sum.wrapping_add(x);
+                sum = sum.wrapping_add(std::hint::black_box(x));
             }
-            black_box(sum)
+            std::hint::black_box(sum)
         },
     )?;
     assert!(matches!(

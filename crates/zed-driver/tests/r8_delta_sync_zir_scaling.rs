@@ -1,13 +1,5 @@
 #![forbid(unsafe_code)]
-//! Pinned hardware-PMU `1x -> 8x` scaling suite for `zed/selfhost/zir/` delta sync & hardening audit
-//! (`ZED_BENCH_REQUIRE_PMU=1 --profile bench-test -- --test-threads=1`).
-//!
-//! All fixtures are built strictly outside measured closures (`live_objects() == 0` verified):
-//! 1. `TypeTestSpec` binary encode + decode (`<= 9.0x`, `MustAllocate`).
-//! 2. `ad_splice::extract_func_subgraph` + `rc_restitute_gamma_idx::region_use_index` (`< 10.5x`).
-//! 3. Audit fixes (`tree_shake_module` `RC=1`, `analyze_share` `RC=1`, `extract_func_subgraph` `extra_roots`).
-//! 4. Constant `O(1)` (`<= 1.5x`, `ExpectZero`, `0 -> 0 B`) `par_fold_flags` + `prim_from_ext_tag`.
-//! 5. All 3 negative controls (`WorkLimitExceeded`, `UnexpectedAllocation`, `SublinearLimitExceeded`).
+//! Pinned hardware-PMU `1x -> 8x` scaling suite for `zed/selfhost/zir/` delta sync & hardening audit.
 
 #[expect(dead_code, reason = "shared test helper module")]
 #[path = "r8_selfhost_port_zir/helpers.rs"]
@@ -465,7 +457,7 @@ fn scaling_delta_sync_negative_controls() -> BenchRes {
             let mut acc = 0_u64;
             for i in 0..n {
                 for j in 0..n {
-                    acc = acc.wrapping_add((i * 31 + j) as u64);
+                    acc = acc.wrapping_add(black_box((i * 31 + j) as u64));
                 }
             }
             black_box(acc)
@@ -477,7 +469,11 @@ fn scaling_delta_sync_negative_controls() -> BenchRes {
         32,
         3,
         |n| n,
-        |n| black_box((0..n).map(|i| i as u64).collect::<Vec<_>>().len()),
+        |n| {
+            let buf: Vec<u64> = (0..n).map(|i| black_box(i as u64)).collect();
+            black_box(buf.as_ptr());
+            black_box(buf.len())
+        },
     )?;
     assert!(matches!(
         rep_alloc.assert_bytes(BytesExpectation::ExpectZero),
@@ -488,7 +484,12 @@ fn scaling_delta_sync_negative_controls() -> BenchRes {
         256,
         3,
         |n| (0..n).map(|i| (i as i64) * 10).collect::<Vec<_>>(),
-        |v| black_box(v.iter().fold(0_i64, |acc, &x| acc.wrapping_add(x))),
+        |v| {
+            black_box(
+                v.iter()
+                    .fold(0_i64, |acc, &x| acc.wrapping_add(black_box(x))),
+            )
+        },
     )?;
     assert!(matches!(
         rep_lin.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 }),
