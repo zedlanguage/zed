@@ -1,0 +1,328 @@
+//! LSP push (`textDocument/publishDiagnostics`) and pull (`textDocument/diagnostic`) diagnostic encoding for
+//! `zedc lsp` with exact 0-based UTF-16 line/column positions.
+//!
+//! Mirrors: crates/zedc/src/lsp_diagnostics.rs
+
+import syntax.lexer.scanner.{utf8_char_at};
+
+import zedc.commands.{zedc_version};
+
+import zedc.core.json_writer.{
+  JsonWriter,
+  jw_begin_field_arr,
+  jw_begin_field_obj,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_int,
+  jw_field_str,
+  jw_finish,
+  jw_new,
+  jw_str_val,
+};
+
+import zedc.lsp_json_lex.{RpcId};
+
+import zedc.lsp_reflow.{begin_rpc_response, write_text_edit};
+
+/// LSP `DiagnosticSeverity::Error` numeric code.
+LSP_SEVERITY_ERROR = 1;
+
+/// LSP `DiagnosticSeverity::Warning` numeric code.
+LSP_SEVERITY_WARNING = 2;
+
+/// LSP `DiagnosticSeverity::Information` numeric code.
+LSP_SEVERITY_NOTE = 3;
+
+/// LSP `DiagnosticSeverity::Hint` numeric code.
+LSP_SEVERITY_REMARK = 4;
+
+/// LSP `TextDocumentSyncKind::Full` numeric code.
+LSP_TEXT_DOC_SYNC_FULL = 1;
+
+/// Diagnostic source label emitted in LSP diagnostic objects.
+LSP_DIAG_SOURCE = "zedc";
+
+/// Unicode scalar code point for ASCII line feed (`\n`).
+CP_LF = 10;
+
+/// Unicode scalar code point for ASCII carriage return (`\r`).
+CP_CR = 13;
+
+/// Maximum Unicode Basic Multilingual Plane scalar represented in one UTF-16 code unit.
+UTF16_BMP_MAX = 0xFFFF;
+
+/// UTF-16 code unit count for a BMP scalar.
+UTF16_BMP_UNITS = 1;
+
+/// UTF-16 code unit count for a supplementary-plane surrogate pair.
+UTF16_SURROGATE_UNITS = 2;
+
+/// Zero-based LSP `(line, character)` coordinate using UTF-16 code units.
+///
+/// ## Fields
+/// - [line]: Zero-based line index.
+/// - [character]: Zero-based UTF-16 character offset on [line].
+struct LspPosition { line: int, character: int }
+
+/// Severity level of an LSP diagnostic entry.
+///
+/// ## Variants
+/// - `#error`: Fatal compilation or type error.
+/// - `#warning`: Compiler warning.
+/// - `#note`: Informational diagnostic note.
+/// - `#remark`: Optimization or hint remark.
+type LspDiagSeverity = #error | #warning | #note | #remark;
+
+/// Pure diagnostic record ready for LSP push or pull JSON-RPC serialization.
+///
+/// ## Fields
+/// - [start_byte]: Inclusive UTF-8 byte offset of the primary diagnostic span.
+/// - [end_byte]: Exclusive UTF-8 byte offset of the primary diagnostic span.
+/// - [severity]: Diagnostic [LspDiagSeverity].
+/// - [code]: Permanent diagnostic rule code (e.g. `"E_TYPE_MISMATCH"`).
+/// - [message]: Concise diagnostic headline message.
+struct LspDiagnosticEntry {
+  start_byte: int,
+  end_byte: int,
+  severity: LspDiagSeverity,
+  code: Utf8String,
+  message: Utf8String,
+}
+
+/// Converts a UTF-8 [byte_offset] inside [source] into a 0-based UTF-16 [LspPosition].
+///
+/// Mirrors `byte_offset_to_lsp_pos`.
+///
+/// ## Params
+/// - [source]: UTF-8 document text.
+/// - [byte_offset]: Byte offset clamped to `0..=source.byte_len`.
+///
+/// ## Returns
+/// Zero-based [LspPosition] `(line, character)` in UTF-16 code units.
+byte_offset_to_lsp_pos(source: Utf8String, byte_offset: int) -> LspPosition {
+  bs = source.bytes();
+  n = bs.len;
+  limit = if byte_offset < 0 then 0 else if byte_offset > n then n else byte_offset;
+  st = loop {
+    initial pos = 0;
+    initial .line = 0;
+    initial .col = 0;
+    while pos < limit;
+    (cp, clen) = utf8_char_at(bs, pos);
+    step = if clen > 0 then clen else 1;
+    if pos + step > limit {
+      pos' = limit;
+    } else if cp == CP_LF {
+      line' = line + 1;
+      col' = 0;
+      pos' = pos + step;
+    } else if cp == CP_CR {
+      pos' = pos + step;
+    } else {
+      u16_w = if cp > UTF16_BMP_MAX then UTF16_SURROGATE_UNITS else UTF16_BMP_UNITS;
+      col' = col + u16_w;
+      pos' = pos + step;
+    }
+  };
+  LspPosition(line: st.line, character: st.col)
+}
+
+/// Maps [sev] to its LSP `DiagnosticSeverity` integer (`1..=4`).
+///
+/// Mirrors `lsp_severity`.
+///
+/// ## Params
+/// - [sev]: Diagnostic severity variant.
+///
+/// ## Returns
+/// LSP `DiagnosticSeverity` numeric code.
+lsp_severity_code(sev: LspDiagSeverity) -> int = match sev {
+  #error -> LSP_SEVERITY_ERROR,
+  #warning -> LSP_SEVERITY_WARNING,
+  #note -> LSP_SEVERITY_NOTE,
+  #remark -> LSP_SEVERITY_REMARK,
+};
+
+/// Writes `"diagnosticProvider"` inside LSP `initialize` server capabilities.
+///
+/// Mirrors `write_diagnostic_capability`.
+///
+/// ## Params
+/// - [w]: Active capabilities `JsonWriter`.
+///
+/// ## Returns
+/// Updated `JsonWriter` after closing `"diagnosticProvider"`.
+write_diagnostic_capability(w: JsonWriter) -> JsonWriter {
+  w1 = jw_begin_field_obj(w, "diagnosticProvider");
+  w2 = jw_field_bool(jw_field_bool(w1, "interFileDependencies", true), "workspaceDiagnostics", false);
+  jw_end_obj(w2)
+}
+
+/// Writes a single LSP `Diagnostic` object into an open JSON array.
+local write_lsp_diagnostic(w: JsonWriter, source: Utf8String, diag: LspDiagnosticEntry) -> JsonWriter {
+  end_b = if diag.end_byte < diag.start_byte then diag.start_byte else diag.end_byte;
+  sp = byte_offset_to_lsp_pos(source, diag.start_byte);
+  ep = byte_offset_to_lsp_pos(source, end_b);
+  w1 = jw_begin_field_obj(jw_begin_obj(w), "range");
+  w2 = jw_end_obj(
+    jw_field_int(jw_field_int(jw_begin_field_obj(w1, "start"), "line", sp.line), "character", sp.character),
+  );
+  w3 = jw_end_obj(
+    jw_field_int(jw_field_int(jw_begin_field_obj(w2, "end"), "line", ep.line), "character", ep.character),
+  );
+  w4 = jw_field_int(jw_end_obj(w3), "severity", lsp_severity_code(diag.severity));
+  w5 = jw_field_str(
+    jw_field_str(jw_field_str(w4, "code", diag.code), "source", LSP_DIAG_SOURCE),
+    "message",
+    diag.message,
+  );
+  jw_end_obj(w5)
+}
+
+/// Emits every diagnostic in [diags] into an open JSON array.
+local write_diag_list(w: JsonWriter, source: Utf8String, diags: [LspDiagnosticEntry]) -> JsonWriter {
+  n = diags.len;
+  empty_d = LspDiagnosticEntry(start_byte: 0, end_byte: 0, severity: #error, code: "", message: "");
+  loop {
+    initial i = 0;
+    initial .acc = w;
+    while i < n;
+    d = diags[i] else #outOfBounds -> empty_d;
+    acc' = write_lsp_diagnostic(acc, source, d);
+    i' = i + 1;
+  }.acc
+}
+
+/// Builds a JSON-RPC `textDocument/publishDiagnostics` notification for [uri].
+///
+/// Mirrors `build_publish_diagnostics_notification`.
+///
+/// ## Params
+/// - [uri]: Target document URI.
+/// - [source]: Current UTF-8 document text for UTF-16 span conversion.
+/// - [diags]: Diagnostic entries to publish (empty list clears diagnostics).
+///
+/// ## Returns
+/// Compact JSON-RPC 2.0 notification string.
+build_publish_diagnostics_notification(
+  uri: Utf8String,
+  source: Utf8String,
+  diags: [LspDiagnosticEntry],
+) -> Utf8String {
+  w1 = jw_field_str(
+    jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"),
+    "method",
+    "textDocument/publishDiagnostics",
+  );
+  w2 = jw_begin_field_arr(jw_field_str(jw_begin_field_obj(w1, "params"), "uri", uri), "diagnostics");
+  w3 = jw_end_obj(jw_end_obj(jw_end_arr(write_diag_list(w2, source, diags))));
+  jw_finish(w3)
+}
+
+/// Builds an LSP 3.17 `textDocument/diagnostic` full document diagnostic report response.
+///
+/// Mirrors `build_pull_diagnostics_response`.
+///
+/// ## Params
+/// - [id]: Incoming JSON-RPC request identifier.
+/// - [source]: Current UTF-8 document text for UTF-16 span conversion.
+/// - [diags]: Diagnostic entries for the document.
+///
+/// ## Returns
+/// Compact JSON-RPC 2.0 response string.
+build_pull_diagnostics_response(id: RpcId, source: Utf8String, diags: [LspDiagnosticEntry]) -> Utf8String {
+  w1 = jw_begin_field_arr(
+    jw_field_str(jw_begin_field_obj(begin_rpc_response(id), "result"), "kind", "full"),
+    "items",
+  );
+  w2 = jw_end_obj(jw_end_obj(jw_end_arr(write_diag_list(w1, source, diags))));
+  jw_finish(w2)
+}
+
+/// Builds the LSP `initialize` capability response advertising `diagnosticProvider`.
+///
+/// Mirrors `build_initialize_response`.
+///
+/// ## Params
+/// - [id]: Incoming JSON-RPC request identifier.
+/// - [default_max_width]: Default comment reflow column width.
+///
+/// ## Returns
+/// Compact JSON-RPC 2.0 `initialize` response string.
+build_initialize_response(id: RpcId, default_max_width: int) -> Utf8String {
+  w1 = jw_begin_field_obj(jw_begin_field_obj(begin_rpc_response(id), "result"), "capabilities");
+  w2 = jw_field_bool(
+    jw_field_int(w1, "textDocumentSync", LSP_TEXT_DOC_SYNC_FULL),
+    "documentFormattingProvider",
+    true,
+  );
+  w3 = write_diagnostic_capability(w2);
+  w4 = jw_begin_field_arr(
+    jw_field_str(jw_begin_field_obj(w3, "documentOnTypeFormattingProvider"), "firstTriggerCharacter", " "),
+    "moreTriggerCharacter",
+  );
+  w5 = jw_end_obj(jw_end_arr(jw_str_val(jw_str_val(jw_str_val(w4, "\n"), "."), ";")));
+  w6 = jw_begin_field_obj(jw_begin_field_obj(w5, "experimental"), "zedCommentReflow");
+  w7 = jw_end_obj(
+    jw_end_obj(
+      jw_field_int(jw_field_str(w6, "method", "zed/reflowComment"), "defaultMaxWidth", default_max_width),
+    ),
+  );
+  w8 = jw_begin_field_obj(jw_end_obj(w7), "serverInfo");
+  w9 = jw_end_obj(jw_field_str(jw_field_str(w8, "name", "zedc-lsp"), "version", zedc_version()));
+  jw_finish(jw_end_obj(jw_end_obj(w9)))
+}
+
+/// Builds the `textDocument/onTypeFormatting` JSON-RPC response from an optional reflow edit.
+///
+/// Mirrors `build_on_type_formatting_response`.
+///
+/// ## Params
+/// - [id]: Incoming JSON-RPC request identifier.
+/// - [edit]: Optional `(start_line, end_line, end_char, new_text)` tuple, or `#none`.
+///
+/// ## Returns
+/// Compact JSON-RPC 2.0 response string.
+build_on_type_formatting_response(id: RpcId, edit: (int, int, int, Utf8String) | #none) -> Utf8String {
+  w1 = jw_begin_field_arr(begin_rpc_response(id), "result");
+  w2 = match edit { #none -> w1, (sl, el, ec, txt) -> write_text_edit(w1, sl, el, ec, txt) };
+  jw_finish(jw_end_obj(jw_end_arr(w2)))
+}
+
+/// Builds the `zed/reflowComment` JSON-RPC response from edit range, text, and cursor.
+///
+/// Mirrors `build_reflow_comment_response`.
+///
+/// ## Params
+/// - [id]: Incoming JSON-RPC request identifier.
+/// - [start_line]: Inclusive 0-based start line of the edit.
+/// - [end_line]: End line of the edit.
+/// - [end_char]: End UTF-16 character column of the edit.
+/// - [new_text]: Replacement text.
+/// - [cursor_line]: Post-reflow 0-based cursor line.
+/// - [cursor_char]: Post-reflow 0-based UTF-16 cursor character offset.
+///
+/// ## Returns
+/// Compact JSON-RPC 2.0 response string.
+build_reflow_comment_response(
+  id: RpcId,
+  start_line: int,
+  end_line: int,
+  end_char: int,
+  new_text: Utf8String,
+  cursor_line: int,
+  cursor_char: int,
+) -> Utf8String {
+  w1 = jw_begin_field_arr(jw_begin_field_obj(begin_rpc_response(id), "result"), "edits");
+  w2 = jw_end_arr(write_text_edit(w1, start_line, end_line, end_char, new_text));
+  w3 = jw_end_obj(
+    jw_field_int(
+      jw_field_int(jw_begin_field_obj(w2, "cursor"), "line", cursor_line),
+      "character",
+      cursor_char,
+    ),
+  );
+  jw_finish(jw_end_obj(jw_end_obj(w3)))
+}

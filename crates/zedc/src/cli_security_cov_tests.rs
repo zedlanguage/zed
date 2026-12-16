@@ -187,9 +187,9 @@ fn mcp_root_confinement_blocks_parent_absolute_and_symlink_escapes() -> TestRes 
     let count = serve_mcp_io_with_root(&mut reader, &mut out_buf, false, Some(&root))?;
     assert_eq!(count, 4);
     let lines: Vec<&str> = std::str::from_utf8(&out_buf)?.lines().collect();
-    assert!(lines[0].contains("outside `--root`") || lines[0].contains("error"));
-    assert!(lines[1].contains("outside `--root`") || lines[1].contains("error"));
-    assert!(lines[2].contains("outside `--root`") || lines[2].contains("error"));
+    assert!(lines[0].contains("outside `--root`") || lines[0].contains("\"isError\":true"));
+    assert!(lines[1].contains("outside `--root`") || lines[1].contains("\"isError\":true"));
+    assert!(lines[2].contains("outside `--root`") || lines[2].contains("\"isError\":true"));
     assert!(lines[3].contains("\"result\""));
     Ok(())
 }

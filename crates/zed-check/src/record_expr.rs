@@ -17,9 +17,8 @@ use crate::env::TypeEnv;
 use crate::infer::{CheckInputs, CheckMode, Step, record};
 use crate::infer_step::PunSite;
 use crate::record::WithNode;
-use crate::record_ctor::{
-    build_with_tree, field_ident_span, suggest_field_typo_repairs, with_path_segment_span,
-};
+use crate::record_ctor::{build_with_tree, field_ident_span, with_path_segment_span};
+use crate::repairs::suggest_field_and_ufcs_typo_repairs;
 use crate::ufcs::try_zero_arg_ufcs;
 
 /// Enqueues record-literal, field/safe-field projection, or `with`-update
@@ -217,32 +216,37 @@ fn finish_field_access(
         return;
     }
 
-    let mut candidate_names: Vec<SymId> = record_fields(&mut env.arena, pure)
+    let field_names: Vec<SymId> = record_fields(&mut env.arena, pure)
         .unwrap_or_default()
         .into_iter()
         .map(|f| f.name)
         .collect();
-    if !safe {
-        for (&sym, defs) in &env.ufcs_by_name {
-            let has_unary = defs.iter().any(|d| {
-                env.fn_sigs.get(d).is_some_and(|s| {
-                    !s.params.is_empty() && s.params.iter().skip(1).all(|p| p.has_default)
+    let ufcs_names: Vec<SymId> = if safe {
+        Vec::new()
+    } else {
+        env.ufcs_by_name
+            .iter()
+            .filter(|(_, defs)| {
+                defs.iter().any(|d| {
+                    Some(*d) != env.active_fn_def
+                        && env.fn_sigs.get(d).is_some_and(|s| {
+                            !s.params.is_empty() && s.params[1..].iter().all(|p| p.has_default)
+                        })
                 })
-            });
-            if has_unary {
-                candidate_names.push(sym);
-            }
-        }
-    }
+            })
+            .map(|(&sym, _)| sym)
+            .collect()
+    };
     let fname = inputs.interner.resolve(field).unwrap_or("?");
     let ty_s = format_type(&env.arena, inputs.interner, pure);
     let replace_span = field_ident_span(inputs.source, span, fname);
-    let repairs = suggest_field_typo_repairs(
+    let repairs = suggest_field_and_ufcs_typo_repairs(
         inputs.interner,
         inputs.source,
         field,
         replace_span,
-        &candidate_names,
+        &field_names,
+        &ufcs_names,
     );
     let mut diag = DiagDoc::error(
         E_UNKNOWN_FIELD,
@@ -251,11 +255,7 @@ fn finish_field_access(
     );
     diag.repairs = repairs;
     env.push_diag(diag);
-    let fallback = if atoms == env.arena.never {
-        env.arena.never
-    } else {
-        atoms
-    };
+    let fallback = atoms;
     record(env, id, fallback, vals);
 }
 fn try_field_coll_or_ufcs(
@@ -477,12 +477,13 @@ fn emit_unknown_with_field(
         .map(|f| f.name)
         .collect();
     let replace_span = with_path_segment_span(inputs.source, update_span, fname);
-    let repairs = suggest_field_typo_repairs(
+    let repairs = suggest_field_and_ufcs_typo_repairs(
         inputs.interner,
         inputs.source,
         field,
         replace_span,
         &candidates,
+        &[],
     );
     let sp = if update_span.start < update_span.end {
         update_span

@@ -1,0 +1,184 @@
+//! MCP 2024-11-05 JSON-RPC schema builders for `zedc mcp` (`initialize`, `tools/list`, and `tools/call`
+//! `CallToolResult` envelopes).
+//!
+//! Mirrors: crates/zedc/src/mcp_schemas.rs
+
+import zedc.commands.{zedc_version};
+
+import zedc.core.json_writer.{
+  JsonWriter,
+  jw_begin_field_arr,
+  jw_begin_field_obj,
+  jw_begin_obj,
+  jw_end_arr,
+  jw_end_obj,
+  jw_field_bool,
+  jw_field_str,
+  jw_str_val,
+};
+
+/// MCP protocol version advertised during `initialize`.
+MCP_PROTOCOL_VERSION = "2024-11-05";
+
+/// Server name advertised in MCP `serverInfo`.
+MCP_SERVER_NAME = "zedc-mcp";
+
+/// JSON Schema property descriptor for a single MCP tool input parameter.
+///
+/// ## Fields
+/// - [name]: Parameter key name in `inputSchema.properties`.
+/// - [kind]: JSON Schema type label (e.g. `"string"`, `"array"`).
+/// - [description]: Human- and agent-readable parameter description.
+struct McpToolProp { name: Utf8String, kind: Utf8String, description: Utf8String }
+
+/// Writes the MCP 2024-11-05 `initialize` `result` object into [w].
+///
+/// Mirrors `write_mcp_initialize_result`.
+///
+/// ## Params
+/// - [w]: Open JSON-RPC response `JsonWriter`.
+///
+/// ## Returns
+/// Updated `JsonWriter` after closing `"result"`.
+write_mcp_initialize_result(w: JsonWriter) -> JsonWriter {
+  w1 = jw_field_str(jw_begin_field_obj(w, "result"), "protocolVersion", MCP_PROTOCOL_VERSION);
+  w2 = jw_end_obj(jw_end_obj(jw_begin_field_obj(jw_begin_field_obj(w1, "capabilities"), "tools")));
+  w3 = jw_begin_field_obj(w2, "serverInfo");
+  w4 = jw_field_str(jw_field_str(w3, "name", MCP_SERVER_NAME), "version", zedc_version());
+  jw_end_obj(jw_end_obj(w4))
+}
+
+/// Emits all [props] entries inside an open `"properties"` JSON object.
+local write_tool_props(w: JsonWriter, props: [McpToolProp]) -> JsonWriter {
+  n = props.len;
+  loop {
+    initial i = 0;
+    initial .acc = w;
+    while i < n;
+    p = props[i] else #outOfBounds -> McpToolProp(name: "", kind: "", description: "");
+    a1 = jw_begin_field_obj(acc, p.name);
+    a2 = jw_field_str(jw_field_str(a1, "type", p.kind), "description", p.description);
+    acc' = jw_end_obj(a2);
+    i' = i + 1;
+  }.acc
+}
+
+/// Emits all [required] property names inside an open `"required"` JSON array.
+local write_tool_required(w: JsonWriter, required: [Utf8String]) -> JsonWriter {
+  n = required.len;
+  loop {
+    initial i = 0;
+    initial .acc = w;
+    while i < n;
+    req = required[i] else #outOfBounds -> "";
+    acc' = jw_str_val(acc, req);
+    i' = i + 1;
+  }.acc
+}
+
+/// Writes a single MCP `Tool` descriptor inside an open `"tools"` JSON array.
+local write_tool_schema(
+  w: JsonWriter,
+  name: Utf8String,
+  description: Utf8String,
+  props: [McpToolProp],
+  required: [Utf8String],
+) -> JsonWriter {
+  w1 = jw_field_str(jw_field_str(jw_begin_obj(w), "name", name), "description", description);
+  w2 = jw_field_str(jw_begin_field_obj(w1, "inputSchema"), "type", "object");
+  w3 = jw_end_obj(write_tool_props(jw_begin_field_obj(w2, "properties"), props));
+  w4 = jw_end_arr(write_tool_required(jw_begin_field_arr(w3, "required"), required));
+  jw_end_obj(jw_end_obj(w4))
+}
+
+/// Writes the MCP 2024-11-05 `tools/list` `result` object with full `Tool` schemas.
+///
+/// Mirrors `write_mcp_tools_list_result`.
+///
+/// ## Params
+/// - [w]: Open JSON-RPC response `JsonWriter`.
+///
+/// ## Returns
+/// Updated `JsonWriter` after closing `"result"`.
+write_mcp_tools_list_result(w: JsonWriter) -> JsonWriter {
+  w0 = jw_begin_field_arr(jw_begin_field_obj(w, "result"), "tools");
+  w1 = write_tool_schema(
+    w0,
+    "dev",
+    "Inspect diagnostics, outline, exports, and interface fingerprint for a .zed file.",
+    [McpToolProp(name: "file", kind: "string", description: "Path to the target .zed source file.")],
+    ["file"],
+  );
+  w2 = write_tool_schema(
+    w1,
+    "explain",
+    "Explain a diagnostic rule code (or list all diagnostic rules when omitted).",
+    [
+      McpToolProp(name: "code", kind: "string", description: "Diagnostic code (e.g. E_TYPE_MISMATCH)."),
+      McpToolProp(
+        name: "rule_id",
+        kind: "string",
+        description: "Alias for `code`; diagnostic rule identifier.",
+      ),
+    ],
+    [],
+  );
+  w3 = write_tool_schema(
+    w2,
+    "skills",
+    "List version-pinned Zed authoring skills and prelude digest.",
+    [],
+    [],
+  );
+  w4 = write_tool_schema(
+    w3,
+    "ports",
+    "Run O(|V|+|E|) call-graph capability and port reachability audit on a .zed file.",
+    [McpToolProp(name: "file", kind: "string", description: "Path to the entry .zed source file.")],
+    ["file"],
+  );
+  w5 = write_tool_schema(
+    w4,
+    "cover",
+    "Run branch/function coverage probes and failure-atom exit audit on a .zed file.",
+    [McpToolProp(name: "file", kind: "string", description: "Path to the entry .zed source file.")],
+    ["file"],
+  );
+  w6 = write_tool_schema(
+    w5,
+    "patch_apply",
+    "Apply hash-guarded byte-span edits to a .zed file fail-closed against type errors.",
+    [
+      McpToolProp(name: "file", kind: "string", description: "Path to the target .zed source file."),
+      McpToolProp(
+        name: "expect_hash",
+        kind: "string",
+        description: "Expected BLAKE3 hex digest of the existing file.",
+      ),
+      McpToolProp(
+        name: "edits",
+        kind: "array",
+        description: "List of {start, end, replacement} byte-span edits.",
+      ),
+    ],
+    ["file", "expect_hash", "edits"],
+  );
+  jw_end_obj(jw_end_arr(w6))
+}
+
+/// Writes an MCP 2024-11-05 `tools/call` `CallToolResult` `result` object into [w].
+///
+/// Mirrors `write_mcp_tool_call_result`.
+///
+/// ## Params
+/// - [w]: Open JSON-RPC response `JsonWriter`.
+/// - [text]: Rendered UTF-8 text payload for the tool result.
+/// - [is_error]: `true` when the tool call failed and should set `"isError":true`.
+///
+/// ## Returns
+/// Updated `JsonWriter` after closing `"result"`.
+write_mcp_tool_call_result(w: JsonWriter, text: Utf8String, is_error: bool) -> JsonWriter {
+  w1 = jw_begin_obj(jw_begin_field_arr(jw_begin_field_obj(w, "result"), "content"));
+  w2 = jw_end_arr(jw_end_obj(jw_field_str(jw_field_str(w1, "type", "text"), "text", text)));
+  jw_end_obj(jw_field_bool(w2, "isError", is_error))
+}

@@ -16,6 +16,9 @@ use zed_driver::{
 
 use crate::cover_and_ports::{CoverArgs, PortsArgs, cmd_cover, cmd_ports};
 use crate::mcp_patch_rpc::{McpPatchSession, handle_mcp_patch_apply, resolve_confined_mcp_path};
+use crate::mcp_schemas::{
+    write_mcp_initialize_result, write_mcp_tool_call_result, write_mcp_tools_list_result,
+};
 
 /// CLI arguments for `zedc mcp`.
 #[derive(Debug, Args)]
@@ -154,26 +157,16 @@ fn handle_mcp_request(req: &str, patch_session: &mut McpPatchSession) -> String 
             w.begin_obj();
             w.field_str("jsonrpc", "2.0");
             write_rpc_id(&mut w, &id);
-            w.begin_field_obj("result");
-            w.field_str("server", "zedc-mcp");
-            w.field_str("version", env!("CARGO_PKG_VERSION"));
-            w.field_str("protocolVersion", "2024-11-05");
-            w.end_obj();
+            write_mcp_initialize_result(&mut w);
             w.end_obj();
             w.finish()
         }
         "tools/list" => {
-            let mut w = JsonWriter::with_capacity(256);
+            let mut w = JsonWriter::with_capacity(1536);
             w.begin_obj();
             w.field_str("jsonrpc", "2.0");
             write_rpc_id(&mut w, &id);
-            w.begin_field_obj("result");
-            w.begin_field_arr("tools");
-            for name in ["dev", "explain", "skills", "ports", "cover", "patch_apply"] {
-                w.str_val(name);
-            }
-            w.end_arr();
-            w.end_obj();
+            write_mcp_tools_list_result(&mut w);
             w.end_obj();
             w.finish()
         }
@@ -186,10 +179,9 @@ fn dispatch_mcp_tool(id: &JsonRpcId, req: &str, patch_session: &mut McpPatchSess
     let tool = extract_json_str(req, "name").unwrap_or_default();
     let res: Result<String> = match tool.as_str() {
         "explain" => {
-            let rule = match extract_json_str(req, "rule_id") {
-                Some(r) => r,
-                None => "list".to_owned(),
-            };
+            let rule = extract_json_str(req, "code")
+                .or_else(|| extract_json_str(req, "rule_id"))
+                .unwrap_or_else(|| "list".to_owned());
             match explain_rule(&rule, true) {
                 Ok(s) => Ok(s),
                 Err(e) => Err(e.into()),
@@ -227,21 +219,17 @@ fn dispatch_mcp_tool(id: &JsonRpcId, req: &str, patch_session: &mut McpPatchSess
         "patch_apply" => handle_mcp_patch_apply(req, patch_session),
         _ => Err(anyhow::anyhow!("unknown MCP tool `{tool}`")),
     };
-    match res {
-        Ok(payload) => {
-            let mut w = JsonWriter::with_capacity(128 + payload.len());
-            w.begin_obj();
-            w.field_str("jsonrpc", "2.0");
-            write_rpc_id(&mut w, id);
-            w.begin_field_obj("result");
-            w.field_str("tool", &tool);
-            w.field_str("output", &payload);
-            w.end_obj();
-            w.end_obj();
-            w.finish()
-        }
-        Err(err) => json_rpc_error(id, -32602, &err.to_string()),
-    }
+    let (payload, is_error) = match res {
+        Ok(p) => (p, false),
+        Err(err) => (err.to_string(), true),
+    };
+    let mut w = JsonWriter::with_capacity(128 + payload.len());
+    w.begin_obj();
+    w.field_str("jsonrpc", "2.0");
+    write_rpc_id(&mut w, id);
+    write_mcp_tool_call_result(&mut w, &payload, is_error);
+    w.end_obj();
+    w.finish()
 }
 
 fn resolve_mcp_tool_file(raw: &str, session: &McpPatchSession) -> Result<PathBuf> {

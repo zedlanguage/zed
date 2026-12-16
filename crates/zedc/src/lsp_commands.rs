@@ -11,18 +11,19 @@ use anyhow::Result;
 use clap::Args;
 use zed_driver::{LivePatchCap, LspSessionConfig, LspWorkspaceSession, PortCaps};
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_span::FileId;
-use zed_syntax::{CANON_LINE_WIDTH, SyntaxMode, format_source_canonical_with_mode};
+use zed_syntax::{CANON_LINE_WIDTH, SyntaxMode};
 
 use crate::commands::CliExitCode;
+use crate::lsp_diagnostics::{
+    build_formatting_response, build_initialize_response, build_on_type_formatting_response,
+    build_publish_diagnostics_notification, build_pull_diagnostics_response,
+    build_reflow_comment_response,
+};
 use crate::lsp_json::{
-    JsonVal, RpcId, full_doc_end_position, lsp_pos_to_byte_offset, parse_json, read_lsp_frame,
-    write_lsp_frame,
+    JsonVal, RpcId, lsp_pos_to_byte_offset, parse_json, read_lsp_frame, write_lsp_frame,
 };
 use crate::lsp_session_rpc::{
-    begin_rpc_response, dispatch_session_request, extract_position, json_rpc_error,
-    json_rpc_null_result, write_live_evolve_experimental, write_semantic_capabilities,
-    write_text_edit,
+    dispatch_session_request, extract_position, json_rpc_error, json_rpc_null_result,
 };
 pub(crate) use crate::lsp_workspace::reflow_comment_for_lsp;
 use crate::lsp_workspace::{
@@ -51,20 +52,17 @@ pub(crate) struct LspArgs {
 pub(crate) fn cmd_lsp(args: LspArgs) -> Result<String> {
     let (stdin, stdout) = (io::stdin(), io::stdout());
     let (mut reader, mut writer) = (stdin.lock(), stdout.lock());
-    let mode = crate::syntax_mode_flag(args.dot_assign);
     let clean_exit = serve_lsp_io(
         &mut reader,
         &mut writer,
         args.max_width,
-        mode,
+        crate::syntax_mode_flag(args.dot_assign),
         args.once,
         args.live_patch,
     )?;
-    if clean_exit {
-        Ok(String::new())
-    } else {
-        Err(CliExitCode(1).into())
-    }
+    clean_exit
+        .then(String::new)
+        .ok_or_else(|| CliExitCode(1).into())
 }
 
 /// Stateful stdio JSON-RPC 2.0 LSP server.
@@ -76,6 +74,7 @@ pub struct LspServer {
     session: LspWorkspaceSession,
     default_max_width: usize,
     syntax_mode: SyntaxMode,
+    pending_notifications: Vec<String>,
     shutdown_requested: bool,
     exited: bool,
 }
@@ -96,6 +95,7 @@ impl LspServer {
             session: LspWorkspaceSession::new(cfg),
             default_max_width: default_max_width.max(20),
             syntax_mode,
+            pending_notifications: Vec::new(),
             shutdown_requested: false,
             exited: false,
         }
@@ -117,6 +117,11 @@ impl LspServer {
     /// Mutably borrows the underlying incremental [`LspWorkspaceSession`].
     pub fn session_mut(&mut self) -> &mut LspWorkspaceSession {
         &mut self.session
+    }
+
+    /// Drains queued server-to-client JSON-RPC notifications (e.g. `publishDiagnostics`).
+    pub fn drain_notifications(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_notifications)
     }
 
     /// Processes a single JSON-RPC 2.0 payload; returns `None` for notifications.
@@ -149,7 +154,7 @@ impl LspServer {
                     self.workspace_roots.push(r);
                 }
             }
-            return Some(self.build_initialize_response(&req_id));
+            return Some(build_initialize_response(&req_id, self.default_max_width));
         }
         self.ensure_request_doc_loaded(params);
         flush_dirty_docs_into_session(
@@ -165,10 +170,15 @@ impl LspServer {
         {
             if self.needs_cross_file_retry(method, params, &resp)
                 && self.open_scoped_import_deps(params)
-                && let Some(retry) =
-                    dispatch_session_request(&mut self.session, &self.docs, &req_id, method, params)
             {
-                return Some(retry);
+                return dispatch_session_request(
+                    &mut self.session,
+                    &self.docs,
+                    &req_id,
+                    method,
+                    params,
+                )
+                .or(Some(resp));
             }
             return Some(resp);
         }
@@ -214,16 +224,28 @@ impl LspServer {
                     );
                     self.doc_imports.insert(uri.to_owned(), deps);
                     let _ = self.session.open_unit(uri, text, &[]);
+                    self.queue_publish_diagnostics(uri);
                 }
             }
             "textDocument/didChange" => self.apply_did_change(params),
+            "textDocument/didSave" => {
+                if let Some(uri) = Self::request_doc_uri(params).map(str::to_owned) {
+                    if let Some(text) = params.and_then(|p| p.get("text")).and_then(JsonVal::as_str)
+                    {
+                        self.docs.insert(uri.clone(), text.to_owned());
+                    }
+                    self.dirty_uris.insert(uri.clone());
+                    self.flush_and_publish(&uri);
+                }
+            }
             "textDocument/didClose" => {
-                if let Some(uri) = params.and_then(|p| p.get("textDocument")?.get("uri")?.as_str())
-                {
-                    self.docs.remove(uri);
-                    self.doc_imports.remove(uri);
-                    self.dirty_uris.remove(uri);
-                    let _ = self.session.close_unit(uri);
+                if let Some(uri) = Self::request_doc_uri(params).map(str::to_owned) {
+                    self.docs.remove(&uri);
+                    self.doc_imports.remove(&uri);
+                    self.dirty_uris.remove(&uri);
+                    let _ = self.session.close_unit(&uri);
+                    self.pending_notifications
+                        .push(build_publish_diagnostics_notification(&uri, "", &[]));
                 }
             }
             _ => {}
@@ -319,7 +341,33 @@ impl LspServer {
                 doc.push_str(new_text);
             }
         }
-        self.dirty_uris.insert(uri.to_owned());
+        let owned = uri.to_owned();
+        self.dirty_uris.insert(owned.clone());
+        self.flush_and_publish(&owned);
+    }
+
+    fn flush_and_publish(&mut self, uri: &str) {
+        flush_dirty_docs_into_session(
+            Some(uri),
+            &mut self.dirty_uris,
+            &self.workspace_roots,
+            &mut self.docs,
+            &mut self.doc_imports,
+            &mut self.session,
+        );
+        for (other, deps) in &self.doc_imports {
+            if other != uri && deps.iter().any(|d| d == uri) {
+                let _ = self.session.refresh_unit_overlay(other);
+            }
+        }
+        self.queue_publish_diagnostics(uri);
+    }
+
+    fn queue_publish_diagnostics(&mut self, uri: &str) {
+        let src = self.docs.get(uri).map_or("", String::as_str);
+        let diags = self.session.unit_diagnostics(uri).unwrap_or(&[]);
+        self.pending_notifications
+            .push(build_publish_diagnostics_notification(uri, src, diags));
     }
 
     fn dispatch_readonly_request(
@@ -329,44 +377,21 @@ impl LspServer {
         params: Option<&JsonVal>,
     ) -> String {
         match method {
-            "initialize" => self.build_initialize_response(id),
-            "textDocument/formatting" => self.handle_formatting(id, params),
+            "initialize" => build_initialize_response(id, self.default_max_width),
+            "textDocument/diagnostic" => {
+                let uri = Self::request_doc_uri(params).unwrap_or("");
+                let src = self.docs.get(uri).map_or("", String::as_str);
+                let diags = self.session.unit_diagnostics(uri).unwrap_or(&[]);
+                build_pull_diagnostics_response(id, src, diags)
+            }
+            "textDocument/formatting" => match self.resolve_doc_text(params) {
+                Some(src) => build_formatting_response(id, src, self.syntax_mode),
+                None => json_rpc_error(id, -32602, "unknown document uri"),
+            },
             "textDocument/onTypeFormatting" => self.handle_on_type_formatting(id, params),
             "zed/reflowComment" => self.handle_reflow_comment(id, params),
             _ => json_rpc_error(id, -32601, "method not found"),
         }
-    }
-
-    fn build_initialize_response(&self, id: &RpcId) -> String {
-        let mut w = begin_rpc_response(512, id);
-        w.begin_field_obj("result");
-        w.begin_field_obj("capabilities");
-        w.field_usize("textDocumentSync", 1);
-        w.field_bool("documentFormattingProvider", true);
-        write_semantic_capabilities(&mut w);
-        w.begin_field_obj("documentOnTypeFormattingProvider");
-        w.field_str("firstTriggerCharacter", " ");
-        w.begin_field_arr("moreTriggerCharacter");
-        ["\n", ".", ",", ";", ":", ")", "]", "}", "/"]
-            .iter()
-            .for_each(|c| w.str_val(c));
-        w.end_arr();
-        w.end_obj();
-        w.begin_field_obj("experimental");
-        w.begin_field_obj("zedCommentReflow");
-        w.field_str("method", "zed/reflowComment");
-        w.field_usize("defaultMaxWidth", self.default_max_width);
-        w.end_obj();
-        write_live_evolve_experimental(&mut w);
-        w.end_obj();
-        w.end_obj();
-        w.begin_field_obj("serverInfo");
-        w.field_str("name", "zedc-lsp");
-        w.field_str("version", env!("CARGO_PKG_VERSION"));
-        w.end_obj();
-        w.end_obj();
-        w.end_obj();
-        w.finish()
     }
 
     fn resolve_doc_text<'a>(&'a self, params: Option<&'a JsonVal>) -> Option<&'a str> {
@@ -376,25 +401,6 @@ impl LspServer {
         self.docs
             .get(Self::request_doc_uri(params)?)
             .map(String::as_str)
-    }
-
-    fn handle_formatting(&self, id: &RpcId, params: Option<&JsonVal>) -> String {
-        let Some(src) = self.resolve_doc_text(params) else {
-            return json_rpc_error(id, -32602, "unknown document uri");
-        };
-        let out = match format_source_canonical_with_mode(FileId(0), src, self.syntax_mode) {
-            Ok(o) => o,
-            Err(err) => return json_rpc_error(id, -32603, &format!("format failed: {err}")),
-        };
-        let mut w = begin_rpc_response(out.formatted.len() + 128, id);
-        w.begin_field_arr("result");
-        if out.formatted != src {
-            let (end_line, end_char) = full_doc_end_position(src);
-            write_text_edit(&mut w, (0, end_line, end_char), &out.formatted);
-        }
-        w.end_arr();
-        w.end_obj();
-        w.finish()
     }
 
     fn resolve_reflow_inputs<'a>(
@@ -424,15 +430,16 @@ impl LspServer {
             Ok(v) => v,
             Err(resp) => return resp,
         };
-        let mut w = begin_rpc_response(256, id);
-        w.begin_field_arr("result");
-        if let Some(res) = reflow_comment_for_lsp(src, line, utf16_char, width) {
-            let r = (res.start_line, res.end_line, res.end_utf16_char);
-            write_text_edit(&mut w, r, &res.new_text);
-        }
-        w.end_arr();
-        w.end_obj();
-        w.finish()
+        let res = reflow_comment_for_lsp(src, line, utf16_char, width);
+        let edit = res.as_ref().map(|r| {
+            (
+                r.start_line,
+                r.end_line,
+                r.end_utf16_char,
+                r.new_text.as_str(),
+            )
+        });
+        build_on_type_formatting_response(id, edit)
     }
 
     fn handle_reflow_comment(&self, id: &RpcId, params: Option<&JsonVal>) -> String {
@@ -444,19 +451,12 @@ impl LspServer {
         let Some(res) = reflow_comment_for_lsp(src, line, utf16_char, width) else {
             return json_rpc_null_result(id);
         };
-        let mut w = begin_rpc_response(res.new_text.len() + 192, id);
-        w.begin_field_obj("result");
-        w.begin_field_arr("edits");
-        let r = (res.start_line, res.end_line, res.end_utf16_char);
-        write_text_edit(&mut w, r, &res.new_text);
-        w.end_arr();
-        w.begin_field_obj("cursor");
-        w.field_usize("line", res.cursor_line);
-        w.field_usize("character", res.cursor_utf16_char);
-        w.end_obj();
-        w.end_obj();
-        w.end_obj();
-        w.finish()
+        build_reflow_comment_response(
+            id,
+            (res.start_line, res.end_line, res.end_utf16_char),
+            &res.new_text,
+            (res.cursor_line, res.cursor_utf16_char),
+        )
     }
 }
 
@@ -478,19 +478,21 @@ pub(crate) fn serve_lsp_io(
             Ok(Some(body)) => body,
             Ok(None) => return Ok(true),
             Err(err) => {
-                let resp = json_rpc_error(&RpcId::Null, -32700, &err.to_string());
-                let _ = write_lsp_frame(writer, &resp);
+                let _ = write_lsp_frame(
+                    writer,
+                    &json_rpc_error(&RpcId::Null, -32700, &err.to_string()),
+                );
                 return Ok(false);
             }
         };
         if let Some(resp) = server.handle_message(&payload) {
             write_lsp_frame(writer, &resp)?;
         }
-        if server.exited {
-            return Ok(server.shutdown_requested);
+        for notif in server.drain_notifications() {
+            write_lsp_frame(writer, &notif)?;
         }
-        if once {
-            return Ok(true);
+        if server.exited || once {
+            return Ok(!server.exited || server.shutdown_requested);
         }
     }
 }

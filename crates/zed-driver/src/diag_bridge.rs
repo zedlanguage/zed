@@ -152,6 +152,18 @@ fn push_typo_repairs(
     }
 }
 
+fn foreign_keyword_hint(ident: &str) -> Option<&'static str> {
+    match ident {
+        "fn" | "def" => Some(
+            "Zed declares functions without a keyword: write `name(params) -> ReturnType = expr;`",
+        ),
+        "let" | "mut" => Some(
+            "Zed binds locals directly with `x = expr;` (next-state loop updates use `x' = ...` or `--dot-assign` `.x = ...`)",
+        ),
+        _ => None,
+    }
+}
+
 fn resolve_error_to_doc(err: &ResolveError, interner: &Interner) -> DiagDoc {
     match err {
         ResolveError::UnresolvedName {
@@ -166,7 +178,11 @@ fn resolve_error_to_doc(err: &ResolveError, interner: &Interner) -> DiagDoc {
                 *span,
                 format!("unresolved {namespace} `{n}`"),
             );
-            push_typo_repairs(&mut doc, *span, suggestions, interner);
+            if let Some(hint) = foreign_keyword_hint(n) {
+                doc.notes.push(hint.to_owned());
+            } else {
+                push_typo_repairs(&mut doc, *span, suggestions, interner);
+            }
             doc
         }
         ResolveError::DuplicateDef {

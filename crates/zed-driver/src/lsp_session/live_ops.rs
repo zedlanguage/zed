@@ -195,4 +195,70 @@ impl LspWorkspaceSession {
         }
         Ok(recompiled_uris)
     }
+
+    /// Returns recorded diagnostics for an open workspace unit `uri`, if present.
+    #[must_use]
+    pub fn unit_diagnostics(&self, uri: &str) -> Option<&[zed_diag::DiagDoc]> {
+        let &idx = self.by_uri.get(uri)?;
+        let slot = self.units.get(idx)?;
+        Some(slot.compiled.diagnostics.as_slice())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lsp_session::LspSessionConfig;
+
+    #[test]
+    fn try_hot_patch_slot_image_falls_back_to_replace_on_slot_overflow() {
+        let mut session = LspWorkspaceSession::new(LspSessionConfig::default());
+        session
+            .open_unit("file:///overflow.zed", "f() -> int = 1;\n", &[])
+            .expect("open unit");
+        let idx = session.by_uri["file:///overflow.zed"];
+        let mut next_img = session.units[idx]
+            .unit_image
+            .clone()
+            .expect("unit image present");
+        let cap = next_img.atoms[0].capacity;
+        next_img.atoms[0].size = cap.saturating_add(64);
+        assert!(matches!(
+            session.try_hot_patch_slot_image(idx, &Some(next_img)),
+            SlotImageUpdate::ReplaceImage
+        ));
+    }
+
+    #[test]
+    fn propagate_dirty_cone_skips_closed_and_walks_transitive_rev_deps() {
+        let mut session = LspWorkspaceSession::new(LspSessionConfig::default());
+        session
+            .open_unit("file:///a.zed", "a() -> int = 1;\n", &[])
+            .expect("open a");
+        session
+            .open_unit("file:///b.zed", "b() -> int = 2;\n", &[])
+            .expect("open b");
+        session
+            .open_unit("file:///c.zed", "c() -> int = 3;\n", &[])
+            .expect("open c");
+        session
+            .open_unit("file:///closed.zed", "d() -> int = 4;\n", &[])
+            .expect("open closed");
+        let a_idx = session.by_uri["file:///a.zed"];
+        let b_idx = session.by_uri["file:///b.zed"];
+        let c_idx = session.by_uri["file:///c.zed"];
+        let closed_idx = session.by_uri["file:///closed.zed"];
+        session.units[closed_idx].closed = true;
+        session.units[a_idx].rev_deps.insert(closed_idx);
+        session.units[a_idx].rev_deps.insert(b_idx);
+        session.units[b_idx].rev_deps.insert(c_idx);
+        session.units[b_idx].interface_fingerprint = "stale-fingerprint".to_owned();
+
+        let recompiled = session
+            .propagate_dirty_cone(a_idx)
+            .expect("propagate dirty cone");
+        assert!(recompiled.contains(&"file:///b.zed".to_owned()));
+        assert!(recompiled.contains(&"file:///c.zed".to_owned()));
+        assert!(!recompiled.contains(&"file:///closed.zed".to_owned()));
+    }
 }

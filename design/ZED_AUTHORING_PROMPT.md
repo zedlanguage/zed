@@ -234,8 +234,7 @@ main() -> int {
 // Prefer bare atoms when an internal discriminant needs no wire integer encoding.
 type LogicOp = #bic | #orn | #eon;
 
-// Group related numeric hardware/wire constants into auto-total maps (zero `#notFound` on
-// in-domain keys!).
+// Group related wire constants into auto-total maps (zero `#notFound` on domain keys!).
 A64_LOGIC = { #bic -> 0, #orn -> 1, #eon -> 2 };
 
 A64_REG = { #fp -> 29, #lr -> 30, #sp -> 31 };
@@ -352,6 +351,8 @@ prefix_squares() -> [int] {
   sq.scan(0, (a, b) -> a + b)
 }
 
+lookup_or_zero(m: int ->? int, k: int) -> int = m.get(k) else #notFound -> 0;
+
 main() -> int {
   // Comprehension (`for`) builds a dense table; `Map()` handles sparse key-value lookups.
   sq = for i in 0..<4 { i * i };
@@ -359,7 +360,7 @@ main() -> int {
   m: int ->? int = Map();
   m1 = m.set(1, 10).set(2, 20);
   // Explicitly handle `#notFound` and `#outOfBounds` atoms at collection read sites.
-  got = m1.get(2) else #notFound -> 0;
+  got = lookup_or_zero(m1, 2);
   (sq[3] else #outOfBounds -> 0) + (ps[3] else #outOfBounds -> 0) + got
 }
 ```

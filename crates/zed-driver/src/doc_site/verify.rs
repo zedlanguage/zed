@@ -147,7 +147,12 @@ fn check_doc_unit(
         if !fence.is_zed() || fence.is_pseudo() {
             continue;
         }
-        match verify_one_fence(&fence.code, fence.is_no_run(), mode) {
+        match verify_one_fence_in_module(
+            &fence.code,
+            fence.is_no_run(),
+            mode,
+            Some(&ctx.module.source),
+        ) {
             Ok(()) => *fences_ok += 1,
             Err(msg) => errors.push(DocIssue {
                 module: ctx.module.mod_path.clone(),
@@ -203,24 +208,41 @@ fn verify_directive(
     }
 }
 
-/// Checks and optionally executes a single Zed documentation code fence.
-pub(super) fn verify_one_fence(code: &str, no_run: bool, mode: SyntaxMode) -> Result<(), String> {
+/// Checks and optionally executes a Zed doc fence, falling back to enclosing module scope.
+pub(super) fn verify_one_fence_in_module(
+    code: &str,
+    no_run: bool,
+    mode: SyntaxMode,
+    module_source: Option<&str>,
+) -> Result<(), String> {
     let expect_fail = code.contains('✗');
     let cleaned: String = code
         .lines()
         .map(|l| l.split('✗').next().unwrap_or(l))
         .collect::<Vec<_>>()
         .join("\n");
-    let unit =
+    let mut unit =
         match compile_source_with_mode("doc_fence.zed", &cleaned, CompileConfig::default(), mode) {
             Ok(u) => u,
             Err(e) => return Err(format!("doc fence compile error: {e}")),
         };
     if expect_fail {
-        if !unit.has_errors() {
-            return Err("doc fence marked `✗` unexpectedly succeeded".to_owned());
+        return if unit.has_errors() {
+            Ok(())
+        } else {
+            Err("doc fence marked `✗` unexpectedly succeeded".to_owned())
+        };
+    }
+    if unit.has_errors()
+        && let Some(mod_src) = module_source
+    {
+        let scoped = build_scoped_fence_source(mod_src, &cleaned);
+        if let Ok(scoped_unit) =
+            compile_source_with_mode("doc_fence.zed", &scoped, CompileConfig::default(), mode)
+            && !scoped_unit.has_errors()
+        {
+            unit = scoped_unit;
         }
-        return Ok(());
     }
     if unit.has_errors() {
         return Err(format!(
@@ -238,6 +260,34 @@ pub(super) fn verify_one_fence(code: &str, no_run: bool, mode: SyntaxMode) -> Re
         return Err(format!("doc fence runtime error: {e}"));
     }
     Ok(())
+}
+
+/// Prepends non-`main` declarations from `module_source` ahead of a doc fence snippet.
+fn build_scoped_fence_source(module_source: &str, cleaned_fence: &str) -> String {
+    let (mut prefix, mut skip, mut depth) =
+        (String::with_capacity(module_source.len()), false, 0usize);
+    for line in module_source.lines() {
+        let trim = line.trim_start();
+        let (opens, closes) = (line.matches('{').count(), line.matches('}').count());
+        if !skip && trim.starts_with("main(") {
+            depth = opens.saturating_sub(closes);
+            skip = !(depth == 0 && trim.ends_with(';'));
+            continue;
+        }
+        if skip {
+            depth = depth.saturating_add(opens).saturating_sub(closes);
+            skip = !(depth == 0 && (trim.ends_with('}') || trim.ends_with(';')));
+            continue;
+        }
+        prefix.push_str(line);
+        prefix.push('\n');
+    }
+    let trim_fence = cleaned_fence.trim();
+    if trim_fence.contains("main(") || trim_fence.contains("->") {
+        format!("{prefix}\n{trim_fence}\n")
+    } else {
+        format!("{prefix}\nmain() = {};\n", trim_fence.trim_end_matches(';'))
+    }
 }
 
 /// Verifies an executable Zed documentation fence across the full 4-way

@@ -140,7 +140,10 @@ fn protocol_commands_mcp_missing_args_and_default_explain_edges() {
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("missing `file` argument"), "{text}");
     assert!(text.contains(r#""id":4,"result""#), "{text}");
-    assert!(text.contains(r#""id":5,"error""#), "{text}");
+    assert!(
+        text.contains(r#""id":5,"result""#) && text.contains(r#""isError":true"#),
+        "{text}"
+    );
 }
 
 #[test]

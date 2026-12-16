@@ -314,6 +314,30 @@ pub(crate) fn suggest_field_typo_repairs(
     out
 }
 
+/// Ranks actual record/struct field typo repairs strictly before unary UFCS fallbacks.
+#[must_use]
+pub(crate) fn suggest_field_and_ufcs_typo_repairs(
+    interner: &Interner,
+    source: Option<&str>,
+    query: SymId,
+    replace_span: Span,
+    field_cands: &[SymId],
+    ufcs_cands: &[SymId],
+) -> Vec<RepairOption> {
+    let mut out = suggest_field_typo_repairs(interner, source, query, replace_span, field_cands);
+    if out.len() < 3 && !ufcs_cands.is_empty() {
+        for opt in suggest_field_typo_repairs(interner, source, query, replace_span, ufcs_cands) {
+            if out.len() >= 3 {
+                break;
+            }
+            if !out.iter().any(|e| e.description == opt.description) {
+                out.push(opt);
+            }
+        }
+    }
+    out
+}
+
 /// Computes the exact source span of the trailing field identifier in `recv.field`.
 #[must_use]
 pub(crate) fn field_ident_span(source: Option<&str>, expr_span: Span, field_name: &str) -> Span {

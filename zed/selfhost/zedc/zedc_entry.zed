@@ -173,7 +173,24 @@ import zedc.lsp_commands.{
   lsp_server_new,
 };
 
+import zedc.lsp_diagnostics.{
+  build_initialize_response,
+  build_on_type_formatting_response,
+  build_publish_diagnostics_notification,
+  build_pull_diagnostics_response,
+  build_reflow_comment_response,
+  byte_offset_to_lsp_pos,
+  lsp_severity_code,
+  write_diagnostic_capability,
+};
+
 import zedc.lsp_session_rpc.{dispatch_session_request, lsp_workspace_session_new};
+
+import zedc.mcp_schemas.{
+  write_mcp_initialize_result,
+  write_mcp_tool_call_result,
+  write_mcp_tools_list_result,
+};
 
 import zedc.mcp_patch_rpc.{handle_mcp_patch_apply, mcp_patch_session_new};
 

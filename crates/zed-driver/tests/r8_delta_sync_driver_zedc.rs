@@ -274,7 +274,7 @@ fn delta_sync_224_of_224_mirrors_hygiene_reachability_and_strict_docs() -> TestR
     audit_package_tree(
         "zedc",
         &repo_root().join("crates/zedc/src"),
-        59,
+        61,
         &zedc_helpers::zedc_dir(),
         vec![
             String::from("zedc.zedc_entry"),
