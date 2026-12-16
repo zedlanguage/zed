@@ -51,6 +51,7 @@ type LenScanStatus = #go | #empty | #refusal(TypeRefusal);
 ///
 /// ## Fields
 /// - [len]: Narrowed positive length domain.
+/// - [exact]: Functions whose parameter length was classified exactly.
 /// - [inexact]: Functions whose parameter length was not classified exactly.
 /// - [status]: Scan progress.
 struct LenScan { len: IntDomain, exact: [UnaryFnParts], inexact: [UnaryFnParts], status: LenScanStatus }
