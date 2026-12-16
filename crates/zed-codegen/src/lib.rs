@@ -65,6 +65,7 @@ mod rt_archive_abi;
 mod rt_archive_prune;
 mod rt_archive_src;
 pub mod rt_arith;
+mod rt_arith_fast;
 pub mod rt_atoms;
 mod rt_atoms_hole;
 pub mod rt_cast_str;
@@ -489,3 +490,5 @@ pub fn emit_object(graph: &ZirGraph, opt: OptLevel) -> Result<Vec<u8>, CodegenEr
 }
 #[cfg(test)]
 mod wave_o21_cov_tests_a;
+#[cfg(test)]
+mod wave_o32_rt_arith_cov;

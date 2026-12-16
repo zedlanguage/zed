@@ -151,6 +151,7 @@ const _: () = {
 impl Word {
     /// Constructs the unit value `()`.
     #[must_use]
+    #[inline(always)]
     pub const fn unit() -> Self {
         Self {
             tag: tag::UNIT,
@@ -160,6 +161,7 @@ impl Word {
 
     /// Constructs a boolean value word.
     #[must_use]
+    #[inline(always)]
     pub const fn bool(value: bool) -> Self {
         Self {
             tag: tag::BOOL,
@@ -169,6 +171,7 @@ impl Word {
 
     /// Constructs an inline 64-bit signed integer word.
     #[must_use]
+    #[inline(always)]
     pub const fn int(value: i64) -> Self {
         Self {
             tag: tag::INT,
@@ -192,6 +195,7 @@ impl Word {
 
     /// Constructs a bare failure/tag atom word (`#atom`).
     #[must_use]
+    #[inline(always)]
     pub const fn atom(id: u32) -> Self {
         Self {
             tag: tag::ATOM,
@@ -211,7 +215,11 @@ impl Word {
         reason = "unsafe-contract FFI Word constructor from raw register halves"
     )]
     #[must_use]
+    #[inline(always)]
     pub const unsafe fn from_raw_parts(tag: u64, payload: u64) -> Self {
+        if tag == tag::INT || tag == tag::HEAP_PTR {
+            return Self { tag, payload };
+        }
         let low = tag & 0xFF;
         if low == tag::SMALL_STR || low == tag::SMALL_BYTES {
             let len = ((tag >> 8) & 0xFF) as usize;
@@ -240,18 +248,21 @@ impl Word {
 
     /// Returns the raw discriminant tag of this word.
     #[must_use]
+    #[inline(always)]
     pub const fn tag(self) -> u64 {
         self.tag
     }
 
     /// Returns the raw payload bits of this word.
     #[must_use]
+    #[inline(always)]
     pub const fn payload(self) -> u64 {
         self.payload
     }
 
     /// Returns the raw payload bits of this word (alias for [`Word::payload`]).
     #[must_use]
+    #[inline(always)]
     pub const fn payload_bits(self) -> u64 {
         self.payload
     }
@@ -297,12 +308,14 @@ impl Word {
 
     /// Returns `true` if this word references an RC-managed heap object.
     #[must_use]
+    #[inline(always)]
     pub const fn is_heap_ptr(self) -> bool {
         self.tag == tag::HEAP_PTR && self.payload != 0
     }
 
     /// Returns `true` if this word is an immediate scalar requiring no RC operations.
     #[must_use]
+    #[inline(always)]
     pub const fn is_scalar(self) -> bool {
         self.tag != tag::HEAP_PTR
     }

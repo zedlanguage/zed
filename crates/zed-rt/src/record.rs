@@ -240,9 +240,9 @@ impl RtHeap {
     }
 
     /// Returns the sorted `[RecordField]` slice of a live [`ObjTag::Record`].
+    #[inline]
     pub(crate) fn record_fields_inner(&self, word: Word) -> Result<&[RecordField], RtError> {
-        let ptr = Self::ptr_of(word)?;
-        let hdr = self.header_inner(word)?;
+        let (ptr, hdr) = self.live_ptr_and_header(word)?;
         if hdr.tag != ObjTag::Record {
             return Err(RtError::TagMismatch {
                 expected: ObjTag::Record,
@@ -287,9 +287,8 @@ impl RtHeap {
         field_id: u32,
         new_val: Word,
     ) -> Result<Word, RtError> {
-        let ptr = Self::ptr_of(old)?;
-        let (len, unique) = {
-            let hdr = self.header_inner(old)?;
+        let (ptr, len, unique) = {
+            let (ptr, hdr) = self.live_ptr_and_header(old)?;
             if hdr.tag != ObjTag::Record {
                 return Err(RtError::TagMismatch {
                     expected: ObjTag::Record,
@@ -297,6 +296,7 @@ impl RtHeap {
                 });
             }
             (
+                ptr,
                 hdr.len as usize,
                 hdr.refcount.load(std::sync::atomic::Ordering::Relaxed) == 1,
             )

@@ -96,6 +96,13 @@ impl BoxedIntArgs {
 /// `Eq`, `Ne`, `Lt`, `Le`, `Gt`, and `Ge` when at least one operand is a
 /// `BoxedWord`, falling back coldly to `zed_jit_prim_binary` on non-`tag::INT`
 /// tags, signed 64-bit overflow, negative dividends, or non-positive divisors.
+const OP_BIT_AND: u32 = 19;
+const OP_BIT_OR: u32 = 20;
+const OP_BIT_XOR: u32 = 21;
+const OP_SHL: u32 = 23;
+const OP_SHR: u32 = 24;
+const SHIFT_BITS_LIMIT: i64 = 64;
+
 pub(crate) fn try_emit_boxed_int_fast<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -103,10 +110,12 @@ pub(crate) fn try_emit_boxed_int_fast<M: Module>(
     rhs: SsaVal,
     out_repr: ValRepr,
 ) -> Option<SsaVal> {
-    if !crate::ssa_flat_mut::prefer_inline_fast_path(fl) {
+    let args = BoxedIntArgs::from_ssa(lhs, rhs)?;
+    if !matches!(args, BoxedIntArgs::BothI64 { .. })
+        && !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl)
+    {
         return None;
     }
-    let args = BoxedIntArgs::from_ssa(lhs, rhs)?;
     let arith_op = match op {
         PrimOp::Add => Some(1),
         PrimOp::Sub => Some(2),
@@ -116,13 +125,29 @@ pub(crate) fn try_emit_boxed_int_fast<M: Module>(
     if let Some(opcode) = arith_op {
         return Some(emit_boxed_int_arith(fl, op, opcode, args));
     }
+    if matches!(op, PrimOp::Shl | PrimOp::Shr) {
+        let opcode = if op == PrimOp::Shl { OP_SHL } else { OP_SHR };
+        return Some(emit_boxed_int_shift(fl, op, opcode, args));
+    }
     let tag_ok = args.emit_tag_ok(fl)?;
+    if let Some(opcode) = bitop_opcode(op) {
+        return Some(emit_boxed_int_bitop(fl, op, opcode, args, tag_ok));
+    }
     if matches!(op, PrimOp::Div | PrimOp::Mod) {
         let opcode = if op == PrimOp::Div { 4 } else { 5 };
         return Some(emit_boxed_int_div_mod(fl, op, opcode, args, tag_ok));
     }
     let (cc, opcode) = int_cmp_cc(op)?;
     Some(emit_boxed_int_cmp(fl, opcode, cc, args, tag_ok, out_repr))
+}
+
+fn bitop_opcode(op: PrimOp) -> Option<u32> {
+    Some(match op {
+        PrimOp::BitAnd => OP_BIT_AND,
+        PrimOp::BitOr => OP_BIT_OR,
+        PrimOp::BitXor => OP_BIT_XOR,
+        _ => return None,
+    })
 }
 
 fn int_cmp_cc(op: PrimOp) -> Option<(IntCC, u32)> {
@@ -322,4 +347,108 @@ fn emit_boxed_int_cmp<M: Module>(
     } else {
         SsaVal::Word(ps[0], ps[1])
     }
+}
+
+/// Inline `tag::INT` fast path for `BitAnd`, `BitOr`, and `BitXor` when at
+/// least one operand is a `BoxedWord` (zero overflow risk for two `i64`s).
+fn emit_boxed_int_bitop<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    opcode: u32,
+    args: BoxedIntArgs,
+    tag_ok: Value,
+) -> SsaVal {
+    let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
+    let (pa, pb) = args.payloads();
+    let fast_blk = fl.builder.create_block();
+    let slow_blk = fl.builder.create_block();
+    let merge_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(slow_blk);
+    fl.builder.append_block_param(merge_blk, types::I64);
+    fl.builder.append_block_param(merge_blk, types::I64);
+    fl.builder.ins().brif(tag_ok, fast_blk, &[], slow_blk, &[]);
+
+    fl.builder.switch_to_block(fast_blk);
+    fl.builder.seal_block(fast_blk);
+    let res = match op {
+        PrimOp::BitAnd => fl.builder.ins().band(pa, pb),
+        PrimOp::BitOr => fl.builder.ins().bor(pa, pb),
+        _ => fl.builder.ins().bxor(pa, pb),
+    };
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(int_tag), BlockArg::Value(res)]);
+
+    fl.builder.switch_to_block(slow_blk);
+    fl.builder.seal_block(slow_blk);
+    let (at, bt) = args.tags_with_default(int_tag);
+    let (rt, rp) = call_prim_binary_raw(fl, opcode, at, pa, bt, pb);
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
+
+    fl.builder.switch_to_block(merge_blk);
+    fl.builder.seal_block(merge_blk);
+    let ps = fl.builder.block_params(merge_blk);
+    SsaVal::Word(ps[0], ps[1])
+}
+
+/// Inline `tag::INT` fast path for `Shl` and `Shr` when `0 <= pb < 64` (with
+/// exact signed roundtrip overflow check `(pa << pb) >> pb == pa` for `Shl`).
+fn emit_boxed_int_shift<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    opcode: u32,
+    args: BoxedIntArgs,
+) -> SsaVal {
+    let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
+    let (pa, pb) = args.payloads();
+    let shift_ok = fl
+        .builder
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedLessThan, pb, SHIFT_BITS_LIMIT);
+    let ok = match args.emit_tag_ok(fl) {
+        Some(tag_ok) => fl.builder.ins().band(tag_ok, shift_ok),
+        None => shift_ok,
+    };
+    let fast_blk = fl.builder.create_block();
+    let slow_blk = fl.builder.create_block();
+    let merge_blk = fl.builder.create_block();
+    fl.builder.set_cold_block(slow_blk);
+    fl.builder.append_block_param(merge_blk, types::I64);
+    fl.builder.append_block_param(merge_blk, types::I64);
+    fl.builder.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
+
+    fl.builder.switch_to_block(fast_blk);
+    fl.builder.seal_block(fast_blk);
+    if op == PrimOp::Shr {
+        let res = fl.builder.ins().sshr(pa, pb);
+        fl.builder
+            .ins()
+            .jump(merge_blk, &[BlockArg::Value(int_tag), BlockArg::Value(res)]);
+    } else {
+        let res = fl.builder.ins().ishl(pa, pb);
+        let back = fl.builder.ins().sshr(res, pb);
+        let ovf = fl.builder.ins().icmp(IntCC::NotEqual, back, pa);
+        fl.builder.ins().brif(
+            ovf,
+            slow_blk,
+            &[],
+            merge_blk,
+            &[BlockArg::Value(int_tag), BlockArg::Value(res)],
+        );
+    }
+
+    fl.builder.switch_to_block(slow_blk);
+    fl.builder.seal_block(slow_blk);
+    let (at, bt) = args.tags_with_default(int_tag);
+    let (rt, rp) = call_prim_binary_raw(fl, opcode, at, pa, bt, pb);
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
+
+    fl.builder.switch_to_block(merge_blk);
+    fl.builder.seal_block(merge_blk);
+    let ps = fl.builder.block_params(merge_blk);
+    SsaVal::Word(ps[0], ps[1])
 }

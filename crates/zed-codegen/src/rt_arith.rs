@@ -306,6 +306,12 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_binary(
     b_tag: u64,
     b_payload: u64,
 ) -> Word {
+    if !ctx.is_null()
+        && let Some(fast) =
+            crate::rt_arith_fast::try_fast_scalar_binary(op, a_tag, a_payload, b_tag, b_payload)
+    {
+        return fast;
+    }
     // SAFETY: JIT caller provides valid `ctx`, `atoms`, and live `a`/`b`.
     unsafe {
         let a = Word::from_raw_parts(a_tag, a_payload);
@@ -359,9 +365,9 @@ unsafe fn eval_arith_binary(
         }
         if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
             return if is_f32 {
-                eval_f32_arith(op, at, x as f32, y as f32)
+                crate::rt_arith_fast::eval_f32_arith(op, at, x as f32, y as f32)
             } else {
-                eval_f64_arith(op, at, x, y)
+                crate::rt_arith_fast::eval_f64_arith(op, at, x, y)
             };
         }
         if op == 8
@@ -402,30 +408,6 @@ fn eval_int_arith(ctx: &mut RtContext, op: u32, at: &AtomTable, x: &Int, y: &Int
     }
 }
 
-fn eval_f32_arith(op: u32, at: &AtomTable, x: f32, y: f32) -> Word {
-    let raw = match op {
-        1 => x + y,
-        2 => x - y,
-        3 => x * y,
-        4 => x / y,
-        5 => x % y,
-        _ => return Word::atom(at.type_mismatch),
-    };
-    Word::f64(f64::from(CanonF32::new(raw).get()))
-}
-
-fn eval_f64_arith(op: u32, at: &AtomTable, x: f64, y: f64) -> Word {
-    let raw = match op {
-        1 => x + y,
-        2 => x - y,
-        3 => x * y,
-        4 => x / y,
-        5 => x % y,
-        _ => return Word::atom(at.type_mismatch),
-    };
-    Word::f64(raw)
-}
-
 fn eval_rat_arith(ctx: &mut RtContext, op: u32, at: &AtomTable, x: &Rat, y: &Rat) -> Word {
     match op {
         1 => rat_to_word_with_atom(ctx, &x.add(y), at.alloc_failed),
@@ -447,14 +429,6 @@ unsafe fn eval_logic_bit_binary(
     a: Word,
     b: Word,
 ) -> Word {
-    if let (Some(x), Some(y)) = (a.as_bool(), b.as_bool()) {
-        return match op {
-            15 => Word::bool(x && y),
-            16 => Word::bool(x || y),
-            18 => Word::bool(x ^ y),
-            _ => Word::atom(at.type_mismatch),
-        };
-    }
     // SAFETY: Caller guarantees `a` and `b` are live words in `ctx.heap`.
     if let (Some(x), Some(y)) = unsafe { (word_to_int(ctx, a), word_to_int(ctx, b)) } {
         let out = match op {

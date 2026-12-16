@@ -96,6 +96,11 @@ prefer_inline_fast_path_for_module(func_count: int, node_count: int) -> bool = f
   <= large_module_inline_cap()
   && node_count <= large_module_node_cap();
 
+/// Returns `true` when inline RC/record/boxed-int fast paths are enabled: either the module fits within
+/// inline caps or emission is inside a hot loop (`Theta` / self-tail loop).
+in_hot_loop_or_small_module(func_count: int, node_count: int, in_loop: bool) -> bool = in_loop
+  || prefer_inline_fast_path_for_module(func_count, node_count);
+
 /// Returns `true` when a non-atomic `rc` value qualifies for inline `rc += 1` (`is_inc == true`:
 /// `1 <= rc <= i64::MAX - 1`) or inline `rc -= 1` (`is_inc == false`: `2 <= rc <= i64::MAX`).
 rc_qualifies_inline_fast(rc: int, is_inc: bool) -> bool {

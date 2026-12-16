@@ -1,0 +1,86 @@
+//! Zero-allocation scalar (`tag::INT` and `tag::BOOL`) fast paths for `zed_jit_prim_binary`, bypassing
+//! `Word::from_raw_parts`, `user_atom_id_of`, `zed_num::Int`, and `BigInt` allocations on non-overflowing
+//! inline operands.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_arith_fast.rs
+
+import rt.word.{Word, word_bool, word_int};
+
+import rt.word_atoms.{tag_bool, tag_int};
+
+/// Compact opcode and signed 64-bit integer range constants for the inline scalar fast path.
+local FAST_OP = {
+  #add -> 1,
+  #sub -> 2,
+  #mul -> 3,
+  #div -> 4,
+  #mod -> 5,
+  #eq -> 9,
+  #ne -> 10,
+  #lt -> 11,
+  #le -> 12,
+  #gt -> 13,
+  #ge -> 14,
+  #and -> 15,
+  #or -> 16,
+  #xor -> 18,
+  #bitAnd -> 19,
+  #bitOr -> 20,
+  #bitXor -> 21,
+  #shl -> 23,
+  #shr -> 24,
+  #shiftBitsLimit -> 64,
+  #i64Min -> -9223372036854775808,
+  #i64Max -> 9223372036854775807,
+};
+
+/// Returns `true` iff [v] fits in a signed 64-bit inline `tag::INT` payload.
+local fits_i64(v: int) -> bool = v >= FAST_OP[#i64Min] && v <= FAST_OP[#i64Max];
+
+/// Attempts to evaluate a binary primitive directly on raw `(tag, payload)` scalar halves when both operands
+/// are inline `tag::INT` or `tag::BOOL`.
+try_fast_scalar_binary(op: int, a_tag: int, a_payload: int, b_tag: int, b_payload: int) -> #none
+  | #some(Word) {
+  if a_tag == tag_int() && b_tag == tag_int() { try_fast_i64_binary(op, a_payload, b_payload) } else if a_tag
+    == tag_bool()
+    && b_tag == tag_bool() { try_fast_bool_binary(op, a_payload != 0, b_payload != 0) } else { #none }
+}
+
+/// Evaluates non-overflowing inline `i64` arithmetic, comparison, bitwise, and shift opcodes.
+local try_fast_i64_binary(op: int, x: int, y: int) -> #none | #some(Word) {
+  if op == FAST_OP[#add] {
+    r = x + y;
+    if fits_i64(r) then #some(word_int(r)) else #none
+  } else if op == FAST_OP[#sub] {
+    r = x - y;
+    if fits_i64(r) then #some(word_int(r)) else #none
+  } else if op == FAST_OP[#mul] {
+    r = x * y;
+    if fits_i64(r) then #some(word_int(r)) else #none
+  } else if op == FAST_OP[#div] && x >= 0 && y > 0 { #some(word_int(x div y)) } else if op == FAST_OP[#mod]
+    && x >= 0
+    && y > 0 { #some(word_int(x mod y)) } else if op == FAST_OP[#eq] { #some(word_bool(x == y)) } else if op
+    == FAST_OP[#ne] { #some(word_bool(x != y)) } else if op == FAST_OP[#lt] {
+    #some(word_bool(x < y))
+  } else if op == FAST_OP[#le] { #some(word_bool(x <= y)) } else if op == FAST_OP[#gt] {
+    #some(word_bool(x > y))
+  } else if op == FAST_OP[#ge] { #some(word_bool(x >= y)) } else if op == FAST_OP[#bitAnd] {
+    #some(word_int(bitAnd(x, y)))
+  } else if op == FAST_OP[#bitOr] { #some(word_int(bitOr(x, y))) } else if op == FAST_OP[#bitXor] {
+    #some(word_int(bitXor(x, y)))
+  } else if op == FAST_OP[#shl] && y >= 0 && y < FAST_OP[#shiftBitsLimit] {
+    r = shl(x, y);
+    if fits_i64(r) then #some(word_int(r)) else #none
+  } else if op == FAST_OP[#shr] && y >= 0 && y < FAST_OP[#shiftBitsLimit] {
+    #some(word_int(shr(x, y)))
+  } else { #none }
+}
+
+/// Evaluates inline `bool` equality and logical binary opcodes.
+local try_fast_bool_binary(op: int, x: bool, y: bool) -> #none | #some(Word) {
+  if op == FAST_OP[#eq] { #some(word_bool(x == y)) } else if op == FAST_OP[#ne] || op == FAST_OP[#xor] {
+    #some(word_bool(x != y))
+  } else if op == FAST_OP[#and] { #some(word_bool(x && y)) } else if op == FAST_OP[#or] {
+    #some(word_bool(x || y))
+  } else { #none }
+}

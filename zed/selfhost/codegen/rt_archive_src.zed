@@ -17,6 +17,7 @@ archive_rt_modules() -> [Utf8String] {
     "rt_atoms_hole",
     "rt_cli",
     "rt_arith",
+    "rt_arith_fast",
     "rt_cmp",
     "rt_coll",
     "rt_coll_seq",

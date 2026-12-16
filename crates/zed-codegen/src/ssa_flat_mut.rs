@@ -161,7 +161,7 @@ pub(crate) fn emit_record_get_fast<M: Module>(
 ) -> SsaVal {
     let rec_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let (rt, rp) = box_to_word(&mut fl.builder, rec_val);
-    if !prefer_inline_fast_path(fl)
+    if !in_hot_loop_or_small_module(fl)
         || inputs
             .first()
             .is_some_and(|&v| fl.mctx.ct_rc_scopes.is_ct(fl.mctx.zir, v))
@@ -223,7 +223,7 @@ pub(crate) fn emit_record_with_fast<M: Module>(
     let new_val = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
     let (bt, bp) = box_to_word(&mut fl.builder, base_val);
     let (vt, vp) = box_to_word(&mut fl.builder, new_val);
-    if !prefer_inline_fast_path(fl)
+    if !in_hot_loop_or_small_module(fl)
         || inputs
             .first()
             .is_some_and(|&v| fl.mctx.ct_rc_scopes.is_ct(fl.mctx.zir, v))
@@ -350,7 +350,7 @@ fn emit_inline_rc_step<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vid: ValueId
     let SsaVal::Word(wt, wp) = fl.val(vid) else {
         return;
     };
-    if !prefer_inline_fast_path(fl) {
+    if !in_hot_loop_or_small_module(fl) {
         emit_heap_guarded_rc_call(fl, sym, wt, wp);
         return;
     }
