@@ -365,6 +365,9 @@ local push_select_rules(out: [EGraphRewriteRule]) -> [EGraphRewriteRule] {
   o2.push(make_ctselect_const(15, "ctselect_false", false, 1))
 }
 
+/// IEEE-754 binary64 bit pattern of `1.0_f64`.
+local F64_ONE_BITS = 0x3FF0_0000_0000_0000;
+
 /// Appends explicit opt-in IEEE float `@approx` / `#reals` rules (`ids 17..=19`) onto [out].
 ///
 /// ## Params
@@ -374,7 +377,7 @@ local push_select_rules(out: [EGraphRewriteRule]) -> [EGraphRewriteRule] {
 /// Extended rule array.
 local push_float_approx_rules(out: [EGraphRewriteRule]) -> [EGraphRewriteRule] {
   o1 = out.push(make_float_ac_identity(17, "float_add_zero", eac_add(), 0));
-  o2 = o1.push(make_float_ac_identity(18, "float_mul_one", eac_mul(), 0x3FF0_0000_0000_0000));
+  o2 = o1.push(make_float_ac_identity(18, "float_mul_one", eac_mul(), F64_ONE_BITS));
   // Rule 19: `x - x -> 0.0_f64` (`FloatClassOnly`, `ApproxOrReals`).
   (b1, x) = epb_var(epb_new(), 0);
   (b2, root) = epb_binary(b1, ebop_sub(), x, x);

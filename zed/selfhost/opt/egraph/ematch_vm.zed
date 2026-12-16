@@ -102,7 +102,7 @@ struct AcPermWork { slot: int, mask: int, regs: [int] }
 /// ## Returns
 /// Tuple `(updated_buf, top + 1)`.
 local ac_work_push(buf: [AcPermWork], top: int, item: AcPermWork) -> ([AcPermWork], int) {
-  if top < buf.len { (buf.set(top, item) else #outOfBounds -> [], top + 1) } else {
+  if top >= 0 && top < buf.len { (buf.set(top, item) else #outOfBounds -> [], top + 1) } else {
     (buf.push(item), top + 1)
   }
 }

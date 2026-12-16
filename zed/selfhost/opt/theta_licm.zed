@@ -2,9 +2,13 @@
 //!
 //! Mirrors: crates/zed-opt/src/theta_licm.rs
 //!
-//! Mirrors: crates/zed-opt/src/theta_iv_eval.rs, crates/zed-opt/src/theta_iv_refine.rs
+//! Mirrors: crates/zed-opt/src/theta_iv_eval.rs
 //!
-//! Mirrors: crates/zed-opt/src/theta_acc_refine.rs, crates/zed-opt/src/theta_arr_refine.rs
+//! Mirrors: crates/zed-opt/src/theta_iv_refine.rs
+//!
+//! Mirrors: crates/zed-opt/src/theta_acc_refine.rs
+//!
+//! Mirrors: crates/zed-opt/src/theta_arr_refine.rs
 //!
 //! Mirrors: crates/zed-opt/src/theta_iv_tests.rs
 //!

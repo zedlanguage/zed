@@ -1,8 +1,12 @@
 //! Domain-return and path-overlap checks for `Wave O22A` recursive-to-DP planning.
 //!
-//! Mirrors: crates/zed-opt/src/rec_dp/analyze_domain.rs, crates/zed-opt/src/rec_dp/guard.rs
+//! Mirrors: crates/zed-opt/src/rec_dp/analyze_domain.rs
 //!
-//! Mirrors: crates/zed-opt/src/rec_dp/lower_matrix.rs, crates/zed-opt/src/rec_dp/lower_nd.rs
+//! Mirrors: crates/zed-opt/src/rec_dp/guard.rs
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/lower_matrix.rs
+//!
+//! Mirrors: crates/zed-opt/src/rec_dp/lower_nd.rs
 
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 

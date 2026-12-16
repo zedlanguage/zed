@@ -1,7 +1,9 @@
 //! Operation presence bitmasks, child-region traversal, `Join3` flags, and iterative type/value helpers.
 //!
-//! Mirrors: crates/zed-opt/src/laws/purity_cache.rs (and stateless type/equality helpers from `guards.rs` and
-//! `linear.rs`) in pure `SyntaxMode::DotAssign` Zed directly over live `zir.*` types.
+//! Mirrors: crates/zed-opt/src/laws/purity_cache.rs
+//!
+//! Includes stateless type/equality helpers from `guards.rs` and `linear.rs` in pure `SyntaxMode::DotAssign`
+//! Zed directly over live `zir.*` types.
 
 import ds.id.{ints_eq};
 

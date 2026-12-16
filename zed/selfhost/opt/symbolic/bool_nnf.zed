@@ -127,7 +127,7 @@ local bpost_push(stk: [BoolPostFrame], sp: int, v: BoolPostFrame) -> ([BoolPostF
 /// Tuple `(postorder_ids, refusal)`.
 postorder_bool(arena: SymArena, root: int, op_name: Utf8String, budget: WorkBudget) -> ([int], SymRefusal) {
   cap_raw = budget.limit * 8;
-  node_cap = if cap_raw > 256 then cap_raw else 256;
+  node_cap = if cap_raw > NNF_MIN_NODE_CAP then cap_raw else NNF_MIN_NODE_CAP;
   res = loop {
     initial state = fast_set_new();
     initial stk = [BoolPostFrame(id: root, ready: false)];
@@ -210,7 +210,25 @@ make_bool_result(arena: SymArena, init_d: Digest, expr: int, rule: int) -> SymTr
 /// Unique integer key.
 local nnf_key(id: int, neg: bool) -> int = id * 2 + (if neg then 1 else 0);
 
-/// Iterative NNF worklist step (`kind: 0=Enter, 1=Forward, 2=BuildBin`).
+/// Minimum node cap for NNF rewriting (`max(256, 8 * budget.limit)`).
+local NNF_MIN_NODE_CAP = 256;
+
+/// Worklist step kind for entering a node.
+local NNF_STEP_ENTER = 0;
+
+/// Worklist step kind for forwarding a memoized child result.
+local NNF_STEP_FORWARD = 1;
+
+/// Worklist step kind for building a binary connective.
+local NNF_STEP_BUILD_BIN = 2;
+
+/// Binary connective tag for `And`.
+local NNF_OP_AND = 0;
+
+/// Binary connective tag for `Or`.
+local NNF_OP_OR = 1;
+
+/// Iterative NNF worklist step (`kind: NNF_STEP_ENTER | NNF_STEP_FORWARD | NNF_STEP_BUILD_BIN`).
 ///
 /// ## Fields
 /// - [kind]: step discriminant (`0`, `1`, or `2`).
@@ -275,7 +293,9 @@ local nnf_forward(key: int, child_k: int, child_id: int) -> NnfStep = NnfStep(
 
 /// Pushes [v] onto an $O(1)$ cursor-indexed [NnfStep] stack `(work, wp)`.
 local nstk_push(work: [NnfStep], wp: int, v: NnfStep) -> ([NnfStep], int) {
-  if wp < work.len { (work.set(wp, v) else #outOfBounds -> [], wp + 1) } else { (work.push(v), wp + 1) }
+  if wp >= 0 && wp < work.len { (work.set(wp, v) else #outOfBounds -> [], wp + 1) } else {
+    (work.push(v), wp + 1)
+  }
 }
 
 /// Pushes a binary NNF build frame and its two operand enter frames onto `(work, wp)`.
@@ -291,7 +311,17 @@ local push_nnf_bin(
 ) -> ([NnfStep], int) {
   lk = nnf_key(lid, lneg);
   rk = nnf_key(rid, rneg);
-  build = NnfStep(kind: 2, key:, id: 0, neg: false, op:, lhs_k: lk, lhs_id: lid, rhs_k: rk, rhs_id: rid);
+  build = NnfStep(
+    kind: NNF_STEP_BUILD_BIN,
+    key:,
+    id: 0,
+    neg: false,
+    op:,
+    lhs_k: lk,
+    lhs_id: lid,
+    rhs_k: rk,
+    rhs_id: rid,
+  );
   (w1, p1) = nstk_push(work, wp, build);
   (w2, p2) = nstk_push(w1, p1, nnf_enter(rid, rneg));
   nstk_push(w2, p2, nnf_enter(lid, lneg))
@@ -357,7 +387,7 @@ local step_enter_nnf(
 /// Tuple `(updated_arena, nnf_sym_id, refusal)`.
 compute_nnf(arena: SymArena, root: int, carrier: int, budget: WorkBudget) -> (SymArena, int, SymRefusal) {
   cap_raw = budget.limit * 8;
-  node_cap = if cap_raw > 256 then cap_raw else 256;
+  node_cap = if cap_raw > NNF_MIN_NODE_CAP then cap_raw else NNF_MIN_NODE_CAP;
   rk = nnf_key(root, false);
   res = loop {
     initial .ar = arena;
@@ -368,21 +398,21 @@ compute_nnf(arena: SymArena, root: int, carrier: int, budget: WorkBudget) -> (Sy
     while wp > 0 && !refusal_is_err(err);
     wp1 = wp - 1;
     top = work[wp1] else #outOfBounds -> nnf_step_empty();
-    if top.kind == 0 {
+    if top.kind == NNF_STEP_ENTER {
       (a1, m1, w2, p2, e1) = step_enter_nnf(ar, top.id, top.neg, carrier, node_cap, budget, memo, work, wp1);
       ar' = a1;
       memo' = m1;
       work' = w2;
       wp' = p2;
       err' = e1;
-    } else if top.kind == 1 {
+    } else if top.kind == NNF_STEP_FORWARD {
       v = memo.get(top.lhs_k) else #notFound -> top.lhs_id;
       memo' = memo.set(top.key, v);
       wp' = wp1;
     } else {
       lid = memo.get(top.lhs_k) else #notFound -> top.lhs_id;
       rid = memo.get(top.rhs_k) else #notFound -> top.rhs_id;
-      (a1, built) = if top.op == 0 { sym_and(ar, lid, rid) } else if top.op == 1 {
+      (a1, built) = if top.op == NNF_OP_AND { sym_and(ar, lid, rid) } else if top.op == NNF_OP_OR {
         sym_or(ar, lid, rid)
       } else { sym_xor(ar, lid, rid) };
       ar' = a1;

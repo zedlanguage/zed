@@ -1,7 +1,9 @@
 //! Closed `i64` integer interval propagation across ZIR `Const`, `Prim`, `Gamma`, and `ElseHandle` nodes
 //! (`Wave O21`).
 //!
-//! Mirrors: crates/zed-opt/src/int_interval_prop.rs, crates/zed-opt/src/int_interval_prop_tests.rs
+//! Mirrors: crates/zed-opt/src/int_interval_prop.rs
+//!
+//! Mirrors: crates/zed-opt/src/int_interval_prop_tests.rs
 //!
 //! Mirrors: crates/zed-opt/src/int_interval_prop_byte_tests.rs
 //!

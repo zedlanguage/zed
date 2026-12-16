@@ -1,6 +1,8 @@
 //! Zero-allocation constant-map lowering (`MapMake` / 0-arg helper maps).
 //!
-//! Mirrors: crates/zed-opt/src/const_map_lower.rs, crates/zed-opt/src/const_map_lower_emit.rs
+//! Mirrors: crates/zed-opt/src/const_map_lower.rs
+//!
+//! Mirrors: crates/zed-opt/src/const_map_lower_emit.rs
 //!
 //! ## Invariants
 //! - Deduplicates constant map keys with last-wins semantics while preserving insertion order.

@@ -1,24 +1,24 @@
 //! Inter-procedural producer-consumer collection deforestation and stream consumer hoisting.
 //!
-//! Mirrors: crates/zed-opt/src/cross_fn_fuse/mod.rs, crates/zed-opt/src/cross_fn_fuse/analyze.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/mod.rs
 //!
-//! Mirrors: crates/zed-opt/src/cross_fn_fuse/clone.rs, crates/zed-opt/src/cross_fn_fuse/hoist.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/analyze.rs
 //!
-//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_consumer.rs, crates/zed-opt/src/cross_fn_fuse/lower.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/clone.rs
 //!
-//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_emit.rs, crates/zed-opt/src/cross_fn_fuse/hoist_range.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist.rs
 //!
-//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_slice.rs, crates/zed-opt/src/cross_fn_fuse/role_scan.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_consumer.rs
 //!
-//! Mirrors: crates/zed-opt/src/cross_fn_fuse/simplify.rs, crates/zed-opt/src/cross_fn_fuse/sites.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/lower.rs
 //!
-//! Mirrors: crates/zed-opt/src/cross_fn_fuse/tests.rs, crates/zed-opt/src/cross_fn_fuse/guards_tests.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_emit.rs
 //!
-//! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_a_tests.rs, crates/zed-opt/src/cross_fn_fuse/cov_b_tests.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/role_scan.rs
 //!
-//! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_c_tests.rs, crates/zed-opt/src/cross_fn_fuse/cov_d_tests.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/simplify.rs
 //!
-//! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_e_tests.rs
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/sites.rs
 
 import opt.cross_fn_fuse_ext.{test_cross_fn_fuse_ext};
 
@@ -290,7 +290,7 @@ local scan_site_consumers(env: SweepEnv, site: CrossFnClusterSite) -> (int, int)
   prod = env.fs[site.producer_id] else #outOfBounds -> empty_summary(-1);
   c_rec = env.rec[site.caller_id] else #outOfBounds -> true;
   res = loop j {
-    initial .bad: int = -1;
+    initial .bad = -1;
     initial .cost: int = prod.node_count;
     while j < site.consumer_ids.len && bad < 0;
     cid = site.consumer_ids[j] else #outOfBounds -> -1;
@@ -330,7 +330,7 @@ local run_enabled_fusion_sweep(
   rlist = classify_module_collection_roles(funcs_in, cfg_in);
   env = SweepEnv(fs: funcs_in, rec: rmask, roles: rlist, c: cfg_in);
   total_v = loop i {
-    initial .s: int = 0;
+    initial .s = 0;
     while i < n;
     f = funcs_in[i] else #outOfBounds -> empty_summary(i);
     s' = s + f.node_count;
@@ -343,7 +343,7 @@ local run_enabled_fusion_sweep(
   }.acc;
   loop i {
     initial .st: CrossFnFuseStats = cross_fn_fuse_empty_stats();
-    initial .mg: int = 0;
+    initial .mg = 0;
     initial .cg: [int] = init_cg;
     while i < sites.len;
     site = sites[i] else #outOfBounds -> empty_site();
@@ -409,7 +409,7 @@ eval_materialized_range_then_fold(prod: RangeProducerSpec, cons: FoldConsumerSpe
 /// Zero-RAM hoisted stream evaluator folding `0..<prod.limit` directly in scalar registers.
 hoist_range_producer_to_fold(prod: RangeProducerSpec, cons: FoldConsumerSpec) -> int = loop i {
   initial .acc: int = cons.init_acc;
-  initial .emit_idx: int = 0;
+  initial .emit_idx = 0;
   while i < prod.limit;
   v = i * prod.scale + prod.bias;
   keep = !prod.keep_even || v mod 2 == 0;
@@ -427,7 +427,7 @@ hoist_horizontal_two_consumers(
   res = loop i {
     initial .a1: int = first_cons.init_acc;
     initial .a2: int = second_cons.init_acc;
-    initial .k: int = 0;
+    initial .k = 0;
     while i < prod_spec.limit;
     v = i * prod_spec.scale + prod_spec.bias;
     keep = !prod_spec.keep_even || v mod 2 == 0;
@@ -442,8 +442,8 @@ hoist_horizontal_two_consumers(
 
 /// Zero-RAM hoisted stateful stream chain (`stream_diff(stream_integrate(xs))`) carrying internal state.
 hoist_stateful_integrate_then_diff(xs: [int]) -> [int] = loop i {
-  initial .acc: int = 0;
-  initial .prev: int = 0;
+  initial .acc = 0;
+  initial .prev = 0;
   initial .out: [int] = [];
   while i < xs.len;
   v = xs[i] else #outOfBounds -> 0;

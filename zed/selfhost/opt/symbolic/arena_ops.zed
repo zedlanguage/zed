@@ -400,7 +400,9 @@ struct FormatStep { is_emit: bool, id: int, text: Utf8String }
 
 /// Pushes [v] onto an $O(1)$ cursor-indexed [FormatStep] stack `(stk, sp)`.
 local fstk_push(stk: [FormatStep], sp: int, v: FormatStep) -> ([FormatStep], int) {
-  if sp < stk.len { (stk.set(sp, v) else #outOfBounds -> [], sp + 1) } else { (stk.push(v), sp + 1) }
+  if sp >= 0 && sp < stk.len { (stk.set(sp, v) else #outOfBounds -> [], sp + 1) } else {
+    (stk.push(v), sp + 1)
+  }
 }
 
 /// Returns prefix and suffix delimiters for unary operator tag [tag].

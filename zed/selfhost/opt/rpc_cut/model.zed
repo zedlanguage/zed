@@ -330,33 +330,36 @@ rpc_graph_validate(g: RpcGraph) -> #ok | RpcCutError {
       };
     };
     if bad_node.found >= 0 { #malformedNodeIndex(bad_node.found, bad_node.actual) } else {
+      edge_ok = 0;
+      edge_bad_ep = 1;
+      edge_empty_kp = 2;
+      edge_bad_cost = 3;
       bad_edge = loop ei {
-        initial .kind = 0;
+        initial .kind = edge_ok;
         initial .eidx = -1;
         initial .esrc = -1;
         initial .edst = -1;
         initial .ecost = 0;
-        while ei < g.edges.len && kind == 0;
+        while ei < g.edges.len && kind == edge_ok;
         e = g.edges[ei] else #outOfBounds -> empty_rpc_edge();
         if e.src < 0 || e.src >= n || e.dst < 0 || e.dst >= n {
-          kind' = 1;
+          kind' = edge_bad_ep;
           eidx' = ei;
           esrc' = e.src;
           edst' = e.dst;
         } else if e.keypath.byte_len == 0 {
-          kind' = 2;
+          kind' = edge_empty_kp;
           eidx' = ei;
         } else if e.wire_cost < 1 || e.wire_cost > max_wire_cost() {
-          kind' = 3;
+          kind' = edge_bad_cost;
           eidx' = ei;
           ecost' = e.wire_cost;
         };
       };
-      if bad_edge.kind == 1 {
+      if bad_edge.kind == edge_bad_ep {
         #invalidEdgeEndpoint(bad_edge.eidx, bad_edge.esrc, bad_edge.edst)
-      } else if bad_edge.kind == 2 { #emptyKeypath(bad_edge.eidx) } else if bad_edge.kind == 3 {
-        #wireCostOverflow(bad_edge.eidx, bad_edge.ecost)
-      } else { #ok }
+      } else if bad_edge.kind == edge_empty_kp { #emptyKeypath(bad_edge.eidx) } else if bad_edge.kind
+        == edge_bad_cost { #wireCostOverflow(bad_edge.eidx, bad_edge.ecost) } else { #ok }
     }
   }
 }

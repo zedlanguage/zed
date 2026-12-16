@@ -1,8 +1,12 @@
 //! Deterministic `O(V + E)` small pure non-recursive helper inlining and tuple/record projection folding.
 //!
-//! Mirrors: crates/zed-opt/src/inline_small.rs, crates/zed-opt/src/inline_small_clone.rs
+//! Mirrors: crates/zed-opt/src/inline_small.rs
 //!
-//! Mirrors: crates/zed-opt/src/inline_small_else.rs, crates/zed-opt/src/inline_small_tests.rs
+//! Mirrors: crates/zed-opt/src/inline_small_clone.rs
+//!
+//! Mirrors: crates/zed-opt/src/inline_small_else.rs
+//!
+//! Mirrors: crates/zed-opt/src/inline_small_tests.rs
 //!
 //! Mirrors: crates/zed-opt/src/inline_restitute_guard.rs
 
@@ -179,7 +183,7 @@ inline_plan_sweep(
   n = funcs.len;
   rec_mask = inline_compute_recursive_mask(funcs);
   total_nodes = loop i {
-    initial .s: int = 0;
+    initial .s = 0;
     while i < n;
     f = funcs[i] else #outOfBounds -> empty_func_summary(i);
     s' = s + f.node_count;
@@ -192,7 +196,7 @@ inline_plan_sweep(
   }.acc;
   loop i {
     initial .st: InlineSmallStats = inline_small_empty_stats();
-    initial .mg: int = 0;
+    initial .mg = 0;
     initial .cg: [int] = init_growth;
     while i < sites.len;
     site = sites[i]

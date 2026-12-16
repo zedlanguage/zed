@@ -59,7 +59,7 @@ struct ActiveFrame { c_idx: int, ready: bool }
 /// ## Returns
 /// Updated stack buffer.
 local active_push(buf: [ActiveFrame], top: int, fr: ActiveFrame) -> [ActiveFrame] {
-  if top < buf.len { buf.set(top, fr) else #outOfBounds -> [] } else { buf.push(fr) }
+  if top >= 0 && top < buf.len { buf.set(top, fr) else #outOfBounds -> [] } else { buf.push(fr) }
 }
 
 /// Pushes integer [val] onto an $O(1)$-amortized explicit integer stack `(buf, top)`.

@@ -1,6 +1,8 @@
 //! Scheduler configuration, reports, errors, and $O(V + E)$ upward float/wipe taint tracking.
 //!
-//! Mirrors: crates/zed-opt/src/egraph/fold.rs and `crates/zed-opt/src/egraph/scheduler.rs`.
+//! Mirrors: crates/zed-opt/src/egraph/fold.rs
+//!
+//! Mirrors: crates/zed-opt/src/egraph/scheduler.rs
 //!
 //! Companion submodule to `opt.egraph.fold` and `opt.egraph.scheduler` (mirroring shared types and
 //! `TaintState` from `crates/zed-opt/src/egraph/{fold.rs,scheduler.rs}`), keeping module imports strictly

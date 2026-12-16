@@ -69,14 +69,20 @@ type BvRule = #mulLea(shift: int)
 /// Division / remainder flavour: [#unsigned], [#signedTrunc] (`idiv`), or Zed's [#euclid].
 type BvDivKind = #unsigned | #signedTrunc | #euclid;
 
+/// Bit width of a machine `i64` word (`64`).
+local WORD_BITS = 64;
+
+/// Sign bit index of a machine `i64` word (`63`).
+local SIGN_BIT = 63;
+
 /// $2^{64}$, the machine-word modulus.
-local word_mod() -> int = shl(1, 64);
+local word_mod() -> int = shl(1, WORD_BITS);
 
 /// Unsigned image $x \bmod 2^{64}$ of an exact integer.
 local to_u(x: int) -> int = x mod word_mod() else #divByZero -> 0;
 
 /// Two's-complement reinterpretation of an unsigned word $u \in [0, 2^{64})$.
-local to_s(u: int) -> int = if u >= shl(1, 63) then u - word_mod() else u;
+local to_s(u: int) -> int = if u >= shl(1, SIGN_BIT) then u - word_mod() else u;
 
 /// Wrapping reduction of an exact integer to `i64`.
 local wrap(x: int) -> int = to_s(to_u(x));
@@ -91,9 +97,9 @@ local shr_nn(x: int, k: int) -> int = if k >= 0 then shr(x, k) else x;
 local pow2_pos(k: int) -> int = if k >= 0 then shl(1, k) else 1;
 
 /// Arithmetic right shift of the word image `u` by `k` bits (sign bits filled from the top).
-local sar_u(u: int, k: int) -> int = if u >= shl(1, 63) && k > 0 && k <= 64 then bitOr(
+local sar_u(u: int, k: int) -> int = if u >= shl(1, SIGN_BIT) && k > 0 && k <= WORD_BITS then bitOr(
   shr(u, k),
-  word_mod() - shl(1, 64 - k),
+  word_mod() - shl(1, WORD_BITS - k),
 ) else shr_nn(u, k);
 
 /// Overflow-free signed `<` mask on word images `ux`, `uy`: `2^64 - 1` iff `x < y`, else `0`.
@@ -101,17 +107,21 @@ local ct_lt_mask_u(ux: int, uy: int) -> int {
   diff = to_u(ux - uy);
   x_xor_y = bitXor(ux, uy);
   d_xor_x = bitXor(diff, ux);
-  sar_u(bitXor(diff, bitAnd(x_xor_y, d_xor_x)), 63)
+  sar_u(bitXor(diff, bitAnd(x_xor_y, d_xor_x)), SIGN_BIT)
 }
 
 /// Signed truncating division (`idiv` semantics) or [#trap] on `i64::MIN / -1` and division by zero.
-local trunc_div(x: int, c: int) -> int | #trap = if c == 0 || x == -shl(1, 63) && c == -1 { #trap } else {
+local trunc_div(x: int, c: int) -> int | #trap = if c == 0 || x == -shl(1, SIGN_BIT) && c == -1 {
+  #trap
+} else {
   q = abs(x) div abs(c) else #divByZero -> 0;
   if x < 0 != c < 0 then -q else q
 };
 
 /// Signed truncating remainder (`idiv` semantics) or [#trap] on `i64::MIN % -1` and division by zero.
-local trunc_rem(x: int, c: int) -> int | #trap = if c == 0 || x == -shl(1, 63) && c == -1 { #trap } else {
+local trunc_rem(x: int, c: int) -> int | #trap = if c == 0 || x == -shl(1, SIGN_BIT) && c == -1 {
+  #trap
+} else {
   r = abs(x) mod abs(c) else #divByZero -> 0;
   if x < 0 then -r else r
 };

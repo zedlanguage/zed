@@ -1,10 +1,16 @@
 //! Mutual Tail-Call SCC Contification (`Wave O2-A`) in pure `DotAssign` Zed.
 //!
-//! Mirrors: crates/zed-opt/src/contify_scc.rs, crates/zed-opt/src/contify_scc_analyze.rs
+//! Mirrors: crates/zed-opt/src/contify_scc.rs
 //!
-//! Mirrors: crates/zed-opt/src/contify_scc_clone.rs, crates/zed-opt/src/contify_scc_lower.rs
+//! Mirrors: crates/zed-opt/src/contify_scc_analyze.rs
 //!
-//! Mirrors: crates/zed-opt/src/contify_scc_lower_sm.rs, crates/zed-opt/src/contify_scc_slots.rs
+//! Mirrors: crates/zed-opt/src/contify_scc_clone.rs
+//!
+//! Mirrors: crates/zed-opt/src/contify_scc_lower.rs
+//!
+//! Mirrors: crates/zed-opt/src/contify_scc_lower_sm.rs
+//!
+//! Mirrors: crates/zed-opt/src/contify_scc_slots.rs
 //!
 //! Mirrors: crates/zed-opt/src/contify_scc_analyze_tests.rs
 
@@ -142,10 +148,15 @@ local is_protected_func(m: ZirModule, fid: FuncId) -> bool = if zir_is_cryptosaf
   }.f
 };
 
-/// Appends pooled branch regions [b] onto [s].
-local push_brs(m: ZirModule, b: IdSpan, s: [RegionId]) -> [RegionId] {
-  match zir_region_pool_slice(m, b) { #none -> s, #some(bs) -> s.concat(bs) }
-}
+/// Appends pooled branch regions [b] onto [s] via in-place push.
+local push_brs(m: ZirModule, b: IdSpan, s: [RegionId]) -> [RegionId] = match zir_region_pool_slice(m, b) {
+  #none -> s,
+  #some(bs) -> loop k {
+    initial .a = s;
+    while k < bs.len;
+    a' = match bs[k] { #outOfBounds -> a, r -> a.push(r) };
+  }.a,
+};
 
 /// Appends direct child regions of [nid] onto [st].
 local push_child_regs(m: ZirModule, nid: NodeId, st: [RegionId]) -> [RegionId] = match m.nodes[nid] {
@@ -319,10 +330,7 @@ local collect_func_tail_callees(m: ZirModule, root: RegionId) -> ([FuncId], bool
           #outOfBounds -> (rest, tcs, has_g, true),
           nd -> match nd.kind {
             #apply(#direct(c)) -> (rest, tcs.push(c), has_g, has_base),
-            #gamma(brs) -> match zir_region_pool_slice(m, brs) {
-              #none -> (rest, tcs, true, has_base),
-              #some(bs) -> (rest.concat(bs), tcs, true, has_base),
-            },
+            #gamma(brs) -> (push_brs(m, brs, rest), tcs, true, has_base),
             _ -> (rest, tcs, has_g, true),
           },
         },
@@ -480,16 +488,13 @@ contify_scc_module(m: ZirModule, interner: StringInterner, cfg: ContifySccConfig
       cands = analyze_contify_sccs(m, cfg);
       cert_digest = compute_contify_scc_cert_digest(before_digest, before_digest, []);
       cert = ContifySccCert(before_digest:, after_digest: before_digest, groups: [], cert_digest:);
+      res = ContifySccResult(module: m, stats: contify_scc_stats_default(), cert:, candidates: cands);
       if cfg.verify_after {
         match verify_contify_scc_cert(m, m, cert, interner) {
           #err(e) -> #err(#certRejected(e)),
-          #ok(_) -> #ok(
-            ContifySccResult(module: m, stats: contify_scc_stats_default(), cert:, candidates: cands),
-          ),
+          #ok(_) -> #ok(res),
         }
-      } else {
-        #ok(ContifySccResult(module: m, stats: contify_scc_stats_default(), cert:, candidates: cands))
-      }
+      } else { #ok(res) }
     },
   },
 };

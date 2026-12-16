@@ -1,8 +1,11 @@
 //! Analyzed loop, role, High-ZIR morphism, and module fusion view types ([ModuleFuseView]).
 //!
-//! Mirrors: crates/zed-opt/src/fuse/analyze.rs and `crates/zed-opt/src/fuse/analyze_high.rs` data types so
-//! `analyze_high.zed`, `analyze_roles.zed`, `analyze.zed`, and all emitters share them cleanly with strictly
-//! acyclic imports.
+//! Mirrors: crates/zed-opt/src/fuse/analyze.rs
+//!
+//! Mirrors: crates/zed-opt/src/fuse/analyze_high.rs
+//!
+//! Shared data types so `analyze_high.zed`, `analyze_roles.zed`, `analyze.zed`, and all emitters share them
+//! cleanly with strictly acyclic imports.
 //!
 //! ## Invariants
 //! - Every `Option<NodeId>` / `Option<ValueId>` / `Option<usize>` field uses `-1` as the absent sentinel.

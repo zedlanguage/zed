@@ -101,7 +101,7 @@ struct DfsFrame { idx: int, exiting: bool }
 /// ## Returns
 /// Updated stack buffer.
 local dfs_push(buf: [DfsFrame], top: int, fr: DfsFrame) -> [DfsFrame] {
-  if top < buf.len { buf.set(top, fr) else #outOfBounds -> [] } else { buf.push(fr) }
+  if top >= 0 && top < buf.len { buf.set(top, fr) else #outOfBounds -> [] } else { buf.push(fr) }
 }
 
 /// Validates that every child handle across all nodes in [dag] falls inside `0..dag.nodes.len`.

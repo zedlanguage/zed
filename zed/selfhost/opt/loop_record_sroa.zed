@@ -128,7 +128,7 @@ record_fields_unique(fields: [RecordField]) -> bool {
 lookup_record_field(fields: [RecordField], key: int) -> int {
   n = fields.len;
   loop i {
-    initial idx: int = -1;
+    initial idx = -1;
     while i < n && idx < 0;
     fi = fields[i] else #outOfBounds -> RecordField(key: -1, val_id: -1, repr: #mixed);
     idx' = if fi.key == key then i else idx;
@@ -155,7 +155,7 @@ plan_direct_record_sroa(
   } else {
     n = consumers.len;
     res = loop i {
-      initial .folded: int = 0;
+      initial .folded = 0;
       initial .has_other: bool = false;
       while i < n;
       c = consumers[i] else #outOfBounds -> #otherUse;

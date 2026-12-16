@@ -10,6 +10,75 @@ import zir.ir.{ZirModule, zir_edge_fact};
 
 import zir.ir_ids.{ValueId};
 
+/// 4-bit combiner opcode mask (`bits 0..=3`).
+local OP_MASK = 15;
+
+/// Bit shift of the 2-bit reduction policy field (`bits 4..=5`).
+local POLICY_SHIFT = 4;
+
+/// 2-bit reduction policy mask.
+local POLICY_MASK = 3;
+
+/// Bit shift of the 2-bit scalar carrier field (`bits 6..=7`).
+local CARRIER_SHIFT = 6;
+
+/// 2-bit scalar carrier mask.
+local CARRIER_MASK = 3;
+
+/// Flag bit indicating empty collection returns `#empty` atom (`bit 8`).
+local EMPTY_ATOM_BIT = 256;
+
+/// Wire opcodes for `MonoidOp` combiners (`1..=9`, `0` = unsupported).
+local OP_UNSUPPORTED = 0;
+
+/// Wire opcode for `#add`.
+local OP_ADD = 1;
+
+/// Wire opcode for `#mul`.
+local OP_MUL = 2;
+
+/// Wire opcode for `#min`.
+local OP_MIN = 3;
+
+/// Wire opcode for `#max`.
+local OP_MAX = 4;
+
+/// Wire opcode for `#and`.
+local OP_AND = 5;
+
+/// Wire opcode for `#or`.
+local OP_OR = 6;
+
+/// Wire opcode for `#bitAnd`.
+local OP_BIT_AND = 7;
+
+/// Wire opcode for `#bitOr`.
+local OP_BIT_OR = 8;
+
+/// Wire opcode for `#bitXor`.
+local OP_BIT_XOR = 9;
+
+/// Policy wire code for `#canonicalTree`.
+local POLICY_CANONICAL_TREE = 0;
+
+/// Policy wire code for `#compensatedFloat`.
+local POLICY_COMPENSATED_FLOAT = 1;
+
+/// Policy wire code for `#exactAccumulator`.
+local POLICY_EXACT_ACCUMULATOR = 2;
+
+/// Carrier wire code for inferred carrier.
+local CARRIER_INFERRED = 0;
+
+/// Carrier wire code for `#int`.
+local CARRIER_INT = 1;
+
+/// Carrier wire code for `#f64`.
+local CARRIER_F64 = 2;
+
+/// Carrier wire code for `#bool`.
+local CARRIER_BOOL = 3;
+
 /// Bit-packed `PrimOp::ParFold` descriptor (`op`, `policy`, `carrier`, `empty_returns_atom`).
 struct ParFoldFlags { op: int, policy: int, carrier: int, empty_returns_atom: bool }
 
@@ -18,46 +87,43 @@ type FoldPlanLowerError = #invalidZir(Utf8String) | #invalidFoldPlan(FoldPlanErr
 
 /// Encodes [flags] into its canonical 9-bit `ParFold` constant operand integer.
 par_fold_flags_encode(flags: ParFoldFlags) -> int {
-  b0 = bitOr(bitOr(bitAnd(flags.op, 15), shl(bitAnd(flags.policy, 3), 4)), shl(bitAnd(flags.carrier, 3), 6));
-  if flags.empty_returns_atom then bitOr(b0, 256) else b0
+  op_bits = bitAnd(flags.op, OP_MASK);
+  pol_bits = shl(bitAnd(flags.policy, POLICY_MASK), POLICY_SHIFT);
+  car_bits = shl(bitAnd(flags.carrier, CARRIER_MASK), CARRIER_SHIFT);
+  b0 = bitOr(bitOr(op_bits, pol_bits), car_bits);
+  if flags.empty_returns_atom then bitOr(b0, EMPTY_ATOM_BIT) else b0
 }
 
 /// Decodes a 9-bit `ParFold` constant operand [raw], returning `#none` on any reserved or out-of-range bit.
 par_fold_flags_decode(raw: int) -> #none | #some(ParFoldFlags) {
   if raw < 0 || bitAnd(raw, 511) != raw { #none } else {
-    op = bitAnd(raw, 15);
-    policy = bitAnd(shr(raw, 4), 3);
-    carrier = bitAnd(shr(raw, 6), 3);
-    if op < 1 || op > 9 || policy > 2 { #none } else {
-      #some(ParFoldFlags(op:, policy:, carrier:, empty_returns_atom: bitAnd(raw, 256) != 0))
+    op = bitAnd(raw, OP_MASK);
+    policy = bitAnd(shr(raw, POLICY_SHIFT), POLICY_MASK);
+    carrier = bitAnd(shr(raw, CARRIER_SHIFT), CARRIER_MASK);
+    if op < OP_ADD || op > OP_BIT_XOR || policy > POLICY_EXACT_ACCUMULATOR { #none } else {
+      #some(ParFoldFlags(op:, policy:, carrier:, empty_returns_atom: bitAnd(raw, EMPTY_ATOM_BIT) != 0))
     }
   }
 }
 
 /// Maps wire combiner opcode `1..=9` to its `MonoidOp` variant.
-local op_from_code(code: int) -> #none | #some(MonoidOp) = match code {
-  1 -> #some(#add),
-  2 -> #some(#mul),
-  3 -> #some(#min),
-  4 -> #some(#max),
-  5 -> #some(#and),
-  6 -> #some(#or),
-  7 -> #some(#bitAnd),
-  8 -> #some(#bitOr),
-  9 -> #some(#bitXor),
-  _ -> #none,
-};
+local op_from_code(code: int) -> #none | #some(MonoidOp) = if code == OP_ADD { #some(#add) } else if code
+  == OP_MUL { #some(#mul) } else if code == OP_MIN { #some(#min) } else if code == OP_MAX {
+  #some(#max)
+} else if code == OP_AND { #some(#and) } else if code == OP_OR { #some(#or) } else if code == OP_BIT_AND {
+  #some(#bitAnd)
+} else if code == OP_BIT_OR { #some(#bitOr) } else if code == OP_BIT_XOR { #some(#bitXor) } else { #none };
 
 /// Maps a `Theta`-upgradable `MonoidOp` to its `ParFoldFlags` combiner opcode (`0` when unsupported).
 theta_op_code(op: MonoidOp) -> int = match op {
-  #add -> 1,
-  #mul -> 2,
-  #and -> 5,
-  #or -> 6,
-  #bitAnd -> 7,
-  #bitOr -> 8,
-  #bitXor -> 9,
-  _ -> 0,
+  #add -> OP_ADD,
+  #mul -> OP_MUL,
+  #and -> OP_AND,
+  #or -> OP_OR,
+  #bitAnd -> OP_BIT_AND,
+  #bitOr -> OP_BIT_OR,
+  #bitXor -> OP_BIT_XOR,
+  _ -> OP_UNSUPPORTED,
 };
 
 /// Maps a scalar `ZirType` (`#int`, `#f64`, `#bool`) to its `FoldCarrier`.
@@ -130,28 +196,36 @@ validate_par_fold_flags(
       #policyRejected(#canonicalTree, #add, #int, "ParFold combiner opcode out of range"),
     ),
     #some(op) -> {
-      carrier: FoldCarrier = if flags.carrier == 1 { #int } else if flags.carrier == 2 {
+      carrier: FoldCarrier = if flags.carrier == CARRIER_INT { #int } else if flags.carrier == CARRIER_F64 {
         #f64
-      } else if flags.carrier == 3 { #bool } else {
+      } else if flags.carrier == CARRIER_BOOL { #bool } else {
         match infer_par_fold_carrier(module, coll, out_vid) {
           #some(c) -> c,
-          #none -> if flags.policy == 1 || flags.policy == 2 { #f64 } else if op is #and || op is #or {
-            #bool
-          } else { #int },
+          #none -> if flags.policy == POLICY_COMPENSATED_FLOAT || flags.policy == POLICY_EXACT_ACCUMULATOR {
+            #f64
+          } else if op is #and || op is #or { #bool } else { #int },
         }
       };
       req: PolicyRequest = #explicit(
-        if flags.policy == 1 { #compensatedFloat } else if flags.policy == 2 { #exactAccumulator } else {
-          #canonicalTree
-        },
+        if flags.policy == POLICY_COMPENSATED_FLOAT { #compensatedFloat } else if flags.policy
+          == POLICY_EXACT_ACCUMULATOR { #exactAccumulator } else { #canonicalTree },
       );
       match fold_plan_new(op, carrier, req, determinism) {
         #unsupportedCombiner(o, c) -> #invalidFoldPlan(#unsupportedCombiner(o, c)),
         #policyRejected(p, o, c, r) -> #invalidFoldPlan(#policyRejected(p, o, c, r)),
         #carrierMismatch(e, f) -> #invalidFoldPlan(#carrierMismatch(e, f)),
         plan -> {
-          canon_pol = match plan.policy { #compensatedFloat -> 1, #exactAccumulator -> 2, _ -> 0 };
-          canon_car = match plan.spec.carrier { #int -> 1, #f64 -> 2, #bool -> 3, _ -> 0 };
+          canon_pol = match plan.policy {
+            #compensatedFloat -> POLICY_COMPENSATED_FLOAT,
+            #exactAccumulator -> POLICY_EXACT_ACCUMULATOR,
+            _ -> POLICY_CANONICAL_TREE,
+          };
+          canon_car = match plan.spec.carrier {
+            #int -> CARRIER_INT,
+            #f64 -> CARRIER_F64,
+            #bool -> CARRIER_BOOL,
+            _ -> CARRIER_INFERRED,
+          };
           canonical = ParFoldFlags(
             op: flags.op,
             policy: canon_pol,

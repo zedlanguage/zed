@@ -280,11 +280,14 @@ eval_fused_steps_row(row: StreamRow, steps: [FusedChainStep]) -> #rowKeep(Stream
   | #rowDrop
   | #failAtom(int) {
   def_step: FusedChainStep = #mapStep(#identity, #pure);
+  row_keep = 0;
+  row_drop = 1;
+  row_fail = 2;
   res = loop j {
     initial .cur = row;
-    initial .status = 0;
+    initial .status = row_keep;
     initial .atom = 0;
-    while j < steps.len && status == 0;
+    while j < steps.len && status == row_keep;
     step = steps[j] else #outOfBounds -> def_step;
     match step {
       #mapStep(op, eff) -> match apply_map_row(cur, op, eff) {
@@ -292,19 +295,20 @@ eval_fused_steps_row(row: StreamRow, steps: [FusedChainStep]) -> #rowKeep(Stream
           cur' = StreamRow(key:, val:, weight:);
         },
         #failAtom(a) -> {
-          status' = 2;
+          status' = row_fail;
           atom' = a;
         },
       },
       #whereStep(pred, eff) -> {
         v = eval_pred_row(cur, pred, eff);
-        // Status codes: `0` keeps the row flowing, `1` drops it, `2` carries a failure atom.
-        status' = match v { #predPass -> 0, #predDrop -> 1, #failAtom(_) -> 2 };
+        status' = match v { #predPass -> row_keep, #predDrop -> row_drop, #failAtom(_) -> row_fail };
         atom' = match v { #failAtom(a) -> a, _ -> atom };
       },
     };
   };
-  if res.status == 0 { #rowKeep(res.cur) } else if res.status == 1 { #rowDrop } else { #failAtom(res.atom) }
+  if res.status == row_keep { #rowKeep(res.cur) } else if res.status == row_drop { #rowDrop } else {
+    #failAtom(res.atom)
+  }
 }
 
 /// Evaluates a batch-producing `FusedPushPull` stage (without terminal fold) over [rows].

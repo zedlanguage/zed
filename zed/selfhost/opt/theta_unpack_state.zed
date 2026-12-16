@@ -121,7 +121,7 @@ resolve_param_use(shape: AggregateShape, u: ParamUse) -> int = match shape {
   #tuple(arity) -> match u { #tuple_get(idx) -> if idx >= 0 && idx < arity { idx } else { -1 }, _ -> -1 },
   #record(keys) -> match u {
     #record_get(sym) -> loop i {
-      initial found: int = -1;
+      initial found = -1;
       while i < keys.len && found < 0;
       k = keys[i] else #outOfBounds -> -1;
       found' = if k == sym { i } else { found };

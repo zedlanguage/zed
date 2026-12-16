@@ -8,7 +8,9 @@
 //!
 //! Mirrors: crates/zed-opt/src/inline_restitute_guard_tests.rs
 //!
-//! Mirrors: crates/zed-opt/src/o15c_cov_topoff_tests.rs, crates/zed-opt/src/wave_o15c_cov_tests.rs
+//! Mirrors: crates/zed-opt/src/o15c_cov_topoff_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/wave_o15c_cov_tests.rs
 
 import intern.interner.{sym_id};
 

@@ -1,14 +1,20 @@
 //! General nested-loop vectorization, parallelization, invariant reduction hoisting, and mod SR.
 //!
-//! Mirrors: crates/zed-opt/src/loop_nest_opt/mod.rs, crates/zed-opt/src/loop_nest_opt/iv_mod_sr.rs
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/mod.rs
+//!
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/iv_mod_sr.rs
 //!
 //! Mirrors: crates/zed-opt/src/loop_nest_opt/nested_licm.rs
 //!
 //! Mirrors: crates/zed-opt/src/loop_nest_opt/par_vec_plan.rs
 //!
-//! Mirrors: crates/zed-opt/src/loop_nest_opt/signs.rs, crates/zed-opt/src/loop_nest_opt/util.rs
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/signs.rs
 //!
-//! Mirrors: crates/zed-opt/src/loop_nest_opt/tests.rs, crates/zed-opt/src/loop_nest_opt/tests_cov_a.rs
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/util.rs
+//!
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/loop_nest_opt/tests_cov_a.rs
 //!
 //! Mirrors: crates/zed-opt/src/loop_nest_opt/tests_cov_b.rs
 //!
@@ -153,7 +159,7 @@ eval_wrap_mod_sum(base: int, n: int, u: int) -> int | #divByZero {
     } else {
       rem0 = base mod u;
       res = loop j {
-        initial .acc: int = 0;
+        initial .acc = 0;
         initial .rem: int = rem0;
         while j < n;
         acc' = acc + rem;

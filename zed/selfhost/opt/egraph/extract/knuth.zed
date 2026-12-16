@@ -189,7 +189,7 @@ struct MatFrame { c_idx: int, ready: bool }
 /// ## Returns
 /// Updated stack buffer.
 local mat_push(buf: [MatFrame], top: int, fr: MatFrame) -> [MatFrame] {
-  if top < buf.len { buf.set(top, fr) else #outOfBounds -> [] } else { buf.push(fr) }
+  if top >= 0 && top < buf.len { buf.set(top, fr) else #outOfBounds -> [] } else { buf.push(fr) }
 }
 
 /// Maps canonical `ENode` [node] into an `ExtractedNode` by resolving child classes via [class_to_ext].

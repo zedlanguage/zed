@@ -9,6 +9,24 @@
 //!
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_parfold_emit.rs
 //!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_range.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_slice.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/guards_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_a_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_b_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_c_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_d_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/cov_e_tests.rs
+//!
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_zip.rs
 //!
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_range.rs
@@ -139,7 +157,7 @@ eval_materialized_zip_dot(a: IndexableRangeSpec, b: IndexableRangeSpec) -> int {
   }.arr;
   lim = if xs.len < ys.len then xs.len else ys.len;
   loop i {
-    initial .acc: int = 0;
+    initial .acc = 0;
     while i < lim;
     va = xs[i] else #outOfBounds -> 0;
     vb = ys[i] else #outOfBounds -> 0;
@@ -153,7 +171,7 @@ deforest_indexable_zip_dot(a: IndexableRangeSpec, b: IndexableRangeSpec) -> int 
   len_b = if b.limit > 0 then b.limit else 0;
   lim = if len_a < len_b then len_a else len_b;
   loop i {
-    initial .acc: int = 0;
+    initial .acc = 0;
     while i < lim;
     va = if i >= 0 && i < len_a then i * a.scale + a.bias else 0;
     vb = if i >= 0 && i < len_b then i * b.scale + b.bias else 0;
