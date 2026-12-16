@@ -57,9 +57,19 @@ fn ep(b: &mut ModuleBuilder, r: zed_zir::RegionId, p: P, a: &[ValueId], f: EdgeF
     b.emit_prim(r, p, a, f, sp()).unwrap().1
 }
 
+fn has_wasm_tools() -> bool {
+    let has = |bin: &str| {
+        Command::new(bin)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    has("wat2wasm") && has("wasmtime")
+}
+
 fn build_and_run_int(
     build: impl FnOnce(&mut ModuleBuilder, zed_zir::RegionId) -> ValueId,
-) -> String {
+) -> Option<String> {
     let mut names = Interner::new();
     let main_sym = names.intern("main");
     let atoms = AtomTable::default();
@@ -75,32 +85,45 @@ fn build_and_run_int(
         wat.contains("(func $range_make"),
         "range helpers must be emitted"
     );
+    if !has_wasm_tools() {
+        assert!(matches!(
+            compile_wasm(&zir, &names, atoms, WasmHost::Wasi),
+            Err(super::WasmLowerError::Tool(_))
+        ));
+        return None;
+    }
     let wasm = compile_wasm(&zir, &names, atoms, WasmHost::Wasi).expect("compile_wasm");
-    run_wasi_stdout(&wasm)
+    Some(run_wasi_stdout(&wasm))
+}
+
+fn assert_run_int(actual: Option<String>, expected: &str) {
+    if let Some(out) = actual {
+        assert_eq!(out, expected);
+    }
 }
 
 #[test]
 fn range_make_exclusive_inclusive_len_get_contains_slice_and_eq() {
     // Exclusive range 2..<7: len=5, get(3)=5, contains(2)=1, contains(7)=0
-    assert_eq!(
+    assert_run_int(
         build_and_run_int(|b, r| {
             let (s, e) = (c_int(b, r, 2), c_int(b, r, 7));
             let rng = ep(b, r, P::RangeMake { inclusive: false }, &[s, e], unk_f());
             ep(b, r, P::RangeLen, &[rng], int_f())
         }),
-        "5"
+        "5",
     );
     // Inclusive range 2..=7: len=6, get(5)=7
-    assert_eq!(
+    assert_run_int(
         build_and_run_int(|b, r| {
             let (s, e, i5) = (c_int(b, r, 2), c_int(b, r, 7), c_int(b, r, 5));
             let rng = ep(b, r, P::RangeMake { inclusive: true }, &[s, e], unk_f());
             ep(b, r, P::RangeGet, &[rng, i5], int_f())
         }),
-        "7"
+        "7",
     );
     // Empty ranges: 7..<2 len=0, 7..=2 len=0, plus polymorphic SeqConcat (Array + Str)
-    assert_eq!(
+    assert_run_int(
         build_and_run_int(|b, r| {
             let (s, e) = (c_int(b, r, 7), c_int(b, r, 2));
             let r1 = ep(b, r, P::RangeMake { inclusive: false }, &[s, e], unk_f());
@@ -125,10 +148,10 @@ fn range_make_exclusive_inclusive_len_get_contains_slice_and_eq() {
             let t = ep(b, r, P::Add, &[al, sl], int_f());
             ep(b, r, P::Add, &[z, t], int_f())
         }),
-        "7"
+        "7",
     );
     // RangeSlice clamping + RangeContains + Range equality (equal, unequal, vs Unit)
-    assert_eq!(
+    assert_run_int(
         build_and_run_int(|b, r| {
             let lo = c_int(b, r, 10);
             let hi = c_int(b, r, 20);
@@ -176,14 +199,14 @@ fn range_make_exclusive_inclusive_len_get_contains_slice_and_eq() {
                 .1;
             b.emit_prim(r, P::And, &[a1, a2], bool_f(), sp()).unwrap().1
         }),
-        "true"
+        "true",
     );
 }
 
 #[test]
 fn range_open_and_negative_controls_return_bounds_atom() {
     // Open range 10..: get(4)=14, contains(100)=true, contains(9)=false, slice(2,5) len=3
-    assert_eq!(
+    assert_run_int(
         build_and_run_int(|b, r| {
             let s = c_int(b, r, 10);
             let open = ep(b, r, P::RangeMakeOpen, &[s], unk_f());
@@ -195,10 +218,10 @@ fn range_open_and_negative_controls_return_bounds_atom() {
             let sl_len = ep(b, r, P::RangeLen, &[sl], int_f());
             ep(b, r, P::Add, &[v14, sl_len], int_f())
         }),
-        "17"
+        "17",
     );
     // Negative controls: open.len, negative index, and OOB index all return #outOfBounds atom
-    assert_eq!(
+    assert_run_int(
         build_and_run_int(|b, r| {
             let s = c_int(b, r, 3);
             let e = c_int(b, r, 5);
@@ -215,13 +238,13 @@ fn range_open_and_negative_controls_return_bounds_atom() {
             let p1 = ep(b, r, P::And, &[a1, a2], bool_f());
             ep(b, r, P::And, &[p1, a3], bool_f())
         }),
-        "true"
+        "true",
     );
 }
 
 #[test]
 fn dyn_add_unknown_operands_emits_add_dyn_and_executes() {
-    assert_eq!(
+    assert_run_int(
         build_and_run_int(|b, r| {
             let a = b
                 .emit_const(r, ConstVal::Int(19.into()), unk_f(), sp())
@@ -235,9 +258,9 @@ fn dyn_add_unknown_operands_emits_add_dyn_and_executes() {
             let len = ep(b, r, P::RangeLen, &[rng], unk_f());
             ep(b, r, P::Add, &[a, len], unk_f())
         }),
-        "23"
+        "23",
     );
-    assert_eq!(
+    assert_run_int(
         build_and_run_int(|b, r| {
             let s1 = b
                 .emit_const(r, ConstVal::Str("ab".into()), unk_f(), sp())
@@ -260,7 +283,7 @@ fn dyn_add_unknown_operands_emits_add_dyn_and_executes() {
             let t = ep(b, r, P::Add, &[sl, al], int_f());
             ep(b, r, P::Add, &[t, av], int_f())
         }),
-        "27"
+        "27",
     );
 }
 

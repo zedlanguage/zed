@@ -269,3 +269,16 @@ fn nonexistent_sentinel_fails_lookup_closed() {
     assert_eq!(idx.get("E_NONEXISTENT_SENTINEL"), None);
     assert!(idx.get("E_TYPE_MISMATCH").is_some());
 }
+
+#[test]
+fn unregistered_emitted_code_is_detected_by_completeness_scanner() {
+    let fake_src =
+        r#"pub const E_AUDIT_UNREGISTERED_SENTINEL: &str = "E_AUDIT_UNREGISTERED_SENTINEL";"#;
+    let mut extracted = BTreeSet::new();
+    extract_prod_diag_codes(fake_src, &mut extracted);
+    assert!(extracted.contains("E_AUDIT_UNREGISTERED_SENTINEL"));
+    assert!(
+        lookup_rule("E_AUDIT_UNREGISTERED_SENTINEL").is_none(),
+        "unregistered sentinel must fail catalog lookup closed"
+    );
+}

@@ -1,4 +1,4 @@
-//! Offline diagnostic rule catalog (part 9: rules 344–383). Mirrors:
+//! Offline diagnostic rule catalog (part 9: rules 344–389). Mirrors:
 //! crates/zed-diag/src/diag_catalog_part9.rs 1-to-1 with zero skipped rules and exact byte-for-byte text
 //! parity across every field.
 
@@ -199,10 +199,48 @@ local blob_part9_c4() -> Utf8String = "W_OBLIGATION_WAIVER\tUnchecked `@assume` 
   ++ "uct Bad grammar { a: int b: int }\tSeparate adjacent fields with unambiguous literal delimiters "
   ++ "so `parse(v.serialize) == v`.\tL\n";
 
-/// Returns all 41 offline `RuleExplain` entries in catalog part 9.
+/// Encoded catalog rows `E_CRYPTOSAFE_SECRET_ALLOC` through `E_DUP_MAP_KEY` (6 rules).
 ///
 /// ## Returns
-/// 41-element array of `RuleExplain` records.
+/// Newline-delimited tab-separated catalog shard chunk.
+local blob_part9_c5() -> Utf8String = "E_CRYPTOSAFE_SECRET_ALLOC\tSecret-dependent heap allocatio"
+  ++ "n inside `@cryptosafe`\tE\tAllocating or resizing a heap collection with a `#secret` length "
+  ++ "or inside a secret-dependent branch leaks secret bits through allocator timing and memory us"
+  ++ "age.\tdesign/04-type-system-and-verification/04-facets-units-and-security-part2.md \u{00a7}7"
+  ++ ".3\t@cryptosafe pad(n: int[0..=64] with taint(#secret)) -> [int] = [0 for _ in 0..<n];\tAllo"
+  ++ "cate a fixed public capacity buffer (`[0 for _ in 0..<64]`) and mask active lanes branchless"
+  ++ "ly.\tL\nE_CRYPTOSAFE_SECRET_DIV\tSecret-dependent division or modulo inside `@cryptosafe`\tE"
+  ++ "\tVariable-latency integer division or modulo with a `#secret` operand leaks secret bits thr"
+  ++ "ough CPU timing; only constant-divisor `div`/`mod` is permitted.\tdesign/04-type-system-and-"
+  ++ "verification/04-facets-units-and-security-part2.md \u{00a7}7.3\t@cryptosafe f(a: u64 with ta"
+  ++ "int(#secret), b: u64 with taint(#secret)) -> u64 = a div b;\tUse a public compile-time const"
+  ++ "ant divisor or constant-time Barrett/Montgomery reduction.\tL\nE_CRYPTOSAFE_SECRET_FLOAT\tFl"
+  ++ "oating-point operation on `#secret` value inside `@cryptosafe`\tE\tFloating-point arithmetic"
+  ++ " and float conversions on `#secret` values exhibit subnormal and rounding timing variations "
+  ++ "forbidden inside `@cryptosafe`.\tdesign/04-type-system-and-verification/04-facets-units-and-"
+  ++ "security-part2.md \u{00a7}7.3\t@cryptosafe scale(x: f64 with taint(#secret)) -> f64 = x * 0."
+  ++ "5;\tRepresent secret numeric values with fixed-width constant-time integer arithmetic (`u64`"
+  ++ "/`i64`).\tL\nE_CRYPTOSAFE_SECRET_FOREIGN\tPassing `#secret` data to unverified foreign call "
+  ++ "inside `@cryptosafe`\tE\tCalling an unverified foreign or FFI function with a `#secret` argu"
+  ++ "ment cannot preserve constant-time guarantees inside `@cryptosafe`.\tdesign/04-type-system-a"
+  ++ "nd-verification/04-facets-units-and-security-part2.md \u{00a7}7.3\t@cryptosafe f(k: u64 with"
+  ++ " taint(#secret)) -> u64 = c_unverified_hash(k);\tKeep `#secret` processing inside `@cryptosa"
+  ++ "fe` Zed functions or audited constant-time intrinsics.\tC\nE_CRYPTOSAFE_SECRET_PORT\tPort op"
+  ++ "eration carrying `#secret` value inside `@cryptosafe`\tE\tSending or exposing a `#secret` va"
+  ++ "lue across an I/O or effect port inside `@cryptosafe` violates side-channel and secret-conta"
+  ++ "inment guarantees.\tdesign/04-type-system-and-verification/04-facets-units-and-security-part"
+  ++ "2.md \u{00a7}7.3\t@cryptosafe f(k: u64 with taint(#secret)) -> () = log.write(k);\tKeep `#se"
+  ++ "cret` values off ports or explicitly declassify sanitized public outputs outside `@cryptosaf"
+  ++ "e`.\tC\nE_DUP_MAP_KEY\tDuplicate static literal key in map literal\tE\tA map literal contain"
+  ++ "s two or more entries with the same compile-time constant key (`int`, `str`, `bool`, or `#at"
+  ++ "om`), which is rejected to prevent silent shadowing.\tdesign/03-core-calculus-and-semantics/"
+  ++ "03-collections-and-remapping.md \u{00a7}3.1\tm = { #a -> 1, #a -> 2 };\tRemove or rename the"
+  ++ " duplicate key so every static map literal key is unique.\tL\n";
+
+/// Returns all 47 offline `RuleExplain` entries in catalog part 9.
+///
+/// ## Returns
+/// 47-element array of `RuleExplain` records.
 rules_part9() -> [RuleExplain] = decode_rule_blob(
-  blob_part9_c1() ++ blob_part9_c2() ++ blob_part9_c3() ++ blob_part9_c4(),
+  blob_part9_c1() ++ blob_part9_c2() ++ blob_part9_c3() ++ blob_part9_c4() ++ blob_part9_c5(),
 );

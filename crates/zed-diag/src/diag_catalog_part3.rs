@@ -13,6 +13,11 @@ const WARN: Severity = Severity::Warning;
 const FMT: RepairSafety = RepairSafety::FormatOnly;
 const PRES: RepairSafety = RepairSafety::BehaviorPreserving;
 const LOCAL: RepairSafety = RepairSafety::LocalControlOrFallback;
+const CAP: RepairSafety = RepairSafety::CapabilityOrTargetChanging;
+const SPEC_CRYPTO_3: &str =
+    "design/04-type-system-and-verification/04-facets-units-and-security-part2.md §7.3";
+const SPEC_COLL_3_1: &str =
+    "design/03-core-calculus-and-semantics/03-collections-and-remapping.md §3.1";
 
 const SPEC_1_2: &str =
     "design/03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md §1.2";
@@ -329,6 +334,66 @@ pub(crate) const RULES_PART3: &[RuleExplain] = &[
         spec_ref: SPEC_CALLS,
         bad_example: "sub(a: int, b: int) -> int = a - b; main() -> int = sub(a: 1, c: 2);",
         good_example: "sub(a: int, b: int) -> int = a - b; main() -> int = sub(a: 1, b: 2);",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
+        code: "E_CRYPTOSAFE_SECRET_ALLOC",
+        title: "Secret-dependent heap allocation inside `@cryptosafe`",
+        severity: ERR,
+        summary: "Allocating or resizing a heap collection with a `#secret` length or inside a secret-dependent branch leaks secret bits through allocator timing and memory usage.",
+        spec_ref: SPEC_CRYPTO_3,
+        bad_example: "@cryptosafe pad(n: int[0..=64] with taint(#secret)) -> [int] = [0 for _ in 0..<n];",
+        good_example: "Allocate a fixed public capacity buffer (`[0 for _ in 0..<64]`) and mask active lanes branchlessly.",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
+        code: "E_CRYPTOSAFE_SECRET_DIV",
+        title: "Secret-dependent division or modulo inside `@cryptosafe`",
+        severity: ERR,
+        summary: "Variable-latency integer division or modulo with a `#secret` operand leaks secret bits through CPU timing; only constant-divisor `div`/`mod` is permitted.",
+        spec_ref: SPEC_CRYPTO_3,
+        bad_example: "@cryptosafe f(a: u64 with taint(#secret), b: u64 with taint(#secret)) -> u64 = a div b;",
+        good_example: "Use a public compile-time constant divisor or constant-time Barrett/Montgomery reduction.",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
+        code: "E_CRYPTOSAFE_SECRET_FLOAT",
+        title: "Floating-point operation on `#secret` value inside `@cryptosafe`",
+        severity: ERR,
+        summary: "Floating-point arithmetic and float conversions on `#secret` values exhibit subnormal and rounding timing variations forbidden inside `@cryptosafe`.",
+        spec_ref: SPEC_CRYPTO_3,
+        bad_example: "@cryptosafe scale(x: f64 with taint(#secret)) -> f64 = x * 0.5;",
+        good_example: "Represent secret numeric values with fixed-width constant-time integer arithmetic (`u64`/`i64`).",
+        typical_safety: LOCAL,
+    },
+    RuleExplain {
+        code: "E_CRYPTOSAFE_SECRET_FOREIGN",
+        title: "Passing `#secret` data to unverified foreign call inside `@cryptosafe`",
+        severity: ERR,
+        summary: "Calling an unverified foreign or FFI function with a `#secret` argument cannot preserve constant-time guarantees inside `@cryptosafe`.",
+        spec_ref: SPEC_CRYPTO_3,
+        bad_example: "@cryptosafe f(k: u64 with taint(#secret)) -> u64 = c_unverified_hash(k);",
+        good_example: "Keep `#secret` processing inside `@cryptosafe` Zed functions or audited constant-time intrinsics.",
+        typical_safety: CAP,
+    },
+    RuleExplain {
+        code: "E_CRYPTOSAFE_SECRET_PORT",
+        title: "Port operation carrying `#secret` value inside `@cryptosafe`",
+        severity: ERR,
+        summary: "Sending or exposing a `#secret` value across an I/O or effect port inside `@cryptosafe` violates side-channel and secret-containment guarantees.",
+        spec_ref: SPEC_CRYPTO_3,
+        bad_example: "@cryptosafe f(k: u64 with taint(#secret)) -> () = log.write(k);",
+        good_example: "Keep `#secret` values off ports or explicitly declassify sanitized public outputs outside `@cryptosafe`.",
+        typical_safety: CAP,
+    },
+    RuleExplain {
+        code: "E_DUP_MAP_KEY",
+        title: "Duplicate static literal key in map literal",
+        severity: ERR,
+        summary: "A map literal contains two or more entries with the same compile-time constant key (`int`, `str`, `bool`, or `#atom`), which is rejected to prevent silent shadowing.",
+        spec_ref: SPEC_COLL_3_1,
+        bad_example: "m = { #a -> 1, #a -> 2 };",
+        good_example: "Remove or rename the duplicate key so every static map literal key is unique.",
         typical_safety: LOCAL,
     },
 ];

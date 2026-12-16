@@ -319,7 +319,7 @@ pub(crate) fn run_cpu(args: &mut crate::RunArgs<'_>, pins: bool) -> Result<Strin
             || z.consts
                 .iter_enumerated()
                 .any(|(_, c)| matches!(c, zed_zir::ConstVal::F64(_) | zed_zir::ConstVal::F32(_)));
-        if numeric {
+        if numeric && zed_driver::agent_targets::detect_toolchain_readiness().mlir_opt {
             with_temporary_artifact::<_, anyhow::Error>(|path| {
                 compile_mlir(z, &unit.interner, unit.atoms, true, path)?;
                 let out = Command::new(path)
@@ -328,10 +328,11 @@ pub(crate) fn run_cpu(args: &mut crate::RunArgs<'_>, pins: bool) -> Result<Strin
                 ensure!(out.success(), "NaN provenance execution failed: {out}");
                 Ok(())
             })?;
-        } else {
+            args.debug_nan_origin = false;
+        } else if !numeric {
             eprintln!("nan-origin[debug]: clean finite result (nan-origins=0)");
+            args.debug_nan_origin = false;
         }
-        args.debug_nan_origin = false;
     }
     crate::cmd_run_pkg(args, pins)
 }

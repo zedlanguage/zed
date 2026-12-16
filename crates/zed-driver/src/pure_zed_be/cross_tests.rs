@@ -310,14 +310,19 @@ fn build_and_run_seven_targets_and_error_guards() -> TestRes {
     let wasi_cfg = CrossBuildConfig::for_triple(ReleaseTargetTriple::Wasm32Wasi);
     let wasi_ma = tmp.dir.join("wasi_ma.zed");
     fs::write(&wasi_ma, "main(m: MainArgs) -> int = m.args.len;\n")?;
-    let built_w = build_cross_target(&wasi_ma, &tmp.dir.join("real.wasm"), &wasi_cfg)?;
-    assert!(built_w.size_bytes > 0 && built_w.ptr_bits == 32 && !built_w.has_threads);
+    let wasi_res = build_cross_target(&wasi_ma, &tmp.dir.join("real.wasm"), &wasi_cfg);
     if Command::new("wat2wasm")
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success())
     {
-        assert!(built_w.size_bytes > 200);
+        let built_w = wasi_res?;
+        assert!(built_w.size_bytes > 200 && built_w.ptr_bits == 32 && !built_w.has_threads);
+    } else {
+        assert!(matches!(
+            wasi_res,
+            Err(PureZedBeError::UnsupportedTargetFormat(_))
+        ));
     }
 
     let bad_1arg = tmp.dir.join("bad_1arg.zed");

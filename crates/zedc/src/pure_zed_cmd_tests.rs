@@ -178,7 +178,15 @@ fn cross_target_cli_emit_obj_and_host_run_paths() {
         assert_eq!(execute_target(run_pz).unwrap(), "55");
     }
     let run_wasi = Cli::try_parse_from(["zedc", "run", "--target", "wasm32-wasi", src_s]).unwrap();
-    assert_eq!(execute_target(run_wasi).unwrap(), "55");
+    let has_wasmtime = std::process::Command::new("wasmtime")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if has_wasmtime {
+        assert_eq!(execute_target(run_wasi).unwrap(), "55");
+    } else {
+        assert!(execute_target(run_wasi).is_err());
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 
