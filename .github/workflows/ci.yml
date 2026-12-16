@@ -1,6 +1,8 @@
 name: CI
 on:
   push:
+    branches:
+      - main
   pull_request:
 
 permissions:
@@ -32,6 +34,8 @@ jobs:
           toolchain: nightly-2026-11-18
           components: rustfmt, clippy, llvm-tools
       - run: cargo run -p xtask -- check
+      - run: cargo run -p xtask -- check-lean-gate
+      - run: cargo run -p xtask -- check-mathjax
       - run: cargo test --workspace --all-features --profile bench-test -- --test-threads=1
 
   lean:

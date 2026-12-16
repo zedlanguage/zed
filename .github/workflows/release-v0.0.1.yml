@@ -184,6 +184,19 @@ jobs:
           EOF
           "$BIN" check --deny-warnings --dot-assign "$SELF_TEST"
           "$BIN" test --no-cache --dot-assign "$SELF_TEST"
+          if [ "$(uname -s)" = "Linux" ]; then
+            AOT_OUT="dist/native_self_test_bin"
+            "$BIN" build --dot-assign "$SELF_TEST" -o "$AOT_OUT"
+            "$AOT_OUT" > /dev/null
+            AOT_BYTES="$(wc -c < "$AOT_OUT" | tr -d ' ')"
+            echo "stripped_aot_elf_bytes=$AOT_BYTES"
+            test "$AOT_BYTES" -lt 1048576 || { echo "AOT ELF exceeds 1 MB: $AOT_BYTES"; exit 1; }
+            if nm -C "$AOT_OUT" 2>/dev/null | grep -E 'zed_check|zed_opt|zed_codegen|cranelift'; then
+              echo "compiler symbols leaked into stripped AOT ELF"
+              exit 1
+            fi
+            rm -f "$AOT_OUT"
+          fi
           ran_suites=0
           for suite in \
             zed/tests/syntax/*.zed \
@@ -272,6 +285,8 @@ jobs:
           set -euo pipefail
           cargo test --profile bench-test --all-features -p zed-driver \
             --test r8_stage2_3_fixpoint -- --test-threads=1
+          cargo test --profile bench-test --all-features -p zed-driver \
+            --test r10_pure_zed_test_suite_parity -- --test-threads=1
 
       - name: Build, validate (wasm-validate), and execute (wasmtime) zedc-wasm32-wasi.wasm
         if: ${{ matrix.is_wasi }}
