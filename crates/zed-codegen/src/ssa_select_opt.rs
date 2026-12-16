@@ -192,6 +192,28 @@ fn eval_pure_select_region<M: Module>(
     Ok(out[0])
 }
 
+/// Lowers a branchless `select` to bitwise `band`/`bor` for `UnboxedBool` when one arm is a
+/// known boolean identity (`cond ? rt : false` => `cond & rt`, `cond ? true : rf` => `cond | rf`).
+pub(crate) fn emit_bool_or_select<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    cond: Value,
+    br_false: RegionId,
+    br_true: RegionId,
+    rt: Value,
+    rf: Value,
+    out_repr: ValRepr,
+) -> Value {
+    if out_repr == ValRepr::UnboxedBool {
+        if crate::ssa_range_opt::region_const_bool(fl, br_false) == Some(false) {
+            return fl.builder.ins().band(cond, rt);
+        }
+        if crate::ssa_range_opt::region_const_bool(fl, br_true) == Some(true) {
+            return fl.builder.ins().bor(cond, rf);
+        }
+    }
+    fl.builder.ins().select(cond, rt, rf)
+}
+
 /// Lowers pure side-effect-free nested scalar `Gamma` diamonds (such as `clamp(x, lo, hi)`
 /// and 3-way `signum(x)`) up to depth [`MAX_SELECT_GAMMA_DEPTH`] directly to branchless
 /// Cranelift `select` (`cmov`/`csel`) instructions, preserving `@cryptosafe` timing.
@@ -211,7 +233,7 @@ pub(crate) fn try_emit_nested_select_gamma<M: Module>(
     };
     let rf = eval_pure_select_region(fl, res_f, ops_f, out_repr)?;
     let rt = eval_pure_select_region(fl, res_t, ops_t, out_repr)?;
-    let chosen = fl.builder.ins().select(cond, rt, rf);
+    let chosen = emit_bool_or_select(fl, cond, br_false, br_true, rt, rf, out_repr);
     Ok(Some(match out_repr {
         ValRepr::UnboxedBool => SsaVal::Bool(chosen),
         ValRepr::UnboxedI64 => SsaVal::I64(chosen),
@@ -261,7 +283,7 @@ pub(crate) fn try_emit_gamma_range_check<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     sel_vid: ValueId,
     br_ids: &[RegionId],
-    _fwd_vids: &[ValueId],
+    fwd_vids: &[ValueId],
     out_reprs: &[ValRepr],
 ) -> Option<SsaVal> {
     let ([br_false, br_true], &[ValRepr::UnboxedBool]) = (br_ids, out_reprs) else {
@@ -272,13 +294,19 @@ pub(crate) fn try_emit_gamma_range_check<M: Module>(
         pure_range_region_result(fl, *br_true)?,
     );
     let lhs = extract_i64_cmp_bound(fl, sel_vid)?;
-    let (is_and, res) = if region_const_bool(fl, *br_false) == Some(false) {
-        (true, res_t)
+    let (is_and, active_br, res) = if region_const_bool(fl, *br_false) == Some(false) {
+        (true, *br_true, res_t)
     } else if region_const_bool(fl, *br_true) == Some(true) {
-        (false, res_f)
+        (false, *br_false, res_f)
     } else {
         return None;
     };
-    let rhs = extract_i64_cmp_bound(fl, res)?;
-    emit_fused_range(fl, is_and, lhs, rhs)
+    let (rx, rop, rc) = extract_i64_cmp_bound(fl, res)?;
+    let resolved_x = match fl.mctx.zir.values.get(rx).map(|v| v.origin) {
+        Some(zed_zir::ValueOrigin::RegionParam { region, index }) if region == active_br => {
+            *fwd_vids.get(index as usize)?
+        }
+        _ => rx,
+    };
+    emit_fused_range(fl, is_and, lhs, (resolved_x, rop, rc))
 }

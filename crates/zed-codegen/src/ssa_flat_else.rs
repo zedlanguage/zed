@@ -476,7 +476,8 @@ pub(crate) fn try_emit_select_gamma<M: Module>(
     };
     let rf = eval_trivial_branch(fl, *br_false, res_f, fwd_vals, out_repr)?;
     let rt = eval_trivial_branch(fl, *br_true, res_t, fwd_vals, out_repr)?;
-    let chosen = fl.builder.ins().select(cond, rt, rf);
+    let chosen =
+        crate::ssa_range_opt::emit_bool_or_select(fl, cond, *br_false, *br_true, rt, rf, out_repr);
     Ok(Some(match out_repr {
         ValRepr::UnboxedBool => SsaVal::Bool(chosen),
         ValRepr::UnboxedI64 => SsaVal::I64(chosen),

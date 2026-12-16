@@ -400,7 +400,6 @@ fn is_pure_range_branch<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, rid: RegionId) 
         return false;
     };
     if reg.results.len() != 1
-        || !reg.params.is_empty()
         || !rplan.entry_ops.is_empty()
         || !rplan.exit_ops.is_empty()
         || !fl.mctx.rc.region_refills(rid).is_empty()
@@ -461,4 +460,6 @@ pub(crate) fn region_const_bool<M: Module>(
         })
 }
 
-pub(crate) use crate::ssa_select_opt::{try_emit_gamma_range_check, try_emit_nested_select_gamma};
+pub(crate) use crate::ssa_select_opt::{
+    emit_bool_or_select, try_emit_gamma_range_check, try_emit_nested_select_gamma,
+};

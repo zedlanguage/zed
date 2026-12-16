@@ -80,7 +80,7 @@ pub(crate) fn analyze_contify_sccs(module: &ZirModule, cfg: &ContifySccConfig) -
         if let Some(plan) =
             evaluate_scc(module, &infos, &escaped_in_lambda, &protected, members, cfg)
         {
-            let has_extra_tables = module.has_attached_plans() || !module.cpu_tiers.is_empty();
+            let has_extra_tables = !module.cpu_tiers.is_empty();
             if !has_extra_tables || plan.kind == ContifySccKind::DeterministicChain {
                 plans.push(plan);
             }

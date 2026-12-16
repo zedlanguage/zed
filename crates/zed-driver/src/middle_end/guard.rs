@@ -172,10 +172,7 @@ pub(super) fn run_rec_dp_pass(
         report.cert_steps += 1;
         report.rec_dp_lowered += stats.funcs_lowered;
         report.rec_dp_wavefronts += stats.wavefront_lowered;
-        if !opt.ddg_ranks.is_empty() {
-            crate::ddg_emit::emit_module_ddg_ranks(opt, interner)?;
-        }
-        *rc = super::validate_and_plan_rc(opt)?;
+        reemit_ddg_and_rc(opt, rc, interner, !opt.ddg_ranks.is_empty())?;
     }
     Ok(())
 }
@@ -218,6 +215,19 @@ pub(super) fn run_wave_o8_and_loop_nest_passes(
     }
     Ok(rs.changed() | ad.changed() | (gs.gammas_split > 0) | (o8_changes > 0) | ln.report.changed)
 }
+fn reemit_ddg_and_rc(
+    opt: &mut ZirModule,
+    rc: &mut zed_zir::ModuleRcPlan,
+    interner: &Interner,
+    reemit_ddg: bool,
+) -> Result<(), DriverError> {
+    if reemit_ddg {
+        crate::ddg_emit::emit_module_ddg_ranks(opt, interner)?;
+    }
+    *rc = super::validate_and_plan_rc(opt)?;
+    Ok(())
+}
+
 pub(super) fn run_contify_scc_pass(
     opt: &mut ZirModule,
     rc: &mut zed_zir::ModuleRcPlan,
@@ -228,10 +238,14 @@ pub(super) fn run_contify_scc_pass(
     if !allow_rec_transform || !opt.cryptosafe_funcs.is_empty() {
         return Ok(());
     }
+    let saved_ddg = std::mem::take(&mut opt.ddg_ranks);
     let cs_cfg = zed_opt::ContifySccConfig::release();
     let cs = match zed_opt::contify_scc_module(opt, interner, &cs_cfg) {
         Ok(v) => v,
-        Err(e) => return Err(DriverError::Runtime(format!("contify_scc failed: {e}"))),
+        Err(e) => {
+            opt.ddg_ranks = saved_ddg;
+            return Err(DriverError::Runtime(format!("contify_scc failed: {e}")));
+        }
     };
     if cs.stats.sccs_contified > 0 {
         let audit = match zed_verify::verify_contify_scc_cert(opt, &cs.module, &cs.cert, interner) {
@@ -246,7 +260,9 @@ pub(super) fn run_contify_scc_pass(
         report.contify_sccs_fused = audit.groups_verified;
         report.contify_scc_funcs_fused = audit.funcs_fused;
         *opt = cs.module;
-        *rc = super::validate_and_plan_rc(opt)?;
+        reemit_ddg_and_rc(opt, rc, interner, !saved_ddg.is_empty())?;
+    } else {
+        opt.ddg_ranks = saved_ddg;
     }
     Ok(())
 }

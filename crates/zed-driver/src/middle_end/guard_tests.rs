@@ -83,3 +83,71 @@ fn guard_reactive_stream_and_rec_dp_ddg_paths_covered() {
     .expect("rec_dp with ddg");
     assert!(dp_rep.rec_dp_lowered >= 1);
 }
+
+#[test]
+fn guard_all_funcs_cryptosafe_and_ad_opt_cryptosafe_skip() {
+    let unit = compile_source_with_mode(
+        "guard_cs.zed",
+        "f(x: int) -> int = x + 1;\nmain() -> int = f(2);\n",
+        CompileConfig::at(MiddleEndLevel::Off),
+        SyntaxMode::DotAssign,
+    )
+    .expect("compile");
+    let mut m = unit.residual().expect("res").residual_module.clone();
+    assert!(!all_funcs_cryptosafe(&m));
+    // Reversed + duplicate + out-of-range FuncIds exercise the non-identity scan branch.
+    m.cryptosafe_funcs = vec![
+        zed_zir::FuncId(99),
+        zed_zir::FuncId(1),
+        zed_zir::FuncId(1),
+        zed_zir::FuncId(0),
+    ];
+    assert!(all_funcs_cryptosafe(&m));
+    let mut rep = MiddleEndReport::default();
+    m.ad_sites.push(zed_zir::ZirAdSite {
+        func: zed_zir::FuncId(0),
+        primal_func: zed_zir::FuncId(0),
+        kind: zed_zir::ZirAdKind::Jvp,
+        axis: 0,
+        use_reals: true,
+        kinks_zero: false,
+        checkpoints: None,
+        steps: None,
+        lowered: true,
+    });
+    assert!(run_ad_opt_pass(&m, &mut rep).expect("ad skip").is_none());
+
+    // Exercise optimize_and_check error propagation on bad input and failing optimizer.
+    let mut bad_in = m.clone();
+    bad_in.funcs.get_mut(zed_zir::FuncId(0)).expect("f0").body = zed_zir::RegionId(u32::MAX);
+    let cfg = zed_opt::PipelineOptConfig::default();
+    assert!(
+        optimize_and_check(
+            &bad_in,
+            &unit.interner,
+            &cfg,
+            zed_opt::optimize_module,
+            &mut rep
+        )
+        .is_err()
+    );
+    let mut ok_m = unit.residual().expect("res").residual_module.clone();
+    ok_m.ddg_ranks.clear();
+    fn fail_opt(
+        m: &zed_zir::ZirModule,
+        _: &Interner,
+        _: &zed_opt::PipelineOptConfig,
+    ) -> Result<zed_opt::PipelineOptResult, zed_opt::OptError> {
+        let mut bad = m.clone();
+        if let Some(f) = bad.funcs.get_mut(zed_zir::FuncId(0)) {
+            f.body = zed_zir::RegionId(u32::MAX);
+        }
+        return Err(zed_opt::OptError::from(
+            zed_zir::validate_module(&bad).expect_err("bad"),
+        ));
+    }
+    assert!(optimize_and_check(&ok_m, &unit.interner, &cfg, fail_opt, &mut rep).is_err());
+    let mut bad_rc = ModuleRcPlan::default();
+    assert!(reemit_ddg_and_rc(&mut bad_in, &mut bad_rc, &unit.interner, false).is_err());
+    assert!(reemit_ddg_and_rc(&mut bad_in, &mut bad_rc, &unit.interner, true).is_err());
+}

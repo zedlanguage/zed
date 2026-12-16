@@ -42,7 +42,6 @@ import zir.ir_ops.{IdSpan};
 import zir.ir.{
   ZirModule,
   zir_else_arms,
-  zir_has_attached_plans,
   zir_has_par_fork_plans,
   zir_is_cryptosafe_func,
   zir_is_memoized_func,
@@ -122,7 +121,8 @@ local val_slices_eq(a: [ValueId], b: [ValueId]) -> bool = if a.len != b.len { fa
 };
 
 /// Returns `true` if `m` carries side tables that block structural contification.
-local has_blocking_tables(m: ZirModule) -> bool = zir_has_attached_plans(m)
+local has_blocking_tables(m: ZirModule) -> bool = m.patch_plans.len + m.splice_plans.len + m.stream_plans.len
+  > 0
   || zir_has_par_fork_plans(m)
   || m.ddg_ranks.len > 0
   || m.keypaths.len > 0
