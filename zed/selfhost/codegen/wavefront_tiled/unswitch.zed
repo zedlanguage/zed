@@ -149,7 +149,7 @@ local compute_live_mask(insts: [BodyInst], root: int) -> [bool] {
     base_stack: [int] = raw_stack;
     already = if cur < 0 || cur >= n then true else (live[cur] else #outOfBounds -> true);
     if !already {
-      live' = live.set(cur, true) else #outOfBounds -> live;
+      live' = live.set(cur, true) else #outOfBounds -> [];
       inst = insts[cur] else #outOfBounds -> #constInt(0);
       stack' = match inst {
         #un(_, a) -> base_stack.push(a),
@@ -187,9 +187,9 @@ local compact_live_body(
     is_live = live[i] else #outOfBounds -> false;
     if is_live {
       new_idx = out.len;
-      remap' = remap.set(i, new_idx) else #outOfBounds -> remap;
       raw = insts[i] else #outOfBounds -> #constInt(0);
       rw = remap_inst(raw, remap);
+      remap' = remap.set(i, new_idx) else #outOfBounds -> [];
       out' = out.push(rw);
       has_gf' = has_gf || match rw { #guardFail(_, _, _) -> true, _ -> false };
     };

@@ -42,6 +42,15 @@ is_boxed_int_fast_op(op: PrimOp) -> bool = match op {
   _ -> false,
 };
 
+/// Returns `true` iff [op] is eligible for the boxed-int inline fast path under `@cryptosafe` policy
+/// (blocking variable-count `#shl`/`#shr` so secret shift counts fall back to constant-time helpers).
+is_boxed_int_fast_op_safe(op: PrimOp, is_cryptosafe: bool, const_rhs: bool) -> bool {
+  if !is_boxed_int_fast_op(op) { false } else {
+    is_shift = match op { #shl -> true, #shr -> true, _ -> false };
+    !(is_shift && is_cryptosafe && !const_rhs)
+  }
+}
+
 /// Maps a comparison `PrimOp` to its Cranelift signed integer condition name.
 local cmp_cc_name(op: PrimOp) -> Utf8String = match op {
   #eq -> "eq",

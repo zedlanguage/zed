@@ -93,7 +93,7 @@ local sr_mark_ids(mask: [bool], ids: [int]) -> [bool] = loop i {
   initial .acc = mask;
   while i < ids.len;
   fid = ids[i] else #outOfBounds -> -1;
-  acc' = if fid >= 0 && fid < acc.len then (acc.set(fid, true) else #outOfBounds -> acc) else acc;
+  acc' = if fid >= 0 && fid < acc.len then (acc.set(fid, true) else #outOfBounds -> []) else acc;
 }.acc;
 
 /// Builds the excluded-function mask mirroring Rust `build_excluded_funcs` (excludes `@foreign`,
@@ -115,8 +115,8 @@ scalar_ret_build_excluded_mask(t: ScalarRetExclTables) -> [bool] {
     initial .acc = m7;
     while i < t.tier_variant_pairs.len;
     (bf, vf) = t.tier_variant_pairs[i] else #outOfBounds -> (-1, -1);
-    a1 = if bf >= 0 && bf < acc.len then (acc.set(bf, true) else #outOfBounds -> acc) else acc;
-    acc' = if vf >= 0 && vf < a1.len then (a1.set(vf, true) else #outOfBounds -> a1) else a1;
+    a1: [bool] = if bf >= 0 && bf < acc.len then (acc.set(bf, true) else #outOfBounds -> []) else acc;
+    acc' = if vf >= 0 && vf < a1.len then (a1.set(vf, true) else #outOfBounds -> []) else a1;
   }.acc
 }
 

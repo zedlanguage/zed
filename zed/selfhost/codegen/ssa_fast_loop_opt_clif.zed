@@ -19,6 +19,10 @@ struct DominatingIncMinSpec {
 /// Returns `true` when [bits] matches IEEE-754 exact `2.0` for `fmul -> fadd` reduction.
 is_f64_exact_two(bits: int) -> bool = bits == F64_EXACT_TWO_BITS;
 
+/// Returns `true` when both lanes `[lo_bits, hi_bits]` of an `f64x2` constant equal IEEE-754 exact `2.0`.
+is_f64x2_exact_two(lo_bits: int, hi_bits: int) -> bool = lo_bits == F64_EXACT_TWO_BITS
+  && hi_bits == F64_EXACT_TWO_BITS;
+
 /// Returns `true` when [spec] proves `min(x + 1, limit) == x + 1` with no signed overflow.
 can_fold_dominating_inc_min(spec: DominatingIncMinSpec) -> bool = spec.single_pred
   && spec.proves_x_lt_limit

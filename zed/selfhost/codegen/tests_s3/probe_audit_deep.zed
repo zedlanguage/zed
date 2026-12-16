@@ -1,0 +1,194 @@
+//! Pure-Zed deep audit parity, Perceus `RC=1`, and hardware-PMU scaling probe for `zed/selfhost/codegen/**`.
+
+import codegen.ffi_call.ctor_audit.{audit_ffi_library_bytes, ctor_audit_policy_default};
+
+import codegen.gpu.tiled_cuda.{tiled_kernel_spec_default};
+
+import codegen.gpu.tiled_spirv.{emit_spv_ozaki_residue_gemm};
+
+import codegen.proof_niche_pair.{NichedPairEligibility, can_promote_niched_pair, niched_pair_sentinel};
+
+import codegen.scalar_ret.{ScalarRetExclTables, scalar_ret_build_excluded_mask};
+
+import codegen.ssa_fast_loop_opt_clif.{F64_EXACT_TWO_BITS, is_f64_exact_two, is_f64x2_exact_two};
+
+import codegen.ssa_prim_boxed.{is_boxed_int_fast_op_safe};
+
+import codegen.static_syscall_elf.{StaticWrite, push_static_write};
+
+import intern.interner.{SymId};
+
+import zir.facts.{ZirType};
+
+/// Returns `true` iff [needle] occurs as a contiguous byte substring of [hay].
+local str_contains(hay: Utf8String, needle: Utf8String) -> bool {
+  if needle.len == 0 { true } else if needle.len > hay.len { false } else {
+    limit = hay.len - needle.len + 1;
+    loop i {
+      initial .found = false;
+      while i < limit && !found;
+      matched = loop j {
+        initial .ok = true;
+        while j < needle.len && ok;
+        hb = hay.byte_at(i + j) else #outOfBounds -> -1;
+        nb = needle.byte_at(j) else #outOfBounds -> -2;
+        ok' = hb == nb;
+      }.ok;
+      found' = matched;
+    }.found
+  }
+}
+
+/// Writes one unsigned byte into [buf] at [off] without cloning (`RC=1`).
+local put_u8(buf: [int], off: int, v: int) -> [int] {
+  if off >= 0 && off < buf.len then (buf.set(off, v mod 256) else #outOfBounds -> []) else buf
+}
+
+/// Writes a little-endian `u16` into [buf] at [off] without cloning (`RC=1`).
+local put_u16(buf: [int], off: int, v: int) -> [int] = put_u8(put_u8(buf, off, v), off + 1, v div 256);
+
+/// Writes a little-endian `u32` into [buf] at [off] without cloning (`RC=1`).
+local put_u32(buf: [int], off: int, v: int) -> [int] = put_u16(
+  put_u16(buf, off, v mod 65536),
+  off + 2,
+  v div 65536,
+);
+
+/// Builds a minimal ELF64 image using `SHN_XINDEX` (`0xFFFF`) with `.init_array` in section 1.
+local build_shn_xindex_elf64() -> [int] {
+  z = loop i {
+    initial .a: [int] = [];
+    while i < 208;
+    a' = a.push(0);
+  }.a;
+  b0 = put_u8(put_u8(put_u8(put_u8(z, 0, 127), 1, 69), 2, 76), 3, 70);
+  b1 = put_u8(put_u8(b0, 4, 2), 5, 1);
+  // e_shoff = 64, e_shentsize = 64, e_shnum = 2, e_shstrndx = 0xFFFF (SHN_XINDEX)
+  b2 = put_u16(put_u16(put_u16(put_u32(b1, 40, 64), 58, 64), 60, 2), 62, 65535);
+  // shdr[0].sh_link (offset 104) = 1; shdr[1]: sh_name=1, sh_type=3 (SHT_STRTAB), off=192, size=13
+  b3 = put_u32(put_u32(put_u32(put_u32(put_u32(b2, 104, 1), 128, 1), 132, 3), 152, 192), 160, 13);
+  nm = [46, 105, 110, 105, 116, 95, 97, 114, 114, 97, 121];
+  loop i {
+    initial .acc = b3;
+    while i < nm.len;
+    acc' = put_u8(acc, 193 + i, nm[i] else #outOfBounds -> 0);
+  }.acc
+}
+
+/// Verifies `proof_niche_pair.zed` union-safety parity (rejects non-recursive `#atom | (int, #atom)`).
+test_niche_pair_union_safety() -> bool {
+  sym = SymId(raw: 7);
+  good: ZirType = #union([#atomSym(sym), #tuple([#atomSym(sym), #atomSym(sym)])]);
+  bad: ZirType = #union([#atomSym(sym), #tuple([#int, #atomSym(sym)])]);
+  ok_good = match niched_pair_sentinel(good) { #some(s) -> s == 7, #none -> false };
+  ok_bad = match niched_pair_sentinel(bad) { #none -> true, #some(_) -> false };
+  ok_elig = can_promote_niched_pair(
+    NichedPairEligibility(
+      sentinel_atom_id: 7,
+      tuple_arity: 2,
+      is_closed_component: true,
+      escapes_to_dynamic: false,
+    ),
+  );
+  ok_good && ok_bad && ok_elig
+}
+
+/// Verifies `@cryptosafe` variable-count shift blocking and `f64x2` `fmul(2.0, x)` predicate parity.
+test_cryptosafe_shift_and_f64x2_two() -> bool {
+  ok_cs = !is_boxed_int_fast_op_safe(#shl, true, false)
+    && !is_boxed_int_fast_op_safe(#shr, true, false)
+    && is_boxed_int_fast_op_safe(#shl, true, true)
+    && is_boxed_int_fast_op_safe(#shl, false, false)
+    && is_boxed_int_fast_op_safe(#add, true, false);
+  ok_two = is_f64_exact_two(F64_EXACT_TWO_BITS)
+    && is_f64x2_exact_two(F64_EXACT_TWO_BITS, F64_EXACT_TWO_BITS)
+    && !is_f64x2_exact_two(F64_EXACT_TWO_BITS, 0);
+  ok_cs && ok_two
+}
+
+/// Verifies SPIR-V Ozaki residue GEMM emits `INT_MIN`-safe unsigned modulo and ELF64 `SHN_XINDEX` fails
+/// closed.
+test_spirv_ozaki_and_elf64_shn_xindex() -> bool {
+  spv = emit_spv_ozaki_residue_gemm(tiled_kernel_spec_default(), 251);
+  ok_spv = str_contains(spv, "uint mag = (acc < 0) ? (0u - uint(acc)) : uint(acc);")
+    && str_contains(spv, "int rem = int(mag % uint(m));");
+  elf = build_shn_xindex_elf64();
+  ok_elf = match audit_ffi_library_bytes("shn_xindex.so", elf, ctor_audit_policy_default()) {
+    #err(#ctorViolation(_, _)) -> true,
+    _ -> false,
+  };
+  ok_spv && ok_elf
+}
+
+/// Verifies Perceus `RC=1` `scalar_ret_build_excluded_mask` and `push_static_write` coalescing.
+test_rc1_scalar_ret_and_static_writes() -> bool {
+  tbl = ScalarRetExclTables(
+    func_count: 8,
+    memoized_funcs: [1],
+    intrinsic_funcs: [3],
+    foreign_import_funcs: [],
+    c_export_funcs: [],
+    linalg_tag_funcs: [],
+    ad_site_funcs: [],
+    tier_variant_pairs: [(5, 6)],
+    tail_borrow_funcs: [],
+  );
+  m = scalar_ret_build_excluded_mask(tbl);
+  ok_m = m.len == 8
+    && !(m[0] else #outOfBounds -> true)
+    && (m[1] else #outOfBounds -> false)
+    && (m[3] else #outOfBounds -> false)
+    && (m[5] else #outOfBounds -> false)
+    && (m[6] else #outOfBounds -> false);
+  w0: [StaticWrite] = [];
+  w1 = push_static_write(w0, 1, [65, 66]);
+  w2 = push_static_write(w1, 1, [67]);
+  ok_w = w2.len == 1 && (w2[0] else #outOfBounds -> StaticWrite(fd: 0, bytes: [])).bytes.len == 3;
+  ok_m && ok_w
+}
+
+/// `O(1)` constant-time `@cryptosafe` & `f64x2` predicate check (`ExpectZero`, `<= 1.5x`).
+bench_o1_codegen_preds(n: int[0..=65536]) -> int {
+  ok = !is_boxed_int_fast_op_safe(#shl, true, false)
+    && is_f64x2_exact_two(F64_EXACT_TWO_BITS, F64_EXACT_TWO_BITS);
+  if ok && n >= 0 then 1 else 0
+}
+
+/// Linear allocating Perceus `RC=1` `scalar_ret_build_excluded_mask` scaling (`MustAllocate`, `< 10.5x`).
+bench_alloc_scalar_ret_mask(n: int[0..=65536]) -> int {
+  ids = for i in 0..<n { i };
+  tbl = ScalarRetExclTables(
+    func_count: n,
+    memoized_funcs: ids,
+    intrinsic_funcs: [],
+    foreign_import_funcs: [],
+    c_export_funcs: [],
+    linalg_tag_funcs: [],
+    ad_site_funcs: [],
+    tier_variant_pairs: [],
+    tail_borrow_funcs: [],
+  );
+  scalar_ret_build_excluded_mask(tbl).len
+}
+
+/// Linear allocating Perceus `RC=1` `push_static_write` coalescing (`MustAllocate`, `< 10.5x`).
+bench_alloc_static_write_coalesce(n: int[0..=65536]) -> int {
+  ws = loop i {
+    initial .acc: [StaticWrite] = [];
+    while i < n;
+    acc' = push_static_write(acc, 1, [65]);
+  }.acc;
+  if ws.len == 1 then (ws[0] else #outOfBounds -> StaticWrite(fd: 0, bytes: [])).bytes.len else 0
+}
+
+/// Runs all audit probes and returns `0` on full pass.
+main() -> int {
+  ok = test_niche_pair_union_safety()
+    && test_cryptosafe_shift_and_f64x2_two()
+    && test_spirv_ozaki_and_elf64_shn_xindex()
+    && test_rc1_scalar_ret_and_static_writes()
+    && bench_o1_codegen_preds(16) == 1
+    && bench_alloc_scalar_ret_mask(16) == 16
+    && bench_alloc_static_write_coalesce(16) == 16;
+  if ok then 0 else 1
+}

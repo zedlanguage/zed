@@ -226,7 +226,7 @@ push_static_write(writes: [StaticWrite], fd: int, payload: [int]) -> [StaticWrit
     last = writes[last_idx] else #outOfBounds -> StaticWrite(fd: 0, bytes: []);
     if last.fd == fd {
       merged = StaticWrite(fd:, bytes: append_bytes(last.bytes, payload));
-      writes.set(last_idx, merged) else #outOfBounds -> writes
+      writes.set(last_idx, merged) else #outOfBounds -> []
     } else { writes.push(StaticWrite(fd:, bytes: payload)) }
   } else { writes.push(StaticWrite(fd:, bytes: payload)) }
 }

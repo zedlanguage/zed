@@ -56,6 +56,8 @@ local BIN_MAGIC = {
   #elf64HdrLen -> 64,
   #elf64ShdrMin -> 64,
   #elf64PhdrMin -> 56,
+  #shnUndef -> 0,
+  #shnXindex -> 65535,
   #shtDynamic -> 6,
   #shtInitArray -> 14,
   #shtFiniArray -> 15,
@@ -232,17 +234,25 @@ local elf64_shstrtab_range(
   shstrndx: int,
   le: bool,
 ) -> #ok((int, int)) | #err(CtorAuditError) {
-  if shstrndx >= shnum { #ok((0, 0)) } else {
-    hdr_off = shoff + shstrndx * shentsize;
-    if hdr_off < 0 || hdr_off + BIN_MAGIC[#elf64ShdrMin] > bytes.len {
-      #err(#auditError("truncated ELF64 shstrtab shdr"))
-    } else {
-      off = u64_at(bytes, hdr_off + 24, le);
-      sz = u64_at(bytes, hdr_off + 32, le);
-      if off < 0 || sz < 0 || off + sz > bytes.len { #err(#auditError("truncated ELF64 shstrtab")) } else {
-        #ok((off, off + sz))
+  res_idx: #ok(int) | #err(CtorAuditError) = if shstrndx == BIN_MAGIC[#shnXindex] {
+    if shoff < 0 || shoff + BIN_MAGIC[#elf64ShdrMin] > bytes.len {
+      #err(#auditError("truncated ELF64 shdr[0]"))
+    } else { #ok(u32_at(bytes, shoff + 40, le)) }
+  } else { #ok(shstrndx) };
+  match res_idx {
+    #err(e) -> #err(e),
+    #ok(resolved) -> if resolved == BIN_MAGIC[#shnUndef] || resolved >= shnum { #ok((0, 0)) } else {
+      hdr_off = shoff + resolved * shentsize;
+      if hdr_off < 0 || hdr_off + BIN_MAGIC[#elf64ShdrMin] > bytes.len {
+        #err(#auditError("truncated ELF64 shstrtab shdr"))
+      } else {
+        off = u64_at(bytes, hdr_off + 24, le);
+        sz = u64_at(bytes, hdr_off + 32, le);
+        if off < 0 || sz < 0 || off + sz > bytes.len { #err(#auditError("truncated ELF64 shstrtab")) } else {
+          #ok((off, off + sz))
+        }
       }
-    }
+    },
   }
 }
 

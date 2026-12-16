@@ -140,7 +140,7 @@ local read_u8(buf: [int], off: int) -> int {
 
 /// Writes one unsigned byte into [buf] at [off].
 local write_u8(buf: [int], off: int, val: int) -> [int] {
-  if off >= 0 && off < buf.len { buf.set(off, bitAnd(val, ELF64[#byteMask])) else #outOfBounds -> buf } else {
+  if off >= 0 && off < buf.len { buf.set(off, bitAnd(val, ELF64[#byteMask])) else #outOfBounds -> [] } else {
     buf
   }
 }

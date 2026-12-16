@@ -51,6 +51,22 @@ can_promote_niched_pair(e: NichedPairEligibility) -> bool = e.sentinel_atom_id >
   && e.is_closed_component
   && !e.escapes_to_dynamic;
 
+/// Returns `true` iff every element in [elems] is compatible with a boxed niched-pair [sentinel].
+local all_compatible_boxed(elems: [ZirType], sentinel: int) -> bool = loop i {
+  initial .ok = true;
+  while i < elems.len && ok;
+  ok' = match elems[i] { #outOfBounds -> false, e -> is_compatible_boxed_type(e, sentinel) };
+}.ok;
+
+/// Returns `true` iff boxed value type [ty] is safe inside a `#nichedPtr(sentinel)` component.
+local is_compatible_boxed_type(ty: ZirType, sentinel: int) -> bool = match ty {
+  #unknown -> true,
+  #atomSym(s) -> s.raw == sentinel,
+  #tuple(elems) -> elems.len == NICHED_PAIR_ARITY && all_compatible_boxed(elems, sentinel),
+  #union(_) -> match niched_pair_sentinel(ty) { #some(s) -> s == sentinel, #none -> false },
+  _ -> false,
+};
+
 /// Extracts the single bare sentinel atom ID when [ty] is a closed pair-tree union (`#atom | (a, b)`)
 /// classified as `#nichedPtr(1)` by `classify_canonical_niche`.
 niched_pair_sentinel(ty: ZirType) -> #none | #some(int) {
@@ -63,6 +79,7 @@ niched_pair_sentinel(ty: ZirType) -> #none | #some(int) {
           initial .ok = true;
           initial .tuples = 0;
           initial .sent = NO_SENTINEL;
+          initial .pair_elems: [ZirType] = [];
           while i < variants.len && ok;
           match variants[i] {
             #outOfBounds -> {
@@ -73,8 +90,9 @@ niched_pair_sentinel(ty: ZirType) -> #none | #some(int) {
             } else {
               ok' = false;
             },
-            #tuple(elems) -> if elems.len == NICHED_PAIR_ARITY {
-              tuples' = tuples + 1;
+            #tuple(elems) -> if elems.len == NICHED_PAIR_ARITY && tuples == 0 {
+              tuples' = 1;
+              pair_elems' = elems;
             } else {
               ok' = false;
             },
@@ -83,7 +101,9 @@ niched_pair_sentinel(ty: ZirType) -> #none | #some(int) {
             },
           };
         };
-        if scan.ok && scan.tuples == 1 && scan.sent >= 0 then #some(scan.sent) else #none
+        if scan.ok && scan.tuples == 1 && scan.sent >= 0 && all_compatible_boxed(scan.pair_elems, scan.sent) {
+          #some(scan.sent)
+        } else { #none }
       },
       _ -> #none,
     }
@@ -109,7 +129,7 @@ local uf_find(parent: [int], x: int) -> int {
 local uf_union(parent: [int], a: int, b: int) -> [int] {
   ra = uf_find(parent, a);
   rb = uf_find(parent, b);
-  if ra == rb then parent else (parent.set(rb, ra) else #outOfBounds -> parent)
+  if ra != rb && rb >= 0 && rb < parent.len then (parent.set(rb, ra) else #outOfBounds -> []) else parent
 }
 
 /// Marks every value id in [vids] as disqualified in [disq].
@@ -118,7 +138,7 @@ local mark_all_disq(vids: [ValueId], disq: [bool]) -> [bool] {
     initial .d = disq;
     while i < vids.len;
     v = vids[i] else #outOfBounds -> -1;
-    d' = d.set(v, true) else #outOfBounds -> d;
+    d' = if v >= 0 && v < d.len then (d.set(v, true) else #outOfBounds -> []) else d;
   }.d
 }
 
@@ -193,8 +213,8 @@ local link_gamma(
   parent: [int],
   disq: [bool],
 ) -> ([int], [bool]) {
-  d0 = if inputs.len >= 1 then (disq.set(inputs[0] else #outOfBounds -> -1, true)
-    else #outOfBounds -> disq) else disq;
+  sel = if inputs.len >= 1 then (inputs[0] else #outOfBounds -> -1) else -1;
+  d0 = if sel >= 0 && sel < disq.len then (disq.set(sel, true) else #outOfBounds -> []) else disq;
   res = loop b {
     initial .p = parent;
     initial .d = d0;
@@ -224,7 +244,10 @@ local link_gamma(
 
 /// Returns `true` iff [repr] is compatible with promotion to `#nichedPtr(sentinel)`.
 local is_compatible_repr(repr: ValRepr, sentinel: int, m: ZirModule, vid: ValueId) -> bool = match repr {
-  #boxedWord -> true,
+  #boxedWord -> match zir_edge_fact(m, vid) {
+    #some(f) -> is_compatible_boxed_type(f.ty, sentinel),
+    #none -> true,
+  },
   #unboxedAtom -> match zir_edge_fact(m, vid) {
     #some(f) -> match f.ty { #atomSym(s) -> s.raw == sentinel, _ -> false },
     #none -> false,
@@ -345,16 +368,17 @@ local apply_niche_promotion(
     initial .cb = init_bad;
     while i < n;
     r = uf_find(parent, i);
+    in_b = r >= 0 && r < n;
     is_d = disq[i] else #outOfBounds -> false;
-    cb1 = if is_d then (cb.set(r, true) else #outOfBounds -> cb) else cb;
+    cb1: [bool] = if is_d && in_b then (cb.set(r, true) else #outOfBounds -> []) else cb;
     si = seeds[i] else #outOfBounds -> NO_SENTINEL;
-    if si >= 0 {
+    if si >= 0 && in_b {
       prev = cs[r] else #outOfBounds -> NO_SENTINEL;
       if prev == NO_SENTINEL {
-        cs' = cs.set(r, si) else #outOfBounds -> cs;
+        cs' = cs.set(r, si) else #outOfBounds -> [];
         cb' = cb1;
       } else if prev != si {
-        cb' = cb1.set(r, true) else #outOfBounds -> cb1;
+        cb' = cb1.set(r, true) else #outOfBounds -> [];
       } else {
         cb' = cb1;
       };
@@ -362,19 +386,30 @@ local apply_niche_promotion(
       cb' = cb1;
     };
   };
+  cb_checked = loop i {
+    initial .cb = agg.cb;
+    while i < n;
+    r = uf_find(parent, i);
+    in_b = r >= 0 && r < n;
+    bad = cb[r] else #outOfBounds -> true;
+    sent = agg.cs[r] else #outOfBounds -> NO_SENTINEL;
+    if in_b && !bad && sent >= 0 {
+      cur_r = val_reprs[i] else #outOfBounds -> #boxedWord;
+      if !is_compatible_repr(cur_r, sent, m, i) {
+        cb' = cb.set(r, true) else #outOfBounds -> [];
+      };
+    };
+  }.cb;
   fin = loop i {
     initial .reprs = val_reprs;
     initial .promoted = 0;
     while i < n;
     r = uf_find(parent, i);
-    bad = agg.cb[r] else #outOfBounds -> true;
+    bad = cb_checked[r] else #outOfBounds -> true;
     sent = agg.cs[r] else #outOfBounds -> NO_SENTINEL;
-    if !bad && sent >= 0 {
-      cur_r = reprs[i] else #outOfBounds -> #boxedWord;
-      if is_compatible_repr(cur_r, sent, m, i) {
-        reprs' = reprs.set(i, #nichedPtr(sent)) else #outOfBounds -> reprs;
-        promoted' = promoted + 1;
-      };
+    if !bad && sent >= 0 && i < reprs.len {
+      reprs' = reprs.set(i, #nichedPtr(sent)) else #outOfBounds -> [];
+      promoted' = promoted + 1;
     };
   };
   NichedPairPromotionResult(val_reprs: fin.reprs, promoted: fin.promoted)

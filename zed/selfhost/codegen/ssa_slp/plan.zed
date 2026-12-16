@@ -79,7 +79,7 @@ local uf_find(parent: [int], x: int) -> int {
 local uf_union(parent: [int], a: int, b: int) -> [int] {
   ra = uf_find(parent, a);
   rb = uf_find(parent, b);
-  if ra != rb && rb >= 0 && rb < parent.len { parent.set(rb, ra) else #outOfBounds -> parent } else { parent }
+  if ra != rb && rb >= 0 && rb < parent.len { parent.set(rb, ra) else #outOfBounds -> [] } else { parent }
 }
 
 /// Builds a [RawCand] from a full lane chunk of `(NodeId, ValueId)` pairs.

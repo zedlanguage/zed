@@ -126,7 +126,7 @@ local get_spare_regs(st: PingPongState, spare_idx: int) -> (int, int) = if spare
 /// Updates spare `(tag_reg, pay_reg)` at [spare_idx] in [st].
 local set_spare_regs(st: PingPongState, spare_idx: int, regs: (int, int)) -> PingPongState = if spare_idx >= 0
   && spare_idx < st.spare_vars.len {
-  st with { spare_vars = st.spare_vars.set(spare_idx, regs) else #outOfBounds -> st.spare_vars }
+  st with { spare_vars = st.spare_vars.set(spare_idx, regs) else #outOfBounds -> [] }
 } else { st };
 
 /// Analyzes outer `Theta` region [body] for eligible ping-pong array slots and initializes their loop-carried

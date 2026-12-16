@@ -231,13 +231,10 @@ emit_spv_ozaki_residue_gemm(spec: TiledKernelSpec, modulus: int) -> Utf8String {
     ++ "u + kk; tileB[kk][lx] = (bRow < dims.K && col < dims.N) ? B_res[bRow * dims.N + col] : 0; }\n"
     ++ "    barrier();\n    for (uint k = 0u; k < "
     ++ tk
-    ++ "u; ++k) { acc = (acc + tileA[ly][k] * tileB[k][lx]) % "
+    ++ "u; ++k) { acc += tileA[ly][k] * tileB[k][lx]; }\n    barrier();\n  }\n"
+    ++ "  if (row < dims.M && col < dims.N) {\n    int m = "
     ++ ms
-    ++ "; }\n    barrier();\n  }\n  if (row < dims.M && col < dims.N) { C_res[row * dims.N + col] = (acc % "
-    ++ ms
-    ++ " + "
-    ++ ms
-    ++ ") % "
-    ++ ms
-    ++ "; }\n}\n"
+    ++ ";\n    uint mag = (acc < 0) ? (0u - uint(acc)) : uint(acc);\n"
+    ++ "    int rem = int(mag % uint(m));\n"
+    ++ "    C_res[row * dims.N + col] = (acc < 0 && rem != 0) ? (m - rem) : rem;\n  }\n}\n"
 }
