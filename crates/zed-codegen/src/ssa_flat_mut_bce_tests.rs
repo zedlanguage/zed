@@ -50,6 +50,8 @@ fn hoisted_mut_flat_table_tracks_proven_indices_per_header() {
         pre_ptr: Value::from_u32(1),
         obj_tag: Value::from_u32(2),
         len: Value::from_u32(3),
+        known_tag: None,
+        invariant_ok: None,
     };
     let other = HoistedMutFlat {
         pre_ptr: Value::from_u32(9),

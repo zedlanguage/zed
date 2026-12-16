@@ -1,9 +1,14 @@
-//! Preheader-hoisted fixed-length mutable `FlatI64`/`FlatF64` header LICM for `Theta` loops.
+//! Preheader-hoisted fixed-length mutable `FlatI64`/`FlatF64` header LICM for `Theta` and self-tail loops.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_flat_mut_licm.rs
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_mut_tail.rs
 
-/// Maximum number of mutable flat arrays hoisted per `Theta` loop preheader.
+/// Maximum number of mutable flat arrays hoisted per loop preheader.
 MAX_HOISTED_MUT_ARRS = 8;
+
+/// Maximum parameter count eligible for mutable flat-vector LICM.
+MAX_MUT_FLAT_PARAMS = 32;
 
 /// Eligibility descriptor for hoisting a loop-carried mutable flat array header (`MutFlatLicmSpec`).
 ///
@@ -11,12 +16,29 @@ MAX_HOISTED_MUT_ARRS = 8;
 /// - [is_unique_owned]: `true` when Perceus proves unique ownership (`rc == 1`) at entry.
 /// - [preserves_length]: `true` when the loop only performs in-place `ArraySet` (no push/pop).
 /// - [is_flat_numeric]: `true` when the carrier is `FlatI64` or `FlatF64`.
-/// - [hoisted_count]: Number of arrays already hoisted in this `Theta` preheader.
+/// - [hoisted_count]: Number of arrays already hoisted in this preheader.
 struct MutFlatLicmSpec {
   is_unique_owned: bool,
   preserves_length: bool,
   is_flat_numeric: bool,
   hoisted_count: int,
+}
+
+/// Eligibility descriptor for hoisting a self-tail-carried mutable flat array header (`SelfTailMutSpec`).
+///
+/// ## Fields
+/// - [has_self_tail]: `true` when the function lowers via a self-tail loop header.
+/// - [param_count]: Number of function parameters.
+/// - [has_loop_set]: `true` when at least one non-exit `ArraySet` mutates this parameter.
+/// - [preserves_slot]: `true` when every self-tail call passes the array back to the same slot without
+///   aliasing.
+/// - [is_unduped]: `true` when no `RcOp::Dup` or non-exit escape disqualifies uniqueness.
+struct SelfTailMutSpec {
+  has_self_tail: bool,
+  param_count: int,
+  has_loop_set: bool,
+  preserves_slot: bool,
+  is_unduped: bool,
 }
 
 /// Returns `true` when [s] can hoist the mutable flat array data pointer and length into the preheader.
@@ -30,3 +52,16 @@ can_hoist_mut_flat_header(s: MutFlatLicmSpec) -> bool = s.is_unique_owned
   && s.preserves_length
   && s.is_flat_numeric
   && s.hoisted_count < MAX_HOISTED_MUT_ARRS;
+
+/// Returns `true` when [s] can hoist a self-tail-recursive mutable flat-vector guard into the preheader.
+///
+/// ## Params
+/// - [s]: Candidate [SelfTailMutSpec].
+///
+/// ## Returns
+/// `true` iff the self-tail loop mutates the parameter in-place across the same slot without aliasing.
+can_hoist_self_tail_mut_flat(s: SelfTailMutSpec) -> bool = s.has_self_tail
+  && s.param_count <= MAX_MUT_FLAT_PARAMS
+  && s.has_loop_set
+  && s.preserves_slot
+  && s.is_unduped;

@@ -8,19 +8,20 @@
 #![forbid(unsafe_code)]
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value, types};
+use cranelift_codegen::ir::{Block, InstBuilder, Value};
 use cranelift_module::Module;
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_rt::{ObjTag, tag};
+use zed_rt::ObjTag;
 use zed_zir::{
     ConstVal, NodeKind, PrimOp, RcOp, RegionId, ValueId, ValueOrigin, ZirModule, ZirType,
 };
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
-use crate::ssa_flat_vec::{
-    FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF, FlatElemSsa, emit_flat_get_tag_ok, guard_step,
-};
+use crate::ssa_flat_vec::{FlatElemSsa, emit_flat_get_tag_ok, guard_step};
 use crate::ssa_lower::FuncLowerCtx;
+
+/// Upper bound on `Theta` carried params eligible for mutable flat-vector LICM.
+const MAX_MUT_FLAT_THETA_PARAMS: usize = 32;
 
 /// Preheader-verified mutable flat-vector header (`pre_ptr == 1` sentinel on failure).
 #[derive(Clone, Copy, Debug)]
@@ -28,13 +29,23 @@ pub(crate) struct HoistedMutFlat {
     pub(crate) pre_ptr: Value,
     pub(crate) obj_tag: Value,
     pub(crate) len: Value,
+    pub(crate) known_tag: Option<ObjTag>,
+    pub(crate) invariant_ok: Option<Value>,
 }
 
 #[path = "ssa_flat_mut_bce.rs"]
 mod ssa_flat_mut_bce;
+#[path = "ssa_flat_mut_tail.rs"]
+mod ssa_flat_mut_tail;
+#[path = "ssa_flat_mut_tail_bce.rs"]
+mod ssa_flat_mut_tail_bce;
+#[path = "ssa_flat_mut_tail_cond.rs"]
+mod ssa_flat_mut_tail_cond;
 pub(crate) use ssa_flat_mut_bce::{HoistedMutFlatTable, ThetaMutLicmState};
+pub(crate) use ssa_flat_mut_tail::hoist_tail;
+use ssa_flat_mut_tail::{emit_preheader_mut_flat_guard, known_flat_elem_tag};
 
-fn resolve_root(aliases: &FastHashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
+pub(super) fn resolve_root(aliases: &FastHashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
     for _ in 0..32 {
         let Some(&next) = aliases.get(&v) else { break };
         if next == v {
@@ -50,9 +61,10 @@ struct MutScan {
     aliases: FastHashMap<ValueId, ValueId>,
     set_roots: FastHashSet<ValueId>,
     disqualified: FastHashSet<ValueId>,
+    exit_escaped: FastHashSet<ValueId>,
 }
 
-fn record_dup_disqual(
+pub(super) fn record_dup_disqual(
     ops: &[RcOp],
     aliases: &FastHashMap<ValueId, ValueId>,
     out: &mut FastHashSet<ValueId>,
@@ -65,7 +77,7 @@ fn record_dup_disqual(
     }
 }
 
-fn is_const_false_val(zir: &ZirModule, v: ValueId) -> bool {
+pub(super) fn is_const_false_val(zir: &ZirModule, v: ValueId) -> bool {
     matches!(
         zir.values.get(v).map(|vd| vd.origin),
         Some(ValueOrigin::NodeOutput { node, .. })
@@ -145,12 +157,14 @@ fn intersect_results(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "gamma mut flat-vec scan")]
 fn scan_mut_flat_gamma<M: Module>(
     fl: &FuncLowerCtx<'_, '_, M>,
     branches: zed_zir::IdSpan,
     nins: &[ValueId],
     nouts: &[ValueId],
     tail_cont: bool,
+    is_exit_only: bool,
     param_set: &FastHashSet<ValueId>,
     scan: &mut MutScan,
 ) {
@@ -161,18 +175,18 @@ fn scan_mut_flat_gamma<M: Module>(
     }
     let brs = zir.gamma_branches(branches).unwrap_or(&[]);
     for &br in brs {
-        if tail_cont
-            && zir
-                .regions
-                .get(br)
-                .and_then(|r| r.results.first())
-                .is_some_and(|&cv| is_const_false_val(zir, cv))
-            && !region_has_array_set(zir, br)
-        {
+        let br_exit = is_exit_only
+            || (tail_cont
+                && zir
+                    .regions
+                    .get(br)
+                    .and_then(|r| r.results.first())
+                    .is_some_and(|&cv| is_const_false_val(zir, cv)));
+        if br_exit && !region_has_array_set(zir, br) {
             continue;
         }
         alias_params(zir, br, 0, fwd, param_set, scan);
-        scan_mut_flat_region(fl, br, param_set, tail_cont, scan);
+        scan_mut_flat_region(fl, br, param_set, tail_cont && !br_exit, br_exit, scan);
     }
     intersect_results(zir, brs, nouts, param_set, scan);
 }
@@ -182,6 +196,7 @@ fn scan_mut_flat_region<M: Module>(
     rid: RegionId,
     param_set: &FastHashSet<ValueId>,
     is_tail: bool,
+    is_exit_only: bool,
     scan: &mut MutScan,
 ) {
     let zir = fl.mctx.zir;
@@ -216,11 +231,21 @@ fn scan_mut_flat_region<M: Module>(
                     }
                 }
             }
-            NodeKind::Prim(PrimOp::ArrayGet | PrimOp::ArrayLen) => {}
+            NodeKind::Prim(PrimOp::ArrayGet | PrimOp::ArrayLen) => {
+                if is_exit_only && let Some(&arr) = nins.first() {
+                    let r = resolve_root(&scan.aliases, arr);
+                    if scan.exit_escaped.contains(&r) {
+                        scan.disqualified.insert(r);
+                    }
+                }
+            }
             NodeKind::Prim(PrimOp::ArraySet) => {
                 if let Some(&arr) = nins.first() {
                     let r = resolve_root(&scan.aliases, arr);
                     if param_set.contains(&r) {
+                        if is_exit_only && scan.exit_escaped.contains(&r) {
+                            scan.disqualified.insert(r);
+                        }
                         scan.set_roots.insert(r);
                         if let Some(&ov) = nouts.first() {
                             scan.aliases.insert(ov, r);
@@ -234,7 +259,16 @@ fn scan_mut_flat_region<M: Module>(
             NodeKind::Gamma { branches } => {
                 let tail_cont =
                     is_tail && !nouts.is_empty() && reg.results.first() == nouts.first();
-                scan_mut_flat_gamma(fl, branches, nins, nouts, tail_cont, param_set, scan);
+                scan_mut_flat_gamma(
+                    fl,
+                    branches,
+                    nins,
+                    nouts,
+                    tail_cont,
+                    is_exit_only,
+                    param_set,
+                    scan,
+                );
             }
             NodeKind::ElseHandle {
                 body: eb,
@@ -243,25 +277,26 @@ fn scan_mut_flat_region<M: Module>(
             } => {
                 let mut regs = vec![eb];
                 alias_params(zir, eb, 0, nins, param_set, scan);
-                scan_mut_flat_region(fl, eb, param_set, false, scan);
+                scan_mut_flat_region(fl, eb, param_set, false, is_exit_only, scan);
                 for arm in zir.else_arms(arms).unwrap_or(&[]) {
                     alias_params(zir, arm.handler, 1, nins, param_set, scan);
                     regs.push(arm.handler);
-                    scan_mut_flat_region(fl, arm.handler, param_set, false, scan);
+                    scan_mut_flat_region(fl, arm.handler, param_set, false, is_exit_only, scan);
                 }
                 if let Some(dr) = default_arm {
                     alias_params(zir, dr, 1, nins, param_set, scan);
                     regs.push(dr);
-                    scan_mut_flat_region(fl, dr, param_set, false, scan);
+                    scan_mut_flat_region(fl, dr, param_set, false, is_exit_only, scan);
                 }
                 intersect_results(zir, &regs, nouts, param_set, scan);
             }
             NodeKind::Prim(PrimOp::TupleMake) => {
-                let exit_only = nouts.iter().all(|ov| {
-                    reg.nodes.iter().all(|&onid| {
-                        onid == nid || !zir.node_inputs(onid).unwrap_or(&[]).contains(ov)
-                    })
-                });
+                let exit_only = is_exit_only
+                    || nouts.iter().all(|ov| {
+                        reg.nodes.iter().all(|&onid| {
+                            onid == nid || !zir.node_inputs(onid).unwrap_or(&[]).contains(ov)
+                        })
+                    });
                 if !exit_only {
                     for &iv in nins {
                         let r = resolve_root(&scan.aliases, iv);
@@ -275,70 +310,18 @@ fn scan_mut_flat_region<M: Module>(
                 for &iv in nins {
                     let r = resolve_root(&scan.aliases, iv);
                     if param_set.contains(&r) {
-                        scan.disqualified.insert(r);
+                        if is_exit_only {
+                            scan.exit_escaped.insert(r);
+                        } else {
+                            scan.disqualified.insert(r);
+                        }
                     }
                 }
                 if let NodeKind::Theta { body: tb } = node.kind {
-                    scan_mut_flat_region(fl, tb, param_set, false, scan);
+                    scan_mut_flat_region(fl, tb, param_set, false, is_exit_only, scan);
                 }
             }
         }
-    }
-}
-
-fn emit_preheader_mut_flat_guard<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    ct: Value,
-    cp: Value,
-) -> HoistedMutFlat {
-    let done_blk = fl.builder.create_block();
-    for _ in 0..3 {
-        fl.builder.append_block_param(done_blk, types::I64);
-    }
-    let fail_blk = fl.builder.create_block();
-    fl.builder.set_cold_block(fail_blk);
-    let mf = MachMemFlags::trusted();
-
-    let is_heap = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, ct, tag::HEAP_PTR as i64);
-    guard_step(&mut fl.builder, is_heap, fail_blk);
-    let non_null = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, cp, 0);
-    guard_step(&mut fl.builder, non_null, fail_blk);
-    let rc = fl.builder.ins().load(types::I64, mf, cp, FLAT_RC_OFF);
-    let is_uniq = fl.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
-    guard_step(&mut fl.builder, is_uniq, fail_blk);
-    let obj_tag = fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
-    let delta = fl
-        .builder
-        .ins()
-        .iadd_imm_s(obj_tag, -(ObjTag::FlatI64 as i64));
-    let is_flat = fl
-        .builder
-        .ins()
-        .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, delta, 1);
-    guard_step(&mut fl.builder, is_flat, fail_blk);
-    let len = fl.builder.ins().uload32(mf, cp, FLAT_LEN_OFF);
-    fl.builder
-        .ins()
-        .jump(done_blk, &[cp.into(), obj_tag.into(), len.into()]);
-
-    fl.builder.switch_to_block(fail_blk);
-    fl.builder.seal_block(fail_blk);
-    let bad_ptr = fl.builder.ins().iconst(types::I64, 1);
-    let zero = fl.builder.ins().iconst(types::I64, 0);
-    fl.builder
-        .ins()
-        .jump(done_blk, &[bad_ptr.into(), zero.into(), zero.into()]);
-
-    fl.builder.switch_to_block(done_blk);
-    fl.builder.seal_block(done_blk);
-    let ps = fl.builder.block_params(done_blk);
-    HoistedMutFlat {
-        pre_ptr: ps[0],
-        obj_tag: ps[1],
-        len: ps[2],
     }
 }
 
@@ -351,7 +334,7 @@ pub(crate) fn hoist_theta_mut_flat_headers<M: Module>(
     init_vals: &[SsaVal],
 ) -> ThetaMutLicmState {
     let mut state = ThetaMutLicmState::default();
-    if !fl.mctx.opt.enabled || body_params.len() > 8 {
+    if !fl.mctx.opt.enabled || body_params.len() > MAX_MUT_FLAT_THETA_PARAMS {
         return state;
     }
     let param_set: FastHashSet<ValueId> = body_params
@@ -369,14 +352,19 @@ pub(crate) fn hoist_theta_mut_flat_headers<M: Module>(
         return state;
     }
     let mut scan = MutScan::default();
-    scan_mut_flat_region(fl, body, &param_set, true, &mut scan);
+    scan_mut_flat_region(fl, body, &param_set, true, false, &mut scan);
     let mut hoisted_roots: FastHashMap<ValueId, HoistedMutFlat> = FastHashMap::default();
     for (&pv, &init_v) in body_params.iter().zip(init_vals) {
         if !scan.set_roots.contains(&pv) || scan.disqualified.contains(&pv) {
             continue;
         }
         let (ct, cp) = box_to_word(&mut fl.builder, init_v);
-        let hdr = emit_preheader_mut_flat_guard(fl, ct, cp);
+        let hdr = emit_preheader_mut_flat_guard(
+            &mut fl.builder,
+            ct,
+            cp,
+            known_flat_elem_tag(fl.mctx.zir, pv),
+        );
         hoisted_roots.insert(pv, hdr);
         state
             .undo
@@ -402,17 +390,27 @@ fn guard_mut_flat_common<M: Module>(
     ptr: Value,
     mh: HoistedMutFlat,
     idx_ok: Option<Value>,
-    tag_ok: Value,
+    tag_ok: Option<Value>,
     idx_reg: Value,
     elide: bool,
     slow_blk: Block,
 ) {
+    if let Some(inv_ok) = mh.invariant_ok
+        && idx_ok.is_none()
+        && tag_ok.is_none()
+        && elide
+    {
+        guard_step(&mut fl.builder, inv_ok, slow_blk);
+        return;
+    }
     let same = fl.builder.ins().icmp(IntCC::Equal, ptr, mh.pre_ptr);
     guard_step(&mut fl.builder, same, slow_blk);
     if let Some(ok) = idx_ok {
         guard_step(&mut fl.builder, ok, slow_blk);
     }
-    guard_step(&mut fl.builder, tag_ok, slow_blk);
+    if let Some(tok) = tag_ok {
+        guard_step(&mut fl.builder, tok, slow_blk);
+    }
     if !elide {
         let in_b = fl
             .builder
@@ -433,7 +431,12 @@ pub(crate) fn guard_mut_flat_get<M: Module>(
     elide: bool,
     slow_blk: Block,
 ) {
-    let tag_ok = emit_flat_get_tag_ok(&mut fl.builder, mh.obj_tag, out_repr);
+    let tag_certified = matches!(
+        (mh.known_tag, out_repr),
+        (Some(ObjTag::FlatI64), ValRepr::UnboxedI64) | (Some(ObjTag::FlatF64), ValRepr::UnboxedF64)
+    );
+    let tag_ok =
+        (!tag_certified).then(|| emit_flat_get_tag_ok(&mut fl.builder, mh.obj_tag, out_repr));
     guard_mut_flat_common(fl, cp, mh, idx_ok, tag_ok, idx_reg, elide, slow_blk);
 }
 
@@ -453,9 +456,10 @@ pub(crate) fn guard_mut_flat_set<M: Module>(
     } else {
         ObjTag::FlatF64
     };
-    let tag_ok = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, mh.obj_tag, want as i64);
+    let tag_ok = (mh.known_tag != Some(want)).then(|| {
+        fl.builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, mh.obj_tag, want as i64)
+    });
     guard_mut_flat_common(fl, ap, mh, idx_ok, tag_ok, idx_reg, elide, slow_blk);
 }

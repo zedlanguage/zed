@@ -64,6 +64,84 @@ fn call_array_push_slow_word<M: Module>(
 
 /// Emits `PrimOp::ArrayPush` with an inline Perceus `rc == 1 && len < cap`
 /// `FlatI64`/`FlatF64` fast path and cold growth/promotion fallback.
+fn classify_push_elem<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    val_v: SsaVal,
+    vvid: Option<ValueId>,
+) -> Option<FlatElemSsa> {
+    if let (SsaVal::Word(_, vp), Some(vid)) = (val_v, vvid)
+        && fl.mctx.opt.enabled
+        && !fl
+            .mctx
+            .opt
+            .atom_tainted
+            .get(vid.index())
+            .copied()
+            .unwrap_or(true)
+        && matches!(
+            fl.mctx.zir.edge_fact(vid).map(|f| &f.ty),
+            Some(ZirType::Int)
+        )
+    {
+        return Some(FlatElemSsa::I64(vp));
+    }
+    FlatElemSsa::from_ssa(val_v)
+}
+
+fn try_emit_fast_loop_push<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    inputs: &[ValueId],
+    at: Value,
+    ap: Value,
+    elem: FlatElemSsa,
+    out_repr: ValRepr,
+) -> Option<SsaVal> {
+    let pvid = inputs.first()?;
+    if !fl.mctx.ext.o15b.fast_loop_pushes.contains(pvid) {
+        return None;
+    }
+    let g = fl.mctx.ext.o15b.fast_push_guards.get(pvid).copied()?;
+    let SsaVal::I64(iv) = fl.val(g.iv_pvid) else {
+        return None;
+    };
+    let elem_tag = match elem {
+        FlatElemSsa::I64(_) => zed_rt::ObjTag::FlatI64,
+        FlatElemSsa::F64(_) => zed_rt::ObjTag::FlatF64,
+        FlatElemSsa::Word(_, _) => zed_rt::ObjTag::Array,
+    };
+    if g.want_tag != elem_tag {
+        return None;
+    }
+    if fl.mctx.ext.o15b.fast_loop_opt.capture_push.is_some() {
+        let raw = match elem {
+            FlatElemSsa::I64(v) | FlatElemSsa::Word(_, v) => v,
+            FlatElemSsa::F64(v) => crate::abi_map::canonicalize_f64_ssa(&mut fl.builder, v),
+        };
+        fl.mctx.ext.o15b.fast_loop_opt.capture_push = Some(Some(raw));
+        return Some(unbox_from_word(&mut fl.builder, out_repr, at, ap));
+    }
+    if let Some(&write_base) = fl.mctx.ext.o15b.fast_loop_opt.pinned_push_bases.get(pvid) {
+        let off = fl.builder.ins().ishl_imm_s(iv, 3);
+        let ptr = fl.builder.ins().iadd(write_base, off);
+        let mf = MachMemFlags::trusted();
+        match elem {
+            FlatElemSsa::I64(v) | FlatElemSsa::Word(_, v) => {
+                fl.builder.ins().store(mf, v, ptr, 0);
+            }
+            FlatElemSsa::F64(v) => {
+                let canon = crate::abi_map::canonicalize_f64_ssa(&mut fl.builder, v);
+                fl.builder.ins().store(mf, canon, ptr, 0);
+            }
+        }
+        return Some(unbox_from_word(&mut fl.builder, out_repr, at, ap));
+    }
+    let idx = fl.builder.ins().iadd(g.base_off, iv);
+    let off = fl.builder.ins().ishl_imm_s(idx, 3);
+    let ptr = fl.builder.ins().iadd(ap, off);
+    emit_flat_elem_store(&mut fl.builder, ptr, elem);
+    Some(unbox_from_word(&mut fl.builder, out_repr, at, ap))
+}
+
 pub(crate) fn emit_array_push_fast<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     inputs: &[ValueId],
@@ -72,51 +150,14 @@ pub(crate) fn emit_array_push_fast<M: Module>(
     let arr_v = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let val_v = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
     let (at, ap) = box_to_word(&mut fl.builder, arr_v);
-    let Some(elem) = FlatElemSsa::from_ssa(val_v)
+    let Some(elem) = classify_push_elem(fl, val_v, inputs.get(1).copied())
         .filter(|_| crate::ssa_flat_mut::in_hot_loop_or_small_module(fl))
     else {
         let (rt, rp) = call_array_push_slow_word(fl, at, ap, val_v);
         return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
     };
-    if let Some(pvid) = inputs.first()
-        && fl.mctx.ext.o15b.fast_loop_pushes.contains(pvid)
-        && let Some(g) = fl.mctx.ext.o15b.fast_push_guards.get(pvid).copied()
-        && let SsaVal::I64(iv) = fl.val(g.iv_pvid)
-        && g.want_tag
-            == match elem {
-                FlatElemSsa::I64(_) => zed_rt::ObjTag::FlatI64,
-                FlatElemSsa::F64(_) => zed_rt::ObjTag::FlatF64,
-                FlatElemSsa::Word(_, _) => zed_rt::ObjTag::Array,
-            }
-    {
-        if fl.mctx.ext.o15b.fast_loop_opt.capture_push.is_some() {
-            let raw = match elem {
-                FlatElemSsa::I64(v) | FlatElemSsa::Word(_, v) => v,
-                FlatElemSsa::F64(v) => crate::abi_map::canonicalize_f64_ssa(&mut fl.builder, v),
-            };
-            fl.mctx.ext.o15b.fast_loop_opt.capture_push = Some(Some(raw));
-            return unbox_from_word(&mut fl.builder, out_repr, at, ap);
-        }
-        if let Some(&write_base) = fl.mctx.ext.o15b.fast_loop_opt.pinned_push_bases.get(pvid) {
-            let off = fl.builder.ins().ishl_imm_s(iv, 3);
-            let ptr = fl.builder.ins().iadd(write_base, off);
-            let mf = MachMemFlags::trusted();
-            match elem {
-                FlatElemSsa::I64(v) | FlatElemSsa::Word(_, v) => {
-                    fl.builder.ins().store(mf, v, ptr, 0);
-                }
-                FlatElemSsa::F64(v) => {
-                    let canon = crate::abi_map::canonicalize_f64_ssa(&mut fl.builder, v);
-                    fl.builder.ins().store(mf, canon, ptr, 0);
-                }
-            }
-            return unbox_from_word(&mut fl.builder, out_repr, at, ap);
-        }
-        let idx = fl.builder.ins().iadd(g.base_off, iv);
-        let off = fl.builder.ins().ishl_imm_s(idx, 3);
-        let ptr = fl.builder.ins().iadd(ap, off);
-        emit_flat_elem_store(&mut fl.builder, ptr, elem);
-        return unbox_from_word(&mut fl.builder, out_repr, at, ap);
+    if let Some(res) = try_emit_fast_loop_push(fl, inputs, at, ap, elem, out_repr) {
+        return res;
     }
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
     let mf = MachMemFlags::trusted();
