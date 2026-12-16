@@ -1,4 +1,4 @@
-# Codegen and Targets (Part 2 (§7.3–§7.6))
+# Codegen and Targets (Part 2 (§7.3–§7.7))
 
 > **Previous:** [Part 1 (§1–§7.2)](./04-codegen-and-targets.md)
 
@@ -90,3 +90,52 @@ Every tagged release (`v0.0.1` onward) executes a deterministic, self-tested 5-s
 3. **Cross-Host Bit-Identity Attestation:** Cross-compile identical pure-Zed target workspaces across Linux, macOS, Windows, and `zedc-wasm32-wasi.wasm` (`wasmtime`) and assert **identical SHA-256 and BLAKE3 digests across all 7 outputs** regardless of host OS or ISA.
 4. **Native Self-Test & Pure-Zed Suite Matrix:** Execute every artifact natively on its platform runner (`ubuntu-latest`, `ubuntu-24.04-arm`, `macos-15-intel`, `macos-15` Apple Silicon, `windows-latest` x64, `windows-11-arm`, and `wasm-validate` + live `wasmtime` for `zedc-wasm32-wasi.wasm`), running `zedc --version`, `zedc info --json`, `zedc targets`, `zed/lib/arch/arch_test.zed`, and all 110 pure-Zed selfhost verification and benchmark modules (`zedc check --deny-warnings --dot-assign` + `zedc test --no-cache --dot-assign` + `zedc bench --dot-assign --size 64`) with `live_objects() == 0`.
 5. **Checksums & Bootstrap Chain Attestation:** Publish all 7 release binaries alongside deterministic `SHA256SUMS.txt` and machine-verifiable `zed.bootstrap.zed0.v1` bootstrap chain records ([`BOOTSTRAP.md`](../../BOOTSTRAP.md), [`docs/BOOTSTRAPPING.md`](../../docs/BOOTSTRAPPING.md)).
+
+### 7.7 Two-Axis `S0` Compiler Specialization (`HostSpec × TargetProfile`), Modular Entry Points & Compact Release Matrix
+
+**Normative:** Because `zedc` is a self-hosted pure-Zed program compiled through Universal Partial Evaluation (`S0` PE) and interprocedural tree-shaking, compiling `zedc` itself is parameterized along **two completely orthogonal `S0` architectural specification axes** so adding new CPU, GPU, Wasm, or embedded MCU backends (AVR, ARM Cortex-M, RISC-V RV32, Xtensa) NEVER bloats compilers that do not need them:
+
+1. **Axis 1 — `HostSpec` (the platform `zedc` itself runs on):**
+   - Specifies `{ os, isa, abi, cores, simd_tier, numeric_impl, sched_mode }` for the `zedc` executable itself (e.g., `x86_64-linux`, `aarch64-macos`, `x86_64-windows`, `wasm32-wasip1`).
+   - `S0` PE specializes `zedc`'s own OS substrate (`libzed.sys.arch.os.*`), ISA primitives (`libzed.sys.arch.isa.*`), concurrency runtime (erasing the multi-core work-stealing scheduler and atomic RC instructions completely on single-core or `wasm32-wasip1` hosts), and host numeric implementations (erasing irrelevant alternative software/hardware numeric implementations for the chosen host ISA).
+2. **Axis 2 — `TargetProfile` (the exact set of output targets & capabilities compiled into that `zedc` build, independent of `HostSpec`):**
+   - A compile-time `S0` descriptor `{ targets: TargetSet, gpu: GpuTargetSet, mcu: McuTargetSet, jit: bool, lsp: bool, dwarf: bool, numeric_emulation: NumFormatSet }` specifying every target architecture and optional compiler subsystem that the resulting `zedc` binary can emit.
+   - Because target-backend dispatch (`lower_for_target`, `abi_for_target`, `link_for_target`, `numeric_lower_for_target`, `gpu_emit_for_target`) branches over `S0`-constant `TargetProfile` membership, `S0` PE + dead-code/dead-data elimination strips **every unrequested ISA lowerer, instruction encoder, object/executable linker (`ELF64`/`Mach-O`/`PE32+`/`Wasm`/`HEX`/`UF2`), GPU emitter (`PTX`/`SPIR-V`/`Metal`/`WGSL`), MCU backend, unused numeric emulation table, and unused scheduler/runtime helper** down to **zero emitted bytes**.
+   - Requesting an omitted `--target <t>` at runtime fails closed with `#targetNotCompiledIn(t, enabled_targets)` (and `zedc targets` / `zedc info --json` report the exact compiled-in `TargetProfile`).
+
+#### Modular Library & CLI Entry Points
+
+Rather than hard-wiring a single monolithic `main`, `zedc` exposes its compiler driver as a `TargetProfile`-parameterized pure-Zed library with pre-wired CLI entry points (selectable via `zedc build --entry <name> --target <host>`):
+
+<pre><code><b>struct</b> <i>TargetProfile</i> {
+  targets: <i>TargetSet</i>,
+  gpu: <i>GpuTargetSet</i>,
+  mcu: <i>McuTargetSet</i>,
+  jit: <b>bool</b>,
+  lsp: <b>bool</b>,
+  dwarf: <b>bool</b>,
+}
+
+<small><i>/// General library entry point specialized at S0 to `profile`.</i></small>
+<b>pub</b> compile_with_profile(p: <i>TargetProfile</i>, req: <i>CompileReq</i>) -&gt; <i>CompileOut</i> | <i>CompileErr</i>
+<b>pub</b> run_cli_with_profile(p: <i>TargetProfile</i>, args: [<b>str</b>]) -&gt; <b>int</b>
+
+<small><i>/// Pre-wired CLI entry points for compact &amp; general zedc builds:</i></small>
+<b>pub</b> main(args: [<b>str</b>]) -&gt; <b>int</b>           = run_cli_with_profile(PROFILE_ALL, args);
+<b>pub</b> main_self(args: [<b>str</b>]) -&gt; <b>int</b>      = run_cli_with_profile(PROFILE_SELF, args);
+<b>pub</b> main_cpu_only(args: [<b>str</b>]) -&gt; <b>int</b>  = run_cli_with_profile(PROFILE_CPU_ONLY, args);
+<b>pub</b> main_wasm_only(args: [<b>str</b>]) -&gt; <b>int</b> = run_cli_with_profile(PROFILE_WASM_ONLY, args);
+<b>pub</b> main_mcu_avr(args: [<b>str</b>]) -&gt; <b>int</b>   = run_cli_with_profile(PROFILE_MCU_AVR, args);
+</code></pre>
+
+#### Dual-Flavor Release Matrix (`full` + `self` per Native Host + `wasm32-wasi` + Specialized Profiles)
+
+| Release Artifact Pattern | `HostSpec` | Compiled-In `TargetProfile` | Purpose |
+|---|---|---|---|
+| `zedc-<host>-full` (all 6 native hosts) | `{x86_64,aarch64}-{linux,macos,windows}` | `PROFILE_ALL` (all CPU + Wasm + enabled GPU/MCU targets) | Universal zero-SDK cross-compiler |
+| `zedc-<host>-self` (all 6 native hosts) | `{x86_64,aarch64}-{linux,macos,windows}` | `profile_same_as(HOST_SPEC)` (strictly its own OS + ISA only) | Minimal-footprint native compiler (single lowerer + single linker, zero GPU/MCU/cross tables) |
+| `zedc-<host>-cpu` (optional profile) | Any native host | `PROFILE_CPU_ONLY` (CPU + Wasm, `gpu = {}`) | GPU-less server/CI compute compiler |
+| `zedc-wasm32-wasi.wasm` (`full` + `wasm-only`) | `wasm32-wasip1` (single-core, no scheduler) | `PROFILE_ALL` / `PROFILE_WASM_ONLY` | Portable universal cross-compiler & tiny browser playground compiler |
+| `zedc-<host>-mcu-<family>` (post-§14) | Any native host or `wasm32-wasip1` | `{#avr8}` / `{#armCortexM}` / `{#rv32imac}` / `{#xtensa}` | Compact embedded / Arduino cross-compiler (zero desktop linkers/GPU/scheduler) |
+
+**Specialization Bit-Identity Invariant:** Compiling any Zed workspace `W` for target `T` using `zedc-<host>-self` (or any specialized `TargetProfile` with `T in profile.targets`) **MUST** emit a **bit-for-bit identical** SHA-256 / BLAKE3 output binary to compiling `W` for `T` using `zedc-<host>-full` (and identical across all hosts).

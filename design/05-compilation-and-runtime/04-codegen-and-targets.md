@@ -438,4 +438,4 @@ libzed/src/sys/arch/
 - Windows opens handles component-wise relative to the root directory handle (`FILE_FLAG_OPEN_REPARSE_POINT`, rejecting `FILE_ATTRIBUTE_REPARSE_POINT` symlinks/junctions fail-closed), normalizes UTF-8 internal paths to UTF-16 `\\?\` extended-length paths, and rejects reserved DOS device names (`CON`, `NUL`, `AUX`, `PRN`, `COM1`..`LPT9`).
 - WASI opens strictly beneath host-preopened directory descriptors via `path_open` with `LOOKUPFLAGS = 0` (no symlink follow).
 
-> **Continued in:** [Part 2 (§7.3–§7.6)](./04-codegen-and-targets-part2.md)
+> **Continued in:** [Part 2 (§7.3–§7.7)](./04-codegen-and-targets-part2.md)
