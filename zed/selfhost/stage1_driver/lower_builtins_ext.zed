@@ -347,7 +347,7 @@ try_lower_any_method(fn_cnt: int, em: Emit, ptr: int, method: Utf8String, avs: [
     match arg_word_or_zero(fn_cnt, em, avs, 0) {
       #err(e) -> #err(e),
       (em1, fp) -> {
-        (em2, ap) = emit_rt_call(fn_cnt, em1, "s1_arr_filter", [ptr, fp]);
+        (em2, ap) = emit_rt_call(fn_cnt, em1, "s1_arr_where", [ptr, fp]);
         (em2, #arr(ap, #any, -1))
       },
     }

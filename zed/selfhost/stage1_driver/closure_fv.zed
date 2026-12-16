@@ -13,12 +13,38 @@ import syntax.ast.decl_annot.{BindTarget};
 
 import syntax.ast.gen_keys.{InitTarget};
 
+import syntax.ast.expr_ops.{CallArg};
+
 import syntax.ast.ids.{ExprId, PatId, StmtId};
+
+import syntax.ast.ty_pat.{PatField};
 
 import stage1_driver.lower_frames.{LowerVal};
 
 /// Worklist task for strictly iterative scoped free-variable analysis.
 local struct FreeTask { eid: ExprId, bound: Set(Utf8String) }
+
+/// Pushes sub-patterns or inserts punned field names from [fs] into `(stk, bound)`.
+local add_pat_fields(it: StringInterner, stk: [PatId], bound: Set(Utf8String), fs: [PatField]) -> (
+  [PatId],
+  Set(Utf8String),
+) {
+  st = loop k {
+    initial .s = stk;
+    initial .b = bound;
+    while k < fs.len;
+    (s1, b1) = match fs[k] {
+      #outOfBounds -> (s, b),
+      pf -> match pf.pat {
+        #none -> (s, b.insert(interner_resolve_or_empty(it, pf.name))),
+        pid -> (s.push(pid), b),
+      },
+    };
+    s' = s1;
+    b' = b1;
+  };
+  (st.s, st.b)
+}
 
 /// Adds all variable names introduced by pattern [root_pid] into [bound] iteratively.
 local add_pat_binders(arena: AstArena, it: StringInterner, bound: Set(Utf8String), root_pid: PatId) -> Set(
@@ -40,11 +66,32 @@ local add_pat_binders(arena: AstArena, it: StringInterner, bound: Set(Utf8String
         b' = match pi.binder { #none -> b, sym -> b.insert(interner_resolve_or_empty(it, sym)) };
       },
       #atom(pa) -> {
-        stk' = loop k {
+        s0 = loop k {
           initial .s = rest;
           while k < pa.ordered.len;
           s' = s.push(gi(pa.ordered, k, -1));
         }.s;
+        (s1, b1) = add_pat_fields(it, s0, b, pa.fields);
+        stk' = s1;
+        b' = b1;
+      },
+      #ctor(pc) -> {
+        (s1, b1) = add_pat_fields(it, rest, b, pc.fields);
+        stk' = s1;
+        b' = b1;
+      },
+      #record(rfs) -> {
+        (s1, b1) = add_pat_fields(it, rest, b, rfs);
+        stk' = s1;
+        b' = b1;
+      },
+      #list(pl) -> {
+        stk' = loop k {
+          initial .s = rest;
+          while k < pl.items.len;
+          s' = s.push(gi(pl.items, k, -1));
+        }.s;
+        b' = match pl.rest { #none -> b, sym -> b.insert(interner_resolve_or_empty(it, sym)) };
       },
       #tuple(ps) -> {
         stk' = loop k {
@@ -271,6 +318,78 @@ local step_free_children(
   _ -> step_free_ctrl_children(arena, it, stk, bound, eid),
 };
 
+/// Appends [nm] to `(seen, out)` when it is free in [bound], present in [env], and not yet seen.
+local record_free_name(
+  nm: Utf8String,
+  bound: Set(Utf8String),
+  env: Map(Utf8String, LowerVal),
+  seen: Set(Utf8String),
+  out: [Utf8String],
+) -> (Set(Utf8String), [Utf8String]) = if !bound.contains(nm) && env.contains(nm) && !seen.contains(nm) {
+  (seen.insert(nm), out.push(nm))
+} else { (seen, out) };
+
+/// Records free variable names referenced via label punning (`x:`) in [args].
+local record_punned_args(
+  it: StringInterner,
+  args: [CallArg],
+  bound: Set(Utf8String),
+  env: Map(Utf8String, LowerVal),
+  seen0: Set(Utf8String),
+  out0: [Utf8String],
+) -> (Set(Utf8String), [Utf8String]) {
+  st = loop k {
+    initial .seen = seen0;
+    initial .out = out0;
+    while k < args.len;
+    (s1, o1) = match args[k] {
+      #outOfBounds -> (seen, out),
+      a -> match a.value {
+        #none -> match a.label {
+          #none -> (seen, out),
+          sym -> record_free_name(interner_resolve_or_empty(it, sym), bound, env, seen, out),
+        },
+        _ -> (seen, out),
+      },
+    };
+    seen' = s1;
+    out' = o1;
+  };
+  (st.seen, st.out)
+}
+
+/// Records any free variable names referenced via label/field punning (`x:`) on expression [eid].
+local record_punned_refs(
+  arena: AstArena,
+  it: StringInterner,
+  eid: ExprId,
+  bound: Set(Utf8String),
+  env: Map(Utf8String, LowerVal),
+  seen0: Set(Utf8String),
+  out0: [Utf8String],
+) -> (Set(Utf8String), [Utf8String]) = match arena_expr(arena, eid) {
+  #call(c) -> record_punned_args(it, c.args, bound, env, seen0, out0),
+  #methodCall(mc) -> record_punned_args(it, mc.args, bound, env, seen0, out0),
+  #record(rfs) -> {
+    st = loop k {
+      initial .seen = seen0;
+      initial .out = out0;
+      while k < rfs.len;
+      (s1, o1) = match rfs[k] {
+        #outOfBounds -> (seen, out),
+        rf -> match rf.value {
+          #none -> record_free_name(interner_resolve_or_empty(it, rf.name), bound, env, seen, out),
+          _ -> (seen, out),
+        },
+      };
+      seen' = s1;
+      out' = o1;
+    };
+    (st.seen, st.out)
+  },
+  _ -> (seen0, out0),
+};
+
 /// Iteratively collects free variable names referenced in [body_eid] that are bound in [env] and not in
 /// [param_names], returning them in deterministic first-seen order.
 collect_free_vars(
@@ -303,6 +422,9 @@ collect_free_vars(
         };
       },
       _ -> {
+        (seen1, out1) = record_punned_refs(arena, it, task.eid, task.bound, env, seen, out);
+        seen' = seen1;
+        out' = out1;
         stk' = step_free_children(arena, it, rest, task.bound, task.eid);
       },
     };

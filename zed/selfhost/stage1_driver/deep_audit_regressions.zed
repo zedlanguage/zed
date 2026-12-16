@@ -1,0 +1,202 @@
+//! Deep soundness, Perceus-RC, closure-FV, and runtime-symbol regression tests for `stage1_driver`
+//! (`PortCaps = []`).
+
+import ir.{IR_CMP, IR_CONST_I64, IR_NEG};
+
+import lower_bigint.{IR_INT_CHECKED};
+
+import syntax.ast.{arena_decl};
+
+import stage1_driver.closure_fv.{collect_free_vars};
+
+import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures};
+
+import stage1_driver.ir_build.{irb_new};
+
+import stage1_driver.lower_builtins_ext.{try_lower_any_method};
+
+import stage1_driver.lower_frames.{Emit, LowerVal, ext_pool_new};
+
+import stage1_driver.lower_rt_str.{lower_f64_conv_builtin};
+
+import stage1_driver.mod_graph.{build_workspace_env};
+
+import stage1_driver.mod_topo.{split_path_dir_stem};
+
+import stage1_driver.rc_meta.{rt_call_rc_sig};
+
+import stage1_driver.rodata.{decode_str_lit, rodata_pool_new};
+
+import stage1_driver.types.{empty_fn_sig};
+
+local lower_main_ext_names(src: Utf8String) -> [Utf8String] = match build_workspace_env(
+  Map().set("__main", src),
+  "__main",
+) {
+  #err(_) -> [],
+  ws -> {
+    sig = ws.fns[0] else #outOfBounds -> empty_fn_sig();
+    match ws.units[sig.unit_idx] {
+      #outOfBounds -> [],
+      unit -> match lower_fn_to_ir_with_closures(
+        unit.arena,
+        unit.it,
+        unit.scope,
+        sig,
+        ext_pool_new(),
+        rodata_pool_new(),
+      ) {
+        #err(_) -> [],
+        out -> out.exts.names,
+      },
+    }
+  },
+};
+
+local has_str(xs: [Utf8String], target: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  if (xs[i] else #outOfBounds -> "") == target {
+    found' = true;
+  };
+}.found;
+
+local count_op_with_imm(src: Utf8String, target_op: int, target_imm: int) -> int = match build_workspace_env(
+  Map().set("__main", src),
+  "__main",
+) {
+  #err(_) -> -1,
+  ws -> {
+    sig = ws.fns[0] else #outOfBounds -> empty_fn_sig();
+    match ws.units[sig.unit_idx] {
+      #outOfBounds -> -1,
+      unit -> match lower_fn_to_ir_with_closures(
+        unit.arena,
+        unit.it,
+        unit.scope,
+        sig,
+        ext_pool_new(),
+        rodata_pool_new(),
+      ) {
+        #err(_) -> -1,
+        out -> loop i {
+          initial .cnt = 0;
+          while i < out.irf.ops.len;
+          op = out.irf.ops[i] else #outOfBounds -> -1;
+          im = out.irf.imm[i] else #outOfBounds -> -1;
+          if op == target_op && im == target_imm {
+            cnt' = cnt + 1;
+          };
+        }.cnt,
+      },
+    }
+  },
+};
+
+/// `rt_call_rc_sig` classifies `s1_str_char_at`, `s1_str_char_at_unchecked`, and `s1_arr_reduce` with exact
+/// Perceus RC return modes while keeping scalar calls non-RC.
+test_rc_meta_str_char_at_and_reduce() -> bool {
+  tag_zero_ref = rt_call_rc_sig("s1_str_from_bytes").ret_mode;
+  ptr_ref = rt_call_rc_sig("s1_str_slice").ret_mode;
+  poly_ref = rt_call_rc_sig("s1_arr_foldl").ret_mode;
+  scalar_ref = rt_call_rc_sig("s1_str_byte_at").ret_mode;
+  s_checked = rt_call_rc_sig("s1_str_char_at").ret_mode == tag_zero_ref;
+  s_unchecked = rt_call_rc_sig("s1_str_char_at_unchecked").ret_mode == ptr_ref;
+  s_reduce = rt_call_rc_sig("s1_arr_reduce").ret_mode == poly_ref;
+  s_distinct = tag_zero_ref != scalar_ref && ptr_ref != scalar_ref && poly_ref != scalar_ref;
+  s_checked && s_unchecked && s_reduce && s_distinct
+}
+
+/// Lowering dynamic `int(x)` and `.filter`/`.where` emits existing `rt_shim.c` symbols (`s1_str_to_int`,
+/// `s1_arr_where`) and never undefined `s1_parse_int` or `s1_arr_filter`.
+test_lower_parse_int_and_arr_where_symbols() -> bool {
+  em0 = Emit(b: irb_new(false), exts: ext_pool_new());
+  exts_int = match lower_f64_conv_builtin(1, em0, "int", [#val(0, #any)]) {
+    #err(_) -> [],
+    (em1, _) -> em1.exts.names,
+  };
+  exts_where = match try_lower_any_method(1, em0, 0, "filter", [#val(1, #any)]) {
+    #err(_) -> [],
+    (em2, _) -> em2.exts.names,
+  };
+  has_str(exts_int, "s1_str_to_int")
+    && !has_str(exts_int, "s1_parse_int")
+    && has_str(exts_where, "s1_arr_where")
+    && !has_str(exts_where, "s1_arr_filter")
+}
+
+/// Higher-order `bitAnd`, `bitOr`, `bitXor` emit distinct `s1_op_closure` opcodes (`8`, `9`, `14`) instead of
+/// collapsing to `OP_FUNC_MAX` (`5`).
+test_lower_op_func_bitwise_distinct_opcodes() -> bool {
+  c_and = count_op_with_imm("main() -> int { [7, 3] >< bitAnd else #empty -> 0 }", IR_CONST_I64, 8);
+  c_or = count_op_with_imm("main() -> int { [4, 2] >< bitOr else #empty -> 0 }", IR_CONST_I64, 9);
+  c_xor = count_op_with_imm("main() -> int { [5, 3] >< bitXor else #empty -> 0 }", IR_CONST_I64, 14);
+  c_and >= 1 && c_or >= 1 && c_xor >= 1
+}
+
+/// `abs(x)` emits `IR_INT_CHECKED` on both `IR_NEG` and `IR_CMP` to protect `i64::MIN` and `BigInt`.
+test_lower_abs_uses_checked_int() -> bool {
+  src = "f(x: int) -> int = abs(x); main() -> int = f(-5);";
+  negs = count_op_with_imm(src, IR_NEG, IR_INT_CHECKED);
+  cmps = count_op_with_imm(src, IR_CMP, IR_INT_CHECKED);
+  negs >= 1 && cmps >= 1
+}
+
+/// `arr.first` and `arr.last` on `[Utf8String]` lower with Perceus tagged-RC drop tracking, while `[int]`
+/// does not emit tagged RC drops.
+test_lower_arr_first_last_marks_tagged_rc() -> bool {
+  src_str = "main() -> int { xs = [\"a\", \"b\"]; s = xs.first else #none -> \"\"; "
+    ++ "t = xs.last else #none -> \"\"; s.byte_len + t.byte_len }";
+  src_int = "main() -> int { xs = [1, 2]; a = xs.first else #none -> 0; b = xs.last else #none -> 0; a + b }";
+  exts_str = lower_main_ext_names(src_str);
+  exts_int = lower_main_ext_names(src_int);
+  (has_str(exts_str, "s1_rc_drop_tagged") || has_str(exts_str, "s1_rc_drop"))
+    && !has_str(exts_int, "s1_rc_drop_tagged")
+}
+
+/// `collect_free_vars` respects `#ctor`/`#record`/`#list` pattern binders and captures punned `Pt(x:, y:)`
+/// references.
+test_closure_fv_pattern_binders_and_punning() -> bool {
+  src = "struct Pt { x: int, y: int }\n"
+    ++ "f(p: Pt, xs: [int], x: int, y: int) -> int {\n"
+    ++ "  a = match p { Pt(x:, y: b) -> x + b };\n"
+    ++ "  c = match xs { [x, ..y] -> x + y.len };\n"
+    ++ "  a + c\n"
+    ++ "}\n"
+    ++ "g(x: int, y: int) -> Pt = Pt(x:, y:);\n";
+  match build_workspace_env(Map().set("__main", src), "__main") {
+    #err(_) -> false,
+    ws -> match ws.units[0] {
+      #outOfBounds -> false,
+      unit -> {
+        env0: Map(Utf8String, LowerVal) = Map()
+          .set("x", #val(0, #int))
+          .set("y", #val(1, #int))
+          .set("b", #val(2, #int));
+        f_sig = ws.fns[0] else #outOfBounds -> empty_fn_sig();
+        g_sig = ws.fns[1] else #outOfBounds -> empty_fn_sig();
+        f_body = match arena_decl(unit.arena, f_sig.decl_id) { #function(fd) -> fd.body, _ -> -1 };
+        g_body = match arena_decl(unit.arena, g_sig.decl_id) { #function(fd) -> fd.body, _ -> -1 };
+        fv_pat = collect_free_vars(unit.arena, unit.it, f_body, ["p", "xs"], env0);
+        fv_pun = collect_free_vars(unit.arena, unit.it, g_body, [], env0);
+        fv_pat.len == 0 && fv_pun.len == 2 && has_str(fv_pun, "x") && has_str(fv_pun, "y")
+      },
+    },
+  }
+}
+
+/// `decode_str_lit` rejects empty `\u{}` and unclosed `\u{41` escapes while decoding valid `\u{41}`.
+test_rodata_unicode_escape_rejects_empty_and_unclosed() -> bool {
+  ok_a = decode_str_lit("\"\\u{41}\"") == "A";
+  bad_empty = decode_str_lit("\"\\u{}\"") == "";
+  bad_unclosed = decode_str_lit("\"\\u{41\"") == "";
+  ok_a && bad_empty && bad_unclosed
+}
+
+/// `split_path_dir_stem` handles nested paths, root paths, and bare filenames cleanly.
+test_mod_topo_split_path_dir_stem() -> bool {
+  (d1, s1) = split_path_dir_stem("a/b/c.zed");
+  (d2, s2) = split_path_dir_stem("/root.zed");
+  (d3, s3) = split_path_dir_stem("plain.zed");
+  d1 == "a/b" && s1 == "c" && d2 == "/" && s2 == "root" && d3 == "" && s3 == "plain"
+}

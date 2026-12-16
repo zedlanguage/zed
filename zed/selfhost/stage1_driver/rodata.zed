@@ -114,8 +114,9 @@ local decode_unicode_esc(raw: Utf8String, i: int, end: int) -> (Utf8String, int)
     st = loop {
       initial .k = i + 1;
       initial .cp = 0;
+      initial .digits = 0;
       initial .ok = true;
-      initial done = false;
+      initial .done = false;
       while k < end && !done && ok;
       b = raw.byte_at(k) else #outOfBounds -> 0;
       if b == ASCII_RBRACE {
@@ -129,12 +130,15 @@ local decode_unicode_esc(raw: Utf8String, i: int, end: int) -> (Utf8String, int)
           ok' = false;
         } else {
           cp' = cp * HEX_RADIX + h;
+          digits' = digits + 1;
           k' = k + 1;
         };
       };
     };
     cp = st.cp;
     if st.ok
+      && st.done
+      && st.digits > 0
       && (cp >= 0 && cp <= UNICODE_PRE_SURROGATE_MAX
         || cp >= UNICODE_POST_SURROGATE_MIN && cp <= UNICODE_MAX_CP) then (from_codepoint(cp), st.k) else (
       "",

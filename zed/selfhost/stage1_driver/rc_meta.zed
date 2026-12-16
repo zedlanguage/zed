@@ -342,6 +342,7 @@ local rt_returns_rc_ptr(nm: Utf8String) -> bool = nm == "s1_box_alloc"
   || nm == "s1_bytes_from_words"
   || nm == "s1_str_empty"
   || nm == "s1_str_concat"
+  || nm == "s1_str_char_at_unchecked"
   || nm == "s1_str_slice"
   || nm == "s1_str_slice_cp"
   || nm == "s1_str_trim"
@@ -393,6 +394,7 @@ local rt_returns_rc_ptr(nm: Utf8String) -> bool = nm == "s1_box_alloc"
 /// [RtRcSig] describing return RC ownership and which arguments are consumed by [nm].
 rt_call_rc_sig(nm: Utf8String) -> RtRcSig {
   ret_m = if rt_returns_rc_ptr(nm) { RT_RET_PTR } else if nm == "s1_str_from_bytes"
+    || nm == "s1_str_char_at"
     || nm == "s1_fs_read_file"
     || nm == "s1_fs_read_bytes"
     || nm == "s1_fs_read_dir"
@@ -401,7 +403,8 @@ rt_call_rc_sig(nm: Utf8String) -> RtRcSig {
     || nm == "s1_arr_pop_checked" { RT_RET_TAG_ZERO } else if nm == "s1_arr_get_unchecked"
     || nm == "s1_arr_get_checked"
     || nm == "s1_map_get"
-    || nm == "s1_arr_foldl" { RT_RET_POLY } else if nm == "s1_int_pow" { RT_RET_INT } else { RT_RET_SCALAR };
+    || nm == "s1_arr_foldl"
+    || nm == "s1_arr_reduce" { RT_RET_POLY } else if nm == "s1_int_pow" { RT_RET_INT } else { RT_RET_SCALAR };
   own_m = if nm == "s1_arr_push_rc"
     || nm == "zed_s1_arr_push"
     || nm == "s1_box_pair"

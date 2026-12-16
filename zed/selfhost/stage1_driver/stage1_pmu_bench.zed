@@ -1,0 +1,79 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmarks for `zed/selfhost/stage1_driver/` (`PortCaps = []`).
+//!
+//! Run with: `ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu --size 4 stage1_pmu_bench.zed`
+//!
+//! Verifies:
+//! - `bench_alloc_check_linear`: `O(n)` lex/parse/check scaling across `n` functions (`<= 9.0x`)
+//! - `bench_alloc_lower_rc_linear`: `O(n)` IR lowering + Perceus `rc_pass` scaling (`<= 9.0x`)
+//! - `bench_o1_tagged_mode_enc`: `O(1)` zero-allocation (`0 -> 0 B`, `<= 1.5x`) `s1_tagged_mode_enc`
+
+import stage1_driver.compiler.{check_source};
+
+import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures};
+
+import stage1_driver.lower_frames.{ext_pool_new};
+
+import stage1_driver.mod_graph.{build_workspace_env};
+
+import stage1_driver.rc_meta.{RC_TAG_NZ, RC_TAG_ZERO, s1_tagged_mode_enc};
+
+import stage1_driver.rodata.{rodata_pool_new};
+
+import stage1_driver.types.{empty_fn_sig};
+
+/// Small canonical Zed program used for linear `1x -> 8x` stage1 frontend + lowering + RC-pass scaling.
+local SAMPLE_SRC = "main() -> int {\n"
+  ++ "  xs = [\"alpha\", \"beta\", \"gamma\"];\n"
+  ++ "  a = xs.first else #none -> \"\";\n"
+  ++ "  b = xs.last else #none -> \"\";\n"
+  ++ "  c = [7, 3] >< bitAnd else #empty -> 0;\n"
+  ++ "  a.byte_len + b.byte_len + abs(-c)\n"
+  ++ "}\n";
+
+/// Benchmarks `O(n)` stage1 lex + parse + type-check across [n] compilations of [SAMPLE_SRC].
+bench_alloc_check_linear(n: int[0..]) -> int = loop i {
+  initial .ok = 0;
+  while i < n;
+  hit = match check_source(SAMPLE_SRC) { #err(_) -> 0, _ -> 1 };
+  ok' = ok + hit;
+}.ok;
+
+/// Benchmarks `O(n)` stage1 IR lowering + Perceus RC inference/liveness pass across [n] compilations.
+bench_alloc_lower_rc_linear(n: int[0..]) -> int {
+  match build_workspace_env(Map().set("__main", SAMPLE_SRC), "__main") {
+    #err(_) -> 0,
+    ws -> {
+      sig = ws.fns[0] else #outOfBounds -> empty_fn_sig();
+      match ws.units[sig.unit_idx] {
+        #outOfBounds -> 0,
+        unit -> loop i {
+          initial .ops = 0;
+          while i < n;
+          step = match lower_fn_to_ir_with_closures(
+            unit.arena,
+            unit.it,
+            unit.scope,
+            sig,
+            ext_pool_new(),
+            rodata_pool_new(),
+          ) {
+            #err(_) -> 0,
+            out -> out.irf.ops.len,
+          };
+          ops' = ops + step;
+        }.ops,
+      }
+    },
+  }
+}
+
+/// Benchmarks `O(1)` zero-allocation (`0 -> 0 B`) Perceus tagged-RC mode encoding.
+bench_o1_tagged_mode_enc(n: int[0..]) -> int {
+  kind = if n mod 2 == 0 then RC_TAG_ZERO else RC_TAG_NZ;
+  s1_tagged_mode_enc(kind, n)
+}
+
+/// Sanity test pinning all three PMU benchmark workloads.
+test_stage1_pmu_workloads() -> bool = bench_alloc_check_linear(2) == 2
+  && bench_alloc_lower_rc_linear(2) > 0
+  && bench_o1_tagged_mode_enc(2) == 0;

@@ -242,6 +242,10 @@ finish_field_or_prop(ro: LowerRo, em: Emit, lv: LowerVal, field_sym: SymId) -> (
     } else if fnm == "domain" { try_lower_any_field(fn_cnt, em, ptr, fnm) } else {
       match try_lower_arr_surface_prop(fn_cnt, em, ptr, ety, fnm) {
         #notSurfaceProp -> err_check("unknown array property `" ++ fnm ++ "`"),
+        (em1, #tagged(tv, pv, uty)) -> (
+          Emit(b: emit_mark_tagged_ty(ro.mod_env, em1.b, tv, pv, uty), exts: em1.exts),
+          #tagged(tv, pv, uty),
+        ),
         res -> res,
       }
     },

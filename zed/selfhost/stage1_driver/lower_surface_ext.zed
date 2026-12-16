@@ -47,24 +47,29 @@ import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
 
 import stage1_driver.lower_util.{expect_int_vreg};
 
+import stage1_driver.rc_lower.{emit_mark_tagged_ty};
+
 import stage1_driver.s1_types.{S1Type, atom_tag_id};
 
 import stage1_driver.types.{CompileErr, err_check, err_lower};
 
-/// Runtime operator-closure opcode for `/` and `//`.
+/// Runtime operator-closure opcodes for `/`, `min`, `max`, `&&`, `||`.
 local OP_FUNC_DIV = 3;
 
-/// Runtime operator-closure opcode for `min`.
 local OP_FUNC_MIN = 4;
 
-/// Runtime operator-closure opcode for `max`.
 local OP_FUNC_MAX = 5;
 
-/// Runtime operator-closure opcode for `&&`.
 local OP_FUNC_AND = 6;
 
-/// Runtime operator-closure opcode for `||`.
 local OP_FUNC_OR = 7;
+
+/// Runtime operator-closure opcodes for `bitAnd`, `bitOr`, `bitXor`.
+local OP_FUNC_BIT_AND = 8;
+
+local OP_FUNC_BIT_OR = 9;
+
+local OP_FUNC_BIT_XOR = 14;
 
 /// Maps a binary operator [op] to its `s1_op_closure` trampoline opcode (`0..7`).
 local op_func_code(op: BinOp) -> int = match op {
@@ -173,10 +178,9 @@ step_bin_reduce(ro: LowerRo, m: Machine, vs: [LowerVal], lhs_lv: LowerVal, rv: L
           "s1_arr_reduce",
           [ptr, cw, t_none],
         );
-        m with {
-          st = m.st with { b = em2.b, exts = em2.exts },
-          vals = vs.push(#tagged(tv, pv, #union([ety, #atom("empty")]))),
-        }
+        uty = #union([ety, #atom("empty")]);
+        b2 = emit_mark_tagged_ty(ro.mod_env, em2.b, tv, pv, uty);
+        m with { st = m.st with { b = b2, exts = em2.exts }, vals = vs.push(#tagged(tv, pv, uty)) }
       },
     }
   },
@@ -481,7 +485,10 @@ resolve_builtin_fn_ident(ro: LowerRo, m: Machine, nm: Utf8String) -> Machine | C
   || nm == "bitAnd"
   || nm == "bitOr"
   || nm == "bitXor" {
-  (b1, code) = irb_const_i64(m.st.b, if nm == "min" then OP_FUNC_MIN else OP_FUNC_MAX);
+  op_id = if nm == "min" { OP_FUNC_MIN } else if nm == "max" { OP_FUNC_MAX } else if nm == "bitAnd" {
+    OP_FUNC_BIT_AND
+  } else if nm == "bitOr" { OP_FUNC_BIT_OR } else { OP_FUNC_BIT_XOR };
+  (b1, code) = irb_const_i64(m.st.b, op_id);
   (em1, cw) = emit_rt_call(ro.mod_env.fns.len, Emit(b: b1, exts: m.st.exts), "s1_op_closure", [code]);
   m with {
     st = m.st with { b = em1.b, exts = em1.exts },

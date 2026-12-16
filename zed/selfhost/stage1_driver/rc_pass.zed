@@ -419,10 +419,10 @@ local solve_rc_liveness(b: IrBuilder, vrc: [int], b_use: [Set(int)], b_def: [Set
       i0 = ci[blk] else #outOfBounds -> Set();
       (i1, ch2) = union_set_excl(i0, o1, b_def[blk] else #outOfBounds -> Set(), all_rc);
       if ch1 {
-        co' = co.set(blk, o1) else #outOfBounds -> co;
+        co' = co.set(blk, o1) else #outOfBounds -> [];
       };
       if ch2 {
-        ci' = ci.set(blk, i1) else #outOfBounds -> ci;
+        ci' = ci.set(blk, i1) else #outOfBounds -> [];
       };
       if ch1 || ch2 {
         ch' = true;

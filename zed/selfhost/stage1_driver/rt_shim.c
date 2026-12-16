@@ -386,6 +386,9 @@ int64_t s1_box_set(int64_t src_ptr, int64_t nwords, int64_t fpos, int64_t val_w)
         }
         return dst;
     }
+    if (fpos < 0 || fpos >= nwords) {
+        return src_ptr;
+    }
     int64_t *src = (int64_t *)(uintptr_t)src_ptr;
     S1RcHdr *h = s1_hdr(src);
     if (h->rc == 1u) {
@@ -1270,8 +1273,20 @@ int64_t s1_arr_eq(int64_t a_ptr, int64_t b_ptr) {
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
     const S1Arr *b = b_ptr != 0 ? (const S1Arr *)(uintptr_t)b_ptr : g_empty_arr_ptr;
     if (a->len != b->len) return 0;
+    uint32_t erc = s1_arr_elem_rc(a) | s1_arr_elem_rc(b);
     for (int64_t i = 0; i < a->len; ++i) {
-        if (s1_arr_at(a, i) != s1_arr_at(b, i)) return 0;
+        int64_t va = s1_arr_at(a, i), vb = s1_arr_at(b, i);
+        if (va == vb) continue;
+        if (erc && va != 0 && vb != 0) {
+            uint32_t ka = s1_hdr_kind(s1_hdr((void *)(uintptr_t)va));
+            uint32_t kb = s1_hdr_kind(s1_hdr((void *)(uintptr_t)vb));
+            if (ka == S1_KIND_STR && kb == S1_KIND_STR) {
+                if (s1_str_eq(va, vb)) continue;
+            } else if (ka == S1_KIND_ARR && kb == S1_KIND_ARR) {
+                if (s1_arr_eq(va, vb)) continue;
+            }
+        }
+        return 0;
     }
     return 1;
 }
@@ -1526,7 +1541,8 @@ static int64_t s1_write_fd(int fd, int64_t s_ptr) {
     int64_t off = 0;
     while (off < s->len) {
         ssize_t n = write(fd, s->bytes + off, (size_t)(s->len - off));
-        if (n <= 0) return -1;
+        if (n < 0) { if (errno == EINTR) continue; return -1; }
+        if (n == 0) return -1;
         off += (int64_t)n;
     }
     return 0;
@@ -1555,7 +1571,7 @@ S1Word s1_fs_read_file(int64_t path_ptr, int64_t nf_tag, int64_t perm_tag, int64
             buf = nb;
         }
         ssize_t n = read(fd, buf + len, cap - len);
-        if (n < 0) { free(buf); close(fd); S1Word w = {io_tag, 0}; return w; }
+        if (n < 0) { if (errno == EINTR) continue; free(buf); close(fd); S1Word w = {io_tag, 0}; return w; }
         if (n == 0) break;
         len += (size_t)n;
     }
@@ -1642,7 +1658,8 @@ int64_t s1_stdin_lines(void) {
             buf = nb;
         }
         ssize_t n = read(0, buf + len, cap - len);
-        if (n <= 0) break;
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
         len += (size_t)n;
     }
     int64_t acc = s1_arr_empty();
@@ -2301,11 +2318,14 @@ static int64_t s1_op_trampoline(int64_t op_code, int64_t a, int64_t b) {
         case 0: return a + b;
         case 1: return a - b;
         case 2: return a * b;
-        case 3: return b != 0 ? a / b : 0;
+        case 3: return (b == 0 || (a == INT64_MIN && b == -1)) ? 0 : a / b;
         case 4: return a < b ? a : b;
         case 5: return a > b ? a : b;
         case 6: return (a != 0 && b != 0) ? 1 : 0;
         case 7: return (a != 0 || b != 0) ? 1 : 0;
+        case 8: return a & b;
+        case 9: return a | b;
+        case 14: return a ^ b;
         case 10: { double da, db; memcpy(&da, &a, 8); memcpy(&db, &b, 8); return s1_canon_f64_bits(da + db); }
         case 11: { double da, db; memcpy(&da, &a, 8); memcpy(&db, &b, 8); return s1_canon_f64_bits(da - db); }
         case 12: { double da, db; memcpy(&da, &a, 8); memcpy(&db, &b, 8); return s1_canon_f64_bits(da * db); }
@@ -2367,7 +2387,13 @@ static int s1_cmp_i64(const void *pa, const void *pb) {
     return (a > b) - (a < b);
 }
 
-int64_t s1_arr_sort(int64_t arr_ptr) {
+static int s1_cmp_str(const void *pa, const void *pb) {
+    int64_t a = *(const int64_t *)pa, b = *(const int64_t *)pb;
+    int64_t c = s1_str_cmp(a, b);
+    return (c > 0) - (c < 0);
+}
+
+int64_t s1_arr_sort(int64_t arr_ptr, int64_t key_kind) {
     const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     if (a->len <= 1) {
         int64_t r = arr_ptr != 0 ? arr_ptr : s1_arr_empty();
@@ -2379,7 +2405,7 @@ int64_t s1_arr_sort(int64_t arr_ptr) {
     int64_t *tmp = (int64_t *)malloc((size_t)a->len * sizeof(int64_t));
     if (!tmp) abort();
     for (int64_t i = 0; i < a->len; ++i) tmp[i] = s1_arr_at(a, i);
-    qsort(tmp, (size_t)a->len, sizeof(int64_t), s1_cmp_i64);
+    qsort(tmp, (size_t)a->len, sizeof(int64_t), key_kind == 1 ? s1_cmp_str : s1_cmp_i64);
     int64_t out = s1_arr_empty();
     for (int64_t i = 0; i < a->len; ++i) {
         if (erc) s1_rc_dup(tmp[i]);
@@ -2447,14 +2473,16 @@ int64_t s1_map_map_vals(int64_t map_ptr, int64_t clo_ptr) {
 S1Word s1_str_to_int(int64_t str_ptr, int64_t invalid_tag) {
     S1Word out;
     const S1Str *s = s1_as_str(str_ptr);
-    if (s->len <= 0) { out.tag = invalid_tag; out.val = 0; return out; }
+    if (s->len <= 0 || s->len >= 128 || memchr(s->bytes, 0, (size_t)s->len) != NULL) {
+        out.tag = invalid_tag; out.val = 0; return out;
+    }
     char buf[128];
-    int64_t n = s->len < 127 ? s->len : 127;
-    memcpy(buf, s->bytes, (size_t)n);
-    buf[n] = '\0';
+    memcpy(buf, s->bytes, (size_t)s->len);
+    buf[s->len] = '\0';
     char *end = NULL;
+    errno = 0;
     long long v = strtoll(buf, &end, 10);
-    if (end == buf || *end != '\0') { out.tag = invalid_tag; out.val = 0; return out; }
+    if (errno == ERANGE || end == buf || *end != '\0') { out.tag = invalid_tag; out.val = 0; return out; }
     out.tag = 0; out.val = (int64_t)v;
     return out;
 }
@@ -2462,11 +2490,12 @@ S1Word s1_str_to_int(int64_t str_ptr, int64_t invalid_tag) {
 S1Word s1_str_to_f64(int64_t str_ptr, int64_t invalid_tag) {
     S1Word out;
     const S1Str *s = s1_as_str(str_ptr);
-    if (s->len <= 0) { out.tag = invalid_tag; out.val = 0; return out; }
+    if (s->len <= 0 || s->len >= 128 || memchr(s->bytes, 0, (size_t)s->len) != NULL) {
+        out.tag = invalid_tag; out.val = 0; return out;
+    }
     char buf[128];
-    int64_t n = s->len < 127 ? s->len : 127;
-    memcpy(buf, s->bytes, (size_t)n);
-    buf[n] = '\0';
+    memcpy(buf, s->bytes, (size_t)s->len);
+    buf[s->len] = '\0';
     char *end = NULL;
     double d = strtod(buf, &end);
     if (end == buf || *end != '\0') { out.tag = invalid_tag; out.val = 0; return out; }
@@ -2609,9 +2638,24 @@ int64_t s1_ext_stub1(int64_t a0) { return a0; }
 int64_t s1_ext_stub2(int64_t a0, int64_t a1) { (void)a1; return a0; }
 int64_t s1_ext_stub3(int64_t a0, int64_t a1, int64_t a2) { (void)a1; (void)a2; return a0; }
 
+int64_t s1_map_new(void) { return 0; }
+
 int64_t s1_str_first_cp(int64_t sp) {
     if (!sp) return 0;
     const S1Str *s = (const S1Str *)(uintptr_t)sp;
     if (s->len <= 0) return 0;
-    return (int64_t)s->bytes[0];
+    uint8_t b0 = s->bytes[0];
+    if (b0 < 0x80u) return (int64_t)b0;
+    if ((b0 & 0xE0u) == 0xC0u && s->len >= 2) {
+        return (int64_t)(((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(s->bytes[1] & 0x3Fu));
+    }
+    if ((b0 & 0xF0u) == 0xE0u && s->len >= 3) {
+        return (int64_t)(((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(s->bytes[1] & 0x3Fu) << 6) |
+                         (uint32_t)(s->bytes[2] & 0x3Fu));
+    }
+    if ((b0 & 0xF8u) == 0xF0u && s->len >= 4) {
+        return (int64_t)(((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(s->bytes[1] & 0x3Fu) << 12) |
+                         ((uint32_t)(s->bytes[2] & 0x3Fu) << 6) | (uint32_t)(s->bytes[3] & 0x3Fu));
+    }
+    return (int64_t)b0;
 }
