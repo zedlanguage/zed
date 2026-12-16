@@ -79,3 +79,21 @@ else_body_byte_interval(is_else_body: bool, op: PrimOp) -> #none
   (#strByteAt | #bytesGet) -> #some(IntInterval(lo: 0, hi: 255)),
   _ -> #none,
 };
+
+/// Computes sound closed `i64` bounds for one-sided `BitAnd` / `Mod` when one operand is unbounded.
+prim_onesided_interval(op: PrimOp, has_a: bool, a: IntInterval, has_b: bool, b: IntInterval) -> #none
+  | #some(IntInterval) {
+  cand = match op {
+    #bitAnd -> if has_a && has_b && a.lo >= 0 && b.lo >= 0 {
+      #some(IntInterval(lo: 0, hi: if a.hi < b.hi then a.hi else b.hi))
+    } else if has_b && b.lo >= 0 { #some(IntInterval(lo: 0, hi: b.hi)) } else if has_a && a.lo >= 0 {
+      #some(IntInterval(lo: 0, hi: a.hi))
+    } else { #none },
+    #mod -> if has_b && b.lo > 0 {
+      hi = if has_a && a.lo >= 0 && a.hi < b.hi - 1 then a.hi else b.hi - 1;
+      #some(IntInterval(lo: 0, hi:))
+    } else { #none },
+    _ -> #none,
+  };
+  match cand { #some(iv) -> if interval_fits_i64(iv) then #some(iv) else #none, #none -> #none }
+}

@@ -305,12 +305,44 @@ fn validated_free_layout(ptr: NonNull<RcHeader>) -> Result<(ObjTag, Layout), RtE
 
 /// Atomically decrements `ptr`'s reference count; returns `Some((tag, layout))` iff
 /// the count transitioned from `1 -> 0` (establishing exclusive ownership via `Acquire`).
+#[inline]
+fn dec_header_nonatomic_raw(
+    ptr: NonNull<RcHeader>,
+    raw: u64,
+) -> Result<Option<(ObjTag, Layout)>, RtError> {
+    check_rc_live(raw, "double free detected (refcount already zero)")?;
+    if raw > 1 {
+        #[expect(
+            unsafe_code,
+            reason = "decrementing thread-local non-atomic RcHeader::refcount"
+        )]
+        // SAFETY: `!rc_is_atomic(raw)` guarantees thread-local exclusive access to `ptr`.
+        unsafe {
+            (*ptr.as_ptr()).refcount.store(raw - 1, Ordering::Relaxed);
+        }
+        return Ok(None);
+    }
+    let (tag, layout) = validated_free_layout(ptr)?;
+    #[expect(
+        unsafe_code,
+        reason = "zeroing dead thread-local non-atomic RcHeader::refcount"
+    )]
+    // SAFETY: `!rc_is_atomic(raw)` and `raw == 1` guarantee zero remaining live aliases.
+    unsafe {
+        (*ptr.as_ptr()).refcount.store(0, Ordering::Relaxed);
+    }
+    Ok(Some((tag, layout)))
+}
+
 pub(crate) fn dec_header_atomic_raw(
     ptr: NonNull<RcHeader>,
 ) -> Result<Option<(ObjTag, Layout)>, RtError> {
     let raw = RtHeap::rc_load_raw(ptr);
     if raw == u64::MAX {
         return Ok(None);
+    }
+    if !rc_is_atomic(raw) {
+        return dec_header_nonatomic_raw(ptr, raw);
     }
     check_rc_live(raw, "double free detected (refcount already zero)")?;
     #[expect(
@@ -362,28 +394,7 @@ pub(crate) fn dec_header_mut_raw(
     if rc_is_atomic(raw) {
         return dec_header_atomic_raw(ptr);
     }
-    check_rc_live(raw, "double free detected (refcount already zero)")?;
-    if raw > 1 {
-        #[expect(
-            unsafe_code,
-            reason = "decrementing non-atomic RcHeader::refcount under exclusive &mut RtHeap"
-        )]
-        // SAFETY: Exclusive `&mut RtHeap` guarantees zero concurrent accesses to non-atomic `ptr`.
-        unsafe {
-            (*ptr.as_ptr()).refcount.store(raw - 1, Ordering::Relaxed);
-        }
-        return Ok(None);
-    }
-    let (tag, layout) = validated_free_layout(ptr)?;
-    #[expect(
-        unsafe_code,
-        reason = "zeroing dead non-atomic RcHeader::refcount before intrusive link or dealloc"
-    )]
-    // SAFETY: Exclusive `&mut RtHeap` guarantees zero live aliases once `raw == 1` dies.
-    unsafe {
-        (*ptr.as_ptr()).refcount.store(0, Ordering::Relaxed);
-    }
-    Ok(Some((tag, layout)))
+    dec_header_nonatomic_raw(ptr, raw)
 }
 
 /// Fast-path drop for a uniquely owned 2-element `ObjTag::Tuple` whose children are

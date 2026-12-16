@@ -92,6 +92,27 @@ pub fn prim_int_bounds(m: &ZirModule, op: PrimOp, args: &[ValueId]) -> Option<(i
                 Some((0, (-alo).max(ahi)))
             }
         }
+        (PrimOp::BitAnd, [a, b]) => {
+            match (zir_int_closed_i128(m, *a), zir_int_closed_i128(m, *b)) {
+                (Some((alo, ahi)), Some((blo, bhi))) if alo >= 0 && blo >= 0 => {
+                    Some((0, ahi.min(bhi)))
+                }
+                (_, Some((blo, bhi))) if blo >= 0 => Some((0, bhi)),
+                (Some((alo, ahi)), _) if alo >= 0 => Some((0, ahi)),
+                _ => None,
+            }
+        }
+        (PrimOp::Mod, [a, b]) => {
+            let (blo, bhi) = zir_int_closed_i128(m, *b)?;
+            if blo < 1 {
+                return None;
+            }
+            let hi = match zir_int_closed_i128(m, *a) {
+                Some((alo, ahi)) if alo >= 0 => ahi.min(bhi - 1),
+                _ => bhi - 1,
+            };
+            Some((0, hi))
+        }
         (_, [a, b]) => {
             let (alo, ahi) = zir_int_closed_i128(m, *a)?;
             let (blo, bhi) = zir_int_closed_i128(m, *b)?;
@@ -117,8 +138,6 @@ fn prim_binop_bounds(
             let d_hi = if ahi >= 0 { blo } else { bhi };
             Some((alo.div_euclid(d_lo), ahi.div_euclid(d_hi)))
         }
-        PrimOp::Mod if blo >= 1 => Some((0, if alo >= 0 { ahi.min(bhi - 1) } else { bhi - 1 })),
-        PrimOp::BitAnd if alo >= 0 && blo >= 0 => Some((0, ahi.min(bhi))),
         PrimOp::BitOr | PrimOp::BitXor if alo >= 0 && blo >= 0 => {
             Some((0, nonneg_bit_ceil_mask(ahi | bhi)))
         }

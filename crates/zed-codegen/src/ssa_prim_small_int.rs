@@ -1,5 +1,5 @@
 //! Inline checked small-integer (`tag::INT`) fast paths for boxed [`SsaVal::Word`]
-//! binary primitives (`Add`, `Sub`, `Mul`, `BitAnd`, `BitOr`, `BitXor`, `Shr`,
+//! binary primitives (`Add`, `Sub`, `Mul`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`,
 //! `Lt`, `Le`, `Gt`, `Ge`, `Eq`, `Ne`) with cold arbitrary-precision fallback.
 
 #![forbid(unsafe_code)]
@@ -30,6 +30,7 @@ pub(crate) const fn is_small_int_fast_op(op: PrimOp) -> bool {
             | PrimOp::BitAnd
             | PrimOp::BitOr
             | PrimOp::BitXor
+            | PrimOp::Shl
             | PrimOp::Shr
             | PrimOp::Lt
             | PrimOp::Le
@@ -152,6 +153,23 @@ fn emit_fast_body<M: Module>(
                 .ins()
                 .jump(join_blk, &[BlockArg::Value(int_tag), BlockArg::Value(res)]);
         }
+        PrimOp::Shl => {
+            let in_range = fl.builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, bp, 64);
+            let ok_blk = fl.builder.create_block();
+            fl.builder.ins().brif(in_range, ok_blk, &[], slow_blk, &[]);
+            fl.builder.switch_to_block(ok_blk);
+            fl.builder.seal_block(ok_blk);
+            let res = fl.builder.ins().ishl(ap, bp);
+            let back = fl.builder.ins().sshr(res, bp);
+            let exact = fl.builder.ins().icmp(IntCC::Equal, back, ap);
+            fl.builder.ins().brif(
+                exact,
+                join_blk,
+                &[BlockArg::Value(int_tag), BlockArg::Value(res)],
+                slow_blk,
+                &[],
+            );
+        }
         PrimOp::Shr => {
             let in_range = fl.builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, bp, 64);
             let ok_blk = fl.builder.create_block();
@@ -251,6 +269,7 @@ mod tests {
             PrimOp::BitAnd,
             PrimOp::BitOr,
             PrimOp::BitXor,
+            PrimOp::Shl,
             PrimOp::Shr,
             PrimOp::Lt,
             PrimOp::Le,
@@ -275,13 +294,7 @@ mod tests {
             ));
             assert!(!small_int_fast_eligible(op, 1, true, 1));
         }
-        for op in [
-            PrimOp::Div,
-            PrimOp::Mod,
-            PrimOp::Shl,
-            PrimOp::Pow,
-            PrimOp::Neg,
-        ] {
+        for op in [PrimOp::Div, PrimOp::Mod, PrimOp::Pow, PrimOp::Neg] {
             assert!(!is_small_int_fast_op(op));
             assert!(!small_int_fast_eligible(op, 0, true, 1));
         }

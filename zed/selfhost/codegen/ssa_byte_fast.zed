@@ -39,14 +39,15 @@ local SMALL_STR_TAG_BYTES = 6;
 /// Canonical primitive opcodes eligible for inline boxed `Word` `tag::INT` fast-path lowering.
 ///
 /// Matches `is_small_int_fast_op` in `crates/zed-codegen/src/ssa_prim_small_int.rs`:
-/// `Add=0, Sub=1, Mul=2, Eq=7, Ne=8, Lt=9, Le=10, Gt=11, Ge=12, BitAnd=19, BitOr=20, BitXor=21, Shr=23`.
+/// `Add=0, Sub=1, Mul=2, Eq=7, Ne=8, Lt=9, Le=10, Gt=11, Ge=12,`
+/// `BitAnd=19, BitOr=20, BitXor=21, Shl=22, Shr=23`.
 ///
 /// ## Params
 /// - [opcode]: Canonical binary primitive opcode.
 ///
 /// ## Returns
 /// `true` iff [opcode] has an inline checked `i64` fast path.
-is_small_int_fast_opcode(opcode: int) -> bool = opcode is int[0..=2, 7..=12, 19..=21, 23];
+is_small_int_fast_opcode(opcode: int) -> bool = opcode is int[0..=2, 7..=12, 19..=23];
 
 /// Returns `true` iff `(opcode, f32_flag, in_loop, func_count)` qualifies for inline boxed `Word` small-int
 /// lowering without exceeding the `< 1 MB` stripped AOT ELF budget on large modules.
