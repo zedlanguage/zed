@@ -1,0 +1,97 @@
+//! Wave SH-STUB-9 pure-Zed regression probe (Part 2: PAM / PAM-By / PAM-Ord full tree API).
+
+import rt.pam.{
+  pam_tree_drop,
+  pam_tree_is_empty,
+  pam_tree_is_unique,
+  pam_tree_len,
+  pam_tree_new_size_only,
+  pam_tree_nth,
+  pam_tree_root_refcount,
+  pam_tree_share,
+  pam_tree_to_entries,
+};
+
+import rt.pam_node_budget.{pam_arena_with_node_bytes, pam_node_layout_bytes};
+
+import rt.pam_ord_api.{
+  pam_tree_check_invariants,
+  pam_tree_insert_budgeted,
+  pam_tree_join2_budgeted,
+  pam_tree_lookup,
+  pam_tree_range_budgeted,
+  pam_tree_rank,
+  pam_tree_remove_budgeted,
+  pam_tree_split_budgeted,
+};
+
+import rt.pam_types.{PamBudget};
+
+/// Verifies `pam` / `pam_by_api` / `pam_ord_api` insert, share, nth, rank, split, join2, remove, range.
+local check_pam_full() -> bool {
+  a0 = pam_arena_with_node_bytes(pam_node_layout_bytes());
+  b0 = PamBudget(account_id: 0, has_limit: false, max_live_bytes: 0, unattached_reuses: 0);
+  t0 = pam_tree_new_size_only();
+  if !pam_tree_is_empty(a0, t0) { false } else {
+    st = loop i {
+      initial .a = a0;
+      initial .b = b0;
+      initial .t = t0;
+      initial .ok = true;
+      while i < 12 && ok;
+      (a1, b1, res) = pam_tree_insert_budgeted(a, t, #int(i * 2), #int(i * 10), b);
+      match res {
+        #pamErr(_) -> {
+          a' = a1;
+          b' = b1;
+          ok' = false;
+        },
+        t1 -> {
+          a' = a1;
+          b' = b1;
+          t' = t1;
+        },
+      };
+    };
+    if !st.ok { false } else {
+      inv_ok = match pam_tree_check_invariants(st.a, st.t) { #ok -> true, _ -> false };
+      nth_ok = match pam_tree_nth(st.a, st.t, 5) { (#int(10), #int(50)) -> true, _ -> false };
+      rank_ok = pam_tree_rank(st.a, st.t, #int(10)) == 5;
+      ent_ok = pam_tree_to_entries(st.a, st.t).len == 12;
+      (a_sh, t_sh) = pam_tree_share(st.a, st.t);
+      rc_ok = pam_tree_root_refcount(a_sh, t_sh) == 2 && !pam_tree_is_unique(a_sh, t_sh);
+      (a_rng, b_rng, rng_res) = pam_tree_range_budgeted(a_sh, t_sh, #int(4), #int(12), st.b);
+      (a_after_rng, rng_ok) = match rng_res {
+        #pamErr(_) -> (a_rng, false),
+        rt -> (pam_tree_drop(a_rng, rt), pam_tree_len(a_rng, rt) == 5),
+      };
+      (a_rm, b_rm, rm_res) = pam_tree_remove_budgeted(a_after_rng, t_sh, #int(10), b_rng);
+      (a_after_rm, rm_ok) = match rm_res {
+        #pamErr(_) -> (a_rm, false),
+        (t_rm, removed) -> {
+          got = match removed { #int(50) -> true, _ -> false };
+          gone = match pam_tree_lookup(a_rm, t_rm, #int(10)) { #none -> true, _ -> false };
+          (pam_tree_drop(a_rm, t_rm), got && gone && pam_tree_len(a_rm, t_rm) == 11)
+        },
+      };
+      (a_sp, b_sp, sp_res) = pam_tree_split_budgeted(a_after_rm, st.t, #int(10), b_rm);
+      (a_done, sp_ok) = match sp_res {
+        #pamErr(_) -> (a_sp, false),
+        (tl, mv, tr) -> {
+          m_ok = match mv { #int(50) -> true, _ -> false };
+          (a_j, _b_j, j_res) = pam_tree_join2_budgeted(a_sp, tl, tr, b_sp);
+          match j_res {
+            #pamErr(_) -> (a_j, false),
+            tj -> (pam_tree_drop(a_j, tj), m_ok && pam_tree_len(a_j, tj) == 11),
+          }
+        },
+      };
+      _ = a_done;
+      inv_ok && nth_ok && rank_ok && ent_ok && rc_ok && rng_ok && rm_ok && sp_ok
+    }
+  }
+}
+
+main() -> int {
+  if check_pam_full() then 0 else 1
+}

@@ -1,0 +1,188 @@
+//! Wave SH-STUB-9 pure-Zed regression probe (Part 3: Memo, Owned, Prealloc, Guard, Breaker, F64, BinFrame).
+
+import rt.codec_bin_core.{bin_cursor_new};
+
+import rt.flat_vec_prealloc.{array_prealloc_flat_i64, heap_alloc_array_with_capacity};
+
+import rt.heap.{heap_dec_rc, heap_live_objects, heap_new};
+
+import rt.memo.error_promoted.{
+  memo_err_capacity_overflow,
+  memo_err_closure_not_hashable,
+  memo_err_invalid_hex,
+  promoted_word_is_atomic_rc,
+  promoted_word_promote,
+  promoted_word_release,
+  promoted_word_retain,
+};
+
+import rt.owned.{
+  heap_alloc_array_owned,
+  heap_alloc_rope_str_owned,
+  heap_retain_owned,
+  owned_word_atom,
+  owned_word_bool,
+  owned_word_f64_bits,
+};
+
+import rt.owned_core.{heap_release_owned, owned_word_int};
+
+import rt.port_policy_breaker.{
+  circuit_breaker_failure_threshold,
+  circuit_breaker_new,
+  circuit_breaker_open_duration_ns,
+  circuit_breaker_record_failure,
+  circuit_breaker_state,
+};
+
+import rt.rt_core_io_ports_rvc_bin_frame.{
+  decode_delimited_slice,
+  decode_fixed_size_slice,
+  decode_length_prefixed_slice,
+  encode_delimited,
+  encode_fixed_size,
+  encode_length_prefixed,
+};
+
+import rt.stack_guard.{
+  stack_guard_depth,
+  stack_guard_enter,
+  stack_guard_leave,
+  stack_guard_limit,
+  stack_guard_new,
+  stack_guard_peak,
+  stack_guard_set_limit,
+};
+
+import rt.word_f64.{f64_from_bits, f64_to_bits};
+
+/// Verifies `memo/error_promoted` 7 error kinds and `PromotedWord` promote/retain/release.
+local check_memo_promoted() -> bool {
+  e3 = match memo_err_closure_not_hashable() { #memoErr(e) -> e.kind == 3 };
+  e5 = match memo_err_capacity_overflow() { #memoErr(e) -> e.kind == 5 };
+  e7 = match memo_err_invalid_hex() { #memoErr(e) -> e.kind == 7 };
+  match heap_alloc_rope_str_owned(heap_new(), "memo-promoted-ok") {
+    #rtErr(_) -> false,
+    (h1, ow) -> match promoted_word_promote(h1, ow) {
+      #memoErr(_) -> false,
+      (h2, pw) -> {
+        at_ok = match promoted_word_is_atomic_rc(h2, pw) { #memoErr(_) -> false, b -> b };
+        match promoted_word_retain(h2, pw) {
+          #memoErr(_) -> false,
+          (h3, pw2) -> match promoted_word_release(h3, pw) {
+            #memoErr(_) -> false,
+            h4 -> match promoted_word_release(h4, pw2) {
+              #memoErr(_) -> false,
+              h5 -> e3 && e5 && e7 && at_ok && heap_live_objects(h5) == 0,
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Verifies `owned` and `flat_vec_prealloc`.
+local check_owned_and_prealloc() -> bool {
+  elems = [
+    owned_word_int(1),
+    owned_word_bool(true),
+    owned_word_atom(7),
+    owned_word_f64_bits(f64_to_bits(-0.0)),
+  ];
+  match heap_alloc_array_owned(heap_new(), elems) {
+    #rtErr(_) -> false,
+    (h1, arr) -> match heap_retain_owned(h1, arr) {
+      #rtErr(_) -> false,
+      (h2, arr2) -> match heap_release_owned(h2, arr) {
+        #releaseErr(_) -> false,
+        h3 -> match heap_release_owned(h3, arr2) {
+          #releaseErr(_) -> false,
+          h4 -> match heap_alloc_array_with_capacity(h4, array_prealloc_flat_i64(), 16) {
+            #rtErr(_) -> false,
+            (h5, pre) -> match heap_dec_rc(h5, pre) { #rtErr(_) -> false, h6 -> heap_live_objects(h6) == 0 },
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Verifies `rt_core_io_ports_rvc_bin_frame` fixed, length-prefixed, and delimited codecs.
+local check_bin_frame() -> bool {
+  f_ok = match encode_fixed_size([1, 2, 3], 3, []) {
+    #binBadEncoding(_) -> false,
+    #binTruncated(_) -> false,
+    #binFrameTooLarge(_) -> false,
+    #binBudgetExceeded(_) -> false,
+    #binInvalidConfig(_) -> false,
+    buf -> match decode_fixed_size_slice(bin_cursor_new(buf), 3) {
+      #binBadEncoding(_) -> false,
+      #binTruncated(_) -> false,
+      #binFrameTooLarge(_) -> false,
+      #binBudgetExceeded(_) -> false,
+      #binInvalidConfig(_) -> false,
+      (_, sl) -> sl.bytes.len == 3,
+    },
+  };
+  lp_ok = match encode_length_prefixed([9, 8], #w2, #big, 16, []) {
+    #binBadEncoding(_) -> false,
+    #binTruncated(_) -> false,
+    #binFrameTooLarge(_) -> false,
+    #binBudgetExceeded(_) -> false,
+    #binInvalidConfig(_) -> false,
+    buf -> match decode_length_prefixed_slice(bin_cursor_new(buf), #w2, #big, 16) {
+      #binBadEncoding(_) -> false,
+      #binTruncated(_) -> false,
+      #binFrameTooLarge(_) -> false,
+      #binBudgetExceeded(_) -> false,
+      #binInvalidConfig(_) -> false,
+      (_, sl) -> sl.bytes.len == 2 && (sl.bytes[0] else #outOfBounds -> 0) == 9,
+    },
+  };
+  dl_ok = match encode_delimited([65, 66], 10, 16, []) {
+    #binBadEncoding(_) -> false,
+    #binTruncated(_) -> false,
+    #binFrameTooLarge(_) -> false,
+    #binBudgetExceeded(_) -> false,
+    #binInvalidConfig(_) -> false,
+    buf -> match decode_delimited_slice(bin_cursor_new(buf), 10, 16) {
+      #binBadEncoding(_) -> false,
+      #binTruncated(_) -> false,
+      #binFrameTooLarge(_) -> false,
+      #binBudgetExceeded(_) -> false,
+      #binInvalidConfig(_) -> false,
+      (_, sl) -> sl.bytes.len == 2 && (sl.bytes[1] else #outOfBounds -> 0) == 66,
+    },
+  };
+  f_ok && lp_ok && dl_ok
+}
+
+/// Verifies `stack_guard`, `port_policy_breaker`, and `word_f64`.
+local check_guard_breaker_f64() -> bool {
+  sg0 = stack_guard_set_limit(stack_guard_new(1), 2);
+  (sg1, _) = stack_guard_enter(sg0);
+  (sg2, _) = stack_guard_enter(sg1);
+  sg3 = stack_guard_leave(sg2);
+  sg_ok = stack_guard_limit(sg3) == 2 && stack_guard_depth(sg3) == 1 && stack_guard_peak(sg3) == 2;
+  cb_ok = match circuit_breaker_new(2, 1000) {
+    #policyErr(_) -> false,
+    cb0 -> {
+      cb1 = circuit_breaker_record_failure(cb0, 10);
+      circuit_breaker_failure_threshold(cb1) == 2
+        && circuit_breaker_open_duration_ns(cb1) == 1000
+        && match circuit_breaker_state(cb1) { #closed(1) -> true, _ -> false }
+    },
+  };
+  neg0_bits = f64_to_bits(-0.0);
+  f64_ok = f64_to_bits(f64_from_bits(neg0_bits)) == neg0_bits
+    && f64_to_bits(f64_from_bits(f64_to_bits(1.5))) == f64_to_bits(1.5)
+    && f64_to_bits(f64_from_bits(f64_to_bits(-1.0 / 0.0))) == f64_to_bits(-1.0 / 0.0);
+  sg_ok && cb_ok && f64_ok
+}
+
+main() -> int {
+  if check_memo_promoted() && check_owned_and_prealloc() && check_bin_frame() && check_guard_breaker_f64() {
+    0
+  } else { 1 }
+}

@@ -17,6 +17,15 @@ import rt.heap_tags.{
 
 import rt.word.{Word};
 
+/// Byte stride of an unboxed `i64`/`f64` flat array element (`8` bytes).
+local FLAT_SCALAR_ELEM_BYTES = 8;
+
+/// Byte stride of a boxed 16-byte tagged `Word` element (`16` bytes).
+local BOXED_WORD_ELEM_BYTES = 16;
+
+/// Hard upper bound on speculative loop-builder preallocation (`4,194,304` elements).
+local MAX_SPECULATIVE_PREALLOC_CAP = 4194304;
+
 /// Preallocation kind code for inline unboxed `i64` arrays (`ObjTag::FlatI64`).
 ///
 /// ## Returns
@@ -39,7 +48,7 @@ array_prealloc_boxed() -> int = 2;
 ///
 /// ## Returns
 /// Maximum speculative capacity (`4194304`).
-max_prealloc_cap() -> int = 4194304;
+max_prealloc_cap() -> int = MAX_SPECULATIVE_PREALLOC_CAP;
 
 /// Clamps a speculative preallocation capacity [requested] to [max_prealloc_cap] and at most half the
 /// remaining heap memory budget (when [heap.has_max_live_bytes] is set) so adversarial huge loop trip counts
@@ -76,7 +85,7 @@ clamped_prealloc_cap(heap: RtHeap, requested: int, elem_bytes: int) -> int {
 /// ## Returns
 /// Updated heap and heap-pointer [Word] for the preallocated empty array, or [RtError].
 heap_alloc_array_with_capacity(heap: RtHeap, kind: int, requested_cap: int) -> (RtHeap, Word) | RtError {
-  elem_bytes = if kind == array_prealloc_boxed() { 16 } else { 8 };
+  elem_bytes = if kind == array_prealloc_boxed() { BOXED_WORD_ELEM_BYTES } else { FLAT_SCALAR_ELEM_BYTES };
   cap = clamped_prealloc_cap(heap, requested_cap, elem_bytes);
   obj_tag = if kind == array_prealloc_flat_i64() { obj_tag_flat_i64() } else if kind
     == array_prealloc_flat_f64() { obj_tag_flat_f64() } else { obj_tag_array() };

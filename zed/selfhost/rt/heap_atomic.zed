@@ -1,14 +1,160 @@
 //! Mirrors: crates/zed-rt/src/heap_atomic.rs
 //!
-//! Models the refcount word transition on an explicit heap snapshot.
+//! Atomic reference-count promotion, thread-safe shared RC operations, and read-only `SharedHeapView`
+//! accessors over an explicit `RtHeap` snapshot.
 
-import rt.heap_raw.{RtHeap, heap_slot_get, heap_slot_set};
+import rt.heap_raw.{RtHeap, drop_telemetry_zero, heap_opt_ptr, heap_ptr_of, heap_slot_get, heap_slot_set};
 
-import rt.heap_tags.{RtError, rc_count_mask, rc_frame_immortal, rt_err_ref_count};
+import rt.heap_tags.{
+  RtErr,
+  RtError,
+  obj_tag_pam_seq,
+  obj_tag_pmap,
+  obj_tag_pvec_root,
+  rc_atomic_bit,
+  rc_count_mask,
+  rc_frame_immortal,
+  rt_err_not_heap_ptr,
+  rt_err_ref_count,
+  rt_err_tag_mismatch,
+};
 
-import rt.iter_drop_raw.{rc_count_of};
+import rt.iter_drop.{drain_intrusive_queue};
 
-/// Atomically increments the refcount of live slot [addr], guarding against overflow.
+import rt.iter_drop_raw.{
+  dealloc_dead_node,
+  dec_header_atomic_raw,
+  extract_child_source,
+  intrusive_queue_new,
+  intrusive_queue_push_dead,
+  layout_on_cycle,
+  rc_count_of,
+  rc_is_atomic,
+  read_indexed_child_word,
+};
+
+import rt.heap_coll.{slot_read_pmap_node};
+
+import rt.word.{Word, word_as_int, word_is_scalar, word_is_unit, word_unit};
+
+/// Default zeroed `RtErr` sentinel for loop error accumulators.
+local empty_rt_err() -> RtErr = RtErr(kind: 0, a: 0, b: 0, msg: "");
+
+/// Validates that logical refcount extracted from [raw] is non-zero, returning [#rtErr] with [reason] if
+/// zero.
+///
+/// ## Params
+/// - [raw]: Raw `RcHeader::refcount` bits.
+/// - [reason]: Diagnostic message when refcount is zero.
+///
+/// ## Returns
+/// `#ok` when live, or [#rtErr].
+check_rc_live(raw: int, reason: Utf8String) -> #ok | RtError = if rc_count_of(raw) == 0 {
+  rt_err_ref_count(reason)
+} else { #ok };
+
+/// Returns `true` iff [w] is a live heap object currently in atomic-RC mode.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [w]: Candidate runtime [Word].
+///
+/// ## Returns
+/// `false` for scalars, `rc_is_atomic(raw)` for live heap pointers, or [#rtErr].
+heap_is_atomic_rc(heap: RtHeap, w: Word) -> bool | RtError = if word_is_scalar(w) { false } else {
+  match heap_ptr_of(w) {
+    #rtErr(e) -> #rtErr(e),
+    addr -> match heap_slot_get(heap, addr) {
+      #rtErr(e) -> #rtErr(e),
+      slot -> match check_rc_live(slot.hdr.refcount, "header accessed after refcount reached zero") {
+        #rtErr(e) -> #rtErr(e),
+        #ok -> rc_is_atomic(slot.hdr.refcount),
+      },
+    },
+  }
+};
+
+/// Appends every non-null child heap slot address of [addr] onto worklist [work].
+local push_child_addrs(heap: RtHeap, addr: int, tag: int, work: [int]) -> [int] {
+  src = extract_child_source(heap, addr, tag);
+  loop i {
+    initial .out = work;
+    while i < src.len;
+    child_w = if src.is_indexed { read_indexed_child_word(heap, addr, src.kind, i) } else {
+      src.words[i] else #outOfBounds -> word_unit()
+    };
+    caddr = heap_opt_ptr(child_w);
+    out' = if caddr != 0 then out.push(caddr) else out;
+  }.out
+}
+
+/// Transitively marks [w] and all reachable heap descendants with `rc_atomic_bit()` so subsequent RC ops
+/// execute in atomic mode. Re-promoting an already-promoted or immortal object returns in $O(1)$.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [w]: Root runtime [Word] to promote.
+///
+/// ## Returns
+/// Updated [RtHeap], or [#rtErr].
+heap_promote_rc_atomic(heap: RtHeap, w: Word) -> RtHeap | RtError = if word_is_scalar(w) { heap } else {
+  match heap_ptr_of(w) {
+    #rtErr(e) -> #rtErr(e),
+    root -> match heap_slot_get(heap, root) {
+      #rtErr(e) -> #rtErr(e),
+      rslot -> {
+        rraw = rslot.hdr.refcount;
+        if rraw == rc_frame_immortal() || rc_is_atomic(rraw) { heap } else {
+          match check_rc_live(rraw, "promoted object with zero refcount") {
+            #rtErr(e) -> #rtErr(e),
+            #ok -> {
+              st = loop {
+                initial .h = heap;
+                initial .work: [int] = [root];
+                initial .has_err = false;
+                initial .err_val = empty_rt_err();
+                while work.len > 0 && !has_err;
+                top_idx = work.len - 1;
+                addr = work[top_idx] else #outOfBounds -> 0;
+                rest = work.slice(0, top_idx);
+                match heap_slot_get(h, addr) {
+                  #rtErr(e) -> {
+                    has_err' = true;
+                    err_val' = e;
+                    work' = rest;
+                  },
+                  slot -> {
+                    raw = slot.hdr.refcount;
+                    if raw == rc_frame_immortal() || rc_is_atomic(raw) {
+                      work' = rest;
+                    } else if rc_count_of(raw) == 0 {
+                      has_err' = true;
+                      err_val' = RtErr(kind: 3, a: 0, b: 0, msg: "promoted object with zero refcount");
+                      work' = rest;
+                    } else {
+                      promoted_rc = bitOr(raw, rc_atomic_bit());
+                      h1 = heap_slot_set(
+                        h,
+                        addr,
+                        slot with { hdr = slot.hdr with { refcount = promoted_rc } },
+                      );
+                      h' = h1;
+                      work' = push_child_addrs(h1, addr, slot.hdr.tag, rest);
+                    };
+                  },
+                };
+              };
+              if st.has_err then #rtErr(st.err_val) else st.h
+            },
+          }
+        }
+      },
+    },
+  }
+};
+
+/// Atomically increments the refcount of live slot [addr], guarding against overflow and preserving
+/// `rc_frame_immortal()`.
 ///
 /// ## Params
 /// - [heap]: Owned [RtHeap].
@@ -27,5 +173,253 @@ heap_inc_rc_atomic_ptr(heap: RtHeap, addr: int) -> RtHeap | RtError = match heap
         heap_slot_set(heap, addr, slot with { hdr = slot.hdr with { refcount = cur + 1 } })
       }
     }
+  },
+};
+
+/// Atomically increments the refcount of [w] (no-op for scalars).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [w]: Runtime [Word] to retain.
+///
+/// ## Returns
+/// Updated [RtHeap], or [#rtErr].
+heap_inc_rc_atomic(heap: RtHeap, w: Word) -> RtHeap | RtError = if word_is_scalar(w) { heap } else {
+  match heap_ptr_of(w) { #rtErr(e) -> #rtErr(e), addr -> heap_inc_rc_atomic_ptr(heap, addr) }
+};
+
+/// Atomically decrements the refcount of live slot [addr], iteratively reclaiming subtrees whose refcount
+/// reaches zero via the zero-allocation intrusive drop queue.
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [addr]: 1-based live slot address.
+///
+/// ## Returns
+/// Updated [RtHeap], or [#rtErr].
+heap_dec_rc_atomic_ptr(heap: RtHeap, addr: int) -> RtHeap | RtError = match dec_header_atomic_raw(
+  heap,
+  addr,
+) {
+  #rtErr(e) -> #rtErr(e),
+  (h1, outcome) -> if !outcome.died { h1 } else if !layout_on_cycle(outcome.tag) {
+    dealloc_dead_node(h1, addr, outcome.layout_bytes, true)
+  } else {
+    (h2, q1) = intrusive_queue_push_dead(h1, intrusive_queue_new(), addr);
+    match drain_intrusive_queue(h2, q1, true, drop_telemetry_zero()) {
+      #rtErr(e) -> #rtErr(e),
+      (h3, _tel) -> h3,
+    }
+  },
+};
+
+/// Atomically decrements the refcount of [w] (no-op for scalars).
+///
+/// ## Params
+/// - [heap]: Owned [RtHeap].
+/// - [w]: Runtime [Word] to release.
+///
+/// ## Returns
+/// Updated [RtHeap], or [#rtErr].
+heap_dec_rc_atomic(heap: RtHeap, w: Word) -> RtHeap | RtError = if word_is_scalar(w) { heap } else {
+  match heap_ptr_of(w) { #rtErr(e) -> #rtErr(e), addr -> heap_dec_rc_atomic_ptr(heap, addr) }
+};
+
+/// Shared read-only and atomic-RC view over an [RtHeap] snapshot.
+///
+/// ## Fields
+/// - [heap]: Underlying heap snapshot.
+struct SharedHeapView { heap: RtHeap }
+
+/// Constructs a [SharedHeapView] over [heap].
+///
+/// ## Params
+/// - [heap]: Runtime heap snapshot.
+///
+/// ## Returns
+/// [SharedHeapView] wrapping [heap].
+heap_shared_view(heap: RtHeap) -> SharedHeapView = SharedHeapView(heap:);
+
+/// Validates that [w] is a live heap object with exact [expected_tag] in [view].
+///
+/// ## Params
+/// - [view]: Shared heap view.
+/// - [w]: Candidate heap [Word].
+/// - [expected_tag]: Expected `ObjTag` code.
+///
+/// ## Returns
+/// Validated 1-based slot address, or [#rtErr].
+shared_expect_live_tag(view: SharedHeapView, w: Word, expected_tag: int) -> int | RtError = match heap_ptr_of(
+  w,
+) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_slot_get(view.heap, addr) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> match check_rc_live(slot.hdr.refcount, "header accessed after refcount reached zero") {
+      #rtErr(e) -> #rtErr(e),
+      #ok -> if slot.hdr.tag != expected_tag { rt_err_tag_mismatch(expected_tag, slot.hdr.tag) } else {
+        addr
+      },
+    },
+  },
+};
+
+/// Reads the current logical reference count of [w] via [view] (`0` for scalars).
+///
+/// ## Params
+/// - [view]: Shared heap view.
+/// - [w]: Candidate [Word].
+///
+/// ## Returns
+/// Logical reference count, or [#rtErr].
+shared_refcount(view: SharedHeapView, w: Word) -> int | RtError = if word_is_scalar(w) { 0 } else {
+  match heap_ptr_of(w) {
+    #rtErr(e) -> #rtErr(e),
+    addr -> match heap_slot_get(view.heap, addr) {
+      #rtErr(e) -> #rtErr(e),
+      slot -> match check_rc_live(slot.hdr.refcount, "header accessed after refcount reached zero") {
+        #rtErr(e) -> #rtErr(e),
+        #ok -> rc_count_of(slot.hdr.refcount),
+      },
+    },
+  }
+};
+
+/// Returns the element count of a promoted `PVec` in [view].
+///
+/// ## Params
+/// - [view]: Shared heap view.
+/// - [vec]: Live `ObjTag::PVecRoot` word.
+///
+/// ## Returns
+/// Element count, or [#rtErr].
+shared_pvec_len(view: SharedHeapView, vec: Word) -> int | RtError = match shared_expect_live_tag(
+  view,
+  vec,
+  obj_tag_pvec_root(),
+) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_slot_get(view.heap, addr) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> slot.ints[0] else #outOfBounds -> 0,
+  },
+};
+
+/// Returns the entry count of a promoted `PMap` in [view].
+///
+/// ## Params
+/// - [view]: Shared heap view.
+/// - [map]: Live `ObjTag::PMap` word.
+///
+/// ## Returns
+/// Entry count, or [#rtErr].
+shared_pmap_len(view: SharedHeapView, map: Word) -> int | RtError = match shared_expect_live_tag(
+  view,
+  map,
+  obj_tag_pmap(),
+) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_slot_get(view.heap, addr) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> {
+      root = slot.words[0] else #outOfBounds -> word_unit();
+      if word_is_unit(root) { 0 } else {
+        match heap_ptr_of(root) {
+          #rtErr(e) -> #rtErr(e),
+          raddr -> match heap_slot_get(view.heap, raddr) {
+            #rtErr(e) -> #rtErr(e),
+            rslot -> slot_read_pmap_node(rslot).size,
+          },
+        }
+      }
+    },
+  },
+};
+
+/// Looks up integer [key] in a promoted `PMap` via [view] in $O(\log n)$.
+///
+/// ## Params
+/// - [view]: Shared heap view.
+/// - [map]: Live `ObjTag::PMap` word with integer keys.
+/// - [key]: Integer key to find.
+///
+/// ## Returns
+/// Stored [Word], `#none` when absent, or [#rtErr].
+shared_pmap_get_int(view: SharedHeapView, map: Word, key: int) -> Word
+  | #none
+  | RtError = match shared_expect_live_tag(view, map, obj_tag_pmap()) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_slot_get(view.heap, addr) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> {
+      root = slot.words[0] else #outOfBounds -> word_unit();
+      st = loop {
+        initial cur = root;
+        initial .found: Word | #none = #none;
+        initial .has_err = false;
+        initial .err_val = empty_rt_err();
+        while !word_is_unit(cur) && match found { #none -> true, _ -> false } && !has_err;
+        match heap_ptr_of(cur) {
+          #rtErr(e) -> {
+            has_err' = true;
+            err_val' = e;
+          },
+          naddr -> match heap_slot_get(view.heap, naddr) {
+            #rtErr(e) -> {
+              has_err' = true;
+              err_val' = e;
+            },
+            nslot -> {
+              body = slot_read_pmap_node(nslot);
+              match word_as_int(body.key) {
+                #none -> {
+                  has_err' = true;
+                  err_val' = match rt_err_not_heap_ptr(body.key.tag) { #rtErr(e) -> e };
+                },
+                nk -> if key == nk {
+                  found' = body.val;
+                } else if key < nk {
+                  cur' = body.left;
+                } else {
+                  cur' = body.right;
+                },
+              };
+            },
+          },
+        };
+      };
+      if st.has_err then #rtErr(st.err_val) else st.found
+    },
+  },
+};
+
+/// Returns the element count of a promoted `PamSeq` in [view].
+///
+/// ## Params
+/// - [view]: Shared heap view.
+/// - [seq]: Live `ObjTag::PamSeq` word.
+///
+/// ## Returns
+/// Element count, or [#rtErr].
+shared_pam_seq_len(view: SharedHeapView, seq: Word) -> int | RtError = match shared_expect_live_tag(
+  view,
+  seq,
+  obj_tag_pam_seq(),
+) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_slot_get(view.heap, addr) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> {
+      root = slot.words[0] else #outOfBounds -> word_unit();
+      if word_is_unit(root) { 0 } else {
+        match heap_ptr_of(root) {
+          #rtErr(e) -> #rtErr(e),
+          raddr -> match heap_slot_get(view.heap, raddr) {
+            #rtErr(e) -> #rtErr(e),
+            rslot -> rslot.ints[0] else #outOfBounds -> 0,
+          },
+        }
+      }
+    },
   },
 };

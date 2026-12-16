@@ -1,12 +1,22 @@
 //! Mirrors: crates/zed-rt/src/pam.rs
 
-import rt.pam_monoid.{PamMonoid, monoid_size_only};
+import rt.pam_monoid.{PamMonoid, PamSummary, monoid_size_only};
 
-import rt.pam_node.{alloc_node, node_ref, node_size, node_val_ref, release_opt};
+import rt.pam_node.{
+  alloc_node,
+  is_unique_ptr,
+  node_rc,
+  node_ref,
+  node_size,
+  node_summary_ref,
+  node_val_ref,
+  release_opt,
+  retain_live_opt,
+};
 
 import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none};
 
-import rt.pam_types.{PamBudget, PamError, PamOrdFn, PamVal};
+import rt.pam_types.{PamBudget, PamError, PamOrdFn, PamVal, wb_delta};
 
 /// Persistent weight-balanced (`WB(3, 2)`) augmented tree handle (`PamTree`).
 ///
@@ -52,6 +62,19 @@ pam_tree_singleton_budgeted(
   match res { #pamErr(e) -> (a1, b1, #pamErr(e)), ptr -> (a1, b1, PamTree(root: ptr, monoid:)) }
 }
 
+/// Shares [tree] in $O(1)$ by retaining its root node (no-op when empty).
+///
+/// ## Params
+/// - [arena]: Owned [PamArena].
+/// - [tree]: Tree handle to share.
+///
+/// ## Returns
+/// `(updated_arena, shared_tree)`.
+pam_tree_share(arena: PamArena, tree: PamTree) -> (PamArena, PamTree) = (
+  retain_live_opt(arena, tree.root),
+  tree,
+);
+
 /// Iteratively frees [tree], crediting every freed node to its true originating budget.
 ///
 /// ## Params
@@ -86,6 +109,88 @@ pam_tree_drop_budgeted(arena: PamArena, tree: PamTree, budget: PamBudget) -> (Pa
 /// ## Returns
 /// Exact entry count.
 pam_tree_len(arena: PamArena, tree: PamTree) -> int = node_size(arena, tree.root);
+
+/// Returns `true` iff [tree] contains zero entries.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [tree]: Tree handle.
+///
+/// ## Returns
+/// `true` when empty.
+pam_tree_is_empty(arena: PamArena, tree: PamTree) -> bool = pam_tree_len(arena, tree) == 0;
+
+/// Returns the root reference count of [tree] (`0` when empty).
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [tree]: Tree handle.
+///
+/// ## Returns
+/// Root `rc`, or `0` when empty.
+pam_tree_root_refcount(arena: PamArena, tree: PamTree) -> int = if opt_node_is_none(tree.root) { 0 } else {
+  node_rc(arena, tree.root)
+};
+
+/// Returns `true` iff [tree] is empty or its root node has `rc == 1`.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [tree]: Tree handle.
+///
+/// ## Returns
+/// Uniqueness flag.
+pam_tree_is_unique(arena: PamArena, tree: PamTree) -> bool = opt_node_is_none(tree.root)
+  || is_unique_ptr(arena, tree.root);
+
+/// Returns the monoid summary of all entries in [tree] in $O(1)$ (or monoid identity when empty).
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [tree]: Tree handle.
+///
+/// ## Returns
+/// Aggregated [PamSummary].
+pam_tree_summary(arena: PamArena, tree: PamTree) -> PamSummary = match node_summary_ref(arena, tree.root) {
+  #none -> {
+    id_fn = tree.monoid.identity;
+    id_fn()
+  },
+  s -> s,
+};
+
+/// Returns the `(key, val)` pair at 0-based order-statistic [rank] in $O(\log n)$.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [tree]: Tree handle.
+/// - [rank]: 0-based index (`0 <= rank < len`).
+///
+/// ## Returns
+/// `(key, val)` or `#pamErr(#outOfBounds(rank:, len:))`.
+pam_tree_nth(arena: PamArena, tree: PamTree, rank: int) -> (PamVal, PamVal) | PamError {
+  total = pam_tree_len(arena, tree);
+  if rank < 0 || rank >= total { #pamErr(#outOfBounds(rank:, len: total)) } else {
+    ptr = loop {
+      initial cur = tree.root;
+      initial rem = rank;
+      initial .found = opt_node_none();
+      while !opt_node_is_none(cur) && opt_node_is_none(found);
+      n = node_ref(arena, cur);
+      lsize = node_size(arena, n.left);
+      if rem < lsize {
+        cur' = n.left;
+      } else if rem == lsize {
+        found' = cur;
+      } else {
+        rem' = rem - lsize - 1;
+        cur' = n.right;
+      };
+    }.found;
+    node = node_ref(arena, ptr);
+    (node.key, node.val)
+  }
+}
 
 /// Looks up [key] in [tree] under comparator [ord] in $O(\log n)$ with zero allocations.
 ///
@@ -122,5 +227,121 @@ pam_tree_lookup_by(arena: PamArena, tree: PamTree, ord: PamOrdFn, key: PamVal) -
   match res.err {
     #pamErr(e) -> #pamErr(e),
     #none -> if opt_node_is_none(res.found) then #none else node_val_ref(arena, res.found),
+  }
+}
+
+/// Counts entries in [tree] with keys strictly less than [key] under [ord] in $O(\log n)$.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [tree]: Tree handle.
+/// - [ord]: Key comparator.
+/// - [key]: Target key.
+///
+/// ## Returns
+/// Count of strictly smaller keys, or [PamError].
+pam_tree_rank_by(arena: PamArena, tree: PamTree, ord: PamOrdFn, key: PamVal) -> int | PamError {
+  res = loop {
+    initial cur = tree.root;
+    initial .acc = 0;
+    initial .done = false;
+    initial .err: PamError | #none = #none;
+    while !opt_node_is_none(cur) && !done && match err { #none -> true, _ -> false };
+    n = node_ref(arena, cur);
+    lsize = node_size(arena, n.left);
+    match ord(key, n.key) {
+      #pamErr(e) -> {
+        err' = #pamErr(e);
+      },
+      #lt -> {
+        cur' = n.left;
+      },
+      #eq -> {
+        acc' = acc + lsize;
+        done' = true;
+      },
+      #gt -> {
+        acc' = acc + lsize + 1;
+        cur' = n.right;
+      },
+    };
+  };
+  match res.err { #pamErr(e) -> #pamErr(e), #none -> res.acc }
+}
+
+/// Collects all `(key, val)` entries of [tree] in ascending key order via iterative in-order traversal.
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [tree]: Tree handle.
+///
+/// ## Returns
+/// Sorted `[(PamVal, PamVal)]` entry list.
+pam_tree_to_entries(arena: PamArena, tree: PamTree) -> [(PamVal, PamVal)] {
+  loop {
+    initial cur = tree.root;
+    initial stack: [int] = [];
+    initial .out: [(PamVal, PamVal)] = [];
+    while !opt_node_is_none(cur) || stack.len > 0;
+    if !opt_node_is_none(cur) {
+      n = node_ref(arena, cur);
+      stack' = stack.push(cur);
+      cur' = n.left;
+    } else {
+      top_idx = stack.len - 1;
+      ptr = stack[top_idx] else #outOfBounds -> opt_node_none();
+      n = node_ref(arena, ptr);
+      stack' = stack.slice(0, top_idx);
+      out' = out.push((n.key, n.val));
+      cur' = n.right;
+    };
+  }.out
+}
+
+/// Verifies WB(3, 2) balance, exact subtree sizes, and strict BST key ordering under [ord].
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [tree]: Tree handle.
+/// - [ord]: Key comparator.
+///
+/// ## Returns
+/// `#ok` when all invariants hold, or a diagnostic reason string.
+pam_tree_check_invariants_by(arena: PamArena, tree: PamTree, ord: PamOrdFn) -> #ok | Utf8String {
+  entries = pam_tree_to_entries(arena, tree);
+  if entries.len != pam_tree_len(arena, tree) { "root size mismatch" } else {
+    ord_err = loop i {
+      initial .msg = "";
+      while i + 1 < entries.len && msg == "";
+      (ka, _va) = entries[i] else #outOfBounds -> (#unit, #unit);
+      (kb, _vb) = entries[i + 1] else #outOfBounds -> (#unit, #unit);
+      msg' = match ord(ka, kb) { #lt -> "", _ -> "keys not strictly ascending" };
+    }.msg;
+    if ord_err != "" { ord_err } else if opt_node_is_none(tree.root) { #ok } else {
+      bal_err = loop {
+        initial work: [int] = [tree.root];
+        initial .msg = "";
+        while work.len > 0 && msg == "";
+        top = work.len - 1;
+        ptr = work[top] else #outOfBounds -> opt_node_none();
+        rest = work.slice(0, top);
+        n = node_ref(arena, ptr);
+        ls = node_size(arena, n.left);
+        rs = node_size(arena, n.right);
+        lw = ls + 1;
+        rw = rs + 1;
+        if n.size != ls + rs + 1 {
+          msg' = "subtree size mismatch";
+          work' = rest;
+        } else if lw > wb_delta() * rw || rw > wb_delta() * lw {
+          msg' = "WB(3,2) balance invariant violated";
+          work' = rest;
+        } else {
+          w1 = if opt_node_is_none(n.left) then rest else rest.push(n.left);
+          work' = if opt_node_is_none(n.right) then w1 else w1.push(n.right);
+        };
+      }.msg;
+      if bal_err == "" then #ok else bal_err
+    }
   }
 }

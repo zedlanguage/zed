@@ -1,0 +1,56 @@
+//! Wave SH-STUB-9 pure-Zed regression probe (Part 1: Heap Atomic RC & SharedHeapView).
+
+import rt.heap.{heap_live_objects, heap_new};
+
+import rt.heap_atomic.{
+  heap_dec_rc_atomic,
+  heap_inc_rc_atomic,
+  heap_is_atomic_rc,
+  heap_promote_rc_atomic,
+  heap_shared_view,
+  shared_pmap_get_int,
+  shared_pmap_len,
+  shared_refcount,
+};
+
+import rt.pmap.{heap_alloc_pmap};
+
+import rt.word.{word_int};
+
+/// Verifies `heap_atomic` transitive promotion, atomic retain/release, and `SharedHeapView`.
+local check_heap_atomic() -> bool {
+  h0 = heap_new();
+  match heap_alloc_pmap(h0, [(word_int(10), word_int(100)), (word_int(20), word_int(200))]) {
+    #rtErr(_) -> false,
+    (h1, map_w) -> match heap_promote_rc_atomic(h1, map_w) {
+      #rtErr(_) -> false,
+      h2 -> {
+        is_at = match heap_is_atomic_rc(h2, map_w) { #rtErr(_) -> false, b -> b };
+        match heap_inc_rc_atomic(h2, map_w) {
+          #rtErr(_) -> false,
+          h3 -> {
+            v = heap_shared_view(h3);
+            rc_ok = match shared_refcount(v, map_w) { 2 -> true, _ -> false };
+            len_ok = match shared_pmap_len(v, map_w) { 2 -> true, _ -> false };
+            get_ok = match shared_pmap_get_int(v, map_w, 20) {
+              #none -> false,
+              #rtErr(_) -> false,
+              w -> w.payload == word_int(200).payload,
+            };
+            match heap_dec_rc_atomic(h3, map_w) {
+              #rtErr(_) -> false,
+              h4 -> match heap_dec_rc_atomic(h4, map_w) {
+                #rtErr(_) -> false,
+                h5 -> is_at && rc_ok && len_ok && get_ok && heap_live_objects(h5) == 0,
+              },
+            }
+          },
+        }
+      },
+    },
+  }
+}
+
+main() -> int {
+  if check_heap_atomic() then 0 else 1
+}

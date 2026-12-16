@@ -270,20 +270,41 @@ local key_ranges_covered_by(pos: [KeyRange], neg: [KeyRange]) -> bool {
   }.ok
 }
 
-/// Exact $O((P + N) \log(P + N))$ emptiness check for $(\bigcup \text{pos}) \setminus (\bigcup \text{neg})$.
+/// Exact $O((P + N) \log(P + N))$ emptiness check for one precision bucket [kind].
 ///
 /// ## Params
-/// - [pos]: positive float domains of identical precision.
-/// - [neg]: negative float domains of identical precision.
+/// - [kind]: float precision bucket to check.
+/// - [pos]: positive float domains.
+/// - [neg]: negative float domains.
 ///
 /// ## Returns
-/// `true` iff every value in [pos] (including `NaN`) is covered by [neg].
-float_diff_is_empty(pos: [FloatDomain], neg: [FloatDomain]) -> bool {
-  p_parts = collect_float_parts(pos, #none);
-  n_parts = collect_float_parts(neg, #none);
-  if p_parts.may_nan && !n_parts.may_nan { false } else if p_parts.ranges.len == 0 { true } else {
-    key_ranges_covered_by(merge_key_ranges(p_parts.ranges), merge_key_ranges(n_parts.ranges))
+/// `true` iff every [kind] value in [pos] (including `NaN`) is covered by same-kind [neg].
+local float_diff_is_empty_for_kind(kind: FloatKind, pos: [FloatDomain], neg: [FloatDomain]) -> bool {
+  p_parts = collect_float_parts(pos, kind);
+  if !p_parts.may_nan && p_parts.ranges.len == 0 { true } else {
+    n_parts = collect_float_parts(neg, kind);
+    if p_parts.may_nan && !n_parts.may_nan { false } else if p_parts.ranges.len == 0 { true } else {
+      key_ranges_covered_by(merge_key_ranges(p_parts.ranges), merge_key_ranges(n_parts.ranges))
+    }
   }
+}
+
+/// Exact $O((P + N) \log(P + N))$ emptiness check for $(\bigcup \text{pos}) \setminus (\bigcup \text{neg})$.
+///
+/// Partitions [pos] and [neg] by `FloatKind` (`#f16`, `#bf16`, `#f32`, `#f64`) so distinct float precisions
+/// never coerce or alias across buckets.
+///
+/// ## Params
+/// - [pos]: positive float domains (arbitrary precisions).
+/// - [neg]: negative float domains (arbitrary precisions).
+///
+/// ## Returns
+/// `true` iff every value in [pos] (including `NaN`) is covered by a same-precision domain in [neg].
+float_diff_is_empty(pos: [FloatDomain], neg: [FloatDomain]) -> bool {
+  float_diff_is_empty_for_kind(#f16, pos, neg)
+    && float_diff_is_empty_for_kind(#bf16, pos, neg)
+    && float_diff_is_empty_for_kind(#f32, pos, neg)
+    && float_diff_is_empty_for_kind(#f64, pos, neg)
 }
 
 /// Exact $O((A + B) \log(A + B))$ intersection of two same-precision float unions.

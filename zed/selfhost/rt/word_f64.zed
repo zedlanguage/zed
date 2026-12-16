@@ -4,6 +4,30 @@ import num.float.{CanonF64, canon_f64_total_order_key};
 
 import rt.word_atoms.{Ord, canon_nan_bits, cmp_int, mask_u64};
 
+/// Bit position of the IEEE-754 `f64` sign bit (`63`).
+local F64_SIGN_SHIFT = 63;
+
+/// Number of explicit IEEE-754 `f64` significand bits (`52`).
+local F64_FRAC_BITS = 52;
+
+/// Mask of the 52-bit IEEE-754 `f64` significand (`2^52 - 1`).
+local F64_FRAC_MASK = shl(1, 52) - 1;
+
+/// All-ones biased exponent field for IEEE-754 `f64` Inf/NaN (`2047`).
+local F64_EXP_INF_NAN = 2047;
+
+/// IEEE-754 `f64` exponent bias (`1023`).
+local F64_EXP_BIAS = 1023;
+
+/// Minimum normal unbiased exponent for IEEE-754 `f64` (`-1022`).
+local F64_MIN_NORMAL_EXP = -1022;
+
+/// Minimum subnormal unbiased exponent for IEEE-754 `f64` (`-1074`).
+local F64_MIN_SUBNORMAL_EXP = -1074;
+
+/// Exclusive upper bound on unbiased finite exponent for IEEE-754 `f64` (`1024`).
+local F64_MAX_EXP_EXCL = 1024;
+
 /// Computes `2.0^e` as an exact IEEE-754 `f64` via binary exponentiation.
 ///
 /// ## Params
@@ -38,13 +62,15 @@ f64_to_bits(value: f64) -> int {
   if !(value == value) { canon_nan_bits() } else {
     // Distinguish `-0.0` from `+0.0` using signed reciprocal infinity.
     is_neg = if value == 0.0 then 1.0 / value < 0.0 else value < 0.0;
-    sign = if is_neg then shl(1, 63) else 0;
+    sign = if is_neg then shl(1, F64_SIGN_SHIFT) else 0;
     mag = if is_neg then -value else value;
-    if mag == 0.0 { sign } else if mag == 1.0 / 0.0 { bitOr(sign, shl(2047, 52)) } else {
+    if mag == 0.0 { sign } else if mag == 1.0 / 0.0 {
+      bitOr(sign, shl(F64_EXP_INF_NAN, F64_FRAC_BITS))
+    } else {
       // Binary-search the exact unbiased exponent `e` in `[-1074, 1023]`.
       e = loop {
-        initial .lo = -1074;
-        initial hi = 1024;
+        initial .lo = F64_MIN_SUBNORMAL_EXP;
+        initial hi = F64_MAX_EXP_EXCL;
         while lo + 1 < hi;
         mid = lo + shr(hi - lo, 1);
         if mag >= f64_pow2(mid) {
@@ -54,15 +80,15 @@ f64_to_bits(value: f64) -> int {
         };
       }.lo;
       // Extract 52 fraction bits (handling subnormals where `e < -1022`).
-      is_sub = e < -1022;
-      exp_field = if is_sub then 0 else e + 1023;
-      start_p = if is_sub then -1023 else e - 1;
+      is_sub = e < F64_MIN_NORMAL_EXP;
+      exp_field = if is_sub then 0 else e + F64_EXP_BIAS;
+      start_p = if is_sub then F64_MIN_NORMAL_EXP - 1 else e - 1;
       rem0 = if is_sub then mag else mag - f64_pow2(e);
       frac = loop k {
         initial rem = rem0;
         initial p = start_p;
         initial .bits = 0;
-        while k < 52;
+        while k < F64_FRAC_BITS;
         step = f64_pow2(p);
         if rem >= step {
           rem' = rem - step;
@@ -72,8 +98,39 @@ f64_to_bits(value: f64) -> int {
         };
         p' = p - 1;
       }.bits;
-      bitOr(sign, bitOr(shl(exp_field, 52), frac))
+      bitOr(sign, bitOr(shl(exp_field, F64_FRAC_BITS), frac))
     }
+  }
+}
+
+/// Decodes an unsigned 64-bit IEEE-754 bit pattern into a native `f64` value (`f64::from_bits`).
+///
+/// Preserves `-0.0`, `+0.0`, `-Inf`, `+Inf`, canonical `NaN`, subnormals, and normal values exactly.
+///
+/// ## Params
+/// - [raw_bits]: Unsigned 64-bit IEEE-754 bit pattern.
+///
+/// ## Returns
+/// Exact IEEE-754 `f64` value.
+f64_from_bits(raw_bits: int) -> f64 {
+  bits = mask_u64(raw_bits);
+  is_neg = bitAnd(shr(bits, F64_SIGN_SHIFT), 1) != 0;
+  exp_field = bitAnd(shr(bits, F64_FRAC_BITS), F64_EXP_INF_NAN);
+  frac = bitAnd(bits, F64_FRAC_MASK);
+  if exp_field == F64_EXP_INF_NAN {
+    if frac != 0 { 0.0 / 0.0 } else if is_neg { -1.0 / 0.0 } else { 1.0 / 0.0 }
+  } else if exp_field == 0 && frac == 0 { if is_neg then -0.0 else 0.0 } else {
+    is_sub = exp_field == 0;
+    base_exp = if is_sub then F64_MIN_NORMAL_EXP else exp_field - F64_EXP_BIAS;
+    init_mag = if is_sub then 0.0 else f64_pow2(base_exp);
+    mag = loop k {
+      initial .acc = init_mag;
+      while k < F64_FRAC_BITS;
+      shift = F64_FRAC_BITS - 1 - k;
+      bit = if shift >= 0 then bitAnd(shr(frac, shift), 1) else 0;
+      acc' = if bit != 0 then acc + f64_pow2(base_exp - 1 - k) else acc;
+    }.acc;
+    if is_neg then -mag else mag
   }
 }
 

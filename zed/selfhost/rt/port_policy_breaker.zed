@@ -33,6 +33,33 @@ circuit_breaker_new(failure_threshold: int, open_duration_ns: int) -> CircuitBre
   #policyErr(#invalidConfig("circuit breaker threshold and open duration must be positive"))
 } else { CircuitBreaker(failure_threshold:, open_duration_ns:, state: #closed(0)) };
 
+/// Returns the current [BreakerState] of [cb].
+///
+/// ## Params
+/// - [cb]: Current circuit breaker state.
+///
+/// ## Returns
+/// Current [BreakerState].
+circuit_breaker_state(cb: CircuitBreaker) -> BreakerState = cb.state;
+
+/// Returns the configured failure threshold of [cb].
+///
+/// ## Params
+/// - [cb]: Current circuit breaker state.
+///
+/// ## Returns
+/// Positive consecutive-failure threshold.
+circuit_breaker_failure_threshold(cb: CircuitBreaker) -> int = cb.failure_threshold;
+
+/// Returns the configured open cooldown duration in nanoseconds of [cb].
+///
+/// ## Params
+/// - [cb]: Current circuit breaker state.
+///
+/// ## Returns
+/// Positive open cooldown duration in nanoseconds.
+circuit_breaker_open_duration_ns(cb: CircuitBreaker) -> int = cb.open_duration_ns;
+
 /// Checks whether a request is permitted at monotonic timestamp [now_ns].
 ///
 /// Transitions `Open -> HalfOpen` once `open_duration_ns` has elapsed, admitting one probe while rejecting

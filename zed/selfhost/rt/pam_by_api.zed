@@ -2,11 +2,188 @@
 
 import rt.pam.{PamTree};
 
+import rt.pam_balance.{wb_balance_owned};
+
+import rt.pam_monoid.{PamMonoid};
+
 import rt.pam_mutate.{insert_owned};
 
-import rt.pam_node_budget.{OptBudget, PamArena};
+import rt.pam_node.{alloc_node, node_ref, node_size, release_opt, retain_live_opt};
 
-import rt.pam_types.{PamError, PamOrdFn, PamVal};
+import rt.pam_node_budget.{OptBudget, PamArena, opt_node_is_none, opt_node_none};
+
+import rt.pam_types.{PamError, PamOrdFn, PamVal, wb_delta};
+
+/// Joins two WB(3, 2) subtrees [left] and [right] around pivot `(key, val)` in $O(|\log|L| - \log|R|| + 1)$.
+local join_nodes(
+  arena: PamArena,
+  m: PamMonoid,
+  left: int,
+  key: PamVal,
+  val: PamVal,
+  right: int,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, int | PamError) {
+  lw = node_size(arena, left) + 1;
+  rw = node_size(arena, right) + 1;
+  if lw > wb_delta() * rw && !opt_node_is_none(left) {
+    ln = node_ref(arena, left);
+    a1 = retain_live_opt(arena, ln.left);
+    a2 = retain_live_opt(a1, ln.right);
+    a3 = release_opt(a2, left);
+    (a4, b4, nr) = join_nodes(a3, m, ln.right, key, val, right, budget);
+    match nr {
+      #pamErr(e) -> (release_opt(a4, ln.left), b4, #pamErr(e)),
+      r_ptr -> {
+        (a5, b5, root_res) = alloc_node(a4, m, ln.key, ln.val, ln.left, r_ptr, b4);
+        match root_res {
+          #pamErr(e) -> (release_opt(release_opt(a5, ln.left), r_ptr), b5, #pamErr(e)),
+          ptr -> wb_balance_owned(a5, m, ptr, b5),
+        }
+      },
+    }
+  } else if rw > wb_delta() * lw && !opt_node_is_none(right) {
+    rn = node_ref(arena, right);
+    a1 = retain_live_opt(arena, rn.left);
+    a2 = retain_live_opt(a1, rn.right);
+    a3 = release_opt(a2, right);
+    (a4, b4, nl) = join_nodes(a3, m, left, key, val, rn.left, budget);
+    match nl {
+      #pamErr(e) -> (release_opt(a4, rn.right), b4, #pamErr(e)),
+      l_ptr -> {
+        (a5, b5, root_res) = alloc_node(a4, m, rn.key, rn.val, l_ptr, rn.right, b4);
+        match root_res {
+          #pamErr(e) -> (release_opt(release_opt(a5, l_ptr), rn.right), b5, #pamErr(e)),
+          ptr -> wb_balance_owned(a5, m, ptr, b5),
+        }
+      },
+    }
+  } else {
+    (a1, b1, root_res) = alloc_node(arena, m, key, val, left, right, budget);
+    match root_res {
+      #pamErr(e) -> (release_opt(release_opt(a1, left), right), b1, #pamErr(e)),
+      ptr -> (a1, b1, ptr),
+    }
+  }
+}
+
+/// Extracts and removes the maximum `(key, val)` entry from non-empty subtree [ptr].
+local split_last_node(arena: PamArena, m: PamMonoid, ptr: int, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  (int, PamVal, PamVal) | PamError,
+) {
+  n = node_ref(arena, ptr);
+  if opt_node_is_none(n.right) {
+    a1 = retain_live_opt(arena, n.left);
+    a2 = release_opt(a1, ptr);
+    (a2, budget, (n.left, n.key, n.val))
+  } else {
+    a1 = retain_live_opt(arena, n.left);
+    a2 = retain_live_opt(a1, n.right);
+    a3 = release_opt(a2, ptr);
+    (a4, b4, res) = split_last_node(a3, m, n.right, budget);
+    match res {
+      #pamErr(e) -> (release_opt(a4, n.left), b4, #pamErr(e)),
+      (r_rest, mk, mv) -> {
+        (a5, b5, j_res) = join_nodes(a4, m, n.left, n.key, n.val, r_rest, b4);
+        match j_res { #pamErr(e) -> (a5, b5, #pamErr(e)), j_ptr -> (a5, b5, (j_ptr, mk, mv)) }
+      },
+    }
+  }
+}
+
+/// Joins two disjoint subtrees [left] and [right] (`max(left) < min(right)`) without an explicit pivot.
+local join2_nodes(arena: PamArena, m: PamMonoid, left: int, right: int, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  int | PamError,
+) {
+  if opt_node_is_none(left) { (arena, budget, right) } else if opt_node_is_none(right) {
+    (arena, budget, left)
+  } else {
+    (a1, b1, split_res) = split_last_node(arena, m, left, budget);
+    match split_res {
+      #pamErr(e) -> (release_opt(a1, right), b1, #pamErr(e)),
+      (l_rest, mk, mv) -> join_nodes(a1, m, l_rest, mk, mv, right, b1),
+    }
+  }
+}
+
+/// Splits subtree [ptr] by [key] under [ord] into `(less, Option<val>, greater)`.
+local split_node_by(
+  arena: PamArena,
+  m: PamMonoid,
+  ptr: int,
+  ord: PamOrdFn,
+  key: PamVal,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, (int, PamVal | #none, int) | PamError) {
+  if opt_node_is_none(ptr) { (arena, budget, (opt_node_none(), #none, opt_node_none())) } else {
+    n = node_ref(arena, ptr);
+    match ord(key, n.key) {
+      #pamErr(e) -> (release_opt(arena, ptr), budget, #pamErr(e)),
+      #eq -> {
+        a1 = retain_live_opt(arena, n.left);
+        a2 = retain_live_opt(a1, n.right);
+        a3 = release_opt(a2, ptr);
+        (a3, budget, (n.left, n.val, n.right))
+      },
+      #lt -> {
+        a1 = retain_live_opt(arena, n.left);
+        a2 = retain_live_opt(a1, n.right);
+        a3 = release_opt(a2, ptr);
+        (a4, b4, res) = split_node_by(a3, m, n.left, ord, key, budget);
+        match res {
+          #pamErr(e) -> (release_opt(a4, n.right), b4, #pamErr(e)),
+          (ll, found, lr) -> {
+            (a5, b5, r_res) = join_nodes(a4, m, lr, n.key, n.val, n.right, b4);
+            match r_res {
+              #pamErr(e) -> (release_opt(a5, ll), b5, #pamErr(e)),
+              r_new -> (a5, b5, (ll, found, r_new)),
+            }
+          },
+        }
+      },
+      #gt -> {
+        a1 = retain_live_opt(arena, n.left);
+        a2 = retain_live_opt(a1, n.right);
+        a3 = release_opt(a2, ptr);
+        (a4, b4, res) = split_node_by(a3, m, n.right, ord, key, budget);
+        match res {
+          #pamErr(e) -> (release_opt(a4, n.left), b4, #pamErr(e)),
+          (rl, found, rr) -> {
+            (a5, b5, l_res) = join_nodes(a4, m, n.left, n.key, n.val, rl, b4);
+            match l_res {
+              #pamErr(e) -> (release_opt(a5, rr), b5, #pamErr(e)),
+              l_new -> (a5, b5, (l_new, found, rr)),
+            }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Returns the maximum key in non-empty subtree [ptr].
+local rightmost_key(arena: PamArena, ptr: int) -> PamVal {
+  p = loop {
+    initial .cur = ptr;
+    while !opt_node_is_none(node_ref(arena, cur).right);
+    cur' = node_ref(arena, cur).right;
+  }.cur;
+  node_ref(arena, p).key
+}
+
+/// Returns the minimum key in non-empty subtree [ptr].
+local leftmost_key(arena: PamArena, ptr: int) -> PamVal {
+  p = loop {
+    initial .cur = ptr;
+    while !opt_node_is_none(node_ref(arena, cur).left);
+    cur' = node_ref(arena, cur).left;
+  }.cur;
+  node_ref(arena, p).key
+}
 
 /// Budget-tracked `insert_by` reusing uniquely owned (`rc == 1`) nodes in place.
 ///
@@ -30,4 +207,159 @@ pam_tree_insert_by_budgeted(
 ) -> (PamArena, OptBudget, PamTree | PamError) {
   (a1, b1, res) = insert_owned(arena, tree.monoid, tree.root, ord, key, val, budget);
   match res { #pamErr(e) -> (a1, b1, #pamErr(e)), ptr -> (a1, b1, PamTree(root: ptr, monoid: tree.monoid)) }
+}
+
+/// Budget-tracked `join_by(left, key, val, right)` validating strict key separation under [ord].
+pam_tree_join_by_budgeted(
+  arena: PamArena,
+  left: PamTree,
+  ord: PamOrdFn,
+  key: PamVal,
+  val: PamVal,
+  right: PamTree,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, PamTree | PamError) {
+  l_ok = if opt_node_is_none(left.root) { #ok } else {
+    match ord(rightmost_key(arena, left.root), key) {
+      #lt -> #ok,
+      #pamErr(e) -> #pamErr(e),
+      _ -> #pamErr(#unsortedInput),
+    }
+  };
+  match l_ok {
+    #pamErr(e) -> (release_opt(release_opt(arena, left.root), right.root), budget, #pamErr(e)),
+    #ok -> {
+      r_ok = if opt_node_is_none(right.root) { #ok } else {
+        match ord(key, leftmost_key(arena, right.root)) {
+          #lt -> #ok,
+          #pamErr(e) -> #pamErr(e),
+          _ -> #pamErr(#unsortedInput),
+        }
+      };
+      match r_ok {
+        #pamErr(e) -> (release_opt(release_opt(arena, left.root), right.root), budget, #pamErr(e)),
+        #ok -> {
+          (a1, b1, res) = join_nodes(arena, left.monoid, left.root, key, val, right.root, budget);
+          match res {
+            #pamErr(e) -> (a1, b1, #pamErr(e)),
+            ptr -> (a1, b1, PamTree(root: ptr, monoid: left.monoid)),
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Budget-tracked `join2_by(left, right)` validating `max(left) < min(right)` under [ord].
+pam_tree_join2_by_budgeted(
+  arena: PamArena,
+  left: PamTree,
+  ord: PamOrdFn,
+  right: PamTree,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, PamTree | PamError) {
+  sep_ok = if opt_node_is_none(left.root) || opt_node_is_none(right.root) { #ok } else {
+    match ord(rightmost_key(arena, left.root), leftmost_key(arena, right.root)) {
+      #lt -> #ok,
+      #pamErr(e) -> #pamErr(e),
+      _ -> #pamErr(#unsortedInput),
+    }
+  };
+  match sep_ok {
+    #pamErr(e) -> (release_opt(release_opt(arena, left.root), right.root), budget, #pamErr(e)),
+    #ok -> {
+      (a1, b1, res) = join2_nodes(arena, left.monoid, left.root, right.root, budget);
+      match res {
+        #pamErr(e) -> (a1, b1, #pamErr(e)),
+        ptr -> (a1, b1, PamTree(root: ptr, monoid: left.monoid)),
+      }
+    },
+  }
+}
+
+/// Budget-tracked `split_by(tree, key)` returning `(less, found_val, greater)` under [ord].
+pam_tree_split_by_budgeted(arena: PamArena, tree: PamTree, ord: PamOrdFn, key: PamVal, budget: OptBudget) -> (
+  PamArena,
+  OptBudget,
+  (PamTree, PamVal | #none, PamTree) | PamError,
+) {
+  (a1, b1, res) = split_node_by(arena, tree.monoid, tree.root, ord, key, budget);
+  match res {
+    #pamErr(e) -> (a1, b1, #pamErr(e)),
+    (lp, found, rp) -> (
+      a1,
+      b1,
+      (PamTree(root: lp, monoid: tree.monoid), found, PamTree(root: rp, monoid: tree.monoid)),
+    ),
+  }
+}
+
+/// Budget-tracked `remove_by(tree, key)` returning `(updated_tree, removed_val)` under [ord].
+pam_tree_remove_by_budgeted(
+  arena: PamArena,
+  tree: PamTree,
+  ord: PamOrdFn,
+  key: PamVal,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, (PamTree, PamVal | #none) | PamError) {
+  (a1, b1, sres) = split_node_by(arena, tree.monoid, tree.root, ord, key, budget);
+  match sres {
+    #pamErr(e) -> (a1, b1, #pamErr(e)),
+    (lp, found, rp) -> {
+      (a2, b2, jres) = join2_nodes(a1, tree.monoid, lp, rp, b1);
+      match jres {
+        #pamErr(e) -> (a2, b2, #pamErr(e)),
+        ptr -> (a2, b2, (PamTree(root: ptr, monoid: tree.monoid), found)),
+      }
+    },
+  }
+}
+
+/// Budget-tracked `range_by(tree, lo, hi)` extracting inclusive `[lo, hi]` slice without consuming [tree].
+pam_tree_range_by_budgeted(
+  arena: PamArena,
+  tree: PamTree,
+  ord: PamOrdFn,
+  lo: PamVal,
+  hi: PamVal,
+  budget: OptBudget,
+) -> (PamArena, OptBudget, PamTree | PamError) {
+  match ord(lo, hi) {
+    #pamErr(e) -> (arena, budget, #pamErr(e)),
+    #gt -> (arena, budget, PamTree(root: opt_node_none(), monoid: tree.monoid)),
+    _ -> {
+      a0 = retain_live_opt(arena, tree.root);
+      (a1, b1, s1) = split_node_by(a0, tree.monoid, tree.root, ord, lo, budget);
+      match s1 {
+        #pamErr(e) -> (a1, b1, #pamErr(e)),
+        (l_drop, lo_val, ge_lo) -> {
+          a2 = release_opt(a1, l_drop);
+          (a3, b3, s2) = split_node_by(a2, tree.monoid, ge_lo, ord, hi, b1);
+          match s2 {
+            #pamErr(e) -> (a3, b3, #pamErr(e)),
+            (mid, hi_val, r_drop) -> {
+              a4 = release_opt(a3, r_drop);
+              (a5, b5, r1) = match lo_val {
+                #none -> (a4, b3, mid),
+                v -> insert_owned(a4, tree.monoid, mid, ord, lo, v, b3),
+              };
+              match r1 {
+                #pamErr(e) -> (a5, b5, #pamErr(e)),
+                p1 -> {
+                  (a6, b6, r2) = match hi_val {
+                    #none -> (a5, b5, p1),
+                    v -> insert_owned(a5, tree.monoid, p1, ord, hi, v, b5),
+                  };
+                  match r2 {
+                    #pamErr(e) -> (a6, b6, #pamErr(e)),
+                    p2 -> (a6, b6, PamTree(root: p2, monoid: tree.monoid)),
+                  }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
 }

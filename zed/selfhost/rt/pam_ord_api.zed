@@ -1,8 +1,15 @@
 //! Mirrors: crates/zed-rt/src/pam.rs
 
-import rt.pam.{PamTree, pam_tree_lookup_by};
+import rt.pam.{PamTree, pam_tree_check_invariants_by, pam_tree_lookup_by, pam_tree_rank_by};
 
-import rt.pam_by_api.{pam_tree_insert_by_budgeted};
+import rt.pam_by_api.{
+  pam_tree_insert_by_budgeted,
+  pam_tree_join2_by_budgeted,
+  pam_tree_join_by_budgeted,
+  pam_tree_range_by_budgeted,
+  pam_tree_remove_by_budgeted,
+  pam_tree_split_by_budgeted,
+};
 
 import rt.pam_node_budget.{PamArena};
 
@@ -27,6 +34,39 @@ pam_tree_lookup(arena: PamArena, tree: PamTree, key: PamVal) -> PamVal | #none =
   res -> res,
 };
 
+/// Returns the number of entries in [tree] with keys strictly less than [key] under [pam_std_ord].
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [tree]: Tree handle.
+/// - [key]: Target key.
+///
+/// ## Returns
+/// Exact rank count.
+pam_tree_rank(arena: PamArena, tree: PamTree, key: PamVal) -> int = match pam_tree_rank_by(
+  arena,
+  tree,
+  pam_std_ord(),
+  key,
+) {
+  #pamErr(_) -> 0,
+  n -> n,
+};
+
+/// Verifies WB(3, 2) balance, exact subtree sizes, and strict BST key order under [pam_std_ord].
+///
+/// ## Params
+/// - [arena]: PAM arena.
+/// - [tree]: Tree handle.
+///
+/// ## Returns
+/// `#ok` or diagnostic reason string.
+pam_tree_check_invariants(arena: PamArena, tree: PamTree) -> #ok | Utf8String = pam_tree_check_invariants_by(
+  arena,
+  tree,
+  pam_std_ord(),
+);
+
 /// Budget-tracked `insert` under [pam_std_ord].
 ///
 /// ## Params
@@ -44,6 +84,64 @@ pam_tree_insert_budgeted(arena: PamArena, tree: PamTree, key: PamVal, val: PamVa
   PamTree | PamError,
 ) {
   (a1, b1, res) = pam_tree_insert_by_budgeted(arena, tree, pam_std_ord(), key, val, budget);
+  b_out = match b1 { #none -> budget, b -> b };
+  (a1, b_out, res)
+}
+
+/// Budget-tracked `join(left, key, val, right)` under [pam_std_ord].
+pam_tree_join_budgeted(
+  arena: PamArena,
+  left: PamTree,
+  key: PamVal,
+  val: PamVal,
+  right: PamTree,
+  budget: PamBudget,
+) -> (PamArena, PamBudget, PamTree | PamError) {
+  (a1, b1, res) = pam_tree_join_by_budgeted(arena, left, pam_std_ord(), key, val, right, budget);
+  b_out = match b1 { #none -> budget, b -> b };
+  (a1, b_out, res)
+}
+
+/// Budget-tracked `join2(left, right)` under [pam_std_ord].
+pam_tree_join2_budgeted(arena: PamArena, left: PamTree, right: PamTree, budget: PamBudget) -> (
+  PamArena,
+  PamBudget,
+  PamTree | PamError,
+) {
+  (a1, b1, res) = pam_tree_join2_by_budgeted(arena, left, pam_std_ord(), right, budget);
+  b_out = match b1 { #none -> budget, b -> b };
+  (a1, b_out, res)
+}
+
+/// Budget-tracked `split(tree, key)` under [pam_std_ord].
+pam_tree_split_budgeted(arena: PamArena, tree: PamTree, key: PamVal, budget: PamBudget) -> (
+  PamArena,
+  PamBudget,
+  (PamTree, PamVal | #none, PamTree) | PamError,
+) {
+  (a1, b1, res) = pam_tree_split_by_budgeted(arena, tree, pam_std_ord(), key, budget);
+  b_out = match b1 { #none -> budget, b -> b };
+  (a1, b_out, res)
+}
+
+/// Budget-tracked `remove(tree, key)` under [pam_std_ord].
+pam_tree_remove_budgeted(arena: PamArena, tree: PamTree, key: PamVal, budget: PamBudget) -> (
+  PamArena,
+  PamBudget,
+  (PamTree, PamVal | #none) | PamError,
+) {
+  (a1, b1, res) = pam_tree_remove_by_budgeted(arena, tree, pam_std_ord(), key, budget);
+  b_out = match b1 { #none -> budget, b -> b };
+  (a1, b_out, res)
+}
+
+/// Budget-tracked `range(tree, lo, hi)` under [pam_std_ord].
+pam_tree_range_budgeted(arena: PamArena, tree: PamTree, lo: PamVal, hi: PamVal, budget: PamBudget) -> (
+  PamArena,
+  PamBudget,
+  PamTree | PamError,
+) {
+  (a1, b1, res) = pam_tree_range_by_budgeted(arena, tree, pam_std_ord(), lo, hi, budget);
   b_out = match b1 { #none -> budget, b -> b };
   (a1, b_out, res)
 }
