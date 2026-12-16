@@ -149,12 +149,35 @@ fn run_highlight_gfm_writes_checks_and_skips_prompt_and_skill_files() {
             .contains("```zed")
     );
 
-    // Check mode passes cleanly after conversion, and explicit target path works.
+    // Check mode passes cleanly after conversion, and explicit relative/absolute paths work.
     let ok = run_highlight_gfm(&tmp, &[], true).unwrap();
     assert_eq!(ok.files_changed, 0);
     let explicit =
         run_highlight_gfm(&tmp, &[std::path::PathBuf::from("docs/guide.md")], true).unwrap();
     assert_eq!(explicit.files_scanned, 1);
+    let abs_doc = tmp.join("docs/guide.md");
+    let abs_ok = run_highlight_gfm(&tmp, std::slice::from_ref(&abs_doc), true).unwrap();
+    assert_eq!(abs_ok.files_scanned, 1);
+
+    // Walking a directory containing `build/` skips `build/`; symlinks and missing paths are handled cleanly.
+    std::fs::create_dir_all(tmp.join("docs/build")).unwrap();
+    std::fs::write(tmp.join("docs/build/skip.md"), "```zed\n1\n```\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(tmp.join("README.md"), tmp.join("docs/link.md")).unwrap();
+    let walked = run_highlight_gfm(&tmp, &[std::path::PathBuf::from("docs")], true).unwrap();
+    assert_eq!(walked.files_scanned, 1);
+
+    // Root without `design/` exercises missing default dir skip; missing explicit path fails closed; invalid UTF-8 fails closed.
+    let minimal = tmp.join("minimal");
+    std::fs::create_dir_all(&minimal).unwrap();
+    let empty_ok = run_highlight_gfm(&minimal, &[], true).unwrap();
+    assert_eq!(empty_ok.files_scanned, 0);
+    assert!(
+        run_highlight_gfm(&tmp, &[std::path::PathBuf::from("does_not_exist.md")], true).is_err()
+    );
+    let bad_utf8 = tmp.join("bad_utf8.md");
+    std::fs::write(&bad_utf8, [0xffu8, 0xfe, 0xfd]).unwrap();
+    assert!(run_highlight_gfm(&tmp, &[bad_utf8], true).is_err());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

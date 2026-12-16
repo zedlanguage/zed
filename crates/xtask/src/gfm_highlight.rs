@@ -349,9 +349,15 @@ fn should_skip_path(path: &Path) -> bool {
         || s.starts_with("crates/zed-driver/src/skills/")
 }
 
+fn io_err(action: &str, path: &Path, err: std::io::Error) -> String {
+    format!("failed {action} {}: {err}", path.display())
+}
+
 fn collect_md_targets(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("failed reading metadata for {}: {e}", path.display()))?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => return Err(io_err("reading metadata for", path, e)),
+    };
     if meta.file_type().is_symlink() {
         return Ok(());
     }
@@ -364,11 +370,11 @@ fn collect_md_targets(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String>
     if !meta.is_dir() {
         return Ok(());
     }
-    let mut entries: Vec<PathBuf> = fs::read_dir(path)
-        .map_err(|e| format!("failed reading {}: {e}", path.display()))?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .collect();
+    let dir_iter = match fs::read_dir(path) {
+        Ok(it) => it,
+        Err(e) => return Err(io_err("reading", path, e)),
+    };
+    let mut entries: Vec<PathBuf> = dir_iter.filter_map(Result::ok).map(|e| e.path()).collect();
     entries.sort();
     for entry in entries {
         let name = entry.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -412,17 +418,18 @@ pub(crate) fn run_highlight_gfm(
     let (mut changed, mut blocks) = (0usize, 0usize);
     let mut dirty = Vec::new();
     for file in &files {
-        let src = fs::read_to_string(file)
-            .map_err(|e| format!("failed reading {}: {e}", file.display()))?;
+        let src = match fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(e) => return Err(io_err("reading", file, e)),
+        };
         let (converted, count) = convert_markdown_zed_blocks(&src);
         if count > 0 && converted != src {
             changed += 1;
             blocks += count;
             if check_only {
                 dirty.push(file.display().to_string());
-            } else {
-                fs::write(file, converted)
-                    .map_err(|e| format!("failed writing {}: {e}", file.display()))?;
+            } else if let Err(e) = fs::write(file, converted) {
+                return Err(io_err("writing", file, e));
             }
         }
     }
