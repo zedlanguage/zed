@@ -43,7 +43,7 @@ import domains.units.ext_num.{rem_euclid};
 /// - [active_mod]: Shared positive congruence modulus of active non-singleton pieces.
 /// - `by_res`: Partial map `residue -> piece_idx` for active non-singleton pieces.
 /// - [by_res_count]: Exact number of currently live entries in `by_res`.
-/// - [res_keys]: Inserted residue keys (filtered by live lookup in [min_residue_piece]).
+/// - [res_keys]: Inserted residue keys (filtered by live lookup in `min_residue_piece`).
 /// - `singletons`: Partial map `value -> piece_idx` for active singleton image pieces.
 struct SweepState {
   heap: [BoundHeapEntry],

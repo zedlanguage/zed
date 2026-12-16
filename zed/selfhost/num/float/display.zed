@@ -302,7 +302,7 @@ local ieee_bits_to_string(bits: int, frac_bits: int[1..], exp_bits: int[1..]) ->
 /// Formats [x] as `impl fmt::Display for CanonF64` does.
 ///
 /// ## Params
-/// - [x]: Canonical [CanonF64].
+/// - [x]: Canonical `CanonF64`.
 ///
 /// ## Returns
 /// The shortest round-trip fixed-point decimal string, or `NaN`, `inf`, `-inf`, `-0`.
@@ -311,7 +311,7 @@ canon_f64_to_string(x: CanonF64) -> Utf8String = ieee_bits_to_string(x.bits, F64
 /// Formats [x] as `impl fmt::Display for CanonF32` does.
 ///
 /// ## Params
-/// - [x]: Canonical [CanonF32].
+/// - [x]: Canonical `CanonF32`.
 ///
 /// ## Returns
 /// The shortest `f32` round-trip fixed-point decimal string, or `NaN`, `inf`, `-inf`, `-0`.
@@ -320,7 +320,7 @@ canon_f32_to_string(x: CanonF32) -> Utf8String = ieee_bits_to_string(x.bits, F32
 /// Formats [x] as `impl fmt::Display for CanonF16` does: the `f32` widening printed as an `f32`.
 ///
 /// ## Params
-/// - [x]: Canonical [CanonF16].
+/// - [x]: Canonical `CanonF16`.
 ///
 /// ## Returns
 /// The shortest `f32` round-trip fixed-point decimal string of the widened value.
@@ -333,7 +333,7 @@ canon_f16_to_string(x: CanonF16) -> Utf8String = ieee_bits_to_string(
 /// Formats [x] as `impl fmt::Display for CanonBf16` does: the `f32` widening printed as an `f32`.
 ///
 /// ## Params
-/// - [x]: Canonical [CanonBf16].
+/// - [x]: Canonical `CanonBf16`.
 ///
 /// ## Returns
 /// The shortest `f32` round-trip fixed-point decimal string of the widened value.

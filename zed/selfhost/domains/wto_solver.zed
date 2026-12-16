@@ -28,19 +28,7 @@ import domains.wto_val.{
   wval_widen_with,
 };
 
-/// Enqueues [node] into [next_frontier] iff it lies inside component [comp_id] and has not yet been queued in
-/// narrowing round [round_id].
-///
-/// ## Params
-/// - [node]: Candidate vertex id.
-/// - [comp_id]: Active component generation stamp.
-/// - [round_id]: Active narrowing-round generation stamp.
-/// - [comp_stamp]: Per-vertex component stamp table.
-/// - [queued_stamp]: Per-vertex round stamp table.
-/// - [next_frontier]: Next narrowing frontier accumulator.
-///
-/// ## Returns
-/// Tuple `(updated_queued_stamp, updated_next_frontier)`.
+/// Enqueues [node] into [next_frontier] iff it belongs to [comp_id] and is not yet queued in [round_id].
 local enqueue_in_component(
   node: int,
   comp_id: int,
@@ -85,17 +73,6 @@ local struct WtoRunState {
 local struct NarrowEvalPass { upd_nodes: [int], upd_vals: [WtoVal], evals: int }
 
 /// Evaluates all vertices in [frontier] against the frozen start-of-round [states].
-///
-/// ## Params
-/// - [rev]: Reversed CFG `DiGraph` providing predecessor lists.
-/// - [frontier]: Active narrowing frontier vertices.
-/// - [states]: Snapshot of states at start of round.
-/// - [bot]: Bottom `WtoVal`.
-/// - [evals]: Current evaluation counter.
-/// - [transfer]: Node transfer function.
-///
-/// ## Returns
-/// [NarrowEvalPass] containing all pending synchronous updates.
 local narrow_eval_frontier(
   rev: DiGraph,
   frontier: [int],
@@ -253,30 +230,19 @@ local step_narrow_component(
   )
 }
 
-/// Parallel frame-stack state for iterative Bourdoncle WTO traversal.
-///
-/// Frame kind tags: `0` = `Seq(elem_idx)`, `1` = `AscendHead(comp_idx, revisits)`, `2` =
-/// `AscendAfterBody(comp_idx, revisits)`, `3` = `NarrowComponent(comp_idx)`.
-///
-/// ## Fields
-/// - [st]: Mutable solver [WtoRunState].
-/// - [fk]: Frame kind stack.
-/// - [fi]: Frame WTO element index stack.
-/// - [fr]: Frame component revisit-count stack.
-local struct WtoStack { st: WtoRunState, fk: [int], fi: [int], fr: [int] }
+/// Frame kind tags for iterative Bourdoncle WTO traversal.
+local type WtoFrameKind = #seq | #ascendHead | #ascendAfterBody | #narrowComp;
 
-/// Processes a `Seq(idx)` frame by scheduling the next sibling and either entering a sub-component or
-/// evaluating an acyclic vertex directly.
-///
-/// ## Params
-/// - [rev]: Reversed CFG `DiGraph`.
-/// - [wto]: Flat `WtoForest`.
-/// - [idx]: Current WTO element index.
-/// - [ws]: Active [WtoStack] after popping the current frame.
-/// - [transfer]: Node transfer function.
-///
-/// ## Returns
-/// Updated [WtoStack].
+/// Pops the top frame kind from [xs], returning `([], #seq)` when empty.
+local pop_fk(xs: [WtoFrameKind]) -> ([WtoFrameKind], WtoFrameKind) = match xs.pop() {
+  #empty -> ([], #seq),
+  p -> p,
+};
+
+/// Parallel frame-stack state for iterative Bourdoncle WTO traversal.
+local struct WtoStack { st: WtoRunState, fk: [WtoFrameKind], fi: [int], fr: [int] }
+
+/// Processes a `#seq` frame at [idx], scheduling the next sibling and entering or evaluating [idx].
 local step_wto_seq(
   rev: DiGraph,
   wto: WtoForest,
@@ -284,35 +250,25 @@ local step_wto_seq(
   ws: WtoStack,
   transfer: (int, [int], [WtoVal]) -> WtoVal,
 ) -> WtoStack = if idx < 0 { ws } else {
-  nxt = get_int(wto.elem_next, idx, -1);
-  fk1 = if nxt >= 0 then ws.fk.push(0) else ws.fk;
-  fi1 = if nxt >= 0 then ws.fi.push(nxt) else ws.fi;
-  fr1 = if nxt >= 0 then ws.fr.push(0) else ws.fr;
-  if get_bool(wto.elem_is_comp, idx, false) {
-    WtoStack(st: ws.st, fk: fk1.push(1), fi: fi1.push(idx), fr: fr1.push(0))
-  } else {
-    v = get_int(wto.elem_head, idx, 0);
-    next = transfer(v, digraph_succs(rev, v), ws.st.states);
-    st1 = ws.st with { states = set_wval(ws.st.states, v, next), evaluations = ws.st.evaluations + 1 };
-    WtoStack(st: st1, fk: fk1, fi: fi1, fr: fr1)
+  match ws {
+    WtoStack(st:, fk:, fi:, fr:) -> {
+      nxt = get_int(wto.elem_next, idx, -1);
+      fk1 = if nxt >= 0 then fk.push(#seq) else fk;
+      fi1 = if nxt >= 0 then fi.push(nxt) else fi;
+      fr1 = if nxt >= 0 then fr.push(0) else fr;
+      if get_bool(wto.elem_is_comp, idx, false) {
+        WtoStack(st:, fk: fk1.push(#ascendHead), fi: fi1.push(idx), fr: fr1.push(0))
+      } else {
+        v = get_int(wto.elem_head, idx, 0);
+        next = transfer(v, digraph_succs(rev, v), st.states);
+        st1 = st with { states = set_wval(st.states, v, next), evaluations = st.evaluations + 1 };
+        WtoStack(st: st1, fk: fk1, fi: fi1, fr: fr1)
+      }
+    },
   }
 };
 
-/// Processes an `AscendHead(idx, revisits)` frame: joins during initial entry and `widen_delay` revisits,
-/// applies landmark-guided widening afterward, and schedules Phase-2 narrowing when configured.
-///
-/// ## Params
-/// - [rev]: Reversed CFG `DiGraph`.
-/// - [wto]: Flat `WtoForest`.
-/// - [idx]: Component element index.
-/// - [revisits]: Number of prior visits to this component head.
-/// - [bot]: Bottom `WtoVal`.
-/// - [config]: Active `WtoConfig`.
-/// - [ws]: Active [WtoStack] after popping the current frame.
-/// - [transfer]: Node transfer function.
-///
-/// ## Returns
-/// Updated [WtoStack].
+/// Processes an `#ascendHead` frame for component [idx]: joins/widens and schedules narrowing when stable.
 local step_wto_ascend_head(
   rev: DiGraph,
   wto: WtoForest,
@@ -322,36 +278,38 @@ local step_wto_ascend_head(
   config: WtoConfig,
   ws: WtoStack,
   transfer: (int, [int], [WtoVal]) -> WtoVal,
-) -> WtoStack {
-  head = get_int(wto.elem_head, idx, 0);
-  next = transfer(head, digraph_succs(rev, head), ws.st.states);
-  old = get_wval(ws.st.states, head, bot);
-  if revisits > 0 && wval_is_leq(next, old) {
-    st1 = ws.st with { evaluations = ws.st.evaluations + 1 };
-    if config.narrowing {
-      WtoStack(st: st1, fk: ws.fk.push(3), fi: ws.fi.push(idx), fr: ws.fr.push(revisits))
-    } else { WtoStack(st: st1, fk: ws.fk, fi: ws.fi, fr: ws.fr) }
-  } else {
-    do_widen = revisits > config.widen_delay;
-    updated = if do_widen then wval_widen_with(old, next, config.landmarks) else wval_join(old, next);
-    add_w = if do_widen then 1 else 0;
-    st1 = ws.st with {
-      states = set_wval(ws.st.states, head, updated),
-      evaluations = ws.st.evaluations + 1,
-      widenings = ws.st.widenings + add_w,
-    };
-    body_hd = get_int(wto.child_head, idx, -1);
-    fk1 = ws.fk.push(2);
-    fi1 = ws.fi.push(idx);
-    fr1 = ws.fr.push(revisits + 1);
-    WtoStack(
-      st: st1,
-      fk: if body_hd >= 0 then fk1.push(0) else fk1,
-      fi: if body_hd >= 0 then fi1.push(body_hd) else fi1,
-      fr: if body_hd >= 0 then fr1.push(0) else fr1,
-    )
-  }
-}
+) -> WtoStack = match ws {
+  WtoStack(st:, fk:, fi:, fr:) -> {
+    head = get_int(wto.elem_head, idx, 0);
+    next = transfer(head, digraph_succs(rev, head), st.states);
+    old = get_wval(st.states, head, bot);
+    if revisits > 0 && wval_is_leq(next, old) {
+      st1 = st with { evaluations = st.evaluations + 1 };
+      if config.narrowing {
+        WtoStack(st: st1, fk: fk.push(#narrowComp), fi: fi.push(idx), fr: fr.push(revisits))
+      } else { WtoStack(st: st1, fk:, fi:, fr:) }
+    } else {
+      do_widen = revisits > config.widen_delay;
+      updated = if do_widen then wval_widen_with(old, next, config.landmarks) else wval_join(old, next);
+      add_w = if do_widen then 1 else 0;
+      st1 = st with {
+        states = set_wval(st.states, head, updated),
+        evaluations = st.evaluations + 1,
+        widenings = st.widenings + add_w,
+      };
+      body_hd = get_int(wto.child_head, idx, -1);
+      fk1 = fk.push(#ascendAfterBody);
+      fi1 = fi.push(idx);
+      fr1 = fr.push(revisits + 1);
+      WtoStack(
+        st: st1,
+        fk: if body_hd >= 0 then fk1.push(#seq) else fk1,
+        fi: if body_hd >= 0 then fi1.push(body_hd) else fi1,
+        fr: if body_hd >= 0 then fr1.push(0) else fr1,
+      )
+    }
+  },
+};
 
 /// Core iterative Bourdoncle WTO two-phase solver over an explicit heap frame stack with [config].
 ///
@@ -383,28 +341,47 @@ run_wto_vals_cfg(
     widenings: 0,
     narrowings: 0,
   );
+  init_fk: [WtoFrameKind] = if wto.root_head >= 0 then [#seq] else [];
   init_ws = WtoStack(
     st: init_st,
-    fk: if wto.root_head >= 0 then [0] else [],
+    fk: init_fk,
     fi: if wto.root_head >= 0 then [wto.root_head] else [],
     fr: if wto.root_head >= 0 then [0] else [],
   );
   fin = loop {
     initial .ws = init_ws;
     while ws.fk.len > 0;
-    (fk0, kind) = pop_int(ws.fk);
-    (fi0, idx) = pop_int(ws.fi);
-    (fr0, rev_cnt) = pop_int(ws.fr);
-    popped = WtoStack(st: ws.st, fk: fk0, fi: fi0, fr: fr0);
-    if kind == 0 {
-      ws' = step_wto_seq(rev, wto, idx, popped, transfer);
-    } else if kind == 1 {
-      ws' = step_wto_ascend_head(rev, wto, idx, rev_cnt, bot, config, popped, transfer);
-    } else if kind == 2 {
-      ws' = WtoStack(st: popped.st, fk: fk0.push(1), fi: fi0.push(idx), fr: fr0.push(rev_cnt));
-    } else {
-      st1 = step_narrow_component(g, rev, wto, idx, bot, popped.st, transfer);
-      ws' = WtoStack(st: st1, fk: popped.fk, fi: popped.fi, fr: popped.fr);
+    ws' = match ws {
+      WtoStack(st:, fk:, fi:, fr:) -> {
+        (fk0, kind) = pop_fk(fk);
+        (fi0, idx) = pop_int(fi);
+        (fr0, rev_cnt) = pop_int(fr);
+        match kind {
+          #seq -> step_wto_seq(rev, wto, idx, WtoStack(st:, fk: fk0, fi: fi0, fr: fr0), transfer),
+          #ascendHead -> step_wto_ascend_head(
+            rev,
+            wto,
+            idx,
+            rev_cnt,
+            bot,
+            config,
+            WtoStack(st:, fk: fk0, fi: fi0, fr: fr0),
+            transfer,
+          ),
+          #ascendAfterBody -> WtoStack(
+            st:,
+            fk: fk0.push(#ascendHead),
+            fi: fi0.push(idx),
+            fr: fr0.push(rev_cnt),
+          ),
+          #narrowComp -> WtoStack(
+            st: step_narrow_component(g, rev, wto, idx, bot, st, transfer),
+            fk: fk0,
+            fi: fi0,
+            fr: fr0,
+          ),
+        }
+      },
     };
   }.ws.st;
   WtoSolveReport(

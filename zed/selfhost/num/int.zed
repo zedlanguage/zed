@@ -317,7 +317,7 @@ int_abs(x: Int) -> Int = match x.repr {
 /// - [b]: Right integer operand.
 ///
 /// ## Returns
-/// Mathematical [Ord] (`#lt`, `#eq`, or `#gt`).
+/// Mathematical `Ord` (`#lt`, `#eq`, or `#gt`).
 int_cmp(a: Int, b: Int) -> Ord = match a.repr {
   #small(sa) -> match b.repr { #small(sb) -> ord_cmp_int(sa, sb), #big(neg, _) -> if neg then #gt else #lt },
   #big(na, la) -> match b.repr {

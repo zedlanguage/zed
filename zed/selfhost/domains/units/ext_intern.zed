@@ -74,15 +74,19 @@ interner_new() -> StringInterner = StringInterner(strings: [], lookup: Map());
 ///
 /// ## Returns
 /// Pair `(next_interner, sym_id)` with `O(1)` amortized lookup.
-interner_intern(it: StringInterner, s: Utf8String) -> (StringInterner, SymId) = match it.lookup.get(s) {
-  #notFound -> {
-    // Assign the next dense sequential index and update both tables.
-    id = it.strings.len();
-    next = it with { strings = it.strings.push(s), lookup = it.lookup.set(s, id) };
-    (next, SymId(raw: id))
-  },
-  raw -> (it, SymId(raw:)),
-};
+interner_intern(it: StringInterner, s: Utf8String) -> (StringInterner, SymId) {
+  strings = it.strings;
+  lookup = it.lookup;
+  match lookup.get(s) {
+    #notFound -> {
+      // Assign the next dense sequential index and update both tables at `RC=1`.
+      id = strings.len();
+      next = StringInterner(strings: strings.push(s), lookup: lookup.set(s, id));
+      (next, SymId(raw: id))
+    },
+    raw -> (StringInterner(strings:, lookup:), SymId(raw:)),
+  }
+}
 
 /// Looks up [s] in [it] without mutating the interner.
 ///
@@ -166,16 +170,18 @@ uf_find_readonly(uf: UnionFind, x: int) -> int = loop {
 /// Pair `(compressed_uf, root)`.
 uf_find(uf: UnionFind, x: int) -> (UnionFind, int) {
   root = uf_find_readonly(uf, x);
-  // Walk from `x` to `root`, pointing every visited node directly to `root`.
+  parent0 = uf.parent;
+  rank0 = uf.rank;
+  // Walk from `x` to `root`, pointing every visited node directly to `root` at `RC=1`.
   next_parent = loop {
     initial cur = x;
-    initial .p = uf.parent;
+    initial .p = parent0;
     while cur != root;
     nxt = p[cur] else #outOfBounds -> root;
     p' = p.set(cur, root) else #outOfBounds -> [];
     cur' = nxt;
   }.p;
-  (uf with { parent = next_parent }, root)
+  (UnionFind(parent: next_parent, rank: rank0), root)
 }
 
 /// Unions the equivalence classes containing [a] and [b] by rank.
@@ -191,17 +197,19 @@ uf_union(uf: UnionFind, a: int, b: int) -> (UnionFind, bool) {
   (uf1, ra) = uf_find(uf, a);
   (uf2, rb) = uf_find(uf1, b);
   if ra == rb { (uf2, false) } else {
-    rank_a = uf2.rank[ra] else #outOfBounds -> 0;
-    rank_b = uf2.rank[rb] else #outOfBounds -> 0;
+    parent2 = uf2.parent;
+    rank2 = uf2.rank;
+    rank_a = rank2[ra] else #outOfBounds -> 0;
+    rank_b = rank2[rb] else #outOfBounds -> 0;
     if rank_a < rank_b {
-      p2 = uf2.parent.set(ra, rb) else #outOfBounds -> [];
-      (uf2 with { parent = p2 }, true)
+      p2 = parent2.set(ra, rb) else #outOfBounds -> [];
+      (UnionFind(parent: p2, rank: rank2), true)
     } else if rank_a > rank_b {
-      p2 = uf2.parent.set(rb, ra) else #outOfBounds -> [];
-      (uf2 with { parent = p2 }, true)
+      p2 = parent2.set(rb, ra) else #outOfBounds -> [];
+      (UnionFind(parent: p2, rank: rank2), true)
     } else {
-      p2 = uf2.parent.set(rb, ra) else #outOfBounds -> [];
-      r2 = uf2.rank.set(ra, rank_a + 1) else #outOfBounds -> [];
+      p2 = parent2.set(rb, ra) else #outOfBounds -> [];
+      r2 = rank2.set(ra, rank_a + 1) else #outOfBounds -> [];
       (UnionFind(parent: p2, rank: r2), true)
     }
   }
@@ -375,6 +383,9 @@ f32_from_bits(bits: int) -> CanonF32 {
   if f32_is_nan(raw) then f32_canon_nan() else raw
 }
 
+/// Bitmask stripping the sign bit of an IEEE 754 `f32` (`0x7FFF_FFFF`).
+local F32_MAG_MASK = 2147483647;
+
 /// IEEE 754 partial comparison matching Rust `f32::partial_cmp` (`-0.0 == +0.0`, NaN -> `#none`).
 ///
 /// ## Params
@@ -389,8 +400,8 @@ f32_partial_cmp(a: CanonF32, b: CanonF32) -> Ordering | #none = if f32_is_nan(a)
   neg_a = f32_is_sign_neg(a);
   neg_b = f32_is_sign_neg(b);
   if neg_a && !neg_b { #lt } else if !neg_a && neg_b { #gt } else {
-    mag_a = bitAnd(a.bits, 2147483647);
-    mag_b = bitAnd(b.bits, 2147483647);
+    mag_a = bitAnd(a.bits, F32_MAG_MASK);
+    mag_b = bitAnd(b.bits, F32_MAG_MASK);
     if neg_a then int_cmp(mag_b, mag_a) else int_cmp(mag_a, mag_b)
   }
 };

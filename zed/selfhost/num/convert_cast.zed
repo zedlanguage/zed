@@ -72,7 +72,7 @@ import num.rat.{Rat, rat_trunc};
 
 import num.rat.float_conv.{pack_ieee_from_ratio, rat_to_f32_rne_bits, rat_to_f64_rne};
 
-/// Truncates finite IEEE 754 `f64` [value] toward zero into an exact unbounded [Int].
+/// Truncates finite IEEE 754 `f64` [value] toward zero into an exact unbounded `Int`.
 ///
 /// Mirrors `convert_cast.rs::f64_to_int_trunc`.
 ///
@@ -80,7 +80,7 @@ import num.rat.float_conv.{pack_ieee_from_ratio, rat_to_f32_rne_bits, rat_to_f64
 /// - [value]: Any `f64`.
 ///
 /// ## Returns
-/// The truncated [Int], or `#none` for `NaN`, `+Inf`, and `-Inf`.
+/// The truncated `Int`, or `#none` for `NaN`, `+Inf`, and `-Inf`.
 f64_to_int_trunc(value: f64) -> Int | #none {
   bits = f64_to_bits(value);
   // An all-ones exponent field is `NaN` or an infinity.
@@ -226,13 +226,13 @@ int_to_f64_round(value: Int) -> f64 = f64_from_bits(
 /// The correctly rounded 32-bit `f32` bit pattern.
 int_to_f32_round_bits(value: Int) -> int = int_to_ieee_bits(value, F32_SIG_BITS, F32_EXP_BIAS, F32_EMAX);
 
-/// Truncates exact canonical [value] toward zero into an [Int].
+/// Truncates exact canonical [value] toward zero into an `Int`.
 ///
-/// Mirrors `convert_cast.rs::rat_to_int_trunc` (`num / den` with `BigInt` truncating division); [rat_trunc]
+/// Mirrors `convert_cast.rs::rat_to_int_trunc` (`num / den` with `BigInt` truncating division); `rat_trunc`
 /// computes the same quotient.
 ///
 /// ## Params
-/// - [value]: Canonical [Rat].
+/// - [value]: Canonical `Rat`.
 ///
 /// ## Returns
 /// The quotient rounded toward zero.
@@ -244,7 +244,7 @@ rat_to_int_trunc(value: Rat) -> Int = rat_trunc(value);
 /// Mirrors `convert_cast.rs::rat_to_f64_round`.
 ///
 /// ## Params
-/// - [value]: Canonical [Rat].
+/// - [value]: Canonical `Rat`.
 ///
 /// ## Returns
 /// The correctly rounded `f64`, including subnormals and `±Inf`.
@@ -256,13 +256,13 @@ rat_to_f64_round(value: Rat) -> f64 = rat_to_f64_rne(value);
 /// Mirrors `convert_cast.rs::rat_to_f32_round`.
 ///
 /// ## Params
-/// - [value]: Canonical [Rat].
+/// - [value]: Canonical `Rat`.
 ///
 /// ## Returns
 /// The correctly rounded 32-bit `f32` bit pattern.
 rat_to_f32_round_bits(value: Rat) -> int = rat_to_f32_rne_bits(value);
 
-/// Parses a non-empty ASCII decimal digit slice into a non-negative [Int] using 9-digit chunks.
+/// Parses a non-empty ASCII decimal digit slice into a non-negative `Int` using 9-digit chunks.
 local parse_dec_bytes_int(bs: Bytes, start: int, end: int) -> Int {
   chunk_base = int_from_zed(DEC_CHUNK_BASE);
   loop {
@@ -369,7 +369,7 @@ local parse_opt_dec_exp(bs: Bytes, pos: int) -> (int, int) | #none {
   }
 }
 
-/// Converts trimmed ASCII digit bytes [digits] into a positive [Int] in base-$10^9$ chunks.
+/// Converts trimmed ASCII digit bytes [digits] into a positive `Int` in base-$10^9$ chunks.
 local digits_arr_to_int(digits: [int]) -> Int {
   n = digits.len;
   chunk_base = int_from_zed(DEC_CHUNK_BASE);

@@ -104,7 +104,7 @@ type UnitDeclKind = #base | #alias | #point | #scaled;
 /// - [name]: Primary canonical symbol (`UnitName`).
 /// - [unit]: `#base` or defining `UnitText`.
 /// - [factor]: Exact rational scale factor (`law positive: factor > 0r`).
-/// - [pi_power]: Integer power of $\pi$ (`piPower: int = 0`).
+/// - [pi_power]: Integer power of $\pi$ (`piPower`, default `0`).
 /// - [offset]: Exact additive offset (`offset: rat = 0r`; non-zero => point unit).
 /// - [ascii]: Optional ASCII spelling (`ascii: UnitName | #none`).
 /// - [symbols]: Additional symbol spellings (`symbols: [UnitName]`).

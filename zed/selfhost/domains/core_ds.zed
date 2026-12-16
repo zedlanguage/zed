@@ -236,34 +236,45 @@ local struct TarjanState {
 ///
 /// ## Returns
 /// Updated [TarjanState] with the new component recorded.
-local tarjan_emit_comp(st: TarjanState, u: int) -> TarjanState {
-  comp_id = st.comp_offsets.len - 1;
-  popped = loop {
-    initial .ts = st.t_stack;
-    initial .os = st.on_stack;
-    initial .cof = st.component_of;
-    initial .cn = st.comp_nodes;
-    initial done = false;
-    while !done && ts.len > 0;
-    // Pop top vertex w from Tarjan stack and assign it to comp_id.
-    (rest, w) = match ts.pop() { #empty -> ([], u), pair -> pair };
-    ts' = rest;
-    os' = set_bool(os, w, false);
-    cof' = set_int(cof, w, comp_id);
-    cn' = cn.push(w);
-    done' = w == u;
-  };
+local tarjan_emit_comp(st: TarjanState, u: int) -> TarjanState = match st {
   TarjanState(
-    index: st.index,
-    lowlink: st.lowlink,
-    on_stack: popped.os,
-    t_stack: popped.ts,
-    comp_offsets: st.comp_offsets.push(popped.cn.len),
-    comp_nodes: popped.cn,
-    component_of: popped.cof,
-    next_index: st.next_index,
-  )
-}
+    index:,
+    lowlink:,
+    on_stack:,
+    t_stack:,
+    comp_offsets:,
+    comp_nodes:,
+    component_of:,
+    next_index:,
+  ) -> {
+    comp_id = comp_offsets.len - 1;
+    popped = loop {
+      initial .ts = t_stack;
+      initial .os = on_stack;
+      initial .cof = component_of;
+      initial .cn = comp_nodes;
+      initial done = false;
+      while !done && ts.len > 0;
+      // Pop top vertex w from Tarjan stack and assign it to comp_id.
+      (rest, w) = match ts.pop() { #empty -> ([], u), pair -> pair };
+      ts' = rest;
+      os' = set_bool(os, w, false);
+      cof' = set_int(cof, w, comp_id);
+      cn' = cn.push(w);
+      done' = w == u;
+    };
+    TarjanState(
+      index:,
+      lowlink:,
+      on_stack: popped.os,
+      t_stack: popped.ts,
+      comp_offsets: comp_offsets.push(popped.cn.len),
+      comp_nodes: popped.cn,
+      component_of: popped.cof,
+      next_index:,
+    )
+  },
+};
 
 /// Finishes vertex [u] on the Tarjan DFS stack, emitting an SCC when `lowlink[u] == index[u]` and propagating
 /// `lowlink[u]` back to the parent frame if present.
@@ -280,19 +291,84 @@ local tarjan_finish_node(st: TarjanState, u: int, u_rest: [int]) -> TarjanState 
   st_em = if fin_low == get_int(st.index, u, 0) then tarjan_emit_comp(st, u) else st;
   if u_rest.len > 0 {
     par = get_int(u_rest, u_rest.len - 1, 0);
-    p_low = get_int(st_em.lowlink, par, 0);
-    TarjanState(
-      index: st_em.index,
-      lowlink: set_int(st_em.lowlink, par, min(p_low, fin_low)),
-      on_stack: st_em.on_stack,
-      t_stack: st_em.t_stack,
-      comp_offsets: st_em.comp_offsets,
-      comp_nodes: st_em.comp_nodes,
-      component_of: st_em.component_of,
-      next_index: st_em.next_index,
-    )
+    match st_em {
+      TarjanState(
+        index:,
+        lowlink:,
+        on_stack:,
+        t_stack:,
+        comp_offsets:,
+        comp_nodes:,
+        component_of:,
+        next_index:,
+      ) -> {
+        p_low = get_int(lowlink, par, 0);
+        TarjanState(
+          index:,
+          lowlink: set_int(lowlink, par, min(p_low, fin_low)),
+          on_stack:,
+          t_stack:,
+          comp_offsets:,
+          comp_nodes:,
+          component_of:,
+          next_index:,
+        )
+      },
+    }
   } else { st_em }
 }
+
+/// Marks unvisited vertex [w] with the next Tarjan DFS index and pushes it onto `t_stack`.
+local tarjan_visit_new(st: TarjanState, w: int) -> TarjanState = match st {
+  TarjanState(
+    index:,
+    lowlink:,
+    on_stack:,
+    t_stack:,
+    comp_offsets:,
+    comp_nodes:,
+    component_of:,
+    next_index:,
+  ) -> {
+    ni = next_index + 1;
+    TarjanState(
+      index: set_int(index, w, ni),
+      lowlink: set_int(lowlink, w, ni),
+      on_stack: set_bool(on_stack, w, true),
+      t_stack: t_stack.push(w),
+      comp_offsets:,
+      comp_nodes:,
+      component_of:,
+      next_index: ni,
+    )
+  },
+};
+
+/// Relaxes `lowlink[u] = min(lowlink[u], w_idx)` for an active back/cross edge to [w_idx].
+local tarjan_relax_lowlink(st: TarjanState, u: int, w_idx: int) -> TarjanState = match st {
+  TarjanState(
+    index:,
+    lowlink:,
+    on_stack:,
+    t_stack:,
+    comp_offsets:,
+    comp_nodes:,
+    component_of:,
+    next_index:,
+  ) -> {
+    u_low = get_int(lowlink, u, 0);
+    TarjanState(
+      index:,
+      lowlink: set_int(lowlink, u, min(u_low, w_idx)),
+      on_stack:,
+      t_stack:,
+      comp_offsets:,
+      comp_nodes:,
+      component_of:,
+      next_index:,
+    )
+  },
+};
 
 /// Runs iterative Tarjan DFS starting from unvisited root [start].
 ///
@@ -304,17 +380,7 @@ local tarjan_finish_node(st: TarjanState, u: int, u_rest: [int]) -> TarjanState 
 /// ## Returns
 /// Updated [TarjanState] after exploring everything reachable from [start].
 local tarjan_dfs_from(g: DiGraph, st0: TarjanState, start: int) -> TarjanState {
-  idx1 = st0.next_index + 1;
-  st_init = TarjanState(
-    index: set_int(st0.index, start, idx1),
-    lowlink: set_int(st0.lowlink, start, idx1),
-    on_stack: set_bool(st0.on_stack, start, true),
-    t_stack: st0.t_stack.push(start),
-    comp_offsets: st0.comp_offsets,
-    comp_nodes: st0.comp_nodes,
-    component_of: st0.component_of,
-    next_index: idx1,
-  );
+  st_init = tarjan_visit_new(st0, start);
   // Explicit heap DFS stack of (vertex, edge_cursor) pairs avoiding recursion overflow.
   loop {
     initial .st = st_init;
@@ -331,31 +397,11 @@ local tarjan_dfs_from(g: DiGraph, st0: TarjanState, start: int) -> TarjanState {
       dfs_e1 = set_int(dfs_e, top, ei + 1);
       w_idx = get_int(st.index, w, 0);
       if w_idx == 0 {
-        ni = st.next_index + 1;
-        st' = TarjanState(
-          index: set_int(st.index, w, ni),
-          lowlink: set_int(st.lowlink, w, ni),
-          on_stack: set_bool(st.on_stack, w, true),
-          t_stack: st.t_stack.push(w),
-          comp_offsets: st.comp_offsets,
-          comp_nodes: st.comp_nodes,
-          component_of: st.component_of,
-          next_index: ni,
-        );
+        st' = tarjan_visit_new(st, w);
         dfs_u' = dfs_u.push(w);
         dfs_e' = dfs_e1.push(0);
       } else if get_bool(st.on_stack, w, false) {
-        u_low = get_int(st.lowlink, u, 0);
-        st' = TarjanState(
-          index: st.index,
-          lowlink: set_int(st.lowlink, u, min(u_low, w_idx)),
-          on_stack: st.on_stack,
-          t_stack: st.t_stack,
-          comp_offsets: st.comp_offsets,
-          comp_nodes: st.comp_nodes,
-          component_of: st.component_of,
-          next_index: st.next_index,
-        );
+        st' = tarjan_relax_lowlink(st, u, w_idx);
         dfs_e' = dfs_e1;
       } else {
         dfs_e' = dfs_e1;

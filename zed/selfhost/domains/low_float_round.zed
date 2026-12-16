@@ -1,4 +1,4 @@
-//! Single-step exact RNE encoding of exact ratios (`num / den`) directly into any [FloatFormat] up to 64 bits
+//! Single-step exact RNE encoding of exact ratios (`num / den`) directly into any `FloatFormat` up to 64 bits
 //! (avoiding intermediate `f64` double rounding) and exact widening decode to canonical IEEE-754 `f64` bit
 //! patterns.
 //!
@@ -227,7 +227,7 @@ local encode_ratio_to_e8m0(num: int, den: int, neg: bool, overflow: OverflowMode
 }
 
 /// Exact single-step RNE encoding of `(-1)^neg * (num / den)` (`num >= 0`, `den > 0`) directly into any
-/// [FloatFormat] up to 64 bits with zero intermediate double rounding.
+/// `FloatFormat` up to 64 bits with zero intermediate double rounding.
 ///
 /// Mirrors `crates/zed-num/src/low_float/ratio_encode.rs::encode_ratio_to_format`.
 low_float_encode_ratio(fmt: FloatFormat, num: int, den: int, neg: bool, overflow: OverflowMode) -> int {
@@ -273,7 +273,7 @@ low_float_encode_ratio(fmt: FloatFormat, num: int, den: int, neg: bool, overflow
   }
 }
 
-/// Bit-exact widening decode of any [FloatFormat] (`<= 64` bits) bit pattern into canonical IEEE-754 `f64`
+/// Bit-exact widening decode of any `FloatFormat` (`<= 64` bits) bit pattern into canonical IEEE-754 `f64`
 /// unsigned 64-bit integer representation.
 low_float_decode_f64_bits(fmt: FloatFormat, raw: int) -> int = match fmt {
   #f64 -> raw,

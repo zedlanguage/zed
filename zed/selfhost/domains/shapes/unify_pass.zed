@@ -35,11 +35,9 @@ import domains.shapes.ext_dom.{
   iv_top,
 };
 
-import domains.shapes.ext_dom_int.{CmpOp};
-
 import domains.shapes.offset_uf.{OffsetUnionFind, ouf_find, ouf_union_diff};
 
-import domains.shapes.unify_verify.{ShapeIneq, cmp_op_debug, eval_cmp_zero, gcd_normalize_eq};
+import domains.shapes.unify_verify.{gcd_normalize_eq};
 
 import domains.units.ext_num.{floor_div, int_to_dec, rem_euclid};
 
@@ -64,12 +62,18 @@ try_absorb_unit_diff(uf: OffsetUnionFind, eq: AffineSize) -> #ok(uf: OffsetUnion
   t1 = eq.terms[1] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
   if t0.coeff == 1 && t1.coeff == -1 {
     match ouf_union_diff(uf, t0.var, t1.var, -eq.constant) {
-      #err(w) -> #err(err: #unsatConstraints(witness: w, detail: w.detail)),
+      #err(w) -> {
+        detail = w.detail;
+        #err(err: #unsatConstraints(witness: w, detail:))
+      },
       #ok(nuf) -> #ok(uf: nuf, absorbed: true),
     }
   } else if t0.coeff == -1 && t1.coeff == 1 {
     match ouf_union_diff(uf, t1.var, t0.var, -eq.constant) {
-      #err(w) -> #err(err: #unsatConstraints(witness: w, detail: w.detail)),
+      #err(w) -> {
+        detail = w.detail;
+        #err(err: #unsatConstraints(witness: w, detail:))
+      },
       #ok(nuf) -> #ok(uf: nuf, absorbed: true),
     }
   } else { #ok(uf:, absorbed: false) }
@@ -279,29 +283,6 @@ handle_collapsed_eq(bounds: [Interval], eq: AffineSize) -> #ok(bounds: [Interval
   }
 } else { #ok(bounds:, handled: false) };
 
-/// Evaluates a constant collapsed inequality `c op 0`.
-///
-/// ## Params
-/// - [expr]: Rewritten affine expression.
-/// - [op]: Comparison operator.
-///
-/// ## Returns
-/// `#ok(handled:)` or `#err(err:)`.
-handle_collapsed_ineq(expr: AffineSize, op: CmpOp) -> #ok(handled: bool)
-  | #err(err: ShapeError) = if expr.terms.len() != 0 { #ok(handled: false) } else if eval_cmp_zero(
-  expr.constant,
-  op,
-) { #ok(handled: true) } else {
-  #err(
-    err: #unsatConstraints(
-      witness: witness_constant(
-        "contradictory size inequality `" ++ int_to_dec(expr.constant) ++ " " ++ cmp_op_debug(op) ++ " 0`",
-      ),
-      detail: "size inequality `" ++ aff_display(expr) ++ " " ++ cmp_op_debug(op) ++ " 0` is false",
-    ),
-  )
-};
-
 /// Runs one UF rewrite / GCD-normalize / unit-diff absorption pass over `active_eqs`.
 ///
 /// ## Params
@@ -410,8 +391,11 @@ local build_kahn_state(bounds: [Interval], eqs: [AffineSize]) -> ([[int]], [int]
       iv = bounds[vi] else #outOfBounds -> iv_top();
       if iv_as_singleton(iv) == #none {
         free' = free + 1;
-        cur = a[vi] else #outOfBounds -> empty_ints;
-        a' = a.set(vi, cur.push(ei)) else #outOfBounds -> a;
+        if vi >= 0 && vi < a.len() {
+          cur = a[vi] else #outOfBounds -> empty_ints;
+          a0: [[int]] = a.set(vi, empty_ints) else #outOfBounds -> [];
+          a' = a0.set(vi, cur.push(ei)) else #outOfBounds -> [];
+        };
       };
     };
     adj' = scanned.a;
@@ -474,9 +458,9 @@ local propagate_singleton_eqs(bounds: [Interval], eqs: [AffineSize]) -> #ok(
               while di < deps.len();
               dep = deps[di] else #outOfBounds -> 0;
               cnt = u[dep] else #outOfBounds -> 0;
-              if cnt > 0 {
+              if cnt > 0 && dep >= 0 && dep < u.len() {
                 nc = cnt - 1;
-                u' = u.set(dep, nc) else #outOfBounds -> u;
+                u' = u.set(dep, nc) else #outOfBounds -> [];
                 if nc == 1 {
                   qq' = qq.push(dep);
                 };

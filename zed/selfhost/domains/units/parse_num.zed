@@ -9,6 +9,7 @@ import domains.consts.{
   ASCII_MINUS,
   ASCII_RPAREN,
   ASCII_SLASH,
+  ASCII_SPACE,
   CP_ANGSTROM_SIGN,
   CP_CELSIUS,
   CP_GREEK_KAPPA,
@@ -18,7 +19,10 @@ import domains.consts.{
   DEC_BASE,
 };
 
-import domains.units.ext_num.{int_pow_unbounded, int_to_dec};
+import domains.units.ext_num.{int_pow_unbounded, int_to_dec, str_join_balanced};
+
+/// ASCII code point for `.` (`46`).
+local ASCII_DOT = 46;
 
 import domains.units.ext_rat.{Rat, rat_from_int, rat_is_int, rat_new, rat_zero};
 
@@ -68,9 +72,9 @@ type DigitsParseResult = #ok(cur: Cursor, digits: Utf8String) | UnitError;
 /// Lookalike-folded canonical UTF-8 string.
 fold_unit_lookalikes(s: Utf8String) -> Utf8String {
   blen = s.byte_len();
-  loop {
+  pieces = loop {
     initial bpos = 0;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while bpos < blen;
     d = utf8_decode_at(s, bpos);
     if d.width <= 0 {
@@ -92,10 +96,11 @@ fold_unit_lookalikes(s: Utf8String) -> Utf8String {
         // `U+212A` KELVIN SIGN and `U+039A` GREEK CAPITAL KAPPA -> `"K"`.
         "K"
       } else { cp_to_str(d.cp) };
-      out' = out ++ piece;
+      out' = out.push(piece);
       bpos' = bpos + d.width;
     };
-  }.out
+  }.out;
+  str_join_balanced(pieces)
 }
 
 /// Parses a non-empty run of ASCII decimal digits from [cur].
@@ -113,8 +118,9 @@ local read_ascii_digits(cur: Cursor) -> DigitsParseResult {
     (nc, _) = cur_next_char(c);
     c' = nc;
   }.c;
-  if end_cur.char_pos == start_char { parse_err(cur.input, "expected integer exponent", []) } else {
-    #ok(cur: end_cur, digits: cur_slice_chars(end_cur, start_char, end_cur.char_pos))
+  end_char = end_cur.char_pos;
+  if end_char == start_char { parse_err(cur.input, "expected integer exponent", []) } else {
+    #ok(cur: end_cur, digits: cur_slice_chars(end_cur, start_char, end_char))
   }
 }
 
@@ -225,7 +231,7 @@ parse_unit_power(cur: Cursor) -> PowerParseResult = if cur_peek_cp(cur) == ASCII
   // Parenthesized rational exponent `(` signed_int `/` nonzero_int `)`.
   c1 = cur_advance_ascii(cur, 1);
   match parse_signed_int(c1) {
-    #ok(c2, num) -> if cur_peek_cp(c2) != 47 {
+    #ok(c2, num) -> if cur_peek_cp(c2) != ASCII_SLASH {
       parse_err(cur.input, "expected `/` in rational unit exponent", [])
     } else {
       c3 = cur_advance_ascii(c2, 1);
@@ -245,7 +251,7 @@ parse_unit_power(cur: Cursor) -> PowerParseResult = if cur_peek_cp(cur) == ASCII
   // Integer exponent (with diagnostic + rational repair if followed by decimal `.`).
   exp_start = cur.char_pos;
   match parse_signed_int(cur) {
-    #ok(c1, int_part) -> if cur_peek_cp(c1) == 46 {
+    #ok(c1, int_part) -> if cur_peek_cp(c1) == ASCII_DOT {
       c2 = cur_advance_ascii(c1, 1);
       frac_start = c2.char_pos;
       c3 = loop {
@@ -254,48 +260,16 @@ parse_unit_power(cur: Cursor) -> PowerParseResult = if cur_peek_cp(cur) == ASCII
         (nc, _) = cur_next_char(c);
         c' = nc;
       }.c;
-      frac_str = cur_slice_chars(c3, frac_start, c3.char_pos);
+      frac_end = c3.char_pos;
+      frac_str = cur_slice_chars(c3, frac_start, frac_end);
       repairs = if frac_str.byte_len() > 0 {
-        decimal_exp_repair(cur.input, exp_start, c3.char_pos, int_part, frac_str)
+        decimal_exp_repair(cur.input, exp_start, frac_end, int_part, frac_str)
       } else { [] };
       parse_err(cur.input, "decimal exponents are forbidden; write an exact rational `(p/q)`", repairs)
     } else { #ok(cur: c1, val: rat_from_int(int_part)) },
     err -> err,
   }
 };
-
-/// Joins UTF-8 string chunks via balanced pairwise concatenation in `O(k)` time and `O(k)` heap bytes.
-///
-/// ## Params
-/// - [chunks]: Slice array to concatenate in order.
-///
-/// ## Returns
-/// Concatenated `Utf8String` with `O(log k)` rope depth.
-local join_str_chunks(chunks: [Utf8String]) -> Utf8String {
-  if chunks.len == 0 { "" } else {
-    joined = loop {
-      initial .cur = chunks;
-      while cur.len > 1;
-      n = cur.len;
-      next = loop {
-        initial i = 0;
-        initial .out: [Utf8String] = [];
-        while i < n;
-        a = cur[i] else #outOfBounds -> "";
-        if i + 1 < n {
-          b = cur[i + 1] else #outOfBounds -> "";
-          out' = out.push(a ++ b);
-          i' = i + 2;
-        } else {
-          out' = out.push(a);
-          i' = i + 1;
-        };
-      }.out;
-      cur' = next;
-    }.cur;
-    joined[0] else #outOfBounds -> ""
-  }
-}
 
 /// Collapses all illegal spaces immediately before or after `/` in a single $O(n)$ scan for closed repair
 /// hints.
@@ -323,7 +297,7 @@ collapse_slash_spaces(input: Utf8String) -> Utf8String {
     } else {
       bpos' = bpos + d.width;
       cpos' = cpos + 1;
-      if d.cp == 32 {
+      if d.cp == ASCII_SPACE {
         if after_slash {
           if seg_start < cpos {
             chunks' = chunks.push(input.slice(seg_start, cpos));
@@ -348,13 +322,14 @@ collapse_slash_spaces(input: Utf8String) -> Utf8String {
       };
     };
   };
-  if st.chunks.len == 0 {
-    if st.seg_start == 0 && st.cpos == input.len() then input else input.slice(st.seg_start, st.cpos)
+  seg_start = st.seg_start;
+  cpos = st.cpos;
+  chunks = st.chunks;
+  if chunks.len == 0 {
+    if seg_start == 0 && cpos == input.len() then input else input.slice(seg_start, cpos)
   } else {
-    final_chunks = if st.seg_start < st.cpos { st.chunks.push(input.slice(st.seg_start, st.cpos)) } else {
-      st.chunks
-    };
-    join_str_chunks(final_chunks)
+    final_chunks = if seg_start < cpos { chunks.push(input.slice(seg_start, cpos)) } else { chunks };
+    str_join_balanced(final_chunks)
   }
 }
 

@@ -114,6 +114,12 @@ f64_round_pack_rn(neg: bool, sig: int, exp: int) -> int {
   }
 }
 
+/// Exponent gap threshold above which the smaller `f64` addend collapses into a sticky bit.
+local F64_ADD_STICKY_GAP = 60;
+
+/// Guard-bit shift for exact `f64` division rounding.
+local F64_DIV_GUARD_BITS = 56;
+
 /// Exact IEEE 754 binary64 addition `a + b` under round-to-nearest-ties-to-even.
 ///
 /// ## Params
@@ -138,9 +144,9 @@ f64_add_rn(a: int, b: int) -> int {
     (hi, lo) = if da.exp >= db.exp then (da, db) else (db, da);
     gap = hi.exp - lo.exp;
     // Any operand > 60 bits below hi collapses into a single sticky LSB at hi.exp - 60.
-    eff_exp = if gap > 60 then hi.exp - 60 else lo.exp;
+    eff_exp = if gap > F64_ADD_STICKY_GAP then hi.exp - F64_ADD_STICKY_GAP else lo.exp;
     hi_scaled = shl(hi.mant, max(hi.exp - eff_exp, 0));
-    lo_scaled = if gap > 60 then 1 else lo.mant;
+    lo_scaled = if gap > F64_ADD_STICKY_GAP then 1 else lo.mant;
     s_hi = if hi.neg then -hi_scaled else hi_scaled;
     s_lo = if lo.neg then -lo_scaled else lo_scaled;
     sum = s_hi + s_lo;
@@ -211,7 +217,7 @@ f64_div_rn(a: int, b: int) -> int {
       da = f64_decompose_nonzero(a);
       db = f64_decompose_nonzero(b);
       // Scale dynamically so q >= 2^55 (>= 57 bits with sticky) for all normal/subnormal pairs.
-      shift = max(0, 56 + int_bit_len(db.mant) - int_bit_len(da.mant));
+      shift = max(0, F64_DIV_GUARD_BITS + int_bit_len(db.mant) - int_bit_len(da.mant));
       scaled_num = shl(da.mant, shift);
       q = scaled_num div db.mant else #divByZero -> 0;
       rem = scaled_num mod db.mant else #divByZero -> 0;

@@ -14,7 +14,9 @@ import domains.units.def.{
   UnitSpelling,
   opt_axis_none,
   opt_axis_some,
+  opt_resolved_none,
   opt_resolved_some,
+  opt_unit_none,
   opt_unit_some,
   unit_def_base,
   unit_def_classify,
@@ -212,6 +214,47 @@ local collect_parsed_deps(reg: UnitRegistry, parsed: ParsedUnitText) -> DepsResu
   match st.err { #none -> #ok(deps: st.out), e -> e }
 }
 
+/// Updates `resolved_decls[idx]` (`!is_spelling`) or `resolved_spellings[idx]` (`is_spelling`) in [reg] at
+/// Perceus `RC=1`.
+local set_resolved_slot(
+  reg: UnitRegistry,
+  is_spelling: bool,
+  idx: int,
+  d_ent: OptResolvedDef,
+  s_ent: OptUnit,
+) -> UnitRegistry {
+  decls = reg.decls;
+  decl_by_name = reg.decl_by_name;
+  spellings = reg.spellings;
+  spelling_keys = reg.spelling_keys;
+  spelling_exprs = reg.spelling_exprs;
+  spelling_by_name = reg.spelling_by_name;
+  axes = reg.axes;
+  axis_of_decl = reg.axis_of_decl;
+  rd = reg.resolved_decls;
+  rs = reg.resolved_spellings;
+  rad_axis = reg.rad_axis;
+  ratio_kind = reg.ratio_kind;
+  expanded = reg.expanded;
+  resolved_decls = if is_spelling { rd } else { rd.set(idx, d_ent) else #outOfBounds -> [] };
+  resolved_spellings = if is_spelling { rs.set(idx, s_ent) else #outOfBounds -> [] } else { rs };
+  UnitRegistry(
+    decls:,
+    decl_by_name:,
+    spellings:,
+    spelling_keys:,
+    spelling_exprs:,
+    spelling_by_name:,
+    axes:,
+    axis_of_decl:,
+    resolved_decls:,
+    resolved_spellings:,
+    rad_axis:,
+    ratio_kind:,
+    expanded:,
+  )
+}
+
 /// Stores the memoized base resolution for `#base` declaration [id].
 ///
 /// ## Params
@@ -232,9 +275,7 @@ local resolve_base_decl(reg: UnitRegistry, id: UnitDeclId) -> UnitRegistry {
     underlying_linear: unit,
     base_expansion: bexp_from_base_axis(axis.raw),
   );
-  next_resolved: [OptResolvedDef] = reg.resolved_decls.set(id.raw, opt_resolved_some(rec))
-    else #outOfBounds -> [];
-  reg with { resolved_decls = next_resolved }
+  set_resolved_slot(reg, false, id.raw, opt_resolved_some(rec), opt_unit_none())
 }
 
 /// Stores the memoized resolution for non-base declaration or spelling `key`.
@@ -248,9 +289,15 @@ local resolve_base_decl(reg: UnitRegistry, id: UnitDeclId) -> UnitRegistry {
 /// `#ok(reg:)` or `#pointUnitInCompound`.
 local store_resolved(reg: UnitRegistry, key: NodeKey, target: UnitResolveResult) -> #ok(reg: UnitRegistry)
   | UnitError = if key.is_spelling {
-  next_sp: [OptUnit] = reg.resolved_spellings.set(key.idx, opt_unit_some(target.unit))
-    else #outOfBounds -> [];
-  #ok(reg: reg with { resolved_spellings = next_sp })
+  #ok(
+    reg: set_resolved_slot(
+      reg,
+      true,
+      key.idx,
+      opt_resolved_none(target.base_expansion),
+      opt_unit_some(target.unit),
+    ),
+  )
 } else {
   id = UnitDeclId(raw: key.idx);
   def = reg.decls[key.idx] else #outOfBounds -> unit_def_base("");
@@ -264,8 +311,7 @@ local store_resolved(reg: UnitRegistry, key: NodeKey, target: UnitResolveResult)
       underlying_linear: target.unit,
       base_expansion: target.base_expansion,
     );
-    nr: [OptResolvedDef] = reg.resolved_decls.set(key.idx, opt_resolved_some(rec)) else #outOfBounds -> [];
-    #ok(reg: reg with { resolved_decls = nr })
+    #ok(reg: set_resolved_slot(reg, false, key.idx, opt_resolved_some(rec), opt_unit_none()))
   } else if !unit_is_linear(target.unit) { non_linear_unit_err(target.unit, def.name) } else {
     ax_opt = reg.axis_of_decl[key.idx] else #outOfBounds -> opt_axis_none();
     ax = if ax_opt.has then ax_opt.val else UnitAxisId(raw: 0);
@@ -280,8 +326,7 @@ local store_resolved(reg: UnitRegistry, key: NodeKey, target: UnitResolveResult)
       underlying_linear: target.unit,
       base_expansion: bexp_scaled(target.base_expansion, def.factor, def.pi_power),
     );
-    nr: [OptResolvedDef] = reg.resolved_decls.set(key.idx, opt_resolved_some(rec)) else #outOfBounds -> [];
-    #ok(reg: reg with { resolved_decls = nr })
+    #ok(reg: set_resolved_slot(reg, false, key.idx, opt_resolved_some(rec), opt_unit_none()))
   }
 };
 

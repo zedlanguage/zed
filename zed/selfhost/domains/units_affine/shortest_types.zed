@@ -14,6 +14,9 @@ import domains.units.types.{UnitAxisId};
 
 import domains.units.vec.{UnitVec, UnitVecEntry, uvec_one};
 
+/// Sentinel prelude rank index assigned to program-defined aliases (`999999`).
+local PROGRAM_ALIAS_PRELUDE_IDX = 999999;
+
 /// Deterministic alias priority rank: prelude aliases first (in normative SI derived order), followed by
 /// program aliases in Unicode code-point order.
 ///
@@ -87,7 +90,7 @@ alias_rank(name: Utf8String) -> AliasRank {
     };
   }.found;
   if pos >= 0 { AliasRank(is_program: false, prelude_idx: pos, name: "") } else {
-    AliasRank(is_program: true, prelude_idx: 999999, name:)
+    AliasRank(is_program: true, prelude_idx: PROGRAM_ALIAS_PRELUDE_IDX, name:)
   }
 }
 

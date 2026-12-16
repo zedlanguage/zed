@@ -119,8 +119,8 @@ local kernel_to_outcome(
   }
 }
 
-/// Checks a single connected residual component, handling 2-variable gain graphs via `solve_two_var_local`
-/// and refusing irreducible $\ge 3$-variable cyclic cores deterministically.
+/// Solves a 2-variable residual component using reusable scratch table [rem_to_local_in] and resets touched
+/// entries back to `-1` in $O(|\text{cols}|)$ time.
 ///
 /// ## Params
 /// - [expr]: Full tuple key expression.
@@ -131,11 +131,61 @@ local kernel_to_outcome(
 /// - [rem_rows]: Full residual row table.
 /// - [active_coords]: Sorted active coordinate indices.
 /// - [domains]: Full source coordinate domains.
-/// - [rem_d]: Total number of residual columns.
+/// - [rem_to_local_in]: Reusable scratch map `rem_col -> local_idx` initialized to `-1`.
 /// - [mode]: Active `CheckMode`.
 ///
 /// ## Returns
-/// `#noMatch` when this component is full rank, or `#matched` for collision/refusal.
+/// Pair `(#noMatch | #matched(outcome:), reset_rem_to_local)`.
+local check_two_var_component(
+  expr: KeyExpr,
+  d: int,
+  unpeeled_cols: [int],
+  cols: [int],
+  row_ids: [int],
+  rem_rows: [AffineRow],
+  active_coords: [int],
+  domains: [KeyDomain],
+  rem_to_local_in: [int],
+  mode: CheckMode,
+) -> (OptOutcome, [int]) {
+  rem_to_local = loop li {
+    initial .mp = rem_to_local_in;
+    while li < cols.len();
+    rc = cols[li] else #outOfBounds -> 0;
+    if rc >= 0 && rc < mp.len() {
+      mp' = mp.set(rc, li) else #outOfBounds -> [];
+    };
+  }.mp;
+  solved = solve_two_var_local(d, unpeeled_cols, cols, row_ids, rem_rows, rem_to_local);
+  reset_mp = loop li {
+    initial .mp = rem_to_local;
+    while li < cols.len();
+    rc = cols[li] else #outOfBounds -> 0;
+    if rc >= 0 && rc < mp.len() {
+      mp' = mp.set(rc, -1) else #outOfBounds -> [];
+    };
+  }.mp;
+  out: OptOutcome = match solved {
+    #fullRank -> #noMatch,
+    #kernel(k) -> #matched(
+      outcome: kernel_to_outcome(expr, k, active_coords, domains, "linearly dependent affine rows", mode),
+    ),
+    #refused(dr) -> #matched(
+      outcome: #refused(
+        refusal: InjectivityRefusal(
+          nearest_entry: #fullColumnRankAffine,
+          domain_refusal: opt_domain_refusal_some(dr),
+          reason: "exact gain ratio exceeded bit-width bound in affine rank check",
+          repair_hint: "factor the affine map or attach a verified `@injective` witness",
+        ),
+      ),
+    ),
+  };
+  (out, reset_mp)
+}
+
+/// Checks a single connected residual component, handling 2-variable gain graphs via
+/// `check_two_var_component` and refusing irreducible $\ge 3$-variable cyclic cores deterministically.
 local check_single_component(
   expr: KeyExpr,
   d: int,
@@ -145,9 +195,9 @@ local check_single_component(
   rem_rows: [AffineRow],
   active_coords: [int],
   domains: [KeyDomain],
-  rem_d: int,
+  rem_to_local_in: [int],
   mode: CheckMode,
-) -> OptOutcome {
+) -> (OptOutcome, [int]) {
   all_two_var = loop i {
     initial .ok = true;
     while i < row_ids.len() && ok;
@@ -157,42 +207,36 @@ local check_single_component(
     };
   }.ok;
   if all_two_var {
-    rem_to_local = loop li {
-      initial .mp = fill_ints(rem_d, -1);
-      while li < cols.len();
-      rc = cols[li] else #outOfBounds -> 0;
-      mp' = mp.set(rc, li) else #outOfBounds -> [];
-    }.mp;
-    match solve_two_var_local(d, unpeeled_cols, cols, row_ids, rem_rows, rem_to_local) {
-      #fullRank -> #noMatch,
-      #kernel(k) -> #matched(
-        outcome: kernel_to_outcome(expr, k, active_coords, domains, "linearly dependent affine rows", mode),
-      ),
-      #refused(dr) -> #matched(
+    check_two_var_component(
+      expr,
+      d,
+      unpeeled_cols,
+      cols,
+      row_ids,
+      rem_rows,
+      active_coords,
+      domains,
+      rem_to_local_in,
+      mode,
+    )
+  } else if row_ids.len() < cols.len() {
+    (
+      #matched(
         outcome: #refused(
           refusal: InjectivityRefusal(
             nearest_entry: #fullColumnRankAffine,
-            domain_refusal: opt_domain_refusal_some(dr),
-            reason: "exact gain ratio exceeded bit-width bound in affine rank check",
-            repair_hint: "factor the affine map or attach a verified `@injective` witness",
+            domain_refusal: opt_domain_refusal_none(),
+            reason: "affine component has "
+              ++ int_to_dec(row_ids.len())
+              ++ " rows for "
+              ++ int_to_dec(cols.len())
+              ++ " active coordinates (rank deficient)",
+            repair_hint: "widen with `.group(...)`, add a reducer `><`, "
+              ++ "or preserve dropped coordinates",
           ),
         ),
       ),
-    }
-  } else if row_ids.len() < cols.len() {
-    #matched(
-      outcome: #refused(
-        refusal: InjectivityRefusal(
-          nearest_entry: #fullColumnRankAffine,
-          domain_refusal: opt_domain_refusal_none(),
-          reason: "affine component has "
-            ++ int_to_dec(row_ids.len())
-            ++ " rows for "
-            ++ int_to_dec(cols.len())
-            ++ " active coordinates (rank deficient)",
-          repair_hint: "widen with `.group(...)`, add a reducer `><`, " ++ "or preserve dropped coordinates",
-        ),
-      ),
+      rem_to_local_in,
     )
   } else {
     dr = refusal_coupled_dense(
@@ -202,17 +246,20 @@ local check_single_component(
         ++ int_to_dec(cols.len())
         ++ " coordinates) with >=3-variable rows",
     );
-    #matched(
-      outcome: #refused(
-        refusal: InjectivityRefusal(
-          nearest_entry: #fullColumnRankAffine,
-          domain_refusal: opt_domain_refusal_some(dr),
-          reason: "dense coupled multi-variable affine core lies outside the tractable "
-            ++ "`O(n log n)` fragment",
-          repair_hint: "decompose into triangular/2-variable affine steps "
-            ++ "or supply a verified `@injective` proof",
+    (
+      #matched(
+        outcome: #refused(
+          refusal: InjectivityRefusal(
+            nearest_entry: #fullColumnRankAffine,
+            domain_refusal: opt_domain_refusal_some(dr),
+            reason: "dense coupled multi-variable affine core lies outside the tractable "
+              ++ "`O(n log n)` fragment",
+            repair_hint: "decompose into triangular/2-variable affine steps "
+              ++ "or supply a verified `@injective` proof",
+          ),
         ),
       ),
+      rem_to_local_in,
     )
   }
 }
@@ -255,14 +302,18 @@ local partition_residual_uf(rem_d: int, rem_rows: [AffineRow]) -> ([[int]], [[in
       }.u;
     };
   }.uf;
+  empty_b: [int] = [];
   col_st = loop rc {
     initial .u = uf_merged;
     initial .cc = fill_int_buckets(rem_d);
     while rc < rem_d;
     (u2, root) = uf_find(u, rc);
-    bucket = int_bucket_at(cc, root).push(rc);
     u' = u2;
-    cc' = cc.set(root, bucket) else #outOfBounds -> [];
+    if root >= 0 && root < cc.len() {
+      bucket = int_bucket_at(cc, root);
+      cc0: [[int]] = cc.set(root, empty_b) else #outOfBounds -> [];
+      cc' = cc0.set(root, bucket.push(rc)) else #outOfBounds -> [];
+    };
   };
   row_st = loop r_idx {
     initial u = col_st.u;
@@ -272,9 +323,12 @@ local partition_residual_uf(rem_d: int, rem_rows: [AffineRow]) -> ([[int]], [[in
     if terms.len() > 0 {
       first = (terms[0] else #outOfBounds -> dummy_t).col;
       (u2, root) = uf_find(u, first);
-      bucket = int_bucket_at(cr, root).push(r_idx);
       u' = u2;
-      cr' = cr.set(root, bucket) else #outOfBounds -> [];
+      if root >= 0 && root < cr.len() {
+        bucket = int_bucket_at(cr, root);
+        cr0: [[int]] = cr.set(root, empty_b) else #outOfBounds -> [];
+        cr' = cr0.set(root, bucket.push(r_idx)) else #outOfBounds -> [];
+      };
     };
   };
   (col_st.cc, row_st.cr)
@@ -324,11 +378,12 @@ check_full_column_rank_affine(
       (comp_cols, comp_rows) = partition_residual_uf(rem_d, residual.rem_rows);
       early = loop root {
         initial .res: OptOutcome = #noMatch;
+        initial .mp = fill_ints(rem_d, -1);
         while root < rem_d && opt_outcome_is_none(res);
         cols = int_bucket_at(comp_cols, root);
         if cols.len() > 0 {
           rids = int_bucket_at(comp_rows, root);
-          res' = check_single_component(
+          (next_res, next_mp) = check_single_component(
             expr,
             d,
             residual.unpeeled_cols,
@@ -337,9 +392,11 @@ check_full_column_rank_affine(
             residual.rem_rows,
             active_coords,
             domains,
-            rem_d,
+            mp,
             mode,
           );
+          res' = next_res;
+          mp' = next_mp;
         };
       }.res;
       match early {

@@ -18,6 +18,8 @@ import domains.units.expand.{expand_vec_to_base};
 
 import domains.units.ext_intern.{CanonF32, CanonF64, StringInterner};
 
+import domains.units.ext_num.{str_join_balanced};
+
 import domains.units.ext_rat.{
   Rat,
   rat_from_int,
@@ -287,11 +289,12 @@ describe_irrational_factor(exp: BaseExpansion) -> Utf8String {
     acc' = acc.push("(" ++ rat_to_dec(ff.base) ++ ")^(" ++ rat_to_dec(ff.exp) ++ ")");
   }.acc;
   if parts.len() == 0 { "irrational factor" } else {
-    loop i {
-      initial .out = "";
+    chunks = loop i {
+      initial .out: [Utf8String] = [];
       while i < parts.len();
       s = parts[i] else #outOfBounds -> "";
-      out' = if i == 0 then s else out ++ " * " ++ s;
-    }.out
+      out' = if i == 0 then out.push(s) else out.push(" * ").push(s);
+    }.out;
+    str_join_balanced(chunks)
   }
 }

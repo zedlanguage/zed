@@ -20,11 +20,17 @@ import domains.core_num.{int_bit_len};
 
 import domains.interval.{Interval, iv_closed};
 
-/// Sign class of a non-empty interval: `0` nonnegative, `1` negative, `2` straddling zero.
-local sign_class(lo: Bound, hi: Bound) -> int = if bound_ge(lo, #finite(v: 0)) then 0 else if bound_lt(
-  hi,
+/// Maximum shift/width budget matching Rust `u16::MAX`.
+local MAX_BIT_SHIFT = 65535;
+
+/// Sign class of a non-empty interval (`#nonNeg`, `#neg`, or `#mixed` straddling zero).
+local type SignClass = #nonNeg | #neg | #mixed;
+
+/// Sign class of a non-empty interval: `#nonNeg` nonnegative, `#neg` negative, `#mixed` straddling zero.
+local sign_class(lo: Bound, hi: Bound) -> SignClass = if bound_ge(
+  lo,
   #finite(v: 0),
-) then 1 else 2;
+) then #nonNeg else if bound_lt(hi, #finite(v: 0)) then #neg else #mixed;
 
 /// Smallest $n$ with $\text{lo} \ge -2^n$ (`0` when nonnegative, `-1` encodes unbounded $-\infty$).
 local neg_width(lo: Bound) -> int = match lo {
@@ -49,10 +55,12 @@ local max_width(ws: [int]) -> int = loop k {
 }.acc;
 
 /// $-2^n$ as a lower bound ($-\infty$ when unbounded or $n > 65535$, matching the Rust `u16` budget).
-local neg_pow2(n: int) -> Bound = if n < 0 || n > 65535 then #negInf else #finite(v: -shl(1, n));
+local neg_pow2(n: int) -> Bound = if n < 0 || n > MAX_BIT_SHIFT then #negInf else #finite(v: -shl(1, n));
 
 /// $2^n - 1$ as an upper bound ($+\infty$ when unbounded or $n > 65535$).
-local pow2_minus_one(n: int) -> Bound = if n < 0 || n > 65535 then #posInf else #finite(v: shl(1, n) - 1);
+local pow2_minus_one(n: int) -> Bound = if n < 0 || n > MAX_BIT_SHIFT then #posInf else #finite(
+  v: shl(1, n) - 1,
+);
 
 /// Exact endpoint image of $\lnot x = -x - 1$ (swapping $\pm\infty$).
 local bound_not(b: Bound) -> Bound = match b {
@@ -67,7 +75,7 @@ local bound_not(b: Bound) -> Bound = match b {
 /// - [a]: Operand interval.
 ///
 /// ## Returns
-/// Complemented [Interval].
+/// Complemented `Interval`.
 iv_bit_not(a: Interval) -> Interval = match a {
   #empty -> #empty,
   #range(lo, hi) -> #range(lo: bound_not(hi), hi: bound_not(lo)),
@@ -80,12 +88,11 @@ iv_bit_not(a: Interval) -> Interval = match a {
 /// - [k]: Non-negative shift amount (`<= 65535`).
 ///
 /// ## Returns
-/// Shifted [Interval].
+/// Shifted `Interval`.
 iv_shl(a: Interval, k: int) -> Interval = match a {
   #empty -> #empty,
-  #range(lo, hi) -> if k < 0 { #range(lo: #negInf, hi: #posInf) } else if k == 0 { a } else if k > 65535 {
-    #range(lo: #negInf, hi: #posInf)
-  } else {
+  #range(lo, hi) -> if k < 0 { #range(lo: #negInf, hi: #posInf) } else if k == 0 { a } else if k
+    > MAX_BIT_SHIFT { #range(lo: #negInf, hi: #posInf) } else {
     s = #finite(v: shl(1, k));
     #range(lo: bound_mul_endpoint(lo, s), hi: bound_mul_endpoint(hi, s))
   },
@@ -98,12 +105,11 @@ iv_shl(a: Interval, k: int) -> Interval = match a {
 /// - [k]: Non-negative shift amount (`<= 65535`).
 ///
 /// ## Returns
-/// Shifted [Interval].
+/// Shifted `Interval`.
 iv_shr(a: Interval, k: int) -> Interval = match a {
   #empty -> #empty,
-  #range(lo, hi) -> if k < 0 { #range(lo: #negInf, hi: #posInf) } else if k == 0 { a } else if k > 65535 {
-    #range(lo: #negInf, hi: #posInf)
-  } else {
+  #range(lo, hi) -> if k < 0 { #range(lo: #negInf, hi: #posInf) } else if k == 0 { a } else if k
+    > MAX_BIT_SHIFT { #range(lo: #negInf, hi: #posInf) } else {
     d = shl(1, k);
     #range(lo: bound_div_floor_by_nonzero(lo, d), hi: bound_div_floor_by_nonzero(hi, d))
   },
@@ -113,10 +119,12 @@ iv_shr(a: Interval, k: int) -> Interval = match a {
 local and_ranges(l1: Bound, h1: Bound, l2: Bound, h2: Bound) -> Interval {
   s1 = sign_class(l1, h1);
   s2 = sign_class(l2, h2);
-  lo = if s1 == 0 || s2 == 0 then #finite(v: 0) else neg_pow2(max_width([neg_width(l1), neg_width(l2)]));
-  hi = if s1 == s2 && s1 != 2 { bound_min(h1, h2) } else if s1 == 0 { h1 } else if s2 == 0 { h2 } else {
-    bound_max(h1, h2)
-  };
+  lo = if s1 == #nonNeg || s2 == #nonNeg then #finite(v: 0) else neg_pow2(
+    max_width([neg_width(l1), neg_width(l2)]),
+  );
+  hi = if s1 == s2 && s1 != #mixed { bound_min(h1, h2) } else if s1 == #nonNeg { h1 } else if s2 == #nonNeg {
+    h2
+  } else { bound_max(h1, h2) };
   iv_closed(lo, hi)
 }
 
@@ -124,8 +132,8 @@ local and_ranges(l1: Bound, h1: Bound, l2: Bound, h2: Bound) -> Interval {
 local or_ranges(l1: Bound, h1: Bound, l2: Bound, h2: Bound) -> Interval {
   s1 = sign_class(l1, h1);
   s2 = sign_class(l2, h2);
-  lo = if s1 == s2 && s1 != 2 then bound_max(l1, l2) else bound_min(l1, l2);
-  hi = if s1 == 1 || s2 == 1 then #finite(v: -1) else pow2_minus_one(
+  lo = if s1 == s2 && s1 != #mixed then bound_max(l1, l2) else bound_min(l1, l2);
+  hi = if s1 == #neg || s2 == #neg then #finite(v: -1) else pow2_minus_one(
     max_width([pos_width(h1), pos_width(h2)]),
   );
   iv_closed(lo, hi)
@@ -136,7 +144,7 @@ local xor_ranges(l1: Bound, h1: Bound, l2: Bound, h2: Bound) -> Interval {
   s1 = sign_class(l1, h1);
   s2 = sign_class(l2, h2);
   n = max_width([neg_width(l1), neg_width(l2), pos_width(h1), pos_width(h2)]);
-  if s1 == 2 || s2 == 2 { iv_closed(neg_pow2(n), pow2_minus_one(n)) } else if s1 == s2 {
+  if s1 == #mixed || s2 == #mixed { iv_closed(neg_pow2(n), pow2_minus_one(n)) } else if s1 == s2 {
     iv_closed(#finite(v: 0), pow2_minus_one(n))
   } else { iv_closed(neg_pow2(n), #finite(v: -1)) }
 }
@@ -148,7 +156,7 @@ local xor_ranges(l1: Bound, h1: Bound, l2: Bound, h2: Bound) -> Interval {
 /// - [b]: Right operand interval.
 ///
 /// ## Returns
-/// Sound result [Interval].
+/// Sound result `Interval`.
 iv_bit_and(a: Interval, b: Interval) -> Interval = match a {
   #empty -> #empty,
   #range(l1, h1) -> match b { #empty -> #empty, #range(l2, h2) -> and_ranges(l1, h1, l2, h2) },
@@ -161,7 +169,7 @@ iv_bit_and(a: Interval, b: Interval) -> Interval = match a {
 /// - [b]: Right operand interval.
 ///
 /// ## Returns
-/// Sound result [Interval].
+/// Sound result `Interval`.
 iv_bit_or(a: Interval, b: Interval) -> Interval = match a {
   #empty -> #empty,
   #range(l1, h1) -> match b { #empty -> #empty, #range(l2, h2) -> or_ranges(l1, h1, l2, h2) },
@@ -174,7 +182,7 @@ iv_bit_or(a: Interval, b: Interval) -> Interval = match a {
 /// - [b]: Right operand interval.
 ///
 /// ## Returns
-/// Sound result [Interval].
+/// Sound result `Interval`.
 iv_bit_xor(a: Interval, b: Interval) -> Interval = match a {
   #empty -> #empty,
   #range(l1, h1) -> match b { #empty -> #empty, #range(l2, h2) -> xor_ranges(l1, h1, l2, h2) },

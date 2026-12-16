@@ -4,7 +4,7 @@
 //! helpers (`Ord`) used across `int`, `arith`, `rat`, `float`, and `float16`. All operations are pure (`O(1)`
 //! time and memory).
 
-import num.consts.{ASCII_DIGIT_0, DEC_BASE, NIBBLE_MASK};
+import num.consts.{ASCII_DIGIT_0, DEC_BASE, I64_SIGN_SHIFT, NIBBLE_MASK};
 
 /// Total three-way comparison outcome mirroring `std::cmp::Ordering`.
 ///
@@ -110,7 +110,9 @@ ord_then(first: Ord, second: Ord) -> Ord = match first { #eq -> second, #lt -> #
 /// Canonical base-10 `Utf8String` representation of [n].
 int_dec_str(n: int) -> Utf8String {
   // Handle zero and negative signs directly before extracting decimal digits.
-  if n == 0 { "0" } else if n < 0 { "-" ++ int_dec_str(-n) } else {
+  if n == 0 { "0" } else if n == -shl(1, I64_SIGN_SHIFT) { "-9223372036854775808" } else if n < 0 {
+    "-" ++ int_dec_str(-n)
+  } else {
     // Collect digits least-significant first so division runs in O(log10 n).
     rev = loop {
       initial rem = n;

@@ -410,6 +410,44 @@ iroot(n: int, k: int) -> int | #invalidRoot = if k <= 0 { #invalidRoot } else if
   if n < 0 then -root_mag else root_mag
 };
 
+/// ASCII code point for `'0'` (`48`).
+local ASCII_DIGIT_0 = 48;
+
+/// Maximum base-10 digit value (`9`).
+local DEC_MAX_DIGIT = 9;
+
+/// Joins [chunks] via balanced pairwise concatenation in `O(n log n)` total work (zero quadratic prefix
+/// rebuilding).
+///
+/// ## Params
+/// - [chunks]: Ordered string pieces.
+///
+/// ## Returns
+/// Concatenated `Utf8String`.
+str_join_balanced(chunks: [Utf8String]) -> Utf8String = if chunks.len() == 0 { "" } else {
+  joined = loop {
+    initial .cur = chunks;
+    while cur.len() > 1;
+    n = cur.len();
+    next = loop {
+      initial i = 0;
+      initial .out: [Utf8String] = [];
+      while i < n;
+      a = cur[i] else #outOfBounds -> "";
+      if i + 1 < n {
+        b = cur[i + 1] else #outOfBounds -> "";
+        out' = out.push(a ++ b);
+        i' = i + 2;
+      } else {
+        out' = out.push(a);
+        i' = i + 1;
+      };
+    }.out;
+    cur' = next;
+  }.cur;
+  joined[0] else #outOfBounds -> ""
+};
+
 /// Formats an arbitrary-precision signed integer [n] into canonical base-10 decimal text.
 ///
 /// ## Params
@@ -426,14 +464,15 @@ int_to_dec(n: int) -> Utf8String = if n == 0 { "0" } else {
     digits' = digits.push(cur mod 10);
     cur' = cur div 10;
   }.digits;
-  body = loop {
+  pieces = loop {
     initial idx = rev.len() - 1;
-    initial .out = "";
+    initial .out: [Utf8String] = [];
     while idx >= 0;
     d = rev[idx] else #outOfBounds -> 0;
-    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
-    out' = out ++ ch;
+    ch = if d >= 0 && d <= DEC_MAX_DIGIT then from_codepoint(ASCII_DIGIT_0 + d) else "0";
+    out' = out.push(ch);
     idx' = idx - 1;
   }.out;
+  body = str_join_balanced(pieces);
   if neg then "-" ++ body else body
 };

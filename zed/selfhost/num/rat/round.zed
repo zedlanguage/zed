@@ -63,16 +63,16 @@ type RoundMode = #floor | #ceil | #trunc | #awayFromZero | #tiesEven | #tiesAway
 /// - [idx]: Original zero-based weight index for deterministic tie-breaking.
 struct RemSlot { rem: Int, idx: int }
 
-/// Rounds [r] to an exact [Int] under [mode].
+/// Rounds [r] to an exact `Int` under [mode].
 ///
 /// Mirrors `crates/zed-num/src/rat/float_conv.rs::Rat::round_int`.
 ///
 /// ## Params
-/// - [r]: Exact canonical [Rat].
+/// - [r]: Exact canonical `Rat`.
 /// - [mode]: Deterministic [RoundMode].
 ///
 /// ## Returns
-/// Exact rounded [Int].
+/// Exact rounded `Int`.
 rat_round_int(r: Rat, mode: RoundMode) -> Int {
   // Split `r = q + frac` with `q = floor(r)` and `0 <= frac < 1`; integers need no rounding.
   q = rat_floor(r);
@@ -96,28 +96,28 @@ rat_round_int(r: Rat, mode: RoundMode) -> Int {
 /// Rounds [r] to the nearest integer, ties to even.
 ///
 /// ## Params
-/// - [r]: Exact canonical [Rat].
+/// - [r]: Exact canonical `Rat`.
 ///
 /// ## Returns
-/// Exact rounded [Int].
+/// Exact rounded `Int`.
 rat_round_ties_even(r: Rat) -> Int = rat_round_int(r, #tiesEven);
 
 /// Rounds [r] to the nearest integer, ties away from zero.
 ///
 /// ## Params
-/// - [r]: Exact canonical [Rat].
+/// - [r]: Exact canonical `Rat`.
 ///
 /// ## Returns
-/// Exact rounded [Int].
+/// Exact rounded `Int`.
 rat_round_ties_away(r: Rat) -> Int = rat_round_int(r, #tiesAway);
 
 /// Rounds [r] away from zero to the nearest integer.
 ///
 /// ## Params
-/// - [r]: Exact canonical [Rat].
+/// - [r]: Exact canonical `Rat`.
 ///
 /// ## Returns
-/// Exact rounded [Int].
+/// Exact rounded `Int`.
 rat_away_from_zero(r: Rat) -> Int = rat_round_int(r, #awayFromZero);
 
 /// Computes exact decimal scale factor $10^k$ guarded by `DEFAULT_POW_MAX_BITS`.
@@ -148,12 +148,12 @@ local decimal_scale(k: int) -> Rat | NumError {
 /// Fails closed with `#exponentOverflow` when $10^{|k|}$ exceeds `DEFAULT_POW_MAX_BITS`.
 ///
 /// ## Params
-/// - [r]: Exact canonical [Rat].
+/// - [r]: Exact canonical `Rat`.
 /// - [k]: Decimal place precision (may be negative, zero, or positive).
 /// - [mode]: Deterministic [RoundMode].
 ///
 /// ## Returns
-/// Rounded canonical [Rat], or [NumError].
+/// Rounded canonical `Rat`, or `NumError`.
 ///
 /// ## Fails
 /// - [#exponentOverflow]: Raised when $10^{|k|}$ exceeds `DEFAULT_POW_MAX_BITS`.
@@ -302,12 +302,12 @@ local allocate_units(total: Int, weights: [Int], w_sum: Int) -> [Int] {
 /// any weight is negative, all weights sum to zero, or $r \cdot 10^k$ is not an exact integer.
 ///
 /// ## Params
-/// - [r]: Exact canonical total [Rat] to allocate.
+/// - [r]: Exact canonical total `Rat` to allocate.
 /// - [weights]: Array of non-negative integer weights.
 /// - [k]: Decimal place precision.
 ///
 /// ## Returns
-/// Allocated shares summing to [r], `#none` on invalid inputs, or [NumError].
+/// Allocated shares summing to [r], `#none` on invalid inputs, or `NumError`.
 ///
 /// ## Fails
 /// - [#exponentOverflow]: Raised when $10^{|k|}$ exceeds `DEFAULT_POW_MAX_BITS`.

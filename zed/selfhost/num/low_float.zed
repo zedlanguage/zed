@@ -127,24 +127,16 @@ float_format_tag(fmt: FloatFormat) -> int = match fmt {
 };
 
 /// Decodes a canonical format discriminator (`0..=14`) into a [FloatFormat].
-float_format_from_tag(tag: int) -> FloatFormat | #none = match tag {
-  0 -> #f128,
-  1 -> #f64,
-  2 -> #f32,
-  3 -> #tf32,
-  4 -> #f16,
-  5 -> #bf16,
-  6 -> #f8e4m3,
-  7 -> #f8e4m3fn,
-  8 -> #f8e4m3fnuz,
-  9 -> #f8e5m2,
-  10 -> #f8e5m2fnuz,
-  11 -> #f6e2m3,
-  12 -> #f6e3m2,
-  13 -> #f4e2m1,
-  14 -> #e8m0,
-  _ -> #none,
-};
+float_format_from_tag(tag: int) -> FloatFormat | #none = if tag == FMT_TAG_F128 { #f128 } else if tag
+  == FMT_TAG_F64 { #f64 } else if tag == FMT_TAG_F32 { #f32 } else if tag == FMT_TAG_TF32 {
+  #tf32
+} else if tag == FMT_TAG_F16 { #f16 } else if tag == FMT_TAG_BF16 { #bf16 } else if tag == FMT_TAG_F8E4M3 {
+  #f8e4m3
+} else if tag == FMT_TAG_F8E4M3FN { #f8e4m3fn } else if tag == FMT_TAG_F8E4M3FNUZ { #f8e4m3fnuz } else if tag
+  == FMT_TAG_F8E5M2 { #f8e5m2 } else if tag == FMT_TAG_F8E5M2FNUZ { #f8e5m2fnuz } else if tag
+  == FMT_TAG_F6E2M3 { #f6e2m3 } else if tag == FMT_TAG_F6E3M2 { #f6e3m2 } else if tag == FMT_TAG_F4E2M1 {
+  #f4e2m1
+} else if tag == FMT_TAG_E8M0 { #e8m0 } else { #none };
 
 /// Packs [fmt] and [overflow] into a single `u8` tag byte (`bit 7 = saturate`).
 encode_format_tag(fmt: FloatFormat, overflow: OverflowMode) -> int = bitOr(
@@ -185,7 +177,7 @@ local mk_spec(
 
 /// Returns the static [FloatFormatSpec] for [fmt].
 float_format_spec(fmt: FloatFormat) -> FloatFormatSpec = match fmt {
-  #f128 -> mk_spec(15, 112, 16383, -16382, 16383, true, true, true, 1.7976931348623157e308),
+  #f128 -> mk_spec(15, 112, 16383, -16382, 16383, true, true, true, 1.0 / 0.0),
   #f64 -> mk_spec(11, 52, 1023, -1022, 1023, true, true, true, 1.7976931348623157e308),
   #f32 -> mk_spec(8, 23, 127, -126, 127, true, true, true, 3.4028234663852886e38),
   #tf32 -> mk_spec(8, 10, 127, -126, 127, true, true, true, 3.4011621342146535e38),
@@ -370,7 +362,10 @@ local round_ratio_by_format(num: Int, den: Int, neg: bool, fmt: FloatFormat, ove
     spec = float_format_spec(fmt);
     if int_is_zero(num) { signed_zero(neg, spec.has_signed_zero) } else if fmt == #f128 || fmt == #f64 {
       signed_n = if neg then int_neg(num) else num;
-      rat_to_f64_rne(Rat(num: signed_n, den:))
+      res = rat_to_f64_rne(Rat(num: signed_n, den:));
+      if fmt == #f64 && (res == 1.0 / 0.0 || res == -1.0 / 0.0) { overflow_value(neg, spec, overflow) } else {
+        res
+      }
     } else {
       prec = spec.mant_bits + 1;
       diff = int_bit_len(num) - int_bit_len(den);

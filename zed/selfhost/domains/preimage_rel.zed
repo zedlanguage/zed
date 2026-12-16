@@ -186,18 +186,17 @@ local struct LocalVarMap { global_to_local: Map(int, int), local_to_global: [int
 ///
 /// ## Returns
 /// Tuple `(next_map, local_var)`.
-local local_intern(m: LocalVarMap, global: VarId) -> (LocalVarMap, VarId) = match m.global_to_local.get(
-  global.id,
-) {
-  #notFound -> {
-    loc = m.local_to_global.len;
-    m1 = LocalVarMap(
-      global_to_local: m.global_to_local.set(global.id, loc),
-      local_to_global: m.local_to_global.push(global.id),
-    );
-    (m1, VarId(id: loc))
+local local_intern(m: LocalVarMap, global: VarId) -> (LocalVarMap, VarId) = match m {
+  LocalVarMap(global_to_local: g2l, local_to_global: l2g) -> match g2l.get(global.id) {
+    #notFound -> {
+      loc = l2g.len;
+      (
+        LocalVarMap(global_to_local: g2l.set(global.id, loc), local_to_global: l2g.push(global.id)),
+        VarId(id: loc),
+      )
+    },
+    loc -> (LocalVarMap(global_to_local: g2l, local_to_global: l2g), VarId(id: loc)),
   },
-  loc -> (m, VarId(id: loc)),
 };
 
 /// Remaps one `UtvpiConstraint` onto dense local variable handles.

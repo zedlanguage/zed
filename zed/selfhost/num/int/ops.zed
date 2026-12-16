@@ -1,4 +1,4 @@
-//! Division, remainder, exponentiation, shifts, and GCD/LCM methods for [Int].
+//! Division, remainder, exponentiation, shifts, and GCD/LCM methods for `Int`.
 //!
 //! Mirrors the second half of `crates/zed-num/src/int.rs` (`div_floor`, `mod_floor`, `div_euclid`,
 //! `rem_euclid`, `rem_positive`, `pow`, `pow2`, `gcd`, `lcm`, and `gcd_u64`), separated into `num.int.ops` to
@@ -174,7 +174,7 @@ int_rem_positive(a: Int, modulus: Int) -> Int | NumError = if !int_is_positive(
 /// - [exp]: Non-negative integer exponent (`exp >= 0`).
 ///
 /// ## Returns
-/// Exact canonical [Int] equal to $base^{exp}$.
+/// Exact canonical `Int` equal to $base^{exp}$.
 int_pow_u32(base: Int, exp: int) -> Int {
   if exp <= 0 { int_one() } else {
     match base.repr {
@@ -197,7 +197,7 @@ int_pow_u32(base: Int, exp: int) -> Int {
 /// - [shift]: Non-negative bit shift ($0 \le shift \le 65535$).
 ///
 /// ## Returns
-/// Canonical [Int] equal to $2^{shift}$.
+/// Canonical `Int` equal to $2^{shift}$.
 int_pow2(shift: int[0..]) -> Int = if shift < I64_SIGN_SHIFT { Int(repr: #small(shl(1, shift))) } else {
   // As in Rust `Int::pow2`, shifts below 63 fit the `#small` range; larger shifts build limbs.
   int_from_bigint(false, limbs_shl([1], shift))
@@ -210,7 +210,7 @@ int_pow2(shift: int[0..]) -> Int = if shift < I64_SIGN_SHIFT { Int(repr: #small(
 /// - [shift]: Non-negative bit shift.
 ///
 /// ## Returns
-/// Canonical [Int] equal to $x \cdot 2^{shift}$.
+/// Canonical `Int` equal to $x \cdot 2^{shift}$.
 int_shl(x: Int, shift: int) -> Int {
   if shift <= 0 || int_is_zero(x) { x } else {
     // Shift the magnitude left by [shift] bits and keep the sign.
@@ -222,11 +222,11 @@ int_shl(x: Int, shift: int) -> Int {
 /// Exact unsigned magnitude right shift $\lfloor |x| / 2^{shift} \rfloor$.
 ///
 /// ## Params
-/// - [x]: [Int] operand whose magnitude is shifted right.
+/// - [x]: `Int` operand whose magnitude is shifted right.
 /// - [shift]: Non-negative bit shift.
 ///
 /// ## Returns
-/// Non-negative canonical [Int] equal to $\lfloor |x| / 2^{shift} \rfloor$.
+/// Non-negative canonical `Int` equal to $\lfloor |x| / 2^{shift} \rfloor$.
 int_shr_mag(x: Int, shift: int) -> Int {
   if shift <= 0 { int_abs(x) } else {
     // Shift the magnitude right by [shift] bits; the result is always nonnegative.
@@ -260,7 +260,7 @@ gcd_u64(a: int, b: int) -> int = loop {
 /// - [b]: Second integer operand.
 ///
 /// ## Returns
-/// Canonical non-negative [Int] equal to $\gcd(a, b)$.
+/// Canonical non-negative `Int` equal to $\gcd(a, b)$.
 int_gcd(a: Int, b: Int) -> Int = match a.repr {
   #small(sa) -> match b.repr {
     // Two small operands use the machine loop; any big operand switches to limb GCD on the magnitudes.
@@ -280,7 +280,7 @@ int_gcd(a: Int, b: Int) -> Int = match a.repr {
 /// - [b]: Second integer operand.
 ///
 /// ## Returns
-/// Canonical non-negative [Int] equal to $\operatorname{lcm}(a, b)$.
+/// Canonical non-negative `Int` equal to $\operatorname{lcm}(a, b)$.
 int_lcm(a: Int, b: Int) -> Int {
   if int_is_zero(a) || int_is_zero(b) { int_zero() } else {
     g = int_gcd(a, b);

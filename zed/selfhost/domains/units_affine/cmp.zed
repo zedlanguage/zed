@@ -33,6 +33,12 @@ import domains.units_affine.types.{
   nkind_name,
 };
 
+/// Maximum exact integer magnitude representable in IEEE 754 binary64 ($2^{53}$).
+local F64_MAX_EXACT_INT = 9007199254740992;
+
+/// Maximum exact integer magnitude representable in IEEE 754 binary32 ($2^{24}$).
+local F32_MAX_EXACT_INT = 16777216;
+
 /// Exact comparison strategy produced by [plan_cross_unit_cmp] (`§4.11`).
 ///
 /// ## Variants
@@ -117,7 +123,7 @@ local mismatched_numeric_repairs(
   is_int_vs_float = lhs == #int && nkind_is_float(rhs) || rhs == #int && nkind_is_float(lhs);
   if is_int_vs_float {
     fk = if nkind_is_float(lhs) then lhs else rhs;
-    max_exact = if fk == #f64 then 9007199254740992 else 16777216;
+    max_exact = if fk == #f64 then F64_MAX_EXACT_INT else F32_MAX_EXACT_INT;
     min_exact = -max_exact;
     if int_bounds.has && int_bounds.lo >= min_exact && int_bounds.hi <= max_exact {
       [nkind_name(fk) ++ "(x)", "compare in `rat`"]

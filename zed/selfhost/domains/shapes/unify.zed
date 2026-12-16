@@ -40,11 +40,16 @@ import domains.shapes.offset_uf.{OffsetUnionFind, ouf_find_const, ouf_new};
 
 import domains.shapes.size_expr.{SizeExpr, size_display, size_eq, size_is_nonlinear, size_to_affine};
 
-import domains.shapes.unify_pass.{handle_collapsed_ineq, rewrite_eqs_pass, rewrite_via_uf, sync_uf_bounds};
+import domains.shapes.unify_pass.{rewrite_eqs_pass, rewrite_via_uf, sync_uf_bounds};
 
 import domains.shapes.unify_solve.{solve_active_constraints};
 
-import domains.shapes.unify_verify.{ShapeIneq, verify_solved_singletons};
+import domains.shapes.unify_verify.{
+  ShapeIneq,
+  handle_collapsed_ineq,
+  validate_affine_vars,
+  verify_solved_singletons,
+};
 
 import domains.units.ext_num.{int_to_dec};
 
@@ -182,9 +187,11 @@ unifier_new() -> ShapeUnifier = ShapeUnifier(var_bounds: [], equalities: [], ine
 /// ## Returns
 /// Pair `(next_unifier, var_id)`.
 unifier_fresh_var(u: ShapeUnifier) -> (ShapeUnifier, SizeVarId) {
-  id = SizeVarId(raw: u.var_bounds.len());
-  next = u with { var_bounds = u.var_bounds.push(iv_at_least(0)) };
-  (next, id)
+  vb = u.var_bounds;
+  eqs = u.equalities;
+  ineqs = u.inequalities;
+  id = SizeVarId(raw: vb.len());
+  (ShapeUnifier(var_bounds: vb.push(iv_at_least(0)), equalities: eqs, inequalities: ineqs), id)
 }
 
 /// Returns the number of allocated size variables in [u].
@@ -228,35 +235,13 @@ unifier_constrain_var_interval(u: ShapeUnifier, var: SizeVarId, interval: Interv
       ),
     )
   } else {
-    nb: [Interval] = u.var_bounds.set(var.raw, next) else #outOfBounds -> [];
-    #ok(unifier: u with { var_bounds = nb })
+    vb = u.var_bounds;
+    eqs = u.equalities;
+    ineqs = u.inequalities;
+    nb: [Interval] = vb.set(var.raw, next) else #outOfBounds -> [];
+    #ok(unifier: ShapeUnifier(var_bounds: nb, equalities: eqs, inequalities: ineqs))
   }
 };
-
-/// Validates that every `SizeVarId` referenced in [aff] is declared in [u].
-///
-/// ## Params
-/// - [u]: Current unifier.
-/// - [aff]: Affine size expression to validate.
-///
-/// ## Returns
-/// `#ok` when all variables are in range, or `#err(#unsatConstraints)`.
-local validate_affine_vars(u: ShapeUnifier, aff: AffineSize) -> #ok | #err(err: ShapeError) {
-  loop i {
-    initial .res: #ok | #err(err: ShapeError) = #ok;
-    while i < aff.terms.len() && shape_res_is_ok(res);
-    t = aff.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
-    if t.var.raw < 0 || t.var.raw >= u.var_bounds.len() {
-      vs = size_var_display(t.var);
-      res' = #err(
-        err: #unsatConstraints(
-          witness: witness_constant("unknown size variable `" ++ vs ++ "`"),
-          detail: "size variable `" ++ vs ++ "` is out of range",
-        ),
-      );
-    };
-  }.res
-}
 
 /// Adds an exact size equality `lhs == rhs` for [axis].
 ///
@@ -288,9 +273,9 @@ unifier_unify_size(u: ShapeUnifier, axis: int, lhs: SizeExpr, rhs: SizeExpr) -> 
     #none -> #ok(unifier: u),
     #some(la) -> match size_to_affine(rhs) {
       #none -> #ok(unifier: u),
-      #some(ra) -> match validate_affine_vars(u, la) {
+      #some(ra) -> match validate_affine_vars(u.var_bounds.len(), la) {
         #err(e) -> #err(err: e),
-        #ok -> match validate_affine_vars(u, ra) {
+        #ok -> match validate_affine_vars(u.var_bounds.len(), ra) {
           #err(e) -> #err(err: e),
           #ok -> {
             diff = aff_sub(la, ra);
@@ -309,7 +294,12 @@ unifier_unify_size(u: ShapeUnifier, axis: int, lhs: SizeExpr, rhs: SizeExpr) -> 
                   ),
                 )
               }
-            } else { #ok(unifier: u with { equalities = u.equalities.push(diff) }) }
+            } else {
+              vb = u.var_bounds;
+              eqs = u.equalities;
+              ineqs = u.inequalities;
+              #ok(unifier: ShapeUnifier(var_bounds: vb, equalities: eqs.push(diff), inequalities: ineqs))
+            }
           },
         },
       },
@@ -343,14 +333,25 @@ unifier_add_cmp(u: ShapeUnifier, lhs: SizeExpr, op: CmpOp, rhs: SizeExpr) -> #ok
     #none -> #ok(unifier: u),
     #some(la) -> match size_to_affine(rhs) {
       #none -> #ok(unifier: u),
-      #some(ra) -> match validate_affine_vars(u, la) {
+      #some(ra) -> match validate_affine_vars(u.var_bounds.len(), la) {
         #err(e) -> #err(err: e),
-        #ok -> match validate_affine_vars(u, ra) {
+        #ok -> match validate_affine_vars(u.var_bounds.len(), ra) {
           #err(e) -> #err(err: e),
           #ok -> {
             diff = aff_sub(la, ra);
-            if op == #eq { #ok(unifier: u with { equalities = u.equalities.push(diff) }) } else {
-              #ok(unifier: u with { inequalities = u.inequalities.push(ShapeIneq(expr: diff, op:)) })
+            vb = u.var_bounds;
+            eqs = u.equalities;
+            ineqs = u.inequalities;
+            if op == #eq {
+              #ok(unifier: ShapeUnifier(var_bounds: vb, equalities: eqs.push(diff), inequalities: ineqs))
+            } else {
+              #ok(
+                unifier: ShapeUnifier(
+                  var_bounds: vb,
+                  equalities: eqs,
+                  inequalities: ineqs.push(ShapeIneq(expr: diff, op:)),
+                ),
+              )
             }
           },
         },
@@ -359,7 +360,10 @@ unifier_add_cmp(u: ShapeUnifier, lhs: SizeExpr, op: CmpOp, rhs: SizeExpr) -> #ok
   }
 };
 
-/// Rewrites active inequalities via [uf] and handles collapsed constant rows.
+/// Extra fixpoint iteration headroom above variable count `n` in [unifier_solve].
+local UNIFY_FIXPOINT_SLACK = 4;
+
+/// Rewrites active inequalities via [uf] and absorbs collapsed constant or unary rows into [bounds].
 ///
 /// ## Params
 /// - [uf]: Offset union-find forest.
@@ -368,34 +372,39 @@ unifier_add_cmp(u: ShapeUnifier, lhs: SizeExpr, op: CmpOp, rhs: SizeExpr) -> #ok
 /// - [init_prog]: Prior progress flag.
 ///
 /// ## Returns
-/// `#ok(uf:, ineqs:, prog:)` or `#err(err:)`.
+/// `#ok(uf:, bounds:, ineqs:, prog:)` or `#err(err:)`.
 local rewrite_ineqs_pass(
   uf: OffsetUnionFind,
   bounds: [Interval],
   aineqs: [ShapeIneq],
   init_prog: bool,
-) -> #ok(uf: OffsetUnionFind, ineqs: [ShapeIneq], prog: bool) | #err(err: ShapeError) {
+) -> #ok(uf: OffsetUnionFind, bounds: [Interval], ineqs: [ShapeIneq], prog: bool) | #err(err: ShapeError) {
   st = loop j {
     initial .iu = uf;
+    initial .ib = bounds;
     initial .niq: [ShapeIneq] = [];
     initial .prog = init_prog;
     initial .res: #ok | #err(err: ShapeError) = #ok;
     while j < aineqs.len() && shape_res_is_ok(res);
     iq = aineqs[j] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
-    (nu, rw) = rewrite_via_uf(iu, bounds, iq.expr);
+    (nu, rw) = rewrite_via_uf(iu, ib, iq.expr);
     iu' = nu;
-    match handle_collapsed_ineq(rw, iq.op) {
+    match handle_collapsed_ineq(ib, rw, iq.op) {
       #err(e) -> {
         res' = #err(err: e);
       },
-      #ok(handled) -> if handled {
-        prog' = true;
-      } else {
-        niq' = niq.push(ShapeIneq(expr: rw, op: iq.op));
+      #ok(nb, absorbed, narrowed) -> {
+        ib' = nb;
+        if narrowed {
+          prog' = true;
+        };
+        if !absorbed {
+          niq' = niq.push(ShapeIneq(expr: rw, op: iq.op));
+        };
       },
     };
   };
-  match st.res { #err(e) -> #err(err: e), #ok -> #ok(uf: st.iu, ineqs: st.niq, prog: st.prog) }
+  match st.res { #err(e) -> #err(err: e), #ok -> #ok(uf: st.iu, bounds: st.ib, ineqs: st.niq, prog: st.prog) }
 }
 
 /// Solves the accumulated affine shape system in strictly $O((V + E) \log V)$ time.
@@ -407,7 +416,7 @@ local rewrite_ineqs_pass(
 /// `#ok(sol:)` [ShapeSolution] on satisfiability, or `#err(err:)` on UNSAT / structural refusal.
 unifier_solve(u: ShapeUnifier) -> #ok(sol: ShapeSolution) | #err(err: ShapeError) {
   n = u.var_bounds.len();
-  max_iters = n + 4;
+  max_iters = n + UNIFY_FIXPOINT_SLACK;
   st = loop iter {
     initial .b = u.var_bounds;
     initial .uf = ouf_new(n);
@@ -428,19 +437,19 @@ unifier_solve(u: ShapeUnifier) -> #ok(sol: ShapeSolution) | #err(err: ShapeError
           #err(e) -> {
             res' = #err(err: e);
           },
-          #ok(u3, niq, prog) -> if prog {
+          #ok(u3, b2_ineq, niq, prog) -> if prog {
             uf' = u3;
-            b' = b2;
+            b' = b2_ineq;
             aeqs' = neqs;
             aineqs' = niq;
           } else if neqs.len() == 0 && niq.len() == 0 {
             uf' = u3;
-            b' = b2;
+            b' = b2_ineq;
             aeqs' = neqs;
             aineqs' = niq;
             done' = true;
           } else {
-            match solve_active_constraints(b2, neqs, niq) {
+            match solve_active_constraints(b2_ineq, neqs, niq) {
               #err(e) -> {
                 res' = #err(err: e);
               },

@@ -2,7 +2,7 @@
 //!
 //! Mirrors `crates/zed-num/src/arith.rs::crt_many` (`A1-09`/`C1-08`): validates all input moduli upfront in
 //! `O(k)`, canonicalizes by `(modulus, rem_norm)` in `O(k log k)`, detects same-modulus conflicts
-//! immediately, and reduces via an iterative bottom-up balanced binary tree of pairwise [crt] merges.
+//! immediately, and reduces via an iterative bottom-up balanced binary tree of pairwise `crt` merges.
 
 import num.arith.{CrtPair, crt};
 
@@ -15,8 +15,8 @@ import num.int.ops.{int_mod_floor_nonzero};
 /// Canonical `(modulus, rem)` ordering comparator used to make [crt_many] permutation-invariant.
 ///
 /// ## Params
-/// - [a]: Left [CrtPair].
-/// - [b]: Right [CrtPair].
+/// - [a]: Left `CrtPair`.
+/// - [b]: Right `CrtPair`.
 ///
 /// ## Returns
 /// Lexicographic [Ord] comparing `modulus` first, then `rem`.
@@ -63,13 +63,13 @@ local merge_crt_runs(cur: [CrtPair], out: [CrtPair], start: int, mid: int, end: 
   }.acc
 }
 
-/// Bottom-up iterative merge sort over [CrtPair] arrays in `O(k log k)` time.
+/// Bottom-up iterative merge sort over `CrtPair` arrays in `O(k log k)` time.
 ///
 /// ## Params
-/// - [xs]: Unsorted [CrtPair] array.
+/// - [xs]: Unsorted `CrtPair` array.
 ///
 /// ## Returns
-/// Sorted [CrtPair] array ordered by `(modulus, rem)`.
+/// Sorted `CrtPair` array ordered by `(modulus, rem)`.
 local sort_crt_pairs(xs: [CrtPair]) -> [CrtPair] {
   n = xs.len;
   if n <= 1 { xs } else {
@@ -93,10 +93,10 @@ local sort_crt_pairs(xs: [CrtPair]) -> [CrtPair] {
   }
 }
 
-/// Deduplicates sorted [CrtPair] entries and detects same-modulus residue conflicts.
+/// Deduplicates sorted `CrtPair` entries and detects same-modulus residue conflicts.
 ///
 /// ## Params
-/// - [sorted]: Normalized [CrtPair] slice sorted by `(modulus, rem)`.
+/// - [sorted]: Normalized `CrtPair` slice sorted by `(modulus, rem)`.
 ///
 /// ## Returns
 /// Deduplicated layer, or `#none` when two pairs share a modulus with different residues.
@@ -191,64 +191,66 @@ local crt_merge_pass(layer: [CrtPair], max_bits: int) -> [CrtPair] | #none | Num
 /// - [max_bits]: Maximum allowed combined modulus bit width.
 ///
 /// ## Returns
-/// Combined [CrtPair], `#none` if inconsistent, or `#modulusOverflow`.
+/// Combined `CrtPair`, `#none` if inconsistent, or `#modulusOverflow`.
 local reduce_crt_tree(init_layer: [CrtPair], max_bits: int) -> CrtPair | #none | NumError {
   def = CrtPair(rem: int_zero(), modulus: int_one());
   st = loop {
     initial .layer = init_layer;
-    initial .status = 0;
-    while layer.len > 1 && status == 0;
+    initial .status: #running | #inconsistent | #overflow = #running;
+    while layer.len > 1 && status == #running;
     pass = crt_merge_pass(layer, max_bits);
     match pass {
       #none -> {
-        status' = 1;
+        status' = #inconsistent;
       },
       #modulusOverflow(_) -> {
-        status' = 2;
+        status' = #overflow;
       },
       #nonPositiveModulus -> {
-        status' = 2;
+        status' = #overflow;
       },
       #divByZero -> {
-        status' = 2;
+        status' = #overflow;
       },
       #negativeExponent -> {
-        status' = 2;
+        status' = #overflow;
       },
       #negativeRoot -> {
-        status' = 2;
+        status' = #overflow;
       },
       #nonPositiveDegree -> {
-        status' = 2;
+        status' = #overflow;
       },
       #exponentOverflow(_) -> {
-        status' = 2;
+        status' = #overflow;
       },
       #invalidFloat -> {
-        status' = 2;
+        status' = #overflow;
       },
       nxt -> {
         layer' = nxt;
       },
     };
   };
-  if st.status == 1 { #none } else if st.status == 2 { #modulusOverflow(max_bits) } else {
-    st.layer[0] else #outOfBounds -> def
+  match st.status {
+    #inconsistent -> #none,
+    #overflow -> #modulusOverflow(max_bits),
+    #running -> st.layer[0] else #outOfBounds -> def,
   }
 }
 
-/// Solves a slice of congruences $[(r_i, m_i)]$ via a balanced binary tree of [crt] merges.
+/// Solves a slice of congruences $[(r_i, m_i)]$ via a balanced binary tree of `crt` merges.
 ///
 /// Mirrors `crates/zed-num/src/arith.rs::crt_many` (`A1-09`/`C1-08`): validates all moduli upfront in `O(k)`,
 /// canonicalizes by `(m, r_norm)` in `O(k log k)` for 100% permutation invariance, and refuses cleanly on
 /// non-positive or over-wide moduli.
 ///
 /// ## Params
-/// - [congruences]: Array of [CrtPair] congruences.
+/// - [congruences]: Array of `CrtPair` congruences.
 /// - [max_bits]: Maximum allowed combined modulus bit width.
 ///
 /// ## Returns
-/// Combined [CrtPair], `#none` if inconsistent, or [NumError].
+/// Combined `CrtPair`, `#none` if inconsistent, or `NumError`.
 ///
 /// ## Fails
 /// - [#nonPositiveModulus]: Any input modulus is $\le 0$.

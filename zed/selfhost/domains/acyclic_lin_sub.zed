@@ -34,7 +34,7 @@ import domains.refusal.{DomainRefusal, refusal_modulus_overflow};
 /// - [#normErr]: Denominator LCM exceeded `default_crt_max_bits()`.
 local type NormEqOut = #normSome(coeffs: [int], rhs_int: int) | #normUnsat | #normErr(err: DomainRefusal);
 
-/// Outcome of [substitute_singletons_fixpoint] and [build_active_rows].
+/// Outcome of [substitute_singletons_fixpoint] and `build_active_rows`.
 ///
 /// ## Variants
 /// - [#subActive]: Surviving non-singleton `rows` paired with tightened `bounds`.

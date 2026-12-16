@@ -153,13 +153,13 @@ canon_bf16_to_f32_bits(x: CanonBf16) -> int = shl(x.bits, BITS_16);
 /// Exact `f64` value equal to [x].
 canon_bf16_to_f64(x: CanonBf16) -> f64 = f32_bits_to_f64(canon_bf16_to_f32_bits(x));
 
-/// Returns the IEEE 754 [FloatClass] of [x].
+/// Returns the IEEE 754 `FloatClass` of [x].
 ///
 /// ## Params
 /// - [x]: Canonical [CanonBf16].
 ///
 /// ## Returns
-/// Exact [FloatClass] variant.
+/// Exact `FloatClass` variant.
 canon_bf16_classify(x: CanonBf16) -> FloatClass {
   // Field layout: 1 sign bit, 8 exponent bits, 7 fraction bits.
   exp = bitAnd(shr(x.bits, BF16_FRAC_BITS), F32_EXP_MASK);
@@ -256,7 +256,7 @@ canon_bf16_next_down(x: CanonBf16) -> CanonBf16 {
 /// - [b]: Right [CanonBf16].
 ///
 /// ## Returns
-/// Exact IEEE 754 `totalOrder` [Ord].
+/// Exact IEEE 754 `totalOrder` `Ord`.
 canon_bf16_cmp(a: CanonBf16, b: CanonBf16) -> Ord = ord_cmp_int(
   // IEEE total-order keys: `-0 < +0`, and the canonical (positive) NaN sorts above `+Inf`.
   total_order_key_u16(a.bits),

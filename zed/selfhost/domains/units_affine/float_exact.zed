@@ -157,26 +157,13 @@ cmp_float_scaled_f32(x: CanonF32, p: int, y: CanonF32, q: int) -> Ordering | #no
   cmp_exact_decomposed(mx, ex, p, my, ey, q)
 };
 
-/// Exact comparison of affine point readings $x \cdot s_1 + o_1$ vs $y \cdot s_2 + o_2$ on IEEE 754
-/// `CanonF64` (`§4.10`).
-///
-/// Propagates NaN as [#none] and handles identical affine maps and infinities directly.
-///
-/// ## Params
-/// - [x]: Left binary64 reading.
-/// - [s1]: Positive rational scale of left point unit.
-/// - [o1]: Rational offset of left point unit.
-/// - [y]: Right binary64 reading.
-/// - [s2]: Positive rational scale of right point unit.
-/// - [o2]: Rational offset of right point unit.
-///
-/// ## Returns
-/// Exact `Ordering` or [#none] on NaN.
+/// Classifies an affine-scaled float operand as `-1` (`-inf`), `0` (finite), `1` (`+inf`), or `#none`
+/// (`0 * inf`).
 local affine_inf_class(is_inf: bool, is_neg: bool, scale: Rat) -> int | #none = if !is_inf {
   0
 } else if scale.num == 0 { #none } else if is_neg == scale.num < 0 { 1 } else { -1 };
 
-/// Reverses an optional [Ordering] (`#lt` <-> `#gt`), preserving `#eq` and `#none`.
+/// Reverses an optional `Ordering` (`#lt` <-> `#gt`), preserving `#eq` and `#none`.
 local reverse_ord(o: Ordering | #none) -> Ordering | #none = match o {
   #lt -> #gt,
   #eq -> #eq,
@@ -193,7 +180,21 @@ local cmp_affine_inf(x_inf: bool, x_neg: bool, s1: Rat, y_inf: bool, y_neg: bool
   }
 }
 
-/// Exactly compares `s1 * x + o1` against `s2 * y + o2` for canonical `f64` operands.
+/// Exact comparison of affine point readings $x \cdot s_1 + o_1$ vs $y \cdot s_2 + o_2$ on IEEE 754
+/// `CanonF64` (`§4.10`).
+///
+/// Propagates NaN as `#none` and handles identical affine maps and infinities directly.
+///
+/// ## Params
+/// - [x]: Left binary64 reading.
+/// - [s1]: Positive rational scale of left point unit.
+/// - [o1]: Rational offset of left point unit.
+/// - [y]: Right binary64 reading.
+/// - [s2]: Positive rational scale of right point unit.
+/// - [o2]: Rational offset of right point unit.
+///
+/// ## Returns
+/// Exact `Ordering` or `#none` on NaN.
 cmp_float_affine_f64(x: CanonF64, s1: Rat, o1: Rat, y: CanonF64, s2: Rat, o2: Rat) -> Ordering
   | #none = if f64_is_nan(x) || f64_is_nan(y) { #none } else if f64_is_inf(x) || f64_is_inf(y) {
   cmp_affine_inf(f64_is_inf(x), f64_is_sign_neg(x), s1, f64_is_inf(y), f64_is_sign_neg(y), s2)

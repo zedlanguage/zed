@@ -16,6 +16,9 @@ import domains.units_affine.float_core.{f32_add, f32_mul, f64_add, f64_mul};
 
 import domains.units_affine.types.{ConstNumericVal, cval_from_f32, cval_from_f64, cval_kind, nkind_name};
 
+/// Number of bits per byte (`8`).
+local BITS_PER_BYTE = 8;
+
 /// Applies a compiled affine [tr] to scalar constant [val] with exact IEEE 754 bit parity.
 ///
 /// Preserves signed `-0.0` on linear (`offset == 0.0`) float multiplications identically to Rust
@@ -33,7 +36,10 @@ local apply_affine_transform(tr: AffineTransform, val: ConstNumericVal) -> Const
     _ -> val,
   },
   #exactInt(scale, offset) -> match val { #int(n) -> #int(val: n * scale + offset), _ -> val },
-  #bitToByteCeil -> match val { #int(n) -> #int(val: ceil_div(n, 8) else #divByZero -> 0), _ -> val },
+  #bitToByteCeil -> match val {
+    #int(n) -> #int(val: ceil_div(n, BITS_PER_BYTE) else #divByZero -> 0),
+    _ -> val,
+  },
   #floatSingleRounded(s64_b, o64_b, s32_b, o32_b) -> match val {
     #f64(x) -> {
       s = f64_from_bits(s64_b);

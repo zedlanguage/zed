@@ -175,34 +175,50 @@ local apply_factor_pow(out: BaseExpansion, base: Rat, exp: Rat) -> BaseExpansion
 /// ## Returns
 /// Updated [BaseExpansion].
 local apply_factor_pow_frac(out: BaseExpansion, base: Rat, exp: Rat) -> BaseExpansion {
-  pos = find_frac_base(out.fractional_factors, base);
+  bv = out.base_vec;
+  rf = out.rational_factor;
+  pp = out.pi_power;
+  ff = out.fractional_factors;
+  pos = find_frac_base(ff, base);
   if pos >= 0 {
-    prev = out.fractional_factors[pos] else #outOfBounds -> FracFactor(base:, exp: rat_zero());
+    prev = ff[pos] else #outOfBounds -> FracFactor(base:, exp: rat_zero());
     combined = rat_add(prev.exp, exp);
     if rat_is_zero(combined) {
-      out with { fractional_factors = swap_remove_frac(out.fractional_factors, pos) }
+      BaseExpansion(
+        base_vec: bv,
+        rational_factor: rf,
+        pi_power: pp,
+        fractional_factors: swap_remove_frac(ff, pos),
+      )
     } else if rat_is_int(combined) {
       match rat_pow_checked(base, combined.num, max_factor_bits()) {
-        #divByZero -> out with {
-          fractional_factors = out.fractional_factors.set(pos, FracFactor(base:, exp: combined))
-            else #outOfBounds -> [],
+        #divByZero -> {
+          ff2: [FracFactor] = ff.set(pos, FracFactor(base:, exp: combined)) else #outOfBounds -> [];
+          BaseExpansion(base_vec: bv, rational_factor: rf, pi_power: pp, fractional_factors: ff2)
         },
-        #overflow -> out with {
-          fractional_factors = out.fractional_factors.set(pos, FracFactor(base:, exp: combined))
-            else #outOfBounds -> [],
+        #overflow -> {
+          ff2: [FracFactor] = ff.set(pos, FracFactor(base:, exp: combined)) else #outOfBounds -> [];
+          BaseExpansion(base_vec: bv, rational_factor: rf, pi_power: pp, fractional_factors: ff2)
         },
-        powered -> out with {
-          rational_factor = rat_mul(out.rational_factor, powered),
-          fractional_factors = swap_remove_frac(out.fractional_factors, pos),
-        },
+        powered -> BaseExpansion(
+          base_vec: bv,
+          rational_factor: rat_mul(rf, powered),
+          pi_power: pp,
+          fractional_factors: swap_remove_frac(ff, pos),
+        ),
       }
     } else {
-      out with {
-        fractional_factors = out.fractional_factors.set(pos, FracFactor(base:, exp: combined))
-          else #outOfBounds -> [],
-      }
+      ff2: [FracFactor] = ff.set(pos, FracFactor(base:, exp: combined)) else #outOfBounds -> [];
+      BaseExpansion(base_vec: bv, rational_factor: rf, pi_power: pp, fractional_factors: ff2)
     }
-  } else { out with { fractional_factors = out.fractional_factors.push(FracFactor(base:, exp:)) } }
+  } else {
+    BaseExpansion(
+      base_vec: bv,
+      rational_factor: rf,
+      pi_power: pp,
+      fractional_factors: ff.push(FracFactor(base:, exp:)),
+    )
+  }
 }
 
 /// Computes $\text{lhs} \cdot \text{other}^{\text{exp}}$ exactly.

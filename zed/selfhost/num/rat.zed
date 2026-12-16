@@ -99,7 +99,7 @@ rat_new(num: Int, den: Int) -> Rat | NumError {
 /// - [r]: Canonical [Rat].
 ///
 /// ## Returns
-/// Numerator [Int].
+/// Numerator `Int`.
 rat_num(r: Rat) -> Int = r.num;
 
 /// Returns the strictly positive canonical denominator of [r].
@@ -108,7 +108,7 @@ rat_num(r: Rat) -> Int = r.num;
 /// - [r]: Canonical [Rat].
 ///
 /// ## Returns
-/// Strictly positive denominator [Int].
+/// Strictly positive denominator `Int`.
 rat_den(r: Rat) -> Int = r.den;
 
 /// Returns `true` when [r] is zero.
@@ -282,7 +282,7 @@ rat_div(a: Rat, b: Rat) -> Rat | NumError = match rat_recip(b) {
 /// - [max_bits]: Maximum allowed bit width of result numerator and denominator.
 ///
 /// ## Returns
-/// Canonical [Rat] power, or [NumError].
+/// Canonical [Rat] power, or `NumError`.
 ///
 /// ## Fails
 /// - [#divByZero]: Raised when $r = 0$ and $exp < 0$.
@@ -313,7 +313,7 @@ rat_pow_checked(r: Rat, exp: Int, max_bits: int) -> Rat | NumError {
 /// - [max_bits]: Maximum allowed bit width.
 ///
 /// ## Returns
-/// Canonical [Rat] power, or [NumError].
+/// Canonical [Rat] power, or `NumError`.
 local rat_pow_pos_checked(base: Rat, abs_exp: Int, max_bits: int) -> Rat | NumError {
   if int_is_zero(base.num) { if max_bits == 0 then #exponentOverflow(max_bits) else rat_zero() } else {
     match int_pow_checked(base.num, abs_exp, max_bits) {
@@ -346,7 +346,7 @@ local rat_pow_pos_checked(base: Rat, abs_exp: Int, max_bits: int) -> Rat | NumEr
 /// - [r]: Canonical [Rat].
 ///
 /// ## Returns
-/// Exact floor [Int].
+/// Exact floor `Int`.
 rat_floor(r: Rat) -> Int = int_div_floor_nonzero(r.num, r.den);
 
 /// Smallest integer $\ge r$ ($\lceil r \rceil$).
@@ -355,7 +355,7 @@ rat_floor(r: Rat) -> Int = int_div_floor_nonzero(r.num, r.den);
 /// - [r]: Canonical [Rat].
 ///
 /// ## Returns
-/// Exact ceiling [Int].
+/// Exact ceiling `Int`.
 rat_ceil(r: Rat) -> Int = int_neg(int_div_floor_nonzero(int_neg(r.num), r.den));
 
 /// Integer part of [r], rounding toward zero.
@@ -364,7 +364,7 @@ rat_ceil(r: Rat) -> Int = int_neg(int_div_floor_nonzero(int_neg(r.num), r.den));
 /// - [r]: Canonical [Rat].
 ///
 /// ## Returns
-/// Exact truncated [Int].
+/// Exact truncated `Int`.
 rat_trunc(r: Rat) -> Int = if int_is_negative(r.num) then rat_ceil(r) else rat_floor(r);
 
 /// Exact mathematical comparison between rational [r] and integer [rhs].
@@ -374,7 +374,7 @@ rat_trunc(r: Rat) -> Int = if int_is_negative(r.num) then rat_ceil(r) else rat_f
 /// - [rhs]: Right integer operand.
 ///
 /// ## Returns
-/// Exact mathematical [Ord].
+/// Exact mathematical `Ord`.
 rat_cmp_int(r: Rat, rhs: Int) -> Ord = int_cmp(r.num, int_mul(rhs, r.den));
 
 /// Exact mathematical comparison between [a] and [b] with `O(1)` bit-length pre-check.
@@ -386,7 +386,7 @@ rat_cmp_int(r: Rat, rhs: Int) -> Ord = int_cmp(r.num, int_mul(rhs, r.den));
 /// - [b]: Right rational operand.
 ///
 /// ## Returns
-/// Exact mathematical [Ord].
+/// Exact mathematical `Ord`.
 rat_cmp(a: Rat, b: Rat) -> Ord {
   // Fast inline i128 cross-multiplication when all four components fit in i64.
   small_ord = match int_as_small(a.num) {

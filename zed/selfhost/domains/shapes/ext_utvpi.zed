@@ -84,9 +84,11 @@ utvpi_new(var_count: int) -> UtvpiSolver = UtvpiSolver(
 ///
 /// ## Returns
 /// Updated [UtvpiSolver].
-utvpi_add(solver: UtvpiSolver, c: UtvpiConstraint) -> UtvpiSolver = solver with {
-  constraints = solver.constraints.push(c),
-};
+utvpi_add(solver: UtvpiSolver, c: UtvpiConstraint) -> UtvpiSolver {
+  vc = solver.var_count;
+  cs = solver.constraints;
+  UtvpiSolver(var_count: vc, constraints: cs.push(c))
+}
 
 /// Encodes one UTVPI constraint [c] into `(edges, bounds)` using the $2n$ doubled graph.
 ///
@@ -239,8 +241,8 @@ local sssp_bellman_ford(m: int, src: int, edges: [DiffEdge]) -> #ok(dist: [Bound
     };
   };
   // One extra relaxation detects a negative-weight cycle.
-  (_, still_ch) = relax_edges(st.d, edges);
-  if still_ch then #negCycle else #ok(dist: st.d)
+  (d_check, still_ch) = relax_edges(st.d, edges);
+  if still_ch then #negCycle else #ok(dist: d_check)
 }
 
 /// Appends unary bound edges to [base_edges] using virtual zero node `m = 2n`.

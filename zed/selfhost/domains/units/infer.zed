@@ -103,9 +103,11 @@ local observe_term_vars(cur_count: int, term: UnitTerm) -> int {
 /// ## Returns
 /// Updated [UnitInferSolver].
 solver_add_eq(s: UnitInferSolver, lhs: UnitTerm, rhs: UnitTerm) -> UnitInferSolver {
-  vc1 = observe_term_vars(s.var_count, lhs);
+  vc0 = s.var_count;
+  cs0 = s.constraints;
+  vc1 = observe_term_vars(vc0, lhs);
   vc2 = observe_term_vars(vc1, rhs);
-  s with { var_count = vc2, constraints = s.constraints.push(uconstraint_eq(lhs, rhs)) }
+  UnitInferSolver(var_count: vc2, constraints: cs0.push(uconstraint_eq(lhs, rhs)))
 }
 
 /// Adds the constraint `out == a * b` to [s].
@@ -186,14 +188,16 @@ solver_add_sqrt(s: UnitInferSolver, out: UnitTerm, arg: UnitTerm) -> UnitInferSo
 /// Updated `(col_rows, col_deg)` pair.
 local index_row_vars(col_rows: [[int]], col_deg: [int], lhs: [VarCoeff], row_id: int) -> ([[int]], [int]) {
   dummy = VarCoeff(var: UnitVarId(raw: 0), coeff: rat_zero());
+  empty_ints: [int] = [];
   st = loop i {
     initial .cr = col_rows;
     initial .cd = col_deg;
     while i < lhs.len();
     idx = (lhs[i] else #outOfBounds -> dummy).var.raw;
     list: [int] = cr[idx] else #outOfBounds -> [];
+    cr_clr: [[int]] = cr.set(idx, empty_ints) else #outOfBounds -> [];
     prev = cd[idx] else #outOfBounds -> 0;
-    cr' = cr.set(idx, list.push(row_id)) else #outOfBounds -> [];
+    cr' = cr_clr.set(idx, list.push(row_id)) else #outOfBounds -> [];
     cd' = cd.set(idx, prev + 1) else #outOfBounds -> [];
   };
   (st.cr, st.cd)

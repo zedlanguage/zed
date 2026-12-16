@@ -162,6 +162,7 @@ local update_fill_in(
   target_id: int,
 ) -> ([[int]], [int]) {
   dummy = VarCoeff(var: UnitVarId(raw: 0), coeff: rat_zero());
+  empty_ints: [int] = [];
   st = loop i {
     initial .cr = col_rows;
     initial .cd = col_deg;
@@ -173,7 +174,8 @@ local update_fill_in(
     needs_inc = idx != piv_var.raw && match find_var_coeff(old_lhs, e.var) { #none -> true, _ -> false };
     if needs_inc {
       list: [int] = cr[idx] else #outOfBounds -> [];
-      cr' = cr.set(idx, list.push(target_id)) else #outOfBounds -> [];
+      cr_clr: [[int]] = cr.set(idx, empty_ints) else #outOfBounds -> [];
+      cr' = cr_clr.set(idx, list.push(target_id)) else #outOfBounds -> [];
     };
   };
   (st.cr, st.cd)

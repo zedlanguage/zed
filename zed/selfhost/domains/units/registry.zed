@@ -239,24 +239,44 @@ reg_target_unit(reg: UnitRegistry, target: UnitSpellingTarget) -> Unit | #none =
 /// ## Returns
 /// Pair `(updated_registry, decl_id)`.
 reg_insert_decl_record(reg: UnitRegistry, def: UnitDef) -> (UnitRegistry, UnitDeclId) {
-  id = UnitDeclId(raw: reg.decls.len());
+  decls = reg.decls;
+  decl_by_name = reg.decl_by_name;
+  spellings = reg.spellings;
+  spelling_keys = reg.spelling_keys;
+  spelling_exprs = reg.spelling_exprs;
+  spelling_by_name = reg.spelling_by_name;
+  axes = reg.axes;
+  axis_of_decl = reg.axis_of_decl;
+  resolved_decls = reg.resolved_decls;
+  resolved_spellings = reg.resolved_spellings;
+  rad_axis = reg.rad_axis;
+  ratio_kind = reg.ratio_kind;
+  expanded = reg.expanded;
+  id = UnitDeclId(raw: decls.len());
   kind = unit_def_classify(def);
   (axes1, axis_opt, rad1) = match kind {
-    #alias -> (reg.axes, opt_axis_none(), reg.rad_axis),
+    #alias -> (axes, opt_axis_none(), rad_axis),
     _ -> {
-      ax = UnitAxisId(raw: reg.axes.len());
-      next_axes = reg.axes.push(id);
-      next_rad = if def.name == "rad" && kind == #base { opt_axis_some(ax) } else { reg.rad_axis };
+      ax = UnitAxisId(raw: axes.len());
+      next_axes = axes.push(id);
+      next_rad = if def.name == "rad" && kind == #base { opt_axis_some(ax) } else { rad_axis };
       (next_axes, opt_axis_some(ax), next_rad)
     },
   };
-  next_reg = reg with {
-    decl_by_name = reg.decl_by_name.set(def.name, id),
-    decls = reg.decls.push(def),
-    axes = axes1,
-    axis_of_decl = reg.axis_of_decl.push(axis_opt),
-    resolved_decls = reg.resolved_decls.push(opt_resolved_none(bexp_one())),
-    rad_axis = rad1,
-  };
+  next_reg = UnitRegistry(
+    decls: decls.push(def),
+    decl_by_name: decl_by_name.set(def.name, id),
+    spellings:,
+    spelling_keys:,
+    spelling_exprs:,
+    spelling_by_name:,
+    axes: axes1,
+    axis_of_decl: axis_of_decl.push(axis_opt),
+    resolved_decls: resolved_decls.push(opt_resolved_none(bexp_one())),
+    resolved_spellings:,
+    rad_axis: rad1,
+    ratio_kind:,
+    expanded:,
+  );
   (next_reg, id)
 }

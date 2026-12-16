@@ -78,16 +78,21 @@ int_to_str(n: int) -> Utf8String = if n == 0 then "0" else if n < 0 then "-"
 /// - [n]: Strictly positive integer.
 ///
 /// ## Returns
-/// Non-empty decimal digit string.
+/// Non-empty decimal digit string. ASCII codepoint of `'0'`.
+local ASCII_ZERO = 48;
+
+/// Decimal radix for integer formatting.
+local DECIMAL_BASE = 10;
+
 local nat_to_str(n: int) -> Utf8String = loop {
   // Accumulate least-significant decimal digits right-to-left.
   initial rem = n;
   initial .out: Utf8String = "";
   while rem > 0;
-  digit = rem mod 10;
-  ch = from_codepoint(48 + digit);
+  digit = rem mod DECIMAL_BASE;
+  ch = from_codepoint(ASCII_ZERO + digit);
   out' = ch ++ out;
-  rem' = rem div 10;
+  rem' = rem div DECIMAL_BASE;
 }.out;
 
 /// Coarse limb width in bits for `int_bit_len` stripping.

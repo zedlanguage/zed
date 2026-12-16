@@ -70,23 +70,10 @@ struct BuildFrame { idx: int, expanded: bool }
 /// - [go_left]: `true` when the rebuilt subtree replaces the left child, `false` for right.
 struct SpineFrame { node_id: TreapId, go_left: bool }
 
-/// Wraps an arbitrary integer to unsigned 64-bit modular arithmetic $[0, 2^{64})$.
-///
-/// ## Params
-/// - [x]: Arbitrary integer.
-///
-/// ## Returns
-/// Lower 64 bits of [x] as a non-negative integer.
+/// Wraps arbitrary integer [x] to unsigned 64-bit modular arithmetic $[0, 2^{64})$.
 local u64_wrap(x: int) -> int = bitAnd(x, U64_MASK);
 
-/// Unsigned 64-bit left rotation by [k] bits ($0 < k < 64$).
-///
-/// ## Params
-/// - [x]: Unsigned 64-bit integer.
-/// - [k]: Rotation shift count in $1..63$.
-///
-/// ## Returns
-/// Rotated unsigned 64-bit integer matching Rust `u64::rotate_left`.
+/// Unsigned 64-bit left rotation of [x] by [k] bits ($0 < k < 64$), matching Rust `u64::rotate_left`.
 local u64_rotl(x: int, k: int) -> int = u64_wrap(bitOr(safe_shl(x, k), safe_shr(x, BITS_64 - k)));
 
 /// SplitMix64 bijective 64-bit avalanche mixer matching Rust `treap::mix64`.
@@ -119,20 +106,25 @@ local treap_prio_lt(a: UnitAxisId, b: UnitAxisId) -> bool {
   ha < hb || ha == hb && a.raw < b.raw
 }
 
-/// Primary 64-bit domain seed for small `i64` treap hashing.
-local TREAP_INT_SEED_1 = 2611923443488327891;
-
-/// Secondary 64-bit domain seed for small `i64` treap hashing.
-local TREAP_INT_SEED_2 = 1376283091369227076;
-
-/// Primary 64-bit domain seed for multi-precision decimal treap hashing.
-local TREAP_BIG_SEED_1 = 5871781006564002453;
-
-/// Secondary 64-bit domain seed for multi-precision decimal treap hashing.
-local TREAP_BIG_SEED_2 = 11820042282909446608;
-
-/// Rolling byte multiplier for secondary multi-precision decimal treap hashing.
-local TREAP_DEC_MIX_MUL = 31;
+/// Treap hashing seeds, byte multiplier, rotation counts, and empty-sentinel SHA-256 IV constants.
+local treap_const(
+  k: #int1 | #int2 | #big1 | #big2 | #mul | #n1 | #d1 | #r1 | #n2 | #d2 | #r2 | #axis | #iv_lo | #iv_hi,
+) -> int = match k {
+  #int1 -> 2611923443488327891,
+  #int2 -> 1376283091369227076,
+  #big1 -> 5871781006564002453,
+  #big2 -> 11820042282909446608,
+  #mul -> 31,
+  #n1 -> 13,
+  #d1 -> 29,
+  #r1 -> 7,
+  #n2 -> 19,
+  #d2 -> 41,
+  #r2 -> 11,
+  #axis -> 4294967295,
+  #iv_lo -> 13503953896175478587,
+  #iv_hi -> 7640891576956012808,
+};
 
 /// Hashes an arbitrary-precision integer [n] into a pair of 64-bit words matching Rust `treap::hash_int_pair`
 /// bit-for-bit across both small `i64` and big-int paths.
@@ -145,20 +137,20 @@ local TREAP_DEC_MIX_MUL = 31;
 local hash_int_pair(n: int) -> (int, int) = if n >= I64_MIN && n <= I64_MAX {
   // Small `i64` fast path: convert signed 64-bit value to two's-complement `u64`.
   u = if n < 0 then n + POW2_64 else n;
-  h1 = mix64(bitXor(u, TREAP_INT_SEED_1));
-  h2 = mix64(bitXor(u64_wrap(u * SPLITMIX_GAMMA), TREAP_INT_SEED_2));
+  h1 = mix64(bitXor(u, treap_const(#int1)));
+  h2 = mix64(bitXor(u64_wrap(u * SPLITMIX_GAMMA), treap_const(#int2)));
   (h1, h2)
 } else {
   // Multi-precision fallback hashes canonical decimal ASCII bytes identically to Rust.
   s = int_to_dec(n);
   len = s.byte_len();
   st = loop i {
-    initial .h1 = TREAP_BIG_SEED_1;
-    initial .h2 = TREAP_BIG_SEED_2;
+    initial .h1 = treap_const(#big1);
+    initial .h2 = treap_const(#big2);
     while i < len;
     b = s.byte_at(i) else #outOfBounds -> 0;
     h1' = mix64(bitXor(h1, b));
-    h2' = mix64(u64_wrap(h2 * TREAP_DEC_MIX_MUL + b));
+    h2' = mix64(u64_wrap(h2 * treap_const(#mul) + b));
   };
   (st.h1, st.h2)
 };
@@ -178,21 +170,24 @@ local combine_node_hash(axis: UnitAxisId, exp: Rat, left: int, right: int) -> in
   (n1, n2) = hash_int_pair(exp.num);
   (d1, d2) = hash_int_pair(exp.den);
   left_lo = u64_wrap(left);
-  left_hi = u64_wrap(shr(left, 64));
+  left_hi = u64_wrap(shr(left, BITS_64));
   right_lo = u64_wrap(right);
-  right_hi = u64_wrap(shr(right, 64));
+  right_hi = u64_wrap(shr(right, BITS_64));
   ax_lo = mix64(u64_wrap(axis.raw + SPLITMIX_GAMMA));
-  ax_hi = mix64(u64_wrap(axis.raw * 5871781006564002453));
+  ax_hi = mix64(u64_wrap(axis.raw * treap_const(#big1)));
   lo = mix64(
-    bitXor(bitXor(bitXor(bitXor(left_lo, ax_lo), u64_rotl(n1, 13)), u64_rotl(d1, 29)), u64_rotl(right_lo, 7)),
+    bitXor(
+      bitXor(bitXor(bitXor(left_lo, ax_lo), u64_rotl(n1, treap_const(#n1))), u64_rotl(d1, treap_const(#d1))),
+      u64_rotl(right_lo, treap_const(#r1)),
+    ),
   );
   hi = mix64(
     bitXor(
-      bitXor(bitXor(bitXor(left_hi, ax_hi), u64_rotl(n2, 19)), u64_rotl(d2, 41)),
-      u64_rotl(right_hi, 11),
+      bitXor(bitXor(bitXor(left_hi, ax_hi), u64_rotl(n2, treap_const(#n2))), u64_rotl(d2, treap_const(#d2))),
+      u64_rotl(right_hi, treap_const(#r2)),
     ),
   );
-  bitOr(lo, shl(hi, 64))
+  bitOr(lo, shl(hi, BITS_64))
 }
 
 /// Canonical hash-consing key string encoding `(axis, exp, left, right)` bijectively.
@@ -223,11 +218,11 @@ local treap_key_str(axis: UnitAxisId, exp: Rat, left: TreapId, right: TreapId) -
 /// ## Returns
 /// Sentinel [TreapNode].
 local sentinel_node() -> TreapNode = TreapNode(
-  axis: UnitAxisId(raw: 4294967295),
+  axis: UnitAxisId(raw: treap_const(#axis)),
   exp: rat_zero(),
   left: empty_treap(),
   right: empty_treap(),
-  hash: bitOr(13503953896175478587, shl(7640891576956012808, 64)),
+  hash: bitOr(treap_const(#iv_lo), shl(treap_const(#iv_hi), BITS_64)),
 );
 
 /// Initializes a fresh [TreapPool] seeded with the empty sentinel at index `0`.
@@ -267,11 +262,14 @@ local treap_make_node(pool: TreapPool, axis: UnitAxisId, exp: Rat, left: TreapId
   key = treap_key_str(axis, exp, left, right);
   match pool.intern.get(key) {
     #notFound -> {
-      hash = combine_node_hash(axis, exp, treap_node_hash(pool, left), treap_node_hash(pool, right));
-      raw = pool.nodes.len();
+      lh = treap_node_hash(pool, left);
+      rh = treap_node_hash(pool, right);
+      hash = combine_node_hash(axis, exp, lh, rh);
+      nodes = pool.nodes;
+      intern = pool.intern;
+      raw = nodes.len();
       node = TreapNode(axis:, exp:, left:, right:, hash:);
-      next = pool with { nodes = pool.nodes.push(node), intern = pool.intern.set(key, raw) };
-      (next, TreapId(raw:))
+      (TreapPool(nodes: nodes.push(node), intern: intern.set(key, raw)), TreapId(raw:))
     },
     raw -> (pool, TreapId(raw:)),
   }
@@ -386,12 +384,14 @@ treap_build_sorted(pool: TreapPool, entries: [UnitVecEntry]) -> (TreapPool, Trea
           done' = true;
         };
       };
-      left_c' = left_c.set(i, pop_st.last) else #outOfBounds -> [];
-      if pop_st.st.len() > 0 {
-        parent = pop_st.st[pop_st.st.len() - 1] else #outOfBounds -> 0;
+      cur_st = pop_st.st;
+      cur_last = pop_st.last;
+      left_c' = left_c.set(i, cur_last) else #outOfBounds -> [];
+      if cur_st.len() > 0 {
+        parent = cur_st[cur_st.len() - 1] else #outOfBounds -> 0;
         right_c' = right_c.set(parent, i) else #outOfBounds -> [];
       };
-      stack' = pop_st.st.push(i);
+      stack' = cur_st.push(i);
     };
     root_idx = cart.stack[0] else #outOfBounds -> 0;
     materialize_cartesian(pool, entries, root_idx, cart.left_c, cart.right_c)

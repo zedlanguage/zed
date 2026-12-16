@@ -57,13 +57,13 @@ canon_f32_to_bits(x: CanonF32) -> int = x.bits;
 /// Exact `f64` representation.
 canon_f32_to_f64(x: CanonF32) -> f64 = f32_bits_to_f64(x.bits);
 
-/// Classifies [x] into its exact IEEE 754 [FloatClass].
+/// Classifies [x] into its exact IEEE 754 `FloatClass`.
 ///
 /// ## Params
 /// - [x]: Canonical [CanonF32].
 ///
 /// ## Returns
-/// Exact [FloatClass] variant.
+/// Exact `FloatClass` variant.
 canon_f32_classify(x: CanonF32) -> FloatClass {
   // Field layout: 1 sign bit, 8 exponent bits, 23 fraction bits.
   exp = bitAnd(shr(x.bits, F32_FRAC_BITS), F32_EXP_MASK);
@@ -175,7 +175,7 @@ canon_f32_total_order_key(x: CanonF32) -> int = if shr(x.bits, U32_SIGN_SHIFT) !
 /// - [b]: Right [CanonF32].
 ///
 /// ## Returns
-/// Exact IEEE 754 `totalOrder` [Ord].
+/// Exact IEEE 754 `totalOrder` `Ord`.
 canon_f32_cmp(a: CanonF32, b: CanonF32) -> Ord = ord_cmp_int(
   canon_f32_total_order_key(a),
   canon_f32_total_order_key(b),

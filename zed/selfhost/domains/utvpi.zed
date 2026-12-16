@@ -35,7 +35,9 @@ import domains.utvpi_tight.{tighten_derived_diagonals};
 /// Maximum valid UTVPI variable count (`(u32::MAX as usize) / 2 == 2_147_483_647`).
 ///
 /// ## Returns
-/// Maximum permitted `var_count`.
+/// Maximum permitted `var_count`. Maximum doubled vertex count matching Rust `u32::MAX`.
+local MAX_U32_VARS = 4294967295;
+
 max_utvpi_vars() -> int = 2147483647;
 
 /// Outcome of solving a [UtvpiSolver].
@@ -104,7 +106,7 @@ utvpi_new(var_count: int) -> UtvpiSolver = UtvpiSolver(var_count:, constraints: 
 local check_var(solver: UtvpiSolver, raw: int) -> #ok | #err(err: DomainRefusal) = if raw < 0
   || raw >= solver.var_count { #err(err: refusal_var_out_of_bounds(raw, solver.var_count)) } else if raw * 2
   + 1
-  > 4294967295 {
+  > MAX_U32_VARS {
   #err(err: refusal_invalid_constraint("UTVPI variable id exceeds doubled u32 graph capacity"))
 } else { #ok };
 

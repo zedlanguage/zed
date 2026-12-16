@@ -173,9 +173,22 @@ local insert_spelling_batch(
   names: [Utf8String],
   target: UnitSpellingTarget,
 ) -> UnitRegistry {
+  decls = reg.decls;
+  decl_by_name = reg.decl_by_name;
+  spellings0 = reg.spellings;
+  spelling_keys0 = reg.spelling_keys;
+  spelling_exprs = reg.spelling_exprs;
+  spelling_by_name = reg.spelling_by_name;
+  axes = reg.axes;
+  axis_of_decl = reg.axis_of_decl;
+  resolved_decls = reg.resolved_decls;
+  resolved_spellings = reg.resolved_spellings;
+  rad_axis = reg.rad_axis;
+  ratio_kind = reg.ratio_kind;
+  expanded = reg.expanded;
   st = loop i {
-    initial .sp = reg.spellings;
-    initial .keys = reg.spelling_keys;
+    initial .sp = spellings0;
+    initial .keys = spelling_keys0;
     while i < names.len();
     s = names[i] else #outOfBounds -> "";
     already = sp.contains(s);
@@ -184,7 +197,21 @@ local insert_spelling_batch(
       keys' = keys.push(s);
     };
   };
-  reg with { spellings = st.sp, spelling_keys = st.keys }
+  UnitRegistry(
+    decls:,
+    decl_by_name:,
+    spellings: st.sp,
+    spelling_keys: st.keys,
+    spelling_exprs:,
+    spelling_by_name:,
+    axes:,
+    axis_of_decl:,
+    resolved_decls:,
+    resolved_spellings:,
+    rad_axis:,
+    ratio_kind:,
+    expanded:,
+  )
 }
 
 /// Registers all declared prefixed unit declarations and spellings for [def] (`§4.4`).
@@ -262,15 +289,34 @@ reg_register_spelling(reg: UnitRegistry, sp: UnitSpelling) -> RegisterSpellingRe
   match reg.spelling_by_name.get(sp.spelling) {
     #notFound -> match reg.spellings.get(sp.spelling) {
       #notFound -> {
-        idx = reg.spelling_exprs.len();
-        next_reg = reg with {
-          spellings = reg.spellings.set(sp.spelling, #spellingExpr(idx:)),
-          spelling_keys = reg.spelling_keys.push(sp.spelling),
-          spelling_exprs = reg.spelling_exprs.push(sp),
-          spelling_by_name = reg.spelling_by_name.set(sp.spelling, idx),
-          resolved_spellings = reg.resolved_spellings.push(opt_unit_none()),
-          expanded = false,
-        };
+        decls = reg.decls;
+        decl_by_name = reg.decl_by_name;
+        spellings = reg.spellings;
+        spelling_keys = reg.spelling_keys;
+        spelling_exprs = reg.spelling_exprs;
+        spelling_by_name = reg.spelling_by_name;
+        axes = reg.axes;
+        axis_of_decl = reg.axis_of_decl;
+        resolved_decls = reg.resolved_decls;
+        resolved_spellings = reg.resolved_spellings;
+        rad_axis = reg.rad_axis;
+        ratio_kind = reg.ratio_kind;
+        idx = spelling_exprs.len();
+        next_reg = UnitRegistry(
+          decls:,
+          decl_by_name:,
+          spellings: spellings.set(sp.spelling, #spellingExpr(idx:)),
+          spelling_keys: spelling_keys.push(sp.spelling),
+          spelling_exprs: spelling_exprs.push(sp),
+          spelling_by_name: spelling_by_name.set(sp.spelling, idx),
+          axes:,
+          axis_of_decl:,
+          resolved_decls:,
+          resolved_spellings: resolved_spellings.push(opt_unit_none()),
+          rad_axis:,
+          ratio_kind:,
+          expanded: false,
+        );
         #ok(reg: next_reg, idx:)
       },
       existing -> #spellingCollision(

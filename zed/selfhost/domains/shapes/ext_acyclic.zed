@@ -55,9 +55,14 @@ acyclic_with_bounds(bounds: [Interval]) -> AcyclicLinearSolver = AcyclicLinearSo
 ///
 /// ## Returns
 /// Updated [AcyclicLinearSolver].
-acyclic_add(solver: AcyclicLinearSolver, c: LinearConstraint) -> AcyclicLinearSolver = solver with {
-  constraints = solver.constraints.push(c),
-};
+acyclic_add(solver: AcyclicLinearSolver, c: LinearConstraint) -> AcyclicLinearSolver {
+  b = solver.bounds;
+  cs = solver.constraints;
+  AcyclicLinearSolver(bounds: b, constraints: cs.push(c))
+}
+
+/// Extra fixpoint sweep headroom above `2 * n` in `propagate_acyclic_fixpoint`.
+local ACYCLIC_FIXPOINT_SLACK = 4;
 
 /// Propagates interval bounds over acyclic [active] rows to fixpoint.
 ///
@@ -72,7 +77,7 @@ local propagate_acyclic_fixpoint(n: int, b_init: [Interval], active: [LinearCons
   bounds: [Interval],
 )
   | #unsat {
-  max_p = 2 * n + 4;
+  max_p = 2 * n + ACYCLIC_FIXPOINT_SLACK;
   prop = loop iter {
     initial .pb = b_init;
     initial .bad = false;
@@ -150,22 +155,24 @@ local verify_disequalities(b_fin: [Interval], constraints: [LinearConstraint]) -
 /// ## Returns
 /// [LinearSolution] (`#unsat`, `#narrowed(bounds:)`, or `#refusal(ref:)`).
 acyclic_solve(solver: AcyclicLinearSolver) -> LinearSolution {
-  n = solver.bounds.len();
+  init_bounds = solver.bounds;
+  constraints = solver.constraints;
+  n = init_bounds.len();
   init_empty = loop i {
     initial .bad = false;
     while i < n && !bad;
-    if iv_is_empty(solver.bounds[i] else #outOfBounds -> iv_top()) {
+    if iv_is_empty(init_bounds[i] else #outOfBounds -> iv_top()) {
       bad' = true;
     };
   }.bad;
   if init_empty { #unsat } else {
     // Phase 1: unary tightening and collect multi-variable non-disequality rows.
     p1 = loop i {
-      initial .b = solver.bounds;
+      initial .b = init_bounds;
       initial .multi: [LinearConstraint] = [];
       initial .unsat = false;
-      while i < solver.constraints.len() && !unsat;
-      c = solver.constraints[i] else #outOfBounds -> empty_lin_con();
+      while i < constraints.len() && !unsat;
+      c = constraints[i] else #outOfBounds -> empty_lin_con();
       if c.terms.len() == 0 {
         if !eval_rat_cmp(rat_zero(), c.op, c.rhs) {
           unsat' = true;
@@ -188,18 +195,16 @@ acyclic_solve(solver: AcyclicLinearSolver) -> LinearSolution {
         multi' = multi.push(c);
       };
     };
-    if p1.unsat { #unsat } else if p1.multi.len() == 0 {
-      verify_disequalities(p1.b, solver.constraints)
-    } else {
+    if p1.unsat { #unsat } else if p1.multi.len() == 0 { verify_disequalities(p1.b, constraints) } else {
       // Phase 2: singleton fixpoint + bipartite forest check + interval narrowing.
       match subst_singletons_fixpoint(p1.b, p1.multi) {
         #unsat -> #unsat,
-        #ok(b_sub, active) -> if active.len() == 0 { verify_disequalities(b_sub, solver.constraints) } else {
+        #ok(b_sub, active) -> if active.len() == 0 { verify_disequalities(b_sub, constraints) } else {
           match verify_bipartite_forest(n, active) {
             #cyclic(ref) -> #refusal(ref:),
             #acyclic -> match propagate_acyclic_fixpoint(n, b_sub, active) {
               #unsat -> #unsat,
-              #ok(b_fin) -> verify_disequalities(b_fin, solver.constraints),
+              #ok(b_fin) -> verify_disequalities(b_fin, constraints),
             },
           }
         },

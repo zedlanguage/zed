@@ -6,13 +6,25 @@
 
 import domains.shapes.errors.{ShapeError, shape_res_is_ok, witness_constant};
 
-import domains.shapes.expr.{AffineSize, AffineTerm, SizeVarId, aff_display, aff_new, aff_zero};
+import domains.shapes.expr.{
+  AffineSize,
+  AffineTerm,
+  SizeVarId,
+  aff_display,
+  aff_new,
+  aff_zero,
+  size_var_display,
+};
 
-import domains.shapes.ext_dom.{Interval, iv_as_singleton, iv_top};
+import domains.shapes.ext_acyclic_ops.{tighten_unary};
 
-import domains.shapes.ext_dom_int.{CmpOp};
+import domains.shapes.ext_dom.{Interval, iv_as_singleton, iv_contains, iv_eq, iv_top};
+
+import domains.shapes.ext_dom_int.{CmpOp, LinearTerm, VarId};
 
 import domains.units.ext_num.{floor_div, gcd, int_to_dec, rem_euclid};
+
+import domains.units.ext_rat.{rat_div, rat_floor, rat_from_int, rat_is_int};
 
 /// Linear inequality pair `expr op 0`.
 ///
@@ -157,16 +169,78 @@ local check_fixed_constraint(bounds: [Interval], expr: AffineSize, op: CmpOp) ->
   } else { #ok },
 };
 
-/// Verifies every original equality and inequality whose variables narrowed to singletons.
+/// Absorbs constant (`0`-term) and unary (`1`-term) affine inequalities into [bounds], returning
+/// `(bounds, absorbed, narrowed)`.
+///
+/// Constant contradictions and empty unary domains fail immediately with `#unsatConstraints`. Non-endpoint
+/// disequalities (`v != c` with `c` strictly inside `bounds[v]`) remain active (`absorbed = false`).
 ///
 /// ## Params
-/// - [bounds]: Final solved intervals.
-/// - [equalities]: Original affine equalities.
-/// - [inequalities]: Original affine inequalities.
+/// - [bounds]: Current variable intervals.
+/// - [expr]: Rewritten affine expression.
+/// - [op]: Comparison operator.
 ///
 /// ## Returns
-/// `#ok` if all singleton constraints hold, or `#err(err:)`. Reduces a non-zero [AffineSize] to primitive
-/// canonical form with positive leading coefficient.
+/// `#ok(bounds:, absorbed:, narrowed:)` or `#err(err:)`.
+handle_collapsed_ineq(bounds: [Interval], expr: AffineSize, op: CmpOp) -> #ok(
+  bounds: [Interval],
+  absorbed: bool,
+  narrowed: bool,
+)
+  | #err(err: ShapeError) = if expr.terms.len() == 0 {
+  if eval_cmp_zero(expr.constant, op) { #ok(bounds:, absorbed: true, narrowed: false) } else {
+    #err(
+      err: shape_unsat_err(
+        "contradictory size inequality `" ++ int_to_dec(expr.constant) ++ " " ++ cmp_op_debug(op) ++ " 0`",
+        "size inequality `" ++ aff_display(expr) ++ " " ++ cmp_op_debug(op) ++ " 0` is false",
+      ),
+    )
+  }
+} else if expr.terms.len() == 1 {
+  t = expr.terms[0] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 1);
+  idx = t.var.raw;
+  prev = bounds[idx] else #outOfBounds -> iv_top();
+  coeff = rat_from_int(t.coeff);
+  rhs = rat_from_int(-expr.constant);
+  term = LinearTerm(var: VarId(raw: idx), coeff:);
+  match tighten_unary(bounds, term, op, rhs) {
+    #unsat -> {
+      es = aff_display(expr);
+      ops = cmp_op_debug(op);
+      #err(
+        err: shape_unsat_err(
+          "unsatisfiable unary size inequality `" ++ es ++ " " ++ ops ++ " 0`",
+          "size variable `"
+            ++ size_var_display(t.var)
+            ++ "` has empty domain under `"
+            ++ es
+            ++ " "
+            ++ ops
+            ++ " 0`",
+        ),
+      )
+    },
+    #ok(nb) -> {
+      cur = nb[idx] else #outOfBounds -> iv_top();
+      changed = !iv_eq(cur, prev);
+      absorbed = if op == #ne {
+        match rat_div(rhs, coeff) {
+          #divByZero -> true,
+          r -> !rat_is_int(r) || !iv_contains(cur, rat_floor(r)),
+        }
+      } else { true };
+      #ok(bounds: nb, absorbed:, narrowed: changed)
+    },
+  }
+} else { #ok(bounds:, absorbed: false, narrowed: false) };
+
+/// Reduces a non-zero `AffineSize` [expr] to primitive canonical form with positive leading coefficient.
+///
+/// ## Params
+/// - [expr]: Affine expression to normalize.
+///
+/// ## Returns
+/// Primitive canonical `AffineSize`.
 local normalize_primitive_affine(expr: AffineSize) -> AffineSize {
   g = loop i {
     initial .acc = abs(expr.constant);
@@ -192,34 +266,69 @@ local normalize_primitive_affine(expr: AffineSize) -> AffineSize {
 
 /// Checks for direct `expr == 0 && k * expr != 0` contradictions across active constraints.
 local check_eq_ne_contradictions(equalities: [AffineSize], inequalities: [ShapeIneq]) -> #ok
-  | #err(err: ShapeError) = if equalities.len() == 0 { #ok } else {
-  norm_set = loop i {
-    initial .acc: Map(Utf8String, bool) = {};
-    while i < equalities.len();
-    eq = equalities[i] else #outOfBounds -> aff_zero();
-    if eq.terms.len() > 0 {
-      acc' = acc.set(aff_display(normalize_primitive_affine(eq)), true);
+  | #err(err: ShapeError) {
+  has_ne = loop i {
+    initial .hit = false;
+    while i < inequalities.len() && !hit;
+    iq = inequalities[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
+    if iq.op == #ne {
+      hit' = true;
     };
-  }.acc;
+  }.hit;
+  if equalities.len() == 0 || !has_ne { #ok } else {
+    norm_set = loop i {
+      initial .acc: Map(Utf8String, bool) = {};
+      while i < equalities.len();
+      eq = equalities[i] else #outOfBounds -> aff_zero();
+      if eq.terms.len() > 0 {
+        acc' = acc.set(aff_display(normalize_primitive_affine(eq)), true);
+      };
+    }.acc;
+    loop i {
+      initial .res: #ok | #err(err: ShapeError) = #ok;
+      while i < inequalities.len() && shape_res_is_ok(res);
+      iq = inequalities[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
+      if iq.op == #ne && iq.expr.terms.len() > 0 {
+        key = aff_display(normalize_primitive_affine(iq.expr));
+        hit = match norm_set.get(key) { #notFound -> false, v -> v };
+        if hit {
+          es = aff_display(iq.expr);
+          res' = #err(
+            err: shape_unsat_err(
+              "`" ++ es ++ " != 0` directly contradicts active equality",
+              "size constraint `" ++ es ++ " Ne 0` contradicts equality",
+            ),
+          );
+        };
+      };
+    }.res
+  }
+}
+
+/// Validates that every `SizeVarId` referenced in [aff] lies in `0..var_count`.
+///
+/// ## Params
+/// - [var_count]: Number of declared size variables.
+/// - [aff]: Affine size expression to validate.
+///
+/// ## Returns
+/// `#ok` when all variables are in range, or `#err(#unsatConstraints)`.
+validate_affine_vars(var_count: int, aff: AffineSize) -> #ok | #err(err: ShapeError) {
   loop i {
     initial .res: #ok | #err(err: ShapeError) = #ok;
-    while i < inequalities.len() && shape_res_is_ok(res);
-    iq = inequalities[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
-    if iq.op == #ne && iq.expr.terms.len() > 0 {
-      key = aff_display(normalize_primitive_affine(iq.expr));
-      hit = match norm_set.get(key) { #notFound -> false, v -> v };
-      if hit {
-        es = aff_display(iq.expr);
-        res' = #err(
-          err: shape_unsat_err(
-            "`" ++ es ++ " != 0` directly contradicts active equality",
-            "size constraint `" ++ es ++ " Ne 0` contradicts equality",
-          ),
-        );
-      };
+    while i < aff.terms.len() && shape_res_is_ok(res);
+    t = aff.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+    if t.var.raw < 0 || t.var.raw >= var_count {
+      vs = size_var_display(t.var);
+      res' = #err(
+        err: shape_unsat_err(
+          "unknown size variable `" ++ vs ++ "`",
+          "size variable `" ++ vs ++ "` is out of range",
+        ),
+      );
     };
   }.res
-};
+}
 
 /// Checks that every solved singleton dimension bound satisfies all [equalities] and [inequalities].
 verify_solved_singletons(bounds: [Interval], equalities: [AffineSize], inequalities: [ShapeIneq]) -> #ok

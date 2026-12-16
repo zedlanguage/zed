@@ -127,43 +127,51 @@ local collect_zero_and_active_cross(
   bounds: [Interval],
 ) -> ZeroAndCross {
   def_c: UtvpiConstraint = #utvUpper(var: VarId(id: 0), bound: 0);
-  loop i {
-    initial .acc: ZeroAndCross = ZeroAndCross(zf: [], zt: [], n2p: [], p2n: []);
+  res = loop i {
+    initial .zf: [int] = [];
+    initial .zt: [int] = [];
+    initial .n2p: [CrossEdge] = [];
+    initial .p2n: [CrossEdge] = [];
     while i < constraints.len;
     c = constraints[i] else #outOfBounds -> def_c;
-    acc' = match c {
-      #utvDiff(x, y, bound) -> if x.id == y.id { acc } else {
-        (zf1, zt1) = push_if_zero_rw(y.id * 2, x.id * 2, bound, potentials, acc.zf, acc.zt);
-        (zf2, zt2) = push_if_zero_rw(x.id * 2 + 1, y.id * 2 + 1, bound, potentials, zf1, zt1);
-        ZeroAndCross(zf: zf2, zt: zt2, n2p: acc.n2p, p2n: acc.p2n)
+    (zf1, zt1, n2p1, p2n1) = match c {
+      #utvDiff(x, y, bound) -> if x.id == y.id { (zf, zt, n2p, p2n) } else {
+        (za, zb) = push_if_zero_rw(y.id * 2, x.id * 2, bound, potentials, zf, zt);
+        (zc, zd) = push_if_zero_rw(x.id * 2 + 1, y.id * 2 + 1, bound, potentials, za, zb);
+        (zc, zd, n2p, p2n)
       },
-      #utvSum(x, y, bound) -> if x.id == y.id { acc } else {
+      #utvSum(x, y, bound) -> if x.id == y.id { (zf, zt, n2p, p2n) } else {
         u1 = y.id * 2 + 1;
         v1 = x.id * 2;
         u2 = x.id * 2 + 1;
         v2 = y.id * 2;
-        (zf1, zt1) = push_if_zero_rw(u1, v1, bound, potentials, acc.zf, acc.zt);
-        (zf2, zt2) = push_if_zero_rw(u2, v2, bound, potentials, zf1, zt1);
-        n2p1 = if is_sum_active(bounds, x, y, bound) then acc.n2p
+        (za, zb) = push_if_zero_rw(u1, v1, bound, potentials, zf, zt);
+        (zc, zd) = push_if_zero_rw(u2, v2, bound, potentials, za, zb);
+        n2p_next = if is_sum_active(bounds, x, y, bound) then n2p
           .push(CrossEdge(u: u1, v: v1, w: bound))
-          .push(CrossEdge(u: u2, v: v2, w: bound)) else acc.n2p;
-        ZeroAndCross(zf: zf2, zt: zt2, n2p: n2p1, p2n: acc.p2n)
+          .push(CrossEdge(u: u2, v: v2, w: bound)) else n2p;
+        (zc, zd, n2p_next, p2n)
       },
-      #utvNegSum(x, y, bound) -> if x.id == y.id { acc } else {
+      #utvNegSum(x, y, bound) -> if x.id == y.id { (zf, zt, n2p, p2n) } else {
         u1 = y.id * 2;
         v1 = x.id * 2 + 1;
         u2 = x.id * 2;
         v2 = y.id * 2 + 1;
-        (zf1, zt1) = push_if_zero_rw(u1, v1, bound, potentials, acc.zf, acc.zt);
-        (zf2, zt2) = push_if_zero_rw(u2, v2, bound, potentials, zf1, zt1);
-        p2n1 = if is_neg_sum_active(bounds, x, y, bound) then acc.p2n
+        (za, zb) = push_if_zero_rw(u1, v1, bound, potentials, zf, zt);
+        (zc, zd) = push_if_zero_rw(u2, v2, bound, potentials, za, zb);
+        p2n_next = if is_neg_sum_active(bounds, x, y, bound) then p2n
           .push(CrossEdge(u: u1, v: v1, w: bound))
-          .push(CrossEdge(u: u2, v: v2, w: bound)) else acc.p2n;
-        ZeroAndCross(zf: zf2, zt: zt2, n2p: acc.n2p, p2n: p2n1)
+          .push(CrossEdge(u: u2, v: v2, w: bound)) else p2n;
+        (zc, zd, n2p, p2n_next)
       },
-      _ -> acc,
+      _ -> (zf, zt, n2p, p2n),
     };
-  }.acc
+    zf' = zf1;
+    zt' = zt1;
+    n2p' = n2p1;
+    p2n' = p2n1;
+  };
+  ZeroAndCross(zf: res.zf, zt: res.zt, n2p: res.n2p, p2n: res.p2n)
 }
 
 /// Checks whether variable [i] can still be tightened by a derived diagonal bound.

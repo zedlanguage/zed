@@ -99,6 +99,9 @@ local parse_unit_linear(cur: Cursor, in_log: bool) -> LinearParseResult {
   }
 }
 
+/// Byte lengths of the three normative logarithmic unit prefixes (`"log10("`, `"log2("`, `"log("`).
+local LOG_PREFIX_LEN = { #base10 -> 6, #base2 -> 5, #natural -> 4 };
+
 /// Matches a leading logarithmic unit prefix (`log10(`, `log2(`, or `log(`).
 ///
 /// ## Params
@@ -107,11 +110,12 @@ local parse_unit_linear(cur: Cursor, in_log: bool) -> LinearParseResult {
 /// ## Returns
 /// `#some(base:, prefix_len:)` or `#none`.
 local match_log_prefix(input: Utf8String) -> LogPrefixMatch = if str_starts_with(input, "log10(") {
-  #some(base: #base10, prefix_len: 6)
-} else if str_starts_with(input, "log2(") { #some(base: #base2, prefix_len: 5) } else if str_starts_with(
-  input,
-  "log(",
-) { #some(base: #natural, prefix_len: 4) } else { #none };
+  #some(base: #base10, prefix_len: LOG_PREFIX_LEN[#base10])
+} else if str_starts_with(input, "log2(") {
+  #some(base: #base2, prefix_len: LOG_PREFIX_LEN[#base2])
+} else if str_starts_with(input, "log(") {
+  #some(base: #natural, prefix_len: LOG_PREFIX_LEN[#natural])
+} else { #none };
 
 /// Parses a `UnitLog = ("log10" | "log2" | "log") "(" UnitLinear ")"` expression.
 ///
@@ -164,9 +168,10 @@ local unexpected_tail_error(
 ///
 /// ## Returns
 /// `true` when [name] is a single valid `UnitName` with zero trailing characters.
-is_valid_unit_name(name: Utf8String) -> bool = if name.byte_len() == 0 || str_contains_cp(name, 922) {
-  false
-} else { match parse_unit_name(cur_new(name)) { #ok(cur, _) -> cur_is_eof(cur), _ -> false } };
+is_valid_unit_name(name: Utf8String) -> bool = if name.byte_len() == 0
+  || str_contains_cp(name, CP_GREEK_KAPPA) { false } else {
+  match parse_unit_name(cur_new(name)) { #ok(cur, _) -> cur_is_eof(cur), _ -> false }
+};
 
 /// Parses a compile-time `UnitText` string strictly according to `§4.2`, returning structured errors with
 /// closed repair suggestions on malformed input.

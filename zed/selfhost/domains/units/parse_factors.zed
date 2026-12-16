@@ -8,6 +8,7 @@ import domains.consts.{
   ASCII_CARET,
   ASCII_DQUOTE,
   ASCII_HASH,
+  ASCII_LPAREN,
   ASCII_PERCENT,
   ASCII_RPAREN,
   ASCII_SPACE,
@@ -135,7 +136,8 @@ parse_unit_name(cur: Cursor) -> StrParseResult {
     || first == ASCII_DQUOTE {
     // Single-char symbol names: `%`, `℃`, `′`, `″`, `'`, `"`.
     (c1, _) = cur_next_char(cur);
-    #ok(cur: c1, text: cur_slice_chars(c1, start_char, c1.char_pos))
+    end_char = c1.char_pos;
+    #ok(cur: c1, text: cur_slice_chars(c1, start_char, end_char))
   } else if first == CP_DEGREE {
     // Degree symbol `°` (`U+00B0`) followed by zero or more `alpha` scalars (`°`, `°C`, `°K`).
     (c1, _) = cur_next_char(cur);
@@ -145,7 +147,8 @@ parse_unit_name(cur: Cursor) -> StrParseResult {
       (nc, _) = cur_next_char(c);
       c' = nc;
     }.c;
-    #ok(cur: c2, text: cur_slice_chars(c2, start_char, c2.char_pos))
+    end_char = c2.char_pos;
+    #ok(cur: c2, text: cur_slice_chars(c2, start_char, end_char))
   } else if is_unit_alpha(first) {
     // Standard identifier unit name: `alpha (alpha | digit | "_")*`.
     (c1, _) = cur_next_char(cur);
@@ -155,7 +158,8 @@ parse_unit_name(cur: Cursor) -> StrParseResult {
       (nc, _) = cur_next_char(c);
       c' = nc;
     }.c;
-    #ok(cur: c2, text: cur_slice_chars(c2, start_char, c2.char_pos))
+    end_char = c2.char_pos;
+    #ok(cur: c2, text: cur_slice_chars(c2, start_char, end_char))
   } else {
     parse_err(cur.input, "unexpected character `" ++ cp_to_str(first) ++ "` where unit name was expected", [])
   }
@@ -183,7 +187,8 @@ parse_unit_kind(cur: Cursor) -> StrParseResult = if cur_peek_cp(cur) != ASCII_HA
       (nc, _) = cur_next_char(c);
       c' = nc;
     }.c;
-    #ok(cur: c3, text: cur_slice_chars(c3, start_char, c3.char_pos))
+    end_char = c3.char_pos;
+    #ok(cur: c3, text: cur_slice_chars(c3, start_char, end_char))
   }
 };
 
@@ -258,10 +263,10 @@ parse_unit_product(cur: Cursor, in_log: bool) -> FactorsParseResult = match pars
 ///
 /// ## Returns
 /// `#ok(cur:, factors:)` or `#parseError`.
-parse_denominator(cur: Cursor, in_log: bool) -> FactorsParseResult = if cur_peek_cp(cur) == 40 {
+parse_denominator(cur: Cursor, in_log: bool) -> FactorsParseResult = if cur_peek_cp(cur) == ASCII_LPAREN {
   c1 = cur_advance_ascii(cur, 1);
   match parse_unit_product(c1, false) {
-    #ok(c2, prod) -> if cur_peek_cp(c2) != 41 {
+    #ok(c2, prod) -> if cur_peek_cp(c2) != ASCII_RPAREN {
       parse_err(cur.input, "expected closing `)` after denominator product", [])
     } else { #ok(cur: cur_advance_ascii(c2, 1), factors: prod) },
     err -> err,

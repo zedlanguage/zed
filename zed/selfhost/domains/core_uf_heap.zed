@@ -45,17 +45,21 @@ uf_new(n: int) -> UnionFind = UnionFind(parent: iota_int(n), rank: repeat_int(n,
 /// ## Returns
 /// [UfFindOut] carrying the compressed forest and canonical root.
 uf_find(uf: UnionFind, x: int) -> UfFindOut {
-  // Walk up to the root while pointing each visited node to its grandparent.
-  res = loop {
-    initial .cur = x;
-    initial .par = uf.parent;
-    while get_int(par, cur, cur) != cur;
-    p = get_int(par, cur, cur);
-    gp = get_int(par, p, p);
-    par' = set_int(par, cur, gp);
-    cur' = p;
-  };
-  UfFindOut(uf: UnionFind(parent: res.par, rank: uf.rank), root: res.cur)
+  match uf {
+    UnionFind(parent: par0, rank: rk0) -> {
+      // Walk up to the root while pointing each visited node to its grandparent.
+      res = loop {
+        initial .cur = x;
+        initial .par = par0;
+        while get_int(par, cur, cur) != cur;
+        p = get_int(par, cur, cur);
+        gp = get_int(par, p, p);
+        par' = set_int(par, cur, gp);
+        cur' = p;
+      };
+      UfFindOut(uf: UnionFind(parent: res.par, rank: rk0), root: res.cur)
+    },
+  }
 }
 
 /// Merges the sets containing [a] and [b] by rank, returning the surviving root.
@@ -69,22 +73,26 @@ uf_find(uf: UnionFind, x: int) -> UfFindOut {
 /// [UfUnionOut] with updated forest and merged root representative.
 uf_union(uf: UnionFind, a: int, b: int) -> UfUnionOut {
   fa = uf_find(uf, a);
-  fb = uf_find(fa.uf, b);
   ra = fa.root;
+  fb = uf_find(fa.uf, b);
   rb = fb.root;
-  if ra == rb { UfUnionOut(uf: fb.uf, root: ra) } else {
-    rk_a = get_int(fb.uf.rank, ra, 0);
-    rk_b = get_int(fb.uf.rank, rb, 0);
-    if rk_a < rk_b then UfUnionOut(
-      uf: UnionFind(parent: set_int(fb.uf.parent, ra, rb), rank: fb.uf.rank),
-      root: rb,
-    ) else if rk_a > rk_b then UfUnionOut(
-      uf: UnionFind(parent: set_int(fb.uf.parent, rb, ra), rank: fb.uf.rank),
-      root: ra,
-    ) else UfUnionOut(
-      uf: UnionFind(parent: set_int(fb.uf.parent, rb, ra), rank: set_int(fb.uf.rank, ra, rk_a + 1)),
-      root: ra,
-    )
+  match fb.uf {
+    UnionFind(parent: par, rank: rk) -> if ra == rb {
+      UfUnionOut(uf: UnionFind(parent: par, rank: rk), root: ra)
+    } else {
+      rk_a = get_int(rk, ra, 0);
+      rk_b = get_int(rk, rb, 0);
+      if rk_a < rk_b then UfUnionOut(
+        uf: UnionFind(parent: set_int(par, ra, rb), rank: rk),
+        root: rb,
+      ) else if rk_a > rk_b then UfUnionOut(
+        uf: UnionFind(parent: set_int(par, rb, ra), rank: rk),
+        root: ra,
+      ) else UfUnionOut(
+        uf: UnionFind(parent: set_int(par, rb, ra), rank: set_int(rk, ra, rk_a + 1)),
+        root: ra,
+      )
+    },
   }
 }
 
@@ -132,30 +140,34 @@ local heap_lt(k1: int, v1: int, k2: int, v2: int) -> bool = k1 < k2 || k1 == k2 
 /// ## Returns
 /// Updated [IntMinHeap] preserving the min-heap invariant.
 heap_push(h: IntMinHeap, key: int, val: int) -> IntMinHeap {
-  idx0 = h.keys.len;
-  ks0 = h.keys.push(key);
-  vs0 = h.vals.push(val);
-  // Bubble newly inserted element up until parent <= child or root is reached.
-  st = loop {
-    initial idx = idx0;
-    initial .ks = ks0;
-    initial .vs = vs0;
-    initial done = idx0 == 0;
-    while !done && idx > 0;
-    par = (idx - 1) div 2;
-    pk = get_int(ks, par, 0);
-    pv = get_int(vs, par, 0);
-    if heap_lt(key, val, pk, pv) {
-      ks1 = set_int(ks, idx, pk);
-      vs1 = set_int(vs, idx, pv);
-      ks' = set_int(ks1, par, key);
-      vs' = set_int(vs1, par, val);
-      idx' = par;
-    } else {
-      done' = true;
-    };
-  };
-  IntMinHeap(keys: st.ks, vals: st.vs)
+  match h {
+    IntMinHeap(keys: ks_in, vals: vs_in) -> {
+      idx0 = ks_in.len;
+      ks0 = ks_in.push(key);
+      vs0 = vs_in.push(val);
+      // Bubble newly inserted element up until parent <= child or root is reached.
+      st = loop {
+        initial idx = idx0;
+        initial .ks = ks0;
+        initial .vs = vs0;
+        initial done = idx0 == 0;
+        while !done && idx > 0;
+        par = (idx - 1) div 2;
+        pk = get_int(ks, par, 0);
+        pv = get_int(vs, par, 0);
+        if heap_lt(key, val, pk, pv) {
+          ks1 = set_int(ks, idx, pk);
+          vs1 = set_int(vs, idx, pv);
+          ks' = set_int(ks1, par, key);
+          vs' = set_int(vs1, par, val);
+          idx' = par;
+        } else {
+          done' = true;
+        };
+      };
+      IntMinHeap(keys: st.ks, vals: st.vs)
+    },
+  }
 }
 
 /// Removes and returns the minimum `(key, val)` entry from [h] in $O(\log n)$ time.
@@ -165,44 +177,46 @@ heap_push(h: IntMinHeap, key: int, val: int) -> IntMinHeap {
 ///
 /// ## Returns
 /// [#heapEmpty] when empty, otherwise [#heapItem] with the smallest entry and remainder.
-heap_pop(h: IntMinHeap) -> HeapPopOut = if h.keys.len == 0 { #heapEmpty } else {
-  min_k = get_int(h.keys, 0, 0);
-  min_v = get_int(h.vals, 0, 0);
-  (ks_pop, last_k) = match h.keys.pop() { #empty -> ([], 0), p -> p };
-  (vs_pop, last_v) = match h.vals.pop() { #empty -> ([], 0), p -> p };
-  n = ks_pop.len;
-  if n == 0 { #heapItem(key: min_k, val: min_v, heap: heap_empty()) } else {
-    // Place the former tail at root and sift down until both children >= current.
-    ks1 = set_int(ks_pop, 0, last_k);
-    vs1 = set_int(vs_pop, 0, last_v);
-    st = loop {
-      initial idx = 0;
-      initial .ks = ks1;
-      initial .vs = vs1;
-      initial done = false;
-      while !done;
-      left = 2 * idx + 1;
-      if left >= n {
-        done' = true;
-      } else {
-        right = left + 1;
-        lk = get_int(ks, left, 0);
-        lv = get_int(vs, left, 0);
-        best = if right < n
-          && heap_lt(get_int(ks, right, 0), get_int(vs, right, 0), lk, lv) then right else left;
-        bk = get_int(ks, best, 0);
-        bv = get_int(vs, best, 0);
-        if heap_lt(bk, bv, last_k, last_v) {
-          ks_a = set_int(ks, idx, bk);
-          vs_a = set_int(vs, idx, bv);
-          ks' = set_int(ks_a, best, last_k);
-          vs' = set_int(vs_a, best, last_v);
-          idx' = best;
-        } else {
+heap_pop(h: IntMinHeap) -> HeapPopOut = match h {
+  IntMinHeap(keys: ks_in, vals: vs_in) -> if ks_in.len == 0 { #heapEmpty } else {
+    min_k = get_int(ks_in, 0, 0);
+    min_v = get_int(vs_in, 0, 0);
+    (ks_pop, last_k) = match ks_in.pop() { #empty -> ([], 0), p -> p };
+    (vs_pop, last_v) = match vs_in.pop() { #empty -> ([], 0), p -> p };
+    n = ks_pop.len;
+    if n == 0 { #heapItem(key: min_k, val: min_v, heap: heap_empty()) } else {
+      // Place the former tail at root and sift down until both children >= current.
+      ks1 = set_int(ks_pop, 0, last_k);
+      vs1 = set_int(vs_pop, 0, last_v);
+      st = loop {
+        initial idx = 0;
+        initial .ks = ks1;
+        initial .vs = vs1;
+        initial done = false;
+        while !done;
+        left = 2 * idx + 1;
+        if left >= n {
           done' = true;
+        } else {
+          right = left + 1;
+          lk = get_int(ks, left, 0);
+          lv = get_int(vs, left, 0);
+          best = if right < n
+            && heap_lt(get_int(ks, right, 0), get_int(vs, right, 0), lk, lv) then right else left;
+          bk = get_int(ks, best, 0);
+          bv = get_int(vs, best, 0);
+          if heap_lt(bk, bv, last_k, last_v) {
+            ks_a = set_int(ks, idx, bk);
+            vs_a = set_int(vs, idx, bv);
+            ks' = set_int(ks_a, best, last_k);
+            vs' = set_int(vs_a, best, last_v);
+            idx' = best;
+          } else {
+            done' = true;
+          };
         };
       };
-    };
-    #heapItem(key: min_k, val: min_v, heap: IntMinHeap(keys: st.ks, vals: st.vs))
-  }
+      #heapItem(key: min_k, val: min_v, heap: IntMinHeap(keys: st.ks, vals: st.vs))
+    }
+  },
 };

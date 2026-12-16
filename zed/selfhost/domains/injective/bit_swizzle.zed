@@ -147,7 +147,7 @@ swizzle_basis_masks(bits: int, base: int, shift: int, width_bits: int) -> OptMas
     initial .acc: [int] = [];
     while j < width_bits;
     x = int_pow2(j);
-    shifted = if shift < 64 then safe_shr(x, shift) else 0;
+    shifted = if shift < max_swizzle_width() then safe_shr(x, shift) else 0;
     col = bitAnd(bitXor(x, bitAnd(shifted, field_mask)), wmask);
     acc' = acc.push(col);
   }.acc;

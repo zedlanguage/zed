@@ -70,8 +70,16 @@ local struct CtxRunState {
 /// - [st]: Running [CtxRunState].
 /// - [fk]: Frame kind stack (`0=Seq`, `1=AscendHead`, `2=AscendAfterBody`, `3=NarrowComponent`).
 /// - [fi]: WTO element index stack.
-/// - [fr]: Component revisit-count stack.
-local struct CtxStack { st: CtxRunState, fk: [int], fi: [int], fr: [int] }
+/// - [fr]: Component revisit-count stack. Frame kind tags for context-backed Bourdoncle WTO traversal.
+local type CtxFrameKind = #seq | #ascendHead | #ascendAfterBody | #narrowComp;
+
+/// Pops the top frame kind from [xs], returning `([], #seq)` when empty.
+local pop_ctx_fk(xs: [CtxFrameKind]) -> ([CtxFrameKind], CtxFrameKind) = match xs.pop() {
+  #empty -> ([], #seq),
+  p -> p,
+};
+
+local struct CtxStack { st: CtxRunState, fk: [CtxFrameKind], fi: [int], fr: [int] }
 
 /// Result of committing one synchronous Phase-2 narrowing batch for context-backed WTO.
 local struct CtxNarrowCommit { states: [int], ctx: [int], qs: [int], next_frontier: [int], narrowings: int }
@@ -243,23 +251,23 @@ local step_ctx_seq(
   ws: CtxStack,
   transfer: (int, [int], [int], [int]) -> (int, [int]),
 ) -> CtxStack = if idx < 0 { ws } else {
-  nxt = get_int(wto.elem_next, idx, -1);
-  fk1 = if nxt >= 0 then ws.fk.push(0) else ws.fk;
-  fi1 = if nxt >= 0 then ws.fi.push(nxt) else ws.fi;
-  fr1 = if nxt >= 0 then ws.fr.push(0) else ws.fr;
-  if get_bool(wto.elem_is_comp, idx, false) {
-    CtxStack(st: ws.st, fk: fk1.push(1), fi: fi1.push(idx), fr: fr1.push(0))
-  } else {
-    v = get_int(wto.elem_head, idx, 0);
-    (val, c1) = transfer(v, digraph_succs(rev, v), ws.st.states, ws.st.ctx);
-    old = get_int(ws.st.states, v, 0);
-    c2 = if val != old then (ops.on_update)(v, val, c1) else c1;
-    st1 = ws.st with {
-      states = set_int(ws.st.states, v, val),
-      ctx = c2,
-      evaluations = ws.st.evaluations + 1,
-    };
-    CtxStack(st: st1, fk: fk1, fi: fi1, fr: fr1)
+  match ws {
+    CtxStack(st:, fk:, fi:, fr:) -> {
+      nxt = get_int(wto.elem_next, idx, -1);
+      fk1 = if nxt >= 0 then fk.push(#seq) else fk;
+      fi1 = if nxt >= 0 then fi.push(nxt) else fi;
+      fr1 = if nxt >= 0 then fr.push(0) else fr;
+      if get_bool(wto.elem_is_comp, idx, false) {
+        CtxStack(st:, fk: fk1.push(#ascendHead), fi: fi1.push(idx), fr: fr1.push(0))
+      } else {
+        v = get_int(wto.elem_head, idx, 0);
+        (val, c1) = transfer(v, digraph_succs(rev, v), st.states, st.ctx);
+        old = get_int(st.states, v, 0);
+        c2 = if val != old then (ops.on_update)(v, val, c1) else c1;
+        st1 = st with { states = set_int(st.states, v, val), ctx = c2, evaluations = st.evaluations + 1 };
+        CtxStack(st: st1, fk: fk1, fi: fi1, fr: fr1)
+      }
+    },
   }
 };
 
@@ -286,41 +294,43 @@ local step_ctx_ascend_head(
   config: WtoConfig,
   ws: CtxStack,
   transfer: (int, [int], [int], [int]) -> (int, [int]),
-) -> CtxStack {
-  head = get_int(wto.elem_head, idx, 0);
-  (nxt_v, c1) = transfer(head, digraph_succs(rev, head), ws.st.states, ws.st.ctx);
-  old = get_int(ws.st.states, head, 0);
-  (is_le, c2) = if revisits > 0 then (ops.is_leq)(nxt_v, old, c1) else (false, c1);
-  if revisits > 0 && is_le {
-    st1 = ws.st with { ctx = c2, evaluations = ws.st.evaluations + 1 };
-    if config.narrowing {
-      CtxStack(st: st1, fk: ws.fk.push(3), fi: ws.fi.push(idx), fr: ws.fr.push(revisits))
-    } else { CtxStack(st: st1, fk: ws.fk, fi: ws.fi, fr: ws.fr) }
-  } else {
-    do_widen = revisits > config.widen_delay;
-    (upd, c3) = if do_widen {
-      widen_round = revisits - config.widen_delay - 1;
-      (ops.widen_with)(old, nxt_v, config.landmarks, widen_round, c2)
-    } else { (ops.join)(old, nxt_v, c2) };
-    c4 = if upd != old then (ops.on_update)(head, upd, c3) else c3;
-    st1 = ws.st with {
-      states = set_int(ws.st.states, head, upd),
-      ctx = c4,
-      evaluations = ws.st.evaluations + 1,
-      widenings = ws.st.widenings + (if do_widen then 1 else 0),
-    };
-    body_hd = get_int(wto.child_head, idx, -1);
-    fk1 = ws.fk.push(2);
-    fi1 = ws.fi.push(idx);
-    fr1 = ws.fr.push(revisits + 1);
-    CtxStack(
-      st: st1,
-      fk: if body_hd >= 0 then fk1.push(0) else fk1,
-      fi: if body_hd >= 0 then fi1.push(body_hd) else fi1,
-      fr: if body_hd >= 0 then fr1.push(0) else fr1,
-    )
-  }
-}
+) -> CtxStack = match ws {
+  CtxStack(st:, fk:, fi:, fr:) -> {
+    head = get_int(wto.elem_head, idx, 0);
+    (nxt_v, c1) = transfer(head, digraph_succs(rev, head), st.states, st.ctx);
+    old = get_int(st.states, head, 0);
+    (is_le, c2) = if revisits > 0 then (ops.is_leq)(nxt_v, old, c1) else (false, c1);
+    if revisits > 0 && is_le {
+      st1 = st with { ctx = c2, evaluations = st.evaluations + 1 };
+      if config.narrowing {
+        CtxStack(st: st1, fk: fk.push(#narrowComp), fi: fi.push(idx), fr: fr.push(revisits))
+      } else { CtxStack(st: st1, fk:, fi:, fr:) }
+    } else {
+      do_widen = revisits > config.widen_delay;
+      (upd, c3) = if do_widen {
+        widen_round = revisits - config.widen_delay - 1;
+        (ops.widen_with)(old, nxt_v, config.landmarks, widen_round, c2)
+      } else { (ops.join)(old, nxt_v, c2) };
+      c4 = if upd != old then (ops.on_update)(head, upd, c3) else c3;
+      st1 = st with {
+        states = set_int(st.states, head, upd),
+        ctx = c4,
+        evaluations = st.evaluations + 1,
+        widenings = st.widenings + (if do_widen then 1 else 0),
+      };
+      body_hd = get_int(wto.child_head, idx, -1);
+      fk1 = fk.push(#ascendAfterBody);
+      fi1 = fi.push(idx);
+      fr1 = fr.push(revisits + 1);
+      CtxStack(
+        st: st1,
+        fk: if body_hd >= 0 then fk1.push(#seq) else fk1,
+        fi: if body_hd >= 0 then fi1.push(body_hd) else fi1,
+        fr: if body_hd >= 0 then fr1.push(0) else fr1,
+      )
+    }
+  },
+};
 
 /// Runs the canonical Bourdoncle WTO fixpoint over a precomputed [wto] decomposition for a context-backed
 /// lattice.
@@ -359,28 +369,47 @@ solve_precomputed_wto_with_ctx(
     widenings: 0,
     narrowings: 0,
   );
+  init_fk: [CtxFrameKind] = if wto.root_head >= 0 then [#seq] else [];
   init_ws = CtxStack(
     st: init_st,
-    fk: if wto.root_head >= 0 then [0] else [],
+    fk: init_fk,
     fi: if wto.root_head >= 0 then [wto.root_head] else [],
     fr: if wto.root_head >= 0 then [0] else [],
   );
   fin = loop {
     initial .ws = init_ws;
     while ws.fk.len > 0;
-    (fk0, kind) = pop_int(ws.fk);
-    (fi0, idx) = pop_int(ws.fi);
-    (fr0, rev_cnt) = pop_int(ws.fr);
-    popped = CtxStack(st: ws.st, fk: fk0, fi: fi0, fr: fr0);
-    if kind == 0 {
-      ws' = step_ctx_seq(rev, wto, idx, ops, popped, transfer);
-    } else if kind == 1 {
-      ws' = step_ctx_ascend_head(rev, wto, idx, rev_cnt, ops, config, popped, transfer);
-    } else if kind == 2 {
-      ws' = CtxStack(st: popped.st, fk: fk0.push(1), fi: fi0.push(idx), fr: fr0.push(rev_cnt));
-    } else {
-      st1 = step_ctx_narrow(g, rev, wto, idx, ops, popped.st, transfer);
-      ws' = CtxStack(st: st1, fk: popped.fk, fi: popped.fi, fr: popped.fr);
+    ws' = match ws {
+      CtxStack(st:, fk:, fi:, fr:) -> {
+        (fk0, kind) = pop_ctx_fk(fk);
+        (fi0, idx) = pop_int(fi);
+        (fr0, rev_cnt) = pop_int(fr);
+        match kind {
+          #seq -> step_ctx_seq(rev, wto, idx, ops, CtxStack(st:, fk: fk0, fi: fi0, fr: fr0), transfer),
+          #ascendHead -> step_ctx_ascend_head(
+            rev,
+            wto,
+            idx,
+            rev_cnt,
+            ops,
+            config,
+            CtxStack(st:, fk: fk0, fi: fi0, fr: fr0),
+            transfer,
+          ),
+          #ascendAfterBody -> CtxStack(
+            st:,
+            fk: fk0.push(#ascendHead),
+            fi: fi0.push(idx),
+            fr: fr0.push(rev_cnt),
+          ),
+          #narrowComp -> CtxStack(
+            st: step_ctx_narrow(g, rev, wto, idx, ops, st, transfer),
+            fk: fk0,
+            fi: fi0,
+            fr: fr0,
+          ),
+        }
+      },
     };
   }.ws.st;
   WtoCtxReport(

@@ -9,7 +9,7 @@
 //! A limb slice `limbs: [int]` is canonical iff every element lies in $[0, 2^{30} - 1]$ and either
 //! `limbs.len == 0` (representing $0$) or its most significant limb `limbs[limbs.len - 1] > 0`.
 
-import num.consts.{ASCII_DIGIT_0, ASCII_DIGIT_9, BITS_16, BITS_64, DEC_BASE, POW2_16};
+import num.consts.{ASCII_DIGIT_0, ASCII_DIGIT_9, BITS_16, BITS_64, DEC_BASE, DEC_CHUNK_DIGITS, POW2_16};
 
 import num.error.{Ord, ord_cmp_int};
 
@@ -107,7 +107,7 @@ limbs_bit_len(xs: [int]) -> int[0..] {
 /// - [b]: Right canonical limb array.
 ///
 /// ## Returns
-/// Exact mathematical [Ord] between [a] and [b].
+/// Exact mathematical `Ord` between [a] and [b].
 limbs_cmp(a: [int], b: [int]) -> Ord {
   // Different canonical lengths immediately decide magnitude order.
   if a.len != b.len { ord_cmp_int(a.len, b.len) } else {
@@ -268,11 +268,13 @@ local limbs_mul_add_row(acc: [int], a: [int], bj: int, shift: int) -> [int] {
     cur' = cur.set(pos, bitAnd(v, LIMB_MASK)) else #outOfBounds -> [];
     carry' = shr(v, LIMB_BITS);
   };
-  if st.carry > 0 {
+  cur_arr = st.cur;
+  c_out = st.carry;
+  if c_out > 0 {
     pos = shift + a.len;
-    v = limb_at(st.cur, pos) + st.carry;
-    st.cur.set(pos, v) else #outOfBounds -> []
-  } else { st.cur }
+    v = limb_at(cur_arr, pos) + c_out;
+    cur_arr.set(pos, v) else #outOfBounds -> []
+  } else { cur_arr }
 }
 
 /// Multiplies two canonical unsigned magnitudes [a] and [b] using schoolbook limb multiplication.
@@ -403,18 +405,34 @@ limbs_to_u64_digits(xs: [int]) -> [int] {
 /// - [#invalidDecimal]: Input is empty or contains a non-ASCII-digit byte.
 limbs_from_dec(s: Utf8String) -> [int] | #invalidDecimal {
   if s.byte_len == 0 { #invalidDecimal } else {
-    // Accumulate 9 decimal digits at a time (10^9 < 2^30) for linear-fast parsing.
-    st = loop i {
+    // Accumulate 9 decimal digits at a time (10^9 < 2^30) to cut BigInt multiplications by 9x.
+    st = loop {
+      initial idx = 0;
       initial .acc: [int] = [];
       initial .ok = true;
-      while i < s.byte_len && ok;
-      b = s.byte_at(i) else #outOfBounds -> 0;
-      if b < ASCII_DIGIT_0 || b > ASCII_DIGIT_9 {
+      while idx < s.byte_len && ok;
+      chunk_end = min(idx + DEC_CHUNK_DIGITS, s.byte_len);
+      chunk = loop {
+        initial j = idx;
+        initial .val = 0;
+        initial .scale = 1;
+        initial .valid = true;
+        while j < chunk_end && valid;
+        b = s.byte_at(j) else #outOfBounds -> 0;
+        if b < ASCII_DIGIT_0 || b > ASCII_DIGIT_9 {
+          valid' = false;
+        } else {
+          val' = val * DEC_BASE + (b - ASCII_DIGIT_0);
+          scale' = scale * DEC_BASE;
+          j' = j + 1;
+        };
+      };
+      if !chunk.valid {
         ok' = false;
       } else {
-        d = b - ASCII_DIGIT_0;
-        scaled = limbs_mul_small(acc, DEC_BASE);
-        acc' = if d == 0 then scaled else limbs_add(scaled, [d]);
+        scaled = limbs_mul_small(acc, chunk.scale);
+        acc' = if chunk.val == 0 then scaled else limbs_add(scaled, [chunk.val]);
+        idx' = chunk_end;
       };
     };
     if st.ok then st.acc else #invalidDecimal

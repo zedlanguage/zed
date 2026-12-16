@@ -379,6 +379,7 @@ propagate_row(bounds: [Interval], row: LinearConstraint) -> #ok(bounds: [Interva
         ohi' = brat_add(ohi, s_hi);
       };
     };
+    old_v = b[tk.var.raw] else #outOfBounds -> iv_top();
     r1 = if use_upper {
       match others.olo { #fin(ol) -> tighten_unary(b, tk, up_op, rat_sub(row.rhs, ol)), _ -> #ok(bounds: b) }
     } else { #ok(bounds: b) };
@@ -398,7 +399,6 @@ propagate_row(bounds: [Interval], row: LinearConstraint) -> #ok(bounds: [Interva
             bad' = true;
           },
           #ok(nb2) -> {
-            old_v = b[tk.var.raw] else #outOfBounds -> iv_top();
             new_v = nb2[tk.var.raw] else #outOfBounds -> iv_top();
             if !iv_eq(new_v, old_v) {
               ch' = true;

@@ -394,7 +394,7 @@ canon_f64_total_order_key(x: CanonF64) -> int = if shr(x.bits, I64_SIGN_SHIFT) !
 /// - [b]: Right [CanonF64].
 ///
 /// ## Returns
-/// Exact IEEE 754 `totalOrder` [Ord].
+/// Exact IEEE 754 `totalOrder` `Ord`.
 canon_f64_cmp(a: CanonF64, b: CanonF64) -> Ord = ord_cmp_int(
   canon_f64_total_order_key(a),
   canon_f64_total_order_key(b),

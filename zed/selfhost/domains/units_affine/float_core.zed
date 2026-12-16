@@ -65,6 +65,24 @@ import domains.units.ext_rat.{
   rat_zero,
 };
 
+/// Subnormal exponent for IEEE 754 binary64 (`-1074`).
+local F64_SUBNORM_EXP = -1074;
+
+/// Normal exponent bias plus fraction bits for IEEE 754 binary64 (`1075`).
+local F64_EXP_BIAS_SHIFT = 1075;
+
+/// Implicit leading significand bit for IEEE 754 binary64 (`2^52`).
+local F64_IMPLICIT_BIT = 4503599627370496;
+
+/// Subnormal exponent for IEEE 754 binary32 (`-149`).
+local F32_SUBNORM_EXP = -149;
+
+/// Normal exponent bias plus fraction bits for IEEE 754 binary32 (`150`).
+local F32_EXP_BIAS_SHIFT = 150;
+
+/// Implicit leading significand bit for IEEE 754 binary32 (`2^23`).
+local F32_IMPLICIT_BIT = 8388608;
+
 /// Canonical positive zero `+0.0` in IEEE 754 binary64 (`0x0000_0000_0000_0000`).
 ///
 /// ## Returns
@@ -233,7 +251,9 @@ decompose_f64(v: CanonF64) -> (int, int) {
   neg = f64_is_sign_neg(v);
   biased = bitAnd(shr(v.bits, F64_FRAC_BITS), F64_EXP_MASK);
   frac = bitAnd(v.bits, F64_FRAC_MASK);
-  (mag, exp) = if biased == 0 { (frac, -1074) } else { (bitOr(4503599627370496, frac), biased - 1075) };
+  (mag, exp) = if biased == 0 { (frac, F64_SUBNORM_EXP) } else {
+    (bitOr(F64_IMPLICIT_BIT, frac), biased - F64_EXP_BIAS_SHIFT)
+  };
   (if neg then -mag else mag, exp)
 }
 
@@ -248,7 +268,9 @@ decompose_f32(v: CanonF32) -> (int, int) {
   neg = f32_is_sign_neg(v);
   biased = bitAnd(shr(v.bits, F32_FRAC_BITS), F32_EXP_MASK);
   frac = bitAnd(v.bits, F32_FRAC_MASK);
-  (mag, exp) = if biased == 0 { (frac, -149) } else { (bitOr(8388608, frac), biased - 150) };
+  (mag, exp) = if biased == 0 { (frac, F32_SUBNORM_EXP) } else {
+    (bitOr(F32_IMPLICIT_BIT, frac), biased - F32_EXP_BIAS_SHIFT)
+  };
   (if neg then -mag else mag, exp)
 }
 

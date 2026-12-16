@@ -283,6 +283,9 @@ cong_pow(c: Congruence, exp: int) -> Congruence = if exp < 0 { cong_top() } else
   Congruence(modulus: m, residue: res)
 };
 
+/// Maximum shift/mask bit width matching Rust `u16::MAX`.
+local MAX_CONG_SHIFT = 65535;
+
 /// Exact forward bitwise complement $\lnot c = -c - 1$.
 ///
 /// ## Params
@@ -301,7 +304,7 @@ cong_bit_not(c: Congruence) -> Congruence = cong_new(c.modulus, -c.residue - 1);
 /// ## Returns
 /// Shifted [Congruence].
 cong_shl(c: Congruence, k: int) -> Congruence = if k < 0 { cong_top() } else if k == 0 { c } else if k
-  > 65535 { cong_top() } else { cong_scale(c, shl(1, k)) };
+  > MAX_CONG_SHIFT { cong_top() } else { cong_scale(c, shl(1, k)) };
 
 /// Sound forward arithmetic right shift $c \gg k = \lfloor c / 2^k \rfloor$.
 ///
@@ -314,7 +317,7 @@ cong_shl(c: Congruence, k: int) -> Congruence = if k < 0 { cong_top() } else if 
 /// ## Returns
 /// Sound shifted [Congruence].
 cong_shr(c: Congruence, k: int) -> Congruence {
-  if k < 0 { cong_top() } else if k == 0 { c } else if k > 65535 { cong_top() } else {
+  if k < 0 { cong_top() } else if k == 0 { c } else if k > MAX_CONG_SHIFT { cong_top() } else {
     d = shl(1, k);
     if d <= 0 { cong_top() } else {
       q = c.residue div d;
@@ -338,7 +341,7 @@ cong_shr(c: Congruence, k: int) -> Congruence {
 /// Sound masked [Congruence].
 cong_bit_and_pow2_mask(c: Congruence, k: int) -> Congruence = if k < 0 { cong_top() } else if k == 0 {
   cong_singleton(0)
-} else if k > 65535 { cong_top() } else { cong_rem_positive(c, shl(1, k)) };
+} else if k > MAX_CONG_SHIFT { cong_top() } else { cong_rem_positive(c, shl(1, k)) };
 
 /// Sound forward positive Euclidean remainder $c \bmod d$ ($d > 0$).
 ///
@@ -356,7 +359,7 @@ cong_rem_positive(c: Congruence, d: int) -> Congruence {
 
 /// Sound forward Euclidean floor division `floor(c / d)` ($d > 0$).
 ///
-/// Exact when [c] is a singleton or $d \mid c. ext{modulus}$; conservatively $\mathbb{Z}$ otherwise.
+/// Exact when [c] is a singleton or $d \mid c.\text{modulus}$; conservatively $\mathbb{Z}$ otherwise.
 ///
 /// ## Params
 /// - [c]: Dividend congruence.
@@ -385,15 +388,17 @@ cong_abs(c: Congruence) -> Congruence = if cong_is_singleton(c) then cong_single
   abs(c.residue),
 ) else cong_new(int_gcd(c.modulus, abs(c.residue * 2)), c.residue);
 
-/// Largest power-of-two factor dividing [m] (`0` for singleton `m == 0`).
+/// Largest power-of-two factor dividing [m] (`0` for singleton `m == 0`, saturated to `1` if
+/// $v_2(|m|) > 65535$, matching Rust `pow2_factor`).
 local cong_pow2_factor(m: int) -> int = if m == 0 { 0 } else {
-  loop {
+  tz = loop {
     initial v = abs(m);
-    initial .p = 1;
-    while v mod 2 == 0;
+    initial .cnt = 0;
+    while v mod 2 == 0 && cnt <= MAX_CONG_SHIFT;
     v' = shr(v, 1);
-    p' = shl(p, 1);
-  }.p
+    cnt' = cnt + 1;
+  }.cnt;
+  if tz < 0 || tz > MAX_CONG_SHIFT then 1 else shl(1, tz)
 };
 
 /// Sound forward bitwise AND $a \mathbin{\&} b$ with `{0}` annihilation and one-sided zero-bit alignment.

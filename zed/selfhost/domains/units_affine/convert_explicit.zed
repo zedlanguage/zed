@@ -183,7 +183,7 @@ local plan_irrational_or_float(
 /// Plans an explicit `.to(t)` conversion (`§4.9`, `§4.10`, `§4.12.6`).
 ///
 /// Dispatches logarithmic conversions to `plan_log_conversion`, collapses exact rational scale/offset pairs
-/// via [plan_rational_linear_conversion], rejects irrational factors on `int`/`rat`, and rounds irrational
+/// via `plan_rational_linear_conversion`, rejects irrational factors on `int`/`rat`, and rounds irrational
 /// composite factors ONCE from 160-bit `BigFloat` on floats.
 ///
 /// ## Params

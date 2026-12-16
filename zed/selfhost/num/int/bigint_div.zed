@@ -117,14 +117,16 @@ local knuth_step(rem: [int], d: [int], j: int) -> { q_digit: int, rem: [int] } {
       borrow' = p_hi;
     };
   };
-  top_diff = limb_at(sub_st.cur, j + n) - sub_st.borrow;
+  sub_cur = sub_st.cur;
+  sub_borrow = sub_st.borrow;
+  top_diff = limb_at(sub_cur, j + n) - sub_borrow;
   if top_diff >= 0 {
-    fin: [int] = sub_st.cur.set(j + n, top_diff) else #outOfBounds -> [];
+    fin: [int] = sub_cur.set(j + n, top_diff) else #outOfBounds -> [];
     .q_digit = est;
     .rem = fin;
   } else {
     // Rare add-back step (probability < 2 / B): decrement `q_digit` and add `d` back.
-    rem_hi: [int] = sub_st.cur.set(j + n, top_diff + LIMB_BASE) else #outOfBounds -> [];
+    rem_hi: [int] = sub_cur.set(j + n, top_diff + LIMB_BASE) else #outOfBounds -> [];
     add_st = loop k {
       initial .cur: [int] = rem_hi;
       initial .carry = 0;
@@ -133,8 +135,10 @@ local knuth_step(rem: [int], d: [int], j: int) -> { q_digit: int, rem: [int] } {
       cur' = cur.set(j + k, bitAnd(s, LIMB_MASK)) else #outOfBounds -> [];
       carry' = shr(s, LIMB_BITS);
     };
-    top_fixed = bitAnd(limb_at(add_st.cur, j + n) + add_st.carry, LIMB_MASK);
-    fin: [int] = add_st.cur.set(j + n, top_fixed) else #outOfBounds -> [];
+    add_cur = add_st.cur;
+    add_carry = add_st.carry;
+    top_fixed = bitAnd(limb_at(add_cur, j + n) + add_carry, LIMB_MASK);
+    fin: [int] = add_cur.set(j + n, top_fixed) else #outOfBounds -> [];
     .q_digit = est - 1;
     .rem = fin;
   }

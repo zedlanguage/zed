@@ -121,26 +121,144 @@ dfs_finish(b: DfsBuilder) -> DfsForest = DfsForest(
 ///
 /// ## Returns
 /// Tuple `(updated_builder, assigned_dfn)`.
-local dfs_push_node(b: DfsBuilder, node: int, par_dfn: int) -> (DfsBuilder, int) {
-  id = b.vertex.len;
-  next = DfsBuilder(
-    dfn: set_int(b.dfn, node, id),
-    vertex: b.vertex.push(node),
-    parent: b.parent.push(par_dfn),
-    postorder: b.postorder,
-    on_stack: set_bool(b.on_stack, id, true),
-    lca_uf: b.lca_uf,
-    lca_anc: b.lca_anc,
-    back_head: b.back_head,
-    back_src: b.back_src,
-    back_next: b.back_next,
-    cross_head: b.cross_head,
-    cross_p: b.cross_p,
-    cross_y: b.cross_y,
-    cross_next: b.cross_next,
-  );
-  (next, id)
-}
+local dfs_push_node(b: DfsBuilder, node: int, par_dfn: int) -> (DfsBuilder, int) = match b {
+  DfsBuilder(
+    dfn:,
+    vertex:,
+    parent:,
+    postorder:,
+    on_stack:,
+    lca_uf:,
+    lca_anc:,
+    back_head:,
+    back_src:,
+    back_next:,
+    cross_head:,
+    cross_p:,
+    cross_y:,
+    cross_next:,
+  ) -> {
+    id = vertex.len;
+    (
+      DfsBuilder(
+        dfn: set_int(dfn, node, id),
+        vertex: vertex.push(node),
+        parent: parent.push(par_dfn),
+        postorder:,
+        on_stack: set_bool(on_stack, id, true),
+        lca_uf:,
+        lca_anc:,
+        back_head:,
+        back_src:,
+        back_next:,
+        cross_head:,
+        cross_p:,
+        cross_y:,
+        cross_next:,
+      ),
+      id,
+    )
+  },
+};
+
+/// Buckets a back-edge `u_dfn -> v_dfn` at active ancestor [v_dfn].
+local dfs_record_back(b: DfsBuilder, u_dfn: int, v_dfn: int) -> DfsBuilder = match b {
+  DfsBuilder(
+    dfn:,
+    vertex:,
+    parent:,
+    postorder:,
+    on_stack:,
+    lca_uf:,
+    lca_anc:,
+    back_head:,
+    back_src:,
+    back_next:,
+    cross_head:,
+    cross_p:,
+    cross_y:,
+    cross_next:,
+  ) -> {
+    idx = back_src.len;
+    prev_bh = get_int(back_head, v_dfn, 0);
+    DfsBuilder(
+      dfn:,
+      vertex:,
+      parent:,
+      postorder:,
+      on_stack:,
+      lca_uf:,
+      lca_anc:,
+      back_head: set_int(back_head, v_dfn, idx),
+      back_src: back_src.push(u_dfn),
+      back_next: back_next.push(prev_bh),
+      cross_head:,
+      cross_p:,
+      cross_y:,
+      cross_next:,
+    )
+  },
+};
+
+/// Buckets a cross-edge `u_dfn -> v_dfn` at `LCA_T(u_dfn, v_dfn)` when the LCA is on stack.
+local dfs_record_cross(b: DfsBuilder, u_dfn: int, v_dfn: int) -> DfsBuilder = match b {
+  DfsBuilder(
+    dfn:,
+    vertex:,
+    parent:,
+    postorder:,
+    on_stack:,
+    lca_uf:,
+    lca_anc:,
+    back_head:,
+    back_src:,
+    back_next:,
+    cross_head:,
+    cross_p:,
+    cross_y:,
+    cross_next:,
+  ) -> {
+    found = uf_find(lca_uf, v_dfn);
+    lca = get_int(lca_anc, found.root, 0);
+    if get_bool(on_stack, lca, false) {
+      idx = cross_p.len;
+      prev_ch = get_int(cross_head, lca, 0);
+      DfsBuilder(
+        dfn:,
+        vertex:,
+        parent:,
+        postorder:,
+        on_stack:,
+        lca_uf: found.uf,
+        lca_anc:,
+        back_head:,
+        back_src:,
+        back_next:,
+        cross_head: set_int(cross_head, lca, idx),
+        cross_p: cross_p.push(u_dfn),
+        cross_y: cross_y.push(v_dfn),
+        cross_next: cross_next.push(prev_ch),
+      )
+    } else {
+      DfsBuilder(
+        dfn:,
+        vertex:,
+        parent:,
+        postorder:,
+        on_stack:,
+        lca_uf: found.uf,
+        lca_anc:,
+        back_head:,
+        back_src:,
+        back_next:,
+        cross_head:,
+        cross_p:,
+        cross_y:,
+        cross_next:,
+      )
+    }
+  },
+};
 
 /// Classifies one non-tree edge `u_dfn -> v_dfn` as either back-edge or LCA cross-edge.
 ///
@@ -155,66 +273,7 @@ local dfs_record_non_tree(b: DfsBuilder, u_dfn: int, v_dfn: int) -> DfsBuilder =
   b.on_stack,
   v_dfn,
   false,
-) {
-  // Active ancestor target => back-edge bucketed at v_dfn.
-  idx = b.back_src.len;
-  DfsBuilder(
-    dfn: b.dfn,
-    vertex: b.vertex,
-    parent: b.parent,
-    postorder: b.postorder,
-    on_stack: b.on_stack,
-    lca_uf: b.lca_uf,
-    lca_anc: b.lca_anc,
-    back_head: set_int(b.back_head, v_dfn, idx),
-    back_src: b.back_src.push(u_dfn),
-    back_next: b.back_next.push(get_int(b.back_head, v_dfn, 0)),
-    cross_head: b.cross_head,
-    cross_p: b.cross_p,
-    cross_y: b.cross_y,
-    cross_next: b.cross_next,
-  )
-} else if v_dfn < u_dfn {
-  // Finished earlier subtree => cross-edge bucketed at LCA_T(u, v) if LCA is on stack.
-  found = uf_find(b.lca_uf, v_dfn);
-  lca = get_int(b.lca_anc, found.root, 0);
-  if get_bool(b.on_stack, lca, false) {
-    idx = b.cross_p.len;
-    DfsBuilder(
-      dfn: b.dfn,
-      vertex: b.vertex,
-      parent: b.parent,
-      postorder: b.postorder,
-      on_stack: b.on_stack,
-      lca_uf: found.uf,
-      lca_anc: b.lca_anc,
-      back_head: b.back_head,
-      back_src: b.back_src,
-      back_next: b.back_next,
-      cross_head: set_int(b.cross_head, lca, idx),
-      cross_p: b.cross_p.push(u_dfn),
-      cross_y: b.cross_y.push(v_dfn),
-      cross_next: b.cross_next.push(get_int(b.cross_head, lca, 0)),
-    )
-  } else {
-    DfsBuilder(
-      dfn: b.dfn,
-      vertex: b.vertex,
-      parent: b.parent,
-      postorder: b.postorder,
-      on_stack: b.on_stack,
-      lca_uf: found.uf,
-      lca_anc: b.lca_anc,
-      back_head: b.back_head,
-      back_src: b.back_src,
-      back_next: b.back_next,
-      cross_head: b.cross_head,
-      cross_p: b.cross_p,
-      cross_y: b.cross_y,
-      cross_next: b.cross_next,
-    )
-  }
-} else { b };
+) then dfs_record_back(b, u_dfn, v_dfn) else if v_dfn < u_dfn then dfs_record_cross(b, u_dfn, v_dfn) else b;
 
 /// Finishes vertex [u_dfn] in postorder and merges its subtree into its DFS parent for LCA.
 ///
@@ -224,31 +283,48 @@ local dfs_record_non_tree(b: DfsBuilder, u_dfn: int, v_dfn: int) -> DfsBuilder =
 ///
 /// ## Returns
 /// Updated [DfsBuilder].
-local dfs_finish_node(b: DfsBuilder, u_dfn: int) -> DfsBuilder {
-  os1 = set_bool(b.on_stack, u_dfn, false);
-  post1 = b.postorder.push(u_dfn);
-  p_dfn = get_int(b.parent, u_dfn, 0);
-  (uf_next, anc_next) = if p_dfn != 0 {
-    un = uf_union(b.lca_uf, p_dfn, u_dfn);
-    (un.uf, set_int(b.lca_anc, un.root, p_dfn))
-  } else { (b.lca_uf, b.lca_anc) };
+local dfs_finish_node(b: DfsBuilder, u_dfn: int) -> DfsBuilder = match b {
   DfsBuilder(
-    dfn: b.dfn,
-    vertex: b.vertex,
-    parent: b.parent,
-    postorder: post1,
-    on_stack: os1,
-    lca_uf: uf_next,
-    lca_anc: anc_next,
-    back_head: b.back_head,
-    back_src: b.back_src,
-    back_next: b.back_next,
-    cross_head: b.cross_head,
-    cross_p: b.cross_p,
-    cross_y: b.cross_y,
-    cross_next: b.cross_next,
-  )
-}
+    dfn:,
+    vertex:,
+    parent:,
+    postorder:,
+    on_stack:,
+    lca_uf:,
+    lca_anc:,
+    back_head:,
+    back_src:,
+    back_next:,
+    cross_head:,
+    cross_p:,
+    cross_y:,
+    cross_next:,
+  ) -> {
+    os1 = set_bool(on_stack, u_dfn, false);
+    post1 = postorder.push(u_dfn);
+    p_dfn = get_int(parent, u_dfn, 0);
+    (uf_next, anc_next) = if p_dfn != 0 {
+      un = uf_union(lca_uf, p_dfn, u_dfn);
+      (un.uf, set_int(lca_anc, un.root, p_dfn))
+    } else { (lca_uf, lca_anc) };
+    DfsBuilder(
+      dfn:,
+      vertex:,
+      parent:,
+      postorder: post1,
+      on_stack: os1,
+      lca_uf: uf_next,
+      lca_anc: anc_next,
+      back_head:,
+      back_src:,
+      back_next:,
+      cross_head:,
+      cross_p:,
+      cross_y:,
+      cross_next:,
+    )
+  },
+};
 
 /// Runs iterative DFS from [root], classifying tree, back, and LCA-bucketed cross edges.
 ///

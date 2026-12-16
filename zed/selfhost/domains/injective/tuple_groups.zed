@@ -187,7 +187,8 @@ partition_component_groups(
         pos0 = coord_to_active[c0] else #outOfBounds -> 0;
         empty_b: [int] = [];
         old_b: [int] = single_elems[pos0] else #outOfBounds -> empty_b;
-        single_elems' = single_elems.set(pos0, old_b.push(idx)) else #outOfBounds -> [];
+        se0: [[int]] = single_elems.set(pos0, empty_b) else #outOfBounds -> [];
+        single_elems' = se0.set(pos0, old_b.push(idx)) else #outOfBounds -> [];
       } else {
         raw_multi' = raw_multi.push(MultiEntry(coords:, elem_idx: idx));
       };

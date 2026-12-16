@@ -1,9 +1,9 @@
-//! Fast `O(n)`-typical / `O(n log n)`-worst-case exact sorting for [Rat].
+//! Fast `O(n)`-typical / `O(n log n)`-worst-case exact sorting for `Rat`.
 //!
 //! Mirrors `crates/zed-num/src/rat/sort.rs` 1-to-1: computes a provably monotone 32-bit key for every
 //! rational (`exact_f64_top32_key` when all components fit within $\pm 2^{53}$, or `trunc_f32_total_key` for
 //! arbitrary wide rationals), runs a 4-pass 8-bit LSD radix sort on `(key, index)`, permutes in `O(n)`, and
-//! refines only equal-key tie runs with exact [rat_cmp].
+//! refines only equal-key tie runs with exact `rat_cmp`.
 
 import num.consts.{
   BITS_32,
@@ -39,7 +39,7 @@ import num.rat.{Rat, rat_cmp, rat_is_negative, rat_is_zero, rat_zero};
 /// Threshold $2^{53}$ within which signed integers convert losslessly to `f64`.
 EXACT_F64_INT_LIMIT = shl(1, 53);
 
-/// Merges two adjacent sorted runs of [Rat] using exact [rat_cmp].
+/// Merges two adjacent sorted runs of `Rat` using exact `rat_cmp`.
 ///
 /// ## Params
 /// - [cur]: Source array.
@@ -80,10 +80,10 @@ local merge_rat_runs(cur: [Rat], out: [Rat], start: int, mid: int, end: int) -> 
 /// Exact comparison merge sort for small slices or equal-key tie runs.
 ///
 /// ## Params
-/// - [xs]: Slice of [Rat] values.
+/// - [xs]: Slice of `Rat` values.
 ///
 /// ## Returns
-/// Exact mathematically sorted array of [Rat].
+/// Exact mathematically sorted array of `Rat`.
 local sort_rats_exact(xs: [Rat]) -> [Rat] {
   n = xs.len;
   if n <= 1 { xs } else {
@@ -109,7 +109,7 @@ local sort_rats_exact(xs: [Rat]) -> [Rat] {
 /// Returns `true` when both `|r.num|` and `r.den` fit losslessly inside `f64` ($\le 2^{53}$).
 ///
 /// ## Params
-/// - [r]: Canonical [Rat].
+/// - [r]: Canonical `Rat`.
 ///
 /// ## Returns
 /// `true` iff both components convert exactly to `f64`.
@@ -124,7 +124,7 @@ local fits_exact_f64_pair(r: Rat) -> bool = match int_as_small(r.num) {
 /// Provably monotone top-32 bits of IEEE `totalOrder` for exact-`f64`-pair rationals.
 ///
 /// ## Params
-/// - [r]: Canonical [Rat] satisfying [fits_exact_f64_pair].
+/// - [r]: Canonical `Rat` satisfying [fits_exact_f64_pair].
 ///
 /// ## Returns
 /// Unsigned 32-bit monotone sort key.
@@ -161,10 +161,10 @@ local scaled_ratio_top25(num: Int, den: Int, shift: int) -> int {
 /// Mirrors `crates/zed-num/src/rat/sort.rs::Rat::trunc_f32_total_key`.
 ///
 /// ## Params
-/// - [r]: Arbitrary canonical [Rat].
+/// - [r]: Arbitrary canonical `Rat`.
 ///
 /// ## Returns
-/// Unsigned 32-bit monotone key matching mathematical [rat_cmp] weakly.
+/// Unsigned 32-bit monotone key matching mathematical `rat_cmp` weakly.
 rat_trunc_f32_total_key(r: Rat) -> int {
   if rat_is_zero(r) { U32_SIGN_BIT } else {
     neg = rat_is_negative(r);
@@ -187,17 +187,17 @@ rat_trunc_f32_total_key(r: Rat) -> int {
   }
 }
 
-/// Sorts [slice] of [Rat] in exact mathematical ascending order.
+/// Sorts [slice] of `Rat` in exact mathematical ascending order.
 ///
 /// Uses exact merge sort for `len < RAT_SORT_SMALL_THRESHOLD` and 4-pass 8-bit LSD radix sort with exact
-/// [rat_cmp] tie-run refinement for `len >= 128`, matching `crates/zed-num/src/rat/sort.rs::Rat::sort_slice`
+/// `rat_cmp` tie-run refinement for `len >= 128`, matching `crates/zed-num/src/rat/sort.rs::Rat::sort_slice`
 /// 1-to-1.
 ///
 /// ## Params
-/// - [slice]: Input array of canonical [Rat] values.
+/// - [slice]: Input array of canonical `Rat` values.
 ///
 /// ## Returns
-/// Exact mathematically sorted array of [Rat] values.
+/// Exact mathematically sorted array of `Rat` values.
 rat_sort_slice(slice: [Rat]) -> [Rat] {
   n = slice.len;
   if n < RAT_SORT_SMALL_THRESHOLD { sort_rats_exact(slice) } else {
@@ -239,7 +239,11 @@ rat_sort_slice(slice: [Rat]) -> [Rat] {
       }.e;
       if run_end - run_start > 1 {
         refined = sort_rats_exact(ordered.slice(run_start, run_end));
-        out' = out ++ refined;
+        out' = loop k {
+          initial .acc = out;
+          while k < refined.len;
+          acc' = acc.push(refined[k] else #outOfBounds -> def_r);
+        }.acc;
       } else {
         out' = out.push(ordered[run_start] else #outOfBounds -> def_r);
       };

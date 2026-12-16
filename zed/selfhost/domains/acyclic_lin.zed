@@ -134,11 +134,14 @@ acyclic_lin_add(solver: AcyclicLinearSolver, constraint: LinearConstraint) -> Li
 /// - `rows`: Surviving active multi-variable rows.
 ///
 /// ## Returns
-/// `#ok` when acyclic, or `#err` with a structural refusal.
+/// `#ok` when acyclic, or `#err` with a structural refusal. Maximum bipartite node count matching Rust
+/// `u32::MAX`.
+local MAX_U32_NODES = 4294967295;
+
 local verify_bipartite_forest(var_count: int, rows: [ActiveRow]) -> #ok | #err(err: DomainRefusal) {
   // Union-Find over variable + constraint vertices detects any bipartite cycle in O(E alpha(V)).
   total_nodes = var_count + rows.len;
-  if total_nodes > 4294967295 {
+  if total_nodes > MAX_U32_NODES {
     #err(err: refusal_coupled_dense_system("constraint graph exceeded u32 capacity"))
   } else {
     def_r = empty_active_row();

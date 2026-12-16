@@ -1,0 +1,76 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmarks (`O(1)` `ExpectZero`, `O(n)` `MustAllocate`) and fail-closed
+//! negative controls (`O(n^2)` and unexpected allocation under `ExpectZero`) for the deep
+//! `zed/selfhost/{num,domains}/**` audit.
+
+import domains.congruence.{cong_bitAnd, cong_new};
+
+import domains.core_uf_heap.{uf_find, uf_new, uf_union};
+
+import domains.units.ext_num.{int_to_dec, str_join_balanced};
+
+import num.consts.{FMT_TAG_F128};
+
+import num.low_float.{float_format_from_tag};
+
+/// Measured `O(1)` `ExpectZero` fast-path benchmark: roundtrips `#f128` format tag with zero heap allocation.
+bench_o1_format_tag(n: int) -> int {
+  tag = FMT_TAG_F128;
+  ok = match float_format_from_tag(tag) { #f128 -> true, _ -> false };
+  if ok && n >= 0 then 1 else 0
+}
+
+/// Measured `O(n)` `MustAllocate` benchmark: evaluates `n` `cong_bitAnd` congruence operations.
+bench_alloc_congruence_bitand(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  a = cong_new(16, i * 4 mod 16);
+  b = cong_new(8, i * 2 mod 8);
+  c = cong_bitAnd(a, b);
+  acc' = acc + c.modulus + c.residue;
+}.acc;
+
+/// Measured `O(n)` `MustAllocate` benchmark: joins `n` string tokens via `str_join_balanced`.
+bench_alloc_str_join_balanced(n: int) -> int {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < n;
+    acc' = acc.push(int_to_dec(i mod 97));
+  }.acc;
+  str_join_balanced(parts).byte_len
+}
+
+/// Measured `O(n)` `MustAllocate` benchmark: performs `n` `RC=1` UnionFind unions and finds.
+bench_alloc_uf_union_find(n: int) -> int {
+  uf0 = uf_new(n + 1);
+  uf1 = loop i {
+    initial .cur = uf0;
+    while i < n;
+    cur' = uf_union(cur, i, i + 1).uf;
+  }.cur;
+  uf_find(uf1, 0).root
+}
+
+/// Fail-closed negative control (`O(n^2)`): intentionally scales `~64x` from `n` to `8*n`.
+bench_neg_quadratic_n(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod 11;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Fail-closed negative control (`ExpectZero` violation): intentionally allocates heap memory.
+bench_zero_neg_unexpected_alloc(n: int) -> int {
+  xs = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    acc' = acc.push(i);
+  }.acc;
+  xs.len
+}
+
+/// Entry point required by workspace loader.
+main() -> int = bench_o1_format_tag(64);

@@ -135,13 +135,24 @@ local build_gain_adj(
       v = rem_to_local[t1.col] else #outOfBounds -> 0;
       w_uv = rat_new(-t0.coeff, t1.coeff) else #divByZero -> rat_zero();
       w_vu = rat_new(-t1.coeff, t0.coeff) else #divByZero -> rat_zero();
-      au = adj_edges_at(adj, u).push(GainEdge(to: v, weight: w_uv));
-      adj1: [[GainEdge]] = adj.set(u, au) else #outOfBounds -> [];
-      av = adj_edges_at(adj1, v).push(GainEdge(to: u, weight: w_vu));
-      adj' = adj1.set(v, av) else #outOfBounds -> [];
+      empty_g: [GainEdge] = [];
+      au_cur = adj_edges_at(adj, u);
+      adj0: [[GainEdge]] = adj.set(u, empty_g) else #outOfBounds -> [];
+      adj1: [[GainEdge]] = adj0.set(u, au_cur.push(GainEdge(to: v, weight: w_uv))) else #outOfBounds -> [];
+      av_cur = adj_edges_at(adj1, v);
+      adj2: [[GainEdge]] = adj1.set(v, empty_g) else #outOfBounds -> [];
+      adj' = adj2.set(v, av_cur.push(GainEdge(to: u, weight: w_vu))) else #outOfBounds -> [];
     };
   }.adj
 }
+
+/// Status of the multiplicative-gain BFS traversal in [solve_two_var_local].
+///
+/// ## Variants
+/// - [#running]: BFS is active and consistent so far.
+/// - [#contradiction]: Cycle gain mismatch proved full column rank.
+/// - [#overflow]: Exact gain ratio exceeded bit-width bound.
+local type BfsStatus = #running | #contradiction | #overflow;
 
 /// Runs exact $O(V + E)$ BFS gain propagation over a connected 2-variable component.
 ///
@@ -177,8 +188,8 @@ solve_two_var_local(
     initial .phi = phi0;
     initial queue: [int] = [0];
     initial head = 0;
-    initial .status = 0;
-    while head < queue.len() && status == 0;
+    initial .status: BfsStatus = #running;
+    while head < queue.len() && status == #running;
     u = queue[head] else #outOfBounds -> 0;
     pu_opt = phi[u] else #outOfBounds -> opt_rat_some(rat_one());
     pu = if pu_opt.has then pu_opt.val else rat_one();
@@ -186,17 +197,17 @@ solve_two_var_local(
     inner = loop j {
       initial .ph = phi;
       initial .q = queue;
-      initial .st = 0;
-      while j < edges.len() && st == 0;
+      initial .st: BfsStatus = #running;
+      while j < edges.len() && st == #running;
       edge = edges[j] else #outOfBounds -> GainEdge(to: 0, weight: rat_one());
       expected = rat_mul(pu, edge.weight);
       if int_bit_len(expected.num) > max_bits || int_bit_len(expected.den) > max_bits {
-        st' = 2;
+        st' = #overflow;
       } else {
         pv_opt = ph[edge.to] else #outOfBounds -> opt_rat_none();
         if pv_opt.has {
           if !rat_eq(pv_opt.val, expected) {
-            st' = 1;
+            st' = #contradiction;
           };
         } else {
           ph' = ph.set(edge.to, opt_rat_some(expected)) else #outOfBounds -> [];
@@ -209,7 +220,9 @@ solve_two_var_local(
     status' = inner.st;
     head' = head + 1;
   };
-  if bfs.status == 1 { #fullRank } else if bfs.status == 2 {
-    #refused(dr: refusal_modulus_overflow(max_bits))
-  } else { clear_kernel_denominators(d, unpeeled_cols, cols, bfs.phi) }
+  match bfs.status {
+    #contradiction -> #fullRank,
+    #overflow -> #refused(dr: refusal_modulus_overflow(max_bits)),
+    #running -> clear_kernel_denominators(d, unpeeled_cols, cols, bfs.phi),
+  }
 }

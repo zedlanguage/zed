@@ -187,8 +187,8 @@ local init_peel_graph(d: int, rows: [AffineRow]) -> ([[int]], [int], [int]) {
       if t.coeff != 0 && t.col >= 0 && t.col < d {
         empty_b: [int] = [];
         bucket: [int] = cr[t.col] else #outOfBounds -> empty_b;
-        next_b = bucket.push(r_idx);
-        cr' = cr.set(t.col, next_b) else #outOfBounds -> [];
+        cr0: [[int]] = cr.set(t.col, empty_b) else #outOfBounds -> [];
+        cr' = cr0.set(t.col, bucket.push(r_idx)) else #outOfBounds -> [];
         active' = active + 1;
       };
     };

@@ -351,10 +351,11 @@ linear_constraint_new(raw_terms: [LinearTerm], op: CmpOp, rhs: Rat) -> LinearCon
     initial .acc: [LinearTerm] = [];
     while i < sorted.len;
     t = get_term(sorted, i);
-    if acc.len > 0 && get_term(acc, acc.len - 1).var.id == t.var.id {
-      prev = get_term(acc, acc.len - 1);
+    last_idx = acc.len - 1;
+    if last_idx >= 0 && get_term(acc, last_idx).var.id == t.var.id {
+      prev = get_term(acc, last_idx);
       sum_c = rat_add(prev.coeff, t.coeff);
-      acc' = acc.set(acc.len - 1, LinearTerm(var: prev.var, coeff: sum_c)) else #outOfBounds -> [];
+      acc' = acc.set(last_idx, LinearTerm(var: prev.var, coeff: sum_c)) else #outOfBounds -> [];
     } else {
       acc' = acc.push(t);
     };

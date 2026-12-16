@@ -31,7 +31,7 @@ import domains.injective.types_ops.{sort_dedup_ints};
 
 import domains.units.ext_num.{int_to_dec};
 
-/// Optional `AffineRow` returned by [to_affine_row].
+/// Optional `AffineRow` returned by `to_affine_row`.
 ///
 /// ## Fields
 /// - [has]: `true` when [row] represents an exact integer linear row.
@@ -333,11 +333,14 @@ local to_affine_row(elem: KeyExpr, coord_to_active: [int]) -> OptAffineRow {
           coord_to_active[t.coord] else #outOfBounds -> -1
         } else { -1 };
         if pos >= 0 {
-          prev = mp.get(pos) else #notFound -> 0;
-          is_new = match mp.get(pos) { #notFound -> true, _ -> false };
-          mp' = mp.set(pos, prev + t.coeff);
-          if is_new {
-            keys' = keys.push(pos);
+          match mp.get(pos) {
+            #notFound -> {
+              mp' = mp.set(pos, t.coeff);
+              keys' = keys.push(pos);
+            },
+            prev -> {
+              mp' = mp.set(pos, prev + t.coeff);
+            },
           };
         };
       };

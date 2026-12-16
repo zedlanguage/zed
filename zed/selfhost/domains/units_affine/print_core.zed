@@ -7,7 +7,7 @@
 
 import domains.units.ext_intern.{StringInterner, SymId, interner_resolve, str_cmp};
 
-import domains.units.ext_num.{div_euclid, int_to_dec, rem_euclid};
+import domains.units.ext_num.{div_euclid, int_to_dec, rem_euclid, str_join_balanced};
 
 import domains.units.ext_rat.{Rat, rat_abs, rat_is_int, rat_is_one, rat_is_pos, rat_zero};
 
@@ -33,6 +33,12 @@ struct DisplayTerm { name: Utf8String, exp: Rat }
 /// - [quot]: Positive exact integer quotient.
 /// - [label]: Prefixed byte unit symbol (`"kB"`..`"YB"` or `"KiB"`..`"EiB"`).
 struct BestByteUnit { has: bool, quot: int, label: Utf8String }
+
+/// Decimal SI byte prefix step (`1000`).
+local SI_BYTE_BASE = 1000;
+
+/// Binary IEC byte prefix step (`1024`).
+local IEC_BYTE_BASE = 1024;
 
 /// Resolves the canonical display name of coordinate [axis] in [reg], falling back to `"u<axis>"` if [axis]
 /// is not registered.
@@ -144,13 +150,14 @@ local sort_terms(terms: [DisplayTerm]) -> [DisplayTerm] {
 /// Space-separated factor string.
 local join_formatted_terms(terms: [DisplayTerm]) -> Utf8String {
   dummy = DisplayTerm(name: "", exp: rat_zero());
-  loop i {
-    initial .out = "";
+  chunks = loop i {
+    initial .out: [Utf8String] = [];
     while i < terms.len();
     t = terms[i] else #outOfBounds -> dummy;
     part = format_factor(t.name, t.exp);
-    out' = if i == 0 then part else out ++ " " ++ part;
-  }.out
+    out' = if i == 0 then out.push(part) else out.push(" ").push(part);
+  }.out;
+  str_join_balanced(chunks)
 }
 
 /// Formats positive-exponent terms [pos] and negative-exponent terms [neg] into canonical `§4.13`
@@ -293,7 +300,7 @@ format_diagnostic_bytes(bytes: int) -> Utf8String = if bytes == 0 { "0 B" } else
     initial d = 1;
     initial .best = BestByteUnit(has: false, quot: 0, label: "");
     while i < dec_labels.len();
-    nd = d * 1000;
+    nd = d * SI_BYTE_BASE;
     lbl = dec_labels[i] else #outOfBounds -> "";
     best' = try_byte_divisor(abs_b, nd, lbl, best);
     d' = nd;
@@ -302,7 +309,7 @@ format_diagnostic_bytes(bytes: int) -> Utf8String = if bytes == 0 { "0 B" } else
     initial d = 1;
     initial .best = after_dec;
     while i < bin_labels.len();
-    nd = d * 1024;
+    nd = d * IEC_BYTE_BASE;
     lbl = bin_labels[i] else #outOfBounds -> "";
     best' = try_byte_divisor(abs_b, nd, lbl, best);
     d' = nd;
