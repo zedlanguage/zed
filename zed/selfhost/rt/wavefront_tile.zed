@@ -348,3 +348,22 @@ classify_tile_region(r0: int, c0: int) -> TileRegion = if r0 > 0 && c0 > 0 { #in
 /// Count of interior tiles eligible for boundary-check-free unswitched execution.
 tile_grid_interior_tile_count(lay: TileGridLayout) -> int = max(lay.ti_count - 1, 0)
   * max(lay.tj_count - 1, 0);
+
+/// Returns the inner-loop column unroll factor (`4`) used by O20 tiled wavefront kernels.
+///
+/// ## Returns
+/// Constant `4`.
+wavefront_tile_unroll_cols() -> int = 4;
+
+/// Computes exact Levenshtein edit distance over dense unboxed `i64` sequences via `R x C` anti-diagonal
+/// tiled wavefronts, bit-identical to Rust `edit_distance_tiled_i64`.
+///
+/// ## Params
+/// - [a]: First `i64` symbol sequence.
+/// - [b]: Second `i64` symbol sequence.
+/// - [spec]: Tile dimensions `(tile_r, tile_c)`.
+///
+/// ## Returns
+/// `#ok(distance)` or `#err(#invalidTileSize)`.
+edit_distance_tiled_i64_pure(a: [int], b: [int], spec: TileSpec) -> #ok(int)
+  | #err(#invalidTileSize) = edit_distance_tiled_pure(a, b, spec);

@@ -179,8 +179,8 @@ bench_relax(n: int) -> int {
     let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
     let rep = check_scaling(
         "x64_branch_relax_validate",
-        128,
-        1024,
+        256,
+        2048,
         |n| n,
         |&n| {
             let arg = OwnedWord::int(i64::try_from(n).unwrap_or(0));
