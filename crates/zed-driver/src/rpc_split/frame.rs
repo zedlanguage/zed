@@ -194,7 +194,12 @@ pub(super) fn peek_wire_frame_header(
     let body_end = body_end_u64 as usize;
     let body = &bytes[..body_end];
     let wire_checksum = &bytes[body_end..expected_total_u64 as usize];
-    if wire_checksum != compute_frame_checksum(body).as_slice() {
+    let expected_checksum = compute_frame_checksum(body);
+    let mut diff = 0u8;
+    for (&a, &b) in wire_checksum.iter().zip(expected_checksum.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
         return Err(RpcSplitError::FrameMalformed {
             detail: "wire frame BLAKE3 checksum mismatch".to_owned(),
         });

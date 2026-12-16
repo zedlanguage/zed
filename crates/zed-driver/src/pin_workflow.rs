@@ -258,7 +258,7 @@ fn load_existing_pins(pins_path: &Path) -> PinFile {
 
 fn find_first_root_zed_file(root: &Path) -> Option<PathBuf> {
     let main_candidate = root.join("main.zed");
-    if main_candidate.is_file() {
+    if fs::symlink_metadata(&main_candidate).is_ok_and(|m| m.file_type().is_file()) {
         return Some(main_candidate);
     }
     let mut files = Vec::new();
@@ -273,7 +273,10 @@ fn find_first_root_zed_file(root: &Path) -> Option<PathBuf> {
             };
             let p = entry.path();
             if ft.is_dir() {
-                if p != root && p.join("zed.manifest").is_file() {
+                if p != root
+                    && fs::symlink_metadata(p.join("zed.manifest"))
+                        .is_ok_and(|m| m.file_type().is_file())
+                {
                     continue;
                 }
                 stack.push(p);

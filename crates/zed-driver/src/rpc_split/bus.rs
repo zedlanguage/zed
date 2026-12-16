@@ -308,7 +308,12 @@ impl<'a> RpcLoopbackBus<'a> {
                 ),
             });
         }
-        if hdr.schema_digest != self.client_digest {
+        if check_contract_handshake(
+            *hdr.schema_digest.as_bytes(),
+            *self.client_digest.as_bytes(),
+        )
+        .is_err()
+        {
             return Err(RpcSplitError::SchemaMismatch {
                 expected: self.client_digest,
                 actual: hdr.schema_digest,

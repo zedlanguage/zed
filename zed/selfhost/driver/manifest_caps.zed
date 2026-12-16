@@ -316,12 +316,21 @@ derive_workspace_runtime_policy(
   unit_paths: [[Utf8String]],
   package_root: Utf8String,
 ) -> RuntimePolicy = match manifest_opt {
-  #none -> RuntimePolicy(
-    port_caps: default_cli_caps(),
-    main_limits: main_limits_unbounded(),
-    pmu_enabled: false,
-    from_manifest: false,
-  ),
+  #none -> if package_root.byte_len > 0 {
+    RuntimePolicy(
+      port_caps: port_caps_deny_all(),
+      main_limits: main_limits_unbounded(),
+      pmu_enabled: false,
+      from_manifest: true,
+    )
+  } else {
+    RuntimePolicy(
+      port_caps: default_cli_caps(),
+      main_limits: main_limits_unbounded(),
+      pmu_enabled: false,
+      from_manifest: false,
+    )
+  },
   manifest -> {
     root = if package_root.byte_len == 0 then "." else package_root;
     derive_manifest_runtime_policy(manifest, unit_paths, root)

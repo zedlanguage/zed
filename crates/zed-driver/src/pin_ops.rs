@@ -86,7 +86,9 @@ pub fn collect_package_byte_entries(pkg_root: &Path) -> Result<Vec<PackageByteEn
                     content: target.to_string_lossy().into_owned().into_bytes(),
                 });
             } else if ft.is_dir() {
-                if child.join("zed.manifest").is_file() {
+                if fs::symlink_metadata(child.join("zed.manifest"))
+                    .is_ok_and(|m| m.file_type().is_file())
+                {
                     continue;
                 }
                 stack.push(child);

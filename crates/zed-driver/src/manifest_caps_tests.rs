@@ -188,6 +188,20 @@ fn derive_manifest_and_workspace_policies_cover_fallback_root() {
     assert!(ws_pol.from_manifest);
     assert_eq!(ws_pol.main_limits.max_steps, Some(500));
 
+    // Malformed manifest inside a package root must fail closed (deny_all, from_manifest = true).
+    let mut loaded_bad = ws_with_manifest.workspace.expect("loaded");
+    loaded_bad.package_root = Some(PathBuf::from("/tmp/pkg"));
+    loaded_bad.manifest = None;
+    let ws_malformed = CompiledWorkspace {
+        workspace: Some(loaded_bad),
+        linked_source: None,
+        compiled: None,
+        diagnostics: DiagBag::new(),
+    };
+    let bad_pol = derive_workspace_runtime_policy(&ws_malformed);
+    assert!(bad_pol.from_manifest);
+    assert_eq!(bad_pol.port_caps, PortCaps::deny_all());
+
     // Single-file fallback workspace without manifest.
     let ws_none = CompiledWorkspace {
         workspace: None,
