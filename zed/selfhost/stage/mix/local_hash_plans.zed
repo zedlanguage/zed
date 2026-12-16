@@ -1,6 +1,6 @@
 //! Plan-metadata hashing helpers for `stage.mix.local_hash`.
 //!
-//! Mirrors `ParForkPlan` and `DagSchedulePlan` hashing in `crates/zed-stage/src/mix/local_hash.rs`.
+//! Mirrors: crates/zed-stage/src/mix/local_hash.rs (`ParForkPlan` and `DagSchedulePlan` hashing).
 
 import hash.hasher.{FramedHasher};
 
