@@ -1,0 +1,38 @@
+//! Standard Zed collection search, uniqueness, extrema, and fold helpers (`zed/prelude/coll_search.zed`).
+//!
+//! Provides total, pure-Zed convenience wrappers built on the Wave Q2 collection primitives (`find`,
+//! `findLast`, `only`, `min`, `max`, `minMax`, `topK`, `bottomK`, `foldr`, `reduce`) so partial evaluation
+//! and `cross_fn_fuse` specialize them into zero-allocation loops.
+
+/// Returns the first integer in [xs] satisfying [pred], or [fallback] if no element matches.
+find_or(xs: [int], pred: int -> bool, fallback: int) -> int = xs.find(pred) else #none -> fallback;
+
+/// Returns the last integer in [xs] satisfying [pred], or [fallback] if no element matches.
+find_last_or(xs: [int], pred: int -> bool, fallback: int) -> int = xs.findLast(pred) else #none -> fallback;
+
+/// Returns the index of the first integer in [xs] satisfying [pred], or [fallback] if none matches.
+find_key_or(xs: [int], pred: int -> bool, fallback: int) -> int = xs.findKey(pred) else #none -> fallback;
+
+/// Returns the unique integer in [xs] if `xs.len == 1`, or [fallback] when empty or multiple elements exist.
+only_or(xs: [int], fallback: int) -> int = xs.only else #empty -> fallback, #multiple -> fallback;
+
+/// Returns the minimum integer in [xs], or [fallback] when [xs] is empty.
+min_or(xs: [int], fallback: int) -> int = xs.min else #empty -> fallback;
+
+/// Returns the maximum integer in [xs], or [fallback] when [xs] is empty.
+max_or(xs: [int], fallback: int) -> int = xs.max else #empty -> fallback;
+
+/// Returns `max(xs) - min(xs)` for non-empty [xs], or `0` when [xs] is empty.
+min_max_span(xs: [int]) -> int = match xs.minMax { #empty -> 0, (lo, hi) -> hi - lo };
+
+/// Returns the [k] largest integers in [xs] in descending order using the $O(n \log k)$ bounded heap.
+top_k_ints(xs: [int], k: int[0..]) -> [int] = xs.topK(k, by: x -> x);
+
+/// Returns the [k] smallest integers in [xs] in ascending order using the $O(n \log k)$ bounded heap.
+bottom_k_ints(xs: [int], k: int[0..]) -> [int] = xs.bottomK(k, by: x -> x);
+
+/// Right-folds integer array [xs] from [init] with [step].
+foldr_ints(xs: [int], init: int, step: (int, int) -> int) -> int = xs.foldr(init, step);
+
+/// Reduces integer array [xs] with [op] and identity [init].
+reduce_ints(xs: [int], op: (int, int) -> int, init: int) -> int = xs.reduce(op, init);

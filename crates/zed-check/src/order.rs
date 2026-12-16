@@ -28,7 +28,7 @@ pub(crate) use check_slice::extract_order_coll_shape;
 pub use chunk::{ChunkByCertificate, ChunkByGrouping, synthesize_chunk_by_cert};
 pub use discharge::{SortPruningDecision, SortPruningPlan, SortRequest, discharge_sort_pruning};
 pub use field_alg::canonicalize_key_expr;
-pub(crate) use field_alg::{array_len_bounds, preserve_array_len_type};
+pub(crate) use field_alg::{array_len_bounds, bytes_shape, preserve_array_len_type};
 pub use lattice::{OrderDir, OrderKeyId, OrderRelation, SeqOrderFact};
 pub use mono_alg::{Monotonicity, propagate_monotone_order};
 pub use monotone::{

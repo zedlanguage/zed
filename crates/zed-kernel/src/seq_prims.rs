@@ -123,6 +123,20 @@ impl EvalSession<'_, '_> {
     ) -> Result<Vec<Value>, EvalBreak> {
         match val {
             Value::Tuple(ref mut elems) => Ok(std::mem::take(elems)),
+            Value::Bytes(ref bs) => Ok(bs.iter().map(|&b| Value::Int(Int::from(b))).collect()),
+            Value::Lazy(fid) if self.families.pbytes_root(fid).is_some() => {
+                let root = self
+                    .families
+                    .pbytes_root(fid)
+                    .unwrap_or(crate::pseq::EMPTY_SEQ);
+                Ok(self
+                    .families
+                    .pbytes
+                    .to_vec(root)
+                    .into_iter()
+                    .map(|b| Value::Int(Int::from(b)))
+                    .collect())
+            }
             Value::Lazy(fid) if self.families.pvec_root(fid).is_some() => {
                 let root = self
                     .families

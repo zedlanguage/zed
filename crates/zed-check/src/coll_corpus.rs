@@ -8,7 +8,7 @@
 mod facets_peek;
 
 pub(crate) use self::facets_peek::{
-    expected_corpus_method_param_types, try_check_corpus_read_facet,
+    expected_corpus_method_param_types, peek_init_arg_type, try_check_corpus_read_facet,
 };
 
 use zed_intern::{Interner, SymId};
@@ -35,6 +35,11 @@ pub(crate) fn try_check_corpus_coll_field(
     recv_ty: TypeId,
     span: Span,
 ) -> Option<TypeId> {
+    if let Some(ty) =
+        crate::coll_search::try_check_search_coll_field(env, interner, id, field, recv_ty, span)
+    {
+        return Some(ty);
+    }
     let fname = interner.resolve(field)?;
     if !matches!(fname, "sum" | "first" | "last") {
         return None;
@@ -43,11 +48,7 @@ pub(crate) fn try_check_corpus_coll_field(
     let pure = without_atoms(&mut env.arena, recv_ty);
     let shape = extract_order_coll_shape(&mut env.arena, pure)?;
     require_finite(env, interner, fname, pure, span);
-    let non_empty = matches!(
-        env.arena.get(pure),
-        Some(TypeNode::Array { len: Some(d), .. })
-            if matches!(d.interval().lo(), Some(zed_domains::Bound::Finite(m)) if *m >= zed_num::Int::one())
-    );
+    let (non_empty, _) = crate::coll_search::coll_non_empty_and_singleton(&env.arena, pure, shape);
     let elem_or_none = if non_empty {
         shape.val
     } else {
@@ -121,7 +122,9 @@ pub(crate) fn try_check_corpus_coll_method(
         "sliceCodePoints" => {
             check_slice_codepoints_method(env, inputs.interner, call_id, recv.ty, rest, span)
         }
-        _ => None,
+        _ => crate::coll_search::try_check_search_coll_method(
+            env, inputs, call_id, method, args, span,
+        ),
     }
 }
 
@@ -178,8 +181,20 @@ fn check_foldl_method(
     rest: &[ResolvedCallArg],
     span: Span,
 ) -> Option<TypeId> {
-    let (atoms_r, shape) = extract_finite_recv(env, interner, "foldl", recv_ty, span)?;
-    if !expect_arity(env, "foldl", 2, rest.len(), span) {
+    check_foldl_like_method(env, interner, call_id, "foldl", recv_ty, rest, span)
+}
+
+pub(crate) fn check_foldl_like_method(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    call_id: ExprId,
+    op_name: &str,
+    recv_ty: TypeId,
+    rest: &[ResolvedCallArg],
+    span: Span,
+) -> Option<TypeId> {
+    let (atoms_r, shape) = extract_finite_recv(env, interner, op_name, recv_ty, span)?;
+    if !expect_arity(env, op_name, 2, rest.len(), span) {
         return Some(env.arena.any);
     }
     let init_ty = rest[0].ty;

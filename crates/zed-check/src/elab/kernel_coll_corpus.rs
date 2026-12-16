@@ -9,7 +9,13 @@ use zed_kernel::{MatchArm, Pattern, Prim, Term, TermId, Value};
 use zed_num::Int;
 use zed_span::Span;
 
+mod extrema;
+mod search;
+mod topk;
+
+pub(crate) use self::search::emit_kernel_search_op;
 use crate::coll_ops::CollectionOp;
+use crate::coll_search::CollSearchOp;
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_coll::emit_kcounted_gen;
 
@@ -23,6 +29,7 @@ pub(crate) enum KCollPrimPlan {
     IntervalSet,
     Corpus,
     Quant,
+    Search(CollSearchOp),
 }
 
 /// Maps every [`CollectionOp`] exhaustively to its [`KCollPrimPlan`].
@@ -111,6 +118,7 @@ pub(crate) const fn plan_kcoll_prim(op: CollectionOp) -> KCollPrimPlan {
         | O::SetIsDisjoint
         | O::CollQuant { .. }
         | O::CollCountPred { .. } => P::Quant,
+        O::CollSearch(s) => P::Search(s),
     }
 }
 
@@ -136,20 +144,25 @@ pub(crate) fn emit_corpus_kcoll_prim(
     }
 }
 
-fn kvar(ctx: &mut KernelLowerer<'_>, sym: SymId, span: Span) -> TermId {
+pub(super) fn kvar(ctx: &mut KernelLowerer<'_>, sym: SymId, span: Span) -> TermId {
     ctx.arena.alloc_spanned(Term::Var(sym), span)
 }
 
-fn klit_int(ctx: &mut KernelLowerer<'_>, n: i64, span: Span) -> TermId {
+pub(super) fn klit_int(ctx: &mut KernelLowerer<'_>, n: i64, span: Span) -> TermId {
     ctx.arena
         .alloc_spanned(Term::Lit(Value::Int(Int::from(n))), span)
 }
 
-fn kprim(ctx: &mut KernelLowerer<'_>, prim: Prim, args: Vec<TermId>, span: Span) -> TermId {
+pub(super) fn kprim(
+    ctx: &mut KernelLowerer<'_>,
+    prim: Prim,
+    args: Vec<TermId>,
+    span: Span,
+) -> TermId {
     ctx.arena.alloc_spanned(Term::Prim { prim, args }, span)
 }
 
-fn klet(
+pub(super) fn klet(
     ctx: &mut KernelLowerer<'_>,
     name: SymId,
     value: TermId,
@@ -160,7 +173,12 @@ fn klet(
         .alloc_spanned(Term::Let { name, value, body }, span)
 }
 
-fn kguard_non_atom<F>(ctx: &mut KernelLowerer<'_>, val: TermId, span: Span, build_ok: F) -> TermId
+pub(super) fn kguard_non_atom<F>(
+    ctx: &mut KernelLowerer<'_>,
+    val: TermId,
+    span: Span,
+    build_ok: F,
+) -> TermId
 where
     F: FnOnce(&mut KernelLowerer<'_>, SymId) -> TermId,
 {

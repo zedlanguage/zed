@@ -12,7 +12,14 @@ use zed_zir::{
     ZirType,
 };
 
+mod extrema;
+mod reducers;
+mod search;
+mod topk;
+
+pub(crate) use self::search::emit_zir_search_op;
 use crate::coll_ops::CollectionOp;
+use crate::coll_search::CollSearchOp;
 use crate::elab::lower_expr_step::ZirLowerer;
 
 /// Exhaustive ZIR lowering plan for every [`CollectionOp`] variant.
@@ -26,6 +33,7 @@ pub(crate) enum CollPrimPlan {
     IntervalSet,
     Corpus,
     Quant,
+    Search(CollSearchOp),
 }
 
 use CollPrimPlan as P;
@@ -120,6 +128,7 @@ pub(crate) const fn plan_coll_prim(op: CollectionOp) -> CollPrimPlan {
         | O::SetIsDisjoint
         | O::CollQuant { .. }
         | O::CollCountPred { .. } => P::Quant,
+        O::CollSearch(s) => P::Search(s),
     }
 }
 
@@ -146,19 +155,19 @@ pub(crate) fn emit_corpus_coll_prim(
     }
 }
 
-fn int_f() -> EdgeFact {
+pub(super) fn int_f() -> EdgeFact {
     EdgeFact::typed(ZirType::Int)
 }
 
-fn bool_f() -> EdgeFact {
+pub(super) fn bool_f() -> EdgeFact {
     EdgeFact::typed(ZirType::Bool)
 }
 
-fn emit_int(ctx: &mut ZirLowerer<'_>, reg: RegionId, n: i64, span: Span) -> ValueId {
+pub(super) fn emit_int(ctx: &mut ZirLowerer<'_>, reg: RegionId, n: i64, span: Span) -> ValueId {
     ctx.emit_const(reg, ConstVal::Int(Int::from(n)), int_f(), span)
 }
 
-fn guard_non_atom<F>(
+pub(super) fn guard_non_atom<F>(
     ctx: &mut ZirLowerer<'_>,
     reg: RegionId,
     val: ValueId,
@@ -178,7 +187,7 @@ where
     ctx.emit_gamma(reg, is_atom, &[], &[br_ok, br_atom], out_fact, span)
 }
 
-fn emit_counted_theta<F>(
+pub(super) fn emit_counted_theta<F>(
     ctx: &mut ZirLowerer<'_>,
     reg: RegionId,
     limit: ValueId,

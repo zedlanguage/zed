@@ -369,7 +369,9 @@ pub(crate) fn args_to_sources(args: &[CallArg]) -> Vec<ArgSource> {
         .collect()
 }
 
-use crate::elab::lower_coll_corpus::{CollPrimPlan, emit_corpus_coll_prim, plan_coll_prim};
+use crate::elab::lower_coll_corpus::{
+    CollPrimPlan, emit_corpus_coll_prim, emit_zir_search_op, plan_coll_prim,
+};
 
 fn emit_coll_prim(
     ctx: &mut ZirLowerer<'_>,
@@ -419,5 +421,6 @@ fn emit_coll_prim(
                 ctx, op, args, full_scan, fact, span,
             )
         }
+        P::Search(s) => emit_zir_search_op(ctx, s, args, &fact, ct, span),
     }
 }

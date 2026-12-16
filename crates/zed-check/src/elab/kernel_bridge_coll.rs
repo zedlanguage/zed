@@ -16,7 +16,9 @@ pub(crate) use self::patch::emit_kcounted_gen;
 use crate::coll_ops::CollectionOp;
 use crate::elab::kernel_bridge::KernelLowerer;
 use crate::elab::kernel_bridge_step::{KStep, drain_terms};
-use crate::elab::kernel_coll_corpus::{KCollPrimPlan, emit_corpus_kcoll_prim, plan_kcoll_prim};
+use crate::elab::kernel_coll_corpus::{
+    KCollPrimPlan, emit_corpus_kcoll_prim, emit_kernel_search_op, plan_kcoll_prim,
+};
 use crate::elab::lower_expr_coll::collect_coll_sources;
 use crate::elab::{ArgSource, ElabError};
 
@@ -311,6 +313,7 @@ fn emit_kcoll_prim(
         KCollPrimPlan::Quant => {
             crate::elab::kernel_coll_quant::emit_kquant_coll_prim(ctx, op, &args, false, span)
         }
+        KCollPrimPlan::Search(s) => emit_kernel_search_op(ctx, s, &args, span),
     }
 }
 

@@ -21,7 +21,9 @@ fn builtin_method_param_names(method: &str, arg_count: usize) -> Option<&'static
         ("set", 2) => Some(&["index", "value"]),
         ("slice", 2) => Some(&["start", "end"]),
         ("map" | "filter", 1) => Some(&["f"]),
-        ("fold" | "scan", 2) => Some(&["init", "f"]),
+        ("fold" | "foldl" | "foldr" | "scan", 2) => Some(&["init", "f"]),
+        ("reduce", 2) => Some(&["op", "init"]),
+        ("topK" | "bottomK", 2) => Some(&["k", "by"]),
         ("concat" | "union" | "intersect" | "diff", 1) => Some(&["other"]),
         _ => None,
     }

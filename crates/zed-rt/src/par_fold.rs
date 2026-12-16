@@ -15,6 +15,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod par_search;
+
 use crate::heartbeat::{HeartbeatScheduler, WorkerCtx, canonical_tree_split};
 pub use crate::par_fold_f64::{
     F64ReduceOp, NeumaierPair, f64_max_ieee, f64_min_ieee, par_fold_f64_canonical,

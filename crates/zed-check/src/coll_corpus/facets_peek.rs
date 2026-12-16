@@ -119,6 +119,11 @@ pub(crate) fn expected_corpus_method_param_types(
     recv_ty: Option<TypeId>,
     args: &[CallArg],
 ) -> Option<Vec<TypeId>> {
+    if let Some(res) =
+        crate::coll_search::expected_search_method_param_types(env, inputs, method, recv_ty, args)
+    {
+        return Some(res);
+    }
     let mname = inputs.interner.resolve(method)?;
     let pure = without_atoms(&mut env.arena, recv_ty?);
     let shape = extract_order_coll_shape(&mut env.arena, pure)?;
@@ -140,6 +145,14 @@ enum PeekFoldlStep {
     PackTuple(usize),
     PackRecord(Vec<SymId>),
     PackArray(usize),
+}
+
+pub(crate) fn peek_init_arg_type(
+    env: &mut TypeEnv,
+    inputs: &CheckInputs<'_>,
+    arg_expr: Option<ExprId>,
+) -> TypeId {
+    arg_expr.map_or(env.arena.any, |e| peek_foldl_init_type(env, inputs, e))
 }
 
 fn peek_foldl_init_type(env: &mut TypeEnv, inputs: &CheckInputs<'_>, root: ExprId) -> TypeId {

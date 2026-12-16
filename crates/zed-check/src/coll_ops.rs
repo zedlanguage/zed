@@ -135,6 +135,7 @@ pub(crate) enum CollectionOp {
         carrier: CollQuantCarrier,
         arity: u8,
     },
+    CollSearch(crate::coll_search::CollSearchOp),
 }
 
 /// Carrier tag for uniform collection quantifiers and emptiness predicates.

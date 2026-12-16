@@ -1,0 +1,186 @@
+//! Wave Q2 collection witness search, uniqueness, extrema, and non-empty/singleton narrowing helpers
+//! (`design/03-core-calculus-and-semantics/03-collections-and-remapping.md` section 3.4.1).
+//!
+//! Mirrors: crates/zed-check/src/coll_search.rs
+
+import check.coll_corpus.facets_peek.{corpus_wrap_atoms};
+
+import check.diag.{invalid_op_diag};
+
+import check.env.{type_env_push_diag};
+
+import check.order.check_helpers.{extract_order_coll_shape};
+
+import check.s5a_core.types.{TypeEnv};
+
+import domains.interval.{iv_as_singleton, iv_lo};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import types.arena_ctors.{arena_array, arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.subtype.{is_subtype};
+
+/// Evaluates `is_subtype(arena, sub, sup)` returning `false` on refusal.
+local sub_ok(arena: TypeArena, sub: TypeId, sup: TypeId) -> bool = match is_subtype(arena, sub.raw, sup.raw) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+};
+
+/// Returns `true` iff collection type [ty] is statically guaranteed to contain at least one element.
+coll_guaranteed_non_empty(arena: TypeArena, ty: TypeId) -> bool {
+  wa = without_atoms(arena, ty);
+  match arena_get(wa.arena, wa.id) {
+    #array(_, len_opt) -> match len_opt {
+      #none -> false,
+      d -> match iv_lo(d.interval) { #none -> false, b -> match b { #finite(lo) -> lo >= 1, _ -> false } },
+    },
+    #morphism(g_ty, _, _, _) -> g_ty.raw != wa.arena.never.raw,
+    #union(members) -> members.len > 0 && check_all_non_empty(wa.arena, members, 0),
+    _ -> false,
+  }
+}
+
+/// Returns `true` iff every union member in `members[i..]` is guaranteed non-empty.
+local check_all_non_empty(arena: TypeArena, members: [TypeId], i: int) -> bool = if i >= members.len {
+  true
+} else {
+  m = members[i] else #outOfBounds -> arena.never;
+  if !coll_guaranteed_non_empty(arena, m) { false } else { check_all_non_empty(arena, members, i + 1) }
+};
+
+/// Returns `true` iff collection type [ty] is statically guaranteed to have exact length `1`.
+coll_guaranteed_singleton(arena: TypeArena, ty: TypeId) -> bool {
+  wa = without_atoms(arena, ty);
+  match arena_get(wa.arena, wa.id) {
+    #array(_, len_opt) -> match len_opt {
+      #none -> false,
+      d -> match iv_as_singleton(d.interval) { #none -> false, n -> n == 1 },
+    },
+    #union(members) -> members.len > 0 && check_all_singleton(wa.arena, members, 0),
+    _ -> false,
+  }
+}
+
+/// Returns `true` iff every union member in `members[i..]` is a guaranteed singleton.
+local check_all_singleton(arena: TypeArena, members: [TypeId], i: int) -> bool = if i >= members.len {
+  true
+} else {
+  m = members[i] else #outOfBounds -> arena.never;
+  if !coll_guaranteed_singleton(arena, m) { false } else { check_all_singleton(arena, members, i + 1) }
+};
+
+/// Returns `true` iff [ty] is a float domain that may contain `NaN`.
+is_nan_capable_float(arena: TypeArena, ty: TypeId) -> bool = match arena_get(arena, ty) {
+  #float(fd) -> fd.iv.may_nan,
+  #union(members) -> any_nan_capable(arena, members, 0),
+  _ -> false,
+};
+
+/// Returns `true` iff any union member in `members[i..]` is a NaN-capable float.
+local any_nan_capable(arena: TypeArena, members: [TypeId], i: int) -> bool = if i >= members.len {
+  false
+} else {
+  m = members[i] else #outOfBounds -> arena.never;
+  if is_nan_capable_float(arena, m) { true } else { any_nan_capable(arena, members, i + 1) }
+};
+
+/// Validates that comparator key type [key_ty] is totally ordered and rejects NaN-capable floats.
+check_search_key_type(
+  env0: TypeEnv,
+  interner: StringInterner,
+  op_name: Utf8String,
+  key_ty: TypeId,
+  span: Span,
+) -> TypeEnv {
+  wa = without_atoms(env0.arena, key_ty);
+  env1 = env0 with { arena = wa.arena };
+  if wa.id.raw == env1.arena.never.raw { env1 } else if is_nan_capable_float(env1.arena, wa.id) {
+    msg = "comparison key may contain NaN; narrow out NaN before calling `" ++ op_name ++ "`";
+    type_env_push_diag(env1, invalid_op_diag(env1.arena, interner, span, op_name, [key_ty], msg))
+  } else {
+    is_ord = sub_ok(env1.arena, wa.id, env1.arena.int_ty)
+      || sub_ok(env1.arena, wa.id, env1.arena.f64_ty)
+      || sub_ok(env1.arena, wa.id, env1.arena.f32_ty)
+      || sub_ok(env1.arena, wa.id, env1.arena.rat_ty)
+      || sub_ok(env1.arena, wa.id, env1.arena.str_ty)
+      || sub_ok(env1.arena, wa.id, env1.arena.bool_ty);
+    if is_ord { env1 } else {
+      msg = "`"
+        ++ op_name
+        ++ "` requires a totally ordered key type (`int`, `f64`, `f32`, `rat`, `Utf8String`, or `bool`)";
+      type_env_push_diag(env1, invalid_op_diag(env1.arena, interner, span, op_name, [key_ty], msg))
+    }
+  }
+}
+
+/// Wave Q2 zero-argument collection field tag (`only`, `min`, `max`, `minMax`, `toArray`).
+///
+/// ## Variants
+/// - [#searchOnly]: `.only` yielding `V` (if singleton) or `V | #empty | #multiple`.
+/// - [#searchMin]: `.min` yielding `V` (if non-empty) or `V | #empty`.
+/// - [#searchMax]: `.max` yielding `V` (if non-empty) or `V | #empty`.
+/// - [#searchMinMax]: `.minMax` yielding `(V, V)` (if non-empty) or `(V, V) | #empty`.
+/// - [#searchToArray]: `.toArray` yielding `[V]`.
+type SearchFieldOp = #searchOnly | #searchMin | #searchMax | #searchMinMax | #searchToArray;
+
+/// Checks Wave Q2 zero-argument collection fields (`.only`, `.min`, `.max`, `.minMax`, `.toArray`).
+try_check_search_field(
+  env0: TypeEnv,
+  interner: StringInterner,
+  empty_ty: TypeId,
+  multiple_ty: TypeId,
+  field: SymId,
+  recv_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, (SearchFieldOp, TypeId) | #none) = match interner_resolve(interner, field) {
+  #none -> (env0, #none),
+  fname -> if fname != "only" && fname != "min" && fname != "max" && fname != "minMax" && fname != "toArray" {
+    (env0, #none)
+  } else {
+    ea = extract_atoms(env0.arena, recv_ty);
+    wa = without_atoms(ea.arena, recv_ty);
+    (ar1, sh_opt) = extract_order_coll_shape(wa.arena, wa.id);
+    env1 = env0 with { arena = ar1 };
+    match sh_opt {
+      #none -> (env1, #none),
+      shape -> {
+        non_empty = coll_guaranteed_non_empty(env1.arena, recv_ty);
+        singleton = coll_guaranteed_singleton(env1.arena, recv_ty);
+        (env2, op, core) = if fname == "only" {
+          if singleton { (env1, #searchOnly, shape.val_ty) } else {
+            u = ty_union(env1.arena, [shape.val_ty, empty_ty, multiple_ty]);
+            (env1 with { arena = u.arena }, #searchOnly, u.id)
+          }
+        } else if fname == "toArray" {
+          arr = arena_array(env1.arena, shape.val_ty);
+          (env1 with { arena = arr.arena }, #searchToArray, arr.id)
+        } else if fname == "minMax" {
+          env_k = check_search_key_type(env1, interner, fname, shape.val_ty, span);
+          tup = arena_tuple(env_k.arena, [shape.val_ty, shape.val_ty]);
+          if non_empty { (env_k with { arena = tup.arena }, #searchMinMax, tup.id) } else {
+            u = ty_union(tup.arena, [tup.id, empty_ty]);
+            (env_k with { arena = u.arena }, #searchMinMax, u.id)
+          }
+        } else {
+          env_k = check_search_key_type(env1, interner, fname, shape.val_ty, span);
+          op_k: SearchFieldOp = if fname == "min" then #searchMin else #searchMax;
+          if non_empty { (env_k, op_k, shape.val_ty) } else {
+            u = ty_union(env_k.arena, [shape.val_ty, empty_ty]);
+            (env_k with { arena = u.arena }, op_k, u.id)
+          }
+        };
+        (ar_w, out) = corpus_wrap_atoms(env2.arena, core, ea.id);
+        (env2 with { arena = ar_w }, (op, out))
+      },
+    }
+  },
+};

@@ -93,7 +93,8 @@ fn rt_join_edge_closures_and_happy_paths() -> Result<(), Box<dyn std::error::Err
             invoke_closure_borrowed(&mut ctx, &at, clo_null, &[]),
             Word::atom(at.type_mismatch)
         );
-        assert!(extract_seq_words(&ctx, bytes2).is_none());
+        assert!(extract_seq_words(&ctx, bytes2).is_some());
+        assert!(extract_seq_words(&ctx, clo_null).is_none());
         let cat_ok = zed_jit_seq_concat_owned(
             &raw mut ctx,
             &raw const at,

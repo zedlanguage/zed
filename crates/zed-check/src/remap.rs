@@ -142,6 +142,8 @@ pub struct RemapTable {
     pub(crate) invalid_ty: TypeId,
     /// Pre-interned `#none` atom type.
     pub(crate) none_ty: TypeId,
+    /// Pre-interned `#multiple` atom type.
+    pub(crate) multiple_ty: TypeId,
 }
 
 impl RemapTable {
@@ -175,6 +177,7 @@ impl RemapTable {
             invalid_sym,
             invalid_ty: arena.atom(invalid_sym),
             none_ty: arena.atom(none_sym),
+            multiple_ty: arena.atom(interner.intern("multiple")),
         }
     }
 }

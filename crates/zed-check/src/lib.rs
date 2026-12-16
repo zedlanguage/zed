@@ -25,6 +25,7 @@ mod coll_methods;
 mod coll_ops;
 mod coll_quant;
 mod coll_quant_narrow;
+mod coll_search;
 mod coll_seq;
 mod coll_str;
 pub mod compat;

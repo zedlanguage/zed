@@ -46,8 +46,10 @@ pub(super) fn combine_collection_method(
             max_stack,
             base_fused,
         ),
-        "fold" | "reduce" | "sum" | "all" | "any" | "count" | "min" | "max" => combine_consumer(
-            method == "fold",
+        "fold" | "foldl" | "foldr" | "reduce" | "sum" | "all" | "any" | "count" | "min" | "max"
+        | "minBy" | "maxBy" | "minMax" | "argMin" | "argMax" | "find" | "findLast" | "findAny"
+        | "findKey" | "findEntry" | "findMap" | "only" => combine_consumer(
+            matches!(method, "fold" | "foldl" | "foldr"),
             recv,
             recv_size,
             args_cost,
@@ -58,7 +60,7 @@ pub(super) fn combine_collection_method(
             base_fused,
         ),
         "collect" | "toArray" => combine_collect(recv, recv_size),
-        "sort" | "sortBy" => combine_sort(
+        "sort" | "sortBy" | "topK" | "bottomK" => combine_sort(
             recv, recv_size, args_cost, lam_w, lam_d, lam_alloc, max_stack, base_fused,
         ),
         "push" | "append" => combine_push(recv, args_cost),

@@ -52,7 +52,24 @@ pub(super) const fn param_bit(idx: usize) -> u64 {
 ///   only callback outputs while preserving `recv.domain` separately.
 #[must_use]
 pub(super) fn carried_operand(m: &str, recv: &TaintVal, extra: &TaintVal) -> TaintVal {
-    if matches!(m.as_bytes(), b"find" | b"sortBy" | b"sort" | b"reduce") {
+    if matches!(
+        m.as_bytes(),
+        b"find"
+            | b"findLast"
+            | b"findAny"
+            | b"findKey"
+            | b"findEntry"
+            | b"only"
+            | b"minBy"
+            | b"maxBy"
+            | b"argMin"
+            | b"argMax"
+            | b"topK"
+            | b"bottomK"
+            | b"sortBy"
+            | b"sort"
+            | b"reduce"
+    ) {
         recv.clone()
     } else if matches!(m.as_bytes(), b"fold" | b"foldl" | b"foldr" | b"scan") {
         TaintVal {

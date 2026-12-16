@@ -108,6 +108,16 @@ pub(crate) unsafe fn cmp_words_canon(c: &RtContext, a: Word, b: Word) -> Orderin
 /// Extracts borrowed ordered element words from `PamSeq`, `PVecRoot`, `Array`,
 /// `Tuple`, `PMap`, `PSet`, or finite `Range`, preserving OOM errors distinctly
 /// from type mismatches.
+#[expect(unsafe_code, reason = "reading live Bytes word from RtHeap")]
+unsafe fn bytes_words(c: &RtContext, coll: Word) -> Result<Vec<Word>, ConvErr> {
+    // SAFETY: Caller guarantees `coll` is a live small or heap Bytes word in `c.heap`.
+    let v = unsafe { c.heap.bytes_as_slice(coll) }.map_err(ConvErr::Rt)?;
+    Ok(v.as_slice()
+        .iter()
+        .map(|&b| Word::int(i64::from(b)))
+        .collect())
+}
+
 #[expect(
     unsafe_code,
     reason = "extracting ordered sequence elements from raw Word on RtHeap"
@@ -118,6 +128,9 @@ pub(crate) unsafe fn extract_seq_words_res(
 ) -> Result<Vec<Word>, ConvErr> {
     // SAFETY: Caller guarantees `coll` is a live word in `c.heap`.
     unsafe {
+        if coll.is_small_bytes() {
+            return bytes_words(c, coll);
+        }
         let tag = c.heap.header(coll).map_err(|_| ConvErr::TypeMismatch)?.tag;
         match tag {
             ObjTag::FlatI64 | ObjTag::FlatF64 => c.heap.flat_to_words(coll).map_err(ConvErr::Rt),
@@ -139,6 +152,7 @@ pub(crate) unsafe fn extract_seq_words_res(
                 .map(|es| es.into_iter().map(|(_, v)| v).collect())
                 .map_err(ConvErr::Rt),
             ObjTag::PSet => c.heap.pset_to_vec(coll).map_err(ConvErr::Rt),
+            ObjTag::BytesBuf | ObjTag::BytesSlice => bytes_words(c, coll),
             ObjTag::Range => expand_finite_range_words(c, coll),
             _ => Err(ConvErr::TypeMismatch),
         }
