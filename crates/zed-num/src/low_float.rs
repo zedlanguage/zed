@@ -26,7 +26,9 @@ pub use spec::{
     CANON_F8E5M2_NAN_BITS, CANON_F8E5M2FNUZ_NAN_BITS, CANON_TF32_NAN_BITS, FloatFormat,
     FloatFormatSpec, NanPolicy, OverflowMode,
 };
-pub use tf32_mx::{CanonTf32, MxBlock, dequantize_mx_block, quantize_mx_block};
+pub use tf32_mx::{
+    CanonTf32, MxBlock, dequantize_mx_block, quantize_mx_block, try_quantize_mx_block,
+};
 
 use ocp_mx::{
     canonicalize_low_bits, classify_low_bits, decode_low_to_f64, e8m0_from_max_abs_ocp_mx,
@@ -311,10 +313,13 @@ impl FloatFormat {
 
     /// Rounds an exact rational `r` directly into `self` in a single RNE step
     /// (avoiding double rounding through `f64`) and widens back to canonical `f64`.
+    ///
+    /// For `F128` (whose precision and range strictly exceed the `f64` return carrier),
+    /// returns the single-step RNE-rounded `f64` directly (overflowing to `±Inf` above `f64::MAX`).
     #[must_use]
     pub fn round_rat(self, r: &Rat, overflow: OverflowMode) -> f64 {
         if self == Self::F128 {
-            return self.round_f64(rat_to_f64_round(r), overflow);
+            return rat_to_f64_round(r);
         }
         let mag = r.num_ref().abs();
         let bits = encode_ratio_to_format(self, &mag, r.den_ref(), r.is_negative(), overflow);
@@ -323,10 +328,13 @@ impl FloatFormat {
 
     /// Rounds an exact integer `n` directly into `self` in a single RNE step
     /// (avoiding double rounding through `f64`) and widens back to canonical `f64`.
+    ///
+    /// For `F128` (whose precision and range strictly exceed the `f64` return carrier),
+    /// returns the single-step RNE-rounded `f64` directly (overflowing to `±Inf` above `f64::MAX`).
     #[must_use]
     pub fn round_int(self, n: &Int, overflow: OverflowMode) -> f64 {
         if self == Self::F128 {
-            return self.round_f64(int_to_f64_round(n), overflow);
+            return int_to_f64_round(n);
         }
         let mag = n.abs();
         let one = Int::one();

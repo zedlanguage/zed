@@ -151,17 +151,27 @@ impl IntWidth {
         }
     }
 
+    const fn clamp_bit_width(n: u8) -> u8 {
+        if n < 1 {
+            1
+        } else if n > 128 {
+            128
+        } else {
+            n
+        }
+    }
+
     /// Returns the exact inclusive `(lo, hi)` domain bounds for Zed's `int[lo..=hi]` lattice.
     #[must_use]
     pub fn bounds(self) -> (Int, Int) {
         match self {
             Self::TernaryT158 => (Int::from(-1), Int::from(1)),
             Self::Signed(n) => {
-                let half = Int::pow2(u16::from(n.clamp(1, 128) - 1));
+                let half = Int::pow2(u16::from(Self::clamp_bit_width(n) - 1));
                 (half.neg(), half.sub(&Int::one()))
             }
             Self::Unsigned(n) => {
-                let limit = Int::pow2(u16::from(n.clamp(1, 128)));
+                let limit = Int::pow2(u16::from(Self::clamp_bit_width(n)));
                 (Int::zero(), limit.sub(&Int::one()))
             }
         }
@@ -200,8 +210,8 @@ impl IntWidth {
     #[must_use]
     pub const fn layout(self) -> IntLayoutMeta {
         let (bit_width, signed, is_ternary) = match self {
-            Self::Signed(n) => (n, true, false),
-            Self::Unsigned(n) => (n, false, false),
+            Self::Signed(n) => (Self::clamp_bit_width(n), true, false),
+            Self::Unsigned(n) => (Self::clamp_bit_width(n), false, false),
             Self::TernaryT158 => (2, true, true),
         };
         let register_bits = if bit_width <= 8 {
@@ -258,7 +268,7 @@ impl IntWidth {
     #[must_use]
     pub const fn packed_bytes(self, count: usize) -> usize {
         let bits = match self {
-            Self::Signed(n) | Self::Unsigned(n) => n as usize,
+            Self::Signed(n) | Self::Unsigned(n) => Self::clamp_bit_width(n) as usize,
             Self::TernaryT158 => 2,
         };
         count.saturating_mul(bits).div_ceil(8)

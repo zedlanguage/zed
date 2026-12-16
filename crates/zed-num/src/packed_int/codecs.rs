@@ -204,30 +204,35 @@ pub fn unpack_t1_58_2bit(packed: &[u8], count: usize) -> Result<Vec<i8>, NumErro
     let mut out = Vec::with_capacity(count);
     for idx in 0..count {
         let code = (packed[idx >> 2] >> ((idx & 3) * 2)) & 0x03;
-        out.push(match code {
+        let trit = match code {
+            0 => 0,
             1 => 1,
             2 => -1,
-            _ => 0,
-        });
+            _ => return Err(NumError::OutOfRange),
+        };
+        out.push(trit);
     }
     Ok(out)
 }
 
 /// Multiplier-free balanced-ternary (`t1_58`) dot product against `i32` activations.
+///
+/// Rejects reserved 2-bit code `0b11` and `i64` accumulator overflow with `Err(NumError::OutOfRange)`.
 pub fn dot_t1_58_2bit(packed_w: &[u8], act: &[i32]) -> Result<i64, NumError> {
     if packed_w.len() < act.len().div_ceil(4) {
         return Err(NumError::OutOfRange);
     }
-    let mut acc: i64 = 0;
+    let mut acc: i128 = 0;
     for (idx, &x) in act.iter().enumerate() {
         let code = (packed_w[idx >> 2] >> ((idx & 3) * 2)) & 0x03;
         match code {
-            1 => acc += i64::from(x),
-            2 => acc -= i64::from(x),
-            _ => {}
+            0 => {}
+            1 => acc += i128::from(x),
+            2 => acc -= i128::from(x),
+            _ => return Err(NumError::OutOfRange),
         }
     }
-    Ok(acc)
+    i64::try_from(acc).map_err(|_| NumError::OutOfRange)
 }
 
 /// Packs balanced-ternary `t1_58` weights in base-3 (5 trits/byte = 1.6 bits/elem,

@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+use crate::NumError;
 use crate::float::{CANON_F64_NAN_BITS, FloatClass};
 use crate::low_float::CanonE8M0;
 use crate::low_float::ocp_mx::{
@@ -161,10 +162,22 @@ pub struct MxBlock {
     pub codes: Vec<u8>,
 }
 
-/// Quantizes `values` into an OCP MX v1.0 block using a shared `e8m0` scale and
+const fn is_valid_mx_elem_format(fmt: FloatFormat) -> bool {
+    fmt.spec().storage_bits <= 8 && !matches!(fmt, FloatFormat::E8M0)
+}
+
+/// Fallibly quantizes `values` into an OCP MX v1.0 block using a shared `e8m0` scale and
 /// saturating ties-to-even rounding (`NaN`/`±Inf` in any element propagates to `scale = 0xFF`).
-#[must_use]
-pub fn quantize_mx_block(elem_format: FloatFormat, values: &[f64]) -> MxBlock {
+///
+/// Rejects formats wider than 8 bits (`f16`, `bf16`, `tf32`, `f32`, `f64`, `f128`) and
+/// scale-only `e8m0` with `Err(NumError::OutOfRange)` so codes are never silently truncated.
+pub fn try_quantize_mx_block(
+    elem_format: FloatFormat,
+    values: &[f64],
+) -> Result<MxBlock, NumError> {
+    if !is_valid_mx_elem_format(elem_format) {
+        return Err(NumError::OutOfRange);
+    }
     let mut max_abs = 0.0_f64;
     let mut any_nonfinite = false;
     for &v in values {
@@ -178,11 +191,11 @@ pub fn quantize_mx_block(elem_format: FloatFormat, values: &[f64]) -> MxBlock {
         }
     }
     if any_nonfinite {
-        return MxBlock {
+        return Ok(MxBlock {
             elem_format,
             scale: CanonE8M0::from_bits(CANON_E8M0_NAN_BITS),
             codes: vec![0; values.len()],
-        };
+        });
     }
     let scale = CanonE8M0::from_max_abs_ocp_mx(max_abs, elem_format);
     let inv_scale = 1.0 / scale.to_f64();
@@ -190,11 +203,23 @@ pub fn quantize_mx_block(elem_format: FloatFormat, values: &[f64]) -> MxBlock {
         .iter()
         .map(|&v| elem_format.encode_f64_bits(v * inv_scale, OverflowMode::Saturate) as u8)
         .collect();
-    MxBlock {
+    Ok(MxBlock {
         elem_format,
         scale,
         codes,
-    }
+    })
+}
+
+/// Quantizes `values` into an OCP MX v1.0 block using a shared `e8m0` scale and
+/// saturating ties-to-even rounding (`NaN`/`±Inf` or unsupported `> 8`-bit / `e8m0`
+/// element formats fail closed with `scale = 0xFF` NaN rather than silently truncating).
+#[must_use]
+pub fn quantize_mx_block(elem_format: FloatFormat, values: &[f64]) -> MxBlock {
+    try_quantize_mx_block(elem_format, values).unwrap_or_else(|_| MxBlock {
+        elem_format,
+        scale: CanonE8M0::from_bits(CANON_E8M0_NAN_BITS),
+        codes: vec![0; values.len()],
+    })
 }
 
 /// Dequantizes an [`MxBlock`] back into exact `f64` values (`elem * 2^scale_exp`).

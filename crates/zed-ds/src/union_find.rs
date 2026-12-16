@@ -58,10 +58,11 @@ impl UnionFind {
         }
     }
 
-    /// Creates a union-find forest of `n` singleton sets `0..n` (clamped to `u32::MAX - 1`).
+    /// Creates a union-find forest of `n` singleton sets `0..n` (clamped to `u32::MAX`,
+    /// reserving `u32::MAX` as sentinel so valid IDs span `0..=u32::MAX - 1`).
     #[must_use]
     pub fn with_len(n: usize) -> Self {
-        let len = n.min((u32::MAX - 1) as usize);
+        let len = clamp_uf_len(n);
         let parent = (0..len)
             .map(|i| u32::try_from(i).unwrap_or(u32::MAX - 1))
             .collect();
@@ -188,6 +189,11 @@ impl UnionFind {
     }
 }
 
+pub(crate) const fn clamp_uf_len(n: usize) -> usize {
+    let max_len = u32::MAX as usize;
+    if n > max_len { max_len } else { n }
+}
+
 fn checked_uf_next_id(len: usize) -> Result<u32, DsError> {
     let raw = u32::try_from(len).map_err(|_| DsError::CapacityOverflow { what: "union_find" })?;
     if raw == u32::MAX {
@@ -210,6 +216,12 @@ mod tests {
         assert_eq!(
             checked_uf_next_id(u32::MAX as usize),
             Err(DsError::CapacityOverflow { what: "union_find" })
+        );
+        assert_eq!(clamp_uf_len(0), 0);
+        assert_eq!(clamp_uf_len(u32::MAX as usize), u32::MAX as usize);
+        assert_eq!(
+            clamp_uf_len((u32::MAX as usize).saturating_add(1)),
+            u32::MAX as usize
         );
         assert_eq!(
             checked_uf_next_id(usize::MAX),

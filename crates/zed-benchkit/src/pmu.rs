@@ -28,7 +28,30 @@ pub(crate) fn validate_sibling_pmu_count_and_time(
     time_enabled: u64,
     time_running: u64,
 ) -> Option<u64> {
-    (time_running == time_enabled).then_some(count)
+    (time_running == time_enabled && (time_running > 0 || count == 0)).then_some(count)
+}
+
+/// Linux `ESRCH` (`No such process`), returned by `perf_event_open(2)` when a
+/// sibling thread exits between `/proc/self/task` scan and counter open.
+pub(crate) const LINUX_ESRCH: i32 = 3;
+
+const MAX_EINTR_RETRIES: usize = 64;
+
+/// Retries a fallible syscall wrapper on `ErrorKind::Interrupted` (`EINTR`),
+/// bounded to prevent livelock under continuous signal storms.
+pub(crate) fn retry_eintr<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for _ in 0..MAX_EINTR_RETRIES {
+        match op() {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            res => return res,
+        }
+    }
+    op()
+}
+
+#[must_use]
+pub(crate) fn is_exited_thread_error(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(LINUX_ESRCH)
 }
 
 /// Sums validated retired-instruction counts from the calling thread and every
@@ -82,16 +105,19 @@ pub(crate) fn discover_sibling_tids_in(
 
 #[cfg(target_os = "linux")]
 fn build_thread_counter(tid: Option<i32>) -> std::io::Result<perf_event::Counter> {
-    let mut builder = perf_event::Builder::new(perf_event::events::Hardware::INSTRUCTIONS);
-    if let Some(pid) = tid {
-        builder.observe_pid(pid);
-    }
-    builder
-        .inherit(true)
-        .read_format(
-            perf_event::ReadFormat::TOTAL_TIME_ENABLED | perf_event::ReadFormat::TOTAL_TIME_RUNNING,
-        )
-        .build()
+    retry_eintr(|| {
+        let mut builder = perf_event::Builder::new(perf_event::events::Hardware::INSTRUCTIONS);
+        if let Some(pid) = tid {
+            builder.observe_pid(pid);
+        }
+        builder
+            .inherit(true)
+            .read_format(
+                perf_event::ReadFormat::TOTAL_TIME_ENABLED
+                    | perf_event::ReadFormat::TOTAL_TIME_RUNNING,
+            )
+            .build()
+    })
 }
 
 /// Opens `self` plus optional sibling counters using `open_one`, skipping
@@ -108,7 +134,7 @@ pub(crate) fn collect_thread_counters<C>(
         for &tid in sibling_tids {
             match open_one(Some(tid)) {
                 Ok(counter) => sibling_counters.push(counter),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) if is_exited_thread_error(&err) => {}
                 Err(_) => return None,
             }
         }
@@ -193,7 +219,11 @@ impl PmuSession {
     #[cfg(target_os = "linux")]
     pub(crate) fn enable(&mut self) -> bool {
         self.self_counter.as_mut().is_some_and(|self_c| {
-            self_c.enable().is_ok() && self.sibling_counters.iter_mut().all(|c| c.enable().is_ok())
+            retry_eintr(|| self_c.enable()).is_ok()
+                && self
+                    .sibling_counters
+                    .iter_mut()
+                    .all(|c| retry_eintr(|| c.enable()).is_ok())
         })
     }
 
@@ -207,14 +237,13 @@ impl PmuSession {
     #[cfg(target_os = "linux")]
     pub(crate) fn stop_and_read(&mut self) -> Option<u64> {
         let self_counter = self.self_counter.as_mut()?;
-        let mut disabled_ok = self_counter.disable().is_ok();
+        let mut disabled_ok = retry_eintr(|| self_counter.disable()).is_ok();
         for counter in &mut self.sibling_counters {
-            disabled_ok &= counter.disable().is_ok();
+            disabled_ok &= retry_eintr(|| counter.disable()).is_ok();
         }
         let self_sample = disabled_ok.then(|| {
             validate_counter_read(
-                self_counter
-                    .read_count_and_time()
+                retry_eintr(|| self_counter.read_count_and_time())
                     .map(|ct| (ct.count, ct.time_enabled, ct.time_running)),
                 false,
             )
@@ -222,7 +251,7 @@ impl PmuSession {
         let self_val = self_sample.flatten();
         let sibling_vals = self.sibling_counters.iter_mut().map(|c| {
             validate_counter_read(
-                c.read_count_and_time()
+                retry_eintr(|| c.read_count_and_time())
                     .map(|ct| (ct.count, ct.time_enabled, ct.time_running)),
                 true,
             )

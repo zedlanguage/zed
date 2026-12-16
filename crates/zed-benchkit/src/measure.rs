@@ -203,13 +203,14 @@ pub struct ThreadSample {
 pub fn measure_with_threads<R>(run: impl FnOnce() -> R) -> Result<(R, ThreadSample), BenchError> {
     let _guard = MeasurementGuard::acquire()?;
     let mut pmu = PmuSession::open(true);
-    let b0 = allocated_bytes();
     let enabled = pmu.enable();
+    let b0 = allocated_bytes();
     let t0 = Instant::now();
     let out = black_box(run());
     let nanos = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let b1 = allocated_bytes();
     let instrs = enabled.then(|| pmu.stop_and_read()).flatten();
-    let bytes = allocated_bytes().saturating_sub(b0);
+    let bytes = byte_delta(b0, b1);
     drop(pmu);
 
     let (metric, work) = match instrs {
@@ -303,13 +304,14 @@ fn measure_once_with<I, R>(
     include_process_threads: bool,
 ) -> RawSample {
     let mut pmu = PmuSession::open(include_process_threads);
-    let b0 = allocated_bytes();
     let enabled = pmu.enable();
+    let b0 = allocated_bytes();
     let t0 = Instant::now();
     let out = black_box(run(black_box(input)));
     let nanos = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let b1 = allocated_bytes();
     let instrs = enabled.then(|| pmu.stop_and_read()).flatten();
-    let bytes = allocated_bytes().saturating_sub(b0);
+    let bytes = byte_delta(b0, b1);
     // Drop `out` and PMU counters AFTER stopping PMU, wall clock, and byte
     // counters so O(n) destructors never contaminate O(log n) updates (`C1-10`).
     drop(out);
@@ -330,4 +332,11 @@ pub(crate) fn sanitize_tolerance(tolerance: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+/// Computes modulo-2^64 heap byte delta so `AtomicU64::fetch_add` wraparound
+/// never silently saturates to `0`.
+#[must_use]
+pub(crate) const fn byte_delta(before: u64, after: u64) -> u64 {
+    after.wrapping_sub(before)
 }

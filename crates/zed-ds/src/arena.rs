@@ -267,11 +267,33 @@ impl<I: Id, V> DenseMap<I, V> {
         removed
     }
 
+    /// Fallible version of [`DenseMap::get_or_insert_with`] that rejects the reserved
+    /// `u32::MAX` overflow sentinel without allocating or invoking `f`.
+    pub fn try_get_or_insert_with(
+        &mut self,
+        id: I,
+        f: impl FnOnce() -> V,
+    ) -> Result<&mut V, DsError> {
+        if id.to_u32() == u32::MAX {
+            return Err(DsError::CapacityOverflow { what: "dense_map" });
+        }
+        Ok(self.get_or_insert_valid(id, f))
+    }
+
     /// Returns a mutable reference to the value at `id`, inserting `f()` if absent.
     ///
     /// Unwind-safe: `self.len` is incremented only after `f()` returns normally.
-    /// Callers must pass valid arena handles (never the `u32::MAX` overflow sentinel).
+    /// Panics immediately without allocating if `id.to_u32() == u32::MAX`.
     pub fn get_or_insert_with(&mut self, id: I, f: impl FnOnce() -> V) -> &mut V {
+        assert_ne!(
+            id.to_u32(),
+            u32::MAX,
+            "DenseMap::get_or_insert_with cannot insert reserved u32::MAX overflow sentinel"
+        );
+        self.get_or_insert_valid(id, f)
+    }
+
+    fn get_or_insert_valid(&mut self, id: I, f: impl FnOnce() -> V) -> &mut V {
         let idx = id.index();
         if idx >= self.slots.len() {
             self.slots.resize_with(idx + 1, || None);
@@ -345,5 +367,23 @@ mod tests {
         assert_eq!(map.get(u32::MAX), None);
         assert_eq!(map.insert(0, 7), None);
         assert_eq!(map.get(0), Some(&7));
+        let mut called = false;
+        assert_eq!(
+            map.try_get_or_insert_with(u32::MAX, || {
+                called = true;
+                9
+            }),
+            Err(DsError::CapacityOverflow { what: "dense_map" })
+        );
+        assert!(!called);
+        assert_eq!(map.try_get_or_insert_with(1, || 99), Ok(&mut 99));
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved u32::MAX")]
+    fn dense_map_get_or_insert_with_rejects_u32_max_sentinel() {
+        let mut map: DenseMap<u32, i32> = DenseMap::new();
+        let _ = map.get_or_insert_with(u32::MAX, || 1);
     }
 }

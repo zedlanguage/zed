@@ -49,6 +49,7 @@ pub use low_float::{
     CanonF8E5M2Fnuz, CanonTf32, FloatFormat, FloatFormatSpec, MxBlock, NanPolicy, OverflowMode,
     decode_format_tag, dequantize_mx_block, encode_format_tag, quantize_mx_block,
     round_f64_by_format_tag, round_int_by_format_tag, round_rat_by_format_tag,
+    try_quantize_mx_block,
 };
 pub use packed_int::{
     IntLayoutMeta, IntSimdKind, IntWidth, TensorCoreMma, dot_t1_58_2bit, pack_fp4_slice,

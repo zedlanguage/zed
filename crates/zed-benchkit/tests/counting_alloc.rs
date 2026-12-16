@@ -206,3 +206,17 @@ fn counting_allocator_tracks_bytes_expectations_and_separate_failure_modes() {
         "ConcurrentMeasurement contaminated active ExpectZero window: {overlap_rep:?}"
     );
 }
+
+#[test]
+fn failed_oom_allocation_does_not_inflate_allocated_bytes() {
+    let before = zed_benchkit::allocated_bytes();
+    let mut v: Vec<u8> = Vec::new();
+    // 256 TiB exceeds virtual address space on 64-bit Linux, forcing System::alloc -> null.
+    let res = v.try_reserve_exact(1usize << 48);
+    assert!(res.is_err(), "256 TiB reservation must fail cleanly");
+    let after = zed_benchkit::allocated_bytes();
+    assert_eq!(
+        after, before,
+        "failed null allocation must not inflate CountingAllocator bytes"
+    );
+}

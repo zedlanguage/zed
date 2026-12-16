@@ -109,7 +109,7 @@ impl Dominators {
     #[must_use]
     pub fn dom_children(&self, u: NodeId) -> &[NodeId] {
         let idx = u.index();
-        if idx + 1 >= self.dom_offsets.len() {
+        if idx >= self.idom.len() {
             return &[];
         }
         let start = self.dom_offsets[idx] as usize;
@@ -471,5 +471,10 @@ mod tests {
         assert!(!lt_should_swap_child(u32::MAX, 1u32 << 30));
         assert!(lt_should_flatten(half, half, half));
         assert!(!lt_should_flatten(half - 1, half, half));
+        let g = DiGraph::from_edges(2, &[(NodeId(0), NodeId(1))]);
+        assert!(matches!(
+            Dominators::compute(&g, NodeId(0)),
+            Ok(dom) if dom.dom_children(NodeId(u32::MAX)).is_empty()
+        ));
     }
 }
