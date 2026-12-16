@@ -367,3 +367,35 @@ fn non_finite_tolerance_and_zero_large_work_fail_closed() {
         })
     );
 }
+
+#[test]
+fn non_positive_tids_rejected_fail_closed() {
+    use crate::pmu::{collect_thread_counters, parse_proc_stat_tid};
+
+    assert_eq!(parse_proc_stat_tid("0 (self) R 1"), None);
+    assert_eq!(parse_proc_stat_tid("-1 (all) R 1"), None);
+    assert_eq!(parse_proc_stat_tid("42 (worker) S 1"), Some(42));
+
+    let opened = collect_thread_counters(true, &[0], |_| Ok::<u8, std::io::Error>(1));
+    assert!(opened.is_none());
+    let opened_neg = collect_thread_counters(true, &[-1], |_| Ok::<u8, std::io::Error>(1));
+    assert!(opened_neg.is_none());
+
+    #[cfg(target_os = "linux")]
+    {
+        use crate::pmu::collect_sibling_tids;
+        use std::ffi::OsString;
+        let tids = collect_sibling_tids(
+            10,
+            [
+                Ok(OsString::from("0")),
+                Ok(OsString::from("-1")),
+                Ok(OsString::from("10")),
+                Ok(OsString::from("22")),
+                Ok(OsString::from("not_a_tid")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(tids, vec![22]);
+    }
+}

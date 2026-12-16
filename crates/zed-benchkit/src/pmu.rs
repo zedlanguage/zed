@@ -13,7 +13,11 @@ use crate::measure::validate_pmu_count_and_time;
 /// `/proc/thread-self/stat` (format: `"<tid> (<comm>) <state> ..."`).
 #[must_use]
 pub(crate) fn parse_proc_stat_tid(stat: &str) -> Option<i32> {
-    stat.split_whitespace().next()?.parse::<i32>().ok()
+    stat.split_whitespace()
+        .next()?
+        .parse::<i32>()
+        .ok()
+        .filter(|&tid| tid > 0)
 }
 
 /// Validates a sibling thread's raw PMU sample against kernel multiplexing.
@@ -78,6 +82,7 @@ where
     for entry in entries {
         let name = entry?;
         if let Some(tid) = name.to_str().and_then(|s| s.parse::<i32>().ok())
+            && tid > 0
             && tid != self_tid
         {
             tids.push(tid);
@@ -132,6 +137,9 @@ pub(crate) fn collect_thread_counters<C>(
     let mut sibling_counters = Vec::new();
     if include_process_threads {
         for &tid in sibling_tids {
+            if tid <= 0 {
+                return None;
+            }
             match open_one(Some(tid)) {
                 Ok(counter) => sibling_counters.push(counter),
                 Err(err) if is_exited_thread_error(&err) => {}

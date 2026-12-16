@@ -156,7 +156,10 @@ impl MixEngine<'_> {
         span: Span,
     ) -> bool {
         let isolated = self.is_node_security_isolated(nid, old_ins);
-        if !isolated && !self.budget.limit_hit {
+        let is_impure = out_facts
+            .first()
+            .is_some_and(|f| f.purity == Purity::Impure);
+        if !isolated && !is_impure && !self.budget.limit_hit {
             if let Some(trick) = self.bta.trick_for_consumer(nid).cloned()
                 && self.config.enable_jones_trick
                 && self.get_const(trick.value).is_none()
