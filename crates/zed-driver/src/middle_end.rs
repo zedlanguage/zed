@@ -405,9 +405,11 @@ fn optimize_residual_inner(
             allow_rec_transform,
             &mut report,
         )?
-    } else if zed_opt::lower_const_maps_validated(&mut opt, interner).changed() {
-        reemit_ddg_and_replan_rc(&mut opt, &mut rc, interner, false).map(|()| Vec::new())?
     } else {
+        if zed_opt::lower_const_maps_validated(&mut opt, interner).changed() {
+            let reemit_ddg = !opt.ddg_ranks.is_empty();
+            reemit_ddg_and_replan_rc(&mut opt, &mut rc, interner, reemit_ddg)?;
+        }
         Vec::new()
     };
     let unlocks = compute_module_proof_unlocks(&opt, None, &schedule)?;

@@ -258,25 +258,31 @@ fn lower_region_map_ops(
             new_nodes.push(nid);
             continue;
         };
-        let lowered = match op {
-            PrimOp::MapLen => try_lower_map_len(module, nid, const_map_funcs, parent_node, report),
-            PrimOp::IsAnyAtom | PrimOp::AtomIs(_) => {
-                try_fold_map_is_atom(module, nid, const_map_funcs, parent_node, report)
+        let lowered = match (op, module.node_inputs(nid)) {
+            (PrimOp::MapLen, Some(&[map_vid])) => {
+                try_lower_map_len(module, nid, map_vid, const_map_funcs, parent_node, report)
             }
-            PrimOp::MapContains => try_lower_map_contains(
+            (PrimOp::IsAnyAtom | PrimOp::AtomIs(_), Some(&[map_vid])) => {
+                try_fold_map_is_atom(module, nid, map_vid, const_map_funcs, parent_node, report)
+            }
+            (PrimOp::MapContains, Some(&[map_vid, key_vid])) => try_lower_map_contains(
                 module,
                 rid,
                 nid,
+                map_vid,
+                key_vid,
                 crypto,
                 const_map_funcs,
                 parent_node,
                 &mut new_nodes,
                 report,
             ),
-            PrimOp::MapGet => try_lower_map_get(
+            (PrimOp::MapGet, Some(&[map_vid, key_vid])) => try_lower_map_get(
                 module,
                 rid,
                 nid,
+                map_vid,
+                key_vid,
                 crypto,
                 not_found_sym,
                 const_map_funcs,
@@ -305,13 +311,11 @@ pub(crate) fn replace_node_with_const(module: &mut ZirModule, nid: NodeId, cid: 
 fn try_fold_map_is_atom(
     module: &mut ZirModule,
     nid: NodeId,
+    map_vid: ValueId,
     const_map_funcs: &[Option<ConstMapEntries>],
     parent_node: &[Option<(RegionId, NodeId)>],
     report: &mut ConstMapLowerReport,
 ) -> bool {
-    let Some(&map_vid) = module.node_inputs(nid).and_then(|ins| ins.first()) else {
-        return false;
-    };
     if resolve_const_map(module, const_map_funcs, parent_node, map_vid).is_none() {
         return false;
     }
@@ -324,13 +328,11 @@ fn try_fold_map_is_atom(
 fn try_lower_map_len(
     module: &mut ZirModule,
     nid: NodeId,
+    map_vid: ValueId,
     const_map_funcs: &[Option<ConstMapEntries>],
     parent_node: &[Option<(RegionId, NodeId)>],
     report: &mut ConstMapLowerReport,
 ) -> bool {
-    let Some(&map_vid) = module.node_inputs(nid).and_then(|ins| ins.first()) else {
-        return false;
-    };
     let Some(entries) = resolve_const_map(module, const_map_funcs, parent_node, map_vid) else {
         return false;
     };
@@ -350,15 +352,14 @@ fn try_lower_map_contains(
     module: &mut ZirModule,
     rid: RegionId,
     nid: NodeId,
+    map_vid: ValueId,
+    key_vid: ValueId,
     crypto: bool,
     const_map_funcs: &[Option<ConstMapEntries>],
     parent_node: &[Option<(RegionId, NodeId)>],
     prefix_nodes: &mut Vec<NodeId>,
     report: &mut ConstMapLowerReport,
 ) -> bool {
-    let Some(&[map_vid, key_vid]) = module.node_inputs(nid) else {
-        return false;
-    };
     let Some(entries) = resolve_const_map(module, const_map_funcs, parent_node, map_vid) else {
         return false;
     };
@@ -408,6 +409,8 @@ fn try_lower_map_get(
     module: &mut ZirModule,
     rid: RegionId,
     nid: NodeId,
+    map_vid: ValueId,
+    key_vid: ValueId,
     crypto: bool,
     not_found_sym: Option<SymId>,
     const_map_funcs: &[Option<ConstMapEntries>],
@@ -415,18 +418,13 @@ fn try_lower_map_get(
     prefix_nodes: &mut Vec<NodeId>,
     report: &mut ConstMapLowerReport,
 ) -> bool {
-    let Some(&[map_vid, key_vid]) = module.node_inputs(nid) else {
-        return false;
-    };
-    let Some(&out_vid) = module.node_outputs(nid).and_then(|outs| outs.first()) else {
-        return false;
-    };
     let Some(entries) = resolve_const_map(module, const_map_funcs, parent_node, map_vid) else {
         return false;
     };
     let out_fact = module
-        .edge_fact(out_vid)
-        .cloned()
+        .node_outputs(nid)
+        .and_then(|outs| outs.first().copied())
+        .and_then(|v| module.edge_fact(v).cloned())
         .unwrap_or_else(EdgeFact::unknown);
     let can_miss = type_can_hold_not_found(&out_fact.ty, not_found_sym);
 

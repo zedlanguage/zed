@@ -475,3 +475,13 @@ fn middle_end_and_pure_zed_cache_error_propagation_edges() -> TestRes {
     assert!(!cache::is_executable_file(&tmp.dir.join("no_such_bin")));
     Ok(())
 }
+
+#[test]
+fn debug_middle_end_lowers_const_maps_and_reemits_ddg() -> TestRes {
+    let src = "M = { #a -> 10, #b -> 20 };\nlookup(k: #a | #b) -> int = M[k];\nmain() -> int = lookup(#a) + lookup(#b);\n";
+    let unit = compile_off("o17_dbg_cmap.zed", src)?;
+    let base = residual_of(&unit)?;
+    let (opt, rep) = optimize_residual(&base, &unit.interner, MiddleEndLevel::Debug)?;
+    assert!(opt.is_some() && rep.applied);
+    Ok(())
+}

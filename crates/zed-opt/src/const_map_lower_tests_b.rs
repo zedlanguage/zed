@@ -402,19 +402,89 @@ fn const_map_covers_helper_funcs_dup_keys_odd_inputs_theta_and_hops() -> Res {
         .emit_prim(body, PrimOp::MapGet, &[h_call, params[0]], atom_any_f, sp())?
         .1;
 
-    b.set_region_results(body, &[g_helper, imp_get, ti_res, g_any])?;
+    // Multi-output Gamma (index 1) -> `ValueOrigin::NodeOutput { index: 1 }` arm in `resolve_const_map`.
+    let g_cond = b.emit_const(body, ConstVal::Bool(true), f_bool(), sp())?.1;
+    let (mo_e, mo_ep) = b.create_region(RegionKind::GammaBranch, &[p(f_unk())])?;
+    b.set_region_results(mo_e, &[mo_ep[0], mo_ep[0]])?;
+    let (mo_t, mo_tp) = b.create_region(RegionKind::GammaBranch, &[p(f_unk())])?;
+    b.set_region_results(mo_t, &[mo_tp[0], mo_tp[0]])?;
+    let mo_outs = b
+        .emit_gamma(
+            body,
+            g_cond,
+            &[h_call],
+            &[mo_e, mo_t],
+            &[f_unk(), f_unk()],
+            sp(),
+        )?
+        .1;
+    let mo_len = b
+        .emit_prim(body, PrimOp::MapLen, &[mo_outs[1]], f_int(), sp())?
+        .1;
+
+    // Lambda capture -> non-Gamma/Theta/ElseHandle parent region arm in `resolve_const_map`.
+    let (lam_body, lam_p) = b.create_region(RegionKind::Lambda, &[p(f_unk())])?;
+    let lam_len = b
+        .emit_prim(lam_body, PrimOp::MapLen, &[lam_p[0]], f_int(), sp())?
+        .1;
+    b.set_region_results(lam_body, &[lam_len])?;
+    let lam_val = b
+        .emit_lambda(body, lam_body, 0, 1, &[h_call], f_unk(), sp())?
+        .1;
+
+    // 33 nested Gammas exceed `MAX_PARAM_TRACE_HOPS` (32) cleanly.
+    let mut deep_reg = body;
+    let mut deep_map = h_call;
+    let mut deep_cond = g_cond;
+    let mut stack = Vec::new();
+    for _ in 0..33 {
+        let (be, _bep) = b.create_region(RegionKind::GammaBranch, &[p(f_bool()), p(f_unk())])?;
+        let bz = b
+            .emit_const(be, ConstVal::Int(Int::from(0)), f_int(), sp())?
+            .1;
+        b.set_region_results(be, &[bz])?;
+        let (bt, btp) = b.create_region(RegionKind::GammaBranch, &[p(f_bool()), p(f_unk())])?;
+        stack.push((deep_reg, deep_cond, deep_map, be, bt));
+        deep_reg = bt;
+        deep_cond = btp[0];
+        deep_map = btp[1];
+    }
+    let mut deep_res = b
+        .emit_prim(deep_reg, PrimOp::MapLen, &[deep_map], f_int(), sp())?
+        .1;
+    while let Some((preg, pc, pm, be, bt)) = stack.pop() {
+        b.set_region_results(bt, &[deep_res])?;
+        deep_res = b
+            .emit_gamma(preg, pc, &[pc, pm], &[be, bt], &[f_int()], sp())?
+            .1[0];
+    }
+
+    b.set_region_results(
+        body,
+        &[g_helper, imp_get, ti_res, g_any, mo_len, lam_val, deep_res],
+    )?;
     b.set_entry(f_main);
     let mut module = b.finish();
-    // Direct unit checks for `extract_map_make_entries` non-MapMake and odd-arity guards.
+    // Direct unit checks for `extract_map_make_entries`, `replace_node_with_const`, and invalid-module rejection.
     let mut ob = ModuleBuilder::new();
     let (of, obody, _) = ob.begin_function(interner.intern("odd"), &[], true, sp())?;
     let (ok_nid, ok_v) = ob.emit_const(obody, ConstVal::Atom(sym_k1), f_unk(), sp())?;
     let (om_nid, om_v) = ob.emit_prim(obody, PrimOp::MapMake, &[ok_v], f_unk(), sp())?;
     ob.set_region_results(obody, &[om_v])?;
     ob.set_entry(of);
-    let odd_mod = ob.finish();
+    let mut odd_mod = ob.finish();
     assert!(crate::const_map_lower::extract_map_make_entries(&odd_mod, ok_nid).is_none());
     assert!(crate::const_map_lower::extract_map_make_entries(&odd_mod, om_nid).is_none());
+    assert!(
+        crate::const_map_lower::extract_map_make_entries(&odd_mod, zed_zir::NodeId(u32::MAX))
+            .is_none()
+    );
+    crate::const_map_lower::replace_node_with_const(
+        &mut odd_mod,
+        zed_zir::NodeId(u32::MAX),
+        zed_zir::ConstId(0),
+    );
+    assert!(lower_const_maps(&mut odd_mod, &interner).is_err());
 
     let rep = lower_const_maps(&mut module, &interner)?;
     assert!(rep.const_ops_folded >= 2);
