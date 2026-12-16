@@ -99,10 +99,7 @@ pub fn is_exact_const_in_carrier(c: &Rat, carrier: NumericCarrier) -> bool {
             int_bits,
             frac_bits,
             signed,
-        } => {
-            let tot = u32::from(int_bits) + u32::from(frac_bits);
-            (!signed || int_bits >= 1) && (1..=128).contains(&tot) && k <= frac_bits
-        }
+        } => is_exact_fixed(c.num_ref(), k, int_bits, frac_bits, signed),
         NumericCarrier::F16 => is_exact_bin_float(c.num_ref(), i64::from(k), 11, -14, 15),
         NumericCarrier::Bf16 => is_exact_bin_float(c.num_ref(), i64::from(k), 8, -126, 127),
         NumericCarrier::F32 => is_exact_bin_float(c.num_ref(), i64::from(k), 24, -126, 127),
@@ -118,6 +115,23 @@ pub fn is_exact_const_in_carrier(c: &Rat, carrier: NumericCarrier) -> bool {
             )
         }
         NumericCarrier::Exact => true,
+    }
+}
+
+fn is_exact_fixed(num: &Int, k: u16, int_bits: u16, frac_bits: u16, signed: bool) -> bool {
+    let tot = u32::from(int_bits) + u32::from(frac_bits);
+    if (signed && int_bits == 0) || !(1..=128).contains(&tot) || k > frac_bits {
+        return false;
+    }
+    if !signed && num.is_negative() {
+        return false;
+    }
+    let scaled = num.mul(&Int::pow2(frac_bits - k));
+    if signed {
+        let half = Int::pow2((tot - 1) as u16);
+        scaled >= half.neg() && scaled < half
+    } else {
+        scaled < Int::pow2(tot as u16)
     }
 }
 

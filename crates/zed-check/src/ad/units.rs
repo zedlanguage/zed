@@ -104,9 +104,25 @@ pub fn check_jvp_units(
         }
     }
 
+    Ok(finish_jvp_return_unit(
+        mode,
+        y_delta,
+        derived_dy,
+        primal_units,
+        tangent_units,
+    ))
+}
+
+fn finish_jvp_return_unit(
+    mode: JvpUnitMode,
+    y_delta: Option<(zed_domains::units_affine::NumericKind, Unit)>,
+    derived_dy: Option<Unit>,
+    primal_units: &[Option<QuantityType>],
+    tangent_units: &[Option<QuantityType>],
+) -> Option<QuantityType> {
     match (mode, y_delta, derived_dy) {
         (JvpUnitMode::DirectionalScale, Some((num, _)), Some(u)) => {
-            Ok(Some(QuantityType::strict(num, u, UnitOrigin::Derived)))
+            Some(QuantityType::strict(num, u, UnitOrigin::Derived))
         }
         (JvpUnitMode::DirectionalScale, None, Some(u)) if !u.is_dimensionless_unkinded() => {
             let num = primal_units
@@ -115,10 +131,10 @@ pub fn check_jvp_units(
                 .flatten()
                 .next()
                 .map_or(zed_domains::units_affine::NumericKind::F64, |q| q.numeric);
-            Ok(Some(QuantityType::strict(num, u, UnitOrigin::Derived)))
+            Some(QuantityType::strict(num, u, UnitOrigin::Derived))
         }
-        (_, Some((num, y_u)), _) => Ok(Some(QuantityType::strict(num, y_u, UnitOrigin::Derived))),
-        _ => Ok(None),
+        (_, Some((num, y_u)), _) => Some(QuantityType::strict(num, y_u, UnitOrigin::Derived)),
+        _ => None,
     }
 }
 

@@ -173,3 +173,64 @@ impl UnitRewrite {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_rewrite_helpers_and_operands() {
+        assert!(RwOp::Lt.yields_bool());
+        assert!(RwOp::Le.yields_bool());
+        assert!(RwOp::Eq.yields_bool());
+        assert!(RwOp::Ne.yields_bool());
+        assert!(!RwOp::Add.yields_bool());
+        assert!(RwOp::Neg.is_unary());
+        assert!(!RwOp::Mul.is_unary());
+
+        let mut prog = RwProgram::default();
+        let i0 = prog.push(RwNode::Input(0));
+        assert!(prog.is_identity());
+        let c = prog.konst(RwConst::Int(Int::from(2)));
+        let m = prog.bin(RwOp::Mul, i0, c);
+        let _ = prog.un(RwOp::Neg, m);
+        assert!(!prog.is_identity());
+
+        let tid = TypeId(7);
+        let mut v = UnitRewrite::Value {
+            carrier: tid,
+            prog: prog.clone(),
+        };
+        assert_eq!(v.carrier(), tid);
+        assert_eq!(v.prog().nodes.len(), 4);
+        assert!(v.operands().is_empty());
+        v.prog_mut().konst(RwConst::Bool(true));
+
+        let mut r = UnitRewrite::Receiver {
+            receiver: ExprId(3),
+            carrier: tid,
+            prog: prog.clone(),
+        };
+        assert_eq!(r.carrier(), tid);
+        assert_eq!(r.operands(), vec![ExprId(3)]);
+        assert_eq!(r.prog().nodes.len(), 4);
+        r.prog_mut().konst(RwConst::F64(0));
+
+        let mut cmp = UnitRewrite::Compare {
+            lhs: ExprId(1),
+            rhs: ExprId(2),
+            carrier: tid,
+            prog: prog.clone(),
+        };
+        assert_eq!(cmp.carrier(), tid);
+        assert_eq!(cmp.operands(), vec![ExprId(1), ExprId(2)]);
+        assert_eq!(cmp.prog().nodes.len(), 4);
+        cmp.prog_mut().konst(RwConst::F32(0));
+
+        let mut st = UnitRewrite::Static { carrier: tid, prog };
+        assert_eq!(st.carrier(), tid);
+        assert!(st.operands().is_empty());
+        assert_eq!(st.prog().nodes.len(), 4);
+        st.prog_mut().konst(RwConst::Str("m".to_owned()));
+    }
+}

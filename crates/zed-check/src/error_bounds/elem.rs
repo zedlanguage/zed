@@ -35,7 +35,7 @@ fn sqrt_bound(
     }
     let mag = (r.num_ref().bit_len() as i64) - (r.den_ref().bit_len() as i64);
     let q = mag.div_euclid(2);
-    if q.abs() > 1024 {
+    if q.unsigned_abs() > 1024 {
         return Err(ErrorBoundRefusal::Singularity {
             span,
             op: "sqrt",
@@ -178,7 +178,7 @@ fn log_near_one(u: &Rat) -> BoundInterval {
 
 fn log_point(r: &Rat, span: Span, iv: &BoundInterval) -> Result<BoundInterval, ErrorBoundRefusal> {
     let raw_k = (r.num_ref().bit_len() as i64) - (r.den_ref().bit_len() as i64);
-    if raw_k.abs() > 16_384 {
+    if raw_k.unsigned_abs() > 16_384 {
         return Err(ErrorBoundRefusal::Singularity {
             span,
             op: "log",

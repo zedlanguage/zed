@@ -110,21 +110,8 @@ fn eval_expr_composite<D: DeadBranchOracle>(
             st.stack.push(FlowStep::FinishPassThrough(eid));
             st.stack.push(FlowStep::Eval(*inner));
         }
-        Expr::ReadFacet {
-            receiver: inner,
-            facet,
-        } => {
-            if matches!(
-                ctx.interner.resolve(*facet),
-                Some("inexact" | "precision" | "units")
-            ) {
-                record_expr_val(table, eid, ValInfo::exact(false), &mut st.vals);
-                st.stack.push(FlowStep::Discard);
-                st.stack.push(FlowStep::Eval(*inner));
-            } else {
-                st.stack.push(FlowStep::FinishPassThrough(eid));
-                st.stack.push(FlowStep::Eval(*inner));
-            }
+        Expr::ReadFacet { .. } | Expr::WithFacet { .. } | Expr::Annotated { .. } => {
+            eval_facet_or_annot(ctx, table, st, eid, expr);
         }
         Expr::Range { start, end, .. } => {
             let count = 1 + usize::from(end.is_some());
@@ -133,28 +120,6 @@ fn eval_expr_composite<D: DeadBranchOracle>(
                 st.stack.push(FlowStep::Eval(*e));
             }
             st.stack.push(FlowStep::Eval(*start));
-        }
-        Expr::WithFacet { base, facet, args } => {
-            let parsed = parse_precision_facet_args(ctx.ast, ctx.interner, *facet, args);
-            emit_invalid_bounds(ctx, table, &parsed.invalid_bounds);
-            st.stack.push(FlowStep::FinishWithFacet {
-                expr_id: eid,
-                facet: *facet,
-                level: parsed.level,
-            });
-            st.stack.push(FlowStep::Eval(*base));
-        }
-        Expr::Annotated {
-            annots,
-            expr: inner,
-        } => {
-            let parsed = precision_from_annots(ctx.ast, ctx.interner, annots);
-            emit_invalid_bounds(ctx, table, &parsed.invalid_bounds);
-            st.stack.push(FlowStep::FinishAnnotated {
-                expr_id: eid,
-                level: parsed.level,
-            });
-            st.stack.push(FlowStep::Eval(*inner));
         }
         Expr::Index { receiver, index } => {
             st.stack.push(FlowStep::FinishIndex(eid));
@@ -183,6 +148,55 @@ fn eval_expr_composite<D: DeadBranchOracle>(
         }
         Expr::StringInterp { parts, .. } => eval_interp_sched(st, eid, parts),
         _ => record_expr_val(table, eid, ValInfo::exact(false), &mut st.vals),
+    }
+}
+
+fn eval_facet_or_annot(
+    ctx: &TransferCtx<'_>,
+    table: &mut PrecisionTable,
+    st: &mut EvalState,
+    eid: ExprId,
+    expr: &Expr,
+) {
+    match expr {
+        Expr::ReadFacet {
+            receiver: inner,
+            facet,
+        } => {
+            if matches!(
+                ctx.interner.resolve(*facet),
+                Some("inexact" | "precision" | "units")
+            ) {
+                record_expr_val(table, eid, ValInfo::exact(false), &mut st.vals);
+                st.stack.push(FlowStep::Discard);
+            } else {
+                st.stack.push(FlowStep::FinishPassThrough(eid));
+            }
+            st.stack.push(FlowStep::Eval(*inner));
+        }
+        Expr::WithFacet { base, facet, args } => {
+            let parsed = parse_precision_facet_args(ctx.ast, ctx.interner, *facet, args);
+            emit_invalid_bounds(ctx, table, &parsed.invalid_bounds);
+            st.stack.push(FlowStep::FinishWithFacet {
+                expr_id: eid,
+                facet: *facet,
+                level: parsed.level,
+            });
+            st.stack.push(FlowStep::Eval(*base));
+        }
+        Expr::Annotated {
+            annots,
+            expr: inner,
+        } => {
+            let parsed = precision_from_annots(ctx.ast, ctx.interner, annots);
+            emit_invalid_bounds(ctx, table, &parsed.invalid_bounds);
+            st.stack.push(FlowStep::FinishAnnotated {
+                expr_id: eid,
+                level: parsed.level,
+            });
+            st.stack.push(FlowStep::Eval(*inner));
+        }
+        _ => {}
     }
 }
 

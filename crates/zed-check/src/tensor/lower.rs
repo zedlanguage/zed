@@ -331,6 +331,7 @@ fn eval_dim_binary(
                 && !b.is_negative()
                 && let Some(exp_u32) = b.to_i64().and_then(|v| u32::try_from(v).ok())
                 && exp_u32 <= 64
+                && a.bit_len().saturating_mul(u64::from(exp_u32)) <= 4096
             {
                 return Ok(SizeExpr::Affine(zed_domains::shapes::AffineSize::constant(
                     a.pow(exp_u32),

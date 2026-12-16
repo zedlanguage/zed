@@ -382,7 +382,7 @@ pub(crate) fn parse_decimal_rat_exact(raw: &str) -> Option<Rat> {
     let (mant_str, exp10) = match body.find(['e', 'E']) {
         Some(idx) => {
             let e: i32 = body[idx + 1..].parse().ok()?;
-            if e.abs() > 4096 {
+            if e.unsigned_abs() > 4096 {
                 return None;
             }
             (&body[..idx], e)
@@ -402,7 +402,7 @@ pub(crate) fn parse_decimal_rat_exact(raw: &str) -> Option<Rat> {
     }
     let mant = parse_int_lexeme(&digits, neg)?;
     let total_exp = exp10.checked_sub(frac_len)?;
-    if total_exp.abs() > 4096 {
+    if total_exp.unsigned_abs() > 4096 {
         return None;
     }
     let scale = pow10_int(total_exp.unsigned_abs());
