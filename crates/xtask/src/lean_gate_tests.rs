@@ -286,3 +286,39 @@ fn catches_qualified_whitespace_attr_and_guillemet_bypasses() {
     );
     assert!(compute_lean_baseline(&benign).is_ok());
 }
+
+#[test]
+fn namespace_qualified_theorems_and_lemmas_never_collide() {
+    let src = "\
+namespace Outer.A
+theorem same_name : True := trivial
+#print axioms same_name
+end Outer.A
+namespace Outer.B
+lemma same_name : True := trivial
+#print axioms Outer.B.same_name
+end Outer.B
+namespace Outer
+theorem scoped_thm : True := trivial
+end Other
+end Outer
+#print axioms Outer.scoped_thm
+";
+    let base = compute_lean_baseline(src).unwrap();
+    assert_eq!(base.theorem_count, 3);
+    assert_eq!(base.axiom_guard_count, 3);
+
+    let bad_guard = "\
+namespace A
+theorem only_a : True := trivial
+end A
+namespace B
+#print axioms missing_b
+end B
+";
+    assert!(
+        compute_lean_baseline(bad_guard)
+            .unwrap_err()
+            .contains("does not match")
+    );
+}

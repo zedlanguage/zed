@@ -6,6 +6,9 @@
 use std::fs;
 use std::path::PathBuf;
 
+#[path = "../../xtask/src/lean_gate_lex.rs"]
+mod lean_gate_lex;
+
 #[path = "../../xtask/src/lean_gate_sha256.rs"]
 mod lean_gate_sha256;
 
@@ -36,10 +39,9 @@ fn live_zed_verify_lean_matches_committed_baseline_lock() -> Result<(), Box<dyn 
         "expected >= 150 theorems, got {}",
         baseline.theorem_count
     );
-    assert!(
-        baseline.axiom_guard_count >= 50,
-        "expected >= 50 #print axioms guards, got {}",
-        baseline.axiom_guard_count
+    assert_eq!(
+        baseline.axiom_guard_count, baseline.theorem_count,
+        "every theorem/lemma in ZedVerify.lean must carry an explicit `#print axioms` guard"
     );
     Ok(())
 }
