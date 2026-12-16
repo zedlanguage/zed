@@ -243,8 +243,8 @@ eval_unary_metered(op: UnaryOp, val: ConstVal, atoms: BuiltinAtoms, limits: Stag
 int_arith_exceeds_bit_budget(op: BinOp, lhs: ConstVal, rhs: ConstVal, max_bits: int) -> bool {
   match (lhs, rhs) {
     (#int(a), #int(b)) -> {
-      al = int_bit_len(int_from_zed(if a < 0 then -a else a));
-      bl = int_bit_len(int_from_zed(if b < 0 then -b else b));
+      al = int_bit_len(int_from_zed(a));
+      bl = int_bit_len(int_from_zed(b));
       match op {
         #mul -> a != 0 && b != 0 && al + bl > max_bits,
         (#add | #sub) -> (if al > bl then al else bl) + 1 > max_bits,
@@ -259,7 +259,7 @@ int_arith_exceeds_bit_budget(op: BinOp, lhs: ConstVal, rhs: ConstVal, max_bits: 
 ///
 pow_exceeds_bit_budget(base: int, exp: int, max_bits: int) -> bool {
   if exp == 0 || base is int[-1..=1] { false } else if exp < 0 { true } else {
-    bl = int_bit_len(int_from_zed(if base < 0 then -base else base));
+    bl = int_bit_len(int_from_zed(base));
     min_bits = if bl > 1 then bl - 1 else 1;
     min_bits * exp > max_bits
   }
@@ -372,10 +372,10 @@ local eval_shift_metered(
   limits: StageLimits,
   max_pow_bits: int,
 ) -> #ok(ConstVal) | #err(ResidualReason) {
-  if is_shl && a == 0 { #ok(#int(0)) } else if pow_exceeds_bit_budget(2, b, max_pow_bits) {
-    a_bits = int_bit_len(int_from_zed(if a < 0 then -a else a));
-    if !is_shl && b >= a_bits then #ok(#int(if a < 0 then -1 else 0)) else #err(#memoryLimitExceeded)
-  } else {
+  a_bits = int_bit_len(int_from_zed(a));
+  if is_shl && a == 0 { #ok(#int(0)) } else if !is_shl && b >= a_bits {
+    #ok(#int(if a < 0 then -1 else 0))
+  } else if pow_exceeds_bit_budget(2, b, max_pow_bits) { #err(#memoryLimitExceeded) } else {
     match run_kernel_prim(#pow, [#int(2), #int(b)], atoms, limits, false) {
       #err(e) -> #err(e),
       #ok(pow2) -> {

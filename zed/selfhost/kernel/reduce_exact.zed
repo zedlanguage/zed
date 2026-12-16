@@ -91,7 +91,7 @@ local add_u64_at(limbs: [int], idx: int, lo32: int, hi32: int) -> [int] {
       if addend != 0 || carry != 0 {
         old = cur[i] else #outOfBounds -> 0;
         sum = old + addend + carry;
-        cur' = cur.set(i, bitAnd(sum, U32_MASK)) else #outOfBounds -> cur;
+        cur' = cur.set(i, bitAnd(sum, U32_MASK)) else #outOfBounds -> [];
         carry' = shr(sum, LIMB_BITS);
       };
     };
@@ -111,10 +111,10 @@ local sub_u64_at(limbs: [int], idx: int, lo32: int, hi32: int) -> [int] {
         old = cur[i] else #outOfBounds -> 0;
         diff = old - subtrahend - borrow;
         if diff < 0 {
-          cur' = cur.set(i, bitAnd(diff + U32_RADIX, U32_MASK)) else #outOfBounds -> cur;
+          cur' = cur.set(i, bitAnd(diff + U32_RADIX, U32_MASK)) else #outOfBounds -> [];
           borrow' = 1;
         } else {
-          cur' = cur.set(i, bitAnd(diff, U32_MASK)) else #outOfBounds -> cur;
+          cur' = cur.set(i, bitAnd(diff, U32_MASK)) else #outOfBounds -> [];
           borrow' = 0;
         }
       };
@@ -180,7 +180,7 @@ local negate_limbs(limbs: [int]) -> [int] {
     v = cur[i] else #outOfBounds -> 0;
     inv = bitXor(v, U32_MASK);
     sum = inv + carry;
-    cur' = cur.set(i, bitAnd(sum, U32_MASK)) else #outOfBounds -> cur;
+    cur' = cur.set(i, bitAnd(sum, U32_MASK)) else #outOfBounds -> [];
     carry' = shr(sum, LIMB_BITS);
   };
   res.cur

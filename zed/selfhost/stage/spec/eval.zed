@@ -415,7 +415,7 @@ local step_walk_call(
           while slot < info.param_defs.len && slot < ra.len;
           pd = info.param_defs[slot] else #outOfBounds -> -1;
           if pd >= 0 && env.crypto.secret_defs.contains(pd) {
-            ra' = ra.set(slot, #dynamic) else #outOfBounds -> ra;
+            ra' = ra.set(slot, #dynamic) else #outOfBounds -> [];
           };
         }.ra;
         site = make_live_call_site(call_eid, cdef, raw_args);

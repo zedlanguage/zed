@@ -1,0 +1,48 @@
+//! 4-way differential parity driver (`--interp == --opt off == --opt release == stripped AOT ELF < 1 MB`,
+//! `live_objects() == 0`, `PortCaps = []`) exercising `kernel` Perceus-RC, `ExactSum`, `is_acyclic_dag`,
+//! `f64 -> f32` narrowing, Euclidean `div`/`mod`, and signed `i64::MIN` bit-length parity.
+
+import kernel.prim_cast.{f64_bits_to_f32_bits};
+
+import kernel.reduce_exact.{exact_sum_finish, exact_sum_new, exact_sum_push};
+
+import kernel.type_test_dag.{is_acyclic_dag};
+
+import num.float.{CANON_F32_NAN_BITS, canon_f64_get, canon_f64_new, canon_f64_to_bits};
+
+import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
+
+import num.int.{int_bit_len, int_from_zed};
+
+/// Named IEEE-754 `f32` bit patterns for 4-way differential parity verification.
+PARITY_F32 = {
+  #posZero -> 0x0000_0000,
+  #negZero -> 0x8000_0000,
+  #signMask -> 0x8000_0000,
+  #absMask -> 0x7FFF_FFFF,
+};
+
+/// Runs kernel parity checks and returns a deterministic integer digest (`127`).
+main() -> int {
+  p0 = canon_f32_from_bits(PARITY_F32[#posZero]);
+  n0 = canon_f32_from_bits(PARITY_F32[#negZero]);
+  neg_p0 = canon_f32_from_bits(bitXor(canon_f32_to_bits(p0), PARITY_F32[#signMask]));
+  abs_n0 = canon_f32_from_bits(bitAnd(canon_f32_to_bits(n0), PARITY_F32[#absMask]));
+  b1 = if canon_f32_to_bits(neg_p0) == PARITY_F32[#negZero] then 1 else 0;
+  b2 = if canon_f32_to_bits(abs_n0) == PARITY_F32[#posZero] then 2 else 0;
+  b3 = if f64_bits_to_f32_bits(canon_f64_to_bits(canon_f64_new(0.0 / 0.0)))
+    == CANON_F32_NAN_BITS then 4 else 0;
+  q_ok = if -7 div 3 == -3 then 8 else 0;
+  r_ok = if -7 mod 3 == 2 then 16 else 0;
+  es = exact_sum_push(
+    exact_sum_push(exact_sum_new(), canon_f64_new(10000000000000000.0)),
+    canon_f64_new(1.0),
+  );
+  es2 = exact_sum_push(es, canon_f64_new(-10000000000000000.0));
+  ex_ok = if canon_f64_get(exact_sum_finish(es2)) == 1.0 then 32 else 0;
+  i64_min = -9223372036854775807 - 1;
+  dag_ok = if is_acyclic_dag([[1, 2], [3], [3], []], 0)
+    && !is_acyclic_dag([[1], [0]], 0)
+    && int_bit_len(int_from_zed(i64_min)) == 64 then 64 else 0;
+  b1 + b2 + b3 + q_ok + r_ok + ex_ok + dag_ok
+}

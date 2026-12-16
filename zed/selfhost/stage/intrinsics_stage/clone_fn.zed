@@ -208,6 +208,45 @@ local spawn_region(ctx0: CloneCtx, src_rid: RegionId) -> (CloneCtx, RegionId, Cl
   (ctx1, dst_rid, #step(src_rid, dst_rid, src_reg.nodes, 0, false, [], []))
 }
 
+/// Prunes a constant-predicate `#gamma` branch during tier cloning, returning `#none` if dynamic.
+local try_prune_gamma(
+  ctx0: CloneCtx,
+  dst_rid: RegionId,
+  brs: [RegionId],
+  mapped_ins: [ValueId],
+  orig_outs: [ValueId],
+  stack0: [CloneFrame],
+) -> (CloneCtx, [CloneFrame]) | #none {
+  if brs.len != 2 || mapped_ins.len < 1 { #none } else {
+    match ctx0.cbools.get(get_int(mapped_ins, 0, -1)) {
+      #notFound -> #none,
+      b -> {
+        live_rid = get_int(brs, if b then 1 else 0, 0);
+        match ctx0.module.regions[live_rid] {
+          #outOfBounds -> #none,
+          live_reg -> {
+            vm1 = loop i {
+              initial .vm = ctx0.val_map;
+              while i < live_reg.params.len && i + 1 < mapped_ins.len;
+              vm' = vm.set(get_int(live_reg.params, i, -1), get_int(mapped_ins, i + 1, 0));
+            }.vm;
+            fwd_ins = loop i {
+              initial .out: [ValueId] = [];
+              while i + 1 < mapped_ins.len;
+              out' = out.push(get_int(mapped_ins, i + 1, 0));
+            }.out;
+            c1 = ctx0 with {
+              val_map = vm1,
+              stats = ctx0.stats with { pruned_gammas = ctx0.stats.pruned_gammas + 1 },
+            };
+            (c1, stack0.push(#step(live_rid, dst_rid, live_reg.nodes, 0, true, orig_outs, fwd_ins)))
+          },
+        }
+      },
+    }
+  }
+}
+
 /// Steps one node [nid] during iterative tier cloning, folding `TargetHasIntrinsic` and constant `Gamma`.
 local step_clone_node(
   ctx0: CloneCtx,
@@ -251,43 +290,9 @@ local step_clone_node(
         },
         #gamma(branches) -> {
           brs = match zir_region_pool_slice(ctx0.module, branches) { #none -> [], #some(xs) -> xs };
-          pruned = if brs.len == 2 && mapped_ins.len >= 1 {
-            pred_v = get_int(mapped_ins, 0, -1);
-            match ctx0.cbools.get(pred_v) {
-              #notFound -> #none,
-              b -> {
-                live_rid = get_int(brs, if b then 1 else 0, 0);
-                match ctx0.module.regions[live_rid] {
-                  #outOfBounds -> #none,
-                  live_reg -> {
-                    vm1 = loop i {
-                      initial .vm = ctx0.val_map;
-                      while i < live_reg.params.len && i + 1 < mapped_ins.len;
-                      vm' = vm.set(get_int(live_reg.params, i, -1), get_int(mapped_ins, i + 1, 0));
-                    }.vm;
-                    fwd_ins = loop i {
-                      initial .out: [ValueId] = [];
-                      while i + 1 < mapped_ins.len;
-                      out' = out.push(get_int(mapped_ins, i + 1, 0));
-                    }.out;
-                    c1 = ctx0 with {
-                      val_map = vm1,
-                      stats = ctx0.stats with { pruned_gammas = ctx0.stats.pruned_gammas + 1 },
-                    };
-                    #some(
-                      (
-                        c1,
-                        stack0.push(#step(live_rid, dst_rid, live_reg.nodes, 0, true, orig_outs, fwd_ins)),
-                      ),
-                    )
-                  },
-                }
-              },
-            }
-          } else { #none };
-          match pruned {
-            #some(p) -> p,
+          match try_prune_gamma(ctx0, dst_rid, brs, mapped_ins, orig_outs, stack0) {
             #none -> spawn_compound_node(ctx0, nid, dst_rid, nd.kind, mapped_ins, orig_outs, sp, stack0),
+            res -> res,
           }
         },
         other -> {

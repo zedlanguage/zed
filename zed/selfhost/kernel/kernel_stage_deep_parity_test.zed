@@ -1,0 +1,216 @@
+//! Deep Rust-vs-Zed parity, Perceus-RC, and negative-control tests for `zed/selfhost/{kernel,stage}/**`
+//! (`PortCaps = []`).
+
+import intern.interner.{interner_intern, interner_new};
+
+import kernel.error.{builtin_atoms_from_interner};
+
+import kernel.prim.{eval_prim_scalar};
+
+import kernel.prim_cast.{f64_bits_to_f32_bits};
+
+import kernel.reduce_exact.{exact_sum_finish, exact_sum_new, exact_sum_push};
+
+import kernel.type_test_dag.{is_acyclic_dag};
+
+import kernel.value_types.{val_arena_new, val_get, val_int};
+
+import num.float.{CANON_F32_NAN_BITS, canon_f64_get, canon_f64_new, canon_f64_to_bits};
+
+import num.float32.{canon_f32_from_bits, canon_f32_to_bits};
+
+import num.int.{DEFAULT_POW_MAX_BITS, int_from_zed, int_to_zed};
+
+import span.types.{span_synthetic};
+
+import stage.eval_ops.{parse_float_const};
+
+import stage.eval_r1_kernel.{
+  eval_prelude_metered,
+  int_arith_exceeds_bit_budget,
+  pow_exceeds_bit_budget,
+  synthetic_builtin_atoms,
+};
+
+import stage.eval_r1_table.{pure_fn_table_new};
+
+import stage.mix.eval_cast_const.{KernelPrimOutcome};
+
+import stage.mix.eval_kernel.{eval_static_prim_via_kernel};
+
+import stage.mix.map_fold.{
+  static_const_map_contains,
+  static_const_map_empty,
+  static_const_map_get,
+  static_const_map_remove,
+  static_const_map_set,
+};
+
+import stage.p2_core.ast_util.{stage_resolved_view_empty};
+
+import stage.p2_core.limits.{stage_limits_default};
+
+import stage.spec.const_eval.{ConstEvalCtx, eval_spec_expr, spec_budget_new};
+
+import syntax.ast.{arena_alloc_expr, arena_new};
+
+import zir.ir_ops.{ConstVal};
+
+/// Named constants for IEEE-754 `f32` bit patterns and test parameters.
+TEST_F32_BITS = {
+  #posZero -> 0x0000_0000,
+  #negZero -> 0x8000_0000,
+  #negOneHalf -> 0xBF00_0000,
+  #posOneHalf -> 0x3F00_0000,
+  #posInf -> 0x7F80_0000,
+  #negInf -> 0xFF80_0000,
+};
+
+/// Named budget constants for `eval_static_prim_via_kernel`.
+TEST_BUDGET = { #work -> 64, #mem -> 1024 };
+
+/// Extracts raw `f32` bits from a `#evaluated(#f32(f), _, _)` outcome, or `-1` on mismatch.
+local outcome_f32_bits(out: KernelPrimOutcome) -> int = match out {
+  #evaluated(#f32(f), _, _) -> canon_f32_to_bits(f),
+  _ -> -1,
+};
+
+/// Verifies IEEE-754 `f32` `#neg` and `#abs` sign-bit parity on `+0.0`, `-0.0`, `NaN`, and `±Inf`.
+local check_f32_neg_abs_signed_zero_and_specials() -> bool {
+  it0 = interner_new();
+  pos0 = #f32(canon_f32_from_bits(TEST_F32_BITS[#posZero]));
+  neg0 = #f32(canon_f32_from_bits(TEST_F32_BITS[#negZero]));
+  nhalf = #f32(canon_f32_from_bits(TEST_F32_BITS[#negOneHalf]));
+  nan32 = #f32(canon_f32_from_bits(CANON_F32_NAN_BITS));
+  pinf = #f32(canon_f32_from_bits(TEST_F32_BITS[#posInf]));
+  (it1, r_neg_p0) = eval_static_prim_via_kernel(#neg, [pos0], it0, TEST_BUDGET[#work], TEST_BUDGET[#mem]);
+  (it2, r_neg_n0) = eval_static_prim_via_kernel(#neg, [neg0], it1, TEST_BUDGET[#work], TEST_BUDGET[#mem]);
+  (it3, r_abs_n0) = eval_static_prim_via_kernel(#abs, [neg0], it2, TEST_BUDGET[#work], TEST_BUDGET[#mem]);
+  (it4, r_abs_nh) = eval_static_prim_via_kernel(#abs, [nhalf], it3, TEST_BUDGET[#work], TEST_BUDGET[#mem]);
+  (it5, r_neg_nan) = eval_static_prim_via_kernel(#neg, [nan32], it4, TEST_BUDGET[#work], TEST_BUDGET[#mem]);
+  (it6, r_abs_nan) = eval_static_prim_via_kernel(#abs, [nan32], it5, TEST_BUDGET[#work], TEST_BUDGET[#mem]);
+  (_, r_neg_inf) = eval_static_prim_via_kernel(#neg, [pinf], it6, TEST_BUDGET[#work], TEST_BUDGET[#mem]);
+  outcome_f32_bits(r_neg_p0) == TEST_F32_BITS[#negZero]
+    && outcome_f32_bits(r_neg_n0) == TEST_F32_BITS[#posZero]
+    && outcome_f32_bits(r_abs_n0) == TEST_F32_BITS[#posZero]
+    && outcome_f32_bits(r_abs_nh) == TEST_F32_BITS[#posOneHalf]
+    && outcome_f32_bits(r_neg_nan) == CANON_F32_NAN_BITS
+    && outcome_f32_bits(r_abs_nan) == CANON_F32_NAN_BITS
+    && outcome_f32_bits(r_neg_inf) == TEST_F32_BITS[#negInf]
+}
+
+/// Verifies `shr` with shift >= 63/64, negative shift negative control, and `i64::MIN` bit-budget safety.
+local check_shr_large_shift_and_i64_min_bit_budget() -> bool {
+  atoms = synthetic_builtin_atoms();
+  lim = stage_limits_default();
+  r_neg64 = eval_prelude_metered("shr", [#int(-5), #int(64)], #none, atoms, lim, DEFAULT_POW_MAX_BITS);
+  r_pos64 = eval_prelude_metered("shr", [#int(42), #int(64)], #none, atoms, lim, DEFAULT_POW_MAX_BITS);
+  r_pos63 = eval_prelude_metered("shr", [#int(1), #int(63)], #none, atoms, lim, DEFAULT_POW_MAX_BITS);
+  r_neg1 = eval_prelude_metered("shr", [#int(-5), #int(1)], #none, atoms, lim, DEFAULT_POW_MAX_BITS);
+  r_shl0 = eval_prelude_metered("shl", [#int(0), #int(100000)], #none, atoms, lim, DEFAULT_POW_MAX_BITS);
+  r_bad_neg = eval_prelude_metered("shr", [#int(5), #int(-1)], #none, atoms, lim, DEFAULT_POW_MAX_BITS);
+  i64_min = -9223372036854775807 - 1;
+  match r_neg64 { #ok(#int(-1)) -> true, _ -> false }
+    && match r_pos64 { #ok(#int(0)) -> true, _ -> false }
+    && match r_pos63 { #ok(#int(0)) -> true, _ -> false }
+    && match r_neg1 { #ok(#int(-3)) -> true, _ -> false }
+    && match r_shl0 { #ok(#int(0)) -> true, _ -> false }
+    && match r_bad_neg { #err(#nonStaticOperand) -> true, _ -> false }
+    && !int_arith_exceeds_bit_budget(#add, #int(i64_min), #int(1), 128)
+    && !pow_exceeds_bit_budget(i64_min, 1, 128)
+}
+
+/// Verifies `spec.const_eval` `#float(sym)` folding for `f64`/`f32` literals and invalid-float negative
+/// control.
+local check_spec_const_eval_float_literals_and_negative_control() -> bool {
+  it0 = interner_new();
+  (it1, sym_f64) = interner_intern(it0, "1_000.25f64");
+  (it2, sym_f32) = interner_intern(it1, "0.5f32");
+  (it3, sym_bad) = interner_intern(it2, "not_a_float");
+  p_ok = match parse_float_const(it3, sym_f64) { #ok(#f64(f)) -> canon_f64_get(f) == 1000.25, _ -> false }
+    && match parse_float_const(it3, sym_f32) {
+      #ok(#f32(f)) -> canon_f32_to_bits(f) == TEST_F32_BITS[#posOneHalf],
+      _ -> false,
+    }
+    && match parse_float_const(it3, sym_bad) { #err(#runtimeFailure) -> true, _ -> false };
+  sp = span_synthetic();
+  (ast1, eid_f64) = arena_alloc_expr(arena_new(), #float(sym_f64), sp);
+  (ast2, eid_f32) = arena_alloc_expr(ast1, #float(sym_f32), sp);
+  (ast3, eid_bad) = arena_alloc_expr(ast2, #float(sym_bad), sp);
+  ctx = ConstEvalCtx(
+    ast: ast3,
+    resolved: stage_resolved_view_empty(),
+    interner: it3,
+    pure_fns: pure_fn_table_new(),
+    fns: [],
+    fn_by_def: Map(),
+  );
+  b0 = spec_budget_new(stage_limits_default());
+  env0: Map(int, ConstVal) = Map();
+  (_, ev_f64) = eval_spec_expr(ctx, env0, b0, eid_f64);
+  (_, ev_f32) = eval_spec_expr(ctx, env0, b0, eid_f32);
+  (_, ev_bad) = eval_spec_expr(ctx, env0, b0, eid_bad);
+  p_ok
+    && match ev_f64 { #constVal(#f64(f)) -> canon_f64_get(f) == 1000.25, _ -> false }
+    && match ev_f32 { #constVal(#f32(f)) -> canon_f32_to_bits(f) == TEST_F32_BITS[#posOneHalf], _ -> false }
+    && match ev_bad { #dynamic -> true, _ -> false }
+}
+
+/// Verifies kernel Euclidean `div`/`mod`, `#divByZero`, `ExactSum` cancellation, and `is_acyclic_dag`.
+local check_kernel_euclidean_divmod_exact_sum_and_dag_rc() -> bool {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  va0 = val_arena_new();
+  (va1, vm7) = val_int(va0, int_from_zed(-7));
+  (va2, v3) = val_int(va1, int_from_zed(3));
+  (va3, v0) = val_int(va2, int_from_zed(0));
+  d_ok = match eval_prim_scalar(va3, #div, [vm7, v3], atoms) {
+    #ok(va_d, vd) -> match val_get(va_d, vd) { #int(n) -> int_to_zed(n) == -3, _ -> false },
+    _ -> false,
+  };
+  m_ok = match eval_prim_scalar(va3, #mod, [vm7, v3], atoms) {
+    #ok(va_m, vm) -> match val_get(va_m, vm) { #int(n) -> int_to_zed(n) == 2, _ -> false },
+    _ -> false,
+  };
+  z_ok = match eval_prim_scalar(va3, #div, [vm7, v0], atoms) {
+    #ok(va_z, vz) -> match val_get(va_z, vz) {
+      #atom(sym, _) -> sym.raw == atoms.div_by_zero.raw,
+      _ -> false,
+    },
+    _ -> false,
+  };
+  s0 = exact_sum_push(exact_sum_new(), canon_f64_new(10000000000000000.0));
+  s1 = exact_sum_push(s0, canon_f64_new(1.0));
+  s2 = exact_sum_push(s1, canon_f64_new(-10000000000000000.0));
+  d_ok
+    && m_ok
+    && z_ok
+    && canon_f64_get(exact_sum_finish(s2)) == 1.0
+    && is_acyclic_dag([[1, 2], [3], [3], []], 0)
+    && !is_acyclic_dag([[1], [2], [0]], 0)
+    && !is_acyclic_dag([[5]], 0)
+}
+
+/// Verifies `StaticConstMap` in-place overwrite, swap-remove, miss negative control, and `f64 -> f32` `-0.0`.
+local check_static_const_map_rc_and_swap_remove() -> bool {
+  it = interner_new();
+  m0 = static_const_map_empty();
+  m1 = static_const_map_set(m0, #int(10), #int(100), it) else #none -> m0;
+  m2 = static_const_map_set(m1, #int(20), #int(200), it) else #none -> m1;
+  m3 = static_const_map_set(m2, #int(30), #int(300), it) else #none -> m2;
+  m4 = static_const_map_set(m3, #int(20), #int(222), it) else #none -> m3;
+  m5 = static_const_map_remove(m4, #int(10), it);
+  match static_const_map_get(m4, #int(20), it) { #int(222) -> true, _ -> false }
+    && !static_const_map_contains(m5, #int(10), it)
+    && match static_const_map_get(m5, #int(30), it) { #int(300) -> true, _ -> false }
+    && match static_const_map_get(m5, #int(999), it) { #none -> true, _ -> false }
+    && f64_bits_to_f32_bits(canon_f64_to_bits(canon_f64_new(-0.0))) == TEST_F32_BITS[#negZero]
+}
+
+/// Runs all deep kernel/stage parity, Perceus-RC, and negative-control checks in one compilation pass.
+test_kernel_stage_deep_parity_all() -> bool {
+  check_f32_neg_abs_signed_zero_and_specials()
+    && check_shr_large_shift_and_i64_min_bit_budget()
+    && check_spec_const_eval_float_literals_and_negative_control()
+    && check_kernel_euclidean_divmod_exact_sum_and_dag_rc()
+    && check_static_const_map_rc_and_swap_remove()
+}

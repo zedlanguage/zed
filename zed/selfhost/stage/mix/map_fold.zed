@@ -175,7 +175,9 @@ static_const_map_set(
       StaticConstMap(entries: cmap.entries.push((key, val)), index: cmap.index.set(kh, idx))
     },
     idx -> {
-      ents = cmap.entries.set(idx, (key, val)) else #outOfBounds -> cmap.entries;
+      ents = if idx >= 0 && idx < cmap.entries.len {
+        cmap.entries.set(idx, (key, val)) else #outOfBounds -> []
+      } else { cmap.entries };
       StaticConstMap(entries: ents, index: cmap.index)
     },
   }
@@ -195,7 +197,9 @@ static_const_map_remove(cmap: StaticConstMap, key: ConstVal, interner: StringInt
         StaticConstMap(entries: ents2, index: idx2)
       } else {
         (ents1, last_pair) = cmap.entries.pop() else #empty -> (empty_ents, (#unit, #unit));
-        ents2 = ents1.set(idx, last_pair) else #outOfBounds -> ents1;
+        ents2 = if idx >= 0 && idx < ents1.len { ents1.set(idx, last_pair) else #outOfBounds -> [] } else {
+          ents1
+        };
         moved_kh = map_key_hex(last_pair[0], interner);
         StaticConstMap(entries: ents2, index: idx2.set(moved_kh, idx))
       }

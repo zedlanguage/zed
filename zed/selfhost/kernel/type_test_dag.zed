@@ -178,7 +178,7 @@ is_acyclic_dag(adj: [[int]], root: int) -> bool {
       if u < 0 || u >= n {
         ok' = false;
       } else if done {
-        color' = color.set(u, DFS_DONE) else #outOfBounds -> color;
+        color' = color.set(u, DFS_DONE) else #outOfBounds -> [];
         stk' = rest;
       } else {
         cu = color[u] else #outOfBounds -> DFS_UNVISITED;
@@ -187,7 +187,7 @@ is_acyclic_dag(adj: [[int]], root: int) -> bool {
         } else if cu == DFS_ON_STACK {
           ok' = false;
         } else {
-          c1 = color.set(u, DFS_ON_STACK) else #outOfBounds -> color;
+          c1: [int] = color.set(u, DFS_ON_STACK) else #outOfBounds -> [];
           color' = c1;
           kids = adj[u] else #outOfBounds -> empty_kids;
           s1 = rest.push((u, true));

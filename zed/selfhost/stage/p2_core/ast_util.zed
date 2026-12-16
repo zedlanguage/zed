@@ -23,6 +23,8 @@ import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 import syntax.ast.remap.{remap_child_exprs};
 
+import num.convert_cast.{parse_f64_str};
+
 import zir.bytes.{byte_list_to_str};
 
 /// Auto-total map of ASCII delimiter and prefix characters for literal parsing.
@@ -439,3 +441,27 @@ parse_int_sym(it: StringInterner, sym: SymId) -> int | #none = match interner_re
   #none -> #none,
   raw -> parse_int_lexeme_str(raw),
 };
+
+/// Parses a Zed float lexeme (stripping `_` separators and optional `f32`/`f64` suffix).
+parse_float_lexeme_str(raw: Utf8String) -> (f64, bool) | #none {
+  bs = loop i {
+    initial .out: [int] = [];
+    while i < raw.byte_len;
+    b = raw.byte_at(i) else #outOfBounds -> 0;
+    if b != AST_ASCII[#underscore] {
+      out' = out.push(b);
+    };
+  }.out;
+  match byte_list_to_str(bs) {
+    #badEncoding -> #none,
+    cleaned -> {
+      n = cleaned.byte_len;
+      (num_str, is_f32) = if n > 3 && cleaned.slice(n - 3, n) == "f32" {
+        (cleaned.slice(0, n - 3), true)
+      } else if n > 3 && cleaned.slice(n - 3, n) == "f64" { (cleaned.slice(0, n - 3), false) } else {
+        (cleaned, false)
+      };
+      match parse_f64_str(num_str) { #none -> #none, f -> (f, is_f32) }
+    },
+  }
+}

@@ -10,9 +10,15 @@ import kernel.error.{BuiltinAtoms};
 
 import kernel.term.{TermArena, term_get};
 
+import kernel.prim_cast.{f64_bits_to_f32_bits};
+
 import kernel.term_prim.{Prim};
 
 import kernel.value_types.{TermId, ValArena, ValId};
+
+import num.float.{canon_f64_new, canon_f64_to_bits};
+
+import num.float32.{canon_f32_from_bits};
 
 import num.int.{DEFAULT_POW_MAX_BITS, int_add, int_from_zed, int_mul, int_neg, int_one, int_zero};
 
@@ -41,22 +47,14 @@ import stage.eval_r1_kernel.{
   synthetic_builtin_atoms,
 };
 
-import stage.p2_core.ast_util.{parse_int_sym};
+import stage.p2_core.ast_util.{parse_float_lexeme_str, parse_int_sym};
 
 import stage.p2_core.limits.{StageLimits, stage_limits_default};
 
 /// Auto-total map of ASCII literal tokens and decimal radix for rational parsing.
 local EO_RAT = { #minus -> 45, #dot -> 46, #zero -> 48, #under -> 95, #sufR -> 114, #dec -> 10 };
 
-/// Estimates heap/word footprint of [val] in bytes in `O(1)` time for `StageLimits.mem_limit_bytes`.
-///
-/// Mirrors `crates/zed-stage/src/eval_ops.rs::const_val_mem_bytes`.
-///
-/// ## Params
-/// - [val]: Compile-time `ConstVal`.
-///
-/// ## Returns
-/// Deterministic byte estimate matching Rust `const_val_mem_bytes`.
+/// Estimates heap/word footprint of [val] in bytes in `O(1)` time (`const_val_mem_bytes`).
 const_val_mem_bytes(val: ConstVal) -> int = core_c.const_val_mem_bytes(val);
 
 /// Lexically scoped call and block environment frames tracking exact live value bytes per frame.
@@ -232,6 +230,18 @@ eval_prelude_const(name: Utf8String, args: [ConstVal]) -> #ok(ConstVal)
 parse_int_const(interner: StringInterner, sym: SymId) -> #ok(ConstVal) | #err(ResidualReason) {
   match parse_int_sym(interner, sym) { #none -> #err(#runtimeFailure), n -> #ok(#int(n)) }
 }
+
+/// Parses a float token [sym] via [interner] into `#f32` or `#f64`.
+parse_float_const(interner: StringInterner, sym: SymId) -> #ok(ConstVal)
+  | #err(ResidualReason) = match interner_resolve(interner, sym) {
+  #none -> #err(#runtimeFailure),
+  raw -> match parse_float_lexeme_str(raw) {
+    #none -> #err(#runtimeFailure),
+    (f, is_f32) -> if is_f32 then #ok(
+      #f32(canon_f32_from_bits(f64_bits_to_f32_bits(canon_f64_to_bits(canon_f64_new(f))))),
+    ) else #ok(#f64(canon_f64_new(f))),
+  },
+};
 
 /// Parses a Zed rational literal lexeme (`3r`, `-0.5r`, `1_000.25r`) into a canonical `Rat`.
 ///

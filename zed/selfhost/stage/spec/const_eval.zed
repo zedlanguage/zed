@@ -17,7 +17,7 @@ import syntax.ast.ids.{ExprId};
 
 import zir.ir_ops.{ConstVal};
 
-import stage.eval_ops.{const_val_mem_bytes, parse_int_const};
+import stage.eval_ops.{const_val_mem_bytes, parse_float_const, parse_int_const};
 
 import stage.eval_r1_kernel.{eval_binary_metered, eval_unary_metered, synthetic_builtin_atoms};
 
@@ -276,6 +276,10 @@ local enter_spec_expr(
   match arena_expr(ctx.ast, eid) {
     #bool(bv) -> #cont(work, vals.push(#bool(bv)), overlay, b),
     #int(sym) -> match parse_int_const(ctx.interner, sym) {
+      #err(_) -> #halt(#dynamic, b),
+      #ok(v) -> #cont(work, vals.push(v), overlay, b),
+    },
+    #float(sym) -> match parse_float_const(ctx.interner, sym) {
       #err(_) -> #halt(#dynamic, b),
       #ok(v) -> #cont(work, vals.push(v), overlay, b),
     },
