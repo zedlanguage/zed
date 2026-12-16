@@ -1,0 +1,248 @@
+//! Pure deterministic ELF64 + binary certificate fixture builders (`PortCaps = []`) used by CLI
+//! `--self-check`, differential parity tests, and linear PMU scaling benchmarks.
+
+import cert_codec.{encode_cert_bundle};
+
+import cert_format.{
+  CERT_FLAG_CRYPTOSAFE,
+  CERT_VERSION_1,
+  CertBundle,
+  CertHeader,
+  EdgeFactHint,
+  KERNEL_BIT_LEAN4LEAN,
+  KERNEL_BIT_LEAN_KERNEL,
+  KERNEL_BIT_NANODA,
+  KERNEL_BIT_NATIVE_DECIDE,
+  MOpStep,
+  PresburgerCert,
+  PresburgerRow,
+  RelSegment,
+  compute_slice_digest,
+};
+
+import cryptosafe_trace.{CT_OP_ADD, CT_OP_MOV, CT_OP_XOR};
+
+import elf_reader.{build_synthetic_elf64};
+
+import mop_check.{MOP_LOAD, MOP_NO_REG, MOP_SET_REG};
+
+/// Canonical synthetic `.text` machine code length for self-check fixtures.
+FIXTURE_TEXT_LEN = 16;
+
+/// Base byte value used when synthesizing deterministic `.text` fixtures.
+FIXTURE_TEXT_BASE_BYTE = 144;
+
+/// Stride applied per byte when synthesizing deterministic `.text` fixtures.
+FIXTURE_TEXT_BYTE_STRIDE = 7;
+
+/// Byte modulus (`256`) for synthetic fixture generation.
+FIXTURE_BYTE_MOD = 256;
+
+/// Cycle length of micro-op patterns generated in scaling fixtures.
+FIXTURE_MOP_CYCLE = 3;
+
+/// Canonical witness digest for synthetic relational segments.
+FIXTURE_SEG_DIGEST = 1001;
+
+/// Full 4-kernel attestation mask (`native_decide | lean_kernel | lean4lean | nanoda`).
+ALL_KERNELS_MASK = KERNEL_BIT_NATIVE_DECIDE
+  + KERNEL_BIT_LEAN_KERNEL
+  + KERNEL_BIT_LEAN4LEAN
+  + KERNEL_BIT_NANODA;
+
+/// Generates deterministic synthetic `.text` bytes of length [len].
+///
+/// ## Params
+/// - [len]: Desired byte count.
+/// - [idx]: Current byte index.
+/// - [acc]: Accumulated byte buffer.
+///
+/// ## Returns
+/// Deterministic byte array of length [len].
+make_text_bytes(len: int, idx: int, acc: [int]) -> [int] = if idx >= len { acc } else {
+  b = (FIXTURE_TEXT_BASE_BYTE + idx * FIXTURE_TEXT_BYTE_STRIDE) mod FIXTURE_BYTE_MOD;
+  make_text_bytes(len, idx + 1, acc ++ [b])
+};
+
+/// Builds [count] valid cutting-plane Presburger certificates for linear scaling fixtures.
+///
+/// ## Params
+/// - [count]: Number of certificates.
+/// - [idx]: Current index.
+/// - [acc]: Accumulated certificates.
+///
+/// ## Returns
+/// Array of [count] valid [PresburgerCert] values.
+make_presburger_list(count: int, idx: int, acc: [PresburgerCert]) -> [PresburgerCert] = if idx >= count {
+  acc
+} else {
+  cert = PresburgerCert(
+    rows: [
+      PresburgerRow(a0: 2, a1: 0, a2: 0, a3: 0, rhs: 7, lambda: 1),
+      PresburgerRow(a0: 0, a1: 2, a2: 0, a3: 0, rhs: 4, lambda: 1),
+    ],
+    target_a0: 1,
+    target_a1: 1,
+    target_a2: 0,
+    target_a3: 0,
+    target_rhs: 5,
+    divisor: 2,
+  );
+  make_presburger_list(count, idx + 1, acc ++ [cert])
+};
+
+/// Builds [count] valid `EdgeFactHint` records for linear scaling fixtures.
+///
+/// ## Params
+/// - [count]: Number of edge facts.
+/// - [idx]: Current index.
+/// - [acc]: Accumulated edge facts.
+///
+/// ## Returns
+/// Array of [count] valid [EdgeFactHint] values.
+make_edge_fact_list(count: int, idx: int, acc: [EdgeFactHint]) -> [EdgeFactHint] = if idx >= count {
+  acc
+} else {
+  ef = EdgeFactHint(pc: idx, reg: 1, lo: 0, hi: 64, modulus: 4, rem: 0);
+  make_edge_fact_list(count, idx + 1, acc ++ [ef])
+};
+
+/// Builds [count] valid `@cryptosafe`-clean `MOpStep` records for linear scaling fixtures.
+///
+/// ## Params
+/// - [count]: Number of micro-ops.
+/// - [idx]: Current index.
+/// - [acc]: Accumulated micro-ops.
+///
+/// ## Returns
+/// Array of [count] valid [MOpStep] values.
+make_mop_list(count: int, idx: int, acc: [MOpStep]) -> [MOpStep] = if idx >= count { acc } else {
+  slot = idx mod FIXTURE_MOP_CYCLE;
+  step = if idx == 0 {
+    MOpStep(
+      kind: MOP_SET_REG,
+      pc: 0,
+      dst: 1,
+      src1: 0,
+      src2: MOP_NO_REG,
+      imm: 0,
+      op_code: CT_OP_MOV,
+      read_mask: 1,
+      write_mask: 2,
+      secret_init_mask: 2,
+    )
+  } else if slot == 1 {
+    MOpStep(
+      kind: MOP_SET_REG,
+      pc: idx,
+      dst: 2,
+      src1: 1,
+      src2: 0,
+      imm: 0,
+      op_code: CT_OP_XOR,
+      read_mask: 3,
+      write_mask: 4,
+      secret_init_mask: 0,
+    )
+  } else if slot == 2 {
+    MOpStep(
+      kind: MOP_LOAD,
+      pc: idx,
+      dst: 3,
+      src1: 0,
+      src2: MOP_NO_REG,
+      imm: 8,
+      op_code: CT_OP_MOV,
+      read_mask: 1,
+      write_mask: 8,
+      secret_init_mask: 0,
+    )
+  } else {
+    MOpStep(
+      kind: MOP_SET_REG,
+      pc: idx,
+      dst: 4,
+      src1: 2,
+      src2: 3,
+      imm: 0,
+      op_code: CT_OP_ADD,
+      read_mask: 12,
+      write_mask: 16,
+      secret_init_mask: 0,
+    )
+  };
+  make_mop_list(count, idx + 1, acc ++ [step])
+};
+
+/// Builds a canonical valid [CertBundle] matched to [text_bytes] for [isa] at scale [n_scale].
+///
+/// ## Params
+/// - [text_bytes]: Raw `.text` bytes to bind via integrity digest.
+/// - [isa]: Target ISA discriminant (`ISA_X86_64`, `ISA_AARCH64`, or `ISA_RISCV64`).
+/// - [n_scale]: Number of Presburger certs, edge facts, and micro-ops (`>= 1`).
+///
+/// ## Returns
+/// Valid [CertBundle] ready for encoding or direct verification.
+build_canonical_bundle(text_bytes: [int], isa: int, n_scale: int) -> CertBundle {
+  n = if n_scale < 1 then 1 else n_scale;
+  digest = compute_slice_digest(text_bytes, 0, text_bytes.len);
+  p_certs = make_presburger_list(n, 0, []);
+  e_facts = make_edge_fact_list(n, 0, []);
+  mops = make_mop_list(n, 0, []);
+  segs = [
+    RelSegment(
+      seg_id: 0,
+      entry_pc: 0,
+      exit_pc: n,
+      live_in_mask: 3,
+      live_out_mask: 28,
+      src_digest: FIXTURE_SEG_DIGEST,
+      dst_digest: FIXTURE_SEG_DIGEST,
+      meets_flag: 1,
+    ),
+  ];
+  hdr = CertHeader(
+    version: CERT_VERSION_1,
+    isa:,
+    flags: CERT_FLAG_CRYPTOSAFE,
+    text_digest: digest,
+    text_len: text_bytes.len,
+    presburger_count: p_certs.len,
+    edge_fact_count: e_facts.len,
+    mop_count: mops.len,
+    rel_seg_count: segs.len,
+    kernel_mask: ALL_KERNELS_MASK,
+  );
+  CertBundle(header: hdr, presburger: p_certs, edge_facts: e_facts, mops:, rel_segments: segs)
+}
+
+/// Builds a complete self-contained synthetic ELF64 binary with an embedded `.zed.cert` section.
+///
+/// ## Params
+/// - [isa]: Target ISA discriminant.
+/// - [n_scale]: Number of certificate items (`>= 1`).
+///
+/// ## Returns
+/// Valid ELF64 byte buffer passing all verification stages.
+build_canonical_elf(isa: int, n_scale: int) -> [int] {
+  text = make_text_bytes(FIXTURE_TEXT_LEN, 0, []);
+  bundle = build_canonical_bundle(text, isa, n_scale);
+  cert_bytes = encode_cert_bundle(bundle);
+  build_synthetic_elf64(text, cert_bytes)
+}
+
+/// Returns a copy of [data] with a single bit flipped (`xor 1`) at byte offset [pos].
+///
+/// ## Params
+/// - [data]: Original byte array.
+/// - [pos]: Target byte index to flip.
+/// - [idx]: Current traversal index.
+/// - [acc]: Accumulated output bytes.
+///
+/// ## Returns
+/// Tampered byte array differing from [data] in exactly one bit at [pos].
+flip_single_bit(data: [int], pos: int, idx: int, acc: [int]) -> [int] = if idx >= data.len { acc } else {
+  b = data[idx] else #outOfBounds -> 0;
+  out_b = if idx == pos { if b mod 2 == 0 then b + 1 else b - 1 } else { b };
+  flip_single_bit(data, pos, idx + 1, acc ++ [out_b])
+};

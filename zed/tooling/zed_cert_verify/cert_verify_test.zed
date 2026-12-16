@@ -1,0 +1,249 @@
+//! Pure-Zed ELF64, certificate codec, multi-kernel attestation, cutting-plane Presburger, and `EdgeFact`
+//! verification test suite (`PortCaps = []`) for `zed_cert_verify`.
+
+import cert_codec.{decode_cert_bundle, encode_cert_bundle};
+
+import cert_fixtures.{
+  ALL_KERNELS_MASK,
+  FIXTURE_TEXT_LEN,
+  build_canonical_bundle,
+  build_canonical_elf,
+  flip_single_bit,
+  make_text_bytes,
+};
+
+import cert_format.{
+  CERT_FLAG_CRYPTOSAFE,
+  CERT_VERSION_1,
+  CertBundle,
+  CertHeader,
+  EdgeFactHint,
+  ISA_AARCH64,
+  ISA_RISCV64,
+  ISA_X86_64,
+  KERNEL_BIT_LEAN_KERNEL,
+  KERNEL_BIT_NANODA,
+  KERNEL_BIT_NATIVE_DECIDE,
+  PresburgerCert,
+  PresburgerRow,
+};
+
+import elf_reader.{build_synthetic_elf64, parse_elf64};
+
+import presburger_check.{verify_edge_fact, verify_presburger_cert};
+
+import verify_core.{VerifyOptions, format_report, verify_binary_and_cert};
+
+/// Byte offset inside synthetic ELF64 `.text` used for single-bit-flip tamper tests.
+TEXT_FLIP_OFF = 65;
+
+/// Default scale used in end-to-end certificate verification tests.
+TEST_SCALE = 4;
+
+/// Verifies valid embedded `.zed.cert` binaries across x86-64, AArch64, and RISC-V.
+///
+/// ## Returns
+/// `true` iff all 3 target ISAs verify with full 4-kernel attestation and strict `@cryptosafe`.
+test_valid_embedded_all_isas() -> bool {
+  opts = VerifyOptions(strict_cryptosafe: true, require_kernels: ALL_KERNELS_MASK);
+  r1 = verify_binary_and_cert(build_canonical_elf(ISA_X86_64, TEST_SCALE), [], false, opts);
+  r2 = verify_binary_and_cert(build_canonical_elf(ISA_AARCH64, TEST_SCALE), [], false, opts);
+  r3 = verify_binary_and_cert(build_canonical_elf(ISA_RISCV64, TEST_SCALE), [], false, opts);
+  r1.ok
+    && r1.status_code == "ok"
+    && r1.isa_name == "x86_64"
+    && r2.ok
+    && r2.isa_name == "aarch64"
+    && r3.ok
+    && r3.isa_name == "riscv64"
+}
+
+/// Verifies sidecar certificate verification when the ELF binary has no embedded `.zed.cert`.
+///
+/// ## Returns
+/// `true` iff missing embedded cert fails closed and explicit sidecar cert succeeds.
+test_sidecar_cert_and_missing_cert() -> bool {
+  text = make_text_bytes(FIXTURE_TEXT_LEN, 0, []);
+  elf_no_cert = build_synthetic_elf64(text, []);
+  bundle = build_canonical_bundle(text, ISA_X86_64, TEST_SCALE);
+  cert_bytes = encode_cert_bundle(bundle);
+  opts = VerifyOptions(strict_cryptosafe: true, require_kernels: ALL_KERNELS_MASK);
+  r_miss = verify_binary_and_cert(elf_no_cert, [], false, opts);
+  r_side = verify_binary_and_cert(elf_no_cert, cert_bytes, true, opts);
+  !r_miss.ok && r_miss.status_code == "missing_certificate" && r_side.ok && r_side.status_code == "ok"
+}
+
+/// Verifies fail-closed rejection on ELF64 truncation, bad magic, bad header, and 1-bit `.text` tamper.
+///
+/// ## Returns
+/// `true` iff every ELF corruption and single-bit-flip vector is rejected fail-closed.
+test_elf_fail_closed_and_bit_flip() -> bool {
+  opts = VerifyOptions(strict_cryptosafe: true, require_kernels: 0);
+  valid_elf = build_canonical_elf(ISA_X86_64, TEST_SCALE);
+  r_trunc = verify_binary_and_cert([127, 69, 76, 70], [], false, opts);
+  bad_magic_elf = flip_single_bit(valid_elf, 0, 0, []);
+  r_magic = verify_binary_and_cert(bad_magic_elf, [], false, opts);
+  bad_class_elf = flip_single_bit(valid_elf, 4, 0, []);
+  r_hdr = verify_binary_and_cert(bad_class_elf, [], false, opts);
+  tampered_text = flip_single_bit(valid_elf, TEXT_FLIP_OFF, 0, []);
+  r_flip = verify_binary_and_cert(tampered_text, [], false, opts);
+  !r_trunc.ok
+    && r_trunc.status_code == "elf_truncated"
+    && !r_magic.ok
+    && r_magic.status_code == "elf_bad_magic"
+    && !r_hdr.ok
+    && r_hdr.status_code == "elf_bad_header"
+    && !r_flip.ok
+    && r_flip.status_code == "text_digest_mismatch"
+}
+
+/// Verifies fail-closed certificate codec checks: bad magic, bad version, trailing bytes, and missing kernel
+/// attestation bits.
+///
+/// ## Returns
+/// `true` iff every certificate wire-format and attestation tamper is rejected.
+test_cert_wire_and_kernel_attestation() -> bool {
+  text = make_text_bytes(FIXTURE_TEXT_LEN, 0, []);
+  elf_no_cert = build_synthetic_elf64(text, []);
+  bundle = build_canonical_bundle(text, ISA_AARCH64, 2);
+  cert = encode_cert_bundle(bundle);
+  bad_magic = flip_single_bit(cert, 0, 0, []);
+  bad_ver = flip_single_bit(cert, 5, 0, []);
+  trailing = cert.push(0);
+  opts = VerifyOptions(strict_cryptosafe: false, require_kernels: 0);
+  r_magic = verify_binary_and_cert(elf_no_cert, bad_magic, true, opts);
+  r_ver = verify_binary_and_cert(elf_no_cert, bad_ver, true, opts);
+  r_trail = verify_binary_and_cert(elf_no_cert, trailing, true, opts);
+  partial_hdr = CertHeader(
+    version: CERT_VERSION_1,
+    isa: ISA_AARCH64,
+    flags: CERT_FLAG_CRYPTOSAFE,
+    text_digest: bundle.header.text_digest,
+    text_len: bundle.header.text_len,
+    presburger_count: bundle.presburger.len,
+    edge_fact_count: bundle.edge_facts.len,
+    mop_count: bundle.mops.len,
+    rel_seg_count: bundle.rel_segments.len,
+    kernel_mask: KERNEL_BIT_NATIVE_DECIDE + KERNEL_BIT_LEAN_KERNEL,
+  );
+  partial_cert = encode_cert_bundle(
+    CertBundle(
+      header: partial_hdr,
+      presburger: bundle.presburger,
+      edge_facts: bundle.edge_facts,
+      mops: bundle.mops,
+      rel_segments: bundle.rel_segments,
+    ),
+  );
+  opts_nanoda = VerifyOptions(strict_cryptosafe: false, require_kernels: KERNEL_BIT_NANODA);
+  r_kern = verify_binary_and_cert(elf_no_cert, partial_cert, true, opts_nanoda);
+  !r_magic.ok
+    && r_magic.status_code == "cert_bad_magic"
+    && !r_ver.ok
+    && r_ver.status_code == "cert_bad_version"
+    && !r_trail.ok
+    && r_trail.status_code == "cert_trailing_bytes"
+    && !r_kern.ok
+    && r_kern.status_code == "kernel_attestation_missing"
+}
+
+/// Verifies cutting-plane Presburger Farkas / Chvatal-Gomory checks and fail-closed rejections.
+///
+/// ## Returns
+/// `true` iff valid CG cut passes and negative multiplier, bad divisor, overflow, and mismatch fail.
+test_presburger_cutting_plane_checks() -> bool {
+  valid = PresburgerCert(
+    rows: [
+      PresburgerRow(a0: 2, a1: 0, a2: 0, a3: 0, rhs: 7, lambda: 1),
+      PresburgerRow(a0: 0, a1: 2, a2: 0, a3: 0, rhs: 4, lambda: 1),
+    ],
+    target_a0: 1,
+    target_a1: 1,
+    target_a2: 0,
+    target_a3: 0,
+    target_rhs: 5,
+    divisor: 2,
+  );
+  neg_mult = PresburgerCert(
+    rows: [PresburgerRow(a0: 1, a1: 0, a2: 0, a3: 0, rhs: 2, lambda: -1)],
+    target_a0: -1,
+    target_a1: 0,
+    target_a2: 0,
+    target_a3: 0,
+    target_rhs: -2,
+    divisor: 1,
+  );
+  bad_div = PresburgerCert(
+    rows: [PresburgerRow(a0: 1, a1: 0, a2: 0, a3: 0, rhs: 2, lambda: 1)],
+    target_a0: 1,
+    target_a1: 0,
+    target_a2: 0,
+    target_a3: 0,
+    target_rhs: 2,
+    divisor: 0,
+  );
+  overflow = PresburgerCert(
+    rows: [PresburgerRow(a0: 2000000, a1: 0, a2: 0, a3: 0, rhs: 1, lambda: 1)],
+    target_a0: 1,
+    target_a1: 0,
+    target_a2: 0,
+    target_a3: 0,
+    target_rhs: 1,
+    divisor: 1,
+  );
+  mismatch = PresburgerCert(
+    rows: [PresburgerRow(a0: 2, a1: 0, a2: 0, a3: 0, rhs: 7, lambda: 1)],
+    target_a0: 1,
+    target_a1: 0,
+    target_a2: 0,
+    target_a3: 0,
+    target_rhs: 2,
+    divisor: 2,
+  );
+  verify_presburger_cert(valid) == #ok
+    && verify_presburger_cert(neg_mult) == #negativeMultiplier
+    && verify_presburger_cert(bad_div) == #invalidDivisor
+    && verify_presburger_cert(overflow) == #coeffOverflow
+    && verify_presburger_cert(mismatch) == #residualMismatch
+}
+
+/// Verifies `EdgeFactHint` interval + congruence checks and fail-closed rejections.
+///
+/// ## Returns
+/// `true` iff valid edge facts pass and bad PC, inverted interval, bad modulus, and empty set fail.
+test_edge_fact_checks() -> bool {
+  ok_ef = EdgeFactHint(pc: 2, reg: 3, lo: 4, hi: 12, modulus: 4, rem: 0);
+  bad_pc = EdgeFactHint(pc: 10, reg: 1, lo: 0, hi: 4, modulus: 1, rem: 0);
+  bad_iv = EdgeFactHint(pc: 0, reg: 1, lo: 8, hi: 4, modulus: 1, rem: 0);
+  bad_mod = EdgeFactHint(pc: 0, reg: 1, lo: 0, hi: 8, modulus: 0, rem: 0);
+  empty_hit = EdgeFactHint(pc: 0, reg: 1, lo: 1, hi: 3, modulus: 4, rem: 0);
+  verify_edge_fact(ok_ef, 8) == #ok
+    && verify_edge_fact(bad_pc, 8) == #invalidEdgePc
+    && verify_edge_fact(bad_iv, 8) == #invalidInterval
+    && verify_edge_fact(bad_mod, 8) == #invalidCongruence
+    && verify_edge_fact(empty_hit, 8) == #emptyIntersection
+}
+
+/// Verifies certificate binary encode/decode round-trip and JSON/text report formatting.
+///
+/// ## Returns
+/// `true` iff round-trip decode matches and formatted reports are non-empty.
+test_codec_roundtrip_and_report_format() -> bool {
+  text = make_text_bytes(FIXTURE_TEXT_LEN, 0, []);
+  b0 = build_canonical_bundle(text, ISA_RISCV64, TEST_SCALE);
+  raw = encode_cert_bundle(b0);
+  dec_ok = match decode_cert_bundle(raw, 0, raw.len) {
+    #ok(b1) -> b1.header.isa == ISA_RISCV64 && b1.presburger.len == TEST_SCALE && b1.mops.len == TEST_SCALE,
+    _ -> false,
+  };
+  elf = build_canonical_elf(ISA_RISCV64, TEST_SCALE);
+  elf_ok = match parse_elf64(elf) {
+    #ok(info) -> info.text_len == FIXTURE_TEXT_LEN && info.has_cert_sec,
+    _ -> false,
+  };
+  opts = VerifyOptions(strict_cryptosafe: true, require_kernels: ALL_KERNELS_MASK);
+  rep = verify_binary_and_cert(elf, [], false, opts);
+  j = format_report(rep, true);
+  t = format_report(rep, false);
+  dec_ok && elf_ok && j != "" && t != ""
+}

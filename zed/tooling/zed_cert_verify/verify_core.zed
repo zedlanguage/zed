@@ -1,0 +1,492 @@
+//! Pure end-to-end binary certificate verification orchestrator (`PortCaps = []`).
+//!
+//! Combines ELF64 section extraction, binary certificate decoding, `.text` integrity digest checking,
+//! multi-kernel attestation checking, cutting-plane Presburger and `EdgeFact` replay, ISA-generic `MOp` +
+//! `RelSegment` verification, and `@cryptosafe` trace checking.
+
+import cert_codec.{decode_cert_bundle};
+
+import cert_format.{
+  CERT_FLAG_CRYPTOSAFE,
+  CertBundle,
+  ISA_AARCH64,
+  ISA_RISCV64,
+  ISA_X86_64,
+  compute_slice_digest,
+};
+
+import cryptosafe_trace.{verify_cryptosafe_trace};
+
+import elf_reader.{ElfImageInfo, parse_elf64};
+
+import mop_check.{verify_all_mops, verify_rel_segments};
+
+import presburger_check.{verify_all_edge_facts, verify_all_presburger};
+
+/// Decimal base used for pure integer-to-string formatting.
+DEC_RADIX = 10;
+
+/// Verification policy flags passed from the CLI or test harness.
+///
+/// ## Fields
+/// - [strict_cryptosafe]: Require `@cryptosafe` trace verification even if header flag is `0`.
+/// - [require_kernels]: Bitmask of proof kernels that must appear in `CertHeader.kernel_mask`.
+struct VerifyOptions { strict_cryptosafe: bool, require_kernels: int }
+
+/// Structured outcome of a full binary certificate verification run.
+///
+/// ## Fields
+/// - [ok]: `true` iff every verification stage succeeded.
+/// - [status_code]: Machine-readable `"ok"` or fail-closed error reason identifier.
+/// - [isa_name]: Target ISA name (`"x86_64"`, `"aarch64"`, `"riscv64"`, or `"unknown"`).
+/// - [text_len]: Verified `.text` section length in bytes (`0` on early ELF failure).
+/// - [text_digest]: Computed `.text` integrity digest (`0` on early ELF failure).
+/// - [presburger_count]: Number of cutting-plane Presburger certificates verified.
+/// - [edge_fact_count]: Number of `EdgeFactHint` records verified.
+/// - [mop_count]: Number of `MOpStep` records verified.
+/// - [rel_seg_count]: Number of `RelSegment` records verified.
+/// - [kernel_mask]: Kernel attestation bitmask from the certificate header.
+struct VerifyReport {
+  ok: bool,
+  status_code: Utf8String,
+  isa_name: Utf8String,
+  text_len: int,
+  text_digest: int,
+  presburger_count: int,
+  edge_fact_count: int,
+  mop_count: int,
+  rel_seg_count: int,
+  kernel_mask: int,
+}
+
+/// Converts a single decimal digit `0..9` into a one-character UTF-8 string.
+///
+/// ## Params
+/// - [d]: Digit value in `0..9`.
+///
+/// ## Returns
+/// Single-digit decimal string.
+local digit_str(d: int) -> Utf8String = match d {
+  0 -> "0",
+  1 -> "1",
+  2 -> "2",
+  3 -> "3",
+  4 -> "4",
+  5 -> "5",
+  6 -> "6",
+  7 -> "7",
+  8 -> "8",
+  _ -> "9",
+};
+
+/// Tail-recursively formats a positive integer [n] into decimal digits.
+///
+/// ## Params
+/// - [n]: Non-negative remaining value.
+/// - [acc]: Accumulated suffix string.
+///
+/// ## Returns
+/// Decimal string representation.
+local int_to_str_pos(n: int, acc: Utf8String) -> Utf8String = if n <= 0 { acc } else {
+  d = n mod DEC_RADIX;
+  q = n div DEC_RADIX;
+  int_to_str_pos(q, digit_str(d) ++ acc)
+};
+
+/// Converts a signed 64-bit integer [n] to its canonical decimal UTF-8 string.
+///
+/// ## Params
+/// - [n]: Integer to format.
+///
+/// ## Returns
+/// Decimal UTF-8 string.
+int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else if n < 0 { "-" ++ int_to_str_pos(0 - n, "") } else {
+  int_to_str_pos(n, "")
+};
+
+/// Converts a numeric ISA tag into its canonical string identifier.
+///
+/// ## Params
+/// - [isa]: Numeric ISA tag (`ISA_X86_64`, `ISA_AARCH64`, or `ISA_RISCV64`).
+///
+/// ## Returns
+/// Canonical ISA name string.
+isa_to_name(isa: int) -> Utf8String = if isa == ISA_X86_64 { "x86_64" } else if isa == ISA_AARCH64 {
+  "aarch64"
+} else if isa == ISA_RISCV64 { "riscv64" } else { "unknown" };
+
+/// Checks whether bitmask [have] contains every bit set in [req].
+///
+/// ## Params
+/// - [have]: Available bitmask.
+/// - [req]: Required bitmask.
+///
+/// ## Returns
+/// `true` iff all bits set in [req] are also set in [have].
+local has_all_bits(have: int, req: int) -> bool = if req <= 0 { true } else if have < 0 { false } else {
+  req_bit = req mod 2;
+  have_bit = have mod 2;
+  if req_bit == 1 && have_bit == 0 { false } else { has_all_bits(have div 2, req div 2) }
+};
+
+/// Constructs a failed [VerifyReport] carrying [code] and optional parsed metadata.
+///
+/// ## Params
+/// - [code]: Fail-closed status code string.
+/// - [isa]: ISA tag (or `0` if unavailable).
+/// - [text_len]: `.text` length (or `0`).
+/// - [text_digest]: `.text` digest (or `0`).
+/// - [kernel_mask]: Kernel bitmask (or `0`).
+///
+/// ## Returns
+/// Failed [VerifyReport] with `ok = false`.
+local fail_report(
+  code: Utf8String,
+  isa: int,
+  text_len: int,
+  text_digest: int,
+  kernel_mask: int,
+) -> VerifyReport = VerifyReport(
+  ok: false,
+  status_code: code,
+  isa_name: isa_to_name(isa),
+  text_len:,
+  text_digest:,
+  presburger_count: 0,
+  edge_fact_count: 0,
+  mop_count: 0,
+  rel_seg_count: 0,
+  kernel_mask:,
+);
+
+/// Builds a successful [VerifyReport] from validated ELF and certificate metadata.
+///
+/// ## Params
+/// - [elf_info]: Validated ELF64 image metadata.
+/// - [text_digest]: Computed integrity digest of `.text`.
+/// - [bundle]: Verified certificate bundle.
+///
+/// ## Returns
+/// Verified [VerifyReport] with `ok = true`.
+local ok_report(elf_info: ElfImageInfo, text_digest: int, bundle: CertBundle) -> VerifyReport = VerifyReport(
+  ok: true,
+  status_code: "ok",
+  isa_name: isa_to_name(bundle.header.isa),
+  text_len: elf_info.text_len,
+  text_digest:,
+  presburger_count: bundle.presburger.len,
+  edge_fact_count: bundle.edge_facts.len,
+  mop_count: bundle.mops.len,
+  rel_seg_count: bundle.rel_segments.len,
+  kernel_mask: bundle.header.kernel_mask,
+);
+
+/// Runs relational segment and `@cryptosafe` trace checks on [bundle].
+///
+/// ## Params
+/// - [elf_info]: Validated ELF64 image metadata.
+/// - [text_digest]: Computed integrity digest of `.text`.
+/// - [bundle]: Decoded certificate bundle.
+/// - [opts]: Verification policy options.
+///
+/// ## Returns
+/// Structured [VerifyReport].
+local verify_bundle_rel_and_ct(
+  elf_info: ElfImageInfo,
+  text_digest: int,
+  bundle: CertBundle,
+  opts: VerifyOptions,
+) -> VerifyReport {
+  hdr = bundle.header;
+  match verify_rel_segments(bundle.rel_segments, bundle.mops.len, 0, 0) {
+    #badRelSegmentRange -> fail_report(
+      "rel_bad_segment_range",
+      hdr.isa,
+      elf_info.text_len,
+      text_digest,
+      hdr.kernel_mask,
+    ),
+    #relSegmentOverlap -> fail_report(
+      "rel_segment_overlap",
+      hdr.isa,
+      elf_info.text_len,
+      text_digest,
+      hdr.kernel_mask,
+    ),
+    #relMeetsFailed -> fail_report(
+      "rel_meets_failed",
+      hdr.isa,
+      elf_info.text_len,
+      text_digest,
+      hdr.kernel_mask,
+    ),
+    #relBadDigest -> fail_report("rel_bad_digest", hdr.isa, elf_info.text_len, text_digest, hdr.kernel_mask),
+    #ok -> {
+      need_ct = opts.strict_cryptosafe || has_all_bits(hdr.flags, CERT_FLAG_CRYPTOSAFE);
+      if need_ct {
+        match verify_cryptosafe_trace(hdr.isa, bundle.mops) {
+          #nonConstantTimeOp -> fail_report(
+            "cryptosafe_non_ct_op",
+            hdr.isa,
+            elf_info.text_len,
+            text_digest,
+            hdr.kernel_mask,
+          ),
+          #secretBranch -> fail_report(
+            "cryptosafe_secret_branch",
+            hdr.isa,
+            elf_info.text_len,
+            text_digest,
+            hdr.kernel_mask,
+          ),
+          #secretMemoryAddress -> fail_report(
+            "cryptosafe_secret_mem_addr",
+            hdr.isa,
+            elf_info.text_len,
+            text_digest,
+            hdr.kernel_mask,
+          ),
+          #secretSyscall -> fail_report(
+            "cryptosafe_secret_syscall",
+            hdr.isa,
+            elf_info.text_len,
+            text_digest,
+            hdr.kernel_mask,
+          ),
+          #ok -> ok_report(elf_info, text_digest, bundle),
+        }
+      } else { ok_report(elf_info, text_digest, bundle) }
+    },
+  }
+}
+
+/// Runs `EdgeFact`, `MOp`, `RelSegment`, and optional `@cryptosafe` checks on [bundle].
+///
+/// ## Params
+/// - [elf_info]: Validated ELF64 image metadata.
+/// - [text_digest]: Computed integrity digest of `.text`.
+/// - [bundle]: Decoded certificate bundle.
+/// - [opts]: Verification policy options.
+///
+/// ## Returns
+/// Structured [VerifyReport].
+local verify_bundle_tail(
+  elf_info: ElfImageInfo,
+  text_digest: int,
+  bundle: CertBundle,
+  opts: VerifyOptions,
+) -> VerifyReport {
+  hdr = bundle.header;
+  match verify_all_edge_facts(bundle.edge_facts, bundle.mops.len, 0) {
+    #invalidEdgePc -> fail_report(
+      "edge_fact_invalid_pc",
+      hdr.isa,
+      elf_info.text_len,
+      text_digest,
+      hdr.kernel_mask,
+    ),
+    #invalidInterval -> fail_report(
+      "edge_fact_invalid_interval",
+      hdr.isa,
+      elf_info.text_len,
+      text_digest,
+      hdr.kernel_mask,
+    ),
+    #invalidCongruence -> fail_report(
+      "edge_fact_invalid_congruence",
+      hdr.isa,
+      elf_info.text_len,
+      text_digest,
+      hdr.kernel_mask,
+    ),
+    #emptyIntersection -> fail_report(
+      "edge_fact_empty_intersection",
+      hdr.isa,
+      elf_info.text_len,
+      text_digest,
+      hdr.kernel_mask,
+    ),
+    #ok -> match verify_all_mops(bundle.mops, 0) {
+      #badMopKind -> fail_report("mop_bad_kind", hdr.isa, elf_info.text_len, text_digest, hdr.kernel_mask),
+      #badMopPc -> fail_report("mop_bad_pc", hdr.isa, elf_info.text_len, text_digest, hdr.kernel_mask),
+      #badMopReg -> fail_report("mop_bad_reg", hdr.isa, elf_info.text_len, text_digest, hdr.kernel_mask),
+      #badBranchTarget -> fail_report(
+        "mop_bad_branch_target",
+        hdr.isa,
+        elf_info.text_len,
+        text_digest,
+        hdr.kernel_mask,
+      ),
+      #badMemOffset -> fail_report(
+        "mop_bad_mem_offset",
+        hdr.isa,
+        elf_info.text_len,
+        text_digest,
+        hdr.kernel_mask,
+      ),
+      #badOpaqueFootprint -> fail_report(
+        "mop_bad_opaque_footprint",
+        hdr.isa,
+        elf_info.text_len,
+        text_digest,
+        hdr.kernel_mask,
+      ),
+      #ok -> verify_bundle_rel_and_ct(elf_info, text_digest, bundle, opts),
+    },
+  }
+}
+
+/// Verifies a decoded [CertBundle] against extracted ELF `.text` metadata and policy [opts].
+///
+/// ## Params
+/// - [elf_info]: Validated ELF64 image metadata.
+/// - [text_digest]: Computed integrity digest of the ELF `.text` section.
+/// - [bundle]: Decoded certificate bundle.
+/// - [opts]: Verification policy options.
+///
+/// ## Returns
+/// Structured [VerifyReport] with `ok = true` only when all checks pass.
+verify_decoded_bundle(
+  elf_info: ElfImageInfo,
+  text_digest: int,
+  bundle: CertBundle,
+  opts: VerifyOptions,
+) -> VerifyReport {
+  hdr = bundle.header;
+  if elf_info.text_len != hdr.text_len || text_digest != hdr.text_digest {
+    fail_report("text_digest_mismatch", hdr.isa, elf_info.text_len, text_digest, hdr.kernel_mask)
+  } else if !has_all_bits(hdr.kernel_mask, opts.require_kernels) {
+    fail_report("kernel_attestation_missing", hdr.isa, elf_info.text_len, text_digest, hdr.kernel_mask)
+  } else {
+    match verify_all_presburger(bundle.presburger, 0) {
+      #invalidDivisor -> fail_report(
+        "presburger_invalid_divisor",
+        hdr.isa,
+        elf_info.text_len,
+        text_digest,
+        hdr.kernel_mask,
+      ),
+      #negativeMultiplier -> fail_report(
+        "presburger_negative_multiplier",
+        hdr.isa,
+        elf_info.text_len,
+        text_digest,
+        hdr.kernel_mask,
+      ),
+      #coeffOverflow -> fail_report(
+        "presburger_coeff_overflow",
+        hdr.isa,
+        elf_info.text_len,
+        text_digest,
+        hdr.kernel_mask,
+      ),
+      #residualMismatch -> fail_report(
+        "presburger_residual_mismatch",
+        hdr.isa,
+        elf_info.text_len,
+        text_digest,
+        hdr.kernel_mask,
+      ),
+      #ok -> verify_bundle_tail(elf_info, text_digest, bundle, opts),
+    }
+  }
+}
+
+/// Verifies an ELF64 binary [elf_bytes] against either an embedded `.zed.cert` section or an explicit sidecar
+/// certificate [sidecar_cert].
+///
+/// ## Params
+/// - [elf_bytes]: Raw ELF64 file bytes.
+/// - [sidecar_cert]: Optional sidecar certificate bytes (used when [has_sidecar] is `true`).
+/// - [has_sidecar]: `true` when [sidecar_cert] overrides any embedded `.zed.cert` section.
+/// - [opts]: Verification policy options.
+///
+/// ## Returns
+/// Structured [VerifyReport] describing pass or exact fail-closed rejection reason.
+verify_binary_and_cert(
+  elf_bytes: [int],
+  sidecar_cert: [int],
+  has_sidecar: bool,
+  opts: VerifyOptions,
+) -> VerifyReport = match parse_elf64(elf_bytes) {
+  #elfTruncated -> fail_report("elf_truncated", 0, 0, 0, 0),
+  #elfBadMagic -> fail_report("elf_bad_magic", 0, 0, 0, 0),
+  #elfBadHeader -> fail_report("elf_bad_header", 0, 0, 0, 0),
+  #elfSectionOob -> fail_report("elf_section_oob", 0, 0, 0, 0),
+  #elfBadAlign -> fail_report("elf_bad_align", 0, 0, 0, 0),
+  #elfSectionOverlap -> fail_report("elf_section_overlap", 0, 0, 0, 0),
+  #elfMissingText -> fail_report("elf_missing_text", 0, 0, 0, 0),
+  #ok(elf_info) -> {
+    text_digest = compute_slice_digest(elf_bytes, elf_info.text_off, elf_info.text_len);
+    if !has_sidecar && !elf_info.has_cert_sec {
+      fail_report("missing_certificate", 0, elf_info.text_len, text_digest, 0)
+    } else {
+      cert_res = if has_sidecar { decode_cert_bundle(sidecar_cert, 0, sidecar_cert.len) } else {
+        decode_cert_bundle(elf_bytes, elf_info.cert_off, elf_info.cert_len)
+      };
+      match cert_res {
+        #certTruncated -> fail_report("cert_truncated", 0, elf_info.text_len, text_digest, 0),
+        #certBadMagic -> fail_report("cert_bad_magic", 0, elf_info.text_len, text_digest, 0),
+        #certBadVersion -> fail_report("cert_bad_version", 0, elf_info.text_len, text_digest, 0),
+        #certBadIsa -> fail_report("cert_bad_isa", 0, elf_info.text_len, text_digest, 0),
+        #certTrailingBytes -> fail_report("cert_trailing_bytes", 0, elf_info.text_len, text_digest, 0),
+        #ok(bundle) -> verify_decoded_bundle(elf_info, text_digest, bundle, opts),
+      }
+    }
+  },
+};
+
+/// Formats a [VerifyReport] as either compact JSON (`as_json = true`) or structured text.
+///
+/// ## Params
+/// - [r]: Verification report.
+/// - [as_json]: Emit JSON when `true`, otherwise single-line key=value text.
+///
+/// ## Returns
+/// Formatted report string (with trailing newline).
+format_report(r: VerifyReport, as_json: bool) -> Utf8String {
+  ok_s = if r.ok then "true" else "false";
+  if as_json {
+    "{\"ok\":"
+      ++ ok_s
+      ++ ",\"status\":\""
+      ++ r.status_code
+      ++ "\",\"isa\":\""
+      ++ r.isa_name
+      ++ "\",\"text_len\":"
+      ++ int_to_str(r.text_len)
+      ++ ",\"text_digest\":"
+      ++ int_to_str(r.text_digest)
+      ++ ",\"presburger\":"
+      ++ int_to_str(r.presburger_count)
+      ++ ",\"edge_facts\":"
+      ++ int_to_str(r.edge_fact_count)
+      ++ ",\"mops\":"
+      ++ int_to_str(r.mop_count)
+      ++ ",\"rel_segments\":"
+      ++ int_to_str(r.rel_seg_count)
+      ++ ",\"kernel_mask\":"
+      ++ int_to_str(r.kernel_mask)
+      ++ "}\n"
+  } else {
+    status_label = if r.ok then "VERIFIED" else "REJECTED";
+    status_label
+      ++ " status="
+      ++ r.status_code
+      ++ " isa="
+      ++ r.isa_name
+      ++ " text_len="
+      ++ int_to_str(r.text_len)
+      ++ " presburger="
+      ++ int_to_str(r.presburger_count)
+      ++ " edge_facts="
+      ++ int_to_str(r.edge_fact_count)
+      ++ " mops="
+      ++ int_to_str(r.mop_count)
+      ++ " rel_segs="
+      ++ int_to_str(r.rel_seg_count)
+      ++ " kernels="
+      ++ int_to_str(r.kernel_mask)
+      ++ "\n"
+  }
+}

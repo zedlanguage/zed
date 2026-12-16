@@ -1,0 +1,184 @@
+//! ISA-generic deterministic `MOp` micro-operation verifier, `unmodeledStep` opaque footprint soundness
+//! checker, and relational `Meets` + `PartialEquiv` segment verifier (`PortCaps = []`).
+
+import cert_format.{MOpStep, RelSegment};
+
+/// `MOp` kind discriminant for `#setReg`.
+MOP_SET_REG = 0;
+
+/// `MOp` kind discriminant for `#load`.
+MOP_LOAD = 1;
+
+/// `MOp` kind discriminant for `#store`.
+MOP_STORE = 2;
+
+/// `MOp` kind discriminant for `#flags`.
+MOP_FLAGS = 3;
+
+/// `MOp` kind discriminant for `#branch`.
+MOP_BRANCH = 4;
+
+/// `MOp` kind discriminant for `#guard`.
+MOP_GUARD = 5;
+
+/// `MOp` kind discriminant for `#opaque` (`unmodeledStep`).
+MOP_OPAQUE = 6;
+
+/// `MOp` kind discriminant for `#sys`.
+MOP_SYS = 7;
+
+/// `MOp` kind discriminant for `#ite` (branchless conditional select).
+MOP_ITE = 8;
+
+/// Sentinel indicating an unused register operand (`-1`).
+MOP_NO_REG = -1;
+
+/// Maximum architectural GPR index (`0..31`).
+MAX_ARCH_REG = 31;
+
+/// Bitmask of reserved frame/link/stack pointer registers (`SP = r31`, `LR = r30`, `FP = r29`) that an
+/// `#opaque` (`unmodeledStep`) instruction is forbidden from clobbering.
+RESERVED_FRAME_MASK = 1879048192;
+
+/// Bitmask of architectural general-purpose registers (`0..31` -> `2^32 - 1` capped to 30-bit safe mask).
+ALLOWED_OPAQUE_MASK = 536870911;
+
+/// Maximum permitted immediate stack/memory displacement magnitude (`1 MiB`).
+MAX_MEM_DISP = 1048576;
+
+/// Returns `true` when [reg] is a valid architectural register index (`0..MAX_ARCH_REG`).
+///
+/// ## Params
+/// - [reg]: Register index.
+///
+/// ## Returns
+/// `true` iff `0 <= reg <= MAX_ARCH_REG`.
+local is_valid_reg(reg: int) -> bool = reg >= 0 && reg <= MAX_ARCH_REG;
+
+/// Returns `true` when [reg] is either `MOP_NO_REG` or a valid architectural register index.
+///
+/// ## Params
+/// - [reg]: Optional register index.
+///
+/// ## Returns
+/// `true` iff [reg] is `MOP_NO_REG` or in `0..MAX_ARCH_REG`.
+local is_opt_reg(reg: int) -> bool = reg == MOP_NO_REG || is_valid_reg(reg);
+
+/// Returns `true` when [mask] contains no negative bits and stays within [allowed_mask].
+///
+/// ## Params
+/// - [mask]: Candidate register bitmask.
+/// - [allowed_mask]: Upper bound bitmask (`0..allowed_mask`).
+///
+/// ## Returns
+/// `true` iff [mask] is non-negative and does not exceed [allowed_mask].
+local mask_within(mask: int, allowed_mask: int) -> bool = mask >= 0 && mask <= allowed_mask;
+
+/// Checks whether a single [MOpStep] satisfies structural, register-bound, branch-target,
+/// memory-displacement, and `unmodeledStep` opaque footprint invariants.
+///
+/// ## Params
+/// - [m]: Micro-operation step.
+/// - [expected_pc]: Expected sequential PC index.
+/// - [mop_count]: Total number of micro-operations in the certificate.
+///
+/// ## Returns
+/// `#ok` on valid step or a fail-closed error atom.
+verify_mop_step(m: MOpStep, expected_pc: int, mop_count: int) -> #ok
+  | #badMopKind
+  | #badMopPc
+  | #badMopReg
+  | #badBranchTarget
+  | #badMemOffset
+  | #badOpaqueFootprint = if m.pc != expected_pc { #badMopPc } else if m.kind == MOP_SET_REG
+  || m.kind == MOP_ITE {
+  if is_valid_reg(m.dst) && is_opt_reg(m.src1) && is_opt_reg(m.src2) then #ok else #badMopReg
+} else if m.kind == MOP_LOAD {
+  if !is_valid_reg(m.dst) || !is_valid_reg(m.src1) || !is_opt_reg(m.src2) { #badMopReg } else if m.imm
+    < 0 - MAX_MEM_DISP
+    || m.imm > MAX_MEM_DISP { #badMemOffset } else { #ok }
+} else if m.kind == MOP_STORE {
+  if !is_valid_reg(m.src1) || !is_valid_reg(m.src2) { #badMopReg } else if m.imm < 0 - MAX_MEM_DISP
+    || m.imm > MAX_MEM_DISP { #badMemOffset } else { #ok }
+} else if m.kind == MOP_FLAGS {
+  if is_valid_reg(m.src1) && is_opt_reg(m.src2) then #ok else #badMopReg
+} else if m.kind == MOP_BRANCH {
+  if m.imm < 0 || m.imm >= mop_count then #badBranchTarget else #ok
+} else if m.kind == MOP_GUARD { if is_opt_reg(m.src1) then #ok else #badMopReg } else if m.kind
+  == MOP_OPAQUE {
+  if mask_within(m.read_mask, ALLOWED_OPAQUE_MASK)
+    && mask_within(m.write_mask, ALLOWED_OPAQUE_MASK)
+    && (m.read_mask > 0 || m.write_mask > 0) { #ok } else { #badOpaqueFootprint }
+} else if m.kind == MOP_SYS {
+  if is_opt_reg(m.dst) && is_opt_reg(m.src1) && is_opt_reg(m.src2) then #ok else #badMopReg
+} else { #badMopKind };
+
+/// Verifies all `MOpStep` entries in [mops] in linear `O(|M|)` time.
+///
+/// ## Params
+/// - [mops]: Decoded micro-op sequence.
+/// - [idx]: Current index.
+///
+/// ## Returns
+/// `#ok` iff every micro-op satisfies all structural and opaque-footprint invariants.
+verify_all_mops(mops: [MOpStep], idx: int) -> #ok
+  | #badMopKind
+  | #badMopPc
+  | #badMopReg
+  | #badBranchTarget
+  | #badMemOffset
+  | #badOpaqueFootprint = if idx >= mops.len { #ok } else {
+  m = mops[idx]
+    else #outOfBounds -> MOpStep(
+      kind: -1,
+      pc: -1,
+      dst: -1,
+      src1: -1,
+      src2: -1,
+      imm: 0,
+      op_code: 0,
+      read_mask: 0,
+      write_mask: 0,
+      secret_init_mask: 0,
+    );
+  match verify_mop_step(m, idx, mops.len) { #ok -> verify_all_mops(mops, idx + 1), err -> err }
+};
+
+/// Verifies relational `Meets` + `PartialEquiv` segment invariants across [segs] in linear `O(|S|)` time.
+///
+/// Requires monotonically non-overlapping PC ranges (`prev_exit <= entry_pc < exit_pc <= mop_count`),
+/// non-zero witness digests (`src_digest != 0 && dst_digest != 0`), valid live register masks, and
+/// `meets_flag == 1`.
+///
+/// ## Params
+/// - [segs]: Relational segment records.
+/// - [mop_count]: Total micro-op count in the certificate.
+/// - [idx]: Current segment index.
+/// - [prev_exit]: Previous segment's exclusive exit PC (`0` initially).
+///
+/// ## Returns
+/// `#ok` iff all relational segments satisfy `Meets` + `PartialEquiv` invariants.
+verify_rel_segments(segs: [RelSegment], mop_count: int, idx: int, prev_exit: int) -> #ok
+  | #badRelSegmentRange
+  | #relSegmentOverlap
+  | #relMeetsFailed
+  | #relBadDigest = if idx >= segs.len { #ok } else {
+  s = segs[idx]
+    else #outOfBounds -> RelSegment(
+      seg_id: -1,
+      entry_pc: 0,
+      exit_pc: 0,
+      live_in_mask: 0,
+      live_out_mask: 0,
+      src_digest: 0,
+      dst_digest: 0,
+      meets_flag: 0,
+    );
+  if s.entry_pc < 0 || s.entry_pc >= s.exit_pc || s.exit_pc > mop_count {
+    #badRelSegmentRange
+  } else if s.entry_pc < prev_exit { #relSegmentOverlap } else if s.meets_flag != 1 {
+    #relMeetsFailed
+  } else if s.src_digest <= 0 || s.dst_digest <= 0 || s.live_in_mask < 0 || s.live_out_mask < 0 {
+    #relBadDigest
+  } else { verify_rel_segments(segs, mop_count, idx + 1, s.exit_pc) }
+};

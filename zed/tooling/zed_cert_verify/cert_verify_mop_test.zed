@@ -1,0 +1,186 @@
+//! Pure-Zed `MOp`, `RelSegment`, and 1-bit `#secret` `@cryptosafe` trace test suite (`PortCaps = []`).
+//!
+//! Covers deterministic micro-op structural checks, `unmodeledStep` opaque footprint soundness, `Meets` +
+//! `PartialEquiv` relational segments, and DOIT/DIT/`Zkt` constant-time trace verification.
+
+import cert_format.{ISA_AARCH64, ISA_RISCV64, ISA_X86_64, MOpStep, RelSegment};
+
+import cryptosafe_trace.{
+  CT_OP_ADD,
+  CT_OP_CMP,
+  CT_OP_MOV,
+  CT_OP_SELECT,
+  VTIME_OP_DIV,
+  VTIME_OP_VAR_SHIFT,
+  verify_cryptosafe_trace,
+};
+
+import mop_check.{
+  MOP_BRANCH,
+  MOP_FLAGS,
+  MOP_GUARD,
+  MOP_ITE,
+  MOP_LOAD,
+  MOP_NO_REG,
+  MOP_OPAQUE,
+  MOP_SET_REG,
+  MOP_STORE,
+  MOP_SYS,
+  RESERVED_FRAME_MASK,
+  verify_all_mops,
+  verify_rel_segments,
+};
+
+/// Constructs a concise [MOpStep] for unit tests.
+///
+/// ## Params
+/// - [kind]: Micro-op kind discriminant.
+/// - [pc]: Program counter index.
+/// - [dst]: Destination register or `MOP_NO_REG`.
+/// - [src1]: First source register or `MOP_NO_REG`.
+/// - [src2]: Second source register or `MOP_NO_REG`.
+/// - [imm]: Immediate displacement or branch target.
+/// - [op_code]: ISA opcode discriminant.
+/// - [rm]: Read footprint mask.
+/// - [wm]: Write footprint mask.
+/// - [sec]: Initial secret register mask.
+///
+/// ## Returns
+/// Populated [MOpStep].
+local mk_op(
+  kind: int,
+  pc: int,
+  dst: int,
+  src1: int,
+  src2: int,
+  imm: int,
+  op_code: int,
+  rm: int,
+  wm: int,
+  sec: int,
+) -> MOpStep = MOpStep(
+  kind:,
+  pc:,
+  dst:,
+  src1:,
+  src2:,
+  imm:,
+  op_code:,
+  read_mask: rm,
+  write_mask: wm,
+  secret_init_mask: sec,
+);
+
+/// Verifies `MOpStep` footprint soundness (`#opaque` `unmodeledStep`) and `RelSegment` checks.
+///
+/// ## Returns
+/// `true` iff valid micro-ops/segments pass and invalid footprints, branches, overlaps, or `Meets` fail.
+test_mop_and_rel_segment_checks() -> bool {
+  valid_mops = [
+    mk_op(MOP_SET_REG, 0, 1, 0, MOP_NO_REG, 0, CT_OP_MOV, 1, 2, 0),
+    mk_op(MOP_FLAGS, 1, MOP_NO_REG, 1, 0, 0, CT_OP_CMP, 3, 0, 0),
+    mk_op(MOP_BRANCH, 2, MOP_NO_REG, 1, MOP_NO_REG, 4, CT_OP_CMP, 2, 0, 0),
+    mk_op(MOP_OPAQUE, 3, 2, 1, MOP_NO_REG, 0, CT_OP_MOV, 2, 4, 0),
+    mk_op(MOP_GUARD, 4, MOP_NO_REG, 2, MOP_NO_REG, 0, CT_OP_CMP, 4, 0, 0),
+  ];
+  bad_opaque_empty = [mk_op(MOP_OPAQUE, 0, 2, 1, MOP_NO_REG, 0, CT_OP_MOV, 0, 0, 0)];
+  bad_opaque_frame = [mk_op(MOP_OPAQUE, 0, 2, 1, MOP_NO_REG, 0, CT_OP_MOV, 2, RESERVED_FRAME_MASK, 0)];
+  bad_br = [mk_op(MOP_BRANCH, 0, MOP_NO_REG, 0, MOP_NO_REG, 9, CT_OP_CMP, 1, 0, 0)];
+  ok_segs = [
+    RelSegment(
+      seg_id: 0,
+      entry_pc: 0,
+      exit_pc: 3,
+      live_in_mask: 1,
+      live_out_mask: 2,
+      src_digest: 11,
+      dst_digest: 11,
+      meets_flag: 1,
+    ),
+    RelSegment(
+      seg_id: 1,
+      entry_pc: 3,
+      exit_pc: 5,
+      live_in_mask: 2,
+      live_out_mask: 4,
+      src_digest: 22,
+      dst_digest: 22,
+      meets_flag: 1,
+    ),
+  ];
+  overlap_segs = [
+    RelSegment(
+      seg_id: 0,
+      entry_pc: 0,
+      exit_pc: 4,
+      live_in_mask: 1,
+      live_out_mask: 2,
+      src_digest: 11,
+      dst_digest: 11,
+      meets_flag: 1,
+    ),
+    RelSegment(
+      seg_id: 1,
+      entry_pc: 2,
+      exit_pc: 5,
+      live_in_mask: 2,
+      live_out_mask: 4,
+      src_digest: 22,
+      dst_digest: 22,
+      meets_flag: 1,
+    ),
+  ];
+  bad_meets = [
+    RelSegment(
+      seg_id: 0,
+      entry_pc: 0,
+      exit_pc: 5,
+      live_in_mask: 1,
+      live_out_mask: 4,
+      src_digest: 11,
+      dst_digest: 11,
+      meets_flag: 0,
+    ),
+  ];
+  verify_all_mops(valid_mops, 0) == #ok
+    && verify_all_mops(bad_opaque_empty, 0) == #badOpaqueFootprint
+    && verify_all_mops(bad_opaque_frame, 0) == #badOpaqueFootprint
+    && verify_all_mops(bad_br, 0) == #badBranchTarget
+    && verify_rel_segments(ok_segs, 5, 0, 0) == #ok
+    && verify_rel_segments(overlap_segs, 5, 0, 0) == #relSegmentOverlap
+    && verify_rel_segments(bad_meets, 5, 0, 0) == #relMeetsFailed
+}
+
+/// Verifies 1-bit `#secret` `@cryptosafe` trace verification and all 4 fail-closed leak classes.
+///
+/// ## Returns
+/// `true` iff constant-time `#ite` select passes and secret branch/load/div/syscall all fail closed.
+test_cryptosafe_trace_checks() -> bool {
+  ok_ct = [
+    mk_op(MOP_SET_REG, 0, 2, 1, MOP_NO_REG, 0, CT_OP_MOV, 2, 4, 2),
+    mk_op(MOP_ITE, 1, 3, 2, 0, 0, CT_OP_SELECT, 5, 8, 0),
+    mk_op(MOP_STORE, 2, MOP_NO_REG, 0, 3, 16, CT_OP_MOV, 9, 0, 0),
+  ];
+  sec_br = [
+    mk_op(MOP_SET_REG, 0, 2, 1, MOP_NO_REG, 0, CT_OP_MOV, 2, 4, 2),
+    mk_op(MOP_BRANCH, 1, MOP_NO_REG, 2, MOP_NO_REG, 0, CT_OP_CMP, 4, 0, 0),
+  ];
+  sec_mem = [
+    mk_op(MOP_SET_REG, 0, 2, 1, MOP_NO_REG, 0, CT_OP_MOV, 2, 4, 2),
+    mk_op(MOP_LOAD, 1, 3, 2, MOP_NO_REG, 0, CT_OP_MOV, 4, 8, 0),
+  ];
+  vtime_div = [mk_op(MOP_SET_REG, 0, 2, 1, 0, 0, VTIME_OP_DIV, 3, 4, 2)];
+  vtime_sh = [mk_op(MOP_SET_REG, 0, 2, 1, 0, 0, VTIME_OP_VAR_SHIFT, 3, 4, 2)];
+  sec_sys = [
+    mk_op(MOP_SET_REG, 0, 2, 1, MOP_NO_REG, 0, CT_OP_MOV, 2, 4, 2),
+    mk_op(MOP_SYS, 1, MOP_NO_REG, 2, MOP_NO_REG, 1, CT_OP_ADD, 4, 0, 0),
+  ];
+  verify_cryptosafe_trace(ISA_X86_64, ok_ct) == #ok
+    && verify_cryptosafe_trace(ISA_AARCH64, ok_ct) == #ok
+    && verify_cryptosafe_trace(ISA_RISCV64, ok_ct) == #ok
+    && verify_cryptosafe_trace(ISA_X86_64, sec_br) == #secretBranch
+    && verify_cryptosafe_trace(ISA_AARCH64, sec_mem) == #secretMemoryAddress
+    && verify_cryptosafe_trace(ISA_RISCV64, vtime_div) == #nonConstantTimeOp
+    && verify_cryptosafe_trace(ISA_X86_64, vtime_sh) == #nonConstantTimeOp
+    && verify_cryptosafe_trace(ISA_X86_64, sec_sys) == #secretSyscall
+}

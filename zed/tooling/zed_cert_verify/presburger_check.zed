@@ -1,0 +1,216 @@
+//! Zero-search `O(|C|)` cutting-plane Presburger and `EdgeFact` interval/congruence certificate replayer
+//! (`PortCaps = []`).
+//!
+//! Independently checks Farkas / Chvatal-Gomory linear inequality certificates
+//! `sum_i lambda_i * (a_i . x <= b_i)` with `lambda_i >= 0` and positive rounding divisor `d >= 1`, failing
+//! closed on negative multipliers, coefficient/multiplier overflow, invalid divisors, or residual mismatches.
+
+import cert_format.{EdgeFactHint, PresburgerCert, PresburgerRow};
+
+/// Maximum absolute value allowed for a single linear coefficient or RHS (`10^6`).
+MAX_PRESBURGER_COEFF = 1000000;
+
+/// Maximum non-negative Farkas multiplier (`10^6`) ensuring `lambda * coeff` never overflows `i64`.
+MAX_PRESBURGER_MULT = 1000000;
+
+/// Maximum cutting-plane Chvatal-Gomory divisor (`10^6`).
+MAX_PRESBURGER_DIVISOR = 1000000;
+
+/// Maximum architectural register index allowed in `EdgeFactHint` records.
+MAX_EDGE_FACT_REG = 63;
+
+/// Single-word boxed accumulator returned by `sum_farkas_rows`.
+///
+/// ## Fields
+/// - [s0]: Weighted sum for variable 0.
+/// - [s1]: Weighted sum for variable 1.
+/// - [s2]: Weighted sum for variable 2.
+/// - [s3]: Weighted sum for variable 3.
+/// - [srhs]: Weighted sum for right-hand side.
+struct FarkasAcc { s0: int, s1: int, s2: int, s3: int, srhs: int }
+
+/// Returns the absolute value of [x].
+///
+/// ## Params
+/// - [x]: Signed integer.
+///
+/// ## Returns
+/// Non-negative magnitude `|x|`.
+local abs_i(x: int) -> int = if x < 0 then 0 - x else x;
+
+/// Computes mathematical floor division `floor(num / den)` for positive [den].
+///
+/// ## Params
+/// - [num]: Signed integer numerator.
+/// - [den]: Strictly positive integer denominator (`den >= 1`).
+///
+/// ## Returns
+/// Largest integer `q` such that `q * den <= num`.
+floor_div_pos(num: int, den: int) -> int {
+  q = num div den else #divByZero -> 0;
+  r = num mod den else #divByZero -> 0;
+  if r != 0 && num < 0 then q - 1 else q
+}
+
+/// Checks whether a single row's coefficients and multiplier stay within overflow-safe bounds.
+///
+/// ## Params
+/// - [r]: Candidate [PresburgerRow].
+///
+/// ## Returns
+/// `true` iff all coefficients and RHS are bounded by `MAX_PRESBURGER_COEFF` and multiplier by
+/// `MAX_PRESBURGER_MULT`.
+local row_within_bounds(r: PresburgerRow) -> bool = abs_i(r.a0) <= MAX_PRESBURGER_COEFF
+  && abs_i(r.a1) <= MAX_PRESBURGER_COEFF
+  && abs_i(r.a2) <= MAX_PRESBURGER_COEFF
+  && abs_i(r.a3) <= MAX_PRESBURGER_COEFF
+  && abs_i(r.rhs) <= MAX_PRESBURGER_COEFF
+  && r.lambda <= MAX_PRESBURGER_MULT;
+
+/// Accumulates the weighted linear combination `sum_i lambda_i * row_i` over [rows] in `O(|rows|)`.
+///
+/// ## Params
+/// - [rows]: Source inequality rows with Farkas multipliers.
+/// - [idx]: Current row index.
+/// - [s0]: Running sum for variable 0.
+/// - [s1]: Running sum for variable 1.
+/// - [s2]: Running sum for variable 2.
+/// - [s3]: Running sum for variable 3.
+/// - [srhs]: Running sum for right-hand side.
+///
+/// ## Returns
+/// `#ok(s0, s1, s2, s3, srhs)` or `#negativeMultiplier` / `#coeffOverflow`.
+local sum_farkas_rows(rows: [PresburgerRow], idx: int, s0: int, s1: int, s2: int, s3: int, srhs: int) -> #ok(
+  FarkasAcc,
+)
+  | #negativeMultiplier
+  | #coeffOverflow = if idx >= rows.len { #ok(FarkasAcc(s0:, s1:, s2:, s3:, srhs:)) } else {
+  r = rows[idx] else #outOfBounds -> PresburgerRow(a0: 0, a1: 0, a2: 0, a3: 0, rhs: 0, lambda: -1);
+  if r.lambda < 0 { #negativeMultiplier } else if !row_within_bounds(r) { #coeffOverflow } else {
+    sum_farkas_rows(
+      rows,
+      idx + 1,
+      s0 + r.lambda * r.a0,
+      s1 + r.lambda * r.a1,
+      s2 + r.lambda * r.a2,
+      s3 + r.lambda * r.a3,
+      srhs + r.lambda * r.rhs,
+    )
+  }
+};
+
+/// Independently verifies a single Farkas / Chvatal-Gomory cutting-plane [PresburgerCert].
+///
+/// Checks:
+/// 1. `cert.divisor >= 1 && cert.divisor <= MAX_PRESBURGER_DIVISOR`
+/// 2. Every row has `lambda >= 0` and bounded coefficients/multiplier
+/// 3. `sum_i lambda_i * a_ij == cert.divisor * target_j` for `j in 0..3`
+/// 4. `floor((sum_i lambda_i * rhs_i) / cert.divisor) <= target_rhs`
+///
+/// ## Params
+/// - [cert]: Cutting-plane certificate to check.
+///
+/// ## Returns
+/// `#ok` on valid proof or a fail-closed error atom.
+verify_presburger_cert(cert: PresburgerCert) -> #ok
+  | #invalidDivisor
+  | #negativeMultiplier
+  | #coeffOverflow
+  | #residualMismatch = if cert.divisor < 1 || cert.divisor > MAX_PRESBURGER_DIVISOR {
+  #invalidDivisor
+} else if abs_i(cert.target_a0) > MAX_PRESBURGER_COEFF
+  || abs_i(cert.target_a1) > MAX_PRESBURGER_COEFF
+  || abs_i(cert.target_a2) > MAX_PRESBURGER_COEFF
+  || abs_i(cert.target_a3) > MAX_PRESBURGER_COEFF
+  || abs_i(cert.target_rhs) > MAX_PRESBURGER_COEFF { #coeffOverflow } else {
+  match sum_farkas_rows(cert.rows, 0, 0, 0, 0, 0, 0) {
+    #negativeMultiplier -> #negativeMultiplier,
+    #coeffOverflow -> #coeffOverflow,
+    #ok(acc) -> {
+      s0 = acc.s0;
+      s1 = acc.s1;
+      s2 = acc.s2;
+      s3 = acc.s3;
+      srhs = acc.srhs;
+      d = cert.divisor;
+      coeffs_ok = s0 == d * cert.target_a0
+        && s1 == d * cert.target_a1
+        && s2 == d * cert.target_a2
+        && s3 == d * cert.target_a3;
+      rhs_ok = floor_div_pos(srhs, d) <= cert.target_rhs;
+      if coeffs_ok && rhs_ok then #ok else #residualMismatch
+    },
+  }
+};
+
+/// Verifies all cutting-plane Presburger certificates in [certs] in linear `O(|C|)` time.
+///
+/// ## Params
+/// - [certs]: Certificate array.
+/// - [idx]: Current certificate index.
+///
+/// ## Returns
+/// `#ok` iff every certificate verifies, else the first failure atom.
+verify_all_presburger(certs: [PresburgerCert], idx: int) -> #ok
+  | #invalidDivisor
+  | #negativeMultiplier
+  | #coeffOverflow
+  | #residualMismatch = if idx >= certs.len { #ok } else {
+  c = certs[idx]
+    else #outOfBounds -> PresburgerCert(
+      rows: [],
+      target_a0: 0,
+      target_a1: 0,
+      target_a2: 0,
+      target_a3: 0,
+      target_rhs: 0,
+      divisor: 0,
+    );
+  match verify_presburger_cert(c) { #ok -> verify_all_presburger(certs, idx + 1), err -> err }
+};
+
+/// Verifies a single per-PC [EdgeFactHint] interval and congruence bound.
+///
+/// Checks `pc >= 0`, `0 <= reg <= MAX_EDGE_FACT_REG`, `lo <= hi`, `modulus >= 1`, `0 <= rem < modulus`, and
+/// that at least one integer in `[lo, hi]` satisfies `x == rem (mod modulus)`.
+///
+/// ## Params
+/// - [ef]: Edge fact hint record.
+/// - [max_pc]: Exclusive upper bound on valid PCs (or `0` when unchecked).
+///
+/// ## Returns
+/// `#ok` or a fail-closed error atom.
+verify_edge_fact(ef: EdgeFactHint, max_pc: int) -> #ok
+  | #invalidEdgePc
+  | #invalidInterval
+  | #invalidCongruence
+  | #emptyIntersection = if ef.pc < 0
+  || max_pc > 0 && ef.pc >= max_pc
+  || ef.reg < 0
+  || ef.reg > MAX_EDGE_FACT_REG { #invalidEdgePc } else if ef.lo > ef.hi {
+  #invalidInterval
+} else if ef.modulus < 1 || ef.rem < 0 || ef.rem >= ef.modulus { #invalidCongruence } else {
+  raw_rem = ef.lo mod ef.modulus else #divByZero -> 0;
+  lo_rem = (raw_rem + ef.modulus) mod ef.modulus else #divByZero -> 0;
+  delta = (ef.rem - lo_rem + ef.modulus) mod ef.modulus else #divByZero -> 0;
+  first_hit = ef.lo + delta;
+  if first_hit <= ef.hi then #ok else #emptyIntersection
+};
+
+/// Verifies all `EdgeFactHint` entries in [facts] in linear `O(|E|)` time.
+///
+/// ## Params
+/// - [facts]: Edge fact array.
+/// - [max_pc]: Exclusive upper bound on valid PCs.
+/// - [idx]: Current index.
+///
+/// ## Returns
+/// `#ok` iff every edge fact is valid and non-empty.
+verify_all_edge_facts(facts: [EdgeFactHint], max_pc: int, idx: int) -> #ok
+  | #invalidEdgePc
+  | #invalidInterval
+  | #invalidCongruence
+  | #emptyIntersection = if idx >= facts.len { #ok } else {
+  ef = facts[idx] else #outOfBounds -> EdgeFactHint(pc: -1, reg: -1, lo: 1, hi: 0, modulus: 0, rem: 0);
+  match verify_edge_fact(ef, max_pc) { #ok -> verify_all_edge_facts(facts, max_pc, idx + 1), err -> err }
+};

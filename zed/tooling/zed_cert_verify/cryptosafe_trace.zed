@@ -1,0 +1,284 @@
+//! 1-bit `#secret` constant-time trace verifier and DOIT/DIT/`Zkt` instruction-whitelist checker over
+//! ISA-generic `MOpStep` sequences (`PortCaps = []`).
+//!
+//! Enforces:
+//! 1. **PC-independence:** No conditional `#branch` or `#guard` may depend on `#secret` flags/registers.
+//! 2. **Memory-address-independence:** No `#load` or `#store` may use a `#secret` base or index register.
+//! 3. **Constant-time ISA whitelist:** Every `#setReg` / `#ite` / `#flags` opcode must belong to the target
+//!    ISA's constant-time subset (x86-64 DOIT, AArch64 DIT, or RISC-V `Zkt`), rejecting variable-time
+//!    division (`DIV`/`SDIV`/`UDIV`), variable shifts, and unwhitelisted opcodes.
+
+import cert_format.{ISA_AARCH64, ISA_RISCV64, ISA_X86_64, MOpStep};
+
+import mop_check.{
+  MOP_BRANCH,
+  MOP_FLAGS,
+  MOP_GUARD,
+  MOP_ITE,
+  MOP_LOAD,
+  MOP_NO_REG,
+  MOP_OPAQUE,
+  MOP_SET_REG,
+  MOP_STORE,
+  MOP_SYS,
+};
+
+/// Constant-time ALU opcode: integer add (`ADD`).
+CT_OP_ADD = 1;
+
+/// Constant-time ALU opcode: integer subtract (`SUB`).
+CT_OP_SUB = 2;
+
+/// Constant-time ALU opcode: bitwise AND (`AND`).
+CT_OP_AND = 3;
+
+/// Constant-time ALU opcode: bitwise OR (`OR`).
+CT_OP_OR = 4;
+
+/// Constant-time ALU opcode: bitwise XOR (`XOR`).
+CT_OP_XOR = 5;
+
+/// Constant-time ALU opcode: constant-shift left/right (`SHL_IMM` / `SHR_IMM`).
+CT_OP_SHIFT_IMM = 6;
+
+/// Constant-time ALU opcode: constant-time multiply (`MUL` under DOIT/DIT/`Zkt`).
+CT_OP_MUL = 7;
+
+/// Constant-time select opcode (`CMOV` on x86-64 DOIT, `CSEL` on AArch64 DIT, `CZERO` on RISC-V `Zkt`).
+CT_OP_SELECT = 8;
+
+/// Constant-time move / immediate load (`MOV`).
+CT_OP_MOV = 9;
+
+/// Constant-time compare (`CMP` / `TST`).
+CT_OP_CMP = 10;
+
+/// Variable-time opcode (FORBIDDEN in `@cryptosafe`): integer division (`DIV`/`IDIV`/`SDIV`/`UDIV`).
+VTIME_OP_DIV = 100;
+
+/// Variable-time opcode (FORBIDDEN in `@cryptosafe`): data-dependent variable shift.
+VTIME_OP_VAR_SHIFT = 101;
+
+/// Maximum register index tracked in the 1-bit secret taint array (`0..31`).
+SECRET_REG_SLOTS = 32;
+
+/// Computes `2^k` for small register index `k in 0..29` to test bitmasks without bitwise operators.
+///
+/// ## Params
+/// - [k]: Bit position (`0..29`).
+///
+/// ## Returns
+/// Integer power of two `2^k`.
+local bit_of(k: int) -> int = bit_of_loop(k, 1);
+
+/// Tail-recursive power-of-two helper.
+///
+/// ## Params
+/// - [rem]: Remaining doublings.
+/// - [acc]: Running power of two.
+///
+/// ## Returns
+/// `acc * 2^rem`.
+local bit_of_loop(rem: int, acc: int) -> int = if rem <= 0 then acc else bit_of_loop(rem - 1, acc * 2);
+
+/// Returns `true` iff bit [reg] is set in non-negative bitmask [mask].
+///
+/// ## Params
+/// - [mask]: Non-negative integer bitmask.
+/// - [reg]: Bit index (`0..29`).
+///
+/// ## Returns
+/// `true` iff bit [reg] is `1`.
+local mask_has_bit(mask: int, reg: int) -> bool = if reg < 0 || reg >= 30 || mask <= 0 { false } else {
+  mask div bit_of(reg) mod 2 == 1
+};
+
+/// Returns `true` when [op_code] is whitelisted as constant-time on [isa] (x86-64 DOIT, AArch64 DIT, or
+/// RISC-V `Zkt`).
+///
+/// ## Params
+/// - [isa]: Target ISA discriminant (`ISA_X86_64`, `ISA_AARCH64`, or `ISA_RISCV64`).
+/// - [op_code]: Micro-op opcode discriminant.
+///
+/// ## Returns
+/// `true` iff [op_code] is in the constant-time ISA whitelist.
+is_ct_whitelisted_op(isa: int, op_code: int) -> bool {
+  isa_ok = isa == ISA_X86_64 || isa == ISA_AARCH64 || isa == ISA_RISCV64;
+  op_ok = op_code >= CT_OP_ADD && op_code <= CT_OP_CMP;
+  isa_ok && op_ok
+}
+
+/// Builds an initial 32-element 1-bit `#secret` register taint table (`0` public, `1` secret) seeded from
+/// [init_mask].
+///
+/// ## Params
+/// - [init_mask]: Initial secret register bitmask.
+/// - [idx]: Current register index.
+/// - [acc]: Accumulated taint array.
+///
+/// ## Returns
+/// 32-element taint array (`0` or `1` per register).
+local init_secret_regs(init_mask: int, idx: int, acc: [int]) -> [int] = if idx >= SECRET_REG_SLOTS {
+  acc
+} else {
+  bit = if mask_has_bit(init_mask, idx) then 1 else 0;
+  init_secret_regs(init_mask, idx + 1, acc.push(bit))
+};
+
+/// Reads the 1-bit secret status of register [reg] from [taint] (`false` for `MOP_NO_REG`).
+///
+/// ## Params
+/// - [taint]: 32-element taint array.
+/// - [reg]: Register index or `MOP_NO_REG`.
+///
+/// ## Returns
+/// `true` iff [reg] is secret-tainted.
+local reg_is_secret(taint: [int], reg: int) -> bool = if reg == MOP_NO_REG || reg < 0 || reg >= taint.len {
+  false
+} else { (taint[reg] else #outOfBounds -> 0) != 0 };
+
+/// Updates register [reg]'s 1-bit secret taint entry in [taint].
+///
+/// ## Params
+/// - [taint]: 32-element taint array.
+/// - [reg]: Register index.
+/// - [is_sec]: New 1-bit secret status.
+///
+/// ## Returns
+/// Updated taint array.
+local set_reg_secret(taint: [int], reg: int, is_sec: bool) -> [int] = if reg < 0 || reg >= taint.len {
+  taint
+} else {
+  v = if is_sec then 1 else 0;
+  taint.set(reg, v) else #outOfBounds -> taint
+};
+
+/// Checks if any register bit set in [rmask] is currently secret-tainted in [taint].
+///
+/// ## Params
+/// - [taint]: 32-element taint array.
+/// - [rmask]: Read register bitmask.
+/// - [idx]: Current register index.
+///
+/// ## Returns
+/// `true` iff any register in [rmask] is secret.
+local any_mask_secret(taint: [int], rmask: int, idx: int) -> bool = if idx >= 30 || rmask <= 0 {
+  false
+} else if mask_has_bit(rmask, idx) && reg_is_secret(taint, idx) { true } else {
+  any_mask_secret(taint, rmask, idx + 1)
+};
+
+/// Marks all registers in [wmask] as secret (when [is_sec] is `true`) or public in [taint].
+///
+/// ## Params
+/// - [taint]: 32-element taint array.
+/// - [wmask]: Write register bitmask.
+/// - [is_sec]: Propagated secret status.
+/// - [idx]: Current register index.
+///
+/// ## Returns
+/// Updated taint array.
+local apply_mask_secret(taint: [int], wmask: int, is_sec: bool, idx: int) -> [int] = if idx >= 30
+  || wmask <= 0 { taint } else if mask_has_bit(wmask, idx) {
+  apply_mask_secret(set_reg_secret(taint, idx, is_sec), wmask, is_sec, idx + 1)
+} else { apply_mask_secret(taint, wmask, is_sec, idx + 1) };
+
+/// Verifies 1-bit `#secret` PC-independence, memory-address-independence, and DOIT/DIT/`Zkt` constant-time
+/// instruction whitelisting across [mops] in deterministic linear `O(|M|)` time.
+///
+/// ## Params
+/// - [isa]: Target ISA discriminant.
+/// - [mops]: Decoded micro-op sequence.
+///
+/// ## Returns
+/// `#ok` iff the entire trace is `@cryptosafe`-compliant, else a fail-closed violation atom.
+verify_cryptosafe_trace(isa: int, mops: [MOpStep]) -> #ok
+  | #nonConstantTimeOp
+  | #secretBranch
+  | #secretMemoryAddress
+  | #secretSyscall {
+  init_mask = if mops.len > 0 {
+    first = mops[0]
+      else #outOfBounds -> MOpStep(
+        kind: 0,
+        pc: 0,
+        dst: -1,
+        src1: -1,
+        src2: -1,
+        imm: 0,
+        op_code: 0,
+        read_mask: 0,
+        write_mask: 0,
+        secret_init_mask: 0,
+      );
+    first.secret_init_mask
+  } else { 0 };
+  taint0 = init_secret_regs(init_mask, 0, []);
+  trace_loop(isa, mops, 0, taint0, false)
+}
+
+/// Linear 1-bit `#secret` propagation and constant-time check loop over [mops].
+///
+/// ## Params
+/// - [isa]: Target ISA discriminant.
+/// - [mops]: Micro-op array.
+/// - [idx]: Current PC index.
+/// - [taint]: Current 32-element register taint table.
+/// - [sec_flags]: Whether CPU condition flags currently depend on a secret.
+///
+/// ## Returns
+/// `#ok` or the first constant-time violation atom.
+local trace_loop(isa: int, mops: [MOpStep], idx: int, taint: [int], sec_flags: bool) -> #ok
+  | #nonConstantTimeOp
+  | #secretBranch
+  | #secretMemoryAddress
+  | #secretSyscall = if idx >= mops.len { #ok } else {
+  m = mops[idx]
+    else #outOfBounds -> MOpStep(
+      kind: 0,
+      pc: 0,
+      dst: -1,
+      src1: -1,
+      src2: -1,
+      imm: 0,
+      op_code: 0,
+      read_mask: 0,
+      write_mask: 0,
+      secret_init_mask: 0,
+    );
+  if m.kind == MOP_SET_REG {
+    if !is_ct_whitelisted_op(isa, m.op_code) { #nonConstantTimeOp } else {
+      out_sec = reg_is_secret(taint, m.src1) || reg_is_secret(taint, m.src2);
+      trace_loop(isa, mops, idx + 1, set_reg_secret(taint, m.dst, out_sec), sec_flags)
+    }
+  } else if m.kind == MOP_ITE {
+    if m.op_code != CT_OP_SELECT { #nonConstantTimeOp } else {
+      out_sec = sec_flags || reg_is_secret(taint, m.src1) || reg_is_secret(taint, m.src2);
+      trace_loop(isa, mops, idx + 1, set_reg_secret(taint, m.dst, out_sec), sec_flags)
+    }
+  } else if m.kind == MOP_LOAD {
+    if reg_is_secret(taint, m.src1) || reg_is_secret(taint, m.src2) { #secretMemoryAddress } else {
+      trace_loop(isa, mops, idx + 1, set_reg_secret(taint, m.dst, false), sec_flags)
+    }
+  } else if m.kind == MOP_STORE {
+    if reg_is_secret(taint, m.src1) { #secretMemoryAddress } else {
+      trace_loop(isa, mops, idx + 1, taint, sec_flags)
+    }
+  } else if m.kind == MOP_FLAGS {
+    if !is_ct_whitelisted_op(isa, m.op_code) { #nonConstantTimeOp } else {
+      nf = reg_is_secret(taint, m.src1) || reg_is_secret(taint, m.src2);
+      trace_loop(isa, mops, idx + 1, taint, nf)
+    }
+  } else if m.kind == MOP_BRANCH || m.kind == MOP_GUARD {
+    if sec_flags || reg_is_secret(taint, m.src1) { #secretBranch } else {
+      trace_loop(isa, mops, idx + 1, taint, sec_flags)
+    }
+  } else if m.kind == MOP_OPAQUE {
+    in_sec = any_mask_secret(taint, m.read_mask, 0);
+    trace_loop(isa, mops, idx + 1, apply_mask_secret(taint, m.write_mask, in_sec, 0), sec_flags)
+  } else if m.kind == MOP_SYS {
+    if reg_is_secret(taint, m.src1) || reg_is_secret(taint, m.src2) { #secretSyscall } else {
+      trace_loop(isa, mops, idx + 1, set_reg_secret(taint, m.dst, false), sec_flags)
+    }
+  } else { trace_loop(isa, mops, idx + 1, taint, sec_flags) }
+};

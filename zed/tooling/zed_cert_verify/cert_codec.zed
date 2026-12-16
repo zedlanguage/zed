@@ -1,0 +1,480 @@
+//! Canonical binary encoder and strict fail-closed decoder for `CertBundle` (`PortCaps = []`).
+//!
+//! Enforces magic bytes, wire version `CERT_VERSION_1`, non-negative bounded section counts, exact payload
+//! length (zero trailing bytes), and round-trip identity `decode(encode(b)) == b`.
+
+import cert_format.{
+  CERT_HEADER_BYTES,
+  CERT_MAGIC_0,
+  CERT_MAGIC_1,
+  CERT_MAGIC_2,
+  CERT_MAGIC_3,
+  CERT_MAGIC_4,
+  CERT_VERSION_1,
+  CertBundle,
+  CertHeader,
+  EDGE_FACT_BYTES,
+  EdgeFactHint,
+  ISA_AARCH64,
+  ISA_RISCV64,
+  ISA_X86_64,
+  MOP_STEP_BYTES,
+  MOpStep,
+  PRESBURGER_CERT_HDR_BYTES,
+  PRESBURGER_ROW_BYTES,
+  PresburgerCert,
+  PresburgerRow,
+  REL_SEG_BYTES,
+  RelSegment,
+  U32_BYTES,
+  U64_BYTES,
+  push_s32_le,
+  push_u32_le,
+  push_u64_le,
+  read_s32_le,
+  read_u32_le,
+  read_u64_le,
+  read_u8,
+};
+
+/// Maximum section count accepted in a single certificate to bound decoding linearly.
+MAX_CERT_SECTION_ITEMS = 65536;
+
+/// Boxed decode result for Presburger rows.
+///
+/// ## Fields
+/// - [rows]: Decoded rows.
+/// - [next_off]: Next byte offset.
+struct PbRowsDec { rows: [PresburgerRow], next_off: int }
+
+/// Boxed decode result for Presburger certificates.
+///
+/// ## Fields
+/// - [certs]: Decoded certificates.
+/// - [next_off]: Next byte offset.
+struct PbCertsDec { certs: [PresburgerCert], next_off: int }
+
+/// Boxed decode result for `EdgeFactHint` records.
+///
+/// ## Fields
+/// - [facts]: Decoded edge facts.
+/// - [next_off]: Next byte offset.
+struct EdgeFactsDec { facts: [EdgeFactHint], next_off: int }
+
+/// Boxed decode result for `MOpStep` records.
+///
+/// ## Fields
+/// - [mops]: Decoded micro-ops.
+/// - [next_off]: Next byte offset.
+struct MopsDec { mops: [MOpStep], next_off: int }
+
+/// Boxed decode result for `RelSegment` records.
+///
+/// ## Fields
+/// - [segs]: Decoded relational segments.
+/// - [next_off]: Next byte offset.
+struct RelSegsDec { segs: [RelSegment], next_off: int }
+
+/// Encodes a [CertHeader] into [buf] (fixed `CERT_HEADER_BYTES` bytes).
+///
+/// ## Params
+/// - [buf]: Target byte array.
+/// - [h]: Certificate header.
+///
+/// ## Returns
+/// Byte array extended by `CERT_HEADER_BYTES` bytes.
+local encode_header(buf: [int], h: CertHeader) -> [int] {
+  b0 = buf
+    .push(CERT_MAGIC_0)
+    .push(CERT_MAGIC_1)
+    .push(CERT_MAGIC_2)
+    .push(CERT_MAGIC_3)
+    .push(CERT_MAGIC_4)
+    .push(h.version)
+    .push(h.isa)
+    .push(h.flags);
+  b1 = push_u64_le(b0, h.text_digest);
+  b2 = push_u64_le(b1, h.text_len);
+  b3 = push_u32_le(push_u32_le(b2, h.presburger_count), h.edge_fact_count);
+  b4 = push_u32_le(push_u32_le(b3, h.mop_count), h.rel_seg_count);
+  b5 = push_u32_le(b4, h.kernel_mask);
+  push_u32_le(push_u32_le(push_u32_le(b5, 0), 0), 0)
+}
+
+/// Encodes all [PresburgerRow] entries of a certificate into [buf].
+///
+/// ## Params
+/// - [buf]: Target byte array.
+/// - [rows]: Row array.
+/// - [idx]: Current row index.
+///
+/// ## Returns
+/// Extended byte array.
+local encode_pb_rows(buf: [int], rows: [PresburgerRow], idx: int) -> [int] = if idx >= rows.len { buf } else {
+  r = rows[idx] else #outOfBounds -> PresburgerRow(a0: 0, a1: 0, a2: 0, a3: 0, rhs: 0, lambda: 0);
+  b1 = push_s32_le(push_s32_le(push_s32_le(buf, r.a0), r.a1), r.a2);
+  b2 = push_s32_le(push_s32_le(push_s32_le(b1, r.a3), r.rhs), r.lambda);
+  encode_pb_rows(b2, rows, idx + 1)
+};
+
+/// Encodes all [PresburgerCert] entries into [buf].
+///
+/// ## Params
+/// - [buf]: Target byte array.
+/// - [certs]: Presburger certificate array.
+/// - [idx]: Current certificate index.
+///
+/// ## Returns
+/// Extended byte array.
+local encode_pb_certs(buf: [int], certs: [PresburgerCert], idx: int) -> [int] = if idx >= certs.len {
+  buf
+} else {
+  c = certs[idx]
+    else #outOfBounds -> PresburgerCert(
+      rows: [],
+      target_a0: 0,
+      target_a1: 0,
+      target_a2: 0,
+      target_a3: 0,
+      target_rhs: 0,
+      divisor: 1,
+    );
+  b1 = push_u32_le(buf, c.rows.len);
+  b2 = push_s32_le(push_s32_le(push_s32_le(b1, c.target_a0), c.target_a1), c.target_a2);
+  b3 = push_s32_le(push_s32_le(push_s32_le(b2, c.target_a3), c.target_rhs), c.divisor);
+  encode_pb_certs(encode_pb_rows(b3, c.rows, 0), certs, idx + 1)
+};
+
+/// Encodes all [EdgeFactHint] records into [buf].
+///
+/// ## Params
+/// - [buf]: Target byte array.
+/// - [facts]: Edge fact array.
+/// - [idx]: Current index.
+///
+/// ## Returns
+/// Extended byte array.
+local encode_edge_facts(buf: [int], facts: [EdgeFactHint], idx: int) -> [int] = if idx >= facts.len {
+  buf
+} else {
+  ef = facts[idx] else #outOfBounds -> EdgeFactHint(pc: 0, reg: 0, lo: 0, hi: 0, modulus: 1, rem: 0);
+  b1 = push_s32_le(push_s32_le(push_s32_le(buf, ef.pc), ef.reg), ef.lo);
+  b2 = push_s32_le(push_s32_le(push_s32_le(b1, ef.hi), ef.modulus), ef.rem);
+  encode_edge_facts(b2, facts, idx + 1)
+};
+
+/// Encodes all [MOpStep] records into [buf].
+///
+/// ## Params
+/// - [buf]: Target byte array.
+/// - [mops]: MOp array.
+/// - [idx]: Current index.
+///
+/// ## Returns
+/// Extended byte array.
+local encode_mops(buf: [int], mops: [MOpStep], idx: int) -> [int] = if idx >= mops.len { buf } else {
+  m = mops[idx]
+    else #outOfBounds -> MOpStep(
+      kind: 0,
+      pc: 0,
+      dst: -1,
+      src1: -1,
+      src2: -1,
+      imm: 0,
+      op_code: 0,
+      read_mask: 0,
+      write_mask: 0,
+      secret_init_mask: 0,
+    );
+  b1 = push_s32_le(push_s32_le(push_s32_le(push_s32_le(buf, m.kind), m.pc), m.dst), m.src1);
+  b2 = push_s32_le(push_s32_le(push_s32_le(b1, m.src2), m.imm), m.op_code);
+  b3 = push_s32_le(push_s32_le(push_s32_le(b2, m.read_mask), m.write_mask), m.secret_init_mask);
+  encode_mops(b3, mops, idx + 1)
+};
+
+/// Encodes all [RelSegment] records into [buf].
+///
+/// ## Params
+/// - [buf]: Target byte array.
+/// - [segs]: Segment array.
+/// - [idx]: Current index.
+///
+/// ## Returns
+/// Extended byte array.
+local encode_rel_segs(buf: [int], segs: [RelSegment], idx: int) -> [int] = if idx >= segs.len { buf } else {
+  s = segs[idx]
+    else #outOfBounds -> RelSegment(
+      seg_id: 0,
+      entry_pc: 0,
+      exit_pc: 0,
+      live_in_mask: 0,
+      live_out_mask: 0,
+      src_digest: 0,
+      dst_digest: 0,
+      meets_flag: 0,
+    );
+  b1 = push_s32_le(
+    push_s32_le(push_s32_le(push_s32_le(buf, s.seg_id), s.entry_pc), s.exit_pc),
+    s.live_in_mask,
+  );
+  b2 = push_s32_le(
+    push_s32_le(push_s32_le(push_s32_le(b1, s.live_out_mask), s.src_digest), s.dst_digest),
+    s.meets_flag,
+  );
+  encode_rel_segs(b2, segs, idx + 1)
+};
+
+/// Encodes a complete [CertBundle] into canonical wire bytes.
+///
+/// ## Params
+/// - [bundle]: Certificate bundle to serialize.
+///
+/// ## Returns
+/// Canonical byte array.
+encode_cert_bundle(bundle: CertBundle) -> [int] {
+  b0 = encode_header([], bundle.header);
+  b1 = encode_pb_certs(b0, bundle.presburger, 0);
+  b2 = encode_edge_facts(b1, bundle.edge_facts, 0);
+  b3 = encode_mops(b2, bundle.mops, 0);
+  encode_rel_segs(b3, bundle.rel_segments, 0)
+}
+
+/// Decodes [count] Presburger rows starting at [off].
+///
+/// ## Params
+/// - [data]: Raw wire bytes.
+/// - [off]: Current byte offset.
+/// - [end_off]: Exclusive slice end offset.
+/// - [rem]: Remaining rows to decode.
+/// - [acc]: Accumulated rows.
+///
+/// ## Returns
+/// `#ok(rows, next_off)` or `#certTruncated`.
+local decode_pb_rows(data: [int], off: int, end_off: int, rem: int, acc: [PresburgerRow]) -> #ok(PbRowsDec)
+  | #certTruncated = if rem <= 0 { #ok(PbRowsDec(rows: acc, next_off: off)) } else if off
+  + PRESBURGER_ROW_BYTES
+  + U32_BYTES
+  > end_off { #certTruncated } else {
+  row = PresburgerRow(
+    a0: read_s32_le(data, off),
+    a1: read_s32_le(data, off + 4),
+    a2: read_s32_le(data, off + 8),
+    a3: read_s32_le(data, off + 12),
+    rhs: read_s32_le(data, off + 16),
+    lambda: read_s32_le(data, off + 20),
+  );
+  decode_pb_rows(data, off + 24, end_off, rem - 1, acc.push(row))
+};
+
+/// Decodes [rem] Presburger certificates starting at [off].
+///
+/// ## Params
+/// - [data]: Raw wire bytes.
+/// - [off]: Current byte offset.
+/// - [end_off]: Exclusive slice end offset.
+/// - [rem]: Remaining certificates.
+/// - [acc]: Accumulated certificates.
+///
+/// ## Returns
+/// `#ok(certs, next_off)` or `#certTruncated`.
+local decode_pb_certs(data: [int], off: int, end_off: int, rem: int, acc: [PresburgerCert]) -> #ok(PbCertsDec)
+  | #certTruncated = if rem <= 0 { #ok(PbCertsDec(certs: acc, next_off: off)) } else if off
+  + PRESBURGER_CERT_HDR_BYTES
+  + U32_BYTES
+  > end_off { #certTruncated } else {
+  nrows = read_u32_le(data, off);
+  if nrows < 0 || nrows > MAX_CERT_SECTION_ITEMS { #certTruncated } else {
+    t0 = read_s32_le(data, off + 4);
+    t1 = read_s32_le(data, off + 8);
+    t2 = read_s32_le(data, off + 12);
+    t3 = read_s32_le(data, off + 16);
+    trhs = read_s32_le(data, off + 20);
+    div_v = read_s32_le(data, off + 24);
+    match decode_pb_rows(data, off + 28, end_off, nrows, []) {
+      #certTruncated -> #certTruncated,
+      #ok(rd) -> {
+        c = PresburgerCert(
+          rows: rd.rows,
+          target_a0: t0,
+          target_a1: t1,
+          target_a2: t2,
+          target_a3: t3,
+          target_rhs: trhs,
+          divisor: div_v,
+        );
+        decode_pb_certs(data, rd.next_off, end_off, rem - 1, acc.push(c))
+      },
+    }
+  }
+};
+
+/// Decodes [rem] `EdgeFactHint` records starting at [off].
+///
+/// ## Params
+/// - [data]: Raw wire bytes.
+/// - [off]: Current byte offset.
+/// - [end_off]: Exclusive slice end offset.
+/// - [rem]: Remaining records.
+/// - [acc]: Accumulated records.
+///
+/// ## Returns
+/// `#ok(facts, next_off)` or `#certTruncated`.
+local decode_edge_facts(data: [int], off: int, end_off: int, rem: int, acc: [EdgeFactHint]) -> #ok(
+  EdgeFactsDec,
+)
+  | #certTruncated = if rem <= 0 { #ok(EdgeFactsDec(facts: acc, next_off: off)) } else if off
+  + EDGE_FACT_BYTES
+  > end_off { #certTruncated } else {
+  ef = EdgeFactHint(
+    pc: read_s32_le(data, off),
+    reg: read_s32_le(data, off + 4),
+    lo: read_s32_le(data, off + 8),
+    hi: read_s32_le(data, off + 12),
+    modulus: read_s32_le(data, off + 16),
+    rem: read_s32_le(data, off + 20),
+  );
+  decode_edge_facts(data, off + EDGE_FACT_BYTES, end_off, rem - 1, acc.push(ef))
+};
+
+/// Decodes [rem] `MOpStep` records starting at [off].
+///
+/// ## Params
+/// - [data]: Raw wire bytes.
+/// - [off]: Current byte offset.
+/// - [end_off]: Exclusive slice end offset.
+/// - [rem]: Remaining steps.
+/// - [acc]: Accumulated steps.
+///
+/// ## Returns
+/// `#ok(mops, next_off)` or `#certTruncated`.
+local decode_mops(data: [int], off: int, end_off: int, rem: int, acc: [MOpStep]) -> #ok(MopsDec)
+  | #certTruncated = if rem <= 0 { #ok(MopsDec(mops: acc, next_off: off)) } else if off + MOP_STEP_BYTES
+  > end_off { #certTruncated } else {
+  m = MOpStep(
+    kind: read_s32_le(data, off),
+    pc: read_s32_le(data, off + 4),
+    dst: read_s32_le(data, off + 8),
+    src1: read_s32_le(data, off + 12),
+    src2: read_s32_le(data, off + 16),
+    imm: read_s32_le(data, off + 20),
+    op_code: read_s32_le(data, off + 24),
+    read_mask: read_s32_le(data, off + 28),
+    write_mask: read_s32_le(data, off + 32),
+    secret_init_mask: read_s32_le(data, off + 36),
+  );
+  decode_mops(data, off + MOP_STEP_BYTES, end_off, rem - 1, acc.push(m))
+};
+
+/// Decodes [rem] `RelSegment` records starting at [off].
+///
+/// ## Params
+/// - [data]: Raw wire bytes.
+/// - [off]: Current byte offset.
+/// - [end_off]: Exclusive slice end offset.
+/// - [rem]: Remaining segments.
+/// - [acc]: Accumulated segments.
+///
+/// ## Returns
+/// `#ok(segs, next_off)` or `#certTruncated`.
+local decode_rel_segs(data: [int], off: int, end_off: int, rem: int, acc: [RelSegment]) -> #ok(RelSegsDec)
+  | #certTruncated = if rem <= 0 { #ok(RelSegsDec(segs: acc, next_off: off)) } else if off + REL_SEG_BYTES
+  > end_off { #certTruncated } else {
+  s = RelSegment(
+    seg_id: read_s32_le(data, off),
+    entry_pc: read_s32_le(data, off + 4),
+    exit_pc: read_s32_le(data, off + 8),
+    live_in_mask: read_s32_le(data, off + 12),
+    live_out_mask: read_s32_le(data, off + 16),
+    src_digest: read_s32_le(data, off + 20),
+    dst_digest: read_s32_le(data, off + 24),
+    meets_flag: read_s32_le(data, off + 28),
+  );
+  decode_rel_segs(data, off + REL_SEG_BYTES, end_off, rem - 1, acc.push(s))
+};
+
+/// Strictly decodes a [CertBundle] from [data]`[off .. off + len)`, failing closed on bad magic, unsupported
+/// version/ISA, truncated payloads, or trailing garbage bytes.
+///
+/// ## Params
+/// - [data]: Byte buffer containing the certificate payload.
+/// - [off]: Start byte offset.
+/// - [len]: Exact byte length of the certificate slice.
+///
+/// ## Returns
+/// `#ok(CertBundle)` or a fail-closed decode error atom.
+decode_cert_bundle(data: [int], off: int, len: int) -> #ok(CertBundle)
+  | #certTruncated
+  | #certBadMagic
+  | #certBadVersion
+  | #certBadIsa
+  | #certTrailingBytes {
+  end_off = off + len;
+  if off < 0 || len < CERT_HEADER_BYTES || end_off > data.len { #certTruncated } else if read_u8(data, off)
+    != CERT_MAGIC_0
+    || read_u8(data, off + 1) != CERT_MAGIC_1
+    || read_u8(data, off + 2) != CERT_MAGIC_2
+    || read_u8(data, off + 3) != CERT_MAGIC_3
+    || read_u8(data, off + 4) != CERT_MAGIC_4 { #certBadMagic } else {
+    ver = read_u8(data, off + 5);
+    isa = read_u8(data, off + 6);
+    flags = read_u8(data, off + 7);
+    if ver != CERT_VERSION_1 { #certBadVersion } else if isa != ISA_X86_64
+      && isa != ISA_AARCH64
+      && isa != ISA_RISCV64 { #certBadIsa } else {
+      hdr = CertHeader(
+        version: ver,
+        isa:,
+        flags:,
+        text_digest: read_u64_le(data, off + 8),
+        text_len: read_u64_le(data, off + 16),
+        presburger_count: read_u32_le(data, off + 24),
+        edge_fact_count: read_u32_le(data, off + 28),
+        mop_count: read_u32_le(data, off + 32),
+        rel_seg_count: read_u32_le(data, off + 36),
+        kernel_mask: read_u32_le(data, off + 40),
+      );
+      if hdr.presburger_count > MAX_CERT_SECTION_ITEMS
+        || hdr.edge_fact_count > MAX_CERT_SECTION_ITEMS
+        || hdr.mop_count > MAX_CERT_SECTION_ITEMS
+        || hdr.rel_seg_count > MAX_CERT_SECTION_ITEMS { #certTruncated } else {
+        decode_sections(data, off + CERT_HEADER_BYTES, end_off, hdr)
+      }
+    }
+  }
+}
+
+/// Decodes the four typed certificate sections following the validated header.
+///
+/// ## Params
+/// - [data]: Byte buffer.
+/// - [off]: Offset immediately after header.
+/// - [end_off]: Exclusive slice end offset.
+/// - [hdr]: Parsed [CertHeader].
+///
+/// ## Returns
+/// `#ok(CertBundle)` or `#certTruncated` / `#certTrailingBytes`.
+local decode_sections(data: [int], off: int, end_off: int, hdr: CertHeader) -> #ok(CertBundle)
+  | #certTruncated
+  | #certTrailingBytes = match decode_pb_certs(data, off, end_off, hdr.presburger_count, []) {
+  #certTruncated -> #certTruncated,
+  #ok(d1) -> match decode_edge_facts(data, d1.next_off, end_off, hdr.edge_fact_count, []) {
+    #certTruncated -> #certTruncated,
+    #ok(d2) -> match decode_mops(data, d2.next_off, end_off, hdr.mop_count, []) {
+      #certTruncated -> #certTruncated,
+      #ok(d3) -> match decode_rel_segs(data, d3.next_off, end_off, hdr.rel_seg_count, []) {
+        #certTruncated -> #certTruncated,
+        #ok(d4) -> if d4.next_off != end_off { #certTrailingBytes } else {
+          #ok(
+            CertBundle(
+              header: hdr,
+              presburger: d1.certs,
+              edge_facts: d2.facts,
+              mops: d3.mops,
+              rel_segments: d4.segs,
+            ),
+          )
+        },
+      },
+    },
+  },
+};

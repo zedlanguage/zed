@@ -1,0 +1,471 @@
+//! Strict fail-closed ELF64 little-endian binary reader and `.text` / `.zed.cert` extractor
+//! (`PortCaps = []`).
+//!
+//! Validates ELF64 magic, class, endianness, header size, section header table bounds, section alignment, and
+//! non-overlapping file ranges for all loadable/data sections before extracting `.text` and optional embedded
+//! `.zed.cert` payloads.
+
+import cert_format.{U32_BYTES, U64_BYTES, push_u32_le, push_u64_le, read_u32_le, read_u64_le, read_u8};
+
+/// ELF magic byte 0 (`0x7F`).
+ELF_MAGIC_0 = 127;
+
+/// ELF magic byte 1 (`'E'`).
+ELF_MAGIC_1 = 69;
+
+/// ELF magic byte 2 (`'L'`).
+ELF_MAGIC_2 = 76;
+
+/// ELF magic byte 3 (`'F'`).
+ELF_MAGIC_3 = 70;
+
+/// ELF class constant for 64-bit objects (`ELFCLASS64`).
+ELF_CLASS_64 = 2;
+
+/// ELF data encoding constant for little-endian (`ELFDATA2LSB`).
+ELF_DATA_LSB = 1;
+
+/// Minimum and standard byte size of an ELF64 file header (`Ehdr`).
+ELF64_EHDR_SIZE = 64;
+
+/// Minimum and standard byte size of an ELF64 section header (`Shdr`).
+ELF64_SHDR_SIZE = 64;
+
+/// Section type discriminant for `SHT_NULL`.
+SHT_NULL = 0;
+
+/// Section type discriminant for `SHT_PROGBITS`.
+SHT_PROGBITS = 1;
+
+/// Section type discriminant for `SHT_STRTAB`.
+SHT_STRTAB = 3;
+
+/// Section type discriminant for `SHT_NOBITS` (occupies zero bytes in file).
+SHT_NOBITS = 8;
+
+/// Offset of `e_shoff` inside `Elf64_Ehdr`.
+EHDR_OFF_SHOFF = 40;
+
+/// Offset of `e_ehsize` inside `Elf64_Ehdr`.
+EHDR_OFF_EHSIZE = 52;
+
+/// Offset of `e_shentsize` inside `Elf64_Ehdr`.
+EHDR_OFF_SHENTSIZE = 58;
+
+/// Offset of `e_shnum` inside `Elf64_Ehdr`.
+EHDR_OFF_SHNUM = 60;
+
+/// Offset of `e_shstrndx` inside `Elf64_Ehdr`.
+EHDR_OFF_SHSTRNDX = 62;
+
+/// Offset of `sh_name` inside `Elf64_Shdr`.
+SHDR_OFF_NAME = 0;
+
+/// Offset of `sh_type` inside `Elf64_Shdr`.
+SHDR_OFF_TYPE = 4;
+
+/// Offset of `sh_offset` inside `Elf64_Shdr`.
+SHDR_OFF_OFFSET = 24;
+
+/// Offset of `sh_size` inside `Elf64_Shdr`.
+SHDR_OFF_SIZE = 32;
+
+/// Offset of `sh_addralign` inside `Elf64_Shdr`.
+SHDR_OFF_ALIGN = 48;
+
+/// Extracted ELF64 section metadata and `.text` / `.zed.cert` slice descriptors.
+///
+/// ## Fields
+/// - [text_off]: File byte offset of `.text`.
+/// - [text_len]: File byte length of `.text`.
+/// - [has_cert_sec]: `true` when an embedded `.zed.cert` section was found.
+/// - [cert_off]: File byte offset of `.zed.cert` (or `0` when absent).
+/// - [cert_len]: File byte length of `.zed.cert` (or `0` when absent).
+/// - [section_count]: Total validated section header count.
+struct ElfImageInfo {
+  text_off: int,
+  text_len: int,
+  has_cert_sec: bool,
+  cert_off: int,
+  cert_len: int,
+  section_count: int,
+}
+
+/// Half-open file byte interval `[start, end_off)` for section non-overlap checks.
+///
+/// ## Fields
+/// - [start]: Inclusive start file offset.
+/// - [end_off]: Exclusive end file offset.
+struct FileSpan { start: int, end_off: int }
+
+/// Reads an unsigned 16-bit little-endian integer from [data] at [off].
+///
+/// ## Params
+/// - [data]: Byte buffer.
+/// - [off]: Byte offset.
+///
+/// ## Returns
+/// Decoded 16-bit unsigned integer or `-1` if out of bounds.
+local read_u16_le(data: [int], off: int) -> int = if off < 0 || off + 2 > data.len { -1 } else {
+  b0 = read_u8(data, off);
+  b1 = read_u8(data, off + 1);
+  b0 + b1 * 256
+};
+
+/// Appends an unsigned 16-bit little-endian integer [v] to [buf].
+///
+/// ## Params
+/// - [buf]: Target byte array.
+/// - [v]: Unsigned 16-bit value.
+///
+/// ## Returns
+/// Extended byte array.
+local push_u16_le(buf: [int], v: int) -> [int] = buf.push(v mod 256).push(v div 256 mod 256);
+
+/// Returns `true` when [n] is `0` or a positive power of two.
+///
+/// ## Params
+/// - [n]: Alignment value.
+///
+/// ## Returns
+/// `true` iff [n] is a valid ELF64 section alignment.
+local is_valid_align(n: int) -> bool = if n == 0 { true } else if n < 0 { false } else { is_pow2_loop(n) };
+
+/// Checks power-of-two property for positive [n].
+///
+/// ## Params
+/// - [n]: Positive integer.
+///
+/// ## Returns
+/// `true` iff [n] is a power of two.
+local is_pow2_loop(n: int) -> bool = if n == 1 { true } else if n mod 2 != 0 { false } else {
+  is_pow2_loop(n div 2)
+};
+
+/// Checks whether the NUL-terminated ASCII string at [data]`[str_off..]` equals [want].
+///
+/// ## Params
+/// - [data]: ELF byte array.
+/// - [str_off]: Start offset inside `.shstrtab`.
+/// - [str_end]: Exclusive end offset of `.shstrtab`.
+/// - [want]: Expected ASCII byte array (without trailing NUL).
+///
+/// ## Returns
+/// `true` iff the NUL-terminated section name matches [want] exactly.
+local match_cstr(data: [int], str_off: int, str_end: int, want: [int]) -> bool = if str_off < 0
+  || str_off + want.len >= str_end { false } else { match_cstr_loop(data, str_off, want, 0) };
+
+/// Compares bytes of [want] against [data] starting at [str_off], then checks trailing NUL.
+///
+/// ## Params
+/// - [data]: ELF byte array.
+/// - [str_off]: Base offset in [data].
+/// - [want]: Expected ASCII bytes.
+/// - [idx]: Current comparison index.
+///
+/// ## Returns
+/// `true` iff all bytes match and the following byte is `0`.
+local match_cstr_loop(data: [int], str_off: int, want: [int], idx: int) -> bool = if idx >= want.len {
+  read_u8(data, str_off + idx) == 0
+} else {
+  b = read_u8(data, str_off + idx);
+  w = want[idx] else #outOfBounds -> -1;
+  if b != w { false } else { match_cstr_loop(data, str_off, want, idx + 1) }
+};
+
+/// Checks that [span] does not overlap any previously recorded file span in [spans].
+///
+/// ## Params
+/// - [spans]: Existing validated file spans.
+/// - [span]: New candidate [FileSpan].
+/// - [idx]: Current index into [spans].
+///
+/// ## Returns
+/// `true` iff [span] is disjoint from every span in [spans].
+local span_disjoint_all(spans: [FileSpan], span: FileSpan, idx: int) -> bool = if idx >= spans.len {
+  true
+} else {
+  cur = spans[idx] else #outOfBounds -> FileSpan(start: 0, end_off: 0);
+  overlaps = span.start < cur.end_off && cur.start < span.end_off;
+  if overlaps { false } else { span_disjoint_all(spans, span, idx + 1) }
+};
+
+/// ASCII bytes for `".text"`.
+///
+/// ## Returns
+/// Byte array for `".text"`.
+local name_dot_text() -> [int] = [46, 116, 101, 120, 116];
+
+/// ASCII bytes for `".zed.cert"`.
+///
+/// ## Returns
+/// Byte array for `".zed.cert"`.
+local name_dot_zed_cert() -> [int] = [46, 122, 101, 100, 46, 99, 101, 114, 116];
+
+/// Parses and validates an ELF64 little-endian binary from [data], extracting `.text` and optional
+/// `.zed.cert` file offsets and lengths fail-closed.
+///
+/// ## Params
+/// - [data]: Raw ELF64 binary bytes.
+///
+/// ## Returns
+/// `#ok(ElfImageInfo)` on valid ELF64 or a structured failure atom on any corruption/overlap.
+parse_elf64(data: [int]) -> #ok(ElfImageInfo)
+  | #elfTruncated
+  | #elfBadMagic
+  | #elfBadHeader
+  | #elfSectionOob
+  | #elfBadAlign
+  | #elfSectionOverlap
+  | #elfMissingText {
+  if data.len < ELF64_EHDR_SIZE { #elfTruncated } else if read_u8(data, 0) != ELF_MAGIC_0
+    || read_u8(data, 1) != ELF_MAGIC_1
+    || read_u8(data, 2) != ELF_MAGIC_2
+    || read_u8(data, 3) != ELF_MAGIC_3 { #elfBadMagic } else if read_u8(data, 4) != ELF_CLASS_64
+    || read_u8(data, 5) != ELF_DATA_LSB { #elfBadHeader } else {
+    shoff = read_u64_le(data, EHDR_OFF_SHOFF);
+    ehsize = read_u16_le(data, EHDR_OFF_EHSIZE);
+    shentsize = read_u16_le(data, EHDR_OFF_SHENTSIZE);
+    shnum = read_u16_le(data, EHDR_OFF_SHNUM);
+    shstrndx = read_u16_le(data, EHDR_OFF_SHSTRNDX);
+    sh_table_end = shoff + shnum * shentsize;
+    if ehsize < ELF64_EHDR_SIZE
+      || shentsize < ELF64_SHDR_SIZE
+      || shnum <= 0
+      || shstrndx < 0
+      || shstrndx >= shnum
+      || shoff < ELF64_EHDR_SIZE
+      || sh_table_end > data.len { #elfBadHeader } else {
+      str_sh = shoff + shstrndx * shentsize;
+      str_type = read_u32_le(data, str_sh + SHDR_OFF_TYPE);
+      str_off = read_u64_le(data, str_sh + SHDR_OFF_OFFSET);
+      str_size = read_u64_le(data, str_sh + SHDR_OFF_SIZE);
+      if str_type != SHT_STRTAB || str_off < ELF64_EHDR_SIZE || str_off + str_size > data.len {
+        #elfSectionOob
+      } else {
+        init_spans = [
+          FileSpan(start: 0, end_off: ELF64_EHDR_SIZE),
+          FileSpan(start: shoff, end_off: sh_table_end),
+        ];
+        scan_sections(
+          data,
+          shoff,
+          shentsize,
+          shnum,
+          str_off,
+          str_off + str_size,
+          0,
+          init_spans,
+          -1,
+          0,
+          false,
+          0,
+          0,
+        )
+      }
+    }
+  }
+}
+
+/// Scans all [shnum] section headers, validating bounds, alignment, and non-overlap.
+///
+/// ## Params
+/// - [data]: Raw ELF64 bytes.
+/// - [shoff]: Section header table offset.
+/// - [shentsize]: Bytes per section header.
+/// - [shnum]: Section header count.
+/// - [str_off]: Start offset of `.shstrtab`.
+/// - [str_end]: Exclusive end offset of `.shstrtab`.
+/// - [idx]: Current section index.
+/// - [spans]: Accumulated validated file spans.
+/// - [text_off]: Found `.text` offset or `-1`.
+/// - [text_len]: Found `.text` size.
+/// - [has_cert]: Whether `.zed.cert` has been found.
+/// - [cert_off]: Found `.zed.cert` offset.
+/// - [cert_len]: Found `.zed.cert` size.
+///
+/// ## Returns
+/// Validated `#ok(ElfImageInfo)` or a fail-closed ELF error atom.
+local scan_sections(
+  data: [int],
+  shoff: int,
+  shentsize: int,
+  shnum: int,
+  str_off: int,
+  str_end: int,
+  idx: int,
+  spans: [FileSpan],
+  text_off: int,
+  text_len: int,
+  has_cert: bool,
+  cert_off: int,
+  cert_len: int,
+) -> #ok(ElfImageInfo) | #elfSectionOob | #elfBadAlign | #elfSectionOverlap | #elfMissingText = if idx
+  >= shnum {
+  if text_off < 0 { #elfMissingText } else {
+    #ok(
+      ElfImageInfo(text_off:, text_len:, has_cert_sec: has_cert, cert_off:, cert_len:, section_count: shnum),
+    )
+  }
+} else {
+  base = shoff + idx * shentsize;
+  sh_name = read_u32_le(data, base + SHDR_OFF_NAME);
+  sh_type = read_u32_le(data, base + SHDR_OFF_TYPE);
+  sec_off = read_u64_le(data, base + SHDR_OFF_OFFSET);
+  sec_size = read_u64_le(data, base + SHDR_OFF_SIZE);
+  sec_align = read_u64_le(data, base + SHDR_OFF_ALIGN);
+  if !is_valid_align(sec_align) { #elfBadAlign } else if sh_type == SHT_NULL
+    || sh_type == SHT_NOBITS
+    || sec_size == 0 {
+    scan_sections(
+      data,
+      shoff,
+      shentsize,
+      shnum,
+      str_off,
+      str_end,
+      idx + 1,
+      spans,
+      text_off,
+      text_len,
+      has_cert,
+      cert_off,
+      cert_len,
+    )
+  } else if sec_off < ELF64_EHDR_SIZE || sec_size < 0 || sec_off + sec_size > data.len {
+    #elfSectionOob
+  } else {
+    sp = FileSpan(start: sec_off, end_off: sec_off + sec_size);
+    if !span_disjoint_all(spans, sp, 0) { #elfSectionOverlap } else {
+      is_text = match_cstr(data, str_off + sh_name, str_end, name_dot_text());
+      is_cert = match_cstr(data, str_off + sh_name, str_end, name_dot_zed_cert());
+      n_toff = if is_text then sec_off else text_off;
+      n_tlen = if is_text then sec_size else text_len;
+      n_hcert = if is_cert then true else has_cert;
+      n_coff = if is_cert then sec_off else cert_off;
+      n_clen = if is_cert then sec_size else cert_len;
+      scan_sections(
+        data,
+        shoff,
+        shentsize,
+        shnum,
+        str_off,
+        str_end,
+        idx + 1,
+        spans.push(sp),
+        n_toff,
+        n_tlen,
+        n_hcert,
+        n_coff,
+        n_clen,
+      )
+    }
+  }
+};
+
+/// Appends [n] zero bytes to [buf].
+///
+/// ## Params
+/// - [buf]: Target byte array.
+/// - [n]: Number of zero bytes to append.
+///
+/// ## Returns
+/// Zero-padded byte array.
+local push_zeros(buf: [int], n: int) -> [int] = if n <= 0 { buf } else { push_zeros(buf.push(0), n - 1) };
+
+/// Appends all bytes from [src] to [dst].
+///
+/// ## Params
+/// - [dst]: Destination byte array.
+/// - [src]: Source byte array.
+/// - [idx]: Current source index.
+///
+/// ## Returns
+/// Concatenated byte array.
+local append_bytes(dst: [int], src: [int], idx: int) -> [int] = if idx >= src.len { dst } else {
+  b = src[idx] else #outOfBounds -> 0;
+  append_bytes(dst.push(b), src, idx + 1)
+};
+
+/// Appends a single 64-byte `Elf64_Shdr` entry to [buf].
+///
+/// ## Params
+/// - [buf]: Target byte array.
+/// - [sh_name]: Offset in `.shstrtab`.
+/// - [sh_type]: Section type (`SHT_*`).
+/// - [sh_off]: File byte offset.
+/// - [sh_size]: File byte size.
+/// - [sh_align]: Section alignment.
+///
+/// ## Returns
+/// Byte array extended by 64 bytes.
+local push_shdr(buf: [int], sh_name: int, sh_type: int, sh_off: int, sh_size: int, sh_align: int) -> [int] {
+  b1 = push_u32_le(push_u32_le(buf, sh_name), sh_type);
+  b2 = push_u64_le(push_u64_le(b1, 0), 0);
+  b3 = push_u64_le(push_u64_le(b2, sh_off), sh_size);
+  b4 = push_u32_le(push_u32_le(b3, 0), 0);
+  push_u64_le(push_u64_le(b4, sh_align), 0)
+}
+
+/// Builds a canonical minimal ELF64 little-endian image containing `.text`, optional `.zed.cert`, and
+/// `.shstrtab` sections (useful for self-tests and differential parity harnesses).
+///
+/// ## Params
+/// - [text_bytes]: Raw `.text` machine code bytes.
+/// - [cert_bytes]: Optional `.zed.cert` payload bytes (empty array omits `.zed.cert`).
+///
+/// ## Returns
+/// Complete valid ELF64 byte array.
+build_synthetic_elf64(text_bytes: [int], cert_bytes: [int]) -> [int] {
+  has_cert = cert_bytes.len > 0;
+  shnum = if has_cert then 4 else 3;
+  shstrndx = shnum - 1;
+  // .shstrtab: "\0.text\0.shstrtab\0.zed.cert\0"
+  shstrtab = [
+    0,
+    46,
+    116,
+    101,
+    120,
+    116,
+    0,
+    46,
+    115,
+    104,
+    115,
+    116,
+    114,
+    116,
+    97,
+    98,
+    0,
+    46,
+    122,
+    101,
+    100,
+    46,
+    99,
+    101,
+    114,
+    116,
+    0,
+  ];
+  text_off = ELF64_EHDR_SIZE;
+  cert_off = text_off + text_bytes.len;
+  str_off = cert_off + cert_bytes.len;
+  shoff = str_off + shstrtab.len;
+  // 64-byte Elf64_Ehdr
+  e0 = [ELF_MAGIC_0, ELF_MAGIC_1, ELF_MAGIC_2, ELF_MAGIC_3, ELF_CLASS_64, ELF_DATA_LSB, 1];
+  e1 = push_zeros(e0, 9);
+  e2 = push_u32_le(push_u16_le(push_u16_le(e1, 2), 62), 1);
+  e3 = push_u64_le(push_u64_le(push_u64_le(e2, 0), 0), shoff);
+  e4 = push_u16_le(push_u16_le(push_u32_le(e3, 0), ELF64_EHDR_SIZE), 0);
+  e5 = push_u16_le(push_u16_le(push_u16_le(push_u16_le(e4, 0), ELF64_SHDR_SIZE), shnum), shstrndx);
+  body0 = append_bytes(e5, text_bytes, 0);
+  body1 = append_bytes(body0, cert_bytes, 0);
+  body2 = append_bytes(body1, shstrtab, 0);
+  s0 = push_shdr(body2, 0, SHT_NULL, 0, 0, 0);
+  s1 = push_shdr(s0, 1, SHT_PROGBITS, text_off, text_bytes.len, 16);
+  s2 = if has_cert then push_shdr(s1, 17, SHT_PROGBITS, cert_off, cert_bytes.len, 8) else s1;
+  push_shdr(s2, 7, SHT_STRTAB, str_off, shstrtab.len, 1)
+}

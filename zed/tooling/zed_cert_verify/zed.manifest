@@ -1,0 +1,6 @@
+// Package manifest for the standalone zero-compiler-dep binary certificate verifier.
+// All verification modules stay pure (PortCaps = []); only main receives minimal stdio/fs/MainArgs.
+
+version = "0.1.0";
+compiler = "0.1.0";
+grants = "main: fs, stdio, port(MainArgs), port(Files);";

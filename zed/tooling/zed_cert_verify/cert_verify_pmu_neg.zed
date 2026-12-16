@@ -1,0 +1,49 @@
+//! Fail-closed quadratic negative control for `zedc bench --require-pmu` (`PortCaps = []`).
+//!
+//! - expect-bench-fail: bench_zero_quadratic_cert_scan WorkLimitExceeded
+//!
+//! Proves the hardware-PMU scaling harness rejects an accidental `O(|C|^2)` pairwise certificate scan (`~64x`
+//! retired instructions at `1x -> 8x`, failing the `10.5x` linear hard cap).
+
+/// Inner pairwise scan counting `(i + j) mod 5 == 0` over `j in [j, n)`.
+///
+/// ## Params
+/// - [i]: Outer certificate index.
+/// - [j]: Inner certificate index.
+/// - [n]: Certificate count.
+/// - [acc]: Running match count.
+///
+/// ## Returns
+/// Accumulated pair count for row [i].
+local inner_pair_scan(i: int, j: int, n: int, acc: int) -> int = if j >= n { acc } else {
+  hit = if (i + j) mod 5 == 0 then 1 else 0;
+  inner_pair_scan(i, j + 1, n, acc + hit)
+};
+
+/// Outer `O(n^2)` pairwise certificate scan (deliberate quadratic negative control).
+///
+/// ## Params
+/// - [i]: Current outer index.
+/// - [n]: Certificate count.
+/// - [acc]: Running match count.
+///
+/// ## Returns
+/// Total matching pairs over `0 <= i < j < n`.
+local outer_pair_scan(i: int, n: int, acc: int) -> int = if i >= n { acc } else {
+  outer_pair_scan(i + 1, n, inner_pair_scan(i, i + 1, n, acc))
+};
+
+/// Deliberate `O(n^2)` negative-control benchmark expected to fail with `WorkLimitExceeded`.
+///
+/// ## Params
+/// - [n]: Certificate count.
+///
+/// ## Returns
+/// Total matching pairs.
+bench_zero_quadratic_cert_scan(n: int) -> int = outer_pair_scan(0, n, 0);
+
+/// Functional sanity test pinning the negative-control helper's deterministic output.
+///
+/// ## Returns
+/// `true` iff `bench_zero_quadratic_cert_scan(10)` returns `9`.
+test_quadratic_neg_control_value() -> bool = bench_zero_quadratic_cert_scan(10) == 9;

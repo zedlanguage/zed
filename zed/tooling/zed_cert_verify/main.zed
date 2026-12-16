@@ -1,0 +1,378 @@
+//! Standalone zero-compiler-dependency binary certificate verifier CLI (`zed_cert_verify`).
+//!
+//! Least-privilege boundary: this module is the ONLY unit in `zed_cert_verify` granted
+//! `stdio, fs, port(MainArgs)` in `zed.manifest`. All ELF64 parsing, certificate decoding, cutting-plane
+//! Presburger checking, `EdgeFact`, `MOp`, `RelSegment`, and `@cryptosafe` verification execute inside pure
+//! (`PortCaps = []`) modules.
+//!
+//! Usage:
+//! - `zed_cert_verify verify <bin> [--cert <p>] [--json] [--strict-cryptosafe] [--require-kernels <m>]`
+//! - `zed_cert_verify --self-check [--json]`
+
+import verify_core.{VerifyOptions, format_report, verify_binary_and_cert};
+
+/// Bitmask requiring all four proof kernels (Lean 4 + Rocq + Isabelle/HOL + Metamath Zero).
+KERNEL_ALL_MASK = 15;
+
+/// Exit code returned when certificate verification succeeds.
+EXIT_OK = 0;
+
+/// Exit code returned when certificate verification fails closed or CLI input is invalid.
+EXIT_FAIL = 1;
+
+/// Synthetic ELF magic byte 0 (`0x7f`) for lightweight CLI `--self-check`.
+ELF_MAGIC_0 = 127;
+
+/// Synthetic ELF magic byte 1 (`'E'`) for lightweight CLI `--self-check`.
+ELF_MAGIC_1 = 69;
+
+/// Synthetic ELF magic byte 2 (`'L'`) for lightweight CLI `--self-check`.
+ELF_MAGIC_2 = 76;
+
+/// Synthetic ELF magic byte 3 (`'F'`) for lightweight CLI `--self-check`.
+ELF_MAGIC_3 = 70;
+
+/// Buffered CLI execution outcome returned to `main` for final stdio emission.
+///
+/// ## Fields
+/// - [ok]: `true` when the CLI command succeeded (`EXIT_OK`).
+/// - [stdout_text]: Text to emit on standard output.
+/// - [stderr_text]: Text to emit on standard error.
+struct CliOut { ok: bool, stdout_text: Utf8String, stderr_text: Utf8String }
+
+/// Parsed CLI command and options.
+///
+/// ## Fields
+/// - [mode]: `"verify"`, `"self_check"`, `"help"`, or `"error"`.
+/// - [binary_path]: Path to the target ELF64 binary.
+/// - [cert_path]: Optional path to a sidecar certificate file.
+/// - [has_cert]: `true` when `--cert <path>` was provided.
+/// - [as_json]: Emit JSON report when `true`.
+/// - [strict_cryptosafe]: Enforce `@cryptosafe` trace verification unconditionally.
+/// - [require_kernels]: Required proof-kernel attestation bitmask (`0..15`).
+/// - [error_msg]: Parse error detail when `mode == "error"`.
+struct CliConfig {
+  mode: Utf8String,
+  binary_path: Utf8String,
+  cert_path: Utf8String,
+  has_cert: bool,
+  as_json: bool,
+  strict_cryptosafe: bool,
+  require_kernels: int,
+  error_msg: Utf8String,
+}
+
+/// Converts a `Bytes` buffer into an `[int]` byte slice in `O(n)` time.
+///
+/// ## Params
+/// - [buf]: Source `Bytes` buffer.
+/// - [idx]: Current byte index.
+/// - [acc]: Accumulated `[int]` bytes.
+///
+/// ## Returns
+/// Byte array with values in `0..255`.
+local bytes_to_ints(buf: Bytes, idx: int, acc: [int]) -> [int] = if idx >= len(buf) { acc } else {
+  b = buf[idx] else #outOfBounds -> 0;
+  bytes_to_ints(buf, idx + 1, acc.push(b))
+};
+
+/// Parses a 4-bit proof-kernel attestation mask (`"0"`..`"15"` or `"all"`).
+///
+/// ## Params
+/// - [s]: CLI mask argument.
+///
+/// ## Returns
+/// Parsed bitmask in `0..15`, or `-1` on invalid input.
+local parse_kernel_mask(s: Utf8String) -> int = match s {
+  "0" -> 0,
+  "1" -> 1,
+  "2" -> 2,
+  "3" -> 3,
+  "4" -> 4,
+  "5" -> 5,
+  "6" -> 6,
+  "7" -> 7,
+  "8" -> 8,
+  "9" -> 9,
+  "10" -> 10,
+  "11" -> 11,
+  "12" -> 12,
+  "13" -> 13,
+  "14" -> 14,
+  "15" -> 15,
+  "all" -> KERNEL_ALL_MASK,
+  _ -> -1,
+};
+
+/// Builds an error [CliConfig] carrying [msg].
+///
+/// ## Params
+/// - [msg]: Human-readable CLI argument error.
+///
+/// ## Returns
+/// [CliConfig] with `mode = "error"`.
+local cli_error(msg: Utf8String) -> CliConfig = CliConfig(
+  mode: "error",
+  binary_path: "",
+  cert_path: "",
+  has_cert: false,
+  as_json: false,
+  strict_cryptosafe: false,
+  require_kernels: 0,
+  error_msg: msg,
+);
+
+/// Parses optional flags starting at [idx] in [args] into [cfg].
+///
+/// ## Params
+/// - [args]: Raw CLI argument slice.
+/// - [idx]: Current argument index.
+/// - [cfg]: Running [CliConfig].
+///
+/// ## Returns
+/// Finalized [CliConfig] or `"error"` on unknown/malformed flags.
+local parse_flags(args: [Utf8String], idx: int, cfg: CliConfig) -> CliConfig = if idx >= args.len {
+  cfg
+} else {
+  arg = args[idx] else #outOfBounds -> "";
+  if arg == "--json" {
+    parse_flags(
+      args,
+      idx + 1,
+      CliConfig(
+        mode: cfg.mode,
+        binary_path: cfg.binary_path,
+        cert_path: cfg.cert_path,
+        has_cert: cfg.has_cert,
+        as_json: true,
+        strict_cryptosafe: cfg.strict_cryptosafe,
+        require_kernels: cfg.require_kernels,
+        error_msg: cfg.error_msg,
+      ),
+    )
+  } else if arg == "--strict-cryptosafe" {
+    parse_flags(
+      args,
+      idx + 1,
+      CliConfig(
+        mode: cfg.mode,
+        binary_path: cfg.binary_path,
+        cert_path: cfg.cert_path,
+        has_cert: cfg.has_cert,
+        as_json: cfg.as_json,
+        strict_cryptosafe: true,
+        require_kernels: cfg.require_kernels,
+        error_msg: cfg.error_msg,
+      ),
+    )
+  } else if arg == "--cert" {
+    if idx + 1 >= args.len { cli_error("missing value for --cert") } else {
+      cpath = args[idx + 1] else #outOfBounds -> "";
+      parse_flags(
+        args,
+        idx + 2,
+        CliConfig(
+          mode: cfg.mode,
+          binary_path: cfg.binary_path,
+          cert_path: cpath,
+          has_cert: true,
+          as_json: cfg.as_json,
+          strict_cryptosafe: cfg.strict_cryptosafe,
+          require_kernels: cfg.require_kernels,
+          error_msg: cfg.error_msg,
+        ),
+      )
+    }
+  } else if arg == "--require-kernels" {
+    if idx + 1 >= args.len { cli_error("missing value for --require-kernels") } else {
+      raw_m = args[idx + 1] else #outOfBounds -> "";
+      mask = parse_kernel_mask(raw_m);
+      if mask < 0 { cli_error("invalid --require-kernels mask (expected 0..15 or all)") } else {
+        parse_flags(
+          args,
+          idx + 2,
+          CliConfig(
+            mode: cfg.mode,
+            binary_path: cfg.binary_path,
+            cert_path: cfg.cert_path,
+            has_cert: cfg.has_cert,
+            as_json: cfg.as_json,
+            strict_cryptosafe: cfg.strict_cryptosafe,
+            require_kernels: mask,
+            error_msg: cfg.error_msg,
+          ),
+        )
+      }
+    }
+  } else { cli_error("unknown argument: " ++ arg) }
+};
+
+/// Parses [args] into a [CliConfig], handling optional `argv[0]` binary prefix.
+///
+/// ## Params
+/// - [args]: Command-line arguments from `MainArgs.args`.
+///
+/// ## Returns
+/// Parsed [CliConfig].
+local parse_cli(args: [Utf8String]) -> CliConfig {
+  start = if args.len == 0 { 0 } else {
+    first = args[0] else #outOfBounds -> "";
+    if first == "verify" || first == "--self-check" || first == "--help" || first == "-h" { 0 } else { 1 }
+  };
+  if start >= args.len {
+    CliConfig(
+      mode: "self_check",
+      binary_path: "",
+      cert_path: "",
+      has_cert: false,
+      as_json: false,
+      strict_cryptosafe: true,
+      require_kernels: KERNEL_ALL_MASK,
+      error_msg: "",
+    )
+  } else {
+    cmd = args[start] else #outOfBounds -> "";
+    if cmd == "--help" || cmd == "-h" {
+      CliConfig(
+        mode: "help",
+        binary_path: "",
+        cert_path: "",
+        has_cert: false,
+        as_json: false,
+        strict_cryptosafe: false,
+        require_kernels: 0,
+        error_msg: "",
+      )
+    } else if cmd == "--self-check" {
+      base = CliConfig(
+        mode: "self_check",
+        binary_path: "",
+        cert_path: "",
+        has_cert: false,
+        as_json: false,
+        strict_cryptosafe: true,
+        require_kernels: KERNEL_ALL_MASK,
+        error_msg: "",
+      );
+      parse_flags(args, start + 1, base)
+    } else if cmd == "verify" {
+      if start + 1 >= args.len {
+        cli_error("usage: zed_cert_verify verify <bin> [--cert <p>] [--json] [--strict-cryptosafe]")
+      } else {
+        bpath = args[start + 1] else #outOfBounds -> "";
+        base = CliConfig(
+          mode: "verify",
+          binary_path: bpath,
+          cert_path: "",
+          has_cert: false,
+          as_json: false,
+          strict_cryptosafe: false,
+          require_kernels: 0,
+          error_msg: "",
+        );
+        parse_flags(args, start + 2, base)
+      }
+    } else { cli_error("unknown command: " ++ cmd) }
+  }
+}
+
+/// Runs lightweight fail-closed self-check on truncated and bad-magic ELF inputs.
+///
+/// ## Params
+/// - [as_json]: Emit JSON when `true`.
+///
+/// ## Returns
+/// [CliOut] with `ok = true` iff both fail-closed negative probes reject with expected status codes.
+local run_self_check(as_json: bool) -> CliOut {
+  opts = VerifyOptions(strict_cryptosafe: true, require_kernels: KERNEL_ALL_MASK);
+  r_small = verify_binary_and_cert([ELF_MAGIC_0, ELF_MAGIC_1, ELF_MAGIC_2, ELF_MAGIC_3], [], false, opts);
+  r_empty = verify_binary_and_cert([], [], false, opts);
+  out = format_report(r_small, as_json) ++ format_report(r_empty, as_json);
+  all_good = !r_small.ok
+    && r_small.status_code == "elf_truncated"
+    && !r_empty.ok
+    && r_empty.status_code == "elf_truncated";
+  CliOut(ok: all_good, stdout_text: out, stderr_text: "")
+}
+
+/// Executes `verify <binary>` by reading file bytes via `fs` and invoking the pure verifier core.
+///
+/// ## Params
+/// - [cfg]: Parsed CLI configuration.
+///
+/// ## Returns
+/// [CliOut] with `ok = true` when verified, or fail-closed rejection/error text.
+local run_verify_file(cfg: CliConfig) -> CliOut {
+  bin_read = readBytes(cfg.binary_path) else _ -> #readErr;
+  match bin_read {
+    #readErr -> CliOut(
+      ok: false,
+      stdout_text: "",
+      stderr_text: "error: failed to read binary: " ++ cfg.binary_path ++ "\n",
+    ),
+    bin_bytes -> {
+      elf_ints = bytes_to_ints(bin_bytes, 0, []);
+      if cfg.has_cert {
+        cert_read = readBytes(cfg.cert_path) else _ -> #readErr;
+        match cert_read {
+          #readErr -> CliOut(
+            ok: false,
+            stdout_text: "",
+            stderr_text: "error: failed to read cert: " ++ cfg.cert_path ++ "\n",
+          ),
+          cert_bytes -> {
+            cert_ints = bytes_to_ints(cert_bytes, 0, []);
+            opts = VerifyOptions(
+              strict_cryptosafe: cfg.strict_cryptosafe,
+              require_kernels: cfg.require_kernels,
+            );
+            rep = verify_binary_and_cert(elf_ints, cert_ints, true, opts);
+            CliOut(ok: rep.ok, stdout_text: format_report(rep, cfg.as_json), stderr_text: "")
+          },
+        }
+      } else {
+        opts = VerifyOptions(strict_cryptosafe: cfg.strict_cryptosafe, require_kernels: cfg.require_kernels);
+        rep = verify_binary_and_cert(elf_ints, [], false, opts);
+        CliOut(ok: rep.ok, stdout_text: format_report(rep, cfg.as_json), stderr_text: "")
+      }
+    },
+  }
+}
+
+/// Dispatches CLI arguments into a buffered [CliOut] result.
+///
+/// ## Params
+/// - [args]: Command-line arguments from `MainArgs.args`.
+///
+/// ## Returns
+/// Buffered [CliOut] containing exit status and stdio payloads.
+local dispatch_cli(args: [Utf8String]) -> CliOut {
+  cfg = parse_cli(args);
+  if cfg.mode == "help" {
+    CliOut(
+      ok: true,
+      stdout_text: "usage: zed_cert_verify verify <bin> [--cert <p>] [--json] [--strict-cryptosafe]\n",
+      stderr_text: "",
+    )
+  } else if cfg.mode == "self_check" { run_self_check(cfg.as_json) } else if cfg.mode == "verify" {
+    run_verify_file(cfg)
+  } else { CliOut(ok: false, stdout_text: "", stderr_text: "error: " ++ cfg.error_msg ++ "\n") }
+}
+
+/// Standalone CLI entrypoint for `zed_cert_verify`.
+///
+/// ## Params
+/// - [m]: `MainArgs` port providing CLI arguments and stdio streams.
+///
+/// ## Returns
+/// Process exit code (`0` on verified, `1` on fail-closed rejection or CLI error).
+main(m: MainArgs) -> int {
+  res = dispatch_cli(m.args);
+  if len(res.stderr_text) > 0 {
+    m.stderr <- res.stderr_text;
+    EXIT_FAIL
+  } else {
+    m.stdout <- res.stdout_text;
+    if res.ok then EXIT_OK else EXIT_FAIL
+  }
+}

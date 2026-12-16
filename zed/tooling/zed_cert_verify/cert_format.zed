@@ -1,0 +1,344 @@
+//! Canonical binary certificate wire format, data structures, and deterministic integrity digest for the
+//! standalone zero-compiler-dependency certificate verifier (`PortCaps = []`).
+
+/// Certificate magic byte 0 (`'Z'`).
+CERT_MAGIC_0 = 90;
+
+/// Certificate magic byte 1 (`'C'`).
+CERT_MAGIC_1 = 67;
+
+/// Certificate magic byte 2 (`'E'`).
+CERT_MAGIC_2 = 69;
+
+/// Certificate magic byte 3 (`'R'`).
+CERT_MAGIC_3 = 82;
+
+/// Certificate magic byte 4 (`'T'`).
+CERT_MAGIC_4 = 84;
+
+/// Certificate wire format version (`1`).
+CERT_VERSION_1 = 1;
+
+/// Fixed byte length of the serialized certificate header.
+CERT_HEADER_BYTES = 56;
+
+/// Fixed byte length of a single serialized Presburger row (`5 * 4` bytes).
+PRESBURGER_ROW_BYTES = 20;
+
+/// Fixed byte length of a serialized Presburger certificate header (`6 * 4` bytes).
+PRESBURGER_CERT_HDR_BYTES = 24;
+
+/// Fixed byte length of a serialized `EdgeFactHint` (`6 * 4` bytes).
+EDGE_FACT_BYTES = 24;
+
+/// Fixed byte length of a serialized `MOpStep` (`10 * 4` bytes).
+MOP_STEP_BYTES = 40;
+
+/// Fixed byte length of a serialized `RelSegment` (`8 * 4` bytes).
+REL_SEG_BYTES = 32;
+
+/// Bit mask for extracting a single unsigned byte.
+BYTE_MASK = 255;
+
+/// Bit shift per byte when encoding/decoding little-endian integers.
+BITS_PER_BYTE = 8;
+
+/// Number of bytes in a 32-bit little-endian integer.
+U32_BYTES = 4;
+
+/// Number of bytes in a 64-bit little-endian integer.
+U64_BYTES = 8;
+
+/// Bias added to signed 32-bit values when packing into unsigned 32-bit wire fields (`2^30`).
+SIGNED_WIRE_BIAS = 1073741824;
+
+/// ISA tag for x86-64 (`#x86_64`).
+ISA_X86_64 = 1;
+
+/// ISA tag for AArch64 (`#aarch64`).
+ISA_AARCH64 = 2;
+
+/// ISA tag for RISC-V 64 (`#riscv64`).
+ISA_RISCV64 = 3;
+
+/// Kernel attestation bit for `native_decide`.
+KERNEL_BIT_NATIVE_DECIDE = 1;
+
+/// Kernel attestation bit for `leanchecker --fresh` (`--kernel-only --trust=0`).
+KERNEL_BIT_LEAN_KERNEL = 2;
+
+/// Kernel attestation bit for `lean4lean`.
+KERNEL_BIT_LEAN4LEAN = 4;
+
+/// Kernel attestation bit for `nanoda`.
+KERNEL_BIT_NANODA = 8;
+
+/// Certificate header flag requesting strict `@cryptosafe` verification.
+CERT_FLAG_CRYPTOSAFE = 1;
+
+/// Initial 64-bit FNV-1a-style deterministic mixing seed (fits in positive signed 64-bit).
+DIGEST_INIT_SEED = 2166136261;
+
+/// Deterministic prime multiplier for integrity hashing.
+DIGEST_PRIME_MUL = 16777619;
+
+/// Mersenne prime modulus (`2^31 - 1`) keeping `(acc + b) * DIGEST_PRIME_MUL` strictly within `i64`.
+DIGEST_MODULUS = 2147483647;
+
+/// Parsed certificate header describing the target binary and section counts.
+///
+/// ## Fields
+/// - [version]: Wire format version (must equal `CERT_VERSION_1`).
+/// - [isa]: Target ISA discriminant (`ISA_X86_64`, `ISA_AARCH64`, or `ISA_RISCV64`).
+/// - [flags]: Bitmask of verification flags (e.g., `CERT_FLAG_CRYPTOSAFE`).
+/// - [text_digest]: Expected deterministic digest of the binary `.text` section.
+/// - [text_len]: Expected byte length of the binary `.text` section.
+/// - [presburger_count]: Number of cutting-plane Presburger certificates.
+/// - [edge_fact_count]: Number of per-PC `EdgeFactHint` records.
+/// - [mop_count]: Number of `MOpStep` micro-operations.
+/// - [rel_seg_count]: Number of `RelSegment` relational equivalence entries.
+/// - [kernel_mask]: Bitmask of independent proof kernels attesting this certificate.
+struct CertHeader {
+  version: int,
+  isa: int,
+  flags: int,
+  text_digest: int,
+  text_len: int,
+  presburger_count: int,
+  edge_fact_count: int,
+  mop_count: int,
+  rel_seg_count: int,
+  kernel_mask: int,
+}
+
+/// Single linear inequality row `a0*x0 + a1*x1 + a2*x2 + a3*x3 <= rhs` with Farkas multiplier [lambda].
+///
+/// ## Fields
+/// - [a0]: Coefficient for variable 0.
+/// - [a1]: Coefficient for variable 1.
+/// - [a2]: Coefficient for variable 2.
+/// - [a3]: Coefficient for variable 3.
+/// - [rhs]: Right-hand side bound.
+/// - [lambda]: Non-negative Farkas multiplier (`lambda >= 0`).
+struct PresburgerRow { a0: int, a1: int, a2: int, a3: int, rhs: int, lambda: int }
+
+/// Zero-search Farkas / Chvatal-Gomory cutting-plane Presburger certificate.
+///
+/// ## Fields
+/// - [rows]: Source linear inequality rows and non-negative multipliers.
+/// - [target_a0]: Target coefficient for variable 0.
+/// - [target_a1]: Target coefficient for variable 1.
+/// - [target_a2]: Target coefficient for variable 2.
+/// - [target_a3]: Target coefficient for variable 3.
+/// - [target_rhs]: Target upper bound after cutting-plane division by [divisor].
+/// - [divisor]: Positive integer cutting-plane divisor (`divisor >= 1`).
+struct PresburgerCert {
+  rows: [PresburgerRow],
+  target_a0: int,
+  target_a1: int,
+  target_a2: int,
+  target_a3: int,
+  target_rhs: int,
+  divisor: int,
+}
+
+/// Per-PC `EdgeFact` interval and congruence hint.
+///
+/// ## Fields
+/// - [pc]: Program counter index.
+/// - [reg]: Architectural register index.
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound (`lo <= hi`).
+/// - [modulus]: Positive congruence modulus (`modulus >= 1`).
+/// - [rem]: Congruence remainder (`0 <= rem < modulus`).
+struct EdgeFactHint { pc: int, reg: int, lo: int, hi: int, modulus: int, rem: int }
+
+/// Deterministic ISA-generic `MOp` micro-operation record.
+///
+/// ## Fields
+/// - [kind]: Micro-op kind discriminant (`0..8`).
+/// - [pc]: Program counter index.
+/// - [dst]: Destination register index (or `-1` if none).
+/// - [src1]: First source register index (or `-1` if none).
+/// - [src2]: Second source register index (or `-1` if none).
+/// - [imm]: Immediate value or branch target PC.
+/// - [op_code]: ISA-specific operation code for constant-time whitelist checks.
+/// - [read_mask]: Register read bitmask for `#opaque` footprint checks.
+/// - [write_mask]: Register write bitmask for `#opaque` footprint checks.
+/// - [secret_init_mask]: Entry secret-taint register bitmask (used on PC 0 or `#sys`).
+struct MOpStep {
+  kind: int,
+  pc: int,
+  dst: int,
+  src1: int,
+  src2: int,
+  imm: int,
+  op_code: int,
+  read_mask: int,
+  write_mask: int,
+  secret_init_mask: int,
+}
+
+/// Relational `Meets` + `PartialEquiv` segment invariant record.
+///
+/// ## Fields
+/// - [seg_id]: Segment identifier.
+/// - [entry_pc]: Inclusive entry PC of the segment.
+/// - [exit_pc]: Exclusive exit PC of the segment (`entry_pc < exit_pc`).
+/// - [live_in_mask]: Architectural registers live at segment entry.
+/// - [live_out_mask]: Architectural registers live at segment exit.
+/// - [src_digest]: Source IR/reference digest.
+/// - [dst_digest]: Target native segment digest.
+/// - [meets_flag]: Non-zero (`1`) iff `Meets` + `PartialEquiv` obligation discharged.
+struct RelSegment {
+  seg_id: int,
+  entry_pc: int,
+  exit_pc: int,
+  live_in_mask: int,
+  live_out_mask: int,
+  src_digest: int,
+  dst_digest: int,
+  meets_flag: int,
+}
+
+/// Complete decoded certificate bundle.
+///
+/// ## Fields
+/// - [header]: Parsed [CertHeader].
+/// - [presburger]: Cutting-plane Presburger certificates.
+/// - [edge_facts]: Per-PC `EdgeFactHint` records.
+/// - [mops]: Decoded `MOpStep` sequence.
+/// - [rel_segments]: Relational equivalence segments.
+struct CertBundle {
+  header: CertHeader,
+  presburger: [PresburgerCert],
+  edge_facts: [EdgeFactHint],
+  mops: [MOpStep],
+  rel_segments: [RelSegment],
+}
+
+/// Reads a single unsigned byte from [data] at [off], returning `-1` if out of bounds.
+///
+/// ## Params
+/// - [data]: Byte buffer.
+/// - [off]: Byte offset.
+///
+/// ## Returns
+/// Byte value `0..255` or `-1` on out-of-bounds.
+read_u8(data: [int], off: int) -> int = if off < 0 || off >= data.len { -1 } else {
+  data[off] else #outOfBounds -> -1
+};
+
+/// Reads an unsigned 32-bit little-endian integer from [data] at [off].
+///
+/// ## Params
+/// - [data]: Byte buffer.
+/// - [off]: Starting byte offset.
+///
+/// ## Returns
+/// Decoded 32-bit integer or `-1` if truncated.
+read_u32_le(data: [int], off: int) -> int = if off < 0 || off + U32_BYTES > data.len { -1 } else {
+  b0 = read_u8(data, off);
+  b1 = read_u8(data, off + 1);
+  b2 = read_u8(data, off + 2);
+  b3 = read_u8(data, off + 3);
+  b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+};
+
+/// Reads a signed 32-bit wire field biased by `SIGNED_WIRE_BIAS`.
+///
+/// ## Params
+/// - [data]: Byte buffer.
+/// - [off]: Starting byte offset.
+///
+/// ## Returns
+/// Unbiased signed integer.
+read_s32_le(data: [int], off: int) -> int = read_u32_le(data, off) - SIGNED_WIRE_BIAS;
+
+/// Reads a non-negative 64-bit little-endian integer (lower 61 bits) from [data] at [off].
+///
+/// ## Params
+/// - [data]: Byte buffer.
+/// - [off]: Starting byte offset.
+///
+/// ## Returns
+/// Decoded 64-bit integer or `-1` if truncated.
+read_u64_le(data: [int], off: int) -> int = if off < 0 || off + U64_BYTES > data.len { -1 } else {
+  lo = read_u32_le(data, off);
+  hi = read_u32_le(data, off + U32_BYTES);
+  lo + hi * 4294967296
+};
+
+/// Appends an unsigned 32-bit little-endian integer [v] to [buf].
+///
+/// ## Params
+/// - [buf]: Target byte array.
+/// - [v]: Non-negative integer value.
+///
+/// ## Returns
+/// Extended byte array.
+push_u32_le(buf: [int], v: int) -> [int] {
+  b0 = v mod 256;
+  b1 = v div 256 mod 256;
+  b2 = v div 65536 mod 256;
+  b3 = v div 16777216 mod 256;
+  buf.push(b0).push(b1).push(b2).push(b3)
+}
+
+/// Appends a signed 32-bit integer [v] biased by `SIGNED_WIRE_BIAS` to [buf].
+///
+/// ## Params
+/// - [buf]: Target byte array.
+/// - [v]: Signed integer value.
+///
+/// ## Returns
+/// Extended byte array.
+push_s32_le(buf: [int], v: int) -> [int] = push_u32_le(buf, v + SIGNED_WIRE_BIAS);
+
+/// Appends a non-negative 64-bit little-endian integer [v] to [buf].
+///
+/// ## Params
+/// - [buf]: Target byte array.
+/// - [v]: Non-negative 64-bit integer value.
+///
+/// ## Returns
+/// Extended byte array.
+push_u64_le(buf: [int], v: int) -> [int] {
+  lo = v mod 4294967296;
+  hi = v div 4294967296;
+  push_u32_le(push_u32_le(buf, lo), hi)
+}
+
+/// Computes the deterministic 61-bit integrity digest over [data]`[off .. off + len)`.
+///
+/// ## Params
+/// - [data]: Byte array.
+/// - [off]: Start offset.
+/// - [len]: Byte count.
+///
+/// ## Returns
+/// Deterministic integrity digest in `[0, DIGEST_MODULUS)`.
+compute_slice_digest(data: [int], off: int, len: int) -> int = digest_loop(
+  data,
+  off,
+  0,
+  len,
+  DIGEST_INIT_SEED mod DIGEST_MODULUS,
+);
+
+/// Tail-recursive digest accumulator over `data[base + rel]` for `rel in 0..len`.
+///
+/// ## Params
+/// - [data]: Byte array.
+/// - [base]: Slice start offset.
+/// - [rel]: Relative byte index from [base].
+/// - [len]: Total slice byte length.
+/// - [acc]: Running digest state.
+///
+/// ## Returns
+/// Final offset-independent digest value.
+local digest_loop(data: [int], base: int, rel: int, len: int, acc: int) -> int = if rel >= len { acc } else {
+  b = data[base + rel] else #outOfBounds -> 0;
+  next = ((acc + b + 1) * DIGEST_PRIME_MUL + rel) mod DIGEST_MODULUS;
+  digest_loop(data, base, rel + 1, len, next)
+};
