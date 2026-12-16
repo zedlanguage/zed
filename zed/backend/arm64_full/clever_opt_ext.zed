@@ -1,0 +1,289 @@
+//! Pure-Zed `clever-wasm` `CCMP`/`CCMN`, power-of-2 modulo, bounds guard, bitmask immediate, and
+//! store-to-load forwarding upgrades for `zed/backend/arm64_full/` (`PortCaps = []`).
+
+import consts.{
+  A64_COND_EQ,
+  A64_COND_LE,
+  A64_COND_NE,
+  A64_INSN_BYTES,
+  A64_OP_ADDS_IMM,
+  A64_OP_AND_REG,
+  A64_OP_B,
+  A64_OP_BRK,
+  A64_OP_B_COND,
+  A64_OP_CBNZ,
+  A64_OP_CBZ,
+  A64_OP_CMP_IMM,
+  A64_OP_CMP_REG,
+  A64_OP_MOVZ,
+  A64_OP_MUL,
+  A64_OP_SUB_IMM,
+  A64_OP_SUB_REG,
+  A64_OP_UDIV,
+  A64_REG_X0,
+  A64_REG_X16,
+  A64_REG_X17,
+  A64_REG_X8,
+  A64_REG_ZR,
+  A64_TRAP_DIV_ZERO,
+};
+
+import encode.{encode_inst, mk_inst};
+
+import encode_clever.{A64_COND_VS, A64_OP_AND_IMM, A64_OP_CCMP_IMM, A64_OP_EOR_IMM, arm64_encode_bitmask_imm};
+
+import encode_ext.{in_signed, in_unsigned, ok_r, ok_r30};
+
+import ir.{IrFunc};
+
+import ir_consts.{IR_CALL_DIRECT, IR_CALL_INDIRECT, IR_LOAD_OFF, IR_RC_OP, IR_STORE_OFF, IR_WIPE};
+
+import isa_tiers.{fill_i, gi, set_i};
+
+import lower_ops.{emit_w};
+
+/// Access width in bytes for 8-byte single-compare signed bounds guard (`8`).
+A64_BOUNDS_WIDTH_8 = 8;
+
+/// Trap code emitted on out-of-bounds memory access (`103`).
+A64_TRAP_OOB = 103;
+
+/// `NZCV` immediate setting `Z=1` (`0b0100 = 4`) for `||` `CCMP` short-circuit chains.
+A64_NZCV_Z_SET = 4;
+
+/// `NZCV` immediate clearing all flags (`0b0000 = 0`) for `&&` `CCMP` chains & `div_s` guard.
+A64_NZCV_CLEAR = 0;
+
+/// Sentinel indicating no forwarded store value (`-1`).
+local NO_FWD = -1;
+
+/// `uimm5` upper limit (`31`).
+local U5_MAX = 31;
+
+/// Instruction count skipped for the fast-path power-of-2 branch (`2`).
+local POW2_FAST_INSNS = 2;
+
+/// Instruction count skipped for the slow-path unsigned remainder (`4`).
+local POW2_SLOW_INSNS = 4;
+
+/// Instruction count skipped for the 2-instruction trap stub (`3`).
+local TRAP_STUB_SKIP = 3;
+
+/// Signed displacement bit width for `CBZ`/`CBNZ`/`B.cond` (`19`).
+local BR19_BITS = 19;
+
+// --- 1. `CCMP`/`CCMN` Predicate-Chain Fusion & 4-Insn `div_s` Overflow Guard ---
+
+/// Validates constant list for `cmp rn, #c0; ccmp rn, #ck, ...` (`c0 in 0..=4095`, `c1..ck in 0..=31`).
+local ccmp_consts_valid(consts: [int]) -> bool = if consts.len == 0 { false } else {
+  loop k {
+    initial .ok = in_unsigned(gi(consts, 0, -1), 12);
+    while k + 1 < consts.len && ok;
+    ck = gi(consts, k + 1, -1);
+    if ck < 0 || ck > U5_MAX {
+      ok' = false;
+    };
+  }.ok
+};
+
+/// Fuses a multi-constant equality disjunction `(x == c0) || (x == c1) || ...` (optionally pre-masked with
+/// `AND x16, rn, #mask` when `mask != -1`) into a branchless `cmp; ccmp; ccmp` chain.
+///
+/// Leaves `Z == 1` (`EQ`) iff any constant matched; fails closed returning `#invalidChain` otherwise.
+arm64_lower_ccmp_or_chain(ws: [int], rn: int, consts: [int], mask: int) -> [int] | #invalidChain {
+  if !ok_r30(rn) || !ccmp_consts_valid(consts) { #invalidChain } else {
+    c0 = gi(consts, 0, 0);
+    if mask != -1 {
+      enc13 = arm64_encode_bitmask_imm(mask);
+      if enc13 < 0 { #invalidChain } else {
+        w_m = emit_w(ws, mk_inst(A64_OP_AND_IMM, A64_REG_X16, rn, 0, 0, enc13, 0, 0));
+        w_c0 = emit_w(w_m, mk_inst(A64_OP_CMP_IMM, A64_REG_ZR, A64_REG_X16, 0, 0, c0, 0, 0));
+        loop k {
+          initial .out = w_c0;
+          while k + 1 < consts.len;
+          ck = gi(consts, k + 1, 0);
+          out' = emit_w(out, mk_inst(A64_OP_CCMP_IMM, 0, A64_REG_X16, 0, A64_NZCV_Z_SET, ck, A64_COND_NE, 0));
+        }.out
+      }
+    } else {
+      w_c0 = emit_w(ws, mk_inst(A64_OP_CMP_IMM, A64_REG_ZR, rn, 0, 0, c0, 0, 0));
+      loop k {
+        initial .out = w_c0;
+        while k + 1 < consts.len;
+        ck = gi(consts, k + 1, 0);
+        out' = emit_w(out, mk_inst(A64_OP_CCMP_IMM, 0, rn, 0, A64_NZCV_Z_SET, ck, A64_COND_NE, 0));
+      }.out
+    }
+  }
+}
+
+/// Fuses a multi-constant inequality conjunction `(x != c0) && (x != c1) && ...` into `cmp; ccmp; ccmp`.
+///
+/// Leaves `Z == 0` (`NE`) iff `x` differs from every constant in [consts]; fails closed on invalid inputs.
+arm64_lower_ccmp_and_chain(ws: [int], rn: int, consts: [int]) -> [int] | #invalidChain {
+  if !ok_r30(rn) || !ccmp_consts_valid(consts) { #invalidChain } else {
+    c0 = gi(consts, 0, 0);
+    w_c0 = emit_w(ws, mk_inst(A64_OP_CMP_IMM, A64_REG_ZR, rn, 0, 0, c0, 0, 0));
+    loop k {
+      initial .out = w_c0;
+      while k + 1 < consts.len;
+      ck = gi(consts, k + 1, 0);
+      out' = emit_w(out, mk_inst(A64_OP_CCMP_IMM, 0, rn, 0, A64_NZCV_Z_SET, ck, A64_COND_NE, 0));
+    }.out
+  }
+}
+
+/// Fuses a multi-register equality conjunction `(r0 == c0) && (r1 == c1) && ...` into `cmp; ccmp; ccmp`.
+///
+/// Uses `nzcv = #0` (`A64_NZCV_CLEAR`) with `cond = EQ` so `Z == 1` iff every register equals its constant.
+arm64_lower_ccmp_and_eq_regs(ws: [int], regs: [int], consts: [int]) -> [int] | #invalidChain {
+  if regs.len == 0 || regs.len != consts.len || !ccmp_consts_valid(consts) { #invalidChain } else {
+    regs_ok = loop k {
+      initial .ok = true;
+      while k < regs.len && ok;
+      if !ok_r30(gi(regs, k, -1)) {
+        ok' = false;
+      };
+    }.ok;
+    if !regs_ok { #invalidChain } else {
+      r0 = gi(regs, 0, 0);
+      c0 = gi(consts, 0, 0);
+      w_c0 = emit_w(ws, mk_inst(A64_OP_CMP_IMM, A64_REG_ZR, r0, 0, 0, c0, 0, 0));
+      loop k {
+        initial .out = w_c0;
+        while k + 1 < regs.len;
+        rk = gi(regs, k + 1, 0);
+        ck = gi(consts, k + 1, 0);
+        out' = emit_w(out, mk_inst(A64_OP_CCMP_IMM, 0, rk, 0, A64_NZCV_CLEAR, ck, A64_COND_EQ, 0));
+      }.out
+    }
+  }
+}
+
+/// Emits the 4-instruction AArch64 `div_s` overflow guard:
+/// `cbz rb, trap_zero_off; cmn rb, #1; ccmp ra, #1, #0, eq; b.vs trap_ovf_off`.
+///
+/// Fails closed returning `#invalidGuard` if registers are out of `0..=30` or branch displacements are
+/// misaligned or overflow signed 19-bit instruction offsets.
+arm64_lower_div_s_guard_4insn(ws: [int], ra: int, rb: int, trap_zero_off: int, trap_ovf_off: int) -> [int]
+  | #invalidGuard {
+  bad_disp = trap_zero_off mod A64_INSN_BYTES != 0
+    || trap_ovf_off mod A64_INSN_BYTES != 0
+    || !in_signed(trap_zero_off div A64_INSN_BYTES, BR19_BITS)
+    || !in_signed(trap_ovf_off div A64_INSN_BYTES, BR19_BITS);
+  if !ok_r30(ra) || !ok_r30(rb) || bad_disp { #invalidGuard } else {
+    w0 = emit_w(ws, mk_inst(A64_OP_CBZ, rb, 0, 0, 0, trap_zero_off, 0, 0));
+    w1 = emit_w(w0, mk_inst(A64_OP_ADDS_IMM, A64_REG_ZR, rb, 0, 0, 1, 0, 0));
+    w2 = emit_w(w1, mk_inst(A64_OP_CCMP_IMM, 0, ra, 0, A64_NZCV_CLEAR, 1, A64_COND_EQ, 0));
+    emit_w(w2, mk_inst(A64_OP_B_COND, 0, 0, 0, 0, trap_ovf_off, A64_COND_VS, 0))
+  }
+}
+
+// --- 2. Runtime Power-of-2 Unsigned Remainder & Single-Compare Signed Bounds Guard ---
+
+/// Lowers dynamic unsigned remainder `a %u d` via `(d & (d - 1)) == 0 ? a & (d - 1) : a %u d`.
+///
+/// Guards `d == 0` with `BRK #101` before testing power-of-2; uses `x16`, `x17`, `x8` as scratch.
+arm64_lower_dyn_urem_pow2_fast(ws: [int], rd: int, ra: int, rb: int) -> [int] | #invalidReg {
+  is_scr = rd == A64_REG_X16
+    || rd == A64_REG_X17
+    || rd == A64_REG_X8
+    || ra == A64_REG_X16
+    || ra == A64_REG_X17
+    || ra == A64_REG_X8
+    || rb == A64_REG_X16
+    || rb == A64_REG_X17
+    || rb == A64_REG_X8;
+  if !ok_r30(rd) || !ok_r30(ra) || !ok_r30(rb) || is_scr { #invalidReg } else {
+    w0 = emit_w(ws, mk_inst(A64_OP_CBNZ, rb, 0, 0, 0, TRAP_STUB_SKIP * A64_INSN_BYTES, 0, 0));
+    w1 = emit_w(w0, mk_inst(A64_OP_MOVZ, A64_REG_X0, 0, 0, 0, A64_TRAP_DIV_ZERO, 0, 0));
+    w2 = emit_w(w1, mk_inst(A64_OP_BRK, 0, 0, 0, 0, A64_TRAP_DIV_ZERO, 0, 0));
+    w3 = emit_w(w2, mk_inst(A64_OP_SUB_IMM, A64_REG_X16, rb, 0, 0, 1, 0, 0));
+    w4 = emit_w(w3, mk_inst(A64_OP_AND_REG, A64_REG_X17, rb, A64_REG_X16, 0, 0, 0, 0));
+    w5 = emit_w(w4, mk_inst(A64_OP_CBNZ, A64_REG_X17, 0, 0, 0, (POW2_FAST_INSNS + 1) * A64_INSN_BYTES, 0, 0));
+    w6 = emit_w(w5, mk_inst(A64_OP_AND_REG, rd, ra, A64_REG_X16, 0, 0, 0, 0));
+    w7 = emit_w(w6, mk_inst(A64_OP_B, 0, 0, 0, 0, POW2_SLOW_INSNS * A64_INSN_BYTES, 0, 0));
+    w8 = emit_w(w7, mk_inst(A64_OP_UDIV, A64_REG_X8, ra, rb, 0, 0, 0, 0));
+    w9 = emit_w(w8, mk_inst(A64_OP_MUL, A64_REG_X17, A64_REG_X8, rb, A64_REG_ZR, 0, 0, 0));
+    emit_w(w9, mk_inst(A64_OP_SUB_REG, rd, ra, A64_REG_X17, 0, 0, 0, 0))
+  }
+}
+
+/// Emits a single-compare signed bounds guard (`ea <=s len - 8`) trapping with `BRK #103` on OOB.
+///
+/// Fails closed returning `#unprovenNonNeg` if `ea >= 0` is not statically proven, or `#invalidReg` on
+/// invalid/scratch registers.
+arm64_lower_signed_bounds_guard_8(ws: [int], r_ea: int, r_len: int, ea_nonneg_proven: bool) -> [int]
+  | #unprovenNonNeg
+  | #invalidReg {
+  if !ea_nonneg_proven { #unprovenNonNeg } else if !ok_r30(r_ea)
+    || !ok_r30(r_len)
+    || r_ea == A64_REG_X16
+    || r_len == A64_REG_X16 { #invalidReg } else {
+    w0 = emit_w(ws, mk_inst(A64_OP_SUB_IMM, A64_REG_X16, r_len, 0, 0, A64_BOUNDS_WIDTH_8, 0, 0));
+    w1 = emit_w(w0, mk_inst(A64_OP_CMP_REG, A64_REG_ZR, r_ea, A64_REG_X16, 0, 0, 0, 0));
+    w2 = emit_w(w1, mk_inst(A64_OP_B_COND, 0, 0, 0, 0, TRAP_STUB_SKIP * A64_INSN_BYTES, A64_COND_LE, 0));
+    w3 = emit_w(w2, mk_inst(A64_OP_MOVZ, A64_REG_X0, 0, 0, 0, A64_TRAP_OOB, 0, 0));
+    emit_w(w3, mk_inst(A64_OP_BRK, 0, 0, 0, 0, A64_TRAP_OOB, 0, 0))
+  }
+}
+
+// --- 3. Single-Instruction Logical Bitmask Immediate & Store-to-Load Forwarding ---
+
+/// Attempts to encode `AND`/`ORR`/`EOR rd, rn, #imm64` in one instruction using `N:immr:imms`.
+///
+/// Fails closed returning `#notEncodable` if [op] is outside `A64_OP_AND_IMM..=A64_OP_EOR_IMM`, registers are
+/// invalid, or [imm64] is not a valid ARM64 logical bitmask immediate.
+arm64_try_lower_bitwise_imm(op: int, rd: int, rn: int, imm64: int) -> int | #notEncodable {
+  if op < A64_OP_AND_IMM || op > A64_OP_EOR_IMM || !ok_r(rd) || !ok_r30(rn) { #notEncodable } else {
+    enc13 = arm64_encode_bitmask_imm(imm64);
+    if enc13 < 0 { #notEncodable } else {
+      w = encode_inst(mk_inst(op, rd, rn, 0, 0, enc13, 0, 0));
+      if w < 0 then #notEncodable else w
+    }
+  }
+}
+
+/// Computes exact-width (`i64`) straight-line store-to-load forwarding map for `arm64_full` [fn].
+///
+/// Returns `fwd` (`fwd.len == fn.ops.len`) where `fwd[i] >= 0` is the stored value vreg forwarding directly
+/// to `IR_LOAD_OFF` at instruction `i` (identical base & offset in the same basic block, zero intervening
+/// calls, RC ops, wipes, or aliasing stores), or `-1` otherwise.
+arm64_analyze_store_to_load(fn: IrFunc) -> [int] {
+  n = fn.ops.len;
+  loop i {
+    initial .fwd = fill_i(n, NO_FWD);
+    initial cur_blk = NO_FWD;
+    initial last_base = NO_FWD;
+    initial last_off = 0;
+    initial last_val = NO_FWD;
+    while i < n;
+    b = gi(fn.blk, i, 0);
+    op = gi(fn.ops, i, -1);
+    reset = b != cur_blk;
+    lb0 = if reset then NO_FWD else last_base;
+    lo0 = if reset then 0 else last_off;
+    lv0 = if reset then NO_FWD else last_val;
+    cur_blk' = b;
+    if op == IR_STORE_OFF {
+      last_base' = gi(fn.a0, i, NO_FWD);
+      last_off' = gi(fn.imm, i, 0);
+      last_val' = gi(fn.a1, i, NO_FWD);
+    } else if op == IR_LOAD_OFF {
+      if lb0 >= 0 && gi(fn.a0, i, NO_FWD) == lb0 && gi(fn.imm, i, 0) == lo0 {
+        fwd' = set_i(fwd, i, lv0);
+      };
+      last_base' = lb0;
+      last_off' = lo0;
+      last_val' = lv0;
+    } else if op == IR_CALL_DIRECT || op == IR_CALL_INDIRECT || op == IR_RC_OP || op == IR_WIPE {
+      last_base' = NO_FWD;
+      last_off' = 0;
+      last_val' = NO_FWD;
+    } else {
+      last_base' = lb0;
+      last_off' = lo0;
+      last_val' = lv0;
+    };
+  }.fwd
+}

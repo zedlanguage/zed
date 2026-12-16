@@ -88,6 +88,8 @@ import decode.{decode_word};
 
 import encode.{ArmInst};
 
+import encode_clever.{A64_OP_AND_IMM, A64_OP_EOR_IMM, a64_op_is_ccmp, a64_op_is_ccmp_reg};
+
 import isa_tiers.{fill_i, gi, set_i};
 
 import mop_rules.{step_meets_frame};
@@ -157,9 +159,21 @@ lower_arm_to_mops(inst: ArmInst) -> [MOp] {
     || op == A64_OP_SUB_REG
     || op >= A64_OP_MUL && op <= A64_OP_ASRV
     || op >= A64_OP_BIC_REG && op <= A64_OP_EON_REG
-    || op >= A64_OP_UBFX && op <= A64_OP_EXTR {
-    src2 = if op == A64_OP_UBFX || op == A64_OP_SBFX then MOP_REG_NONE else inst.rm;
+    || op >= A64_OP_UBFX && op <= A64_OP_EXTR
+    || op >= A64_OP_AND_IMM && op <= A64_OP_EOR_IMM {
+    src2 = if op == A64_OP_UBFX || op == A64_OP_SBFX || op >= A64_OP_AND_IMM then MOP_REG_NONE else inst.rm;
     [mk_mop(MOP_ALU, inst.rd, inst.rn, src2, inst.imm, op)]
+  } else if a64_op_is_ccmp(op) {
+    [
+      mk_mop(
+        MOP_CMP,
+        MOP_REG_NONE,
+        inst.rn,
+        if a64_op_is_ccmp_reg(op) then inst.rm else MOP_REG_NONE,
+        inst.imm,
+        inst.cond,
+      ),
+    ]
   } else if op >= A64_OP_ADDS_REG && op <= A64_OP_CMP_REG {
     if op == A64_OP_CMP_REG { [mk_mop(MOP_CMP, MOP_REG_NONE, inst.rn, inst.rm, 0, 0)] } else {
       [

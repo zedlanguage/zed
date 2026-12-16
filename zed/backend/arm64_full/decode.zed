@@ -98,6 +98,8 @@ import consts.{
 
 import encode.{ArmInst, encode_inst, mk_inst};
 
+import encode_clever.{dec_clever_ccmp, dec_clever_log_imm};
+
 import isa_tiers.{op_invalid, read_u32_le};
 
 // --- 1. Unsigned & Signed Bitfield Extraction Primitives ---
@@ -148,6 +150,9 @@ local dec_dp_imm(w: int) -> ArmInst {
         == A64_REG_ZR then A64_OP_CMP_IMM else A64_OP_SUBS_IMM;
       mk_inst(op, rd, rn, 0, 0, imm12, 0, sh * A64_ADD_IMM_SHIFT12)
     }
+  } else if op0 == 4 {
+    (op, rd, rn, enc13) = dec_clever_log_imm(w);
+    if op < 0 then invalid_inst() else mk_inst(op, rd, rn, 0, 0, enc13, 0, 0)
   } else if op0 == 5 {
     // `MOVN=0`, `MOVZ=2`, `MOVK=3`: `sf=1`, bits `[28:23] == 100101`
     opc = ubits(w, 29, 2);
@@ -230,6 +235,9 @@ local dec_dp_reg(w: int) -> ArmInst {
     op = if opc6 == 4 then A64_OP_CLZ_X else if opc6 == 0 then A64_OP_RBIT_X else if opc6
       == 3 then A64_OP_REV_X else op_invalid();
     if op < 0 { invalid_inst() } else { mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), 0, 0, 0, 0, 0) }
+  } else if ubits(w, 21, 8) == 210 && ubits(w, 29, 1) == 1 {
+    (op, rn, rm, ra, imm, cond) = dec_clever_ccmp(w);
+    if op < 0 then invalid_inst() else mk_inst(op, 0, rn, rm, ra, imm, cond, 0)
   } else if ubits(w, 21, 9) == 212 && ubits(w, 29, 1) == 0 {
     // Conditional select (`CSEL` / `CSET` / `CSNEG` / `CSINC`)
     op_b = ubits(w, 30, 1);

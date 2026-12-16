@@ -77,6 +77,8 @@ import encode_ext.{
   sbf,
 };
 
+import encode_clever.{A64_OP_CCMP_IMM, A64_OP_EOR_IMM, enc_clever_fields};
+
 import isa_tiers.{gi, push_u32};
 
 /// Canonical structured representation of one 32-bit AArch64 machine instruction.
@@ -422,6 +424,14 @@ encode_inst(inst: ArmInst) -> int = if inst.op >= A64_OP_ADD_IMM
   inst.imm,
   inst.cond,
   inst.shift,
+) else if inst.op >= A64_OP_CCMP_IMM && inst.op <= A64_OP_EOR_IMM then enc_clever_fields(
+  inst.op,
+  inst.rd,
+  inst.rn,
+  inst.rm,
+  inst.ra,
+  inst.imm,
+  inst.cond,
 ) else -1;
 
 /// Encodes a sequence of 32-bit instruction words into a little-endian byte buffer in `$O(n)`.

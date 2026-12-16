@@ -1,6 +1,8 @@
 //! ARM64 (AArch64) ISA feature bitmasks, microarchitecture tiers, opcode/condition constants, `@cryptosafe`
 //! ARMv8.4-DIT whitelist, and `RC=1` array/byte utilities (`PortCaps = []`).
 
+import encode_clever.{A64_OP_EOR_IMM};
+
 import consts.{
   A64_OP_ADD_IMM,
   A64_OP_B,
@@ -302,7 +304,8 @@ op_required_features(op: int) -> int = if op == A64_OP_SDOT_4S then feat_dotprod
   == A64_OP_PMULL_1D then feat_crypto_pmull() else if op == A64_OP_MSR_DIT then feat_dit() else if op
   >= A64_OP_CNT_8B
   && op <= A64_OP_TBL_16B then feat_neon() else if op >= A64_OP_FADD_D
-  && op <= A64_OP_LDP_D_POST then feat_fp() else if op >= A64_OP_ADD_IMM && op <= A64_OP_EXTR then 0 else -1;
+  && op <= A64_OP_LDP_D_POST then feat_fp() else if op >= A64_OP_ADD_IMM
+  && op <= A64_OP_EOR_IMM then 0 else -1;
 
 /// Checks whether opcode [op] belongs to the `@cryptosafe` ARMv8.4-DIT whitelist in `$O(1)$`.
 ///
@@ -323,7 +326,7 @@ op_is_dit_whitelisted(op: int) -> bool = op >= A64_OP_ADD_IMM && op <= A64_OP_MA
   || op == A64_OP_B
   || op == A64_OP_BL
   || op == A64_OP_RET
-  || op >= A64_OP_MSR_DIT && op <= A64_OP_EXTR;
+  || op >= A64_OP_MSR_DIT && op <= A64_OP_EOR_IMM;
 
 /// Zero-allocation `$O(1)` probe combining tier selection, feature check, and DIT whitelist lookup.
 ///

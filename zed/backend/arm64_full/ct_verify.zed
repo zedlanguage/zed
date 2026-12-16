@@ -82,6 +82,8 @@ import decode.{decode_word};
 
 import encode.{ArmInst};
 
+import encode_clever.{a64_op_is_ccmp, a64_op_is_ccmp_reg};
+
 import isa_tiers.{fill_i, gi, op_is_dit_whitelisted, set_i};
 
 struct CtReport { ok: bool, error_code: int, dit_enable_count: int, dit_disable_count: int, csel_count: int }
@@ -232,8 +234,10 @@ local step_ct_alu(s: CtState, inst: ArmInst, pc: int, first: bool) -> CtState {
         next_pc = pc + 1,
       }
     }
-  } else if op == A64_OP_CMP_IMM || op == A64_OP_CMP_REG {
-    f_sec = reg_is_sec(s.reg_taint, inst.rn) || op == A64_OP_CMP_REG && reg_is_sec(s.reg_taint, inst.rm);
+  } else if op == A64_OP_CMP_IMM || op == A64_OP_CMP_REG || a64_op_is_ccmp(op) {
+    f_sec = reg_is_sec(s.reg_taint, inst.rn)
+      || (op == A64_OP_CMP_REG || a64_op_is_ccmp_reg(op)) && reg_is_sec(s.reg_taint, inst.rm)
+      || a64_op_is_ccmp(op) && s.flag_taint;
     s with {
       err = if f_sec && !s.dit_on then CT_ERR_DIT_FRAME else CT_OK,
       flag_taint = f_sec,

@@ -60,6 +60,8 @@ import consts.{
 
 import encode.{ArmInst};
 
+import encode_clever.{A64_OP_AND_IMM, A64_OP_EOR_IMM, a64_op_is_ccmp_reg};
+
 import isa_tiers.{gi, set_i};
 
 reg_is_sec(taint_mask: int, r: int) -> bool = r >= 0 && r < A64_REG_SP && bitAnd(shr(taint_mask, r), 1) != 0;
@@ -78,7 +80,8 @@ local op_writes_rd(op: int) -> bool = op <= A64_OP_SUBS_IMM
   || op == A64_OP_LDP_POST
   || op == A64_OP_LDP_OFF
   || op >= A64_OP_CLZ_X && op <= A64_OP_REV_X
-  || op >= A64_OP_BIC_REG && op <= A64_OP_EXTR;
+  || op >= A64_OP_BIC_REG && op <= A64_OP_EXTR
+  || op >= A64_OP_AND_IMM && op <= A64_OP_EOR_IMM;
 
 is_ct_prologue_op(inst: ArmInst, sp_d: int, fp_saved: int, fp_set: bool) -> bool {
   op = inst.op;
@@ -178,9 +181,12 @@ check_ct_sp_fp_aliasing(
     if a64_is_frame_or_sp(inst.rn) || a64_is_frame_reg(inst.rd) then CT_ERR_SECRET_ADDR else CT_OK
   } else if op >= A64_OP_ADD_REG && op <= A64_OP_CSEL
     || op >= A64_OP_CLZ_X && op <= A64_OP_REV_X
-    || op >= A64_OP_BIC_REG && op <= A64_OP_EXTR {
-    // Register ALU/logic/mul/shift/CSEL/CLZ/RBIT/REV/superopt: forbid reading or writing `X29` or `X30`.
-    reads_rm = op <= A64_OP_CSEL || op >= A64_OP_BIC_REG && op <= A64_OP_CSINC || op == A64_OP_EXTR;
+    || op >= A64_OP_BIC_REG && op <= A64_OP_EOR_IMM {
+    // Register ALU/logic/mul/shift/CSEL/superopt/clever: forbid reading or writing `X29` or `X30`.
+    reads_rm = op <= A64_OP_CSEL
+      || op >= A64_OP_BIC_REG && op <= A64_OP_CSINC
+      || op == A64_OP_EXTR
+      || a64_op_is_ccmp_reg(op);
     reads_fp = a64_is_frame_reg(inst.rn)
       || reads_rm && a64_is_frame_reg(inst.rm)
       || op == A64_OP_MADD && a64_is_frame_reg(inst.ra);

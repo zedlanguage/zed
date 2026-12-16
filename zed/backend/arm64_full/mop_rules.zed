@@ -81,6 +81,8 @@ import decode.{decode_word};
 
 import encode.{ArmInst};
 
+import encode_clever.{A64_OP_AND_IMM, A64_OP_CCMP_IMM, A64_OP_EOR_IMM, a64_op_is_ccmp_reg};
+
 import isa_tiers.{gi};
 
 struct MeetsStep { sp_d: int, fp_s: int, fp_set: int, ph: int, fp_slot: int, lr_slot: int, err: int }
@@ -96,7 +98,8 @@ meets_writes_gpr_rd(op: int) -> bool = op <= A64_OP_SUBS_IMM
   || op == A64_OP_FMOV_XD
   || op >= A64_OP_CLZ_X && op <= A64_OP_REV_X
   || op == A64_OP_UMOV_W_B
-  || op >= A64_OP_BIC_REG && op <= A64_OP_EXTR;
+  || op >= A64_OP_BIC_REG && op <= A64_OP_EXTR
+  || op >= A64_OP_AND_IMM && op <= A64_OP_EOR_IMM;
 
 meets_is_prologue_op(inst: ArmInst, sp_d: int, fp_s: int, fp_set: int) -> bool {
   op = inst.op;
@@ -203,8 +206,11 @@ local meets_check_alu_ctrl(
     (if bad then MEETS_ERR_FRAME else MEETS_OK, fp_set)
   } else if op >= A64_OP_ADD_REG && op <= A64_OP_CSEL
     || op >= A64_OP_CLZ_X && op <= A64_OP_REV_X
-    || op >= A64_OP_BIC_REG && op <= A64_OP_EXTR {
-    reads_rm = op <= A64_OP_CSEL || op >= A64_OP_BIC_REG && op <= A64_OP_CSINC || op == A64_OP_EXTR;
+    || op >= A64_OP_BIC_REG && op <= A64_OP_EOR_IMM {
+    reads_rm = op <= A64_OP_CSEL
+      || op >= A64_OP_BIC_REG && op <= A64_OP_CSINC
+      || op == A64_OP_EXTR
+      || a64_op_is_ccmp_reg(op);
     bad = a64_is_frame_reg(inst.rn)
       || reads_rm && a64_is_frame_reg(inst.rm)
       || op == A64_OP_MADD && a64_is_frame_reg(inst.ra)
