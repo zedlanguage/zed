@@ -266,6 +266,101 @@ domain:
    (third-homomorphism theorem) with obligations discharged in Presburger
    arithmetic.
 
+### 3.4.1 Collection Quantifiers, Parallel Temporal Short-Circuiting, Witness Search & Query Combinators
+
+**Normative.** Collection predicates, searches, pattern-driven projections, and
+sequence queries obey one uniform morphism model (`m : (L..U) -> V`): every
+predicate or transform callback accepts either 1-arg `v -> ...` or 2-arg
+`(k, v) -> ...`, integrates with zero-allocation producer-consumer fusion
+(`cross_fn_fuse`), preserves exact two-bound and flow-sensitive narrowing, and
+lowers purely derivable combinators from prelude/library source specialized by
+Universal PE (`S0`).
+
+1. **Quantifiers as Collection-Indexed `|||` and `&&&` (`any`, `all`, `none`, `>< (&&&)`, `>< (|||)`):**
+   - `m.any(p)` (`empty -> false`, absorbing `true`) is the collection-indexed
+     generalization of parallel temporal disjunction `|||`; `m.all(p)`
+     (`empty -> true`, absorbing `false`) generalizes parallel temporal
+     conjunction `&&&`; `m.none(p)` is `!m.any(p)` (`empty -> true`, absorbing
+     `false` on `p(v) == true`). Zero-arg `bs.any`, `bs.all`, `bs.none` operate
+     on Boolean collections (`V <: bool`), and `bs >< (&&&)` / `bs >< (|||)`
+     provide explicit parallel temporal short-circuit reductions (`bool` when
+     statically non-empty, else `bool | #empty`).
+   - **Cost-gated execution & temporal cancellation:** Below the calibrated
+     fork quantum `tau_fork`, pure predicates compile to a zero-allocation fused
+     loop exiting immediately on the absorbing Boolean. Above `tau_fork`,
+     execution splits across work-stealing chunks under a `CancelGroup`
+     (reusing `NodeKind::ParBool` cooperative cancellation so Perceus RCs drain
+     to `live_objects() == 0`). Unbounded lazy families (`(0..)`) advance in
+     bounded expanding frontier chunks so `(0..).map(f).any(p)` terminates in
+     $O(k)$.
+   - **Effects, failure atoms, `@cryptosafe`, and DBSP:** Pure and
+     `orderIndependentRead` predicates are parallel-eligible by default;
+     predicates touching `writesExternal` or `readsOrderDependentExternal` are
+     rejected unless annotated `@sequential` (strict key-order short-circuit) or
+     pre-forced via `@after(...)`. Failure-free `bool` predicates are 100%
+     deterministic; fallible predicates follow `&&&`/`|||` cancellation and
+     `--strict` rules. Inside `@cryptosafe` on secret operands, lowering forces
+     `full_scan: true` (`ctselect`, zero early exit). On DBSP `Stream`/`ZSet`,
+     quantifiers maintain an $`O(\lvert\Delta\rvert)`$ incremental witness counter
+     with zero full rescans.
+   - **Flow-sensitive narrowing:** `m.any(p) == true` narrows `m` non-empty
+     (`L != never` / `len >= 1`); `m.all(v -> v is T)` narrows elements to
+     `V & T`; `m.none(v -> v is #err)` subtracts `#err` from `V`; `m.isEmpty` /
+     `m.nonEmpty` (uniform across `Array`, `Map`, `Set`, `Bytes`, `Range`,
+     `Utf8String`, `IntervalSet`) narrows `len == 0` vs `len >= 1`, and
+     `.first`/`.last` omit `#none` whenever `L != never` or `len >= 1`.
+   - **Cardinality & membership:** `m.count(p) -> int[0..=m::len]`,
+     `x in xs` / `x not in xs` / `xs.contains(x)` extended to `Array` and
+     `Bytes` (`xs.any(v -> v == x)`), and `Set` predicates `a.isSubsetOf(b)` /
+     `a.isDisjoint(b)` via short-circuit `&&&` in
+     $`O(\min(\lvert a\rvert, \lvert b\rvert))`$.
+2. **Deterministic Witness Search, Uniqueness & Extrema:**
+   - `m.find(p) -> V | #none` and `m.findLast(p) -> V | #none` return the
+     earliest/latest witness in key/rank order using **ordered prefix/suffix
+     cancellation** (a match at key $`k^*`$ cancels all chunks strictly beyond
+     $`k^*`$ while letting earlier chunks finish, preserving 100% determinism).
+     `m.findAny(p) -> V | #none` cancels all sibling chunks immediately
+     (enumerated as explicitly unordered in the Determinism Contract).
+   - `m.findKey(p) -> K | #none`, `m.findEntry(p) -> (K, V) | #none`, and
+     `m.findMap(f) -> W | #none` unify index/position and map-key search across
+     all morphisms.
+   - `m.only -> V | #empty | #multiple` (total `V` when `len == 1`) and
+     `m.only(p) -> V | #none | #multiple` extract unique witnesses, cancelling
+     immediately upon observing a second match.
+   - `m.min`, `m.max`, `m.minBy(f)`, `m.maxBy(f)`, `m.minMax -> (V, V) | #empty`,
+     `m.argMin(f)` / `m.argMax(f) -> K | #empty`, and $O(n \log k)$ bounded-heap
+     `m.topK(k, by: f)` / `m.bottomK(k, by: f)` complete extrema selection
+     (alongside `.fold(init, f)`, `.foldr(init, f)`, `.reduce(op, init)`, and
+     `.toArray`).
+3. **Pattern-Driven Collection, Complement-Narrowed Partitioning & Sequence Queries:**
+   - `m.whereMap(f)` drops `#none` results in one fused pass. First-class
+     pattern collection `m.collect { Pat [where guard] -> expr, ... }`
+     implicitly discards non-matching entries, narrows arm bindings, and fuses
+     without intermediate allocation.
+   - `m.partition(p)` splits in a single fused pass and **complement-narrows**
+     type predicates (`m.partition(v -> v is T)` yields
+     `(Coll(V & T), Coll(V \ T))`). `m.partitionMap(f)` splits a closed atom
+     union into per-tag narrowed collections. `.where(p)` is the canonical
+     morphism/sequence filter (with `.filter(p)` as a sequence alias).
+   - Order-sensitive slicing, runs, windows & dedup: `xs.takeWhile(p)`,
+     `xs.dropWhile(p)`, `xs.span(p)`, `xs.splitWhen(p)`, `xs.splitBy(sep)`,
+     $O(n + m)$ Two-Way/KMP `startsWith`/`endsWith`/`containsSubseq`/`indexOfSubseq`
+     across `[T]`, `Bytes`, and `Utf8String`, parallel `&&&` `xs.isSorted` /
+     `xs.isSortedBy(f)` ($`O(1)`$ `true` when `OrderTable` proves sorted),
+     zero-copy `xs.windows(w)`, `xs.chunks(k)`, `xs.chunksExact(k)` (exact inner
+     length `k` + remainder), `xs.pairs -> [(V, V)]`, $O(n)$ order-preserving
+     `xs.distinct` / `xs.distinctBy(f)`, $O(1)$-space consecutive `xs.dedup` /
+     `xs.dedupBy(eq)`, and single-pass `m.frequencies` / `m.countsBy(f) -> K' ->? int[1..]`.
+
+<pre><code><i>// Complement-narrowed single-pass split (zero intermediate allocation):</i>
+(good, bad) = results.partition(v -&gt; !(v <b>is</b> <b>#atom</b>));
+
+<i>// Pattern-driven fused filter + projection:</i>
+bigErrs = events.collect { <b>#timeout</b>(ms:) <b>where</b> ms &gt; 500 -&gt; ms };
+
+<i>// Parallel temporal short-circuit quantifiers with element narrowing:</i>
+ok = records.all(r -&gt; r.checksum_ok()) &amp;&amp;&amp; records.none(r -&gt; r.data <b>is</b> <b>#corrupt</b>);</code></pre>
+
 ---
 
 ## 3.5 The Three-Region Join Algebra
