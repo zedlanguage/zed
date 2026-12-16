@@ -1,0 +1,210 @@
+//! Pre-retirement parity suite 26: Wave O24 FP64 unboxed `RecordWith`, chained 128-bit `f64x2` SLP lane
+//! pairing, CSE alias preservation, `@cryptosafe` FP64 guard, and Mandelbrot escape parity.
+//!
+//! - Closes: crates/zed-driver/tests/r10_wave_o24_fp64_c_parity.rs
+
+/// 2D floating-point position and velocity state for unboxed `RecordWith` update tests.
+type Body2D = { x: f64, y: f64, vx: f64, vy: f64 };
+
+/// 2D floating-point coordinate pair returned by the scalar reference loop.
+type Point2D = { x: f64, y: f64 };
+
+/// 4-lane FP64 vector record exercising chained 128-bit `f64x2` SLP pairing.
+type QuadF64 = { a: f64, b: f64, c: f64, d: f64 };
+
+/// Integration step size `dt` for the 2D orbital update.
+local STEP_DT = 0.01;
+
+/// Damping factor applied per step to prevent unbounded divergence.
+local DAMP_RATE = 0.995;
+
+/// Acceleration constant on the x-axis.
+local ACCEL_X = -0.125;
+
+/// Acceleration constant on the y-axis.
+local ACCEL_Y = 0.25;
+
+/// Mandelbrot escape radius squared (`2.0 * 2.0`).
+local ESCAPE_RAD_SQ = 4.0;
+
+/// Tolerance for comparing floating-point parity results.
+local FP_EPS = 0.000001;
+
+/// Number of orbital steps in the `RecordWith` parity test.
+local ORBIT_STEPS = 40;
+
+/// Number of chained SLP iterations in the `QuadF64` test.
+local SLP_ITERS = 64;
+
+/// Maximum Mandelbrot iterations per grid sample.
+local MANDEL_MAX_ITER = 50;
+
+/// Mandelbrot grid dimension (N x N).
+local MANDEL_GRID = 16;
+
+/// Advances a 2D body by [steps] symplectic Euler steps using immutable `RecordWith` updates.
+orbit_advance(init: Body2D, steps: int[0..=256]) -> Body2D = loop i {
+  initial b = init;
+  while i < steps;
+  nvx = (b.vx + ACCEL_X * STEP_DT) * DAMP_RATE;
+  nvy = (b.vy + ACCEL_Y * STEP_DT) * DAMP_RATE;
+  nx = b.x + nvx * STEP_DT;
+  ny = b.y + nvy * STEP_DT;
+  b' = b with { x = nx, y = ny, vx = nvx, vy = nvy };
+  b'
+};
+
+/// Reference scalar advancement returning a `Point2D` without record updates for differential check.
+orbit_scalar_ref(x0: f64, y0: f64, vx0: f64, vy0: f64, steps: int[0..=256]) -> Point2D {
+  st = loop i {
+    initial .x = x0;
+    initial .y = y0;
+    initial .vx = vx0;
+    initial .vy = vy0;
+    while i < steps;
+    vx' = (vx + ACCEL_X * STEP_DT) * DAMP_RATE;
+    vy' = (vy + ACCEL_Y * STEP_DT) * DAMP_RATE;
+    x' = x + vx' * STEP_DT;
+    y' = y + vy' * STEP_DT;
+  };
+  {
+    .x = st.x;
+    .y = st.y;
+  }
+}
+
+/// Performs [iters] chained 4-lane FP64 affine updates to exercise `f64x2` SLP vectorization.
+slp_quad_step(init: QuadF64, iters: int[0..=256]) -> QuadF64 = loop i {
+  initial q = init;
+  while i < iters;
+  scale = 0.5;
+  na = q.a * scale + q.b * 0.25 + 0.125;
+  nb = q.b * scale + q.c * 0.25 + 0.25;
+  nc = q.c * scale + q.d * 0.25 + 0.375;
+  nd = q.d * scale + q.a * 0.25 + 0.5;
+  q' = {
+    .a = na;
+    .b = nb;
+    .c = nc;
+    .d = nd;
+  };
+  q'
+};
+
+/// Exercises CSE alias preservation across repeated shared subexpressions in FP64 arithmetic.
+cse_alias_checksum(x: f64, y: f64) -> f64 {
+  p = x * y + 1.5;
+  q = x * y + 1.5;
+  r = p - q + (x + y) * (x + y);
+  s = (x + y) * (x + y);
+  r + s + p * 2.0
+}
+
+/// Constant-time `@cryptosafe` FP64 linear blend that must avoid secret-dependent branches.
+@cryptosafe
+cryptosafe_fp64_blend(a: f64, b: f64, weight: f64) -> f64 {
+  inv = 1.0 - weight;
+  a * weight + b * inv
+}
+
+/// Counts Mandelbrot iterations before escape for complex coordinate `(cr, ci)`.
+mandel_escape(cr: f64, ci: f64, max_iter: int[1..=256]) -> int {
+  st = loop i {
+    initial .zr = 0.0;
+    initial .zi = 0.0;
+    initial .escaped = false;
+    initial .iters = 0;
+    while i < max_iter && !escaped;
+    zr2 = zr * zr;
+    zi2 = zi * zi;
+    out = zr2 + zi2 > ESCAPE_RAD_SQ;
+    escaped' = out;
+    iters' = if out { iters } else { iters + 1 };
+    zr' = if out { zr } else { zr2 - zi2 + cr };
+    zi' = if out { zi } else { 2.0 * zr * zi + ci };
+  };
+  st.iters
+}
+
+/// Sums Mandelbrot escape counts across an `n x n` grid in `[-1.5, 0.5] x [-1.0, 1.0]`.
+mandel_grid_checksum(n: int[1..=32]) -> int {
+  inv_n = 1.0 / f64(n);
+  loop y {
+    initial total = 0;
+    while y < n;
+    ci = -1.0 + 2.0 * f64(y) * inv_n;
+    row_sum = loop x {
+      initial rs = 0;
+      while x < n;
+      cr = -1.5 + 2.0 * f64(x) * inv_n;
+      rs' = rs + mandel_escape(cr, ci, MANDEL_MAX_ITER);
+      rs'
+    };
+    total' = total + row_sum;
+    total'
+  }
+}
+
+/// Absolute difference of two `f64` values.
+fp_abs_diff(a: f64, b: f64) -> f64 = if a >= b { a - b } else { b - a };
+
+/// Verifies unboxed `RecordWith` orbital advancement matches the scalar reference within epsilon.
+test_o24_record_with_matches_scalar() -> bool {
+  init: Body2D = {
+    .x = 1.0;
+    .y = -0.5;
+    .vx = 0.2;
+    .vy = -0.3;
+  };
+  res = orbit_advance(init, ORBIT_STEPS);
+  ref_xy = orbit_scalar_ref(1.0, -0.5, 0.2, -0.3, ORBIT_STEPS);
+  fp_abs_diff(res.x, ref_xy.x) < FP_EPS && fp_abs_diff(res.y, ref_xy.y) < FP_EPS
+}
+
+/// Verifies chained 4-lane `f64x2` SLP convergence toward its unique fixed point.
+test_o24_slp_quad_fixed_point() -> bool {
+  init: QuadF64 = {
+    .a = 0.0;
+    .b = 0.0;
+    .c = 0.0;
+    .d = 0.0;
+  };
+  q = slp_quad_step(init, SLP_ITERS);
+  q2 = slp_quad_step(q, 1);
+  ok_ab = fp_abs_diff(q.a, q2.a) < FP_EPS && fp_abs_diff(q.b, q2.b) < FP_EPS;
+  ok_cd = fp_abs_diff(q.c, q2.c) < FP_EPS && fp_abs_diff(q.d, q2.d) < FP_EPS;
+  ok_ab && ok_cd && q.d > q.a
+}
+
+/// Verifies CSE alias preservation produces exact deterministic FP64 results.
+test_o24_cse_alias_checksum() -> bool {
+  got = cse_alias_checksum(2.0, 3.0);
+  // p = 7.5, q = 7.5, r = 0 + 25 = 25, s = 25, total = 25 + 25 + 15 = 65.0
+  fp_abs_diff(got, 65.0) < FP_EPS
+}
+
+/// Verifies `@cryptosafe` FP64 linear blend endpoints and midpoint.
+test_o24_cryptosafe_fp64_blend() -> bool {
+  lo = cryptosafe_fp64_blend(10.0, 20.0, 0.0);
+  hi = cryptosafe_fp64_blend(10.0, 20.0, 1.0);
+  mid = cryptosafe_fp64_blend(10.0, 20.0, 0.25);
+  fp_abs_diff(lo, 20.0) < FP_EPS && fp_abs_diff(hi, 10.0) < FP_EPS && fp_abs_diff(mid, 17.5) < FP_EPS
+}
+
+/// Verifies Mandelbrot interior point stays bounded and exterior point escapes immediately.
+test_o24_mandelbrot_escape_and_grid() -> bool {
+  inside = mandel_escape(0.0, 0.0, MANDEL_MAX_ITER);
+  outside = mandel_escape(2.5, 0.0, MANDEL_MAX_ITER);
+  grid = mandel_grid_checksum(MANDEL_GRID);
+  inside == MANDEL_MAX_ITER && outside == 1 && grid > 2000 && grid < 12000
+}
+
+/// Entry point returning the number of passing O24 FP64 parity tests (expected `5`).
+main() -> int {
+  p1 = if test_o24_record_with_matches_scalar() { 1 } else { 0 };
+  p2 = if test_o24_slp_quad_fixed_point() { 1 } else { 0 };
+  p3 = if test_o24_cse_alias_checksum() { 1 } else { 0 };
+  p4 = if test_o24_cryptosafe_fp64_blend() { 1 } else { 0 };
+  p5 = if test_o24_mandelbrot_escape_and_grid() { 1 } else { 0 };
+  p1 + p2 + p3 + p4 + p5
+}

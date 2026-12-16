@@ -1,0 +1,166 @@
+//! Pre-retirement parity suite 27: Wave O25 Wagner-Fischer Levenshtein edit distance, tuple-`Gamma` row-swap
+//! reuse, `ElseHandle` byte-body interval joins, preheader `Utf8String` LICM, and CoW shared-array isolation.
+//!
+//! - Closes: crates/zed-driver/tests/r10_wave_o25_levenshtein_cparity.rs
+
+/// Pair of original and CoW-updated arrays returned for isolation verification.
+type CowPair = { orig: [int], updated: [int] };
+
+/// ASCII code for lowercase `'a'`.
+local ASCII_LOWER_A = 97;
+
+/// ASCII code for lowercase `'z'`.
+local ASCII_LOWER_Z = 122;
+
+/// Number of lowercase English letters (`'a'..='z'`).
+local ALPHA_SPAN = 26;
+
+/// Returns the minimum of three integers.
+min3(a: int, b: int, c: int) -> int {
+  ab = if a <= b { a } else { b };
+  if ab <= c { ab } else { c }
+}
+
+/// Initializes a row `[0, 1, ..., n]` for Wagner-Fischer DP.
+init_iota_row(n: int[0..]) -> [int] = loop i {
+  initial row: [int] = [];
+  while i <= n;
+  row' = row.push(i);
+  row'
+};
+
+/// Computes Levenshtein edit distance between two ASCII strings using two swapped rows.
+levenshtein_ascii(a: Utf8String, b: Utf8String) -> int {
+  ab = a.bytes();
+  bb = b.bytes();
+  m = ab.len;
+  n = bb.len;
+  if m == 0 { n } else if n == 0 { m } else {
+    st = loop i {
+      initial .prev = init_iota_row(n);
+      initial .curr = init_iota_row(n);
+      while i < m;
+      ca = ab[i] else #outOfBounds -> 0;
+      next_curr = loop j {
+        initial row: [int] = [i + 1];
+        while j < n;
+        cb = bb[j] else #outOfBounds -> 0;
+        cost = if ca == cb { 0 } else { 1 };
+        del = prev[j + 1] else #outOfBounds -> 0;
+        ins = row[j] else #outOfBounds -> 0;
+        sub = prev[j] else #outOfBounds -> 0;
+        cell = min3(del + 1, ins + 1, sub + cost);
+        row' = row.push(cell);
+        row'
+      };
+      prev' = next_curr;
+      curr' = prev;
+    };
+    st.prev[n] else #outOfBounds -> -1
+  }
+}
+
+/// Exercises `ElseHandle` byte-body interval joins and preheader `Utf8String` LICM over a loop.
+count_lowercase_bytes(s: Utf8String, reps: int[1..=32]) -> int = loop r {
+  initial total = 0;
+  while r < reps;
+  bs = s.bytes();
+  n = bs.len;
+  hits = loop i {
+    initial acc = 0;
+    while i < n;
+    ch = bs[i] else #outOfBounds -> 0;
+    is_lo = ch >= ASCII_LOWER_A && ch <= ASCII_LOWER_Z;
+    acc' = if is_lo { acc + 1 } else { acc };
+    acc'
+  };
+  total' = total + hits;
+  total'
+};
+
+/// Mutates a copy of a shared array while verifying the original snapshot remains untouched (CoW).
+cow_isolated_update(base: [int], idx: int[0..=63], delta: int) -> CowPair {
+  n = base.len;
+  updated = loop i {
+    initial out: [int] = [];
+    while i < n;
+    v = base[i] else #outOfBounds -> 0;
+    nv = if i == idx { v + delta } else { v };
+    out' = out.push(nv);
+    out'
+  };
+  {
+    .orig = base;
+    .updated = updated;
+  }
+}
+
+/// Sums all elements of an integer array.
+sum_array(xs: [int]) -> int = loop i {
+  initial s = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  s' = s + v;
+  s'
+};
+
+/// Verifies classic Levenshtein edit distances (kitten/sitting, Saturday/Sunday, identical, empty).
+test_o25_levenshtein_classic_pairs() -> bool {
+  d1 = levenshtein_ascii("kitten", "sitting");
+  d2 = levenshtein_ascii("Saturday", "Sunday");
+  d3 = levenshtein_ascii("zedpl", "zedpl");
+  d4 = levenshtein_ascii("", "abcdef");
+  d5 = levenshtein_ascii("abcdef", "");
+  d1 == 3 && d2 == 3 && d3 == 0 && d4 == 6 && d5 == 6
+}
+
+/// Verifies Levenshtein symmetry and triangle inequality on three distinct strings.
+test_o25_levenshtein_metric_axioms() -> bool {
+  a = "algorithm";
+  b = "altruistic";
+  c = "logarithm";
+  dab = levenshtein_ascii(a, b);
+  dba = levenshtein_ascii(b, a);
+  dac = levenshtein_ascii(a, c);
+  dbc = levenshtein_ascii(b, c);
+  dab == dba && dab <= dac + dbc && dac == 3
+}
+
+/// Verifies `ElseHandle` byte-body interval joins and preheader `Utf8String` LICM counts.
+test_o25_utf8_licm_and_byte_interval_join() -> bool {
+  sample = "ZedPL-2026-abcxyz!";
+  once = count_lowercase_bytes(sample, 1);
+  quad = count_lowercase_bytes(sample, 4);
+  alpha = count_lowercase_bytes("abcdefghijklmnopqrstuvwxyz", 2);
+  // "ed" (2) + "abcxyz" (6) = 8 lowercase bytes
+  once == 8 && quad == 32 && alpha == ALPHA_SPAN * 2
+}
+
+/// Verifies CoW shared-array isolation preserves the original array when a derived copy changes.
+test_o25_cow_shared_array_isolation() -> bool {
+  orig = [10, 20, 30, 40, 50];
+  pair = cow_isolated_update(orig, 2, 7);
+  s_orig = sum_array(pair.orig);
+  s_new = sum_array(pair.updated);
+  v_orig = pair.orig[2] else #outOfBounds -> -1;
+  v_new = pair.updated[2] else #outOfBounds -> -1;
+  s_orig == 150 && s_new == 157 && v_orig == 30 && v_new == 37
+}
+
+/// Verifies single-character substitution, insertion, and deletion boundary cases.
+test_o25_levenshtein_single_edit_boundaries() -> bool {
+  sub_one = levenshtein_ascii("a", "b");
+  ins_one = levenshtein_ascii("ab", "acb");
+  del_one = levenshtein_ascii("acb", "ab");
+  sub_one == 1 && ins_one == 1 && del_one == 1
+}
+
+/// Entry point returning the number of passing O25 Levenshtein/CoW/LICM tests (expected `5`).
+main() -> int {
+  p1 = if test_o25_levenshtein_classic_pairs() { 1 } else { 0 };
+  p2 = if test_o25_levenshtein_metric_axioms() { 1 } else { 0 };
+  p3 = if test_o25_utf8_licm_and_byte_interval_join() { 1 } else { 0 };
+  p4 = if test_o25_cow_shared_array_isolation() { 1 } else { 0 };
+  p5 = if test_o25_levenshtein_single_edit_boundaries() { 1 } else { 0 };
+  p1 + p2 + p3 + p4 + p5
+}

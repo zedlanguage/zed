@@ -1,0 +1,109 @@
+//! Pre-retirement parity suite 28: Auto-total zero-allocation constant-map lowering (`A64_LOGIC`, `INT_MAP`,
+//! `BOOL_MAP`, `STR_MAP`), `.contains`/`.len` folding, `#notFound` recovery, and `@cryptosafe` guard parity.
+//!
+//! - Closes: crates/zed-driver/tests/r10_const_map_zero_alloc.rs
+//! - Closes: crates/zed-driver/tests/r10_const_map_zero_alloc_scaling.rs
+
+/// Atom-keyed constant opcode table mirroring AArch64 logic dispatch.
+local A64_LOGIC = { #bic -> 10, #orn -> 20, #eon -> 30, #add -> 40, #sub -> 50, #mul -> 60 };
+
+/// Integer-keyed constant lookup table.
+local INT_MAP = { 1 -> 111, 2 -> 200, 3 -> 300 };
+
+/// Boolean-keyed constant lookup table.
+local BOOL_MAP = { true -> 7, false -> 3 };
+
+/// String-keyed constant lookup table.
+local STR_MAP = { "alpha" -> 11, "beta" -> 22 };
+
+/// Closed union of all six A64 logic opcode atoms.
+type LogicOp = #bic | #orn | #eon | #add | #sub | #mul;
+
+/// Open union adding an unmapped sentinel atom `#unknown`.
+type MaybeOp = LogicOp | #unknown;
+
+/// Fallback sentinel returned when a constant-map key is missing.
+local MISSING_VAL = -1;
+
+/// Number of opcode variants in `LogicOp`.
+local LOGIC_OP_COUNT = 6;
+
+/// Maps an integer index modulo 6 to a `LogicOp` atom.
+pick_op(i: int) -> LogicOp {
+  r = i mod LOGIC_OP_COUNT;
+  if r == 0 { #bic } else if r == 1 { #orn } else if r == 2 { #eon } else if r == 3 { #add } else if r == 4 {
+    #sub
+  } else { #mul }
+}
+
+/// Sums auto-total constant-map lookups across [n] cyclic `LogicOp` keys.
+sum_logic_ops(n: int[0..=256]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  op = pick_op(i);
+  acc' = acc + A64_LOGIC[op];
+  acc'
+};
+
+/// Looks up a `MaybeOp` atom in `A64_LOGIC`, returning `MISSING_VAL` on `#notFound`.
+lookup_maybe_op(op: MaybeOp) -> int = A64_LOGIC[op] else #notFound -> MISSING_VAL;
+
+/// Constant-time `@cryptosafe` helper using constant-map `.len` and scalar arithmetic.
+@cryptosafe
+cryptosafe_table_mix(x: int) -> int = x * A64_LOGIC.len + BOOL_MAP.len;
+
+/// Verifies auto-total `A64_LOGIC` dispatch across all 6 opcode variants.
+test_const_map_atom_auto_total() -> bool {
+  // One full cycle: 10 + 20 + 30 + 40 + 50 + 60 = 210
+  one_cycle = sum_logic_ops(LOGIC_OP_COUNT);
+  three_cycles = sum_logic_ops(LOGIC_OP_COUNT * 3);
+  one_cycle == 210 && three_cycles == 630
+}
+
+/// Verifies `#notFound` recovery on partial keys for atom, int, and string constant maps.
+test_const_map_not_found_recovery() -> bool {
+  hit_op = lookup_maybe_op(#eon);
+  miss_op = lookup_maybe_op(#unknown);
+  hit_int = INT_MAP[2];
+  miss_int = INT_MAP[99] else #notFound -> MISSING_VAL;
+  hit_str = STR_MAP["beta"];
+  miss_str = STR_MAP["gamma"] else #notFound -> MISSING_VAL;
+  hit_op == 30
+    && miss_op == MISSING_VAL
+    && hit_int == 200
+    && miss_int == MISSING_VAL
+    && hit_str == 22
+    && miss_str == MISSING_VAL
+}
+
+/// Verifies `BOOL_MAP` exhaustive boolean lookup for both `true` and `false`.
+test_const_map_bool_lookup() -> bool {
+  t_val = BOOL_MAP[true];
+  f_val = BOOL_MAP[false];
+  t_val == 7 && f_val == 3
+}
+
+/// Verifies `.contains` and `.len` constant folding on all four constant maps.
+test_const_map_contains_and_len() -> bool {
+  lens_ok = A64_LOGIC.len == 6 && INT_MAP.len == 3 && BOOL_MAP.len == 2 && STR_MAP.len == 2;
+  has_ok = A64_LOGIC.contains(#add)
+    && !A64_LOGIC.contains(#unknown)
+    && INT_MAP.contains(1)
+    && !INT_MAP.contains(4)
+    && STR_MAP.contains("alpha")
+    && !STR_MAP.contains("delta");
+  lens_ok && has_ok
+}
+
+/// Verifies `@cryptosafe` guard compatibility with constant-map metadata.
+test_const_map_cryptosafe_mix() -> bool = cryptosafe_table_mix(5) == 32;
+
+/// Entry point returning the number of passing constant-map tests (expected `5`).
+main() -> int {
+  p1 = if test_const_map_atom_auto_total() { 1 } else { 0 };
+  p2 = if test_const_map_not_found_recovery() { 1 } else { 0 };
+  p3 = if test_const_map_bool_lookup() { 1 } else { 0 };
+  p4 = if test_const_map_contains_and_len() { 1 } else { 0 };
+  p5 = if test_const_map_cryptosafe_mix() { 1 } else { 0 };
+  p1 + p2 + p3 + p4 + p5
+}

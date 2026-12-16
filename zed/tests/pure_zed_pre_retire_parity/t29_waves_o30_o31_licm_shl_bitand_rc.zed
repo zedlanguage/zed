@@ -1,0 +1,135 @@
+//! Pre-retirement parity suite 29: Wave O30 called-function LICM and `@cryptosafe` loop mux, plus Wave O31
+//! one-sided `bitAnd`/`mod` bounds-check elision, inline checked `i64` `shl`, non-atomic Perceus RC fast-path
+//! drop/CoW, and boundary-only NaN canonicalization / signed-zero parity.
+//!
+//! - Closes: crates/zed-driver/tests/r10_wave_o30_licm_and_cryptosafe.rs
+
+/// Bitmask restricting table indices to `0..=7` (`2^3 - 1`).
+local MASK_8 = 7;
+
+/// Maximum valid shift amount for 64-bit signed integers.
+local SHIFT_SAFE_MAX = 62;
+
+/// Constant-time `@cryptosafe` pure helper called inside a loop to test O30 LICM preservation.
+@cryptosafe
+secret_affine(k: int, bias: int) -> int = k * 13 + bias;
+
+/// Exercises O30 called-function LICM with an invariant helper call inside a tight loop.
+loop_called_licm(n: int[1..=128], k: int, bias: int) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  inv = secret_affine(k, bias);
+  acc' = acc + inv + i;
+  acc'
+};
+
+/// Constant-time `@cryptosafe` loop mux selecting between two accumulators without secret branches.
+@cryptosafe
+cryptosafe_loop_mux(n: int[1..=64], flag: bool) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  delta = if flag { i * 2 + 1 } else { i * 3 + 2 };
+  acc' = acc + delta;
+  acc'
+};
+
+/// Exercises O31 one-sided `bitAnd` static bounds-check elision on an 8-element lookup table.
+bitand_masked_table_sum(tbl: [int], n: int[1..=128]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  idx = bitAnd(i * 5 + 3, MASK_8);
+  v = tbl[idx] else #outOfBounds -> 0;
+  acc' = acc + v;
+  acc'
+};
+
+/// Exercises O31 inline checked `i64` `shl` within safe bounds and overflow recovery at boundary.
+safe_shl_sum(n: int[1..=16]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  sh = bitAnd(i, MASK_8);
+  shifted = shl(1, sh);
+  acc' = acc + shifted;
+  acc'
+};
+
+/// Exercises O31 non-atomic Perceus RC fast-path drop and CoW by building and replacing a local array.
+rc_fast_path_build_and_drop(n: int[1..=64]) -> int {
+  first = loop i {
+    initial xs: [int] = [];
+    while i < n;
+    xs' = xs.push(i + 1);
+    xs'
+  };
+  second = loop i {
+    initial ys: [int] = [];
+    while i < n;
+    v = first[i] else #outOfBounds -> 0;
+    ys' = ys.push(v * 2);
+    ys'
+  };
+  loop i {
+    initial s = 0;
+    while i < second.len;
+    v = second[i] else #outOfBounds -> 0;
+    s' = s + v;
+    s'
+  }
+}
+
+/// Checks signed-zero equality (`-0.0 == 0.0`) and NaN self-inequality (`nan != nan`) parity.
+fp64_signed_zero_and_nan_parity() -> bool {
+  neg_zero = -0.0;
+  pos_zero = 0.0;
+  nan_val = 0.0 / 0.0;
+  zero_eq = neg_zero == pos_zero;
+  nan_ne = nan_val != nan_val;
+  zero_eq && nan_ne
+}
+
+/// Verifies O30 called-function LICM matches closed-form arithmetic.
+test_o30_called_fn_licm() -> bool {
+  // inv = 4 * 13 + 7 = 59; sum_{i=0..9} (59 + i) = 590 + 45 = 635
+  loop_called_licm(10, 4, 7) == 635
+}
+
+/// Verifies O30 `@cryptosafe` loop mux for both boolean polarities.
+test_o30_cryptosafe_loop_mux() -> bool {
+  // n = 5: true -> sum(1,3,5,7,9) = 25; false -> sum(2,5,8,11,14) = 40
+  cryptosafe_loop_mux(5, true) == 25 && cryptosafe_loop_mux(5, false) == 40
+}
+
+/// Verifies O31 `bitAnd` masked indexing matches the expected modular table sum.
+test_o31_bitand_bounds_elision() -> bool {
+  tbl = [10, 20, 30, 40, 50, 60, 70, 80];
+  // 5 is odd so (5*i + 3) mod 8 hits every slot twice over 16 iterations: 2 * 360 = 720
+  bitand_masked_table_sum(tbl, 16) == 720
+}
+
+/// Verifies O31 inline checked `i64` `shl` sum and boundary shift behavior.
+test_o31_inline_checked_shl() -> bool {
+  // i=0..7 -> 1+2+4+8+16+32+64+128 = 255; twice over 16 iterations = 510
+  s = safe_shl_sum(16);
+  hi = shl(1, SHIFT_SAFE_MAX);
+  s == 510 && hi > 0
+}
+
+/// Verifies O31 non-atomic Perceus RC fast-path build/drop arithmetic.
+test_o31_rc_fast_path_drop() -> bool {
+  // 2 * sum(1..=20) = 2 * 210 = 420
+  rc_fast_path_build_and_drop(20) == 420
+}
+
+/// Verifies IEEE-754 signed-zero and NaN canonicalization parity.
+test_o31_nan_and_signed_zero_parity() -> bool = fp64_signed_zero_and_nan_parity();
+
+/// Entry point returning the number of passing O30/O31 parity tests (expected `6`).
+main() -> int {
+  p1 = if test_o30_called_fn_licm() { 1 } else { 0 };
+  p2 = if test_o30_cryptosafe_loop_mux() { 1 } else { 0 };
+  p3 = if test_o31_bitand_bounds_elision() { 1 } else { 0 };
+  p4 = if test_o31_inline_checked_shl() { 1 } else { 0 };
+  p5 = if test_o31_rc_fast_path_drop() { 1 } else { 0 };
+  p6 = if test_o31_nan_and_signed_zero_parity() { 1 } else { 0 };
+  p1 + p2 + p3 + p4 + p5 + p6
+}

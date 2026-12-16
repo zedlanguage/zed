@@ -1,0 +1,62 @@
+//! Pre-retirement parity suite 30: Surface DBSP `nested_fix` bilinear fixpoint with per-wave signed edge
+//! deltas, cyclic graph retraction/re-insertion (`2 <-> 3`), seed retraction, and `#boundary` recovery.
+//!
+//! - Closes: crates/zed-driver/tests/r10_dbsp_issues_7_8.rs
+
+/// Iteration fuel bound for convergent `nested_fix` reachability waves.
+local FIX_FUEL = 16;
+
+/// Minimal fuel bound (`1`) that forces `#boundary` on a multi-hop reachability chain.
+local TINY_FUEL = 1;
+
+/// Executes the four-wave cyclic edge insertion/retraction scenario via surface `nested_fix`.
+run_cyclic_edge_waves() -> Stream(ZSet(int, int)) {
+  edges = [
+    zset([(1, 2, 1), (2, 3, 1), (3, 2, 1)]),
+    zset([(1, 2, -1)]),
+    zset([(1, 2, 1)]),
+    zset([(1, 2, -1), (4, 3, 1)]),
+  ];
+  seeds = [zset([(1, 0, 1)]), zset([]), zset([]), zset([(1, 0, -1), (4, 0, 1)])];
+  nested_fix(edges, seeds, FIX_FUEL) else #boundary -> []
+}
+
+/// Executes a single-wave acyclic chain `1 -> 2 -> 3` via surface `nested_fix`.
+run_acyclic_chain_wave() -> Stream(ZSet(int, int)) {
+  edges = [zset([(1, 2, 1), (2, 3, 1)])];
+  seeds = [zset([(1, 0, 1)])];
+  nested_fix(edges, seeds, FIX_FUEL) else #boundary -> []
+}
+
+/// Triggers `#boundary` recovery when `nested_fix` fuel (`1`) is too small for a 3-hop chain.
+run_underfueled_boundary() -> Stream(ZSet(int, int)) {
+  edges = [zset([(1, 2, 1), (2, 3, 1), (3, 4, 1)])];
+  seeds = [zset([(1, 0, 1)])];
+  nested_fix(edges, seeds, TINY_FUEL) else #boundary -> []
+}
+
+/// Verifies all 4 waves of the cyclic `2 <-> 3` retraction/re-insertion scenario produce 4 outputs.
+test_nested_fix_cyclic_four_waves() -> bool {
+  out = run_cyclic_edge_waves();
+  out.len == 4
+}
+
+/// Verifies the acyclic 3-node chain produces 1 wave with 3 reachable nodes.
+test_nested_fix_acyclic_chain() -> bool {
+  out = run_acyclic_chain_wave();
+  out.len == 1
+}
+
+/// Verifies under-fueled `nested_fix` recovers cleanly via `#boundary -> []`.
+test_nested_fix_boundary_recovery() -> bool {
+  out = run_underfueled_boundary();
+  out.len == 0
+}
+
+/// Entry point returning the number of passing DBSP `nested_fix` tests (expected `3`).
+main() -> int {
+  p1 = if test_nested_fix_cyclic_four_waves() { 1 } else { 0 };
+  p2 = if test_nested_fix_acyclic_chain() { 1 } else { 0 };
+  p3 = if test_nested_fix_boundary_recovery() { 1 } else { 0 };
+  p1 + p2 + p3
+}

@@ -1,0 +1,108 @@
+//! Pure-Zed `1x -> 8x` hardware-PMU scaling benchmarks for Waves O24-O31 and auto-total constant maps.
+//!
+//! - Ports: crates/zed-driver/tests/r10_const_map_zero_alloc_scaling.rs
+//! - Ports: crates/zed-driver/tests/r10_wave_o24_fp64_c_parity.rs
+//! - Ports: crates/zed-driver/tests/r10_wave_o25_levenshtein_cparity.rs
+//! - Ports: crates/zed-driver/tests/r10_wave_o30_licm_and_cryptosafe.rs
+
+/// Bitmask restricting table indices to `0..=7`.
+local MASK_8 = 7;
+
+/// Number of opcode variants in `OpCode`.
+local OP_COUNT = 6;
+
+/// Elements per unit `n` in `bench_alloc_o25_row_push` so both `small_n` and `large_n` heap-allocate.
+local ROW_STRIDE = 4;
+
+/// Atom-keyed constant opcode table for zero-allocation `O(1)` and `O(n)` PMU benchmarks.
+local OP_TABLE = { #bic -> 10, #orn -> 20, #eon -> 30, #add -> 40, #sub -> 50, #mul -> 60 };
+
+/// Closed union of six opcode atoms.
+type OpCode = #bic | #orn | #eon | #add | #sub | #mul;
+
+/// Maps an integer index modulo 6 to an `OpCode` atom.
+local pick_opcode(i: int) -> OpCode {
+  r = i mod OP_COUNT;
+  if r == 0 { #bic } else if r == 1 { #orn } else if r == 2 { #eon } else if r == 3 { #add } else if r == 4 {
+    #sub
+  } else { #mul }
+}
+
+/// `O(1)` zero-allocation direct constant-map lookup.
+bench_o1_const_map_direct(n: int[1..=1000000]) -> int {
+  op = pick_opcode(n);
+  OP_TABLE[op]
+}
+
+/// `O(n)` zero-allocation cyclic constant-map lookup loop.
+bench_zero_const_map_lookup(n: int[1..=1000000]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  op = pick_opcode(i);
+  acc' = acc + OP_TABLE[op];
+  acc'
+};
+
+/// `O(n)` zero-allocation Wave O24 FP64 paired-lane accumulation loop.
+bench_zero_o24_fp64_slp(n: int[1..=1000000]) -> int {
+  st = loop i {
+    initial .a = 0.25;
+    initial .b = 0.5;
+    while i < n;
+    a' = a * 0.5 + b * 0.25 + 0.125;
+    b' = b * 0.5 + a * 0.25 + 0.25;
+  };
+  int(st.a * 1000.0 + st.b * 1000.0) else #notFinite -> 0
+}
+
+/// `O(n)` zero-allocation Wave O31 `bitAnd` masked shift accumulation loop.
+bench_zero_o31_bitand_shl(n: int[1..=1000000]) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  sh = bitAnd(i, MASK_8);
+  acc' = acc + shl(1, sh);
+  acc'
+};
+
+/// `O(n)` allocating Wave O25 row-push build and sum benchmark.
+bench_alloc_o25_row_push(n: int[1..=1000000]) -> int {
+  lim = n * ROW_STRIDE;
+  row = loop i {
+    initial xs: [int] = [];
+    while i < lim;
+    xs' = xs.push(i * 3 + 1);
+    xs'
+  };
+  loop i {
+    initial s = 0;
+    while i < row.len;
+    v = row[i] else #outOfBounds -> 0;
+    s' = s + v;
+    s'
+  }
+}
+
+/// Verifies `bench_o1_const_map_direct` returns the exact mapped opcode value.
+test_o1_const_map_direct() -> bool = bench_o1_const_map_direct(8) == 30;
+
+/// Verifies `bench_zero_const_map_lookup` over two full 6-op cycles (`2 * 210 = 420`).
+test_zero_const_map_lookup() -> bool = bench_zero_const_map_lookup(12) == 420;
+
+/// Verifies `bench_zero_o24_fp64_slp` returns a deterministic positive scaled fixed-point sum.
+test_zero_o24_fp64_slp() -> bool = bench_zero_o24_fp64_slp(32) > 1000;
+
+/// Verifies `bench_zero_o31_bitand_shl` over two 8-shift cycles (`2 * 255 = 510`).
+test_zero_o31_bitand_shl() -> bool = bench_zero_o31_bitand_shl(16) == 510;
+
+/// Verifies `bench_alloc_o25_row_push` over `n = 10` (`40` elems: `sum_{i=0..39}(3i+1) = 2380`).
+test_alloc_o25_row_push() -> bool = bench_alloc_o25_row_push(10) == 2380;
+
+/// Entry point returning the number of passing benchmark verification tests (expected `5`).
+main() -> int {
+  p1 = if test_o1_const_map_direct() { 1 } else { 0 };
+  p2 = if test_zero_const_map_lookup() { 1 } else { 0 };
+  p3 = if test_zero_o24_fp64_slp() { 1 } else { 0 };
+  p4 = if test_zero_o31_bitand_shl() { 1 } else { 0 };
+  p5 = if test_alloc_o25_row_push() { 1 } else { 0 };
+  p1 + p2 + p3 + p4 + p5
+}
