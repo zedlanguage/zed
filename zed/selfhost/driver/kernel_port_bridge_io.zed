@@ -1,7 +1,8 @@
 //! Filesystem, clock, stdio, log, and child-process `#sync` dispatchers for `KernelRtPortBridge`.
 //!
-//! Mirrors: crates/zed-driver/src/kernel_port_bridge.rs (`dispatch_fs_clock_sync`,
-//! `dispatch_stdio_proc_sync`).
+//! Mirrors: crates/zed-driver/src/kernel_port_bridge.rs
+//!
+//! (`dispatch_fs_clock_sync`, `dispatch_stdio_proc_sync`).
 
 import driver.kernel_port_bridge_host.{
   host_clock_now,

@@ -1,6 +1,8 @@
 //! Shared pure UTF-8 string, byte-slice, path, integer-parse, and percent-format helpers for `zedc`.
 //!
-//! Mirrors: crates/zedc/src/commands.rs (shared CLI string, path, and numeric parsing helpers).
+//! Mirrors: crates/zedc/src/commands.rs
+//!
+//! (shared CLI string, path, and numeric parsing helpers).
 //!
 //! All functions are strictly iterative, `O(n)` in input size, and carry zero ambient capabilities.
 

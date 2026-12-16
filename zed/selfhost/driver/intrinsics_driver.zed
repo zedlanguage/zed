@@ -118,8 +118,9 @@ compose_intrinsic_shake_stats(first: TreeShakeStats, second: TreeShakeStats) -> 
     slot = first.func_remap[i] else #outOfBounds -> #none;
     mapped: #none | #some(int) = match slot {
       #none -> #none,
-      #some(mid) -> if mid >= 0 && mid < second.func_remap.len then (second.func_remap[mid]
-        else #outOfBounds -> #none) else #none,
+      #some(mid) -> if mid >= 0 && mid < second.func_remap.len {
+        second.func_remap[mid] else #outOfBounds -> #none
+      } else { #none },
     };
     acc' = acc.push(mapped);
   }.acc;

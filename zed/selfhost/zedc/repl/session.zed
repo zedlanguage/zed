@@ -236,20 +236,30 @@ local parse_repl_line(line: Utf8String, mode: SyntaxMode, is_load: bool) -> #upd
               #none -> {
                 err' = "missing declaration span";
               },
-              sp -> {
+              sp -> if sp.start.raw < 0 || sp.start.raw > sp.end.raw || sp.end.raw > line.byte_len {
+                err' = "declaration span out of bounds";
+              } else {
                 raw_txt = str_slice_bytes_safe(line, sp.start.raw, sp.end.raw);
                 txt = strip_leading_local(raw_txt);
-                adj_start = sp.end.raw - txt.byte_len;
-                (is_s, is_e) = match opt_val {
-                  #none -> (-1, -1),
-                  vid -> match arena_expr_span(parsed.arena, vid) {
+                if sp.end.raw < txt.byte_len {
+                  err' = "declaration span underflow";
+                } else {
+                  adj_start = sp.end.raw - txt.byte_len;
+                  (is_s, is_e) = match opt_val {
                     #none -> (-1, -1),
-                    esp -> (esp.start.raw - adj_start, esp.end.raw - adj_start),
-                  },
+                    vid -> match arena_expr_span(parsed.arena, vid) {
+                      #none -> (-1, -1),
+                      esp -> {
+                        s = esp.start.raw - adj_start;
+                        e = esp.end.raw - adj_start;
+                        if s >= 0 && e >= s && e <= txt.byte_len then (s, e) else (-1, -1)
+                      },
+                    },
+                  };
+                  updates' = updates.push(
+                    ReplUpdate(name: nm, declaration: txt, init_start: is_s, init_end: is_e),
+                  );
                 };
-                updates' = updates.push(
-                  ReplUpdate(name: nm, declaration: txt, init_start: is_s, init_end: is_e),
-                );
               },
             };
           };

@@ -1,6 +1,8 @@
 //! Iterative depth-bounded kernel `ValId` <-> `DbspVal` codec for `dbsp_eval`.
 //!
-//! Mirrors: crates/zed-driver/src/dbsp_eval.rs (`read_dbsp_val`, `write_dbsp_val`, `DbspVal`).
+//! Mirrors: crates/zed-driver/src/dbsp_eval.rs
+//!
+//! (`read_dbsp_val`, `write_dbsp_val`, `DbspVal`).
 
 import kernel.value_types.{ValArena, ValId, val_bool, val_get, val_i64, val_tuple, val_unit};
 

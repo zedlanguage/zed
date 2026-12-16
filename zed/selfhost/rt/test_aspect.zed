@@ -67,6 +67,24 @@ struct TestAspectRunner {
   hang_threshold: int,
 }
 
+/// SplitMix64 additive gamma increment (`2^64 / phi`).
+local SPLITMIX64_GAMMA = 0x9e3779b97f4a7c15;
+
+/// SplitMix64 first mixing multiplier.
+local SPLITMIX64_MUL1 = 0xbf58476d1ce4e5b9;
+
+/// SplitMix64 second mixing multiplier.
+local SPLITMIX64_MUL2 = 0x94d049bb133111eb;
+
+/// SplitMix64 first xorshift distance.
+local SPLITMIX64_SHIFT1 = 30;
+
+/// SplitMix64 second xorshift distance.
+local SPLITMIX64_SHIFT2 = 27;
+
+/// SplitMix64 final xorshift distance.
+local SPLITMIX64_SHIFT3 = 31;
+
 /// Evaluates the exact SplitMix64 finalizer (`test_aspect_rt.rs::splitmix64`).
 ///
 /// ## Params
@@ -76,9 +94,9 @@ struct TestAspectRunner {
 /// Mixed unsigned 64-bit integer.
 splitmix64_mix(x: int) -> int {
   x0 = mask_u64(x);
-  x1 = mask_u64(bitXor(x0, shr(x0, 30)) * 0xbf58476d1ce4e5b9);
-  x2 = mask_u64(bitXor(x1, shr(x1, 27)) * 0x94d049bb133111eb);
-  mask_u64(bitXor(x2, shr(x2, 31)))
+  x1 = mask_u64(bitXor(x0, shr(x0, SPLITMIX64_SHIFT1)) * SPLITMIX64_MUL1);
+  x2 = mask_u64(bitXor(x1, shr(x1, SPLITMIX64_SHIFT2)) * SPLITMIX64_MUL2);
+  mask_u64(bitXor(x2, shr(x2, SPLITMIX64_SHIFT3)))
 }
 
 /// Advances [ctx] PRNG state and returns `(updated_ctx, next_u64)` (`TestAspectCtx::next_u64`).
@@ -89,7 +107,7 @@ splitmix64_mix(x: int) -> int {
 /// ## Returns
 /// Pair `(updated_ctx, rand_u64)`.
 test_aspect_ctx_next_u64(ctx: TestAspectCtx) -> (TestAspectCtx, int) {
-  st = mask_u64(ctx.rng_state + 0x9e3779b97f4a7c15);
+  st = mask_u64(ctx.rng_state + SPLITMIX64_GAMMA);
   (ctx with { rng_state = st }, splitmix64_mix(st))
 }
 

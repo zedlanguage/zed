@@ -126,9 +126,12 @@ local shared_pvec_get_chunk_tree(heap: RtHeap, cur: Word, idx: int) -> Word | Rt
         left_w = slot.words[0] else #outOfBounds -> word_unit();
         right_w = slot.words[1] else #outOfBounds -> word_unit();
         chunk_node = slot.words[2] else #outOfBounds -> word_unit();
-        shift_v = word_as_int(slot.words[3] else #outOfBounds -> word_unit()) else #none -> 0;
-        chunk_len = word_as_int(slot.words[4] else #outOfBounds -> word_unit()) else #none -> 0;
-        left_elems = word_as_int(slot.words[5] else #outOfBounds -> word_unit()) else #none -> 0;
+        shift_w = slot.words[3] else #outOfBounds -> word_unit();
+        chunk_len_w = slot.words[4] else #outOfBounds -> word_unit();
+        left_elems_w = slot.words[5] else #outOfBounds -> word_unit();
+        shift_v = word_as_int(shift_w) else #none -> 0;
+        chunk_len = word_as_int(chunk_len_w) else #none -> 0;
+        left_elems = word_as_int(left_elems_w) else #none -> 0;
         if rem < left_elems {
           node' = left_w;
         } else if rem < left_elems + chunk_len {

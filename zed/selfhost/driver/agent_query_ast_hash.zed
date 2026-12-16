@@ -21,6 +21,8 @@ import syntax.format.{format_type};
 
 /// Domain-separation tags for canonical AST structural hashing.
 local AST_TAG = {
+  #funcDef -> 0x01,
+  #methodDef -> 0x02,
   #fnDecl -> 0x03,
   #typeAlias -> 0x04,
   #otherDecl -> 0x0F,
@@ -174,11 +176,18 @@ local seed_decl_hash(
   work: [HashFrame],
 ) -> (Hasher, [SymId], [HashFrame]) = match arena_decl(arena, decl_id) {
   #function(f) -> {
-    (h1, env1) = hash_params_and_ret(arena, interner, f.params, f.ret_ty, h.write_tag(0x01), env);
+    (h1, env1) = hash_params_and_ret(
+      arena,
+      interner,
+      f.params,
+      f.ret_ty,
+      h.write_tag(AST_TAG[#funcDef]),
+      env,
+    );
     (h1, env1, work.push(#expr(f.body)))
   },
   #method(m) -> {
-    h0 = h.write_tag(0x02).write_str(interner_resolve_or_empty(interner, m.receiver));
+    h0 = h.write_tag(AST_TAG[#methodDef]).write_str(interner_resolve_or_empty(interner, m.receiver));
     (h1, env1) = hash_params_and_ret(arena, interner, m.params, m.ret_ty, h0, env);
     (h1, env1, work.push(#expr(m.body)))
   },

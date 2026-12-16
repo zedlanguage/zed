@@ -1,6 +1,8 @@
 //! Linear `O(n)` CLI parsers for `zedc run`, `zedc build`, and `zedc check`.
 //!
-//! Mirrors: crates/zedc/src/lib.rs (`Command::Run`, `Command::Build`, `Command::Check` parsing).
+//! Mirrors: crates/zedc/src/lib.rs
+//!
+//! (`Command::Run`, `Command::Build`, `Command::Check` parsing).
 
 import zedc.commands.{
   CliDiagFormat,

@@ -1,6 +1,8 @@
 //! Linear `O(n)` CLI flag parsers for `live-debug`, `skill`, `spec`, `context`, and `check-exe`.
 //!
-//! Mirrors: crates/zedc/src/lib.rs (`ToolingCommand::{LiveDebug, Skill, Spec, Context, CheckExe}` parsing).
+//! Mirrors: crates/zedc/src/lib.rs
+//!
+//! (`ToolingCommand::{LiveDebug, Skill, Spec, Context, CheckExe}` parsing).
 
 import zedc.agent_review_cmd.{
   CheckExeArgs,

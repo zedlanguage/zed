@@ -1,6 +1,8 @@
 //! Deterministic CLI mock port fixture specification builder (`R5-01a/test-doubles`).
 //!
-//! Mirrors: crates/zed-driver/src/manifest_caps.rs (`build_mock_port_host`, `apply_mock_spec_line`).
+//! Mirrors: crates/zed-driver/src/manifest_caps.rs
+//!
+//! (`build_mock_port_host`, `apply_mock_spec_line`).
 
 import driver.s2_core.text.{
   parse_dec_int,

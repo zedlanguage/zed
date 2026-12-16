@@ -55,6 +55,21 @@ vfs_budget_charge(budget: VfsBudget, nbytes: int) -> VfsBudget | VfsError = if n
   budget with { used_bytes = budget.used_bytes + nbytes }
 };
 
+/// ASCII `'A'`.
+local ASCII_UPPER_A = 65;
+
+/// ASCII `'Z'`.
+local ASCII_UPPER_Z = 90;
+
+/// ASCII `'a'`.
+local ASCII_LOWER_A = 97;
+
+/// ASCII `'z'`.
+local ASCII_LOWER_Z = 122;
+
+/// ASCII backslash (`\`).
+local ASCII_BACKSLASH = 92;
+
 /// Returns `true` iff [b] is an ASCII alphabetic letter (`A-Z` or `a-z`).
 ///
 /// ## Params
@@ -62,7 +77,8 @@ vfs_budget_charge(budget: VfsBudget, nbytes: int) -> VfsBudget | VfsError = if n
 ///
 /// ## Returns
 /// `true` for ASCII letters.
-local is_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122;
+local is_alpha(b: int) -> bool = b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z
+  || b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z;
 
 /// Returns `true` iff [b] is a VFS path separator (`/` or `\`).
 ///
@@ -70,8 +86,8 @@ local is_alpha(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122;
 /// - [b]: Byte value.
 ///
 /// ## Returns
-/// `true` for `47` or `92`.
-local is_sep(b: int) -> bool = b == 47 || b == 92;
+/// `true` for `/` or `\`.
+local is_sep(b: int) -> bool = b == ASCII_SLASH || b == ASCII_BACKSLASH;
 
 /// Normalizes a relative VFS path byte slice into canonical `/`-separated form (`normalize_vfs_path`).
 ///

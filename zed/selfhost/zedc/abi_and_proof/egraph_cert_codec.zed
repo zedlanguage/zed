@@ -1,6 +1,8 @@
 //! Canonical JSON/hex codec and framed bundle digest helpers for sibling `EGraphCert` proofs.
 //!
-//! Mirrors: crates/zedc/src/abi_and_proof/egraph_cert.rs (envelope, hex codec, bundle digest, JSON I/O).
+//! Mirrors: crates/zedc/src/abi_and_proof/egraph_cert.rs
+//!
+//! (envelope, hex codec, bundle digest, JSON I/O).
 
 import diag.text_util.{hex_nibble_lower};
 

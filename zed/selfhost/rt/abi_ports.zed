@@ -65,6 +65,12 @@ local UTF8_CONT_MASK = 192;
 /// Constant `UTF8_CONT_PAYLOAD` (63) for utf8 cont payload.
 local UTF8_CONT_PAYLOAD = 63;
 
+/// Bitmask extracting the 5 payload bits of a 2-byte UTF-8 lead byte (`0x1F`).
+local UTF8_2B_PAYLOAD_MASK = 31;
+
+/// Bit shift per UTF-8 continuation byte (`6`).
+local UTF8_CONT_SHIFT = 6;
+
 /// Constant `UTF8_2B_MIN` (194) for utf8 2b min.
 local UTF8_2B_MIN = 194;
 
@@ -191,7 +197,7 @@ local decode_utf8_strict(bs: [int]) -> Utf8String | #invalidUtf8 {
       if bitAnd(b1, UTF8_CONT_MASK) != UTF8_ASCII_LIM {
         ok' = false;
       } else {
-        cp = bitOr(shl(bitAnd(b0, 31), 6), bitAnd(b1, UTF8_CONT_PAYLOAD));
+        cp = bitOr(shl(bitAnd(b0, UTF8_2B_PAYLOAD_MASK), UTF8_CONT_SHIFT), bitAnd(b1, UTF8_CONT_PAYLOAD));
         out' = out ++ from_codepoint(cp);
         idx' = idx + 2;
       };

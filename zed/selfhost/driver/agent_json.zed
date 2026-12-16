@@ -50,15 +50,19 @@ hash_framed_str(domain: Domain, tag: Utf8String, payload: Utf8String) -> Digest 
   .write_str(tag)
   .write_str(payload).finish;
 
-/// Formats [text] as a quoted, RFC 8259 escaped JSON string literal.
-///
-/// Mirrors `agent_json::write_json_str`.
-///
-/// ## Params
-/// - [text]: Raw UTF-8 string.
-///
-/// ## Returns
-/// Quoted JSON string literal.
+/// ASCII control and JSON escape codepoints.
+local JSON_ESC = {
+  #bs -> 8,
+  #tab -> 9,
+  #lf -> 10,
+  #ff -> 12,
+  #cr -> 13,
+  #ctrl_lim -> 32,
+  #quote -> 34,
+  #backslash -> 92,
+};
+
+/// Encodes [text] as a RFC 8259 JSON string literal with control and quote escaping.
 encode_json_str(text: Utf8String) -> Utf8String {
   bs = text.bytes();
   st = loop {
@@ -67,11 +71,11 @@ encode_json_str(text: Utf8String) -> Utf8String {
     initial .acc = "\"";
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
-    esc = if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 8 { "\\b" } else if b == 12 {
-      "\\f"
-    } else if b == 10 { "\\n" } else if b == 13 { "\\r" } else if b == 9 { "\\t" } else if b < 32 {
-      "\\u" ++ hex_u16_lower(b)
-    } else { "" };
+    esc = if b == JSON_ESC[#quote] { "\\\"" } else if b == JSON_ESC[#backslash] { "\\\\" } else if b
+      == JSON_ESC[#bs] { "\\b" } else if b == JSON_ESC[#ff] { "\\f" } else if b == JSON_ESC[#lf] {
+      "\\n"
+    } else if b == JSON_ESC[#cr] { "\\r" } else if b == JSON_ESC[#tab] { "\\t" } else if b
+      < JSON_ESC[#ctrl_lim] { "\\u" ++ hex_u16_lower(b) } else { "" };
     if esc.byte_len > 0 {
       acc' = acc ++ bytes_slice_str(bs, start, i) ++ esc;
       start' = i + 1;

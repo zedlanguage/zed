@@ -1,6 +1,8 @@
 //! Layer-4 Farkas and Omega/Presburger residual obligation discharge coordinator and diagnostics updater.
 //!
-//! Mirrors: crates/zed-driver/src/proof_discharge.rs (`R3-03b1/farkas-cert`, `R6-03/tactics-audit`).
+//! Mirrors: crates/zed-driver/src/proof_discharge.rs
+//!
+//! (`R3-03b1/farkas-cert`, `R6-03/tactics-audit`).
 
 import diag.bag.{DiagBag, diag_bag_new, diag_bag_push};
 

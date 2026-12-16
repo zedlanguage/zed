@@ -1,7 +1,9 @@
 //! Demand-driven transitive embedded prelude dependency extractor and hygienic source linker.
 //!
-//! Mirrors: crates/zed-driver/src/prelude.rs (`R2-04` `prelude-load`) over live `resolve.prelude_names`,
-//! `resolve.prelude_load`, and `driver.prelude_scan`.
+//! Mirrors: crates/zed-driver/src/prelude.rs
+//!
+//! (`R2-04` `prelude-load`) over live `resolve.prelude_names`, `resolve.prelude_load`, and
+//! `driver.prelude_scan`.
 
 import driver.prelude_scan.{
   might_reference_embedded_prelude,

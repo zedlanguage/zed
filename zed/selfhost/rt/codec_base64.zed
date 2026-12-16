@@ -347,7 +347,8 @@ decode_base64_into(input: [int], base: int, dst: [int]) -> ([int], #written(int)
             out' = loop j {
               initial .buf = out;
               while j < bytes.len;
-              buf' = buf.set(written + j, bytes[j] else #outOfBounds -> 0) else #outOfBounds -> [];
+              byte_v = bytes[j] else #outOfBounds -> 0;
+              buf' = buf.set(written + j, byte_v) else #outOfBounds -> [];
             }.buf;
             written' = written + bytes.len;
             status' = #written(written + bytes.len);

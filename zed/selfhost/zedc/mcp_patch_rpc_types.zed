@@ -1,7 +1,9 @@
 //! Request, edit-spec, outcome, and session types plus JSON parsing for `zedc mcp` `patch_apply`.
 //!
-//! Mirrors: crates/zedc/src/mcp_patch_rpc.rs (`PatchEditSpec`, `PatchApplyRequest`, `PatchApplyOutcome`,
-//! `McpPatchSession`, and JSON-RPC request decoding).
+//! Mirrors: crates/zedc/src/mcp_patch_rpc.rs
+//!
+//! (`PatchEditSpec`, `PatchApplyRequest`, `PatchApplyOutcome`, `McpPatchSession`, and JSON-RPC request
+//! decoding).
 
 import diag.repair.{RepairSafety, repair_safety_parse};
 

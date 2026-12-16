@@ -1,6 +1,10 @@
 //! Core CLI AST types (`Cli`, `Command`, `ToolingCommand`, `BuildCliArgs`) and subcommand lookup enum.
 //!
-//! Mirrors: crates/zedc/src/lib.rs, crates/zedc/src/cli_args.rs (`Cli`, `Command`, `BuildCliArgs`).
+//! Mirrors: crates/zedc/src/lib.rs
+//!
+//! Mirrors: crates/zedc/src/cli_args.rs
+//!
+//! Covers `Cli`, `Command`, and `BuildCliArgs`.
 
 import syntax.ast.dot_assign.{SyntaxMode};
 

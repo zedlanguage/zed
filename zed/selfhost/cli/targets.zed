@@ -243,6 +243,7 @@ render_target_json(p: TargetProfile) -> Utf8String {
     ++ "}"
 }
 
+/// Verifies that all seven release target triples resolve with matching O(1) indices.
 test_all_seven_targets_resolve() -> bool {
   ts = all_release_targets();
   d = default_target_flags();
@@ -260,6 +261,7 @@ test_all_seven_targets_resolve() -> bool {
   st.ok
 }
 
+/// Verifies target specialization flags and fail-closed rejection of unsupported triples.
 test_target_specialization_and_negative_control() -> bool {
   sc = TargetSpecFlags(single_core: true, no_threads: false, freestanding: false, emit_target_json: true);
   fs = TargetSpecFlags(single_core: false, no_threads: false, freestanding: true, emit_target_json: true);

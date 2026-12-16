@@ -97,7 +97,13 @@ port_caps_deny_all() -> PortCaps = PortCaps(
 /// Stdio-only [PortCaps].
 port_caps_stdio() -> PortCaps = port_caps_deny_all() with { stdin = true, stdout = true, stderr = true };
 
-/// Returns `true` iff [raw] contains a NUL byte (`0`) or backslash (`92`).
+/// ASCII NUL byte (`0x00`).
+local ASCII_NUL = 0;
+
+/// ASCII backslash (`\`).
+local ASCII_BACKSLASH = 92;
+
+/// Returns `true` if [raw] contains NUL or backslash path bytes.
 ///
 /// ## Params
 /// - [raw]: Candidate raw path string.
@@ -108,7 +114,7 @@ local has_illegal_path_byte(raw: Utf8String) -> bool = loop i {
   initial .bad = false;
   while i < raw.byte_len && !bad;
   b = raw.byte_at(i) else #outOfBounds -> 0;
-  if b == 0 || b == 92 {
+  if b == ASCII_NUL || b == ASCII_BACKSLASH {
     bad' = true;
   };
 }.bad;

@@ -29,9 +29,9 @@ struct PlanStateSnapshot { epoch: int, batches: [ZBatch], depths: [int] }
 plan_handle_outputs(h: DbspPlanHandle) -> [ZBatch] = loop j {
   initial .acc: [ZBatch] = [];
   while j < h.plan.output_nodes.len;
-  acc' = acc.push(
-    h.deltas[h.plan.output_nodes[j] else #outOfBounds -> -1] else #outOfBounds -> zbatch_empty(),
-  );
+  out_node = h.plan.output_nodes[j] else #outOfBounds -> -1;
+  delta = h.deltas[out_node] else #outOfBounds -> zbatch_empty();
+  acc' = acc.push(delta);
 }.acc;
 
 /// Committed integral `I(Δ)` of output [port] (`#none` if out of range).

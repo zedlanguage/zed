@@ -1,7 +1,9 @@
 //! C ABI type arena, export specification records, JSON metadata, and C11/C++11 header emission for
 //! `zedc abi`.
 //!
-//! Mirrors: crates/zedc/src/abi_and_proof.rs (`sanitize_c_prefix`, `emit_abi_dump_json`, `emit_c_header`).
+//! Mirrors: crates/zedc/src/abi_and_proof.rs
+//!
+//! (`sanitize_c_prefix`, `emit_abi_dump_json`, `emit_c_header`).
 
 import diag.text_util.{diag_int_dec};
 

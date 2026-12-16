@@ -100,6 +100,12 @@ optimize_verify_and_run_i64(graph: ZirGraph, _opt: OptLevel) -> #ok(RunSummary) 
   }
 }
 
+/// Reads scalar input slot [slot] from [inputs] and resolves its evaluated value in [vals].
+local eval_input_val(vals: [int], inputs: [int], slot: int) -> int {
+  idx = inputs[slot] else #outOfBounds -> 0;
+  vals[idx] else #outOfBounds -> 0
+}
+
 /// Evaluates a validated single-region scalar integer `ZirGraph` iteratively.
 local eval_zir_graph_i64(graph: ZirGraph) -> #ok(int) | #err(DriverError) {
   if graph.regions.len == 0 { #err(#opt("empty ZIR graph")) } else {
@@ -121,24 +127,24 @@ local eval_zir_graph_i64(graph: ZirGraph) -> #ok(int) | #err(DriverError) {
           vals' = vals.push(if b then 1 else 0);
         },
         #addI64 -> {
-          a = vals[nd.inputs[0] else #outOfBounds -> 0] else #outOfBounds -> 0;
-          b = vals[nd.inputs[1] else #outOfBounds -> 0] else #outOfBounds -> 0;
+          a = eval_input_val(vals, nd.inputs, 0);
+          b = eval_input_val(vals, nd.inputs, 1);
           vals' = vals.push(a + b);
         },
         #subI64 -> {
-          a = vals[nd.inputs[0] else #outOfBounds -> 0] else #outOfBounds -> 0;
-          b = vals[nd.inputs[1] else #outOfBounds -> 0] else #outOfBounds -> 0;
+          a = eval_input_val(vals, nd.inputs, 0);
+          b = eval_input_val(vals, nd.inputs, 1);
           vals' = vals.push(a - b);
         },
         #mulI64 -> {
-          a = vals[nd.inputs[0] else #outOfBounds -> 0] else #outOfBounds -> 0;
-          b = vals[nd.inputs[1] else #outOfBounds -> 0] else #outOfBounds -> 0;
+          a = eval_input_val(vals, nd.inputs, 0);
+          b = eval_input_val(vals, nd.inputs, 1);
           vals' = vals.push(a * b);
         },
         #select -> {
-          c = vals[nd.inputs[0] else #outOfBounds -> 0] else #outOfBounds -> 0;
-          t = vals[nd.inputs[1] else #outOfBounds -> 0] else #outOfBounds -> 0;
-          f = vals[nd.inputs[2] else #outOfBounds -> 0] else #outOfBounds -> 0;
+          c = eval_input_val(vals, nd.inputs, 0);
+          t = eval_input_val(vals, nd.inputs, 1);
+          f = eval_input_val(vals, nd.inputs, 2);
           vals' = vals.push(if c != 0 then t else f);
         },
         #makeTuple -> {

@@ -124,6 +124,12 @@ eval_node_op(spec: RtNodeSpec, vals: [int], inputs: [(int, int)]) -> int | #miss
   },
 };
 
+/// 64-bit FNV-1a offset basis (`0x14650FB0739D0383` signed decimal seed).
+local FNV1A_OFFSET_BASIS = 1469598103934665603;
+
+/// 64-bit FNV-1a prime (`0x0000_0100_0000_01B3`).
+local FNV1A_PRIME = 1099511628211;
+
 /// Computes deterministic input key hash for bounded memo checkpoint lookup.
 ///
 /// ## Params
@@ -133,11 +139,11 @@ eval_node_op(spec: RtNodeSpec, vals: [int], inputs: [(int, int)]) -> int | #miss
 /// ## Returns
 /// Deterministic 64-bit FNV-style mix over input values.
 memo_input_key(spec: RtNodeSpec, vals: [int]) -> int = loop i {
-  initial .h = 1469598103934665603;
+  initial .h = FNV1A_OFFSET_BASIS;
   while i < spec.inputs.len;
   nid = spec.inputs[i] else #outOfBounds -> 0;
   v = vals[nid] else #outOfBounds -> 0;
-  h' = bitXor(h * 1099511628211, v);
+  h' = bitXor(h * FNV1A_PRIME, v);
 }.h;
 
 /// Looks up `(node_id, key_hash)` in [entries].

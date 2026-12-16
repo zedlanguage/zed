@@ -229,7 +229,7 @@ compute_replay_merkle_root(leaves: [[int]], key: [int]) -> [int] = if leaves.len
       initial .acc: [[int]] = [];
       while idx < cur.len;
       left = cur[idx] else #outOfBounds -> [];
-      right = if idx + 1 < cur.len then (cur[idx + 1] else #outOfBounds -> left) else left;
+      right = if idx + 1 < cur.len { cur[idx + 1] else #outOfBounds -> left } else { left };
       h = b3_hash_opt_key(append_bs(append_bs(dom_node, left), right), key);
       acc' = acc.push(h);
       idx' = idx + 2;

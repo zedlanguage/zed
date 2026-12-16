@@ -53,8 +53,10 @@ probe_cmp(kinds: [int], ints: [int], texts: [Utf8String], blobs: [[int]]) -> [in
   n = st.ws.len;
   // Row-major pairwise comparison.
   out = for p in 0..<n * n {
-    a = st.ws[p div n else #divByZero -> 0] else #outOfBounds -> word_unit();
-    b = st.ws[p mod n else #divByZero -> 0] else #outOfBounds -> word_unit();
+    ia = p div n else #divByZero -> 0;
+    ib = p mod n else #divByZero -> 0;
+    a = st.ws[ia] else #outOfBounds -> word_unit();
+    b = st.ws[ib] else #outOfBounds -> word_unit();
     match heap_cmp_words(st.h, a, b) { #rtErr(_) -> 9, o -> ord_to_int(o) }
   };
   fin = loop i {

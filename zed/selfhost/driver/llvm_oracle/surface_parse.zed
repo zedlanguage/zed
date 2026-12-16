@@ -1,7 +1,9 @@
 //! Scalar parsers, delimiter splitting, and canonical `SymId` record sorting for MLIR surface output.
 //!
-//! Mirrors: crates/zed-driver/src/llvm_oracle/surface.rs (`split_top_level`, `RecEntry` sorting, and
-//! bit-exact single-step RNE `f64` / `i64` scalar parsing via `num.rat.float_conv.pack_ieee_from_ratio`).
+//! Mirrors: crates/zed-driver/src/llvm_oracle/surface.rs
+//!
+//! (`split_top_level`, `RecEntry` sorting, and bit-exact single-step RNE `f64` / `i64` scalar parsing via
+//! `num.rat.float_conv.pack_ieee_from_ratio`).
 
 import driver.llvm_oracle.types.{LlvmOracleError};
 

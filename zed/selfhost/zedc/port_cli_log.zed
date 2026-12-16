@@ -1,7 +1,9 @@
 //! Pure CLI capability policy resolution, deterministic `--mock-ports`/`--record-log`/`--replay-log` mode
 //! selection, and lossless `ZEDRLOG3` (`encode_v3`) binary replay codec for `zedc`.
 //!
-//! Mirrors: crates/zedc/src/port_cli.rs (policy & `ZEDRLOG3` codec subset, zero `syntax.parser`/`zir` deps).
+//! Mirrors: crates/zedc/src/port_cli.rs
+//!
+//! (policy & `ZEDRLOG3` codec subset, zero `syntax.parser`/`zir` deps).
 
 import syntax.format.text_util.{str_strip_prefix};
 

@@ -1,7 +1,9 @@
 //! Canonical wire and human-readable surface value formatting for `zed-kernel` values.
 //!
-//! Mirrors: crates/zed-driver/src/value_codec.rs 1-to-1 in pure `DotAssign` Zed (`PortCaps = []`), sharing
-//! exact wire tags (`unit`, `bool`, `int`, `f64`, `str`, `bytes`, `atom`, `tuple`, `record`, `map`).
+//! Mirrors: crates/zed-driver/src/value_codec.rs
+//!
+//! 1-to-1 in pure `DotAssign` Zed (`PortCaps = []`), sharing exact wire tags (`unit`, `bool`, `int`, `f64`,
+//! `str`, `bytes`, `atom`, `tuple`, `record`, `map`).
 
 import diag.text_util.{json_quote_str};
 

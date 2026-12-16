@@ -1,6 +1,8 @@
 //! CLI `MainArgs` execution models, exit-code classification, and 4-way stdio parity checks.
 //!
-//! Mirrors: crates/zed-driver/src/oracle_cli.rs (`R9-05/aot-cli-stdio`, `design/03-06 §6.4`).
+//! Mirrors: crates/zed-driver/src/oracle_cli.rs
+//!
+//! (`R9-05/aot-cli-stdio`, `design/03-06 §6.4`).
 
 import driver.oracle.{MainLimits, assert_parity, check_standalone_aot_size, main_limits_effective};
 

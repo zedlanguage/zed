@@ -1,8 +1,10 @@
 //! Lexer-faithful identifier scanner and hygienic declaration rewriter for the embedded standard prelude.
 //!
-//! Mirrors: crates/zed-driver/src/prelude_scan.rs (`R2-04` `prelude-load`), handling `//` line comments,
-//! nested `/* ... */` block comments, single-line `"..."` strings, triple-quoted `"""..."""` strings,
-//! `${...}` interpolation holes, `#atom` tags, and `@annotation` names identically to `zed-syntax`.
+//! Mirrors: crates/zed-driver/src/prelude_scan.rs
+//!
+//! (`R2-04` `prelude-load`), handling `//` line comments, nested `/* ... */` block comments, single-line
+//! `"..."` strings, triple-quoted `"""..."""` strings, `${...}` interpolation holes, `#atom` tags, and
+//! `@annotation` names identically to `zed-syntax`.
 
 import resolve.deps.sort.{binary_search_str_contains};
 

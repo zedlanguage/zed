@@ -1,8 +1,10 @@
 //! Real MLIR/LLVM native differential oracle and machine-checked `--replay-only` self-proof verifier.
 //!
-//! Mirrors: crates/zed-driver/src/llvm_oracle.rs (`R9-02c/self-proofs`, `design/04-06`, `design/05-04`),
-//! composing tier parity, standalone `< 1 MB` / zero-compiler-symbol ELF hygiene auditing, type-directed MLIR
-//! surface canonicalization, and cold-cache `--replay-only` self-proof bundle verification.
+//! Mirrors: crates/zed-driver/src/llvm_oracle.rs
+//!
+//! (`R9-02c/self-proofs`, `design/04-06`, `design/05-04`), composing tier parity, standalone `< 1 MB` /
+//! zero-compiler-symbol ELF hygiene auditing, type-directed MLIR surface canonicalization, and cold-cache
+//! `--replay-only` self-proof bundle verification.
 
 import driver.agent_elf.{ElfSymEntry, inspect_elf64};
 

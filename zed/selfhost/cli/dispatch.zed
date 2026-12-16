@@ -278,6 +278,7 @@ local neg_inner(j: int, lim: int, acc: int) -> int = if j >= lim { acc } else {
   neg_inner(j + 1, lim, acc + j * 3 mod 7)
 };
 
+/// Outer loop for the quadratic `O(n^2)` negative-control benchmark.
 local neg_outer(i: int, lim: int, acc: int) -> int = if i >= lim { acc } else {
   neg_outer(i + 1, lim, neg_inner(0, lim, acc))
 };
@@ -328,6 +329,7 @@ test_cli_all_subcommands_and_seven_targets() -> bool {
   ok_chk && ok_fmt && ok_tst && ok_run && ok_bnc && ok_doc && ok_ins && ok_ext && ok_ver && ok_targets
 }
 
+/// Verifies that invalid CLI subcommands, targets, and flag combinations fail closed.
 test_cli_negative_controls_fail_closed() -> bool {
   e1 = dispatch_cli(["zedc"]).exit_code == 2;
   e2 = dispatch_cli(["zedc", "bogus-subcmd"]).exit_code == 2;

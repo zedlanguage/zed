@@ -1,7 +1,9 @@
 //! Fail-closed error, configuration, and symbol-denylist types for the MLIR/LLVM differential oracle.
 //!
-//! Mirrors: crates/zed-driver/src/llvm_oracle.rs (`LlvmOracleError`, `LlvmOracleConfig`, and the
-//! `COMPILER_SYMBOL_DENYLIST` shared with standalone ELF hygiene checks).
+//! Mirrors: crates/zed-driver/src/llvm_oracle.rs
+//!
+//! (`LlvmOracleError`, `LlvmOracleConfig`, and the `COMPILER_SYMBOL_DENYLIST` shared with standalone ELF
+//! hygiene checks).
 
 import driver.oracle.{OracleConfig, oracle_config_default};
 

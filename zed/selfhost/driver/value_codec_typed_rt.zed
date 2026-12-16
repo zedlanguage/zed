@@ -1,7 +1,9 @@
 //! Bit-exact kernel value comparison, surface formatting, and `RangeBody` decoding helpers.
 //!
-//! Mirrors: crates/zed-driver/src/value_codec_typed.rs (`values_bit_identical`, `write_interval_set_surface`,
-//! `write_bytes_surface`, `write_range_surface`, `decode_range_body`).
+//! Mirrors: crates/zed-driver/src/value_codec_typed.rs
+//!
+//! (`values_bit_identical`, `write_interval_set_surface`, `write_bytes_surface`, `write_range_surface`,
+//! `decode_range_body`).
 
 import driver.s2_core.text.{bytes_list_eq};
 

@@ -1,8 +1,9 @@
 //! Type-directed iterative value classification, exact-tag planning, bit-exact comparison, and surface
 //! formatting helpers.
 //!
-//! Mirrors: crates/zed-driver/src/value_codec_typed.rs 1-to-1 over live `types.arena_node`,
-//! `kernel.value_types`, and `rt.heap_coll`.
+//! Mirrors: crates/zed-driver/src/value_codec_typed.rs
+//!
+//! 1-to-1 over live `types.arena_node`, `kernel.value_types`, and `rt.heap_coll`.
 
 import driver.s2_core.types.{DriverError};
 

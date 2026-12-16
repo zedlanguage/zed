@@ -111,7 +111,7 @@ local le_u32(bs: [int], off: int) -> int {
   b1 = bs[off + 1] else #outOfBounds -> 0;
   b2 = bs[off + 2] else #outOfBounds -> 0;
   b3 = bs[off + LE_SHIFT[#b3_off]] else #outOfBounds -> 0;
-  b0 + shl(b1, LE_SHIFT[#b1]) + shl(b2, 16) + shl(b3, 24)
+  b0 + shl(b1, LE_SHIFT[#b1]) + shl(b2, LE_SHIFT[#b2]) + shl(b3, LE_SHIFT[#b3])
 }
 
 /// Reads a little-endian unsigned 64-bit integer from [bs] at [off].

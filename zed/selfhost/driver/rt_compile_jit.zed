@@ -1,7 +1,9 @@
 //! Layer-4 runtime Futamura JIT engine pairing content-addressed caching with lockstep eviction telemetry.
 //!
-//! Mirrors: crates/zed-driver/src/rt_compile_jit.rs (`R7-01/rt-compile`, `design/05-02 §3.6(3)`). Companion
-//! Layer-4 `RtCompileHost` bridge lives in `driver.rt_compile_jit.host_bridge`.
+//! Mirrors: crates/zed-driver/src/rt_compile_jit.rs
+//!
+//! (`R7-01/rt-compile`, `design/05-02 §3.6(3)`). Companion Layer-4 `RtCompileHost` bridge lives in
+//! `driver.rt_compile_jit.host_bridge`.
 
 import driver.rt_compile_jit.invoke.{
   CompileTargetSpec,

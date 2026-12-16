@@ -1,6 +1,8 @@
 //! Incremental check summary and `--debug-nan-origin` reporting bridges for `zedc.pkg_commands`.
 //!
-//! Mirrors: crates/zedc/src/pkg_commands.rs (`cmd_check_pkg --incremental`, `report_nan_origin`).
+//! Mirrors: crates/zedc/src/pkg_commands.rs
+//!
+//! (`cmd_check_pkg --incremental`, `report_nan_origin`).
 
 import syntax.ast.dot_assign.{SyntaxMode};
 
