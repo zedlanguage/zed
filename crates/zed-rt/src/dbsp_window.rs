@@ -105,9 +105,13 @@ fn handle_late_event<K, V>(
     match policy {
         LatePolicy::Drop => outcome.dropped_late = 1,
         LatePolicy::SideOutput => outcome.side_output.push((window_start, key, val)),
-        LatePolicy::Retract => outcome
-            .retractions
-            .push((window_start, ZBatch::singleton(key, val, weight))),
+        LatePolicy::Retract => {
+            if weight != 0 {
+                outcome
+                    .retractions
+                    .push((window_start, ZBatch::singleton(key, val, weight)));
+            }
+        }
         LatePolicy::Reject => {
             return Err(DbspError::LateRejected {
                 event_time,
@@ -355,6 +359,16 @@ impl<K: Clone + Ord, V: Clone + Ord> FirstArrivalDedupWindow<K, V> {
             closed,
             ..WindowEventOutcome::default()
         })
+    }
+
+    /// Explicitly advances the external watermark, immediately closing and emitting
+    /// all open windows with `end <= watermark`.
+    pub fn advance_watermark(&mut self, watermark: i64) -> Vec<ClosedWindow<K, V>> {
+        if self.watermark.is_some_and(|cur| watermark <= cur) {
+            return Vec::new();
+        }
+        self.watermark = Some(watermark);
+        self.drain_closed_up_to(watermark)
     }
 
     /// Closes and drains all remaining open windows in ascending `start` order at EOF.

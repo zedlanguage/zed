@@ -30,7 +30,8 @@ plan_handle_outputs(h: DbspPlanHandle) -> [ZBatch] = loop j {
   initial .acc: [ZBatch] = [];
   while j < h.plan.output_nodes.len;
   out_node = h.plan.output_nodes[j] else #outOfBounds -> -1;
-  delta = h.deltas[out_node] else #outOfBounds -> zbatch_empty();
+  canon_node = h.plan.canonical[out_node] else #outOfBounds -> out_node;
+  delta = h.deltas[canon_node] else #outOfBounds -> zbatch_empty();
   acc' = acc.push(delta);
 }.acc;
 

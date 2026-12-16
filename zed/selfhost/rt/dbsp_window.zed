@@ -261,7 +261,7 @@ tumbling_window_push(win: TumblingWindow, event_time: int, key: int, val: int, w
     match win.late_policy {
       #lateDrop -> (win, empty_outcome() with { dropped_late = 1 }),
       #lateSideOutput -> (win, empty_outcome() with { side_output = [(w_start, key, val)] }),
-      #lateRetract -> {
+      #lateRetract -> if weight == 0 { (win, empty_outcome()) } else {
         delta = ZBatch(entries: [ZEntry(key: word_int(key), val: word_int(val), weight:)]);
         (win, empty_outcome() with { retractions = [(w_start, delta)] })
       },

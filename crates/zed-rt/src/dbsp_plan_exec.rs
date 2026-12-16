@@ -43,6 +43,7 @@ pub enum StepControl {
 pub struct StepOutputs<'a> {
     deltas: &'a [Batch],
     nodes: &'a [PlanNode],
+    canonical: &'a [PlanNode],
 }
 
 impl<'a> StepOutputs<'a> {
@@ -64,13 +65,18 @@ impl<'a> StepOutputs<'a> {
     #[must_use]
     pub fn get(&self, port: OutputPort) -> Option<&'a Batch> {
         let node = self.nodes.get(port.index())?;
-        self.deltas.get(node.index())
+        let canon = self.canonical.get(node.index()).copied().unwrap_or(*node);
+        self.deltas.get(canon.index())
     }
 
     /// Iterates output deltas in port order.
     pub fn iter(&self) -> impl Iterator<Item = &'a Batch> + 'a {
         let deltas = self.deltas;
-        self.nodes.iter().filter_map(move |n| deltas.get(n.index()))
+        let canonical = self.canonical;
+        self.nodes.iter().filter_map(move |n| {
+            let canon = canonical.get(n.index()).copied().unwrap_or(*n);
+            deltas.get(canon.index())
+        })
     }
 }
 
@@ -101,8 +107,12 @@ impl CompiledDbspPlan {
     /// Instantiates fresh empty operator state for this plan.
     pub fn instantiate(&self) -> Result<DbspPlanHandle, DbspError> {
         let mut nodes = Vec::with_capacity(self.ops.len());
-        for op in &self.ops {
-            nodes.push(node_init(*op)?);
+        for (i, op) in self.ops.iter().enumerate() {
+            if self.canonical[i].index() == i {
+                nodes.push(node_init(*op)?);
+            } else {
+                nodes.push(NodeState::Stateless);
+            }
         }
         let arrangements = self.arranged.iter().map(|&a| a.then(Staged::new)).collect();
         Ok(DbspPlanHandle {
@@ -279,6 +289,7 @@ impl DbspPlanHandle {
         StepOutputs {
             deltas: &self.deltas,
             nodes: &self.plan.output_nodes,
+            canonical: &self.plan.canonical,
         }
     }
 
@@ -296,7 +307,8 @@ impl DbspPlanHandle {
             ..
         } = self;
         for (integral, node) in integrals.iter_mut().zip(&plan.output_nodes) {
-            integral.stage_integrate(&deltas[node.index()])?;
+            let canon = plan.canonical[node.index()];
+            integral.stage_integrate(&deltas[canon.index()])?;
         }
         Ok(())
     }
@@ -311,24 +323,32 @@ impl DbspPlanHandle {
             epoch,
             ..
         } = self;
+        if plan.canonical[i].index() != i {
+            return Ok(());
+        }
+        let cn = |n: PlanNode| plan.canonical[n.index()];
         let (prev, cur) = deltas.split_at_mut(i);
         let out = match plan.ops[i] {
             PlanOp::Input { port } => std::mem::take(&mut pending[port.index()]),
-            PlanOp::Map { src, tag, param } => eval_zset_map(&prev[src.index()], tag, param)?,
-            PlanOp::Filter { src, tag, param } => eval_zset_filter(&prev[src.index()], tag, param)?,
-            PlanOp::Add { lhs, rhs } => prev[lhs.index()].add(&prev[rhs.index()])?,
-            PlanOp::Negate { src } => prev[src.index()].negate()?,
-            PlanOp::Join { left, right, proj } => {
-                join_delta(arrangements, prev, left, right, proj)?
+            PlanOp::Map { src, tag, param } => eval_zset_map(&prev[cn(src).index()], tag, param)?,
+            PlanOp::Filter { src, tag, param } => {
+                eval_zset_filter(&prev[cn(src).index()], tag, param)?
             }
-            PlanOp::Distinct { src } => stage_distinct(&mut nodes[i], &prev[src.index()])?,
-            PlanOp::Delay { src, .. } => stage_ring(&mut nodes[i], &prev[src.index()], false)?,
-            PlanOp::WaveWindow { src, .. } => stage_ring(&mut nodes[i], &prev[src.index()], true)?,
+            PlanOp::Add { lhs, rhs } => prev[cn(lhs).index()].add(&prev[cn(rhs).index()])?,
+            PlanOp::Negate { src } => prev[cn(src).index()].negate()?,
+            PlanOp::Join { left, right, proj } => {
+                join_delta(arrangements, prev, cn(left), cn(right), proj)?
+            }
+            PlanOp::Distinct { src } => stage_distinct(&mut nodes[i], &prev[cn(src).index()])?,
+            PlanOp::Delay { src, .. } => stage_ring(&mut nodes[i], &prev[cn(src).index()], false)?,
+            PlanOp::WaveWindow { src, .. } => {
+                stage_ring(&mut nodes[i], &prev[cn(src).index()], true)?
+            }
             PlanOp::NestedReach { edges, seeds, .. } => stage_reach(
                 &mut nodes[i],
                 *epoch,
-                &prev[edges.index()],
-                &prev[seeds.index()],
+                &prev[cn(edges).index()],
+                &prev[cn(seeds).index()],
             )?,
         };
         if let Some(arr) = &mut arrangements[i] {

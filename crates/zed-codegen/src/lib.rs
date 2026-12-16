@@ -495,4 +495,4 @@ pub fn emit_object(graph: &ZirGraph, opt: OptLevel) -> Result<Vec<u8>, CodegenEr
 #[cfg(test)]
 mod wave_o21_cov_tests_a;
 #[cfg(test)]
-mod wave_o32_rt_arith_cov;
+mod wave_o32_rt_arith_cov_tests;

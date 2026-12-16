@@ -101,6 +101,16 @@ impl SlidingWindowState {
         Ok(self.drain_closed_up_to(next_wm))
     }
 
+    /// Explicitly advances the external watermark, immediately closing and emitting
+    /// all open windows with `end <= watermark`.
+    pub fn advance_watermark(&mut self, watermark: i64) -> Vec<ClosedWindow<i64, i64>> {
+        if self.watermark.is_some_and(|cur| watermark <= cur) {
+            return Vec::new();
+        }
+        self.watermark = Some(watermark);
+        self.drain_closed_up_to(watermark)
+    }
+
     /// Drains all remaining open windows in ascending `start` order at EOF.
     pub fn finish(&mut self) -> Vec<ClosedWindow<i64, i64>> {
         std::mem::take(&mut self.open)

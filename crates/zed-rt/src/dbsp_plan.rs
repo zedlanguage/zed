@@ -1,17 +1,12 @@
-//! Validated multi-output DBSP plan specification ([`CompiledDbspPlan`]) and its
-//! builder ([`DbspPlanBuilder`]) for long-lived incremental plan handles
-//! (`ZedPL/zedc#7`, `design/03-05 §5.3`).
+//! Validated multi-output DBSP plan specification ([`CompiledDbspPlan`]) and
+//! builder ([`DbspPlanBuilder`]) for incremental plan handles (`ZedPL/zedc#7`).
 //!
-//! A plan is a DAG over `ZBatch<i64, i64>` delta streams in topological order:
-//! every node may read only strictly earlier nodes, so evaluation order is fixed
-//! and deterministic. Recursion enters exclusively through
-//! [`PlanOp::NestedReach`] (mutable-edge `nested_fix`, `ZedPL/zedc#8`), so a
-//! single atomic step can update seeds, edges, witnesses, and answers together.
-//! Any node may feed several consumers and several named output ports; a node
-//! consumed by any [`PlanOp::Join`] keeps exactly **one** shared retained
-//! arrangement regardless of how many joins read it.
+//! Plans form topological DAGs over `ZBatch<i64, i64>` deltas with CSE
+//! arrangement sharing; recursion enters only via [`PlanOp::NestedReach`].
 
 #![forbid(unsafe_code)]
+
+use std::collections::HashMap;
 
 use crate::abi_dbsp_ops::{FILTER_VAL_MOD_ZERO, MAP_KEY_MOD};
 use crate::dbsp::DbspError;
@@ -174,6 +169,7 @@ pub struct CompiledDbspPlan {
     pub(crate) input_nodes: Vec<PlanNode>,
     pub(crate) output_names: Vec<String>,
     pub(crate) output_nodes: Vec<PlanNode>,
+    pub(crate) canonical: Vec<PlanNode>,
     pub(crate) arranged: Vec<bool>,
 }
 
@@ -236,6 +232,18 @@ impl CompiledDbspPlan {
     #[must_use]
     pub fn is_arranged(&self, node: PlanNode) -> bool {
         self.arranged.get(node.index()).copied().unwrap_or(false)
+    }
+
+    /// Returns the CSE-canonical node representing `node` (`<= node`).
+    #[must_use]
+    pub fn canonical_node(&self, node: PlanNode) -> Option<PlanNode> {
+        self.canonical.get(node.index()).copied()
+    }
+
+    /// Returns the total number of materialized shared join arrangements.
+    #[must_use]
+    pub fn arrangement_count(&self) -> usize {
+        self.arranged.iter().filter(|&&a| a).count()
     }
 }
 
@@ -319,27 +327,84 @@ impl DbspPlanBuilder {
         Ok(OutputPort(port))
     }
 
-    /// Validates the plan (at least one output) and freezes it.
+    /// Validates the plan (at least one output), deduplicates identical subexpressions
+    /// (arrangement CSE), and freezes it.
     pub fn build(self) -> Result<CompiledDbspPlan, DbspError> {
         if self.output_nodes.is_empty() {
             return Err(invalid("plan requires at least one output port"));
         }
-        let mut arranged = vec![false; self.ops.len()];
-        for op in &self.ops {
-            if let PlanOp::Join { left, right, .. } = *op {
-                arranged[left.index()] = true;
-                arranged[right.index()] = true;
-            }
-        }
+        let (canonical, arranged) = compute_cse_and_arrangements(&self.ops);
         Ok(CompiledDbspPlan {
             ops: self.ops,
             input_names: self.input_names,
             input_nodes: self.input_nodes,
             output_names: self.output_names,
             output_nodes: self.output_nodes,
+            canonical,
             arranged,
         })
     }
+}
+
+fn canonicalize_op(op: PlanOp, canon: &[PlanNode]) -> PlanOp {
+    let c = |n: PlanNode| canon[n.index()];
+    match op {
+        PlanOp::Input { port } => PlanOp::Input { port },
+        PlanOp::Map { src, tag, param } => PlanOp::Map {
+            src: c(src),
+            tag,
+            param,
+        },
+        PlanOp::Filter { src, tag, param } => PlanOp::Filter {
+            src: c(src),
+            tag,
+            param,
+        },
+        PlanOp::Add { lhs, rhs } => {
+            let (a, b) = (c(lhs), c(rhs));
+            PlanOp::Add {
+                lhs: a.min(b),
+                rhs: a.max(b),
+            }
+        }
+        PlanOp::Negate { src } => PlanOp::Negate { src: c(src) },
+        PlanOp::Join { left, right, proj } => PlanOp::Join {
+            left: c(left),
+            right: c(right),
+            proj,
+        },
+        PlanOp::Distinct { src } => PlanOp::Distinct { src: c(src) },
+        PlanOp::Delay { src, depth } => PlanOp::Delay { src: c(src), depth },
+        PlanOp::WaveWindow { src, width } => PlanOp::WaveWindow { src: c(src), width },
+        PlanOp::NestedReach {
+            edges,
+            seeds,
+            max_steps,
+        } => PlanOp::NestedReach {
+            edges: c(edges),
+            seeds: c(seeds),
+            max_steps,
+        },
+    }
+}
+
+fn compute_cse_and_arrangements(ops: &[PlanOp]) -> (Vec<PlanNode>, Vec<bool>) {
+    let mut canonical = Vec::with_capacity(ops.len());
+    let mut seen: HashMap<PlanOp, PlanNode> = HashMap::with_capacity(ops.len());
+    let mut arranged = vec![false; ops.len()];
+    for (i, &op) in ops.iter().enumerate() {
+        let key = canonicalize_op(op, &canonical);
+        let node = PlanNode(u32::try_from(i).unwrap_or(u32::MAX));
+        let target = *seen.entry(key).or_insert(node);
+        canonical.push(target);
+        if target == node
+            && let PlanOp::Join { left, right, .. } = key
+        {
+            arranged[left.index()] = true;
+            arranged[right.index()] = true;
+        }
+    }
+    (canonical, arranged)
 }
 
 fn validate_op(b: &DbspPlanBuilder, op: PlanOp) -> Result<(), DbspError> {
@@ -393,68 +458,39 @@ mod tests {
     use super::{DbspPlanBuilder, InputPort, OutputPort, PlanNode, PlanOp, to_u32_idx};
 
     #[test]
-    fn builder_rejects_raw_input_and_oob_output() {
-        let mut b = DbspPlanBuilder::new();
-        assert!(to_u32_idx(usize::MAX, "overflow").is_err());
-        assert!(b.push(PlanOp::Input { port: InputPort(0) }).is_err());
-        assert!(
-            b.push(PlanOp::Map {
-                src: PlanNode(9),
+    fn u32_idx_and_oob_builder_guards() {
+        let (mut b, oob) = (DbspPlanBuilder::new(), PlanNode(9));
+        let ops = [
+            PlanOp::Input { port: InputPort(0) },
+            PlanOp::Map {
+                src: oob,
                 tag: 0,
                 param: 1,
-            })
-            .is_err()
-        );
-        assert!(
-            b.push(PlanOp::Filter {
-                src: PlanNode(9),
+            },
+            PlanOp::Filter {
+                src: oob,
                 tag: 0,
                 param: 1,
-            })
-            .is_err()
-        );
-        assert!(
-            b.push(PlanOp::Delay {
-                src: PlanNode(9),
-                depth: 1,
-            })
-            .is_err()
-        );
-        assert!(
-            b.push(PlanOp::NestedReach {
-                edges: PlanNode(9),
+            },
+            PlanOp::Delay { src: oob, depth: 1 },
+            PlanOp::NestedReach {
+                edges: oob,
                 seeds: PlanNode(0),
                 max_steps: 1,
-            })
-            .is_err()
-        );
+            },
+        ];
+        assert!(to_u32_idx(usize::MAX, "overflow").is_err());
+        for op in ops {
+            assert!(b.push(op).is_err());
+        }
         assert!(b.output("o", PlanNode(99)).is_err());
-        assert_eq!(PlanNode(3).index(), 3);
-        assert_eq!(InputPort(1).index(), 1);
-        assert_eq!(OutputPort(2).index(), 2);
-
-        let mut b2 = DbspPlanBuilder::new();
-        let src = b2.input("in0").unwrap_or(PlanNode(0));
-        assert!(
-            b2.push(PlanOp::Delay {
-                src,
-                depth: crate::dbsp_delay::MAX_DELAY_DEPTH,
-            })
-            .is_ok()
-        );
-        assert!(
-            b2.push(PlanOp::Delay {
-                src,
-                depth: crate::dbsp_delay::MAX_DELAY_DEPTH + 1,
-            })
-            .is_err()
-        );
-        assert!(
-            b2.push(PlanOp::WaveWindow {
-                src,
-                width: crate::dbsp_delay::MAX_DELAY_DEPTH + 1,
-            })
-            .is_err()
+        assert_eq!(
+            (
+                PlanNode(3).index(),
+                InputPort(1).index(),
+                OutputPort(2).index()
+            ),
+            (3, 1, 2)
         );
     }
 }

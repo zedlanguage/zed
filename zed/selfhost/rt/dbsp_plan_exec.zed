@@ -89,13 +89,18 @@ plan_instantiate(plan: CompiledDbspPlan) -> DbspPlanHandle | DbspError {
     initial .nodes: [NodeState] = [];
     initial .err: DbspError | #none = #none;
     while i < plan.ops.len && match err { #none -> true, _e -> false };
-    match node_init(plan.ops[i] else #outOfBounds -> #negate(0)) {
-      (ns is NodeState) -> {
-        nodes' = nodes.push(ns);
-      },
-      e -> {
-        err' = e;
-      },
+    canon_i = plan.canonical[i] else #outOfBounds -> i;
+    if canon_i != i {
+      nodes' = nodes.push(#stateless);
+    } else {
+      match node_init(plan.ops[i] else #outOfBounds -> #negate(0)) {
+        (ns is NodeState) -> {
+          nodes' = nodes.push(ns);
+        },
+        e -> {
+          err' = e;
+        },
+      };
     };
   };
   arrangements = loop i {
@@ -168,6 +173,16 @@ plan_handle_stage_port(h: DbspPlanHandle, port: int, delta: ZBatch) -> DbspPlanH
   }
 };
 
+/// Resolves the CSE-canonical node index for [n] in [h].
+///
+/// ## Params
+/// - [h]: Handle.
+/// - [n]: Node index.
+///
+/// ## Returns
+/// Canonical node index.
+local cn(h: DbspPlanHandle, n: int) -> int = h.plan.canonical[n] else #outOfBounds -> n;
+
 /// Delta of node [n] in [h] (empty when out of range).
 ///
 /// ## Params
@@ -176,7 +191,7 @@ plan_handle_stage_port(h: DbspPlanHandle, port: int, delta: ZBatch) -> DbspPlanH
 ///
 /// ## Returns
 /// Current node delta.
-local dl(h: DbspPlanHandle, n: int) -> ZBatch = h.deltas[n] else #outOfBounds -> zbatch_empty();
+local dl(h: DbspPlanHandle, n: int) -> ZBatch = h.deltas[cn(h, n)] else #outOfBounds -> zbatch_empty();
 
 /// Pairs an unchanged node state with a fallible output.
 ///
@@ -200,10 +215,12 @@ local wrap(ns: NodeState, res: ZBatch | DbspError) -> (NodeState, ZBatch) | Dbsp
 /// ## Returns
 /// Canonical join delta or [DbspError].
 local join_delta(h: DbspPlanHandle, j: JoinOp) -> ZBatch | DbspError {
-  dlt = dl(h, j.left);
-  drt = dl(h, j.right);
-  la = h.arrangements[j.left] else #outOfBounds -> #none;
-  ra = h.arrangements[j.right] else #outOfBounds -> #none;
+  lidx = cn(h, j.left);
+  ridx = cn(h, j.right);
+  dlt = dl(h, lidx);
+  drt = dl(h, ridx);
+  la = h.arrangements[lidx] else #outOfBounds -> #none;
+  ra = h.arrangements[ridx] else #outOfBounds -> #none;
   if dlt.entries.len == 0 && drt.entries.len == 0 { zbatch_empty() } else {
     match la {
       #none -> #invalidPlan,
@@ -259,33 +276,35 @@ local eval_op(h: DbspPlanHandle, i: int) -> (NodeState, ZBatch) | DbspError {
 ///
 /// ## Returns
 /// Next handle or [DbspError].
-local eval_node(h: DbspPlanHandle, i: int) -> DbspPlanHandle | DbspError = match eval_op(h, i) {
-  (ns, out) -> {
-    cur_arr = h.arrangements[i] else #outOfBounds -> #none;
-    arr_res: Staged | #none | DbspError = match cur_arr { #none -> #none, s -> staged_integrate(s, out) };
-    match arr_res {
-      #weightOverflow -> #weightOverflow,
-      #invalidDelayDepth -> #invalidDelayDepth,
-      #invalidWaveOrder -> #invalidWaveOrder,
-      #fixFuelExhausted -> #fixFuelExhausted,
-      #invalidPlan -> #invalidPlan,
-      #planPhase -> #planPhase,
-      #stepAborted(n) -> #stepAborted(n),
-      arr -> {
-        port = match h.plan.ops[i] else #outOfBounds -> #negate(0) { #input(p) -> p, _o -> -1 };
-        pending = if port >= 0 && port < h.pending.len {
-          h.pending.set(port, zbatch_empty()) else #outOfBounds -> []
-        } else { h.pending };
-        h with {
-          nodes = h.nodes.set(i, ns) else #outOfBounds -> [],
-          arrangements = h.arrangements.set(i, arr) else #outOfBounds -> [],
-          deltas = h.deltas.set(i, out) else #outOfBounds -> [],
-          pending = pending,
-        }
-      },
-    }
-  },
-  e -> e,
+local eval_node(h: DbspPlanHandle, i: int) -> DbspPlanHandle | DbspError = if cn(h, i) != i { h } else {
+  match eval_op(h, i) {
+    (ns, out) -> {
+      cur_arr = h.arrangements[i] else #outOfBounds -> #none;
+      arr_res: Staged | #none | DbspError = match cur_arr { #none -> #none, s -> staged_integrate(s, out) };
+      match arr_res {
+        #weightOverflow -> #weightOverflow,
+        #invalidDelayDepth -> #invalidDelayDepth,
+        #invalidWaveOrder -> #invalidWaveOrder,
+        #fixFuelExhausted -> #fixFuelExhausted,
+        #invalidPlan -> #invalidPlan,
+        #planPhase -> #planPhase,
+        #stepAborted(n) -> #stepAborted(n),
+        arr -> {
+          port = match h.plan.ops[i] else #outOfBounds -> #negate(0) { #input(p) -> p, _o -> -1 };
+          pending = if port >= 0 && port < h.pending.len {
+            h.pending.set(port, zbatch_empty()) else #outOfBounds -> []
+          } else { h.pending };
+          h with {
+            nodes = h.nodes.set(i, ns) else #outOfBounds -> [],
+            arrangements = h.arrangements.set(i, arr) else #outOfBounds -> [],
+            deltas = h.deltas.set(i, out) else #outOfBounds -> [],
+            pending = pending,
+          }
+        },
+      }
+    },
+    e -> e,
+  }
 };
 
 /// Stages every output integral `I(Δ)` from the evaluated deltas.

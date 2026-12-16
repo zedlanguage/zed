@@ -92,6 +92,7 @@ type PlanOp = #input(int)
 /// - [input_nodes]: Input port source nodes.
 /// - [output_names]: Output port names.
 /// - [output_nodes]: Output port tapped nodes.
+/// - [canonical]: CSE-canonical node index for each node (`<= i`).
 /// - [arranged]: Whether each node keeps a shared join arrangement.
 struct CompiledDbspPlan {
   ops: [PlanOp],
@@ -99,6 +100,7 @@ struct CompiledDbspPlan {
   input_nodes: [int],
   output_names: [Utf8String],
   output_nodes: [int],
+  canonical: [int],
   arranged: [bool],
 }
 
@@ -234,7 +236,130 @@ local mark(xs: [bool], i: int) -> [bool] = if i >= 0 && i < xs.len {
   xs.set(i, true) else #outOfBounds -> []
 } else { xs };
 
-/// Freezes [b] (at least one output), marking every join input as arranged in `O(n)`.
+/// Resolves [n] through [canon] (identity if out of bounds).
+///
+/// ## Params
+/// - [canon]: Canonical node index table.
+/// - [n]: Node index.
+///
+/// ## Returns
+/// Canonical node index.
+local cnode(canon: [int], n: int) -> int = canon[n] else #outOfBounds -> n;
+
+/// Rewrites source indices of [op] using [canon] (normalizing commutative `#add`).
+///
+/// ## Params
+/// - [op]: Plan operator.
+/// - [canon]: Canonical node table for strictly earlier nodes.
+///
+/// ## Returns
+/// Canonicalized [PlanOp].
+local canonicalize_op(op: PlanOp, canon: [int]) -> PlanOp = match op {
+  #input(p) -> #input(p),
+  #map(m) -> #map(m with { src = cnode(canon, m.src) }),
+  #filter(f) -> #filter(f with { src = cnode(canon, f.src) }),
+  #add(a) -> {
+    x = cnode(canon, a.lhs);
+    y = cnode(canon, a.rhs);
+    if x <= y { #add(AddOp(lhs: x, rhs: y)) } else { #add(AddOp(lhs: y, rhs: x)) }
+  },
+  #negate(s) -> #negate(cnode(canon, s)),
+  #join(j) -> #join(j with { left = cnode(canon, j.left), right = cnode(canon, j.right) }),
+  #distinct(s) -> #distinct(cnode(canon, s)),
+  #delay(d) -> #delay(d with { src = cnode(canon, d.src) }),
+  #window(w) -> #window(w with { src = cnode(canon, w.src) }),
+  #nestedReach(r) -> #nestedReach(r with { edges = cnode(canon, r.edges), seeds = cnode(canon, r.seeds) }),
+};
+
+/// Structural equality for [JoinColumn].
+///
+/// ## Params
+/// - [a]: First column.
+/// - [b]: Second column.
+///
+/// ## Returns
+/// `true` iff equal.
+local col_eq(a: JoinColumn, b: JoinColumn) -> bool = match a {
+  #colKey -> match b { #colKey -> true, _o -> false },
+  #colLeft -> match b { #colLeft -> true, _o -> false },
+  #colRight -> match b { #colRight -> true, _o -> false },
+  #colConst(x) -> match b { #colConst(y) -> x == y, _o -> false },
+};
+
+/// Structural equality for [PlanOp].
+///
+/// ## Params
+/// - [a]: First operator.
+/// - [b]: Second operator.
+///
+/// ## Returns
+/// `true` iff structurally equal.
+local op_eq(a: PlanOp, b: PlanOp) -> bool = match a {
+  #input(x) -> match b { #input(y) -> x == y, _o -> false },
+  #map(x) -> match b { #map(y) -> x.src == y.src && x.tag == y.tag && x.param == y.param, _o -> false },
+  #filter(x) -> match b { #filter(y) -> x.src == y.src && x.tag == y.tag && x.param == y.param, _o -> false },
+  #add(x) -> match b { #add(y) -> x.lhs == y.lhs && x.rhs == y.rhs, _o -> false },
+  #negate(x) -> match b { #negate(y) -> x == y, _o -> false },
+  #join(x) -> match b {
+    #join(y) -> x.left == y.left
+      && x.right == y.right
+      && col_eq(x.proj.key, y.proj.key)
+      && col_eq(x.proj.val, y.proj.val),
+    _o -> false,
+  },
+  #distinct(x) -> match b { #distinct(y) -> x == y, _o -> false },
+  #delay(x) -> match b { #delay(y) -> x.src == y.src && x.n == y.n, _o -> false },
+  #window(x) -> match b { #window(y) -> x.src == y.src && x.n == y.n, _o -> false },
+  #nestedReach(x) -> match b {
+    #nestedReach(y) -> x.edges == y.edges && x.seeds == y.seeds && x.max_steps == y.max_steps,
+    _o -> false,
+  },
+};
+
+/// Finds an earlier canonical operator equal to [key], returning its index or [fallback].
+///
+/// ## Params
+/// - [keys]: Canonicalized operators so far.
+/// - [key]: Candidate canonicalized operator.
+/// - [fallback]: Current node index.
+///
+/// ## Returns
+/// Matching earlier node index or [fallback].
+local find_cse(keys: [PlanOp], key: PlanOp, fallback: int) -> int = loop i {
+  initial .hit = fallback;
+  while i < keys.len && hit == fallback;
+  if op_eq(keys[i] else #outOfBounds -> #negate(-1), key) {
+    hit' = i;
+  };
+}.hit;
+
+/// Returns the CSE-canonical node index for [node] (`node` if out of range).
+///
+/// ## Params
+/// - [plan]: Compiled plan.
+/// - [node]: Node index.
+///
+/// ## Returns
+/// Canonical node index.
+plan_canonical_node(plan: CompiledDbspPlan, node: int) -> int = cnode(plan.canonical, node);
+
+/// Returns the total number of materialized shared join arrangements in [plan].
+///
+/// ## Params
+/// - [plan]: Compiled plan.
+///
+/// ## Returns
+/// Count of `true` entries in `plan.arranged`.
+plan_arrangement_count(plan: CompiledDbspPlan) -> int = loop i {
+  initial .cnt = 0;
+  while i < plan.arranged.len;
+  if plan.arranged[i] else #outOfBounds -> false {
+    cnt' = cnt + 1;
+  };
+}.cnt;
+
+/// Freezes [b] (at least one output), deduplicating identical subexpressions (arrangement CSE) and marking
+/// every canonical join input as arranged.
 ///
 /// ## Params
 /// - [b]: Builder.
@@ -249,18 +374,27 @@ plan_builder_build(b: DbspPlanBuilder) -> CompiledDbspPlan | DbspError = if b.ou
     while i < b.ops.len;
     acc' = acc.push(false);
   }.acc;
-  arranged = loop i {
-    initial .acc = falses;
+  st = loop i {
+    initial .canon: [int] = [];
+    initial .keys: [PlanOp] = [];
+    initial .arr = falses;
     while i < b.ops.len;
     op = b.ops[i] else #outOfBounds -> #negate(0);
-    acc' = match op { #join(jn) -> mark(mark(acc, jn.left), jn.right), _other -> acc };
-  }.acc;
+    key = canonicalize_op(op, canon);
+    target = find_cse(keys, key, i);
+    canon' = canon.push(target);
+    keys' = keys.push(key);
+    arr' = if target == i {
+      match key { #join(jn) -> mark(mark(arr, jn.left), jn.right), _other -> arr }
+    } else { arr };
+  };
   CompiledDbspPlan(
     ops: b.ops,
     input_names: b.input_names,
     input_nodes: b.input_nodes,
     output_names: b.output_names,
     output_nodes: b.output_nodes,
-    arranged:,
+    canonical: st.canon,
+    arranged: st.arr,
   )
 };
