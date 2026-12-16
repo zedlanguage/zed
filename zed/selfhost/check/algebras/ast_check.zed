@@ -6,24 +6,13 @@
 
 import check.algebras.ast_check_expr.{eval_decl_body_iter};
 
-import check.algebras.ast_check_walk.{lower_ast_algebra_type};
+import check.algebras.ast_check_walk.{bind_top_targets, lower_ast_algebra_type, opt_binding_eq};
 
-import check.algebras.ast_check_walk_a.{
-  AstAlgebraCheckReport,
-  AstBindingType,
-  ast_alg_report_empty,
-  check_binding_annotation,
-};
-
-import check.algebras.model.{AlgebraType};
-
-import check.algebras.ops_a.{opt_unit_eq};
+import check.algebras.ast_check_walk_a.{AstAlgebraCheckReport, AstBindingType, ast_alg_report_empty};
 
 import check.shared_s1.effects.{unwrap_decl_id};
 
 import check.unit_check.model_a.{UnitCheckEnv};
-
-import domains.interval.{Interval, iv_eq};
 
 import domains.units.ext_intern as unit_it_m;
 
@@ -44,45 +33,6 @@ local type UnitInterner = unit_it_m.StringInterner;
 
 /// Local alias for AST `StringInterner`.
 local type AstInterner = ast_it_m.StringInterner;
-
-/// Structural equality for `AlgebraType`.
-///
-/// ## Params
-/// - [a]: Left algebra type.
-/// - [b]: Right algebra type.
-///
-/// ## Returns
-/// `true` iff kind, carrier, and unit match.
-local alg_ty_eq(a: AlgebraType, b: AlgebraType) -> bool = a.kind == b.kind
-  && a.carrier == b.carrier
-  && opt_unit_eq(a.unit, b.unit);
-
-/// Structural equality for optional `Interval`.
-///
-/// ## Params
-/// - [a]: Left optional interval.
-/// - [b]: Right optional interval.
-///
-/// ## Returns
-/// `true` iff both match.
-local opt_iv_eq(a: Interval | #none, b: Interval | #none) -> bool = match a {
-  #none -> b is #none,
-  ia -> match b { #none -> false, ib -> iv_eq(ia, ib) },
-};
-
-/// Structural equality for optional `AstBindingType`.
-///
-/// ## Params
-/// - [a]: Left optional binding type.
-/// - [b]: Right optional binding type.
-///
-/// ## Returns
-/// `true` iff both match.
-local opt_binding_eq(a: AstBindingType | #none, b: AstBindingType | #none) -> bool = match a {
-  #none -> b is #none,
-  #algebra(ta, ia) -> match b { #algebra(tb, ib) -> alg_ty_eq(ta, tb) && opt_iv_eq(ia, ib), _ -> false },
-  #array(ta, la) -> match b { #array(tb, lb) -> alg_ty_eq(ta, tb) && la == lb, _ -> false },
-};
 
 /// State threaded while collecting top-level function return types.
 ///
@@ -225,17 +175,7 @@ local check_one_top_decl(
         #none -> (e1, u1, #none, r1),
         tid -> lower_ast_algebra_type(e1, u1, ast, tid, ast_it, r1),
       };
-      r3 = check_binding_annotation(e2, u2, ann_ty, val_ty, sp, r2);
-      chosen = match ann_ty { #none -> val_ty, a -> a };
-      tb1 = match chosen {
-        #none -> top_bindings,
-        ch -> loop i {
-          initial .m = top_bindings;
-          while i < b.targets.len;
-          t_opt = b.targets[i] else #outOfBounds -> #none;
-          m' = match t_opt { #name(sym) -> m.set(sym.raw, ch), _ -> m };
-        }.m,
-      };
+      (tb1, r3) = bind_top_targets(e2, u2, b.targets, ann_ty, val_ty, sp, top_bindings, r2);
       (e2, u2, tb1, r3)
     },
     #expr(e) -> {

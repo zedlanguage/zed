@@ -3,15 +3,21 @@
 
 #![forbid(unsafe_code)]
 
-use zed_intern::SymId;
+use zed_domains::Interval;
+use zed_intern::{Interner, SymId};
 use zed_span::Span;
 use zed_syntax::ast::{
     BindTarget, CallArg, Decl, DeclId, DisplayExpr, Expr, ExprId, Param, Stmt, StmtId, StringPart,
 };
 
-use super::ast_check::lower_ast_algebra_type;
+use crate::unit_check::UnitCheckEnv;
+
+use super::ast_check::{
+    AstAlgebraCheckReport, AstBindingType, check_binding_annotation, lower_ast_algebra_type,
+};
 use super::ast_check_calls::is_recognized_algebra_fn;
 use super::ast_check_expr::{EvalStep, ExprEvalCtx};
+use super::model::{AlgebraType, DivisionAlgebraKind, ScalarCarrier};
 
 impl ExprEvalCtx<'_> {
     pub(super) fn enter_block(&mut self, stmts: &[StmtId], tail: Option<ExprId>) {
@@ -75,14 +81,14 @@ impl ExprEvalCtx<'_> {
         let ann = ty.and_then(|tid| {
             lower_ast_algebra_type(self.env, self.ast, tid, self.interner, self.report)
         });
-        if let Some(BindTarget::Name(sym)) = targets.first() {
-            self.work.push(EvalStep::BindLocal {
-                sym: *sym,
+        if targets.is_empty() {
+            self.work.push(EvalStep::DropValue);
+        } else {
+            self.work.push(EvalStep::BindTargets {
+                targets: targets.to_vec(),
                 ann,
                 span,
             });
-        } else {
-            self.work.push(EvalStep::DropValue);
         }
         self.work.push(EvalStep::Enter(value));
     }
@@ -166,6 +172,19 @@ impl ExprEvalCtx<'_> {
                 let _ = lower_ast_algebra_type(self.env, self.ast, *ty, self.interner, self.report);
                 self.work.push(EvalStep::DropCount { count: 1 });
                 self.work.push(EvalStep::Enter(*inner));
+            }
+            Expr::Tuple(items) => {
+                self.work.push(EvalStep::FinishTuple {
+                    eid,
+                    count: items.len(),
+                });
+                for &item in items.iter().rev() {
+                    self.work.push(EvalStep::Enter(item));
+                }
+            }
+            Expr::Field { receiver, field } => {
+                self.work.push(EvalStep::FinishField { eid, field: *field });
+                self.work.push(EvalStep::Enter(*receiver));
             }
             _ => self.enter_container(expr),
         }
@@ -254,12 +273,120 @@ impl ExprEvalCtx<'_> {
             }
         }
     }
+
+    pub(super) fn finish_bind_targets(
+        &mut self,
+        targets: &[BindTarget],
+        ann: Option<AstBindingType>,
+        span: Span,
+    ) {
+        let val = self.vals.pop().flatten();
+        let locals = &mut self.locals;
+        let undo = &mut self.scope_undo;
+        bind_destructure_targets(
+            (self.env, self.interner),
+            targets,
+            (ann, val),
+            span,
+            self.report,
+            |sym, bty| {
+                let prev = locals.insert(sym, bty);
+                undo.push((sym, prev));
+            },
+        );
+    }
+
+    pub(super) fn finish_tuple(&mut self, eid: ExprId, count: usize) {
+        let start = self.vals.len().saturating_sub(count);
+        let elems: Vec<Option<AstBindingType>> = self.vals.drain(start..).collect();
+        if elems.iter().any(Option::is_some) {
+            self.push_resolved(eid, AstBindingType::Tuple(elems));
+        } else {
+            self.vals.push(None);
+        }
+    }
+
+    pub(super) fn finish_field(&mut self, eid: ExprId, field: SymId) {
+        let recv = self.vals.pop().flatten();
+        let fname = self.interner.resolve(field).unwrap_or("");
+        if let Some(AstBindingType::Algebra { ty, .. }) = recv
+            && let Some(projected) = project_algebra_field(&ty, fname)
+        {
+            self.push_resolved(eid, projected);
+        } else {
+            self.vals.push(None);
+        }
+    }
+}
+
+/// Checks optional binding annotation compatibility and binds single or
+/// tuple-destructured targets (`a = e;`, `(a, b) = e;`, `(_, b) = e;`).
+pub(super) fn bind_destructure_targets<F>(
+    (env, interner): (&UnitCheckEnv, &Interner),
+    targets: &[BindTarget],
+    (ann, val): (Option<AstBindingType>, Option<AstBindingType>),
+    span: Span,
+    report: &mut AstAlgebraCheckReport,
+    mut bind: F,
+) where
+    F: FnMut(SymId, AstBindingType),
+{
+    if targets.len() <= 1 {
+        check_binding_annotation(env, interner, ann.as_ref(), val.as_ref(), span, report);
+        if let Some(BindTarget::Name(sym)) = targets.first()
+            && let Some(chosen) = ann.or(val)
+        {
+            bind(*sym, chosen);
+        }
+        return;
+    }
+    let ann_elems = match ann {
+        Some(AstBindingType::Tuple(xs)) => Some(xs),
+        _ => None,
+    };
+    let val_elems = match val {
+        Some(AstBindingType::Tuple(xs)) => Some(xs),
+        _ => None,
+    };
+    for (idx, target) in targets.iter().enumerate() {
+        let a_i = ann_elems
+            .as_ref()
+            .and_then(|xs| xs.get(idx).and_then(Clone::clone));
+        let v_i = val_elems
+            .as_ref()
+            .and_then(|xs| xs.get(idx).and_then(Clone::clone));
+        check_binding_annotation(env, interner, a_i.as_ref(), v_i.as_ref(), span, report);
+        if let BindTarget::Name(sym) = *target
+            && let Some(chosen) = a_i.or(v_i)
+        {
+            bind(sym, chosen);
+        }
+    }
+}
+
+fn project_algebra_field(ty: &AlgebraType, field: &str) -> Option<AstBindingType> {
+    let out_kind = match (ty.kind, field) {
+        (DivisionAlgebraKind::Complex, "c_re" | "c_im") => DivisionAlgebraKind::Real,
+        (DivisionAlgebraKind::Quat, "q_lo" | "q_hi") => DivisionAlgebraKind::Complex,
+        (DivisionAlgebraKind::Oct, "o_lo" | "o_hi") => DivisionAlgebraKind::Quat,
+        _ => return None,
+    };
+    let interval = (out_kind == DivisionAlgebraKind::Real && ty.carrier == ScalarCarrier::Int)
+        .then_some(Interval::top());
+    Some(AstBindingType::Algebra {
+        ty: AlgebraType {
+            kind: out_kind,
+            carrier: ty.carrier,
+            unit: ty.unit.clone(),
+        },
+        interval,
+    })
 }
 
 fn collect_container_children(expr: &Expr) -> Vec<ExprId> {
     let mut out = Vec::new();
     match expr {
-        Expr::Tuple(items) | Expr::Display(DisplayExpr::Set(items)) => out.extend_from_slice(items),
+        Expr::Display(DisplayExpr::Set(items)) => out.extend_from_slice(items),
         Expr::Display(DisplayExpr::Map(entries)) => {
             for &(k, v) in entries {
                 out.push(k);
@@ -292,7 +419,6 @@ fn collect_container_children(expr: &Expr) -> Vec<ExprId> {
             out.push(*body);
         }
         Expr::Loop { body, .. }
-        | Expr::Field { receiver: body, .. }
         | Expr::SafeField { receiver: body, .. }
         | Expr::ReadFacet { receiver: body, .. } => out.push(*body),
         Expr::Index { receiver, index } => {

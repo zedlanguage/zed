@@ -6,15 +6,31 @@
 import check.algebras.ast_check_walk_a.{
   AstAlgebraCheckReport,
   AstBindingType,
+  AstLeafBinding,
   extract_ast_interval,
   extract_type_unit_facet,
   lower_named_algebra_type,
   validate_div_alg_unit,
 };
 
-import check.algebras.model.{AlgebraType, DivisionAlgebraKind, alg_type_with_unit};
+import check.algebras.laws.{embed_same_carrier};
+
+import check.algebras.model.{
+  AlgebraType,
+  DivisionAlgebraKind,
+  alg_type_with_unit,
+  div_alg_display,
+  div_alg_rank,
+  e_alg_invalid_op,
+};
+
+import check.algebras.ops_a.{opt_unit_eq, unit_mismatch_diag};
 
 import check.unit_check.model_a.{UnitCheckEnv};
+
+import diag.model.{diag_error};
+
+import domains.interval.{Interval, iv_eq};
 
 import domains.units.ext_intern as unit_it_m;
 
@@ -22,9 +38,11 @@ import intern.interner as ast_it_m;
 
 import intern.interner.{SymId, interner_resolve};
 
-import span.types.{span_synthetic};
+import span.types.{Span, span_synthetic};
 
 import syntax.ast.{AstArena, arena_ty};
+
+import syntax.ast.decl_annot.{BindTarget};
 
 import syntax.ast.expr.{Expr, ForGen};
 
@@ -132,8 +150,54 @@ lower_ast_algebra_type(
         _ -> (env2, ui2, #none, rep2),
       }
     },
+    #tuple(elem_tids) -> lower_ast_tuple_type(env1, ui1, ast, elem_tids, ast_it, rep1),
     _ -> (env1, ui1, #none, rep1),
   }
+}
+
+/// Lowers a surface tuple type `(T0, T1, ...)` into `#tuple([AstLeafBinding | #none])` when at least one slot
+/// resolves to an algebra or algebra-array leaf binding.
+///
+/// ## Params
+/// - [env]: Unit-checking environment.
+/// - [unit_it]: Unit interner.
+/// - [ast]: Surface AST arena.
+/// - [elem_tids]: Ordered tuple element type handles.
+/// - [ast_it]: AST identifier interner.
+/// - [report]: Diagnostic accumulator.
+///
+/// ## Returns
+/// 4-tuple `(env, unit_it, AstBindingType | #none, report)`.
+lower_ast_tuple_type(
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  ast: AstArena,
+  elem_tids: [AstTypeId],
+  ast_it: AstInterner,
+  report: AstAlgebraCheckReport,
+) -> (UnitCheckEnv, UnitInterner, AstBindingType | #none, AstAlgebraCheckReport) {
+  res = loop i {
+    initial .e = env;
+    initial .ui = unit_it;
+    initial .elems: [AstLeafBinding | #none] = [];
+    initial .any = false;
+    initial .rep = report;
+    while i < elem_tids.len;
+    etid = elem_tids[i] else #outOfBounds -> 0;
+    (e2, ui2, b_opt, r2) = lower_ast_algebra_type(e, ui, ast, etid, ast_it, rep);
+    leaf: AstLeafBinding | #none = match b_opt {
+      #algebra(ta, ia) -> #algebra(ta, ia),
+      #array(ta, la) -> #array(ta, la),
+      _ -> #none,
+    };
+    e' = e2;
+    ui' = ui2;
+    elems' = elems.push(leaf);
+    any' = any || leaf is not #none;
+    rep' = r2;
+  };
+  out_ty: AstBindingType | #none = if res.any then #tuple(res.elems) else #none;
+  (res.e, res.ui, out_ty, res.rep)
 }
 
 /// Collects child expression handles for container/control expressions in `algebras.ast_check_expr`.
@@ -144,7 +208,6 @@ lower_ast_algebra_type(
 /// ## Returns
 /// Ordered child `[ExprId]` array.
 collect_container_children(expr: Expr) -> [ExprId] = match expr {
-  #tuple(xs) -> xs,
   #display(d) -> match d {
     #empty -> [],
     #set(xs) -> xs,
@@ -186,7 +249,6 @@ collect_container_children(expr: Expr) -> [ExprId] = match expr {
     o2.push(fx.body)
   },
   #loop(l) -> [l.body],
-  #field(f) -> [f.receiver],
   #safeField(f) -> [f.receiver],
   #readFacet(f) -> [f.receiver],
   #index(ix) -> [ix.receiver, ix.index],
@@ -207,4 +269,181 @@ collect_container_children(expr: Expr) -> [ExprId] = match expr {
     out' = match p { #hole(h) -> out.push(h), #literal(_) -> out };
   }.out,
   _ -> [],
+};
+
+/// Structural equality for two optional [AstLeafBinding] values.
+local leaf_binding_eq(a: AstLeafBinding | #none, b: AstLeafBinding | #none) -> bool = match a {
+  #none -> b is #none,
+  #algebra(ta, ia) -> match b {
+    #algebra(tb, ib) -> ta.kind == tb.kind
+      && ta.carrier == tb.carrier
+      && opt_unit_eq(ta.unit, tb.unit)
+      && match ia { #none -> ib is #none, xa -> match ib { #none -> false, xb -> iv_eq(xa, xb) } },
+    _ -> false,
+  },
+  #array(ta, la) -> match b {
+    #array(tb, lb) -> ta.kind == tb.kind
+      && ta.carrier == tb.carrier
+      && opt_unit_eq(ta.unit, tb.unit)
+      && la == lb,
+    _ -> false,
+  },
+};
+
+/// Structural equality for two optional [AstBindingType] values.
+///
+/// ## Params
+/// - [a]: Left optional binding type.
+/// - [b]: Right optional binding type.
+///
+/// ## Returns
+/// `true` iff both match structurally.
+opt_binding_eq(a: AstBindingType | #none, b: AstBindingType | #none) -> bool = match a {
+  #none -> b is #none,
+  #algebra(ta, ia) -> match b {
+    #algebra(tb, ib) -> leaf_binding_eq(#algebra(ta, ia), #algebra(tb, ib)),
+    _ -> false,
+  },
+  #array(ta, la) -> match b { #array(tb, lb) -> leaf_binding_eq(#array(ta, la), #array(tb, lb)), _ -> false },
+  #tuple(xs) -> match b {
+    #tuple(ys) -> if xs.len != ys.len { false } else {
+      loop i {
+        initial .ok = true;
+        while ok && i < xs.len;
+        xi: AstLeafBinding | #none = xs[i] else #outOfBounds -> #none;
+        yi: AstLeafBinding | #none = ys[i] else #outOfBounds -> #none;
+        ok' = leaf_binding_eq(xi, yi);
+      }.ok
+    },
+    _ -> false,
+  },
+};
+
+/// Checks one algebra annotation pair `(ann_ty, val_ty)`.
+local check_alg_ann_pair(
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  ann_ty: AlgebraType,
+  val_ty: AlgebraType,
+  span: Span,
+  report: AstAlgebraCheckReport,
+) -> AstAlgebraCheckReport = if ann_ty.carrier != val_ty.carrier {
+  match embed_same_carrier(val_ty, ann_ty, span) {
+    #err(d) -> report with { diagnostics = report.diagnostics.push(d) },
+    #ok(_) -> report,
+  }
+} else if div_alg_rank(val_ty.kind) > div_alg_rank(ann_ty.kind) {
+  d = diag_error(
+    e_alg_invalid_op(),
+    span,
+    "cannot assign `"
+      ++ div_alg_display(val_ty.kind)
+      ++ "` to narrower `"
+      ++ div_alg_display(ann_ty.kind)
+      ++ "` annotation",
+  );
+  report with { diagnostics = report.diagnostics.push(d) }
+} else if !opt_unit_eq(ann_ty.unit, val_ty.unit) {
+  d = unit_mismatch_diag("=", val_ty.unit, ann_ty.unit, env, unit_it, span);
+  report with { diagnostics = report.diagnostics.push(d) }
+} else { report };
+
+/// Checks a binding's declared annotation [ann] against its initializer type [val].
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [ann]: Optional declared binding type.
+/// - [val]: Optional inferred initializer type.
+/// - [span]: Binding span.
+/// - [report]: Current report.
+///
+/// ## Returns
+/// Updated [AstAlgebraCheckReport].
+check_binding_annotation(
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  ann: AstBindingType | #none,
+  val: AstBindingType | #none,
+  span: Span,
+  report: AstAlgebraCheckReport,
+) -> AstAlgebraCheckReport = match (ann, val) {
+  (#tuple(a_es), #tuple(v_es)) -> {
+    n = if a_es.len < v_es.len then a_es.len else v_es.len;
+    loop i {
+      initial .rep = report;
+      while i < n;
+      ai: AstLeafBinding | #none = a_es[i] else #outOfBounds -> #none;
+      vi: AstLeafBinding | #none = v_es[i] else #outOfBounds -> #none;
+      rep' = match (ai, vi) {
+        (#algebra(at, _), #algebra(vt, _)) -> check_alg_ann_pair(env, unit_it, at, vt, span, rep),
+        _ -> rep,
+      };
+    }.rep
+  },
+  (#algebra(ann_ty, _), #algebra(val_ty, _)) -> check_alg_ann_pair(
+    env,
+    unit_it,
+    ann_ty,
+    val_ty,
+    span,
+    report,
+  ),
+  _ -> report,
+};
+
+/// Widens an optional [AstLeafBinding] into an optional [AstBindingType].
+local widen_leaf(b: AstLeafBinding | #none) -> AstBindingType | #none = match b {
+  #none -> #none,
+  #algebra(t, iv) -> #algebra(t, iv),
+  #array(t, l) -> #array(t, l),
+};
+
+/// Checks annotation compatibility and updates [bindings] for single or tuple-destructured targets.
+///
+/// ## Params
+/// - [env]: Unit checking environment.
+/// - [unit_it]: Domains unit interner.
+/// - [targets]: Binding targets.
+/// - [ann]: Optional declared binding type.
+/// - [val]: Optional inferred initializer type.
+/// - [span]: Binding span.
+/// - [bindings]: Target binding map.
+/// - [report]: Current report.
+///
+/// ## Returns
+/// Pair `(updated_bindings, updated_report)`.
+bind_top_targets(
+  env: UnitCheckEnv,
+  unit_it: UnitInterner,
+  targets: [BindTarget],
+  ann: AstBindingType | #none,
+  val: AstBindingType | #none,
+  span: Span,
+  bindings: Map(int, AstBindingType),
+  report: AstAlgebraCheckReport,
+) -> (Map(int, AstBindingType), AstAlgebraCheckReport) = if targets.len <= 1 {
+  rep1 = check_binding_annotation(env, unit_it, ann, val, span, report);
+  chosen = match ann { #none -> val, a -> a };
+  t0: BindTarget | #none = targets[0] else #outOfBounds -> #none;
+  b1 = match t0 {
+    #name(sym) -> match chosen { #none -> bindings, bty -> bindings.set(sym.raw, bty) },
+    _ -> bindings,
+  };
+  (b1, rep1)
+} else {
+  ann_es: [AstLeafBinding | #none] = match ann { #tuple(xs) -> xs, _ -> [] };
+  val_es: [AstLeafBinding | #none] = match val { #tuple(xs) -> xs, _ -> [] };
+  res = loop i {
+    initial .m = bindings;
+    initial .rep = report;
+    while i < targets.len;
+    a_i = widen_leaf(ann_es[i] else #outOfBounds -> #none);
+    v_i = widen_leaf(val_es[i] else #outOfBounds -> #none);
+    rep' = check_binding_annotation(env, unit_it, a_i, v_i, span, rep);
+    ch_i: AstBindingType | #none = match a_i { #none -> v_i, a -> a };
+    t_i: BindTarget | #none = targets[i] else #outOfBounds -> #none;
+    m' = match t_i { #name(sym) -> match ch_i { #none -> m, bty -> m.set(sym.raw, bty) }, _ -> m };
+  };
+  (res.m, res.rep)
 };

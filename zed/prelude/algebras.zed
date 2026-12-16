@@ -439,8 +439,7 @@ log(x: f64) -> f64 = if x != x || x == ALG_INF then x else if x < 0.0 then ALG_N
 
 /// C99 principal-branch complex square root, exponential, logarithm, and power.
 csqrt(z: ComplexF64) -> ComplexF64 {
-  a: f64 = z.c_re;
-  b: f64 = z.c_im;
+  (a, b) = (z.c_re, z.c_im);
   if b == ALG_INF || b == -ALG_INF { complex(ALG_INF, if alg_is_neg(b) then -ALG_INF else ALG_INF) } else if a
     == ALG_INF { complex(ALG_INF, if b != b then ALG_NAN else if alg_is_neg(b) then -0.0 else 0.0) } else if a
     == -ALG_INF {

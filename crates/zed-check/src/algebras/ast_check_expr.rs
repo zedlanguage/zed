@@ -8,14 +8,11 @@ use zed_domains::Interval;
 use zed_hash::FastHashMap;
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
-use zed_syntax::ast::{AstArena, BinOp, CallArg, DeclId, Expr, ExprId, UnaryOp};
+use zed_syntax::ast::{AstArena, BinOp, BindTarget, CallArg, DeclId, Expr, ExprId, UnaryOp};
 
 use crate::unit_check::UnitCheckEnv;
 
-use super::ast_check::{
-    AstAlgebraCheckReport, AstBindingType, check_binding_annotation, extract_str_arg,
-    literal_int_val,
-};
+use super::ast_check::{AstAlgebraCheckReport, AstBindingType, extract_str_arg, literal_int_val};
 use super::ast_check_calls::{classify_float_literal, has_reals_atom_arg, negate_interval};
 use super::model::{AlgebraBinOp, AlgebraType, AlgebraUnaryOp, ScalarCarrier};
 use super::ops::{check_algebra_binary, check_algebra_unary};
@@ -23,8 +20,8 @@ use super::ops::{check_algebra_binary, check_algebra_unary};
 pub(super) enum EvalStep {
     Enter(ExprId),
     EnterLocalDecl(DeclId),
-    BindLocal {
-        sym: SymId,
+    BindTargets {
+        targets: Vec<BindTarget>,
         ann: Option<AstBindingType>,
         span: Span,
     },
@@ -65,6 +62,14 @@ pub(super) enum EvalStep {
         eid: ExprId,
         count: usize,
         span: Span,
+    },
+    FinishTuple {
+        eid: ExprId,
+        count: usize,
+    },
+    FinishField {
+        eid: ExprId,
+        field: SymId,
     },
     FinishCall {
         eid: ExprId,
@@ -142,19 +147,8 @@ impl ExprEvalCtx<'_> {
             match step {
                 EvalStep::Enter(eid) => self.enter_expr(eid),
                 EvalStep::EnterLocalDecl(did) => self.enter_local_decl(did),
-                EvalStep::BindLocal { sym, ann, span } => {
-                    let val = self.vals.pop().flatten();
-                    check_binding_annotation(
-                        self.env,
-                        self.interner,
-                        ann.as_ref(),
-                        val.as_ref(),
-                        span,
-                        self.report,
-                    );
-                    if let Some(chosen) = ann.or(val) {
-                        self.bind_scoped(sym, chosen);
-                    }
+                EvalStep::BindTargets { targets, ann, span } => {
+                    self.finish_bind_targets(&targets, ann, span);
                 }
                 EvalStep::DropValue => {
                     let _ = self.vals.pop();
@@ -189,6 +183,8 @@ impl ExprEvalCtx<'_> {
                     span,
                 } => self.finish_binary(eid, op, rhs_id, span),
                 EvalStep::FinishArray { eid, count, span } => self.finish_array(eid, count, span),
+                EvalStep::FinishTuple { eid, count } => self.finish_tuple(eid, count),
+                EvalStep::FinishField { eid, field } => self.finish_field(eid, field),
                 EvalStep::FinishCall {
                     eid,
                     callee_sym,

@@ -3,8 +3,6 @@
 //!
 //! Mirrors: crates/zed-check/src/algebras/ast_check_walk.rs
 
-import check.algebras.laws.{embed_same_carrier};
-
 import check.algebras.model.{
   AlgebraType,
   DivisionAlgebraKind,
@@ -14,13 +12,10 @@ import check.algebras.model.{
   alg_type_quat,
   alg_type_real,
   alg_type_with_unit,
-  div_alg_display,
-  div_alg_rank,
-  e_alg_invalid_op,
   scalar_carrier_from_name,
 };
 
-import check.algebras.ops_a.{normalize_algebra_unit, opt_unit_eq, unit_mismatch_diag};
+import check.algebras.ops_a.{normalize_algebra_unit};
 
 import check.shared_s1.lit.{eval_const_small_int};
 
@@ -28,7 +23,7 @@ import check.unit_check.model.{unit_env_resolve_text};
 
 import check.unit_check.model_a.{UnitCheckEnv};
 
-import diag.model.{DiagDoc, diag_error};
+import diag.model.{DiagDoc};
 
 import domains.bound.{Bound};
 
@@ -47,6 +42,8 @@ import intern.interner.{SymId, interner_resolve};
 import span.types.{Span, span_synthetic};
 
 import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.decl_annot.{BindTarget};
 
 import syntax.ast.expr_ops.{BinOp, CallArg, RangeKind, UnaryOp};
 
@@ -67,12 +64,18 @@ local type AstInterner = ast_it_m.StringInterner;
 /// Local alias for AST `TypeId`.
 local type AstTypeId = ast_ids.TypeId;
 
+/// Non-tuple algebra binding stored inside tuple elements.
+type AstLeafBinding = #algebra(AlgebraType, Interval | #none) | #array(AlgebraType, int | #none);
+
 /// Typed binding stored in the iterative surface AST algebra environment.
 ///
 /// ## Variants
 /// - [#algebra]: Scalar or division-algebra value paired with optional static integer interval.
 /// - [#array]: Homogeneous array of algebra elements with optional static length.
-type AstBindingType = #algebra(AlgebraType, Interval | #none) | #array(AlgebraType, int | #none);
+/// - [#tuple]: Heterogeneous tuple of optional leaf algebra bindings.
+type AstBindingType = #algebra(AlgebraType, Interval | #none)
+  | #array(AlgebraType, int | #none)
+  | #tuple([AstLeafBinding | #none]);
 
 /// Extracts the underlying `AlgebraType` when [bty] is `#algebra`.
 ///
@@ -83,7 +86,7 @@ type AstBindingType = #algebra(AlgebraType, Interval | #none) | #array(AlgebraTy
 /// `AlgebraType | #none`.
 binding_as_algebra(bty: AstBindingType) -> AlgebraType | #none = match bty {
   #algebra(ty, _) -> ty,
-  #array(_, _) -> #none,
+  _ -> #none,
 };
 
 /// Extracts the static integer interval when [bty] is `#algebra`.
@@ -93,10 +96,7 @@ binding_as_algebra(bty: AstBindingType) -> AlgebraType | #none = match bty {
 ///
 /// ## Returns
 /// `Interval | #none`.
-binding_interval(bty: AstBindingType) -> Interval | #none = match bty {
-  #algebra(_, iv) -> iv,
-  #array(_, _) -> #none,
-};
+binding_interval(bty: AstBindingType) -> Interval | #none = match bty { #algebra(_, iv) -> iv, _ -> #none };
 
 /// Complete verification summary produced by `check_ast_algebras`.
 ///
@@ -129,12 +129,12 @@ ast_alg_report_empty() -> AstAlgebraCheckReport = AstAlgebraCheckReport(
 /// Iterative work-stack step for expression checking in `algebras.ast_check_expr`.
 ///
 /// ## Variants
-/// - [#enter], [#enterLocalDecl], [#bindLocal], [#dropValue], [#dropCount], [#finishBlock], [#finishLocalFn],
-///   [#finishLambda], [#finishIf], [#finishElse], [#finishUnary], [#finishBinary], [#finishArray],
-///   [#finishCall], [#finishWithFacet].
+/// - [#enter], [#enterLocalDecl], [#bindTargets], [#dropValue], [#dropCount], [#finishBlock],
+///   [#finishLocalFn], [#finishLambda], [#finishIf], [#finishElse], [#finishUnary], [#finishBinary],
+///   [#finishArray], [#finishTuple], [#finishField], [#finishCall], [#finishWithFacet].
 type EvalStep = #enter(ExprId)
   | #enterLocalDecl(DeclId)
-  | #bindLocal(SymId, AstBindingType | #none, Span)
+  | #bindTargets([BindTarget], AstBindingType | #none, Span)
   | #dropValue
   | #dropCount(int)
   | #finishBlock(bool, int)
@@ -145,6 +145,8 @@ type EvalStep = #enter(ExprId)
   | #finishUnary(ExprId, UnaryOp, Span)
   | #finishBinary(ExprId, BinOp, ExprId, Span)
   | #finishArray(ExprId, int, Span)
+  | #finishTuple(ExprId, int)
+  | #finishField(ExprId, SymId)
   | #finishCall(ExprId, SymId | #none, Utf8String, int, Span)
   | #finishWithFacet(ExprId, Utf8String, Utf8String | #none, bool, Span);
 
@@ -246,49 +248,6 @@ ctx_record_alg_result(
     report = ctx.report with { diagnostics = ctx.report.diagnostics.push(d) },
     vals = ctx.vals.push(#none),
   },
-};
-
-/// Checks a binding's declared annotation [ann] against its initializer type [val].
-///
-/// ## Params
-/// - [env]: Unit checking environment.
-/// - [unit_it]: Domains unit interner.
-/// - [ann]: Optional declared binding type.
-/// - [val]: Optional inferred initializer type.
-/// - [span]: Binding span.
-/// - [report]: Current report.
-///
-/// ## Returns
-/// Updated [AstAlgebraCheckReport].
-check_binding_annotation(
-  env: UnitCheckEnv,
-  unit_it: UnitInterner,
-  ann: AstBindingType | #none,
-  val: AstBindingType | #none,
-  span: Span,
-  report: AstAlgebraCheckReport,
-) -> AstAlgebraCheckReport = match (ann, val) {
-  (#algebra(ann_ty, _), #algebra(val_ty, _)) -> if ann_ty.carrier != val_ty.carrier {
-    match embed_same_carrier(val_ty, ann_ty, span) {
-      #err(d) -> report with { diagnostics = report.diagnostics.push(d) },
-      #ok(_) -> report,
-    }
-  } else if div_alg_rank(val_ty.kind) > div_alg_rank(ann_ty.kind) {
-    d = diag_error(
-      e_alg_invalid_op(),
-      span,
-      "cannot assign `"
-        ++ div_alg_display(val_ty.kind)
-        ++ "` to narrower `"
-        ++ div_alg_display(ann_ty.kind)
-        ++ "` annotation",
-    );
-    report with { diagnostics = report.diagnostics.push(d) }
-  } else if !opt_unit_eq(ann_ty.unit, val_ty.unit) {
-    d = unit_mismatch_diag("=", val_ty.unit, ann_ty.unit, env, unit_it, span);
-    report with { diagnostics = report.diagnostics.push(d) }
-  } else { report },
-  _ -> report,
 };
 
 /// Extracts a single string literal argument from [args], or `#none`.

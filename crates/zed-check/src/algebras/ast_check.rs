@@ -13,8 +13,7 @@ use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_span::Span;
 use zed_syntax::ast::{
-    AstArena, BindTarget, CallArg, Decl, DeclId, Expr, ExprId, RangeKind, Type as AstType,
-    TypeId as AstTypeId,
+    AstArena, CallArg, Decl, DeclId, Expr, ExprId, RangeKind, Type as AstType, TypeId as AstTypeId,
 };
 
 use crate::lit::eval_const_int;
@@ -22,6 +21,7 @@ use crate::unit_check::UnitCheckEnv;
 
 use super::E_ALG_INVALID_OP;
 use super::ast_check_expr::eval_decl_body_iter;
+use super::ast_check_walk::bind_destructure_targets;
 use super::laws::embed_same_carrier;
 use super::model::{AlgebraType, DivisionAlgebraKind, ReductionDecision, ScalarCarrier};
 use super::ops::{normalize_algebra_unit, unit_mismatch_diag};
@@ -43,6 +43,8 @@ pub enum AstBindingType {
         /// Optional static element count when built from an array literal `[a, b, c]`.
         len: Option<usize>,
     },
+    /// Heterogeneous tuple of optional algebra bindings (`(f64, f64)`, `(ComplexF64, int)`).
+    Tuple(Vec<Option<Self>>),
 }
 
 impl AstBindingType {
@@ -51,7 +53,7 @@ impl AstBindingType {
     pub const fn as_algebra(&self) -> Option<&AlgebraType> {
         match self {
             Self::Algebra { ty, .. } => Some(ty),
-            Self::Array { .. } => None,
+            Self::Array { .. } | Self::Tuple(_) => None,
         }
     }
 
@@ -60,7 +62,7 @@ impl AstBindingType {
     pub const fn interval(&self) -> Option<&Interval> {
         match self {
             Self::Algebra { interval, .. } => interval.as_ref(),
-            Self::Array { .. } => None,
+            Self::Array { .. } | Self::Tuple(_) => None,
         }
     }
 }
@@ -136,21 +138,16 @@ pub fn check_ast_algebras(
                 );
                 let ann_ty =
                     ty.and_then(|tid| lower_ast_algebra_type(env, ast, tid, interner, &mut report));
-                check_binding_annotation(
-                    env,
-                    interner,
-                    ann_ty.as_ref(),
-                    val_ty.as_ref(),
+                bind_destructure_targets(
+                    (env, interner),
+                    targets,
+                    (ann_ty, val_ty),
                     span,
                     &mut report,
+                    |sym, chosen| {
+                        top_bindings.insert(sym, chosen);
+                    },
                 );
-                if let Some(chosen) = ann_ty.or(val_ty) {
-                    for target in targets {
-                        if let BindTarget::Name(sym) = *target {
-                            top_bindings.insert(sym, chosen.clone());
-                        }
-                    }
-                }
             }
             Some(Decl::Expr(e)) => {
                 let mut locals = top_bindings.clone();
@@ -205,41 +202,50 @@ pub(super) fn check_binding_annotation(
     span: Span,
     report: &mut AstAlgebraCheckReport,
 ) {
-    let (
-        Some(AstBindingType::Algebra { ty: ann_ty, .. }),
-        Some(AstBindingType::Algebra { ty: val_ty, .. }),
-    ) = (ann, val)
-    else {
-        return;
-    };
-    if ann_ty.carrier != val_ty.carrier
-        && let Err(d) = embed_same_carrier(val_ty, ann_ty, span)
-    {
-        report.diagnostics.push(*d);
-        return;
-    }
-    if val_ty.kind > ann_ty.kind {
-        report.diagnostics.push(DiagDoc::error(
-            E_ALG_INVALID_OP,
-            span,
-            format!(
-                "cannot assign `{}` to narrower `{}` annotation",
-                val_ty.kind.display_name(),
-                ann_ty.kind.display_name(),
-            ),
-        ));
-        return;
-    }
-    if ann_ty.unit != val_ty.unit {
-        let diag = unit_mismatch_diag(
-            "=",
-            val_ty.unit.as_ref(),
-            ann_ty.unit.as_ref(),
-            env,
-            interner,
-            span,
-        );
-        report.diagnostics.push(*diag);
+    let mut stack = vec![(ann, val)];
+    while let Some((cur_ann, cur_val)) = stack.pop() {
+        match (cur_ann, cur_val) {
+            (Some(AstBindingType::Tuple(a_elems)), Some(AstBindingType::Tuple(v_elems))) => {
+                for (a, v) in a_elems.iter().zip(v_elems.iter()).rev() {
+                    stack.push((a.as_ref(), v.as_ref()));
+                }
+            }
+            (
+                Some(AstBindingType::Algebra { ty: ann_ty, .. }),
+                Some(AstBindingType::Algebra { ty: val_ty, .. }),
+            ) => {
+                if ann_ty.carrier != val_ty.carrier
+                    && let Err(d) = embed_same_carrier(val_ty, ann_ty, span)
+                {
+                    report.diagnostics.push(*d);
+                    continue;
+                }
+                if val_ty.kind > ann_ty.kind {
+                    report.diagnostics.push(DiagDoc::error(
+                        E_ALG_INVALID_OP,
+                        span,
+                        format!(
+                            "cannot assign `{}` to narrower `{}` annotation",
+                            val_ty.kind.display_name(),
+                            ann_ty.kind.display_name(),
+                        ),
+                    ));
+                    continue;
+                }
+                if ann_ty.unit != val_ty.unit {
+                    let diag = unit_mismatch_diag(
+                        "=",
+                        val_ty.unit.as_ref(),
+                        ann_ty.unit.as_ref(),
+                        env,
+                        interner,
+                        span,
+                    );
+                    report.diagnostics.push(*diag);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -316,8 +322,28 @@ pub(super) fn lower_ast_algebra_type(
                 len: None,
             })
         }
+        AstType::Tuple(elem_tids) => lower_ast_tuple_type(env, ast, elem_tids, interner, report),
         _ => None,
     }
+}
+
+fn lower_ast_tuple_type(
+    env: &mut UnitCheckEnv,
+    ast: &AstArena,
+    elem_tids: &[AstTypeId],
+    interner: &mut Interner,
+    report: &mut AstAlgebraCheckReport,
+) -> Option<AstBindingType> {
+    let mut elems = Vec::with_capacity(elem_tids.len());
+    let mut any_some = false;
+    for &etid in elem_tids {
+        let lowered = lower_ast_algebra_type(env, ast, etid, interner, report);
+        if lowered.is_some() {
+            any_some = true;
+        }
+        elems.push(lowered);
+    }
+    any_some.then_some(AstBindingType::Tuple(elems))
 }
 
 fn validate_div_alg_unit(

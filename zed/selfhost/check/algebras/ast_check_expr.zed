@@ -10,32 +10,38 @@ import check.algebras.ast_check_expr_a.{enter_expr, enter_local_decl, finish_bin
 
 import check.algebras.ast_check_ops.{finish_array};
 
+import check.algebras.ast_check_walk.{check_binding_annotation, opt_binding_eq};
+
 import check.algebras.ast_check_walk_a.{
   AstAlgebraCheckReport,
   AstBindingType,
+  AstLeafBinding,
   EvalStep,
   ExprEvalCtx,
-  check_binding_annotation,
   ctx_bind_scoped,
   ctx_push_resolved,
   ctx_restore_scope,
 };
 
-import check.algebras.ops.{check_algebra_unary};
+import check.algebras.model.{AlgebraType, DivisionAlgebraKind};
 
-import check.algebras.ops_a.{opt_unit_eq};
+import check.algebras.ops.{check_algebra_unary};
 
 import check.unit_check.model_a.{UnitCheckEnv};
 
-import domains.interval.{Interval, iv_eq};
+import domains.interval.{Interval, iv_top};
 
 import domains.units.ext_intern as unit_it_m;
 
 import intern.interner as ast_it_m;
 
+import intern.interner.{SymId, interner_resolve};
+
 import span.types.{Span};
 
 import syntax.ast.{AstArena};
+
+import syntax.ast.decl_annot.{BindTarget};
 
 import syntax.ast.expr_ops.{UnaryOp};
 
@@ -46,31 +52,6 @@ local type UnitInterner = unit_it_m.StringInterner;
 
 /// Local alias for AST `StringInterner`.
 local type AstInterner = ast_it_m.StringInterner;
-
-/// Structural equality for two [AstBindingType] values.
-///
-/// ## Params
-/// - [a]: Left binding type.
-/// - [b]: Right binding type.
-///
-/// ## Returns
-/// `true` iff both match.
-local binding_ty_eq(a: AstBindingType, b: AstBindingType) -> bool = match a {
-  #algebra(ta, ia) -> match b {
-    #algebra(tb, ib) -> ta.kind == tb.kind
-      && ta.carrier == tb.carrier
-      && opt_unit_eq(ta.unit, tb.unit)
-      && match ia { #none -> ib is #none, xa -> match ib { #none -> false, xb -> iv_eq(xa, xb) } },
-    _ -> false,
-  },
-  #array(ta, la) -> match b {
-    #array(tb, lb) -> ta.kind == tb.kind
-      && ta.carrier == tb.carrier
-      && opt_unit_eq(ta.unit, tb.unit)
-      && la == lb,
-    _ -> false,
-  },
-};
 
 /// Finishes a unary algebra expression step on [ctx].
 ///
@@ -123,15 +104,7 @@ local step_eval(
 ) -> ExprEvalCtx = match step {
   #enter(eid) -> enter_expr(ctx, ast, ast_it, eid),
   #enterLocalDecl(did) -> enter_local_decl(ctx, ast, ast_it, did),
-  #bindLocal(sym, ann, sp) -> {
-    vs0 = ctx.vals;
-    c0 = ctx with { vals = [] };
-    (vs1, val) = vs0.pop() else #empty -> ([], #none);
-    rep1 = check_binding_annotation(c0.env, c0.unit_it, ann, val, sp, c0.report);
-    c1 = c0 with { vals = vs1, report = rep1 };
-    chosen = match ann { #none -> val, a -> a };
-    match chosen { #none -> c1, bty -> ctx_bind_scoped(c1, sym, bty) }
-  },
+  #bindTargets(targets, ann, sp) -> finish_bind_targets(ctx, targets, ann, sp),
   #dropValue -> {
     vs0 = ctx.vals;
     c0 = ctx with { vals = [] };
@@ -172,7 +145,7 @@ local step_eval(
       #none -> c1 with { vals = c1.vals.push(#none) },
       a -> match ev {
         #none -> if !has_else then ctx_push_resolved(c1, eid, a) else c1 with { vals = c1.vals.push(#none) },
-        b -> if binding_ty_eq(a, b) then ctx_push_resolved(c1, eid, a) else c1 with {
+        b -> if opt_binding_eq(a, b) then ctx_push_resolved(c1, eid, a) else c1 with {
           vals = c1.vals.push(#none),
         },
       },
@@ -189,6 +162,8 @@ local step_eval(
   #finishUnary(eid, op, sp) -> finish_unary_step(ctx, eid, op, sp),
   #finishBinary(eid, op, rhs_id, sp) -> finish_binary_step(ctx, ast, ast_it, eid, op, rhs_id, sp),
   #finishArray(eid, cnt, sp) -> finish_array(ctx, eid, cnt, sp),
+  #finishTuple(eid, cnt) -> finish_tuple(ctx, eid, cnt),
+  #finishField(eid, field) -> finish_field(ctx, eid, field, ast_it),
   #finishCall(eid, csym, cname, ac, sp) -> finish_call(ctx, eid, csym, cname, ac, sp),
   #finishWithFacet(eid, fnm, utxt, reals, sp) -> finish_with_facet(ctx, eid, fnm, utxt, reals, sp),
 };
@@ -249,4 +224,146 @@ eval_decl_body_iter(
     #none
   };
   (c_clean.env, c_clean.unit_it, top_val, c_clean.report)
+}
+
+/// Finishes a `#bindTargets` step on [ctx] for single or tuple-destructured local bindings.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [targets]: Binding targets.
+/// - [ann]: Optional declared binding type.
+/// - [span]: Binding span.
+///
+/// ## Returns
+/// Updated [ExprEvalCtx].
+local finish_bind_targets(
+  ctx: ExprEvalCtx,
+  targets: [BindTarget],
+  ann: AstBindingType | #none,
+  span: Span,
+) -> ExprEvalCtx {
+  empty_vs: [AstBindingType | #none] = [];
+  vs0 = ctx.vals;
+  c0 = ctx with { vals = [] };
+  (vs1, val) = vs0.pop() else #empty -> (empty_vs, #none);
+  c1 = c0 with { vals = vs1 };
+  if targets.len <= 1 {
+    rep1 = check_binding_annotation(c1.env, c1.unit_it, ann, val, span, c1.report);
+    c2 = c1 with { report = rep1 };
+    chosen = match ann { #none -> val, a -> a };
+    t0: BindTarget | #none = targets[0] else #outOfBounds -> #none;
+    match t0 { #name(sym) -> match chosen { #none -> c2, bty -> ctx_bind_scoped(c2, sym, bty) }, _ -> c2 }
+  } else {
+    ann_es: [AstLeafBinding | #none] = match ann { #tuple(xs) -> xs, _ -> [] };
+    val_es: [AstLeafBinding | #none] = match val { #tuple(xs) -> xs, _ -> [] };
+    loop i {
+      initial .cur = c1;
+      while i < targets.len;
+      a_raw: AstLeafBinding | #none = ann_es[i] else #outOfBounds -> #none;
+      v_raw: AstLeafBinding | #none = val_es[i] else #outOfBounds -> #none;
+      a_i: AstBindingType | #none = match a_raw {
+        #none -> #none,
+        #algebra(t, iv) -> #algebra(t, iv),
+        #array(t, l) -> #array(t, l),
+      };
+      v_i: AstBindingType | #none = match v_raw {
+        #none -> #none,
+        #algebra(t, iv) -> #algebra(t, iv),
+        #array(t, l) -> #array(t, l),
+      };
+      rep1 = check_binding_annotation(cur.env, cur.unit_it, a_i, v_i, span, cur.report);
+      c_r = cur with { report = rep1 };
+      ch_i: AstBindingType | #none = match a_i { #none -> v_i, a -> a };
+      t_i: BindTarget | #none = targets[i] else #outOfBounds -> #none;
+      cur' = match t_i {
+        #name(sym) -> match ch_i { #none -> c_r, bty -> ctx_bind_scoped(c_r, sym, bty) },
+        _ -> c_r,
+      };
+    }.cur
+  }
+}
+
+/// Finishes a `#finishTuple` step by collecting [count] element types into `#tuple`.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eid]: Tuple expression handle.
+/// - [count]: Element count.
+///
+/// ## Returns
+/// Updated [ExprEvalCtx].
+local finish_tuple(ctx: ExprEvalCtx, eid: ExprId, count: int) -> ExprEvalCtx {
+  empty_vs: [AstBindingType | #none] = [];
+  vs0 = ctx.vals;
+  c0 = ctx with { vals = [] };
+  popped = loop i {
+    initial .s = vs0;
+    initial .rev: [AstBindingType | #none] = [];
+    initial .any = false;
+    while i < count;
+    (s1, item) = s.pop() else #empty -> (empty_vs, #none);
+    s' = s1;
+    rev' = rev.push(item);
+    any' = any || item is not #none;
+  };
+  c1 = c0 with { vals = popped.s };
+  if !popped.any { c1 with { vals = c1.vals.push(#none) } } else {
+    elems = loop {
+      initial i = popped.rev.len - 1;
+      initial .out: [AstLeafBinding | #none] = [];
+      while i >= 0;
+      item: AstBindingType | #none = popped.rev[i] else #outOfBounds -> #none;
+      leaf: AstLeafBinding | #none = match item {
+        #algebra(t, iv) -> #algebra(t, iv),
+        #array(t, l) -> #array(t, l),
+        _ -> #none,
+      };
+      out' = out.push(leaf);
+      i' = i - 1;
+    }.out;
+    ctx_push_resolved(c1, eid, #tuple(elems))
+  }
+}
+
+/// Projects a known Hurwitz division-algebra struct field (`c_re`/`c_im`, `q_lo`/`q_hi`, `o_lo`/`o_hi`).
+local project_algebra_field(ty: AlgebraType, field: Utf8String) -> AstBindingType | #none {
+  out_kind: DivisionAlgebraKind | #none = match ty.kind {
+    #complex -> if field == "c_re" || field == "c_im" then #real else #none,
+    #quat -> if field == "q_lo" || field == "q_hi" then #complex else #none,
+    #oct -> if field == "o_lo" || field == "o_hi" then #quat else #none,
+    _ -> #none,
+  };
+  match out_kind {
+    #none -> #none,
+    k -> {
+      iv: Interval | #none = if k == #real && ty.carrier == #int then iv_top() else #none;
+      #algebra(AlgebraType(kind: k, carrier: ty.carrier, unit: ty.unit), iv)
+    },
+  }
+}
+
+/// Finishes a `#finishField` step on [ctx] for division-algebra struct field reads.
+///
+/// ## Params
+/// - [ctx]: Evaluator context.
+/// - [eid]: Field expression handle.
+/// - [field]: Field symbol.
+/// - [ast_it]: AST interner.
+///
+/// ## Returns
+/// Updated [ExprEvalCtx].
+local finish_field(ctx: ExprEvalCtx, eid: ExprId, field: SymId, ast_it: AstInterner) -> ExprEvalCtx {
+  empty_vs: [AstBindingType | #none] = [];
+  vs0 = ctx.vals;
+  c0 = ctx with { vals = [] };
+  (vs1, recv) = vs0.pop() else #empty -> (empty_vs, #none);
+  c1 = c0 with { vals = vs1 };
+  fname = match interner_resolve(ast_it, field) { #none -> "", s -> s };
+  match recv {
+    #algebra(ty, _) -> match project_algebra_field(ty, fname) {
+      #none -> c1 with { vals = c1.vals.push(#none) },
+      proj -> ctx_push_resolved(c1, eid, proj),
+    },
+    _ -> c1 with { vals = c1.vals.push(#none) },
+  }
 }
