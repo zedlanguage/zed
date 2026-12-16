@@ -132,7 +132,7 @@ ZIR progressively lowers across three well-defined internal dialects while keepi
 2. Therefore, **exact reference counting is sound and complete**: every unreachable object reaches `rc == 0` deterministically at its exact last use.
 3. The Zed runtime has **no tracing garbage collector**, **no cycle collector**, and **no stop-the-world GC pauses**.
 
-> **Note (Rationale):** Cyclic graphs (such as compiler CFGs, social graphs, or doubly linked meshes) are represented explicitly in Zed using dense **arenas and ID-tables** (Section 2.6). Because edges inside an arena are integer indices (`u32`) rather than heap pointers, the arena itself is a single acyclic value reclaimed in `O(1)` when its reference count hits zero.
+> **Note (Rationale):** Cyclic graphs (such as compiler CFGs, social graphs, or doubly linked meshes) are represented explicitly in Zed using dense **arenas and ID-tables** (Section 2.6). Because edges inside an arena are integer indices (`u32`) rather than heap pointers, the arena itself is a single acyclic value reclaimed in `O(1)` when its reference count hits zero. Post-`v0.0.1` **Option A** (pure collection/graph-scoped backlinks with Perceus reader tracking and wave-scoped QSBR reclamation, [`docs/TODO.md` §13](../../docs/TODO.md)) extends this value-typed arena model with ergonomic cursor traversal while preserving strict heap-pointer acyclicity and zero GC.
 
 ### 2.2 Static Lifetime Plan and Uncounted Read-Only Data
 

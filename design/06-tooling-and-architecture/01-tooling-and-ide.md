@@ -222,7 +222,7 @@ The Zed Language Server is implemented on top of the compiler's own incremental 
 
 ### Editor Features, Inlays, and Dependency Views
 
-The IDE integration (VS Code extension and browser-hosted Wasm editor) surfaces compiler facts directly in place:
+The IDE integration (VS Code extension in `zed/tooling/vscode_ext/`, publisher `zedpl`, paired with `editors/textmate/zed.tmLanguage.json`, and the browser-hosted Wasm editor) surfaces compiler facts directly in place:
 
 - **Full constraint-store hovers and side panel:** Hovering any expression or symbol displays every fact stored at its keypath address: inferred and declared types, active domain constraints (intervals, congruences, finite sets, relational bounds), physical units and security/taint facets, binding time and staged constant value, failure atoms and their discharge sites, asymptotic cost and depth (`f::cost`), termination measure, relied-on laws and verification grades, and clickable premise spans linking back to the source facts that established each entry.
 - **Inlay hints:** The editor renders non-intrusive inline annotations for:
@@ -237,7 +237,7 @@ The IDE integration (VS Code extension and browser-hosted Wasm editor) surfaces 
 
 ### Jupyter Notebook Mode (`zedc kernel`)
 
-`zedc kernel` implements the standard Jupyter messaging protocol over ZeroMQ with HMAC-SHA256 message signing and pairs with `jupyter-lsp` over the same underlying incremental memo cache as the editor. Notebook cells share a single typed, content-addressed dependency DAG: editing an upstream cell invalidates and recomputes only its downstream dirty cone, eliminating stale out-of-order cell state.
+`zedc kernel` (`crates/zedc/src/protocol_commands.rs`) implements a deterministic JSON-framed stdio Jupyter-compatible execution and inspection kernel (`[--connection-file <p>] [--once]`, handling `kernel_info_request`, `execute_request`, `inspect_request`, and `shutdown_request`). Full ZeroMQ wire transport with HMAC-SHA256 message signing and `jupyter-lsp` integration over the shared incremental `CompileDag` memo cache are planned post-`v0.0.1`.
 
 ### Agent JSON API, `zedc mcp`, Semantic Diff, and Command Contracts
 

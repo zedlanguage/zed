@@ -95,7 +95,7 @@ Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-u
 
 ### 3.1 Bootstrap Rust `zedc` vs. Self-Hosted Pure-Zed `zed/backend/` Split
 
-**Normative Implementation Architecture:** The four backend paths above are partitioned cleanly between the Rust bootstrap compiler (`crates/`) and the self-hosted pure-Zed backend modules (`zed/backend/`, `203` `.zed` files):
+**Normative Implementation Architecture:** The four backend paths above are partitioned cleanly between the Rust bootstrap compiler (`crates/`) and the self-hosted pure-Zed backend modules (`zed/backend/`, `230` `.zed` files):
 
 1. **Bootstrap Rust `zedc` (`crates/zed-codegen/src/`, `crates/zed-driver/src/`, `crates/zedc/src/`):**
    - **Active native multicore CPU (`cpu` / `pthreads`) Cranelift JIT & AOT ELF backend:** Compiles verified Low ZIR end-to-end on the host platform via `crates/zed-codegen/src/jit.rs` (`JitModule`), `obj_emit.rs` (`AotObject`, `emit_module_object`, `check_standalone_elf`), `lld_link.rs` (`link_executable`, `LinkerKind`), `rt_archive.rs` (`ensure_runtime_archive`), `dwarf5.rs` (`inspect_dwarf5_lines`), `code_inspect.rs` (`inspect_function_codegen`), `low_float_emit.rs` (`FloatTargetPlan`, `IntTargetPlan`, 15-float + sub-byte integer lowering), `intrinsics.rs` (`TargetIntrinsicLowering`, `--cpu-tiers` multi-versioning), `match_gen/interval_set.rs` (5-tier `IntervalSet` lowering), and `tree_shake_cg.rs`, backed by `zed-rt`'s `pthreads` heartbeat work-stealing scheduler (`heartbeat_pool`, `dag_exec`).
@@ -107,18 +107,18 @@ Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-u
      - `crates/zed-driver/src/agent_targets.rs` (`SEVEN_TARGETS`, `BACKEND_SPECS`, `validate_target_request`, `validate_target_with_toolchain`, `render_targets_report`) and `crates/zedc/src/{commands,gpu_commands,pkg_commands,inspect_commands,pure_zed_cmd}.rs` enforce fail-closed target/backend selection: active `release` targets are `cpu` (`cranelift` + `pthreads` and zero-Cranelift `--backend pure-zed` native x86-64/ARM64 ELF64/Mach-O 64), `wasm` (`wami`), `gpu` (`mlir-llvm` — CUDA + Vulkan SPIR-V), and `c-library` (`cranelift`), and active `release` backends are `cranelift`, `pure-zed`, `mlir-llvm`, and `wami`; planned/deferred targets (`cluster`, `hdl`, `mcu`) fail closed with a structured `zed_diag::TargetBlocker` across `TargetBlockerStage::{BackendSelection, TargetSelection, Lower, Buildability, Toolchain, Emit}` (`crates/zed-diag/src/target_blocker.rs`).
      - `crates/zed-codegen/src/strategy/targets.rs` and `profiles.rs` define the exhaustive, wildcard-free 12-variant `TargetKind` (`ALL_TARGETS`: `X86_64Avx2`, `X86_64Avx512`, `Arm64Neon`, `Arm64Sve`, `WasmSimd128`, `WasmScalar`, `McuCortexM`, `McuRv32im`, `HdlVerilog`, `GpuCuda`, `GpuRocm`, `GpuMetal`), 4-variant `BackendKind` (`Cranelift`, `MlirLlvm`, `Wami`, `PureZed`), 6-carrier `TargetHooks` (`NumericCarrier::{I64, F64, F32, Fp8, FixedPoint, QuantI4}` mapped to `LowerSupport::{Native, VerifiedEmulation, TargetBlocker}`), `TargetProfile` (`target_profile`, `manifest_digest`), and `CANONICAL_COMPLEXITY_FLOOR`. Lowering schedules and carrier admissibility are validated fail-closed by `crates/zed-codegen/src/strategy/validate.rs` (`validate_lowering_plan`, `validate_carrier_on_target`) and `pure_zed.rs` (`PureZedPassId`, `validate_pure_zed_plan`).
 
-2. **Self-Hosted Pure-Zed Target Emitters & Linkers (`zed/backend/`, `205` `.zed` modules):**
+2. **Self-Hosted Pure-Zed Target Emitters & Linkers (`zed/backend/`, `230` `.zed` modules):**
    Self-hosted native, WASI, and multi-target emitters, register allocators, schedulers, `MOp` verifiers, and zero-external-SDK linkers implemented in pure Zed under `zed/backend/`:
 
-| Target / Subsystem | Pure-Zed Modules (`zed/backend/`, `205` `.zed` files) | Responsibilities |
+| Target / Subsystem | Pure-Zed Modules (`zed/backend/`, `230` `.zed` files) | Responsibilities |
 |---|---|---|
 | **Shared Low-ZIR & bridge (`3`)** | `zed/backend/lowzir_common.zed`, `zed/backend/edge_tests.zed`, `zed/backend/edge_tests/cross_bridge.zed` | Shared Low-ZIR definitions and cross-target bridge tests |
-| **Shared ABI, regalloc & scheduler (`17`)** | `zed/backend/abi/` (`17`) | Cross-target calling conventions, `O(N log N)` linear-scan regalloc, coalescing, and basic-block list scheduler |
-| **Zero-external-SDK 7-target linkers (`20`)** | `zed/backend/link/` (`20`) | Direct ELF64, Mach-O 64 (chained fixups + ad-hoc `LC_CODE_SIGNATURE`), PE32+/COFF (`IAT`/SEH), and Wasm32 linkers |
-| **Machine-Op (`MOp`) verification (`9`)** | `zed/backend/mop_verify/` (`9`) | Z3-verified ISA superoptimization rules and post-emit canonical decode verification |
-| **Native x86-64 (`35`)** | `zed/backend/native_x64.zed`, `zed/backend/x64/` (`4`), `zed/backend/x64_full/` (`30`) | Direct x86-64 emission, full SSA/regalloc/reloc lowering, superopt peepholes, `IntervalSet`, intrinsics, switch LUTs |
-| **Native AArch64 (`36`)** | `zed/backend/native_arm64.zed`, `zed/backend/arm64/` (`4`), `zed/backend/arm64_full/` (`31`) | Direct AArch64 emission, full SSA/regalloc lowering, superopt peepholes, `IntervalSet`, intrinsics, switch LUTs |
-| **WebAssembly & Wasm-SIMD128 (`37`)** | `zed/backend/wasm.zed`, `zed/backend/wasm/` (`6`), `zed/backend/wasm_full/` (`26`), `zed/backend/wasm_simd.zed`, `zed/backend/wasm_simd/` (`3`) | Direct structured Wasm/WasmGC/WASI emission, `br_table`, superopt peepholes, full Wasm pipeline, SIMD128 `i4`/`t1_58` LUTs |
+| **Shared ABI, regalloc & scheduler (`24`)** | `zed/backend/abi/` (`24`) | Cross-target calling conventions, `O(N log N)` linear-scan regalloc, coalescing, and basic-block list scheduler |
+| **Zero-external-SDK 7-target linkers (`24`)** | `zed/backend/link/` (`24`) | Direct ELF64, Mach-O 64 (chained fixups + ad-hoc `LC_CODE_SIGNATURE`), PE32+/COFF (`IAT`/SEH), and Wasm32 linkers |
+| **Machine-Op (`MOp`) verification (`10`)** | `zed/backend/mop_verify/` (`10`) | Z3-verified ISA superoptimization rules and post-emit canonical decode verification |
+| **Native x86-64 (`39`)** | `zed/backend/native_x64.zed`, `zed/backend/x64/` (`4`), `zed/backend/x64_full/` (`34`) | Direct x86-64 emission, full SSA/regalloc/reloc lowering, superopt peepholes, `IntervalSet`, intrinsics, switch LUTs |
+| **Native AArch64 (`41`)** | `zed/backend/native_arm64.zed`, `zed/backend/arm64/` (`4`), `zed/backend/arm64_full/` (`36`) | Direct AArch64 emission, full SSA/regalloc lowering, superopt peepholes, `IntervalSet`, intrinsics, switch LUTs |
+| **WebAssembly & Wasm-SIMD128 (`41`)** | `zed/backend/wasm.zed`, `zed/backend/wasm/` (`6`), `zed/backend/wasm_full/` (`30`), `zed/backend/wasm_simd.zed`, `zed/backend/wasm_simd/` (`3`) | Direct structured Wasm/WasmGC/WASI emission, `br_table`, superopt peepholes, full Wasm pipeline, SIMD128 `i4`/`t1_58` LUTs |
 | **MLIR / LLVM & GPU (`23`)** | `zed/backend/mlir_llvm.zed`, `zed/backend/mlir_llvm/` (`6`), `zed/backend/gpu_full/` (`11`), `zed/backend/gpu_verify.zed`, `zed/backend/gpu_verify/` (`4`) | MLIR/LLVM text lowering, `DeviceTypeEncoder`, CUDA PTX + Vulkan SPIR-V pipelines, GPU error/NaN/Ozaki-II verification |
 | **Approx & Quantized (`5`)** | `zed/backend/approx_quant.zed`, `zed/backend/approx_quant/` (`4`) | `@approx`/`@exactEmulate` Ozaki II, microscaled and quantized formats |
 | **Distributed / Cluster (`6`, planned)** | `zed/backend/dist_exec.zed`, `zed/backend/dist_exec/` (`5`) | 2-phase missing-hash ZIR shipping, frontier scheduling, `UnitImage` cache |
@@ -132,7 +132,7 @@ Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-u
 **Normative:** Every valid Zed program has one mathematical semantics across all targets; targets differ only in their supported port kinds (Section 5), resource limits, and target-specific lowering strategies.
 
 ### 4.1 Target 1: Native Multicore CPU (`#cpu`)
-- **Architectures:** `x86_64`, `aarch64`, `riscv64` (Linux, macOS, Windows).
+- **Architectures:** `x86_64` and `aarch64` active across Linux, macOS, and Windows (6 native release targets); `riscv64` supported via Cranelift in the Rust bootstrap host (pure-Zed `zed/backend/` `riscv64` emitter planned post-`v0.0.1`).
 - **Vectorization:** Canonical-tree vectorization over `Fam`/`Fold`/Weld loops targeting AVX2, AVX-512, NEON, SVE, and RVV.
 - **Opt-in quantized kernels:** `Quant(...)`, `i4`, and ternary `t1_58` weights lower to SIMD byte-shuffle lookup tables (`vpshufb` / `vtbl`) and dot-product instructions (`vpdpbusd` / `sdot`) only when explicitly requested via type/facet annotations.
 - **Parallelism:** Heartbeat work-stealing runtime with share-analyzed RC ([05-runtime-and-parallelism.md](./05-runtime-and-parallelism.md)).
@@ -144,7 +144,7 @@ Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-u
 - **Execution:** Deterministic single-thread cooperative runtime by default, with optional Wasm threads + shared-memory atomics when enabled.
 
 ### 4.3 Target 3: GPU (`#gpu`)
-- **Backends:** SPIR-V (Vulkan / WebGPU), CUDA PTX, ROCm/AMDGPU, Metal Shading Language.
+- **Backends:** Active in `v0.0.1`: **CUDA PTX** (`--gpu-backend cuda`) and **Vulkan SPIR-V** (`--gpu-backend spirv`, GLSL 450 via `glslc` + `spirv-val` + live Vulkan 1.2 compute execution), with DLPack/Ozaki-II target profiles for CUDA, Vulkan, and Metal; **WebGPU WGSL**, **ROCm/AMDGPU**, and **Apple Metal Shading Language (MSL)** kernel emitters are planned post-`v0.0.1`.
 - **Multi-versioned segmented flattening (NESL / Futhark style):** Arbitrarily nested data-parallel `Fam` and `Fold` expressions undergo **incremental segmented flattening**, emitting multiple kernel versions (intra-warp, intra-workgroup, and multi-kernel segmented scan) selected dynamically at launch based on input dimensions and occupancy.
 - **Recursion-free device tree folds:** Algebraic tree reductions on GPU sort nodes by **height and constructor tag** and execute level-by-level bottom-up parallel sweeps—eliminating device call-stack recursion completely.
 - **Target-layout-aware host-to-GPU structural encoding (`DeviceTypeEncoder`):** Host-to-device argument marshaling computes struct field offsets, alignment, and flattened single-field capture layouts strictly against the **target device ABI** rather than host C ABI rules, preventing cross-architecture padding/alignment corruption (e.g., `i128` or vector alignment divergence between x86-64 hosts and PTX/SPIR-V/Metal kernels).
