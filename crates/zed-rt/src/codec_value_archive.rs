@@ -38,8 +38,7 @@ fn build_archive_limits(encode: bool, param: i64) -> Result<ArchiveLimits, Codec
         ..ArchiveLimits::default()
     };
     if !encode && param > 0 {
-        let bound = u64::try_from(param)
-            .map_err(|_| CodecFailure::invalid("archive", "invalid max decompressed byte limit"))?;
+        let bound = param as u64;
         if bound > MAX_DECOMPRESSED_BYTES {
             return Err(CodecFailure::invalid(
                 "archive",

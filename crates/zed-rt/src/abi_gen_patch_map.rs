@@ -84,10 +84,10 @@ fn run_pmap_patch_inner(
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
     if entries.is_empty() {
-        return c
-            .heap
-            .retain_owned(base)
-            .map_or_else(|e| error_atom(&e), OwnedWord::into_raw_word);
+        return match c.heap.retain_owned(base) {
+            Ok(owned) => owned.into_raw_word(),
+            Err(e) => error_atom(&e),
+        };
     }
     let mut owned_pool: Vec<OwnedWord> = Vec::new();
     let mut staged: Vec<(usize, i64, MapStagedOp)> = Vec::new();
@@ -309,10 +309,10 @@ fn run_pvec_splice_inner(
         return Word::atom(builtin_atom::TYPE_MISMATCH);
     };
     if entries.is_empty() {
-        return c
-            .heap
-            .retain_owned(base)
-            .map_or_else(|e| error_atom(&e), OwnedWord::into_raw_word);
+        return match c.heap.retain_owned(base) {
+            Ok(owned) => owned.into_raw_word(),
+            Err(e) => error_atom(&e),
+        };
     }
     let check_oob = (flags & FLAG_CHECK_OOB) != 0;
     let mut parsed: Vec<(i64, Vec<DecodedEdit>)> = Vec::with_capacity(entries.len());

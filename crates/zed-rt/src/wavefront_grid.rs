@@ -421,6 +421,22 @@ pub fn edit_distance_memo_pull(a: &[u8], b: &[u8]) -> i64 {
     memo[a.len() * cols + b.len()]
 }
 
+fn checked_edit_grid_dims(
+    a_len: usize,
+    b_len: usize,
+) -> Result<(usize, usize, usize), WavefrontError> {
+    let rows = a_len
+        .checked_add(1)
+        .ok_or(WavefrontError::HyperplaneOverflow)?;
+    let cols = b_len
+        .checked_add(1)
+        .ok_or(WavefrontError::HyperplaneOverflow)?;
+    let cells = rows
+        .checked_mul(cols)
+        .ok_or(WavefrontError::HyperplaneOverflow)?;
+    Ok((rows, cols, cells))
+}
+
 /// Bottom-up anti-diagonal wavefront-skewed Corpus `#3` Levenshtein edit distance
 /// executed over `sched`, guaranteed bit-identical to [`edit_distance_memo_pull`].
 pub fn edit_distance_wavefront(
@@ -428,15 +444,14 @@ pub fn edit_distance_wavefront(
     b: &[u8],
     sched: Option<&HeartbeatScheduler>,
 ) -> Result<i64, WavefrontError> {
-    let rows = a.len() + 1;
-    let cols = b.len() + 1;
+    let (rows, cols, cells) = checked_edit_grid_dims(a.len(), b.len())?;
     let deps = [
         DpDep2D { di: 1, dj: 0 },
         DpDep2D { di: 0, dj: 1 },
         DpDep2D { di: 1, dj: 1 },
     ];
     let schedule = plan_wavefront_skew_2d(&deps, 16, 16)?;
-    let mut grid = vec![0i64; rows * cols];
+    let mut grid = vec![0i64; cells];
     wavefront_grid_step(sched, rows, cols, schedule, &mut grid, &|r, c, g| {
         let val = if r == 0 {
             c as i64
@@ -451,4 +466,26 @@ pub fn edit_distance_wavefront(
         CellOutcome::Ok(val)
     })?;
     Ok(grid[a.len() * cols + b.len()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_edit_grid_dims_rejects_overflow() {
+        assert_eq!(checked_edit_grid_dims(3, 4), Ok((4, 5, 20)));
+        assert_eq!(
+            checked_edit_grid_dims(usize::MAX, 0),
+            Err(WavefrontError::HyperplaneOverflow)
+        );
+        assert_eq!(
+            checked_edit_grid_dims(0, usize::MAX),
+            Err(WavefrontError::HyperplaneOverflow)
+        );
+        assert_eq!(
+            checked_edit_grid_dims(usize::MAX / 2, 4),
+            Err(WavefrontError::HyperplaneOverflow)
+        );
+    }
 }
