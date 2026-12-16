@@ -46,19 +46,17 @@ pub(crate) fn finish_with(
     }];
 
     let out_val = loop {
-        let is_root = frames.len() == 1;
         let last = frames.len() - 1;
         let top = &mut frames[last];
         if top.next_idx < top.nodes.len() {
             let (fname, node) = &top.nodes[top.next_idx];
             top.next_idx += 1;
-            let is_final_root = is_root && top.next_idx == top.nodes.len();
+            let is_final_root = frames.len() == 1 && top.next_idx == top.nodes.len();
             if let Some(child) = step_with_node(
                 ctx,
                 top,
                 (*fname, node),
                 &rhs_vals,
-                is_root,
                 is_final_root,
                 &fact,
                 span,
@@ -73,13 +71,12 @@ pub(crate) fn finish_with(
         let Some(pfield) = done.parent_field else {
             break done.cur_val;
         };
-        let is_root_parent = frames.len() == 1;
-        let is_final_root = is_root_parent && frames[0].next_idx == frames[0].nodes.len();
+        let is_final_root = frames.len() == 1 && frames[0].next_idx == frames[0].nodes.len();
         if let Some(parent) = frames.last_mut() {
             let step_fact = if is_final_root {
                 fact.clone()
             } else {
-                intermediate_record_fact(ctx, parent.cur_ty, &fact, is_root_parent)
+                intermediate_record_fact(ctx, parent.cur_val, pfield, done.cur_val)
             };
             parent.cur_val = ctx.emit_prim(
                 ctx.cur_region,
@@ -95,34 +92,39 @@ pub(crate) fn finish_with(
     Ok(())
 }
 
+/// Preserves an intermediate `RecordWith` value's `ZirType::Record` edge fact
+/// only when `cur_val` already carries a concrete `ZirType::Record` whose
+/// `fname` slot has the exact same `ZirType` as `rhs_val`.
+///
+/// This inductively preserves `AggregateOwnershipLayout` (slot counts, field
+/// masks, and `full_mask`) across every hop of a multi-field `RecordWith`
+/// chain so residual-shell dismantling verification matches `base` identically,
+/// while still surfacing flat-struct record facts to downstream SLP planning.
 fn intermediate_record_fact(
     ctx: &ZirLowerer<'_>,
-    cur_ty: Option<TypeId>,
-    root_fact: &EdgeFact,
-    is_root: bool,
+    cur_val: ValueId,
+    fname: SymId,
+    rhs_val: ValueId,
 ) -> EdgeFact {
-    if is_root && matches!(root_fact.ty, ZirType::Record(_)) {
-        return root_fact.clone();
+    let module = ctx.builder.module();
+    let Some(ZirType::Record(fields)) = module.edge_fact(cur_val).map(|f| &f.ty) else {
+        return EdgeFact::unknown();
+    };
+    let Some(rhs_ty) = module.edge_fact(rhs_val).map(|f| &f.ty) else {
+        return EdgeFact::unknown();
+    };
+    if fields.iter().any(|(s, t)| *s == fname && t == rhs_ty) {
+        EdgeFact::typed(ZirType::Record(fields.clone()))
+    } else {
+        EdgeFact::unknown()
     }
-    if let Some(t) = cur_ty {
-        let f = lower_type_to_edge_fact(&ctx.typed.arena, t);
-        if matches!(f.ty, ZirType::Record(_)) {
-            return f;
-        }
-    }
-    EdgeFact::unknown()
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal single-step grouped `with` lowering helper"
-)]
 fn step_with_node<'a>(
     ctx: &mut ZirLowerer<'_>,
     top: &mut WithFrame<'a>,
     entry: (SymId, &'a WithNode),
     rhs_vals: &[ValueId],
-    is_root: bool,
     is_final_root: bool,
     fact: &EdgeFact,
     span: Span,
@@ -134,7 +136,7 @@ fn step_with_node<'a>(
             let step_fact = if is_final_root {
                 fact.clone()
             } else {
-                intermediate_record_fact(ctx, top.cur_ty, fact, is_root)
+                intermediate_record_fact(ctx, top.cur_val, fname, rhs_v)
             };
             top.cur_val = ctx.emit_prim(
                 ctx.cur_region,

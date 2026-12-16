@@ -15,11 +15,13 @@ import syntax.ast.expr_ops.{FieldUpdate};
 
 import syntax.ast.ids.{DeclId, ExprId};
 
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
 import zir.builder.{builder_finish};
 
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
 
-import zir.ir.{ZirModule};
+import zir.ir.{ZirModule, zir_edge_fact};
 
 import zir.ir_ids.{FuncId, ValueId};
 
@@ -42,6 +44,29 @@ import check.s4_core.util.{get_int_or};
 /// Mirrors `crates/zed-check/src/elab/lower_expr_with.rs::LoweredZirWithSeeds`.
 struct LoweredZirWithSeeds { module: ZirModule, func_ids: Map(int, FuncId), mc_seeds: [(ValueId, SymId)] }
 
+local intermediate_record_fact(
+  m: ZirModule,
+  cur_val: ValueId,
+  fname: SymId,
+  rhs_val: ValueId,
+) -> EdgeFact = match (zir_edge_fact(m, cur_val), zir_edge_fact(m, rhs_val)) {
+  (#some(cf), #some(rf)) -> match cf.ty {
+    #record(fields) -> {
+      found = loop i {
+        initial .ok = false;
+        while i < fields.len && !ok;
+        ok' = match fields[i] {
+          #outOfBounds -> false,
+          f -> f.field.raw == fname.raw && zir_type_eq(f.ty, rf.ty),
+        };
+      };
+      if found.ok { edge_fact_typed(#record(fields)) } else { edge_fact_unknown() }
+    },
+    _ -> edge_fact_unknown(),
+  },
+  _ -> edge_fact_unknown(),
+};
+
 /// Lowers a grouped functional `with` update (`base with { path = expr, ... }`) into `#recordGet` /
 /// `#recordWith` primitives in `ctx.cur_region`.
 ///
@@ -63,19 +88,13 @@ finish_with(
     while i < tree.roots.len;
     (fname, nid) = tree.roots[i] else #outOfBounds -> (SymId(raw: 0), 0);
     is_last = i + 1 == tree.roots.len;
-    sf = if is_last { fact } else {
-      match fact.ty { #record(_) -> edge_fact_typed(#record([])), _ -> edge_fact_unknown() }
-    };
     (c1, nxt) = match tree.nodes[nid] {
       #outOfBounds -> (c, cur),
-      #leaf(vidx, _) -> zir_emit_prim(
-        c,
-        c.cur_region,
-        #recordWith(fname),
-        [cur, get_int_or(rhs_vals, vidx, 0)],
-        sf,
-        span,
-      ),
+      #leaf(vidx, _) -> {
+        rhs_v = get_int_or(rhs_vals, vidx, 0);
+        sf = if is_last { fact } else { intermediate_record_fact(c.builder.module, cur, fname, rhs_v) };
+        zir_emit_prim(c, c.cur_region, #recordWith(fname), [cur, rhs_v], sf, span)
+      },
       #branch(_, _) -> (c, cur),
     };
     c' = c1;

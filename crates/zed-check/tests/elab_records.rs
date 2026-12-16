@@ -477,3 +477,29 @@ main() -> int = bump(Vec3(x: 1, y: 2, z: 3)).x
     assert_eq!(val, Value::Int(25.into()));
     Ok(())
 }
+
+#[test]
+fn elab_with_field_type_narrowing_preserves_dismantle_layout()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Regression: updating a record field whose ZirType changes from scalar to
+    // heap-refcounted (or vice versa) in a multi-field `with` chain must NOT
+    // stamp the final post-`with` record layout onto intermediate `RecordWith`
+    // values, which would mismatch `base`'s residual-shell bitmask during
+    // Perceus dismantling verification (`InvalidDismantle`).
+    let src = r#"
+struct Boxed { tag: int | [int], items: [int], extra: [int] }
+flip(b: Boxed) -> Boxed = b with {
+  tag = [b.items.len],
+  items = b.items.push(1),
+  extra = b.extra.push(2)
+};
+main() -> int {
+  b0 = Boxed(tag: 0, items: [10], extra: [20]);
+  b1 = flip(b0);
+  b1.items.len + b1.extra.len
+}
+"#;
+    let val = run_entry(src)?;
+    assert_eq!(val, Value::Int(4.into()));
+    Ok(())
+}
