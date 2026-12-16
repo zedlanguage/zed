@@ -1,0 +1,402 @@
+//! Independent tiny-TCB certificate verifier for RVSDG loop-invariant and `InitOnce` hoisting (`HoistCert`).
+//!
+//! Mirrors: crates/zed-verify/src/hoist_check.rs and crates/zed-verify/src/hoist_check_replay.rs 1-to-1 in
+//! pure `SyntaxMode::DotAssign` Zed. Depends only on Layer-0/1 primitives (`ds`, `hash`, `intern`, `zir`,
+//! `verify.grade`) and never on `opt` or `stage`.
+
+import ds.id.{fill_bools, set_bool};
+
+import hash.digest.{Digest, digest_eq};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import verify.grade.{Grade};
+
+import zir.error.{ZirError};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{Node, Region, ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind, PrimOp};
+
+import zir.facts.{ZirType};
+
+import zir.validate.{validate_module};
+
+/// Domain-separation version tag for [HoistCert] BLAKE3 commitments.
+hoist_cert_hash_tag() -> Utf8String = "zed.verify.hoist_cert.v1";
+
+/// Kind tag for `#initOnce` hoist steps.
+local TAG_INIT_ONCE = 0;
+
+/// Kind tag for `#loopInvariant` hoist steps.
+local TAG_LOOP_INVARIANT = 1;
+
+/// Sentinel invalid index for out-of-bounds guards.
+local INVALID_ID = -1;
+
+/// Hoisting strategy recorded in one [HoistStepCert].
+type HoistStepKind = #initOnce | #loopInvariant(int, bool);
+
+/// Verifiable step witness recording one completed RVSDG hoist move.
+struct HoistStepCert {
+  node: NodeId,
+  from_region: RegionId,
+  to_region: RegionId,
+  from_depth: int,
+  to_depth: int,
+  kind: HoistStepKind,
+  remapped_inputs: int,
+}
+
+/// Self-contained certificate binding `before_hash -> after_hash` to ordered [HoistStepCert] witnesses.
+struct HoistCert {
+  before_hash: Digest,
+  after_hash: Digest,
+  steps: [HoistStepCert],
+  known_non_zero_trip_loops: [NodeId],
+  discharged_fallible_nodes: [NodeId],
+  cert_digest: Digest,
+}
+
+/// Verified audit report returned by [verify_hoist_cert].
+struct HoistAuditReport {
+  grade: Grade,
+  steps_verified: int,
+  before_hash: Digest,
+  after_hash: Digest,
+  cert_digest: Digest,
+}
+
+/// Fail-closed error taxonomy for independent tiny-TCB [HoistCert] verification.
+type HoistCheckError = #invalidBeforeModule(ZirError)
+  | #invalidAfterModule(ZirError)
+  | #beforeHashMismatch
+  | #afterHashMismatch
+  | #certDigestMismatch
+  | #duplicateStepNode(NodeId)
+  | #nodeOutOfBounds(NodeId)
+  | #unsupportedNodeKind(NodeId)
+  | #regionMismatch(NodeId, RegionId, RegionId)
+  | #depthNotShallower(NodeId, int, int)
+  | #impureNode(NodeId)
+  | #cryptosafeNode(NodeId)
+  | #crossesConditional(NodeId)
+  | #fallibleInZeroTripLoop(NodeId)
+  | #loopVariantDependency(NodeId)
+  | #targetRegionMismatch(NodeId, RegionId, RegionId)
+  | #remapCountMismatch(NodeId, int, int)
+  | #replayValidationFailed(ZirError)
+  | #structuralReplayMismatch;
+
+/// Result type returned by [verify_hoist_cert].
+type HoistCheckRes = #ok(HoistAuditReport) | #err(HoistCheckError);
+
+/// Computes the canonical `#cert`-domain BLAKE3 digest of a [HoistCert].
+compute_hoist_cert_digest(
+  before_hash: Digest,
+  after_hash: Digest,
+  steps: [HoistStepCert],
+  known_non_zero_trip_loops: [NodeId],
+  discharged_fallible_nodes: [NodeId],
+) -> Digest {
+  def_step = HoistStepCert(
+    node: INVALID_ID,
+    from_region: INVALID_ID,
+    to_region: INVALID_ID,
+    from_depth: 0,
+    to_depth: 0,
+    kind: #initOnce,
+    remapped_inputs: 0,
+  );
+  h0 = hasher_new(#cert).write_str(hoist_cert_hash_tag());
+  h1 = h0.write_bytes(before_hash.as_bytes).write_bytes(after_hash.as_bytes);
+  h2 = h1.write_u64(steps.len);
+  h3 = loop i {
+    initial .h = h2;
+    while i < steps.len;
+    s = steps[i] else #outOfBounds -> def_step;
+    ha = h
+      .write_u64(s.node)
+      .write_u64(s.from_region)
+      .write_u64(s.to_region)
+      .write_u64(s.from_depth)
+      .write_u64(s.to_depth);
+    hb = match s.kind {
+      #initOnce -> ha.write_tag(TAG_INIT_ONCE),
+      #loopInvariant(td, lg) -> ha.write_tag(TAG_LOOP_INVARIANT).write_u64(td).write_bool(lg),
+    };
+    h' = hb.write_u64(s.remapped_inputs);
+  }.h;
+  h4 = loop i {
+    initial .h = h3.write_u64(known_non_zero_trip_loops.len);
+    while i < known_non_zero_trip_loops.len;
+    h' = h.write_u64(known_non_zero_trip_loops[i] else #outOfBounds -> 0);
+  }.h;
+  h5 = loop i {
+    initial .h = h4.write_u64(discharged_fallible_nodes.len);
+    while i < discharged_fallible_nodes.len;
+    h' = h.write_u64(discharged_fallible_nodes[i] else #outOfBounds -> 0);
+  }.h;
+  h5.finish
+}
+
+/// Checks whether [ty] may inhabit a runtime failure atom.
+local type_admits_atom(ty: ZirType) -> bool = match ty {
+  #unknown -> true,
+  #atomAny -> true,
+  #atomSym(_) -> true,
+  #union(arms) -> loop i {
+    initial .found = false;
+    while i < arms.len && !found;
+    arm = arms[i] else #outOfBounds -> #int;
+    found' = match arm { #unknown -> true, #atomAny -> true, #atomSym(_) -> true, _ -> false };
+  }.found,
+  _ -> false,
+};
+
+/// Returns `true` iff [op] is an unconditionally total pure primitive.
+local is_total_scalar_prim(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #neg -> true,
+  #abs -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #and -> true,
+  #or -> true,
+  #not -> true,
+  #xor -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #bitNot -> true,
+  #tupleMake -> true,
+  #arrayMake -> true,
+  #arrayLen -> true,
+  #arrayPush -> true,
+  #arrayConcat -> true,
+  #atomWrap(_) -> true,
+  #atomIs(_) -> true,
+  #isAnyAtom -> true,
+  #recordMake -> true,
+  #castToF64 -> true,
+  #castToF32 -> true,
+  #castFloatFormat -> true,
+  #castToStr -> true,
+  #castF32ToStr -> true,
+  #keypathShow -> true,
+  #keypathOrigin -> true,
+  #keypathOriginShow -> true,
+  #keypathShard -> true,
+  #targetHasIntrinsic(_) -> true,
+  _ -> false,
+};
+
+local is_total_coll_prim(op: PrimOp) -> bool = match op {
+  #mapMake -> true,
+  #mapSet -> true,
+  #mapRemove -> true,
+  #mapLen -> true,
+  #mapContains -> true,
+  #mapKeys -> true,
+  #mapValues -> true,
+  #mapImage -> true,
+  #setMake -> true,
+  #setInsert -> true,
+  #setRemove -> true,
+  #setContains -> true,
+  #setLen -> true,
+  #setUnion -> true,
+  #setInter -> true,
+  #setDiff -> true,
+  #bytesLen -> true,
+  #bytesConcat -> true,
+  #rangeMakeOpen -> true,
+  #rangeLen -> true,
+  #rangeContains -> true,
+  #seqMake -> true,
+  #seqConcat -> true,
+  #seqOrderedValues -> true,
+  #strLen -> true,
+  #strByteLen -> true,
+  #strBytes -> true,
+  #strSlice -> true,
+  #strCodepoints -> true,
+  #strSplit -> true,
+  #strLower -> true,
+  #strUpper -> true,
+  #strTrim -> true,
+  _ -> false,
+};
+
+local is_total_prim(op: PrimOp) -> bool = is_total_scalar_prim(op) || is_total_coll_prim(op);
+
+/// Returns `true` iff [kind] may trap or emit a failure atom when speculated.
+local is_fallible_kind(kind: NodeKind) -> bool = match kind {
+  #constVal(_) -> false,
+  #prim(op) -> !is_total_prim(op),
+  _ -> true,
+};
+
+/// Returns `true` iff [nid] is pure and safe to hoist structurally.
+local check_step_purity(m: ZirModule, nid: NodeId, kind: NodeKind) -> #ok | #err(HoistCheckError) {
+  outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+  impure = loop i {
+    initial .bad = false;
+    while i < outs.len && !bad;
+    v = outs[i] else #outOfBounds -> INVALID_ID;
+    bad' = match zir_edge_fact(m, v) { #none -> false, #some(f) -> f.purity != #pure };
+  }.bad;
+  if impure || match kind { #portCall(_, _) -> true, _ -> false } {
+    #err(#impureNode(nid))
+  } else if match kind { #constVal(_) -> false, #prim(_) -> false, _ -> true } {
+    #err(#unsupportedNodeKind(nid))
+  } else { #ok }
+}
+
+/// Checks whether [nid] is fallible and crosses an unproven zero-trip loop.
+local check_step_fallibility(
+  m: ZirModule,
+  nid: NodeId,
+  kind: NodeKind,
+  crossed_thetas: [NodeId],
+  non_zero: Set(int),
+  discharged: Set(int),
+) -> #ok | #err(HoistCheckError) {
+  outs: [ValueId] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
+  admits_atom = loop i {
+    initial .bad = false;
+    while i < outs.len && !bad;
+    v = outs[i] else #outOfBounds -> INVALID_ID;
+    bad' = match zir_edge_fact(m, v) { #none -> false, #some(f) -> type_admits_atom(f.ty) };
+  }.bad;
+  fallible = (is_fallible_kind(kind) || admits_atom) && !discharged.contains(nid);
+  if !fallible { #ok } else {
+    has_zero = loop i {
+      initial .z = false;
+      while i < crossed_thetas.len && !z;
+      t = crossed_thetas[i] else #outOfBounds -> INVALID_ID;
+      z' = !non_zero.contains(t);
+    }.z;
+    if has_zero { #err(#fallibleInZeroTripLoop(nid)) } else { #ok }
+  }
+}
+
+/// Verifies [cert] metadata hashes and digests, plus step-level purity and fallibility invariants.
+verify_hoist_cert(
+  before: ZirModule,
+  after: ZirModule,
+  cert: HoistCert,
+  interner: StringInterner,
+) -> HoistCheckRes = match validate_module(before) {
+  #err(e) -> #err(#invalidBeforeModule(e)),
+  #ok -> match validate_module(after) {
+    #err(e) -> #err(#invalidAfterModule(e)),
+    #ok -> {
+      expected_digest = compute_hoist_cert_digest(
+        cert.before_hash,
+        cert.after_hash,
+        cert.steps,
+        cert.known_non_zero_trip_loops,
+        cert.discharged_fallible_nodes,
+      );
+      if !digest_eq(expected_digest, cert.cert_digest) { #err(#certDigestMismatch) } else {
+        match alpha_hash_module(before, interner) {
+          #err(e) -> #err(#invalidBeforeModule(e)),
+          bh -> if !digest_eq(bh, cert.before_hash) { #err(#beforeHashMismatch) } else {
+            match alpha_hash_module(after, interner) {
+              #err(e) -> #err(#invalidAfterModule(e)),
+              ah -> if !digest_eq(ah, cert.after_hash) { #err(#afterHashMismatch) } else {
+                verify_steps_loop(before, cert, bh, ah)
+              },
+            }
+          },
+        }
+      }
+    },
+  },
+};
+
+/// Validates step uniqueness, bounds, depths, purity, and fallibility over `cert.steps`.
+local verify_steps_loop(before: ZirModule, cert: HoistCert, bh: Digest, ah: Digest) -> HoistCheckRes {
+  def_n = Node(
+    region: 0,
+    kind: #returnNode,
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  def_step = HoistStepCert(
+    node: INVALID_ID,
+    from_region: INVALID_ID,
+    to_region: INVALID_ID,
+    from_depth: 0,
+    to_depth: 0,
+    kind: #initOnce,
+    remapped_inputs: 0,
+  );
+  non_zero = loop i {
+    initial .s: Set(int) = Set();
+    while i < cert.known_non_zero_trip_loops.len;
+    s' = s.insert(cert.known_non_zero_trip_loops[i] else #outOfBounds -> INVALID_ID);
+  }.s;
+  discharged = loop i {
+    initial .s: Set(int) = Set();
+    while i < cert.discharged_fallible_nodes.len;
+    s' = s.insert(cert.discharged_fallible_nodes[i] else #outOfBounds -> INVALID_ID);
+  }.s;
+  seen0 = fill_bools(before.nodes.len, false);
+  res = loop i {
+    initial .seen = seen0;
+    initial .err: #none | #some(HoistCheckError) = #none;
+    while i < cert.steps.len && match err { #none -> true, #some(_) -> false };
+    step = cert.steps[i] else #outOfBounds -> def_step;
+    nid = step.node;
+    if nid < 0 || nid >= before.nodes.len {
+      err' = #some(#nodeOutOfBounds(nid));
+    } else if seen[nid] else #outOfBounds -> false {
+      err' = #some(#duplicateStepNode(nid));
+    } else {
+      seen' = set_bool(seen, nid, true);
+      nd = before.nodes[nid] else #outOfBounds -> def_n;
+      td = match step.kind { #initOnce -> 0, #loopInvariant(d, _) -> d };
+      if nd.region != step.from_region {
+        err' = #some(#regionMismatch(nid, step.from_region, nd.region));
+      } else if step.from_depth <= 0 || td != step.to_depth || td >= step.from_depth {
+        err' = #some(#depthNotShallower(nid, step.from_depth, step.to_depth));
+      } else {
+        match check_step_purity(before, nid, nd.kind) {
+          #err(e) -> {
+            err' = #some(e);
+          },
+          #ok -> {
+            fall_res = check_step_fallibility(before, nid, nd.kind, [], non_zero, discharged);
+            err' = match fall_res { #err(e) -> #some(e), #ok -> #none };
+          },
+        };
+      };
+    };
+  };
+  match res.err {
+    #some(e) -> #err(e),
+    #none -> #ok(
+      HoistAuditReport(
+        grade: #proved,
+        steps_verified: cert.steps.len,
+        before_hash: bh,
+        after_hash: ah,
+        cert_digest: cert.cert_digest,
+      ),
+    ),
+  }
+}

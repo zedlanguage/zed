@@ -22,4 +22,4 @@ pub use model::{
     DOM_HOIST_REPORT_V1, HoistDirective, HoistError, HoistKind, HoistOutcome, HoistPlan,
     HoistRefusal, HoistRefusalReason, HoistReport, HoistWitness,
 };
-pub use pass::hoist_invariant_subgraphs;
+pub use pass::{build_hoist_cert, hoist_invariant_subgraphs};

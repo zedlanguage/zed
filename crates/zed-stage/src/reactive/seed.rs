@@ -119,7 +119,7 @@ pub(super) fn seed_initial_facts(
     node_untrusted: &mut [bool],
     node_impure: &mut [bool],
 ) {
-    seed_param_and_value_facts(module, spec, vals);
+    seed_param_and_value_facts(module, spec, region_in_crypto, vals);
     seed_node_facts(
         module,
         spec,
@@ -133,7 +133,12 @@ pub(super) fn seed_initial_facts(
     );
 }
 
-fn seed_param_and_value_facts(module: &ZirModule, spec: &WaveRootSpec, vals: &mut ValueState) {
+fn seed_param_and_value_facts(
+    module: &ZirModule,
+    spec: &WaveRootSpec,
+    region_in_crypto: &[bool],
+    vals: &mut ValueState,
+) {
     let called_funcs: FastHashSet<FuncId> = module
         .nodes
         .iter_enumerated()
@@ -151,13 +156,24 @@ fn seed_param_and_value_facts(module: &ZirModule, spec: &WaveRootSpec, vals: &mu
         }
     }
     let wave_stratum = ChangeStratum::WaveReactive(spec.wave_depth);
+    let has_wave_roots = !spec.wave_values.is_empty();
     for (rid, reg) in module.regions.iter_enumerated() {
+        let in_crypto = region_in_crypto.get(rid.index()).copied().unwrap_or(false);
         match reg.kind {
             RegionKind::Function => {
                 let is_called = called_body_regions.contains(&rid);
                 for &p in &reg.params {
+                    if in_crypto {
+                        vals.secret[p.index()] = true;
+                        vals.strata[p.index()] = ChangeStratum::HotTransient;
+                        continue;
+                    }
                     let seed = if is_called && !spec.init_once_values.contains(&p) {
-                        wave_stratum
+                        if has_wave_roots {
+                            wave_stratum
+                        } else {
+                            ChangeStratum::LoopInvariant(0)
+                        }
                     } else {
                         ChangeStratum::InitOnce
                     };
@@ -166,6 +182,11 @@ fn seed_param_and_value_facts(module: &ZirModule, spec: &WaveRootSpec, vals: &mu
             }
             RegionKind::Lambda => {
                 for &p in &reg.params {
+                    if in_crypto {
+                        vals.secret[p.index()] = true;
+                        vals.strata[p.index()] = ChangeStratum::HotTransient;
+                        continue;
+                    }
                     let seed = if spec.init_once_values.contains(&p) {
                         ChangeStratum::InitOnce
                     } else {
@@ -177,6 +198,10 @@ fn seed_param_and_value_facts(module: &ZirModule, spec: &WaveRootSpec, vals: &mu
             _ => {}
         }
     }
+    apply_spec_value_seeds(spec, wave_stratum, vals);
+}
+
+fn apply_spec_value_seeds(spec: &WaveRootSpec, wave_stratum: ChangeStratum, vals: &mut ValueState) {
     for &v in &spec.init_once_values {
         vals.strata[v.index()] = vals.strata[v.index()].join(ChangeStratum::InitOnce);
     }

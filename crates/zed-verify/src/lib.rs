@@ -26,6 +26,8 @@ pub mod egraph_verify;
 mod farkas;
 pub mod fptaylor;
 mod fuse_check;
+pub mod hoist_check;
+mod hoist_check_replay;
 mod law_replay;
 mod linear;
 pub mod par_fork_verify;
@@ -116,6 +118,10 @@ pub use fptaylor::{
 pub use fuse_check::{
     FuseCheckContext, FuseCheckError, FusionAuditReport, find_multi_use_unique_values,
     verify_fusion_cert, verify_fusion_step, verify_fusion_trace,
+};
+pub use hoist_check::{
+    HOIST_CERT_HASH_TAG, HoistAuditReport, HoistCert, HoistCheckError, HoistStepCert,
+    HoistStepKind, compute_hoist_cert_digest, verify_hoist_cert,
 };
 pub use law_replay::{
     DEFAULT_MAX_UNFOLD_NODES, LawReplayContext, LawReplayError, PortCommutePolicy, replay_law_cert,

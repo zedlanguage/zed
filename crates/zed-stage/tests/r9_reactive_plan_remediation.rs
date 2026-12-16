@@ -369,11 +369,18 @@ fn p0_4_callee_and_lambda_params_default_to_wave_reactive() -> TestRes {
     );
     assert_eq!(
         plan.stratum_of(fx.n_callee_add),
-        Some(ChangeStratum::WaveReactive(0))
+        Some(ChangeStratum::LoopInvariant(0))
     );
     assert_ne!(
         plan.action_of(fx.n_callee_add),
         Some(ReactiveAction::HoistInitOnce)
+    );
+    let mut spec_wave = WaveRootSpec::default();
+    spec_wave.wave_values.insert(fx.callee_param);
+    let plan_wave = plan_reactivity(&fx.module, &spec_wave, &ReactivityProfile::balanced())?;
+    assert_eq!(
+        plan_wave.stratum_of(fx.n_callee_add),
+        Some(ChangeStratum::WaveReactive(0))
     );
     assert_eq!(
         plan.stratum_of(fx.n_lam_add),

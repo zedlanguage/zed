@@ -155,7 +155,7 @@ seed_initial_facts(
   node_untrusted0: [bool],
   node_impure0: [bool],
 ) -> SeededFacts {
-  vals1 = seed_param_and_value_facts(m, spec, vals0);
+  vals1 = seed_param_and_value_facts(m, spec, region_in_crypto, vals0);
   seed_node_facts(
     m,
     spec,
@@ -195,27 +195,44 @@ local collect_called_func_bodies(m: ZirModule) -> Set(int) {
 }
 
 /// Seeds function/lambda parameter floors and explicit `WaveRootSpec` value roots.
-local seed_param_and_value_facts(m: ZirModule, spec: WaveRootSpec, vals0: ValueState) -> ValueState {
+local seed_param_and_value_facts(
+  m: ZirModule,
+  spec: WaveRootSpec,
+  region_in_crypto: [bool],
+  vals0: ValueState,
+) -> ValueState {
   def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
   called_bodies = collect_called_func_bodies(m);
   wave_s: ChangeStratum = #waveReactive(spec.wave_depth);
-  s1 = loop rid {
+  has_wave_roots = spec.wave_values.len > 0;
+  p_res = loop rid {
     initial .st = vals0.strata;
+    initial .sc = vals0.secret;
     while rid < m.regions.len;
     reg = m.regions[rid] else #outOfBounds -> def_reg;
     if reg.kind == #function || reg.kind == #lambda {
       is_called = reg.kind == #lambda || called_bodies.contains(rid);
-      st' = loop j {
+      in_crypto = get_bool_or(region_in_crypto, rid, false);
+      step = loop j {
         initial .st2 = st;
+        initial .sc2 = sc;
         while j < reg.params.len;
         p = reg.params[j] else #outOfBounds -> -1;
-        seed_s: ChangeStratum = if is_called && !spec.init_once_values.contains(p) { wave_s } else {
-          #initOnce
+        if in_crypto {
+          sc2' = set_bool(sc2, p, true);
+          st2' = set_stratum(st2, p, #hotTransient);
+        } else {
+          seed_s: ChangeStratum = if is_called && !spec.init_once_values.contains(p) {
+            if reg.kind == #function && !has_wave_roots { #loopInvariant(0) } else { wave_s }
+          } else { #initOnce };
+          st2' = set_stratum(st2, p, stratum_join(get_stratum(st2, p), seed_s));
         };
-        st2' = set_stratum(st2, p, stratum_join(get_stratum(st2, p), seed_s));
-      }.st2;
+      };
+      st' = step.st2;
+      sc' = step.sc2;
     };
-  }.st;
+  };
+  s1 = p_res.st;
   io_list = spec.init_once_values.keys();
   s2 = loop i {
     initial .st = s1;

@@ -383,3 +383,64 @@ fn rebuild_region_node_lists(
         reg.nodes = next;
     }
 }
+
+/// Builds a canonical verifiable [`zed_verify::HoistCert`] binding `before` to
+/// `outcome.module` using the recorded witnesses and trap-safety side-tables.
+///
+/// # Errors
+/// Returns [`HoistError::InvalidInputModule`] or [`HoistError::PostHoistValidationFailed`]
+/// if canonical α-hashing fails.
+pub fn build_hoist_cert(
+    before: &ZirModule,
+    outcome: &HoistOutcome,
+    plan: &HoistPlan,
+    interner: &zed_intern::Interner,
+) -> Result<zed_verify::HoistCert, HoistError> {
+    let before_hash = zed_zir::alpha_hash_module(before, interner)?;
+    let after_hash = zed_zir::alpha_hash_module(&outcome.module, interner)
+        .map_err(HoistError::PostHoistValidationFailed)?;
+    let steps: Vec<zed_verify::HoistStepCert> = outcome
+        .report
+        .witnesses
+        .iter()
+        .map(|w| zed_verify::HoistStepCert {
+            node: w.node,
+            from_region: w.from_region,
+            to_region: w.to_region,
+            from_depth: w.from_depth,
+            to_depth: w.to_depth,
+            kind: match w.kind {
+                HoistKind::InitOnce => zed_verify::HoistStepKind::InitOnce,
+                HoistKind::LoopInvariant {
+                    target_depth,
+                    lazy_guarded,
+                } => zed_verify::HoistStepKind::LoopInvariant {
+                    target_depth,
+                    lazy_guarded,
+                },
+            },
+            remapped_inputs: w.remapped_inputs,
+        })
+        .collect();
+    let mut known_non_zero_trip_loops: Vec<NodeId> =
+        plan.known_non_zero_trip_loops.iter().copied().collect();
+    known_non_zero_trip_loops.sort_by_key(|n| n.0);
+    let mut discharged_fallible_nodes: Vec<NodeId> =
+        plan.discharged_fallible_nodes.iter().copied().collect();
+    discharged_fallible_nodes.sort_by_key(|n| n.0);
+    let cert_digest = zed_verify::compute_hoist_cert_digest(
+        before_hash,
+        after_hash,
+        &steps,
+        &known_non_zero_trip_loops,
+        &discharged_fallible_nodes,
+    );
+    Ok(zed_verify::HoistCert {
+        before_hash,
+        after_hash,
+        steps,
+        known_non_zero_trip_loops,
+        discharged_fallible_nodes,
+        cert_digest,
+    })
+}
