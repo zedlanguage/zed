@@ -6,7 +6,7 @@ use crate::replay_codec::{
     PORT_ERR_PERMISSION_DENIED, PORT_ERR_REPLAY_MISMATCH, ReplayEvent,
 };
 
-const KNOWN_CAPABILITIES: [&str; 18] = [
+const KNOWN_CAPABILITIES: [&str; 20] = [
     "stdin",
     "stdout",
     "stderr",
@@ -20,6 +20,8 @@ const KNOWN_CAPABILITIES: [&str; 18] = [
     "proc.env",
     "env",
     "log",
+    "pmu",
+    "signal",
     "store",
     "stdin.read_line",
     "stdout.write",

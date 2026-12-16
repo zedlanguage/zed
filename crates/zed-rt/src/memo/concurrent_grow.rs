@@ -67,12 +67,11 @@ impl ConcurrentMemoArena {
             {
                 return Err(MemoError::EntryLimitExceeded { limit_entries });
             }
-            match self.entries.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            let next = cur.checked_add(1).ok_or(MemoError::CapacityOverflow)?;
+            match self
+                .entries
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => return Ok(()),
                 Err(obs) => cur = obs,
             }
@@ -189,5 +188,44 @@ impl ConcurrentMemoArena {
             self.resizes.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod grow_cov_tests {
+    use super::*;
+    use crate::memo::{ArenaPolicy, MemoLimits};
+
+    #[test]
+    fn checked_add_overflow_paths_in_concurrent_grow() {
+        let arena = ConcurrentMemoArena::with_initial_capacity(
+            2,
+            MemoLimits::default(),
+            ArenaPolicy::default(),
+        );
+        assert_eq!(
+            arena.ensure_level_initialized(0).map(TableLevel::cap),
+            Ok(16)
+        );
+        assert_eq!(
+            arena.ensure_level_initialized(1).map(TableLevel::cap),
+            Ok(32)
+        );
+        assert!(arena.reserve_bytes_locked(0).is_ok());
+        assert!(arena.try_reserve_entry().is_ok());
+        arena.bytes_used.store(usize::MAX, Ordering::Release);
+        assert!(matches!(
+            arena.reserve_bytes_locked(1),
+            Err(MemoError::CapacityOverflow)
+        ));
+        arena.entries.store(usize::MAX, Ordering::Release);
+        assert!(matches!(
+            arena.try_reserve_entry(),
+            Err(MemoError::CapacityOverflow)
+        ));
+        assert!(matches!(
+            arena.ensure_level_initialized(99),
+            Err(MemoError::CapacityOverflow)
+        ));
     }
 }

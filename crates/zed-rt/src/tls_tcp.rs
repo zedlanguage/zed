@@ -338,3 +338,45 @@ fn configure_socket(
 
 #[cfg(test)]
 mod cov_tests;
+
+#[cfg(test)]
+mod stream_getter_cov_tests {
+    use super::*;
+    use crate::PortCaps;
+    use crate::port_net::{NetGrant, NetHost, PortRange};
+
+    #[test]
+    fn tls_tcp_stream_getters_and_close_notify_eof() {
+        let caps = PortCaps::deny_all()
+            .allow_net_listen(NetGrant::loopback_v4(PortRange::any()))
+            .allow_net_connect(NetGrant::loopback_v4(PortRange::any()));
+        let host = NetHost::new(caps);
+        if let Ok(listener) = TlsTcpListener::bind(&host, SocketAddr::from(([127, 0, 0, 1], 0)))
+            && let Ok(addr) = listener.local_addr()
+            && let Ok(c_sock) = host.connect(addr, None)
+            && let Ok((s_sock, s_peer)) = listener.accept_raw()
+        {
+            let client = TlsTcpStream {
+                sock: c_sock,
+                peer_addr: addr,
+                records: TlsRecordLayer::new([7u8; 32], [3u8; 12], [9u8; 32], [5u8; 12]),
+                verified_chain: None,
+                peer_sni: None,
+                closed: false,
+            };
+            let mut server = TlsTcpStream {
+                sock: s_sock,
+                peer_addr: s_peer,
+                records: TlsRecordLayer::new([9u8; 32], [5u8; 12], [7u8; 32], [3u8; 12]),
+                verified_chain: None,
+                peer_sni: None,
+                closed: false,
+            };
+            assert_eq!(client.peer_addr(), addr);
+            assert!(client.verified_chain().is_none());
+            assert_eq!((client.write_seq(), client.read_seq()), (0, 0));
+            assert!(client.close().is_ok());
+            assert!(matches!(server.recv_app_data(), Ok(None)));
+        }
+    }
+}

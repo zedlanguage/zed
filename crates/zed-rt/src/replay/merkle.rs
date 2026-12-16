@@ -484,8 +484,9 @@ impl ReplayMerkleChain {
 
 fn read_arr<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], ReplayMerkleError> {
     let mut out = [0u8; N];
-    let slice = bytes
-        .get(offset..offset + N)
+    let slice = offset
+        .checked_add(N)
+        .and_then(|end| bytes.get(offset..end))
         .ok_or(ReplayMerkleError::WireCorrupt {
             offset,
             detail: "buffer truncated",

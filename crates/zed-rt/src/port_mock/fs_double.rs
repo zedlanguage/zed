@@ -274,11 +274,26 @@ impl MockFs {
         bytes: &[u8],
     ) -> Result<(), PortError> {
         let norm = caps.check_write_path(path)?;
-        if matches!(self.nodes.get(&norm), Some(MockFsNode::Dir)) {
-            return Err(PortError::Io {
-                op: "fs.write",
-                detail: format!("#notAFile: `{norm}` is a directory"),
-            });
+        match self.nodes.get(&norm) {
+            Some(MockFsNode::Dir) => {
+                return Err(PortError::Io {
+                    op: "fs.write",
+                    detail: format!("#notAFile: `{norm}` is a directory"),
+                });
+            }
+            Some(MockFsNode::Symlink(_)) => {
+                return Err(PortError::PermissionDenied {
+                    capability: "fs.write",
+                    target: norm,
+                });
+            }
+            Some(MockFsNode::Other) => {
+                return Err(PortError::Io {
+                    op: "fs.write",
+                    detail: format!("#notAFile: `{norm}` is not a regular file"),
+                });
+            }
+            _ => {}
         }
         self.ensure_parents(&norm, "fs.write")
             .map_err(|err| PortError::Io {

@@ -370,3 +370,34 @@ pub(super) fn push_compound_heap_word(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod flat_hash_tests {
+    use super::hash_heap_word_dag;
+    use crate::{RtHeap, Word};
+
+    #[test]
+    fn flat_i64_and_f64_hash_parity() {
+        let mut heap = RtHeap::new();
+        let fi = heap.alloc_flat_i64(&[1, 2, 3], 3).ok();
+        let ff = heap.alloc_flat_f64(&[1.5, 2.5], 2).ok();
+        let ai = heap
+            .alloc_array_inner(&[Word::int(1), Word::int(2), Word::int(3)])
+            .ok();
+        assert!(fi.is_some() && ff.is_some() && ai.is_some());
+        if let (Some(fi), Some(ff), Some(ai)) = (fi, ff, ai) {
+            assert_eq!(
+                hash_heap_word_dag(&heap, fi).ok(),
+                hash_heap_word_dag(&heap, ai).ok()
+            );
+            assert_ne!(
+                hash_heap_word_dag(&heap, fi).ok(),
+                hash_heap_word_dag(&heap, ff).ok()
+            );
+            assert!(heap.dec_rc_inner(fi).is_ok());
+            assert!(heap.dec_rc_inner(ff).is_ok());
+            assert!(heap.dec_rc_inner(ai).is_ok());
+        }
+        assert_eq!(heap.live_objects(), 0);
+    }
+}
