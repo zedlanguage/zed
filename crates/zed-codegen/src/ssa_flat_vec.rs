@@ -282,7 +282,7 @@ pub(crate) fn emit_array_get_fast<M: Module>(
         crate::ssa_flat_mut_licm::guard_mut_flat_get(
             fl, cp, mh, idx_ok, idx_reg, out_repr, el, slow_blk,
         );
-        emit_flat_get_load(&mut fl.builder, cp, idx_reg, mh.obj_tag, out_repr)
+        emit_flat_get_load(&mut fl.builder, mh.pre_ptr, idx_reg, mh.obj_tag, out_repr)
     } else {
         emit_unhoisted_flat_get(
             fl,
@@ -480,12 +480,13 @@ pub(crate) fn emit_array_set_fast<M: Module>(
             guard_step(&mut fl.builder, in_b, slow_blk);
         }
     }
+    let base_p = mut_h.map_or(ap, |mh| mh.pre_ptr);
     let off = fl.builder.ins().ishl_imm_s(idx_reg, 3);
-    let ptr = fl.builder.ins().iadd(ap, off);
+    let ptr = fl.builder.ins().iadd(base_p, off);
     emit_flat_elem_store(&mut fl.builder, ptr, elem);
     fl.builder
         .ins()
-        .jump(merge_blk, &[BlockArg::Value(at), BlockArg::Value(ap)]);
+        .jump(merge_blk, &[BlockArg::Value(at), BlockArg::Value(base_p)]);
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);

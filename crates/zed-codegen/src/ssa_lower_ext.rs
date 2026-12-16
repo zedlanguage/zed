@@ -15,6 +15,7 @@ use crate::scalar_ret_lower as sr;
 use crate::ssa_entry::{
     FuncDebugInfo, FuncMeta, PrologueGuardMask, emit_stack_guard_prologue, finish_top_func_body,
 };
+use crate::ssa_flat_mut_licm::hoist_tail as ht;
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
 use crate::ssa_lower_frame::{
     FrameLowerIndex, FuncFrameSlots, declare_fueled_rest_workers, drop_frame_scope_slots,
@@ -24,6 +25,7 @@ use crate::ssa_lower_fuel::{
     ActiveFuelCtx, FuelLimits, FuelSccPlan, declare_fueled_workers, define_fuel_trampoline_sig,
     emit_fuel_return_check, emit_fuel_tail_jump_check, emit_fueled_self_apply,
     emit_post_external_direct_fuel_check, emit_theta_fuel_backedge, fueled_worker_sig,
+    ledger::FuelRcLedger,
 };
 use crate::ssa_restitute::compute_call_restitute_mask;
 use crate::tail_call::FuncTailPlan;
@@ -393,6 +395,7 @@ pub(crate) fn build_top_func_ir<M: Module>(
     }
     let borrowed_meta = mctx.ext.tail_borrow.borrowed_of(meta.zir_id).to_vec();
     mctx.ext.o15b.init_borrowed(mctx.zir, meta.body, mctx.rc);
+    ht(&mut builder, mctx, meta.body, &val_map, &tail_plan);
     let tail_loop = enter_tail_loop_header(
         &mut builder,
         mctx.zir,
@@ -406,11 +409,9 @@ pub(crate) fn build_top_func_ir<M: Module>(
         needs_stack_guard,
         &mut mctx.ext.active_frame_slots.flat_licm,
     )?;
-    mctx.ext
-        .active_frame_slots
-        .init_scope_slots(&mut builder, meta.body);
-    let rc_ledger =
-        crate::ssa_lower_fuel::ledger::FuelRcLedger::new(mctx.ext.active_fuel.is_some());
+    let slots = &mut mctx.ext.active_frame_slots;
+    slots.init_scope_slots(&mut builder, meta.body);
+    let rc_ledger = FuelRcLedger::new(mctx.ext.active_fuel.is_some());
     let fl = FuncLowerCtx {
         mctx,
         builder,

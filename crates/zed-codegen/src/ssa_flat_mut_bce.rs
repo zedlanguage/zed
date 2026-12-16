@@ -44,6 +44,15 @@ impl HoistedMutFlatTable {
         self.entries.insert(vid, hdr)
     }
 
+    pub(super) fn insert_bce(&mut self, idx: ValueId, pre_ptr: Value) {
+        self.bce.insert((idx, pre_ptr));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.bce.clear();
+    }
+
     pub(crate) fn restore(&mut self, undo: Vec<(ValueId, Option<HoistedMutFlat>)>) {
         for (vid, prev) in undo.into_iter().rev() {
             if let Some(h) = prev {
@@ -79,7 +88,7 @@ impl ThetaMutLicmState {
     }
 }
 
-fn const_int_of(zir: &ZirModule, vid: ValueId) -> Option<i64> {
+pub(super) fn const_int_of(zir: &ZirModule, vid: ValueId) -> Option<i64> {
     let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(vid).map(|v| v.origin) else {
         return None;
     };

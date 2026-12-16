@@ -243,6 +243,8 @@ fn exercise_direct_emitters<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, fx: &Fi
         pre_ptr: v_i64,
         len: v_i64,
         obj_tag: v_i64,
+        known_tag: None,
+        invariant_ok: None,
     };
     guard_mut_flat_set(
         fl,
@@ -434,6 +436,8 @@ fn run_four_file_guards<M: cranelift_module::Module>(
         pre_ptr: vi,
         len: vi,
         obj_tag: vi,
+        known_tag: None,
+        invariant_ok: None,
     };
     crate::ssa_flat_mut_licm::guard_mut_flat_get(
         fl,

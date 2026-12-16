@@ -1,6 +1,6 @@
-//! Preheader affine bounds-check elision for hoisted mutable flat vector loops.
+//! Preheader affine and self-tail symbolic bounds-check elision for hoisted mutable flat vector loops.
 //!
-//! Mirrors: crates/zed-codegen/src/ssa_flat_mut_bce.rs
+//! Mirrors: crates/zed-codegen/src/ssa_flat_mut_bce.rs, crates/zed-codegen/src/ssa_flat_mut_tail_bce.rs
 
 /// Affine index expression `coeff * iv + offset` checked against a hoisted array length (`AffineBceKey`).
 ///
@@ -11,6 +11,15 @@
 /// - [iv_limit]: Exclusive upper bound of the induction variable.
 /// - [arr_len]: Proven length of the hoisted flat array.
 struct AffineBceKey { coeff: int, offset: int, iv_start: int, iv_limit: int, arr_len: int }
+
+/// Self-tail preheader BCE check parameters (`SelfTailBceSpec`).
+///
+/// ## Fields
+/// - [init_idx]: Initial value of the loop-carried index parameter.
+/// - [bound]: Loop-invariant upper bound parameter (used for invariant-bound mode).
+/// - [arr_len]: Preheader-verified length of the hoisted mutable flat vector.
+/// - [all_sets_proven]: `true` when every `ArraySet` index is proven in-bounds with matching element tag.
+struct SelfTailBceSpec { init_idx: int, bound: int, arr_len: int, all_sets_proven: bool }
 
 /// Returns `true` when `coeff * iv + offset` stays strictly within `0..<arr_len` for all `iv` in
 /// `[iv_start, iv_limit)`.
@@ -27,3 +36,35 @@ affine_bce_in_bounds(k: AffineBceKey) -> bool = if k.iv_limit <= k.iv_start { tr
     lo >= 0 && hi < k.arr_len
   }
 };
+
+/// Returns `true` when the invariant-bound self-tail preheader check `0 <= init_idx < bound <= arr_len`
+/// holds.
+///
+/// ## Params
+/// - [s]: Candidate [SelfTailBceSpec].
+///
+/// ## Returns
+/// `true` iff invariant-bound self-tail BCE succeeds at loop entry.
+self_tail_bound_bce_ok(s: SelfTailBceSpec) -> bool = s.init_idx >= 0
+  && s.bound >= 0
+  && s.bound <= s.arr_len
+  && s.init_idx < s.bound;
+
+/// Returns `true` when the strictly-decreasing self-tail preheader check `0 <= init_idx < arr_len` holds.
+///
+/// ## Params
+/// - [s]: Candidate [SelfTailBceSpec].
+///
+/// ## Returns
+/// `true` iff strictly-decreasing self-tail BCE succeeds at loop entry.
+self_tail_decr_bce_ok(s: SelfTailBceSpec) -> bool = s.init_idx >= 0 && s.init_idx < s.arr_len;
+
+/// Returns `true` when pointer-invariant `invariant_ok` certification is sound for [s].
+///
+/// ## Params
+/// - [s]: Candidate [SelfTailBceSpec].
+/// - [pre_ok]: Result of the preheader uniqueness, flat-tag, and BCE checks.
+///
+/// ## Returns
+/// `true` iff every `ArraySet` stays in-place on the preheader pointer.
+can_certify_invariant_mut_ptr(s: SelfTailBceSpec, pre_ok: bool) -> bool = pre_ok && s.all_sets_proven;

@@ -160,16 +160,14 @@ fn covers_boxed_small_int_ops_and_gamma_fuse_rejections() {
 fn covers_mut_licm_helpers_cryptosafe_and_dispatch_analysis() {
     // 1. HoistedMutFlatTable::restore with Some(prev).
     let mut hm = HoistedMutFlatTable::default();
-    let h1 = HoistedMutFlat {
-        pre_ptr: ClifValue::from_u32(1),
-        len: ClifValue::from_u32(2),
-        obj_tag: ClifValue::from_u32(3),
+    let mk = |a, b, c| HoistedMutFlat {
+        pre_ptr: ClifValue::from_u32(a),
+        len: ClifValue::from_u32(b),
+        obj_tag: ClifValue::from_u32(c),
+        known_tag: None,
+        invariant_ok: None,
     };
-    let h2 = HoistedMutFlat {
-        pre_ptr: ClifValue::from_u32(4),
-        len: ClifValue::from_u32(5),
-        obj_tag: ClifValue::from_u32(6),
-    };
+    let (h1, h2) = (mk(1, 2, 3), mk(4, 5, 6));
     assert!(hm.insert(ValueId(1), h1).is_none());
     let prev = hm.insert(ValueId(1), h2);
     assert!(prev.is_some());
