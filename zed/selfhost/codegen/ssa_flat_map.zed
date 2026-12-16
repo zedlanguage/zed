@@ -1,5 +1,6 @@
-//! Inline SSA fast paths for `ObjTag::FlatMap` (`22`) `MapLen` and single-probe `MapGet` with exact canonical
-//! `Int`/`SmallString` hashing and inline RC retain.
+//! Inline SSA fast paths for `ObjTag::FlatMap` (`22`): `MapLen` and linear-probe `MapGet` (inline hit and
+//! `#notFound` miss), delegating the shared linear-probe loop, `MapContains`, and `MapSet` to
+//! `codegen.ssa_flat_map_probe`.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_flat_map.rs
 
@@ -19,11 +20,14 @@ import codegen.s3_core.clif_ir.{
   unbox_from_word_ir,
 };
 
-import codegen.ssa_small_inline.{extract_small_inline_byte, small_inline_cap};
+import codegen.ssa_flat_map_probe.{emit_flat_probe_loop};
 
 import rt.heap_tags.{obj_tag_flat_map};
 
-import rt.word_atoms.{tag_heap_ptr, tag_int, tag_small_str};
+import rt.word_atoms.{tag_atom, tag_heap_ptr, tag_int};
+
+/// Builtin `#notFound` atom payload ID (`1`).
+local ATOM_NOT_FOUND_ID = 1;
 
 /// Byte offset of `RcHeader::refcount` (`0`).
 flat_map_rc_off() -> int = 0;
@@ -42,6 +46,9 @@ flat_map_slots_off() -> int = 24;
 
 /// Size in bytes of one `FlatMapSlot` (`40`).
 flat_map_slot_size() -> int = 40;
+
+/// Byte offset of `FlatMapSlot::hash` (`0`).
+flat_map_slot_hash_off() -> int = 0;
 
 /// Byte offset of `FlatMapSlot::key.tag` (`8`).
 flat_map_slot_key_tag_off() -> int = 8;
@@ -95,16 +102,8 @@ emit_flat_map_len_fast(f: IrFunc, ctx_reg: int, atoms_reg: int, map_sv: SsaVal, 
   unbox_from_word_ir(f22, rt, rp, out_repr)
 }
 
-/// Emits inline `SmallString` FNV-1a hash loop for single-probe `FlatMap` lookup.
-local emit_small_str_hash_ir(f: IrFunc, kt: int, kp: int, len_r: int) -> (IrFunc, int) {
-  (f0, idx0) = ir_iconst(f, #i64, 0);
-  (f1, byte0) = extract_small_inline_byte(f0, kt, kp, idx0);
-  (f2, mixed) = ir_emit1(f1, "bxor", #i64, [byte0, len_r], 0, "");
-  ir_emit1(f2, "bor_imm", #i64, [mixed], 1, "")
-}
-
-/// Emits inline single-probe `ObjTag::FlatMap` `MapGet` for `Int` and `SmallString` keys with cold fallback
-/// to `zed_jit_pmap_get_owned` on collision, miss, or non-FlatMap.
+/// Emits inline linear-probe `ObjTag::FlatMap` `MapGet` for `Int` and `SmallString` keys with inline hit and
+/// `#notFound` miss paths and cold fallback to `zed_jit_pmap_get_owned`.
 emit_flat_map_get_fast(
   f: IrFunc,
   ctx_reg: int,
@@ -117,59 +116,26 @@ emit_flat_map_get_fast(
   (mt, mp) = mw;
   (f1, kw) = box_to_word_ir(f0, key_sv);
   (kt, kp) = kw;
-  (f2, hdr_blk) = ir_create_block(f1);
-  (f3, probe_blk) = ir_create_block(f2);
-  (f4, hit_blk) = ir_create_block(f3);
-  (f5, slow_blk) = ir_create_block(f4);
-  (f6, merge_blk) = ir_create_block(f5);
-  (f7, rt) = ir_append_block_param(f6, merge_blk, #i64);
-  (f8, rp) = ir_append_block_param(f7, merge_blk, #i64);
+  (f2, slow_blk) = ir_create_block(f1);
+  (f3, merge_blk) = ir_create_block(f2);
+  (f4, rt) = ir_append_block_param(f3, merge_blk, #i64);
+  (f5, rp) = ir_append_block_param(f4, merge_blk, #i64);
 
-  (f9, is_heap) = ir_emit1(f8, "icmp_imm", #i8, [mt], tag_heap_ptr(), "eq");
-  (f10, non_null) = ir_emit1(f9, "icmp_imm", #i8, [mp], 0, "ne");
-  (f11, hp_ok) = ir_emit1(f10, "band", #i8, [is_heap, non_null], 0, "");
-  f12 = ir_emit0(f11, "brif", #i8, [hp_ok], hdr_blk, "slow");
+  (f6, pr) = emit_flat_probe_loop(f5, mt, mp, kt, kp);
 
-  f13 = ir_seal_block(ir_switch_to_block(f12, hdr_blk), hdr_blk);
-  (f14, obj_tag) = ir_emit1(f13, "uload8", #i64, [mp], flat_map_tag_off(), "");
-  (f15, is_flat) = ir_emit1(f14, "icmp_imm", #i8, [obj_tag], obj_tag_flat_map(), "eq");
-  (f16, cap_r) = ir_emit1(f15, "uload32", #i64, [mp], flat_map_cap_off(), "");
-  (f17, cap_nz) = ir_emit1(f16, "icmp_imm", #i8, [cap_r], 0, "ne");
-  (f18, kind) = ir_emit1(f17, "band_imm", #i64, [kt], 255, "");
-  (f19, is_int) = ir_emit1(f18, "icmp_imm", #i8, [kt], tag_int(), "eq");
-  (f20, is_sstr) = ir_emit1(f19, "icmp_imm", #i8, [kind], tag_small_str(), "eq");
-  (f21, key_ok) = ir_emit1(f20, "bor", #i8, [is_int, is_sstr], 0, "");
-  (f22, hdr_ok0) = ir_emit1(f21, "band", #i8, [is_flat, cap_nz], 0, "");
-  (f23, hdr_ok) = ir_emit1(f22, "band", #i8, [hdr_ok0, key_ok], 0, "");
-  f24 = ir_emit0(f23, "brif", #i8, [hdr_ok], probe_blk, "slow");
+  f7 = ir_seal_block(ir_switch_to_block(f6, pr.hit_blk), pr.hit_blk);
+  (f8, vt) = ir_emit1(f7, "load", #i64, [pr.hit_ptr], flat_map_slot_val_tag_off(), "");
+  (f9, vp) = ir_emit1(f8, "load", #i64, [pr.hit_ptr], flat_map_slot_val_pay_off(), "");
+  f10 = ir_emit0(f9, "jump", #i64, [vt, vp], merge_blk, "");
 
-  f25 = ir_seal_block(ir_switch_to_block(f24, probe_blk), probe_blk);
-  (f26, sh_len) = ir_emit1(f25, "ushr_imm", #i64, [kt], 8, "");
-  (f27, slen) = ir_emit1(f26, "band_imm", #i64, [sh_len], 255, "");
-  (f28, s_hash) = emit_small_str_hash_ir(f27, kt, kp, slen);
-  (f29, hash_r) = ir_emit1(f28, "select", #i64, [is_int, kp, s_hash], 0, "");
-  (f30, mask) = ir_emit1(f29, "iadd_imm", #i64, [cap_r], -1, "");
-  (f31, idx_r) = ir_emit1(f30, "band", #i64, [hash_r, mask], 0, "");
-  (f32, slot_off) = ir_emit1(f31, "imul_imm", #i64, [idx_r], flat_map_slot_size(), "");
-  (f33, base_slots) = ir_emit1(f32, "iadd_imm", #i64, [mp], flat_map_slots_off(), "");
-  (f34, slot_ptr) = ir_emit1(f33, "iadd", #i64, [base_slots, slot_off], 0, "");
-  (f35, s_kt) = ir_emit1(f34, "load", #i64, [slot_ptr], flat_map_slot_key_tag_off(), "");
-  (f36, s_kp) = ir_emit1(f35, "load", #i64, [slot_ptr], flat_map_slot_key_pay_off(), "");
-  (f37, eq_t) = ir_emit1(f36, "icmp", #i8, [s_kt, kt], 0, "eq");
-  (f38, eq_p) = ir_emit1(f37, "icmp", #i8, [s_kp, kp], 0, "eq");
-  (f39, len_ok) = ir_emit1(f38, "icmp_imm", #i8, [slen], small_inline_cap(), "ule");
-  (f40, hit0) = ir_emit1(f39, "band", #i8, [eq_t, eq_p], 0, "");
-  (f41, hit) = ir_emit1(f40, "band", #i8, [hit0, len_ok], 0, "");
-  f42 = ir_emit0(f41, "brif", #i8, [hit], hit_blk, "slow");
+  f11 = ir_seal_block(ir_switch_to_block(f10, pr.empty_blk), pr.empty_blk);
+  (f12, nf_t) = ir_iconst(f11, #i64, tag_atom());
+  (f13, nf_p) = ir_iconst(f12, #i64, ATOM_NOT_FOUND_ID);
+  f14 = ir_emit0(f13, "jump", #i64, [nf_t, nf_p], merge_blk, "");
 
-  f43 = ir_seal_block(ir_switch_to_block(f42, hit_blk), hit_blk);
-  (f44, vt) = ir_emit1(f43, "load", #i64, [slot_ptr], flat_map_slot_val_tag_off(), "");
-  (f45, vp) = ir_emit1(f44, "load", #i64, [slot_ptr], flat_map_slot_val_pay_off(), "");
-  f46 = ir_emit0(f45, "jump", #i64, [vt, vp], merge_blk, "");
-
-  f47 = ir_seal_block(ir_switch_to_block(f46, slow_blk), slow_blk);
-  (f48, rs) = ir_emit_inst(
-    f47,
+  f15 = ir_seal_block(ir_switch_to_block(f14, slow_blk), slow_blk);
+  (f16, rs) = ir_emit_inst(
+    f15,
     "call",
     #i64,
     [ctx_reg, atoms_reg, mt, mp, kt, kp],
@@ -179,8 +145,8 @@ emit_flat_map_get_fast(
   );
   st = rs[0] else #outOfBounds -> 0;
   sp = rs[1] else #outOfBounds -> 0;
-  f49 = ir_emit0(f48, "jump", #i64, [st, sp], merge_blk, "");
+  f17 = ir_emit0(f16, "jump", #i64, [st, sp], merge_blk, "");
 
-  f50 = ir_seal_block(ir_switch_to_block(f49, merge_blk), merge_blk);
-  unbox_from_word_ir(f50, rt, rp, out_repr)
+  f18 = ir_seal_block(ir_switch_to_block(f17, merge_blk), merge_blk);
+  unbox_from_word_ir(f18, rt, rp, out_repr)
 }

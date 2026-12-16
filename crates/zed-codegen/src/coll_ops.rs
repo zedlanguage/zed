@@ -14,7 +14,10 @@ use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, make_sig, unbox_from_word};
 use crate::closure_gen::pack_words_to_slot;
 use crate::match_gen::interval_set::{emit_interval_set_pack, emit_test_interval_set_ssa};
-use crate::ssa_flat_map::{emit_flat_map_get_fast, emit_flat_map_len_fast, emit_flat_map_set_fast};
+use crate::ssa_flat_map::{
+    emit_flat_map_contains_fast, emit_flat_map_get_fast, emit_flat_map_len_fast,
+    emit_flat_map_set_fast,
+};
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_restitute::{
     emit_array_push_fast, emit_array_set_fast, try_emit_pvec_pop_restitute,
@@ -295,7 +298,8 @@ pub(crate) fn try_emit_r3_coll_prim<M: Module>(
         PrimOp::SetLen => emit_w1(fl, fl.mctx.rt.len, inputs, out_repr),
         PrimOp::BytesLen => crate::ssa_bytes_fast::emit_bytes_len_fast(fl, inputs, out_repr),
         PrimOp::RangeLen => emit_w1_flag(fl, c.pmap_extract, inputs, 2, out_repr),
-        PrimOp::MapContains | PrimOp::SetContains => emit_w2(fl, c.pmap_contains, inputs, out_repr),
+        PrimOp::MapContains => emit_flat_map_contains_fast(fl, inputs, c.pmap_contains, out_repr),
+        PrimOp::SetContains => emit_w2(fl, c.pmap_contains, inputs, out_repr),
         PrimOp::MapKeys => emit_w1_flag(fl, c.pmap_extract, inputs, 0, out_repr),
         PrimOp::MapValues => emit_w1_flag(fl, c.pmap_extract, inputs, 1, out_repr),
         PrimOp::SetMake

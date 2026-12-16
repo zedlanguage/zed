@@ -1,9 +1,10 @@
 //! Inline Cranelift SSA fast paths for open-addressed [`ObjTag::FlatMap`] (`tag = 22`):
 //! 1. `MapLen`: inline `tag == tag::HEAP_PTR` + `ObjTag::FlatMap` guard + `RcHeader::len` load.
-//! 2. `MapGet`: inline single-probe open-addressed lookup for `Int` and `SmallString` keys
+//! 2. `MapGet`: inline open-addressed linear probe loop for `Int` and `SmallString` keys
 //!    with exact canonical hash parity (`zed_rt::map_fast`), inline non-atomic RC retain for
-//!    heap values, and cold fallback to `zed_jit_pmap_get_owned` on collision, miss, or
-//!    non-`FlatMap` values.
+//!    heap values, inline `#notFound` miss return, and cold fallback to `zed_jit_pmap_get_owned`.
+//! 3. `MapContains` & `MapSet` (in `ssa_flat_map_probe.rs`): inline multi-probe membership,
+//!    in-place scalar update at any probe distance, and empty-home-slot scalar insert.
 
 #![forbid(unsafe_code)]
 
@@ -26,12 +27,17 @@ use crate::ssa_flat_vec::{
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_small_inline::extract_small_inline_byte;
 
-const SLOT_SIZE_I64: i64 = FLAT_MAP_SLOT_SIZE as i64;
-const SLOT_HASH_OFF: i32 = FLAT_MAP_SLOT_HASH_OFF as i32;
-const SLOT_KEY_TAG_OFF: i32 = FLAT_MAP_SLOT_KEY_OFF as i32;
-const SLOT_KEY_PAY_OFF: i32 = (FLAT_MAP_SLOT_KEY_OFF + 8) as i32;
-const SLOT_VAL_TAG_OFF: i32 = FLAT_MAP_SLOT_VAL_OFF as i32;
-const SLOT_VAL_PAY_OFF: i32 = (FLAT_MAP_SLOT_VAL_OFF + 8) as i32;
+#[path = "ssa_flat_map_probe.rs"]
+mod probe;
+
+pub(crate) use probe::{emit_flat_map_contains_fast, emit_flat_map_set_fast};
+
+pub(super) const SLOT_SIZE_I64: i64 = FLAT_MAP_SLOT_SIZE as i64;
+pub(super) const SLOT_HASH_OFF: i32 = FLAT_MAP_SLOT_HASH_OFF as i32;
+pub(super) const SLOT_KEY_TAG_OFF: i32 = FLAT_MAP_SLOT_KEY_OFF as i32;
+pub(super) const SLOT_KEY_PAY_OFF: i32 = (FLAT_MAP_SLOT_KEY_OFF + 8) as i32;
+pub(super) const SLOT_VAL_TAG_OFF: i32 = FLAT_MAP_SLOT_VAL_OFF as i32;
+pub(super) const SLOT_VAL_PAY_OFF: i32 = (FLAT_MAP_SLOT_VAL_OFF + 8) as i32;
 
 const fn const_mix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(FLAT_MAP_MIX1);
@@ -130,7 +136,7 @@ fn emit_hash_small_str_key(b: &mut FunctionBuilder<'_>, kt: Value, kp: Value, le
     emit_mix64(b, final_x)
 }
 
-fn call_map_rt_word<M: Module>(
+pub(super) fn call_map_rt_word<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     sym: ClifFuncId,
     rest: &[Value],
@@ -294,9 +300,24 @@ fn emit_key_hash_dispatch(
     b.block_params(hash_blk)[0]
 }
 
-/// Emits an inline single-probe [`ObjTag::FlatMap`] `MapGet` fast path for `Int`
-/// and `SmallString` keys, falling back cleanly to cold `zed_jit_pmap_get_owned`
-/// on non-`FlatMap`, empty map, hash collision, miss (`#notFound`), or other key types.
+pub(super) fn emit_key_hash(
+    b: &mut FunctionBuilder<'_>,
+    key_v: SsaVal,
+    kt: Value,
+    kp: Value,
+    slow_blk: Block,
+) -> Value {
+    if matches!(key_v, SsaVal::I64(_)) {
+        emit_hash_i64_key(b, kp)
+    } else {
+        emit_key_hash_dispatch(b, kt, kp, slow_blk)
+    }
+}
+
+/// Emits an inline open-addressed linear-probe [`ObjTag::FlatMap`] `MapGet` fast path
+/// for `Int` and `SmallString` keys, handling both hits (at any probe distance) and
+/// misses (`#notFound`) completely inline, with cold fallback to `zed_jit_pmap_get_owned`
+/// on non-`FlatMap`, empty table, or non-inline key types.
 pub(crate) fn emit_flat_map_get_fast<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     inputs: &[ValueId],
@@ -317,40 +338,36 @@ pub(crate) fn emit_flat_map_get_fast<M: Module>(
     fl.builder.set_cold_block(slow_blk);
     fl.builder.append_block_param(merge_blk, types::I64);
     fl.builder.append_block_param(merge_blk, types::I64);
-
-    let is_heap = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, mt, tag::HEAP_PTR as i64);
-    guard_step(&mut fl.builder, is_heap, slow_blk);
-    let non_null = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, mp, 0);
-    guard_step(&mut fl.builder, non_null, slow_blk);
     let mf = MachMemFlags::trusted();
-    let obj_tag = fl.builder.ins().uload8(types::I64, mf, mp, FLAT_TAG_OFF);
-    let is_flat = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, obj_tag, ObjTag::FlatMap as i64);
-    guard_step(&mut fl.builder, is_flat, slow_blk);
-    let cap = fl.builder.ins().uload32(mf, mp, FLAT_CAP_OFF);
-    let has_cap = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, cap, 0);
-    guard_step(&mut fl.builder, has_cap, slow_blk);
 
-    let hash = if matches!(key_v, SsaVal::I64(_)) {
-        emit_hash_i64_key(&mut fl.builder, kp)
-    } else {
-        emit_key_hash_dispatch(&mut fl.builder, kt, kp, slow_blk)
-    };
-    let slot_ptr = probe_flat_map_slot(&mut fl.builder, mf, mp, cap, hash, (kt, kp), slow_blk);
+    let cap = probe::guard_flat_map_header(&mut fl.builder, mf, mt, mp, slow_blk);
+    let hash = emit_key_hash(&mut fl.builder, key_v, kt, kp, slow_blk);
+    let pr =
+        probe::emit_probe_flat_map_loop(&mut fl.builder, mf, mp, cap, hash, (kt, kp), slow_blk);
+
+    fl.builder.switch_to_block(pr.hit_blk);
+    fl.builder.seal_block(pr.hit_blk);
+    let hit_ptr = fl.builder.block_params(pr.hit_blk)[0];
     let vt = fl
         .builder
         .ins()
-        .load(types::I64, mf, slot_ptr, SLOT_VAL_TAG_OFF);
+        .load(types::I64, mf, hit_ptr, SLOT_VAL_TAG_OFF);
     let vp = fl
         .builder
         .ins()
-        .load(types::I64, mf, slot_ptr, SLOT_VAL_PAY_OFF);
+        .load(types::I64, mf, hit_ptr, SLOT_VAL_PAY_OFF);
     emit_retain_val_and_jump(fl, mf, vt, vp, merge_blk);
+
+    fl.builder.switch_to_block(pr.empty_blk);
+    fl.builder.seal_block(pr.empty_blk);
+    let nf_t = fl.builder.ins().iconst(types::I64, tag::ATOM as i64);
+    let nf_p = fl
+        .builder
+        .ins()
+        .iconst(types::I64, i64::from(fl.mctx.atoms.not_found));
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(nf_t), BlockArg::Value(nf_p)]);
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
@@ -364,111 +381,6 @@ pub(crate) fn emit_flat_map_get_fast<M: Module>(
     let ps = fl.builder.block_params(merge_blk);
     let (rt, rp) = (ps[0], ps[1]);
     unbox_from_word(&mut fl.builder, out_repr, rt, rp)
-}
-
-fn probe_flat_map_slot(
-    b: &mut FunctionBuilder<'_>,
-    mf: MachMemFlags,
-    mp: Value,
-    cap: Value,
-    hash: Value,
-    (kt, kp): (Value, Value),
-    slow_blk: Block,
-) -> Value {
-    let mask = b.ins().iadd_imm_s(cap, -1);
-    let slot_idx = b.ins().band(hash, mask);
-    let slot_off = b.ins().imul_imm_u(slot_idx, SLOT_SIZE_I64);
-    let slots_base = b.ins().iadd_imm_s(mp, i64::from(FLAT_DATA_OFF));
-    let slot_ptr = b.ins().iadd(slots_base, slot_off);
-    let s_hash = b.ins().load(types::I64, mf, slot_ptr, SLOT_HASH_OFF);
-    let h_eq = b.ins().icmp(IntCC::Equal, s_hash, hash);
-    guard_step(b, h_eq, slow_blk);
-    let s_kt = b.ins().load(types::I64, mf, slot_ptr, SLOT_KEY_TAG_OFF);
-    let kt_eq = b.ins().icmp(IntCC::Equal, s_kt, kt);
-    guard_step(b, kt_eq, slow_blk);
-    let s_kp = b.ins().load(types::I64, mf, slot_ptr, SLOT_KEY_PAY_OFF);
-    let kp_eq = b.ins().icmp(IntCC::Equal, s_kp, kp);
-    guard_step(b, kp_eq, slow_blk);
-    slot_ptr
-}
-
-/// Inline `MapSet` in-place update fast path for uniquely-owned (`rc == 1`)
-/// [`ObjTag::FlatMap`] with `Int`/`SmallString` key and non-heap old/new values,
-/// falling back coldly to `zed_jit_pmap_set_owned` on miss, collision, `rc > 1`, or heap values.
-pub(crate) fn emit_flat_map_set_fast<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    inputs: &[ValueId],
-    slow_sym: ClifFuncId,
-    out_repr: ValRepr,
-) -> SsaVal {
-    let map_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
-    let key_val = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
-    let val_val = inputs.get(2).map_or(SsaVal::Unit, |&v| fl.val(v));
-    let (mt, mp) = box_to_word(&mut fl.builder, map_val);
-    let (kt, kp) = box_to_word(&mut fl.builder, key_val);
-    let (vt, vp) = box_to_word(&mut fl.builder, val_val);
-    if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
-        let (rt, rp) = call_map_rt_word(fl, slow_sym, &[mt, mp, kt, kp, vt, vp]);
-        return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
-    }
-    let b = &mut fl.builder;
-    let slow_blk = b.create_block();
-    let merge_blk = b.create_block();
-    b.set_cold_block(slow_blk);
-    b.append_block_param(merge_blk, types::I64);
-    b.append_block_param(merge_blk, types::I64);
-    let mf = MachMemFlags::trusted();
-
-    let val_scalar = b
-        .ins()
-        .icmp_imm_s(IntCC::NotEqual, vt, tag::HEAP_PTR as i64);
-    guard_step(b, val_scalar, slow_blk);
-    let is_heap = b.ins().icmp_imm_s(IntCC::Equal, mt, tag::HEAP_PTR as i64);
-    guard_step(b, is_heap, slow_blk);
-    let non_null = b.ins().icmp_imm_s(IntCC::NotEqual, mp, 0);
-    guard_step(b, non_null, slow_blk);
-    let obj_tag = b.ins().uload8(types::I64, mf, mp, FLAT_TAG_OFF);
-    let is_flat = b
-        .ins()
-        .icmp_imm_s(IntCC::Equal, obj_tag, ObjTag::FlatMap as i64);
-    guard_step(b, is_flat, slow_blk);
-    let rc_val = b.ins().load(types::I64, mf, mp, FLAT_RC_OFF);
-    let is_uniq = b.ins().icmp_imm_s(IntCC::Equal, rc_val, 1);
-    guard_step(b, is_uniq, slow_blk);
-    let cap = b.ins().uload32(mf, mp, FLAT_CAP_OFF);
-    let has_cap = b.ins().icmp_imm_s(IntCC::NotEqual, cap, 0);
-    guard_step(b, has_cap, slow_blk);
-
-    let hash = if matches!(key_val, SsaVal::I64(_)) {
-        emit_hash_i64_key(b, kp)
-    } else {
-        emit_key_hash_dispatch(b, kt, kp, slow_blk)
-    };
-    let slot_ptr = probe_flat_map_slot(b, mf, mp, cap, hash, (kt, kp), slow_blk);
-    let old_vt = b.ins().load(types::I64, mf, slot_ptr, SLOT_VAL_TAG_OFF);
-    let old_scalar = b
-        .ins()
-        .icmp_imm_s(IntCC::NotEqual, old_vt, tag::HEAP_PTR as i64);
-    guard_step(b, old_scalar, slow_blk);
-    b.ins().store(mf, vt, slot_ptr, SLOT_VAL_TAG_OFF);
-    b.ins().store(mf, vp, slot_ptr, SLOT_VAL_PAY_OFF);
-    b.ins()
-        .jump(merge_blk, &[BlockArg::Value(mt), BlockArg::Value(mp)]);
-
-    b.switch_to_block(slow_blk);
-    b.seal_block(slow_blk);
-    let (st, sp) = call_map_rt_word(fl, slow_sym, &[mt, mp, kt, kp, vt, vp]);
-    fl.builder
-        .ins()
-        .jump(merge_blk, &[BlockArg::Value(st), BlockArg::Value(sp)]);
-
-    fl.builder.switch_to_block(merge_blk);
-    fl.builder.seal_block(merge_blk);
-    let (p0, p1) = {
-        let ps = fl.builder.block_params(merge_blk);
-        (ps[0], ps[1])
-    };
-    unbox_from_word(&mut fl.builder, out_repr, p0, p1)
 }
 
 #[cfg(test)]
