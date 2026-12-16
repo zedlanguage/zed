@@ -158,6 +158,51 @@ fn verify_else_handle(
     Ok(())
 }
 
+fn par_branches(bk: NodeKind, ak: NodeKind) -> Option<(zed_zir::IdSpan, zed_zir::IdSpan)> {
+    use NodeKind::{DagSchedule as Ds, ParBool as Pb, ParFork as Pf};
+    match (bk, ak) {
+        (
+            Pb {
+                op: bo,
+                full_scan: bf,
+                branches: bb,
+            },
+            Pb {
+                op: ao,
+                full_scan: af,
+                branches: ab,
+            },
+        ) if bo == ao && bf == af => Some((bb, ab)),
+        (
+            Pf {
+                join_mode: bj,
+                fork_mode: bf,
+                spec_arm_mask: bm,
+                branches: bb,
+            },
+            Pf {
+                join_mode: aj,
+                fork_mode: af,
+                spec_arm_mask: am,
+                branches: ab,
+            },
+        ) if bj == aj && bf == af && bm == am => Some((bb, ab)),
+        (
+            Ds {
+                fork_mode: bf,
+                chunks: bc,
+                schedule_idx: bs,
+            },
+            Ds {
+                fork_mode: af,
+                chunks: ac,
+                schedule_idx: as_,
+            },
+        ) if bf == af && bs == as_ => Some((bc, ac)),
+        _ => None,
+    }
+}
+
 fn verify_node_kind(
     before: &ZirModule,
     after: &ZirModule,
@@ -166,11 +211,8 @@ fn verify_node_kind(
     stack: &mut Vec<(RegionId, RegionId)>,
 ) -> Result<(), ContifySccCheckError> {
     match (bk, ak) {
-        (NodeKind::Const(bc), NodeKind::Const(ac)) => {
-            if before.const_val(bc) != after.const_val(ac) {
-                return Err(mismatch());
-            }
-        }
+        (NodeKind::Const(bc), NodeKind::Const(ac))
+            if before.const_val(bc) == after.const_val(ac) => {}
         (NodeKind::Theta { body: bb }, NodeKind::Theta { body: ab }) => stack.push((bb, ab)),
         (NodeKind::Gamma { branches: bb }, NodeKind::Gamma { branches: ab }) => {
             push_region_slice_pairs(before.gamma_branches(bb), after.gamma_branches(ab), stack)?;
@@ -187,49 +229,9 @@ fn verify_node_kind(
                 result_count: ar,
             },
         ) if bp == ap && br == ar => stack.push((bb, ab)),
-        (
-            NodeKind::ParBool {
-                op: bo,
-                full_scan: bf,
-                branches: bb,
-            },
-            NodeKind::ParBool {
-                op: ao,
-                full_scan: af,
-                branches: ab,
-            },
-        ) if bo == ao && bf == af => {
+        (NodeKind::ParBool { .. } | NodeKind::ParFork { .. } | NodeKind::DagSchedule { .. }, _) => {
+            let (bb, ab) = par_branches(bk, ak).ok_or_else(mismatch)?;
             push_region_slice_pairs(before.gamma_branches(bb), after.gamma_branches(ab), stack)?;
-        }
-        (
-            NodeKind::ParFork {
-                join_mode: bj,
-                fork_mode: bf,
-                spec_arm_mask: bm,
-                branches: bb,
-            },
-            NodeKind::ParFork {
-                join_mode: aj,
-                fork_mode: af,
-                spec_arm_mask: am,
-                branches: ab,
-            },
-        ) if bj == aj && bf == af && bm == am => {
-            push_region_slice_pairs(before.gamma_branches(bb), after.gamma_branches(ab), stack)?;
-        }
-        (
-            NodeKind::DagSchedule {
-                fork_mode: bf,
-                chunks: bc,
-                schedule_idx: bs,
-            },
-            NodeKind::DagSchedule {
-                fork_mode: af,
-                chunks: ac,
-                schedule_idx: as_,
-            },
-        ) if bf == af && bs == as_ => {
-            push_region_slice_pairs(before.gamma_branches(bc), after.gamma_branches(ac), stack)?;
         }
         (
             NodeKind::ElseHandle {

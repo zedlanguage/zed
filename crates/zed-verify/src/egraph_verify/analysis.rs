@@ -274,6 +274,29 @@ fn node_totality(
     }
 }
 
+fn initial_float_flags(node: &CertNode, node_sort: CertSort) -> (bool, bool) {
+    let flt = node_sort.is_float()
+        || matches!(
+            node,
+            CertNode::ConstF64(_)
+                | CertNode::ConstF32(_)
+                | CertNode::Unary(
+                    CertUnaryOp::Exp | CertUnaryOp::Log | CertUnaryOp::Sin | CertUnaryOp::Cos,
+                    _,
+                )
+        )
+        || matches!(node, CertNode::Op { tag, .. } if is_ieee_op_tag(*tag));
+    let nonfin = match node {
+        CertNode::ConstF64(f) => !f.is_finite(),
+        CertNode::ConstF32(f) => !f.is_finite(),
+        CertNode::Var(_) => node_sort.is_float(),
+        CertNode::Unary(CertUnaryOp::Exp | CertUnaryOp::Log, _) => true,
+        CertNode::Op { .. } => flt,
+        _ => false,
+    };
+    (flt, nonfin)
+}
+
 fn derive_term_facts(
     cert: &EGraphCert,
     secret_var_set: &FastHashSet<u32>,
@@ -300,25 +323,7 @@ fn derive_term_facts(
             secret[idx]
         };
         let mut c_tot = TotalityFact::Total;
-        let mut c_flt = sort[idx].is_float()
-            || matches!(
-                node,
-                CertNode::ConstF64(_)
-                    | CertNode::ConstF32(_)
-                    | CertNode::Unary(
-                        CertUnaryOp::Exp | CertUnaryOp::Log | CertUnaryOp::Sin | CertUnaryOp::Cos,
-                        _,
-                    )
-            )
-            || matches!(node, CertNode::Op { tag, .. } if is_ieee_op_tag(*tag));
-        let mut c_nonfin = match node {
-            CertNode::ConstF64(f) => !f.is_finite(),
-            CertNode::ConstF32(f) => !f.is_finite(),
-            CertNode::Var(_) => sort[idx].is_float(),
-            CertNode::Unary(CertUnaryOp::Exp | CertUnaryOp::Log, _) => true,
-            CertNode::Op { .. } => c_flt,
-            _ => false,
-        };
+        let (mut c_flt, mut c_nonfin) = initial_float_flags(node, sort[idx]);
         let mut c_wipe = matches!(node, CertNode::Unary(CertUnaryOp::Wipe, _));
 
         node.for_each_child(|c| {

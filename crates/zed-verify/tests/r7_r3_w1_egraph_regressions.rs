@@ -818,13 +818,7 @@ fn trace_bind_rejects_module_metadata_mutation() -> TestRes {
     am_tier
         .cpu_tiers
         .push(CpuTierSpec::baseline(TargetArch::X86_64));
-    let mut am_var = bm.clone();
-    am_var.tier_variants.push(TierVariantEntry {
-        base_func: FuncId(1),
-        tier_idx: 0,
-        variant_func: FuncId(0),
-    });
-    for am in [am_cs, am_intr, am_tier, am_var] {
+    for am in [am_cs, am_intr, am_tier.clone()] {
         let at = TraceOrderCert::new(alpha_hash_module(&am, &interner)?, vec![], vec![], vec![]);
         let cert = base_cert
             .clone()
@@ -834,6 +828,31 @@ fn trace_bind_rejects_module_metadata_mutation() -> TestRes {
             Err(EGraphVerifyError::ModuleBindingMismatch { .. })
         ));
     }
+    let bt_tier = TraceOrderCert::new(
+        alpha_hash_module(&am_tier, &interner)?,
+        vec![],
+        vec![],
+        vec![],
+    );
+    let mut am_var = am_tier.clone();
+    am_var.tier_variants.push(TierVariantEntry {
+        base_func: FuncId(1),
+        tier_idx: 0,
+        variant_func: FuncId(0),
+    });
+    let at_var = TraceOrderCert::new(
+        alpha_hash_module(&am_var, &interner)?,
+        vec![],
+        vec![],
+        vec![],
+    );
+    let cert_var = base_cert.with_trace_preservation(Some(make_witness(&bt_tier, bp, &at_var, bp)));
+    assert!(matches!(
+        verify_egraph_cert_with_trace_order(
+            &cert_var, &strict, &am_tier, &bt_tier, &am_var, &at_var, &interner
+        ),
+        Err(EGraphVerifyError::ModuleBindingMismatch { .. })
+    ));
     Ok(())
 }
 

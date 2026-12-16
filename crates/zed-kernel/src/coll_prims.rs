@@ -28,47 +28,46 @@ impl EvalSession<'_, '_> {
         prim: Prim,
         args: Vec<Value>,
     ) -> Result<EvalOutcome, EvalBreak> {
-        let pure_res = match prim {
-            Prim::MapMake => {
-                return self
-                    .eval_coll_make(true, prim, args)
-                    .map(EvalOutcome::Value);
-            }
-            Prim::SetMake => {
-                return self
-                    .eval_coll_make(false, prim, args)
-                    .map(EvalOutcome::Value);
-            }
+        let val = match prim {
+            Prim::MapMake => self.eval_coll_make(true, prim, args)?,
+            Prim::SetMake => self.eval_coll_make(false, prim, args)?,
             Prim::MapInverse | Prim::MapImage | Prim::Classes(_) | Prim::ArrayToFamily => {
-                return self.eval_remap_prim(prim, args).map(EvalOutcome::Value);
+                self.eval_remap_prim(prim, args)?
             }
             Prim::KeypathShow
             | Prim::KeypathOrigin
             | Prim::KeypathOriginShow
             | Prim::KeypathShard
-            | Prim::KeypathEntries => {
-                return self.eval_keypath_prim(prim, args).map(EvalOutcome::Value);
-            }
+            | Prim::KeypathEntries => self.eval_keypath_prim(prim, args)?,
             Prim::ArrayLen
             | Prim::ArrayPush
             | Prim::ArrayPop
             | Prim::ArraySet
             | Prim::ArraySlice
-            | Prim::ArrayConcat => eval_array_prim(&mut self.families, prim, args, self.atoms),
+            | Prim::ArrayConcat => eval_array_prim(&mut self.families, prim, args, self.atoms)?,
             Prim::BytesMake
             | Prim::BytesLen
             | Prim::BytesGet
             | Prim::BytesSlice
-            | Prim::BytesConcat => eval_bytes_prim(&mut self.families, prim, args, self.atoms),
-            Prim::CodecApply => self.eval_codec_apply_prim(args)?,
-            Prim::DbspApply => self.eval_dbsp_apply_prim(args)?,
-            Prim::RtCompile => self.eval_rt_compile_prim(args),
+            | Prim::BytesConcat => eval_bytes_prim(&mut self.families, prim, args, self.atoms)?,
+            Prim::CodecApply => self.eval_codec_apply_prim(args)??,
+            Prim::DbspApply => self.eval_dbsp_apply_prim(args)??,
+            Prim::RtCompile => self.eval_rt_compile_prim(args)?,
             Prim::GrammarParse | Prim::GrammarSerialize | Prim::GrammarParseRecover => {
-                return self.eval_grammar_prim(prim, args).map(EvalOutcome::Value);
+                self.eval_grammar_prim(prim, args)?
             }
-            Prim::StoreOp => {
-                return self.eval_store_prim(args).map(EvalOutcome::Value);
-            }
+            Prim::StoreOp => self.eval_store_prim(args)?,
+            _ => self.eval_scalar_or_map_prim(prim, args)?,
+        };
+        Ok(EvalOutcome::Value(val))
+    }
+
+    fn eval_scalar_or_map_prim(
+        &mut self,
+        prim: Prim,
+        args: Vec<Value>,
+    ) -> Result<Value, EvalBreak> {
+        let res = match prim {
             Prim::RangeGet => eval_range_get(args, self.atoms),
             Prim::RangeContains => eval_range_contains(args, self.atoms),
             Prim::RangeSlice => eval_range_slice(args, self.atoms),
@@ -101,11 +100,10 @@ impl EvalSession<'_, '_> {
             | Prim::StrTrim => {
                 crate::prim_str_ext::eval_str_ext_prim(&mut self.families, prim, args, self.atoms)
             }
-            _ => return self.eval_map_set_prim(prim, args).map(EvalOutcome::Value),
+            _ => return self.eval_map_set_prim(prim, args),
         };
-        pure_res.map(EvalOutcome::Value).map_err(EvalBreak::from)
+        res.map_err(EvalBreak::from)
     }
-
     fn eval_codec_apply_prim(
         &mut self,
         args: Vec<Value>,

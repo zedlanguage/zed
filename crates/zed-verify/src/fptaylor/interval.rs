@@ -92,12 +92,14 @@ impl RatInterval {
         self.lo.add(&self.hi).mul(&rat_inv_pow2(1))
     }
 
-    /// Widens `[lo, hi]` outward by non-negative radius `rad` (`[lo - rad, hi + rad]`).
+    /// Widens `[lo, hi]` outward by `|rad|` (`[lo - |rad|, hi + |rad|]`),
+    /// preserving `lo <= hi` even if a caller passes a negative radius.
     #[must_use]
     pub fn inflate(&self, rad: &Rat) -> Self {
+        let r = rad.abs();
         Self {
-            lo: round_down_if_wide(&self.lo.sub(rad)),
-            hi: round_up_if_wide(&self.hi.add(rad)),
+            lo: round_down_if_wide(&self.lo.sub(&r)),
+            hi: round_up_if_wide(&self.hi.add(&r)),
         }
     }
 

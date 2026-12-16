@@ -135,29 +135,35 @@ pub(crate) fn verify_member_ext_callees(
             }
         }
     }
+    let used_b = match callees {
+        Some(ctx) => check_member_ext_call_bounds(u, f, &ext_names, by_name, bounds, ctx)?,
+        None => false,
+    };
+    Ok((euler_calls, used_b))
+}
+
+fn check_member_ext_call_bounds(
+    u: u32,
+    f: &ZirMemberFacts,
+    ext_names: &FastHashMap<FuncId, &str>,
+    by_name: &FastHashMap<&str, NameSlot>,
+    bounds: &ResolvedSccBounds,
+    ctx: &VerifiedCalleeContext,
+) -> Result<bool, TerminationVerifyError> {
     let mut used_b = false;
-    if let Some(ctx) = callees {
-        for site in &f.ext_calls {
-            if let Some(&ext_name) = ext_names.get(&site.callee)
-                && !check_ext_call_bounds(
-                    u,
-                    site,
-                    ctx.lookup_bounds(
-                        site.callee,
-                        ext_name,
-                        matches!(by_name.get(ext_name), Some(NameSlot::Unique(..))),
-                    ),
-                    bounds,
-                    &mut used_b,
-                )
-            {
-                return Err(zir_err(
-                    "external call argument does not satisfy callee's proved parameter bounds",
-                ));
-            }
+    for site in &f.ext_calls {
+        let Some(&name) = ext_names.get(&site.callee) else {
+            continue;
+        };
+        let uniq = matches!(by_name.get(name), Some(NameSlot::Unique(..)));
+        let cb = ctx.lookup_bounds(site.callee, name, uniq);
+        if !check_ext_call_bounds(u, site, cb, bounds, &mut used_b) {
+            return Err(zir_err(
+                "external call argument does not satisfy callee's proved parameter bounds",
+            ));
         }
     }
-    Ok((euler_calls, used_b))
+    Ok(used_b)
 }
 
 fn verify_external_callee_against_context(

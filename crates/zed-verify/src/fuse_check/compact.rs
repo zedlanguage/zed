@@ -298,6 +298,60 @@ fn materialize_regions_and_nodes(
     }
 }
 
+fn remap_branching_node_kind(
+    module: &ZirModule,
+    old_nid: NodeId,
+    kind: NodeKind,
+    branches: IdSpan,
+    maps: &CompactMaps,
+    out: &mut ZirModule,
+) -> NodeKind {
+    let map_r = |r: RegionId| maps.region_map[r.index()].unwrap_or(r);
+    let start = u32::try_from(out.region_pool.len()).unwrap_or(u32::MAX);
+    for &br in gamma_brs(module, branches) {
+        out.region_pool.push(map_r(br));
+    }
+    let len = u32::try_from(out.region_pool.len())
+        .unwrap_or(0)
+        .saturating_sub(start);
+    let span = IdSpan::new(start, len);
+    match kind {
+        NodeKind::ParBool { op, full_scan, .. } => NodeKind::ParBool {
+            op,
+            full_scan,
+            branches: span,
+        },
+        NodeKind::ParFork {
+            join_mode,
+            fork_mode,
+            spec_arm_mask,
+            ..
+        } => NodeKind::ParFork {
+            join_mode,
+            fork_mode,
+            spec_arm_mask,
+            branches: span,
+        },
+        NodeKind::DagSchedule {
+            fork_mode,
+            schedule_idx,
+            ..
+        } => NodeKind::DagSchedule {
+            fork_mode,
+            schedule_idx: crate::compact_side_tables::remap_dag_schedule_plan(
+                module,
+                old_nid,
+                schedule_idx,
+                &maps.region_map,
+                &maps.node_map,
+                out,
+            ),
+            chunks: span,
+        },
+        _ => NodeKind::Gamma { branches: span },
+    }
+}
+
 fn remap_node_kind(
     module: &ZirModule,
     old_nid: NodeId,
@@ -322,51 +376,7 @@ fn remap_node_kind(
         | NodeKind::ParFork { branches, .. }
         | NodeKind::DagSchedule {
             chunks: branches, ..
-        } => {
-            let start = u32::try_from(out.region_pool.len()).unwrap_or(u32::MAX);
-            for &br in gamma_brs(module, branches) {
-                out.region_pool.push(map_r(br));
-            }
-            let len = u32::try_from(out.region_pool.len())
-                .unwrap_or(0)
-                .saturating_sub(start);
-            let span = IdSpan::new(start, len);
-            match kind {
-                NodeKind::ParBool { op, full_scan, .. } => NodeKind::ParBool {
-                    op,
-                    full_scan,
-                    branches: span,
-                },
-                NodeKind::ParFork {
-                    join_mode,
-                    fork_mode,
-                    spec_arm_mask,
-                    ..
-                } => NodeKind::ParFork {
-                    join_mode,
-                    fork_mode,
-                    spec_arm_mask,
-                    branches: span,
-                },
-                NodeKind::DagSchedule {
-                    fork_mode,
-                    schedule_idx,
-                    ..
-                } => NodeKind::DagSchedule {
-                    fork_mode,
-                    schedule_idx: crate::compact_side_tables::remap_dag_schedule_plan(
-                        module,
-                        old_nid,
-                        schedule_idx,
-                        &maps.region_map,
-                        &maps.node_map,
-                        out,
-                    ),
-                    chunks: span,
-                },
-                _ => NodeKind::Gamma { branches: span },
-            }
-        }
+        } => remap_branching_node_kind(module, old_nid, kind, branches, maps, out),
         NodeKind::ElseHandle {
             body,
             arms,
