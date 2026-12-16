@@ -123,7 +123,7 @@ impl SolvedNumericSite {
         divisor: i64,
         dst_lo_param: Option<&Int>,
     ) -> Option<(SizeRel, DescentOrigin)> {
-        if dst_lo_param.is_some_and(|floor| *floor > Int::zero()) {
+        if divisor < 2 || dst_lo_param.is_some_and(|floor| *floor > Int::zero()) {
             return None;
         }
         let src_var = *self.var_ids.get(&src_sym)?;

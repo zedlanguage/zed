@@ -228,3 +228,134 @@ fn record_expr_bound_locals(
     }
     push_non_block_children(expr, expr_stack);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_span::{FileId, Span};
+    use zed_syntax::ast::{Decl, PushTarget, Stmt};
+    use zed_syntax::parse_module;
+
+    #[test]
+    fn collect_loop_bound_locals_non_loop_and_decl_forms() {
+        let mut interner = Interner::new();
+        let parsed = parse_module(
+            FileId(0),
+            r#"
+f(xs: [int], n: int) -> int = loop t {
+    initial i = n;
+    until i <= 0;
+    lb = i;
+    mapped = for v in xs { v + 1 };
+    remapped = xs as rk -> rv into rk -> rv + 1;
+    fb = xs[0] else #notFound -> 0;
+    i' = i - 1;
+};
+"#,
+            &mut interner,
+        );
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        // Walk the parsed loop containing for/remap/else/Stmt::IndexedDef
+        let mut arena = parsed.arena;
+        for &did in &parsed.top_decls {
+            if let Some(Decl::Function { body, .. }) = arena.decl(did) {
+                let b = collect_loop_bound_locals(&arena, &interner, *body);
+                assert!(!b.is_empty());
+            }
+        }
+        // Non-loop expr returns empty set
+        let lit = arena.alloc_expr(Expr::Bool(true), Span::synthetic());
+        assert!(collect_loop_bound_locals(&arena, &interner, lit).is_empty());
+
+        // Exercise Decl::Bind, Decl::IndexedDef, Decl::Expr, Decl::Push inside a loop
+        let x_sym = interner.intern("decl_x");
+        let arr_sym = interner.intern("decl_arr");
+        let d_bind = arena.alloc_decl(
+            Decl::Bind {
+                targets: vec![BindTarget::Name(x_sym)],
+                value: lit,
+                ty: None,
+                local: false,
+            },
+            Span::synthetic(),
+        );
+        let d_idx = arena.alloc_decl(
+            Decl::IndexedDef {
+                name: arr_sym,
+                keys: vec![],
+                value: lit,
+                boundaries: vec![],
+                local: false,
+            },
+            Span::synthetic(),
+        );
+        let d_expr = arena.alloc_decl(Decl::Expr(lit), Span::synthetic());
+        let d_push = arena.alloc_decl(
+            Decl::Push {
+                target: PushTarget {
+                    port: None,
+                    path: vec![x_sym],
+                    keys: vec![lit],
+                },
+                value: lit,
+            },
+            Span::synthetic(),
+        );
+        let for_sym = interner.intern("for_v");
+        let e_for = arena.alloc_expr(
+            Expr::For {
+                gens: vec![zed_syntax::ast::ForGen {
+                    binders: vec![BindTarget::Name(for_sym)],
+                    iter: lit,
+                    span: Span::synthetic(),
+                }],
+                guard: None,
+                body: lit,
+            },
+            Span::synthetic(),
+        );
+        let p_primed = interner.intern("p'");
+        let d_idx_p = arena.alloc_decl(
+            Decl::IndexedDef {
+                name: p_primed,
+                keys: vec![],
+                value: lit,
+                boundaries: vec![],
+                local: false,
+            },
+            Span::synthetic(),
+        );
+        let s_idx_p = arena.alloc_stmt(
+            Stmt::IndexedDef {
+                name: p_primed,
+                keys: vec![],
+                value: lit,
+                boundaries: vec![],
+            },
+            Span::synthetic(),
+        );
+        let d_other = arena.alloc_decl(Decl::Error, Span::synthetic());
+        let stmts = vec![
+            arena.alloc_stmt(Stmt::Decl(d_bind), Span::synthetic()),
+            arena.alloc_stmt(Stmt::Decl(d_idx), Span::synthetic()),
+            arena.alloc_stmt(Stmt::Decl(d_expr), Span::synthetic()),
+            arena.alloc_stmt(Stmt::Decl(d_push), Span::synthetic()),
+            arena.alloc_stmt(Stmt::Decl(d_idx_p), Span::synthetic()),
+            s_idx_p,
+            arena.alloc_stmt(Stmt::Decl(d_other), Span::synthetic()),
+            arena.alloc_stmt(Stmt::Expr(e_for), Span::synthetic()),
+            arena.alloc_stmt(Stmt::Expr(ExprId(99999)), Span::synthetic()),
+        ];
+        let body = arena.alloc_expr(Expr::Block { stmts, tail: None }, Span::synthetic());
+        let lp = arena.alloc_expr(
+            Expr::Loop {
+                step_var: None,
+                body,
+            },
+            Span::synthetic(),
+        );
+        let bound = collect_loop_bound_locals(&arena, &interner, lp);
+        assert!(bound.contains(&x_sym));
+        assert!(bound.contains(&arr_sym));
+    }
+}

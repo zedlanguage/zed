@@ -89,7 +89,6 @@ pub(super) fn check_param_arg_coercions(
     params: &[Param],
     args: &[CallArg],
     use_live_scope: bool,
-    positional_only: bool,
     ctx: SpecContext,
 ) {
     if ctx.allows_erased_read()
@@ -99,30 +98,16 @@ pub(super) fn check_param_arg_coercions(
     {
         return;
     }
-    if positional_only {
-        for (idx, arg) in args.iter().enumerate() {
-            if let Some(p) = params.get(idx)
-                && let Some(pty) = p.ty
-            {
-                let ak = arg_recv_kind(state, arg);
-                check_struct_to_record_coercion(
-                    state,
-                    pty,
-                    use_live_scope,
-                    None,
-                    ak,
-                    arg.span,
-                    ctx,
-                );
-            }
-        }
-        return;
-    }
     let named: FastHashSet<SymId> = args.iter().filter_map(|a| a.label).collect();
+    let by_name: FastHashMap<SymId, &Param> = if named.is_empty() {
+        FastHashMap::default()
+    } else {
+        params.iter().map(|p| (p.name, p)).collect()
+    };
     let mut pos = 0usize;
     for arg in args {
         let param = if let Some(lbl) = arg.label {
-            params.iter().find(|p| p.name == lbl)
+            by_name.get(&lbl).copied()
         } else {
             while params.get(pos).is_some_and(|p| named.contains(&p.name)) {
                 pos += 1;
@@ -154,10 +139,18 @@ pub(super) fn check_ctor_arg_coercions(
         return;
     };
     let named: FastHashSet<SymId> = args.iter().filter_map(|a| a.label).collect();
+    let by_name: FastHashMap<SymId, usize> = if named.is_empty() {
+        FastHashMap::default()
+    } else {
+        flat.iter()
+            .enumerate()
+            .map(|(i, ff)| (ff.name, i))
+            .collect()
+    };
     let mut pos = 0usize;
     for arg in args {
         let field = if let Some(lbl) = arg.label {
-            flat.iter().find(|ff| ff.name == lbl)
+            by_name.get(&lbl).and_then(|&i| flat.get(i))
         } else {
             while flat.get(pos).is_some_and(|ff| named.contains(&ff.name)) {
                 pos += 1;
@@ -197,6 +190,11 @@ pub(super) fn check_record_field_coercions(
     let Some(flat) = state.index.struct_flat_fields.get(&target_struct) else {
         return;
     };
+    let by_name: FastHashMap<SymId, usize> = flat
+        .iter()
+        .enumerate()
+        .map(|(i, ff)| (ff.name, i))
+        .collect();
     for f in fields {
         if state.index.erased_fields.contains(&(target_struct, f.name)) {
             continue;
@@ -208,7 +206,7 @@ pub(super) fn check_record_field_coercions(
         };
         if let Some(RecvKind::Struct(d)) = fk
             && state.index.erased_struct_decls.contains(&d)
-            && let Some(ff) = flat.iter().find(|ff| ff.name == f.name)
+            && let Some(ff) = by_name.get(&f.name).and_then(|&i| flat.get(i))
         {
             check_struct_to_record_coercion(
                 state,

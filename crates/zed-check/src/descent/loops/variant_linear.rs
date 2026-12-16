@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn variant_linear_floor_div_block_and_error_edges() {
         let mut i = Interner::new();
-        let src = "f(k: int, d: int, b: bool, r: int, xs: [int]) = (k - 1, (k div 2) + (k div 2), -(k div 2), (k div 2) * 2, k * k, k div d, k div 0, (k div 2) div 2, k > 0, k div 2, g(k) + xs[0] + r.x + !b + \"s\" + #ok + (xs[0] else #outOfBounds -> 0) + true, (k div 2) + 1, 1 + (k div 2), (k div 2) - 1, 1 - (k div 2), 2 * k, k * 2, [1]);";
+        let src = "f(k: int, d: int, b: bool, r: int, xs: [int]) = (k - 1, (k div 2) + (k div 2), -(k div 2), (k div 2) * 2, k * k, k div d, k div 0, (k div 2) div 2, k > 0, k div 2, g(k) + xs[0] + r.x + !b + \"s\" + #ok + (xs[0] else #outOfBounds -> 0) + true, (k div 2) + 1, 1 + (k div 2), (k div 2) - 1, 1 - (k div 2), 2 * k, k * 2, [1], r.x);";
         let mut p = parse_module(FileId(0), src, &mut i);
         let vs: FastHashSet<SymId> = [i.intern("k"), i.intern("d")].into_iter().collect();
         let bl: FastHashSet<SymId> = FastHashSet::default();
@@ -436,20 +436,20 @@ mod tests {
         lin.add_scaled(&lin_copy, &Int::zero());
         lin.add_scaled(&lin_copy, &Int::from(-1));
         let ok = p.errors.is_empty()
-            && xs.len() == 18
+            && xs.len() == 19
             && parse_step_val(&p.arena, &i, blk_step, syms, &env).is_some()
             && xs[1..8]
                 .iter()
                 .all(|&e| parse_step_val(&p.arena, &i, e, syms, &env).is_none())
             && parse_step_val(&p.arena, &i, xs[5], syms_bound, &env).is_none()
             && parse_linear(&p.arena, &i, xs[9], syms, &env).is_none()
-            && parse_step_val(&p.arena, &i, xs[11], syms, &env).is_some()
-            && parse_step_val(&p.arena, &i, xs[12], syms, &env).is_some()
-            && parse_step_val(&p.arena, &i, xs[13], syms, &env).is_some()
-            && parse_step_val(&p.arena, &i, xs[14], syms, &env).is_none()
-            && parse_step_val(&p.arena, &i, xs[15], syms, &env).is_some()
-            && parse_step_val(&p.arena, &i, xs[16], syms, &env).is_some()
-            && parse_step_val(&p.arena, &i, xs[17], syms, &env).is_none()
+            && [11, 12, 13, 15, 16, 18]
+                .iter()
+                .all(|&j| parse_step_val(&p.arena, &i, xs[j], syms, &env).is_some())
+            && [14, 17]
+                .iter()
+                .all(|&j| parse_step_val(&p.arena, &i, xs[j], syms, &env).is_none())
+            && !expr_is_loop_invariant(&p.arena, &i, blk_step, &vs)
             && cond_fingerprint(&p.arena, &i, blk_cond).contains(">:")
             && cond_fingerprint(&p.arena, &i, xs[10]).contains("->")
             && cond_fingerprint(&p.arena, &i, xs[17]).starts_with('E')
@@ -457,5 +457,41 @@ mod tests {
             && lin_copy.scale(&Int::zero()).terms.is_empty()
             && lin.terms.is_empty();
         assert!(ok);
+        let c = |n: i64| StepVal::Linear(LinearExpr::constant(Int::from(n)));
+        let lin_x = LinearExpr::var(VarKey::Sym(SymId(1)));
+        let lx = StepVal::Linear(lin_x.clone());
+        let fd = StepVal::FloorDiv {
+            num: lin_x.clone(),
+            denom: 2,
+            offset: lin_x.scale(&Int::zero()),
+        };
+        assert!(
+            neg_step_val(fd.clone()).is_none() && add_step_vals(fd.clone(), fd.clone()).is_none()
+        );
+        assert!(
+            add_step_vals(lx.clone(), fd.clone()).is_some() && div_step_vals(c(10), c(0)).is_none()
+        );
+        assert!(
+            mul_step_vals(fd.clone(), c(2)).is_none() && mul_step_vals(lx.clone(), lx).is_none()
+        );
+        assert!(div_step_vals(fd, c(2)).is_none());
+        let p2 = parse_module(
+            FileId(0),
+            "g(x: int, n: int) = ((x div 2), (x'), (x + n));",
+            &mut i,
+        );
+        let vs2 = FastHashSet::from_iter([i.intern("x")]);
+        let syms2 = ParseSyms {
+            bound_locals: &bl,
+            variant_syms: &vs2,
+        };
+        if let Some(Decl::Function { body, .. }) = p2.arena.decl(p2.top_decls[0])
+            && let Some(Expr::Tuple(es)) = p2.arena.expr(*body)
+        {
+            assert!(parse_until_linear_pair(&p2.arena, &i, es[0], es[2], syms2, &env).is_none());
+            assert!(parse_until_linear_pair(&p2.arena, &i, es[2], es[0], syms2, &env).is_none());
+            assert!(parse_step_val(&p2.arena, &i, es[1], syms2, &env).is_none());
+            assert!(parse_step_val(&p2.arena, &i, es[2], syms2, &env).is_some());
+        }
     }
 }

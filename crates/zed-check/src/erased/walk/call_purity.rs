@@ -88,7 +88,7 @@ pub(in super::super) fn step_call(
             } else if let Some((fn_decl, is_local)) = state.resolve_callee_fn_decl(*sym)
                 && let Some(Decl::Function { params, .. }) = state.ast.decl(fn_decl)
             {
-                check_param_arg_coercions(state, params, args, is_local, false, ctx);
+                check_param_arg_coercions(state, params, args, is_local, ctx);
                 push_params(state, stack, params, args, ctx);
                 return;
             }
@@ -164,7 +164,7 @@ fn step_iife_call(
 ) {
     // Under A7 universal calls, lambda invocations accept named arguments in any
     // order alongside positional prefixes, evaluating omitted defaults left-to-right.
-    check_param_arg_coercions(state, params, args, true, false, ctx);
+    check_param_arg_coercions(state, params, args, true, ctx);
     let (param_to_arg, arg_to_param) = map_iife_arg_slots(params, args);
     let arg_origins: Vec<CallableOrigin> = args
         .iter()
@@ -257,7 +257,7 @@ pub(in super::super) fn step_method_call(
         && let Some(Some(mdecl)) = state.index.top_method_decls.get(&(recv_decl, method))
         && let Some(Decl::Method { params, .. }) = state.ast.decl(*mdecl)
     {
-        check_param_arg_coercions(state, params, args, false, false, ctx);
+        check_param_arg_coercions(state, params, args, false, ctx);
         push_params(state, stack, params, args, ctx);
     } else {
         for arg in args {

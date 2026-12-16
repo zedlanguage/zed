@@ -12,7 +12,7 @@
 //!    until zero cyclic call sites remain, or returns an exact [`CycleWitness`].
 
 use zed_ds::{DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_resolve::DefId;
 
@@ -90,7 +90,8 @@ pub(crate) fn infer_bkn07_ranking(
             find_lex_level(members, &def_to_local, graphs, &active_indices)
         {
             levels.push(build_rank_level(members, &assignment));
-            active_indices.retain(|idx| !strict_calls.contains(idx));
+            let eliminated: FastHashSet<usize> = strict_calls.into_iter().collect();
+            active_indices.retain(|idx| !eliminated.contains(idx));
             continue;
         }
 
@@ -99,7 +100,8 @@ pub(crate) fn infer_bkn07_ranking(
         {
             used_swap_sum = true;
             levels.push(swap_slots);
-            active_indices.retain(|idx| !strict_calls.contains(idx));
+            let eliminated: FastHashSet<usize> = strict_calls.into_iter().collect();
+            active_indices.retain(|idx| !eliminated.contains(idx));
             continue;
         }
 

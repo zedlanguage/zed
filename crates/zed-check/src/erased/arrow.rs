@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_syntax::ast::{
     AstArena, CallArg, DeclId, DisplayExpr, Expr, ExprId, RecordField, Type, TypeArg, TypeId,
@@ -350,9 +350,11 @@ pub(super) fn first_omitted_record_impure_default(
         .struct_field_order
         .get(&struct_decl)
         .map_or(&[][..], Vec::as_slice);
-    order.iter().copied().find(|&f| {
-        !fields.iter().any(|rf| rf.name == f) && default_is_impure_in_scope(state, struct_decl, f)
-    })
+    let supplied: FastHashSet<SymId> = fields.iter().map(|rf| rf.name).collect();
+    order
+        .iter()
+        .copied()
+        .find(|&f| !supplied.contains(&f) && default_is_impure_in_scope(state, struct_decl, f))
 }
 
 fn unsupplied_field_origin(
@@ -417,9 +419,10 @@ pub(super) fn omitted_record_default_origin(
         .struct_field_order
         .get(&struct_decl)
         .map_or(&[][..], Vec::as_slice);
+    let supplied: FastHashSet<SymId> = fields.iter().map(|rf| rf.name).collect();
     let mut acc = CallableOrigin::KnownPure;
     for &f in order {
-        if !fields.iter().any(|rf| rf.name == f) {
+        if !supplied.contains(&f) {
             acc = acc.join(unsupplied_field_origin(state, struct_decl, f));
             if acc == CallableOrigin::Impure {
                 return acc;

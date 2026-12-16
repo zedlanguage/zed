@@ -346,13 +346,97 @@ fn check_floor_div_decrease(
             }
         }
     }
-    for alpha in 0..d {
-        let residual = upper_dv.sub(&cand.scale(&Int::from(alpha)));
-        if let Some(beta) = residual.as_const()
-            && *beta < Int::from(d - alpha)
-        {
-            return Some(UpdateOutcome::Log);
-        }
+    let (k0, c0) = cand.terms.iter().next()?;
+    let u0 = upper_dv.terms.get(k0).cloned().unwrap_or_else(Int::zero);
+    let alpha = u0.div_floor(c0).ok()?;
+    if alpha < Int::zero() || alpha >= d_int || c0.mul(&alpha) != u0 {
+        return None;
+    }
+    let residual = upper_dv.sub(&cand.scale(&alpha));
+    if let Some(beta) = residual.as_const()
+        && *beta < d_int.sub(&alpha)
+    {
+        return Some(UpdateOutcome::Log);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lin(pairs: &[(u32, i64)], c: i64) -> LinearExpr {
+        let mut terms = BTreeMap::new();
+        for &(id, k) in pairs {
+            terms.insert(VarKey::Sym(SymId(id)), Int::from(k));
+        }
+        LinearExpr {
+            terms,
+            const_term: Int::from(c),
+        }
+    }
+
+    #[test]
+    fn positive_ratio_edges() {
+        let a = lin(&[(1, 2), (2, 4)], 0).terms;
+        let b = lin(&[(1, 1), (2, 2)], 0).terms;
+        assert_eq!(positive_ratio(&a, &b), Some(Int::from(2i64)));
+        assert_eq!(positive_ratio(&a, &lin(&[(1, 1)], 0).terms), None);
+        assert_eq!(positive_ratio(&a, &lin(&[(1, 1), (3, 2)], 0).terms), None);
+        assert_eq!(positive_ratio(&a, &lin(&[(1, 0), (2, 2)], 0).terms), None);
+        assert_eq!(positive_ratio(&a, &lin(&[(1, 1), (2, 3)], 0).terms), None);
+        assert_eq!(positive_ratio(&a, &lin(&[(1, 2), (2, 2)], 0).terms), None);
+    }
+
+    #[test]
+    fn check_floor_div_decrease_i64_max_and_edges() {
+        // Fast O(|terms|) proof for d = i64::MAX
+        let x = SymId(1);
+        let y = SymId(2);
+        let cand_x = lin(&[(1, 1)], 0);
+        let fd_max = StepVal::FloorDiv {
+            num: lin(&[(1, 1)], 0),
+            denom: i64::MAX,
+            offset: LinearExpr::constant(Int::zero()),
+        };
+        let mut assign = FastHashMap::default();
+        assign.insert(x, &fd_max);
+        assert!(matches!(
+            check_floor_div_decrease(&cand_x, &assign, i64::MAX),
+            Some(UpdateOutcome::Log)
+        ));
+        // Mixed Linear + FloorDiv + InvAtom + negative coeff
+        let mut cand_mix = lin(&[(1, -1), (2, 1)], 0);
+        cand_mix
+            .terms
+            .insert(VarKey::InvAtom("n".to_owned()), Int::from(1i64));
+        let lin_y = StepVal::Linear(lin(&[(2, 1)], 0));
+        let fd_neg = StepVal::FloorDiv {
+            num: lin(&[(1, 1)], 1),
+            denom: 2,
+            offset: LinearExpr::constant(Int::zero()),
+        };
+        let mut a2 = FastHashMap::default();
+        a2.insert(x, &fd_neg);
+        a2.insert(y, &lin_y);
+        assert!(check_floor_div_decrease(&cand_mix, &a2, 2).is_none());
+        // Non-decreasing alpha >= d
+        let fd_big = StepVal::FloorDiv {
+            num: lin(&[(1, 2)], 0),
+            denom: 2,
+            offset: LinearExpr::constant(Int::zero()),
+        };
+        let mut a3 = FastHashMap::default();
+        a3.insert(x, &fd_big);
+        assert!(check_floor_div_decrease(&cand_x, &a3, 2).is_none());
+        // Residual beta >= d - alpha
+        let fd_stall = StepVal::FloorDiv {
+            num: lin(&[(1, 1)], 2),
+            denom: 2,
+            offset: LinearExpr::constant(Int::zero()),
+        };
+        let mut a4 = FastHashMap::default();
+        a4.insert(x, &fd_stall);
+        assert!(check_floor_div_decrease(&cand_x, &a4, 2).is_none());
+    }
 }
