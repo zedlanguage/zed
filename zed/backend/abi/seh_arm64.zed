@@ -191,7 +191,9 @@ build_win_arm64_seh_raw(
 ) -> (bool, int, int, [int], [int]) {
   words = code_bytes div ARM64_INSN_BYTES;
   f_units = frame_bytes div STACK_ALIGN_BYTES;
-  sz_ok = words <= ARM64_PDATA_MAX_WORDS && f_units <= ARM64_PDATA_MAX_FRAME_UNITS;
+  sz_ok = words <= ARM64_PDATA_MAX_WORDS
+    && f_units <= ARM64_PDATA_MAX_FRAME_UNITS
+    && frame_bytes <= ARM64_STP_MAX_OFF;
   reg_ok = saved_gpr_cnt <= ARM64_PDATA_MAX_GPRS && saved_fp_cnt != 1 && saved_fp_cnt <= ARM64_PDATA_MAX_FPS;
   can_pack = !has_chkstk && out_base == 0 && sz_ok && reg_ok;
   if can_pack {

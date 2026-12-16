@@ -29,6 +29,7 @@ import consts.{
   X64_RBX,
   X64_XMM0,
   X64_XMM5,
+  X64_XMM6,
 };
 
 import inst_arm64.{
@@ -52,7 +53,7 @@ import seh_arm64.{
   ARM64_UW_REG_2BIT_MASK,
 };
 
-import seh_cfi.{DW_CFA_DEF_CFA, emit_dwarf_cfi_data, emit_win_arm64_seh, verify_seh_unwind};
+import seh_cfi.{DW_CFA_DEF_CFA, emit_dwarf_cfi_data, emit_win64_seh, emit_win_arm64_seh, verify_seh_unwind};
 
 import spec.{
   TARGET_AARCH64_LINUX,
@@ -315,3 +316,85 @@ reg_bug7_win_arm64_unwind_and_out_args(_k: int) -> (int, int, bool, int, int, in
     },
   }
 } test { 0 -> (0, 7, true, 220, 208, 64, 32) }
+
+local LARGE_XMM_OFF = 1048576;
+
+local LARGE_XMM_ALLOC = 1048608;
+
+local ARM64_PACK_OK_FRAME = 496;
+
+local ARM64_OVER_STP_FRAME = 512;
+
+local UWOP_OP_NIBBLE_MASK = 15;
+
+/// Regression test for Bug 8: SysV AMD64 leaf frame with non-empty `saved_vecs` must NOT use the red zone,
+/// because `MOVAPS [RSP + 0], XMM6` with `sub_rsp == 0` would overwrite saved `RBP` and the return address.
+reg_bug8_sysv_leaf_saved_vecs_no_redzone(_k: int) -> (bool, bool, bool, bool) {
+  match abi_spec_for_target(TARGET_X86_64_LINUX) {
+    #invalidTarget -> (false, false, false, false),
+    spec -> {
+      f = synthesize_call_frame(spec, [], [X64_XMM6], STACK_ALIGN_BYTES, 0, true, false);
+      (
+        f.red_zone_used == 0,
+        f.frame_bytes > 0,
+        bitAnd(f.frame_bytes, STACK_ALIGN_BYTES - 1) == 0,
+        f.roundtrip_ok,
+      )
+    },
+  }
+} test { 0 -> (true, true, true, true) }
+
+/// Regression test for Bug 9: Windows ARM64 SEH must fall back to unpacked `.xdata` whenever
+/// `frame_bytes > ARM64_STP_MAX_OFF` (`504`), matching `build_arm64_alloc`'s 2-instruction `SUB SP` + `STP`.
+reg_bug9_win_arm64_seh_over_stp_max_unpacked(_k: int) -> (bool, bool, bool, bool, bool) {
+  match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+    #invalidTarget -> (false, false, false, false, false),
+    spec -> {
+      f = synthesize_call_frame(spec, [A64_X19], [], ARM64_OVER_STP_FRAME, 0, false, false);
+      s_over = emit_win_arm64_seh(
+        DEFAULT_BEGIN_RVA,
+        64,
+        DEFAULT_XDATA_RVA,
+        ARM64_OVER_STP_FRAME,
+        1,
+        0,
+        false,
+      );
+      s_ok = emit_win_arm64_seh(DEFAULT_BEGIN_RVA, 64, DEFAULT_XDATA_RVA, ARM64_PACK_OK_FRAME, 1, 0, false);
+      code_len = f.prologue_bytes.len + f.epilogue_bytes.len;
+      (
+        !f.seh.is_packed_arm64,
+        verify_seh_unwind(spec, f.seh, code_len) && f.roundtrip_ok,
+        !s_over.is_packed_arm64 && verify_seh_unwind(spec, s_over, 64),
+        s_ok.is_packed_arm64 && verify_seh_unwind(spec, s_ok, 64),
+        bitAnd(f.frame_bytes, STACK_ALIGN_BYTES - 1) == 0,
+      )
+    },
+  }
+} test { 0 -> (true, true, true, true, true) }
+
+/// Regression test for Bug 10: Win64 SEH must emit `UWOP_SAVE_XMM128_FAR` (`9`) with an unscaled 32-bit byte
+/// offset when `xmm_stack_off > 1048560` (`65535 * 16`).
+reg_bug10_win64_seh_xmm128_far(_k: int) -> (bool, int, int) {
+  match abi_spec_for_target(TARGET_X86_64_WINDOWS) {
+    #invalidTarget -> (false, NO_REG, NO_REG),
+    spec -> {
+      s = emit_win64_seh(
+        DEFAULT_BEGIN_RVA,
+        32,
+        DEFAULT_XDATA_RVA,
+        12,
+        LARGE_XMM_ALLOC,
+        [],
+        [],
+        4,
+        [X64_XMM6],
+        [LARGE_XMM_OFF],
+        [12],
+      );
+      op = bitAnd(gi(s.xdata, 5, 0), UWOP_OP_NIBBLE_MASK);
+      off32 = read_u32_le(s.xdata, 6);
+      (verify_seh_unwind(spec, s, 32), op, off32)
+    },
+  }
+} test { 0 -> (true, 9, LARGE_XMM_OFF) }
