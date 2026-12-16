@@ -52,7 +52,7 @@ can_promote_niched_pair(e: NichedPairEligibility) -> bool = e.sentinel_atom_id >
   && !e.escapes_to_dynamic;
 
 /// Extracts the single bare sentinel atom ID when [ty] is a closed pair-tree union (`#atom | (a, b)`)
-/// classified as `#nichedPtr(1)` by [classify_canonical_niche].
+/// classified as `#nichedPtr(1)` by `classify_canonical_niche`.
 niched_pair_sentinel(ty: ZirType) -> #none | #some(int) {
   plan = classify_canonical_niche(ty, #none, niche_context_default());
   is_single_atom_niche = match plan.kind { #nichedPtr(cnt) -> cnt == 1, _ -> false };

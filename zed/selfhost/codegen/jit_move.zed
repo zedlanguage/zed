@@ -56,7 +56,7 @@ count_moved_jit_args(modes: [JitArgMode]) -> int = loop i {
   n' = match m { #move -> n + 1, #borrow -> n };
 }.n;
 
-/// Extracts the underlying [OwnedWord] from a [JitArg].
+/// Extracts the underlying `OwnedWord` from a [JitArg].
 jit_arg_owned(arg: JitArg) -> OwnedWord = match arg { #borrowArg(w) -> w, #moveArg(w) -> w };
 
 /// Returns `true` when [arg] is `#moveArg`.
@@ -82,7 +82,7 @@ contains_closure_word(heap: RtHeap, w: Word) -> bool {
   }
 }
 
-/// Validates a raw [Word] against parameter shape expectation [spec].
+/// Validates a raw `Word` against parameter shape expectation [spec].
 validate_arg_word(w: Word, spec: ParamExpectation) -> #ok | #err(CodegenError) {
   match spec {
     #any -> #ok,
@@ -183,7 +183,7 @@ prepare_call_func_move(
 }
 
 /// Finalizes a JIT call: releases any remaining `Move -> Borrowed` arguments, checks that no closure escapes
-/// when `FUNC_MAY_LAMBDA` is set, and wraps [result] as an [OwnedWord].
+/// when `FUNC_MAY_LAMBDA` is set, and wraps [result] as an `OwnedWord`.
 finalize_call_func_move(heap: RtHeap, remaining_args: [JitArg], cflags: int, result: Word) -> #ok(
   (RtHeap, OwnedWord),
 )

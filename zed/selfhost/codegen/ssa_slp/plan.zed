@@ -278,7 +278,7 @@ collect_region_slp_cands(
   built.cands
 }
 
-/// Evaluates profitability of [cands] via union-find connected trees and builds a [RegionSlpPlan].
+/// Evaluates profitability of `cands` via union-find connected trees and builds a [RegionSlpPlan].
 build_region_slp_plan(
   zir: ZirModule,
   opt: ModuleOptPlan,

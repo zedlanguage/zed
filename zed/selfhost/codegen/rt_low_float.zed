@@ -58,7 +58,7 @@ local word_from_f64(v: f64) -> Word = Word(tag: WORD_TAG_F64, payload: f64_to_bi
 /// ## Params
 /// - [h]: Current [SimHeap].
 /// - [at]: Built-in failure [AtomTable].
-/// - [val]: Owned numeric [Word] to convert.
+/// - [val]: Owned numeric `Word` to convert.
 /// - [fmt_tag]: Encoded `(FloatFormat, OverflowMode)` byte tag.
 ///
 /// ## Returns

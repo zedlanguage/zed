@@ -47,7 +47,7 @@ dim_val_eq(a: DimVal, b: DimVal) -> bool = match a {
   #constDim(ca) -> match b { #constDim(cb) -> ca == cb, _ -> false },
 };
 
-/// Maps supported [PrimOp] variants to deterministic discriminant codes for equality checks.
+/// Maps supported `PrimOp` variants to deterministic discriminant codes for equality checks.
 zv_prim_code(op: PrimOp) -> int = match op {
   #add -> 1,
   #sub -> 2,

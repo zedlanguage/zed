@@ -153,7 +153,29 @@ pub(super) fn unwrap_bool_cond(dfg: &DataFlowGraph, v: Value) -> Value {
     v
 }
 
-/// Replaces IEEE-754 exact `fmul(2.0, x)` / `fmul(x, 2.0)` with `fadd(x, x)`.
+fn is_f64x2_two(dfg: &DataFlowGraph, v: Value) -> bool {
+    let v = dfg.resolve_aliases(v);
+    let ValueDef::Result(inst, 0) = dfg.value_def(v) else {
+        return false;
+    };
+    match dfg.insts[inst] {
+        InstructionData::UnaryConst {
+            opcode: Opcode::Vconst,
+            constant_handle,
+        } => {
+            let bytes = dfg.constants.get(constant_handle).as_slice();
+            let two = F64_TWO_BITS.to_le_bytes();
+            bytes.len() == 16 && bytes[..8] == two && bytes[8..] == two
+        }
+        InstructionData::Unary {
+            opcode: Opcode::Splat,
+            arg,
+        } => resolve_f64_const(dfg, arg) == Some(F64_TWO_BITS),
+        _ => false,
+    }
+}
+
+/// Replaces IEEE-754 exact `fmul(2.0, x)` / `fmul(x, 2.0)` with `fadd(x, x)` on `f64` and `f64x2`.
 fn rewrite_fmul_by_two(func: &mut Function) {
     let blocks: Vec<Block> = func.layout.blocks().collect();
     for block in blocks {
@@ -166,13 +188,15 @@ fn rewrite_fmul_by_two(func: &mut Function) {
             else {
                 continue;
             };
-            let res = func.dfg.first_result(inst);
-            if func.dfg.value_type(res) != types::F64 {
-                continue;
-            }
-            let x = if resolve_f64_const(&func.dfg, args[0]) == Some(F64_TWO_BITS) {
+            let ty = func.dfg.value_type(func.dfg.first_result(inst));
+            let is_two = |v: Value| match ty {
+                types::F64 => resolve_f64_const(&func.dfg, v) == Some(F64_TWO_BITS),
+                types::F64X2 => is_f64x2_two(&func.dfg, v),
+                _ => false,
+            };
+            let x = if is_two(args[0]) {
                 args[1]
-            } else if resolve_f64_const(&func.dfg, args[1]) == Some(F64_TWO_BITS) {
+            } else if is_two(args[1]) {
                 args[0]
             } else {
                 continue;

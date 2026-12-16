@@ -139,7 +139,7 @@ wf_push_inst(st: BodyLowerState, inst: BodyInst, tainted: bool) -> (int, BodyLow
   (slot, next)
 }
 
-/// Records `vid -> slot` in [st.memo].
+/// Records `vid -> slot` in `st.memo`.
 wf_with_memo(st: BodyLowerState, vid: ValueId, slot: int) -> BodyLowerState = BodyLowerState(
   obody_regs: st.obody_regs,
   aliases: st.aliases,
@@ -181,13 +181,13 @@ wf_with_flags(
   dp_tainted: st.dp_tainted,
 );
 
-/// Returns `true` iff [vid] is defined outside [st.obody_regs].
+/// Returns `true` iff [vid] is defined outside `st.obody_regs`.
 wf_is_outer_invariant(zir: ZirModule, st: BodyLowerState, vid: ValueId) -> bool = match zir.values[vid] {
   #outOfBounds -> false,
   vdef -> !st.obody_regs.contains(vdef.region),
 };
 
-/// Binds a loop-invariant scalar `int`/`bool` extra parameter into [st.extra_vals].
+/// Binds a loop-invariant scalar `int`/`bool` extra parameter into `st.extra_vals`.
 wf_bind_extra(zir: ZirModule, st: BodyLowerState, vid: ValueId) -> #none | #some((int, BodyLowerState)) {
   match zir_edge_fact(zir, vid) {
     #none -> #none,

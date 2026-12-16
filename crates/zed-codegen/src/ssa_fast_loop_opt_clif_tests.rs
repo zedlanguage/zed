@@ -376,3 +376,45 @@ fn clif_opt_negative_controls_and_commuted_forms() {
         "mismatched consts must not fold: {clif}"
     );
 }
+
+#[test]
+fn fmul_by_two_f64x2_vconst_and_splat_fold_to_fadd() {
+    use cranelift_codegen::ir::ConstantData;
+    let mut sig = Signature::new(CallConv::SystemV);
+    sig.params.push(AbiParam::new(types::F64X2));
+    sig.returns.push(AbiParam::new(types::F64X2));
+    let mut func = Function::with_name_signature(UserFuncName::user(0, 99), sig);
+    let mut fb_ctx = FunctionBuilderContext::new();
+    {
+        let mut b = FunctionBuilder::new(&mut func, &mut fb_ctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let x = b.block_params(entry)[0];
+        let two_bytes = 2.0_f64.to_le_bytes();
+        let mut vtwo = Vec::with_capacity(16);
+        vtwo.extend_from_slice(&two_bytes);
+        vtwo.extend_from_slice(&two_bytes);
+        let c_two = b.func.dfg.constants.insert(ConstantData::from(vtwo));
+        let v_two = b.ins().vconst(types::F64X2, c_two);
+        let s_two = b.ins().f64const(2.0);
+        let splat_two = b.ins().splat(types::F64X2, s_two);
+        let three_bytes = 3.0_f64.to_le_bytes();
+        let mut vthree = Vec::with_capacity(16);
+        vthree.extend_from_slice(&three_bytes);
+        vthree.extend_from_slice(&three_bytes);
+        let c_three = b.func.dfg.constants.insert(ConstantData::from(vthree));
+        let v_three = b.ins().vconst(types::F64X2, c_three);
+        let a = b.ins().fmul(v_two, x);
+        let c = b.ins().fmul(a, splat_two);
+        let d = b.ins().fmul(c, v_three);
+        let e = b.ins().fmul(x, d);
+        b.ins().return_(&[e]);
+        b.finalize(host_cfg());
+    }
+    optimize_clif_function(&mut func);
+    let clif = format!("{func}");
+    assert!(clif.matches("fadd").count() >= 2, "{clif}");
+    assert!(clif.matches("fmul").count() == 2, "{clif}");
+}

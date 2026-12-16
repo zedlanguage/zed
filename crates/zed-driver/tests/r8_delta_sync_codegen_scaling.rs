@@ -109,8 +109,9 @@ bench_mk_ints(n: int) -> [int] = for i in 0..<n { i * 3 + 1 };
 bench_mk_f64s(n: int) -> [f64] = for i in 0..<n { f64(i + 1) * 0.25 };
 bench_mk_ffi(n: int) -> ZirForeignImport {
   ps: [ZirFfiPrim] = for i in 0..<n { if i mod 2 == 0 then #i64 else #f64 };
+  sym = loop i { initial .s = ""; while i < n; s' = s ++ "scale_fn"; }.s;
   ZirForeignImport(
-    func: 0, library: "m", symbol: "scale_fn", isolated: false, commutes_all: true,
+    func: 0, library: "m", symbol: sym, isolated: false, commutes_all: true,
     params: ps, param_consumes: for _i in 0..<n { false }, ret: #i64, ret_must_consume: false,
     release_symbol: #none, lost_atom: 1, signal_atom: 2, exit_atom: 3, none_atom: 4,
   )
