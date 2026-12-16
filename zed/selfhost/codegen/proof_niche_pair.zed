@@ -1,6 +1,35 @@
-//! Closed-component analysis promoting recursive pair-tree unions to 1-register `ValRepr::NichedPtr`.
+//! Closed-component analysis promoting recursive pair-tree unions (`#atom | (Self, Self)`) to 1-register
+//! `ValRepr::NichedPtr(sentinel_atom_id)` backed by 24-byte `NichedPairNode` slab slots (`Wave O3-A`).
 //!
 //! Mirrors: crates/zed-codegen/src/proof_niche_pair.rs
+
+import codegen.abi_map.{ValRepr};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{
+  ZirModule,
+  zir_const_val,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, NodeKind};
+
+import zir.niche.{classify_canonical_niche, niche_context_default};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_node};
+
+/// Required arity of the recursive tuple constructor in a niched pair-tree union (`2`).
+NICHED_PAIR_ARITY = 2;
+
+/// Sentinel value indicating no bare atom sentinel has been assigned yet.
+NO_SENTINEL = -1;
 
 /// Representation tag for a closed-component recursive pair-tree type (`NichedPairEligibility`).
 ///
@@ -17,13 +46,336 @@ struct NichedPairEligibility {
 }
 
 /// Returns `true` when [e] qualifies for 1-register `NichedPtr` promotion.
-///
-/// ## Params
-/// - [e]: Candidate [NichedPairEligibility].
-///
-/// ## Returns
-/// `true` iff the component is closed, non-escaping, and uses a 2-tuple + valid sentinel atom.
 can_promote_niched_pair(e: NichedPairEligibility) -> bool = e.sentinel_atom_id >= 0
-  && e.tuple_arity == 2
+  && e.tuple_arity == NICHED_PAIR_ARITY
   && e.is_closed_component
   && !e.escapes_to_dynamic;
+
+/// Extracts the single bare sentinel atom ID when [ty] is a closed pair-tree union (`#atom | (a, b)`)
+/// classified as `#nichedPtr(1)` by [classify_canonical_niche].
+niched_pair_sentinel(ty: ZirType) -> #none | #some(int) {
+  plan = classify_canonical_niche(ty, #none, niche_context_default());
+  is_single_atom_niche = match plan.kind { #nichedPtr(cnt) -> cnt == 1, _ -> false };
+  if !is_single_atom_niche { #none } else {
+    match ty {
+      #union(variants) -> {
+        scan = loop i {
+          initial .ok = true;
+          initial .tuples = 0;
+          initial .sent = NO_SENTINEL;
+          while i < variants.len && ok;
+          match variants[i] {
+            #outOfBounds -> {
+              ok' = false;
+            },
+            #atomSym(sym) -> if sent == NO_SENTINEL {
+              sent' = sym.raw;
+            } else {
+              ok' = false;
+            },
+            #tuple(elems) -> if elems.len == NICHED_PAIR_ARITY {
+              tuples' = tuples + 1;
+            } else {
+              ok' = false;
+            },
+            _ -> {
+              ok' = false;
+            },
+          };
+        };
+        if scan.ok && scan.tuples == 1 && scan.sent >= 0 then #some(scan.sent) else #none
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Finds the canonical root of [x] in a flat Union-Find parent array.
+local uf_find(parent: [int], x: int) -> int {
+  loop step {
+    initial .cur = x;
+    initial done = false;
+    while step < parent.len && !done;
+    p = parent[cur] else #outOfBounds -> cur;
+    if p == cur {
+      done' = true;
+    } else {
+      cur' = p;
+    };
+  }.cur
+}
+
+/// Merges the equivalence classes of [a] and [b] in [parent].
+local uf_union(parent: [int], a: int, b: int) -> [int] {
+  ra = uf_find(parent, a);
+  rb = uf_find(parent, b);
+  if ra == rb then parent else (parent.set(rb, ra) else #outOfBounds -> parent)
+}
+
+/// Marks every value id in [vids] as disqualified in [disq].
+local mark_all_disq(vids: [ValueId], disq: [bool]) -> [bool] {
+  loop i {
+    initial .d = disq;
+    while i < vids.len;
+    v = vids[i] else #outOfBounds -> -1;
+    d' = d.set(v, true) else #outOfBounds -> d;
+  }.d
+}
+
+/// Disqualifies all parameters and results of region [rid].
+local disq_region_boundary(m: ZirModule, rid: RegionId, disq: [bool]) -> [bool] = match m.regions[rid] {
+  #outOfBounds -> disq,
+  reg -> mark_all_disq(reg.results, mark_all_disq(reg.params, disq)),
+};
+
+/// Disqualifies boundary values of all subregions owned by [kind].
+local disq_subregions(m: ZirModule, kind: NodeKind, disq: [bool]) -> [bool] = match kind {
+  #gamma(branches) -> match zir_region_pool_slice(m, branches) {
+    #none -> disq,
+    #some(brs) -> loop i {
+      initial .d = disq;
+      while i < brs.len;
+      d' = disq_region_boundary(m, brs[i] else #outOfBounds -> -1, d);
+    }.d,
+  },
+  #theta(body) -> disq_region_boundary(m, body, disq),
+  #elseHandle(body, arms, def_arm) -> {
+    d1 = disq_region_boundary(m, body, disq);
+    arm_list: [ElseArm] = match zir_else_arms(m, arms) { #some(xs) -> xs, #none -> [] };
+    d2 = loop i {
+      initial .d = d1;
+      while i < arm_list.len;
+      d' = match arm_list[i] { #outOfBounds -> d, a -> disq_region_boundary(m, a.handler, d) };
+    }.d;
+    match def_arm { #none -> d2, #some(dr) -> disq_region_boundary(m, dr, d2) }
+  },
+  _ -> disq,
+};
+
+/// Links direct call arguments/outputs with callee parameters/results.
+local link_direct_apply(
+  m: ZirModule,
+  callee_fid: FuncId,
+  inputs: [ValueId],
+  outputs: [ValueId],
+  parent: [int],
+  disq: [bool],
+) -> ([int], [bool]) {
+  match m.funcs[callee_fid] {
+    #outOfBounds -> (parent, mark_all_disq(outputs, mark_all_disq(inputs, disq))),
+    fdef -> match m.regions[fdef.body] {
+      #outOfBounds -> (parent, mark_all_disq(outputs, mark_all_disq(inputs, disq))),
+      reg -> if reg.params.len != inputs.len || reg.results.len != outputs.len {
+        (parent, mark_all_disq(outputs, mark_all_disq(inputs, disq)))
+      } else {
+        p1 = loop k {
+          initial .p = parent;
+          while k < inputs.len;
+          p' = uf_union(p, inputs[k] else #outOfBounds -> 0, reg.params[k] else #outOfBounds -> 0);
+        }.p;
+        p2 = loop k {
+          initial .p = p1;
+          while k < outputs.len;
+          p' = uf_union(p, outputs[k] else #outOfBounds -> 0, reg.results[k] else #outOfBounds -> 0);
+        }.p;
+        (p2, disq)
+      },
+    },
+  }
+}
+
+/// Links `#gamma` forwarded inputs and branch results across all branch regions.
+local link_gamma(
+  m: ZirModule,
+  brs: [RegionId],
+  inputs: [ValueId],
+  outputs: [ValueId],
+  parent: [int],
+  disq: [bool],
+) -> ([int], [bool]) {
+  d0 = if inputs.len >= 1 then (disq.set(inputs[0] else #outOfBounds -> -1, true)
+    else #outOfBounds -> disq) else disq;
+  res = loop b {
+    initial .p = parent;
+    initial .d = d0;
+    while b < brs.len;
+    br = brs[b] else #outOfBounds -> -1;
+    (np, nd) = match m.regions[br] {
+      #outOfBounds -> (p, d),
+      reg -> {
+        p1 = loop k {
+          initial .q = p;
+          while k < reg.params.len && k + 1 < inputs.len;
+          q' = uf_union(q, inputs[k + 1] else #outOfBounds -> 0, reg.params[k] else #outOfBounds -> 0);
+        }.q;
+        p2 = loop k {
+          initial .q = p1;
+          while k < reg.results.len && k < outputs.len;
+          q' = uf_union(q, outputs[k] else #outOfBounds -> 0, reg.results[k] else #outOfBounds -> 0);
+        }.q;
+        (p2, d)
+      },
+    };
+    p' = np;
+    d' = nd;
+  };
+  (res.p, res.d)
+}
+
+/// Returns `true` iff [repr] is compatible with promotion to `#nichedPtr(sentinel)`.
+local is_compatible_repr(repr: ValRepr, sentinel: int, m: ZirModule, vid: ValueId) -> bool = match repr {
+  #boxedWord -> true,
+  #unboxedAtom -> match zir_edge_fact(m, vid) {
+    #some(f) -> match f.ty { #atomSym(s) -> s.raw == sentinel, _ -> false },
+    #none -> false,
+  },
+  _ -> false,
+};
+
+/// Result of [promote_niched_pair_components]: updated `val_reprs` and count of promoted values.
+struct NichedPairPromotionResult { val_reprs: [ValRepr], promoted: int }
+
+/// Promotes closed recursive pair-tree components in [val_reprs] from `#boxedWord` (and their `#sentinel`
+/// constants from `#unboxedAtom`) to `#nichedPtr(sentinel)`.
+promote_niched_pair_components(
+  m: ZirModule,
+  rc_plan: ModuleRcPlan,
+  enabled: bool,
+  val_reprs: [ValRepr],
+) -> NichedPairPromotionResult {
+  n = m.values.len;
+  if !enabled || n == 0 { NichedPairPromotionResult(val_reprs:, promoted: 0) } else {
+    seeded = loop i {
+      initial .seeds: [int] = [];
+      initial .any = false;
+      initial .parent: [int] = [];
+      initial .disq: [bool] = [];
+      while i < n;
+      s = match zir_edge_fact(m, i) {
+        #none -> NO_SENTINEL,
+        #some(f) -> match niched_pair_sentinel(f.ty) { #none -> NO_SENTINEL, #some(id) -> id },
+      };
+      seeds' = seeds.push(s);
+      any' = any || s >= 0;
+      parent' = parent.push(i);
+      disq' = disq.push(false);
+    };
+    if !seeded.any { NichedPairPromotionResult(val_reprs:, promoted: 0) } else {
+      (lp, ld) = link_and_audit_all_nodes(m, rc_plan, seeded.parent, seeded.disq);
+      apply_niche_promotion(m, val_reprs, seeded.seeds, lp, ld)
+    }
+  }
+}
+
+/// Walks all nodes in [m], linking pair ops/calls/gammas in Union-Find and disqualifying unsupported ops.
+local link_and_audit_all_nodes(m: ZirModule, rc_plan: ModuleRcPlan, parent0: [int], disq0: [bool]) -> (
+  [int],
+  [bool],
+) {
+  fin = loop nid {
+    initial .p = parent0;
+    initial .d = disq0;
+    while nid < m.nodes.len;
+    (np, nd) = match m.nodes[nid] {
+      #outOfBounds -> (p, d),
+      node -> {
+        ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+        outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+        match node.kind {
+          #constVal(cid) -> match zir_const_val(m, cid) {
+            #some(#atom(_)) -> (p, d),
+            _ -> (p, mark_all_disq(outs, d)),
+          },
+          #prim(#tupleMake) -> if ins.len == NICHED_PAIR_ARITY && outs.len == 1 {
+            o0 = outs[0] else #outOfBounds -> 0;
+            p1 = uf_union(p, ins[0] else #outOfBounds -> 0, o0);
+            (uf_union(p1, ins[1] else #outOfBounds -> 0, o0), d)
+          } else { (p, mark_all_disq(outs, mark_all_disq(ins, d))) },
+          #prim(#tupleGet(idx)) -> if idx <= 1 && ins.len == 1 && outs.len == 1 {
+            has_take = match rc_plan_node(rc_plan, nid) {
+              #none -> false,
+              #some(nr) -> loop k {
+                initial .found = false;
+                while k < nr.pre.len && !found;
+                found' = match nr.pre[k] { #dismantleTake(_, _, _, _) -> true, _ -> found };
+              }.found,
+            };
+            if has_take { (p, mark_all_disq(outs, mark_all_disq(ins, d))) } else {
+              (uf_union(p, ins[0] else #outOfBounds -> 0, outs[0] else #outOfBounds -> 0), d)
+            }
+          } else { (p, mark_all_disq(outs, mark_all_disq(ins, d))) },
+          #prim(#atomIs(_)) -> (p, mark_all_disq(outs, d)),
+          #prim(#isAnyAtom) -> (p, mark_all_disq(outs, d)),
+          #apply(#direct(callee)) -> link_direct_apply(m, callee, ins, outs, p, d),
+          #gamma(branches) -> {
+            brs: [RegionId] = match zir_region_pool_slice(m, branches) { #some(xs) -> xs, #none -> [] };
+            link_gamma(m, brs, ins, outs, p, d)
+          },
+          other -> (p, disq_subregions(m, other, mark_all_disq(outs, mark_all_disq(ins, d)))),
+        }
+      },
+    };
+    p' = np;
+    d' = nd;
+  };
+  (fin.p, fin.d)
+}
+
+/// Aggregates component sentinels/disqualifications and promotes eligible values in [val_reprs].
+local apply_niche_promotion(
+  m: ZirModule,
+  val_reprs: [ValRepr],
+  seeds: [int],
+  parent: [int],
+  disq: [bool],
+) -> NichedPairPromotionResult {
+  n = m.values.len;
+  init_sent = loop i {
+    initial .a: [int] = [];
+    while i < n;
+    a' = a.push(NO_SENTINEL);
+  }.a;
+  init_bad = loop i {
+    initial .a: [bool] = [];
+    while i < n;
+    a' = a.push(false);
+  }.a;
+  agg = loop i {
+    initial .cs = init_sent;
+    initial .cb = init_bad;
+    while i < n;
+    r = uf_find(parent, i);
+    is_d = disq[i] else #outOfBounds -> false;
+    cb1 = if is_d then (cb.set(r, true) else #outOfBounds -> cb) else cb;
+    si = seeds[i] else #outOfBounds -> NO_SENTINEL;
+    if si >= 0 {
+      prev = cs[r] else #outOfBounds -> NO_SENTINEL;
+      if prev == NO_SENTINEL {
+        cs' = cs.set(r, si) else #outOfBounds -> cs;
+        cb' = cb1;
+      } else if prev != si {
+        cb' = cb1.set(r, true) else #outOfBounds -> cb1;
+      } else {
+        cb' = cb1;
+      };
+    } else {
+      cb' = cb1;
+    };
+  };
+  fin = loop i {
+    initial .reprs = val_reprs;
+    initial .promoted = 0;
+    while i < n;
+    r = uf_find(parent, i);
+    bad = agg.cb[r] else #outOfBounds -> true;
+    sent = agg.cs[r] else #outOfBounds -> NO_SENTINEL;
+    if !bad && sent >= 0 {
+      cur_r = reprs[i] else #outOfBounds -> #boxedWord;
+      if is_compatible_repr(cur_r, sent, m, i) {
+        reprs' = reprs.set(i, #nichedPtr(sent)) else #outOfBounds -> reprs;
+        promoted' = promoted + 1;
+      };
+    };
+  };
+  NichedPairPromotionResult(val_reprs: fin.reprs, promoted: fin.promoted)
+}

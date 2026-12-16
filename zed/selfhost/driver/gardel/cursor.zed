@@ -4,106 +4,172 @@
 
 import diag.text_util.{diag_int_dec, json_quote_str};
 
+/// Module constant/helper `CURSOR_SCHEMA`.
+local CURSOR_SCHEMA = "zedc.cursor.v1";
+
+/// Module constant/helper `ROOT_PARENT`.
+local ROOT_PARENT = -1;
+
+/// Module constant/helper `ROOT_POS`.
+local ROOT_POS = 0;
+
 /// Visibility-tagged declaration entry projected into a public-only [AstCursor].
-///
-/// ## Fields
-/// - [kind]: Node category (`"fn"`, `"method"`, `"struct"`, `"field"`, `"type"`, `"value"`).
-/// - [name]: Node identifier.
-/// - [summary]: Canonical public signature summary.
-/// - [is_local]: `true` when private (`local`), omitted by default in public cursors.
 struct AstDeclSlot { kind: Utf8String, name: Utf8String, summary: Utf8String, is_local: bool }
 
 /// One publicly visible node stored inside an [AstCursor] arena.
-///
-/// ## Fields
-/// - [kind]: Node category tag.
-/// - [name]: Public symbol or label name.
-/// - [summary]: Canonical public signature summary.
-/// - [parent]: Parent node index (`-1` at root).
-/// - [children]: Ordered child node indices.
 struct AstCursorNode { kind: Utf8String, name: Utf8String, summary: Utf8String, parent: int, children: [int] }
 
 /// Deterministic structured AST cursor over publicly visible [AstCursorNode] entries.
-///
-/// ## Fields
-/// - [nodes]: Flat node arena.
-/// - [pos]: Active node index.
 struct AstCursor { nodes: [AstCursorNode], pos: int }
 
-/// Builds a public-only [AstCursor] from [slots], omitting every `local` private item.
-///
-/// ## Params
-/// - [root_name]: Root module name.
-/// - [slots]: Candidate declaration slots.
-/// - [include_private]: `false` for public-only external inspection.
-///
-/// ## Returns
-/// [AstCursor] focused on the module root.
+/// Builds a public-only [AstCursor] from [slots], omitting every `local` private item when [include_private]
+/// is `false`.
 ast_cursor_from_slots(root_name: Utf8String, slots: [AstDeclSlot], include_private: bool) -> AstCursor {
-  st = project_slots(slots, include_private, 0, slots.len, 1, [], []);
-  root = AstCursorNode(kind: "module", name: root_name, summary: "ast cursor", parent: -1, children: st.ids);
-  AstCursor(nodes: [root] ++ st.nodes, pos: 0)
+  fin = loop i {
+    initial .next_id = 1;
+    initial .nodes: [AstCursorNode] = [];
+    initial .ids: [int] = [];
+    while i < slots.len;
+    nodes' = match slots[i] {
+      #outOfBounds -> nodes,
+      s -> if include_private || !s.is_local {
+        nodes.push(
+          AstCursorNode(kind: s.kind, name: s.name, summary: s.summary, parent: ROOT_POS, children: []),
+        )
+      } else { nodes },
+    };
+    ids' = match slots[i] {
+      #outOfBounds -> ids,
+      s -> if include_private || !s.is_local { ids.push(next_id) } else { ids },
+    };
+    next_id' = match slots[i] {
+      #outOfBounds -> next_id,
+      s -> if include_private || !s.is_local { next_id + 1 } else { next_id },
+    };
+  };
+  root = AstCursorNode(
+    kind: "module",
+    name: root_name,
+    summary: "ast cursor",
+    parent: ROOT_PARENT,
+    children: fin.ids,
+  );
+  AstCursor(nodes: [root] ++ fin.nodes, pos: ROOT_POS)
 }
 
-/// Accumulator for [project_slots].
-///
-/// ## Fields
-/// - [nodes]: Projected [AstCursorNode] entries.
-/// - [ids]: Arena indices of visible children.
-local struct SlotAcc { nodes: [AstCursorNode], ids: [int] }
+/// Resets [c] to the root module node.
+ast_cursor_root(c: AstCursor) -> AstCursor = AstCursor(nodes: c.nodes, pos: ROOT_POS);
 
-/// Projects visible slots into [AstCursorNode] records without leaking private `local` items.
-///
-/// ## Params
-/// - [slots]: Input slots.
-/// - [include_private]: Whether private slots are visible.
-/// - [idx]: Current index.
-/// - [rem]: Remaining fuel.
-/// - [next_id]: Next node arena index.
-/// - [nodes]: Accumulated nodes.
-/// - [ids]: Accumulated child indices.
-///
-/// ## Returns
-/// Projected [SlotAcc].
-local project_slots(
-  slots: [AstDeclSlot],
-  include_private: bool,
-  idx: int,
-  rem: int,
-  next_id: int,
-  nodes: [AstCursorNode],
-  ids: [int],
-) -> SlotAcc = if rem <= 0 || idx >= slots.len { SlotAcc(nodes:, ids:) } else {
-  match slots[idx] {
-    #outOfBounds -> SlotAcc(nodes:, ids:),
-    s -> if !include_private && s.is_local {
-      project_slots(slots, include_private, idx + 1, rem - 1, next_id, nodes, ids)
-    } else {
-      n = AstCursorNode(kind: s.kind, name: s.name, summary: s.summary, parent: 0, children: []);
-      project_slots(slots, include_private, idx + 1, rem - 1, next_id + 1, nodes ++ [n], ids ++ [next_id])
-    },
-  }
+/// Moves [c] to its [child_idx]-th visible child, or `#none` if out of bounds.
+ast_cursor_child(c: AstCursor, child_idx: int) -> AstCursor | #none = match c.nodes[c.pos] {
+  #outOfBounds -> #none,
+  n -> match n.children[child_idx] { #outOfBounds -> #none, cid -> AstCursor(nodes: c.nodes, pos: cid) },
 };
 
+/// Moves [c] to its parent node, or `#none` at the root.
+ast_cursor_parent(c: AstCursor) -> AstCursor | #none = match c.nodes[c.pos] {
+  #outOfBounds -> #none,
+  n -> if n.parent < 0 { #none } else { AstCursor(nodes: c.nodes, pos: n.parent) },
+};
+
+/// Finds the position of [target] inside [ids], or `-1` if absent.
+local index_of_id(ids: [int], target: int) -> int {
+  fin = loop i {
+    initial .found = ROOT_PARENT;
+    while found < 0 && i < ids.len;
+    v = ids[i] else #outOfBounds -> ROOT_PARENT;
+    if v == target {
+      found' = i;
+    };
+  };
+  fin.found
+}
+
+/// Moves [c] to its next sibling under the same parent, or `#none`.
+ast_cursor_next_sibling(c: AstCursor) -> AstCursor | #none = match c.nodes[c.pos] {
+  #outOfBounds -> #none,
+  n -> if n.parent < 0 { #none } else {
+    match c.nodes[n.parent] {
+      #outOfBounds -> #none,
+      p -> {
+        idx = index_of_id(p.children, c.pos);
+        if idx < 0 { #none } else {
+          match p.children[idx + 1] { #outOfBounds -> #none, sib -> AstCursor(nodes: c.nodes, pos: sib) }
+        }
+      },
+    }
+  },
+};
+
+/// Moves [c] to its previous sibling under the same parent, or `#none`.
+ast_cursor_prev_sibling(c: AstCursor) -> AstCursor | #none = match c.nodes[c.pos] {
+  #outOfBounds -> #none,
+  n -> if n.parent < 0 { #none } else {
+    match c.nodes[n.parent] {
+      #outOfBounds -> #none,
+      p -> {
+        idx = index_of_id(p.children, c.pos);
+        if idx <= 0 { #none } else {
+          match p.children[idx - 1] { #outOfBounds -> #none, sib -> AstCursor(nodes: c.nodes, pos: sib) }
+        }
+      },
+    }
+  },
+};
+
+/// Finds the first visible node in [c] with exact [name] and focuses it, or `#none`.
+ast_cursor_find_by_name(c: AstCursor, name: Utf8String) -> AstCursor | #none {
+  fin = loop i {
+    initial .found = ROOT_PARENT;
+    while found < 0 && i < c.nodes.len;
+    found' = match c.nodes[i] { #outOfBounds -> found, n -> if n.name == name { i } else { found } };
+  };
+  if fin.found < 0 { #none } else { AstCursor(nodes: c.nodes, pos: fin.found) }
+}
+
+/// Collects all visible node indices in [c] matching [kind].
+ast_cursor_find_by_kind(c: AstCursor, kind: Utf8String) -> [int] {
+  fin = loop i {
+    initial .out: [int] = [];
+    while i < c.nodes.len;
+    out' = match c.nodes[i] { #outOfBounds -> out, n -> if n.kind == kind { out.push(i) } else { out } };
+  };
+  fin.out
+}
+
+/// Returns the slash-delimited path from the root to the focused node of [c].
+ast_cursor_path(c: AstCursor) -> Utf8String {
+  fin = loop step {
+    initial cur = c.pos;
+    initial .acc = "";
+    initial done = false;
+    while !done && cur >= 0 && step < c.nodes.len;
+    match c.nodes[cur] {
+      #outOfBounds -> {
+        done' = true;
+      },
+      n -> {
+        acc' = if acc.len() == 0 { n.name } else { n.name ++ "/" ++ acc };
+        if n.parent < 0 {
+          done' = true;
+        } else {
+          cur' = n.parent;
+        };
+      },
+    };
+  };
+  fin.acc
+}
+
 /// Returns the number of visible children under the node focused by [c].
-///
-/// ## Params
-/// - [c]: Active [AstCursor].
-///
-/// ## Returns
-/// Count of visible child nodes.
 ast_cursor_child_count(c: AstCursor) -> int = match c.nodes[c.pos] { #outOfBounds -> 0, n -> n.children.len };
 
 /// Serializes the focused node of [c] as deterministic JSON (`zedc.cursor.v1`).
-///
-/// ## Params
-/// - [c]: Active [AstCursor].
-///
-/// ## Returns
-/// RFC 8259 JSON object string.
 ast_cursor_to_json(c: AstCursor) -> Utf8String = match c.nodes[c.pos] {
-  #outOfBounds -> "{\"schema\":\"zedc.cursor.v1\"}",
-  n -> "{\"schema\":\"zedc.cursor.v1\",\"kind\":"
+  #outOfBounds -> "{\"schema\":" ++ json_quote_str(CURSOR_SCHEMA) ++ "}",
+  n -> "{\"schema\":"
+    ++ json_quote_str(CURSOR_SCHEMA)
+    ++ ",\"kind\":"
     ++ json_quote_str(n.kind)
     ++ ",\"name\":"
     ++ json_quote_str(n.name)

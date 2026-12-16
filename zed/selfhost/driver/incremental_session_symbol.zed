@@ -14,16 +14,11 @@ import resolve.export_hash_symbol.{
   unit_symbol_queries_all_unchanged,
 };
 
+/// Module constant/helper `INVALID_IDX`.
+local INVALID_IDX = -1;
+
 /// Per-unit cached symbol export fingerprints, outgoing query sets, and reverse subscriber adjacency table
 /// for `CutoffGranularity::PerSymbolQuery`.
-///
-/// Mirrors `incremental_session_symbol::PerSymbolState`.
-///
-/// ## Fields
-/// - [unit_names]: Canonical dotted unit names aligned with dense unit indices.
-/// - [exports]: Per-unit `UnitExportFingerprints` map keyed by unit name.
-/// - [queries]: Per-unit `UnitSymbolQueries` array indexed by dense unit index.
-/// - [subscribers]: Reverse index from `"unit::ns::symbol"` to subscribed unit indices.
 struct PerSymbolState {
   unit_names: [Utf8String],
   exports: Map(Utf8String, UnitExportFingerprints),
@@ -32,8 +27,6 @@ struct PerSymbolState {
 }
 
 /// Creates a fresh [PerSymbolState] for [unit_names].
-///
-/// Mirrors `PerSymbolState::new`.
 per_symbol_state_new(unit_names: [Utf8String]) -> PerSymbolState {
   st = loop i {
     initial .ex: Map(Utf8String, UnitExportFingerprints) = Map();
@@ -47,24 +40,95 @@ per_symbol_state_new(unit_names: [Utf8String]) -> PerSymbolState {
 }
 
 /// Looks up cached outgoing `UnitSymbolQueries` for dense unit index [idx].
-///
-/// Mirrors `PerSymbolState::unit_queries`.
 per_symbol_state_unit_queries(state: PerSymbolState, idx: int) -> #none
   | #some(UnitSymbolQueries) = match state.queries[idx] { #outOfBounds -> #none, q -> #some(q) };
 
 /// Looks up cached `UnitExportFingerprints` for dense unit index [idx].
-///
-/// Mirrors `PerSymbolState::unit_exports`.
 per_symbol_state_unit_exports(state: PerSymbolState, idx: int) -> #none
   | #some(UnitExportFingerprints) = match state.unit_names[idx] {
   #outOfBounds -> #none,
   uname -> match state.exports[uname] { #notFound -> #none, fps -> #some(fps) },
 };
 
+/// Removes [unit_idx] from a subscriber list [ids].
+local remove_unit_id(ids: [int], unit_idx: int) -> [int] {
+  fin = loop i {
+    initial .out: [int] = [];
+    while i < ids.len;
+    v = ids[i] else #outOfBounds -> INVALID_IDX;
+    if v >= 0 && v != unit_idx {
+      out' = out.push(v);
+    };
+  };
+  fin.out
+}
+
+/// Returns `true` iff [unit_idx] already appears in [ids].
+local contains_unit_id(ids: [int], unit_idx: int) -> bool {
+  fin = loop i {
+    initial .hit = false;
+    while !hit && i < ids.len;
+    v = ids[i] else #outOfBounds -> INVALID_IDX;
+    if v == unit_idx {
+      hit' = true;
+    };
+  };
+  fin.hit
+}
+
+/// Unsubscribes [unit_idx] from all reverse symbol subscriber lists for [old_keys].
+per_symbol_state_unsubscribe(state: PerSymbolState, unit_idx: int, old_keys: [Utf8String]) -> PerSymbolState {
+  fin = loop i {
+    initial .subs = state.subscribers;
+    while i < old_keys.len;
+    subs' = match old_keys[i] {
+      #outOfBounds -> subs,
+      k -> match subs[k] { #notFound -> subs, ids -> subs.set(k, remove_unit_id(ids, unit_idx)) },
+    };
+  };
+  PerSymbolState(
+    unit_names: state.unit_names,
+    exports: state.exports,
+    queries: state.queries,
+    subscribers: fin.subs,
+  )
+}
+
+/// Subscribes [unit_idx] to reverse symbol subscriber lists for every key in [new_keys].
+per_symbol_state_subscribe(state: PerSymbolState, unit_idx: int, new_keys: [Utf8String]) -> PerSymbolState {
+  fin = loop i {
+    initial .subs = state.subscribers;
+    while i < new_keys.len;
+    subs' = match new_keys[i] {
+      #outOfBounds -> subs,
+      k -> {
+        cur: [int] = subs[k] else #notFound -> [];
+        if contains_unit_id(cur, unit_idx) { subs } else { subs.set(k, cur.push(unit_idx)) }
+      },
+    };
+  };
+  PerSymbolState(
+    unit_names: state.unit_names,
+    exports: state.exports,
+    queries: state.queries,
+    subscribers: fin.subs,
+  )
+}
+
+/// Updates cached `UnitExportFingerprints` for [unit_name] in [state].
+per_symbol_state_set_exports(
+  state: PerSymbolState,
+  unit_name: Utf8String,
+  fps: UnitExportFingerprints,
+) -> PerSymbolState = PerSymbolState(
+  unit_names: state.unit_names,
+  exports: state.exports.set(unit_name, fps),
+  queries: state.queries,
+  subscribers: state.subscribers,
+);
+
 /// Determines which downstream subscribers must re-evaluate after [changed_keys] mutate in an incremental
 /// wave, cutting off every unit whose recorded queries remain unchanged.
-///
-/// Mirrors `PerSymbolState::commit_per_symbol_wave`.
 commit_per_symbol_wave(
   state: PerSymbolState,
   changed_keys: [Utf8String],
@@ -81,7 +145,7 @@ commit_per_symbol_wave(
           #none -> true,
           #some(q) -> !unit_symbol_queries_all_unchanged(q, state.exports),
         };
-        if needs_eval then evals.push(cid) else evals
+        if needs_eval { evals.push(cid) } else { evals }
       },
     };
   };

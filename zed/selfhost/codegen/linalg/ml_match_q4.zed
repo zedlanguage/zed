@@ -1,0 +1,366 @@
+//! Quantized `Q4_0 x Q8_0` GEMV ZIR pattern matcher (`Wave O27`).
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/ml_match.rs
+
+import codegen.linalg.ml_types.{MlKernel, Q4Fields, Q8Fields, zv_prim_code};
+
+import codegen.linalg.ml_view_cg.{
+  ThetaSlot,
+  ZirView,
+  zv_array_read,
+  zv_binary,
+  zv_const_f64,
+  zv_const_int,
+  zv_induction_slot,
+  zv_push_builder_elem,
+  zv_record_get,
+  zv_resolve,
+  zv_strip_add,
+  zv_theta_of,
+  zv_theta_slots,
+  zv_theta_upper_bound,
+  zv_unary,
+};
+
+import intern.interner.{SymId};
+
+/// Maximum shift count accepted for block-size power-of-two strength reduction (`< 30`).
+local MAX_BLOCK_SHIFT = 30;
+
+/// Extracts `(body, slots, ind_slot)` for a `Theta` producing [vid].
+theta_ind(v: ZirView, vid: int) -> #none | #some((int, [ThetaSlot], ThetaSlot)) {
+  match zv_theta_of(v, vid) {
+    #none -> #none,
+    #some(thp) -> {
+      (th, body) = thp;
+      slots = zv_theta_slots(v, th, body);
+      match zv_induction_slot(v, slots) { #none -> #none, #some(ind) -> #some((body, slots, ind)) }
+    },
+  }
+}
+
+/// Matches `rec_p.field`, returning `field`.
+record_field_of(v: ZirView, vid: int, rec_p: int) -> #none | #some(SymId) {
+  match zv_record_get(v, vid) {
+    #none -> #none,
+    #some(rg) -> {
+      (r, f) = rg;
+      if zv_resolve(v, r) == rec_p { #some(f) } else { #none }
+    },
+  }
+}
+
+/// Matches `a / const` or `a >> const` (yielding `2^k`).
+local match_div_or_shr_const(v: ZirView, vid: int) -> #none | #some((int, int)) {
+  by_div = match zv_binary(v, vid, zv_prim_code(#div)) {
+    #none -> #none,
+    #some(pair) -> {
+      (a, b) = pair;
+      match zv_const_int(v, b) { #some(c) -> #some((a, c)), #none -> #none }
+    },
+  };
+  match by_div {
+    #some(p) -> #some(p),
+    #none -> match zv_binary(v, vid, zv_prim_code(#shr)) {
+      #none -> #none,
+      #some(pair) -> {
+        (a, sh) = pair;
+        match zv_const_int(v, sh) {
+          #some(k) -> if k >= 0 && k < MAX_BLOCK_SHIFT { #some((a, shl(1, k))) } else { #none },
+          #none -> #none,
+        }
+      },
+    },
+  }
+}
+
+/// Matches `w.scales[...] * x.scales[b_idx]` in either operand order.
+local match_q4_q8_scales(v: ZirView, a: int, b: int, w_param: int, x_param: int, b_idx: int) -> #none
+  | #some((SymId, SymId)) {
+  match zv_array_read(v, a) {
+    #none -> #none,
+    #some(ap) -> match zv_array_read(v, b) {
+      #none -> #none,
+      #some(bp) -> {
+        (arr_a, idx_a) = ap;
+        (arr_b, idx_b) = bp;
+        match zv_record_get(v, arr_a) {
+          #none -> #none,
+          #some(rga) -> match zv_record_get(v, arr_b) {
+            #none -> #none,
+            #some(rgb) -> {
+              (ra, fa) = rga;
+              (rb, fb) = rgb;
+              if zv_resolve(v, ra) == w_param
+                && zv_resolve(v, rb) == x_param
+                && zv_resolve(v, idx_b) == b_idx { #some((fa, fb)) } else if zv_resolve(v, rb) == w_param
+                && zv_resolve(v, ra) == x_param
+                && zv_resolve(v, idx_a) == b_idx { #some((fb, fa)) } else { #none }
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Matches nibble decoding `((w.qs[...] >> shift) & mask) - zp`.
+local match_nibble_decode(v: ZirView, vid: int, w_param: int) -> #none | #some((int, int, int, int)) {
+  match zv_binary(v, vid, zv_prim_code(#sub)) {
+    #none -> #none,
+    #some(sp) -> {
+      (masked, z) = sp;
+      match zv_const_int(v, z) {
+        #none -> #none,
+        #some(zp) -> match zv_binary(v, masked, zv_prim_code(#bitAnd)) {
+          #none -> #none,
+          #some(bp) -> {
+            (ba, bb) = bp;
+            sm_opt: #none | #some((int, int)) = match zv_const_int(v, bb) {
+              #some(m) -> #some((ba, m)),
+              #none -> match zv_const_int(v, ba) { #some(m) -> #some((bb, m)), #none -> #none },
+            };
+            match sm_opt {
+              #none -> #none,
+              #some(sm) -> {
+                (src, mask) = sm;
+                (byte_v, shift) = match zv_binary(v, src, zv_prim_code(#shr)) {
+                  #none -> (src, 0),
+                  #some(shp) -> {
+                    (s, sh_v) = shp;
+                    match zv_const_int(v, sh_v) { #some(sh) -> (s, sh), #none -> (src, 0) }
+                  },
+                };
+                match zv_array_read(v, byte_v) {
+                  #none -> #none,
+                  #some(ar) -> {
+                    (arr, _) = ar;
+                    match record_field_of(v, arr, w_param) {
+                      #some(_) -> #some((zv_resolve(v, byte_v), mask, shift, zp)),
+                      #none -> #none,
+                    }
+                  },
+                }
+              },
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Helper matching `(nibble_decode * x.qs[...])`.
+local try_nibble_pair(v: ZirView, nib: int, act: int, w_param: int, x_param: int) -> #none
+  | #some((int, int, int, int, SymId)) {
+  match match_nibble_decode(v, nib, w_param) {
+    #none -> #none,
+    #some(nd) -> {
+      (bv, mask, sh, zp) = nd;
+      match zv_array_read(v, act) {
+        #none -> #none,
+        #some(ar) -> {
+          (x_arr, _) = ar;
+          match record_field_of(v, x_arr, x_param) {
+            #some(xf) -> #some((bv, mask, sh, zp, xf)),
+            #none -> #none,
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Matches a nibble multiply term in either operand order.
+local match_nibble_mul(v: ZirView, term: int, w_param: int, x_param: int) -> #none
+  | #some((int, int, int, int, SymId)) {
+  match zv_binary(v, term, zv_prim_code(#mul)) {
+    #none -> #none,
+    #some(pair) -> {
+      (a, b) = pair;
+      match try_nibble_pair(v, a, b, w_param, x_param) {
+        #some(r) -> #some(r),
+        #none -> try_nibble_pair(v, b, a, w_param, x_param),
+      }
+    },
+  }
+}
+
+/// Splits `acc + t1 + t2` in any association order into `(t1, t2)`.
+local match_two_acc_terms(v: ZirView, next: int, acc: int) -> #none | #some((int, int)) {
+  match zv_binary(v, next, zv_prim_code(#add)) {
+    #none -> #none,
+    #some(pair) -> {
+      (lhs, rhs) = pair;
+      match zv_strip_add(v, lhs, acc) {
+        #some(t1) -> #some((t1, rhs)),
+        #none -> match zv_strip_add(v, rhs, acc) {
+          #some(t1) -> #some((t1, lhs)),
+          #none -> if zv_resolve(v, lhs) == acc { zv_binary(v, rhs, zv_prim_code(#add)) } else if zv_resolve(
+            v,
+            rhs,
+          )
+            == acc { zv_binary(v, lhs, zv_prim_code(#add)) } else { #none },
+        },
+      }
+    },
+  }
+}
+
+/// Matches the inner byte-pair integer dot-product loop of `Q4_0 x Q8_0` GEMV.
+local match_q4_inner_dot(v: ZirView, idot_val: int, w_param: int, x_param: int, block_size: int) -> #none
+  | #some((SymId, SymId, int, int, int)) {
+  match theta_ind(v, idot_val) {
+    #none -> #none,
+    #some(ti) -> {
+      (in_body, in_slots, j_slot) = ti;
+      bound_ok = match zv_theta_upper_bound(v, in_body, j_slot.param) {
+        #some(ub) -> match zv_const_int(v, ub) { #some(c) -> c == block_size div 2, #none -> false },
+        #none -> false,
+      };
+      if !bound_ok { #none } else {
+        scan = loop i {
+          initial .found: #none | #some(ThetaSlot) = #none;
+          while i < in_slots.len && match found { #none -> true, #some(_) -> false };
+          s = in_slots[i] else #outOfBounds -> ThetaSlot(index: 0, param: -1, init: -1, next: -1);
+          z_ok = match zv_const_int(v, s.init) { #some(c) -> c == 0, #none -> false };
+          if s.index != j_slot.index && z_ok {
+            found' = #some(s);
+          };
+        };
+        match scan.found {
+          #none -> #none,
+          #some(isum_slot) -> match match_two_acc_terms(v, isum_slot.next, isum_slot.param) {
+            #none -> #none,
+            #some(tp) -> {
+              (t1, t2) = tp;
+              match match_nibble_mul(v, t1, w_param, x_param) {
+                #none -> #none,
+                #some(n1) -> match match_nibble_mul(v, t2, w_param, x_param) {
+                  #none -> #none,
+                  #some(n2) -> {
+                    (bv1, m1, sh1, zp1, xf1) = n1;
+                    (bv2, m2, sh2, zp2, xf2) = n2;
+                    same = bv1 == bv2 && m1 == m2 && zp1 == zp2 && xf1.raw == xf2.raw;
+                    shift_opt: #none | #some(int) = if !same { #none } else if sh1 == 0 && sh2 > 0 {
+                      #some(sh2)
+                    } else if sh2 == 0 && sh1 > 0 { #some(sh1) } else { #none };
+                    match shift_opt {
+                      #none -> #none,
+                      #some(shift) -> match zv_array_read(v, bv1) {
+                        #none -> #none,
+                        #some(ar) -> {
+                          (w_arr, _) = ar;
+                          match record_field_of(v, w_arr, w_param) {
+                            #some(w_qs_f) -> #some((w_qs_f, xf1, m1, shift, zp1)),
+                            #none -> #none,
+                          }
+                        },
+                      },
+                    }
+                  },
+                },
+              }
+            },
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Matches the middle block-accumulation loop of a `Q4_0 x Q8_0` GEMV row.
+local match_q4_mid_loop(v: ZirView, w_param: int, x_param: int, w_rows_f: SymId, row_val: int) -> #none
+  | #some(MlKernel) {
+  match theta_ind(v, row_val) {
+    #none -> #none,
+    #some((mid_body, mid_slots, b_slot)) -> {
+      term_scan = loop i {
+        initial .tv: #none | #some(int) = #none;
+        while i < mid_slots.len && match tv { #none -> true, #some(_) -> false };
+        s = mid_slots[i] else #outOfBounds -> ThetaSlot(index: 0, param: -1, init: -1, next: -1);
+        if match zv_const_f64(v, s.init) { #some(fv) -> fv == 0.0, #none -> false } {
+          tv' = zv_strip_add(v, s.next, s.param);
+        };
+      };
+      cols_bs_opt: #none | #some((SymId, int)) = match zv_theta_upper_bound(v, mid_body, b_slot.param) {
+        #none -> #none,
+        #some(ub) -> match match_div_or_shr_const(v, ub) {
+          #none -> #none,
+          #some((cols_v, bs)) -> if bs > 0 && bs mod 2 == 0 {
+            match record_field_of(v, cols_v, w_param) { #some(f) -> #some((f, bs)), #none -> #none }
+          } else { #none },
+        },
+      };
+      match term_scan.tv {
+        #none -> #none,
+        #some(term) -> match cols_bs_opt {
+          #none -> #none,
+          #some((w_cols_f, block_size)) -> match zv_binary(v, term, zv_prim_code(#mul)) {
+            #none -> #none,
+            #some((ma, mb)) -> {
+              (scales_prod, idot_f64) = match zv_unary(v, ma, zv_prim_code(#castToF64)) {
+                #none -> (ma, mb),
+                #some(_) -> (mb, ma),
+              };
+              sc_opt = match zv_binary(v, scales_prod, zv_prim_code(#mul)) {
+                #some((sa, sb)) -> match_q4_q8_scales(v, sa, sb, w_param, x_param, b_slot.param),
+                #none -> #none,
+              };
+              id_opt = match zv_unary(v, idot_f64, zv_prim_code(#castToF64)) {
+                #some(idv) -> match_q4_inner_dot(v, idv, w_param, x_param, block_size),
+                #none -> #none,
+              };
+              match sc_opt {
+                #none -> #none,
+                #some((w_scales_f, x_scales_f)) -> match id_opt {
+                  #none -> #none,
+                  #some((w_qs_f, x_qs_f, mask, shift, zp)) -> #some(
+                    #q4Q8Gemv(
+                      Q4Fields(rows: w_rows_f, cols: w_cols_f, scales: w_scales_f, qs: w_qs_f),
+                      Q8Fields(scales: x_scales_f, qs: x_qs_f),
+                      block_size,
+                      mask,
+                      shift,
+                      zp,
+                    ),
+                  ),
+                },
+              }
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Matches a 3-level integer-domain block-quantized `Q4_0 x Q8_0` GEMV kernel.
+match_q4_q8_gemv(v: ZirView, params: [int], res: int) -> #none | #some(MlKernel) {
+  if params.len != 2 { #none } else {
+    w_param = params[0] else #outOfBounds -> -1;
+    x_param = params[1] else #outOfBounds -> -1;
+    match theta_ind(v, res) {
+      #none -> #none,
+      #some((outer_body, outer_slots, r_slot)) -> {
+        row_scan = loop i {
+          initial .rv: #none | #some(int) = #none;
+          while i < outer_slots.len && match rv { #none -> true, #some(_) -> false };
+          s = outer_slots[i] else #outOfBounds -> ThetaSlot(index: 0, param: -1, init: -1, next: -1);
+          rv' = zv_push_builder_elem(v, s);
+        };
+        w_rows_opt = match zv_theta_upper_bound(v, outer_body, r_slot.param) {
+          #some(ub) -> record_field_of(v, ub, w_param),
+          #none -> #none,
+        };
+        match row_scan.rv {
+          #none -> #none,
+          #some(row_val) -> match w_rows_opt {
+            #none -> #none,
+            #some(w_rows_f) -> match_q4_mid_loop(v, w_param, x_param, w_rows_f, row_val),
+          },
+        }
+      },
+    }
+  }
+}

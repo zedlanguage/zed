@@ -1,0 +1,227 @@
+//! Dependency, topological depth, and node-classification helpers for 128-bit SIMD SLP planning.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_slp/plan.rs
+
+import codegen.abi_map.{ValRepr};
+
+import codegen.proof_opts.{ModuleOptPlan, module_opt_node};
+
+import codegen.s3_core.zir_nav.{s3_node_at, s3_node_ins, s3_push_child_regions, s3_region_at, s3_vdef_at};
+
+import codegen.ssa_slp.{ScheduledPack, SlpCarrier, SlpCgOp, slp_carrier_is_float};
+
+import zir.ir.{ZirModule, zir_intrinsic_of};
+
+/// Candidate horizontal SIMD pack before profitability and schedule filtering.
+struct RawCand {
+  topo_depth: int,
+  op: SlpCgOp,
+  carrier: SlpCarrier,
+  nodes: [int],
+  outputs: [int],
+  inputs: [[int]],
+}
+
+/// Complete planned SLP schedule for one region.
+struct RegionSlpPlan { packs: [ScheduledPack], active_count: int }
+
+/// Constructs a typed empty [RawCand] placeholder for bounds-safe array indexing.
+empty_raw_cand() -> RawCand {
+  ns: [int] = [];
+  os: [int] = [];
+  ins: [[int]] = [];
+  RawCand(topo_depth: 0, op: #add, carrier: #f64x2, nodes: ns, outputs: os, inputs: ins)
+}
+
+/// Returns the operand arity of [op] (`1` for unary `neg`/`abs`/`sqrt`, `2` for binary ops).
+slp_cg_op_arity(op: SlpCgOp) -> int = match op { #neg -> 1, #abs -> 1, #sqrt -> 1, _ -> 2 };
+
+/// Returns the scalar latency/throughput cost proxy of [op].
+slp_cg_op_scalar_cost(op: SlpCgOp) -> int = match op { #div -> 4, #sqrt -> 4, #mul -> 2, _ -> 1 };
+
+/// Classifies ZIR node [nid] with output representation [repr] into `(SlpCgOp, SlpCarrier)`.
+classify_cg_node(zir: ZirModule, nid: int, repr: ValRepr) -> #none | #some((SlpCgOp, SlpCarrier)) {
+  if nid < 0 || nid >= zir.nodes.len { #none } else {
+    carrier_opt: #none | #some(SlpCarrier) = match repr {
+      #unboxedF64 -> #some(#f64x2),
+      #unboxedF32 -> #some(#f32x4),
+      #unboxedI64 -> #some(#i64x2),
+      _ -> #none,
+    };
+    match carrier_opt {
+      #none -> #none,
+      #some(carrier) -> {
+        is_f = slp_carrier_is_float(carrier);
+        is_i = carrier == #i64x2;
+        nd = s3_node_at(zir, nid);
+        op_opt: #none | #some(SlpCgOp) = match nd.kind {
+          #prim(#add) -> #some(#add),
+          #prim(#sub) -> #some(#sub),
+          #prim(#mul) -> #some(#mul),
+          #prim(#div) -> if is_f { #some(#div) } else { #none },
+          #prim(#neg) -> #some(#neg),
+          #prim(#abs) -> if is_f { #some(#abs) } else { #none },
+          #prim(#bitAnd) -> if is_i { #some(#bitAnd) } else { #none },
+          #prim(#bitOr) -> if is_i { #some(#bitOr) } else { #none },
+          #prim(#bitXor) -> if is_i { #some(#bitXor) } else { #none },
+          #apply(#direct(fid)) -> if is_f {
+            match zir_intrinsic_of(zir, fid) { #some(#mathSqrt) -> #some(#sqrt), _ -> #none }
+          } else { #none },
+          _ -> #none,
+        };
+        match op_opt { #some(op) -> #some((op, carrier)), #none -> #none }
+      },
+    }
+  }
+}
+
+/// Collects all `ValueId`s referenced directly or through child regions of [nid].
+collect_node_uses(zir: ZirModule, opt: ModuleOptPlan, nid: int) -> [int] {
+  nopt = module_opt_node(opt, nid);
+  seed0: [int] = match nopt.cse_alias { #some(a) -> [a], #none -> [] };
+  ins0 = s3_node_ins(zir, nid);
+  seed = loop i {
+    initial .acc: [int] = seed0;
+    while i < ins0.len;
+    acc' = acc.push(ins0[i] else #outOfBounds -> -1);
+  };
+  init_stk: [int] = match s3_node_at(zir, nid).kind {
+    #lambda(body, _, _) -> [body],
+    kind -> s3_push_child_regions(zir, kind, []),
+  };
+  walk = loop {
+    initial .stk: [int] = init_stk;
+    initial .out: [int] = seed.acc;
+    while stk.len > 0;
+    (raw_rest, child_rid) = stk.pop() else #empty -> ([], -1);
+    rest: [int] = raw_rest;
+    if child_rid >= 0 && child_rid < zir.regions.len {
+      reg = s3_region_at(zir, child_rid);
+      o1 = loop j {
+        initial .a: [int] = out;
+        while j < reg.results.len;
+        a' = a.push(reg.results[j] else #outOfBounds -> -1);
+      };
+      step = loop j {
+        initial .a: [int] = o1.a;
+        initial .s: [int] = rest;
+        while j < reg.nodes.len;
+        cnid = reg.nodes[j] else #outOfBounds -> -1;
+        copt = module_opt_node(opt, cnid);
+        a1 = match copt.cse_alias { #some(al) -> a.push(al), #none -> a };
+        cins = s3_node_ins(zir, cnid);
+        a2 = loop k {
+          initial .b: [int] = a1;
+          while k < cins.len;
+          b' = b.push(cins[k] else #outOfBounds -> -1);
+        };
+        s1 = match s3_node_at(zir, cnid).kind {
+          #lambda(body, _, _) -> s.push(body),
+          ck -> s3_push_child_regions(zir, ck, s),
+        };
+        a' = a2.b;
+        s' = s1;
+      };
+      out' = step.a;
+      stk' = step.s;
+    } else {
+      stk' = rest;
+    };
+  };
+  walk.out
+}
+
+/// Computes `(pos_map, topo_depths)` for [node_order] inside [rid].
+compute_depths_and_pos(zir: ZirModule, opt: ModuleOptPlan, rid: int, node_order: [int]) -> (
+  int ->? int,
+  [int],
+) {
+  pm = loop i {
+    initial .m: int ->? int = {};
+    while i < node_order.len;
+    nid = node_order[i] else #outOfBounds -> -1;
+    m' = m.set(nid, i);
+  };
+  dp = loop dst {
+    initial .depths: [int] = [];
+    while dst < node_order.len;
+    nid = node_order[dst] else #outOfBounds -> -1;
+    uses = collect_node_uses(zir, opt, nid);
+    mx = loop j {
+      initial .d: int = 0;
+      while j < uses.len;
+      iv = uses[j] else #outOfBounds -> -1;
+      cand = if iv >= 0 && iv < zir.values.len {
+        vd = s3_vdef_at(zir, iv);
+        if vd.region == rid {
+          match vd.origin {
+            #nodeOutput(src_n, _) -> match pm.m.get(src_n) {
+              #notFound -> 0,
+              src -> if src < dst { (depths[src] else #outOfBounds -> 0) + 1 } else { 0 },
+            },
+            #regionParam(_, _) -> 0,
+          }
+        } else { 0 }
+      } else { 0 };
+      if cand > d {
+        d' = cand;
+      };
+    };
+    depths' = depths.push(mx.d);
+  };
+  (pm.m, dp.depths)
+}
+
+/// Returns `true` iff [src_node] transitively depends on [target_node] inside [rid].
+slp_node_depends_on(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  rid: int,
+  pos_map: int ->? int,
+  depths: [int],
+  src_node: int,
+  target_node: int,
+) -> bool {
+  min_depth = match pos_map.get(target_node) { #notFound -> 0, p -> depths[p] else #outOfBounds -> 0 };
+  walk = loop {
+    initial .stk: [int] = [src_node];
+    initial .vis: Set(int) = {};
+    initial .hit: bool = false;
+    while stk.len > 0 && !hit;
+    (raw_rest, cur) = stk.pop() else #empty -> ([], -1);
+    rest: [int] = raw_rest;
+    if vis.contains(cur) {
+      stk' = rest;
+    } else {
+      vis' = vis.insert(cur);
+      uses = collect_node_uses(zir, opt, cur);
+      inner = loop j {
+        initial .s: [int] = rest;
+        initial .h: bool = false;
+        while j < uses.len && !h;
+        iv = uses[j] else #outOfBounds -> -1;
+        (ns, nh): ([int], bool) = if iv >= 0 && iv < zir.values.len {
+          vd = s3_vdef_at(zir, iv);
+          if vd.region == rid {
+            match vd.origin {
+              #nodeOutput(dep, _) -> if dep == target_node { (s, true) } else {
+                match pos_map.get(dep) {
+                  #notFound -> (s, false),
+                  p -> if (depths[p] else #outOfBounds -> 0) >= min_depth { (s.push(dep), false) } else {
+                    (s, false)
+                  },
+                }
+              },
+              #regionParam(_, _) -> (s, false),
+            }
+          } else { (s, false) }
+        } else { (s, false) };
+        s' = ns;
+        h' = nh;
+      };
+      stk' = inner.s;
+      hit' = inner.h;
+    };
+  };
+  walk.hit
+}

@@ -1,0 +1,72 @@
+import zir.ir_ops.{PrimOp};
+
+//! Shared ML compiler-pushdown AST types (`Wave O27`).
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/ml_match.rs & ml_match_dense.rs
+
+import intern.interner.{SymId};
+
+/// Record field symbols extracted structurally from `RecordGet` nodes for a packed `Q4_0` matrix.
+struct Q4Fields { rows: SymId, cols: SymId, scales: SymId, qs: SymId }
+
+/// Record field symbols extracted structurally from `RecordGet` nodes for a quantized `Q8_0` input.
+struct Q8Fields { scales: SymId, qs: SymId }
+
+/// Pure scalar `f64` expression tree over element `x = row[j]` for elementwise `[f64] -> [f64]` maps.
+type ScalarF64Expr = #input
+  | #constF64(f64)
+  | #neg(ScalarF64Expr)
+  | #add(ScalarF64Expr, ScalarF64Expr)
+  | #sub(ScalarF64Expr, ScalarF64Expr)
+  | #mul(ScalarF64Expr, ScalarF64Expr)
+  | #div(ScalarF64Expr, ScalarF64Expr);
+
+/// A dimension resolved either from a function parameter index or a compile-time positive constant.
+type DimVal = #param(int) | #constDim(int);
+
+/// Three-dimensional contraction shape `(rows, in_d, out_d)`.
+struct DimSpec { rows: DimVal, in_d: DimVal, out_d: DimVal }
+
+/// Recognized general-purpose ML kernel ready for native lowering.
+type MlKernel = #q4Q8Gemv(Q4Fields, Q8Fields, int, int, int, int)
+  | #flatLinearFwd(DimSpec, bool)
+  | #flatLinearDw(DimSpec)
+  | #flatLinearDx(DimSpec)
+  | #flatLinearDb(DimVal, DimVal)
+  | #rmsNorm(f64)
+  | #adamW(SymId, SymId, SymId, f64, f64, f64, f64, f64)
+  | #elemF64Map(ScalarF64Expr)
+  | #truncF64ToInt
+  | #pow2IntToF64
+  | #expF64
+  | #multiHeadAttnStep(SymId, SymId, int, int, int);
+
+/// Returns `true` when [a] and [b] are equal [DimVal] values.
+dim_val_eq(a: DimVal, b: DimVal) -> bool = match a {
+  #param(pa) -> match b { #param(pb) -> pa == pb, _ -> false },
+  #constDim(ca) -> match b { #constDim(cb) -> ca == cb, _ -> false },
+};
+
+/// Maps supported [PrimOp] variants to deterministic discriminant codes for equality checks.
+zv_prim_code(op: PrimOp) -> int = match op {
+  #add -> 1,
+  #sub -> 2,
+  #mul -> 3,
+  #div -> 4,
+  #mod -> 5,
+  #neg -> 6,
+  #abs -> 7,
+  #lt -> 8,
+  #bitAnd -> 9,
+  #bitOr -> 10,
+  #bitXor -> 11,
+  #shl -> 12,
+  #shr -> 13,
+  #arrayMake -> 14,
+  #arrayGet -> 15,
+  #arrayLen -> 16,
+  #arrayPush -> 17,
+  #recordMake -> 18,
+  #castToF64 -> 19,
+  _ -> 0,
+};

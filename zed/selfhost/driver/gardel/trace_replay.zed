@@ -6,6 +6,18 @@ import diag.text_util.{diag_int_dec, json_quote_str};
 
 import hash.hasher.{hasher_new};
 
+/// Module constant/helper `TRACE_DOMAIN_TAG`.
+local TRACE_DOMAIN_TAG = "zedc.trace.v1";
+
+/// Module constant/helper `REPLAY_CHECK_SCHEMA`.
+local REPLAY_CHECK_SCHEMA = "zedc.replay_check.v1";
+
+/// Module constant/helper `NO_EVENT_SEQ`.
+local NO_EVENT_SEQ = -1;
+
+/// Module constant/helper `ZERO_LIVE_OBJECTS`.
+local ZERO_LIVE_OBJECTS = 0;
+
 /// One recorded port event inside a canonical JSONL trace.
 ///
 /// ## Fields
@@ -22,11 +34,41 @@ struct TraceEventRecord {
   step_hash: Utf8String,
 }
 
+/// Full canonical deterministic execution trace.
+///
+/// ## Fields
+/// - [source_hash]: Source unit BLAKE3 hex digest.
+/// - [has_initial_mono]: `true` when [initial_monotonic_ns] is recorded.
+/// - [initial_monotonic_ns]: Initial monotonic clock seed in nanoseconds.
+/// - [return_surface]: Surface-formatted return value.
+/// - [return_canonical]: Canonical serialized return value.
+/// - [stdout_text]: Captured stdout UTF-8 text.
+/// - [stderr_text]: Captured stderr UTF-8 text.
+/// - [live_objects]: Perceus live object count at exit (must be `0`).
+/// - [merkle_root]: 64-hex Merkle root over port events.
+/// - [chain_tip]: 64-hex hash chain tip.
+/// - [events]: Ordered recorded port events.
+/// - [trace_digest]: 64-hex BLAKE3 commitment over the trace.
+struct CanonicalTrace {
+  source_hash: Utf8String,
+  has_initial_mono: bool,
+  initial_monotonic_ns: int,
+  return_surface: Utf8String,
+  return_canonical: Utf8String,
+  stdout_text: Utf8String,
+  stderr_text: Utf8String,
+  live_objects: int,
+  merkle_root: Utf8String,
+  chain_tip: Utf8String,
+  events: [TraceEventRecord],
+  trace_digest: Utf8String,
+}
+
 /// One structured divergence detected during `zedc replay --check`.
 ///
 /// ## Fields
-/// - [kind]: Divergence kind (`"return_value"`, `"stdout"`, `"live_objects"`, `"port_call"`, `"merkle_root"`,
-///   ...).
+/// - [kind]: Divergence kind (`"return_value"`, `"stdout"`, `"stderr"`, `"live_objects"`, `"port_call"`,
+///   `"merkle_root"`, `"chain_tip"`, `"event_count"`).
 /// - [seq]: Event index (`-1` when not event-specific).
 /// - [expected]: Expected recorded value.
 /// - [actual]: Replayed actual value.
@@ -66,11 +108,142 @@ compute_trace_commitment(
   merkle_root: Utf8String,
   event_count: int,
 ) -> Utf8String = hasher_new(#cert)
-  .write_str("zedc.trace.v1")
+  .write_str(TRACE_DOMAIN_TAG)
   .write_str(source_hash)
   .write_str(return_canonical)
   .write_str(merkle_root)
   .write_u64(event_count).finish.to_hex;
+
+/// Computes the full BLAKE3 commitment digest over a [CanonicalTrace].
+///
+/// ## Params
+/// - [tr]: Trace to commit.
+///
+/// ## Returns
+/// 64-character lowercase hex BLAKE3 digest.
+compute_trace_digest(tr: CanonicalTrace) -> Utf8String = hasher_new(#cert)
+  .write_str(TRACE_DOMAIN_TAG)
+  .write_str(tr.source_hash)
+  .write_str(tr.return_canonical)
+  .write_str(tr.stdout_text)
+  .write_str(tr.stderr_text)
+  .write_u64(tr.live_objects)
+  .write_str(tr.merkle_root)
+  .write_str(tr.chain_tip)
+  .write_u64(tr.events.len).finish.to_hex;
+
+/// Formats a single [TraceEventRecord] into a compact comparable summary string.
+local format_event_summary(ev: TraceEventRecord) -> Utf8String = ev.port
+  ++ "."
+  ++ ev.op
+  ++ "("
+  ++ ev.detail
+  ++ ")#"
+  ++ ev.step_hash;
+
+/// Appends a divergence record to [divs] when [expected] differs from [actual].
+local check_field_eq(
+  divs: [TraceDivergence],
+  kind: Utf8String,
+  seq: int,
+  expected: Utf8String,
+  actual: Utf8String,
+) -> [TraceDivergence] = if expected == actual { divs } else {
+  divs.push(TraceDivergence(kind:, seq:, expected:, actual:))
+};
+
+/// Pairwise compares expected and actual [TraceEventRecord] streams in `O(n)` time.
+///
+/// ## Params
+/// - [expected]: Recorded trace events.
+/// - [actual]: Replayed trace events.
+/// - [divs]: Initial divergence list.
+///
+/// ## Returns
+/// Updated divergence list containing every per-event mismatch.
+compare_trace_events(
+  expected: [TraceEventRecord],
+  actual: [TraceEventRecord],
+  divs: [TraceDivergence],
+) -> [TraceDivergence] {
+  d0 = if expected.len != actual.len {
+    divs.push(
+      TraceDivergence(
+        kind: "event_count",
+        seq: NO_EVENT_SEQ,
+        expected: diag_int_dec(expected.len),
+        actual: diag_int_dec(actual.len),
+      ),
+    )
+  } else { divs };
+  common = if expected.len < actual.len { expected.len } else { actual.len };
+  fin = loop i {
+    initial .out: [TraceDivergence] = d0;
+    while i < common;
+    out' = match expected[i] {
+      #outOfBounds -> out,
+      ev -> match actual[i] {
+        #outOfBounds -> out,
+        av -> {
+          same = ev.seq == av.seq
+            && ev.port == av.port
+            && ev.op == av.op
+            && ev.detail == av.detail
+            && ev.step_hash == av.step_hash;
+          if same { out } else {
+            out.push(
+              TraceDivergence(
+                kind: "port_call",
+                seq: ev.seq,
+                expected: format_event_summary(ev),
+                actual: format_event_summary(av),
+              ),
+            )
+          }
+        },
+      },
+    };
+  };
+  fin.out
+}
+
+/// Verifies a replayed [actual] trace against a recorded [expected] trace (`zedc replay --check`).
+///
+/// ## Params
+/// - [expected]: Recorded canonical trace.
+/// - [actual]: Replayed canonical trace.
+///
+/// ## Returns
+/// Structured [TraceCheckReport] recording all divergences and match status.
+replay_check_trace(expected: CanonicalTrace, actual: CanonicalTrace) -> TraceCheckReport {
+  d0: [TraceDivergence] = [];
+  d1 = check_field_eq(d0, "return_value", NO_EVENT_SEQ, expected.return_canonical, actual.return_canonical);
+  d2 = check_field_eq(d1, "stdout", NO_EVENT_SEQ, expected.stdout_text, actual.stdout_text);
+  d3 = check_field_eq(d2, "stderr", NO_EVENT_SEQ, expected.stderr_text, actual.stderr_text);
+  d4 = if actual.live_objects != ZERO_LIVE_OBJECTS {
+    d3.push(
+      TraceDivergence(
+        kind: "live_objects",
+        seq: NO_EVENT_SEQ,
+        expected: diag_int_dec(ZERO_LIVE_OBJECTS),
+        actual: diag_int_dec(actual.live_objects),
+      ),
+    )
+  } else { d3 };
+  d5 = check_field_eq(d4, "merkle_root", NO_EVENT_SEQ, expected.merkle_root, actual.merkle_root);
+  d6 = check_field_eq(d5, "chain_tip", NO_EVENT_SEQ, expected.chain_tip, actual.chain_tip);
+  divs = compare_trace_events(expected.events, actual.events, d6);
+  verified = if expected.events.len < actual.events.len { expected.events.len } else { actual.events.len };
+  matched = divs.len == ZERO_LIVE_OBJECTS && actual.live_objects == ZERO_LIVE_OBJECTS;
+  TraceCheckReport(
+    matched:,
+    events_verified: verified,
+    live_objects: actual.live_objects,
+    expected_merkle_root: expected.merkle_root,
+    actual_merkle_root: actual.merkle_root,
+    divergences: divs,
+  )
+}
 
 /// Renders a [TraceCheckReport] in deterministic JSON (`zedc.replay_check.v1`).
 ///
@@ -81,7 +254,9 @@ compute_trace_commitment(
 /// RFC 8259 JSON object string.
 render_trace_check_json(rep: TraceCheckReport) -> Utf8String {
   m_str = if rep.matched { "true" } else { "false" };
-  "{\"schema\":\"zedc.replay_check.v1\",\"matched\":"
+  "{\"schema\":"
+    ++ json_quote_str(REPLAY_CHECK_SCHEMA)
+    ++ ",\"matched\":"
     ++ m_str
     ++ ",\"events_verified\":"
     ++ diag_int_dec(rep.events_verified)
@@ -94,4 +269,40 @@ render_trace_check_json(rep: TraceCheckReport) -> Utf8String {
     ++ ",\"divergence_count\":"
     ++ diag_int_dec(rep.divergences.len)
     ++ "}"
+}
+
+/// Renders a [TraceCheckReport] as a concise human-readable diagnostic summary.
+///
+/// ## Params
+/// - [rep]: Verification report.
+///
+/// ## Returns
+/// Plain-text report string.
+render_trace_check_plain(rep: TraceCheckReport) -> Utf8String {
+  status = if rep.matched { "PASS" } else { "FAIL" };
+  header = "replay --check "
+    ++ status
+    ++ ": events="
+    ++ diag_int_dec(rep.events_verified)
+    ++ " live_objects="
+    ++ diag_int_dec(rep.live_objects)
+    ++ " divergences="
+    ++ diag_int_dec(rep.divergences.len);
+  fin = loop i {
+    initial .acc = header;
+    while i < rep.divergences.len;
+    acc' = match rep.divergences[i] {
+      #outOfBounds -> acc,
+      d -> acc
+        ++ "\n  ["
+        ++ d.kind
+        ++ " seq="
+        ++ diag_int_dec(d.seq)
+        ++ "] expected="
+        ++ d.expected
+        ++ " actual="
+        ++ d.actual,
+    };
+  };
+  fin.acc
 }

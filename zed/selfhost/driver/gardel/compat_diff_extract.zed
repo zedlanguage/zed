@@ -1,14 +1,55 @@
-//! Port-capability mapping and C ABI alignment solver for `zedc diff --compat`.
+//! Port-capability mapping, declaration surface model, and C ABI alignment solver for `zedc diff --compat`.
 //!
 //! Mirrors: crates/zed-driver/src/gardel/compat_diff_extract.rs 1-to-1 (`PortCaps = []`).
 
+import driver.gardel.compat_diff_types.{CompatType};
+
+/// Module constant/helper `MIN_ALIGN`.
+local MIN_ALIGN = 1;
+
+/// Extracted public function or method signature for compatibility diffing.
+struct CompatFunc {
+  name: Utf8String,
+  kind: Utf8String,
+  param_types: [CompatType],
+  ret_type: CompatType,
+  ports: [Utf8String],
+  c_export_name: Utf8String,
+}
+
+/// Extracted struct field descriptor.
+struct CompatField { name: Utf8String, ty: CompatType, has_default: bool, byte_size: int, byte_align: int }
+
+/// Extracted public struct descriptor with C ABI layout metadata.
+struct CompatStruct {
+  name: Utf8String,
+  is_foreign: bool,
+  pack: int,
+  min_align: int,
+  fields: [CompatField],
+  abi_size: int,
+  abi_align: int,
+}
+
+/// Extracted public type alias descriptor.
+struct CompatTypeAlias { name: Utf8String, target: CompatType }
+
+/// Extracted public value binding descriptor.
+struct CompatValue { name: Utf8String, ty: CompatType }
+
+/// Complete extracted public API/ABI surface for one compilation unit.
+struct CompatSurface {
+  unit: Utf8String,
+  funcs: [CompatFunc],
+  structs: [CompatStruct],
+  aliases: [CompatTypeAlias],
+  values: [CompatValue],
+}
+
+/// Computed C ABI `(size, align)` summary for a struct layout.
+struct CompatStructLayout { size: int, align: int }
+
 /// Maps host port field names (`"stdout"`, `"fs"`, `"clock"`, `"net"`, ...) to canonical port names.
-///
-/// ## Params
-/// - [field]: Member field identifier.
-///
-/// ## Returns
-/// Canonical port name, or `#none`.
 port_name_from_field(field: Utf8String) -> Utf8String | #none = if field == "stdout"
   || field == "stderr"
   || field == "stdin" { "Stdio" } else if field == "fs"
@@ -25,70 +66,88 @@ port_name_from_field(field: Utf8String) -> Utf8String | #none = if field == "std
   "Store"
 } else if field == "pmu" { "Pmu" } else { #none };
 
-/// Rounds byte [offset] upward to power-of-two [align] (`align <= 0` returns [offset]).
-///
-/// ## Params
-/// - [offset]: Current struct byte offset.
-/// - [align]: Required positive alignment.
-///
-/// ## Returns
-/// Aligned byte offset.
-compat_align_up(offset: int, align: int) -> int = if align <= 1 { offset } else {
+/// Returns `true` iff [xs] contains string [needle].
+local str_list_contains(xs: [Utf8String], needle: Utf8String) -> bool {
+  fin = loop i {
+    initial .hit = false;
+    while !hit && i < xs.len;
+    hit' = match xs[i] { #outOfBounds -> false, s -> s == needle };
+  };
+  fin.hit
+}
+
+/// Collects deduplicated canonical port names referenced by a list of member [fields].
+collect_ports_from_fields(fields: [Utf8String]) -> [Utf8String] {
+  fin = loop i {
+    initial .out: [Utf8String] = [];
+    while i < fields.len;
+    out' = match fields[i] {
+      #outOfBounds -> out,
+      f -> match port_name_from_field(f) {
+        #none -> out,
+        p -> if str_list_contains(out, p) { out } else { out.push(p) },
+      },
+    };
+  };
+  fin.out
+}
+
+/// Rounds byte [offset] upward to power-of-two [align] (`align <= 1` returns [offset]).
+compat_align_up(offset: int, align: int) -> int = if align <= MIN_ALIGN { offset } else {
   rem = offset mod align;
   if rem == 0 { offset } else { offset + (align - rem) }
 };
 
-/// Computed C ABI `(size, align)` summary for a struct layout.
-///
-/// ## Fields
-/// - [size]: Total padded byte size.
-/// - [align]: Overall struct byte alignment.
-struct CompatStructLayout { size: int, align: int }
-
 /// Computes total C ABI `(size, align)` from parallel field sizes [sizes] and alignments [aligns].
-///
-/// ## Params
-/// - [sizes]: Per-field byte sizes.
-/// - [aligns]: Per-field alignments.
-/// - [pack]: Optional `@packed(n)` cap (`0` disables packing).
-/// - [min_align]: Optional `@align(n)` minimum (`1` default).
-///
-/// ## Returns
-/// Solved [CompatStructLayout].
 solve_compat_struct_layout(sizes: [int], aligns: [int], pack: int, min_align: int) -> CompatStructLayout {
-  base_al = if min_align > 1 { min_align } else { 1 };
-  st = solve_layout_step(sizes, aligns, pack, 0, sizes.len, 0, base_al);
-  CompatStructLayout(size: compat_align_up(st.size, st.align), align: st.align)
+  base_al = if min_align > MIN_ALIGN { min_align } else { MIN_ALIGN };
+  fin = loop i {
+    initial .offset = 0;
+    initial .max_al = base_al;
+    while i < sizes.len;
+    fsz = sizes[i] else #outOfBounds -> 0;
+    raw_al = aligns[i] else #outOfBounds -> MIN_ALIGN;
+    fal = if raw_al > MIN_ALIGN { raw_al } else { MIN_ALIGN };
+    eff = if pack > 0 && fal > pack { pack } else { fal };
+    offset' = compat_align_up(offset, eff) + fsz;
+    max_al' = if eff > max_al { eff } else { max_al };
+  };
+  CompatStructLayout(size: compat_align_up(fin.offset, fin.max_al), align: fin.max_al)
 }
 
-/// Iterative layout step folding fields into `(offset, max_align)`.
-///
-/// ## Params
-/// - [sizes]: Field sizes.
-/// - [aligns]: Field alignments.
-/// - [pack]: Pack cap (`0` = none).
-/// - [idx]: Current field index.
-/// - [rem]: Remaining fuel.
-/// - [offset]: Running byte offset.
-/// - [max_al]: Running max alignment.
-///
-/// ## Returns
-/// Unpadded `(offset, max_al)` pair in [CompatStructLayout].
-local solve_layout_step(
-  sizes: [int],
-  aligns: [int],
-  pack: int,
-  idx: int,
-  rem: int,
-  offset: int,
-  max_al: int,
-) -> CompatStructLayout = if rem <= 0 || idx >= sizes.len {
-  CompatStructLayout(size: offset, align: max_al)
-} else {
-  fsz = match sizes[idx] { #outOfBounds -> 0, v -> v };
-  fal = match aligns[idx] { #outOfBounds -> 1, v -> if v > 1 { v } else { 1 } };
-  eff = if pack > 0 && fal > pack { pack } else { fal };
-  next_off = compat_align_up(offset, eff) + fsz;
-  next_al = if eff > max_al { eff } else { max_al };
-  solve_layout_step(sizes, aligns, pack, idx + 1, rem - 1, next_off, next_al)
-};
+/// Solves C ABI `(abi_size, abi_align)` for one [CompatStruct] from its field descriptors.
+solve_struct_decl_layout(st: CompatStruct) -> CompatStruct {
+  fin = loop i {
+    initial .szs: [int] = [];
+    initial .als: [int] = [];
+    while i < st.fields.len;
+    szs' = match st.fields[i] { #outOfBounds -> szs, f -> szs.push(f.byte_size) };
+    als' = match st.fields[i] { #outOfBounds -> als, f -> als.push(f.byte_align) };
+  };
+  lay = solve_compat_struct_layout(fin.szs, fin.als, st.pack, st.min_align);
+  CompatStruct(
+    name: st.name,
+    is_foreign: st.is_foreign,
+    pack: st.pack,
+    min_align: st.min_align,
+    fields: st.fields,
+    abi_size: lay.size,
+    abi_align: lay.align,
+  )
+}
+
+/// Populates solved C ABI layouts on every struct in [surf].
+compute_surface_layouts(surf: CompatSurface) -> CompatSurface {
+  fin = loop i {
+    initial .out: [CompatStruct] = [];
+    while i < surf.structs.len;
+    out' = match surf.structs[i] { #outOfBounds -> out, st -> out.push(solve_struct_decl_layout(st)) };
+  };
+  CompatSurface(
+    unit: surf.unit,
+    funcs: surf.funcs,
+    structs: fin.out,
+    aliases: surf.aliases,
+    values: surf.values,
+  )
+}

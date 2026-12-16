@@ -1,8 +1,17 @@
-//! Interior-tile boundary unswitching (`tile_middle_unswitch_boundaries`) for 2D wavefront kernels.
+//! Interior-tile boundary unswitching (`tile_middle_unswitch_boundaries`) and generalized `u8`/`i64`/scalar
+//! tile input descriptors for `W7` 2D tiled wavefront kernels.
 //!
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/unswitch.rs
 
-/// Coordinates of a tile `(r0..r1, c0..c1)` inside an `rows x cols` 2D grid (`TileBounds2d`).
+import codegen.loop_gen_body.{BodyBinOp, BodyInst, BodyUnOp, LoopBodyProgram, compute_loop_body_digest};
+
+/// Parameter slot index carrying the row coordinate `r` in a `Wavefront2D` [LoopBodyProgram].
+ROW_PARAM_SLOT = 5;
+
+/// Parameter slot index carrying the column coordinate `c` in a `Wavefront2D` [LoopBodyProgram].
+COL_PARAM_SLOT = 6;
+
+/// Coordinates of a tile `(r0..r1, c0..c1)` inside a `rows x cols` 2D grid (`TileBounds2d`).
 ///
 /// ## Fields
 /// - [r0]: Inclusive starting row index of the tile.
@@ -13,8 +22,7 @@
 /// - [cols]: Total grid columns.
 struct TileBounds2d { r0: int, r1: int, c0: int, c1: int, rows: int, cols: int }
 
-/// Returns `true` when [t] is strictly interior (`r0 >= 1`, `c0 >= 1`, `r1 <= rows`, `c1 <= cols`) so all
-/// `i == 0` / `j == 0` boundary checks can be unswitched out of the inner tile kernel.
+/// Returns `true` when [t] is strictly interior (`r0 >= 1`, `c0 >= 1`, `r1 <= rows`, `c1 <= cols`).
 ///
 /// ## Params
 /// - [t]: [TileBounds2d].
@@ -27,3 +35,244 @@ tile_is_strictly_interior(t: TileBounds2d) -> bool = t.r0 >= 1
   && t.c1 > t.c0
   && t.r1 <= t.rows
   && t.c1 <= t.cols;
+
+/// Classification of a 2D wavefront tile `(r0..r1, c0..c1)` for boundary unswitching.
+type WavefrontTileRegion = #border | #interior;
+
+/// Classifies a 2D wavefront tile origin `(r0, c0)` as `#interior` iff `r0 > 0 && c0 > 0`.
+classify_tile_region(r0: int, c0: int) -> WavefrontTileRegion = if r0 > 0
+  && c0 > 0 then #interior else #border;
+
+/// Element representation of a read-only 1D input sequence (`a` or `b`) in `WavefrontFamilyEnv`.
+type SeqElemKind = #none | #u8 | #i64;
+
+/// Input layout descriptor for a compiled 2D tiled wavefront tile callback.
+///
+/// ## Fields
+/// - [a_kind]: Element kind of row sequence `a`.
+/// - [b_kind]: Element kind of column sequence `b`.
+/// - [extra_count]: Number of loop-invariant captured `i64` scalars in `extras_ptr`.
+struct WavefrontTileInputSpec { a_kind: SeqElemKind, b_kind: SeqElemKind, extra_count: int }
+
+/// Default input layout descriptor (`u8` sequences with zero captured extras).
+wavefront_tile_input_spec_default() -> WavefrontTileInputSpec = WavefrontTileInputSpec(
+  a_kind: #u8,
+  b_kind: #u8,
+  extra_count: 0,
+);
+
+/// Result of interior-tile boundary unswitching (`tile_middle_unswitch_boundaries`) on a `Wavefront2D`
+/// [LoopBodyProgram].
+///
+/// ## Fields
+/// - [interior_body]: Specialized interior-tile body (`r >= 2 && c >= 2`) when any check was eliminated.
+/// - [eliminated_selects]: Number of boundary `#select` nodes eliminated on interior tiles.
+/// - [eliminated_boundary_cmps]: Number of `r`/`c` boundary comparisons folded to constants.
+struct Wavefront2DUnswitchPlan {
+  interior_body: #none | #some(LoopBodyProgram),
+  eliminated_selects: int,
+  eliminated_boundary_cmps: int,
+}
+
+/// Abstract domain value tracked per instruction slot during interior-tile boundary unswitching.
+local type AbsVal = #unknown | #geTwo | #constInt(int) | #constBool(bool);
+
+/// Evaluates `x <op> k` where `x >= 2` is statically proven on interior tiles.
+local eval_ge2_cmp(op: BodyBinOp, k: int) -> #none | #some(bool) = match op {
+  #eq -> if k <= 1 then #some(false) else #none,
+  #ne -> if k <= 1 then #some(true) else #none,
+  #lt -> if k <= 2 then #some(false) else #none,
+  #le -> if k <= 1 then #some(false) else #none,
+  #gt -> if k <= 1 then #some(true) else #none,
+  #ge -> if k <= 2 then #some(true) else #none,
+  _ -> #none,
+};
+
+/// Swaps operand order for comparison opcodes (`a <op> b` <-> `b <flip(op)> a`).
+local flip_cmp(op: BodyBinOp) -> #none | #some(BodyBinOp) = match op {
+  #eq -> #some(#eq),
+  #ne -> #some(#ne),
+  #lt -> #some(#gt),
+  #le -> #some(#ge),
+  #gt -> #some(#lt),
+  #ge -> #some(#le),
+  _ -> #none,
+};
+
+/// Folds a binary instruction under abstract interior-tile facts, returning `(const_bool, is_boundary_cmp)`.
+local fold_interior_bin(op: BodyBinOp, a: AbsVal, b: AbsVal) -> #none | #some((bool, bool)) = match (a, b) {
+  (#geTwo, #constInt(k)) -> match eval_ge2_cmp(op, k) { #none -> #none, #some(v) -> #some((v, true)) },
+  (#constInt(k), #geTwo) -> match flip_cmp(op) {
+    #none -> #none,
+    #some(fop) -> match eval_ge2_cmp(fop, k) { #none -> #none, #some(v) -> #some((v, true)) },
+  },
+  (#constBool(x), #constBool(y)) -> match op {
+    #and -> #some((x && y, false)),
+    #or -> #some((x || y, false)),
+    #xor -> #some((x != y, false)),
+    _ -> #none,
+  },
+  (#constBool(x), _) -> if !x && op == #and then #some((false, false)) else if x && op == #or then #some(
+    (true, false),
+  ) else #none,
+  (_, #constBool(y)) -> if !y && op == #and then #some((false, false)) else if y && op == #or then #some(
+    (true, false),
+  ) else #none,
+  _ -> #none,
+};
+
+/// Resolves an operand slot through [alias], defaulting to [slot] if out of bounds.
+local alias_of(alias: [int], slot: int) -> int = alias[slot] else #outOfBounds -> slot;
+
+/// Rewrites operand slots in [inst] using [table].
+local remap_inst(inst: BodyInst, table: [int]) -> BodyInst = match inst {
+  #un(op, a) -> #un(op, alias_of(table, a)),
+  #bin(op, a, b) -> #bin(op, alias_of(table, a), alias_of(table, b)),
+  #select(c, t, e) -> #select(alias_of(table, c), alias_of(table, t), alias_of(table, e)),
+  #guardFail(c, f, atom_id) -> #guardFail(alias_of(table, c), f, atom_id),
+  other -> other,
+};
+
+/// Marks live instructions backward from [root] via explicit stack traversal.
+local compute_live_mask(insts: [BodyInst], root: int) -> [bool] {
+  n = insts.len;
+  init_live = loop i {
+    initial .arr: [bool] = [];
+    while i < n;
+    arr' = arr.push(false);
+  }.arr;
+  loop step {
+    initial .live: [bool] = init_live;
+    initial stack: [int] = [root];
+    while stack.len > 0 && step < n * 4 + 4;
+    (raw_stack, cur) = stack.pop() else #empty -> ([], -1);
+    base_stack: [int] = raw_stack;
+    already = if cur < 0 || cur >= n then true else (live[cur] else #outOfBounds -> true);
+    if !already {
+      live' = live.set(cur, true) else #outOfBounds -> live;
+      inst = insts[cur] else #outOfBounds -> #constInt(0);
+      stack' = match inst {
+        #un(_, a) -> base_stack.push(a),
+        #bin(_, a, b) -> base_stack.push(a).push(b),
+        #select(c, t, e) -> base_stack.push(c).push(t).push(e),
+        #guardFail(c, _, _) -> base_stack.push(c),
+        _ -> base_stack,
+      };
+    } else {
+      stack' = base_stack;
+    };
+  }.live
+}
+
+/// Compacts live instructions after interior-tile folding and recomputes the BLAKE3 digest.
+local compact_live_body(
+  orig: LoopBodyProgram,
+  insts: [BodyInst],
+  alias: [int],
+  raw_result: int,
+) -> LoopBodyProgram {
+  n = insts.len;
+  root = alias_of(alias, raw_result);
+  live = compute_live_mask(insts, root);
+  init_remap = loop i {
+    initial .arr: [int] = [];
+    while i < n;
+    arr' = arr.push(0);
+  }.arr;
+  built = loop i {
+    initial .remap: [int] = init_remap;
+    initial .out: [BodyInst] = [];
+    initial .has_gf = false;
+    while i < n;
+    is_live = live[i] else #outOfBounds -> false;
+    if is_live {
+      new_idx = out.len;
+      remap' = remap.set(i, new_idx) else #outOfBounds -> remap;
+      raw = insts[i] else #outOfBounds -> #constInt(0);
+      rw = remap_inst(raw, remap);
+      out' = out.push(rw);
+      has_gf' = has_gf || match rw { #guardFail(_, _, _) -> true, _ -> false };
+    };
+  };
+  result_slot = alias_of(built.remap, root);
+  digest = compute_loop_body_digest(
+    orig.kind,
+    orig.param_count,
+    built.out,
+    result_slot,
+    built.has_gf,
+    orig.module_alpha_digest,
+  );
+  LoopBodyProgram(
+    kind: orig.kind,
+    param_count: orig.param_count,
+    insts: built.out,
+    result_slot:,
+    has_guard_fail: built.has_gf,
+    module_alpha_digest: orig.module_alpha_digest,
+    digest:,
+  )
+}
+
+/// Applies interior-tile boundary unswitching (`tile_middle_unswitch_boundaries`) to a `Wavefront2D`
+/// [LoopBodyProgram], eliminating `r`/`c` boundary comparisons (`<= 1`, `== 0`, `== 1`, `< 2`) and dead
+/// boundary `#select` branches when `r0 > 0 && c0 > 0`.
+unswitch_wavefront_2d_interior_body(body: LoopBodyProgram) -> Wavefront2DUnswitchPlan {
+  n = body.insts.len;
+  pass = loop idx {
+    initial .abs: [AbsVal] = [];
+    initial .insts: [BodyInst] = [];
+    initial .alias: [int] = [];
+    initial .elim_sel = 0;
+    initial .elim_cmp = 0;
+    while idx < n;
+    raw = body.insts[idx] else #outOfBounds -> #constInt(0);
+    cur0 = remap_inst(raw, alias);
+    step = match cur0 {
+      #param(p) -> if p == ROW_PARAM_SLOT || p == COL_PARAM_SLOT then (cur0, #geTwo, idx, 0, 0) else (
+        cur0,
+        #unknown,
+        idx,
+        0,
+        0,
+      ),
+      #constInt(k) -> (cur0, #constInt(k), idx, 0, 0),
+      #constBool(b) -> (cur0, #constBool(b), idx, 0, 0),
+      #un(#not, a) -> match abs[a] else #outOfBounds -> #unknown {
+        #constBool(bv) -> (#constBool(!bv), #constBool(!bv), idx, 0, 0),
+        _ -> (cur0, #unknown, idx, 0, 0),
+      },
+      #bin(op, a, b) -> {
+        va = abs[a] else #outOfBounds -> #unknown;
+        vb = abs[b] else #outOfBounds -> #unknown;
+        match fold_interior_bin(op, va, vb) {
+          #none -> (cur0, #unknown, idx, 0, 0),
+          #some((bv, is_bcmp)) -> (#constBool(bv), #constBool(bv), idx, 0, if is_bcmp then 1 else 0),
+        }
+      },
+      #select(c, t, e) -> match abs[c] else #outOfBounds -> #unknown {
+        #constBool(bv) -> {
+          chosen = if bv then t else e;
+          chosen_abs = abs[chosen] else #outOfBounds -> #unknown;
+          (cur0, chosen_abs, chosen, 1, 0)
+        },
+        _ -> (cur0, #unknown, idx, 0, 0),
+      },
+      _ -> (cur0, #unknown, idx, 0, 0),
+    };
+    (cur_inst, cur_abs, cur_alias, d_sel, d_cmp) = step;
+    insts' = insts.push(cur_inst);
+    abs' = abs.push(cur_abs);
+    alias' = alias.push(cur_alias);
+    elim_sel' = elim_sel + d_sel;
+    elim_cmp' = elim_cmp + d_cmp;
+  };
+  interior_body: #none | #some(LoopBodyProgram) = if pass.elim_sel > 0 || pass.elim_cmp > 0 {
+    #some(compact_live_body(body, pass.insts, pass.alias, body.result_slot))
+  } else { #none };
+  Wavefront2DUnswitchPlan(
+    interior_body:,
+    eliminated_selects: pass.elim_sel,
+    eliminated_boundary_cmps: pass.elim_cmp,
+  )
+}

@@ -1,0 +1,436 @@
+//! General-purpose structural recognizers for multi-head scaled dot-product causal attention, range-reduced
+//! `exp(x)`, and AdamW helper sub-expressions (`Wave O27`).
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/ml_match_attn.rs
+
+import codegen.linalg.ml_types.{MlKernel, zv_prim_code};
+
+import codegen.linalg.ml_view_cg.{
+  ZirView,
+  zv_array_read,
+  zv_binary,
+  zv_const_f64,
+  zv_const_int,
+  zv_induction_slot,
+  zv_is_math_sqrt,
+  zv_producer,
+  zv_resolve,
+  zv_theta_of,
+  zv_theta_slots,
+  zv_theta_upper_bound,
+  zv_unary,
+};
+
+import codegen.s3_core.zir_nav.{s3_branches, s3_node_at, s3_node_ins, s3_node_outs, s3_region_at};
+
+import intern.interner.{SymId};
+
+import num.float.{canon_f64_get, f64_to_bits};
+
+import zir.ir.{ZirModule, zir_const_val};
+
+/// `log2(e) = 1 / ln(2)` range-reduction constant for degree-10 Horner `exp(x)`.
+local EXP_INV_LN2 = 1.4426950408889634;
+
+/// `ln(2)` range-reduction constant for degree-10 Horner `exp(x)`.
+local EXP_LN2 = 0.6931471805599453;
+
+/// `10! = 3628800.0` Horner denominator constant for `exp(x)`.
+local EXP_FACT10 = 3628800.0;
+
+/// Argument clamp threshold (`700.0`) for `exp(x)`.
+local EXP_CLAMP_VAL = 700.0;
+
+/// Tight tolerance for `1/ln(2)` and `ln(2)` constant matching.
+local EXP_TOL_TIGHT = 1.0e-12;
+
+/// Coarse tolerance for `10!` and clamp constant matching.
+local EXP_TOL_COARSE = 1.0e-6;
+
+/// Minimum inner `Theta` count required for multi-head causal attention recognition.
+local MHA_MIN_INNER_THETAS = 3;
+
+/// Returns `true` when [root] (through nested `Gamma`s) contains an `f64` constant within [tol] of [target].
+local has_f64_approx(m: ZirModule, root: int, target: f64, tol: f64) -> bool {
+  res = loop {
+    initial .stk: [int] = [root];
+    initial .hit: bool = false;
+    while stk.len > 0 && !hit;
+    (raw_rest, rid) = stk.pop() else #empty -> ([], -1);
+    rest: [int] = raw_rest;
+    if rid >= 0 && rid < m.regions.len {
+      reg = s3_region_at(m, rid);
+      inner = loop j {
+        initial .s: [int] = rest;
+        initial .h: bool = false;
+        while j < reg.nodes.len && !h;
+        nid = reg.nodes[j] else #outOfBounds -> -1;
+        (ns, nh): ([int], bool) = match s3_node_at(m, nid).kind {
+          #constVal(cid) -> match zir_const_val(m, cid) {
+            #some(#f64(fv)) -> {
+              diff = canon_f64_get(fv) - target;
+              ad = if diff < 0.0 { -diff } else { diff };
+              (s, ad <= tol)
+            },
+            _ -> (s, false),
+          },
+          #gamma(branches) -> {
+            bs = s3_branches(m, branches);
+            pushed = loop k {
+              initial .acc: [int] = s;
+              while k < bs.len;
+              acc' = acc.push(bs[k] else #outOfBounds -> -1);
+            };
+            (pushed.acc, false)
+          },
+          _ -> (s, false),
+        };
+        s' = ns;
+        h' = nh;
+      };
+      stk' = inner.s;
+      hit' = inner.h;
+    } else {
+      stk' = rest;
+    };
+  };
+  res.hit
+}
+
+/// Matches a 1-arg `f64 -> f64` range-reduced degree-10 Horner `exp(x)` helper by its exact mathematical
+/// constants (`1/ln(2)`, `ln(2)`, `10!`, clamp `700.0`).
+match_exp_f64(v: ZirView, params: [int], res: int) -> #none | #some(MlKernel) {
+  if params.len != 1 { #none } else {
+    match zv_producer(v, res) {
+      #none -> #none,
+      #some(nid) -> {
+        fbody = s3_node_at(v.m, nid).region;
+        ok = has_f64_approx(v.m, fbody, EXP_INV_LN2, EXP_TOL_TIGHT)
+          && has_f64_approx(v.m, fbody, EXP_LN2, EXP_TOL_TIGHT)
+          && has_f64_approx(v.m, fbody, EXP_FACT10, EXP_TOL_COARSE)
+          && has_f64_approx(v.m, fbody, EXP_CLAMP_VAL, EXP_TOL_COARSE);
+        if ok { #some(#expF64) } else { #none }
+      },
+    }
+  }
+}
+
+/// IEEE-754 binary64 bit-field constants for exact positive-integer extraction.
+local F64_BITS = {
+  #expShift -> 52,
+  #expMask -> 2047,
+  #expBias -> 1023,
+  #mantMask -> 4503599627370495,
+  #impBit -> 4503599627370496,
+};
+
+/// Extracts exact positive integer `k > 0` from [fv] when `fv == k` with zero fractional part.
+local f64_exact_pos_int(fv: f64) -> #none | #some(int) {
+  if fv <= 0.0 { #none } else {
+    bits = f64_to_bits(fv);
+    exp = bitAnd(shr(bits, F64_BITS[#expShift]), F64_BITS[#expMask]) - F64_BITS[#expBias];
+    mant = bitAnd(bits, F64_BITS[#mantMask]);
+    shift = F64_BITS[#expShift] - exp;
+    if exp < 0 || shift < 0 { #none } else {
+      full = bitOr(mant, F64_BITS[#impBit]);
+      if bitAnd(full, shl(1, shift) - 1) == 0 { #some(shr(full, shift)) } else { #none }
+    }
+  }
+}
+
+/// Extracts a positive integer head dimension from `1.0 / sqrt(head_dim)` produced by [nid].
+local inv_sqrt_arg_dim(v: ZirView, nid: int) -> #none | #some(int) {
+  outs = s3_node_outs(v.m, nid);
+  if outs.len == 0 { #none } else {
+    out0 = outs[0] else #outOfBounds -> -1;
+    match zv_binary(v, out0, zv_prim_code(#div)) {
+      #none -> #none,
+      #some(pair) -> {
+        (one, sq) = pair;
+        one_ok = match zv_const_f64(v, one) { #some(fv) -> fv == 1.0, #none -> false };
+        if !one_ok { #none } else {
+          match zv_is_math_sqrt(v, sq) {
+            #none -> #none,
+            #some(args) -> if args.len == 0 { #none } else {
+              arg0 = args[0] else #outOfBounds -> -1;
+              from_cast = match zv_unary(v, arg0, zv_prim_code(#castToF64)) {
+                #some(iv) -> match zv_const_int(v, iv) {
+                  #some(c) -> if c > 0 { #some(c) } else { #none },
+                  #none -> #none,
+                },
+                #none -> #none,
+              };
+              match from_cast {
+                #some(c) -> #some(c),
+                #none -> match zv_const_f64(v, arg0) { #none -> #none, #some(fv) -> f64_exact_pos_int(fv) },
+              }
+            },
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Searches [root] (through nested `Gamma` and `Theta` regions) for `1.0 / sqrt(head_dim)`.
+local find_inv_sqrt_head_dim(v: ZirView, root: int) -> #none | #some(int) {
+  res = loop {
+    initial .stk: [int] = [root];
+    initial .found: #none | #some(int) = #none;
+    while stk.len > 0 && match found { #none -> true, #some(_) -> false };
+    (raw_rest, rid) = stk.pop() else #empty -> ([], -1);
+    rest: [int] = raw_rest;
+    if rid >= 0 && rid < v.m.regions.len {
+      reg = s3_region_at(v.m, rid);
+      inner = loop j {
+        initial .s: [int] = rest;
+        initial .f: #none | #some(int) = #none;
+        while j < reg.nodes.len && match f { #none -> true, #some(_) -> false };
+        nid = reg.nodes[j] else #outOfBounds -> -1;
+        match inv_sqrt_arg_dim(v, nid) {
+          #some(dim) -> {
+            f' = #some(dim);
+          },
+          #none -> {
+            s' = match s3_node_at(v.m, nid).kind {
+              #theta(body) -> s.push(body),
+              #gamma(branches) -> {
+                bs = s3_branches(v.m, branches);
+                pushed = loop k {
+                  initial .acc: [int] = s;
+                  while k < bs.len;
+                  acc' = acc.push(bs[k] else #outOfBounds -> -1);
+                };
+                pushed.acc
+              },
+              _ -> s,
+            };
+          },
+        };
+      };
+      stk' = inner.s;
+      found' = inner.f;
+    } else {
+      stk' = rest;
+    };
+  };
+  res.found
+}
+
+/// Collects direct `Theta` nodes inside [root] (descending through `Gamma` branches only).
+local collect_direct_thetas(m: ZirModule, root: int) -> [(int, int)] {
+  res = loop {
+    initial .stk: [int] = [root];
+    initial .out: [(int, int)] = [];
+    while stk.len > 0;
+    (raw_rest, rid) = stk.pop() else #empty -> ([], -1);
+    rest: [int] = raw_rest;
+    if rid >= 0 && rid < m.regions.len {
+      reg = s3_region_at(m, rid);
+      inner = loop j {
+        initial .s: [int] = rest;
+        initial .o: [(int, int)] = out;
+        while j < reg.nodes.len;
+        nid = reg.nodes[j] else #outOfBounds -> -1;
+        (ns, no): ([int], [(int, int)]) = match s3_node_at(m, nid).kind {
+          #theta(body) -> (s, o.push((nid, body))),
+          #gamma(branches) -> {
+            bs = s3_branches(m, branches);
+            pushed = loop k {
+              initial .acc: [int] = s;
+              while k < bs.len;
+              acc' = acc.push(bs[k] else #outOfBounds -> -1);
+            };
+            (pushed.acc, o)
+          },
+          _ -> (s, o),
+        };
+        s' = ns;
+        o' = no;
+      };
+      stk' = inner.s;
+      out' = inner.o;
+    } else {
+      stk' = rest;
+    };
+  };
+  res.out
+}
+
+/// Returns `true` when [xs] already contains symbol [sym].
+local syms_contain(xs: [SymId], sym: SymId) -> bool {
+  res = loop i {
+    initial .found: bool = false;
+    while i < xs.len && !found;
+    s = xs[i] else #outOfBounds -> SymId(raw: -1);
+    if s.raw == sym.raw {
+      found' = true;
+    };
+  };
+  res.found
+}
+
+/// Collects distinct `RecordGet` field symbols applied to [rec_p] inside [root].
+local collect_record_fields_on(v: ZirView, root: int, rec_p: int) -> [SymId] {
+  res = loop {
+    initial .stk: [int] = [root];
+    initial .out: [SymId] = [];
+    while stk.len > 0;
+    (raw_rest, rid) = stk.pop() else #empty -> ([], -1);
+    rest: [int] = raw_rest;
+    if rid >= 0 && rid < v.m.regions.len {
+      reg = s3_region_at(v.m, rid);
+      inner = loop j {
+        initial .s: [int] = rest;
+        initial .o: [SymId] = out;
+        while j < reg.nodes.len;
+        nid = reg.nodes[j] else #outOfBounds -> -1;
+        (ns, no): ([int], [SymId]) = match s3_node_at(v.m, nid).kind {
+          #prim(#recordGet(sym)) -> {
+            ins = s3_node_ins(v.m, nid);
+            if ins.len > 0
+              && zv_resolve(v, ins[0] else #outOfBounds -> -1) == rec_p
+              && !syms_contain(o, sym) { (s, o.push(sym)) } else { (s, o) }
+          },
+          #theta(body) -> (s.push(body), o),
+          #gamma(branches) -> {
+            bs = s3_branches(v.m, branches);
+            pushed = loop k {
+              initial .acc: [int] = s;
+              while k < bs.len;
+              acc' = acc.push(bs[k] else #outOfBounds -> -1);
+            };
+            (pushed.acc, o)
+          },
+          _ -> (s, o),
+        };
+        s' = ns;
+        o' = no;
+      };
+      stk' = inner.s;
+      out' = inner.o;
+    } else {
+      stk' = rest;
+    };
+  };
+  res.out
+}
+
+/// Returns `true` when [root] transitively reads from array parameter [arr_p].
+local region_reads_array(v: ZirView, root: int, arr_p: int) -> bool {
+  res = loop {
+    initial .stk: [int] = [root];
+    initial .hit: bool = false;
+    while stk.len > 0 && !hit;
+    (raw_rest, rid) = stk.pop() else #empty -> ([], -1);
+    rest: [int] = raw_rest;
+    if rid >= 0 && rid < v.m.regions.len {
+      reg = s3_region_at(v.m, rid);
+      inner = loop j {
+        initial .s: [int] = rest;
+        initial .h: bool = false;
+        while j < reg.nodes.len && !h;
+        nid = reg.nodes[j] else #outOfBounds -> -1;
+        outs = s3_node_outs(v.m, nid);
+        reads = if outs.len > 0 {
+          match zv_array_read(v, outs[0] else #outOfBounds -> -1) {
+            #some(ar) -> {
+              (a, _) = ar;
+              zv_resolve(v, a) == arr_p
+            },
+            #none -> false,
+          }
+        } else { false };
+        if reads {
+          h' = true;
+        } else {
+          s' = match s3_node_at(v.m, nid).kind {
+            #theta(body) -> s.push(body),
+            #elseHandle(body, _, _) -> s.push(body),
+            #gamma(branches) -> {
+              bs = s3_branches(v.m, branches);
+              pushed = loop k {
+                initial .acc: [int] = s;
+                while k < bs.len;
+                acc' = acc.push(bs[k] else #outOfBounds -> -1);
+              };
+              pushed.acc
+            },
+            _ -> s,
+          };
+        };
+      };
+      stk' = inner.s;
+      hit' = inner.h;
+    } else {
+      stk' = rest;
+    };
+  };
+  res.hit
+}
+
+/// Matches multi-head scaled dot-product causal attention: `(q, kv, win_len) -> [f64]`.
+match_mha_attn(v: ZirView, params: [int], res: int) -> #none | #some(MlKernel) {
+  if params.len != 3 { #none } else {
+    q_p = params[0] else #outOfBounds -> -1;
+    kv_p = params[1] else #outOfBounds -> -1;
+    win_p = params[2] else #outOfBounds -> -1;
+    match zv_theta_of(v, res) {
+      #none -> #none,
+      #some(thp) -> {
+        (outer_th, outer_body) = thp;
+        outer_slots = zv_theta_slots(v, outer_th, outer_body);
+        n_heads_opt: #none | #some(int) = match zv_induction_slot(v, outer_slots) {
+          #none -> #none,
+          #some(s) -> match zv_theta_upper_bound(v, outer_body, s.param) {
+            #none -> #none,
+            #some(ub) -> match zv_const_int(v, ub) {
+              #some(n) -> if n > 0 { #some(n) } else { #none },
+              #none -> #none,
+            },
+          },
+        };
+        match n_heads_opt {
+          #none -> #none,
+          #some(n_heads) -> match find_inv_sqrt_head_dim(v, s3_node_at(v.m, outer_th).region) {
+            #none -> #none,
+            #some(head_dim) -> {
+              inner_thetas = collect_direct_thetas(v.m, outer_body);
+              counts = loop i {
+                initial .win_b: int = 0;
+                initial .hd_b: int = 0;
+                while i < inner_thetas.len;
+                (th, b) = inner_thetas[i] else #outOfBounds -> (-1, -1);
+                sl = zv_theta_slots(v, th, b);
+                (dw, dh): (int, int) = match zv_induction_slot(v, sl) {
+                  #none -> (0, 0),
+                  #some(ind) -> match zv_theta_upper_bound(v, b, ind.param) {
+                    #none -> (0, 0),
+                    #some(ub) -> (
+                      if zv_resolve(v, ub) == win_p { 1 } else { 0 },
+                      if match zv_const_int(v, ub) { #some(c) -> c == head_dim, #none -> false } { 1 } else {
+                        0
+                      },
+                    ),
+                  },
+                };
+                win_b' = win_b + dw;
+                hd_b' = hd_b + dh;
+              };
+              kv_fields = collect_record_fields_on(v, outer_body, kv_p);
+              if inner_thetas.len < MHA_MIN_INNER_THETAS
+                || counts.win_b < 2
+                || counts.hd_b < 1
+                || kv_fields.len < 2
+                || !region_reads_array(v, outer_body, q_p) { #none } else {
+                k_field = kv_fields[0] else #outOfBounds -> SymId(raw: 0);
+                v_field = kv_fields[1] else #outOfBounds -> SymId(raw: 0);
+                #some(#multiHeadAttnStep(k_field, v_field, n_heads, head_dim, n_heads * head_dim))
+              }
+            },
+          },
+        }
+      },
+    }
+  }
+}

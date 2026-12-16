@@ -1,0 +1,484 @@
+//! Read-only `O(V + E)` ZIR structural view and ML kernel AST types for `linalg` compiler-pushdown
+//! recognition (`Wave O27`).
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/ml_view_cg.rs
+
+import codegen.s3_core.zir_nav.{s3_branches, s3_func_at, s3_node_at, s3_node_ins, s3_region_at, s3_vdef_at};
+
+import intern.interner.{SymId};
+
+import num.float.{canon_f64_get};
+
+import zir.ir.{ZirModule, zir_const_val, zir_intrinsic_of};
+
+import codegen.linalg.ml_types.{zv_prim_code};
+
+import zir.ir_ops.{PrimOp};
+
+/// Maximum depth for resolving pass-through `Gamma`/`Theta` region parameters.
+local MAX_RESOLVE_DEPTH = 16;
+
+/// Maximum depth for unwrapping `Gamma`/`Record`/`Tuple`/`Array` wrappers to find a `Theta` node.
+local MAX_THETA_UNWRAP_DEPTH = 8;
+
+/// Unpacked loop-carried slot inside a `Theta` body.
+struct ThetaSlot { index: int, param: int, init: int, next: int }
+
+/// Compact read-only ZIR structural query wrapper.
+struct ZirView { m: ZirModule }
+
+/// Wraps [m] in a read-only [ZirView].
+zir_view_new(m: ZirModule) -> ZirView = ZirView(m:);
+
+/// Returns the producing `NodeId` of value [vid], or `#none` for a region parameter.
+zv_producer(v: ZirView, vid: int) -> #none | #some(int) {
+  if vid < 0 || vid >= v.m.values.len { #none } else {
+    vd = s3_vdef_at(v.m, vid);
+    match vd.origin { #nodeOutput(nid, _) -> #some(nid), #regionParam(_, _) -> #none }
+  }
+}
+
+/// Checks whether [xs] contains [target].
+local ints_contain(xs: [int], target: int) -> bool {
+  res = loop i {
+    initial .found: bool = false;
+    while i < xs.len && !found;
+    x = xs[i] else #outOfBounds -> -1;
+    if x == target {
+      found' = true;
+    };
+  };
+  res.found
+}
+
+/// Resolves a region parameter `(target_region, idx, param_vid)` one hop outward through an enclosing `Gamma`
+/// or pass-through `Theta`.
+local zv_resolve_region_param(v: ZirView, target: int, idx: int, param: int) -> #none | #some(int) {
+  scan = loop i {
+    initial .out: #none | #some(int) = #none;
+    while i < v.m.nodes.len && match out { #none -> true, #some(_) -> false };
+    nd = s3_node_at(v.m, i);
+    out' = match nd.kind {
+      #gamma(branches) -> if ints_contain(s3_branches(v.m, branches), target) {
+        ins = s3_node_ins(v.m, i);
+        if 1 + idx < ins.len { #some(ins[1 + idx] else #outOfBounds -> -1) } else { #none }
+      } else { #none },
+      #theta(body) -> if body == target && body >= 0 && body < v.m.regions.len {
+        reg = s3_region_at(v.m, body);
+        is_pass = 1 + idx < reg.results.len && (reg.results[1 + idx] else #outOfBounds -> -1) == param;
+        if is_pass {
+          ins = s3_node_ins(v.m, i);
+          if idx < ins.len { #some(ins[idx] else #outOfBounds -> -1) } else { #none }
+        } else { #none }
+      } else { #none },
+      _ -> #none,
+    };
+  };
+  scan.out
+}
+
+/// Resolves [vid] through enclosing `Gamma` forwards and loop-invariant `Theta` pass-through params.
+zv_resolve(v: ZirView, vid: int) -> int {
+  res = loop i {
+    initial .cur: int = vid;
+    initial .done: bool = false;
+    while i < MAX_RESOLVE_DEPTH && !done;
+    if cur < 0 || cur >= v.m.values.len {
+      done' = true;
+    } else {
+      vd = s3_vdef_at(v.m, cur);
+      match vd.origin {
+        #regionParam(rid, idx) -> match zv_resolve_region_param(v, rid, idx, cur) {
+          #none -> {
+            done' = true;
+          },
+          #some(outer) -> {
+            cur' = outer;
+          },
+        },
+        #nodeOutput(_, _) -> {
+          done' = true;
+        },
+      };
+    };
+  };
+  res.cur
+}
+
+/// Returns `#some((op, inputs))` when [vid] resolves to a `NodeKind::Prim` node.
+zv_prim(v: ZirView, vid: int) -> #none | #some((PrimOp, [int])) {
+  match zv_producer(v, zv_resolve(v, vid)) {
+    #none -> #none,
+    #some(nid) -> {
+      nd = s3_node_at(v.m, nid);
+      match nd.kind { #prim(op) -> #some((op, s3_node_ins(v.m, nid))), _ -> #none }
+    },
+  }
+}
+
+/// Matches a unary primitive operation matching [op_code].
+zv_unary(v: ZirView, vid: int, op_code: int) -> #none | #some(int) {
+  match zv_prim(v, vid) {
+    #none -> #none,
+    #some(pair) -> {
+      (op, ins) = pair;
+      if zv_prim_code(op) == op_code && ins.len == 1 { #some(ins[0] else #outOfBounds -> -1) } else { #none }
+    },
+  }
+}
+
+/// Matches a binary primitive operation matching [op_code].
+zv_binary(v: ZirView, vid: int, op_code: int) -> #none | #some((int, int)) {
+  match zv_prim(v, vid) {
+    #none -> #none,
+    #some(pair) -> {
+      (op, ins) = pair;
+      if zv_prim_code(op) == op_code && ins.len == 2 {
+        #some((ins[0] else #outOfBounds -> -1, ins[1] else #outOfBounds -> -1))
+      } else { #none }
+    },
+  }
+}
+
+/// Extracts a small integer constant from [vid], if any.
+zv_const_int(v: ZirView, vid: int) -> #none | #some(int) {
+  match zv_producer(v, zv_resolve(v, vid)) {
+    #none -> #none,
+    #some(nid) -> match s3_node_at(v.m, nid).kind {
+      #constVal(cid) -> match zir_const_val(v.m, cid) { #some(#int(iv)) -> #some(iv), _ -> #none },
+      _ -> #none,
+    },
+  }
+}
+
+/// Extracts an `f64` constant from [vid], if any.
+zv_const_f64(v: ZirView, vid: int) -> #none | #some(f64) {
+  match zv_producer(v, zv_resolve(v, vid)) {
+    #none -> #none,
+    #some(nid) -> match s3_node_at(v.m, nid).kind {
+      #constVal(cid) -> match zir_const_val(v.m, cid) {
+        #some(#f64(fv)) -> #some(canon_f64_get(fv)),
+        _ -> #none,
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Extracts an atom `SymId` constant from [vid], if any.
+zv_const_atom(v: ZirView, vid: int) -> #none | #some(SymId) {
+  match zv_producer(v, zv_resolve(v, vid)) {
+    #none -> #none,
+    #some(nid) -> match s3_node_at(v.m, nid).kind {
+      #constVal(cid) -> match zir_const_val(v.m, cid) { #some(#atom(sym)) -> #some(sym), _ -> #none },
+      _ -> #none,
+    },
+  }
+}
+
+/// Returns `true` when [vid] resolves to `ConstVal::Unit`.
+zv_is_const_unit(v: ZirView, vid: int) -> bool {
+  match zv_producer(v, zv_resolve(v, vid)) {
+    #none -> false,
+    #some(nid) -> match s3_node_at(v.m, nid).kind {
+      #constVal(cid) -> match zir_const_val(v.m, cid) { #some(#unit) -> true, _ -> false },
+      _ -> false,
+    },
+  }
+}
+
+/// Matches `RecordGet(sym)(rec)`, returning `(rec, sym)`.
+zv_record_get(v: ZirView, vid: int) -> #none | #some((int, SymId)) {
+  match zv_prim(v, vid) {
+    #none -> #none,
+    #some(pair) -> {
+      (op, ins) = pair;
+      match op {
+        #recordGet(sym) -> if ins.len == 1 { #some((ins[0] else #outOfBounds -> -1, sym)) } else { #none },
+        _ -> #none,
+      }
+    },
+  }
+}
+
+/// Returns `(callee_fid, args)` for a direct `Apply` node.
+zv_direct_apply(v: ZirView, vid: int) -> #none | #some((int, [int])) {
+  match zv_producer(v, zv_resolve(v, vid)) {
+    #none -> #none,
+    #some(nid) -> match s3_node_at(v.m, nid).kind {
+      #apply(#direct(fid)) -> #some((fid, s3_node_ins(v.m, nid))),
+      _ -> #none,
+    },
+  }
+}
+
+/// Matches a direct call to `IntrinsicId::#mathSqrt`, returning its argument list.
+zv_is_math_sqrt(v: ZirView, vid: int) -> #none | #some([int]) {
+  match zv_direct_apply(v, vid) {
+    #none -> #none,
+    #some(pair) -> {
+      (fid, args) = pair;
+      match zir_intrinsic_of(v.m, fid) { #some(#mathSqrt) -> #some(args), _ -> #none }
+    },
+  }
+}
+
+/// Matches a raw `ArrayGet` or `ElseHandle { body -> ArrayGet }`.
+local zv_raw_else_get(v: ZirView, vid: int) -> #none | #some((int, int)) {
+  match zv_binary(v, vid, zv_prim_code(#arrayGet)) {
+    #some(p) -> #some(p),
+    #none -> match zv_producer(v, vid) {
+      #none -> #none,
+      #some(nid) -> match s3_node_at(v.m, nid).kind {
+        #elseHandle(body, _, _) -> if body >= 0 && body < v.m.regions.len {
+          reg = s3_region_at(v.m, body);
+          if reg.results.len > 0 {
+            zv_binary(v, reg.results[0] else #outOfBounds -> -1, zv_prim_code(#arrayGet))
+          } else { #none }
+        } else { #none },
+        _ -> #none,
+      },
+    },
+  }
+}
+
+/// Matches an array read `arr[idx]`, looking through `ElseHandle` or a 1-hop helper function.
+zv_array_read(v: ZirView, vid: int) -> #none | #some((int, int)) {
+  rv = zv_resolve(v, vid);
+  match zv_raw_else_get(v, rv) {
+    #some(p) -> #some(p),
+    #none -> match zv_direct_apply(v, rv) {
+      #none -> #none,
+      #some(pair) -> {
+        (fid, args) = pair;
+        if args.len != 2 || fid < 0 || fid >= v.m.funcs.len { #none } else {
+          fbody = s3_func_at(v.m, fid).body;
+          if fbody < 0 || fbody >= v.m.regions.len { #none } else {
+            reg = s3_region_at(v.m, fbody);
+            if reg.params.len == 2 && reg.results.len == 1 {
+              match zv_raw_else_get(v, reg.results[0] else #outOfBounds -> -1) {
+                #some(ai) -> {
+                  (a, idx) = ai;
+                  p0 = reg.params[0] else #outOfBounds -> -1;
+                  p1 = reg.params[1] else #outOfBounds -> -1;
+                  if a == p0 && idx == p1 {
+                    #some((args[0] else #outOfBounds -> -1, args[1] else #outOfBounds -> -1))
+                  } else { #none }
+                },
+                #none -> #none,
+              }
+            } else { #none }
+          }
+        }
+      },
+    },
+  }
+}
+
+/// Finds the first direct `Theta` node inside [region].
+zv_first_theta_in(v: ZirView, region: int) -> #none | #some((int, int)) {
+  if region < 0 || region >= v.m.regions.len { #none } else {
+    reg = s3_region_at(v.m, region);
+    scan = loop i {
+      initial .out: #none | #some((int, int)) = #none;
+      while i < reg.nodes.len && match out { #none -> true, #some(_) -> false };
+      nid = reg.nodes[i] else #outOfBounds -> -1;
+      out' = match s3_node_at(v.m, nid).kind { #theta(body) -> #some((nid, body)), _ -> out };
+    };
+    scan.out
+  }
+}
+
+/// Returns `(theta_nid, body_rid)` directly inside [vid], looking through guarding `Gamma`, `RecordMake`,
+/// `RecordGet`, `TupleGet`, and `ArrayGet`.
+zv_theta_of(v: ZirView, vid: int) -> #none | #some((int, int)) {
+  res = loop i {
+    initial .cur: int = zv_resolve(v, vid);
+    initial .out: #none | #some((int, int)) = #none;
+    initial .done: bool = false;
+    while i < MAX_THETA_UNWRAP_DEPTH && !done;
+    match zv_producer(v, cur) {
+      #none -> {
+        done' = true;
+      },
+      #some(nid) -> {
+        nd = s3_node_at(v.m, nid);
+        (ncur, nout, ndone): (int, #none | #some((int, int)), bool) = match nd.kind {
+          #theta(body) -> (cur, #some((nid, body)), true),
+          #gamma(branches) -> {
+            bs = s3_branches(v.m, branches);
+            found = loop j {
+              initial .f: #none | #some((int, int)) = #none;
+              while j < bs.len && match f { #none -> true, #some(_) -> false };
+              f' = zv_first_theta_in(v, bs[j] else #outOfBounds -> -1);
+            };
+            (cur, found.f, true)
+          },
+          #prim(op) -> {
+            ins = s3_node_ins(v.m, nid);
+            is_proj = match op { #recordGet(_) -> true, #tupleGet(_) -> true, #arrayGet -> true, _ -> false };
+            if is_proj && ins.len > 0 { (ins[0] else #outOfBounds -> -1, #none, false) } else if zv_prim_code(
+              op,
+            )
+              == zv_prim_code(#recordMake) {
+              pick = loop j {
+                initial .p: #none | #some(int) = #none;
+                while j < ins.len && match p { #none -> true, #some(_) -> false };
+                x = ins[j] else #outOfBounds -> -1;
+                p' = match zv_const_atom(v, x) { #none -> #some(x), #some(_) -> p };
+              };
+              match pick.p { #none -> (cur, #none, true), #some(nv) -> (nv, #none, false) }
+            } else { (cur, #none, true) }
+          },
+          _ -> (cur, #none, true),
+        };
+        cur' = ncur;
+        out' = nout;
+        done' = ndone;
+      },
+    };
+  };
+  res.out
+}
+
+/// Collects all loop-carried slots of `theta` (`(theta_nid, body_rid)`).
+zv_theta_slots(v: ZirView, theta: int, body: int) -> [ThetaSlot] {
+  empty: [ThetaSlot] = [];
+  if body < 0 || body >= v.m.regions.len { empty } else {
+    ins = s3_node_ins(v.m, theta);
+    reg = s3_region_at(v.m, body);
+    res = loop i {
+      initial .out: [ThetaSlot] = [];
+      while i < reg.params.len;
+      if i < ins.len && i + 1 < reg.results.len {
+        out' = out.push(
+          ThetaSlot(
+            index: i,
+            param: reg.params[i] else #outOfBounds -> -1,
+            init: ins[i] else #outOfBounds -> -1,
+            next: reg.results[i + 1] else #outOfBounds -> -1,
+          ),
+        );
+      };
+    };
+    res.out
+  }
+}
+
+/// Returns `true` when [expr] is `idx + 1` or `1 + idx`.
+zv_is_step_one(v: ZirView, expr: int, idx: int) -> bool {
+  match zv_binary(v, expr, zv_prim_code(#add)) {
+    #none -> false,
+    #some(pair) -> {
+      (a, b) = pair;
+      a == idx && match zv_const_int(v, b) { #some(c) -> c == 1, #none -> false }
+        || b == idx && match zv_const_int(v, a) { #some(c) -> c == 1, #none -> false }
+    },
+  }
+}
+
+/// Finds the single `0..bound` induction slot (`init == 0`, `next == p + 1`).
+zv_induction_slot(v: ZirView, slots: [ThetaSlot]) -> #none | #some(ThetaSlot) {
+  scan = loop i {
+    initial .out: #none | #some(ThetaSlot) = #none;
+    while i < slots.len && match out { #none -> true, #some(_) -> false };
+    s = slots[i] else #outOfBounds -> ThetaSlot(index: 0, param: -1, init: -1, next: -1);
+    init0 = match zv_const_int(v, s.init) { #some(c) -> c == 0, #none -> false };
+    if init0 && zv_is_step_one(v, s.next, s.param) {
+      out' = #some(s);
+    };
+  };
+  scan.out
+}
+
+/// Extracts the upper bound `N` from a `Theta` whose `continue_pred` checks `idx + 1 < N` or `idx < N`.
+zv_theta_upper_bound(v: ZirView, body: int, idx: int) -> #none | #some(int) {
+  if body < 0 || body >= v.m.regions.len { #none } else {
+    reg = s3_region_at(v.m, body);
+    if reg.results.len == 0 { #none } else {
+      pred = reg.results[0] else #outOfBounds -> -1;
+      match zv_binary(v, pred, zv_prim_code(#lt)) {
+        #none -> #none,
+        #some(pair) -> {
+          (lhs, rhs) = pair;
+          if lhs == idx || zv_is_step_one(v, lhs, idx) { #some(rhs) } else { #none }
+        },
+      }
+    }
+  }
+}
+
+/// Returns `#some(elem)` when [slot] is an empty-init `out' = out.push(elem)` builder.
+zv_push_builder_elem(v: ZirView, slot: ThetaSlot) -> #none | #some(int) {
+  match zv_prim(v, slot.init) {
+    #none -> #none,
+    #some(pair) -> {
+      (op, ins) = pair;
+      if zv_prim_code(op) != zv_prim_code(#arrayMake) || ins.len != 0 { #none } else {
+        match zv_binary(v, slot.next, zv_prim_code(#arrayPush)) {
+          #none -> #none,
+          #some(ap) -> {
+            (arr, elem) = ap;
+            if arr == slot.param { #some(elem) } else { #none }
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Strips `a + b` where one side resolves to [target], returning the other side.
+zv_strip_add(v: ZirView, vid: int, target: int) -> #none | #some(int) {
+  match zv_binary(v, vid, zv_prim_code(#add)) {
+    #none -> #none,
+    #some(pair) -> {
+      (a, b) = pair;
+      if zv_resolve(v, a) == target { #some(b) } else if zv_resolve(v, b) == target { #some(a) } else {
+        #none
+      }
+    },
+  }
+}
+
+/// Returns `true` if [root] transitively contains any `PortCall` or indirect `Apply` node.
+zv_has_effects_or_indirect(v: ZirView, root: int) -> bool {
+  res = loop {
+    initial .stk: [int] = [root];
+    initial .hit: bool = false;
+    while stk.len > 0 && !hit;
+    (raw_rest, rid) = stk.pop() else #empty -> ([], -1);
+    rest: [int] = raw_rest;
+    if rid >= 0 && rid < v.m.regions.len {
+      reg = s3_region_at(v.m, rid);
+      inner = loop j {
+        initial .s: [int] = rest;
+        initial .h: bool = false;
+        while j < reg.nodes.len && !h;
+        nid = reg.nodes[j] else #outOfBounds -> -1;
+        (ns, nh): ([int], bool) = match s3_node_at(v.m, nid).kind {
+          #portCall(_, _) -> (s, true),
+          #apply(#indirect) -> (s, true),
+          #theta(body) -> (s.push(body), false),
+          #elseHandle(body, _, _) -> (s.push(body), false),
+          #gamma(branches) -> {
+            bs = s3_branches(v.m, branches);
+            pushed = loop k {
+              initial .acc: [int] = s;
+              while k < bs.len;
+              acc' = acc.push(bs[k] else #outOfBounds -> -1);
+            };
+            (pushed.acc, false)
+          },
+          _ -> (s, false),
+        };
+        s' = ns;
+        h' = nh;
+      };
+      stk' = inner.s;
+      hit' = inner.h;
+    } else {
+      stk' = rest;
+    };
+  };
+  res.hit
+}

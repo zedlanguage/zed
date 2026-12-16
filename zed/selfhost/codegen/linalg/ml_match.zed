@@ -1,0 +1,330 @@
+//! General-purpose ZIR structural pattern matcher for ML compiler-pushdown kernels (`Wave O27`).
+//!
+//! Mirrors: crates/zed-codegen/src/linalg/ml_match.rs
+
+import codegen.linalg.ml_match_adamw.{match_adamw_weight, match_ema_linear, match_ema_sq};
+
+import codegen.linalg.ml_match_attn.{match_exp_f64, match_mha_attn};
+
+import codegen.linalg.ml_match_dense.{
+  match_flat_linear_db,
+  match_flat_linear_dw,
+  match_flat_linear_dx,
+  match_flat_linear_fwd,
+};
+
+import codegen.linalg.ml_match_q4.{match_q4_q8_gemv, record_field_of, theta_ind};
+
+import codegen.linalg.ml_match_scalar.{match_elem_f64_map, match_pow2_f64, match_trunc_f64};
+
+import codegen.linalg.ml_types.{MlKernel, zv_prim_code};
+
+import codegen.linalg.ml_view_cg.{
+  ThetaSlot,
+  ZirView,
+  zir_view_new,
+  zv_array_read,
+  zv_binary,
+  zv_const_atom,
+  zv_const_f64,
+  zv_has_effects_or_indirect,
+  zv_is_math_sqrt,
+  zv_prim,
+  zv_push_builder_elem,
+  zv_resolve,
+  zv_strip_add,
+  zv_theta_upper_bound,
+  zv_unary,
+};
+
+import codegen.s3_core.zir_nav.{s3_func_at, s3_region_at};
+
+import intern.interner.{SymId};
+
+import zir.ir.{ZirModule};
+
+/// Expected input count of a 3-field `RecordMake` node (`3 * (key, value) = 6`).
+local ADAMW_REC_MAKE_INS = 6;
+
+/// Returns `true` when [fid] is listed in `zir.cryptosafe_funcs`.
+local is_cryptosafe_func(zir: ZirModule, fid: int) -> bool {
+  res = loop i {
+    initial .hit: bool = false;
+    while i < zir.cryptosafe_funcs.len && !hit;
+    if (zir.cryptosafe_funcs[i] else #outOfBounds -> -1) == fid {
+      hit' = true;
+    };
+  };
+  res.hit
+}
+
+/// Matches two-pass `RMSNorm`: `out[i] = x[i] / sqrt(mean(x^2) + eps) * w[i]`.
+local match_rms_sq_loop(v: ZirView, x_p: int, ss_val: int) -> bool {
+  match theta_ind(v, ss_val) {
+    #none -> false,
+    #some(sti) -> {
+      (_, ss_slots, si) = sti;
+      loop i {
+        initial .ok: bool = false;
+        while i < ss_slots.len && !ok;
+        s = ss_slots[i] else #outOfBounds -> ThetaSlot(index: 0, param: -1, init: -1, next: -1);
+        if match zv_const_f64(v, s.init) { #some(fv) -> fv == 0.0, #none -> false } {
+          hit_sq = match zv_strip_add(v, s.next, s.param) {
+            #some(t) -> match zv_binary(v, t, zv_prim_code(#mul)) {
+              #some(tp) -> {
+                (a, b) = tp;
+                match zv_array_read(v, a) {
+                  #some(ar1) -> match zv_array_read(v, b) {
+                    #some(ar2) -> {
+                      (ax, ai) = ar1;
+                      (bx, bi) = ar2;
+                      zv_resolve(v, ax) == x_p
+                        && zv_resolve(v, bx) == x_p
+                        && zv_resolve(v, ai) == si.param
+                        && zv_resolve(v, bi) == si.param
+                    },
+                    #none -> false,
+                  },
+                  #none -> false,
+                }
+              },
+              #none -> false,
+            },
+            #none -> false,
+          };
+          if hit_sq {
+            ok' = true;
+          };
+        };
+      }.ok
+    },
+  }
+}
+
+/// Verifies the inverse-RMS scale `1.0 / sqrt(sum_sq / len(x) + eps)` and returns `eps`.
+local match_rms_inv_scale(v: ZirView, x_p: int, inv_val: int) -> #none | #some(f64) {
+  match zv_binary(v, inv_val, zv_prim_code(#div)) {
+    #none -> #none,
+    #some((one, sq)) -> {
+      one_ok = match zv_const_f64(v, one) { #some(fv) -> fv == 1.0, #none -> false };
+      if !one_ok { #none } else {
+        match zv_is_math_sqrt(v, sq) {
+          #none -> #none,
+          #some(args) -> if args.len == 0 { #none } else {
+            match zv_binary(v, args[0] else #outOfBounds -> -1, zv_prim_code(#add)) {
+              #none -> #none,
+              #some((mean_v, ev)) -> match zv_const_f64(v, ev) {
+                #none -> #none,
+                #some(eps) -> match zv_binary(v, mean_v, zv_prim_code(#div)) {
+                  #none -> #none,
+                  #some((ss_val, n_f64)) -> {
+                    len_ok = match zv_unary(v, n_f64, zv_prim_code(#castToF64)) {
+                      #some(ni) -> match zv_unary(v, ni, zv_prim_code(#arrayLen)) {
+                        #some(a) -> zv_resolve(v, a) == x_p,
+                        #none -> false,
+                      },
+                      #none -> false,
+                    };
+                    if len_ok && match_rms_sq_loop(v, x_p, ss_val) { #some(eps) } else { #none }
+                  },
+                },
+              },
+            }
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Matches two-pass `RMSNorm`: `out[i] = x[i] / sqrt(mean(x^2) + eps) * w[i]`.
+local match_rms_norm(v: ZirView, params: [int], res: int) -> #none | #some(MlKernel) {
+  if params.len != 2 { #none } else {
+    x_p = params[0] else #outOfBounds -> -1;
+    w_p = params[1] else #outOfBounds -> -1;
+    match theta_ind(v, res) {
+      #none -> #none,
+      #some((_, out_slots, i_slot)) -> {
+        el_scan = loop i {
+          initial .ev: #none | #some(int) = #none;
+          while i < out_slots.len && match ev { #none -> true, #some(_) -> false };
+          s = out_slots[i] else #outOfBounds -> ThetaSlot(index: 0, param: -1, init: -1, next: -1);
+          ev' = zv_push_builder_elem(v, s);
+        };
+        inv_opt: #none | #some(int) = match el_scan.ev {
+          #none -> #none,
+          #some(elem) -> match zv_binary(v, elem, zv_prim_code(#mul)) {
+            #none -> #none,
+            #some((p1, w_rd)) -> {
+              w_ok = match zv_array_read(v, w_rd) {
+                #some((wa, wi)) -> zv_resolve(v, wa) == w_p && zv_resolve(v, wi) == i_slot.param,
+                #none -> false,
+              };
+              if !w_ok { #none } else {
+                match zv_binary(v, p1, zv_prim_code(#mul)) {
+                  #none -> #none,
+                  #some((x_rd, inv_v)) -> {
+                    x_ok = match zv_array_read(v, x_rd) {
+                      #some((xa, xi)) -> zv_resolve(v, xa) == x_p && zv_resolve(v, xi) == i_slot.param,
+                      #none -> false,
+                    };
+                    if x_ok { #some(inv_v) } else { #none }
+                  },
+                }
+              }
+            },
+          },
+        };
+        match inv_opt {
+          #none -> #none,
+          #some(inv_val) -> match match_rms_inv_scale(v, x_p, inv_val) {
+            #none -> #none,
+            #some(eps) -> #some(#rmsNorm(eps)),
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Checks whether two 3-element symbol triples contain the exact same multiset of `SymId`s.
+local sym_triple_eq(a0: SymId, a1: SymId, a2: SymId, b0: SymId, b1: SymId, b2: SymId) -> bool {
+  x0 = a0.raw;
+  x1 = a1.raw;
+  x2 = a2.raw;
+  y0 = b0.raw;
+  y1 = b1.raw;
+  y2 = b2.raw;
+  x0 == y0 && (x1 == y1 && x2 == y2 || x1 == y2 && x2 == y1)
+    || x0 == y1 && (x1 == y0 && x2 == y2 || x1 == y2 && x2 == y0)
+    || x0 == y2 && (x1 == y0 && x2 == y1 || x1 == y1 && x2 == y0)
+}
+
+/// Matches the 3 push-builder elements inside an `AdamW` loop body.
+local match_adamw_loop(
+  v: ZirView,
+  po_p: int,
+  grad_p: int,
+  f0: SymId,
+  f1: SymId,
+  f2: SymId,
+  body: int,
+  slots: [ThetaSlot],
+  i_slot: ThetaSlot,
+) -> #none | #some(MlKernel) {
+  els = loop i {
+    initial .acc: [int] = [];
+    while i < slots.len;
+    s = slots[i] else #outOfBounds -> ThetaSlot(index: 0, param: -1, init: -1, next: -1);
+    acc' = match zv_push_builder_elem(v, s) { #some(e) -> acc.push(e), #none -> acc };
+  };
+  if els.acc.len != 3 { #none } else {
+    w_f_opt = match zv_theta_upper_bound(v, body, i_slot.param) {
+      #some(ub) -> match zv_unary(v, ub, zv_prim_code(#arrayLen)) {
+        #some(a) -> record_field_of(v, a, po_p),
+        #none -> #none,
+      },
+      #none -> #none,
+    };
+    match w_f_opt {
+      #none -> #none,
+      #some(w_field) -> {
+        scan = loop i {
+          initial .lin: #none | #some((SymId, f64)) = #none;
+          initial .sq: #none | #some((SymId, f64)) = #none;
+          initial .wt: #none | #some((f64, f64, f64)) = #none;
+          while i < els.acc.len;
+          e = els.acc[i] else #outOfBounds -> -1;
+          if match lin { #none -> true, #some(_) -> false } {
+            lin' = match_ema_linear(v, e, po_p, grad_p, i_slot.param);
+          };
+          if match sq { #none -> true, #some(_) -> false } {
+            sq' = match_ema_sq(v, e, po_p, grad_p, i_slot.param);
+          };
+          if match wt { #none -> true, #some(_) -> false } {
+            wt' = match_adamw_weight(v, e, po_p, w_field, i_slot.param);
+          };
+        };
+        match scan.lin {
+          #none -> #none,
+          #some((m_field, beta1)) -> match scan.sq {
+            #none -> #none,
+            #some((v_field, beta2)) -> match scan.wt {
+              #none -> #none,
+              #some((lr, eps, decay)) -> if sym_triple_eq(f0, f1, f2, w_field, m_field, v_field) {
+                #some(#adamW(w_field, m_field, v_field, lr, beta1, beta2, eps, (1.0 - decay) / lr))
+              } else { #none },
+            },
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Matches fused 3-output `AdamW` update over `(ParamOpt{w, m, v}, grad, step)`.
+local match_adamw(v: ZirView, params: [int], res: int) -> #none | #some(MlKernel) {
+  if params.len != 3 { #none } else {
+    po_p = params[0] else #outOfBounds -> -1;
+    grad_p = params[1] else #outOfBounds -> -1;
+    match zv_prim(v, res) {
+      #none -> #none,
+      #some((op, rec_ins)) -> if zv_prim_code(op) != zv_prim_code(#recordMake)
+        || rec_ins.len != ADAMW_REC_MAKE_INS { #none } else {
+        match zv_const_atom(v, rec_ins[0] else #outOfBounds -> -1) {
+          #none -> #none,
+          #some(f0) -> match zv_const_atom(v, rec_ins[2] else #outOfBounds -> -1) {
+            #none -> #none,
+            #some(f1) -> match zv_const_atom(v, rec_ins[4] else #outOfBounds -> -1) {
+              #none -> #none,
+              #some(f2) -> match theta_ind(v, rec_ins[1] else #outOfBounds -> -1) {
+                #none -> #none,
+                #some((body, slots, i_slot)) -> match_adamw_loop(
+                  v,
+                  po_p,
+                  grad_p,
+                  f0,
+                  f1,
+                  f2,
+                  body,
+                  slots,
+                  i_slot,
+                ),
+              },
+            },
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Attempts to recognize a general-purpose ML kernel from [fid]'s ZIR body. Fails closed (`#none`) for
+/// `@cryptosafe`, effectful, or non-matching functions.
+recognize_ml_kernel(zir: ZirModule, fid: int) -> #none | #some(MlKernel) {
+  if fid < 0 || fid >= zir.funcs.len || is_cryptosafe_func(zir, fid) { #none } else {
+    fbody = s3_func_at(zir, fid).body;
+    if fbody < 0 || fbody >= zir.regions.len { #none } else {
+      reg = s3_region_at(zir, fbody);
+      if reg.results.len != 1 { #none } else {
+        v = zir_view_new(zir);
+        if zv_has_effects_or_indirect(v, fbody) { #none } else {
+          params = reg.params;
+          res = reg.results[0] else #outOfBounds -> -1;
+          m1 = match_q4_q8_gemv(v, params, res);
+          m2 = match m1 { #some(k) -> #some(k), #none -> match_flat_linear_fwd(v, params, res) };
+          m3 = match m2 { #some(k) -> #some(k), #none -> match_flat_linear_dw(v, params, res) };
+          m4 = match m3 { #some(k) -> #some(k), #none -> match_flat_linear_dx(v, params, res) };
+          m5 = match m4 { #some(k) -> #some(k), #none -> match_flat_linear_db(v, params, res) };
+          m6 = match m5 { #some(k) -> #some(k), #none -> match_rms_norm(v, params, res) };
+          m7 = match m6 { #some(k) -> #some(k), #none -> match_adamw(v, params, res) };
+          m8 = match m7 { #some(k) -> #some(k), #none -> match_elem_f64_map(v, params, res) };
+          m9 = match m8 { #some(k) -> #some(k), #none -> match_trunc_f64(v, params, res) };
+          m10 = match m9 { #some(k) -> #some(k), #none -> match_pow2_f64(v, params, res) };
+          m11 = match m10 { #some(k) -> #some(k), #none -> match_exp_f64(v, params, res) };
+          match m11 { #some(k) -> #some(k), #none -> match_mha_attn(v, params, res) }
+        }
+      }
+    }
+  }
+}

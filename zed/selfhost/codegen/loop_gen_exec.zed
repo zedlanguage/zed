@@ -2,7 +2,9 @@
 //!
 //! Mirrors: crates/zed-codegen/src/loop_gen_exec.rs
 
-import codegen.loop_gen_body.{LoopGenError};
+import codegen.loop_gen_body.{BodyBinOp, BodyInst, BodyUnOp, LoopGenError, is_safe_const_divisor};
+
+import codegen.loop_gen_body_ssa.{BodyValType, bin_bounds, bitwise_bounds};
 
 import codegen.loop_gen_emit.{CompiledLoopKernel};
 
@@ -13,9 +15,25 @@ import codegen.loop_gen_ref.{
   eval_stencil_1d_ref,
 };
 
+import codegen.proof_fold.{IntBounds, NodeOptInfo};
+
 import codegen.s2_core.wavefront.{tile_middle_unswitch_boundaries};
 
 import rt.word.{Word, word_as_atom, word_as_int};
+
+/// Signed 64-bit integer minimum (`-2^63`) and maximum (`2^63 - 1`) bounds.
+local I64_BOUNDS = {
+  #min64 -> -9223372036854775808,
+  #max64 -> 9223372036854775807,
+  #maxShl -> 62,
+  #maxShr -> 63,
+};
+
+/// Optional signed integer interval bounds.
+type OptIntBounds = #none | #some(IntBounds);
+
+/// Result tuple of validating a scalar binary operation: `(result_type, bounds, needs_fail_guard)`.
+struct ScalarOpOut { ty: BodyValType, bounds: OptIntBounds, needs_guard: bool }
 
 /// Extracts an `i64` scalar from [word], reporting `#failureAtom` on bare failure atoms.
 word_to_i64(word: Word, wave: int, cell_idx: int) -> #ok(int) | #err(LoopGenError) {
@@ -88,5 +106,174 @@ exec_stencil_1d_jit(kernel: CompiledLoopKernel, init: [int], steps: int) -> #ok(
     (#directRingBuffer(_, _, _, _)
     | #skewed2DWavefront(_, _, _)
     | #parallelPatchUpdate(_, _, _, _, _)) -> #err(#invalidSpec("kernel is not Unswitched1DStencil")),
+  }
+}
+
+/// Returns `true` when `[lo, hi]` is a non-empty interval fitting within signed `i64`.
+fits_i64_bounds(lo: int, hi: int) -> bool {
+  lo >= I64_BOUNDS[#min64] && hi <= I64_BOUNDS[#max64] && lo <= hi
+}
+
+/// Computes `2^k` for `0 <= k <= 62` without float conversion.
+local pow2_int(k: int) -> int {
+  loop i {
+    initial .acc = 1;
+    while i < k;
+    acc' = acc * 2;
+  }.acc
+}
+
+/// Validates scalar unary operator [uop] against operand type [ta], bounds [ba], and [elide_ovf].
+check_scalar_un_op(uop: BodyUnOp, ta: BodyValType, ba: OptIntBounds, elide_ovf: bool) -> #ok(
+  (BodyValType, OptIntBounds),
+)
+  | #err(LoopGenError) {
+  is_int = match ta { #intTy -> true, #boolTy -> false };
+  is_bool = !is_int;
+  match uop {
+    #not -> if is_bool { #ok((#boolTy, #none)) } else { #err(#invalidSpec("Not requires Bool")) },
+    #bitNot -> if !is_int { #err(#invalidSpec("unary op requires Int")) } else {
+      match ba {
+        #none -> #err(#invalidSpec("BitNot lacks i64 bounds")),
+        #some(b) -> {
+          lo = -b.hi - 1;
+          hi = -b.lo - 1;
+          if fits_i64_bounds(lo, hi) { #ok((#intTy, #some(IntBounds(lo:, hi:)))) } else {
+            #err(#invalidSpec("BitNot lacks i64 bounds"))
+          }
+        },
+      }
+    },
+    #neg -> if !is_int { #err(#invalidSpec("unary op requires Int")) } else {
+      nb: OptIntBounds = match ba {
+        #none -> #none,
+        #some(b) -> if fits_i64_bounds(-b.hi, -b.lo) { #some(IntBounds(lo: -b.hi, hi: -b.lo)) } else {
+          #none
+        },
+      };
+      has_nb = match nb { #none -> false, #some(_) -> true };
+      if has_nb || elide_ovf { #ok((#intTy, nb)) } else { #err(#invalidSpec("Neg may overflow i64")) }
+    },
+    #abs -> if !is_int { #err(#invalidSpec("unary op requires Int")) } else {
+      nb: OptIntBounds = match ba {
+        #none -> #none,
+        #some(b) -> if b.lo > I64_BOUNDS[#min64] && b.hi <= I64_BOUNDS[#max64] {
+          alo = if b.lo < 0 then -b.lo else b.lo;
+          ahi = if b.hi < 0 then -b.hi else b.hi;
+          #some(IntBounds(lo: 0, hi: if alo > ahi then alo else ahi))
+        } else { #none },
+      };
+      has_nb = match nb { #none -> false, #some(_) -> true };
+      if has_nb || elide_ovf { #ok((#intTy, nb)) } else { #err(#invalidSpec("Abs may overflow i64")) }
+    },
+  }
+}
+
+/// Validates scalar shift operators (`#shl` / `#shr`) against operand bounds [ba] and [bb].
+check_scalar_shift(bop: BodyBinOp, ba: OptIntBounds, bb: OptIntBounds) -> #ok(ScalarOpOut)
+  | #err(LoopGenError) {
+  match ba {
+    #none -> #err(#invalidSpec("shift lacks i64 bounds")),
+    #some(a) -> match bb {
+      #none -> #err(#invalidSpec("shift lacks i64 bounds")),
+      #some(b) -> match bop {
+        #shl -> if b.lo < 0 || b.hi > I64_BOUNDS[#maxShl] {
+          #err(#invalidSpec("Shl shift outside [0, 62]"))
+        } else {
+          s_lo = pow2_int(b.lo);
+          s_hi = pow2_int(b.hi);
+          lo = a.lo * (if a.lo < 0 then s_hi else s_lo);
+          hi = a.hi * (if a.hi >= 0 then s_hi else s_lo);
+          if fits_i64_bounds(lo, hi) {
+            #ok(ScalarOpOut(ty: #intTy, bounds: #some(IntBounds(lo:, hi:)), needs_guard: false))
+          } else { #err(#invalidSpec("Shl may overflow i64")) }
+        },
+        _ -> if b.lo < 0 || b.hi > I64_BOUNDS[#maxShr] {
+          #err(#invalidSpec("Shr shift outside [0, 63]"))
+        } else {
+          d_lo = pow2_int(if a.lo < 0 then b.lo else b.hi);
+          d_hi = pow2_int(if a.hi < 0 then b.lo else b.hi);
+          rlo = a.lo div d_lo else #divByZero -> 0;
+          rhi = a.hi div d_hi else #divByZero -> 0;
+          #ok(ScalarOpOut(ty: #intTy, bounds: #some(IntBounds(lo: rlo, hi: rhi)), needs_guard: false))
+        },
+      },
+    },
+  }
+}
+
+/// Validates a scalar binary operation's operand types, overflow bounds, and fail-guard obligations.
+check_scalar_bin_op(
+  insts: [BodyInst],
+  bop: BodyBinOp,
+  b_slot: int,
+  ta: BodyValType,
+  tb: BodyValType,
+  ba: OptIntBounds,
+  bb: OptIntBounds,
+  nopt: NodeOptInfo,
+  can_fail: bool,
+) -> #ok(ScalarOpOut) | #err(LoopGenError) {
+  a_int = match ta { #intTy -> true, #boolTy -> false };
+  b_int = match tb { #intTy -> true, #boolTy -> false };
+  both_int = a_int && b_int;
+  same_ty = a_int == b_int;
+  match bop {
+    (#add | #sub | #mul) -> if !both_int { #err(#invalidSpec("binary op requires Int")) } else {
+      nb: OptIntBounds = match ba {
+        #none -> #none,
+        #some(a) -> match bb {
+          #none -> #none,
+          #some(b) -> {
+            r = bin_bounds(bop, a, b);
+            if fits_i64_bounds(r.lo, r.hi) { #some(r) } else { #none }
+          },
+        },
+      };
+      has_nb = match nb { #none -> false, #some(_) -> true };
+      if has_nb || nopt.elide_overflow { #ok(ScalarOpOut(ty: #intTy, bounds: nb, needs_guard: false)) } else {
+        #err(#invalidSpec("i64 overflow unproved"))
+      }
+    },
+    #div -> if !both_int { #err(#invalidSpec("binary op requires Int")) } else {
+      sc = is_safe_const_divisor(insts, #div, b_slot);
+      bb_nz = match bb { #none -> false, #some(b) -> b.lo > 0 || b.hi < 0 };
+      nz = sc || nopt.elide_div_zero || bb_nz;
+      if !nz && !can_fail { #err(#invalidSpec("non-fallible div requires safe const")) } else {
+        a_safe = match ba { #none -> false, #some(a) -> a.lo > I64_BOUNDS[#min64] };
+        b_safe = match bb { #none -> false, #some(b) -> b.lo > -1 || b.hi < -1 };
+        if nopt.elide_overflow || sc || a_safe || b_safe {
+          #ok(ScalarOpOut(ty: #intTy, bounds: #none, needs_guard: !nz))
+        } else { #err(#invalidSpec("Div i64::MIN/-1 unproved")) }
+      }
+    },
+    #mod -> if !both_int { #err(#invalidSpec("binary op requires Int")) } else {
+      bb_pos = match bb { #none -> false, #some(b) -> b.lo >= 1 };
+      safe = is_safe_const_divisor(insts, #mod, b_slot) || nopt.elide_div_zero || bb_pos;
+      if !safe && !can_fail { #err(#invalidSpec("non-fallible mod requires safe const")) } else {
+        hi = match bb {
+          #none -> I64_BOUNDS[#max64] - 1,
+          #some(b) -> if b.hi - 1 < 0 { 0 } else if b.hi - 1 > I64_BOUNDS[#max64] - 1 {
+            I64_BOUNDS[#max64] - 1
+          } else { b.hi - 1 },
+        };
+        #ok(ScalarOpOut(ty: #intTy, bounds: #some(IntBounds(lo: 0, hi:)), needs_guard: !safe))
+      }
+    },
+    (#bitAnd | #bitOr | #bitXor) -> if !both_int { #err(#invalidSpec("binary op requires Int")) } else {
+      #ok(ScalarOpOut(ty: #intTy, bounds: #some(bitwise_bounds(bop, ba, bb)), needs_guard: false))
+    },
+    (#shl | #shr) -> if !both_int { #err(#invalidSpec("binary op requires Int")) } else {
+      check_scalar_shift(bop, ba, bb)
+    },
+    (#eq | #ne) -> if same_ty { #ok(ScalarOpOut(ty: #boolTy, bounds: #none, needs_guard: false)) } else {
+      #err(#invalidSpec("Eq/Ne type mismatch"))
+    },
+    (#lt | #le | #gt | #ge) -> if both_int {
+      #ok(ScalarOpOut(ty: #boolTy, bounds: #none, needs_guard: false))
+    } else { #err(#invalidSpec("binary op requires Int")) },
+    (#and | #or | #xor) -> if !a_int && !b_int {
+      #ok(ScalarOpOut(ty: #boolTy, bounds: #none, needs_guard: false))
+    } else { #err(#invalidSpec("logical op requires Bool")) },
   }
 }

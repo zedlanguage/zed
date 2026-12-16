@@ -1,9 +1,26 @@
-//! Pre-indexed `O(1)` restitution-preservation guard and static in-place safety checks for leaf inlining.
+//! `O(V + E)` pre-indexed `O(1)` restitution-preservation guard and substitution helpers for pre-codegen leaf
+//! inlining (`leaf_inline.zed`).
 //!
 //! Mirrors: crates/zed-codegen/src/leaf_inline_restitute.rs
 
+import zir.facts.{ZirType};
+
+import zir.facts_repr.{edge_fact_needs_rc};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan};
+
 /// Bitmask capacity for tracked formal parameters in the restitution guard (`64` bits).
 RESTITUTE_MASK_BITS = 64;
+
+/// Maximum substitution chain length before stopping cycle-safe resolution.
+MAX_SUBST_HOPS = 64;
+
+/// Maximum `#not` unwrapping depth when matching `Gamma` tag-guard scrutinees.
+MAX_NOT_UNWRAP_HOPS = 16;
 
 /// Pre-indexed restitution guard state for one caller-callee pair (`LeafRestituteGuard`).
 ///
@@ -20,12 +37,247 @@ struct LeafRestituteGuard {
 }
 
 /// Returns `true` when [g] preserves all Perceus restitution bitmask invariants after leaf inlining.
-///
-/// ## Params
-/// - [g]: Candidate [LeafRestituteGuard].
-///
-/// ## Returns
-/// `true` iff parameter counts fit within 64 bits and no guarded drop is invalidated.
 leaf_inline_preserves_restitution(g: LeafRestituteGuard) -> bool = g.parent_param_count < RESTITUTE_MASK_BITS
   && g.callee_param_count < RESTITUTE_MASK_BITS
   && !(g.has_guarded_drop && g.forwards_owned_param);
+
+/// Resolves [vid] through value substitution map [subst] (up to 64 hops).
+resolve_subst(subst: int ->? int, vid: ValueId) -> ValueId {
+  loop step {
+    initial .cur = vid;
+    initial done = false;
+    while step < MAX_SUBST_HOPS && !done;
+    (nc, nd) = match subst.get(cur) {
+      #notFound -> (cur, true),
+      nxt -> if nxt == cur then (cur, true) else (nxt, false),
+    };
+    cur' = nc;
+    done' = nd;
+  }.cur
+}
+
+/// Unwraps up to 16 nested `#prim(#not)` nodes around [vid].
+unwrap_bool_not(m: ZirModule, vid: ValueId) -> ValueId {
+  loop step {
+    initial .cur = vid;
+    initial done = false;
+    while step < MAX_NOT_UNWRAP_HOPS && !done;
+    (nc, nd) = match m.values[cur] {
+      #outOfBounds -> (cur, true),
+      vdef -> match vdef.origin {
+        #nodeOutput(nid, 0) -> match m.nodes[nid] {
+          #outOfBounds -> (cur, true),
+          node -> match node.kind {
+            #prim(#not) -> match zir_node_inputs(m, nid) {
+              #some(ins) -> if ins.len >= 1 then (ins[0] else #outOfBounds -> cur, false) else (cur, true),
+              #none -> (cur, true),
+            },
+            _ -> (cur, true),
+          },
+        },
+        _ -> (cur, true),
+      },
+    };
+    cur' = nc;
+    done' = nd;
+  }.cur
+}
+
+/// Extracts the Shape 2 `Gamma` tag-guard source node owned by [gamma_region], if any.
+local extract_gamma_tag_guard_source(
+  m: ZirModule,
+  gamma_region: RegionId,
+  gamma_nid: NodeId,
+  branches: IdSpan,
+) -> #none | #some(NodeId) {
+  br_len = match zir_region_pool_slice(m, branches) { #none -> 0, #some(bs) -> bs.len };
+  if br_len != 2 { #none } else {
+    match zir_node_inputs(m, gamma_nid) {
+      #none -> #none,
+      #some(gins) -> if gins.len < 1 { #none } else {
+        test_vid = unwrap_bool_not(m, gins[0] else #outOfBounds -> -1);
+        match m.values[test_vid] {
+          #outOfBounds -> #none,
+          tdef -> match tdef.origin {
+            #nodeOutput(test_nid, 0) -> match m.nodes[test_nid] {
+              #outOfBounds -> #none,
+              tnode -> {
+                is_tag_test = match tnode.kind {
+                  #prim(#atomIs(_)) -> true,
+                  #prim(#isAnyAtom) -> true,
+                  _ -> false,
+                };
+                if !is_tag_test { #none } else {
+                  match zir_node_inputs(m, test_nid) {
+                    #some(tins) -> if tins.len < 1 { #none } else {
+                      scrut = tins[0] else #outOfBounds -> -1;
+                      match m.values[scrut] {
+                        #outOfBounds -> #none,
+                        sdef -> match sdef.origin {
+                          #nodeOutput(src_nid, 0) -> if sdef.region != gamma_region { #none } else {
+                            match m.nodes[src_nid] {
+                              #outOfBounds -> #none,
+                              sn -> if sn.region == gamma_region then #some(src_nid) else #none,
+                            }
+                          },
+                          _ -> #none,
+                        },
+                      }
+                    },
+                    #none -> #none,
+                  }
+                }
+              },
+            },
+            _ -> #none,
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Pre-indexes every Shape 2 (2-branch `Gamma` `#atomIs` / `#isAnyAtom` tag-guard) source node owned by [rid]
+/// in `O(|nodes|)` time.
+collect_region_gamma_guard_sources(m: ZirModule, rid: RegionId, nodes: [NodeId]) -> Set(int) {
+  loop i {
+    initial .out: Set(int) = Set();
+    while i < nodes.len;
+    nid = nodes[i] else #outOfBounds -> -1;
+    out' = match m.nodes[nid] {
+      #outOfBounds -> out,
+      nd -> match nd.kind {
+        #gamma(branches) -> match extract_gamma_tag_guard_source(m, rid, nid, branches) {
+          #none -> out,
+          #some(src_nid) -> out.insert(src_nid),
+        },
+        _ -> out,
+      },
+    };
+  }.out
+}
+
+/// Returns `true` iff [call_nid] is the Shape 1 `#elseBody` root result of [caller_rid].
+is_shape1_else_body_root(m: ZirModule, caller_rid: RegionId, call_nid: NodeId) -> bool {
+  match m.regions[caller_rid] {
+    #outOfBounds -> false,
+    reg -> {
+      is_eb = match reg.kind { #elseBody -> true, _ -> false };
+      if !is_eb || reg.results.len != 1 { false } else {
+        r0 = reg.results[0] else #outOfBounds -> -1;
+        match m.values[r0] {
+          #outOfBounds -> false,
+          vdef -> vdef.region == caller_rid
+            && match vdef.origin { #nodeOutput(nid, 0) -> nid == call_nid, _ -> false },
+        }
+      }
+    },
+  }
+}
+
+/// Returns `true` iff [ty] may carry a failure/sentinel atom (`#atomAny`, `#atomSym`, `#unknown`, or union).
+zir_type_may_carry_atom(ty: ZirType) -> bool = match ty {
+  (#atomAny | #atomSym(_) | #unknown) -> true,
+  #union(arms) -> loop i {
+    initial .found = false;
+    while i < arms.len && !found;
+    found' = match arms[i] { #outOfBounds -> found, arm -> zir_type_may_carry_atom(arm) };
+  }.found,
+  _ -> false,
+};
+
+/// Returns `true` iff [callee_body] is a direct passthrough to a restitutable op (`#apply(#direct)`,
+/// `#arraySet`, or `#arrayPop`).
+is_restitutable_passthrough_callee(m: ZirModule, callee_body: RegionId) -> bool {
+  match m.regions[callee_body] {
+    #outOfBounds -> false,
+    reg -> if reg.results.len != 1 { false } else {
+      r0 = reg.results[0] else #outOfBounds -> -1;
+      match m.values[r0] {
+        #outOfBounds -> false,
+        vdef -> if vdef.region != callee_body { false } else {
+          match vdef.origin {
+            #nodeOutput(rnid, 0) -> match m.nodes[rnid] {
+              #outOfBounds -> false,
+              rn -> rn.region == callee_body
+                && match rn.kind {
+                  #apply(#direct(_)) -> true,
+                  #prim(#arraySet) -> true,
+                  #prim(#arrayPop) -> true,
+                  _ -> false,
+                },
+            },
+            _ -> false,
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Returns `true` iff any argument in [call_inputs] needs RC and is non-local to [caller_rid].
+has_non_local_rc_arg(m: ZirModule, caller_rid: RegionId, call_inputs: [ValueId]) -> bool {
+  loop i {
+    initial .found = false;
+    while i < call_inputs.len && !found;
+    arg = call_inputs[i] else #outOfBounds -> -1;
+    needs = match zir_edge_fact(m, arg) { #none -> false, #some(f) -> edge_fact_needs_rc(f) };
+    is_local_out = match m.values[arg] {
+      #outOfBounds -> false,
+      vdef -> vdef.region == caller_rid && match vdef.origin { #nodeOutput(_, _) -> true, _ -> false },
+    };
+    if needs && !is_local_out {
+      found' = true;
+    };
+  }.found
+}
+
+/// Returns `true` iff inlining [call_nid] into [caller_rid] would break Perceus restitution.
+breaks_call_restitution(
+  m: ZirModule,
+  caller_rid: RegionId,
+  call_nid: NodeId,
+  callee_body: RegionId,
+  call_inputs: [ValueId],
+  call_outputs: [ValueId],
+  gamma_guard_sources: Set(int),
+) -> bool {
+  if !is_shape1_else_body_root(m, caller_rid, call_nid) && !gamma_guard_sources.contains(call_nid) {
+    false
+  } else if is_restitutable_passthrough_callee(m, callee_body) || call_outputs.len != 1 { false } else {
+    out0 = call_outputs[0] else #outOfBounds -> -1;
+    may_atom = match zir_edge_fact(m, out0) { #none -> false, #some(f) -> zir_type_may_carry_atom(f.ty) };
+    may_atom && has_non_local_rc_arg(m, caller_rid, call_inputs)
+  }
+}
+
+/// Checks [breaks_call_restitution] after resolving `call_nid`'s inputs through [subst].
+breaks_call_restitution_with_subst(
+  m: ZirModule,
+  caller_rid: RegionId,
+  call_nid: NodeId,
+  callee_body: RegionId,
+  gamma_guard_sources: Set(int),
+  subst: int ->? int,
+) -> bool {
+  if !is_shape1_else_body_root(m, caller_rid, call_nid) && !gamma_guard_sources.contains(call_nid) {
+    false
+  } else {
+    raw_ins: [ValueId] = match zir_node_inputs(m, call_nid) { #some(xs) -> xs, #none -> [] };
+    resolved_ins = loop i {
+      initial .out: [ValueId] = [];
+      while i < raw_ins.len;
+      out' = out.push(resolve_subst(subst, raw_ins[i] else #outOfBounds -> -1));
+    }.out;
+    call_outs: [ValueId] = match zir_node_outputs(m, call_nid) { #some(xs) -> xs, #none -> [] };
+    breaks_call_restitution(
+      m,
+      caller_rid,
+      call_nid,
+      callee_body,
+      resolved_ins,
+      call_outs,
+      gamma_guard_sources,
+    )
+  }
+}

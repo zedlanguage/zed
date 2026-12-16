@@ -2,13 +2,52 @@
 //!
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/extract.rs
 
+import codegen.loop_gen_body.{LoopBodyProgram, compute_loop_body_digest};
+
+import codegen.proof_opts.{ModuleOptPlan};
+
+import codegen.wavefront_tiled.extract_body.{lower_wave_val};
+
+import codegen.wavefront_tiled.extract_body_ops.{
+  BodyLowerState,
+  SeqInputBinding,
+  collect_nested_regions,
+  body_lower_state_new,
+  wf_is_array_of_int,
+};
+
+import codegen.wavefront_tiled.extract_norm.{
+  collect_passthrough_aliases,
+  eval_const_int,
+  is_var_plus_one_norm,
+  MatchedInnerJLoop,
+  match_inner_j_loop_aliased,
+  match_zero_based_gamma_split,
+  resolve_alias,
+  wf_const_int,
+  wf_prim_node,
+};
+
+import codegen.wavefront_tiled.unswitch.{WavefrontTileInputSpec};
+
+import hash.digest.{Digest};
+
+import zir.ir.{Region, ZirModule, zir_is_cryptosafe_func, zir_node_inputs, zir_node_outputs, zir_node_span};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{NodeKind};
+
+/// Base parameter count for 1D boundary (`row0` / `col0`) programs (`[idx, extras...]`).
+BOUNDARY_BASE_PARAMS = 1;
+
+/// Base parameter count for 2D cell recurrence programs (`[ca, cb, up, left, diag, r, c, extras...]`).
+CELL_BASE_PARAMS = 7;
+
+/// Minimum carried input count on an outer 2D wavefront `Theta` (`i, prev_row, cur_row`).
+MIN_OUTER_THETA_INPUTS = 3;
+
 /// Structural witness checked before extracting a declarative 2D `Ring2` wavefront (`Wave2dExtractGuard`).
-///
-/// ## Fields
-/// - [has_ring2_retention]: `true` when the outer `Theta` carries a `FixedRing(2)` retention plan.
-/// - [dep_vec_unit]: `true` when dependence vectors are strictly `(1, 0)` and `(0, 1)`.
-/// - [is_pure_body]: `true` when the inner scalar recurrence body is pure and non-trapping.
-/// - [is_cryptosafe]: `true` when `@cryptosafe` prohibits tiled wavefront extraction.
 struct Wave2dExtractGuard {
   has_ring2_retention: bool,
   dep_vec_unit: bool,
@@ -17,13 +56,411 @@ struct Wave2dExtractGuard {
 }
 
 /// Returns `true` when [g] passes all fail-closed structural checks for 2D wavefront extraction.
-///
-/// ## Params
-/// - [g]: Candidate [Wave2dExtractGuard].
-///
-/// ## Returns
-/// `true` iff extraction is sound.
 can_extract_wave2d_family(g: Wave2dExtractGuard) -> bool = g.has_ring2_retention
   && g.dep_vec_unit
   && g.is_pure_body
   && !g.is_cryptosafe;
+
+/// Verified declarative 2D `Ring2` hyperplane family ready for `W7` tiled dispatch.
+struct ExtractedWavefront2DFamily {
+  outer_theta: NodeId,
+  inner_theta: NodeId,
+  hi0_v: ValueId,
+  hi1_v: ValueId,
+  needs_last_col: bool,
+  a_seq: #none | #some(SeqInputBinding),
+  b_seq: #none | #some(SeqInputBinding),
+  extra_vals: [ValueId],
+  row0_body: #none | #some(LoopBodyProgram),
+  col0_body: LoopBodyProgram,
+  cell_body: LoopBodyProgram,
+  unboxed_proven: bool,
+}
+
+/// Builds the [WavefrontTileInputSpec] for lowering [fam]'s tile callback.
+extracted_family_input_spec(fam: ExtractedWavefront2DFamily) -> WavefrontTileInputSpec {
+  ak = match fam.a_seq { #none -> #none, #some(s) -> s.kind };
+  bk = match fam.b_seq { #none -> #none, #some(s) -> s.kind };
+  WavefrontTileInputSpec(a_kind: ak, b_kind: bk, extra_count: fam.extra_vals.len)
+}
+
+/// Returns `true` iff [dep] is one of the admissible `(1,0)`, `(0,1)`, or `(1,1)` dependence vectors.
+local is_unit_2d_dep(dep: [int]) -> bool {
+  if dep.len != 2 { false } else {
+    d0 = dep[0] else #outOfBounds -> -1;
+    d1 = dep[1] else #outOfBounds -> -1;
+    d0 == 1 && d1 == 0 || d0 == 0 && d1 == 1 || d0 == 1 && d1 == 1
+  }
+}
+
+/// Returns `true` iff no attached `theta_plan` for [outer_nid] specifies a non-`(1,1)` wavefront.
+has_no_conflicting_wavefront_plan(zir: ZirModule, outer_nid: NodeId) -> bool {
+  match zir_node_span(zir, outer_nid) {
+    #none -> true,
+    #some(sp) -> loop i {
+      initial .ok = true;
+      while i < zir.theta_plans.len && ok;
+      ok' = match zir.theta_plans[i] {
+        #outOfBounds -> ok,
+        tp -> {
+          same_sp = tp.span.file.raw == sp.file.raw
+            && tp.span.start.raw == sp.start.raw
+            && tp.span.end.raw == sp.end.raw;
+          if !same_sp { ok } else {
+            match tp.wavefront {
+              #none -> ok,
+              #some(w) -> {
+                n_ok = w.normal.len == 2
+                  && (w.normal[0] else #outOfBounds -> 0) == 1
+                  && (w.normal[1] else #outOfBounds -> 0) == 1;
+                deps_ok = loop d {
+                  initial .dok = true;
+                  while d < w.dependence_vectors.len && dok;
+                  dv = w.dependence_vectors[d] else #outOfBounds -> [];
+                  if !is_unit_2d_dep(dv) {
+                    dok' = false;
+                  };
+                }.dok;
+                ok && n_ok && deps_ok
+              },
+            }
+          }
+        },
+      };
+    }.ok,
+  }
+}
+
+/// Builds a map from every `RegionId` to its owning `FuncId`.
+local build_region_func_map(zir: ZirModule) -> int ->? FuncId {
+  loop fid {
+    initial .rmap: int ->? FuncId = Map();
+    while fid < zir.funcs.len;
+    rmap' = match zir.funcs[fid] {
+      #outOfBounds -> rmap,
+      fdef -> {
+        regs = collect_nested_regions(zir, fdef.body);
+        loop r {
+          initial .m = rmap;
+          while r < zir.regions.len;
+          m' = if regs.contains(r) then m.set(r, fid) else m;
+        }.m
+      },
+    };
+  }.rmap
+}
+
+/// Finalizes a lowered [BodyLowerState] into a content-addressed [LoopBodyProgram].
+local finalize_body(st: BodyLowerState, result_slot: int, alpha: Digest) -> LoopBodyProgram {
+  pcount = st.base_params + st.extra_vals.len;
+  digest = compute_loop_body_digest(#wavefront2D, pcount, st.insts, result_slot, false, alpha);
+  LoopBodyProgram(
+    kind: #wavefront2D,
+    param_count: pcount,
+    insts: st.insts,
+    result_slot:,
+    has_guard_fail: false,
+    module_alpha_digest: alpha,
+    digest:,
+  )
+}
+
+/// Attempts to extract one declarative 2D `Ring2` wavefront family rooted at `outer_nid`.
+try_extract_wavefront_2d_one(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  alpha: Digest,
+  outer_nid: NodeId,
+  obody: RegionId,
+) -> #none | #some(ExtractedWavefront2DFamily) {
+  if !has_no_conflicting_wavefront_plan(zir, outer_nid) { #none } else {
+    match (zir_node_inputs(zir, outer_nid), zir_node_outputs(zir, outer_nid), zir.regions[obody]) {
+      (#some(o_ins), #some(o_outs), oreg_opt) -> match oreg_opt {
+        #outOfBounds -> #none,
+        oreg -> {
+          if o_ins.len != o_outs.len
+            || o_ins.len < MIN_OUTER_THETA_INPUTS
+            || oreg.params.len != o_ins.len
+            || oreg.results.len != o_ins.len + 1 { #none } else {
+            in0 = o_ins[0] else #outOfBounds -> -1;
+            in1 = o_ins[1] else #outOfBounds -> -1;
+            in2 = o_ins[2] else #outOfBounds -> -1;
+            match wf_const_int(zir, in0) {
+              #some(start_idx) -> if start_idx != 0 && start_idx != 1
+                || !wf_is_array_of_int(zir, in1)
+                || !wf_is_array_of_int(zir, in2) { #none } else {
+                extract_outer_theta_body(zir, opt, alpha, outer_nid, obody, o_ins, oreg, start_idx)
+              },
+              #none -> #none,
+            }
+          }
+        },
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Validates outer `Theta` induction, inner `j`-loop, and lowers `row0`/`col0`/`cell` bodies.
+local extract_outer_theta_body(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  alpha: Digest,
+  outer_nid: NodeId,
+  obody: RegionId,
+  o_ins: [ValueId],
+  oreg: Region,
+  start_idx: int,
+) -> #none | #some(ExtractedWavefront2DFamily) {
+  needs_last_col = o_ins.len >= 4
+    && match wf_prim_node(zir, oreg.results[4] else #outOfBounds -> -1) {
+      #some((_, #arraySet, _)) -> true,
+      _ -> false,
+    };
+  pt_start = if needs_last_col then 4 else 3;
+  match collect_passthrough_aliases(o_ins, oreg.params, oreg.results, pt_start, Map()) {
+    #none -> #none,
+    #some(al0) -> {
+      p_i = oreg.params[0] else #outOfBounds -> -1;
+      p_prev = oreg.params[1] else #outOfBounds -> -1;
+      p_cur = oreg.params[2] else #outOfBounds -> -1;
+      r0 = oreg.results[0] else #outOfBounds -> -1;
+      r1 = oreg.results[1] else #outOfBounds -> -1;
+      r2 = oreg.results[2] else #outOfBounds -> -1;
+      r3 = oreg.results[3] else #outOfBounds -> -1;
+      if !is_var_plus_one_norm(zir, al0, r1, p_i) || r3 != p_prev { #none } else {
+        match wf_prim_node(zir, r0) {
+          #some((_, #le, ci)) -> if ci.len != 2 || (ci[0] else #outOfBounds -> -1) != r1 { #none } else {
+            hi0_v = resolve_alias(al0, ci[1] else #outOfBounds -> -1);
+            match match_inner_j_loop_aliased(zir, r2, start_idx, al0) {
+              #none -> #none,
+              #some(inner) -> lower_extracted_bodies(
+                zir,
+                opt,
+                alpha,
+                outer_nid,
+                obody,
+                hi0_v,
+                p_i,
+                p_prev,
+                p_cur,
+                needs_last_col,
+                start_idx,
+                inner,
+              ),
+            }
+          },
+          _ -> #none,
+        }
+      }
+    },
+  }
+}
+
+/// Lowers the column-0 boundary and interior cell body, assembling [ExtractedWavefront2DFamily].
+local lower_col0_and_cell(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  alpha: Digest,
+  outer_nid: NodeId,
+  obody_regs: Set(int),
+  aliases: int ->? int,
+  hi0_v: ValueId,
+  p_i: ValueId,
+  p_prev: ValueId,
+  needs_last_col: bool,
+  inner: MatchedInnerJLoop,
+  col0_v: ValueId,
+  cell_v: ValueId,
+  a0: #none | #some(SeqInputBinding),
+  b0: #none | #some(SeqInputBinding),
+  ex0: [ValueId],
+  r0_body: #none | #some(LoopBodyProgram),
+  r0_unboxed: bool,
+) -> #none | #some(ExtractedWavefront2DFamily) {
+  st_c0 = body_lower_state_new(
+    obody_regs,
+    aliases,
+    p_i,
+    #none,
+    #none,
+    #none,
+    BOUNDARY_BASE_PARAMS,
+    a0,
+    b0,
+    ex0,
+  );
+  match lower_wave_val(zir, opt, st_c0, col0_v, Map()) {
+    #none -> #none,
+    #some((c0_slot, st_c0_f)) -> {
+      st_cell = body_lower_state_new(
+        obody_regs,
+        aliases,
+        p_i,
+        #some(inner.p_j),
+        #some(p_prev),
+        #some(inner.p_cur),
+        CELL_BASE_PARAMS,
+        st_c0_f.a_seq,
+        st_c0_f.b_seq,
+        st_c0_f.extra_vals,
+      );
+      match lower_wave_val(zir, opt, st_cell, cell_v, Map()) {
+        #none -> #none,
+        #some((cell_slot, st_cell_f)) -> #some(
+          ExtractedWavefront2DFamily(
+            outer_theta: outer_nid,
+            inner_theta: inner.inner_nid,
+            hi0_v:,
+            hi1_v: inner.hi1_v,
+            needs_last_col:,
+            a_seq: st_cell_f.a_seq,
+            b_seq: st_cell_f.b_seq,
+            extra_vals: st_cell_f.extra_vals,
+            row0_body: r0_body,
+            col0_body: finalize_body(st_c0_f, c0_slot, alpha),
+            cell_body: finalize_body(st_cell_f, cell_slot, alpha),
+            unboxed_proven: r0_unboxed && st_c0_f.unboxed_all && st_cell_f.unboxed_all,
+          ),
+        ),
+      }
+    },
+  }
+}
+
+/// Lowers the zero-based (`start_idx == 0`) gamma-split `row0`/`col0`/`cell` bodies.
+local lower_zero_based_body(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  alpha: Digest,
+  outer_nid: NodeId,
+  obody_regs: Set(int),
+  hi0_v: ValueId,
+  p_i: ValueId,
+  p_prev: ValueId,
+  needs_last_col: bool,
+  inner: MatchedInnerJLoop,
+) -> #none | #some(ExtractedWavefront2DFamily) {
+  match match_zero_based_gamma_split(zir, inner.cell_val, p_i, inner.p_j, inner.aliases) {
+    #none -> #none,
+    #some((row0_v, col0_v, int_v, al_s)) -> {
+      st_r0 = body_lower_state_new(
+        obody_regs,
+        al_s,
+        inner.p_j,
+        #none,
+        #none,
+        #none,
+        BOUNDARY_BASE_PARAMS,
+        #none,
+        #none,
+        [],
+      );
+      match lower_wave_val(zir, opt, st_r0, row0_v, Map()) {
+        #none -> #none,
+        #some((r0_slot, st_r0_f)) -> lower_col0_and_cell(
+          zir,
+          opt,
+          alpha,
+          outer_nid,
+          obody_regs,
+          al_s,
+          hi0_v,
+          p_i,
+          p_prev,
+          needs_last_col,
+          inner,
+          col0_v,
+          int_v,
+          st_r0_f.a_seq,
+          st_r0_f.b_seq,
+          st_r0_f.extra_vals,
+          #some(finalize_body(st_r0_f, r0_slot, alpha)),
+          st_r0_f.unboxed_all,
+        ),
+      }
+    },
+  }
+}
+
+/// Lowers `row0`, `col0`, and `cell` bodies for a matched 2D wavefront loop pair.
+local lower_extracted_bodies(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  alpha: Digest,
+  outer_nid: NodeId,
+  obody: RegionId,
+  hi0_v: ValueId,
+  p_i: ValueId,
+  p_prev: ValueId,
+  p_cur: ValueId,
+  needs_last_col: bool,
+  start_idx: int,
+  inner: MatchedInnerJLoop,
+) -> #none | #some(ExtractedWavefront2DFamily) {
+  obody_regs = collect_nested_regions(zir, obody);
+  if start_idx == 0 {
+    lower_zero_based_body(zir, opt, alpha, outer_nid, obody_regs, hi0_v, p_i, p_prev, needs_last_col, inner)
+  } else {
+    match wf_prim_node(zir, inner.cur_pre) {
+      #some((_, #arraySet, c0_ins)) -> if c0_ins.len != 3
+        || (c0_ins[0] else #outOfBounds -> -1) != p_cur
+        || eval_const_int(zir, inner.aliases, c0_ins[1] else #outOfBounds -> -1, 4) != #some(0) {
+        #none
+      } else {
+        lower_col0_and_cell(
+          zir,
+          opt,
+          alpha,
+          outer_nid,
+          obody_regs,
+          inner.aliases,
+          hi0_v,
+          p_i,
+          p_prev,
+          needs_last_col,
+          inner,
+          c0_ins[2] else #outOfBounds -> -1,
+          inner.cell_val,
+          #none,
+          #none,
+          [],
+          #none,
+          true,
+        )
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Scans [zir] for all declarative 2D `Ring2` wavefront families outside `@cryptosafe` functions.
+extract_wavefront_2d_families(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  alpha: Digest,
+) -> [ExtractedWavefront2DFamily] {
+  reg_to_func = build_region_func_map(zir);
+  loop nid {
+    initial .out: [ExtractedWavefront2DFamily] = [];
+    while nid < zir.nodes.len;
+    out' = match zir.nodes[nid] {
+      #outOfBounds -> out,
+      nd -> match nd.kind {
+        #theta(obody) -> {
+          is_crypto = match reg_to_func.get(nd.region) {
+            #notFound -> false,
+            fid -> zir_is_cryptosafe_func(zir, fid),
+          };
+          if is_crypto { out } else {
+            match try_extract_wavefront_2d_one(zir, opt, alpha, nid, obody) {
+              #none -> out,
+              #some(fam) -> out.push(fam),
+            }
+          }
+        },
+        _ -> out,
+      },
+    };
+  }.out
+}

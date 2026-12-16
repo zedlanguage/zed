@@ -2,18 +2,7 @@
 //!
 //! Mirrors: crates/zed-driver/src/pure_zed_be/fixpoint.rs
 
-/// Formats a non-negative integer [n] to decimal ASCII digits.
-local fmt_nat(n: int) -> Utf8String = if n <= 0 { "0" } else {
-  loop {
-    initial x = n;
-    initial .acc = "";
-    while x > 0;
-    d = x mod 10;
-    ch = if d >= 0 && d <= 9 then from_codepoint(48 + d) else "0";
-    acc' = ch ++ acc;
-    x' = x div 10;
-  }.acc
-};
+import driver.pure_zed_be.fixpoint.{BootstrapFixpointAttestation, format_fixpoint_attestation_sidecar};
 
 /// Returns `true` iff Stage-2 and Stage-3 digests and non-empty byte lengths match identically.
 fixpoint_attest_hashes(s2_hash: Utf8String, s3_hash: Utf8String, s2_len: int, s3_len: int) -> bool = s2_len
@@ -27,15 +16,15 @@ fixpoint_sidecar_text(
   s3_hash: Utf8String,
   s2_len: int,
   s3_len: int,
-) -> Utf8String = "stage2_blake3="
-  ++ s2_hash
-  ++ "\nstage3_blake3="
-  ++ s3_hash
-  ++ "\nstage2_bytes="
-  ++ fmt_nat(s2_len)
-  ++ "\nstage3_bytes="
-  ++ fmt_nat(s3_len)
-  ++ "\nfixpoint=verified\n";
+) -> Utf8String = format_fixpoint_attestation_sidecar(
+  BootstrapFixpointAttestation(
+    stage2_blake3: s2_hash,
+    stage3_blake3: s3_hash,
+    stage2_bytes: s2_len,
+    stage3_bytes: s3_len,
+    fixpoint_matched: true,
+  ),
+);
 
 /// Verifies that a recorded fixpoint sidecar matches [actual_hash] and carries `verified_flag == true`.
 fixpoint_verify_sidecar_hash(

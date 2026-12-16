@@ -1,13 +1,34 @@
-//! C-ABI runtime shim model for `PrimOp::CastFloatFormat` across the full 15-format GPU/CPU floating-point
-//! spectrum (`f128`..`f4e2m1` + `e8m0`).
+//! Runtime shim for `PrimOp::CastFloatFormat` across the full 15-format GPU/CPU floating-point spectrum
+//! (`f128`..`f4e2m1` + `e8m0`).
 //!
 //! Mirrors: crates/zed-codegen/src/rt_low_float.rs
+
+import codegen.s2_core.abi.{AtomTable};
+
+import codegen.s2_core.clif.{SimHeap, sim_dec_rc, sim_get_slot};
+
+import num.float.{f64_from_bits, f64_to_bits};
+
+import num.int.{int_from_zed};
+
+import num.low_float.{round_f64_by_format_tag, round_int_by_format_tag, round_rat_by_format_tag};
+
+import rt.word.{Word, word_as_f64_bits, word_as_int, word_atom};
+
+/// Total number of floating-point formats supported by `zed_jit_cast_float_format`.
+local RT_LOW_FLOAT_FORMAT_COUNT = 15;
+
+/// Tag value for `Word::f64` (`tag = 3`).
+local WORD_TAG_F64 = 3;
+
+/// Bit mask for extracting the low 4-bit format code from a combined format+overflow tag.
+local FORMAT_CODE_MASK = 15;
 
 /// Total number of floating-point formats supported by the `zed_jit_cast_float_format` C-ABI shim.
 ///
 /// ## Returns
 /// Constant `15`.
-rt_low_float_format_count() -> int = 15;
+rt_low_float_format_count() -> int = RT_LOW_FLOAT_FORMAT_COUNT;
 
 /// Canonical C-ABI symbol name for the low-precision float cast runtime shim.
 ///
@@ -22,4 +43,60 @@ rt_low_float_cast_symbol() -> Utf8String = "zed_jit_cast_float_format";
 ///
 /// ## Returns
 /// `true` when `0 <= fmt_code < 15`.
-is_valid_rt_float_format_code(fmt_code: int) -> bool = fmt_code >= 0 && fmt_code < 15;
+is_valid_rt_float_format_code(fmt_code: int) -> bool = fmt_code >= 0 && fmt_code < RT_LOW_FLOAT_FORMAT_COUNT;
+
+/// Packs an `f64` value into a tagged `Word` (`tag = 3`, IEEE-754 bit payload).
+local word_from_f64(v: f64) -> Word = Word(tag: WORD_TAG_F64, payload: f64_to_bits(v));
+
+/// Pure-Zed execution of `zed_jit_cast_float_format(value, fmt_tag)`: converts an inline `i64`/`f64` or
+/// heap-allocated `BigInt`/`Rat` `Word` to the IEEE-754 `f64` carrier rounded to the target `FloatFormat` +
+/// `OverflowMode` encoded in [fmt_tag].
+///
+/// Consumes (decrements RC of) heap-allocated [val] on every path, returning `Word::atom(at.type_mismatch)`
+/// on invalid tag or non-numeric input.
+///
+/// ## Params
+/// - [h]: Current [SimHeap].
+/// - [at]: Built-in failure [AtomTable].
+/// - [val]: Owned numeric [Word] to convert.
+/// - [fmt_tag]: Encoded `(FloatFormat, OverflowMode)` byte tag.
+///
+/// ## Returns
+/// `(updated_heap, result_word)`.
+zed_jit_cast_float_format(h: SimHeap, at: AtomTable, val: Word, fmt_tag: int) -> (SimHeap, Word) {
+  fmt_code = bitAnd(fmt_tag, FORMAT_CODE_MASK);
+  if !is_valid_rt_float_format_code(fmt_code) { (sim_dec_rc(h, val), word_atom(at.type_mismatch)) } else {
+    match word_as_f64_bits(val) {
+      #none -> match word_as_int(val) {
+        #none -> match sim_get_slot(h, val) {
+          #none -> (h, word_atom(at.type_mismatch)),
+          #some(sl) -> match sl.obj {
+            #bigint(bi) -> {
+              h1 = sim_dec_rc(h, val);
+              match round_int_by_format_tag(bi, fmt_tag) {
+                #none -> (h1, word_atom(at.type_mismatch)),
+                fv -> (h1, word_from_f64(fv)),
+              }
+            },
+            #rat(r) -> {
+              h1 = sim_dec_rc(h, val);
+              match round_rat_by_format_tag(r, fmt_tag) {
+                #none -> (h1, word_atom(at.type_mismatch)),
+                fv -> (h1, word_from_f64(fv)),
+              }
+            },
+            _ -> (sim_dec_rc(h, val), word_atom(at.type_mismatch)),
+          },
+        },
+        n -> match round_int_by_format_tag(int_from_zed(n), fmt_tag) {
+          #none -> (h, word_atom(at.type_mismatch)),
+          fv -> (h, word_from_f64(fv)),
+        },
+      },
+      bits -> match round_f64_by_format_tag(f64_from_bits(bits), fmt_tag) {
+        #none -> (h, word_atom(at.type_mismatch)),
+        fv -> (h, word_from_f64(fv)),
+      },
+    }
+  }
+}

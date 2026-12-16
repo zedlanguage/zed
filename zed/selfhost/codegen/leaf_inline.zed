@@ -2,11 +2,35 @@
 //!
 //! Mirrors: crates/zed-codegen/src/leaf_inline.rs
 
+import codegen.leaf_inline_restitute.{
+  RESTITUTE_MASK_BITS,
+  breaks_call_restitution_with_subst,
+  collect_region_gamma_guard_sources,
+};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+import zir.ir_ops.{ElseArm, PrimOp};
+
 /// Maximum node count in a leaf callee eligible for automatic ZIR inlining.
 LEAF_INLINE_MAX_NODES = 24;
 
 /// Maximum module function count before the large-module inline cap throttles inlining.
 LARGE_MODULE_INLINE_CAP = 64;
+
+/// Maximum module node count before the large-module inline cap throttles inlining.
+LARGE_MODULE_NODE_CAP = 2048;
+
+/// Maximum nested region count in an inlineable leaf callee.
+MAX_INLINE_REGIONS = 8;
+
+/// Maximum inlined node budget per caller function.
+MAX_INLINE_NODES_PER_CALLER = 256;
+
+/// Maximum total inlined calls per module.
+MAX_INLINES_PER_MODULE = 512;
 
 /// Maximum parameter count supported by leaf-function ZIR inlining.
 LEAF_INLINE_MAX_PARAMS = 63;
@@ -30,15 +54,310 @@ struct LeafInlineCandidate {
 }
 
 /// Returns `true` when [cand] satisfies all size, purity, and restitution guards for leaf inlining.
-///
-/// ## Params
-/// - [cand]: Candidate [LeafInlineCandidate].
-///
-/// ## Returns
-/// `true` iff the callee can be safely inlined into its call site.
 can_inline_leaf_callee(cand: LeafInlineCandidate) -> bool = cand.is_leaf
   && !cand.is_cryptosafe
   && !cand.has_restitution_conflict
   && cand.module_funcs <= LARGE_MODULE_INLINE_CAP
   && cand.callee_nodes <= LEAF_INLINE_MAX_NODES
   && cand.param_count <= LEAF_INLINE_MAX_PARAMS;
+
+/// Returns `true` iff [op] is permitted inside an inlineable leaf callee body.
+is_inlineable_prim(op: PrimOp) -> bool = match op {
+  #rtCompile -> false,
+  #storeOp -> false,
+  #parFold -> false,
+  #dbspApply -> false,
+  #boxAllocZeroed -> false,
+  #writeHoleSlot -> false,
+  #grammarParse -> false,
+  #grammarSerialize -> false,
+  #grammarParseRecover -> false,
+  #tupleMake -> false,
+  #recordMake -> false,
+  _ -> true,
+};
+
+/// Measures the total node count of a candidate leaf body rooted at [root], returning `#none` if it exceeds
+/// size/region/param caps or contains disallowed ops (calls, loops, lambdas, or non-inlineable prims).
+measure_leaf_body(zir: ZirModule, root: RegionId) -> #none | #some(int) {
+  match zir.regions[root] {
+    #outOfBounds -> #none,
+    root_reg -> if root_reg.params.len >= RESTITUTE_MASK_BITS { #none } else {
+      fin = loop step {
+        initial .ok = true;
+        initial .regions_seen = 0;
+        initial .nodes_seen = 0;
+        initial stack: [RegionId] = [root];
+        while stack.len > 0 && ok && step < MAX_INLINE_REGIONS * 4 + 4;
+        (raw_rest, rid) = stack.pop() else #empty -> ([], -1);
+        rest: [RegionId] = raw_rest;
+        match zir.regions[rid] {
+          #outOfBounds -> {
+            ok' = false;
+            stack' = rest;
+          },
+          reg -> {
+            nr = regions_seen + 1;
+            if nr > MAX_INLINE_REGIONS {
+              ok' = false;
+              stack' = rest;
+            } else {
+              regions_seen' = nr;
+              (s_ok, s_ns, s_st) = scan_leaf_region_nodes(zir, reg.nodes, nodes_seen, rest);
+              ok' = s_ok;
+              nodes_seen' = s_ns;
+              stack' = s_st;
+            };
+          },
+        };
+      };
+      if fin.ok then #some(fin.nodes_seen) else #none
+    },
+  }
+}
+
+/// Validates and counts all nodes in one region of a candidate leaf body.
+local scan_leaf_region_nodes(zir: ZirModule, nodes: [NodeId], nodes_seen0: int, stack0: [RegionId]) -> (
+  bool,
+  int,
+  [RegionId],
+) {
+  fin = loop i {
+    initial .ok = true;
+    initial .ns = nodes_seen0;
+    initial .st = stack0;
+    while i < nodes.len && ok;
+    nid = nodes[i] else #outOfBounds -> -1;
+    match zir.nodes[nid] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      nd -> {
+        n1 = ns + 1;
+        if n1 > LEAF_INLINE_MAX_NODES {
+          ok' = false;
+        } else {
+          ns' = n1;
+          (k_ok, k_st) = match nd.kind {
+            #constVal(_) -> (true, st),
+            #prim(op) -> (is_inlineable_prim(op), st),
+            #gamma(branches) -> match zir_region_pool_slice(zir, branches) {
+              #none -> (false, st),
+              #some(brs) -> (true, push_all_regions(st, brs)),
+            },
+            #elseHandle(body, arms, def_arm) -> {
+              s1 = st.push(body);
+              match zir_else_arms(zir, arms) {
+                #none -> (false, st),
+                #some(alist) -> {
+                  s2 = push_else_handlers(s1, alist);
+                  (true, match def_arm { #none -> s2, #some(dr) -> s2.push(dr) })
+                },
+              }
+            },
+            _ -> (false, st),
+          };
+          ok' = k_ok;
+          st' = k_st;
+        };
+      },
+    };
+  };
+  (fin.ok, fin.ns, fin.st)
+}
+
+/// Appends every region id in [brs] onto [st].
+local push_all_regions(st: [RegionId], brs: [RegionId]) -> [RegionId] {
+  loop i {
+    initial .s = st;
+    while i < brs.len;
+    s' = match brs[i] { #outOfBounds -> s, r -> s.push(r) };
+  }.s
+}
+
+/// Appends every handler region id in [alist] onto [st].
+local push_else_handlers(st: [RegionId], alist: [ElseArm]) -> [RegionId] {
+  loop i {
+    initial .s = st;
+    while i < alist.len;
+    s' = match alist[i] { #outOfBounds -> s, a -> s.push(a.handler) };
+  }.s
+}
+
+/// Collects the set of functions blocked from leaf inlining (memoized, cryptosafe, intrinsic, foreign,
+/// C-exported, linalg, AD, or tier-variant functions).
+local collect_blocked_funcs(zir: ZirModule) -> Set(int) {
+  s1 = insert_all_ints(Set(), zir.memoized_funcs);
+  s2 = insert_all_ints(s1, zir.cryptosafe_funcs);
+  s3 = loop i {
+    initial .s = s2;
+    while i < zir.intrinsics.len;
+    s' = match zir.intrinsics[i] { #outOfBounds -> s, t -> s.insert(t.func) };
+  }.s;
+  s4 = loop i {
+    initial .s = s3;
+    while i < zir.foreign_imports.len;
+    s' = match zir.foreign_imports[i] { #outOfBounds -> s, f -> s.insert(f.func) };
+  }.s;
+  s5 = loop i {
+    initial .s = s4;
+    while i < zir.c_exports.len;
+    s' = match zir.c_exports[i] { #outOfBounds -> s, e -> s.insert(e.func) };
+  }.s;
+  s6 = loop i {
+    initial .s = s5;
+    while i < zir.linalg_tags.len;
+    s' = match zir.linalg_tags[i] { #outOfBounds -> s, t -> s.insert(t.func) };
+  }.s;
+  s7 = loop i {
+    initial .s = s6;
+    while i < zir.ad_sites.len;
+    s' = match zir.ad_sites[i] { #outOfBounds -> s, a -> s.insert(a.func) };
+  }.s;
+  loop i {
+    initial .s = s7;
+    while i < zir.tier_variants.len;
+    s' = match zir.tier_variants[i] {
+      #outOfBounds -> s,
+      tv -> s.insert(tv.base_func).insert(tv.variant_func),
+    };
+  }.s
+}
+
+/// Inserts every integer in [xs] into [set0].
+local insert_all_ints(set0: Set(int), xs: [int]) -> Set(int) {
+  loop i {
+    initial .s = set0;
+    while i < xs.len;
+    s' = match xs[i] { #outOfBounds -> s, x -> s.insert(x) };
+  }.s
+}
+
+/// Collects all eligible small leaf functions in [zir] mapped to their measured node cost.
+collect_eligible_leaves(zir: ZirModule) -> int ->? int {
+  if zir.funcs.len > LARGE_MODULE_INLINE_CAP
+    || zir.nodes.len > LARGE_MODULE_NODE_CAP
+    || zir.keypaths.len > 0
+    || zir.remaps.len > 0 { Map() } else {
+    blocked = collect_blocked_funcs(zir);
+    loop fid {
+      initial .out: int ->? int = Map();
+      while fid < zir.funcs.len;
+      out' = if blocked.contains(fid) { out } else {
+        match zir.funcs[fid] {
+          #outOfBounds -> out,
+          fdef -> match measure_leaf_body(zir, fdef.body) { #none -> out, #some(cost) -> out.set(fid, cost) },
+        }
+      };
+    }.out
+  }
+}
+
+/// Returns `true` when [zir] contains at least one eligible direct call to a small leaf function.
+has_eligible_leaf_calls(zir: ZirModule) -> bool {
+  eligible = collect_eligible_leaves(zir);
+  loop nid {
+    initial .found = false;
+    while nid < zir.nodes.len && !found;
+    found' = match zir.nodes[nid] {
+      #outOfBounds -> found,
+      nd -> match nd.kind {
+        #apply(#direct(f)) -> match eligible.get(f) { #notFound -> false, _ -> true },
+        _ -> false,
+      },
+    };
+  }.found
+}
+
+/// One planned leaf-inlining site verified against size, budget, and restitution guards.
+struct PlannedLeafInline {
+  caller_fid: FuncId,
+  caller_rid: RegionId,
+  call_nid: NodeId,
+  callee_fid: FuncId,
+  cost: int,
+}
+
+/// Computes the deterministic list of safe leaf-inlining sites across [zir] respecting per-caller
+/// (`256`-node) and per-module (`512`-call) budgets plus Perceus restitution guards.
+plan_leaf_inlines(zir: ZirModule) -> [PlannedLeafInline] {
+  eligible = collect_eligible_leaves(zir);
+  loop fid {
+    initial .plans: [PlannedLeafInline] = [];
+    initial .total = 0;
+    while fid < zir.funcs.len && total < MAX_INLINES_PER_MODULE;
+    (np, nt) = match zir.funcs[fid] {
+      #outOfBounds -> (plans, total),
+      fdef -> plan_func_leaf_inlines(zir, fid, fdef.body, eligible, total, plans),
+    };
+    plans' = np;
+    total' = nt;
+  }.plans
+}
+
+/// Plans leaf inlines within a single function's root region [body_rid].
+local plan_func_leaf_inlines(
+  zir: ZirModule,
+  caller_fid: FuncId,
+  body_rid: RegionId,
+  eligible: int ->? int,
+  total0: int,
+  plans0: [PlannedLeafInline],
+) -> ([PlannedLeafInline], int) {
+  match zir.regions[body_rid] {
+    #outOfBounds -> (plans0, total0),
+    reg -> {
+      gamma_sources = collect_region_gamma_guard_sources(zir, body_rid, reg.nodes);
+      fin = loop i {
+        initial .plans = plans0;
+        initial .total = total0;
+        initial .budget = MAX_INLINE_NODES_PER_CALLER;
+        while i < reg.nodes.len && total < MAX_INLINES_PER_MODULE && budget > 0;
+        nid = reg.nodes[i] else #outOfBounds -> -1;
+        (np, nt, nb) = match zir.nodes[nid] {
+          #outOfBounds -> (plans, total, budget),
+          nd -> match nd.kind {
+            #apply(#direct(callee_fid)) -> if callee_fid != caller_fid {
+              match eligible.get(callee_fid) {
+                #notFound -> (plans, total, budget),
+                cost -> if cost <= budget {
+                  match zir.funcs[callee_fid] {
+                    #outOfBounds -> (plans, total, budget),
+                    cf -> if !breaks_call_restitution_with_subst(
+                      zir,
+                      body_rid,
+                      nid,
+                      cf.body,
+                      gamma_sources,
+                      Map(),
+                    ) {
+                      eff = if cost > 1 then cost else 1;
+                      (
+                        plans.push(
+                          PlannedLeafInline(
+                            caller_fid:,
+                            caller_rid: body_rid,
+                            call_nid: nid,
+                            callee_fid:,
+                            cost:,
+                          ),
+                        ),
+                        total + 1,
+                        if budget >= eff then budget - eff else 0,
+                      )
+                    } else { (plans, total, budget) },
+                  }
+                } else { (plans, total, budget) },
+              }
+            } else { (plans, total, budget) },
+            _ -> (plans, total, budget),
+          },
+        };
+        plans' = np;
+        total' = nt;
+        budget' = nb;
+      };
+      (fin.plans, fin.total)
+    },
+  }
+}

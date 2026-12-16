@@ -1,17 +1,53 @@
-//! Scalar ZIR expression lowerer for declarative 2D wavefront family inner recurrence bodies.
+//! Scalar ZIR expression lowerer for declarative 2D wavefront family bodies (`col0` initializer and `(i, j)`
+//! recurrence cell body -> `LoopBodyProgram`).
 //!
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/extract_body.rs
+
+import codegen.loop_gen_body.{is_safe_const_divisor};
+
+import codegen.proof_opts.{ModuleOptPlan, module_opt_repr};
+
+import codegen.wavefront_tiled.extract_body_ops.{
+  BodyLowerState,
+  PARAM_COL,
+  PARAM_DIAG,
+  PARAM_LEFT,
+  PARAM_ROW,
+  PARAM_UP,
+  SeqInputBinding,
+  body_lower_state_new,
+  wf_bind_branch_env,
+  wf_bind_extra,
+  wf_const_bool,
+  wf_is_array_of_int,
+  wf_is_outer_invariant,
+  wf_match_seq_get,
+  wf_prim_to_binop,
+  wf_prim_to_unop,
+  wf_push_inst,
+  wf_resolve_else_param,
+  wf_with_flags,
+  wf_with_memo,
+};
+
+import codegen.wavefront_tiled.extract_norm.{
+  is_var_minus_one_aliased,
+  resolve_alias,
+  strip_sub_zero,
+  wf_const_int,
+  wf_prim_node,
+};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId, PrimOp};
 
 /// Supported scalar operators inside an extracted 2D wavefront recurrence body (`WaveBodyOp`).
 type WaveBodyOp = #add | #sub | #mul | #min | #max | #selectEq;
 
 /// Returns `true` when [op] is associative and commutative for tiled wavefront scheduling.
-///
-/// ## Params
-/// - [op]: [WaveBodyOp].
-///
-/// ## Returns
-/// `true` for `#add`, `#mul`, `#min`, and `#max`; `false` otherwise.
 wave_body_op_is_assoc_comm(op: WaveBodyOp) -> bool = match op {
   #add -> true,
   #mul -> true,
@@ -19,3 +55,309 @@ wave_body_op_is_assoc_comm(op: WaveBodyOp) -> bool = match op {
   #max -> true,
   _ -> false,
 };
+
+/// Re-exports [body_lower_state_new] for callers importing `extract_body`.
+wave_body_state_new(
+  obody_regs: Set(int),
+  aliases: int ->? int,
+  i_val: ValueId,
+  j_val: #none | #some(ValueId),
+  prev_row: #none | #some(ValueId),
+  cur_row: #none | #some(ValueId),
+  base_params: int,
+  a_seq: #none | #some(SeqInputBinding),
+  b_seq: #none | #some(SeqInputBinding),
+  extra_vals: [ValueId],
+) -> BodyLowerState = body_lower_state_new(
+  obody_regs,
+  aliases,
+  i_val,
+  j_val,
+  prev_row,
+  cur_row,
+  base_params,
+  a_seq,
+  b_seq,
+  extra_vals,
+);
+
+/// Re-exports [wf_is_array_of_int] for callers importing `extract_body`.
+wave_is_array_of_int(zir: ZirModule, vid: ValueId) -> bool = wf_is_array_of_int(zir, vid);
+
+/// Lowers a ZIR value [vid_raw] into `BodyInst` instructions inside [st].
+lower_wave_val(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  st: BodyLowerState,
+  vid_raw: ValueId,
+  env: int ->? int,
+) -> #none | #some((int, BodyLowerState)) {
+  vid = resolve_alias(st.aliases, vid_raw);
+  match env.get(vid) {
+    #notFound -> match st.memo.get(vid) {
+      #notFound -> lower_wave_val_uncached(zir, opt, st, vid, env),
+      s -> #some((s, st)),
+    },
+    s -> #some((s, st)),
+  }
+}
+
+/// Uncached path of [lower_wave_val] handling loop indices, constants, extras, and ZIR nodes.
+local lower_wave_val_uncached(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  st: BodyLowerState,
+  vid: ValueId,
+  env: int ->? int,
+) -> #none | #some((int, BodyLowerState)) {
+  if vid == st.i_val {
+    p = if st.base_params == 1 then 0 else PARAM_ROW;
+    (s, st1) = wf_push_inst(st, #param(p), false);
+    #some((s, wf_with_memo(st1, vid, s)))
+  } else if st.j_val == #some(vid) {
+    (s, st1) = wf_push_inst(st, #param(PARAM_COL), false);
+    #some((s, wf_with_memo(st1, vid, s)))
+  } else {
+    match wf_const_int(zir, vid) {
+      #some(k) -> {
+        (s, st1) = wf_push_inst(st, #constInt(k), false);
+        #some((s, wf_with_memo(st1, vid, s)))
+      },
+      #none -> match wf_const_bool(zir, vid) {
+        #some(b) -> {
+          (s, st1) = wf_push_inst(st, #constBool(b), false);
+          #some((s, wf_with_memo(st1, vid, s)))
+        },
+        #none -> if wf_is_outer_invariant(zir, st, vid) { wf_bind_extra(zir, st, vid) } else {
+          lower_wave_node_output(zir, opt, st, vid, env)
+        },
+      },
+    }
+  }
+}
+
+/// Lowers a ZIR node output (`#prim`, `#gamma`, or `#elseHandle`) into [st].
+local lower_wave_node_output(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  st: BodyLowerState,
+  vid: ValueId,
+  env: int ->? int,
+) -> #none | #some((int, BodyLowerState)) {
+  match zir.values[vid] {
+    #outOfBounds -> #none,
+    vdef -> match vdef.origin {
+      #nodeOutput(nid, 0) -> match zir.nodes[nid] {
+        #outOfBounds -> #none,
+        nd -> {
+          repr_ok = match module_opt_repr(opt, vid) { (#unboxedI64 | #unboxedBool) -> true, _ -> false };
+          st0 = if repr_ok then st else wf_with_flags(st, false, st.has_non_additive_dp_op);
+          res = match nd.kind {
+            #prim(op) -> lower_wave_prim(zir, opt, st0, nid, op, env),
+            #gamma(branches) -> lower_wave_gamma(zir, opt, st0, nid, branches, env),
+            #elseHandle(body, arms, def_arm) -> lower_wave_else_seq(zir, st0, nid, body, arms, def_arm),
+            _ -> #none,
+          };
+          match res { #none -> #none, #some((s, st1)) -> #some((s, wf_with_memo(st1, vid, s))) }
+        },
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Lowers a `#prim` node (DP stencil loads, sequence loads, unary ops, and binary ops).
+local lower_wave_prim(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  st: BodyLowerState,
+  nid: NodeId,
+  op: PrimOp,
+  env: int ->? int,
+) -> #none | #some((int, BodyLowerState)) {
+  match zir_node_inputs(zir, nid) {
+    #none -> #none,
+    #some(ins) -> {
+      is_arr_or_bytes = match op { (#arrayGet | #bytesGet) -> true, _ -> false };
+      is_arr_get = match op { #arrayGet -> true, _ -> false };
+      if is_arr_or_bytes && ins.len == 2 {
+        arr_v = resolve_alias(st.aliases, ins[0] else #outOfBounds -> -1);
+        idx_v = strip_sub_zero(zir, st.aliases, ins[1] else #outOfBounds -> -1);
+        match (is_arr_get, st.prev_row, st.cur_row, st.j_val) {
+          (true, #some(pr), #some(cr), #some(jv)) -> if arr_v == pr && idx_v == jv {
+            #some(wf_push_inst(st, #param(PARAM_UP), true))
+          } else if arr_v == cr && is_var_minus_one_aliased(zir, st.aliases, idx_v, jv) {
+            #some(wf_push_inst(st, #param(PARAM_LEFT), true))
+          } else if arr_v == pr && is_var_minus_one_aliased(zir, st.aliases, idx_v, jv) {
+            #some(wf_push_inst(st, #param(PARAM_DIAG), true))
+          } else { wf_match_seq_get(zir, st, arr_v, idx_v, op, #none) },
+          _ -> wf_match_seq_get(zir, st, arr_v, idx_v, op, #none),
+        }
+      } else { lower_wave_scalar_prim(zir, opt, st, op, ins, env) }
+    },
+  }
+}
+
+/// Lowers unary and binary scalar `#prim` ops into [st].
+local lower_wave_scalar_prim(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  st: BodyLowerState,
+  op: PrimOp,
+  ins: [ValueId],
+  env: int ->? int,
+) -> #none | #some((int, BodyLowerState)) {
+  match wf_prim_to_unop(op) {
+    #some(uop) -> if ins.len != 1 { #none } else {
+      v0 = ins[0] else #outOfBounds -> -1;
+      match lower_wave_val(zir, opt, st, v0, env) {
+        #none -> #none,
+        #some((a, st1)) -> {
+          t = st1.dp_tainted[a] else #outOfBounds -> false;
+          #some(wf_push_inst(st1, #un(uop, a), t))
+        },
+      }
+    },
+    #none -> match wf_prim_to_binop(op) {
+      #none -> #none,
+      #some(bop) -> if ins.len != 2 { #none } else {
+        v0 = ins[0] else #outOfBounds -> -1;
+        v1 = ins[1] else #outOfBounds -> -1;
+        match lower_wave_val(zir, opt, st, v0, env) {
+          #none -> #none,
+          #some((a, st1)) -> match lower_wave_val(zir, opt, st1, v1, env) {
+            #none -> #none,
+            #some((b, st2)) -> {
+              div_ok = if bop == #div || bop == #mod then is_safe_const_divisor(st2.insts, bop, b) else true;
+              if !div_ok { #none } else {
+                ta = st2.dp_tainted[a] else #outOfBounds -> false;
+                tb = st2.dp_tainted[b] else #outOfBounds -> false;
+                tainted = ta || tb;
+                non_add = st2.has_non_additive_dp_op || tainted && bop != #add && bop != #sub;
+                st3 = wf_with_flags(st2, st2.unboxed_all, non_add);
+                #some(wf_push_inst(st3, #bin(bop, a, b), tainted))
+              }
+            },
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Lowers a 2-branch pure `#gamma` into `#select(cond, then_val, else_val)`.
+local lower_wave_gamma(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  st: BodyLowerState,
+  nid: NodeId,
+  branches: IdSpan,
+  env: int ->? int,
+) -> #none | #some((int, BodyLowerState)) {
+  match (zir_region_pool_slice(zir, branches), zir_node_inputs(zir, nid)) {
+    (#some(brs), #some(ins)) -> if brs.len != 2 || ins.len < 1 { #none } else {
+      c0 = ins[0] else #outOfBounds -> -1;
+      match lower_wave_val(zir, opt, st, c0, env) {
+        #none -> #none,
+        #some((cond_s, st1)) -> {
+          fwd_res = loop k {
+            initial .ok = true;
+            initial .st_cur = st1;
+            initial .slots: [int] = [];
+            while k < ins.len && ok;
+            if k >= 1 {
+              ik = ins[k] else #outOfBounds -> -1;
+              match lower_wave_val(zir, opt, st_cur, ik, env) {
+                #none -> {
+                  ok' = false;
+                },
+                #some((s, st_next)) -> {
+                  st_cur' = st_next;
+                  slots' = slots.push(s);
+                },
+              };
+            };
+          };
+          if !fwd_res.ok { #none } else {
+            b0 = brs[0] else #outOfBounds -> -1;
+            b1 = brs[1] else #outOfBounds -> -1;
+            match zir.regions[b0] {
+              #outOfBounds -> #none,
+              r0 -> match zir.regions[b1] {
+                #outOfBounds -> #none,
+                r1 -> if r0.results.len != 1 || r1.results.len != 1 { #none } else {
+                  env0 = wf_bind_branch_env(env, r0.params, fwd_res.slots);
+                  env1 = wf_bind_branch_env(env, r1.params, fwd_res.slots);
+                  res0_v = r0.results[0] else #outOfBounds -> -1;
+                  res1_v = r1.results[0] else #outOfBounds -> -1;
+                  match lower_wave_val(zir, opt, fwd_res.st_cur, res0_v, env0) {
+                    #none -> #none,
+                    #some((else_s, st2)) -> match lower_wave_val(zir, opt, st2, res1_v, env1) {
+                      #none -> #none,
+                      #some((then_s, st3)) -> {
+                        tc = st3.dp_tainted[cond_s] else #outOfBounds -> false;
+                        tt = st3.dp_tainted[then_s] else #outOfBounds -> false;
+                        te = st3.dp_tainted[else_s] else #outOfBounds -> false;
+                        tainted = tc || tt || te;
+                        st4 = wf_with_flags(st3, st3.unboxed_all, st3.has_non_additive_dp_op || tainted);
+                        #some(wf_push_inst(st4, #select(cond_s, then_s, else_s), tainted))
+                      },
+                    },
+                  }
+                },
+              },
+            }
+          }
+        },
+      }
+    },
+    _ -> #none,
+  }
+}
+
+/// Lowers `a[i - 1] else #outOfBounds -> k` wrapped in an `#elseHandle` node.
+local lower_wave_else_seq(
+  zir: ZirModule,
+  st: BodyLowerState,
+  nid: NodeId,
+  body: RegionId,
+  arms: IdSpan,
+  default_arm: OptRegionId,
+) -> #none | #some((int, BodyLowerState)) {
+  match (zir_node_inputs(zir, nid), zir.regions[body]) {
+    (#some(fwd_ins), breg) -> match breg {
+      #outOfBounds -> #none,
+      reg -> if reg.results.len != 1 || reg.params.len != fwd_ins.len { #none } else {
+        r0 = reg.results[0] else #outOfBounds -> -1;
+        match wf_prim_node(zir, r0) {
+          #some((_, op, ins)) -> {
+            is_get = match op { (#arrayGet | #bytesGet) -> true, _ -> false };
+            if ins.len != 2 || !is_get { #none } else {
+              arr_v = wf_resolve_else_param(st.aliases, reg.params, fwd_ins, ins[0] else #outOfBounds -> -1);
+              idx_v = wf_resolve_else_param(st.aliases, reg.params, fwd_ins, ins[1] else #outOfBounds -> -1);
+              arm_list: [ElseArm] = match zir_else_arms(zir, arms) { #some(xs) -> xs, #none -> [] };
+              fb_opt: #none | #some(RegionId) = if arm_list.len == 1 && default_arm == #none {
+                match arm_list[0] { #outOfBounds -> #none, a0 -> #some(a0.handler) }
+              } else if arm_list.len == 0 { default_arm } else { #none };
+              match fb_opt {
+                #none -> #none,
+                #some(fb_rid) -> match zir.regions[fb_rid] {
+                  #outOfBounds -> #none,
+                  freg -> if freg.results.len != 1 { #none } else {
+                    fr0 = freg.results[0] else #outOfBounds -> -1;
+                    match wf_const_int(zir, fr0) {
+                      #none -> #none,
+                      #some(def_k) -> wf_match_seq_get(zir, st, arr_v, idx_v, op, #some(def_k)),
+                    }
+                  },
+                },
+              }
+            }
+          },
+          _ -> #none,
+        }
+      },
+    },
+    _ -> #none,
+  }
+}

@@ -4,17 +4,22 @@
 
 import diag.text_util.{diag_int_dec, json_quote_str};
 
+/// Module constant/helper `BLACK_BOX_CODE`.
+local BLACK_BOX_CODE = "E_BLACK_BOX_PRIVATE_ACCESS";
+
+/// Module constant/helper `BLACK_BOX_SCHEMA`.
+local BLACK_BOX_SCHEMA = "zedc.test.black_box.v1";
+
 /// Permanent diagnostic code for black-box private-access violations.
-e_black_box_private_access() -> Utf8String = "E_BLACK_BOX_PRIVATE_ACCESS";
+e_black_box_private_access() -> Utf8String = BLACK_BOX_CODE;
+
+/// One top-level declaration in a module under black-box test isolation auditing.
+struct BlackBoxDecl { name: Utf8String, is_local: bool, is_test: bool }
+
+/// One resolved symbol reference occurring inside a test block.
+struct BlackBoxRef { test_name: Utf8String, target_symbol: Utf8String, line: int, col: int }
 
 /// One resolved private-access violation found in a test block.
-///
-/// ## Fields
-/// - [code]: Diagnostic rule code (`"E_BLACK_BOX_PRIVATE_ACCESS"`).
-/// - [test_name]: Enclosing test label.
-/// - [private_symbol]: Accessed `local` symbol name.
-/// - [line]: 1-based line number.
-/// - [col]: 1-based column number.
 struct BlackBoxViolation {
   code: Utf8String,
   test_name: Utf8String,
@@ -24,24 +29,62 @@ struct BlackBoxViolation {
 }
 
 /// Complete report returned by `--black-box` auditing.
-///
-/// ## Fields
-/// - [passed]: `true` iff [violations] is empty.
-/// - [violations]: Collected private-access violations.
 struct BlackBoxReport { passed: bool, violations: [BlackBoxViolation] }
 
+/// Returns `true` iff [name] appears in [syms].
+local sym_in_list(syms: [Utf8String], name: Utf8String) -> bool {
+  fin = loop i {
+    initial .hit = false;
+    while !hit && i < syms.len;
+    hit' = match syms[i] { #outOfBounds -> false, s -> s == name };
+  };
+  fin.hit
+}
+
+/// Collects all private (`local`, non-test) symbol names from [decls].
+collect_private_symbols(decls: [BlackBoxDecl]) -> [Utf8String] {
+  fin = loop i {
+    initial .out: [Utf8String] = [];
+    while i < decls.len;
+    out' = match decls[i] {
+      #outOfBounds -> out,
+      d -> if d.is_local && !d.is_test && !sym_in_list(out, d.name) { out.push(d.name) } else { out },
+    };
+  };
+  fin.out
+}
+
+/// Audits all resolved test references [refs] against private declarations in [decls].
+audit_black_box_unit(decls: [BlackBoxDecl], refs: [BlackBoxRef]) -> BlackBoxReport {
+  privs = collect_private_symbols(decls);
+  fin = loop i {
+    initial .viols: [BlackBoxViolation] = [];
+    while i < refs.len;
+    viols' = match refs[i] {
+      #outOfBounds -> viols,
+      r -> if sym_in_list(privs, r.target_symbol) {
+        viols.push(
+          BlackBoxViolation(
+            code: BLACK_BOX_CODE,
+            test_name: r.test_name,
+            private_symbol: r.target_symbol,
+            line: r.line,
+            col: r.col,
+          ),
+        )
+      } else { viols },
+    };
+  };
+  BlackBoxReport(passed: fin.viols.len == 0, violations: fin.viols)
+}
+
 /// Renders a [BlackBoxReport] as deterministic JSON (`zedc.test.black_box.v1`) or plain text.
-///
-/// ## Params
-/// - [rep]: Report to render.
-/// - [as_json]: `true` for JSON, `false` for plain text.
-///
-/// ## Returns
-/// Formatted diagnostic string.
 render_black_box_report(rep: BlackBoxReport, as_json: bool) -> Utf8String = if as_json {
   p_str = if rep.passed { "true" } else { "false" };
-  items = render_bb_json_step(rep.violations, 0, rep.violations.len, "");
-  "{\"schema\":\"zedc.test.black_box.v1\",\"passed\":"
+  items = render_bb_json_items(rep.violations);
+  "{\"schema\":"
+    ++ json_quote_str(BLACK_BOX_SCHEMA)
+    ++ ",\"passed\":"
     ++ p_str
     ++ ",\"violation_count\":"
     ++ diag_int_dec(rep.violations.len)
@@ -49,40 +92,58 @@ render_black_box_report(rep: BlackBoxReport, as_json: bool) -> Utf8String = if a
     ++ items
     ++ "]}"
 } else {
-  if rep.passed { "black-box test isolation passed: " } else { "black-box test isolation failed: " }
+  head = if rep.passed { "black-box test isolation passed: " } else { "black-box test isolation failed: " }
     ++ diag_int_dec(rep.violations.len)
-    ++ " private `local` access violation(s)"
+    ++ " private `local` access violation(s)";
+  render_bb_plain_lines(head, rep.violations)
 };
 
-/// Iterative JSON array helper for [BlackBoxViolation] entries.
-///
-/// ## Params
-/// - [xs]: Violation array.
-/// - [idx]: Current index.
-/// - [rem]: Remaining fuel.
-/// - [acc]: Accumulated JSON objects.
-///
-/// ## Returns
-/// Comma-separated JSON object strings.
-local render_bb_json_step(xs: [BlackBoxViolation], idx: int, rem: int, acc: Utf8String) -> Utf8String = if rem
-  <= 0
-  || idx >= xs.len { acc } else {
-  match xs[idx] {
-    #outOfBounds -> acc,
-    v -> {
-      sep = if idx == 0 { "" } else { "," };
-      obj = "{\"code\":"
-        ++ json_quote_str(v.code)
-        ++ ",\"test\":"
-        ++ json_quote_str(v.test_name)
-        ++ ",\"private_symbol\":"
-        ++ json_quote_str(v.private_symbol)
-        ++ ",\"line\":"
+/// Formats all [BlackBoxViolation] entries as comma-separated JSON objects.
+local render_bb_json_items(xs: [BlackBoxViolation]) -> Utf8String {
+  fin = loop i {
+    initial .acc = "";
+    while i < xs.len;
+    acc' = match xs[i] {
+      #outOfBounds -> acc,
+      v -> {
+        sep = if i == 0 { "" } else { "," };
+        obj = "{\"code\":"
+          ++ json_quote_str(v.code)
+          ++ ",\"test\":"
+          ++ json_quote_str(v.test_name)
+          ++ ",\"private_symbol\":"
+          ++ json_quote_str(v.private_symbol)
+          ++ ",\"line\":"
+          ++ diag_int_dec(v.line)
+          ++ ",\"col\":"
+          ++ diag_int_dec(v.col)
+          ++ "}";
+        acc ++ sep ++ obj
+      },
+    };
+  };
+  fin.acc
+}
+
+/// Appends plain-text diagnostic lines for each [BlackBoxViolation].
+local render_bb_plain_lines(head: Utf8String, xs: [BlackBoxViolation]) -> Utf8String {
+  fin = loop i {
+    initial .acc = head;
+    while i < xs.len;
+    acc' = match xs[i] {
+      #outOfBounds -> acc,
+      v -> acc
+        ++ "\n  "
+        ++ v.code
+        ++ " in test `"
+        ++ v.test_name
+        ++ "`: private symbol `"
+        ++ v.private_symbol
+        ++ "` at "
         ++ diag_int_dec(v.line)
-        ++ ",\"col\":"
-        ++ diag_int_dec(v.col)
-        ++ "}";
-      render_bb_json_step(xs, idx + 1, rem - 1, acc ++ sep ++ obj)
-    },
-  }
-};
+        ++ ":"
+        ++ diag_int_dec(v.col),
+    };
+  };
+  fin.acc
+}

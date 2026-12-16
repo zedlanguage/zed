@@ -1,0 +1,86 @@
+//! Pure-Zed unit & differential test suite for Wave SH-STUB-2 selfhost mirrors.
+
+import codegen.ffi_call.ctor_audit.{
+  audit_ffi_library_bytes,
+  classify_binary_magic,
+  ctor_audit_policy_default,
+  is_forbidden_ctor_section,
+};
+
+import codegen.ffi_export.c_lib_build.{is_static_library_path, mri_safe_path};
+
+import codegen.jit_move.{
+  count_moved_jit_args,
+  finalize_call_func_move,
+  prepare_call_func_move,
+  validate_jit_arg_mode,
+};
+
+import codegen.loop_gen_exec.{check_scalar_shift, check_scalar_un_op, fits_i64_bounds};
+
+import codegen.proof_fold.{IntBounds};
+
+import rt.heap.{heap_live_objects, heap_new};
+
+import rt.owned.{heap_alloc_bytes_owned};
+
+import rt.owned_core.{owned_word_int};
+
+import rt.word.{word_int};
+
+/// Runs pure-Zed assertions across Wave SH-STUB-2 codegen mirrors and returns `0` on pass.
+main() -> int {
+  ok1 = match classify_binary_magic(127, 69, 76, 70) { #elf64 -> true, _ -> false };
+  ok2 = is_forbidden_ctor_section(".init_array") && !is_forbidden_ctor_section(".text");
+  ok3 = match validate_jit_arg_mode(#move, true) { #ok -> true, _ -> false };
+  ok4 = count_moved_jit_args([#move, #borrow, #move]) == 2;
+  ok5 = is_static_library_path("libfoo.a") && !is_static_library_path("libfoo.so");
+  ok6 = match mri_safe_path("out/libfoo.a") { #ok(_) -> true, #err(_) -> false };
+  ok7 = match mri_safe_path("bad\"quote.a") { #ok(_) -> false, #err(_) -> true };
+  ok8 = fits_i64_bounds(-1000, 1000) && !fits_i64_bounds(10, 5);
+  ok9 = match check_scalar_un_op(#neg, #intTy, #some(IntBounds(lo: -10, hi: 20)), false) {
+    #ok(_) -> true,
+    #err(_) -> false,
+  };
+  ok10 = match check_scalar_shift(#shl, #some(IntBounds(lo: 0, hi: 100)), #some(IntBounds(lo: 0, hi: 4))) {
+    #ok(_) -> true,
+    #err(_) -> false,
+  };
+  // Exercise linear-ownership JIT staging + finalization (Move->Owned preserves live_objects; Move->Borrowed
+  // releases the moved buffer cleanly to 0 live objects).
+  ok11 = match heap_alloc_bytes_owned(heap_new(), [1, 2, 3]) {
+    #rtErr(_) -> false,
+    (h1, buf_ow) -> match prepare_call_func_move(
+      h1,
+      [#moveArg(buf_ow), #borrowArg(owned_word_int(7))],
+      [#heapPtr, #scalar],
+      [#owned, #borrowed],
+      0,
+    ) {
+      #err(_) -> false,
+      #ok(st) -> match finalize_call_func_move(st.heap, st.remaining_args, 0, word_int(42)) {
+        #err(_) -> false,
+        #ok((h_end, _)) -> heap_live_objects(h_end) == heap_live_objects(h1),
+      },
+    },
+  };
+  ok12 = match heap_alloc_bytes_owned(heap_new(), [4, 5, 6]) {
+    #rtErr(_) -> false,
+    (h2, buf2) -> match prepare_call_func_move(h2, [#moveArg(buf2)], [#heapPtr], [#borrowed], 0) {
+      #err(_) -> false,
+      #ok(st2) -> match finalize_call_func_move(st2.heap, st2.remaining_args, 0, word_int(99)) {
+        #err(_) -> false,
+        #ok((h2_end, _)) -> heap_live_objects(h2_end) == 0,
+      },
+    },
+  };
+  // Verify audit_ffi_library_bytes rejects unrecognized bytes fail-closed.
+  ok13 = match audit_ffi_library_bytes("bad.so", [1, 2, 3, 4], ctor_audit_policy_default()) {
+    #ok(_) -> false,
+    #err(#auditError(_)) -> true,
+    #err(#ctorViolation(_, _)) -> false,
+  };
+  if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12 && ok13 { 0 } else {
+    1
+  }
+}

@@ -1,0 +1,416 @@
+//! State and operator-mapping helpers for scalar 2D wavefront body lowering (`extract_body.zed`).
+//!
+//! Mirrors: crates/zed-codegen/src/wavefront_tiled/extract_body.rs
+
+import codegen.loop_gen_body.{BodyBinOp, BodyInst, BodyUnOp};
+
+import codegen.wavefront_tiled.extract_norm.{is_var_minus_one_aliased, resolve_alias};
+
+import codegen.wavefront_tiled.unswitch.{SeqElemKind};
+
+import zir.ir.{zir_else_arms, zir_region_pool_slice, ZirModule, zir_const_val, zir_edge_fact};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+/// Maximum number of loop-invariant scalar extra parameters captured in a 2D wavefront kernel.
+MAX_WAVE_EXTRA_SCALARS = 16;
+
+/// Parameter slot for `ca = a[i - 1]` in a 2D wavefront cell body.
+PARAM_CA = 0;
+
+/// Parameter slot for `cb = b[j - 1]` in a 2D wavefront cell body.
+PARAM_CB = 1;
+
+/// Parameter slot for `up = prev_row[j]` in a 2D wavefront cell body.
+PARAM_UP = 2;
+
+/// Parameter slot for `left = cur_row[j - 1]` in a 2D wavefront cell body.
+PARAM_LEFT = 3;
+
+/// Parameter slot for `diag = prev_row[j - 1]` in a 2D wavefront cell body.
+PARAM_DIAG = 4;
+
+/// Parameter slot for row coordinate `i` in a 2D wavefront cell body.
+PARAM_ROW = 5;
+
+/// Parameter slot for column coordinate `j` in a 2D wavefront cell body.
+PARAM_COL = 6;
+
+/// Extracted read-only 1D sequence binding (`a[i - 1]` or `b[j - 1]`).
+struct SeqInputBinding { value: ValueId, kind: SeqElemKind, default_val: #none | #some(int) }
+
+/// Returns `true` iff two [SeqInputBinding] values are identical.
+seq_binding_eq(a: SeqInputBinding, b: SeqInputBinding) -> bool = a.value == b.value
+  && a.kind == b.kind
+  && a.default_val == b.default_val;
+
+/// Returns `true` iff ZIR value [vid] has type `[int]`.
+wf_is_array_of_int(zir: ZirModule, vid: ValueId) -> bool = match zir_edge_fact(zir, vid) {
+  #some(fact) -> match fact.ty { #array(#int) -> true, _ -> false },
+  #none -> false,
+};
+
+/// Extracts a constant boolean from ZIR value [vid], if it originates from `#constVal(#bool(b))`.
+wf_const_bool(zir: ZirModule, vid: ValueId) -> #none | #some(bool) = match zir.values[vid] {
+  #outOfBounds -> #none,
+  vdef -> match vdef.origin {
+    #nodeOutput(nid, _) -> match zir.nodes[nid] {
+      #outOfBounds -> #none,
+      nd -> match nd.kind {
+        #constVal(cid) -> match zir_const_val(zir, cid) { #some(#bool(b)) -> #some(b), _ -> #none },
+        _ -> #none,
+      },
+    },
+    _ -> #none,
+  },
+};
+
+/// Immutable state threaded through scalar ZIR -> `BodyInst` lowering for a 2D wavefront body.
+struct BodyLowerState {
+  obody_regs: Set(int),
+  aliases: int ->? int,
+  i_val: ValueId,
+  j_val: #none | #some(ValueId),
+  prev_row: #none | #some(ValueId),
+  cur_row: #none | #some(ValueId),
+  base_params: int,
+  a_seq: #none | #some(SeqInputBinding),
+  b_seq: #none | #some(SeqInputBinding),
+  extra_vals: [ValueId],
+  insts: [BodyInst],
+  memo: int ->? int,
+  unboxed_all: bool,
+  has_non_additive_dp_op: bool,
+  dp_tainted: [bool],
+}
+
+/// Creates a fresh [BodyLowerState] for lowering a `col0`, `row0`, or cell recurrence expression.
+body_lower_state_new(
+  obody_regs: Set(int),
+  aliases: int ->? int,
+  i_val: ValueId,
+  j_val: #none | #some(ValueId),
+  prev_row: #none | #some(ValueId),
+  cur_row: #none | #some(ValueId),
+  base_params: int,
+  a_seq: #none | #some(SeqInputBinding),
+  b_seq: #none | #some(SeqInputBinding),
+  extra_vals: [ValueId],
+) -> BodyLowerState = BodyLowerState(
+  obody_regs:,
+  aliases:,
+  i_val:,
+  j_val:,
+  prev_row:,
+  cur_row:,
+  base_params:,
+  a_seq:,
+  b_seq:,
+  extra_vals:,
+  insts: [],
+  memo: Map(),
+  unboxed_all: true,
+  has_non_additive_dp_op: false,
+  dp_tainted: [],
+);
+
+/// Appends one [BodyInst] and its DP-taint flag to [st], returning `(slot, next_state)`.
+wf_push_inst(st: BodyLowerState, inst: BodyInst, tainted: bool) -> (int, BodyLowerState) {
+  slot = st.insts.len;
+  next = BodyLowerState(
+    obody_regs: st.obody_regs,
+    aliases: st.aliases,
+    i_val: st.i_val,
+    j_val: st.j_val,
+    prev_row: st.prev_row,
+    cur_row: st.cur_row,
+    base_params: st.base_params,
+    a_seq: st.a_seq,
+    b_seq: st.b_seq,
+    extra_vals: st.extra_vals,
+    insts: st.insts.push(inst),
+    memo: st.memo,
+    unboxed_all: st.unboxed_all,
+    has_non_additive_dp_op: st.has_non_additive_dp_op,
+    dp_tainted: st.dp_tainted.push(tainted),
+  );
+  (slot, next)
+}
+
+/// Records `vid -> slot` in [st.memo].
+wf_with_memo(st: BodyLowerState, vid: ValueId, slot: int) -> BodyLowerState = BodyLowerState(
+  obody_regs: st.obody_regs,
+  aliases: st.aliases,
+  i_val: st.i_val,
+  j_val: st.j_val,
+  prev_row: st.prev_row,
+  cur_row: st.cur_row,
+  base_params: st.base_params,
+  a_seq: st.a_seq,
+  b_seq: st.b_seq,
+  extra_vals: st.extra_vals,
+  insts: st.insts,
+  memo: st.memo.set(vid, slot),
+  unboxed_all: st.unboxed_all,
+  has_non_additive_dp_op: st.has_non_additive_dp_op,
+  dp_tainted: st.dp_tainted,
+);
+
+/// Updates `unboxed_all` and `has_non_additive_dp_op` flags on [st].
+wf_with_flags(
+  st: BodyLowerState,
+  unboxed_all: bool,
+  has_non_additive_dp_op: bool,
+) -> BodyLowerState = BodyLowerState(
+  obody_regs: st.obody_regs,
+  aliases: st.aliases,
+  i_val: st.i_val,
+  j_val: st.j_val,
+  prev_row: st.prev_row,
+  cur_row: st.cur_row,
+  base_params: st.base_params,
+  a_seq: st.a_seq,
+  b_seq: st.b_seq,
+  extra_vals: st.extra_vals,
+  insts: st.insts,
+  memo: st.memo,
+  unboxed_all:,
+  has_non_additive_dp_op:,
+  dp_tainted: st.dp_tainted,
+);
+
+/// Returns `true` iff [vid] is defined outside [st.obody_regs].
+wf_is_outer_invariant(zir: ZirModule, st: BodyLowerState, vid: ValueId) -> bool = match zir.values[vid] {
+  #outOfBounds -> false,
+  vdef -> !st.obody_regs.contains(vdef.region),
+};
+
+/// Binds a loop-invariant scalar `int`/`bool` extra parameter into [st.extra_vals].
+wf_bind_extra(zir: ZirModule, st: BodyLowerState, vid: ValueId) -> #none | #some((int, BodyLowerState)) {
+  match zir_edge_fact(zir, vid) {
+    #none -> #none,
+    #some(fact) -> {
+      is_scalar = match fact.ty { (#int | #bool) -> true, _ -> false };
+      if !is_scalar { #none } else {
+        found = loop idx {
+          initial .pos = -1;
+          while idx < st.extra_vals.len && pos < 0;
+          if (st.extra_vals[idx] else #outOfBounds -> -1) == vid {
+            pos' = idx;
+          };
+        }.pos;
+        if found >= 0 {
+          (slot, st1) = wf_push_inst(st, #param(st.base_params + found), false);
+          #some((slot, wf_with_memo(st1, vid, slot)))
+        } else if st.extra_vals.len >= MAX_WAVE_EXTRA_SCALARS { #none } else {
+          pos = st.extra_vals.len;
+          st0 = BodyLowerState(
+            obody_regs: st.obody_regs,
+            aliases: st.aliases,
+            i_val: st.i_val,
+            j_val: st.j_val,
+            prev_row: st.prev_row,
+            cur_row: st.cur_row,
+            base_params: st.base_params,
+            a_seq: st.a_seq,
+            b_seq: st.b_seq,
+            extra_vals: st.extra_vals.push(vid),
+            insts: st.insts,
+            memo: st.memo,
+            unboxed_all: st.unboxed_all,
+            has_non_additive_dp_op: st.has_non_additive_dp_op,
+            dp_tainted: st.dp_tainted,
+          );
+          (slot, st1) = wf_push_inst(st0, #param(st0.base_params + pos), false);
+          #some((slot, wf_with_memo(st1, vid, slot)))
+        }
+      }
+    },
+  }
+}
+
+/// Matches a read-only sequence access `a[i - 1]` or `b[j - 1]`.
+wf_match_seq_get(
+  zir: ZirModule,
+  st: BodyLowerState,
+  arr: ValueId,
+  idx: ValueId,
+  op: PrimOp,
+  def: #none | #some(int),
+) -> #none | #some((int, BodyLowerState)) {
+  if !wf_is_outer_invariant(zir, st, arr) { #none } else {
+    kind: #none | #some(SeqElemKind) = match op {
+      #arrayGet -> if wf_is_array_of_int(zir, arr) then #some(#i64) else #none,
+      #bytesGet -> #some(#u8),
+      _ -> #none,
+    };
+    match kind {
+      #none -> #none,
+      #some(ek) -> {
+        bind = SeqInputBinding(value: arr, kind: ek, default_val: def);
+        if is_var_minus_one_aliased(zir, st.aliases, idx, st.i_val) {
+          ok_a = match st.a_seq { #none -> true, #some(prev) -> seq_binding_eq(prev, bind) };
+          if !ok_a { #none } else {
+            st0 = BodyLowerState(
+              obody_regs: st.obody_regs,
+              aliases: st.aliases,
+              i_val: st.i_val,
+              j_val: st.j_val,
+              prev_row: st.prev_row,
+              cur_row: st.cur_row,
+              base_params: st.base_params,
+              a_seq: #some(bind),
+              b_seq: st.b_seq,
+              extra_vals: st.extra_vals,
+              insts: st.insts,
+              memo: st.memo,
+              unboxed_all: st.unboxed_all,
+              has_non_additive_dp_op: st.has_non_additive_dp_op,
+              dp_tainted: st.dp_tainted,
+            );
+            #some(wf_push_inst(st0, #param(PARAM_CA), false))
+          }
+        } else {
+          match st.j_val {
+            #some(jv) -> if is_var_minus_one_aliased(zir, st.aliases, idx, jv) {
+              ok_b = match st.b_seq { #none -> true, #some(prev) -> seq_binding_eq(prev, bind) };
+              if !ok_b { #none } else {
+                st0 = BodyLowerState(
+                  obody_regs: st.obody_regs,
+                  aliases: st.aliases,
+                  i_val: st.i_val,
+                  j_val: st.j_val,
+                  prev_row: st.prev_row,
+                  cur_row: st.cur_row,
+                  base_params: st.base_params,
+                  a_seq: st.a_seq,
+                  b_seq: #some(bind),
+                  extra_vals: st.extra_vals,
+                  insts: st.insts,
+                  memo: st.memo,
+                  unboxed_all: st.unboxed_all,
+                  has_non_additive_dp_op: st.has_non_additive_dp_op,
+                  dp_tainted: st.dp_tainted,
+                );
+                #some(wf_push_inst(st0, #param(PARAM_CB), false))
+              }
+            } else { #none },
+            #none -> #none,
+          }
+        }
+      },
+    }
+  }
+}
+
+/// Maps a ZIR `PrimOp` to a unary [BodyUnOp], if supported.
+wf_prim_to_unop(op: PrimOp) -> #none | #some(BodyUnOp) = match op {
+  #neg -> #some(#neg),
+  #abs -> #some(#abs),
+  #not -> #some(#not),
+  #bitNot -> #some(#bitNot),
+  _ -> #none,
+};
+
+/// Maps a ZIR `PrimOp` to a binary [BodyBinOp], if supported.
+wf_prim_to_binop(op: PrimOp) -> #none | #some(BodyBinOp) = match op {
+  #add -> #some(#add),
+  #sub -> #some(#sub),
+  #mul -> #some(#mul),
+  #div -> #some(#div),
+  #mod -> #some(#mod),
+  #eq -> #some(#eq),
+  #ne -> #some(#ne),
+  #lt -> #some(#lt),
+  #le -> #some(#le),
+  #gt -> #some(#gt),
+  #ge -> #some(#ge),
+  #and -> #some(#and),
+  #or -> #some(#or),
+  #xor -> #some(#xor),
+  #bitAnd -> #some(#bitAnd),
+  #bitOr -> #some(#bitOr),
+  #bitXor -> #some(#bitXor),
+  #shl -> #some(#shl),
+  #shr -> #some(#shr),
+  _ -> #none,
+};
+
+/// Binds branch parameters to already-lowered forwarded slots.
+wf_bind_branch_env(env: int ->? int, params: [ValueId], slots: [int]) -> int ->? int {
+  loop k {
+    initial .e = env;
+    while k < params.len && k < slots.len;
+    pk = params[k] else #outOfBounds -> -1;
+    sk = slots[k] else #outOfBounds -> 0;
+    e' = e.set(pk, sk);
+  }.e
+}
+
+/// Resolves [v] through `#elseHandle` body parameters and [aliases].
+wf_resolve_else_param(aliases: int ->? int, params: [ValueId], fwd_ins: [ValueId], v: ValueId) -> ValueId {
+  mapped = loop k {
+    initial .res = v;
+    initial found = false;
+    while k < params.len && k < fwd_ins.len && !found;
+    if (params[k] else #outOfBounds -> -1) == v {
+      res' = fwd_ins[k] else #outOfBounds -> v;
+      found' = true;
+    };
+  }.res;
+  resolve_alias(aliases, mapped)
+}
+
+/// Pushes child regions of [kind] onto [stack].
+local push_child_regions(zir: ZirModule, kind: NodeKind, stack: [RegionId]) -> [RegionId] = match kind {
+  #gamma(branches) -> match zir_region_pool_slice(zir, branches) {
+    #none -> stack,
+    #some(brs) -> loop i {
+      initial .s = stack;
+      while i < brs.len;
+      s' = match brs[i] { #outOfBounds -> s, r -> s.push(r) };
+    }.s,
+  },
+  #theta(body) -> stack.push(body),
+  #elseHandle(body, arms, def_arm) -> {
+    s1 = stack.push(body);
+    s2 = match zir_else_arms(zir, arms) {
+      #none -> s1,
+      #some(alist) -> loop i {
+        initial .s = s1;
+        while i < alist.len;
+        s' = match alist[i] { #outOfBounds -> s, a -> s.push(a.handler) };
+      }.s,
+    };
+    match def_arm { #none -> s2, #some(dr) -> s2.push(dr) }
+  },
+  _ -> stack,
+};
+
+/// Collects all nested regions reachable from [root].
+collect_nested_regions(zir: ZirModule, root: RegionId) -> Set(int) {
+  max_steps = zir.regions.len * 4 + 4;
+  loop step {
+    initial .seen: Set(int) = Set();
+    initial stack: [RegionId] = [root];
+    while stack.len > 0 && step < max_steps;
+    (raw_rest, rid) = stack.pop() else #empty -> ([], -1);
+    rest: [RegionId] = raw_rest;
+    if rid >= 0 && !seen.contains(rid) {
+      seen' = seen.insert(rid);
+      stack' = match zir.regions[rid] {
+        #outOfBounds -> rest,
+        reg -> loop k {
+          initial .s = rest;
+          while k < reg.nodes.len;
+          nid = reg.nodes[k] else #outOfBounds -> -1;
+          s' = match zir.nodes[nid] { #outOfBounds -> s, nd -> push_child_regions(zir, nd.kind, s) };
+        }.s,
+      };
+    } else {
+      stack' = rest;
+    };
+  }.seen
+}

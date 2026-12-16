@@ -1,0 +1,458 @@
+//! `O(V + E)` region SLP candidate matching, profitability scoring, and barrier-free schedule builder for
+//! 128-bit SIMD horizontal vectorization.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_slp/plan.rs
+
+import codegen.abi_map.{ValRepr};
+
+import codegen.proof_opts.{ModuleOptPlan, module_opt_node, module_opt_repr};
+
+import codegen.s3_core.zir_nav.{s3_node_ins, s3_node_outs, s3_region_at};
+
+import codegen.ssa_slp.{
+  ScheduledPack,
+  SlpCarrier,
+  SlpCgOp,
+  slp_carrier_lanes,
+  slp_cg_op_is_var_latency,
+  slp_cg_op_legal,
+  slp_extract_mask_full,
+};
+
+import codegen.ssa_slp.plan_deps.{
+  RawCand,
+  RegionSlpPlan,
+  classify_cg_node,
+  collect_node_uses,
+  compute_depths_and_pos,
+  empty_raw_cand,
+  slp_cg_op_arity,
+  slp_cg_op_scalar_cost,
+};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_node};
+
+/// Maximum horizontal SLP tree depth span (`O(V + E)` bound).
+local MAX_TREE_SPAN = 16;
+
+/// Maps [op] to a small stable integer key for bucket grouping.
+local slp_op_key(op: SlpCgOp) -> int = match op {
+  #add -> 0,
+  #sub -> 1,
+  #mul -> 2,
+  #div -> 3,
+  #sqrt -> 4,
+  #neg -> 5,
+  #abs -> 6,
+  #bitAnd -> 7,
+  #bitOr -> 8,
+  #bitXor -> 9,
+};
+
+/// Maps [carrier] to a small stable integer key (`0..3`).
+local slp_carrier_key(carrier: SlpCarrier) -> int = match carrier { #f64x2 -> 0, #f32x4 -> 1, #i64x2 -> 2 };
+
+/// Encodes `(depth, op, carrier)` into a single sortable integer bucket key.
+local encode_bucket_key(depth: int, op: SlpCgOp, carrier: SlpCarrier) -> int = depth * 64
+  + slp_op_key(op) * 4
+  + slp_carrier_key(carrier);
+
+/// Disjoint-set find returning the root representative of [x].
+local uf_find(parent: [int], x: int) -> int {
+  res = loop {
+    initial .cur: int = x;
+    initial .done: bool = false;
+    while !done;
+    p = parent[cur] else #outOfBounds -> cur;
+    if p == cur {
+      done' = true;
+    } else {
+      cur' = p;
+    };
+  };
+  res.cur
+}
+
+/// Disjoint-set union merging the sets of [a] and [b].
+local uf_union(parent: [int], a: int, b: int) -> [int] {
+  ra = uf_find(parent, a);
+  rb = uf_find(parent, b);
+  if ra != rb && rb >= 0 && rb < parent.len { parent.set(rb, ra) else #outOfBounds -> parent } else { parent }
+}
+
+/// Builds a [RawCand] from a full lane chunk of `(NodeId, ValueId)` pairs.
+local make_cand(
+  zir: ZirModule,
+  topo_depth: int,
+  op: SlpCgOp,
+  carrier: SlpCarrier,
+  chunk: [(int, int)],
+) -> RawCand {
+  no = loop i {
+    initial .ns: [int] = [];
+    initial .os: [int] = [];
+    while i < chunk.len;
+    (n, v) = chunk[i] else #outOfBounds -> (-1, -1);
+    ns' = ns.push(n);
+    os' = os.push(v);
+  };
+  ar = slp_cg_op_arity(op);
+  in_slots = loop slot {
+    initial .rows: [[int]] = [];
+    while slot < ar;
+    row = loop j {
+      initial .vs: [int] = [];
+      while j < no.ns.len;
+      nid = no.ns[j] else #outOfBounds -> -1;
+      ins = s3_node_ins(zir, nid);
+      if slot < ins.len {
+        vs' = vs.push(ins[slot] else #outOfBounds -> -1);
+      };
+    };
+    rows' = rows.push(row.vs);
+  };
+  RawCand(topo_depth:, op:, carrier:, nodes: no.ns, outputs: no.os, inputs: in_slots.rows)
+}
+
+/// Checks if two `ValRepr` values are identical unboxed numeric carriers.
+local val_repr_eq(a: ValRepr, b: ValRepr) -> bool = match a {
+  #unboxedF64 -> match b { #unboxedF64 -> true, _ -> false },
+  #unboxedF32 -> match b { #unboxedF32 -> true, _ -> false },
+  #unboxedI64 -> match b { #unboxedI64 -> true, _ -> false },
+  _ -> false,
+};
+
+/// Checks if all lane values in [lanes] come from the same candidate pack in exact lane order.
+local same_pack_lanes(lanes: [int], val_to_cand: int ->? (int, int)) -> #none | #some(int) {
+  if lanes.len == 0 { #none } else {
+    v0 = lanes[0] else #outOfBounds -> -1;
+    match val_to_cand.get(v0) {
+      #notFound -> #none,
+      p0 -> {
+        (ci0, li0) = p0;
+        if li0 != 0 { #none } else {
+          chk = loop i {
+            initial .ok: bool = true;
+            while i < lanes.len && ok;
+            vi = lanes[i] else #outOfBounds -> -1;
+            ok' = match val_to_cand.get(vi) {
+              #notFound -> false,
+              pi -> {
+                (ci, li) = pi;
+                ci == ci0 && li == i
+              },
+            };
+          };
+          if chk.ok { #some(ci0) } else { #none }
+        }
+      },
+    }
+  }
+}
+
+/// Returns `true` when all elements of [lanes] are identical (splat).
+local all_same_lane(lanes: [int]) -> bool {
+  if lanes.len <= 1 { true } else {
+    v0 = lanes[0] else #outOfBounds -> -1;
+    res = loop i {
+      initial .ok: bool = true;
+      while i < lanes.len && ok;
+      if (lanes[i] else #outOfBounds -> -1) != v0 {
+        ok' = false;
+      };
+    };
+    res.ok
+  }
+}
+
+/// Checks whether [nid] is eligible for horizontal SLP packing, returning `(op, carrier, out_vid)`.
+local eligible_slp_node(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  rc: ModuleRcPlan,
+  nid: int,
+  tail_nid: #none | #some(int),
+  reg_crypto: bool,
+) -> #none | #some((SlpCgOp, SlpCarrier, int)) {
+  is_tail = match tail_nid { #some(tn) -> tn == nid, #none -> false };
+  nopt = module_opt_node(opt, nid);
+  skip_opt = is_tail
+    || nopt.is_dead
+    || match nopt.cse_alias { #some(_) -> true, #none -> false }
+    || match nopt.const_fold { #some(_) -> true, #none -> false };
+  skip_rc = match rc_plan_node(rc, nid) { #some(nr) -> nr.pre.len > 0 || nr.post.len > 0, #none -> false };
+  outs = s3_node_outs(zir, nid);
+  if skip_opt || skip_rc || outs.len != 1 { #none } else {
+    out_vid = outs[0] else #outOfBounds -> -1;
+    pure_ok = match zir_edge_fact(zir, out_vid) {
+      #some(f) -> match f.purity { #impure -> false, _ -> true },
+      #none -> false,
+    };
+    if !pure_ok { #none } else {
+      repr = module_opt_repr(opt, out_vid);
+      match classify_cg_node(zir, nid, repr) {
+        #none -> #none,
+        #some(oc) -> {
+          (op, carrier) = oc;
+          ins = s3_node_ins(zir, nid);
+          ins_ok = ins.len == slp_cg_op_arity(op)
+            && {
+              chk = loop j {
+                initial .ok: bool = true;
+                while j < ins.len && ok;
+                if !val_repr_eq(module_opt_repr(opt, ins[j] else #outOfBounds -> -1), repr) {
+                  ok' = false;
+                };
+              };
+              chk.ok
+            };
+          if ins_ok && slp_cg_op_legal(op, carrier, reg_crypto, nopt.elide_overflow) {
+            #some((op, carrier, out_vid))
+          } else { #none }
+        },
+      }
+    }
+  }
+}
+
+/// Collects horizontal SLP candidate packs in [node_order] in deterministic bucket order.
+collect_region_slp_cands(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  rc: ModuleRcPlan,
+  node_order: [int],
+  tail_nid: #none | #some(int),
+  reg_crypto: bool,
+  depths: [int],
+) -> [RawCand] {
+  grp = loop pos {
+    initial .buckets: int ->? [(int, int)] = {};
+    initial .meta: int ->? (int, SlpCgOp, SlpCarrier) = {};
+    initial .keys: [int] = [];
+    while pos < node_order.len;
+    nid = node_order[pos] else #outOfBounds -> -1;
+    (nb, nm, nk) = match eligible_slp_node(zir, opt, rc, nid, tail_nid, reg_crypto) {
+      #none -> (buckets, meta, keys),
+      #some(hit) -> {
+        (op, carrier, out_vid) = hit;
+        d = depths[pos] else #outOfBounds -> 0;
+        key = encode_bucket_key(d, op, carrier);
+        cur_items: [(int, int)] = match buckets.get(key) { #notFound -> [], xs -> xs };
+        nk1 = if cur_items.len == 0 { keys.push(key) } else { keys };
+        nm1 = if cur_items.len == 0 { meta.set(key, (d, op, carrier)) } else { meta };
+        (buckets.set(key, cur_items.push((nid, out_vid))), nm1, nk1)
+      },
+    };
+    buckets' = nb;
+    meta' = nm;
+    keys' = nk;
+  };
+  built = loop i {
+    initial .cands: [RawCand] = [];
+    while i < grp.keys.len;
+    key = grp.keys[i] else #outOfBounds -> 0;
+    cands' = match grp.meta.get(key) {
+      #notFound -> cands,
+      m -> {
+        (d, op, carrier) = m;
+        items: [(int, int)] = match grp.buckets.get(key) { #notFound -> [], xs -> xs };
+        lanes = slp_carrier_lanes(carrier);
+        ch = loop {
+          initial .off: int = 0;
+          initial .cs: [RawCand] = cands;
+          while off + lanes <= items.len;
+          sub = loop j {
+            initial .buf: [(int, int)] = [];
+            while j < lanes;
+            buf' = buf.push(items[off + j] else #outOfBounds -> (-1, -1));
+          };
+          cs' = cs.push(make_cand(zir, d, op, carrier, sub.buf));
+          off' = off + lanes;
+        };
+        ch.cs
+      },
+    };
+  };
+  built.cands
+}
+
+/// Evaluates profitability of [cands] via union-find connected trees and builds a [RegionSlpPlan].
+build_region_slp_plan(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  rc: ModuleRcPlan,
+  rid: int,
+  node_order: [int],
+  tail_nid: #none | #some(int),
+  reg_crypto: bool,
+) -> RegionSlpPlan {
+  empty_packs: [ScheduledPack] = [];
+  if !opt.enabled || node_order.len < 2 || rid < 0 || rid >= zir.regions.len {
+    RegionSlpPlan(packs: empty_packs, active_count: 0)
+  } else {
+    reg = s3_region_at(zir, rid);
+    kind_ok = match reg.kind {
+      #function -> true,
+      #thetaBody -> true,
+      #gammaBranch -> true,
+      #lambda -> true,
+      _ -> false,
+    };
+    if !kind_ok { RegionSlpPlan(packs: empty_packs, active_count: 0) } else {
+      (pos_map, depths) = compute_depths_and_pos(zir, opt, rid, node_order);
+      cands = collect_region_slp_cands(zir, opt, rc, node_order, tail_nid, reg_crypto, depths);
+      if cands.len == 0 { RegionSlpPlan(packs: empty_packs, active_count: 0) } else {
+        schedule_profitable_cands(zir, opt, rid, node_order, pos_map, cands)
+      }
+    }
+  }
+}
+
+/// Builds the value-to-candidate map and set of scalar-used values outside SLP candidate packs.
+local build_slp_use_sets(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  rid: int,
+  node_order: [int],
+  cands: [RawCand],
+) -> (int ->? (int, int), Set(int)) {
+  reg = s3_region_at(zir, rid);
+  vmap = loop ci {
+    initial .m: int ->? (int, int) = {};
+    initial .cn: Set(int) = {};
+    while ci < cands.len;
+    c = cands[ci] else #outOfBounds -> empty_raw_cand();
+    m1 = loop li {
+      initial .mm: int ->? (int, int) = m;
+      while li < c.outputs.len;
+      mm' = mm.set(c.outputs[li] else #outOfBounds -> -1, (ci, li));
+    };
+    cn1 = loop li {
+      initial .ss: Set(int) = cn;
+      while li < c.nodes.len;
+      ss' = ss.insert(c.nodes[li] else #outOfBounds -> -1);
+    };
+    m' = m1.mm;
+    cn' = cn1.ss;
+  };
+  suses = loop i {
+    initial .s: Set(int) = {};
+    while i < reg.results.len;
+    s' = s.insert(reg.results[i] else #outOfBounds -> -1);
+  };
+  suses2 = loop i {
+    initial .s: Set(int) = suses.s;
+    while i < node_order.len;
+    nid = node_order[i] else #outOfBounds -> -1;
+    if !vmap.cn.contains(nid) {
+      us = collect_node_uses(zir, opt, nid);
+      s' = loop j {
+        initial .acc: Set(int) = s;
+        while j < us.len;
+        acc' = acc.insert(us[j] else #outOfBounds -> -1);
+      }.acc;
+    };
+  };
+  (vmap.m, suses2.s)
+}
+
+/// Materializes all SLP candidate trees whose aggregate vector cost beats scalar cost.
+local materialize_slp_packs(
+  cands: [RawCand],
+  pos_map: int ->? int,
+  par: [int],
+  costs: [(int, int)],
+) -> RegionSlpPlan {
+  sums = loop ci {
+    initial .m: int ->? (int, int) = {};
+    while ci < costs.len;
+    root = uf_find(par, ci);
+    (sc, vc) = costs[ci] else #outOfBounds -> (0, 0);
+    (psc, pvc) = match m.get(root) { #notFound -> (0, 0), pair -> pair };
+    m' = m.set(root, (psc + sc, pvc + vc));
+  };
+  mat = loop ci {
+    initial .packs: [ScheduledPack] = [];
+    while ci < cands.len;
+    root = uf_find(par, ci);
+    (tsc, tvc) = match sums.m.get(root) { #notFound -> (0, 0), pair -> pair };
+    if tvc < tsc {
+      c = cands[ci] else #outOfBounds -> empty_raw_cand();
+      ep = loop j {
+        initial .mx: int = 0;
+        while j < c.nodes.len;
+        p = match pos_map.get(c.nodes[j] else #outOfBounds -> -1) { #notFound -> 0, v -> v };
+        if p > mx {
+          mx' = p;
+        };
+      };
+      packs' = packs.push(
+        ScheduledPack(
+          op: c.op,
+          carrier: c.carrier,
+          emit_pos: ep.mx,
+          extract_mask: slp_extract_mask_full(c.carrier),
+        ),
+      );
+    };
+  };
+  RegionSlpPlan(packs: mat.packs, active_count: mat.packs.len)
+}
+
+/// Scores connected SLP candidate trees and materializes profitable packs.
+local schedule_profitable_cands(
+  zir: ZirModule,
+  opt: ModuleOptPlan,
+  rid: int,
+  node_order: [int],
+  pos_map: int ->? int,
+  cands: [RawCand],
+) -> RegionSlpPlan {
+  (val_to_cand, scalar_uses) = build_slp_use_sets(zir, opt, rid, node_order, cands);
+  init_p = loop i {
+    initial .p: [int] = [];
+    while i < cands.len;
+    p' = p.push(i);
+  };
+  scored = loop ci {
+    initial .par: [int] = init_p.p;
+    initial .costs: [(int, int)] = [];
+    while ci < cands.len;
+    c = cands[ci] else #outOfBounds -> empty_raw_cand();
+    ins_eval = loop slot {
+      initial .ic: int = 0;
+      initial .p: [int] = par;
+      while slot < c.inputs.len;
+      lanes: [int] = c.inputs[slot] else #outOfBounds -> [];
+      (nic, np): (int, [int]) = match same_pack_lanes(lanes, val_to_cand) {
+        #some(pred) -> {
+          pred_d = (cands[pred] else #outOfBounds -> c).topo_depth;
+          if c.topo_depth - pred_d <= MAX_TREE_SPAN { (ic, uf_union(p, ci, pred)) } else {
+            (ic + lanes.len, p)
+          }
+        },
+        #none -> if all_same_lane(lanes) { (ic + 1, p) } else { (ic + lanes.len, p) },
+      };
+      ic' = nic;
+      p' = np;
+    };
+    ext_c = loop li {
+      initial .ec: int = 0;
+      while li < c.outputs.len;
+      if scalar_uses.contains(c.outputs[li] else #outOfBounds -> -1) {
+        ec' = ec + 1;
+      };
+    };
+    sc = slp_carrier_lanes(c.carrier) * slp_cg_op_scalar_cost(c.op);
+    vc = slp_cg_op_scalar_cost(c.op) + ins_eval.ic + ext_c.ec;
+    par' = ins_eval.p;
+    costs' = costs.push((sc, vc));
+  };
+  materialize_slp_packs(cands, pos_map, scored.par, scored.costs)
+}
+
+/// Returns `true` when [op] is eligible for cross-depth leftover pairing on 2-lane carriers.
+slp_can_pair_leftover(op: SlpCgOp, carrier: SlpCarrier) -> bool = slp_cg_op_is_var_latency(op)
+  && slp_carrier_lanes(carrier) == 2;

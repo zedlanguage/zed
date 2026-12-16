@@ -5,6 +5,66 @@
 /// ELF64 class, object type, and supported `e_machine` constants for archive pruning.
 local ELF_PRUNE = { #class64 -> 2, #typeRel -> 1, #emX86_64 -> 62, #emAarch64 -> 183 };
 
+/// Unix `ar` archive header and alignment constants.
+local AR = {
+  #magicLen -> 8,
+  #hdrLen -> 60,
+  #sizeOff -> 48,
+  #sizeLen -> 10,
+  #termOff0 -> 58,
+  #termOff1 -> 59,
+  #backtick -> 96,
+  #newline -> 10,
+  #space -> 32,
+  #digit0 -> 48,
+  #digit9 -> 57,
+  #decBase -> 10,
+};
+
+/// ELF64 header and section-header-entry byte offsets and constants.
+local ELF64 = {
+  #hdrSize -> 64,
+  #magic0 -> 127,
+  #magic1 -> 69,
+  #magic2 -> 76,
+  #magic3 -> 70,
+  #classOff -> 4,
+  #dataOff -> 5,
+  #dataLsb -> 1,
+  #typeOff -> 16,
+  #machOff -> 18,
+  #shoffOff -> 40,
+  #shentsizeOff -> 58,
+  #shnumOff -> 60,
+  #shstrndxOff -> 62,
+  #shdrMin -> 64,
+  #shTypeOff -> 4,
+  #shOffsetOff -> 24,
+  #shSizeOff -> 32,
+  #shtRela -> 4,
+  #shtRel -> 9,
+  #byteMask -> 255,
+  #byteShift -> 8,
+  #u16Shift -> 16,
+  #u24Shift -> 24,
+  #x86Ud2Lo -> 15,
+  #x86Ud2Hi -> 11,
+  #x86Int3 -> 204,
+  #armBrkB0 -> 0,
+  #armBrkB1 -> 0,
+  #armBrkB2 -> 32,
+  #armBrkB3 -> 212,
+  #armInsnBytes -> 4,
+};
+
+/// Summary of an in-place archive pruning pass.
+///
+/// ## Fields
+/// - [bytes]: Patched archive byte buffer.
+/// - [patched_members]: Number of ELF64 `ET_REL` archive members modified.
+/// - [patched_sections]: Number of panic/OOM or unwind sections pruned.
+struct PruneArchiveResult { bytes: [int], patched_members: int, patched_sections: int }
+
 /// ELF64 class byte (`ELFCLASS64 = 2`).
 ///
 /// ## Returns
@@ -17,27 +77,6 @@ elf_class_64() -> int = ELF_PRUNE[#class64];
 /// Constant `1`.
 elf_type_rel() -> int = ELF_PRUNE[#typeRel];
 
-/// Returns `true` when [sec_name] is a `libstd` panic/OOM backtrace-root section safe to prune in
-/// `panic = "abort"` standalone AOT archives.
-///
-/// ## Params
-/// - [sec_name]: ELF64 section name from an archive member.
-///
-/// ## Returns
-/// `true` if the section is a prunable panic/OOM backtrace root.
-is_prunable_panic_root_section(sec_name: Utf8String) -> bool = sec_name == ".text.rust_begin_unwind"
-  || sec_name == ".text._ZN3std9panicking19begin_panic_handler17h"
-  || sec_name == ".text.__rust_alloc_error_handler"
-  || sec_name == ".text.rust_oom"
-  || sec_name == ".text._ZN4core9panicking9panic_fmt17h"
-  || sec_name == ".text._ZN4core9panicking19assert_failed_inner17h"
-  || sec_name == ".text.__rust_panic_cleanup"
-  || sec_name == ".text._ZN4core6result13unwrap_failed17h"
-  || sec_name == ".text._ZN4core6option13expect_failed17h"
-  || sec_name == ".text._ZN4core3str16slice_error_fail17h"
-  || sec_name == ".text._ZN4core9panicking14panic_nounwind17h"
-  || sec_name == ".text._ZN4core9panicking18panic_bounds_check17h";
-
 /// Returns `true` when [machine] is an ELF64 architecture supported by archive pruning (`x86_64` or
 /// `aarch64`).
 ///
@@ -48,3 +87,290 @@ is_prunable_panic_root_section(sec_name: Utf8String) -> bool = sec_name == ".tex
 /// `true` for `EM_X86_64` (62) or `EM_AARCH64` (183).
 is_supported_prune_arch(machine: int) -> bool = machine == ELF_PRUNE[#emX86_64]
   || machine == ELF_PRUNE[#emAarch64];
+
+/// Returns `true` when [s] starts with [prefix].
+local str_starts_with(s: Utf8String, prefix: Utf8String) -> bool {
+  sb = s.bytes();
+  pb = prefix.bytes();
+  if pb.len > sb.len { false } else {
+    scan = loop i {
+      initial .ok: bool = true;
+      while i < pb.len && ok;
+      a = sb[i] else #outOfBounds -> -1;
+      b = pb[i] else #outOfBounds -> -2;
+      if a != b {
+        ok' = false;
+      };
+    };
+    scan.ok
+  }
+}
+
+/// Returns `true` when [sec_name] is a `libstd` panic/OOM backtrace-root section safe to prune in
+/// `panic = "abort"` standalone AOT archives.
+///
+/// ## Params
+/// - [sec_name]: ELF64 section name from an archive member.
+///
+/// ## Returns
+/// `true` if the section is a prunable panic/OOM backtrace root.
+is_prunable_panic_root_section(sec_name: Utf8String) -> bool = sec_name == ".text.rust_begin_unwind"
+  || str_starts_with(sec_name, ".text._ZN3std9panicking19begin_panic_handler17h")
+  || sec_name == ".text.__rust_alloc_error_handler"
+  || sec_name == ".text.rust_oom"
+  || str_starts_with(sec_name, ".text._ZN4core9panicking9panic_fmt17h")
+  || str_starts_with(sec_name, ".text._ZN4core9panicking19assert_failed_inner17h")
+  || sec_name == ".text.__rust_panic_cleanup"
+  || str_starts_with(sec_name, ".text._ZN4core6result13unwrap_failed17h")
+  || str_starts_with(sec_name, ".text._ZN4core6option13expect_failed17h")
+  || str_starts_with(sec_name, ".text._ZN4core3str16slice_error_fail17h")
+  || str_starts_with(sec_name, ".text._ZN4core9panicking14panic_nounwind17h")
+  || str_starts_with(sec_name, ".text._ZN4core9panicking18panic_bounds_check17h");
+
+/// Returns `true` when [sec_name] is an unwind metadata section (`.eh_frame` or `.gcc_except_table`).
+local is_unwind_section(sec_name: Utf8String) -> bool = sec_name == ".eh_frame"
+  || str_starts_with(sec_name, ".eh_frame.")
+  || sec_name == ".gcc_except_table"
+  || str_starts_with(sec_name, ".gcc_except_table.");
+
+/// Reads one unsigned byte from [buf] at [off], or `0` if out of bounds.
+local read_u8(buf: [int], off: int) -> int {
+  if off >= 0 && off < buf.len { buf[off] else #outOfBounds -> 0 } else { 0 }
+}
+
+/// Writes one unsigned byte into [buf] at [off].
+local write_u8(buf: [int], off: int, val: int) -> [int] {
+  if off >= 0 && off < buf.len { buf.set(off, bitAnd(val, ELF64[#byteMask])) else #outOfBounds -> buf } else {
+    buf
+  }
+}
+
+/// Reads a little-endian `u16` at [off].
+local read_u16_le(buf: [int], off: int) -> int = bitOr(
+  read_u8(buf, off),
+  shl(read_u8(buf, off + 1), ELF64[#byteShift]),
+);
+
+/// Reads a little-endian `u32` at [off].
+local read_u32_le(buf: [int], off: int) -> int = bitOr(
+  bitOr(read_u8(buf, off), shl(read_u8(buf, off + 1), ELF64[#byteShift])),
+  bitOr(shl(read_u8(buf, off + 2), ELF64[#u16Shift]), shl(read_u8(buf, off + 3), ELF64[#u24Shift])),
+);
+
+/// Reads a little-endian `u64` at [off].
+local read_u64_le(buf: [int], off: int) -> int {
+  lo = read_u32_le(buf, off);
+  hi = read_u32_le(buf, off + 4);
+  lo + hi * 4294967296
+}
+
+/// Writes a little-endian `u64` zero into [buf] at [off..off+8].
+local write_u64_zero(buf: [int], off: int) -> [int] {
+  res = loop i {
+    initial .b: [int] = buf;
+    while i < 8;
+    b' = write_u8(b, off + i, 0);
+  };
+  res.b
+}
+
+/// Decodes a NUL-terminated ASCII section name starting at [off] in [buf] up to [end]. Printable ASCII table
+/// (`0x20..0x7e`) for decoding ELF section names from raw bytes.
+local ASCII_PRINTABLE = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  ++ "[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+/// Decodes a NUL-terminated ASCII string from [buf] in `[off, end)`.
+local read_cstr(buf: [int], off: int, end: int) -> Utf8String {
+  res = loop i {
+    initial .s: Utf8String = "";
+    initial .done: bool = false;
+    while off + i < end && !done;
+    ch = read_u8(buf, off + i);
+    if ch == 0 {
+      done' = true;
+    } else if ch >= AR[#space] && ch < AR[#space] + ASCII_PRINTABLE.len {
+      idx = ch - AR[#space];
+      s' = s ++ ASCII_PRINTABLE.slice(idx, idx + 1);
+    };
+  };
+  res.s
+}
+
+/// Parses an ASCII decimal integer in `buf[off..off+len]` ignoring surrounding spaces.
+local parse_ar_decimal(buf: [int], off: int, len: int) -> #none | #some(int) {
+  res = loop i {
+    initial .acc: int = 0;
+    initial .seen: bool = false;
+    initial .bad: bool = false;
+    while i < len && !bad;
+    ch = read_u8(buf, off + i);
+    if ch != AR[#space] {
+      if ch >= AR[#digit0] && ch <= AR[#digit9] {
+        acc' = acc * AR[#decBase] + (ch - AR[#digit0]);
+        seen' = true;
+      } else {
+        bad' = true;
+      };
+    };
+  };
+  if res.bad || !res.seen { #none } else { #some(res.acc) }
+}
+
+/// Fills `buf[start..start+size]` with minimal architecture-specific trap instructions (`ud2` + `int3` on
+/// `x86_64`, `brk #0` on `aarch64`).
+local fill_trap_bytes(buf: [int], start: int, size: int, machine: int) -> [int] {
+  if machine == ELF_PRUNE[#emX86_64] {
+    res = loop i {
+      initial .b: [int] = buf;
+      while i < size;
+      byte = if i == 0 && size >= 2 { ELF64[#x86Ud2Lo] } else if i == 1 && size >= 2 {
+        ELF64[#x86Ud2Hi]
+      } else { ELF64[#x86Int3] };
+      b' = write_u8(b, start + i, byte);
+    };
+    res.b
+  } else if machine == ELF_PRUNE[#emAarch64] {
+    res = loop i {
+      initial .b: [int] = buf;
+      while i + ELF64[#armInsnBytes] <= size;
+      b1 = write_u8(b, start + i, ELF64[#armBrkB0]);
+      b2 = write_u8(b1, start + i + 1, ELF64[#armBrkB1]);
+      b3 = write_u8(b2, start + i + 2, ELF64[#armBrkB2]);
+      b' = write_u8(b3, start + i + 3, ELF64[#armBrkB3]);
+    };
+    res.b
+  } else { buf }
+}
+
+/// Checks whether [buf] at [base..base+len] begins with a valid little-endian ELF64 `ET_REL` header for a
+/// supported architecture, returning `(machine, shoff, shentsize, shnum, shstrndx)` on match.
+local parse_elf64_rel_header(buf: [int], base: int, len: int) -> #none | #some((int, int, int, int, int)) {
+  if len < ELF64[#hdrSize] { #none } else {
+    is_elf = read_u8(buf, base) == ELF64[#magic0]
+      && read_u8(buf, base + 1) == ELF64[#magic1]
+      && read_u8(buf, base + 2) == ELF64[#magic2]
+      && read_u8(buf, base + 3) == ELF64[#magic3]
+      && read_u8(buf, base + ELF64[#classOff]) == ELF_PRUNE[#class64]
+      && read_u8(buf, base + ELF64[#dataOff]) == ELF64[#dataLsb]
+      && read_u16_le(buf, base + ELF64[#typeOff]) == ELF_PRUNE[#typeRel];
+    if !is_elf { #none } else {
+      machine = read_u16_le(buf, base + ELF64[#machOff]);
+      if !is_supported_prune_arch(machine) { #none } else {
+        shoff = read_u64_le(buf, base + ELF64[#shoffOff]);
+        shentsize = read_u16_le(buf, base + ELF64[#shentsizeOff]);
+        shnum = read_u16_le(buf, base + ELF64[#shnumOff]);
+        shstrndx = read_u16_le(buf, base + ELF64[#shstrndxOff]);
+        if shentsize < ELF64[#shdrMin] || shnum == 0 || shstrndx >= shnum { #none } else if shoff
+          + shnum * shentsize
+          > len { #none } else { #some((machine, shoff, shentsize, shnum, shstrndx)) }
+      }
+    }
+  }
+}
+
+/// Prunes one ELF64 `ET_REL` object residing at `buf[base..base+len]`, returning `(buf', count)`.
+local prune_elf64_member(buf: [int], base: int, len: int) -> ([int], int) {
+  match parse_elf64_rel_header(buf, base, len) {
+    #none -> (buf, 0),
+    #some(hdr) -> {
+      (machine, shoff, shentsize, shnum, shstrndx) = hdr;
+      str_hdr = base + shoff + shstrndx * shentsize;
+      str_off = read_u64_le(buf, str_hdr + ELF64[#shOffsetOff]);
+      str_size = read_u64_le(buf, str_hdr + ELF64[#shSizeOff]);
+      if str_off + str_size > len { (buf, 0) } else {
+        str_end = base + str_off + str_size;
+        res = loop i {
+          initial .b: [int] = buf;
+          initial .patched: int = 0;
+          while i < shnum;
+          sh = base + shoff + i * shentsize;
+          name_off = read_u32_le(b, sh);
+          sec_name = read_cstr(b, base + str_off + name_off, str_end);
+          sh_type = read_u32_le(b, sh + ELF64[#shTypeOff]);
+          sec_off = read_u64_le(b, sh + ELF64[#shOffsetOff]);
+          sec_size = read_u64_le(b, sh + ELF64[#shSizeOff]);
+          is_reloc = sh_type == ELF64[#shtRela] || sh_type == ELF64[#shtRel];
+          if is_prunable_panic_root_section(sec_name) && !is_reloc && sec_off + sec_size <= len {
+            b' = fill_trap_bytes(b, base + sec_off, sec_size, machine);
+            patched' = patched + 1;
+          } else if is_unwind_section(sec_name) && sec_size > 0 {
+            b' = write_u64_zero(b, sh + ELF64[#shSizeOff]);
+            patched' = patched + 1;
+          } else if is_reloc && str_starts_with(sec_name, ".rela.text.") {
+            target = sec_name.slice(5, sec_name.len);
+            if is_prunable_panic_root_section(target) && sec_size > 0 {
+              b' = write_u64_zero(b, sh + ELF64[#shSizeOff]);
+              patched' = patched + 1;
+            };
+          };
+        };
+        (res.b, res.patched)
+      }
+    },
+  }
+}
+
+/// Checks whether [buf] starts with the 8-byte Unix archive magic `!<arch>\n`.
+local has_ar_magic(buf: [int]) -> bool {
+  magic = "!<arch>\n".bytes();
+  if buf.len < AR[#magicLen] { false } else {
+    scan = loop i {
+      initial .ok: bool = true;
+      while i < AR[#magicLen] && ok;
+      a = read_u8(buf, i);
+      b = magic[i] else #outOfBounds -> -1;
+      if a != b {
+        ok' = false;
+      };
+    };
+    scan.ok
+  }
+}
+
+/// Walks a Unix `ar` archive buffer [buf] in place and prunes panic/OOM backtrace-root sections and unwind
+/// tables inside every little-endian ELF64 `ET_REL` member (`x86_64` / `aarch64`).
+///
+/// ## Params
+/// - [buf]: Raw `.a` archive bytes.
+///
+/// ## Returns
+/// [PruneArchiveResult] with the patched bytes and member/section counts.
+prune_archive_bytes(buf: [int]) -> PruneArchiveResult {
+  if !has_ar_magic(buf) { PruneArchiveResult(bytes: buf, patched_members: 0, patched_sections: 0) } else {
+    walk = loop {
+      initial .b: [int] = buf;
+      initial .pos: int = AR[#magicLen];
+      initial .members: int = 0;
+      initial .sections: int = 0;
+      initial .done: bool = false;
+      while !done && pos + AR[#hdrLen] <= b.len;
+      term_ok = read_u8(b, pos + AR[#termOff0]) == AR[#backtick]
+        && read_u8(b, pos + AR[#termOff1]) == AR[#newline];
+      if !term_ok {
+        done' = true;
+      } else {
+        match parse_ar_decimal(b, pos + AR[#sizeOff], AR[#sizeLen]) {
+          #none -> {
+            done' = true;
+          },
+          #some(sz) -> {
+            body_start = pos + AR[#hdrLen];
+            body_end = body_start + sz;
+            if body_end > b.len {
+              done' = true;
+            } else {
+              (nb, nsec) = prune_elf64_member(b, body_start, sz);
+              b' = nb;
+              if nsec > 0 {
+                members' = members + 1;
+                sections' = sections + nsec;
+              };
+              pos' = body_end + bitAnd(sz, 1);
+            };
+          },
+        };
+      };
+    };
+    PruneArchiveResult(bytes: walk.b, patched_members: walk.members, patched_sections: walk.sections)
+  }
+}

@@ -5,10 +5,31 @@
 //!
 //! Mirrors: crates/zed-codegen/src/ffi_call/ctor_audit_formats.rs
 
+import codegen.ffi_call.ctor_audit_formats.{
+  CtorAuditError,
+  CtorFinding,
+  CtorHookKind,
+  byte_u8,
+  is_macho_fat,
+  is_pe_or_coff,
+  parse_uint_decimal,
+  read_cstr_range,
+  scan_macho64,
+  scan_macho_fat,
+  scan_pe_coff,
+  str_has_prefix,
+  sub_bytes,
+  u16_at,
+  u32_at,
+  u64_at,
+};
+
+import num.error.{int_dec_str};
+
 /// Default upper bound on Unix `ar` archive members inspected before fail-closed rejection.
 local DEFAULT_MAX_ARCHIVE_MEMBERS = 4096;
 
-/// Leading magic bytes for ELF64 (`\x7FELF`), Mach-O 64 (`0xFEEDFACF`), PE (`MZ`), and Unix `ar` (`!<ar`).
+/// Leading magic bytes and ELF64 / Unix `ar` layout constants.
 local BIN_MAGIC = {
   #elf0 -> 127,
   #elf1 -> 69,
@@ -24,41 +45,54 @@ local BIN_MAGIC = {
   #ar1 -> 60,
   #ar2 -> 97,
   #ar3 -> 114,
+  #ar4 -> 99,
+  #ar5 -> 104,
+  #ar6 -> 62,
+  #ar7 -> 10,
+  #arHdrLen -> 60,
+  #arMagic0 -> 96,
+  #arMagic1 -> 10,
+  #elf64Class -> 2,
+  #elf64HdrLen -> 64,
+  #elf64ShdrMin -> 64,
+  #elf64PhdrMin -> 56,
+  #shtDynamic -> 6,
+  #shtInitArray -> 14,
+  #shtFiniArray -> 15,
+  #shtPreinitArray -> 16,
+  #ptDynamic -> 2,
+  #dtInit -> 12,
+  #dtFini -> 13,
+  #dtInitArray -> 25,
+  #dtFiniArray -> 26,
+  #dtPreinitArray -> 32,
+  #dynEntrySize -> 16,
+  #asciiSpace -> 32,
+  #asciiSlash -> 47,
 };
 
 /// Binary container format detected during FFI static constructor auditing.
 type CtorBinaryFormat = #elf64 | #machO64 | #peCoff | #unixArchive | #unknown;
 
-/// Classification of a detected load-time constructor or destructor hook.
-type CtorHookKind = #elfInitArray
-  | #elfFiniArray
-  | #machoModInit
-  | #machoModTerm
-  | #peCrtInit
-  | #peTlsCallback;
-
 /// Audit policy controlling whether load-time constructor hooks are rejected.
 struct CtorAuditPolicy { allow_static_ctors: bool, max_archive_members: int }
 
+/// Structured report emitted by [audit_ffi_library_bytes] on pass or explicit waiver.
+struct CtorAuditReport {
+  library: Utf8String,
+  format: CtorBinaryFormat,
+  members_audited: int,
+  findings: [CtorFinding],
+  waived: bool,
+}
+
 /// Default fail-closed constructor audit policy rejecting all load-time hooks.
-///
-/// ## Returns
-/// Strict [CtorAuditPolicy] with `allow_static_ctors = false`.
 ctor_audit_policy_default() -> CtorAuditPolicy = CtorAuditPolicy(
   allow_static_ctors: false,
   max_archive_members: DEFAULT_MAX_ARCHIVE_MEMBERS,
 );
 
 /// Classifies a binary container header from its leading magic bytes.
-///
-/// ## Params
-/// - [b0]: First byte of the binary buffer.
-/// - [b1]: Second byte of the binary buffer.
-/// - [b2]: Third byte of the binary buffer.
-/// - [b3]: Fourth byte of the binary buffer.
-///
-/// ## Returns
-/// Detected [CtorBinaryFormat].
 classify_binary_magic(b0: int, b1: int, b2: int, b3: int) -> CtorBinaryFormat {
   is_elf = b0 == BIN_MAGIC[#elf0]
     && b1 == BIN_MAGIC[#elf1]
@@ -80,19 +114,367 @@ classify_binary_magic(b0: int, b1: int, b2: int, b3: int) -> CtorBinaryFormat {
 }
 
 /// Returns `true` when [sec_name] is a forbidden ELF/Mach-O/PE constructor or destructor section.
-///
-/// ## Params
-/// - [sec_name]: Section name extracted from the binary header.
-///
-/// ## Returns
-/// `true` if the section runs load-time code before `main`.
-is_forbidden_ctor_section(sec_name: Utf8String) -> bool = sec_name == ".init_array"
-  || sec_name == ".preinit_array"
-  || sec_name == ".ctors"
-  || sec_name == ".fini_array"
-  || sec_name == ".dtors"
+is_forbidden_ctor_section(sec_name: Utf8String) -> bool = is_elf_ctor_section_name(sec_name)
   || sec_name == "__mod_init_func"
   || sec_name == "__mod_term_func"
-  || sec_name == ".CRT$XCU"
-  || sec_name == ".CRT$XCA"
-  || sec_name == ".CRT$XIA";
+  || str_has_prefix(sec_name, ".CRT$XC")
+  || str_has_prefix(sec_name, ".CRT$XI")
+  || str_has_prefix(sec_name, ".CRT$XP")
+  || str_has_prefix(sec_name, ".CRT$XT")
+  || str_has_prefix(sec_name, ".CRT$XL")
+  || sec_name == ".tls"
+  || str_has_prefix(sec_name, ".tls$");
+
+/// Returns `true` when [name] matches ELF constructor/destructor section prefixes.
+is_elf_ctor_section_name(name: Utf8String) -> bool {
+  name == ".init_array"
+    || str_has_prefix(name, ".init_array.")
+    || name == ".preinit_array"
+    || str_has_prefix(name, ".preinit_array.")
+    || name == ".ctors"
+    || str_has_prefix(name, ".ctors.")
+    || name == ".fini_array"
+    || str_has_prefix(name, ".fini_array.")
+    || name == ".dtors"
+    || str_has_prefix(name, ".dtors.")
+}
+
+/// Formats a single [CtorFinding] into a concise diagnostic string.
+format_finding(f: CtorFinding) -> Utf8String {
+  sz = int_dec_str(f.size_or_value);
+  if f.has_member then f.member ++ ":" ++ f.detail ++ " (" ++ sz ++ ")" else f.detail ++ " (" ++ sz ++ ")"
+}
+
+/// Joins formatted findings with `"; "`.
+local join_findings(fs: [CtorFinding]) -> Utf8String {
+  loop i {
+    initial .acc = "";
+    while i < fs.len;
+    f = fs[i]
+      else #outOfBounds -> CtorFinding(
+        member: "",
+        has_member: false,
+        kind: #elfSection,
+        detail: "",
+        size_or_value: 0,
+      );
+    item = format_finding(f);
+    acc' = if i == 0 then item else acc ++ "; " ++ item;
+  }.acc
+}
+
+/// Trims leading and trailing ASCII spaces from [s].
+local trim_spaces(s: Utf8String) -> Utf8String {
+  n = s.byte_len;
+  start = loop i {
+    initial .idx = 0;
+    while idx < n && (s.byte_at(idx) else #outOfBounds -> 0) == BIN_MAGIC[#asciiSpace];
+    idx' = idx + 1;
+  }.idx;
+  end = loop i {
+    initial .idx = n;
+    while idx > start && (s.byte_at(idx - 1) else #outOfBounds -> 0) == BIN_MAGIC[#asciiSpace];
+    idx' = idx - 1;
+  }.idx;
+  s.slice(start, end)
+}
+
+/// Trims trailing `'/'` characters from an `ar` member name.
+local trim_trailing_slash(s: Utf8String) -> Utf8String {
+  end = loop i {
+    initial .idx = s.byte_len;
+    while idx > 0 && (s.byte_at(idx - 1) else #outOfBounds -> 0) == BIN_MAGIC[#asciiSlash];
+    idx' = idx - 1;
+  }.idx;
+  s.slice(0, end)
+}
+
+/// Scans an ELF64 `DT_*` dynamic table slice `[off, off + size)` for load-time init/fini tags.
+local scan_elf64_dynamic(
+  bytes: [int],
+  off: int,
+  size: int,
+  le: bool,
+  member: Utf8String,
+  has_member: bool,
+  out: [CtorFinding],
+) -> #ok([CtorFinding]) | #err(CtorAuditError) {
+  if off < 0 || size < 0 || off + size > bytes.len { #err(#auditError("truncated ELF64 dynamic")) } else {
+    end = off + size;
+    res = loop i {
+      initial .cur = off;
+      initial .acc = out;
+      initial .done = false;
+      while !done && cur + BIN_MAGIC[#dynEntrySize] <= end;
+      tag = u64_at(bytes, cur, le);
+      val = u64_at(bytes, cur + 8, le);
+      done' = tag == 0;
+      label = if tag == BIN_MAGIC[#dtInit] { "DT_INIT" } else if tag == BIN_MAGIC[#dtFini] {
+        "DT_FINI"
+      } else if tag == BIN_MAGIC[#dtInitArray] { "DT_INIT_ARRAY" } else if tag == BIN_MAGIC[#dtFiniArray] {
+        "DT_FINI_ARRAY"
+      } else if tag == BIN_MAGIC[#dtPreinitArray] { "DT_PREINIT_ARRAY" } else { "" };
+      acc' = if !done' && label != "" && val != 0 {
+        acc.push(CtorFinding(member:, has_member:, kind: #elfDynamicTag, detail: label, size_or_value: val))
+      } else { acc };
+      cur' = cur + BIN_MAGIC[#dynEntrySize];
+    };
+    #ok(res.acc)
+  }
+}
+
+/// Locates the ELF64 `.shstrtab` range `(off, end)` from the section header table.
+local elf64_shstrtab_range(
+  bytes: [int],
+  shoff: int,
+  shentsize: int,
+  shnum: int,
+  shstrndx: int,
+  le: bool,
+) -> #ok((int, int)) | #err(CtorAuditError) {
+  if shstrndx >= shnum { #ok((0, 0)) } else {
+    hdr_off = shoff + shstrndx * shentsize;
+    if hdr_off < 0 || hdr_off + BIN_MAGIC[#elf64ShdrMin] > bytes.len {
+      #err(#auditError("truncated ELF64 shstrtab shdr"))
+    } else {
+      off = u64_at(bytes, hdr_off + 24, le);
+      sz = u64_at(bytes, hdr_off + 32, le);
+      if off < 0 || sz < 0 || off + sz > bytes.len { #err(#auditError("truncated ELF64 shstrtab")) } else {
+        #ok((off, off + sz))
+      }
+    }
+  }
+}
+
+/// Checks whether `(p_off, p_sz)` was already scanned via `SHT_DYNAMIC`.
+local dyn_already_scanned(scanned: [(int, int)], p_off: int, p_sz: int) -> bool {
+  loop i {
+    initial .hit = false;
+    while i < scanned.len && !hit;
+    (s_off, s_sz) = scanned[i] else #outOfBounds -> (-1, -1);
+    hit' = s_off == p_off && s_sz == p_sz;
+  }.hit
+}
+
+/// Scans ELF64 section headers for constructor/destructor sections and `SHT_DYNAMIC` tables.
+local scan_elf64_sections(
+  bytes: [int],
+  shoff: int,
+  shentsize: int,
+  shnum: int,
+  shstrndx: int,
+  le: bool,
+  member: Utf8String,
+  has_member: bool,
+  out: [CtorFinding],
+) -> #ok(([CtorFinding], [(int, int)])) | #err(CtorAuditError) {
+  if shoff == 0 || shnum <= 0 { #ok((out, [])) } else if shentsize < BIN_MAGIC[#elf64ShdrMin] {
+    #err(#auditError("invalid ELF64 section header size"))
+  } else {
+    match elf64_shstrtab_range(bytes, shoff, shentsize, shnum, shstrndx, le) {
+      #err(e) -> #err(e),
+      #ok((str_off, str_end)) -> {
+        res = loop idx {
+          initial .acc = out;
+          initial .scanned: [(int, int)] = [];
+          initial .err = "";
+          while idx < shnum && err == "";
+          hoff = shoff + idx * shentsize;
+          ok_h = hoff >= 0 && hoff + BIN_MAGIC[#elf64ShdrMin] <= bytes.len;
+          sh_name = if ok_h then u32_at(bytes, hoff, le) else 0;
+          sh_type = if ok_h then u32_at(bytes, hoff + 4, le) else 0;
+          sh_offset = if ok_h then u64_at(bytes, hoff + 24, le) else 0;
+          sh_size = if ok_h then u64_at(bytes, hoff + 32, le) else 0;
+          name = if ok_h && str_end > str_off { read_cstr_range(bytes, str_off + sh_name, str_end) } else {
+            ""
+          };
+          is_ctor_type = sh_type == BIN_MAGIC[#shtInitArray]
+            || sh_type == BIN_MAGIC[#shtFiniArray]
+            || sh_type == BIN_MAGIC[#shtPreinitArray];
+          acc1 = if ok_h && sh_size > 0 && (is_ctor_type || is_elf_ctor_section_name(name)) {
+            detail = if name == "" then "SHT(" ++ int_dec_str(sh_type) ++ ")" else name;
+            acc.push(CtorFinding(member:, has_member:, kind: #elfSection, detail:, size_or_value: sh_size))
+          } else { acc };
+          dyn_step: #ok([CtorFinding]) | #err(CtorAuditError) = if !ok_h {
+            #err(#auditError("truncated ELF64 shdr"))
+          } else if sh_type == BIN_MAGIC[#shtDynamic] && sh_size > 0 {
+            scan_elf64_dynamic(bytes, sh_offset, sh_size, le, member, has_member, acc1)
+          } else { #ok(acc1) };
+          acc' = match dyn_step { #ok(next_acc) -> next_acc, #err(_) -> acc1 };
+          scanned' = if ok_h && sh_type == BIN_MAGIC[#shtDynamic] && sh_size > 0 {
+            scanned.push((sh_offset, sh_size))
+          } else { scanned };
+          err' = match dyn_step { #ok(_) -> "", #err(#auditError(m)) -> m, #err(#ctorViolation(_, m)) -> m };
+        };
+        if res.err != "" then #err(#auditError(res.err)) else #ok((res.acc, res.scanned))
+      },
+    }
+  }
+}
+
+/// Scans an ELF64 binary (section headers + `PT_DYNAMIC` program headers) for static constructors.
+scan_elf64(bytes: [int], member: Utf8String, has_member: bool, out: [CtorFinding]) -> #ok([CtorFinding])
+  | #err(CtorAuditError) {
+  if bytes.len < BIN_MAGIC[#elf64HdrLen] || byte_u8(bytes, 4) != BIN_MAGIC[#elf64Class] {
+    #err(#auditError("expected valid ELF64 header"))
+  } else {
+    endian = byte_u8(bytes, 5);
+    if endian != 1 && endian != 2 { #err(#auditError("invalid ELF64 endianness")) } else {
+      le = endian == 1;
+      e_phoff = u64_at(bytes, 32, le);
+      e_shoff = u64_at(bytes, 40, le);
+      e_phentsize = u16_at(bytes, 54, le);
+      e_phnum = u16_at(bytes, 56, le);
+      e_shentsize = u16_at(bytes, 58, le);
+      e_shnum = u16_at(bytes, 60, le);
+      e_shstrndx = u16_at(bytes, 62, le);
+      match scan_elf64_sections(
+        bytes,
+        e_shoff,
+        e_shentsize,
+        e_shnum,
+        e_shstrndx,
+        le,
+        member,
+        has_member,
+        out,
+      ) {
+        #err(e) -> #err(e),
+        #ok((after_sh, scanned)) -> if e_phoff == 0
+          || e_phnum <= 0
+          || e_phentsize < BIN_MAGIC[#elf64PhdrMin] { #ok(after_sh) } else {
+          res = loop idx {
+            initial .acc = after_sh;
+            initial .err = "";
+            while idx < e_phnum && err == "";
+            poff = e_phoff + idx * e_phentsize;
+            ok_p = poff >= 0 && poff + BIN_MAGIC[#elf64PhdrMin] <= bytes.len;
+            ptype = if ok_p then u32_at(bytes, poff, le) else 0;
+            p_off = if ok_p then u64_at(bytes, poff + 8, le) else 0;
+            p_fsz = if ok_p then u64_at(bytes, poff + 32, le) else 0;
+            step: #ok([CtorFinding]) | #err(CtorAuditError) = if !ok_p {
+              #err(#auditError("truncated ELF64 phdr"))
+            } else if ptype == BIN_MAGIC[#ptDynamic] && !dyn_already_scanned(scanned, p_off, p_fsz) {
+              scan_elf64_dynamic(bytes, p_off, p_fsz, le, member, has_member, acc)
+            } else { #ok(acc) };
+            acc' = match step { #ok(next_acc) -> next_acc, #err(_) -> acc };
+            err' = match step { #ok(_) -> "", #err(#auditError(m)) -> m, #err(#ctorViolation(_, m)) -> m };
+          };
+          if res.err != "" then #err(#auditError(res.err)) else #ok(res.acc)
+        },
+      }
+    }
+  }
+}
+
+/// Scans a single non-archive native binary (ELF64, Mach-O 64, Mach-O Fat, or PE/COFF).
+scan_single_binary(bytes: [int], member: Utf8String, has_member: bool, out: [CtorFinding]) -> #ok(
+  (CtorBinaryFormat, [CtorFinding]),
+)
+  | #err(CtorAuditError) {
+  fmt = if bytes.len >= 4 {
+    classify_binary_magic(byte_u8(bytes, 0), byte_u8(bytes, 1), byte_u8(bytes, 2), byte_u8(bytes, 3))
+  } else { #unknown };
+  match fmt {
+    #elf64 -> match scan_elf64(bytes, member, has_member, out) {
+      #err(e) -> #err(e),
+      #ok(fs) -> #ok((#elf64, fs)),
+    },
+    #machO64 -> match scan_macho64(bytes, member, has_member, out) {
+      #err(e) -> #err(e),
+      #ok(fs) -> #ok((#machO64, fs)),
+    },
+    _ -> if is_macho_fat(bytes) {
+      match scan_macho_fat(bytes, member, has_member, out) {
+        #err(e) -> #err(e),
+        #ok(fs) -> #ok((#machO64, fs)),
+      }
+    } else if is_pe_or_coff(bytes) {
+      match scan_pe_coff(bytes, member, has_member, out) { #err(e) -> #err(e), #ok(fs) -> #ok((#peCoff, fs)) }
+    } else { #err(#auditError("unrecognized or unsupported native binary format")) },
+  }
+}
+
+/// Checks whether [bytes] begins with the 8-byte Unix `ar` magic `!<arch>\n`.
+local is_unix_ar_magic(bytes: [int]) -> bool {
+  bytes.len >= 8
+    && byte_u8(bytes, 0) == BIN_MAGIC[#ar0]
+    && byte_u8(bytes, 1) == BIN_MAGIC[#ar1]
+    && byte_u8(bytes, 2) == BIN_MAGIC[#ar2]
+    && byte_u8(bytes, 3) == BIN_MAGIC[#ar3]
+    && byte_u8(bytes, 4) == BIN_MAGIC[#ar4]
+    && byte_u8(bytes, 5) == BIN_MAGIC[#ar5]
+    && byte_u8(bytes, 6) == BIN_MAGIC[#ar6]
+    && byte_u8(bytes, 7) == BIN_MAGIC[#ar7]
+}
+
+/// Scans a Unix `ar` archive member-by-member, enforcing [max_members] fail-closed.
+local scan_unix_archive(bytes: [int], max_members: int, out: [CtorFinding]) -> #ok((int, [CtorFinding]))
+  | #err(CtorAuditError) {
+  res = loop step_idx {
+    initial .off = 8;
+    initial .members = 0;
+    initial .acc = out;
+    initial .err = "";
+    while off < bytes.len && err == "";
+    ok_hdr = off + BIN_MAGIC[#arHdrLen] <= bytes.len;
+    ok_magic = ok_hdr
+      && byte_u8(bytes, off + 58) == BIN_MAGIC[#arMagic0]
+      && byte_u8(bytes, off + 59) == BIN_MAGIC[#arMagic1];
+    raw_name = if ok_magic then trim_spaces(read_cstr_range(bytes, off, off + 16)) else "";
+    sz_str = if ok_magic then trim_spaces(read_cstr_range(bytes, off + 48, off + 58)) else "";
+    sz = if ok_magic then parse_uint_decimal(sz_str) else -1;
+    data_start = off + BIN_MAGIC[#arHdrLen];
+    data_end = data_start + sz;
+    ok_data = ok_magic && sz >= 0 && data_end <= bytes.len;
+    is_meta = raw_name == "/"
+      || raw_name == "//"
+      || raw_name == "/SYM64/"
+      || str_has_prefix(raw_name, "__.SYMDEF");
+    step: #ok(([CtorFinding], int)) | #err(CtorAuditError) = if !ok_hdr {
+      #err(#auditError("truncated ar member header"))
+    } else if !ok_magic { #err(#auditError("invalid ar member magic")) } else if sz < 0 {
+      #err(#auditError("invalid ar member size `" ++ sz_str ++ "`"))
+    } else if !ok_data { #err(#auditError("truncated ar member payload")) } else if members >= max_members {
+      #err(#auditError("archive exceeds max member limit"))
+    } else if !is_meta && sz > 0 {
+      mname = trim_trailing_slash(raw_name);
+      match scan_single_binary(sub_bytes(bytes, data_start, sz), mname, true, acc) {
+        #err(e) -> #err(e),
+        #ok((_, next_fs)) -> #ok((next_fs, members + 1)),
+      }
+    } else { #ok((acc, members)) };
+    acc' = match step { #ok((next_fs, _)) -> next_fs, #err(_) -> acc };
+    members' = match step { #ok((_, next_m)) -> next_m, #err(_) -> members };
+    err' = match step { #ok(_) -> "", #err(#auditError(m)) -> m, #err(#ctorViolation(_, m)) -> m };
+    off' = data_end + sz mod 2;
+  };
+  if res.err != "" then #err(#auditError(res.err)) else #ok((res.members, res.acc))
+}
+
+/// Audits raw native library bytes (`ELF64`, `Mach-O 64`, `PE/COFF`, or Unix `ar` archive) under [policy],
+/// failing closed on any disallowed static constructor/destructor hook.
+audit_ffi_library_bytes(lib_name: Utf8String, bytes: [int], policy: CtorAuditPolicy) -> #ok(CtorAuditReport)
+  | #err(CtorAuditError) {
+  init_fs: [CtorFinding] = [];
+  scan_res: #ok((CtorBinaryFormat, int, [CtorFinding])) | #err(CtorAuditError) = if is_unix_ar_magic(bytes) {
+    match scan_unix_archive(bytes, policy.max_archive_members, init_fs) {
+      #err(e) -> #err(e),
+      #ok((cnt, fs)) -> #ok((#unixArchive, cnt, fs)),
+    }
+  } else {
+    match scan_single_binary(bytes, "", false, init_fs) {
+      #err(e) -> #err(e),
+      #ok((fmt, fs)) -> #ok((fmt, 1, fs)),
+    }
+  };
+  match scan_res {
+    #err(e) -> #err(e),
+    #ok((format, members_audited, findings)) -> {
+      waived = findings.len > 0 && policy.allow_static_ctors;
+      if findings.len > 0 && !waived { #err(#ctorViolation(lib_name, join_findings(findings))) } else {
+        #ok(CtorAuditReport(library: lib_name, format:, members_audited:, findings:, waived:))
+      }
+    },
+  }
+}

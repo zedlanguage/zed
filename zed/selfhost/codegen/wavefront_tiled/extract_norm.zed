@@ -1,7 +1,22 @@
-//! LICM pass-through parameter normalization, constant-expression folding, and zero-origin recursive-to-DP
-//! `Gamma` splitting for 2D wavefront extraction.
+//! LICM pass-through parameter normalization, zero-offset index canonicalization, inner `j`-loop matching,
+//! and zero-origin recursive-to-DP `Gamma` splitting for 2D wavefront extraction.
 //!
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/extract_norm.rs
+
+import zir.ir.{Region, ZirModule, zir_const_val, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp};
+
+/// Default maximum alias-resolution hop count (`16`).
+DEFAULT_MAX_ALIAS_HOPS = 16;
+
+/// Default maximum zero-offset stripping iterations (`8`).
+DEFAULT_MAX_STRIP_ZERO_HOPS = 8;
+
+/// Default maximum constant-expression folding depth (`4`).
+DEFAULT_MAX_CONST_DEPTH = 4;
 
 /// Constant-folding depth bound for `lag * stride` index expressions (`WaveExtractNormSpec`).
 ///
@@ -12,12 +27,470 @@
 struct WaveExtractNormSpec { max_alias_hops: int, max_const_depth: int, start_idx: int }
 
 /// Returns `true` when [s] describes a valid 2D wavefront normalization configuration.
-///
-/// ## Params
-/// - [s]: Candidate [WaveExtractNormSpec].
-///
-/// ## Returns
-/// `true` iff alias hops and const-fold depth are positive and origin is `0` or `1`.
 valid_wave_extract_norm(s: WaveExtractNormSpec) -> bool = s.max_alias_hops > 0
   && s.max_const_depth > 0
   && (s.start_idx == 0 || s.start_idx == 1);
+
+/// Extracts a constant integer value from ZIR value [vid], if it originates from `#constVal(#intVal(n))`.
+wf_const_int(zir: ZirModule, vid: ValueId) -> #none | #some(int) {
+  match zir.values[vid] {
+    #outOfBounds -> #none,
+    vdef -> match vdef.origin {
+      #nodeOutput(nid, _) -> match zir.nodes[nid] {
+        #outOfBounds -> #none,
+        nd -> match nd.kind {
+          #constVal(cid) -> match zir_const_val(zir, cid) { #some(#int(n)) -> #some(n), _ -> #none },
+          _ -> #none,
+        },
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Extracts `(node_id, prim_op, inputs)` when [vid] is output `0` of a `#prim(op)` node.
+wf_prim_node(zir: ZirModule, vid: ValueId) -> #none | #some((NodeId, PrimOp, [ValueId])) {
+  match zir.values[vid] {
+    #outOfBounds -> #none,
+    vdef -> match vdef.origin {
+      #nodeOutput(nid, idx) -> if idx != 0 { #none } else {
+        match zir.nodes[nid] {
+          #outOfBounds -> #none,
+          nd -> match nd.kind {
+            #prim(op) -> {
+              ins = match zir_node_inputs(zir, nid) { #some(xs) -> xs, #none -> [] };
+              #some((nid, op, ins))
+            },
+            _ -> #none,
+          },
+        }
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Resolves a ZIR `ValueId` through LICM pass-through `Theta` parameter aliases (up to 16 hops).
+resolve_alias(aliases: int ->? int, v: ValueId) -> ValueId {
+  loop step {
+    initial .cur = v;
+    initial done = false;
+    while step < DEFAULT_MAX_ALIAS_HOPS && !done;
+    (next_cur, next_done) = match aliases.get(cur) {
+      #notFound -> (cur, true),
+      nxt -> if nxt == cur then (cur, true) else (nxt, false),
+    };
+    cur' = next_cur;
+    done' = next_done;
+  }.cur
+}
+
+/// Evaluates a constant integer expression through aliases and small `#add`/`#sub`/`#mul` trees.
+eval_const_int(zir: ZirModule, aliases: int ->? int, vid: ValueId, depth: int) -> #none | #some(int) {
+  v = resolve_alias(aliases, vid);
+  match wf_const_int(zir, v) {
+    #some(c) -> #some(c),
+    #none -> if depth <= 0 { #none } else {
+      match wf_prim_node(zir, v) {
+        #none -> #none,
+        #some((_, op, ins)) -> if ins.len != 2 { #none } else {
+          i0 = ins[0] else #outOfBounds -> -1;
+          i1 = ins[1] else #outOfBounds -> -1;
+          match (eval_const_int(zir, aliases, i0, depth - 1), eval_const_int(zir, aliases, i1, depth - 1)) {
+            (#some(a), #some(b)) -> match op {
+              #add -> #some(a + b),
+              #sub -> #some(a - b),
+              #mul -> #some(a * b),
+              _ -> #none,
+            },
+            _ -> #none,
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Validates trailing `Theta` parameters `start..ins.len` are pure loop-invariant pass-throughs
+/// (`results[k + 1] == params[k]`) and records `params[k] -> resolved(ins[k])`.
+collect_passthrough_aliases(
+  ins: [ValueId],
+  params: [ValueId],
+  results: [ValueId],
+  start: int,
+  aliases: int ->? int,
+) -> #none | #some(int ->? int) {
+  if params.len != ins.len || results.len != ins.len + 1 || start < 0 { #none } else {
+    fin = loop k {
+      initial .ok = true;
+      initial .al = aliases;
+      while k < ins.len && ok;
+      if k >= start {
+        pk = params[k] else #outOfBounds -> -1;
+        rk = results[k + 1] else #outOfBounds -> -2;
+        if rk != pk {
+          ok' = false;
+        } else {
+          ik = ins[k] else #outOfBounds -> -1;
+          target = resolve_alias(al, ik);
+          al' = al.set(pk, target);
+        };
+      };
+    };
+    if fin.ok then #some(fin.al) else #none
+  }
+}
+
+/// Strips redundant `v - 0` / `v + 0` wrappers (emitted by zero-origin DP lowering) and aliases.
+strip_sub_zero(zir: ZirModule, aliases: int ->? int, v: ValueId) -> ValueId {
+  cur0 = loop step {
+    initial .cur = v;
+    initial done = false;
+    while step < DEFAULT_MAX_STRIP_ZERO_HOPS && !done;
+    r = resolve_alias(aliases, cur);
+    (next_cur, next_done) = match wf_prim_node(zir, r) {
+      #none -> (r, true),
+      #some((_, op, ins)) -> if ins.len != 2 { (r, true) } else {
+        a = resolve_alias(aliases, ins[0] else #outOfBounds -> -1);
+        b = resolve_alias(aliases, ins[1] else #outOfBounds -> -1);
+        match op {
+          #sub -> if eval_const_int(zir, aliases, b, DEFAULT_MAX_CONST_DEPTH) == #some(0) then (
+            a,
+            false,
+          ) else (r, true),
+          #add -> if eval_const_int(zir, aliases, b, DEFAULT_MAX_CONST_DEPTH) == #some(0) {
+            (a, false)
+          } else if eval_const_int(zir, aliases, a, DEFAULT_MAX_CONST_DEPTH) == #some(0) { (b, false) } else {
+            (r, true)
+          },
+          _ -> (r, true),
+        }
+      },
+    };
+    cur' = next_cur;
+    done' = next_done;
+  }.cur;
+  resolve_alias(aliases, cur0)
+}
+
+/// Returns `true` iff [vid] normalizes to `target + 1`.
+is_var_plus_one_norm(zir: ZirModule, aliases: int ->? int, vid: ValueId, target: ValueId) -> bool {
+  v = strip_sub_zero(zir, aliases, vid);
+  match wf_prim_node(zir, v) {
+    #some((_, #add, ins)) -> if ins.len != 2 { false } else {
+      a = strip_sub_zero(zir, aliases, ins[0] else #outOfBounds -> -1);
+      b = strip_sub_zero(zir, aliases, ins[1] else #outOfBounds -> -1);
+      a == target && eval_const_int(zir, aliases, b, DEFAULT_MAX_CONST_DEPTH) == #some(1)
+        || b == target && eval_const_int(zir, aliases, a, DEFAULT_MAX_CONST_DEPTH) == #some(1)
+    },
+    _ -> false,
+  }
+}
+
+/// Returns `true` iff [vid] normalizes to `target - 1` after alias, zero-offset, and constant folding.
+is_var_minus_one_aliased(zir: ZirModule, aliases: int ->? int, vid: ValueId, target: ValueId) -> bool {
+  v = strip_sub_zero(zir, aliases, vid);
+  match wf_prim_node(zir, v) {
+    #none -> false,
+    #some((_, op, ins)) -> if ins.len != 2 { false } else {
+      a = strip_sub_zero(zir, aliases, ins[0] else #outOfBounds -> -1);
+      b = strip_sub_zero(zir, aliases, ins[1] else #outOfBounds -> -1);
+      match op {
+        #sub -> a == target && eval_const_int(zir, aliases, b, DEFAULT_MAX_CONST_DEPTH) == #some(1),
+        #add -> a == target && eval_const_int(zir, aliases, b, DEFAULT_MAX_CONST_DEPTH) == #some(-1)
+          || b == target && eval_const_int(zir, aliases, a, DEFAULT_MAX_CONST_DEPTH) == #some(-1),
+        _ -> false,
+      }
+    },
+  }
+}
+
+/// Matched inner `j`-loop structure returned by [match_inner_j_loop_aliased].
+struct MatchedInnerJLoop {
+  inner_nid: NodeId,
+  ibody: RegionId,
+  cur_pre: ValueId,
+  hi1_v: ValueId,
+  p_j: ValueId,
+  p_cur: ValueId,
+  cell_val: ValueId,
+  aliases: int ->? int,
+}
+
+/// Unwraps the inner `Theta` from either a direct `Theta` output or a `Gamma(1 <= hi1)` guard.
+local unwrap_inner_theta_aliased(zir: ZirModule, cur_after: ValueId, aliases: int ->? int) -> #none
+  | #some((NodeId, ValueId, ValueId, #none | #some(ValueId), int ->? int)) {
+  match zir.values[cur_after] {
+    #outOfBounds -> #none,
+    vdef -> match vdef.origin {
+      #nodeOutput(nid, idx) -> match zir.nodes[nid] {
+        #outOfBounds -> #none,
+        nd -> match nd.kind {
+          #theta(_) -> if idx != 1 { #none } else {
+            match zir_node_inputs(zir, nid) {
+              #some(i_ins) -> if i_ins.len >= 2 {
+                i1 = i_ins[1] else #outOfBounds -> -1;
+                #some((nid, i1, i1, #none, aliases))
+              } else { #none },
+              #none -> #none,
+            }
+          },
+          #gamma(branches) -> if idx != 0 { #none } else {
+            unwrap_guarded_inner_theta(zir, nid, branches, aliases)
+          },
+          _ -> #none,
+        },
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Helper matching a `Gamma(1 <= hi1)` wrapper around an inner `Theta` loop.
+local unwrap_guarded_inner_theta(zir: ZirModule, nid: NodeId, branches: IdSpan, aliases: int ->? int) -> #none
+  | #some((NodeId, ValueId, ValueId, #none | #some(ValueId), int ->? int)) {
+  match (zir_region_pool_slice(zir, branches), zir_node_inputs(zir, nid)) {
+    (#some(brs), #some(gins)) -> if brs.len != 2 || gins.len < 2 { #none } else {
+      sel = resolve_alias(aliases, gins[0] else #outOfBounds -> -1);
+      match wf_prim_node(zir, sel) {
+        #some((_, #le, le_ins)) -> if le_ins.len != 2
+          || eval_const_int(zir, aliases, le_ins[0] else #outOfBounds -> -1, DEFAULT_MAX_CONST_DEPTH)
+            != #some(1) { #none } else {
+          b0 = brs[0] else #outOfBounds -> -1;
+          b1 = brs[1] else #outOfBounds -> -1;
+          match (zir.regions[b0], zir.regions[b1]) {
+            (#outOfBounds, _) -> #none,
+            (_, #outOfBounds) -> #none,
+            (br_z, br_r) -> {
+              fwd = gins.len - 1;
+              if br_z.params.len != fwd
+                || br_z.results.len != 1
+                || br_r.params.len != fwd
+                || br_r.results.len != 1 { #none } else {
+                zp0 = br_z.params[0] else #outOfBounds -> -1;
+                zr0 = br_z.results[0] else #outOfBounds -> -2;
+                if zr0 != zp0 { #none } else {
+                  al2 = loop k {
+                    initial .al = aliases;
+                    while k < fwd;
+                    if k >= 1 {
+                      rp = br_r.params[k] else #outOfBounds -> -1;
+                      gi = gins[k + 1] else #outOfBounds -> -1;
+                      al' = al.set(rp, resolve_alias(al, gi));
+                    };
+                  }.al;
+                  rr0 = br_r.results[0] else #outOfBounds -> -1;
+                  match zir.values[rr0] {
+                    #outOfBounds -> #none,
+                    rv -> match rv.origin {
+                      #nodeOutput(inner_nid, 1) -> #some(
+                        (
+                          inner_nid,
+                          gins[1] else #outOfBounds -> -1,
+                          br_r.params[0] else #outOfBounds -> -1,
+                          #some(resolve_alias(al2, le_ins[1] else #outOfBounds -> -1)),
+                          al2,
+                        ),
+                      ),
+                      _ -> #none,
+                    },
+                  }
+                }
+              }
+            },
+          }
+        },
+        _ -> #none,
+      }
+    },
+    _ -> #none,
+  }
+}
+
+/// Matches the inner `j in start_idx..=hi1` `Theta` loop with LICM pass-through normalization.
+match_inner_j_loop_aliased(zir: ZirModule, cur_after: ValueId, start_idx: int, aliases: int ->? int) -> #none
+  | #some(MatchedInnerJLoop) {
+  match unwrap_inner_theta_aliased(zir, cur_after, aliases) {
+    #none -> #none,
+    #some((inner_nid, cur_pre, exp_in1, guard_hi1, al1)) -> match zir.nodes[inner_nid] {
+      #outOfBounds -> #none,
+      ind -> match ind.kind {
+        #theta(ibody) -> match (zir_node_inputs(zir, inner_nid), zir.regions[ibody]) {
+          (#some(i_ins), ireg) -> match ireg {
+            #outOfBounds -> #none,
+            reg -> if i_ins.len < 2
+              || eval_const_int(zir, al1, i_ins[0] else #outOfBounds -> -1, DEFAULT_MAX_CONST_DEPTH)
+                != #some(start_idx)
+              || (i_ins[1] else #outOfBounds -> -2) != exp_in1 { #none } else {
+              match collect_passthrough_aliases(i_ins, reg.params, reg.results, 2, al1) {
+                #none -> #none,
+                #some(al2) -> {
+                  p_j = reg.params[0] else #outOfBounds -> -1;
+                  p_cur = reg.params[1] else #outOfBounds -> -1;
+                  r0 = reg.results[0] else #outOfBounds -> -1;
+                  r1 = reg.results[1] else #outOfBounds -> -1;
+                  r2 = reg.results[2] else #outOfBounds -> -1;
+                  if !is_var_plus_one_norm(zir, al2, r1, p_j) { #none } else {
+                    match (wf_prim_node(zir, r0), wf_prim_node(zir, r2)) {
+                      (#some((_, #le, cj)), #some((_, #arraySet, si))) -> if cj.len != 2
+                        || (cj[0] else #outOfBounds -> -1) != r1
+                        || si.len != 3
+                        || (si[0] else #outOfBounds -> -1) != p_cur
+                        || strip_sub_zero(zir, al2, si[1] else #outOfBounds -> -1) != p_j { #none } else {
+                        hi1_v = resolve_alias(al2, cj[1] else #outOfBounds -> -1);
+                        guard_ok = match guard_hi1 { #none -> true, #some(g) -> g == hi1_v };
+                        if guard_ok {
+                          #some(
+                            MatchedInnerJLoop(
+                              inner_nid:,
+                              ibody:,
+                              cur_pre:,
+                              hi1_v:,
+                              p_j:,
+                              p_cur:,
+                              cell_val: si[2] else #outOfBounds -> -1,
+                              aliases: al2,
+                            ),
+                          )
+                        } else { #none }
+                      },
+                      _ -> #none,
+                    }
+                  }
+                },
+              }
+            },
+          },
+          _ -> #none,
+        },
+        _ -> #none,
+      },
+    },
+  }
+}
+
+/// Returns `true` iff [cond] tests `target == 0` (or `0 == target`).
+local is_var_eq_zero(zir: ZirModule, aliases: int ->? int, cond: ValueId, target: ValueId) -> bool {
+  c = resolve_alias(aliases, cond);
+  match wf_prim_node(zir, c) {
+    #some((_, #eq, ins)) -> if ins.len != 2 { false } else {
+      a = strip_sub_zero(zir, aliases, ins[0] else #outOfBounds -> -1);
+      b = strip_sub_zero(zir, aliases, ins[1] else #outOfBounds -> -1);
+      a == target && eval_const_int(zir, aliases, b, DEFAULT_MAX_CONST_DEPTH) == #some(0)
+        || b == target && eval_const_int(zir, aliases, a, DEFAULT_MAX_CONST_DEPTH) == #some(0)
+    },
+    _ -> false,
+  }
+}
+
+/// Splits a zero-origin recursive-to-DP `Gamma` into `(row0_val, col0_val, interior_val, updated_aliases)`.
+match_zero_based_gamma_split(
+  zir: ZirModule,
+  cell_val: ValueId,
+  p_i: ValueId,
+  p_j: ValueId,
+  aliases: int ->? int,
+) -> #none | #some((ValueId, ValueId, ValueId, int ->? int)) {
+  match zir.values[resolve_alias(aliases, cell_val)] {
+    #outOfBounds -> #none,
+    vdef -> match vdef.origin {
+      #nodeOutput(gnid, 0) -> match zir.nodes[gnid] {
+        #outOfBounds -> #none,
+        gnd -> match gnd.kind {
+          #gamma(branches) -> match (zir_region_pool_slice(zir, branches), zir_node_inputs(zir, gnid)) {
+            (#some(brs), #some(gins)) -> if brs.len != 2 || gins.len < 1 { #none } else {
+              cond0 = gins[0] else #outOfBounds -> -1;
+              b0 = brs[0] else #outOfBounds -> -1;
+              b1 = brs[1] else #outOfBounds -> -1;
+              match zir.regions[b0] {
+                #outOfBounds -> #none,
+                reg_f -> match zir.regions[b1] {
+                  #outOfBounds -> #none,
+                  reg_t -> if reg_f.results.len != 1 || reg_t.results.len != 1 { #none } else {
+                    al1 = bind_gamma_branch_params(reg_f, reg_t, gins, aliases);
+                    if is_var_eq_zero(zir, al1, cond0, p_i) {
+                      row0_v = reg_t.results[0] else #outOfBounds -> -1;
+                      rf0 = reg_f.results[0] else #outOfBounds -> -1;
+                      match split_inner_eq_zero(zir, rf0, p_j, al1) {
+                        #none -> #none,
+                        #some((col0_v, int_v, al2)) -> #some((row0_v, col0_v, int_v, al2)),
+                      }
+                    } else if is_var_eq_zero(zir, al1, cond0, p_j) {
+                      col0_v = reg_t.results[0] else #outOfBounds -> -1;
+                      rf0 = reg_f.results[0] else #outOfBounds -> -1;
+                      match split_inner_eq_zero(zir, rf0, p_i, al1) {
+                        #none -> #none,
+                        #some((row0_v, int_v, al2)) -> #some((row0_v, col0_v, int_v, al2)),
+                      }
+                    } else { #none }
+                  },
+                },
+              }
+            },
+            _ -> #none,
+          },
+          _ -> #none,
+        },
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Binds forwarded `Gamma` inputs `gins[1..]` to branch parameters of [reg_f] and [reg_t].
+local bind_gamma_branch_params(
+  reg_f: Region,
+  reg_t: Region,
+  gins: [ValueId],
+  aliases: int ->? int,
+) -> int ->? int {
+  fwd = gins.len - 1;
+  loop k {
+    initial .al = aliases;
+    while k < fwd;
+    gi = resolve_alias(al, gins[k + 1] else #outOfBounds -> -1);
+    al1 = match reg_f.params[k] { #outOfBounds -> al, pf -> al.set(pf, gi) };
+    al' = match reg_t.params[k] { #outOfBounds -> al1, pt -> al1.set(pt, gi) };
+  }.al
+}
+
+/// Splits the nested `Gamma(target == 0)` inside the false arm of [match_zero_based_gamma_split].
+local split_inner_eq_zero(zir: ZirModule, val: ValueId, target: ValueId, aliases: int ->? int) -> #none
+  | #some((ValueId, ValueId, int ->? int)) {
+  match zir.values[resolve_alias(aliases, val)] {
+    #outOfBounds -> #none,
+    vdef -> match vdef.origin {
+      #nodeOutput(gnid, 0) -> match zir.nodes[gnid] {
+        #outOfBounds -> #none,
+        gnd -> match gnd.kind {
+          #gamma(branches) -> match (zir_region_pool_slice(zir, branches), zir_node_inputs(zir, gnid)) {
+            (#some(brs), #some(gins)) -> if brs.len != 2 || gins.len < 1 { #none } else if !is_var_eq_zero(
+              zir,
+              aliases,
+              gins[0] else #outOfBounds -> -1,
+              target,
+            ) { #none } else {
+              b0 = brs[0] else #outOfBounds -> -1;
+              b1 = brs[1] else #outOfBounds -> -1;
+              match zir.regions[b0] {
+                #outOfBounds -> #none,
+                rf -> match zir.regions[b1] {
+                  #outOfBounds -> #none,
+                  rt -> if rf.results.len != 1 || rt.results.len != 1 { #none } else {
+                    al2 = bind_gamma_branch_params(rf, rt, gins, aliases);
+                    rt0 = rt.results[0] else #outOfBounds -> -1;
+                    rf0 = rf.results[0] else #outOfBounds -> -1;
+                    #some((rt0, rf0, al2))
+                  },
+                },
+              }
+            },
+            _ -> #none,
+          },
+          _ -> #none,
+        },
+      },
+      _ -> #none,
+    },
+  }
+}

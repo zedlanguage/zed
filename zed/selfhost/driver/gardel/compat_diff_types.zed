@@ -1,31 +1,58 @@
-//! Structural API/ABI type, refinement-domain, and subtype model for `zedc diff --compat`.
+//! Structural API/ABI type, refinement-domain, layout, and subtype model for `zedc diff --compat`.
 //!
 //! Mirrors: crates/zed-driver/src/gardel/compat_diff_types.rs 1-to-1 (`PortCaps = []`).
+
+import diag.text_util.{diag_int_dec};
+
+/// Module constant/helper `I8_MIN`.
+local I8_MIN = -128;
+
+/// Module constant/helper `I8_MAX`.
+local I8_MAX = 127;
+
+/// Module constant/helper `U8_MAX`.
+local U8_MAX = 255;
+
+/// Module constant/helper `I16_MIN`.
+local I16_MIN = -32768;
+
+/// Module constant/helper `I16_MAX`.
+local I16_MAX = 32767;
+
+/// Module constant/helper `U16_MAX`.
+local U16_MAX = 65535;
+
+/// Module constant/helper `I32_MIN`.
+local I32_MIN = -2147483648;
+
+/// Module constant/helper `I32_MAX`.
+local I32_MAX = 2147483647;
+
+/// Module constant/helper `U32_MAX`.
+local U32_MAX = 4294967295;
+
+/// Module constant/helper `BYTES_1`.
+local BYTES_1 = 1;
+
+/// Module constant/helper `BYTES_2`.
+local BYTES_2 = 2;
+
+/// Module constant/helper `BYTES_4`.
+local BYTES_4 = 4;
+
+/// Module constant/helper `BYTES_8`.
+local BYTES_8 = 8;
 
 /// Compatibility classification verdict (`#compatible` or `#breaking`).
 type CompatClass = #compatible | #breaking;
 
 /// Canonical string spelling for [CompatClass].
-///
-/// ## Params
-/// - [c]: Compatibility class.
-///
-/// ## Returns
-/// `"compatible"` or `"breaking"`.
 compat_class_str(c: CompatClass) -> Utf8String = match c {
   #compatible -> "compatible",
   #breaking -> "breaking",
 };
 
 /// One classified semantic API/ABI compatibility delta.
-///
-/// ## Fields
-/// - [unit]: Relative unit label.
-/// - [name]: Exported symbol name.
-/// - [kind]: Declaration category (`"fn"`, `"method"`, `"foreign"`, `"struct"`, ...).
-/// - [class]: `#compatible` or `#breaking`.
-/// - [reason]: Machine-readable reason slug.
-/// - [detail]: Human-readable explanation.
 struct CompatChange {
   unit: Utf8String,
   name: Utf8String,
@@ -35,51 +62,173 @@ struct CompatChange {
   detail: Utf8String,
 }
 
+/// Aggregate compatibility diff report comparing two snapshots.
+struct CompatDiffReport {
+  old_label: Utf8String,
+  new_label: Utf8String,
+  compatible: bool,
+  breaking_count: int,
+  compatible_count: int,
+  changes: [CompatChange],
+}
+
 /// Integer refinement interval used for `O(1)` variance-aware compatibility checks.
-///
-/// ## Fields
-/// - [has_lo]: `true` when [lo] is a finite inclusive lower bound.
-/// - [lo]: Inclusive lower bound.
-/// - [has_hi]: `true` when [hi] is a finite inclusive upper bound.
-/// - [hi]: Inclusive upper bound.
-/// - [c_bytes]: Fixed C ABI width in bytes (`0` for unbounded `int`).
 struct CompatIntRange { has_lo: bool, lo: int, has_hi: bool, hi: int, c_bytes: int }
+
+/// C ABI byte size and alignment pair.
+struct CompatAbiLayout { size: int, align: int }
+
+/// Structural compatibility type descriptor for variance-aware API/ABI checks.
+type CompatType = #any
+  | #unit
+  | #bool
+  | #f32
+  | #f64
+  | #str
+  | #atom(Utf8String)
+  | #named(Utf8String)
+  | #intRange(CompatIntRange)
+  | #array(CompatType)
+  | #union([CompatType]);
 
 /// Maps fixed-width integer names (`"i8"`, `"u8"`, `"i32"`, `"u32"`, `"i64"`, `"u64"`, `"int"`) to their
 /// exact [CompatIntRange], or `#none`.
-///
-/// ## Params
-/// - [name]: Integer type spelling.
-///
-/// ## Returns
-/// Canonical [CompatIntRange], or `#none`.
 fixed_int_bounds(name: Utf8String) -> CompatIntRange | #none = if name == "int" {
   CompatIntRange(has_lo: false, lo: 0, has_hi: false, hi: 0, c_bytes: 0)
 } else if name == "i8" {
-  CompatIntRange(has_lo: true, lo: -128, has_hi: true, hi: 127, c_bytes: 1)
-} else if name == "u8" { CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: 255, c_bytes: 1) } else if name
-  == "i16" { CompatIntRange(has_lo: true, lo: -32768, has_hi: true, hi: 32767, c_bytes: 2) } else if name
-  == "u16" { CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: 65535, c_bytes: 2) } else if name == "i32"
-  || name == "Fd" {
-  CompatIntRange(has_lo: true, lo: -2147483648, has_hi: true, hi: 2147483647, c_bytes: 4)
+  CompatIntRange(has_lo: true, lo: I8_MIN, has_hi: true, hi: I8_MAX, c_bytes: BYTES_1)
+} else if name == "u8" {
+  CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: U8_MAX, c_bytes: BYTES_1)
+} else if name == "i16" {
+  CompatIntRange(has_lo: true, lo: I16_MIN, has_hi: true, hi: I16_MAX, c_bytes: BYTES_2)
+} else if name == "u16" {
+  CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: U16_MAX, c_bytes: BYTES_2)
+} else if name == "i32" || name == "Fd" {
+  CompatIntRange(has_lo: true, lo: I32_MIN, has_hi: true, hi: I32_MAX, c_bytes: BYTES_4)
 } else if name == "u32" {
-  CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: 4294967295, c_bytes: 4)
+  CompatIntRange(has_lo: true, lo: 0, has_hi: true, hi: U32_MAX, c_bytes: BYTES_4)
 } else if name == "i64" || name == "isize" {
-  CompatIntRange(has_lo: false, lo: 0, has_hi: false, hi: 0, c_bytes: 8)
+  CompatIntRange(has_lo: false, lo: 0, has_hi: false, hi: 0, c_bytes: BYTES_8)
 } else if name == "u64" || name == "usize" {
-  CompatIntRange(has_lo: true, lo: 0, has_hi: false, hi: 0, c_bytes: 8)
+  CompatIntRange(has_lo: true, lo: 0, has_hi: false, hi: 0, c_bytes: BYTES_8)
 } else { #none };
 
 /// Returns `true` iff [sub] is a sub-interval of [sup] (`sub <: sup`).
-///
-/// ## Params
-/// - [sub]: Candidate subtype interval.
-/// - [sup]: Candidate supertype interval.
-///
-/// ## Returns
-/// `true` iff every integer in [sub] belongs to [sup].
 compat_range_is_subtype(sub: CompatIntRange, sup: CompatIntRange) -> bool {
   lo_ok = if !sup.has_lo { true } else if !sub.has_lo { false } else { sub.lo >= sup.lo };
   hi_ok = if !sup.has_hi { true } else if !sub.has_hi { false } else { sub.hi <= sup.hi };
   lo_ok && hi_ok
+}
+
+/// Formats a [CompatIntRange] as a canonical surface string (`int[lo..=hi]`).
+compat_range_display(r: CompatIntRange) -> Utf8String = if !r.has_lo && !r.has_hi { "int" } else {
+  lo_s = if r.has_lo { diag_int_dec(r.lo) } else { "" };
+  hi_s = if r.has_hi { "=" ++ diag_int_dec(r.hi) } else { "" };
+  "int[" ++ lo_s ++ ".." ++ hi_s ++ "]"
+};
+
+/// Formats any [CompatType] as a deterministic canonical display string.
+compat_type_display(t: CompatType) -> Utf8String = match t {
+  #any -> "any",
+  #unit -> "()",
+  #bool -> "bool",
+  #f32 -> "f32",
+  #f64 -> "f64",
+  #str -> "Utf8String",
+  #atom(a) -> "#" ++ a,
+  #named(n) -> n,
+  #intRange(r) -> compat_range_display(r),
+  #array(inner) -> "[" ++ compat_type_display(inner) ++ "]",
+  #union(arms) -> compat_union_display(arms),
+};
+
+/// Formats a union arm array separated by `" | "`.
+local compat_union_display(arms: [CompatType]) -> Utf8String {
+  fin = loop i {
+    initial .acc = "";
+    while i < arms.len;
+    acc' = match arms[i] {
+      #outOfBounds -> acc,
+      arm -> {
+        sep = if i == 0 { "" } else { " | " };
+        acc ++ sep ++ compat_type_display(arm)
+      },
+    };
+  };
+  fin.acc
+}
+
+/// Returns the C ABI `(size, align)` of primitive scalar [CompatType] values, or `#none`.
+compat_type_c_abi_layout(t: CompatType) -> CompatAbiLayout | #none = match t {
+  #bool -> CompatAbiLayout(size: BYTES_1, align: BYTES_1),
+  #f32 -> CompatAbiLayout(size: BYTES_4, align: BYTES_4),
+  #f64 -> CompatAbiLayout(size: BYTES_8, align: BYTES_8),
+  #intRange(r) -> if r.c_bytes > 0 { CompatAbiLayout(size: r.c_bytes, align: r.c_bytes) } else { #none },
+  _ -> #none,
+};
+
+/// Returns `true` iff [sub] is a subtype of at least one member of [arms].
+local subtype_of_any(sub: CompatType, arms: [CompatType]) -> bool {
+  fin = loop i {
+    initial .hit = false;
+    while !hit && i < arms.len;
+    hit' = match arms[i] { #outOfBounds -> false, arm -> compat_is_subtype(sub, arm) };
+  };
+  fin.hit
+}
+
+/// Returns `true` iff every member of [subs] is a subtype of [sup].
+local all_subtypes_of(subs: [CompatType], sup: CompatType) -> bool {
+  fin = loop i {
+    initial .ok = true;
+    while ok && i < subs.len;
+    ok' = match subs[i] { #outOfBounds -> true, arm -> compat_is_subtype(arm, sup) };
+  };
+  fin.ok
+}
+
+/// Structural variance-aware subtype relation `sub <: sup` for `zedc diff --compat`.
+compat_is_subtype(sub: CompatType, sup: CompatType) -> bool = match (sub, sup) {
+  (_, #any) -> true,
+  (#union(subs), _) -> all_subtypes_of(subs, sup),
+  (_, #union(sups)) -> subtype_of_any(sub, sups),
+  (#unit, #unit) -> true,
+  (#bool, #bool) -> true,
+  (#f32, #f32) -> true,
+  (#f64, #f64) -> true,
+  (#str, #str) -> true,
+  (#atom(a), #atom(b)) -> a == b,
+  (#named(a), #named(b)) -> a == b,
+  (#intRange(r1), #intRange(r2)) -> compat_range_is_subtype(r1, r2),
+  (#array(e1), #array(e2)) -> compat_is_subtype(e1, e2),
+  _ -> false,
+};
+
+/// Summarizes a list of [CompatChange] entries into a [CompatDiffReport].
+build_compat_diff_report(
+  old_label: Utf8String,
+  new_label: Utf8String,
+  changes: [CompatChange],
+) -> CompatDiffReport {
+  fin = loop i {
+    initial .brk = 0;
+    initial .cmp = 0;
+    while i < changes.len;
+    brk' = match changes[i] {
+      #outOfBounds -> brk,
+      ch -> match ch.class { #breaking -> brk + 1, #compatible -> brk },
+    };
+    cmp' = match changes[i] {
+      #outOfBounds -> cmp,
+      ch -> match ch.class { #breaking -> cmp, #compatible -> cmp + 1 },
+    };
+  };
+  CompatDiffReport(
+    old_label:,
+    new_label:,
+    compatible: fin.brk == 0,
+    breaking_count: fin.brk,
+    compatible_count: fin.cmp,
+    changes:,
+  )
 }

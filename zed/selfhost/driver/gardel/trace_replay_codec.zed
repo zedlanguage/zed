@@ -1,10 +1,94 @@
-//! Canonical JSONL trace event encoder and footer verification helpers.
+//! Canonical JSONL trace event encoder, flat JSON object parser, and tamper-evident footer verifier.
 //!
 //! Mirrors: crates/zed-driver/src/gardel/trace_replay_codec.rs 1-to-1 (`PortCaps = []`).
 
 import diag.text_util.{diag_int_dec, json_quote_str};
 
-import driver.gardel.trace_replay.{TraceEventRecord};
+import driver.gardel.trace_replay.{CanonicalTrace, TraceEventRecord, compute_trace_digest};
+
+/// Module constant/helper `ASCII_TAB`.
+local ASCII_TAB = 9;
+
+/// Module constant/helper `ASCII_LF`.
+local ASCII_LF = 10;
+
+/// Module constant/helper `ASCII_CR`.
+local ASCII_CR = 13;
+
+/// Module constant/helper `ASCII_SPACE`.
+local ASCII_SPACE = 32;
+
+/// Module constant/helper `ASCII_QUOTE`.
+local ASCII_QUOTE = 34;
+
+/// Module constant/helper `ASCII_COMMA`.
+local ASCII_COMMA = 44;
+
+/// Module constant/helper `ASCII_MINUS`.
+local ASCII_MINUS = 45;
+
+/// Module constant/helper `ASCII_ZERO`.
+local ASCII_ZERO = 48;
+
+/// Module constant/helper `ASCII_NINE`.
+local ASCII_NINE = 57;
+
+/// Module constant/helper `ASCII_COLON`.
+local ASCII_COLON = 58;
+
+/// Module constant/helper `ASCII_UPPER_A`.
+local ASCII_UPPER_A = 65;
+
+/// Module constant/helper `ASCII_UPPER_F`.
+local ASCII_UPPER_F = 70;
+
+/// Module constant/helper `ASCII_BACKSLASH`.
+local ASCII_BACKSLASH = 92;
+
+/// Module constant/helper `ASCII_LOWER_A`.
+local ASCII_LOWER_A = 97;
+
+/// Module constant/helper `ASCII_LOWER_F`.
+local ASCII_LOWER_F = 102;
+
+/// Module constant/helper `ASCII_LOWER_N`.
+local ASCII_LOWER_N = 110;
+
+/// Module constant/helper `ASCII_LOWER_R`.
+local ASCII_LOWER_R = 114;
+
+/// Module constant/helper `ASCII_LOWER_T`.
+local ASCII_LOWER_T = 116;
+
+/// Module constant/helper `ASCII_LBRACE`.
+local ASCII_LBRACE = 123;
+
+/// Module constant/helper `ASCII_RBRACE`.
+local ASCII_RBRACE = 125;
+
+/// Module constant/helper `HEX_ALPHA_OFFSET`.
+local HEX_ALPHA_OFFSET = 10;
+
+/// Module constant/helper `HEX_SHIFT`.
+local HEX_SHIFT = 16;
+
+/// Module constant/helper `DEC_BASE`.
+local DEC_BASE = 10;
+
+/// Module constant/helper `TRACE_SCHEMA_V1`.
+local TRACE_SCHEMA_V1 = "zedc.trace.v1";
+
+/// One parsed key-value pair from a flat JSONL object line.
+struct JsonKv { key: Utf8String, val: Utf8String }
+
+/// Result of parsing a JSON string token starting at an opening quote.
+local struct StrParseOut { ok: bool, text: Utf8String, next_idx: int }
+
+/// Result of parsing a flat JSONL object line.
+struct FlatJsonResult { ok: bool, fields: [JsonKv], error: Utf8String }
+
+/// Result of verifying a decoded canonical JSONL trace.
+struct TraceVerifyResult { ok: bool, event_count: int, error: Utf8String }
 
 /// Encodes one [TraceEventRecord] as a single canonical JSONL event line.
 ///
@@ -45,3 +129,252 @@ encode_trace_footer_line(
   ++ ",\"trace_digest\":"
   ++ json_quote_str(trace_digest)
   ++ "}";
+
+/// Encodes the canonical JSONL header line for a [CanonicalTrace].
+encode_trace_header_line(tr: CanonicalTrace) -> Utf8String = "{\"kind\":\"header\",\"schema\":"
+  ++ json_quote_str(TRACE_SCHEMA_V1)
+  ++ ",\"source_hash\":"
+  ++ json_quote_str(tr.source_hash)
+  ++ ",\"return_surface\":"
+  ++ json_quote_str(tr.return_surface)
+  ++ ",\"return_canonical\":"
+  ++ json_quote_str(tr.return_canonical)
+  ++ ",\"stdout\":"
+  ++ json_quote_str(tr.stdout_text)
+  ++ ",\"stderr\":"
+  ++ json_quote_str(tr.stderr_text)
+  ++ ",\"live_objects\":"
+  ++ diag_int_dec(tr.live_objects)
+  ++ ",\"merkle_root\":"
+  ++ json_quote_str(tr.merkle_root)
+  ++ ",\"chain_tip\":"
+  ++ json_quote_str(tr.chain_tip)
+  ++ "}";
+
+/// Encodes a complete [CanonicalTrace] as newline-delimited canonical JSONL.
+encode_trace_jsonl(tr: CanonicalTrace) -> Utf8String {
+  digest = if tr.trace_digest.len() == 0 { compute_trace_digest(tr) } else { tr.trace_digest };
+  fin = loop i {
+    initial .out = encode_trace_header_line(tr) ++ "\n";
+    while i < tr.events.len;
+    out' = match tr.events[i] { #outOfBounds -> out, ev -> out ++ encode_trace_event_line(ev) ++ "\n" };
+  };
+  fin.out ++ encode_trace_footer_line(tr.events.len, tr.merkle_root, digest) ++ "\n"
+}
+
+/// Decodes one ASCII hex nibble (`0..=15`) or returns `-1` if invalid.
+hex_nibble(b: int) -> int = if b >= ASCII_ZERO && b <= ASCII_NINE { b - ASCII_ZERO } else if b
+  >= ASCII_LOWER_A
+  && b <= ASCII_LOWER_F { b - ASCII_LOWER_A + HEX_ALPHA_OFFSET } else if b >= ASCII_UPPER_A
+  && b <= ASCII_UPPER_F { b - ASCII_UPPER_A + HEX_ALPHA_OFFSET } else { -1 };
+
+/// Decodes an even-length hex string [hex] into byte values (`0..=255`), or `#none` on error.
+hex_to_bytes(hex: Utf8String) -> [int] | #none {
+  n = hex.len();
+  if n mod 2 != 0 { #none } else {
+    pairs = n div 2;
+    fin = loop i {
+      initial .ok = true;
+      initial .out: [int] = [];
+      while ok && i < pairs;
+      b0 = hex.byte_at(i * 2) else #outOfBounds -> 0;
+      b1 = hex.byte_at(i * 2 + 1) else #outOfBounds -> 0;
+      hi = hex_nibble(b0);
+      lo = hex_nibble(b1);
+      if hi < 0 || lo < 0 {
+        ok' = false;
+      } else {
+        out' = out.push(hi * HEX_SHIFT + lo);
+      };
+    };
+    if fin.ok { fin.out } else { #none }
+  }
+}
+
+/// Skips ASCII whitespace starting at [start] in [s].
+local skip_ws(s: Utf8String, start: int) -> int {
+  n = s.len();
+  fin = loop step {
+    initial .pos = start;
+    initial done = false;
+    while !done && pos < n && step < n;
+    b = s.byte_at(pos) else #outOfBounds -> 0;
+    if b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_CR || b == ASCII_LF {
+      pos' = pos + 1;
+    } else {
+      done' = true;
+    };
+  };
+  fin.pos
+}
+
+/// Parses a JSON double-quoted string starting at [start] (pointing at `"`).
+local parse_json_str(s: Utf8String, start: int) -> StrParseOut {
+  n = s.len();
+  b0 = s.byte_at(start) else #outOfBounds -> 0;
+  if b0 != ASCII_QUOTE { StrParseOut(ok: false, text: "", next_idx: start) } else {
+    fin = loop step {
+      initial .pos = start + 1;
+      initial .acc = "";
+      initial .ok = false;
+      initial done = false;
+      while !done && pos < n && step < n;
+      b = s.byte_at(pos) else #outOfBounds -> 0;
+      if b == ASCII_QUOTE {
+        ok' = true;
+        pos' = pos + 1;
+        done' = true;
+      } else if b == ASCII_BACKSLASH {
+        esc = s.byte_at(pos + 1) else #outOfBounds -> 0;
+        ch = if esc == ASCII_LOWER_N { "\n" } else if esc == ASCII_LOWER_R { "\r" } else if esc
+          == ASCII_LOWER_T { "\t" } else if esc == ASCII_QUOTE { "\"" } else if esc == ASCII_BACKSLASH {
+          "\\"
+        } else { from_codepoint(if esc >= 0 && esc <= 127 { esc } else { ASCII_SPACE }) };
+        acc' = acc ++ ch;
+        pos' = pos + 2;
+      } else {
+        c = if b >= 0 && b <= 127 { b } else { ASCII_SPACE };
+        acc' = acc ++ from_codepoint(c);
+        pos' = pos + 1;
+      };
+    };
+    StrParseOut(ok: fin.ok, text: fin.acc, next_idx: fin.pos)
+  }
+}
+
+/// Parses an unquoted JSON scalar token (integer or boolean) until `,` or `}`.
+local parse_json_bare(s: Utf8String, start: int) -> StrParseOut {
+  n = s.len();
+  fin = loop step {
+    initial .pos = start;
+    initial .acc = "";
+    initial done = false;
+    while !done && pos < n && step < n;
+    b = s.byte_at(pos) else #outOfBounds -> 0;
+    if b == ASCII_COMMA || b == ASCII_RBRACE || b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_CR {
+      done' = true;
+    } else {
+      c = if b >= 0 && b <= 127 { b } else { ASCII_SPACE };
+      acc' = acc ++ from_codepoint(c);
+      pos' = pos + 1;
+    };
+  };
+  StrParseOut(ok: fin.acc.len() > 0, text: fin.acc, next_idx: fin.pos)
+}
+
+/// Parses one flat single-line JSON object `{"k":v,...}` into ordered [JsonKv] fields.
+parse_flat_json_obj(line: Utf8String) -> FlatJsonResult {
+  p0 = skip_ws(line, 0);
+  b0 = line.byte_at(p0) else #outOfBounds -> 0;
+  if b0 != ASCII_LBRACE { FlatJsonResult(ok: false, fields: [], error: "expected opening '{'") } else {
+    n = line.len();
+    fin = loop step {
+      initial .pos = skip_ws(line, p0 + 1);
+      initial .fields: [JsonKv] = [];
+      initial .ok = true;
+      initial .err = "";
+      initial done = false;
+      while !done && ok && pos < n && step < n;
+      cur = line.byte_at(pos) else #outOfBounds -> 0;
+      if cur == ASCII_RBRACE {
+        done' = true;
+      } else {
+        ks = parse_json_str(line, pos);
+        if !ks.ok {
+          ok' = false;
+          err' = "invalid JSON key";
+        } else {
+          pc = skip_ws(line, ks.next_idx);
+          bc = line.byte_at(pc) else #outOfBounds -> 0;
+          if bc != ASCII_COLON {
+            ok' = false;
+            err' = "expected ':' after key";
+          } else {
+            pv = skip_ws(line, pc + 1);
+            bv = line.byte_at(pv) else #outOfBounds -> 0;
+            vs = if bv == ASCII_QUOTE { parse_json_str(line, pv) } else { parse_json_bare(line, pv) };
+            if !vs.ok {
+              ok' = false;
+              err' = "invalid JSON value";
+            } else {
+              fields' = fields.push(JsonKv(key: ks.text, val: vs.text));
+              pn = skip_ws(line, vs.next_idx);
+              bn = line.byte_at(pn) else #outOfBounds -> 0;
+              if bn == ASCII_COMMA {
+                pos' = skip_ws(line, pn + 1);
+              } else if bn == ASCII_RBRACE {
+                pos' = pn;
+                done' = true;
+              } else {
+                ok' = false;
+                err' = "expected ',' or '}'";
+              };
+            };
+          };
+        };
+      };
+    };
+    FlatJsonResult(ok: fin.ok, fields: fin.fields, error: fin.err)
+  }
+}
+
+/// Looks up a field value by [key] in a parsed [JsonKv] array.
+flat_json_get(fields: [JsonKv], key: Utf8String) -> Utf8String | #none {
+  fin = loop i {
+    initial .found: Utf8String | #none = #none;
+    while i < fields.len;
+    found' = match fields[i] { #outOfBounds -> found, kv -> if kv.key == key { kv.val } else { found } };
+  };
+  fin.found
+}
+
+/// Parses a signed decimal integer string, or returns `#none` on invalid syntax.
+parse_dec_int(s: Utf8String) -> int | #none {
+  n = s.len();
+  if n == 0 { #none } else {
+    first = s.byte_at(0) else #outOfBounds -> 0;
+    neg = first == ASCII_MINUS;
+    start = if neg { 1 } else { 0 };
+    if start >= n { #none } else {
+      fin = loop i {
+        initial .pos = start;
+        initial .acc = 0;
+        initial .ok = true;
+        while ok && pos < n && i < n;
+        b = s.byte_at(pos) else #outOfBounds -> 0;
+        if b >= ASCII_ZERO && b <= ASCII_NINE {
+          acc' = acc * DEC_BASE + (b - ASCII_ZERO);
+          pos' = pos + 1;
+        } else {
+          ok' = false;
+        };
+      };
+      if !fin.ok { #none } else if neg { 0 - fin.acc } else { fin.acc }
+    }
+  }
+}
+
+/// Verifies sequential event numbering and footer commitment for a [CanonicalTrace].
+verify_trace_integrity(tr: CanonicalTrace) -> TraceVerifyResult {
+  expected_digest = compute_trace_digest(tr);
+  if tr.trace_digest != expected_digest {
+    TraceVerifyResult(ok: false, event_count: tr.events.len, error: "trace_digest mismatch")
+  } else {
+    fin = loop i {
+      initial .ok = true;
+      initial .err = "";
+      while ok && i < tr.events.len;
+      match tr.events[i] {
+        #outOfBounds -> {
+          ok' = false;
+          err' = "missing event";
+        },
+        ev -> if ev.seq != i {
+          ok' = false;
+          err' = "non-sequential event seq";
+        },
+      };
+    };
+    TraceVerifyResult(ok: fin.ok, event_count: tr.events.len, error: fin.err)
+  }
+}

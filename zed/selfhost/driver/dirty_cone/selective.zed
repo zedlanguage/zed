@@ -5,33 +5,26 @@
 
 import driver.dirty_cone.{ConeNodeId, cone_node_id};
 
+/// Module constant/helper `INVALID_NODE`.
+local INVALID_NODE = -1;
+
 /// Result of evaluating one dirty node during a selective incremental wave.
-///
-/// Mirrors `dirty_cone::selective::SelectiveEvalOutput`.
-///
-/// ## Fields
-/// - [digest_word]: Updated node value/export digest token.
-/// - [propagate]: `true` when downstream subscribers of changed symbols must re-evaluate.
 struct SelectiveEvalOutput { digest_word: int, propagate: bool }
 
 /// Summary of one selective per-symbol dirty-cone wave.
-///
-/// ## Fields
-/// - [evaluated_nodes]: Ordered list of node indices actually re-evaluated.
-/// - [cutoff_nodes]: Number of downstream nodes cut off without re-evaluation.
 struct SelectiveWaveSummary { evaluated_nodes: [ConeNodeId], cutoff_nodes: int }
+
+/// Node specification in a selective dirty-cone DAG for pure-Zed wave execution.
+struct SelectiveNodeSpec {
+  id: int,
+  old_digest: int,
+  new_digest: int,
+  explicit_succs: [int],
+  all_succs: [int],
+}
 
 /// Filters downstream subscriber node indices to only those subscribing to at least one symbol key present in
 /// [changed_keys], preserving deterministic ascending order.
-///
-/// Mirrors selective propagation scheduling in `dirty_cone::selective::commit_wave_selective`.
-///
-/// ## Params
-/// - [changed_keys]: Set of changed `(unit, symbol, namespace)` keys produced by edited roots.
-/// - [subscribers]: Map from symbol key to subscribed downstream node indices.
-///
-/// ## Returns
-/// Deduplicated array of downstream [ConeNodeId] handles requiring re-evaluation.
 select_affected_subscribers(changed_keys: [Utf8String], subscribers: Map(Utf8String, [int])) -> [ConeNodeId] {
   st = loop i {
     initial .seen: Set(int) = Set();
@@ -43,7 +36,7 @@ select_affected_subscribers(changed_keys: [Utf8String], subscribers: Map(Utf8Str
       initial .s = seen;
       initial .acc = out;
       while j < subs.len;
-      nid = subs[j] else #outOfBounds -> -1;
+      nid = subs[j] else #outOfBounds -> INVALID_NODE;
       if nid >= 0 && !s.contains(nid) {
         s' = s.insert(nid);
         acc' = acc.push(cone_node_id(nid));
@@ -58,4 +51,59 @@ select_affected_subscribers(changed_keys: [Utf8String], subscribers: Map(Utf8Str
 /// Computes the count of cut-off downstream nodes given total direct dependents and the selectively affected
 /// subscriber subset.
 compute_cutoff_count(total_dependents: int, affected_count: int) -> int = if total_dependents
-  > affected_count then total_dependents - affected_count else 0;
+  > affected_count { total_dependents - affected_count } else { 0 };
+
+/// Enqueues valid, unvisited successor indices from [succs] into [queue] and [queued].
+local enqueue_succs(succs: [int], node_count: int, queue: [int], queued: Set(int)) -> ([int], Set(int)) {
+  fin = loop i {
+    initial .q = queue;
+    initial .seen = queued;
+    while i < succs.len;
+    sid = succs[i] else #outOfBounds -> INVALID_NODE;
+    if sid >= 0 && sid < node_count && !seen.contains(sid) {
+      seen' = seen.insert(sid);
+      q' = q.push(sid);
+    };
+  };
+  (fin.q, fin.seen)
+}
+
+/// Executes a full selective incremental dirty-cone wave starting from [roots] over [nodes].
+///
+/// Each dirty node compares `old_digest` vs `new_digest`; unchanged nodes cut off propagation, while changed
+/// nodes enqueue only their `explicit_succs` subset (recording cut-off siblings in `cutoff_nodes`).
+commit_wave_selective(nodes: [SelectiveNodeSpec], roots: [int]) -> SelectiveWaveSummary {
+  n = nodes.len;
+  (init_queue, init_queued) = enqueue_succs(roots, n, [], Set());
+  fin = loop step {
+    initial queue: [int] = init_queue;
+    initial queued: Set(int) = init_queued;
+    initial head = 0;
+    initial .evals: [ConeNodeId] = [];
+    initial .cutoffs = 0;
+    while head < queue.len && step < n;
+    nid = queue[head] else #outOfBounds -> INVALID_NODE;
+    head' = head + 1;
+    has_nd = match nodes[nid] { #outOfBounds -> false, _ -> true };
+    if has_nd {
+      nd = nodes[nid]
+        else #outOfBounds -> SelectiveNodeSpec(
+          id: 0,
+          old_digest: 0,
+          new_digest: 0,
+          explicit_succs: [],
+          all_succs: [],
+        );
+      evals' = evals.push(cone_node_id(nd.id));
+      if nd.new_digest != nd.old_digest {
+        (nq, ns) = enqueue_succs(nd.explicit_succs, n, queue, queued);
+        queue' = nq;
+        queued' = ns;
+        cutoffs' = cutoffs + compute_cutoff_count(nd.all_succs.len, nd.explicit_succs.len);
+      } else {
+        cutoffs' = cutoffs + nd.all_succs.len;
+      };
+    };
+  };
+  SelectiveWaveSummary(evaluated_nodes: fin.evals, cutoff_nodes: fin.cutoffs)
+}

@@ -5,18 +5,64 @@
 
 import driver.s1_core.text.{str_starts_with};
 
+/// Module constant/helper `LSP_METHOD_CODE`.
+local LSP_METHOD_CODE = 2;
+
+/// Module constant/helper `LSP_FUNCTION_CODE`.
+local LSP_FUNCTION_CODE = 3;
+
+/// Module constant/helper `LSP_FIELD_CODE`.
+local LSP_FIELD_CODE = 5;
+
+/// Module constant/helper `LSP_VARIABLE_CODE`.
+local LSP_VARIABLE_CODE = 6;
+
+/// Module constant/helper `LSP_MODULE_CODE`.
+local LSP_MODULE_CODE = 9;
+
+/// Module constant/helper `LSP_STRUCT_CODE`.
+local LSP_STRUCT_CODE = 22;
+
+/// Module constant/helper `LSP_TYPE_PARAM_CODE`.
+local LSP_TYPE_PARAM_CODE = 25;
+
+/// Module constant/helper `NON_MATCH_PENALTY`.
+local NON_MATCH_PENALTY = 1000;
+
+/// Module constant/helper `ASCII_TAB`.
+local ASCII_TAB = 9;
+
+/// Module constant/helper `ASCII_SPACE`.
+local ASCII_SPACE = 32;
+
+/// Module constant/helper `ASCII_DOT`.
+local ASCII_DOT = 46;
+
+/// Module constant/helper `ASCII_ZERO`.
+local ASCII_ZERO = 48;
+
+/// Module constant/helper `ASCII_NINE`.
+local ASCII_NINE = 57;
+
+/// Module constant/helper `ASCII_UPPER_A`.
+local ASCII_UPPER_A = 65;
+
+/// Module constant/helper `ASCII_UPPER_Z`.
+local ASCII_UPPER_Z = 90;
+
+/// Module constant/helper `ASCII_UNDERSCORE`.
+local ASCII_UNDERSCORE = 95;
+
+/// Module constant/helper `ASCII_LOWER_A`.
+local ASCII_LOWER_A = 97;
+
+/// Module constant/helper `ASCII_LOWER_Z`.
+local ASCII_LOWER_Z = 122;
+
+/// Module constant/helper `NO_POS`.
+local NO_POS = -1;
+
 /// Standard LSP `CompletionItemKind` classification for Zed completions.
-///
-/// Mirrors `lsp_session::completion::CompletionItemKind`.
-///
-/// ## Variants
-/// - `#compFunction`: Function declaration (`LSP 3`).
-/// - `#compMethod`: Struct or trait method (`LSP 2`).
-/// - `#compField`: Struct or record field (`LSP 5`).
-/// - `#compVariable`: Local binding or parameter (`LSP 6`).
-/// - `#compStruct`: Struct type (`LSP 22`).
-/// - `#compModule`: Imported unit or module alias (`LSP 9`).
-/// - `#compTypeParam`: Type or generic parameter (`LSP 25`).
 type CompletionItemKind = #compFunction
   | #compMethod
   | #compField
@@ -27,22 +73,18 @@ type CompletionItemKind = #compFunction
   | #compTypeParam;
 
 /// Returns the numeric LSP protocol `CompletionItemKind` code.
-///
-/// Mirrors `CompletionItemKind::lsp_code`.
 completion_kind_lsp_code(kind: CompletionItemKind) -> int = match kind {
-  #compMethod -> 2,
-  #compFunction -> 3,
-  #compField -> 5,
-  #compVariable -> 6,
-  #compParameter -> 6,
-  #compModule -> 9,
-  #compStruct -> 22,
-  #compTypeParam -> 25,
+  #compMethod -> LSP_METHOD_CODE,
+  #compFunction -> LSP_FUNCTION_CODE,
+  #compField -> LSP_FIELD_CODE,
+  #compVariable -> LSP_VARIABLE_CODE,
+  #compParameter -> LSP_VARIABLE_CODE,
+  #compModule -> LSP_MODULE_CODE,
+  #compStruct -> LSP_STRUCT_CODE,
+  #compTypeParam -> LSP_TYPE_PARAM_CODE,
 };
 
 /// Returns the canonical lowercase string label for [kind].
-///
-/// Mirrors `CompletionItemKind::as_str`.
 completion_kind_as_str(kind: CompletionItemKind) -> Utf8String = match kind {
   #compMethod -> "method",
   #compFunction -> "function",
@@ -55,15 +97,6 @@ completion_kind_as_str(kind: CompletionItemKind) -> Utf8String = match kind {
 };
 
 /// Structured completion candidate returned by type-directed `textDocument/completion`.
-///
-/// Mirrors `lsp_session::completion::LspCompletionItem`.
-///
-/// ## Fields
-/// - [label]: Identifier inserted on completion acceptance.
-/// - [kind]: LSP completion item kind.
-/// - [detail]: Formatted semantic type or signature string.
-/// - [type_matches_expected]: `true` when the item is assignable to the typed-hole expected type.
-/// - [sort_priority]: Deterministic lexicographic ranking tier (`0` = type-matched local).
 struct LspCompletionItem {
   label: Utf8String,
   kind: CompletionItemKind,
@@ -72,12 +105,68 @@ struct LspCompletionItem {
   sort_priority: int,
 }
 
+/// Lexical scope binding entry fed into [complete_lexical_scope].
+struct LexicalBindingSpec {
+  label: Utf8String,
+  kind: CompletionItemKind,
+  detail: Utf8String,
+  type_tag: Utf8String,
+  depth_distance: int,
+}
+
+/// Extracted identifier prefix and start byte offset at cursor position.
+struct IdentPrefixSpan { start_byte: int, prefix: Utf8String }
+
+/// Returns `true` iff ASCII byte [b] is valid inside a Zed identifier.
+is_ident_byte(b: int) -> bool = b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z
+  || b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z
+  || b >= ASCII_ZERO && b <= ASCII_NINE
+  || b == ASCII_UNDERSCORE;
+
+/// Extracts the identifier prefix immediately preceding [cursor_byte] in [source].
+extract_ident_prefix(source: Utf8String, cursor_byte: int) -> IdentPrefixSpan {
+  n = source.byte_len;
+  clamped = if cursor_byte < 0 { 0 } else if cursor_byte > n { n } else { cursor_byte };
+  fin = loop step {
+    initial .start = clamped;
+    initial done = false;
+    while !done && start > 0 && step < clamped;
+    b = source.byte_at(start - 1) else #outOfBounds -> 0;
+    if is_ident_byte(b) {
+      start' = start - 1;
+    } else {
+      done' = true;
+    };
+  };
+  IdentPrefixSpan(start_byte: fin.start, prefix: source.slice(fin.start, clamped))
+}
+
+/// Detects a `.` immediately preceding [prefix_start] (ignoring spaces/tabs), returning its byte offset or
+/// `-1`.
+detect_dot_before(source: Utf8String, prefix_start: int) -> int {
+  fin = loop step {
+    initial .pos = prefix_start;
+    initial done = false;
+    while !done && pos > 0 && step < prefix_start;
+    b = source.byte_at(pos - 1) else #outOfBounds -> 0;
+    if b == ASCII_SPACE || b == ASCII_TAB {
+      pos' = pos - 1;
+    } else {
+      done' = true;
+    };
+  };
+  if fin.pos <= 0 { NO_POS } else {
+    b = source.byte_at(fin.pos - 1) else #outOfBounds -> 0;
+    if b == ASCII_DOT { fin.pos - 1 } else { NO_POS }
+  }
+}
+
 /// Computes deterministic ranking priority for a completion candidate: type-matched items always rank before
 /// non-matching items, then closer lexical depth wins.
-completion_sort_priority(
-  type_matches_expected: bool,
-  depth_distance: int,
-) -> int = (if type_matches_expected then 0 else 1000) + depth_distance;
+completion_sort_priority(type_matches_expected: bool, depth_distance: int) -> int = if type_matches_expected {
+  0
+} else { NON_MATCH_PENALTY }
+  + depth_distance;
 
 /// Filters completion candidates to those matching an optional identifier [prefix].
 filter_completions_by_prefix(
@@ -89,8 +178,97 @@ filter_completions_by_prefix(
     while i < items.len;
     out' = match items[i] {
       #outOfBounds -> out,
-      item -> if str_starts_with(item.label, prefix) then out.push(item) else out,
+      item -> if str_starts_with(item.label, prefix) { out.push(item) } else { out },
     };
   };
   st.out
 };
+
+/// Returns `true` iff [a] should rank strictly before [b] by `(sort_priority, label)`.
+local item_ranks_before(a: LspCompletionItem, b: LspCompletionItem) -> bool = if a.sort_priority
+  != b.sort_priority { a.sort_priority < b.sort_priority } else { a.label < b.label };
+
+/// Deduplicates completion candidates by `label` (keeping best `sort_priority`) and sorts deterministically.
+dedup_and_rank_completions(items: [LspCompletionItem]) -> [LspCompletionItem] {
+  dedup = loop i {
+    initial .best: Map(Utf8String, LspCompletionItem) = Map();
+    initial .keys: [Utf8String] = [];
+    while i < items.len;
+    best' = match items[i] {
+      #outOfBounds -> best,
+      it -> match best[it.label] {
+        #notFound -> best.set(it.label, it),
+        prev -> if item_ranks_before(it, prev) { best.set(it.label, it) } else { best },
+      },
+    };
+    keys' = match items[i] {
+      #outOfBounds -> keys,
+      it -> match best[it.label] { #notFound -> keys.push(it.label), _ -> keys },
+    };
+  };
+  collected = loop i {
+    initial .arr: [LspCompletionItem] = [];
+    while i < dedup.keys.len;
+    arr' = match dedup.keys[i] {
+      #outOfBounds -> arr,
+      k -> match dedup.best[k] { #notFound -> arr, it -> arr.push(it) },
+    };
+  };
+  insert_sort_completions(collected.arr)
+}
+
+/// Stable insertion sort over completion items by [item_ranks_before].
+local insert_sort_completions(xs: [LspCompletionItem]) -> [LspCompletionItem] {
+  fin = loop i {
+    initial .sorted: [LspCompletionItem] = [];
+    while i < xs.len;
+    sorted' = match xs[i] { #outOfBounds -> sorted, it -> insert_one_completion(sorted, it) };
+  };
+  fin.sorted
+}
+
+/// Inserts [item] into already-sorted [xs] in deterministic rank order.
+local insert_one_completion(xs: [LspCompletionItem], item: LspCompletionItem) -> [LspCompletionItem] {
+  fin = loop i {
+    initial .out: [LspCompletionItem] = [];
+    initial .placed = false;
+    while i < xs.len;
+    cur_opt = xs[i] else #outOfBounds -> item;
+    if !placed && item_ranks_before(item, cur_opt) {
+      out' = out.push(item).push(cur_opt);
+      placed' = true;
+    } else {
+      out' = out.push(cur_opt);
+    };
+  };
+  if fin.placed { fin.out } else { fin.out.push(item) }
+}
+
+/// Builds deduplicated, type-ranked lexical scope completions matching [prefix] and [expected_type].
+complete_lexical_scope(
+  bindings: [LexicalBindingSpec],
+  prefix: Utf8String,
+  expected_type: Utf8String,
+) -> [LspCompletionItem] {
+  raw = loop i {
+    initial .out: [LspCompletionItem] = [];
+    while i < bindings.len;
+    out' = match bindings[i] {
+      #outOfBounds -> out,
+      b -> if prefix == "" || str_starts_with(b.label, prefix) {
+        matched = expected_type != "" && b.type_tag == expected_type;
+        prio = completion_sort_priority(matched, b.depth_distance);
+        out.push(
+          LspCompletionItem(
+            label: b.label,
+            kind: b.kind,
+            detail: b.detail,
+            type_matches_expected: matched,
+            sort_priority: prio,
+          ),
+        )
+      } else { out },
+    };
+  };
+  dedup_and_rank_completions(raw.out)
+}

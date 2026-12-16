@@ -56,8 +56,8 @@ struct CLibraryArtifactPlan {
   abi_json_src: Utf8String,
 }
 
-/// ASCII bytes for static archive extension checks (`'.'`, `'a'`, `'A'`).
-local ARCHIVE_EXT = { #dot -> 46, #lowerA -> 97, #upperA -> 65 };
+/// ASCII bytes for static archive extension and MRI path validation checks.
+local ARCHIVE_EXT = { #dot -> 46, #lowerA -> 97, #upperA -> 65, #lf -> 10, #cr -> 13, #quote -> 34 };
 
 /// Checks whether [path] requests a static archive (ends with `".a"` or `".A"`).
 is_static_library_path(path: Utf8String) -> bool {
@@ -67,6 +67,17 @@ is_static_library_path(path: Utf8String) -> bool {
     b1 = path.byte_at(n - 1) else #outOfBounds -> 0;
     b0 == ARCHIVE_EXT[#dot] && (b1 == ARCHIVE_EXT[#lowerA] || b1 == ARCHIVE_EXT[#upperA])
   }
+}
+
+/// Validates that [path] is safe for `ar -M` MRI scripts (no `\n`, `\r`, or `"`).
+mri_safe_path(path: Utf8String) -> #ok(Utf8String) | #err(CodegenError) {
+  bad = loop i {
+    initial .hit = false;
+    while i < path.byte_len && !hit;
+    b = path.byte_at(i) else #outOfBounds -> 0;
+    hit' = b == ARCHIVE_EXT[#lf] || b == ARCHIVE_EXT[#cr] || b == ARCHIVE_EXT[#quote];
+  }.hit;
+  if bad { #err(#backend("path contains forbidden MRI script characters")) } else { #ok(path) }
 }
 
 /// Collects the sorted list of publicly exported C symbol names for Sealed Object Boundary auditing.

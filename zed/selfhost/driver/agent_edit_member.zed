@@ -21,18 +21,128 @@ import resolve.scope_graph_capture.{would_capture_rename};
 
 import syntax.ast.ids.{ExprId};
 
+/// Module constant/helper `ASCII_TAB`.
+local ASCII_TAB = 9;
+
+/// Module constant/helper `ASCII_LF`.
+local ASCII_LF = 10;
+
+/// Module constant/helper `ASCII_CR`.
+local ASCII_CR = 13;
+
+/// Module constant/helper `ASCII_SPACE`.
+local ASCII_SPACE = 32;
+
+/// Module constant/helper `ASCII_ZERO`.
+local ASCII_ZERO = 48;
+
+/// Module constant/helper `ASCII_NINE`.
+local ASCII_NINE = 57;
+
+/// Module constant/helper `ASCII_UPPER_A`.
+local ASCII_UPPER_A = 65;
+
+/// Module constant/helper `ASCII_UPPER_Z`.
+local ASCII_UPPER_Z = 90;
+
+/// Module constant/helper `ASCII_UNDERSCORE`.
+local ASCII_UNDERSCORE = 95;
+
+/// Module constant/helper `ASCII_LOWER_A`.
+local ASCII_LOWER_A = 97;
+
+/// Module constant/helper `ASCII_LOWER_Z`.
+local ASCII_LOWER_Z = 122;
+
+/// Module constant/helper `NO_POS`.
+local NO_POS = -1;
+
+/// Byte range `(start, end)` of a leading identifier token.
+struct IdentByteSpan { start: int, end: int }
+
+/// Struct-field or pattern-field site candidate for labeled rename editing.
+struct LabeledFieldSite { span_start: int, span_end: int, field_name: Utf8String, is_shorthand: bool }
+
+/// Returns `true` iff ASCII byte [b] is valid inside a Zed identifier.
+local is_ident_char(b: int) -> bool = b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z
+  || b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z
+  || b >= ASCII_ZERO && b <= ASCII_NINE
+  || b == ASCII_UNDERSCORE;
+
+/// Finds the leading identifier span inside `source[span_start..span_end]`, or `#none`.
+find_leading_ident_span(source: Utf8String, span_start: int, span_end: int) -> IdentByteSpan | #none {
+  n = source.byte_len;
+  hi = if span_end > n { n } else { span_end };
+  lo = if span_start < 0 { 0 } else { span_start };
+  ws = loop step {
+    initial .pos = lo;
+    initial done = false;
+    while !done && pos < hi && step < hi;
+    b = source.byte_at(pos) else #outOfBounds -> 0;
+    if b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_LF || b == ASCII_CR {
+      pos' = pos + 1;
+    } else {
+      done' = true;
+    };
+  };
+  id_start = ws.pos;
+  id_scan = loop step {
+    initial .pos = id_start;
+    initial done = false;
+    while !done && pos < hi && step < hi;
+    b = source.byte_at(pos) else #outOfBounds -> 0;
+    if is_ident_char(b) {
+      pos' = pos + 1;
+    } else {
+      done' = true;
+    };
+  };
+  if id_scan.pos > id_start { IdentByteSpan(start: id_start, end: id_scan.pos) } else { #none }
+}
+
+/// Plans one labeled field rename edit for [site] when its field matches [old_name].
+///
+/// Shorthand fields (`x:`) rewrite to `new_name: old_name` to preserve local binding semantics.
+plan_labeled_field_edit(
+  source: Utf8String,
+  site: LabeledFieldSite,
+  old_name: Utf8String,
+  new_name: Utf8String,
+) -> ByteEdit | #none = if site.field_name != old_name { #none } else {
+  match find_leading_ident_span(source, site.span_start, site.span_end) {
+    #none -> #none,
+    sp -> {
+      found = source.slice(sp.start, sp.end);
+      if found != old_name { #none } else {
+        repl = if site.is_shorthand { new_name ++ ": " ++ old_name } else { new_name };
+        ByteEdit(start: sp.start, end: sp.end, replacement: repl)
+      }
+    },
+  }
+};
+
+/// Collects labeled struct-literal or struct-pattern field edits for all matching [sites].
+collect_struct_field_syntax_edits(
+  source: Utf8String,
+  sites: [LabeledFieldSite],
+  old_name: Utf8String,
+  new_name: Utf8String,
+) -> [ByteEdit] {
+  fin = loop i {
+    initial .edits: [ByteEdit] = [];
+    while i < sites.len;
+    edits' = match sites[i] {
+      #outOfBounds -> edits,
+      site -> match plan_labeled_field_edit(source, site, old_name, new_name) {
+        #none -> edits,
+        ed -> edits.push(ed),
+      },
+    };
+  };
+  fin.edits
+}
+
 /// Checks whether a definition matches a structured `Struct.field` or `Type.method` selector.
-///
-/// Mirrors `agent_edit_member::def_matches_selector`.
-///
-/// ## Params
-/// - [defs]: Unit definition table.
-/// - [interner]: String interner.
-/// - [def_id]: Candidate definition handle.
-/// - [selector]: Dotted or bare selector string (e.g., `"Point.x"`).
-///
-/// ## Returns
-/// `true` when [def_id] matches [selector].
 def_matches_selector(
   defs: [DefInfo],
   interner: StringInterner,
@@ -47,20 +157,7 @@ def_matches_selector(
 };
 
 /// Collects byte-range rename edits for every member-projection or method-call expression targeting
-/// `target_struct` / [target_member] using [table].
-///
-/// Mirrors `agent_edit_member::collect_member_rename_edits`.
-///
-/// ## Params
-/// - [expr_ids]: Candidate expression handles in source order.
-/// - [expr_ends]: Ending byte offset of each expression's member identifier.
-/// - [table]: Post-check `MemberResTable`.
-/// - [target_member]: Original member symbol being renamed.
-/// - [old_len]: Byte length of the old member name.
-/// - [new_name]: Replacement identifier text.
-///
-/// ## Returns
-/// Array of planned [ByteEdit] replacements.
+/// [target_member] using [table].
 collect_member_rename_edits(
   expr_ids: [ExprId],
   expr_ends: [int],
@@ -72,8 +169,8 @@ collect_member_rename_edits(
   st = loop i {
     initial .edits: [ByteEdit] = [];
     while i < expr_ids.len && i < expr_ends.len;
-    eid = expr_ids[i] else #outOfBounds -> -1;
-    end_off = expr_ends[i] else #outOfBounds -> -1;
+    eid = expr_ids[i] else #outOfBounds -> NO_POS;
+    end_off = expr_ends[i] else #outOfBounds -> NO_POS;
     if eid >= 0 && end_off >= old_len {
       ok = match member_res_table_get(table, eid) {
         #some(#memberStructField(_, _, fname, _, _)) -> fname.raw == target_member.raw,
@@ -90,8 +187,6 @@ collect_member_rename_edits(
 }
 
 /// Runs `O(depth + log R)` Scope Graph capture-avoiding verification before committing a rename.
-///
-/// Mirrors `agent_edit_member::check_scope_graph_capture_avoiding`.
 check_scope_graph_capture_avoiding(
   graph: ScopeGraph,
   defs: [DefInfo],

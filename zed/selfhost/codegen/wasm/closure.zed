@@ -2,11 +2,25 @@
 //!
 //! Mirrors: crates/zed-codegen/src/wasm/closure.rs
 
+import codegen.s3_core.zir_nav.{s3_node_at, s3_node_ins, s3_node_outs, s3_region_at};
+
+import codegen.wasm.simd.{WasmLowerError};
+
+import num.error.{int_dec_str};
+
+import zir.ir.{ZirModule};
+
+/// Tagged word low-nibble tag assigned to heap-allocated closure `$seq` records.
+local WASM_CLOSURE_TAG = 15;
+
 /// Byte size of the linear-memory closure environment header.
 local WASM_CLOSURE_HDR_BYTES = 8;
 
 /// Byte stride per captured `Word` pair in a closure environment.
 local WASM_CAPTURE_STRIDE_BYTES = 16;
+
+/// Number of fixed metadata slots (`table_idx`, `param_count`) preceding captures in a closure `$seq`.
+local WASM_CLOSURE_META_SLOTS = 2;
 
 /// Descriptor for a Wasm32 closure environment and `funcref` table entry (`WasmClosureSpec`).
 ///
@@ -15,6 +29,42 @@ local WASM_CAPTURE_STRIDE_BYTES = 16;
 /// - [captured_words]: Number of 16-byte `Word` captures packed into the environment buffer.
 /// - [arity]: Number of explicit parameters accepted by the closure (excluding env pointer).
 struct WasmClosureSpec { table_slot: int, captured_words: int, arity: int }
+
+/// Metadata for one discovered `NodeKind::Lambda` trampoline entry.
+///
+/// ## Fields
+/// - [table_idx]: 0-based `funcref` table index (`$lam{table_idx}`).
+/// - [body]: Lambda body region id.
+/// - [param_count]: Number of explicit formal parameters (excluding captured environment slots).
+/// - [result_count]: Number of return words produced by the lambda body region.
+struct LambdaEntry { table_idx: int, body: int, param_count: int, result_count: int }
+
+/// Canonical `(arity, nres)` indirect-call signature pair for `(type $sig_{arity}_{nres} ...)`.
+///
+/// ## Fields
+/// - [arity]: Number of explicit arguments (excluding `$env`).
+/// - [nres]: Number of `i64` return values.
+struct ClosureSig { arity: int, nres: int }
+
+/// Module-wide `funcref` table plan collected before lowering functions.
+///
+/// ## Fields
+/// - [lambdas]: Discovered lambda trampolines in deterministic `NodeId` order.
+/// - [by_node]: Map from `NodeId` to `(table_idx, param_count)`.
+/// - [sigs]: Sorted deduplicated indirect-call signatures.
+/// - [has_indirect]: `true` if at least one `ApplyTarget::Indirect` node exists.
+struct ClosureTable {
+  lambdas: [LambdaEntry],
+  by_node: int ->? (int, int),
+  sigs: [ClosureSig],
+  has_indirect: bool,
+}
+
+/// Returns the tagged-word low-nibble tag (`15`) assigned to heap-allocated closure `$seq` records.
+///
+/// ## Returns
+/// Constant `15`.
+wasm_closure_tag() -> int = WASM_CLOSURE_TAG;
 
 /// Computes the byte size of the linear-memory closure environment for [captured_words] captures.
 ///
@@ -37,3 +87,314 @@ wasm_closure_env_bytes(captured_words: int) -> int = if captured_words <= 0 { WA
 wasm_closure_spec_valid(spec: WasmClosureSpec) -> bool = spec.table_slot >= 0
   && spec.captured_words >= 0
   && spec.arity >= 0;
+
+/// Constructs an empty [ClosureTable].
+///
+/// ## Returns
+/// Empty closure table with no lambdas or indirect calls.
+closure_table_empty() -> ClosureTable {
+  empty_lams: [LambdaEntry] = [];
+  empty_map: int ->? (int, int) = {};
+  empty_sigs: [ClosureSig] = [];
+  ClosureTable(lambdas: empty_lams, by_node: empty_map, sigs: empty_sigs, has_indirect: false)
+}
+
+/// Inserts [sig] into sorted deduplicated [sigs] in lexicographic `(arity, nres)` order.
+local insert_sig_sorted(sigs: [ClosureSig], sig: ClosureSig) -> [ClosureSig] {
+  res = loop i {
+    initial .out: [ClosureSig] = [];
+    initial .done: bool = false;
+    while i < sigs.len;
+    cur = sigs[i] else #outOfBounds -> sig;
+    lt = cur.arity < sig.arity || cur.arity == sig.arity && cur.nres < sig.nres;
+    eq = cur.arity == sig.arity && cur.nres == sig.nres;
+    if done {
+      out' = out.push(cur);
+    } else if lt {
+      out' = out.push(cur);
+    } else if eq {
+      out' = out.push(cur);
+      done' = true;
+    } else {
+      out' = out.push(sig).push(cur);
+      done' = true;
+    };
+  };
+  if res.done { res.out } else { res.out.push(sig) }
+}
+
+/// Scans [zir] in deterministic `NodeId` order to collect all lambdas and indirect-call signatures.
+///
+/// ## Params
+/// - [zir]: Validated ZIR module.
+///
+/// ## Returns
+/// `#ok(ClosureTable)` or `#err(WasmLowerError)` on malformed lambda or indirect-apply nodes.
+closure_table_collect(zir: ZirModule) -> #ok(ClosureTable) | #err(WasmLowerError) {
+  init_tbl = closure_table_empty();
+  scan = loop i {
+    initial .tbl: ClosureTable = init_tbl;
+    initial .err: #none | #some(WasmLowerError) = #none;
+    while i < zir.nodes.len && match err { #none -> true, #some(_) -> false };
+    nd = s3_node_at(zir, i);
+    (nt, ne): (ClosureTable, #none | #some(WasmLowerError)) = match nd.kind {
+      #lambda(body, _, param_count) -> {
+        cap_count = s3_node_ins(zir, i).len;
+        if body < 0 || body >= zir.regions.len { (tbl, #some(#invalid("invalid lambda body region"))) } else {
+          reg = s3_region_at(zir, body);
+          if reg.params.len != param_count + cap_count {
+            (tbl, #some(#invalid("lambda region param count mismatch")))
+          } else {
+            tidx = tbl.lambdas.len;
+            nres = reg.results.len;
+            entry = LambdaEntry(table_idx: tidx, body:, param_count:, result_count: nres);
+            (
+              ClosureTable(
+                lambdas: tbl.lambdas.push(entry),
+                by_node: tbl.by_node.set(i, (tidx, param_count)),
+                sigs: insert_sig_sorted(tbl.sigs, ClosureSig(arity: param_count, nres:)),
+                has_indirect: tbl.has_indirect,
+              ),
+              err,
+            )
+          }
+        }
+      },
+      #apply(#indirect) -> {
+        ins = s3_node_ins(zir, i);
+        if ins.len == 0 { (tbl, #some(#invalid("indirect apply missing callee"))) } else {
+          outs = s3_node_outs(zir, i);
+          (
+            ClosureTable(
+              lambdas: tbl.lambdas,
+              by_node: tbl.by_node,
+              sigs: insert_sig_sorted(tbl.sigs, ClosureSig(arity: ins.len - 1, nres: outs.len)),
+              has_indirect: true,
+            ),
+            err,
+          )
+        }
+      },
+      _ -> (tbl, err),
+    };
+    tbl' = nt;
+    err' = ne;
+  };
+  match scan.err { #some(e) -> #err(e), #none -> #ok(scan.tbl) }
+}
+
+/// Emits `(type $sig_{arity}_{nres} ...)` WAT definitions for all indirect-call signatures in [tbl].
+///
+/// ## Params
+/// - [tbl]: Collected [ClosureTable].
+///
+/// ## Returns
+/// Concatenated WAT `(type ...)` lines.
+closure_table_emit_types(tbl: ClosureTable) -> Utf8String {
+  res = loop i {
+    initial .out: Utf8String = "";
+    while i < tbl.sigs.len;
+    sig = tbl.sigs[i] else #outOfBounds -> ClosureSig(arity: 0, nres: 0);
+    hdr = "(type $sig_" ++ int_dec_str(sig.arity) ++ "_" ++ int_dec_str(sig.nres) ++ " (func (param i64)";
+    params = loop j {
+      initial .s: Utf8String = hdr;
+      while j < sig.arity;
+      s' = s ++ " (param i64)";
+    };
+    rets = loop k {
+      initial .s: Utf8String = params.s;
+      while k < sig.nres;
+      s' = s ++ " (result i64)";
+    };
+    out' = out ++ rets.s ++ "))\n";
+  };
+  res.out
+}
+
+/// Emits `(table ... funcref)` and active `(elem ...)` WAT declarations when closures or indirect calls exist
+/// in [tbl].
+///
+/// ## Params
+/// - [tbl]: Collected [ClosureTable].
+///
+/// ## Returns
+/// WAT table/elem declarations, or `""` when unused.
+closure_table_emit_table(tbl: ClosureTable) -> Utf8String {
+  if tbl.lambdas.len == 0 && !tbl.has_indirect { "" } else {
+    hdr = "(table " ++ int_dec_str(tbl.lambdas.len) ++ " funcref)\n";
+    if tbl.lambdas.len == 0 { hdr } else {
+      elems = loop i {
+        initial .s: Utf8String = hdr ++ "(elem (i32.const 0)";
+        while i < tbl.lambdas.len;
+        entry = tbl.lambdas[i]
+          else #outOfBounds -> LambdaEntry(table_idx: 0, body: 0, param_count: 0, result_count: 0);
+        s' = s ++ " $lam" ++ int_dec_str(entry.table_idx);
+      };
+      elems.s ++ ")\n"
+    }
+  }
+}
+
+/// Looks up `(table_idx, param_count)` for lambda node [node_id] in [tbl].
+///
+/// ## Params
+/// - [tbl]: Collected [ClosureTable].
+/// - [node_id]: Lambda `NodeId`.
+///
+/// ## Returns
+/// `#ok((table_idx, param_count))` or `#err(#invalid("missing lambda table entry"))`.
+closure_table_lookup(tbl: ClosureTable, node_id: int) -> #ok((int, int)) | #err(WasmLowerError) {
+  match tbl.by_node.get(node_id) {
+    #notFound -> #err(#invalid("missing lambda table entry")),
+    pair -> #ok(pair),
+  }
+}
+
+/// Emits the WAT header and captured-environment unpack preamble for lambda trampoline [entry].
+///
+/// ## Params
+/// - [zir]: Validated ZIR module.
+/// - [entry]: Lambda table entry to emit.
+///
+/// ## Returns
+/// `#ok((header_wat, unpack_wat))` or `#err(WasmLowerError)`.
+emit_lambda_header_wat(zir: ZirModule, entry: LambdaEntry) -> #ok((Utf8String, Utf8String))
+  | #err(WasmLowerError) {
+  if entry.body < 0 || entry.body >= zir.regions.len { #err(#invalid("invalid lambda body region")) } else {
+    reg = s3_region_at(zir, entry.body);
+    pc = entry.param_count;
+    if pc < 0 || pc > reg.params.len { #err(#invalid("lambda param count exceeds region params")) } else {
+      base = "(func $lam"
+        ++ int_dec_str(entry.table_idx)
+        ++ " (type $sig_"
+        ++ int_dec_str(pc)
+        ++ "_"
+        ++ int_dec_str(entry.result_count)
+        ++ ") (param $env i64)";
+      p_res = loop i {
+        initial .s: Utf8String = base;
+        while i < pc;
+        pid = reg.params[i] else #outOfBounds -> 0;
+        s' = s ++ " (param $v" ++ int_dec_str(pid) ++ " i64)";
+      };
+      r_res = loop i {
+        initial .s: Utf8String = p_res.s;
+        while i < reg.results.len;
+        s' = s ++ " (result i64)";
+      };
+      cap_res = loop i {
+        initial .hdr: Utf8String = r_res.s;
+        initial .code: Utf8String = "";
+        while i < reg.params.len - pc;
+        cid = reg.params[pc + i] else #outOfBounds -> 0;
+        slot_idx = WASM_CLOSURE_META_SLOTS + i;
+        hdr' = hdr ++ " (local $v" ++ int_dec_str(cid) ++ " i64)";
+        code' = code
+          ++ "local.get $env i32.const "
+          ++ int_dec_str(slot_idx)
+          ++ " call $slot i64.load local.set $v"
+          ++ int_dec_str(cid)
+          ++ "\n";
+      };
+      #ok((cap_res.hdr, cap_res.code))
+    }
+  }
+}
+
+/// Lowers `NodeKind::Lambda` by emitting WAT that allocates a tag-15 closure `$seq` storing
+/// `[table_idx, param_count, cap_0, ..., cap_{K-1}]`.
+///
+/// ## Params
+/// - [tbl]: Collected [ClosureTable].
+/// - [node_id]: Lambda `NodeId`.
+/// - [cap_ids]: Captured environment `ValueId`s.
+/// - [out_ids]: Output `ValueId`s (must contain at least 1 output).
+///
+/// ## Returns
+/// `#ok(wat_code)` or `#err(WasmLowerError)`.
+emit_lambda_alloc_wat(tbl: ClosureTable, node_id: int, cap_ids: [int], out_ids: [int]) -> #ok(Utf8String)
+  | #err(WasmLowerError) {
+  match closure_table_lookup(tbl, node_id) {
+    #err(e) -> #err(e),
+    #ok(pair) -> if out_ids.len == 0 { #err(#invalid("lambda missing output")) } else {
+      (table_idx, param_count) = pair;
+      out0 = out_ids[0] else #outOfBounds -> 0;
+      total_slots = WASM_CLOSURE_META_SLOTS + cap_ids.len;
+      hdr = "i32.const "
+        ++ int_dec_str(total_slots)
+        ++ " i32.const "
+        ++ int_dec_str(WASM_CLOSURE_HDR_BYTES)
+        ++ " i64.const "
+        ++ int_dec_str(WASM_CLOSURE_TAG)
+        ++ " call $seq\nlocal.set $v"
+        ++ int_dec_str(out0)
+        ++ "\nlocal.get $v"
+        ++ int_dec_str(out0)
+        ++ " i32.const 0 call $slot i64.const "
+        ++ int_dec_str(table_idx)
+        ++ " i64.store\nlocal.get $v"
+        ++ int_dec_str(out0)
+        ++ " i32.const 1 call $slot i64.const "
+        ++ int_dec_str(param_count)
+        ++ " i64.store\n";
+      caps = loop i {
+        initial .code: Utf8String = hdr;
+        while i < cap_ids.len;
+        cap = cap_ids[i] else #outOfBounds -> 0;
+        slot_idx = WASM_CLOSURE_META_SLOTS + i;
+        code' = code
+          ++ "local.get $v"
+          ++ int_dec_str(out0)
+          ++ " i32.const "
+          ++ int_dec_str(slot_idx)
+          ++ " call $slot local.get $v"
+          ++ int_dec_str(cap)
+          ++ " i64.store\n";
+      };
+      #ok(caps.code)
+    },
+  }
+}
+
+/// Lowers `ApplyTarget::Indirect` with fail-closed closure tag and arity verification followed by
+/// `call_indirect (type $sig_{arity}_{nres})`.
+///
+/// ## Params
+/// - [arg_ids]: Input `ValueId`s (`[callee, arg_0, ...]`).
+/// - [out_ids]: Output `ValueId`s.
+///
+/// ## Returns
+/// `#ok(wat_code)` or `#err(WasmLowerError)`.
+emit_indirect_apply_wat(arg_ids: [int], out_ids: [int]) -> #ok(Utf8String) | #err(WasmLowerError) {
+  if arg_ids.len == 0 { #err(#invalid("indirect apply missing callee")) } else {
+    callee = arg_ids[0] else #outOfBounds -> 0;
+    arity = arg_ids.len - 1;
+    nres = out_ids.len;
+    checks = "local.get $v"
+      ++ int_dec_str(callee)
+      ++ "\ncall $tag i32.const "
+      ++ int_dec_str(WASM_CLOSURE_TAG)
+      ++ " i32.ne if unreachable end\nlocal.get $v"
+      ++ int_dec_str(callee)
+      ++ "\ni32.const 1 call $slot i64.load i64.const "
+      ++ int_dec_str(arity)
+      ++ " i64.ne if unreachable end\nlocal.get $v"
+      ++ int_dec_str(callee)
+      ++ "\n";
+    pushed = loop i {
+      initial .code: Utf8String = checks;
+      while i < arity;
+      arg = arg_ids[i + 1] else #outOfBounds -> 0;
+      code' = code ++ "local.get $v" ++ int_dec_str(arg) ++ "\n";
+    };
+    call_wat = pushed.code
+      ++ "local.get $v"
+      ++ int_dec_str(callee)
+      ++ "\ni32.const 0 call $slot i64.load i32.wrap_i64\ncall_indirect (type $sig_"
+      ++ int_dec_str(arity)
+      ++ "_"
+      ++ int_dec_str(nres)
+      ++ ")\n";
+    #ok(call_wat)
+  }
+}

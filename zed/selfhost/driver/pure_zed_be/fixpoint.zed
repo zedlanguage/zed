@@ -1,0 +1,214 @@
+//! Stage-2 == Stage-3 deterministic self-hosting fixpoint attestation and cross-replay gate (`TOOL-02`).
+//!
+//! Mirrors: crates/zed-driver/src/pure_zed_be/fixpoint.rs 1-to-1 (`PortCaps = []`).
+
+import diag.text_util.{diag_int_dec};
+
+import hash.hasher.{hasher_new};
+
+/// File suffix for binary fixpoint attestation sidecars.
+local SIDECAR_SUFFIX = ".fixpoint.blake3";
+
+/// ASCII line-feed byte (`\n`).
+local ASCII_LF = 10;
+
+/// ASCII equals byte (`=`).
+local ASCII_EQ = 61;
+
+/// ASCII digit `'0'` byte.
+local ASCII_ZERO = 48;
+
+/// ASCII digit `'9'` byte.
+local ASCII_NINE = 57;
+
+/// Decimal radix base (`10`).
+local DEC_BASE = 10;
+
+/// Sentinel index for not-found byte positions.
+local NO_POS = -1;
+
+/// Cryptographic attestation comparing Stage-2 and Stage-3 self-hosted binaries.
+struct BootstrapFixpointAttestation {
+  stage2_blake3: Utf8String,
+  stage3_blake3: Utf8String,
+  stage2_bytes: int,
+  stage3_bytes: int,
+  fixpoint_matched: bool,
+}
+
+/// Parsed fields extracted from a `.fixpoint.blake3` attestation sidecar file.
+struct ParsedFixpointSidecar {
+  stage2_blake3: Utf8String,
+  stage3_blake3: Utf8String,
+  stage2_bytes: int,
+  stage3_bytes: int,
+  verified: bool,
+}
+
+/// Computes the 64-character lowercase hex BLAKE3 digest of a UTF-8 byte sequence [payload].
+blake3_hex_payload(payload: Utf8String) -> Utf8String = hasher_new(#cert).write_str(payload).finish.to_hex;
+
+/// Attests byte-for-byte Stage-2 == Stage-3 identity over two non-empty serialized images.
+attest_stage2_stage3_payloads(
+  stage2_payload: Utf8String,
+  stage3_payload: Utf8String,
+) -> BootstrapFixpointAttestation {
+  s2_len = stage2_payload.byte_len;
+  s3_len = stage3_payload.byte_len;
+  s2_h = blake3_hex_payload(stage2_payload);
+  s3_h = blake3_hex_payload(stage3_payload);
+  matched = s2_len > 0 && s2_len == s3_len && s2_h == s3_h;
+  BootstrapFixpointAttestation(
+    stage2_blake3: s2_h,
+    stage3_blake3: s3_h,
+    stage2_bytes: s2_len,
+    stage3_bytes: s3_len,
+    fixpoint_matched: matched,
+  )
+}
+
+/// Returns the canonical sidecar path for a Stage-2 binary path [stage2_path].
+fixpoint_sidecar_path(stage2_path: Utf8String) -> Utf8String = stage2_path ++ SIDECAR_SUFFIX;
+
+/// Formats the canonical deterministic fixpoint attestation sidecar body.
+fixpoint_sidecar_text(att: BootstrapFixpointAttestation) -> Utf8String = "stage2_blake3="
+  ++ att.stage2_blake3
+  ++ "\nstage3_blake3="
+  ++ att.stage3_blake3
+  ++ "\nstage2_bytes="
+  ++ diag_int_dec(att.stage2_bytes)
+  ++ "\nstage3_bytes="
+  ++ diag_int_dec(att.stage3_bytes)
+  ++ "\nfixpoint="
+  ++ if att.fixpoint_matched { "verified" } else { "mismatch" }
+  ++ "\n";
+
+/// Parses a non-negative decimal integer from [s], returning `-1` on invalid input.
+local parse_nat_strict(s: Utf8String) -> int {
+  n = s.byte_len;
+  if n == 0 { NO_POS } else {
+    fin = loop i {
+      initial .acc = 0;
+      initial .ok = true;
+      while ok && i < n;
+      b = s.byte_at(i) else #outOfBounds -> 0;
+      if b >= ASCII_ZERO && b <= ASCII_NINE {
+        acc' = acc * DEC_BASE + (b - ASCII_ZERO);
+      } else {
+        ok' = false;
+      };
+    };
+    if fin.ok { fin.acc } else { NO_POS }
+  }
+}
+
+/// Parses a `.fixpoint.blake3` sidecar body into [ParsedFixpointSidecar].
+parse_fixpoint_sidecar(body: Utf8String) -> ParsedFixpointSidecar {
+  n = body.byte_len;
+  fin = loop step {
+    initial pos = 0;
+    initial .s2h = "";
+    initial .s3h = "";
+    initial .s2b = NO_POS;
+    initial .s3b = NO_POS;
+    initial .ver = false;
+    while pos < n && step < n;
+    end_p = find_byte_from(body, pos, ASCII_LF);
+    line_end = if end_p < 0 { n } else { end_p };
+    eq_p = find_byte_in_range(body, pos, line_end, ASCII_EQ);
+    if eq_p > pos {
+      k = body.slice(pos, eq_p);
+      v = body.slice(eq_p + 1, line_end);
+      if k == "stage2_blake3" {
+        s2h' = v;
+      } else if k == "stage3_blake3" {
+        s3h' = v;
+      } else if k == "stage2_bytes" {
+        s2b' = parse_nat_strict(v);
+      } else if k == "stage3_bytes" {
+        s3b' = parse_nat_strict(v);
+      } else if k == "fixpoint" {
+        ver' = v == "verified";
+      };
+    };
+    pos' = line_end + 1;
+  };
+  ParsedFixpointSidecar(
+    stage2_blake3: fin.s2h,
+    stage3_blake3: fin.s3h,
+    stage2_bytes: fin.s2b,
+    stage3_bytes: fin.s3b,
+    verified: fin.ver,
+  )
+}
+
+/// Finds the first occurrence of [target] byte at or after [start], or `-1`.
+local find_byte_from(s: Utf8String, start: int, target: int) -> int {
+  n = s.byte_len;
+  fin = loop step {
+    initial pos = start;
+    initial .found = NO_POS;
+    while found < 0 && pos < n && step < n;
+    b = s.byte_at(pos) else #outOfBounds -> 0;
+    if b == target {
+      found' = pos;
+    };
+    pos' = pos + 1;
+  };
+  fin.found
+}
+
+/// Finds the first occurrence of [target] byte inside `[start, end_excl)`, or `-1`.
+local find_byte_in_range(s: Utf8String, start: int, end_excl: int, target: int) -> int {
+  fin = loop step {
+    initial pos = start;
+    initial .found = NO_POS;
+    while found < 0 && pos < end_excl && step < end_excl;
+    b = s.byte_at(pos) else #outOfBounds -> 0;
+    if b == target {
+      found' = pos;
+    };
+    pos' = pos + 1;
+  };
+  fin.found
+}
+
+/// Verifies a parsed sidecar [sc] against an actual Stage-2 binary digest [actual_hash] and [actual_len].
+verify_fixpoint_sidecar(
+  sc: ParsedFixpointSidecar,
+  actual_hash: Utf8String,
+  actual_len: int,
+) -> bool = sc.verified
+  && actual_len > 0
+  && sc.stage2_bytes == actual_len
+  && sc.stage3_bytes == actual_len
+  && sc.stage2_blake3 == sc.stage3_blake3
+  && sc.stage2_blake3 == actual_hash;
+
+/// Returns `true` iff [field] is a dynamic host-input field ineligible for offline cross-replay.
+is_dynamic_cross_input_field(field: Utf8String) -> bool = field == "args"
+  || field == "stdin"
+  || field == "env"
+  || field == "fs"
+  || field == "net"
+  || field == "clock"
+  || field == "random"
+  || field == "proc";
+
+/// Checks whether a list of accessed `MainArgs` [fields] is eligible for deterministic offline cross-replay.
+ensure_cross_replay_eligible(fields: [Utf8String]) -> #ok | #err(Utf8String) {
+  fin = loop i {
+    initial .bad = "";
+    while bad == "" && i < fields.len;
+    bad' = match fields[i] {
+      #outOfBounds -> bad,
+      f -> if is_dynamic_cross_input_field(f) { f } else { bad },
+    };
+  };
+  if fin.bad == "" { #ok } else { #err("cross-replay blocked by dynamic input field: " ++ fin.bad) }
+}
+
+/// Alias for [fixpoint_sidecar_text] used by legacy top-level fixpoint wrappers.
+format_fixpoint_attestation_sidecar(att: BootstrapFixpointAttestation) -> Utf8String = fixpoint_sidecar_text(
+  att,
+);

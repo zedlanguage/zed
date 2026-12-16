@@ -1,0 +1,466 @@
+//! Mach-O 64, Mach-O Fat, and PE/COFF binary static constructor/destructor scanners.
+//!
+//! Mirrors: crates/zed-codegen/src/ffi_call/ctor_audit_formats.rs
+
+/// Classification of a detected load-time constructor or destructor hook.
+type CtorHookKind = #elfInitArray
+  | #elfFiniArray
+  | #machoModInit
+  | #machoModTerm
+  | #peCrtInit
+  | #peTlsCallback
+  | #elfSection
+  | #elfDynamicTag
+  | #machoSection
+  | #machoRoutines
+  | #peCoffSection
+  | #peTlsDirectory;
+
+/// A single static constructor or destructor finding discovered in a native binary.
+struct CtorFinding {
+  member: Utf8String,
+  has_member: bool,
+  kind: CtorHookKind,
+  detail: Utf8String,
+  size_or_value: int,
+}
+
+/// Fail-closed audit error variants matching `FfiCallError::StaticCtor*`.
+type CtorAuditError = #auditError(Utf8String) | #ctorViolation(Utf8String, Utf8String);
+
+/// Byte-level binary layout constants for Mach-O 64, Fat, and PE/COFF scanning.
+local FMT_CONST = {
+  #byteMod -> 256,
+  #shift8 -> 256,
+  #shift16 -> 65536,
+  #shift24 -> 16777216,
+  #shift32 -> 4294967296,
+  #machoHdr -> 32,
+  #lcHdr -> 8,
+  #lcSeg64 -> 25,
+  #lcSeg64Min -> 72,
+  #lcRoutines64 -> 27,
+  #lcRoutinesMin -> 16,
+  #sect64Size -> 80,
+  #fatHdr -> 8,
+  #fatStride32 -> 20,
+  #fatStride64 -> 32,
+  #peMinDos -> 64,
+  #coffHdr -> 20,
+  #coffSymSize -> 18,
+  #peSecSize -> 40,
+  #pe32Magic -> 267,
+  #pe32PlusMagic -> 523,
+  #pe32CntRel -> 92,
+  #pe32DdStart -> 96,
+  #pe64CntRel -> 108,
+  #pe64DdStart -> 112,
+  #peTlsEntryIdx -> 9,
+  #peDdStride -> 8,
+  #peDdMinTail -> 80,
+  #machX64 -> 34404,
+  #machArm64 -> 43620,
+  #machX86 -> 332,
+  #asciiSlash -> 47,
+  #asciiZero -> 48,
+  #asciiNine -> 57,
+  #asciiM -> 77,
+  #asciiZ -> 90,
+  #asciiP -> 80,
+  #asciiE -> 69,
+  #machoLe0 -> 207,
+  #machoLe1 -> 250,
+  #machoLe2 -> 237,
+  #machoLe3 -> 254,
+  #fatBe0 -> 202,
+  #fatBe1 -> 254,
+  #fatBe2 -> 186,
+  #fatBe3 -> 190,
+  #fatBe64_3 -> 191,
+};
+
+/// Reads an unsigned byte at [off] normalized to `0..255`.
+byte_u8(bytes: [int], off: int) -> int {
+  raw = bytes[off] else #outOfBounds -> 0;
+  r = raw mod FMT_CONST[#byteMod];
+  if r < 0 then r + FMT_CONST[#byteMod] else r
+}
+
+/// Reads a 16-bit unsigned integer at [off] in little-endian (`le = true`) or big-endian order.
+u16_at(bytes: [int], off: int, le: bool) -> int {
+  b0 = byte_u8(bytes, off);
+  b1 = byte_u8(bytes, off + 1);
+  if le then b0 + b1 * FMT_CONST[#shift8] else b1 + b0 * FMT_CONST[#shift8]
+}
+
+/// Reads a 32-bit unsigned integer at [off] in little-endian (`le = true`) or big-endian order.
+u32_at(bytes: [int], off: int, le: bool) -> int {
+  b0 = byte_u8(bytes, off);
+  b1 = byte_u8(bytes, off + 1);
+  b2 = byte_u8(bytes, off + 2);
+  b3 = byte_u8(bytes, off + 3);
+  if le { b0 + b1 * FMT_CONST[#shift8] + b2 * FMT_CONST[#shift16] + b3 * FMT_CONST[#shift24] } else {
+    b3 + b2 * FMT_CONST[#shift8] + b1 * FMT_CONST[#shift16] + b0 * FMT_CONST[#shift24]
+  }
+}
+
+/// Reads a 64-bit unsigned integer at [off] in little-endian (`le = true`) or big-endian order.
+u64_at(bytes: [int], off: int, le: bool) -> int {
+  lo = u32_at(bytes, off, le);
+  hi = u32_at(bytes, off + 4, le);
+  if le then lo + hi * FMT_CONST[#shift32] else hi + lo * FMT_CONST[#shift32]
+}
+
+/// Decodes a NUL-terminated ASCII/UTF-8 string from [bytes] starting at [off] up to [limit]. Printable ASCII
+/// lookup table (`32..=126`) for zero-allocation byte decoding.
+local ASCII_PRINT = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  ++ "[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
+/// Decodes a NUL-terminated ASCII string from [bytes] in `[off, limit)`.
+read_cstr_range(bytes: [int], off: int, limit: int) -> Utf8String {
+  end = if limit < bytes.len then limit else bytes.len;
+  if off < 0 || off >= end { "" } else {
+    loop i {
+      initial .acc = "";
+      initial .done = false;
+      while !done && off + i < end;
+      b = byte_u8(bytes, off + i);
+      done' = b == 0;
+      ch = if b >= 32 && b <= 126 then ASCII_PRINT.slice(b - 32, b - 31) else "";
+      acc' = if b == 0 then acc else acc ++ ch;
+    }.acc
+  }
+}
+
+/// Returns `true` when [s] starts with [prefix].
+str_has_prefix(s: Utf8String, prefix: Utf8String) -> bool {
+  plen = prefix.byte_len;
+  if s.byte_len < plen { false } else {
+    loop i {
+      initial .ok = true;
+      while i < plen && ok;
+      a = s.byte_at(i) else #outOfBounds -> -1;
+      b = prefix.byte_at(i) else #outOfBounds -> -2;
+      ok' = a == b;
+    }.ok
+  }
+}
+
+/// Parses an unsigned decimal integer from [s], returning `-1` on invalid characters.
+parse_uint_decimal(s: Utf8String) -> int {
+  if s.byte_len == 0 { -1 } else {
+    res = loop i {
+      initial .val = 0;
+      initial .ok = true;
+      while i < s.byte_len && ok;
+      b = s.byte_at(i) else #outOfBounds -> 0;
+      is_dig = b >= FMT_CONST[#asciiZero] && b <= FMT_CONST[#asciiNine];
+      ok' = is_dig;
+      val' = if is_dig then val * 10 + (b - FMT_CONST[#asciiZero]) else val;
+    };
+    if res.ok then res.val else -1
+  }
+}
+
+/// Extracts a sub-slice `[start, start + len)` from [bytes].
+sub_bytes(bytes: [int], start: int, len: int) -> [int] {
+  loop i {
+    initial .acc: [int] = [];
+    while i < len && start + i < bytes.len;
+    acc' = acc.push(byte_u8(bytes, start + i));
+  }.acc
+}
+
+/// Checks whether a Mach-O section type or `(seg, sect)` pair denotes a load-time constructor/destructor.
+local is_macho_init_section(seg: Utf8String, sect: Utf8String, stype: int) -> bool {
+  is_type = stype == 9 || stype == 10 || stype == 21 || stype == 22 || stype == 23;
+  is_seg = seg == "__DATA" || seg == "__DATA_CONST" || seg == "__DATA_DIRTY";
+  is_name = sect == "__mod_init_func" || sect == "__mod_term_func";
+  is_type || is_seg && is_name
+}
+
+/// Scans a single Mach-O 64 `LC_SEGMENT_64` load command for constructor/destructor sections.
+local scan_macho64_segment(
+  bytes: [int],
+  lc_off: int,
+  lc_end: int,
+  le: bool,
+  member: Utf8String,
+  has_member: bool,
+  out: [CtorFinding],
+) -> #ok([CtorFinding]) | #err(CtorAuditError) {
+  nsects = u32_at(bytes, lc_off + 64, le);
+  res = loop idx {
+    initial .acc = out;
+    initial .s_off = lc_off + FMT_CONST[#lcSeg64Min];
+    initial .err = "";
+    while idx < nsects && err == "";
+    ok_b = s_off + FMT_CONST[#sect64Size] <= lc_end;
+    err' = if !ok_b then "truncated Mach-O 64 section_64" else "";
+    sect = if ok_b then read_cstr_range(bytes, s_off, s_off + 16) else "";
+    seg = if ok_b then read_cstr_range(bytes, s_off + 16, s_off + 32) else "";
+    size = if ok_b then u64_at(bytes, s_off + 40, le) else 0;
+    stype = if ok_b then u32_at(bytes, s_off + 64, le) mod FMT_CONST[#byteMod] else 0;
+    acc' = if ok_b && size > 0 && is_macho_init_section(seg, sect, stype) {
+      acc.push(
+        CtorFinding(
+          member:,
+          has_member:,
+          kind: #machoSection,
+          detail: seg ++ "," ++ sect,
+          size_or_value: size,
+        ),
+      )
+    } else { acc };
+    s_off' = s_off + FMT_CONST[#sect64Size];
+  };
+  if res.err != "" then #err(#auditError(res.err)) else #ok(res.acc)
+}
+
+/// Scans a Mach-O 64 binary buffer for `__mod_init_func`, `__mod_term_func`, and `LC_ROUTINES_64`.
+scan_macho64(bytes: [int], member: Utf8String, has_member: bool, out: [CtorFinding]) -> #ok([CtorFinding])
+  | #err(CtorAuditError) {
+  if bytes.len < FMT_CONST[#machoHdr] { #err(#auditError("truncated Mach-O 64 header")) } else {
+    b0 = byte_u8(bytes, 0);
+    b1 = byte_u8(bytes, 1);
+    b2 = byte_u8(bytes, 2);
+    b3 = byte_u8(bytes, 3);
+    is_le = b0 == FMT_CONST[#machoLe0]
+      && b1 == FMT_CONST[#machoLe1]
+      && b2 == FMT_CONST[#machoLe2]
+      && b3 == FMT_CONST[#machoLe3];
+    is_be = b0 == FMT_CONST[#machoLe3]
+      && b1 == FMT_CONST[#machoLe2]
+      && b2 == FMT_CONST[#machoLe1]
+      && b3 == FMT_CONST[#machoLe0];
+    if !is_le && !is_be { #err(#auditError("invalid Mach-O 64 magic")) } else {
+      ncmds = u32_at(bytes, 16, is_le);
+      res = loop i {
+        initial .off = FMT_CONST[#machoHdr];
+        initial .acc = out;
+        initial .err = "";
+        while i < ncmds && err == "";
+        ok_hdr = off + FMT_CONST[#lcHdr] <= bytes.len;
+        cmd = if ok_hdr then u32_at(bytes, off, is_le) else 0;
+        cmdsize = if ok_hdr then u32_at(bytes, off + 4, is_le) else 0;
+        ok_sz = ok_hdr && cmdsize >= FMT_CONST[#lcHdr] && off + cmdsize <= bytes.len;
+        step: #ok([CtorFinding]) | #err(CtorAuditError) = if !ok_hdr {
+          #err(#auditError("truncated Mach-O 64 load command"))
+        } else if !ok_sz { #err(#auditError("invalid Mach-O 64 load command size")) } else if cmd
+          == FMT_CONST[#lcSeg64]
+          && cmdsize >= FMT_CONST[#lcSeg64Min] {
+          scan_macho64_segment(bytes, off, off + cmdsize, is_le, member, has_member, acc)
+        } else if cmd == FMT_CONST[#lcRoutines64] && cmdsize >= FMT_CONST[#lcRoutinesMin] {
+          init_addr = u64_at(bytes, off + 8, is_le);
+          if init_addr != 0 {
+            #ok(
+              acc.push(
+                CtorFinding(
+                  member:,
+                  has_member:,
+                  kind: #machoRoutines,
+                  detail: "LC_ROUTINES_64",
+                  size_or_value: init_addr,
+                ),
+              ),
+            )
+          } else { #ok(acc) }
+        } else { #ok(acc) };
+        acc' = match step { #ok(next_acc) -> next_acc, #err(_) -> acc };
+        err' = match step { #ok(_) -> "", #err(#auditError(m)) -> m, #err(#ctorViolation(_, m)) -> m };
+        off' = off + cmdsize;
+      };
+      if res.err != "" then #err(#auditError(res.err)) else #ok(res.acc)
+    }
+  }
+}
+
+/// Returns `true` when [bytes] begins with a Mach-O universal (fat) magic header.
+is_macho_fat(bytes: [int]) -> bool {
+  if bytes.len < FMT_CONST[#fatHdr] { false } else {
+    b0 = byte_u8(bytes, 0);
+    b1 = byte_u8(bytes, 1);
+    b2 = byte_u8(bytes, 2);
+    b3 = byte_u8(bytes, 3);
+    be = b0 == FMT_CONST[#fatBe0]
+      && b1 == FMT_CONST[#fatBe1]
+      && b2 == FMT_CONST[#fatBe2]
+      && (b3 == FMT_CONST[#fatBe3] || b3 == FMT_CONST[#fatBe64_3]);
+    le = (b0 == FMT_CONST[#fatBe3] || b0 == FMT_CONST[#fatBe64_3])
+      && b1 == FMT_CONST[#fatBe2]
+      && b2 == FMT_CONST[#fatBe1]
+      && b3 == FMT_CONST[#fatBe0];
+    be || le
+  }
+}
+
+/// Scans all slices of a Mach-O universal (fat) binary for static constructors.
+scan_macho_fat(bytes: [int], member: Utf8String, has_member: bool, out: [CtorFinding]) -> #ok([CtorFinding])
+  | #err(CtorAuditError) {
+  if bytes.len < FMT_CONST[#fatHdr] { #err(#auditError("truncated Mach-O fat header")) } else {
+    b0 = byte_u8(bytes, 0);
+    b3 = byte_u8(bytes, 3);
+    le = b0 == FMT_CONST[#fatBe3] || b0 == FMT_CONST[#fatBe64_3];
+    is64 = b3 == FMT_CONST[#fatBe64_3] || b0 == FMT_CONST[#fatBe64_3];
+    nfat = u32_at(bytes, 4, le);
+    if nfat == 0 { #err(#auditError("empty Mach-O universal binary")) } else {
+      stride = if is64 then FMT_CONST[#fatStride64] else FMT_CONST[#fatStride32];
+      res = loop idx {
+        initial .acc = out;
+        initial .err = "";
+        while idx < nfat && err == "";
+        eoff = FMT_CONST[#fatHdr] + idx * stride;
+        ok_ent = eoff + stride <= bytes.len;
+        soff = if ok_ent { if is64 then u64_at(bytes, eoff + 8, le) else u32_at(bytes, eoff + 8, le) } else {
+          0
+        };
+        ssz = if ok_ent { if is64 then u64_at(bytes, eoff + 16, le) else u32_at(bytes, eoff + 12, le) } else {
+          0
+        };
+        ok_sl = ok_ent && soff >= 0 && ssz >= 0 && soff + ssz <= bytes.len;
+        step: #ok([CtorFinding]) | #err(CtorAuditError) = if !ok_ent {
+          #err(#auditError("truncated Mach-O fat arch entry"))
+        } else if !ok_sl { #err(#auditError("truncated Mach-O fat arch slice")) } else {
+          scan_macho64(sub_bytes(bytes, soff, ssz), member, has_member, acc)
+        };
+        acc' = match step { #ok(next_acc) -> next_acc, #err(_) -> acc };
+        err' = match step { #ok(_) -> "", #err(#auditError(m)) -> m, #err(#ctorViolation(_, m)) -> m };
+      };
+      if res.err != "" then #err(#auditError(res.err)) else #ok(res.acc)
+    }
+  }
+}
+
+/// Returns `true` when [bytes] is a valid PE executable/DLL (`MZ` + `PE\0\0`) or COFF object.
+is_pe_or_coff(bytes: [int]) -> bool {
+  is_pe = if bytes.len >= FMT_CONST[#peMinDos]
+    && byte_u8(bytes, 0) == FMT_CONST[#asciiM]
+    && byte_u8(bytes, 1) == FMT_CONST[#asciiZ] {
+    pe_off = u32_at(bytes, 60, true);
+    pe_off >= 0
+      && pe_off + 4 <= bytes.len
+      && byte_u8(bytes, pe_off) == FMT_CONST[#asciiP]
+      && byte_u8(bytes, pe_off + 1) == FMT_CONST[#asciiE]
+      && byte_u8(bytes, pe_off + 2) == 0
+      && byte_u8(bytes, pe_off + 3) == 0
+  } else { false };
+  is_coff = if bytes.len >= FMT_CONST[#coffHdr] {
+    mach = u16_at(bytes, 0, true);
+    opt_sz = u16_at(bytes, 16, true);
+    (mach == FMT_CONST[#machX64] || mach == FMT_CONST[#machArm64] || mach == FMT_CONST[#machX86])
+      && opt_sz == 0
+  } else { false };
+  is_pe || is_coff
+}
+
+/// Resolves a PE/COFF section name, dereferencing `/<offset>` into the COFF string table.
+local pe_section_name(bytes: [int], sec_off: int, has_strtab: bool, strtab_off: int) -> Utf8String {
+  short = read_cstr_range(bytes, sec_off, sec_off + 8);
+  if has_strtab && short.byte_len > 1 && (short.byte_at(0) else #outOfBounds -> 0) == FMT_CONST[#asciiSlash] {
+    rest = short.slice(1, short.byte_len);
+    rel = parse_uint_decimal(rest);
+    if rel >= 0 && strtab_off + rel < bytes.len { read_cstr_range(bytes, strtab_off + rel, bytes.len) } else {
+      short
+    }
+  } else { short }
+}
+
+/// Checks whether a PE/COFF section name is a CRT initializer, TLS, or `.ctors`/`.dtors` section.
+local is_pe_ctor_section_name(name: Utf8String) -> bool {
+  str_has_prefix(name, ".CRT$XC")
+    || str_has_prefix(name, ".CRT$XI")
+    || str_has_prefix(name, ".CRT$XP")
+    || str_has_prefix(name, ".CRT$XT")
+    || str_has_prefix(name, ".CRT$XL")
+    || name == ".ctors"
+    || str_has_prefix(name, ".ctors.")
+    || name == ".dtors"
+    || str_has_prefix(name, ".dtors.")
+    || name == ".tls"
+    || str_has_prefix(name, ".tls$")
+}
+
+/// Scans the PE optional header TLS data directory (`IMAGE_DIRECTORY_ENTRY_TLS`).
+local scan_pe_tls_dir(
+  bytes: [int],
+  opt_off: int,
+  opt_sz: int,
+  member: Utf8String,
+  has_member: bool,
+  out: [CtorFinding],
+) -> #ok([CtorFinding]) | #err(CtorAuditError) {
+  if opt_sz < 2 { #ok(out) } else if opt_off + opt_sz > bytes.len {
+    #err(#auditError("truncated PE optional header"))
+  } else {
+    magic = u16_at(bytes, opt_off, true);
+    cnt_rel = if magic == FMT_CONST[#pe32Magic] { FMT_CONST[#pe32CntRel] } else if magic
+      == FMT_CONST[#pe32PlusMagic] { FMT_CONST[#pe64CntRel] } else { -1 };
+    dd_start = if magic == FMT_CONST[#pe32Magic] { FMT_CONST[#pe32DdStart] } else if magic
+      == FMT_CONST[#pe32PlusMagic] { FMT_CONST[#pe64DdStart] } else { -1 };
+    if cnt_rel >= 0 && opt_sz >= dd_start + FMT_CONST[#peDdMinTail] {
+      count = u32_at(bytes, opt_off + cnt_rel, true);
+      if count > FMT_CONST[#peTlsEntryIdx] {
+        tls_off = opt_off + dd_start + FMT_CONST[#peTlsEntryIdx] * FMT_CONST[#peDdStride];
+        rva = u32_at(bytes, tls_off, true);
+        sz = u32_at(bytes, tls_off + 4, true);
+        if rva != 0 && sz > 0 {
+          #ok(
+            out.push(
+              CtorFinding(
+                member:,
+                has_member:,
+                kind: #peTlsDirectory,
+                detail: "IMAGE_DIRECTORY_ENTRY_TLS",
+                size_or_value: sz,
+              ),
+            ),
+          )
+        } else { #ok(out) }
+      } else { #ok(out) }
+    } else { #ok(out) }
+  }
+}
+
+/// Scans a PE executable/DLL or COFF object buffer for CRT initializers and TLS callbacks.
+scan_pe_coff(bytes: [int], member: Utf8String, has_member: bool, out: [CtorFinding]) -> #ok([CtorFinding])
+  | #err(CtorAuditError) {
+  is_mz = bytes.len >= FMT_CONST[#peMinDos]
+    && byte_u8(bytes, 0) == FMT_CONST[#asciiM]
+    && byte_u8(bytes, 1) == FMT_CONST[#asciiZ];
+  coff_off = if is_mz then u32_at(bytes, 60, true) + 4 else 0;
+  if coff_off < 0 || coff_off + FMT_CONST[#coffHdr] > bytes.len {
+    #err(#auditError("truncated PE/COFF header"))
+  } else {
+    nsects = u16_at(bytes, coff_off + 2, true);
+    sym_off = u32_at(bytes, coff_off + 8, true);
+    nsyms = u32_at(bytes, coff_off + 12, true);
+    opt_sz = u16_at(bytes, coff_off + 16, true);
+    opt_off = coff_off + FMT_CONST[#coffHdr];
+    match scan_pe_tls_dir(bytes, opt_off, opt_sz, member, has_member, out) {
+      #err(e) -> #err(e),
+      #ok(after_tls) -> {
+        has_strtab = sym_off != 0;
+        strtab_off = sym_off + nsyms * FMT_CONST[#coffSymSize];
+        sec_base = opt_off + opt_sz;
+        res = loop i {
+          initial .acc = after_tls;
+          initial .err = "";
+          while i < nsects && err == "";
+          sec_off = sec_base + i * FMT_CONST[#peSecSize];
+          ok_sec = sec_off + FMT_CONST[#peSecSize] <= bytes.len;
+          err' = if !ok_sec then "truncated PE/COFF section header" else "";
+          name = if ok_sec then pe_section_name(bytes, sec_off, has_strtab, strtab_off) else "";
+          vsz = if ok_sec then u32_at(bytes, sec_off + 8, true) else 0;
+          rsz = if ok_sec then u32_at(bytes, sec_off + 16, true) else 0;
+          eff_sz = if vsz > rsz then vsz else rsz;
+          acc' = if ok_sec && eff_sz > 0 && is_pe_ctor_section_name(name) {
+            acc.push(
+              CtorFinding(member:, has_member:, kind: #peCoffSection, detail: name, size_or_value: eff_sz),
+            )
+          } else { acc };
+        };
+        if res.err != "" then #err(#auditError(res.err)) else #ok(res.acc)
+      },
+    }
+  }
+}

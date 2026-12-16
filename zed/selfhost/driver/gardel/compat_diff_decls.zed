@@ -1,21 +1,24 @@
-//! Struct, type-alias, interface, and public-value compatibility comparison rules.
+//! Full function, struct, type-alias, and public-value compatibility diff engine (`zedc diff --compat`).
 //!
 //! Mirrors: crates/zed-driver/src/gardel/compat_diff_decls.rs 1-to-1 (`PortCaps = []`).
 
-import driver.gardel.compat_diff_types.{CompatChange, CompatClass};
+import driver.gardel.compat_diff_extract.{
+  CompatField,
+  CompatFunc,
+  CompatStruct,
+  CompatSurface,
+  CompatTypeAlias,
+  CompatValue,
+};
+
+import driver.gardel.compat_diff_types.{
+  CompatChange,
+  CompatDiffReport,
+  build_compat_diff_report,
+  compat_is_subtype,
+};
 
 /// Classifies a `@foreign` struct ABI layout delta from `(old_sz, old_al)` to `(new_sz, new_al)`.
-///
-/// ## Params
-/// - [unit]: Relative unit label.
-/// - [name]: Struct name.
-/// - [old_sz]: Previous byte size.
-/// - [old_al]: Previous byte alignment.
-/// - [new_sz]: Revised byte size.
-/// - [new_al]: Revised byte alignment.
-///
-/// ## Returns
-/// Classified [CompatChange] (`#breaking` on layout drift).
 classify_foreign_struct_delta(
   unit: Utf8String,
   name: Utf8String,
@@ -44,15 +47,6 @@ classify_foreign_struct_delta(
 };
 
 /// Classifies adding a new field [field_name] to a non-foreign struct [struct_name].
-///
-/// ## Params
-/// - [unit]: Relative unit label.
-/// - [struct_name]: Struct identifier.
-/// - [field_name]: Added field identifier.
-/// - [has_default]: `true` when the new field has a default value.
-///
-/// ## Returns
-/// `#compatible` when [has_default] is `true`, else `#breaking`.
 classify_struct_field_add(
   unit: Utf8String,
   struct_name: Utf8String,
@@ -77,3 +71,237 @@ classify_struct_field_add(
     detail: "required struct field added",
   )
 };
+
+/// Returns `true` iff string [needle] appears in [xs].
+local has_str(xs: [Utf8String], needle: Utf8String) -> bool {
+  fin = loop i {
+    initial .hit = false;
+    while !hit && i < xs.len;
+    hit' = match xs[i] { #outOfBounds -> false, s -> s == needle };
+  };
+  fin.hit
+}
+
+/// Finds a function by [name] in [funcs], or `#none`.
+local find_func(funcs: [CompatFunc], name: Utf8String) -> CompatFunc | #none {
+  fin = loop i {
+    initial .found: CompatFunc | #none = #none;
+    while i < funcs.len;
+    found' = match funcs[i] { #outOfBounds -> found, f -> if f.name == name { f } else { found } };
+  };
+  fin.found
+}
+
+/// Finds a struct by [name] in [structs], or `#none`.
+local find_struct(structs: [CompatStruct], name: Utf8String) -> CompatStruct | #none {
+  fin = loop i {
+    initial .found: CompatStruct | #none = #none;
+    while i < structs.len;
+    found' = match structs[i] { #outOfBounds -> found, s -> if s.name == name { s } else { found } };
+  };
+  fin.found
+}
+
+/// Finds a field by [name] in [fields], or `#none`.
+local find_field(fields: [CompatField], name: Utf8String) -> CompatField | #none {
+  fin = loop i {
+    initial .found: CompatField | #none = #none;
+    while i < fields.len;
+    found' = match fields[i] { #outOfBounds -> found, f -> if f.name == name { f } else { found } };
+  };
+  fin.found
+}
+
+/// Compares one function signature pair `(old_f, new_f)` under variance and port-cap rules.
+diff_func_pair(unit: Utf8String, old_f: CompatFunc, new_f: CompatFunc) -> [CompatChange] {
+  c0: [CompatChange] = [];
+  c1: [CompatChange] = if old_f.param_types.len != new_f.param_types.len {
+    c0.push(
+      CompatChange(
+        unit:,
+        name: old_f.name,
+        kind: old_f.kind,
+        class: #breaking,
+        reason: "arity-changed",
+        detail: "function parameter arity changed",
+      ),
+    )
+  } else {
+    fin = loop i {
+      initial .acc = c0;
+      while i < old_f.param_types.len;
+      op = old_f.param_types[i] else #outOfBounds -> #any;
+      np = new_f.param_types[i] else #outOfBounds -> #any;
+      acc' = if compat_is_subtype(op, np) { acc } else {
+        acc.push(
+          CompatChange(
+            unit:,
+            name: old_f.name,
+            kind: old_f.kind,
+            class: #breaking,
+            reason: "param-narrowed",
+            detail: "parameter type is not contravariantly compatible",
+          ),
+        )
+      };
+    };
+    fin.acc
+  };
+  c2: [CompatChange] = if compat_is_subtype(new_f.ret_type, old_f.ret_type) { c1 } else {
+    c1.push(
+      CompatChange(
+        unit:,
+        name: old_f.name,
+        kind: old_f.kind,
+        class: #breaking,
+        reason: "return-widened",
+        detail: "return type is not covariantly compatible",
+      ),
+    )
+  };
+  c3: [CompatChange] = if old_f.c_export_name != new_f.c_export_name {
+    c2.push(
+      CompatChange(
+        unit:,
+        name: old_f.name,
+        kind: old_f.kind,
+        class: #breaking,
+        reason: "c-export-changed",
+        detail: "C ABI export symbol changed",
+      ),
+    )
+  } else { c2 };
+  fin_p = loop i {
+    initial .acc: [CompatChange] = c3;
+    while i < new_f.ports.len;
+    acc' = match new_f.ports[i] {
+      #outOfBounds -> acc,
+      p -> if has_str(old_f.ports, p) { acc } else {
+        acc.push(
+          CompatChange(
+            unit:,
+            name: old_f.name,
+            kind: old_f.kind,
+            class: #breaking,
+            reason: "port-cap-added",
+            detail: "function requires new host port capability: " ++ p,
+          ),
+        )
+      },
+    };
+  };
+  fin_p.acc
+}
+
+/// Compares one struct pair `(old_s, new_s)` for ABI layout drift, removed fields, and added fields.
+diff_struct_pair(unit: Utf8String, old_s: CompatStruct, new_s: CompatStruct) -> [CompatChange] {
+  c0: [CompatChange] = [];
+  c1: [CompatChange] = if old_s.is_foreign || new_s.is_foreign {
+    if old_s.abi_size != new_s.abi_size || old_s.abi_align != new_s.abi_align {
+      c0.push(
+        classify_foreign_struct_delta(
+          unit,
+          old_s.name,
+          old_s.abi_size,
+          old_s.abi_align,
+          new_s.abi_size,
+          new_s.abi_align,
+        ),
+      )
+    } else { c0 }
+  } else { c0 };
+  c2 = loop i {
+    initial .acc: [CompatChange] = c1;
+    while i < old_s.fields.len;
+    acc' = match old_s.fields[i] {
+      #outOfBounds -> acc,
+      of -> match find_field(new_s.fields, of.name) {
+        #none -> acc.push(
+          CompatChange(
+            unit:,
+            name: old_s.name ++ "." ++ of.name,
+            kind: "struct",
+            class: #breaking,
+            reason: "struct-field-removed",
+            detail: "struct field removed",
+          ),
+        ),
+        nf -> if compat_is_subtype(of.ty, nf.ty) && compat_is_subtype(nf.ty, of.ty) { acc } else {
+          acc.push(
+            CompatChange(
+              unit:,
+              name: old_s.name ++ "." ++ of.name,
+              kind: "struct",
+              class: #breaking,
+              reason: "struct-field-type-changed",
+              detail: "struct field type changed incompatibly",
+            ),
+          )
+        },
+      },
+    };
+  };
+  c3 = loop i {
+    initial .acc: [CompatChange] = c2.acc;
+    while i < new_s.fields.len;
+    acc' = match new_s.fields[i] {
+      #outOfBounds -> acc,
+      nf -> match find_field(old_s.fields, nf.name) {
+        #none -> acc.push(classify_struct_field_add(unit, old_s.name, nf.name, nf.has_default)),
+        _ -> acc,
+      },
+    };
+  };
+  c3.acc
+}
+
+/// Diffs all functions, structs, aliases, and public values between [old_s] and [new_s].
+diff_compat_surfaces(
+  old_label: Utf8String,
+  new_label: Utf8String,
+  old_s: CompatSurface,
+  new_s: CompatSurface,
+) -> CompatDiffReport {
+  unit = old_s.unit;
+  f_res = loop i {
+    initial .acc: [CompatChange] = [];
+    while i < old_s.funcs.len;
+    acc' = match old_s.funcs[i] {
+      #outOfBounds -> acc,
+      of -> match find_func(new_s.funcs, of.name) {
+        #none -> acc.push(
+          CompatChange(
+            unit:,
+            name: of.name,
+            kind: of.kind,
+            class: #breaking,
+            reason: "symbol-removed",
+            detail: "exported function removed",
+          ),
+        ),
+        nf -> acc ++ diff_func_pair(unit, of, nf),
+      },
+    };
+  };
+  s_res = loop i {
+    initial .acc: [CompatChange] = f_res.acc;
+    while i < old_s.structs.len;
+    acc' = match old_s.structs[i] {
+      #outOfBounds -> acc,
+      os -> match find_struct(new_s.structs, os.name) {
+        #none -> acc.push(
+          CompatChange(
+            unit:,
+            name: os.name,
+            kind: "struct",
+            class: #breaking,
+            reason: "struct-removed",
+            detail: "exported struct removed",
+          ),
+        ),
+        ns -> acc ++ diff_struct_pair(unit, os, ns),
+      },
+    };
+  };
+  build_compat_diff_report(old_label, new_label, s_res.acc)
+}

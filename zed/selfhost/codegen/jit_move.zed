@@ -2,35 +2,195 @@
 //!
 //! Mirrors: crates/zed-codegen/src/jit_move.rs
 
+import codegen.s1_core.clif_ir.{CodegenError};
+
+import rt.heap.{heap_dec_rc, heap_header, heap_inc_rc};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.heap_tags.{obj_tag_closure};
+
+import rt.owned_core.{OwnedWord, heap_owns_word, heap_release_owned, heap_wrap_allocated, owned_word_unit};
+
+import rt.word.{Word, word_is_heap_ptr, word_is_scalar, word_unit};
+
+import zir.rc_plan.{OwnershipMode};
+
+/// Maximum number of arguments accepted by the JIT call wrapper (`16`).
+local MAX_JIT_ARGS = 16;
+
+/// Closure flag bit constants (`1` = may indirect call, `2` = may return lambda/closure).
+local CLOSURE_FLAGS = { #mayIndirect -> 1, #mayLambda -> 2 };
+
 /// Ownership transfer mode for a single JIT call argument.
 type JitArgMode = #borrow | #move;
 
 /// Result of validating a JIT argument's ownership mode against the callee parameter contract.
 type JitMoveCheck = #ok | #errMoveRequired | #errBorrowRequired;
 
+/// Argument passed to a linear-ownership JIT invocation (`Borrow` vs `Move`).
+type JitArg = #borrowArg(OwnedWord) | #moveArg(OwnedWord);
+
+/// Expected runtime word shape for a JIT parameter slot.
+type ParamExpectation = #any | #scalar | #heapPtr;
+
+/// Output of staging JIT arguments before invoking the compiled entry wrapper.
+struct StagedJitArgs { heap: RtHeap, raw_words: [Word], remaining_args: [JitArg], retained_mask: [bool] }
+
+/// Returns `true` when bit [bit_val] (`1` or `2`) is set in [flags].
+local has_flag_bit(flags: int, bit_val: int) -> bool {
+  flags div bit_val mod 2 != 0
+}
+
 /// Validates that a caller-supplied [arg_mode] matches the callee parameter [expects_move] contract.
-///
-/// ## Params
-/// - [arg_mode]: Caller argument ownership mode.
-/// - [expects_move]: `true` when the callee parameter consumes ownership (`#move`).
-///
-/// ## Returns
-/// [JitMoveCheck] validation verdict.
 validate_jit_arg_mode(arg_mode: JitArgMode, expects_move: bool) -> JitMoveCheck = match arg_mode {
   #move -> if expects_move { #ok } else { #errBorrowRequired },
   #borrow -> if expects_move { #errMoveRequired } else { #ok },
 };
 
 /// Counts how many arguments in [modes] require ownership transfer and release on early failure.
-///
-/// ## Params
-/// - [modes]: Argument ownership modes for a pending JIT invocation.
-///
-/// ## Returns
-/// Number of `#move` arguments.
 count_moved_jit_args(modes: [JitArgMode]) -> int = loop i {
   initial .n = 0;
   while i < modes.len;
   m = modes[i] else #outOfBounds -> #borrow;
   n' = match m { #move -> n + 1, #borrow -> n };
 }.n;
+
+/// Extracts the underlying [OwnedWord] from a [JitArg].
+jit_arg_owned(arg: JitArg) -> OwnedWord = match arg { #borrowArg(w) -> w, #moveArg(w) -> w };
+
+/// Returns `true` when [arg] is `#moveArg`.
+jit_arg_is_move(arg: JitArg) -> bool = match arg { #borrowArg(_) -> false, #moveArg(_) -> true };
+
+/// Releases every `#moveArg` slot in [args] back into [heap], replacing them with `#moveArg(unit)`.
+release_all_moved(heap: RtHeap, args: [JitArg]) -> (RtHeap, [JitArg]) {
+  res = loop i {
+    initial .h = heap;
+    initial .out: [JitArg] = [];
+    while i < args.len;
+    a = args[i] else #outOfBounds -> #borrowArg(owned_word_unit());
+    h' = match a { #borrowArg(_) -> h, #moveArg(ow) -> heap_release_owned(h, ow) else #releaseErr(_) -> h };
+    out' = match a { #borrowArg(_) -> out.push(a), #moveArg(_) -> out.push(#moveArg(owned_word_unit())) };
+  };
+  (res.h, res.out)
+}
+
+/// Checks whether [w] points to a closure object in [heap].
+contains_closure_word(heap: RtHeap, w: Word) -> bool {
+  if !word_is_heap_ptr(w) { false } else {
+    match heap_header(heap, w) { #rtErr(_) -> false, hdr -> hdr.tag == obj_tag_closure() }
+  }
+}
+
+/// Validates a raw [Word] against parameter shape expectation [spec].
+validate_arg_word(w: Word, spec: ParamExpectation) -> #ok | #err(CodegenError) {
+  match spec {
+    #any -> #ok,
+    #scalar -> if word_is_scalar(w) { #ok } else { #err(#backend("expected scalar JIT argument")) },
+    #heapPtr -> if word_is_heap_ptr(w) { #ok } else { #err(#backend("expected heap-pointer JIT argument")) },
+  }
+}
+
+/// Rolls back all previously retained `Borrow -> Owned` arguments and releases all `#moveArg` slots.
+local rollback_staged(heap: RtHeap, raw: [Word], retained: [bool], args: [JitArg]) -> (RtHeap, [JitArg]) {
+  h_dec = loop j {
+    initial .h = heap;
+    while j < retained.len;
+    did = retained[j] else #outOfBounds -> false;
+    w = raw[j] else #outOfBounds -> word_unit();
+    h' = if did { heap_dec_rc(h, w) else #rtErr(_) -> h } else { h };
+  }.h;
+  release_all_moved(h_dec, args)
+}
+
+/// Validates ownership, parameter shape, and closure boundaries for [args], retaining `Borrow -> Owned`
+/// arguments and rolling back cleanly on any failure.
+stage_move_args(
+  heap: RtHeap,
+  args: [JitArg],
+  specs: [ParamExpectation],
+  modes: [OwnershipMode],
+  cflags: int,
+) -> #ok(StagedJitArgs) | #err((RtHeap, [JitArg], CodegenError)) {
+  res = loop idx {
+    initial .h = heap;
+    initial .raw: [Word] = [];
+    initial .retained: [bool] = [];
+    initial .err_msg = "";
+    while idx < args.len && err_msg == "";
+    arg = args[idx] else #outOfBounds -> #borrowArg(owned_word_unit());
+    spec = specs[idx] else #outOfBounds -> #any;
+    mode = modes[idx] else #outOfBounds -> #borrowed;
+    ow = jit_arg_owned(arg);
+    w = ow.word;
+    owns_ok = heap_owns_word(h, ow);
+    spec_err = match validate_arg_word(w, spec) {
+      #ok -> "",
+      #err(#backend(m)) -> m,
+      #err(_) -> "invalid arg",
+    };
+    closure_bad = has_flag_bit(cflags, CLOSURE_FLAGS[#mayIndirect]) && contains_closure_word(h, w);
+    need_retain = match mode { #owned -> !jit_arg_is_move(arg), #borrowed -> false };
+    step_err = if !owns_ok { "argument OwnedWord does not belong to this RtHeap" } else if spec_err != "" {
+      spec_err
+    } else if closure_bad { "closure argument cannot cross safe JitModule boundary" } else { "" };
+    inc_res = if step_err == "" && need_retain { heap_inc_rc(h, w) } else { h };
+    h' = match inc_res { #rtErr(_) -> h, nh -> nh };
+    err_msg' = if step_err != "" { step_err } else {
+      match inc_res { #rtErr(_) -> "rt inc_rc failed during JIT arg staging", _ -> "" }
+    };
+    raw' = if err_msg' == "" then raw.push(w) else raw;
+    retained' = if err_msg' == "" then retained.push(need_retain) else retained;
+  };
+  if res.err_msg != "" {
+    (h_clean, args_clean) = rollback_staged(res.h, res.raw, res.retained, args);
+    #err((h_clean, args_clean, #backend(res.err_msg)))
+  } else {
+    transferred = loop k {
+      initial .out: [JitArg] = [];
+      while k < args.len;
+      arg = args[k] else #outOfBounds -> #borrowArg(owned_word_unit());
+      mode = modes[k] else #outOfBounds -> #borrowed;
+      is_owned = match mode { #owned -> true, #borrowed -> false };
+      out' = if is_owned && jit_arg_is_move(arg) { out.push(#moveArg(owned_word_unit())) } else {
+        out.push(arg)
+      };
+    }.out;
+    #ok(
+      StagedJitArgs(
+        heap: res.h,
+        raw_words: res.raw,
+        remaining_args: transferred,
+        retained_mask: res.retained,
+      ),
+    )
+  }
+}
+
+/// Prepares a linear-ownership JIT call: checks arity (`<= 16`), stages arguments, and transfers
+/// `Move -> Owned` slots linearly with zero extra `inc_rc`.
+prepare_call_func_move(
+  heap: RtHeap,
+  args: [JitArg],
+  specs: [ParamExpectation],
+  modes: [OwnershipMode],
+  cflags: int,
+) -> #ok(StagedJitArgs) | #err((RtHeap, [JitArg], CodegenError)) {
+  if args.len != modes.len || args.len > MAX_JIT_ARGS {
+    (h_clean, args_clean) = release_all_moved(heap, args);
+    #err((h_clean, args_clean, #backend("JIT call arity mismatch")))
+  } else { stage_move_args(heap, args, specs, modes, cflags) }
+}
+
+/// Finalizes a JIT call: releases any remaining `Move -> Borrowed` arguments, checks that no closure escapes
+/// when `FUNC_MAY_LAMBDA` is set, and wraps [result] as an [OwnedWord].
+finalize_call_func_move(heap: RtHeap, remaining_args: [JitArg], cflags: int, result: Word) -> #ok(
+  (RtHeap, OwnedWord),
+)
+  | #err((RtHeap, CodegenError)) {
+  (h1, _) = release_all_moved(heap, remaining_args);
+  if has_flag_bit(cflags, CLOSURE_FLAGS[#mayLambda]) && contains_closure_word(h1, result) {
+    h2 = heap_dec_rc(h1, result) else #rtErr(_) -> h1;
+    #err((h2, #backend("closure value cannot escape JitModule lifetime")))
+  } else { #ok((h1, heap_wrap_allocated(h1, result))) }
+}
