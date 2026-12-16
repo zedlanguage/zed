@@ -10,7 +10,7 @@ use zed_zir::{
 };
 
 use super::{congruence_divisible_by, shl_fits_i64};
-use crate::{JitConfig, JitModule};
+use crate::{AotConfig, JitConfig, JitModule, emit_module_object};
 
 #[test]
 fn congruence_divisible_by_checks_positive_divisors_and_rejects_invalid() {
@@ -35,6 +35,8 @@ fn shl_fits_i64_checks_bounds_and_rejects_overflow() {
     assert!(!shl_fits_i64(0, 1, 63));
     assert!(!shl_fits_i64(0, 1, 64));
     assert!(!shl_fits_i64(-2, 0, 63));
+    assert!(!shl_fits_i64(1, 1, 63));
+    assert!(!shl_fits_i64(-1, -2, 63));
 }
 
 #[test]
@@ -102,7 +104,7 @@ fn domain_abs_shift_and_div_mod_cover_all_branches() -> Result<(), Box<dyn std::
             ParamSpec::new(any_i.clone()),
             ParamSpec::new(sh_ok),
             ParamSpec::new(sh_oob),
-            ParamSpec::new(cg_fact),
+            ParamSpec::new(cg_fact.clone()),
             ParamSpec::new(big_div),
             ParamSpec::new(pos_div),
             ParamSpec::new(neg_min_param),
@@ -126,13 +128,22 @@ fn domain_abs_shift_and_div_mod_cover_all_branches() -> Result<(), Box<dyn std::
     let (_, shl_any) = b.emit_prim(r, PrimOp::Shl, &[ps[2], ps[3]], any_i.clone(), sp)?;
     let (_, shl_oob) = b.emit_prim(r, PrimOp::Shl, &[ps[0], ps[4]], any_i.clone(), sp)?;
     let (_, shr_ok) = b.emit_prim(r, PrimOp::Shr, &[ps[0], ps[3]], any_i.clone(), sp)?;
-    let (_, c3) = b.emit_const(r, ConstVal::Int(Int::from(3i64)), c3_fact, sp)?;
+    let mut sh_fake = EdgeFact::typed(ZirType::Int);
+    sh_fake.domain = Some(DomainSummary {
+        interval: Some(IntInterval::closed(Int::from(0i64), Int::from(3i64))),
+        ..Default::default()
+    });
+    let (_, neg_min_hi) = b.emit_prim(r, PrimOp::Neg, &[ps[8]], sh_fake.clone(), sp)?;
+    let (_, shr_nohi) = b.emit_prim(r, PrimOp::Shr, &[ps[0], neg_min_hi], any_i.clone(), sp)?;
+    let (_, c3) = b.emit_const(r, ConstVal::Int(Int::from(3i64)), c3_fact.clone(), sp)?;
     let (_, c5) = b.emit_const(r, ConstVal::Int(Int::from(5i64)), c5_fact, sp)?;
     let (_, abs_c3) = b.emit_prim(r, PrimOp::Abs, &[c3], any_i.clone(), sp)?;
     let (_, d_bnd) = b.emit_prim(r, PrimOp::Div, &[ps[0], ps[6]], any_i.clone(), sp)?;
     let (_, m_bnd) = b.emit_prim(r, PrimOp::Mod, &[ps[0], ps[6]], any_i.clone(), sp)?;
     let (_, d_nn) = b.emit_prim(r, PrimOp::Div, &[ps[0], ps[7]], any_i.clone(), sp)?;
     let (_, m_nn) = b.emit_prim(r, PrimOp::Mod, &[ps[0], ps[7]], any_i.clone(), sp)?;
+    let (_, d_nn_c3) = b.emit_prim(r, PrimOp::Div, &[ps[0], c3], any_i.clone(), sp)?;
+    let (_, m_nn_c3) = b.emit_prim(r, PrimOp::Mod, &[ps[0], c3], any_i.clone(), sp)?;
     let (_, d_cg) = b.emit_prim(r, PrimOp::Div, &[ps[5], c3], any_i.clone(), sp)?;
     let (_, m_cg) = b.emit_prim(r, PrimOp::Mod, &[ps[5], c3], any_i.clone(), sp)?;
     let (_, d_ncg) = b.emit_prim(r, PrimOp::Div, &[ps[5], c5], any_i.clone(), sp)?;
@@ -147,10 +158,13 @@ fn domain_abs_shift_and_div_mod_cover_all_branches() -> Result<(), Box<dyn std::
         shl_any,
         shl_oob,
         shr_ok,
+        shr_nohi,
         d_bnd,
         m_bnd,
         d_nn,
         m_nn,
+        d_nn_c3,
+        m_nn_c3,
         d_cg,
         m_cg,
         d_ncg,
@@ -159,7 +173,41 @@ fn domain_abs_shift_and_div_mod_cover_all_branches() -> Result<(), Box<dyn std::
         acc = next;
     }
     b.set_region_results(r, &[acc])?;
-    let m = b.finish();
+    let mut min_only = EdgeFact::typed(ZirType::Int);
+    min_only.domain = Some(DomainSummary {
+        interval: Some(IntInterval::closed(
+            Int::from(i64::MIN),
+            Int::from(i64::MIN),
+        )),
+        ..Default::default()
+    });
+    let mut sh_fake2 = EdgeFact::typed(ZirType::Int);
+    sh_fake2.domain = Some(DomainSummary {
+        interval: Some(IntInterval::closed(Int::from(0i64), Int::from(3i64))),
+        ..Default::default()
+    });
+    let (_, r_nolo, p_nolo) = b.begin_function(
+        it.intern("shift_nolo"),
+        &[ParamSpec::new(sh_fake2.clone()), ParamSpec::new(min_only)],
+        true,
+        sp,
+    )?;
+    let (_, neg_min_only) = b.emit_prim(r_nolo, PrimOp::Neg, &[p_nolo[1]], sh_fake2, sp)?;
+    let (_, shr_nolo) = b.emit_prim(
+        r_nolo,
+        PrimOp::Shr,
+        &[p_nolo[0], neg_min_only],
+        any_i.clone(),
+        sp,
+    )?;
+    b.set_region_results(r_nolo, &[shr_nolo])?;
+    let (cs_fid, r_cs, p_cs) =
+        b.begin_function(it.intern("cs_div"), &[ParamSpec::new(cg_fact)], true, sp)?;
+    let (_, c3_cs) = b.emit_const(r_cs, ConstVal::Int(Int::from(3i64)), c3_fact, sp)?;
+    let (_, d_cs) = b.emit_prim(r_cs, PrimOp::Div, &[p_cs[0], c3_cs], any_i, sp)?;
+    b.set_region_results(r_cs, &[d_cs])?;
+    let mut m = b.finish();
+    m.cryptosafe_funcs.push(cs_fid);
     let rc = plan_module_rc(&m)?;
     for enable_proof_opts in [true, false] {
         let jit = JitModule::compile(
@@ -186,9 +234,20 @@ fn domain_abs_shift_and_div_mod_cover_all_branches() -> Result<(), Box<dyn std::
                 &OwnedWord::int(-2),
             ],
         )?;
-        assert_eq!(out.as_int(), Some(28));
+        assert_eq!(out.as_int(), Some(31));
         let _ = ctx.heap.release(out);
         assert_eq!(ctx.heap.live_objects(), 0);
+        let obj = emit_module_object(
+            &m,
+            &rc,
+            None,
+            Some(&it),
+            &AotConfig {
+                enable_proof_opts,
+                ..AotConfig::default()
+            },
+        )?;
+        assert!(!obj.bytes.is_empty());
     }
     Ok(())
 }

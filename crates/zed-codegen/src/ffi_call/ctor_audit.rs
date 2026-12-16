@@ -430,12 +430,20 @@ fn elf64_shstrtab(
     shstrndx: usize,
     le: bool,
 ) -> Result<&[u8], FfiCallError> {
-    if shstrndx >= shnum {
+    const SHN_UNDEF: usize = 0;
+    const SHN_XINDEX: usize = 0xFFFF;
+    let resolved = if shstrndx == SHN_XINDEX {
+        let sh0 = slice_at(bytes, shoff, 64, "truncated ELF64 shdr[0]")?;
+        u32_at(sh0, 40, le) as usize
+    } else {
+        shstrndx
+    };
+    if resolved == SHN_UNDEF || resolved >= shnum {
         return Ok(&[]);
     }
     let sh = slice_at(
         bytes,
-        checked_table_off(shoff, shstrndx, shentsize, "ELF64 shstrtab offset overflow")?,
+        checked_table_off(shoff, resolved, shentsize, "ELF64 shstrtab offset overflow")?,
         64,
         "truncated ELF64 shstrtab shdr",
     )?;

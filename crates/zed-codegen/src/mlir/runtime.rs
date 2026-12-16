@@ -55,6 +55,7 @@ pub(crate) fn native_operations(atoms: AtomTable, str_pool: &[Vec<u8>]) -> Strin
     }
     s.push_str("};\n");
     s.push_str(include_str!("host_str.inc"));
+    s.push_str(include_str!("host_str_ext.inc"));
     s.push_str(include_str!("word.inc"));
     s.push_str(include_str!("low_float.inc"));
     push_arith_and_cmp(&mut s, true);

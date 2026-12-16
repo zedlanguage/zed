@@ -16,7 +16,7 @@ use zed_span::Span;
 use zed_zir::{OwnershipMode, RcOp, RegionId, ValueId, ZirModule};
 
 use crate::CodegenError;
-use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr, entry_wrapper_sig};
+use crate::abi_map::{SsaVal, ValRepr, convert_repr, entry_wrapper_sig};
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx, lower_region_outcome};
 #[cfg(test)]
@@ -244,13 +244,6 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
                 let skip_on_rest = rest_guard
                     .filter(|&(_, ovf_mask)| idx < 64 && (ovf_mask & (1u64 << idx)) != 0)
                     .map(|(mask_val, _)| mask_val);
-                if let SsaVal::NichedPtr(raw, _) = v {
-                    crate::ssa_niche_pair::emit_niched_pair_dec_rc_raw(mctx, builder, ctx_val, raw);
-                    continue;
-                }
-                let dec_sym = mctx.share.rc_dec_sym(mctx.zir, &mctx.rt, pvid);
-                let (wt, wp) = box_to_word(builder, v);
-                let dec = mctx.clif.declare_func_in_func(dec_sym, builder.func);
                 if let Some(mask_val) = skip_on_rest {
                     let bit = builder.ins().iconst(types::I64, 1i64 << idx);
                     let masked = builder.ins().band(mask_val, bit);
@@ -259,12 +252,12 @@ pub(crate) fn emit_stack_guard_prologue<M: Module>(
                     builder.ins().brif(should_drop, d_blk, &[], n_blk, &[]);
                     builder.switch_to_block(d_blk);
                     builder.seal_block(d_blk);
-                    builder.ins().call(dec, &[ctx_val, wt, wp]);
+                    crate::ssa_niche_pair::emit_dec_val(mctx, builder, ctx_val, pvid, v);
                     builder.ins().jump(n_blk, &[]);
                     builder.switch_to_block(n_blk);
                     builder.seal_block(n_blk);
                 } else {
-                    builder.ins().call(dec, &[ctx_val, wt, wp]);
+                    crate::ssa_niche_pair::emit_dec_val(mctx, builder, ctx_val, pvid, v);
                 }
             }
         }
@@ -495,3 +488,7 @@ pub(crate) fn intern_blob_in_func<M: Module>(
     let lv = fl.builder.ins().iconst(types::I64, len);
     Ok((pv, lv))
 }
+
+#[cfg(test)]
+#[path = "ssa_entry_tests.rs"]
+mod tests;

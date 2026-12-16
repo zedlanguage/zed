@@ -270,10 +270,10 @@
 (func $range_span (param $lo i64) (param $hi i64) (param $fl i64) (result i64)
   local.get $fl i64.const 1 i64.eq if (result i64)
     local.get $hi local.get $lo i64.lt_s if (result i64) i64.const 0
-    else local.get $hi local.get $lo i64.sub i64.const 1 i64.add end
+    else local.get $hi local.get $lo call $sub i64.const 1 call $add end
   else
     local.get $hi local.get $lo i64.le_s if (result i64) i64.const 0
-    else local.get $hi local.get $lo i64.sub end
+    else local.get $hi local.get $lo call $sub end
   end)
 (func $range_len (param $r i64) (result i64)
   (local $lo i64) (local $hi i64) (local $fl i64) (local $d i64)

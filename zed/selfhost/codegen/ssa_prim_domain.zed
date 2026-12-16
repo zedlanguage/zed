@@ -112,32 +112,36 @@ try_emit_domain_shift_ir(
   b_lo: OptI64Bound,
   b_hi: OptI64Bound,
   elide_overflow: bool,
+  is_cryptosafe: bool,
+  const_b: OptI64Bound,
   out_repr: ValRepr,
 ) -> #none | #some((IrFunc, SsaVal)) {
-  match b_lo {
-    #none -> #none,
-    #some(bl) -> match b_hi {
+  if is_cryptosafe && match const_b { #none -> true, #some(_) -> false } { #none } else {
+    match b_lo {
       #none -> #none,
-      #some(bh) -> if bl < 0 || bl > 63 || bh < 0 || bh > 63 { #none } else {
-        match op {
-          #shr -> {
-            (f1, r) = ir_emit1(f, "sshr", #i64, [a_reg, b_reg], 0, "");
-            #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
-          },
-          #shl -> {
-            fits = match a_lo {
-              #some(al) -> match a_hi { #some(ah) -> shl_fits_i64(al, ah, bh), #none -> false },
-              #none -> false,
-            };
-            if elide_overflow || fits {
-              (f1, r) = ir_emit1(f, "ishl", #i64, [a_reg, b_reg], 0, "");
+      #some(bl) -> match b_hi {
+        #none -> #none,
+        #some(bh) -> if bl < 0 || bl > 63 || bh < 0 || bh > 63 { #none } else {
+          match op {
+            #shr -> {
+              (f1, r) = ir_emit1(f, "sshr", #i64, [a_reg, b_reg], 0, "");
               #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
-            } else { #none }
-          },
-          _ -> #none,
-        }
+            },
+            #shl -> {
+              fits = match a_lo {
+                #some(al) -> match a_hi { #some(ah) -> shl_fits_i64(al, ah, bh), #none -> false },
+                #none -> false,
+              };
+              if elide_overflow || fits {
+                (f1, r) = ir_emit1(f, "ishl", #i64, [a_reg, b_reg], 0, "");
+                #some(convert_repr_ir(f1, #i64Reg(r), out_repr))
+              } else { #none }
+            },
+            _ -> #none,
+          }
+        },
       },
-    },
+    }
   }
 }
 
@@ -167,6 +171,7 @@ try_emit_domain_div_mod_ir(
   b_lo: OptI64Bound,
   const_d: OptI64Bound,
   a_cg: #none | #some(Congruence),
+  is_cryptosafe: bool,
   out_repr: ValRepr,
 ) -> #none | #some((IrFunc, SsaVal)) {
   a_nonneg = match a_lo { #some(al) -> al >= 0, #none -> false };
@@ -184,7 +189,7 @@ try_emit_domain_div_mod_ir(
     }
   } else if a_nonneg && b_pos {
     has_pos_const = match const_d { #some(d) -> d > 0, #none -> false };
-    if has_pos_const { #none } else {
+    if has_pos_const || is_cryptosafe { #none } else {
       match op {
         #div -> {
           (f1, q) = ir_emit1(f, "udiv", #i64, [a_reg, b_reg], 0, "");
@@ -204,7 +209,7 @@ try_emit_domain_div_mod_ir(
     };
     if exact_div {
       match op {
-        #div -> {
+        #div -> if is_cryptosafe { #none } else {
           (f1, q) = ir_emit1(f, "sdiv", #i64, [a_reg, b_reg], 0, "");
           #some(convert_repr_ir(f1, #i64Reg(q), out_repr))
         },

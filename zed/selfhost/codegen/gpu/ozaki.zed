@@ -211,8 +211,17 @@ verify_ozaki_cert_with(
           match verify_moduli_and_garner(spec.moduli, spec.garner_invs, max_m) {
             #err(e) -> #err(e),
             #ok(prod) -> {
+              max_half = loop i {
+                initial .best = 0;
+                while i < spec.moduli.len;
+                mh = (spec.moduli[i] else #outOfBounds -> 0) / 2;
+                best' = if mh > best then mh else best;
+              }.best;
+              max_acc = spec.k_max * max_half * max_half;
               needed = shl(spec.k_max, 2 * rb + 1) + 1;
-              if prod < needed { #err(#insufficientDynamicRange) } else {
+              if accum_bits <= 0 || max_acc >= shl(1, accum_bits) || prod < needed {
+                #err(#insufficientDynamicRange)
+              } else {
                 #ok(
                   VerifiedOzakiCert(
                     sku: spec.sku,

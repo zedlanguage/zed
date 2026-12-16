@@ -152,6 +152,17 @@ pub fn verify_ozaki_cert_with(
         251
     };
     let prod = verify_moduli_and_garner(&spec.moduli, &spec.garner_invs, max_m)?;
+    let max_half = spec
+        .moduli
+        .iter()
+        .map(|&m| u64::try_from(m / 2).unwrap_or(0))
+        .max()
+        .unwrap_or(0);
+    let max_acc = BigUint::from(spec.k_max) * BigUint::from(max_half * max_half);
+    let accum_limit = BigUint::from(1u32) << accum_bits;
+    if max_acc >= accum_limit {
+        return Err(TiledGpuError::InsufficientDynamicRange);
+    }
     let needed = (BigUint::from(spec.k_max) << (2 * spec.retention_bits + 1)) + 1u32;
     if prod < needed {
         return Err(TiledGpuError::InsufficientDynamicRange);

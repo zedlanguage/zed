@@ -255,8 +255,8 @@ pub(super) fn emit_spv_ozaki_residue_gemm(spec: &TiledKernelSpec, modulus: i32) 
            }}\n\
            if (row < dims.M && col < dims.N) {{\n\
              int m = {modulus};\n\
-             int mag = (acc < 0) ? -acc : acc;\n\
-             int rem = mag % m;\n\
+             uint mag = (acc < 0) ? (0u - uint(acc)) : uint(acc);\n\
+             int rem = int(mag % uint(m));\n\
              C_res[row * dims.N + col] = (acc < 0 && rem != 0) ? (m - rem) : rem;\n\
            }}\n\
          }}",

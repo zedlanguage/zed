@@ -409,10 +409,10 @@ impl Function<'_> {
         let float = [out, first]
             .into_iter()
             .chain(a.iter().copied())
-            .find_map(|v| match self.ty(v) {
-                ZirType::F64 => Some("f64"),
-                ZirType::F32 => Some("f32"),
-                _ => None,
+            .fold(None, |acc, v| match (acc, self.ty(v)) {
+                (Some("f64"), _) | (_, ZirType::F64) => Some("f64"),
+                (_, ZirType::F32) => Some("f32"),
+                _ => acc,
             });
         if let Some(ty) = float {
             return self.float(p, a, ty, err);

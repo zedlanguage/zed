@@ -83,7 +83,9 @@ pub(crate) fn try_emit_word_small_int_binop_with_inputs<M: Module>(
     }
     let in_loop = fl.mctx.ext.theta_depth > 0;
     let func_count = fl.mctx.zir.funcs.len();
-    if !small_int_fast_eligible(op, f32_flag, in_loop, func_count) {
+    if !small_int_fast_eligible(op, f32_flag, in_loop, func_count)
+        || crate::ssa_prim_domain::is_cryptosafe_func(fl)
+    {
         return None;
     }
     let (a, b) = match vals {

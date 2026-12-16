@@ -91,7 +91,9 @@ pub(crate) fn try_emit_domain_abs<M: Module>(
     a: Value,
     elide_overflow: bool,
 ) -> Option<SsaVal> {
-    let vid = *inputs.first()?;
+    let &[vid] = inputs else {
+        return None;
+    };
     let (lo, hi) = domain_bounds_i64(fl, vid, 4);
     if lo.is_some_and(|l| l >= 0) {
         return Some(SsaVal::I64(a));
@@ -107,6 +109,13 @@ pub(crate) fn try_emit_domain_abs<M: Module>(
 ///
 /// Rejects unproved or out-of-range shift counts (`b < 0` or `b >= 64`) to avoid
 /// x86/ARM hardware shift-count masking (`b & 63`) semantics mismatch.
+pub(crate) fn is_cryptosafe_func<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -> bool {
+    fl.mctx
+        .ext
+        .active_func_id
+        .is_some_and(|fid| fl.mctx.ext.tier_index.is_cryptosafe(fid))
+}
+
 pub(crate) fn try_emit_domain_shift<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -114,7 +123,12 @@ pub(crate) fn try_emit_domain_shift<M: Module>(
     (a, b): (Value, Value),
     opt: NodeOptInfo,
 ) -> Option<SsaVal> {
-    let (a_vid, b_vid) = (*inputs.first()?, *inputs.get(1)?);
+    let &[a_vid, b_vid] = inputs else {
+        return None;
+    };
+    if is_cryptosafe_func(fl) && const_i64_value(fl, b_vid).is_none() {
+        return None;
+    }
     let (b_lo, b_hi) = domain_bounds_i64(fl, b_vid, 4);
     let (b_lo, b_hi) = (b_lo?, b_hi?);
     if !(0..=63).contains(&b_lo) || !(0..=63).contains(&b_hi) {
@@ -143,7 +157,9 @@ pub(crate) fn try_emit_domain_div_mod<M: Module>(
     b: Value,
     bounded_only: bool,
 ) -> Option<SsaVal> {
-    let (a_vid, b_vid) = (*inputs.first()?, *inputs.get(1)?);
+    let &[a_vid, b_vid] = inputs else {
+        return None;
+    };
     let (a_lo, a_hi) = domain_bounds_i64(fl, a_vid, 4);
     let (b_lo, _) = domain_bounds_i64(fl, b_vid, 4);
     let is_div = op == PrimOp::Div;
@@ -155,6 +171,7 @@ pub(crate) fn try_emit_domain_div_mod<M: Module>(
             a
         }));
     }
+    let in_cs = is_cryptosafe_func(fl);
     if let Some(d) = const_i64_value(fl, b_vid)
         && let Some(cg) = fl
             .mctx
@@ -164,25 +181,19 @@ pub(crate) fn try_emit_domain_div_mod<M: Module>(
             .and_then(|dom| dom.congruence.as_ref())
         && congruence_divisible_by(cg, d)
     {
-        return Some(SsaVal::I64(if is_div {
-            fl.builder.ins().sdiv(a, b)
-        } else {
-            fl.builder.ins().iconst(types::I64, 0)
-        }));
+        if !is_div {
+            return Some(SsaVal::I64(fl.builder.ins().iconst(types::I64, 0)));
+        }
+        if !in_cs {
+            return Some(SsaVal::I64(fl.builder.ins().sdiv(a, b)));
+        }
     }
     if bounded_only {
         return None;
     }
     if a_lo.is_some_and(|al| al >= 0) && b_lo.is_some_and(|bl| bl > 0) {
-        if let Some(d) = const_i64_value(fl, b_vid)
-            && d > 0
-            && let Some(v) = if is_div {
-                crate::ssa_fast_div::emit_const_euclid_div(fl, a, d, true)
-            } else {
-                crate::ssa_fast_div::emit_const_euclid_mod_pos(fl, a, d, true)
-            }
-        {
-            return Some(SsaVal::I64(v));
+        if in_cs {
+            return None;
         }
         return Some(SsaVal::I64(if is_div {
             fl.builder.ins().udiv(a, b)

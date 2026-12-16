@@ -318,7 +318,7 @@ local emit_numeric(
     } else {
       fty: #none | #some(Utf8String) = loop i {
         initial .found: #none | #some(Utf8String) = #none;
-        while i < all_v.len && match found { #none -> true, #some(_) -> false };
+        while i < all_v.len && match found { #some("f64") -> false, _ -> true };
         t = wf_val_ty(zir, all_v[i] else #outOfBounds -> 0);
         found' = match t { #f64 -> #some("f64"), #f32 -> #some("f32"), _ -> found };
       }.found;

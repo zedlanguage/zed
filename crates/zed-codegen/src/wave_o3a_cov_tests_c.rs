@@ -98,7 +98,13 @@ fn build_happy_zir(
     let (_, g_out) = b.emit_gamma(m_r, m_p[1], &[m_p[0]], &[b0, b1], &f_ty, sp)?;
     let of = EdgeFact::typed(ZirType::Atom(Some(other)));
     let (_, other_a) = b.emit_const(m_r, ConstVal::Atom(other), of, sp)?;
-    let _ = b.emit_prim(m_r, PrimOp::TupleMake, &[g_out[0], other_a], tf, sp)?;
+    let (_, bad_a) = b.emit_const(
+        m_r,
+        ConstVal::Atom(leaf),
+        EdgeFact::typed(ZirType::Atom(Some(leaf))),
+        sp,
+    )?;
+    let _ = b.emit_prim(m_r, PrimOp::TupleMake, &[bad_a, other_a], tf, sp)?;
     b.set_region_results(m_r, &[g_out[0]])?;
     Ok((b.finish(), h_g0, other_a))
 }
@@ -127,13 +133,12 @@ fn proof_niche_pair_covers_no_seed_and_happy_apply_gamma_promotion() -> TestRes 
         0
     );
 
-    // 2. Happy direct apply + gamma + TupleGet + `is_compatible_repr` false cases.
+    // 2. Happy direct apply + gamma + TupleGet promotes clean component,
+    // while the separate component containing `other_a` is whole-component disqualified.
     let (hz, h_g0, other_a) = build_happy_zir(&mut names, leaf, other)?;
     let mut hvr = DenseMap::new();
     for (vid, _) in hz.values.iter_enumerated() {
-        let r = if vid == h_g0 {
-            ValRepr::UnboxedI64
-        } else if vid == other_a {
+        let r = if vid == other_a {
             ValRepr::UnboxedAtom
         } else {
             ValRepr::BoxedWord
@@ -142,8 +147,24 @@ fn proof_niche_pair_covers_no_seed_and_happy_apply_gamma_promotion() -> TestRes 
     }
     let promoted = promote_niched_pair_components(&hz, &ModuleRcPlan::default(), true, &mut hvr);
     assert!(promoted >= 4);
-    assert_eq!(hvr.get(h_g0).copied(), Some(ValRepr::UnboxedI64));
+    assert_eq!(hvr.get(h_g0).copied(), Some(ValRepr::NichedPtr(leaf.0)));
     assert_eq!(hvr.get(other_a).copied(), Some(ValRepr::UnboxedAtom));
+    // 3. Assigning an incompatible scalar repr (`UnboxedI64`) disqualifies the whole component.
+    let mut bad_vr = DenseMap::new();
+    for (vid, _) in hz.values.iter_enumerated() {
+        bad_vr.insert(
+            vid,
+            if vid == h_g0 {
+                ValRepr::UnboxedI64
+            } else {
+                ValRepr::BoxedWord
+            },
+        );
+    }
+    assert_eq!(
+        promote_niched_pair_components(&hz, &ModuleRcPlan::default(), true, &mut bad_vr),
+        0
+    );
     Ok(())
 }
 

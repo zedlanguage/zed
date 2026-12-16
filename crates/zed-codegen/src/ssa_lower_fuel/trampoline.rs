@@ -8,7 +8,6 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_intern::SymId;
-use zed_rt::tag;
 use zed_zir::{FuncId, NodeId, OwnershipMode, ValueId};
 
 use crate::CodegenError;
@@ -169,11 +168,10 @@ fn emit_trampoline_reenter_path<M: Module>(
     builder.seal_block(exh_blk);
     mark_fuel_tripped(builder, active_ptr);
     emit_trampoline_owned_param_drops(mctx, builder, meta, is_rest, raw_params)?;
-    let atom_t = builder.ins().iconst(types::I64, tag::ATOM as i64);
     let atom_p = builder
         .ins()
         .iconst(types::I64, i64::from(mctx.atoms.fuel_exhausted));
-    let atom_val = SsaVal::Word(atom_t, atom_p);
+    let atom_val = SsaVal::Atom(atom_p);
     let res_reprs: Vec<ValRepr> = mctx
         .zir
         .regions
@@ -262,9 +260,6 @@ fn emit_trampoline_dec_param<M: Module>(
     val: SsaVal,
     guarded: Option<(Value, usize)>,
 ) {
-    let dec_sym = mctx.share.rc_dec_sym(mctx.zir, &mctx.rt, pvid);
-    let (wt, wp) = box_to_word(builder, val);
-    let dec_ref = mctx.clif.declare_func_in_func(dec_sym, builder.func);
     if let Some((mask_val, idx)) = guarded {
         let bit = builder.ins().iconst(types::I64, 1i64 << idx);
         let masked = builder.ins().band(mask_val, bit);
@@ -274,12 +269,12 @@ fn emit_trampoline_dec_param<M: Module>(
         builder.ins().brif(is_clear, drop_blk, &[], next_blk, &[]);
         builder.switch_to_block(drop_blk);
         builder.seal_block(drop_blk);
-        builder.ins().call(dec_ref, &[ctx_val, wt, wp]);
+        crate::ssa_niche_pair::emit_dec_val(mctx, builder, ctx_val, pvid, val);
         builder.ins().jump(next_blk, &[]);
         builder.switch_to_block(next_blk);
         builder.seal_block(next_blk);
     } else {
-        builder.ins().call(dec_ref, &[ctx_val, wt, wp]);
+        crate::ssa_niche_pair::emit_dec_val(mctx, builder, ctx_val, pvid, val);
     }
 }
 

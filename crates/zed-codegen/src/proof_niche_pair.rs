@@ -23,16 +23,23 @@ fn niched_pair_sentinel(ty: &ZirType) -> Option<u32> {
     let ZirType::Union(variants) = ty else {
         return None;
     };
-    let mut tuple_count = 0usize;
+    let mut pair_elems: Option<&[ZirType]> = None;
     let mut sentinel: Option<u32> = None;
     for v in variants {
         match v {
             ZirType::Atom(Some(s)) if sentinel.is_none() => sentinel = Some(s.0),
-            ZirType::Tuple(elems) if elems.len() == 2 => tuple_count += 1,
+            ZirType::Tuple(elems) if elems.len() == 2 && pair_elems.is_none() => {
+                pair_elems = Some(elems.as_slice());
+            }
             _ => return None,
         }
     }
-    (tuple_count == 1).then_some(sentinel?)
+    let s = sentinel?;
+    let elems = pair_elems?;
+    elems
+        .iter()
+        .all(|e| is_compatible_boxed_type(e, s))
+        .then_some(s)
 }
 
 struct UnionFind {
@@ -91,18 +98,15 @@ pub(crate) fn promote_niched_pair_components(
     if !has_any_seed {
         return 0;
     }
-
     let mut uf = UnionFind::new(n);
     let mut disqualified = vec![false; n];
     let func_body_region = collect_func_bodies(module);
     let rest_funcs = crate::ssa_restitute::collect_needed_restitute_funcs(module, rc_plan);
-
     for (fid, fdef) in module.funcs.iter_enumerated() {
         if rest_funcs.contains(&fid) {
             disqualify_region_boundary(module, fdef.body, &mut disqualified);
         }
     }
-
     link_and_audit_nodes(
         module,
         rc_plan,
@@ -111,7 +115,6 @@ pub(crate) fn promote_niched_pair_components(
         &mut disqualified,
     );
     audit_rc_ops(module, rc_plan, &mut disqualified);
-
     let mut comp_sentinel: Vec<Option<u32>> = vec![None; n];
     let mut comp_bad = vec![false; n];
     for i in 0..n {
@@ -127,19 +130,38 @@ pub(crate) fn promote_niched_pair_components(
             }
         }
     }
-
+    for (vid, _) in module.values.iter_enumerated() {
+        let r = uf.find(vid.index());
+        if !comp_bad[r]
+            && let Some(sentinel) = comp_sentinel[r]
+            && !is_compatible_repr(val_reprs.get(vid).copied(), sentinel, module, vid)
+        {
+            comp_bad[r] = true;
+        }
+    }
     let mut promoted = 0usize;
     for (vid, _) in module.values.iter_enumerated() {
         let r = uf.find(vid.index());
         if !comp_bad[r]
             && let Some(sentinel) = comp_sentinel[r]
-            && is_compatible_repr(val_reprs.get(vid).copied(), sentinel, module, vid)
         {
             val_reprs.insert(vid, ValRepr::NichedPtr(sentinel));
             promoted += 1;
         }
     }
     promoted
+}
+
+fn is_compatible_boxed_type(ty: &ZirType, sentinel: u32) -> bool {
+    match ty {
+        ZirType::Unknown => true,
+        ZirType::Atom(Some(s)) => s.0 == sentinel,
+        ZirType::Tuple(elems) => {
+            elems.len() == 2 && elems.iter().all(|e| is_compatible_boxed_type(e, sentinel))
+        }
+        ZirType::Union(_) => niched_pair_sentinel(ty) == Some(sentinel),
+        _ => false,
+    }
 }
 
 fn is_compatible_repr(
@@ -149,7 +171,9 @@ fn is_compatible_repr(
     vid: ValueId,
 ) -> bool {
     match repr {
-        Some(ValRepr::BoxedWord) => true,
+        Some(ValRepr::BoxedWord) => module
+            .edge_fact(vid)
+            .is_none_or(|f| is_compatible_boxed_type(&f.ty, sentinel)),
         Some(ValRepr::UnboxedAtom) => module
             .edge_fact(vid)
             .is_some_and(|f| f.ty == ZirType::Atom(Some(zed_intern::SymId(sentinel)))),

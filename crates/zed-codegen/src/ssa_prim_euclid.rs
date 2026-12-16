@@ -17,9 +17,8 @@ use crate::ssa_fast_div::{
 use crate::ssa_flat_vec::{FLAT_LEN_OFF, FLAT_TAG_OFF};
 use crate::ssa_lower::FuncLowerCtx;
 
-/// Emits an RC call (`inc_rc` / `dec_rc`) guarded by an inline `wt == tag::HEAP_PTR`
-/// check so inline scalars (`SmallString`, `SmallBytes`, `Int`, etc.) execute zero
-/// Perceus RC C-ABI calls (and Cranelift folds constant scalar tags away completely).
+/// Emits a `wt == tag::HEAP_PTR`-guarded RC call (`inc_rc`/`dec_rc`) so inline scalars
+/// skip C-ABI RC overhead (Cranelift folds constant scalar tags away).
 pub(crate) fn emit_heap_guarded_rc_call<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     sym: ClifFuncId,
@@ -47,8 +46,7 @@ pub(crate) fn emit_heap_guarded_rc_call<M: Module>(
     fl.builder.seal_block(done_blk);
 }
 
-/// Emits a zero-call, zero-allocation inline `Word` constant for short UTF-8 strings
-/// (`<= 14` bytes) and short byte literals (`<= 14` bytes).
+/// Emits an inline `Word` constant for short UTF-8 strings and byte literals (`<= 14` B).
 pub(crate) fn try_emit_small_const<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     cv: &ConstVal,
@@ -119,9 +117,8 @@ fn emit_euclid_div_min_ovf<M: Module>(
         .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
 }
 
-/// Emits inline guarded Euclidean `i64` division: returns `#divByZero` inline when
-/// `b == 0`, falls back to `zed_jit_prim_binary` for exact `BigInt(2^63)` on
-/// `(i64::MIN, -1)`, and runs straight-line inline `sdiv`/`srem` + adjustment otherwise.
+/// Emits guarded Euclidean `i64` division (`#divByZero` on `b == 0`, runtime fallback on
+/// `(i64::MIN, -1)`, inline `sdiv`/`srem` + Euclidean adjustment otherwise).
 pub(crate) fn emit_guarded_euclid_div<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     a: Value,
@@ -239,10 +236,8 @@ pub(crate) fn emit_guarded_euclid_mod<M: Module>(
     SsaVal::Word(params[0], params[1])
 }
 
-/// Lowers `PrimOp::Div` or `PrimOp::Mod` on unboxed `i64` registers using single-op
-/// shift/mask strength reduction for positive power-of-two constant divisors (exact for
-/// all `i64` dividends including negatives and `i64::MIN`), inline branchless Euclidean
-/// ops when proved safe, or inline fast zero/overflow guards otherwise.
+/// Lowers unboxed `i64` `Div`/`Mod` via power-of-two shift/mask reduction, branchless
+/// Euclidean ops when proved safe, or inline zero/overflow guards otherwise.
 pub(crate) fn emit_i64_div_or_mod<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -261,7 +256,10 @@ pub(crate) fn emit_i64_div_or_mod<M: Module>(
     {
         return Some(res);
     }
-    if const_b.is_none() && !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+    if const_b.is_none()
+        && (!crate::ssa_flat_mut::in_hot_loop_or_small_module(fl)
+            || crate::ssa_prim_domain::is_cryptosafe_func(fl))
+    {
         return None;
     }
     match op {

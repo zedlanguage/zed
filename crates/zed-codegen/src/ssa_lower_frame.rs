@@ -165,7 +165,7 @@ impl FuncFrameSlots {
         zir: &ZirModule,
         frame_index: &FrameLowerIndex,
         root_rid: RegionId,
-        inline_par_bool: bool,
+        _inline_par_bool: bool,
         builder: &mut FunctionBuilder<'_>,
     ) {
         self.clear();
@@ -182,7 +182,7 @@ impl FuncFrameSlots {
                     NodeKind::Lambda { .. } if frame_index.is_frame_callable(nid) => {
                         self.alloc_frame_slot_if_rc(zir, nid, scope_rid, builder);
                     }
-                    other => push_frame_children(zir, other, scope_rid, inline_par_bool, &mut work),
+                    other => push_frame_children(zir, other, scope_rid, &mut work),
                 }
             }
         }
@@ -248,20 +248,13 @@ fn push_frame_children(
     zir: &ZirModule,
     kind: NodeKind,
     scope_rid: RegionId,
-    inline_par_bool: bool,
     work: &mut Vec<(RegionId, RegionId)>,
 ) {
     match kind {
         NodeKind::Gamma { branches }
-        | NodeKind::ParFork {
-            fork_mode: zed_zir::ForkMode::Inline | zed_zir::ForkMode::Guarded,
-            branches,
-            ..
-        }
+        | NodeKind::ParFork { branches, .. }
         | NodeKind::DagSchedule {
-            fork_mode: zed_zir::ForkMode::Inline | zed_zir::ForkMode::Guarded,
-            chunks: branches,
-            ..
+            chunks: branches, ..
         } => {
             work.extend(
                 zir.gamma_branches(branches)
@@ -270,11 +263,7 @@ fn push_frame_children(
                     .map(|&br| (br, scope_rid)),
             );
         }
-        NodeKind::ParBool {
-            full_scan,
-            branches,
-            ..
-        } if full_scan || inline_par_bool => {
+        NodeKind::ParBool { branches, .. } => {
             work.extend(
                 zir.par_bool_branches(branches)
                     .unwrap_or(&[])

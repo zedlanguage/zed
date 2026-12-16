@@ -132,6 +132,14 @@ pub(crate) fn try_emit_boxed_int_fast<M: Module>(
         return Some(emit_boxed_int_arith(fl, op, opcode, callee, args));
     }
     if matches!(op, PrimOp::Shl | PrimOp::Shr) {
+        if crate::ssa_prim_domain::is_cryptosafe_func(fl)
+            && inputs
+                .get(1)
+                .and_then(|&b_vid| crate::ssa_fast_div::resolve_const_i64(fl, b_vid))
+                .is_none()
+        {
+            return None;
+        }
         let opcode = if op == PrimOp::Shl { OP_SHL } else { OP_SHR };
         return Some(emit_boxed_int_shift(fl, op, opcode, args));
     }

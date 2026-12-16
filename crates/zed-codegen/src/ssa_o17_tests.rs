@@ -362,99 +362,50 @@ fn ssa_prim_covers_aggregates_and_remaining_scalars() -> TestRes {
     let mut intr = Interner::new();
     let mut b = ModuleBuilder::new();
     let sym = intr.intern("f");
-    let rec_ty = ZirType::Record(vec![(sym, ZirType::Int)]);
-    let arr_ty = ZirType::Array(Box::new(ZirType::Int));
+    let wf = EdgeFact::typed(ZirType::Int);
+    let rf = EdgeFact::typed(ZirType::Record(vec![(sym, ZirType::Int)]));
+    let af = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let at = EdgeFact::typed(ZirType::Atom(Some(sym)));
     let params = [
         p(i64_f()),
         p(f32_f()),
         p(bool_f()),
-        p(EdgeFact::typed(ZirType::Int)),
-        p(EdgeFact::typed(arr_ty.clone())),
-        p(EdgeFact::typed(rec_ty.clone())),
+        p(wf.clone()),
+        p(af.clone()),
+        p(rf.clone()),
     ];
     let (fid, r, pv) = b.begin_function(intr.intern("prim_agg"), &params, true, sp())?;
     b.set_entry(fid);
     let (i, f32v, bv, wi, arr, rec) = (pv[0], pv[1], pv[2], pv[3], pv[4], pv[5]);
     let (_, c1) = b.emit_const(r, ConstVal::Int(Int::from(1)), i64_f(), sp())?;
-    let (_, c2) = b.emit_const(
-        r,
-        ConstVal::Int(Int::from(2)),
-        EdgeFact::typed(ZirType::Int),
-        sp(),
-    )?;
+    let (_, c2) = b.emit_const(r, ConstVal::Int(Int::from(2)), wf.clone(), sp())?;
     let (_, c0) = b.emit_const(r, ConstVal::Int(Int::from(0)), i64_f(), sp())?;
-    let atom_sym_f = EdgeFact::typed(ZirType::Atom(Some(sym)));
-    let (_, k_sym) = b.emit_const(r, ConstVal::Atom(sym), atom_sym_f.clone(), sp())?;
+    let (_, k_sym) = b.emit_const(r, ConstVal::Atom(sym), at.clone(), sp())?;
     let outs = vec![
-        b.emit_prim(
-            r,
-            PrimOp::ArrayMake,
-            &[i, c1],
-            EdgeFact::typed(arr_ty.clone()),
-            sp(),
-        )?
-        .1,
-        b.emit_prim(
-            r,
-            PrimOp::ArrayGet,
-            &[arr, c0],
-            EdgeFact::typed(ZirType::Int),
-            sp(),
-        )?
-        .1,
+        b.emit_prim(r, PrimOp::ArrayMake, &[i, c1], af.clone(), sp())?
+            .1,
+        b.emit_prim(r, PrimOp::ArrayGet, &[arr, c0], wf.clone(), sp())?
+            .1,
         b.emit_prim(r, PrimOp::ArrayLen, &[arr], i64_f(), sp())?.1,
-        b.emit_prim(
-            r,
-            PrimOp::ArraySlice,
-            &[arr, c0, c1],
-            EdgeFact::typed(arr_ty),
-            sp(),
-        )?
-        .1,
-        b.emit_prim(
-            r,
-            PrimOp::AtomWrap(sym),
-            &[i],
-            EdgeFact::typed(ZirType::Atom(Some(sym))),
-            sp(),
-        )?
-        .1,
+        b.emit_prim(r, PrimOp::ArraySlice, &[arr, c0, c1], af, sp())?
+            .1,
+        b.emit_prim(r, PrimOp::AtomWrap(sym), &[i], at, sp())?.1,
         b.emit_prim(r, PrimOp::IsAnyAtom, &[wi], bool_f(), sp())?.1,
-        b.emit_prim(
-            r,
-            PrimOp::RecordMake,
-            &[k_sym, i],
-            EdgeFact::typed(rec_ty.clone()),
-            sp(),
-        )?
-        .1,
+        b.emit_prim(r, PrimOp::RecordMake, &[k_sym, i], rf.clone(), sp())?
+            .1,
         b.emit_prim(r, PrimOp::RecordGet(sym), &[rec], i64_f(), sp())?
             .1,
-        b.emit_prim(
-            r,
-            PrimOp::RecordWith(sym),
-            &[rec, i],
-            EdgeFact::typed(rec_ty),
-            sp(),
-        )?
-        .1,
+        b.emit_prim(r, PrimOp::RecordWith(sym), &[rec, i], rf, sp())?
+            .1,
         b.emit_prim(r, PrimOp::Neg, &[i], i64_f(), sp())?.1,
         b.emit_prim(r, PrimOp::Abs, &[i], i64_f(), sp())?.1,
         b.emit_prim(r, PrimOp::Not, &[bv], bool_f(), sp())?.1,
-        b.emit_prim(
-            r,
-            PrimOp::Add,
-            &[i, c2],
-            EdgeFact::typed(ZirType::Int),
-            sp(),
-        )?
-        .1,
+        b.emit_prim(r, PrimOp::Add, &[i, c2], wf, sp())?.1,
         b.emit_prim(r, PrimOp::Add, &[f32v, f32v], f32_f(), sp())?.1,
     ];
     let tup = pack_tuple(&mut b, r, &outs)?;
     b.set_region_results(r, &[tup])?;
-    let clif = lower_both(b, true)?;
-    assert!(!clif.is_empty());
+    assert!(!lower_both(b, true)?.is_empty());
     Ok(())
 }
 
@@ -462,8 +413,10 @@ fn ssa_prim_covers_aggregates_and_remaining_scalars() -> TestRes {
 fn ssa_prim_covers_invalid_arity_and_boxed_opcodes() -> TestRes {
     let mut intr = Interner::new();
     let mut b = ModuleBuilder::new();
-    let wi = EdgeFact::typed(ZirType::Int);
-    let wb = EdgeFact::typed(ZirType::Bool);
+    let (wi, wb) = (
+        EdgeFact::typed(ZirType::Int),
+        EdgeFact::typed(ZirType::Bool),
+    );
     let (fid, r, pv) = b.begin_function(
         intr.intern("prim_box_ops"),
         &[p(wi.clone()), p(wi.clone()), p(wb.clone()), p(wb.clone())],
@@ -473,16 +426,16 @@ fn ssa_prim_covers_invalid_arity_and_boxed_opcodes() -> TestRes {
     b.set_entry(fid);
     let (a, c, ba, bb) = (pv[0], pv[1], pv[2], pv[3]);
     let big_neg = Int::from(-1_000_000_000_000_000_000_000_000_i128);
-    let outs = vec![
-        b.emit_const(r, ConstVal::Int(big_neg), wi.clone(), sp())?.1,
-        b.emit_prim(r, PrimOp::Abs, &[a], wi.clone(), sp())?.1,
-        b.emit_prim(r, PrimOp::Pow, &[a, c], wi.clone(), sp())?.1,
-        b.emit_prim(r, PrimOp::BitXor, &[a, c], wi.clone(), sp())?.1,
-        b.emit_prim(r, PrimOp::BitNot, &[a], wi.clone(), sp())?.1,
-        b.emit_prim(r, PrimOp::And, &[ba, bb], wb.clone(), sp())?.1,
-        b.emit_prim(r, PrimOp::Or, &[ba, bb], wb.clone(), sp())?.1,
-        b.emit_prim(r, PrimOp::Xor, &[ba, bb], wb, sp())?.1,
-    ];
+    let mut outs = vec![b.emit_const(r, ConstVal::Int(big_neg), wi.clone(), sp())?.1];
+    for op in [PrimOp::Abs, PrimOp::BitNot] {
+        outs.push(b.emit_prim(r, op, &[a], wi.clone(), sp())?.1);
+    }
+    for op in [PrimOp::Pow, PrimOp::BitXor] {
+        outs.push(b.emit_prim(r, op, &[a, c], wi.clone(), sp())?.1);
+    }
+    for op in [PrimOp::And, PrimOp::Or, PrimOp::Xor] {
+        outs.push(b.emit_prim(r, op, &[ba, bb], wb.clone(), sp())?.1);
+    }
     let tup = pack_tuple(&mut b, r, &outs)?;
     b.set_region_results(r, &[tup])?;
     assert!(!lower_both(b, true)?.is_empty());
