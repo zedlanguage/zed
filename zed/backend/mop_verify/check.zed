@@ -11,6 +11,7 @@
 import consts.{
   BRANCH_UNCOND,
   CHECK_MAX_REG,
+  CHECK_MAX_REGIONS,
   CHECK_REG_STRIDE,
   CHK_ALIGN,
   CHK_BOUNDS,
@@ -88,12 +89,24 @@ local fact_pc(hints: MopHints, k: int) -> int {
   f.pc
 }
 
-/// Validates fact ordering / ranges and builds the [FactIndex] in $O(F \log F)$.
+/// Validates fact ordering / ranges, liveness masks, and region lengths and builds [FactIndex].
 local build_index(n: int, hints: MopHints) -> FactIndex | #hintError {
+  live_bad = hints.live.len != n
+    || hints.region_lens.len > CHECK_MAX_REGIONS
+    || loop r {
+      initial .neg = false;
+      while r < hints.region_lens.len && !neg;
+      neg' = (hints.region_lens[r] else #outOfBounds -> -1) < 0;
+    }.neg
+    || loop pc {
+      initial .neg = false;
+      while pc < hints.live.len && !neg;
+      neg' = (hints.live[pc] else #outOfBounds -> -1) < 0;
+    }.neg;
   st = loop k {
     initial .by_key: Map(int, int) = Map();
     initial .prev = -1;
-    initial .bad = hints.live.len != n;
+    initial .bad = live_bad;
     while k < hints.facts.len && !bad;
     f = hints.facts[k] else #outOfBounds -> PtrFact(pc: -1, reg: 0, region: 0, lo: 0, hi: 0, md: 0, res: 0);
     key = f.pc * CHECK_REG_STRIDE + f.reg;
@@ -161,7 +174,9 @@ local derive_post(hints: MopHints, ix: FactIndex, m: MOp, pc: int, reg: int) -> 
 /// Live-region mask after [m] given the claimed pre-state mask [live].
 local live_post(m: MOp, live: int) -> int {
   r = m.imm;
-  if m.kind == MOP_SYS && m.flag == SYS_FREE && r >= 0 { live - bitAnd(live, shl(1, r)) } else { live }
+  if m.kind == MOP_SYS && m.flag == SYS_FREE && r >= 0 && r < CHECK_MAX_REGIONS {
+    live - bitAnd(live, shl(1, r))
+  } else { live }
 }
 
 /// Successor micro-op indices of [m] at [pc] (`-1` slots unused).

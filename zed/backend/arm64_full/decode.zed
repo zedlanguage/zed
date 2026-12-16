@@ -415,11 +415,11 @@ local dec_ctrl_sys(w: int) -> ArmInst {
     if crm != A64_DIT_DISABLE && crm != A64_DIT_ENABLE { invalid_inst() } else {
       mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, crm, 0, 0)
     }
-  } else if w == 3573751839 {
-    // `NOP` (`0xD503201F`)
-    mk_inst(A64_OP_NOP, 0, 0, 0, 0, 0, 0, 0)
-  } else { invalid_inst() }
+  } else if w == A64_ENC_NOP { mk_inst(A64_OP_NOP, 0, 0, 0, 0, 0, 0, 0) } else { invalid_inst() }
 }
+
+/// Canonical AArch64 `NOP` encoding (`0xD503_201F`).
+local A64_ENC_NOP = 0xD503_201F;
 
 /// Decodes a 32-bit unsigned AArch64 instruction word [w] into its canonical `ArmInst`.
 ///

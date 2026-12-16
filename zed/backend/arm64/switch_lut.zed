@@ -40,58 +40,105 @@ local a64s_patch_u32(buf: [int], off: int, w: int) -> [int] {
 
 // --- Canonical 32-Bit AArch64 Instruction Word Encoders ---
 
-local a64s_nop() -> int = 3573751839;  // 0xD503201F
+local A64S_NOP_WORD = 0xD503_201F;
 
-local a64s_ret() -> int = 3596551104;  // 0xD65F03C0
+local A64S_RET_WORD = 0xD65F_03C0;
 
-local a64s_msr_dit(en: int) -> int = if en != 0 then 3573760351 else 3573760095;
+local A64S_MSR_DIT_ON = 0xD503_415F;
 
-local a64s_mov_rr(xd: int, xs: int) -> int = 2852127712 + xs * 65536 + xd;
+local A64S_MSR_DIT_OFF = 0xD503_405F;
 
-local a64s_add_rr(xd: int, xn: int, xm: int) -> int = 2332033024 + xm * 65536 + xn * 32 + xd;
+local A64S_MOV_RR_BASE = 0xAA00_03E0;
 
-local a64s_sub_rr(xd: int, xn: int, xm: int) -> int = 3405774848 + xm * 65536 + xn * 32 + xd;
+local A64S_ADD_RR_BASE = 0x8B00_0000;
 
-local a64s_eor_rr(xd: int, xn: int, xm: int) -> int = 3388997632 + xm * 65536 + xn * 32 + xd;
+local A64S_SUB_RR_BASE = 0xCB00_0000;
 
-local a64s_and_rr(xd: int, xn: int, xm: int) -> int = 2315255808 + xm * 65536 + xn * 32 + xd;
+local A64S_EOR_RR_BASE = 0xCA00_0000;
 
-local a64s_cmp_rr(xn: int, xm: int) -> int = 3942645791 + xm * 65536 + xn * 32;
+local A64S_AND_RR_BASE = 0x8A00_0000;
 
-local a64s_cmp_zero(xn: int) -> int = 4043309087 + xn * 32;
+local A64S_CMP_RR_BASE = 0xEB00_001F;
 
-local a64s_cset_eq(xd: int) -> int = 2594117600 + xd;
+local A64S_CMP_ZERO_BASE = 0xF100_001F;
 
-local a64s_csel_eq(xd: int, xn: int, xm: int) -> int = 2592079872 + xm * 65536 + xn * 32 + xd;
+local A64S_CSET_EQ_BASE = 0x9A9F_17E0;
 
-local a64s_csel_ne(xd: int, xn: int, xm: int) -> int = 2592083968 + xm * 65536 + xn * 32 + xd;
+local A64S_CSEL_EQ_BASE = 0x9A80_0000;
 
-local a64s_movz(xd: int, imm16: int, hw: int) -> int = 3531603968 + hw * 2097152 + imm16 mod 65536 * 32 + xd;
+local A64S_CSEL_NE_BASE = 0x9A80_1000;
 
-local a64s_movk(xd: int, imm16: int, hw: int) -> int = 4068474880 + hw * 2097152 + imm16 mod 65536 * 32 + xd;
+local A64S_MOVZ_BASE = 0xD280_0000;
+
+local A64S_MOVK_BASE = 0xF280_0000;
+
+local A64S_B_COND_BASE = 0x5400_0000;
+
+local A64S_B_UNCOND_BASE = 0x1400_0000;
+
+local A64S_ADR_BASE = 0x1000_0000;
+
+local A64S_LDR_X0_X10_X9_LSL3 = 0xF869_7940;
+
+local A64S_LDRSW_X11_X10_X9_LSL2 = 0xB8A9_794B;
+
+local A64S_BR_X10_WORD = 0xD61F_0140;
+
+local a64s_nop() -> int = A64S_NOP_WORD;
+
+local a64s_ret() -> int = A64S_RET_WORD;
+
+local a64s_msr_dit(en: int) -> int = if en != 0 then A64S_MSR_DIT_ON else A64S_MSR_DIT_OFF;
+
+local a64s_mov_rr(xd: int, xs: int) -> int = A64S_MOV_RR_BASE + xs * 65536 + xd;
+
+local a64s_add_rr(xd: int, xn: int, xm: int) -> int = A64S_ADD_RR_BASE + xm * 65536 + xn * 32 + xd;
+
+local a64s_sub_rr(xd: int, xn: int, xm: int) -> int = A64S_SUB_RR_BASE + xm * 65536 + xn * 32 + xd;
+
+local a64s_eor_rr(xd: int, xn: int, xm: int) -> int = A64S_EOR_RR_BASE + xm * 65536 + xn * 32 + xd;
+
+local a64s_and_rr(xd: int, xn: int, xm: int) -> int = A64S_AND_RR_BASE + xm * 65536 + xn * 32 + xd;
+
+local a64s_cmp_rr(xn: int, xm: int) -> int = A64S_CMP_RR_BASE + xm * 65536 + xn * 32;
+
+local a64s_cmp_zero(xn: int) -> int = A64S_CMP_ZERO_BASE + xn * 32;
+
+local a64s_cset_eq(xd: int) -> int = A64S_CSET_EQ_BASE + xd;
+
+local a64s_csel_eq(xd: int, xn: int, xm: int) -> int = A64S_CSEL_EQ_BASE + xm * 65536 + xn * 32 + xd;
+
+local a64s_csel_ne(xd: int, xn: int, xm: int) -> int = A64S_CSEL_NE_BASE + xm * 65536 + xn * 32 + xd;
+
+local a64s_movz(xd: int, imm16: int, hw: int) -> int = A64S_MOVZ_BASE
+  + hw * 2097152
+  + imm16 mod 65536 * 32
+  + xd;
+
+local a64s_movk(xd: int, imm16: int, hw: int) -> int = A64S_MOVK_BASE
+  + hw * 2097152
+  + imm16 mod 65536 * 32
+  + xd;
 
 // `B.cond #imm19` (`cond`: 0=EQ, 1=NE, 2=HS/unsigned>=, 11=LT/signed<).
-local a64s_b_cond(word_delta: int, cond: int) -> int = 1409286144 + word_delta mod 524288 * 32 + cond;
+local a64s_b_cond(word_delta: int, cond: int) -> int = A64S_B_COND_BASE + word_delta mod 524288 * 32 + cond;
 
 // `B #imm26` (unconditional PC-relative branch).
-local a64s_b_uncond(word_delta: int) -> int = 335544320 + word_delta mod 67108864;
+local a64s_b_uncond(word_delta: int) -> int = A64S_B_UNCOND_BASE + word_delta mod 67108864;
 
 // `ADR xd, #byte_delta` (signed 21-bit PC-relative byte offset).
 local a64s_adr(xd: int, byte_delta: int) -> int {
   u21 = byte_delta mod 2097152;
   immlo = u21 mod 4;
   immhi = u21 div 4;
-  268435456 + immlo * 536870912 + immhi * 32 + xd
+  A64S_ADR_BASE + immlo * 536870912 + immhi * 32 + xd
 }
 
-// `LDR x0, [x10, x9, LSL #3]` = `0xF8697940` (`4167661888`).
-local a64s_ldr_x0_x10_x9_lsl3() -> int = 4167661888;
+local a64s_ldr_x0_x10_x9_lsl3() -> int = A64S_LDR_X0_X10_X9_LSL3;
 
-// `LDRSW x11, [x10, x9, LSL #2]` = `0xB8A9794B` (`3098114379`).
-local a64s_ldrsw_x11_x10_x9_lsl2() -> int = 3098114379;
+local a64s_ldrsw_x11_x10_x9_lsl2() -> int = A64S_LDRSW_X11_X10_X9_LSL2;
 
-// `BR x10` = `0xD61F0140` (`3592356160`).
-local a64s_br_x10() -> int = 3592356160;
+local a64s_br_x10() -> int = A64S_BR_X10_WORD;
 
 local a64s_emit_imm64(buf: [int], xd: int, imm: int) -> [int] {
   c0 = imm mod 65536;

@@ -179,10 +179,19 @@ ct_check(prog: [MOp], hints: CtHints, entry_secret: int) -> CtReport
   n = prog.len;
   s0 = hints.sec_in[0] else #outOfBounds -> 0;
   d0 = hints.dit_in[0] else #outOfBounds -> CT_DIT_ON;
-  if hints.sec_in.len != n
+  hints_bad = hints.sec_in.len != n
     || hints.dit_in.len != n
+    || entry_secret < 0
     || bitAnd(s0, entry_secret) != entry_secret
-    || d0 != CT_DIT_OFF { #hintError } else {
+    || d0 != CT_DIT_OFF
+    || loop k {
+      initial .bad = false;
+      while k < n && !bad;
+      sk = hints.sec_in[k] else #outOfBounds -> -1;
+      dk = hints.dit_in[k] else #outOfBounds -> -1;
+      bad' = sk < 0 || dk != CT_DIT_OFF && dk != CT_DIT_ON;
+    }.bad;
+  if hints_bad { #hintError } else {
     st = loop pc {
       initial .code = CT_OK;
       initial .sel = 0;

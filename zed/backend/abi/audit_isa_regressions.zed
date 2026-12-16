@@ -53,7 +53,14 @@ import seh_arm64.{
   ARM64_UW_REG_2BIT_MASK,
 };
 
-import seh_cfi.{DW_CFA_DEF_CFA, emit_dwarf_cfi_data, emit_win64_seh, emit_win_arm64_seh, verify_seh_unwind};
+import seh_cfi.{
+  DW_CFA_DEF_CFA,
+  emit_dwarf_cfi_data,
+  emit_win64_seh,
+  emit_win_arm64_seh,
+  verify_seh_unwind,
+  x64_dwarf_reg,
+};
 
 import spec.{
   TARGET_AARCH64_LINUX,
@@ -398,3 +405,10 @@ reg_bug10_win64_seh_xmm128_far(_k: int) -> (bool, int, int) {
     },
   }
 } test { 0 -> (true, 9, LARGE_XMM_OFF) }
+
+/// Regression test for negative ARM64 SEH inputs (must not pack corrupted `.pdata`) and x64 DWARF RSI/RDI.
+reg_bug11_arm64_seh_neg_and_dwarf_reg(_k: int) -> (bool, bool, int, int) {
+  s_neg_frame = emit_win_arm64_seh(DEFAULT_BEGIN_RVA, 64, DEFAULT_XDATA_RVA, -16, 0, 0, false);
+  s_neg_gpr = emit_win_arm64_seh(DEFAULT_BEGIN_RVA, 64, DEFAULT_XDATA_RVA, 32, -1, 0, false);
+  (!s_neg_frame.is_packed_arm64, !s_neg_gpr.is_packed_arm64, x64_dwarf_reg(6), x64_dwarf_reg(7))
+} test { 0 -> (true, true, 4, 5) }

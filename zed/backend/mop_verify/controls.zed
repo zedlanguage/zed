@@ -403,3 +403,37 @@ mv_ct_controls() -> int {
     -5
   } else if !same { -6 } else if !leak_br { -7 } else if !leak_ad { -8 } else { CT_CTRL_PASS_DIGEST }
 }
+
+/// Negative controls for untrusted hint hardening in `mop_check` and `ct_check`: rejects negative `live[0]`,
+/// `region_lens.len > 62`, negative `region_lens`, negative `sec_in`, and non-boolean `dit_in`.
+test_untrusted_hint_hardening(_k: int) -> (bool, bool, bool, bool, bool) {
+  prog = [
+    mk_mop(MOP_LOAD, 2, 1, MOP_NO_REG, 0, 0),
+    mk_mop(MOP_SYS, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, 0, SYS_RET),
+  ];
+  f0 = [PtrFact(pc: 0, reg: 1, region: 0, lo: 0, hi: 0, md: WORD_BYTES, res: 0)];
+  neg_live = match mop_check(prog, MopHints(facts: f0, live: [-1, 0], region_lens: [64], callee_saved: 0)) {
+    #hintError -> true,
+    _ -> false,
+  };
+  too_many_regions = match mop_check(
+    prog,
+    MopHints(facts: f0, live: [1, 1], region_lens: fill(65, 64), callee_saved: 0),
+  ) {
+    #hintError -> true,
+    _ -> false,
+  };
+  neg_rlen = match mop_check(prog, MopHints(facts: f0, live: [1, 1], region_lens: [-8], callee_saved: 0)) {
+    #hintError -> true,
+    _ -> false,
+  };
+  ct_neg_sec = match ct_check(prog, CtHints(sec_in: [-1, 0], dit_in: [CT_DIT_OFF, CT_DIT_OFF]), 0) {
+    #hintError -> true,
+    _ -> false,
+  };
+  ct_bad_dit = match ct_check(prog, CtHints(sec_in: [0, 0], dit_in: [CT_DIT_OFF, 2]), 0) {
+    #hintError -> true,
+    _ -> false,
+  };
+  (neg_live, too_many_regions, neg_rlen, ct_neg_sec, ct_bad_dit)
+} test { 0 -> (true, true, true, true, true) }

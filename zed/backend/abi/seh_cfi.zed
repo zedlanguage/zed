@@ -111,6 +111,16 @@ local SEH_ALIGN_MASK = 3;
 
 local ARM64_XDATA_CW_MASK = 31;
 
+local DWARF_X64_RDX = 1;
+
+local DWARF_X64_RCX = 2;
+
+local DWARF_X64_RBX = 3;
+
+local DWARF_X64_RSI = 4;
+
+local DWARF_X64_RDI = 5;
+
 local DWARF_X64_RBP = 6;
 
 local DWARF_X64_RSP = 7;
@@ -148,11 +158,12 @@ struct CfiData {
 }
 
 /// Maps x86-64 architectural GPR (`0..=15`) to its DWARF register number (`rbp=6, rsp=7, rbx=3, r12..=15`).
-x64_dwarf_reg(r: int) -> int = if r == X64_RAX { 0 } else if r == X64_RCX { 2 } else if r == X64_RDX {
-  1
-} else if r == X64_RBX { X64_RBX } else if r == X64_RSP { DWARF_X64_RSP } else if r == X64_RBP {
-  DWARF_X64_RBP
-} else if r == X64_RSI { X64_RSP } else if r == X64_RDI { X64_RBP } else { r };
+x64_dwarf_reg(r: int) -> int = if r == X64_RAX { 0 } else if r == X64_RCX { DWARF_X64_RCX } else if r
+  == X64_RDX { DWARF_X64_RDX } else if r == X64_RBX { DWARF_X64_RBX } else if r == X64_RSP {
+  DWARF_X64_RSP
+} else if r == X64_RBP { DWARF_X64_RBP } else if r == X64_RSI { DWARF_X64_RSI } else if r == X64_RDI {
+  DWARF_X64_RDI
+} else { r };
 
 local push_x64_alloc_codes(codes: [int], prolog_off: int, alloc_bytes: int) -> [int] {
   if alloc_bytes <= 0 { codes } else if alloc_bytes <= SYSV_RED_ZONE_BYTES {

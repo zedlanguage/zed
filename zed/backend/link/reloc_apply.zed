@@ -103,6 +103,32 @@ local a64_rewrite(buf: [int], pos: int, keep: int, field: int) -> [int] = patch_
   bitAnd(read_u32(buf, pos), keep) + field,
 );
 
+/// 16-byte AArch64 veneer template (`adrp x16, #0; add x16, x16, #0; br x16; nop`).
+local A64_VENEER_TEMPLATE = [
+  0x10,
+  0x00,
+  0x00,
+  0x90,
+  0x10,
+  0x02,
+  0x00,
+  0x91,
+  0x00,
+  0x02,
+  0x1F,
+  0xD6,
+  0x1F,
+  0x20,
+  0x03,
+  0xD5,
+];
+
+/// 12-byte AArch64 import stub template (`adrp x16, #0; ldr x16, [x16, #0]; br x16`).
+local A64_IMP_STUB_TEMPLATE = [0x10, 0x00, 0x00, 0x90, 0x10, 0x02, 0x40, 0xF9, 0x00, 0x02, 0x1F, 0xD6];
+
+/// 6-byte x86-64 RIP-relative import thunk template (`jmp qword ptr [rip + 0]`).
+local X64_IMP_STUB_TEMPLATE = [0xFF, 0x25, 0x00, 0x00, 0x00, 0x00];
+
 /// Patches one relocation site `buf[pos..]` with place address [p], symbol [s], and addend [a].
 ///
 /// ## Params
@@ -113,9 +139,12 @@ local a64_rewrite(buf: [int], pos: int, keep: int, field: int) -> [int] = patch_
 /// - [s]: Symbol value.
 /// - [a]: Addend.
 reloc_patch(buf: [int], pos: int, p: int, kind: int, s: int, a: int) -> [int] | #relocOverflow {
+  width = if is_abs64(kind) then 8 else 4;
   v = s + a - p;
   sa = s + a;
-  if kind == R_X64_PC32 || kind == R_X64_PLT32 || kind == R_X64_GOTPCREL {
+  if pos < 0 || pos + width > buf.len { #relocOverflow } else if kind == R_X64_PC32
+    || kind == R_X64_PLT32
+    || kind == R_X64_GOTPCREL {
     if v < I32_MIN || v > I32_MAX then #relocOverflow else patch_u32(buf, pos, bitAnd(v, MASK_U32))
   } else if is_abs64(kind) { patch_u64(buf, pos, sa) } else if is_branch26(kind) {
     if bitAnd(v, 3) != 0 || v < 0 - A64_BRANCH26_LIMIT || v >= A64_BRANCH26_LIMIT { #relocOverflow } else {
@@ -205,8 +234,7 @@ plan_veneers(img: UnitImage, gc: GcResult, syms: LinkSyms, limit: int, slack: in
 /// - [at]: Veneer virtual address.
 /// - [target]: Final branch destination.
 veneer_bytes(at: int, target: int) -> [int] | #relocOverflow {
-  raw = [0x10, 0x00, 0x00, 0x90, 0x10, 0x02, 0x00, 0x91, 0x00, 0x02, 0x1F, 0xD6, 0x1F, 0x20, 0x03, 0xD5];
-  match reloc_patch(raw, 0, at, R_A64_PAGE21, target, 0) {
+  match reloc_patch(A64_VENEER_TEMPLATE, 0, at, R_A64_PAGE21, target, 0) {
     #relocOverflow -> #relocOverflow,
     p1 -> reloc_patch(p1, 4, at + 4, R_A64_PAGEOFF12, target, 0),
   }
@@ -354,9 +382,8 @@ got_addrs(plan: GotPlan, got_base: int) -> [int] = loop i {
 /// - [at]: Stub virtual address.
 /// - [slot]: GOT / IAT slot address.
 import_stub(a64: bool, at: int, slot: int) -> [int] | #relocOverflow = if a64 {
-  raw = [0x10, 0x00, 0x00, 0x90, 0x10, 0x02, 0x40, 0xF9, 0x00, 0x02, 0x1F, 0xD6];
-  match reloc_patch(raw, 0, at, R_A64_PAGE21, slot, 0) {
+  match reloc_patch(A64_IMP_STUB_TEMPLATE, 0, at, R_A64_PAGE21, slot, 0) {
     #relocOverflow -> #relocOverflow,
     p1 -> reloc_patch(p1, 4, at + 4, R_A64_LDST64_LO12, slot, 0),
   }
-} else { reloc_patch([0xFF, 0x25, 0x00, 0x00, 0x00, 0x00], 2, at + 2, R_X64_PC32, slot, -4) };
+} else { reloc_patch(X64_IMP_STUB_TEMPLATE, 2, at + 2, R_X64_PC32, slot, -4) };

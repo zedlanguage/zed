@@ -104,6 +104,9 @@ I8_MAX = 127;
 /// Maximum register index accepted by the memory-safety checker (`0..=63`).
 CHECK_MAX_REG = 63;
 
+/// Maximum live-region count representable in a non-negative 64-bit signed bitmask (`0..=61`).
+CHECK_MAX_REGIONS = 62;
+
 /// Stride used to pack `(pc, reg)` keys (`64`).
 CHECK_REG_STRIDE = 64;
 

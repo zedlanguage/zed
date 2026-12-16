@@ -49,6 +49,7 @@ import link_bytes.{align_up, append, fill, gb, pad_len, patch_u64, push_cstr, pu
 
 import reloc_apply.{
   LinkSyms,
+  TextLayout,
   apply_section_relocs,
   got_addrs,
   is_branch26,
@@ -63,6 +64,7 @@ import unit_image.{
   SEC_DATA,
   SEC_RODATA,
   SEC_TEXT,
+  GcResult,
   UnitImage,
   ui_gc_sections,
   ui_layout_section,
@@ -172,18 +174,10 @@ local count_live(live: [int]) -> int = loop i {
   n' = n + gb(live, i);
 }.n;
 
-/// Plans sections, GOT, veneers, and patches every relocation.
-///
-/// ## Params
-/// - [img]: Validated image.
-/// - [limit]: AArch64 branch reach used for veneer planning.
-local elf_plan(img: UnitImage, limit: int) -> ElfLayout | #linkError {
-  gc = ui_gc_sections(img);
-  a64 = img.isa == #aarch64;
+/// Iteratively lays out `.text` and converges AArch64 veneer islands until fixed point.
+local elf_plan_text(img: UnitImage, gc: GcResult, a64: bool, text_va: int, limit: int) -> TextLayout {
   na = img.atom_sect.len;
   nr = img.rel_kind.len;
-  page = if a64 then ELF_PAGE_A64 else ELF_PAGE_X64;
-  text_va = ELF_BASE + ELF_TEXT_OFF;
   prov = ui_layout_section(img, gc, SEC_TEXT, text_va, fill(na, 0));
   nbr = loop r {
     initial .n = 0;
@@ -199,7 +193,7 @@ local elf_plan(img: UnitImage, limit: int) -> ElfLayout | #linkError {
   );
   need0 = if a64 then plan_veneers(img, gc, zero_syms, limit, A64_VENEER_SIZE * nbr) else fill(nr, 0);
   tl0 = layout_text_islands(img, gc, need0, text_va, fill(na, 0));
-  tl = if !a64 { tl0 } else {
+  if !a64 { tl0 } else {
     loop step {
       initial .cur_need = need0;
       initial .cur_tl = tl0;
@@ -228,7 +222,21 @@ local elf_plan(img: UnitImage, limit: int) -> ElfLayout | #linkError {
         cur_tl' = layout_text_islands(img, gc, merged.out, text_va, fill(na, 0));
       };
     }.cur_tl
-  };
+  }
+}
+
+/// Plans sections, GOT, veneers, and patches every relocation.
+///
+/// ## Params
+/// - [img]: Validated image.
+/// - [limit]: AArch64 branch reach used for veneer planning.
+local elf_plan(img: UnitImage, limit: int) -> ElfLayout | #linkError {
+  gc = ui_gc_sections(img);
+  a64 = img.isa == #aarch64;
+  na = img.atom_sect.len;
+  page = if a64 then ELF_PAGE_A64 else ELF_PAGE_X64;
+  text_va = ELF_BASE + ELF_TEXT_OFF;
+  tl = elf_plan_text(img, gc, a64, text_va, limit);
   ro_off = align_up(ELF_TEXT_OFF + tl.lay.size, 16);
   ro_va = align_up(text_va + tl.lay.size, page) + ro_off mod page;
   ro = ui_layout_section(img, gc, SEC_RODATA, ro_va, tl.lay.addr);

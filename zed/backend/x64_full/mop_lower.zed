@@ -211,7 +211,13 @@ isa_lower_x64_to_mops(i: X64Inst, pc: int, next_pc: int) -> [MOp] {
       ff = if i.imm == 1 then 0 else 1;
       [mk_mop(MOP_SET_REG, i.dst, i.dst, -1, i.imm, false, 0), mk_mop(MOP_FLAGS, -1, i.dst, -1, 0, false, ff)]
     }
-  } else if op == OP_PUSH_R {
+  } else { lower_x64_mem_bmi_simd(i) }
+}
+
+/// Lowers stack, memory, LEA, BMI, FP, and SIMD x86-64 instructions to canonical micro-ops.
+local lower_x64_mem_bmi_simd(i: X64Inst) -> [MOp] {
+  op = i.op;
+  if op == OP_PUSH_R {
     [
       mk_mop(MOP_SET_REG, REG_RSP, REG_RSP, -1, -STACK_SLOT_BYTES, false, 0),
       mk_mop(MOP_STORE, -1, REG_RSP, i.src, 0, false, 0),

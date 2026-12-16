@@ -13,9 +13,13 @@ import link_bytes.{fill, gb, push_u64};
 
 import link_demos.{words_le};
 
+import reloc_apply.{reloc_patch};
+
 import unit_image.{
   R_A64_ABS64,
   R_A64_CALL26,
+  R_WASM_FUNC_IDX,
+  R_X64_ABS64,
   R_X64_PC32,
   SEC_RODATA,
   SEC_TEXT,
@@ -28,6 +32,8 @@ import unit_image.{
   ui_set_entry,
   unit_image_new,
 };
+
+import wasm32_wasi_link.{wasm32_wasi_link};
 
 local x64_dup_image() -> UnitImage {
   // _start (#0): call w1 (#1); call w2 (#2); call h3 (#5); ret
@@ -161,3 +167,31 @@ test_icf_preserves_addr_taken_distinct_addresses() -> bool {
   div_ok = r_div.folded_count == 0 && gb(r_div.canon_map, 1) == 1 && gb(r_div.canon_map, 2) == 2;
   exp_ok && imp_ok && div_ok
 }
+
+/// Negative controls: `reloc_patch` rejects negative/straddling/OOB offsets and `wasm32_wasi_link` rejects
+/// negative code relocation offsets fail-closed.
+test_reloc_bounds_and_wasm_neg_off(_k: int) -> (bool, bool, bool, bool) {
+  neg_pc32 = match reloc_patch([0, 0, 0, 0], -1, 4096, R_X64_PC32, 4100, 0) {
+    #relocOverflow -> true,
+    _b -> false,
+  };
+  straddle_u32 = match reloc_patch([0, 0, 0, 0], 1, 4096, R_X64_PC32, 4100, 0) {
+    #relocOverflow -> true,
+    _b -> false,
+  };
+  straddle_u64 = match reloc_patch([0, 0, 0, 0, 0, 0, 0], 0, 4096, R_X64_ABS64, 4100, 0) {
+    #relocOverflow -> true,
+    _b -> false,
+  };
+  w0 = ui_add_atom(
+    unit_image_new(#wasm32),
+    "_start",
+    SEC_TEXT,
+    [0x10, 0x80, 0x80, 0x80, 0x80, 0x00, 0x0B],
+    1,
+    0,
+  );
+  w1 = ui_set_entry(ui_add_reloc(w0, 0, -2, R_WASM_FUNC_IDX, 0, TGT_ATOM, 0), 0);
+  wasm_neg = match wasm32_wasi_link(w1) { #linkError -> true, _b -> false };
+  (neg_pc32, straddle_u32, straddle_u64, wasm_neg)
+} test { 0 -> (true, true, true, true) }

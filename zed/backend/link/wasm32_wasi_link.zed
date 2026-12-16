@@ -162,7 +162,7 @@ local patch_code_relocs(
       add = gb(img.rel_add, r);
       if kind == R_WASM_FUNC_IDX {
         fidx = if ext == TGT_IMPORT then gb(imp_fidx, tgt) else gb(atom_fidx, tgt);
-        if fidx < 0 || off + LEB5_WIDTH > buf.len {
+        if fidx < 0 || off < 0 || off + LEB5_WIDTH > buf.len {
           ok' = false;
         } else {
           buf' = patch_uleb5(buf, off, fidx);
@@ -171,6 +171,7 @@ local patch_code_relocs(
         addr = gb(atom_addr, tgt) + add;
         if ext != TGT_ATOM
           || gb(img.atom_sect, tgt) == SEC_TEXT
+          || off < 0
           || off + LEB5_WIDTH > buf.len
           || addr < I32_MIN
           || addr > MASK_U32 {
