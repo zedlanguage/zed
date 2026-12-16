@@ -70,20 +70,46 @@ lower_ffi_call(target: ArchTarget, raw_name: Utf8String, frame_bytes: int) -> Ff
     mangled_symbol: lower_ffi_symbol(target, raw_name),
     arg_gpr_regs: arg_regs,
     shadow_space_bytes: info.shadow_space_bytes,
-    stack_align: if info.isa == #wasm32 then 16 else 16,
+    stack_align: 16,
     needs_chkstk: needs_probe,
     x18_reserved: info.x18_reserved,
     word16_indirect: info.abi == #win64X64,
   )
 }
 
+/// Auto-total map of UTF-8 / UTF-16LE codec boundary constants.
+local UTF = {
+  #asciiLim -> 128,
+  #contLo -> 128,
+  #contHi -> 191,
+  #b2Base -> 192,
+  #b2Lo -> 194,
+  #b2Hi -> 223,
+  #b3Lo -> 224,
+  #b3Hi -> 239,
+  #b4Lo -> 240,
+  #b4Hi -> 244,
+  #b2MinCp -> 2048,
+  #shift6 -> 64,
+  #shift10 -> 1024,
+  #shift12 -> 4096,
+  #shift18 -> 262144,
+  #surHiLo -> 55296,
+  #surHiHi -> 56319,
+  #surLoLo -> 56320,
+  #surLoHi -> 57343,
+  #bmpMax -> 65535,
+  #suppMin -> 65536,
+  #uniMax -> 1114111,
+};
+
 local gb(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
 
 local append_u16_cp(out: [int], cp: int) -> [int] {
-  if cp <= 65535 { out.push(cp) } else {
-    adj = cp - 65536;
-    hi = 55296 + adj div 1024;
-    lo = 56320 + adj mod 1024;
+  if cp <= UTF[#bmpMax] { out.push(cp) } else {
+    adj = cp - UTF[#suppMin];
+    hi = UTF[#surHiLo] + adj div UTF[#shift10];
+    lo = UTF[#surLoLo] + adj mod UTF[#shift10];
     out.push(hi).push(lo)
   }
 }
@@ -103,42 +129,50 @@ utf8_to_utf16le_checked(bytes: [int]) -> [int] | #embeddedNul | #invalidUtf8 {
       err' = 1;
     } else if b0 < 0 {
       err' = 2;
-    } else if b0 < 128 {
+    } else if b0 < UTF[#asciiLim] {
       out' = out.push(b0);
       i' = i + 1;
-    } else if b0 >= 194 && b0 <= 223 && i + 1 < n {
+    } else if b0 >= UTF[#b2Lo] && b0 <= UTF[#b2Hi] && i + 1 < n {
       b1 = gb(bytes, i + 1);
-      if b1 < 128 || b1 > 191 {
+      if b1 < UTF[#contLo] || b1 > UTF[#contHi] {
         err' = 2;
       } else {
-        cp = (b0 - 192) * 64 + (b1 - 128);
+        cp = (b0 - UTF[#b2Base]) * UTF[#shift6] + (b1 - UTF[#contLo]);
         out' = append_u16_cp(out, cp);
         i' = i + 2;
       };
-    } else if b0 >= 224 && b0 <= 239 && i + 2 < n {
+    } else if b0 >= UTF[#b3Lo] && b0 <= UTF[#b3Hi] && i + 2 < n {
       b1 = gb(bytes, i + 1);
       b2 = gb(bytes, i + 2);
-      cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128);
-      valid = b1 >= 128 && b1 <= 191 && b2 >= 128 && b2 <= 191 && cp >= 2048 && (cp < 55296 || cp > 57343);
+      cp = (b0 - UTF[#b3Lo]) * UTF[#shift12] + (b1 - UTF[#contLo]) * UTF[#shift6] + (b2 - UTF[#contLo]);
+      valid = b1 >= UTF[#contLo]
+        && b1 <= UTF[#contHi]
+        && b2 >= UTF[#contLo]
+        && b2 <= UTF[#contHi]
+        && cp >= UTF[#b2MinCp]
+        && (cp < UTF[#surHiLo] || cp > UTF[#surLoHi]);
       if !valid {
         err' = 2;
       } else {
         out' = append_u16_cp(out, cp);
         i' = i + 3;
       };
-    } else if b0 >= 240 && b0 <= 244 && i + 3 < n {
+    } else if b0 >= UTF[#b4Lo] && b0 <= UTF[#b4Hi] && i + 3 < n {
       b1 = gb(bytes, i + 1);
       b2 = gb(bytes, i + 2);
       b3 = gb(bytes, i + 3);
-      cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128);
-      valid = b1 >= 128
-        && b1 <= 191
-        && b2 >= 128
-        && b2 <= 191
-        && b3 >= 128
-        && b3 <= 191
-        && cp >= 65536
-        && cp <= 1114111;
+      cp = (b0 - UTF[#b4Lo]) * UTF[#shift18]
+        + (b1 - UTF[#contLo]) * UTF[#shift12]
+        + (b2 - UTF[#contLo]) * UTF[#shift6]
+        + (b3 - UTF[#contLo]);
+      valid = b1 >= UTF[#contLo]
+        && b1 <= UTF[#contHi]
+        && b2 >= UTF[#contLo]
+        && b2 <= UTF[#contHi]
+        && b3 >= UTF[#contLo]
+        && b3 <= UTF[#contHi]
+        && cp >= UTF[#suppMin]
+        && cp <= UTF[#uniMax];
       if !valid {
         err' = 2;
       } else {
@@ -153,16 +187,19 @@ utf8_to_utf16le_checked(bytes: [int]) -> [int] | #embeddedNul | #invalidUtf8 {
 }
 
 local push_utf8_cp(out: [int], cp: int) -> [int] {
-  if cp < 128 { out.push(cp) } else if cp < 2048 {
-    out.push(192 + cp div 64).push(128 + cp mod 64)
-  } else if cp < 65536 {
-    out.push(224 + cp div 4096).push(128 + cp div 64 mod 64).push(128 + cp mod 64)
+  if cp < UTF[#asciiLim] { out.push(cp) } else if cp < UTF[#b2MinCp] {
+    out.push(UTF[#b2Base] + cp div UTF[#shift6]).push(UTF[#contLo] + cp mod UTF[#shift6])
+  } else if cp < UTF[#suppMin] {
+    out
+      .push(UTF[#b3Lo] + cp div UTF[#shift12])
+      .push(UTF[#contLo] + cp div UTF[#shift6] mod UTF[#shift6])
+      .push(UTF[#contLo] + cp mod UTF[#shift6])
   } else {
     out
-      .push(240 + cp div 262144)
-      .push(128 + cp div 4096 mod 64)
-      .push(128 + cp div 64 mod 64)
-      .push(128 + cp mod 64)
+      .push(UTF[#b4Lo] + cp div UTF[#shift18])
+      .push(UTF[#contLo] + cp div UTF[#shift12] mod UTF[#shift6])
+      .push(UTF[#contLo] + cp div UTF[#shift6] mod UTF[#shift6])
+      .push(UTF[#contLo] + cp mod UTF[#shift6])
   }
 }
 
@@ -179,22 +216,22 @@ utf16le_to_utf8_checked(units: [int]) -> [int] | #embeddedNul | #invalidUtf16 {
     u0 = gb(units, i);
     if u0 == 0 {
       err' = 1;
-    } else if u0 < 0 || u0 > 65535 {
+    } else if u0 < 0 || u0 > UTF[#bmpMax] {
       err' = 2;
-    } else if u0 >= 55296 && u0 <= 56319 {
+    } else if u0 >= UTF[#surHiLo] && u0 <= UTF[#surHiHi] {
       if i + 1 >= n {
         err' = 2;
       } else {
         u1 = gb(units, i + 1);
-        if u1 < 56320 || u1 > 57343 {
+        if u1 < UTF[#surLoLo] || u1 > UTF[#surLoHi] {
           err' = 2;
         } else {
-          cp = 65536 + (u0 - 55296) * 1024 + (u1 - 56320);
+          cp = UTF[#suppMin] + (u0 - UTF[#surHiLo]) * UTF[#shift10] + (u1 - UTF[#surLoLo]);
           out' = push_utf8_cp(out, cp);
           i' = i + 2;
         };
       };
-    } else if u0 >= 56320 && u0 <= 57343 {
+    } else if u0 >= UTF[#surLoLo] && u0 <= UTF[#surLoHi] {
       err' = 2;
     } else {
       out' = push_utf8_cp(out, u0);

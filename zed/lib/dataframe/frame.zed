@@ -404,8 +404,10 @@ local fr_sort_f64(clean: Vec(f64)) -> Vec(f64) {
         initial li = lo;
         initial ri = mid;
         while step < hi - lo;
-        tl = ri >= hi || li < mid && fr_gf(cur, li, 0.0) <= fr_gf(cur, ri, 0.0);
-        out' = out.push(if tl then fr_gf(cur, li, 0.0) else fr_gf(cur, ri, 0.0));
+        la = fr_gf(cur, li, 0.0);
+        ra = fr_gf(cur, ri, 0.0);
+        tl = ri >= hi || li < mid && (if la != la then ra != ra else ra != ra || la <= ra);
+        out' = out.push(if tl then la else ra);
         li' = if tl then li + 1 else li;
         ri' = if tl then ri else ri + 1;
       };

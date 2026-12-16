@@ -39,7 +39,7 @@ local iot_err_tbl(st: int) -> IotTable = IotTable(status: st, n_rows: 0, n_cols:
 
 local iot_err_mat(st: int) -> IotMatrix = IotMatrix(status: st, rows: 0, cols: 0, data: []);
 
-local iot_sqrt_f64(x: f64) -> f64 = if !(x > 0.0) { 0.0 } else {
+local iot_sqrt_f64(x: f64) -> f64 = if !(x > 0.0) { 0.0 } else if !iot_is_finite(x) { x } else {
   hi = loop s {
     initial .m = x;
     initial .sc = 1.0;

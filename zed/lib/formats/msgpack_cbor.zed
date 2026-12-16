@@ -117,7 +117,7 @@ mpcb_mp_validate(buf: [int], max_depth: int, max_items: int) -> MpcbStats
   | #mpLimitExceeded
   | #mpTrailingBytes {
   n = buf.len();
-  if n == 0 { #mpTruncated } else {
+  if max_depth <= 0 || max_items <= 0 { #mpLimitExceeded } else if n == 0 { #mpTruncated } else {
     lp = loop step {
       initial .s: MpcbStep = { pos: 0, rem_st: [1], sp: 1, items: 0, peak: 1, hash: 2166136261, err: 0 };
       while s.sp > 0 && s.err == 0 && step < n * 2 + max_items + 8;
@@ -156,8 +156,12 @@ mpcb_mp_validate(buf: [int], max_depth: int, max_items: int) -> MpcbStats
         } else if b == 0xDE && adv > 0 { mc_read_be(buf, pos + 1, 2) * 2 } else if b == 0xDF && adv > 0 {
           mc_read_be(buf, pos + 1, 4) * 2
         } else { 0 };
+        str_hdr = if b is int[0xA0..=0xBF] { 1 } else if b == 0xD9 { 2 } else if b == 0xDA { 3 } else if b
+          == 0xDB { 5 } else { 0 };
         if adv == -2 { s with { err = 2 } } else if adv < 0 || pos + adv > n {
           s with { err = 1 }
+        } else if str_hdr > 0 && !mc_valid_utf8(buf, pos + str_hdr, pos + adv) {
+          s with { err = 2 }
         } else if children > 0 && (s.sp >= max_depth || children > max_items) { s with { err = 3 } } else {
           nst = if children > 0 then mc_set(dec_st, s.sp, children) else dec_st;
           nsp = if children > 0 then s.sp + 1 else s.sp;
@@ -387,7 +391,7 @@ mpcb_cbor_validate(buf: [int], canonical: bool, max_depth: int, max_items: int) 
   | #cborLimitExceeded
   | #cborTrailingBytes {
   n = buf.len();
-  if n == 0 { #cborTruncated } else {
+  if max_depth <= 0 || max_items <= 0 { #cborLimitExceeded } else if n == 0 { #cborTruncated } else {
     fs = loop step {
       initial .st: CborStep = {
         pos: 0,

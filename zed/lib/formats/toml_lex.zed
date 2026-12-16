@@ -218,10 +218,14 @@ local tm_scan_str(buf: [int], start: int, n: int, q: int, ml: bool) -> TmRes {
       done' = true;
       p' = p + 1;
     } else if ml && b == q && tm_b(buf, p + 1) == q && tm_b(buf, p + 2) == q {
-      ex = if tm_b(buf, p + 3) == q then if tm_b(buf, p + 4) == q then 2 else 1 else 0;
-      done' = true;
-      p' = p + 3 + ex;
-      out' = if ex == 1 { out.push(q) } else if ex == 2 { out.push(q).push(q) } else { out };
+      if tm_b(buf, p + 3) == q && tm_b(buf, p + 4) == q && tm_b(buf, p + 5) == q {
+        err' = 1;
+      } else {
+        ex = if tm_b(buf, p + 3) == q then if tm_b(buf, p + 4) == q then 2 else 1 else 0;
+        done' = true;
+        p' = p + 3 + ex;
+        out' = if ex == 1 { out.push(q) } else if ex == 2 { out.push(q).push(q) } else { out };
+      };
     } else if q == 34 && b == 92 {
       e1 = tm_b(buf, p + 1);
       if ml && e1 is int[9..=10, 13, 32] {
@@ -280,7 +284,7 @@ tm_parse_key_path(buf: [int], start: int, n: int, prefix: [int]) -> TmRes {
       };
       { p: bl.r, bytes: bl.bs, err: if bl.r <= q then 1 else 0 }
     };
-    if seg.err != 0 {
+    if seg.err != 0 || seg.bytes.len() > 65535 {
       err' = 1;
       more' = false;
       p' = q;

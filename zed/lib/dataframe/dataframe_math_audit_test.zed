@@ -1,0 +1,79 @@
+//! Soundness, NaN-ordering, math, and arch UTF-8/UTF-16 regression tests (`PortCaps = []`).
+
+import arch.ffi_bridge.{utf16le_to_utf8_checked, utf8_to_utf16le_checked};
+
+import dataframe.column.{col_make_f64, col_reduce_stats_f, col_sort_f64};
+
+import dataframe.frame.{fr_describe_f};
+
+import dataframe.groupby_join.{gj_groupby_agg};
+
+import dataframe.io_tensor.{iot_cov_or_corr, iot_df_to_matrix, iot_zscore};
+
+import math.{abs_f64, neumaier_sum_f64, pow2_f64, q16_div, q16_mul, q16_scale, q16_sqrt, sqrt_newton_f64};
+
+/// Verifies `col_sort_f64` places NaN deterministically at the end without breaking transitivity.
+test_col_sort_f64_nan_total_order() -> bool {
+  nan = 0.0 / 0.0;
+  sorted = col_sort_f64([3.0, nan, 1.0, nan, -2.0]);
+  v0 = sorted[0] else #outOfBounds -> 0.0;
+  v1 = sorted[1] else #outOfBounds -> 0.0;
+  v2 = sorted[2] else #outOfBounds -> 0.0;
+  v3 = sorted[3] else #outOfBounds -> 0.0;
+  v4 = sorted[4] else #outOfBounds -> 0.0;
+  sorted.len == 5 && v0 == -2.0 && v1 == 1.0 && v2 == 3.0 && v3 != v3 && v4 != v4
+}
+
+/// Verifies empty and mismatched dataframe inputs fail closed across column, frame, groupby, and io_tensor.
+test_dataframe_empty_and_mismatched_fail_closed() -> bool {
+  empty_c = col_make_f64([], []);
+  st_empty = col_reduce_stats_f(empty_c, 1);
+  fr_empty = fr_describe_f([], []);
+  gb_bad = gj_groupby_agg([1, 2], [1], [1, 1], [1.0, 2.0], [1, 1]);
+  m_inf = iot_df_to_matrix([1.0, 1.0 / 0.0, 2.0, 3.0], [1, 1, 1, 1], 2, 2);
+  zs_bad = iot_zscore(m_inf);
+  cv_bad = iot_cov_or_corr(m_inf, true);
+  st_empty.status == -1
+    && fr_empty.status == -1
+    && gb_bad.status == -1
+    && m_inf.status == -1
+    && zs_bad.status == -2
+    && cv_bad.status == -2
+}
+
+/// Verifies `pow2_f64` O(1) out-of-range short-circuits and Q16.16 / Neumaier / sqrt soundness.
+test_math_pow2_extreme_and_q16_soundness() -> bool {
+  big = pow2_f64(1000000);
+  tiny = pow2_f64(-1000000);
+  exact = pow2_f64(10);
+  div0 = q16_div(q16_scale(), 0) else #divByZero -> -999;
+  neg_sq = q16_sqrt(-1) else #domainError -> -888;
+  neg_f = sqrt_newton_f64(-1.0) else #domainError -> -777.0;
+  q_prod = q16_mul(q16_scale() * 3, q16_scale() * 4);
+  s = neumaier_sum_f64([1e16, 1.0, -1e16, 2.0]);
+  big > 1e308
+    && tiny == 0.0
+    && exact == 1024.0
+    && div0 == -999
+    && neg_sq == -888
+    && neg_f == -777.0
+    && q_prod == q16_scale() * 12
+    && abs_f64(s - 3.0) < 1e-12
+}
+
+/// Verifies `arch.ffi_bridge` UTF-8 <-> UTF-16LE supplementary-plane round-trip and negative controls.
+test_arch_utf8_utf16le_supplementary_and_rejects() -> bool {
+  // U+1F600 (grinning face): UTF-8 [0xF0, 0x9F, 0x98, 0x80] <-> UTF-16 [0xD83D, 0xDE00]
+  emoji = [0xF0, 0x9F, 0x98, 0x80];
+  u16: [int] = utf8_to_utf16le_checked(emoji) else (#embeddedNul | #invalidUtf8) -> [];
+  rt: [int] = utf16le_to_utf8_checked(u16) else (#embeddedNul | #invalidUtf16) -> [];
+  nul_ok = match utf8_to_utf16le_checked([65, 0, 66]) { #embeddedNul -> true, _ -> false };
+  sur_ok = match utf16le_to_utf8_checked([0xD800]) { #invalidUtf16 -> true, _ -> false };
+  u16.len == 2
+    && (u16[0] else #outOfBounds -> 0) == 0xD83D
+    && (u16[1] else #outOfBounds -> 0) == 0xDE00
+    && rt.len == 4
+    && (rt[0] else #outOfBounds -> 0) == 0xF0
+    && nul_ok
+    && sur_ok
+}

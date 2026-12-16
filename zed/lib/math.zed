@@ -35,22 +35,34 @@ neumaier_sum_f64(xs: [f64]) -> f64 {
 
 // --- 2. Deterministic Q16.16 Fixed-Point Utilities (Zero Host `libm` Divergence) ---
 
+/// Named integer math constants (Q16.16 scale, minimax denominators, IEEE-754 exponent bounds).
+local MATH_I = {
+  #q16Scale -> 65536,
+  #q16Half -> 32768,
+  #sinFact3 -> 6,
+  #sinFact5 -> 120,
+  #pow2Max -> 1024,
+  #pow2Min -> -1075,
+};
+
 /// Returns the Q16.16 fixed-point unit scale (`65536`).
-q16_scale() -> int = 65536;
+q16_scale() -> int = MATH_I[#q16Scale];
 
 /// Converts integer [n] to Q16.16 fixed-point representation.
-q16_from_int(n: int) -> int = n * 65536;
+q16_from_int(n: int) -> int = n * MATH_I[#q16Scale];
 
 /// Round-half-away-from-zero Q16.16 multiplication of [a] and [b].
 q16_mul(a: int, b: int) -> int {
   prod = a * b;
-  if prod >= 0 then (prod + 32768) div 65536 else 0 - (0 - prod + 32768) div 65536
+  s = MATH_I[#q16Scale];
+  h = MATH_I[#q16Half];
+  if prod >= 0 then (prod + h) div s else 0 - (0 - prod + h) div s
 }
 
 /// Round-half-away-from-zero Q16.16 division of [a] by [b]; returns [#divByZero] when `b == 0`.
 q16_div(a: int, b: int) -> int | #divByZero {
   if b == 0 { #divByZero } else {
-    num = a * 65536;
+    num = a * MATH_I[#q16Scale];
     neg = num < 0 && b > 0 || num > 0 && b < 0;
     anum = if num < 0 then 0 - num else num;
     ab = if b < 0 then 0 - b else b;
@@ -62,7 +74,7 @@ q16_div(a: int, b: int) -> int | #divByZero {
 /// Exact integer Newton-Raphson square root of [x] in Q16.16; fails with [#domainError] for `x < 0`.
 q16_sqrt(x: int) -> int | #domainError {
   if x < 0 { #domainError } else if x == 0 { 0 } else {
-    scaled = x * 65536;
+    scaled = x * MATH_I[#q16Scale];
     lp = loop {
       initial .g = scaled;
       initial done = false;
@@ -84,7 +96,7 @@ q16_sin_quadrant(x: int) -> int {
   x2 = q16_mul(x, x);
   x3 = q16_mul(x2, x);
   x5 = q16_mul(x3, x2);
-  x - x3 div 6 + x5 div 120
+  x - x3 div MATH_I[#sinFact3] + x5 div MATH_I[#sinFact5]
 }
 
 // --- 3. Full-Range Deterministic Pure-Zed `f64` Transcendentals (Bit-Identical Across 4 Tiers) ---
@@ -116,8 +128,10 @@ sqrt_newton_f64(x: f64) -> f64 | #domainError {
   }
 }
 
-/// Computes exact integer power of two `2^exp` for [exp].
-pow2_f64(exp: int) -> f64 {
+/// Computes exact integer power of two `2^exp` for [exp], short-circuiting out-of-range exponents in O(1).
+pow2_f64(exp: int) -> f64 = if exp > MATH_I[#pow2Max] { 1e308 * 1e308 } else if exp < MATH_I[#pow2Min] {
+  0.0
+} else {
   neg = exp < 0;
   ae = if neg then 0 - exp else exp;
   lp = loop {
@@ -130,7 +144,7 @@ pow2_f64(exp: int) -> f64 {
     rem' = shr(rem, 1);
   };
   lp.acc
-}
+};
 
 /// Full-range deterministic IEEE-754 `exp` of [x] over finite `f64` (`[-745.14, 709.782712893384]`).
 exp_det_f64(x: f64) -> f64 {

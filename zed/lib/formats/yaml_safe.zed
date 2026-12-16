@@ -22,6 +22,9 @@ struct TcYamlScanStep {
   lerr: int = 0,
 }
 
+/// Maximum nested flow-collection (`[` / `{`) depth allowed per YAML line.
+local YAML_MAX_FLOW_DEPTH = 64;
+
 /// Reads octet [i] from [buf], or `-1` out of range.
 tc_b(buf: [int], i: int) -> int = if i < 0 || i >= buf.len() then -1 else bitAnd(
   buf[i] else #outOfBounds -> 0,
@@ -275,9 +278,11 @@ local tc_scan_yaml_line(
       q' = if u8 < 0 then q else q + u8;
       lerr' = if u8 < 0 then 1 else 0;
     } else if c is int[91, 123] {
+      too_deep = fstk.len() >= YAML_MAX_FLOW_DEPTH || nodes + lw + 1 > max_nodes;
       q' = q + 1;
-      fstk' = fstk.push(if c == 91 then 1 else 2);
-      lerr' = 0;
+      fstk' = if too_deep then fstk else fstk.push(if c == 91 then 1 else 2);
+      lw' = if too_deep then lw else lw + 1;
+      lerr' = if too_deep then 2 else 0;
     } else if c is int[93, 125] {
       want = if c == 93 then 1 else 2;
       bad = fstk.len() == 0 || tc_get(fstk, fstk.len() - 1, 0) != want;
@@ -393,71 +398,73 @@ yaml_parse_safe(buf: [int], max_alias: int, max_nodes: int) -> TcfgStats
   | #yamlAliasBomb
   | #yamlUnknownAlias {
   n = buf.len();
-  lp = loop {
-    initial .p = tc_bom_off(buf);
-    initial .docs = 1;
-    initial .nodes = 0;
-    initial .aliases = 0;
-    initial .anc: [int] = [];
-    initial .bkt = for _i in 0..<INIT_BKT_CAP { -1 };
-    initial .act: [int] = [];
-    initial .hash = 2166136261;
-    initial .err = 0;
-    while p < n && err == 0;
-    eol = tc_find_eol(buf, p, n);
-    np = tc_next_line(buf, eol, n);
-    ie = tc_line_indent_end(buf, p, eol);
-    ce_raw = if ie < eol && tc_b(buf, ie) == 9 then ie else tc_strip_hash_comment(buf, ie, eol);
-    ce = tc_trim_end_hws(buf, ie, ce_raw);
-    bad_hdr = ie < eol && tc_b(buf, ie) == 9 || !tc_valid_utf8_span(buf, ce_raw, eol);
-    if bad_hdr || ie >= ce {
-      p' = np;
-      err' = if bad_hdr then 1 else 0;
-    } else {
-      b0 = tc_b(buf, ie);
-      is_sep = tc_is_doc_sep(buf, ie, ce);
-      ind = if is_sep then 0 else ie - p;
-      is_dash = !is_sep && b0 == 45 && (ie + 1 == ce || tc_b(buf, ie + 1) == 32);
-      popped = tc_pop_closed(anc, act, ind, is_dash, is_sep, max_nodes);
-      p_anc = popped[0];
-      p_act = popped[1];
-      if is_sep {
+  if max_alias < 0 || max_nodes <= 0 { #yamlAliasBomb } else {
+    lp = loop {
+      initial .p = tc_bom_off(buf);
+      initial .docs = 1;
+      initial .nodes = 0;
+      initial .aliases = 0;
+      initial .anc: [int] = [];
+      initial .bkt = for _i in 0..<INIT_BKT_CAP { -1 };
+      initial .act: [int] = [];
+      initial .hash = 2166136261;
+      initial .err = 0;
+      while p < n && err == 0;
+      eol = tc_find_eol(buf, p, n);
+      np = tc_next_line(buf, eol, n);
+      ie = tc_line_indent_end(buf, p, eol);
+      ce_raw = if ie < eol && tc_b(buf, ie) == 9 then ie else tc_strip_hash_comment(buf, ie, eol);
+      ce = tc_trim_end_hws(buf, ie, ce_raw);
+      bad_hdr = ie < eol && tc_b(buf, ie) == 9 || !tc_valid_utf8_span(buf, ce_raw, eol);
+      if bad_hdr || ie >= ce {
         p' = np;
-        docs' = if b0 == 45 && nodes > 0 then docs + 1 else docs;
-        anc' = p_anc;
-        act' = p_act;
-        err' = 0;
+        err' = if bad_hdr then 1 else 0;
       } else {
-        sc = tc_scan_yaml_line(buf, ie, ce, p_anc, bkt, aliases, nodes, max_alias, max_nodes);
-        if sc.lerr != 0 || nodes + sc.lw > max_nodes {
+        b0 = tc_b(buf, ie);
+        is_sep = tc_is_doc_sep(buf, ie, ce);
+        ind = if is_sep then 0 else ie - p;
+        is_dash = !is_sep && b0 == 45 && (ie + 1 == ce || tc_b(buf, ie + 1) == 32);
+        popped = tc_pop_closed(anc, act, ind, is_dash, is_sep, max_nodes);
+        p_anc = popped[0];
+        p_act = popped[1];
+        if is_sep {
           p' = np;
+          docs' = if b0 == 45 && nodes > 0 then docs + 1 else docs;
           anc' = p_anc;
           act' = p_act;
-          err' = if sc.lerr != 0 then sc.lerr else 2;
-        } else {
-          res = tc_commit_anchor(buf, p_anc, bkt, p_act, sc, ind, is_dash, max_nodes);
-          p' = np;
-          nodes' = nodes + sc.lw;
-          aliases' = aliases + sc.la;
-          anc' = res[0];
-          bkt' = res[1];
-          act' = res[2];
-          hash' = tc_mix(hash, tc_hash_slice(buf, ie, ce));
           err' = 0;
+        } else {
+          sc = tc_scan_yaml_line(buf, ie, ce, p_anc, bkt, aliases, nodes, max_alias, max_nodes);
+          if sc.lerr != 0 || nodes + sc.lw > max_nodes {
+            p' = np;
+            anc' = p_anc;
+            act' = p_act;
+            err' = if sc.lerr != 0 then sc.lerr else 2;
+          } else {
+            res = tc_commit_anchor(buf, p_anc, bkt, p_act, sc, ind, is_dash, max_nodes);
+            p' = np;
+            nodes' = nodes + sc.lw;
+            aliases' = aliases + sc.la;
+            anc' = res[0];
+            bkt' = res[1];
+            act' = res[2];
+            hash' = tc_mix(hash, tc_hash_slice(buf, ie, ce));
+            err' = 0;
+          }
         }
       }
+    };
+    match lp.err {
+      1 -> #yamlSyntaxError,
+      2 -> #yamlAliasBomb,
+      3 -> #yamlUnknownAlias,
+      _ -> TcfgStats(
+        records: lp.docs,
+        entries: lp.nodes,
+        sections: lp.anc.len() div ANC_STRIDE,
+        alias_expansions: lp.aliases,
+        checksum: lp.hash,
+      ),
     }
-  };
-  match lp.err {
-    1 -> #yamlSyntaxError,
-    2 -> #yamlAliasBomb,
-    3 -> #yamlUnknownAlias,
-    _ -> TcfgStats(
-      records: lp.docs,
-      entries: lp.nodes,
-      sections: lp.anc.len() div ANC_STRIDE,
-      alias_expansions: lp.aliases,
-      checksum: lp.hash,
-    ),
   }
 }

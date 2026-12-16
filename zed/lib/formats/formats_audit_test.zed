@@ -1,0 +1,134 @@
+//! Security, UTF-8, and DoS regression tests for `zed/lib/formats/**` and `zed/lib/codec_wire.zed`
+//! (`PortCaps = []`).
+
+import codec_wire.{JsonStats, json_validate_bytes};
+
+import formats.csv_tsv.{CsvtTable, csvt_encode_table};
+
+import formats.msgpack_cbor.{MpcbStats, mpcb_cbor_validate, mpcb_mp_validate};
+
+import formats.toml.{TomlStats, tcfg_parse_toml};
+
+import formats.yaml_safe.{TcfgStats, yaml_parse_safe};
+
+/// Verifies `yaml_parse_safe` caps deeply nested flow collections (`[[[[...]]]]`) and negative limits.
+test_yaml_flow_nesting_dos_and_utf8() -> bool {
+  deep = loop i {
+    initial .acc: [int] = [];
+    while i < 70;
+    acc' = acc.push(91);
+  }.acc;
+  closed = loop i {
+    initial .acc = deep;
+    while i < 70;
+    acc' = acc.push(93);
+  }.acc;
+  r_deep = yaml_parse_safe(closed, 16, 1000)
+    else #yamlAliasBomb -> TcfgStats(records: -2),
+      (#yamlSyntaxError | #yamlUnknownAlias) -> TcfgStats(records: -1);
+  r_neg = yaml_parse_safe([97, 58, 32, 49], -1, 10)
+    else #yamlAliasBomb -> TcfgStats(records: -2),
+      (#yamlSyntaxError | #yamlUnknownAlias) -> TcfgStats(records: -1);
+  r_zero = yaml_parse_safe([97, 58, 32, 49], 4, 0)
+    else #yamlAliasBomb -> TcfgStats(records: -2),
+      (#yamlSyntaxError | #yamlUnknownAlias) -> TcfgStats(records: -1);
+  // Valid UTF-8 multi-byte ("a: café") vs invalid UTF-8 (0xFF)
+  ok_utf8 = yaml_parse_safe([97, 58, 32, 99, 97, 102, 0xC3, 0xA9], 4, 64)
+    else (#yamlSyntaxError | #yamlAliasBomb | #yamlUnknownAlias) -> TcfgStats(records: -1);
+  bad_utf8 = yaml_parse_safe([97, 58, 32, 0xFF, 0xFE], 4, 64)
+    else #yamlSyntaxError -> TcfgStats(records: -3),
+      (#yamlAliasBomb | #yamlUnknownAlias) -> TcfgStats(records: -1);
+  r_deep.records == -2
+    && r_neg.records == -2
+    && r_zero.records == -2
+    && ok_utf8.records == 1
+    && bad_utf8.records == -3
+}
+
+/// Verifies MessagePack `str` enforces strict UTF-8 while `bin` allows arbitrary bytes, and limits fail
+/// closed.
+test_msgpack_str_utf8_and_cbor_limits() -> bool {
+  // fixstr len=2 with invalid UTF-8 (0xFF, 0xFE) -> #mpInvalidByte
+  bad_fixstr = mpcb_mp_validate([0xA2, 0xFF, 0xFE], 8, 32)
+    else #mpInvalidByte -> MpcbStats(items: -2),
+      (#mpTruncated | #mpLimitExceeded | #mpTrailingBytes) -> MpcbStats(items: -1);
+  // str8 len=3 with UTF-8 surrogate (0xED 0xA0 0x80) -> #mpInvalidByte
+  bad_str8 = mpcb_mp_validate([0xD9, 3, 0xED, 0xA0, 0x80], 8, 32)
+    else #mpInvalidByte -> MpcbStats(items: -2),
+      (#mpTruncated | #mpLimitExceeded | #mpTrailingBytes) -> MpcbStats(items: -1);
+  // fixstr "café" (valid UTF-8) -> accepted
+  ok_str = mpcb_mp_validate([0xA5, 99, 97, 102, 0xC3, 0xA9], 8, 32)
+    else (#mpTruncated | #mpInvalidByte | #mpLimitExceeded | #mpTrailingBytes) -> MpcbStats(items: -1);
+  // bin8 with raw non-UTF-8 bytes (0xFF, 0xFE) -> accepted
+  ok_bin = mpcb_mp_validate([0xC4, 2, 0xFF, 0xFE], 8, 32)
+    else (#mpTruncated | #mpInvalidByte | #mpLimitExceeded | #mpTrailingBytes) -> MpcbStats(items: -1);
+  // Zero/negative limits fail closed
+  mp_lim = mpcb_mp_validate([0x01], 0, 8)
+    else #mpLimitExceeded -> MpcbStats(items: -3),
+      (#mpTruncated | #mpInvalidByte | #mpTrailingBytes) -> MpcbStats(items: -1);
+  cbor_lim = mpcb_cbor_validate([0x01], true, 8, 0)
+    else #cborLimitExceeded -> MpcbStats(items: -3),
+      (#cborTruncated | #cborNonCanonical | #cborTrailingBytes) -> MpcbStats(items: -1);
+  bad_fixstr.items == -2
+    && bad_str8.items == -2
+    && ok_str.items == 1
+    && ok_bin.items == 1
+    && mp_lim.items == -3
+    && cbor_lim.items == -3
+}
+
+/// Verifies `csvt_encode_table` fails closed on out-of-bounds or negative table descriptors.
+test_csvt_encode_table_oob_fail_closed() -> bool {
+  oob_row = CsvtTable(
+    data: [65, 66],
+    field_offs: [0],
+    field_lens: [2],
+    row_field_offs: [0],
+    row_field_lens: [5],
+    row_count: 1,
+  );
+  oob_data = CsvtTable(
+    data: [65, 66],
+    field_offs: [0],
+    field_lens: [10],
+    row_field_offs: [0],
+    row_field_lens: [1],
+    row_count: 1,
+  );
+  r1 = match csvt_encode_table(oob_row, 2, 44, false) { #invalidConfig -> true, _ -> false };
+  r2 = match csvt_encode_table(oob_data, 2, 44, false) { #invalidConfig -> true, _ -> false };
+  r1 && r2
+}
+
+/// Verifies TOML 6-quote multiline string rejection and 32-bit inline table namespace isolation.
+test_toml_six_quotes_and_inline_tables() -> bool {
+  // s = """""" (6 consecutive quotes inside/closing is invalid TOML 1.0)
+  bad_6q = [115, 32, 61, 32, 34, 34, 34, 34, 34, 34, 34, 34, 34];
+  r_bad = tcfg_parse_toml(bad_6q)
+    else #tomlSyntaxError -> TomlStats(entries: -2), #tomlDuplicateKey -> TomlStats(entries: -3);
+  // s = """a""""" (valid TOML 1.0: content `a""`)
+  ok_5q = [115, 32, 61, 32, 34, 34, 34, 97, 34, 34, 34, 34, 34];
+  r_ok = tcfg_parse_toml(ok_5q) else (#tomlSyntaxError | #tomlDuplicateKey) -> TomlStats(entries: -1);
+  // Distinct inline tables in array with same key name `k` must succeed
+  ok_it = [97, 61, 91, 123, 107, 61, 49, 125, 44, 123, 107, 61, 50, 125, 93];
+  r_it = tcfg_parse_toml(ok_it) else (#tomlSyntaxError | #tomlDuplicateKey) -> TomlStats(entries: -1);
+  r_bad.entries == -2 && r_ok.entries == 1 && r_it.entries == 1
+}
+
+/// Verifies `json_validate_bytes` rejects negative `max_depth`, lone surrogates, and accepts multi-byte
+/// UTF-8.
+test_codec_wire_json_depth_and_utf8() -> bool {
+  r_neg = json_validate_bytes([49], -1)
+    else #jsonDepthExceeded -> JsonStats(values: -2),
+      (#jsonSyntaxError | #jsonInvalidEscape | #jsonTrailingBytes) -> JsonStats(values: -1);
+  // Multi-byte UTF-8 ("café\n") before escape and closing quote
+  ok_utf8 = json_validate_bytes([34, 99, 97, 102, 0xC3, 0xA9, 92, 110, 34], 4)
+    else (#jsonSyntaxError | #jsonDepthExceeded | #jsonInvalidEscape | #jsonTrailingBytes) -> JsonStats(
+      values: -1,
+    );
+  // Lone high surrogate "\uD800"
+  bad_sur = json_validate_bytes([34, 92, 117, 68, 56, 48, 48, 34], 4)
+    else #jsonInvalidEscape -> JsonStats(values: -3),
+      (#jsonSyntaxError | #jsonDepthExceeded | #jsonTrailingBytes) -> JsonStats(values: -1);
+  r_neg.values == -2 && ok_utf8.values == 1 && bad_sur.values == -3
+}

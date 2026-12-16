@@ -177,30 +177,46 @@ csvt_encode_table(tbl: CsvtTable, mode: int, sep: int, crlf: bool) -> [int]
     || !(sep is int[1..=255])
     || sep is int[10, 13]
     || mode < 2 && sep != 9
-    || mode == 2 && sep == 34 { #invalidConfig } else {
+    || mode == 2 && sep == 34
+    || tbl.row_count < 0
+    || tbl.row_count > tbl.row_field_offs.len()
+    || tbl.row_count > tbl.row_field_lens.len() { #invalidConfig } else {
     enc = loop r {
       initial .out: [int] = [];
-      initial .bad = false;
-      while r < tbl.row_count && !bad;
-      r_off = ct_get(tbl.row_field_offs, r, 0);
-      r_len = ct_get(tbl.row_field_lens, r, 0);
-      row_st = loop c {
-        initial .acc = out;
-        initial .err = false;
-        while c < r_len && !err;
-        fi = r_off + c;
-        f_off = ct_get(tbl.field_offs, fi, 0);
-        f_len = ct_get(tbl.field_lens, fi, 0);
-        forbid = mode == 0 && ct_has_tsv_forbidden(tbl.data, f_off, f_len);
-        sep_acc = if !forbid && c > 0 { acc.push(sep) } else { acc };
-        fq = mode == 2 && r_len == 1 && f_len == 0;
-        err' = forbid;
-        acc' = if forbid { acc } else { ct_push_field(sep_acc, tbl.data, f_off, f_len, mode, sep, fq) };
+      initial .err_code = 0;
+      while r < tbl.row_count && err_code == 0;
+      r_off = ct_get(tbl.row_field_offs, r, -1);
+      r_len = ct_get(tbl.row_field_lens, r, -1);
+      if r_off < 0
+        || r_len < 0
+        || r_off > tbl.field_offs.len()
+        || r_len > tbl.field_offs.len() - r_off
+        || r_off + r_len > tbl.field_lens.len() {
+        err_code' = 2;
+      } else {
+        row_st = loop c {
+          initial .acc = out;
+          initial .ec = 0;
+          while c < r_len && ec == 0;
+          fi = r_off + c;
+          f_off = ct_get(tbl.field_offs, fi, -1);
+          f_len = ct_get(tbl.field_lens, fi, -1);
+          bad_b = f_off < 0 || f_len < 0 || f_off > tbl.data.len() || f_len > tbl.data.len() - f_off;
+          forbid = !bad_b && mode == 0 && ct_has_tsv_forbidden(tbl.data, f_off, f_len);
+          sep_acc = if !bad_b && !forbid && c > 0 { acc.push(sep) } else { acc };
+          fq = mode == 2 && r_len == 1 && f_len == 0;
+          ec' = if bad_b then 2 else if forbid then 1 else 0;
+          acc' = if bad_b || forbid { acc } else {
+            ct_push_field(sep_acc, tbl.data, f_off, f_len, mode, sep, fq)
+          };
+        };
+        err_code' = row_st.ec;
+        out' = if row_st.ec != 0 { out } else if crlf { row_st.acc.push(13).push(10) } else {
+          row_st.acc.push(10)
+        };
       };
-      bad' = row_st.err;
-      out' = if row_st.err { out } else if crlf { row_st.acc.push(13).push(10) } else { row_st.acc.push(10) };
     };
-    if enc.bad { #tsvForbiddenChar } else { enc.out }
+    if enc.err_code == 1 { #tsvForbiddenChar } else if enc.err_code == 2 { #invalidConfig } else { enc.out }
   }
 }
 
