@@ -1,11 +1,14 @@
-//! Automatic `W7` codegen policy, ZIR `ddg_ranks`/`Theta` certified 2D `(1, 1)`
-//! hyperplane wavefront detection, and lowering plan descriptors.
+//! Automatic `W7` / `O20` codegen policy, ZIR `ddg_ranks`/`Theta` certified 2D `(1, 1)`
+//! hyperplane wavefront detection, dense unboxed `FlatI64` support, and lowering plan descriptors.
 
 pub(crate) mod dispatch;
 mod emit;
 pub mod extract;
 mod extract_body;
 mod family_ir;
+mod o20_ir;
+#[cfg(test)]
+mod o20_wavefront_fast_tests;
 #[cfg(test)]
 mod o3b_cov_tests;
 #[cfg(test)]
@@ -38,9 +41,11 @@ use crate::strategy::{TargetKind, target_profile};
 pub(crate) use dispatch::{LoweredWavefront2DFamily, emit_theta_entry_or_wf_fast_path};
 pub(crate) use emit::lower_wavefront_tiled_2d_family_into_module;
 pub use emit::{
-    CompiledWavefrontTiled2DKernel, compile_wavefront_tiled_2d_jit, dump_wavefront_tiled_2d_clif,
-    emit_wavefront_tiled_2d_object, exec_wavefront_tiled_edit_jit,
-    lower_wavefront_tiled_2d_into_module,
+    CompiledWavefrontTiled2DKernel, compile_wavefront_tiled_2d_jit,
+    compile_wavefront_tiled_2d_jit_ex, dump_wavefront_tiled_2d_clif,
+    dump_wavefront_tiled_2d_clif_ex, emit_wavefront_tiled_2d_object,
+    emit_wavefront_tiled_2d_object_ex, exec_wavefront_tiled_edit_jit,
+    exec_wavefront_tiled_flat_i64_jit, lower_wavefront_tiled_2d_into_module,
 };
 pub use extract::{ExtractedWavefront2DFamily, SeqInputBinding, extract_wavefront_2d_families};
 pub use unswitch::{
@@ -48,7 +53,29 @@ pub use unswitch::{
     classify_tile_region, unswitch_wavefront_2d_interior_body,
 };
 
-/// C-ABI environment header passed via `env_ptr` to compiled 2D tiled wavefront kernels.
+/// Sequence element representation consumed by compiled 2D tiled wavefront kernels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WavefrontElemKind {
+    /// Packed `u8` byte sequences (`1` byte per element, zero-extended to `i64`).
+    #[default]
+    BytesU8,
+    /// Dense unboxed `FlatI64` symbol sequences (`8` bytes per `i64` element).
+    DenseI64,
+}
+
+impl WavefrontElemKind {
+    /// Returns the element byte stride (`1` for `BytesU8`, `8` for `DenseI64`).
+    #[inline]
+    #[must_use]
+    pub const fn byte_size(self) -> i64 {
+        match self {
+            Self::BytesU8 => 1,
+            Self::DenseI64 => 8,
+        }
+    }
+}
+
+/// C-ABI environment header passed via `env_ptr` to byte-indexed 2D tiled wavefront kernels.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct WavefrontEditEnv {
@@ -56,6 +83,18 @@ pub struct WavefrontEditEnv {
     pub a_ptr: *const u8,
     /// Pointer to input byte sequence `b` (length `>= n`).
     pub b_ptr: *const u8,
+    /// Row stride `n + 1` used when encoding deterministic failing `cell_idx = r * (n + 1) + c`.
+    pub cols_stride: usize,
+}
+
+/// C-ABI environment header passed via `env_ptr` to dense unboxed `FlatI64` 2D wavefront kernels.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WavefrontFlatI64Env {
+    /// Pointer to dense unboxed `i64` sequence `a` (length `>= m`).
+    pub a_ptr: *const i64,
+    /// Pointer to dense unboxed `i64` sequence `b` (length `>= n`).
+    pub b_ptr: *const i64,
     /// Row stride `n + 1` used when encoding deterministic failing `cell_idx = r * (n + 1) + c`.
     pub cols_stride: usize,
 }
@@ -109,6 +148,8 @@ pub enum SerialFallbackReason {
     TargetNoThreads,
     /// Explicit `--no-threads` flag disabled multi-threaded dispatch.
     NoThreadsFlag,
+    /// Function is marked `@cryptosafe`, forbidding parallel thread-pool dispatch.
+    CryptosafeBarrier,
     /// Schedule is not a certified 2D `(1, 1)` unit anti-diagonal hyperplane.
     NonUnitAntiDiagNormal,
     /// Grid cell volume `m * n` is strictly below `min_work_quantum`.
@@ -173,6 +214,23 @@ pub fn decide_wavefront_2d_dispatch(
         tile_r: policy.tile_r,
         tile_c: policy.tile_c,
     }
+}
+
+/// Decides tiled parallel vs inline serial dispatch while enforcing `@cryptosafe` isolation.
+#[must_use]
+pub fn decide_wavefront_2d_dispatch_guarded(
+    schedule: &HyperplaneSchedule,
+    m: usize,
+    n: usize,
+    policy: WavefrontDispatchPolicy,
+    cryptosafe: bool,
+) -> WavefrontDispatchDecision {
+    if cryptosafe {
+        return WavefrontDispatchDecision::InlineSerialRing2 {
+            reason: SerialFallbackReason::CryptosafeBarrier,
+        };
+    }
+    decide_wavefront_2d_dispatch(schedule, m, n, policy)
 }
 
 /// Decides tiled parallel vs inline serial dispatch for a 2D [`SkewSchedule2D`].
@@ -327,11 +385,17 @@ impl WavefrontTiled2DPlan {
     /// Resolves whether parallel tiled dispatch is emitted for this plan.
     #[must_use]
     pub fn should_emit_parallel_dispatch(&self) -> bool {
+        self.should_emit_parallel_dispatch_guarded(false)
+    }
+
+    /// Resolves whether parallel tiled dispatch is emitted, enforcing `@cryptosafe` isolation.
+    #[must_use]
+    pub fn should_emit_parallel_dispatch_guarded(&self, cryptosafe: bool) -> bool {
         let (m, n) = self
             .static_dims
             .unwrap_or((self.policy.min_work_quantum, 1));
         matches!(
-            decide_wavefront_2d_dispatch(&self.schedule, m, n, self.policy),
+            decide_wavefront_2d_dispatch_guarded(&self.schedule, m, n, self.policy, cryptosafe),
             WavefrontDispatchDecision::ParallelTiledAntiDiag { .. }
         )
     }

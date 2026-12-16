@@ -1,0 +1,270 @@
+//! Call-Boundary Live-Range Splitting & Bidirectional Hint Propagation for `regalloc_opt.zed`
+//! (`zed/backend/abi/regalloc_split.zed`).
+//!
+//! Pure module (`PortCaps = []`). Provides `O((N + C) log C)` call-boundary splitting when callee-saved
+//! registers saturate, bidirectional forward + phi-backedge hint propagation, and shared `RC=1` heap helpers.
+
+import consts.{
+  NO_REG,
+  RA_END_SHIFT,
+  RA_HINT_PROP_PASSES,
+  RA_SLOT_MASK,
+  RA_SLOT_SHIFT,
+  RA_VID_MASK,
+  RA_VID_MULT,
+};
+
+import reg_model.{ArchRegModel, arch_gpr_is_allocatable, arch_vec_is_allocatable};
+
+import regalloc.{RaProgram};
+
+import regalloc_coalesce.{RaMoveHints};
+
+import regalloc_heap.{first_call_in_range, iheap_build, iheap_pop};
+
+import util.{fill_i, gi, mask_has, si};
+
+/// Maximum loop nesting depth exponent for spill weighting (`5`, giving `8^5 = 32768`).
+RA_MAX_LOOP_DEPTH = 5;
+
+/// Bit shift per loop nesting level (`3`, i.e. `8x` spill cost per nested loop level).
+local RA_LOOP_WEIGHT_SHIFT = 3;
+
+/// Spill-weighting, rematerialization, and call-splitting policy for [wimmer_franz_alloc_opt].
+struct RaSpillPolicy { loop_depth: [int], is_remat: [int], enable_call_split: bool }
+
+/// Builds a default [RaSpillPolicy] (depth `0`, non-rematerializable, call splitting disabled).
+ra_spill_policy_default(num_vregs: int) -> RaSpillPolicy = RaSpillPolicy(
+  loop_depth: fill_i(num_vregs, 0),
+  is_remat: fill_i(num_vregs, 0),
+  enable_call_split: false,
+);
+
+/// Computes loop-depth spill weight (`8^clamp(depth, 0..=5)`).
+spill_weight_for_depth(depth: int) -> int {
+  d = if depth < 0 then 0 else if depth > RA_MAX_LOOP_DEPTH then RA_MAX_LOOP_DEPTH else depth;
+  shl(1, d * RA_LOOP_WEIGHT_SHIFT)
+}
+
+/// Computes effective spill cost (`0` for rematerializable constants/addresses, else loop-depth weight).
+vreg_spill_cost(policy: RaSpillPolicy, vid: int) -> int = if gi(policy.is_remat, vid, 0) != 0 { 0 } else {
+  spill_weight_for_depth(gi(policy.loop_depth, vid, 0))
+};
+
+/// Validates that no fixed-register constraint targets a reserved or non-allocatable register.
+check_opt_fixed_valid(model: ArchRegModel, prog: RaProgram) -> bool = loop i {
+  initial .ok = true;
+  while i < prog.num_vregs && ok;
+  fr = gi(prog.fixed_reg, i, NO_REG);
+  if fr >= 0 {
+    iv = gi(prog.is_vec, i, 0) != 0;
+    allowed = if iv then arch_vec_is_allocatable(model, fr) else arch_gpr_is_allocatable(model, fr);
+    if !allowed {
+      ok' = false;
+    };
+  };
+}.ok;
+
+/// Sorts interval IDs by `(start_pos, vid)` in `O(N log N)` using Floyd bottom-up min-heap construction.
+sort_opt_intervals_heap(prog: RaProgram) -> [int] {
+  n = prog.num_vregs;
+  raw = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(gi(prog.start_pos, i, 0) * RA_VID_MULT + i);
+  }.out;
+  loop {
+    initial h = iheap_build(raw);
+    initial hl = n;
+    initial .order: [int] = [];
+    while hl > 0;
+    vid = bitAnd(gi(h, 0, 0), RA_VID_MASK);
+    (h1, hl1) = iheap_pop(h, hl);
+    h' = h1;
+    hl' = hl1;
+    order' = order.push(vid);
+  }.order
+}
+
+/// Expires active intervals ending strictly before [cur_start] in `O(log K)` per expired interval.
+expire_opt_active(hd: [int], hlen: int, av: [int], ae: [int], ac: int, cur_start: int) -> (
+  [int],
+  int,
+  [int],
+  [int],
+  int,
+) {
+  res = loop {
+    initial .d = hd;
+    initial .hl = hlen;
+    initial .v = av;
+    initial .e = ae;
+    initial .c = ac;
+    while hl > 0 && shr(gi(d, 0, 0), RA_END_SHIFT) < cur_start;
+    top = gi(d, 0, 0);
+    vid = bitAnd(shr(top, RA_SLOT_SHIFT), RA_VID_MASK);
+    sl = bitAnd(top, RA_SLOT_MASK);
+    if gi(v, sl, NO_REG) == vid {
+      v' = si(v, sl, NO_REG);
+      e' = si(e, sl, NO_REG);
+      c' = c - 1;
+    };
+    (nd, nhl) = iheap_pop(d, hl);
+    d' = nd;
+    hl' = nhl;
+  };
+  (res.d, res.hl, res.v, res.e, res.c)
+}
+
+/// Finds the first free pool slot in `[lo..hi)` not excluded by [avoid].
+find_opt_free_slot(av: [int], pool_regs: [int], lo: int, hi: int, avoid: int) -> int = loop s {
+  initial .found = NO_REG;
+  while s < hi && found < 0;
+  if s >= lo && gi(av, s, NO_REG) < 0 && !mask_has(avoid, gi(pool_regs, s, NO_REG)) {
+    found' = s;
+  };
+}.found;
+
+/// Collects physical callee-saved registers that were used in [used].
+collect_opt_callee(pool_regs: [int], is_callee: [int], used: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < pool_regs.len;
+  if gi(is_callee, i, 0) != 0 && gi(used, i, 0) != 0 {
+    out' = out.push(gi(pool_regs, i, 0));
+  };
+}.out;
+
+/// Propagates ABI preference hints and bidirectional copy/phi-backedge partner links in `O(N + M)`.
+propagate_hints_bidir(prog: RaProgram, hints: RaMoveHints) -> ([int], [int]) {
+  n = prog.num_vregs;
+  m = if hints.copy_dst.len < hints.copy_src.len then hints.copy_dst.len else hints.copy_src.len;
+  p0 = loop v {
+    initial .arr = fill_i(n, NO_REG);
+    while v < n;
+    pr = gi(hints.pref_reg, v, NO_REG);
+    if pr >= 0 {
+      arr' = si(arr, v, pr);
+    };
+  }.arr;
+  partner = loop i {
+    initial .ps = fill_i(n, NO_REG);
+    while i < m;
+    d = gi(hints.copy_dst, i, NO_REG);
+    s = gi(hints.copy_src, i, NO_REG);
+    if d >= 0 && d < n && s >= 0 && s < n && d != s && gi(prog.is_vec, d, 0) == gi(prog.is_vec, s, 0) {
+      sd = gi(prog.start_pos, d, 0);
+      ss = gi(prog.start_pos, s, 0);
+      earlier = if ss <= sd then s else d;
+      later = if ss <= sd then d else s;
+      if gi(ps, later, NO_REG) < 0 {
+        ps' = si(ps, later, earlier);
+      };
+    };
+  }.ps;
+  eff = loop pass {
+    initial .ep = p0;
+    while pass < RA_HINT_PROP_PASSES;
+    ep' = loop i {
+      initial .cur = ep;
+      while i < m;
+      d = gi(hints.copy_dst, i, NO_REG);
+      s = gi(hints.copy_src, i, NO_REG);
+      if d >= 0 && d < n && s >= 0 && s < n && gi(prog.is_vec, d, 0) == gi(prog.is_vec, s, 0) {
+        pd = gi(cur, d, NO_REG);
+        ps = gi(cur, s, NO_REG);
+        if pd >= 0 && ps < 0 {
+          cur' = si(cur, s, pd);
+        } else if ps >= 0 && pd < 0 {
+          cur' = si(cur, d, ps);
+        };
+      };
+    }.cur;
+  }.ep;
+  (eff, partner)
+}
+
+/// Splits call-crossing intervals at the first call boundary in `O((N + C) log C)` when callee-saved
+/// registers are saturated, enabling caller-saved allocation on both pre-call and post-call segments.
+split_at_call_boundaries(model: ArchRegModel, prog: RaProgram, hints: RaMoveHints, policy: RaSpillPolicy) -> (
+  RaProgram,
+  RaMoveHints,
+  RaSpillPolicy,
+  [int],
+  int,
+) = if !policy.enable_call_split || prog.call_positions.len == 0 {
+  (prog, hints, policy, fill_i(prog.num_vregs, 0), 0)
+} else {
+  cal_gpr = model.pool_gpr_regs.len - model.pool_gpr_caller_count;
+  cal_vec = model.pool_vec_regs.len - model.pool_vec_caller_count;
+  run_call_split(prog, hints, policy, cal_gpr, cal_vec)
+};
+
+local run_call_split(
+  prog: RaProgram,
+  hints: RaMoveHints,
+  policy: RaSpillPolicy,
+  cal_gpr: int,
+  cal_vec: int,
+) -> (RaProgram, RaMoveHints, RaSpillPolicy, [int], int) {
+  n = prog.num_vregs;
+  st = loop i {
+    initial .sp = prog.start_pos;
+    initial .ep = prog.end_pos;
+    initial .iv = prog.is_vec;
+    initial .fx = prog.fixed_reg;
+    initial .oc = prog.op_class;
+    initial .s0 = prog.src0_vreg;
+    initial .s1 = prog.src1_vreg;
+    initial .cd = hints.copy_dst;
+    initial .cs = hints.copy_src;
+    initial .pr = hints.pref_reg;
+    initial .ld = policy.loop_depth;
+    initial .rm = policy.is_remat;
+    initial .sv = fill_i(n, 0);
+    initial .sc = 0;
+    initial .cg = 0;
+    initial .cv = 0;
+    while i < n;
+    s_p = gi(sp, i, 0);
+    e_p = gi(ep, i, s_p);
+    is_v = gi(iv, i, 0) != 0;
+    call_p = first_call_in_range(prog.call_positions, s_p, e_p);
+    if call_p >= 0 && gi(fx, i, NO_REG) < 0 && gi(rm, i, 0) == 0 {
+      used_c = if is_v then cv else cg;
+      cap_c = if is_v then cal_vec else cal_gpr;
+      if used_c < cap_c {
+        cv' = if is_v then cv + 1 else cv;
+        cg' = if is_v then cg else cg + 1;
+      } else {
+        new_id = sp.len;
+        ep' = si(ep, i, call_p - 1).push(e_p);
+        sp' = sp.push(call_p + 1);
+        iv' = iv.push(gi(iv, i, 0));
+        fx' = fx.push(NO_REG);
+        oc' = oc.push(gi(oc, i, 0));
+        s0' = s0.push(NO_REG);
+        s1' = s1.push(NO_REG);
+        cd' = cd.push(new_id);
+        cs' = cs.push(i);
+        pr' = pr.push(gi(pr, i, NO_REG));
+        ld' = ld.push(gi(ld, i, 0));
+        rm' = rm.push(0);
+        sv' = si(sv, i, 1).push(1);
+        sc' = sc + 1;
+      };
+    };
+  };
+  np = prog with {
+    num_vregs = st.sp.len,
+    start_pos = st.sp,
+    end_pos = st.ep,
+    is_vec = st.iv,
+    fixed_reg = st.fx,
+    op_class = st.oc,
+    src0_vreg = st.s0,
+    src1_vreg = st.s1,
+  };
+  nh = RaMoveHints(copy_dst: st.cd, copy_src: st.cs, pref_reg: st.pr);
+  npol = policy with { loop_depth = st.ld, is_remat = st.rm };
+  (np, nh, npol, st.sv, st.sc)
+}
