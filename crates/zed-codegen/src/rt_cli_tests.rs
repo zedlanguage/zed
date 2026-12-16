@@ -430,7 +430,11 @@ fn build_main_args_oom_rolls_back_with_zero_leaks() {
             Some(none_names),
             &crate::AotConfig::default(),
             ExitReclaimPolicy::FullTeardownVerify,
-            false,
+            crate::obj_emit_main::MainShimFlags {
+                has_foreign_imports: false,
+                uses_ports: false,
+                ret_is_slim_scalar: false,
+            },
         )
         .is_err()
     );
@@ -451,7 +455,11 @@ fn build_main_args_oom_rolls_back_with_zero_leaks() {
             None,
             &crate::AotConfig::default(),
             ExitReclaimPolicy::ExitNoFreePure,
-            true,
+            crate::obj_emit_main::MainShimFlags {
+                has_foreign_imports: true,
+                uses_ports: false,
+                ret_is_slim_scalar: false,
+            },
         )
         .is_err()
     );

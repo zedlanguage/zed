@@ -199,3 +199,21 @@ fn prunes_eh_frame_and_skips_oob_alloc_error_hook_section() {
     assert_eq!(prune_elf64_rel_panic_roots(&mut obj), 2);
     assert!(cstr_at(b"no_nul", 0).is_none());
 }
+
+#[test]
+fn recognizes_extended_diverging_panic_and_unwrap_roots() {
+    for name in [
+        ".text._ZN4core9panicking9panic_fmt17h",
+        ".text._ZN4core9panicking19assert_failed_inner17h",
+        ".text.__rust_panic_cleanup",
+        ".text._ZN4core6result13unwrap_failed17h",
+        ".text._ZN4core6option13expect_failed17h",
+        ".text._ZN4core3str16slice_error_fail17h",
+        ".text._ZN4core9panicking14panic_nounwind17h",
+        ".text._ZN4core9panicking18panic_bounds_check17h",
+    ] {
+        assert!(is_prunable_panic_root(name), "expected prunable: {name}");
+    }
+    assert!(!is_prunable_panic_root(".text.zed_aot_run_pure_imm"));
+    assert!(!is_prunable_panic_root(".text.main"));
+}

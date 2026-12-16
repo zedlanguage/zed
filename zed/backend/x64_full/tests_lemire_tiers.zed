@@ -15,6 +15,7 @@ import inst.{
   REG_RSI,
   REG_RSP,
   inst_evex,
+  inst_rr,
 };
 
 import isa_tiers.{
@@ -35,6 +36,8 @@ import isa_tiers.{
   isa_allows_evex_inst,
   isa_allows_evex_vl,
   isa_allows_zmm512,
+  isa_evex_inst_req_features,
+  isa_evex_req_features,
   isa_has_features,
   isa_inst_req_features,
   isa_select_tier,
@@ -47,6 +50,9 @@ local EVEX_LL_128 = 0;
 
 /// EVEX `LL = 1` for 256-bit YMM vectors.
 local EVEX_LL_256 = 1;
+
+/// Reserved EVEX `LL = 3` (invalid encoding).
+local EVEX_LL_RESERVED = 3;
 
 /// EVEX `z = 0` (merging predication).
 local EVEX_MERGE = 0;
@@ -127,3 +133,24 @@ x64_full_evex_vl_decoupled_from_zmm512() -> bool {
     && !isa_allows_evex_inst(TIER_V4_SKYLAKE_MASK, vpdp_512)
     && isa_allows_evex_inst(TIER_V4_PLUS_MASK, vpdp_512)
 } test { x64_full_evex_vl_decoupled_from_zmm512() -> true }
+
+/// Negative control: reserved `EVEX_LL = 3` and non-EVEX opcodes are rejected (`-1` / `false`).
+x64_full_evex_invalid_ll_and_non_evex_rejected() -> bool {
+  bad_ll = inst_evex(
+    OP_VGF2P8AFFINEQB,
+    REG_RCX,
+    REG_RDX,
+    REG_RBX,
+    EVEX_LL_RESERVED,
+    KMASK_K3,
+    EVEX_MERGE,
+    GFNI_IMM_SAMPLE,
+  );
+  non_evex = inst_rr(OP_PSHUFB, REG_RCX, REG_RDX);
+  isa_evex_req_features(EVEX_LL_RESERVED, false) == -1
+    && isa_evex_req_features(EVEX_LL_RESERVED, true) == -1
+    && isa_evex_inst_req_features(bad_ll) == -1
+    && isa_evex_inst_req_features(non_evex) == -1
+    && !isa_allows_evex_inst(TIER_V4_PLUS_MASK, bad_ll)
+    && !isa_allows_evex_inst(TIER_V4_PLUS_MASK, non_evex)
+} test { x64_full_evex_invalid_ll_and_non_evex_rejected() -> true }

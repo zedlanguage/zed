@@ -69,6 +69,7 @@ pub mod rt_atoms;
 mod rt_atoms_hole;
 pub mod rt_cast_str;
 pub mod rt_cli;
+pub mod rt_cli_pure;
 pub mod rt_cmp;
 pub mod rt_coll;
 pub mod rt_coll_map;

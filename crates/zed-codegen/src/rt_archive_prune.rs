@@ -71,6 +71,14 @@ fn is_prunable_panic_root(sec_name: &str) -> bool {
     sec_name.contains("rust_begin_unwind")
         || sec_name.contains("panic_with_hook")
         || sec_name.contains("default_alloc_error_hook")
+        || sec_name.contains("panic_fmt")
+        || sec_name.contains("assert_failed_inner")
+        || sec_name.contains("__rust_panic_cleanup")
+        || sec_name.contains("unwrap_failed")
+        || sec_name.contains("expect_failed")
+        || sec_name.contains("slice_error_fail")
+        || sec_name.contains("panic_nounwind")
+        || sec_name.contains("panic_bounds_check")
 }
 
 fn u16_le(buf: &[u8], off: usize) -> u16 {

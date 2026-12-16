@@ -236,7 +236,7 @@ pub(crate) fn compute_archive_key(
     lib_rs: &str,
 ) -> Result<String, CodegenError> {
     let mut hasher = Hasher::new(Domain::Module);
-    hasher.write_str("zed-aot-rt-v4");
+    hasher.write_str("zed-aot-rt-v5");
     hasher.write_bytes(rustc_ver);
     hasher.write_str(cargo_toml);
     hasher.write_str(lib_rs);
@@ -394,6 +394,7 @@ fn build_archive_into(
 mod tests {
     use super::{
         OsString, archive_encoded_rustflags, query_rustc_version, query_rustc_version_from,
+        resolve_toolchain_bin,
     };
 
     #[test]
@@ -415,5 +416,10 @@ mod tests {
         );
         assert!(query_rustc_version_from(&[]).is_err());
         assert!(query_rustc_version_from(&[OsString::from("/")]).is_err());
+        assert!(query_rustc_version_from(&[OsString::from("__no_such_rustc__")]).is_err());
+        assert_eq!(
+            resolve_toolchain_bin("ZED_NO_SUCH_BIN_ENV", "__no_such_bin__"),
+            OsString::from("__no_such_bin__")
+        );
     }
 }

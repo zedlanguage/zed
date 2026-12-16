@@ -17,7 +17,7 @@ use crate::abi_map::{AtomTable, declare_rt_symbols};
 use crate::dwarf5::DwarfSummary;
 use crate::dwarf5::frame::UnwindObjectModule;
 use crate::obj_emit_main::{
-    build_aot_cli_spec, define_atoms_rodata, emit_dwarf_if_enabled, emit_main_shim,
+    define_atoms_rodata, emit_dwarf_if_enabled, emit_main_shim_if_requested,
 };
 use crate::proof_opts::{OptStats, analyze_module_opts};
 use crate::ssa_lower::{LowerOpts, lower_module_inner};
@@ -381,37 +381,6 @@ struct AotEmitOverrides<'a> {
     exit_reclaim: Option<ExitReclaimPolicy>,
 }
 
-fn emit_main_shim_if_requested(
-    zir: &ZirModule,
-    rc: &ModuleRcPlan,
-    names: Option<&Interner>,
-    config: &AotConfig,
-    exit_reclaim: ExitReclaimPolicy,
-    obj_mod: &mut UnwindObjectModule,
-    lowered: &mut crate::ssa_lower::LoweredModule,
-) -> Result<(), CodegenError> {
-    if !config.emit_main {
-        return Ok(());
-    }
-    let entry_meta = zir
-        .entry
-        .and_then(|fid| lowered.funcs.get(fid).copied())
-        .ok_or(CodegenError::MissingEntry)?;
-    let cli_spec = build_aot_cli_spec(zir, rc, entry_meta.zir_id, names);
-    if let Some(main_dbg) = emit_main_shim(
-        obj_mod,
-        entry_meta.wrapper_id,
-        entry_meta.span,
-        cli_spec,
-        config,
-        exit_reclaim,
-        !zir.foreign_imports.is_empty(),
-    )? {
-        lowered.debug_funcs.push(main_dbg);
-    }
-    Ok(())
-}
-
 fn emit_module_object_inner(
     module: &ZirModule,
     rc_plan: &ModuleRcPlan,
@@ -470,6 +439,7 @@ fn emit_module_object_inner(
     emit_main_shim_if_requested(
         zir,
         rc,
+        &opt_plan,
         names,
         config,
         exit_reclaim,

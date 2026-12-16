@@ -28,7 +28,15 @@ elf_type_rel() -> int = ELF_PRUNE[#typeRel];
 is_prunable_panic_root_section(sec_name: Utf8String) -> bool = sec_name == ".text.rust_begin_unwind"
   || sec_name == ".text._ZN3std9panicking19begin_panic_handler17h"
   || sec_name == ".text.__rust_alloc_error_handler"
-  || sec_name == ".text.rust_oom";
+  || sec_name == ".text.rust_oom"
+  || sec_name == ".text._ZN4core9panicking9panic_fmt17h"
+  || sec_name == ".text._ZN4core9panicking19assert_failed_inner17h"
+  || sec_name == ".text.__rust_panic_cleanup"
+  || sec_name == ".text._ZN4core6result13unwrap_failed17h"
+  || sec_name == ".text._ZN4core6option13expect_failed17h"
+  || sec_name == ".text._ZN4core3str16slice_error_fail17h"
+  || sec_name == ".text._ZN4core9panicking14panic_nounwind17h"
+  || sec_name == ".text._ZN4core9panicking18panic_bounds_check17h";
 
 /// Returns `true` when [machine] is an ELF64 architecture supported by archive pruning (`x86_64` or
 /// `aarch64`).

@@ -9,12 +9,15 @@ use cranelift_module::{DataDescription, FuncId as ClifFuncId, Linkage, Module};
 use zed_intern::Interner;
 use zed_rt::ExitReclaimPolicy;
 use zed_span::Span;
-use zed_zir::{FuncId, ModuleRcPlan, OwnershipMode, ZirModule};
+use zed_zir::{
+    ConstVal, FuncId, ModuleRcPlan, NodeKind, OwnershipMode, ValueOrigin, ZirModule, ZirType,
+};
 
 use crate::CodegenError;
-use crate::abi_map::{AtomTable, aot_run_sig, make_sig};
+use crate::abi_map::{AtomTable, ValRepr, aot_run_sig, make_sig};
 use crate::dwarf5::{DwarfSummary, emit_dwarf5_sections_with_cfi};
-use crate::obj_emit::{AotConfig, decode_port_caps, encode_port_caps};
+use crate::obj_emit::{AotConfig, AotOutputMode, decode_port_caps, encode_port_caps};
+use crate::proof_opts::ModuleOptPlan;
 use crate::rt_cli::{AotCliSpec, encode_output_mode_and_reclaim};
 use crate::ssa_entry::extract_compiled_debug;
 use crate::ssa_lower::FuncDebugInfo;
@@ -124,8 +127,80 @@ fn append_grant_string(bytes: &mut Vec<u8>, value: &str) -> Result<(), CodegenEr
     Ok(())
 }
 
+fn zir_type_is_slim_scalar(ty: &ZirType) -> bool {
+    match ty {
+        ZirType::Unit | ZirType::Bool | ZirType::Int | ZirType::F64 | ZirType::Atom(_) => true,
+        ZirType::Union(alts) => !alts.is_empty() && alts.iter().all(zir_type_is_slim_scalar),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `entry_fid` is statically guaranteed to return a scalar,
+/// exact integer, or ASCII string formatted identically by `zed_aot_run_pure_imm`
+/// without pulling `format_word_canonical`.
+#[must_use]
+pub(crate) fn entry_ret_is_slim_scalar(
+    zir: &ZirModule,
+    opt_plan: &ModuleOptPlan,
+    entry_fid: FuncId,
+) -> bool {
+    let Some(fdef) = zir.funcs.get(entry_fid) else {
+        return false;
+    };
+    let Some(reg) = zir.regions.get(fdef.body) else {
+        return false;
+    };
+    let Some(&ret_vid) = reg.results.first() else {
+        return false;
+    };
+    if matches!(
+        opt_plan.repr(ret_vid),
+        ValRepr::UnboxedI64 | ValRepr::UnboxedF64 | ValRepr::UnboxedBool
+    ) || zir
+        .edge_fact(ret_vid)
+        .is_some_and(|fact| zir_type_is_slim_scalar(&fact.ty))
+    {
+        return true;
+    }
+    let Some(ValueOrigin::NodeOutput { node, index: 0 }) =
+        zir.values.get(ret_vid).map(|v| v.origin)
+    else {
+        return false;
+    };
+    let Some(NodeKind::Const(cid)) = zir.nodes.get(node).map(|n| n.kind) else {
+        return false;
+    };
+    match zir.const_val(cid) {
+        Some(
+            ConstVal::Unit
+            | ConstVal::Bool(_)
+            | ConstVal::Int(_)
+            | ConstVal::F64(_)
+            | ConstVal::Atom(_),
+        ) => true,
+        Some(ConstVal::Str(s)) => s.is_ascii(),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `zir` contains at least one `NodeKind::PortCall`.
+#[must_use]
+pub(crate) fn module_uses_ports(zir: &ZirModule) -> bool {
+    zir.nodes
+        .iter_enumerated()
+        .any(|(_, n)| matches!(n.kind, NodeKind::PortCall { .. }))
+}
+
+/// Static properties of the lowered module used to pick the narrowest AOT runner.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MainShimFlags {
+    pub(crate) has_foreign_imports: bool,
+    pub(crate) uses_ports: bool,
+    pub(crate) ret_is_slim_scalar: bool,
+}
+
 /// Emits exported C `main(argc: i32, argv: *const *const u8) -> i32` calling
-/// `zed_aot_run(entry, stack_limit, caps_bits, output_mode, cli_spec, argc, argv)`.
+/// `zed_aot_run*(entry, stack_limit, caps_bits, output_mode, cli_spec, argc, argv)`.
 pub(crate) fn emit_main_shim<M: Module>(
     obj_mod: &mut M,
     entry_wrapper: ClifFuncId,
@@ -133,7 +208,7 @@ pub(crate) fn emit_main_shim<M: Module>(
     cli_spec: Option<AotCliSpec>,
     config: &AotConfig,
     exit_reclaim: ExitReclaimPolicy,
-    has_foreign_imports: bool,
+    flags: MainShimFlags,
 ) -> Result<Option<FuncDebugInfo>, CodegenError> {
     let grants = encode_grant_table(&config.port_caps, &config.main_limits)?;
     let spec_did = if cli_spec.is_some() || !grants.is_empty() {
@@ -160,11 +235,18 @@ pub(crate) fn emit_main_shim<M: Module>(
         None
     };
     let run_sig = aot_run_sig(obj_mod);
-    // Keep extended grant decoding, full StdPortHost, and FFI isolate worker out of scalar binaries.
-    let runner = if grants.is_empty() && !config.port_caps.log && !has_foreign_imports {
-        "zed_aot_run_scalar"
-    } else {
+    // Select the narrowest C-ABI runner so `--gc-sections` drops unused port/argv/formatter baggage.
+    let runner = if !grants.is_empty()
+        || (flags.uses_ports && config.port_caps.log)
+        || flags.has_foreign_imports
+    {
         "zed_aot_run"
+    } else if cli_spec.is_some() || (flags.uses_ports && encode_port_caps(&config.port_caps) != 0) {
+        "zed_aot_run_scalar"
+    } else if config.output_mode != AotOutputMode::PrintResult || flags.ret_is_slim_scalar {
+        "zed_aot_run_pure_imm"
+    } else {
+        "zed_aot_run_pure"
     };
     let run_id = obj_mod.declare_function(runner, Linkage::Import, &run_sig)?;
 
@@ -292,4 +374,42 @@ pub(crate) fn define_atoms_rodata<M: Module>(
     atoms_desc.define(atoms.to_le_bytes().to_vec().into_boxed_slice());
     obj_mod.define_data(atoms_did, &atoms_desc)?;
     Ok(atoms_did)
+}
+
+#[expect(clippy::too_many_arguments, reason = "threads main shim inputs")]
+pub(crate) fn emit_main_shim_if_requested<M: Module>(
+    zir: &ZirModule,
+    rc: &ModuleRcPlan,
+    opt_plan: &crate::proof_opts::ModuleOptPlan,
+    names: Option<&Interner>,
+    config: &AotConfig,
+    exit_reclaim: ExitReclaimPolicy,
+    obj_mod: &mut M,
+    lowered: &mut crate::ssa_lower::LoweredModule,
+) -> Result<(), CodegenError> {
+    if !config.emit_main {
+        return Ok(());
+    }
+    let entry_meta = zir
+        .entry
+        .and_then(|fid| lowered.funcs.get(fid).copied())
+        .ok_or(CodegenError::MissingEntry)?;
+    let cli_spec = build_aot_cli_spec(zir, rc, entry_meta.zir_id, names);
+    let flags = MainShimFlags {
+        has_foreign_imports: !zir.foreign_imports.is_empty(),
+        uses_ports: module_uses_ports(zir),
+        ret_is_slim_scalar: entry_ret_is_slim_scalar(zir, opt_plan, entry_meta.zir_id),
+    };
+    if let Some(main_dbg) = emit_main_shim(
+        obj_mod,
+        entry_meta.wrapper_id,
+        entry_meta.span,
+        cli_spec,
+        config,
+        exit_reclaim,
+        flags,
+    )? {
+        lowered.debug_funcs.push(main_dbg);
+    }
+    Ok(())
 }
