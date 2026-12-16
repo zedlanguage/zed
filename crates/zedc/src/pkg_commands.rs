@@ -8,17 +8,21 @@ use anyhow::{Context, Result, bail};
 use zed_driver::{
     BuildConfig, CompileConfig, CompiledUnit, DiagFormat, MiddleEndLevel, NanOriginConfig,
     OptLevel, OracleConfig, PackageConfig, RemarkFilter, RepairSafety, RuntimePolicy, SyntaxMode,
-    build_aot, compile_source_with_cpu_tiers_with_mode, compile_workspace_file, default_cli_caps,
-    entry_arity, fix_plan_workspace, format_word_surface, inspect_nan_origin_unit, kernel_to_word,
-    parse_cpu_tiers_flag, parse_max_safety, pin_workspace, render_target_blocker,
-    render_unit_opt_remarks, render_workspace_diagnostics_with_remarks, validate_target_request,
+    build_aot, build_aot_consuming, compile_source_with_cpu_tiers_with_mode,
+    compile_workspace_file, compile_workspace_for_build, entry_arity, fix_plan_workspace,
+    format_word_surface, inspect_nan_origin_unit, kernel_to_word, parse_cpu_tiers_flag,
+    parse_max_safety, pin_workspace, render_target_blocker, render_unit_opt_remarks,
+    render_workspace_diagnostics_with_remarks, validate_target_request,
     verify_cli_differential_with_mode, verify_differential_with_mode,
 };
 use zed_rt::RtContext;
 use zed_zir::CpuTierSpec;
 
 use crate::commands::{BuildArgs, RunArgs, read_source};
-use crate::port_cli::{resolve_build_policy, resolve_run_policy, run_with_port_mode};
+use crate::port_cli::{
+    make_build_config, resolve_build_policy, resolve_build_target, resolve_run_policy,
+    run_with_port_mode,
+};
 
 /// Runs `zedc pin <path> [--check] [--repin]`.
 pub(crate) fn cmd_pin(path: &Path, check: bool, repin: bool) -> Result<String> {
@@ -326,7 +330,7 @@ pub(crate) fn cmd_build_pkg(
     } else {
         DiagFormat::Plain
     };
-    let ws = load_build_workspace(
+    let (mut ws, policy) = load_build_workspace(
         args,
         verify_pins,
         cpu_tiers.is_some(),
@@ -334,27 +338,23 @@ pub(crate) fn cmd_build_pkg(
         diag_fmt,
         json,
     )?;
-    let policy = resolve_build_policy(&ws, args.stack_limit);
-    bcfg.port_caps = policy.port_caps;
-    bcfg.main_limits = policy.main_limits;
-    bcfg.stack_limit = policy
-        .main_limits
-        .max_stack_depth
-        .unwrap_or(args.stack_limit);
-    let unit = ws.require_compiled()?;
+    apply_build_policy(args.stack_limit, policy, &mut bcfg);
+    ws.require_compiled()?;
     let (built, remarks) = if let Some(tiers) = cpu_tiers.as_deref() {
         build_cpu_tiers_pkg(args, &ws, tiers, &bcfg, remark_filter, deny_warns, diag_fmt)?
     } else {
-        let remarks = build_remarks(unit, bcfg.opt_level, bcfg.enable_proof_opts, remark_filter)?;
+        let unit = ws.compiled.take().context("missing compiled entry")?;
+        drop(ws);
+        let remarks = build_remarks(&unit, bcfg.opt_level, bcfg.enable_proof_opts, remark_filter)?;
         if eff_target == Some("c-library") {
-            let out = crate::abi_and_proof::cmd_build_c_library(unit, args, json)?;
+            let out = crate::abi_and_proof::cmd_build_c_library(&unit, args, json)?;
             return if remarks.is_empty() || json {
                 Ok(out)
             } else {
                 Ok(format!("{}\n{out}", remarks.trim_end_matches('\n')))
             };
         }
-        (build_aot(unit, &bcfg)?, remarks)
+        (build_aot_consuming(unit, &bcfg)?, remarks)
     };
     let summary = format!(
         "built {} ({} bytes, stripped={}, dwarf_lines={})",
@@ -363,11 +363,24 @@ pub(crate) fn cmd_build_pkg(
         built.binary.stripped,
         built.debug_summary.line_rows,
     );
-    if remarks.is_empty() {
-        Ok(summary)
+    Ok(if remarks.is_empty() {
+        summary
     } else {
-        Ok(format!("{}\n{summary}", remarks.trim_end_matches('\n')))
+        format!("{}\n{summary}", remarks.trim_end_matches('\n'))
+    })
+}
+
+fn apply_build_policy(
+    stack_limit: u32,
+    mut policy: zed_driver::RuntimePolicy,
+    bcfg: &mut zed_driver::BuildConfig,
+) {
+    if stack_limit != zed_rt::DEFAULT_STACK_LIMIT || policy.main_limits.max_stack_depth.is_none() {
+        policy.main_limits = policy.main_limits.with_stack_depth(stack_limit);
     }
+    bcfg.port_caps = policy.port_caps;
+    bcfg.main_limits = policy.main_limits;
+    bcfg.stack_limit = policy.main_limits.max_stack_depth.unwrap_or(stack_limit);
 }
 
 fn load_build_workspace(
@@ -377,7 +390,7 @@ fn load_build_workspace(
     deny_warns: bool,
     diag_fmt: DiagFormat,
     json: bool,
-) -> Result<zed_driver::CompiledWorkspace> {
+) -> Result<(zed_driver::CompiledWorkspace, zed_driver::RuntimePolicy)> {
     let cfg = PackageConfig {
         verify_pins,
         syntax_mode: args.syntax_mode,
@@ -388,27 +401,20 @@ fn load_build_workspace(
         },
         ..PackageConfig::default()
     };
-    let ws = compile_workspace_file(args.file, cfg)?;
+    let (ws, policy) = if has_cpu_tiers {
+        let ws = compile_workspace_file(args.file, cfg)?;
+        let pol = resolve_build_policy(&ws, args.stack_limit);
+        (ws, pol)
+    } else {
+        compile_workspace_for_build(args.file, cfg)?
+    };
     if ws.has_errors() && json {
         bail!("{}", ws.render_diagnostics(DiagFormat::Json));
     }
     if deny_warns && ws.diagnostics.warning_count() > 0 {
         bail!("{}", ws.render_diagnostics(diag_fmt));
     }
-    Ok(ws)
-}
-
-fn make_build_config(args: &BuildArgs<'_>) -> BuildConfig {
-    let mut bcfg = BuildConfig::new(args.output);
-    bcfg.strip = if args.debug { false } else { args.strip };
-    bcfg.emit_dwarf = args.debug || args.debug_info || args.emit_dwarf;
-    bcfg.opt_level = if args.debug { OptLevel::Fast } else { args.opt };
-    bcfg.enable_proof_opts = !args.debug && args.enable_proof_opts;
-    bcfg.stack_limit = args.stack_limit;
-    bcfg.port_caps = default_cli_caps();
-    bcfg.output_mode = args.output_mode;
-    bcfg.target = args.target;
-    bcfg
+    Ok((ws, policy))
 }
 
 fn build_cpu_tiers_pkg(
@@ -479,18 +485,6 @@ fn middle_end_line(unit: &CompiledUnit, filter: RemarkFilter) -> String {
         }
         _ => String::new(),
     }
-}
-
-fn resolve_build_target(c_library: bool, target: Option<&str>) -> Result<Option<&str>> {
-    if !c_library {
-        return Ok(target);
-    }
-    if let Some(t) = target
-        && t != "c-library"
-    {
-        bail!("conflicting flags: `--c-library` cannot be combined with `--target {t}`");
-    }
-    Ok(Some("c-library"))
 }
 
 #[cfg(test)]

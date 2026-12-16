@@ -29,7 +29,8 @@ use crate::{DriverError, check_zero_leaks, io_err, rt_err};
 
 pub use crate::middle_end::CompileConfig;
 pub use crate::pipeline_aot::{
-    BuildConfig, BuildOutput, build_aot, emit_aot_object, link_aot_object,
+    BuildConfig, BuildOutput, build_aot, build_aot_consuming, emit_aot_object,
+    emit_aot_object_consuming, link_aot_object,
 };
 
 /// Complete immutable output of compiling one Zed unit through the interleaved

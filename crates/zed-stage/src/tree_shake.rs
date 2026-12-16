@@ -117,6 +117,7 @@ pub fn shake_residual_module(
     roots: &TreeShakeRoots,
 ) -> Result<(ZirModule, ModuleRcPlan, TreeShakeStats), StageError> {
     let (mut shaken, stats) = tree_shake_module(&module, roots)?;
+    drop(module);
     if stats.funcs_removed > 0 || stats.regions_removed > 0 || stats.nodes_removed > 0 {
         for fact in &mut shaken.edge_facts {
             fact.alias = AliasClass::Unknown;

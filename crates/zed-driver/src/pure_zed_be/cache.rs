@@ -23,7 +23,10 @@ use crate::pure_zed_be::{
     ENV_PURE_ZED_CACHE_DIR, ENV_PURE_ZED_ROOT, ENV_PURE_ZED_RT_SHIM, PureZedBeError,
     PureZedCompilerInfo, PureZedCompilerOrigin, PureZedConfig, be_io, link,
 };
-use crate::{BuildConfig, DiagFormat, PackageConfig, compile_workspace_file, emit_aot_object};
+use crate::{
+    BuildConfig, DiagFormat, DriverError, PackageConfig, compile_workspace_for_build,
+    emit_aot_object_consuming,
+};
 
 const SELFHOST_PKGS: &[&str] = &["span", "intern", "hash", "ds", "syntax", "stage1_driver"];
 
@@ -386,20 +389,19 @@ pub(crate) fn build_and_install_stage1(
     config: &PureZedConfig,
 ) -> Result<(), PureZedBeError> {
     let entry = ws_root.join("stage1_driver/main.zed");
-    let cw = compile_workspace_file(
-        &entry,
-        PackageConfig {
-            syntax_mode: SyntaxMode::DotAssign,
-            ..PackageConfig::default()
-        },
-    )?;
+    let pkg_cfg = PackageConfig {
+        syntax_mode: SyntaxMode::DotAssign,
+        ..PackageConfig::default()
+    };
+    let (mut cw, _) = compile_workspace_for_build(&entry, pkg_cfg)?;
     if cw.has_errors() {
         return Err(PureZedBeError::CompileFailed {
             error_count: cw.diagnostics.error_count(),
             rendered: cw.render_diagnostics(DiagFormat::Plain),
         });
     }
-    let unit = cw.require_compiled()?;
+    let unit = cw.compiled.take().ok_or(DriverError::MissingEntry)?;
+    drop(cw);
     let stage_tmp = TempDirGuard::in_base("stage1_build", cache_dir, 64)?;
     let tmp_exe = stage_tmp.dir.join("stage1");
     let temp_dir = std::env::temp_dir();
@@ -413,7 +415,7 @@ pub(crate) fn build_and_install_stage1(
         &[Path::new("."), ws_root, cache_dir, &temp_dir],
         &[Path::new("."), cache_dir, &temp_dir],
     );
-    let obj = emit_aot_object(unit, &bcfg)?;
+    let obj = emit_aot_object_consuming(unit, &bcfg)?;
     let mut lcfg = LinkConfig::new(&tmp_exe);
     lcfg.strip = true;
     lcfg.linker = config.linker;

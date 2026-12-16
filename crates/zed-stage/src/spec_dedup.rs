@@ -401,13 +401,15 @@ fn deduplicate_with_rec_effects(
             continue;
         }
         let plan = hash::compute_dedup_plan(input, &cand, interner)?;
+        let base_count = cand.base_count;
         let (res, dedup) = emit::emit_deduplicated_residual(input, &cand, plan, interner)?;
+        drop(cand);
         let Some(fx) = rec_effects.as_deref_mut() else {
             return crate::tree_shake::shake_deduplicated_residual(res, dedup);
         };
         let failed = rec_cert::certify_specialized_rec_sccs(
             input.func_ids,
-            cand.base_count,
+            base_count,
             &dedup,
             &res.residual_module,
             fx,

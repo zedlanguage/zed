@@ -176,24 +176,33 @@ fn parse_manifest_limits(options: &[String]) -> MainLimits {
 /// fail-closed from `zed.manifest` whenever a manifest exists, or default
 /// single-file CLI grants otherwise.
 #[must_use]
+pub(crate) fn derive_loaded_workspace_policy(loaded: &crate::LoadedWorkspace) -> RuntimePolicy {
+    if let Some(manifest) = loaded.manifest.as_ref() {
+        let unit_paths: Vec<Vec<String>> = loaded.units.iter().map(|u| u.path.clone()).collect();
+        let root = loaded
+            .package_root
+            .as_deref()
+            .unwrap_or_else(|| Path::new("."));
+        return derive_manifest_runtime_policy(manifest, &unit_paths, root);
+    }
+    if loaded.package_root.is_some() {
+        return RuntimePolicy {
+            port_caps: PortCaps::deny_all(),
+            main_limits: MainLimits::unbounded(),
+            from_manifest: true,
+        };
+    }
+    RuntimePolicy {
+        port_caps: default_cli_caps(),
+        main_limits: MainLimits::unbounded(),
+        from_manifest: false,
+    }
+}
+
+/// Derives runtime capability and resource limits from a compiled workspace.
 pub fn derive_workspace_runtime_policy(ws: &CompiledWorkspace) -> RuntimePolicy {
     if let Some(loaded) = ws.workspace.as_ref() {
-        if let Some(manifest) = loaded.manifest.as_ref() {
-            let unit_paths: Vec<Vec<String>> =
-                loaded.units.iter().map(|u| u.path.clone()).collect();
-            let root = match loaded.package_root.as_deref() {
-                Some(p) => p,
-                None => Path::new("."),
-            };
-            return derive_manifest_runtime_policy(manifest, &unit_paths, root);
-        }
-        if loaded.package_root.is_some() {
-            return RuntimePolicy {
-                port_caps: PortCaps::deny_all(),
-                main_limits: MainLimits::unbounded(),
-                from_manifest: true,
-            };
-        }
+        return derive_loaded_workspace_policy(loaded);
     }
     RuntimePolicy {
         port_caps: default_cli_caps(),

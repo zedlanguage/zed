@@ -57,9 +57,16 @@ pub fn fuse_module(
     interner: &Interner,
     config: &FuseConfig,
 ) -> Result<FusePassResult, OptError> {
-    validate_module(module)?;
-    let initial = alpha_hash_module(module, interner)?;
-    let mut current = module.clone();
+    fuse_module_owned(module.clone(), interner, config)
+}
+
+pub(crate) fn fuse_module_owned(
+    mut current: ZirModule,
+    interner: &Interner,
+    config: &FuseConfig,
+) -> Result<FusePassResult, OptError> {
+    validate_module(&current)?;
+    let initial = alpha_hash_module(&current, interner)?;
     let mut cursor = initial;
     let mut steps = Vec::new();
     let mut plans: Vec<FusePlan> = Vec::new();
@@ -163,7 +170,7 @@ pub fn optimize_module(
     config: &PipelineOptConfig,
 ) -> Result<PipelineOptResult, OptError> {
     let law_res = optimize_laws(module, interner, &config.laws)?;
-    let fuse_res = fuse_module(&law_res.module, interner, &config.fuse)?;
+    let fuse_res = fuse_module_owned(law_res.module, interner, &config.fuse)?;
     let law_step_offset = law_res.cert.steps.len();
     let mut combined_steps = law_res.cert.steps;
     combined_steps.extend(fuse_res.cert.steps);

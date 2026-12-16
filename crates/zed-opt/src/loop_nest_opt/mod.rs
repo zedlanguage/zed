@@ -160,6 +160,8 @@ pub fn optimize_loop_nests_with_config(
         work = before_licm;
         report.nested_reductions_hoisted = 0;
         report.nested_zero_trip_guarded = 0;
+    } else {
+        drop(before_licm);
     }
     let before_sr = work.clone();
     iv_mod_sr::strength_reduce_in_place(&mut work, &mut report);
@@ -167,6 +169,8 @@ pub fn optimize_loop_nests_with_config(
         work = before_sr;
         report.iv_mod_strength_reduced = 0;
         report.iv_mod_guarded_unswitched = 0;
+    } else {
+        drop(before_sr);
     }
     report.changed = report.nested_reductions_hoisted > 0 || report.iv_mod_strength_reduced > 0;
     let plans = par_vec_plan::plan_in_place(&work, cfg, &mut report);

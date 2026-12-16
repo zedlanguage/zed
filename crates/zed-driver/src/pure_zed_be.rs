@@ -346,6 +346,7 @@ pub fn check_pure_zed_entry_frontend(
     let pkg_cfg = PackageConfig {
         verify_pins: config.verify_pins,
         syntax_mode: SyntaxMode::DotAssign,
+        middle_end: crate::MiddleEndLevel::Off,
         ..PackageConfig::default()
     };
     let ws = compile_workspace_file(entry_file, pkg_cfg)?;

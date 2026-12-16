@@ -206,6 +206,20 @@ pub(crate) fn remap_compiled_unit_spans(
     ws: &LoadedWorkspace,
     unit: &mut CompiledUnit,
 ) {
+    let mut new_sources = SourceMap::new();
+    for sf in ws.sources.files() {
+        let _ = new_sources.add_file_raw(sf.name(), sf.text());
+    }
+    let entry_file_id = ws.units.get(ws.entry_unit.index()).map(|e| e.file_id);
+    remap_compiled_unit_spans_with_sources(span_map, new_sources, entry_file_id, unit);
+}
+
+pub(crate) fn remap_compiled_unit_spans_with_sources(
+    span_map: &mut LinkedSpanMap,
+    sources: SourceMap,
+    entry_file_id: Option<FileId>,
+    unit: &mut CompiledUnit,
+) {
     let linked_file = unit.file_id;
     span_map.linked_file = linked_file;
     let mut remapped_diags = DiagBag::new();
@@ -214,21 +228,15 @@ pub(crate) fn remap_compiled_unit_spans(
     }
     remapped_diags.sort_and_dedup();
     unit.diagnostics = remapped_diags;
-
     if let Some(elab) = &mut unit.staged.elaborated {
         remap_zir_module_spans(span_map, linked_file, &mut elab.module);
     }
     if let Some(res) = &mut unit.staged.residual {
         remap_zir_module_spans(span_map, linked_file, &mut res.residual_module);
     }
-
-    let mut new_sources = SourceMap::new();
-    for sf in ws.sources.files() {
-        let _ = new_sources.add_file_raw(sf.name(), sf.text());
-    }
-    unit.sources = new_sources;
-    if let Some(entry) = ws.units.get(ws.entry_unit.index()) {
-        unit.file_id = entry.file_id;
+    unit.sources = sources;
+    if let Some(fid) = entry_file_id {
+        unit.file_id = fid;
     }
 }
 

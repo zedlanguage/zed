@@ -11,7 +11,7 @@ use zed_zir::{
 };
 
 use crate::OptError;
-use crate::fuse::{FuseConfig, fuse_module};
+use crate::fuse::{FuseConfig, fuse_module_owned};
 use crate::inline_small_clone::{apply_subst_in_region_tree, push_child_regions, resolve_subst};
 use crate::laws::compact::compact_module;
 use crate::laws::index::RewriteBatch;
@@ -69,6 +69,7 @@ pub(super) fn lower_cross_function_fusions(
     }
 
     if stats.cross_fn_collections_fused == 0 {
+        drop(work);
         return Ok(CrossFnFuseResult {
             module: module.clone(),
             stats,
@@ -368,9 +369,7 @@ fn run_fallback_sweep(
     queue: &[FallbackCaller],
     stats: &mut CrossFnFuseStats,
 ) -> Result<(), OptError> {
-    let base_snapshot = work.clone();
-    let (after_all, weld_all, rec_all) =
-        execute_downstream_fusers(&base_snapshot, interner, cfg, queue)?;
+    let (after_all, weld_all, rec_all) = execute_downstream_fusers(work, interner, cfg, queue)?;
     let mut winners: Vec<FallbackCaller> = Vec::new();
     for &fb in queue {
         if after_all
@@ -388,7 +387,8 @@ fn run_fallback_sweep(
     let (committed, weld_cnt, rec_cnt) = if winners.len() == queue.len() {
         (after_all, weld_all, rec_all)
     } else {
-        execute_downstream_fusers(&base_snapshot, interner, cfg, &winners)?
+        drop(after_all);
+        execute_downstream_fusers(work, interner, cfg, &winners)?
     };
     for w in &winners {
         if let Some(post_body) = committed.funcs.get(w.caller_fid).map(|f| f.body) {
@@ -413,19 +413,21 @@ fn execute_downstream_fusers(
     cfg: &CrossFnFuseConfig,
     active: &[FallbackCaller],
 ) -> Result<(ZirModule, usize, usize), OptError> {
-    let mut trial = base.clone();
-    for fb in active {
-        if let Some(f) = trial.funcs.get_mut(fb.caller_fid) {
-            f.body = fb.cand_body;
+    let compacted = {
+        let mut trial = base.clone();
+        for fb in active {
+            if let Some(f) = trial.funcs.get_mut(fb.caller_fid) {
+                f.body = fb.cand_body;
+            }
         }
-    }
-    let mut batch = RewriteBatch::new(&trial, 0);
-    let compacted = compact_module(&mut trial, &mut batch)?;
+        let mut batch = RewriteBatch::new(&trial, 0);
+        compact_module(&mut trial, &mut batch)?
+    };
     let fuse_cfg = FuseConfig {
         enable_horizontal: cfg.enable_horizontal,
         ..FuseConfig::release()
     };
-    let fuse_res = fuse_module(&compacted, interner, &fuse_cfg)?;
+    let fuse_res = fuse_module_owned(compacted, interner, &fuse_cfg)?;
     let weld_cnt = fuse_res.stats.fusions_applied;
     let mut cur = fuse_res.module;
     let mut rec_cnt = 0usize;

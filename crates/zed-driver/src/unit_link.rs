@@ -1,7 +1,10 @@
 //! Deterministic multi-unit linker and `check` / `run` / `build` orchestration (`R2-03`).
 
+mod build;
 mod frontier;
 mod interp;
+
+pub use self::build::compile_workspace_for_build;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,7 +22,8 @@ use self::interp::{collect_import_erasure_edits, collect_unit_string_interp_edit
 use crate::DriverError;
 use crate::diag_bridge::{DiagFormat, render_diagnostics};
 use crate::pipeline::{
-    BuildConfig, BuildOutput, CompileConfig, CompiledUnit, RunConfig, RunOutput, build_aot, run_jit,
+    BuildConfig, BuildOutput, CompileConfig, CompiledUnit, RunConfig, RunOutput,
+    build_aot_consuming, run_jit,
 };
 use crate::unit_link_map::{
     LinkedSpanMap, collect_field_link_edit, collect_pun_edits, collect_type_and_pat_edits,
@@ -139,15 +143,37 @@ fn ok_ws(
     Ok((cw, span_map))
 }
 
-fn ws_uses_prelude(ws: &LoadedWorkspace) -> bool {
+pub(super) fn ws_uses_prelude(ws: &LoadedWorkspace) -> bool {
     ws.manifest
         .as_ref()
         .and_then(|m| m.prelude.as_ref())
         .is_none()
 }
 
-fn ws_syntax_mode(ws: &LoadedWorkspace) -> SyntaxMode {
-    ws.syntax_mode
+pub(super) fn try_single_file_fast_path(
+    entry_file: &Path,
+    config: &PackageConfig,
+    overlays: &BTreeMap<PathBuf, String>,
+    cfg: CompileConfig,
+    keep_source: bool,
+) -> Result<Option<CompiledWorkspace>, DriverError> {
+    let canon = fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
+    let source = crate::workspace_fs::read_unit_source(overlays, &canon, entry_file)?;
+    if discover_package_root(entry_file).is_some()
+        || config.verify_pins
+        || source_has_imports(&source)
+    {
+        return Ok(None);
+    }
+    let name = entry_file.display().to_string();
+    let unit = crate::compile_source_with_mode(&name, &source, cfg, config.syntax_mode)?;
+    let diagnostics = unit.diagnostics.clone();
+    Ok(Some(CompiledWorkspace {
+        workspace: None,
+        linked_source: keep_source.then_some(source),
+        compiled: Some(unit),
+        diagnostics,
+    }))
 }
 
 pub(crate) fn compile_workspace_with_overlays_opts(
@@ -156,21 +182,13 @@ pub(crate) fn compile_workspace_with_overlays_opts(
     overlays: &BTreeMap<PathBuf, String>,
     allow_test_harness: bool,
 ) -> Result<(CompiledWorkspace, Option<LinkedSpanMap>), DriverError> {
-    let canon = fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
-    let source = crate::workspace_fs::read_unit_source(overlays, &canon, entry_file)?;
-    let name = entry_file.display().to_string();
     let mut cfg = CompileConfig {
         stage_limits: config.stage_limits,
         use_prelude: true,
         middle_end: config.middle_end,
     };
-    if discover_package_root(entry_file).is_none()
-        && !config.verify_pins
-        && !source_has_imports(&source)
-    {
-        let unit = crate::compile_source_with_mode(&name, &source, cfg, config.syntax_mode)?;
-        let diags = unit.diagnostics.clone();
-        return ok_ws(None, Some(source), Some(unit), diags, None);
+    if let Some(cw) = try_single_file_fast_path(entry_file, &config, overlays, cfg, true)? {
+        return Ok((cw, None));
     }
     let ws = load_workspace_with_overlays_opts(entry_file, &config, overlays, allow_test_harness)?;
     if ws.has_errors() {
@@ -185,6 +203,7 @@ pub(crate) fn compile_workspace_with_overlays_opts(
         &mut parallel_units,
     );
     cfg.use_prelude = ws_uses_prelude(&ws);
+    let name = entry_file.display().to_string();
     let mut unit = crate::compile_source_with_mode(&name, &linked, cfg, ws.syntax_mode)?;
     unit.staged.staging.parallel_link_units = parallel_units;
     remap_compiled_unit_spans(&mut span_map, &ws, &mut unit);
@@ -209,17 +228,19 @@ pub fn build_workspace_aot(
     pkg_config: PackageConfig,
     build_config: &BuildConfig,
 ) -> Result<BuildOutput, DriverError> {
-    let cw = compile_workspace_file(entry_file, pkg_config)?;
-    build_aot(cw.require_compiled()?, build_config)
+    let (mut cw, _) = compile_workspace_for_build(entry_file, pkg_config)?;
+    cw.require_compiled()?;
+    let unit = cw.compiled.take().ok_or(DriverError::MissingEntry)?;
+    build_aot_consuming(unit, build_config)
 }
 
 /// Rewrites all units in a verified [`LoadedWorkspace`] into a single canonical Zed module.
 #[must_use]
 pub fn link_workspace_to_source(ws: &LoadedWorkspace) -> String {
-    link_workspace_to_source_mapped(ws, 1, ws_syntax_mode(ws), &mut 0).0
+    link_workspace_to_source_mapped(ws, 1, ws.syntax_mode, &mut 0).0
 }
 
-fn link_workspace_to_source_mapped(
+pub(super) fn link_workspace_to_source_mapped(
     ws: &LoadedWorkspace,
     workers: usize,
     syntax_mode: SyntaxMode,

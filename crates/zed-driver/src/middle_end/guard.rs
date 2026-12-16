@@ -5,6 +5,7 @@
 
 use zed_intern::Interner;
 use zed_opt::{OptError, PipelineOptConfig};
+use zed_zir::ModuleRcPlan;
 use zed_zir::{AliasClass, ZirModule, validate_module};
 
 use super::pass_cert::{MiddleEndPassKind, certify_and_verify_middle_end_pass};
@@ -167,6 +168,7 @@ pub(super) fn run_rec_dp_pass(
             opt,
             stats.funcs_lowered,
         )?;
+        drop(before);
         report.cert_steps += 1;
         report.rec_dp_lowered += stats.funcs_lowered;
         report.rec_dp_wavefronts += stats.wavefront_lowered;
@@ -195,6 +197,7 @@ pub(super) fn run_wave_o8_and_loop_nest_passes(
         certify_and_verify_middle_end_pass(MiddleEndPassKind::WaveO8, &before_o8, opt, o8_changes)?;
         report.cert_steps += 1;
     }
+    drop(before_o8);
     let ln = zed_opt::optimize_loop_nests(opt, zed_opt::OptLevel::Release);
     report.nested_reductions_hoisted = ln.report.nested_reductions_hoisted;
     report.iv_mod_strength_reduced = ln.report.iv_mod_strength_reduced;
@@ -350,3 +353,17 @@ pub(super) fn run_unsupported_table_path(
 #[cfg(test)]
 #[path = "guard_tests.rs"]
 mod tests;
+
+pub(super) fn reemit_ddg_and_replan_rc(
+    opt: &mut ZirModule,
+    rc: &mut ModuleRcPlan,
+    interner: &Interner,
+    reemit_ddg: bool,
+) -> Result<(), DriverError> {
+    if reemit_ddg {
+        crate::ddg_emit::emit_module_ddg_ranks(opt, interner)?;
+    }
+    validate_module(opt).map_err(OptError::from)?;
+    *rc = plan_and_verify_opt_rc(opt)?;
+    Ok(())
+}

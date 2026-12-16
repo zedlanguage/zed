@@ -175,6 +175,50 @@ pub(crate) fn emit_aot_shaken(
 /// [`ZirModule`] when executable tree-shaking compacted `FuncId`s, so callers
 /// like `zedc size` align ELF `zed_fn_K` / `zed_entry_K` symbols with the exact
 /// shaken function table.
+fn emit_aot_module_inner(
+    eff_mod: &ZirModule,
+    eff_rc: &ModuleRcPlan,
+    sources: &zed_span::SourceMap,
+    interner: &zed_intern::Interner,
+    (atoms, file_id): (zed_codegen::AtomTable, zed_span::FileId),
+    fuel: &FuelLimits,
+    config: &BuildConfig,
+) -> Result<AotObject, DriverError> {
+    let module_name = sources
+        .get(file_id)
+        .map_or("zed_unit", |f| f.name())
+        .to_owned();
+    let cfg = AotConfig {
+        opt_level: config.opt_level,
+        enable_proof_opts: config.enable_proof_opts,
+        atoms,
+        emit_dwarf: config.emit_dwarf,
+        emit_main: true,
+        stack_limit: config.stack_limit,
+        port_caps: config.port_caps.clone(),
+        main_limits: config.main_limits,
+        output_mode: config.output_mode,
+        comp_dir: config.comp_dir.clone(),
+        module_name,
+        target: config.target,
+    };
+    let (srcs, int) = (Some(sources), Some(interner));
+    let res = if !fuel.is_empty() {
+        emit_module_object_with_fuel_and_exit_reclaim(
+            eff_mod,
+            eff_rc,
+            srcs,
+            int,
+            &cfg,
+            fuel,
+            config.exit_reclaim,
+        )
+    } else {
+        emit_module_object_with_exit_reclaim(eff_mod, eff_rc, srcs, int, &cfg, config.exit_reclaim)
+    };
+    res.map_err(DriverError::from)
+}
+
 pub(crate) fn emit_aot_shaken_with_module(
     unit: &CompiledUnit,
     module: &ZirModule,
@@ -186,50 +230,89 @@ pub(crate) fn emit_aot_shaken_with_module(
         Some((m, rc, stats)) => (m, rc, Some(stats.func_remap.as_slice())),
         None => (module, rc_plan, None),
     };
-    let module_name = unit
-        .sources
-        .get(unit.file_id)
-        .map_or("zed_unit", |f| f.name())
-        .to_owned();
-    let cfg = AotConfig {
-        opt_level: config.opt_level,
-        enable_proof_opts: config.enable_proof_opts,
-        atoms: unit.atoms,
-        emit_dwarf: config.emit_dwarf,
-        emit_main: true,
-        stack_limit: config.stack_limit,
-        port_caps: config.port_caps.clone(),
-        main_limits: config.main_limits,
-        output_mode: config.output_mode,
-        comp_dir: config.comp_dir.clone(),
-        module_name,
-        target: config.target,
-    };
     let raw_fuel = extract_codegen_fuel_limits(unit);
     let fuel = remap_unit_fuel_limits(unit, raw_fuel, true, exec_remap);
-    let (srcs, interner) = (Some(&unit.sources), Some(&unit.interner));
-    let res = if !fuel.is_empty() {
-        emit_module_object_with_fuel_and_exit_reclaim(
-            eff_mod,
-            eff_rc,
-            srcs,
-            interner,
-            &cfg,
-            &fuel,
-            config.exit_reclaim,
-        )
-    } else {
-        emit_module_object_with_exit_reclaim(
-            eff_mod,
-            eff_rc,
-            srcs,
-            interner,
-            &cfg,
-            config.exit_reclaim,
-        )
-    };
-    let obj = res.map_err(DriverError::from)?;
+    let obj = emit_aot_module_inner(
+        eff_mod,
+        eff_rc,
+        &unit.sources,
+        &unit.interner,
+        (unit.atoms, unit.file_id),
+        &fuel,
+        config,
+    )?;
     Ok((obj, shaken.map(|(m, _, _)| m)))
+}
+
+/// Consumes `unit`, immediately dropping dead frontend/staging arenas (`parsed`,
+/// `resolved`, `typed`, `elaborated`, `staging`, `egraph_certs`) before shaking
+/// `ResidualZir` by value and invoking Cranelift AOT emission.
+pub(crate) fn emit_aot_shaken_consuming(
+    unit: CompiledUnit,
+    config: &BuildConfig,
+) -> Result<AotObject, DriverError> {
+    if unit.has_errors() {
+        return Err(DriverError::CompileFailed {
+            error_count: unit.diagnostics.error_count(),
+            rendered: unit.render_diagnostics(crate::DiagFormat::Plain),
+        });
+    }
+    let extra = collect_explicit_export_fids(&unit);
+    let raw_fuel = extract_codegen_fuel_limits(&unit);
+    let fuel_after_res = remap_unit_fuel_limits(&unit, raw_fuel, true, None);
+    let has_exec = unit
+        .residual()
+        .is_some_and(|r| has_executable_entry(Some(&unit), &r.residual_module));
+    let CompiledUnit {
+        sources,
+        file_id,
+        interner,
+        atoms,
+        staged,
+        ..
+    } = unit;
+    let res = staged.residual.ok_or(DriverError::MissingEntry)?;
+    let zed_stage::ResidualZir {
+        residual_module,
+        residual_rc_plan,
+        ..
+    } = res;
+    drop(staged.parsed);
+    drop(staged.resolved);
+    drop(staged.typed);
+    drop(staged.elaborated);
+    drop(staged.staging);
+    drop(staged.known);
+    drop(staged.spec);
+    drop(staged.spec_dedup);
+    drop(staged.rec_effects);
+    let (eff_mod, eff_rc, exec_remap) = if has_exec {
+        let roots = executable_entry_roots(&residual_module, &extra);
+        let reach = compute_reachable_funcs(&residual_module, &roots)
+            .map_err(zed_stage::StageError::from)?;
+        if reach.iter().all(|&live| live) {
+            (residual_module, residual_rc_plan, None)
+        } else {
+            drop(residual_rc_plan);
+            let (shaken, rc_plan, stats) = shake_residual_module(residual_module, &roots)?;
+            (shaken, rc_plan, Some(stats.func_remap))
+        }
+    } else {
+        (residual_module, residual_rc_plan, None)
+    };
+    let fuel = match exec_remap.as_deref() {
+        Some(map) if !fuel_after_res.is_empty() => fuel_after_res.remap(map),
+        _ => fuel_after_res,
+    };
+    emit_aot_module_inner(
+        &eff_mod,
+        &eff_rc,
+        &sources,
+        &interner,
+        (atoms, file_id),
+        &fuel,
+        config,
+    )
 }
 
 #[cfg(test)]

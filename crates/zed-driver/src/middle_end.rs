@@ -26,10 +26,12 @@ pub use strategy_driver::{
     select_strategy_mode, validate_cryptosafe_fast_path, validate_strategy_for_mode,
 };
 
+use crate::oracle_opt::plan_and_verify_opt_rc;
 pub use guard::unsupported_table;
 use guard::{
-    optimize_and_check, run_ad_opt_pass, run_contify_scc_pass, run_reactive_and_stream_passes,
-    run_rec_dp_pass, run_unsupported_table_path, run_wave_o8_and_loop_nest_passes,
+    optimize_and_check, reemit_ddg_and_replan_rc, run_ad_opt_pass, run_contify_scc_pass,
+    run_reactive_and_stream_passes, run_rec_dp_pass, run_unsupported_table_path,
+    run_wave_o8_and_loop_nest_passes,
 };
 use zed_intern::Interner;
 use zed_opt::strategy::OptStrategyMode;
@@ -40,7 +42,6 @@ use zed_stage::{StageLimits, StagedUnit};
 use zed_zir::{ModuleRcPlan, ZirModule, validate_module};
 
 use crate::DriverError;
-use crate::oracle_opt::plan_and_verify_opt_rc;
 
 /// Configuration for [`crate::compile_source`].
 #[derive(Clone, Copy, Debug)]
@@ -283,13 +284,18 @@ pub fn run_middle_end_with_certs(
             Vec::new(),
         ));
     };
-    let out = optimize_residual_inner(
-        &res.residual_module,
-        interner,
-        level,
-        optimize_module,
-        allow_rec_transform,
-    )?;
+    let out = if level == MiddleEndLevel::Off || unsupported_table(&res.residual_module).is_some() {
+        optimize_residual_owned(
+            res.residual_module.clone(),
+            interner,
+            level,
+            optimize_module,
+            allow_rec_transform,
+        )?
+    } else {
+        let taken = std::mem::take(&mut res.residual_module);
+        optimize_residual_owned(taken, interner, level, optimize_module, allow_rec_transform)?
+    };
     if let Some((module, rc)) = out.optimized {
         res.residual_module = module;
         res.residual_rc_plan = rc;
@@ -332,7 +338,7 @@ pub(crate) fn optimize_residual_with(
     level: MiddleEndLevel,
     optimizer: Optimizer,
 ) -> Result<MiddleEndOutput, DriverError> {
-    optimize_residual_inner(module, interner, level, optimizer, true)
+    optimize_residual_owned(module.clone(), interner, level, optimizer, true)
 }
 
 fn validate_and_plan_rc(module: &mut ZirModule) -> Result<ModuleRcPlan, DriverError> {
@@ -340,26 +346,8 @@ fn validate_and_plan_rc(module: &mut ZirModule) -> Result<ModuleRcPlan, DriverEr
     plan_and_verify_opt_rc(module)
 }
 
-fn reemit_ddg_and_replan_rc(
-    opt: &mut ZirModule,
-    rc: &mut ModuleRcPlan,
-    interner: &Interner,
-    reemit_ddg: bool,
-) -> Result<(), DriverError> {
-    let ddg_res = if reemit_ddg {
-        crate::ddg_emit::emit_module_ddg_ranks(opt, interner).map(|_| ())
-    } else {
-        Ok(())
-    };
-    ddg_res
-        .and_then(|()| validate_and_plan_rc(opt))
-        .map(|new_rc| {
-            *rc = new_rc;
-        })
-}
-
-fn optimize_residual_inner(
-    module: &ZirModule,
+fn optimize_residual_owned(
+    module: ZirModule,
     interner: &Interner,
     level: MiddleEndLevel,
     optimizer: Optimizer,
@@ -383,18 +371,20 @@ fn optimize_residual_inner(
         MiddleEndLevel::Debug => OptStrategyMode::Debug,
         MiddleEndLevel::Release => OptStrategyMode::R7EGraphSpeed,
     };
-    if let Some(table) = unsupported_table(module) {
-        return run_unsupported_table_path(module, interner, table, level, report);
+    if let Some(table) = unsupported_table(&module) {
+        return run_unsupported_table_path(&module, interner, table, level, report);
     }
-    let ad_cleaned = run_ad_opt_pass(module, &mut report)?;
+    let ad_cleaned = run_ad_opt_pass(&module, &mut report)?;
     let schedule = validate_strategy_for_mode(mode, level, host_target_kind())?;
     let cfg = if schedule.run_fusion {
         PipelineOptConfig::release()
     } else {
         PipelineOptConfig::debug_fast()
     };
-    let opt_input = ad_cleaned.as_ref().unwrap_or(module);
+    let opt_input = ad_cleaned.as_ref().unwrap_or(&module);
     let (mut opt, mut rc) = optimize_and_check(opt_input, interner, &cfg, optimizer, &mut report)?;
+    drop(ad_cleaned);
+    drop(module);
     let egraph_certs = if schedule.run_egraph {
         run_egraph_and_fusion_passes(
             &mut opt,
@@ -465,6 +455,7 @@ fn run_egraph_and_fusion_passes(
     report.egraph_newton_sccs = eg.newton_sccs;
     if let Some(spliced) = eg.module {
         *opt = spliced;
+        *rc = ModuleRcPlan::default();
         needs_rc = true;
     }
     let rf = reuse_fuse_pass::run_reuse_fuse_pass_opts(opt, interner, allow_rec_transform)?;

@@ -162,6 +162,8 @@ pub fn run_reuse_fuse_pass_with(
     let reused = reuse_fn(working.as_ref(), interner, &reuse_cfg)
         .map_err(|err| DriverError::Runtime(format!("reuse optimization failed: {err}")))?;
     let reuse_audit = verify_reuse_opt_result(working.as_ref(), &reused, interner)?;
+    drop(working);
+    drop(clean_in);
 
     let mut final_mod = reused.module;
     if has_loop_plans {

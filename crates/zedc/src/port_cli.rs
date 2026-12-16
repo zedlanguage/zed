@@ -20,7 +20,7 @@ use zed_intern::Interner;
 use zed_syntax::ast::{AstArena, DeclId};
 use zed_zir::ZirModule;
 
-use crate::commands::{CliExitCode, RunArgs, nonzero_exit_u8, write_bytes};
+use crate::commands::{BuildArgs, CliExitCode, RunArgs, nonzero_exit_u8, write_bytes};
 use crate::{abi_and_proof, cover_and_ports, doc_commands, lsp_commands, merge_driver};
 
 /// Optional port test-double, replay, and resource-limit flags for `zedc run`.
@@ -281,3 +281,32 @@ pub fn bench_lsp_non_comment_reflow_check(
 #[cfg(test)]
 #[path = "port_cli_tests.rs"]
 mod tests;
+
+pub(crate) fn make_build_config(args: &BuildArgs<'_>) -> zed_driver::BuildConfig {
+    let mut bcfg = zed_driver::BuildConfig::new(args.output);
+    bcfg.strip = if args.debug { false } else { args.strip };
+    bcfg.emit_dwarf = args.debug || args.debug_info || args.emit_dwarf;
+    bcfg.opt_level = if args.debug {
+        zed_driver::OptLevel::Fast
+    } else {
+        args.opt
+    };
+    bcfg.enable_proof_opts = !args.debug && args.enable_proof_opts;
+    bcfg.stack_limit = args.stack_limit;
+    bcfg.port_caps = zed_driver::default_cli_caps();
+    bcfg.output_mode = args.output_mode;
+    bcfg.target = args.target;
+    bcfg
+}
+
+pub(crate) fn resolve_build_target(c_library: bool, target: Option<&str>) -> Result<Option<&str>> {
+    if !c_library {
+        return Ok(target);
+    }
+    if let Some(t) = target
+        && t != "c-library"
+    {
+        anyhow::bail!("conflicting flags: `--c-library` cannot be combined with `--target {t}`");
+    }
+    Ok(Some("c-library"))
+}

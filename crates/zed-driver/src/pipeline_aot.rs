@@ -18,7 +18,7 @@ use zed_rt::{DEFAULT_STACK_LIMIT, ExitReclaimPolicy, MainLimits, PortCaps};
 
 use crate::DriverError;
 use crate::oracle::fuel_bridge::emit_aot_for_unit;
-use crate::oracle::tree_shake_bridge::emit_aot_shaken_with_module;
+use crate::oracle::tree_shake_bridge::{emit_aot_shaken_consuming, emit_aot_shaken_with_module};
 use crate::pipeline::CompiledUnit;
 
 /// Configuration for standalone native ELF AOT builds via [`build_aot`].
@@ -265,12 +265,33 @@ fn try_build_minimal_static_elf(
     }))
 }
 
+/// Consumes `unit`, releasing dead frontend/staging arenas before AOT object emission.
+pub fn emit_aot_object_consuming(
+    unit: CompiledUnit,
+    config: &BuildConfig,
+) -> Result<AotObject, DriverError> {
+    emit_aot_shaken_consuming(unit, config)
+}
+
 /// Emits a DWARF5 ELF object for `unit` and links a standalone executable (`< 1 MB`).
 pub fn build_aot(unit: &CompiledUnit, config: &BuildConfig) -> Result<BuildOutput, DriverError> {
     if let Some(output) = try_build_minimal_static_elf(unit, config)? {
         return Ok(output);
     }
     link_aot_object(&emit_aot_object(unit, config)?, config)
+}
+
+/// Consumes `unit`, releasing dead frontend/staging arenas before Cranelift AOT emission
+/// and releasing the residual module before linking (`cargo`/`rustc`).
+pub fn build_aot_consuming(
+    unit: CompiledUnit,
+    config: &BuildConfig,
+) -> Result<BuildOutput, DriverError> {
+    if let Some(output) = try_build_minimal_static_elf(&unit, config)? {
+        return Ok(output);
+    }
+    let obj = emit_aot_object_consuming(unit, config)?;
+    link_aot_object(&obj, config)
 }
 
 #[cfg(test)]

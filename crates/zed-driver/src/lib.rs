@@ -239,9 +239,9 @@ pub use pin_ops::{
 pub use pin_workflow::pin_workspace;
 pub use pipeline::{
     BuildConfig, BuildOutput, CompileConfig, CompiledUnit, FormatOutput, ReplayOutput, RunConfig,
-    RunOutput, build_aot, compile_source_with_mode_and_taint, emit_aot_object, format_source,
-    format_source_with_mode, link_aot_object, replay_jit, replay_zir, run_jit, run_jit_recorded,
-    run_zir_jit, run_zir_recorded,
+    RunOutput, build_aot, build_aot_consuming, compile_source_with_mode_and_taint, emit_aot_object,
+    emit_aot_object_consuming, format_source, format_source_with_mode, link_aot_object, replay_jit,
+    replay_zir, run_jit, run_jit_recorded, run_zir_jit, run_zir_recorded,
 };
 pub use zed_codegen::mlir::{
     MlirCompileConfig, MlirLlvmToolPlan, MlirPgoMode, compile_mlir_with_config, mlir_llvm_tool_plan,
@@ -312,8 +312,8 @@ pub use test_runner::{
     run_tests_source_with_mode,
 };
 pub use unit_link::{
-    CompiledWorkspace, build_workspace_aot, compile_workspace_file, link_workspace_to_source,
-    run_workspace_jit,
+    CompiledWorkspace, build_workspace_aot, compile_workspace_file, compile_workspace_for_build,
+    link_workspace_to_source, run_workspace_jit,
 };
 pub use value_codec::{
     format_word_canonical, format_word_surface, kernel_to_word, values_bit_identical,
