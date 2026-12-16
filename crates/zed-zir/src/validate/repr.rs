@@ -142,11 +142,24 @@ fn check_node_boundary(
             schedule_idx,
             ..
         } => check_dag_reprs(module, rid, nid, fork_mode, schedule_idx, inputs, outputs),
-        NodeKind::Const(_)
-        | NodeKind::Prim(_)
-        | NodeKind::PortCall { .. }
-        | NodeKind::LoadParam { .. }
-        | NodeKind::Return => Ok(()),
+        NodeKind::LoadParam { index } => {
+            let param_v = module
+                .regions
+                .get(rid)
+                .and_then(|r| r.params.get(index as usize).copied());
+            check_val_pair_opt(
+                module,
+                rid,
+                nid,
+                "load-param",
+                index as usize,
+                param_v,
+                outputs.first().copied(),
+            )
+        }
+        NodeKind::Const(_) | NodeKind::Prim(_) | NodeKind::PortCall { .. } | NodeKind::Return => {
+            Ok(())
+        }
     }
 }
 

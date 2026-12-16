@@ -19,6 +19,7 @@ import zir.facts.{
   ZirRecordField,
   ZirType,
   congruence_is_valid,
+  cost_hint_is_valid,
   int_interval_is_inverted,
 };
 
@@ -215,7 +216,12 @@ local check_one_edge_fact(m: ZirModule, vid: ValueId, fact: EdgeFact) -> #ok | #
     #err(#regionOutOfBounds(rid, m.regions.len))
   } else {
     dom_res = match fact.domain { #none -> #ok, d -> check_domain_summary(vid, d) };
-    match dom_res { #err(e) -> #err(e), #ok -> check_type_well_formed(vid, fact.ty) }
+    match dom_res {
+      #err(e) -> #err(e),
+      #ok -> if !cost_hint_is_valid(fact.cost) {
+        #err(#invalidEdgeFact(vid, "invalid WorkSpan cost hint"))
+      } else { check_type_well_formed(vid, fact.ty) },
+    }
   }
 }
 

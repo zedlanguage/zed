@@ -349,6 +349,9 @@ fn compute_func_untouched(
     funcs: &DenseMap<FuncId, FuncOutcomeSummary>,
     fid: FuncId,
 ) -> BTreeMap<SymId, BitSet> {
+    if ctx.module.linalg_tag_of(fid).is_some() {
+        return BTreeMap::new();
+    }
     let Some(func) = ctx.module.funcs.get(fid) else {
         return BTreeMap::new();
     };

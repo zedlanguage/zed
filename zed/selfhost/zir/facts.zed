@@ -287,6 +287,18 @@ type CostHint = #unknown
   | #bounded(int, int)
   | #workSpan(int, int, int, int, bool);
 
+/// Returns `true` iff [c] satisfies structural bounds (`work_lb <= work_ub` and `depth_ub <= work_ub`).
+///
+/// ## Params
+/// - [c]: Cost hint to validate.
+///
+/// ## Returns
+/// `true` when [c] is well formed.
+cost_hint_is_valid(c: CostHint) -> bool = match c {
+  #workSpan(work_lb, work_ub, depth_ub, _, _) -> work_lb <= work_ub && depth_ub <= work_ub,
+  _ -> true,
+};
+
 /// Content-addressed BLAKE3 digest referencing an independently verifiable proof/fact record.
 ///
 /// ## Fields

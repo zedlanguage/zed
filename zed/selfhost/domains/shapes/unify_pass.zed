@@ -318,11 +318,24 @@ rewrite_eqs_pass(uf: OffsetUnionFind, bounds: [Interval], active_eqs: [AffineSiz
   progress: bool,
 )
   | #err(err: ShapeError) {
+  match propagate_singleton_eqs(bounds, active_eqs) {
+    #err(e) -> #err(err: e),
+    #ok(b0, p0) -> rewrite_eqs_pass_after_prop(uf, b0, active_eqs, p0),
+  }
+}
+
+/// Inner UF rewrite and absorption loop after `propagate_singleton_eqs`.
+local rewrite_eqs_pass_after_prop(
+  uf: OffsetUnionFind,
+  bounds: [Interval],
+  active_eqs: [AffineSize],
+  prog0: bool,
+) -> #ok(uf: OffsetUnionFind, bounds: [Interval], eqs: [AffineSize], progress: bool) | #err(err: ShapeError) {
   st = loop i {
     initial .cuf = uf;
     initial .b = bounds;
     initial .out: [AffineSize] = [];
-    initial .prog = false;
+    initial .prog = prog0;
     initial .res: #ok | #err(err: ShapeError) = #ok;
     while i < active_eqs.len() && shape_res_is_ok(res);
     eq = active_eqs[i] else #outOfBounds -> aff_zero();
@@ -371,4 +384,112 @@ rewrite_eqs_pass(uf: OffsetUnionFind, bounds: [Interval], active_eqs: [AffineSiz
     #err(e) -> #err(err: e),
     #ok -> #ok(uf: st.cuf, bounds: st.b, eqs: st.out, progress: st.prog),
   }
+}
+
+/// Builds the variable-to-equation adjacency list, unfixed counts, and initial Kahn queue.
+local build_kahn_state(bounds: [Interval], eqs: [AffineSize]) -> ([[int]], [int], [int]) {
+  nv = bounds.len();
+  empty_ints: [int] = [];
+  init_adj = loop i {
+    initial .acc: [[int]] = [];
+    while i < nv;
+    acc' = acc.push(empty_ints);
+  }.acc;
+  built = loop ei {
+    initial .adj = init_adj;
+    initial .unfixed: [int] = [];
+    initial .queue: [int] = [];
+    while ei < eqs.len();
+    eq = eqs[ei] else #outOfBounds -> aff_zero();
+    scanned = loop ti {
+      initial .a = adj;
+      initial .free = 0;
+      while ti < eq.terms.len();
+      tm = eq.terms[ti] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+      vi = tm.var.raw;
+      iv = bounds[vi] else #outOfBounds -> iv_top();
+      if iv_as_singleton(iv) == #none {
+        free' = free + 1;
+        cur = a[vi] else #outOfBounds -> empty_ints;
+        a' = a.set(vi, cur.push(ei)) else #outOfBounds -> a;
+      };
+    };
+    adj' = scanned.a;
+    unfixed' = unfixed.push(scanned.free);
+    if scanned.free <= 1 {
+      queue' = queue.push(ei);
+    };
+  };
+  (built.adj, built.unfixed, built.queue)
+}
+
+/// Propagates singleton assignments across [eqs] in `O(V + E)` via a Kahn worklist.
+local propagate_singleton_eqs(bounds: [Interval], eqs: [AffineSize]) -> #ok(
+  bounds: [Interval],
+  progress: bool,
+)
+  | #err(err: ShapeError) {
+  empty_ints: [int] = [];
+  (adj, init_unf, init_q) = build_kahn_state(bounds, eqs);
+  st = loop {
+    initial .b = bounds;
+    initial .unf = init_unf;
+    initial .q = init_q;
+    initial .head = 0;
+    initial .prog = false;
+    initial .res: #ok | #err(err: ShapeError) = #ok;
+    while head < q.len() && shape_res_is_ok(res);
+    ei = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    eq = eqs[ei] else #outOfBounds -> aff_zero();
+    eval = loop ti {
+      initial .c = eq.constant;
+      initial .ft: #none | #some(AffineTerm) = #none;
+      while ti < eq.terms.len();
+      tm = eq.terms[ti] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
+      iv = b[tm.var.raw] else #outOfBounds -> iv_top();
+      match iv_as_singleton(iv) {
+        #none -> {
+          ft' = #some(tm);
+        },
+        val -> {
+          c' = c + tm.coeff * val;
+        },
+      };
+    };
+    collapsed = match eval.ft { #some(t) -> aff_new(eval.c, [t]), #none -> aff_new(eval.c, []) };
+    match handle_collapsed_eq(b, collapsed) {
+      #err(e) -> {
+        res' = #err(err: e);
+      },
+      #ok(nb, _h) -> {
+        b' = nb;
+        (n_unf, n_q, n_prog) = match eval.ft {
+          #none -> (unf, q, prog),
+          #some(t) -> {
+            deps = adj[t.var.raw] else #outOfBounds -> empty_ints;
+            upd = loop di {
+              initial .u = unf;
+              initial .qq = q;
+              while di < deps.len();
+              dep = deps[di] else #outOfBounds -> 0;
+              cnt = u[dep] else #outOfBounds -> 0;
+              if cnt > 0 {
+                nc = cnt - 1;
+                u' = u.set(dep, nc) else #outOfBounds -> u;
+                if nc == 1 {
+                  qq' = qq.push(dep);
+                };
+              };
+            };
+            (upd.u, upd.qq, true)
+          },
+        };
+        unf' = n_unf;
+        q' = n_q;
+        prog' = n_prog;
+      },
+    };
+  };
+  match st.res { #err(e) -> #err(err: e), #ok -> #ok(bounds: st.b, progress: st.prog) }
 }

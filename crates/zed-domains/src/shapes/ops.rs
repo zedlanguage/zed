@@ -8,6 +8,7 @@ use zed_intern::SymId;
 use zed_num::Int;
 
 use super::ShapeError;
+use super::expr::AffineSize;
 use super::expr::SizeExpr;
 use super::unify::ShapeUnifier;
 
@@ -340,4 +341,57 @@ pub fn check_solve_shapes(
     axes.extend_from_slice(&a_shape.axes[m..]);
     axes.extend_from_slice(&b_shape.axes[m..]);
     Ok(TensorShape { axes })
+}
+
+/// Propagates singleton assignments across `eqs` in `O(V + E)` via a Kahn worklist.
+pub(super) fn propagate_singleton_eqs(
+    bounds: &mut [crate::interval::Interval],
+    eqs: &[AffineSize],
+) -> Result<bool, ShapeError> {
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); bounds.len()];
+    let mut unfixed = Vec::with_capacity(eqs.len());
+    let mut queue = std::collections::VecDeque::new();
+    for (ei, eq) in eqs.iter().enumerate() {
+        let mut free = 0usize;
+        for (v, _) in &eq.terms {
+            if bounds[v.0 as usize].as_singleton().is_none() {
+                free += 1;
+                adj[v.0 as usize].push(ei);
+            }
+        }
+        unfixed.push(free);
+        if free <= 1 {
+            queue.push_back(ei);
+        }
+    }
+    let mut progressed = false;
+    while let Some(ei) = queue.pop_front() {
+        let mut constant = eqs[ei].constant.clone();
+        let mut free_term: Option<(super::SizeVarId, zed_num::Int)> = None;
+        for (v, c) in &eqs[ei].terms {
+            if let Some(val) = bounds[v.0 as usize].as_singleton() {
+                constant = constant.add(&c.mul(val));
+            } else {
+                free_term = Some((*v, c.clone()));
+            }
+        }
+        let collapsed = match free_term {
+            Some(t) => AffineSize::new(constant, vec![t]),
+            None => AffineSize::constant(constant),
+        };
+        let target = collapsed.terms.first().map(|(v, _)| *v);
+        super::unify::handle_collapsed_eq(bounds, &collapsed)?;
+        if let Some(v) = target {
+            progressed = true;
+            for &dep in &adj[v.0 as usize] {
+                if unfixed[dep] > 0 {
+                    unfixed[dep] -= 1;
+                    if unfixed[dep] == 1 {
+                        queue.push_back(dep);
+                    }
+                }
+            }
+        }
+    }
+    Ok(progressed)
 }

@@ -190,29 +190,15 @@ local normalize_primitive_affine(expr: AffineSize) -> AffineSize {
   }
 }
 
-/// Returns `true` when normalized affine expressions [a] and [b] are identical.
-local aff_eq(a: AffineSize, b: AffineSize) -> bool = if a.constant != b.constant
-  || a.terms.len() != b.terms.len() { false } else {
-  loop i {
-    initial .same = true;
-    while i < a.terms.len() && same;
-    ta = a.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
-    tb = b.terms[i] else #outOfBounds -> AffineTerm(var: SizeVarId(raw: 0), coeff: 0);
-    if ta.var.raw != tb.var.raw || ta.coeff != tb.coeff {
-      same' = false;
-    };
-  }.same
-};
-
 /// Checks for direct `expr == 0 && k * expr != 0` contradictions across active constraints.
 local check_eq_ne_contradictions(equalities: [AffineSize], inequalities: [ShapeIneq]) -> #ok
   | #err(err: ShapeError) = if equalities.len() == 0 { #ok } else {
-  norm_eqs = loop i {
-    initial .acc: [AffineSize] = [];
+  norm_set = loop i {
+    initial .acc: Map(Utf8String, bool) = {};
     while i < equalities.len();
     eq = equalities[i] else #outOfBounds -> aff_zero();
     if eq.terms.len() > 0 {
-      acc' = acc.push(normalize_primitive_affine(eq));
+      acc' = acc.set(aff_display(normalize_primitive_affine(eq)), true);
     };
   }.acc;
   loop i {
@@ -220,15 +206,8 @@ local check_eq_ne_contradictions(equalities: [AffineSize], inequalities: [ShapeI
     while i < inequalities.len() && shape_res_is_ok(res);
     iq = inequalities[i] else #outOfBounds -> ShapeIneq(expr: aff_zero(), op: #eq);
     if iq.op == #ne && iq.expr.terms.len() > 0 {
-      norm = normalize_primitive_affine(iq.expr);
-      hit = loop j {
-        initial .found = false;
-        while j < norm_eqs.len() && !found;
-        ne = norm_eqs[j] else #outOfBounds -> aff_zero();
-        if aff_eq(norm, ne) {
-          found' = true;
-        };
-      }.found;
+      key = aff_display(normalize_primitive_affine(iq.expr));
+      hit = match norm_set.get(key) { #notFound -> false, v -> v };
       if hit {
         es = aff_display(iq.expr);
         res' = #err(

@@ -145,8 +145,8 @@ impl IntWidth {
     #[must_use]
     pub fn canonical_name(self) -> String {
         match self {
-            Self::Signed(n) => format!("i{n}"),
-            Self::Unsigned(n) => format!("u{n}"),
+            Self::Signed(n) => format!("i{}", Self::clamp_bit_width(n)),
+            Self::Unsigned(n) => format!("u{}", Self::clamp_bit_width(n)),
             Self::TernaryT158 => "t1_58".to_owned(),
         }
     }

@@ -16,6 +16,8 @@ import zir.arr.{get_int};
 
 import zir.ir.{FuncDef, ZirModule};
 
+import zir.linalg_ad_meta_mod.{zir_linalg_tag_of};
+
 import zir.ir_ids.{FuncId, RegionId};
 
 import zir.rc_borrow.{BorrowPlan, borrow_plan_func_params, value_needs_rc};
@@ -275,7 +277,8 @@ compute_func_untouched(ctx: OutcomeCtx, funcs: [FuncOutcomeSummary], fid: FuncId
   body = func.body;
   body_reg = ctx.m.regions[body] else #outOfBounds -> def_empty_region();
   body_a = ctx.region_atoms[body] else #outOfBounds -> AtomSet(atoms: [], unknown: true);
-  missing = fid < 0 || fid >= ctx.m.funcs.len || body < 0 || body >= ctx.m.regions.len;
+  is_linalg = match zir_linalg_tag_of(ctx.m, fid) { #some(_) -> true, #none -> false };
+  missing = is_linalg || fid < 0 || fid >= ctx.m.funcs.len || body < 0 || body >= ctx.m.regions.len;
   if missing
     || body_reg.results.len != 1
     || body < 0

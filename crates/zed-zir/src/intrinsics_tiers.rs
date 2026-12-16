@@ -188,9 +188,15 @@ impl CpuTierSpec {
                     128
                 }
             }
-            TargetArch::Wasm32 => 128,
+            TargetArch::Wasm32 => {
+                if (mask & cpu_feat::WASM_SIMD128) != 0 {
+                    128
+                } else {
+                    64
+                }
+            }
             TargetArch::ArmSoftfp => {
-                if (mask & cpu_feat::ARM_VFPV4_NEON) != 0 {
+                if (mask & cpu_feat::ARM_VFPV4_NEON) == cpu_feat::ARM_VFPV4_NEON {
                     128
                 } else {
                     64
@@ -410,9 +416,16 @@ pub(crate) fn validate_intrinsics_metadata(module: &ZirModule) -> Result<(), Zir
     for &fid in module.cryptosafe_funcs.iter().chain(&module.memoized_funcs) {
         check_fid(fid)?;
     }
-    for tv in &module.tier_variants {
+    for (idx, tv) in module.tier_variants.iter().enumerate() {
         check_fid(tv.base_func)?;
         check_fid(tv.variant_func)?;
+        if usize::from(tv.tier_idx) >= module.cpu_tiers.len() {
+            return Err(ZirError::InvalidAttachedPlan {
+                kind: "tier_variant",
+                index: idx,
+                detail: "tier_idx out of bounds for cpu_tiers".to_owned(),
+            });
+        }
     }
     Ok(())
 }

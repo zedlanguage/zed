@@ -389,8 +389,11 @@ cpu_tier_from_host_mask(arch: TargetArch, mask: int) -> CpuTierSpec {
       128
     },
     #aarch64 -> if bitAnd(mask, cpu_feat_arm_sve2()) != 0 then 256 else 128,
-    #wasm32 -> 128,
-    #armSoftfp -> if bitAnd(mask, cpu_feat_arm_vfpv4_neon()) != 0 then 128 else 64,
+    #wasm32 -> if bitAnd(mask, cpu_feat_wasm_simd128()) != 0 then 128 else 64,
+    #armSoftfp -> {
+      vfp = cpu_feat_arm_vfpv4_neon();
+      if bitAnd(mask, vfp) == vfp then 128 else 64
+    },
     #riscv64 -> 64,
   };
   base = cpu_tier_baseline(arch);

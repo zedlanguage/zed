@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::UnionFind;
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_num::{Int, Rat};
 
 use crate::acyclic_lin::{AcyclicLinearSolver, LinearSolution, tighten_unary};
@@ -411,7 +411,7 @@ pub(super) fn verify_solved_singletons(
         check_fixed_constraint(bounds, ex, *op)?;
     }
     if !equalities.is_empty() && inequalities.iter().any(|(_, op)| *op == CmpOp::Ne) {
-        let norm_eqs: Vec<AffineSize> = equalities
+        let norm_eqs: FastHashSet<AffineSize> = equalities
             .iter()
             .filter(|eq| !eq.terms.is_empty())
             .map(normalize_primitive_affine)

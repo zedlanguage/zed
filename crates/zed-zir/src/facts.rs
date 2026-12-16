@@ -290,6 +290,22 @@ pub enum CostHint {
     },
 }
 
+impl CostHint {
+    /// Returns `true` iff this cost hint satisfies structural bounds (`work_lb <= work_ub` and `depth_ub <= work_ub`).
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        match self {
+            Self::WorkSpan {
+                work_lb,
+                work_ub,
+                depth_ub,
+                ..
+            } => work_lb <= work_ub && depth_ub <= work_ub,
+            _ => true,
+        }
+    }
+}
+
 /// Content-addressed BLAKE3 digest referencing an independently verifiable proof/fact record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FactAddress(pub Digest);

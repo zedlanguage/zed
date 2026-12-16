@@ -247,7 +247,7 @@ impl ShapeUnifier {
         let mut converged = false;
 
         for _ in 0..max_iters {
-            let mut progress = false;
+            let mut progress = super::ops::propagate_singleton_eqs(&mut bounds, &active_eqs)?;
             let mut next_eqs = Vec::with_capacity(active_eqs.len());
             for eq in &active_eqs {
                 if try_absorb_unit_diff(&mut uf, eq)? {
@@ -400,7 +400,10 @@ fn rewrite_via_uf(uf: &mut OffsetUnionFind, bounds: &[Interval], expr: &AffineSi
     AffineSize::new(constant, raw)
 }
 
-fn handle_collapsed_eq(bounds: &mut [Interval], eq: &AffineSize) -> Result<bool, ShapeError> {
+pub(super) fn handle_collapsed_eq(
+    bounds: &mut [Interval],
+    eq: &AffineSize,
+) -> Result<bool, ShapeError> {
     match eq.terms.as_slice() {
         [] => {
             if eq.constant.is_zero() {

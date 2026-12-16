@@ -68,22 +68,22 @@ validate_intrinsics_metadata(m: ZirModule) -> #ok | #err(ZirError) {
         };
       };
       if bad2m.failed { #err(#funcOutOfBounds(bad2m.bad, fcnt)) } else {
-        // Pass 3: validate `(base_func, variant_func)` pairs in `tier_variants`.
+        // Pass 3: validate `(base_func, variant_func, tier_idx)` in `tier_variants`.
+        tcnt = m.cpu_tiers.len;
         bad3 = loop i {
-          initial .failed = false;
-          initial .bad = 0;
-          while i < m.tier_variants.len && !failed;
+          initial .res: #ok | #err(ZirError) = #ok;
+          while i < m.tier_variants.len && match res { #ok -> true, #err(_) -> false };
           tv = m.tier_variants[i]
             else #outOfBounds -> TierVariantEntry(base_func: -1, tier_idx: 0, variant_func: -1);
           if tv.base_func < 0 || tv.base_func >= fcnt {
-            failed' = true;
-            bad' = tv.base_func;
+            res' = #err(#funcOutOfBounds(tv.base_func, fcnt));
           } else if tv.variant_func < 0 || tv.variant_func >= fcnt {
-            failed' = true;
-            bad' = tv.variant_func;
+            res' = #err(#funcOutOfBounds(tv.variant_func, fcnt));
+          } else if tv.tier_idx < 0 || tv.tier_idx >= tcnt {
+            res' = #err(#invalidAttachedPlan("tier_variant", i, "tier_idx out of bounds for cpu_tiers"));
           };
-        };
-        if bad3.failed { #err(#funcOutOfBounds(bad3.bad, fcnt)) } else { #ok }
+        }.res;
+        bad3
       }
     }
   }

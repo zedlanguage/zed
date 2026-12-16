@@ -78,34 +78,30 @@ fn check_tables_and_facts(module: &ZirModule) -> Result<(), ZirError> {
                 count: module.regions.len(),
             });
         }
-        if let Some(dom) = &fact.domain {
-            if let Some(interval) = &dom.interval
-                && interval.is_inverted()
-                && !dom.is_bottom
+        let bad_fact = if let Some(dom) = &fact.domain {
+            if dom
+                .interval
+                .as_ref()
+                .is_some_and(|iv| iv.is_inverted() && !dom.is_bottom)
             {
-                return Err(ZirError::InvalidEdgeFact {
-                    value: vid,
-                    reason: "inverted integer interval on non-bottom domain",
-                });
-            }
-            if let Some(cong) = &dom.congruence
-                && !cong.is_valid()
+                Some("inverted integer interval on non-bottom domain")
+            } else if dom.congruence.as_ref().is_some_and(|c| !c.is_valid()) {
+                Some("invalid congruence modulus or remainder")
+            } else if dom
+                .finite_set
+                .as_ref()
+                .is_some_and(|v| v.windows(2).any(|w| w[0] >= w[1]))
             {
-                return Err(ZirError::InvalidEdgeFact {
-                    value: vid,
-                    reason: "invalid congruence modulus or remainder",
-                });
+                Some("finite_set must be strictly ascending without duplicates")
+            } else {
+                None
             }
-            if let Some(vals) = &dom.finite_set {
-                for pair in vals.windows(2) {
-                    if pair[0] >= pair[1] {
-                        return Err(ZirError::InvalidEdgeFact {
-                            value: vid,
-                            reason: "finite_set must be strictly ascending without duplicates",
-                        });
-                    }
-                }
-            }
+        } else {
+            None
+        }
+        .or_else(|| (!fact.cost.is_valid()).then_some("invalid WorkSpan cost hint"));
+        if let Some(reason) = bad_fact {
+            return Err(ZirError::InvalidEdgeFact { value: vid, reason });
         }
         check_type_well_formed(vid, &fact.ty)?;
     }
