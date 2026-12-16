@@ -33,7 +33,7 @@ WS_ZED0_MAX_DEPTH() -> int = 64;
 
 ws_z0_push_uleb(buf: Vec(int), val: int) -> Vec(int) {
   w = loop t {
-    initial rem = val;
+    initial rem = if val < 0 then 0 else val;
     initial .out = buf;
     initial done = false;
     while !done && t < 12;

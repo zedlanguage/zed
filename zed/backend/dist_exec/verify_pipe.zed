@@ -72,6 +72,18 @@ verify_hash_words(actual_hash: [int], claimed_hash: [int]) -> #ok | #hashMismatc
 
 // --- Check 2: Anti-OOM Structural Bounds on Decoded Payload ---
 
+local VP_MAX_NODES = 65536;
+
+local VP_MAX_CERT_LEN = 65536;
+
+local VP_MAX_PAYLOAD_BYTES = 1048576;
+
+local VP_HEADER_BYTES = 36;
+
+local VP_NODE_BYTES = 16;
+
+local VP_CERT_WORD_BYTES = 4;
+
 verify_wire_bounds(
   node_count: int,
   cert_len: int,
@@ -81,16 +93,17 @@ verify_wire_bounds(
   in0_len: int,
   in1_len: int,
 ) -> #ok | #corruptClosure = if node_count < 1
-  || node_count > 65536
+  || node_count > VP_MAX_NODES
   || cert_len < 1
-  || cert_len > 65536
-  || payload_len < 36
-  || payload_len > 1048576
+  || cert_len > VP_MAX_CERT_LEN
+  || payload_len < VP_HEADER_BYTES
+  || payload_len > VP_MAX_PAYLOAD_BYTES
   || ops_len != node_count
   || reprs_len != node_count
   || in0_len != node_count
   || in1_len != node_count
-  || 36 + node_count * 16 + cert_len * 4 != payload_len then #corruptClosure else #ok;
+  || VP_HEADER_BYTES + node_count * VP_NODE_BYTES + cert_len * VP_CERT_WORD_BYTES
+    != payload_len then #corruptClosure else #ok;
 
 // --- Check 3: ZIR DAG Acyclicity & Exact Perceus RC Balance --- Opcodes: 0 = ConstScalar (repr 0, -1, -1)
 // 1 = AddScalar (repr 0, scalar in0 < i, scalar in1 < i) 2 = MulScalar (repr 0, scalar in0 < i, scalar in1 <

@@ -400,7 +400,7 @@ local pcv_step_ptx_line(s: PtxVerSt, bs: [int], pos: int, eol: int) -> PtxVerSt 
     tgts1 = if bra_h != 0 && back_bars < 0 then tgts0.push(bra_h) else tgts0;
     dret = s.div_ret || gp_div && pcv_has(bs, pos, eol, pcv_bytes("ret;"));
     is_bar = pcv_has(bs, pos, eol, pcv_bytes("bar.sync")) || pcv_has(bs, pos, eol, pcv_bytes("barrier.sync"));
-    if back_div_bar || is_bar && (tgts1.len > 0 || dret) { s with { err = PCV_ERR_BAR } } else {
+    if back_div_bar || is_bar && (gp_div || tgts1.len > 0 || dret) { s with { err = PCV_ERR_BAR } } else {
       (dr1, dp1) = if def_h != 0 || bra_h != 0 || is_bar then (s.div_r, s.def_p) else pcv_step_ptx_taint(
         bs,
         pos,

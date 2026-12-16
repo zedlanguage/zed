@@ -262,7 +262,7 @@ dlp_has_broadcast_alias(shape: [int], strides: [int]) -> bool {
       kd = dlp_get_i(sd, i, 1);
       ks = dlp_get_i(ss, i, 0);
       ins = loop {
-        initial j = i - 1;
+        initial .j = i - 1;
         initial .cd = sd;
         initial .cs = ss;
         while j >= 0 && dlp_get_i(cs, j, 0) > ks;
@@ -270,13 +270,7 @@ dlp_has_broadcast_alias(shape: [int], strides: [int]) -> bool {
         cs' = dlp_set_i(cs, j + 1, dlp_get_i(cs, j, 0));
         j' = j - 1;
       };
-      pos = loop {
-        initial p = i - 1;
-        while p >= 0 && dlp_get_i(ss, p, 0) > ks;
-        p' = p - 1;
-        p'
-      }
-        + 1;
+      pos = ins.j + 1;
       sd' = dlp_set_i(ins.cd, pos, kd);
       ss' = dlp_set_i(ins.cs, pos, ks);
     };

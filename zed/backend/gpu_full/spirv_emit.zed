@@ -59,8 +59,12 @@ struct SpvKernelSpec {
 type SpvEmitError = #invalidWorkgroup | #smemLimitExceeded | #unverifiedOzakiCert | #invalidOzakiModulus;
 
 /// Iterative exact decimal integer formatter using total `from_codepoint` (zero digit ladders).
+local SPV_I64_MIN_SENTINEL = -9223372036854775807;
+
 local spv_int_str(n: int) -> Utf8String {
-  if n == 0 { "0" } else if n < 0 { "-" ++ spv_int_str(0 - n) } else {
+  if n == 0 { "0" } else if n < SPV_I64_MIN_SENTINEL { "-9223372036854775808" } else if n < 0 {
+    "-" ++ spv_int_str(0 - n)
+  } else {
     loop {
       initial cur = n;
       initial out: Utf8String = "";

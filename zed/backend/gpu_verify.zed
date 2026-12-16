@@ -8,44 +8,62 @@ local gv_get_f(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> 0.0;
 
 local gv_is_non_finite(x: f64) -> bool = x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0;
 
-local gv_f64_to_bits(x: f64) -> int = if x != x { 9221120237041090560 } else if x == 1.0 / 0.0 {
-  9218868437227405312
-} else if x == -1.0 / 0.0 { bitOr(shl(1, 63), 9218868437227405312) } else if x == 0.0 {
-  if 1.0 / x < 0.0 then shl(1, 63) else 0
+local GV_IEEE_QNAN_BITS = 9221120237041090560;
+
+local GV_IEEE_POS_INF_BITS = 9218868437227405312;
+
+local GV_IEEE_SIGN_SHIFT = 63;
+
+local GV_IEEE_MANT_BITS = 52;
+
+local GV_IEEE_EXP_BIAS = 1023;
+
+local GV_IEEE_MIN_EXP = -1022;
+
+local GV_POW2_STEP = 16;
+
+local GV_POW2_16 = 65536.0;
+
+local GV_POW2_NEG16 = 0.0000152587890625;
+
+local gv_f64_to_bits(x: f64) -> int = if x != x { GV_IEEE_QNAN_BITS } else if x == 1.0 / 0.0 {
+  GV_IEEE_POS_INF_BITS
+} else if x == -1.0 / 0.0 { bitOr(shl(1, GV_IEEE_SIGN_SHIFT), GV_IEEE_POS_INF_BITS) } else if x == 0.0 {
+  if 1.0 / x < 0.0 then shl(1, GV_IEEE_SIGN_SHIFT) else 0
 } else {
-  sign_bit = if x < 0.0 then shl(1, 63) else 0;
+  sign_bit = if x < 0.0 then shl(1, GV_IEEE_SIGN_SHIFT) else 0;
   ax = if x < 0.0 then -x else x;
   norm = loop {
     initial .v = ax;
     initial .e = 0;
     while v >= 2.0;
-    big = v >= 65536.0;
-    v' = if big then v * 0.0000152587890625 else v * 0.5;
-    e' = if big then e + 16 else e + 1;
+    big = v >= GV_POW2_16;
+    v' = if big then v * GV_POW2_NEG16 else v * 0.5;
+    e' = if big then e + GV_POW2_STEP else e + 1;
   };
   norm2 = loop {
     initial .v = norm.v;
     initial .e = norm.e;
-    while v < 1.0 && e > -1022;
-    tiny = v < 0.0000152587890625 && e - 16 >= -1022;
-    v' = if tiny then v * 65536.0 else v * 2.0;
-    e' = if tiny then e - 16 else e - 1;
+    while v < 1.0 && e > GV_IEEE_MIN_EXP;
+    tiny = v < GV_POW2_NEG16 && e - GV_POW2_STEP >= GV_IEEE_MIN_EXP;
+    v' = if tiny then v * GV_POW2_16 else v * 2.0;
+    e' = if tiny then e - GV_POW2_STEP else e - 1;
   };
   is_sub = norm2.v < 1.0;
-  biased = if is_sub then 0 else norm2.e + 1023;
+  biased = if is_sub then 0 else norm2.e + GV_IEEE_EXP_BIAS;
   f0 = if is_sub then norm2.v else norm2.v - 1.0;
   mant = loop {
     initial k = 0;
     initial frac = f0;
     initial .acc = 0;
-    while k < 52;
+    while k < GV_IEEE_MANT_BITS;
     d = frac * 2.0;
     b = if d >= 1.0 then 1 else 0;
     acc' = acc * 2 + b;
     frac' = if b == 1 then d - 1.0 else d;
     k' = k + 1;
   }.acc;
-  bitOr(sign_bit, bitOr(shl(biased, 52), mant))
+  bitOr(sign_bit, bitOr(shl(biased, GV_IEEE_MANT_BITS), mant))
 };
 
 // --- Pre-Emission GPU Verification Config & Policy --- target_sku: 1=Blackwell_SM100, 2=Hopper_SM90,

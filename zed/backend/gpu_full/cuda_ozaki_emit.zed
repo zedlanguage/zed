@@ -57,8 +57,12 @@ type CuOzakiError = #invalidTileSpec | #unverifiedOzakiCert | #invalidOzakiTable
 local cu_oz_get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
 /// Iterative exact decimal integer formatter using total `from_codepoint` (zero digit ladders).
+local COZ_I64_MIN_SENTINEL = -9223372036854775807;
+
 local cu_oz_int_str(n: int) -> Utf8String {
-  if n == 0 { "0" } else if n < 0 { "-" ++ cu_oz_int_str(0 - n) } else {
+  if n == 0 { "0" } else if n < COZ_I64_MIN_SENTINEL { "-9223372036854775808" } else if n < 0 {
+    "-" ++ cu_oz_int_str(0 - n)
+  } else {
     loop {
       initial cur = n;
       initial out: Utf8String = "";
@@ -72,14 +76,32 @@ local cu_oz_int_str(n: int) -> Utf8String {
   }
 }
 
-/// Formats `[int]` list [xs] as a comma-separated C initializer body.
-local cu_oz_join_ints(xs: [int]) -> Utf8String = loop i {
-  initial out: Utf8String = "";
-  while i < xs.len;
-  sep = if i == 0 then "" else ", ";
-  out' = out ++ sep ++ cu_oz_int_str(cu_oz_get_i(xs, i, 0));
-  out'
-};
+/// Formats `[int]` list [xs] as a comma-separated C initializer body via balanced O(k log k) join.
+local cu_oz_join_ints(xs: [int]) -> Utf8String {
+  if xs.len == 0 { "" } else {
+    parts = loop i {
+      initial .out: [Utf8String] = [];
+      while i < xs.len;
+      sep = if i == 0 then "" else ", ";
+      out' = out.push(sep ++ cu_oz_int_str(cu_oz_get_i(xs, i, 0)));
+    }.out;
+    reduced = loop {
+      initial .cur = parts;
+      while cur.len > 1;
+      pairs = cur.len div 2;
+      rem = cur.len mod 2;
+      nxt = loop i {
+        while i < pairs;
+        initial .out: [Utf8String] = [];
+        a = cur[i * 2] else #outOfBounds -> "";
+        b = cur[i * 2 + 1] else #outOfBounds -> "";
+        out' = out.push(a ++ b);
+      }.out;
+      cur' = if rem == 1 then nxt.push(cur[cur.len - 1] else #outOfBounds -> "") else nxt;
+    }.cur;
+    reduced[0] else #outOfBounds -> ""
+  }
+}
 
 /// Iterative Euclidean GCD for validating pairwise-coprime Ozaki II CRT moduli.
 local cu_oz_gcd(a0: int, b0: int) -> int = loop {

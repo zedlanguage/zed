@@ -18,15 +18,54 @@ WASM_SIMD_KERNEL_BROWSER_ZED0() -> int = 4;
 /// 1=v128.store, 2=v128.const, 3=i8x16.shuffle, 4=i8x16.swizzle, 5=i8x16.splat, 6=i8x16.extract_lane_s,
 /// 7=i8x16.replace_lane, 8=i32x4.extract_lane, 9=v128.and, 10=i8x16.shr_u, 11=i16x8.extend_low_i8x16_s,
 /// 12=i16x8.extend_high_i8x16_s, 13=i32x4.add, 14=i32x4.dot_i16x8_s.
-wasm_simd_opcode_code(op_id: int) -> int | #invalidSimdOp = if op_id == 0 { 0 } else if op_id == 1 {
-  11
-} else if op_id == 2 { 12 } else if op_id == 3 { 13 } else if op_id == 4 { 14 } else if op_id == 5 {
-  15
-} else if op_id == 6 { 21 } else if op_id == 7 { 23 } else if op_id == 8 { 27 } else if op_id == 9 {
-  78
-} else if op_id == 10 { 109 } else if op_id == 11 { 135 } else if op_id == 12 { 136 } else if op_id == 13 {
-  174
-} else if op_id == 14 { 186 } else { #invalidSimdOp };
+local WSM_OP_V128_LOAD = 0;
+
+local WSM_OP_V128_STORE = 11;
+
+local WSM_OP_V128_CONST = 12;
+
+local WSM_OP_I8X16_SHUFFLE = 13;
+
+local WSM_OP_I8X16_SWIZZLE = 14;
+
+local WSM_OP_I8X16_SPLAT = 15;
+
+local WSM_OP_I8X16_EXT_S = 21;
+
+local WSM_OP_I8X16_REPLACE = 23;
+
+local WSM_OP_I32X4_EXT = 27;
+
+local WSM_OP_V128_AND = 78;
+
+local WSM_OP_I8X16_SHR_U = 109;
+
+local WSM_OP_I16X8_EXT_LO_S = 135;
+
+local WSM_OP_I16X8_EXT_HI_S = 136;
+
+local WSM_OP_I32X4_ADD = 174;
+
+local WSM_OP_I32X4_DOT_S = 186;
+
+wasm_simd_opcode_code(op_id: int) -> int | #invalidSimdOp = match op_id {
+  0 -> WSM_OP_V128_LOAD,
+  1 -> WSM_OP_V128_STORE,
+  2 -> WSM_OP_V128_CONST,
+  3 -> WSM_OP_I8X16_SHUFFLE,
+  4 -> WSM_OP_I8X16_SWIZZLE,
+  5 -> WSM_OP_I8X16_SPLAT,
+  6 -> WSM_OP_I8X16_EXT_S,
+  7 -> WSM_OP_I8X16_REPLACE,
+  8 -> WSM_OP_I32X4_EXT,
+  9 -> WSM_OP_V128_AND,
+  10 -> WSM_OP_I8X16_SHR_U,
+  11 -> WSM_OP_I16X8_EXT_LO_S,
+  12 -> WSM_OP_I16X8_EXT_HI_S,
+  13 -> WSM_OP_I32X4_ADD,
+  14 -> WSM_OP_I32X4_DOT_S,
+  _ -> #invalidSimdOp,
+};
 
 /// O(1) zero-allocation signed i4 weight LUT entry lookup (nibble `0..=15` -> `-8..=7`).
 wasm_simd_i4_lut_entry(nib: int) -> int | #invalidNibble = if nib < 0
@@ -71,7 +110,7 @@ wasm_simd_bench_o1_lookup(seed: int) -> int {
 
 wasm_simd_push_uleb(buf: Vec(int), val: int) -> Vec(int) {
   w = loop t {
-    initial rem = val;
+    initial rem = if val < 0 then 0 else val;
     initial .out = buf;
     initial done = false;
     while !done && t < 12;

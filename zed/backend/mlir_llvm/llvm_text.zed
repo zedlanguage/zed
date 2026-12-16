@@ -95,8 +95,10 @@ local LLT_BENCH_OP_MOD = 3;
 
 local lt_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
+local LLT_I64_MIN_SENTINEL = -9223372036854775807;
+
 local lt_int_str(val: int) -> Utf8String {
-  if val == 0 { "0" } else {
+  if val == 0 { "0" } else if val < LLT_I64_MIN_SENTINEL { "-9223372036854775808" } else {
     neg = val < 0;
     digits = loop {
       initial cur = if neg then -val else val;

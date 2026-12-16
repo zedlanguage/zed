@@ -275,6 +275,8 @@ dlpack_item_bytes(dtype_code: int, bits: int, lanes: int) -> int | #invalidDlPac
 }
 
 /// Compute required backing byte span for a strided or contiguous row-major DLPack tensor.
+local DABI_MAX_I64 = 9223372036854775807;
+
 dlpack_checked_span(
   dtype_code: int,
   bits: int,
@@ -285,35 +287,48 @@ dlpack_checked_span(
 ) -> int | #invalidDlPack {
   item_b = dlpack_item_bytes(dtype_code, bits, lanes) else #invalidDlPack -> -1;
   ndim = shape.len;
-  if item_b < 0 || byte_offset < 0 || ndim > DABI_DLP_MAX_RANK || strides.len != 0 && strides.len != ndim {
-    #invalidDlPack
-  } else if ndim == 0 { byte_offset + item_b } else {
-    // Compute C row-major strides when `strides` is empty; validate all dims/strides >= 0.
+  if item_b < 0
+    || byte_offset < 0
+    || byte_offset > DABI_MAX_I64
+    || ndim > DABI_DLP_MAX_RANK
+    || strides.len != 0 && strides.len != ndim { #invalidDlPack } else if ndim == 0 {
+    tot0 = byte_offset + item_b;
+    if tot0 > DABI_MAX_I64 then #invalidDlPack else tot0
+  } else {
+    // Compute C row-major strides when `strides` is empty; validate all dims/strides in `0..=i64::MAX`.
     chk = loop i {
       while i < ndim;
       initial .bad = false;
       initial .has_zero = false;
       d = abi_get(shape, i, -1);
       s = if strides.len == 0 then 0 else abi_get(strides, i, -1);
-      bad' = bad || d < 0 || s < 0;
+      bad' = bad || d < 0 || d > DABI_MAX_I64 || s < 0 || s > DABI_MAX_I64;
       has_zero' = has_zero || d == 0;
     };
     if chk.bad { #invalidDlPack } else if chk.has_zero { byte_offset } else if strides.len == 0 {
-      elems = loop i {
-        while i < ndim;
+      st = loop i {
         initial .prod = 1;
-        prod' = prod * abi_get(shape, i, 1);
-      }.prod;
-      byte_offset + elems * item_b
+        initial .ovf = false;
+        while i < ndim && !ovf;
+        np = prod * abi_get(shape, i, 1);
+        ovf' = np > DABI_MAX_I64;
+        prod' = if np > DABI_MAX_I64 then prod else np;
+      };
+      tot = byte_offset + st.prod * item_b;
+      if st.ovf || tot > DABI_MAX_I64 then #invalidDlPack else tot
     } else {
-      max_off = loop i {
-        while i < ndim;
+      st = loop i {
         initial .acc = 0;
+        initial .ovf = false;
+        while i < ndim && !ovf;
         d = abi_get(shape, i, 1);
         s = abi_get(strides, i, 0);
-        acc' = acc + (d - 1) * s;
-      }.acc;
-      byte_offset + (max_off + 1) * item_b
+        na = acc + (d - 1) * s;
+        ovf' = na > DABI_MAX_I64;
+        acc' = if na > DABI_MAX_I64 then acc else na;
+      };
+      tot = byte_offset + (st.acc + 1) * item_b;
+      if st.ovf || tot > DABI_MAX_I64 then #invalidDlPack else tot
     }
   }
 }
