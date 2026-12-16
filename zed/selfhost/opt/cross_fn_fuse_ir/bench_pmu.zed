@@ -1,0 +1,97 @@
+//! Hardware-PMU `1x -> 8x` algorithmic scaling benchmarks for `opt.cross_fn_fuse_ir` (`PortCaps = []`).
+//!
+//! Run with: `ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu --size 8 .../bench_pmu.zed`
+//!
+//! Verifies:
+//! - `bench_alloc_analyze_and_sites`: `O(n)` call-graph, Tarjan SCC, role classification, and site discovery
+//! - `bench_alloc_inline_simplify_hoist`: `O(n)` ZIR cloning, simplification, and stream-consumer hoisting
+//! - `bench_o1_effective_budget`: `O(1)` zero-allocation (`0 -> 0 B`) module-growth budget calculation
+
+import opt.cross_fn_fuse.{cross_fn_fuse_empty_stats, cross_fn_fuse_release_config};
+
+import opt.cross_fn_fuse_ir.analyze.{analyze_module_funcs};
+
+import opt.cross_fn_fuse_ir.clone.{inline_direct_call};
+
+import opt.cross_fn_fuse_ir.hoist.{hoist_stream_producers_in_tree};
+
+import opt.cross_fn_fuse_ir.ir_util.{count_array_alloc_nodes};
+
+import opt.cross_fn_fuse_ir.simplify.{simplify_region_tree};
+
+import opt.cross_fn_fuse_ir.sites.{find_caller_fusion_clusters};
+
+import opt.cross_fn_fuse_ir.test_builders.{build_mod_two_stage};
+
+import opt.cross_fn_fuse_ir.types.{FusionCluster, NO_IDX, default_func_def, effective_module_budget};
+
+import zir.arr.{get_int};
+
+/// Named benchmark constants.
+BENCH_CFG = { #modBudgetCap -> 1000, #budgetScale -> 16 };
+
+/// Returns an empty `FusionCluster` fallback for bounds-safe indexing.
+local empty_cluster() -> FusionCluster {
+  empty_nids: [int] = [];
+  FusionCluster(region: NO_IDX, call_nodes: empty_nids, estimated_growth: 0, has_horizontal: false)
+}
+
+/// Benchmarks `O(n)` inter-procedural call-graph + Tarjan SCC + role classification + site discovery across
+/// `n` canonical 2-stage ZIR modules.
+bench_alloc_analyze_and_sites(n: int[0..]) -> int {
+  cfg = cross_fn_fuse_release_config();
+  (m, f_main) = build_mod_two_stage();
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    fa = analyze_module_funcs(m, cfg);
+    (cs, _) = find_caller_fusion_clusters(
+      m,
+      f_main,
+      fa,
+      cfg,
+      0,
+      BENCH_CFG[#modBudgetCap],
+      cross_fn_fuse_empty_stats(),
+    );
+    acc' = acc + cs.len;
+  }.acc
+}
+
+/// Benchmarks `O(n)` ZIR region cloning, constant/DCE simplification, and stream-consumer hoisting across `n`
+/// canonical 2-stage ZIR fusion clusters (eliminating all caller `ArrayMake`/`ArrayPush`).
+bench_alloc_inline_simplify_hoist(n: int[0..]) -> int {
+  cfg = cross_fn_fuse_release_config();
+  (m, f_main) = build_mod_two_stage();
+  fdef = m.funcs[f_main] else #outOfBounds -> default_func_def();
+  root = fdef.body;
+  fa = analyze_module_funcs(m, cfg);
+  (cs, _) = find_caller_fusion_clusters(
+    m,
+    f_main,
+    fa,
+    cfg,
+    0,
+    BENCH_CFG[#modBudgetCap],
+    cross_fn_fuse_empty_stats(),
+  );
+  cl = cs[0] else #outOfBounds -> empty_cluster();
+  c0 = get_int(cl.call_nodes, 0, NO_IDX);
+  c1 = get_int(cl.call_nodes, 1, NO_IDX);
+  loop i {
+    initial .elim = 0;
+    while i < n;
+    (m1, _) = inline_direct_call(m, root, cl.region, c0);
+    (m2, _) = inline_direct_call(m1, root, cl.region, c1);
+    m3 = simplify_region_tree(m2, root);
+    (m4, hr) = hoist_stream_producers_in_tree(m3, root, true, true);
+    (mk, ps) = count_array_alloc_nodes(m4, root);
+    elim' = elim + hr.intermediates_eliminated + mk + ps;
+  }.elim
+}
+
+/// Benchmarks `O(1)` zero-allocation (`0 -> 0 B`) deterministic module-growth budget calculation.
+bench_o1_effective_budget(n: int[0..]) -> int {
+  cfg = cross_fn_fuse_release_config();
+  effective_module_budget(cfg, n * BENCH_CFG[#budgetScale])
+}

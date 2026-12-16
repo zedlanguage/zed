@@ -1,0 +1,422 @@
+//! Canonical `ZirModule` fixture builders for `opt.cross_fn_fuse_ir` tests, differential parity, and
+//! hardware-PMU scaling benchmarks (`zed/selfhost/opt/cross_fn_fuse_ir/test_builders.zed`, `PortCaps = []`).
+
+import intern.interner.{sym_id};
+
+import opt.cross_fn_fuse_ir.types.{NO_IDX};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.builder.{
+  ModuleBuilder,
+  ParamSpec,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_record_cryptosafe,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_gamma,
+  builder_emit_prim,
+  builder_emit_theta,
+};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, PrimOp};
+
+/// Named fixture constants for canonical ZIR producer/consumer test functions.
+FIXTURE_CFG = {
+  #scaleFactor -> 3,
+  #scaleBias -> 1,
+  #evenMod -> 2,
+  #zero -> 0,
+  #one -> 1,
+  #symScale -> 1,
+  #symKeepEven -> 2,
+  #symSumAll -> 3,
+  #symMaxAll -> 4,
+  #symGenSquares -> 5,
+  #symMain -> 6,
+  #symRecProd -> 7,
+};
+
+/// Edge fact for `int`.
+local f_int() -> EdgeFact = edge_fact_typed(#int);
+
+/// Edge fact for `bool`.
+local f_bool() -> EdgeFact = edge_fact_typed(#bool);
+
+/// Edge fact for `[int]`.
+local f_arr() -> EdgeFact = edge_fact_typed(#array(#int));
+
+/// Unwraps a `(ModuleBuilder, NodeId, ValueId) | #err(_)` builder call cleanly.
+local unwrap_v(b0: ModuleBuilder, res: (ModuleBuilder, int, ValueId) | #err(_)) -> (
+  ModuleBuilder,
+  ValueId,
+) = match res { #err(_) -> (b0, NO_IDX), (b1, _, v) -> (b1, v) };
+
+/// Unwraps a `(ModuleBuilder, NodeId, [ValueId]) | #err(_)` builder call cleanly.
+local unwrap_vs(b0: ModuleBuilder, res: (ModuleBuilder, int, [ValueId]) | #err(_)) -> (
+  ModuleBuilder,
+  [ValueId],
+) = match res { #err(_) -> (b0, []), (b1, _, vs) -> (b1, vs) };
+
+/// Unwraps a `(ModuleBuilder, RegionId, [ValueId]) | #err(_)` region call cleanly.
+local unwrap_reg(b0: ModuleBuilder, res: (ModuleBuilder, RegionId, [ValueId]) | #err(_)) -> (
+  ModuleBuilder,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (b0, NO_IDX, []), (b1, r, ps) -> (b1, r, ps) };
+
+/// Unwraps a `ModuleBuilder | #err(_)` result cleanly.
+local unwrap_b(b0: ModuleBuilder, res: ModuleBuilder | #err(_)) -> ModuleBuilder = match res {
+  #err(_) -> b0,
+  b1 -> b1,
+};
+
+/// Unwraps a `(ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(_)` function call cleanly.
+local unwrap_fn(b0: ModuleBuilder, res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(_)) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (b0, NO_IDX, NO_IDX, []), (b1, f, r, ps) -> (b1, f, r, ps) };
+
+/// Emits `scale_up(xs: [int]) -> [int]` producing `[x * 3 + 1 for x in xs]` via guarded `#theta`
+/// `#arrayPush`.
+add_fn_scale_up(b0: ModuleBuilder) -> (ModuleBuilder, FuncId) {
+  sp = span_synthetic();
+  (b1, fid, body, ps) = unwrap_fn(
+    b0,
+    builder_begin_function(b0, sym_id(FIXTURE_CFG[#symScale]), [param_spec_new(f_arr())], false, sp),
+  );
+  xs = get_int(ps, 0, NO_IDX);
+  (b2, len_v) = unwrap_v(b1, builder_emit_prim(b1, body, #arrayLen, [xs], f_int(), sp));
+  (b3, z0) = unwrap_v(b2, builder_emit_const(b2, body, #int(FIXTURE_CFG[#zero]), f_int(), sp));
+  (b4, has_el) = unwrap_v(b3, builder_emit_prim(b3, body, #gt, [len_v, z0], f_bool(), sp));
+  // False branch: empty array.
+  empty_ps: [ParamSpec] = [];
+  (b5, br0, _) = unwrap_reg(b4, builder_create_region(b4, #gammaBranch, empty_ps));
+  (b6, e0) = unwrap_v(b5, builder_emit_prim(b5, br0, #arrayMake, [], f_arr(), sp));
+  b7 = unwrap_b(b6, builder_set_region_results(b6, br0, [e0]));
+  // True branch: theta(i=0, arr=[]).
+  (b8, br1, _) = unwrap_reg(b7, builder_create_region(b7, #gammaBranch, empty_ps));
+  (b9, arr0) = unwrap_v(b8, builder_emit_prim(b8, br1, #arrayMake, [], f_arr(), sp));
+  t_specs = [param_spec_new(f_int()), param_spec_new(f_arr())];
+  (b10, tb, tps) = unwrap_reg(b9, builder_create_region(b9, #thetaBody, t_specs));
+  ti = get_int(tps, 0, NO_IDX);
+  tarr = get_int(tps, 1, NO_IDX);
+  (b11, el) = unwrap_v(b10, builder_emit_prim(b10, tb, #arrayGet, [xs, ti], f_int(), sp));
+  (b12, cf) = unwrap_v(b11, builder_emit_const(b11, tb, #int(FIXTURE_CFG[#scaleFactor]), f_int(), sp));
+  (b13, cb) = unwrap_v(b12, builder_emit_const(b12, tb, #int(FIXTURE_CFG[#scaleBias]), f_int(), sp));
+  (b14, prod_v) = unwrap_v(b13, builder_emit_prim(b13, tb, #mul, [el, cf], f_int(), sp));
+  (b15, elem_v) = unwrap_v(b14, builder_emit_prim(b14, tb, #add, [prod_v, cb], f_int(), sp));
+  (b16, arr1) = unwrap_v(b15, builder_emit_prim(b15, tb, #arrayPush, [tarr, elem_v], f_arr(), sp));
+  (b17, c1) = unwrap_v(b16, builder_emit_const(b16, tb, #int(FIXTURE_CFG[#one]), f_int(), sp));
+  (b18, i1) = unwrap_v(b17, builder_emit_prim(b17, tb, #add, [ti, c1], f_int(), sp));
+  (b19, cond) = unwrap_v(b18, builder_emit_prim(b18, tb, #lt, [i1, len_v], f_bool(), sp));
+  b20 = unwrap_b(b19, builder_set_region_results(b19, tb, [cond, i1, arr1]));
+  (b21, touts) = unwrap_vs(b20, builder_emit_theta(b20, br1, tb, [z0, arr0], [f_int(), f_arr()], sp));
+  b22 = unwrap_b(b21, builder_set_region_results(b21, br1, [get_int(touts, 1, NO_IDX)]));
+  (b23, gouts) = unwrap_vs(b22, builder_emit_gamma(b22, body, has_el, [], [br0, br1], [f_arr()], sp));
+  b24 = unwrap_b(b23, builder_set_region_results(b23, body, gouts));
+  (b24, fid)
+}
+
+/// Emits `keep_even(xs: [int]) -> [int]` filtering `[x for x in xs if x % 2 == 0]` via guarded `#theta` +
+/// inner `#gamma` `#arrayPush`.
+add_fn_keep_even(b0: ModuleBuilder) -> (ModuleBuilder, FuncId) {
+  sp = span_synthetic();
+  (b1, fid, body, ps) = unwrap_fn(
+    b0,
+    builder_begin_function(b0, sym_id(FIXTURE_CFG[#symKeepEven]), [param_spec_new(f_arr())], false, sp),
+  );
+  xs = get_int(ps, 0, NO_IDX);
+  (b2, len_v) = unwrap_v(b1, builder_emit_prim(b1, body, #arrayLen, [xs], f_int(), sp));
+  (b3, z0) = unwrap_v(b2, builder_emit_const(b2, body, #int(FIXTURE_CFG[#zero]), f_int(), sp));
+  (b4, has_el) = unwrap_v(b3, builder_emit_prim(b3, body, #gt, [len_v, z0], f_bool(), sp));
+  empty_ps: [ParamSpec] = [];
+  (b5, br0, _) = unwrap_reg(b4, builder_create_region(b4, #gammaBranch, empty_ps));
+  (b6, e0) = unwrap_v(b5, builder_emit_prim(b5, br0, #arrayMake, [], f_arr(), sp));
+  b7 = unwrap_b(b6, builder_set_region_results(b6, br0, [e0]));
+  (b8, br1, _) = unwrap_reg(b7, builder_create_region(b7, #gammaBranch, empty_ps));
+  (b9, arr0) = unwrap_v(b8, builder_emit_prim(b8, br1, #arrayMake, [], f_arr(), sp));
+  t_specs = [param_spec_new(f_int()), param_spec_new(f_arr())];
+  (b10, tb, tps) = unwrap_reg(b9, builder_create_region(b9, #thetaBody, t_specs));
+  ti = get_int(tps, 0, NO_IDX);
+  tarr = get_int(tps, 1, NO_IDX);
+  (b11, el) = unwrap_v(b10, builder_emit_prim(b10, tb, #arrayGet, [xs, ti], f_int(), sp));
+  (b12, c2) = unwrap_v(b11, builder_emit_const(b11, tb, #int(FIXTURE_CFG[#evenMod]), f_int(), sp));
+  (b13, rem) = unwrap_v(b12, builder_emit_prim(b12, tb, #mod, [el, c2], f_int(), sp));
+  (b14, is_ev) = unwrap_v(b13, builder_emit_prim(b13, tb, #eq, [rem, z0], f_bool(), sp));
+  (b15, fbr, _) = unwrap_reg(b14, builder_create_region(b14, #gammaBranch, empty_ps));
+  b16 = unwrap_b(b15, builder_set_region_results(b15, fbr, [tarr]));
+  (b17, tbr, _) = unwrap_reg(b16, builder_create_region(b16, #gammaBranch, empty_ps));
+  (b18, pushed) = unwrap_v(b17, builder_emit_prim(b17, tbr, #arrayPush, [tarr, el], f_arr(), sp));
+  b19 = unwrap_b(b18, builder_set_region_results(b18, tbr, [pushed]));
+  (b20, fg_outs) = unwrap_vs(b19, builder_emit_gamma(b19, tb, is_ev, [], [fbr, tbr], [f_arr()], sp));
+  (b21, c1) = unwrap_v(b20, builder_emit_const(b20, tb, #int(FIXTURE_CFG[#one]), f_int(), sp));
+  (b22, i1) = unwrap_v(b21, builder_emit_prim(b21, tb, #add, [ti, c1], f_int(), sp));
+  (b23, cond) = unwrap_v(b22, builder_emit_prim(b22, tb, #lt, [i1, len_v], f_bool(), sp));
+  b24 = unwrap_b(b23, builder_set_region_results(b23, tb, [cond, i1, get_int(fg_outs, 0, NO_IDX)]));
+  (b25, touts) = unwrap_vs(b24, builder_emit_theta(b24, br1, tb, [z0, arr0], [f_int(), f_arr()], sp));
+  b26 = unwrap_b(b25, builder_set_region_results(b25, br1, [get_int(touts, 1, NO_IDX)]));
+  (b27, gouts) = unwrap_vs(b26, builder_emit_gamma(b26, body, has_el, [], [br0, br1], [f_arr()], sp));
+  b28 = unwrap_b(b27, builder_set_region_results(b27, body, gouts));
+  (b28, fid)
+}
+
+/// Emits `gen_squares(n: int) -> [int]` producing `[i * i for i in 0..<n]` (source-free range producer).
+add_fn_gen_squares(b0: ModuleBuilder) -> (ModuleBuilder, FuncId) {
+  sp = span_synthetic();
+  (b1, fid, body, ps) = unwrap_fn(
+    b0,
+    builder_begin_function(b0, sym_id(FIXTURE_CFG[#symGenSquares]), [param_spec_new(f_int())], false, sp),
+  );
+  n_val = get_int(ps, 0, NO_IDX);
+  (b2, z0) = unwrap_v(b1, builder_emit_const(b1, body, #int(FIXTURE_CFG[#zero]), f_int(), sp));
+  (b3, has_el) = unwrap_v(b2, builder_emit_prim(b2, body, #gt, [n_val, z0], f_bool(), sp));
+  empty_ps: [ParamSpec] = [];
+  (b4, br0, _) = unwrap_reg(b3, builder_create_region(b3, #gammaBranch, empty_ps));
+  (b5, e0) = unwrap_v(b4, builder_emit_prim(b4, br0, #arrayMake, [], f_arr(), sp));
+  b6 = unwrap_b(b5, builder_set_region_results(b5, br0, [e0]));
+  (b7, br1, _) = unwrap_reg(b6, builder_create_region(b6, #gammaBranch, empty_ps));
+  (b8, arr0) = unwrap_v(b7, builder_emit_prim(b7, br1, #arrayMake, [], f_arr(), sp));
+  t_specs = [param_spec_new(f_int()), param_spec_new(f_arr())];
+  (b9, tb, tps) = unwrap_reg(b8, builder_create_region(b8, #thetaBody, t_specs));
+  ti = get_int(tps, 0, NO_IDX);
+  tarr = get_int(tps, 1, NO_IDX);
+  (b10, sq) = unwrap_v(b9, builder_emit_prim(b9, tb, #mul, [ti, ti], f_int(), sp));
+  (b11, arr1) = unwrap_v(b10, builder_emit_prim(b10, tb, #arrayPush, [tarr, sq], f_arr(), sp));
+  (b12, c1) = unwrap_v(b11, builder_emit_const(b11, tb, #int(FIXTURE_CFG[#one]), f_int(), sp));
+  (b13, i1) = unwrap_v(b12, builder_emit_prim(b12, tb, #add, [ti, c1], f_int(), sp));
+  (b14, cond) = unwrap_v(b13, builder_emit_prim(b13, tb, #lt, [i1, n_val], f_bool(), sp));
+  b15 = unwrap_b(b14, builder_set_region_results(b14, tb, [cond, i1, arr1]));
+  (b16, touts) = unwrap_vs(b15, builder_emit_theta(b15, br1, tb, [z0, arr0], [f_int(), f_arr()], sp));
+  b17 = unwrap_b(b16, builder_set_region_results(b16, br1, [get_int(touts, 1, NO_IDX)]));
+  (b18, gouts) = unwrap_vs(b17, builder_emit_gamma(b17, body, has_el, [], [br0, br1], [f_arr()], sp));
+  b19 = unwrap_b(b18, builder_set_region_results(b18, body, gouts));
+  (b19, fid)
+}
+
+/// Emits `sum_all(xs: [int]) -> int` summing all elements of [xs] via guarded counted `#theta`.
+add_fn_sum_all(b0: ModuleBuilder) -> (ModuleBuilder, FuncId) {
+  sp = span_synthetic();
+  (b1, fid, body, ps) = unwrap_fn(
+    b0,
+    builder_begin_function(b0, sym_id(FIXTURE_CFG[#symSumAll]), [param_spec_new(f_arr())], false, sp),
+  );
+  xs = get_int(ps, 0, NO_IDX);
+  (b2, len_v) = unwrap_v(b1, builder_emit_prim(b1, body, #arrayLen, [xs], f_int(), sp));
+  (b3, z0) = unwrap_v(b2, builder_emit_const(b2, body, #int(FIXTURE_CFG[#zero]), f_int(), sp));
+  (b4, has_el) = unwrap_v(b3, builder_emit_prim(b3, body, #gt, [len_v, z0], f_bool(), sp));
+  empty_ps: [ParamSpec] = [];
+  (b5, br0, _) = unwrap_reg(b4, builder_create_region(b4, #gammaBranch, empty_ps));
+  b6 = unwrap_b(b5, builder_set_region_results(b5, br0, [z0]));
+  (b7, br1, _) = unwrap_reg(b6, builder_create_region(b6, #gammaBranch, empty_ps));
+  t_specs = [param_spec_new(f_int()), param_spec_new(f_int())];
+  (b8, tb, tps) = unwrap_reg(b7, builder_create_region(b7, #thetaBody, t_specs));
+  ti = get_int(tps, 0, NO_IDX);
+  tacc = get_int(tps, 1, NO_IDX);
+  (b9, el) = unwrap_v(b8, builder_emit_prim(b8, tb, #arrayGet, [xs, ti], f_int(), sp));
+  (b10, acc1) = unwrap_v(b9, builder_emit_prim(b9, tb, #add, [tacc, el], f_int(), sp));
+  (b11, c1) = unwrap_v(b10, builder_emit_const(b10, tb, #int(FIXTURE_CFG[#one]), f_int(), sp));
+  (b12, i1) = unwrap_v(b11, builder_emit_prim(b11, tb, #add, [ti, c1], f_int(), sp));
+  (b13, cond) = unwrap_v(b12, builder_emit_prim(b12, tb, #lt, [i1, len_v], f_bool(), sp));
+  b14 = unwrap_b(b13, builder_set_region_results(b13, tb, [cond, i1, acc1]));
+  (b15, touts) = unwrap_vs(b14, builder_emit_theta(b14, br1, tb, [z0, z0], [f_int(), f_int()], sp));
+  b16 = unwrap_b(b15, builder_set_region_results(b15, br1, [get_int(touts, 1, NO_IDX)]));
+  (b17, gouts) = unwrap_vs(b16, builder_emit_gamma(b16, body, has_el, [], [br0, br1], [f_int()], sp));
+  b18 = unwrap_b(b17, builder_set_region_results(b17, body, gouts));
+  (b18, fid)
+}
+
+/// Emits `max_all(xs: [int]) -> int` computing `max(0, max(xs))` via guarded counted `#theta` + `#gamma`.
+add_fn_max_all(b0: ModuleBuilder) -> (ModuleBuilder, FuncId) {
+  sp = span_synthetic();
+  (b1, fid, body, ps) = unwrap_fn(
+    b0,
+    builder_begin_function(b0, sym_id(FIXTURE_CFG[#symMaxAll]), [param_spec_new(f_arr())], false, sp),
+  );
+  xs = get_int(ps, 0, NO_IDX);
+  (b2, len_v) = unwrap_v(b1, builder_emit_prim(b1, body, #arrayLen, [xs], f_int(), sp));
+  (b3, z0) = unwrap_v(b2, builder_emit_const(b2, body, #int(FIXTURE_CFG[#zero]), f_int(), sp));
+  (b4, has_el) = unwrap_v(b3, builder_emit_prim(b3, body, #gt, [len_v, z0], f_bool(), sp));
+  empty_ps: [ParamSpec] = [];
+  (b5, br0, _) = unwrap_reg(b4, builder_create_region(b4, #gammaBranch, empty_ps));
+  b6 = unwrap_b(b5, builder_set_region_results(b5, br0, [z0]));
+  (b7, br1, _) = unwrap_reg(b6, builder_create_region(b6, #gammaBranch, empty_ps));
+  t_specs = [param_spec_new(f_int()), param_spec_new(f_int())];
+  (b8, tb, tps) = unwrap_reg(b7, builder_create_region(b7, #thetaBody, t_specs));
+  ti = get_int(tps, 0, NO_IDX);
+  tmx = get_int(tps, 1, NO_IDX);
+  (b9, el) = unwrap_v(b8, builder_emit_prim(b8, tb, #arrayGet, [xs, ti], f_int(), sp));
+  (b10, gt_v) = unwrap_v(b9, builder_emit_prim(b9, tb, #gt, [el, tmx], f_bool(), sp));
+  (b11, mf_br, _) = unwrap_reg(b10, builder_create_region(b10, #gammaBranch, empty_ps));
+  b12 = unwrap_b(b11, builder_set_region_results(b11, mf_br, [tmx]));
+  (b13, mt_br, _) = unwrap_reg(b12, builder_create_region(b12, #gammaBranch, empty_ps));
+  b14 = unwrap_b(b13, builder_set_region_results(b13, mt_br, [el]));
+  (b15, mx1s) = unwrap_vs(b14, builder_emit_gamma(b14, tb, gt_v, [], [mf_br, mt_br], [f_int()], sp));
+  (b16, c1) = unwrap_v(b15, builder_emit_const(b15, tb, #int(FIXTURE_CFG[#one]), f_int(), sp));
+  (b17, i1) = unwrap_v(b16, builder_emit_prim(b16, tb, #add, [ti, c1], f_int(), sp));
+  (b18, cond) = unwrap_v(b17, builder_emit_prim(b17, tb, #lt, [i1, len_v], f_bool(), sp));
+  b19 = unwrap_b(b18, builder_set_region_results(b18, tb, [cond, i1, get_int(mx1s, 0, NO_IDX)]));
+  (b20, touts) = unwrap_vs(b19, builder_emit_theta(b19, br1, tb, [z0, z0], [f_int(), f_int()], sp));
+  b21 = unwrap_b(b20, builder_set_region_results(b20, br1, [get_int(touts, 1, NO_IDX)]));
+  (b22, gouts) = unwrap_vs(b21, builder_emit_gamma(b21, body, has_el, [], [br0, br1], [f_int()], sp));
+  b23 = unwrap_b(b22, builder_set_region_results(b22, body, gouts));
+  (b23, fid)
+}
+
+/// Builds 2-stage module: `main(xs) = sum_all(scale_up(xs))`.
+build_mod_two_stage() -> (ZirModule, FuncId) {
+  sp = span_synthetic();
+  (b1, f_sc) = add_fn_scale_up(builder_new());
+  (b2, f_sum) = add_fn_sum_all(b1);
+  (b3, f_main, body, ps) = unwrap_fn(
+    b2,
+    builder_begin_function(b2, sym_id(FIXTURE_CFG[#symMain]), [param_spec_new(f_arr())], true, sp),
+  );
+  (b4, mid) = unwrap_vs(b3, builder_emit_apply(b3, body, #direct(f_sc), ps, [f_arr()], sp));
+  (b5, out) = unwrap_vs(b4, builder_emit_apply(b4, body, #direct(f_sum), mid, [f_int()], sp));
+  b6 = unwrap_b(b5, builder_set_region_results(b5, body, out));
+  (builder_finish(builder_set_entry(b6, f_main)), f_main)
+}
+
+/// Builds 3-stage module: `main(xs) = sum_all(keep_even(scale_up(xs)))`.
+build_mod_three_stage() -> (ZirModule, FuncId) {
+  sp = span_synthetic();
+  (b1, f_sc) = add_fn_scale_up(builder_new());
+  (b2, f_ev) = add_fn_keep_even(b1);
+  (b3, f_sum) = add_fn_sum_all(b2);
+  (b4, f_main, body, ps) = unwrap_fn(
+    b3,
+    builder_begin_function(b3, sym_id(FIXTURE_CFG[#symMain]), [param_spec_new(f_arr())], true, sp),
+  );
+  (b5, m1) = unwrap_vs(b4, builder_emit_apply(b4, body, #direct(f_sc), ps, [f_arr()], sp));
+  (b6, m2) = unwrap_vs(b5, builder_emit_apply(b5, body, #direct(f_ev), m1, [f_arr()], sp));
+  (b7, out) = unwrap_vs(b6, builder_emit_apply(b6, body, #direct(f_sum), m2, [f_int()], sp));
+  b8 = unwrap_b(b7, builder_set_region_results(b7, body, out));
+  (builder_finish(builder_set_entry(b8, f_main)), f_main)
+}
+
+/// Builds range-generator module: `main(n) = sum_all(gen_squares(n))`.
+build_mod_range_gen() -> (ZirModule, FuncId) {
+  sp = span_synthetic();
+  (b1, f_gen) = add_fn_gen_squares(builder_new());
+  (b2, f_sum) = add_fn_sum_all(b1);
+  (b3, f_main, body, ps) = unwrap_fn(
+    b2,
+    builder_begin_function(b2, sym_id(FIXTURE_CFG[#symMain]), [param_spec_new(f_int())], true, sp),
+  );
+  (b4, mid) = unwrap_vs(b3, builder_emit_apply(b3, body, #direct(f_gen), ps, [f_arr()], sp));
+  (b5, out) = unwrap_vs(b4, builder_emit_apply(b4, body, #direct(f_sum), mid, [f_int()], sp));
+  b6 = unwrap_b(b5, builder_set_region_results(b5, body, out));
+  (builder_finish(builder_set_entry(b6, f_main)), f_main)
+}
+
+/// Builds horizontal fan-out module: `main(xs) = { p = scale_up(xs); sum_all(p) + max_all(p) }`.
+build_mod_horizontal() -> (ZirModule, FuncId) {
+  sp = span_synthetic();
+  (b1, f_sc) = add_fn_scale_up(builder_new());
+  (b2, f_sum) = add_fn_sum_all(b1);
+  (b3, f_max) = add_fn_max_all(b2);
+  (b4, f_main, body, ps) = unwrap_fn(
+    b3,
+    builder_begin_function(b3, sym_id(FIXTURE_CFG[#symMain]), [param_spec_new(f_arr())], true, sp),
+  );
+  (b5, mid) = unwrap_vs(b4, builder_emit_apply(b4, body, #direct(f_sc), ps, [f_arr()], sp));
+  (b6, s_out) = unwrap_vs(b5, builder_emit_apply(b5, body, #direct(f_sum), mid, [f_int()], sp));
+  (b7, m_out) = unwrap_vs(b6, builder_emit_apply(b6, body, #direct(f_max), mid, [f_int()], sp));
+  (b8, tot) = unwrap_v(
+    b7,
+    builder_emit_prim(b7, body, #add, [get_int(s_out, 0, NO_IDX), get_int(m_out, 0, NO_IDX)], f_int(), sp),
+  );
+  b9 = unwrap_b(b8, builder_set_region_results(b8, body, [tot]));
+  (builder_finish(builder_set_entry(b9, f_main)), f_main)
+}
+
+/// Builds escaping-intermediate negative control: `main(xs) = { p = scale_up(xs); sum_all(p) + p.len }`.
+build_mod_escaping() -> (ZirModule, FuncId) {
+  sp = span_synthetic();
+  (b1, f_sc) = add_fn_scale_up(builder_new());
+  (b2, f_sum) = add_fn_sum_all(b1);
+  (b3, f_main, body, ps) = unwrap_fn(
+    b2,
+    builder_begin_function(b2, sym_id(FIXTURE_CFG[#symMain]), [param_spec_new(f_arr())], true, sp),
+  );
+  (b4, mid) = unwrap_vs(b3, builder_emit_apply(b3, body, #direct(f_sc), ps, [f_arr()], sp));
+  (b5, s_out) = unwrap_vs(b4, builder_emit_apply(b4, body, #direct(f_sum), mid, [f_int()], sp));
+  (b6, l_out) = unwrap_v(b5, builder_emit_prim(b5, body, #arrayLen, mid, f_int(), sp));
+  (b7, tot) = unwrap_v(
+    b6,
+    builder_emit_prim(b6, body, #add, [get_int(s_out, 0, NO_IDX), l_out], f_int(), sp),
+  );
+  b8 = unwrap_b(b7, builder_set_region_results(b7, body, [tot]));
+  (builder_finish(builder_set_entry(b8, f_main)), f_main)
+}
+
+/// Builds `@cryptosafe` producer negative control.
+build_mod_cryptosafe() -> (ZirModule, FuncId) {
+  sp = span_synthetic();
+  (b1, f_sc) = add_fn_scale_up(builder_new());
+  b1c = builder_record_cryptosafe(b1, f_sc);
+  (b2, f_sum) = add_fn_sum_all(b1c);
+  (b3, f_main, body, ps) = unwrap_fn(
+    b2,
+    builder_begin_function(b2, sym_id(FIXTURE_CFG[#symMain]), [param_spec_new(f_arr())], true, sp),
+  );
+  (b4, mid) = unwrap_vs(b3, builder_emit_apply(b3, body, #direct(f_sc), ps, [f_arr()], sp));
+  (b5, out) = unwrap_vs(b4, builder_emit_apply(b4, body, #direct(f_sum), mid, [f_int()], sp));
+  b6 = unwrap_b(b5, builder_set_region_results(b5, body, out));
+  (builder_finish(builder_set_entry(b6, f_main)), f_main)
+}
+
+/// Builds self-recursive producer negative control (`rec_prod(xs)` calls itself inside an unreachable false
+/// branch while also building an `ArrayPush` collection).
+build_mod_recursive() -> (ZirModule, FuncId) {
+  sp = span_synthetic();
+  (b1, f_rec, body, ps) = unwrap_fn(
+    builder_new(),
+    builder_begin_function(
+      builder_new(),
+      sym_id(FIXTURE_CFG[#symRecProd]),
+      [param_spec_new(f_arr())],
+      false,
+      sp,
+    ),
+  );
+  (b2, fls) = unwrap_v(b1, builder_emit_const(b1, body, #bool(false), f_bool(), sp));
+  empty_ps: [ParamSpec] = [];
+  (b3, br0, _) = unwrap_reg(b2, builder_create_region(b2, #gammaBranch, empty_ps));
+  (b4, e0) = unwrap_v(b3, builder_emit_prim(b3, br0, #arrayMake, [], f_arr(), sp));
+  b5 = unwrap_b(b4, builder_set_region_results(b4, br0, [e0]));
+  (b6, br1, _) = unwrap_reg(b5, builder_create_region(b5, #gammaBranch, empty_ps));
+  (b7, r_out) = unwrap_vs(b6, builder_emit_apply(b6, br1, #direct(f_rec), ps, [f_arr()], sp));
+  b8 = unwrap_b(b7, builder_set_region_results(b7, br1, r_out));
+  (b9, gouts) = unwrap_vs(b8, builder_emit_gamma(b8, body, fls, [], [br0, br1], [f_arr()], sp));
+  b10 = unwrap_b(b9, builder_set_region_results(b9, body, gouts));
+  (b11, f_sum) = add_fn_sum_all(b10);
+  (b12, f_main, mbody, mps) = unwrap_fn(
+    b11,
+    builder_begin_function(b11, sym_id(FIXTURE_CFG[#symMain]), [param_spec_new(f_arr())], true, sp),
+  );
+  (b13, mid) = unwrap_vs(b12, builder_emit_apply(b12, mbody, #direct(f_rec), mps, [f_arr()], sp));
+  (b14, out) = unwrap_vs(b13, builder_emit_apply(b13, mbody, #direct(f_sum), mid, [f_int()], sp));
+  b15 = unwrap_b(b14, builder_set_region_results(b14, mbody, out));
+  (builder_finish(builder_set_entry(b15, f_main)), f_main)
+}

@@ -1,0 +1,260 @@
+//! Local region-tree simplifier: constant folding (`#arrayLen(#arrayMake())`, integer/bool ops),
+//! constant-branch `#gamma` folding, and dead-node elimination for pure ZIR subtrees
+//! (`zed/selfhost/opt/cross_fn_fuse_ir/simplify.zed`, `PortCaps = []`).
+//!
+//! Mirrors `crates/zed-opt/src/cross_fn_fuse/simplify.rs`.
+
+import opt.cross_fn_fuse_ir.clone.{clone_region_nodes_into};
+
+import opt.cross_fn_fuse_ir.ir_util.{
+  collect_subtree_regions,
+  compute_subtree_uses,
+  get_node_at,
+  get_region_at,
+  get_value_at,
+  node_ins,
+  node_outs,
+  region_pool_list,
+  remove_nodes_from_region,
+  rewrite_value_in_regions,
+  topo_reorder_region,
+  use_count_of,
+};
+
+import opt.cross_fn_fuse_ir.types.{
+  BINOP_ARITY,
+  GAMMA_BOOL_BRANCHES,
+  GAMMA_FALSE_BRANCH,
+  GAMMA_FWD_START,
+  GAMMA_TRUE_BRANCH,
+  MAX_SIMPLIFY_ROUNDS,
+  NO_IDX,
+  UNOP_ARITY,
+};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{Node, ValueDef, ZirModule, zir_const_val, zir_edge_fact, zir_node_span};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, NodeKind, PrimOp, id_span_empty, id_span_new};
+
+/// Extracts a constant integer from [vid], or `#none`.
+const_int_of(m: ZirModule, vid: ValueId) -> #none | #some(int) = match get_value_at(m, vid).origin {
+  #nodeOutput(nid, _) -> match get_node_at(m, nid).kind {
+    #constVal(cid) -> match zir_const_val(m, cid) { #some(#int(k)) -> #some(k), _ -> #none },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Extracts a constant boolean from [vid], or `#none`.
+const_bool_of(m: ZirModule, vid: ValueId) -> #none | #some(bool) = match get_value_at(m, vid).origin {
+  #nodeOutput(nid, _) -> match get_node_at(m, nid).kind {
+    #constVal(cid) -> match zir_const_val(m, cid) { #some(#bool(b)) -> #some(b), _ -> #none },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Returns `true` iff [nid] is pure and safe to delete when all of its outputs have zero uses.
+local is_dce_safe_node(m: ZirModule, nid: NodeId) -> bool {
+  nd = get_node_at(m, nid);
+  match nd.kind {
+    #constVal(_) -> true,
+    #loadParam(_) -> true,
+    #prim(op) -> match op {
+      #rtCompile -> false,
+      #storeOp -> false,
+      #parFold -> false,
+      #dbspApply -> false,
+      #boxAllocZeroed -> false,
+      #writeHoleSlot -> false,
+      _ -> true,
+    },
+    #theta(_) -> true,
+    #gamma(_) -> true,
+    _ -> false,
+  }
+}
+
+/// Emits a fresh `#constVal` node holding [cv] into [rid], returning `(m, new_vid)`.
+emit_const_in_region(m: ZirModule, rid: RegionId, cv: ConstVal) -> (ZirModule, ValueId) {
+  cid = m.consts.len;
+  nid = m.nodes.len;
+  vid = m.values.len;
+  vp_start = m.value_pool.len;
+  m1 = m with {
+    consts = m.consts.push(cv),
+    values = m.values.push(ValueDef(region: rid, origin: #nodeOutput(nid, 0), name: #none)),
+    edge_facts = m.edge_facts.push(edge_fact_unknown()),
+    value_pool = m.value_pool.push(vid),
+    nodes = m.nodes.push(
+      Node(region: rid, kind: #constVal(cid), inputs: id_span_empty(), outputs: id_span_new(vp_start, 1)),
+    ),
+    node_spans = m.node_spans.push(span_synthetic()),
+  };
+  r = get_region_at(m1, rid);
+  regs = m1.regions.set(rid, r with { nodes = r.nodes.push(nid) }) else #outOfBounds -> m1.regions;
+  (m1 with { regions = regs }, vid)
+}
+
+/// Attempts to constant-fold a primitive node [nid] in [m].
+local try_fold_prim(m: ZirModule, op: PrimOp, ins: [ValueId]) -> #none | #some(ConstVal) = match op {
+  #arrayLen -> if ins.len == UNOP_ARITY {
+    src = get_int(ins, 0, NO_IDX);
+    match get_value_at(m, src).origin {
+      #nodeOutput(pn, _) -> match get_node_at(m, pn).kind {
+        #prim(#arrayMake) -> #some(#int(node_ins(m, pn).len)),
+        _ -> #none,
+      },
+      _ -> #none,
+    }
+  } else { #none },
+  #not -> if ins.len == UNOP_ARITY {
+    match const_bool_of(m, get_int(ins, 0, NO_IDX)) { #some(b) -> #some(#bool(!b)), #none -> #none }
+  } else { #none },
+  _ -> if ins.len == BINOP_ARITY {
+    match const_int_of(m, get_int(ins, 0, NO_IDX)) {
+      #none -> #none,
+      #some(a) -> match const_int_of(m, get_int(ins, 1, NO_IDX)) {
+        #none -> #none,
+        #some(b) -> match op {
+          #add -> #some(#int(a + b)),
+          #sub -> #some(#int(a - b)),
+          #mul -> #some(#int(a * b)),
+          #eq -> #some(#bool(a == b)),
+          #ne -> #some(#bool(a != b)),
+          #lt -> #some(#bool(a < b)),
+          #le -> #some(#bool(a <= b)),
+          #gt -> #some(#bool(a > b)),
+          #ge -> #some(#bool(a >= b)),
+          _ -> #none,
+        },
+      },
+    }
+  } else { #none },
+};
+
+/// Folds constant primitives and constant-selector `#gamma` nodes in [rid], returning `(m, changed)`.
+local fold_constants_in_region(m: ZirModule, root: RegionId, rid: RegionId) -> (ZirModule, bool) {
+  r = get_region_at(m, rid);
+  st = loop i {
+    initial .cm = m;
+    initial .changed = false;
+    while i < r.nodes.len;
+    nid = get_int(r.nodes, i, NO_IDX);
+    nd = get_node_at(cm, nid);
+    ins = node_ins(cm, nid);
+    outs = node_outs(cm, nid);
+    (next_m, did) = match nd.kind {
+      #prim(op) -> match try_fold_prim(cm, op, ins) {
+        #none -> (cm, false),
+        #some(cv) -> if outs.len == 1 {
+          (m1, cv_id) = emit_const_in_region(cm, rid, cv);
+          subst: int ->? ValueId = Map().set(get_int(outs, 0, NO_IDX), cv_id);
+          m2 = rewrite_value_in_regions(m1, collect_subtree_regions(m1, root), subst);
+          (remove_nodes_from_region(m2, rid, [nid]), true)
+        } else { (cm, false) },
+      },
+      #gamma(brs) -> {
+        bs = region_pool_list(cm, brs);
+        if bs.len == GAMMA_BOOL_BRANCHES && ins.len >= GAMMA_FWD_START {
+          match const_bool_of(cm, get_int(ins, 0, NO_IDX)) {
+            #none -> (cm, false),
+            #some(cond) -> {
+              br_idx = if cond then GAMMA_TRUE_BRANCH else GAMMA_FALSE_BRANCH;
+              br_rid = get_int(bs, br_idx, NO_IDX);
+              br = get_region_at(cm, br_rid);
+              vmap0 = loop k {
+                initial .vm: int ->? ValueId = Map();
+                while k < br.params.len;
+                vm' = vm.set(get_int(br.params, k, NO_IDX), get_int(ins, k + GAMMA_FWD_START, NO_IDX));
+              }.vm;
+              empty_skip: [NodeId] = [];
+              (m1, vm1, _) = clone_region_nodes_into(cm, br_rid, rid, vmap0, empty_skip);
+              subst = loop k {
+                initial .s: int ->? ValueId = Map();
+                while k < outs.len;
+                rv = get_int(br.results, k, NO_IDX);
+                mv = vm1.get(rv) else #notFound -> rv;
+                s' = s.set(get_int(outs, k, NO_IDX), mv);
+              }.s;
+              m2 = rewrite_value_in_regions(m1, collect_subtree_regions(m1, root), subst);
+              (remove_nodes_from_region(m2, rid, [nid]), true)
+            },
+          }
+        } else { (cm, false) }
+      },
+      _ -> (cm, false),
+    };
+    if did {
+      cm' = next_m;
+      changed' = true;
+    };
+  };
+  (st.cm, st.changed)
+}
+
+/// Runs one dead-code elimination sweep over all regions under [root], returning `(m, changed)`.
+local dce_region_tree_once(m: ZirModule, root: RegionId) -> (ZirModule, bool) {
+  regs = collect_subtree_regions(m, root);
+  uses = compute_subtree_uses(m, regs);
+  st = loop i {
+    initial .cm = m;
+    initial .changed = false;
+    while i < regs.len;
+    rid = get_int(regs, i, NO_IDX);
+    r = get_region_at(cm, rid);
+    dead = loop j {
+      initial .d: [NodeId] = [];
+      while j < r.nodes.len;
+      nid = get_int(r.nodes, j, NO_IDX);
+      outs = node_outs(cm, nid);
+      all_unused = loop k {
+        initial .z = true;
+        while k < outs.len && z;
+        z' = use_count_of(uses, get_int(outs, k, NO_IDX)) == 0;
+      }.z;
+      d' = if all_unused && is_dce_safe_node(cm, nid) then d.push(nid) else d;
+    }.d;
+    if dead.len > 0 {
+      cm' = remove_nodes_from_region(cm, rid, dead);
+      changed' = true;
+    };
+  };
+  (st.cm, st.changed)
+}
+
+/// Iteratively folds constants, folds constant-selector `#gamma`s, eliminates dead pure nodes, and
+/// topologically reorders every region in [root]'s subtree.
+simplify_region_tree(m: ZirModule, root: RegionId) -> ZirModule {
+  fin = loop round {
+    initial .cm = m;
+    initial .cont = true;
+    while round < MAX_SIMPLIFY_ROUNDS && cont;
+    regs = collect_subtree_regions(cm, root);
+    fc = loop i {
+      initial .m1 = cm;
+      initial .ch = false;
+      while i < regs.len;
+      (m2, c2) = fold_constants_in_region(m1, root, get_int(regs, i, NO_IDX));
+      m1' = m2;
+      ch' = ch || c2;
+    };
+    (m3, dch) = dce_region_tree_once(fc.m1, root);
+    cm' = m3;
+    cont' = fc.ch || dch;
+  }.cm;
+  regs2 = collect_subtree_regions(fin, root);
+  loop i {
+    initial .cm = fin;
+    while i < regs2.len;
+    cm' = topo_reorder_region(cm, get_int(regs2, i, NO_IDX));
+  }.cm
+}

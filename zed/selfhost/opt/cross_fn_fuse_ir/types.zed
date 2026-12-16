@@ -1,0 +1,220 @@
+//! Shared IR pass data structures and named constants for pure-Zed ZIR-level cross-function producer-consumer
+//! fusion (`zed/selfhost/opt/cross_fn_fuse_ir/types.zed`, `PortCaps = []`).
+//!
+//! Mirrors the core IR descriptor types from `crates/zed-opt/src/cross_fn_fuse/{mod,analyze,sites,hoist}.rs`
+//! and reuses canonical `CrossFnFuseConfig`, `CrossFnFuseStats`, and `CollectionRole` from
+//! `opt.cross_fn_fuse` for drop-in middle-end driver compatibility.
+
+import opt.cross_fn_fuse.{CollectionRole, CrossFnFuseConfig, CrossFnFuseStats, cross_fn_fuse_empty_stats};
+
+import span.types.{span_synthetic};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{FuncDef, Node, Region, ValueDef};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, id_span_empty};
+
+import intern.interner.{sym_id};
+
+/// Sentinel index indicating an absent function, node, region, value, or parameter slot.
+NO_IDX = -1;
+
+/// Minimum module-wide node growth budget when `max_module_growth <= 0`.
+MIN_MODULE_GROWTH_BUDGET = 1024;
+
+/// Multiplier applied to module node count for the default module-wide growth budget (`4 * |V|`).
+MODULE_GROWTH_MULT = 4;
+
+/// Maximum iterative hoisting rounds per inlined fusion cluster (supports deep 3+ stage chains).
+MAX_HOIST_ROUNDS = 8;
+
+/// Maximum iterative simplification passes per region tree.
+MAX_SIMPLIFY_ROUNDS = 6;
+
+/// Branch index for the `false` arm of a 2-way boolean `#gamma` node.
+GAMMA_FALSE_BRANCH = 0;
+
+/// Branch index for the `true` arm of a 2-way boolean `#gamma` node.
+GAMMA_TRUE_BRANCH = 1;
+
+/// Required branch count for a boolean `#gamma` node.
+GAMMA_BOOL_BRANCHES = 2;
+
+/// First forwarded-operand index on a `#gamma` node (`inputs[0]` is the selector).
+GAMMA_FWD_START = 1;
+
+/// Index of the continuation boolean in a `#theta` body's `results` array.
+THETA_COND_RESULT = 0;
+
+/// Offset from a `#theta` carried slot `k` to its next-value index in `body.results` (`k + 1`).
+THETA_RESULT_OFFSET = 1;
+
+/// Minimum consumer count that classifies a fusion cluster as a horizontal multi-consumer fan-out.
+MIN_HORIZONTAL_CONSUMERS = 2;
+
+/// Number of inputs expected by binary primitive ops (`#add`, `#lt`, `#arrayGet`, `#arrayPush`, etc.).
+BINOP_ARITY = 2;
+
+/// Number of inputs expected by unary primitive ops (`#arrayLen`, `#not`, `#neg`, etc.).
+UNOP_ARITY = 1;
+
+/// Precomputed inter-procedural analysis bundle over a `ZirModule`.
+struct FuncAnalysis {
+  recursive: [bool],
+  cryptosafe: [bool],
+  cryptosafe_regions: [bool],
+  special_callee: [bool],
+  special_caller: [bool],
+  pure_body: [bool],
+  pure_clonable: [bool],
+  node_counts: [int],
+  roles: [CollectionRole],
+  consumed_params: [[int]],
+  bottom_up_order: [FuncId],
+}
+
+/// Matched producer-to-consumer call cluster inside one caller region.
+struct FusionCluster { region: RegionId, call_nodes: [NodeId], estimated_growth: int, has_horizontal: bool }
+
+/// Statistics emitted by one `hoist_stream_producers_in_tree` invocation.
+struct HoistStats { intermediates_eliminated: int, horizontal_fusions: int, range_stream_hoists: int }
+
+/// Guarded outer `#gamma` wrapping a producer `#theta` (`if bound > 0 { theta } else { [] }`).
+struct GuardedOuter {
+  gamma_nid: NodeId,
+  gamma_out_slot: int,
+  br_zero: RegionId,
+  br_run: RegionId,
+  fwd_arr_idx: int,
+}
+
+/// Matched `ArrayPush` stream producer inside a region (direct `#theta` or guarded `#gamma` + `#theta`).
+struct ArrayPushProducer {
+  region: RegionId,
+  outer_node: NodeId,
+  init_arr_node: NodeId,
+  has_guard: bool,
+  guard: GuardedOuter,
+  prod_theta: NodeId,
+  prod_body: RegionId,
+  theta_arr_slot: int,
+  mid_val: ValueId,
+  is_source_free_or_range: bool,
+  is_filtered: bool,
+  filter_gamma: NodeId,
+  filter_true_br: RegionId,
+  filter_false_br: RegionId,
+  push_node: NodeId,
+  push_elem: ValueId,
+}
+
+/// One accumulator state variable hoisted from a counted stream consumer into a producer loop.
+struct ConsumerAccSlot {
+  init_val: ValueId,
+  body_param: ValueId,
+  body_next: ValueId,
+  caller_out: ValueId,
+  fact: EdgeFact,
+}
+
+/// Matched counted `0..p.len` stream consumer over `prod.mid_val`.
+struct CountedStreamConsumer {
+  outer_node: NodeId,
+  has_guard: bool,
+  guard_gamma: NodeId,
+  pre_len_node: NodeId,
+  pre_cmp_node: NodeId,
+  cons_theta: NodeId,
+  cons_body: RegionId,
+  j_param: ValueId,
+  uses_idx: bool,
+  elem_vals: [ValueId],
+  inv_params: [ValueId],
+  inv_inits: [ValueId],
+  acc_slots: [ConsumerAccSlot],
+  skip_nodes: [NodeId],
+}
+
+/// Computes the effective module-wide growth budget for [cfg] on a module with [node_count] nodes.
+effective_module_budget(cfg: CrossFnFuseConfig, node_count: int) -> int {
+  if cfg.max_module_growth > 0 { cfg.max_module_growth } else {
+    scaled = node_count * MODULE_GROWTH_MULT;
+    if scaled > MIN_MODULE_GROWTH_BUDGET then scaled else MIN_MODULE_GROWTH_BUDGET
+  }
+}
+
+/// Returns zero-initialized [HoistStats].
+hoist_stats_empty() -> HoistStats = HoistStats(
+  intermediates_eliminated: 0,
+  horizontal_fusions: 0,
+  range_stream_hoists: 0,
+);
+
+/// Default fallback [Node] for bounds-checked arena lookups.
+default_node() -> Node = Node(
+  region: NO_IDX,
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Default fallback [Region] for bounds-checked arena lookups.
+default_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Default fallback [FuncDef] for bounds-checked arena lookups.
+default_func_def() -> FuncDef = FuncDef(
+  name: sym_id(0),
+  body: NO_IDX,
+  exported: false,
+  span: span_synthetic(),
+);
+
+/// Default fallback [ValueDef] for bounds-checked arena lookups.
+default_value_def() -> ValueDef = ValueDef(region: NO_IDX, origin: #regionParam(NO_IDX, 0), name: #none);
+
+/// Default fallback [GuardedOuter] when a producer has no enclosing `#gamma` guard.
+default_guarded_outer() -> GuardedOuter = GuardedOuter(
+  gamma_nid: NO_IDX,
+  gamma_out_slot: NO_IDX,
+  br_zero: NO_IDX,
+  br_run: NO_IDX,
+  fwd_arr_idx: NO_IDX,
+);
+
+/// Default fallback [ConsumerAccSlot] for bounds-checked array indexing.
+default_acc_slot() -> ConsumerAccSlot = ConsumerAccSlot(
+  init_val: NO_IDX,
+  body_param: NO_IDX,
+  body_next: NO_IDX,
+  caller_out: NO_IDX,
+  fact: edge_fact_unknown(),
+);
+
+/// Default fallback [CrossFnFuseStats] re-exported for callers.
+ir_empty_stats() -> CrossFnFuseStats = cross_fn_fuse_empty_stats();
+
+/// Default fallback [CountedStreamConsumer] for bounds-checked array indexing.
+default_consumer() -> CountedStreamConsumer {
+  empty_vs: [ValueId] = [];
+  empty_ns: [NodeId] = [];
+  empty_sl: [ConsumerAccSlot] = [];
+  CountedStreamConsumer(
+    outer_node: NO_IDX,
+    has_guard: false,
+    guard_gamma: NO_IDX,
+    pre_len_node: NO_IDX,
+    pre_cmp_node: NO_IDX,
+    cons_theta: NO_IDX,
+    cons_body: NO_IDX,
+    j_param: NO_IDX,
+    uses_idx: false,
+    elem_vals: empty_vs,
+    inv_params: empty_vs,
+    inv_inits: empty_vs,
+    acc_slots: empty_sl,
+    skip_nodes: empty_ns,
+  )
+}

@@ -1,0 +1,122 @@
+//! 4-way differential parity driver for pure-Zed ZIR cross-function collection fusion
+//! (`zed/selfhost/opt/cross_fn_fuse_ir/parity_driver.zed`, `PortCaps = []`).
+//!
+//! Runs `fuse_cross_function_collections_ir` across 2-stage vertical, 3-stage filtered, range-generator,
+//! horizontal fan-out, and negative-control ZIR modules, verifies `validate_module` and zero caller
+//! `ArrayMake`/`ArrayPush` counts, and prints a deterministic checksum for 4-way parity
+//! (`--interp == --opt off == --opt release == AOT ELF`).
+
+import opt.cross_fn_fuse.{CrossFnFuseStats, cross_fn_fuse_disabled_config, cross_fn_fuse_release_config};
+
+import opt.cross_fn_fuse_ir.ir_util.{count_array_alloc_nodes};
+
+import opt.cross_fn_fuse_ir.lower.{fuse_cross_function_collections_ir};
+
+import opt.cross_fn_fuse_ir.test_builders.{
+  build_mod_cryptosafe,
+  build_mod_escaping,
+  build_mod_horizontal,
+  build_mod_range_gen,
+  build_mod_recursive,
+  build_mod_three_stage,
+  build_mod_two_stage,
+};
+
+import opt.cross_fn_fuse_ir.types.{default_func_def};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.validate.{validate_module};
+
+/// Named parity driver constants.
+PARITY_CFG = { #tinyBudget -> 2, #hashMul -> 31 };
+
+/// Returns `1` iff `validate_module(m)` returns `#ok`, else `0`.
+local valid_bit(m: ZirModule) -> int = match validate_module(m) { #ok -> 1, #err(_) -> 0 };
+
+/// Returns `(arrayMake_count, arrayPush_count)` inside function [fid] of [m].
+local caller_allocs(m: ZirModule, fid: FuncId) -> (int, int) {
+  fdef = m.funcs[fid] else #outOfBounds -> default_func_def();
+  count_array_alloc_nodes(m, fdef.body)
+}
+
+/// Packs one fusion run's stats and post-fusion allocation check into a deterministic integer.
+local pack_case(m_post: ZirModule, fid: FuncId, st: CrossFnFuseStats) -> int {
+  (mk, ps) = caller_allocs(m_post, fid);
+  vb = valid_bit(m_post);
+  mul = PARITY_CFG[#hashMul];
+  h1 = vb * mul + st.cross_fn_collections_fused;
+  h2 = h1 * mul + st.cross_fn_intermediate_arrays_eliminated;
+  h3 = h2 * mul + st.inlined_calls;
+  h4 = h3 * mul + st.horizontal_fusions;
+  h5 = h4 * mul + st.range_stream_hoists;
+  h6 = h5 * mul + st.rollbacks;
+  h7 = h6 * mul + mk;
+  h7 * mul + ps
+}
+
+/// Runs all positive and negative IR fusion scenarios and returns `(all_ok_bit, checksum)`.
+run_parity_cases() -> (int, int) {
+  cfg = cross_fn_fuse_release_config();
+  (m1, f1) = build_mod_two_stage();
+  (m1p, s1) = fuse_cross_function_collections_ir(m1, cfg);
+  (mk1, ps1) = caller_allocs(m1p, f1);
+  ok1 = valid_bit(m1p) == 1 && s1.cross_fn_collections_fused == 1 && mk1 == 0 && ps1 == 0;
+
+  (m2, f2) = build_mod_three_stage();
+  (m2p, s2) = fuse_cross_function_collections_ir(m2, cfg);
+  (mk2, ps2) = caller_allocs(m2p, f2);
+  ok2 = valid_bit(m2p) == 1
+    && s2.cross_fn_collections_fused == 1
+    && s2.cross_fn_intermediate_arrays_eliminated == 2
+    && mk2 == 0
+    && ps2 == 0;
+
+  (m3, f3) = build_mod_range_gen();
+  (m3p, s3) = fuse_cross_function_collections_ir(m3, cfg);
+  (mk3, ps3) = caller_allocs(m3p, f3);
+  ok3 = valid_bit(m3p) == 1 && s3.range_stream_hoists == 1 && mk3 == 0 && ps3 == 0;
+
+  (m4, f4) = build_mod_horizontal();
+  (m4p, s4) = fuse_cross_function_collections_ir(m4, cfg);
+  (mk4, ps4) = caller_allocs(m4p, f4);
+  ok4 = valid_bit(m4p) == 1 && s4.horizontal_fusions == 1 && mk4 == 0 && ps4 == 0;
+
+  (me, fe) = build_mod_escaping();
+  (mep, se) = fuse_cross_function_collections_ir(me, cfg);
+  (mc, fc) = build_mod_cryptosafe();
+  (mcp, sc) = fuse_cross_function_collections_ir(mc, cfg);
+  (mr, fr) = build_mod_recursive();
+  (mrp, sr) = fuse_cross_function_collections_ir(mr, cfg);
+  (_, sb) = fuse_cross_function_collections_ir(m1, cfg with { max_callee_nodes = PARITY_CFG[#tinyBudget] });
+  (_, sd) = fuse_cross_function_collections_ir(m1, cross_fn_fuse_disabled_config());
+  ok_neg = se.cross_fn_collections_fused == 0
+    && se.skipped_escaping >= 1
+    && sc.cross_fn_collections_fused == 0
+    && sc.skipped_cryptosafe >= 1
+    && sr.cross_fn_collections_fused == 0
+    && sr.skipped_recursive >= 1
+    && sb.cross_fn_collections_fused == 0
+    && sb.skipped_budget >= 1
+    && sd.cross_fn_collections_fused == 0;
+
+  mul = PARITY_CFG[#hashMul];
+  c1 = pack_case(m1p, f1, s1);
+  c2 = pack_case(m2p, f2, s2);
+  c3 = pack_case(m3p, f3, s3);
+  c4 = pack_case(m4p, f4, s4);
+  ce = pack_case(mep, fe, se);
+  cc = pack_case(mcp, fc, sc);
+  cr = pack_case(mrp, fr, sr);
+  chk = (((((c1 * mul + c2) * mul + c3) * mul + c4) * mul + ce) * mul + cc) * mul + cr;
+  all_ok = if ok1 && ok2 && ok3 && ok4 && ok_neg { 1 } else { 0 };
+  (all_ok, chk)
+}
+
+/// Entry point printing deterministic parity status and checksum.
+main() -> int {
+  (ok, chk) = run_parity_cases();
+  if ok == 1 { chk } else { -1 }
+}

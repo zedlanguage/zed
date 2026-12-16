@@ -1,0 +1,396 @@
+//! Flat-arena `ZirModule` traversal, use-count, value substitution, allocation counting, and Kahn topological
+//! sorting utilities (`zed/selfhost/opt/cross_fn_fuse_ir/ir_util.zed`, `PortCaps = []`).
+
+import opt.cross_fn_fuse_ir.types.{NO_IDX, default_node, default_region, default_value_def};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.ir.{
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, id_span_new};
+
+/// Safely fetches [Node] at [nid] from [m].
+get_node_at(m: ZirModule, nid: NodeId) -> Node {
+  if nid < 0 || nid >= m.nodes.len { default_node() } else {
+    m.nodes[nid] else #outOfBounds -> default_node()
+  }
+}
+
+/// Safely fetches [Region] at [rid] from [m].
+get_region_at(m: ZirModule, rid: RegionId) -> Region {
+  if rid < 0 || rid >= m.regions.len { default_region() } else {
+    m.regions[rid] else #outOfBounds -> default_region()
+  }
+}
+
+/// Safely fetches [ValueDef] at [vid] from [m].
+get_value_at(m: ZirModule, vid: ValueId) -> ValueDef {
+  if vid < 0 || vid >= m.values.len { default_value_def() } else {
+    m.values[vid] else #outOfBounds -> default_value_def()
+  }
+}
+
+/// Returns input `ValueId`s of [nid] in [m], or an empty array when out of bounds.
+node_ins(m: ZirModule, nid: NodeId) -> [ValueId] {
+  empty_vs: [ValueId] = [];
+  match zir_node_inputs(m, nid) { #none -> empty_vs, #some(xs) -> xs }
+}
+
+/// Returns output `ValueId`s of [nid] in [m], or an empty array when out of bounds.
+node_outs(m: ZirModule, nid: NodeId) -> [ValueId] {
+  empty_vs: [ValueId] = [];
+  match zir_node_outputs(m, nid) { #none -> empty_vs, #some(xs) -> xs }
+}
+
+/// Returns branch `RegionId`s from `region_pool` span [sp], or an empty array.
+region_pool_list(m: ZirModule, sp: IdSpan) -> [RegionId] {
+  empty_rs: [RegionId] = [];
+  match zir_region_pool_slice(m, sp) { #none -> empty_rs, #some(xs) -> xs }
+}
+
+/// Returns all direct child `RegionId`s owned by a node of [kind].
+collect_child_regions(m: ZirModule, kind: NodeKind) -> [RegionId] {
+  empty_rs: [RegionId] = [];
+  match kind {
+    #lambda(body, _, _) -> [body],
+    #theta(body) -> [body],
+    #gamma(brs) -> region_pool_list(m, brs),
+    #parBool(_, _, brs) -> region_pool_list(m, brs),
+    #parFork(_, _, _, brs) -> region_pool_list(m, brs),
+    #dagSchedule(_, chunks, _) -> region_pool_list(m, chunks),
+    #elseHandle(body, arms_sp, def_arm) -> {
+      base = [body];
+      arms: [ElseArm] = match zir_else_arms(m, arms_sp) { #none -> [], #some(xs) -> xs };
+      with_arms = loop i {
+        initial .acc = base;
+        while i < arms.len;
+        h = match arms[i] { #outOfBounds -> NO_IDX, a -> a.handler };
+        acc' = if h >= 0 then acc.push(h) else acc;
+      }.acc;
+      match def_arm { #none -> with_arms, #some(dr) -> with_arms.push(dr) }
+    },
+    _ -> empty_rs,
+  }
+}
+
+/// Iteratively collects all `RegionId`s in the subtree rooted at [root] in pre-order (`O(|regions|)`).
+collect_subtree_regions(m: ZirModule, root: RegionId) -> [RegionId] {
+  if root < 0 || root >= m.regions.len { [] } else {
+    loop {
+      initial .stack: [RegionId] = [root];
+      initial .out: [RegionId] = [];
+      while stack.len > 0;
+      top = get_int(stack, stack.len - 1, NO_IDX);
+      rest = stack.slice(0, stack.len - 1);
+      reg = get_region_at(m, top);
+      next_stack = loop i {
+        initial .st = rest;
+        while i < reg.nodes.len;
+        nid = get_int(reg.nodes, i, NO_IDX);
+        nd = get_node_at(m, nid);
+        kids = collect_child_regions(m, nd.kind);
+        st' = loop j {
+          initial .s2 = st;
+          while j < kids.len;
+          kr = get_int(kids, j, NO_IDX);
+          s2' = if kr >= 0 then s2.push(kr) else s2;
+        }.s2;
+      }.st;
+      out' = out.push(top);
+      stack' = next_stack;
+    }.out
+  }
+}
+
+/// Counts total RVSDG nodes across the entire region subtree rooted at [root].
+count_region_tree_nodes(m: ZirModule, root: RegionId) -> int {
+  regs = collect_subtree_regions(m, root);
+  loop i {
+    initial .total = 0;
+    while i < regs.len;
+    r = get_region_at(m, get_int(regs, i, NO_IDX));
+    total' = total + r.nodes.len;
+  }.total
+}
+
+/// Counts `(#arrayMake, #arrayPush)` nodes across the region subtree rooted at [root].
+count_array_alloc_nodes(m: ZirModule, root: RegionId) -> (int, int) {
+  regs = collect_subtree_regions(m, root);
+  st = loop i {
+    initial .makes = 0;
+    initial .pushes = 0;
+    while i < regs.len;
+    r = get_region_at(m, get_int(regs, i, NO_IDX));
+    inner = loop j {
+      initial .mk = makes;
+      initial .ps = pushes;
+      while j < r.nodes.len;
+      nd = get_node_at(m, get_int(r.nodes, j, NO_IDX));
+      mk' = match nd.kind { #prim(#arrayMake) -> mk + 1, _ -> mk };
+      ps' = match nd.kind { #prim(#arrayPush) -> ps + 1, _ -> ps };
+    };
+    makes' = inner.mk;
+    pushes' = inner.ps;
+  };
+  (st.makes, st.pushes)
+}
+
+/// Counts total uses of each `ValueId` across all node inputs and region results in [regions].
+compute_subtree_uses(m: ZirModule, regions: [RegionId]) -> int ->? int {
+  loop i {
+    initial .uses: int ->? int = Map();
+    while i < regions.len;
+    r = get_region_at(m, get_int(regions, i, NO_IDX));
+    u1 = loop j {
+      initial .u = uses;
+      while j < r.nodes.len;
+      ins = node_ins(m, get_int(r.nodes, j, NO_IDX));
+      u' = loop k {
+        initial .u2 = u;
+        while k < ins.len;
+        v = get_int(ins, k, NO_IDX);
+        cur = u2.get(v) else #notFound -> 0;
+        u2' = u2.set(v, cur + 1);
+      }.u2;
+    }.u;
+    uses' = loop j {
+      initial .u = u1;
+      while j < r.results.len;
+      v = get_int(r.results, j, NO_IDX);
+      cur = u.get(v) else #notFound -> 0;
+      u' = u.set(v, cur + 1);
+    }.u;
+  }.uses
+}
+
+/// Returns the use count of [vid] in [uses] (0 when absent).
+use_count_of(uses: int ->? int, vid: ValueId) -> int = uses.get(vid) else #notFound -> 0;
+
+/// Resolves [vid] through [subst] (following transitive chains up to 8 hops).
+resolve_subst(subst: int ->? ValueId, vid: ValueId) -> ValueId {
+  max_hops = 8;
+  loop i {
+    initial .cur = vid;
+    initial .done = false;
+    while i < max_hops && !done;
+    nxt = subst.get(cur) else #notFound -> NO_IDX;
+    if nxt < 0 || nxt == cur {
+      done' = true;
+    } else {
+      cur' = nxt;
+    };
+  }.cur
+}
+
+/// Rewrites every value in [xs] through [subst].
+rewrite_val_list(xs: [ValueId], subst: int ->? ValueId) -> [ValueId] {
+  loop i {
+    initial .out: [ValueId] = [];
+    while i < xs.len;
+    out' = out.push(resolve_subst(subst, get_int(xs, i, NO_IDX)));
+  }.out
+}
+
+/// Rewrites all node inputs and region results across [regions] using [subst].
+rewrite_value_in_regions(m: ZirModule, regions: [RegionId], subst: int ->? ValueId) -> ZirModule {
+  st = loop i {
+    initial .vp = m.value_pool;
+    initial .regs = m.regions;
+    while i < regions.len;
+    rid = get_int(regions, i, NO_IDX);
+    r = if rid >= 0 && rid < regs.len { regs[rid] else #outOfBounds -> default_region() } else {
+      default_region()
+    };
+    vp1 = loop j {
+      initial .p = vp;
+      while j < r.nodes.len;
+      nd = get_node_at(m, get_int(r.nodes, j, NO_IDX));
+      p' = loop k {
+        initial .p2 = p;
+        while k < nd.inputs.len;
+        idx = nd.inputs.start + k;
+        old_v = get_int(p2, idx, NO_IDX);
+        new_v = resolve_subst(subst, old_v);
+        p2' = if new_v != old_v && idx >= 0 && idx < p2.len {
+          p2.set(idx, new_v) else #outOfBounds -> p2
+        } else { p2 };
+      }.p2;
+    }.p;
+    new_res = rewrite_val_list(r.results, subst);
+    new_r = r with { results = new_res };
+    regs1 = if rid >= 0 && rid < regs.len { regs.set(rid, new_r) else #outOfBounds -> regs } else { regs };
+    vp' = vp1;
+    regs' = regs1;
+  };
+  m with { value_pool = st.vp, regions = st.regs }
+}
+
+/// Removes every node ID listed in [drop_nodes] from region [rid] in [m].
+remove_nodes_from_region(m: ZirModule, rid: RegionId, drop_nodes: [NodeId]) -> ZirModule {
+  if rid < 0 || rid >= m.regions.len { m } else {
+    r = get_region_at(m, rid);
+    kept = loop i {
+      initial .acc: [NodeId] = [];
+      while i < r.nodes.len;
+      nid = get_int(r.nodes, i, NO_IDX);
+      acc' = if contains_int(drop_nodes, nid) then acc else acc.push(nid);
+    }.acc;
+    regs = m.regions.set(rid, r with { nodes = kept }) else #outOfBounds -> m.regions;
+    m with { regions = regs }
+  }
+}
+
+/// Collects all `ValueId`s referenced anywhere inside [nid] (direct inputs plus nested region captures).
+local collect_node_deps_in_region(m: ZirModule, nid: NodeId, owned: int ->? int) -> [int] {
+  nd = get_node_at(m, nid);
+  direct_ins = node_ins(m, nid);
+  sub_regs = collect_child_regions(m, nd.kind);
+  all_sub = loop i {
+    initial .acc: [RegionId] = [];
+    while i < sub_regs.len;
+    sr = collect_subtree_regions(m, get_int(sub_regs, i, NO_IDX));
+    acc' = loop j {
+      initial .a2 = acc;
+      while j < sr.len;
+      a2' = a2.push(get_int(sr, j, NO_IDX));
+    }.a2;
+  }.acc;
+  from_direct = loop i {
+    initial .deps: [int] = [];
+    while i < direct_ins.len;
+    v = get_int(direct_ins, i, NO_IDX);
+    prod_pos = match get_value_at(m, v).origin {
+      #nodeOutput(pn, _) -> owned.get(pn) else #notFound -> NO_IDX,
+      _ -> NO_IDX,
+    };
+    deps' = if prod_pos >= 0 && !contains_int(deps, prod_pos) then deps.push(prod_pos) else deps;
+  }.deps;
+  loop i {
+    initial .deps = from_direct;
+    while i < all_sub.len;
+    sr = get_region_at(m, get_int(all_sub, i, NO_IDX));
+    d1 = loop j {
+      initial .dd = deps;
+      while j < sr.nodes.len;
+      sins = node_ins(m, get_int(sr.nodes, j, NO_IDX));
+      dd' = loop k {
+        initial .d2 = dd;
+        while k < sins.len;
+        v = get_int(sins, k, NO_IDX);
+        ppos = match get_value_at(m, v).origin {
+          #nodeOutput(pn, _) -> owned.get(pn) else #notFound -> NO_IDX,
+          _ -> NO_IDX,
+        };
+        d2' = if ppos >= 0 && !contains_int(d2, ppos) then d2.push(ppos) else d2;
+      }.d2;
+    }.dd;
+    deps' = loop j {
+      initial .dd = d1;
+      while j < sr.results.len;
+      v = get_int(sr.results, j, NO_IDX);
+      ppos = match get_value_at(m, v).origin {
+        #nodeOutput(pn, _) -> owned.get(pn) else #notFound -> NO_IDX,
+        _ -> NO_IDX,
+      };
+      dd' = if ppos >= 0 && !contains_int(dd, ppos) then dd.push(ppos) else dd;
+    }.dd;
+  }.deps
+}
+
+/// Topologically orders `m.regions[rid].nodes` via Kahn's algorithm (`O(|V| + |E|)`) so every intra-region
+/// def precedes all of its uses.
+topo_reorder_region(m: ZirModule, rid: RegionId) -> ZirModule {
+  if rid < 0 || rid >= m.regions.len { m } else {
+    r = get_region_at(m, rid);
+    n = r.nodes.len;
+    if n <= 1 { m } else {
+      owned = loop i {
+        initial .mp: int ->? int = Map();
+        while i < n;
+        mp' = mp.set(get_int(r.nodes, i, NO_IDX), i);
+      }.mp;
+      adj_in = loop i {
+        initial .indeg: [int] = [];
+        initial .deps_of: [[int]] = [];
+        while i < n;
+        ds = collect_node_deps_in_region(m, get_int(r.nodes, i, NO_IDX), owned);
+        indeg' = indeg.push(ds.len);
+        deps_of' = deps_of.push(ds);
+      };
+      empty_adj: [[int]] = loop i {
+        initial .a: [[int]] = [];
+        while i < n;
+        empty_row: [int] = [];
+        a' = a.push(empty_row);
+      }.a;
+      adj = loop i {
+        initial .a = empty_adj;
+        while i < n;
+        empty_row: [int] = [];
+        ds = adj_in.deps_of[i] else #outOfBounds -> empty_row;
+        a' = loop j {
+          initial .a2 = a;
+          while j < ds.len;
+          p = get_int(ds, j, NO_IDX);
+          row = a2[p] else #outOfBounds -> empty_row;
+          a2' = if p >= 0 && p < n { a2.set(p, row.push(i)) else #outOfBounds -> a2 } else { a2 };
+        }.a2;
+      }.a;
+      q0 = loop i {
+        initial .q: [int] = [];
+        while i < n;
+        q' = if get_int(adj_in.indeg, i, 1) == 0 then q.push(i) else q;
+      }.q;
+      ord = loop {
+        initial .q = q0;
+        initial .head = 0;
+        initial .ind = adj_in.indeg;
+        initial .res: [NodeId] = [];
+        while head < q.len;
+        u = get_int(q, head, NO_IDX);
+        empty_row: [int] = [];
+        nbrs = adj[u] else #outOfBounds -> empty_row;
+        step = loop j {
+          initial .q2 = q;
+          initial .i2 = ind;
+          while j < nbrs.len;
+          v = get_int(nbrs, j, NO_IDX);
+          nv = get_int(i2, v, 1) - 1;
+          i3 = i2.set(v, nv) else #outOfBounds -> i2;
+          q2' = if nv == 0 then q2.push(v) else q2;
+          i2' = i3;
+        };
+        res' = res.push(get_int(r.nodes, u, NO_IDX));
+        q' = step.q2;
+        ind' = step.i2;
+        head' = head + 1;
+      }.res;
+      if ord.len != n { m } else {
+        regs = m.regions.set(rid, r with { nodes = ord }) else #outOfBounds -> m.regions;
+        m with { regions = regs }
+      }
+    }
+  }
+}
+
+/// Appends [vals] onto `m.value_pool` and returns `(updated_module, IdSpan)`.
+append_value_pool(m: ZirModule, vals: [ValueId]) -> (ZirModule, IdSpan) {
+  start = m.value_pool.len;
+  vp = loop i {
+    initial .acc = m.value_pool;
+    while i < vals.len;
+    acc' = acc.push(get_int(vals, i, NO_IDX));
+  }.acc;
+  (m with { value_pool = vp }, id_span_new(start, vals.len))
+}

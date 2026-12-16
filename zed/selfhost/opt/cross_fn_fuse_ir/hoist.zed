@@ -1,0 +1,321 @@
+//! General `ArrayPush` stream-producer matcher and iterative hoisting driver
+//! (`zed/selfhost/opt/cross_fn_fuse_ir/hoist.zed`, `PortCaps = []`).
+//!
+//! Mirrors `crates/zed-opt/src/cross_fn_fuse/{hoist,hoist_range}.rs`.
+
+import opt.cross_fn_fuse_ir.role_scan.{is_empty_array_make};
+
+import opt.cross_fn_fuse_ir.hoist_consumer.{collect_exclusive_consumers};
+
+import opt.cross_fn_fuse_ir.hoist_emit.{rewrite_producer_with_consumers};
+
+import opt.cross_fn_fuse_ir.ir_util.{
+  collect_subtree_regions,
+  compute_subtree_uses,
+  get_node_at,
+  get_region_at,
+  get_value_at,
+  node_ins,
+  node_outs,
+  region_pool_list,
+  topo_reorder_region,
+};
+
+import opt.cross_fn_fuse_ir.simplify.{simplify_region_tree};
+
+import opt.cross_fn_fuse_ir.types.{
+  ArrayPushProducer,
+  BINOP_ARITY,
+  GAMMA_BOOL_BRANCHES,
+  GAMMA_FALSE_BRANCH,
+  GAMMA_TRUE_BRANCH,
+  GuardedOuter,
+  HoistStats,
+  MAX_HOIST_ROUNDS,
+  MIN_HORIZONTAL_CONSUMERS,
+  NO_IDX,
+  THETA_RESULT_OFFSET,
+  default_guarded_outer,
+  hoist_stats_empty,
+};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Returns `true` iff region subtree [root] contains no `#arrayGet` node (source-free / range generator such
+/// as `gen_squares(n)`).
+local body_is_source_free_or_range(m: ZirModule, root: RegionId) -> bool {
+  regs = collect_subtree_regions(m, root);
+  loop i {
+    initial .ok = true;
+    while i < regs.len && ok;
+    r = get_region_at(m, get_int(regs, i, NO_IDX));
+    ok' = loop j {
+      initial .k = ok;
+      while j < r.nodes.len && k;
+      nd = get_node_at(m, get_int(r.nodes, j, NO_IDX));
+      k' = match nd.kind { #prim(#arrayGet) -> false, _ -> true };
+    }.k;
+  }.ok
+}
+
+/// Checks whether `#gamma` node [gamma_nid] is a filtered `ArrayPush` step
+/// (`if p then push(arr, e) else arr`).
+local match_filtered_push_gamma(
+  m: ZirModule,
+  outer_rid: RegionId,
+  outer_nid: NodeId,
+  init_nid: NodeId,
+  has_guard: bool,
+  guard: GuardedOuter,
+  theta_nid: NodeId,
+  body: RegionId,
+  slot: int,
+  mid_val: ValueId,
+  is_rng: bool,
+  arr_param: ValueId,
+  gamma_nid: NodeId,
+  bs: [RegionId],
+) -> #none | #some(ArrayPushProducer) {
+  if bs.len != GAMMA_BOOL_BRANCHES { #none } else {
+    br0 = get_int(bs, GAMMA_FALSE_BRANCH, NO_IDX);
+    br1 = get_int(bs, GAMMA_TRUE_BRANCH, NO_IDX);
+    v0 = get_int(get_region_at(m, br0).results, 0, NO_IDX);
+    v1 = get_int(get_region_at(m, br1).results, 0, NO_IDX);
+    match get_value_at(m, v1).origin {
+      #nodeOutput(push_n, _) -> match get_node_at(m, push_n).kind {
+        #prim(#arrayPush) -> {
+          pins = node_ins(m, push_n);
+          if pins.len == BINOP_ARITY && v0 == arr_param {
+            #some(
+              ArrayPushProducer(
+                region: outer_rid,
+                outer_node: outer_nid,
+                init_arr_node: init_nid,
+                has_guard:,
+                guard:,
+                prod_theta: theta_nid,
+                prod_body: body,
+                theta_arr_slot: slot,
+                mid_val:,
+                is_source_free_or_range: is_rng,
+                is_filtered: true,
+                filter_gamma: gamma_nid,
+                filter_true_br: br1,
+                filter_false_br: br0,
+                push_node: push_n,
+                push_elem: get_int(pins, 1, NO_IDX),
+              ),
+            )
+          } else { #none }
+        },
+        _ -> #none,
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Inspects `#theta` node [theta_nid] to find an `ArrayPush` stream slot (direct or filtered via a 2-way
+/// `#gamma`), returning `#some(ArrayPushProducer)` or `#none`.
+local match_theta_producer(
+  m: ZirModule,
+  outer_rid: RegionId,
+  outer_nid: NodeId,
+  mid_val: ValueId,
+  has_guard: bool,
+  guard: GuardedOuter,
+  theta_nid: NodeId,
+) -> #none | #some(ArrayPushProducer) = match get_node_at(m, theta_nid).kind {
+  #theta(body) -> {
+    t_ins = node_ins(m, theta_nid);
+    breg = get_region_at(m, body);
+    loop slot {
+      initial .res: #none | #some(ArrayPushProducer) = #none;
+      while slot < t_ins.len && res is #none;
+      init_v = get_int(t_ins, slot, NO_IDX);
+      if is_empty_array_make(m, init_v) {
+        init_nid = match get_value_at(m, init_v).origin { #nodeOutput(pn, _) -> pn, _ -> NO_IDX };
+        arr_param = get_int(breg.params, slot, NO_IDX);
+        next_v = get_int(breg.results, slot + THETA_RESULT_OFFSET, NO_IDX);
+        is_rng = body_is_source_free_or_range(m, body);
+        res' = match get_value_at(m, next_v).origin {
+          #nodeOutput(pn, _) -> match get_node_at(m, pn).kind {
+            #prim(#arrayPush) -> {
+              pins = node_ins(m, pn);
+              if pins.len == BINOP_ARITY && get_int(pins, 0, NO_IDX) == arr_param {
+                #some(
+                  ArrayPushProducer(
+                    region: outer_rid,
+                    outer_node: outer_nid,
+                    init_arr_node: init_nid,
+                    has_guard:,
+                    guard:,
+                    prod_theta: theta_nid,
+                    prod_body: body,
+                    theta_arr_slot: slot,
+                    mid_val:,
+                    is_source_free_or_range: is_rng,
+                    is_filtered: false,
+                    filter_gamma: NO_IDX,
+                    filter_true_br: NO_IDX,
+                    filter_false_br: NO_IDX,
+                    push_node: pn,
+                    push_elem: get_int(pins, 1, NO_IDX),
+                  ),
+                )
+              } else { #none }
+            },
+            #gamma(brs) -> match_filtered_push_gamma(
+              m,
+              outer_rid,
+              outer_nid,
+              init_nid,
+              has_guard,
+              guard,
+              theta_nid,
+              body,
+              slot,
+              mid_val,
+              is_rng,
+              arr_param,
+              pn,
+              region_pool_list(m, brs),
+            ),
+            _ -> #none,
+          },
+          _ -> #none,
+        };
+      };
+    }.res
+  },
+  _ -> #none,
+};
+
+/// Matches either an unguarded `#theta` or a guarded `#gamma` (`if bound > 0 { theta } else { [] }`)
+/// `ArrayPush` stream producer at node [nid] in [rid].
+local match_array_push_producer(m: ZirModule, rid: RegionId, nid: NodeId) -> #none
+  | #some(ArrayPushProducer) {
+  nd = get_node_at(m, nid);
+  outs = node_outs(m, nid);
+  match nd.kind {
+    #theta(_) -> {
+      cand = match_theta_producer(m, rid, nid, NO_IDX, false, default_guarded_outer(), nid);
+      match cand {
+        #none -> #none,
+        #some(p) -> {
+          mv = get_int(outs, p.theta_arr_slot, NO_IDX);
+          if mv >= 0 then #some(p with { mid_val = mv }) else #none
+        },
+      }
+    },
+    #gamma(brs) -> {
+      bs = region_pool_list(m, brs);
+      if bs.len != GAMMA_BOOL_BRANCHES || outs.len != 1 { #none } else {
+        br0 = get_int(bs, GAMMA_FALSE_BRANCH, NO_IDX);
+        br1 = get_int(bs, GAMMA_TRUE_BRANCH, NO_IDX);
+        z_res = get_int(get_region_at(m, br0).results, 0, NO_IDX);
+        run_res = get_int(get_region_at(m, br1).results, 0, NO_IDX);
+        if !is_empty_array_make(m, z_res) { #none } else {
+          match get_value_at(m, run_res).origin {
+            #nodeOutput(tnid, _) -> {
+              g = GuardedOuter(
+                gamma_nid: nid,
+                gamma_out_slot: 0,
+                br_zero: br0,
+                br_run: br1,
+                fwd_arr_idx: NO_IDX,
+              );
+              match_theta_producer(m, rid, nid, get_int(outs, 0, NO_IDX), true, g, tnid)
+            },
+            _ -> #none,
+          }
+        }
+      }
+    },
+    _ -> #none,
+  }
+}
+
+/// Attempts one producer-consumer hoisting rewrite across [root]'s region tree.
+local try_hoist_one_in_tree(
+  m: ZirModule,
+  root: RegionId,
+  enable_horizontal: bool,
+  enable_range_hoist: bool,
+  st: HoistStats,
+) -> (ZirModule, HoistStats, bool) {
+  regs = collect_subtree_regions(m, root);
+  uses = compute_subtree_uses(m, regs);
+  res = loop i {
+    initial .cm = m;
+    initial .cst = st;
+    initial .done = false;
+    while i < regs.len && !done;
+    rid = get_int(regs, i, NO_IDX);
+    r = get_region_at(cm, rid);
+    inner = loop j {
+      initial .m2 = cm;
+      initial .s2 = cst;
+      initial .d2 = false;
+      while j < r.nodes.len && !d2;
+      nid = get_int(r.nodes, j, NO_IDX);
+      match match_array_push_producer(m2, rid, nid) {
+        #none -> {
+          d2' = false;
+        },
+        #some(prod) -> if !prod.is_source_free_or_range || enable_range_hoist {
+          match collect_exclusive_consumers(m2, uses, prod, enable_horizontal) {
+            #none -> {
+              d2' = false;
+            },
+            #some(consumers) -> {
+              (m3, ok) = rewrite_producer_with_consumers(m2, root, prod, consumers);
+              if ok {
+                m4 = topo_reorder_region(m3, rid);
+                h_inc = if consumers.len >= MIN_HORIZONTAL_CONSUMERS then 1 else 0;
+                r_inc = if prod.is_source_free_or_range then 1 else 0;
+                m2' = m4;
+                s2' = s2 with {
+                  intermediates_eliminated = s2.intermediates_eliminated + 1,
+                  horizontal_fusions = s2.horizontal_fusions + h_inc,
+                  range_stream_hoists = s2.range_stream_hoists + r_inc,
+                };
+                d2' = true;
+              };
+            },
+          };
+        },
+      };
+    };
+    cm' = inner.m2;
+    cst' = inner.s2;
+    done' = inner.d2;
+  };
+  (res.cm, res.cst, res.done)
+}
+
+/// Iteratively hoists non-escaping counted stream consumers into `ArrayPush` producers across [root]'s region
+/// tree (up to `MAX_HOIST_ROUNDS` rounds for multi-stage chains).
+hoist_stream_producers_in_tree(
+  m: ZirModule,
+  root: RegionId,
+  enable_horizontal: bool,
+  enable_range_hoist: bool,
+) -> (ZirModule, HoistStats) {
+  res = loop round {
+    initial .cm = m;
+    initial .st = hoist_stats_empty();
+    initial .cont = true;
+    while round < MAX_HOIST_ROUNDS && cont;
+    m_simp = simplify_region_tree(cm, root);
+    (m_next, st_next, did) = try_hoist_one_in_tree(m_simp, root, enable_horizontal, enable_range_hoist, st);
+    cm' = m_next;
+    st' = st_next;
+    cont' = did;
+  };
+  (simplify_region_tree(res.cm, root), res.st)
+}

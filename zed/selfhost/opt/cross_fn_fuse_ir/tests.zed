@@ -1,0 +1,229 @@
+//! End-to-end tests for pure-Zed ZIR-level cross-function producer-consumer fusion
+//! (`zed/selfhost/opt/cross_fn_fuse_ir/tests.zed`, `PortCaps = []`).
+//!
+//! Verifies:
+//! 1. 2-stage vertical `sum_all(scale_up(xs))` -> 0 `ArrayMake`, 0 `ArrayPush`, bit-identical eval
+//! 2. 3-stage filtered `sum_all(keep_even(scale_up(xs)))` -> 0 `ArrayMake`, 0 `ArrayPush`
+//! 3. Range generator `sum_all(gen_squares(n))` -> 0 `ArrayMake`, 0 `ArrayPush`
+//! 4. Horizontal multi-consumer `sum_all(p) + max_all(p)` -> 0 `ArrayMake`, 0 `ArrayPush`
+//! 5. Negative controls: escaping, `@cryptosafe`, recursive SCC, budget exceeded, disabled config
+
+import driver.live_eval.interp.{eval_zir_func_with_topo};
+
+import driver.live_eval.interp_cast_str.{LiveVal, live_atoms_from_interner};
+
+import driver.live_eval.interp_topo.{compute_module_topo_orders};
+
+import driver.s1_core.types.{StageLimits};
+
+import intern.interner.{interner_new};
+
+import opt.cross_fn_fuse.{cross_fn_fuse_disabled_config, cross_fn_fuse_release_config};
+
+import opt.cross_fn_fuse_ir.ir_util.{count_array_alloc_nodes};
+
+import opt.cross_fn_fuse_ir.lower.{fuse_cross_function_collections_ir};
+
+import opt.cross_fn_fuse_ir.test_builders.{
+  build_mod_cryptosafe,
+  build_mod_escaping,
+  build_mod_horizontal,
+  build_mod_range_gen,
+  build_mod_recursive,
+  build_mod_three_stage,
+  build_mod_two_stage,
+};
+
+import opt.cross_fn_fuse_ir.types.{default_func_def};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.validate.{validate_module};
+
+/// Named test constants for evaluator limits and concrete verification inputs.
+TEST_CFG = {
+  #workLimit -> 100000,
+  #memLimit -> 4194304,
+  #stackLimit -> 64,
+  #tinyBudget -> 2,
+  #rangeN0 -> 0,
+  #rangeN1 -> 1,
+  #rangeN6 -> 6,
+  #expectedTwoStage -> 50,
+  #expectedThreeStage -> 30,
+  #expectedSquares6 -> 55,
+  #expectedHoriz -> 47,
+};
+
+/// Evaluates function [fid] in [m] on [args] through the canonical pure-Zed ZIR kernel interpreter, returning
+/// the integer result or `-999999` on evaluation error.
+local eval_int(m: ZirModule, fid: FuncId, args: [LiveVal]) -> int {
+  (_, atoms) = live_atoms_from_interner(interner_new());
+  topo = compute_module_topo_orders(m);
+  limits = StageLimits(work_limit: TEST_CFG[#workLimit], mem_limit_bytes: TEST_CFG[#memLimit]);
+  match eval_zir_func_with_topo(m, topo, fid, args, atoms, limits, TEST_CFG[#stackLimit]) {
+    #ok(#vInt(v)) -> v,
+    _ -> -999999,
+  }
+}
+
+/// Builds a `#vTuple` of `#vInt` values from `[int]`.
+local mk_int_arr(xs: [int]) -> LiveVal {
+  vs = loop i {
+    initial .out: [LiveVal] = [];
+    while i < xs.len;
+    out' = out.push(#vInt(xs[i] else #outOfBounds -> 0));
+  }.out;
+  #vTuple(vs)
+}
+
+/// Returns `true` iff `validate_module(m)` succeeds with `#ok`.
+local is_valid(m: ZirModule) -> bool = match validate_module(m) { #ok -> true, #err(_) -> false };
+
+/// Returns `(arrayMake_count, arrayPush_count)` inside function [fid]'s region tree in [m].
+local func_allocs(m: ZirModule, fid: FuncId) -> (int, int) {
+  fdef = m.funcs[fid] else #outOfBounds -> default_func_def();
+  count_array_alloc_nodes(m, fdef.body)
+}
+
+/// Verifies 2-stage vertical fusion `sum_all(scale_up(xs))` eliminates all caller array allocs and preserves
+/// exact kernel evaluation on empty, singleton, and multi-element inputs.
+check_two_stage_vertical_fusion() -> bool {
+  (m_pre, f_main) = build_mod_two_stage();
+  (p_mk, p_ps) = func_allocs(m_pre, 0);
+  (m_post, st) = fuse_cross_function_collections_ir(m_pre, cross_fn_fuse_release_config());
+  (post_mk, post_ps) = func_allocs(m_post, f_main);
+  a0 = [mk_int_arr([])];
+  a1 = [mk_int_arr([4])];
+  a5 = [mk_int_arr([1, 2, 3, 4, 5])];
+  v_pre = eval_int(m_pre, f_main, a5);
+  v_post = eval_int(m_post, f_main, a5);
+  is_valid(m_pre)
+    && p_mk > 0
+    && p_ps > 0
+    && is_valid(m_post)
+    && st.cross_fn_collections_fused == 1
+    && st.cross_fn_intermediate_arrays_eliminated == 1
+    && st.inlined_calls == 2
+    && st.rollbacks == 0
+    && post_mk == 0
+    && post_ps == 0
+    && eval_int(m_pre, f_main, a0) == 0
+    && eval_int(m_post, f_main, a0) == 0
+    && eval_int(m_pre, f_main, a1) == eval_int(m_post, f_main, a1)
+    && v_pre == TEST_CFG[#expectedTwoStage]
+    && v_post == v_pre
+} test { check_two_stage_vertical_fusion() -> true }
+
+/// Verifies 3-stage filtered chain `sum_all(keep_even(scale_up(xs)))` fuses both stages into a single
+/// `#theta` loop with 0 `ArrayMake` and 0 `ArrayPush`.
+check_three_stage_filter_chain_fusion() -> bool {
+  (m_pre, f_main) = build_mod_three_stage();
+  (m_post, st) = fuse_cross_function_collections_ir(m_pre, cross_fn_fuse_release_config());
+  (post_mk, post_ps) = func_allocs(m_post, f_main);
+  a0 = [mk_int_arr([])];
+  a1 = [mk_int_arr([2])];
+  a6 = [mk_int_arr([1, 2, 3, 4, 5, 6])];
+  v_pre = eval_int(m_pre, f_main, a6);
+  v_post = eval_int(m_post, f_main, a6);
+  is_valid(m_pre)
+    && is_valid(m_post)
+    && st.cross_fn_collections_fused == 1
+    && st.cross_fn_intermediate_arrays_eliminated == 2
+    && st.inlined_calls == 3
+    && st.rollbacks == 0
+    && post_mk == 0
+    && post_ps == 0
+    && eval_int(m_pre, f_main, a0) == eval_int(m_post, f_main, a0)
+    && eval_int(m_pre, f_main, a1) == eval_int(m_post, f_main, a1)
+    && v_pre == TEST_CFG[#expectedThreeStage]
+    && v_post == v_pre
+} test { check_three_stage_filter_chain_fusion() -> true }
+
+/// Verifies source-free range generator `sum_all(gen_squares(n))` hoists consumer into generator loop with 0
+/// `ArrayMake`, 0 `ArrayPush`, and `range_stream_hoists == 1`.
+check_range_generator_fusion() -> bool {
+  (m_pre, f_main) = build_mod_range_gen();
+  (m_post, st) = fuse_cross_function_collections_ir(m_pre, cross_fn_fuse_release_config());
+  (post_mk, post_ps) = func_allocs(m_post, f_main);
+  v_pre = eval_int(m_pre, f_main, [#vInt(TEST_CFG[#rangeN6])]);
+  v_post = eval_int(m_post, f_main, [#vInt(TEST_CFG[#rangeN6])]);
+  is_valid(m_pre)
+    && is_valid(m_post)
+    && st.cross_fn_collections_fused == 1
+    && st.cross_fn_intermediate_arrays_eliminated == 1
+    && st.range_stream_hoists == 1
+    && post_mk == 0
+    && post_ps == 0
+    && eval_int(m_pre, f_main, [#vInt(TEST_CFG[#rangeN0])]) == 0
+    && eval_int(m_post, f_main, [#vInt(TEST_CFG[#rangeN0])]) == 0
+    && eval_int(m_pre, f_main, [#vInt(TEST_CFG[#rangeN1])])
+      == eval_int(m_post, f_main, [#vInt(TEST_CFG[#rangeN1])])
+    && v_pre == TEST_CFG[#expectedSquares6]
+    && v_post == v_pre
+} test { check_range_generator_fusion() -> true }
+
+/// Verifies horizontal multi-consumer fan-out `p = scale_up(xs); sum_all(p) + max_all(p)` hoists both
+/// consumers into one producer `#theta` loop with 0 `ArrayMake` and 0 `ArrayPush`.
+check_horizontal_fanout_fusion() -> bool {
+  (m_pre, f_main) = build_mod_horizontal();
+  (m_post, st) = fuse_cross_function_collections_ir(m_pre, cross_fn_fuse_release_config());
+  (post_mk, post_ps) = func_allocs(m_post, f_main);
+  a0 = [mk_int_arr([])];
+  a4 = [mk_int_arr([1, 4, 2, 3])];
+  v_pre = eval_int(m_pre, f_main, a4);
+  v_post = eval_int(m_post, f_main, a4);
+  is_valid(m_pre)
+    && is_valid(m_post)
+    && st.cross_fn_collections_fused == 1
+    && st.cross_fn_intermediate_arrays_eliminated == 1
+    && st.horizontal_fusions == 1
+    && st.inlined_calls == 3
+    && post_mk == 0
+    && post_ps == 0
+    && eval_int(m_pre, f_main, a0) == 0
+    && eval_int(m_post, f_main, a0) == 0
+    && v_pre == TEST_CFG[#expectedHoriz]
+    && v_post == v_pre
+} test { check_horizontal_fanout_fusion() -> true }
+
+/// Verifies negative controls — escaping intermediate, `@cryptosafe`, recursive SCC, budget cap, and disabled
+/// config all fail closed with 0 fusions and valid output modules.
+check_negative_controls() -> bool {
+  cfg = cross_fn_fuse_release_config();
+  (m_esc, f_esc) = build_mod_escaping();
+  (m_esc_out, st_esc) = fuse_cross_function_collections_ir(m_esc, cfg);
+  (m_cryp, _) = build_mod_cryptosafe();
+  (_, st_cryp) = fuse_cross_function_collections_ir(m_cryp, cfg);
+  (m_rec, _) = build_mod_recursive();
+  (_, st_rec) = fuse_cross_function_collections_ir(m_rec, cfg);
+  (m_two, _) = build_mod_two_stage();
+  (_, st_bud) = fuse_cross_function_collections_ir(
+    m_two,
+    cfg with { max_callee_nodes = TEST_CFG[#tinyBudget] },
+  );
+  (_, st_dis) = fuse_cross_function_collections_ir(m_two, cross_fn_fuse_disabled_config());
+  is_valid(m_esc)
+    && st_esc.cross_fn_collections_fused == 0
+    && st_esc.skipped_escaping >= 1
+    && eval_int(m_esc, f_esc, [mk_int_arr([1, 2])]) == eval_int(m_esc_out, f_esc, [mk_int_arr([1, 2])])
+    && is_valid(m_cryp)
+    && st_cryp.cross_fn_collections_fused == 0
+    && st_cryp.skipped_cryptosafe >= 1
+    && is_valid(m_rec)
+    && st_rec.cross_fn_collections_fused == 0
+    && st_rec.skipped_recursive >= 1
+    && st_bud.cross_fn_collections_fused == 0
+    && st_bud.skipped_budget >= 1
+    && st_dis.cross_fn_collections_fused == 0
+    && st_dis.inlined_calls == 0
+} test { check_negative_controls() -> true }
+
+/// Runs all end-to-end cross-function collection fusion IR tests.
+run_cross_fn_fuse_ir_tests() -> bool = check_two_stage_vertical_fusion()
+  && check_three_stage_filter_chain_fusion()
+  && check_range_generator_fusion()
+  && check_horizontal_fanout_fusion()
+  && check_negative_controls();

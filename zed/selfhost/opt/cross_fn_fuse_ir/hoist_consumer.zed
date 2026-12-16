@@ -1,0 +1,279 @@
+//! Counted stream-consumer matching and exclusive-use verification for pure-Zed ZIR cross-function
+//! producer-consumer fusion (`zed/selfhost/opt/cross_fn_fuse_ir/hoist_consumer.zed`, `PortCaps = []`).
+//!
+//! Mirrors `crates/zed-opt/src/cross_fn_fuse/hoist_consumer.rs`.
+
+import opt.cross_fn_fuse_ir.ir_util.{
+  get_node_at,
+  get_region_at,
+  get_value_at,
+  node_ins,
+  node_outs,
+  region_pool_list,
+  use_count_of,
+};
+
+import opt.cross_fn_fuse_ir.simplify.{const_int_of};
+
+import opt.cross_fn_fuse_ir.types.{
+  ArrayPushProducer,
+  BINOP_ARITY,
+  ConsumerAccSlot,
+  CountedStreamConsumer,
+  GAMMA_BOOL_BRANCHES,
+  GAMMA_FALSE_BRANCH,
+  GAMMA_TRUE_BRANCH,
+  MIN_HORIZONTAL_CONSUMERS,
+  NO_IDX,
+  THETA_COND_RESULT,
+  THETA_RESULT_OFFSET,
+  UNOP_ARITY,
+  default_consumer,
+};
+
+import zir.arr.{get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Returns `true` when [vid] is `#arrayLen(mid_val)` in [m].
+local is_array_len_of(m: ZirModule, vid: ValueId, mid_val: ValueId) -> bool = match get_value_at(
+  m,
+  vid,
+).origin {
+  #nodeOutput(nid, _) -> match get_node_at(m, nid).kind {
+    #prim(#arrayLen) -> {
+      ins = node_ins(m, nid);
+      ins.len == UNOP_ARITY && get_int(ins, 0, NO_IDX) == mid_val
+    },
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Scans [body] of a consumer `#theta` to collect `#arrayGet(mid_val, j_param)` outputs and skip nodes.
+local scan_consumer_gets(
+  m: ZirModule,
+  body: RegionId,
+  mid_val: ValueId,
+  j_param: ValueId,
+  cond_nid: NodeId,
+  j_next_nid: NodeId,
+) -> { evs: [ValueId], skips: [NodeId] } {
+  breg = get_region_at(m, body);
+  loop i {
+    initial .evs: [ValueId] = [];
+    initial .skips: [NodeId] = [cond_nid, j_next_nid];
+    while i < breg.nodes.len;
+    bnid = get_int(breg.nodes, i, NO_IDX);
+    nd = get_node_at(m, bnid);
+    bins = node_ins(m, bnid);
+    bouts = node_outs(m, bnid);
+    is_get = match nd.kind {
+      #prim(#arrayGet) -> bins.len == BINOP_ARITY
+        && get_int(bins, 0, NO_IDX) == mid_val
+        && get_int(bins, 1, NO_IDX) == j_param
+        && bouts.len == 1,
+      _ -> false,
+    };
+    if is_get {
+      evs' = evs.push(get_int(bouts, 0, NO_IDX));
+      skips' = skips.push(bnid);
+    };
+  }
+}
+
+/// Partitions non-induction slots of consumer `#theta` into invariants and [ConsumerAccSlot]s.
+local partition_consumer_slots(
+  m: ZirModule,
+  body: RegionId,
+  t_ins: [ValueId],
+  t_outs: [ValueId],
+  j_slot: int,
+  has_guard: bool,
+  outer_outs: [ValueId],
+  zero_inits: [ValueId],
+) -> { inv_p: [ValueId], inv_i: [ValueId], accs: [ConsumerAccSlot] } {
+  breg = get_region_at(m, body);
+  loop k {
+    initial .inv_p: [ValueId] = [];
+    initial .inv_i: [ValueId] = [];
+    initial .accs: [ConsumerAccSlot] = [];
+    while k < t_ins.len;
+    if k != j_slot {
+      bp = get_int(breg.params, k, NO_IDX);
+      bn = get_int(breg.results, k + THETA_RESULT_OFFSET, NO_IDX);
+      iv = get_int(t_ins, k, NO_IDX);
+      if bn == bp {
+        inv_p' = inv_p.push(bp);
+        inv_i' = inv_i.push(iv);
+      } else {
+        cout = if has_guard { get_int(outer_outs, accs.len, NO_IDX) } else { get_int(t_outs, k, NO_IDX) };
+        init_v = if has_guard && accs.len < zero_inits.len { get_int(zero_inits, accs.len, iv) } else { iv };
+        fact = match zir_edge_fact(m, bp) { #none -> edge_fact_unknown(), #some(f) -> f };
+        accs' = accs.push(
+          ConsumerAccSlot(init_val: init_v, body_param: bp, body_next: bn, caller_out: cout, fact:),
+        );
+      };
+    };
+  }
+}
+
+/// Matches a counted `0..mid_val.len` `#theta` consumer at [theta_nid].
+local match_consumer_theta(
+  m: ZirModule,
+  outer_nid: NodeId,
+  has_guard: bool,
+  guard_gamma: NodeId,
+  outer_outs: [ValueId],
+  theta_nid: NodeId,
+  mid_val: ValueId,
+  zero_inits: [ValueId],
+) -> #none | #some(CountedStreamConsumer) = match get_node_at(m, theta_nid).kind {
+  #theta(body) -> {
+    t_ins = node_ins(m, theta_nid);
+    t_outs = node_outs(m, theta_nid);
+    breg = get_region_at(m, body);
+    cond_v = get_int(breg.results, THETA_COND_RESULT, NO_IDX);
+    cond_nid = match get_value_at(m, cond_v).origin { #nodeOutput(cn, _) -> cn, _ -> NO_IDX };
+    cond_ok = match get_node_at(m, cond_nid).kind { #prim(#lt) -> true, _ -> false };
+    cond_ins = node_ins(m, cond_nid);
+    if !cond_ok || cond_ins.len != BINOP_ARITY { #none } else {
+      c_lhs = get_int(cond_ins, 0, NO_IDX);
+      c_rhs = get_int(cond_ins, 1, NO_IDX);
+      if !is_array_len_of(m, c_rhs, mid_val) { #none } else {
+        j_slot = loop k {
+          initial .found = NO_IDX;
+          while k < t_ins.len && found < 0;
+          is_zero = match const_int_of(m, get_int(t_ins, k, NO_IDX)) { #some(z) -> z == 0, #none -> false };
+          nxt_v = get_int(breg.results, k + THETA_RESULT_OFFSET, NO_IDX);
+          if is_zero && nxt_v == c_lhs {
+            found' = k;
+          };
+        }.found;
+        if j_slot < 0 { #none } else {
+          j_param = get_int(breg.params, j_slot, NO_IDX);
+          j_next_nid = match get_value_at(m, c_lhs).origin { #nodeOutput(jn, _) -> jn, _ -> NO_IDX };
+          el_scan = scan_consumer_gets(m, body, mid_val, j_param, cond_nid, j_next_nid);
+          if el_scan.evs.len == 0 { #none } else {
+            slots = partition_consumer_slots(
+              m,
+              body,
+              t_ins,
+              t_outs,
+              j_slot,
+              has_guard,
+              outer_outs,
+              zero_inits,
+            );
+            if slots.accs.len == 0 { #none } else {
+              #some(
+                CountedStreamConsumer(
+                  outer_node: outer_nid,
+                  has_guard:,
+                  guard_gamma:,
+                  pre_len_node: NO_IDX,
+                  pre_cmp_node: NO_IDX,
+                  cons_theta: theta_nid,
+                  cons_body: body,
+                  j_param:,
+                  uses_idx: false,
+                  elem_vals: el_scan.evs,
+                  inv_params: slots.inv_p,
+                  inv_inits: slots.inv_i,
+                  acc_slots: slots.accs,
+                  skip_nodes: el_scan.skips,
+                ),
+              )
+            }
+          }
+        }
+      }
+    }
+  },
+  _ -> #none,
+};
+
+/// Attempts to match node [nid] as a counted stream consumer over [mid_val].
+local match_counted_consumer(m: ZirModule, nid: NodeId, mid_val: ValueId) -> #none
+  | #some(CountedStreamConsumer) {
+  nd = get_node_at(m, nid);
+  outs = node_outs(m, nid);
+  empty_zi: [ValueId] = [];
+  match nd.kind {
+    #theta(_) -> match_consumer_theta(m, nid, false, NO_IDX, outs, nid, mid_val, empty_zi),
+    #gamma(brs) -> {
+      bs = region_pool_list(m, brs);
+      if bs.len != GAMMA_BOOL_BRANCHES || outs.len == 0 { #none } else {
+        br0 = get_int(bs, GAMMA_FALSE_BRANCH, NO_IDX);
+        br1 = get_int(bs, GAMMA_TRUE_BRANCH, NO_IDX);
+        r0 = get_region_at(m, br0);
+        r1 = get_region_at(m, br1);
+        run_res = get_int(r1.results, 0, NO_IDX);
+        match get_value_at(m, run_res).origin {
+          #nodeOutput(tnid, _) -> match_consumer_theta(m, nid, true, nid, outs, tnid, mid_val, r0.results),
+          _ -> #none,
+        }
+      }
+    },
+    _ -> #none,
+  }
+}
+
+/// Counts how many uses of [mid_val] belong exclusively to [consumers] (their `#arrayGet`s and `#arrayLen`s).
+local count_consumer_mid_uses(
+  m: ZirModule,
+  rid: RegionId,
+  mid_val: ValueId,
+  consumers: [CountedStreamConsumer],
+) -> int {
+  r = get_region_at(m, rid);
+  len_uses = loop i {
+    initial .c = 0;
+    while i < r.nodes.len;
+    nid = get_int(r.nodes, i, NO_IDX);
+    nd = get_node_at(m, nid);
+    ins = node_ins(m, nid);
+    c' = match nd.kind {
+      #prim(#arrayLen) -> if ins.len == UNOP_ARITY && get_int(ins, 0, NO_IDX) == mid_val { c + 1 } else { c },
+      _ -> c,
+    };
+  }.c;
+  get_uses = loop i {
+    initial .c = 0;
+    while i < consumers.len;
+    cons = consumers[i] else #outOfBounds -> default_consumer();
+    c' = c + cons.elem_vals.len;
+  }.c;
+  len_uses + get_uses
+}
+
+/// Collects all exclusive counted stream consumers of `prod.mid_val` in `prod.region`.
+collect_exclusive_consumers(
+  m: ZirModule,
+  uses: int ->? int,
+  prod: ArrayPushProducer,
+  enable_horizontal: bool,
+) -> #none | #some([CountedStreamConsumer]) {
+  r = get_region_at(m, prod.region);
+  total_u = use_count_of(uses, prod.mid_val);
+  if total_u <= 0 { #none } else {
+    matched = loop i {
+      initial .cs: [CountedStreamConsumer] = [];
+      while i < r.nodes.len;
+      nid = get_int(r.nodes, i, NO_IDX);
+      if nid != prod.outer_node {
+        cs' = match match_counted_consumer(m, nid, prod.mid_val) { #none -> cs, #some(c) -> cs.push(c) };
+      };
+    }.cs;
+    if matched.len == 0 { #none } else if matched.len >= MIN_HORIZONTAL_CONSUMERS && !enable_horizontal {
+      #none
+    } else {
+      excl_u = count_consumer_mid_uses(m, prod.region, prod.mid_val, matched);
+      if excl_u == total_u then #some(matched) else #none
+    }
+  }
+}

@@ -1,0 +1,375 @@
+//! Producer-consumer RVSDG hoisting emitter: splices one or more counted stream consumers (vertical, 3+ stage
+//! transformer chains, range producers, and horizontal multi-consumer fan-outs) directly into an `ArrayPush`
+//! producer's `#theta` loop and eliminates the intermediate array
+//! (`zed/selfhost/opt/cross_fn_fuse_ir/hoist_emit.zed`, `PortCaps = []`).
+//!
+//! Mirrors `crates/zed-opt/src/cross_fn_fuse/hoist_emit.rs`.
+
+import opt.cross_fn_fuse_ir.clone.{clone_region_nodes_into};
+
+import opt.cross_fn_fuse_ir.ir_util.{
+  append_value_pool,
+  collect_subtree_regions,
+  get_node_at,
+  get_region_at,
+  node_ins,
+  node_outs,
+  remove_nodes_from_region,
+  rewrite_value_in_regions,
+  topo_reorder_region,
+};
+
+import opt.cross_fn_fuse_ir.types.{
+  ArrayPushProducer,
+  ConsumerAccSlot,
+  CountedStreamConsumer,
+  NO_IDX,
+  THETA_RESULT_OFFSET,
+  default_acc_slot,
+  default_consumer,
+};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{Node, Region, ValueDef, ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Appends one fresh parameter `ValueId` onto region [rid], returning `(m, new_param_vid)`.
+local append_region_param(m: ZirModule, rid: RegionId, fact: EdgeFact) -> (ZirModule, ValueId) {
+  r = get_region_at(m, rid);
+  pidx = r.params.len;
+  vid = m.values.len;
+  vdef = ValueDef(region: rid, origin: #regionParam(rid, pidx), name: #none);
+  r2 = r with { params = r.params.push(vid) };
+  regs = m.regions.set(rid, r2) else #outOfBounds -> m.regions;
+  m2 = m with { regions = regs, values = m.values.push(vdef), edge_facts = m.edge_facts.push(fact) };
+  (m2, vid)
+}
+
+/// Removes element at index [drop_idx] from `[int]`.
+local drop_at(xs: [int], drop_idx: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < xs.len;
+  out' = if i == drop_idx then out else out.push(get_int(xs, i, NO_IDX));
+}.out;
+
+/// Rebuilds `ValueDef.origin` parameter indices on [rid] after dropping a parameter slot.
+local reindex_region_params(m: ZirModule, rid: RegionId) -> ZirModule {
+  r = get_region_at(m, rid);
+  vals = loop i {
+    initial .vs = m.values;
+    while i < r.params.len;
+    pv = get_int(r.params, i, NO_IDX);
+    vdef = ValueDef(region: rid, origin: #regionParam(rid, i), name: #none);
+    vs' = if pv >= 0 && pv < vs.len { vs.set(pv, vdef) else #outOfBounds -> vs } else { vs };
+  }.vs;
+  m with { values = vals }
+}
+
+/// Rebuilds `ValueDef.origin` output indices on [nid] after modifying its outputs.
+local reindex_node_outputs(m: ZirModule, nid: NodeId, outs: [ValueId]) -> ZirModule {
+  nd = get_node_at(m, nid);
+  vals = loop i {
+    initial .vs = m.values;
+    while i < outs.len;
+    ov = get_int(outs, i, NO_IDX);
+    vdef = ValueDef(region: nd.region, origin: #nodeOutput(nid, i), name: #none);
+    vs' = if ov >= 0 && ov < vs.len { vs.set(ov, vdef) else #outOfBounds -> vs } else { vs };
+  }.vs;
+  m with { values = vals }
+}
+
+/// Replaces inputs and outputs of [nid] in [m], reindexing all output `ValueDef.origin` slots.
+local set_node_io(m: ZirModule, nid: NodeId, ins: [ValueId], outs: [ValueId]) -> ZirModule {
+  (m1, in_sp) = append_value_pool(m, ins);
+  (m2, out_sp) = append_value_pool(m1, outs);
+  nd = get_node_at(m2, nid);
+  nd2 = nd with { inputs = in_sp, outputs = out_sp };
+  nodes = m2.nodes.set(nid, nd2) else #outOfBounds -> m2.nodes;
+  reindex_node_outputs(m2 with { nodes = nodes }, nid, outs)
+}
+
+/// Allocates fresh output `ValueId`s for [nid] with [facts], returning `(m, new_out_vids)`.
+local alloc_node_outputs(m: ZirModule, nid: NodeId, facts: [EdgeFact]) -> (ZirModule, [ValueId]) {
+  nd = get_node_at(m, nid);
+  base_out_idx = node_outs(m, nid).len;
+  st = loop i {
+    initial .vs = m.values;
+    initial .efs = m.edge_facts;
+    initial .new_outs: [ValueId] = [];
+    while i < facts.len;
+    f = facts[i] else #outOfBounds -> edge_fact_unknown();
+    nv = vs.len;
+    vs' = vs.push(ValueDef(region: nd.region, origin: #nodeOutput(nid, base_out_idx + i), name: #none));
+    efs' = efs.push(f);
+    new_outs' = new_outs.push(nv);
+  };
+  (m with { values = st.vs, edge_facts = st.efs }, st.new_outs)
+}
+
+/// Flattens all `ConsumerAccSlot`s across [consumers] into parallel arrays for hoisting.
+local flatten_consumer_slots(consumers: [CountedStreamConsumer]) -> {
+  inits: [ValueId],
+  facts: [EdgeFact],
+  caller_outs: [ValueId],
+} {
+  loop i {
+    initial .inits: [ValueId] = [];
+    initial .facts: [EdgeFact] = [];
+    initial .caller_outs: [ValueId] = [];
+    while i < consumers.len;
+    c = consumers[i] else #outOfBounds -> default_consumer();
+    inner = loop j {
+      initial .ii = inits;
+      initial .ff = facts;
+      initial .co = caller_outs;
+      while j < c.acc_slots.len;
+      sl = c.acc_slots[j] else #outOfBounds -> default_acc_slot();
+      ii' = ii.push(sl.init_val);
+      ff' = ff.push(sl.fact);
+      co' = co.push(sl.caller_out);
+    };
+    inits' = inner.ii;
+    facts' = inner.ff;
+    caller_outs' = inner.co;
+  }
+}
+
+/// Clones one consumer's step body into [target_rid] with `elem_vals -> elem_v`, `inv_params -> inv_inits`,
+/// and each `acc_slot.body_param -> hoisted_params[base + j]`, returning `(updated_module, next_acc_vids)`.
+local splice_consumer_step(
+  m: ZirModule,
+  c: CountedStreamConsumer,
+  target_rid: RegionId,
+  elem_v: ValueId,
+  hoisted_params: [ValueId],
+  base_slot: int,
+) -> (ZirModule, [ValueId]) {
+  vm0 = loop i {
+    initial .vm: int ->? ValueId = Map();
+    while i < c.elem_vals.len;
+    vm' = vm.set(get_int(c.elem_vals, i, NO_IDX), elem_v);
+  }.vm;
+  vm1 = loop i {
+    initial .vm = vm0;
+    while i < c.inv_params.len;
+    vm' = vm.set(get_int(c.inv_params, i, NO_IDX), get_int(c.inv_inits, i, NO_IDX));
+  }.vm;
+  vm2 = loop i {
+    initial .vm = vm1;
+    while i < c.acc_slots.len;
+    sl = c.acc_slots[i] else #outOfBounds -> default_acc_slot();
+    vm' = vm.set(sl.body_param, get_int(hoisted_params, base_slot + i, NO_IDX));
+  }.vm;
+  (m1, vm3, _) = clone_region_nodes_into(m, c.cons_body, target_rid, vm2, c.skip_nodes);
+  nexts = loop i {
+    initial .out: [ValueId] = [];
+    while i < c.acc_slots.len;
+    sl = c.acc_slots[i] else #outOfBounds -> default_acc_slot();
+    nv = vm3.get(sl.body_next) else #notFound -> sl.body_next;
+    out' = out.push(nv);
+  }.out;
+  (m1, nexts)
+}
+
+/// Splices all consumer step bodies into an unfiltered producer `#theta` body, returning
+/// `(m, all_next_acc_vids)`.
+local splice_unfiltered_consumers(
+  m: ZirModule,
+  prod: ArrayPushProducer,
+  consumers: [CountedStreamConsumer],
+  theta_acc_params: [ValueId],
+) -> (ZirModule, [ValueId]) {
+  st = loop i {
+    initial .cm = m;
+    initial .all_next: [ValueId] = [];
+    initial .offset = 0;
+    while i < consumers.len;
+    c = consumers[i] else #outOfBounds -> default_consumer();
+    (m1, nxt) = splice_consumer_step(cm, c, prod.prod_body, prod.push_elem, theta_acc_params, offset);
+    cm' = m1;
+    all_next' = loop j {
+      initial .a = all_next;
+      while j < nxt.len;
+      a' = a.push(get_int(nxt, j, NO_IDX));
+    }.a;
+    offset' = offset + c.acc_slots.len;
+  };
+  m2 = remove_nodes_from_region(st.cm, prod.prod_body, [prod.push_node]);
+  (m2, st.all_next)
+}
+
+/// Splices all consumer step bodies into a filtered producer's `filter_gamma` (`filter_true_br` computes
+/// consumer updates; `filter_false_br` passes accumulators through unchanged), dropping the old array push
+/// from `filter_gamma`.
+local splice_filtered_consumers(
+  m: ZirModule,
+  prod: ArrayPushProducer,
+  consumers: [CountedStreamConsumer],
+  theta_acc_params: [ValueId],
+  slot_facts: [EdgeFact],
+) -> (ZirModule, [ValueId]) {
+  // Forward each hoisted accumulator param into filter_gamma; drop old array output slot 0.
+  old_gins = node_ins(m, prod.filter_gamma);
+  new_gins = loop i {
+    initial .ins = old_gins;
+    while i < theta_acc_params.len;
+    ins' = ins.push(get_int(theta_acc_params, i, NO_IDX));
+  }.ins;
+  // Add matching params on false branch (pass-through) and true branch (consumer update).
+  f_st = loop i {
+    initial .cm = m;
+    initial .f_params: [ValueId] = [];
+    while i < slot_facts.len;
+    f = slot_facts[i] else #outOfBounds -> edge_fact_unknown();
+    (m1, fp) = append_region_param(cm, prod.filter_false_br, f);
+    cm' = m1;
+    f_params' = f_params.push(fp);
+  };
+  t_st = loop i {
+    initial .cm = f_st.cm;
+    initial .t_params: [ValueId] = [];
+    while i < slot_facts.len;
+    f = slot_facts[i] else #outOfBounds -> edge_fact_unknown();
+    (m1, tp) = append_region_param(cm, prod.filter_true_br, f);
+    cm' = m1;
+    t_params' = t_params.push(tp);
+  };
+  // Splice consumers into filter_true_br using t_params.
+  sp = loop i {
+    initial .cm = t_st.cm;
+    initial .t_next: [ValueId] = [];
+    initial .offset = 0;
+    while i < consumers.len;
+    c = consumers[i] else #outOfBounds -> default_consumer();
+    (m1, nxt) = splice_consumer_step(cm, c, prod.filter_true_br, prod.push_elem, t_st.t_params, offset);
+    cm' = m1;
+    t_next' = loop j {
+      initial .a = t_next;
+      while j < nxt.len;
+      a' = a.push(get_int(nxt, j, NO_IDX));
+    }.a;
+    offset' = offset + c.acc_slots.len;
+  };
+  m_clean = remove_nodes_from_region(sp.cm, prod.filter_true_br, [prod.push_node]);
+  // Set false_br.results = f_params and true_br.results = t_next (replacing old array output).
+  fr = get_region_at(m_clean, prod.filter_false_br);
+  tr = get_region_at(m_clean, prod.filter_true_br);
+  regs1 = m_clean.regions.set(prod.filter_false_br, fr with { results = f_st.f_params })
+    else #outOfBounds -> m_clean.regions;
+  regs2 = regs1.set(prod.filter_true_br, tr with { results = sp.t_next }) else #outOfBounds -> regs1;
+  m2 = m_clean with { regions = regs2 };
+  (m3, new_gouts) = alloc_node_outputs(m2, prod.filter_gamma, slot_facts);
+  m4 = set_node_io(m3, prod.filter_gamma, new_gins, new_gouts);
+  m5 = topo_reorder_region(m4, prod.filter_true_br);
+  (topo_reorder_region(m5, prod.filter_false_br), new_gouts)
+}
+
+/// Rewires an outer empty-guard `#gamma` node when hoisting consumer accumulators into [prod].
+local rewrite_guard_gamma_outputs(
+  m: ZirModule,
+  prod: ArrayPushProducer,
+  inits: [ValueId],
+  facts: [EdgeFact],
+  new_t_acc_outs: [ValueId],
+) -> (ZirModule, [ValueId]) {
+  if prod.has_guard {
+    g = prod.guard;
+    (mg1, new_g_outs) = alloc_node_outputs(m, g.gamma_nid, facts);
+    old_g_outs = node_outs(mg1, g.gamma_nid);
+    kept_g_outs = loop i {
+      initial .a = drop_at(old_g_outs, g.gamma_out_slot);
+      while i < new_g_outs.len;
+      a' = a.push(get_int(new_g_outs, i, NO_IDX));
+    }.a;
+    bz = get_region_at(mg1, g.br_zero);
+    br = get_region_at(mg1, g.br_run);
+    bz_res = loop i {
+      initial .a = drop_at(bz.results, g.gamma_out_slot);
+      while i < inits.len;
+      a' = a.push(get_int(inits, i, NO_IDX));
+    }.a;
+    br_res = loop i {
+      initial .a = drop_at(br.results, g.gamma_out_slot);
+      while i < new_t_acc_outs.len;
+      a' = a.push(get_int(new_t_acc_outs, i, NO_IDX));
+    }.a;
+    regs_g1 = mg1.regions.set(g.br_zero, bz with { results = bz_res }) else #outOfBounds -> mg1.regions;
+    regs_g2 = regs_g1.set(g.br_run, br with { results = br_res }) else #outOfBounds -> regs_g1;
+    mg2 = set_node_io(mg1 with { regions = regs_g2 }, g.gamma_nid, node_ins(mg1, g.gamma_nid), kept_g_outs);
+    (mg2, new_g_outs)
+  } else { (m, new_t_acc_outs) }
+}
+
+/// Rewrites [prod] to hoist every accumulator slot from [consumers] directly into `prod.prod_theta`,
+/// eliminates `ArrayPush`/`ArrayMake` and all consumer loops, and rewires all consumer outputs.
+rewrite_producer_with_consumers(
+  m: ZirModule,
+  root: RegionId,
+  prod: ArrayPushProducer,
+  consumers: [CountedStreamConsumer],
+) -> (ZirModule, bool) {
+  flat = flatten_consumer_slots(consumers);
+  if flat.inits.len == 0 { (m, false) } else {
+    // 1. Add hoisted accumulator params to prod_body.
+    p_st = loop i {
+      initial .cm = m;
+      initial .t_params: [ValueId] = [];
+      while i < flat.facts.len;
+      f = flat.facts[i] else #outOfBounds -> edge_fact_unknown();
+      (m1, pv) = append_region_param(cm, prod.prod_body, f);
+      cm' = m1;
+      t_params' = t_params.push(pv);
+    };
+    // 2. Splice consumer step bodies into prod_body (or filter_gamma branches when filtered).
+    (m2, next_accs) = if prod.is_filtered {
+      splice_filtered_consumers(p_st.cm, prod, consumers, p_st.t_params, flat.facts)
+    } else { splice_unfiltered_consumers(p_st.cm, prod, consumers, p_st.t_params) };
+    // 3. Update prod_theta: drop old theta_arr_slot, append consumer inits & outputs.
+    old_t_ins = node_ins(m2, prod.prod_theta);
+    old_t_outs = node_outs(m2, prod.prod_theta);
+    (m3, new_t_acc_outs) = alloc_node_outputs(m2, prod.prod_theta, flat.facts);
+    new_t_ins = loop i {
+      initial .a = drop_at(old_t_ins, prod.theta_arr_slot);
+      while i < flat.inits.len;
+      a' = a.push(get_int(flat.inits, i, NO_IDX));
+    }.a;
+    new_t_outs = loop i {
+      initial .a = drop_at(old_t_outs, prod.theta_arr_slot);
+      while i < new_t_acc_outs.len;
+      a' = a.push(get_int(new_t_acc_outs, i, NO_IDX));
+    }.a;
+    pb = get_region_at(m3, prod.prod_body);
+    pb_params2 = drop_at(pb.params, prod.theta_arr_slot);
+    pb_res2 = loop i {
+      initial .a = drop_at(pb.results, prod.theta_arr_slot + THETA_RESULT_OFFSET);
+      while i < next_accs.len;
+      a' = a.push(get_int(next_accs, i, NO_IDX));
+    }.a;
+    regs_pb = m3.regions.set(prod.prod_body, pb with { params = pb_params2, results = pb_res2 })
+      else #outOfBounds -> m3.regions;
+    m4 = reindex_region_params(m3 with { regions = regs_pb }, prod.prod_body);
+    m5 = set_node_io(m4, prod.prod_theta, new_t_ins, new_t_outs);
+    m6 = topo_reorder_region(m5, prod.prod_body);
+    // 4. If producer has an outer guard #gamma, update br_zero/br_run results and gamma outputs.
+    (m7, final_acc_outs) = rewrite_guard_gamma_outputs(m6, prod, flat.inits, flat.facts, new_t_acc_outs);
+    // 5. Rewire every consumer's caller output to final_acc_outs and remove consumer outer nodes.
+    subst = loop i {
+      initial .s: int ->? ValueId = Map();
+      while i < flat.caller_outs.len;
+      s' = s.set(get_int(flat.caller_outs, i, NO_IDX), get_int(final_acc_outs, i, NO_IDX));
+    }.s;
+    m8 = rewrite_value_in_regions(m7, collect_subtree_regions(m7, root), subst);
+    drop_nids = loop i {
+      initial .dn: [NodeId] = [];
+      while i < consumers.len;
+      c = consumers[i] else #outOfBounds -> default_consumer();
+      dn' = dn.push(c.outer_node);
+    }.dn;
+    m9 = remove_nodes_from_region(m8, prod.region, drop_nids);
+    (topo_reorder_region(m9, prod.region), true)
+  }
+}

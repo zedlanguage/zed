@@ -1,0 +1,318 @@
+//! Iterative `ZirModule` region-tree deep cloner and direct-call inliner with fresh
+//! `RegionId`/`NodeId`/`ValueId` remapping (`zed/selfhost/opt/cross_fn_fuse_ir/clone.zed`, `PortCaps = []`).
+//!
+//! Mirrors `crates/zed-opt/src/cross_fn_fuse/clone.rs`.
+
+import opt.cross_fn_fuse_ir.ir_util.{
+  append_value_pool,
+  collect_subtree_regions,
+  get_node_at,
+  get_region_at,
+  get_value_at,
+  node_ins,
+  node_outs,
+  region_pool_list,
+  remove_nodes_from_region,
+  rewrite_value_in_regions,
+  topo_reorder_region,
+};
+
+import opt.cross_fn_fuse_ir.types.{NO_IDX, default_func_def};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{Node, Region, RegionKind, ValueDef, ZirModule, zir_edge_fact, zir_else_arms, zir_node_span};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, id_span_new};
+
+/// Pending child-region copy job on the iterative clone worklist.
+local struct CloneJob { src_rid: RegionId, dst_rid: RegionId }
+
+/// Looks up [v] in [vmap], returning [v] itself when it is an outer captured value.
+local map_val(vmap: int ->? ValueId, v: ValueId) -> ValueId {
+  mapped = vmap.get(v) else #notFound -> NO_IDX;
+  if mapped >= 0 then mapped else v
+}
+
+/// Maps every `ValueId` in [vs] through [vmap].
+local map_vals(vmap: int ->? ValueId, vs: [ValueId]) -> [ValueId] = loop i {
+  initial .out: [ValueId] = [];
+  while i < vs.len;
+  out' = out.push(map_val(vmap, get_int(vs, i, NO_IDX)));
+}.out;
+
+/// Allocates a fresh empty child region matching [src_rid]'s `kind` and `params`, binding each
+/// `src_param -> fresh_param` in [vmap].
+local alloc_cloned_region(m: ZirModule, src_rid: RegionId, vmap: int ->? ValueId) -> (
+  ZirModule,
+  RegionId,
+  int ->? ValueId,
+) {
+  src_r = get_region_at(m, src_rid);
+  new_rid = m.regions.len;
+  st = loop i {
+    initial .vals = m.values;
+    initial .efs = m.edge_facts;
+    initial .p_ids: [ValueId] = [];
+    initial .vm = vmap;
+    while i < src_r.params.len;
+    sp = get_int(src_r.params, i, NO_IDX);
+    sdef = get_value_at(m, sp);
+    sfact = match zir_edge_fact(m, sp) { #none -> edge_fact_unknown(), #some(f) -> f };
+    new_vid = vals.len;
+    vals' = vals.push(ValueDef(region: new_rid, origin: #regionParam(new_rid, i), name: sdef.name));
+    efs' = efs.push(sfact);
+    p_ids' = p_ids.push(new_vid);
+    vm' = vm.set(sp, new_vid);
+  };
+  new_r = Region(kind: src_r.kind, params: st.p_ids, nodes: [], results: []);
+  m2 = m with { regions = m.regions.push(new_r), values = st.vals, edge_facts = st.efs };
+  (m2, new_rid, st.vm)
+}
+
+/// Appends [rids] onto `m.region_pool` and returns `(updated_module, IdSpan)`.
+local append_region_pool(m: ZirModule, rids: [RegionId]) -> (ZirModule, IdSpan) {
+  start = m.region_pool.len;
+  rp = loop i {
+    initial .acc = m.region_pool;
+    while i < rids.len;
+    acc' = acc.push(get_int(rids, i, NO_IDX));
+  }.acc;
+  (m with { region_pool = rp }, id_span_new(start, rids.len))
+}
+
+/// Clones a list of branch regions, returning `(m, new_span, vmap, new_jobs)`.
+local clone_branch_list(m: ZirModule, br_span: IdSpan, vmap: int ->? ValueId, jobs: [CloneJob]) -> (
+  ZirModule,
+  IdSpan,
+  int ->? ValueId,
+  [CloneJob],
+) {
+  src_brs = region_pool_list(m, br_span);
+  st = loop i {
+    initial .cur_m = m;
+    initial .vm = vmap;
+    initial .new_brs: [RegionId] = [];
+    initial .jbs = jobs;
+    while i < src_brs.len;
+    sr = get_int(src_brs, i, NO_IDX);
+    (m1, nr, vm1) = alloc_cloned_region(cur_m, sr, vm);
+    cur_m' = m1;
+    vm' = vm1;
+    new_brs' = new_brs.push(nr);
+    jbs' = jbs.push(CloneJob(src_rid: sr, dst_rid: nr));
+  };
+  (m2, sp) = append_region_pool(st.cur_m, st.new_brs);
+  (m2, sp, st.vm, st.jbs)
+}
+
+/// Clones the structural child regions of [kind], returning `(m, new_kind, vmap, jobs)`.
+local clone_node_kind(m: ZirModule, kind: NodeKind, vmap: int ->? ValueId, jobs: [CloneJob]) -> (
+  ZirModule,
+  NodeKind,
+  int ->? ValueId,
+  [CloneJob],
+) = match kind {
+  #theta(body) -> {
+    (m1, nr, vm1) = alloc_cloned_region(m, body, vmap);
+    (m1, #theta(nr), vm1, jobs.push(CloneJob(src_rid: body, dst_rid: nr)))
+  },
+  #lambda(body, pc, rc) -> {
+    (m1, nr, vm1) = alloc_cloned_region(m, body, vmap);
+    (m1, #lambda(nr, pc, rc), vm1, jobs.push(CloneJob(src_rid: body, dst_rid: nr)))
+  },
+  #gamma(brs) -> {
+    (m1, sp, vm1, j1) = clone_branch_list(m, brs, vmap, jobs);
+    (m1, #gamma(sp), vm1, j1)
+  },
+  #parBool(op, fs, brs) -> {
+    (m1, sp, vm1, j1) = clone_branch_list(m, brs, vmap, jobs);
+    (m1, #parBool(op, fs, sp), vm1, j1)
+  },
+  #parFork(jm, fm, mask, brs) -> {
+    (m1, sp, vm1, j1) = clone_branch_list(m, brs, vmap, jobs);
+    (m1, #parFork(jm, fm, mask, sp), vm1, j1)
+  },
+  #dagSchedule(fm, chunks, sidx) -> {
+    (m1, sp, vm1, j1) = clone_branch_list(m, chunks, vmap, jobs);
+    (m1, #dagSchedule(fm, sp, sidx), vm1, j1)
+  },
+  #elseHandle(body, arms_sp, def_arm) -> {
+    (m1, nbody, vm1) = alloc_cloned_region(m, body, vmap);
+    j1 = jobs.push(CloneJob(src_rid: body, dst_rid: nbody));
+    arms: [ElseArm] = match zir_else_arms(m1, arms_sp) { #none -> [], #some(xs) -> xs };
+    st = loop i {
+      initial .cm = m1;
+      initial .vm = vm1;
+      initial .jbs = j1;
+      initial .new_arms: [ElseArm] = [];
+      while i < arms.len;
+      a = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+      (m2, nh, vm2) = alloc_cloned_region(cm, a.handler, vm);
+      cm' = m2;
+      vm' = vm2;
+      jbs' = jbs.push(CloneJob(src_rid: a.handler, dst_rid: nh));
+      new_arms' = new_arms.push(ElseArm(atom: a.atom, handler: nh));
+    };
+    astart = st.cm.else_arm_pool.len;
+    ep = loop i {
+      initial .p = st.cm.else_arm_pool;
+      while i < st.new_arms.len;
+      p' = match st.new_arms[i] { #outOfBounds -> p, arm -> p.push(arm) };
+    }.p;
+    m3 = st.cm with { else_arm_pool = ep };
+    new_sp = id_span_new(astart, st.new_arms.len);
+    match def_arm {
+      #none -> (m3, #elseHandle(nbody, new_sp, #none), st.vm, st.jbs),
+      #some(dr) -> {
+        (m4, ndr, vm4) = alloc_cloned_region(m3, dr, st.vm);
+        (m4, #elseHandle(nbody, new_sp, #some(ndr)), vm4, st.jbs.push(CloneJob(src_rid: dr, dst_rid: ndr)))
+      },
+    }
+  },
+  other -> (m, other, vmap, jobs),
+};
+
+/// Clones a single node [src_nid] into destination region [dst_rid], updating [vmap] and [jobs].
+local clone_single_node(
+  m: ZirModule,
+  src_nid: NodeId,
+  dst_rid: RegionId,
+  vmap: int ->? ValueId,
+  jobs: [CloneJob],
+) -> (ZirModule, NodeId, int ->? ValueId, [CloneJob]) {
+  src_nd = get_node_at(m, src_nid);
+  src_ins = node_ins(m, src_nid);
+  src_outs = node_outs(m, src_nid);
+  src_sp = match zir_node_span(m, src_nid) { #none -> span_synthetic(), #some(s) -> s };
+  (m1, new_kind, vm1, jobs1) = clone_node_kind(m, src_nd.kind, vmap, jobs);
+  mapped_ins = map_vals(vm1, src_ins);
+  (m2, in_sp) = append_value_pool(m1, mapped_ins);
+  new_nid = m2.nodes.len;
+  out_st = loop i {
+    initial .vals = m2.values;
+    initial .efs = m2.edge_facts;
+    initial .out_ids: [ValueId] = [];
+    initial .vm = vm1;
+    while i < src_outs.len;
+    so = get_int(src_outs, i, NO_IDX);
+    sdef = get_value_at(m2, so);
+    sfact = match zir_edge_fact(m2, so) { #none -> edge_fact_unknown(), #some(f) -> f };
+    nv = vals.len;
+    vals' = vals.push(ValueDef(region: dst_rid, origin: #nodeOutput(new_nid, i), name: sdef.name));
+    efs' = efs.push(sfact);
+    out_ids' = out_ids.push(nv);
+    vm' = vm.set(so, nv);
+  };
+  m3 = m2 with { values = out_st.vals, edge_facts = out_st.efs };
+  (m4, out_sp) = append_value_pool(m3, out_st.out_ids);
+  new_nd = Node(region: dst_rid, kind: new_kind, inputs: in_sp, outputs: out_sp);
+  dst_r = get_region_at(m4, dst_rid);
+  regs = m4.regions.set(dst_rid, dst_r with { nodes = dst_r.nodes.push(new_nid) })
+    else #outOfBounds -> m4.regions;
+  m5 = m4 with { nodes = m4.nodes.push(new_nd), node_spans = m4.node_spans.push(src_sp), regions = regs };
+  (m5, new_nid, out_st.vm, jobs1)
+}
+
+/// Deep-clones all nodes in [src_rid] (excluding [skip_nodes]) and their nested child regions into [dst_rid],
+/// returning `(updated_module, value_map, cloned_root_node_ids)`.
+clone_region_nodes_into(
+  m: ZirModule,
+  src_rid: RegionId,
+  dst_rid: RegionId,
+  vmap0: int ->? ValueId,
+  skip_nodes: [NodeId],
+) -> (ZirModule, int ->? ValueId, [NodeId]) {
+  src_r = get_region_at(m, src_rid);
+  root_st = loop i {
+    initial .cm = m;
+    initial .vm = vmap0;
+    initial .jobs: [CloneJob] = [];
+    initial .new_nids: [NodeId] = [];
+    while i < src_r.nodes.len;
+    snid = get_int(src_r.nodes, i, NO_IDX);
+    if !contains_int(skip_nodes, snid) {
+      (m1, nnid, vm1, j1) = clone_single_node(cm, snid, dst_rid, vm, jobs);
+      cm' = m1;
+      vm' = vm1;
+      jobs' = j1;
+      new_nids' = new_nids.push(nnid);
+    };
+  };
+  fin = loop {
+    initial .cm = root_st.cm;
+    initial .vm = root_st.vm;
+    initial .jobs = root_st.jobs;
+    while jobs.len > 0;
+    job = jobs[jobs.len - 1] else #outOfBounds -> CloneJob(src_rid: NO_IDX, dst_rid: NO_IDX);
+    rest = jobs.slice(0, jobs.len - 1);
+    sr = get_region_at(cm, job.src_rid);
+    sub = loop i {
+      initial .m2 = cm;
+      initial .v2 = vm;
+      initial .j2 = rest;
+      while i < sr.nodes.len;
+      (m3, _, v3, j3) = clone_single_node(m2, get_int(sr.nodes, i, NO_IDX), job.dst_rid, v2, j2);
+      m2' = m3;
+      v2' = v3;
+      j2' = j3;
+    };
+    mapped_res = map_vals(sub.v2, sr.results);
+    dr = get_region_at(sub.m2, job.dst_rid);
+    regs = sub.m2.regions.set(job.dst_rid, dr with { results = mapped_res })
+      else #outOfBounds -> sub.m2.regions;
+    cm' = sub.m2 with { regions = regs };
+    vm' = sub.v2;
+    jobs' = sub.j2;
+  };
+  (fin.cm, fin.vm, root_st.new_nids)
+}
+
+/// Inlines direct call node [call_nid] inside [caller_rid] (belonging to function root [caller_root]) by
+/// deep-cloning the callee body, rewiring call outputs to cloned results, removing [call_nid], and re-sorting
+/// [caller_rid] topologically.
+inline_direct_call(m: ZirModule, caller_root: RegionId, caller_rid: RegionId, call_nid: NodeId) -> (
+  ZirModule,
+  bool,
+) {
+  nd = get_node_at(m, call_nid);
+  match nd.kind {
+    #apply(#direct(callee_fid)) -> {
+      fdef = m.funcs[callee_fid] else #outOfBounds -> default_func_def();
+      callee_r = get_region_at(m, fdef.body);
+      c_ins = node_ins(m, call_nid);
+      c_outs = node_outs(m, call_nid);
+      if fdef.body < 0 || c_ins.len != callee_r.params.len || c_outs.len != callee_r.results.len {
+        (m, false)
+      } else {
+        vmap0 = loop i {
+          initial .vm: int ->? ValueId = Map();
+          while i < callee_r.params.len;
+          vm' = vm.set(get_int(callee_r.params, i, NO_IDX), get_int(c_ins, i, NO_IDX));
+        }.vm;
+        empty_skip: [NodeId] = [];
+        (m1, vmap1, _) = clone_region_nodes_into(m, fdef.body, caller_rid, vmap0, empty_skip);
+        subst = loop i {
+          initial .s: int ->? ValueId = Map();
+          while i < c_outs.len;
+          co = get_int(c_outs, i, NO_IDX);
+          cr = map_val(vmap1, get_int(callee_r.results, i, NO_IDX));
+          s' = s.set(co, cr);
+        }.s;
+        all_regs = collect_subtree_regions(m1, caller_root);
+        m2 = rewrite_value_in_regions(m1, all_regs, subst);
+        m3 = remove_nodes_from_region(m2, caller_rid, [call_nid]);
+        (topo_reorder_region(m3, caller_rid), true)
+      }
+    },
+    _ -> (m, false),
+  }
+}

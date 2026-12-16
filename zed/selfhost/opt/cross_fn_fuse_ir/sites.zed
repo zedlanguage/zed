@@ -1,0 +1,384 @@
+//! Inter-procedural vertical chain and horizontal multi-consumer fusion cluster discovery with fail-closed
+//! escape, `@cryptosafe`, recursion, and growth-budget guards (`zed/selfhost/opt/cross_fn_fuse_ir/sites.zed`,
+//! `PortCaps = []`).
+//!
+//! Mirrors `crates/zed-opt/src/cross_fn_fuse/sites.rs`.
+
+import opt.cross_fn_fuse.{
+  CollectionRole,
+  CrossFnFuseConfig,
+  CrossFnFuseStats,
+  role_is_consumer,
+  role_is_producer,
+};
+
+import opt.cross_fn_fuse_ir.analyze.{get_bool};
+
+import opt.cross_fn_fuse_ir.ir_util.{
+  collect_subtree_regions,
+  compute_subtree_uses,
+  get_node_at,
+  get_region_at,
+  node_ins,
+  node_outs,
+  use_count_of,
+};
+
+import opt.cross_fn_fuse_ir.types.{
+  FuncAnalysis,
+  FusionCluster,
+  MIN_HORIZONTAL_CONSUMERS,
+  NO_IDX,
+  default_func_def,
+};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Checks whether direct callee [callee_fid] is eligible for fusion inside [caller_fid], updating skip
+/// counters on [stats] when rejected. Returns `(callee_node_cost, updated_stats)` where
+/// `callee_node_cost == NO_IDX` indicates rejection.
+local check_callee_for_site(
+  caller_fid: FuncId,
+  callee_fid: FuncId,
+  fa: FuncAnalysis,
+  cfg: CrossFnFuseConfig,
+  want_producer: bool,
+  stats: CrossFnFuseStats,
+) -> (int, CrossFnFuseStats) {
+  if callee_fid < 0 || callee_fid >= fa.roles.len || callee_fid == caller_fid {
+    (NO_IDX, stats)
+  } else if get_bool(fa.cryptosafe, callee_fid, false) {
+    (NO_IDX, stats with { skipped_cryptosafe = stats.skipped_cryptosafe + 1 })
+  } else if get_bool(fa.recursive, callee_fid, false) {
+    (NO_IDX, stats with { skipped_recursive = stats.skipped_recursive + 1 })
+  } else if get_bool(fa.special_callee, callee_fid, false) || !get_bool(fa.pure_body, callee_fid, false) {
+    (NO_IDX, stats with { skipped_impure_or_special = stats.skipped_impure_or_special + 1 })
+  } else {
+    nc = get_int(fa.node_counts, callee_fid, 0);
+    if nc > cfg.max_callee_nodes || !get_bool(fa.pure_clonable, callee_fid, false) {
+      (NO_IDX, stats with { skipped_budget = stats.skipped_budget + 1 })
+    } else {
+      role = fa.roles[callee_fid] else #outOfBounds -> #none;
+      ok = if want_producer then role_is_producer(role) else role_is_consumer(role);
+      if ok then (nc, stats) else (NO_IDX, stats)
+    }
+  }
+}
+
+/// Counts direct producer calls inside a `@cryptosafe` caller for `skipped_cryptosafe` accounting.
+local count_cryptosafe_caller_skips(
+  m: ZirModule,
+  caller_fid: FuncId,
+  fa: FuncAnalysis,
+  stats: CrossFnFuseStats,
+) -> CrossFnFuseStats {
+  fdef = m.funcs[caller_fid] else #outOfBounds -> default_func_def();
+  regs = collect_subtree_regions(m, fdef.body);
+  loop i {
+    initial .st = stats;
+    while i < regs.len;
+    r = get_region_at(m, get_int(regs, i, NO_IDX));
+    st' = loop j {
+      initial .s2 = st;
+      while j < r.nodes.len;
+      nd = get_node_at(m, get_int(r.nodes, j, NO_IDX));
+      s2' = match nd.kind {
+        #apply(#direct(fid)) -> {
+          role = fa.roles[fid] else #outOfBounds -> #none;
+          if role_is_producer(role) { s2 with { skipped_cryptosafe = s2.skipped_cryptosafe + 1 } } else { s2 }
+        },
+        _ -> s2,
+      };
+    }.s2;
+  }.st
+}
+
+/// Finds all consumer `#apply` nodes in region [rid] exclusively consuming intermediate [mid]. Returns
+/// `(consumer_nids, consumer_fids, total_consumer_cost, escaped, stats)`.
+local find_exclusive_mid_consumers(
+  m: ZirModule,
+  caller_fid: FuncId,
+  rid: RegionId,
+  mid: ValueId,
+  uses: int ->? int,
+  claimed: [NodeId],
+  fa: FuncAnalysis,
+  cfg: CrossFnFuseConfig,
+  stats: CrossFnFuseStats,
+) -> { cnids: [NodeId], cfids: [FuncId], cost: int, ok: bool, stats: CrossFnFuseStats } {
+  total_uses = use_count_of(uses, mid);
+  r = get_region_at(m, rid);
+  if total_uses <= 0 { { cnids: [], cfids: [], cost: 0, ok: false, stats: } } else {
+    scan = loop i {
+      initial .cnids: [NodeId] = [];
+      initial .cfids: [FuncId] = [];
+      initial .cost = 0;
+      initial .matched_uses = 0;
+      initial .st = stats;
+      initial .had_reject = false;
+      while i < r.nodes.len;
+      nid = get_int(r.nodes, i, NO_IDX);
+      ins = node_ins(m, nid);
+      occ = loop k {
+        initial .c = 0;
+        initial .slot = NO_IDX;
+        while k < ins.len;
+        if get_int(ins, k, NO_IDX) == mid {
+          c' = c + 1;
+          slot' = k;
+        };
+      };
+      if occ.c == 1 && !contains_int(claimed, nid) {
+        nd = get_node_at(m, nid);
+        cfid = match nd.kind { #apply(#direct(c)) -> c, _ -> NO_IDX };
+        if cfid >= 0 {
+          (ccost, st1) = check_callee_for_site(caller_fid, cfid, fa, cfg, false, st);
+          empty_cp: [int] = [];
+          cparams = fa.consumed_params[cfid] else #outOfBounds -> empty_cp;
+          if ccost >= 0 && contains_int(cparams, occ.slot) {
+            cnids' = cnids.push(nid);
+            cfids' = cfids.push(cfid);
+            cost' = cost + ccost;
+            matched_uses' = matched_uses + 1;
+            st' = st1;
+          } else {
+            had_reject' = true;
+            st' = st1;
+          };
+        };
+      };
+    };
+    if scan.matched_uses != total_uses || scan.cnids.len == 0 {
+      st2 = if !scan.had_reject { scan.st with { skipped_escaping = scan.st.skipped_escaping + 1 } } else {
+        scan.st
+      };
+      { cnids: [], cfids: [], cost: 0, ok: false, stats: st2 }
+    } else if scan.cnids.len >= MIN_HORIZONTAL_CONSUMERS && !cfg.enable_horizontal {
+      { cnids: [], cfids: [], cost: 0, ok: false, stats: scan.st }
+    } else { { cnids: scan.cnids, cfids: scan.cfids, cost: scan.cost, ok: true, stats: scan.st } }
+  }
+}
+
+/// Expands a candidate cluster starting from producer call [prod_nid] (output [mid]) along vertical
+/// transformer chains (`f3(f2(f1(xs)))`) and horizontal multi-consumer fan-outs.
+local expand_cluster_from(
+  m: ZirModule,
+  caller_fid: FuncId,
+  rid: RegionId,
+  prod_nid: NodeId,
+  prod_cost: int,
+  mid0: ValueId,
+  uses: int ->? int,
+  claimed: [NodeId],
+  fa: FuncAnalysis,
+  cfg: CrossFnFuseConfig,
+  stats: CrossFnFuseStats,
+) -> (#none | #some(FusionCluster), CrossFnFuseStats) {
+  res = loop {
+    initial .wl_mids: [ValueId] = [mid0];
+    initial .call_nodes: [NodeId] = [prod_nid];
+    initial .growth = prod_cost;
+    initial .has_horiz = false;
+    initial .st = stats;
+    initial .valid = true;
+    while wl_mids.len > 0 && valid;
+    mid = get_int(wl_mids, wl_mids.len - 1, NO_IDX);
+    rest = wl_mids.slice(0, wl_mids.len - 1);
+    found = find_exclusive_mid_consumers(m, caller_fid, rid, mid, uses, claimed, fa, cfg, st);
+    if !found.ok {
+      // Initial producer must have at least one exclusive consumer; downstream transformer outputs that are
+      // returned or used directly terminate the chain cleanly.
+      if call_nodes.len == 1 {
+        valid' = false;
+        st' = found.stats;
+      } else {
+        wl_mids' = rest;
+      };
+    } else {
+      horiz2 = has_horiz || found.cnids.len >= MIN_HORIZONTAL_CONSUMERS;
+      step = loop k {
+        initial .cns = call_nodes;
+        initial .w2 = rest;
+        while k < found.cnids.len;
+        cn = get_int(found.cnids, k, NO_IDX);
+        cf = get_int(found.cfids, k, NO_IDX);
+        cns2 = if contains_int(cns, cn) then cns else cns.push(cn);
+        role = fa.roles[cf] else #outOfBounds -> #none;
+        outs = node_outs(m, cn);
+        w3 = if role_is_producer(role) && outs.len == 1 { w2.push(get_int(outs, 0, NO_IDX)) } else { w2 };
+        cns' = cns2;
+        w2' = w3;
+      };
+      call_nodes' = step.cns;
+      wl_mids' = step.w2;
+      growth' = growth + found.cost;
+      has_horiz' = horiz2;
+      st' = found.stats;
+    };
+  };
+  if !res.valid || res.call_nodes.len < MIN_HORIZONTAL_CONSUMERS { (#none, res.st) } else {
+    (
+      #some(
+        FusionCluster(
+          region: rid,
+          call_nodes: res.call_nodes,
+          estimated_growth: res.growth,
+          has_horizontal: res.has_horiz,
+        ),
+      ),
+      res.st,
+    )
+  }
+}
+
+/// Sorts [nids] by their appearance position inside [region_nodes] (`O(k^2)` for small cluster size `k`).
+local sort_cluster_nodes_by_pos(nids: [NodeId], region_nodes: [NodeId]) -> [NodeId] {
+  pos_of = loop i {
+    initial .mp: int ->? int = Map();
+    while i < region_nodes.len;
+    mp' = mp.set(get_int(region_nodes, i, NO_IDX), i);
+  }.mp;
+  loop i {
+    initial .arr = nids;
+    while i < arr.len;
+    arr' = loop j {
+      initial .a = arr;
+      while j + 1 < a.len;
+      x = get_int(a, j, NO_IDX);
+      y = get_int(a, j + 1, NO_IDX);
+      px = pos_of.get(x) else #notFound -> region_nodes.len;
+      py = pos_of.get(y) else #notFound -> region_nodes.len;
+      a' = if px > py {
+        a1 = a.set(j, y) else #outOfBounds -> a;
+        a1.set(j + 1, x) else #outOfBounds -> a1
+      } else { a };
+    }.a;
+  }.arr
+}
+
+/// Discovers all non-overlapping fusion clusters inside region [rid] of [caller_fid].
+local find_region_clusters(
+  m: ZirModule,
+  caller_fid: FuncId,
+  rid: RegionId,
+  uses: int ->? int,
+  fa: FuncAnalysis,
+  cfg: CrossFnFuseConfig,
+  module_growth: int,
+  module_budget: int,
+  caller_growth0: int,
+  stats0: CrossFnFuseStats,
+  out0: [FusionCluster],
+) -> { clusters: [FusionCluster], caller_growth: int, stats: CrossFnFuseStats } {
+  r = get_region_at(m, rid);
+  st = loop i {
+    initial .claimed: [NodeId] = [];
+    initial .cg = caller_growth0;
+    initial .stats = stats0;
+    initial .out = out0;
+    while i < r.nodes.len;
+    nid = get_int(r.nodes, i, NO_IDX);
+    if !contains_int(claimed, nid) {
+      nd = get_node_at(m, nid);
+      prod_fid = match nd.kind { #apply(#direct(pf)) -> pf, _ -> NO_IDX };
+      if prod_fid >= 0 {
+        (pcost, st1) = check_callee_for_site(caller_fid, prod_fid, fa, cfg, true, stats);
+        outs = node_outs(m, nid);
+        if pcost >= 0 && outs.len == 1 {
+          mid = get_int(outs, 0, NO_IDX);
+          (opt_cl, st2) = expand_cluster_from(
+            m,
+            caller_fid,
+            rid,
+            nid,
+            pcost,
+            mid,
+            uses,
+            claimed,
+            fa,
+            cfg,
+            st1,
+          );
+          match opt_cl {
+            #none -> {
+              stats' = st2;
+            },
+            #some(cl) -> if cg + cl.estimated_growth > cfg.max_caller_growth
+              || module_growth + cg + cl.estimated_growth > module_budget {
+              stats' = st2 with { skipped_budget = st2.skipped_budget + 1 };
+            } else {
+              ordered = sort_cluster_nodes_by_pos(cl.call_nodes, r.nodes);
+              cl2 = cl with { call_nodes = ordered };
+              claimed2 = loop k {
+                initial .c = claimed;
+                while k < ordered.len;
+                c' = c.push(get_int(ordered, k, NO_IDX));
+              }.c;
+              claimed' = claimed2;
+              cg' = cg + cl2.estimated_growth;
+              out' = out.push(cl2);
+              stats' = st2;
+            },
+          };
+        } else {
+          stats' = st1;
+        };
+      };
+    };
+  };
+  { clusters: st.out, caller_growth: st.cg, stats: st.stats }
+}
+
+/// Finds all eligible producer-consumer fusion clusters across [caller_fid]'s region tree.
+find_caller_fusion_clusters(
+  m: ZirModule,
+  caller_fid: FuncId,
+  fa: FuncAnalysis,
+  cfg: CrossFnFuseConfig,
+  module_growth: int,
+  module_budget: int,
+  stats: CrossFnFuseStats,
+) -> ([FusionCluster], CrossFnFuseStats) {
+  if caller_fid < 0
+    || caller_fid >= m.funcs.len
+    || get_bool(fa.recursive, caller_fid, true)
+    || get_bool(fa.special_caller, caller_fid, true) { ([], stats) } else if get_bool(
+    fa.cryptosafe,
+    caller_fid,
+    false,
+  ) { ([], count_cryptosafe_caller_skips(m, caller_fid, fa, stats)) } else {
+    fdef = m.funcs[caller_fid] else #outOfBounds -> default_func_def();
+    regs = collect_subtree_regions(m, fdef.body);
+    uses = compute_subtree_uses(m, regs);
+    res = loop i {
+      initial .clusters: [FusionCluster] = [];
+      initial .cg = 0;
+      initial .st = stats;
+      while i < regs.len;
+      rid = get_int(regs, i, NO_IDX);
+      if !get_bool(fa.cryptosafe_regions, rid, false) {
+        step = find_region_clusters(
+          m,
+          caller_fid,
+          rid,
+          uses,
+          fa,
+          cfg,
+          module_growth,
+          module_budget,
+          cg,
+          st,
+          clusters,
+        );
+        clusters' = step.clusters;
+        cg' = step.caller_growth;
+        st' = step.stats;
+      };
+    };
+    (res.clusters, res.st)
+  }
+}

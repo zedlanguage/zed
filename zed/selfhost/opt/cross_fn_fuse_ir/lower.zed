@@ -1,0 +1,142 @@
+//! Top-level pure-Zed ZIR-level cross-function producer-consumer fusion driver
+//! (`fuse_cross_function_collections_ir`) with atomic zero-bloat rollback, reachability compaction, and
+//! `validate_module` certification (`zed/selfhost/opt/cross_fn_fuse_ir/lower.zed`, `PortCaps = []`).
+//!
+//! Mirrors `crates/zed-opt/src/cross_fn_fuse/{mod,lower}.rs`.
+
+import opt.cross_fn_fuse.{CrossFnFuseConfig, CrossFnFuseStats};
+
+import opt.cross_fn_fuse_ir.analyze.{analyze_module_funcs};
+
+import opt.cross_fn_fuse_ir.clone.{inline_direct_call};
+
+import opt.cross_fn_fuse_ir.hoist.{hoist_stream_producers_in_tree};
+
+import opt.cross_fn_fuse_ir.sites.{find_caller_fusion_clusters};
+
+import opt.cross_fn_fuse_ir.types.{
+  FusionCluster,
+  NO_IDX,
+  default_func_def,
+  effective_module_budget,
+  ir_empty_stats,
+};
+
+import opt.laws.compact.{compact_module};
+
+import opt.laws.index_batch.{batch_new};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{RegionId};
+
+import zir.validate.{validate_module};
+
+/// Attempts to inline and fuse one [cluster] inside [caller_root], compacting dead/inlined nodes, validating
+/// with `zir.validate.validate_module`, and rolling back atomically on any miss or validation failure.
+/// Returns `(uncompacted_or_orig, compacted_or_orig, stats, growth_delta, did_fuse)`.
+local try_commit_cluster(
+  m: ZirModule,
+  caller_root: RegionId,
+  cluster: FusionCluster,
+  cfg: CrossFnFuseConfig,
+  stats: CrossFnFuseStats,
+) -> (ZirModule, ZirModule, CrossFnFuseStats, int, bool) {
+  inl = loop i {
+    initial .cm = m;
+    initial .ok = true;
+    while i < cluster.call_nodes.len && ok;
+    (m1, step_ok) = inline_direct_call(
+      cm,
+      caller_root,
+      cluster.region,
+      get_int(cluster.call_nodes, i, NO_IDX),
+    );
+    cm' = m1;
+    ok' = step_ok;
+  };
+  if !inl.ok { (m, m, stats with { rollbacks = stats.rollbacks + 1 }, 0, false) } else {
+    (m_fused, hst) = hoist_stream_producers_in_tree(
+      inl.cm,
+      caller_root,
+      cfg.enable_horizontal,
+      cfg.enable_range_hoist,
+    );
+    if hst.intermediates_eliminated <= 0 {
+      (m, m, stats with { rollbacks = stats.rollbacks + 1 }, 0, false)
+    } else {
+      m_comp = compact_module(m_fused, batch_new(m_fused, 0));
+      match validate_module(m_comp) {
+        #err(_) -> (m, m, stats with { rollbacks = stats.rollbacks + 1 }, 0, false),
+        #ok -> {
+          st2 = stats with {
+            cross_fn_collections_fused = stats.cross_fn_collections_fused + 1,
+            cross_fn_intermediate_arrays_eliminated = stats.cross_fn_intermediate_arrays_eliminated
+              + hst.intermediates_eliminated,
+            inlined_calls = stats.inlined_calls + cluster.call_nodes.len,
+            horizontal_fusions = stats.horizontal_fusions + hst.horizontal_fusions,
+            range_stream_hoists = stats.range_stream_hoists + hst.range_stream_hoists,
+          };
+          (m_fused, m_comp, st2, cluster.estimated_growth, true)
+        },
+      }
+    }
+  }
+}
+
+/// Runs the real pure-Zed ZIR-level inter-procedural producer-consumer collection deforestation and
+/// consumer-hoisting pass over [m] under [cfg].
+///
+/// ## Params
+/// - [m]: Validated input `ZirModule`.
+/// - [cfg]: Deterministic [CrossFnFuseConfig] bounds and feature flags.
+///
+/// ## Returns
+/// `(rewritten_module, stats)` where every committed fusion eliminates intermediate `ArrayMake`/`ArrayPush`
+/// allocations and is verified by `zir.validate.validate_module`.
+fuse_cross_function_collections_ir(m: ZirModule, cfg: CrossFnFuseConfig) -> (ZirModule, CrossFnFuseStats) {
+  if !cfg.enabled || m.funcs.len == 0 { (m, ir_empty_stats()) } else {
+    fa = analyze_module_funcs(m, cfg);
+    mod_budget = effective_module_budget(cfg, m.nodes.len);
+    res = loop i {
+      initial .cm = m;
+      initial .st = ir_empty_stats();
+      initial .mod_growth = 0;
+      while i < fa.bottom_up_order.len;
+      caller_fid = get_int(fa.bottom_up_order, i, NO_IDX);
+      (clusters, st1) = find_caller_fusion_clusters(cm, caller_fid, fa, cfg, mod_growth, mod_budget, st);
+      if clusters.len == 0 {
+        st' = st1;
+      } else {
+        fdef = cm.funcs[caller_fid] else #outOfBounds -> default_func_def();
+        inner = loop j {
+          initial .m2 = cm;
+          initial .m_last_comp = cm;
+          initial .s2 = st1;
+          initial .g2 = mod_growth;
+          initial .fused_any = false;
+          while j < clusters.len;
+          cl = clusters[j]
+            else #outOfBounds -> FusionCluster(
+              region: NO_IDX,
+              call_nodes: [],
+              estimated_growth: 0,
+              has_horizontal: false,
+            );
+          (m3, m3_comp, s3, dg, did) = try_commit_cluster(m2, fdef.body, cl, cfg, s2);
+          m2' = m3;
+          m_last_comp' = if did then m3_comp else m_last_comp;
+          s2' = s3;
+          g2' = g2 + dg;
+          fused_any' = fused_any || did;
+        };
+        cm' = if inner.fused_any then inner.m_last_comp else cm;
+        st' = inner.s2;
+        mod_growth' = inner.g2;
+      };
+    };
+    (res.cm, res.st)
+  }
+}

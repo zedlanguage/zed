@@ -1,0 +1,365 @@
+//! `O(|V| + |E|)` inter-procedural call-graph, recursive SCC, purity, and `CollectionRole` analyzer over real
+//! `ZirModule` graphs (`zed/selfhost/opt/cross_fn_fuse_ir/analyze.zed`, `PortCaps = []`).
+//!
+//! Mirrors `crates/zed-opt/src/cross_fn_fuse/analyze.rs`.
+
+import opt.cross_fn_fuse.{CollectionRole, CrossFnFuseConfig};
+
+import opt.cross_fn_fuse_ir.ir_util.{collect_subtree_regions, get_node_at, get_region_at};
+
+import opt.cross_fn_fuse_ir.role_scan.{classify_func_body_role};
+
+import opt.cross_fn_fuse_ir.types.{FuncAnalysis, NO_IDX, default_func_def};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.ir.{ZirModule, zir_has_par_fork_plans};
+
+import zir.ir_ids.{FuncId, RegionId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Returns `true` iff [op] is pure and safe to clone during cross-function fusion.
+local is_clonable_prim(op: PrimOp) -> bool = match op {
+  #rtCompile -> false,
+  #grammarParse -> false,
+  #grammarSerialize -> false,
+  #grammarParseRecover -> false,
+  #storeOp -> false,
+  #parFold -> false,
+  #dbspApply -> false,
+  #boxAllocZeroed -> false,
+  #writeHoleSlot -> false,
+  _ -> true,
+};
+
+/// Builds a boolean array of length [n] initialized to [v].
+local fill_bools(n: int, v: bool) -> [bool] = loop i {
+  initial .out: [bool] = [];
+  while i < n;
+  out' = out.push(v);
+}.out;
+
+/// Safely reads boolean at [idx] from [bs] with fallback [def_v].
+get_bool(bs: [bool], idx: int, def_v: bool) -> bool {
+  if idx < 0 || idx >= bs.len { def_v } else { bs[idx] else #outOfBounds -> def_v }
+}
+
+/// Safely sets boolean at [idx] in [bs].
+local set_bool(bs: [bool], idx: int, v: bool) -> [bool] {
+  if idx < 0 || idx >= bs.len { bs } else { bs.set(idx, v) else #outOfBounds -> bs }
+}
+
+/// Collects direct `#apply(#direct(fid))` callees of function [fid] in [m].
+local func_direct_callees(m: ZirModule, fid: FuncId) -> [FuncId] {
+  fdef = m.funcs[fid] else #outOfBounds -> default_func_def();
+  regs = collect_subtree_regions(m, fdef.body);
+  loop i {
+    initial .out: [FuncId] = [];
+    while i < regs.len;
+    r = get_region_at(m, get_int(regs, i, NO_IDX));
+    out' = loop j {
+      initial .acc = out;
+      while j < r.nodes.len;
+      nd = get_node_at(m, get_int(r.nodes, j, NO_IDX));
+      acc' = match nd.kind {
+        #apply(#direct(dst)) -> if dst >= 0 && dst < m.funcs.len && !contains_int(acc, dst) {
+          acc.push(dst)
+        } else { acc },
+        _ -> acc,
+      };
+    }.acc;
+  }.out
+}
+
+/// Builds adjacency lists of direct callees for every function in [m].
+local build_call_graph(m: ZirModule) -> [[FuncId]] = loop i {
+  initial .g: [[FuncId]] = [];
+  while i < m.funcs.len;
+  g' = g.push(func_direct_callees(m, i));
+}.g;
+
+/// Pops one strongly connected component rooted at [u] from the Tarjan stack [tarjan], updating on-stack
+/// flags, recursive mask, and bottom-up topological order.
+local pop_tarjan_scc(u: int, tarjan: [int], d_on: [bool], d_rec: [bool], d_ord: [FuncId]) -> {
+  ts: [int],
+  ons: [bool],
+  rec: [bool],
+  ord: [FuncId],
+} {
+  popped = loop {
+    initial .ts = tarjan;
+    initial .ons = d_on;
+    initial .scc: [int] = [];
+    initial .done = false;
+    while !done && ts.len > 0;
+    w = get_int(ts, ts.len - 1, 0);
+    ts' = ts.slice(0, ts.len - 1);
+    ons' = set_bool(ons, w, false);
+    scc' = scc.push(w);
+    done' = w == u;
+  };
+  is_cyc = popped.scc.len > 1;
+  rec1 = loop k {
+    initial .r2 = d_rec;
+    while k < popped.scc.len;
+    w = get_int(popped.scc, k, 0);
+    r2' = if is_cyc then set_bool(r2, w, true) else r2;
+  }.r2;
+  ord1 = loop k {
+    initial .o2 = d_ord;
+    while k < popped.scc.len;
+    o2' = o2.push(get_int(popped.scc, k, 0));
+  }.o2;
+  { ts: popped.ts, ons: popped.ons, rec: rec1, ord: ord1 }
+}
+
+/// Runs one iterative Tarjan DFS starting from unvisited root [start].
+local run_tarjan_from(
+  g: [[FuncId]],
+  start: int,
+  idx: [int],
+  low: [int],
+  on_st: [bool],
+  rec: [bool],
+  order: [FuncId],
+  timer: int,
+) -> { d_idx: [int], d_low: [int], d_on: [bool], d_rec: [bool], d_ord: [FuncId], d_t: int } {
+  unvisited = NO_IDX;
+  dfs = loop {
+    initial .f_node: [int] = [start];
+    initial .f_pos: [int] = [0];
+    initial .tarjan: [int] = [start];
+    initial .d_idx = idx.set(start, timer) else #outOfBounds -> idx;
+    initial .d_low = low.set(start, timer) else #outOfBounds -> low;
+    initial .d_on = set_bool(on_st, start, true);
+    initial .d_rec = rec;
+    initial .d_ord = order;
+    initial .d_t = timer + 1;
+    while f_node.len > 0;
+    top = f_node.len - 1;
+    u = get_int(f_node, top, 0);
+    p = get_int(f_pos, top, 0);
+    empty_e: [int] = [];
+    nbrs = g[u] else #outOfBounds -> empty_e;
+    if p < nbrs.len {
+      v = get_int(nbrs, p, 0);
+      f_pos_step = f_pos.set(top, p + 1) else #outOfBounds -> f_pos;
+      if v == u {
+        f_pos' = f_pos_step;
+        d_rec' = set_bool(d_rec, u, true);
+      } else if get_int(d_idx, v, unvisited) == unvisited {
+        f_node' = f_node.push(v);
+        f_pos' = f_pos_step.push(0);
+        tarjan' = tarjan.push(v);
+        d_idx' = d_idx.set(v, d_t) else #outOfBounds -> d_idx;
+        d_low' = d_low.set(v, d_t) else #outOfBounds -> d_low;
+        d_on' = set_bool(d_on, v, true);
+        d_t' = d_t + 1;
+      } else if get_bool(d_on, v, false) {
+        f_pos' = f_pos_step;
+        lu = get_int(d_low, u, 0);
+        iv = get_int(d_idx, v, 0);
+        d_low' = if iv < lu { d_low.set(u, iv) else #outOfBounds -> d_low } else { d_low };
+      } else {
+        f_pos' = f_pos_step;
+      };
+    } else {
+      f_node1 = f_node.slice(0, top);
+      f_pos1 = f_pos.slice(0, top);
+      d_low1 = if f_node1.len > 0 {
+        par = get_int(f_node1, f_node1.len - 1, 0);
+        lp = get_int(d_low, par, 0);
+        lu = get_int(d_low, u, 0);
+        if lu < lp { d_low.set(par, lu) else #outOfBounds -> d_low } else { d_low }
+      } else { d_low };
+      if get_int(d_low1, u, 0) == get_int(d_idx, u, 0) {
+        pop = pop_tarjan_scc(u, tarjan, d_on, d_rec, d_ord);
+        f_node' = f_node1;
+        f_pos' = f_pos1;
+        tarjan' = pop.ts;
+        d_low' = d_low1;
+        d_on' = pop.ons;
+        d_rec' = pop.rec;
+        d_ord' = pop.ord;
+      } else {
+        f_node' = f_node1;
+        f_pos' = f_pos1;
+        d_low' = d_low1;
+      };
+    };
+  };
+  { d_idx: dfs.d_idx, d_low: dfs.d_low, d_on: dfs.d_on, d_rec: dfs.d_rec, d_ord: dfs.d_ord, d_t: dfs.d_t }
+}
+
+/// Iterative Tarjan SCC computation returning `(recursive_mask, bottom_up_order)` in `O(|V| + |E|)`.
+local compute_scc_and_order(g: [[FuncId]]) -> ([bool], [FuncId]) {
+  n = g.len;
+  unvisited = NO_IDX;
+  init_arr = loop k {
+    initial .a: [int] = [];
+    while k < n;
+    a' = a.push(unvisited);
+  }.a;
+  st = loop start {
+    initial .idx = init_arr;
+    initial .low = init_arr;
+    initial .on_st = fill_bools(n, false);
+    initial .rec = fill_bools(n, false);
+    initial .order: [FuncId] = [];
+    initial .timer = 0;
+    while start < n;
+    if get_int(idx, start, unvisited) == unvisited {
+      dfs = run_tarjan_from(g, start, idx, low, on_st, rec, order, timer);
+      idx' = dfs.d_idx;
+      low' = dfs.d_low;
+      on_st' = dfs.d_on;
+      rec' = dfs.d_rec;
+      order' = dfs.d_ord;
+      timer' = dfs.d_t;
+    };
+  };
+  (st.rec, st.order)
+}
+
+/// Checks whether [body] and all its nested regions are pure and clonable; returns total node count on
+/// success, or `NO_IDX` when any impure/unclonable op or impure callee is encountered.
+local check_pure_clonable_body(m: ZirModule, body: RegionId, pure_body: [bool]) -> int {
+  regs = collect_subtree_regions(m, body);
+  st = loop i {
+    initial .ok = regs.len > 0;
+    initial .cnt = 0;
+    while i < regs.len && ok;
+    r = get_region_at(m, get_int(regs, i, NO_IDX));
+    inner = loop j {
+      initial .k_ok = ok;
+      while j < r.nodes.len && k_ok;
+      nd = get_node_at(m, get_int(r.nodes, j, NO_IDX));
+      k_ok' = match nd.kind {
+        #portCall(_, _) -> false,
+        #apply(#indirect) -> false,
+        #apply(#direct(dst)) -> get_bool(pure_body, dst, false),
+        #prim(op) -> is_clonable_prim(op),
+        _ -> true,
+      };
+    };
+    ok' = inner.k_ok;
+    cnt' = cnt + r.nodes.len;
+  };
+  if st.ok then st.cnt else NO_IDX
+}
+
+/// Computes `(cryptosafe_func_mask, cryptosafe_region_mask, special_callee_mask)` for [m].
+local build_boundary_masks(m: ZirModule) -> ([bool], [bool], [bool]) {
+  n = m.funcs.len;
+  cryptosafe = loop i {
+    initial .cs = fill_bools(n, false);
+    while i < m.cryptosafe_funcs.len;
+    cs' = set_bool(cs, get_int(m.cryptosafe_funcs, i, NO_IDX), true);
+  }.cs;
+  cryptosafe_regions = loop i {
+    initial .cr = fill_bools(m.regions.len, false);
+    while i < m.cryptosafe_funcs.len;
+    fid = get_int(m.cryptosafe_funcs, i, NO_IDX);
+    fdef = m.funcs[fid] else #outOfBounds -> default_func_def();
+    regs = collect_subtree_regions(m, fdef.body);
+    cr' = loop j {
+      initial .c2 = cr;
+      while j < regs.len;
+      c2' = set_bool(c2, get_int(regs, j, NO_IDX), true);
+    }.c2;
+  }.cr;
+  has_plans = m.patch_plans.len > 0 || m.splice_plans.len > 0 || zir_has_par_fork_plans(m);
+  sp1 = loop i {
+    initial .s = fill_bools(n, has_plans);
+    while i < m.intrinsics.len;
+    fid = match m.intrinsics[i] { #outOfBounds -> NO_IDX, t -> t.func };
+    s' = set_bool(s, fid, true);
+  }.s;
+  sp2 = loop i {
+    initial .s = sp1;
+    while i < m.memoized_funcs.len;
+    s' = set_bool(s, get_int(m.memoized_funcs, i, NO_IDX), true);
+  }.s;
+  sp3 = loop i {
+    initial .s = sp2;
+    while i < m.foreign_imports.len;
+    fid = match m.foreign_imports[i] { #outOfBounds -> NO_IDX, imp -> imp.func };
+    s' = set_bool(s, fid, true);
+  }.s;
+  special_callee = loop i {
+    initial .s = sp3;
+    while i < m.ad_sites.len;
+    fid = match m.ad_sites[i] { #outOfBounds -> NO_IDX, site -> site.func };
+    s' = set_bool(s, fid, true);
+  }.s;
+  (cryptosafe, cryptosafe_regions, special_callee)
+}
+
+/// Computes `FuncAnalysis` over all functions in [m] in `O(|V| + |E|)` time.
+analyze_module_funcs(m: ZirModule, cfg: CrossFnFuseConfig) -> FuncAnalysis {
+  n = m.funcs.len;
+  (recursive, bottom_up_order) = compute_scc_and_order(build_call_graph(m));
+  (cryptosafe, cryptosafe_regions, special_callee) = build_boundary_masks(m);
+  init_roles = loop k {
+    initial .rs: [CollectionRole] = [];
+    while k < n;
+    rs' = rs.push(#none);
+  }.rs;
+  init_cp = loop k {
+    initial .cp: [[int]] = [];
+    while k < n;
+    empty_i: [int] = [];
+    cp' = cp.push(empty_i);
+  }.cp;
+  init_nc = loop k {
+    initial .nc: [int] = [];
+    while k < n;
+    nc' = nc.push(0);
+  }.nc;
+  pass = loop i {
+    initial .pb = fill_bools(n, false);
+    initial .pc = fill_bools(n, false);
+    initial .nc = init_nc;
+    initial .rs = init_roles;
+    initial .cp = init_cp;
+    while i < bottom_up_order.len;
+    fid = get_int(bottom_up_order, i, NO_IDX);
+    if fid >= 0
+      && fid < n
+      && !get_bool(recursive, fid, true)
+      && !get_bool(cryptosafe, fid, true)
+      && !get_bool(special_callee, fid, true) {
+      fdef = m.funcs[fid] else #outOfBounds -> default_func_def();
+      cnt = check_pure_clonable_body(m, fdef.body, pb);
+      if cnt >= 0 {
+        pb' = set_bool(pb, fid, true);
+        nc' = nc.set(fid, cnt) else #outOfBounds -> nc;
+        if cnt <= cfg.max_callee_nodes {
+          pc' = set_bool(pc, fid, true);
+          (role, cparams) = classify_func_body_role(m, fdef.body, rs);
+          rs' = rs.set(fid, role) else #outOfBounds -> rs;
+          cp' = cp.set(fid, cparams) else #outOfBounds -> cp;
+        };
+      };
+    };
+  };
+  FuncAnalysis(
+    recursive:,
+    cryptosafe:,
+    cryptosafe_regions:,
+    special_callee:,
+    special_caller: special_callee,
+    pure_body: pass.pb,
+    pure_clonable: pass.pc,
+    node_counts: pass.nc,
+    roles: pass.rs,
+    consumed_params: pass.cp,
+    bottom_up_order:,
+  )
+}
+
+/// Classifies every function in [m] into its [CollectionRole] in `O(|V| + |E|)` time.
+classify_module_collection_roles(m: ZirModule, cfg: CrossFnFuseConfig) -> [CollectionRole] {
+  analyze_module_funcs(m, cfg).roles
+}

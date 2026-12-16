@@ -1,0 +1,251 @@
+//! Function-body `CollectionRole` classification (`Producer` / `Consumer` / `Transformer` / `None`) for
+//! pure-Zed ZIR cross-function collection fusion (`zed/selfhost/opt/cross_fn_fuse_ir/role_scan.zed`,
+//! `PortCaps = []`).
+//!
+//! Mirrors `crates/zed-opt/src/cross_fn_fuse/role_scan.rs`.
+
+import opt.cross_fn_fuse.{CollectionRole, role_consumed_param, role_is_producer};
+
+import opt.cross_fn_fuse_ir.ir_util.{
+  collect_subtree_regions,
+  get_node_at,
+  get_region_at,
+  get_value_at,
+  node_ins,
+  region_pool_list,
+};
+
+import opt.cross_fn_fuse_ir.types.{
+  BINOP_ARITY,
+  GAMMA_BOOL_BRANCHES,
+  GAMMA_FWD_START,
+  NO_IDX,
+  THETA_RESULT_OFFSET,
+};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Returns `true` when [vid] in [m] is defined by an empty `#arrayMake` node.
+is_empty_array_make(m: ZirModule, vid: ValueId) -> bool = match get_value_at(m, vid).origin {
+  #nodeOutput(nid, _) -> match get_node_at(m, nid).kind {
+    #prim(#arrayMake) -> node_ins(m, nid).len == 0,
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Returns `true` when `#theta` output slot [out_slot] builds a fresh collection via `#arrayPush`.
+local theta_slot_is_fresh_push(m: ZirModule, theta_nid: NodeId, out_slot: int) -> bool {
+  ins = node_ins(m, theta_nid);
+  if out_slot < 0 || out_slot >= ins.len { false } else {
+    init_v = get_int(ins, out_slot, NO_IDX);
+    if !is_empty_array_make(m, init_v) { false } else {
+      match get_node_at(m, theta_nid).kind {
+        #theta(body) -> {
+          breg = get_region_at(m, body);
+          next_v = get_int(breg.results, out_slot + THETA_RESULT_OFFSET, NO_IDX);
+          match get_value_at(m, next_v).origin {
+            #nodeOutput(pn, _) -> match get_node_at(m, pn).kind {
+              #prim(#arrayPush) -> true,
+              #gamma(brs) -> {
+                bs = region_pool_list(m, brs);
+                bs.len == GAMMA_BOOL_BRANCHES
+                  && loop k {
+                    initial .has_p = false;
+                    while k < bs.len && !has_p;
+                    br = get_region_at(m, get_int(bs, k, NO_IDX));
+                    rv = get_int(br.results, 0, NO_IDX);
+                    has_p' = match get_value_at(m, rv).origin {
+                      #nodeOutput(rn, _) -> match get_node_at(m, rn).kind {
+                        #prim(#arrayPush) -> true,
+                        _ -> false,
+                      },
+                      _ -> false,
+                    };
+                  }.has_p
+              },
+              _ -> false,
+            },
+            _ -> false,
+          }
+        },
+        _ -> false,
+      }
+    }
+  }
+}
+
+/// Returns `true` when value [vid] in [m] is a freshly produced collection stream.
+value_is_fresh_collection(m: ZirModule, vid: ValueId, roles: [CollectionRole]) -> bool = match get_value_at(
+  m,
+  vid,
+).origin {
+  #nodeOutput(nid, slot) -> match get_node_at(m, nid).kind {
+    #theta(_) -> theta_slot_is_fresh_push(m, nid, slot),
+    #gamma(brs) -> {
+      bs = region_pool_list(m, brs);
+      if bs.len != GAMMA_BOOL_BRANCHES { false } else {
+        b0 = get_region_at(m, get_int(bs, 0, NO_IDX));
+        b1 = get_region_at(m, get_int(bs, 1, NO_IDX));
+        r0 = get_int(b0.results, slot, NO_IDX);
+        r1 = get_int(b1.results, slot, NO_IDX);
+        is_empty_array_make(m, r0) && value_is_fresh_collection(m, r1, roles)
+          || is_empty_array_make(m, r1) && value_is_fresh_collection(m, r0, roles)
+      }
+    },
+    #apply(#direct(fid)) -> {
+      r = roles[fid] else #outOfBounds -> #none;
+      role_is_producer(r)
+    },
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Collects all aliases of [param_v] forwarded invariantly into child `#theta` / `#gamma` regions.
+local collect_param_aliases(m: ZirModule, regs: [RegionId], param_v: ValueId) -> [ValueId] {
+  loop {
+    initial .wl: [ValueId] = [param_v];
+    initial .seen: [ValueId] = [param_v];
+    while wl.len > 0;
+    cur = get_int(wl, wl.len - 1, NO_IDX);
+    rest = wl.slice(0, wl.len - 1);
+    step = loop i {
+      initial .w2 = rest;
+      initial .s2 = seen;
+      while i < regs.len;
+      r = get_region_at(m, get_int(regs, i, NO_IDX));
+      inner = loop j {
+        initial .w3 = w2;
+        initial .s3 = s2;
+        while j < r.nodes.len;
+        nid = get_int(r.nodes, j, NO_IDX);
+        nd = get_node_at(m, nid);
+        ins = node_ins(m, nid);
+        sub = match nd.kind {
+          #theta(tb) -> {
+            tr = get_region_at(m, tb);
+            loop k {
+              initial .w4 = w3;
+              initial .s4 = s3;
+              while k < ins.len;
+              if get_int(ins, k, NO_IDX) == cur {
+                pv = get_int(tr.params, k, NO_IDX);
+                if pv >= 0 && !contains_int(s4, pv) {
+                  w4' = w4.push(pv);
+                  s4' = s4.push(pv);
+                };
+              };
+            }
+          },
+          #gamma(brs) -> {
+            bs = region_pool_list(m, brs);
+            loop k {
+              initial .w4 = w3;
+              initial .s4 = s3;
+              while k < ins.len;
+              if k >= GAMMA_FWD_START && get_int(ins, k, NO_IDX) == cur {
+                bstep = loop b {
+                  initial .w5 = w4;
+                  initial .s5 = s4;
+                  while b < bs.len;
+                  br = get_region_at(m, get_int(bs, b, NO_IDX));
+                  pv = get_int(br.params, k - GAMMA_FWD_START, NO_IDX);
+                  if pv >= 0 && !contains_int(s5, pv) {
+                    w5' = w5.push(pv);
+                    s5' = s5.push(pv);
+                  };
+                };
+                w4' = bstep.w5;
+                s4' = bstep.s5;
+              };
+            }
+          },
+          _ -> ({ w4: w3, s4: s3 }),
+        };
+        w3' = sub.w4;
+        s3' = sub.s4;
+      };
+      w2' = inner.w3;
+      s2' = inner.s3;
+    };
+    wl' = step.w2;
+    seen' = step.s2;
+  }.seen
+}
+
+/// Returns `true` when every use of any alias in [aliases] inside [regs] is a non-escaping stream read
+/// (`#arrayLen`, `#arrayGet`, `#theta`/`#gamma` forward, or consumer callee argument).
+local param_is_exclusively_consumed(
+  m: ZirModule,
+  body: RegionId,
+  param_v: ValueId,
+  roles: [CollectionRole],
+) -> bool {
+  regs = collect_subtree_regions(m, body);
+  aliases = collect_param_aliases(m, regs, param_v);
+  chk = loop i {
+    initial .ok = true;
+    initial .saw_read = false;
+    while i < regs.len && ok;
+    rid = get_int(regs, i, NO_IDX);
+    r = get_region_at(m, rid);
+    ret_esc = rid == body
+      && loop k {
+        initial .e = false;
+        while k < r.results.len && !e;
+        e' = contains_int(aliases, get_int(r.results, k, NO_IDX));
+      }.e;
+    inner = loop j {
+      initial .k_ok = ok && !ret_esc;
+      initial .k_rd = saw_read;
+      while j < r.nodes.len && k_ok;
+      nid = get_int(r.nodes, j, NO_IDX);
+      nd = get_node_at(m, nid);
+      ins = node_ins(m, nid);
+      used_pos = loop k {
+        initial .p = NO_IDX;
+        while k < ins.len && p < 0;
+        p' = if contains_int(aliases, get_int(ins, k, NO_IDX)) then k else NO_IDX;
+      }.p;
+      if used_pos >= 0 {
+        res = match nd.kind {
+          #prim(#arrayLen) -> ({ ok2: true, rd2: true }),
+          #prim(#arrayGet) -> ({ ok2: used_pos == 0 && ins.len == BINOP_ARITY, rd2: true }),
+          #theta(_) -> ({ ok2: true, rd2: k_rd }),
+          #gamma(_) -> ({ ok2: used_pos >= GAMMA_FWD_START, rd2: k_rd }),
+          #apply(#direct(fid)) -> {
+            cr = roles[fid] else #outOfBounds -> #none;
+            { ok2: role_consumed_param(cr) == used_pos, rd2: true }
+          },
+          _ -> ({ ok2: false, rd2: k_rd }),
+        };
+        k_ok' = res.ok2;
+        k_rd' = res.rd2;
+      };
+    };
+    ok' = inner.k_ok;
+    saw_read' = inner.k_rd;
+  };
+  chk.ok && chk.saw_read
+}
+
+/// Classifies a single pure clonable function body into `(CollectionRole, consumed_param_indices)`.
+classify_func_body_role(m: ZirModule, body: RegionId, roles: [CollectionRole]) -> (CollectionRole, [int]) {
+  breg = get_region_at(m, body);
+  prod = breg.results.len == 1 && value_is_fresh_collection(m, get_int(breg.results, 0, NO_IDX), roles);
+  cparams = loop i {
+    initial .acc: [int] = [];
+    while i < breg.params.len;
+    pv = get_int(breg.params, i, NO_IDX);
+    acc' = if param_is_exclusively_consumed(m, body, pv, roles) then acc.push(i) else acc;
+  }.acc;
+  role = if prod && cparams.len > 0 { #collectionTransformer(get_int(cparams, 0, 0)) } else if prod {
+    #collectionProducer
+  } else if cparams.len > 0 { #collectionConsumer(get_int(cparams, 0, 0)) } else { #none };
+  (role, cparams)
+}
