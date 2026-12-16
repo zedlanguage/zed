@@ -86,6 +86,15 @@ f(a: int) -> bool = a < 10 && a > 0;
     let (preserved, c) = convert_markdown_zed_blocks(unclosed);
     assert_eq!(c, 0);
     assert_eq!(preserved, unclosed);
+
+    // Indented list-item fences preserve list indentation on `<pre>` and dedent inner code.
+    let indented = "1. Item:\n\n   ```zed\n   if true {\n     1\n   }\n   ```\n";
+    let (ind_out, ind_c) = convert_markdown_zed_blocks(indented);
+    assert_eq!(ind_c, 1);
+    assert_eq!(
+        ind_out,
+        "1. Item:\n\n   <pre><code><b>if</b> <b>true</b> {\n  1\n}</code></pre>\n"
+    );
 }
 
 #[test]

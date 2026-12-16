@@ -276,24 +276,34 @@ fn is_zed_fence_info(rest: &str) -> bool {
     tag == "zed"
 }
 
+fn strip_common_indent(line: &str, max_spaces: usize) -> &str {
+    let spaces = line
+        .bytes()
+        .take(max_spaces)
+        .take_while(|&b| b == b' ')
+        .count();
+    &line[spaces..]
+}
+
 /// Converts every fenced ```` ```zed ```` block in Markdown `text` into a GFM-safe
 /// `<pre><code>...</code></pre>` block with `<b>`/`<i>` Zed syntax highlighting.
 #[must_use]
 pub(crate) fn convert_markdown_zed_blocks(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len() + text.len() / 8);
     let mut converted = 0usize;
-    let mut fence: Option<(u8, usize, bool, String)> = None;
+    let mut fence: Option<(u8, usize, bool, String, String)> = None;
     for raw_line in text.split_inclusive('\n') {
         let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
         let line = line.strip_suffix('\r').unwrap_or(line);
         let trimmed = line.trim_start();
-        if let Some((fch, flen, is_zed, ref mut buf)) = fence {
+        if let Some((fch, flen, is_zed, ref indent, ref mut buf)) = fence {
             if let Some((ch, len, rest)) = fence_marker(trimmed)
                 && ch == fch
                 && len >= flen
                 && rest.is_empty()
             {
                 if is_zed {
+                    out.push_str(indent);
                     out.push_str(&format_zed_gfm_block(buf));
                     converted += 1;
                 } else {
@@ -301,7 +311,7 @@ pub(crate) fn convert_markdown_zed_blocks(text: &str) -> (String, usize) {
                 }
                 fence = None;
             } else if is_zed {
-                buf.push_str(line);
+                buf.push_str(strip_common_indent(line, indent.len()));
                 buf.push('\n');
             } else {
                 out.push_str(raw_line);
@@ -310,17 +320,19 @@ pub(crate) fn convert_markdown_zed_blocks(text: &str) -> (String, usize) {
         }
         if let Some((ch, len, rest)) = fence_marker(trimmed) {
             let is_zed = is_zed_fence_info(rest);
+            let indent = line[..line.len() - trimmed.len()].to_owned();
             if !is_zed {
                 out.push_str(raw_line);
             }
-            fence = Some((ch, len, is_zed, String::new()));
+            fence = Some((ch, len, is_zed, indent, String::new()));
             continue;
         }
         out.push_str(raw_line);
     }
-    if let Some((fch, flen, is_zed, buf)) = fence
+    if let Some((fch, flen, is_zed, indent, buf)) = fence
         && is_zed
     {
+        out.push_str(&indent);
         for _ in 0..flen {
             out.push(char::from(fch));
         }
