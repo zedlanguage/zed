@@ -1,32 +1,101 @@
-//! Block dependency caching and break-statement matching for branch-aware generation loop lowering.
+//! `O(|subtree|)` memoized activity & backward data-dependency analysis for branch-aware generation loop
+//! lowering, ensuring every AST node in a conditional break or primed-update tree is inspected `O(1)` times
+//! and unrelated block statements never execute.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_gen_branch/deps.rs
 
 import intern.interner.{SymId};
 
-import syntax.ast.{AstArena, arena_stmt};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
 
-import syntax.ast.ids.{ExprId, StmtId};
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{MatchArm};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import check.elab.block_elab.destruct.{stmt_bind_parts, stmt_expr_part};
+
+import check.elab.lower_gen_branch.deps_active.{
+  DepQuery,
+  compute_active_map,
+  matches_break_level,
+  stmt_sub_expr,
+  targets_write_primed,
+};
 
 import check.elab.lower_gen_break.{collect_expr_ident_syms};
+
+import check.s4_core.util.{get_int_or, set_bool_at};
+
+/// Sentinel invalid AST handle used for safe out-of-bounds array fallbacks.
+local INVALID_ID = -1;
 
 /// Cached dependency plan for one nested conditional/match branch block inside a generation loop.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen_branch/deps.rs::BlockDepPlan`.
-///
-/// ## Fields
-/// - [block_expr]: Owning block `ExprId`.
-/// - [read_syms]: Unique identifier symbols read inside the branch block.
-/// - [writes_primed]: `true` when the branch assigns any primed next-state variable.
-struct BlockDepPlan { block_expr: ExprId, read_syms: [SymId], writes_primed: bool }
+struct BlockDepPlan {
+  block_expr: ExprId,
+  read_syms: [SymId],
+  writes_primed: bool,
+  needed_stmt: [bool],
+  bind_needed: [bool],
+  rhs_active: [bool],
+  suffix_active: [bool],
+  tail_active: bool,
+}
 
-/// Reusable per-loop cache of [BlockDepPlan] records keyed by `ExprId`.
+/// Reusable per-loop cache of activity, needed symbols, and [BlockDepPlan] records keyed by `ExprId`.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen_branch/deps.rs::TreeDepCache`.
-struct TreeDepCache { plans: Map(ExprId, BlockDepPlan) }
+struct TreeDepCache {
+  plans: Map(ExprId, BlockDepPlan),
+  active: Map(ExprId, bool),
+  needed_syms: Map(ExprId, [SymId]),
+}
+
+/// Internal worklist task for iterative backward dependency computation.
+local type SymWork = #visitActive(ExprId) | #finishExpr(ExprId, [SymId]) | #finishBlock(ExprId);
 
 /// Creates an empty [TreeDepCache].
-tree_dep_cache_new() -> TreeDepCache = TreeDepCache(plans: Map());
+tree_dep_cache_new() -> TreeDepCache = TreeDepCache(plans: Map(), active: Map(), needed_syms: Map());
+
+/// Returns `true` when [sid] is a `#break` statement matching target [target_stmt].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_branch/deps.rs::matches_break_stmt`.
+matches_break_stmt(ast: AstArena, sid: StmtId, target_stmt: StmtId) -> bool {
+  if sid == target_stmt { arena_stmt(ast, sid) is #break } else { false }
+}
+
+/// Returns `true` iff [root] contains an active break or target primed update, memoizing every visited
+/// `ExprId` in [cache] so repeated queries cost `O(1)`.
+///
+/// Mirrors `TreeDepCache::is_active`.
+tree_dep_is_active(
+  cache: TreeDepCache,
+  ast: AstArena,
+  query: DepQuery,
+  break_levels: Map(StmtId, int),
+  root: ExprId,
+) -> (TreeDepCache, bool) {
+  (act1, is_act) = compute_active_map(cache.active, ast, query, break_levels, root);
+  (cache with { active = act1 }, is_act)
+}
+
+/// Computes or fetches the exact [BlockDepPlan] for [block_eid] in `O(|newly_visited_subtree|)`.
+///
+/// Mirrors `TreeDepCache::block_plan`.
+tree_dep_block_plan(
+  cache: TreeDepCache,
+  ast: AstArena,
+  query: DepQuery,
+  break_levels: Map(StmtId, int),
+  block_eid: ExprId,
+) -> (TreeDepCache, BlockDepPlan) {
+  c1 = ensure_deps(cache, ast, query, break_levels, block_eid);
+  plan = match c1.plans.get(block_eid) { #notFound -> empty_block_dep_plan(block_eid, false), hit -> hit };
+  (c1, plan)
+}
 
 /// Looks up or computes the [BlockDepPlan] for [block_expr], returning `(updated_cache, plan)`.
 ///
@@ -36,16 +105,367 @@ tree_dep_cache_plan_for(cache: TreeDepCache, ast: AstArena, block_expr: ExprId, 
   BlockDepPlan,
 ) = match cache.plans.get(block_expr) {
   #notFound -> {
-    syms = collect_expr_ident_syms(ast, [block_expr]);
-    plan = BlockDepPlan(block_expr:, read_syms: syms, writes_primed:);
-    (cache with { plans = cache.plans.set(block_expr, plan) }, plan)
+    q = DepQuery(is_break_mode: !writes_primed, target_level: #none, primed_syms: Set());
+    (c1, base) = tree_dep_block_plan(cache, ast, q, Map(), block_expr);
+    syms = if base.read_syms.len > 0 then base.read_syms else collect_expr_ident_syms(ast, [block_expr]);
+    plan = base with { read_syms = syms, writes_primed = writes_primed || base.writes_primed };
+    (c1 with { plans = c1.plans.set(block_expr, plan) }, plan)
   },
   hit -> (cache, hit),
 };
 
-/// Returns `true` when [sid] is a `#break` statement matching target [target_stmt].
-///
-/// Mirrors `crates/zed-check/src/elab/lower_gen_branch/deps.rs::matches_break_stmt`.
-matches_break_stmt(ast: AstArena, sid: StmtId, target_stmt: StmtId) -> bool {
-  if sid == target_stmt { arena_stmt(ast, sid) is #break } else { false }
+/// Constructs an empty [BlockDepPlan] for [block_expr].
+local empty_block_dep_plan(block_expr: ExprId, writes_primed: bool) -> BlockDepPlan = BlockDepPlan(
+  block_expr:,
+  read_syms: [],
+  writes_primed:,
+  needed_stmt: [],
+  bind_needed: [],
+  rhs_active: [],
+  suffix_active: [],
+  tail_active: false,
+);
+
+/// Iteratively computes `needed_syms` and `plans` for [root] and all active nested subtrees.
+local ensure_deps(
+  cache: TreeDepCache,
+  ast: AstArena,
+  query: DepQuery,
+  break_levels: Map(StmtId, int),
+  root: ExprId,
+) -> TreeDepCache = match cache.needed_syms.get(root) {
+  #notFound -> {
+    empty_wk: [SymWork] = [];
+    loop {
+      initial .c = cache;
+      initial wk: [SymWork] = [#visitActive(root)];
+      while wk.len > 0;
+      (rest, task) = wk.pop() else #empty -> (empty_wk, #visitActive(INVALID_ID));
+      (c1, wk1) = match task {
+        #visitActive(eid) -> match c.needed_syms.get(eid) {
+          #notFound -> expand_active_expr(c, ast, query, break_levels, eid, rest),
+          _ -> (c, rest),
+        },
+        #finishExpr(eid, base_syms) -> {
+          merged = append_child_syms(ast, eid, c.needed_syms, base_syms);
+          (c with { needed_syms = c.needed_syms.set(eid, merged) }, rest)
+        },
+        #finishBlock(eid) -> (finish_block_deps(c, ast, query, break_levels, eid), rest),
+      };
+      c' = c1;
+      wk' = wk1;
+    }.c
+  },
+  _ -> cache,
+};
+
+/// Expands one active expression [eid] into its dependency-worklist children.
+local expand_active_expr(
+  cache: TreeDepCache,
+  ast: AstArena,
+  query: DepQuery,
+  break_levels: Map(StmtId, int),
+  eid: ExprId,
+  wk: [SymWork],
+) -> (TreeDepCache, [SymWork]) = match arena_expr(ast, eid) {
+  #block(b) -> {
+    w0 = wk.push(#finishBlock(eid));
+    (c1, w1) = match b.tail {
+      #none -> (cache, w0),
+      t -> push_if_active_work(cache, ast, query, break_levels, t, w0),
+    };
+    st = loop i {
+      initial .cc = c1;
+      initial .ww = w1;
+      while i < b.stmts.len;
+      sid = get_int_or(b.stmts, i, INVALID_ID);
+      (cc', ww') = match stmt_sub_expr(ast, sid) {
+        #none -> (cc, ww),
+        sub -> push_if_active_work(cc, ast, query, break_levels, sub, ww),
+      };
+    };
+    (st.cc, st.ww)
+  },
+  #annotated(an) -> push_if_active_work(
+    cache,
+    ast,
+    query,
+    break_levels,
+    an.expr,
+    wk.push(#finishExpr(eid, [])),
+  ),
+  #if(ie) -> {
+    w0 = wk.push(#finishExpr(eid, collect_expr_ident_syms(ast, [ie.cond])));
+    (c1, w1) = match ie.else_branch {
+      #none -> (cache, w0),
+      eb -> push_if_active_work(cache, ast, query, break_levels, eb, w0),
+    };
+    push_if_active_work(c1, ast, query, break_levels, ie.then_branch, w1)
+  },
+  #match(me) -> expand_active_match(cache, ast, query, break_levels, eid, me.scrutinee, me.arms, wk),
+  #mutMethodCall(_) -> (cache, wk.push(#finishExpr(eid, collect_expr_ident_syms(ast, [eid])))),
+  _ -> (cache with { needed_syms = cache.needed_syms.set(eid, []) }, wk),
+};
+
+/// Expands a `#match` expression for backward dependency collection.
+local expand_active_match(
+  cache: TreeDepCache,
+  ast: AstArena,
+  query: DepQuery,
+  break_levels: Map(StmtId, int),
+  eid: ExprId,
+  scrutinee: ExprId,
+  arms: [MatchArm],
+  wk: [SymWork],
+) -> (TreeDepCache, [SymWork]) {
+  roots = loop i {
+    initial .acc: [ExprId] = [scrutinee];
+    while i < arms.len;
+    acc' = match arms[i] { #outOfBounds -> acc, arm -> match arm.guard { #none -> acc, g -> acc.push(g) } };
+  }.acc;
+  w0 = wk.push(#finishExpr(eid, collect_expr_ident_syms(ast, roots)));
+  st = loop i {
+    initial .cc = cache;
+    initial .ww = w0;
+    while i < arms.len;
+    idx = arms.len - 1 - i;
+    (cc', ww') = match arms[idx] {
+      #outOfBounds -> (cc, ww),
+      arm -> push_if_active_work(cc, ast, query, break_levels, arm.body, ww),
+    };
+  };
+  (st.cc, st.ww)
+}
+
+/// Pushes `#visitActive(sub)` onto [wk] iff [sub] is active under [query].
+local push_if_active_work(
+  cache: TreeDepCache,
+  ast: AstArena,
+  query: DepQuery,
+  break_levels: Map(StmtId, int),
+  sub: ExprId,
+  wk: [SymWork],
+) -> (TreeDepCache, [SymWork]) {
+  (c1, act) = tree_dep_is_active(cache, ast, query, break_levels, sub);
+  (c1, if act then wk.push(#visitActive(sub)) else wk)
+}
+
+/// Runs the backward statement dependency pass over block [block_eid] and caches its [BlockDepPlan].
+local finish_block_deps(
+  cache: TreeDepCache,
+  ast: AstArena,
+  query: DepQuery,
+  break_levels: Map(StmtId, int),
+  block_eid: ExprId,
+) -> TreeDepCache = match arena_expr(ast, block_eid) {
+  #block(b) -> {
+    (c1, tail_act) = match b.tail {
+      #none -> (cache, false),
+      t -> tree_dep_is_active(cache, ast, query, break_levels, t),
+    };
+    init_needed: Map(int, bool) = match b.tail {
+      #none -> Map(),
+      t -> if tail_act { insert_sym_map(Map(), c1.needed_syms.get(t) else #notFound -> []) } else { Map() },
+    };
+    n = b.stmts.len;
+    falses = for _i in 0..<n { false };
+    st = loop i {
+      initial .needed = init_needed;
+      initial .needed_stmt = falses;
+      initial .bind_needed = falses;
+      initial .rhs_active = falses;
+      initial .suffix_active = falses;
+      initial .any_after = tail_act;
+      initial .wrote_primed = false;
+      while i < n;
+      idx = n - 1 - i;
+      sid = get_int_or(b.stmts, idx, INVALID_ID);
+      (used, bneed, ract, is_act, wp, next_needed) = step_backward_stmt(
+        ast,
+        query,
+        break_levels,
+        sid,
+        c1.needed_syms,
+        needed,
+      );
+      needed' = next_needed;
+      needed_stmt' = set_bool_at(needed_stmt, idx, used);
+      bind_needed' = set_bool_at(bind_needed, idx, bneed);
+      rhs_active' = set_bool_at(rhs_active, idx, ract);
+      suffix_active' = set_bool_at(suffix_active, idx, any_after);
+      any_after' = any_after || is_act;
+      wrote_primed' = wrote_primed || wp;
+    };
+    read_syms = map_keys_to_syms(st.needed);
+    plan = BlockDepPlan(
+      block_expr: block_eid,
+      read_syms:,
+      writes_primed: st.wrote_primed,
+      needed_stmt: st.needed_stmt,
+      bind_needed: st.bind_needed,
+      rhs_active: st.rhs_active,
+      suffix_active: st.suffix_active,
+      tail_active: tail_act,
+    );
+    c1 with { plans = c1.plans.set(block_eid, plan), needed_syms = c1.needed_syms.set(block_eid, read_syms) }
+  },
+  _ -> cache with { needed_syms = cache.needed_syms.set(block_eid, []) },
+};
+
+/// Steps backward across one block statement [sid], updating live needed symbol map [needed].
+local step_backward_stmt(
+  ast: AstArena,
+  query: DepQuery,
+  break_levels: Map(StmtId, int),
+  sid: StmtId,
+  child_syms: Map(ExprId, [SymId]),
+  needed: Map(int, bool),
+) -> (bool, bool, bool, bool, bool, Map(int, bool)) {
+  if arena_stmt(ast, sid) is #break && matches_break_level(query, break_levels, sid) {
+    (true, false, false, true, false, needed)
+  } else {
+    match stmt_bind_parts(ast, sid) {
+      #none -> match stmt_expr_part(ast, sid) {
+        #none -> match arena_stmt(ast, sid) {
+          #decl(did) -> {
+            (hit, n1) = step_backward_local_fn(ast, did, needed);
+            (hit, hit, false, false, false, n1)
+          },
+          _ -> (false, false, false, false, false, needed),
+        },
+        e -> match child_syms.get(e) {
+          #notFound -> (false, false, false, false, false, needed),
+          syms -> (true, false, true, true, false, insert_sym_map(needed, syms)),
+        },
+      },
+      (targets, val) -> {
+        hit = targets_hit_needed(targets, needed);
+        primed = targets_write_primed(query, targets);
+        n1 = if primed || hit { add_full_expr_syms(ast, val, remove_target_syms(needed, targets)) } else {
+          needed
+        };
+        (ract, n2) = match child_syms.get(val) {
+          #notFound -> (false, n1),
+          syms -> (true, insert_sym_map(n1, syms)),
+        };
+        (primed || hit || ract, hit, ract, primed || ract, primed, n2)
+      },
+    }
+  }
+}
+
+/// Steps backward across a nested local function declaration [did] if its name is live in [needed].
+local step_backward_local_fn(ast: AstArena, did: DeclId, needed: Map(int, bool)) -> (bool, Map(int, bool)) {
+  core = loop {
+    initial .cur = did;
+    initial .done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(an) -> {
+        cur' = an.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  match arena_decl(ast, core) {
+    #function(f) -> match needed.get(f.name.raw) {
+      #notFound -> (false, needed),
+      _ -> {
+        n1 = loop i {
+          initial .acc = needed;
+          while i < f.params.len;
+          acc' = match f.params[i] {
+            #outOfBounds -> acc,
+            p -> match p.default { #none -> acc, de -> add_full_expr_syms(ast, de, acc) },
+          };
+        }.acc;
+        (true, add_full_expr_syms(ast, f.body, n1))
+      },
+    },
+    _ -> (false, needed),
+  }
+}
+
+/// Returns `true` iff any target name in [targets] is present in [needed].
+local targets_hit_needed(targets: [BindTarget], needed: Map(int, bool)) -> bool = loop i {
+  initial .hit = false;
+  while i < targets.len && !hit;
+  hit' = match targets[i] else #outOfBounds -> #wild {
+    #name(s) -> match needed.get(s.raw) { #notFound -> false, _ -> true },
+    #wild -> false,
+  };
+}.hit;
+
+/// Removes bound target names from [needed].
+local remove_target_syms(needed: Map(int, bool), targets: [BindTarget]) -> Map(int, bool) = loop i {
+  initial .acc = needed;
+  while i < targets.len;
+  acc' = match targets[i] else #outOfBounds -> #wild { #name(s) -> acc.remove(s.raw), #wild -> acc };
+}.acc;
+
+/// Inserts every identifier symbol referenced anywhere in [expr] into [needed].
+local add_full_expr_syms(ast: AstArena, expr: ExprId, needed: Map(int, bool)) -> Map(int, bool) {
+  insert_sym_map(needed, collect_expr_ident_syms(ast, [expr]))
+}
+
+/// Inserts raw symbol ids from [syms] into [m].
+local insert_sym_map(m: Map(int, bool), syms: [SymId]) -> Map(int, bool) = loop i {
+  initial .acc = m;
+  while i < syms.len;
+  acc' = match syms[i] { #outOfBounds -> acc, sym -> acc.set(sym.raw, true) };
+}.acc;
+
+/// Converts the keys of [m] into a `[SymId]` array.
+local map_keys_to_syms(m: Map(int, bool)) -> [SymId] {
+  ks = m.keys();
+  loop i {
+    initial .out: [SymId] = [];
+    while i < ks.len;
+    out' = out.push(SymId(raw: get_int_or(ks, i, 0)));
+  }.out
+}
+
+/// Merges child expression `needed_syms` into [base_syms] without duplicates.
+local append_child_syms(
+  ast: AstArena,
+  eid: ExprId,
+  syms_map: Map(ExprId, [SymId]),
+  base_syms: [SymId],
+) -> [SymId] {
+  kids: [ExprId] = match arena_expr(ast, eid) {
+    #if(ie) -> match ie.else_branch { #none -> [ie.then_branch], eb -> [ie.then_branch, eb] },
+    #match(me) -> loop i {
+      initial .acc: [ExprId] = [];
+      while i < me.arms.len;
+      acc' = match me.arms[i] { #outOfBounds -> acc, arm -> acc.push(arm.body) };
+    }.acc,
+    #annotated(an) -> [an.expr],
+    _ -> [],
+  };
+  loop i {
+    initial .out = base_syms;
+    initial seen: Set(int) = loop j {
+      initial .sn: Set(int) = Set();
+      while j < base_syms.len;
+      sn' = match base_syms[j] { #outOfBounds -> sn, s -> sn.insert(s.raw) };
+    }.sn;
+    while i < kids.len;
+    (out', seen') = match syms_map.get(get_int_or(kids, i, INVALID_ID)) {
+      #notFound -> (out, seen),
+      list -> {
+        r = loop k {
+          initial .oo = out;
+          initial .ss = seen;
+          while k < list.len;
+          (oo', ss') = match list[k] {
+            #outOfBounds -> (oo, ss),
+            sym -> if ss.contains(sym.raw) then (oo, ss) else (oo.push(sym), ss.insert(sym.raw)),
+          };
+        };
+        (r.oo, r.ss)
+      },
+    };
+  }.out
 }

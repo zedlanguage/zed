@@ -1,9 +1,16 @@
-//! Iterative ZIR elaboration state and call-completion helpers for checked surface AD and symbolic
-//! differentiation call sites (`jvp`, `vjp`, `grad`, `hvp`, `diff`, `simplify`, `expand`, `R6-02b`).
+//! Iterative ZIR elaboration state, signature synthesis, inline-lambda lifting, seed allocation, and
+//! call-completion lowering for checked surface AD and symbolic differentiation call sites (`jvp`, `vjp`,
+//! `grad`, `hvp`, `diff`, `simplify`, `expand`, `R6-02b`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_ad.rs
 
 import intern.interner.{SymId};
+
+import num.float.{CanonF64};
+
+import num.float32.{CanonF32};
+
+import resolve.model.{DefId};
 
 import span.types.{Span};
 
@@ -11,18 +18,62 @@ import syntax.ast.expr_ops.{Param};
 
 import syntax.ast.ids.{ExprId};
 
-import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
+import zir.builder.{ParamSpec, builder_add_function, param_spec_named, param_spec_new};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
 
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
 import check.elab.lower_ad_fin.{AdSurfaceKind, PendingAdElab, emit_min_max_gamma};
 
-import check.elab.lower_expr_step.{ZirLowerer, zir_emit_apply};
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_def_fact_ro,
+  zir_emit_apply,
+  zir_emit_const,
+  zir_emit_lambda,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+/// Base synthetic symbol offset for generated AD helper functions (`0x7000_0000`).
+AD_SYNTH_SYM_BASE = 1879048192;
+
+/// Zero IEEE-754 bit pattern for seed floating-point constants.
+AD_ZERO_FLOAT_BITS = 0;
+
+/// Integer zero constant for seed integer constants.
+AD_ZERO_INT = 0;
+
+/// Result arity of every generated AD wrapper closure.
+AD_CLOSURE_RESULT_COUNT = 1;
 
 /// Invocation mode for a surface AD or symbolic differentiation call site.
 ///
 /// Mirrors `crates/zed-check/src/ad/wire.rs::AdInvokeMode`.
 type AdInvokeMode = #directApply | #returnClosure | #vjpPair;
+
+/// Primal callable target resolved for a surface AD or symbolic call site.
+///
+/// Mirrors `crates/zed-check/src/ad/wire.rs::AdPrimalTarget`.
+type AdPrimalTarget = #func(DefId) | #inlineLambda(ExprId);
+
+/// Checked call plan for a surface AD or symbolic differentiation call site.
+///
+/// Mirrors `crates/zed-check/src/ad/wire.rs::AdCallPlan`.
+struct AdCallPlan {
+  kind: AdSurfaceKind,
+  primal: AdPrimalTarget,
+  mode: AdInvokeMode,
+  axis: int,
+  use_reals: bool,
+  kinks_zero: bool,
+  checkpoints: int | #none,
+  steps: int | #none,
+}
 
 /// Call-completion payload for a surface AD or symbolic call site.
 ///
@@ -70,7 +121,7 @@ pending_ad_state_new() -> PendingAdState = PendingAdState(
 
 /// Allocates a deterministic synthetic symbol in the AD namespace (`0x7000_0000 + seq`).
 pending_ad_fresh_name(st: PendingAdState) -> (PendingAdState, SymId) {
-  sym = SymId(raw: 1879048192 + st.next_synth_sym);
+  sym = SymId(raw: AD_SYNTH_SYM_BASE + st.next_synth_sym);
   (st with { next_synth_sym = st.next_synth_sym + 1 }, sym)
 }
 
@@ -96,6 +147,27 @@ pending_ad_push(
   st with { entries = st.entries.push(entry), by_call = st.by_call.set(call_id, ad_fid) }
 }
 
+/// Records a full [PendingAdElab] entry carrying all plan flags and maps [call_id] -> [ad_fid].
+pending_ad_push_plan(
+  st: PendingAdState,
+  call_id: ExprId,
+  ad_fid: FuncId,
+  primal_fid: FuncId,
+  plan: AdCallPlan,
+) -> PendingAdState {
+  entry = PendingAdElab(
+    ad_fid:,
+    primal_fid:,
+    kind: plan.kind,
+    axis: plan.axis,
+    use_reals: plan.use_reals,
+    kinks_zero: plan.kinks_zero,
+    checkpoints: plan.checkpoints,
+    steps: plan.steps,
+  );
+  st with { entries = st.entries.push(entry), by_call = st.by_call.set(call_id, ad_fid) }
+}
+
 /// Computes the tangent ZIR type corresponding to primal type [ty].
 tangent_zir_type_local(ty: ZirType) -> ZirType = match ty {
   #f64 -> #f64,
@@ -111,11 +183,260 @@ tangent_zir_type_local(ty: ZirType) -> ZirType = match ty {
   _ -> #f64,
 };
 
-/// Completes a direct AD call site by emitting a direct `#apply` to `fin.ad_fid`.
+/// Builds a default tangent `EdgeFact` for [ty].
+ad_tangent_fact(ty: ZirType) -> EdgeFact = edge_fact_typed(tangent_zir_type_local(ty));
+
+/// Computes `(ad_param_facts, ad_ret_fact)` for AD operation [kind] over a primal function with
+/// [primal_params] and [primal_ret].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ad.rs::ad_func_signature`.
+ad_func_signature(kind: AdSurfaceKind, primal_params: [EdgeFact], primal_ret: EdgeFact) -> (
+  [EdgeFact],
+  EdgeFact,
+) {
+  tangent_ret = ad_tangent_fact(primal_ret.ty);
+  match kind {
+    #jvp -> {
+      ps = append_tangent_facts(primal_params);
+      ret = edge_fact_typed(#tuple([primal_ret.ty, tangent_ret.ty]));
+      (ps, ret)
+    },
+    #vjp -> {
+      ps = primal_params.push(tangent_ret);
+      ret = grad_return_fact(primal_params);
+      (ps, ret)
+    },
+    #grad -> (primal_params, grad_return_fact(primal_params)),
+    #hvp -> (append_tangent_facts(primal_params), grad_return_fact(primal_params)),
+    _ -> (primal_params, primal_ret),
+  }
+}
+
+/// Appends one tangent `EdgeFact` per primal parameter onto [primal_params].
+local append_tangent_facts(primal_params: [EdgeFact]) -> [EdgeFact] = loop i {
+  initial .acc = primal_params;
+  while i < primal_params.len;
+  acc' = match primal_params[i] { #outOfBounds -> acc, pf -> acc.push(ad_tangent_fact(pf.ty)) };
+}.acc;
+
+/// Builds the gradient/cotangent return `EdgeFact` (single tangent for 1 param, tuple for multi-param).
+local grad_return_fact(primal_params: [EdgeFact]) -> EdgeFact {
+  if primal_params.len == 1 {
+    p0 = primal_params[0] else #outOfBounds -> edge_fact_unknown();
+    ad_tangent_fact(p0.ty)
+  } else {
+    ts = loop i {
+      initial .acc: [ZirType] = [];
+      while i < primal_params.len;
+      acc' = match primal_params[i] { #outOfBounds -> acc, pf -> acc.push(tangent_zir_type_local(pf.ty)) };
+    }.acc;
+    edge_fact_typed(#tuple(ts))
+  }
+}
+
+/// Emits a structurally valid dummy seed value of type [ty] in [rid] for a deferred AD function.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ad.rs::emit_seed_val`.
+emit_seed_val(ctx: ZirLowerer, rid: RegionId, ty: ZirType, span: Span) -> (ZirLowerer, ValueId) = match ty {
+  #f64 -> zir_emit_const(ctx, rid, #f64(CanonF64(bits: AD_ZERO_FLOAT_BITS)), edge_fact_typed(#f64), span),
+  #f32 -> zir_emit_const(ctx, rid, #f32(CanonF32(bits: AD_ZERO_FLOAT_BITS)), edge_fact_typed(#f32), span),
+  #int -> zir_emit_const(ctx, rid, #int(AD_ZERO_INT), edge_fact_typed(#int), span),
+  #bool -> zir_emit_const(ctx, rid, #bool(false), edge_fact_typed(#bool), span),
+  #unit -> zir_emit_const(ctx, rid, #unit, edge_fact_typed(#unit), span),
+  #tuple(elems) -> {
+    st = loop i {
+      initial .c = ctx;
+      initial .vs: [ValueId] = [];
+      while i < elems.len;
+      el_ty = elems[i] else #outOfBounds -> #f64;
+      (c1, ev) = emit_seed_val(c, rid, el_ty, span);
+      c' = c1;
+      vs' = vs.push(ev);
+    };
+    zir_emit_prim(st.c, rid, #tupleMake, st.vs, edge_fact_typed(#tuple(elems)), span)
+  },
+  _ -> zir_emit_const(ctx, rid, #unit, edge_fact_typed(#unit), span),
+};
+
+/// Allocates a seed top-level ZIR function with signature `(param_facts -> ret_fact)` whose body will be
+/// rewritten during post-lowering AD finalization.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ad.rs::alloc_ad_seed_fn`.
+alloc_ad_seed_fn(
+  ctx: ZirLowerer,
+  ad_st: PendingAdState,
+  param_facts: [EdgeFact],
+  ret_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, PendingAdState, FuncId) {
+  specs = loop i {
+    initial .acc: [ParamSpec] = [];
+    while i < param_facts.len;
+    pf = param_facts[i] else #outOfBounds -> edge_fact_unknown();
+    acc' = acc.push(param_spec_new(pf));
+  }.acc;
+  (c0, rid, _) = zir_create_region(ctx, #function, specs);
+  (c1, ph) = emit_seed_val(c0, rid, ret_fact.ty, span);
+  c2 = zir_set_region_results(c1, rid, [ph]);
+  (st1, name) = pending_ad_fresh_name(ad_st);
+  (c3, fid) = match builder_add_function(c2.builder, name, rid, false, span) {
+    #err(ze) -> (c2 with { err = #zir(ze) }, 0),
+    (b1, f) -> (c2 with { builder = b1 }, f),
+  };
+  (c3, st1, fid)
+}
+
+/// Lifts an inline primal lambda expression [lam_eid] into a deferred top-level ZIR function so Layer-2 AD
+/// can differentiate it uniformly with named functions.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ad.rs::alloc_inline_lambda_helper`.
+alloc_inline_lambda_helper(
+  ctx: ZirLowerer,
+  ad_st: PendingAdState,
+  lam_eid: ExprId,
+  params: [Param],
+  body_expr: ExprId,
+  ret_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, PendingAdState, FuncId, [EdgeFact]) {
+  param_facts = loop i {
+    initial .acc: [EdgeFact] = [];
+    while i < params.len;
+    pf = match params[i] {
+      #outOfBounds -> edge_fact_unknown(),
+      p -> match ctx.binder_defs.get(sym_span_key(p.name, p.span)) {
+        #notFound -> edge_fact_unknown(),
+        d -> zir_def_fact_ro(ctx, d),
+      },
+    };
+    acc' = acc.push(pf);
+  }.acc;
+  match ad_st.lambda_funcs.get(lam_eid) {
+    #notFound -> {
+      specs = loop i {
+        initial .acc: [ParamSpec] = [];
+        while i < params.len;
+        pf = param_facts[i] else #outOfBounds -> edge_fact_unknown();
+        sp = match params[i] { #outOfBounds -> param_spec_new(pf), p -> param_spec_named(p.name, pf) };
+        acc' = acc.push(sp);
+      }.acc;
+      (c0, body_rid, param_vids) = zir_create_region(ctx, #function, specs);
+      (c1, ph) = emit_seed_val(c0, body_rid, ret_fact.ty, span);
+      c2 = zir_set_region_results(c1, body_rid, [ph]);
+      (st1, name) = pending_ad_fresh_name(ad_st);
+      (c3, fid) = match builder_add_function(c2.builder, name, body_rid, false, span) {
+        #err(ze) -> (c2 with { err = #zir(ze) }, 0),
+        (b1, f) -> (c2 with { builder = b1 }, f),
+      };
+      pending = PendingInlineLambda(body_rid:, param_vids:, ast_params: params, body_expr:);
+      st2 = st1 with {
+        inline_lambdas = st1.inline_lambdas.push(pending),
+        lambda_funcs = st1.lambda_funcs.set(lam_eid, fid),
+      };
+      (c3, st2, fid, param_facts)
+    },
+    existing_fid -> (ctx, ad_st, existing_fid, param_facts),
+  }
+}
+
+/// Ensures a seed AD function exists for call site [call_id] and returns its [AdCallFinish] payload.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ad.rs::ensure_ad_func`.
+ensure_ad_func(
+  ctx: ZirLowerer,
+  ad_st: PendingAdState,
+  call_id: ExprId,
+  plan: AdCallPlan,
+  primal_fid: FuncId,
+  primal_params: [EdgeFact],
+  primal_ret: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, PendingAdState, AdCallFinish) {
+  (ad_param_facts, ad_ret_fact) = ad_func_signature(plan.kind, primal_params, primal_ret);
+  (c1, st1, ad_fid) = match ad_st.by_call.get(call_id) {
+    #notFound -> {
+      (ca, sta, fid) = alloc_ad_seed_fn(ctx, ad_st, ad_param_facts, ad_ret_fact, span);
+      stb = pending_ad_push_plan(sta, call_id, fid, primal_fid, plan);
+      (ca, stb, fid)
+    },
+    existing -> (ctx, ad_st, existing),
+  };
+  fin = AdCallFinish(
+    ad_fid:,
+    primal_fid:,
+    mode: plan.mode,
+    ad_param_facts:,
+    ad_ret_fact:,
+    primal_ret_fact: primal_ret,
+  );
+  (c1, st1, fin)
+}
+
+/// Completes a surface AD or symbolic call site across all three [AdInvokeMode] modes:
+/// - `#directApply`: emits a direct `#apply` to `fin.ad_fid`.
+/// - `#returnClosure`: wraps `fin.ad_fid` in a `#lambda` closure with `fin.ad_param_facts`.
+/// - `#vjpPair`: evaluates `y = primal_fid(args)` and builds `(y, (dy) -> ad_fid(args..., dy))`.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_ad.rs::finish_ad_call`.
-finish_ad_call(ctx: ZirLowerer, fin: AdCallFinish, args: [ValueId], span: Span) -> (ZirLowerer, ValueId) {
-  zir_emit_apply(ctx, ctx.cur_region, #direct(fin.ad_fid), args, fin.ad_ret_fact, span)
+finish_ad_call(ctx: ZirLowerer, fin: AdCallFinish, args: [ValueId], span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = match fin.mode {
+  #directApply -> zir_emit_apply(ctx, ctx.cur_region, #direct(fin.ad_fid), args, fin.ad_ret_fact, span),
+  #returnClosure -> emit_ad_closure_wrapper(ctx, fin, span),
+  #vjpPair -> emit_vjp_pullback_pair(ctx, fin, args, span),
+};
+
+/// Wraps `fin.ad_fid` in a zero-capture `#lambda` forwarding all parameters directly.
+local emit_ad_closure_wrapper(ctx: ZirLowerer, fin: AdCallFinish, span: Span) -> (ZirLowerer, ValueId) {
+  specs = loop i {
+    initial .acc: [ParamSpec] = [];
+    while i < fin.ad_param_facts.len;
+    pf = fin.ad_param_facts[i] else #outOfBounds -> edge_fact_unknown();
+    acc' = acc.push(param_spec_new(pf));
+  }.acc;
+  param_tys = loop i {
+    initial .acc: [ZirType] = [];
+    while i < fin.ad_param_facts.len;
+    pf = fin.ad_param_facts[i] else #outOfBounds -> edge_fact_unknown();
+    acc' = acc.push(pf.ty);
+  }.acc;
+  (c0, lam_rid, pvals) = zir_create_region(ctx, #lambda, specs);
+  (c1, res) = zir_emit_apply(c0, lam_rid, #direct(fin.ad_fid), pvals, fin.ad_ret_fact, span);
+  c2 = zir_set_region_results(c1, lam_rid, [res]);
+  fn_fact = edge_fact_typed(#func(param_tys, [fin.ad_ret_fact.ty]));
+  zir_emit_lambda(c2, c2.cur_region, lam_rid, specs.len, [], fn_fact, span)
+}
+
+/// Emits `(primal_fid(args), (cotangent) -> ad_fid(args..., cotangent))` for `vjp(f, x...)`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_ad.rs::emit_vjp_pullback_pair`.
+local emit_vjp_pullback_pair(ctx: ZirLowerer, fin: AdCallFinish, args: [ValueId], span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  reg = ctx.cur_region;
+  (c0, y_val) = zir_emit_apply(ctx, reg, #direct(fin.primal_fid), args, fin.primal_ret_fact, span);
+  cot_fact = ad_tangent_fact(fin.primal_ret_fact.ty);
+  specs = loop i {
+    initial .acc: [ParamSpec] = [param_spec_new(cot_fact)];
+    while i < args.len;
+    pf = fin.ad_param_facts[i] else #outOfBounds -> edge_fact_unknown();
+    acc' = acc.push(param_spec_new(pf));
+  }.acc;
+  (c1, pb_rid, pb_params) = zir_create_region(c0, #lambda, specs);
+  cot_vid = get_int_or(pb_params, 0, 0);
+  call_args = loop i {
+    initial .acc: [ValueId] = [];
+    while i < args.len;
+    acc' = acc.push(get_int_or(pb_params, i + 1, 0));
+  }.acc.push(cot_vid);
+  (c2, grad_val) = zir_emit_apply(c1, pb_rid, #direct(fin.ad_fid), call_args, fin.ad_ret_fact, span);
+  c3 = zir_set_region_results(c2, pb_rid, [grad_val]);
+  pb_fn_ty = #func([cot_fact.ty], [fin.ad_ret_fact.ty]);
+  (c4, pb_val) = zir_emit_lambda(c3, reg, pb_rid, 1, args, edge_fact_typed(pb_fn_ty), span);
+  pair_ty = #tuple([fin.primal_ret_fact.ty, pb_fn_ty]);
+  zir_emit_prim(c4, reg, #tupleMake, [y_val, pb_val], edge_fact_typed(pair_ty), span)
 }
 
 /// Re-export helper forwarding to `emit_min_max_gamma` matching `lower_ad.rs`.
@@ -123,6 +444,3 @@ ad_emit_min_max(ctx: ZirLowerer, is_min: bool, a: ValueId, b: ValueId, ret_fact:
   ZirLowerer,
   ValueId,
 ) = emit_min_max_gamma(ctx, is_min, a, b, ret_fact, span);
-
-/// Builds a default tangent `EdgeFact` for [ty].
-ad_tangent_fact(ty: ZirType) -> EdgeFact = edge_fact_typed(tangent_zir_type_local(ty));

@@ -1,18 +1,61 @@
-//! `for`-comprehension iterator classification, body-item decomposition, and guard `Gamma` helpers.
+//! Canonical `Range`, `Array`, `Set`, and `Map` `for`-generator classification, iterator preparation,
+//! key-value element binding, atom-error guard emission, and lazy guard `Gamma` helpers backing
+//! `lower_gen_for.zed`.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_gen_for_ops.rs
+
+import intern.interner.{SymId};
 
 import span.types.{Span};
 
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
 
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr.{ForGen};
+
 import syntax.ast.ids.{ExprId, StmtId};
 
-import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
 
 import zir.ir_ids.{RegionId, ValueId};
 
-import check.elab.lower_expr_step.{ZirLowerer, zir_create_region, zir_emit_gamma, zir_set_region_results};
+import check.elab.block_elab.stdio_push.{
+  append_port_param_specs,
+  collect_region_ports,
+  emit_if_gamma_with_ports,
+  inherit_parent_port_states,
+  seed_region_ports,
+};
+
+import check.elab.lower_gen_for_ops_guards.{open_for_guard_gamma_impl};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_bind_def,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_expr_fact,
+  zir_set_region_results,
+};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+/// Sentinel invalid AST/ZIR handle used for safe out-of-bounds array fallbacks.
+local INVALID_ID = -1;
+
+/// Step increment constant `1` for `for`-comprehension rank advancement.
+local STEP_ONE = 1;
+
+/// Fixed slot index for carried loop index `i` in `for`-comprehension `Theta` parameters.
+local SLOT_IDX = 0;
+
+/// Fixed slot index for carried iterable length `len` in `for`-comprehension `Theta` parameters.
+local SLOT_LEN = 1;
 
 /// Source iterable representation classified from the generator `EdgeFact`.
 ///
@@ -24,15 +67,108 @@ type ForIterKind = #intRange | #array | #map | #set;
 /// Mirrors `ForBodyItem`.
 type ForBodyItem = #stmt(StmtId) | #guard(ExprId) | #breakStmt(StmtId) | #yieldExpr(ExprId);
 
+/// Full iterable classification returned by [classify_for_iter_full].
+///
+/// Mirrors the tuple returned by `classify_for_iter_fact` in `lower_gen_for_ops.rs`.
+struct ForIterInfo {
+  kind: ForIterKind,
+  key_fact: EdgeFact,
+  elem_fact: EdgeFact,
+  iter_src_fact: EdgeFact,
+  can_atom: bool,
+}
+
+/// Result of opening one lazy `for` guard `Gamma` (either `where`, `while`, `until`, or `break`).
+struct OpenedForGamma {
+  parent: RegionId,
+  pred: ValueId,
+  fwd: [ValueId],
+  false_br: RegionId,
+  true_br: RegionId,
+  run_reg: RegionId,
+  run_params: [ValueId],
+}
+
+/// Strips union atom arms from [ty], returning `(core_non_atom_ty, can_be_atom)`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_for_ops.rs::strip_union_atoms`.
+strip_union_atoms(ty: ZirType) -> (ZirType, bool) = match ty {
+  #atomAny -> (#unknown, true),
+  #atomSym(_) -> (#unknown, true),
+  #unknown -> (#unknown, true),
+  #union(arms) -> {
+    st = loop i {
+      initial .non_atoms: [ZirType] = [];
+      initial .saw_atom = false;
+      while i < arms.len;
+      (na1, sa1) = match arms[i] {
+        #outOfBounds -> (non_atoms, saw_atom),
+        #atomAny -> (non_atoms, true),
+        #atomSym(_) -> (non_atoms, true),
+        other -> (non_atoms.push(other), saw_atom),
+      };
+      non_atoms' = na1;
+      saw_atom' = sa1;
+    };
+    pure: ZirType = if st.non_atoms.len == 1 { st.non_atoms[0] else #outOfBounds -> #unknown } else {
+      #unknown
+    };
+    (pure, st.saw_atom || pure is #unknown)
+  },
+  other -> (other, false),
+};
+
 /// Classifies the iterable carrier of a `for` generator from its `EdgeFact`.
 ///
 /// Mirrors `classify_for_iter_fact`.
-classify_for_iter_fact(fact: EdgeFact) -> ForIterKind = match fact.ty {
-  #range(_) -> #intRange,
-  #map(_, _) -> #map,
-  #set(_) -> #set,
-  _ -> #array,
-};
+classify_for_iter_fact(fact: EdgeFact) -> ForIterKind = classify_for_iter_full(fact).kind;
+
+/// Classifies a `for` generator's full iterable kind, key/element/source `EdgeFact`s, and atom-fallibility.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_for_ops.rs::classify_for_iter_fact`.
+classify_for_iter_full(raw_fact: EdgeFact) -> ForIterInfo {
+  (core_ty, can_atom) = strip_union_atoms(raw_fact.ty);
+  match core_ty {
+    #range(inner) -> ForIterInfo(
+      kind: #intRange,
+      key_fact: edge_fact_typed(#int),
+      elem_fact: edge_fact_typed(inner),
+      iter_src_fact: edge_fact_typed(core_ty),
+      can_atom:,
+    ),
+    #set(inner) -> {
+      elem = edge_fact_typed(inner);
+      ForIterInfo(
+        kind: #set,
+        key_fact: elem,
+        elem_fact: elem,
+        iter_src_fact: edge_fact_typed(#array(inner)),
+        can_atom:,
+      )
+    },
+    #map(kt, vt) -> ForIterInfo(
+      kind: #map,
+      key_fact: edge_fact_typed(kt),
+      elem_fact: edge_fact_typed(vt),
+      iter_src_fact: edge_fact_typed(#tuple([#array(kt), #array(vt)])),
+      can_atom:,
+    ),
+    #array(inner) -> ForIterInfo(
+      kind: #array,
+      key_fact: edge_fact_typed(#int),
+      elem_fact: edge_fact_typed(inner),
+      iter_src_fact: edge_fact_typed(core_ty),
+      can_atom:,
+    ),
+    _ -> ForIterInfo(
+      kind: #array,
+      key_fact: edge_fact_typed(#int),
+      elem_fact: edge_fact_unknown(),
+      iter_src_fact: edge_fact_unknown(),
+      can_atom:,
+    ),
+  }
+}
 
 /// Decomposes a `for` comprehension body expression [body_expr] into ordered [ForBodyItem]s.
 decompose_for_body(ast: AstArena, body_expr: ExprId) -> [ForBodyItem] = match arena_expr(ast, body_expr) {
@@ -40,7 +176,7 @@ decompose_for_body(ast: AstArena, body_expr: ExprId) -> [ForBodyItem] = match ar
     items0 = loop i {
       initial .acc: [ForBodyItem] = [];
       while i < b.stmts.len;
-      sid = b.stmts[i] else #outOfBounds -> -1;
+      sid = b.stmts[i] else #outOfBounds -> INVALID_ID;
       item: ForBodyItem = match arena_stmt(ast, sid) {
         #while(c) -> #guard(c),
         #until(c) -> #guard(c),
@@ -53,6 +189,272 @@ decompose_for_body(ast: AstArena, body_expr: ExprId) -> [ForBodyItem] = match ar
   },
   _ -> [#yieldExpr(body_expr)],
 };
+
+/// Materializes `(iter_src, len_val)` in [reg] for `Range`, `Array`, `Set`, or `Map` iterables.
+///
+/// Mirrors `prepare_iter_src_and_len`.
+prepare_iter_src_and_len(
+  ctx: ZirLowerer,
+  info: ForIterInfo,
+  reg: RegionId,
+  raw_iter: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId, ValueId) {
+  int_f = for_rank_fact();
+  match info.kind {
+    #intRange -> {
+      (c1, len) = zir_emit_prim(ctx, reg, #rangeLen, [raw_iter], int_f, span);
+      (c1, raw_iter, len)
+    },
+    #array -> {
+      (c1, len) = zir_emit_prim(ctx, reg, #arrayLen, [raw_iter], int_f, span);
+      (c1, raw_iter, len)
+    },
+    #set -> {
+      (c1, arr) = zir_emit_prim(ctx, reg, #seqOrderedValues, [raw_iter], info.iter_src_fact, span);
+      (c2, len) = zir_emit_prim(c1, reg, #arrayLen, [arr], int_f, span);
+      (c2, arr, len)
+    },
+    #map -> {
+      kf = edge_fact_typed(#array(info.key_fact.ty));
+      vf = edge_fact_typed(#array(info.elem_fact.ty));
+      (c1, keys) = zir_emit_prim(ctx, reg, #mapKeys, [raw_iter], kf, span);
+      (c2, vals) = zir_emit_prim(c1, reg, #mapValues, [raw_iter], vf, span);
+      (c3, len) = zir_emit_prim(c2, reg, #arrayLen, [keys], int_f, span);
+      (c4, pair) = zir_emit_prim(c3, reg, #tupleMake, [keys, vals], info.iter_src_fact, span);
+      (c4, pair, len)
+    },
+  }
+}
+
+/// Extracts `(key_val, elem_val)` for the current iteration index [idx_v] of [src_v] in [reg].
+///
+/// Mirrors `extract_for_kv`.
+extract_for_kv(
+  ctx: ZirLowerer,
+  info: ForIterInfo,
+  reg: RegionId,
+  idx_v: ValueId,
+  src_v: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId, ValueId) = match info.kind {
+  #intRange -> {
+    (c1, elem) = zir_emit_prim(ctx, reg, #rangeGet, [src_v, idx_v], info.elem_fact, span);
+    (c1, idx_v, elem)
+  },
+  #array -> {
+    (c1, elem) = zir_emit_prim(ctx, reg, #arrayGet, [src_v, idx_v], info.elem_fact, span);
+    (c1, idx_v, elem)
+  },
+  #set -> {
+    (c1, elem) = zir_emit_prim(ctx, reg, #arrayGet, [src_v, idx_v], info.elem_fact, span);
+    (c1, elem, elem)
+  },
+  #map -> {
+    kf = edge_fact_typed(#array(info.key_fact.ty));
+    vf = edge_fact_typed(#array(info.elem_fact.ty));
+    (c1, keys) = zir_emit_prim(ctx, reg, #tupleGet(SLOT_IDX), [src_v], kf, span);
+    (c2, vals) = zir_emit_prim(c1, reg, #tupleGet(SLOT_LEN), [src_v], vf, span);
+    (c3, k) = zir_emit_prim(c2, reg, #arrayGet, [keys, idx_v], info.key_fact, span);
+    (c4, v) = zir_emit_prim(c3, reg, #arrayGet, [vals, idx_v], info.elem_fact, span);
+    (c4, k, v)
+  },
+};
+
+/// Binds `for` generator clause binders (`v` or `k -> v`) in [ctx] at the current iteration step.
+///
+/// Mirrors `bind_for_elem`.
+bind_for_elem_clause(
+  ctx: ZirLowerer,
+  clause: ForGen,
+  info: ForIterInfo,
+  reg: RegionId,
+  idx_v: ValueId,
+  src_v: ValueId,
+  span: Span,
+) -> ZirLowerer {
+  (c1, key_v, elem_v) = extract_for_kv(ctx, info, reg, idx_v, src_v, span);
+  if clause.binders.len >= 2 {
+    c2 = bind_one_for_target(c1, clause.binders[0] else #outOfBounds -> #wild, clause.span, key_v);
+    bind_one_for_target(c2, clause.binders[1] else #outOfBounds -> #wild, clause.span, elem_v)
+  } else if clause.binders.len == 1 {
+    bind_one_for_target(c1, clause.binders[0] else #outOfBounds -> #wild, clause.span, elem_v)
+  } else { c1 }
+}
+
+/// Binds one `#name` target of a `for` generator clause to [val] if its `DefId` is registered.
+local bind_one_for_target(
+  ctx: ZirLowerer,
+  target: BindTarget,
+  span: Span,
+  val: ValueId,
+) -> ZirLowerer = match target {
+  #name(sym) -> match ctx.binder_defs.get(sym_span_key(sym, span)) {
+    #notFound -> ctx,
+    did -> zir_bind_def(ctx, did, sym, val),
+  },
+  #wild -> ctx,
+};
+
+/// Builds the 6 fixed `for`-loop carried `ParamSpec`s plus any threaded capability ports.
+///
+/// Mirrors `for_carried_specs`.
+for_carried_param_specs(iter_src_fact: EdgeFact, acc_fact: EdgeFact, port_syms: [SymId]) -> [ParamSpec] {
+  base = [
+    param_spec_new(for_rank_fact()),
+    param_spec_new(for_rank_fact()),
+    param_spec_new(iter_src_fact),
+    param_spec_new(acc_fact),
+    param_spec_new(edge_fact_typed(#bool)),
+    param_spec_new(edge_fact_unknown()),
+  ];
+  append_port_param_specs(base, port_syms)
+}
+
+/// Emits `(idx + 1) < len` in [reg], returning `(ctx', next_i, cont_lt)`.
+///
+/// Mirrors `emit_for_step_lt`.
+emit_for_step_lt(ctx: ZirLowerer, reg: RegionId, idx_v: ValueId, len_v: ValueId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+  ValueId,
+) {
+  int_f = for_rank_fact();
+  (c1, one) = zir_emit_const(ctx, reg, #int(STEP_ONE), int_f, span);
+  (c2, next_i) = zir_emit_prim(c1, reg, #add, [idx_v, one], int_f, span);
+  (c3, lt) = zir_emit_prim(c2, reg, #lt, [next_i, len_v], edge_fact_typed(#bool), span);
+  (c3, next_i, lt)
+}
+
+/// Opens the atom-error short-circuit `Gamma` guarding a fallible `for` iterable in [owner].
+///
+/// Mirrors `open_for_iter_atom_guard`.
+open_for_iter_atom_guard(
+  ctx: ZirLowerer,
+  owner: RegionId,
+  raw_iter_val: ValueId,
+  inherited_acc: ValueId | #none,
+  span: Span,
+) -> (ZirLowerer, ValueId, RegionId, RegionId, ValueId) {
+  bool_f = edge_fact_typed(#bool);
+  (c1, is_atom) = zir_emit_prim(ctx, owner, #isAnyAtom, [raw_iter_val], bool_f, span);
+  (c2, br_ok, _) = zir_create_region(c1, #gammaBranch, []);
+  (c3, br_err, _) = zir_create_region(c2, #gammaBranch, []);
+  c4 = inherit_parent_port_states(inherit_parent_port_states(c3, owner, br_ok), owner, br_err);
+  (c5, err_out) = match inherited_acc {
+    #none -> (zir_set_region_results(c4, br_err, [raw_iter_val]), raw_iter_val),
+    dummy_acc -> {
+      (ca, tv) = zir_emit_const(c4, br_err, #bool(true), bool_f, span);
+      unk = edge_fact_unknown();
+      (cb, tup) = zir_emit_prim(ca, br_err, #tupleMake, [dummy_acc, tv, raw_iter_val], unk, span);
+      (zir_set_region_results(cb, br_err, [tup]), tup)
+    },
+  };
+  (c5 with { cur_region = br_ok }, is_atom, br_ok, br_err, err_out)
+}
+
+/// Closes an opened atom-error iterable guard `Gamma`, merging `(ok_v, err_v)` with port threading.
+///
+/// Mirrors `close_for_iter_atom_guard`.
+close_for_iter_atom_guard(
+  ctx: ZirLowerer,
+  owner: RegionId,
+  is_atom: ValueId,
+  br_ok: RegionId,
+  br_err: RegionId,
+  ok_v: ValueId,
+  err_v: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  c1 = zir_set_region_results(ctx, br_ok, [ok_v]) with { cur_region = owner };
+  emit_if_gamma_with_ports(c1, owner, is_atom, br_ok, br_err, ok_v, err_v, edge_fact_unknown(), span)
+}
+
+/// Opens a lazy guard `Gamma` inside a `for` loop body (`where`, `while`, `until`, or `break`).
+open_for_guard_gamma(
+  ctx: ZirLowerer,
+  cur_reg: RegionId,
+  cur_params: [ValueId],
+  specs: [ParamSpec],
+  port_syms: [SymId],
+  pred: ValueId,
+  continue_on_skip: bool,
+  skip_is_true_branch: bool,
+  err_override: ValueId | #none,
+  span: Span,
+) -> (ZirLowerer, OpenedForGamma) {
+  (c1, r) = open_for_guard_gamma_impl(
+    ctx,
+    cur_reg,
+    cur_params,
+    specs,
+    port_syms,
+    pred,
+    continue_on_skip,
+    skip_is_true_branch,
+    err_override,
+    span,
+  );
+  (
+    c1,
+    OpenedForGamma(
+      parent: r.parent,
+      pred: r.pred,
+      fwd: r.fwd,
+      false_br: r.false_br,
+      true_br: r.true_br,
+      run_reg: r.run_reg,
+      run_params: r.run_params,
+    ),
+  )
+}
+
+/// Opens a fallible-aware guard step (`#isAnyAtom` guard if [cond_expr] is non-bool, then main guard).
+///
+/// Mirrors `open_for_guard_step`.
+open_for_guard_step_gammas(
+  ctx: ZirLowerer,
+  cur_reg: RegionId,
+  cur_params: [ValueId],
+  specs: [ParamSpec],
+  port_syms: [SymId],
+  cond_expr: ExprId,
+  g_val: ValueId,
+  continue_on_skip: bool,
+  skip_is_true_branch: bool,
+  span: Span,
+) -> (ZirLowerer, RegionId, [ValueId], [OpenedForGamma]) {
+  (_, cond_ef) = zir_expr_fact(ctx, cond_expr);
+  (c1, r1, p1, gs1) = if !(cond_ef.ty is #bool) {
+    (ca, is_atom) = zir_emit_prim(ctx, cur_reg, #isAnyAtom, [g_val], edge_fact_typed(#bool), span);
+    (cb, og) = open_for_guard_gamma(
+      ca,
+      cur_reg,
+      cur_params,
+      specs,
+      port_syms,
+      is_atom,
+      false,
+      true,
+      g_val,
+      span,
+    );
+    (cb, og.run_reg, og.run_params, [og])
+  } else { (ctx, cur_reg, cur_params, []) };
+  (c2, og2) = open_for_guard_gamma(
+    c1,
+    r1,
+    p1,
+    specs,
+    port_syms,
+    g_val,
+    continue_on_skip,
+    skip_is_true_branch,
+    #none,
+    span,
+  );
+  (c2, og2.run_reg, og2.run_params, gs1 ++ [og2])
+}
 
 /// Opens a guarded `Gamma` branch pair for a `for ... where guard` filter pushing element `elem_v` only when
 /// [guard_v] is `true`.

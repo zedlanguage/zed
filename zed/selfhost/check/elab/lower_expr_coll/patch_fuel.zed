@@ -1,0 +1,365 @@
+//! `Theta`-loop ZIR lowering for `Map.patch` and `Array.patch` inside `@fuel`-annotated functions so runtime
+//! back-edge fuel consumption matches `zed-kernel`'s `Term::Gen` semantics bit-for-bit across all 4 tiers.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch_fuel.rs
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_coll.patch.{
+  PATCH_ZERO,
+  PatchAtoms,
+  emit_counted_theta,
+  emit_is_patch_failure,
+  emit_map_patch_unfueled,
+  patch_atoms_lookup,
+  patch_bool_fact,
+  patch_emit_atom,
+  patch_emit_int,
+  patch_int_fact,
+};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_apply,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+/// Dispatches `Map.patch` lowering between `@fuel` `Theta`-loop emission and direct `#collPatch` emission.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch.rs::emit_map_patch`.
+emit_map_patch(
+  ctx: ZirLowerer,
+  map_v: ValueId,
+  delta_v: ValueId,
+  ranked: bool,
+  delta_expr: ExprId | #none,
+  in_fuel_fn: bool,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = if in_fuel_fn {
+  emit_map_patch_fueled(ctx, map_v, delta_v, ranked, fact, span)
+} else { emit_map_patch_unfueled(ctx, map_v, delta_v, ranked, delta_expr, fact, span) };
+
+/// Emits `Theta`-loop ZIR for dynamic `m.patch(delta)` inside a `@fuel` function.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch_fuel.rs::emit_map_patch_fueled`.
+emit_map_patch_fueled(
+  ctx: ZirLowerer,
+  map_v: ValueId,
+  delta_v: ValueId,
+  ranked: bool,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  reg = ctx.cur_region;
+  (c0, atoms) = patch_atoms_lookup(ctx);
+  unk = edge_fact_unknown();
+  (c1, keys) = zir_emit_prim(c0, reg, #mapKeys, [delta_v], unk, span);
+  (c2, n_keys) = zir_emit_prim(c1, reg, #arrayLen, [keys], patch_int_fact(), span);
+  emit_counted_theta(
+    c2,
+    reg,
+    n_keys,
+    map_v,
+    fact,
+    span,
+    (c, th, idx, acc) -> {
+      (ca, k) = zir_emit_prim(c, th, #arrayGet, [keys, idx], unk, span);
+      (cb, raw_e) = zir_emit_prim(ca, th, #mapGet, [delta_v, k], unk, span);
+      if ranked {
+        (cc, edits) = zir_emit_prim(cb, th, #mapValues, [raw_e], unk, span);
+        (cd, n_ed) = zir_emit_prim(cc, th, #arrayLen, [edits], patch_int_fact(), span);
+        emit_counted_theta(
+          cd,
+          th,
+          n_ed,
+          acc,
+          fact,
+          span,
+          (c2_in, th2, eidx, acc2) -> {
+            (ce, ed) = zir_emit_prim(c2_in, th2, #arrayGet, [edits, eidx], unk, span);
+            emit_apply_map_edit(ce, th2, acc2, k, ed, atoms, fact, span)
+          },
+        )
+      } else { emit_apply_map_edit(cb, th, acc, k, raw_e, atoms, fact, span) }
+    },
+  )
+}
+
+/// Emits `Theta`-loop ZIR for dynamic rank-level array `xs.patch(delta)` inside a `@fuel` function.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch_fuel.rs::emit_array_patch_fueled`.
+emit_array_patch_fueled(
+  ctx: ZirLowerer,
+  arr_v: ValueId,
+  delta_v: ValueId,
+  ranked: bool,
+  check_oob: bool,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  reg = ctx.cur_region;
+  (c0, atoms) = patch_atoms_lookup(ctx);
+  unk = edge_fact_unknown();
+  (c1, keys) = zir_emit_prim(c0, reg, #mapKeys, [delta_v], unk, span);
+  (c2, n_keys) = zir_emit_prim(c1, reg, #arrayLen, [keys], patch_int_fact(), span);
+  if !check_oob {
+    emit_array_patch_loop(c2, reg, arr_v, delta_v, keys, n_keys, ranked, atoms, fact, span)
+  } else {
+    bf = patch_bool_fact();
+    (c3, arr_len) = zir_emit_prim(c2, reg, #arrayLen, [arr_v], patch_int_fact(), span);
+    (c4, init_ok) = zir_emit_const(c3, reg, #bool(true), bf, span);
+    (c5, all_ok) = emit_counted_theta(
+      c4,
+      reg,
+      n_keys,
+      init_ok,
+      bf,
+      span,
+      (c, th, idx, ok) -> {
+        (ca, k) = zir_emit_prim(c, th, #arrayGet, [keys, idx], patch_int_fact(), span);
+        (cb, z) = patch_emit_int(ca, th, PATCH_ZERO, span);
+        (cc, ge0) = zir_emit_prim(cb, th, #ge, [k, z], bf, span);
+        (cd, ltn) = zir_emit_prim(cc, th, #lt, [k, arr_len], bf, span);
+        (ce, in_b) = zir_emit_prim(cd, th, #and, [ge0, ltn], bf, span);
+        zir_emit_prim(ce, th, #and, [ok, in_b], bf, span)
+      },
+    );
+    (c6, br_oob, _) = zir_create_region(c5, #gammaBranch, []);
+    (c7, oob) = patch_emit_atom(c6, br_oob, atoms.oob, span);
+    c8 = zir_set_region_results(c7, br_oob, [oob]);
+    (c9, br_ok, _) = zir_create_region(c8, #gammaBranch, []);
+    (c10, patched) = emit_array_patch_loop(
+      c9,
+      br_ok,
+      arr_v,
+      delta_v,
+      keys,
+      n_keys,
+      ranked,
+      atoms,
+      fact,
+      span,
+    );
+    c11 = zir_set_region_results(c10, br_ok, [patched]);
+    zir_emit_gamma(c11, reg, all_ok, [], [br_oob, br_ok], fact, span)
+  }
+}
+
+/// Emits one map edit dispatch (`#set`, `#insert`, `#delete`, `#update`) with sticky failure atoms.
+local emit_apply_map_edit(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  acc: ValueId,
+  key: ValueId,
+  edit: ValueId,
+  atoms: PatchAtoms,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  bf = patch_bool_fact();
+  unk = edge_fact_unknown();
+  (c0, is_set) = zir_emit_prim(ctx, reg, #atomIs(atoms.set), [edit], bf, span);
+  (c1, br_set, _) = zir_create_region(c0, #gammaBranch, []);
+  (c2, sv) = zir_emit_prim(c1, br_set, #atomPayload, [edit], unk, span);
+  (c3, after_set) = zir_emit_prim(c2, br_set, #mapSet, [acc, key, sv], fact, span);
+  c4 = zir_set_region_results(c3, br_set, [after_set]);
+
+  (c5, br_not_set, _) = zir_create_region(c4, #gammaBranch, []);
+  (c6, is_ins) = zir_emit_prim(c5, br_not_set, #atomIs(atoms.insert), [edit], bf, span);
+  (c7, br_ins, _) = zir_create_region(c6, #gammaBranch, []);
+  (c8, after_ins) = emit_map_insert_op(c7, br_ins, acc, key, edit, atoms, fact, span);
+  c9 = zir_set_region_results(c8, br_ins, [after_ins]);
+
+  (c10, br_du, _) = zir_create_region(c9, #gammaBranch, []);
+  (c11, is_del) = zir_emit_prim(c10, br_du, #atomIs(atoms.delete), [edit], bf, span);
+  (c12, br_del, _) = zir_create_region(c11, #gammaBranch, []);
+  (c13, after_del) = emit_map_delete_op(c12, br_del, acc, key, atoms, fact, span);
+  c14 = zir_set_region_results(c13, br_del, [after_del]);
+
+  (c15, br_upd, _) = zir_create_region(c14, #gammaBranch, []);
+  (c16, after_upd) = emit_map_update_op(c15, br_upd, acc, key, edit, atoms, fact, span);
+  c17 = zir_set_region_results(c16, br_upd, [after_upd]);
+
+  (c18, r_du) = zir_emit_gamma(c17, br_du, is_del, [], [br_upd, br_del], fact, span);
+  c19 = zir_set_region_results(c18, br_du, [r_du]);
+  (c20, r_ns) = zir_emit_gamma(c19, br_not_set, is_ins, [], [br_du, br_ins], fact, span);
+  c21 = zir_set_region_results(c20, br_not_set, [r_ns]);
+  zir_emit_gamma(c21, reg, is_set, [], [br_not_set, br_set], fact, span)
+}
+
+/// Emits sticky `#insert(v)` on map [acc] at [key].
+local emit_map_insert_op(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  acc: ValueId,
+  key: ValueId,
+  edit: ValueId,
+  atoms: PatchAtoms,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  unk = edge_fact_unknown();
+  (c0, has_k) = zir_emit_prim(ctx, reg, #mapContains, [acc, key], patch_bool_fact(), span);
+  (c1, br_abs, _) = zir_create_region(c0, #gammaBranch, []);
+  (c2, iv) = zir_emit_prim(c1, br_abs, #atomPayload, [edit], unk, span);
+  (c3, inserted) = zir_emit_prim(c2, br_abs, #mapSet, [acc, key, iv], fact, span);
+  c4 = zir_set_region_results(c3, br_abs, [inserted]);
+
+  (c5, br_pres, _) = zir_create_region(c4, #gammaBranch, []);
+  (c6, old) = zir_emit_prim(c5, br_pres, #mapGet, [acc, key], unk, span);
+  (c7, sticky) = emit_is_patch_failure(c6, br_pres, old, atoms, span);
+  (c8, br_keep, _) = zir_create_region(c7, #gammaBranch, []);
+  c9 = zir_set_region_results(c8, br_keep, [acc]);
+  (c10, br_fail, _) = zir_create_region(c9, #gammaBranch, []);
+  (c11, ex) = patch_emit_atom(c10, br_fail, atoms.exists, span);
+  (c12, marked) = zir_emit_prim(c11, br_fail, #mapSet, [acc, key, ex], fact, span);
+  c13 = zir_set_region_results(c12, br_fail, [marked]);
+  (c14, pres_out) = zir_emit_gamma(c13, br_pres, sticky, [], [br_fail, br_keep], fact, span);
+  c15 = zir_set_region_results(c14, br_pres, [pres_out]);
+  zir_emit_gamma(c15, reg, has_k, [], [br_abs, br_pres], fact, span)
+}
+
+/// Emits sticky `#delete` on map [acc] at [key].
+local emit_map_delete_op(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  acc: ValueId,
+  key: ValueId,
+  atoms: PatchAtoms,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  unk = edge_fact_unknown();
+  (c0, has_k) = zir_emit_prim(ctx, reg, #mapContains, [acc, key], patch_bool_fact(), span);
+  (c1, br_abs, _) = zir_create_region(c0, #gammaBranch, []);
+  (c2, miss) = patch_emit_atom(c1, br_abs, atoms.missing, span);
+  (c3, marked) = zir_emit_prim(c2, br_abs, #mapSet, [acc, key, miss], fact, span);
+  c4 = zir_set_region_results(c3, br_abs, [marked]);
+
+  (c5, br_pres, _) = zir_create_region(c4, #gammaBranch, []);
+  (c6, old) = zir_emit_prim(c5, br_pres, #mapGet, [acc, key], unk, span);
+  (c7, sticky) = emit_is_patch_failure(c6, br_pres, old, atoms, span);
+  (c8, br_keep, _) = zir_create_region(c7, #gammaBranch, []);
+  c9 = zir_set_region_results(c8, br_keep, [acc]);
+  (c10, br_rm, _) = zir_create_region(c9, #gammaBranch, []);
+  (c11, removed) = zir_emit_prim(c10, br_rm, #mapRemove, [acc, key], fact, span);
+  c12 = zir_set_region_results(c11, br_rm, [removed]);
+  (c13, pres_out) = zir_emit_gamma(c12, br_pres, sticky, [], [br_rm, br_keep], fact, span);
+  c14 = zir_set_region_results(c13, br_pres, [pres_out]);
+  zir_emit_gamma(c14, reg, has_k, [], [br_abs, br_pres], fact, span)
+}
+
+/// Emits sticky `#update(f)` on map [acc] at [key].
+local emit_map_update_op(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  acc: ValueId,
+  key: ValueId,
+  edit: ValueId,
+  atoms: PatchAtoms,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  unk = edge_fact_unknown();
+  (c0, has_k) = zir_emit_prim(ctx, reg, #mapContains, [acc, key], patch_bool_fact(), span);
+  (c1, br_abs, _) = zir_create_region(c0, #gammaBranch, []);
+  (c2, miss) = patch_emit_atom(c1, br_abs, atoms.missing, span);
+  (c3, marked) = zir_emit_prim(c2, br_abs, #mapSet, [acc, key, miss], fact, span);
+  c4 = zir_set_region_results(c3, br_abs, [marked]);
+
+  (c5, br_pres, _) = zir_create_region(c4, #gammaBranch, []);
+  (c6, old) = zir_emit_prim(c5, br_pres, #mapGet, [acc, key], unk, span);
+  (c7, sticky) = emit_is_patch_failure(c6, br_pres, old, atoms, span);
+  (c8, br_keep, _) = zir_create_region(c7, #gammaBranch, []);
+  c9 = zir_set_region_results(c8, br_keep, [acc]);
+  (c10, br_call, _) = zir_create_region(c9, #gammaBranch, []);
+  (c11, fn_v) = zir_emit_prim(c10, br_call, #atomPayload, [edit], unk, span);
+  (c12, nv) = zir_emit_apply(c11, br_call, #indirect, [fn_v, old], unk, span);
+  (c13, updated) = zir_emit_prim(c12, br_call, #mapSet, [acc, key, nv], fact, span);
+  c14 = zir_set_region_results(c13, br_call, [updated]);
+  (c15, pres_out) = zir_emit_gamma(c14, br_pres, sticky, [], [br_call, br_keep], fact, span);
+  c16 = zir_set_region_results(c15, br_pres, [pres_out]);
+  zir_emit_gamma(c16, reg, has_k, [], [br_abs, br_pres], fact, span)
+}
+
+/// Emits the counted `Theta` loop applying rank-level array edits across [keys].
+local emit_array_patch_loop(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  arr_v: ValueId,
+  delta_v: ValueId,
+  keys: ValueId,
+  n_keys: ValueId,
+  ranked: bool,
+  atoms: PatchAtoms,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  unk = edge_fact_unknown();
+  emit_counted_theta(
+    ctx,
+    reg,
+    n_keys,
+    arr_v,
+    fact,
+    span,
+    (c, th, idx, acc) -> {
+      (ca, k) = zir_emit_prim(c, th, #arrayGet, [keys, idx], patch_int_fact(), span);
+      (cb, raw_e) = zir_emit_prim(ca, th, #mapGet, [delta_v, k], unk, span);
+      if ranked {
+        (cc, edits) = zir_emit_prim(cb, th, #mapValues, [raw_e], unk, span);
+        (cd, n_ed) = zir_emit_prim(cc, th, #arrayLen, [edits], patch_int_fact(), span);
+        emit_counted_theta(
+          cd,
+          th,
+          n_ed,
+          acc,
+          fact,
+          span,
+          (c2, th2, eidx, acc2) -> {
+            (ce, ed) = zir_emit_prim(c2, th2, #arrayGet, [edits, eidx], unk, span);
+            emit_apply_array_edit(ce, th2, acc2, k, ed, atoms, fact, span)
+          },
+        )
+      } else { emit_apply_array_edit(cb, th, acc, k, raw_e, atoms, fact, span) }
+    },
+  )
+}
+
+/// Emits one `#set` / `#update` array edit on [acc] at index [key].
+local emit_apply_array_edit(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  acc: ValueId,
+  key: ValueId,
+  edit: ValueId,
+  atoms: PatchAtoms,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  unk = edge_fact_unknown();
+  (c0, is_set) = zir_emit_prim(ctx, reg, #atomIs(atoms.set), [edit], patch_bool_fact(), span);
+  (c1, br_set, _) = zir_create_region(c0, #gammaBranch, []);
+  (c2, sv) = zir_emit_prim(c1, br_set, #atomPayload, [edit], unk, span);
+  (c3, s_out) = zir_emit_prim(c2, br_set, #arraySet, [acc, key, sv], fact, span);
+  c4 = zir_set_region_results(c3, br_set, [s_out]);
+
+  (c5, br_upd, _) = zir_create_region(c4, #gammaBranch, []);
+  (c6, old) = zir_emit_prim(c5, br_upd, #arrayGet, [acc, key], unk, span);
+  (c7, fn_v) = zir_emit_prim(c6, br_upd, #atomPayload, [edit], unk, span);
+  (c8, nv) = zir_emit_apply(c7, br_upd, #indirect, [fn_v, old], unk, span);
+  (c9, u_out) = zir_emit_prim(c8, br_upd, #arraySet, [acc, key, nv], fact, span);
+  c10 = zir_set_region_results(c9, br_upd, [u_out]);
+  zir_emit_gamma(c10, reg, is_set, [], [br_upd, br_set], fact, span)
+}

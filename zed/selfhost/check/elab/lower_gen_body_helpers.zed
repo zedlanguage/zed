@@ -1,0 +1,143 @@
+//! Pure break-level, step-local indexing, and checkpoint-barrier region helpers backing `lower_gen_body.zed`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_body.rs (helper routines)
+
+import span.types.{Span};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen_parse.{BreakEntry, ParsedLoopBody};
+
+import check.elab.lower_gen_tree.{bind_completed_local, find_gen_var_slot};
+
+import check.s4_core.plan_types.{GenLoopPlan};
+
+import check.s4_core.util.{get_int_or};
+
+/// Sentinel invalid AST or slot handle.
+local INVALID_ID = -1;
+
+/// Disjoins a list of boolean break-predicate [vals] in [reg] (`false` when empty).
+///
+/// Mirrors `lower_gen_break::disjoin_bools`.
+disjoin_break_flags(ctx: ZirLowerer, reg: RegionId, vals: [ValueId], span: Span) -> (ZirLowerer, ValueId) {
+  bool_f = edge_fact_typed(#bool);
+  if vals.len == 0 { zir_emit_const(ctx, reg, #bool(false), bool_f, span) } else {
+    res = loop i {
+      initial .c = ctx;
+      initial .acc = get_int_or(vals, 0, 0);
+      while i + 1 < vals.len;
+      rhs = get_int_or(vals, i + 1, 0);
+      (c1, disj) = zir_emit_prim(c, reg, #or, [acc, rhs], bool_f, span);
+      c' = c1;
+      acc' = disj;
+    };
+    (res.c, res.acc)
+  }
+}
+
+/// Allocates `(pass_rid, brk_rid)` barrier regions for break predicate [brk_pred] and moves `cur_region`.
+open_simple_barrier_regions(ctx: ZirLowerer, brk_pred: ValueId) -> (ZirLowerer, RegionId, RegionId) {
+  (c1, pass_rid, _) = zir_create_region(ctx, #gammaBranch, []);
+  (c2, brk_rid, _) = zir_create_region(c1, #gammaBranch, []);
+  c3 = zir_set_region_results(c2, brk_rid, [brk_pred]) with { cur_region = pass_rid };
+  (c3, pass_rid, brk_rid)
+}
+
+/// Builds a `Map(SymId.raw, slot)` index over `plan.step_locals`.
+build_step_local_idx_map(plan: GenLoopPlan) -> Map(int, int) = loop i {
+  initial .m: Map(int, int) = Map();
+  while i < plan.step_locals.len;
+  m' = match plan.step_locals[i] { #outOfBounds -> m, sl -> m.set(sl.name.raw, i) };
+}.m;
+
+/// Filters [breaks] down to entries belonging to checkpoint [level].
+collect_breaks_at_level(breaks: [BreakEntry], level: int) -> [BreakEntry] = loop i {
+  initial .out: [BreakEntry] = [];
+  while i < breaks.len;
+  out' = match breaks[i] { #outOfBounds -> out, br -> if br.level == level then out.push(br) else out };
+}.out;
+
+/// Builds `Map(StmtId, level)` from parsed [breaks].
+break_level_map(breaks: [BreakEntry]) -> Map(StmtId, int) = loop i {
+  initial .m: Map(StmtId, int) = Map();
+  while i < breaks.len;
+  m' = match breaks[i] { #outOfBounds -> m, br -> m.set(br.stmt, br.level) };
+}.m;
+
+/// Reverses an integer array [xs] so `pop()` visits elements in original order.
+reverse_ints(xs: [int]) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < xs.len;
+  out' = out.push(get_int_or(xs, xs.len - 1 - i, INVALID_ID));
+}.out;
+
+/// Conjoins [guard_val] into optional accumulated boolean [acc_opt] in `ctx.cur_region`.
+conjoin_guard_bool(ctx: ZirLowerer, acc_opt: ValueId | #none, guard_val: ValueId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = match acc_opt {
+  #none -> (ctx, guard_val),
+  prev -> zir_emit_prim(ctx, ctx.cur_region, #and, [prev, guard_val], edge_fact_typed(#bool), span),
+};
+
+/// Collects uncomputed step-local slot indices that have a parsed statement in [parsed].
+collect_remaining_step_local_slots(
+  plan: GenLoopPlan,
+  computed_locals: [bool],
+  parsed: ParsedLoopBody,
+) -> [int] = loop i {
+  initial .acc: [int] = [];
+  while i < plan.step_locals.len;
+  done = computed_locals[i] else #outOfBounds -> false;
+  has_s = match parsed.step_local_by_slot[i] else #outOfBounds -> #none { #none -> false, _ -> true };
+  acc' = if !done && has_s then acc.push(i) else acc;
+}.acc;
+
+/// Resolves the `(gv_slot, rhs_expr)` pair for primed update index [uidx], or `#none`.
+primed_update_target_expr(plan: GenLoopPlan, parsed: ParsedLoopBody, uidx: int) -> (int, ExprId)
+  | #none = match parsed.primed_updates[uidx] {
+  #outOfBounds -> #none,
+  #assign(sym, expr, _) -> (find_gen_var_slot(plan, sym), expr),
+  #keyedPush(sym, _, expr, _) -> (find_gen_var_slot(plan, sym), expr),
+  #mutCall(sym, expr, _) -> (find_gen_var_slot(plan, sym), expr),
+};
+
+/// Binds an optional evaluated value [val_opt] to step-local [slot] in [ctx].
+bind_local_slot_val(
+  ctx: ZirLowerer,
+  parsed: ParsedLoopBody,
+  slot: int,
+  val_opt: ValueId | #none,
+) -> ZirLowerer = match val_opt {
+  #none -> ctx,
+  v -> match parsed.step_local_by_slot[slot] else #outOfBounds -> #none {
+    #none -> ctx,
+    stmt_i -> match parsed.step_local_stmts[stmt_i] {
+      #outOfBounds -> ctx,
+      sl -> bind_completed_local(ctx, sl, v),
+    },
+  },
+};
+
+/// Emits `cont_flag && !until_val` in [reg].
+emit_until_neg_and(ctx: ZirLowerer, reg: RegionId, cont_flag: ValueId, until_val: ValueId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  bool_f = edge_fact_typed(#bool);
+  (ca, neg_u) = zir_emit_prim(ctx, reg, #not, [until_val], bool_f, span);
+  zir_emit_prim(ca, reg, #and, [cont_flag, neg_u], bool_f, span)
+}

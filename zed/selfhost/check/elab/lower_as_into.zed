@@ -2,14 +2,18 @@
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_as_into.rs
 
-import intern.interner.{StringInterner, interner_intern};
+import intern.interner.{StringInterner, SymId, interner_intern};
 
 import kernel.term.{TermArena, term_arena_new};
 
 import kernel.value_types.{TermId};
 
+import span.types.{Span};
+
 import zir.builder.{
+  builder_attach_keypath,
   ModuleBuilder,
+  ParamSpec,
   builder_begin_function,
   builder_create_region,
   builder_finish,
@@ -22,33 +26,41 @@ import zir.builder.{
 
 import zir.builder_emit.{builder_emit_lambda, builder_emit_prim};
 
-import zir.facts.{edge_fact_typed, edge_fact_unknown};
+import zir.facts.{ZirType, edge_fact_typed, edge_fact_unknown};
 
 import zir.ir.{ZirModule};
 
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
+import zir.keypath.{
+  KeyPath,
+  OriginDescriptor,
+  ValueKeyPath,
+  keypath_root,
+  origin_with_span,
+  value_keypath_derived,
+};
+
 import zir.remap.{NodeRemapInfo, ZirInjectivityCert, ZirReindexMeta};
 
 import check.elab.{ElabError};
 
-import check.elab.lower_as_into_fold.{emit_as_into_reducer_lambda};
+import check.elab.lower_as_into_fold.{
+  ReducerOp,
+  emit_as_into_reducer_lambda,
+  nested_map_zir_type,
+  reducer_op_parse,
+};
 
 import check.elab.lower_as_into_kernel.{build_as_into_kernel_term};
 
-import check.s4_core.plan_types.{CheckedAsInto};
+import check.s4_core.plan_types.{CheckedAsInto, IntoKeyLevel};
 
 import check.s4_core.util.{get_int_or};
 
 /// Dual ZIR + kernel elaboration bundle for a checked `as ... into ...` clause.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_as_into.rs::ElaboratedAsInto`.
-///
-/// ## Fields
-/// - [module]: Validated RVSDG `ZirModule` carrying the certified `#reindex` node.
-/// - [remap_node]: `NodeId` of the emitted `#reindex` node.
-/// - [kernel_arena]: Kernel `TermArena` holding the reference semantics term.
-/// - [kernel_root]: Root `TermId` in [kernel_arena].
 struct ElaboratedAsInto {
   module: ZirModule,
   remap_node: NodeId,
@@ -56,69 +68,206 @@ struct ElaboratedAsInto {
   kernel_root: TermId,
 }
 
-/// Lowers [checked] with pre-lowered [zir_cert] into a validated `ZirModule` and matching `TermArena`.
+/// Formats synthetic pure-Zed helper functions `__kfn`, `__vfn`, and optional `__rkfn` for a checked
+/// `as`/`into` clause so key and value expressions can be parsed, resolved, type-checked, and lowered.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_as_into.rs::format_helper_functions`.
+format_as_into_helpers(checked: CheckedAsInto, reduced: bool) -> Utf8String {
+  params = build_helper_param_list(checked.key_binders, checked.val_binder);
+  key_body = format_key_body(checked.levels);
+  val_body = if checked.val_expr.len > 0 then checked.val_expr else checked.val_binder;
+  out_count = checked.levels.len;
+  in_count = checked.key_binders.len;
+  if reduced && out_count < in_count {
+    red_parts = build_reduced_key_parts(checked.levels, checked.key_binders, out_count);
+    "__kfn("
+      ++ params
+      ++ ") = "
+      ++ key_body
+      ++ ";\n__vfn("
+      ++ params
+      ++ ") = "
+      ++ val_body
+      ++ ";\n__rkfn("
+      ++ params
+      ++ ") = ("
+      ++ red_parts
+      ++ ");\n"
+  } else { "__kfn(" ++ params ++ ") = " ++ key_body ++ ";\n__vfn(" ++ params ++ ") = " ++ val_body ++ ";\n" }
+}
+
+/// Formats comma-separated helper parameter binders `(k0, ..., kn, v)`.
+local build_helper_param_list(key_binders: [Utf8String], val_binder: Utf8String) -> Utf8String {
+  ks = loop i {
+    initial .acc = "";
+    while i < key_binders.len;
+    k = key_binders[i] else #outOfBounds -> "_k";
+    acc' = if i == 0 then k else acc ++ ", " ++ k;
+  }.acc;
+  if ks.len == 0 then val_binder else ks ++ ", " ++ val_binder
+}
+
+/// Formats output key expressions into a scalar or tuple body string.
+local format_key_body(levels: [IntoKeyLevel]) -> Utf8String {
+  if levels.len == 0 { "0" } else if levels.len == 1 {
+    (levels[0] else #outOfBounds -> IntoKeyLevel(expr: "0", is_residue: false)).expr
+  } else {
+    inner = loop i {
+      initial .acc = "";
+      while i < levels.len;
+      e = (levels[i] else #outOfBounds -> IntoKeyLevel(expr: "0", is_residue: false)).expr;
+      acc' = if i == 0 then e else acc ++ ", " ++ e;
+    }.acc;
+    "(" ++ inner ++ ")"
+  }
+}
+
+/// Formats `(out_k_0, ..., dropped_k_j)` for truncated reduced reindexing.
+local build_reduced_key_parts(
+  levels: [IntoKeyLevel],
+  key_binders: [Utf8String],
+  out_count: int,
+) -> Utf8String {
+  base = loop i {
+    initial .acc = "";
+    while i < levels.len;
+    e = (levels[i] else #outOfBounds -> IntoKeyLevel(expr: "0", is_residue: false)).expr;
+    acc' = if i == 0 then e else acc ++ ", " ++ e;
+  }.acc;
+  loop i {
+    initial .acc = base;
+    initial idx = out_count;
+    while idx < key_binders.len;
+    k = key_binders[idx] else #outOfBounds -> "_k";
+    acc' = if acc.len == 0 then k else acc ++ ", " ++ k;
+    idx' = idx + 1;
+  }.acc
+}
+
+/// Lowers [checked] with pre-lowered [zir_cert] into a validated `ZirModule` (with key + value helper
+/// lambdas, attached `NodeRemapInfo` and `ValueKeyPath`, and optional reduction) and matching `TermArena`.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_as_into.rs::lower_as_into_to_zir_and_kernel`.
-///
-/// ## Params
-/// - [checked]: Checked `CheckedAsInto` clause.
-/// - [zir_cert]: Lowered `ZirInjectivityCert`.
-/// - [interner]: Symbol interner.
-///
-/// ## Returns
-/// `#ok((ElaboratedAsInto, updated_interner))` or `#err(ElabError)`.
 lower_as_into_with_cert(
   checked: CheckedAsInto,
   zir_cert: ZirInjectivityCert,
   interner: StringInterner,
 ) -> #ok((ElaboratedAsInto, StringInterner)) | #err(ElabError) {
   sp = checked.span;
-  (it1, fn_sym) = interner_intern(interner, "as_into_entry");
+  if checked.has_reduction && reducer_op_parse(checked.reduce_op) is #none {
+    return #err(#unsupportedExpr("unsupported `as`/`into` reduction operator", sp));
+  };
+  (it1, fn_sym) = interner_intern(interner, "as_into_remap");
   (it2, src_sym) = interner_intern(it1, checked.source_var);
-  (it3, k_sym) = interner_intern(it2, "k");
   unk = edge_fact_unknown();
   b0 = builder_new();
   match builder_begin_function(b0, fn_sym, [param_spec_named(src_sym, unk)], true, sp) {
     #err(ze) -> #err(#zir(ze)),
     (b1, fid, body_rid, pvals) -> {
       src_v = get_int_or(pvals, 0, 0);
-      match builder_create_region(b1, #lambda, [param_spec_named(k_sym, unk)]) {
+      match emit_identity_key_val_lambdas(b1, it2, body_rid, checked, sp) {
+        #err(e) -> #err(e),
+        (b2, it3, kfn_v, vfn_v) -> emit_reindex_and_finish(
+          b2,
+          it3,
+          fid,
+          body_rid,
+          src_v,
+          kfn_v,
+          vfn_v,
+          checked,
+          zir_cert,
+        ),
+      }
+    },
+  }
+}
+
+/// Emits the key-projection and value-projection helper `#lambda` nodes for [checked].
+local emit_identity_key_val_lambdas(
+  b0: ModuleBuilder,
+  interner: StringInterner,
+  body_rid: RegionId,
+  checked: CheckedAsInto,
+  sp: Span,
+) -> (ModuleBuilder, StringInterner, ValueId, ValueId) | #err(ElabError) {
+  unk = edge_fact_unknown();
+  k_name = if checked.key_binders.len > 0 { checked.key_binders[0] else #outOfBounds -> "k" } else { "k" };
+  (it1, k_sym) = interner_intern(interner, k_name);
+  (it2, v_sym) = interner_intern(it1, checked.val_binder);
+  specs: [ParamSpec] = [param_spec_named(k_sym, unk), param_spec_named(v_sym, unk)];
+  fn_f = edge_fact_typed(#func([#unknown, #unknown], [#unknown]));
+  match builder_create_region(b0, #lambda, specs) {
+    #err(ze) -> #err(#zir(ze)),
+    (b1, krid, kpvals) -> match builder_set_region_results(b1, krid, [get_int_or(kpvals, 0, 0)]) {
+      #err(ze) -> #err(#zir(ze)),
+      b2 -> match builder_emit_lambda(b2, body_rid, krid, 2, 1, [], fn_f, sp) {
         #err(ze) -> #err(#zir(ze)),
-        (b2, krid, kpvals) -> {
-          kv = get_int_or(kpvals, 0, 0);
-          match builder_set_region_results(b2, krid, [kv]) {
+        (b3, _, kfn_v) -> match builder_create_region(b3, #lambda, specs) {
+          #err(ze) -> #err(#zir(ze)),
+          (b4, vrid, vpvals) -> match builder_set_region_results(b4, vrid, [get_int_or(vpvals, 1, 0)]) {
             #err(ze) -> #err(#zir(ze)),
-            b3 -> {
-              fn_f = edge_fact_typed(#func([#unknown], [#unknown]));
-              match builder_emit_lambda(b3, body_rid, krid, 1, 1, [], fn_f, sp) {
-                #err(ze) -> #err(#zir(ze)),
-                (b4, _, kfn_v) -> match builder_emit_prim(b4, body_rid, #reindex, [src_v, kfn_v], unk, sp) {
-                  #err(ze) -> #err(#zir(ze)),
-                  (b5, rnode, rval) -> {
-                    rinfo = NodeRemapInfo(
-                      node: rnode,
-                      op: #reindex(ZirReindexMeta(move_kind: checked.move_kind, has_val_fn: false)),
-                      cert: #some(zir_cert),
-                      lineage: #preserve,
-                      empty_level_policy: #preserveEmpty,
-                      may_collide: false,
-                    );
-                    match builder_push_remap_unchecked(b5, rinfo) {
-                      #err(ze) -> #err(#zir(ze)),
-                      b6 -> finish_as_into_bundle(b6, it3, fid, body_rid, rnode, rval, checked),
-                    }
-                  },
-                },
-              }
+            b5 -> match builder_emit_lambda(b5, body_rid, vrid, 2, 1, [], fn_f, sp) {
+              #err(ze) -> #err(#zir(ze)),
+              (b6, _, vfn_v) -> (b6, it2, kfn_v, vfn_v),
             },
-          }
+          },
+        },
+      },
+    },
+  }
+}
+
+/// Emits `#reindex`, attaches `NodeRemapInfo` + `ValueKeyPath`, applies optional reduction, and builds the
+/// matching kernel reference term.
+local emit_reindex_and_finish(
+  b0: ModuleBuilder,
+  it0: StringInterner,
+  fid: FuncId,
+  body_rid: RegionId,
+  src_v: ValueId,
+  kfn_v: ValueId,
+  vfn_v: ValueId,
+  checked: CheckedAsInto,
+  zir_cert: ZirInjectivityCert,
+) -> #ok((ElaboratedAsInto, StringInterner)) | #err(ElabError) {
+  sp = checked.span;
+  level_tys = loop i {
+    initial .acc: [ZirType] = [];
+    while i < checked.levels.len;
+    acc' = acc.push(#unknown);
+  }.acc;
+  res_f = edge_fact_typed(nested_map_zir_type(level_tys, #unknown));
+  match builder_emit_prim(b0, body_rid, #reindex, [src_v, kfn_v, vfn_v], res_f, sp) {
+    #err(ze) -> #err(#zir(ze)),
+    (b1, rnode, rval) -> {
+      rinfo = NodeRemapInfo(
+        node: rnode,
+        op: #reindex(ZirReindexMeta(move_kind: checked.move_kind, has_val_fn: true)),
+        cert: #some(zir_cert),
+        lineage: #preserve,
+        empty_level_policy: #preserveEmpty,
+        may_collide: false,
+      );
+      match builder_push_remap_unchecked(b1, rinfo) {
+        #err(ze) -> #err(#zir(ze)),
+        b2 -> {
+          kp: ValueKeyPath = value_keypath_derived(
+            rval,
+            src_v,
+            #preserve,
+            keypath_root(),
+            origin_with_span(sp),
+          );
+          b3 = match builder_attach_keypath(b2, kp) { #err(_) -> b2, bx -> bx };
+          finish_as_into_bundle(b3, it0, fid, body_rid, rnode, rval, checked)
         },
       }
     },
   }
 }
 
-/// Attaches optional reduction fold, closes function results, and builds the kernel term.
+/// Attaches optional reduction helper, closes function results, and builds the kernel term.
 local finish_as_into_bundle(
   b6: ModuleBuilder,
   it3: StringInterner,

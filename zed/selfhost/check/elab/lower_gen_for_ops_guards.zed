@@ -1,0 +1,127 @@
+//! Lazy guard `Gamma` construction helper for `for` comprehensions.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_for_ops.rs
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+import check.elab.block_elab.stdio_push.{collect_region_ports, seed_region_ports};
+
+import check.s4_core.util.{get_int_or};
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.builder.{ParamSpec};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Index of the carried loop step counter `i`.
+local SLOT_IDX = 0;
+
+/// Index of the carried iteration length `len`.
+local SLOT_LEN = 1;
+
+/// Index of the carried iteration source `src`.
+local SLOT_SRC = 2;
+
+/// Index of the carried accumulator `acc`.
+local SLOT_ACC = 3;
+
+/// Index of the carried `stopped` flag.
+local SLOT_STOPPED = 4;
+
+/// Index of the carried error slot `err`.
+local SLOT_ERR = 5;
+
+/// Number of fixed carried slots before stdio port states.
+local FIXED_CARRIED_COUNT = 6;
+
+/// Loop counter step increment.
+local STEP_ONE = 1;
+
+/// Opened lazy guard `Gamma` frame inside a `for` loop body.
+struct OpenedForGammaRaw {
+  parent: RegionId,
+  pred: ValueId,
+  fwd: [ValueId],
+  false_br: RegionId,
+  true_br: RegionId,
+  run_reg: RegionId,
+  run_params: [ValueId],
+}
+
+/// Opens a lazy guard `Gamma` inside a `for` loop body (`where`, `while`, `until`, or `break`), returning
+/// `(ctx', OpenedForGamma)` with `ctx'.cur_region` positioned inside `run_br`.
+///
+/// Mirrors `open_for_gamma`.
+open_for_guard_gamma_impl(
+  ctx: ZirLowerer,
+  cur_reg: RegionId,
+  cur_params: [ValueId],
+  specs: [ParamSpec],
+  port_syms: [SymId],
+  pred: ValueId,
+  continue_on_skip: bool,
+  skip_is_true_branch: bool,
+  err_override: ValueId | #none,
+  span: Span,
+) -> (ZirLowerer, OpenedForGammaRaw) {
+  (c1, skip_br, ps) = zir_create_region(ctx, #gammaBranch, specs);
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  p0 = get_int_or(ps, SLOT_IDX, 0);
+  p1 = get_int_or(ps, SLOT_LEN, 0);
+  p2 = get_int_or(ps, SLOT_SRC, 0);
+  p3 = get_int_or(ps, SLOT_ACC, 0);
+  p5 = get_int_or(ps, SLOT_ERR, 0);
+  (c2, one) = zir_emit_const(c1, skip_br, #int(STEP_ONE), int_f, span);
+  (c3, next_i) = zir_emit_prim(c2, skip_br, #add, [p0, one], int_f, span);
+  (c4, cont, stopped) = if continue_on_skip {
+    (ca, cv) = zir_emit_prim(c3, skip_br, #lt, [next_i, p1], bool_f, span);
+    (cb, sv) = zir_emit_const(ca, skip_br, #bool(false), bool_f, span);
+    (cb, cv, sv)
+  } else {
+    (ca, cv) = zir_emit_const(c3, skip_br, #bool(false), bool_f, span);
+    (cb, sv) = zir_emit_const(ca, skip_br, #bool(true), bool_f, span);
+    (cb, cv, sv)
+  };
+  err_v = match err_override { #none -> p5, ov -> ov };
+  sres0 = [cont, next_i, p1, p2, p3, stopped, err_v];
+  sres = loop i {
+    initial .acc = sres0;
+    while i < port_syms.len;
+    acc' = acc.push(get_int_or(ps, FIXED_CARRIED_COUNT + i, 0));
+  }.acc;
+  c5 = zir_set_region_results(c4, skip_br, sres);
+  (c6, run_br, pr) = zir_create_region(c5, #gammaBranch, specs);
+  (false_br, true_br) = if skip_is_true_branch then (run_br, skip_br) else (skip_br, run_br);
+  fwd = collect_region_ports(c6, cur_reg, port_syms, cur_params);
+  c7 = seed_region_ports(c6, run_br, port_syms, pr, FIXED_CARRIED_COUNT) with { cur_region = run_br };
+  run_p6 = [
+    get_int_or(pr, SLOT_IDX, 0),
+    get_int_or(pr, SLOT_LEN, 0),
+    get_int_or(pr, SLOT_SRC, 0),
+    get_int_or(pr, SLOT_ACC, 0),
+    get_int_or(pr, SLOT_STOPPED, 0),
+    get_int_or(pr, SLOT_ERR, 0),
+  ];
+  opened = OpenedForGammaRaw(
+    parent: cur_reg,
+    pred:,
+    fwd:,
+    false_br:,
+    true_br:,
+    run_reg: run_br,
+    run_params: run_p6,
+  );
+  (c7, opened)
+}

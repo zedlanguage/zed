@@ -1,32 +1,106 @@
-//! Post-remap fold and truncation helpers for calculus-register `as ... into ...` ZIR lowering (`R3-02a`).
+//! ZIR reduction lowering for truncated calculus-register `as`/`into` clauses via `Theta`/`Gamma`. map-level
+//! folds over existing `zed-zir` ops (`R3-02a`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_as_into_fold.rs
 
-import intern.interner.{StringInterner, interner_intern};
+import num.error.{int_dec_str};
+
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import kernel.term_prim.{Prim};
+
+import num.float.{CanonF64};
+
+import num.float32.{CanonF32};
+
+import num.rat.{rat_one, rat_zero};
 
 import span.types.{Span};
 
 import zir.builder.{
   ModuleBuilder,
   ParamSpec,
+  builder_add_function,
   builder_create_region,
   builder_set_region_results,
   param_spec_named,
+  param_spec_new,
 };
 
-import zir.builder_emit.{builder_emit_lambda, builder_emit_prim};
+import zir.builder_emit.{builder_emit_lambda, builder_emit_prim, builder_emit_theta};
 
-import zir.facts.{edge_fact_typed, edge_fact_unknown};
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
 
-import zir.ir_ids.{RegionId, ValueId};
+import zir.ir_ids.{FuncId, RegionId, ValueId};
 
-import zir.ir_ops.{PrimOp};
+import zir.ir_ops.{ConstVal, PrimOp};
 
 import check.elab.{ElabError};
 
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_apply,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
 import check.s4_core.util.{get_int_or};
 
-/// Maps a reduction operator spelling (`"+"`, `"*"`, `"min"`, `"max"`, `"++"`) to its ZIR `PrimOp`.
+/// IEEE-754 bit pattern for `-0.0` (`f64`, additive identity preserving `-0.0 + (-0.0) == -0.0`).
+F64_NEG_ZERO_BITS = 9223372036854775808;
+
+/// IEEE-754 bit pattern for `1.0` (`f64`, multiplicative identity).
+F64_ONE_BITS = 4607182418800017408;
+
+/// IEEE-754 bit pattern for `-0.0` (`f32`, additive identity).
+F32_NEG_ZERO_BITS = 2147483648;
+
+/// IEEE-754 bit pattern for `1.0` (`f32`, multiplicative identity).
+F32_ONE_BITS = 1065353216;
+
+/// Integer zero constant for fold loop counters and additive identity.
+FOLD_ZERO = 0;
+
+/// Integer one constant for fold loop increments and multiplicative identity.
+FOLD_ONE = 1;
+
+/// Supported calculus-register `as`/`into` reduction operators.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_as_into_fold.rs::ReducerOp`.
+type ReducerOp = #add | #mul | #concat | #and | #or;
+
+/// Parses a surface reduction operator token into its typed [ReducerOp].
+reducer_op_parse(op: Utf8String) -> ReducerOp | #none = match op {
+  "+" -> #add,
+  "*" -> #mul,
+  "++" -> #concat,
+  "&&" -> #and,
+  "||" -> #or,
+  _ -> #none,
+};
+
+/// Maps [op] to its exact `zed-kernel` `Prim` operator.
+reducer_op_to_kernel_prim(op: ReducerOp) -> Prim = match op {
+  #add -> #add,
+  #mul -> #mul,
+  #concat -> #concat,
+  #and -> #and,
+  #or -> #or,
+};
+
+/// Maps [op] and [leaf_ty] to its canonical ZIR `PrimOp`.
+reducer_zir_prim(op: ReducerOp, leaf_ty: ZirType) -> PrimOp = match op {
+  #add -> #add,
+  #mul -> #mul,
+  #and -> #and,
+  #or -> #or,
+  #concat -> match leaf_ty { #array(_) -> #arrayConcat, #bytes -> #bytesConcat, _ -> #add },
+};
+
+/// Maps a reduction operator spelling (`"+"`, `"*"`, `"-"`, `"++"`, `"&&"`, `"||"`) to its ZIR `PrimOp`.
 ///
 /// Mirrors `as_into_reduce_prim`.
 as_into_reduce_prim(op: Utf8String) -> PrimOp = match op {
@@ -34,22 +108,314 @@ as_into_reduce_prim(op: Utf8String) -> PrimOp = match op {
   "*" -> #mul,
   "-" -> #sub,
   "++" -> #arrayConcat,
+  "&&" -> #and,
+  "||" -> #or,
   _ -> #add,
 };
 
+/// Pre-interns helper function names `__as_into_fold_0..count` required for a reduced `as`/`into` ZIR fold.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_as_into_fold.rs::intern_fold_helper_syms`.
+intern_fold_helper_syms(interner: StringInterner, out_count: int, in_count: int) -> (
+  StringInterner,
+  [SymId],
+) {
+  count = if out_count < in_count {
+    loop d {
+      initial .sum = 0;
+      initial cur = out_count + 1;
+      while cur <= in_count;
+      sum' = sum + cur;
+      cur' = cur + 1;
+    }.sum
+  } else { 1 };
+  st = loop i {
+    initial .it = interner;
+    initial .syms: [SymId] = [];
+    while i < count;
+    (it1, sym) = interner_intern(it, "__as_into_fold_" ++ int_dec_str(i));
+    it' = it1;
+    syms' = syms.push(sym);
+  };
+  (st.it, st.syms)
+}
+
+/// Builds the nested `ZirType::#map` for an ordered sequence of level key types [keys] terminating at [leaf].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_as_into_fold.rs::nested_map_zir_type`.
+nested_map_zir_type(keys: [ZirType], leaf: ZirType) -> ZirType = loop i {
+  initial .cur = leaf;
+  while i < keys.len;
+  k = keys[keys.len - 1 - i] else #outOfBounds -> #unknown;
+  cur' = #map(k, cur);
+}.cur;
+
+/// Emits depth-indexed ZIR fold helper functions and applies them in order from the innermost dropped level
+/// outward, returning `(updated_ctx, reduced_value)`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_as_into_fold.rs::emit_reduced_folds`.
+emit_reduced_folds(
+  ctx: ZirLowerer,
+  fn_rid: RegionId,
+  cur_val: ValueId,
+  level_key_tys: [ZirType],
+  out_count: int,
+  in_count: int,
+  leaf_fact: EdgeFact,
+  op: ReducerOp,
+  fold_syms: [SymId],
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  lo_depth = if out_count < in_count then out_count + 1 else 1;
+  hi_depth = if out_count < in_count then in_count else 1;
+  st = loop {
+    initial .c = ctx;
+    initial .val = cur_val;
+    initial depth = hi_depth;
+    initial sym_idx = 0;
+    while depth >= lo_depth;
+    leaf_key = level_key_tys[depth - 1] else #outOfBounds -> #unknown;
+    flat_sym = fold_syms[sym_idx] else #outOfBounds -> SymId(raw: 0);
+    (c1, fid0) = emit_fold_flat(c, flat_sym, leaf_key, leaf_fact, op, span);
+    wrap_st = loop {
+      initial .cw = c1;
+      initial .inner_fid = fid0;
+      initial .in_sub: ZirType = #map(leaf_key, leaf_fact.ty);
+      initial .out_sub: ZirType = leaf_fact.ty;
+      initial .sidx = sym_idx + 1;
+      initial lvl = depth - 2;
+      while lvl >= 0;
+      k_ty = level_key_tys[lvl] else #outOfBounds -> #unknown;
+      lv_sym = fold_syms[sidx] else #outOfBounds -> SymId(raw: 0);
+      (cw1, next_fid) = emit_fold_map_level(cw, lv_sym, k_ty, in_sub, out_sub, inner_fid, span);
+      cw' = cw1;
+      inner_fid' = next_fid;
+      in_sub' = #map(k_ty, in_sub);
+      out_sub' = #map(k_ty, out_sub);
+      sidx' = sidx + 1;
+      lvl' = lvl - 1;
+    };
+    step_fact = if depth == 1 then leaf_fact else edge_fact_typed(wrap_st.out_sub);
+    (c2, next_val) = zir_emit_apply(wrap_st.cw, fn_rid, #direct(wrap_st.inner_fid), [val], step_fact, span);
+    c' = c2;
+    val' = next_val;
+    sym_idx' = wrap_st.sidx;
+    depth' = depth - 1;
+  };
+  (st.c, st.val)
+}
+
+/// Emits a flat-map reduction helper `Map(key_ty, leaf) -> leaf` using zero-safe `Gamma` + `Theta`.
+local emit_fold_flat(
+  ctx: ZirLowerer,
+  fn_sym: SymId,
+  key_ty: ZirType,
+  leaf_fact: EdgeFact,
+  op: ReducerOp,
+  span: Span,
+) -> (ZirLowerer, FuncId) {
+  map_fact = edge_fact_typed(#map(key_ty, leaf_fact.ty));
+  arr_fact = edge_fact_typed(#array(leaf_fact.ty));
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (c0, rid, params) = zir_create_region(ctx, #function, [param_spec_new(map_fact)]);
+  m_val = get_int_or(params, 0, 0);
+  (c1, vals) = zir_emit_prim(c0, rid, #mapValues, [m_val], arr_fact, span);
+  (c2, len) = zir_emit_prim(c1, rid, #arrayLen, [vals], int_f, span);
+  (c3, zero) = zir_emit_const(c2, rid, #int(FOLD_ZERO), int_f, span);
+  (c4, is_empty) = zir_emit_prim(c3, rid, #eq, [len, zero], bool_f, span);
+  (c5, non_empty_rid) = build_non_empty_flat_branch(c4, vals, len, zero, leaf_fact, op, span);
+  (c6, empty_rid, _) = zir_create_region(c5, #gammaBranch, []);
+  (c7, id_val) = emit_reducer_identity(c6, empty_rid, op, leaf_fact, span);
+  c8 = zir_set_region_results(c7, empty_rid, [id_val]);
+  (c9, out_v) = zir_emit_gamma(c8, rid, is_empty, [], [non_empty_rid, empty_rid], leaf_fact, span);
+  c10 = zir_set_region_results(c9, rid, [out_v]);
+  match builder_add_function(c10.builder, fn_sym, rid, false, span) {
+    #err(ze) -> (c10 with { err = #zir(ze) }, 0),
+    (b1, fid) -> (c10 with { builder = b1 }, fid),
+  }
+}
+
+/// Emits the non-empty branch of `emit_fold_flat` (1-element fast path + `Theta` over `1..<len`).
+local build_non_empty_flat_branch(
+  ctx: ZirLowerer,
+  vals: ValueId,
+  len: ValueId,
+  zero: ValueId,
+  leaf_fact: EdgeFact,
+  op: ReducerOp,
+  span: Span,
+) -> (ZirLowerer, RegionId) {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (c0, ne_rid, _) = zir_create_region(ctx, #gammaBranch, []);
+  (c1, first) = zir_emit_prim(c0, ne_rid, #arrayGet, [vals, zero], leaf_fact, span);
+  (c2, one) = zir_emit_const(c1, ne_rid, #int(FOLD_ONE), int_f, span);
+  (c3, has_more) = zir_emit_prim(c2, ne_rid, #lt, [one, len], bool_f, span);
+  (c4, single_rid, _) = zir_create_region(c3, #gammaBranch, []);
+  c5 = zir_set_region_results(c4, single_rid, [first]);
+
+  (c6, loop_rid, _) = zir_create_region(c5, #gammaBranch, []);
+  (c7, th_rid) = build_flat_fold_theta(c6, vals, len, one, leaf_fact, op, span);
+  (c8, final_acc) = match builder_emit_theta(
+    c7.builder,
+    loop_rid,
+    th_rid,
+    [one, first],
+    [int_f, leaf_fact],
+    span,
+  ) {
+    #err(ze) -> (c7 with { err = #zir(ze) }, first),
+    (b1, _, outs) -> (c7 with { builder = b1 }, get_int_or(outs, 1, first)),
+  };
+  c9 = zir_set_region_results(c8, loop_rid, [final_acc]);
+  (c10, ne_val) = zir_emit_gamma(c9, ne_rid, has_more, [], [single_rid, loop_rid], leaf_fact, span);
+  (zir_set_region_results(c10, ne_rid, [ne_val]), ne_rid)
+}
+
+/// Emits the `ThetaBody` reducing `vals[1..<len]` into `acc` using `reducer_zir_prim(op)`.
+local build_flat_fold_theta(
+  ctx: ZirLowerer,
+  vals: ValueId,
+  len: ValueId,
+  one: ValueId,
+  leaf_fact: EdgeFact,
+  op: ReducerOp,
+  span: Span,
+) -> (ZirLowerer, RegionId) {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (c0, th_rid, tp) = zir_create_region(ctx, #thetaBody, [param_spec_new(int_f), param_spec_new(leaf_fact)]);
+  idx = get_int_or(tp, 0, 0);
+  acc = get_int_or(tp, 1, 0);
+  (c1, elem) = zir_emit_prim(c0, th_rid, #arrayGet, [vals, idx], leaf_fact, span);
+  prim = reducer_zir_prim(op, leaf_fact.ty);
+  (c2, next_acc) = zir_emit_prim(c1, th_rid, prim, [acc, elem], leaf_fact, span);
+  (c3, next_idx) = zir_emit_prim(c2, th_rid, #add, [idx, one], int_f, span);
+  (c4, cont) = zir_emit_prim(c3, th_rid, #lt, [next_idx, len], bool_f, span);
+  (zir_set_region_results(c4, th_rid, [cont, next_idx, next_acc]), th_rid)
+}
+
+/// Emits an outer map-level lift helper `Map(key_ty, in_sub) -> Map(key_ty, out_sub)` applying [inner_fid].
+local emit_fold_map_level(
+  ctx: ZirLowerer,
+  fn_sym: SymId,
+  key_ty: ZirType,
+  in_sub_ty: ZirType,
+  out_sub_ty: ZirType,
+  inner_fid: FuncId,
+  span: Span,
+) -> (ZirLowerer, FuncId) {
+  in_map_f = edge_fact_typed(#map(key_ty, in_sub_ty));
+  out_map_f = edge_fact_typed(#map(key_ty, out_sub_ty));
+  keys_f = edge_fact_typed(#array(key_ty));
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (c0, rid, params) = zir_create_region(ctx, #function, [param_spec_new(in_map_f)]);
+  m = get_int_or(params, 0, 0);
+  (c1, keys) = zir_emit_prim(c0, rid, #mapKeys, [m], keys_f, span);
+  (c2, len) = zir_emit_prim(c1, rid, #arrayLen, [keys], int_f, span);
+  (c3, zero) = zir_emit_const(c2, rid, #int(FOLD_ZERO), int_f, span);
+  (c4, empty_out) = zir_emit_prim(c3, rid, #mapMake, [], out_map_f, span);
+  (c5, is_empty) = zir_emit_prim(c4, rid, #eq, [len, zero], bool_f, span);
+  (c6, ne_rid, _) = zir_create_region(c5, #gammaBranch, []);
+  (c7, one) = zir_emit_const(c6, ne_rid, #int(FOLD_ONE), int_f, span);
+  (c8, th_rid) = build_map_level_theta(
+    c7,
+    m,
+    keys,
+    len,
+    one,
+    key_ty,
+    in_sub_ty,
+    out_sub_ty,
+    out_map_f,
+    inner_fid,
+    span,
+  );
+  (c9, final_map) = match builder_emit_theta(
+    c8.builder,
+    ne_rid,
+    th_rid,
+    [zero, empty_out],
+    [int_f, out_map_f],
+    span,
+  ) {
+    #err(ze) -> (c8 with { err = #zir(ze) }, empty_out),
+    (b1, _, outs) -> (c8 with { builder = b1 }, get_int_or(outs, 1, empty_out)),
+  };
+  c10 = zir_set_region_results(c9, ne_rid, [final_map]);
+  (c11, empty_rid, _) = zir_create_region(c10, #gammaBranch, []);
+  c12 = zir_set_region_results(c11, empty_rid, [empty_out]);
+  (c13, out_v) = zir_emit_gamma(c12, rid, is_empty, [], [ne_rid, empty_rid], out_map_f, span);
+  c14 = zir_set_region_results(c13, rid, [out_v]);
+  match builder_add_function(c14.builder, fn_sym, rid, false, span) {
+    #err(ze) -> (c14 with { err = #zir(ze) }, 0),
+    (b1, fid) -> (c14 with { builder = b1 }, fid),
+  }
+}
+
+/// Emits the `ThetaBody` mapping `inner_fid` over every key of `m`.
+local build_map_level_theta(
+  ctx: ZirLowerer,
+  m: ValueId,
+  keys: ValueId,
+  len: ValueId,
+  one: ValueId,
+  key_ty: ZirType,
+  in_sub_ty: ZirType,
+  out_sub_ty: ZirType,
+  out_map_f: EdgeFact,
+  inner_fid: FuncId,
+  span: Span,
+) -> (ZirLowerer, RegionId) {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (c0, th_rid, tp) = zir_create_region(ctx, #thetaBody, [param_spec_new(int_f), param_spec_new(out_map_f)]);
+  idx = get_int_or(tp, 0, 0);
+  acc_map = get_int_or(tp, 1, 0);
+  (c1, k) = zir_emit_prim(c0, th_rid, #arrayGet, [keys, idx], edge_fact_typed(key_ty), span);
+  (c2, sub) = zir_emit_prim(c1, th_rid, #mapGet, [m, k], edge_fact_typed(in_sub_ty), span);
+  (c3, red_sub) = zir_emit_apply(c2, th_rid, #direct(inner_fid), [sub], edge_fact_typed(out_sub_ty), span);
+  (c4, next_map) = zir_emit_prim(c3, th_rid, #mapSet, [acc_map, k, red_sub], out_map_f, span);
+  (c5, next_idx) = zir_emit_prim(c4, th_rid, #add, [idx, one], int_f, span);
+  (c6, cont) = zir_emit_prim(c5, th_rid, #lt, [next_idx, len], bool_f, span);
+  (zir_set_region_results(c6, th_rid, [cont, next_idx, next_map]), th_rid)
+}
+
+/// Emits the exact monoid identity value for [op] at leaf type `leaf_fact.ty`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_as_into_fold.rs::emit_reducer_identity`.
+emit_reducer_identity(ctx: ZirLowerer, region: RegionId, op: ReducerOp, leaf_fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  is_arr_concat = match (op, leaf_fact.ty) { (#concat, #array(_)) -> true, _ -> false };
+  if is_arr_concat { zir_emit_prim(ctx, region, #arrayMake, [], leaf_fact, span) } else {
+    cv: ConstVal = match op {
+      #add -> match leaf_fact.ty {
+        #rat -> #rat(rat_zero()),
+        #f64 -> #f64(CanonF64(bits: F64_NEG_ZERO_BITS)),
+        #f32 -> #f32(CanonF32(bits: F32_NEG_ZERO_BITS)),
+        _ -> #int(FOLD_ZERO),
+      },
+      #mul -> match leaf_fact.ty {
+        #rat -> #rat(rat_one()),
+        #f64 -> #f64(CanonF64(bits: F64_ONE_BITS)),
+        #f32 -> #f32(CanonF32(bits: F32_ONE_BITS)),
+        _ -> #int(FOLD_ONE),
+      },
+      #and -> #bool(true),
+      #or -> #bool(false),
+      #concat -> match leaf_fact.ty { #bytes -> #bytes([]), _ -> #str("") },
+    };
+    zir_emit_const(ctx, region, cv, leaf_fact, span)
+  }
+}
+
 /// Emits a binary reducer `#lambda` `(a, b) -> a op b` into [region] on [builder].
 ///
-/// Mirrors `emit_as_into_reducer_lambda`.
-///
-/// ## Params
-/// - [builder]: Active `ModuleBuilder`.
-/// - [interner]: Symbol interner.
-/// - [region]: Destination `RegionId`.
-/// - [op_text]: Operator spelling (`"+"`, `"*"`, ...).
-/// - [span]: Source span.
-///
-/// ## Returns
-/// `(updated_builder, updated_interner, lambda_value_id)` or `#err(ElabError)`.
+/// Preserves the legacy entry point used by `lower_as_into`.
 emit_as_into_reducer_lambda(
   builder: ModuleBuilder,
   interner: StringInterner,

@@ -1,19 +1,36 @@
-//! Intra-loop `walk::frames[t - k].x` ring-buffer lookback and `#outOfBounds` emission for ZIR generation
-//! loops (`design/03-04 §4.2`).
+//! Intra-loop `walk::frames[idx].field` ring-buffer/boundary lookback and `#outOfBounds` contiguous-interval
+//! `PMap` indexing for ZIR generation loops (`design/03-04 §4.2`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_gen/lookback.rs
 
-import intern.interner.{SymId, interner_get};
+import intern.interner.{SymId, interner_get, interner_resolve};
 
 import span.types.{Span};
 
-import zir.facts.{EdgeFact, edge_fact_typed};
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
 
 import zir.ir_ids.{RegionId, ValueId};
 
-import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
 
-/// Active named generation-loop context tracked on `ZirLowerer` while lowering a loop body so inner
+import check.s4_core.typed_unit.{typed_coll_op, typed_expr_type};
+
+import check.s4_core.util.{get_int_or};
+
+/// Active named generation-loop context tracked while lowering a loop body so inner
 /// `loop_name::frames[t - k].field` expressions lower directly into bounded ring-buffer reads.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen/lookback.rs::ActiveLoopCtx`.
@@ -25,15 +42,158 @@ import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
 /// - [ring_arrays]: Map from field `SymId.raw` to ring-buffer array `ValueId`.
 struct ActiveLoopCtx { loop_name: SymId, step_val: ValueId, ring_window: int, ring_arrays: Map(int, ValueId) }
 
+/// Full active named-loop lookback context carrying negative-boundary arrays, flat in-place history ring
+/// offsets, and `::frames` map fallback state.
+///
+/// Mirrors every field of `crates/zed-check/src/elab/lower_gen/lookback.rs::ActiveLoopCtx`.
+struct FullActiveLoopCtx {
+  loop_name: SymId,
+  cur_t: ValueId,
+  cur_frames_map: ValueId,
+  cur_hist_state: ValueId,
+  track_frames: bool,
+  unbounded_self_frames: bool,
+  gen_var_idx: Map(int, int),
+  gen_names: [(SymId, bool)],
+  gen_facts: [EdgeFact],
+  neg_bounds_bufs: [ValueId | #none],
+  neg_depths: [int],
+  ring_depths: [int],
+  ring_offset_by_gv: [int | #none],
+  oob_atom: SymId,
+}
+
+/// Emits a bare `#outOfBounds` atom constant inside [region] using an already-interned symbol [oob].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/lookback.rs::emit_oob_const`.
+emit_oob_const_sym(ctx: ZirLowerer, region: RegionId, oob: SymId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = zir_emit_const(ctx, region, #atom(oob), edge_fact_typed(#atomSym(oob)), span);
+
 /// Emits a bare `#outOfBounds` atom constant inside [region].
 ///
 /// Mirrors `emit_oob_const`.
 emit_oob_const(ctx: ZirLowerer, region: RegionId, span: Span) -> (ZirLowerer, ValueId) {
   oob = match interner_get(ctx.interner, "outOfBounds") { #none -> SymId(raw: 0), s -> s };
-  zir_emit_const(ctx, region, #atom(oob), edge_fact_typed(#atomSym(oob)), span)
+  emit_oob_const_sym(ctx, region, oob, span)
 }
 
-/// Emits a modular ring-buffer read `ring[(idx + window) mod window]` for lookback field [field] in [region].
+/// Searches [active_loops] from innermost to outermost for the loop named [loop_name].
+find_active_loop_ctx(active_loops: [FullActiveLoopCtx], loop_name: SymId) -> FullActiveLoopCtx
+  | #none = loop i {
+  initial .found: FullActiveLoopCtx | #none = #none;
+  while i < active_loops.len && found is #none;
+  idx = active_loops.len - 1 - i;
+  found' = match active_loops[idx] {
+    #outOfBounds -> #none,
+    act -> if act.loop_name.raw == loop_name.raw then act else #none,
+  };
+}.found;
+
+/// Matches `loop_name::frames[idx_expr]` when `loop_name` is an active enclosing loop in [active_loops].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/lookback.rs::match_active_self_frames_index`.
+match_active_self_frames_index(ctx: ZirLowerer, eid: ExprId, active_loops: [FullActiveLoopCtx]) -> (
+  SymId,
+  ExprId,
+)
+  | #none = match arena_expr(ctx.ast, eid) {
+  #index(ix) -> match arena_expr(ctx.ast, ix.receiver) {
+    #readFacet(rf) -> {
+      fnm = interner_resolve(ctx.interner, rf.facet) else #none -> "";
+      if fnm != "frames" { #none } else {
+        match arena_expr(ctx.ast, rf.receiver) {
+          #name(sym) -> match find_active_loop_ctx(active_loops, sym) {
+            #none -> #none,
+            _ -> (sym, ix.index),
+          },
+          _ -> #none,
+        }
+      }
+    },
+    _ -> #none,
+  },
+  _ -> #none,
+};
+
+/// Returns `true` when [eid] is a `MapGet` indexing expression whose static result type bubbles
+/// `#outOfBounds` rather than `#notFound` (contiguous-interval `::frames` map).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/lookback.rs::is_oob_map_get_expr`.
+is_oob_map_get_expr(ctx: ZirLowerer, eid: ExprId) -> bool {
+  is_mget = match typed_coll_op(ctx.typed, eid) { #mapGet -> true, _ -> false };
+  if !is_mget { false } else {
+    match typed_expr_type(ctx.typed, eid) {
+      #none -> false,
+      ty -> {
+        oob = interner_get(ctx.interner, "outOfBounds");
+        nf = interner_get(ctx.interner, "notFound");
+        type_contains_atom(ctx.typed.arena, ty, oob) && !type_contains_atom(ctx.typed.arena, ty, nf)
+      },
+    }
+  }
+}
+
+/// Returns `true` when [ty] is atom [target] or a union directly containing atom [target].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/lookback.rs::type_contains_atom`.
+type_contains_atom(arena: TypeArena, ty: TypeId, target: SymId | #none) -> bool = match target {
+  #none -> false,
+  sym -> match arena_get(arena, ty) {
+    #atom(a) -> a == sym.raw,
+    #union(arms) -> loop i {
+      initial .hit = false;
+      while i < arms.len && !hit;
+      hit' = match arms[i] {
+        #outOfBounds -> false,
+        m -> match arena_get(arena, m) { #atom(a) -> a == sym.raw, _ -> false },
+      };
+    }.hit,
+    _ -> false,
+  },
+};
+
+/// Emits a guarded map-backed frame lookup bubbling atom receivers/indices and returning `#outOfBounds` when
+/// the key is absent.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/lookback.rs::emit_oob_map_index`.
+emit_oob_map_index(
+  ctx: ZirLowerer,
+  region: RegionId,
+  frames_map: ValueId,
+  idx_val: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  oob_sym = match interner_get(ctx.interner, "outOfBounds") { #none -> SymId(raw: 0), s -> s };
+  bool_f = edge_fact_typed(#bool);
+  saved = ctx.cur_region;
+  (c1, recv_atom) = zir_emit_prim(ctx, region, #isAnyAtom, [frames_map], bool_f, span);
+  (c2, br_recv_ok, _) = zir_create_region(c1, #gammaBranch, []);
+  (c3, br_recv_err, _) = zir_create_region(c2, #gammaBranch, []);
+  c4 = zir_set_region_results(c3, br_recv_err, [frames_map]);
+  (c5, idx_atom) = zir_emit_prim(c4, br_recv_ok, #isAnyAtom, [idx_val], bool_f, span);
+  (c6, br_idx_ok, _) = zir_create_region(c5, #gammaBranch, []);
+  (c7, br_idx_err, _) = zir_create_region(c6, #gammaBranch, []);
+  c8 = zir_set_region_results(c7, br_idx_err, [idx_val]);
+  (c9, present) = zir_emit_prim(c8, br_idx_ok, #mapContains, [frames_map, idx_val], bool_f, span);
+  (c10, br_miss, _) = zir_create_region(c9, #gammaBranch, []);
+  (c11, oob_v) = emit_oob_const_sym(c10, br_miss, oob_sym, span);
+  c12 = zir_set_region_results(c11, br_miss, [oob_v]);
+  (c13, br_hit, _) = zir_create_region(c12, #gammaBranch, []);
+  (c14, hit_v) = zir_emit_prim(c13, br_hit, #mapGet, [frames_map, idx_val], fact, span);
+  c15 = zir_set_region_results(c14, br_hit, [hit_v]);
+  (c16, inner) = zir_emit_gamma(c15, br_idx_ok, present, [], [br_miss, br_hit], fact, span);
+  c17 = zir_set_region_results(c16, br_idx_ok, [inner]);
+  (c18, mid) = zir_emit_gamma(c17, br_recv_ok, idx_atom, [], [br_idx_ok, br_idx_err], fact, span);
+  c19 = zir_set_region_results(c18, br_recv_ok, [mid]);
+  c20 = c19 with { cur_region = saved };
+  zir_emit_gamma(c20, region, recv_atom, [], [br_recv_ok, br_recv_err], fact, span)
+}
+
+/// Emits a bounds-checked modular ring-buffer read `ring[idx mod window]` returning `#outOfBounds` outside
+/// `[max(0, step - window), step)` for lookback field [field] in [region].
 ///
 /// Mirrors `emit_lookback_gv_in_region` / `emit_self_lookback_field`.
 emit_lookback_gv_in_region(
@@ -48,21 +208,173 @@ emit_lookback_gv_in_region(
   #notFound -> emit_oob_const(ctx, region, span),
   ring_arr -> {
     int_f = edge_fact_typed(#int);
+    bool_f = edge_fact_typed(#bool);
     w = if active.ring_window > 0 then active.ring_window else 1;
-    (c1, w_v) = zir_emit_const(ctx, region, #int(w), int_f, span);
-    (c2, slot_v) = zir_emit_prim(c1, region, #mod, [idx_val, w_v], int_f, span);
-    zir_emit_prim(c2, region, #arrayGet, [ring_arr, slot_v], fact, span)
+    (c1, zero_v) = zir_emit_const(ctx, region, #int(0), int_f, span);
+    (c2, w_v) = zir_emit_const(c1, region, #int(w), int_f, span);
+    (c3, ge_zero) = zir_emit_prim(c2, region, #ge, [idx_val, zero_v], bool_f, span);
+    (c4, lt_t) = zir_emit_prim(c3, region, #lt, [idx_val, active.step_val], bool_f, span);
+    (c5, min_t) = zir_emit_prim(c4, region, #sub, [active.step_val, w_v], int_f, span);
+    (c6, ge_min) = zir_emit_prim(c5, region, #ge, [idx_val, min_t], bool_f, span);
+    (c7, ok0) = zir_emit_prim(c6, region, #and, [ge_zero, lt_t], bool_f, span);
+    (c8, ok) = zir_emit_prim(c7, region, #and, [ok0, ge_min], bool_f, span);
+    (c9, br_miss, _) = zir_create_region(c8, #gammaBranch, []);
+    (c10, oob_v) = emit_oob_const(c9, br_miss, span);
+    c11 = zir_set_region_results(c10, br_miss, [oob_v]);
+    (c12, br_hit, _) = zir_create_region(c11, #gammaBranch, []);
+    (c13, slot_v) = zir_emit_prim(c12, br_hit, #mod, [idx_val, w_v], int_f, span);
+    (c14, got) = zir_emit_prim(c13, br_hit, #arrayGet, [ring_arr, slot_v], fact, span);
+    c15 = zir_set_region_results(c14, br_hit, [got]);
+    zir_emit_gamma(c15, region, ok, [], [br_miss, br_hit], fact, span)
   },
 };
 
-/// Emits a map-backed frame lookup returning `#outOfBounds` when absent.
+/// Emits a self-lookback field read `loop_name::frames[idx_val].field` with atom-bubbling guard, negative
+/// boundary buffer lookup, in-place history ring lookup, and `frames_map` fallback.
 ///
-/// Mirrors `emit_oob_map_index`.
-emit_oob_map_index(
+/// Mirrors `crates/zed-check/src/elab/lower_gen/lookback.rs::emit_self_lookback_field`.
+emit_self_lookback_field(
   ctx: ZirLowerer,
-  region: RegionId,
-  frames_map: ValueId,
+  loop_name: SymId,
+  gv_idx: int,
+  field: SymId,
   idx_val: ValueId,
   fact: EdgeFact,
   span: Span,
-) -> (ZirLowerer, ValueId) = zir_emit_prim(ctx, region, #mapGet, [frames_map, idx_val], fact, span);
+  active_loops: [FullActiveLoopCtx],
+) -> (ZirLowerer, ValueId) = match find_active_loop_ctx(active_loops, loop_name) {
+  #none -> zir_emit_const(ctx, ctx.cur_region, #unit, fact, span),
+  act -> {
+    saved = ctx.cur_region;
+    bool_f = edge_fact_typed(#bool);
+    (c1, is_atom) = zir_emit_prim(ctx, saved, #isAnyAtom, [idx_val], bool_f, span);
+    (c2, br_ok, _) = zir_create_region(c1, #gammaBranch, []);
+    (c3, br_err, _) = zir_create_region(c2, #gammaBranch, []);
+    c4 = zir_set_region_results(c3, br_err, [idx_val]);
+    (c5, core) = emit_full_lookback_gv_in_region(c4, br_ok, act, gv_idx, field, idx_val, fact, span);
+    c6 = zir_set_region_results(c5, br_ok, [core]);
+    zir_emit_gamma(c6 with { cur_region = saved }, saved, is_atom, [], [br_ok, br_err], fact, span)
+  },
+};
+
+/// Branches a single generation-variable lookback between negative boundary arrays (`idx < 0`) and positive
+/// ring-buffer / `frames_map` reads (`idx >= 0`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/lookback.rs::emit_lookback_gv_in_region`.
+emit_full_lookback_gv_in_region(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  act: FullActiveLoopCtx,
+  gv_idx: int,
+  field: SymId,
+  idx_val: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (c1, zero) = zir_emit_const(ctx, reg, #int(0), int_f, span);
+  (c2, is_neg) = zir_emit_prim(c1, reg, #lt, [idx_val, zero], bool_f, span);
+  (c3, br_pos, _) = zir_create_region(c2, #gammaBranch, []);
+  (c4, pos_v) = emit_pos_gv_lookback(c3, br_pos, act, gv_idx, field, idx_val, fact, span);
+  c5 = zir_set_region_results(c4, br_pos, [pos_v]);
+  (c6, br_neg, _) = zir_create_region(c5, #gammaBranch, []);
+  (c7, neg_v) = emit_neg_gv_lookback(c6, br_neg, act, gv_idx, idx_val, fact, span);
+  c8 = zir_set_region_results(c7, br_neg, [neg_v]);
+  zir_emit_gamma(c8, reg, is_neg, [], [br_pos, br_neg], fact, span)
+}
+
+/// Emits negative-index boundary lookup `neg_buf[idx_val + neg_d]` guarded by `idx_val >= -neg_d`.
+local emit_neg_gv_lookback(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  act: FullActiveLoopCtx,
+  gv_idx: int,
+  idx_val: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  neg_d = get_int_or(act.neg_depths, gv_idx, 0);
+  match act.neg_bounds_bufs[gv_idx] else #outOfBounds -> #none {
+    #none -> emit_oob_const_sym(ctx, reg, act.oob_atom, span),
+    neg_buf -> {
+      int_f = edge_fact_typed(#int);
+      bool_f = edge_fact_typed(#bool);
+      (c1, min_g) = zir_emit_const(ctx, reg, #int(-neg_d), int_f, span);
+      (c2, in_bounds) = zir_emit_prim(c1, reg, #ge, [idx_val, min_g], bool_f, span);
+      (c3, br_miss, _) = zir_create_region(c2, #gammaBranch, []);
+      (c4, oob_v) = emit_oob_const_sym(c3, br_miss, act.oob_atom, span);
+      c5 = zir_set_region_results(c4, br_miss, [oob_v]);
+      (c6, br_hit, _) = zir_create_region(c5, #gammaBranch, []);
+      (c7, shift) = zir_emit_const(c6, br_hit, #int(neg_d), int_f, span);
+      (c8, off) = zir_emit_prim(c7, br_hit, #add, [idx_val, shift], int_f, span);
+      (c9, got) = zir_emit_prim(c8, br_hit, #arrayGet, [neg_buf, off], fact, span);
+      c10 = zir_set_region_results(c9, br_hit, [got]);
+      zir_emit_gamma(c10, reg, in_bounds, [], [br_miss, br_hit], fact, span)
+    },
+  }
+}
+
+/// Emits non-negative lookback from the flat in-place history ring or fallback `frames_map`.
+local emit_pos_gv_lookback(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  act: FullActiveLoopCtx,
+  gv_idx: int,
+  field: SymId,
+  idx_val: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (c1, lt_t) = zir_emit_prim(ctx, reg, #lt, [idx_val, act.cur_t], bool_f, span);
+  match act.ring_offset_by_gv[gv_idx] else #outOfBounds -> #none {
+    #none -> emit_pos_frames_map_lookback(c1, reg, act, field, idx_val, lt_t, fact, span),
+    base_off -> {
+      depth = get_int_or(act.ring_depths, gv_idx, 1);
+      (c2, d_val) = zir_emit_const(c1, reg, #int(depth), int_f, span);
+      (c3, min_t) = zir_emit_prim(c2, reg, #sub, [act.cur_t, d_val], int_f, span);
+      (c4, ge_min) = zir_emit_prim(c3, reg, #ge, [idx_val, min_t], bool_f, span);
+      (c5, ok) = zir_emit_prim(c4, reg, #and, [lt_t, ge_min], bool_f, span);
+      (c6, br_miss, _) = zir_create_region(c5, #gammaBranch, []);
+      (c7, oob_v) = emit_oob_const_sym(c6, br_miss, act.oob_atom, span);
+      c8 = zir_set_region_results(c7, br_miss, [oob_v]);
+      (c9, br_hit, _) = zir_create_region(c8, #gammaBranch, []);
+      (c10, rem) = zir_emit_prim(c9, br_hit, #mod, [idx_val, d_val], int_f, span);
+      (c11, pos) = if base_off == 0 { (c10, rem) } else {
+        (ca, off_v) = zir_emit_const(c10, br_hit, #int(base_off), int_f, span);
+        zir_emit_prim(ca, br_hit, #add, [off_v, rem], int_f, span)
+      };
+      (c12, got) = zir_emit_prim(c11, br_hit, #arrayGet, [act.cur_hist_state, pos], fact, span);
+      c13 = zir_set_region_results(c12, br_hit, [got]);
+      zir_emit_gamma(c13, reg, ok, [], [br_miss, br_hit], fact, span)
+    },
+  }
+}
+
+/// Emits fallback `frames_map` field lookup when no flat in-place history ring slot exists for the field.
+local emit_pos_frames_map_lookback(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  act: FullActiveLoopCtx,
+  field: SymId,
+  idx_val: ValueId,
+  lt_t: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  if !act.track_frames { emit_oob_const_sym(ctx, reg, act.oob_atom, span) } else {
+    bool_f = edge_fact_typed(#bool);
+    (c1, present) = zir_emit_prim(ctx, reg, #mapContains, [act.cur_frames_map, idx_val], bool_f, span);
+    (c2, ok) = zir_emit_prim(c1, reg, #and, [lt_t, present], bool_f, span);
+    (c3, br_miss, _) = zir_create_region(c2, #gammaBranch, []);
+    (c4, oob_v) = emit_oob_const_sym(c3, br_miss, act.oob_atom, span);
+    c5 = zir_set_region_results(c4, br_miss, [oob_v]);
+    (c6, br_hit, _) = zir_create_region(c5, #gammaBranch, []);
+    (c7, rec) = zir_emit_prim(c6, br_hit, #mapGet, [act.cur_frames_map, idx_val], edge_fact_unknown(), span);
+    (c8, got) = zir_emit_prim(c7, br_hit, #recordGet(field), [rec], fact, span);
+    c9 = zir_set_region_results(c8, br_hit, [got]);
+    zir_emit_gamma(c9, reg, ok, [], [br_miss, br_hit], fact, span)
+  }
+}

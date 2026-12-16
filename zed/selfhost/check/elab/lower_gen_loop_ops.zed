@@ -1,20 +1,47 @@
-//! Generation `Theta` loop initialization, dense ring-buffer array helpers, and pre-`while` guard scheduling.
+//! Generation `Theta` loop initialization (unkeyed + negative point/range boundaries), per-loop bounded frame
+//! tracking, dense ring-buffer array helpers, and scope binding.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_gen_loop_ops.rs
+
+import intern.interner.{SymId};
 
 import span.types.{Span};
 
 import syntax.ast.ids.{ExprId};
 
-import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+import zir.facts.{
+  EdgeFact,
+  domain_summary_from_interval,
+  edge_fact_typed,
+  edge_fact_unknown,
+  edge_fact_with_domain,
+  int_interval_closed,
+};
 
 import zir.ir_ids.{RegionId, ValueId};
 
-import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
+import check.elab.lower_expr_step.{ZirLowerer, zir_bind_def, zir_emit_const, zir_emit_prim, zir_expr_fact};
 
 import check.elab.lower_gen_parse.{ParsedLoopBody};
 
 import check.s4_core.plan_types.{GenLoopPlan};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+/// Step increment constant `1` for generation loop step counters.
+local STEP_ONE = 1;
+
+/// Negative sentinel index `-1` used for boundary frame `t = -1` initializers.
+local NEG_ONE = -1;
+
+/// Sentinel invalid AST or slot handle.
+local INVALID_ID = -1;
+
+/// Builds a singleton constant integer `EdgeFact` with interval `[n..=n]` without importing `unpacked`.
+int_const_fact_local(n: int) -> EdgeFact = edge_fact_with_domain(
+  edge_fact_typed(#int),
+  domain_summary_from_interval(int_interval_closed(n, n)),
+);
 
 /// Emits `#arrayGet` reading slot [idx_val] from ring-buffer array [arr_val] in [region].
 ///
@@ -57,13 +84,240 @@ emit_ring_buffer_init(
   span: Span,
 ) -> (ZirLowerer, ValueId) = zir_emit_prim(ctx, region, #arrayMake, sentinels, arr_fact, span);
 
+/// Packs [elems] into an array in [region] when [state_fact] is non-unit, else emits `#unit`.
+///
+/// Mirrors `emit_array_pack_or_unit`.
+emit_array_pack_or_unit(
+  ctx: ZirLowerer,
+  region: RegionId,
+  elems: [ValueId],
+  state_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = if state_fact.ty is #unit {
+  zir_emit_const(ctx, region, #unit, state_fact, span)
+} else { zir_emit_prim(ctx, region, #arrayMake, elems, state_fact, span) };
+
+/// Emits a locals buffer of length [slot_count] filled with atom [atom_sym], or `#unit` when unused.
+///
+/// Mirrors `emit_filled_locals_buf`.
+emit_filled_locals_buf(
+  ctx: ZirLowerer,
+  region: RegionId,
+  slot_count: int,
+  locals_state_fact: EdgeFact,
+  atom_sym: SymId,
+  span: Span,
+) -> (ZirLowerer, ValueId) = if locals_state_fact.ty is #unit || slot_count <= 0 {
+  zir_emit_const(ctx, region, #unit, locals_state_fact, span)
+} else {
+  (c1, fill_v) = zir_emit_const(ctx, region, #atom(atom_sym), edge_fact_typed(#atomSym(atom_sym)), span);
+  elems = for _i in 0..<slot_count { fill_v };
+  zir_emit_prim(c1, region, #arrayMake, elems, locals_state_fact, span)
+};
+
+/// Emits the initial frames map (`#mapMake` when [track_frames] is `true`, else `#unit`).
+///
+/// Mirrors `init_frames_map` setup in `finalize_loop_initials`.
+emit_loop_frames_map_init(
+  ctx: ZirLowerer,
+  region: RegionId,
+  track_frames: bool,
+  frames_state_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = if track_frames {
+  zir_emit_prim(ctx, region, #mapMake, [], frames_state_fact, span)
+} else { zir_emit_const(ctx, region, #unit, frames_state_fact, span) };
+
+/// Materializes initial per-variable generation values from [unkeyed_inits] and `t = -1` [neg_inits], falling
+/// back to `#unit` for uninitialized slots.
+///
+/// Mirrors `finalize_loop_initials` initial value resolution.
+finalize_loop_initials_vals(
+  ctx: ZirLowerer,
+  plan: GenLoopPlan,
+  gen_facts: [EdgeFact],
+  unkeyed_inits: Map(int, ValueId),
+  neg_inits: Map((int, int), ValueId),
+  span: Span,
+) -> (ZirLowerer, [ValueId]) {
+  res = loop i {
+    initial .c = ctx;
+    initial .out: [ValueId] = [];
+    while i < plan.gen_vars.len;
+    (c1, v) = match plan.gen_vars[i] {
+      #outOfBounds -> zir_emit_const(c, c.cur_region, #unit, edge_fact_unknown(), span),
+      gv -> match unkeyed_inits.get(gv.name.raw) {
+        #notFound -> match neg_inits.get((i, NEG_ONE)) {
+          #notFound -> zir_emit_const(
+            c,
+            c.cur_region,
+            #unit,
+            gen_facts[i] else #outOfBounds -> edge_fact_unknown(),
+            span,
+          ),
+          nv -> (c, nv),
+        },
+        uv -> (c, uv),
+      },
+    };
+    c' = c1;
+    out' = out.push(v);
+  };
+  (res.c, res.out)
+}
+
+/// Builds per-variable negative boundary lookup arrays (`neg_bounds_bufs`) and the flat lookback ring buffer
+/// (`init_hist_state`) in [reg].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_loop_ops.rs::build_neg_and_ring_buffers`.
+build_neg_and_ring_buffers(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  gen_facts: [EdgeFact],
+  neg_depths: [int],
+  ring_depths: [int],
+  ring_offsets: [int | #none],
+  neg_inits: Map((int, int), ValueId),
+  init_gen_vals: [ValueId],
+  hist_state_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, [ValueId | #none], ValueId) {
+  st = loop gv_idx {
+    initial .c = ctx;
+    initial .neg_bufs: [ValueId | #none] = [];
+    initial .ring_elems: [ValueId] = [];
+    while gv_idx < gen_facts.len;
+    fact = gen_facts[gv_idx] else #outOfBounds -> edge_fact_unknown();
+    init_v = get_int_or(init_gen_vals, gv_idx, 0);
+    neg_d = get_int_or(neg_depths, gv_idx, 0);
+    (c1, nb) = if neg_d > 0 {
+      elems = loop k {
+        initial .acc: [ValueId] = [];
+        while k < neg_d;
+        g = k - neg_d;
+        v = neg_inits.get((gv_idx, g)) else #notFound -> init_v;
+        acc' = acc.push(v);
+      }.acc;
+      arr_f = edge_fact_typed(#array(fact.ty));
+      (ca, arr_v) = zir_emit_prim(c, reg, #arrayMake, elems, arr_f, span);
+      (ca, arr_v)
+    } else { (c, #none) };
+    re1 = match ring_offsets[gv_idx] else #outOfBounds -> #none {
+      #none -> ring_elems,
+      _ -> {
+        rd = get_int_or(ring_depths, gv_idx, 0);
+        loop k {
+          initial .acc = ring_elems;
+          while k < rd;
+          acc' = acc.push(init_v);
+        }.acc
+      },
+    };
+    c' = c1;
+    neg_bufs' = neg_bufs.push(nb);
+    ring_elems' = re1;
+  };
+  (c2, hist_v) = emit_array_pack_or_unit(st.c, reg, st.ring_elems, hist_state_fact, span);
+  (c2, st.neg_bufs, hist_v)
+}
+
+/// Records an evaluated `initial` statement value [val] at [idx] into `(unkeyed_inits, neg_inits)`.
+///
+/// Mirrors `record_evaluated_init`.
+record_evaluated_init_val(
+  parsed: ParsedLoopBody,
+  plan: GenLoopPlan,
+  idx: int,
+  val: ValueId,
+  unkeyed_inits: Map(int, ValueId),
+  neg_inits: Map((int, int), ValueId),
+) -> (Map(int, ValueId), Map((int, int), ValueId)) = match parsed.initials[idx] {
+  #outOfBounds -> (unkeyed_inits, neg_inits),
+  init -> match init.kind {
+    #typed(sym) -> (unkeyed_inits.set(sym.raw, val), neg_inits),
+    #names(syms) -> (
+      loop i {
+        initial .m = unkeyed_inits;
+        while i < syms.len;
+        m' = match syms[i] { #outOfBounds -> m, s -> m.set(s.raw, val) };
+      }.m,
+      neg_inits,
+    ),
+    #frameBoundary(sym, step) -> {
+      gv_idx = find_plan_gv_idx(plan, sym);
+      if gv_idx >= 0 then (unkeyed_inits, neg_inits.set((gv_idx, step), val)) else (unkeyed_inits, neg_inits)
+    },
+    #indexed(sym) -> (unkeyed_inits.set(sym.raw, val), neg_inits),
+  },
+};
+
+/// Finds the dense slot index of generation variable [sym] in [plan], or `-1`.
+local find_plan_gv_idx(plan: GenLoopPlan, sym: SymId) -> int = loop i {
+  initial .found = INVALID_ID;
+  while i < plan.gen_vars.len && found < 0;
+  found' = match plan.gen_vars[i] {
+    #outOfBounds -> INVALID_ID,
+    gv -> if gv.name.raw == sym.raw then i else INVALID_ID,
+  };
+}.found;
+
+/// Binds the loop step variable (if named) and current generation variable values into [ctx].
+///
+/// Mirrors `bind_loop_scope_vars`.
+bind_loop_scope_vars(
+  ctx: ZirLowerer,
+  plan: GenLoopPlan,
+  step_val: ValueId,
+  gv_vals: [ValueId],
+  span: Span,
+) -> ZirLowerer {
+  c0 = match plan.step_var {
+    #none -> ctx,
+    sv -> match ctx.binder_defs.get(sym_span_key(sv, span)) {
+      #notFound -> ctx,
+      did -> zir_bind_def(ctx, did, sv, step_val),
+    },
+  };
+  loop i {
+    initial .c = c0;
+    while i < plan.gen_vars.len;
+    c' = match plan.gen_vars[i] {
+      #outOfBounds -> c,
+      gv -> match c.binder_defs.get(sym_span_key(gv.name, span)) {
+        #notFound -> c,
+        did -> zir_bind_def(c, did, gv.name, get_int_or(gv_vals, i, 0)),
+      },
+    };
+  }.c
+}
+
+/// Returns `true` when any `while` or `until` guard expression in [parsed] can evaluate to a non-bool atom.
+any_loop_guard_fallible(ctx: ZirLowerer, parsed: ParsedLoopBody) -> bool {
+  w_fall = loop i {
+    initial .hit = false;
+    while i < parsed.while_guards.len && !hit;
+    (_, e) = parsed.while_guards[i] else #outOfBounds -> (INVALID_ID, INVALID_ID);
+    (_, ef_w) = zir_expr_fact(ctx, e);
+    hit' = e >= 0 && !(ef_w.ty is #bool);
+  }.hit;
+  if w_fall { true } else {
+    loop i {
+      initial .hit = false;
+      while i < parsed.until_guards.len && !hit;
+      (_, e) = parsed.until_guards[i] else #outOfBounds -> (INVALID_ID, INVALID_ID);
+      (_, ef_w) = zir_expr_fact(ctx, e);
+      hit' = e >= 0 && !(ef_w.ty is #bool);
+    }.hit
+  }
+}
+
 /// Emits the integer step increment `step_var + 1` inside a `Theta` body region.
 emit_loop_step_inc(ctx: ZirLowerer, region: RegionId, step_val: ValueId, span: Span) -> (
   ZirLowerer,
   ValueId,
 ) {
   int_f = edge_fact_typed(#int);
-  (c1, one_v) = zir_emit_const(ctx, region, #int(1), int_f, span);
+  (c1, one_v) = zir_emit_const(ctx, region, #int(STEP_ONE), int_f, span);
   zir_emit_prim(c1, region, #add, [step_val, one_v], int_f, span)
 }
 

@@ -1,41 +1,89 @@
-//! Branch-aware nested `if`/`match` tree lowering inside generation `Theta` bodies (threading primed state
-//! updates and break-flag channels across every branch arm).
+//! Unified strictly iterative conditional/block/match tree lowerer shared by checkpoint `break` evaluation
+//! (in both `loop` and `for`) and conditional primed-variable updates (`x' = ...` inside nested `if`/`else`
+//! and `block` statements with branch-local bindings).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_gen_branch.rs
 
-import span.types.{Span};
+import span.types.{Span, span_synthetic};
 
-import syntax.ast.ids.{ExprId};
+import syntax.ast.{arena_expr, arena_stmt};
 
-import zir.builder_emit.{builder_emit_gamma};
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{ExprId, StmtId};
 
 import zir.facts.{EdgeFact, edge_fact_typed};
 
 import zir.ir_ids.{RegionId, ValueId};
 
-import check.elab.lower_expr_step.{ZirLowerer, zir_create_region, zir_emit_gamma, zir_set_region_results};
+import check.elab.block_elab.destruct.{LoopBindProj, stmt_bind_parts, stmt_expr_part};
 
-import check.elab.lower_gen_branch.deps.{TreeDepCache, tree_dep_cache_new};
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_prim,
+  zir_rollback_scope,
+  zir_scope_mark,
+  zir_set_region_results,
+};
 
-/// Traversal mode for a nested conditional/match tree inside a generation loop step.
-///
-/// Mirrors `crates/zed-check/src/elab/lower_gen_branch.rs::TreeMode`.
-///
+import check.elab.lower_gen_branch.deps.{TreeDepCache, tree_dep_block_plan, tree_dep_cache_new};
+
+import check.elab.lower_gen_branch.deps_active.{DepQuery, matches_break_level};
+
+import check.elab.lower_gen_branch.helpers.{
+  emit_gen_branch_merge_gamma_impl,
+  emit_gen_break_merge_impl,
+  BlockFrame,
+  GenIfFrame,
+  GenNodeFrame,
+  PrimedTreeTarget,
+  TreeStep,
+  apply_primed_hits,
+  build_dep_query,
+  classify_if_fast_query,
+  emit_gamma_for_if,
+  empty_block_frame,
+  find_primed_bind_hits,
+  finish_block_frame,
+  open_block_short_circuit,
+  primed_target_facts,
+};
+
+import check.s4_core.util.{get_int_or};
+
+/// Sentinel invalid AST/ZIR handle used for safe out-of-bounds array fallbacks.
+local INVALID_ID = -1;
+
+/// Default sentinel value handle before a branch value is produced.
+local ZERO_VAL = 0;
+
+/// Traversal mode for a nested conditional/match tree inside a generation loop step. Mirrors
+/// `crates/zed-check/src/elab/lower_gen_branch.rs::TreeMode`.
 /// ## Variants
 /// - [#breakOnly]: Evaluates break reach conditions producing a boolean break flag.
 /// - [#primedUpdates]: Evaluates conditional primed state writes with automatic carry-forward.
 /// - [#fullStep]: Evaluates both break barriers and primed state updates.
 type TreeMode = #breakOnly | #primedUpdates | #fullStep;
 
-/// Active branch frame pushed while lowering a conditional inside a generation loop body.
-///
-/// Mirrors `TreeFrame`.
+/// Active branch frame pushed while lowering a conditional inside a generation loop body. Mirrors
+/// `TreeFrame`.
 struct TreeFrame { parent: RegionId, cond_val: ValueId, else_rid: RegionId, then_rid: RegionId, span: Span }
 
-/// State threaded through branch-aware generation tree lowering.
-///
-/// Mirrors `GenTreeState`.
-struct GenTreeState { mode: TreeMode, root_expr: ExprId, frames: [TreeFrame], dep_cache: TreeDepCache }
+/// State threaded through branch-aware generation tree lowering. Mirrors `GenTreeState`.
+struct GenTreeState {
+  mode: TreeMode,
+  root_expr: ExprId,
+  frames: [TreeFrame],
+  dep_cache: TreeDepCache,
+  span: Span,
+  target_level: int | #none,
+  primed_targets: [PrimedTreeTarget],
+  cur_vals: [ValueId],
+  batch_upd_idxs: [int],
+  node_frames: [GenNodeFrame],
+}
 
 /// Creates a fresh [GenTreeState] for [root_expr] in [mode].
 gen_tree_state_new(mode: TreeMode, root_expr: ExprId) -> GenTreeState = GenTreeState(
@@ -43,11 +91,374 @@ gen_tree_state_new(mode: TreeMode, root_expr: ExprId) -> GenTreeState = GenTreeS
   root_expr:,
   frames: [],
   dep_cache: tree_dep_cache_new(),
+  span: span_synthetic(),
+  target_level: #none,
+  primed_targets: [],
+  cur_vals: [ZERO_VAL],
+  batch_upd_idxs: [],
+  node_frames: [],
 );
 
+/// Creates a break-mode [GenTreeState] for checkpoint break lowering at [target_level]. Mirrors
+/// `GenTreeState::new_break`.
+gen_tree_state_new_break(
+  root_expr: ExprId,
+  target_level: int | #none,
+  span: Span,
+) -> GenTreeState = gen_tree_state_new(#breakOnly, root_expr) with {
+  span = span,
+  target_level = target_level,
+};
+
+/// Creates a primed-update [GenTreeState] carrying [carry_in] across conditional branches. Mirrors
+/// `GenTreeState::new_primed_batch`.
+gen_tree_state_new_primed(
+  root_expr: ExprId,
+  targets: [PrimedTreeTarget],
+  carry_in: [ValueId],
+  batch_upd_idxs: [int],
+  span: Span,
+) -> GenTreeState = gen_tree_state_new(#primedUpdates, root_expr) with {
+  span = span,
+  primed_targets = targets,
+  cur_vals = carry_in,
+  batch_upd_idxs = batch_upd_idxs,
+};
+
+/// Builds the [DepQuery] corresponding to [st]'s current mode and target primed symbols.
+gen_tree_dep_query(st: GenTreeState) -> DepQuery = build_dep_query(
+  st.mode is #breakOnly,
+  st.target_level,
+  st.primed_targets,
+);
+
+/// Returns the output `EdgeFact` vector for [st]'s result channels. Mirrors `GenTreeState::res_facts`.
+gen_tree_res_facts(st: GenTreeState) -> [EdgeFact] = match st.mode {
+  #breakOnly -> [edge_fact_typed(#bool)],
+  _ -> primed_target_facts(st.primed_targets),
+};
+
+/// Produces default fallthrough values for [st] in region [reg] (`false` for break, [entry_vals] for primed).
+/// Mirrors `GenTreeState::default_vals`.
+gen_tree_default_vals(ctx: ZirLowerer, st: GenTreeState, reg: RegionId, entry_vals: [ValueId]) -> (
+  ZirLowerer,
+  [ValueId],
+) = match st.mode {
+  #breakOnly -> {
+    (c1, fv) = zir_emit_const(ctx, reg, #bool(false), edge_fact_typed(#bool), st.span);
+    (c1, [fv])
+  },
+  _ -> (ctx, entry_vals),
+};
+
+/// Starts iterative lowering of conditional/block tree [root]. Mirrors
+/// `crates/zed-check/src/elab/lower_gen_branch.rs::start_gen_tree`.
+start_gen_tree(ctx: ZirLowerer, st: GenTreeState, root: ExprId, break_levels: Map(StmtId, int)) -> (
+  ZirLowerer,
+  GenTreeState,
+  TreeStep,
+) {
+  (c1, s1, step) = enter_tree_node(ctx, st, root, break_levels);
+  match step { #none -> advance_gen_tree(c1, s1, break_levels), some_step -> (c1, s1, some_step) }
+}
+
+/// Resumes [st] after the driver executed a `#execStmt` statement. Mirrors
+/// `crates/zed-check/src/elab/lower_gen_branch.rs::resume_gen_tree_stmt`.
+resume_gen_tree_stmt(ctx: ZirLowerer, st: GenTreeState, break_levels: Map(StmtId, int)) -> (
+  ZirLowerer,
+  GenTreeState,
+  TreeStep,
+) = advance_gen_tree(ctx, st, break_levels);
+
+/// Resumes [st] after the driver evaluated an `#evalExpr` expression to [val]. Mirrors
+/// `crates/zed-check/src/elab/lower_gen_branch.rs::resume_gen_tree_val`.
+resume_gen_tree_val(ctx: ZirLowerer, st: GenTreeState, val: ValueId, break_levels: Map(StmtId, int)) -> (
+  ZirLowerer,
+  GenTreeState,
+  TreeStep,
+) {
+  empty_nf: [GenNodeFrame] = [];
+  if st.node_frames.len == 0 { advance_gen_tree(ctx, st, break_levels) } else {
+    (rest, top) = st.node_frames.pop() else #empty -> (empty_nf, #block(empty_block_frame(ctx)));
+    s0 = st with { node_frames = rest };
+    match top {
+      #block(bf) -> {
+        (c1, vals1, bf1) = apply_primed_hits(ctx, s0.primed_targets, s0.cur_vals, bf, val, s0.span);
+        s1 = s0 with { cur_vals = vals1, node_frames = s0.node_frames.push(#block(bf1)) };
+        advance_gen_tree(c1, s1, break_levels)
+      },
+      #ifFrame(iff) -> {
+        (c1, s1, maybe_step) = handle_gen_if_cond_val(ctx, s0, iff, val, break_levels);
+        match maybe_step { #none -> advance_gen_tree(c1, s1, break_levels), step -> (c1, s1, step) }
+      },
+    }
+  }
+}
+
+/// Drives the iterative generation-tree stack until it yields an expression/statement or completes.
+local advance_gen_tree(ctx: ZirLowerer, st: GenTreeState, break_levels: Map(StmtId, int)) -> (
+  ZirLowerer,
+  GenTreeState,
+  TreeStep,
+) {
+  empty_nf: [GenNodeFrame] = [];
+  res = loop {
+    initial .c = ctx;
+    initial .s = st;
+    initial .yielded: TreeStep | #none = #none;
+    while yielded is #none && s.node_frames.len > 0;
+    (rest, top) = s.node_frames.pop() else #empty -> (empty_nf, #block(empty_block_frame(c)));
+    s0 = s with { node_frames = rest };
+    (c1, s1, step) = match top {
+      #block(bf) -> step_block_frame(c, s0, bf, break_levels),
+      #ifFrame(iff) -> step_gen_if_frame(c, s0, iff, break_levels),
+    };
+    c' = c1;
+    s' = s1;
+    yielded' = step;
+  };
+  match res.yielded { #none -> (res.c, res.s, #done(res.s.cur_vals)), step -> (res.c, res.s, step) }
+}
+
+/// Enters AST expression [eid], pushing a block or conditional frame onto [st]. Mirrors `enter_tree_node`.
+enter_tree_node(ctx: ZirLowerer, st: GenTreeState, eid: ExprId, break_levels: Map(StmtId, int)) -> (
+  ZirLowerer,
+  GenTreeState,
+  TreeStep | #none,
+) {
+  core = loop {
+    initial .cur = eid;
+    initial .done = false;
+    while !done;
+    match arena_expr(ctx.ast, cur) {
+      #annotated(an) -> {
+        cur' = an.expr;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur;
+  q = gen_tree_dep_query(st);
+  match arena_expr(ctx.ast, core) {
+    #block(b) -> {
+      (cache1, plan) = tree_dep_block_plan(st.dep_cache, ctx.ast, q, break_levels, core);
+      bf = BlockFrame(
+        stmts: b.stmts,
+        tail: b.tail,
+        plan:,
+        idx: 0,
+        mark: zir_scope_mark(ctx),
+        short_circuits: [],
+        phase: #nextStmt,
+      );
+      (ctx, st with { dep_cache = cache1, node_frames = st.node_frames.push(#block(bf)) }, #none)
+    },
+    #if(ie) -> {
+      (cache1, fast) = classify_if_fast_query(
+        ctx,
+        st.dep_cache,
+        q,
+        break_levels,
+        ie.then_branch,
+        ie.else_branch,
+      );
+      iff = GenIfFrame(
+        parent: ctx.cur_region,
+        entry_vals: st.cur_vals,
+        then_branch: ie.then_branch,
+        else_branch: ie.else_branch,
+        cond_val: ZERO_VAL,
+        br_false: INVALID_ID,
+        br_true: INVALID_ID,
+        branch_mark: zir_scope_mark(ctx),
+        fast:,
+        phase: #cond,
+      );
+      s1 = st with { dep_cache = cache1, node_frames = st.node_frames.push(#ifFrame(iff)) };
+      (ctx, s1, #evalExpr(ie.cond))
+    },
+    _ -> {
+      (c1, dvals) = gen_tree_default_vals(ctx, st, ctx.cur_region, st.cur_vals);
+      (c1, st with { cur_vals = dvals }, #none)
+    },
+  }
+}
+
+/// Advances one [BlockFrame] by one statement or sub-expression step.
+local step_block_frame(ctx: ZirLowerer, st: GenTreeState, bf: BlockFrame, break_levels: Map(StmtId, int)) -> (
+  ZirLowerer,
+  GenTreeState,
+  TreeStep | #none,
+) = match bf.phase {
+  #afterBindThenSubExpr(rhs, sub_idx) -> {
+    bf1 = bf with { phase = #afterSubExpr(sub_idx) };
+    enter_tree_node(ctx, st with { node_frames = st.node_frames.push(#block(bf1)) }, rhs, break_levels)
+  },
+  #afterSubExpr(sub_idx) -> {
+    bf1 = bf with { phase = #nextStmt };
+    if st.mode is #breakOnly {
+      more = bf1.plan.suffix_active[sub_idx] else #outOfBounds -> false;
+      if !more {
+        (c1, vals1) = finish_block_frame(ctx, bf1, st.cur_vals, st.span);
+        (c1, st with { cur_vals = vals1 }, #none)
+      } else {
+        (c1, bf2) = open_block_short_circuit(ctx, bf1, get_int_or(st.cur_vals, 0, ZERO_VAL), st.span);
+        step_block_stmts(c1, st, bf2, break_levels)
+      }
+    } else { step_block_stmts(ctx, st, bf1, break_levels) }
+  },
+  _ -> step_block_stmts(ctx, st, bf, break_levels),
+};
+
+/// Scans statements in [bf] starting at `bf.idx`, skipping unneeded statements via `bf.plan`.
+local step_block_stmts(ctx: ZirLowerer, st: GenTreeState, bf: BlockFrame, break_levels: Map(StmtId, int)) -> (
+  ZirLowerer,
+  GenTreeState,
+  TreeStep | #none,
+) {
+  scan = loop {
+    initial .i = bf.idx;
+    initial .found = INVALID_ID;
+    while i < bf.stmts.len && found < 0;
+    needed = bf.plan.needed_stmt[i] else #outOfBounds -> false;
+    if needed {
+      found' = i;
+    } else {
+      i' = i + 1;
+    };
+  };
+  if scan.found >= 0 {
+    cur_idx = scan.found;
+    sid = get_int_or(bf.stmts, cur_idx, INVALID_ID);
+    bf1 = bf with { idx = cur_idx + 1 };
+    q = gen_tree_dep_query(st);
+    if arena_stmt(ctx.ast, sid) is #break && matches_break_level(q, break_levels, sid) {
+      (c1, tv) = zir_emit_const(ctx, ctx.cur_region, #bool(true), edge_fact_typed(#bool), st.span);
+      (c2, vals1) = finish_block_frame(c1, bf1, [tv], st.span);
+      (c2, st with { cur_vals = vals1 }, #none)
+    } else {
+      match stmt_bind_parts(ctx.ast, sid) {
+        #none -> match stmt_expr_part(ctx.ast, sid) {
+          #none -> (ctx, st with { node_frames = st.node_frames.push(#block(bf1)) }, #execStmt(sid)),
+          eid -> {
+            bf2 = bf1 with { phase = #afterSubExpr(cur_idx) };
+            s1 = st with { node_frames = st.node_frames.push(#block(bf2)) };
+            enter_tree_node(ctx, s1, eid, break_levels)
+          },
+        },
+        (targets, val_e) -> step_block_bind_stmt(ctx, st, bf1, sid, targets, val_e, cur_idx, break_levels),
+      }
+    }
+  } else {
+    match bf.tail {
+      #none -> {
+        (c1, dvals) = gen_tree_default_vals(ctx, st, ctx.cur_region, st.cur_vals);
+        (c2, fvals) = finish_block_frame(c1, bf, dvals, st.span);
+        (c2, st with { cur_vals = fvals }, #none)
+      },
+      t -> if bf.plan.tail_active {
+        bf1 = bf with { tail = #none, phase = #afterSubExpr(bf.stmts.len) };
+        enter_tree_node(ctx, st with { node_frames = st.node_frames.push(#block(bf1)) }, t, break_levels)
+      } else {
+        (c1, dvals) = gen_tree_default_vals(ctx, st, ctx.cur_region, st.cur_vals);
+        (c2, fvals) = finish_block_frame(c1, bf with { tail = #none }, dvals, st.span);
+        (c2, st with { cur_vals = fvals }, #none)
+      },
+    }
+  }
+}
+
+/// Lowers one needed `#bind` statement inside a generation tree block.
+local step_block_bind_stmt(
+  ctx: ZirLowerer,
+  st: GenTreeState,
+  bf: BlockFrame,
+  sid: StmtId,
+  targets: [BindTarget],
+  val_expr: ExprId,
+  cur_idx: int,
+  break_levels: Map(StmtId, int),
+) -> (ZirLowerer, GenTreeState, TreeStep | #none) {
+  bneed = bf.plan.bind_needed[cur_idx] else #outOfBounds -> false;
+  ract = bf.plan.rhs_active[cur_idx] else #outOfBounds -> false;
+  hits: [(int, LoopBindProj)] = if st.mode is #breakOnly { [] } else {
+    find_primed_bind_hits(targets, st.primed_targets)
+  };
+  if hits.len > 0 {
+    rhs_sub: (ExprId, int) | #none = if ract then (val_expr, cur_idx) else #none;
+    bf1 = bf with { phase = #afterPrimedVal(sid, hits, bneed, rhs_sub) };
+    (ctx, st with { node_frames = st.node_frames.push(#block(bf1)) }, #evalExpr(val_expr))
+  } else if bneed && ract {
+    bf1 = bf with { phase = #afterBindThenSubExpr(val_expr, cur_idx) };
+    (ctx, st with { node_frames = st.node_frames.push(#block(bf1)) }, #execStmt(sid))
+  } else if ract {
+    bf1 = bf with { phase = #afterSubExpr(cur_idx) };
+    enter_tree_node(ctx, st with { node_frames = st.node_frames.push(#block(bf1)) }, val_expr, break_levels)
+  } else { (ctx, st with { node_frames = st.node_frames.push(#block(bf)) }, #execStmt(sid)) }
+}
+
+/// Handles the lowered condition value [val] for an active [GenIfFrame].
+local handle_gen_if_cond_val(
+  ctx: ZirLowerer,
+  st: GenTreeState,
+  iff: GenIfFrame,
+  val: ValueId,
+  break_levels: Map(StmtId, int),
+) -> (ZirLowerer, GenTreeState, TreeStep | #none) = match iff.fast {
+  #directThen -> (ctx, st with { cur_vals = [val] }, #none),
+  #directElse -> {
+    (c1, inv) = zir_emit_prim(ctx, iff.parent, #not, [val], edge_fact_typed(#bool), st.span);
+    (c1, st with { cur_vals = [inv] }, #none)
+  },
+  #full -> {
+    (c1, br_f, _) = zir_create_region(ctx, #gammaBranch, []);
+    (c2, br_t, _) = zir_create_region(c1, #gammaBranch, []);
+    iff1 = iff with {
+      cond_val = val,
+      br_false = br_f,
+      br_true = br_t,
+      branch_mark = zir_scope_mark(c2),
+      phase = #thenPhase,
+    };
+    s1 = st with { cur_vals = iff.entry_vals, node_frames = st.node_frames.push(#ifFrame(iff1)) };
+    enter_tree_node(c2 with { cur_region = br_t }, s1, iff.then_branch, break_levels)
+  },
+};
+
+/// Advances an active [GenIfFrame] across `#thenPhase` and `#elsePhase`, merging via `Gamma`.
+local step_gen_if_frame(
+  ctx: ZirLowerer,
+  st: GenTreeState,
+  iff: GenIfFrame,
+  break_levels: Map(StmtId, int),
+) -> (ZirLowerer, GenTreeState, TreeStep | #none) = match iff.phase {
+  #thenPhase -> {
+    c1 = zir_rollback_scope(zir_set_region_results(ctx, iff.br_true, st.cur_vals), iff.branch_mark);
+    match iff.else_branch {
+      #none -> {
+        (c2, dvals) = gen_tree_default_vals(c1, st, iff.br_false, iff.entry_vals);
+        c3 = zir_set_region_results(c2, iff.br_false, dvals) with { cur_region = iff.parent };
+        (c4, outs) = emit_gamma_for_if(c3, iff, gen_tree_res_facts(st), st.span);
+        (c4, st with { cur_vals = outs }, #none)
+      },
+      eb -> {
+        iff1 = iff with { branch_mark = zir_scope_mark(c1), phase = #elsePhase };
+        s1 = st with { cur_vals = iff.entry_vals, node_frames = st.node_frames.push(#ifFrame(iff1)) };
+        enter_tree_node(c1 with { cur_region = iff.br_false }, s1, eb, break_levels)
+      },
+    }
+  },
+  #elsePhase -> {
+    c1 = zir_rollback_scope(zir_set_region_results(ctx, iff.br_false, st.cur_vals), iff.branch_mark);
+    c2 = c1 with { cur_region = iff.parent };
+    (c3, outs) = emit_gamma_for_if(c2, iff, gen_tree_res_facts(st), st.span);
+    (c3, st with { cur_vals = outs }, #none)
+  },
+  #cond -> (ctx, st, #none),
+};
+
 /// Emits a multi-output `Gamma` merging carried primed state slots across `(else_vals, then_vals)`.
-///
-/// Mirrors multi-slot state-merge emission in `lower_gen_branch.rs`.
 emit_gen_branch_merge_gamma(
   ctx: ZirLowerer,
   parent: RegionId,
@@ -56,16 +467,15 @@ emit_gen_branch_merge_gamma(
   then_vals: [ValueId],
   slot_facts: [EdgeFact],
   span: Span,
-) -> (ZirLowerer, [ValueId]) {
-  (c1, else_rid, _) = zir_create_region(ctx, #gammaBranch, []);
-  c2 = zir_set_region_results(c1, else_rid, else_vals);
-  (c3, then_rid, _) = zir_create_region(c2, #gammaBranch, []);
-  c4 = zir_set_region_results(c3, then_rid, then_vals);
-  match builder_emit_gamma(c4.builder, parent, cond_val, [], [else_rid, then_rid], slot_facts, span) {
-    #err(ze) -> (c4 with { err = #zir(ze) }, else_vals),
-    (b1, _, outs) -> (c4 with { builder = b1 }, outs),
-  }
-}
+) -> (ZirLowerer, [ValueId]) = emit_gen_branch_merge_gamma_impl(
+  ctx,
+  parent,
+  cond_val,
+  else_vals,
+  then_vals,
+  slot_facts,
+  span,
+);
 
 /// Emits a single-slot boolean merge `Gamma` combining break flags across branches.
 emit_gen_break_merge(
@@ -75,10 +485,4 @@ emit_gen_break_merge(
   else_broke: ValueId,
   then_broke: ValueId,
   span: Span,
-) -> (ZirLowerer, ValueId) {
-  (c1, else_rid, _) = zir_create_region(ctx, #gammaBranch, []);
-  c2 = zir_set_region_results(c1, else_rid, [else_broke]);
-  (c3, then_rid, _) = zir_create_region(c2, #gammaBranch, []);
-  c4 = zir_set_region_results(c3, then_rid, [then_broke]);
-  zir_emit_gamma(c4, parent, cond_val, [], [else_rid, then_rid], edge_fact_typed(#bool), span)
-}
+) -> (ZirLowerer, ValueId) = emit_gen_break_merge_impl(ctx, parent, cond_val, else_broke, then_broke, span);

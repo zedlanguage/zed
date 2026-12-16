@@ -1,0 +1,448 @@
+//! `Theta` entry-region allocation and closing/unwinding helpers backing `lower_gen_for.zed`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_for_ops.rs (`setup_for_theta_entry`) & `for_theta.rs`
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.builder_emit.{builder_emit_gamma};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.block_elab.stdio_push.{
+  collect_region_ports,
+  ensure_zir_port_state,
+  seed_region_ports,
+  with_port_facts,
+};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_expr_fact,
+  zir_rollback_scope,
+  zir_scope_mark,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.for_theta.{ForThetaInit};
+
+import check.elab.lower_gen_for_ops.{
+  ForIterInfo,
+  OpenedForGamma,
+  bind_for_elem_clause,
+  close_for_iter_atom_guard,
+  emit_for_step_lt,
+  for_carried_param_specs,
+  for_rank_fact,
+  open_for_iter_atom_guard,
+  prepare_iter_src_and_len,
+};
+
+import check.s4_core.util.{get_int_or};
+
+import check.s4_core.zir_step_types.{ScopeMark};
+
+/// Sentinel invalid region or handle id.
+local INVALID_ID = -1;
+
+/// Fixed slot index for carried loop index `i`.
+local SLOT_IDX = 0;
+
+/// Fixed slot index for iterable length.
+local SLOT_LEN = 1;
+
+/// Fixed slot index for iterable source.
+local SLOT_SRC = 2;
+
+/// Fixed slot index for output accumulator.
+local SLOT_ACC = 3;
+
+/// Fixed slot index for stop flag.
+local SLOT_STOPPED = 4;
+
+/// Fixed slot index for atom error channel.
+local SLOT_ERR = 5;
+
+/// Fixed count of carried slots before capability ports.
+local FIXED_CARRIED = 6;
+
+/// Step increment constant `1`.
+local STEP_ONE = 1;
+
+/// Number of outer `Gamma` outputs before capability ports (`[acc, stopped, err]`).
+local OUTER_FIXED_OUTS = 3;
+
+/// Guard `Gamma` frame opened around a `where`/`while`/`until`/`break` clause in a `for` loop.
+///
+/// Mirrors `ForGuardGamma`.
+struct ForGuardGamma {
+  owner: RegionId,
+  guard_val: ValueId,
+  pass_rid: RegionId,
+  fwd: [ValueId],
+  false_br: RegionId,
+  true_br: RegionId,
+}
+
+/// Allocated entry regions and carried values produced by [alloc_for_theta_entry].
+struct ForEntryRegions {
+  parent: RegionId,
+  iter_guard: (RegionId, ValueId, RegionId, RegionId, ValueId) | #none,
+  br_zero: RegionId,
+  br_run: RegionId,
+  enter_pred: ValueId,
+  theta_body: RegionId,
+  cur_params: [ValueId],
+  outer_fwd: [ValueId],
+  scope_mark: ScopeMark,
+}
+
+/// Computes the accumulator `EdgeFact` (`#unit` for empty bodies, else `#array(body_ty)`).
+for_acc_fact_of(ctx: ZirLowerer, body: ExprId, is_empty: bool) -> EdgeFact = if is_empty {
+  edge_fact_typed(#unit)
+} else {
+  (_, bef) = zir_expr_fact(ctx, body);
+  edge_fact_typed(#array(bef.ty))
+};
+
+/// Appends [opened] guard gammas onto [existing].
+append_opened_gammas(existing: [ForGuardGamma], opened: [OpenedForGamma]) -> [ForGuardGamma] = loop i {
+  initial .acc = existing;
+  while i < opened.len;
+  acc' = match opened[i] {
+    #outOfBounds -> acc,
+    og -> acc.push(
+      ForGuardGamma(
+        owner: og.parent,
+        guard_val: og.pred,
+        pass_rid: og.run_reg,
+        fwd: og.fwd,
+        false_br: og.false_br,
+        true_br: og.true_br,
+      ),
+    ),
+  };
+}.acc;
+
+/// Unpacks `(acc, stopped, err)` from a nested `for` generator [triple] and computes continuation flag.
+unpack_nested_gen_triple(
+  ctx: ZirLowerer,
+  cur_reg: RegionId,
+  cur_params: [ValueId],
+  acc_f: EdgeFact,
+  triple: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId, ValueId, ValueId, ValueId) {
+  bool_f = edge_fact_typed(#bool);
+  (c1, next_acc) = zir_emit_prim(ctx, cur_reg, #tupleGet(0), [triple], acc_f, span);
+  (c2, stopped) = zir_emit_prim(c1, cur_reg, #tupleGet(1), [triple], bool_f, span);
+  (c3, err_v) = zir_emit_prim(c2, cur_reg, #tupleGet(2), [triple], edge_fact_unknown(), span);
+  (c4, not_s) = zir_emit_prim(c3, cur_reg, #not, [stopped], bool_f, span);
+  idx_v = get_int_or(cur_params, SLOT_IDX, 0);
+  len_v = get_int_or(cur_params, SLOT_LEN, 0);
+  (c5, _, in_len) = emit_for_step_lt(c4, cur_reg, idx_v, len_v, span);
+  (c6, cont) = zir_emit_prim(c5, cur_reg, #and, [not_s, in_len], bool_f, span);
+  (c6, next_acc, stopped, err_v, cont)
+}
+
+/// Completes a simple single-generator `for` `Theta` loop after one element value [elem_out].
+finish_for_theta_push_impl(ctx: ZirLowerer, init: ForThetaInit, elem_out: ValueId) -> (ZirLowerer, ValueId) {
+  int_f = for_rank_fact();
+  bool_f = edge_fact_typed(#bool);
+  (c1, pushed) = zir_emit_prim(
+    ctx,
+    init.body_rid,
+    #arrayPush,
+    [init.acc_param, elem_out],
+    init.out_fact,
+    init.span,
+  );
+  (c2, one_v) = zir_emit_const(c1, init.body_rid, #int(STEP_ONE), int_f, init.span);
+  (c3, next_i) = zir_emit_prim(c2, init.body_rid, #add, [init.rank_param, one_v], int_f, init.span);
+  (c4, cond_v) = zir_emit_prim(c3, init.body_rid, #lt, [next_i, init.len_val], bool_f, init.span);
+  c5 = zir_set_region_results(c4, init.body_rid, [cond_v, next_i, pushed]);
+  (c6, outs) = zir_emit_theta(
+    c5 with { cur_region = init.parent },
+    init.parent,
+    init.body_rid,
+    [init.zero_val, init.init_out],
+    [int_f, init.out_fact],
+    init.span,
+  );
+  (c6, get_int_or(outs, 1, init.init_out))
+}
+
+/// Allocates the `for` `Theta` entry regions, atom guard, zero-length branch, and element bindings.
+alloc_for_theta_entry(
+  ctx: ZirLowerer,
+  parent0: RegionId,
+  clause: ForGen,
+  info: ForIterInfo,
+  body: ExprId,
+  is_empty: bool,
+  inherited_acc: ValueId | #none,
+  ports: [SymId],
+  raw_iter_val: ValueId,
+  span: Span,
+) -> (ZirLowerer, ForEntryRegions) {
+  c_p = loop i {
+    initial .c = ctx;
+    while i < ports.len;
+    (c1, _) = ensure_zir_port_state(c, parent0, ports[i] else #outOfBounds -> SymId(raw: 0), span);
+    c' = c1;
+  }.c;
+  (c_g, parent1, iguard) = if info.can_atom {
+    (cg, is_a, br_ok, br_err, err_out) = open_for_iter_atom_guard(
+      c_p,
+      parent0,
+      raw_iter_val,
+      inherited_acc,
+      span,
+    );
+    (cg, br_ok, (parent0, is_a, br_ok, br_err, err_out))
+  } else { (c_p, parent0, #none) };
+  (c1, iter_src, len_val) = prepare_iter_src_and_len(c_g, info, parent1, raw_iter_val, span);
+  (c2, zero) = zir_emit_const(c1, parent1, #int(0), for_rank_fact(), span);
+  acc_fact = for_acc_fact_of(c2, body, is_empty);
+  (c3, init_acc) = match inherited_acc {
+    #none -> if is_empty { zir_emit_const(c2, parent1, #unit, edge_fact_typed(#unit), span) } else {
+      zir_emit_prim(c2, parent1, #arrayMake, [], acc_fact, span)
+    },
+    acc_v -> (c2, acc_v),
+  };
+  bool_f = edge_fact_typed(#bool);
+  (c4, init_stopped) = zir_emit_const(c3, parent1, #bool(false), bool_f, span);
+  (c5, init_err) = zir_emit_const(c4, parent1, #unit, edge_fact_unknown(), span);
+  (c6, enter_pred) = zir_emit_prim(c5, parent1, #lt, [zero, len_val], bool_f, span);
+  base_fwd = [zero, len_val, iter_src, init_acc, init_stopped, init_err];
+  outer_fwd = collect_region_ports(c6, parent1, ports, base_fwd);
+  create_for_entry_regions(c6, parent1, iguard, enter_pred, outer_fwd, clause, info, acc_fact, ports, span)
+}
+
+/// Creates `(br_zero, br_run, theta_body)` regions and binds the generator clause variables.
+local create_for_entry_regions(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  iter_guard: (RegionId, ValueId, RegionId, RegionId, ValueId) | #none,
+  enter_pred: ValueId,
+  outer_fwd: [ValueId],
+  clause: ForGen,
+  info: ForIterInfo,
+  acc_fact: EdgeFact,
+  ports: [SymId],
+  span: Span,
+) -> (ZirLowerer, ForEntryRegions) {
+  specs = for_carried_param_specs(info.iter_src_fact, acc_fact, ports);
+  (c1, br_zero, pz) = zir_create_region(ctx, #gammaBranch, specs);
+  z0 = [get_int_or(pz, SLOT_ACC, 0), get_int_or(pz, SLOT_STOPPED, 0), get_int_or(pz, SLOT_ERR, 0)];
+  zres = loop i {
+    initial .acc = z0;
+    while i < ports.len;
+    acc' = acc.push(get_int_or(pz, FIXED_CARRIED + i, 0));
+  }.acc;
+  c2 = zir_set_region_results(c1, br_zero, zres);
+  (c3, br_run, _) = zir_create_region(c2, #gammaBranch, specs);
+  (c4, theta_body, tp) = zir_create_region(c3, #thetaBody, specs);
+  c5 = seed_region_ports(c4, theta_body, ports, tp, FIXED_CARRIED) with { cur_region = theta_body };
+  mark = zir_scope_mark(c5);
+  p6 = [
+    get_int_or(tp, SLOT_IDX, 0),
+    get_int_or(tp, SLOT_LEN, 0),
+    get_int_or(tp, SLOT_SRC, 0),
+    get_int_or(tp, SLOT_ACC, 0),
+    get_int_or(tp, SLOT_STOPPED, 0),
+    get_int_or(tp, SLOT_ERR, 0),
+  ];
+  idx_p = get_int_or(p6, SLOT_IDX, 0);
+  src_p = get_int_or(p6, SLOT_SRC, 0);
+  c6 = bind_for_elem_clause(c5, clause, info, theta_body, idx_p, src_p, span);
+  entry = ForEntryRegions(
+    parent:,
+    iter_guard:,
+    br_zero:,
+    br_run:,
+    enter_pred:,
+    theta_body:,
+    cur_params: p6,
+    outer_fwd:,
+    scope_mark: mark,
+  );
+  (c6, entry)
+}
+
+/// Unwinds opened `for` guard `Gamma`s bottom-up and writes each parent region's results.
+unwind_for_guard_gammas(
+  ctx: ZirLowerer,
+  cur_reg: RegionId,
+  cur_params: [ValueId],
+  cont_val: ValueId,
+  next_acc: ValueId,
+  next_stopped: ValueId,
+  next_err: ValueId,
+  iter_src_fact: EdgeFact,
+  acc_fact: EdgeFact,
+  port_syms: [SymId],
+  gammas: [ForGuardGamma],
+  span: Span,
+) -> ZirLowerer {
+  int_f = for_rank_fact();
+  bool_f = edge_fact_typed(#bool);
+  p0 = get_int_or(cur_params, SLOT_IDX, 0);
+  (c1, one) = zir_emit_const(ctx, cur_reg, #int(STEP_ONE), int_f, span);
+  (c2, next_i) = zir_emit_prim(c1, cur_reg, #add, [p0, one], int_f, span);
+  leaf0 = [
+    cont_val,
+    next_i,
+    get_int_or(cur_params, SLOT_LEN, 0),
+    get_int_or(cur_params, SLOT_SRC, 0),
+    next_acc,
+    next_stopped,
+    next_err,
+  ];
+  c3 = zir_set_region_results(c2, cur_reg, collect_region_ports(c2, cur_reg, port_syms, leaf0));
+  g_facts = with_port_facts(
+    [bool_f, int_f, int_f, iter_src_fact, acc_fact, bool_f, edge_fact_unknown()],
+    port_syms,
+  );
+  empty_gs: [ForGuardGamma] = [];
+  dflt_g = ForGuardGamma(
+    owner: INVALID_ID,
+    guard_val: 0,
+    pass_rid: INVALID_ID,
+    fwd: [],
+    false_br: INVALID_ID,
+    true_br: INVALID_ID,
+  );
+  loop {
+    initial .c = c3;
+    initial gs = gammas;
+    while gs.len > 0;
+    (rest, g) = gs.pop() else #empty -> (empty_gs, dflt_g);
+    brs = [g.false_br, g.true_br];
+    (c_next, outs) = match builder_emit_gamma(c.builder, g.owner, g.guard_val, g.fwd, brs, g_facts, span) {
+      #err(ze) -> (c with { err = #zir(ze) }, g.fwd),
+      (b1, _, ov) -> (c with { builder = b1 }, ov),
+    };
+    c' = zir_set_region_results(c_next, g.owner, outs);
+    gs' = rest;
+  }.c
+}
+
+/// Emits the `for` `Theta`, outer zero-length `Gamma`, nested tuple pack, and optional atom-guard close.
+emit_for_outer_theta_and_guard(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  br_zero: RegionId,
+  br_run: RegionId,
+  enter_pred: ValueId,
+  theta_body: RegionId,
+  outer_fwd: [ValueId],
+  iter_src_fact: EdgeFact,
+  acc_fact: EdgeFact,
+  port_syms: [SymId],
+  scope_mark: ScopeMark,
+  inherited_acc: ValueId | #none,
+  iter_guard: (RegionId, ValueId, RegionId, RegionId, ValueId) | #none,
+  fallback_acc: ValueId,
+  fallback_stopped: ValueId,
+  fallback_err: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  int_f = for_rank_fact();
+  bool_f = edge_fact_typed(#bool);
+  carried_facts = with_port_facts(
+    [int_f, int_f, iter_src_fact, acc_fact, bool_f, edge_fact_unknown()],
+    port_syms,
+  );
+  (c1, t_outs) = zir_emit_theta(ctx, br_run, theta_body, outer_fwd, carried_facts, span);
+  r0 = [
+    get_int_or(t_outs, SLOT_ACC, 0),
+    get_int_or(t_outs, SLOT_STOPPED, 0),
+    get_int_or(t_outs, SLOT_ERR, 0),
+  ];
+  rres = loop i {
+    initial .acc = r0;
+    while i < port_syms.len;
+    acc' = acc.push(get_int_or(t_outs, FIXED_CARRIED + i, 0));
+  }.acc;
+  c2 = zir_set_region_results(c1, br_run, rres);
+  outer_facts = with_port_facts([acc_fact, bool_f, edge_fact_unknown()], port_syms);
+  (c3, g_outs) = match builder_emit_gamma(
+    c2.builder,
+    parent,
+    enter_pred,
+    outer_fwd,
+    [br_zero, br_run],
+    outer_facts,
+    span,
+  ) {
+    #err(ze) -> (c2 with { err = #zir(ze) }, [fallback_acc]),
+    (b1, _, ov) -> (c2 with { builder = b1 }, ov),
+  };
+  c4 = seed_region_ports(
+    zir_rollback_scope(c3, scope_mark),
+    parent,
+    port_syms,
+    g_outs,
+    OUTER_FIXED_OUTS,
+  ) with {
+    cur_region = parent,
+  };
+  finalize_for_outer_result(
+    c4,
+    parent,
+    g_outs,
+    inherited_acc,
+    iter_guard,
+    fallback_acc,
+    fallback_stopped,
+    fallback_err,
+    span,
+  )
+}
+
+/// Packs nested `(acc, stopped, err)` triple when `inherited_acc` is present and closes `iter_guard`.
+local finalize_for_outer_result(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  g_outs: [ValueId],
+  inherited_acc: ValueId | #none,
+  iter_guard: (RegionId, ValueId, RegionId, RegionId, ValueId) | #none,
+  fallback_acc: ValueId,
+  fallback_stopped: ValueId,
+  fallback_err: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  out_acc = get_int_or(g_outs, 0, fallback_acc);
+  (c1, res_v) = match inherited_acc {
+    #none -> (ctx, out_acc),
+    _ -> {
+      tup_in = [out_acc, get_int_or(g_outs, 1, fallback_stopped), get_int_or(g_outs, 2, fallback_err)];
+      zir_emit_prim(ctx, parent, #tupleMake, tup_in, edge_fact_unknown(), span)
+    },
+  };
+  match iter_guard {
+    #none -> (c1, res_v),
+    (owner, is_a, br_ok, br_err, err_out) -> close_for_iter_atom_guard(
+      c1,
+      owner,
+      is_a,
+      br_ok,
+      br_err,
+      res_v,
+      err_out,
+      span,
+    ),
+  }
+}

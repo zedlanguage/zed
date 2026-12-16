@@ -1,21 +1,184 @@
-//! Entrypoint dispatch between pure Euler-tour and general worklist ZIR lowering for recursive `.fold` and
-//! `.map` calls (`design/04-01 §5.3`, `R4-02a`).
+//! Entrypoint dispatch and loose-atom short-circuit bubble guards between pure Euler-tour and general
+//! worklist ZIR lowering for recursive `.fold` and `.map` calls (`design/04-01 §5.3`, `R4-02a`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir.rs
 
+import intern.interner.{SymId, interner_intern};
+
 import span.types.{Span};
 
-import zir.facts.{EdgeFact};
+import zir.facts.{EdgeFact, edge_fact_typed};
 
-import zir.ir_ids.{ValueId};
+import zir.ir_ids.{RegionId, ValueId};
 
-import check.elab.lower_expr_step.{ZirLowerer};
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
 
-import check.elab.lower_gen.rec_zir_euler.{emit_pure_euler_fold_call, emit_pure_euler_map_call};
+import check.elab.lower_gen.rec_zir_euler.{
+  emit_pure_euler_fold_call_with_args,
+  emit_pure_euler_map_call_with_args,
+};
 
-import check.elab.lower_gen.rec_zir_work.{emit_general_shape_driver_call};
+import check.elab.lower_gen.rec_zir_work.{emit_general_shape_driver_call_with_args};
 
 import check.s4_core.plan_types.{RecShapeGraph};
+
+import check.s4_core.util.{get_int_or};
+
+/// Zero count constant (`0`).
+local ZERO_COUNT = 0;
+
+/// Single step offset for reverse iteration (`1`).
+local STEP_ONE = 1;
+
+/// Open short-circuit guard wrapping a recursive tour when the receiver or a callable may carry a loose
+/// failure atom.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir.rs::BubbleGuard`.
+struct BubbleGuard { outer_reg: RegionId, is_bad: ValueId, bad_val: ValueId, ok_br: RegionId }
+
+/// Emits a boolean predicate testing whether [recv_val] is an atom outside [valid_tags].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir.rs::emit_recv_loose_atom_pred`.
+emit_recv_loose_atom_pred(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  recv_val: ValueId,
+  valid_tags: [SymId],
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  bool_f = edge_fact_typed(#bool);
+  (c1, is_any) = zir_emit_prim(ctx, reg, #isAnyAtom, [recv_val], bool_f, span);
+  if valid_tags.len == ZERO_COUNT { (c1, is_any) } else {
+    (c2, br_non_atom, _) = zir_create_region(c1, #gammaBranch, []);
+    (c3, f_val) = zir_emit_const(c2, br_non_atom, #bool(false), bool_f, span);
+    c4 = zir_set_region_results(c3, br_non_atom, [f_val]);
+    (c5, br_atom, _) = zir_create_region(c4, #gammaBranch, []);
+    (c6, any0) = zir_emit_const(c5, br_atom, #bool(false), bool_f, span);
+    st = loop i {
+      initial .c = c6;
+      initial .any_valid = any0;
+      while i < valid_tags.len;
+      (c', any_valid') = match valid_tags[i] {
+        #outOfBounds -> (c, any_valid),
+        tag -> {
+          (ca, is_t) = zir_emit_prim(c, br_atom, #atomIs(tag), [recv_val], bool_f, span);
+          zir_emit_prim(ca, br_atom, #or, [any_valid, is_t], bool_f, span)
+        },
+      };
+    };
+    (c7, is_loose) = zir_emit_prim(st.c, br_atom, #not, [st.any_valid], bool_f, span);
+    c8 = zir_set_region_results(c7, br_atom, [is_loose]);
+    zir_emit_gamma(c8, reg, is_any, [], [br_non_atom, br_atom], bool_f, span)
+  }
+}
+
+/// Opens nested `Gamma` bubble guards for a loose-atom receiver and every callable argument, advancing
+/// `ctx.cur_region` into the innermost guarded branch.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir.rs::open_rec_tour_bubble_guards`.
+open_rec_tour_bubble_guards(
+  ctx: ZirLowerer,
+  shape: RecShapeGraph,
+  recv_val: ValueId,
+  callables: [ValueId],
+  span: Span,
+) -> (ZirLowerer, [BubbleGuard]) {
+  (c0, g0) = if shape.recv_has_loose_atoms {
+    (ca, is_bad) = emit_recv_loose_atom_pred(ctx, ctx.cur_region, recv_val, shape.recv_valid_atom_tags, span);
+    (cb, ok_br, _) = zir_create_region(ca, #gammaBranch, []);
+    g = BubbleGuard(outer_reg: cb.cur_region, is_bad:, bad_val: recv_val, ok_br:);
+    (cb with { cur_region = ok_br }, [g])
+  } else { (ctx, []) };
+  bool_f = edge_fact_typed(#bool);
+  st = loop i {
+    initial .c = c0;
+    initial .guards: [BubbleGuard] = g0;
+    while i < callables.len;
+    cb_val = get_int_or(callables, i, ZERO_COUNT);
+    (ca, is_bad) = zir_emit_prim(c, c.cur_region, #isAnyAtom, [cb_val], bool_f, span);
+    (cb, ok_br, _) = zir_create_region(ca, #gammaBranch, []);
+    g = BubbleGuard(outer_reg: cb.cur_region, is_bad:, bad_val: cb_val, ok_br:);
+    c' = cb with { cur_region = ok_br };
+    guards' = guards.push(g);
+  };
+  (st.c, st.guards)
+}
+
+/// Emits a guarded recursive `.fold` or `.map` tour with explicit [method] symbol and [callables],
+/// dispatching onto the pure Euler-tour splicer or the general constant-stack worklist driver.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir.rs::emit_guarded_rec_tour`.
+emit_guarded_rec_tour(
+  ctx: ZirLowerer,
+  shape: RecShapeGraph,
+  method: SymId,
+  recv_val: ValueId,
+  callables: [ValueId],
+  ret_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  parent_orig = ctx.cur_region;
+  (c0, guards) = open_rec_tour_bubble_guards(ctx, shape, recv_val, callables, span);
+  arr_f = edge_fact_typed(#array(#func([#unknown], [#unknown])));
+  (c1, callables_arr) = zir_emit_prim(c0, c0.cur_region, #arrayMake, callables, arr_f, span);
+  (c2, cur_out0) = match shape.pure_euler_fold {
+    (op, multi) -> emit_pure_euler_fold_call_with_args(
+      c1,
+      op,
+      multi,
+      method,
+      recv_val,
+      callables_arr,
+      ret_fact,
+      span,
+    ),
+    #none -> match shape.pure_euler_map {
+      (op, multi) -> emit_pure_euler_map_call_with_args(
+        c1,
+        op,
+        multi,
+        method,
+        recv_val,
+        callables_arr,
+        ret_fact,
+        span,
+      ),
+      #none -> emit_general_shape_driver_call_with_args(
+        c1,
+        shape,
+        method,
+        recv_val,
+        callables_arr,
+        ret_fact,
+        span,
+      ),
+    },
+  };
+  closed = loop i {
+    initial .c = c2;
+    initial .out = cur_out0;
+    while i < guards.len;
+    idx = guards.len - STEP_ONE - i;
+    (c', out') = match guards[idx] {
+      #outOfBounds -> (c, out),
+      g -> {
+        ca = zir_set_region_results(c, g.ok_br, [out]);
+        (cb, err_br, _) = zir_create_region(ca, #gammaBranch, []);
+        cc = zir_set_region_results(cb, err_br, [g.bad_val]);
+        cd = cc with { cur_region = g.outer_reg };
+        zir_emit_gamma(cd, g.outer_reg, g.is_bad, [], [g.ok_br, err_br], ret_fact, span)
+      },
+    };
+  };
+  (closed.c with { cur_region = parent_orig }, closed.out)
+}
 
 /// Dispatches recursive `.fold` or `.map` ZIR lowering onto the verified Euler-tour path when applicable,
 /// falling back to the general constant-stack worklist `Theta` driver otherwise.
@@ -27,14 +190,9 @@ emit_rec_fold_or_map_zir(
   recv_val: ValueId,
   out_fact: EdgeFact,
   span: Span,
-) -> (ZirLowerer, ValueId) = if shape.is_fold {
-  match shape.pure_euler_fold {
-    #none -> emit_general_shape_driver_call(ctx, shape, recv_val, out_fact, span),
-    (op, _) -> emit_pure_euler_fold_call(ctx, op, shape, recv_val, out_fact, span),
-  }
-} else {
-  match shape.pure_euler_map {
-    #none -> emit_general_shape_driver_call(ctx, shape, recv_val, out_fact, span),
-    (op, _) -> emit_pure_euler_map_call(ctx, op, shape, recv_val, out_fact, span),
-  }
-};
+) -> (ZirLowerer, ValueId) {
+  label = if shape.is_fold then "__zed_rec_fold" else "__zed_rec_map";
+  (it1, method_sym) = interner_intern(ctx.interner, label);
+  c0 = ctx with { interner = it1 };
+  emit_guarded_rec_tour(c0, shape, method_sym, recv_val, [], out_fact, span)
+}

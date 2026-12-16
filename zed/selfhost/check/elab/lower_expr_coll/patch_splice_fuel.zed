@@ -1,0 +1,309 @@
+//! `Theta`-loop ZIR lowering for `Array.splice` inside `@fuel`-annotated functions so runtime back-edge fuel
+//! consumption matches `zed-kernel`'s `Term::Gen` semantics bit-for-bit across all 4 execution tiers.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch_splice_fuel.rs
+
+import span.types.{Span};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.builder_emit.{builder_emit_theta};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_coll.patch.{
+  PATCH_ONE,
+  PATCH_ZERO,
+  PatchAtoms,
+  emit_counted_theta,
+  patch_atoms_lookup,
+  patch_bool_fact,
+  patch_emit_atom,
+  patch_emit_int,
+  patch_int_fact,
+};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_apply,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+import check.s4_core.util.{get_int_or};
+
+/// Packed immutable context shared across the three atomic-wave splice phases.
+struct SpliceCtx {
+  arr_v: ValueId,
+  delta_v: ValueId,
+  ranked: bool,
+  array_edits: bool,
+  atoms: PatchAtoms,
+  fact: EdgeFact,
+  span: Span,
+}
+
+/// Emits `Theta`-loop ZIR for dynamic atomic-wave `xs.splice(delta)` inside a `@fuel` function.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch_splice_fuel.rs::emit_array_splice_fueled`.
+emit_array_splice_fueled(
+  ctx: ZirLowerer,
+  arr_v: ValueId,
+  delta_v: ValueId,
+  ranked: bool,
+  array_edits: bool,
+  check_oob: bool,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  reg = ctx.cur_region;
+  (c0, atoms) = patch_atoms_lookup(ctx);
+  sctx = SpliceCtx(arr_v:, delta_v:, ranked:, array_edits:, atoms:, fact:, span:);
+  (c1, n) = zir_emit_prim(c0, reg, #arrayLen, [arr_v], patch_int_fact(), span);
+  if !check_oob { emit_splice_wave(c1, reg, sctx, n) } else {
+    (c2, all_ok) = emit_splice_oob_check(c1, reg, delta_v, n, span);
+    (c3, br_oob, _) = zir_create_region(c2, #gammaBranch, []);
+    (c4, oob) = patch_emit_atom(c3, br_oob, atoms.oob, span);
+    c5 = zir_set_region_results(c4, br_oob, [oob]);
+    (c6, br_ok, _) = zir_create_region(c5, #gammaBranch, []);
+    (c7, spliced) = emit_splice_wave(c6, br_ok, sctx, n);
+    c8 = zir_set_region_results(c7, br_ok, [spliced]);
+    zir_emit_gamma(c8, reg, all_ok, [], [br_oob, br_ok], fact, span)
+  }
+}
+
+/// Checks every key `k` in `delta_v` satisfies `0 <= k <= n` (with `k == n` restricted to inserts).
+local emit_splice_oob_check(ctx: ZirLowerer, reg: RegionId, delta_v: ValueId, n: ValueId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  bf = patch_bool_fact();
+  (c0, keys) = zir_emit_prim(ctx, reg, #mapKeys, [delta_v], edge_fact_unknown(), span);
+  (c1, n_keys) = zir_emit_prim(c0, reg, #arrayLen, [keys], patch_int_fact(), span);
+  (c2, init_ok) = zir_emit_const(c1, reg, #bool(true), bf, span);
+  emit_counted_theta(
+    c2,
+    reg,
+    n_keys,
+    init_ok,
+    bf,
+    span,
+    (c, th, idx, ok) -> {
+      (ca, k) = zir_emit_prim(c, th, #arrayGet, [keys, idx], patch_int_fact(), span);
+      (cb, z) = patch_emit_int(ca, th, PATCH_ZERO, span);
+      (cc, ge0) = zir_emit_prim(cb, th, #ge, [k, z], bf, span);
+      (cd, len) = zir_emit_prim(cc, th, #le, [k, n], bf, span);
+      (ce, in_b) = zir_emit_prim(cd, th, #and, [ge0, len], bf, span);
+      zir_emit_prim(ce, th, #and, [ok, in_b], bf, span)
+    },
+  )
+}
+
+/// Emits the atomic splice wave over indices `0..<n` followed by tail gap `n`.
+local emit_splice_wave(ctx: ZirLowerer, reg: RegionId, sctx: SpliceCtx, n: ValueId) -> (ZirLowerer, ValueId) {
+  sp = sctx.span;
+  (c0, out0) = zir_emit_prim(ctx, reg, #arrayMake, [], sctx.fact, sp);
+  (c1, out1) = emit_counted_theta(
+    c0,
+    reg,
+    n,
+    out0,
+    sctx.fact,
+    sp,
+    (c, th, idx, acc) -> emit_splice_index_step(c, th, sctx, idx, acc),
+  );
+  emit_splice_tail_gap(c1, reg, sctx, n, out1)
+}
+
+/// Emits pre-gap inserts + entry phase (`#set` / `#delete` / `#update`) for index [idx].
+local emit_splice_index_step(ctx: ZirLowerer, reg: RegionId, sctx: SpliceCtx, idx: ValueId, out: ValueId) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  sp = sctx.span;
+  (c0, has_k) = zir_emit_prim(ctx, reg, #mapContains, [sctx.delta_v, idx], patch_bool_fact(), sp);
+  (c1, br_no, _) = zir_create_region(c0, #gammaBranch, []);
+  (c2, orig) = zir_emit_prim(c1, br_no, #arrayGet, [sctx.arr_v, idx], edge_fact_unknown(), sp);
+  (c3, pushed) = zir_emit_prim(c2, br_no, #arrayPush, [out, orig], sctx.fact, sp);
+  c4 = zir_set_region_results(c3, br_no, [pushed]);
+
+  (c5, br_yes, _) = zir_create_region(c4, #gammaBranch, []);
+  (c6, edits, n_ed) = emit_load_slot_edits(c5, br_yes, sctx, idx);
+  (c7, after_ins) = emit_push_inserts(c6, br_yes, out, edits, n_ed, sctx.atoms, sctx.fact, sp);
+  (c8, after_ent) = emit_splice_entry_phase(c7, br_yes, sctx, idx, after_ins, edits, n_ed);
+  c9 = zir_set_region_results(c8, br_yes, [after_ent]);
+  zir_emit_gamma(c9, reg, has_k, [], [br_no, br_yes], sctx.fact, sp)
+}
+
+/// Emits tail-gap `#insert` pushes at key `n`.
+local emit_splice_tail_gap(ctx: ZirLowerer, reg: RegionId, sctx: SpliceCtx, n: ValueId, out: ValueId) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  sp = sctx.span;
+  (c0, has_tail) = zir_emit_prim(ctx, reg, #mapContains, [sctx.delta_v, n], patch_bool_fact(), sp);
+  (c1, br_no, _) = zir_create_region(c0, #gammaBranch, []);
+  c2 = zir_set_region_results(c1, br_no, [out]);
+  (c3, br_yes, _) = zir_create_region(c2, #gammaBranch, []);
+  (c4, edits, n_ed) = emit_load_slot_edits(c3, br_yes, sctx, n);
+  (c5, after_tail) = emit_push_inserts(c4, br_yes, out, edits, n_ed, sctx.atoms, sctx.fact, sp);
+  c6 = zir_set_region_results(c5, br_yes, [after_tail]);
+  zir_emit_gamma(c6, reg, has_tail, [], [br_no, br_yes], sctx.fact, sp)
+}
+
+/// Loads the ordered edits array `(edits, n_ed)` for slot [key] across ranked, array-edits, or single-edit
+/// delta representations.
+local emit_load_slot_edits(ctx: ZirLowerer, reg: RegionId, sctx: SpliceCtx, key: ValueId) -> (
+  ZirLowerer,
+  ValueId,
+  ValueId,
+) {
+  unk = edge_fact_unknown();
+  sp = sctx.span;
+  (c0, raw_e) = zir_emit_prim(ctx, reg, #mapGet, [sctx.delta_v, key], unk, sp);
+  (c1, edits) = if sctx.ranked {
+    zir_emit_prim(c0, reg, #mapValues, [raw_e], unk, sp)
+  } else if sctx.array_edits { (c0, raw_e) } else { zir_emit_prim(c0, reg, #arrayMake, [raw_e], unk, sp) };
+  (c2, n_ed) = zir_emit_prim(c1, reg, #arrayLen, [edits], patch_int_fact(), sp);
+  (c2, edits, n_ed)
+}
+
+/// Appends every `#insert(v)` payload in [edits] onto [out] in wave order.
+local emit_push_inserts(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  out: ValueId,
+  edits: ValueId,
+  n_ed: ValueId,
+  atoms: PatchAtoms,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  unk = edge_fact_unknown();
+  emit_counted_theta(
+    ctx,
+    reg,
+    n_ed,
+    out,
+    fact,
+    span,
+    (c, th, eidx, acc) -> {
+      (ca, ed) = zir_emit_prim(c, th, #arrayGet, [edits, eidx], unk, span);
+      (cb, is_ins) = zir_emit_prim(ca, th, #atomIs(atoms.insert), [ed], patch_bool_fact(), span);
+      (cc, br_no, _) = zir_create_region(cb, #gammaBranch, []);
+      cd = zir_set_region_results(cc, br_no, [acc]);
+      (ce, br_yes, _) = zir_create_region(cd, #gammaBranch, []);
+      (cf, iv) = zir_emit_prim(ce, br_yes, #atomPayload, [ed], unk, span);
+      (cg, pushed) = zir_emit_prim(cf, br_yes, #arrayPush, [acc, iv], fact, span);
+      ch = zir_set_region_results(cg, br_yes, [pushed]);
+      zir_emit_gamma(ch, th, is_ins, [], [br_no, br_yes], fact, span)
+    },
+  )
+}
+
+/// Runs the per-entry `#set` / `#delete` / `#update` state machine for index [idx] and pushes the surviving
+/// element onto [out].
+local emit_splice_entry_phase(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  sctx: SpliceCtx,
+  idx: ValueId,
+  out: ValueId,
+  edits: ValueId,
+  n_ed: ValueId,
+) -> (ZirLowerer, ValueId) {
+  unk = edge_fact_unknown();
+  bf = patch_bool_fact();
+  sp = sctx.span;
+  (c0, orig) = zir_emit_prim(ctx, reg, #arrayGet, [sctx.arr_v, idx], unk, sp);
+  (c1, init_alive) = zir_emit_const(c0, reg, #bool(true), bf, sp);
+  (c2, zero) = patch_emit_int(c1, reg, PATCH_ZERO, sp);
+  (c3, has_ed) = zir_emit_prim(c2, reg, #lt, [zero, n_ed], bf, sp);
+
+  (c4, br_none, _) = zir_create_region(c3, #gammaBranch, []);
+  (c5, p0) = zir_emit_prim(c4, br_none, #arrayPush, [out, orig], sctx.fact, sp);
+  c6 = zir_set_region_results(c5, br_none, [p0]);
+
+  (c7, br_some, _) = zir_create_region(c6, #gammaBranch, []);
+  specs: [ParamSpec] = [param_spec_new(patch_int_fact()), param_spec_new(bf), param_spec_new(unk)];
+  (c8, th_rid, tp) = zir_create_region(c7, #thetaBody, specs);
+  eidx = get_int_or(tp, 0, 0);
+  alive = get_int_or(tp, 1, 0);
+  cur = get_int_or(tp, 2, 0);
+  (c9, ed) = zir_emit_prim(c8, th_rid, #arrayGet, [edits, eidx], unk, sp);
+  (c10, n_alive, n_cur) = emit_splice_entry_step(c9, th_rid, alive, cur, ed, sctx.atoms, sp);
+  (c11, one) = patch_emit_int(c10, th_rid, PATCH_ONE, sp);
+  (c12, n_idx) = zir_emit_prim(c11, th_rid, #add, [eidx, one], patch_int_fact(), sp);
+  (c13, cont) = zir_emit_prim(c12, th_rid, #lt, [n_idx, n_ed], bf, sp);
+  c14 = zir_set_region_results(c13, th_rid, [cont, n_idx, n_alive, n_cur]);
+  (c15, fin_alive, fin_cur) = match builder_emit_theta(
+    c14.builder,
+    br_some,
+    th_rid,
+    [zero, init_alive, orig],
+    [patch_int_fact(), bf, unk],
+    sp,
+  ) {
+    #err(ze) -> (c14 with { err = #zir(ze) }, init_alive, orig),
+    (b1, _, outs) -> (c14 with { builder = b1 }, get_int_or(outs, 1, init_alive), get_int_or(outs, 2, orig)),
+  };
+  (c16, br_dead, _) = zir_create_region(c15, #gammaBranch, []);
+  c17 = zir_set_region_results(c16, br_dead, [out]);
+  (c18, br_keep, _) = zir_create_region(c17, #gammaBranch, []);
+  (c19, pushed) = zir_emit_prim(c18, br_keep, #arrayPush, [out, fin_cur], sctx.fact, sp);
+  c20 = zir_set_region_results(c19, br_keep, [pushed]);
+  (c21, fin_out) = zir_emit_gamma(c20, br_some, fin_alive, [], [br_dead, br_keep], sctx.fact, sp);
+  c22 = zir_set_region_results(c21, br_some, [fin_out]);
+  zir_emit_gamma(c22, reg, has_ed, [], [br_none, br_some], sctx.fact, sp)
+}
+
+/// Computes `(next_alive, next_cur)` for one edit [ed] in the splice entry-phase state machine.
+local emit_splice_entry_step(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  alive: ValueId,
+  cur: ValueId,
+  ed: ValueId,
+  atoms: PatchAtoms,
+  span: Span,
+) -> (ZirLowerer, ValueId, ValueId) {
+  unk = edge_fact_unknown();
+  bf = patch_bool_fact();
+  (c0, is_set) = zir_emit_prim(ctx, reg, #atomIs(atoms.set), [ed], bf, span);
+  (c1, is_del) = zir_emit_prim(c0, reg, #atomIs(atoms.delete), [ed], bf, span);
+  (c2, is_upd) = zir_emit_prim(c1, reg, #atomIs(atoms.update), [ed], bf, span);
+  (c3, t_const) = zir_emit_const(c2, reg, #bool(true), bf, span);
+  (c4, f_const) = zir_emit_const(c3, reg, #bool(false), bf, span);
+
+  (c5, br_a_set, _) = zir_create_region(c4, #gammaBranch, []);
+  c6 = zir_set_region_results(c5, br_a_set, [t_const]);
+  (c7, br_a_other, _) = zir_create_region(c6, #gammaBranch, []);
+  (c8, br_a_del, _) = zir_create_region(c7, #gammaBranch, []);
+  c9 = zir_set_region_results(c8, br_a_del, [f_const]);
+  (c10, br_a_keep, _) = zir_create_region(c9, #gammaBranch, []);
+  c11 = zir_set_region_results(c10, br_a_keep, [alive]);
+  (c12, a_other) = zir_emit_gamma(c11, br_a_other, is_del, [], [br_a_keep, br_a_del], bf, span);
+  c13 = zir_set_region_results(c12, br_a_other, [a_other]);
+  (c14, next_alive) = zir_emit_gamma(c13, reg, is_set, [], [br_a_other, br_a_set], bf, span);
+
+  (c15, br_v_set, _) = zir_create_region(c14, #gammaBranch, []);
+  (c16, sv) = zir_emit_prim(c15, br_v_set, #atomPayload, [ed], unk, span);
+  c17 = zir_set_region_results(c16, br_v_set, [sv]);
+  (c18, br_v_other, _) = zir_create_region(c17, #gammaBranch, []);
+  (c19, can_u) = zir_emit_prim(c18, br_v_other, #and, [is_upd, alive], bf, span);
+  (c20, br_v_keep, _) = zir_create_region(c19, #gammaBranch, []);
+  c21 = zir_set_region_results(c20, br_v_keep, [cur]);
+  (c22, br_v_upd, _) = zir_create_region(c21, #gammaBranch, []);
+  (c23, fn_v) = zir_emit_prim(c22, br_v_upd, #atomPayload, [ed], unk, span);
+  (c24, nv) = zir_emit_apply(c23, br_v_upd, #indirect, [fn_v, cur], unk, span);
+  c25 = zir_set_region_results(c24, br_v_upd, [nv]);
+  (c26, v_other) = zir_emit_gamma(c25, br_v_other, can_u, [], [br_v_keep, br_v_upd], unk, span);
+  c27 = zir_set_region_results(c26, br_v_other, [v_other]);
+  (c28, next_cur) = zir_emit_gamma(c27, reg, is_set, [], [br_v_other, br_v_set], unk, span);
+  (c28, next_alive, next_cur)
+}

@@ -1,0 +1,212 @@
+//! Final loop output value and Form 2 frame-record / non-record bare-expression builders backing
+//! `check.elab.lower_gen.unpacked`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/unpacked.rs (`emit_final_loop_value`, `build_frame_record`)
+
+import span.types.{Span};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.unpacked.{LoopGenOutput, int_const_fact, read_loop_gen_val};
+
+import check.elab.lower_gen_loop_ops.{emit_array_get};
+
+import check.s4_core.plan_types.{GenLoopPlan};
+
+/// Loop body value mode controlling final frame-record vs bare-expression extraction.
+///
+/// Mirrors `LoopBodyMode` dispatch inside `build_zir_loop_non_record_value`.
+type LoopValueMode = #record | #empty | #barePostTheta(ValueId | #none) | #barePerStep(int | #none, EdgeFact);
+
+/// Emits the final loop output value, guarding against [guard_fail_atom] when [any_guard_fallible] is `true`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/unpacked.rs::emit_final_loop_value`.
+emit_final_loop_value(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  plan: GenLoopPlan,
+  gen_facts: [EdgeFact],
+  local_facts: [EdgeFact],
+  body_mode: LoopValueMode,
+  any_guard_fallible: bool,
+  out_fact: EdgeFact,
+  gen_out: LoopGenOutput,
+  locals_buf: ValueId,
+  guard_fail_atom: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  if !any_guard_fallible {
+    build_frame_record(
+      ctx,
+      parent,
+      plan,
+      gen_facts,
+      local_facts,
+      body_mode,
+      false,
+      out_fact,
+      gen_out,
+      locals_buf,
+      true,
+      span,
+    )
+  } else {
+    (c1, is_err) = zir_emit_prim(ctx, parent, #isAnyAtom, [guard_fail_atom], edge_fact_typed(#bool), span);
+    (c2, br_ok, _) = zir_create_region(c1, #gammaBranch, []);
+    (c3, rec) = build_frame_record(
+      c2,
+      br_ok,
+      plan,
+      gen_facts,
+      local_facts,
+      body_mode,
+      true,
+      out_fact,
+      gen_out,
+      locals_buf,
+      true,
+      span,
+    );
+    c4 = zir_set_region_results(c3, br_ok, [rec]);
+    (c5, br_err, _) = zir_create_region(c4, #gammaBranch, []);
+    c6 = zir_set_region_results(c5, br_err, [guard_fail_atom]);
+    zir_emit_gamma(c6, parent, is_err, [], [br_ok, br_err], out_fact, span)
+  }
+}
+
+/// Builds the Form 2 loop frame record (or non-record empty/bare value) inside [reg].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/unpacked.rs::build_frame_record`.
+build_frame_record(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  plan: GenLoopPlan,
+  gen_facts: [EdgeFact],
+  local_facts: [EdgeFact],
+  body_mode: LoopValueMode,
+  any_guard_fallible: bool,
+  out_fact: EdgeFact,
+  gen_out: LoopGenOutput,
+  locals_buf: ValueId,
+  is_outer_result: bool,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c0, non_rec) = build_zir_loop_non_record_value(
+    ctx,
+    reg,
+    body_mode,
+    any_guard_fallible,
+    out_fact,
+    locals_buf,
+    is_outer_result,
+    span,
+  );
+  match non_rec {
+    #none -> {
+      (c1, ops1) = append_gen_var_record_ops(c0, reg, plan, gen_facts, gen_out, span, []);
+      (c2, ops2) = append_step_local_record_ops(c1, reg, plan, local_facts, locals_buf, span, ops1);
+      rec_fact = if is_outer_result && !any_guard_fallible then out_fact else edge_fact_unknown();
+      zir_emit_prim(c2, reg, #recordMake, ops2, rec_fact, span)
+    },
+    vid -> (c0, vid),
+  }
+}
+
+/// Appends `(tag, val)` pairs for non-local generation variables in [plan] onto [ops].
+local append_gen_var_record_ops(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  plan: GenLoopPlan,
+  gen_facts: [EdgeFact],
+  gen_out: LoopGenOutput,
+  span: Span,
+  ops: [ValueId],
+) -> (ZirLowerer, [ValueId]) {
+  st = loop i {
+    initial .c = ctx;
+    initial .acc = ops;
+    while i < plan.gen_vars.len;
+    (c_next, acc_next) = match plan.gen_vars[i] {
+      #outOfBounds -> (c, acc),
+      gv -> if gv.is_local { (c, acc) } else {
+        gf = gen_facts[i] else #outOfBounds -> edge_fact_unknown();
+        (c1, idx_v) = zir_emit_const(c, reg, #int(i), int_const_fact(i), span);
+        (c2, v) = read_loop_gen_val(c1, reg, gen_out, i, idx_v, gf, span);
+        (c3, tag) = zir_emit_const(c2, reg, #atom(gv.name), edge_fact_typed(#atomSym(gv.name)), span);
+        (c3, acc.push(tag).push(v))
+      },
+    };
+    c' = c_next;
+    acc' = acc_next;
+  };
+  (st.c, st.acc)
+}
+
+/// Appends `(tag, val)` pairs for non-local step-locals in [plan] onto [ops].
+local append_step_local_record_ops(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  plan: GenLoopPlan,
+  local_facts: [EdgeFact],
+  locals_buf: ValueId,
+  span: Span,
+  ops: [ValueId],
+) -> (ZirLowerer, [ValueId]) {
+  st = loop i {
+    initial .c = ctx;
+    initial .acc = ops;
+    while i < plan.step_locals.len;
+    (c_next, acc_next) = match plan.step_locals[i] {
+      #outOfBounds -> (c, acc),
+      sl -> if sl.is_local { (c, acc) } else {
+        lf = local_facts[i] else #outOfBounds -> edge_fact_unknown();
+        (c1, idx_v) = zir_emit_const(c, reg, #int(i), int_const_fact(i), span);
+        (c2, v) = emit_array_get(c1, reg, locals_buf, idx_v, lf, span);
+        (c3, tag) = zir_emit_const(c2, reg, #atom(sl.name), edge_fact_typed(#atomSym(sl.name)), span);
+        (c3, acc.push(tag).push(v))
+      },
+    };
+    c' = c_next;
+    acc' = acc_next;
+  };
+  (st.c, st.acc)
+}
+
+/// Handles non-record loop body modes (`#empty`, `#barePostTheta`, `#barePerStep`).
+local build_zir_loop_non_record_value(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  body_mode: LoopValueMode,
+  any_guard_fallible: bool,
+  out_fact: EdgeFact,
+  locals_buf: ValueId,
+  is_outer_result: bool,
+  span: Span,
+) -> (ZirLowerer, ValueId | #none) = match body_mode {
+  #record -> (ctx, #none),
+  #empty -> {
+    (c1, u) = zir_emit_const(ctx, reg, #unit, edge_fact_typed(#unit), span);
+    (c1, u)
+  },
+  #barePostTheta(v_opt) -> (ctx, v_opt),
+  #barePerStep(slot_opt, bare_fact) -> match slot_opt {
+    #none -> (ctx, #none),
+    slot -> {
+      fact = if is_outer_result && !any_guard_fallible then out_fact else bare_fact;
+      (c1, idx_v) = zir_emit_const(ctx, reg, #int(slot), int_const_fact(slot), span);
+      (c2, got) = emit_array_get(c1, reg, locals_buf, idx_v, fact, span);
+      (c2, got)
+    },
+  },
+};

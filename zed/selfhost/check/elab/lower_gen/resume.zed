@@ -1,17 +1,46 @@
-//! Frame resumption dispatch for active `GenLowerFrame` entries (generation `loop`, `for` comprehension,
-//! post-`Theta` bare expression, and recursive `.fold`/`.map`).
+//! Frame continuation dispatcher and `::len` / `::frames` facet read emitter for active `GenLowerFrame`
+//! entries (generation `loop`, `for` comprehension, post-`Theta` bare expression, self-lookback, inline loop
+//! calls, and recursive `.fold`/`.map`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_gen/resume.rs
 
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
 import span.types.{Span};
 
-import zir.facts.{EdgeFact};
+import syntax.ast.ids.{ExprId};
 
-import zir.ir_ids.{ValueId};
+import zir.facts.{EdgeFact, edge_fact_typed};
 
-import check.elab.lower_expr_step.{ZirLowerer, pop_val};
+import zir.ir_ids.{RegionId, ValueId};
 
-import check.elab.lower_gen.finish_ops.{PostThetaBareFrame};
+import check.elab.lower_expr_step.{
+  LowerStep,
+  ZirLowerer,
+  pop_val,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.finish_ops.{
+  PostThetaBareExecFrame,
+  PostThetaBareFrame,
+  finish_post_theta_bare_expr,
+};
+
+import check.elab.lower_gen.lookback.{FullActiveLoopCtx, emit_oob_map_index, emit_self_lookback_field};
+
+import check.elab.lower_gen.lookback_inline.{
+  InlineLoopCallFinishPlan,
+  emit_self_lookback_frame,
+  finish_inline_loop_call,
+  finish_inline_loop_call_args,
+};
 
 import check.elab.lower_gen.rec_zir.{emit_rec_fold_or_map_zir};
 
@@ -21,12 +50,20 @@ import check.elab.lower_gen_for.{ForLowerState, finish_for_theta_push};
 
 import check.s4_core.plan_types.{RecShapeGraph};
 
-/// Kind of active generation/comprehension/recursion frame suspended on `GenLowerState`.
+/// Kind of active generation/comprehension/lookback/recursion frame suspended on `GenLowerState`.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen.rs::GenFrameKind`.
 type GenFrameKind = #loopFrame(LoopLowerState)
   | #forFrame(ForLowerState)
   | #postBare(PostThetaBareFrame)
+  | #postBareExec(PostThetaBareExecFrame)
+  | #readFacet(SymId, EdgeFact, Span)
+  | #withBound(Span)
+  | #selfLookbackField(SymId, int, SymId, EdgeFact, Span)
+  | #selfLookbackFrame(SymId, EdgeFact, Span)
+  | #oobMapIndex(EdgeFact, Span)
+  | #afterInlineLoopCallArgs(ExprId, DefId, ExprId, int, EdgeFact, Span)
+  | #finishInlineLoopCall(InlineLoopCallFinishPlan)
   | #recShape(RecShapeGraph, EdgeFact, Span);
 
 /// Active generation-lowering frame waiting for a subexpression result.
@@ -41,26 +78,185 @@ resume_gen_frame(ctx: ZirLowerer, frame: GenLowerFrame, vals: [ValueId]) -> (
   ZirLowerer,
   [ValueId],
   GenLowerFrame | #none,
+) {
+  (c1, vs1, _, next_f, _) = resume_gen_frame_full(ctx, frame, vals, [], Map());
+  (c1, vs1, next_f)
+}
+
+/// Full generation frame continuation dispatcher threading [active_loops] and [facet_slots] and returning any
+/// follow-up `LowerStep` work items.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/resume.rs::resume_gen_frame`.
+resume_gen_frame_full(
+  ctx: ZirLowerer,
+  frame: GenLowerFrame,
+  vals: [ValueId],
+  active_loops: [FullActiveLoopCtx],
+  facet_slots: Map(ValueId, (ValueId, ValueId | #none)),
+) -> (
+  ZirLowerer,
+  [ValueId],
+  [LowerStep],
+  GenLowerFrame | #none,
+  Map(ValueId, (ValueId, ValueId | #none)),
 ) = match frame.kind {
   #loopFrame(lst) -> {
     (c1, lst1, adv) = advance_loop_theta(ctx, lst);
     match adv {
-      #evalExpr(_) -> (c1, vals, GenLowerFrame(kind: #loopFrame(lst1))),
-      #finished(v) -> (c1, vals.push(v), #none),
+      #evalExpr(eid) -> (c1, vals, [#enterExpr(eid)], GenLowerFrame(kind: #loopFrame(lst1)), facet_slots),
+      #finished(v) -> (c1, vals.push(v), [], #none, facet_slots),
     }
   },
   #forFrame(fst) -> match fst.theta {
-    #none -> (ctx, vals, #none),
+    #none -> (ctx, vals, [], #none, facet_slots),
     init -> {
       (v_rest, elem_v) = pop_val(vals);
       (c1, out_v) = finish_for_theta_push(ctx, init, elem_v);
-      (c1, v_rest.push(out_v), #none)
+      (c1, v_rest.push(out_v), [], #none, facet_slots)
     },
   },
-  #postBare(_) -> (ctx, vals, #none),
+  #postBare(fr) -> {
+    (v_rest, bare_v) = pop_val(vals);
+    (ctx with { cur_region = fr.parent }, v_rest.push(bare_v), [], #none, facet_slots)
+  },
+  #postBareExec(fr) -> {
+    (c1, vs1, fs1) = finish_post_theta_bare_expr(ctx, fr, vals, facet_slots);
+    (c1, vs1, [], #none, fs1)
+  },
+  #readFacet(facet, fact, span) -> {
+    (v_rest, recv) = pop_val(vals);
+    (c1, out_v) = emit_read_facet(ctx, recv, facet, fact, span, facet_slots);
+    (c1, v_rest.push(out_v), [], #none, facet_slots)
+  },
+  #withBound(span) -> {
+    (v1, k_val) = pop_val(vals);
+    (v2, base_val) = pop_val(v1);
+    map_f = edge_fact_typed(#map(#int, #unknown));
+    (c1, out_v) = emit_bound_frames_map(ctx, ctx.cur_region, base_val, k_val, map_f, span);
+    (c1, v2.push(out_v), [], #none, facet_slots)
+  },
+  other -> resume_gen_aux_frame(ctx, other, vals, active_loops, facet_slots),
+};
+
+/// Dispatches lookback, OOB map-indexing, inline loop-call, and recursive `.fold`/`.map` continuation frames.
+///
+/// Mirrors `resume_gen_aux_frame` and `resume_gen_call_frame` in `resume.rs`.
+local resume_gen_aux_frame(
+  ctx: ZirLowerer,
+  kind: GenFrameKind,
+  vals: [ValueId],
+  active_loops: [FullActiveLoopCtx],
+  facet_slots: Map(ValueId, (ValueId, ValueId | #none)),
+) -> (
+  ZirLowerer,
+  [ValueId],
+  [LowerStep],
+  GenLowerFrame | #none,
+  Map(ValueId, (ValueId, ValueId | #none)),
+) = match kind {
+  #selfLookbackField(loop_name, gv_idx, field, fact, span) -> {
+    (v_rest, idx_val) = pop_val(vals);
+    (c1, out_v) = emit_self_lookback_field(ctx, loop_name, gv_idx, field, idx_val, fact, span, active_loops);
+    (c1, v_rest.push(out_v), [], #none, facet_slots)
+  },
+  #selfLookbackFrame(loop_name, fact, span) -> {
+    (v_rest, idx_val) = pop_val(vals);
+    (c1, out_v) = emit_self_lookback_frame(ctx, loop_name, idx_val, fact, span, active_loops);
+    (c1, v_rest.push(out_v), [], #none, facet_slots)
+  },
+  #oobMapIndex(fact, span) -> {
+    (v1, idx_val) = pop_val(vals);
+    (v2, recv_val) = pop_val(v1);
+    (c1, out_v) = emit_oob_map_index(ctx, ctx.cur_region, recv_val, idx_val, fact, span);
+    (c1, v2.push(out_v), [], #none, facet_slots)
+  },
+  #afterInlineLoopCallArgs(call_id, callee_def, loop_eid, arg_count, ret_fact, span) -> {
+    (c1, vs1, plan, steps) = finish_inline_loop_call_args(
+      ctx,
+      call_id,
+      callee_def,
+      loop_eid,
+      arg_count,
+      ret_fact,
+      span,
+      vals,
+    );
+    (c1, vs1, steps, GenLowerFrame(kind: #finishInlineLoopCall(plan)), facet_slots)
+  },
+  #finishInlineLoopCall(plan) -> {
+    (c1, vs1, fs1) = finish_inline_loop_call(ctx, plan, vals, facet_slots);
+    (c1, vs1, [], #none, fs1)
+  },
   #recShape(shape, fact, span) -> {
     (v_rest, recv_v) = pop_val(vals);
     (c1, out_v) = emit_rec_fold_or_map_zir(ctx, shape, recv_v, fact, span);
-    (c1, v_rest.push(out_v), #none)
+    (c1, v_rest.push(out_v), [], #none, facet_slots)
   },
+  _ -> (ctx, vals, [], #none, facet_slots),
 };
+
+/// Emits a `::len`, `::frames`, or fallback `#recordGet(facet)` read from [facet_slots] for [recv].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/resume.rs::emit_read_facet`.
+emit_read_facet(
+  ctx: ZirLowerer,
+  recv: ValueId,
+  facet: SymId,
+  fact: EdgeFact,
+  span: Span,
+  facet_slots: Map(ValueId, (ValueId, ValueId | #none)),
+) -> (ZirLowerer, ValueId) {
+  facet_name = interner_resolve(ctx.interner, facet) else #none -> "";
+  if facet_name == "len" {
+    match facet_slots.get(recv) {
+      #notFound -> zir_emit_const(ctx, ctx.cur_region, #int(0), edge_fact_typed(#int), span),
+      (steps_v, _) -> (ctx, steps_v),
+    }
+  } else if facet_name == "frames" {
+    match facet_slots.get(recv) {
+      #notFound -> zir_emit_prim(
+        ctx,
+        ctx.cur_region,
+        #mapMake,
+        [],
+        edge_fact_typed(#map(#int, #unknown)),
+        span,
+      ),
+      (_, opt_f) -> match opt_f {
+        #none -> zir_emit_prim(
+          ctx,
+          ctx.cur_region,
+          #mapMake,
+          [],
+          edge_fact_typed(#map(#int, #unknown)),
+          span,
+        ),
+        frames_v -> (ctx, frames_v),
+      },
+    }
+  } else { zir_emit_prim(ctx, ctx.cur_region, #recordGet(facet), [recv], fact, span) }
+}
+
+/// Emits a `with bound(k)` frames-map clamp returning an empty map when `k <= 0` or preserving [base_val]
+/// when `k > 0`.
+///
+/// Mirrors `emit_bound_frames_map` call site in `resume.rs`.
+emit_bound_frames_map(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  base_val: ValueId,
+  k_val: ValueId,
+  map_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  (c1, zero) = zir_emit_const(ctx, reg, #int(0), int_f, span);
+  (c2, non_pos) = zir_emit_prim(c1, reg, #le, [k_val, zero], bool_f, span);
+  (c3, br_keep, _) = zir_create_region(c2, #gammaBranch, []);
+  c4 = zir_set_region_results(c3, br_keep, [base_val]);
+  (c5, br_empty, _) = zir_create_region(c4, #gammaBranch, []);
+  (c6, empty_m) = zir_emit_prim(c5, br_empty, #mapMake, [], map_fact, span);
+  c7 = zir_set_region_results(c6, br_empty, [empty_m]);
+  zir_emit_gamma(c7, reg, non_pos, [], [br_keep, br_empty], map_fact, span)
+}

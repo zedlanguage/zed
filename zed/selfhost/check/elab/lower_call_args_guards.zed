@@ -1,0 +1,298 @@
+//! Formal-slot Phase-1 atom-bubbling pre-guards, resolved default-dependency collection, and Phase-1 scope
+//! binding helpers for two-phase call argument lowering (`R9-04c/A8`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_call_args.rs (guard & dependency helpers).
+
+import intern.interner.{sym_id};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{Resolution};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_record.{emit_atom_bubble_pred};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_bind_def,
+  zir_create_region,
+  zir_emit_gamma,
+  zir_rollback_scope,
+  zir_scope_mark,
+  zir_set_region_results,
+};
+
+import check.s4_core.ast_walk.{
+  push_expr_children,
+  resolved_call_arg_pun,
+  resolved_expr_res,
+  resolved_record_field_pun,
+};
+
+import check.s4_core.check_types.{AtomBubblePolicy, atom_bubble_is_none, atom_bubble_should_bubble};
+
+import check.s4_core.util.{sym_span_key};
+
+import check.s4_core.zir_step_types.{CallFinishKind, ScopeMark};
+
+/// Full iterative ZIR worklist state for Option 2 two-phase call-argument lowering with Phase-1 atom-bubbling
+/// pre-guards and Phase-2 declaration-order default evaluation.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_call_args.rs::ZirCallArgsState`.
+struct ZirTwoPhaseState {
+  call_id: ExprId,
+  kind: CallFinishKind,
+  params: [Param],
+  is_method: bool,
+  param_offset: int,
+  explicit_slot_ids: [int],
+  default_slots: [(int, int, ExprId)],
+  slots: [ValueId | #none],
+  phase1_done: bool,
+  awaiting_default: bool,
+  next_default: int,
+  mark: ScopeMark | #none,
+  saved_this: ValueId | #none,
+  saved_region: RegionId | #none,
+  pre_guards: [(RegionId, ValueId, RegionId, RegionId)],
+  guarded_slots: [int],
+  ret_fact: EdgeFact,
+  span: Span,
+}
+
+/// Returns the set of Phase-1 formal slot indices referenced by any omitted default expression (via resolved
+/// parameter `DefId`, call-arg pun, record-field pun, or `this` on methods).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_call_args.rs::collect_default_dep_slots`.
+collect_default_dep_slots_resolved(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  binder_defs: Map((int, int, int, int), DefId),
+  params: [Param],
+  param_offset: int,
+  is_method: bool,
+  default_slots: [(int, int, ExprId)],
+) -> Set(int) {
+  by_def = loop p_idx {
+    initial .m: Map(int, int) = Map();
+    while p_idx < params.len;
+    p = params[p_idx]
+      else #outOfBounds -> Param(name: sym_id(-1), ty: #none, default: #none, span: span_synthetic());
+    m' = match binder_defs.get(sym_span_key(p.name, p.span)) {
+      #notFound -> m,
+      d -> m.set(d.raw, p_idx + param_offset),
+    };
+  }.m;
+  empty_s: [ExprId] = [];
+  loop d_idx {
+    initial .deps: Set(int) = Set();
+    while d_idx < default_slots.len;
+    (_, _, def_expr) = default_slots[d_idx] else #outOfBounds -> (0, 0, -1);
+    deps' = loop {
+      initial stack: [ExprId] = [def_expr];
+      initial .cur = deps;
+      while stack.len > 0;
+      (rest, eid) = stack.pop() else #empty -> (empty_s, -1);
+      c0 = match arena_expr(ast, eid) { #this -> if is_method then cur.insert(0) else cur, _ -> cur };
+      c1 = record_resolved_dep(by_def, resolved_expr_res(resolved, eid), c0);
+      c2 = record_pun_deps(ast, resolved, by_def, eid, c1);
+      cur' = c2;
+      stack' = push_expr_children(ast, eid, rest);
+    }.cur;
+  }.deps
+}
+
+/// Inserts the formal slot for `#resSingle(def_id)` into [deps] when present in [by_def].
+local record_resolved_dep(by_def: Map(int, int), res: Resolution | #none, deps: Set(int)) -> Set(
+  int,
+) = match res {
+  #resSingle(d) -> match by_def.get(d.raw) { #notFound -> deps, slot -> deps.insert(slot) },
+  _ -> deps,
+};
+
+/// Records call-arg and record-field punning dependencies inside [eid].
+local record_pun_deps(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  by_def: Map(int, int),
+  eid: ExprId,
+  deps: Set(int),
+) -> Set(int) = match arena_expr(ast, eid) {
+  #call(c) -> scan_call_arg_puns(resolved, by_def, eid, c.args, deps),
+  #methodCall(mc) -> scan_call_arg_puns(resolved, by_def, eid, mc.args, deps),
+  #mutMethodCall(mc) -> scan_call_arg_puns(resolved, by_def, eid, mc.args, deps),
+  #record(fields) -> loop i {
+    initial .cur = deps;
+    while i < fields.len;
+    cur' = match fields[i] {
+      #outOfBounds -> cur,
+      f -> if f.value is #none {
+        record_resolved_dep(by_def, resolved_record_field_pun(resolved, eid, i), cur)
+      } else { cur },
+    };
+  }.cur,
+  _ -> deps,
+};
+
+/// Scans punned call arguments in [args] and records matching parameter slots.
+local scan_call_arg_puns(
+  resolved: ResolvedUnit,
+  by_def: Map(int, int),
+  eid: ExprId,
+  args: [CallArg],
+  deps: Set(int),
+) -> Set(int) = loop i {
+  initial .cur = deps;
+  while i < args.len;
+  cur' = match args[i] {
+    #outOfBounds -> cur,
+    a -> if a.value is #none && !(a.label is #none) {
+      record_resolved_dep(by_def, resolved_call_arg_pun(resolved, eid, i), cur)
+    } else { cur },
+  };
+}.cur;
+
+/// Pre-guards all Phase-1 explicit bubbling slots in formal slot order so dependent defaults never see
+/// unguarded failure atoms and formal-slot bubbling priority is preserved (`R9-04c/A8`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_call_args.rs::guard_zir_phase1_atoms`.
+guard_zir_phase1_atoms(ctx: ZirLowerer, st: ZirTwoPhaseState, bubbles: [AtomBubblePolicy]) -> (
+  ZirLowerer,
+  ZirTwoPhaseState,
+  ValueId | #none,
+) {
+  deps = collect_default_dep_slots_resolved(
+    ctx.ast,
+    ctx.resolved,
+    ctx.binder_defs,
+    st.params,
+    st.param_offset,
+    st.is_method,
+    st.default_slots,
+  );
+  if deps.len == 0 { (ctx, st, #none) } else {
+    st0 = st with { saved_region = ctx.cur_region };
+    res = loop slot {
+      initial .c = ctx;
+      initial .s = st0;
+      initial .early: ValueId | #none = #none;
+      while slot < s.slots.len && early is #none;
+      val_opt: ValueId | #none = s.slots[slot] else #outOfBounds -> #none;
+      pol: AtomBubblePolicy = bubbles[slot] else #outOfBounds -> #none;
+      (c_n, s_n, e_n) = match val_opt {
+        #none -> (c, s, early),
+        val -> if atom_bubble_is_none(pol) { (c, s, early) } else {
+          s1 = s with { guarded_slots = s.guarded_slots.push(slot) };
+          static_hit = match zir_edge_fact(c.builder.module, val) {
+            #some(ef) -> match ef.ty { #atomSym(tag) -> atom_bubble_should_bubble(pol, tag), _ -> false },
+            #none -> false,
+          };
+          if static_hit { (c, s1, val) } else {
+            parent = c.cur_region;
+            (c1, pred_opt) = emit_atom_bubble_pred(c, val, pol, s1.span);
+            match pred_opt {
+              #none -> (c1, s1, early),
+              is_bad -> {
+                (c2, ok_br, _) = zir_create_region(c1, #gammaBranch, []);
+                (c3, err_br, _) = zir_create_region(c2, #gammaBranch, []);
+                c4 = zir_set_region_results(c3, err_br, [val]);
+                (
+                  c4 with { cur_region = ok_br },
+                  s1 with { pre_guards = s1.pre_guards.push((parent, is_bad, ok_br, err_br)) },
+                  early,
+                )
+              },
+            }
+          }
+        },
+      };
+      c' = c_n;
+      s' = s_n;
+      early' = e_n;
+    };
+    (res.c, res.s, res.early)
+  }
+}
+
+/// Closes open Phase-1 atom-bubbling `Gamma` pre-guards in reverse order around [inner].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_call_args.rs::close_zir_pre_guards`.
+close_zir_pre_guards(
+  ctx: ZirLowerer,
+  pre_guards: [(RegionId, ValueId, RegionId, RegionId)],
+  saved_region: RegionId | #none,
+  ret_fact: EdgeFact,
+  span: Span,
+  inner: ValueId,
+) -> (ZirLowerer, ValueId) {
+  g_fact = edge_fact_unknown();
+  st = loop i {
+    initial .c = ctx;
+    initial .cur = inner;
+    while i < pre_guards.len;
+    (parent, is_bad, ok_br, err_br) = pre_guards[pre_guards.len - 1 - i] else #outOfBounds -> (0, 0, 0, 0);
+    c1 = zir_set_region_results(c, ok_br, [cur]) with { cur_region = parent };
+    (c2, merged) = zir_emit_gamma(c1, parent, is_bad, [], [ok_br, err_br], g_fact, span);
+    c' = c2;
+    cur' = merged;
+  };
+  c_fin = match saved_region { #none -> st.c, sr -> st.c with { cur_region = sr } };
+  _ = ret_fact;
+  (c_fin, st.cur)
+}
+
+/// Clears already-guarded slot policies from [bubbles] so `finish_call_with_args` does not re-guard them.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_call_args.rs::build_remaining_bubbles`.
+build_remaining_bubbles(bubbles: [AtomBubblePolicy], guarded: [int]) -> [AtomBubblePolicy] = loop i {
+  initial .out = bubbles;
+  while i < guarded.len;
+  slot = guarded[i] else #outOfBounds -> -1;
+  out' = if slot >= 0 && slot < out.len { out.set(slot, #none) else #outOfBounds -> out } else { out };
+}.out;
+
+/// Binds Phase-1 explicit argument values into [ctx]'s lexical scope for Phase-2 dependent defaults.
+bind_zir_phase1_scope(ctx: ZirLowerer, st: ZirTwoPhaseState) -> (ZirLowerer, ZirTwoPhaseState) {
+  mark = zir_scope_mark(ctx);
+  saved_this = ctx.this_val;
+  c0 = if st.is_method {
+    t0: ValueId | #none = st.slots[0] else #outOfBounds -> #none;
+    ctx with { this_val = t0 }
+  } else { ctx };
+  c1 = loop p_idx {
+    initial .c = c0;
+    while p_idx < st.params.len;
+    val_opt: ValueId | #none = st.slots[p_idx + st.param_offset] else #outOfBounds -> #none;
+    p = st.params[p_idx]
+      else #outOfBounds -> Param(name: sym_id(-1), ty: #none, default: #none, span: span_synthetic());
+    c' = match val_opt {
+      #none -> c,
+      val -> match c.binder_defs.get(sym_span_key(p.name, p.span)) {
+        #notFound -> c,
+        pdef -> zir_bind_def(c, pdef, p.name, val),
+      },
+    };
+  }.c;
+  (c1, st with { mark = mark, saved_this = saved_this })
+}
+
+/// Rolls back Phase-1 scope and restores `this_val` after Phase-2 defaults finish.
+rollback_zir_phase1_scope(ctx: ZirLowerer, st: ZirTwoPhaseState) -> ZirLowerer {
+  c0 = match st.mark { #none -> ctx, m -> zir_rollback_scope(ctx, m) };
+  c0 with { this_val = st.saved_this }
+}

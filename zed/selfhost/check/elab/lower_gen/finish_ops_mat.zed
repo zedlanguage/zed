@@ -1,0 +1,211 @@
+//! On-demand per-level and post-checkpoint variable materialization helpers for generation loops.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen/finish_ops.rs
+
+import intern.interner.{SymId, interner_get};
+
+import span.types.{Span};
+
+import syntax.ast.gen.{primed_base_name};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_bind_def, zir_emit_const};
+
+import check.elab.lower_gen.finish_ops.{
+  bind_loop_gen_vars_only,
+  bind_loop_primed_vars,
+  unpack_theta_gen_vals,
+};
+
+import check.elab.lower_gen.unpacked.{int_const_fact};
+
+import check.elab.lower_gen_break.{collect_expr_ident_syms};
+
+import check.elab.lower_gen_loop_ops.{emit_array_get};
+
+import check.elab.lower_gen_parse.{ParsedLoopBody};
+
+import check.s4_core.plan_types.{GenLoopPlan};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+/// Per-checkpoint materialization context passed to `materialize_level_refs` and
+/// `materialize_post_checkpoint`.
+struct LevelMaterializeCtx {
+  plan: GenLoopPlan,
+  parsed: ParsedLoopBody,
+  cur_reg: RegionId,
+  cur_t: ValueId,
+  cur_gen_state: ValueId,
+  cur_gen_vals: [ValueId],
+  cur_locals_buf: ValueId,
+  unpacked_gen_state: bool,
+  gen_var_idx: Map(int, int),
+  step_local_idx: Map(int, int),
+  init_spans: [Span | #none],
+  gen_facts: [EdgeFact],
+  local_facts: [EdgeFact],
+  computed_locals: [bool],
+  computed_primed: [bool],
+  primed_buf_base: int | #none,
+  span: Span,
+}
+
+/// Materializes all generation-variable, primed-variable, and computed step-local references needed by
+/// [roots] inside `mctx.cur_reg`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/finish_ops.rs::materialize_level_refs`.
+materialize_level_refs(ctx: ZirLowerer, mctx: LevelMaterializeCtx, roots: [ExprId]) -> ZirLowerer {
+  c0 = bind_step_var_if_present(ctx, mctx.plan.step_var, mctx.span, mctx.cur_t);
+  syms = collect_expr_ident_syms(c0.ast, roots);
+  loop i {
+    initial .c = c0;
+    while i < syms.len;
+    c' = match syms[i] { #outOfBounds -> c, sym -> materialize_one_ref_sym(c, mctx, sym) };
+  }.c
+}
+
+/// Materializes old/primed generation variables and all computed step locals referenced after checkpoint
+/// barriers, returning `(updated_ctx, old_gen_vals, next_gen_vals)`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/finish_ops.rs::materialize_post_checkpoint`.
+materialize_post_checkpoint(ctx: ZirLowerer, mctx: LevelMaterializeCtx, post_roots: [ExprId]) -> (
+  ZirLowerer,
+  [ValueId],
+  [ValueId],
+) {
+  (c0, old_gen) = if mctx.unpacked_gen_state { (ctx, mctx.cur_gen_vals) } else {
+    unpack_theta_gen_vals(ctx, mctx.cur_reg, #packed(mctx.cur_gen_state), mctx.gen_facts, mctx.span)
+  };
+  c1 = bind_step_var_if_present(c0, mctx.plan.step_var, mctx.span, mctx.cur_t);
+  c2 = bind_loop_gen_vars_only(c1, mctx.plan, mctx.init_spans, old_gen);
+  (c3, next_gen) = load_computed_primed_vals(c2, mctx, old_gen);
+  c4 = bind_loop_primed_vars(c3, mctx.plan, mctx.span, next_gen);
+  syms = collect_expr_ident_syms(c4.ast, post_roots);
+  c5 = loop i {
+    initial .c = c4;
+    while i < syms.len;
+    c' = match syms[i] { #outOfBounds -> c, sym -> load_computed_local_sym(c, mctx, sym) };
+  }.c;
+  (c5, old_gen, next_gen)
+}
+
+/// Materializes a single referenced symbol [sym] as a gen var, primed gen var, or computed step local.
+local materialize_one_ref_sym(ctx: ZirLowerer, mctx: LevelMaterializeCtx, sym: SymId) -> ZirLowerer {
+  match mctx.gen_var_idx.get(sym.raw) {
+    #notFound -> match primed_base_name(ctx.interner, sym) {
+      #none -> load_computed_local_sym(ctx, mctx, sym),
+      base_str -> materialize_primed_ref_sym(ctx, mctx, sym, base_str),
+    },
+    gv_idx -> match mctx.init_spans[gv_idx] else #outOfBounds -> #none {
+      #none -> ctx,
+      sp -> match ctx.binder_defs.get(sym_span_key(sym, sp)) {
+        #notFound -> ctx,
+        def_id -> {
+          gf = mctx.gen_facts[gv_idx] else #outOfBounds -> edge_fact_unknown();
+          (c1, iv) = zir_emit_const(ctx, mctx.cur_reg, #int(gv_idx), int_const_fact(gv_idx), mctx.span);
+          (c2, v) = emit_array_get(c1, mctx.cur_reg, mctx.cur_gen_state, iv, gf, mctx.span);
+          zir_bind_def(c2, def_id, sym, v)
+        },
+      },
+    },
+  }
+}
+
+/// Materializes a primed generation-variable symbol [sym] with base spelling [base_str].
+local materialize_primed_ref_sym(
+  ctx: ZirLowerer,
+  mctx: LevelMaterializeCtx,
+  sym: SymId,
+  base_str: Utf8String,
+) -> ZirLowerer = match interner_get(ctx.interner, base_str) {
+  #none -> load_computed_local_sym(ctx, mctx, sym),
+  base_sym -> match mctx.gen_var_idx.get(base_sym.raw) {
+    #notFound -> load_computed_local_sym(ctx, mctx, sym),
+    gv_idx -> match ctx.binder_defs.get(sym_span_key(sym, mctx.span)) {
+      #notFound -> ctx,
+      def_id -> {
+        is_comp = mctx.computed_primed[gv_idx] else #outOfBounds -> false;
+        (buf, slot) = match mctx.primed_buf_base {
+          #none -> (mctx.cur_gen_state, gv_idx),
+          base -> if is_comp then (mctx.cur_locals_buf, base + gv_idx) else (mctx.cur_gen_state, gv_idx),
+        };
+        gf = mctx.gen_facts[gv_idx] else #outOfBounds -> edge_fact_unknown();
+        (c1, iv) = zir_emit_const(ctx, mctx.cur_reg, #int(slot), int_const_fact(slot), mctx.span);
+        (c2, v) = emit_array_get(c1, mctx.cur_reg, buf, iv, gf, mctx.span);
+        zir_bind_def(c2, def_id, sym, v)
+      },
+    },
+  },
+};
+
+/// Loads a computed step-local symbol [sym] from `mctx.cur_locals_buf` when already computed.
+local load_computed_local_sym(ctx: ZirLowerer, mctx: LevelMaterializeCtx, sym: SymId) -> ZirLowerer {
+  match mctx.step_local_idx.get(sym.raw) {
+    #notFound -> ctx,
+    slot -> {
+      is_comp = mctx.computed_locals[slot] else #outOfBounds -> false;
+      if !is_comp { ctx } else {
+        match mctx.parsed.step_local_by_slot[slot] else #outOfBounds -> #none {
+          #none -> ctx,
+          pos -> match mctx.parsed.step_local_stmts[pos] {
+            #outOfBounds -> ctx,
+            stmt -> match ctx.binder_defs.get(sym_span_key(stmt.name, stmt.span)) {
+              #notFound -> ctx,
+              def_id -> {
+                lf = mctx.local_facts[slot] else #outOfBounds -> edge_fact_unknown();
+                (c1, iv) = zir_emit_const(ctx, mctx.cur_reg, #int(slot), int_const_fact(slot), mctx.span);
+                (c2, v) = emit_array_get(c1, mctx.cur_reg, mctx.cur_locals_buf, iv, lf, mctx.span);
+                zir_bind_def(c2, def_id, stmt.name, v)
+              },
+            },
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Loads any primed generation variables already written into `mctx.cur_locals_buf` onto [old_gen].
+local load_computed_primed_vals(ctx: ZirLowerer, mctx: LevelMaterializeCtx, old_gen: [ValueId]) -> (
+  ZirLowerer,
+  [ValueId],
+) = match mctx.primed_buf_base {
+  #none -> (ctx, old_gen),
+  base -> {
+    st = loop i {
+      initial .c = ctx;
+      initial .out: [ValueId] = [];
+      while i < mctx.gen_facts.len;
+      is_comp = mctx.computed_primed[i] else #outOfBounds -> false;
+      (c_n, v_n) = if is_comp {
+        gf = mctx.gen_facts[i] else #outOfBounds -> edge_fact_unknown();
+        slot = base + i;
+        (c1, iv) = zir_emit_const(c, mctx.cur_reg, #int(slot), int_const_fact(slot), mctx.span);
+        emit_array_get(c1, mctx.cur_reg, mctx.cur_locals_buf, iv, gf, mctx.span)
+      } else { (c, get_int_or(old_gen, i, 0)) };
+      c' = c_n;
+      out' = out.push(v_n);
+    };
+    (st.c, st.out)
+  },
+};
+
+/// Binds optional loop step clock variable [step_var] at [loop_span] to [cur_t].
+local bind_step_var_if_present(
+  ctx: ZirLowerer,
+  step_var: SymId | #none,
+  loop_span: Span,
+  cur_t: ValueId,
+) -> ZirLowerer = match step_var {
+  #none -> ctx,
+  t_sym -> match ctx.binder_defs.get(sym_span_key(t_sym, loop_span)) {
+    #notFound -> ctx,
+    def_id -> zir_bind_def(ctx, def_id, t_sym, cur_t),
+  },
+};

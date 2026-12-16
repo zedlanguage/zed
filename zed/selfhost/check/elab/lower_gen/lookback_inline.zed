@@ -1,5 +1,5 @@
-//! Inline loop-body helper call specialization allowing zero-overhead lookback access inside single-use local
-//! helper calls (`design/03-04 §4.2`).
+//! Whole-frame self-lookback reconstruction (`walk::frames[idx]`) and cross-function faceted loop call
+//! inlining (`design/03-04 §4.2`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_gen/lookback_inline.rs
 
@@ -7,11 +7,55 @@ import intern.interner.{SymId};
 
 import resolve.model.{DefId};
 
+import span.types.{Span};
+
+import syntax.ast.{arena_expr};
+
 import syntax.ast.ids.{ExprId};
 
-import check.elab.lower_expr_step.{ZirLowerer};
+import zir.builder_emit.{builder_emit_gamma};
 
-import check.elab.lower_gen.lookback.{ActiveLoopCtx};
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.{ArgSource, match_call_args};
+
+import check.elab.lower_expr_record.{emit_atom_bubble_pred};
+
+import check.elab.lower_expr_step.{
+  LowerStep,
+  ZirLowerer,
+  drain_vals,
+  pop_val,
+  zir_bind_def,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_rollback_scope,
+  zir_scope_mark,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.lookback.{
+  ActiveLoopCtx,
+  FullActiveLoopCtx,
+  emit_full_lookback_gv_in_region,
+  emit_oob_const_sym,
+  find_active_loop_ctx,
+};
+
+import check.elab.lower_gen_break.{unwrap_tail_loop_expr};
+
+import check.s4_core.typed_unit.{typed_call_arg_bubbles, typed_selected_call};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+import check.s4_core.zir_step_types.{ScopeMark};
+
+/// Output slot index of the retained `::frames` map inside an inline-call bubble `Gamma`.
+local INLINE_GAMMA_FRAMES_SLOT = 2;
 
 /// Descriptor recording whether a call expression `call_id` inside `active` targets an inlineable local
 /// helper taking the active loop context.
@@ -21,6 +65,36 @@ import check.elab.lower_gen.lookback.{ActiveLoopCtx};
 /// - [callee_def]: Resolved local helper `DefId`.
 /// - [loop_name]: Enclosing named loop symbol.
 struct InlineLoopCallCandidate { call_id: ExprId, callee_def: DefId, loop_name: SymId }
+
+/// Planned argument-evaluation batch for an inline faceted loop call.
+///
+/// Mirrors `GenFrameKind::AfterInlineLoopCallArgs`.
+struct InlineLoopCallArgsPlan {
+  call_id: ExprId,
+  callee_def: DefId,
+  loop_eid: ExprId,
+  arg_count: int,
+  ret_fact: EdgeFact,
+  span: Span,
+  work_steps: [LowerStep],
+}
+
+/// Recorded argument atom-bubbling `Gamma` opened before entering an inlined loop callee body.
+struct InlineCallGuardFrame { owner: RegionId, is_bad: ValueId, ok_rid: RegionId, err_rid: RegionId }
+
+/// Continuation frame for restoring scope and closing argument atom-bubble `Gamma`s after an inlined loop
+/// callee body finishes.
+///
+/// Mirrors `GenFrameKind::FinishInlineLoopCall`.
+struct InlineLoopCallFinishPlan {
+  parent_reg: RegionId,
+  ok_br: RegionId | #none,
+  guard_frames: [InlineCallGuardFrame],
+  mark: ScopeMark,
+  saved_this: ValueId | #none,
+  ret_fact: EdgeFact,
+  span: Span,
+}
 
 /// Checks whether call [call_id] targeting [callee_def] inside active loop [active] is eligible for inline
 /// lookback lowering.
@@ -40,3 +114,369 @@ try_match_inline_loop_call(
     } else { #none },
   },
 };
+
+/// Emits whole-frame self-lookback reconstruction `loop_name::frames[idx_val]` guarded against atom indices
+/// and out-of-window bounds (`#outOfBounds`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/lookback_inline.rs::emit_self_lookback_frame`.
+emit_self_lookback_frame(
+  ctx: ZirLowerer,
+  loop_name: SymId,
+  idx_val: ValueId,
+  fact: EdgeFact,
+  span: Span,
+  active_loops: [FullActiveLoopCtx],
+) -> (ZirLowerer, ValueId) = match find_active_loop_ctx(active_loops, loop_name) {
+  #none -> zir_emit_const(ctx, ctx.cur_region, #unit, fact, span),
+  act -> {
+    saved = ctx.cur_region;
+    bool_f = edge_fact_typed(#bool);
+    (c1, is_atom) = zir_emit_prim(ctx, saved, #isAnyAtom, [idx_val], bool_f, span);
+    (c2, br_ok, _) = zir_create_region(c1, #gammaBranch, []);
+    (c3, br_err, _) = zir_create_region(c2, #gammaBranch, []);
+    c4 = zir_set_region_results(c3, br_err, [idx_val]);
+    (c5, min_t) = emit_self_frame_min_t(c4, br_ok, act, span);
+    (c6, ge_lo) = zir_emit_prim(c5, br_ok, #ge, [idx_val, min_t], bool_f, span);
+    (c7, lt_hi) = zir_emit_prim(c6, br_ok, #lt, [idx_val, act.cur_t], bool_f, span);
+    (c8, in_win) = zir_emit_prim(c7, br_ok, #and, [ge_lo, lt_hi], bool_f, span);
+    (c9, br_miss, _) = zir_create_region(c8, #gammaBranch, []);
+    (c10, oob_v) = emit_oob_const_sym(c9, br_miss, act.oob_atom, span);
+    c11 = zir_set_region_results(c10, br_miss, [oob_v]);
+    (c12, br_hit, _) = zir_create_region(c11, #gammaBranch, []);
+    (c13, rec) = emit_reconstructed_self_frame(c12, br_hit, act, idx_val, span);
+    c14 = zir_set_region_results(c13, br_hit, [rec]);
+    g_fact = edge_fact_unknown();
+    (c15, inner) = zir_emit_gamma(c14, br_ok, in_win, [], [br_miss, br_hit], g_fact, span);
+    c16 = zir_set_region_results(c15, br_ok, [inner]);
+    zir_emit_gamma(c16 with { cur_region = saved }, saved, is_atom, [], [br_ok, br_err], g_fact, span)
+  },
+};
+
+/// Computes the inclusive minimum valid frame index `min_t` for `act`.
+local emit_self_frame_min_t(ctx: ZirLowerer, br_ok: RegionId, act: FullActiveLoopCtx, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  max_neg = max_int_in(act.neg_depths);
+  (c1, neg_lo) = zir_emit_const(ctx, br_ok, #int(-max_neg), int_f, span);
+  if act.unbounded_self_frames { (c1, neg_lo) } else {
+    max_ring = max_int_in(act.ring_depths);
+    (c2, r_c) = zir_emit_const(c1, br_ok, #int(max_ring), int_f, span);
+    (c3, dyn_lo) = zir_emit_prim(c2, br_ok, #sub, [act.cur_t, r_c], int_f, span);
+    (c4, use_neg) = zir_emit_prim(c3, br_ok, #lt, [dyn_lo, neg_lo], bool_f, span);
+    (c5, b0, _) = zir_create_region(c4, #gammaBranch, []);
+    c6 = zir_set_region_results(c5, b0, [dyn_lo]);
+    (c7, b1, _) = zir_create_region(c6, #gammaBranch, []);
+    c8 = zir_set_region_results(c7, b1, [neg_lo]);
+    zir_emit_gamma(c8, br_ok, use_neg, [], [b0, b1], int_f, span)
+  }
+}
+
+/// Reconstructs one full frame record at [idx_val], reading `cur_frames_map` for non-negative indices when
+/// `track_frames` is enabled.
+local emit_reconstructed_self_frame(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  act: FullActiveLoopCtx,
+  idx_val: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  if !act.track_frames { build_gv_only_lookback_rec(ctx, reg, act, idx_val, span) } else {
+    int_f = edge_fact_typed(#int);
+    bool_f = edge_fact_typed(#bool);
+    (c1, zero) = zir_emit_const(ctx, reg, #int(0), int_f, span);
+    (c2, non_neg) = zir_emit_prim(c1, reg, #ge, [idx_val, zero], bool_f, span);
+    (c3, br_neg, _) = zir_create_region(c2, #gammaBranch, []);
+    (c4, neg_rec) = build_gv_only_lookback_rec(c3, br_neg, act, idx_val, span);
+    c5 = zir_set_region_results(c4, br_neg, [neg_rec]);
+    (c6, br_pos, _) = zir_create_region(c5, #gammaBranch, []);
+    (c7, pos_rec) = zir_emit_prim(
+      c6,
+      br_pos,
+      #mapGet,
+      [act.cur_frames_map, idx_val],
+      edge_fact_unknown(),
+      span,
+    );
+    c8 = zir_set_region_results(c7, br_pos, [pos_rec]);
+    zir_emit_gamma(c8, reg, non_neg, [], [br_neg, br_pos], edge_fact_unknown(), span)
+  }
+}
+
+/// Builds a record from all exposed generation variables in `act` at lookback index [idx_val].
+local build_gv_only_lookback_rec(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  act: FullActiveLoopCtx,
+  idx_val: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  st = loop i {
+    initial .c = ctx;
+    initial .ops: [ValueId] = [];
+    while i < act.gen_names.len;
+    (c_n, ops_n) = match act.gen_names[i] {
+      #outOfBounds -> (c, ops),
+      (name, is_local) -> if is_local { (c, ops) } else {
+        gf = act.gen_facts[i] else #outOfBounds -> edge_fact_unknown();
+        (c1, v) = emit_full_lookback_gv_in_region(c, reg, act, i, name, idx_val, gf, span);
+        (c2, tag) = zir_emit_const(c1, reg, #atom(name), edge_fact_typed(#atomSym(name)), span);
+        (c2, ops.push(tag).push(v))
+      },
+    };
+    c' = c_n;
+    ops' = ops_n;
+  };
+  zir_emit_prim(st.c, reg, #recordMake, st.ops, edge_fact_unknown(), span)
+}
+
+/// Attempts to prepare an inline faceted loop call for [call_id] when the callee's body unwraps directly to a
+/// tail `#loop` expression.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/lookback_inline.rs::try_enter_inline_loop_call`.
+try_enter_inline_loop_call(ctx: ZirLowerer, call_id: ExprId, ret_fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  InlineLoopCallArgsPlan | #none,
+) {
+  (ok_call, recv_opt, args) = match arena_expr(ctx.ast, call_id) {
+    #call(ce) -> (true, #none, ce.args),
+    #methodCall(mc) -> (true, mc.receiver, mc.args),
+    _ -> (false, #none, []),
+  };
+  if !ok_call { (ctx, #none) } else {
+    match typed_selected_call(ctx.typed, call_id) {
+      #none -> (ctx, #none),
+      callee_def -> match ctx.func_metas.get(callee_def.raw) {
+        #notFound -> (ctx, #none),
+        meta -> match unwrap_tail_loop_expr(ctx.ast, meta.body_expr) {
+          #none -> (ctx, #none),
+          _ -> {
+            ordered = match_call_args(meta.ast_params, meta.is_method, recv_opt, args);
+            steps = build_eval_arg_steps_rev(ordered);
+            plan = InlineLoopCallArgsPlan(
+              call_id:,
+              callee_def:,
+              loop_eid: meta.body_expr,
+              arg_count: ordered.len,
+              ret_fact:,
+              span:,
+              work_steps: steps,
+            );
+            (ctx with { non_tail_depth = ctx.non_tail_depth + 1 }, plan)
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Opens per-argument atom-bubbling `Gamma` guards, binds callee parameters inside the guarded region, and
+/// schedules lowering of [loop_eid].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/lookback_inline.rs::finish_inline_loop_call_args`.
+finish_inline_loop_call_args(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  callee_def: DefId,
+  loop_eid: ExprId,
+  arg_count: int,
+  ret_fact: EdgeFact,
+  span: Span,
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId], InlineLoopCallFinishPlan, [LowerStep]) {
+  (v_rest, arg_vals) = drain_vals(vals, arg_count);
+  parent_reg = ctx.cur_region;
+  (c1, guard_frames) = open_inline_arg_guards(ctx, call_id, arg_vals, span);
+  ok_br: RegionId | #none = if guard_frames.len > 0 then c1.cur_region else #none;
+  mark = zir_scope_mark(c1);
+  saved_this = c1.this_val;
+  c2 = bind_inline_callee_params(c1, callee_def, arg_vals);
+  plan = InlineLoopCallFinishPlan(parent_reg:, ok_br:, guard_frames:, mark:, saved_this:, ret_fact:, span:);
+  c3 = c2 with { non_tail_depth = c2.non_tail_depth + 1 };
+  (c3, v_rest, plan, [#popNonTail, #enterExpr(loop_eid)])
+}
+
+/// Restores caller scope, closes any argument atom-bubble `Gamma`s while threading `(steps, frames)` facet
+/// slots, and pushes the final call result onto [vals].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/lookback_inline.rs::finish_inline_loop_call`.
+finish_inline_loop_call(
+  ctx: ZirLowerer,
+  plan: InlineLoopCallFinishPlan,
+  vals: [ValueId],
+  facet_slots: Map(ValueId, (ValueId, ValueId | #none)),
+) -> (ZirLowerer, [ValueId], Map(ValueId, (ValueId, ValueId | #none))) {
+  (v_rest, inner0) = pop_val(vals);
+  c0 = zir_rollback_scope(ctx, plan.mark) with { this_val = plan.saved_this };
+  match plan.ok_br {
+    #none -> (c0 with { cur_region = plan.parent_reg }, v_rest.push(inner0), facet_slots),
+    _ -> {
+      int_f = edge_fact_typed(#int);
+      (c1, steps0, opt_frames0) = match facet_slots.get(inner0) {
+        #notFound -> {
+          (cz, zv) = zir_emit_const(c0, c0.cur_region, #int(0), int_f, plan.span);
+          (cz, zv, #none)
+        },
+        (sv, fv) -> (c0, sv, fv),
+      };
+      (c2, inner_f, steps_f, frames_f) = unwind_inline_call_guards(
+        c1,
+        plan.guard_frames,
+        inner0,
+        steps0,
+        opt_frames0,
+        plan.span,
+      );
+      c3 = c2 with { cur_region = plan.parent_reg };
+      (c3, v_rest.push(inner_f), facet_slots.set(inner_f, (steps_f, frames_f)))
+    },
+  }
+}
+
+/// Opens atom-bubbling `Gamma` guards for every fallible call argument of [call_id].
+local open_inline_arg_guards(ctx: ZirLowerer, call_id: ExprId, arg_vals: [ValueId], span: Span) -> (
+  ZirLowerer,
+  [InlineCallGuardFrame],
+) = match typed_call_arg_bubbles(ctx.typed, call_id) {
+  #none -> (ctx, []),
+  policies -> {
+    n = if arg_vals.len < policies.len then arg_vals.len else policies.len;
+    st = loop i {
+      initial .c = ctx;
+      initial .gs: [InlineCallGuardFrame] = [];
+      while i < n;
+      pol = policies[i] else #outOfBounds -> #none;
+      (c_n, gs_n) = match pol {
+        #none -> (c, gs),
+        _ -> {
+          val = get_int_or(arg_vals, i, 0);
+          owner = c.cur_region;
+          (c1, pred_opt) = emit_atom_bubble_pred(c, val, pol, span);
+          match pred_opt {
+            #none -> (c1, gs),
+            is_bad -> {
+              (c2, ok_rid, _) = zir_create_region(c1, #gammaBranch, []);
+              (c3, err_rid, _) = zir_create_region(c2, #gammaBranch, []);
+              c4 = zir_set_region_results(c3, err_rid, [val]);
+              fr = InlineCallGuardFrame(owner:, is_bad:, ok_rid:, err_rid:);
+              (c4 with { cur_region = ok_rid }, gs ++ [fr])
+            },
+          }
+        },
+      };
+      c' = c_n;
+      gs' = gs_n;
+    };
+    (st.c, st.gs)
+  },
+};
+
+/// Binds method `this` (if applicable) and formal parameters of [callee_def] to [arg_vals].
+local bind_inline_callee_params(ctx: ZirLowerer, callee_def: DefId, arg_vals: [ValueId]) -> ZirLowerer {
+  match ctx.func_metas.get(callee_def.raw) {
+    #notFound -> ctx,
+    meta -> {
+      (c0, cursor) = if meta.is_method && arg_vals.len > 0 {
+        (ctx with { this_val = get_int_or(arg_vals, 0, 0) }, 1)
+      } else { (ctx, 0) };
+      loop i {
+        initial .c = c0;
+        while i < meta.ast_params.len && cursor + i < arg_vals.len;
+        aval = get_int_or(arg_vals, cursor + i, 0);
+        c' = match meta.ast_params[i] {
+          #outOfBounds -> c,
+          param -> match c.binder_defs.get(sym_span_key(param.name, param.span)) {
+            #notFound -> c,
+            pdef -> zir_bind_def(c, pdef, param.name, aval),
+          },
+        };
+      }.c
+    },
+  }
+}
+
+/// Unwinds all open [InlineCallGuardFrame]s in LIFO order while threading `(inner, steps, opt_frames)`.
+local unwind_inline_call_guards(
+  ctx: ZirLowerer,
+  guard_frames: [InlineCallGuardFrame],
+  inner0: ValueId,
+  steps0: ValueId,
+  opt_frames0: ValueId | #none,
+  span: Span,
+) -> (ZirLowerer, ValueId, ValueId, ValueId | #none) {
+  map_f = edge_fact_typed(#map(#int, #unknown));
+  int_f = edge_fact_typed(#int);
+  mixed_f = edge_fact_unknown();
+  def_fr = InlineCallGuardFrame(owner: 0, is_bad: 0, ok_rid: 0, err_rid: 0);
+  empty_g: [InlineCallGuardFrame] = [];
+  st = loop {
+    initial .c = ctx;
+    initial .gs = guard_frames;
+    initial .inner = inner0;
+    initial .steps_v = steps0;
+    initial .opt_f = opt_frames0;
+    while gs.len > 0;
+    (rest, fr) = gs.pop() else #empty -> (empty_g, def_fr);
+    err_v = match c.builder.module.regions[fr.err_rid] {
+      #outOfBounds -> inner,
+      r -> get_int_or(r.results, 0, inner),
+    };
+    (c1, z_s) = zir_emit_const(c, fr.err_rid, #int(0), int_f, span);
+    c2 = c1 with { cur_region = fr.owner };
+    (c3, ok_res, err_res, facts) = match opt_f {
+      #none -> (c2, [inner, steps_v], [err_v, z_s], [mixed_f, int_f]),
+      frames_v -> {
+        (cm, z_m) = zir_emit_prim(c2, fr.err_rid, #mapMake, [], map_f, span);
+        (cm, [inner, steps_v, frames_v], [err_v, z_s, z_m], [mixed_f, int_f, map_f])
+      },
+    };
+    c4 = zir_set_region_results(c3, fr.ok_rid, ok_res);
+    c5 = zir_set_region_results(c4, fr.err_rid, err_res);
+    (c6, outs) = emit_multi_gamma_inline(c5, fr.owner, fr.is_bad, [fr.ok_rid, fr.err_rid], facts, span);
+    c' = c6;
+    gs' = rest;
+    inner' = get_int_or(outs, 0, inner);
+    steps_v' = get_int_or(outs, 1, steps_v);
+    opt_f' = match opt_f { #none -> #none, prev -> get_int_or(outs, INLINE_GAMMA_FRAMES_SLOT, prev) };
+  };
+  (st.c, st.inner, st.steps_v, st.opt_f)
+}
+
+/// Emits a multi-output `Gamma` node on [ctx].
+local emit_multi_gamma_inline(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  pred: ValueId,
+  branches: [RegionId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ZirLowerer, [ValueId]) = match builder_emit_gamma(
+  ctx.builder,
+  reg,
+  pred,
+  [],
+  branches,
+  out_facts,
+  span,
+) {
+  #err(ze) -> (ctx with { err = #zir(ze) }, []),
+  (b1, _, outs) -> (ctx with { builder = b1 }, outs),
+};
+
+/// Builds `[#popNonTail, #evalArg(rev)...]` worklist steps for [ordered].
+local build_eval_arg_steps_rev(ordered: [ArgSource]) -> [LowerStep] = loop i {
+  initial .out: [LowerStep] = [#popNonTail];
+  while i < ordered.len;
+  idx = ordered.len - 1 - i;
+  out' = match ordered[idx] { #outOfBounds -> out, src -> out.push(#evalArg(src)) };
+}.out;
+
+/// Returns the maximum non-negative integer in [xs] (or `0` when empty).
+local max_int_in(xs: [int]) -> int = loop i {
+  initial .best = 0;
+  while i < xs.len;
+  v = get_int_or(xs, i, 0);
+  best' = if v > best then v else best;
+}.best;

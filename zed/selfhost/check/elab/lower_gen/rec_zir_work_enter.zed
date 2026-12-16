@@ -1,35 +1,400 @@
-//! Enter-opcode dispatch branch builders for general recursive `.fold` / `.map` ZIR worklist drivers.
+//! `OP_ENTER` phase shape-node worklist emitters backing `check.elab.lower_gen.rec_zir_work`
+//! (`design/04-01 §5.3`, `R4-02a`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs
 
 import span.types.{Span};
 
-import zir.facts.{edge_fact_unknown};
+import zir.facts.{edge_fact_typed, edge_fact_unknown};
 
 import zir.ir_ids.{RegionId, ValueId};
 
-import check.elab.lower_expr_step.{ZirLowerer, zir_emit_prim};
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_apply,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
 
 import check.elab.lower_gen.rec_zir_work_ops.{push_frame, rec_op_collect, rec_op_enter};
 
-import check.s4_core.plan_types.{ShapeNode};
+import check.elab.lower_gen.rec_zir_work_types.{
+  ONE_INT,
+  OP_APPLY_ALG,
+  OP_ARR_COLLECT,
+  OP_ENTER,
+  OP_MAP_COLLECT,
+  OP_REBUILD,
+  StepEnv,
+  WorkTypes,
+  ZERO_INT,
+  emit_i64_wt,
+  emit_maybe_abort_push,
+  push_frame_wt,
+  work_types_step_facts,
+  zir_emit_gamma_multi,
+};
+
+import check.s4_core.plan_types.{RecShapeGraph, ShapeNode, VariantDisc};
+
+import check.s4_core.util.{get_int_or};
+
+/// Builds the full `OP_ENTER` gamma branch dispatching over every node in `shape.nodes`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs::build_enter_op_branch`.
+build_enter_op_region(ctx: ZirLowerer, shape: RecShapeGraph, env: StepEnv, wt: WorkTypes, span: Span) -> (
+  ZirLowerer,
+  RegionId,
+) {
+  (c1, br, _) = zir_create_region(ctx, #gammaBranch, []);
+  st = loop nid {
+    initial .c = c1;
+    initial .brs: [RegionId] = [];
+    while nid < shape.nodes.len;
+    (c', brs') = match shape.nodes[nid] {
+      #outOfBounds -> (c, brs),
+      snode -> {
+        (ca, nbr, _) = zir_create_region(c, #gammaBranch, []);
+        (cb, outs) = emit_enter_shape_node(
+          ca,
+          nbr,
+          shape,
+          nid,
+          snode,
+          (env.work_rest, env.res, env.cbs, env.val, env.prev_abort_v),
+          wt,
+          span,
+        );
+        (zir_set_region_results(cb, nbr, outs), brs.push(nbr))
+      },
+    };
+  };
+  if st.brs.len == ZERO_INT {
+    (c2, f_b) = zir_emit_const(st.c, br, #bool(false), wt.bool_f, span);
+    (zir_set_region_results(c2, br, [env.work_rest, env.res, f_b, env.prev_abort_v]), br)
+  } else {
+    (c2, g_out) = zir_emit_gamma_multi(st.c, br, env.id, [], st.brs, work_types_step_facts(wt), span);
+    (zir_set_region_results(c2, br, g_out), br)
+  }
+}
+
+/// Dispatches leaf, member-reference, and mapped-parameter shape nodes, delegating compounds.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs::emit_enter_shape_node`.
+local emit_enter_shape_node(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  shape: RecShapeGraph,
+  nid: int,
+  snode: ShapeNode,
+  vals: (ValueId, ValueId, ValueId, ValueId, ValueId),
+  wt: WorkTypes,
+  span: Span,
+) -> (ZirLowerer, [ValueId]) {
+  (work, res, cbs, val, abort_default) = vals;
+  (c1, f_b) = zir_emit_const(ctx, reg, #bool(false), wt.bool_f, span);
+  (c2, zero) = emit_i64_wt(c1, reg, ZERO_INT, wt, span);
+  match snode {
+    #passThrough -> {
+      (c3, res1) = zir_emit_prim(c2, reg, #arrayPush, [res, val], wt.res_f, span);
+      (c3, [work, res1, f_b, abort_default])
+    },
+    #memberRef(m) -> {
+      root_m = match shape.members[m] { #outOfBounds -> ZERO_INT, ms -> ms.root_node };
+      (c3, w1) = if shape.is_fold {
+        push_frame_wt(c2, reg, work, OP_APPLY_ALG, m, zero, zero, wt, span)
+      } else { (c2, work) };
+      (c4, w2) = push_frame_wt(c3, reg, w1, OP_ENTER, root_m, val, zero, wt, span);
+      (c4, [w2, res, f_b, abort_default])
+    },
+    #mappedParam(idx) -> {
+      (c3, idx_c) = emit_i64_wt(c2, reg, idx, wt, span);
+      (c4, fn_v) = zir_emit_prim(c3, reg, #arrayGet, [cbs, idx_c], wt.unk_f, span);
+      (c5, mapped) = zir_emit_apply(c4, reg, #indirect, [fn_v, val], wt.unk_f, span);
+      abort_opt = shape.mapper_aborts[idx] else #outOfBounds -> #none;
+      match abort_opt {
+        #none -> {
+          (c6, res1) = zir_emit_prim(c5, reg, #arrayPush, [res, mapped], wt.res_f, span);
+          (c6, [work, res1, f_b, abort_default])
+        },
+        chk -> emit_maybe_abort_push(c5, reg, work, res, mapped, chk, wt, span),
+      }
+    },
+    other -> emit_enter_compound_node(
+      c2,
+      reg,
+      nid,
+      other,
+      (work, res, val, abort_default, zero, f_b),
+      wt,
+      span,
+    ),
+  }
+}
+
+/// Emits enter expansion for compound shape nodes (`#atom`, `#tuple`, `#record`, `#array`, `#mapVal`,
+/// `#union`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs::emit_enter_compound_node`.
+local emit_enter_compound_node(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  nid: int,
+  snode: ShapeNode,
+  vals: (ValueId, ValueId, ValueId, ValueId, ValueId, ValueId),
+  wt: WorkTypes,
+  span: Span,
+) -> (ZirLowerer, [ValueId]) {
+  (work, res, val, abort_default, zero, f_b) = vals;
+  match snode {
+    #atom(_, slots) -> {
+      (c1, w1, r1) = emit_enter_atom_slots(ctx, reg, nid, slots, val, zero, work, res, wt, span);
+      (c1, [w1, r1, f_b, abort_default])
+    },
+    #tuple(elems) -> {
+      (c1, w0) = push_frame_wt(ctx, reg, work, OP_REBUILD, nid, zero, zero, wt, span);
+      st = loop i {
+        initial .c = c1;
+        initial .w = w0;
+        while i < elems.len;
+        j = elems.len - ONE_INT - i;
+        eid = get_int_or(elems, j, ZERO_INT);
+        (ca, ej) = zir_emit_prim(c, reg, #tupleGet(j), [val], wt.unk_f, span);
+        (cb, w_next) = push_frame_wt(ca, reg, w, OP_ENTER, eid, ej, zero, wt, span);
+        c' = cb;
+        w' = w_next;
+      };
+      (st.c, [st.w, res, f_b, abort_default])
+    },
+    #record(fields) -> {
+      (c1, w0) = push_frame_wt(ctx, reg, work, OP_REBUILD, nid, zero, zero, wt, span);
+      st = loop i {
+        initial .c = c1;
+        initial .w = w0;
+        while i < fields.len;
+        j = fields.len - ONE_INT - i;
+        (c', w') = match fields[j] {
+          #outOfBounds -> (c, w),
+          (fname, fid) -> {
+            (ca, fv) = zir_emit_prim(c, reg, #recordGet(fname), [val], wt.unk_f, span);
+            push_frame_wt(ca, reg, w, OP_ENTER, fid, fv, zero, wt, span)
+          },
+        };
+      };
+      (st.c, [st.w, res, f_b, abort_default])
+    },
+    #array(elem) -> emit_enter_array_node(ctx, reg, elem, (work, res, val, abort_default), wt, span),
+    #mapVal(val_node) -> emit_enter_map_node(ctx, reg, val_node, (work, res, val, abort_default), wt, span),
+    #union(arms) -> emit_enter_union_node(ctx, reg, arms, (work, res, val, abort_default), wt, span),
+    _ -> (ctx, [work, res, f_b, abort_default]),
+  }
+}
+
+/// Unpacks zero, single, or tuple atom payloads onto the work stack.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs::emit_enter_atom_slots`.
+local emit_enter_atom_slots(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  nid: int,
+  slots: [int],
+  val: ValueId,
+  zero: ValueId,
+  work: ValueId,
+  res: ValueId,
+  wt: WorkTypes,
+  span: Span,
+) -> (ZirLowerer, ValueId, ValueId) {
+  if slots.len == ZERO_INT {
+    (c1, r1) = zir_emit_prim(ctx, reg, #arrayPush, [res, val], wt.res_f, span);
+    (c1, work, r1)
+  } else {
+    (c1, pay) = zir_emit_prim(ctx, reg, #atomPayload, [val], wt.unk_f, span);
+    (c2, w1) = push_frame_wt(c1, reg, work, OP_REBUILD, nid, zero, zero, wt, span);
+    if slots.len == ONE_INT {
+      s0 = get_int_or(slots, ZERO_INT, ZERO_INT);
+      (c3, w2) = push_frame_wt(c2, reg, w1, OP_ENTER, s0, pay, zero, wt, span);
+      (c3, w2, res)
+    } else {
+      st = loop i {
+        initial .c = c2;
+        initial .w = w1;
+        while i < slots.len;
+        j = slots.len - ONE_INT - i;
+        sid = get_int_or(slots, j, ZERO_INT);
+        (ca, pj) = zir_emit_prim(c, reg, #tupleGet(j), [pay], wt.unk_f, span);
+        (cb, w_next) = push_frame_wt(ca, reg, w, OP_ENTER, sid, pj, zero, wt, span);
+        c' = cb;
+        w' = w_next;
+      };
+      (st.c, st.w, res)
+    }
+  }
+}
+
+/// Emits enter expansion for an `#array(elem)` shape node.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs::emit_enter_array_node`.
+local emit_enter_array_node(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  elem: int,
+  vals: (ValueId, ValueId, ValueId, ValueId),
+  wt: WorkTypes,
+  span: Span,
+) -> (ZirLowerer, [ValueId]) {
+  (work, res, arr_v, abort_default) = vals;
+  (c1, zero) = emit_i64_wt(ctx, reg, ZERO_INT, wt, span);
+  (c2, one) = emit_i64_wt(c1, reg, ONE_INT, wt, span);
+  (c3, len_v) = zir_emit_prim(c2, reg, #arrayLen, [arr_v], wt.int_f, span);
+  (c4, non_empty) = zir_emit_prim(c3, reg, #gt, [len_v, zero], wt.bool_f, span);
+  (c5, empty_arr) = zir_emit_prim(c4, reg, #arrayMake, [], wt.res_f, span);
+  emit_collection_enter_gamma(
+    c5,
+    reg,
+    (non_empty, empty_arr, arr_v, zero),
+    (OP_ARR_COLLECT, elem, [arr_v, one]),
+    (work, res, abort_default),
+    wt,
+    span,
+  )
+}
+
+/// Emits enter expansion for a `#mapVal(val_node)` shape node.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs::emit_enter_map_node`.
+local emit_enter_map_node(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  val_node: int,
+  vals: (ValueId, ValueId, ValueId, ValueId),
+  wt: WorkTypes,
+  span: Span,
+) -> (ZirLowerer, [ValueId]) {
+  (work, res, map_v, abort_default) = vals;
+  (c1, zero) = emit_i64_wt(ctx, reg, ZERO_INT, wt, span);
+  (c2, one) = emit_i64_wt(c1, reg, ONE_INT, wt, span);
+  (c3, keys) = zir_emit_prim(c2, reg, #mapKeys, [map_v], wt.res_f, span);
+  (c4, mvals) = zir_emit_prim(c3, reg, #mapValues, [map_v], wt.res_f, span);
+  (c5, len_v) = zir_emit_prim(c4, reg, #arrayLen, [keys], wt.int_f, span);
+  (c6, non_empty) = zir_emit_prim(c5, reg, #gt, [len_v, zero], wt.bool_f, span);
+  map_f = edge_fact_typed(#map(#unknown, #unknown));
+  (c7, empty_map) = zir_emit_prim(c6, reg, #mapMake, [], map_f, span);
+  emit_collection_enter_gamma(
+    c7,
+    reg,
+    (non_empty, empty_map, mvals, zero),
+    (OP_MAP_COLLECT, val_node, [keys, mvals, one]),
+    (work, res, abort_default),
+    wt,
+    span,
+  )
+}
+
+/// Emits the empty-vs-non-empty `Gamma` starting elementwise traversal of an array or map.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs::emit_collection_enter_gamma`.
+local emit_collection_enter_gamma(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  hdr: (ValueId, ValueId, ValueId, ValueId),
+  spec: (int, int, [ValueId]),
+  env: (ValueId, ValueId, ValueId),
+  wt: WorkTypes,
+  span: Span,
+) -> (ZirLowerer, [ValueId]) {
+  (non_empty, empty_acc, items_arr, zero) = hdr;
+  (collect_op, child_node, st_elems) = spec;
+  (work, res, abort_default) = env;
+  (c1, f_b) = zir_emit_const(ctx, reg, #bool(false), wt.bool_f, span);
+  (c2, br_empty, _) = zir_create_region(c1, #gammaBranch, []);
+  (c3, res_e) = zir_emit_prim(c2, br_empty, #arrayPush, [res, empty_acc], wt.res_f, span);
+  c4 = zir_set_region_results(c3, br_empty, [work, res_e, f_b, abort_default]);
+  (c5, br_non, _) = zir_create_region(c4, #gammaBranch, []);
+  (c6, st_v) = zir_emit_prim(c5, br_non, #tupleMake, st_elems, wt.unk_f, span);
+  (c7, w1) = push_frame_wt(c6, br_non, work, collect_op, child_node, st_v, empty_acc, wt, span);
+  (c8, item0) = zir_emit_prim(c7, br_non, #arrayGet, [items_arr, zero], wt.unk_f, span);
+  (c9, w2) = push_frame_wt(c8, br_non, w1, OP_ENTER, child_node, item0, zero, wt, span);
+  c10 = zir_set_region_results(c9, br_non, [w2, res, f_b, abort_default]);
+  zir_emit_gamma_multi(c10, reg, non_empty, [], [br_empty, br_non], work_types_step_facts(wt), span)
+}
+
+/// Emits dynamic atom-tag discrimination for a `#union(arms)` shape node.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs::emit_enter_union_node`.
+local emit_enter_union_node(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  arms: [(VariantDisc, int)],
+  vals: (ValueId, ValueId, ValueId, ValueId),
+  wt: WorkTypes,
+  span: Span,
+) -> (ZirLowerer, [ValueId]) {
+  (work, res, val, abort_default) = vals;
+  (c1, f_b) = zir_emit_const(ctx, reg, #bool(false), wt.bool_f, span);
+  (c2, zero) = emit_i64_wt(c1, reg, ZERO_INT, wt, span);
+  default_sub = if arms.len == ZERO_INT { ZERO_INT } else {
+    match arms[arms.len - ONE_INT] { #outOfBounds -> ZERO_INT, (_, s) -> s }
+  };
+  (c3, chosen0) = emit_i64_wt(c2, reg, default_sub, wt, span);
+  (c4, is_atom) = zir_emit_prim(c3, reg, #isAnyAtom, [val], wt.bool_f, span);
+  st = loop i {
+    initial .c = c4;
+    initial .chosen = chosen0;
+    while i < arms.len;
+    (c', chosen') = match arms[i] {
+      #outOfBounds -> (c, chosen),
+      (disc, sub) -> match disc {
+        #defaultNonAtom -> (c, chosen),
+        #atom(tag) -> {
+          (ca, is_t) = zir_emit_prim(c, reg, #atomIs(tag), [val], wt.bool_f, span);
+          (cb, hit) = zir_emit_prim(ca, reg, #and, [is_atom, is_t], wt.bool_f, span);
+          (cc, br_no, _) = zir_create_region(cb, #gammaBranch, []);
+          cd = zir_set_region_results(cc, br_no, [chosen]);
+          (ce, br_yes, _) = zir_create_region(cd, #gammaBranch, []);
+          (cf, sub_c) = emit_i64_wt(ce, br_yes, sub, wt, span);
+          cg = zir_set_region_results(cf, br_yes, [sub_c]);
+          zir_emit_gamma(cg, reg, hit, [], [br_no, br_yes], wt.int_f, span)
+        },
+      },
+    };
+  };
+  (c5, op_c) = emit_i64_wt(st.c, reg, OP_ENTER, wt, span);
+  (c6, fr) = zir_emit_prim(c5, reg, #tupleMake, [op_c, st.chosen, val, zero], wt.frame_f, span);
+  (c7, next_w) = zir_emit_prim(c6, reg, #arrayPush, [work, fr], wt.work_f, span);
+  (c7, [next_w, res, f_b, abort_default])
+}
+
+/// Pushes tuple-indexed children from [src_val] onto legacy 3-slot work stack [work_stack] in reverse order.
+local push_tuple_children_legacy(
+  ctx: ZirLowerer,
+  region: RegionId,
+  slots: [int],
+  src_val: ValueId,
+  work_stack: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  unk = edge_fact_unknown();
+  st = loop i {
+    initial .c = ctx;
+    initial .ws = work_stack;
+    while i < slots.len;
+    j = slots.len - ONE_INT - i;
+    sid = get_int_or(slots, j, ZERO_INT);
+    (ca, pj) = zir_emit_prim(c, region, #tupleGet(j), [src_val], unk, span);
+    (cb, ws_n) = push_frame(ca, region, ws, rec_op_enter(), sid, pj, span);
+    c' = cb;
+    ws' = ws_n;
+  };
+  (st.c, st.ws)
+}
 
 /// Emits the enter-opcode expansion for one `ShapeNode` inside [region], updating `(work_stack, val_stack)`.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs::build_enter_op_branch`.
-///
-/// ## Params
-/// - [ctx]: Active `ZirLowerer`.
-/// - [region]: Destination `RegionId`.
-/// - [node_idx]: Shape node index inside `RecShapeGraph.nodes`.
-/// - [node]: `ShapeNode` descriptor.
-/// - [cur_val]: Current input value being traversed.
-/// - [work_stack]: Worklist stack `ValueId`.
-/// - [val_stack]: Result accumulator stack `ValueId`.
-/// - [span]: Call source span.
-///
-/// ## Returns
-/// Triple `(updated_ctx, next_work_stack, next_val_stack)`.
 build_enter_op_branch(
   ctx: ZirLowerer,
   region: RegionId,
@@ -52,25 +417,37 @@ build_enter_op_branch(
     },
     #atom(_, slots) -> {
       (c1, ws1) = push_frame(ctx, region, work_stack, rec_op_collect(), node_idx, cur_val, span);
-      if slots.len == 0 { (c1, ws1, val_stack) } else {
+      if slots.len == ZERO_INT { (c1, ws1, val_stack) } else {
         (c2, pay) = zir_emit_prim(c1, region, #atomPayload, [cur_val], unk, span);
-        s0 = slots[0] else #outOfBounds -> 0;
-        (c3, ws2) = push_frame(c2, region, ws1, rec_op_enter(), s0, pay, span);
-        (c3, ws2, val_stack)
+        if slots.len == ONE_INT {
+          s0 = get_int_or(slots, ZERO_INT, ZERO_INT);
+          (c3, ws2) = push_frame(c2, region, ws1, rec_op_enter(), s0, pay, span);
+          (c3, ws2, val_stack)
+        } else {
+          (c3, ws2) = push_tuple_children_legacy(c2, region, slots, pay, ws1, span);
+          (c3, ws2, val_stack)
+        }
       }
     },
     #tuple(elems) -> {
       (c1, ws1) = push_frame(ctx, region, work_stack, rec_op_collect(), node_idx, cur_val, span);
+      (c2, ws2) = push_tuple_children_legacy(c1, region, elems, cur_val, ws1, span);
+      (c2, ws2, val_stack)
+    },
+    #record(fields) -> {
+      (c1, ws1) = push_frame(ctx, region, work_stack, rec_op_collect(), node_idx, cur_val, span);
       st = loop i {
         initial .c = c1;
         initial .ws = ws1;
-        while i < elems.len;
-        idx = elems.len - 1 - i;
-        child_nd = elems[idx] else #outOfBounds -> 0;
-        (ca, ev) = zir_emit_prim(c, region, #tupleGet(idx), [cur_val], unk, span);
-        (cb, ws_next) = push_frame(ca, region, ws, rec_op_enter(), child_nd, ev, span);
-        c' = cb;
-        ws' = ws_next;
+        while i < fields.len;
+        idx = fields.len - ONE_INT - i;
+        (c', ws') = match fields[idx] {
+          #outOfBounds -> (c, ws),
+          (fname, fid) -> {
+            (ca, fv) = zir_emit_prim(c, region, #recordGet(fname), [cur_val], unk, span);
+            push_frame(ca, region, ws, rec_op_enter(), fid, fv, span)
+          },
+        };
       };
       (st.c, st.ws, val_stack)
     },

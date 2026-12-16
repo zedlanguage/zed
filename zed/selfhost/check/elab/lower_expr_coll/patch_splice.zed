@@ -1,61 +1,75 @@
-//! ZIR lowering for batch array `.patch` and index-edit `.splice` waves (`design/03-04 §4.5`).
+//! ZIR lowering for dynamic `Array.splice` (`xs.splice(delta)`) and compatibility wrappers for `Array.patch`
+//! (`R6-05` / `F-15`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch_splice.rs
-//!
-//! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch_splice_fuel.rs
 
 import span.types.{Span};
 
-import zir.builder.{param_spec_new};
+import syntax.ast.ids.{ExprId};
 
-import zir.facts.{EdgeFact, edge_fact_unknown};
+import zir.attached_plans.{
+  coll_patch_flag_array_edits,
+  coll_patch_flag_check_oob,
+  coll_patch_flag_may_update,
+  coll_patch_flag_ranked,
+  coll_patch_flag_splice,
+};
+
+import zir.facts.{EdgeFact};
 
 import zir.ir_ids.{ValueId};
 
-import check.elab.lower_expr_coll.patch.{bool_f, emit_int, int_f};
+import check.elab.lower_expr_coll.patch.{delta_expr_may_update, emit_coll_patch_node};
 
-import check.elab.lower_expr_step.{
-  ZirLowerer,
-  zir_create_region,
-  zir_emit_prim,
-  zir_emit_theta,
-  zir_set_region_results,
-};
+import check.elab.lower_expr_coll.patch_fn.{emit_array_patch};
 
-import check.s4_core.util.{get_int_or};
+import check.elab.lower_expr_coll.patch_splice_fuel.{emit_array_splice_fueled};
 
-/// Lowers `arr.patch(delta_map)` into a counted `Theta` wave updating dense array slots at `RC=1`.
-///
-/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch_splice.rs::emit_zir_array_patch`.
-emit_zir_array_patch(ctx: ZirLowerer, arr_v: ValueId, delta_map: ValueId, fact: EdgeFact, span: Span) -> (
-  ZirLowerer,
-  ValueId,
-) {
-  parent = ctx.cur_region;
-  (c1, keys_v) = zir_emit_prim(ctx, parent, #mapKeys, [delta_map], edge_fact_unknown(), span);
-  (c2, len_v) = zir_emit_prim(c1, parent, #arrayLen, [keys_v], int_f(), span);
-  (c3, zero_v) = emit_int(c2, parent, 0, span);
-  (c4, one_v) = emit_int(c3, parent, 1, span);
-  specs = [param_spec_new(int_f()), param_spec_new(fact)];
-  (c5, body_rid, pvals) = zir_create_region(c4, #thetaBody, specs);
-  idx_p = get_int_or(pvals, 0, 0);
-  cur_a = get_int_or(pvals, 1, 0);
-  (c6, k_v) = zir_emit_prim(c5, body_rid, #arrayGet, [keys_v, idx_p], int_f(), span);
-  (c7, edit_v) = zir_emit_prim(c6, body_rid, #mapGet, [delta_map, k_v], edge_fact_unknown(), span);
-  (c8, pay_v) = zir_emit_prim(c7, body_rid, #atomPayload, [edit_v], edge_fact_unknown(), span);
-  (c9, next_a) = zir_emit_prim(c8, body_rid, #arraySet, [cur_a, k_v, pay_v], fact, span);
-  (c10, next_i) = zir_emit_prim(c9, body_rid, #add, [idx_p, one_v], int_f(), span);
-  (c11, cond_v) = zir_emit_prim(c10, body_rid, #lt, [next_i, len_v], bool_f(), span);
-  c12 = zir_set_region_results(c11, body_rid, [cond_v, next_i, next_a]);
-  (c13, outs) = zir_emit_theta(c12, parent, body_rid, [zero_v, arr_v], [int_f(), fact], span);
-  (c13, get_int_or(outs, 1, arr_v))
+import check.elab.lower_expr_step.{ZirLowerer};
+
+/// Computes the `#collPatch` mode bitmask for an `Array.splice` operation.
+array_splice_flags(ranked: bool, array_edits: bool, check_oob: bool, may_update: bool) -> int {
+  f0 = coll_patch_flag_splice();
+  f1 = if ranked then bitOr(f0, coll_patch_flag_ranked()) else f0;
+  f2 = if array_edits then bitOr(f1, coll_patch_flag_array_edits()) else f1;
+  f3 = if check_oob then bitOr(f2, coll_patch_flag_check_oob()) else f2;
+  if may_update then bitOr(f3, coll_patch_flag_may_update()) else f3
 }
 
-/// Lowers `arr.splice(delta_map)` into a flat `Theta` wave rebuilding the edited array without mid-wave index
-/// shifting.
+/// Emits ZIR for dynamic atomic-wave `xs.splice(delta)` with optional `#outOfBounds` check and `@fuel`
+/// `Theta` dispatch.
 ///
-/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch_splice.rs::emit_zir_array_splice`.
-emit_zir_array_splice(ctx: ZirLowerer, arr_v: ValueId, delta_map: ValueId, fact: EdgeFact, span: Span) -> (
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch_splice.rs::emit_array_splice`.
+emit_array_splice(
+  ctx: ZirLowerer,
+  arr_v: ValueId,
+  delta_v: ValueId,
+  ranked: bool,
+  array_edits: bool,
+  check_oob: bool,
+  delta_expr: ExprId | #none,
+  in_fuel_fn: bool,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = if in_fuel_fn {
+  emit_array_splice_fueled(ctx, arr_v, delta_v, ranked, array_edits, check_oob, fact, span)
+} else {
+  flags = array_splice_flags(ranked, array_edits, check_oob, delta_expr_may_update(ctx, delta_expr));
+  emit_coll_patch_node(ctx, arr_v, delta_v, flags, fact, span)
+};
+
+/// Emits ZIR for `Array.patch(arr, delta)` using the canonical `#collPatch` node and attached `PatchPlan`.
+///
+/// Preserves the legacy 5-argument entry point used by `lower_expr_coll`.
+emit_zir_array_patch(ctx: ZirLowerer, arr_v: ValueId, delta_v: ValueId, fact: EdgeFact, span: Span) -> (
   ZirLowerer,
   ValueId,
-) = emit_zir_array_patch(ctx, arr_v, delta_map, fact, span);
+) = emit_array_patch(ctx, arr_v, delta_v, false, true, #none, false, fact, span);
+
+/// Emits ZIR for `Array.splice(arr, delta)` using the canonical `#collPatch` node and attached `SplicePlan`.
+///
+/// Preserves the legacy 5-argument entry point used by `lower_expr_coll`.
+emit_zir_array_splice(ctx: ZirLowerer, arr_v: ValueId, delta_v: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = emit_array_splice(ctx, arr_v, delta_v, false, false, true, #none, false, fact, span);

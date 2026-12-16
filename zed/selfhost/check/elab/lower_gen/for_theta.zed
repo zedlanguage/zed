@@ -1,22 +1,72 @@
-//! `Theta` region initialization for `for` comprehensions over ranges, arrays, maps, and sets.
+//! `Theta` region initialization, closing, and outer `Gamma` guard synthesis for `for` comprehensions over
+//! ranges, arrays, maps, and sets.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_gen/for_theta.rs
 
+import intern.interner.{SymId};
+
 import span.types.{Span};
+
+import syntax.ast.{AstArena};
 
 import syntax.ast.ids.{ExprId};
 
 import zir.builder.{param_spec_new};
 
-import zir.facts.{EdgeFact, edge_fact_unknown};
+import zir.builder_emit.{builder_emit_gamma};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
 
 import zir.ir_ids.{RegionId, ValueId};
 
-import check.elab.lower_expr_step.{ZirLowerer, zir_create_region, zir_emit_const, zir_emit_prim};
+import check.elab.block_elab.stdio_push.{collect_region_ports, with_port_facts};
 
-import check.elab.lower_gen_for_ops.{ForIterKind, for_iter_is_range, for_rank_fact};
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_rollback_scope,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.for_theta_split.{
+  SplitForBody,
+  for_acc_fact,
+  for_carried_facts,
+  split_for_body_impl,
+};
+
+import check.elab.lower_gen.loop_guards.{maybe_append_broken_post_theta_frame_guarded};
+
+import check.elab.lower_gen_for_ops.{ForIterKind, for_rank_fact};
 
 import check.s4_core.util.{get_int_or};
+
+import check.s4_core.zir_step_types.{ScopeMark};
+
+/// Slot index of `src` inside `for` `Theta` carried outputs (`[i, len, src, acc, stopped, err, ports...]`).
+local FOR_THETA_SRC_SLOT = 2;
+
+/// Slot index of `err` inside outer `for` `Gamma` outputs (`[acc, stopped, err, ports...]`).
+local FOR_OUTER_ERR_SLOT = 2;
+
+/// Slot index of `acc` inside `for` `Theta` carried outputs (`[i, len, src, acc, stopped, err, ports...]`).
+local FOR_THETA_ACC_SLOT = 3;
+
+/// Slot index of `stopped` inside `for` `Theta` carried outputs.
+local FOR_THETA_STOPPED_SLOT = 4;
+
+/// Slot index of `err` inside `for` `Theta` carried outputs.
+local FOR_THETA_ERR_SLOT = 5;
+
+/// First threaded stdio-port slot index inside `for` `Theta` carried outputs.
+local FOR_THETA_PORT_OFFSET = 6;
+
+/// First threaded stdio-port slot index inside outer `for` `Gamma` outputs (`[acc, stopped, err, ports...]`).
+local FOR_OUTER_PORT_OFFSET = 3;
 
 /// Initialized `Theta` header bundle for lowering one `for` generator.
 ///
@@ -36,6 +86,48 @@ struct ForThetaInit {
   span: Span,
 }
 
+/// Open conditional `Gamma` frame recorded while lowering a `for` loop body.
+struct ForGammaFrame {
+  parent: RegionId,
+  pred: ValueId,
+  fwd: [ValueId],
+  false_br: RegionId,
+  true_br: RegionId,
+}
+
+/// Complete closing bundle for `finish_for_theta` and `emit_for_outer_theta_gamma`.
+///
+/// Mirrors the closing fields of `ForLowerState` in `crates/zed-check/src/elab/lower_gen/for_theta.rs`.
+struct ForThetaCloseState {
+  parent: RegionId,
+  br_zero: RegionId,
+  br_run: RegionId,
+  enter_pred: ValueId,
+  theta_body: RegionId,
+  cur_reg: RegionId,
+  cur_params: [ValueId],
+  outer_fwd: [ValueId],
+  port_syms: [SymId],
+  next_acc: ValueId,
+  next_stopped: ValueId,
+  next_err: ValueId,
+  scope_mark: ScopeMark,
+  gammas: [ForGammaFrame],
+  has_inherited_acc: bool,
+  has_mut_wave: bool,
+  is_empty_body: bool,
+  any_guard_fallible: bool,
+  iter_src_fact: EdgeFact,
+  out_fact: EdgeFact,
+  span: Span,
+}
+
+/// Splits a `for` body expression [body] into leading `while` guards, pre/post items, `until` guards, and
+/// tail expression.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/for_theta.rs::split_for_body`.
+split_for_body(ast: AstArena, body: ExprId) -> SplitForBody = split_for_body_impl(ast, body);
+
 /// Initializes a `Theta` body region and element projection for a `for` loop iterating over [iter_val].
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen/for_theta.rs::init_for_lower_state`.
@@ -49,21 +141,28 @@ init_for_lower_state(
 ) -> (ZirLowerer, ForThetaInit) {
   parent = ctx.cur_region;
   int_f = for_rank_fact();
-  len_op = if for_iter_is_range(kind) then #rangeLen else #arrayLen;
-  get_op = if for_iter_is_range(kind) then #rangeGet else #arrayGet;
-  (c1, len_v) = zir_emit_prim(ctx, parent, len_op, [iter_val], int_f, span);
+  (c0, src_val, len_op, get_op) = match kind {
+    #intRange -> (ctx, iter_val, #rangeLen, #rangeGet),
+    #map -> {
+      (cm, ks) = zir_emit_prim(ctx, parent, #mapKeys, [iter_val], edge_fact_unknown(), span);
+      (cm, ks, #arrayLen, #arrayGet)
+    },
+    #set -> (ctx, iter_val, #arrayLen, #arrayGet),
+    #array -> (ctx, iter_val, #arrayLen, #arrayGet),
+  };
+  (c1, len_v) = zir_emit_prim(c0, parent, len_op, [src_val], int_f, span);
   (c2, zero_v) = zir_emit_const(c1, parent, #int(0), int_f, span);
   (c3, init_out) = zir_emit_prim(c2, parent, #arrayMake, [], out_fact, span);
   specs = [param_spec_new(int_f), param_spec_new(out_fact)];
   (c4, body_rid, pvals) = zir_create_region(c3, #thetaBody, specs);
   rank_p = get_int_or(pvals, 0, 0);
   acc_p = get_int_or(pvals, 1, 0);
-  (c5, elem_v) = zir_emit_prim(c4, body_rid, get_op, [iter_val, rank_p], edge_fact_unknown(), span);
+  (c5, elem_v) = zir_emit_prim(c4, body_rid, get_op, [src_val, rank_p], edge_fact_unknown(), span);
   init = ForThetaInit(
     for_expr:,
     parent:,
     body_rid:,
-    iter_val:,
+    iter_val: src_val,
     len_val: len_v,
     zero_val: zero_v,
     init_out:,
@@ -75,3 +174,206 @@ init_for_lower_state(
   );
   (c5, init)
 }
+
+/// Emits `idx + 1 < len` inside [reg] for `for`-comprehension `Theta` continuation checks.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/for_theta.rs::emit_for_step_lt`.
+emit_for_step_lt(ctx: ZirLowerer, reg: RegionId, idx: ValueId, len: ValueId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  int_f = for_rank_fact();
+  (c1, one) = zir_emit_const(ctx, reg, #int(1), int_f, span);
+  (c2, next_i) = zir_emit_prim(c1, reg, #add, [idx, one], int_f, span);
+  zir_emit_prim(c2, reg, #lt, [next_i, len], edge_fact_typed(#bool), span)
+}
+
+/// Closes a `for` `Theta` body region, unwinds all open `Gamma` frames, rolls back scope, and emits the outer
+/// `Theta` and zero-trip `Gamma`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/for_theta.rs::finish_for_theta`.
+finish_for_theta(ctx: ZirLowerer, st: ForThetaCloseState, cont: ValueId, vals: [ValueId]) -> (
+  ZirLowerer,
+  [ValueId],
+) {
+  int_f = for_rank_fact();
+  (c1, one) = zir_emit_const(ctx, st.cur_reg, #int(1), int_f, st.span);
+  (c2, next_i) = zir_emit_prim(c1, st.cur_reg, #add, [get_int_or(st.cur_params, 0, 0), one], int_f, st.span);
+  cur_res0 = [
+    cont,
+    next_i,
+    get_int_or(st.cur_params, 1, 0),
+    get_int_or(st.cur_params, FOR_THETA_SRC_SLOT, 0),
+    st.next_acc,
+    st.next_stopped,
+    st.next_err,
+  ];
+  cur_res = collect_region_ports(c2, st.cur_reg, st.port_syms, cur_res0);
+  c3 = zir_set_region_results(c2, st.cur_reg, cur_res);
+  acc_f = for_acc_fact(st.has_mut_wave, st.is_empty_body, st.out_fact);
+  carried = for_carried_facts(st.iter_src_fact, acc_f, st.port_syms);
+  res_facts = prepend_bool_fact(carried);
+  c4 = unwind_for_gammas(c3, st.gammas, res_facts, st.span);
+  c5 = zir_rollback_scope(c4, st.scope_mark);
+  emit_for_outer_theta_gamma(c5, st, acc_f, carried, vals)
+}
+
+/// Emits the `Theta` inside `br_run` and the outer zero-trip `Gamma` in `st.parent`.
+local emit_for_outer_theta_gamma(
+  ctx: ZirLowerer,
+  st: ForThetaCloseState,
+  acc_f: EdgeFact,
+  carried_facts: [EdgeFact],
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId]) {
+  br_run_params = match ctx.builder.module.regions[st.br_run] { #outOfBounds -> [], r -> r.params };
+  (c1, touts) = zir_emit_theta(ctx, st.br_run, st.theta_body, br_run_params, carried_facts, st.span);
+  run_res0 = [
+    get_int_or(touts, FOR_THETA_ACC_SLOT, 0),
+    get_int_or(touts, FOR_THETA_STOPPED_SLOT, 0),
+    get_int_or(touts, FOR_THETA_ERR_SLOT, 0),
+  ];
+  run_res = append_vals_from(run_res0, touts, FOR_THETA_PORT_OFFSET);
+  c2 = zir_set_region_results(c1, st.br_run, run_res);
+  c3 = c2 with { cur_region = st.parent };
+  outer_facts = with_port_facts([acc_f, edge_fact_typed(#bool), edge_fact_unknown()], st.port_syms);
+  (c4, outs) = emit_multi_gamma_for(
+    c3,
+    st.parent,
+    st.enter_pred,
+    st.outer_fwd,
+    [st.br_zero, st.br_run],
+    outer_facts,
+    st.span,
+  );
+  c5 = store_for_ports(c4, st.parent, st.port_syms, outs, FOR_OUTER_PORT_OFFSET);
+  (c6, out_v) = finalize_for_outer_val(c5, st, acc_f, outs);
+  (c6, vals.push(out_v))
+}
+
+/// Finalizes the outer `for` expression value (tuple for inherited accumulator, fallible guard `Gamma`, or
+/// direct `outs[0]`).
+local finalize_for_outer_val(ctx: ZirLowerer, st: ForThetaCloseState, acc_f: EdgeFact, outs: [ValueId]) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  o0 = get_int_or(outs, 0, 0);
+  o1 = get_int_or(outs, 1, 0);
+  o2 = get_int_or(outs, FOR_OUTER_ERR_SLOT, 0);
+  if st.has_inherited_acc {
+    tup_f = edge_fact_typed(#tuple([acc_f.ty, #bool, #unknown]));
+    zir_emit_prim(ctx, st.parent, #tupleMake, [o0, o1, o2], tup_f, st.span)
+  } else if st.any_guard_fallible {
+    (c1, is_err) = zir_emit_prim(ctx, st.parent, #isAnyAtom, [o2], edge_fact_typed(#bool), st.span);
+    (c2, br_ok, _) = zir_create_region(c1, #gammaBranch, []);
+    c3 = zir_set_region_results(c2, br_ok, [o0]);
+    (c4, br_err, _) = zir_create_region(c3, #gammaBranch, []);
+    c5 = zir_set_region_results(c4, br_err, [o2]);
+    zir_emit_gamma(c5, st.parent, is_err, [], [br_ok, br_err], st.out_fact, st.span)
+  } else { (ctx, o0) }
+}
+
+/// Conditionally appends a broken-step post-`Theta` frame record at `steps - 1` guarded by [broke].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/for_theta.rs::maybe_append_broken_post_theta_frame`.
+maybe_append_broken_post_theta_frame_for(
+  ctx: ZirLowerer,
+  eval_reg: RegionId,
+  track_frames: bool,
+  has_barriers: bool,
+  frame_bound: int,
+  steps: ValueId,
+  frames_map: ValueId,
+  broke: ValueId,
+  bare_val: ValueId,
+  bare_fact: EdgeFact,
+  frames_state_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = maybe_append_broken_post_theta_frame_guarded(
+  ctx,
+  eval_reg,
+  track_frames,
+  has_barriers,
+  frame_bound,
+  steps,
+  frames_map,
+  broke,
+  bare_val,
+  bare_fact,
+  frames_state_fact,
+  span,
+);
+
+/// Pops and closes all open [ForGammaFrame]s in LIFO order.
+local unwind_for_gammas(
+  ctx: ZirLowerer,
+  gammas: [ForGammaFrame],
+  res_facts: [EdgeFact],
+  span: Span,
+) -> ZirLowerer {
+  def_fr = ForGammaFrame(parent: 0, pred: 0, fwd: [], false_br: 0, true_br: 0);
+  empty_g: [ForGammaFrame] = [];
+  loop {
+    initial .c = ctx;
+    initial .gs = gammas;
+    while gs.len > 0;
+    (rest, fr) = gs.pop() else #empty -> (empty_g, def_fr);
+    brs = [fr.false_br, fr.true_br];
+    (c1, outs) = emit_multi_gamma_for(c, fr.parent, fr.pred, fr.fwd, brs, res_facts, span);
+    c' = zir_set_region_results(c1, fr.parent, outs);
+    gs' = rest;
+  }.c
+}
+
+/// Emits a multi-output `Gamma` node on [ctx].
+local emit_multi_gamma_for(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  pred: ValueId,
+  fwd: [ValueId],
+  branches: [RegionId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ZirLowerer, [ValueId]) = match builder_emit_gamma(
+  ctx.builder,
+  reg,
+  pred,
+  fwd,
+  branches,
+  out_facts,
+  span,
+) {
+  #err(ze) -> (ctx with { err = #zir(ze) }, []),
+  (b1, _, outs) -> (ctx with { builder = b1 }, outs),
+};
+
+/// Stores output port tokens starting at [off] into `ctx.port_states` for [reg].
+local store_for_ports(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  ports: [SymId],
+  outs: [ValueId],
+  off: int,
+) -> ZirLowerer {
+  ps = loop i {
+    initial .m = ctx.port_states;
+    while i < ports.len;
+    p = ports[i] else #outOfBounds -> SymId(raw: 0);
+    m' = match outs[off + i] { #outOfBounds -> m, v -> m.set((reg, p.raw), v) };
+  }.m;
+  ctx with { port_states = ps }
+}
+
+/// Prepends `bool` continuation `EdgeFact` to [carried].
+local prepend_bool_fact(carried: [EdgeFact]) -> [EdgeFact] = loop i {
+  initial .out = [edge_fact_typed(#bool)];
+  while i < carried.len;
+  out' = match carried[i] { #outOfBounds -> out, f -> out.push(f) };
+}.out;
+
+/// Appends elements of [src] starting at [start] onto [dst].
+local append_vals_from(dst: [ValueId], src: [ValueId], start: int) -> [ValueId] = loop i {
+  initial .out = dst;
+  while start + i < src.len;
+  out' = out.push(get_int_or(src, start + i, 0));
+}.out;

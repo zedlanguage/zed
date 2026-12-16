@@ -1,14 +1,32 @@
-//! ZIR lowering for functional `.patch` overlays on first-class function morphisms (`fn.patch(delta)`).
+//! ZIR lowering for dynamic `Array.patch` and `Fn.patch` (`f.patch(delta)`), producing closed `#lambda`
+//! wrappers for function overrides and `#collPatch` / fueled `Theta` lowering for arrays (`R6-05`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_expr_coll/patch_fn.rs
 
 import span.types.{Span};
 
-import zir.builder.{param_spec_new};
+import syntax.ast.ids.{ExprId};
 
-import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+import zir.attached_plans.{coll_patch_flag_check_oob, coll_patch_flag_may_update, coll_patch_flag_ranked};
 
-import zir.ir_ids.{ValueId};
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_coll.patch.{
+  PATCH_FLAGS_EMPTY,
+  PatchAtoms,
+  delta_expr_may_update,
+  emit_coll_patch_node,
+  emit_counted_theta,
+  patch_atoms_lookup,
+  patch_bool_fact,
+  patch_int_fact,
+};
+
+import check.elab.lower_expr_coll.patch_fuel.{emit_array_patch_fueled};
 
 import check.elab.lower_expr_step.{
   ZirLowerer,
@@ -22,40 +40,157 @@ import check.elab.lower_expr_step.{
 
 import check.s4_core.util.{get_int_or};
 
-/// Lowers `base_fn.patch(delta_map)` into a closure checking `delta_map.contains(k)` before falling back to
-/// `base_fn(k)`.
+/// Number of explicit argument parameters on a patched function wrapper `(x)`.
+FN_PATCH_PARAM_COUNT = 1;
+
+/// Number of return values on a patched function wrapper.
+FN_PATCH_RESULT_COUNT = 1;
+
+/// Computes the `#collPatch` mode bitmask for a rank-level `Array.patch` operation.
+array_patch_flags(ranked: bool, check_oob: bool, may_update: bool) -> int {
+  f0 = if ranked then coll_patch_flag_ranked() else PATCH_FLAGS_EMPTY;
+  f1 = if check_oob then bitOr(f0, coll_patch_flag_check_oob()) else f0;
+  if may_update then bitOr(f1, coll_patch_flag_may_update()) else f1
+}
+
+/// Emits ZIR for dynamic rank-level array `xs.patch(delta)` with optional `#outOfBounds` check and `@fuel`
+/// `Theta` dispatch.
 ///
-/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch_fn.rs::emit_zir_fn_patch`.
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch_fn.rs::emit_array_patch`.
+emit_array_patch(
+  ctx: ZirLowerer,
+  arr_v: ValueId,
+  delta_v: ValueId,
+  ranked: bool,
+  check_oob: bool,
+  delta_expr: ExprId | #none,
+  in_fuel_fn: bool,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = if in_fuel_fn {
+  emit_array_patch_fueled(ctx, arr_v, delta_v, ranked, check_oob, fact, span)
+} else {
+  flags = array_patch_flags(ranked, check_oob, delta_expr_may_update(ctx, delta_expr));
+  emit_coll_patch_node(ctx, arr_v, delta_v, flags, fact, span)
+};
+
+/// Emits ZIR for dynamic `f.patch(delta)` as a `#lambda` closure capturing `(fn_v, delta_v)` and consulting
+/// [delta_v] on every call (supporting both unranked and ranked `#set` / `#insert` / `#update` edits).
 ///
-/// ## Params
-/// - [ctx]: Active `ZirLowerer`.
-/// - [base_fn]: Base function `ValueId`.
-/// - [delta_map]: Patch overlay map `ValueId`.
-/// - [fact]: Resulting closure `EdgeFact`.
-/// - [span]: Call source span.
-///
-/// ## Returns
-/// Pair `(updated_ctx, overlay_closure_value_id)`.
-emit_zir_fn_patch(ctx: ZirLowerer, base_fn: ValueId, delta_map: ValueId, fact: EdgeFact, span: Span) -> (
+/// Mirrors `crates/zed-check/src/elab/lower_expr_coll/patch_fn.rs::emit_fn_patch`.
+emit_fn_patch(ctx: ZirLowerer, fn_v: ValueId, delta_v: ValueId, ranked: bool, fact: EdgeFact, span: Span) -> (
   ZirLowerer,
   ValueId,
 ) {
-  parent = ctx.cur_region;
+  reg = ctx.cur_region;
+  (c0, atoms) = patch_atoms_lookup(ctx);
   unk = edge_fact_unknown();
-  specs = [param_spec_new(unk), param_spec_new(unk), param_spec_new(unk)];
-  (c1, lam_rid, pvals) = zir_create_region(ctx, #lambda, specs);
-  cap_fn = get_int_or(pvals, 0, 0);
-  cap_delta = get_int_or(pvals, 1, 0);
-  arg_k = get_int_or(pvals, 2, 0);
-  (c2, has_k) = zir_emit_prim(c1, lam_rid, #mapContains, [cap_delta, arg_k], edge_fact_typed(#bool), span);
-  (c3, miss_rid, _) = zir_create_region(c2, #gammaBranch, []);
-  (c4, miss_v) = zir_emit_apply(c3, miss_rid, #indirect, [cap_fn, arg_k], unk, span);
-  c5 = zir_set_region_results(c4, miss_rid, [miss_v]);
-  (c6, hit_rid, _) = zir_create_region(c5, #gammaBranch, []);
-  (c7, edit_v) = zir_emit_prim(c6, hit_rid, #mapGet, [cap_delta, arg_k], unk, span);
-  (c8, hit_v) = zir_emit_prim(c7, hit_rid, #atomPayload, [edit_v], unk, span);
-  c9 = zir_set_region_results(c8, hit_rid, [hit_v]);
-  (c10, res_v) = zir_emit_gamma(c9, lam_rid, has_k, [], [miss_rid, hit_rid], unk, span);
-  c11 = zir_set_region_results(c10, lam_rid, [res_v]);
-  zir_emit_lambda(c11, parent, lam_rid, 1, [base_fn, delta_map], fact, span)
+  specs: [ParamSpec] = [param_spec_new(unk), param_spec_new(unk), param_spec_new(unk)];
+  (c1, lam_rid, params) = zir_create_region(c0, #lambda, specs);
+  x_v = get_int_or(params, 0, 0);
+  cap_fn = get_int_or(params, 1, 0);
+  cap_delta = get_int_or(params, 2, 0);
+  (c2, has_k) = zir_emit_prim(c1, lam_rid, #mapContains, [cap_delta, x_v], patch_bool_fact(), span);
+  (c3, br_miss, _) = zir_create_region(c2, #gammaBranch, []);
+  (c4, miss_val) = zir_emit_apply(c3, br_miss, #indirect, [cap_fn, x_v], unk, span);
+  c5 = zir_set_region_results(c4, br_miss, [miss_val]);
+
+  (c6, br_hit, _) = zir_create_region(c5, #gammaBranch, []);
+  (c7, raw_e) = zir_emit_prim(c6, br_hit, #mapGet, [cap_delta, x_v], unk, span);
+  (c8, hit_val) = if ranked { emit_fn_patch_ranked(c7, br_hit, cap_fn, x_v, raw_e, atoms, span) } else {
+    emit_fn_patch_unranked(c7, br_hit, cap_fn, x_v, raw_e, atoms, span)
+  };
+  c9 = zir_set_region_results(c8, br_hit, [hit_val]);
+
+  (c10, out_v) = zir_emit_gamma(c9, lam_rid, has_k, [], [br_miss, br_hit], unk, span);
+  c11 = zir_set_region_results(c10, lam_rid, [out_v]);
+  zir_emit_lambda(c11, reg, lam_rid, FN_PATCH_PARAM_COUNT, [fn_v, delta_v], fact, span)
 }
+
+/// Emits unranked single-edit dispatch (`#set` / `#insert` vs `#update(g)` over `fn(x)`).
+local emit_fn_patch_unranked(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  cap_fn: ValueId,
+  x_v: ValueId,
+  edit: ValueId,
+  atoms: PatchAtoms,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  bf = patch_bool_fact();
+  unk = edge_fact_unknown();
+  (c0, is_set) = zir_emit_prim(ctx, reg, #atomIs(atoms.set), [edit], bf, span);
+  (c1, is_ins) = zir_emit_prim(c0, reg, #atomIs(atoms.insert), [edit], bf, span);
+  (c2, is_const) = zir_emit_prim(c1, reg, #or, [is_set, is_ins], bf, span);
+  (c3, br_const, _) = zir_create_region(c2, #gammaBranch, []);
+  (c4, cv) = zir_emit_prim(c3, br_const, #atomPayload, [edit], unk, span);
+  c5 = zir_set_region_results(c4, br_const, [cv]);
+
+  (c6, br_upd, _) = zir_create_region(c5, #gammaBranch, []);
+  (c7, base_val) = zir_emit_apply(c6, br_upd, #indirect, [cap_fn, x_v], unk, span);
+  (c8, g_v) = zir_emit_prim(c7, br_upd, #atomPayload, [edit], unk, span);
+  (c9, uv) = zir_emit_apply(c8, br_upd, #indirect, [g_v, base_val], unk, span);
+  c10 = zir_set_region_results(c9, br_upd, [uv]);
+  zir_emit_gamma(c10, reg, is_const, [], [br_upd, br_const], unk, span)
+}
+
+/// Emits ranked multi-edit fold over `#mapValues(raw_e)` starting from `fn(x)`.
+local emit_fn_patch_ranked(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  cap_fn: ValueId,
+  x_v: ValueId,
+  raw_e: ValueId,
+  atoms: PatchAtoms,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  unk = edge_fact_unknown();
+  (c0, edits) = zir_emit_prim(ctx, reg, #mapValues, [raw_e], unk, span);
+  (c1, n_ed) = zir_emit_prim(c0, reg, #arrayLen, [edits], patch_int_fact(), span);
+  (c2, init) = zir_emit_apply(c1, reg, #indirect, [cap_fn, x_v], unk, span);
+  emit_counted_theta(
+    c2,
+    reg,
+    n_ed,
+    init,
+    unk,
+    span,
+    (c, th, eidx, acc) -> {
+      (ca, ed) = zir_emit_prim(c, th, #arrayGet, [edits, eidx], unk, span);
+      emit_apply_fn_edit(ca, th, acc, ed, atoms, span)
+    },
+  )
+}
+
+/// Applies one ranked function override edit (`#set` / `#insert` vs `#update(g)`) to [acc].
+local emit_apply_fn_edit(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  acc: ValueId,
+  edit: ValueId,
+  atoms: PatchAtoms,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  bf = patch_bool_fact();
+  unk = edge_fact_unknown();
+  (c0, is_set) = zir_emit_prim(ctx, reg, #atomIs(atoms.set), [edit], bf, span);
+  (c1, is_ins) = zir_emit_prim(c0, reg, #atomIs(atoms.insert), [edit], bf, span);
+  (c2, is_const) = zir_emit_prim(c1, reg, #or, [is_set, is_ins], bf, span);
+  (c3, br_const, _) = zir_create_region(c2, #gammaBranch, []);
+  (c4, cv) = zir_emit_prim(c3, br_const, #atomPayload, [edit], unk, span);
+  c5 = zir_set_region_results(c4, br_const, [cv]);
+
+  (c6, br_upd, _) = zir_create_region(c5, #gammaBranch, []);
+  (c7, g_v) = zir_emit_prim(c6, br_upd, #atomPayload, [edit], unk, span);
+  (c8, uv) = zir_emit_apply(c7, br_upd, #indirect, [g_v, acc], unk, span);
+  c9 = zir_set_region_results(c8, br_upd, [uv]);
+  zir_emit_gamma(c9, reg, is_const, [], [br_upd, br_const], unk, span)
+}
+
+/// Emits ZIR for `Fn.patch(f, delta)` using the unranked `#lambda` override closure.
+///
+/// Preserves the legacy 5-argument entry point used by `lower_expr_coll`.
+emit_zir_fn_patch(ctx: ZirLowerer, fn_v: ValueId, delta_v: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = emit_fn_patch(ctx, fn_v, delta_v, false, fact, span);

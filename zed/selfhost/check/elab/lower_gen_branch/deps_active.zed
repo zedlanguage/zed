@@ -1,0 +1,152 @@
+//! Post-order memoized activity analysis backing `lower_gen_branch/deps.zed`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_branch/deps.rs (activity pass)
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import check.elab.block_elab.destruct.{stmt_bind_parts, stmt_expr_part};
+
+import check.s4_core.util.{get_int_or};
+
+/// Sentinel invalid AST handle used for safe out-of-bounds array fallbacks.
+local INVALID_ID = -1;
+
+/// Query descriptor parameterizing activity and backward dependency analysis without a cyclic import.
+struct DepQuery { is_break_mode: bool, target_level: int | #none, primed_syms: Set(int) }
+
+/// Returns `true` when [sid] matches the active break level filter in [query].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_branch/deps.rs::matches_break_stmt`.
+matches_break_level(query: DepQuery, break_levels: Map(StmtId, int), sid: StmtId) -> bool {
+  if !query.is_break_mode { false } else {
+    match query.target_level {
+      #none -> true,
+      want -> match break_levels.get(sid) { #notFound -> false, lvl -> lvl == want },
+    }
+  }
+}
+
+/// Extracts the RHS/body expression of a `#bind` or `#expr` statement.
+stmt_sub_expr(ast: AstArena, sid: StmtId) -> ExprId | #none = match stmt_bind_parts(ast, sid) {
+  #none -> stmt_expr_part(ast, sid),
+  (_, val) -> val,
+};
+
+/// Returns `true` iff any target in [targets] writes a primed symbol in [query].
+targets_write_primed(query: DepQuery, targets: [BindTarget]) -> bool = if query.is_break_mode { false } else {
+  loop i {
+    initial .hit = false;
+    while i < targets.len && !hit;
+    hit' = match targets[i] else #outOfBounds -> #wild {
+      #name(s) -> query.primed_syms.contains(s.raw),
+      #wild -> false,
+    };
+  }.hit
+};
+
+/// Memoizes activity of [root] and all reachable children inside [active], returning `(active', is_active)`.
+///
+/// Mirrors `TreeDepCache::is_active`.
+compute_active_map(
+  active: Map(ExprId, bool),
+  ast: AstArena,
+  query: DepQuery,
+  break_levels: Map(StmtId, int),
+  root: ExprId,
+) -> (Map(ExprId, bool), bool) = match active.get(root) {
+  #notFound -> {
+    empty_st: [(ExprId, bool)] = [];
+    st = loop {
+      initial .act = active;
+      initial stack: [(ExprId, bool)] = [(root, false)];
+      while stack.len > 0;
+      (rest, top) = stack.pop() else #empty -> (empty_st, (INVALID_ID, true));
+      (eid, done) = top;
+      seen = match act.get(eid) { #notFound -> false, _ -> true };
+      if seen {
+        stack' = rest;
+      } else if !done {
+        stack' = push_active_children(ast, eid, rest.push((eid, true)), act);
+      } else {
+        act' = act.set(eid, compute_node_active(ast, query, break_levels, eid, act));
+        stack' = rest;
+      };
+    };
+    (st.act, st.act.get(root) else #notFound -> false)
+  },
+  cached -> (active, cached),
+};
+
+/// Pushes unvisited child expressions of [eid] onto post-order DFS [stack].
+local push_active_children(ast: AstArena, eid: ExprId, stack: [(ExprId, bool)], memo: Map(ExprId, bool)) -> [(
+  ExprId,
+  bool,
+)] = match arena_expr(ast, eid) {
+  #block(b) -> {
+    s0 = match b.tail { #none -> stack, t -> push_unseen_kid(t, stack, memo) };
+    loop i {
+      initial .st = s0;
+      while i < b.stmts.len;
+      sid = get_int_or(b.stmts, i, INVALID_ID);
+      st' = match stmt_sub_expr(ast, sid) { #none -> st, e -> push_unseen_kid(e, st, memo) };
+    }.st
+  },
+  #if(ie) -> {
+    s0 = match ie.else_branch { #none -> stack, eb -> push_unseen_kid(eb, stack, memo) };
+    push_unseen_kid(ie.then_branch, s0, memo)
+  },
+  #match(me) -> loop i {
+    initial .st = stack;
+    while i < me.arms.len;
+    st' = match me.arms[i] { #outOfBounds -> st, arm -> push_unseen_kid(arm.body, st, memo) };
+  }.st,
+  #annotated(an) -> push_unseen_kid(an.expr, stack, memo),
+  _ -> stack,
+};
+
+/// Pushes `(kid, false)` onto [stack] when [kid] is not yet in [memo].
+local push_unseen_kid(kid: ExprId, stack: [(ExprId, bool)], memo: Map(ExprId, bool)) -> [(ExprId, bool)] {
+  match memo.get(kid) { #notFound -> stack.push((kid, false)), _ -> stack }
+}
+
+/// Computes post-order activity of [eid] from already-memoized children in [memo].
+local compute_node_active(
+  ast: AstArena,
+  query: DepQuery,
+  break_levels: Map(StmtId, int),
+  eid: ExprId,
+  memo: Map(ExprId, bool),
+) -> bool = match arena_expr(ast, eid) {
+  #block(b) -> {
+    any_stmt = loop i {
+      initial .hit = false;
+      while i < b.stmts.len && !hit;
+      sid = get_int_or(b.stmts, i, INVALID_ID);
+      hit' = if arena_stmt(ast, sid) is #break { matches_break_level(query, break_levels, sid) } else {
+        match stmt_bind_parts(ast, sid) {
+          #none -> match stmt_expr_part(ast, sid) {
+            #none -> false,
+            e -> memo.get(e) else #notFound -> false,
+          },
+          (targets, val) -> targets_write_primed(query, targets) || (memo.get(val) else #notFound -> false),
+        }
+      };
+    }.hit;
+    tail_hit = match b.tail { #none -> false, t -> memo.get(t) else #notFound -> false };
+    any_stmt || tail_hit
+  },
+  #if(ie) -> (memo.get(ie.then_branch) else #notFound -> false)
+    || match ie.else_branch { #none -> false, eb -> memo.get(eb) else #notFound -> false },
+  #match(me) -> loop i {
+    initial .hit = false;
+    while i < me.arms.len && !hit;
+    hit' = match me.arms[i] { #outOfBounds -> false, arm -> memo.get(arm.body) else #notFound -> false };
+  }.hit,
+  #annotated(an) -> memo.get(an.expr) else #notFound -> false,
+  #mutMethodCall(_) -> !query.is_break_mode,
+  _ -> false,
+};

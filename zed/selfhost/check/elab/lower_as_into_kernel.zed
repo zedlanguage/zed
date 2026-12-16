@@ -1,8 +1,11 @@
-//! Kernel-term builder for calculus-register `as ... into ...` clauses (`R3-02a`).
+//! `zed-kernel` reference term lowering for calculus-register `as`/`into` remap clauses (`Term::Reindex` +
+//! optional multi-level nested `Term::Fold`, `R3-02a`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_as_into_kernel.rs
 
-import intern.interner.{StringInterner, interner_intern};
+import intern.interner.{StringInterner, SymId, interner_intern};
+
+import kernel.value_types.{ValId};
 
 import kernel.term.{FoldOp, ReindexWitness, TermArena, term_alloc_spanned};
 
@@ -10,40 +13,268 @@ import kernel.term_prim.{Prim};
 
 import kernel.value_types.{TermId};
 
+import span.types.{Span};
+
 import check.s4_core.plan_types.{CheckedAsInto};
 
-/// Translates a checked `as ... into ...` clause [checked] into a runnable kernel `TermId` inside [ta].
+/// Minimum depth for single-level fold reductions.
+FOLD_MIN_DEPTH = 1;
+
+/// Translates a checked `as ... into ...` clause [checked] into a runnable kernel `TermId` inside [ta],
+/// including multi-key parameter extractors, keypath construction, optional multi-level nested `Term::Fold`,
+/// and preamble `Let` bindings.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_as_into_kernel.rs::build_as_into_kernel_term`.
-///
-/// ## Params
-/// - [ta]: Active kernel `TermArena`.
-/// - [interner]: Symbol interner.
-/// - [checked]: Checked `CheckedAsInto` clause.
-///
-/// ## Returns
-/// Triple `(updated_ta, updated_interner, root_term_id)`.
 build_as_into_kernel_term(ta: TermArena, interner: StringInterner, checked: CheckedAsInto) -> (
   TermArena,
   StringInterner,
   TermId,
 ) {
-  (it1, src_sym) = interner_intern(interner, checked.source_var);
-  kname = if checked.key_binders.len > 0 { checked.key_binders[0] else #outOfBounds -> "k" } else { "k" };
-  (it2, k_sym) = interner_intern(it1, kname);
-  (it3, v_sym) = interner_intern(it2, checked.val_binder);
-  sp = checked.span;
-  (ta1, src_t) = term_alloc_spanned(ta, #var(src_sym), sp);
-  (ta2, k_t) = term_alloc_spanned(ta1, #var(k_sym), sp);
-  (ta3, v_t) = term_alloc_spanned(ta2, #var(v_sym), sp);
-  wit: ReindexWitness = match checked.move_kind { #widen -> #residue, _ -> #identity };
-  (ta4, reindexed) = term_alloc_spanned(ta3, #reindex(src_t, k_sym, v_sym, k_t, v_t, wit), sp);
-  if checked.has_reduction {
-    fop: FoldOp = #prim(reduce_op_to_kprim(checked.reduce_op));
-    (ta5, folded) = term_alloc_spanned(ta4, #fold(reindexed, fop, #none, 0, #default), sp);
-    (ta5, it3, folded)
-  } else { (ta4, it3, reindexed) }
+  reduced_prim: Prim | #none = if checked.has_reduction { reduce_op_to_kprim(checked.reduce_op) } else {
+    #none
+  };
+  (ta1, it1, body, _) = build_as_into_kernel_term_full(
+    ta,
+    interner,
+    checked,
+    reduced_prim,
+    false,
+    #none,
+    #none,
+    [],
+  );
+  (ta1, it1, body)
 }
+
+/// Full kernel term builder supporting helper function calls (`key_fn_sym`, `val_fn_sym`), flat-tuple input
+/// keys, reduced keypaths, multi-level nested `Term::Fold`, and preamble bindings.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_as_into_kernel.rs::build_reindex_and_fold_body`.
+build_as_into_kernel_term_full(
+  ta: TermArena,
+  interner: StringInterner,
+  checked: CheckedAsInto,
+  reduced_prim: Prim | #none,
+  input_is_flat_tuple: bool,
+  key_fn_sym: SymId | #none,
+  val_fn_sym: SymId | #none,
+  preamble: [(SymId, TermId)],
+) -> (TermArena, StringInterner, TermId, SymId) {
+  sp = checked.span;
+  (it1, src_sym) = interner_intern(interner, checked.source_var);
+  (it2, kp_sym) = interner_intern(it1, "__as_into_kp");
+  (it3, val_sym) = interner_intern(it2, "__as_into_val");
+  in_count = if checked.key_binders.len > 0 then checked.key_binders.len else 1;
+  out_count = if checked.levels.len > 0 then checked.levels.len else 1;
+  key_get_prim: Prim = if input_is_flat_tuple then #tupleGet else #pathGet;
+  (ta1, arg_terms) = build_param_extractors(ta, kp_sym, val_sym, in_count, key_get_prim, sp);
+  (ta2, raw_key) = match key_fn_sym {
+    #none -> term_alloc_spanned(ta1, #var(kp_sym), sp),
+    ksym -> apply_helper(ta1, ksym, arg_terms, sp),
+  };
+  (ta3, it4, new_key) = build_output_key_term(
+    ta2,
+    it3,
+    raw_key,
+    kp_sym,
+    key_get_prim,
+    out_count,
+    in_count,
+    reduced_prim is Prim,
+    sp,
+  );
+  (ta4, new_val) = match val_fn_sym {
+    #none -> term_alloc_spanned(ta3, #var(val_sym), sp),
+    vsym -> apply_helper(ta3, vsym, arg_terms, sp),
+  };
+  (it5, wit) = kernel_witness_for(checked, it4);
+  (ta5, src_var) = term_alloc_spanned(ta4, #var(src_sym), sp);
+  (ta6, reindexed) = term_alloc_spanned(ta5, #reindex(src_var, kp_sym, val_sym, new_key, new_val, wit), sp);
+  (ta7, folded) = match reduced_prim {
+    #none -> (ta6, reindexed),
+    prim -> wrap_nested_folds(ta6, reindexed, prim, out_count, in_count, sp),
+  };
+  (ta8, wrapped) = wrap_preamble_lets(ta7, folded, preamble, sp);
+  (ta8, it5, wrapped, src_sym)
+}
+
+/// Builds the output key term (reduced keypath, single key, or multi-level `KeyPath` from tuple).
+local build_output_key_term(
+  ta: TermArena,
+  interner: StringInterner,
+  raw_key: TermId,
+  kp_sym: SymId,
+  key_get_prim: Prim,
+  out_count: int,
+  in_count: int,
+  is_reduced: bool,
+  span: Span,
+) -> (TermArena, StringInterner, TermId) {
+  if is_reduced && out_count < in_count {
+    build_reduced_keypath(ta, raw_key, kp_sym, key_get_prim, out_count, in_count, interner, span)
+  } else if out_count <= 1 { (ta, interner, raw_key) } else {
+    tuple_to_keypath(ta, raw_key, out_count, interner, span)
+  }
+}
+
+/// Wraps [body] in nested `Term::Fold` nodes from innermost dropped depth down to `out_count + 1` (or `1`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_as_into_kernel.rs::wrap_nested_folds`.
+wrap_nested_folds(ta: TermArena, body: TermId, prim: Prim, out_count: int, in_count: int, span: Span) -> (
+  TermArena,
+  TermId,
+) {
+  lo_depth = if out_count < in_count then out_count + 1 else FOLD_MIN_DEPTH;
+  hi_depth = if out_count < in_count then in_count else FOLD_MIN_DEPTH;
+  st = loop {
+    initial .a = ta;
+    initial .cur = body;
+    initial depth = hi_depth;
+    while depth >= lo_depth;
+    fop: FoldOp = #prim(prim);
+    (a1, next) = term_alloc_spanned(a, #fold(cur, fop, #none, depth, #default), span);
+    a' = a1;
+    cur' = next;
+    depth' = depth - 1;
+  };
+  (st.a, st.cur)
+}
+
+/// Wraps [body] in `Term::Let` bindings for [preamble] in reverse order.
+local wrap_preamble_lets(ta: TermArena, body: TermId, preamble: [(SymId, TermId)], span: Span) -> (
+  TermArena,
+  TermId,
+) {
+  st = loop i {
+    initial .a = ta;
+    initial .cur = body;
+    while i < preamble.len;
+    (sym, val_t) = preamble[preamble.len - 1 - i] else #outOfBounds -> (SymId(raw: 0), TermId(raw: 0));
+    (a1, next) = term_alloc_spanned(a, #letBind(sym, val_t, cur), span);
+    a' = a1;
+    cur' = next;
+  };
+  (st.a, st.cur)
+}
+
+/// Builds extractor argument terms for `(k_0, ..., k_{n-1}, val)` from `(kp_sym, val_sym)`.
+local build_param_extractors(
+  ta: TermArena,
+  kp_sym: SymId,
+  val_sym: SymId,
+  in_key_count: int,
+  key_get_prim: Prim,
+  span: Span,
+) -> (TermArena, [TermId]) {
+  (ta1, key_args) = if in_key_count <= 1 {
+    (a1, kv) = term_alloc_spanned(ta, #var(kp_sym), span);
+    (a1, [kv])
+  } else {
+    st = loop idx {
+      initial .a = ta;
+      initial .acc: [TermId] = [];
+      while idx < in_key_count;
+      (a1, elem) = alloc_idx_get(a, key_get_prim, kp_sym, idx, span);
+      a' = a1;
+      acc' = acc.push(elem);
+    };
+    (st.a, st.acc)
+  };
+  (ta2, vv) = term_alloc_spanned(ta1, #var(val_sym), span);
+  (ta2, key_args ++ [vv])
+}
+
+/// Emits `prim(Var(sym), Lit(Int(idx)))`.
+local alloc_idx_get(ta: TermArena, prim: Prim, sym: SymId, idx: int, span: Span) -> (TermArena, TermId) {
+  (ta1, target) = term_alloc_spanned(ta, #var(sym), span);
+  (ta2, i_lit) = term_alloc_spanned(ta1, #lit(ValId(raw: idx)), span);
+  term_alloc_spanned(ta2, #prim(prim, [target, i_lit]), span)
+}
+
+/// Emits `App(Var(fn_sym), args)`.
+local apply_helper(ta: TermArena, fn_sym: SymId, args: [TermId], span: Span) -> (TermArena, TermId) {
+  (ta1, callee) = term_alloc_spanned(ta, #var(fn_sym), span);
+  term_alloc_spanned(ta1, #app(callee, args), span)
+}
+
+/// Destructures a tuple-valued output key [tup] into a `Term::KeyPath` of [count] components.
+local tuple_to_keypath(ta: TermArena, tup: TermId, count: int, interner: StringInterner, span: Span) -> (
+  TermArena,
+  StringInterner,
+  TermId,
+) {
+  (it1, tmp) = interner_intern(interner, "__as_into_tup");
+  st = loop i {
+    initial .a = ta;
+    initial .elems: [TermId] = [];
+    while i < count;
+    (a1, e) = alloc_idx_get(a, #tupleGet, tmp, i, span);
+    a' = a1;
+    elems' = elems.push(e);
+  };
+  (ta1, kp) = term_alloc_spanned(st.a, #keyPath(st.elems), span);
+  (ta2, let_t) = term_alloc_spanned(ta1, #letBind(tmp, tup, kp), span);
+  (ta2, it1, let_t)
+}
+
+/// Appends dropped input key levels `out_count..in_count` onto the reduced output keypath before folding.
+local build_reduced_keypath(
+  ta: TermArena,
+  out_key: TermId,
+  kp_sym: SymId,
+  key_get_prim: Prim,
+  out_count: int,
+  in_count: int,
+  interner: StringInterner,
+  span: Span,
+) -> (TermArena, StringInterner, TermId) {
+  drop_st = loop idx {
+    initial .a = ta;
+    initial .dropped: [TermId] = [];
+    initial cur = out_count;
+    while cur < in_count;
+    (a1, d) = alloc_idx_get(a, key_get_prim, kp_sym, cur, span);
+    a' = a1;
+    dropped' = dropped.push(d);
+    cur' = cur + 1;
+  };
+  if out_count <= 1 {
+    parts = [out_key] ++ drop_st.dropped;
+    (ta1, kp) = term_alloc_spanned(drop_st.a, #keyPath(parts), span);
+    (ta1, interner, kp)
+  } else {
+    (it1, tmp) = interner_intern(interner, "__as_into_red_tup");
+    out_st = loop i {
+      initial .a = drop_st.a;
+      initial .parts: [TermId] = [];
+      while i < out_count;
+      (a1, e) = alloc_idx_get(a, #tupleGet, tmp, i, span);
+      a' = a1;
+      parts' = parts.push(e);
+    };
+    (ta1, kp) = term_alloc_spanned(out_st.a, #keyPath(out_st.parts ++ drop_st.dropped), span);
+    (ta2, let_t) = term_alloc_spanned(ta1, #letBind(tmp, out_key, kp), span);
+    (ta2, it1, let_t)
+  }
+}
+
+/// Maps [checked]'s witness metadata to its exact kernel `ReindexWitness`.
+local kernel_witness_for(checked: CheckedAsInto, interner: StringInterner) -> (
+  StringInterner,
+  ReindexWitness,
+) = match checked.cert.witness.entry {
+  #identity -> if checked.key_binders.len <= 1 && checked.levels.len <= 1 { (interner, #identity) } else {
+    (interner, #residue)
+  },
+  #wideningResidue -> (interner, #residue),
+  _ -> match checked.move_kind {
+    #widen -> (interner, #residue),
+    _ -> {
+      (it1, sym) = interner_intern(interner, "catalog");
+      (it1, #catalog(sym))
+    },
+  },
+};
 
 /// Maps an `as`/`into` reducer spelling to its kernel `Prim`.
 local reduce_op_to_kprim(op: Utf8String) -> Prim = match op {
@@ -51,5 +282,7 @@ local reduce_op_to_kprim(op: Utf8String) -> Prim = match op {
   "*" -> #mul,
   "-" -> #sub,
   "++" -> #concat,
+  "&&" -> #and,
+  "||" -> #or,
   _ -> #add,
 };

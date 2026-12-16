@@ -1,36 +1,95 @@
-//! Generation `Theta` loop body state machine
-//! (`Init -> PreWhile -> Checkpoint -> StepLocal -> Primed -> Until -> Finish`).
+//! Iterative checkpoint-phase, conditional/match break tree, topological step-local, primed-update, and lazy
+//! `until`/`while` continuation state machine backing generation `Theta` lowering.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_gen_body.rs
+
+import intern.interner.{SymId};
 
 import span.types.{Span};
 
 import syntax.ast.ids.{ExprId};
 
-import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
 
 import zir.ir_ids.{RegionId, ValueId};
 
-import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
+import check.elab.block_elab.zloop.{LoopBodyMode};
 
-import check.elab.lower_gen_parse.{ParsedLoopBody};
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const};
+
+import check.elab.lower_gen_body_helpers.{
+  bind_local_slot_val,
+  break_level_map,
+  build_step_local_idx_map,
+  collect_breaks_at_level,
+  collect_remaining_step_local_slots,
+  conjoin_guard_bool,
+  disjoin_break_flags,
+  emit_until_neg_and,
+  open_simple_barrier_regions,
+  primed_update_target_expr,
+  reverse_ints,
+};
+
+import check.elab.lower_gen_branch.{
+  GenTreeState,
+  gen_tree_state_new_break,
+  resume_gen_tree_stmt,
+  resume_gen_tree_val,
+  start_gen_tree,
+};
+
+import check.elab.lower_gen_branch.helpers.{TreeStep};
+
+import check.elab.lower_gen_loop_ops.{record_evaluated_init_val};
+
+import check.elab.lower_gen_parse.{BreakEntry, ParsedLoopBody};
+
+import check.elab.lower_gen_plan.{topo_sort_step_local_slots};
+
+import check.elab.lower_gen_tree.{commit_primed_val, find_gen_var_slot};
 
 import check.s4_core.plan_types.{GenLoopPlan};
+
+import check.s4_core.util.{get_int_or, set_bool_at};
+
+import check.s4_core.zir_step_types.{ScopeMark};
+
+/// Sentinel invalid AST or slot handle.
+local INVALID_ID = -1;
+
+/// First checkpoint level index (`1`-based).
+local FIRST_CHECKPOINT_LEVEL = 1;
 
 /// Active phase of iterative generation `Theta` body construction.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen_body.rs::LoopStage`.
-type LoopStage = #initEval | #preWhile | #checkpoint(int) | #postLocal | #primedUpdate | #untilGuard | #done;
+type LoopStage = #initEval
+  | #preWhile
+  | #checkpoint(int)
+  | #nextItem
+  | #afterLocalItem(int)
+  | #afterPrimedDirect(int, int)
+  | #evalBreakVal(int)
+  | #evalBreakStmt(int)
+  | #postLocal
+  | #primedUpdate
+  | #untilGuard
+  | #afterBareExpr
+  | #done;
 
 /// Guard-conjunction accumulator for chained `while` / `until` guards.
-///
-/// Mirrors `GuardChainState`.
 struct GuardChainState { next_idx: int, acc_bool: ValueId | #none }
 
 /// Open break-checkpoint barrier `Gamma` frame (`U_k \ U_{k-1}`).
-///
-/// Mirrors `BarrierGammaFrame`.
-struct BarrierGammaFrame { level: int, owner: RegionId, broke_pred: ValueId, pass_rid: RegionId }
+struct BarrierGammaFrame {
+  level: int,
+  owner: RegionId,
+  broke_pred: ValueId,
+  pass_rid: RegionId,
+  fwd: [ValueId],
+  brk_rid: RegionId,
+}
 
 /// Complete state threaded across iterative lowering of one generation `loop`.
 ///
@@ -50,11 +109,32 @@ struct LoopLowerState {
   barriers: [BarrierGammaFrame],
   continue_flag: ValueId,
   span: Span,
+  cur_reg: RegionId,
+  init_idx: int,
+  unkeyed_inits: Map(int, ValueId),
+  neg_inits: Map((int, int), ValueId),
+  computed_locals: [bool],
+  computed_primed: [bool],
+  pending_local_slots: [int],
+  pending_primed_idxs: [int],
+  in_level: int | #none,
+  level_break_idx: int,
+  level_break_vals: [ValueId],
+  active_tree: GenTreeState | #none,
+  until_idx: int,
+  step_bare_val: ValueId | #none,
+  body_mode: LoopBodyMode,
+  track_frames: bool,
+  frame_bound: int | #none,
+  frames_map: ValueId,
+  hist_state: ValueId,
+  ring_offsets: [int | #none],
+  ring_depths: [int],
+  port_syms: [SymId],
+  scope_mark: ScopeMark,
 }
 
 /// Action returned by `advance_loop_theta` driving the enclosing worklist.
-///
-/// Mirrors `LoopAdvance`.
 type LoopAdvance = #evalExpr(ExprId) | #finished(ValueId);
 
 /// Initializes a [LoopLowerState] entering `#initEval`.
@@ -69,61 +149,352 @@ loop_lower_state_new(
   gv_facts: [EdgeFact],
   continue_flag: ValueId,
   span: Span,
-) -> LoopLowerState = LoopLowerState(
-  loop_expr:,
-  parent:,
-  body_rid:,
-  stage: #initEval,
-  plan:,
-  parsed:,
-  step_val:,
-  gv_vals:,
-  primed_vals: gv_vals,
-  gv_facts:,
-  guards: GuardChainState(next_idx: 0, acc_bool: #none),
-  barriers: [],
-  continue_flag:,
-  span:,
-);
+) -> LoopLowerState {
+  sl_flags = for _i in 0..<plan.step_locals.len { false };
+  gv_flags = for _i in 0..<plan.gen_vars.len { false };
+  mode: LoopBodyMode = match parsed.bare_tail { #none -> #exposedRecord, t -> #bareExpr(t) };
+  LoopLowerState(
+    loop_expr:,
+    parent:,
+    body_rid:,
+    stage: #initEval,
+    plan:,
+    parsed:,
+    step_val:,
+    gv_vals:,
+    primed_vals: gv_vals,
+    gv_facts:,
+    guards: GuardChainState(next_idx: 0, acc_bool: #none),
+    barriers: [],
+    continue_flag:,
+    span:,
+    cur_reg: body_rid,
+    init_idx: 0,
+    unkeyed_inits: Map(),
+    neg_inits: Map(),
+    computed_locals: sl_flags,
+    computed_primed: gv_flags,
+    pending_local_slots: [],
+    pending_primed_idxs: [],
+    in_level: #none,
+    level_break_idx: 0,
+    level_break_vals: [],
+    active_tree: #none,
+    until_idx: 0,
+    step_bare_val: #none,
+    body_mode: mode,
+    track_frames: false,
+    frame_bound: plan.demanded_bound,
+    frames_map: 0,
+    hist_state: 0,
+    ring_offsets: [],
+    ring_depths: [],
+    port_syms: [],
+    scope_mark: ScopeMark(def_undo_len: 0, sym_undo_len: 0),
+  )
+}
+
+/// Returns the `EdgeFact` for generation variable [sym] in [st], or `edge_fact_unknown()`.
+loop_gen_var_fact_by_name(st: LoopLowerState, sym: SymId) -> EdgeFact {
+  idx = find_gen_var_slot(st.plan, sym);
+  if idx < 0 { edge_fact_unknown() } else {
+    match st.gv_facts[idx] { #outOfBounds -> edge_fact_unknown(), ef -> ef }
+  }
+}
 
 /// Conjoins a newly evaluated `while` guard [guard_val] into `st.guards` inside `ctx.cur_region`.
-conjoin_loop_guard(ctx: ZirLowerer, st: LoopLowerState, guard_val: ValueId) -> (
+conjoin_loop_guard(ctx: ZirLowerer, st: LoopLowerState, guard_val: ValueId) -> (ZirLowerer, LoopLowerState) {
+  (c1, joined) = conjoin_guard_bool(ctx, st.guards.acc_bool, guard_val, st.span);
+  (c1, st with { guards = GuardChainState(next_idx: st.guards.next_idx + 1, acc_bool: joined) })
+}
+
+/// Advances [st] to its next `LoopStage` and returns the next expression to lower or `#finished`.
+advance_loop_theta(ctx: ZirLowerer, st: LoopLowerState) -> (
   ZirLowerer,
   LoopLowerState,
-) = match st.guards.acc_bool {
-  #none -> (ctx, st with { guards = GuardChainState(next_idx: st.guards.next_idx + 1, acc_bool: guard_val) }),
-  prev -> {
-    (c1, joined) = zir_emit_prim(
-      ctx,
-      ctx.cur_region,
-      #and,
-      [prev, guard_val],
-      edge_fact_typed(#bool),
-      st.span,
-    );
-    (c1, st with { guards = GuardChainState(next_idx: st.guards.next_idx + 1, acc_bool: joined) })
+  LoopAdvance,
+) = advance_loop_theta_with_val(ctx, st, #none);
+
+/// Advances [st] through its iterative state machine, incorporating optional lowered expression [val_opt].
+advance_loop_theta_with_val(ctx: ZirLowerer, st: LoopLowerState, val_opt: ValueId | #none) -> (
+  ZirLowerer,
+  LoopLowerState,
+  LoopAdvance,
+) {
+  res = loop {
+    initial .c = ctx;
+    initial .s = st;
+    initial .v = val_opt;
+    initial .out: LoopAdvance | #none = #none;
+    while out is #none;
+    (c1, s1, adv) = step_loop_stage_once(c, s, v);
+    c' = c1;
+    s' = s1;
+    v' = #none;
+    out' = adv;
+  };
+  match res.out { #none -> (res.c, res.s, #finished(res.s.continue_flag)), a -> (res.c, res.s, a) }
+}
+
+/// Executes one transition of [st], returning `#none` to continue the driver loop or a [LoopAdvance].
+local step_loop_stage_once(ctx: ZirLowerer, st: LoopLowerState, val_opt: ValueId | #none) -> (
+  ZirLowerer,
+  LoopLowerState,
+  LoopAdvance | #none,
+) = match st.stage {
+  #initEval -> step_init_eval_stage(ctx, st, val_opt),
+  #preWhile -> step_pre_while_stage(ctx, st, val_opt),
+  #checkpoint(level) -> step_start_checkpoint_level(ctx, st, level),
+  #nextItem -> step_next_loop_item(ctx, st),
+  #afterLocalItem(slot) -> step_after_local_item(ctx, st, slot, val_opt),
+  #afterPrimedDirect(upd_idx, gv_idx) -> step_after_primed_direct(ctx, st, upd_idx, gv_idx, val_opt),
+  #evalBreakVal(level) -> step_resume_loop_break(ctx, st, level, val_opt),
+  #evalBreakStmt(level) -> step_resume_loop_break(ctx, st, level, #none),
+  #postLocal -> step_start_post_checkpoint(ctx, st),
+  #primedUpdate -> step_next_loop_item(ctx, st),
+  #untilGuard -> step_until_guard_stage(ctx, st, val_opt),
+  #afterBareExpr -> (ctx, st with { step_bare_val = val_opt, stage = #untilGuard }, #none),
+  #done -> (ctx, st, #finished(st.continue_flag)),
+};
+
+/// Evaluates `initial` expressions in order, then transitions to `#preWhile`.
+local step_init_eval_stage(ctx: ZirLowerer, st: LoopLowerState, val_opt: ValueId | #none) -> (
+  ZirLowerer,
+  LoopLowerState,
+  LoopAdvance | #none,
+) {
+  s0 = match val_opt {
+    #none -> st,
+    v -> if st.init_idx > 0 {
+      (uk, ng) = record_evaluated_init_val(
+        st.parsed,
+        st.plan,
+        st.init_idx - 1,
+        v,
+        st.unkeyed_inits,
+        st.neg_inits,
+      );
+      st with { unkeyed_inits = uk, neg_inits = ng }
+    } else { st },
+  };
+  if s0.init_idx < s0.parsed.initials.len {
+    expr = match s0.parsed.initials[s0.init_idx] { #outOfBounds -> INVALID_ID, ini -> ini.value };
+    (ctx, s0 with { init_idx = s0.init_idx + 1 }, #evalExpr(expr))
+  } else { (ctx, s0 with { stage = #preWhile }, #none) }
+}
+
+/// Evaluates `while` guards sequentially, conjoining each into `st.guards`, then enters checkpoints.
+local step_pre_while_stage(ctx: ZirLowerer, st: LoopLowerState, val_opt: ValueId | #none) -> (
+  ZirLowerer,
+  LoopLowerState,
+  LoopAdvance | #none,
+) {
+  (c0, s0) = match val_opt { #none -> (ctx, st), gv -> conjoin_loop_guard(ctx, st, gv) };
+  if s0.guards.next_idx < s0.parsed.while_guards.len {
+    (_, g_expr) = s0.parsed.while_guards[s0.guards.next_idx] else #outOfBounds -> (INVALID_ID, INVALID_ID);
+    (c0, s0, #evalExpr(g_expr))
+  } else {
+    c_flag = match s0.guards.acc_bool { #none -> s0.continue_flag, b -> b };
+    next_stage: LoopStage = if s0.plan.checkpoints.checkpoints.len > 0 {
+      #checkpoint(FIRST_CHECKPOINT_LEVEL)
+    } else { #postLocal };
+    (c0, s0 with { continue_flag = c_flag, stage = next_stage }, #none)
+  }
+}
+
+/// Schedules topologically sorted step-locals for checkpoint [level], or transitions to `#postLocal`.
+local step_start_checkpoint_level(ctx: ZirLowerer, st: LoopLowerState, level: int) -> (
+  ZirLowerer,
+  LoopLowerState,
+  LoopAdvance | #none,
+) {
+  if level <= 0 || level > st.plan.checkpoints.checkpoints.len {
+    (ctx, st with { stage = #postLocal }, #none)
+  } else {
+    raw_slots = match st.plan.checkpoints.checkpoints[level - 1] {
+      #outOfBounds -> [],
+      cp -> cp.new_step_locals,
+    };
+    sorted = topo_sort_step_local_slots(ctx.ast, build_step_local_idx_map(st.plan), st.parsed, raw_slots);
+    s1 = st with {
+      pending_local_slots = reverse_ints(sorted),
+      pending_primed_idxs = [],
+      in_level = level,
+      stage = #nextItem,
+    };
+    (ctx, s1, #none)
+  }
+}
+
+/// Schedules remaining post-checkpoint step-locals and primed updates in topological order.
+local step_start_post_checkpoint(ctx: ZirLowerer, st: LoopLowerState) -> (
+  ZirLowerer,
+  LoopLowerState,
+  LoopAdvance | #none,
+) {
+  rem_slots = collect_remaining_step_local_slots(st.plan, st.computed_locals, st.parsed);
+  sorted = topo_sort_step_local_slots(ctx.ast, build_step_local_idx_map(st.plan), st.parsed, rem_slots);
+  rem_primed = for i in 0..<st.parsed.primed_updates.len { i };
+  s1 = st with {
+    pending_local_slots = reverse_ints(sorted),
+    pending_primed_idxs = reverse_ints(rem_primed),
+    in_level = #none,
+    stage = #nextItem,
+  };
+  (ctx, s1, #none)
+}
+
+/// Pops the next pending step-local or primed update item, or advances to breaks / bare tail / `until`.
+local step_next_loop_item(ctx: ZirLowerer, st: LoopLowerState) -> (
+  ZirLowerer,
+  LoopLowerState,
+  LoopAdvance | #none,
+) {
+  empty_is: [int] = [];
+  if st.pending_local_slots.len > 0 {
+    (rest, slot) = st.pending_local_slots.pop() else #empty -> (empty_is, INVALID_ID);
+    s0 = st with { pending_local_slots = rest };
+    match s0.parsed.step_local_by_slot[slot] else #outOfBounds -> #none {
+      #none -> (ctx, s0, #none),
+      stmt_i -> match s0.parsed.step_local_stmts[stmt_i] {
+        #outOfBounds -> (ctx, s0, #none),
+        sl -> (ctx, s0 with { stage = #afterLocalItem(slot) }, #evalExpr(sl.value)),
+      },
+    }
+  } else if st.pending_primed_idxs.len > 0 {
+    (rest, uidx) = st.pending_primed_idxs.pop() else #empty -> (empty_is, INVALID_ID);
+    s0 = st with { pending_primed_idxs = rest };
+    match primed_update_target_expr(s0.plan, s0.parsed, uidx) {
+      #none -> (ctx, s0, #none),
+      (gv_slot, expr) -> (ctx, s0 with { stage = #afterPrimedDirect(uidx, gv_slot) }, #evalExpr(expr)),
+    }
+  } else {
+    match st.in_level {
+      #none -> match st.parsed.bare_tail {
+        #none -> (ctx, st with { stage = #untilGuard }, #none),
+        tail_e -> if st.step_bare_val is #none {
+          (ctx, st with { stage = #afterBareExpr }, #evalExpr(tail_e))
+        } else { (ctx, st with { stage = #untilGuard }, #none) },
+      },
+      lvl -> {
+        s1 = st with { in_level = #none, level_break_idx = 0, level_break_vals = [] };
+        advance_level_breaks(ctx, s1, lvl)
+      },
+    }
+  }
+}
+
+/// Binds completed step-local [slot] into [ctx] and marks it computed.
+local step_after_local_item(ctx: ZirLowerer, st: LoopLowerState, slot: int, val_opt: ValueId | #none) -> (
+  ZirLowerer,
+  LoopLowerState,
+  LoopAdvance | #none,
+) {
+  c1 = bind_local_slot_val(ctx, st.parsed, slot, val_opt);
+  (c1, st with { computed_locals = set_bool_at(st.computed_locals, slot, true), stage = #nextItem }, #none)
+}
+
+/// Commits a directly evaluated primed update value into `st.primed_vals[gv_idx]`.
+local step_after_primed_direct(
+  ctx: ZirLowerer,
+  st: LoopLowerState,
+  _upd_idx: int,
+  gv_idx: int,
+  val_opt: ValueId | #none,
+) -> (ZirLowerer, LoopLowerState, LoopAdvance | #none) {
+  s1 = match val_opt {
+    #none -> st with { stage = #nextItem },
+    v -> if gv_idx >= 0 && gv_idx < st.primed_vals.len {
+      st with {
+        primed_vals = commit_primed_val(st.primed_vals, gv_idx, v),
+        computed_primed = set_bool_at(st.computed_primed, gv_idx, true),
+        stage = #nextItem,
+      }
+    } else { st with { stage = #nextItem } },
+  };
+  (ctx, s1, #none)
+}
+
+/// Evaluates all break entries at checkpoint [level], opening a barrier frame on completion.
+local advance_level_breaks(ctx: ZirLowerer, st: LoopLowerState, level: int) -> (
+  ZirLowerer,
+  LoopLowerState,
+  LoopAdvance | #none,
+) {
+  entries = collect_breaks_at_level(st.parsed.breaks, level);
+  if st.level_break_idx < entries.len {
+    br = entries[st.level_break_idx]
+      else #outOfBounds -> BreakEntry(stmt: INVALID_ID, cond_expr: #none, level:, span: st.span);
+    s1 = st with { level_break_idx = st.level_break_idx + 1 };
+    match br.cond_expr {
+      #none -> {
+        (c1, tv) = zir_emit_const(ctx, s1.cur_reg, #bool(true), edge_fact_typed(#bool), s1.span);
+        advance_level_breaks(c1, s1 with { level_break_vals = s1.level_break_vals.push(tv) }, level)
+      },
+      root -> {
+        tree0 = gen_tree_state_new_break(root, level, s1.span);
+        (c1, tree1, step) = start_gen_tree(ctx, tree0, root, break_level_map(s1.parsed.breaks));
+        dispatch_loop_break_step(c1, s1, level, tree1, step)
+      },
+    }
+  } else {
+    (c1, brk_pred) = disjoin_break_flags(ctx, st.cur_reg, st.level_break_vals, st.span);
+    (c2, pass_rid, brk_rid) = open_simple_barrier_regions(c1, brk_pred);
+    fr = BarrierGammaFrame(level:, owner: st.cur_reg, broke_pred: brk_pred, pass_rid:, fwd: [], brk_rid:);
+    s2 = st with { cur_reg = pass_rid, barriers = st.barriers.push(fr), stage = #checkpoint(level + 1) };
+    (c2, s2, #none)
+  }
+}
+
+/// Resumes an active break-tree evaluation at checkpoint [level].
+local step_resume_loop_break(ctx: ZirLowerer, st: LoopLowerState, level: int, val_opt: ValueId | #none) -> (
+  ZirLowerer,
+  LoopLowerState,
+  LoopAdvance | #none,
+) = match st.active_tree {
+  #none -> advance_level_breaks(ctx, st, level),
+  tree -> {
+    s0 = st with { active_tree = #none };
+    bmap = break_level_map(s0.parsed.breaks);
+    (c1, tree1, step) = match val_opt {
+      #none -> resume_gen_tree_stmt(ctx, tree, bmap),
+      v -> resume_gen_tree_val(ctx, tree, v, bmap),
+    };
+    dispatch_loop_break_step(c1, s0, level, tree1, step)
   },
 };
 
-/// Advances [st] to its next `LoopStage` and returns the next expression to lower or `#finished`.
-///
-/// Mirrors `advance_loop_theta`.
-advance_loop_theta(ctx: ZirLowerer, st: LoopLowerState) -> (ZirLowerer, LoopLowerState, LoopAdvance) {
-  match st.stage {
-    #initEval -> {
-      st1 = st with { stage = #preWhile };
-      if st.parsed.while_guards.len > 0 {
-        (_, g0) = st.parsed.while_guards[0] else #outOfBounds -> (-1, -1);
-        (ctx, st1, #evalExpr(g0))
-      } else { (ctx, st1 with { stage = #done }, #finished(st.step_val)) }
+/// Dispatches a [TreeStep] produced while evaluating a checkpoint break tree at [level].
+local dispatch_loop_break_step(
+  ctx: ZirLowerer,
+  st: LoopLowerState,
+  level: int,
+  tree: GenTreeState,
+  step: TreeStep,
+) -> (ZirLowerer, LoopLowerState, LoopAdvance | #none) = match step {
+  #evalExpr(e) -> (ctx, st with { active_tree = tree, stage = #evalBreakVal(level) }, #evalExpr(e)),
+  #execStmt(_) -> (ctx, st with { active_tree = tree, stage = #evalBreakStmt(level) }, #none),
+  #done(vals) -> {
+    bv = get_int_or(vals, 0, 0);
+    advance_level_breaks(ctx, st with { level_break_vals = st.level_break_vals.push(bv) }, level)
+  },
+};
+
+/// Evaluates `until` guards sequentially, conjoining `!until_val` into `st.continue_flag`.
+local step_until_guard_stage(ctx: ZirLowerer, st: LoopLowerState, val_opt: ValueId | #none) -> (
+  ZirLowerer,
+  LoopLowerState,
+  LoopAdvance | #none,
+) {
+  (c0, s0) = match val_opt {
+    #none -> (ctx, st),
+    uv -> {
+      (cb, joined) = emit_until_neg_and(ctx, st.cur_reg, st.continue_flag, uv, st.span);
+      (cb, st with { continue_flag = joined })
     },
-    #preWhile -> if st.guards.next_idx < st.parsed.while_guards.len {
-      (_, gi) = st.parsed.while_guards[st.guards.next_idx] else #outOfBounds -> (-1, -1);
-      (ctx, st, #evalExpr(gi))
-    } else { (ctx, st with { stage = #done }, #finished(st.step_val)) },
-    _ -> {
-      (c1, uv) = zir_emit_const(ctx, ctx.cur_region, #unit, edge_fact_typed(#unit), st.span);
-      (c1, st with { stage = #done }, #finished(uv))
-    },
-  }
+  };
+  if s0.until_idx < s0.parsed.until_guards.len {
+    (_, u_expr) = s0.parsed.until_guards[s0.until_idx] else #outOfBounds -> (INVALID_ID, INVALID_ID);
+    (c0, s0 with { until_idx = s0.until_idx + 1 }, #evalExpr(u_expr))
+  } else { (c0, s0 with { stage = #done }, #finished(s0.continue_flag)) }
 }

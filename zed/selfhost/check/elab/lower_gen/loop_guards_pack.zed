@@ -1,0 +1,312 @@
+//! Packed outer pre-`while` `Gamma`, packed `ThetaBody` initialization, and array-state packing helpers
+//! Mirrors: crates/zed-check/src/elab/lower_gen/loop_guards.rs for generation loops (`design/03-04 §4.4`).
+//!
+//! Mirrors packed helpers in: crates/zed-check/src/elab/lower_gen/loop_guards.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import zir.builder.{ParamSpec, param_spec_new};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.block_elab.stdio_push.{ensure_zir_port_state, seed_region_ports};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_prim,
+  zir_scope_mark,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.unpacked.{int_const_fact};
+
+import check.elab.lower_gen_loop_ops.{emit_array_set};
+
+import check.s4_core.plan_types.{GenLoopPlan};
+
+import check.s4_core.util.{get_int_or, set_int_at};
+
+import check.s4_core.zir_step_types.{ScopeMark};
+
+/// Packed carried-state `steps` slot index (`[t, steps, gen, locals, frames, hist, broke, fail, ports...]`).
+local PACKED_STEPS_SLOT = 1;
+
+/// Packed `gen_state` slot index.
+local PACKED_GEN_SLOT = 2;
+
+/// Packed `locals_buf` slot index.
+local PACKED_LOCALS_SLOT = 3;
+
+/// Packed `frames_map` slot index.
+local PACKED_FRAMES_SLOT = 4;
+
+/// Packed `hist_state` slot index.
+local PACKED_HIST_SLOT = 5;
+
+/// Packed `broke` flag slot index.
+local PACKED_BROKE_SLOT = 6;
+
+/// Packed `fail_atom` slot index.
+local PACKED_FAIL_SLOT = 7;
+
+/// Packed first threaded stdio-port slot index.
+local PACKED_PORT_OFFSET = 8;
+
+/// Open outer pre-`while` `Gamma` branch pair (`br_zero` / `br_run`) for packed or unpacked loops.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/loop_guards.rs::CheckpointGammaOpen`.
+struct CheckpointGammaOpen {
+  parent: RegionId,
+  pred: ValueId,
+  fwd: [ValueId],
+  br_zero: RegionId,
+  br_run: RegionId,
+  run_params: [ValueId],
+}
+
+/// Initialized packed `ThetaBody` region handles returned by `init_packed_theta_body`.
+struct PackedThetaBody {
+  theta_body: RegionId,
+  cur_t: ValueId,
+  cur_gen_state: ValueId,
+  cur_frames_map: ValueId,
+  cur_hist_state: ValueId,
+  cur_locals_buf: ValueId,
+  step_fail_atom: ValueId,
+  scope_mark: ScopeMark,
+}
+
+/// Opens the packed pre-`while` outer `Gamma` (`br_zero` / `br_run`) for a generation loop.
+///
+/// Mirrors packed outer-Gamma setup in `after_loop_pre_while`.
+open_packed_outer_gamma(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  step_t_fact: EdgeFact,
+  carried_facts: [EdgeFact],
+  init_gen_state: ValueId,
+  oob_locals_state: ValueId,
+  init_frames_map: ValueId,
+  init_hist_state: ValueId,
+  port_syms: [SymId],
+  any_guard_fallible: bool,
+  enter_pred: ValueId,
+  pre_fail_atom: ValueId,
+  span: Span,
+) -> (ZirLowerer, CheckpointGammaOpen) {
+  fail_f = carried_facts[PACKED_FAIL_SLOT] else #outOfBounds -> edge_fact_unknown();
+  (c1, t0) = zir_emit_const(ctx, parent, #int(0), step_t_fact, span);
+  (c2, steps0) = zir_emit_const(c1, parent, #int(0), step_t_fact, span);
+  (c3, broke0) = zir_emit_const(c2, parent, #bool(false), edge_fact_typed(#bool), span);
+  (c4, unit_atom) = zir_emit_const(c3, parent, #unit, fail_f, span);
+  init_fail = if any_guard_fallible then pre_fail_atom else unit_atom;
+  fwd0 = [t0, steps0, init_gen_state, oob_locals_state, init_frames_map, init_hist_state, broke0, init_fail];
+  (c5, fwd) = ensure_and_collect_ports_pack(c4, parent, port_syms, span, fwd0);
+  specs = facts_to_specs_pack(carried_facts);
+  (c6, br_zero, pz) = zir_create_region(c5, #gammaBranch, specs);
+  zres0 = [
+    get_int_or(pz, PACKED_STEPS_SLOT, 0),
+    get_int_or(pz, PACKED_GEN_SLOT, 0),
+    get_int_or(pz, PACKED_LOCALS_SLOT, 0),
+    get_int_or(pz, PACKED_FRAMES_SLOT, 0),
+    get_int_or(pz, PACKED_BROKE_SLOT, 0),
+    get_int_or(pz, PACKED_FAIL_SLOT, 0),
+  ];
+  zres = append_slice_from_pack(zres0, pz, PACKED_PORT_OFFSET);
+  c7 = zir_set_region_results(c6, br_zero, zres);
+  (c8, br_run, pr0) = zir_create_region(c7, #gammaBranch, specs);
+  pr = set_int_at(pr0, PACKED_FAIL_SLOT, unit_atom);
+  outer = CheckpointGammaOpen(parent:, pred: enter_pred, fwd:, br_zero:, br_run:, run_params: pr);
+  (c8 with { cur_region = br_run }, outer)
+}
+
+/// Initializes a packed `ThetaBody` region, seeding port states and filled sentinel locals buffer.
+///
+/// Mirrors packed `start_loop_theta_body`.
+init_packed_theta_body(
+  ctx: ZirLowerer,
+  plan: GenLoopPlan,
+  carried_facts: [EdgeFact],
+  local_count: int,
+  gen_count: int,
+  has_barriers: bool,
+  has_bare_slot: bool,
+  has_primed_buf: bool,
+  locals_state_fact: EdgeFact,
+  skipped_atom: SymId,
+  port_syms: [SymId],
+  span: Span,
+) -> (ZirLowerer, PackedThetaBody) {
+  specs = facts_to_specs_pack(carried_facts);
+  (c1, theta_body, p) = zir_create_region(ctx, #thetaBody, specs);
+  c2 = seed_region_ports(c1, theta_body, port_syms, p, PACKED_PORT_OFFSET);
+  c3 = c2 with { cur_region = theta_body };
+  scope_mark = zir_scope_mark(c3);
+  (c4, cur_locals_buf) = emit_filled_locals_buf(
+    c3,
+    theta_body,
+    plan,
+    local_count,
+    gen_count,
+    has_barriers,
+    has_bare_slot,
+    has_primed_buf,
+    locals_state_fact,
+    skipped_atom,
+    span,
+  );
+  fail_f = carried_facts[PACKED_FAIL_SLOT] else #outOfBounds -> edge_fact_unknown();
+  (c5, step_fail_atom) = zir_emit_const(c4, theta_body, #unit, fail_f, span);
+  body = PackedThetaBody(
+    theta_body:,
+    cur_t: get_int_or(p, 0, 0),
+    cur_gen_state: get_int_or(p, PACKED_GEN_SLOT, 0),
+    cur_frames_map: get_int_or(p, PACKED_FRAMES_SLOT, 0),
+    cur_hist_state: get_int_or(p, PACKED_HIST_SLOT, 0),
+    cur_locals_buf:,
+    step_fail_atom:,
+    scope_mark:,
+  );
+  (c5, body)
+}
+
+/// Emits `#arrayMake` for non-empty [items] or `#unit` constant when [items] is empty.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/loop_guards.rs::emit_array_pack_or_unit`.
+emit_array_pack_or_unit(ctx: ZirLowerer, reg: RegionId, items: [ValueId], fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = if items.len == 0 { zir_emit_const(ctx, reg, #unit, fact, span) } else {
+  zir_emit_prim(ctx, reg, #arrayMake, items, fact, span)
+};
+
+/// Emits a sentinel-filled step-locals buffer (`[atom; slot_count]`) or `#unit` when zero slots are needed.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/loop_guards.rs::emit_filled_locals_buf`.
+emit_filled_locals_buf(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  plan: GenLoopPlan,
+  local_count: int,
+  gen_count: int,
+  has_barriers: bool,
+  has_bare_slot: bool,
+  has_primed_buf: bool,
+  locals_state_fact: EdgeFact,
+  atom: SymId,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  any_exposed_local = loop i {
+    initial .hit = false;
+    while i < plan.step_locals.len && !hit;
+    hit' = match plan.step_locals[i] { #outOfBounds -> false, sl -> !sl.is_local };
+  }.hit;
+  local_slots = if has_barriers || any_exposed_local then local_count else 0;
+  bare_extra = if has_bare_slot then 1 else 0;
+  primed_extra = if has_primed_buf then gen_count else 0;
+  slot_count = local_slots + bare_extra + primed_extra;
+  if slot_count == 0 { zir_emit_const(ctx, reg, #unit, locals_state_fact, span) } else {
+    (c1, atom_v) = zir_emit_const(ctx, reg, #atom(atom), edge_fact_typed(#atomSym(atom)), span);
+    elems = for _i in 0..<slot_count { atom_v };
+    zir_emit_prim(c1, reg, #arrayMake, elems, locals_state_fact, span)
+  }
+}
+
+/// Returns `true` when no value of [ty] can hold a copy-on-write heap container.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/loop_guards.rs::is_container_free`.
+is_container_free(ty: ZirType) -> bool = match ty {
+  #unit -> true,
+  #bool -> true,
+  #int -> true,
+  #rat -> true,
+  #f64 -> true,
+  #f32 -> true,
+  _ -> false,
+};
+
+/// Packs [next_gen_vals] into the next generation-state array, mutating in place when all fields are
+/// container-free or packing a fresh `#arrayMake` so loop-carried containers reach `RC == 1`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/loop_guards.rs::pack_next_gen_state`.
+pack_next_gen_state(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  cur_gen_state: ValueId,
+  old_gen_vals: [ValueId],
+  next_gen_vals: [ValueId],
+  gen_facts: [EdgeFact],
+  gen_state_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  any_changed = loop i {
+    initial .chg = false;
+    while i < next_gen_vals.len && !chg;
+    nv = get_int_or(next_gen_vals, i, 0);
+    ov = get_int_or(old_gen_vals, i, -1);
+    chg' = i >= old_gen_vals.len || ov != nv;
+  }.chg;
+  if !any_changed { (ctx, cur_gen_state) } else {
+    all_scalar = loop i {
+      initial .ok = true;
+      while i < gen_facts.len && ok;
+      ok' = match gen_facts[i] { #outOfBounds -> true, f -> is_container_free(f.ty) };
+    }.ok;
+    if !all_scalar { zir_emit_prim(ctx, reg, #arrayMake, next_gen_vals, gen_state_fact, span) } else {
+      st = loop i {
+        initial .c = ctx;
+        initial .cur = cur_gen_state;
+        while i < next_gen_vals.len;
+        nv = get_int_or(next_gen_vals, i, 0);
+        ov = get_int_or(old_gen_vals, i, -1);
+        (c_n, cur_n) = if i >= old_gen_vals.len || ov != nv {
+          (c1, iv) = zir_emit_const(c, reg, #int(i), int_const_fact(i), span);
+          emit_array_set(c1, reg, cur, iv, nv, gen_state_fact, span)
+        } else { (c, cur) };
+        c' = c_n;
+        cur' = cur_n;
+      };
+      (st.c, st.cur)
+    }
+  }
+}
+
+/// Maps an `[EdgeFact]` slice into unnamed `[ParamSpec]` entries.
+local facts_to_specs_pack(facts: [EdgeFact]) -> [ParamSpec] = loop i {
+  initial .out: [ParamSpec] = [];
+  while i < facts.len;
+  out' = match facts[i] { #outOfBounds -> out, f -> out.push(param_spec_new(f)) };
+}.out;
+
+/// Ensures all stdio/capability ports in [ports] are seeded in [reg] and appends their tokens to [base].
+local ensure_and_collect_ports_pack(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  ports: [SymId],
+  span: Span,
+  base: [ValueId],
+) -> (ZirLowerer, [ValueId]) {
+  st = loop i {
+    initial .c = ctx;
+    initial .out = base;
+    while i < ports.len;
+    p = ports[i] else #outOfBounds -> SymId(raw: 0);
+    (c1, tok) = ensure_zir_port_state(c, reg, p, span);
+    c' = c1;
+    out' = out.push(tok);
+  };
+  (st.c, st.out)
+}
+
+/// Appends elements of [src] starting at [start] onto [dst].
+local append_slice_from_pack(dst: [ValueId], src: [ValueId], start: int) -> [ValueId] = loop i {
+  initial .out = dst;
+  while start + i < src.len;
+  out' = out.push(get_int_or(src, start + i, 0));
+}.out;

@@ -1,0 +1,225 @@
+//! Body splitting, accumulator/carried fact computation, fallible-guard detection, and stdio-port collection
+//! Mirrors: crates/zed-check/src/elab/lower_gen/for_theta.rs for `for` comprehensions.
+//!
+//! Mirrors body-split and fact helpers in: crates/zed-check/src/elab/lower_gen/for_theta.rs
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import check.elab.block_elab.stdio_push.{collect_stdio_push_ports, with_port_facts};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_expr_fact};
+
+import check.elab.lower_gen_for_ops.{ForBodyItem, for_rank_fact};
+
+import check.s4_core.util.{get_int_or};
+
+/// Uniformly split `for` comprehension body separating `while`/`until` guards, items, and tail.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/for_theta.rs::SplitForBody`.
+struct SplitForBody {
+  while_conds: [ExprId],
+  body_items: [ForBodyItem],
+  post_items: [ForBodyItem],
+  until_conds: [ExprId],
+  body_tail: ExprId | #none,
+  post_effect: ExprId | #none,
+}
+
+/// Returns an empty [SplitForBody].
+split_for_body_empty() -> SplitForBody = SplitForBody(
+  while_conds: [],
+  body_items: [],
+  post_items: [],
+  until_conds: [],
+  body_tail: #none,
+  post_effect: #none,
+);
+
+/// Splits a `for` body expression [body] into leading `while` guards, pre/post items, `until` guards, and
+/// tail expression.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/for_theta.rs::split_for_body`.
+split_for_body_impl(ast: AstArena, body: ExprId) -> SplitForBody = match arena_expr(ast, body) {
+  #block(b) -> {
+    st = loop i {
+      initial .whiles: [ExprId] = [];
+      initial .items: [ForBodyItem] = [];
+      initial .post: [ForBodyItem] = [];
+      initial .untils: [ExprId] = [];
+      initial .seen_body = false;
+      initial .seen_until = false;
+      while i < b.stmts.len;
+      sid = b.stmts[i] else #outOfBounds -> -1;
+      match arena_stmt(ast, sid) {
+        #while(c) -> if !seen_body {
+          whiles' = whiles.push(c);
+        } else {
+          items' = items.push(#guard(c));
+        },
+        #until(c) -> {
+          seen_until' = true;
+          untils' = untils.push(c);
+        },
+        #break -> {
+          seen_body' = true;
+          if seen_until {
+            post' = post.push(#breakStmt(sid));
+          } else {
+            items' = items.push(#breakStmt(sid));
+          };
+        },
+        _ -> {
+          seen_body' = true;
+          if seen_until {
+            post' = post.push(#stmt(sid));
+          } else {
+            items' = items.push(#stmt(sid));
+          };
+        },
+      };
+    };
+    SplitForBody(
+      while_conds: st.whiles,
+      body_items: st.items,
+      post_items: st.post,
+      until_conds: st.untils,
+      body_tail: b.tail,
+      post_effect: #none,
+    )
+  },
+  _ -> SplitForBody(
+    while_conds: [],
+    body_items: [],
+    post_items: [],
+    until_conds: [],
+    body_tail: body,
+    post_effect: #none,
+  ),
+};
+
+/// Strips atom variants from a union `ZirType`, returning `(stripped_type, removed_any)`.
+strip_union_atoms_for(ty: ZirType) -> (ZirType, bool) = match ty {
+  #union(arms) -> {
+    st = loop i {
+      initial .kept: [ZirType] = [];
+      initial .removed = false;
+      while i < arms.len;
+      (k1, r1) = match arms[i] {
+        #outOfBounds -> (kept, removed),
+        a -> match a { #atomAny -> (kept, true), #atomSym(_) -> (kept, true), _ -> (kept.push(a), removed) },
+      };
+      kept' = k1;
+      removed' = r1;
+    };
+    if !st.removed { (ty, false) } else if st.kept.len == 1 {
+      (st.kept[0] else #outOfBounds -> #unknown, true)
+    } else if st.kept.len == 0 { (#unit, true) } else { (#union(st.kept), true) }
+  },
+  _ -> (ty, false),
+};
+
+/// Computes the accumulator `EdgeFact` for a `for` loop.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/for_theta.rs::for_acc_fact`.
+for_acc_fact(has_mut_wave: bool, is_empty_body: bool, out_fact: EdgeFact) -> EdgeFact {
+  if has_mut_wave { out_fact } else if is_empty_body { edge_fact_typed(#unit) } else {
+    (pure_out, _) = strip_union_atoms_for(out_fact.ty);
+    match pure_out { #array(_) -> edge_fact_typed(pure_out), _ -> edge_fact_typed(#array(#unknown)) }
+  }
+}
+
+/// Computes the carried `EdgeFact` list `[int, int, iter_src, acc, bool, unknown, ports...]` for a `for`
+/// `Theta`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/for_theta.rs::for_carried_facts`.
+for_carried_facts(iter_src_fact: EdgeFact, acc_fact: EdgeFact, port_syms: [SymId]) -> [EdgeFact] {
+  int_f = for_rank_fact();
+  base = [int_f, int_f, iter_src_fact, acc_fact, edge_fact_typed(#bool), edge_fact_unknown()];
+  with_port_facts(base, port_syms)
+}
+
+/// Returns `true` when any generator, filter guard, or `while`/`until` guard in a `for` loop may bubble an
+/// atom.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/for_theta.rs::for_has_fallible_guard`.
+for_has_fallible_guard(
+  ctx: ZirLowerer,
+  remaining_gens_count: int,
+  guard: ExprId | #none,
+  parts: SplitForBody,
+) -> (ZirLowerer, bool) {
+  if remaining_gens_count > 0 { (ctx, true) } else {
+    c0 = match guard { #none -> [], g -> [g] };
+    c1 = append_exprs(c0, parts.while_conds);
+    all_conds = append_exprs(c1, parts.until_conds);
+    st = loop i {
+      initial .c = ctx;
+      initial .fallible = false;
+      while i < all_conds.len && !fallible;
+      eid = get_int_or(all_conds, i, -1);
+      (cn, ef) = zir_expr_fact(c, eid);
+      c' = cn;
+      fallible' = !(ef.ty is #bool);
+    };
+    (st.c, st.fallible)
+  }
+}
+
+/// Collects all unique stdio/capability ports pushed inside a `for` comprehension.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/for_theta.rs::collect_for_port_syms`.
+collect_for_port_syms(
+  ast: AstArena,
+  interner: StringInterner,
+  gens: [ForGen],
+  guard: ExprId | #none,
+  body: ExprId,
+) -> [SymId] {
+  r0: [ExprId] = [body];
+  r1: [ExprId] = match guard { #none -> r0, g -> r0 ++ [g] };
+  roots = loop i {
+    initial .acc: [ExprId] = r1;
+    while i < gens.len;
+    acc' = match gens[i] { #outOfBounds -> acc, g -> acc ++ [g.iter] };
+  }.acc;
+  loop i {
+    initial .seen: Set(int) = Set();
+    initial .out: [SymId] = [];
+    while i < roots.len;
+    eid = get_int_or(roots, i, -1);
+    ps = collect_stdio_push_ports(ast, interner, eid);
+    (seen1, out1) = merge_unique_syms(seen, out, ps);
+    seen' = seen1;
+    out' = out1;
+  }.out
+}
+
+/// Appends [extra] expression handles onto [base].
+local append_exprs(base: [ExprId], extra: [ExprId]) -> [ExprId] = loop i {
+  initial .out = base;
+  while i < extra.len;
+  out' = out.push(get_int_or(extra, i, -1));
+}.out;
+
+/// Merges [syms] into `(seen, out)` preserving first-seen order.
+local merge_unique_syms(seen: Set(int), out: [SymId], syms: [SymId]) -> (Set(int), [SymId]) {
+  st = loop i {
+    initial .sn = seen;
+    initial .acc = out;
+    while i < syms.len;
+    s = syms[i] else #outOfBounds -> SymId(raw: 0);
+    if !sn.contains(s.raw) {
+      sn' = sn.insert(s.raw);
+      acc' = acc.push(s);
+    };
+  };
+  (st.sn, st.acc)
+}

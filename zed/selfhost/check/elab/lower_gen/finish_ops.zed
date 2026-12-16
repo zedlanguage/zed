@@ -1,41 +1,90 @@
-//! Post-`Theta` bare-expression evaluation sites and completion frames for generation loops.
+//! Form 1/3 bare-expression site classification, generation-variable scope binding, and post-`Theta`
+//! bare-value lowering helpers for generation loops.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_gen/finish_ops.rs
+
+import intern.interner.{interner_get, interner_resolve};
 
 import span.types.{Span};
 
 import syntax.ast.ids.{ExprId};
 
-import zir.facts.{EdgeFact};
+import zir.builder_emit.{builder_emit_gamma};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
 
 import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{
+  LowerStep,
+  ZirLowerer,
+  pop_val,
+  zir_bind_def,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_rollback_scope,
+  zir_scope_mark,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.loop_guards.{maybe_append_broken_post_theta_frame_guarded};
+
+import check.elab.lower_gen.loop_init_helpers.{emit_per_step_fallback, materialize_fresh_facet_val};
+
+import check.elab.lower_gen.unpacked.{LoopGenOutput, LoopThetaOutputs, int_const_fact, read_loop_gen_val};
+
+import check.s4_core.plan_types.{GenLoopPlan};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+import check.s4_core.zir_step_types.{ScopeMark};
 
 /// Site where a Form 1/3 bare loop return expression evaluates after a generation `Theta` exits.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen/finish_ops.rs::BareEvalSite`.
 ///
 /// ## Variants
-/// - [#postTheta]: Evaluated once after the `Theta` node using final committed generation values.
+/// - [#postTheta]: Evaluated once post-`Theta` on the final committed generation values.
+/// - [#perStepStateOnly]: Pure state-only tail reading unprimed `x`, with post-`Theta` fallback.
 /// - [#inStep]: Evaluated inside the step body on every iteration.
-type BareEvalSite = #postTheta | #inStep;
+type BareEvalSite = #postTheta | #perStepStateOnly | #inStep;
 
 /// Post-`Theta` bare-expression completion frame.
 ///
 /// Mirrors `PostThetaBareFrame`.
-///
-/// ## Fields
-/// - [site]: Evaluation site classification.
-/// - [parent]: Enclosing region receiving the loop result.
-/// - [bare_expr]: Bare tail expression to lower after `Theta`.
-/// - [final_vals]: Final committed generation variable `ValueId`s.
-/// - [out_fact]: Loop result `EdgeFact`.
-/// - [span]: Loop source span.
 struct PostThetaBareFrame {
   site: BareEvalSite,
   parent: RegionId,
   bare_expr: ExprId,
   final_vals: [ValueId],
   out_fact: EdgeFact,
+  span: Span,
+}
+
+/// Full execution frame for finalizing a post-`Theta` Form-3 bare expression or `PerStepStateOnly` fallback.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/finish_ops.rs::PostThetaBareFrame`.
+struct PostThetaBareExecFrame {
+  site: BareEvalSite,
+  parent: RegionId,
+  eval_reg: RegionId,
+  bare_expr: ExprId,
+  guard_fail_atom: ValueId,
+  guard_gamma: (ValueId, RegionId, RegionId) | #none,
+  steps: ValueId,
+  frames_map: ValueId,
+  broke: ValueId,
+  fallback_locals: (ValueId, int) | #none,
+  track_frames: bool,
+  has_barriers: bool,
+  frame_bound: int,
+  frames_state_fact: EdgeFact,
+  bare_fact: EdgeFact,
+  out_fact: EdgeFact,
+  pre_val_len: int,
+  scope_mark: ScopeMark,
   span: Span,
 }
 
@@ -58,5 +107,264 @@ post_theta_bare_frame_new(
 /// Returns `true` when [frame] evaluates strictly after the `Theta` exits.
 bare_frame_is_post_theta(frame: PostThetaBareFrame) -> bool = match frame.site {
   #postTheta -> true,
+  #perStepStateOnly -> false,
   #inStep -> false,
+};
+
+/// Binds only `plan.gen_vars` in [ctx]'s scope, leaving `step_var`, `step_locals`, and primed names intact.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/finish_ops.rs::bind_loop_gen_vars_only`.
+bind_loop_gen_vars_only(
+  ctx: ZirLowerer,
+  plan: GenLoopPlan,
+  init_spans: [Span | #none],
+  gen_vals: [ValueId],
+) -> ZirLowerer = loop i {
+  initial .c = ctx;
+  while i < plan.gen_vars.len;
+  c' = match plan.gen_vars[i] {
+    #outOfBounds -> c,
+    gv -> match init_spans[i] else #outOfBounds -> #none {
+      #none -> c,
+      sp -> match c.binder_defs.get(sym_span_key(gv.name, sp)) {
+        #notFound -> c,
+        def_id -> zir_bind_def(c, def_id, gv.name, get_int_or(gen_vals, i, 0)),
+      },
+    },
+  };
+}.c;
+
+/// Binds every generation variable's canonical primed `DefId` (`(x', loop_span)`) to `gen_vals[idx]`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/finish_ops.rs::bind_loop_primed_vars`.
+bind_loop_primed_vars(
+  ctx: ZirLowerer,
+  plan: GenLoopPlan,
+  loop_span: Span,
+  gen_vals: [ValueId],
+) -> ZirLowerer = loop i {
+  initial .c = ctx;
+  while i < plan.gen_vars.len;
+  c' = match plan.gen_vars[i] {
+    #outOfBounds -> c,
+    gv -> match interner_resolve(c.interner, gv.name) {
+      #none -> c,
+      base -> match interner_get(c.interner, base ++ "'") {
+        #none -> c,
+        psym -> match c.binder_defs.get(sym_span_key(psym, loop_span)) {
+          #notFound -> c,
+          def_id -> zir_bind_def(c, def_id, psym, get_int_or(gen_vals, i, 0)),
+        },
+      },
+    },
+  };
+}.c;
+
+/// Unpacks generation variable values from [gen_out] inside [reg].
+unpack_theta_gen_vals(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  gen_out: LoopGenOutput,
+  gen_facts: [EdgeFact],
+  span: Span,
+) -> (ZirLowerer, [ValueId]) = match gen_out {
+  #unpacked(vals) -> (ctx, vals),
+  #packed(buf) -> {
+    st = loop i {
+      initial .c = ctx;
+      initial .out: [ValueId] = [];
+      while i < gen_facts.len;
+      gf = gen_facts[i] else #outOfBounds -> edge_fact_unknown();
+      (c1, iv) = zir_emit_const(c, reg, #int(i), int_const_fact(i), span);
+      (c2, v) = read_loop_gen_val(c1, reg, #packed(buf), i, iv, gf, span);
+      c' = c2;
+      out' = out.push(v);
+    };
+    (st.c, st.out)
+  },
+};
+
+/// Schedules iterative post-`Theta` evaluation of a `PostTheta` or `PerStepStateOnly` bare expression on
+/// [out].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/finish_ops.rs::schedule_post_theta_bare_expr`.
+schedule_post_theta_bare_expr(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  plan: GenLoopPlan,
+  init_spans: [Span | #none],
+  gen_facts: [EdgeFact],
+  site: BareEvalSite,
+  bare_eid: ExprId,
+  bare_slot: int | #none,
+  any_guard_fallible: bool,
+  track_frames: bool,
+  has_barriers: bool,
+  frame_bound: int,
+  frames_state_fact: EdgeFact,
+  bare_fact: EdgeFact,
+  out_fact: EdgeFact,
+  out: LoopThetaOutputs,
+  span: Span,
+) -> (ZirLowerer, PostThetaBareExecFrame, [LowerStep]) {
+  (c1, eval_reg, guard_gamma) = if any_guard_fallible {
+    (ca, is_err) = zir_emit_prim(ctx, parent, #isAnyAtom, [out.fail_atom], edge_fact_typed(#bool), span);
+    (cb, br_ok, _) = zir_create_region(ca, #gammaBranch, []);
+    (cc, br_err, _) = zir_create_region(cb, #gammaBranch, []);
+    (cc, br_ok, (is_err, br_ok, br_err))
+  } else { (ctx, parent, #none) };
+  c2 = c1 with { cur_region = eval_reg };
+  scope_mark = zir_scope_mark(c2);
+  pre_val_len = c2.builder.module.values.len;
+  (c3, final_gen_vals) = unpack_theta_gen_vals(c2, eval_reg, out.gen_out, gen_facts, span);
+  c4 = bind_loop_primed_vars(c3, plan, span, final_gen_vals);
+  (c5, fallback_locals) = match site {
+    #perStepStateOnly -> {
+      cb = bind_loop_gen_vars_only(c4, plan, init_spans, final_gen_vals);
+      fb: (ValueId, int) | #none = match bare_slot { #none -> #none, sl -> (out.locals_buf, sl) };
+      (cb, fb)
+    },
+    _ -> (c4, #none),
+  };
+  frame = PostThetaBareExecFrame(
+    site:,
+    parent:,
+    eval_reg:,
+    bare_expr: bare_eid,
+    guard_fail_atom: out.fail_atom,
+    guard_gamma:,
+    steps: out.steps,
+    frames_map: out.frames_map,
+    broke: out.broke,
+    fallback_locals:,
+    track_frames:,
+    has_barriers:,
+    frame_bound:,
+    frames_state_fact:,
+    bare_fact:,
+    out_fact:,
+    pre_val_len:,
+    scope_mark:,
+    span:,
+  );
+  c6 = c5 with { non_tail_depth = c5.non_tail_depth + 1 };
+  (c6, frame, [#popNonTail, #enterExpr(bare_eid)])
+}
+
+/// Finalizes a post-`Theta` Form-3 bare expression (or `PerStepStateOnly` zero-step/break fallback),
+/// appending any broken-step frame record, closing any fallible guard `Gamma`, and recording facet slots.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/finish_ops.rs::finish_post_theta_bare_expr`.
+finish_post_theta_bare_expr(
+  ctx: ZirLowerer,
+  frame: PostThetaBareExecFrame,
+  vals: [ValueId],
+  facet_slots: Map(ValueId, (ValueId, ValueId | #none)),
+) -> (ZirLowerer, [ValueId], Map(ValueId, (ValueId, ValueId | #none))) {
+  (v_rest, post_val) = pop_val(vals);
+  c0 = zir_rollback_scope(ctx, frame.scope_mark);
+  (c1, bare_val) = match frame.fallback_locals {
+    #none -> (c0, post_val),
+    (locals_buf, bare_slot) -> {
+      slot_f = int_const_fact(bare_slot);
+      (ca, slot_v) = zir_emit_const(c0, frame.eval_reg, #int(bare_slot), slot_f, frame.span);
+      emit_per_step_fallback(
+        ca,
+        frame.eval_reg,
+        frame.steps,
+        frame.broke,
+        locals_buf,
+        slot_v,
+        frame.bare_fact,
+        post_val,
+        frame.span,
+      )
+    },
+  };
+  (c2, frames_ok) = maybe_append_broken_post_theta_frame_guarded(
+    c1,
+    frame.eval_reg,
+    frame.track_frames,
+    frame.has_barriers,
+    frame.frame_bound,
+    frame.steps,
+    frame.frames_map,
+    frame.broke,
+    bare_val,
+    frame.bare_fact,
+    frame.frames_state_fact,
+    frame.span,
+  );
+  finish_bare_guard_gamma(c2, frame, bare_val, frames_ok, v_rest, facet_slots)
+}
+
+/// Closes any fallible guard `Gamma` around a post-`Theta` bare expression and updates [facet_slots].
+local finish_bare_guard_gamma(
+  ctx: ZirLowerer,
+  frame: PostThetaBareExecFrame,
+  bare_val: ValueId,
+  frames_ok: ValueId,
+  vals: [ValueId],
+  facet_slots: Map(ValueId, (ValueId, ValueId | #none)),
+) -> (ZirLowerer, [ValueId], Map(ValueId, (ValueId, ValueId | #none))) {
+  c0 = ctx with { cur_region = frame.parent };
+  match frame.guard_gamma {
+    #none -> {
+      has_slot = match facet_slots.get(bare_val) { #notFound -> false, _ -> true };
+      (c1, out_val) = if bare_val >= frame.pre_val_len && !has_slot { (c0, bare_val) } else {
+        materialize_fresh_facet_val(c0, frame.parent, bare_val, frame.out_fact, frame.span)
+      };
+      opt_f: ValueId | #none = if frame.track_frames then frames_ok else #none;
+      (c1, vals.push(out_val), facet_slots.set(out_val, (frame.steps, opt_f)))
+    },
+    (is_err, br_ok, br_err) -> if frame.track_frames {
+      c1 = zir_set_region_results(c0, br_ok, [bare_val, frames_ok]);
+      c2 = zir_set_region_results(c1, br_err, [frame.guard_fail_atom, frame.frames_map]);
+      (c3, outs) = emit_multi_gamma_finish(
+        c2,
+        frame.parent,
+        is_err,
+        [br_ok, br_err],
+        [frame.out_fact, frame.frames_state_fact],
+        frame.span,
+      );
+      out_val = get_int_or(outs, 0, bare_val);
+      out_frames = get_int_or(outs, 1, frames_ok);
+      (c3, vals.push(out_val), facet_slots.set(out_val, (frame.steps, out_frames)))
+    } else {
+      c1 = zir_set_region_results(c0, br_ok, [bare_val]);
+      c2 = zir_set_region_results(c1, br_err, [frame.guard_fail_atom]);
+      (c3, out_val) = zir_emit_gamma(
+        c2,
+        frame.parent,
+        is_err,
+        [],
+        [br_ok, br_err],
+        frame.out_fact,
+        frame.span,
+      );
+      (c3, vals.push(out_val), facet_slots.set(out_val, (frame.steps, #none)))
+    },
+  }
+}
+
+/// Emits a multi-output `Gamma` node on [ctx].
+local emit_multi_gamma_finish(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  pred: ValueId,
+  branches: [RegionId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ZirLowerer, [ValueId]) = match builder_emit_gamma(
+  ctx.builder,
+  reg,
+  pred,
+  [],
+  branches,
+  out_facts,
+  span,
+) {
+  #err(ze) -> (ctx with { err = #zir(ze) }, []),
+  (b1, _, outs) -> (ctx with { builder = b1 }, outs),
 };

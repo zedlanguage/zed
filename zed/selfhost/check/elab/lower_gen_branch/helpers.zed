@@ -1,0 +1,333 @@
+//! Data types and low-level block/if region helpers backing `lower_gen_branch.zed`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_branch.rs (frame & region helpers)
+
+import intern.interner.{SymId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_stmt_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import zir.builder_emit.{builder_emit_gamma};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.block_elab.destruct.{LoopBindProj, loop_bind_proj, project_zir_loop_val, stmt_bind_parts};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_bind_def,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_rollback_scope,
+  zir_scope_mark,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen_branch.deps.{BlockDepPlan, TreeDepCache, tree_dep_is_active};
+
+import check.elab.lower_gen_branch.deps_active.{DepQuery};
+
+import check.elab.lower_gen_break.{is_direct_break_block};
+
+import check.elab.lower_gen_tree.{IfFast, IfPhase};
+
+import check.s4_core.util.{get_int_or, set_int_at, sym_span_key};
+
+import check.s4_core.zir_step_types.{ScopeMark};
+
+/// Sentinel invalid AST/ZIR handle used for safe out-of-bounds array fallbacks.
+local INVALID_ID = -1;
+
+/// Default sentinel value handle before a branch value is produced.
+local ZERO_VAL = 0;
+
+/// Target slot metadata for conditional primed-variable updates inside a branch tree.
+///
+/// Mirrors `PrimedTreeTarget`.
+struct PrimedTreeTarget { primed_sym: SymId | #none, fact: EdgeFact }
+
+/// Next driver step requested by the iterative generation-tree lowerer.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen_branch.rs::TreeStep`.
+type TreeStep = #evalExpr(ExprId) | #execStmt(StmtId) | #done([ValueId]);
+
+/// Evaluation phase of one active [BlockFrame] on the generation tree stack.
+///
+/// Mirrors `BlockPhase`.
+type BlockPhase = #nextStmt
+  | #afterPrimedVal(StmtId, [(int, LoopBindProj)], bool, (ExprId, int) | #none)
+  | #afterBindThenSubExpr(ExprId, int)
+  | #afterSubExpr(int);
+
+/// Active block frame inside a generation branch tree.
+///
+/// Mirrors `BlockFrame`.
+struct BlockFrame {
+  stmts: [StmtId],
+  tail: ExprId | #none,
+  plan: BlockDepPlan,
+  idx: int,
+  mark: ScopeMark,
+  short_circuits: [(RegionId, ValueId, RegionId, RegionId)],
+  phase: BlockPhase,
+}
+
+/// Active `if`/`else` frame inside a generation branch tree.
+///
+/// Mirrors `lower_gen_tree::IfFrame` (multi-slot generalization).
+struct GenIfFrame {
+  parent: RegionId,
+  entry_vals: [ValueId],
+  then_branch: ExprId,
+  else_branch: ExprId | #none,
+  cond_val: ValueId,
+  br_false: RegionId,
+  br_true: RegionId,
+  branch_mark: ScopeMark,
+  fast: IfFast,
+  phase: IfPhase,
+}
+
+/// Active control-flow frame on the iterative generation tree stack.
+type GenNodeFrame = #block(BlockFrame) | #ifFrame(GenIfFrame);
+
+/// Builds a [DepQuery] from [is_break_mode], [target_level], and [primed_targets].
+build_dep_query(
+  is_break_mode: bool,
+  target_level: int | #none,
+  primed_targets: [PrimedTreeTarget],
+) -> DepQuery {
+  psyms = loop i {
+    initial .acc: Set(int) = Set();
+    while i < primed_targets.len;
+    acc' = match primed_targets[i] {
+      #outOfBounds -> acc,
+      pt -> match pt.primed_sym { #none -> acc, s -> acc.insert(s.raw) },
+    };
+  }.acc;
+  DepQuery(is_break_mode:, target_level:, primed_syms: psyms)
+}
+
+/// Extracts the output `EdgeFact` vector for [primed_targets].
+primed_target_facts(primed_targets: [PrimedTreeTarget]) -> [EdgeFact] = loop i {
+  initial .out: [EdgeFact] = [];
+  while i < primed_targets.len;
+  out' = match primed_targets[i] { #outOfBounds -> out.push(edge_fact_unknown()), pt -> out.push(pt.fact) };
+}.out;
+
+/// Matches [targets] against [ptargets], returning `(slot, projection)` pairs.
+find_primed_bind_hits(targets: [BindTarget], ptargets: [PrimedTreeTarget]) -> [(int, LoopBindProj)] = loop i {
+  initial .out: [(int, LoopBindProj)] = [];
+  while i < targets.len;
+  out' = match targets[i] else #outOfBounds -> #wild {
+    #name(s) -> {
+      pos = loop j {
+        initial .found = INVALID_ID;
+        while j < ptargets.len && found < 0;
+        found' = match ptargets[j] {
+          #outOfBounds -> INVALID_ID,
+          pt -> match pt.primed_sym { #none -> INVALID_ID, ps -> if ps.raw == s.raw then j else INVALID_ID },
+        };
+      }.found;
+      if pos >= 0 then out.push((pos, loop_bind_proj(targets, #none, i))) else out
+    },
+    #wild -> out,
+  };
+}.out;
+
+/// Opens a break-mode short-circuit `Gamma` guarding the remainder of [bf] behind `!pred`.
+open_block_short_circuit(ctx: ZirLowerer, bf: BlockFrame, pred: ValueId, span: Span) -> (
+  ZirLowerer,
+  BlockFrame,
+) {
+  parent = ctx.cur_region;
+  bool_f = edge_fact_typed(#bool);
+  (c1, br_true, _) = zir_create_region(ctx, #gammaBranch, []);
+  (c2, tv) = zir_emit_const(c1, br_true, #bool(true), bool_f, span);
+  c3 = zir_set_region_results(c2, br_true, [tv]);
+  (c4, br_false, _) = zir_create_region(c3, #gammaBranch, []);
+  bf1 = bf with { short_circuits = bf.short_circuits.push((parent, pred, br_false, br_true)) };
+  (c4 with { cur_region = br_false }, bf1)
+}
+
+/// Closes all pending short-circuit `Gamma`s on [bf] and rolls back its lexical scope mark.
+finish_block_frame(ctx: ZirLowerer, bf: BlockFrame, cur: [ValueId], span: Span) -> (ZirLowerer, [ValueId]) {
+  empty_sc: [(RegionId, ValueId, RegionId, RegionId)] = [];
+  (c1, cur1) = if bf.short_circuits.len == 0 { (ctx, cur) } else {
+    bool_f = edge_fact_typed(#bool);
+    closed = loop {
+      initial .c = ctx;
+      initial scs = bf.short_circuits;
+      initial .scalar = get_int_or(cur, 0, ZERO_VAL);
+      while scs.len > 0;
+      (rest, item) = scs.pop() else #empty -> (empty_sc, (INVALID_ID, ZERO_VAL, INVALID_ID, INVALID_ID));
+      (parent, pred, br_false, br_true) = item;
+      ca = zir_set_region_results(c, br_false, [scalar]) with { cur_region = parent };
+      (cb, merged) = zir_emit_gamma(ca, parent, pred, [], [br_false, br_true], bool_f, span);
+      c' = cb;
+      scs' = rest;
+      scalar' = merged;
+    };
+    (closed.c, set_int_at(cur, 0, closed.scalar))
+  };
+  (zir_rollback_scope(c1, bf.mark), cur1)
+}
+
+/// Applies a completed primed RHS value [val] to [bf], returning updated `(ctx, cur_vals, bf)`.
+apply_primed_hits(
+  ctx: ZirLowerer,
+  primed_targets: [PrimedTreeTarget],
+  cur_vals: [ValueId],
+  bf: BlockFrame,
+  val: ValueId,
+  span: Span,
+) -> (ZirLowerer, [ValueId], BlockFrame) = match bf.phase {
+  #afterPrimedVal(sid, hits, bind_targets, rhs_sub) -> {
+    c0 = if bind_targets { bind_stmt_targets_simple(ctx, sid, val) } else { ctx };
+    proj_st = loop i {
+      initial .c = c0;
+      initial .vals = cur_vals;
+      while i < hits.len;
+      (slot, proj) = hits[i] else #outOfBounds -> (INVALID_ID, #whole);
+      fact = match primed_targets[slot] { #outOfBounds -> edge_fact_unknown(), pt -> pt.fact };
+      (c1, pv) = match project_zir_loop_val(c.builder, c.cur_region, val, proj, fact, span) {
+        #err(e) -> (c with { err = e }, val),
+        (b1, v1) -> (c with { builder = b1 }, v1),
+      };
+      c' = c1;
+      vals' = if slot >= 0 && slot < vals.len then set_int_at(vals, slot, pv) else vals;
+    };
+    next_phase: BlockPhase = match rhs_sub {
+      #none -> #nextStmt,
+      (rhs, sub_idx) -> #afterBindThenSubExpr(rhs, sub_idx),
+    };
+    (proj_st.c, proj_st.vals, bf with { phase = next_phase })
+  },
+  _ -> (ctx, cur_vals, bf),
+};
+
+/// Classifies break-only `if` fast paths (`#directThen`, `#directElse`, `#full`).
+classify_if_fast_query(
+  ctx: ZirLowerer,
+  dep_cache: TreeDepCache,
+  q: DepQuery,
+  break_levels: Map(StmtId, int),
+  then_branch: ExprId,
+  else_branch: ExprId | #none,
+) -> (TreeDepCache, IfFast) = if !q.is_break_mode { (dep_cache, #full) } else {
+  (c1, else_act) = match else_branch {
+    #none -> (dep_cache, false),
+    eb -> tree_dep_is_active(dep_cache, ctx.ast, q, break_levels, eb),
+  };
+  (c2, then_act) = tree_dep_is_active(c1, ctx.ast, q, break_levels, then_branch);
+  fast: IfFast = if !else_act && is_direct_break_block(ctx.ast, then_branch) {
+    #directThen
+  } else if !then_act {
+    match else_branch {
+      #none -> #full,
+      eb -> if is_direct_break_block(ctx.ast, eb) then #directElse else #full,
+    }
+  } else { #full };
+  (c2, fast)
+};
+
+/// Emits the merging `Gamma` for a completed [GenIfFrame].
+emit_gamma_for_if(ctx: ZirLowerer, iff: GenIfFrame, facts: [EdgeFact], span: Span) -> (
+  ZirLowerer,
+  [ValueId],
+) {
+  brs = [iff.br_false, iff.br_true];
+  match builder_emit_gamma(ctx.builder, iff.parent, iff.cond_val, [], brs, facts, span) {
+    #err(ze) -> (ctx with { err = #zir(ze) }, iff.entry_vals),
+    (b1, _, outs) -> (ctx with { builder = b1 }, outs),
+  }
+}
+
+/// Binds plain `#name` targets of bind statement [sid] to [val] in [ctx].
+local bind_stmt_targets_simple(
+  ctx: ZirLowerer,
+  sid: StmtId,
+  val: ValueId,
+) -> ZirLowerer = match stmt_bind_parts(ctx.ast, sid) {
+  #none -> ctx,
+  (targets, _) -> {
+    bspan = match arena_stmt_span(ctx.ast, sid) { #none -> span_synthetic(), s -> s };
+    loop i {
+      initial .c = ctx;
+      while i < targets.len;
+      c' = match targets[i] else #outOfBounds -> #wild {
+        #name(s) -> match c.binder_defs.get(sym_span_key(s, bspan)) {
+          #notFound -> c,
+          did -> zir_bind_def(c, did, s, val),
+        },
+        #wild -> c,
+      };
+    }.c
+  },
+};
+
+/// Fallback empty [BlockFrame] used only in unreachable pop-empty branches.
+empty_block_frame(ctx: ZirLowerer) -> BlockFrame = BlockFrame(
+  stmts: [],
+  tail: #none,
+  plan: BlockDepPlan(
+    block_expr: INVALID_ID,
+    read_syms: [],
+    writes_primed: false,
+    needed_stmt: [],
+    bind_needed: [],
+    rhs_active: [],
+    suffix_active: [],
+    tail_active: false,
+  ),
+  idx: 0,
+  mark: zir_scope_mark(ctx),
+  short_circuits: [],
+  phase: #nextStmt,
+);
+
+/// Emits a multi-output `Gamma` merging carried primed state slots across `(else_vals, then_vals)`.
+///
+/// Mirrors multi-slot state-merge emission in `lower_gen_branch.rs`.
+emit_gen_branch_merge_gamma_impl(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  cond_val: ValueId,
+  else_vals: [ValueId],
+  then_vals: [ValueId],
+  slot_facts: [EdgeFact],
+  span: Span,
+) -> (ZirLowerer, [ValueId]) {
+  (c1, else_rid, _) = zir_create_region(ctx, #gammaBranch, []);
+  c2 = zir_set_region_results(c1, else_rid, else_vals);
+  (c3, then_rid, _) = zir_create_region(c2, #gammaBranch, []);
+  c4 = zir_set_region_results(c3, then_rid, then_vals);
+  match builder_emit_gamma(c4.builder, parent, cond_val, [], [else_rid, then_rid], slot_facts, span) {
+    #err(ze) -> (c4 with { err = #zir(ze) }, else_vals),
+    (b1, _, outs) -> (c4 with { builder = b1 }, outs),
+  }
+}
+
+/// Emits a single-slot boolean merge `Gamma` combining break flags across branches.
+emit_gen_break_merge_impl(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  cond_val: ValueId,
+  else_broke: ValueId,
+  then_broke: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c1, else_rid, _) = zir_create_region(ctx, #gammaBranch, []);
+  c2 = zir_set_region_results(c1, else_rid, [else_broke]);
+  (c3, then_rid, _) = zir_create_region(c2, #gammaBranch, []);
+  c4 = zir_set_region_results(c3, then_rid, [then_broke]);
+  zir_emit_gamma(c4, parent, cond_val, [], [else_rid, then_rid], edge_fact_typed(#bool), span)
+}

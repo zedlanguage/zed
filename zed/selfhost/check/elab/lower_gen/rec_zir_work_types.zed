@@ -1,0 +1,270 @@
+//! Shared worklist opcodes, carrier edge-fact bundle, frame builders, and abort-atom guard emitters backing
+//! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir_work.rs `check.elab.lower_gen.rec_zir_work*`
+//! (`design/04-01 §5.3`, `R4-02a`).
+//!
+//! Mirrors shared types and helpers from `crates/zed-check/src/elab/lower_gen/rec_zir_work.rs` and
+//! `rec_zir_work_ops.rs` so the Zed module import DAG stays strictly acyclic.
+
+import span.types.{Span};
+
+import zir.builder_emit.{builder_emit_gamma};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_set_region_results,
+};
+
+import check.s4_core.plan_types.{AbortAtomCheck, RecShapeGraph};
+
+/// Worklist opcode tag for entering a `ShapeNode` (`0`).
+OP_ENTER = 0;
+
+/// Worklist opcode tag for rebuilding an atom, tuple, or record from popped child results (`1`).
+OP_REBUILD = 1;
+
+/// Worklist opcode tag for applying a fold algebra to a contracted layer (`2`).
+OP_APPLY_ALG = 2;
+
+/// Worklist opcode tag for collecting evaluated array elements (`3`).
+OP_ARR_COLLECT = 3;
+
+/// Worklist opcode tag for collecting evaluated map values (`4`).
+OP_MAP_COLLECT = 4;
+
+/// Tuple slot index for the opcode field in a 4-slot work-stack frame (`0`).
+FRAME_SLOT_OP = 0;
+
+/// Tuple slot index for the node/member id field in a 4-slot work-stack frame (`1`).
+FRAME_SLOT_ID = 1;
+
+/// Tuple slot index for the value payload field in a 4-slot work-stack frame (`2`).
+FRAME_SLOT_VAL = 2;
+
+/// Tuple slot index for the auxiliary state field in a 4-slot work-stack frame (`3`).
+FRAME_SLOT_AUX = 3;
+
+/// Tuple slot index for the remaining stack in an `#arrayPop` result pair (`0`).
+POP_SLOT_REST = 0;
+
+/// Tuple slot index for the popped item in an `#arrayPop` result pair (`1`).
+POP_SLOT_ITEM = 1;
+
+/// Zero integer constant used for unused frame slots and initial indices (`0`).
+ZERO_INT = 0;
+
+/// One integer constant used for loop index increments (`1`).
+ONE_INT = 1;
+
+/// Unpacked per-iteration worklist step environment passed to every opcode branch builder.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work.rs::StepEnv`.
+struct StepEnv {
+  work_rest: ValueId,
+  res: ValueId,
+  cbs: ValueId,
+  id: ValueId,
+  val: ValueId,
+  aux: ValueId,
+  prev_abort_v: ValueId,
+}
+
+/// Precomputed ZIR `EdgeFact` bundle shared across the general `Theta` worklist driver.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work.rs::WorkTypes`.
+struct WorkTypes {
+  int_f: EdgeFact,
+  bool_f: EdgeFact,
+  unk_f: EdgeFact,
+  frame_f: EdgeFact,
+  work_f: EdgeFact,
+  res_f: EdgeFact,
+  cbs_f: EdgeFact,
+  abort_f: EdgeFact,
+  any_abort: bool,
+}
+
+/// Returns `true` when any fold member or mapper in [shape] can abort on failure atoms.
+local shape_has_any_abort(shape: RecShapeGraph) -> bool {
+  mem_abort = loop i {
+    initial .hit = false;
+    while i < shape.members.len && !hit;
+    hit' = match shape.members[i] {
+      #outOfBounds -> false,
+      m -> match m.abort_atoms { #none -> false, _ -> true },
+    };
+  }.hit;
+  if mem_abort { true } else {
+    loop i {
+      initial .hit = false;
+      while i < shape.mapper_aborts.len && !hit;
+      hit' = match shape.mapper_aborts[i] {
+        #outOfBounds -> false,
+        opt -> match opt { #none -> false, _ -> true },
+      };
+    }.hit
+  }
+}
+
+/// Constructs a [WorkTypes] edge-fact bundle for [shape] and call result fact [ret_fact].
+///
+/// Mirrors `WorkTypes::new`.
+work_types_new(shape: RecShapeGraph, ret_fact: EdgeFact) -> WorkTypes {
+  fn_ty: ZirType = #func([#unknown], [#unknown]);
+  frame_ty: ZirType = #tuple([#int, #int, #unknown, #unknown]);
+  any_abort = shape_has_any_abort(shape);
+  abort_f = if any_abort then ret_fact else edge_fact_typed(#int);
+  WorkTypes(
+    int_f: edge_fact_typed(#int),
+    bool_f: edge_fact_typed(#bool),
+    unk_f: edge_fact_unknown(),
+    frame_f: edge_fact_typed(frame_ty),
+    work_f: edge_fact_typed(#array(frame_ty)),
+    res_f: edge_fact_typed(#array(#unknown)),
+    cbs_f: edge_fact_typed(#array(fn_ty)),
+    abort_f:,
+    any_abort:,
+  )
+}
+
+/// Returns the 4-element `[work, res, aborted, abort_val]` output edge facts for one worklist step.
+///
+/// Mirrors `WorkTypes::step_facts`.
+work_types_step_facts(wt: WorkTypes) -> [EdgeFact] = [wt.work_f, wt.res_f, wt.bool_f, wt.abort_f];
+
+/// Emits a multi-output `Gamma` node into [rid] on [ctx], recording any builder error on `ctx.err`.
+zir_emit_gamma_multi(
+  ctx: ZirLowerer,
+  rid: RegionId,
+  pred: ValueId,
+  fwd: [ValueId],
+  branches: [RegionId],
+  out_facts: [EdgeFact],
+  span: Span,
+) -> (ZirLowerer, [ValueId]) = match builder_emit_gamma(
+  ctx.builder,
+  rid,
+  pred,
+  fwd,
+  branches,
+  out_facts,
+  span,
+) {
+  #err(ze) -> (ctx with { err = #zir(ze) }, []),
+  (b1, _, outs) -> (ctx with { builder = b1 }, outs),
+};
+
+/// Emits an integer constant [n] typed with `wt.int_f` inside [reg].
+///
+/// Mirrors `rec_zir_work_ops.rs::emit_i64`.
+emit_i64_wt(ctx: ZirLowerer, reg: RegionId, n: int, wt: WorkTypes, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = zir_emit_const(ctx, reg, #int(n), wt.int_f, span);
+
+/// Constructs a 4-slot `(op, id, val, aux)` work-stack frame tuple inside [reg].
+///
+/// Mirrors `rec_zir_work_ops.rs::emit_frame`.
+emit_frame_wt(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  op: int,
+  id: int,
+  val: ValueId,
+  aux: ValueId,
+  wt: WorkTypes,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c1, op_c) = emit_i64_wt(ctx, reg, op, wt, span);
+  (c2, id_c) = emit_i64_wt(c1, reg, id, wt, span);
+  zir_emit_prim(c2, reg, #tupleMake, [op_c, id_c, val, aux], wt.frame_f, span)
+}
+
+/// Constructs and pushes a 4-slot `(op, id, val, aux)` frame onto work stack [work] inside [reg].
+///
+/// Mirrors `rec_zir_work_ops.rs::push_frame`.
+push_frame_wt(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  work: ValueId,
+  op: int,
+  id: int,
+  val: ValueId,
+  aux: ValueId,
+  wt: WorkTypes,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c1, fr) = emit_frame_wt(ctx, reg, op, id, val, aux, wt, span);
+  zir_emit_prim(c1, reg, #arrayPush, [work, fr], wt.work_f, span)
+}
+
+/// Emits a boolean predicate testing whether [val] matches mid-tour abort check [chk].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work.rs::emit_abort_pred`.
+emit_abort_pred(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  val: ValueId,
+  chk: AbortAtomCheck,
+  wt: WorkTypes,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c1, is_any) = zir_emit_prim(ctx, reg, #isAnyAtom, [val], wt.bool_f, span);
+  match chk {
+    #anyAtom -> (c1, is_any),
+    #specificAtoms(tags) -> {
+      (c2, br_no, _) = zir_create_region(c1, #gammaBranch, []);
+      (c3, f_b) = zir_emit_const(c2, br_no, #bool(false), wt.bool_f, span);
+      c4 = zir_set_region_results(c3, br_no, [f_b]);
+      (c5, br_yes, _) = zir_create_region(c4, #gammaBranch, []);
+      (c6, acc0) = zir_emit_const(c5, br_yes, #bool(false), wt.bool_f, span);
+      st = loop i {
+        initial .c = c6;
+        initial .acc = acc0;
+        while i < tags.len;
+        (c', acc') = match tags[i] {
+          #outOfBounds -> (c, acc),
+          t -> {
+            (ca, hit) = zir_emit_prim(c, br_yes, #atomIs(t), [val], wt.bool_f, span);
+            zir_emit_prim(ca, br_yes, #or, [acc, hit], wt.bool_f, span)
+          },
+        };
+      };
+      c7 = zir_set_region_results(st.c, br_yes, [st.acc]);
+      zir_emit_gamma(c7, reg, is_any, [], [br_no, br_yes], wt.bool_f, span)
+    },
+  }
+}
+
+/// Checks mid-tour abort predicate [chk] on [val], either pushing onto [res] or flagging immediate abort.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work.rs::emit_maybe_abort_push`.
+emit_maybe_abort_push(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  work: ValueId,
+  res: ValueId,
+  val: ValueId,
+  chk: AbortAtomCheck,
+  wt: WorkTypes,
+  span: Span,
+) -> (ZirLowerer, [ValueId]) {
+  (c1, is_abort) = emit_abort_pred(ctx, reg, val, chk, wt, span);
+  (c2, br_ok, _) = zir_create_region(c1, #gammaBranch, []);
+  (c3, f_b) = zir_emit_const(c2, br_ok, #bool(false), wt.bool_f, span);
+  (c4, z_a) = zir_emit_const(c3, br_ok, #int(ZERO_INT), wt.abort_f, span);
+  (c5, pushed) = zir_emit_prim(c4, br_ok, #arrayPush, [res, val], wt.res_f, span);
+  c6 = zir_set_region_results(c5, br_ok, [work, pushed, f_b, z_a]);
+  (c7, br_ab, _) = zir_create_region(c6, #gammaBranch, []);
+  (c8, t_b) = zir_emit_const(c7, br_ab, #bool(true), wt.bool_f, span);
+  c9 = zir_set_region_results(c8, br_ab, [work, res, t_b, val]);
+  (c10, g) = zir_emit_gamma_multi(c9, reg, is_abort, [], [br_ok, br_ab], work_types_step_facts(wt), span);
+  if g.len == ZERO_INT then (c10, [work, res, is_abort, val]) else (c10, g)
+}

@@ -1,44 +1,91 @@
-//! Iterative ZIR `for`-comprehension state machine (`Init -> Guard -> Body -> Push -> Theta`).
+//! Strictly iterative RVSDG `Theta` lowering for checked `Expr::For` loops across `Range`, `Array`, `Set`,
+//! and `Map` generators, supporting multi-generator nesting, `k -> v` binders, `where` guards, lazy
+//! `while`/`until` stops with failure-atom bubbling, and conditional `break;` checkpoints.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_gen_for.rs
+
+import intern.interner.{SymId};
 
 import span.types.{Span};
 
 import syntax.ast.expr.{ForGen};
 
-import syntax.ast.ids.{ExprId};
+import syntax.ast.ids.{ExprId, StmtId};
 
-import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
 
 import zir.ir_ids.{RegionId, ValueId};
 
-import check.elab.lower_expr_step.{
-  ZirLowerer,
-  zir_emit_const,
-  zir_emit_prim,
-  zir_emit_theta,
-  zir_set_region_results,
+import check.elab.block_elab.destruct.{stmt_expr_part};
+
+import check.elab.block_elab.stdio_push.{collect_stdio_push_ports};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_expr_fact};
+
+import check.elab.lower_gen.for_theta.{ForThetaInit, init_for_lower_state, split_for_body};
+
+import check.elab.lower_gen_branch.{
+  GenTreeState,
+  gen_tree_state_new_break,
+  resume_gen_tree_stmt,
+  resume_gen_tree_val,
+  start_gen_tree,
 };
 
-import check.elab.lower_gen.for_theta.{ForThetaInit, init_for_lower_state};
+import check.elab.lower_gen_branch.helpers.{TreeStep};
 
-import check.elab.lower_gen_for_ops.{ForIterKind, for_rank_fact};
+import check.elab.lower_gen_break.{subtree_has_break};
 
-import check.s4_core.util.{get_int_or};
+import check.elab.lower_gen_for_close.{
+  ForGuardGamma,
+  alloc_for_theta_entry,
+  finish_for_theta_push_impl,
+  for_acc_fact_of,
+  unpack_nested_gen_triple,
+};
 
-/// Active lowering stage for one `for` comprehension.
-///
-/// Mirrors `crates/zed-check/src/elab/lower_gen_for.rs::ForStage`.
-type ForStage = #evalIter | #evalGuard | #evalBody | #done;
+import check.elab.lower_gen_for_ops.{ForBodyItem, ForIterInfo, ForIterKind, classify_for_iter_full};
 
-/// Guard `Gamma` frame opened around an optional `where` clause in a `for` loop.
-///
-/// Mirrors `ForGuardGamma`.
-struct ForGuardGamma { owner: RegionId, guard_val: ValueId, pass_rid: RegionId }
+import check.elab.lower_gen_for_steps.{
+  ForGammaKind,
+  close_for_theta_all,
+  emit_for_body_push_and_err,
+  emit_for_normal_cont,
+  open_and_append_for_gamma,
+  slice_tail_gens,
+};
+
+import check.s4_core.util.{get_int_or, set_int_at};
+
+import check.s4_core.zir_step_types.{ScopeMark};
+
+/// Sentinel invalid region or handle id.
+local INVALID_ID = -1;
+
+/// Fixed slot index for output accumulator.
+local SLOT_ACC = 3;
+
+/// Active lowering stage for one `for` comprehension (`lower_gen_for.rs::ForStage`).
+type ForStage = #evalIter
+  | #afterNestedGen
+  | #evalGuard
+  | #evalWhile
+  | #bodyItems
+  | #saveBareBody
+  | #evalBreakVal
+  | #evalBreakStmt
+  | #evalBody
+  | #evalUntil
+  | #done;
+
+/// Next driver action returned by [advance_for_theta].
+type ForAdvance = #continue
+  | #evalExpr(ExprId)
+  | #execStmt(StmtId)
+  | #enterNested([ForGen], ExprId | #none, ExprId, ValueId, EdgeFact, Span)
+  | #finished(ValueId);
 
 /// Complete state threaded across iterative lowering of one `for` comprehension.
-///
-/// Mirrors `crates/zed-check/src/elab/lower_gen_for.rs::ForLowerState`.
 struct ForLowerState {
   for_expr: ExprId,
   gens: [ForGen],
@@ -48,11 +95,37 @@ struct ForLowerState {
   theta: ForThetaInit | #none,
   out_fact: EdgeFact,
   span: Span,
+  parent: RegionId,
+  iter_guard: (RegionId, ValueId, RegionId, RegionId, ValueId) | #none,
+  inherited_acc: ValueId | #none,
+  while_conds: [ExprId],
+  guard_idx: int,
+  body_items: [ForBodyItem],
+  post_items: [ForBodyItem],
+  item_idx: int,
+  in_post_items: bool,
+  until_conds: [ExprId],
+  body_tail: ExprId | #none,
+  saved_body_val: ValueId | #none,
+  is_empty_body: bool,
+  iter_info: ForIterInfo,
+  br_zero: RegionId,
+  br_run: RegionId,
+  enter_pred: ValueId,
+  theta_body: RegionId,
+  cur_reg: RegionId,
+  cur_params: [ValueId],
+  outer_fwd: [ValueId],
+  port_syms: [SymId],
+  next_acc: ValueId,
+  next_stopped: ValueId,
+  next_err: ValueId,
+  scope_mark: ScopeMark,
+  active_tree: GenTreeState | #none,
+  gammas: [ForGuardGamma],
 }
 
 /// Initializes a [ForLowerState] ready to evaluate its first generator iterable.
-///
-/// Mirrors `enter_for_zir`.
 for_lower_state_new(
   for_expr: ExprId,
   gens: [ForGen],
@@ -69,6 +142,34 @@ for_lower_state_new(
   theta: #none,
   out_fact:,
   span:,
+  parent: INVALID_ID,
+  iter_guard: #none,
+  inherited_acc: #none,
+  while_conds: [],
+  guard_idx: 0,
+  body_items: [],
+  post_items: [],
+  item_idx: 0,
+  in_post_items: false,
+  until_conds: [],
+  body_tail: #none,
+  saved_body_val: #none,
+  is_empty_body: false,
+  iter_info: classify_for_iter_full(edge_fact_unknown()),
+  br_zero: INVALID_ID,
+  br_run: INVALID_ID,
+  enter_pred: 0,
+  theta_body: INVALID_ID,
+  cur_reg: INVALID_ID,
+  cur_params: [],
+  outer_fwd: [],
+  port_syms: [],
+  next_acc: 0,
+  next_stopped: 0,
+  next_err: 0,
+  scope_mark: ScopeMark(def_undo_len: 0, sym_undo_len: 0),
+  active_tree: #none,
+  gammas: [],
 );
 
 /// Initializes the `Theta` body region of [st] once the iterable [iter_val] has been lowered.
@@ -80,31 +181,319 @@ attach_for_theta_init(ctx: ZirLowerer, st: ForLowerState, iter_val: ValueId, kin
   (c1 with { cur_region = init.body_rid }, st with { theta = init, stage = #evalBody })
 }
 
-/// Completes a `for` comprehension `Theta` loop after one element value [elem_out] has been produced.
-///
-/// Mirrors `advance_for_theta`.
-finish_for_theta_push(ctx: ZirLowerer, init: ForThetaInit, elem_out: ValueId) -> (ZirLowerer, ValueId) {
-  int_f = for_rank_fact();
-  bool_f = edge_fact_typed(#bool);
-  (c1, pushed) = zir_emit_prim(
+/// Sets up the full RVSDG `Theta` entry, atom-error guard, port threading, and element binders for [st].
+setup_for_theta_entry(ctx: ZirLowerer, st: ForLowerState, raw_iter_val: ValueId) -> (
+  ZirLowerer,
+  ForLowerState,
+) {
+  parent0 = if st.parent >= 0 then st.parent else ctx.cur_region;
+  clause = st.gens[0] else #outOfBounds -> ForGen(binders: [], iter: st.for_expr, span: st.span);
+  (_, iter_ef) = zir_expr_fact(ctx, clause.iter);
+  info = classify_for_iter_full(iter_ef);
+  split = split_for_body(ctx.ast, st.body);
+  is_empty = split.body_tail is #none && split.body_items.len == 0 && split.post_items.len == 0;
+  ports = collect_stdio_push_ports(ctx.ast, ctx.interner, st.body);
+  (c1, e) = alloc_for_theta_entry(
     ctx,
-    init.body_rid,
-    #arrayPush,
-    [init.acc_param, elem_out],
-    init.out_fact,
-    init.span,
+    parent0,
+    clause,
+    info,
+    st.body,
+    is_empty,
+    st.inherited_acc,
+    ports,
+    raw_iter_val,
+    st.span,
   );
-  (c2, one_v) = zir_emit_const(c1, init.body_rid, #int(1), int_f, init.span);
-  (c3, next_i) = zir_emit_prim(c2, init.body_rid, #add, [init.rank_param, one_v], int_f, init.span);
-  (c4, cond_v) = zir_emit_prim(c3, init.body_rid, #lt, [next_i, init.len_val], bool_f, init.span);
-  c5 = zir_set_region_results(c4, init.body_rid, [cond_v, next_i, pushed]);
-  (c6, outs) = zir_emit_theta(
-    c5 with { cur_region = init.parent },
-    init.parent,
-    init.body_rid,
-    [init.zero_val, init.init_out],
-    [int_f, init.out_fact],
-    init.span,
-  );
-  (c6, get_int_or(outs, 1, init.init_out))
+  s1 = st with {
+    parent = e.parent,
+    iter_guard = e.iter_guard,
+    while_conds = split.while_conds,
+    body_items = split.body_items,
+    post_items = split.post_items,
+    until_conds = split.until_conds,
+    body_tail = split.body_tail,
+    is_empty_body = is_empty,
+    iter_info = info,
+    br_zero = e.br_zero,
+    br_run = e.br_run,
+    enter_pred = e.enter_pred,
+    theta_body = e.theta_body,
+    cur_reg = e.theta_body,
+    cur_params = e.cur_params,
+    outer_fwd = e.outer_fwd,
+    port_syms = ports,
+    scope_mark = e.scope_mark,
+  };
+  (c1, s1)
 }
+
+/// Advances [st] through its iterative `for`-comprehension state machine until it needs an expression,
+/// statement, nested generator, or finishes with a final `ValueId`.
+advance_for_theta(ctx: ZirLowerer, st: ForLowerState, val_opt: ValueId | #none) -> (
+  ZirLowerer,
+  ForLowerState,
+  ForAdvance,
+) {
+  res = loop {
+    initial .c = ctx;
+    initial .s = st;
+    initial .v = val_opt;
+    initial .out: ForAdvance = #continue;
+    while out is #continue;
+    (c1, s1, adv) = step_for_once(c, s, v);
+    c' = c1;
+    s' = s1;
+    v' = #none;
+    out' = adv;
+  };
+  (res.c, res.s, res.out)
+}
+
+/// Executes one state transition of [st], returning `#continue` or a driver action.
+local step_for_once(ctx: ZirLowerer, st: ForLowerState, val_opt: ValueId | #none) -> (
+  ZirLowerer,
+  ForLowerState,
+  ForAdvance,
+) = match st.stage {
+  #evalIter -> {
+    (c1, s1) = setup_for_theta_entry(ctx, st, match val_opt { #none -> 0, v -> v });
+    if s1.gens.len > 1 {
+      acc_v = get_int_or(s1.cur_params, SLOT_ACC, 0);
+      adv = #enterNested(slice_tail_gens(s1.gens), s1.guard, s1.body, acc_v, s1.out_fact, s1.span);
+      (c1, s1 with { stage = #afterNestedGen }, adv)
+    } else {
+      match s1.guard {
+        #none -> if s1.while_conds.len > 0 {
+          (
+            c1,
+            s1 with { guard_idx = 0, stage = #evalWhile },
+            #evalExpr(get_int_or(s1.while_conds, 0, INVALID_ID)),
+          )
+        } else { (c1, s1 with { stage = #bodyItems }, #continue) },
+        g_expr -> (c1, s1 with { stage = #evalGuard }, #evalExpr(g_expr)),
+      }
+    }
+  },
+  #afterNestedGen -> {
+    acc_f = for_acc_fact_of(ctx, st.body, st.is_empty_body);
+    tr = match val_opt { #none -> 0, v -> v };
+    (c1, na, stp, ev, cont) = unpack_nested_gen_triple(ctx, st.cur_reg, st.cur_params, acc_f, tr, st.span);
+    s1 = st with { next_acc = na, next_stopped = stp, next_err = ev };
+    (c2, out_v) = finish_for_theta_full(c1, s1, cont);
+    (c2, s1 with { stage = #done }, #finished(out_v))
+  },
+  #evalGuard -> {
+    (c1, s1) = match st.guard {
+      #none -> (ctx, st),
+      ge -> apply_for_gamma(ctx, st, #guardStep(ge, match val_opt { #none -> 0, v -> v }), true, false),
+    };
+    if s1.while_conds.len > 0 {
+      (
+        c1,
+        s1 with { guard_idx = 0, stage = #evalWhile },
+        #evalExpr(get_int_or(s1.while_conds, 0, INVALID_ID)),
+      )
+    } else { (c1, s1 with { stage = #bodyItems }, #continue) }
+  },
+  #evalWhile -> {
+    ce = get_int_or(st.while_conds, st.guard_idx, INVALID_ID);
+    (c1, s1) = apply_for_gamma(ctx, st, #guardStep(ce, match val_opt { #none -> 0, v -> v }), false, false);
+    nidx = s1.guard_idx + 1;
+    if nidx < s1.while_conds.len {
+      (c1, s1 with { guard_idx = nidx }, #evalExpr(get_int_or(s1.while_conds, nidx, INVALID_ID)))
+    } else { (c1, s1 with { guard_idx = nidx, stage = #bodyItems }, #continue) }
+  },
+  #bodyItems -> step_for_body_items(ctx, st),
+  #saveBareBody -> (
+    ctx,
+    st with { saved_body_val = val_opt, in_post_items = true, item_idx = 0, stage = #bodyItems },
+    #continue,
+  ),
+  #evalBreakVal -> step_for_break_tree(ctx, st, val_opt),
+  #evalBreakStmt -> step_for_break_tree(ctx, st, #none),
+  #evalBody -> handle_after_for_body(ctx, st, val_opt),
+  #evalUntil -> handle_after_for_until(ctx, st, match val_opt { #none -> 0, v -> v }),
+  #done -> (ctx, st, #finished(st.next_acc)),
+};
+
+/// Steps one item from `st.body_items` or `st.post_items`, dispatching `break` trees and body tail.
+local step_for_body_items(ctx: ZirLowerer, st: ForLowerState) -> (ZirLowerer, ForLowerState, ForAdvance) {
+  items = if st.in_post_items then st.post_items else st.body_items;
+  if st.item_idx < items.len {
+    item = items[st.item_idx] else #outOfBounds -> #stmt(INVALID_ID);
+    s1 = st with { item_idx = st.item_idx + 1 };
+    match item {
+      #stmt(sid) -> match stmt_expr_part(ctx.ast, sid) {
+        #none -> (ctx, s1, #execStmt(sid)),
+        eid -> if subtree_has_break(ctx.ast, eid) {
+          (c1, tree1, step) = start_gen_tree(ctx, gen_tree_state_new_break(eid, #none, s1.span), eid, Map());
+          dispatch_for_break_tree(c1, s1, tree1, step)
+        } else { (ctx, s1, #execStmt(sid)) },
+      },
+      #guard(g_e) -> (
+        ctx,
+        s1 with { stage = #evalWhile, while_conds = [g_e], guard_idx = 0 },
+        #evalExpr(g_e),
+      ),
+      #breakStmt(_) -> {
+        (c1, tv) = zir_emit_const(ctx, s1.cur_reg, #bool(true), edge_fact_typed(#bool), s1.span);
+        (c2, s2) = apply_for_gamma(c1, s1, #breakPred(tv, #none), false, true);
+        (c2, s2, #continue)
+      },
+      #yieldExpr(e) -> (ctx, s1 with { stage = #evalBody }, #evalExpr(e)),
+    }
+  } else if !st.in_post_items && st.post_items.len > 0 {
+    match st.body_tail {
+      #none -> (ctx, st with { in_post_items = true, item_idx = 0 }, #continue),
+      t -> (ctx, st with { stage = #saveBareBody }, #evalExpr(t)),
+    }
+  } else {
+    s1 = st with { stage = #evalBody };
+    match st.saved_body_val {
+      #none -> match st.body_tail { #none -> (ctx, s1, #continue), t -> (ctx, s1, #evalExpr(t)) },
+      _ -> (ctx, s1, #continue),
+    }
+  }
+}
+
+/// Resumes an active break-tree lowering inside a `for` loop body.
+local step_for_break_tree(ctx: ZirLowerer, st: ForLowerState, val_opt: ValueId | #none) -> (
+  ZirLowerer,
+  ForLowerState,
+  ForAdvance,
+) = match st.active_tree {
+  #none -> (ctx, st with { stage = #bodyItems }, #continue),
+  tree -> {
+    (c1, tree1, step) = match val_opt {
+      #none -> resume_gen_tree_stmt(ctx, tree, Map()),
+      v -> resume_gen_tree_val(ctx, tree, v, Map()),
+    };
+    dispatch_for_break_tree(c1, st with { active_tree = #none }, tree1, step)
+  },
+};
+
+/// Dispatches a [TreeStep] returned by `lower_gen_branch` inside a `for` loop body.
+local dispatch_for_break_tree(ctx: ZirLowerer, st: ForLowerState, tree: GenTreeState, step: TreeStep) -> (
+  ZirLowerer,
+  ForLowerState,
+  ForAdvance,
+) = match step {
+  #evalExpr(e) -> (ctx, st with { active_tree = tree, stage = #evalBreakVal }, #evalExpr(e)),
+  #execStmt(sid) -> (ctx, st with { active_tree = tree, stage = #evalBreakStmt }, #execStmt(sid)),
+  #done(vals) -> {
+    (c1, s1) = apply_for_gamma(ctx, st, #breakPred(get_int_or(vals, 0, 0), #none), false, true);
+    (c1, s1 with { stage = #bodyItems }, #continue)
+  },
+};
+
+/// Handles completion of the per-element body expression, pushing into the accumulator and running `until`.
+local handle_after_for_body(ctx: ZirLowerer, st: ForLowerState, val_opt: ValueId | #none) -> (
+  ZirLowerer,
+  ForLowerState,
+  ForAdvance,
+) {
+  (c1, next_acc, next_err) = emit_for_body_push_and_err(
+    ctx,
+    st.cur_reg,
+    st.cur_params,
+    st.body,
+    st.is_empty_body,
+    st.saved_body_val,
+    val_opt,
+    st.span,
+  );
+  s1 = st with { next_acc = next_acc, next_err = next_err };
+  if s1.until_conds.len > 0 {
+    (c1, s1 with { guard_idx = 0, stage = #evalUntil }, #evalExpr(get_int_or(s1.until_conds, 0, INVALID_ID)))
+  } else {
+    (c2, stopped, _, cont) = emit_for_normal_cont(c1, s1.cur_reg, s1.cur_params, s1.span);
+    s2 = s1 with { next_stopped = stopped };
+    (c3, out_v) = finish_for_theta_full(c2, s2, cont);
+    (c3, s2 with { stage = #done }, #finished(out_v))
+  }
+}
+
+/// Handles one `until` guard condition value and finishes the `Theta` when all `until` clauses pass.
+local handle_after_for_until(ctx: ZirLowerer, st: ForLowerState, u_val: ValueId) -> (
+  ZirLowerer,
+  ForLowerState,
+  ForAdvance,
+) {
+  ce = get_int_or(st.until_conds, st.guard_idx, INVALID_ID);
+  s0 = st with { cur_params = set_int_at(st.cur_params, SLOT_ACC, st.next_acc) };
+  (c1, s1) = apply_for_gamma(ctx, s0, #guardStep(ce, u_val), false, true);
+  nidx = s1.guard_idx + 1;
+  if nidx < s1.until_conds.len {
+    (c1, s1 with { guard_idx = nidx }, #evalExpr(get_int_or(s1.until_conds, nidx, INVALID_ID)))
+  } else {
+    (c2, stopped, err_v, cont) = emit_for_normal_cont(c1, s1.cur_reg, s1.cur_params, s1.span);
+    s2 = s1 with {
+      next_acc = get_int_or(s1.cur_params, SLOT_ACC, 0),
+      next_stopped = stopped,
+      next_err = err_v,
+    };
+    (c3, out_v) = finish_for_theta_full(c2, s2, cont);
+    (c3, s2 with { stage = #done }, #finished(out_v))
+  }
+}
+
+/// Unwinds opened guard `Gamma`s, emits the `Theta` and outer zero-length `Gamma`, and closes `iter_guard`.
+finish_for_theta_full(ctx: ZirLowerer, st: ForLowerState, cont_val: ValueId) -> (
+  ZirLowerer,
+  ValueId,
+) = close_for_theta_all(
+  ctx,
+  st.parent,
+  st.br_zero,
+  st.br_run,
+  st.enter_pred,
+  st.theta_body,
+  st.cur_reg,
+  st.cur_params,
+  st.outer_fwd,
+  st.iter_info.iter_src_fact,
+  st.body,
+  st.is_empty_body,
+  st.port_syms,
+  st.scope_mark,
+  st.inherited_acc,
+  st.iter_guard,
+  st.gammas,
+  cont_val,
+  st.next_acc,
+  st.next_stopped,
+  st.next_err,
+  st.span,
+);
+
+/// Opens guard-step or break `Gamma`s on [st] and appends them to `st.gammas`.
+local apply_for_gamma(
+  ctx: ZirLowerer,
+  st: ForLowerState,
+  kind: ForGammaKind,
+  continue_on_skip: bool,
+  skip_is_true_branch: bool,
+) -> (ZirLowerer, ForLowerState) {
+  (c1, run_reg, run_p, gs) = open_and_append_for_gamma(
+    ctx,
+    st.cur_reg,
+    st.cur_params,
+    st.iter_info.iter_src_fact,
+    st.body,
+    st.is_empty_body,
+    st.port_syms,
+    st.gammas,
+    kind,
+    continue_on_skip,
+    skip_is_true_branch,
+    st.span,
+  );
+  (c1, st with { cur_reg = run_reg, cur_params = run_p, gammas = gs })
+}
+
+/// Completes a `for` comprehension `Theta` loop after one element value [elem_out] has been produced.
+finish_for_theta_push(ctx: ZirLowerer, init: ForThetaInit, elem_out: ValueId) -> (
+  ZirLowerer,
+  ValueId,
+) = finish_for_theta_push_impl(ctx, init, elem_out);

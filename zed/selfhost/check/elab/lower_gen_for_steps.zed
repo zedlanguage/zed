@@ -1,0 +1,204 @@
+//! Pure step-helper routines backing `lower_gen_for.zed` (generator tail slicing, body push, normal
+//! continuation emission, guard-gamma opening, and combined `Theta` closing).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_for.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
+
+import check.elab.lower_gen_for_close.{
+  ForGuardGamma,
+  append_opened_gammas,
+  emit_for_outer_theta_and_guard,
+  for_acc_fact_of,
+  unwind_for_guard_gammas,
+};
+
+import check.elab.lower_gen_for_ops.{
+  emit_for_step_lt,
+  for_carried_param_specs,
+  open_for_guard_gamma,
+  open_for_guard_step_gammas,
+};
+
+import check.s4_core.util.{get_int_or};
+
+import check.s4_core.zir_step_types.{ScopeMark};
+
+/// Fixed slot index for carried loop index `i`.
+local SLOT_IDX = 0;
+
+/// Fixed slot index for iterable length.
+local SLOT_LEN = 1;
+
+/// Fixed slot index for output accumulator.
+local SLOT_ACC = 3;
+
+/// Guard-gamma action kind for `open_and_append_for_gamma`.
+type ForGammaKind = #guardStep(ExprId, ValueId) | #breakPred(ValueId, ValueId | #none);
+
+/// Returns `gens[1..]` for nested multi-generator `for` comprehensions.
+slice_tail_gens(gens: [ForGen]) -> [ForGen] = loop i {
+  initial .acc: [ForGen] = [];
+  while i + 1 < gens.len;
+  acc' = match gens[i + 1] { #outOfBounds -> acc, g -> acc.push(g) };
+}.acc;
+
+/// Emits `#arrayPush` (unless [is_empty_body]) and the default `#unit` error value for a `for` body.
+emit_for_body_push_and_err(
+  ctx: ZirLowerer,
+  cur_reg: RegionId,
+  cur_params: [ValueId],
+  body: ExprId,
+  is_empty_body: bool,
+  saved_body_val: ValueId | #none,
+  val_opt: ValueId | #none,
+  span: Span,
+) -> (ZirLowerer, ValueId, ValueId) {
+  acc_in = get_int_or(cur_params, SLOT_ACC, 0);
+  (c1, next_acc) = if is_empty_body { (ctx, acc_in) } else {
+    body_v = match saved_body_val { #none -> match val_opt { #none -> acc_in, v -> v }, sv -> sv };
+    acc_f = for_acc_fact_of(ctx, body, false);
+    zir_emit_prim(ctx, cur_reg, #arrayPush, [acc_in, body_v], acc_f, span)
+  };
+  (c2, next_err) = zir_emit_const(c1, cur_reg, #unit, edge_fact_unknown(), span);
+  (c2, next_acc, next_err)
+}
+
+/// Emits `(stopped=false, err=#unit, cont=(idx + 1 < len))` at normal `for` iteration completion.
+emit_for_normal_cont(ctx: ZirLowerer, cur_reg: RegionId, cur_params: [ValueId], span: Span) -> (
+  ZirLowerer,
+  ValueId,
+  ValueId,
+  ValueId,
+) {
+  (c1, stopped) = zir_emit_const(ctx, cur_reg, #bool(false), edge_fact_typed(#bool), span);
+  (c2, err_v) = zir_emit_const(c1, cur_reg, #unit, edge_fact_unknown(), span);
+  idx_v = get_int_or(cur_params, SLOT_IDX, 0);
+  len_v = get_int_or(cur_params, SLOT_LEN, 0);
+  (c3, _, cont) = emit_for_step_lt(c2, cur_reg, idx_v, len_v, span);
+  (c3, stopped, err_v, cont)
+}
+
+/// Opens guard-step or break `Gamma`s according to [kind] and appends them to [gammas].
+open_and_append_for_gamma(
+  ctx: ZirLowerer,
+  cur_reg: RegionId,
+  cur_params: [ValueId],
+  iter_src_fact: EdgeFact,
+  body: ExprId,
+  is_empty_body: bool,
+  port_syms: [SymId],
+  gammas: [ForGuardGamma],
+  kind: ForGammaKind,
+  continue_on_skip: bool,
+  skip_is_true_branch: bool,
+  span: Span,
+) -> (ZirLowerer, RegionId, [ValueId], [ForGuardGamma]) {
+  acc_f = for_acc_fact_of(ctx, body, is_empty_body);
+  specs = for_carried_param_specs(iter_src_fact, acc_f, port_syms);
+  match kind {
+    #guardStep(cond_expr, g_val) -> {
+      (c1, run_reg, run_p, opened) = open_for_guard_step_gammas(
+        ctx,
+        cur_reg,
+        cur_params,
+        specs,
+        port_syms,
+        cond_expr,
+        g_val,
+        continue_on_skip,
+        skip_is_true_branch,
+        span,
+      );
+      (c1, run_reg, run_p, append_opened_gammas(gammas, opened))
+    },
+    #breakPred(pred, err_override) -> {
+      (c1, og) = open_for_guard_gamma(
+        ctx,
+        cur_reg,
+        cur_params,
+        specs,
+        port_syms,
+        pred,
+        continue_on_skip,
+        skip_is_true_branch,
+        err_override,
+        span,
+      );
+      (c1, og.run_reg, og.run_params, append_opened_gammas(gammas, [og]))
+    },
+  }
+}
+
+/// Unwinds all opened guard `Gamma`s and emits the enclosing `for` `Theta` and outer zero-length `Gamma`.
+close_for_theta_all(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  br_zero: RegionId,
+  br_run: RegionId,
+  enter_pred: ValueId,
+  theta_body: RegionId,
+  cur_reg: RegionId,
+  cur_params: [ValueId],
+  outer_fwd: [ValueId],
+  iter_src_fact: EdgeFact,
+  body: ExprId,
+  is_empty_body: bool,
+  port_syms: [SymId],
+  scope_mark: ScopeMark,
+  inherited_acc: ValueId | #none,
+  iter_guard: (RegionId, ValueId, RegionId, RegionId, ValueId) | #none,
+  gammas: [ForGuardGamma],
+  cont_val: ValueId,
+  next_acc: ValueId,
+  next_stopped: ValueId,
+  next_err: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  acc_f = for_acc_fact_of(ctx, body, is_empty_body);
+  c1 = unwind_for_guard_gammas(
+    ctx,
+    cur_reg,
+    cur_params,
+    cont_val,
+    next_acc,
+    next_stopped,
+    next_err,
+    iter_src_fact,
+    acc_f,
+    port_syms,
+    gammas,
+    span,
+  );
+  emit_for_outer_theta_and_guard(
+    c1,
+    parent,
+    br_zero,
+    br_run,
+    enter_pred,
+    theta_body,
+    outer_fwd,
+    iter_src_fact,
+    acc_f,
+    port_syms,
+    scope_mark,
+    inherited_acc,
+    iter_guard,
+    next_acc,
+    next_stopped,
+    next_err,
+    span,
+  )
+}

@@ -1,8 +1,15 @@
-//! String interpolation (`"a${e1}b"`) ZIR lowering concatenating literal segments and converted hole values.
+//! ZIR and `zed-kernel` lowering for interpolated string literals (`"a${e1}b${e2}c"` ->
+//! `"a" ++ Utf8String(e1) ++ "b" ++ Utf8String(e2) ++ "c"`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_interp.rs
 
-import intern.interner.{interner_resolve, sym_id};
+import intern.interner.{StringInterner, interner_resolve, sym_id};
+
+import kernel.value_types.{ValId};
+
+import kernel.term.{TermArena, term_alloc_spanned};
+
+import kernel.value_types.{TermId};
 
 import span.types.{Span};
 
@@ -18,29 +25,64 @@ import zir.ir_ids.{ValueId};
 
 import zir.ir_ops.{PrimOp};
 
-import check.elab.lower_expr_step.{ZirLowerer, drain_vals, zir_emit_const, zir_emit_prim};
+import check.elab.lower_cast.{classify_prelude_cast, prelude_cast_zir_prim};
+
+import check.elab.lower_expr_step.{
+  LowerStep,
+  ZirLowerer,
+  drain_vals,
+  zir_emit_apply,
+  zir_emit_const,
+  zir_emit_prim,
+};
 
 import check.s4_core.check_types.{InterpHolePlan};
 
-import check.s4_core.typed_unit.{typed_interp_holes};
+import check.s4_core.typed_unit.{typed_expr_type, typed_interp_holes};
 
 import check.s4_core.util.{get_int_or};
 
+/// Worklist payload for ZIR interpolated string lowering.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_interp.rs::ZirInterpStep`.
+struct ZirInterpStep { eid: ExprId, parts: [StringPart], total_vals: int, fact: EdgeFact, span: Span }
+
+/// Worklist payload for `zed-kernel` interpolated string lowering.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_interp.rs::KInterpStep`.
+struct KInterpStep { eid: ExprId, parts: [StringPart], total_terms: int, span: Span }
+
+/// Schedules ZIR lowering of every `${expr}` hole inside `#stringInterp` expression [eid] in written order.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_interp.rs::enter_zir_string_interp`.
+enter_zir_string_interp(
+  ctx: ZirLowerer,
+  eid: ExprId,
+  parts: [StringPart],
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  holes = loop i {
+    initial .acc: [ExprId] = [];
+    while i < parts.len;
+    acc' = match parts[i] { #outOfBounds -> acc, #literal(_) -> acc, #hole(h) -> acc.push(h) };
+  }.acc;
+  w0 = work.push(#finishInterp(eid, holes.len, fact, span)).push(#popNonTail);
+  c1 = ctx with { non_tail_depth = ctx.non_tail_depth + 1 };
+  w1 = loop i {
+    initial .w = w0;
+    while i < holes.len;
+    h = holes[holes.len - 1 - i] else #outOfBounds -> -1;
+    w' = w.push(#enterExpr(h));
+  }.w;
+  (c1, w1)
+}
+
 /// Finalizes ZIR lowering for `#stringInterp` expression [eid] after all hole values have been lowered onto
-/// [vals], concatenating alternating literal segments and converted hole strings left-to-right.
+/// [vals], applying per-hole `Utf8String(...)` conversions and concatenating segments left-to-right.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_interp.rs::finish_zir_string_interp`.
-///
-/// ## Params
-/// - [ctx]: Active `ZirLowerer`.
-/// - [eid]: `#stringInterp` expression handle.
-/// - [hole_count]: Number of evaluated hole values on top of [vals].
-/// - [fact]: Result `EdgeFact` (`Utf8String`).
-/// - [span]: Expression source span.
-/// - [vals]: Active SSA value stack.
-///
-/// ## Returns
-/// Pair `(updated_ctx, updated_vals)`.
 finish_zir_string_interp(
   ctx: ZirLowerer,
   eid: ExprId,
@@ -49,31 +91,41 @@ finish_zir_string_interp(
   span: Span,
   vals: [ValueId],
 ) -> (ZirLowerer, [ValueId]) {
-  (v_rest, hole_vals) = drain_vals(vals, hole_count);
   parts: [StringPart] = match arena_expr(ctx.ast, eid) { #stringInterp(si) -> si.parts, _ -> [] };
-  holes_plan: [InterpHolePlan] = match typed_interp_holes(ctx.typed, eid) { #none -> [], hs -> hs };
+  step = ZirInterpStep(eid:, parts:, total_vals: hole_count, fact:, span:);
+  finish_zir_string_interp_step(ctx, step, vals)
+}
+
+/// Finalizes ZIR lowering for a structured [ZirInterpStep], supporting direct `Utf8String` casts, prelude
+/// classification, and empty-string fallback.
+finish_zir_string_interp_step(ctx: ZirLowerer, step: ZirInterpStep, vals: [ValueId]) -> (
+  ZirLowerer,
+  [ValueId],
+) {
+  (v_rest, raw_vals) = drain_vals(vals, step.total_vals);
+  holes_plan: [InterpHolePlan] = match typed_interp_holes(ctx.typed, step.eid) { #none -> [], hs -> hs };
   str_f = edge_fact_typed(#str);
   st = loop i {
     initial .c = ctx;
     initial .acc: ValueId | #none = #none;
     initial h_idx = 0;
-    while i < parts.len;
-    part = parts[i] else #outOfBounds -> #literal(sym_id(0));
-    (c1, seg_vid, next_h) = match part {
+    while i < step.parts.len;
+    part = step.parts[i] else #outOfBounds -> #literal(sym_id(0));
+    (c1, piece, next_h) = match part {
       #literal(sym) -> {
-        txt = match interner_resolve(c.interner, sym) { #none -> "", s -> s };
-        (cn, sv) = zir_emit_const(c, c.cur_region, #str(txt), str_f, span);
+        txt = interner_resolve(c.interner, sym) else #none -> "";
+        (cn, sv) = zir_emit_const(c, c.cur_region, #str(txt), str_f, step.span);
         (cn, sv, h_idx)
       },
-      #hole(_) -> {
-        raw_v = get_int_or(hole_vals, h_idx, 0);
-        (cn, cv) = convert_hole_val(c, raw_v, holes_plan, h_idx, str_f, span);
+      #hole(h_eid) -> {
+        raw_v = get_int_or(raw_vals, h_idx, 0);
+        (cn, cv) = lower_zir_hole_conv(c, h_eid, raw_v, holes_plan, h_idx, str_f, step.span);
         (cn, cv, h_idx + 1)
       },
     };
     (c2, acc1) = match acc {
-      #none -> (c1, seg_vid),
-      prev -> zir_emit_prim(c1, c1.cur_region, #add, [prev, seg_vid], fact, span),
+      #none -> (c1, piece),
+      prev -> zir_emit_prim(c1, c1.cur_region, #add, [prev, piece], step.fact, step.span),
     };
     c' = c2;
     acc' = acc1;
@@ -81,25 +133,92 @@ finish_zir_string_interp(
   };
   match st.acc {
     #none -> {
-      (c_empty, ev) = zir_emit_const(st.c, st.c.cur_region, #str(""), fact, span);
+      (c_empty, ev) = zir_emit_const(st.c, st.c.cur_region, #str(""), str_f, step.span);
       (c_empty, v_rest.push(ev))
     },
     out_v -> (st.c, v_rest.push(out_v)),
   }
 }
 
-/// Converts evaluated hole value [raw_v] to `Utf8String` using `holes_plan[h_idx]`.
-local convert_hole_val(
+/// Converts evaluated hole value [raw_v] to `Utf8String` using `holes_plan[h_idx]` and semantic hole type
+/// classification (`classify_prelude_cast`).
+local lower_zir_hole_conv(
   ctx: ZirLowerer,
+  hole_eid: ExprId,
   raw_v: ValueId,
   holes_plan: [InterpHolePlan],
   h_idx: int,
   str_f: EdgeFact,
   span: Span,
 ) -> (ZirLowerer, ValueId) = match holes_plan[h_idx] {
-  #outOfBounds -> zir_emit_prim(ctx, ctx.cur_region, #castToStr, [raw_v], str_f, span),
+  #outOfBounds -> {
+    hole_ty = typed_expr_type(ctx.typed, hole_eid);
+    match classify_prelude_cast(ctx.typed.arena, "Utf8String", hole_ty) {
+      #none -> (ctx, raw_v),
+      #identity -> (ctx, raw_v),
+      kind -> match prelude_cast_zir_prim(kind) {
+        #none -> (ctx, raw_v),
+        op -> zir_emit_prim(ctx, ctx.cur_region, op, [raw_v], str_f, span),
+      },
+    }
+  },
   hp -> if hp.is_str { (ctx, raw_v) } else {
     op: PrimOp = if hp.is_f32 then #castF32ToStr else #castToStr;
     zir_emit_prim(ctx, ctx.cur_region, op, [raw_v], str_f, span)
   },
+};
+
+/// Lowers an interpolated string's literal segments and pre-lowered hole [hole_terms] into `zed-kernel`
+/// `Term::Prim(#concat, ...)` nodes inside [ta].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_interp.rs::finish_kernel_string_interp`.
+finish_kernel_string_interp_terms(
+  ta: TermArena,
+  interner: StringInterner,
+  parts: [StringPart],
+  hole_terms: [TermId],
+  holes_plan: [InterpHolePlan],
+  span: Span,
+) -> (TermArena, TermId) {
+  st = loop i {
+    initial .a = ta;
+    initial .acc: TermId | #none = #none;
+    initial h_idx = 0;
+    while i < parts.len;
+    part = parts[i] else #outOfBounds -> #literal(sym_id(0));
+    (a1, piece, next_h) = match part {
+      #literal(sym) -> {
+        (ax, lit_t) = term_alloc_spanned(a, #lit(ValId(raw: sym.raw)), span);
+        (ax, lit_t, h_idx)
+      },
+      #hole(_) -> {
+        raw_t = hole_terms[h_idx] else #outOfBounds -> TermId(raw: 0);
+        (ax, conv_t) = lower_kernel_hole_term(a, raw_t, holes_plan, h_idx, span);
+        (ax, conv_t, h_idx + 1)
+      },
+    };
+    (a2, acc1) = match acc {
+      #none -> (a1, piece),
+      prev -> term_alloc_spanned(a1, #prim(#concat, [prev, piece]), span),
+    };
+    a' = a2;
+    acc' = acc1;
+    h_idx' = next_h;
+  };
+  match st.acc { #none -> term_alloc_spanned(st.a, #lit(ValId(raw: 0)), span), out_t -> (st.a, out_t) }
+}
+
+/// Wraps a kernel hole term [raw_t] in `#castToStr` / `#castF32ToStr` unless `holes_plan[h_idx]` marks it as
+/// already `Utf8String`.
+local lower_kernel_hole_term(
+  ta: TermArena,
+  raw_t: TermId,
+  holes_plan: [InterpHolePlan],
+  h_idx: int,
+  span: Span,
+) -> (TermArena, TermId) = match holes_plan[h_idx] {
+  #outOfBounds -> term_alloc_spanned(ta, #prim(#castToStr, [raw_t]), span),
+  hp -> if hp.is_str { (ta, raw_t) } else if hp.is_f32 {
+    term_alloc_spanned(ta, #prim(#castF32ToStr, [raw_t]), span)
+  } else { term_alloc_spanned(ta, #prim(#castToStr, [raw_t]), span) },
 };
