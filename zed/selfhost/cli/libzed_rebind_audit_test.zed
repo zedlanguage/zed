@@ -1,0 +1,39 @@
+//! Executable pure-Zed audit tests for `zed/selfhost/libzed_rebind/` (`PortCaps = []`).
+
+import libzed_rebind.codec_vfs.{rebind_bin_frame_roundtrip, rebind_codec_vfs_linear_bench};
+
+import libzed_rebind.core_math_algo.{
+  rebind_blake3_hex,
+  rebind_core_linear_bench,
+  rebind_egraph_merge,
+  rebind_egcd_and_crt,
+  rebind_inc_stratum_o1,
+  rebind_intern_roundtrip,
+  rebind_topo_and_scc,
+  rebind_uf_components,
+};
+
+/// Verifies `libzed_rebind.codec_vfs` non-positive guards and binary frame roundtrip.
+test_rebind_codec_vfs_guards() -> bool {
+  rebind_codec_vfs_linear_bench(0) == 0
+    && rebind_codec_vfs_linear_bench(-7) == 0
+    && rebind_codec_vfs_linear_bench(8) == 28
+    && rebind_bin_frame_roundtrip([90, 69], 1, [7, 8]) > 0
+}
+
+/// Verifies `libzed_rebind.core_math_algo` negative-size guard and core data-structure roundtrips.
+test_rebind_core_math_algo_guards() -> bool {
+  (g, rem) = rebind_egcd_and_crt(12, 18, 2, 3, 3, 5);
+  (tlen, sccs) = rebind_topo_and_scc(3, [0, 1], [1, 2]);
+  rebind_core_linear_bench(-3) == 0
+    && rebind_core_linear_bench(0) != 0
+    && rebind_uf_components(4, [(0, 1), (2, 3)]) == 2
+    && rebind_blake3_hex([1, 2, 3]).len == 64
+    && rebind_intern_roundtrip(["a", "b", "a"]) > 0
+    && g == 6
+    && rem == 8
+    && tlen == 3
+    && sccs == 3
+    && rebind_egraph_merge(42, 1)
+    && rebind_inc_stratum_o1(0, 0, false) >= 0
+}

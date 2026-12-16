@@ -24,6 +24,9 @@ struct CompatRange { has_lo: bool, lo: int, has_hi: bool, hi: int, c_bytes: int 
 /// - [reason]: Canonical machine-readable reason slug.
 struct CompatVerdict { name: Utf8String, class: CompatClass, reason: Utf8String }
 
+/// Returns `true` iff [r] denotes the empty integer interval (`has_lo && has_hi && lo > hi`).
+local range_is_empty(r: CompatRange) -> bool = r.has_lo && r.has_hi && r.lo > r.hi;
+
 /// Returns `true` iff lower bound `a >= b` where `has_lo == false` denotes `-inf`.
 ///
 /// ## Params
@@ -59,14 +62,12 @@ local bound_hi_le(a_has: bool, a_hi: int, b_has: bool, b_hi: int) -> bool = if !
 /// - [sup]: Candidate supertype interval.
 ///
 /// ## Returns
-/// `true` iff every integer in [sub] belongs to [sup].
-range_is_subtype(sub: CompatRange, sup: CompatRange) -> bool = bound_lo_ge(
-  sub.has_lo,
-  sub.lo,
-  sup.has_lo,
-  sup.lo,
-)
-  && bound_hi_le(sub.has_hi, sub.hi, sup.has_hi, sup.hi);
+/// `true` iff every integer in [sub] belongs to [sup] (empty interval is a subtype of every interval).
+range_is_subtype(sub: CompatRange, sup: CompatRange) -> bool = if range_is_empty(sub) {
+  true
+} else if range_is_empty(sup) { false } else {
+  bound_lo_ge(sub.has_lo, sub.lo, sup.has_lo, sup.lo) && bound_hi_le(sub.has_hi, sub.hi, sup.has_hi, sup.hi)
+};
 
 /// Classifies a contravariant parameter domain change from [old_r] to [new_r].
 ///
@@ -110,41 +111,35 @@ classify_return_change(
   CompatVerdict(name:, class: #compatible, reason: "return-domain-narrowed")
 } else { CompatVerdict(name:, class: #breaking, reason: "return-domain-widened") };
 
-/// Returns `true` iff [needle] occurs inside [xs] starting at [idx].
-///
-/// ## Params
-/// - [xs]: String array.
-/// - [needle]: Target string.
-/// - [idx]: Current index.
-/// - [rem]: Remaining fuel.
-///
-/// ## Returns
-/// `true` when found.
-local str_contains(xs: [Utf8String], needle: Utf8String, idx: int, rem: int) -> bool = if rem <= 0
-  || idx >= xs.len { false } else {
-  match xs[idx] {
-    #outOfBounds -> false,
-    s -> if s == needle { true } else { str_contains(xs, needle, idx + 1, rem - 1) },
-  }
-};
-
-/// Returns `true` iff every element in [sub] appears in [sup].
+/// Returns `true` iff every element in [sub] appears in [sup] in `O(|sub| + |sup|)` time.
 ///
 /// ## Params
 /// - [sub]: Candidate subset.
 /// - [sup]: Candidate superset.
-/// - [idx]: Current index in [sub].
-/// - [rem]: Remaining fuel.
 ///
 /// ## Returns
 /// `true` iff `sub ⊆ sup`.
-local str_subset(sub: [Utf8String], sup: [Utf8String], idx: int, rem: int) -> bool = if rem <= 0
-  || idx >= sub.len { true } else {
-  match sub[idx] {
-    #outOfBounds -> true,
-    s -> if str_contains(sup, s, 0, sup.len) { str_subset(sub, sup, idx + 1, rem - 1) } else { false },
+local str_subset(sub: [Utf8String], sup: [Utf8String]) -> bool {
+  if sub.len == 0 { true } else {
+    sup_set = loop {
+      initial i = 0;
+      initial .m: Map(Utf8String, bool) = Map();
+      while i < sup.len;
+      m' = match sup[i] { #outOfBounds -> m, s -> m.set(s, true) };
+      i' = i + 1;
+    }.m;
+    loop {
+      initial i = 0;
+      initial .ok = true;
+      while i < sub.len && ok;
+      ok' = match sub[i] {
+        #outOfBounds -> true,
+        s -> match sup_set.get(s) { #notFound -> false, _ -> true },
+      };
+      i' = i + 1;
+    }.ok
   }
-};
+}
 
 /// Classifies a failure-atom union delta between [old_atoms] and [new_atoms].
 ///
@@ -159,9 +154,9 @@ classify_failure_atoms(
   name: Utf8String,
   old_atoms: [Utf8String],
   new_atoms: [Utf8String],
-) -> CompatVerdict = if !str_subset(new_atoms, old_atoms, 0, new_atoms.len) {
+) -> CompatVerdict = if !str_subset(new_atoms, old_atoms) {
   CompatVerdict(name:, class: #breaking, reason: "failure-atom-added")
-} else if !str_subset(old_atoms, new_atoms, 0, old_atoms.len) {
+} else if !str_subset(old_atoms, new_atoms) {
   CompatVerdict(name:, class: #compatible, reason: "failure-atom-removed")
 } else { CompatVerdict(name:, class: #compatible, reason: "unchanged") };
 
@@ -178,9 +173,9 @@ classify_port_change(
   name: Utf8String,
   old_ports: [Utf8String],
   new_ports: [Utf8String],
-) -> CompatVerdict = if !str_subset(new_ports, old_ports, 0, new_ports.len) {
+) -> CompatVerdict = if !str_subset(new_ports, old_ports) {
   CompatVerdict(name:, class: #breaking, reason: "port-capability-added")
-} else if !str_subset(old_ports, new_ports, 0, old_ports.len) {
+} else if !str_subset(old_ports, new_ports) {
   CompatVerdict(name:, class: #compatible, reason: "port-capability-removed")
 } else { CompatVerdict(name:, class: #compatible, reason: "unchanged") };
 
@@ -212,21 +207,16 @@ classify_abi_layout(
 ///
 /// ## Returns
 /// `1` if any verdict is `#breaking`, else `0`.
-compat_exit_code(verdicts: [CompatVerdict]) -> int[0..=1] = compat_exit_step(verdicts, 0, verdicts.len);
-
-/// Iterative helper scanning [verdicts] for any `#breaking` entry.
-///
-/// ## Params
-/// - [verdicts]: Verdict array.
-/// - [idx]: Current index.
-/// - [rem]: Remaining fuel.
-///
-/// ## Returns
-/// `1` if breaking, `0` otherwise.
-local compat_exit_step(verdicts: [CompatVerdict], idx: int, rem: int) -> int[0..=1] = if rem <= 0
-  || idx >= verdicts.len { 0 } else {
-  match verdicts[idx] {
-    #outOfBounds -> 0,
-    v -> match v.class { #breaking -> 1, #compatible -> compat_exit_step(verdicts, idx + 1, rem - 1) },
-  }
-};
+compat_exit_code(verdicts: [CompatVerdict]) -> int[0..=1] {
+  has_break = loop {
+    initial i = 0;
+    initial .brk = false;
+    while i < verdicts.len && !brk;
+    brk' = match verdicts[i] {
+      #outOfBounds -> false,
+      v -> match v.class { #breaking -> true, #compatible -> false },
+    };
+    i' = i + 1;
+  }.brk;
+  if has_break { 1 } else { 0 }
+}

@@ -13,6 +13,12 @@ import libzed.vfs.core as lvfs;
 
 import libzed.vfs.slice as lvslice;
 
+/// Decimal packing base combining frame length and leading byte.
+local FRAME_PACK_BASE = 1000;
+
+/// Prime modulus used to synthesize deterministic benchmark payload bytes (`< 256`).
+local BENCH_BYTE_MOD = 251;
+
 /// Encodes a framed binary envelope via `libzed.codec.base` and reads back its leading byte and unread
 /// length.
 ///
@@ -27,7 +33,7 @@ rebind_bin_frame_roundtrip(magic: [int], version: int, payload: [int]) -> int {
   wire = lcodec.bin_writer_finish(lcodec.bin_write_frame(lcodec.bin_writer_new(), magic, version, payload));
   r0 = lcodec.bin_reader_new(wire, 0);
   match lcodec.bin_read_u8(r0) {
-    (r1, first) -> (lcodec.bin_reader_remaining(r1) + 1) * 1000 + first,
+    (r1, first) -> (lcodec.bin_reader_remaining(r1) + 1) * FRAME_PACK_BASE + first,
     _ -> -1,
   }
 }
@@ -91,21 +97,23 @@ rebind_vfs_normalize_len(raw: [int]) -> int = match lvslice.vfs_normalize_vfs_pa
 /// `libzed.vfs.slice`.
 ///
 /// ## Params
-/// - [n]: Payload byte count (`>= 1`).
+/// - [n]: Payload byte count (`>= 0`; non-positive returns `0`).
 ///
 /// ## Returns
 /// Deterministic checksum over packed bytes.
 rebind_codec_vfs_linear_bench(n: int) -> int {
-  w_fin = loop i {
-    initial .w = lcodec.bin_writer_new();
-    while i < n;
-    w' = lcodec.bin_write_u8(w, i mod 251);
-  }.w;
-  bs = lcodec.bin_writer_finish(w_fin);
-  sl = lvslice.vfs_slice_from_bytes(bs);
-  loop i {
-    initial .acc = 0;
-    while i < n;
-    acc' = acc + (lvslice.vfs_slice_read_u8(sl, i) else #outOfBounds -> 0);
-  }.acc
+  if n <= 0 { 0 } else {
+    w_fin = loop i {
+      initial .w = lcodec.bin_writer_new();
+      while i < n;
+      w' = lcodec.bin_write_u8(w, i mod BENCH_BYTE_MOD);
+    }.w;
+    bs = lcodec.bin_writer_finish(w_fin);
+    sl = lvslice.vfs_slice_from_bytes(bs);
+    loop i {
+      initial .acc = 0;
+      while i < n;
+      acc' = acc + (lvslice.vfs_slice_read_u8(sl, i) else #outOfBounds -> 0);
+    }.acc
+  }
 }

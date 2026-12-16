@@ -4,6 +4,8 @@
 //!
 //! Pure compiler module (`PortCaps = []`).
 
+import cli.args_types.{is_flag_token, parse_uint_decimal};
+
 import tooling.bindings_gen.{BindingLang, parse_binding_lang};
 
 /// Parsed Gardel Tier-A CLI action routed by [parse_gardel_dispatch].
@@ -16,7 +18,7 @@ type GardelCommand = #diffCompat(Utf8String, Utf8String, bool)
   | #relevantLaws(Utf8String, Utf8String, bool)
   | #docTrustBox(Utf8String, bool, bool);
 
-/// Returns `true` iff [flag] occurs inside [args].
+/// Returns `true` iff [flag] occurs inside [args] in `O(n)` iterative time.
 ///
 /// ## Params
 /// - [args]: Raw CLI arguments.
@@ -24,27 +26,16 @@ type GardelCommand = #diffCompat(Utf8String, Utf8String, bool)
 ///
 /// ## Returns
 /// `true` when [flag] is present.
-has_flag(args: [Utf8String], flag: Utf8String) -> bool = has_flag_step(args, flag, 0, args.len);
+has_flag(args: [Utf8String], flag: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < args.len && !found;
+  a = args[i] else #outOfBounds -> "";
+  if a == flag {
+    found' = true;
+  };
+}.found;
 
-/// Recursive helper scanning [args] for [flag].
-///
-/// ## Params
-/// - [args]: Argument list.
-/// - [flag]: Target flag.
-/// - [idx]: Current index.
-/// - [rem]: Remaining fuel.
-///
-/// ## Returns
-/// `true` if found.
-local has_flag_step(args: [Utf8String], flag: Utf8String, idx: int, rem: int) -> bool = if rem <= 0
-  || idx >= args.len { false } else {
-  match args[idx] {
-    #outOfBounds -> false,
-    a -> if a == flag { true } else { has_flag_step(args, flag, idx + 1, rem - 1) },
-  }
-};
-
-/// Returns the argument immediately following [flag], or `#none`.
+/// Returns the argument immediately following [flag], or `#none`, in `O(n)` iterative time.
 ///
 /// ## Params
 /// - [args]: Raw CLI arguments.
@@ -52,97 +43,69 @@ local has_flag_step(args: [Utf8String], flag: Utf8String, idx: int, rem: int) ->
 ///
 /// ## Returns
 /// Option value string or `#none`.
-flag_value(args: [Utf8String], flag: Utf8String) -> Utf8String | #none = flag_val_step(
-  args,
-  flag,
-  0,
-  args.len,
-);
+flag_value(args: [Utf8String], flag: Utf8String) -> Utf8String | #none = loop i {
+  initial .found: Utf8String | #none = #none;
+  while i + 1 < args.len && match found { #none -> true, _ -> false };
+  a = args[i] else #outOfBounds -> "";
+  if a == flag {
+    found' = match args[i + 1] { #outOfBounds -> #none, v -> v };
+  };
+}.found;
 
-/// Recursive helper locating the argument following [flag].
-///
-/// ## Params
-/// - [args]: Argument list.
-/// - [flag]: Target flag.
-/// - [idx]: Current index.
-/// - [rem]: Remaining fuel.
-///
-/// ## Returns
-/// Value following [flag], or `#none`.
-local flag_val_step(args: [Utf8String], flag: Utf8String, idx: int, rem: int) -> Utf8String | #none = if rem
-  <= 0
-  || idx + 1 >= args.len { #none } else {
-  match args[idx] {
-    #outOfBounds -> #none,
-    a -> if a == flag { match args[idx + 1] { #outOfBounds -> #none, v -> v } } else {
-      flag_val_step(args, flag, idx + 1, rem - 1)
-    },
-  }
+/// Returns `true` iff [tok] is a recognized value-bearing Gardel Tier-A option flag.
+local is_gardel_val_flag(tok: Utf8String) -> bool = match tok {
+  "--max-mutants" -> true,
+  "--check" -> true,
+  "--lang" -> true,
+  "--out" -> true,
+  "-o" -> true,
+  "--relevant-laws" -> true,
+  "--relevant_laws" -> true,
+  _ -> false,
 };
 
-/// Collects non-flag positional arguments skipping option values for flags that take an argument.
+/// Returns `true` iff [tok] is a recognized boolean Gardel Tier-A option flag.
+local is_gardel_bool_flag(tok: Utf8String) -> bool = match tok {
+  "--compat" -> true,
+  "--mutate" -> true,
+  "--black-box" -> true,
+  "--json" -> true,
+  "--markdown" -> true,
+  "--dot-assign" -> true,
+  _ -> false,
+};
+
+/// Collects non-flag positional arguments in `O(n)` time, failing closed on unknown flags or dangling option
+/// values.
 ///
 /// ## Params
 /// - [args]: Argument slice starting after the subcommand name.
-/// - [idx]: Current index.
-/// - [rem]: Remaining fuel.
-/// - [skip_next]: `true` when the previous token took a value.
-/// - [acc]: Collected positional arguments.
 ///
 /// ## Returns
-/// Positional arguments in order.
-local collect_positionals(
-  args: [Utf8String],
-  idx: int,
-  rem: int,
-  skip_next: bool,
-  acc: [Utf8String],
-) -> [Utf8String] = if rem <= 0 || idx >= args.len { acc } else {
-  match args[idx] {
-    #outOfBounds -> acc,
-    a -> if skip_next { collect_positionals(args, idx + 1, rem - 1, false, acc) } else if a == "--max-mutants"
-      || a == "--check"
-      || a == "--lang"
-      || a == "--out"
-      || a == "-o"
-      || a == "--relevant-laws"
-      || a == "--relevant_laws" { collect_positionals(args, idx + 1, rem - 1, true, acc) } else if a
-      == "--compat"
-      || a == "--mutate"
-      || a == "--black-box"
-      || a == "--json"
-      || a == "--markdown"
-      || a == "--dot-assign" { collect_positionals(args, idx + 1, rem - 1, false, acc) } else {
-      collect_positionals(args, idx + 1, rem - 1, false, acc ++ [a])
-    },
-  }
-};
-
-/// Parses a non-negative decimal integer string, returning `-1` on invalid input.
-///
-/// ## Params
-/// - [s]: Decimal string.
-///
-/// ## Returns
-/// Non-negative parsed integer, or `-1`.
-local parse_nonneg_int(s: Utf8String) -> int {
-  bs = s.bytes();
-  if bs.len == 0 || bs.len > 15 { -1 } else {
-    st = loop {
-      initial i = 0;
-      initial .acc = 0;
-      initial .ok = true;
-      while i < bs.len && ok;
-      b = bs[i] else #outOfBounds -> 0;
-      if b >= 48 && b <= 57 {
-        acc' = acc * 10 + (b - 48);
-        i' = i + 1;
+/// `#ok(positionals)` in source order or `#err(message)` on malformed flags.
+local collect_positionals(args: [Utf8String]) -> #ok([Utf8String]) | #err(Utf8String) {
+  st = loop {
+    initial i = 0;
+    initial .acc: [Utf8String] = [];
+    initial .err: Utf8String | #none = #none;
+    while i < args.len && match err { #none -> true, _ -> false };
+    a = args[i] else #outOfBounds -> "";
+    if is_gardel_val_flag(a) {
+      if i + 1 >= args.len {
+        err' = "flag `" ++ a ++ "` requires a value";
       } else {
-        ok' = false;
+        i' = i + 2;
       };
+    } else if is_gardel_bool_flag(a) {
+      i' = i + 1;
+    } else if is_flag_token(a) {
+      err' = "unknown Gardel flag `" ++ a ++ "`";
+    } else {
+      acc' = acc.push(a);
+      i' = i + 1;
     };
-    if st.ok then st.acc else -1
-  }
+  };
+  match st.err { #none -> #ok(st.acc), e -> #err(e) }
 }
 
 /// Routes a Gardel Tier-A CLI argument vector `[subcmd, ...]` to a typed [GardelCommand].
@@ -158,56 +121,72 @@ parse_gardel_dispatch(argv: [Utf8String]) -> GardelCommand | #err(Utf8String) = 
   sub -> {
     rest = argv.slice(1, argv.len);
     json = has_flag(rest, "--json");
-    pos = collect_positionals(rest, 0, rest.len, false, []);
-    if sub == "diff" && has_flag(rest, "--compat") {
-      match pos[0] {
-        #outOfBounds -> #err("diff --compat requires <OLD> <NEW>"),
-        old_p -> match pos[1] {
-          #outOfBounds -> #err("diff --compat requires <NEW>"),
-          new_p -> #diffCompat(old_p, new_p, json),
-        },
-      }
-    } else if sub == "test" && has_flag(rest, "--mutate") {
-      cap = match flag_value(rest, "--max-mutants") { #none -> -1, raw -> parse_nonneg_int(raw) };
-      bb = has_flag(rest, "--black-box");
-      match pos[0] {
-        #outOfBounds -> #err("test --mutate requires <FILE>"),
-        f -> #testMutate(f, cap, bb, json),
-      }
-    } else if sub == "test" && has_flag(rest, "--black-box") {
-      match pos[0] { #outOfBounds -> #err("test --black-box requires <FILE>"), f -> #testBlackBox(f, json) }
-    } else if sub == "trace" {
-      out_p = match flag_value(rest, "--out") { #none -> "", p -> p };
-      match pos[0] { #outOfBounds -> #err("trace requires <FILE>"), f -> #traceRecord(f, out_p, json) }
-    } else if sub == "replay" {
-      match flag_value(rest, "--check") {
-        #none -> #err("replay --check requires <TRACE_FILE>"),
-        tf -> match pos[0] {
-          #outOfBounds -> #err("replay --check requires <FILE>"),
-          f -> #replayCheck(tf, f, json),
-        },
-      }
-    } else if sub == "abi" {
-      lang_raw = match flag_value(rest, "--lang") { #none -> "c", s -> s };
-      match parse_binding_lang(lang_raw) {
-        #err(e) -> #err(e),
-        lang -> match pos[1] {
-          #outOfBounds -> #err("abi bindings requires <FILE>"),
-          f -> #abiBindings(f, lang),
-        },
-      }
-    } else if sub == "query" || sub == "inspect" {
-      tgt = match flag_value(rest, "--relevant-laws") {
-        #none -> flag_value(rest, "--relevant_laws"),
-        v -> v,
-      };
-      match tgt {
-        #none -> #err("missing --relevant-laws <TARGET>"),
-        t -> match pos[0] { #outOfBounds -> #err("missing <FILE>"), f -> #relevantLaws(f, t, json) },
-      }
-    } else if sub == "doc" {
-      md = has_flag(rest, "--markdown");
-      match pos[0] { #outOfBounds -> #err("doc requires <FILE>"), f -> #docTrustBox(f, md, json) }
-    } else { #err("unrecognized Gardel Tier-A command `" ++ sub ++ "`") }
+    match collect_positionals(rest) {
+      #err(e) -> #err(e),
+      #ok(pos) -> if sub == "diff" && has_flag(rest, "--compat") {
+        match pos[0] {
+          #outOfBounds -> #err("diff --compat requires <OLD> <NEW>"),
+          old_p -> match pos[1] {
+            #outOfBounds -> #err("diff --compat requires <NEW>"),
+            new_p -> #diffCompat(old_p, new_p, json),
+          },
+        }
+      } else if sub == "test" && has_flag(rest, "--mutate") {
+        bb = has_flag(rest, "--black-box");
+        cap_res: #ok(int) | #err(Utf8String) = match flag_value(rest, "--max-mutants") {
+          #none -> #ok(-1),
+          raw -> {
+            n = parse_uint_decimal(raw);
+            if n < 0 { #err("invalid integer for `--max-mutants`: `" ++ raw ++ "`") } else { #ok(n) }
+          },
+        };
+        match cap_res {
+          #err(e) -> #err(e),
+          #ok(cap) -> match pos[0] {
+            #outOfBounds -> #err("test --mutate requires <FILE>"),
+            f -> #testMutate(f, cap, bb, json),
+          },
+        }
+      } else if sub == "test" && has_flag(rest, "--black-box") {
+        match pos[0] { #outOfBounds -> #err("test --black-box requires <FILE>"), f -> #testBlackBox(f, json) }
+      } else if sub == "trace" {
+        out_p = match flag_value(rest, "--out") { #none -> "", p -> p };
+        match pos[0] { #outOfBounds -> #err("trace requires <FILE>"), f -> #traceRecord(f, out_p, json) }
+      } else if sub == "replay" {
+        match flag_value(rest, "--check") {
+          #none -> #err("replay --check requires <TRACE_FILE>"),
+          tf -> match pos[0] {
+            #outOfBounds -> #err("replay --check requires <FILE>"),
+            f -> #replayCheck(tf, f, json),
+          },
+        }
+      } else if sub == "abi" {
+        lang_raw = match flag_value(rest, "--lang") { #none -> "c", s -> s };
+        match parse_binding_lang(lang_raw) {
+          #err(e) -> #err(e),
+          lang -> match pos[0] {
+            #outOfBounds -> #err("abi requires subcommand `bindings <FILE>`"),
+            verb -> if verb != "bindings" { #err("unknown `abi` subcommand `" ++ verb ++ "`") } else {
+              match pos[1] {
+                #outOfBounds -> #err("abi bindings requires <FILE>"),
+                f -> #abiBindings(f, lang),
+              }
+            },
+          },
+        }
+      } else if sub == "query" || sub == "inspect" {
+        tgt = match flag_value(rest, "--relevant-laws") {
+          #none -> flag_value(rest, "--relevant_laws"),
+          v -> v,
+        };
+        match tgt {
+          #none -> #err("missing --relevant-laws <TARGET>"),
+          t -> match pos[0] { #outOfBounds -> #err("missing <FILE>"), f -> #relevantLaws(f, t, json) },
+        }
+      } else if sub == "doc" {
+        md = has_flag(rest, "--markdown");
+        match pos[0] { #outOfBounds -> #err("doc requires <FILE>"), f -> #docTrustBox(f, md, json) }
+      } else { #err("unrecognized Gardel Tier-A command `" ++ sub ++ "`") },
+    }
   },
 };

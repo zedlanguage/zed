@@ -1,0 +1,128 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmarks for audited `zed/selfhost/{cli,tooling,libzed_rebind}/`
+//! (`PortCaps = []`), plus a deliberate quadratic negative control.
+
+import cli.dispatch.{dispatch_cli};
+
+import tooling.bindings_gen.{BindingFunc, BindingParam, emit_c11_bindings};
+
+import tooling.black_box_cursor.{TestRefSite, filter_black_box_violations};
+
+import tooling.compat_classifier.{classify_failure_atoms, compat_exit_code};
+
+import tooling.trace_verifier.{TraceEvent, TraceSnapshot, verify_trace_pair};
+
+/// Synthesizes [n] deterministic `BindingParam` entries for scaling benchmarks.
+local make_params(n: int) -> [BindingParam] = loop i {
+  initial .out: [BindingParam] = [];
+  while i < n;
+  out' = out.push(BindingParam(name: "p", c_type: "int64_t", ctypes_type: "ctypes.c_int64", py_hint: "int"));
+}.out;
+
+/// Synthesizes [n] deterministic `TraceEvent` entries for scaling benchmarks.
+local make_events(n: int) -> [TraceEvent] = loop i {
+  initial .out: [TraceEvent] = [];
+  while i < n;
+  out' = out.push(TraceEvent(seq: i, port: "Stdio", op: "write", detail: "ok", step_hash: "aa"));
+}.out;
+
+/// Linear `O(n)` benchmark for `tooling.bindings_gen` C11 header emission over [n] functions.
+bench_bindings_gen_linear(n: int) -> int {
+  ps = make_params(2);
+  fns = loop i {
+    initial .out: [BindingFunc] = [];
+    while i < n;
+    out' = out.push(
+      BindingFunc(
+        zed_name: "fn_item",
+        c_symbol: "zed_fn_item",
+        params: ps,
+        ret_c_type: "int64_t",
+        ret_ctypes: "ctypes.c_int64",
+        ret_py_hint: "int",
+      ),
+    );
+  }.out;
+  emit_c11_bindings("mod_pfx", "0123456789abcdef", [], fns).len
+}
+
+/// Linear `O(n)` benchmark for `tooling.black_box_cursor` Map-backed private-access filtering over [n] refs.
+bench_black_box_linear(n: int) -> int {
+  privs = loop i {
+    initial .out: [Utf8String] = [];
+    while i < n;
+    out' = out.push(if i mod 2 == 0 { "priv_a" } else { "priv_b" });
+  }.out;
+  refs = loop i {
+    initial .out: [TestRefSite] = [];
+    while i < n;
+    sym = if i mod 3 == 0 { "priv_a" } else { "pub_x" };
+    out' = out.push(TestRefSite(test_name: "t", target_symbol: sym, line: i));
+  }.out;
+  filter_black_box_violations(privs, refs).len
+}
+
+/// Linear `O(n)` benchmark for `tooling.compat_classifier` Map-backed atom subset check over [n] atoms.
+bench_compat_atoms_linear(n: int) -> int {
+  atoms = loop i {
+    initial .out: [Utf8String] = [];
+    while i < n;
+    out' = out.push(if i mod 2 == 0 { "#a" } else { "#b" });
+  }.out;
+  compat_exit_code([classify_failure_atoms("f", atoms, atoms)])
+}
+
+/// Linear `O(n)` benchmark for `tooling.trace_verifier` iterative event & `step_hash` check over [n] events.
+bench_trace_verify_linear(n: int) -> int {
+  evs = make_events(n);
+  snap = TraceSnapshot(
+    return_canonical: "int:0",
+    stdout_hex: "",
+    stderr_hex: "",
+    live_objects: 0,
+    merkle_root: "00",
+    events: evs,
+  );
+  verify_trace_pair(snap, snap).events_verified
+}
+
+/// Balanced divide-and-conquer join of `parts[lo..hi]` with separator [sep] in `O(n log k)` time.
+local join_range(parts: [Utf8String], sep: Utf8String, lo: int, hi: int) -> Utf8String = if hi <= lo {
+  ""
+} else if hi - lo == 1 { parts[lo] else #outOfBounds -> "" } else {
+  mid = lo + (hi - lo) div 2;
+  join_range(parts, sep, lo, mid) ++ sep ++ join_range(parts, sep, mid, hi)
+};
+
+/// Joins [parts] with separator [sep] using balanced divide-and-conquer concatenation.
+local join_parts(parts: [Utf8String], sep: Utf8String) -> Utf8String = join_range(parts, sep, 0, parts.len);
+
+/// Linear `O(n)` benchmark for `cli.dispatch` JSON control-character escaping over [n]-byte payload.
+bench_dispatch_escape_linear(n: int) -> int {
+  parts = loop i {
+    initial .out: [Utf8String] = [];
+    while i < n;
+    out' = out.push(if i mod 8 == 0 { "\n" } else { "a" });
+  }.out;
+  payload = join_parts(parts, "");
+  dispatch_cli(["zedc", "build", "app.zed", "--target", payload, "--json"]).stderr.len
+}
+
+/// Deliberate quadratic `O(n^2)` negative control proving PMU scaling harness catches quadratic blowup.
+bench_quadratic_neg_control(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod 7;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Entry point executing a small sanity check across all benchmark kernels.
+main() -> int = bench_bindings_gen_linear(8)
+  + bench_black_box_linear(8)
+  + bench_compat_atoms_linear(8)
+  + bench_trace_verify_linear(8)
+  + bench_dispatch_escape_linear(8)
+  + bench_quadratic_neg_control(8);

@@ -20,6 +20,15 @@ import libzed.core.intern as lintern;
 
 import libzed.math.num as lnum;
 
+/// Packing base combining unique interned count with resolved match count.
+local INTERN_PACK_BASE = 100;
+
+/// Initial capacity for small e-graph merge smoke checks.
+local EGRAPH_INIT_CAP = 16;
+
+/// Prime modulus used to synthesize deterministic benchmark payload bytes (`< 256`).
+local BENCH_BYTE_MOD = 251;
+
 /// Computes the canonical 64-character lowercase hex BLAKE3 digest of byte slice [bs] via `libzed.core.hash`.
 ///
 /// ## Params
@@ -68,7 +77,7 @@ rebind_intern_roundtrip(names: [Utf8String]) -> int {
     };
   };
   bcode = lbrand.brand_tag_code(#symIdx);
-  lintern.interner_len(st.it) * 100 + st.matched + bcode
+  lintern.interner_len(st.it) * INTERN_PACK_BASE + st.matched + bcode
 }
 
 /// Computes `(gcd, crt_rem)` via `libzed.math.num.{egcd, crt}` (`-1` when moduli are incompatible).
@@ -114,7 +123,7 @@ rebind_topo_and_scc(n: int, srcs: [int], dsts: [int]) -> (int, int) {
 /// ## Returns
 /// `true` when the union merged two distinct e-classes.
 rebind_egraph_merge(c_val: int, v_idx: int) -> bool {
-  g0 = leg.eg_new(16);
+  g0 = leg.eg_new(EGRAPH_INIT_CAP);
   na = leg.eg_add_node(g0, leg.eg_op_const(), -1, -1, c_val);
   nb = leg.eg_add_node(na[0], leg.eg_op_var(), -1, -1, v_idx);
   leg.eg_union(nb[0], na[1], nb[1], 1)[1]
@@ -139,21 +148,23 @@ rebind_inc_stratum_o1(stratum: int, profile_id: int, is_secret: bool) -> int = l
 /// `libzed.core.hash`.
 ///
 /// ## Params
-/// - [n]: Problem size (`>= 1`).
+/// - [n]: Problem size (`>= 0`; negative values return `0`).
 ///
 /// ## Returns
 /// Checksum combining component count and first BLAKE3 word.
 rebind_core_linear_bench(n: int) -> int {
-  uf = loop i {
-    initial .u = lds.uf_new(n + 1);
-    while i < n;
-    u' = lds.uf_union(u, i, i + 1)[0];
-  }.u;
-  bs = loop i {
-    initial .xs: [int] = [];
-    while i < n;
-    xs' = xs.push(i mod 251);
-  }.xs;
-  dig = lhash.blake3_u8(bs);
-  lds.uf_components(uf) + (dig.words[0] else #outOfBounds -> 0)
+  if n < 0 { 0 } else {
+    uf = loop i {
+      initial .u = lds.uf_new(n + 1);
+      while i < n;
+      u' = lds.uf_union(u, i, i + 1)[0];
+    }.u;
+    bs = loop i {
+      initial .xs: [int] = [];
+      while i < n;
+      xs' = xs.push(i mod BENCH_BYTE_MOD);
+    }.xs;
+    dig = lhash.blake3_u8(bs);
+    lds.uf_components(uf) + (dig.words[0] else #outOfBounds -> 0)
+  }
 }

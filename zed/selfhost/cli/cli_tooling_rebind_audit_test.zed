@@ -1,0 +1,281 @@
+//! Executable pure-Zed audit test suite covering `zed/selfhost/{cli,tooling,libzed_rebind}/`
+//! (`PortCaps = []`).
+
+import cli.dispatch.{dispatch_cli};
+
+import cli.gardel_dispatch.{parse_gardel_dispatch};
+
+import cli.targets.{all_release_targets, default_target_flags, resolve_target_profile};
+
+import tooling.bindings_gen.{
+  BindingFunc,
+  BindingStruct,
+  emit_c11_bindings,
+  emit_python_bindings,
+  escape_str_lit,
+  is_valid_c_ident,
+  map_scalar_binding,
+  sanitize_ident,
+};
+
+import tooling.black_box_cursor.{
+  ModuleDeclInfo,
+  TestRefSite,
+  build_public_cursor,
+  filter_black_box_violations,
+};
+
+import tooling.compat_classifier.{
+  CompatRange,
+  classify_abi_layout,
+  classify_failure_atoms,
+  classify_param_change,
+  classify_port_change,
+  classify_return_change,
+  compat_exit_code,
+  range_is_subtype,
+};
+
+import tooling.doc_trust_box.{
+  TrustBoundaryBox,
+  derive_relevant_laws,
+  render_trust_box_html,
+  render_trust_box_markdown,
+};
+
+import tooling.mutation_driver.{
+  cap_mutants,
+  effective_catch_bps,
+  make_guard_negation_site,
+  mutate_token,
+  mutation_rule_for,
+  mutation_score_bps,
+  summarize_mutants,
+};
+
+import tooling.trace_verifier.{TraceEvent, TraceSnapshot, compute_trace_step_hash, verify_trace_pair};
+
+/// Returns `true` iff [needle] occurs as a byte substring of [hay].
+local has_substr(hay: Utf8String, needle: Utf8String) -> bool {
+  hb = hay.bytes();
+  nb = needle.bytes();
+  if nb.len == 0 { true } else if nb.len > hb.len { false } else {
+    limit = hb.len - nb.len;
+    loop i {
+      initial .found = false;
+      while i <= limit && !found;
+      matched = loop j {
+        initial .ok = true;
+        while j < nb.len && ok;
+        a = hb[i + j] else #outOfBounds -> -1;
+        b = nb[j] else #outOfBounds -> -2;
+        ok' = a == b;
+      }.ok;
+      found' = matched;
+    }.found
+  }
+}
+
+/// Verifies `cli.dispatch` RFC 8259 control-character escaping and UTF-8 preservation in JSON output.
+test_cli_dispatch_json_control_escape() -> bool {
+  bad_target = "bad\n\"\\\t\u{01}café";
+  res = dispatch_cli(["zedc", "build", "app.zed", "--target", bad_target, "--json"]);
+  res.exit_code != 0
+    && has_substr(res.stderr, "\\n")
+    && has_substr(res.stderr, "\\\"")
+    && has_substr(res.stderr, "\\\\")
+    && has_substr(res.stderr, "\\t")
+    && has_substr(res.stderr, "\\u0001")
+    && has_substr(res.stderr, "café")
+}
+
+/// Verifies `cli.targets` 7-target release table and fail-closed unknown target handling.
+test_cli_targets_release_table() -> bool {
+  flags = default_target_flags();
+  ok_len = all_release_targets().len == 7;
+  ok_wasm = match resolve_target_profile("wasm32-wasi", flags) {
+    #err(_) -> false,
+    #ok(t) -> t.ptr_bits == 32 && t.arch == #wasm32,
+  };
+  ok_arm = match resolve_target_profile("aarch64-linux", flags) {
+    #err(_) -> false,
+    #ok(t) -> t.ptr_bits == 64 && t.arch == #aarch64,
+  };
+  ok_bad = match resolve_target_profile("sparc64-solaris", flags) { #err(_) -> true, #ok(_) -> false };
+  ok_len && ok_wasm && ok_arm && ok_bad
+}
+
+/// Verifies `cli.gardel_dispatch` fail-closed handling for unknown flags, dangling values, and bad ints.
+test_cli_gardel_dispatch_fail_closed() -> bool {
+  bad_flag = match parse_gardel_dispatch(["diff", "a.zed", "b.zed", "--bogus"]) {
+    #err(_) -> true,
+    _ -> false,
+  };
+  dangling_lang = match parse_gardel_dispatch(["abi", "bindings", "a.zed", "--lang"]) {
+    #err(_) -> true,
+    _ -> false,
+  };
+  bad_mut = match parse_gardel_dispatch(["test", "a.zed", "--mutate", "--max-mutants", "notanint"]) {
+    #err(_) -> true,
+    _ -> false,
+  };
+  bad_abi_verb = match parse_gardel_dispatch(["abi", "unknown", "a.zed"]) { #err(_) -> true, _ -> false };
+  ok_diff = match parse_gardel_dispatch(["diff", "a.zed", "b.zed", "--compat"]) {
+    #diffCompat(a, b, _) -> a == "a.zed" && b == "b.zed",
+    _ -> false,
+  };
+  ok_test = match parse_gardel_dispatch(["test", "a.zed", "--black-box", "--mutate", "--max-mutants", "25"]) {
+    #testMutate(f, cap, bb, _) -> f == "a.zed" && cap == 25 && bb,
+    _ -> false,
+  };
+  ok_abi = match parse_gardel_dispatch(["abi", "bindings", "a.zed", "--lang", "python"]) {
+    #abiBindings(f, lang) -> {
+      is_py = match lang { #python -> true, #c11 -> false };
+      f == "a.zed" && is_py
+    },
+    _ -> false,
+  };
+  bad_flag && dangling_lang && bad_mut && bad_abi_verb && ok_diff && ok_test && ok_abi
+}
+
+/// Verifies `tooling.bindings_gen` identifier/string sanitization against C11 and Python code injection.
+test_tooling_bindings_gen_injection_hardening() -> bool {
+  evil = "foo; int pwn() { return 0; }\n";
+  clean = sanitize_ident(evil);
+  esc = escape_str_lit("abc\"\n\\def");
+  p = map_scalar_binding("x; evil", "f64");
+  st = BindingStruct(name: "Vec2; evil", size: 16, align: 8, fields: [p]);
+  fn_b = BindingFunc(
+    zed_name: "add\nmalicious",
+    c_symbol: "zed_add;evil",
+    params: [p],
+    ret_c_type: "double",
+    ret_ctypes: "ctypes.c_double",
+    ret_py_hint: "float",
+  );
+  c_out = emit_c11_bindings("pfx;bad", "dead\"beef\n", [st], [fn_b]);
+  py_out = emit_python_bindings("pfx\"bad", "dead\"beef\n", [st], [fn_b]);
+  is_valid_c_ident("valid_ident_42")
+    && !is_valid_c_ident("1bad")
+    && !is_valid_c_ident("a; system(\"id\")")
+    && sanitize_ident("valid_ident_42") == "valid_ident_42"
+    && sanitize_ident("1bad") == "_1bad"
+    && sanitize_ident("") == "_"
+    && is_valid_c_ident(clean)
+    && !has_substr(clean, ";")
+    && !has_substr(clean, "\n")
+    && esc == "abc\\\"\\n\\\\def"
+    && p.c_type == "double"
+    && p.ctypes_type == "ctypes.c_double"
+    && p.py_hint == "float"
+    && !has_substr(c_out, "pfx;bad")
+    && has_substr(c_out, "dead\\\"beef\\n")
+    && !has_substr(py_out, "def add\n")
+    && has_substr(py_out, "ABI_HASH: str = \"dead\\\"beef\\n\"")
+}
+
+/// Verifies `tooling.black_box_cursor` visibility filtering and `O(P + R)` private-access detection.
+test_tooling_black_box_cursor_isolation() -> bool {
+  decls = [
+    ModuleDeclInfo(kind: "fn", name: "pub_a", summary: "() -> int", is_local: false),
+    ModuleDeclInfo(kind: "fn", name: "priv_secret", summary: "() -> int", is_local: true),
+    ModuleDeclInfo(kind: "fn", name: "pub_b", summary: "() -> int", is_local: false),
+  ];
+  cur = build_public_cursor("demo", decls);
+  refs = [
+    TestRefSite(test_name: "t1", target_symbol: "pub_a", line: 10),
+    TestRefSite(test_name: "t2", target_symbol: "priv_secret", line: 20),
+    TestRefSite(test_name: "t3", target_symbol: "pub_b", line: 30),
+  ];
+  errs = filter_black_box_violations(["priv_secret", "other_priv"], refs);
+  first_sym = match errs[0] { #outOfBounds -> "", e -> e.private_symbol };
+  cur.nodes.len == 3 && errs.len == 1 && first_sym == "priv_secret"
+}
+
+/// Verifies `tooling.compat_classifier` empty-interval soundness and `O(N + M)` subset verdicts.
+test_tooling_compat_classifier_soundness() -> bool {
+  empty_a = CompatRange(has_lo: true, lo: 10, has_hi: true, hi: 5, c_bytes: 0);
+  empty_b = CompatRange(has_lo: true, lo: 20, has_hi: true, hi: 15, c_bytes: 0);
+  unit_r = CompatRange(has_lo: true, lo: 0, has_hi: true, hi: 1, c_bytes: 0);
+  wide_r = CompatRange(has_lo: true, lo: -10, has_hi: true, hi: 10, c_bytes: 0);
+  vp = classify_param_change("f", unit_r, wide_r, false);
+  vr = classify_return_change("f", wide_r, unit_r, false);
+  vf_ok = classify_failure_atoms("f", ["#a", "#b"], ["#a"]);
+  vf_brk = classify_failure_atoms("f", ["#a"], ["#a", "#b"]);
+  vport_brk = classify_port_change("f", ["Stdio"], ["Stdio", "Net"]);
+  vabi_ok = classify_abi_layout("S", 16, 8, 16, 8);
+  range_is_subtype(empty_a, unit_r)
+    && range_is_subtype(empty_a, empty_b)
+    && !range_is_subtype(unit_r, empty_a)
+    && range_is_subtype(unit_r, wide_r)
+    && !range_is_subtype(wide_r, unit_r)
+    && compat_exit_code([vp, vr, vf_ok, vabi_ok]) == 0
+    && compat_exit_code([vp, vf_brk]) == 1
+    && compat_exit_code([vport_brk]) == 1
+}
+
+/// Verifies `tooling.doc_trust_box` UTF-8-safe HTML escaping and Markdown backtick/newline hardening.
+test_tooling_doc_trust_box_escaping() -> bool {
+  tb = TrustBoundaryBox(
+    required_ports: ["Stdio`inject\n> quote"],
+    foreign_boundaries: ["libm<tag>&\"café"],
+    cryptosafe: true,
+    unhandled_failure_atoms: ["#divByZero"],
+  );
+  html = render_trust_box_html("fn<1>", tb);
+  md = render_trust_box_markdown("fn`bad\nline", tb);
+  laws = derive_relevant_laws(tb, true, true, true);
+  has_substr(html, "fn&lt;1&gt;")
+    && has_substr(html, "libm&lt;tag&gt;&amp;&quot;café")
+    && !has_substr(md, "fn`bad")
+    && !has_substr(md, "Stdio`inject")
+    && laws.len == 8
+}
+
+/// Verifies `tooling.mutation_driver` token mutation, capping, and basis-point scoring.
+test_tooling_mutation_driver_scores() -> bool {
+  m_plus = match mutate_token("+") { #none -> false, s -> s == "-" };
+  m_eq = match mutate_token("==") { #none -> false, s -> s == "!=" };
+  sites = [make_guard_negation_site(1, "x > 0"), make_guard_negation_site(2, "y < 5")];
+  sum = summarize_mutants([#killed, #killed, #survived, #compileRejected], 10);
+  m_plus
+    && m_eq
+    && mutation_rule_for("*") == "H10"
+    && mutation_rule_for("&&") == "H7"
+    && cap_mutants(sites, 1).len == 1
+    && sum.truncated
+    && sum.killed == 2
+    && sum.survived == 1
+    && sum.compile_rejected == 1
+    && mutation_score_bps(sum) == 6666
+    && effective_catch_bps(sum) == 7500
+}
+
+/// Verifies `tooling.trace_verifier` fails closed on `step_hash` and `event_seq` tampering.
+test_tooling_trace_verifier_step_hash_and_seq() -> bool {
+  h0 = compute_trace_step_hash("0000", 0, "Stdio", "stdout.write", "hi");
+  ev0 = TraceEvent(seq: 0, port: "Stdio", op: "stdout.write", detail: "hi", step_hash: h0);
+  ev_bad_hash = TraceEvent(seq: 0, port: "Stdio", op: "stdout.write", detail: "hi", step_hash: "deadbeef");
+  ev_bad_seq = TraceEvent(seq: 9, port: "Stdio", op: "stdout.write", detail: "hi", step_hash: h0);
+  base = TraceSnapshot(
+    return_canonical: "int:0",
+    stdout_hex: "6869",
+    stderr_hex: "",
+    live_objects: 0,
+    merkle_root: h0,
+    events: [ev0],
+  );
+  ok_rep = verify_trace_pair(base, base);
+  hash_rep = verify_trace_pair(base, base with { events = [ev_bad_hash] });
+  hash_kind = match hash_rep.divergences[0] { #outOfBounds -> "", d -> d.kind };
+  seq_rep = verify_trace_pair(base, base with { events = [ev_bad_seq] });
+  seq_kind = match seq_rep.divergences[0] { #outOfBounds -> "", d -> d.kind };
+  ok_rep.matched
+    && ok_rep.divergences.len == 0
+    && !hash_rep.matched
+    && hash_rep.divergences.len == 1
+    && hash_kind == "step_hash"
+    && !seq_rep.matched
+    && seq_rep.divergences.len == 1
+    && seq_kind == "event_seq"
+}

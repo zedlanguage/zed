@@ -4,6 +4,15 @@
 //! short target aliases, `--single-core`, `--no-threads`, `--freestanding`, and `--emit-target-json`
 //! deterministic JSON output. Pure compiler module (`PortCaps = []`).
 
+/// Pointer width in bits for 32-bit WebAssembly targets.
+local PTR_BITS_WASM = 32;
+
+/// Pointer width in bits for 64-bit native targets.
+local PTR_BITS_NATIVE = 64;
+
+/// Total count of canonical `v0.0.1` release targets.
+local RELEASE_TARGET_COUNT = 7;
+
 /// Operating system / execution environment for a release target.
 type TargetOs = #linux | #macos | #windows | #wasi;
 
@@ -157,7 +166,7 @@ resolve_target_profile(raw_target: Utf8String | #none, flags: TargetSpecFlags) -
         #wasi -> #wasm32,
       };
       ext = match os { #windows -> ".exe", #wasi -> ".wasm", _ -> "" };
-      bits = if is_wasi then 32 else 64;
+      bits = if is_wasi then PTR_BITS_WASM else PTR_BITS_NATIVE;
       #ok(
         TargetProfile(
           triple:,
@@ -216,7 +225,7 @@ local bool_json(b: bool) -> Utf8String = if b then "true" else "false";
 /// ## Returns
 /// Compact JSON object string.
 render_target_json(p: TargetProfile) -> Utf8String {
-  bits_s = if p.ptr_bits == 32 then "32" else "64";
+  bits_s = if p.ptr_bits == PTR_BITS_WASM then "32" else "64";
   threads_s = bool_json(!p.no_threads);
   "{\"schema\":\"zedc.target_spec.v1\",\"triple\":\""
     ++ p.triple
@@ -249,7 +258,7 @@ test_all_seven_targets_resolve() -> bool {
   d = default_target_flags();
   st = loop {
     initial i = 0;
-    initial .ok = ts.len == 7;
+    initial .ok = ts.len == RELEASE_TARGET_COUNT;
     while i < ts.len && ok;
     t = ts[i] else #outOfBounds -> "";
     ok' = match resolve_target_profile(t, d) {

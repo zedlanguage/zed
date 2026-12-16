@@ -1,0 +1,118 @@
+//! 4-way differential parity driver for `zed/selfhost/{cli,tooling,libzed_rebind}/` (`PortCaps = []`).
+//!
+//! Exercises CLI dispatch, Gardel dispatch, target resolution, C11/Python bindings sanitization, black-box
+//! cursor isolation, compatibility classification, trust-box escaping, mutation scoring, trace verification,
+//! and `libzed_rebind` kernels in a single deterministic checksum.
+
+import cli.dispatch.{dispatch_cli};
+
+import cli.gardel_dispatch.{parse_gardel_dispatch};
+
+import cli.targets.{all_release_targets, default_target_flags, resolve_target_profile};
+
+import tooling.bindings_gen.{
+  BindingFunc,
+  BindingStruct,
+  emit_c11_bindings,
+  emit_python_bindings,
+  map_scalar_binding,
+  sanitize_ident,
+};
+
+import tooling.black_box_cursor.{
+  ModuleDeclInfo,
+  TestRefSite,
+  build_public_cursor,
+  filter_black_box_violations,
+};
+
+import tooling.compat_classifier.{CompatRange, classify_failure_atoms, compat_exit_code, range_is_subtype};
+
+import tooling.doc_trust_box.{TrustBoundaryBox, render_trust_box_html, render_trust_box_markdown};
+
+import tooling.mutation_driver.{mutation_score_bps, summarize_mutants};
+
+import tooling.trace_verifier.{TraceEvent, TraceSnapshot, compute_trace_step_hash, verify_trace_pair};
+
+/// Computes a deterministic integer parity checksum across `cli`, `tooling`, and `libzed_rebind`.
+///
+/// ## Returns
+/// Exact deterministic checksum verified identically across interp, `--opt off`, `--opt release`, and AOT
+/// ELF.
+parity_checksum() -> int {
+  c_res = dispatch_cli(["zedc", "build", "app.zed", "--target", "bad\n\"x", "--json"]);
+  g_ok = match parse_gardel_dispatch(["test", "a.zed", "--mutate", "--max-mutants", "12"]) {
+    #testMutate(_, cap, _, _) -> cap,
+    _ -> 0,
+  };
+  t_bits = match resolve_target_profile("wasm32-wasi", default_target_flags()) {
+    #err(_) -> 0,
+    #ok(t) -> t.ptr_bits,
+  };
+  p = map_scalar_binding("arg;evil", "f64");
+  st = BindingStruct(name: "Pt;bad", size: 8, align: 8, fields: [p]);
+  fn_b = BindingFunc(
+    zed_name: "norm",
+    c_symbol: "zed_norm",
+    params: [p],
+    ret_c_type: "double",
+    ret_ctypes: "ctypes.c_double",
+    ret_py_hint: "float",
+  );
+  c_len = emit_c11_bindings("pfx", "abcd\"12", [st], [fn_b]).len;
+  py_len = emit_python_bindings("pfx", "abcd\"12", [st], [fn_b]).len;
+  cur = build_public_cursor(
+    "m",
+    [
+      ModuleDeclInfo(kind: "fn", name: "pub1", summary: "()", is_local: false),
+      ModuleDeclInfo(kind: "fn", name: "priv1", summary: "()", is_local: true),
+    ],
+  );
+  bb_errs = filter_black_box_violations(
+    ["priv1"],
+    [TestRefSite(test_name: "t", target_symbol: "priv1", line: 5)],
+  );
+  empty_sub = if range_is_subtype(
+    CompatRange(has_lo: true, lo: 5, has_hi: true, hi: 2, c_bytes: 0),
+    CompatRange(has_lo: true, lo: 0, has_hi: true, hi: 1, c_bytes: 0),
+  ) { 1 } else { 0 };
+  c_exit = compat_exit_code([classify_failure_atoms("f", ["#a"], ["#a", "#b"])]);
+  tb = TrustBoundaryBox(
+    required_ports: ["Stdio"],
+    foreign_boundaries: ["m<1>"],
+    cryptosafe: true,
+    unhandled_failure_atoms: ["#lost"],
+  );
+  doc_len = render_trust_box_html("s", tb).len + render_trust_box_markdown("s`x", tb).len;
+  m_bps = mutation_score_bps(summarize_mutants([#killed, #killed, #survived], 4));
+  h0 = compute_trace_step_hash("00", 0, "Stdio", "write", "ok");
+  ev0 = TraceEvent(seq: 0, port: "Stdio", op: "write", detail: "ok", step_hash: h0);
+  ev1 = TraceEvent(seq: 0, port: "Stdio", op: "write", detail: "ok", step_hash: "bad");
+  snap = TraceSnapshot(
+    return_canonical: "int:0",
+    stdout_hex: "",
+    stderr_hex: "",
+    live_objects: 0,
+    merkle_root: h0,
+    events: [ev0],
+  );
+  tv_divs = verify_trace_pair(snap, snap with { events = [ev1] }).divergences.len;
+  c_res.exit_code
+    + c_res.stderr.len
+    + g_ok
+    + t_bits
+    + all_release_targets().len
+    + sanitize_ident("1x").len
+    + c_len
+    + py_len
+    + cur.nodes.len
+    + bb_errs.len
+    + empty_sub
+    + c_exit
+    + doc_len
+    + m_bps
+    + tv_divs
+}
+
+/// Entry point returning [parity_checksum] for 4-way differential parity verification.
+main() -> int = parity_checksum();

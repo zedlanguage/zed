@@ -1,6 +1,30 @@
 //! Pure-Zed **Trust-Boundary Summary Box** renderer (HTML + Markdown) for `zedc doc` and `relevant_laws` law
 //! classifier for `zedc query` / `zedc inspect` (`PortCaps = []`).
 
+/// ASCII code for `'&'`.
+local ASCII_AMP = 38;
+
+/// ASCII code for `'<'`.
+local ASCII_LT = 60;
+
+/// ASCII code for `'>'`.
+local ASCII_GT = 62;
+
+/// ASCII code for `'"'`.
+local ASCII_QUOTE = 34;
+
+/// ASCII code for `'\''`.
+local ASCII_APOS = 39;
+
+/// ASCII code for `` '`' ``.
+local ASCII_BACKTICK = 96;
+
+/// ASCII code for `'\n'`.
+local ASCII_LF = 10;
+
+/// ASCII code for `'\r'`.
+local ASCII_CR = 13;
+
 /// Concise trust-boundary summary attached to a documented module or function.
 ///
 /// ## Fields
@@ -27,6 +51,17 @@ type LawKind = #algebraic | #refinement | #security;
 /// - [formula]: Concise invariant description.
 struct ActiveLaw { kind: LawKind, id: Utf8String, name: Utf8String, formula: Utf8String }
 
+/// Balanced divide-and-conquer join of `parts[lo..hi]` with separator [sep] in `O(n log k)` time.
+local join_range(parts: [Utf8String], sep: Utf8String, lo: int, hi: int) -> Utf8String = if hi <= lo {
+  ""
+} else if hi - lo == 1 { parts[lo] else #outOfBounds -> "" } else {
+  mid = lo + (hi - lo) div 2;
+  join_range(parts, sep, lo, mid) ++ sep ++ join_range(parts, sep, mid, hi)
+};
+
+/// Joins [parts] with separator [sep] using balanced divide-and-conquer concatenation.
+local join_parts(parts: [Utf8String], sep: Utf8String) -> Utf8String = join_range(parts, sep, 0, parts.len);
+
 /// Joins [xs] with `", "`, returning [empty_label] when empty.
 ///
 /// ## Params
@@ -37,43 +72,71 @@ struct ActiveLaw { kind: LawKind, id: Utf8String, name: Utf8String, formula: Utf
 /// Joined list or [empty_label].
 local join_or_empty(xs: [Utf8String], empty_label: Utf8String) -> Utf8String = if xs.len == 0 {
   empty_label
-} else { join_csv_step(xs, 0, xs.len, "") };
+} else { join_parts(xs, ", ") };
 
-/// Recursive helper joining strings with `", "`.
-///
-/// ## Params
-/// - [xs]: String array.
-/// - [idx]: Current index.
-/// - [rem]: Remaining fuel.
-/// - [acc]: Accumulated text.
-///
-/// ## Returns
-/// Comma-separated string.
-local join_csv_step(xs: [Utf8String], idx: int, rem: int, acc: Utf8String) -> Utf8String = if rem <= 0
-  || idx >= xs.len { acc } else {
-  match xs[idx] {
-    #outOfBounds -> acc,
-    s -> {
-      sep = if idx == 0 { "" } else { ", " };
-      join_csv_step(xs, idx + 1, rem - 1, acc ++ sep ++ s)
-    },
-  }
-};
-
-/// Escapes HTML special characters in [s] for safe Trust-Boundary Box rendering.
+/// Escapes HTML special characters in [s] in `O(n)` time while preserving UTF-8 sequences.
 ///
 /// ## Params
 /// - [s]: Raw string to escape.
 ///
 /// ## Returns
 /// HTML-escaped string.
-local html_escape_trust(s: Utf8String) -> Utf8String = loop i {
-  initial .out = "";
-  while i < s.len;
-  ch = s.slice(i, i + 1);
-  seg = match ch { "&" -> "&amp;", "<" -> "&lt;", ">" -> "&gt;", "\"" -> "&quot;", "'" -> "&#39;", _ -> ch };
-  out' = out ++ seg;
-}.out;
+local html_escape_trust(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  n = bs.len;
+  st = loop {
+    initial i = 0;
+    initial .seg_start = 0;
+    initial .parts: [Utf8String] = [];
+    while i < n;
+    b = bs[i] else #outOfBounds -> 0;
+    esc = if b == ASCII_AMP { "&amp;" } else if b == ASCII_LT { "&lt;" } else if b == ASCII_GT {
+      "&gt;"
+    } else if b == ASCII_QUOTE { "&quot;" } else if b == ASCII_APOS { "&#39;" } else { "" };
+    parts' = if esc != "" {
+      p1 = if i > seg_start {
+        parts.push(str_from_bytes(bs.slice(seg_start, i)) else #badEncoding -> "")
+      } else { parts };
+      p1.push(esc)
+    } else { parts };
+    seg_start' = if esc != "" { i + 1 } else { seg_start };
+    i' = i + 1;
+  };
+  if st.seg_start == 0 { s } else if st.seg_start < n {
+    join_parts(st.parts.push(str_from_bytes(bs.slice(st.seg_start, n)) else #badEncoding -> ""), "")
+  } else { join_parts(st.parts, "") }
+}
+
+/// Sanitizes backticks and line breaks in [s] in `O(n)` time for inline CommonMark code spans.
+///
+/// ## Params
+/// - [s]: Raw string for Markdown rendering.
+///
+/// ## Returns
+/// Single-line string free of backticks and raw line breaks.
+local md_escape_trust(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  n = bs.len;
+  st = loop {
+    initial i = 0;
+    initial .seg_start = 0;
+    initial .parts: [Utf8String] = [];
+    while i < n;
+    b = bs[i] else #outOfBounds -> 0;
+    repl = if b == ASCII_BACKTICK { "'" } else if b == ASCII_LF || b == ASCII_CR { " " } else { "" };
+    parts' = if repl != "" {
+      p1 = if i > seg_start {
+        parts.push(str_from_bytes(bs.slice(seg_start, i)) else #badEncoding -> "")
+      } else { parts };
+      p1.push(repl)
+    } else { parts };
+    seg_start' = if repl != "" { i + 1 } else { seg_start };
+    i' = i + 1;
+  };
+  if st.seg_start == 0 { s } else if st.seg_start < n {
+    join_parts(st.parts.push(str_from_bytes(bs.slice(st.seg_start, n)) else #badEncoding -> ""), "")
+  } else { join_parts(st.parts, "") }
+}
 
 /// Renders a concise HTML `<aside class="trust-boundary-box">` summary box.
 ///
@@ -110,12 +173,12 @@ render_trust_box_html(scope: Utf8String, tb: TrustBoundaryBox) -> Utf8String {
 /// ## Returns
 /// CommonMark blockquote text.
 render_trust_box_markdown(scope: Utf8String, tb: TrustBoundaryBox) -> Utf8String {
-  ports = join_or_empty(tb.required_ports, "none (pure)");
-  foreign = join_or_empty(tb.foreign_boundaries, "none");
+  ports = md_escape_trust(join_or_empty(tb.required_ports, "none (pure)"));
+  foreign = md_escape_trust(join_or_empty(tb.foreign_boundaries, "none"));
   crypto = if tb.cryptosafe { "yes (`@cryptosafe`)" } else { "no" };
-  atoms = join_or_empty(tb.unhandled_failure_atoms, "none (total)");
+  atoms = md_escape_trust(join_or_empty(tb.unhandled_failure_atoms, "none (total)"));
   "> **Trust-Boundary Summary ("
-    ++ scope
+    ++ md_escape_trust(scope)
     ++ ")**\n> - **Required Ports:** `"
     ++ ports
     ++ "`\n> - **`@foreign` Boundaries:** `"
@@ -145,55 +208,54 @@ derive_relevant_laws(
   uses_mul: bool,
 ) -> [ActiveLaw] {
   l0: [ActiveLaw] = [];
-  l1 = if uses_add {
+  l1: [ActiveLaw] = if uses_add {
     l0
-      ++ [
+      .push(
         ActiveLaw(
           kind: #algebraic,
           id: "algebraic.add_comm",
           name: "AddCommutative",
           formula: "a + b == b + a",
         ),
+      )
+      .push(
         ActiveLaw(
           kind: #algebraic,
           id: "algebraic.add_assoc",
           name: "AddAssociative",
           formula: "(a + b) + c == a + (b + c)",
         ),
-      ]
+      )
   } else { l0 };
-  l2 = if uses_mul {
-    l1
-      ++ [
-        ActiveLaw(
-          kind: #algebraic,
-          id: "algebraic.mul_comm",
-          name: "MulCommutative",
-          formula: "a * b == b * a",
-        ),
-      ]
+  l2: [ActiveLaw] = if uses_mul {
+    l1.push(
+      ActiveLaw(
+        kind: #algebraic,
+        id: "algebraic.mul_comm",
+        name: "MulCommutative",
+        formula: "a * b == b * a",
+      ),
+    )
   } else { l1 };
-  l3 = if has_range_refine {
-    l2
-      ++ [
-        ActiveLaw(
-          kind: #refinement,
-          id: "refinement.domain_guard",
-          name: "DomainGuard",
-          formula: "values stay within declared interval bounds",
-        ),
-      ]
+  l3: [ActiveLaw] = if has_range_refine {
+    l2.push(
+      ActiveLaw(
+        kind: #refinement,
+        id: "refinement.domain_guard",
+        name: "DomainGuard",
+        formula: "values stay within declared interval bounds",
+      ),
+    )
   } else { l2 };
-  l4 = if tb.unhandled_failure_atoms.len > 0 {
-    l3
-      ++ [
-        ActiveLaw(
-          kind: #refinement,
-          id: "refinement.failure_as_data",
-          name: "FailureAsData",
-          formula: "callers must handle declared failure atoms via else/match",
-        ),
-      ]
+  l4: [ActiveLaw] = if tb.unhandled_failure_atoms.len > 0 {
+    l3.push(
+      ActiveLaw(
+        kind: #refinement,
+        id: "refinement.failure_as_data",
+        name: "FailureAsData",
+        formula: "callers must handle declared failure atoms via else/match",
+      ),
+    )
   } else { l3 };
   l4 ++ derive_security_laws(tb)
 }
@@ -207,47 +269,43 @@ derive_relevant_laws(
 /// Active security [ActiveLaw] entries.
 local derive_security_laws(tb: TrustBoundaryBox) -> [ActiveLaw] {
   s0: [ActiveLaw] = [];
-  s1 = if tb.cryptosafe {
-    s0
-      ++ [
-        ActiveLaw(
-          kind: #security,
-          id: "security.cryptosafe_const_time",
-          name: "ConstantTimeExecution",
-          formula: "zero #secret-dependent branches or table indices",
-        ),
-      ]
+  s1: [ActiveLaw] = if tb.cryptosafe {
+    s0.push(
+      ActiveLaw(
+        kind: #security,
+        id: "security.cryptosafe_const_time",
+        name: "ConstantTimeExecution",
+        formula: "zero #secret-dependent branches or table indices",
+      ),
+    )
   } else { s0 };
-  s2 = if tb.foreign_boundaries.len > 0 {
-    s1
-      ++ [
-        ActiveLaw(
-          kind: #security,
-          id: "security.foreign_boundary",
-          name: "UntrustedForeignBoundary",
-          formula: "return value validated at FFI wrapper before entering Zed code",
-        ),
-      ]
+  s2: [ActiveLaw] = if tb.foreign_boundaries.len > 0 {
+    s1.push(
+      ActiveLaw(
+        kind: #security,
+        id: "security.foreign_boundary",
+        name: "UntrustedForeignBoundary",
+        formula: "return value validated at FFI wrapper before entering Zed code",
+      ),
+    )
   } else { s1 };
   if tb.required_ports.len == 0 && tb.foreign_boundaries.len == 0 {
-    s2
-      ++ [
-        ActiveLaw(
-          kind: #security,
-          id: "security.zero_ambient_authority",
-          name: "ZeroAmbientAuthority",
-          formula: "PortCaps = []",
-        ),
-      ]
+    s2.push(
+      ActiveLaw(
+        kind: #security,
+        id: "security.zero_ambient_authority",
+        name: "ZeroAmbientAuthority",
+        formula: "PortCaps = []",
+      ),
+    )
   } else {
-    s2
-      ++ [
-        ActiveLaw(
-          kind: #security,
-          id: "security.port_confinement",
-          name: "PortCapabilityConfinement",
-          formula: "confined strictly to declared required ports",
-        ),
-      ]
+    s2.push(
+      ActiveLaw(
+        kind: #security,
+        id: "security.port_confinement",
+        name: "PortCapabilityConfinement",
+        formula: "confined strictly to declared required ports",
+      ),
+    )
   }
 }

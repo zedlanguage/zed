@@ -2,11 +2,15 @@
 //! `zedc replay --check`).
 //!
 //! Computes domain-separated BLAKE3 Merkle roots and trace commitments and fails closed with a structured
-//! diff on any return value, stdout/stderr, port call, or `live_objects != 0` divergence (`PortCaps = []`).
+//! diff on any return value, stdout/stderr, port call, `step_hash`, or `live_objects != 0` divergence
+//! (`PortCaps = []`).
 
 import diag.text_util.{diag_int_dec, json_quote_str};
 
 import hash.hasher.{hasher_new};
+
+/// Sentinel sequence index for trace-level (non-event-specific) divergences.
+local NO_EVENT_SEQ = -1;
 
 /// One deterministic recorded port interaction event.
 ///
@@ -40,7 +44,7 @@ struct TraceSnapshot {
 ///
 /// ## Fields
 /// - [kind]: Divergence kind (`"return_value"`, `"stdout"`, `"stderr"`, `"live_objects"`, `"port_call"`,
-///   `"event_count"`, `"merkle_root"`).
+///   `"step_hash"`, `"event_seq"`, `"event_count"`, `"merkle_root"`).
 /// - [seq]: Zero-based offending event index (`-1` when not event-specific).
 /// - [expected]: Recorded expected value.
 /// - [actual]: Replayed actual value.
@@ -108,82 +112,102 @@ render_trace_event_jsonl(ev: TraceEvent) -> Utf8String = "{\"kind\":\"event\",\"
 /// [TraceVerifyReport] with exact structured divergences.
 verify_trace_pair(expected: TraceSnapshot, actual: TraceSnapshot) -> TraceVerifyReport {
   d0: [TraceDiff] = [];
-  d1 = if actual.live_objects != 0 {
-    d0 ++ [TraceDiff(kind: "live_objects", seq: -1, expected: "0", actual: diag_int_dec(actual.live_objects))]
+  d1: [TraceDiff] = if actual.live_objects != 0 {
+    d0.push(
+      TraceDiff(
+        kind: "live_objects",
+        seq: NO_EVENT_SEQ,
+        expected: "0",
+        actual: diag_int_dec(actual.live_objects),
+      ),
+    )
   } else { d0 };
-  d2 = if actual.return_canonical != expected.return_canonical {
-    d1
-      ++ [
-        TraceDiff(
-          kind: "return_value",
-          seq: -1,
-          expected: expected.return_canonical,
-          actual: actual.return_canonical,
-        ),
-      ]
+  d2: [TraceDiff] = if actual.return_canonical != expected.return_canonical {
+    d1.push(
+      TraceDiff(
+        kind: "return_value",
+        seq: NO_EVENT_SEQ,
+        expected: expected.return_canonical,
+        actual: actual.return_canonical,
+      ),
+    )
   } else { d1 };
-  d3 = if actual.stdout_hex != expected.stdout_hex {
-    d2 ++ [TraceDiff(kind: "stdout", seq: -1, expected: expected.stdout_hex, actual: actual.stdout_hex)]
+  d3: [TraceDiff] = if actual.stdout_hex != expected.stdout_hex {
+    d2.push(
+      TraceDiff(kind: "stdout", seq: NO_EVENT_SEQ, expected: expected.stdout_hex, actual: actual.stdout_hex),
+    )
   } else { d2 };
-  d4 = if actual.stderr_hex != expected.stderr_hex {
-    d3 ++ [TraceDiff(kind: "stderr", seq: -1, expected: expected.stderr_hex, actual: actual.stderr_hex)]
+  d4: [TraceDiff] = if actual.stderr_hex != expected.stderr_hex {
+    d3.push(
+      TraceDiff(kind: "stderr", seq: NO_EVENT_SEQ, expected: expected.stderr_hex, actual: actual.stderr_hex),
+    )
   } else { d3 };
   common = if expected.events.len < actual.events.len { expected.events.len } else { actual.events.len };
-  d5 = compare_events_step(expected.events, actual.events, 0, common, d4);
-  d6 = if expected.events.len != actual.events.len {
-    d5
-      ++ [
-        TraceDiff(
-          kind: "event_count",
-          seq: common,
-          expected: diag_int_dec(expected.events.len),
-          actual: diag_int_dec(actual.events.len),
-        ),
-      ]
+  d5: [TraceDiff] = compare_events(expected.events, actual.events, common, d4);
+  d6: [TraceDiff] = if expected.events.len != actual.events.len {
+    d5.push(
+      TraceDiff(
+        kind: "event_count",
+        seq: common,
+        expected: diag_int_dec(expected.events.len),
+        actual: diag_int_dec(actual.events.len),
+      ),
+    )
   } else { d5 };
-  d7 = if actual.merkle_root != expected.merkle_root {
-    d6
-      ++ [TraceDiff(kind: "merkle_root", seq: -1, expected: expected.merkle_root, actual: actual.merkle_root)]
+  d7: [TraceDiff] = if actual.merkle_root != expected.merkle_root {
+    d6.push(
+      TraceDiff(
+        kind: "merkle_root",
+        seq: NO_EVENT_SEQ,
+        expected: expected.merkle_root,
+        actual: actual.merkle_root,
+      ),
+    )
   } else { d6 };
   TraceVerifyReport(matched: d7.len == 0, events_verified: common, divergences: d7)
 }
 
-/// Iterative helper comparing port call sequences up to [rem] entries.
-///
-/// ## Params
-/// - [exp_evs]: Expected event sequence.
-/// - [act_evs]: Actual event sequence.
-/// - [idx]: Current event index.
-/// - [rem]: Remaining comparisons.
-/// - [acc]: Accumulated divergences.
-///
-/// ## Returns
-/// Updated divergence list.
-local compare_events_step(
+/// Iteratively compares [exp_evs] and [act_evs] across `0..common` in `O(n)` time, checking `seq`, `port`,
+/// `op`, `detail`, and chained `step_hash`.
+local compare_events(
   exp_evs: [TraceEvent],
   act_evs: [TraceEvent],
-  idx: int,
-  rem: int,
-  acc: [TraceDiff],
-) -> [TraceDiff] = if rem <= 0 { acc } else {
-  match exp_evs[idx] {
+  common: int,
+  init_diffs: [TraceDiff],
+) -> [TraceDiff] = loop {
+  initial i = 0;
+  initial .acc = init_diffs;
+  while i < common;
+  acc' = match exp_evs[i] {
     #outOfBounds -> acc,
-    re -> match act_evs[idx] {
+    re -> match act_evs[i] {
       #outOfBounds -> acc,
       ae -> {
-        next = if re.port != ae.port || re.op != ae.op || re.detail != ae.detail {
-          acc
-            ++ [
-              TraceDiff(
-                kind: "port_call",
-                seq: idx,
-                expected: re.port ++ ":" ++ re.op ++ "(" ++ re.detail ++ ")",
-                actual: ae.port ++ ":" ++ ae.op ++ "(" ++ ae.detail ++ ")",
-              ),
-            ]
+        a1: [TraceDiff] = if re.seq != ae.seq {
+          acc.push(
+            TraceDiff(
+              kind: "event_seq",
+              seq: i,
+              expected: diag_int_dec(re.seq),
+              actual: diag_int_dec(ae.seq),
+            ),
+          )
         } else { acc };
-        compare_events_step(exp_evs, act_evs, idx + 1, rem - 1, next)
+        a2: [TraceDiff] = if re.port != ae.port || re.op != ae.op || re.detail != ae.detail {
+          a1.push(
+            TraceDiff(
+              kind: "port_call",
+              seq: i,
+              expected: re.port ++ ":" ++ re.op ++ "(" ++ re.detail ++ ")",
+              actual: ae.port ++ ":" ++ ae.op ++ "(" ++ ae.detail ++ ")",
+            ),
+          )
+        } else { a1 };
+        if re.step_hash != ae.step_hash {
+          a2.push(TraceDiff(kind: "step_hash", seq: i, expected: re.step_hash, actual: ae.step_hash))
+        } else { a2 }
       },
     },
-  }
-};
+  };
+  i' = i + 1;
+}.acc;

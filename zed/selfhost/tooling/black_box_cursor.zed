@@ -27,7 +27,7 @@ struct TestRefSite { test_name: Utf8String, target_symbol: Utf8String, line: int
 /// - [line]: 1-based source line.
 struct BlackBoxError { code: Utf8String, test_name: Utf8String, private_symbol: Utf8String, line: int }
 
-/// Builds a visibility-safe prelude `Cursor` exposing ONLY public (non-`local`) declarations.
+/// Builds a visibility-safe prelude `Cursor` exposing ONLY public (non-`local`) declarations in `O(n)` time.
 ///
 /// ## Params
 /// - [module_name]: Root module label.
@@ -36,73 +36,36 @@ struct BlackBoxError { code: Utf8String, test_name: Utf8String, private_symbol: 
 /// ## Returns
 /// Public-only `Cursor` focused at root node `0`.
 build_public_cursor(module_name: Utf8String, decls: [ModuleDeclInfo]) -> Cursor {
-  kids = collect_public_nodes(decls, 0, decls.len, 1, [], []);
+  st = loop {
+    initial i = 0;
+    initial .next_id = 1;
+    initial .nodes: [CursorNode] = [];
+    initial .ids: [int] = [];
+    while i < decls.len;
+    step = match decls[i] {
+      #outOfBounds -> ({ next_id:, nodes:, ids: }),
+      d -> if d.is_local { { next_id:, nodes:, ids: } } else {
+        node = CursorNode(kind: d.kind, name: d.name, summary: d.summary, parent: 0, children: []);
+        { next_id: next_id + 1, nodes: nodes.push(node), ids: ids.push(next_id) }
+      },
+    };
+    next_id' = step.next_id;
+    nodes' = step.nodes;
+    ids' = step.ids;
+    i' = i + 1;
+  };
   root = CursorNode(
     kind: "module",
     name: module_name,
     summary: "public surface",
     parent: -1,
-    children: kids.child_ids,
+    children: st.ids,
   );
-  Cursor(nodes: [root] ++ kids.nodes, pos: 0)
+  Cursor(nodes: [root] ++ st.nodes, pos: 0)
 }
 
-/// Intermediate accumulator for [collect_public_nodes].
-///
-/// ## Fields
-/// - [nodes]: Collected public child `CursorNode` entries.
-/// - [child_ids]: Ordered arena indices of collected public nodes.
-local struct PublicCursorAcc { nodes: [CursorNode], child_ids: [int] }
-
-/// Filters [decls] to non-`local` public `CursorNode` entries in canonical source order.
-///
-/// ## Params
-/// - [decls]: Declaration list.
-/// - [idx]: Current index.
-/// - [rem]: Remaining fuel.
-/// - [next_id]: Next arena node index.
-/// - [nodes]: Accumulated nodes.
-/// - [ids]: Accumulated child indices.
-///
-/// ## Returns
-/// [PublicCursorAcc] holding only publicly exported nodes.
-local collect_public_nodes(
-  decls: [ModuleDeclInfo],
-  idx: int,
-  rem: int,
-  next_id: int,
-  nodes: [CursorNode],
-  ids: [int],
-) -> PublicCursorAcc = if rem <= 0 || idx >= decls.len { PublicCursorAcc(nodes:, child_ids: ids) } else {
-  match decls[idx] {
-    #outOfBounds -> PublicCursorAcc(nodes:, child_ids: ids),
-    d -> if d.is_local { collect_public_nodes(decls, idx + 1, rem - 1, next_id, nodes, ids) } else {
-      node = CursorNode(kind: d.kind, name: d.name, summary: d.summary, parent: 0, children: []);
-      collect_public_nodes(decls, idx + 1, rem - 1, next_id + 1, nodes ++ [node], ids ++ [next_id])
-    },
-  }
-};
-
-/// Returns `true` iff [sym] belongs to [private_names].
-///
-/// ## Params
-/// - [private_names]: Private `local` symbol names.
-/// - [sym]: Referenced symbol name.
-/// - [idx]: Current index.
-/// - [rem]: Remaining fuel.
-///
-/// ## Returns
-/// `true` if [sym] is private.
-local is_private_sym(private_names: [Utf8String], sym: Utf8String, idx: int, rem: int) -> bool = if rem <= 0
-  || idx >= private_names.len { false } else {
-  match private_names[idx] {
-    #outOfBounds -> false,
-    p -> if p == sym { true } else { is_private_sym(private_names, sym, idx + 1, rem - 1) },
-  }
-};
-
-/// Checks all test reference sites [refs] against [private_names], returning every
-/// `E_BLACK_BOX_PRIVATE_ACCESS` violation deterministically.
+/// Checks all test reference sites [refs] against [private_names] in `O(|private_names| + |refs|)` time,
+/// returning every `E_BLACK_BOX_PRIVATE_ACCESS` violation deterministically.
 ///
 /// ## Params
 /// - [private_names]: Top-level `local` declarations and `local` struct field names.
@@ -110,44 +73,32 @@ local is_private_sym(private_names: [Utf8String], sym: Utf8String, idx: int, rem
 ///
 /// ## Returns
 /// List of [BlackBoxError] violations (empty when black-box clean).
-filter_black_box_violations(
-  private_names: [Utf8String],
-  refs: [TestRefSite],
-) -> [BlackBoxError] = filter_bb_step(private_names, refs, 0, refs.len, []);
-
-/// Recursive helper collecting private-access violations.
-///
-/// ## Params
-/// - [private_names]: Private symbol table.
-/// - [refs]: Test reference sites.
-/// - [idx]: Current index.
-/// - [rem]: Remaining fuel.
-/// - [acc]: Accumulated violations.
-///
-/// ## Returns
-/// Updated [BlackBoxError] list.
-local filter_bb_step(
-  private_names: [Utf8String],
-  refs: [TestRefSite],
-  idx: int,
-  rem: int,
-  acc: [BlackBoxError],
-) -> [BlackBoxError] = if rem <= 0 || idx >= refs.len { acc } else {
-  match refs[idx] {
-    #outOfBounds -> acc,
-    r -> {
-      next = if is_private_sym(private_names, r.target_symbol, 0, private_names.len) {
-        acc
-          ++ [
-            BlackBoxError(
-              code: "E_BLACK_BOX_PRIVATE_ACCESS",
-              test_name: r.test_name,
-              private_symbol: r.target_symbol,
-              line: r.line,
-            ),
-          ]
-      } else { acc };
-      filter_bb_step(private_names, refs, idx + 1, rem - 1, next)
-    },
-  }
-};
+filter_black_box_violations(private_names: [Utf8String], refs: [TestRefSite]) -> [BlackBoxError] {
+  priv_set = loop {
+    initial i = 0;
+    initial .m: Map(Utf8String, bool) = Map();
+    while i < private_names.len;
+    m' = match private_names[i] { #outOfBounds -> m, p -> m.set(p, true) };
+    i' = i + 1;
+  }.m;
+  loop {
+    initial i = 0;
+    initial .out: [BlackBoxError] = [];
+    while i < refs.len;
+    out' = match refs[i] {
+      #outOfBounds -> out,
+      r -> match priv_set.get(r.target_symbol) {
+        #notFound -> out,
+        _ -> out.push(
+          BlackBoxError(
+            code: "E_BLACK_BOX_PRIVATE_ACCESS",
+            test_name: r.test_name,
+            private_symbol: r.target_symbol,
+            line: r.line,
+          ),
+        ),
+      },
+    };
+    i' = i + 1;
+  }.out
+}
