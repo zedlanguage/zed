@@ -34,10 +34,9 @@ table(s: Utf8String) {
 main(m: MainArgs) {
   m.stdout <- m.stdin.map(
     l -> {
+      n = l::codepoints::len;
       cyk = table(l);
-      whole = if l::len == 0 { false } else {
-        (cyk[l::len][0] else (#ioError | #notFound | #outOfBounds) -> noCell).s
-      };
+      whole = if n == 0 { false } else { (cyk[n][0] else (#ioError | #notFound | #outOfBounds) -> noCell).s };
       count = for _ -> row in cyk { row.where(c -> c.s).count }.sum;
       "${if whole { "balanced" } else { "unbalanced" }} ${count} ${l}"
     },

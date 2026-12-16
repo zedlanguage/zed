@@ -5,15 +5,21 @@
 // 2*mid + right) div 4, Euclidean div, so a skewed plan that reads a cell of the wrong time step prints
 // different rows. Input: the first line is the number of steps T, the second the initial row. Output: the
 // rows at t = 0, 1, 2, then the row at t = T.
+MIN_ROD_LEN = 2;
+
+CENTER_WEIGHT = 2;
+
+STENCIL_DIV = 4;
+
 main(m: MainArgs) {
   steps = int(m.stdin[0] else (#ioError | #outOfBounds) -> "") else #invalid -> 0;
   init = (m.stdin[1] else (#ioError | #outOfBounds) -> "")
     .split(" ")
     .map(s -> int(s) else #invalid -> 0).orderedValues;
   n = init::len;
-  out = if n >= 2 {
+  out = if n >= MIN_ROD_LEN {
     u[t in 1..=steps][i in 1..<n - 1] = u[t - 1][i]
-      + (u[t - 1][i - 1] - 2 * u[t - 1][i] + u[t - 1][i + 1]) div 4
+      + (u[t - 1][i - 1] - CENTER_WEIGHT * u[t - 1][i] + u[t - 1][i + 1]) div STENCIL_DIV
       with u[0][i in 0..<n] = init[i] else #outOfBounds -> 0,
       u[t in 1..=steps][0] = init[0] else #outOfBounds -> 0,
       u[t in 1..=steps][n - 1] = init[n - 1] else #outOfBounds -> 0;
