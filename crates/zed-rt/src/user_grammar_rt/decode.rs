@@ -399,11 +399,19 @@ pub(super) fn encode_bin_scalar(
             push_be_or_le(out, v.to_be_bytes(), v.to_le_bytes(), big)
         }
         (RtScalarType::F32, RtGrammarVal::F64(f)) => {
-            let v = (*f as f32).to_bits();
+            let v = if f.is_nan() {
+                0x7fc0_0000u32
+            } else {
+                (*f as f32).to_bits()
+            };
             push_be_or_le(out, v.to_be_bytes(), v.to_le_bytes(), big)
         }
         (RtScalarType::F64, RtGrammarVal::F64(f)) => {
-            let v = f.to_bits();
+            let v = if f.is_nan() {
+                crate::word::CANON_NAN_BITS
+            } else {
+                f.to_bits()
+            };
             push_be_or_le(out, v.to_be_bytes(), v.to_le_bytes(), big)
         }
         _ => false,

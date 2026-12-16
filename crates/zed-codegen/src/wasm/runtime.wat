@@ -252,6 +252,12 @@
       i32.const -1 i32.eq if i32.const 0 return end
       local.get $i i32.const 1 i32.add local.set $i br $item
     end
+    local.get $kind i32.const 15 i32.eq local.get $i i32.const 2 i32.lt_u i32.and if
+      local.get $a local.get $i call $slot i64.load
+      local.get $b local.get $i call $slot i64.load i64.eq
+      i32.eqz if i32.const 0 return end
+      local.get $i i32.const 1 i32.add local.set $i br $item
+    end
     local.get $kind i32.const 5 i32.eq local.get $kind i32.const 6 i32.eq i32.or if (result i32)
       local.get $a call $data local.get $i i32.add i32.load8_u
       local.get $b call $data local.get $i i32.add i32.load8_u i32.eq

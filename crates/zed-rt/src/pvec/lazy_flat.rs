@@ -153,23 +153,12 @@ impl RtHeap {
         val: Word,
     ) -> Result<Word, RtError> {
         self.retain_live(val);
-        if self.is_unique_ptr(old_ptr) {
-            match self.lazy_flat_set_in_place(old, old_ptr, body, idx, val) {
-                Ok(Some(reused)) => return Ok(reused),
-                Ok(None) => {}
-                Err(err) => {
-                    self.release_live(val);
-                    return Err(err);
-                }
-            }
+        if self.is_unique_ptr(old_ptr)
+            && let Some(reused) = self.lazy_flat_set_in_place(old, old_ptr, body, idx, val)?
+        {
+            return Ok(reused);
         }
-        let new_root = match self.lazy_flat_set_copy(body, idx, val) {
-            Ok(w) => w,
-            Err(err) => {
-                self.release_live(val);
-                return Err(err);
-            }
-        };
+        let new_root = self.lazy_flat_set_copy(body, idx, val)?;
         self.retain_live(body.tail);
         let fresh = match self.alloc_pvec_root_raw(PVecRootBody {
             len: body.len,
@@ -190,7 +179,7 @@ impl RtHeap {
     }
 
     /// In-place `set` on a uniquely owned `PVEC_MODE_LAZY_FLAT` vector. Expects `val` already
-    /// retained; leaves `val` retained on `Ok(None)` or `Err(_)`.
+    /// retained; consumes `val` on `Ok(Some(_))` or `Err(_)`, leaves it retained on `Ok(None)`.
     fn lazy_flat_set_in_place(
         &mut self,
         old: Word,
@@ -213,7 +202,13 @@ impl RtHeap {
             }
             let next = self.pvec_node_words(ptr)[slot];
             if Self::opt_ptr(next).is_none() {
-                let leaf = self.alloc_lazy_leaf_with(body.tail, body.len, idx, val)?;
+                let leaf = match self.alloc_lazy_leaf_with(body.tail, body.len, idx, val) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        self.release_live(val);
+                        return Err(err);
+                    }
+                };
                 let sub = self.wrap_lazy_chain(leaf, 0, level - PVEC_BITS, idx)?;
                 Self::write_word_at(ptr, slot, sub);
                 self.bump_reuse_count();
@@ -226,7 +221,7 @@ impl RtHeap {
     }
 
     /// Persistent path-copy `set` on `PVEC_MODE_LAZY_FLAT`. Expects `val` already retained;
-    /// on `Err(_)`, `val` is NOT released by this helper (caller releases `val`).
+    /// consumes `val` on both `Ok(_)` and `Err(_)`.
     fn lazy_flat_set_copy(
         &mut self,
         body: PVecRootBody,
@@ -240,12 +235,24 @@ impl RtHeap {
         let mut level = body.shift;
         let mut child = loop {
             let Some(ptr) = Self::opt_ptr(cur) else {
-                let leaf = self.alloc_lazy_leaf_with(body.tail, body.len, idx, val)?;
+                let leaf = match self.alloc_lazy_leaf_with(body.tail, body.len, idx, val) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        self.release_live(val);
+                        return Err(err);
+                    }
+                };
                 break self.wrap_lazy_chain(leaf, 0, level, idx)?;
             };
             let slot = ((idx >> level) & PVEC_MASK) as usize;
             if level == 0 {
-                break self.clone_node_with_slot(ptr, slot, val)?;
+                match self.clone_node_with_slot(ptr, slot, val) {
+                    Ok(w) => break w,
+                    Err(err) => {
+                        self.release_live(val);
+                        return Err(err);
+                    }
+                }
             }
             nodes[depth] = ptr;
             slots[depth] = slot;

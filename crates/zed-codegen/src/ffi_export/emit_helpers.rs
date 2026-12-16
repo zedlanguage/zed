@@ -7,10 +7,17 @@
 
 use std::fmt::Write as _;
 
+use crate::c_abi::CTypeArena;
+
+use super::emit_wrapper::{is_str_elem_slice, resolve_step_leaf_type};
 use super::plan::{BoundaryCheckKind, ExportManifest};
 
 /// Emits C11 definitions for every canonical helper declared in `<prefix>.h`.
-pub(super) fn emit_c_helper_bodies(out: &mut String, manifest: &ExportManifest) {
+pub(super) fn emit_c_helper_bodies(
+    out: &mut String,
+    arena: &CTypeArena,
+    manifest: &ExportManifest,
+) {
     let pfx = &manifest.prefix;
     let upper = pfx.to_ascii_uppercase();
 
@@ -46,9 +53,16 @@ pub(super) fn emit_c_helper_bodies(out: &mut String, manifest: &ExportManifest) 
     let _ = writeln!(out);
 
     let needs_utf8 = manifest.functions.iter().any(|f| {
-        f.boundary_checks
-            .iter()
-            .any(|c| matches!(c.kind, BoundaryCheckKind::Utf8AndTrailingNul))
+        f.boundary_checks.iter().any(|c| match c.kind {
+            BoundaryCheckKind::Utf8AndTrailingNul => true,
+            BoundaryCheckKind::NonNullAndAscendingKeys => {
+                is_str_elem_slice(arena, resolve_step_leaf_type(arena, f, c), pfx, "items")
+            }
+            BoundaryCheckKind::NonNullPairAndAscendingKeys => {
+                is_str_elem_slice(arena, resolve_step_leaf_type(arena, f, c), pfx, "keys")
+            }
+            _ => false,
+        })
     });
     if needs_utf8 {
         emit_utf8_validator(out, pfx);

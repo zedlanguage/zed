@@ -181,10 +181,11 @@ fn emit_struct_members(
                     "{indent}_Alignas({a}) uint8_t _pad{pad_idx}[{}];",
                     g.size
                 );
-            } else {
+                pad_idx += 1;
+            } else if !gap_is_natural_sse_pad(arena, layout, def, g) {
                 let _ = writeln!(out, "{indent}uint8_t _pad{pad_idx}[{}];", g.size);
+                pad_idx += 1;
             }
-            pad_idx += 1;
             gap_cursor += 1;
         }
         if let Some(bf) = f.bit_field {
@@ -206,13 +207,68 @@ fn emit_struct_members(
             }
         }
     }
-    if layout.trailing_padding > 0 && !layout.fields.is_empty() {
+    if layout.trailing_padding > 0
+        && !layout.fields.is_empty()
+        && !trailing_pad_corrupts_sse(arena, layout)
+    {
         let _ = writeln!(
             out,
             "{indent}uint8_t _pad{pad_idx}[{}];",
             layout.trailing_padding
         );
     }
+}
+
+fn is_sse_prim(arena: &CTypeArena, ty: CTypeId) -> bool {
+    matches!(
+        arena.get(ty),
+        Some(CType::Prim(
+            super::prim::CPrim::F32 | super::prim::CPrim::F64
+        ))
+    )
+}
+
+fn eightbyte_is_sse_only(arena: &CTypeArena, layout: &TypeLayout, eb_idx: u64) -> bool {
+    let eb_lo = eb_idx * 8;
+    let eb_hi = eb_lo + 8;
+    let mut saw_sse = false;
+    for f in &layout.fields {
+        let f_hi = f.offset.saturating_add(f.size);
+        if f.offset < eb_hi && f_hi > eb_lo {
+            if is_sse_prim(arena, f.ty) {
+                saw_sse = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    saw_sse
+}
+
+fn gap_is_natural_sse_pad(
+    arena: &CTypeArena,
+    layout: &TypeLayout,
+    def: &CStructDef,
+    g: super::layout::PaddingGap,
+) -> bool {
+    if g.offset == 0 || layout.size > 16 || def.attr.pack.is_some() {
+        return false;
+    }
+    let next_has_explicit = layout
+        .fields
+        .iter()
+        .zip(def.fields.iter())
+        .find(|(f, _)| f.offset >= g.offset + g.size)
+        .is_some_and(|(_, fd)| fd.explicit_offset.is_some());
+    !next_has_explicit && eightbyte_is_sse_only(arena, layout, g.offset / 8)
+}
+
+fn trailing_pad_corrupts_sse(arena: &CTypeArena, layout: &TypeLayout) -> bool {
+    if layout.size > 16 {
+        return false;
+    }
+    let trail_off = layout.size.saturating_sub(layout.trailing_padding);
+    eightbyte_is_sse_only(arena, layout, trail_off / 8)
 }
 
 fn emit_c_union_decl(

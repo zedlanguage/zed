@@ -197,8 +197,38 @@ local elf_plan(img: UnitImage, limit: int) -> ElfLayout | #linkError {
     imp_slot: [],
     veneer: fill(nr, 0),
   );
-  need = if a64 then plan_veneers(img, gc, zero_syms, limit, A64_VENEER_SIZE * nbr) else fill(nr, 0);
-  tl = layout_text_islands(img, gc, need, text_va, fill(na, 0));
+  need0 = if a64 then plan_veneers(img, gc, zero_syms, limit, A64_VENEER_SIZE * nbr) else fill(nr, 0);
+  tl0 = layout_text_islands(img, gc, need0, text_va, fill(na, 0));
+  tl = if !a64 { tl0 } else {
+    loop step {
+      initial .cur_need = need0;
+      initial .cur_tl = tl0;
+      initial .done = false;
+      while step < 8 && !done;
+      step_syms = LinkSyms(
+        atom_addr: cur_tl.lay.addr,
+        atom_got: fill(na, 0),
+        imp_call: [],
+        imp_slot: [],
+        veneer: cur_tl.ven,
+      );
+      extra = plan_veneers(img, gc, step_syms, limit, 0);
+      merged = loop r {
+        initial .out: [int] = [];
+        initial .grew = false;
+        while r < nr;
+        v = if gb(cur_need, r) == 1 || gb(extra, r) == 1 then 1 else 0;
+        out' = out.push(v);
+        grew' = grew || v == 1 && gb(cur_need, r) == 0;
+      };
+      if !merged.grew {
+        done' = true;
+      } else {
+        cur_need' = merged.out;
+        cur_tl' = layout_text_islands(img, gc, merged.out, text_va, fill(na, 0));
+      };
+    }.cur_tl
+  };
   ro_off = align_up(ELF_TEXT_OFF + tl.lay.size, 16);
   ro_va = align_up(text_va + tl.lay.size, page) + ro_off mod page;
   ro = ui_layout_section(img, gc, SEC_RODATA, ro_va, tl.lay.addr);

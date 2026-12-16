@@ -30,15 +30,11 @@ impl RtHeap {
             body.shift
         };
         self.retain_live(val);
-        if !grow && self.is_unique_ptr(old_ptr) {
-            match self.lazy_flat_push_in_place(old, old_ptr, body, idx, val) {
-                Ok(Some(reused)) => return Ok(reused),
-                Ok(None) => {}
-                Err(err) => {
-                    self.release_live(val);
-                    return Err(err);
-                }
-            }
+        if !grow
+            && self.is_unique_ptr(old_ptr)
+            && let Some(reused) = self.lazy_flat_push_in_place(old, old_ptr, body, idx, val)?
+        {
+            return Ok(reused);
         }
         let base_body = if grow {
             let mut top = [Word::unit(); PVEC_BRANCH];
@@ -68,7 +64,6 @@ impl RtHeap {
                 if grow {
                     self.release_live(base_body.root);
                 }
-                self.release_live(val);
                 return Err(err);
             }
         };
@@ -122,7 +117,13 @@ impl RtHeap {
             }
             let next = self.pvec_node_words(ptr)[slot];
             if Self::opt_ptr(next).is_none() {
-                let leaf = self.alloc_lazy_leaf_with(body.tail, body.len, idx, val)?;
+                let leaf = match self.alloc_lazy_leaf_with(body.tail, body.len, idx, val) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        self.release_live(val);
+                        return Err(err);
+                    }
+                };
                 let sub = self.wrap_lazy_chain(leaf, 0, level - PVEC_BITS, idx)?;
                 Self::write_word_at(ptr, slot, sub);
                 self.pvec_root_mut(old_ptr).len = idx + 1;
@@ -148,7 +149,13 @@ impl RtHeap {
         let mut level = body.shift;
         let mut child = loop {
             let Some(ptr) = Self::opt_ptr(cur) else {
-                let leaf = self.alloc_lazy_leaf_with(body.tail, body.len, idx, val)?;
+                let leaf = match self.alloc_lazy_leaf_with(body.tail, body.len, idx, val) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        self.release_live(val);
+                        return Err(err);
+                    }
+                };
                 break self.wrap_lazy_chain(leaf, 0, level, idx)?;
             };
             let slot = ((idx >> level) & PVEC_MASK) as usize;
@@ -158,7 +165,13 @@ impl RtHeap {
                 let n = items.len();
                 buf[..n].copy_from_slice(items);
                 buf[n] = val;
-                let fresh_leaf = self.alloc_pvec_node(&buf[..n + 1])?;
+                let fresh_leaf = match self.alloc_pvec_node(&buf[..n + 1]) {
+                    Ok(w) => w,
+                    Err(err) => {
+                        self.release_live(val);
+                        return Err(err);
+                    }
+                };
                 for &w in &buf[..n] {
                     self.retain_live(w);
                 }

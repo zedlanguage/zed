@@ -80,7 +80,7 @@ reloc_symbol(img: UnitImage, syms: LinkSyms, r: int) -> int {
   t = gb(img.rel_tgt, r);
   ven = gb(syms.veneer, r);
   if ven != 0 { ven } else if gb(img.rel_ext, r) == TGT_IMPORT {
-    if k == R_X64_PLT32 || is_branch26(k) then gb(syms.imp_call, t) else gb(syms.imp_slot, t)
+    if k == R_X64_PLT32 || is_branch26(k) || is_abs64(k) then gb(syms.imp_call, t) else gb(syms.imp_slot, t)
   } else if is_got_kind(k) { gb(syms.atom_got, t) } else { gb(syms.atom_addr, t) }
 }
 

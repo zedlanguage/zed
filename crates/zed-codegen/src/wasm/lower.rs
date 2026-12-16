@@ -30,9 +30,7 @@ pub(super) type Result<T = ()> = std::result::Result<T, Error>;
 
 pub(super) fn pool<T>(values: &[T], span: zed_zir::IdSpan) -> Result<&[T]> {
     let start = span.start as usize;
-    let end = start
-        .checked_add(span.len())
-        .ok_or(Error::Invalid("pool span overflow"))?;
+    let end = start.saturating_add(span.len());
     values
         .get(start..end)
         .ok_or(Error::Invalid("pool span out of bounds"))
@@ -134,12 +132,12 @@ impl<'a> Function<'a> {
     }
     pub fn pool_slice<'b, T>(&mut self, values: &'b [T], span: zed_zir::IdSpan) -> &'b [T] {
         let s = span.start as usize;
-        s.checked_add(span.len())
-            .and_then(|e| values.get(s..e))
-            .unwrap_or_else(|| {
-                self.latch_err("pool span out of bounds");
-                &[]
-            })
+        let e = s.saturating_add(span.len());
+        if let Some(slice) = values.get(s..e) {
+            return slice;
+        }
+        self.latch_err("pool span out of bounds");
+        &[]
     }
     pub fn region_io(&mut self, rid: RegionId) -> (&'a [ValueId], &'a [ValueId]) {
         self.zir.regions.get(rid).map_or_else(
@@ -332,10 +330,22 @@ impl<'a> Function<'a> {
             ConstVal::Bool(b) => self.word(if *b { 18 } else { 2 }),
             ConstVal::Unit => self.word(4),
             ConstVal::F64(f) => {
-                self.word(f.to_bits());
+                let bits = if f.get().is_nan() {
+                    0x7ff8_0000_0000_0000u64
+                } else {
+                    f.to_bits()
+                };
+                self.word(bits);
                 self.ins("i64.const 10 call $scalar");
             }
-            ConstVal::F32(f) => self.word((u64::from(f.to_bits()) << 32) | 11),
+            ConstVal::F32(f) => {
+                let bits = if f.get().is_nan() {
+                    0x7fc0_0000u32
+                } else {
+                    f.to_bits()
+                };
+                self.word((u64::from(bits) << 32) | 11);
+            }
             ConstVal::Str(s) => self.literal(s.as_bytes(), 5),
             ConstVal::Bytes(b) => self.literal(b, 6),
             ConstVal::Rat(_) => return Err(Error::Invalid("exact rational carrier unavailable")),
@@ -378,5 +388,47 @@ impl<'a> Function<'a> {
     }
     pub fn word(&mut self, n: u64) {
         let _ = writeln!(self.code, "i64.const {n}");
+    }
+}
+
+#[cfg(test)]
+mod pool_slice_edge_tests {
+    use super::*;
+    use zed_zir::{ElseArm, IdSpan, ModuleBuilder, ModuleRcPlan};
+
+    #[test]
+    fn pool_slice_oob_latches_error_for_region_and_else_arm() {
+        let zm = ModuleBuilder::new().finish();
+        let rc = ModuleRcPlan::default();
+        let mut names = zed_intern::Interner::new();
+        let atoms = AtomTable::from_interner(&mut names);
+        let closures = ClosureTable::default();
+        let mut data = Vec::new();
+        let mut f = Function::new_for_test(&zm, &rc, atoms, RegionId(0), &mut data, 0, &closures);
+        assert!(f.pool_slice::<RegionId>(&[], IdSpan::new(9, 1)).is_empty());
+        assert!(f.pool_slice::<ElseArm>(&[], IdSpan::new(9, 1)).is_empty());
+        assert!(f.pool_slice::<ValueId>(&[], IdSpan::new(9, 1)).is_empty());
+        assert!(pool::<ValueId>(&[], IdSpan::new(9, 1)).is_err());
+        assert!(pool::<RegionId>(&[], IdSpan::new(9, 1)).is_err());
+        assert!(pool::<ElseArm>(&[], IdSpan::new(9, 1)).is_err());
+        assert!(get_region(&zm, RegionId(99)).is_err());
+        assert_eq!(f.region_io(RegionId(99)), (&[][..], &[][..]));
+        assert_eq!(
+            f.pool_slice::<ValueId>(&[ValueId(0)], IdSpan::new(0, 1))
+                .len(),
+            1
+        );
+        assert_eq!(
+            f.pool_slice::<RegionId>(&[RegionId(0)], IdSpan::new(0, 1))
+                .len(),
+            1
+        );
+        assert!(pool::<ValueId>(&[ValueId(0)], IdSpan::new(0, 1)).is_ok());
+        assert!(pool::<RegionId>(&[RegionId(0)], IdSpan::new(0, 1)).is_ok());
+        assert!(f.slice_from(&[], 1, "short").is_empty());
+        assert_eq!(f.slice_from(&[ValueId(0)], 1, "ok").len(), 0);
+        assert_eq!(f.first_val(&[], "empty"), ValueId(0));
+        assert_eq!(f.first_val(&[ValueId(1)], "ok"), ValueId(1));
+        assert!(f.check_err().is_err());
     }
 }

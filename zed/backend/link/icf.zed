@@ -259,7 +259,7 @@ local rewrite_image(img: UnitImage, canon: [int]) -> UnitImage {
     initial .out: [int] = [];
     while r < nrel;
     t = gb(img.rel_tgt, r);
-    out' = out.push(if gb(img.rel_ext, r) == TGT_ATOM then gb(canon, t) else t);
+    out' = out.push(if gb(img.rel_ext, r) == TGT_ATOM && t >= 0 && t < canon.len then gb(canon, t) else t);
   }.out;
   n_roots = loop i {
     initial .out: [int] = [];

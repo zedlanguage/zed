@@ -18,7 +18,15 @@ pub(super) fn scan_macho64(
             "truncated Mach-O 64 header".to_owned(),
         ));
     }
-    let le = bytes[0..4] == [0xCF, 0xFA, 0xED, 0xFE];
+    let le = match &bytes[0..4] {
+        [0xCF, 0xFA, 0xED, 0xFE] => true,
+        [0xFE, 0xED, 0xFA, 0xCF] => false,
+        _ => {
+            return Err(FfiCallError::StaticCtorAuditError(
+                "invalid Mach-O 64 magic".to_owned(),
+            ));
+        }
+    };
     let ncmds = u32_at(bytes, 16, le) as usize;
     let mut off = 32usize;
     for _ in 0..ncmds {

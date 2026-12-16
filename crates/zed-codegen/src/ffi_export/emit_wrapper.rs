@@ -31,7 +31,7 @@ pub fn emit_c_wrappers(
     let _ = writeln!(out, "#include <string.h>");
     let _ = writeln!(out);
 
-    emit_c_helper_bodies(&mut out, manifest);
+    emit_c_helper_bodies(&mut out, arena, manifest);
 
     for plan in &manifest.functions {
         emit_single_wrapper(&mut out, arena, manifest, plan);
@@ -87,7 +87,7 @@ fn emit_single_wrapper(
     let pfx = &manifest.prefix;
     let sym = &plan.spec.c_symbol;
     let res_ty = &plan.result_struct_name;
-    let impl_sym = format!("{pfx}__impl_{}", plan.spec.zed_name);
+    let impl_sym = format!("{pfx}__impl_{}", plan.spec.c_symbol);
     let (param_decls, param_names) = format_param_signature(arena, manifest, plan);
 
     let _ = writeln!(out, "extern struct {res_ty} {impl_sym}({param_decls});");
@@ -115,7 +115,7 @@ fn emit_single_wrapper(
     let _ = writeln!(out);
 }
 
-fn resolve_step_leaf_type(
+pub(super) fn resolve_step_leaf_type(
     arena: &CTypeArena,
     plan: &ExportedFnPlan,
     step: &BoundaryCheckStep,
@@ -296,6 +296,23 @@ fn emit_ascending_check(
     }
     emit_fail_return(out, sym, p1, needs_fenv, &format!("{ind}    "));
     let _ = writeln!(out, "{ind}}}");
+    if is_str_key {
+        let _ = writeln!(
+            out,
+            "{ind}for (size_t zed_i = 0U; zed_i < {expr}.len; ++zed_i) {{"
+        );
+        let _ = writeln!(
+            out,
+            "{ind}    struct {pfx}_str zed_k = {expr}.{key_field}[zed_i];"
+        );
+        let _ = writeln!(
+            out,
+            "{ind}    if (zed_k.ptr == NULL || zed_k.ptr[zed_k.len] != '\0' || !{pfx}__valid_utf8((const uint8_t *)zed_k.ptr, zed_k.len)) {{"
+        );
+        emit_fail_return(out, sym, p1, needs_fenv, &format!("{ind}        "));
+        let _ = writeln!(out, "{ind}    }}");
+        let _ = writeln!(out, "{ind}}}");
+    }
     let _ = writeln!(
         out,
         "{ind}for (size_t zed_i = 1U; zed_i < {expr}.len; ++zed_i) {{"
@@ -316,7 +333,7 @@ fn emit_ascending_check(
     let _ = writeln!(out, "{ind}}}");
 }
 
-fn is_str_elem_slice(
+pub(super) fn is_str_elem_slice(
     arena: &CTypeArena,
     leaf_tid: Option<CTypeId>,
     pfx: &str,
@@ -349,10 +366,12 @@ fn emit_union_tag_check(
         let parts: Vec<String> = valid_tags
             .iter()
             .map(|&t| {
-                if t >= 0 {
-                    format!("({expr}.tag == {t}U)")
-                } else {
+                if t == i128::from(i64::MIN) {
+                    format!("((int64_t){expr}.tag == (-9223372036854775807LL - 1LL))")
+                } else if t < 0 {
                     format!("((int64_t){expr}.tag == {t}LL)")
+                } else {
+                    format!("((uint64_t){expr}.tag == {t}ULL)")
                 }
             })
             .collect();
