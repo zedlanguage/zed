@@ -1,0 +1,496 @@
+//! Independent tiny-TCB certificate verifier for bounded ZIR inlining (`InlineCert`).
+//!
+//! Mirrors: crates/zed-verify/src/inline_check.rs Mirrors: crates/zed-verify/src/inline_check_replay.rs
+//!
+//! Implements `InlineCert` verification 1-to-1 in pure `SyntaxMode::DotAssign` Zed. Depends only on Layer-0/1
+//! primitives (`ds`, `hash`, `intern`, `zir`, `verify.grade`) and never on `opt` or `stage`.
+
+import ds.id.{fill_bools, set_bool};
+
+import hash.digest.{Digest, digest_eq};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId};
+
+import verify.grade.{Grade};
+
+import zir.arr.{get_int};
+
+import zir.error.{ZirError};
+
+import zir.facts.{ZirType};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{Region, ZirModule, zir_edge_fact, zir_is_cryptosafe_func, zir_node_inputs};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.validate.{validate_module};
+
+/// Domain-separation version tag for [InlineCert] BLAKE3 commitments.
+inline_cert_hash_tag() -> Utf8String = "zed.verify.inline_cert.v1";
+
+/// Maximum permitted post-inlining node growth numerator (`1.35x = 135 / 100`).
+max_inline_growth_num() -> int = 135;
+
+/// Maximum permitted post-inlining node growth denominator (`1.35x = 135 / 100`).
+max_inline_growth_den() -> int = 100;
+
+/// Option tag for `#none`.
+local TAG_NONE = 0;
+
+/// Option tag for `#some`.
+local TAG_SOME = 1;
+
+/// Sentinel invalid handle index.
+local INVALID_ID = -1;
+
+/// Per-call-site witness proving a single inlined direct call preserves semantics.
+struct InlineSiteCert {
+  caller_func: FuncId,
+  callee_func: FuncId,
+  call_node: NodeId,
+  caller_region: RegionId,
+  caller_cryptosafe: bool,
+  callee_cryptosafe: bool,
+  caller_fuel: #none | #some(int),
+  callee_fuel: #none | #some(int),
+  callee_noinline: bool,
+  arg_values: [ValueId],
+  return_values: [ValueId],
+  spliced_nodes: [NodeId],
+  value_map: [(ValueId, ValueId)],
+  region_map: [(RegionId, RegionId)],
+  preserved_failure_atoms: [SymId],
+}
+
+/// Complete domain-separated certificate covering one bounded inlining round.
+struct InlineCert {
+  before_hash: Digest,
+  after_hash: Digest,
+  max_growth_num: int,
+  max_growth_den: int,
+  sites: [InlineSiteCert],
+  cert_digest: Digest,
+}
+
+/// Verified audit report returned by [verify_inline_cert].
+struct InlineAuditReport {
+  grade: Grade,
+  sites_verified: int,
+  nodes_before: int,
+  nodes_after: int,
+  before_hash: Digest,
+  after_hash: Digest,
+  cert_digest: Digest,
+}
+
+/// Fail-closed error taxonomy for independent tiny-TCB [InlineCert] verification.
+type InlineCheckError = #invalidBeforeModule(ZirError)
+  | #invalidAfterModule(ZirError)
+  | #certDigestMismatch
+  | #beforeHashMismatch
+  | #afterHashMismatch
+  | #invalidGrowthCap(int, int)
+  | #growthCapExceeded(int, int, int, int)
+  | #duplicateCallSite(NodeId)
+  | #invalidSiteId(int)
+  | #noinlineCallee(FuncId)
+  | #recursiveCallee(FuncId)
+  | #cryptosafeBoundaryViolation(FuncId, FuncId)
+  | #fuelBoundaryViolation(FuncId, FuncId)
+  | #callSiteTargetMismatch(NodeId)
+  | #argWiringMismatch(NodeId)
+  | #returnWiringMismatch(NodeId)
+  | #unboundSplicedValue(NodeId, ValueId)
+  | #structuralBodyMismatch(NodeId, NodeId)
+  | #failureAtomDropped(NodeId, SymId);
+
+/// Result type returned by [verify_inline_cert].
+type InlineCheckRes = #ok(InlineAuditReport) | #err(InlineCheckError);
+
+/// Result type returned by [build_inline_cert].
+type InlineBuildRes = #ok(InlineCert) | #err(InlineCheckError);
+
+/// Default empty [InlineSiteCert] sentinel for bounds-checked indexing.
+default_inline_site() -> InlineSiteCert = InlineSiteCert(
+  caller_func: INVALID_ID,
+  callee_func: INVALID_ID,
+  call_node: INVALID_ID,
+  caller_region: INVALID_ID,
+  caller_cryptosafe: false,
+  callee_cryptosafe: false,
+  caller_fuel: #none,
+  callee_fuel: #none,
+  callee_noinline: false,
+  arg_values: [],
+  return_values: [],
+  spliced_nodes: [],
+  value_map: [],
+  region_map: [],
+  preserved_failure_atoms: [],
+);
+
+/// Hashes an optional integer field into [h].
+local hash_opt_int(h: Hasher, v: #none | #some(int)) -> Hasher = match v {
+  #none -> h.write_tag(TAG_NONE),
+  #some(x) -> h.write_tag(TAG_SOME).write_u64(x),
+};
+
+/// Hashes an integer ID list into [h].
+local hash_id_list(h: Hasher, ids: [int]) -> Hasher = loop i {
+  initial .acc = h.write_u64(ids.len);
+  while i < ids.len;
+  acc' = acc.write_u64(get_int(ids, i, 0));
+}.acc;
+
+local hash_sym_list(h: Hasher, ids: [SymId]) -> Hasher = loop i {
+  initial .acc = h.write_u64(ids.len);
+  while i < ids.len;
+  acc' = acc.write_u64((ids[i] else #outOfBounds -> SymId(raw: 0)).raw);
+}.acc;
+
+/// Hashes a pair list into [h].
+local hash_pair_list(h: Hasher, pairs: [(int, int)]) -> Hasher = loop i {
+  initial .acc = h.write_u64(pairs.len);
+  while i < pairs.len;
+  (k, v) = pairs[i] else #outOfBounds -> (0, 0);
+  acc' = acc.write_u64(k).write_u64(v);
+}.acc;
+
+/// Hashes one [InlineSiteCert] into [h].
+local hash_inline_site(h: Hasher, s: InlineSiteCert) -> Hasher {
+  h1 = h
+    .write_u64(s.caller_func)
+    .write_u64(s.callee_func)
+    .write_u64(s.call_node)
+    .write_u64(s.caller_region)
+    .write_bool(s.caller_cryptosafe)
+    .write_bool(s.callee_cryptosafe);
+  h2 = hash_opt_int(hash_opt_int(h1, s.caller_fuel), s.callee_fuel).write_bool(s.callee_noinline);
+  h3 = hash_id_list(hash_id_list(hash_id_list(h2, s.arg_values), s.return_values), s.spliced_nodes);
+  h4 = hash_pair_list(hash_pair_list(h3, s.value_map), s.region_map);
+  hash_sym_list(h4, s.preserved_failure_atoms)
+}
+
+/// Computes the canonical `#cert`-domain BLAKE3 digest of an [InlineCert].
+compute_inline_cert_digest(
+  before_hash: Digest,
+  after_hash: Digest,
+  max_growth_num: int,
+  max_growth_den: int,
+  sites: [InlineSiteCert],
+) -> Digest {
+  def_site = default_inline_site();
+  h0 = hasher_new(#cert)
+    .write_str(inline_cert_hash_tag())
+    .write_bytes(before_hash.as_bytes)
+    .write_bytes(after_hash.as_bytes)
+    .write_u64(max_growth_num)
+    .write_u64(max_growth_den)
+    .write_u64(sites.len);
+  h1 = loop i {
+    initial .acc = h0;
+    while i < sites.len;
+    s = sites[i] else #outOfBounds -> def_site;
+    acc' = hash_inline_site(acc, s);
+  }.acc;
+  h1.finish
+}
+
+/// Builds a domain-separated [InlineCert] using the default `1.35x` growth cap.
+build_inline_cert(
+  before: ZirModule,
+  after: ZirModule,
+  sites: [InlineSiteCert],
+  interner: StringInterner,
+) -> InlineBuildRes = match alpha_hash_module(before, interner) {
+  #err(e) -> #err(#invalidBeforeModule(e)),
+  bh -> match alpha_hash_module(after, interner) {
+    #err(e) -> #err(#invalidAfterModule(e)),
+    ah -> {
+      gn = max_inline_growth_num();
+      gd = max_inline_growth_den();
+      dig = compute_inline_cert_digest(bh, ah, gn, gd, sites);
+      #ok(
+        InlineCert(
+          before_hash: bh,
+          after_hash: ah,
+          max_growth_num: gn,
+          max_growth_den: gd,
+          sites:,
+          cert_digest: dig,
+        ),
+      )
+    },
+  },
+};
+
+/// Checks whether [ty] admits failure atom [atom].
+type_admits_specific_atom(ty: ZirType, atom: SymId) -> bool = match ty {
+  #unknown -> true,
+  #atomAny -> true,
+  #atomSym(sym) -> sym.raw == atom.raw,
+  #union(arms) -> loop i {
+    initial .found = false;
+    while i < arms.len && !found;
+    arm = arms[i] else #outOfBounds -> #int;
+    found' = match arm {
+      #unknown -> true,
+      #atomAny -> true,
+      #atomSym(sym) -> sym.raw == atom.raw,
+      _ -> false,
+    };
+  }.found,
+  _ -> false,
+};
+
+/// Looks up [key] in an association list [pairs].
+local map_lookup(pairs: [(int, int)], key: int) -> #none | #some(int) = loop i {
+  initial .res: #none | #some(int) = #none;
+  while i < pairs.len && match res { #none -> true, _ -> false };
+  (k, v) = pairs[i] else #outOfBounds -> (INVALID_ID, INVALID_ID);
+  res' = if k == key then #some(v) else #none;
+}.res;
+
+/// Returns `true` iff [pairs] contains no duplicate keys.
+local map_keys_unique(pairs: [(int, int)]) -> bool = loop i {
+  initial .ok = true;
+  while i < pairs.len && ok;
+  (pk, _pv) = pairs[i] else #outOfBounds -> (INVALID_ID, INVALID_ID);
+  dup = loop j {
+    initial .found = false;
+    while j < i && !found;
+    (qk, _qv) = pairs[j] else #outOfBounds -> (INVALID_ID, INVALID_ID);
+    found' = qk == pk;
+  }.found;
+  ok' = !dup;
+}.ok;
+
+/// Verifies growth cap bounds for [cert].
+local check_growth_cap(before_nodes: int, after_nodes: int, cert: InlineCert) -> #ok
+  | #err(InlineCheckError) {
+  gn = cert.max_growth_num;
+  gd = cert.max_growth_den;
+  if gd <= 0 || gn * max_inline_growth_den() > max_inline_growth_num() * gd {
+    #err(#invalidGrowthCap(gn, gd))
+  } else if before_nodes > 0 && after_nodes * gd > before_nodes * gn {
+    #err(#growthCapExceeded(before_nodes, after_nodes, gn, gd))
+  } else { #ok }
+}
+
+/// Checks whether [callee] directly or transitively calls itself in [before].
+local is_recursive_func(before: ZirModule, callee: FuncId) -> bool {
+  n = before.funcs.len;
+  st = loop {
+    initial .work = [callee];
+    initial .visited = fill_bools(n, false);
+    initial .found = false;
+    while work.len > 0 && !found;
+    cur = get_int(work, work.len - 1, INVALID_ID);
+    rest = work.slice(0, work.len - 1);
+    if cur < 0 || cur >= n {
+      work' = rest;
+    } else {
+      body_id = match before.funcs[cur] else #outOfBounds -> #none { #none -> INVALID_ID, fdef -> fdef.body };
+      reg_nodes = match before.regions[body_id] else #outOfBounds -> #none { #none -> [], reg -> reg.nodes };
+      step = loop j {
+        initial .w = rest;
+        initial .vis = visited;
+        initial .hit = false;
+        while j < reg_nodes.len && !hit;
+        nid = get_int(reg_nodes, j, INVALID_ID);
+        tf = match before.nodes[nid] else #outOfBounds -> #none {
+          #none -> INVALID_ID,
+          nd -> match nd.kind { #apply(#direct(f)) -> f, _ -> INVALID_ID },
+        };
+        if tf == callee {
+          hit' = true;
+        } else if tf >= 0 && tf < n && !(vis[tf] else #outOfBounds -> true) {
+          vis' = set_bool(vis, tf, true);
+          w' = w.push(tf);
+        };
+      };
+      work' = step.w;
+      visited' = step.vis;
+      found' = step.hit;
+    };
+  };
+  st.found
+}
+
+local verify_inline_site(before: ZirModule, after: ZirModule, site: InlineSiteCert, site_idx: int) -> #ok
+  | #err(InlineCheckError) {
+  in_bounds = site.caller_func >= 0
+    && site.caller_func < before.funcs.len
+    && site.callee_func >= 0
+    && site.callee_func < before.funcs.len
+    && site.call_node >= 0
+    && site.call_node < before.nodes.len
+    && site.caller_region >= 0
+    && site.caller_region < before.regions.len;
+  if !in_bounds { #err(#invalidSiteId(site_idx)) } else if site.callee_noinline {
+    #err(#noinlineCallee(site.callee_func))
+  } else if site.caller_func == site.callee_func || is_recursive_func(before, site.callee_func) {
+    #err(#recursiveCallee(site.callee_func))
+  } else {
+    caller_cs = zir_is_cryptosafe_func(before, site.caller_func);
+    callee_cs = zir_is_cryptosafe_func(before, site.callee_func);
+    if caller_cs != site.caller_cryptosafe || callee_cs != site.callee_cryptosafe || caller_cs != callee_cs {
+      #err(#cryptosafeBoundaryViolation(site.caller_func, site.callee_func))
+    } else {
+      fuel_bad = match (site.caller_fuel, site.callee_fuel) {
+        (#none, #some(_)) -> true,
+        (#some(cf), #some(calf)) -> calf > cf,
+        _ -> false,
+      };
+      if fuel_bad { #err(#fuelBoundaryViolation(site.caller_func, site.callee_func)) } else {
+        verify_inline_site_body(before, after, site, site_idx)
+      }
+    }
+  }
+}
+
+local verify_inline_site_body(before: ZirModule, after: ZirModule, site: InlineSiteCert, site_idx: int) -> #ok
+  | #err(InlineCheckError) {
+  match before.nodes[site.call_node] else #outOfBounds -> #none {
+    #none -> #err(#invalidSiteId(site_idx)),
+    cnode -> {
+      target_ok = cnode.region == site.caller_region
+        && match cnode.kind { #apply(#direct(f)) -> f == site.callee_func, _ -> false };
+      if !target_ok { #err(#callSiteTargetMismatch(site.call_node)) } else {
+        match before.funcs[site.callee_func] else #outOfBounds -> #none {
+          #none -> #err(#invalidSiteId(site_idx)),
+          fdef -> match before.regions[fdef.body] else #outOfBounds -> #none {
+            #none -> #err(#invalidSiteId(site_idx)),
+            creg -> verify_inline_wiring(before, after, site, fdef.body, creg),
+          },
+        }
+      }
+    },
+  }
+}
+
+local verify_inline_wiring(
+  before: ZirModule,
+  after: ZirModule,
+  site: InlineSiteCert,
+  callee_body: RegionId,
+  creg: Region,
+) -> #ok | #err(InlineCheckError) {
+  cins = match zir_node_inputs(before, site.call_node) { #none -> [], #some(xs) -> xs };
+  args_ok = cins.len == site.arg_values.len
+    && site.arg_values.len == creg.params.len
+    && loop i {
+      initial .ok = true;
+      while i < cins.len && ok;
+      ok' = get_int(cins, i, INVALID_ID) == get_int(site.arg_values, i, INVALID_ID);
+    }.ok;
+  if !args_ok { #err(#argWiringMismatch(site.call_node)) } else if !map_keys_unique(site.value_map) {
+    #err(#unboundSplicedValue(site.call_node, INVALID_ID))
+  } else if !map_keys_unique(site.region_map)
+    || match map_lookup(site.region_map, callee_body) { #none -> true, #some(_) -> false }
+    || site.spliced_nodes.len != creg.nodes.len {
+    #err(#structuralBodyMismatch(site.call_node, site.call_node))
+  } else {
+    rets_ok = site.return_values.len == creg.results.len
+      && loop i {
+        initial .ok = true;
+        while i < creg.results.len && ok;
+        cr = get_int(creg.results, i, INVALID_ID);
+        sr = get_int(site.return_values, i, INVALID_ID);
+        ok' = match map_lookup(site.value_map, cr) { #some(v) -> v == sr, #none -> false };
+      }.ok;
+    if !rets_ok { #err(#returnWiringMismatch(site.call_node)) } else {
+      loop i {
+        initial .err: #ok | #err(InlineCheckError) = #ok;
+        while i < site.preserved_failure_atoms.len && match err { #ok -> true, _ -> false };
+        atom = site.preserved_failure_atoms[i] else #outOfBounds -> SymId(raw: INVALID_ID);
+        kept = loop j {
+          initial .hit = false;
+          while j < site.return_values.len && !hit;
+          rv = get_int(site.return_values, j, INVALID_ID);
+          hit' = match zir_edge_fact(after, rv) {
+            #none -> false,
+            #some(ef) -> type_admits_specific_atom(ef.ty, atom),
+          };
+        }.hit;
+        err' = if kept then #ok else #err(#failureAtomDropped(site.call_node, atom));
+      }.err
+    }
+  }
+}
+
+/// Independently verifies [cert] against `(before, after)` and returns `#proved` on success.
+verify_inline_cert(
+  before: ZirModule,
+  after: ZirModule,
+  cert: InlineCert,
+  interner: StringInterner,
+) -> InlineCheckRes = match validate_module(before) {
+  #err(e) -> #err(#invalidBeforeModule(e)),
+  #ok -> match validate_module(after) {
+    #err(e) -> #err(#invalidAfterModule(e)),
+    #ok -> {
+      exp = compute_inline_cert_digest(
+        cert.before_hash,
+        cert.after_hash,
+        cert.max_growth_num,
+        cert.max_growth_den,
+        cert.sites,
+      );
+      if !digest_eq(exp, cert.cert_digest) { #err(#certDigestMismatch) } else {
+        match alpha_hash_module(before, interner) {
+          #err(e) -> #err(#invalidBeforeModule(e)),
+          bh -> if !digest_eq(bh, cert.before_hash) { #err(#beforeHashMismatch) } else {
+            match alpha_hash_module(after, interner) {
+              #err(e) -> #err(#invalidAfterModule(e)),
+              ah -> if !digest_eq(ah, cert.after_hash) { #err(#afterHashMismatch) } else {
+                verify_inline_sites_loop(before, after, cert, bh, ah)
+              },
+            }
+          },
+        }
+      }
+    },
+  },
+};
+
+local verify_inline_sites_loop(
+  before: ZirModule,
+  after: ZirModule,
+  cert: InlineCert,
+  bh: Digest,
+  ah: Digest,
+) -> InlineCheckRes = match check_growth_cap(before.nodes.len, after.nodes.len, cert) {
+  #err(e) -> #err(e),
+  #ok -> {
+    def_site = default_inline_site();
+    st = loop i {
+      initial .seen = fill_bools(before.nodes.len, false);
+      initial .err: #ok | #err(InlineCheckError) = #ok;
+      while i < cert.sites.len && match err { #ok -> true, _ -> false };
+      site = cert.sites[i] else #outOfBounds -> def_site;
+      cn = site.call_node;
+      already = cn >= 0 && cn < seen.len && (seen[cn] else #outOfBounds -> false);
+      err' = if already then #err(#duplicateCallSite(cn)) else verify_inline_site(before, after, site, i);
+      seen' = if !already && cn >= 0 && cn < seen.len then set_bool(seen, cn, true) else seen;
+    };
+    match st.err {
+      #err(e) -> #err(e),
+      #ok -> #ok(
+        InlineAuditReport(
+          grade: #proved,
+          sites_verified: cert.sites.len,
+          nodes_before: before.nodes.len,
+          nodes_after: after.nodes.len,
+          before_hash: bh,
+          after_hash: ah,
+          cert_digest: cert.cert_digest,
+        ),
+      ),
+    }
+  },
+};

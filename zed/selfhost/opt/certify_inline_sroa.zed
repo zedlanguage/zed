@@ -1,0 +1,45 @@
+//! Certifying entry points for bounded ZIR inlining (`InlineCert`) and loop-record SROA (`SroaCert`).
+//!
+//! Mirrors: crates/zed-opt/src/certify_inline_sroa.rs
+
+import intern.interner.{StringInterner};
+
+import verify.inline_check.{InlineCert, InlineSiteCert, build_inline_cert, verify_inline_cert};
+
+import verify.sroa_check.{SroaCert, SroaSiteCert, build_sroa_cert, verify_sroa_cert};
+
+import zir.ir.{ZirModule};
+
+/// Outcome of certifying a bounded inlining transformation.
+type InlineCertifyRes = #ok(InlineCert) | #skipped;
+
+/// Outcome of certifying a loop-record SROA transformation.
+type SroaCertifyRes = #ok(SroaCert) | #skipped;
+
+/// Builds and independently verifies an [InlineCert] for `(before, after, sites)`.
+certify_inline_sites(
+  before: ZirModule,
+  after: ZirModule,
+  sites: [InlineSiteCert],
+  interner: StringInterner,
+) -> InlineCertifyRes = match build_inline_cert(before, after, sites, interner) {
+  #err(_) -> #skipped,
+  #ok(cert) -> match verify_inline_cert(before, after, cert, interner) {
+    #ok(_) -> #ok(cert),
+    #err(_) -> #skipped,
+  },
+};
+
+/// Builds and independently verifies an [SroaCert] for `(before, after, sites)`.
+certify_sroa_sites(
+  before: ZirModule,
+  after: ZirModule,
+  sites: [SroaSiteCert],
+  interner: StringInterner,
+) -> SroaCertifyRes = match build_sroa_cert(before, after, sites, interner) {
+  #err(_) -> #skipped,
+  #ok(cert) -> match verify_sroa_cert(before, after, cert, interner) {
+    #ok(_) -> #ok(cert),
+    #err(_) -> #skipped,
+  },
+};

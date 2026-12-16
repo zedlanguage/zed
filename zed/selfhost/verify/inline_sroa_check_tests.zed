@@ -1,0 +1,136 @@
+//! Pure-Zed unit tests for [InlineCert] and [SroaCert] checkers and codecs.
+
+import hash.digest.{Digest, digest_eq, digest_from_bytes};
+
+import intern.interner.{SymId};
+
+import verify.inline_check.{
+  InlineCert,
+  InlineSiteCert,
+  compute_inline_cert_digest,
+  inline_cert_hash_tag,
+  max_inline_growth_den,
+  max_inline_growth_num,
+};
+
+import verify.inline_check_codec.{decode_inline_cert, encode_inline_cert};
+
+import verify.sroa_check.{
+  SroaCert,
+  SroaFoldedGet,
+  SroaSiteCert,
+  SroaSlotMap,
+  compute_sroa_cert_digest,
+  sroa_cert_hash_tag,
+};
+
+import verify.sroa_check_codec.{decode_sroa_cert, encode_sroa_cert};
+
+local sample_digest(seed: int) -> Digest {
+  bs = loop i {
+    initial .out: [int] = [];
+    while i < 32;
+    out' = out.push((seed + i * 7) mod 256);
+  }.out;
+  digest_from_bytes(bs)
+}
+
+local sample_inline_cert() -> InlineCert {
+  bh = sample_digest(11);
+  ah = sample_digest(29);
+  site = InlineSiteCert(
+    caller_func: 0,
+    callee_func: 1,
+    call_node: 3,
+    caller_region: 0,
+    caller_cryptosafe: false,
+    callee_cryptosafe: false,
+    callee_noinline: false,
+    caller_fuel: #some(500),
+    callee_fuel: #some(100),
+    arg_values: [1, 2],
+    return_values: [9],
+    spliced_nodes: [4, 5],
+    value_map: [(0, 1), (1, 2), (2, 9)],
+    region_map: [(1, 0)],
+    preserved_failure_atoms: [SymId(raw: 42)],
+  );
+  sites = [site];
+  gn = max_inline_growth_num();
+  gd = max_inline_growth_den();
+  dig = compute_inline_cert_digest(bh, ah, gn, gd, sites);
+  InlineCert(
+    before_hash: bh,
+    after_hash: ah,
+    max_growth_num: gn,
+    max_growth_den: gd,
+    sites:,
+    cert_digest: dig,
+  )
+}
+
+local sample_sroa_cert() -> SroaCert {
+  bh = sample_digest(3);
+  ah = sample_digest(19);
+  slot0 = SroaSlotMap(field_sym: SymId(raw: 10), field_index: 0, orig_value: 1, scalar_value: 11);
+  slot1 = SroaSlotMap(field_sym: SymId(raw: 11), field_index: 1, orig_value: 2, scalar_value: 12);
+  fg = SroaFoldedGet(get_node: 8, folded_value: 11, slot_index: 0);
+  site = SroaSiteCert(
+    source_node: 4,
+    region: 0,
+    record_value: 5,
+    kind: #directRecordMake,
+    slots: [slot0, slot1],
+    folded_gets: [fg],
+    preserved_failure_atoms: [SymId(raw: 77)],
+  );
+  sites = [site];
+  dig = compute_sroa_cert_digest(bh, ah, sites);
+  SroaCert(before_hash: bh, after_hash: ah, sites:, cert_digest: dig)
+}
+
+/// Tests [InlineCert] domain tag, digest determinism, and binary codec round-trip.
+test_inline_cert_codec_and_digest(_seed: int) -> bool {
+  tag_ok = inline_cert_hash_tag() == "zed.verify.inline_cert.v1"
+    && max_inline_growth_num() == 135
+    && max_inline_growth_den() == 100;
+  c = sample_inline_cert();
+  recomputed = compute_inline_cert_digest(
+    c.before_hash,
+    c.after_hash,
+    c.max_growth_num,
+    c.max_growth_den,
+    c.sites,
+  );
+  dig_ok = digest_eq(c.cert_digest, recomputed);
+  bytes = encode_inline_cert(c);
+  dec_ok = bytes.len > 12
+    && match decode_inline_cert(bytes) {
+      #ok(d) -> digest_eq(d.cert_digest, c.cert_digest)
+        && d.sites.len == 1
+        && d.max_growth_num == 135
+        && d.max_growth_den == 100,
+      #err(_) -> false,
+    };
+  trunc_err = match decode_inline_cert([90, 69, 68, 86]) { #err(_) -> true, #ok(_) -> false };
+  tag_ok && dig_ok && dec_ok && trunc_err
+} test { 0 -> true }
+
+/// Tests [SroaCert] domain tag, digest determinism, and binary codec round-trip.
+test_sroa_cert_codec_and_digest(_seed: int) -> bool {
+  tag_ok = sroa_cert_hash_tag() == "zed.verify.sroa_cert.v1";
+  c = sample_sroa_cert();
+  recomputed = compute_sroa_cert_digest(c.before_hash, c.after_hash, c.sites);
+  dig_ok = digest_eq(c.cert_digest, recomputed);
+  bytes = encode_sroa_cert(c);
+  dec_ok = bytes.len > 12
+    && match decode_sroa_cert(bytes) {
+      #ok(d) -> digest_eq(d.cert_digest, c.cert_digest) && d.sites.len == 1,
+      #err(_) -> false,
+    };
+  wrong_kind = match decode_sroa_cert(encode_inline_cert(sample_inline_cert())) {
+    #err(_) -> true,
+    #ok(_) -> false,
+  };
+  tag_ok && dig_ok && dec_ok && wrong_kind
+} test { 0 -> true }

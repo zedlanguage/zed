@@ -1,0 +1,451 @@
+//! Independent tiny-TCB certificate verifier for failure-preserving loop-record SROA (`SroaCert`).
+//!
+//! Mirrors: crates/zed-verify/src/sroa_check.rs Mirrors: crates/zed-verify/src/sroa_check_replay.rs
+//!
+//! Implements `SroaCert` verification 1-to-1 in pure `SyntaxMode::DotAssign` Zed. Depends only on Layer-0/1
+//! primitives (`ds`, `hash`, `intern`, `zir`, `verify.grade`) and never on `opt` or `stage`.
+
+import ds.id.{fill_bools, set_bool};
+
+import hash.digest.{Digest, digest_eq};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner, SymId};
+
+import verify.grade.{Grade};
+
+import verify.inline_check.{type_admits_specific_atom};
+
+import zir.arr.{contains_int, get_int};
+
+import zir.error.{ZirError};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_is_cryptosafe_func, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.validate.{validate_module};
+
+/// Domain-separation version tag for [SroaCert] BLAKE3 commitments.
+sroa_cert_hash_tag() -> Utf8String = "zed.verify.sroa_cert.v1";
+
+/// Site kind tag for `#directRecordMake`.
+local TAG_DIRECT = 0;
+
+/// Site kind tag for `#gammaRecordSplit`.
+local TAG_GAMMA = 1;
+
+/// Site kind tag for `#thetaRecordState`.
+local TAG_THETA = 2;
+
+/// Sentinel invalid handle index.
+local INVALID_ID = -1;
+
+/// Stride of `(field_atom, field_val)` pairs in `RecordMake`.
+local RECORD_PAIR_STRIDE = 2;
+
+/// Kind of record-scalarizing site witnessed by [SroaSiteCert].
+type SroaSiteKind = #directRecordMake | #gammaRecordSplit | #thetaRecordState;
+
+/// Bijective mapping between one original record field and its scalarized SSA slot.
+struct SroaSlotMap { field_sym: SymId, field_index: int, orig_value: ValueId, scalar_value: ValueId }
+
+/// Witness for a single `RecordGet(field_sym)` consumer folded to a scalarized slot.
+struct SroaFoldedGet { get_node: NodeId, folded_value: ValueId, slot_index: int }
+
+/// Per-site witness proving a single record scalarization preserves semantics.
+struct SroaSiteCert {
+  kind: SroaSiteKind,
+  region: RegionId,
+  source_node: NodeId,
+  record_value: ValueId,
+  slots: [SroaSlotMap],
+  folded_gets: [SroaFoldedGet],
+  preserved_failure_atoms: [SymId],
+}
+
+/// Complete domain-separated certificate covering one loop-record SROA pass.
+struct SroaCert { before_hash: Digest, after_hash: Digest, sites: [SroaSiteCert], cert_digest: Digest }
+
+/// Verified audit report returned by [verify_sroa_cert].
+struct SroaAuditReport {
+  grade: Grade,
+  sites_verified: int,
+  slots_verified: int,
+  gets_verified: int,
+  before_hash: Digest,
+  after_hash: Digest,
+  cert_digest: Digest,
+}
+
+/// Fail-closed error taxonomy for independent tiny-TCB [SroaCert] verification.
+type SroaCheckError = #invalidBeforeModule(ZirError)
+  | #invalidAfterModule(ZirError)
+  | #certDigestMismatch
+  | #beforeHashMismatch
+  | #afterHashMismatch
+  | #duplicateSourceSite(NodeId)
+  | #invalidSiteId(int)
+  | #cryptosafeRegionViolation(RegionId)
+  | #emptySlotMapping(NodeId)
+  | #nonBijectiveSlotMapping(NodeId)
+  | #sourceKindMismatch(NodeId)
+  | #escapingRecordValue(ValueId)
+  | #fieldIndexOrSymbolMismatch(NodeId, int)
+  | #fieldTypeMismatch(NodeId, int)
+  | #foldedGetMismatch(NodeId)
+  | #failureAtomDropped(NodeId, SymId);
+
+/// Result type returned by [verify_sroa_cert].
+type SroaCheckRes = #ok(SroaAuditReport) | #err(SroaCheckError);
+
+/// Result type returned by [build_sroa_cert].
+type SroaBuildRes = #ok(SroaCert) | #err(SroaCheckError);
+
+/// Default empty [SroaSiteCert] sentinel for bounds-checked indexing.
+default_sroa_site() -> SroaSiteCert = SroaSiteCert(
+  kind: #directRecordMake,
+  region: INVALID_ID,
+  source_node: INVALID_ID,
+  record_value: INVALID_ID,
+  slots: [],
+  folded_gets: [],
+  preserved_failure_atoms: [],
+);
+
+/// Default [SroaSlotMap] sentinel for bounds-checked indexing.
+local default_sroa_slot() -> SroaSlotMap = SroaSlotMap(
+  field_sym: SymId(raw: INVALID_ID),
+  field_index: INVALID_ID,
+  orig_value: INVALID_ID,
+  scalar_value: INVALID_ID,
+);
+
+/// Hashes one [SroaSiteCert] into [h].
+local hash_sroa_site(h: Hasher, s: SroaSiteCert) -> Hasher {
+  ktag = match s.kind {
+    #directRecordMake -> TAG_DIRECT,
+    #gammaRecordSplit -> TAG_GAMMA,
+    #thetaRecordState -> TAG_THETA,
+  };
+  h1 = h.write_tag(ktag).write_u64(s.region).write_u64(s.source_node).write_u64(s.record_value);
+  def_slot = default_sroa_slot();
+  h2 = loop i {
+    initial .acc = h1.write_u64(s.slots.len);
+    while i < s.slots.len;
+    sl = s.slots[i] else #outOfBounds -> def_slot;
+    acc' = acc
+      .write_u64(sl.field_sym.raw)
+      .write_u64(sl.field_index)
+      .write_u64(sl.orig_value)
+      .write_u64(sl.scalar_value);
+  }.acc;
+  def_get = SroaFoldedGet(get_node: 0, folded_value: 0, slot_index: 0);
+  h3 = loop i {
+    initial .acc = h2.write_u64(s.folded_gets.len);
+    while i < s.folded_gets.len;
+    fg = s.folded_gets[i] else #outOfBounds -> def_get;
+    acc' = acc.write_u64(fg.get_node).write_u64(fg.folded_value).write_u64(fg.slot_index);
+  }.acc;
+  loop i {
+    initial .acc = h3.write_u64(s.preserved_failure_atoms.len);
+    while i < s.preserved_failure_atoms.len;
+    sym = s.preserved_failure_atoms[i] else #outOfBounds -> SymId(raw: 0);
+    acc' = acc.write_u64(sym.raw);
+  }.acc
+}
+
+/// Computes the canonical `#cert`-domain BLAKE3 digest of an [SroaCert].
+compute_sroa_cert_digest(before_hash: Digest, after_hash: Digest, sites: [SroaSiteCert]) -> Digest {
+  def_site = default_sroa_site();
+  h0 = hasher_new(#cert)
+    .write_str(sroa_cert_hash_tag())
+    .write_bytes(before_hash.as_bytes)
+    .write_bytes(after_hash.as_bytes)
+    .write_u64(sites.len);
+  h1 = loop i {
+    initial .acc = h0;
+    while i < sites.len;
+    s = sites[i] else #outOfBounds -> def_site;
+    acc' = hash_sroa_site(acc, s);
+  }.acc;
+  h1.finish
+}
+
+/// Builds a domain-separated [SroaCert] from `(before, after, sites)`.
+build_sroa_cert(
+  before: ZirModule,
+  after: ZirModule,
+  sites: [SroaSiteCert],
+  interner: StringInterner,
+) -> SroaBuildRes = match alpha_hash_module(before, interner) {
+  #err(e) -> #err(#invalidBeforeModule(e)),
+  bh -> match alpha_hash_module(after, interner) {
+    #err(e) -> #err(#invalidAfterModule(e)),
+    ah -> {
+      dig = compute_sroa_cert_digest(bh, ah, sites);
+      #ok(SroaCert(before_hash: bh, after_hash: ah, sites:, cert_digest: dig))
+    },
+  },
+};
+
+/// Returns the constant atom symbol produced by [vid] in [m], if any.
+local const_atom_of_value(m: ZirModule, vid: ValueId) -> #none | #some(SymId) = match m.values[vid]
+  else #outOfBounds -> #none {
+  #none -> #none,
+  vdef -> match vdef.origin {
+    #regionParam(_, _) -> #none,
+    #nodeOutput(nid, _) -> match m.nodes[nid] else #outOfBounds -> #none {
+      #none -> #none,
+      nd -> match nd.kind {
+        #constVal(cid) -> match m.consts[cid] else #outOfBounds -> #none {
+          #atom(sym) -> #some(sym),
+          _ -> #none,
+        },
+        _ -> #none,
+      },
+    },
+  },
+};
+
+/// Checks whether [rid] belongs to a `@cryptosafe` function body in [m].
+local is_cryptosafe_region(m: ZirModule, rid: RegionId) -> bool = loop i {
+  initial .hit = false;
+  while i < m.funcs.len && !hit;
+  hit' = match m.funcs[i] else #outOfBounds -> #none {
+    #none -> false,
+    fdef -> fdef.body == rid && zir_is_cryptosafe_func(m, i),
+  };
+}.hit;
+
+/// Verifies slot bijectivity for [site].
+local check_slot_bijection(site: SroaSiteCert) -> #ok | #err(SroaCheckError) {
+  if site.slots.len == 0 { #err(#emptySlotMapping(site.source_node)) } else {
+    k = site.slots.len;
+    def_slot = default_sroa_slot();
+    ok = loop i {
+      initial .good = true;
+      while i < k && good;
+      si = site.slots[i] else #outOfBounds -> def_slot;
+      in_rng = si.field_index >= 0 && si.field_index < k;
+      dup = loop j {
+        initial .found = false;
+        while j < i && !found;
+        sj = site.slots[j] else #outOfBounds -> def_slot;
+        found' = sj.field_index == si.field_index
+          || sj.field_sym.raw == si.field_sym.raw
+          || sj.scalar_value == si.scalar_value;
+      }.found;
+      good' = in_rng && !dup;
+    }.good;
+    if ok then #ok else #err(#nonBijectiveSlotMapping(site.source_node))
+  }
+}
+
+/// Verifies source node kind and `RecordMake` field layout for [site].
+local verify_sroa_source(before: ZirModule, after: ZirModule, site: SroaSiteCert) -> #ok
+  | #err(SroaCheckError) = match before.nodes[site.source_node] else #outOfBounds -> #none {
+  #none -> #err(#sourceKindMismatch(site.source_node)),
+  src -> {
+    outs = match zir_node_outputs(before, site.source_node) { #none -> [], #some(xs) -> xs };
+    if src.region != site.region || !contains_int(outs, site.record_value) {
+      #err(#sourceKindMismatch(site.source_node))
+    } else {
+      layout_err: #ok | #err(SroaCheckError) = match site.kind {
+        #directRecordMake -> if match src.kind { #prim(#recordMake) -> false, _ -> true } {
+          #err(#sourceKindMismatch(site.source_node))
+        } else {
+          ins = match zir_node_inputs(before, site.source_node) { #none -> [], #some(xs) -> xs };
+          if ins.len != site.slots.len * RECORD_PAIR_STRIDE {
+            #err(#fieldIndexOrSymbolMismatch(site.source_node, 0))
+          } else {
+            def_slot = default_sroa_slot();
+            loop i {
+              initial .e: #ok | #err(SroaCheckError) = #ok;
+              while i < site.slots.len && match e { #ok -> true, _ -> false };
+              sl = site.slots[i] else #outOfBounds -> def_slot;
+              base = sl.field_index * RECORD_PAIR_STRIDE;
+              sym_ok = match const_atom_of_value(before, get_int(ins, base, INVALID_ID)) {
+                #some(s) -> s.raw == sl.field_sym.raw,
+                #none -> false,
+              };
+              val_ok = get_int(ins, base + 1, INVALID_ID) == sl.orig_value;
+              e' = if sym_ok && val_ok then #ok else #err(#fieldIndexOrSymbolMismatch(site.source_node, i));
+            }.e
+          }
+        },
+        #gammaRecordSplit -> if match src.kind { #gamma(_) -> false, _ -> true } {
+          #err(#sourceKindMismatch(site.source_node))
+        } else { #ok },
+        #thetaRecordState -> if match src.kind { #theta(_) -> false, _ -> true } {
+          #err(#sourceKindMismatch(site.source_node))
+        } else { #ok },
+      };
+      match layout_err { #err(e) -> #err(e), #ok -> verify_sroa_uses_and_atoms(before, after, site) }
+    }
+  },
+};
+
+/// Verifies non-escaping uses, folded `RecordGet`s, and preserved failure atoms.
+local verify_sroa_uses_and_atoms(before: ZirModule, after: ZirModule, site: SroaSiteCert) -> #ok
+  | #err(SroaCheckError) {
+  escapes_res = loop i {
+    initial .hit = false;
+    while i < before.regions.len && !hit;
+    hit' = match before.regions[i] else #outOfBounds -> #none {
+      #none -> true,
+      reg -> contains_int(reg.results, site.record_value),
+    };
+  }.hit;
+  if escapes_res { #err(#escapingRecordValue(site.record_value)) } else {
+    def_slot = default_sroa_slot();
+    def_get = SroaFoldedGet(get_node: INVALID_ID, folded_value: INVALID_ID, slot_index: 0);
+    get_nodes = loop i {
+      initial .ids: [int] = [];
+      initial .err: #ok | #err(SroaCheckError) = #ok;
+      while i < site.folded_gets.len && match err { #ok -> true, _ -> false };
+      fg = site.folded_gets[i] else #outOfBounds -> def_get;
+      if fg.slot_index < 0 || fg.slot_index >= site.slots.len || contains_int(ids, fg.get_node) {
+        err' = #err(#foldedGetMismatch(fg.get_node));
+      } else {
+        sl = site.slots[fg.slot_index] else #outOfBounds -> def_slot;
+        ok = match before.nodes[fg.get_node] else #outOfBounds -> #none {
+          #none -> false,
+          gnode -> {
+            gins = match zir_node_inputs(before, fg.get_node) { #none -> [], #some(xs) -> xs };
+            match gnode.kind { #prim(#recordGet(sym)) -> sym.raw == sl.field_sym.raw, _ -> false }
+              && gins.len == 1
+              && get_int(gins, 0, INVALID_ID) == site.record_value
+              && fg.folded_value == sl.scalar_value
+          },
+        };
+        if ok {
+          ids' = ids.push(fg.get_node);
+        } else {
+          err' = #err(#foldedGetMismatch(fg.get_node));
+        };
+      };
+    };
+    match get_nodes.err {
+      #err(e) -> #err(e),
+      #ok -> {
+        escapes_node = loop i {
+          initial .hit = false;
+          while i < before.nodes.len && !hit;
+          ins = match zir_node_inputs(before, i) { #none -> [], #some(xs) -> xs };
+          uses_rec = contains_int(ins, site.record_value);
+          allowed_theta = match site.kind { #thetaRecordState -> i == site.source_node, _ -> false };
+          hit' = uses_rec && !allowed_theta && !contains_int(get_nodes.ids, i);
+        }.hit;
+        if escapes_node { #err(#escapingRecordValue(site.record_value)) } else {
+          loop i {
+            initial .err: #ok | #err(SroaCheckError) = #ok;
+            while i < site.preserved_failure_atoms.len && match err { #ok -> true, _ -> false };
+            atom = site.preserved_failure_atoms[i] else #outOfBounds -> SymId(raw: INVALID_ID);
+            kept = loop j {
+              initial .hit = false;
+              while j < site.slots.len && !hit;
+              sl = site.slots[j] else #outOfBounds -> def_slot;
+              hit' = match zir_edge_fact(after, sl.scalar_value) {
+                #none -> false,
+                #some(ef) -> type_admits_specific_atom(ef.ty, atom),
+              };
+            }.hit;
+            err' = if kept then #ok else #err(#failureAtomDropped(site.source_node, atom));
+          }.err
+        }
+      },
+    }
+  }
+}
+
+/// Verifies one [SroaSiteCert] against [before] and [after].
+local verify_sroa_site(before: ZirModule, after: ZirModule, site: SroaSiteCert, site_idx: int) -> #ok
+  | #err(SroaCheckError) {
+  in_bounds = site.region >= 0
+    && site.region < before.regions.len
+    && site.source_node >= 0
+    && site.source_node < before.nodes.len
+    && site.record_value >= 0
+    && site.record_value < before.values.len;
+  if !in_bounds { #err(#invalidSiteId(site_idx)) } else if is_cryptosafe_region(before, site.region) {
+    #err(#cryptosafeRegionViolation(site.region))
+  } else {
+    match check_slot_bijection(site) { #err(e) -> #err(e), #ok -> verify_sroa_source(before, after, site) }
+  }
+}
+
+/// Independently verifies [cert] against `(before, after)` and returns `#proved` on success.
+verify_sroa_cert(
+  before: ZirModule,
+  after: ZirModule,
+  cert: SroaCert,
+  interner: StringInterner,
+) -> SroaCheckRes = match validate_module(before) {
+  #err(e) -> #err(#invalidBeforeModule(e)),
+  #ok -> match validate_module(after) {
+    #err(e) -> #err(#invalidAfterModule(e)),
+    #ok -> {
+      exp = compute_sroa_cert_digest(cert.before_hash, cert.after_hash, cert.sites);
+      if !digest_eq(exp, cert.cert_digest) { #err(#certDigestMismatch) } else {
+        match alpha_hash_module(before, interner) {
+          #err(e) -> #err(#invalidBeforeModule(e)),
+          bh -> if !digest_eq(bh, cert.before_hash) { #err(#beforeHashMismatch) } else {
+            match alpha_hash_module(after, interner) {
+              #err(e) -> #err(#invalidAfterModule(e)),
+              ah -> if !digest_eq(ah, cert.after_hash) { #err(#afterHashMismatch) } else {
+                verify_sroa_sites_loop(before, after, cert, bh, ah)
+              },
+            }
+          },
+        }
+      }
+    },
+  },
+};
+
+/// Verifies all per-site SROA witnesses after digest checks succeed.
+local verify_sroa_sites_loop(
+  before: ZirModule,
+  after: ZirModule,
+  cert: SroaCert,
+  bh: Digest,
+  ah: Digest,
+) -> SroaCheckRes {
+  def_site = default_sroa_site();
+  st = loop i {
+    initial .seen = fill_bools(before.nodes.len, false);
+    initial .slots_n = 0;
+    initial .gets_n = 0;
+    initial .err: #ok | #err(SroaCheckError) = #ok;
+    while i < cert.sites.len && match err { #ok -> true, _ -> false };
+    site = cert.sites[i] else #outOfBounds -> def_site;
+    sn = site.source_node;
+    already = sn >= 0 && sn < seen.len && (seen[sn] else #outOfBounds -> false);
+    if already {
+      err' = #err(#duplicateSourceSite(sn));
+    } else {
+      seen' = if sn >= 0 && sn < seen.len then set_bool(seen, sn, true) else seen;
+      err' = verify_sroa_site(before, after, site, i);
+      slots_n' = slots_n + site.slots.len;
+      gets_n' = gets_n + site.folded_gets.len;
+    };
+  };
+  match st.err {
+    #err(e) -> #err(e),
+    #ok -> #ok(
+      SroaAuditReport(
+        grade: #proved,
+        sites_verified: cert.sites.len,
+        slots_verified: st.slots_n,
+        gets_verified: st.gets_n,
+        before_hash: bh,
+        after_hash: ah,
+        cert_digest: cert.cert_digest,
+      ),
+    ),
+  }
+}

@@ -79,6 +79,8 @@ pub use intrinsic_vec::{
     TierVectorPlan, plan_multi_tier_vectorization, plan_tier_vectorization, simd_target_for_tier,
     tier_wrapper_tile_and_unroll,
 };
+/// Certifying entry points for bounded inlining (`InlineCert`) and loop-record SROA (`SroaCert`).
+pub mod certify_inline_sroa;
 /// General loop-result and branch-result `RecordMake` / `RecordGet` SROA.
 pub mod interproc_arr_domain;
 /// 28-law algebraic RVSDG rewrite engine with `zed-verify` certificate emission.
@@ -86,6 +88,7 @@ pub mod laws;
 /// General nested-loop invariant reduction hoisting, unit-stride modulo strength
 /// reduction, and SIMD/parallel planning (`Wave O23`).
 pub mod loop_nest_opt;
+pub use certify_inline_sroa::{inline_small_helpers_certified, sroa_loop_records_certified};
 pub mod loop_record_sroa;
 mod ml_view;
 /// Newtonian semiring fixpoint acceleration and selective-superior best-first solvers (`R7-02a/cost-extract`).

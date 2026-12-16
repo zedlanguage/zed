@@ -1,0 +1,341 @@
+//! Canonical deterministic binary codec for [SroaCert].
+//!
+//! Mirrors: crates/zed-verify/src/sroa_check_codec.rs
+
+import intern.interner.{StringInterner, SymId};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Reader,
+  Writer,
+  reader_byte,
+  reader_count,
+  reader_count_min,
+  reader_digest,
+  reader_finish,
+  reader_header,
+  reader_new,
+  reader_offset,
+  reader_u32v,
+  writer_count,
+  writer_digest,
+  writer_header,
+  writer_into_bytes,
+  writer_tag,
+  writer_u32v,
+};
+
+import verify.sroa_check.{
+  SroaCert,
+  SroaFoldedGet,
+  SroaSiteCert,
+  SroaSiteKind,
+  SroaSlotMap,
+  default_sroa_site,
+};
+
+import zir.arr.{get_int};
+
+/// Binary wire kind tag for [SroaCert] (`ZEDVCERT`, version 1, kind 14).
+kind_sroa_cert() -> int = 14;
+
+/// Site kind tag for `#directRecordMake`.
+local TAG_DIRECT = 0;
+
+/// Site kind tag for `#gammaRecordSplit`.
+local TAG_GAMMA = 1;
+
+/// Site kind tag for `#thetaRecordState`.
+local TAG_THETA = 2;
+
+/// Minimum encoded bytes per [SroaSiteCert] entry.
+local MIN_SITE_BYTES = 7;
+
+/// Minimum encoded bytes per [SroaSlotMap] entry.
+local MIN_SLOT_BYTES = 4;
+
+/// Minimum encoded bytes per [SroaFoldedGet] entry.
+local MIN_GET_BYTES = 3;
+
+/// Decoded [SroaCert] result.
+type DecodeSroaCertRes = #ok(SroaCert) | #err(CertError);
+
+/// Decoded [SroaSiteCert] paired with advanced [Reader].
+struct ReadSroaSite { site: SroaSiteCert, reader: Reader }
+
+/// Result type for site decoding.
+type ReadSroaSiteRes = #ok(ReadSroaSite) | #err(CertError);
+
+/// Decoded slot list paired with advanced [Reader].
+struct ReadSlotList { vals: [SroaSlotMap], reader: Reader }
+
+/// Result type for slot list decoding.
+type ReadSlotListRes = #ok(ReadSlotList) | #err(CertError);
+
+/// Decoded folded-get list paired with advanced [Reader].
+struct ReadGetList { vals: [SroaFoldedGet], reader: Reader }
+
+/// Result type for folded-get list decoding.
+type ReadGetListRes = #ok(ReadGetList) | #err(CertError);
+
+/// Decoded atom list paired with advanced [Reader].
+struct ReadAtomList { vals: [int], reader: Reader }
+
+/// Result type for atom list decoding.
+type ReadAtomListRes = #ok(ReadAtomList) | #err(CertError);
+
+/// Encodes one [SroaSiteCert] into [w].
+local write_sroa_site(w: Writer, s: SroaSiteCert) -> Writer {
+  ktag = match s.kind {
+    #directRecordMake -> TAG_DIRECT,
+    #gammaRecordSplit -> TAG_GAMMA,
+    #thetaRecordState -> TAG_THETA,
+  };
+  w1 = writer_u32v(writer_u32v(writer_u32v(writer_tag(w, ktag), s.region), s.source_node), s.record_value);
+  def_slot = SroaSlotMap(field_sym: SymId(raw: 0), field_index: 0, orig_value: 0, scalar_value: 0);
+  w2 = loop i {
+    initial .acc = writer_count(w1, s.slots.len);
+    while i < s.slots.len;
+    sl = s.slots[i] else #outOfBounds -> def_slot;
+    acc' = writer_u32v(
+      writer_u32v(writer_u32v(writer_u32v(acc, sl.field_sym.raw), sl.field_index), sl.orig_value),
+      sl.scalar_value,
+    );
+  }.acc;
+  def_get = SroaFoldedGet(get_node: 0, folded_value: 0, slot_index: 0);
+  w3 = loop i {
+    initial .acc = writer_count(w2, s.folded_gets.len);
+    while i < s.folded_gets.len;
+    fg = s.folded_gets[i] else #outOfBounds -> def_get;
+    acc' = writer_u32v(writer_u32v(writer_u32v(acc, fg.get_node), fg.folded_value), fg.slot_index);
+  }.acc;
+  loop i {
+    initial .acc = writer_count(w3, s.preserved_failure_atoms.len);
+    while i < s.preserved_failure_atoms.len;
+    sym = s.preserved_failure_atoms[i] else #outOfBounds -> SymId(raw: 0);
+    acc' = writer_u32v(acc, sym.raw);
+  }.acc
+}
+
+/// Encodes [cert] into its unique canonical binary representation.
+local ints_to_syms(xs: [int]) -> [SymId] = loop i {
+  initial .out: [SymId] = [];
+  while i < xs.len;
+  out' = out.push(SymId(raw: get_int(xs, i, 0)));
+}.out;
+
+encode_sroa_cert(cert: SroaCert) -> [int] {
+  def_site = default_sroa_site();
+  w0 = writer_header(kind_sroa_cert());
+  w1 = writer_count(writer_digest(writer_digest(w0, cert.before_hash), cert.after_hash), cert.sites.len);
+  w2 = loop i {
+    initial .acc = w1;
+    while i < cert.sites.len;
+    s = cert.sites[i] else #outOfBounds -> def_site;
+    acc' = write_sroa_site(acc, s);
+  }.acc;
+  writer_into_bytes(writer_digest(w2, cert.cert_digest))
+}
+
+/// Decodes a length-prefixed [SroaSlotMap] list from [r].
+local read_slot_list(r: Reader) -> ReadSlotListRes = match reader_count_min(r, MIN_SLOT_BYTES) {
+  #err(e) -> #err(e),
+  #ok(sc) -> {
+    st = loop i {
+      initial .cur = sc.reader;
+      initial .out: [SroaSlotMap] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < sc.val && match err { #ok -> true, _ -> false };
+      match reader_u32v(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(fs) -> match reader_u32v(fs.reader) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(fi) -> match reader_u32v(fi.reader) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok(ov) -> match reader_u32v(ov.reader) {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              #ok(sv) -> {
+                out' = out.push(
+                  SroaSlotMap(
+                    field_sym: SymId(raw: fs.val),
+                    field_index: fi.val,
+                    orig_value: ov.val,
+                    scalar_value: sv.val,
+                  ),
+                );
+                cur' = sv.reader;
+              },
+            },
+          },
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadSlotList(vals: st.out, reader: st.cur)) }
+  },
+};
+
+/// Decodes a length-prefixed [SroaFoldedGet] list from [r].
+local read_get_list(r: Reader) -> ReadGetListRes = match reader_count_min(r, MIN_GET_BYTES) {
+  #err(e) -> #err(e),
+  #ok(gc) -> {
+    st = loop i {
+      initial .cur = gc.reader;
+      initial .out: [SroaFoldedGet] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < gc.val && match err { #ok -> true, _ -> false };
+      match reader_u32v(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(gn) -> match reader_u32v(gn.reader) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(fv) -> match reader_u32v(fv.reader) {
+            #err(e) -> {
+              err' = #err(e);
+            },
+            #ok(si) -> {
+              out' = out.push(SroaFoldedGet(get_node: gn.val, folded_value: fv.val, slot_index: si.val));
+              cur' = si.reader;
+            },
+          },
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadGetList(vals: st.out, reader: st.cur)) }
+  },
+};
+
+/// Decodes a length-prefixed atom ID list from [r].
+local read_atom_list(r: Reader) -> ReadAtomListRes = match reader_count(r) {
+  #err(e) -> #err(e),
+  #ok(ac) -> {
+    st = loop i {
+      initial .cur = ac.reader;
+      initial .out: [int] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < ac.val && match err { #ok -> true, _ -> false };
+      match reader_u32v(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(av) -> {
+          out' = out.push(av.val);
+          cur' = av.reader;
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadAtomList(vals: st.out, reader: st.cur)) }
+  },
+};
+
+/// Decodes one [SroaSiteCert] from [r].
+local read_sroa_site(r: Reader) -> ReadSroaSiteRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(kb) -> {
+      kres: #ok(SroaSiteKind) | #err(CertError) = if kb.val == TAG_DIRECT {
+        #ok(#directRecordMake)
+      } else if kb.val == TAG_GAMMA { #ok(#gammaRecordSplit) } else if kb.val == TAG_THETA {
+        #ok(#thetaRecordState)
+      } else { #err(#invalidTag(off, kb.val)) };
+      match kres {
+        #err(e) -> #err(e),
+        #ok(kind) -> match reader_u32v(kb.reader) {
+          #err(e) -> #err(e),
+          #ok(reg) -> match reader_u32v(reg.reader) {
+            #err(e) -> #err(e),
+            #ok(src) -> match reader_u32v(src.reader) {
+              #err(e) -> #err(e),
+              #ok(rec) -> match read_slot_list(rec.reader) {
+                #err(e) -> #err(e),
+                #ok(slots) -> match read_get_list(slots.reader) {
+                  #err(e) -> #err(e),
+                  #ok(gets) -> match read_atom_list(gets.reader) {
+                    #err(e) -> #err(e),
+                    #ok(atoms) -> #ok(
+                      ReadSroaSite(
+                        site: SroaSiteCert(
+                          kind:,
+                          region: reg.val,
+                          source_node: src.val,
+                          record_value: rec.val,
+                          slots: slots.vals,
+                          folded_gets: gets.vals,
+                          preserved_failure_atoms: ints_to_syms(atoms.vals),
+                        ),
+                        reader: atoms.reader,
+                      ),
+                    ),
+                  },
+                },
+              },
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Decodes an [SroaCert] from its canonical binary representation.
+decode_sroa_cert(bytes: [int]) -> DecodeSroaCertRes = match reader_header(
+  reader_new(bytes),
+  kind_sroa_cert(),
+) {
+  #err(e) -> #err(e),
+  #ok(r0) -> match reader_digest(r0) {
+    #err(e) -> #err(e),
+    #ok(bh) -> match reader_digest(bh.reader) {
+      #err(e) -> #err(e),
+      #ok(ah) -> match reader_count_min(ah.reader, MIN_SITE_BYTES) {
+        #err(e) -> #err(e),
+        #ok(sc) -> {
+          st = loop i {
+            initial .cur = sc.reader;
+            initial .out: [SroaSiteCert] = [];
+            initial .err: #ok | #err(CertError) = #ok;
+            while i < sc.val && match err { #ok -> true, _ -> false };
+            match read_sroa_site(cur) {
+              #err(e) -> {
+                err' = #err(e);
+              },
+              #ok(rs) -> {
+                out' = out.push(rs.site);
+                cur' = rs.reader;
+              },
+            };
+          };
+          match st.err {
+            #err(e) -> #err(e),
+            #ok -> match reader_digest(st.cur) {
+              #err(e) -> #err(e),
+              #ok(dig) -> match reader_finish(dig.reader) {
+                #err(e) -> #err(e),
+                #ok -> #ok(
+                  SroaCert(
+                    before_hash: bh.digest,
+                    after_hash: ah.digest,
+                    sites: st.out,
+                    cert_digest: dig.digest,
+                  ),
+                ),
+              },
+            },
+          }
+        },
+      },
+    },
+  },
+};

@@ -1,0 +1,378 @@
+//! Canonical deterministic binary codec for [InlineCert].
+//!
+//! Mirrors: crates/zed-verify/src/inline_check_codec.rs
+
+import intern.interner.{StringInterner, SymId};
+
+import verify.cert_error.{CertError};
+
+import verify.codec.{
+  Reader,
+  Writer,
+  reader_byte,
+  reader_count,
+  reader_count_min,
+  reader_digest,
+  reader_finish,
+  reader_header,
+  reader_new,
+  reader_offset,
+  reader_u32v,
+  reader_uvarint,
+  writer_count,
+  writer_digest,
+  writer_header,
+  writer_into_bytes,
+  writer_tag,
+  writer_u32v,
+  writer_uvarint,
+};
+
+import verify.inline_check.{InlineCert, InlineSiteCert, default_inline_site};
+
+import zir.arr.{get_int};
+
+/// Binary wire kind tag for [InlineCert] (`ZEDVCERT`, version 1, kind 13).
+kind_inline_cert() -> int = 13;
+
+/// Minimum encoded bytes per [InlineSiteCert] entry.
+local MIN_SITE_BYTES = 15;
+
+/// Minimum encoded bytes per pair entry.
+local MIN_PAIR_BYTES = 2;
+
+/// Boolean tag for `false`.
+local TAG_FALSE = 0;
+
+/// Boolean tag for `true`.
+local TAG_TRUE = 1;
+
+/// Decoded [InlineCert] result.
+type DecodeInlineCertRes = #ok(InlineCert) | #err(CertError);
+
+/// Decoded [InlineSiteCert] paired with advanced [Reader].
+struct ReadInlineSite { site: InlineSiteCert, reader: Reader }
+
+/// Result type for site decoding.
+type ReadInlineSiteRes = #ok(ReadInlineSite) | #err(CertError);
+
+/// Decoded bool paired with advanced [Reader].
+struct ReadBool { val: bool, reader: Reader }
+
+/// Result type for bool decoding.
+type ReadBoolRes = #ok(ReadBool) | #err(CertError);
+
+/// Decoded optional int paired with advanced [Reader].
+struct ReadOptInt { val: #none | #some(int), reader: Reader }
+
+/// Result type for optional int decoding.
+type ReadOptIntRes = #ok(ReadOptInt) | #err(CertError);
+
+/// Decoded int list paired with advanced [Reader].
+struct ReadIntList { vals: [int], reader: Reader }
+
+/// Result type for int list decoding.
+type ReadIntListRes = #ok(ReadIntList) | #err(CertError);
+
+/// Decoded pair list paired with advanced [Reader].
+struct ReadPairList { vals: [(int, int)], reader: Reader }
+
+/// Result type for pair list decoding.
+type ReadPairListRes = #ok(ReadPairList) | #err(CertError);
+
+/// Encodes an optional int into [w].
+local write_opt_int(w: Writer, v: #none | #some(int)) -> Writer = match v {
+  #none -> writer_tag(w, TAG_FALSE),
+  #some(x) -> writer_uvarint(writer_tag(w, TAG_TRUE), x),
+};
+
+/// Encodes a list of u32 IDs into [w].
+local write_id_list(w: Writer, ids: [int]) -> Writer = loop i {
+  initial .acc = writer_count(w, ids.len);
+  while i < ids.len;
+  acc' = writer_u32v(acc, get_int(ids, i, 0));
+}.acc;
+
+local write_sym_list(w: Writer, ids: [SymId]) -> Writer = loop i {
+  initial .acc = writer_count(w, ids.len);
+  while i < ids.len;
+  sym = ids[i] else #outOfBounds -> SymId(raw: 0);
+  acc' = writer_u32v(acc, sym.raw);
+}.acc;
+
+/// Encodes a list of `(u32, u32)` pairs into [w].
+local write_pair_list(w: Writer, pairs: [(int, int)]) -> Writer = loop i {
+  initial .acc = writer_count(w, pairs.len);
+  while i < pairs.len;
+  (k, v) = pairs[i] else #outOfBounds -> (0, 0);
+  acc' = writer_u32v(writer_u32v(acc, k), v);
+}.acc;
+
+/// Encodes one [InlineSiteCert] into [w].
+local write_inline_site(w: Writer, s: InlineSiteCert) -> Writer {
+  w1 = writer_u32v(
+    writer_u32v(writer_u32v(writer_u32v(w, s.caller_func), s.callee_func), s.call_node),
+    s.caller_region,
+  );
+  w2 = writer_tag(
+    writer_tag(w1, if s.caller_cryptosafe then TAG_TRUE else TAG_FALSE),
+    if s.callee_cryptosafe then TAG_TRUE else TAG_FALSE,
+  );
+  w3 = writer_tag(
+    write_opt_int(write_opt_int(w2, s.caller_fuel), s.callee_fuel),
+    if s.callee_noinline then TAG_TRUE else TAG_FALSE,
+  );
+  w4 = write_id_list(write_id_list(write_id_list(w3, s.arg_values), s.return_values), s.spliced_nodes);
+  w5 = write_pair_list(write_pair_list(w4, s.value_map), s.region_map);
+  write_sym_list(w5, s.preserved_failure_atoms)
+}
+
+/// Encodes [cert] into its unique canonical binary representation.
+encode_inline_cert(cert: InlineCert) -> [int] {
+  def_site = default_inline_site();
+  w0 = writer_header(kind_inline_cert());
+  w1 = writer_digest(writer_digest(w0, cert.before_hash), cert.after_hash);
+  w2 = writer_uvarint(writer_uvarint(w1, cert.max_growth_num), cert.max_growth_den);
+  w3 = loop i {
+    initial .acc = writer_count(w2, cert.sites.len);
+    while i < cert.sites.len;
+    s = cert.sites[i] else #outOfBounds -> def_site;
+    acc' = write_inline_site(acc, s);
+  }.acc;
+  writer_into_bytes(writer_digest(w3, cert.cert_digest))
+}
+
+/// Decodes a canonical boolean byte from [r].
+local read_bool(r: Reader) -> ReadBoolRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(b) -> if b.val == TAG_FALSE { #ok(ReadBool(val: false, reader: b.reader)) } else if b.val
+      == TAG_TRUE { #ok(ReadBool(val: true, reader: b.reader)) } else { #err(#invalidTag(off, b.val)) },
+  }
+}
+
+/// Decodes a canonical optional uvarint from [r].
+local read_opt_int(r: Reader) -> ReadOptIntRes {
+  off = reader_offset(r);
+  match reader_byte(r) {
+    #err(e) -> #err(e),
+    #ok(b) -> if b.val == TAG_FALSE { #ok(ReadOptInt(val: #none, reader: b.reader)) } else if b.val
+      == TAG_TRUE {
+      match reader_uvarint(b.reader) {
+        #err(e) -> #err(e),
+        #ok(v) -> #ok(ReadOptInt(val: #some(v.val), reader: v.reader)),
+      }
+    } else { #err(#invalidTag(off, b.val)) },
+  }
+}
+
+/// Decodes a length-prefixed list of u32 IDs from [r].
+local ints_to_syms(xs: [int]) -> [SymId] = loop i {
+  initial .out: [SymId] = [];
+  while i < xs.len;
+  out' = out.push(SymId(raw: get_int(xs, i, 0)));
+}.out;
+
+local read_id_list(r: Reader) -> ReadIntListRes = match reader_count(r) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .out: [int] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      match reader_u32v(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(v) -> {
+          out' = out.push(v.val);
+          cur' = v.reader;
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadIntList(vals: st.out, reader: st.cur)) }
+  },
+};
+
+/// Decodes a length-prefixed list of `(u32, u32)` pairs from [r].
+local read_pair_list(r: Reader) -> ReadPairListRes = match reader_count_min(r, MIN_PAIR_BYTES) {
+  #err(e) -> #err(e),
+  #ok(cnt) -> {
+    st = loop i {
+      initial .cur = cnt.reader;
+      initial .out: [(int, int)] = [];
+      initial .err: #ok | #err(CertError) = #ok;
+      while i < cnt.val && match err { #ok -> true, _ -> false };
+      match reader_u32v(cur) {
+        #err(e) -> {
+          err' = #err(e);
+        },
+        #ok(k) -> match reader_u32v(k.reader) {
+          #err(e) -> {
+            err' = #err(e);
+          },
+          #ok(v) -> {
+            out' = out.push((k.val, v.val));
+            cur' = v.reader;
+          },
+        },
+      };
+    };
+    match st.err { #err(e) -> #err(e), #ok -> #ok(ReadPairList(vals: st.out, reader: st.cur)) }
+  },
+};
+
+/// Decodes the trailing list fields of one [InlineSiteCert] from [r].
+local read_inline_site_lists(
+  r: Reader,
+  cf: int,
+  cal: int,
+  cn: int,
+  cr: int,
+  ccs: bool,
+  calcs: bool,
+  cfuel: #none | #some(int),
+  calfuel: #none | #some(int),
+  noinl: bool,
+) -> ReadInlineSiteRes = match read_id_list(r) {
+  #err(e) -> #err(e),
+  #ok(args) -> match read_id_list(args.reader) {
+    #err(e) -> #err(e),
+    #ok(rets) -> match read_id_list(rets.reader) {
+      #err(e) -> #err(e),
+      #ok(spliced) -> match read_pair_list(spliced.reader) {
+        #err(e) -> #err(e),
+        #ok(vmap) -> match read_pair_list(vmap.reader) {
+          #err(e) -> #err(e),
+          #ok(rmap) -> match read_id_list(rmap.reader) {
+            #err(e) -> #err(e),
+            #ok(atoms) -> #ok(
+              ReadInlineSite(
+                site: InlineSiteCert(
+                  caller_func: cf,
+                  callee_func: cal,
+                  call_node: cn,
+                  caller_region: cr,
+                  caller_cryptosafe: ccs,
+                  callee_cryptosafe: calcs,
+                  caller_fuel: cfuel,
+                  callee_fuel: calfuel,
+                  callee_noinline: noinl,
+                  arg_values: args.vals,
+                  return_values: rets.vals,
+                  spliced_nodes: spliced.vals,
+                  value_map: vmap.vals,
+                  region_map: rmap.vals,
+                  preserved_failure_atoms: ints_to_syms(atoms.vals),
+                ),
+                reader: atoms.reader,
+              ),
+            ),
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Decodes one [InlineSiteCert] from [r].
+local read_inline_site(r: Reader) -> ReadInlineSiteRes = match reader_u32v(r) {
+  #err(e) -> #err(e),
+  #ok(cf) -> match reader_u32v(cf.reader) {
+    #err(e) -> #err(e),
+    #ok(cal) -> match reader_u32v(cal.reader) {
+      #err(e) -> #err(e),
+      #ok(cn) -> match reader_u32v(cn.reader) {
+        #err(e) -> #err(e),
+        #ok(cr) -> match read_bool(cr.reader) {
+          #err(e) -> #err(e),
+          #ok(ccs) -> match read_bool(ccs.reader) {
+            #err(e) -> #err(e),
+            #ok(calcs) -> match read_opt_int(calcs.reader) {
+              #err(e) -> #err(e),
+              #ok(cfuel) -> match read_opt_int(cfuel.reader) {
+                #err(e) -> #err(e),
+                #ok(calfuel) -> match read_bool(calfuel.reader) {
+                  #err(e) -> #err(e),
+                  #ok(noinl) -> read_inline_site_lists(
+                    noinl.reader,
+                    cf.val,
+                    cal.val,
+                    cn.val,
+                    cr.val,
+                    ccs.val,
+                    calcs.val,
+                    cfuel.val,
+                    calfuel.val,
+                    noinl.val,
+                  ),
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+/// Decodes an [InlineCert] from its canonical binary representation.
+decode_inline_cert(bytes: [int]) -> DecodeInlineCertRes = match reader_header(
+  reader_new(bytes),
+  kind_inline_cert(),
+) {
+  #err(e) -> #err(e),
+  #ok(r0) -> match reader_digest(r0) {
+    #err(e) -> #err(e),
+    #ok(bh) -> match reader_digest(bh.reader) {
+      #err(e) -> #err(e),
+      #ok(ah) -> match reader_uvarint(ah.reader) {
+        #err(e) -> #err(e),
+        #ok(gn) -> match reader_uvarint(gn.reader) {
+          #err(e) -> #err(e),
+          #ok(gd) -> match reader_count_min(gd.reader, MIN_SITE_BYTES) {
+            #err(e) -> #err(e),
+            #ok(sc) -> {
+              st = loop i {
+                initial .cur = sc.reader;
+                initial .out: [InlineSiteCert] = [];
+                initial .err: #ok | #err(CertError) = #ok;
+                while i < sc.val && match err { #ok -> true, _ -> false };
+                match read_inline_site(cur) {
+                  #err(e) -> {
+                    err' = #err(e);
+                  },
+                  #ok(rs) -> {
+                    out' = out.push(rs.site);
+                    cur' = rs.reader;
+                  },
+                };
+              };
+              match st.err {
+                #err(e) -> #err(e),
+                #ok -> match reader_digest(st.cur) {
+                  #err(e) -> #err(e),
+                  #ok(dig) -> match reader_finish(dig.reader) {
+                    #err(e) -> #err(e),
+                    #ok -> #ok(
+                      InlineCert(
+                        before_hash: bh.digest,
+                        after_hash: ah.digest,
+                        max_growth_num: gn.val,
+                        max_growth_den: gd.val,
+                        sites: st.out,
+                        cert_digest: dig.digest,
+                      ),
+                    ),
+                  },
+                },
+              }
+            },
+          },
+        },
+      },
+    },
+  },
+};

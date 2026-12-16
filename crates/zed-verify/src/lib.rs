@@ -28,6 +28,9 @@ pub mod fptaylor;
 mod fuse_check;
 pub mod hoist_check;
 mod hoist_check_replay;
+pub mod inline_check;
+pub mod inline_check_codec;
+mod inline_check_replay;
 mod law_replay;
 mod linear;
 pub mod par_fork_verify;
@@ -35,6 +38,9 @@ pub mod proof_kernel;
 pub mod proof_replay;
 pub mod rec_fuse_check;
 pub mod reuse_check;
+pub mod sroa_check;
+pub mod sroa_check_codec;
+mod sroa_check_replay;
 pub mod stream_fuse_check;
 pub mod tactics;
 pub mod termination;
@@ -123,6 +129,12 @@ pub use hoist_check::{
     HOIST_CERT_HASH_TAG, HoistAuditReport, HoistCert, HoistCheckError, HoistStepCert,
     HoistStepKind, compute_hoist_cert_digest, verify_hoist_cert,
 };
+pub use inline_check::{
+    INLINE_CERT_HASH_TAG, InlineAuditReport, InlineCert, InlineCheckError, InlineSiteCert,
+    MAX_INLINE_GROWTH_DEN, MAX_INLINE_GROWTH_NUM, build_inline_cert, compute_inline_cert_digest,
+    verify_inline_cert,
+};
+pub use inline_check_codec::{KIND_INLINE_CERT, decode_inline_cert, encode_inline_cert};
 pub use law_replay::{
     DEFAULT_MAX_UNFOLD_NODES, LawReplayContext, LawReplayError, PortCommutePolicy, replay_law_cert,
     replay_law_step, replay_law_trace,
@@ -163,6 +175,11 @@ pub use reuse_check::{
     REUSE_OPT_CERT_HASH_TAG, ReuseAuditReport, ReuseCheckError, ReuseOptCert,
     compute_reuse_opt_cert_digest, verify_reuse_opt_cert,
 };
+pub use sroa_check::{
+    SROA_CERT_HASH_TAG, SroaAuditReport, SroaCert, SroaCheckError, SroaFoldedGet, SroaSiteCert,
+    SroaSiteKind, SroaSlotMap, build_sroa_cert, compute_sroa_cert_digest, verify_sroa_cert,
+};
+pub use sroa_check_codec::{KIND_SROA_CERT, decode_sroa_cert, encode_sroa_cert};
 pub use stream_fuse_check::{
     KIND_STREAM_FUSE_CERT, MAX_FUSED_CHAIN_STEPS, MAX_STREAM_FUSE_STEPS, STREAM_FUSE_CERT_HASH_TAG,
     STREAM_FUSE_STEP_HASH_TAG, StreamFuseAuditReport, StreamFuseCert, StreamFuseCheckError,
