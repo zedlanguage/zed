@@ -10,6 +10,7 @@ use zed_types::TypeId;
 use zed_zir::{ConstVal, EdgeFact, PrimOp, RegionId, RegionKind, ValueId, ZirType};
 
 use crate::elab::block_elab::destruct::emit_gamma_multi;
+use crate::elab::block_elab::destruct::{LoopBindProj, project_zir_loop_val};
 use crate::elab::lower_expr_pat::emit_pat_predicate;
 use crate::elab::lower_expr_pat_bind::bind_pat_value;
 use crate::elab::lower_expr_step::{ScopeMark, ZirLowerer, pop_val};
@@ -27,7 +28,6 @@ pub(crate) enum IfFast {
     DirectElse,
     Full,
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IfPhase {
     Cond,
@@ -447,7 +447,7 @@ pub(crate) fn bind_completed_local_slot(
     if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
         let stmt = &st.parsed.step_local_stmts[pos];
         if let StepLocalKind::Bind { value, proj } = stmt.kind
-            && !matches!(proj, crate::elab::block_elab::destruct::LoopBindProj::Whole)
+            && !matches!(proj, LoopBindProj::Whole)
         {
             st.shared_rhs_cache.insert((st.cur_reg, value), raw);
         }
@@ -465,16 +465,16 @@ pub(crate) fn bind_completed_local_val(
         let stmt = &st.parsed.step_local_stmts[pos];
         let proj = match stmt.kind {
             StepLocalKind::Bind { proj, .. } => proj,
-            StepLocalKind::Indexed { .. } => crate::elab::block_elab::destruct::LoopBindProj::Whole,
+            StepLocalKind::Indexed { .. } => LoopBindProj::Whole,
         };
         let fact = st
-            .local_facts
+            .plan
+            .step_locals
             .get(slot)
-            .cloned()
-            .unwrap_or_else(EdgeFact::unknown);
-        let projected = crate::elab::block_elab::destruct::project_zir_loop_val(
-            ctx, st.cur_reg, raw, proj, fact, stmt.span,
-        );
+            .map_or_else(EdgeFact::unknown, |sl| {
+                lower_type_to_edge_fact(&ctx.typed.arena, sl.base_ty)
+            });
+        let projected = project_zir_loop_val(ctx, st.cur_reg, raw, proj, fact, stmt.span);
         if let Some(&def_id) = ctx.binder_defs.get(&(stmt.name, stmt.span)) {
             ctx.bind_local(def_id, Some(stmt.name), projected);
         }

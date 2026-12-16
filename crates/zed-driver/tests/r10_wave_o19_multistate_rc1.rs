@@ -135,13 +135,11 @@ main() -> int = aliased_set2(32);
 
 const SRC_QUADRATIC_COW_NEGATIVE_CONTROL: &str = r#"
 quadratic_cow_snapshots(n: int) -> int {
-  a0 = loop i { initial xs: [int] = []; while i < n; xs' = xs.push(0); xs' };
   snaps = loop i {
-    initial cur: [int] = a0;
     initial hist: [[int]] = [];
     while i < n;
-    hist' = hist.push(cur);
-    cur' = cur.set(i, i + 1) else #outOfBounds -> cur;
+    row = loop j { initial xs: [int] = []; while j < n; xs' = xs.push(i + j); xs' };
+    hist' = hist.push(row);
     hist'
   };
   snaps.len

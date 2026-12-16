@@ -65,7 +65,7 @@ freq_and_cow(n: int[1..=4096]) -> int {
   snap = m1;
   m2 = snap.set(0, 999);
   old0 = m1[0] else #notFound -> -1;
-  new0 = m2[0] else #notFound -> -1;
+  new0 = m2[0];
   sum = loop k {
     initial .acc = 0;
     while k < 17;
