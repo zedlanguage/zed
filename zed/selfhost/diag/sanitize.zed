@@ -3,6 +3,8 @@
 //!
 //! Mirrors `crates/zed-diag/src/sanitize.rs` 1-to-1.
 
+import span.source_file.{bytes_utf8_slice};
+
 import span.utf8.{ceil_char_boundary, floor_char_boundary};
 
 import diag.text_util.{
@@ -10,7 +12,6 @@ import diag.text_util.{
   is_unicode_control,
   is_unicode_whitespace,
   scalar_to_str,
-  str_slice_bytes,
   utf8_decode_at,
 };
 
@@ -301,19 +302,40 @@ window_span_pad_and_width(win: SanitizedWindow, start_byte: int, end_byte: int) 
 ///
 /// ## Returns
 /// Bounded [SanitizedWindow] with exact byte-to-column alignment map.
-build_source_window(raw_line: Utf8String, focus_byte: int) -> SanitizedWindow {
+build_source_window(raw_line: Utf8String, focus_byte: int) -> SanitizedWindow = if raw_line.byte_len
+  <= MAX_LINE_WINDOW_BYTES {
+  build_source_window_slice(raw_line, 0, raw_line.byte_len, raw_line.byte_len)
+} else { build_source_window_bytes(raw_line, raw_line.bytes(), focus_byte) };
+
+/// Builds a bounded [SanitizedWindow] reusing caller-hoisted [raw_bytes] so multi-window rendering on a long
+/// line never re-flattens [raw_line] per window.
+///
+/// ## Params
+/// - [raw_line]: Raw single source line (without trailing `\r`/`\n`).
+/// - [raw_bytes]: Cached `raw_line.bytes()` buffer.
+/// - [focus_byte]: Line-relative focus byte offset.
+///
+/// ## Returns
+/// Bounded [SanitizedWindow] with exact byte-to-column alignment map.
+build_source_window_bytes(raw_line: Utf8String, raw_bytes: Bytes, focus_byte: int) -> SanitizedWindow {
   raw_len = raw_line.byte_len;
-  bounds = if raw_len <= MAX_LINE_WINDOW_BYTES {
-    .ws = 0;
-    .we = raw_len;
-  } else {
+  if raw_len <= MAX_LINE_WINDOW_BYTES { build_source_window_slice(raw_line, 0, raw_len, raw_len) } else {
     focus = floor_char_boundary(raw_line, min(max(focus_byte, 0), raw_len));
     raw_start = max(focus - LEAD_CONTEXT_BYTES, 0);
-    .ws = min(ceil_char_boundary(raw_line, raw_start), focus);
+    ws = min(ceil_char_boundary(raw_line, raw_start), focus);
     raw_end = min(ws + MAX_LINE_WINDOW_BYTES, raw_len);
-    .we = max(floor_char_boundary(raw_line, raw_end), ws);
+    we = max(floor_char_boundary(raw_line, raw_end), ws);
+    slice = bytes_utf8_slice(raw_bytes, ws, we) else #none -> "";
+    build_source_window_slice(slice, ws, we, raw_len)
+  }
+}
+
+/// Sanitizes pre-sliced window [slice] covering byte range `[ws, we)` of a [raw_len]-byte source line.
+local build_source_window_slice(slice: Utf8String, ws: int, we: int, raw_len: int) -> SanitizedWindow {
+  bounds = {
+    .ws = ws;
+    .we = we;
   };
-  slice = str_slice_bytes(raw_line, bounds.ws, bounds.we);
   elide_left = bounds.ws > 0;
   elide_right = bounds.we < raw_len;
   init_rendered = if elide_left then ELISION_MARKER else "";

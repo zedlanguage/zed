@@ -3,6 +3,26 @@
 //! Mirrors every `#[cfg(test)]` suite across `crates/zed-hash/src/{digest,domain,error, hasher,det,util}.rs`
 //! plus official BLAKE3 multi-chunk streaming vectors (0B, 1B, 64B, 1024B, 1025B, 2048B, 2049B, 3072B).
 
+import ds.bitset.{bitset_has_any_in_range, bitset_insert, bitset_new, bitset_word_has_any_in_range};
+
+import ds.dense_map.{
+  dense_str_map_get,
+  dense_str_map_insert,
+  dense_str_map_len,
+  dense_str_map_new,
+  dense_str_map_remove,
+};
+
+import ds.graph.{DiGraph, digraph_edge_count, digraph_from_edges, digraph_reverse, digraph_successors};
+
+import ds.id.{NodeId};
+
+import span.types.{BytePos, FileId, Span};
+
+import diag.repair.{TextEdit, repair_apply, repair_multi};
+
+import diag.sanitize.{build_source_window, build_source_window_bytes, sanitize_inline};
+
 import hash.blake3.{blake3_hash, blake3_new};
 
 import hash.det.{
@@ -57,10 +77,16 @@ import hash.util.{fnv1a_64, fnv1a_64_str, splitmix64_new, splitmix64_state};
 /// ## Returns
 /// Concatenated string.
 local repeat_str(s: Utf8String, count: int) -> Utf8String {
-  loop i {
+  loop {
+    initial rem = count;
+    initial chunk = s;
     initial .out = "";
-    while i < count;
-    out' = out ++ s;
+    while rem > 0;
+    if rem mod 2 == 1 {
+      out' = out ++ chunk;
+    };
+    chunk' = chunk ++ chunk;
+    rem' = rem div 2;
   }.out
 }
 
@@ -352,6 +378,111 @@ test_det_hasher_fast_map_and_util() -> bool {
   det_ok && map_ok && fnv_ok && sm_ok
 }
 
+/// Constant 60-bit word (bits 0 and 59 set) for strict `0 -> 0 B` `ExpectZero` probing.
+local AUDIT_PROBE_WORD = 576460752303423489;
+
+/// Regression tests for `ds/` fixes: unboxed `bitset_has_any_in_range`, `dense_str_map_remove` slot clearing,
+/// and `digraph_reverse` Pass-2 out-of-range target guard.
+test_ds_foundation_audit_regressions() -> bool {
+  (b0, _) = bitset_insert(bitset_new(), 0);
+  (b1, _) = bitset_insert(b0, 59);
+  (b2, _) = bitset_insert(b1, 60);
+  ok_bs = bitset_has_any_in_range(b2, 59, 59)
+    && bitset_has_any_in_range(b2, 1, 60)
+    && !bitset_has_any_in_range(b2, 1, 58)
+    && bitset_word_has_any_in_range(AUDIT_PROBE_WORD, 59, 59);
+  (m1, p1) = dense_str_map_insert(dense_str_map_new(), 0, "alpha");
+  (m2, p2) = dense_str_map_insert(m1, 2, "beta");
+  (m3, rm) = dense_str_map_remove(m2, 2);
+  ok_dm = match p1 { #none -> true, _ -> false }
+    && match p2 { #none -> true, _ -> false }
+    && match rm { #none -> false, s -> s == "beta" }
+    && (m3.values[2] else #outOfBounds -> "BAD") == ""
+    && match dense_str_map_get(m3, 0) { #none -> false, s -> s == "alpha" }
+    && dense_str_map_len(m3) == 1;
+  rev = digraph_reverse(
+    DiGraph(offsets: [0, 2, 3], targets: [NodeId(raw: 1), NodeId(raw: 99), NodeId(raw: -1)]),
+  );
+  s1 = digraph_successors(rev, NodeId(raw: 1));
+  ok_gr = digraph_edge_count(rev) == 1
+    && s1.len == 1
+    && (s1[0] else #outOfBounds -> NodeId(raw: -1)).raw == 0;
+  ok_bs && ok_dm && ok_gr
+}
+
+/// Regression tests for `diag/` fixes: `O(n log n)` multi-edit `repair_apply` + negative controls, and
+/// `build_source_window_bytes` parity + control-char sanitization.
+test_diag_foundation_audit_regressions() -> bool {
+  fid = FileId(raw: 1);
+  src = repeat_str("abcd;", 16);
+  edits = loop i {
+    initial .acc: [TextEdit] = [];
+    while i < 16;
+    pos = (15 - i) * 5;
+    acc' = acc.push(
+      TextEdit(
+        span: Span(file: fid, start: BytePos(raw: pos), end: BytePos(raw: pos + 4)),
+        replacement: "XY",
+      ),
+    );
+  }.acc;
+  ok_rep = match repair_apply(repair_multi("bulk", edits), src, fid) {
+    #fileMismatch(_, _) -> false,
+    #invertedSpan(_) -> false,
+    #outOfBounds(_, _) -> false,
+    #invalidCharBoundary(_) -> false,
+    #overlappingEdits(_, _) -> false,
+    patched -> patched == repeat_str("XY;", 16),
+  };
+  neg_ovl = match repair_apply(
+    repair_multi(
+      "v",
+      [
+        TextEdit(span: Span(file: fid, start: BytePos(raw: 0), end: BytePos(raw: 3)), replacement: "a"),
+        TextEdit(span: Span(file: fid, start: BytePos(raw: 2), end: BytePos(raw: 4)), replacement: "b"),
+      ],
+    ),
+    "abcd",
+    fid,
+  ) {
+    #overlappingEdits(_, _) -> true,
+    _ -> false,
+  };
+  long_line = repeat_str("ident_0123;", 32);
+  w1 = build_source_window(long_line, 220);
+  w2 = build_source_window_bytes(long_line, long_line.bytes(), 220);
+  clean = sanitize_inline("ok\u{001B}[31m\u{202E}end");
+  ok_rep && neg_ovl && w1.rendered == w2.rendered && w1.win_start > 0 && clean.byte_len > 10
+}
+
+/// Benchmarks `O(n)` BLAKE3 streaming compression over `n` 64-byte blocks.
+bench_alloc_blake3_stream(n: int[0..]) -> int = blake3_hash(b3_test_pattern(n * 64)).len;
+
+/// Benchmarks `O(n)` multi-edit `repair_apply` across `n` non-overlapping edits.
+bench_alloc_repair_apply(n: int[0..]) -> int {
+  fid = FileId(raw: 1);
+  src = repeat_str("abcd;\n", n);
+  edits = loop i {
+    initial .acc: [TextEdit] = [];
+    while i < n;
+    pos = i * 6;
+    acc' = acc.push(
+      TextEdit(
+        span: Span(file: fid, start: BytePos(raw: pos), end: BytePos(raw: pos + 4)),
+        replacement: "XY",
+      ),
+    );
+  }.acc;
+  match repair_apply(repair_multi("b", edits), src, fid) {
+    #fileMismatch(_, _) -> 0,
+    #invertedSpan(_) -> 0,
+    #outOfBounds(_, _) -> 0,
+    #invalidCharBoundary(_) -> 0,
+    #overlappingEdits(_, _) -> 0,
+    patched -> patched.byte_len,
+  }
+}
+
 /// Runs all mirrored unit test suites for `zed/selfhost/hash/`.
 ///
 /// ## Returns
@@ -361,6 +492,8 @@ hash_run_all_tests() -> int {
     && test_domains_and_disjointness()
     && test_framed_hasher_injectivity_and_primitives()
     && test_blake3_official_vectors_and_streaming()
-    && test_det_hasher_fast_map_and_util();
+    && test_det_hasher_fast_map_and_util()
+    && test_ds_foundation_audit_regressions()
+    && test_diag_foundation_audit_regressions();
   if ok then 1 else 0
 }

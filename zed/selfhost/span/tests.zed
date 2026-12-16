@@ -9,6 +9,7 @@ import span.line_index.{line_index_new, line_index_text_len, line_index_try_new}
 
 import span.utf8.{
   ceil_char_boundary,
+  clamp_source_len_bytes,
   floor_char_boundary,
   is_utf8_cont_byte,
   is_valid_source_len,
@@ -428,6 +429,39 @@ test_span_error_display_and_limits() -> bool {
     && try_ok
 }
 
+/// Regression test for `clamp_source_len_bytes` zero-iteration ASCII, 2/3/4-byte UTF-8, and CRLF splits.
+test_clamp_source_len_bytes_utf8_and_crlf() -> bool {
+  ascii_bs = "abcdef".bytes();
+  utf8_bs = "a\u{00E9}\u{2603}\u{1F600}z".bytes();
+  crlf_bs = "hi\r\nbye".bytes();
+  ok_ascii = clamp_source_len_bytes(ascii_bs, 3) == 3 && clamp_source_len_bytes(ascii_bs, 0) == 0;
+  ok_utf8 = clamp_source_len_bytes(utf8_bs, 2) == 1
+    && clamp_source_len_bytes(utf8_bs, 3) == 3
+    && clamp_source_len_bytes(utf8_bs, 5) == 3
+    && clamp_source_len_bytes(utf8_bs, 9) == 6
+    && clamp_source_len_bytes(utf8_bs, 10) == 10;
+  ok_crlf = clamp_source_len_bytes(crlf_bs, 3) == 2 && clamp_source_len_bytes(crlf_bs, 4) == 4;
+  ok_ascii && ok_utf8 && ok_crlf
+}
+
+/// Benchmarks `O(n)` `LineIndex` construction and `line_col` lookup over `n` lines.
+bench_alloc_line_index_build(n: int[0..]) -> int {
+  src = loop {
+    initial rem = n;
+    initial chunk = "let x = 1;\n";
+    initial .out = "";
+    while rem > 0;
+    if rem mod 2 == 1 {
+      out' = out ++ chunk;
+    };
+    chunk' = chunk ++ chunk;
+    rem' = rem div 2;
+  }.out;
+  li = line_index_new(src);
+  lc = li.line_col(BytePos(raw: src.byte_len));
+  lc.line + lc.col
+}
+
 /// Runs all 6 mirrored unit test suites for `zed/selfhost/span/`.
 ///
 /// ## Returns
@@ -439,6 +473,7 @@ span_run_all_tests() -> int {
     && test_normalize_newlines_and_source_map_breaks()
     && test_source_map_slices_and_char_boundary_safety()
     && test_line_index_oracle_128_byte_blocks()
-    && test_span_error_display_and_limits();
+    && test_span_error_display_and_limits()
+    && test_clamp_source_len_bytes_utf8_and_crlf();
   if ok then 1 else 0
 }

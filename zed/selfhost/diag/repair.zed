@@ -6,9 +6,11 @@
 
 import span.types.{FileId, Span, span_synthetic};
 
+import span.source_file.{bytes_utf8_slice};
+
 import span.utf8.{is_char_boundary};
 
-import diag.text_util.{str_cmp_bytes, str_slice_bytes, str_trim};
+import diag.text_util.{str_cmp_bytes, str_trim};
 
 /// Repair safety rank for `#localControlOrFallback` (`2`).
 local SAFETY_RANK_LOCAL_FALLBACK = 2;
@@ -354,23 +356,48 @@ repair_apply(opt: RepairOption, source: Utf8String, file: FileId) -> Utf8String 
     }.err;
     match val {
       #none -> {
-        // Splice unchanged slices and replacements left-to-right in O(n).
+        // Hoist `source.bytes()` once and join pieces via balanced reduction to avoid O(N*E) copies.
+        src_bytes = source.bytes();
         st = loop i {
           initial .cursor = 0;
-          initial .out = "";
+          initial .parts: [Utf8String] = [];
           while i < ordered.len;
           e = ordered[i] else #outOfBounds -> def;
           s = e.span.start.raw;
           end = e.span.end.raw;
-          out' = out ++ str_slice_bytes(source, cursor, s) ++ e.replacement;
+          unchanged = bytes_utf8_slice(src_bytes, cursor, s) else #none -> "";
+          parts' = parts.push(unchanged ++ e.replacement);
           cursor' = end;
         };
-        st.out ++ str_slice_bytes(source, st.cursor, source.byte_len)
+        tail = bytes_utf8_slice(src_bytes, st.cursor, source.byte_len) else #none -> "";
+        join_parts_balanced(st.parts.push(tail))
       },
       err -> err,
     }
   }
 }
+
+/// Joins [parts] via balanced pairwise reduction in `O(S log n)` bytes (avoiding `O(n^2)` concat).
+local join_parts_balanced(parts: [Utf8String]) -> Utf8String = if parts.len == 0 { "" } else {
+  loop {
+    initial .cur = parts;
+    while cur.len > 1;
+    cur' = loop {
+      initial idx = 0;
+      initial .nxt: [Utf8String] = [];
+      while idx < cur.len;
+      a = cur[idx] else #outOfBounds -> "";
+      if idx + 1 < cur.len {
+        b = cur[idx + 1] else #outOfBounds -> "";
+        nxt' = nxt.push(a ++ b);
+      } else {
+        nxt' = nxt.push(a);
+      };
+      idx' = idx + 2;
+    }.nxt;
+  }.cur[0]
+    else #outOfBounds -> ""
+};
 
 /// Lexicographically compares two [RepairOption] records matching Rust's derived `Ord`.
 ///

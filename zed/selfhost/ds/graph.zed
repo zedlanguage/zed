@@ -434,8 +434,9 @@ digraph_reverse(g: DiGraph) -> DiGraph {
   }.offs;
   rev_offs = csr_prefix_sums(in_counts, n);
   // Pass 2: scatter source vertices u into each target's CSR bucket in ascending u order.
+  valid_edges = rev_offs[n] else #outOfBounds -> 0;
   rev_targets = loop u {
-    initial .tgts = fill_nodes(g.targets.len, NodeId(raw: 0));
+    initial .tgts = fill_nodes(valid_edges, NodeId(raw: 0));
     initial cursor = rev_offs.slice(0, n);
     while u < n;
     // Visiting sources u in ascending order keeps each predecessor list sorted.
@@ -447,9 +448,11 @@ digraph_reverse(g: DiGraph) -> DiGraph {
       initial .c = cursor;
       while k < end;
       to = g.targets[k] else #outOfBounds -> NodeId(raw: 0);
-      slot = c[to.raw] else #outOfBounds -> 0;
-      c' = set_int(c, to.raw, slot + 1);
-      t' = set_node(t, slot, NodeId(raw: u));
+      if to.raw >= 0 && to.raw < n {
+        slot = c[to.raw] else #outOfBounds -> 0;
+        c' = set_int(c, to.raw, slot + 1);
+        t' = set_node(t, slot, NodeId(raw: u));
+      };
       k' = k + 1;
     };
     tgts' = step.t;

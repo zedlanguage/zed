@@ -20,6 +20,7 @@ import diag.sanitize.{
   MAX_LINE_WINDOW_BYTES,
   SanitizedWindow,
   build_source_window,
+  build_source_window_bytes,
   decimal_digits,
   sanitize_inline,
   window_contains_label_focus,
@@ -208,13 +209,14 @@ local render_long_line_windows(
   p: Palette,
 ) -> Utf8String {
   by_focus = sort_line_spans(spans, resolved, true);
+  raw_bytes = raw_line.bytes();
   def = LineSpan(label_idx: 0, b_start: 0, b_end: 0, focus: 0, show_msg: false);
   loop {
     initial i = 0;
     initial .out = "";
     while i < by_focus.len;
     first = by_focus[i] else #outOfBounds -> def;
-    win = build_source_window(raw_line, first.focus);
+    win = build_source_window_bytes(raw_line, raw_bytes, first.focus);
     group_end = loop {
       initial .j = i + 1;
       while j < by_focus.len

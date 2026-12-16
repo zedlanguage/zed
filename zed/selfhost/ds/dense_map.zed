@@ -373,5 +373,6 @@ dense_str_map_remove(m: DenseStrMap, id: int) -> (DenseStrMap, Utf8String | #non
   || id >= m.present.len { (m, #none) } else if m.present[id] else #outOfBounds -> false {
   old = m.values[id] else #outOfBounds -> "";
   p2 = set_bool(m.present, id, false);
-  (m with { present = p2, len = m.len - 1 }, old)
+  v2 = set_str(m.values, id, "");
+  (m with { present = p2, values = v2, len = m.len - 1 }, old)
 } else { (m, #none) };

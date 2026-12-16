@@ -418,6 +418,28 @@ bitset_ones_collect(bs: BitSet) -> [int] = loop {
 
 /// Returns `true` if [bs] contains at least one bit in the inclusive range `[lo, hi]`.
 ///
+/// Tests whether any bit in `[lo_bit, hi_bit]` (`0 <= lo_bit <= hi_bit < 60`) is set in a single 60-bit word
+/// [word] using strictly unboxed `< 2^60` arithmetic (zero BigInt allocation).
+///
+/// ## Params
+/// - [word]: Packed 60-bit word (`0 <= word < 2^60`).
+/// - [lo_bit]: Inclusive lower bit offset inside [word] (`0..=59`).
+/// - [hi_bit]: Inclusive upper bit offset inside [word] (`0..=59`).
+///
+/// ## Returns
+/// `true` iff any bit in `[lo_bit, hi_bit]` is set in [word].
+bitset_word_has_any_in_range(word: int, lo_bit: int, hi_bit: int) -> bool = if word == 0
+  || lo_bit > hi_bit
+  || hi_bit < 0
+  || lo_bit > BS_WORD_LAST_BIT { false } else {
+  clo = if lo_bit < 0 then 0 else lo_bit;
+  chi = if hi_bit > BS_WORD_LAST_BIT then BS_WORD_LAST_BIT else hi_bit;
+  full = bs_word_mask();
+  mask_lo = full - (shl(1, clo) - 1);
+  mask_hi = shr(full, BS_WORD_LAST_BIT - chi);
+  bitAnd(word, bitAnd(mask_lo, mask_hi)) != 0
+};
+
 /// Word-parallel range probe used by `SymSet::has_any_in_range` in `$O((hi - lo) / 60)`.
 ///
 /// ## Params
@@ -437,7 +459,7 @@ bitset_has_any_in_range(bs: BitSet, lo: int, hi: int) -> bool = if bs.words.len 
     last_w = if w_hi < bs.words.len - 1 then w_hi else bs.words.len - 1;
     full = bs_word_mask();
     // Mask bits >= (clo mod BS_WORD_WIDTH) inside the starting word.
-    mask_lo = bitAnd(shl(full, clo mod BS_WORD_WIDTH), full);
+    mask_lo = full - (shl(1, clo mod BS_WORD_WIDTH) - 1);
     // Mask bits <= (hi mod BS_WORD_WIDTH) inside the ending word when w_hi lies in bounds.
     mask_hi = if w_hi == last_w then shr(full, BS_WORD_LAST_BIT - hi mod BS_WORD_WIDTH) else full;
     if w_lo == last_w {

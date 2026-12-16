@@ -157,11 +157,10 @@ clamp_source_len(source: Utf8String, max_len: int) -> int {
 clamp_source_len_bytes(bs: Bytes, max_len: int) -> int {
   if max_len <= 0 { 0 } else if bs.len <= max_len { bs.len } else {
     len = loop {
-      initial pos = max_len;
+      initial .pos = max_len;
       while pos > 0 && is_utf8_cont_byte(bs.get(pos) else #outOfBounds -> 0);
       pos' = pos - 1;
-      pos'
-    };
+    }.pos;
     if len > 0
       && (bs.get(len - 1) else #outOfBounds -> 0) == UTF8_ASCII_CR
       && (bs.get(len) else #outOfBounds -> 0) == UTF8_ASCII_LF { len - 1 } else { len }

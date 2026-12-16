@@ -12,6 +12,8 @@ import ds.dom_lt.{solve_lengauer_tarjan};
 
 import ds.error.{DsError, ds_error_node_out_of_bounds};
 
+import ds.bitset.{bitset_word_has_any_in_range};
+
 import ds.graph.{DiGraph, digraph_edge_count, digraph_from_edges, digraph_node_count, digraph_reverse};
 
 import ds.id.{NodeId, fill_bools, fill_ints, fill_nodes, set_bool, set_int, set_node};
@@ -436,4 +438,34 @@ dom_tree(dom: Dominators) -> DiGraph {
     };
   }.es;
   digraph_from_edges(n, edges)
+}
+
+/// Benchmarks `O(n)` Lengauer-Tarjan dominator tree on an `n`-diamond CFG (`3n + 1` nodes).
+bench_alloc_dom_diamond_cfg(n: int[0..]) -> int {
+  nc = n * 3 + 1;
+  edges = loop i {
+    initial .acc: [(NodeId, NodeId)] = [];
+    while i < n;
+    b = i * 3;
+    acc' = acc
+      .push((NodeId(raw: b), NodeId(raw: b + 1)))
+      .push((NodeId(raw: b), NodeId(raw: b + 2)))
+      .push((NodeId(raw: b + 1), NodeId(raw: b + 3)))
+      .push((NodeId(raw: b + 2), NodeId(raw: b + 3)));
+  }.acc;
+  match dom_compute(digraph_from_edges(nc, edges), NodeId(raw: 0)) {
+    #capacityOverflow(_) -> 0,
+    #nodeOutOfBounds(_, _) -> 0,
+    dom -> if dom_is_reachable(dom, NodeId(raw: nc - 1)) then nc else 0,
+  }
+}
+
+/// Constant 60-bit word (bits 0 and 59 set) for `ExpectZero` probing.
+local AUDIT_PROBE_WORD = 576460752303423489;
+
+/// Benchmarks `O(1)` zero-allocation (`0 -> 0 B`, `ExpectZero`) `bitset_word_has_any_in_range`.
+bench_o1_bitset_range_probe(n: int[0..]) -> int {
+  lo = n * 7 mod 60;
+  hi = min(lo + 19, 59);
+  if bitset_word_has_any_in_range(AUDIT_PROBE_WORD, lo, hi) then 1 else 0
 }
