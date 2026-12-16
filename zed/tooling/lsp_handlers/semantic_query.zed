@@ -329,10 +329,45 @@ sq_lookup_by_hash_all(idx: AlphaHashIndex, target_hash: int) -> Vec(int) = if !i
 };
 
 // --- 4. Linear O(N) `--duplicates` Alpha-Hash Grouping ---
+/// Builds a compact `(ok, cap, slots_hash, slots_count)` frequency table without allocating unused
+/// `slots_head` / `next_idx` linked-chain arrays.
+local sq_count_hash_slots(alpha_hashes: Vec(int)) -> (bool, int, Vec(int), Vec(int)) {
+  n = alpha_hashes.len;
+  cap = sq_next_pow2_cap(if n * 2 < 8 then 8 else n * 2, 8, 24);
+  mask = cap - 1;
+  st = loop i {
+    while i < n;
+    initial .err = false;
+    initial .s_hash = sq_vfill(cap, -1);
+    initial .s_cnt = sq_vfill(cap, 0);
+    h = sq_vget(alpha_hashes, i, -1);
+    bad_h = h < 0;
+    slot = if err || bad_h then -1 else sq_probe_insert_slot(s_hash, h, sq_slot_start(h, mask), mask, cap);
+    ok_step = !err && !bad_h && slot >= 0;
+    prev_cnt = if ok_step then sq_vget(s_cnt, slot, 0) else 0;
+    err' = !ok_step;
+    if ok_step {
+      s_hash' = sq_vset(s_hash, slot, h);
+      s_cnt' = sq_vset(s_cnt, slot, prev_cnt + 1);
+    };
+  };
+  (!st.err, cap, st.s_hash, st.s_cnt)
+}
+
 /// Groups declarations with identical `alpha_hashes` in O(N), reporting groups of size `>= 2`.
-sq_find_duplicates(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> DupReport {
-  idx = sq_build_hash_index(decl_ids, alpha_hashes);
-  if !idx.ok {
+sq_find_duplicates(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> DupReport = if decl_ids.len
+  != alpha_hashes.len {
+  DupReport(
+    ok: false,
+    total_decls: 0,
+    duplicate_groups: 0,
+    duplicate_decls: 0,
+    group_hashes: [],
+    group_counts: [],
+  )
+} else {
+  (ok, cap, s_hash, s_cnt) = sq_count_hash_slots(alpha_hashes);
+  if !ok {
     DupReport(
       ok: false,
       total_decls: 0,
@@ -343,27 +378,27 @@ sq_find_duplicates(decl_ids: Vec(int), alpha_hashes: Vec(int)) -> DupReport {
     )
   } else {
     st = loop s {
-      while s < idx.cap;
+      while s < cap;
       initial .g_hashes: Vec(int) = [];
       initial .g_counts: Vec(int) = [];
       initial .dup_decls = 0;
-      cnt = sq_vget(idx.slots_count, s, 0);
+      cnt = sq_vget(s_cnt, s, 0);
       if cnt >= 2 {
-        g_hashes' = g_hashes.push(sq_vget(idx.slots_hash, s, -1));
+        g_hashes' = g_hashes.push(sq_vget(s_hash, s, -1));
         g_counts' = g_counts.push(cnt);
         dup_decls' = dup_decls + cnt;
       };
     };
     DupReport(
       ok: true,
-      total_decls: idx.count,
+      total_decls: decl_ids.len,
       duplicate_groups: st.g_hashes.len,
       duplicate_decls: st.dup_decls,
       group_hashes: st.g_hashes,
       group_counts: st.g_counts,
     )
   }
-}
+};
 
 /// Deterministic O(N) `AlphaHashIndex` fixture builder for tests and pinned PMU scaling.
 sq_build_synthetic_hash_index(n: int) -> AlphaHashIndex {

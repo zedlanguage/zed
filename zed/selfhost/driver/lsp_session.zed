@@ -40,7 +40,7 @@ import driver.lsp_session.features_sort.{InlayFact};
 
 import driver.lsp_session.live_ops.{invoke_live_function, live_patch_function_with_artifact};
 
-import driver.lsp_session.state.{LspWorkspaceSession};
+import driver.lsp_session.state.{LspWorkspaceSession, compile_unit_state};
 
 import driver.lsp_session.tokens.{SemanticTokenEntry, collect_semantic_tokens_from_decls};
 
@@ -112,6 +112,51 @@ lsp_session_enable_live_patch(
 /// ## Returns
 /// Open document count.
 lsp_session_open_unit_count(sess: LspWorkspaceSession) -> int = sess.by_uri.len;
+
+/// Borrows the latest in-memory source text of an open workspace unit.
+///
+/// Mirrors `LspWorkspaceSession::unit_source`.
+///
+/// ## Params
+/// - [sess]: Active [LspWorkspaceSession].
+/// - [uri]: Document URI.
+///
+/// ## Returns
+/// Open document text or `#none`.
+lsp_session_unit_source(sess: LspWorkspaceSession, uri: Utf8String) -> Utf8String
+  | #none = match sess.by_uri.get(uri) {
+  #notFound -> #none,
+  idx -> match sess.units[idx] { #outOfBounds -> #none, slot -> slot.source },
+};
+
+/// Rebuilds the cross-file overlay span index of [uri] using current open unit buffers.
+///
+/// Mirrors `LspWorkspaceSession::refresh_unit_overlay`.
+///
+/// ## Params
+/// - [sess]: Active [LspWorkspaceSession].
+/// - [uri]: Document URI.
+///
+/// ## Returns
+/// `(updated_session, refreshed)`.
+lsp_session_refresh_unit_overlay(sess: LspWorkspaceSession, uri: Utf8String) -> (
+  LspWorkspaceSession,
+  bool,
+) = match sess.by_uri.get(uri) {
+  #notFound -> (sess, false),
+  idx -> match sess.units[idx] {
+    #outOfBounds -> (sess, false),
+    slot -> match compile_unit_state(sess.config, uri, slot.source) {
+      #err(_) -> (sess, false),
+      #ok(b) -> {
+        units1 = if idx >= 0 && idx < sess.units.len {
+          sess.units.set(idx, slot with { span_index = b.span_index }) else #outOfBounds -> []
+        } else { sess.units };
+        (sess with { units = units1 }, true)
+      },
+    },
+  },
+};
 
 /// Opens (or replaces) a workspace unit [uri] with explicit upstream [deps] URIs.
 ///

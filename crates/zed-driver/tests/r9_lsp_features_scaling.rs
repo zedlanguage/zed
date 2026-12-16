@@ -6,7 +6,7 @@
 //! pre-allocates `1x -> 8x` handles on `RtHeap` (`live_objects() == 0` verified on every
 //! call and `Drop`, zero interior mutability, asserting `val > 0` on EVERY driver), and proves:
 //! 1. `O(N)` semantic token delta encoding + stream verification + `--duplicates` alpha-hash
-//!    grouping (`64 -> 512`, `MustAllocate`, `<= 9.0x` work & bytes);
+//!    grouping (`256 -> 2048`, `MustAllocate`, `<= 9.0x` work & bytes);
 //! 2. `O(N)` batch watch-probe purity check + deterministic evaluation (`64 -> 512`,
 //!    `MustAllocate`, `<= 9.0x` work & bytes);
 //! 3. `O(1)` zero-allocation `--by-hash` flat index lookup (`2,048 -> 16,384`, `<= 1.5x`
@@ -294,13 +294,13 @@ fn bench_tokens_and_dups_linear(h: &CompiledLspHarness) -> BenchRes {
             c: None,
         })
     };
-    let mut small = build_one(64)?;
-    let mut large = build_one(512)?;
+    let mut small = build_one(256)?;
+    let mut large = build_one(2048)?;
     let rep = check_scaling(
-        "r9_lsp_sem_tokens_and_dups_64_to_512",
-        64,
+        "r9_lsp_sem_tokens_and_dups_256_to_2048",
+        256,
         8,
-        |n| n > 64,
+        |n| n > 256,
         |&is_large| {
             let p = if is_large { &mut large } else { &mut small };
             let Some(fix) = p.a.as_ref() else {

@@ -118,6 +118,20 @@ lsp_workspace_session_close_unit(session: LspWorkspaceSession, uri: Utf8String) 
   session with { units = session.units.remove(uri), unit_digests = session.unit_digests.remove(uri) }
 }
 
+/// Returns the latest in-memory source text of an open unit [uri], or `#none`.
+///
+/// Mirrors `zed_driver::LspWorkspaceSession::unit_source`.
+lsp_workspace_session_unit_source(session: LspWorkspaceSession, uri: Utf8String) -> Utf8String
+  | #none = session.units.get(uri) else #notFound -> #none;
+
+/// Refreshes cross-file overlay state for [uri] when open in [session].
+///
+/// Mirrors `zed_driver::LspWorkspaceSession::refresh_unit_overlay`.
+lsp_workspace_session_refresh_unit_overlay(session: LspWorkspaceSession, uri: Utf8String) -> (
+  LspWorkspaceSession,
+  bool,
+) = match session.units.get(uri) { #notFound -> (session, false), _ -> (session, true) };
+
 /// Applies a unit edit for [uri] with source [src], bumping `epoch` only when source bytes changed.
 ///
 /// ## Params
@@ -300,7 +314,14 @@ local handle_hover_or_def(
             #none -> (s1, json_rpc_null_result(id)),
             hit -> {
               (info, loc) = hit;
-              resp = if want_def then encode_definition_resp(id, loc, src) else encode_hover_resp(id, info);
+              target_src: Utf8String | #none = match docs.get(loc.uri) {
+                #notFound -> lsp_workspace_session_unit_source(s1, loc.uri),
+                s -> s,
+              };
+              resp = if want_def then encode_definition_resp(id, loc, target_src) else encode_hover_resp(
+                id,
+                info,
+              );
               (s1, resp)
             },
           }

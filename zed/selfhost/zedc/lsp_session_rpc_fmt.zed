@@ -79,10 +79,19 @@ local fmt_byte_to_utf16_pos(src: Utf8String, byte_off: int) -> (int, int) {
   (st.ln, st.u16)
 }
 
-/// Encodes a `textDocument/definition` response envelope for [loc] in [src].
-encode_definition_resp(id: RpcId, loc: LspLocation, src: Utf8String) -> Utf8String {
-  start_char = fmt_scalar_to_utf16(src, loc.line, loc.col);
-  (end_line, end_char) = fmt_byte_to_utf16_pos(src, loc.end_byte);
+/// Encodes a `textDocument/definition` response envelope for [loc] using optional [target_src].
+encode_definition_resp(id: RpcId, loc: LspLocation, target_src: Utf8String | #none) -> Utf8String {
+  (start_char, end_line, end_char) = match target_src {
+    #none -> {
+      span_len = if loc.end_byte > loc.start_byte then loc.end_byte - loc.start_byte else 0;
+      (loc.col, loc.line, loc.col + span_len)
+    },
+    tsrc -> {
+      sc = fmt_scalar_to_utf16(tsrc, loc.line, loc.col);
+      (el, ec) = fmt_byte_to_utf16_pos(tsrc, loc.end_byte);
+      (sc, if el < loc.line then loc.line else el, if el < loc.line then sc else ec)
+    },
+  };
   r0 = jw_field_str(jw_begin_field_obj(begin_rpc_response(id), "result"), "uri", loc.uri);
   r1 = jw_begin_field_obj(r0, "range");
   s0 = jw_field_int(jw_field_int(jw_begin_field_obj(r1, "start"), "line", loc.line), "character", start_char);

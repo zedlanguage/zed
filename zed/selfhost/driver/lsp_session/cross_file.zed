@@ -20,6 +20,7 @@ import driver.s1_core.text.{
   str_split_lines,
   str_starts_with,
   str_trim,
+  str_strip_prefix,
   str_trim_start,
 };
 
@@ -368,3 +369,95 @@ resolve_cross_file_definition(units: [WorkspaceUnitSlot], current_idx: int, byte
     )
   },
 };
+
+/// ASCII space (`' '`).
+local CF_ASCII_SPACE = 32;
+
+/// ASCII hash (`'#'`).
+local CF_ASCII_HASH = 35;
+
+/// ASCII percent (`'%'`).
+local CF_ASCII_PCT = 37;
+
+/// ASCII digit `'0'`.
+local CF_ASCII_0 = 48;
+
+/// ASCII digit `'9'`.
+local CF_ASCII_9 = 57;
+
+/// ASCII uppercase `'A'`.
+local CF_ASCII_UPPER_A = 65;
+
+/// ASCII uppercase `'F'`.
+local CF_ASCII_UPPER_F = 70;
+
+/// ASCII lowercase `'a'`.
+local CF_ASCII_LOWER_A = 97;
+
+/// ASCII lowercase `'f'`.
+local CF_ASCII_LOWER_F = 102;
+
+/// Hexadecimal radix (`16`).
+local CF_HEX_RADIX = 16;
+
+/// Hexadecimal alpha offset (`10`).
+local CF_HEX_ALPHA = 10;
+
+/// Byte length of `%XX` escape sequence.
+local CF_PCT_SEQ_LEN = 3;
+
+/// Exclusive upper bound for 7-bit ASCII codepoints.
+local CF_ASCII_LIMIT = 128;
+
+/// Decodes one ASCII hex digit into `0..=15`, or `-1` if invalid.
+local cf_hex_val(b: int) -> int = if b >= CF_ASCII_0 && b <= CF_ASCII_9 { b - CF_ASCII_0 } else if b
+  >= CF_ASCII_LOWER_A
+  && b <= CF_ASCII_LOWER_F { b - CF_ASCII_LOWER_A + CF_HEX_ALPHA } else if b >= CF_ASCII_UPPER_A
+  && b <= CF_ASCII_UPPER_F { b - CF_ASCII_UPPER_A + CF_HEX_ALPHA } else { -1 };
+
+/// Converts a `file://` URI to a local path using RFC-3986 `%XX` percent-decoding.
+///
+/// Mirrors `lsp_session::cross_file::uri_to_local_path`.
+uri_to_local_path(uri: Utf8String) -> Utf8String | #none = match str_strip_prefix(uri, "file://") {
+  #none -> #none,
+  rest -> {
+    raw = match str_strip_prefix(rest, "localhost") { #none -> rest, stripped -> stripped };
+    if raw.byte_len == 0 { #none } else {
+      bs = raw.bytes();
+      n = bs.len;
+      loop {
+        initial .i = 0;
+        initial .out = "";
+        while i < n;
+        b = bs[i] else #outOfBounds -> 0;
+        is_pct = b == CF_ASCII_PCT && i + 2 < n;
+        hi = if is_pct then cf_hex_val(bs[i + 1] else #outOfBounds -> 0) else -1;
+        lo = if is_pct then cf_hex_val(bs[i + 2] else #outOfBounds -> 0) else -1;
+        valid = hi >= 0 && lo >= 0;
+        dec = hi * CF_HEX_RADIX + lo;
+        piece = if valid && dec >= 0 && dec < CF_ASCII_LIMIT { from_codepoint(dec) } else if valid {
+          str_slice_byte(raw, i, i + CF_PCT_SEQ_LEN)
+        } else { str_slice_byte(raw, i, i + 1) };
+        out' = out ++ piece;
+        i' = if valid then i + CF_PCT_SEQ_LEN else i + 1;
+      }.out
+    }
+  },
+};
+
+/// Encodes a local path as a canonical `file://` URI, percent-encoding `%`, `' '`, and `#`.
+///
+/// Mirrors `lsp_session::cross_file` target URI encoding.
+path_to_file_uri_encoded(path: Utf8String) -> Utf8String {
+  bs = path.bytes();
+  n = bs.len;
+  loop i {
+    initial .out = "file://";
+    while i < n;
+    b = bs[i] else #outOfBounds -> 0;
+    piece = if b == CF_ASCII_PCT { "%25" } else if b == CF_ASCII_SPACE { "%20" } else if b == CF_ASCII_HASH {
+      "%23"
+    } else { str_slice_byte(path, i, i + 1) };
+    out' = out ++ piece;
+  }.out
+}

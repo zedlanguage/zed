@@ -7,6 +7,12 @@ import zedc.core.text.{path_parent, str_slice_bytes_safe, text_starts_with};
 
 import zedc.lsp_json_lex.{JsonDoc, json_as_arr, json_as_str, json_get};
 
+import zedc.lsp_session_rpc.{
+  LspWorkspaceSession,
+  lsp_workspace_session_apply_edit,
+  lsp_workspace_session_refresh_unit_overlay,
+};
+
 /// Default maximum directory nesting depth for workspace scanning.
 local DEFAULT_WORKSPACE_MAX_DEPTH = 4;
 
@@ -45,6 +51,12 @@ local ASCII_CR = 13;
 
 /// ASCII space (`' '`).
 local ASCII_SPACE = 32;
+
+/// ASCII hash (`'#'`).
+local ASCII_HASH = 35;
+
+/// Upper exclusive bound for 7-bit ASCII codepoints.
+local ASCII_LIMIT = 128;
 
 /// ASCII percent (`'%'`).
 local ASCII_PCT = 37;
@@ -116,9 +128,11 @@ local percent_decode(input: Utf8String) -> Utf8String {
     lo = if is_pct then hex_val(bs[i + 2] else #outOfBounds -> 0) else -1;
     valid = hi >= 0 && lo >= 0;
     decoded_byte = hi * HEX_RADIX + lo;
-    piece = if valid && decoded_byte == ASCII_SPACE { " " } else if valid {
-      str_slice_bytes_safe(input, i, i + PCT_SEQ_LEN)
-    } else { str_slice_bytes_safe(input, i, i + 1) };
+    piece = if valid && decoded_byte >= 0 && decoded_byte < ASCII_LIMIT {
+      from_codepoint(decoded_byte)
+    } else if valid { str_slice_bytes_safe(input, i, i + PCT_SEQ_LEN) } else {
+      str_slice_bytes_safe(input, i, i + 1)
+    };
     out' = out ++ piece;
     i' = if valid then i + PCT_SEQ_LEN else i + 1;
   };
@@ -144,7 +158,9 @@ path_to_file_uri(path: Utf8String) -> Utf8String {
     initial .out = "file://";
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
-    piece = if b == ASCII_SPACE then "%20" else str_slice_bytes_safe(path, i, i + 1);
+    piece = if b == ASCII_PCT { "%25" } else if b == ASCII_SPACE { "%20" } else if b == ASCII_HASH {
+      "%23"
+    } else { str_slice_bytes_safe(path, i, i + 1) };
     out' = out ++ piece;
   };
   st.out
@@ -328,3 +344,41 @@ is_path_within_allowed_roots(canon_path: Utf8String, allowed_roots: [Utf8String]
   ok' = prefix.byte_len > 0
     && !has_skipped_rel_dir(str_slice_bytes_safe(canon_path, prefix.byte_len, canon_path.byte_len));
 }.ok;
+
+/// Flushes edited dirty document buffers into [session] and refreshes [req_uri]'s overlay when any sibling
+/// buffer changed.
+///
+/// Mirrors `lsp_workspace::flush_dirty_docs_into_session`.
+flush_dirty_docs_into_session(
+  req_uri: Utf8String | #none,
+  dirty_uris: [Utf8String],
+  docs: Map(Utf8String, Utf8String),
+  session: LspWorkspaceSession,
+) -> ([Utf8String], LspWorkspaceSession) = if dirty_uris.len == 0 { (dirty_uris, session) } else {
+  st = loop i {
+    initial .sess = session;
+    initial .sibling_changed = false;
+    while i < dirty_uris.len;
+    d_uri = dirty_uris[i] else #outOfBounds -> "";
+    (sess2, sib2) = match docs.get(d_uri) {
+      #notFound -> (sess, sibling_changed),
+      d_src -> {
+        s_next = lsp_workspace_session_apply_edit(sess, d_uri, d_src);
+        is_sib = match req_uri { #none -> false, r_uri -> r_uri != d_uri };
+        (s_next, sibling_changed || is_sib)
+      },
+    };
+    sess' = sess2;
+    sibling_changed' = sib2;
+  };
+  final_sess = if st.sibling_changed {
+    match req_uri {
+      #none -> st.sess,
+      r_uri -> {
+        (s_ref, _) = lsp_workspace_session_refresh_unit_overlay(st.sess, r_uri);
+        s_ref
+      },
+    }
+  } else { st.sess };
+  ([], final_sess)
+};
