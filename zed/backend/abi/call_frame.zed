@@ -258,7 +258,12 @@ local synth_x64_frame(
 ) -> SynthesizedFrame {
   rz_avail = abi_effective_red_zone(spec, cryptosafe);
   raw_local = align_up(local_bytes, STACK_ALIGN_BYTES) + saved_vecs.len * VEC_SPILL_BYTES;
-  use_rz = is_leaf && rz_avail > 0 && saved_gprs.len == 0 && raw_local <= rz_avail && out_arg_bytes == 0;
+  use_rz = is_leaf
+    && rz_avail > 0
+    && saved_gprs.len == 0
+    && saved_vecs.len == 0
+    && raw_local <= rz_avail
+    && out_arg_bytes == 0;
   base_out = if is_leaf then 0 else align_up(
     if out_arg_bytes > spec.shadow_space_bytes then out_arg_bytes else spec.shadow_space_bytes,
     STACK_ALIGN_BYTES,

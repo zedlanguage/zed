@@ -95,6 +95,8 @@ local UWOP_ALLOC_LARGE_32BIT_INFO = 16;
 
 local UWOP_ALLOC_LARGE_16BIT_MAX = 524280;
 
+local UWOP_SAVE_XMM128_16BIT_MAX = 1048560;
+
 local UWOP_INFO_SHIFT = 4;
 
 local UWOP_OP_MASK = 15;
@@ -186,8 +188,13 @@ emit_win64_seh(
     xr = gi(xmm_regs, idx, X64_XMM6);
     po = gi(xmm_prolog_offs, idx, prolog_bytes);
     so = gi(xmm_stack_offs, idx, 0);
-    c0 = out.push(bitAnd(po, BYTE_MASK)).push(bitOr(shl(xr, UWOP_INFO_SHIFT), UWOP_SAVE_XMM128));
-    out' = push_u16_le(c0, so div VEC_SPILL_BYTES);
+    out' = if so <= UWOP_SAVE_XMM128_16BIT_MAX {
+      c0 = out.push(bitAnd(po, BYTE_MASK)).push(bitOr(shl(xr, UWOP_INFO_SHIFT), UWOP_SAVE_XMM128));
+      push_u16_le(c0, so div VEC_SPILL_BYTES)
+    } else {
+      c0 = out.push(bitAnd(po, BYTE_MASK)).push(bitOr(shl(xr, UWOP_INFO_SHIFT), UWOP_SAVE_XMM128_FAR));
+      push_u32_le(c0, so)
+    };
   }.out;
   c_alloc = push_x64_alloc_codes(c_xmm, alloc_off, alloc_bytes);
   codes = loop k {
