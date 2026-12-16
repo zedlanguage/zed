@@ -485,5 +485,5 @@ fn newton_cost_and_cryptosafe_modes_in_egraph_pass() {
     assert!(checked.certs[0].verify_report.root_is_secret);
 }
 
-#[path = "middle_end_tests_ext.rs"]
+#[path = "middle_end_ext_tests.rs"]
 mod ext;
