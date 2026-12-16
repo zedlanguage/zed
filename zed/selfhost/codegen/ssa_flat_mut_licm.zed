@@ -1,6 +1,8 @@
 //! Preheader-hoisted fixed-length mutable `FlatI64`/`FlatF64` header LICM for `Theta` and self-tail loops.
 //!
-//! Mirrors: crates/zed-codegen/src/ssa_flat_mut_licm.rs, crates/zed-codegen/src/ssa_flat_mut_tail.rs
+//! Mirrors: crates/zed-codegen/src/ssa_flat_mut_licm.rs
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_mut_tail.rs
 
 /// Maximum number of mutable flat arrays hoisted per loop preheader.
 MAX_HOISTED_MUT_ARRS = 8;

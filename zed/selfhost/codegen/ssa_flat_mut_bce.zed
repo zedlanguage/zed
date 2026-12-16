@@ -1,6 +1,10 @@
 //! Preheader affine and self-tail symbolic bounds-check elision for hoisted mutable flat vector loops.
 //!
-//! Mirrors: crates/zed-codegen/src/ssa_flat_mut_bce.rs, crates/zed-codegen/src/ssa_flat_mut_tail_bce.rs
+//! Mirrors: crates/zed-codegen/src/ssa_flat_mut_bce.rs
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_mut_tail_bce.rs
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_flat_mut_tail_cond.rs
 
 /// Affine index expression `coeff * iv + offset` checked against a hoisted array length (`AffineBceKey`).
 ///
