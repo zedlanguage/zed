@@ -322,3 +322,27 @@ end B
             .contains("does not match")
     );
 }
+
+#[test]
+fn blocks_skip_kernel_tc_and_partial_abbrev_instance() {
+    for (label, snippet) in [
+        (
+            "debug.skipKernelTC",
+            "set_option debug.skipKernelTC true\ntheorem t : True := trivial\n#print axioms t\n",
+        ),
+        (
+            "partial abbrev",
+            "partial abbrev bad (n : Nat) : Nat := bad n\ntheorem t : True := trivial\n#print axioms t\n",
+        ),
+        (
+            "partial instance",
+            "partial instance : Inhabited Nat := inferInstance\ntheorem t : True := trivial\n#print axioms t\n",
+        ),
+    ] {
+        let err = compute_lean_baseline(snippet).unwrap_err();
+        assert!(
+            err.contains("forbidden Lean proof-bypass"),
+            "{label} must fail closed, got: {err}"
+        );
+    }
+}

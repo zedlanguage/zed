@@ -33,6 +33,8 @@ mod live_debug_commands;
 mod lsp_commands;
 mod lsp_framing;
 mod lsp_json;
+#[cfg(test)]
+mod lsp_json_commands_cov_tests;
 mod lsp_session_rpc;
 mod lsp_workspace;
 pub mod mcp_patch_rpc;

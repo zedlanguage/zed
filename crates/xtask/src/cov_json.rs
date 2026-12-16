@@ -126,9 +126,11 @@ impl<'a> JsonParser<'a> {
                 out.push(b as char);
             } else {
                 let start = self.pos - 1;
-                let rest = std::str::from_utf8(&self.bytes[start..])
+                let end = self.bytes.len().min(start + 4);
+                let chunk = self.bytes[start..end].utf8_chunks().next();
+                let ch = chunk
+                    .and_then(|c| c.valid().chars().next())
                     .context("invalid UTF-8 inside JSON string")?;
-                let ch = rest.chars().next().context("empty UTF-8 sequence")?;
                 self.pos = start + ch.len_utf8();
                 out.push(ch);
             }

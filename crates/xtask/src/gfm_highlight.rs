@@ -383,7 +383,10 @@ fn collect_md_targets(
         Ok(it) => it,
         Err(e) => return Err(io_err("reading", path, e)),
     };
-    let mut entries: Vec<PathBuf> = dir_iter.filter_map(Result::ok).map(|e| e.path()).collect();
+    let mut entries = Vec::new();
+    for entry in dir_iter {
+        entries.push(entry.map_err(|e| io_err("reading", path, e))?.path());
+    }
     entries.sort();
     for entry in entries {
         let name = entry.file_name().and_then(|n| n.to_str()).unwrap_or("");

@@ -225,7 +225,7 @@ pub s() -> int = helper.h();
     crate::lsp_workspace::flush_dirty_docs_into_session(
         Some(&main_uri),
         &mut dirty,
-        &[tmp.clone()],
+        std::slice::from_ref(&tmp),
         &mut docs,
         &mut doc_imports,
         &mut session,

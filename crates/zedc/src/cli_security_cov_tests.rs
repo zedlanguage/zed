@@ -413,3 +413,71 @@ fn build_cpu_tiers_enforces_verify_pins_and_manifest_capabilities() -> TestRes {
     assert!(cmd_build_pkg(&args, true, None, None, false).is_err());
     Ok(())
 }
+
+#[test]
+fn lsp_frame_header_smuggling_flood_and_overlong_line_fail_closed() {
+    use crate::lsp_json::read_lsp_frame;
+    use std::io::Cursor;
+
+    // Duplicate Content-Length header smuggling must fail closed.
+    let dup = b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+    let err = read_lsp_frame(&mut Cursor::new(&dup[..])).unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate Content-Length"),
+        "{err}"
+    );
+
+    // Excessive header count (> 64) must fail closed.
+    let mut flood = String::new();
+    for i in 0..66 {
+        flood.push_str(&format!("X-Pad-{i}: v\r\n"));
+    }
+    flood.push_str("Content-Length: 2\r\n\r\n{}");
+    let err = read_lsp_frame(&mut Cursor::new(flood.as_bytes())).unwrap_err();
+    assert!(err.to_string().contains("too many lsp header"), "{err}");
+
+    // Overlong single header line (> 8192 bytes) must fail closed.
+    let huge = format!(
+        "X-Huge: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "a".repeat(17000)
+    );
+    let err = read_lsp_frame(&mut Cursor::new(huge.as_bytes())).unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds maximum allowed size"),
+        "{err}"
+    );
+
+    // Valid single Content-Length frame succeeds.
+    let ok = b"Content-Length: 2\r\n\r\n{}";
+    assert_eq!(
+        read_lsp_frame(&mut Cursor::new(&ok[..]))
+            .unwrap()
+            .as_deref(),
+        Some("{}")
+    );
+}
+
+#[test]
+fn format_json_error_payload_validates_raw_json_and_wraps_lookalikes() {
+    use crate::commands::format_json_error_payload;
+    use crate::lsp_json::parse_json;
+
+    // Valid JSON object/array errors pass through unchanged.
+    let valid_obj = format_json_error_payload("{\"error\":\"boom\"}");
+    assert_eq!(valid_obj, "{\"error\":\"boom\"}");
+    assert!(parse_json(&valid_obj).is_ok());
+    let valid_arr = format_json_error_payload("[1, 2]");
+    assert_eq!(valid_arr, "[1, 2]");
+    assert!(parse_json(&valid_arr).is_ok());
+
+    // Lookalike non-JSON starting/ending with `{}` or `[]` must be safely wrapped as valid JSON.
+    for fake in ["{not: valid json}", "[foo.zed] check failed [E001]"] {
+        let out = format_json_error_payload(fake);
+        let parsed = parse_json(&out).expect("must emit valid RFC-8259 JSON");
+        assert_eq!(
+            parsed.get("schema").and_then(|v| v.as_str()),
+            Some("zedc.error.v1")
+        );
+        assert_eq!(parsed.get("error").and_then(|v| v.as_str()), Some(fake));
+    }
+}

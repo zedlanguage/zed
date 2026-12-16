@@ -6,7 +6,9 @@ import stage1_driver.lower_box.{box_val_to_word, emit_rt_call, s1_map_key_kind, 
 
 import stage1_driver.lower_frames.{Emit, LowerVal};
 
-import stage1_driver.lower_surface.{try_lower_arr_hof_method};
+import stage1_driver.lower_builtins_ext.{try_lower_any_field};
+
+import stage1_driver.lower_surface.{try_lower_arr_hof_method, try_lower_str_surface_prop};
 
 import stage1_driver.lower_util.{expect_int_vreg};
 
@@ -145,4 +147,32 @@ lower_map_contains_or_remove(
       (em2, #val(rv, if is_remove then #map(kty2, vty) else #bool))
     },
   }
+};
+
+/// Projects a builtin property [fnm] on a non-aggregate runtime value [ptr] of type [ty].
+finish_val_prop(fn_cnt: int, em: Emit, ptr: int, ty: S1Type, fnm: Utf8String) -> (Emit, LowerVal)
+  | CompileErr = match ty {
+  #str -> try_lower_str_surface_prop(fn_cnt, em, ptr, fnm),
+  #bytes -> if fnm == "len" {
+    (b1, len_v) = irb_load_i64(em.b, ptr, 0);
+    (Emit(b: b1, exts: em.exts), #val(len_v, #int))
+  } else { err_check("unknown bytes property `" ++ fnm ++ "`") },
+  #map(_, _) -> if fnm == "len" || fnm == "card" {
+    (em1, n) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
+    (em1, #val(n, #int))
+  } else if fnm == "domain" { try_lower_any_field(fn_cnt, em, ptr, fnm) } else {
+    err_check("unknown Map property `" ++ fnm ++ "`")
+  },
+  #set(_) -> if fnm == "len" || fnm == "card" {
+    (em1, n) = emit_rt_call(fn_cnt, em, "s1_map_len", [ptr]);
+    (em1, #val(n, #int))
+  } else { err_check("unknown Set property `" ++ fnm ++ "`") },
+  #mainArgs -> if fnm == "args" || fnm == "stdin" {
+    (em1, ap) = emit_rt_call(fn_cnt, em, if fnm == "args" then "s1_argv_get" else "s1_stdin_lines", []);
+    (em1, #arr(ap, #str, -1))
+  } else { err_check("unknown MainArgs property `" ++ fnm ++ "`") },
+  #any -> try_lower_any_field(fn_cnt, em, ptr, fnm),
+  _ -> if fnm == "abs" || fnm == "units" || fnm == "frames" || fnm == "len" {
+    try_lower_any_field(fn_cnt, em, ptr, fnm)
+  } else { err_check("field access `" ++ fnm ++ "` requires struct, record, or collection") },
 };

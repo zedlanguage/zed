@@ -253,3 +253,28 @@ fn xtask_pmu_scaling_negative_controls() {
             .is_err()
     );
 }
+
+#[test]
+fn xtask_cov_json_multibyte_utf8_scales_linearly_and_rejects_invalid_utf8() {
+    let rep = check_scaling(
+        "cov_json_multibyte_utf8",
+        256,
+        2048,
+        |n| {
+            let uni = "λé🦀".repeat(n);
+            format!(
+                "{{\"data\":[{{\"files\":[{{\"filename\":\"{uni}.rs\",\"summary\":{{\"regions\":{{\"covered\":95,\"count\":100}},\"functions\":{{\"covered\":19,\"count\":20}},\"lines\":{{\"covered\":95,\"count\":100}}}}}}]}}]}}"
+            )
+        },
+        |json| {
+            let m = parse_llvm_cov_export(black_box(json.as_str())).unwrap();
+            black_box(m.len())
+        },
+    )
+    .unwrap();
+    assert_linear(&rep, BytesExpectation::MustAllocate);
+
+    // Negative control: invalid UTF-8 inside JSON string fails closed cleanly.
+    let bad = String::from_utf8_lossy(b"{\"a\":\"\xff\"}").into_owned();
+    assert!(parse_llvm_cov_export(&bad).is_err());
+}

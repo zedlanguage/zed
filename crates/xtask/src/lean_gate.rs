@@ -144,7 +144,7 @@ fn follows_partial_def(stripped: &str, bytes: &[u8], mut j: usize) -> bool {
             j += 1;
         }
         match &stripped[start..j] {
-            "def" => return true,
+            "def" | "abbrev" | "instance" => return true,
             "private" | "protected" | "noncomputable" => continue,
             _ => return false,
         }
@@ -152,7 +152,7 @@ fn follows_partial_def(stripped: &str, bytes: &[u8], mut j: usize) -> bool {
 }
 
 fn classify_forbidden_token(tok: &str) -> Option<&'static str> {
-    const FORBIDDEN: &str = "sorry admit axiom unsafe opaque native_decide sorryAx Lean.ofReduceBool Lean.trustCompiler";
+    const FORBIDDEN: &str = "sorry admit axiom unsafe opaque native_decide sorryAx Lean.ofReduceBool Lean.trustCompiler debug.skipKernelTC";
     FORBIDDEN
         .split(' ')
         .find(|&k| tok == k || tok.strip_suffix(k).is_some_and(|p| p.ends_with('.')))
