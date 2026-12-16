@@ -1,6 +1,8 @@
 //! Strict-IEEE Horizontal Superword-Level Parallelism (SLP) Tree Matcher & Cost Model.
 //!
-//! Mirrors: crates/zed-opt/src/slp_vec.rs, crates/zed-opt/src/slp_vec/analyze.rs
+//! Mirrors: crates/zed-opt/src/slp_vec.rs
+//!
+//! Mirrors: crates/zed-opt/src/slp_vec/analyze.rs
 
 /// Maximum connected horizontal SLP tree depth (`MAX_SLP_TREE_DEPTH`).
 MAX_SLP_TREE_DEPTH() -> int = 16;
@@ -108,6 +110,11 @@ slp_op_is_legal(
 slp_tree_is_profitable(cost: SlpCostBreakdown, min_profit_margin: int) -> bool = cost.net_savings
   >= min_profit_margin;
 
+/// Computes insert cost for one operand slot (`0` same-pack, `1` splat or all-const `vconst`, else `lanes`).
+slp_slot_insert_cost(lanes: int, same_pack: bool, is_splat: bool, all_const: bool) -> int {
+  if same_pack { 0 } else if is_splat || all_const { 1 } else { lanes }
+}
+
 /// Self-test verifying strict-IEEE SLP legality guards and tree profitability cost model.
 slp_vec_self_test() -> bool {
   iso = slp_cost_new(8, 4, 4, 2);
@@ -123,5 +130,8 @@ slp_vec_self_test() -> bool {
     && slp_target_lanes(256, #f64, true) == 4
     && slp_target_lanes(128, #f32, true) == 4
     && slp_target_lanes(0, #f64, true) == 0;
-  ok_cost && ok_crypto && ok_secret && ok_ovf && ok_lanes
+  ok_const = slp_slot_insert_cost(2, false, false, true) == 1
+    && slp_slot_insert_cost(2, false, false, false) == 2
+    && slp_slot_insert_cost(2, true, false, false) == 0;
+  ok_cost && ok_crypto && ok_secret && ok_ovf && ok_lanes && ok_const
 } test { slp_vec_self_test() -> true }

@@ -444,3 +444,51 @@ build_keep(a: int | #_) = KeepOkAny(x: a, y: 1);
     );
     Ok(())
 }
+
+#[test]
+fn elab_with_facet_erasure_and_multi_field_record_fact() -> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+struct Vec3 { x: int, y: int, z: int }
+struct Vec2 { x: int, y: int }
+struct PairV { a: Vec2, b: int }
+bump(v: Vec3) -> Vec3 = v with { x = v.x + 1, y = v.y + 2, z = v.z + 3 };
+bump_nested(p: PairV) -> int {
+  q = p with { a.x = p.a.x + 1, a.y = p.a.y + 2, b = p.b + 3 };
+  q.a.x + q.b
+}
+bump_union(c: bool, a: Vec3, b: Vec2) -> int {
+  u = (if c then a else b) with { x = 10, y = 20 };
+  u.x
+}
+tag_secret(x: int) -> int with taint(#secret) = x with taint(#secret);
+close(x: int) -> int = x;
+nested_mc(x: int) -> int {
+  h1 = x with mustConsume(by: [close], else: "must close");
+  h2 = h1 with mustConsume(by: [close], else: "must close");
+  close(h2)
+}
+main() -> int = bump(Vec3(x: 1, y: 2, z: 3)).x
+  + bump_union(true, Vec3(x: 1, y: 2, z: 3), Vec2(x: 4, y: 5))
+  + tag_secret(4)
+  + nested_mc(1)
+  + bump_nested(PairV(a: Vec2(x: 1, y: 2), b: 3));
+"#;
+    let val = run_entry(src)?;
+    assert_eq!(val, Value::Int(25.into()));
+    Ok(())
+}
+
+#[test]
+fn elab_with_field_type_narrowing_dismantle() -> Result<(), Box<dyn std::error::Error>> {
+    // Regression: multi-field `with` changing a field's ZirType must preserve base dismantle layout.
+    let src = r#"
+struct Boxed { tag: int | [int], items: [int], extra: [int] }
+flip(b: Boxed) -> Boxed = b with { tag = [b.items.len], items = b.items.push(1), extra = b.extra.push(2) };
+main() -> int {
+  b1 = flip(Boxed(tag: 0, items: [10], extra: [20]));
+  b1.items.len + b1.extra.len
+}
+"#;
+    assert_eq!(run_entry(src)?, Value::Int(4.into()));
+    Ok(())
+}

@@ -151,6 +151,21 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
     }
 }
 
+fn is_const_val(module: &ZirModule, vid: ValueId) -> bool {
+    let Some(ValueOrigin::NodeOutput { node, .. }) = module.values.get(vid).map(|vd| vd.origin)
+    else {
+        return false;
+    };
+    matches!(
+        module.nodes.get(node).map(|n| n.kind),
+        Some(NodeKind::Const(_))
+    )
+}
+
+fn all_const_lanes(module: &ZirModule, lanes: &[ValueId]) -> bool {
+    !lanes.is_empty() && lanes.iter().all(|&vid| is_const_val(module, vid))
+}
+
 fn lanes_from_same_pack(
     lanes: &[ValueId],
     val_to_pack: &FastHashMap<ValueId, (usize, usize)>,
@@ -393,7 +408,7 @@ fn score_one_pack(
             && cp.topo_depth.saturating_sub(cands[prod_p].topo_depth) <= max_span
         {
             uf_union(parent, pi, prod_p);
-        } else if lanes.windows(2).all(|w| w[0] == w[1]) {
+        } else if lanes.windows(2).all(|w| w[0] == w[1]) || all_const_lanes(module, &lanes) {
             insert_cost += 1;
         } else {
             insert_cost += cp.lanes as u32;
