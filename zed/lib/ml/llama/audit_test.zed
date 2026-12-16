@@ -1,6 +1,6 @@
 //! Adversarial audit regression tests for `zed/lib/ml/llama/` (`PortCaps = []`).
 
-import gguf.{GgufFile, gguf_get_kv, gguf_get_tensor, gguf_parse, gguf_serialize};
+import gguf.{GGUF_MAX_ALIGNMENT, GgufFile, gguf_get_kv, gguf_get_tensor, gguf_parse, gguf_serialize};
 
 import gguf_wire.{
   GGML_TYPE_F32,
@@ -26,6 +26,7 @@ import num.{
   f64_to_f64_bits,
   ln_f64,
   pow_f64,
+  silu_f64,
   trunc_to_int,
   get_f64,
   pow2_f64,
@@ -33,7 +34,9 @@ import num.{
   softmax_f64,
 };
 
-import ops.{gqa_attention, kv_cache_init, kv_cache_update, rms_norm};
+import ops.{gqa_attention, kv_cache_init, kv_cache_update, rms_norm, rope_apply};
+
+import quant.{mxfp4_quantize_block, q4_0_quantize_block, q4_k_quantize_block, q8_0_quantize_block};
 
 import sampler.{SamplerRng, sample_greedy, sample_top_p};
 
@@ -320,7 +323,55 @@ test_audit_num_subnormal_nan_and_gguf_align_type() -> bool {
   tr_ok = trunc_to_int(nan) == 0;
   bad_kv = GgufKv(key: "general.alignment", vtype: GGUF_TYPE_STRING, str_val: "32");
   raw = gguf_serialize([bad_kv], [], Bytes(), 32);
-  bs = raw else _ -> Bytes();
+  bs = raw
+    else #ggufBadMagic -> Bytes(),
+      #ggufBadVersion -> Bytes(),
+      #ggufTruncated -> Bytes(),
+      #ggufBadAlignment -> Bytes(),
+      #ggufBadOffset -> Bytes(),
+      #ggufBadDims -> Bytes(),
+      #ggufBadUtf8 -> Bytes();
   gguf_ok = match gguf_parse(bs) { #ggufBadAlignment -> true, _ -> false };
   sub_ok && f4_ok && ln_ok && pow_ok && tr_ok && gguf_ok
+}
+
+/// Audit: `silu_f64(-Inf)`, `pow_f64(1.0, Inf)`, overflow-safe `rms_norm`, precomputed `rope_apply`,
+/// subnormal `sample_top_p`, `quant` `NaN`/non-finite scale guards, and `GGUF_MAX_ALIGNMENT` DoS rejection.
+test_audit_llama_stability_and_dos_guards() -> bool {
+  pinf = 1.0 / 0.0;
+  ninf = -1.0 / 0.0;
+  nan = 0.0 / 0.0;
+  num_ok = silu_f64(ninf) == 0.0
+    && silu_f64(pinf) == pinf
+    && pow_f64(1.0, pinf) == 1.0
+    && pow_f64(1.0, ninf) == 1.0;
+  huge = 1.0e200;
+  ry = rms_norm([huge, huge, huge, huge], [1.0, 1.0, 1.0, 1.0], 1.0e-5);
+  ry0 = ry[0] else #outOfBounds -> 0.0;
+  rot = rope_apply([1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0], 2, 4, 3, 10000.0);
+  r0 = rot[0] else #outOfBounds -> 0.0;
+  r4 = rot[4] else #outOfBounds -> 0.0;
+  ops_ok = ry0 > 0.999999 && ry0 < 1.000001 && r0 == r4;
+  (tok, _) = sample_top_p([0.0, 3.5, 1.0], 1.0e-320, 0.9, SamplerRng(state: 42));
+  samp_ok = tok == sample_greedy([0.0, 3.5, 1.0]) && tok == 1;
+  xs32 = loop i {
+    initial .out: [f64] = [];
+    while i < 32;
+    out' = out.push(if i == 5 then nan else 1.0);
+  }.out;
+  d8 = f16_bits_to_f64(q8_0_quantize_block(xs32, 0).d_bits);
+  d4 = f16_bits_to_f64(q4_0_quantize_block(xs32, 0).d_bits);
+  bm = mxfp4_quantize_block(xs32, 0);
+  xs256 = loop i {
+    initial .out: [f64] = [];
+    while i < 256;
+    out' = out.push(if i == 0 then nan else 2.0);
+  }.out;
+  bk = q4_k_quantize_block(xs256, 0);
+  q_ok = d8 != d8 && d4 != d4 && bm.qs.len == 16 && bk.qs.len == 128;
+  bad_align = match gguf_serialize([], [], Bytes(), GGUF_MAX_ALIGNMENT * 2) {
+    #ggufBadAlignment -> true,
+    _ -> false,
+  };
+  num_ok && ops_ok && samp_ok && q_ok && bad_align
 }

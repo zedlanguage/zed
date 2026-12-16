@@ -188,9 +188,10 @@ ln_f64(x: f64) -> f64 {
 }
 
 /// Deterministic power `base^exp` for positive finite [base].
-pow_f64(base: f64, exp: f64) -> f64 = if !(base == base) || !(exp == exp) { 0.0 / 0.0 } else if exp == 0.0 {
-  1.0
-} else if base == 0.0 { if exp > 0.0 then 0.0 else 1.0 / 0.0 } else { exp_f64(exp * ln_f64(base)) };
+pow_f64(base: f64, exp: f64) -> f64 = if !(base == base) || !(exp == exp) { 0.0 / 0.0 } else if exp == 0.0
+  || base == 1.0 { 1.0 } else if base == 0.0 { if exp > 0.0 then 0.0 else 1.0 / 0.0 } else {
+  exp_f64(exp * ln_f64(base))
+};
 
 /// Full-range deterministic IEEE-754 `sin(x)` with `O(log |x|)` modulo-`2*pi` quadrant reduction.
 sin_f64(x: f64) -> f64 {
@@ -240,8 +241,9 @@ sin_f64(x: f64) -> f64 {
 /// Full-range deterministic IEEE-754 `cos(x)` computed as `sin(x + pi/2)`.
 cos_f64(x: f64) -> f64 = sin_f64(x + 1.5707963267948966);
 
-/// Sigmoid Linear Unit activation `SiLU(x) = x / (1 + exp(-x))`.
-silu_f64(x: f64) -> f64 = x / (1.0 + exp_f64(0.0 - x));
+/// Sigmoid Linear Unit activation `SiLU(x) = x / (1 + exp(-x))` (overflow- and `+/-Inf`-safe).
+silu_f64(x: f64) -> f64 = if x != x then x else if x < -709.782712893384 then 0.0 else if x
+  > 709.782712893384 then x else x / (1.0 + exp_f64(0.0 - x));
 
 /// Neumaier-compensated dot product over slices `a[a_off..a_off+n]` and `b[b_off..b_off+n]`.
 neumaier_dot(a: [f64], a_off: int, b: [f64], b_off: int, n: int[0..]) -> f64 {

@@ -1,0 +1,50 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmark suite for `zed/lib/{ml/**,math.zed,codec_wire.zed}`
+//! (`PortCaps = []`, executed via `zedc bench --require-pmu --dot-assign`).
+
+import codec_wire.{json_bench_linear};
+
+import math.{math_bench_neumaier_linear};
+
+import ml.jax.transforms.{scan_f64};
+
+import ml.llama.num.{neumaier_dot, silu_f64};
+
+/// Linear-time `codec_wire` RFC 8259 JSON validation `1x -> 8x` scaling benchmark.
+bench_codec_wire_json_linear(n: int) -> int = json_bench_linear(n);
+
+/// Linear-time `math.zed` Neumaier compensated summation `1x -> 8x` scaling benchmark.
+bench_math_neumaier_linear(n: int) -> f64 = math_bench_neumaier_linear(n);
+
+/// Linear-time `ml/llama/num.zed` `silu_f64` + `neumaier_dot` `1x -> 8x` scaling benchmark.
+bench_ml_llama_num_linear(n: int) -> f64 {
+  xs = loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    out' = out.push(silu_f64(f64(i mod 11) * 0.25 - 1.0));
+  }.out;
+  neumaier_dot(xs, 0, xs, 0, xs.len)
+}
+
+/// Linear-time `ml/jax/transforms.zed` `scan_prefix_sum` `1x -> 8x` scaling benchmark.
+bench_ml_jax_scan_linear(n: int) -> int {
+  xs = loop i {
+    initial .out: [f64] = [];
+    while i < n;
+    out' = out.push(f64(i mod 7 + 1) * 0.5);
+  }.out;
+  (_, ys) = scan_f64((c: f64, x: f64) -> (c + x, c + x), 0.0, xs);
+  ys.len
+}
+
+/// Deliberately quadratic `O(n^2)` negative-control kernel (run with `--only quad_neg_control` to verify
+/// fail-closed hardware-PMU rejection of superlinear regressions).
+quad_neg_control_work(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod 11;
+  }.s;
+  acc' = acc + inner;
+}.acc;

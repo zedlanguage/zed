@@ -1,0 +1,53 @@
+//! Standalone `< 1 MB` stripped-AOT 4-way differential parity harness for
+//! `zed/lib/{ml/**,math.zed,codec_wire.zed}` (`PortCaps = []`).
+
+import codec_wire.{json_bench_linear, json_encode_string, json_validate_bytes};
+
+import math.{abs_f64, exp_det_f64, math_bench_neumaier_linear, q16_sqrt, sqrt_newton_f64};
+
+import ml.jax.transforms.{scan_f64};
+
+import ml.llama.num.{pow_f64, silu_f64, softmax_f64};
+
+import ml.torch.tensor.{Tensor, tensor_from_data, tensor_numel};
+
+/// Named parity constants.
+local PAR_K = { #zero -> 0, #one -> 1, #depth -> 8, #benchN -> 16 };
+
+/// Returns an empty [Tensor] fallback.
+local empty_t() -> Tensor = Tensor(shape: [], strides: [], offset: 0, data: []);
+
+/// Exercises `ml/llama/num`, `ml/torch/tensor`, `ml/jax/transforms`, `math`, and `codec_wire`, returning `5`
+/// when every invariant holds across `--interp`, `--opt off`, `--opt release`, and stripped AOT ELF.
+main() -> int {
+  pinf = 1.0 / 0.0;
+  ninf = -1.0 / 0.0;
+  sm = softmax_f64([0.0, 0.0]);
+  sm0 = sm[0] else #outOfBounds -> 0.0;
+  ok1 = if silu_f64(ninf) == 0.0
+    && silu_f64(pinf) == pinf
+    && pow_f64(1.0, pinf) == 1.0
+    && abs_f64(sm0 - 0.5) < 1.0e-12 then PAR_K[#one] else PAR_K[#zero];
+  t = tensor_from_data([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]) else #shapeMismatch -> empty_t();
+  ok2 = if tensor_numel(t) == 6 then PAR_K[#one] else PAR_K[#zero];
+  (tot, ps) = scan_f64((c: f64, x: f64) -> (c + x, c + x), 0.0, [1.0, 2.0, 3.0, 4.0]);
+  ps3 = ps[3] else #outOfBounds -> 0.0;
+  ok3 = if abs_f64(tot - 10.0) < 1.0e-12 && abs_f64(ps3 - 10.0) < 1.0e-12 then PAR_K[#one] else PAR_K[#zero];
+  q = q16_sqrt(shl(1, 16)) else #domainError -> -1;
+  sq = sqrt_newton_f64(9.0) else #domainError -> 0.0;
+  ns = math_bench_neumaier_linear(PAR_K[#benchN]);
+  ok4 = if q == shl(1, 16)
+    && abs_f64(exp_det_f64(0.0) - 1.0) < 1.0e-12
+    && abs_f64(sq - 3.0) < 1.0e-12
+    && ns == ns then PAR_K[#one] else PAR_K[#zero];
+  j_ok = match json_validate_bytes([91, 49, 44, 50, 93], PAR_K[#depth]) {
+    #jsonSyntaxError -> false,
+    #jsonDepthExceeded -> false,
+    #jsonTrailingBytes -> false,
+    st -> st.bytes_consumed == 5,
+  };
+  enc = json_encode_string([34, 92, 10]) else #jsonSyntaxError -> [];
+  jb = json_bench_linear(PAR_K[#benchN]);
+  ok5 = if j_ok && enc.len == 8 && jb > 0 then PAR_K[#one] else PAR_K[#zero];
+  ok1 + ok2 + ok3 + ok4 + ok5
+}

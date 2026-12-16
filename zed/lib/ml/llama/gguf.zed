@@ -75,19 +75,20 @@ local validate_tensors(tensors: [GgufTensorInfo], alignment: int[1..], data_len:
   ok' = dims_ok && t.offset >= 0 && t.offset < data_len && t.offset mod alignment == 0;
 }.ok;
 
+/// Maximum GGUF tensor alignment accepted by serialize and parse (64 KiB; prevents padding OOM DoS).
+GGUF_MAX_ALIGNMENT = 65536;
+
 /// Serializes metadata [kvs], tensor index [tensors], and raw [tensor_data] into canonical GGUF v3 bytes
-/// aligned to [alignment] (must be a positive power of two).
+/// aligned to [alignment] (must be a power of two in `1..=GGUF_MAX_ALIGNMENT`).
 gguf_serialize(
   kvs: [GgufKv],
   tensors: [GgufTensorInfo],
   tensor_data: Bytes,
   alignment: int = GGUF_DEFAULT_ALIGNMENT,
 ) -> Bytes | GgufError {
-  if alignment < 1 || !gguf_is_pow2(alignment) { #ggufBadAlignment } else if !validate_tensors(
-    tensors,
-    alignment,
-    tensor_data.len,
-  ) { #ggufBadOffset } else {
+  if alignment < 1 || alignment > GGUF_MAX_ALIGNMENT || !gguf_is_pow2(alignment) {
+    #ggufBadAlignment
+  } else if !validate_tensors(tensors, alignment, tensor_data.len) { #ggufBadOffset } else {
     hdr = GgufHeader(
       magic: GGUF_MAGIC,
       version: GGUF_VERSION,
@@ -131,7 +132,7 @@ local parse_gguf_body(raw: Bytes, hdr: GgufHeader) -> GgufFile | GgufError {
       initial .cur = GGUF_C[#hdrBytes];
       initial .kvs: [GgufKv] = [];
       initial .err: int[0..=9] = 0;
-      initial .align: int = GGUF_DEFAULT_ALIGNMENT;
+      initial .align = GGUF_DEFAULT_ALIGNMENT;
       while i < hdr.kv_count && err == 0;
       match gguf_parse_kv(raw, cur) {
         (kv, nxt) -> {
@@ -152,7 +153,9 @@ local parse_gguf_body(raw: Bytes, hdr: GgufHeader) -> GgufFile | GgufError {
     };
     kv_ec = kv_lp.err;
     al = kv_lp.align;
-    if kv_ec > 0 { gguf_code_to_err(kv_ec) } else if al < 1 || !gguf_is_pow2(al) { #ggufBadAlignment } else {
+    if kv_ec > 0 { gguf_code_to_err(kv_ec) } else if al < 1 || al > GGUF_MAX_ALIGNMENT || !gguf_is_pow2(al) {
+      #ggufBadAlignment
+    } else {
       t_lp = loop i {
         initial .cur = kv_lp.cur;
         initial .ts: [GgufTensorInfo] = [];

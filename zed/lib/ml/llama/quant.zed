@@ -14,6 +14,7 @@ import num.{
   f64_to_f4e2m1,
   get_f64,
   get_int,
+  is_finite_f64,
   round_clamp_int,
 };
 
@@ -25,13 +26,16 @@ QK32 = 32;
 /// Elements per `Q4_K` super-block (`256`, split into 8 sub-blocks of 32).
 QK_K = 256;
 
-/// Serialized byte sizes per block matching GGUF / OCP MX wire layouts.
+/// Serialized byte size of a `Q8_0` block (34 bytes).
 Q8_0_BYTES = 34;
 
+/// Serialized byte size of a `Q4_0` block (18 bytes).
 Q4_0_BYTES = 18;
 
+/// Serialized byte size of a `Q4_K` super-block (144 bytes).
 Q4_K_BYTES = 144;
 
+/// Serialized byte size of an OCP `MXFP4` block (17 bytes).
 MXFP4_BYTES = 17;
 
 /// Closed union of quantization wire decode errors.
@@ -42,12 +46,12 @@ type QuantError = #quantTruncated | #quantDimMismatch;
 /// GGUF `Q8_0` quantized block (`d_bits`: IEEE binary16 scale, `qs`: 32 signed integers in `-127..=127`).
 struct Q8_0Block { d_bits: int[0..=65535], qs: [int] }
 
-/// Computes the maximum absolute value across `xs[off..off+n]`.
+/// Computes the maximum absolute value across `xs[off..off+n]` (propagating `NaN`).
 local block_amax(xs: [f64], off: int, n: int[0..]) -> f64 = loop i {
   initial .am = 0.0;
   while i < n;
   a = fabs(get_f64(xs, off + i, 0.0));
-  am' = if a > am then a else am;
+  am' = if a != a || a > am then a else am;
 }.am;
 
 /// Quantizes 32 floats starting at `xs[off]` into a GGUF [Q8_0Block].
@@ -55,7 +59,7 @@ q8_0_quantize_block(xs: [f64], off: int) -> Q8_0Block {
   amax = block_amax(xs, off, QK32);
   d_bits = f64_to_f16_bits(amax / 127.0);
   d = f16_bits_to_f64(d_bits);
-  inv_d = if d > 0.0 then 1.0 / d else 0.0;
+  inv_d = if d > 0.0 && is_finite_f64(d) then 1.0 / d else 0.0;
   qs = loop i {
     initial .out: [int] = [];
     while i < QK32;
@@ -135,7 +139,7 @@ q4_0_quantize_block(xs: [f64], off: int) -> Q4_0Block {
   amax = block_amax(xs, off, QK32);
   d_bits = f64_to_f16_bits(amax / 7.5);
   d = f16_bits_to_f64(d_bits);
-  inv_d = if d > 0.0 then 1.0 / d else 0.0;
+  inv_d = if d > 0.0 && is_finite_f64(d) then 1.0 / d else 0.0;
   qs = loop i {
     initial .out: [int] = [];
     while i < 16;
@@ -243,17 +247,17 @@ local pack_q4_k_scales(sc: [int], mn: [int]) -> [int] {
   }.out
 }
 
-/// Computes `(min, max)` over 32-element sub-block `xs[off..off+32]`.
+/// Computes `(min, max)` over 32-element sub-block `xs[off..off+32]` (order-independent for `NaN`).
 local subblock_minmax(xs: [f64], off: int) -> (f64, f64) {
   lp = loop i {
     initial .lo = get_f64(xs, off, 0.0);
     initial .hi = get_f64(xs, off, 0.0);
     while i < 32;
     v = get_f64(xs, off + i, 0.0);
-    lo' = if v < lo then v else lo;
-    hi' = if v > hi then v else hi;
+    lo' = if v != v || v < lo then v else lo;
+    hi' = if v != v || v > hi then v else hi;
   };
-  (if lp.lo < 0.0 then lp.lo else 0.0, lp.hi)
+  (if lp.lo != lp.lo || lp.lo < 0.0 then lp.lo else 0.0, lp.hi)
 }
 
 /// Quantizes 256 floats starting at `xs[off]` into a GGUF [Q4KBlock].
@@ -276,8 +280,8 @@ q4_k_quantize_block(xs: [f64], off: int) -> Q4KBlock {
   dmin_bits = f64_to_f16_bits(stats.max_mn / 63.0);
   d = f16_bits_to_f64(d_bits);
   dmin = f16_bits_to_f64(dmin_bits);
-  inv_d = if d > 0.0 then 1.0 / d else 0.0;
-  inv_dm = if dmin > 0.0 then 1.0 / dmin else 0.0;
+  inv_d = if d > 0.0 && is_finite_f64(d) then 1.0 / d else 0.0;
+  inv_dm = if dmin > 0.0 && is_finite_f64(dmin) then 1.0 / dmin else 0.0;
   qsm = loop sb {
     initial .qsc: [int] = [];
     initial .qmn: [int] = [];
@@ -295,8 +299,8 @@ q4_k_quantize_block(xs: [f64], off: int) -> Q4KBlock {
     mn0 = dmin * f64(get_int(qsm.qmn, sb0, 0));
     sc1 = d * f64(get_int(qsm.qsc, sb1, 0));
     mn1 = dmin * f64(get_int(qsm.qmn, sb1, 0));
-    inv0 = if sc0 > 0.0 then 1.0 / sc0 else 0.0;
-    inv1 = if sc1 > 0.0 then 1.0 / sc1 else 0.0;
+    inv0 = if sc0 > 0.0 && is_finite_f64(sc0) then 1.0 / sc0 else 0.0;
+    inv1 = if sc1 > 0.0 && is_finite_f64(sc1) then 1.0 / sc1 else 0.0;
     out' = loop l {
       initial .acc = out;
       while l < 32;
@@ -375,7 +379,7 @@ mxfp4_quantize_block(xs: [f64], off: int) -> MxFp4Block {
   amax = block_amax(xs, off, QK32);
   e8m0 = f64_to_e8m0(amax, 6.0);
   scale = e8m0_to_f64(e8m0);
-  inv_s = if scale > 0.0 then 1.0 / scale else 0.0;
+  inv_s = if scale > 0.0 && is_finite_f64(scale) then 1.0 / scale else 0.0;
   qs = loop i {
     initial .out: [int] = [];
     while i < 16;

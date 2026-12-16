@@ -285,7 +285,7 @@ solve_lower(l: [[f64]], b: [f64]) -> [f64] | #dimensionMismatch | #notPositiveDe
       initial .y: [f64] = [];
       while i < n && ok;
       d = mat_at(l, i, i);
-      if fabs(d) <= 1.0e-14 || d != d {
+      if fabs(d) <= 1.0e-14 || d != d || d - d != 0.0 {
         ok' = false;
       } else {
         dot = loop j {
@@ -315,15 +315,15 @@ solve_upper(u: [[f64]], y: [f64]) -> [f64] | #dimensionMismatch | #notPositiveDe
       while step < n && ok;
       i = n - 1 - step;
       d = mat_at(u, i, i);
-      if fabs(d) <= 1.0e-14 || d != d {
+      if fabs(d) <= 1.0e-14 || d != d || d - d != 0.0 {
         ok' = false;
       } else {
-        dot = loop j {
+        rem = n - 1 - i;
+        dot = loop k {
           initial .s = 0.0;
-          while j < n;
-          if j > i {
-            s' = s + mat_at(u, i, j) * get_f64(x, j);
-          };
+          while k < rem;
+          j = i + 1 + k;
+          s' = s + mat_at(u, i, j) * get_f64(x, j);
         }.s;
         x' = set_f64(x, i, (get_f64(y, i) - dot) / d);
       };

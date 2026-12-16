@@ -39,3 +39,23 @@ test_audit_linalg_inf_rejection() -> bool {
   ok_qr = match qr_mgs([[pinf, 0.0], [0.0, 1.0]]) { #singularMatrix -> true, _ -> false };
   ok_chol && ok_qr
 }
+
+/// Audit: `solve_lower` and `solve_upper` must reject `+Inf` diagonals fail-closed and `solve_upper` must
+/// accurately solve 3x3 upper-triangular systems.
+test_audit_solve_tri_inf_and_upper() -> bool {
+  pinf = 1.0 / 0.0;
+  l_inf = match solve_lower([[pinf, 0.0], [1.0, 2.0]], [1.0, 2.0]) {
+    #notPositiveDefinite -> true,
+    _ -> false,
+  };
+  u_inf = match solve_upper([[2.0, 1.0], [0.0, pinf]], [1.0, 2.0]) {
+    #notPositiveDefinite -> true,
+    _ -> false,
+  };
+  x: [f64] = solve_upper([[2.0, 1.0, 3.0], [0.0, 4.0, 2.0], [0.0, 0.0, 5.0]], [13.0, 14.0, 15.0])
+    else #dimensionMismatch -> [], #notPositiveDefinite -> [];
+  x0 = x[0] else #outOfBounds -> 0.0;
+  x1 = x[1] else #outOfBounds -> 0.0;
+  x2 = x[2] else #outOfBounds -> 0.0;
+  l_inf && fabs(x0 - 1.0) < 1.0e-12 && fabs(x1 - 2.0) < 1.0e-12 && fabs(x2 - 3.0) < 1.0e-12 && u_inf
+}

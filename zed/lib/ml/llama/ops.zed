@@ -22,18 +22,40 @@ vec_add_f64(a: [f64], b: [f64]) -> [f64] = loop i {
   out' = out.push(get_f64(a, i, 0.0) + get_f64(b, i, 0.0));
 }.out;
 
-/// Root Mean Square Layer Normalization: `y[i] = x[i] * weight[i] / sqrt(mean(x^2) + eps)`.
+/// Root Mean Square Layer Normalization: `y[i] = x[i] * weight[i] / sqrt(mean(x^2) + eps)` (overflow-safe).
 rms_norm(x: [f64], weight: [f64], eps: f64) -> [f64] {
   n = x.len;
   if n == 0 { [] } else {
-    ss = neumaier_dot(x, 0, x, 0, n);
-    denom = ss / f64(n) + eps;
-    inv_rms = if denom != denom then 0.0 / 0.0 else if denom > 0.0 then 1.0 / sqrt(denom) else 0.0;
-    loop i {
-      initial .out: [f64] = [];
+    amax = loop i {
+      initial .m = 0.0;
       while i < n;
-      out' = out.push(get_f64(x, i, 0.0) * inv_rms * get_f64(weight, i, 1.0));
-    }.out
+      a = fabs(get_f64(x, i, 0.0));
+      m' = if a != a || a > m then a else m;
+    }.m;
+    if amax > 0.0 && amax - amax == 0.0 {
+      scaled_ss = loop i {
+        initial .s = 0.0;
+        while i < n;
+        u = get_f64(x, i, 0.0) / amax;
+        s' = s + u * u;
+      }.s;
+      denom = scaled_ss / f64(n) + eps / amax / amax;
+      inv_s = if denom != denom then 0.0 / 0.0 else if denom > 0.0 then 1.0 / sqrt(denom) else 0.0;
+      loop i {
+        initial .out: [f64] = [];
+        while i < n;
+        out' = out.push(get_f64(x, i, 0.0) / amax * inv_s * get_f64(weight, i, 1.0));
+      }.out
+    } else {
+      ss = neumaier_dot(x, 0, x, 0, n);
+      denom = ss / f64(n) + eps;
+      inv_rms = if denom != denom then 0.0 / 0.0 else if denom > 0.0 then 1.0 / sqrt(denom) else 0.0;
+      loop i {
+        initial .out: [f64] = [];
+        while i < n;
+        out' = out.push(get_f64(x, i, 0.0) * inv_rms * get_f64(weight, i, 1.0));
+      }.out
+    }
   }
 }
 
@@ -43,6 +65,14 @@ rms_norm(x: [f64], weight: [f64], eps: f64) -> [f64] {
 /// multi-head vector [vec] of shape `[n_heads, head_dim]` (even `head_dim >= 2`).
 rope_apply(vec: [f64], n_heads: int[1..], head_dim: int[2..], pos: int[0..], theta: f64) -> [f64] {
   half = head_dim div 2;
+  trig = loop i {
+    initial .cs: [f64] = [];
+    initial .ss: [f64] = [];
+    while i < half;
+    ang = f64(pos) / pow_f64(theta, f64(2 * i) / f64(head_dim));
+    cs' = cs.push(cos_f64(ang));
+    ss' = ss.push(sin_f64(ang));
+  };
   loop h {
     initial .out = vec;
     while h < n_heads;
@@ -50,10 +80,8 @@ rope_apply(vec: [f64], n_heads: int[1..], head_dim: int[2..], pos: int[0..], the
     out' = loop i {
       initial .cur = out;
       while i < half;
-      freq = 1.0 / pow_f64(theta, f64(2 * i) / f64(head_dim));
-      ang = f64(pos) * freq;
-      c = cos_f64(ang);
-      s = sin_f64(ang);
+      c = get_f64(trig.cs, i, 1.0);
+      s = get_f64(trig.ss, i, 0.0);
       i0 = base + 2 * i;
       i1 = i0 + 1;
       x0 = get_f64(cur, i0, 0.0);

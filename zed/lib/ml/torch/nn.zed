@@ -14,19 +14,10 @@ import tensor.{
   tensor_numel,
 };
 
-/// Parameters for an affine layer `y = x @ weight^T + bias`.
-///
-/// ## Fields
-/// - [weight]: Weight matrix of shape `[out_features, in_features]`.
-/// - [bias]: Bias vector of shape `[out_features]`.
+/// Parameters for affine layer `y = x @ weight^T + bias` (`weight: [out, in]`, `bias: [out]`).
 struct LinearParams { weight: Tensor, bias: Tensor }
 
-/// Parameters for row-wise layer normalization.
-///
-/// ## Fields
-/// - [gamma]: Scale vector of shape `[d]`.
-/// - [beta]: Shift vector of shape `[d]`.
-/// - [eps]: Variance stabilization constant (`> 0.0`).
+/// Parameters for row-wise LayerNorm (`gamma: [d]`, `beta: [d]`, `eps > 0.0`).
 struct LayerNormParams { gamma: Tensor, beta: Tensor, eps: f64 }
 
 /// Overflow-safe hyperbolic tangent `tanh(x)` over IEEE-754 `f64`.
@@ -44,31 +35,28 @@ sigmoid_f64(x: f64) -> f64 = if x >= 0.0 { 1.0 / (1.0 + exp(-x)) } else {
   e / (1.0 + e)
 };
 
-/// Tanh-approximation Gaussian Error Linear Unit `GELU(x)`.
-gelu_f64(x: f64) -> f64 {
-  c = 0.7978845608028654;
-  u = c * (x + 0.044715 * x * x * x);
+/// Tanh-approximation Gaussian Error Linear Unit `GELU(x)` (overflow- and `+/-Inf`-safe).
+gelu_f64(x: f64) -> f64 = if x != x { x } else if x > 20.0 { x } else if x < -20.0 { 0.0 } else {
+  u = 0.7978845608028654 * (x + 0.044715 * x * x * x);
   0.5 * x * (1.0 + tanh_f64(u))
-}
+};
 
-/// Analytic derivative `d/dx GELU(x)` of the tanh-approximation GELU.
-gelu_deriv_f64(x: f64) -> f64 {
+/// Analytic derivative `d/dx GELU(x)` of the tanh-approximation GELU (overflow- and `+/-Inf`-safe).
+gelu_deriv_f64(x: f64) -> f64 = if x != x { x } else if x > 20.0 { 1.0 } else if x < -20.0 { 0.0 } else {
   c = 0.7978845608028654;
-  u = c * (x + 0.044715 * x * x * x);
-  th = tanh_f64(u);
-  sech2 = 1.0 - th * th;
-  du = c * (1.0 + 0.134145 * x * x);
-  0.5 * (1.0 + th) + 0.5 * x * sech2 * du
-}
+  th = tanh_f64(c * (x + 0.044715 * x * x * x));
+  0.5 * (1.0 + th) + 0.5 * x * (1.0 - th * th) * c * (1.0 + 0.134145 * x * x)
+};
 
-/// Sigmoid Linear Unit `SiLU(x) = x * sigmoid(x)`.
-silu_f64(x: f64) -> f64 = x * sigmoid_f64(x);
+/// Sigmoid Linear Unit `SiLU(x) = x * sigmoid(x)` (overflow- and `+/-Inf`-safe).
+silu_f64(x: f64) -> f64 = if x != x then x else if x > 710.0 then x else if x < -710.0 then 0.0 else x
+  * sigmoid_f64(x);
 
-/// Analytic derivative `d/dx SiLU(x)`.
-silu_deriv_f64(x: f64) -> f64 {
+/// Analytic derivative `d/dx SiLU(x)` (overflow- and `+/-Inf`-safe).
+silu_deriv_f64(x: f64) -> f64 = if x != x { x } else if x > 710.0 { 1.0 } else if x < -710.0 { 0.0 } else {
   s = sigmoid_f64(x);
   s * (1.0 + x * (1.0 - s))
-}
+};
 
 /// Applies [gelu_f64] elementwise to [t].
 tensor_gelu(t: Tensor) -> Tensor {
@@ -478,19 +466,27 @@ cross_entropy_loss(logits: Tensor, targets: [int]) -> f64 | #shapeMismatch | #ou
             initial .mx = get_f64(lc.data, base);
             while j < c;
             v = get_f64(lc.data, base + j);
-            if v != v || v > mx {
-              mx' = v;
-            };
+            mx' = if v != v || v > mx then v else mx;
           }.mx;
-          lse = log(
-            loop j {
-              initial .s = 0.0;
+          vt = get_f64(lc.data, base + tgt);
+          row_loss = if m != m { 0.0 / 0.0 } else if m > 1.0e308 {
+            if vt > 1.0e308 {
+              ic = loop j {
+                initial .k = 0;
+                while j < c;
+                k' = k + (if get_f64(lc.data, base + j) > 1.0e308 then 1 else 0);
+              }.k;
+              log(f64(ic))
+            } else { 1.0 / 0.0 }
+          } else {
+            s = loop j {
+              initial .acc = 0.0;
               while j < c;
-              s' = s + exp(get_f64(lc.data, base + j) - m);
-            }.s,
-          )
-            + m;
-          loss' = loss + (lse - get_f64(lc.data, base + tgt));
+              acc' = acc + exp(get_f64(lc.data, base + j) - m);
+            }.acc;
+            log(s) + m - vt
+          };
+          loss' = loss + row_loss;
         };
       };
       if res.ok then res.loss / f64(n) else #outOfBounds

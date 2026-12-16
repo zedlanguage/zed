@@ -1,7 +1,19 @@
 //! Deep pre-`v0.0.1` regression tests for confirmed `zed/lib/ml/torch/nn.zed` bug fixes
 //! (`zed/lib/ml/torch/nn_audit_test.zed`, `PortCaps = []`).
 
-import nn.{conv1d_forward, conv2d_forward, online_softmax_rows, softmax_rows};
+import nn.{
+  conv1d_forward,
+  conv2d_forward,
+  cross_entropy_loss,
+  gelu_deriv_f64,
+  gelu_f64,
+  online_softmax_rows,
+  silu_deriv_f64,
+  silu_f64,
+  softmax_rows,
+};
+
+import optim.{AdamWConfig, AdamWState, adamw_step};
 
 import tensor.{Tensor, tensor_from_data};
 
@@ -46,6 +58,49 @@ test_conv1d_and_conv2d_reject_oversized_kernel() -> bool {
   c1_bad && c2_bad && c1_ok
 }
 
+/// Verifies `gelu_f64`, `gelu_deriv_f64`, `silu_f64`, `silu_deriv_f64` handle `+/-Inf`, `NaN`, and `1e150`.
+test_activations_inf_and_huge() -> bool {
+  pinf = 1.0 / 0.0;
+  ninf = -1.0 / 0.0;
+  nan = 0.0 / 0.0;
+  huge = 1.0e150;
+  gelu_f64(ninf) == 0.0
+    && gelu_f64(pinf) == pinf
+    && gelu_f64(huge) == huge
+    && gelu_f64(-huge) == 0.0
+    && gelu_f64(nan) != gelu_f64(nan)
+    && gelu_deriv_f64(ninf) == 0.0
+    && gelu_deriv_f64(pinf) == 1.0
+    && gelu_deriv_f64(huge) == 1.0
+    && gelu_deriv_f64(-huge) == 0.0
+    && gelu_deriv_f64(nan) != gelu_deriv_f64(nan)
+    && silu_f64(ninf) == 0.0
+    && silu_f64(pinf) == pinf
+    && silu_f64(nan) != silu_f64(nan)
+    && silu_deriv_f64(ninf) == 0.0
+    && silu_deriv_f64(pinf) == 1.0
+    && silu_deriv_f64(nan) != silu_deriv_f64(nan)
+}
+
+/// Verifies `cross_entropy_loss` handles `+Inf` logits (finite vs tied `+Inf` target) and `adamw_step` guards
+/// negative `v_hat` rounding drift.
+test_cross_entropy_inf_and_adamw_neg_v() -> bool {
+  pinf = 1.0 / 0.0;
+  t_fin = tensor_from_data([1, 3], [0.0, pinf, 1.0]) else #shapeMismatch -> empty_t();
+  l_fin = cross_entropy_loss(t_fin, [0]) else #shapeMismatch -> 0.0, #outOfBounds -> 0.0;
+  t_tie = tensor_from_data([1, 3], [pinf, pinf, 0.0]) else #shapeMismatch -> empty_t();
+  l_tie = cross_entropy_loss(t_tie, [0]) else #shapeMismatch -> -1.0, #outOfBounds -> -1.0;
+  p = tensor_from_data([2], [1.0, -1.0]) else #shapeMismatch -> empty_t();
+  g = tensor_from_data([2], [0.0, 0.0]) else #shapeMismatch -> empty_t();
+  st = AdamWState(step: 1, m: [0.1, -0.1], v: [-1.0e-18, 0.0]);
+  cfg = AdamWConfig(lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0);
+  (p_next, _) = adamw_step(p, g, st, cfg) else #shapeMismatch -> (empty_t(), st);
+  v0 = p_next.data[0] else #outOfBounds -> 0.0 / 0.0;
+  l_fin == pinf && l_tie > 0.693 && l_tie < 0.694 && v0 == v0
+}
+
 /// Runs all `nn.zed` audit regression checks and returns `0` on full pass.
 main() -> int = if test_online_softmax_rows_pos_inf_parity()
-  && test_conv1d_and_conv2d_reject_oversized_kernel() then 0 else 1;
+  && test_conv1d_and_conv2d_reject_oversized_kernel()
+  && test_activations_inf_and_huge()
+  && test_cross_entropy_inf_and_adamw_neg_v() then 0 else 1;

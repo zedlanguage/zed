@@ -8,24 +8,42 @@ import num.{get_f64, get_int, is_finite_f64, softmax_f64};
 
 // --- 1. Keyed SplitMix64 PRNG ---
 
+/// Named SplitMix64 PRNG and IEEE-754 mantissa extraction constants.
+local SM64_MASK = 0xFFFF_FFFF_FFFF_FFFF;
+
+local SM64_GAMMA = 0x9e37_79b9_7f4a_7c15;
+
+local SM64_MUL1 = 0xbf58_476d_1ce4_e5b9;
+
+local SM64_MUL2 = 0x94d0_49bb_1331_11eb;
+
+local SM64_SH1 = 30;
+
+local SM64_SH2 = 27;
+
+local SM64_SH3 = 31;
+
+local F64_TOP53_SHIFT = 11;
+
+local F64_TOP53_SCALE = 9007199254740992.0;
+
 /// Explicit deterministic PRNG state (SplitMix64, zero global mutable state).
 struct SamplerRng { state: int }
 
 /// Advances SplitMix64 state [rng] and returns `(next_u64, next_rng)`.
 rng_next_u64(rng: SamplerRng) -> (int, SamplerRng) {
-  mask = 0xFFFF_FFFF_FFFF_FFFF;
-  s1 = bitAnd(rng.state + 0x9e37_79b9_7f4a_7c15, mask);
-  z1 = bitAnd(bitXor(s1, shr(s1, 30)) * 0xbf58_476d_1ce4_e5b9, mask);
-  z2 = bitAnd(bitXor(z1, shr(z1, 27)) * 0x94d0_49bb_1331_11eb, mask);
-  out = bitAnd(bitXor(z2, shr(z2, 31)), mask);
+  s1 = bitAnd(rng.state + SM64_GAMMA, SM64_MASK);
+  z1 = bitAnd(bitXor(s1, shr(s1, SM64_SH1)) * SM64_MUL1, SM64_MASK);
+  z2 = bitAnd(bitXor(z1, shr(z1, SM64_SH2)) * SM64_MUL2, SM64_MASK);
+  out = bitAnd(bitXor(z2, shr(z2, SM64_SH3)), SM64_MASK);
   (out, SamplerRng(state: s1))
 }
 
 /// Draws a deterministic uniform float in `[0.0, 1.0)` from [rng] using the top 53 bits of SplitMix64.
 rng_next_f64(rng: SamplerRng) -> (f64, SamplerRng) {
   (u, nxt) = rng_next_u64(rng);
-  top53 = shr(u, 11);
-  (f64(top53) / 9007199254740992.0, nxt)
+  top53 = shr(u, F64_TOP53_SHIFT);
+  (f64(top53) / F64_TOP53_SCALE, nxt)
 }
 
 // --- 2. Deterministic Argmax (Greedy) Sampler ---
@@ -106,7 +124,9 @@ local sort_indices_desc(probs: [f64]) -> [int] {
 /// keyed [rng]. Falls back to [sample_greedy] when `temp <= 0.0`.
 sample_top_p(logits: [f64], temp: f64, top_p: f64, rng: SamplerRng) -> (int, SamplerRng) {
   n = logits.len;
-  if n == 0 { (0, rng) } else if !(temp > 0.0) || !is_finite_f64(temp) { (sample_greedy(logits), rng) } else {
+  if n == 0 { (0, rng) } else if !(temp > 0.0) || !is_finite_f64(temp) || !is_finite_f64(1.0 / temp) {
+    (sample_greedy(logits), rng)
+  } else {
     inv_t = 1.0 / temp;
     scaled = loop i {
       initial .out: [f64] = [];
@@ -123,21 +143,23 @@ sample_top_p(logits: [f64], temp: f64, top_p: f64, rng: SamplerRng) -> (int, Sam
       cum' = cum + get_f64(probs, get_int(order, i, 0), 0.0);
       cnt' = cnt + 1;
     };
-    (u, next_rng) = rng_next_f64(rng);
-    target = u * cut.cum;
-    chosen = loop i {
-      initial .cum = 0.0;
-      initial .tok = get_int(order, 0, 0);
-      initial .done = false;
-      while i < cut.cnt && !done;
-      idx = get_int(order, i, 0);
-      c2 = cum + get_f64(probs, idx, 0.0);
-      cum' = c2;
-      if c2 >= target || i + 1 == cut.cnt {
-        tok' = idx;
-        done' = true;
-      };
-    }.tok;
-    (chosen, next_rng)
+    if !(cut.cum > 0.0) || !is_finite_f64(cut.cum) { (sample_greedy(logits), rng) } else {
+      (u, next_rng) = rng_next_f64(rng);
+      target = u * cut.cum;
+      chosen = loop i {
+        initial .cum = 0.0;
+        initial .tok = get_int(order, 0, 0);
+        initial .done = false;
+        while i < cut.cnt && !done;
+        idx = get_int(order, i, 0);
+        c2 = cum + get_f64(probs, idx, 0.0);
+        cum' = c2;
+        if c2 >= target || i + 1 == cut.cnt {
+          tok' = idx;
+          done' = true;
+        };
+      }.tok;
+      (chosen, next_rng)
+    }
   }
 }
