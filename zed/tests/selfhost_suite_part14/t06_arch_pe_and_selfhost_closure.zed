@@ -12,24 +12,36 @@ invalid_spec() -> TargetSpec = TargetSpec(
   supports_threads: false,
 );
 
+local WIN64_SHADOW_BYTES = 32;
+
+local ARCH_TRIPLE_IDS = {
+  "x86_64-unknown-linux-gnu" -> 1,
+  "aarch64-unknown-linux-gnu" -> 2,
+  "x86_64-apple-darwin" -> 3,
+  "aarch64-apple-darwin" -> 4,
+  "x86_64-pc-windows-msvc" -> 5,
+  "aarch64-pc-windows-msvc" -> 6,
+  "wasm32-wasip1" -> 7,
+};
+
 /// Resolve canonical 7-target release triple into its target spec (`#unknownTarget` on invalid).
-parse_arch_triple(triple: Utf8String) -> TargetSpec | #unknownTarget {
-  if triple == "x86_64-unknown-linux-gnu" {
-    TargetSpec(id: 1, is_wasi: false, darwin_prefix: false, win64_shadow: 0, supports_threads: true)
-  } else if triple == "aarch64-unknown-linux-gnu" {
-    TargetSpec(id: 2, is_wasi: false, darwin_prefix: false, win64_shadow: 0, supports_threads: true)
-  } else if triple == "x86_64-apple-darwin" {
-    TargetSpec(id: 3, is_wasi: false, darwin_prefix: true, win64_shadow: 0, supports_threads: true)
-  } else if triple == "aarch64-apple-darwin" {
-    TargetSpec(id: 4, is_wasi: false, darwin_prefix: true, win64_shadow: 0, supports_threads: true)
-  } else if triple == "x86_64-pc-windows-msvc" {
-    TargetSpec(id: 5, is_wasi: false, darwin_prefix: false, win64_shadow: 32, supports_threads: true)
-  } else if triple == "aarch64-pc-windows-msvc" {
-    TargetSpec(id: 6, is_wasi: false, darwin_prefix: false, win64_shadow: 0, supports_threads: true)
-  } else if triple == "wasm32-wasip1" {
-    TargetSpec(id: 7, is_wasi: true, darwin_prefix: false, win64_shadow: 0, supports_threads: false)
-  } else { #unknownTarget }
-}
+parse_arch_triple(triple: Utf8String) -> TargetSpec | #unknownTarget = match ARCH_TRIPLE_IDS[triple]
+  else #notFound -> 0 {
+  1 -> TargetSpec(id: 1, is_wasi: false, darwin_prefix: false, win64_shadow: 0, supports_threads: true),
+  2 -> TargetSpec(id: 2, is_wasi: false, darwin_prefix: false, win64_shadow: 0, supports_threads: true),
+  3 -> TargetSpec(id: 3, is_wasi: false, darwin_prefix: true, win64_shadow: 0, supports_threads: true),
+  4 -> TargetSpec(id: 4, is_wasi: false, darwin_prefix: true, win64_shadow: 0, supports_threads: true),
+  5 -> TargetSpec(
+    id: 5,
+    is_wasi: false,
+    darwin_prefix: false,
+    win64_shadow: WIN64_SHADOW_BYTES,
+    supports_threads: true,
+  ),
+  6 -> TargetSpec(id: 6, is_wasi: false, darwin_prefix: false, win64_shadow: 0, supports_threads: true),
+  7 -> TargetSpec(id: 7, is_wasi: true, darwin_prefix: false, win64_shadow: 0, supports_threads: false),
+  _ -> #unknownTarget,
+};
 
 /// PE runtime subsystem specialization: returns `(emit_threads, emit_scheduler, emit_futex)`. `#noThreads` or
 /// WASI MUST strip all thread/scheduler/futex runtime subsystems.

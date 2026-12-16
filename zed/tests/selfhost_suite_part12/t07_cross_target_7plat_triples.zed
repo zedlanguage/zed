@@ -20,23 +20,34 @@ OBJ_WASM32 = 4;
 /// Deterministic error code for unknown target triples (`E_CLI_UNKNOWN_TARGET = 4001`).
 ERR_UNKNOWN_TARGET = 4001;
 
+local TRIPLE_IDS = {
+  "x86_64-linux" -> 1,
+  "x86_64-unknown-linux-gnu" -> 1,
+  "aarch64-linux" -> 2,
+  "aarch64-unknown-linux-gnu" -> 2,
+  "x86_64-macos" -> 3,
+  "x86_64-apple-darwin" -> 3,
+  "aarch64-macos" -> 4,
+  "aarch64-apple-darwin" -> 4,
+  "x86_64-windows" -> 5,
+  "x86_64-pc-windows-msvc" -> 5,
+  "aarch64-windows" -> 6,
+  "aarch64-pc-windows-msvc" -> 6,
+  "wasm32-wasi" -> 7,
+  "wasm32-wasip1" -> 7,
+};
+
 /// Resolves a canonical platform triple string to its [TargetSpec] (or `diag_code = 4001`).
-resolve_triple(triple: Utf8String) -> TargetSpec = if triple == "x86_64-linux"
-  || triple == "x86_64-unknown-linux-gnu" {
-  TargetSpec(id: 1, ptr_bits: 64, obj_fmt: OBJ_ELF64, linker_kind: 1, diag_code: 0)
-} else if triple == "aarch64-linux" || triple == "aarch64-unknown-linux-gnu" {
-  TargetSpec(id: 2, ptr_bits: 64, obj_fmt: OBJ_ELF64, linker_kind: 1, diag_code: 0)
-} else if triple == "x86_64-macos" || triple == "x86_64-apple-darwin" {
-  TargetSpec(id: 3, ptr_bits: 64, obj_fmt: OBJ_MACHO64, linker_kind: 2, diag_code: 0)
-} else if triple == "aarch64-macos" || triple == "aarch64-apple-darwin" {
-  TargetSpec(id: 4, ptr_bits: 64, obj_fmt: OBJ_MACHO64, linker_kind: 2, diag_code: 0)
-} else if triple == "x86_64-windows" || triple == "x86_64-pc-windows-msvc" {
-  TargetSpec(id: 5, ptr_bits: 64, obj_fmt: OBJ_PE64, linker_kind: 3, diag_code: 0)
-} else if triple == "aarch64-windows" || triple == "aarch64-pc-windows-msvc" {
-  TargetSpec(id: 6, ptr_bits: 64, obj_fmt: OBJ_PE64, linker_kind: 3, diag_code: 0)
-} else if triple == "wasm32-wasi" || triple == "wasm32-wasip1" {
-  TargetSpec(id: 7, ptr_bits: 32, obj_fmt: OBJ_WASM32, linker_kind: 4, diag_code: 0)
-} else { TargetSpec(id: 0, ptr_bits: 0, obj_fmt: 0, linker_kind: 0, diag_code: ERR_UNKNOWN_TARGET) };
+resolve_triple(triple: Utf8String) -> TargetSpec = match TRIPLE_IDS[triple] else #notFound -> 0 {
+  1 -> TargetSpec(id: 1, ptr_bits: 64, obj_fmt: OBJ_ELF64, linker_kind: 1, diag_code: 0),
+  2 -> TargetSpec(id: 2, ptr_bits: 64, obj_fmt: OBJ_ELF64, linker_kind: 1, diag_code: 0),
+  3 -> TargetSpec(id: 3, ptr_bits: 64, obj_fmt: OBJ_MACHO64, linker_kind: 2, diag_code: 0),
+  4 -> TargetSpec(id: 4, ptr_bits: 64, obj_fmt: OBJ_MACHO64, linker_kind: 2, diag_code: 0),
+  5 -> TargetSpec(id: 5, ptr_bits: 64, obj_fmt: OBJ_PE64, linker_kind: 3, diag_code: 0),
+  6 -> TargetSpec(id: 6, ptr_bits: 64, obj_fmt: OBJ_PE64, linker_kind: 3, diag_code: 0),
+  7 -> TargetSpec(id: 7, ptr_bits: 32, obj_fmt: OBJ_WASM32, linker_kind: 4, diag_code: 0),
+  _ -> TargetSpec(id: 0, ptr_bits: 0, obj_fmt: 0, linker_kind: 0, diag_code: ERR_UNKNOWN_TARGET),
+};
 
 /// Returns `true` when [triple] resolves cleanly to target id [want_id] and pointer width [want_bits].
 check_triple(triple: Utf8String, want_id: int, want_bits: int) -> bool {

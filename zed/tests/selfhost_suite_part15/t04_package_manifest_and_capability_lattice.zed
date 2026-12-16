@@ -4,12 +4,10 @@
 
 struct ManifestSpec { pkg_name: Utf8String, major: int, minor: int, caps_mask: int }
 
+local CAP_BITS = { "Fs" -> 1, "Net" -> 2, "Clock" -> 4, "Env" -> 8, "Process" -> 16 };
+
 /// Bitmask encoding for standard `PortCaps`: FS=1, Net=2, Clock=4, Env=8, Process=16.
-cap_name_to_bit(name: Utf8String) -> int | #unknownCap {
-  if name == "Fs" { 1 } else if name == "Net" { 2 } else if name == "Clock" { 4 } else if name == "Env" {
-    8
-  } else if name == "Process" { 16 } else { #unknownCap }
-}
+cap_name_to_bit(name: Utf8String) -> int | #unknownCap = CAP_BITS[name] else #notFound -> #unknownCap;
 
 /// Capability lattice partial order: `a <= b` iff every bit in `a` is permitted in `b`.
 cap_subset(a: int, b: int) -> bool = bitAnd(a, b) == a;

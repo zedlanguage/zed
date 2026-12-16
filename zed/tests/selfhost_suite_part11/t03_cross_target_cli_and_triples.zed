@@ -10,26 +10,89 @@ struct ResolvedTarget {
   exe_ext: Utf8String,
 }
 
+local OBJ_ELF = 1;
+
+local OBJ_MACHO = 2;
+
+local OBJ_PE_COFF = 3;
+
+local OBJ_WASM = 4;
+
+local ASCII_DASH = 45;
+
+local TARGET_TRIPLE_IDS = {
+  "x86_64-linux" -> 1,
+  "x86_64-unknown-linux-gnu" -> 1,
+  "aarch64-linux" -> 2,
+  "aarch64-unknown-linux-gnu" -> 2,
+  "x86_64-macos" -> 3,
+  "x86_64-apple-darwin" -> 3,
+  "aarch64-macos" -> 4,
+  "aarch64-apple-darwin" -> 4,
+  "x86_64-windows" -> 5,
+  "x86_64-pc-windows-msvc" -> 5,
+  "aarch64-windows" -> 6,
+  "aarch64-pc-windows-msvc" -> 6,
+  "wasm32-wasi" -> 7,
+  "wasm32-wasip1" -> 7,
+};
+
 /// Resolves any canonical target triple or shorthand alias to one of the 7 supported targets.
 ///
 /// Object format tags: `1 = ELF`, `2 = Mach-O`, `3 = PE/COFF`, `4 = Wasm`.
-resolve_target_triple(raw: Utf8String) -> ResolvedTarget | #unknownTarget {
-  if raw == "x86_64-linux" || raw == "x86_64-unknown-linux-gnu" {
-    ResolvedTarget(target_id: "x86_64-linux", arch_bits: 64, obj_fmt: 1, is_wasi: false, exe_ext: "")
-  } else if raw == "aarch64-linux" || raw == "aarch64-unknown-linux-gnu" {
-    ResolvedTarget(target_id: "aarch64-linux", arch_bits: 64, obj_fmt: 1, is_wasi: false, exe_ext: "")
-  } else if raw == "x86_64-macos" || raw == "x86_64-apple-darwin" {
-    ResolvedTarget(target_id: "x86_64-macos", arch_bits: 64, obj_fmt: 2, is_wasi: false, exe_ext: "")
-  } else if raw == "aarch64-macos" || raw == "aarch64-apple-darwin" {
-    ResolvedTarget(target_id: "aarch64-macos", arch_bits: 64, obj_fmt: 2, is_wasi: false, exe_ext: "")
-  } else if raw == "x86_64-windows" || raw == "x86_64-pc-windows-msvc" {
-    ResolvedTarget(target_id: "x86_64-windows", arch_bits: 64, obj_fmt: 3, is_wasi: false, exe_ext: ".exe")
-  } else if raw == "aarch64-windows" || raw == "aarch64-pc-windows-msvc" {
-    ResolvedTarget(target_id: "aarch64-windows", arch_bits: 64, obj_fmt: 3, is_wasi: false, exe_ext: ".exe")
-  } else if raw == "wasm32-wasi" || raw == "wasm32-wasip1" {
-    ResolvedTarget(target_id: "wasm32-wasi", arch_bits: 32, obj_fmt: 4, is_wasi: true, exe_ext: ".wasm")
-  } else { #unknownTarget }
-}
+resolve_target_triple(raw: Utf8String) -> ResolvedTarget | #unknownTarget = match TARGET_TRIPLE_IDS[raw]
+  else #notFound -> 0 {
+  1 -> ResolvedTarget(
+    target_id: "x86_64-linux",
+    arch_bits: 64,
+    obj_fmt: OBJ_ELF,
+    is_wasi: false,
+    exe_ext: "",
+  ),
+  2 -> ResolvedTarget(
+    target_id: "aarch64-linux",
+    arch_bits: 64,
+    obj_fmt: OBJ_ELF,
+    is_wasi: false,
+    exe_ext: "",
+  ),
+  3 -> ResolvedTarget(
+    target_id: "x86_64-macos",
+    arch_bits: 64,
+    obj_fmt: OBJ_MACHO,
+    is_wasi: false,
+    exe_ext: "",
+  ),
+  4 -> ResolvedTarget(
+    target_id: "aarch64-macos",
+    arch_bits: 64,
+    obj_fmt: OBJ_MACHO,
+    is_wasi: false,
+    exe_ext: "",
+  ),
+  5 -> ResolvedTarget(
+    target_id: "x86_64-windows",
+    arch_bits: 64,
+    obj_fmt: OBJ_PE_COFF,
+    is_wasi: false,
+    exe_ext: ".exe",
+  ),
+  6 -> ResolvedTarget(
+    target_id: "aarch64-windows",
+    arch_bits: 64,
+    obj_fmt: OBJ_PE_COFF,
+    is_wasi: false,
+    exe_ext: ".exe",
+  ),
+  7 -> ResolvedTarget(
+    target_id: "wasm32-wasi",
+    arch_bits: 32,
+    obj_fmt: OBJ_WASM,
+    is_wasi: true,
+    exe_ext: ".wasm",
+  ),
+  _ -> #unknownTarget,
+};
 
 /// Returns the object format code (`1..=4`) or `-1` on unknown target.
 target_obj_fmt(raw: Utf8String) -> int = match resolve_target_triple(raw) {
@@ -114,7 +177,7 @@ parse_cli_args(argv: [Utf8String]) -> CliParseState {
             rt -> st with { target = rt.target_id, wasi = st.wasi || rt.is_wasi },
           };
         }
-      } else if tok.byte_len > 0 && (tok.byte_at(0) else #outOfBounds -> 0) == 45 {
+      } else if tok.byte_len > 0 && (tok.byte_at(0) else #outOfBounds -> 0) == ASCII_DASH {
         idx' = idx + 1;
         st' = st with { err_code = 2 };
       } else {

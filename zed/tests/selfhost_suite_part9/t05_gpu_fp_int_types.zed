@@ -23,46 +23,36 @@ struct FpFormat {
   has_neg_zero: bool,
 }
 
+/// Constructs an [FpFormat] record from compact positional arguments.
+local mk_fp(
+  id: int,
+  total_bits: int,
+  exp_bits: int,
+  mant_bits: int,
+  bias: int,
+  has_inf: bool,
+  has_neg_zero: bool,
+) -> FpFormat = FpFormat(id:, total_bits:, exp_bits:, mant_bits:, bias:, has_inf:, has_neg_zero:);
+
 /// Returns the [FpFormat] metadata for all 15 supported floating-point formats (`0..=14`).
-fp_format(id: int) -> FpFormat | #unknownFpFormat = if id == 0 {
-  FpFormat(id: 0, total_bits: 4, exp_bits: 2, mant_bits: 1, bias: 1, has_inf: false, has_neg_zero: true)
-} else if id == 1 {
-  FpFormat(id: 1, total_bits: 6, exp_bits: 2, mant_bits: 3, bias: 1, has_inf: false, has_neg_zero: true)
-} else if id == 2 {
-  FpFormat(id: 2, total_bits: 6, exp_bits: 3, mant_bits: 2, bias: 3, has_inf: false, has_neg_zero: true)
-} else if id == 3 {
-  FpFormat(id: 3, total_bits: 8, exp_bits: 4, mant_bits: 3, bias: 7, has_inf: false, has_neg_zero: true)
-} else if id == 4 {
-  FpFormat(id: 4, total_bits: 8, exp_bits: 4, mant_bits: 3, bias: 8, has_inf: false, has_neg_zero: false)
-} else if id == 5 {
-  FpFormat(id: 5, total_bits: 8, exp_bits: 5, mant_bits: 2, bias: 15, has_inf: true, has_neg_zero: true)
-} else if id == 6 {
-  FpFormat(id: 6, total_bits: 8, exp_bits: 5, mant_bits: 2, bias: 16, has_inf: false, has_neg_zero: false)
-} else if id == 7 {
-  FpFormat(id: 7, total_bits: 8, exp_bits: 8, mant_bits: 0, bias: 127, has_inf: false, has_neg_zero: false)
-} else if id == 8 {
-  FpFormat(id: 8, total_bits: 16, exp_bits: 5, mant_bits: 10, bias: 15, has_inf: true, has_neg_zero: true)
-} else if id == 9 {
-  FpFormat(id: 9, total_bits: 16, exp_bits: 8, mant_bits: 7, bias: 127, has_inf: true, has_neg_zero: true)
-} else if id == 10 {
-  FpFormat(id: 10, total_bits: 19, exp_bits: 8, mant_bits: 10, bias: 127, has_inf: true, has_neg_zero: true)
-} else if id == 11 {
-  FpFormat(id: 11, total_bits: 24, exp_bits: 7, mant_bits: 16, bias: 63, has_inf: true, has_neg_zero: true)
-} else if id == 12 {
-  FpFormat(id: 12, total_bits: 32, exp_bits: 8, mant_bits: 23, bias: 127, has_inf: true, has_neg_zero: true)
-} else if id == 13 {
-  FpFormat(id: 13, total_bits: 64, exp_bits: 11, mant_bits: 52, bias: 1023, has_inf: true, has_neg_zero: true)
-} else if id == 14 {
-  FpFormat(
-    id: 14,
-    total_bits: 128,
-    exp_bits: 15,
-    mant_bits: 112,
-    bias: 16383,
-    has_inf: true,
-    has_neg_zero: true,
-  )
-} else { #unknownFpFormat };
+fp_format(id: int) -> FpFormat | #unknownFpFormat = match id {
+  0 -> mk_fp(0, 4, 2, 1, 1, false, true),
+  1 -> mk_fp(1, 6, 2, 3, 1, false, true),
+  2 -> mk_fp(2, 6, 3, 2, 3, false, true),
+  3 -> mk_fp(3, 8, 4, 3, 7, false, true),
+  4 -> mk_fp(4, 8, 4, 3, 8, false, false),
+  5 -> mk_fp(5, 8, 5, 2, 15, true, true),
+  6 -> mk_fp(6, 8, 5, 2, 16, false, false),
+  7 -> mk_fp(7, 8, 8, 0, 127, false, false),
+  8 -> mk_fp(8, 16, 5, 10, 15, true, true),
+  9 -> mk_fp(9, 16, 8, 7, 127, true, true),
+  10 -> mk_fp(10, 19, 8, 10, 127, true, true),
+  11 -> mk_fp(11, 24, 7, 16, 63, true, true),
+  12 -> mk_fp(12, 32, 8, 23, 127, true, true),
+  13 -> mk_fp(13, 64, 11, 52, 1023, true, true),
+  14 -> mk_fp(14, 128, 15, 112, 16383, true, true),
+  _ -> #unknownFpFormat,
+};
 
 /// Computes exact `2^exp` as `f64` for small integer exponents `-30..=30`.
 local pow2_f64(exp: int) -> f64 = if exp >= 0 {

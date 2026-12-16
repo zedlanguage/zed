@@ -111,17 +111,27 @@ local mk_abi(
   has_threads:,
 );
 
+local PAGE_4K = 4096;
+
+local PAGE_16K = 16384;
+
+local PAGE_64K = 65536;
+
+local RED_ZONE_128 = 128;
+
+local WIN64_SHADOW_32 = 32;
+
 /// Returns the canonical [TargetAbi] descriptor for target [id], or `#unknownTarget`.
 target_abi(id: int) -> TargetAbi | #unknownTarget = if id == TGT_LINUX_X64 {
-  mk_abi(id, 8, 128, 0, FMT_ELF64, ABI_SYSV_X64, 4096, true)
-} else if id == TGT_LINUX_ARM64 { mk_abi(id, 8, 0, 0, FMT_ELF64, ABI_AAPCS64, 4096, true) } else if id
-  == TGT_MACOS_X64 { mk_abi(id, 8, 128, 0, FMT_MACHO64, ABI_SYSV_X64, 4096, true) } else if id
-  == TGT_MACOS_ARM64 { mk_abi(id, 8, 128, 0, FMT_MACHO64, ABI_DARWIN_ARM64, 16384, true) } else if id
-  == TGT_WIN_X64 { mk_abi(id, 8, 0, 32, FMT_PE32P, ABI_WIN64_X64, 4096, true) } else if id == TGT_WIN_ARM64 {
-  mk_abi(id, 8, 0, 0, FMT_PE32P, ABI_WIN64_ARM64, 4096, true)
-} else if id == TGT_WASM32_WASI { mk_abi(id, 4, 0, 0, FMT_WASM32, ABI_WASM_C, 65536, false) } else {
-  #unknownTarget
-};
+  mk_abi(id, 8, RED_ZONE_128, 0, FMT_ELF64, ABI_SYSV_X64, PAGE_4K, true)
+} else if id == TGT_LINUX_ARM64 { mk_abi(id, 8, 0, 0, FMT_ELF64, ABI_AAPCS64, PAGE_4K, true) } else if id
+  == TGT_MACOS_X64 { mk_abi(id, 8, RED_ZONE_128, 0, FMT_MACHO64, ABI_SYSV_X64, PAGE_4K, true) } else if id
+  == TGT_MACOS_ARM64 {
+  mk_abi(id, 8, RED_ZONE_128, 0, FMT_MACHO64, ABI_DARWIN_ARM64, PAGE_16K, true)
+} else if id == TGT_WIN_X64 {
+  mk_abi(id, 8, 0, WIN64_SHADOW_32, FMT_PE32P, ABI_WIN64_X64, PAGE_4K, true)
+} else if id == TGT_WIN_ARM64 { mk_abi(id, 8, 0, 0, FMT_PE32P, ABI_WIN64_ARM64, PAGE_4K, true) } else if id
+  == TGT_WASM32_WASI { mk_abi(id, 4, 0, 0, FMT_WASM32, ABI_WASM_C, PAGE_64K, false) } else { #unknownTarget };
 
 /// Path segment confinement check (`>0` segment, `-1` `..`, `-2` symlink hop, `-3` `/`, `-4` NUL).
 confine_path_tokens(tokens: [int], max_symlink_hops: int) -> int | #pathEscape | #invalidPath {

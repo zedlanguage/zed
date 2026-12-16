@@ -25,9 +25,11 @@ struct NativeAbiProfile {
 /// Safe array lookup returning [def] on out-of-bounds access.
 local gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
+local CHKSTK_PAGE_BYTES = 4096;
+
 /// Returns the [NativeAbiProfile] for ABI [id] (`0..=4`) or `#unknownAbi`.
-native_abi_profile(id: int) -> NativeAbiProfile | #unknownAbi = if id == 0 {
-  NativeAbiProfile(
+native_abi_profile(id: int) -> NativeAbiProfile | #unknownAbi = match id {
+  0 -> NativeAbiProfile(
     id: 0,
     int_arg_regs: 6,
     flt_arg_regs: 8,
@@ -35,9 +37,8 @@ native_abi_profile(id: int) -> NativeAbiProfile | #unknownAbi = if id == 0 {
     home_space: 0,
     red_zone: 128,
     needs_chkstk: false,
-  )
-} else if id == 1 {
-  NativeAbiProfile(
+  ),
+  1 -> NativeAbiProfile(
     id: 1,
     int_arg_regs: 4,
     flt_arg_regs: 4,
@@ -45,9 +46,8 @@ native_abi_profile(id: int) -> NativeAbiProfile | #unknownAbi = if id == 0 {
     home_space: 32,
     red_zone: 0,
     needs_chkstk: true,
-  )
-} else if id == 2 {
-  NativeAbiProfile(
+  ),
+  2 -> NativeAbiProfile(
     id: 2,
     int_arg_regs: 8,
     flt_arg_regs: 8,
@@ -55,9 +55,8 @@ native_abi_profile(id: int) -> NativeAbiProfile | #unknownAbi = if id == 0 {
     home_space: 0,
     red_zone: 0,
     needs_chkstk: false,
-  )
-} else if id == 3 {
-  NativeAbiProfile(
+  ),
+  3 -> NativeAbiProfile(
     id: 3,
     int_arg_regs: 8,
     flt_arg_regs: 8,
@@ -65,9 +64,8 @@ native_abi_profile(id: int) -> NativeAbiProfile | #unknownAbi = if id == 0 {
     home_space: 0,
     red_zone: 128,
     needs_chkstk: false,
-  )
-} else if id == 4 {
-  NativeAbiProfile(
+  ),
+  4 -> NativeAbiProfile(
     id: 4,
     int_arg_regs: 8,
     flt_arg_regs: 8,
@@ -75,14 +73,15 @@ native_abi_profile(id: int) -> NativeAbiProfile | #unknownAbi = if id == 0 {
     home_space: 0,
     red_zone: 0,
     needs_chkstk: true,
-  )
-} else { #unknownAbi };
+  ),
+  _ -> #unknownAbi,
+};
 
 /// Computes 16-byte-aligned stack frame size and returns number of 4096-byte `__chkstk` probes.
 frame_chkstk_probes(abi: NativeAbiProfile, locals_bytes: int, spill_slots: int) -> int {
   raw = locals_bytes + spill_slots * 8 + abi.home_space;
   aligned = bitAnd(raw + 15, 0 - 16);
-  if abi.needs_chkstk && aligned >= 4096 { aligned div 4096 } else { 0 }
+  if abi.needs_chkstk && aligned >= CHKSTK_PAGE_BYTES { aligned div CHKSTK_PAGE_BYTES } else { 0 }
 }
 
 /// Returns `true` iff two live intervals `[s0, e0)` and `[s1, e1)` interfere.

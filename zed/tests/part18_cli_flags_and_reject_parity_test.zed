@@ -61,35 +61,43 @@ local has_substr(s: Utf8String, needle: Utf8String) -> bool {
   }
 }
 
+local CANON_TARGETS = {
+  "x86_64-unknown-linux-gnu" -> "x86_64-unknown-linux-gnu",
+  "x86_64-linux" -> "x86_64-unknown-linux-gnu",
+  "linux-x86_64" -> "x86_64-unknown-linux-gnu",
+  "linux-x64" -> "x86_64-unknown-linux-gnu",
+  "cpu" -> "x86_64-unknown-linux-gnu",
+  "x86_64-unknown-linux-musl" -> "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-gnu" -> "aarch64-unknown-linux-gnu",
+  "aarch64-linux" -> "aarch64-unknown-linux-gnu",
+  "linux-aarch64" -> "aarch64-unknown-linux-gnu",
+  "linux-arm64" -> "aarch64-unknown-linux-gnu",
+  "aarch64-unknown-linux-musl" -> "aarch64-unknown-linux-musl",
+  "x86_64-apple-darwin" -> "x86_64-apple-darwin",
+  "x86_64-macos" -> "x86_64-apple-darwin",
+  "macos-x86_64" -> "x86_64-apple-darwin",
+  "macos-x64" -> "x86_64-apple-darwin",
+  "aarch64-apple-darwin" -> "aarch64-apple-darwin",
+  "aarch64-macos" -> "aarch64-apple-darwin",
+  "macos-aarch64" -> "aarch64-apple-darwin",
+  "macos-arm64" -> "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc" -> "x86_64-pc-windows-msvc",
+  "x86_64-windows" -> "x86_64-pc-windows-msvc",
+  "windows-x86_64" -> "x86_64-pc-windows-msvc",
+  "windows-x64" -> "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc" -> "aarch64-pc-windows-msvc",
+  "aarch64-windows" -> "aarch64-pc-windows-msvc",
+  "windows-aarch64" -> "aarch64-pc-windows-msvc",
+  "windows-arm64" -> "aarch64-pc-windows-msvc",
+  "wasm32-unknown-unknown" -> "wasm32-unknown-unknown",
+  "wasm32-wasi" -> "wasm32-unknown-unknown",
+  "wasm32-wasip1" -> "wasm32-unknown-unknown",
+  "wasi" -> "wasm32-unknown-unknown",
+  "wasm" -> "wasm32-unknown-unknown",
+};
+
 /// Canonicalizes a target triple or short alias into its canonical triple, or `""` if unsupported.
-local canon_target(raw: Utf8String) -> Utf8String = if raw == "x86_64-unknown-linux-gnu"
-  || raw == "x86_64-linux"
-  || raw == "linux-x86_64"
-  || raw == "linux-x64"
-  || raw == "cpu" { "x86_64-unknown-linux-gnu" } else if raw == "x86_64-unknown-linux-musl" {
-  "x86_64-unknown-linux-musl"
-} else if raw == "aarch64-unknown-linux-gnu"
-  || raw == "aarch64-linux"
-  || raw == "linux-aarch64"
-  || raw == "linux-arm64" { "aarch64-unknown-linux-gnu" } else if raw == "aarch64-unknown-linux-musl" {
-  "aarch64-unknown-linux-musl"
-} else if raw == "x86_64-apple-darwin"
-  || raw == "x86_64-macos"
-  || raw == "macos-x86_64"
-  || raw == "macos-x64" { "x86_64-apple-darwin" } else if raw == "aarch64-apple-darwin"
-  || raw == "aarch64-macos"
-  || raw == "macos-aarch64"
-  || raw == "macos-arm64" { "aarch64-apple-darwin" } else if raw == "x86_64-pc-windows-msvc"
-  || raw == "x86_64-windows"
-  || raw == "windows-x86_64"
-  || raw == "windows-x64" { "x86_64-pc-windows-msvc" } else if raw == "aarch64-pc-windows-msvc"
-  || raw == "aarch64-windows"
-  || raw == "windows-aarch64"
-  || raw == "windows-arm64" { "aarch64-pc-windows-msvc" } else if raw == "wasm32-unknown-unknown"
-  || raw == "wasm32-wasi"
-  || raw == "wasm32-wasip1"
-  || raw == "wasi"
-  || raw == "wasm" { "wasm32-unknown-unknown" } else { "" };
+local canon_target(raw: Utf8String) -> Utf8String = CANON_TARGETS[raw] else #notFound -> "";
 
 /// Validates optimization tier string.
 local valid_opt(tier: Utf8String) -> bool = tier == "fast" || tier == "speed" || tier == "release";
