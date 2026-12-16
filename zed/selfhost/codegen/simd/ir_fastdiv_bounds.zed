@@ -118,6 +118,9 @@ local emit_fastdiv_step(
   }
 }
 
+/// Sign-bit shift (`63`) for `i64` unsigned-bias XOR constant.
+local I64_SIGN_SHIFT = 63;
+
 /// Builds a division-free loop-invariant hoisted Euclidean `FastDivLoop` IR function.
 ///
 /// Emits ZERO `sdiv`/`udiv`/`srem`/`urem` instructions (strictly `umulhi`, shifts, adds, subs).
@@ -142,7 +145,7 @@ build_fastdiv_loop_ir(sym: Utf8String, params: FastDivParams) -> IrFunc {
   (f6, div_r) = ir_iconst(f5, #i64, params.divisor);
   (f6a, q0_r) = ir_iconst(f6, #i64, params.bias_quot);
   (f6b, r0_r) = ir_iconst(f6a, #i64, params.bias_rem);
-  (f6c, sign_r) = ir_iconst(f6b, #i64, shl(1, 63));
+  (f6c, sign_r) = ir_iconst(f6b, #i64, shl(1, I64_SIGN_SHIFT));
   (f7, hdr) = ir_create_block(f6c);
   (f8, iv) = ir_append_block_param(f7, hdr, #i64);
   (f9, body) = ir_create_block(f8);

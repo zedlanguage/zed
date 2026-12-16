@@ -36,6 +36,12 @@ import zir.share_verify.{verify_share_plan};
 /// Strategy tag for parallel Blelloch `#prefixScan` (`(flags >> 2) & 3 == 2`).
 SCAN_STRAT_BLELLOCH_PAR = 2;
 
+/// Bit shift (`2`) and 2-bit mask (`3`) extracting the `#prefixScan` strategy field from `flags`.
+local SCAN_STRAT_SHIFT = 2;
+
+/// 2-bit mask (`3`) for the `#prefixScan` strategy field.
+local SCAN_STRAT_MASK = 3;
+
 /// Returns `true` when `#prefixScan` node [nid] requests the parallel Blelloch strategy.
 ///
 /// ## Params
@@ -52,7 +58,9 @@ local is_parallel_scan_node(zir: ZirModule, nid: NodeId) -> bool {
       match s3_vdef_at(zir, fvid).origin {
         #nodeOutput(cnid, _) -> match s3_node_at(zir, cnid).kind {
           #constVal(cid) -> match zir_const_val(zir, cid) {
-            #some(#int(flags)) -> bitAnd(shr(flags, 2), 3) == SCAN_STRAT_BLELLOCH_PAR,
+            #some(#int(flags)) -> {
+              bitAnd(shr(flags, SCAN_STRAT_SHIFT), SCAN_STRAT_MASK) == SCAN_STRAT_BLELLOCH_PAR
+            },
             _ -> false,
           },
           _ -> false,

@@ -34,6 +34,9 @@ declare_persist_store_symbols(m: IrModule) -> (IrModule, PersistStoreRtSymbols) 
   (m2, PersistStoreRtSymbols(store_op: id))
 }
 
+/// Bit shift (`32`) packing two `u32` builtin atom IDs into one `i64` C-ABI argument.
+local U32_PACK_SHIFT = 32;
+
 /// Lowers `PrimOp::StoreOp` into a C-ABI call to `zed_rt_persist_store_op`.
 emit_persist_store_op(
   f: IrFunc,
@@ -51,9 +54,9 @@ emit_persist_store_op(
   }.acc;
   f1, pl = pack_words_to_slot_ir(f, arg_vals);
   args_ptr, args_len = pl;
-  f2, p0 = ir_iconst(f1, #i64, bitOr(at.not_found, shl(at.collision, 32)));
-  f3, p1 = ir_iconst(f2, #i64, bitOr(at.io_error, shl(at.invalid, 32)));
-  f4, p2 = ir_iconst(f3, #i64, bitOr(at.none, shl(at.alloc_failed, 32)));
+  f2, p0 = ir_iconst(f1, #i64, bitOr(at.not_found, shl(at.collision, U32_PACK_SHIFT)));
+  f3, p1 = ir_iconst(f2, #i64, bitOr(at.io_error, shl(at.invalid, U32_PACK_SHIFT)));
+  f4, p2 = ir_iconst(f3, #i64, bitOr(at.none, shl(at.alloc_failed, U32_PACK_SHIFT)));
   f5, p3 = ir_iconst(f4, #i64, at.permission_denied);
   f6, r = ir_emit_inst(
     f5,

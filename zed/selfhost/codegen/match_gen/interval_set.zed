@@ -296,6 +296,12 @@ emit_test_interval_set_ssa(
   } else { (m1, f1, raw_hit) }
 }
 
+/// Log2 of bits per byte (`3`, i.e. `8` bits per byte) for bitset byte indexing.
+local BITSET_BYTE_SHIFT = 3;
+
+/// Bit-within-byte mask (`7`, i.e. `0x7`) for bitset indexing.
+local BITSET_BIT_MASK = 7;
+
 /// Zero-allocation tail-recursive `O(log K)` binary search over sorted disjoint [ivs].
 local eval_bsearch_tail(ivs: [ZirInterval], x: int, lo: int, hi: int) -> bool {
   if lo >= hi { false } else {
@@ -324,8 +330,8 @@ local eval_leaf_plan(plan: IntervalLoweringPlan, x: int) -> bool = match plan {
   #rodataBitset(base, span, bytes, _) -> {
     u = x - base;
     if u < 0 || u >= span { false } else {
-      b = bytes[shr(u, 3)] else #outOfBounds -> 0;
-      bitAnd(shr(b, bitAnd(u, 7)), 1) != 0
+      b = bytes[shr(u, BITSET_BYTE_SHIFT)] else #outOfBounds -> 0;
+      bitAnd(shr(b, bitAnd(u, BITSET_BIT_MASK)), 1) != 0
     }
   },
   #binarySearch(ivs, _) -> eval_bsearch_tail(ivs, x, 0, ivs.len),

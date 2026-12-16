@@ -79,16 +79,22 @@ encode_output_mode_and_reclaim(output_mode: int, policy: ExitReclaimPolicy) -> i
   #exitNoFreePure -> bitOr(output_mode, AOT_MODE_EXIT_NOFREE_FLAG),
 };
 
+/// C-ABI scalar port capability bitmask constants and ASCII upper bound.
+local PORT_CAP_BIT = { #stdin -> 1, #stdout -> 2, #stderr -> 4, #clock -> 8, #log -> 16, #pmu -> 32 };
+
+/// Maximum 7-bit ASCII byte value (`0x7F`).
+local ASCII_MAX = 127;
+
 /// Decodes scalar port capability bitmask (`stdin=1, stdout=2, stderr=4, clock=8, log=16, pmu=32`).
 scalar_port_caps(bits: int) -> PortCaps {
   base = port_caps_deny_all();
   base with {
-    stdin = bitAnd(bits, 1) != 0,
-    stdout = bitAnd(bits, 2) != 0,
-    stderr = bitAnd(bits, 4) != 0,
-    clock = bitAnd(bits, 8) != 0,
-    log = bitAnd(bits, 16) != 0,
-    pmu = bitAnd(bits, 32) != 0,
+    stdin = bitAnd(bits, PORT_CAP_BIT[#stdin]) != 0,
+    stdout = bitAnd(bits, PORT_CAP_BIT[#stdout]) != 0,
+    stderr = bitAnd(bits, PORT_CAP_BIT[#stderr]) != 0,
+    clock = bitAnd(bits, PORT_CAP_BIT[#clock]) != 0,
+    log = bitAnd(bits, PORT_CAP_BIT[#log]) != 0,
+    pmu = bitAnd(bits, PORT_CAP_BIT[#pmu]) != 0,
   }
 }
 
@@ -107,7 +113,7 @@ local next_grant_string(bytes: [int], pos: int) -> #none | #some((Utf8String, in
       initial .ok = true;
       while pos + i < nul && ok;
       b = bytes[pos + i] else #outOfBounds -> -1;
-      if b < 0 || b > 127 {
+      if b < 0 || b > ASCII_MAX {
         ok' = false;
       } else {
         s' = s ++ from_codepoint(b);

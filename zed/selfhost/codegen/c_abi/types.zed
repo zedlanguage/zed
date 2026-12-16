@@ -218,14 +218,20 @@ struct TypeLayout {
   hfa: #none | #some(HfaSummary),
 }
 
+/// Bit width (`128`) for 128-bit C ABI integer bounds.
+local INT128_BITS = 128;
+
+/// Sign-bit shift (`127`) for signed 128-bit C ABI integers.
+local INT128_SIGN_SHIFT = 127;
+
 /// Checks whether integer [value] fits in a [bits]-bit integer with [signed] sign semantics.
 check_int_fits_bits(value: int, bits: int, signed: bool) -> bool {
-  if bits >= 128 {
+  if bits >= INT128_BITS {
     if signed {
-      lo = 0 - shl(1, 127);
-      hi = shl(1, 127) - 1;
+      lo = 0 - shl(1, INT128_SIGN_SHIFT);
+      hi = shl(1, INT128_SIGN_SHIFT) - 1;
       value >= lo && value <= hi
-    } else { value >= 0 && value <= shl(1, 128) - 1 }
+    } else { value >= 0 && value <= shl(1, INT128_BITS) - 1 }
   } else if bits < 1 { false } else if signed {
     s = if bits - 1 < 0 then 0 else bits - 1;
     lo = 0 - shl(1, s);

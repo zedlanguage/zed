@@ -68,16 +68,19 @@ int_to_word_sim(h: SimHeap, value: Int) -> (SimHeap, Word) {
 /// Converts an exact `Rat` into a heap-allocated `Word`.
 rat_to_word_sim(h: SimHeap, value: Rat) -> (SimHeap, Word) = sim_alloc(h, #rat(value));
 
+/// Bit width (`64`) of each unsigned magnitude limb in big-integer encoding.
+local U64_LIMB_BITS = 64;
+
 /// Converts a non-negative integer into little-endian 64-bit unsigned magnitude limbs.
 local nonneg_to_u64_limbs(n: int) -> [int] {
   if n <= 0 { [] } else {
-    mask = shl(1, 64) - 1;
+    mask = shl(1, U64_LIMB_BITS) - 1;
     loop {
       initial rem = n;
       initial .out: [int] = [];
       while rem > 0;
       out' = out.push(bitAnd(rem, mask));
-      rem' = shr(rem, 64);
+      rem' = shr(rem, U64_LIMB_BITS);
     }.out
   }
 }
@@ -88,7 +91,7 @@ local u64_limbs_to_nonneg(limbs: [int]) -> int {
     initial .acc = 0;
     while i < limbs.len;
     v = limbs[i] else #outOfBounds -> 0;
-    acc' = acc + shl(v, i * 64);
+    acc' = acc + shl(v, i * U64_LIMB_BITS);
   }.acc
 }
 

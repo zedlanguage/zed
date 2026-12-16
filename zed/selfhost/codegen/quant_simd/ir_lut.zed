@@ -15,14 +15,24 @@ import codegen.s2_core.bits.{int_str, u8_wrap};
 
 import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk};
 
+/// 128-bit SIMD `swizzle` LUT table size (`16`), 2-bit masks, and per-iteration element steps.
+local LUT_IR = {
+  #nibbleEntries -> 16,
+  #twoBitMask -> 3,
+  #twoBitShift -> 2,
+  #fourPerByte -> 4,
+  #stepFourPerByte -> 64,
+  #stepTwoPerByte -> 32,
+};
+
 /// Builds the 16-byte `(even, odd)` decode LUT tables for 2-bit formats (`4` elems/byte).
 two_bit_nibble_luts(fmt: LutQuantFormat) -> ([int], [int]) {
   st = loop nib {
     initial .even: [int] = [];
     initial .odd: [int] = [];
-    while nib < 16;
-    even' = even.push(u8_wrap(lut_format_decode_two_bit(fmt, bitAnd(nib, 3))));
-    odd' = odd.push(u8_wrap(lut_format_decode_two_bit(fmt, shr(nib, 2))));
+    while nib < LUT_IR[#nibbleEntries];
+    even' = even.push(u8_wrap(lut_format_decode_two_bit(fmt, bitAnd(nib, LUT_IR[#twoBitMask]))));
+    odd' = odd.push(u8_wrap(lut_format_decode_two_bit(fmt, shr(nib, LUT_IR[#twoBitShift]))));
   };
   (st.even, st.odd)
 }
@@ -31,15 +41,15 @@ two_bit_nibble_luts(fmt: LutQuantFormat) -> ([int], [int]) {
 four_bit_nibble_lut(fmt: LutQuantFormat) -> [int] {
   loop nib {
     initial .out: [int] = [];
-    while nib < 16;
+    while nib < LUT_IR[#nibbleEntries];
     out' = out.push(u8_wrap(lut_format_decode_nibble_scalar(fmt, nib)));
   }.out
 }
 
 /// Emits native 128-bit SIMD `swizzle` LUT 1D dot product CLIF IR for [fmt].
 build_quant_lut_dot_ir(symbol: Utf8String, fmt: LutQuantFormat) -> ClifFunc {
-  is_four = lut_format_elems_per_byte(fmt) == 4;
-  step = if is_four then 64 else 32;
+  is_four = lut_format_elems_per_byte(fmt) == LUT_IR[#fourPerByte];
+  step = if is_four then LUT_IR[#stepFourPerByte] else LUT_IR[#stepTwoPerByte];
   f0 = clif_emit(init_quant_sig(symbol), "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):");
   (f1, vhdr) = clif_fresh_blk(f0);
   (f2, thdr) = clif_fresh_blk(f1);

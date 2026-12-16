@@ -24,6 +24,9 @@ import rt.word_atoms.{Ord, canon_nan_bits};
 
 import rt.word_f64.{f64_bits_total_cmp, f64_to_bits};
 
+/// IEEE-754 binary64 exponent shift (`52`), exponent mask (`2047`), and sign-bit shift (`63`).
+local F64_BITS = { #expShift -> 52, #expMask -> 2047, #signShift -> 63 };
+
 /// Returns `true` iff 64-bit IEEE-754 bit pattern [bits] represents NaN.
 ///
 /// ## Params
@@ -32,9 +35,9 @@ import rt.word_f64.{f64_bits_total_cmp, f64_to_bits};
 /// ## Returns
 /// `true` for quiet or signaling NaN.
 local is_nan_bits(bits: int) -> bool {
-  exp = bitAnd(shr(bits, 52), 2047);
-  frac = bitAnd(bits, shl(1, 52) - 1);
-  exp == 2047 && frac != 0
+  exp = bitAnd(shr(bits, F64_BITS[#expShift]), F64_BITS[#expMask]);
+  frac = bitAnd(bits, shl(1, F64_BITS[#expShift]) - 1);
+  exp == F64_BITS[#expMask] && frac != 0
 }
 
 /// Bit-exact IEEE-754 `min` on `f64` bit patterns matching Rust `ieee_min_f64`.
@@ -49,7 +52,7 @@ local is_nan_bits(bits: int) -> bool {
 /// Resulting canonical `f64` bit pattern.
 ieee_min_f64_bits(a_bits: int, b_bits: int) -> int {
   if is_nan_bits(a_bits) || is_nan_bits(b_bits) { canon_nan_bits() } else {
-    neg_zero = shl(1, 63);
+    neg_zero = shl(1, F64_BITS[#signShift]);
     a_zero = a_bits == 0 || a_bits == neg_zero;
     b_zero = b_bits == 0 || b_bits == neg_zero;
     if a_zero && b_zero { if a_bits == neg_zero || b_bits == neg_zero then neg_zero else 0 } else {
@@ -71,7 +74,7 @@ ieee_min_f64_bits(a_bits: int, b_bits: int) -> int {
 /// Resulting canonical `f64` bit pattern.
 ieee_max_f64_bits(a_bits: int, b_bits: int) -> int {
   if is_nan_bits(a_bits) || is_nan_bits(b_bits) { canon_nan_bits() } else {
-    neg_zero = shl(1, 63);
+    neg_zero = shl(1, F64_BITS[#signShift]);
     a_zero = a_bits == 0 || a_bits == neg_zero;
     b_zero = b_bits == 0 || b_bits == neg_zero;
     if a_zero && b_zero { if a_bits == 0 || b_bits == 0 then 0 else neg_zero } else {

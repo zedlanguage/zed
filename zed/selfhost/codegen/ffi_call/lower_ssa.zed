@@ -34,10 +34,28 @@ import ds.id.{u32_max};
 
 import zir.ffi_meta.{ZirFfiPrim, ZirForeignImport, zir_ffi_prim_tag};
 
+/// Wire limits, header magic (`"ZFFI"`), and flag bitmasks for the `ZFFI` binary descriptor codec.
+local ZFFI = {
+  #maxStrLen -> 65535,
+  #maxParams -> 255,
+  #magicZ -> 90,
+  #magicF -> 70,
+  #magicI -> 73,
+  #flagIsolated -> 1,
+  #flagRetMustConsume -> 2,
+  #flagCommutesAll -> 4,
+  #flagHasRefinement -> 8,
+  #refineHasMin -> 1,
+  #refineHasMax -> 2,
+  #refineNonEmpty -> 4,
+};
+
 /// Appends length-prefixed UTF-8 string (`u16_le len + bytes`) onto [out], failing if `> 65535` bytes.
 local push_u16_str(out: [int], s: Utf8String) -> #ok([int]) | #err(CodegenError) {
   n = s.byte_len;
-  if n > 65535 { #err(#backend("@foreign descriptor string exceeds 65535 bytes: `" ++ s ++ "`")) } else {
+  if n > ZFFI[#maxStrLen] {
+    #err(#backend("@foreign descriptor string exceeds 65535 bytes: `" ++ s ++ "`"))
+  } else {
     b1 = push_u16_le(out, n);
     b2 = loop i {
       initial .acc = b1;
@@ -50,15 +68,23 @@ local push_u16_str(out: [int], s: Utf8String) -> #ok([int]) | #err(CodegenError)
 
 /// Encodes `ZirForeignImport` [imp] into the canonical binary `ZFFI` wire descriptor decoded by `zed-rt`.
 encode_ffi_desc(imp: ZirForeignImport) -> #ok([int]) | #err(CodegenError) {
-  if imp.params.len > 255 {
+  if imp.params.len > ZFFI[#maxParams] {
     #err(#backend("@foreign `" ++ imp.symbol ++ "` parameter count exceeds u8 limit"))
   } else {
-    f0 = if imp.isolated then 1 else 0;
-    f1 = if imp.ret_must_consume then bitOr(f0, 2) else f0;
-    f2 = if imp.commutes_all then bitOr(f1, 4) else f1;
-    flags = match imp.ret_refinement { #some(_) -> bitOr(f2, 8), #none -> f2 };
-    // "ZFFI" = [90, 70, 70, 73]
-    h0 = [90, 70, 70, 73, flags, zir_ffi_prim_tag(imp.ret), imp.params.len, 0];
+    f0 = if imp.isolated then ZFFI[#flagIsolated] else 0;
+    f1 = if imp.ret_must_consume then bitOr(f0, ZFFI[#flagRetMustConsume]) else f0;
+    f2 = if imp.commutes_all then bitOr(f1, ZFFI[#flagCommutesAll]) else f1;
+    flags = match imp.ret_refinement { #some(_) -> bitOr(f2, ZFFI[#flagHasRefinement]), #none -> f2 };
+    h0 = [
+      ZFFI[#magicZ],
+      ZFFI[#magicF],
+      ZFFI[#magicF],
+      ZFFI[#magicI],
+      flags,
+      zir_ffi_prim_tag(imp.ret),
+      imp.params.len,
+      0,
+    ];
     h1 = push_u32_le(
       push_u32_le(push_u32_le(push_u32_le(h0, imp.lost_atom), imp.signal_atom), imp.exit_atom),
       imp.none_atom,
@@ -85,9 +111,9 @@ encode_ffi_desc(imp: ZirForeignImport) -> #ok([int]) | #err(CodegenError) {
           #ok(h6) -> match imp.ret_refinement {
             #none -> #ok(h6),
             #some(rr) -> {
-              rf0 = match rr.min { #some(_) -> 1, #none -> 0 };
-              rf1 = match rr.max { #some(_) -> bitOr(rf0, 2), #none -> rf0 };
-              rflags = if rr.non_empty then bitOr(rf1, 4) else rf1;
+              rf0 = match rr.min { #some(_) -> ZFFI[#refineHasMin], #none -> 0 };
+              rf1 = match rr.max { #some(_) -> bitOr(rf0, ZFFI[#refineHasMax]), #none -> rf0 };
+              rflags = if rr.non_empty then bitOr(rf1, ZFFI[#refineNonEmpty]) else rf1;
               lo_v = match rr.min { #some(v) -> v, #none -> 0 };
               hi_v = match rr.max { #some(v) -> v, #none -> 0 };
               h7 = push_u32_le(push_i64_le(push_i64_le(h6.push(rflags), lo_v), hi_v), rr.fail_atom);

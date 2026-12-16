@@ -40,6 +40,9 @@ local classify_carrier(heap: RtHeap, w: Word) -> #none | #some(NumCarrier) = mat
   },
 };
 
+/// IEEE-754 binary64 sign-bit shift (`63`) for `-0.0` (`0x8000_0000_0000_0000`).
+local F64_SIGN_SHIFT = 63;
+
 /// Returns the additive identity `Word` for carrier hint (`0` infer, `1` int, `2` f64, `3` rat).
 ///
 /// Note: IEEE `f64` additive identity is `-0.0` (`0x8000_0000_0000_0000`) per `design/06-04 §4.3(1)`.
@@ -53,7 +56,7 @@ local classify_carrier(heap: RtHeap, w: Word) -> #none | #some(NumCarrier) = mat
 /// ## Returns
 /// Pair `(updated_heap, identity_word)`.
 local empty_slice_identity(heap: RtHeap, at: AtomTable, xs: [Word], hint: int) -> (RtHeap, Word) {
-  neg_zero_bits = shl(1, 63);
+  neg_zero_bits = shl(1, F64_SIGN_SHIFT);
   match hint {
     1 -> (heap, word_int(0)),
     2 -> (heap, Word(tag: tag_f64(), payload: neg_zero_bits)),

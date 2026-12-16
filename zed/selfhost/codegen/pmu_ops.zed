@@ -106,15 +106,13 @@ declare_pmu_rt_symbols(m: IrModule) -> (IrModule, PmuRtSymbols) {
 }
 
 /// Resolves PMU `PortOp::Sync` sub-op [op] into `(symbol_name, expected_arg_count)` or `#none`.
-resolve_pmu_sync_spec(op: int) -> #none | #some((Utf8String, int)) = match op {
-  90 -> #some(("zed_rt_pmu_open", 0)),
-  91 -> #some(("zed_rt_pmu_start", 1)),
-  92 -> #some(("zed_rt_pmu_stop_read", 1)),
-  93 -> #some(("zed_rt_pmu_close", 1)),
-  94 -> #some(("zed_rt_heap_alloc_bytes", 0)),
-  95 -> #some(("zed_rt_heap_live_objects", 0)),
-  _ -> #none,
-};
+resolve_pmu_sync_spec(op: int) -> #none | #some((Utf8String, int)) = if op == OP_PMU_OPEN {
+  #some(("zed_rt_pmu_open", 0))
+} else if op == OP_PMU_START { #some(("zed_rt_pmu_start", 1)) } else if op == OP_PMU_STOP_READ {
+  #some(("zed_rt_pmu_stop_read", 1))
+} else if op == OP_PMU_CLOSE { #some(("zed_rt_pmu_close", 1)) } else if op == OP_HEAP_ALLOC_BYTES {
+  #some(("zed_rt_heap_alloc_bytes", 0))
+} else if op == OP_HEAP_LIVE_OBJECTS { #some(("zed_rt_heap_live_objects", 0)) } else { #none };
 
 /// Emits one PMU/heap sync C-ABI call with argument RC release and builtin-atom translation.
 local emit_pmu_sync_call(

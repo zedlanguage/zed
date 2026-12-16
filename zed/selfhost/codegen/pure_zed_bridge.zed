@@ -132,14 +132,59 @@ local x64_push(st: X64BuildAcc, op: int, a0v: int, a1v: int, immv: int, secv: in
   )
 }
 
-/// Maps integer binary `PrimOp` [op] to `x64_full` opcode (`-1` if unsupported).
-local x64_prim_code(op: PrimOp) -> int = match op {
+/// `x64_full` Low-ZIR opcode numbers mirrored from `zed/backend/x64_full/ir.zed`.
+local X64_OP = {
+  #constI64 -> 0,
+  #param -> 2,
   #add -> 4,
   #sub -> 5,
   #mul -> 6,
   #bitAnd -> 9,
   #bitOr -> 10,
   #bitXor -> 11,
+  #ret -> 44,
+};
+
+/// `arm64_full` Low-ZIR opcode numbers and register ceilings mirrored from `zed/backend/arm64_full/ir.zed`.
+local A64_OP = {
+  #constI64 -> 0,
+  #param -> 2,
+  #add -> 5,
+  #sub -> 6,
+  #mul -> 7,
+  #bitAnd -> 9,
+  #bitOr -> 10,
+  #bitXor -> 11,
+  #ret -> 50,
+  #maxGpr -> 17,
+  #maxFp -> 21,
+};
+
+/// `wasm_full` Low-ZIR opcode numbers and `i64` valtype (`0x7E` = `126`).
+local WASM_OP = {
+  #constI64 -> 2,
+  #localGet -> 4,
+  #localSet -> 5,
+  #add -> 10,
+  #sub -> 11,
+  #mul -> 12,
+  #bitAnd -> 15,
+  #bitOr -> 16,
+  #bitXor -> 17,
+  #valI64 -> 126,
+};
+
+/// Default GPU GEMM tile width (`16`), `f32` byte width (`4`), and Ozaki CRT modulus (`251`).
+local GPU_BRIDGE = { #tile -> 16, #f32Bytes -> 4, #ozakiModulus -> 251 };
+
+/// Maps integer binary `PrimOp` [op] to `x64_full` opcode (`-1` if unsupported).
+local x64_prim_code(op: PrimOp) -> int = match op {
+  #add -> X64_OP[#add],
+  #sub -> X64_OP[#sub],
+  #mul -> X64_OP[#mul],
+  #bitAnd -> X64_OP[#bitAnd],
+  #bitOr -> X64_OP[#bitOr],
+  #bitXor -> X64_OP[#bitXor],
   _ -> -1,
 };
 
@@ -156,7 +201,7 @@ lower_zir_func_to_x64_bridge(zir: ZirModule, fid: FuncId, host_features: int, cr
       initial .acc = st0;
       while i < reg.params.len;
       pvid = reg.params[i] else #outOfBounds -> -1;
-      acc' = x64_push(acc, 2, 0, 0, i, sec_bit, pvid);
+      acc' = x64_push(acc, X64_OP[#param], 0, 0, i, sec_bit, pvid);
     }.acc;
     st2 = loop ni {
       initial .acc = st1;
@@ -168,7 +213,7 @@ lower_zir_func_to_x64_bridge(zir: ZirModule, fid: FuncId, host_features: int, cr
       out_vid = outs[0] else #outOfBounds -> -1;
       acc' = match nd.kind {
         #constVal(cid) -> match zir_const_val(zir, cid) {
-          #some(#int(k)) -> x64_push(acc, 0, 0, 0, k, 0, out_vid),
+          #some(#int(k)) -> x64_push(acc, X64_OP[#constI64], 0, 0, k, 0, out_vid),
           _ -> acc with { err = "unsupported constant for x64 bridge" },
         },
         #prim(op) -> {
@@ -184,7 +229,7 @@ lower_zir_func_to_x64_bridge(zir: ZirModule, fid: FuncId, host_features: int, cr
     }.acc;
     if st2.err != "" { #err(st2.err) } else {
       ret_reg = st2.vmap.get(reg.results[0] else #outOfBounds -> -1) else #notFound -> 0;
-      fin = x64_push(st2, 44, ret_reg, 0, 0, 0, -1);
+      fin = x64_push(st2, X64_OP[#ret], ret_reg, 0, 0, 0, -1);
       #ok(
         X64BridgeIrFunc(
           cryptosafe:,
@@ -224,22 +269,19 @@ lower_zir_func_to_arm64_bridge(zir: ZirModule, fid: FuncId, host_feats: int, cry
         initial .aux: [int] = [];
         while i < xf.ops.len;
         xop = xf.ops[i] else #outOfBounds -> 0;
-        aop = match xop {
-          0 -> 0,
-          2 -> 2,
-          4 -> 5,
-          5 -> 6,
-          6 -> 7,
-          9 -> 9,
-          10 -> 10,
-          11 -> 11,
-          44 -> 50,
-          _ -> 0,
-        };
+        aop = if xop == X64_OP[#constI64] { A64_OP[#constI64] } else if xop == X64_OP[#param] {
+          A64_OP[#param]
+        } else if xop == X64_OP[#add] { A64_OP[#add] } else if xop == X64_OP[#sub] {
+          A64_OP[#sub]
+        } else if xop == X64_OP[#mul] { A64_OP[#mul] } else if xop == X64_OP[#bitAnd] {
+          A64_OP[#bitAnd]
+        } else if xop == X64_OP[#bitOr] { A64_OP[#bitOr] } else if xop == X64_OP[#bitXor] {
+          A64_OP[#bitXor]
+        } else if xop == X64_OP[#ret] { A64_OP[#ret] } else { A64_OP[#constI64] };
         ops' = ops.push(aop);
-        vty' = vty.push(if aop == 50 then -1 else 0);
+        vty' = vty.push(if aop == A64_OP[#ret] then -1 else 0);
         blk' = blk.push(0);
-        a1' = a1.push(if aop == 50 then -1 else xf.a1[i] else #outOfBounds -> 0);
+        a1' = a1.push(if aop == A64_OP[#ret] then -1 else xf.a1[i] else #outOfBounds -> 0);
         aux' = aux.push(-1);
       };
       #ok(
@@ -263,8 +305,8 @@ lower_zir_func_to_arm64_bridge(zir: ZirModule, fid: FuncId, host_feats: int, cry
           rodata_words: [],
           cryptosafe:,
           host_feats:,
-          max_gpr: 17,
-          max_fp: 21,
+          max_gpr: A64_OP[#maxGpr],
+          max_fp: A64_OP[#maxFp],
         ),
       )
     },
@@ -273,12 +315,12 @@ lower_zir_func_to_arm64_bridge(zir: ZirModule, fid: FuncId, host_feats: int, cry
 
 /// Maps integer binary `PrimOp` [op] to `wasm_full` Low-ZIR opcode (`-1` if unsupported).
 local wasm_prim_code(op: PrimOp) -> int = match op {
-  #add -> 10,
-  #sub -> 11,
-  #mul -> 12,
-  #bitAnd -> 15,
-  #bitOr -> 16,
-  #bitXor -> 17,
+  #add -> WASM_OP[#add],
+  #sub -> WASM_OP[#sub],
+  #mul -> WASM_OP[#mul],
+  #bitAnd -> WASM_OP[#bitAnd],
+  #bitOr -> WASM_OP[#bitOr],
+  #bitXor -> WASM_OP[#bitXor],
   _ -> -1,
 };
 
@@ -309,12 +351,12 @@ local lower_wasm_bridge_nodes(zir: ZirModule, nodes: [int], seed_map: Map(int, i
       #constVal(cid) -> match zir_const_val(zir, cid) {
         #some(#int(k)) -> {
           loc = next_loc;
-          ops' = ops.push(2).push(5);
+          ops' = ops.push(WASM_OP[#constI64]).push(WASM_OP[#localSet]);
           a0' = a0.push(k).push(loc);
           a1' = a1.push(0).push(0);
           lmap' = lmap.set(out_vid, loc);
           next_loc' = loc + 1;
-          ltys' = ltys.push(126);
+          ltys' = ltys.push(WASM_OP[#valI64]);
         },
         _ -> {
           err' = "unsupported constant for wasm bridge";
@@ -328,12 +370,12 @@ local lower_wasm_bridge_nodes(zir: ZirModule, nodes: [int], seed_map: Map(int, i
           l = lmap.get(ins[0] else #outOfBounds -> -1) else #notFound -> 0;
           r = lmap.get(ins[1] else #outOfBounds -> -1) else #notFound -> 0;
           loc = next_loc;
-          ops' = ops.push(4).push(4).push(wop).push(5);
+          ops' = ops.push(WASM_OP[#localGet]).push(WASM_OP[#localGet]).push(wop).push(WASM_OP[#localSet]);
           a0' = a0.push(l).push(r).push(0).push(loc);
           a1' = a1.push(0).push(0).push(0).push(0);
           lmap' = lmap.set(out_vid, loc);
           next_loc' = loc + 1;
-          ltys' = ltys.push(126);
+          ltys' = ltys.push(WASM_OP[#valI64]);
         };
       },
       _ -> {
@@ -351,7 +393,7 @@ lower_zir_func_to_wasm_bridge(zir: ZirModule, fid: FuncId, export_name: Utf8Stri
   | #err(Utf8String) {
   if fid < 0 || fid >= zir.funcs.len { #err("invalid FuncId") } else {
     reg = s3_region_at(zir, s3_func_at(zir, fid).body);
-    ptys = for _i in 0..<reg.params.len { 126 };
+    ptys = for _i in 0..<reg.params.len { WASM_OP[#valI64] };
     seed_map = loop i {
       initial .m: Map(int, int) = Map();
       while i < reg.params.len;
@@ -363,9 +405,9 @@ lower_zir_func_to_wasm_bridge(zir: ZirModule, fid: FuncId, export_name: Utf8Stri
       wf = WasmBridgeFunc(
         export_name:,
         param_types: ptys,
-        ret_type: 126,
+        ret_type: WASM_OP[#valI64],
         local_types: ltys,
-        ops: ops.push(4),
+        ops: ops.push(WASM_OP[#localGet]),
         arg0: a0.push(ret_loc),
         arg1: a1.push(0),
       );
@@ -398,10 +440,10 @@ plan_gpu_bridge_specs(
     mat_n:,
     mat_k:,
     batch_z: 1,
-    tile_m: 16,
-    tile_n: 16,
-    tile_k: 16,
-    elem_bytes: 4,
+    tile_m: GPU_BRIDGE[#tile],
+    tile_n: GPU_BRIDGE[#tile],
+    tile_k: GPU_BRIDGE[#tile],
+    elem_bytes: GPU_BRIDGE[#f32Bytes],
     double_buf: false,
     explicit_pad: #none,
   );
@@ -436,7 +478,7 @@ plan_gpu_bridge_specs(
         pad_smem: sched.pad_a,
         reduce_local_x: def_k.block_reduce_threads,
         ozaki_cert_verified: oz_ok,
-        ozaki_modulus: 251,
+        ozaki_modulus: GPU_BRIDGE[#ozakiModulus],
       );
       #ok((cu, spv))
     },

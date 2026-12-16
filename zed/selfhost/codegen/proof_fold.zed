@@ -78,11 +78,17 @@ node_opt_info_default() -> NodeOptInfo {
   )
 }
 
+/// Sign-bit shift (`127`) for signed 128-bit integer bounds.
+local I128_SIGN_SHIFT = 127;
+
+/// IEEE-754 binary32 sign-bit shift (`31`).
+local F32_SIGN_SHIFT = 31;
+
 /// Minimum `i128` representable bound (`-2^127`).
-local i128_min() -> int = -shl(1, 127);
+local i128_min() -> int = -shl(1, I128_SIGN_SHIFT);
 
 /// Maximum `i128` representable bound (`2^127 - 1`).
-local i128_max() -> int = shl(1, 127) - 1;
+local i128_max() -> int = shl(1, I128_SIGN_SHIFT) - 1;
 
 /// Returns `true` iff [x] lies within signed 128-bit range.
 local fits_i128(x: int) -> bool = x >= i128_min() && x <= i128_max();
@@ -355,13 +361,13 @@ local fold_unary_scalar(op: PrimOp, ca: ConstScalar) -> #none | #some(ConstScala
         #neg -> {
           raw = canon_f32_to_bits(f);
           if raw == CANON_F32_NAN_BITS { #some(#f32Bits(raw)) } else {
-            #some(#f32Bits(bitXor(raw, shl(1, 31))))
+            #some(#f32Bits(bitXor(raw, shl(1, F32_SIGN_SHIFT))))
           }
         },
         #abs -> {
           raw = canon_f32_to_bits(f);
           if raw == CANON_F32_NAN_BITS { #some(#f32Bits(raw)) } else {
-            #some(#f32Bits(bitAnd(raw, shl(1, 31) - 1)))
+            #some(#f32Bits(bitAnd(raw, shl(1, F32_SIGN_SHIFT) - 1)))
           }
         },
         _ -> #none,

@@ -7,8 +7,25 @@
 
 import codegen.s3_core.clif_ir.{IrBlock, IrFunc, IrInst, IrType, ir_emit1, ir_iconst};
 
+/// 64-bit unsigned modulus (`2^64`) and signed `i64` boundary constants.
+local U64_MOD = 18446744073709551616;
+
+/// Signed `i64` sign-bit magnitude (`2^63`).
+local I64_SIGN_BIT = 9223372036854775808;
+
+/// Maximum signed `i64` value (`2^63 - 1`).
+local I64_MAX = 9223372036854775807;
+
+/// Minimum signed `i64` value (`-2^63`).
+local I64_MIN = -9223372036854775808;
+
+/// Largest positive power of two representable in signed `i64` (`2^62`).
+local I64_MAX_POW2 = 4611686018427387904;
+
 /// Returns `#some(k)` iff `d == 2^k` for `1 <= k <= 62`.
-local pow2_exp(d: int) -> #none | #some(int) = if d < 2 || bitAnd(d, d - 1) != 0 { #none } else {
+local pow2_exp(d: int) -> #none | #some(int) = if d < 2 || d > I64_MAX_POW2 || bitAnd(d, d - 1) != 0 {
+  #none
+} else {
   #some(
     loop {
       initial v = d;
@@ -46,7 +63,9 @@ find_ir_const_i64(f: IrFunc, reg: int) -> #none | #some(int) {
 }
 
 /// Computes exact `(signed_magic_i64, shift)` for branchless Euclidean division by non-power-of-two `d >= 3`.
-compute_euclid_magic(d: int) -> #none | #some((int, int)) = if d < 3 || bitAnd(d, d - 1) == 0 { #none } else {
+compute_euclid_magic(d: int) -> #none | #some((int, int)) = if d < 3 || d > I64_MAX || bitAnd(d, d - 1) == 0 {
+  #none
+} else {
   shift = loop {
     initial v = d;
     initial .s = 0;
@@ -55,10 +74,8 @@ compute_euclid_magic(d: int) -> #none | #some((int, int)) = if d < 3 || bitAnd(d
     s' = s + 1;
   }.s;
   // Arbitrary-precision `Int` computes `ceil(2^(64 + shift) / d)` exactly, then wraps to signed `i64`.
-  p64 = 18446744073709551616;
-  p63 = 9223372036854775808;
   num = loop {
-    initial .acc = p64;
+    initial .acc = U64_MOD;
     initial k = 0;
     while k < shift;
     acc' = acc * 2;
@@ -67,7 +84,7 @@ compute_euclid_magic(d: int) -> #none | #some((int, int)) = if d < 3 || bitAnd(d
     + d
     - 1;
   m_u = num div d;
-  m_s = if m_u >= p63 then m_u - p64 else m_u;
+  m_s = if m_u >= I64_SIGN_BIT then m_u - U64_MOD else m_u;
   #some((m_s, shift))
 };
 
@@ -91,7 +108,7 @@ emit_i64_mul_const_ir(f: IrFunc, x: int, c: int) -> (IrFunc, int) = if c == 0 {
       },
     },
   }
-} else if c > -9223372036854775808 {
+} else if c > I64_MIN {
   ac = -c;
   match pow2_exp(ac) {
     #some(k) -> {

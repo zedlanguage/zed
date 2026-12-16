@@ -364,6 +364,12 @@ emit_c_header(arena: CTypeArena, cache: LayoutCache, manifest: ExportManifest) -
   }
 }
 
+/// High-nibble bit shift (`4`) for `\u00XX` JSON control-character escapes.
+local HEX_NIBBLE_SHIFT = 4;
+
+/// Low-nibble bit mask (`0xF`) for `\u00XX` JSON control-character escapes.
+local HEX_NIBBLE_MASK = 15;
+
 /// Escapes special JSON string characters (`"`, `\`, `\n`, `\r`, `\t`, and `< 0x20`).
 escape_json(s: Utf8String) -> Utf8String {
   n = s.byte_len;
@@ -378,9 +384,10 @@ escape_json(s: Utf8String) -> Utf8String {
       10 -> "\\n",
       13 -> "\\r",
       9 -> "\\t",
-      _ -> if b < 32 { "\\u00" ++ nibble_hex(bitAnd(shr(b, 4), 15)) ++ nibble_hex(bitAnd(b, 15)) } else {
-        ""
-      },
+      _ -> if b < 32 {
+        hi = nibble_hex(bitAnd(shr(b, HEX_NIBBLE_SHIFT), HEX_NIBBLE_MASK));
+        "\\u00" ++ hi ++ nibble_hex(bitAnd(b, HEX_NIBBLE_MASK))
+      } else { "" },
     };
     if esc != "" {
       out' = out ++ s.slice(run_start, i) ++ esc;

@@ -21,10 +21,16 @@ local wrap_i64(x: int) -> int = u64_bits_to_i64(mask_u64(x));
 /// - [x]: Arbitrary-precision integer.
 ///
 /// ## Returns
+/// Sign-bit shift (`31`) for signed 32-bit two's-complement wrap.
+local I32_SIGN_SHIFT = 31;
+
+/// Bit width (`32`) for 32-bit two's-complement wrap.
+local I32_BITS = 32;
+
 /// Signed 32-bit wrapped integer.
 local wrap_i32(x: int) -> int {
   u = mask_u32(x);
-  if u >= shl(1, 31) then u - shl(1, 32) else u
+  if u >= shl(1, I32_SIGN_SHIFT) then u - shl(1, I32_BITS) else u
 }
 
 /// Scalar reference oracle for `MapAffine` on `f64` (`scale * src[i] + bias`).

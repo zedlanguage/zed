@@ -9,6 +9,9 @@ import codegen.s1_core.str_util.{is_ascii_alpha, str_contains, str_find, str_sta
 /// Expected value shape for a pending linker option flag.
 type ValueKind = #pathVal | #interpPath | #rpathList | #yDirList;
 
+/// ASCII byte constants for control-character and Windows drive-letter auditing.
+local SEAL_ASCII = { #space -> 32, #del -> 127, #colon -> 58, #backslash -> 92 };
+
 /// Checks that [raw] contains zero ASCII control bytes (`< 0x20` or `0x7f`).
 local check_no_control_bytes(raw: Utf8String, full_arg: Utf8String) -> #ok | #err(FfiCallError) {
   n = raw.byte_len;
@@ -16,7 +19,7 @@ local check_no_control_bytes(raw: Utf8String, full_arg: Utf8String) -> #ok | #er
     initial .hit = false;
     while i < n && !hit;
     b = raw.byte_at(i) else #outOfBounds -> 0;
-    if b < 32 || b == 127 {
+    if b < SEAL_ASCII[#space] || b == SEAL_ASCII[#del] {
       hit' = true;
     };
   }.hit;
@@ -32,7 +35,15 @@ local has_dotdot_segment(path: Utf8String) -> bool {
     initial .hit = false;
     while i < parts.len && !hit;
     p = parts[i] else #outOfBounds -> "";
-    if p == ".." {
+    subs = p.split("\\");
+    sub_hit = loop j {
+      initial .found = false;
+      while j < subs.len && !found;
+      if (subs[j] else #outOfBounds -> "") == ".." {
+        found' = true;
+      };
+    }.found;
+    if sub_hit {
       hit' = true;
     };
   }.hit
@@ -47,13 +58,13 @@ local contains_windows_drive_path(raw: Utf8String) -> bool {
       while i + 1 < n && !hit;
       b0 = raw.byte_at(i) else #outOfBounds -> 0;
       b1 = raw.byte_at(i + 1) else #outOfBounds -> 0;
-      if is_ascii_alpha(b0) && b1 == 58 {
+      if is_ascii_alpha(b0) && b1 == SEAL_ASCII[#colon] {
         nxt = if i + 2 < n then (raw.byte_at(i + 2) else #outOfBounds -> 0) else 0;
-        if nxt == 92 {
+        if nxt == SEAL_ASCII[#backslash] {
           hit' = true;
         } else {
           prev = if i > 0 then (raw.byte_at(i - 1) else #outOfBounds -> 0) else 0;
-          at_b = i == 0 || prev == 58;
+          at_b = i == 0 || prev == SEAL_ASCII[#colon];
           pre = raw.slice(0, i);
           no_sep = !str_contains(pre, "/") && !str_contains(pre, ":");
           joined_drv = i >= 2 && str_starts_with(raw, "-") && no_sep;

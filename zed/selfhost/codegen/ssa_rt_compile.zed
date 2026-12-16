@@ -51,6 +51,9 @@ declare_r7_rt_symbols(m: IrModule) -> (IrModule, R7RtSymbols) {
   (m3, R7RtSymbols(compile_bind: cb, user_grammar: ug, persist_store: ps))
 }
 
+/// Bit shift (`32`) packing two `u32` atom IDs into one `u64` ABI word.
+local U32_PACK_SHIFT = 32;
+
 /// Lowers `PrimOp::RtCompile` into a call to `zed_rt_compile_bind`.
 emit_rt_compile(
   f: IrFunc,
@@ -76,8 +79,8 @@ emit_rt_compile(
   }.acc;
   f3, pl = pack_words_to_slot_ir(f2, rest_vals);
   args_ptr, args_len = pl;
-  f4, p0 = ir_iconst(f3, #i64, bitOr(at.permission_denied, shl(at.invalid_limit, 32)));
-  f5, p1 = ir_iconst(f4, #i64, bitOr(at.type_mismatch, shl(at.arity_mismatch, 32)));
+  f4, p0 = ir_iconst(f3, #i64, bitOr(at.permission_denied, shl(at.invalid_limit, U32_PACK_SHIFT)));
+  f5, p1 = ir_iconst(f4, #i64, bitOr(at.type_mismatch, shl(at.arity_mismatch, U32_PACK_SHIFT)));
   f6, alloc = ir_iconst(f5, #i32, at.alloc_failed);
   f7, r = ir_emit_inst(
     f6,

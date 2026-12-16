@@ -1,9 +1,13 @@
 //! Pure-Zed selfhost mirror of compact pair-node C-ABI symbols, `NichedPtr` SSA helpers, and boxed small-int
 //! `Add`/`Sub` fast-path eligibility (`Wave O3-A` / `P0-5`).
 //!
-//! Mirrors: crates/zed-codegen/src/{rt_pair,rt_pair_shims,ssa_niche_pair,ssa_prim_small_int}.rs
+//! Mirrors: crates/zed-codegen/src/rt_pair.rs
 //!
 //! Mirrors: crates/zed-codegen/src/rt_pair_shims.rs
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_niche_pair.rs
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_prim_small_int.rs
 
 import codegen.abi_map.{ValRepr};
 

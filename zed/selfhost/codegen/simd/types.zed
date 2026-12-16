@@ -180,6 +180,12 @@ local bit_len_u64(x: int) -> int {
   }.w
 }
 
+/// Bit width (`64`) of unsigned fast-division lanes.
+local FASTDIV_WORD_BITS = 64;
+
+/// Sign-bit shift (`63`) biasing signed `i64` dividends into unsigned `u64`.
+local FASTDIV_SIGN_SHIFT = 63;
+
 /// Computes exact Euclidean multiply-shift [FastDivParams] for `divisor >= 1`.
 ///
 /// Matches Rust `FastDivParams::compute` bit-for-bit across all positive signed 64-bit divisors.
@@ -191,7 +197,7 @@ local bit_len_u64(x: int) -> int {
 /// `#ok(FastDivParams)` or `#err(#nonPositiveFastDivisor(divisor))`.
 fast_div_params_compute(divisor: int) -> #ok(FastDivParams) | #err(SimdLowerError) {
   if divisor <= 0 { #err(#nonPositiveFastDivisor(divisor)) } else {
-    bias = shl(1, 63);
+    bias = shl(1, FASTDIV_SIGN_SHIFT);
     bias_quot = bias div divisor;
     bias_rem = bias - bias_quot * divisor;
     is_pow2 = bitAnd(divisor, divisor - 1) == 0;
@@ -209,9 +215,9 @@ fast_div_params_compute(divisor: int) -> #ok(FastDivParams) | #err(SimdLowerErro
       )
     } else {
       l = bit_len_u64(divisor - 1);
-      sh = if l >= 0 then 64 + l else 64;
+      sh = if l >= 0 then FASTDIV_WORD_BITS + l else FASTDIV_WORD_BITS;
       m_full = shl(1, sh) div divisor + 1;
-      magic_mul = mask_u64(m_full - shl(1, 64));
+      magic_mul = mask_u64(m_full - shl(1, FASTDIV_WORD_BITS));
       post_shift = l - 1;
       #ok(
         FastDivParams(
@@ -265,8 +271,8 @@ fast_div_params_eval_ref(p: FastDivParams, dividend: int) -> (int, int) {
     (q, r)
   } else {
     d = p.divisor;
-    u = bitXor(i64_to_u64_bits(dividend), shl(1, 63));
-    t = mask_u64(shr(u * p.magic_mul, 64));
+    u = bitXor(i64_to_u64_bits(dividend), shl(1, FASTDIV_SIGN_SHIFT));
+    t = mask_u64(shr(u * p.magic_mul, FASTDIV_WORD_BITS));
     raw_ps = p.post_shift;
     ps = if raw_ps >= 0 then raw_ps else 0;
     q_u = shr(shr(u - t, 1) + t, ps);

@@ -58,7 +58,7 @@ scalar_ret_classify(cand: ScalarRetCandidate) -> #some(ScalarRetSpec) | #none {
 
 /// Counts eligible functions in a candidate list.
 scalar_ret_plan_count(cands: [ScalarRetCandidate]) -> int = loop i {
-  initial .acc: int = 0;
+  initial .acc = 0;
   while i < cands.len;
   c = cands[i]
     else #outOfBounds -> ScalarRetCandidate(

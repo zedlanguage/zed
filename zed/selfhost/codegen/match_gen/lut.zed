@@ -106,13 +106,16 @@ scalar_kind_and_bits(c: LutConst) -> #none | #some((ScalarLutKind, int)) {
   }
 }
 
+/// Bit shift (`32`) packing `(offset << 32) | byte_len` into a 64-bit LUT descriptor.
+local LUT_DESC_OFFSET_SHIFT = 32;
+
 /// Interns UTF-8 string [s] into deduplicated [blob], returning packed `(offset << 32) | byte_len`.
 intern_str_entry(s: Utf8String, blob: [int], dedup: Utf8String ->? int) -> (int, [int], Utf8String ->? int) {
   match dedup.get(s) {
     #notFound -> {
       off = blob.len;
       slen = s.byte_len;
-      entry_desc = bitOr(shl(off, 32), slen);
+      entry_desc = bitOr(shl(off, LUT_DESC_OFFSET_SHIFT), slen);
       b2 = loop i {
         initial .out = blob;
         while i < slen;

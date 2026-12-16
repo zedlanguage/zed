@@ -80,6 +80,9 @@ local box_dbsp_in(f: IrFunc, vm: FuncValMap, inputs: [ValueId], idx: int) -> (Ir
   box_to_word_ir(f, sv)
 }
 
+/// Bit shift (`32`) packing two `u32` builtin atom IDs into one `i64` C-ABI argument.
+local U32_PACK_SHIFT = 32;
+
 /// Lowers `PrimOp::DbspApply` into a direct C-ABI call to `zed_rt_dbsp_apply`.
 try_emit_dbsp_prim(
   f: IrFunc,
@@ -99,8 +102,8 @@ try_emit_dbsp_prim(
     a_t, a_p = aw;
     b_t, b_p = bw;
     c_t, c_p = cw;
-    lo_bits = bitOr(at.invalid, shl(at.out_of_bounds, 32));
-    hi_bits = bitOr(at.boundary, shl(at.alloc_failed, 32));
+    lo_bits = bitOr(at.invalid, shl(at.out_of_bounds, U32_PACK_SHIFT));
+    hi_bits = bitOr(at.boundary, shl(at.alloc_failed, U32_PACK_SHIFT));
     f5, atoms_lo = ir_iconst(f4, #i64, lo_bits);
     f6, atoms_hi = ir_iconst(f5, #i64, hi_bits);
     f7, r = ir_emit_inst(
