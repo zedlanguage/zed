@@ -4,7 +4,7 @@ use std::error::Error;
 
 use zed_intern::Interner;
 use zed_span::Span;
-use zed_zir::{ModuleBuilder, ParamSpec, RegionKind};
+use zed_zir::{ModuleBuilder, ParamSpec, RegionKind, ZirError};
 
 use super::*;
 
@@ -171,7 +171,10 @@ fn direct_malformed_and_crypto_and_repr_conflict_bailouts() -> Res {
         rf.clone(),
         sp(),
     )?;
-    let (_, r_odd) = b.emit_prim(root, PrimOp::RecordMake, &[kx_v], rf.clone(), sp())?;
+    // Construct a valid 2-arg RecordMake, then truncate to odd arity after the valid-ZIR check
+    // so both `validate_module` (fail-closed ArityMismatch) and `sroa_loop_records_validated` are tested.
+    let (r_odd_node, r_odd) =
+        b.emit_prim(root, PrimOp::RecordMake, &[kx_v, pv[0]], rf.clone(), sp())?;
     let (_, r_nonatom) =
         b.emit_prim(root, PrimOp::RecordMake, &[pv[0], pv[0]], rf.clone(), sp())?;
     // Repr conflict: field is Str (HeapRc), RecordGet output is Int with i64 domain (UnboxedScalar).
@@ -189,6 +192,16 @@ fn direct_malformed_and_crypto_and_repr_conflict_bailouts() -> Res {
 
     let rep = sroa_loop_records(&mut m)?;
     assert!(!rep.changed());
+
+    if let Some(node) = m.nodes.get_mut(r_odd_node) {
+        node.inputs.len = 1;
+    }
+    assert_eq!(m.node_inputs(r_odd_node).map(<[ValueId]>::len), Some(1));
+    assert!(matches!(
+        sroa_loop_records(&mut m),
+        Err(ZirError::ArityMismatch { .. })
+    ));
+    assert!(!sroa_loop_records_validated(&mut m).changed());
     Ok(())
 }
 

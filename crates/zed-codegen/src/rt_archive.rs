@@ -60,6 +60,22 @@ impl RuntimeArchiveCache {
         &mut self,
         config: &RuntimeArchiveConfig,
     ) -> Result<RuntimeArchive, CodegenError> {
+        self.ensure_with_prebuilt(
+            config,
+            std::env::var_os("ZED_RT_ARCHIVE"),
+            std::env::current_exe().ok(),
+        )
+    }
+
+    fn ensure_with_prebuilt(
+        &mut self,
+        config: &RuntimeArchiveConfig,
+        prebuilt_env: Option<OsString>,
+        exe_path: Option<PathBuf>,
+    ) -> Result<RuntimeArchive, CodegenError> {
+        if let Some(prebuilt) = find_prebuilt_archive(prebuilt_env, exe_path)? {
+            return Ok(prebuilt);
+        }
         let (ws_root, cache_root) = resolve_archive_dirs(config);
         if let Some((ref prev_ws, ref prev_cache, ref prev_arch)) = self.last
             && *prev_ws == ws_root
@@ -100,6 +116,50 @@ pub fn archive_cache_key(config: &RuntimeArchiveConfig) -> Result<String, Codege
     let cargo_toml = render_archive_cargo_toml(&ws_root);
     let lib_rs = render_archive_lib_rs(&ws_root);
     compute_archive_key(&ws_root, &rustc_ver, &cargo_toml, &lib_rs)
+}
+
+fn prebuilt_archive_handle(path: PathBuf) -> Result<RuntimeArchive, CodegenError> {
+    let archive_path = fs::canonicalize(&path).unwrap_or(path);
+    let bytes = fs::read(&archive_path).map_err(io_err)?;
+    let mut hasher = Hasher::new(Domain::Module);
+    hasher.write_str("zed-aot-rt-prebuilt-v1");
+    hasher.write_bytes(&bytes);
+    Ok(RuntimeArchive {
+        archive_path,
+        cache_key: hasher.finish().to_hex(),
+        cached_hit: true,
+    })
+}
+
+fn find_prebuilt_archive(
+    env_val: Option<OsString>,
+    exe_path: Option<PathBuf>,
+) -> Result<Option<RuntimeArchive>, CodegenError> {
+    if let Some(val) = env_val
+        && !val.is_empty()
+    {
+        let path = PathBuf::from(val);
+        if is_nonempty_file(&path) {
+            return prebuilt_archive_handle(path).map(Some);
+        }
+        return Err(io_err(std::io::Error::new(
+            ErrorKind::NotFound,
+            format!("ZED_RT_ARCHIVE missing or empty: {}", path.display()),
+        )));
+    }
+    if let Some(exe_dir) = exe_path.as_deref().and_then(Path::parent) {
+        let same_dir = exe_dir.join("libzed_aot_rt.a");
+        if is_nonempty_file(&same_dir) {
+            return prebuilt_archive_handle(same_dir).map(Some);
+        }
+        if let Some(prefix) = exe_dir.parent() {
+            let lib_dir = prefix.join("lib/zed/libzed_aot_rt.a");
+            if is_nonempty_file(&lib_dir) {
+                return prebuilt_archive_handle(lib_dir).map(Some);
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn resolve_archive_dirs(config: &RuntimeArchiveConfig) -> (PathBuf, PathBuf) {
@@ -216,13 +276,53 @@ fn ensure_runtime_archive_with_rustc(
     })
 }
 
-fn default_workspace_root() -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
+fn has_rt_sources(dir: &Path) -> bool {
+    dir.join("crates/zed-rt/src").is_dir()
+}
+
+fn find_workspace_ancestor(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|dir| has_rt_sources(dir) && dir.join("Cargo.lock").is_file())
+        .map(Path::to_path_buf)
+}
+
+fn resolve_default_workspace_root(
+    env_root: Option<OsString>,
+    manifest_dir: &Path,
+    exe_path: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(val) = env_root
+        && !val.is_empty()
+    {
+        let candidate = PathBuf::from(val);
+        if has_rt_sources(&candidate) {
+            return candidate;
+        }
+    }
+    let compiled_ws = manifest_dir
         .parent()
         .and_then(Path::parent)
-        .unwrap_or(manifest_dir)
-        .to_path_buf()
+        .unwrap_or(manifest_dir);
+    if has_rt_sources(compiled_ws) {
+        return compiled_ws.to_path_buf();
+    }
+    for origin in [exe_path, cwd].into_iter().flatten() {
+        if let Some(ws) = find_workspace_ancestor(&origin) {
+            return ws;
+        }
+    }
+    compiled_ws.to_path_buf()
+}
+
+fn default_workspace_root() -> PathBuf {
+    resolve_default_workspace_root(
+        std::env::var_os("ZED_WORKSPACE_ROOT"),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        std::env::current_exe().ok(),
+        std::env::current_dir().ok(),
+    )
 }
 
 fn is_nonempty_file(path: &Path) -> bool {
@@ -391,35 +491,5 @@ fn build_archive_into(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        OsString, archive_encoded_rustflags, query_rustc_version, query_rustc_version_from,
-        resolve_toolchain_bin,
-    };
-
-    #[test]
-    fn archive_encoded_rustflags_gates_nightly_z_flags() {
-        let stable = archive_encoded_rustflags(b"rustc 1.90.0 (abc 2026-01-01)");
-        assert_eq!(stable, OsString::from("-C\x1fforce-unwind-tables=no"));
-        let nightly = archive_encoded_rustflags(b"rustc 1.102.0-nightly (59cbdee2e 2026-11-17)");
-        let s = nightly.to_string_lossy();
-        assert!(s.contains("force-unwind-tables=no"));
-        assert!(s.contains("location-detail=none"));
-        assert!(!s.contains("fmt-debug=none"));
-    }
-
-    #[test]
-    fn query_rustc_version_handles_ok_empty_and_non_exec_paths() {
-        assert!(
-            query_rustc_version().is_ok_and(|v| String::from_utf8_lossy(&v).contains("rustc")),
-            "rustc --version must succeed"
-        );
-        assert!(query_rustc_version_from(&[]).is_err());
-        assert!(query_rustc_version_from(&[OsString::from("/")]).is_err());
-        assert!(query_rustc_version_from(&[OsString::from("__no_such_rustc__")]).is_err());
-        assert_eq!(
-            resolve_toolchain_bin("ZED_NO_SUCH_BIN_ENV", "__no_such_bin__"),
-            OsString::from("__no_such_bin__")
-        );
-    }
-}
+#[path = "rt_archive_tests.rs"]
+mod tests;

@@ -309,8 +309,15 @@ fn r9_vfs_pmu_negative_controls() -> TestRes {
         3,
         |n| n,
         |&n| {
+            // Fixed-size pure baseline (>= ~50k instructions, identical at 1x and 8x) keeps
+            // RetiredInstructions ratio ~1.0x so ExpectZero deterministically trips
+            // UnexpectedAllocation instead of VM PMU noise tripping WorkLimitExceeded.
+            let mut acc: u64 = 0;
+            for i in 0u64..16_384 {
+                acc = acc.wrapping_add(i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (i >> 3));
+            }
             let v: Vec<u64> = (0..n as u64).collect();
-            black_box(v.len())
+            black_box(acc.wrapping_add(v.len() as u64))
         },
     )?;
     assert!(
