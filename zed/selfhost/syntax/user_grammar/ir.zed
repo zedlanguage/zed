@@ -5,6 +5,19 @@
 
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
 
+import syntax.consts.{
+  ASCII_CR,
+  ASCII_DIGIT_0,
+  ASCII_DIGIT_9,
+  ASCII_LF,
+  ASCII_LOWER_A,
+  ASCII_LOWER_Z,
+  ASCII_SPACE,
+  ASCII_TAB,
+  ASCII_UPPER_A,
+  ASCII_UPPER_Z,
+};
+
 import span.types.{Span};
 
 /// Strict operating mode of a compiled user grammar.
@@ -61,10 +74,12 @@ type CharClass = #alpha | #digit | #alnum | #space | #any;
 /// ## Returns
 /// `true` iff [cp] belongs to [cc].
 char_class_matches(cc: CharClass, cp: int) -> bool = match cc {
-  #alpha -> cp >= 65 && cp <= 90 || cp >= 97 && cp <= 122,
-  #digit -> cp >= 48 && cp <= 57,
-  #alnum -> cp >= 65 && cp <= 90 || cp >= 97 && cp <= 122 || cp >= 48 && cp <= 57,
-  #space -> cp == 32 || cp == 9 || cp == 13 || cp == 10,
+  #alpha -> cp >= ASCII_UPPER_A && cp <= ASCII_UPPER_Z || cp >= ASCII_LOWER_A && cp <= ASCII_LOWER_Z,
+  #digit -> cp >= ASCII_DIGIT_0 && cp <= ASCII_DIGIT_9,
+  #alnum -> cp >= ASCII_UPPER_A && cp <= ASCII_UPPER_Z
+    || cp >= ASCII_LOWER_A && cp <= ASCII_LOWER_Z
+    || cp >= ASCII_DIGIT_0 && cp <= ASCII_DIGIT_9,
+  #space -> cp == ASCII_SPACE || cp == ASCII_TAB || cp == ASCII_CR || cp == ASCII_LF,
   #any -> true,
 };
 

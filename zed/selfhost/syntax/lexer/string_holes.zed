@@ -9,6 +9,16 @@
 //! non-string code slice of a hole is lexed once by [lex_hole_slice]; nested strings become one `#stringLit`
 //! token in the enclosing hole and get their own node, so no byte is scanned twice.
 
+import syntax.consts.{
+  ASCII_BACKSLASH,
+  ASCII_DOLLAR,
+  ASCII_DQUOTE,
+  ASCII_LBRACE,
+  ASCII_RBRACE,
+  ASCII_SLASH,
+  ASCII_STAR,
+};
+
 import span.types.{FileId};
 
 import intern.interner.{StringInterner};
@@ -242,9 +252,9 @@ extract_direct_string_holes(file: FileId, bytes: Bytes, tok_start: int, tok_end:
   if !valid || !range_has_hole_open(bytes, tok_start, tok_end) { (it, []) } else {
     ctx = ScanCtx(file:, bytes:, limit: tok_end);
     root_triple = tok_end >= tok_start + 6
-      && hole_byte(bytes, tok_start) == 34
-      && hole_byte(bytes, tok_start + 1) == 34
-      && hole_byte(bytes, tok_start + 2) == 34;
+      && hole_byte(bytes, tok_start) == ASCII_DQUOTE
+      && hole_byte(bytes, tok_start + 1) == ASCII_DQUOTE
+      && hole_byte(bytes, tok_start + 2) == ASCII_DQUOTE;
     root = scan_frame_open(0, tok_start, root_triple);
     nodes0: [ScannedString | #none] = [#none];
     r = loop {
@@ -331,13 +341,14 @@ step_scan_text(ctx: ScanCtx, i: int, st: ScanState) -> (ScanState, int) {
   f = st.top;
   b = hole_byte(ctx.bytes, i);
   triple_close = i + 2 < ctx.limit
-    && b == 34
-    && hole_byte(ctx.bytes, i + 1) == 34
-    && hole_byte(ctx.bytes, i + 2) == 34;
-  close_len = if f.triple && triple_close then 3 else if !f.triple && b == 34 then 1 else 0;
-  if close_len > 0 { (close_top_frame(ctx, st, i, i + close_len), i + close_len) } else if b == 92 {
-    (st, skip_escape(ctx.bytes, i, ctx.limit))
-  } else if b == 36 && i + 1 < ctx.limit && hole_byte(ctx.bytes, i + 1) == 123 {
+    && b == ASCII_DQUOTE
+    && hole_byte(ctx.bytes, i + 1) == ASCII_DQUOTE
+    && hole_byte(ctx.bytes, i + 2) == ASCII_DQUOTE;
+  close_len = if f.triple && triple_close then 3 else if !f.triple && b == ASCII_DQUOTE then 1 else 0;
+  if close_len > 0 { (close_top_frame(ctx, st, i, i + close_len), i + close_len) } else if b
+    == ASCII_BACKSLASH { (st, skip_escape(ctx.bytes, i, ctx.limit)) } else if b == ASCII_DOLLAR
+    && i + 1 < ctx.limit
+    && hole_byte(ctx.bytes, i + 1) == ASCII_LBRACE {
     // `${` ends the literal chunk and starts a hole at brace depth 1.
     hole_start = i + 2;
     top = f with {
@@ -399,23 +410,27 @@ step_scan_hole(ctx: ScanCtx, i: int, st: ScanState) -> (ScanState, int) {
   f = st.top;
   b = hole_byte(ctx.bytes, i);
   b1 = if i + 1 < ctx.limit then hole_byte(ctx.bytes, i + 1) else -1;
-  if b == 123 { (st with { top = f with { brace_depth = f.brace_depth + 1 } }, i + 1) } else if b == 125
+  if b == ASCII_LBRACE { (st with { top = f with { brace_depth = f.brace_depth + 1 } }, i + 1) } else if b
+    == ASCII_RBRACE
     && f.brace_depth == 1 {
     // The matching `}` closes the hole; literal text resumes after it.
     (f2, it2) = close_hole_at(ctx, i, f, st.it);
     (st with { top = f2 with { brace_depth = 0, chunk_start = i + 1 }, it = it2 }, i + 1)
-  } else if b == 125 {
+  } else if b == ASCII_RBRACE {
     (st with { top = f with { brace_depth = max(f.brace_depth - 1, 0) } }, i + 1)
-  } else if b == 34 {
+  } else if b == ASCII_DQUOTE {
     (f2, it2) = flush_code_slice(ctx, i, f, st.it);
-    inner_triple = i + 2 < ctx.limit && b1 == 34 && hole_byte(ctx.bytes, i + 2) == 34;
+    inner_triple = i + 2 < ctx.limit && b1 == ASCII_DQUOTE && hole_byte(ctx.bytes, i + 2) == ASCII_DQUOTE;
     child = scan_frame_open(st.nodes.len, i, inner_triple);
     (
       st with { parents = st.parents.push(f2), top = child, nodes = st.nodes.push(#none), it = it2 },
       child.open_end,
     )
-  } else if b == 47 && b1 == 47 { (st, skip_line_comment_to(ctx.bytes, i + 2, ctx.limit)) } else if b == 47
-    && b1 == 42 { (st, skip_nested_block_comment(ctx.bytes, i, ctx.limit)) } else { (st, i + 1) }
+  } else if b == ASCII_SLASH && b1 == ASCII_SLASH {
+    (st, skip_line_comment_to(ctx.bytes, i + 2, ctx.limit))
+  } else if b == ASCII_SLASH && b1 == ASCII_STAR {
+    (st, skip_nested_block_comment(ctx.bytes, i, ctx.limit))
+  } else { (st, i + 1) }
 }
 
 /// Lexes the pending code of the current hole up to [end].

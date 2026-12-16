@@ -12,6 +12,8 @@ import span.types.{Span, file_id_new, span_synthetic};
 
 import syntax.token.{FloatSuffix, float_suffix_split};
 
+import syntax.token_eq.{float_suffix_is_valid};
+
 import syntax.ast.{
   AstArena,
   arena_decl,
@@ -442,6 +444,7 @@ probe_api_prelude(src: Utf8String, prelude_off: int, dot: bool) -> (int | #none,
   mode: SyntaxMode = if dot then #dotAssign else #legacy;
   start: int | #none = if prelude_off < 0 then #none else prelude_off;
   (it, out) = parse_module_with_prelude(file_id_new(0), src, interner_new(), mode, start);
+  _ = float_suffix_is_valid("f32");
   _ = arena_stmt_target_exposed(out.arena, 0, 0);
   _ = arena_inherited_interface_fields(out.arena, sym_id(0));
   _ = arena_interface_imported_field_bindings(out.arena, []);

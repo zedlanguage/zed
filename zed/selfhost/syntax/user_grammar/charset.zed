@@ -9,6 +9,19 @@
 
 import ds.bit_ops.{bs_word_popcount};
 
+import syntax.consts.{
+  ASCII_DOT,
+  ASCII_LOWER_E,
+  ASCII_LOWER_F,
+  ASCII_LOWER_N,
+  ASCII_LOWER_T,
+  ASCII_MINUS,
+  ASCII_PLUS,
+  ASCII_UPPER_E,
+};
+
+local ASCII_LOWER_I = 105;
+
 import syntax.user_grammar.ir.{CharClass, ScalarType};
 
 local CS_ALPHA_WORD = 0x07FF_FFFE;
@@ -338,16 +351,16 @@ charset_from_char_class(cc: CharClass) -> CharSet256 = match cc {
 /// ## Returns
 /// First-character [CharSet256].
 charset_from_text_scalar_first(sc: ScalarType) -> CharSet256 = match sc {
-  #bool -> charset_insert_byte(charset_insert_byte(charset_empty(), 116), 102),
+  #bool -> charset_insert_byte(charset_insert_byte(charset_empty(), ASCII_LOWER_T), ASCII_LOWER_F),
   #f64 -> charset_insert_byte(
-    charset_insert_byte(charset_insert_byte(charset_from_char_class(#digit), 45), 105),
-    110,
+    charset_insert_byte(charset_insert_byte(charset_from_char_class(#digit), ASCII_MINUS), ASCII_LOWER_I),
+    ASCII_LOWER_N,
   ),
   #f32 -> charset_insert_byte(
-    charset_insert_byte(charset_insert_byte(charset_from_char_class(#digit), 45), 105),
-    110,
+    charset_insert_byte(charset_insert_byte(charset_from_char_class(#digit), ASCII_MINUS), ASCII_LOWER_I),
+    ASCII_LOWER_N,
   ),
-  _ -> charset_insert_byte(charset_from_char_class(#digit), 45),
+  _ -> charset_insert_byte(charset_from_char_class(#digit), ASCII_MINUS),
 };
 
 /// Returns the continuation-character set that could extend a greedy text [ScalarType].
@@ -363,13 +376,19 @@ charset_from_text_scalar_continue(sc: ScalarType) -> CharSet256 = match sc {
   #bool -> charset_empty(),
   #f64 -> {
     s0 = charset_from_char_class(#digit);
-    s1 = charset_insert_byte(charset_insert_byte(charset_insert_byte(s0, 46), 101), 69);
-    charset_insert_byte(charset_insert_byte(s1, 43), 45)
+    s1 = charset_insert_byte(
+      charset_insert_byte(charset_insert_byte(s0, ASCII_DOT), ASCII_LOWER_E),
+      ASCII_UPPER_E,
+    );
+    charset_insert_byte(charset_insert_byte(s1, ASCII_PLUS), ASCII_MINUS)
   },
   #f32 -> {
     s0 = charset_from_char_class(#digit);
-    s1 = charset_insert_byte(charset_insert_byte(charset_insert_byte(s0, 46), 101), 69);
-    charset_insert_byte(charset_insert_byte(s1, 43), 45)
+    s1 = charset_insert_byte(
+      charset_insert_byte(charset_insert_byte(s0, ASCII_DOT), ASCII_LOWER_E),
+      ASCII_UPPER_E,
+    );
+    charset_insert_byte(charset_insert_byte(s1, ASCII_PLUS), ASCII_MINUS)
   },
   _ -> charset_from_char_class(#digit),
 };

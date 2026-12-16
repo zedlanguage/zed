@@ -5,6 +5,8 @@
 
 import ds.id.{int_to_str};
 
+import syntax.consts.{ASCII_BACKSLASH, ASCII_CR, ASCII_DQUOTE, ASCII_LF, ASCII_SPACE, ASCII_TAB};
+
 import syntax.error.{SyntaxError};
 
 import syntax.user_grammar.ir.{GrammarMode, grammar_mode_as_str};
@@ -16,6 +18,10 @@ local UTF8_CONT_TAG = 0x80;
 local UTF8_LEAD2_MAX = 0xE0;
 
 local UTF8_LEAD3_MAX = 0xF0;
+
+local ASCII_DEL = 127;
+
+local ASCII_END = 128;
 
 /// Payload of `GrammarParseError::UnexpectedToken`.
 ///
@@ -342,16 +348,18 @@ format_debug_str(s: Utf8String) -> Utf8String {
     initial .out = "";
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
-    chunk = if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 10 { "\\n" } else if b == 13 {
-      "\\r"
-    } else if b == 9 { "\\t" } else if b == 0 { "\\0" } else if b < 32 || b == 127 {
-      "\\u{" ++ hex_u32_lower(b) ++ "}"
-    } else if b >= 32 && b < 128 { from_codepoint(b) } else {
+    chunk = if b == ASCII_DQUOTE { "\\\"" } else if b == ASCII_BACKSLASH { "\\\\" } else if b == ASCII_LF {
+      "\\n"
+    } else if b == ASCII_CR { "\\r" } else if b == ASCII_TAB { "\\t" } else if b == 0 { "\\0" } else if b
+      < ASCII_SPACE
+      || b == ASCII_DEL { "\\u{" ++ hex_u32_lower(b) ++ "}" } else if b >= ASCII_SPACE && b < ASCII_END {
+      from_codepoint(b)
+    } else {
       // Preserve valid non-ASCII UTF-8 bytes as a slice; handled below in byte order.
       ""
     };
     if bitAnd(b, UTF8_CONT_MASK) != UTF8_CONT_TAG {
-      if b >= 128 {
+      if b >= ASCII_END {
         w = if b < UTF8_LEAD2_MAX then 2 else if b < UTF8_LEAD3_MAX then 3 else 4;
         seg = str_from_bytes(bs.slice(i, min(i + w, bs.len))) else #badEncoding -> "";
         out' = out ++ seg;

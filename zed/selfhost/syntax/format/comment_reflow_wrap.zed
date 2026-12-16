@@ -3,6 +3,16 @@
 //!
 //! Mirrors: crates/zed-syntax/src/format/comment_reflow_wrap.rs
 
+import syntax.consts.{
+  ASCII_DOT,
+  ASCII_EQ,
+  ASCII_HASH,
+  ASCII_MINUS,
+  ASCII_RPAREN,
+  ASCII_STAR,
+  ASCII_UNDERSCORE,
+};
+
 import syntax.format.text_util.{is_unicode_ws, join_balanced, str_starts_with};
 
 import syntax.lexer.scanner.{is_ascii_digit, utf8_char_at};
@@ -31,10 +41,10 @@ local starts_markdown_block_trigger(tok: Utf8String) -> bool {
         && loop i {
           initial .ok = true;
           while i < n && ok;
-          ok' = (bs[i] else #outOfBounds -> 0) == 35;
+          ok' = (bs[i] else #outOfBounds -> 0) == ASCII_HASH;
         }.ok;
       b0 = bs[0] else #outOfBounds -> 0;
-      all_rule = (b0 == 45 || b0 == 42 || b0 == 95 || b0 == 61)
+      all_rule = (b0 == ASCII_MINUS || b0 == ASCII_STAR || b0 == ASCII_UNDERSCORE || b0 == ASCII_EQ)
         && loop i {
           initial .ok = true;
           while i < n && ok;
@@ -47,7 +57,7 @@ local starts_markdown_block_trigger(tok: Utf8String) -> bool {
           d' = d + 1;
         }.d;
         last_b = bs[digits] else #outOfBounds -> 0;
-        digits >= 1 && digits <= 4 && n == digits + 1 && (last_b == 46 || last_b == 41)
+        digits >= 1 && digits <= 4 && n == digits + 1 && (last_b == ASCII_DOT || last_b == ASCII_RPAREN)
       }
     }
   }

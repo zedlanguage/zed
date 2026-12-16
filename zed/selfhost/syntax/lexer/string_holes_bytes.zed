@@ -6,6 +6,8 @@
 //! token: hole-byte reads, character-boundary checks, the hole-opener precheck, and the skips over escapes,
 //! line comments, and nested block comments. Each helper is `O(1)` or linear in the bytes it skips.
 
+import syntax.consts.{ASCII_DOLLAR, ASCII_LBRACE, ASCII_SLASH, ASCII_STAR};
+
 import syntax.lexer.scanner.{utf8_char_at, is_line_break};
 
 local UTF8_ASCII_LIMIT = 0x80;
@@ -50,7 +52,7 @@ is_char_boundary(bs: Bytes, i: int) -> bool {
 range_has_hole_open(bs: Bytes, a: int, b: int) -> bool {
   r = loop {
     initial .i: int = a;
-    while i + 1 < b && !(hole_byte(bs, i) == 36 && hole_byte(bs, i + 1) == 123);
+    while i + 1 < b && !(hole_byte(bs, i) == ASCII_DOLLAR && hole_byte(bs, i + 1) == ASCII_LBRACE);
     i' = i + 1;
   };
   r.i + 1 < b
@@ -112,10 +114,10 @@ skip_nested_block_comment(bs: Bytes, start: int, limit: int) -> int {
     while i < limit && depth > 0;
     b = hole_byte(bs, i);
     b1 = if i + 1 < limit then hole_byte(bs, i + 1) else -1;
-    if b == 47 && b1 == 42 {
+    if b == ASCII_SLASH && b1 == ASCII_STAR {
       depth' = depth + 1;
       i' = i + 2;
-    } else if b == 42 && b1 == 47 {
+    } else if b == ASCII_STAR && b1 == ASCII_SLASH {
       depth' = depth - 1;
       i' = i + 2;
     } else {

@@ -3,6 +3,16 @@
 //!
 //! Mirrors: crates/zed-syntax/src/format/doc.rs
 
+import syntax.consts.{
+  ASCII_BACKSLASH,
+  ASCII_CR,
+  ASCII_DOLLAR,
+  ASCII_DQUOTE,
+  ASCII_LBRACE,
+  ASCII_LF,
+  ASCII_TAB,
+};
+
 import syntax.lexer.scanner.{bytes_text, utf8_char_at};
 
 local CP_NEL = 0x85;
@@ -458,10 +468,10 @@ local interp_char_escape(
   cp: int,
   step: int,
   followed_by_hole: bool,
-) -> Utf8String | #none = if cp == 10 { "\\n" } else if cp == 13 { "\\r" } else if cp == 9 {
-  "\\t"
-} else if cp == 0 { "\\0" } else if cp == 92 { "\\\\" } else if cp == 34 { "\\\"" } else if cp == 36
-  && (pos + step < n && (bs[pos + step] else #outOfBounds -> -1) == 123
+) -> Utf8String | #none = if cp == ASCII_LF { "\\n" } else if cp == ASCII_CR { "\\r" } else if cp
+  == ASCII_TAB { "\\t" } else if cp == 0 { "\\0" } else if cp == ASCII_BACKSLASH { "\\\\" } else if cp
+  == ASCII_DQUOTE { "\\\"" } else if cp == ASCII_DOLLAR
+  && (pos + step < n && (bs[pos + step] else #outOfBounds -> -1) == ASCII_LBRACE
     || pos + step >= n && followed_by_hole) { "\\$" } else if cp <= CP_ASCII_CTRL_MAX || cp >= CP_ASCII_DEL {
   unicode_escape_text(cp)
 } else { #none };
