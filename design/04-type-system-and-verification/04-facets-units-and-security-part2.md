@@ -40,31 +40,29 @@ Unannotated numeric literals and unitless values carry no unit fact; they act as
 
 The argument to `units(...)`, `assumedUnits(...)`, and `.to(...)` must be a compile-time string matching the `UnitText` grammar:
 
-```zed
-type NonzeroDigit = Utf8String matching grammar { "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" };
+<pre><code><b>type</b> NonzeroDigit = <b>Utf8String</b> matching <b>grammar</b> { "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" };
 
-type Nonzero = Utf8String matching grammar { "0"* NonzeroDigit digit* };
+<b>type</b> Nonzero = <b>Utf8String</b> matching <b>grammar</b> { "0"* NonzeroDigit digit* };
 
-type UnitSym = Utf8String matching grammar { "°" alpha* | "%" | "℃" | "′" | "″" | "'" | "\"" };
+<b>type</b> UnitSym = <b>Utf8String</b> matching <b>grammar</b> { "°" alpha* | "%" | "℃" | "′" | "″" | "'" | "\"" };
 
-type UnitName = Utf8String matching grammar { alpha (alpha | digit | "_")* | UnitSym };
+<b>type</b> UnitName = <b>Utf8String</b> matching <b>grammar</b> { alpha (alpha | digit | "_")* | UnitSym };
 
-type UnitKind = Utf8String matching grammar { "#" alpha (alpha | digit | "_")* };
+<b>type</b> UnitKind = <b>Utf8String</b> matching <b>grammar</b> { "#" alpha (alpha | digit | "_")* };
 
-type UnitPower = Utf8String matching grammar { "-"? digit+ | "(" "-"? digit+ "/" Nonzero ")" };
+<b>type</b> UnitPower = <b>Utf8String</b> matching <b>grammar</b> { "-"? digit+ | "(" "-"? digit+ "/" Nonzero ")" };
 
-type UnitFactor = Utf8String matching grammar { UnitName ("^" UnitPower)? };
+<b>type</b> UnitFactor = <b>Utf8String</b> matching <b>grammar</b> { UnitName ("^" UnitPower)? };
 
-type UnitProduct = Utf8String matching grammar { UnitFactor sep (" " | "*" | "·") };
+<b>type</b> UnitProduct = <b>Utf8String</b> matching <b>grammar</b> { UnitFactor sep (" " | "*" | "·") };
 
-type UnitDenom = Utf8String matching grammar { UnitFactor | "(" UnitProduct ")" };
+<b>type</b> UnitDenom = <b>Utf8String</b> matching <b>grammar</b> { UnitFactor | "(" UnitProduct ")" };
 
-type UnitLinear = Utf8String matching grammar { (UnitProduct | "1") ("/" UnitDenom)? };
+<b>type</b> UnitLinear = <b>Utf8String</b> matching <b>grammar</b> { (UnitProduct | "1") ("/" UnitDenom)? };
 
-type UnitLog = Utf8String matching grammar { ("log10" | "log2" | "log") "(" UnitLinear ")" };
+<b>type</b> UnitLog = <b>Utf8String</b> matching <b>grammar</b> { ("log10" | "log2" | "log") "(" UnitLinear ")" };
 
-type UnitText = Utf8String matching grammar { UnitLog | UnitLinear (" " UnitKind)? | UnitKind | "" };
-```
+<b>type</b> UnitText = <b>Utf8String</b> matching <b>grammar</b> { UnitLog | UnitLinear (" " UnitKind)? | UnitKind | "" };</code></pre>
 
 *Normative grammar constraints:*
 - Accepted examples: `"m^2 s^-1"`, `"kg m/s^2"`, `"J/(kg K)"`, `"m^(3/2)"`, `"1/s"`, `""`, `"μm"`, `"Å"`, `"kΩ"`, `"%"`, `"°C"`, `"N m #torque"`, `"#ratio"`, `"log(m)"`, `"log10(mol/L)"`, `"log2(1/s)"`, `"log(1)"`, `"char16"`.
@@ -75,24 +73,22 @@ type UnitText = Utf8String matching grammar { UnitLog | UnitLinear (" " UnitKind
 
 Every unit name must be declared at top level in scope by a compile-time-constant `UnitDef` or `UnitSpelling`:
 
-```zed
-struct UnitDef {
+<pre><code><b>struct</b> UnitDef {
   name: UnitName,
-  unit: UnitText | #base,
-  factor: rat = 1r,
-  piPower: int = 0,
-  offset: rat = 0r,
-  ascii: UnitName | #none = #none,
+  <b>unit</b>: UnitText | <b>#base</b>,
+  factor: <b>rat</b> = 1r,
+  piPower: <b>int</b> = 0,
+  offset: <b>rat</b> = 0r,
+  ascii: UnitName | <b>#none</b> = <b>#none</b>,
   symbols: [UnitName] = [],
   words: [UnitName] = [],
   prefixes: [UnitName] = [],
-  law positive() = factor > 0r,
-  law baseIsOne() = (unit == #base).implies(factor == 1r && piPower == 0 && offset == 0r),
+  law positive() = factor &gt; 0r,
+  law baseIsOne() = (<b>unit</b> == <b>#base</b>).implies(factor == 1r &amp;&amp; piPower == 0 &amp;&amp; offset == 0r),
   law pointUnprefixed() = (offset != 0r).implies(prefixes == []),
 }
 
-struct UnitSpelling { spelling: UnitName, means: UnitText }
-```
+<b>struct</b> UnitSpelling { spelling: UnitName, means: UnitText }</code></pre>
 
 - **Classification:**
   - `unit: #base` defines a new coordinate axis in $\mathbb{Q}^n$. (`unit` has no default so omitting a definition cannot silently mint a new coordinate.)

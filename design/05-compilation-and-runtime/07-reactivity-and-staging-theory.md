@@ -111,9 +111,7 @@ Reactivity and partial evaluation trade across **four distinct resource axes** w
 
 Users may also supply explicit overrides on `@reactive(...)` or in `zed.manifest`, e.g.:
 
-```zed
-@reactive(profile: #playground, memoBytes: 8_388_608, lutBytes: 16_384, memWeight: 2)
-```
+<pre><code><b><i>@reactive</i></b>(profile: <b>#playground</b>, memoBytes: 8_388_608, lutBytes: 16_384, memWeight: 2)</code></pre>
 
 ---
 

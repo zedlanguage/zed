@@ -90,19 +90,17 @@ Normative reachability, isolation, and refactoring laws:
    Any violation **MUST** fail closed with a structured collision diagnostic without silent capture.
 5. **Per-Symbol Incremental Cutoff Invariant:** A downstream unit's resolved bindings depend exclusively on the alpha-normalized per-symbol fingerprints of its outgoing `(target_unit, symbol_name, Namespace)` queries (including absent-symbol queries for wildcard/import tiers). Whenever every queried entry has an identical fingerprint after an upstream edit, downstream resolution is bit-for-bit identical and cuts off without recompilation.
 
-```zed
-struct Point { x: int, y: int }
+<pre><code><b>struct</b> Point { x: <b>int</b>, y: <b>int</b> }
 
-Point.norm -> int = this.x + this.y;
+Point.norm -&gt; <b>int</b> = this.x + this.y;
 
-scope_demo(p: Point) -> int {
+scope_demo(p: Point) -&gt; <b>int</b> {
   inner = {
     x = p.x + 1;
     x + p.norm()
   };
   inner
-}
-```
+}</code></pre>
 
 ---
 
@@ -235,36 +233,34 @@ Normative grammar-block rules:
 
 Inspired by the Viewpoints Research Institute STEPS TCP/IP stack (Jeff Moser, *"Towards Moore's Law Software, Part 3 of 3"*), Zed's bijective binary grammars declare both the 160-bit RFC 791 IPv4 header and 160-bit RFC 793 TCP header directly from their bit-level wire diagrams with zero manual bit-packing. The complete, runnable, 4-way verified module lives in [`../../zed/lib/net/tcp_ip_stack.zed`](../../zed/lib/net/tcp_ip_stack.zed):
 
-```zed
-struct IpHeader grammar {
-  version: u8 with bits(4) with bitorder(#msb)
-  headerSize: u8 with bits(4) with bitorder(#msb)
-  typeOfService: u8
-  length: u16 with endian(#big)
-  identification: u16 with endian(#big)
-  flags: u8 with bits(3) with bitorder(#msb)
-  offset: u16 with bits(13) with endian(#big) with bitorder(#msb)
-  timeToLive: u8
-  protocol: u8
-  checksum: u16 with endian(#big)
-  sourceAddress: u32 with endian(#big)
-  destinationAddress: u32 with endian(#big)
+<pre><code><b>struct</b> IpHeader <b>grammar</b> {
+  version: <b>u8</b> <b>with</b> bits(4) <b>with</b> bitorder(<b>#msb</b>)
+  headerSize: <b>u8</b> <b>with</b> bits(4) <b>with</b> bitorder(<b>#msb</b>)
+  typeOfService: <b>u8</b>
+  length: <b>u16</b> <b>with</b> endian(<b>#big</b>)
+  identification: <b>u16</b> <b>with</b> endian(<b>#big</b>)
+  flags: <b>u8</b> <b>with</b> bits(3) <b>with</b> bitorder(<b>#msb</b>)
+  offset: <b>u16</b> <b>with</b> bits(13) <b>with</b> endian(<b>#big</b>) <b>with</b> bitorder(<b>#msb</b>)
+  timeToLive: <b>u8</b>
+  protocol: <b>u8</b>
+  checksum: <b>u16</b> <b>with</b> endian(<b>#big</b>)
+  sourceAddress: <b>u32</b> <b>with</b> endian(<b>#big</b>)
+  destinationAddress: <b>u32</b> <b>with</b> endian(<b>#big</b>)
 }
 
-struct TcpHeader grammar {
-  sourcePort: u16 with endian(#big)
-  destinationPort: u16 with endian(#big)
-  sequenceNumber: u32 with endian(#big)
-  acknowledgementNumber: u32 with endian(#big)
-  offset: u8 with bits(4) with bitorder(#msb)
-  reserved: u8 with bits(3) with bitorder(#msb)
-  ecn: u8 with bits(3) with bitorder(#msb)
-  controlBits: u8 with bits(6) with bitorder(#msb)
-  window: u16 with endian(#big)
-  checksum: u16 with endian(#big)
-  urgentPointer: u16 with endian(#big)
-}
-```
+<b>struct</b> TcpHeader <b>grammar</b> {
+  sourcePort: <b>u16</b> <b>with</b> endian(<b>#big</b>)
+  destinationPort: <b>u16</b> <b>with</b> endian(<b>#big</b>)
+  sequenceNumber: <b>u32</b> <b>with</b> endian(<b>#big</b>)
+  acknowledgementNumber: <b>u32</b> <b>with</b> endian(<b>#big</b>)
+  offset: <b>u8</b> <b>with</b> bits(4) <b>with</b> bitorder(<b>#msb</b>)
+  reserved: <b>u8</b> <b>with</b> bits(3) <b>with</b> bitorder(<b>#msb</b>)
+  ecn: <b>u8</b> <b>with</b> bits(3) <b>with</b> bitorder(<b>#msb</b>)
+  controlBits: <b>u8</b> <b>with</b> bits(6) <b>with</b> bitorder(<b>#msb</b>)
+  window: <b>u16</b> <b>with</b> endian(<b>#big</b>)
+  checksum: <b>u16</b> <b>with</b> endian(<b>#big</b>)
+  urgentPointer: <b>u16</b> <b>with</b> endian(<b>#big</b>)
+}</code></pre>
 
 From those two declarations alone, Zed generates:
 - `IpHeader.parseBytes(raw)` / `ip.serializeBytes` and `TcpHeader.parseBytes(raw)` / `tcp.serializeBytes`,
@@ -273,18 +269,16 @@ From those two declarations alone, Zed generates:
 
 Packet framing, RFC 1071 ones'-complement checksum verification, a stateless/reactive `tcp_ip_step(services, raw)` responder (`SYN -> SYN|ACK`, `REQ -> ACK|PSH|FIN` with handler output, `FIN|ACK -> ACK`, bare `ACK -> #ignored`, unregistered port `-> RST|ACK`), and a port-13 RFC 867 DAYTIME service calling example compose directly on top of the derived codecs without any unsafe code or external runtime capabilities (`PortCaps = []`):
 
-```zed
-daytime_receive(ip: IpHeader, tcp: TcpHeader, req: Bytes) -> Bytes {
+<pre><code>daytime_receive(ip: IpHeader, tcp: TcpHeader, req: <b>Bytes</b>) -&gt; <b>Bytes</b> {
   _ = (ip, tcp, req);
   "Fri 11 Dec 2026 21:05:00 UTC\n".bytes()
 }
 
-services = { 13 -> daytime_receive };
+services = { 13 -&gt; daytime_receive };
 
-syn_pkt = encode_tcp_ip_packet(client_ip, server_ip, 49152, 13, 1000, 0, TCP_SYN, 65535, Bytes());
+syn_pkt = encode_tcp_ip_packet(client_ip, server_ip, 49152, 13, 1000, 0, TCP_SYN, 65535, <b>Bytes</b>());
 
-syn_ack = tcp_ip_step(services, syn_pkt);  // SYN|ACK (controlBits == 18)
-```
+syn_ack = tcp_ip_step(services, syn_pkt);  <i>// SYN|ACK (controlBits == 18)</i></code></pre>
 
 Execute the complete loopback handshake, DAYTIME request/reply, teardown, closed-port `RST|ACK` probe, and exact wire round-trip check directly via:
 

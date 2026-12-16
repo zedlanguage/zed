@@ -50,8 +50,30 @@ fn diags(u: &CompiledUnit) -> Vec<String> {
         .collect()
 }
 
+fn unescape_gfm_html(s: &str) -> String {
+    s.replace("<b>", "")
+        .replace("</b>", "")
+        .replace("<i>", "")
+        .replace("</i>", "")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+}
+
+fn strip_base_indent(line: &str, base_indent: usize) -> &str {
+    if base_indent > 0
+        && line.len() >= base_indent
+        && line.as_bytes()[..base_indent].iter().all(|&b| b == b' ')
+    {
+        &line[base_indent..]
+    } else {
+        line
+    }
+}
+
 fn extract_zed_fences(md: &str) -> Vec<(usize, String, bool)> {
-    let (mut out, mut active, mut buf) = (Vec::new(), None, String::new());
+    let (mut out, mut active, mut in_pre, mut buf) = (Vec::new(), None, None, String::new());
     for (i, line) in md.lines().enumerate() {
         let indent_len = line.len() - line.trim_start_matches(' ').len();
         let t = line.trim();
@@ -64,15 +86,18 @@ fn extract_zed_fences(md: &str) -> Vec<(usize, String, bool)> {
                 active = None;
                 buf.clear();
             } else if is_zed {
-                let stripped = if base_indent > 0
-                    && line.len() >= base_indent
-                    && line.as_bytes()[..base_indent].iter().all(|&b| b == b' ')
-                {
-                    &line[base_indent..]
-                } else {
-                    line
-                };
-                buf.push_str(stripped);
+                buf.push_str(strip_base_indent(line, base_indent));
+                buf.push('\n');
+            }
+        } else if let Some(start) = in_pre {
+            if let Some(before) = line.strip_suffix("</code></pre>") {
+                buf.push_str(&unescape_gfm_html(before));
+                buf.push('\n');
+                let neg = buf.contains('✗');
+                out.push((start, std::mem::take(&mut buf), neg));
+                in_pre = None;
+            } else {
+                buf.push_str(&unescape_gfm_html(line));
                 buf.push('\n');
             }
         } else if let Some(rest) = t.strip_prefix("```") {
@@ -80,6 +105,18 @@ fn extract_zed_fences(md: &str) -> Vec<(usize, String, bool)> {
             let is_zed = tag == "zed" || tag.starts_with("zed ");
             active = Some((i + 1, is_zed, indent_len));
             buf.clear();
+        } else if let Some(rest) = t.strip_prefix("<pre><code>") {
+            if let Some(inner) = rest.strip_suffix("</code></pre>") {
+                let mut body = unescape_gfm_html(inner);
+                body.push('\n');
+                let neg = body.contains('✗');
+                out.push((i + 1, body, neg));
+            } else {
+                buf.clear();
+                buf.push_str(&unescape_gfm_html(rest));
+                buf.push('\n');
+                in_pre = Some(i + 1);
+            }
         }
     }
     out
@@ -940,7 +977,7 @@ fn check_cited_repo_paths(root: &Path) -> TestRes {
 fn t05_design_spec_impl_facts_match_crates() -> TestRes {
     let root = repo_root()?;
     let rule_count = all_rules().len();
-    if rule_count != 387 || lookup_rule("E_TYPED_HOLE").is_none() {
+    if rule_count != 393 || lookup_rule("E_TYPED_HOLE").is_none() {
         return Err(format!(
             "diag catalog mismatch: count={rule_count}, E_TYPED_HOLE={}",
             lookup_rule("E_TYPED_HOLE").is_some()

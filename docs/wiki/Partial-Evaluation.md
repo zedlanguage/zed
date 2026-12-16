@@ -65,23 +65,21 @@ In **C/C++** and **Rust**, conditional compilation uses a separate preprocessor 
 
 **After (Zed — ordinary typed `match` on `S0` `TargetSpec`, dead arms erased by `GuardSelect`):**
 
-```zed
-// Zed: every branch is type-checked on every host; GuardSelect prunes dead OS arms at S0.
-// Unreachable target imports, capability grants, and runtime helpers drop to 0 bytes.
-struct TargetSpec {
-  os: #macos | #linux | #windows | #wasi,
-  arch: #aarch64 | #x86_64,
+<pre><code><i>// Zed: every branch is type-checked on every host; GuardSelect prunes dead OS arms at S0.</i>
+<i>// Unreachable target imports, capability grants, and runtime helpers drop to 0 bytes.</i>
+<b>struct</b> <b>TargetSpec</b> {
+  os: <b>#macos</b> | <b>#linux</b> | <b>#windows</b> | <b>#wasi</b>,
+  arch: <b>#aarch64</b> | <b>#x86_64</b>,
 }
 
-pick_page_size(target: TargetSpec) -> int {
-  match target.os {
-    #macos -> if target.arch == #aarch64 then 16384 else 4096,
-    #linux -> 4096,
-    #windows -> 4096,
-    #wasi -> 65536,
+pick_page_size(target: <b>TargetSpec</b>) -&gt; <b>int</b> {
+  <b>match</b> target.os {
+    <b>#macos</b> -&gt; <b>if</b> target.arch == <b>#aarch64</b> <b>then</b> 16384 <b>else</b> 4096,
+    <b>#linux</b> -&gt; 4096,
+    <b>#windows</b> -&gt; 4096,
+    <b>#wasi</b> -&gt; 65536,
   }
-}
-```
+}</code></pre>
 
 When compiling for `aarch64-macos`, PE folds `pick_page_size(target)` to the literal constant `16384` and erases all other OS branches — while still type-checking every branch on Linux, macOS, and Windows builds alike.
 
@@ -119,19 +117,17 @@ def normalized_bucket(xs: list[int], idx: int, scale: int) -> int:
 
 **After (Zed — one `T | #failureAtom` semantics specialized by Domain PE):**
 
-```zed
-type PositiveScale = int[1..=1000];
+<pre><code><b>type</b> PositiveScale = <b>int</b>[1..=1000];
 
-// Caller with a statically bounded divisor: Domain PE proves `scale != 0` at S0.
-// `#divByZero` is pruned from the return union (`#outOfBounds` bubbles automatically).
-scale_item(xs: [int], idx: int, scale: PositiveScale) -> int | #outOfBounds =
-  xs[idx] div scale;
+<i>// Caller with a statically bounded divisor: Domain PE proves `scale != 0` at S0.</i>
+<i>// `#divByZero` is pruned from the return union (`#outOfBounds` bubbles automatically).</i>
+scale_item(xs: [<b>int</b>], idx: <b>int</b>, scale: PositiveScale) -&gt; <b>int</b> | <b>#outOfBounds</b> =
+  xs[idx] <b>div</b> scale;
 
-// Caller with an unrefined runtime divisor: `#divByZero` stays residual alongside
-// `#outOfBounds`, handled cleanly in a single comma-separated multi-arm `else` clause.
-safe_bucket(xs: [int], idx: int, scale: int) -> int =
-  (xs[idx] div scale) else #outOfBounds -> -1, #divByZero -> 0;
-```
+<i>// Caller with an unrefined runtime divisor: `#divByZero` stays residual alongside</i>
+<i>// `#outOfBounds`, handled cleanly in a single comma-separated multi-arm `else` clause.</i>
+safe_bucket(xs: [<b>int</b>], idx: <b>int</b>, scale: <b>int</b>) -&gt; <b>int</b> =
+  (xs[idx] <b>div</b> scale) <b>else</b> <b>#outOfBounds</b> -&gt; -1, <b>#divByZero</b> -&gt; 0;</code></pre>
 
 One semantics covers both ends of the scripting-to-systems spectrum: refine the domain and the check disappears statically; leave the input dynamic and the failure atom remains explicit and checked.
 
@@ -165,20 +161,18 @@ const fn dot_static<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
 
 **After (Zed — one ordinary function; `S0` dimensions specialize, `I1`/`W_D` dimensions run dynamically):**
 
-```zed
-// One pure Zed function — no `constexpr`, no template syntax, no separate runtime copy.
-dot(a: [f64], b: [f64]) -> f64 {
-  n = if a.len < b.len then a.len else b.len;
-  loop i {
-    initial acc = 0.0;
-    while i < n;
-    av = a[i] else #outOfBounds -> 0.0;
-    bv = b[i] else #outOfBounds -> 0.0;
+<pre><code><i>// One pure Zed function — no `constexpr`, no template syntax, no separate runtime copy.</i>
+dot(a: [<b>f64</b>], b: [<b>f64</b>]) -&gt; <b>f64</b> {
+  n = <b>if</b> a.len &lt; b.len <b>then</b> a.len <b>else</b> b.len;
+  <b>loop</b> i {
+    <b>initial</b> acc = 0.0;
+    <b>while</b> i &lt; n;
+    av = a[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0.0;
+    bv = b[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0.0;
     acc' = acc + av * bv;
     acc'
   }
-}
-```
+}</code></pre>
 
 When `a` and `b` have small `S0`-known lengths (or literal arrays), `mix` specializes and folds `dot` directly at compile time; when lengths arrive at runtime, the exact same function lowers to a tight native loop with `zed-domains` eliminating both `#outOfBounds` guards inside `i < n`.
 
@@ -197,21 +191,19 @@ runtime rule  -->  separate custom bytecode VM or ad-hoc JIT engine
 
 **After (Zed — one pure interpreter specialized at `S0` via `mix` or at runtime via `compile`):**
 
-```zed
-// 1. Build-time Futamura 1st projection: declarative pure-Zed grammar derives both
-//    parser and serializer, specialized at S0 into zero-allocation native byte loads/stores.
-struct GgufHeader grammar {
+<pre><code><i>// 1. Build-time Futamura 1st projection: declarative pure-Zed grammar derives both</i>
+<i>//    parser and serializer, specialized at S0 into zero-allocation native byte loads/stores.</i>
+<b>struct</b> GgufHeader <b>grammar</b> {
   bytes(0x47, 0x47, 0x55, 0x46)
-  version: u32 with endian(#little)
-  tensor_count: u64 with endian(#little)
-  kv_count: u64 with endian(#little)
+  version: <b>u32</b> <b>with</b> endian(<b>#little</b>)
+  tensor_count: <b>u64</b> <b>with</b> endian(<b>#little</b>)
+  kv_count: <b>u64</b> <b>with</b> endian(<b>#little</b>)
 }
 
-// 2. Runtime specialization: `compile(...)` invokes the exact same verified `mix` pipeline
-//    on a late-arriving `I1` rule or threshold, emitting content-hashed W^X native code.
-make_threshold_filter(cutoff: int) -> (int -> bool) =
-  compile((x: int) -> x >= cutoff);
-```
+<i>// 2. Runtime specialization: `compile(...)` invokes the exact same verified `mix` pipeline</i>
+<i>//    on a late-arriving `I1` rule or threshold, emitting content-hashed W^X native code.</i>
+make_threshold_filter(cutoff: <b>int</b>) -&gt; (<b>int</b> -&gt; <b>bool</b>) =
+  compile((x: <b>int</b>) -&gt; x &gt;= cutoff);</code></pre>
 
 ---
 
@@ -231,14 +223,12 @@ In Zed, the runtime is parameterized by `BuildEnv` and `TargetSpec` at $`\mathbf
 
 In traditional ecosystems, symbolic differentiation, automatic differentiation, algebraic simplification, and dimensional analysis live in separate external libraries (SymPy, CasADi, Boost.Units) that either incur runtime AST overhead or rely on brittle C++ template metaprogramming. In Zed, `derivative`, `integral`, `simplify`, `grad`, `jvp`, `vjp`, and `hvp` operate over canonical hash-consed ZIR alongside SI and affine (`degC`) dimensional checking, then erase all unit metadata at $`\mathbf{S}_0`$ before machine code emission:
 
-```zed
-fall(t: f64 with units("s")) -> f64 with units("m") =
-  0.5 * (9.81 with units("m s^-2")) * t * t;
+<pre><code>fall(t: <b>f64</b> <b>with</b> <b>units</b>("s")) -&gt; <b>f64</b> <b>with</b> <b>units</b>("m") =
+  0.5 * (9.81 <b>with</b> <b>units</b>("m s^-2")) * t * t;
 
-// Specialized at S0: `derivative(fall)` simplifies to `9.81 * t` with unit `m s^-1`,
-// `grad`/`jvp` propagate units functorially, and unit metadata erases to a single `fmul`.
-speed_at(t: f64 with units("s")) -> f64 with units("m s^-1") = derivative(fall)(t);
-```
+<i>// Specialized at S0: `derivative(fall)` simplifies to `9.81 * t` with unit `m s^-1`,</i>
+<i>// `grad`/`jvp` propagate units functorially, and unit metadata erases to a single `fmul`.</i>
+speed_at(t: <b>f64</b> <b>with</b> <b>units</b>("s")) -&gt; <b>f64</b> <b>with</b> <b>units</b>("m s^-1") = derivative(fall)(t);</code></pre>
 
 ---
 
@@ -257,39 +247,37 @@ out = (w_fp * x).sum()
 
 **After (Zed — pure-Zed fused quantized dot, online softmax, and `vmap` specialized at $`\mathbf{S}_0`$):**
 
-```zed
-// Pure-Zed fused Q8 dequantize-dot + online softmax + vmap batching.
-// When block/scale parameters or batch functions are S0, PE specializes and fuses
-// dequantization into the inner GEMM / softmax reduction without temporary buffers.
-q8_dot_fused(q_weights: [int], scale: f64, x: [f64]) -> f64 {
-  n = if q_weights.len < x.len then q_weights.len else x.len;
-  loop i {
-    initial acc = 0.0;
-    while i < n;
-    qw = q_weights[i] else #outOfBounds -> 0;
-    xi = x[i] else #outOfBounds -> 0.0;
-    acc' = acc + (f64(qw) * scale) * xi;
+<pre><code><i>// Pure-Zed fused Q8 dequantize-dot + online softmax + vmap batching.</i>
+<i>// When block/scale parameters or batch functions are S0, PE specializes and fuses</i>
+<i>// dequantization into the inner GEMM / softmax reduction without temporary buffers.</i>
+q8_dot_fused(q_weights: [<b>int</b>], scale: <b>f64</b>, x: [<b>f64</b>]) -&gt; <b>f64</b> {
+  n = <b>if</b> q_weights.len &lt; x.len <b>then</b> q_weights.len <b>else</b> x.len;
+  <b>loop</b> i {
+    <b>initial</b> acc = 0.0;
+    <b>while</b> i &lt; n;
+    qw = q_weights[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
+    xi = x[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0.0;
+    acc' = acc + (<b>f64</b>(qw) * scale) * xi;
     acc'
   }
 }
 
-online_softmax_denom(logits: [f64]) -> f64 = loop i {
-  initial .m = -1.0e300;
-  initial .d = 0.0;
-  while i < logits.len;
-  v = logits[i] else #outOfBounds -> 0.0;
-  next_m = if v > m then v else m;
+online_softmax_denom(logits: [<b>f64</b>]) -&gt; <b>f64</b> = <b>loop</b> i {
+  <b>initial</b> .m = -1.0e300;
+  <b>initial</b> .d = 0.0;
+  <b>while</b> i &lt; logits.len;
+  v = logits[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0.0;
+  next_m = <b>if</b> v &gt; m <b>then</b> v <b>else</b> m;
   m' = next_m;
   d' = d * exp(m - next_m) + exp(v - next_m);
 }.d;
 
-vmap_f64(f: f64 -> f64, xs: [f64]) -> [f64] = loop i {
-  initial .out: [f64] = [];
-  while i < xs.len;
-  x = xs[i] else #outOfBounds -> 0.0;
+vmap_f64(f: <b>f64</b> -&gt; <b>f64</b>, xs: [<b>f64</b>]) -&gt; [<b>f64</b>] = <b>loop</b> i {
+  <b>initial</b> .out: [<b>f64</b>] = [];
+  <b>while</b> i &lt; xs.len;
+  x = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0.0;
   out' = out.push(f(x));
-}.out;
-```
+}.out;</code></pre>
 
 Because `q8_dot_fused`, `online_softmax_denom`, and `vmap_f64` are ordinary pure-Zed functions with explicit acyclic loop recurrences, `mix` specializes `S0`-known scale factors, block geometries, and mapped closures directly into tight native or GPU loops — fusing dequantization in registers and reusing `RC=1` output buffers in place without a separate kernel DSL.
 

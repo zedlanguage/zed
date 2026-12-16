@@ -14,13 +14,11 @@ Zed widens its single static checking engine from type inhabitation to program-w
 
 A **proposition** is a closed boolean Zed expression universally quantified over typed binders:
 
-```zed
-law addComm(a: int, b: int) = a + b == b + a;
+<pre><code>law addComm(a: <b>int</b>, b: <b>int</b>) = a + b == b + a;
 
-law sortIdempotent(xs: [int]) = xs.sort(asc x -> x).sort(asc x -> x) == xs.sort(asc x -> x);
+law sortIdempotent(xs: [<b>int</b>]) = xs.sort(asc x -&gt; x).sort(asc x -&gt; x) == xs.sort(asc x -&gt; x);
 
-law noOverdraft(s: Account, t: Txn where t.amount > 0) = (apply(s, t) else #rejected -> s).balance >= 0;
-```
+law noOverdraft(s: Account, t: Txn <b>where</b> t.amount &gt; 0) = (apply(s, t) <b>else</b> <b>#rejected</b> -&gt; s).balance &gt;= 0;</code></pre>
 
 *Normative rules:*
 1. **Exact `bool` body:** A law's body must have exact static type `bool`. A body carrying any unhandled failure atom (e.g., `bool | #divByZero` or `bool | #rejected`) is rejected at the law declaration; narrow a binder domain or handle the atom explicitly with `else #atom -> fallback`.
@@ -128,21 +126,19 @@ Records `Assumed(site)` beside the highest grade achieved by rungs 1–8. A waiv
 
 Proofs are erased compile-time values of the prelude union `Proof`, checked rule-by-rule by `zed-verify` following the LCF discipline (a bug in any tactic can never forge a `Proof`):
 
-```zed
-// Proof variants (rungs 1..=9): #eval (rung 1 enum), #domain (rung 2 Farkas/Chvátal witness), #rewrite
-// (equational step), #chain (transitivity), #cases (exhaustive split), #induction (`ih` in `step`), #use
-// (proved law), #implies (assume hypothesis), #reflect (verified reflection), #assume (rung 9 waiver).
-type Proof = #eval
-  | #domain(cert: LinearCert)
-  | #rewrite(rule: LawId, at: Path, bindings: Bindings)
-  | #chain(steps: [Proof], claims: [Zir])
-  | #cases(on: Zir, arms: Member -> Proof)
-  | #induction(on: Binder, base: Proof, step: Proof)
-  | #use(rule: LawId, args: [Zir])
-  | #implies(assume: Zir, then: Proof)
-  | #reflect(sound: LawId)
-  | #assume(why: Utf8String);
-```
+<pre><code><i>// Proof variants (rungs 1..=9): #eval (rung 1 enum), #domain (rung 2 Farkas/Chvátal witness), #rewrite</i>
+<i>// (equational step), #chain (transitivity), #cases (exhaustive split), #induction (`ih` in `step`), #use</i>
+<i>// (proved law), #implies (assume hypothesis), #reflect (verified reflection), #assume (rung 9 waiver).</i>
+<b>type</b> Proof = <b>#eval</b>
+  | <b>#domain</b>(cert: LinearCert)
+  | <b>#rewrite</b>(rule: LawId, at: Path, bindings: Bindings)
+  | <b>#chain</b>(steps: [Proof], claims: [Zir])
+  | <b>#cases</b>(on: Zir, arms: Member -&gt; Proof)
+  | <b>#induction</b>(on: Binder, base: Proof, step: Proof)
+  | <b>#use</b>(rule: LawId, args: [Zir])
+  | <b>#implies</b>(<b>assume</b>: Zir, <b>then</b>: Proof)
+  | <b>#reflect</b>(sound: LawId)
+  | <b>#assume</b>(why: <b>Utf8String</b>);</code></pre>
 
 `#domain(cert: LinearCert)` carries the compact 3-opcode Farkas / Gomory–Chvátal linear contradiction witness (`Premise(id)`, `NegatedGoal`, `Combine(w1, ref1, w2, ref2)` with exact positive weights and GCD-divide-and-floor tightening, plus exact congruence witnesses) produced by `zed-domains` ([Chapter 02 §3.3](./02-domains-and-solvers.md#33-sparse-relational-solvers-crateszed-domains-normative)).
 
@@ -262,26 +258,24 @@ Programs inspect type structure, constraint cells, and canonical ZIR graphs unif
 
 ### 8.2 `Shape` and Hash-Consed `Zir` DAG API
 
-```zed
-type Shape = #scalar(name: Utf8String, constraints: Constraints(_))
-  | #string(name: Utf8String, syntax: Grammar | #none, constraints: Constraints(_))
-  | #atom(name: Utf8String, payload: Type | #none)
-  | #struct(name: Utf8String | #none, fields: [Field], syntax: Grammar | #none)
-  | #interface(name: Utf8String, fields: [Field])
-  | #tuple(items: [Type])
-  | #union(name: Utf8String | #none, members: [Type])
-  | #morphism(guarantee: Type, permission: Type, value: Type)
-  | #function(params: [Param], result: Type)
-  | #refined(base: Type, predicate: Zir)
-  | #negation(of: Type)
-  | #intersection(parts: [Type]);
+<pre><code><b>type</b> Shape = <b>#scalar</b>(name: <b>Utf8String</b>, constraints: Constraints(_))
+  | <b>#string</b>(name: <b>Utf8String</b>, syntax: Grammar | <b>#none</b>, constraints: Constraints(_))
+  | <b>#atom</b>(name: <b>Utf8String</b>, payload: Type | <b>#none</b>)
+  | <b>#struct</b>(name: <b>Utf8String</b> | <b>#none</b>, fields: [Field], syntax: Grammar | <b>#none</b>)
+  | <b>#interface</b>(name: <b>Utf8String</b>, fields: [Field])
+  | <b>#tuple</b>(items: [Type])
+  | <b>#union</b>(name: <b>Utf8String</b> | <b>#none</b>, members: [Type])
+  | <b>#morphism</b>(<b>guarantee</b>: Type, permission: Type, value: Type)
+  | <b>#function</b>(params: [Param], result: Type)
+  | <b>#refined</b>(base: Type, predicate: Zir)
+  | <b>#negation</b>(of: Type)
+  | <b>#intersection</b>(parts: [Type]);
 
-struct Field { key: _, name: Utf8String, valueType: Type, default: Zir | #none, facets: [Zir] }
+<b>struct</b> Field { key: _, name: <b>Utf8String</b>, valueType: Type, default: Zir | <b>#none</b>, facets: [Zir] }
 
-// Note: `#positional` in `Param.kind` is an introspection atom distinguishing unnamed arrow parameter slots
-// from named slots (distinct from the retired `positional` declaration keyword).
-struct Param { name: Utf8String | #none, kind: #positional | #named, valueType: Type, default: Zir | #none }
-```
+<i>// Note: `#positional` in `Param.kind` is an introspection atom distinguishing unnamed arrow parameter slots</i>
+<i>// from named slots (distinct from the retired `positional` declaration keyword).</i>
+<b>struct</b> Param { name: <b>Utf8String</b> | <b>#none</b>, kind: <b>#positional</b> | <b>#named</b>, valueType: Type, default: Zir | <b>#none</b> }</code></pre>
 
 Every `Zir` node is hash-consed by canonical content address (`==` on `Zir` is $O(1)$ canonical identity). All `Zir` operations respect Zed's $O(n \log n)$ complexity ceiling:
 

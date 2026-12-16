@@ -99,16 +99,14 @@ The boolean facet `inexact(b)` (`inexact()` short for `inexact(true)`) is a stri
 
 `@approx(relErr: e)` and `@approx(absErr: e)` (with optional `prefer:` and `strategy:` hints that **never weaken** the stated error contract) permit target-specific fast numerical approximations on any pure numeric expression, reduction, or linear-algebra call.
 
-```zed
-// General non-matmul fast approximation (verified <= 1e-4 relative error on [-10.0, 10.0]):
-sigmoidApprox(x: f32[-10.0..=10.0]) -> f32 = @approx(relErr: 1e-4) 1.0f32 / (1.0f32 + exp(-x));
+<pre><code><i>// General non-matmul fast approximation (verified &lt;= 1e-4 relative error on [-10.0, 10.0]):</i>
+sigmoidApprox(x: <b>f32</b>[-10.0..=10.0]) -&gt; <b>f32</b> = <b><i>@approx</i></b>(relErr: 1e-4) 1.0<b>f32</b> / (1.0<b>f32</b> + exp(-x));
 
-// Provably overflow-free auto-integerization to Q-format fixed-point:
-biquadStep(x: f32[-1.0..=1.0], a1: f32[-2.0..=2.0], s1: f32[-4.0..=4.0]) -> f32 = @approx(
+<i>// Provably overflow-free auto-integerization to Q-format fixed-point:</i>
+biquadStep(x: <b>f32</b>[-1.0..=1.0], a1: <b>f32</b>[-2.0..=2.0], s1: <b>f32</b>[-4.0..=4.0]) -&gt; <b>f32</b> = <b><i>@approx</i></b>(
   absErr: 1e-4,
-  prefer: #fixed,
-) x - a1 * s1;
-```
+  prefer: <b>#fixed</b>,
+) x - a1 * s1;</code></pre>
 
 ### 4.1 Normative Error Contract
 
@@ -147,11 +145,9 @@ Rather than trusting unverified algebraic shortcuts, Zed verifies compound `@app
 
 `Fixed(intBits: m, fracBits: n)` (signed `Qm.n`, scale $2^{-n}$, range $[-2^{m-1}, 2^{m-1} - 2^{-n}]$; or unsigned `UFixed`) is a first-class **exact deterministic numeric carrier**:
 
-```zed
-type AudioSample = Fixed(intBits: 1, fracBits: 15);  // Q1.15 in i16: [-1.0, 1.0 - 2^-15]
+<pre><code><b>type</b> AudioSample = Fixed(intBits: 1, fracBits: 15);  <i>// Q1.15 in i16: [-1.0, 1.0 - 2^-15]</i>
 
-type Accum32 = Fixed(intBits: 9, fracBits: 23);  // Q9.23 in i32
-```
+<b>type</b> Accum32 = Fixed(intBits: 9, fracBits: 23);  <i>// Q9.23 in i32</i></code></pre>
 
 - **Exact bit-identical semantics:** Every operation is defined on scaled integers with widening intermediate products (`Qm1.n1 * Qm2.n2 -> Q(m1+m2).(n1+n2)`), exact alignment shifts, and unbiased ties-to-even shift rounding `(acc + (1 << (s - 1)) + ((acc >> s) & 1)) >> s`. `Fixed` executes identically in `zed-kernel`, native CPU SIMD, Wasm, GPU, and FPU-less `#mcu`/`#hdl` targets with zero FPU instructions.
 - **Static zero-overflow verification:** `zed-domains` derives exact worst-case integer bits $`m_i`$ for every intermediate node. Overflowing a declared fixed-point container is rejected at compile time with a concrete overflow witness.
@@ -163,28 +159,26 @@ type Accum32 = Fixed(intBits: 9, fracBits: 23);  // Q9.23 in i32
 
 For workloads that store and compute directly on quantized tensors (ML weights, KV caches, vector search, codecs, TinyML), `Quant(elem:, scale:)` defines **exact packed memory layout, block scale format, and dequantization semantics** composable with `[T; d...]` and `layout(...)`:
 
-```zed
-type WeightInt8 = Quant(elem: #i8, scale: #perChannel(axis: 0, scaleType: f32));
+<pre><code><b>type</b> WeightInt8 = Quant(elem: <b>#i8</b>, scale: <b>#perChannel</b>(axis: 0, scaleType: <b>f32</b>));
 
-type WeightInt4 = Quant(elem: #i4, scale: #group(size: 128, scaleType: f16, zeroPoint: #symmetric));
+<b>type</b> WeightInt4 = Quant(elem: <b>#i4</b>, scale: <b>#group</b>(size: 128, scaleType: <b>f16</b>, zeroPoint: <b>#symmetric</b>));
 
-type WeightBitNet = Quant(elem: #t1_58, scale: #perTensor(scaleType: f32));
+<b>type</b> WeightBitNet = Quant(elem: <b>#t1_58</b>, scale: <b>#perTensor</b>(scaleType: <b>f32</b>));
 
-type WeightBinary = Quant(elem: #i1, scale: #perChannel(axis: 0, scaleType: f16));
+<b>type</b> WeightBinary = Quant(elem: <b>#i1</b>, scale: <b>#perChannel</b>(axis: 0, scaleType: <b>f16</b>));
 
-type BlockMxFp4 = Quant(elem: #fp4_e2m1, scale: #mx(block: 32, scaleType: #e8m0));
+<b>type</b> BlockMxFp4 = Quant(elem: <b>#fp4_e2m1</b>, scale: <b>#mx</b>(block: 32, scaleType: <b>#e8m0</b>));
 
-type BlockMxFp6 = Quant(elem: #fp6_e2m3, scale: #mx(block: 32, scaleType: #e8m0));
+<b>type</b> BlockMxFp6 = Quant(elem: <b>#fp6_e2m3</b>, scale: <b>#mx</b>(block: 32, scaleType: <b>#e8m0</b>));
 
-type BlockMxFp8 = Quant(elem: #fp8_e4m3, scale: #mx(block: 32, scaleType: #e8m0));
+<b>type</b> BlockMxFp8 = Quant(elem: <b>#fp8_e4m3</b>, scale: <b>#mx</b>(block: 32, scaleType: <b>#e8m0</b>));
 
-type BlockNvFp4 = Quant(elem: #fp4_e2m1, scale: #nvfp4(block: 16, scaleType: #fp8_e4m3, outer: f32));
+<b>type</b> BlockNvFp4 = Quant(elem: <b>#fp4_e2m1</b>, scale: <b>#nvfp4</b>(block: 16, scaleType: <b>#fp8_e4m3</b>, outer: <b>f32</b>));
 
-quantizeWeights(w: [f32; m, n], seed: u64) -> [BlockNvFp4; m, n] = w.quantize(
+quantizeWeights(w: [<b>f32</b>; m, n], seed: <b>u64</b>) -&gt; [BlockNvFp4; m, n] = w.quantize(
   to: BlockNvFp4,
-  rounding: #stochastic(seed:),
-);
-```
+  rounding: <b>#stochastic</b>(seed:),
+);</code></pre>
 
 ### 6.1 Fixed-Width, Sub-Byte, and Ternary Integer Family (`IntWidth`)
 
@@ -234,17 +228,15 @@ To avoid ambiguous informal naming (`"bf8"`), Zed names every floating-point car
 
 On AI-focused GPUs where native `fp64` throughput is severely cut or absent (NVIDIA Blackwell B300 / RTX PRO 6000, AMD CDNA4/RDNA4, Apple Metal, WebGPU), Zed supports opt-in high-precision `fp64` matrix multiplication via **Generalized Ozaki Scheme II** (Chinese Remainder Theorem over low-precision integer/float matrix units, Mazumder–Calotoiu–Hoefler, `arXiv:2609.37693`):
 
-```zed
-// Standard opt-in Ozaki II fp64 emulation:
-fastDgemm(a: [f64; m, k], b: [f64; k, n]) -> [f64; m, n] = @approx(relErr: 1e-12, strategy: #ozaki2) a.matmul(
+<pre><code><i>// Standard opt-in Ozaki II fp64 emulation:</i>
+fastDgemm(a: [<b>f64</b>; m, k], b: [<b>f64</b>; k, n]) -&gt; [<b>f64</b>; m, n] = <b><i>@approx</i></b>(relErr: 1e-12, strategy: <b>#ozaki2</b>) a.matmul(
   b,
 );
 
-// Bitwise-exact fl(AB) when zed-domains proves row/column dynamic range <= 2^d:
-exactDgemm(a: [f64[1.0..=65536.0]; m, k], b: [f64[1.0..=65536.0]; k, n]) -> [f64; m, n] = @exactEmulate(
-  #ozaki2,
-) a.matmul(b);
-```
+<i>// Bitwise-exact fl(AB) when zed-domains proves row/column dynamic range &lt;= 2^d:</i>
+exactDgemm(a: [<b>f64</b>[1.0..=65536.0]; m, k], b: [<b>f64</b>[1.0..=65536.0]; k, n]) -&gt; [<b>f64</b>; m, n] = <b><i>@exactEmulate</i></b>(
+  <b>#ozaki2</b>,
+) a.matmul(b);</code></pre>
 
 ### 7.1 Algorithm and Optimal GEMM Counts ($`Q`$)
 
@@ -322,18 +314,16 @@ Every `f16` and `bf16` operation must produce exact IEEE bit-identity **includin
 
 **The Tensor Rule (normative):** A vector is a 1-level tensor (`int[0..<n] -> T`), a matrix is a 2-level tensor (`r -> c -> T`), and every linear-algebra operation defined on vectors or matrices generalizes uniformly to arbitrary $k$-level tensors `[T; d1, ..., dk]` (sugar for `int[0..<d1] -> ... -> int[0..<dk] -> T`, where each `di` is an `int[0..]` expression, `_`, or a size variable; `name: d` attaches a level name).
 
-```zed
-type Rgb   = [f32; 3];
-type Batch = [f32; n: _, h: 224, w: 224, c: 3] with layout(n, h, w, c);
+<pre><code><b>type</b> Rgb   = [<b>f32</b>; 3];
+<b>type</b> Batch = [<b>f32</b>; n: _, h: 224, w: 224, c: 3] <b>with</b> layout(n, h, w, c);
 
-matmul(a: (r1 -> ... -> rp -> c -> T), b: (c -> k1 -> ... -> kq -> T))
-  -> (r1 -> ... -> rp -> k1 -> ... -> kq -> T);
-// Conjugates first arg; Frobenius inner product for k >= 2.
-dot(u: [T; d1, ..., dk], v: [T; d1, ..., dk]) -> T;
-norm(u: [T; d1, ..., dk]) -> T;                                  // sqrt(re(dot(u, u)))
-cross(u: [T; 3], v: [T; 3]) -> [T; 3];               // (quat(0, u) * quat(0, v)).im
-cross(u: [T; 7], v: [T; 7]) -> [T; 7];               // (oct(0, u) * oct(0, v)).im
-```
+matmul(a: (r1 -&gt; ... -&gt; rp -&gt; c -&gt; T), b: (c -&gt; k1 -&gt; ... -&gt; kq -&gt; T))
+  -&gt; (r1 -&gt; ... -&gt; rp -&gt; k1 -&gt; ... -&gt; kq -&gt; T);
+<i>// Conjugates first arg; Frobenius inner product for k &gt;= 2.</i>
+dot(u: [T; d1, ..., dk], v: [T; d1, ..., dk]) -&gt; T;
+norm(u: [T; d1, ..., dk]) -&gt; T;                                  <i>// sqrt(re(dot(u, u)))</i>
+cross(u: [T; 3], v: [T; 3]) -&gt; [T; 3];               <i>// (quat(0, u) * quat(0, v)).im</i>
+cross(u: [T; 7], v: [T; 7]) -&gt; [T; 7];               <i>// (oct(0, u) * oct(0, v)).im</i></code></pre>
 
 - **Exact dimension matching:** Exact morphism domains are invariant under subtyping, so `matmul` dimension mismatches are static type errors (never silent inner joins). Affine sizes (`n + m`) are decided by `zed-domains`; nonlinear sizes (`n * m`) generate proof obligations.
 - **Entrywise vs product operators:** `+`, `-`, unary `-` are entrywise on matching domains; `s * v`, `v * s`, and `v / s` scale by a scalar (`s * v != v * s` on `quat`/`oct`). Binary `*` between two tensors is a type error (write `(u, v) into (i -> u[i] * v[i])` for Hadamard product, `matmul`, `dot`, or `cross`).
@@ -350,15 +340,13 @@ cross(u: [T; 7], v: [T; 7]) -> [T; 7];               // (oct(0, u) * oct(0, v)).
 
 A symbolic formula is the hash-consed ZIR graph of a lambda (`((x: rat) -> (x + 1r)^2)::zir`), whose parameters are its symbolic variables and whose captured locals are free variables. Calls to declared functions remain references inspectable via `::zir`, so symbolic passes traverse helper definitions transparently. `(() -> f(3))::residual` reads the partially evaluated graph (subject to the `#hint` staging ceiling — runtime values may depend on `::zir`, never on `::residual`). All CAS and AD functions are ordinary Zed functions over `Zir`; `compile` turns resulting graphs back into executable functions.
 
-```zed
-p = ((x: rat) -> (x + 1r)^2)::zir;
+<pre><code>p = ((x: <b>rat</b>) -&gt; (x + 1r)^2)::zir;
 
-e = expand(p);  // (x: rat) -> x^2 + 2r * x + 1r
+e = expand(p);  <i>// (x: rat) -&gt; x^2 + 2r * x + 1r</i>
 
-d = derivative(p);  // (x: rat) -> 2r * x + 2r
+d = derivative(p);  <i>// (x: rat) -&gt; 2r * x + 2r</i>
 
-i = integral(p);  // (x: rat, c: rat) -> x^3 / 3r + x^2 + x + c
-```
+i = integral(p);  <i>// (x: rat, c: rat) -&gt; x^3 / 3r + x^2 + x + c</i></code></pre>
 
 ### 9.1 Four Normative Soundness Rules for Symbolic Algebra
 
@@ -388,13 +376,11 @@ Four kernel-supported transformations differentiate arbitrary pure `::zir` funct
 | `gradient(p)` | `(x: X) -> X` (scalar `Y`) | `vjp` specialized at unit cotangent `u = 1` |
 | `hvp(p)` | `(x: X, v: X) -> X` (scalar `Y`) | `jvp(gradient(p))` (forward-over-reverse Hessian–vector product in $O(\text{work}(f))$ time without forming the Hessian) |
 
-```zed
-loss = ((w: [f64]) -> w.map(x -> x * x) >< (+))::zir;
+<pre><code>loss = ((w: [<b>f64</b>]) -&gt; w.map(x -&gt; x * x) &gt;&lt; (+))::zir;
 
-g = gradient(loss);  // (w: [f64]) -> w.map(x -> x + x)
+g = gradient(loss);  <i>// (w: [f64]) -&gt; w.map(x -&gt; x + x)</i>
 
-h = hvp(loss);  // (w: [f64], v: [f64]) -> v.map(y -> y + y)
-```
+h = hvp(loss);  <i>// (w: [f64], v: [f64]) -&gt; v.map(y -&gt; y + y)</i></code></pre>
 
 **Non-differentiable kinks and ties (normative):** Comparisons and piecewise operations (`abs`, `min`, `max`, `floor`, integer casts) differentiate along the taken branch on every open neighborhood where that branch is invariant. Exactly at a kink or tie of differentiated values, the derivative returns `#notDifferentiable(at: site)` rather than silently picking an arbitrary one-sided subgradient.
 

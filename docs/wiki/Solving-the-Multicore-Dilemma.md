@@ -14,9 +14,7 @@ The languages most people use have not kept up. For parallel work, today's mains
 
 In Zed, the line below sums every row of a table, and the rows run on as many cores as there are, with no thread, lock or parallel library written:
 
-```zed
-sums = rows.map(row -> row >< (+));   // no row's sum depends on another's, so they run in parallel
-```
+<pre><code>sums = rows.map(row -&gt; row &gt;&lt; (+));   <i>// no row's sum depends on another's, so they run in parallel</i></code></pre>
 
 Paul Graham described the problem in 2012:
 
@@ -40,17 +38,13 @@ This page argues two things. The sufficiently smart compiler can be built if a l
 
 Goals 1, 2, 4 and 5 were the goals of Flow in 2010, and the 2010 article also described the idea behind goal 3. Goals 6 and 7 came later. As the sections below show, they follow from the same design decision. You can use Zed without knowing any of this theory. Goal 2, for example, means that where an index may fall outside an array, the code must say what to do:
 
-```zed
-x = a[i] else #outOfBounds -> 0;   // a[i] may be #outOfBounds and must be handled; here it becomes 0
-```
+<pre><code>x = a[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;   <i>// a[i] may be #outOfBounds and must be handled; here it becomes 0</i></code></pre>
 
 ## Why functional programs are easier to parallelize than imperative ones
 
 In a pure functional language, two calls to a function cannot interfere with each other, since neither has side effects. In Haskell, `map sum [[1,2,3], [4,5,6], [7,8,9]]` sums three sublists that do not depend on each other, so the three sums could run at once. The same computation in Zed is
 
-```zed
-sums = [[1, 2, 3], [4, 5, 6], [7, 8, 9]].map(xs -> xs >< (+));   // [6, 15, 24]
-```
+<pre><code>sums = [[1, 2, 3], [4, 5, 6], [7, 8, 9]].map(xs -&gt; xs &gt;&lt; (+));   <i>// [6, 15, 24]</i></code></pre>
 
 But most programmers work in imperative languages such as C++, Java, Python, JavaScript or Rust. So telling them to use a pure functional language does not solve the dilemma in practice.
 
@@ -94,9 +88,7 @@ flowchart LR
 
 That is a natural way to write the code. But `++` is not atomic, so splitting the loop across threads needs atomic increments, locks, or thread-local copies merged afterward. You could turn the loop into a gather (for each length, count the words of that length), but done naively that reads the input once per bucket:
 
-```zed
-hist = for n in 0..=maxLen { words.where(w -> w.len == n).count };
-```
+<pre><code>hist = <b>for</b> n <b>in</b> 0..=maxLen { words.where(w -&gt; w.len == n).count };</code></pre>
 
 Run as written, that reads `words` once per bucket. On every length that some word has, Zed's compiler proves it equal to the one-pass group-and-count shown below, and the plans for the two agree on those lengths. The two differ only in that this form also lists the lengths with no words, as 0.
 
@@ -106,14 +98,12 @@ For imperative code in general, deciding which parts can safely run in parallel 
 
 A program's data dependency graph shows which *values* (not variables) are needed to compute which other values. A value cannot depend on itself, directly or indirectly. So the graph is a directed acyclic graph (DAG), and its paths define a partial order on the values. (The 2010 and 2012 articles called this structure a "lattice." That was wrong. A partial order is a lattice only if every pair of elements has a least upper bound and a greatest lower bound, and most dependency graphs lack them.)
 
-```zed
-a = 5;
+<pre><code>a = 5;
 b = f(a);
 c = f(a * 2);
 d = g(a) + f(a);
 e = b + c;
-h = d / e;
-```
+h = d / e;</code></pre>
 
 ```mermaid
 flowchart TD
@@ -132,10 +122,8 @@ Nothing orders `b`, `c` and `d` relative to one another, nor `d` relative to `e`
 
 When you write a program as a sequence of lines, you perform a topological sort in your head. The compiler must then work to rediscover which orderings mattered. The 2010 article concluded that statements should be writable in any order. Zed does not do that. Within a block, a name must be defined above every line that uses it, so a reader never meets a name before it is introduced. But that order is for the reader only. It does not constrain evaluation, and lines with no dependency path between them may run at the same time whatever their position. Top-level declarations may appear in any order:
 
-```zed
-area(r: Rect) -> int = r.w * r.h;   // Rect is declared below it, which is allowed at the top level
-struct Rect { w: int, h: int }
-```
+<pre><code>area(r: Rect) -&gt; <b>int</b> = r.w * r.h;   <i>// Rect is declared below it, which is allowed at the top level</i>
+<b>struct</b> Rect { w: <b>int</b>, h: <b>int</b> }</code></pre>
 
 An editor can still show the same program as a graph; the text is one topological sort of that graph.
 
@@ -145,16 +133,14 @@ The graph of *values* is always a DAG, because a value is computed after the val
 
 Zed keeps the look of a loop that updates a variable, but each read names a step, so the graph is known before the program runs. In the loop below, `p` is the value the step starts from, which `initial` gives at step 0, and `p'` is the value the step computes and returns on exit:
 
-```zed
-fact = loop {
-  initial i = 1;
-  initial p = 1;
-  while i <= n;
+<pre><code>fact = <b>loop</b> {
+  <b>initial</b> i = 1;
+  <b>initial</b> p = 1;
+  <b>while</b> i &lt;= n;
   p' = p * i;
   i' = i + 1;
   p'
-};
-```
+};</code></pre>
 
 ## The current value of a variable, considered harmful
 
@@ -172,25 +158,21 @@ Zed offers three things in its place:
 
 2. **Read a value at a named step.** At step `t` of a loop, `x'` is the value computed at step `t`, `x` is the value from step `t-1` (at step 0, the value `initial` gives), and `sim::frames[t - k].x` is the value from `k` steps back. Each names exactly one value:
 
-   ```zed
-   sim = loop t {
-     while t < maxSteps;
-     initial .pos = p0;
-     initial .vel = v0;
-     pos' = pos + vel * dt;
-     vel' = vel + a(pos) * dt;
-     until pos'.x > bound;
-   };
-   ```
+   <pre><code>sim = <b>loop</b> t {
+  <b>while</b> t &lt; maxSteps;
+  <b>initial</b> .pos = p0;
+  <b>initial</b> .vel = v0;
+  pos' = pos + vel * dt;
+  vel' = vel + a(pos) * dt;
+  <b>until</b> pos'.x &gt; bound;
+};</code></pre>
 
    Each step is one *generation*. `pos'` in one step is `pos` in the next. So `pos` and `vel` look like variables updated in place, but every read refers to one fixed step. After the loop, `sim.pos` is the final position, and `sim::frames` is the whole history, keyed by step number. Reading the whole history needs a proved bound on the number of steps, which `while t < maxSteps` gives; the test on `pos'.x` alone ends the loop but bounds no count.
 
 3. **Push values to a collection that combines them with a declared operation.** In the word-length histogram, every word pushes 1 to the bucket for its length, and each bucket adds what it receives. The order in which the 1s arrive does not matter, since `+` is associative and commutative:
 
-   ```zed
-   hist: int ->? int with reducer((+));
-   for w in words { hist[w.len] <- 1; };
-   ```
+   <pre><code>hist: <b>int</b> -&gt;? <b>int</b> <b>with</b> reducer((+));
+<b>for</b> w <b>in</b> words { hist[w.len] &lt;- 1; };</code></pre>
 
    `<-` is the push operator. `int ->? int` says `hist` maps some `int` keys to `int` values, and `reducer((+))` says how several values pushed to the same key are combined. No reader sees `hist` until every push to it is done.
 
@@ -202,11 +184,9 @@ You can also write the histogram with no collection to push to: `words.group(w -
 
 In Zed, a reference to a value is the only thing that orders computation:
 
-```zed
-lo = xs >< min else #empty -> 0;
-hi = xs >< max else #empty -> 0;
-span = hi - lo;   // lo and hi have no path between them, so they run in parallel; span waits for both
-```
+<pre><code>lo = xs &gt;&lt; min <b>else</b> <b>#empty</b> -&gt; 0;
+hi = xs &gt;&lt; max <b>else</b> <b>#empty</b> -&gt; 0;
+span = hi - lo;   <i>// lo and hi have no path between them, so they run in parallel; span waits for both</i></code></pre>
 
 Many properties follow from that:
 
@@ -233,9 +213,7 @@ In each of these, the programmer builds the graph through a library interface, a
 
 Functional programs gather values into function calls; imperative programs also scatter values to places. In Zed, push and pull are two directions of the same edge in the value graph, and the compiler converts between them. The push histogram and `group` followed by `count` become the same internal form. So you write whichever is clearer:
 
-```zed
-hist = words.group(w -> w.len).count;   // pull: the same internal form as the push histogram above
-```
+<pre><code>hist = words.group(w -&gt; w.len).count;   <i>// pull: the same internal form as the push histogram above</i></code></pre>
 
 The compiler then chooses whether to evaluate each edge by push or by pull:
 
@@ -260,12 +238,10 @@ A loop is a value. `sim.pos` is its final position, `sim::frames` is its history
 
 A loop may never end, and no compiler can decide that in general. When the checker cannot prove that a definition ends, the build warns that it is not proved to end, rather than guessing. Where it finds an input on which the definition runs forever, the warning prints that input:
 
-```zed
-// proved to end: n falls by 1 at each call and stays at least 0, so nothing is printed
-countDown(n: int[0..]) -> int = if n == 0 then 0 else countDown(n - 1) + 1;
-// warning: with `n = 1`, `halve(n - 2)` calls `halve(-1)`, `halve(-3)`, … forever
-halve(n: int) -> int = if n == 0 then 0 else halve(n - 2) + 1;
-```
+<pre><code><i>// proved to end: n falls by 1 at each call and stays at least 0, so nothing is printed</i>
+countDown(n: <b>int</b>[0..]) -&gt; <b>int</b> = <b>if</b> n == 0 <b>then</b> 0 <b>else</b> countDown(n - 1) + 1;
+<i>// warning: with `n = 1`, `halve(n - 2)` calls `halve(-1)`, `halve(-3)`, … forever</i>
+halve(n: <b>int</b>) -&gt; <b>int</b> = <b>if</b> n == 0 <b>then</b> 0 <b>else</b> halve(n - 2) + 1;</code></pre>
 
 A finite `@timeout` on `main` proves that the run stops by its deadline, and the warning notes this. But a run stopped by the deadline ends as a fault with no value, so `--total` still rejects the definition.
 
@@ -278,10 +254,8 @@ Manual memory management is hard to get right, and a garbage collector fixes onl
 - Where a value's last use is known at compile time, it is released at that point in the generated code, and it has no reference count. Fusing adjacent operations removes many intermediate values altogether, since a fused intermediate is never allocated.
 - Where the last use is not known at compile time, the value has a reference count. That happens, for example, when several readers running in parallel share a value and any of them may finish last. The count is exact, because the value graph is acyclic.
 
-```zed
-sq = for i in 0..<n { i * i };
-total = sq >< (+);   // sq has one reader, so it is fused into the sum and never stored
-```
+<pre><code>sq = <b>for</b> i <b>in</b> 0..&lt;n { i * i };
+total = sq &gt;&lt; (+);   <i>// sq has one reader, so it is fused into the sum and never stored</i></code></pre>
 
 Bacon, Cheng and Rajan ("A Unified Theory of Garbage Collection," OOPSLA 2004) showed that tracing and reference counting compute the same thing, tracing as a least fixed point and reference counting as a greatest one. They also showed that the two differ only on cycles: reference counting cannot reclaim cyclic garbage. A Zed value graph has no cycles, so reference counting is exact, and a tracing collector would find nothing the counts miss.
 
@@ -298,23 +272,19 @@ Cyclic data, such as a graph with cycles or a doubly linked list, is held in one
 
 In the function below, `rows` is released at its last read, before `render` runs, though the body has not ended:
 
-```zed
-pageFor(text: Utf8String) {
-  rows = parse(text) else #parseError -> [];
-  n = rows.len;         // the last read of rows: it is released here
-  render(n)             // rows takes no memory while this runs
-}
-```
+<pre><code>pageFor(text: <b>Utf8String</b>) {
+  rows = parse(text) <b>else</b> <b>#parseError</b> -&gt; [];
+  n = rows.len;         <i>// the last read of rows: it is released here</i>
+  render(n)             <i>// rows takes no memory while this runs</i>
+}</code></pre>
 
 ### Memory and recomputation are one decision
 
 Every value computed inside the program is immutable and can be recomputed from its inputs, so dropping one discards work but loses no state. (One exception: an `unordered` reduction, once read, is recomputed only with the grouping it first used, so it cannot give a second value.) Memory management then becomes a choice, made by the scheduler from the cost model: keep a value, or recompute it from its nearest kept ancestors. One analysis of the graph finds the cheap places to write checkpoints, to cache results, and to split memory into arenas. Below, the second pass needs `hi` from the first, so the two passes cannot be fused into one:
 
-```zed
-sq = for i in 0..<n { i * i };
-hi = sq >< max else #empty -> 0;
-hits = sq.where(x -> x == hi).count;   // the scheduler keeps sq for this pass, or recomputes it, by cost
-```
+<pre><code>sq = <b>for</b> i <b>in</b> 0..&lt;n { i * i };
+hi = sq &gt;&lt; max <b>else</b> <b>#empty</b> -&gt; 0;
+hits = sq.where(x -&gt; x == hi).count;   <i>// the scheduler keeps sq for this pass, or recomputes it, by cost</i></code></pre>
 
 ## Optimizing the parallel plan
 
@@ -326,9 +296,7 @@ hits = sq.where(x -> x == hi).count;   // the scheduler keeps sq for this pass, 
 - **Fusion.** Adjacent operations are fused into one loop: `words.map(w -> w.len) >< max` never builds the list of lengths.
 - **Memoization on request.** `@memoized` before a function caches its results by argument. The build fails if two calls with the same arguments could give different results (for example, because the function reads a port). Each memoization table lives in an arena that is freed when the evaluation marked `@memoizationArena` above it ends, or when `main` ends if no such mark is written:
 
-  ```zed
-  @memoized fib(n: int[0..]) -> int = if n < 2 then n else fib(n - 1) + fib(n - 2);
-  ```
+  <pre><code><b><i>@memoized</i></b> fib(n: <b>int</b>[0..]) -&gt; <b>int</b> = <b>if</b> n &lt; 2 <b>then</b> n <b>else</b> fib(n - 1) + fib(n - 2);</code></pre>
 
 - **Evaluation on demand.** An infinite source works when only a finite part is read: `firstPrime = (for i in n.. { i }).where(isPrime).first;` stops at the first prime. Higher candidates may be tested in parallel ahead of time, and that work is canceled once a lower prime is found.
 - **Partial evaluation.** An expression whose inputs are all known at compile time is evaluated then, by the same evaluator that runs the program.
@@ -339,11 +307,9 @@ After the 2012 article, a reader, Dan Pologea, raised a point in the comments. I
 
 The 2012 reply, that blocking is needed only where paths converge, answered only half the question. Zed never matches values by arrival order. Every value has a *keypath*: the input, step and element that produced it. Where paths converge, values are paired by keypath:
 
-```zed
-b = xs.map(f);
+<pre><code>b = xs.map(f);
 c = xs.map(g);
-e = b.zip(c);   // pairs b[k] with c[k] by the key k, never by the order in which they arrive
-```
+e = b.zip(c);   <i>// pairs b[k] with c[k] by the key k, never by the order in which they arrive</i></code></pre>
 
 Inputs that enter the program together form a *wave*. Inside the program, each wave's results are committed together, so no reader sees a mix of old and new values. What a reader outside the program sees of a failed wave depends on the output port: a transactional port hides it, while a terminal or a socket may already show part of it. This gives three properties:
 
@@ -355,10 +321,8 @@ Inputs that enter the program together form a *wave*. Inside the program, each w
 
 *The Future of Computing Performance* (p. 82) lists five challenges: finding independent operations, communicating between them, preserving locality, synchronizing them, and balancing the load. Zed answers the first and fourth directly. Independent operations are those with no directed path between them, and synchronization happens only where paths converge. (In the 2012 reply to Dan Pologea: blocking happens "vertically" in the DAG, at points of convergence, and no locking is needed "in the horizontal direction.")
 
-```zed
-parts = chunks.map(c -> c >< (+));   // independent: no synchronization
-total = parts >< (+);                // the only synchronization is here, where the paths converge
-```
+<pre><code>parts = chunks.map(c -&gt; c &gt;&lt; (+));   <i>// independent: no synchronization</i>
+total = parts &gt;&lt; (+);                <i>// the only synchronization is here, where the paths converge</i></code></pre>
 
 The other three, communication, locality and load balancing, remain scheduling problems. But the compiler has more to work with: where it can, it derives the cost of nodes and edges as functions of input sizes, and the algebra of the operators says which regroupings are allowed.
 
@@ -366,11 +330,9 @@ The other three, communication, locality and load balancing, remain scheduling p
 
 If the dependency graph of every program is a DAG known at compile time, and every failure is a typed value, many long-standing problems are solved at once. Even the smallest program shows several of them. In this one, each line is converted independently of the others, the output is the same on any number of cores, and each line's memory is released once it is written:
 
-```zed
-main(m: MainArgs) {
-  m.stdout <- m.stdin.map(l -> l.upper);
-}
-```
+<pre><code>main(m: <b>MainArgs</b>) {
+  m.stdout &lt;- m.stdin.map(l -&gt; l.upper);
+}</code></pre>
 
 The problems this solves:
 
@@ -389,8 +351,6 @@ The problems this solves:
 
 Zed requires a program's dependency graph to be readable from its source, and it gets there by removing the ability to read the current value of a variable. In place of `total += x`, a program writes the one value `total` will ever have:
 
-```zed
-total = readings >< (+);
-```
+<pre><code>total = readings &gt;&lt; (+);</code></pre>
 
 The graph defines a partial order. From it, the compiler derives both a parallel schedule and a plan for allocating and releasing memory. By tracking the algebra of operators and the cost of functions, Zed can parallelize code that looks serial and choose its partitioning by input size. By making time explicit, with generations and waves in place of a single shared present, Zed also makes the same programs deterministic, incremental and traceable. Parallelism, memory management, determinism, incremental execution, provenance, and the absence of data races and of deadlocks inside a program all rest on one object: the program's value-dependency graph.

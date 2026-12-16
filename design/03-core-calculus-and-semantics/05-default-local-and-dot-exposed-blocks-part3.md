@@ -181,54 +181,52 @@ non-empty field set `F ⊆ SymId`):
 
 #### Worked Deep-Nesting Examples (Form 2 `.x` Lifting & Form 3 $`\bigcup_{i=1}^k T_i`$ Union Typing)
 
-```zed
-// Example A — Branch Form 2: 3-level nested `if..else` lifting exact field set {a, b}
-res = if c1 {
-  scale = 2;  // bare local at outer `then` — private!
-  if c2 {
-    tmp = scale + 1;  // bare local at inner `then` — private!
-    .a = tmp;  // exposed
-    .b = tmp * 2;  // exposed
-  } else {
-    .a = scale * 3;  // exposed
-    .b = 4;  // exposed
+<pre><code><i>// Example A — Branch Form 2: 3-level nested `if..else` lifting exact field set {a, b}</i>
+res = <b>if</b> c1 {
+  scale = 2;  <i>// bare local at outer `then` — private!</i>
+  <b>if</b> c2 {
+    tmp = scale + 1;  <i>// bare local at inner `then` — private!</i>
+    .a = tmp;  <i>// exposed</i>
+    .b = tmp * 2;  <i>// exposed</i>
+  } <b>else</b> {
+    .a = scale * 3;  <i>// exposed</i>
+    .b = 4;  <i>// exposed</i>
   }
-} else if c3 {
-  .a = 5;  // exposed
-  .b = 6;  // exposed
-} else {
-  .a = 7;  // exposed
-  .b = 8;  // exposed
+} <b>else</b> <b>if</b> c3 {
+  .a = 5;  <i>// exposed</i>
+  .b = 6;  <i>// exposed</i>
+} <b>else</b> {
+  .a = 7;  <i>// exposed</i>
+  .b = 8;  <i>// exposed</i>
 };
 
-// Every reachable leaf exposes the exact set {a, b}. Inner `if c2` lifts Exposed({a, b}) -> outer `then`
-// block lifts Exposed({a, b}) -> outer `if c1` lifts Exposed({a, b}) directly into `res`! `res.a` and `res.b`
-// are flat fields; `scale` and `tmp` are completely private.
+<i>// Every reachable leaf exposes the exact set {a, b}. Inner `if c2` lifts Exposed({a, b}) -&gt; outer `then`</i>
+<i>// block lifts Exposed({a, b}) -&gt; outer `if c1` lifts Exposed({a, b}) directly into `res`! `res.a` and `res.b`</i>
+<i>// are flat fields; `scale` and `tmp` are completely private.</i>
 
-// Example B — Branch Form 3: deep nested `if..else` returning union `int | Utf8String | bool` with bare
-// locals AND outer-scope `acc' = ...` mutation inside a leaf!
-classify_step(xs: [int]) -> int | Utf8String | bool = loop i {
-  initial acc = 0;
-  while i < xs.len();
-  v = xs[i] else #outOfBounds -> 0;
-  out = if v < 0 {
-    if v < -10 {
-      acc' = acc - 1;  // outer-scope state update permitted in Form 3!
-      "severe"  // leaf B_1 : Utf8String
-    } else {
-      false  // leaf B_2 : bool (`acc` carries forward automatically!)
+<i>// Example B — Branch Form 3: deep nested `if..else` returning union `int | Utf8String | bool` with bare</i>
+<i>// locals AND outer-scope `acc' = ...` mutation inside a leaf!</i>
+classify_step(xs: [<b>int</b>]) -&gt; <b>int</b> | <b>Utf8String</b> | <b>bool</b> = <b>loop</b> i {
+  <b>initial</b> acc = 0;
+  <b>while</b> i &lt; xs.len();
+  v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
+  out = <b>if</b> v &lt; 0 {
+    <b>if</b> v &lt; -10 {
+      acc' = acc - 1;  <i>// outer-scope state update permitted in Form 3!</i>
+      "severe"  <i>// leaf B_1 : Utf8String</i>
+    } <b>else</b> {
+      <b>false</b>  <i>// leaf B_2 : bool (`acc` carries forward automatically!)</i>
     }
-  } else if v == 0 {
-    true  // leaf B_3 : bool (`acc` carries forward automatically!)
-  } else {
-    delta = v * 2;  // bare local permitted in Form 3!
+  } <b>else</b> <b>if</b> v == 0 {
+    <b>true</b>  <i>// leaf B_3 : bool (`acc` carries forward automatically!)</i>
+  } <b>else</b> {
+    delta = v * 2;  <i>// bare local permitted in Form 3!</i>
     acc' = acc + delta;
-    delta  // leaf B_4 : int
+    delta  <i>// leaf B_4 : int</i>
   };
-  // Type of `out` is the exact set-theoretic union `Utf8String | bool | int`!
+  <i>// Type of `out` is the exact set-theoretic union `Utf8String | bool | int`!</i>
   out
-};
-```
+};</code></pre>
 
 #### Deep Nested `if..else` Tree Verification Matrix
 

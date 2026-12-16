@@ -12,13 +12,11 @@ In tracing-GC languages, deterministic release of OS descriptors and external ha
 
 Any built-in or user-defined resource type `R` participates in Perceus resource management by supplying a **`ResourceSpec(R, Cfg, E)`**:
 
-```zed
-interface ResourceSpec(R, Cfg, E) {
-  init: (cfg: Cfg) -> R | E,
-  onError: (r: R, err: FailureAtom) -> (),  // optional (`@borrowed` r); default: no-op (does NOT close!)
-  close: (r: R) -> (),  // idempotentWrite: true by default!
-}
-```
+<pre><code>interface ResourceSpec(R, Cfg, E) {
+  init: (cfg: Cfg) -&gt; R | E,
+  onError: (r: R, err: FailureAtom) -&gt; (),  <i>// optional (`@borrowed` r); default: no-op (does NOT close!)</i>
+  close: (r: R) -&gt; (),  <i>// idempotentWrite: true by default!</i>
+}</code></pre>
 
 ### Normative Rule 1 — Perceus-Owned Deterministic `close` & Non-Closing Default `onError`
 

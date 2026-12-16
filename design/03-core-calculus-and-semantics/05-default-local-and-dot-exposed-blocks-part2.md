@@ -96,53 +96,51 @@ outer binding**, NOT a new exposed block binding. Therefore:
    (where it satisfies the observable loop-effect requirement).
 3. In particular, **all** of the following patterns are **VALID**:
 
-```zed
-// (a) Form 3 bare-return `loop`: `initial acc` is loop-local, `acc' = ...` updates it, and the bare final
-// expression `acc'` returns the final updated sum (bare `acc` always holds the pre-update value of step `i`
-// and would return the penultimate sum!).
-sum_positive(xs: [int]) -> int = loop i {
-  initial acc = 0;
-  while i < xs.len();
-  v = xs[i] else #outOfBounds -> 0;
-  acc' = if v > 0 { acc + v } else { acc };
+<pre><code><i>// (a) Form 3 bare-return `loop`: `initial acc` is loop-local, `acc' = ...` updates it, and the bare final</i>
+<i>// expression `acc'` returns the final updated sum (bare `acc` always holds the pre-update value of step `i`</i>
+<i>// and would return the penultimate sum!).</i>
+sum_positive(xs: [<b>int</b>]) -&gt; <b>int</b> = <b>loop</b> i {
+  <b>initial</b> acc = 0;
+  <b>while</b> i &lt; xs.len();
+  v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
+  acc' = <b>if</b> v &gt; 0 { acc + v } <b>else</b> { acc };
   acc'
 };
 
-// (b) Form 3 bare-return `if..else` inside a `loop` updating outer `acc'` on one branch only (automatic
-// carry-forward: unwritten `acc'` on `else` implicitly carries `acc' = acc`!):
-step_sum(xs: [int]) -> int = loop i {
-  initial acc = 0;
-  while i < xs.len();
-  v = xs[i] else #outOfBounds -> 0;
-  bonus = if v > 10 {
-    acc' = acc + v;  // outer-scope state update permitted in Form 3!
-    v - 10  // bare final return value for `bonus`
-  } else {
-    0  // `acc` carries forward automatically — no `acc' = acc;` needed!
+<i>// (b) Form 3 bare-return `if..else` inside a `loop` updating outer `acc'` on one branch only (automatic</i>
+<i>// carry-forward: unwritten `acc'` on `else` implicitly carries `acc' = acc`!):</i>
+step_sum(xs: [<b>int</b>]) -&gt; <b>int</b> = <b>loop</b> i {
+  <b>initial</b> acc = 0;
+  <b>while</b> i &lt; xs.len();
+  v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
+  bonus = <b>if</b> v &gt; 10 {
+    acc' = acc + v;  <i>// outer-scope state update permitted in Form 3!</i>
+    v - 10  <i>// bare final return value for `bonus`</i>
+  } <b>else</b> {
+    0  <i>// `acc` carries forward automatically — no `acc' = acc;` needed!</i>
   };
   acc' + bonus
 };
 
-// (c) Form 2 exposed-record `if..else` inside a `loop` updating outer `total'` on one branch only:
-run_trace(xs: [int]) -> { total: int, last_tag: int } = loop i {
-  initial .total = 0;
-  while i < xs.len();
-  v = xs[i] else #outOfBounds -> 0;
-  step = if v >= 0 {
-    total' = total + v;  // outer-scope `total'` is NOT an exposed field of `step`
+<i>// (c) Form 2 exposed-record `if..else` inside a `loop` updating outer `total'` on one branch only:</i>
+run_trace(xs: [<b>int</b>]) -&gt; { total: <b>int</b>, last_tag: <b>int</b> } = <b>loop</b> i {
+  <b>initial</b> .total = 0;
+  <b>while</b> i &lt; xs.len();
+  v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
+  step = <b>if</b> v &gt;= 0 {
+    total' = total + v;  <i>// outer-scope `total'` is NOT an exposed field of `step`</i>
     .tag = 1;
-  } else {
-    .tag = -1;  // `total` carries forward automatically; only `.tag` must match!
+  } <b>else</b> {
+    .tag = -1;  <i>// `total` carries forward automatically; only `.tag` must match!</i>
   };
   .last_tag = step.tag;
 };
 
-// (d) Form 0 `match` inside a `loop` updating different subsets of loop variables per arm (outer-scope `x'`
-// mutations do NOT need to match across arms; unwritten vars carry forward):
-// - `#badZip -> { err' = 1; i' = i + 1; },` (`p` and `recs` carry forward implicitly)
-// - `#encryptedArchive -> { err' = 2; i' = i + 1; },` (writing `p' = p;` triggers
-//   `W_REDUNDANT_SELF_NEXT_ASSIGN`)
-```
+<i>// (d) Form 0 `match` inside a `loop` updating different subsets of loop variables per arm (outer-scope `x'`</i>
+<i>// mutations do NOT need to match across arms; unwritten vars carry forward):</i>
+<i>// - `#badZip -&gt; { err' = 1; i' = i + 1; },` (`p` and `recs` carry forward implicitly)</i>
+<i>// - `#encryptedArchive -&gt; { err' = 2; i' = i + 1; },` (writing `p' = p;` triggers</i>
+<i>//   `W_REDUNDANT_SELF_NEXT_ASSIGN`)</i></code></pre>
 
 4. **Mixed multi-target bindings with `x'`:** In `tmp, x' = next_pair(x);`,
    `tmp` is a bare local binding and `x'` is an outer-state update — valid in

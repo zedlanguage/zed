@@ -450,7 +450,7 @@ main() -> int {
   - Doc fences: ```` ```zed ```` is compiled and run by `zedc doc --test`; tag compile-only snippets ```` ```zed no-run ```` and illustrative sketches ```` ```zed pseudo ````.
 - **Essential `zedc` verification & agent-review commands ([`06-01 §1.1`](./06-tooling-and-architecture/01-tooling-and-ide.md#11-the-zedc-command-line-interface-and-build-modes)):**
   - `zedc skill --full` — prints this exact embedded authoring prompt (`--json`, `zedc.skill.v1`).
-  - `zedc explain --json <CODE>` — offline `O(1)` lookup across all **`387`** cataloged diagnostic codes (`crates/zed-diag/src/diag_catalog*.rs`).
+  - `zedc explain --json <CODE>` — offline `O(1)` lookup across all **`393`** cataloged diagnostic codes (`crates/zed-diag/src/diag_catalog*.rs`).
   - `zedc spec <file> --dot-assign --json` / `zedc context <file> --budget <N> --dot-assign --json` — compiler-verified signature/effect/capability/contract extraction (`zedc.spec.v1`) and `O(V + E)` BFS token-budgeted digests (`zedc.context.v1`).
   - `zedc diff <old> <new> --json --dry-run --dot-assign` — α-invariant semantic diff with **`capability_escalation`** authority auditing and deterministic external effect-plan preview.
   - `zedc query <file> --holes --json --dot-assign` — enumerates every typed `?` hole (`E_TYPED_HOLE`) with expected types, sorted subtype-compatible candidates, and verified repairs.

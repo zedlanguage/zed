@@ -38,11 +38,9 @@ A generation variable or piecewise indexed family may be written in push style
 (`x' <- e` inside a loop; `x[i + 1] <- e` in an indexed definition) or split
 across multiple piecewise equations:
 
-```zed
-x[i in 0..<warm] = coldStart(i);
+<pre><code>x[i <b>in</b> 0..&lt;warm] = coldStart(i);
 
-x[i in warm..<n] = anneal(x[i - 1]);
-```
+x[i <b>in</b> warm..&lt;n] = anneal(x[i - 1]);</code></pre>
 
 Inside a `loop`, `x[i + 1] <- e` is rejected (repair: `x'[i + 1] <- e`,
 writing entry `i + 1` of the frame being built). Across all writers targeting a

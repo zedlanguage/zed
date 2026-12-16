@@ -55,11 +55,9 @@ Most programming languages let code read the *current* value of a mutable variab
 
 Zed removes mutable places completely. Every binding names one immutable value. Inside a loop, each step's bindings belong to that step rather than overwriting a shared slot. When multiple computations contribute to the same key, an explicit combining operator merges them:
 
-```zed
-hist: int ->? int with reducer((+));
-// Each word pushes 1 to its length bucket; (+) merges once all pushes finish.
-for w in words { hist[w.len] <- 1; };
-```
+<pre><code>hist: <b>int</b> -&gt;? <b>int</b> <b>with</b> reducer((+));
+<i>// Each word pushes 1 to its length bucket; (+) merges once all pushes finish.</i>
+<b>for</b> w <b>in</b> words { hist[w.len] &lt;- 1; };</code></pre>
 
 With mutable places gone, the source text directly defines a directed acyclic graph (DAG) of values. Paths in the graph form a partial order; any two computations without a dependency path between them can run on separate cores simultaneously. Within a block, names are written above their uses for human readability, yet line order never constrains evaluation order. Data races cannot be expressed, and internal deadlocks cannot form because the value graph has no cycles. See [Solving the Multicore Dilemma](Solving-the-Multicore-Dilemma.md) for the full parallelization argument.
 
@@ -94,12 +92,10 @@ In most languages, arrays, maps, sets, structs, blocks, functions, loops, and st
 
 Calling a function and indexing a collection are the same lookup operation. A two-parameter function is a map of maps, so `f(x, y)` is `f[x][y]`, and struct field access `p.x` is `p[#x]`. Function arguments accept a positional prefix followed by an optional named suffix (with canonical `x:` punning whenever argument and parameter names match), while struct constructors always name their fields explicitly for clarity:
 
-```zed
-add(a, b) = a + b;
-inc = add[1];                            // partial application: b -> add(1, b)
-greet(name: Utf8String, punct = "!") = "Hello, ${name}${punct}";
-hello = greet("Al", ...);                // fixes name, leaves punct open
-```
+<pre><code>add(a, b) = a + b;
+inc = add[1];                            <i>// partial application: b -&gt; add(1, b)</i>
+greet(name: <b>Utf8String</b>, punct = "!") = "Hello, ${name}${punct}";
+hello = greet("Al", ...);                <i>// fixes name, leaves punct open</i></code></pre>
 
 Because every collection shares this shape, one small vocabulary (`map`, `where`, `group`, `join`, `sort`, and the reduction operator `><`) works uniformly across arrays, maps, struct fields, loop histories, and streams. Every value also carries a *keypath*—the chain of keys across loop indices, collection keys, step numbers, and input waves that produced it—unifying provenance, incremental recomputation keys, and distributed partitioning. Cyclic data structures (such as arbitrary graphs) are written as maps from identifiers to nodes (`Id ->? Node`), so looking up a missing node returns `#notFound` and dangling pointers cannot exist.
 
@@ -109,30 +105,28 @@ Combining two collections is likewise one morphism rule. Given two maps, every k
 
 Inside any block (`{ ... }`, braced function, `if`/`else`, `match` arm, `for`, or `loop`), most bindings are private intermediate helpers. Zed therefore makes bare bindings **private block-local by default** (`x = expr;`, with zero `local` keyword clutter), and uses an explicit leading dot (`.field = expr;`, `.(a, b) = expr;`, `.{ a, b } = expr;`) to expose output fields on a block's structural record—visually mirroring the `res.field` projection that callers read:
 
-```zed
-// Form 3 bare-return function: bare bindings stay private by default
-hypot_scaled(x: f64, y: f64) -> f64 {
+<pre><code><i>// Form 3 bare-return function: bare bindings stay private by default</i>
+hypot_scaled(x: <b>f64</b>, y: <b>f64</b>) -&gt; <b>f64</b> {
   ax = abs(x);
   ay = abs(y);
   hi = max(ax, ay);
   lo = min(ax, ay);
-  if hi == 0.0 { 0.0 } else {
+  <b>if</b> hi == 0.0 { 0.0 } <b>else</b> {
     r = lo / hi;
     hi * sqrt(1.0 + r * r)
   }
 }
 
-// Form 2 exposed-record conditional: `.field` visibly marks exported outputs
-stats = if xs.len > 0 {
+<i>// Form 2 exposed-record conditional: `.field` visibly marks exported outputs</i>
+stats = <b>if</b> xs.len &gt; 0 {
   n = xs.len;
-  s = xs >< (+) else #empty -> 0.0;
+  s = xs &gt;&lt; (+) <b>else</b> <b>#empty</b> -&gt; 0.0;
   .count = n;
-  .mean = s / f64(n);
-} else {
+  .mean = s / <b>f64</b>(n);
+} <b>else</b> {
   .count = 0;
   .mean = 0.0;
-};
-```
+};</code></pre>
 
 Every block falls cleanly into one of four checked forms: **Form 0** (effect-only, such as port pushes or loop state updates), **Form 1** (single bare tail expression), **Form 2** (one or more `.x` exposed fields forming a structural record in a value-consuming context), and **Form 3** (private locals plus one bare tail expression). Conditionals offer both brace-less expression chains (`if cond then a else b`) and braced blocks (`if cond { ... } else { ... }`) with strict branch-form symmetry and exact branch-shape/exposed-field agreement, while any computed binding with zero downstream consumers triggers `W_UNUSED_VALUE`—catching both dead work and forgotten leading dots immediately. (`local` remains strictly for unit-private top-level declarations and private `struct` fields.)
 
@@ -154,17 +148,15 @@ ZIR has no basic blocks and no raw control-flow back edges: conditionals, loops,
 
 Changing a collection's keys in a way that could map two values onto the same key is a compile error, never a silent last-write-wins overwrite. Suppose `revenue` is keyed by `region -> day -> sku -> r`. Dropping `sku` collapses multiple products onto one `(region, day)` pair and is rejected unless you keep the distinguishing key, discard the values, or specify an explicit reduction with `><`:
 
-```zed
-// Compile error: two skus can land on one (region, day) keypath
-// daily = revenue
-//   as (region -> day -> sku -> r)
-//   into (region -> day -> r);
+<pre><code><i>// Compile error: two skus can land on one (region, day) keypath</i>
+<i>// daily = revenue</i>
+<i>//   as (region -&gt; day -&gt; sku -&gt; r)</i>
+<i>//   into (region -&gt; day -&gt; r);</i>
 
-// Accepted: colliding values combine explicitly with (+)
+<i>// Accepted: colliding values combine explicitly with (+)</i>
 daily = revenue
-  as (region -> day -> sku -> r)
-  into (region -> day -> r >< (+));
-```
+  <b>as</b> (region -&gt; day -&gt; sku -&gt; r)
+  <b>into</b> (region -&gt; day -&gt; r &gt;&lt; (+));</code></pre>
 
 A fixed, decidable catalog of one-to-one key transforms (such as keeping the original index as an inner key: `byLower = words into (w.lower -> i -> w);`) needs no reducer. Anything outside the catalog produces a deterministic rejection listing every valid resolution: retain the key, supply a reducer, prove injectivity, or group into `#collision` on duplicates. Because reduction is the only operation that merges values, concurrent writes to a key can never race.
 
@@ -188,13 +180,11 @@ Because Perceus reference counting is exact, deterministic, and cycle-free, Zed 
 
 Any built-in or user-defined resource participates via a three-hook `ResourceSpec(R, Cfg, E)` contract:
 
-```zed
-interface ResourceSpec(R, Cfg, E) {
-  init:    (cfg: Cfg) -> R | E,
-  onError: (r: R, err: FailureAtom) -> (),  // optional; default does NOT close
-  close:   (r: R) -> (),                    // idempotentWrite: true by default
-}
-```
+<pre><code>interface ResourceSpec(R, Cfg, E) {
+  init:    (cfg: Cfg) -&gt; R | E,
+  onError: (r: R, err: FailureAtom) -&gt; (),  <i>// optional; default does NOT close</i>
+  close:   (r: R) -&gt; (),                    <i>// idempotentWrite: true by default</i>
+}</code></pre>
 
 - **Single deterministic owner of `close`:** Acquiring a resource allocates a Perceus-counted handle carrying an internal `closed` latch (`rc = 1`). Sharing the handle across nested views (such as a `VfsSlice` referencing an inner archive inside an open file), closures, or collections simply increments `rc`. The exact instant the final owner finishes (`rc == 0`)—often earlier than lexical block exit, and identically on failure-atom unwinding—Perceus invokes `close` once.
 - **Non-closing default `onError` & latched idempotent `close`:** By default, `onError` performs failure-path cleanup (such as rolling back an uncommitted transaction or annotating diagnostics) without closing `r`, guaranteeing surviving owners never suffer use-after-close. Because `close` is `idempotentWrite == true` and latched by default, explicit early `close`, custom error hooks, and final Perceus `rc == 0` drops compose cleanly with zero double-close hazards.
@@ -212,12 +202,10 @@ In Zed, a type is a set of values combined by union (`|`), intersection (`&`), c
 
 Structs are structural records with width subtyping and pure functional updates (`with { field = expr }`). Methods are ordinary functions invoked via uniform call syntax (UFCS), and a method that updates a receiver returns the next value ahead of its result (`c', v = c.bump(3);` or shorthand `v = c*.bump(3);`). Any plain two-parameter function can be written infix with `~name~`:
 
-```zed
-struct Point { x: int, y: int }
+<pre><code><b>struct</b> Point { x: <b>int</b>, y: <b>int</b> }
 plus(a: Point, b: Point) = Point(x: a.x + b.x, y: a.y + b.y);
 shifted = p ~plus~ delta;
-updated = p with { x = p.x + 1 };
-```
+updated = p <b>with</b> { x = p.x + 1 };</code></pre>
 
 Conditionals (`if`, `is`, `is not`, `match`) narrow types directly by set arithmetic: testing `v is T` narrows the true branch to `old & T` and the false branch to `old \ T`. Multi-interval integer sets (`cp is int[0..<32, 92, 127, 128..=159]`) and the first-class prelude `IntervalSet` (`x in s` / `x not in s`) normalize eagerly into sorted disjoint closed intervals and fold at compile time into 64-bit bitmasks, `.rodata` bitsets, or `O(log K)` binary search (lowering branchlessly under `@cryptosafe`). Every `match` is checked for exhaustiveness via semantic emptiness and rejects missing cases with a concrete counterexample witness.
 
@@ -233,9 +221,7 @@ If the checker proves the divisor excludes `0`, `a div b` has type `int`. If `0`
 
 Unhandled failure atoms bubble automatically into the enclosing function's result type, and callers handle them explicitly in a single `else` clause (`expr else #a -> x, #b -> y, _ -> z` or `else (#a | #b) -> x`) or exhaustive `match` (bare `else` without naming a pattern and chained `else ... else ...` are rejected at parse so failure modes can never be silently swallowed or ambiguously nested):
 
-```zed
-port = parse(text)?.server?.port else #parseError -> 8080, #notFound -> 8000, _ -> 0;
-```
+<pre><code><b>port</b> = parse(text)?.server?.port <b>else</b> <b>#parseError</b> -&gt; 8080, <b>#notFound</b> -&gt; 8000, _ -&gt; 0;</code></pre>
 
 An expression proved to fail for every input (such as dividing by a value proved equal to `0`) is a compile-time error. A programmer-written `#bug("...")` invariant marker is deleted wherever the checker proves the branch unreachable; any surviving `#bug` draws a warning in default builds and fails `zedc build --strict`.
 
@@ -249,9 +235,7 @@ Full Presburger integer arithmetic and arbitrary Boolean-combination emptiness a
 
 Every diagnostic follows a four-part contract: the exact cause with stable rule hash, the causal derivation trace showing how facts reached the failing site, types printed in standard Zed syntax, and a closed menu of replacement snippets tagged with `RepairSafety` that **the compiler has already run through the checker** to confirm they compile at that site:
 
-```zed
-twice(x: int) = x * 2.0;
-```
+<pre><code>twice(x: <b>int</b>) = x * 2.0;</code></pre>
 
 ```text
 error: A decimal literal is never an `int`: `x : int * 2.0`.
@@ -270,13 +254,11 @@ Fixed-width integer overflow is a perennial source of silent corruption and expl
 
 Zed performs zero implicit numeric conversions: `x: f64 = 9007199254740993;` is rejected because `f64` cannot hold `2^53 + 1` without rounding, and `1 / 2` is rejected unless you state the carrier (`1r / 2` for exact rational one-half, or `1.0 / 2.0` for `f64`). Floating-point rounding is tracked statically by the `inexact()` flow facet, so code demanding exact binary floats rejects rounded inputs at compile time:
 
-```zed
-exactSum = 0.5f64 + 0.25f64;   // 0.75, exact: no inexact() facet
-rounded  = 0.1f64 + 0.2f64;    // 0.30000000000000004 with inexact()
-twice(x: f64 with inexact(false)) = x * 2.0;
-// Compile error: rounded value reaches inexact(false) parameter
-// bad = twice(rounded);
-```
+<pre><code>exactSum = 0.5<b>f64</b> + 0.25<b>f64</b>;   <i>// 0.75, exact: no inexact() facet</i>
+rounded  = 0.1<b>f64</b> + 0.2<b>f64</b>;    <i>// 0.30000000000000004 with inexact()</i>
+twice(x: <b>f64</b> <b>with</b> inexact(<b>false</b>)) = x * 2.0;
+<i>// Compile error: rounded value reaches inexact(false) parameter</i>
+<i>// bad = twice(rounded);</i></code></pre>
 
 Instead of ambient mode-flipping flags that break context independence, float hazard safety uses refined types (`f64[nonNaN]`, `f64[finite]`) and `@checked` carriers so every operation has one meaning everywhere. Complex numbers, quaternions, octonions, and shape-checked tensors `[T; d1, ..., dk]` are built into the numeric prelude.
 
@@ -311,16 +293,14 @@ Strict IEEE 754 `f64`/`f32` (and exact `int`/`rat`) is Zed's inviolable default 
 
 A Zed loop describes one step from the previous frame (`x`) to the next (`x'`), seeded at step 0 by `initial`:
 
-```zed
-sim = loop t {
-  while t < maxSteps;
-  initial .pos = p0;
-  initial .vel = v0;
+<pre><code>sim = <b>loop</b> t {
+  <b>while</b> t &lt; maxSteps;
+  <b>initial</b> .pos = p0;
+  <b>initial</b> .vel = v0;
   pos' = pos + vel * dt;
   vel' = vel + a(pos) * dt;
-  until pos'.x > bound;
-};
-```
+  <b>until</b> pos'.x &gt; bound;
+};</code></pre>
 
 The loop itself is a value: `sim.pos` is the final state, `sim::frames` is the step-indexed history (`Frame | #outOfBounds`), and `sim::len` is the step count. Within conditional branches inside a loop, Zed enforces **automatic state carry-forward with path-sensitive single-mutation soundness**: every loop variable may be assigned `x' = ...` zero or one times along any reachable path (duplicate writes on the same path are a compile error; unassigned variables carry forward automatically, and redundant `x' = x;` draws a warning). Early exits via `break;` evaluate cleanly on upstream-closure checkpoints so partially computed updates never leak or commit. Storage follows demand per variable: if nothing reads `sim::frames` and every read of `pos` finishes before `pos'` writes, the sliding window shrinks to zero and updates overwrite in place via Perceus reuse.
 
@@ -328,11 +308,9 @@ The loop itself is a value: `sim.pos` is the final state, `sim::frames` is the s
 
 Files, standard streams, clocks, sockets, databases, and child processes enter a Zed program exclusively through explicit *ports*; everything outside ports is pure. Execution begins at `main(m: MainArgs)`, and two operations on the same port must either commute or be ordered by data dependency or `@after`:
 
-```zed
-main(m: MainArgs) {
-  m.stdout <- "Hello, world!";
-}
-```
+<pre><code>main(m: <b>MainArgs</b>) {
+  m.stdout &lt;- "Hello, world!";
+}</code></pre>
 
 Because ports are ordinary values, tests substitute any port with plain data without a mock framework:
 
@@ -370,13 +348,11 @@ C has preprocessor macros; C++ and Rust maintain separate, restricted compile-ti
 
 The standard JSON decoder illustrates the result. It is ordinary Zed code inspecting `T::shape` and `T::fields`; for a concrete `struct User`, partial evaluation strips away all generic dispatch and emits a dedicated decoder with no intermediate tree, and a literal input folds to a constant at build time:
 
-```zed
-struct User { id: int, name: Utf8String }
-u: User | #parseError(..) = Json.decode(text);
-// Folds completely at build time when input is a static literal
-ok: User | #parseError(..) =
-  Json.decode("{\"id\": 5, \"name\": \"John\"}");
-```
+<pre><code><b>struct</b> User { id: <b>int</b>, name: <b>Utf8String</b> }
+u: User | <b>#parseError</b>(..) = Json.decode(text);
+<i>// Folds completely at build time when input is a static literal</i>
+ok: User | <b>#parseError</b>(..) =
+  Json.decode("{\"id\": 5, \"name\": \"John\"}");</code></pre>
 
 Programs can invoke the same specialization machinery at run time via `compile`, turning an interpreter for a regular expression, query, or rule set into specialized native code keyed by content hash.
 
@@ -418,14 +394,12 @@ Applying Zed's reactive theory to the `Source -> ZIR -> Native` pipeline itself 
 
 Units of measure, taint, sort order, layout hints, idempotency, and numeric precision are all instances of one mechanism—well-typed *facets* (`Facet(E, V)` and `Reduction(E, R, V)`) checked uniformly alongside types. Physical units track rational exponents over base dimensions (`ℚⁿ`) with lossless compile-time rescaling, distinct quantity kinds (so torque and energy cannot be added), and affine temperature rules:
 
-```zed
-noon: f64 with units("°C") = 20.0f64 with units("°C");
-morning: f64 with units("degC") = 12.5f64 with units("degC");
-rise = noon - morning;      // 7.5 with units("K")
-absolute = noon.to("K");    // 293.15 with units("K")
-// Compile error: cannot add two affine point readings
-// bad = morning + noon;
-```
+<pre><code>noon: <b>f64</b> <b>with</b> <b>units</b>("°C") = 20.0<b>f64</b> <b>with</b> <b>units</b>("°C");
+morning: <b>f64</b> <b>with</b> <b>units</b>("degC") = 12.5<b>f64</b> <b>with</b> <b>units</b>("degC");
+rise = noon - morning;      <i>// 7.5 with units("K")</i>
+absolute = noon.to("K");    <i>// 293.15 with units("K")</i>
+<i>// Compile error: cannot add two affine point readings</i>
+<i>// bad = morning + noon;</i></code></pre>
 
 Dropping a removable facet must be written explicitly with `without`, and the checker verifies the value actually carries the facet being removed (`"${n without units("m")}"`).
 
@@ -433,12 +407,10 @@ Dropping a removable facet must be written explicitly with `without`, and the ch
 
 Untrusted inputs carry a monotone taint facet (`#clean < #untrusted`) that propagates through both data and control flow until cleared by a declared `@sanitizer`, stopping SQL and command injection statically. Functions marked `@cryptosafe(#secret)` are verified all the way down to emitted machine instructions: no branch, memory address, allocation size, cache-indexed LUT, or variable-latency instruction may depend on `#secret` values. Lowering enforces published hardware Data-Independent Timing instruction whitelists (**Intel DOIT**, **Arm `PSTATE.DIT`**, and **RISC-V `Zkt`**—explicitly excluding variable-time `div`/`idiv` and non-DOIT instructions such as `POPCNT`/`LZCNT`/`TZCNT` on secret paths), activates hardware DIT where available, and wipes secret buffers and registers on return:
 
-```zed
-type SecretByte = u8 with taint(#secret);
-@cryptosafe(#secret)
+<pre><code><b>type</b> SecretByte = <b>u8</b> <b>with</b> <b>taint</b>(<b>#secret</b>);
+<b><i>@cryptosafe</i></b>(<b>#secret</b>)
 tagsMatch(expected: [SecretByte; 16], got: [SecretByte; 16]) =
-  (0..<16).map(i -> bitXor(expected[i], got[i])) >< bitOr == 0;
-```
+  (0..&lt;16).map(i -&gt; bitXor(expected[i], got[i])) &gt;&lt; bitOr == 0;</code></pre>
 
 Third-party imports are pinned by canonical BLAKE3 `@hash` lockfiles (`zed.pins`) and receive zero ambient access to files, networks, stores, or foreign libraries unless explicitly granted in `zed.manifest`. Updating a dependency diff-checks every exported type, proof grade, and port capability and re-runs the prior version's test tables.
 
@@ -474,12 +446,10 @@ The same rules eliminate division by zero (CWE-369), non-exhaustive `match` and 
 
 On every build, the checker reports termination and peak-live-memory verdicts per definition (with concrete diverging witnesses such as `n = 1` for `halve(n - 2)` when `n: int`). Where demanded by `f::cost`, `@cost`, `@noalloc`, `@preallocated`, or `@stack`, the compiler derives symbolic asymptotic work and depth bounds over input sizes and rejects violations:
 
-```zed
-// Compile error: derived cost is O(n ^ 2), exceeding @cost(O(n))
-@cost(O(n))
-table(n: int[0..]) =
-  for i in 0..<n { for j in 0..<n { i * j } };
-```
+<pre><code><i>// Compile error: derived cost is O(n ^ 2), exceeding @cost(O(n))</i>
+<b><i>@cost</i></b>(O(n))
+table(n: <b>int</b>[0..]) =
+  <b>for</b> i <b>in</b> 0..&lt;n { <b>for</b> j <b>in</b> 0..&lt;n { i * j } };</code></pre>
 
 Three strictly monotonic build tiers govern enforcement:
 - **`zedc build`** (default): rejects type, range, collision, and explicit law/claim failures; warns on surviving `#bug`, unbounded memory, unisolated foreign calls, `@assume` waivers, or undetermined termination.
@@ -490,18 +460,16 @@ Three strictly monotonic build tiers govern enforcement:
 
 A `law` asserts a property for all inputs of its parameter types and is checked through a fixed, deterministic ladder (finite enumeration, polynomial/domain decision procedures, proved-law rewriting, structural/loop induction, case splits, bounded model checking, and written `proof { }` certificates checked by an isolated tiny-TCB proof kernel `zed-verify`):
 
-```zed
-law sixDivides(x: int) = (x^3 - x) mod 6 == 0;   // proved
-law fourDivides(x: int) = (x^3 - x) mod 4 == 0;  // refuted at x = 2
+<pre><code>law sixDivides(x: <b>int</b>) = (x^3 - x) <b>mod</b> 6 == 0;   <i>// proved</i>
+law fourDivides(x: <b>int</b>) = (x^3 - x) <b>mod</b> 4 == 0;  <i>// refuted at x = 2</i>
 
-sum_to(n: int[0..]) -> int = loop i {
-  while i < n;
-  initial s = 0;
-  @invariant(2 * s == i * (i + 1) && i <= n);
+sum_to(n: <b>int</b>[0..]) -&gt; <b>int</b> = <b>loop</b> i {
+  <b>while</b> i &lt; n;
+  <b>initial</b> s = 0;
+  <b><i>@invariant</i></b>(2 * s == i * (i + 1) &amp;&amp; i &lt;= n);
   s' = s + (i + 1);
   s'
-};
-```
+};</code></pre>
 
 Lightweight unit tests sit right beside functions as typed input-output tables (`double(x) = x * 2 test { 0 -> 0, 2 -> 4 }`), paired with compile-time negative controls (`test reject <DiagRuleId>`), scope-exact branch coverage with witness synthesis (`zedc cover`), full-domain checking over small types (`@exhaustive`), boundary-and-spec mutation testing (`zedc test --mutate`), and persistent α-invariant ZIR-hash test verdict caching (skipping unchanged pure or mocked tests automatically across formatting, renames, or branch switches).
 
@@ -528,21 +496,17 @@ Software is increasingly authored, reviewed, and audited jointly by humans and a
 
 One `grammar` declaration on a struct generates both its parser and its canonical printer, checking emission-disjointness statically so `T.parseText(v.serializeText) == v` (and `T.parseBytes(v.serializeBytes) == v` for binary grammars) holds by construction—for both text and endian-pinned binary wire formats:
 
-```zed
-struct Vec3 grammar { "(" x: f64 "," y: f64 "," z: f64 ")" }
+<pre><code><b>struct</b> Vec3 <b>grammar</b> { "(" x: <b>f64</b> "," y: <b>f64</b> "," z: <b>f64</b> ")" }
 v = Vec3.parseText("(1.0, 2.0, 3.0)")
-  else #syntaxError -> Vec3(x: 0.0, y: 0.0, z: 0.0);
-s = v.serializeText;
-```
+  <b>else</b> <b>#syntaxError</b> -&gt; Vec3(x: 0.0, y: 0.0, z: 0.0);
+s = v.serializeText;</code></pre>
 
 ### Symbolic math and automatic differentiation over `::zir`
 
 While `::source` exposes the raw concrete syntax tree (with comments and layout) for formatting and diagnostics, **`::zir`** exposes a declaration's canonical, name-resolved, hash-consed DAG as ordinary data. Built-in symbolic algebra and automatic-differentiation operators perform simplification, differentiation (`derivative`), integration (`integral` returning kernel-verified antiderivatives or `#notElementary` / `#notInCarrier`), forward-mode `jvp`, reverse-mode `vjp` and `grad`/`gradient`, and Hessian-vector products `hvp`—propagating SI and affine physical units functorially, using parameter types directly as mathematical assumptions, and surfacing non-differentiable kinks (`#notDifferentiable`) explicitly:
 
-```zed
-loss(w: [f64]) -> f64 = w.map(x -> x * x) >< (+) else #empty -> 0.0;
-g = gradient(loss);   // canonical ZIR for (w: [f64]) -> w.map(x -> x + x)
-```
+<pre><code>loss(w: [<b>f64</b>]) -&gt; <b>f64</b> = w.map(x -&gt; x * x) &gt;&lt; (+) <b>else</b> <b>#empty</b> -&gt; 0.0;
+g = gradient(loss);   <i>// canonical ZIR for (w: [f64]) -&gt; w.map(x -&gt; x + x)</i></code></pre>
 
 ### Explicit, isolated C interop
 

@@ -10,25 +10,21 @@
 
 Every executable Zed program enters at `main`, which receives one `MainArgs` record containing the command-line arguments (`m.args: [Utf8String]`), environment, and standard streams (`m.stdin`, `m.stdout`, `m.stderr`). Returning nothing from `main` exits with status `0`; writing output pushes raw UTF-8 strings into `m.stdout` (or `m.stderr`) using `<-`.
 
-```zed
-// Hello, world (exit status 0)
-main(m: MainArgs) {
-  m.stdout <- "Hello, world!\n";
-}
-```
+<pre><code><i>// Hello, world (exit status 0)</i>
+main(m: <b>MainArgs</b>) {
+  m.stdout &lt;- "Hello, world!\n";
+}</code></pre>
 
 Streams and files are ordinary morphisms. Pushing a rank-keyed collection into an ordered output port writes its entries in rank order:
 
-```zed
-// Word frequencies sorted descending by count, then lexicographically by word
-main(m: MainArgs) {
+<pre><code><i>// Word frequencies sorted descending by count, then lexicographically by word</i>
+main(m: <b>MainArgs</b>) {
   fs = main::files;
-  text = fs["input.txt"] else (#ioError | #notFound) -> "";
-  counts = text.split(" ").group(w -> w.lower).count;
-  lines = counts as (w -> n) into (desc n -> w -> "${w}: ${n}");
-  m.stdout <- lines.orderedValues;
-}
-```
+  text = fs["input.txt"] <b>else</b> (<b>#ioError</b> | <b>#notFound</b>) -&gt; "";
+  counts = text.split(" ").group(w -&gt; w.lower).count;
+  lines = counts <b>as</b> (w -&gt; n) <b>into</b> (desc n -&gt; w -&gt; "${w}: ${n}");
+  m.stdout &lt;- lines.orderedValues;
+}</code></pre>
 
 ---
 
@@ -36,39 +32,35 @@ main(m: MainArgs) {
 
 Bindings are immutable single assignments. Inside blocks (`DotAssign`), bare `x = e;` is private (block-local) by default and leading `.x = e;` explicitly exposes a field on a Form 2 record block (`{ .a = 1; .b = 2; }`); a Form 3 block evaluates its local statements in data-dependency order and yields its single trailing bare expression (without `;`) or `return e;` ([III.5b](../03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md)).
 
-```zed
-x = 42;  // inferred singleton domain int[42..=42]
+<pre><code>x = 42;  <i>// inferred singleton domain int[42..=42]</i>
 
-port: int[1..=65535] = 8080;  // explicit domain refinement
+<b>port</b>: <b>int</b>[1..=65535] = 8080;  <i>// explicit domain refinement</i>
 
 name = "Zed";
 
-ok = true;
+ok = <b>true</b>;
 
-color = #green;  // atom: a value that is its own singleton type
+color = <b>#green</b>;  <i>// atom: a value that is its own singleton type</i>
 
-pair = (1, "one");  // tuple
+pair = (1, "one");  <i>// tuple</i>
 
-a, b = pair;  // destructuring (arity must match)
+a, b = pair;  <i>// destructuring (arity must match)</i>
 
-_, second = pair;  // _ discards explicitly
+_, second = pair;  <i>// _ discards explicitly</i>
 
-first = pair[0];  // tuple indexing: inferred int
-```
+first = pair[0];  <i>// tuple indexing: inferred int</i></code></pre>
 
 Rebinding in the same scope is rejected; inner blocks may shadow cleanly:
 
-```zed
-example(x) {
+<pre><code>example(x) {
   y = x + 1;
-  // y = y * 2;                  // ✗ Rebinding in the same scope
+  <i>// y = y * 2;                  // ✗ Rebinding in the same scope</i>
   z = {
     y = 0;
     y
-  };  // ✓ Nested block shadows y
+  };  <i>// ✓ Nested block shadows y</i>
   y + z
-}
-```
+}</code></pre>
 
 ---
 
@@ -76,36 +68,32 @@ example(x) {
 
 Integers (`int`) are unbounded mathematical integers; fixed-width names such as `u8` (`int[0..=255]`) and `i32` are ordinary domain aliases. Floating-point arithmetic uses strict IEEE 754 `f64`/`f32` by default, and exact rationals use the `r` suffix. There are no implicit conversions between `int`, `f64`, and `rat`.
 
-```zed
-q = 7 div 2;  // 3 (Euclidean integer division)
+<pre><code>q = 7 <b>div</b> 2;  <i>// 3 (Euclidean integer division)</i>
 
-r = -7 mod 2;  // 1 (remainder is always non-negative)
+r = -7 <b>mod</b> 2;  <i>// 1 (remainder is always non-negative)</i>
 
-h = f64(7) / 2;  // 3.5 (explicit conversion by type application)
+h = <b>f64</b>(7) / 2;  <i>// 3.5 (explicit conversion by type application)</i>
 
-t = 1r / 3r;  // exact rational 1/3
+t = 1r / 3r;  <i>// exact rational 1/3</i>
 
-big = 2^100;  // exact unbounded int; ^ is right-associative
+big = 2^100;  <i>// exact unbounded int; ^ is right-associative</i>
 
 m = 1_000_000;
 
 hex = 0xFF;
 
-b: u8 = 255;  // u8 = int[0..=255]; 256 is a compile error
+b: <b>u8</b> = 255;  <i>// u8 = int[0..=255]; 256 is a compile error</i>
 
-w: i32 = shl(1, 30);  // bit operations are named functions
-// bad = 7 / 2;                  // ✗ `/` is defined on float and rat only
-```
+w: <b>i32</b> = shl(1, 30);  <i>// bit operations are named functions</i>
+<i>// bad = 7 / 2;                  // ✗ `/` is defined on float and rat only</i></code></pre>
 
 Division by zero is tracked in the type system via domain intersection types:
 
-```zed
-half(n) = n div 2;  // int (2 is proven nonzero)
+<pre><code>half(n) = n <b>div</b> 2;  <i>// int (2 is proven nonzero)</i>
 
-ratio(a, b) = a div b;  // int | #divByZero
+ratio(a, b) = a <b>div</b> b;  <i>// int | #divByZero</i>
 
-safe = ratio(a, b) else #divByZero -> 0;  // int
-```
+safe = ratio(a, b) <b>else</b> <b>#divByZero</b> -&gt; 0;  <i>// int</i></code></pre>
 
 ---
 
@@ -113,22 +101,20 @@ safe = ratio(a, b) else #divByZero -> 0;  // int
 
 Core built-in string types are `Utf8String` (the sole string-literal type, aliased as `String`, modeled as `int[0..<len] -> char32`), `Bytes`, and `char32`; standard-library codec layers extend the same morphism and `::` view model to `U8String`, `Utf16String`, `Utf32String`, `char8`, and `char16` ([III.3](../03-core-calculus-and-semantics/03-collections-and-remapping.md)). Interpolation `"total: ${a + b}"` desugars directly to `"total: " ++ Utf8String(a + b)`, preserving every facet (including taint and units) across interpolation boundaries. Seven bounded `Utf8String` primitives provide direct, zero-ladder character and byte access: `from_codepoint(cp)` (total on `int[0..=0xD7FF, 0xE000..=0x10FFFF]`), `s.char_at(i)`, `s.slice(start, end)`, `s.byte_at(i)`, `s.len`/`s.count`/`s.byte_len`, `s.bytes`, and `str_from_bytes(bs)`.
 
-```zed
-s = "Hello" ++ ", " ++ "world";
+<pre><code>s = "Hello" ++ ", " ++ "world";
 
 msg = "total: ${a + b}";
 
-n = s::len;  // code-point count
+n = s::len;  <i>// code-point count</i>
 
-c = s::codepoints[0] else #outOfBounds -> char32(" ");
+c = s::codepoints[0] <b>else</b> <b>#outOfBounds</b> -&gt; <b>char32</b>(" ");
 
 ws = s.split(" ");
 
 doc = """
   line one
   line two
-  """;  // strips closing-delimiter indent
-```
+  """;  <i>// strips closing-delimiter indent</i></code></pre>
 
 ---
 
@@ -136,29 +122,25 @@ doc = """
 
 Every function parameter may be passed positionally, by parameter name in any order, or as a positional prefix followed by a named suffix. Uniform call syntax (`x.f(a)`) passes `x` as `f`'s first argument. Parenthesized calls saturate (filling defaults), `...` curries remaining parameters, and brackets `f[x]` index one level without filling defaults.
 
-```zed
-double(x) = x * 2;
+<pre><code>double(x) = x * 2;
 
-clamp(v, lo, hi) -> int = if v < lo then lo else if v > hi then hi else v;
+clamp(v, lo, hi) -&gt; <b>int</b> = <b>if</b> v &lt; lo <b>then</b> lo <b>else</b> <b>if</b> v &gt; hi <b>then</b> hi <b>else</b> v;
 
-greet(name: Utf8String, punct = "!") = "Hi, ${name}${punct}";
+greet(name: <b>Utf8String</b>, punct = "!") = "Hi, ${name}${punct}";
 
-g1 = greet("Al");  // "Hi, Al!"
+g1 = greet("Al");  <i>// "Hi, Al!"</i>
 
-g2 = greet("Al", punct: "?");  // "Hi, Al?"
+g2 = greet("Al", punct: "?");  <i>// "Hi, Al?"</i>
 
-g3 = greet("Al", ...);  // curried: (punct: Utf8String) -> Utf8String
+g3 = greet("Al", ...);  <i>// curried: (punct: Utf8String) -&gt; Utf8String</i>
 
-y = 5.double.clamp(0, 8);  // clamp(double(5), 0, 8)
-```
+y = 5.double.clamp(0, 8);  <i>// clamp(double(5), 0, 8)</i></code></pre>
 
 User binary functions can be written infix with `~name~` without introducing custom operator precedence:
 
-```zed
-plus(p: Point, v: Vec) = Point(x: p.x + v.dx, y: p.y + v.dy);
+<pre><code>plus(p: Point, v: <b>Vec</b>) = Point(x: p.x + v.dx, y: p.y + v.dy);
 
-moved = origin ~plus~ step;  // identical to plus(origin, step)
-```
+moved = origin ~plus~ step;  <i>// identical to plus(origin, step)</i></code></pre>
 
 ---
 
@@ -166,29 +148,25 @@ moved = origin ~plus~ step;  // identical to plus(origin, step)
 
 Structs are structural records whose constructors take named fields in any order. Updating fields uses `with { ... }`. Unions combine structs and atoms via `|`, and `match` checks exhaustiveness and narrows types on every arm.
 
-```zed
-struct Point { x: f64, y: f64 }
+<pre><code><b>struct</b> Point { x: <b>f64</b>, y: <b>f64</b> }
 
-struct Circle { center: Point, r: f64[> 0.0] }
+<b>struct</b> Circle { center: Point, r: <b>f64</b>[&gt; 0.0] }
 
-struct Rect { w: f64[> 0.0], h: f64[> 0.0] }
+<b>struct</b> Rect { w: <b>f64</b>[&gt; 0.0], h: <b>f64</b>[&gt; 0.0] }
 
-type Shape = Circle | Rect;
+<b>type</b> Shape = Circle | Rect;
 
 p1 = Point(x: 1.0, y: 2.0);
 
-p2 = p1 with { x = 3.0 };
+p2 = p1 <b>with</b> { x = 3.0 };
 
-area(s: Shape) -> f64 {
-  match s { Circle(r:) -> 3.141592653589793 * r * r, Rect(w:, h:) -> w * h }
-}
-```
+area(s: Shape) -&gt; <b>f64</b> {
+  <b>match</b> s { Circle(r:) -&gt; 3.141592653589793 * r * r, Rect(w:, h:) -&gt; w * h }
+}</code></pre>
 
 Operator-built patterns (`|`, ranges, `is`) are always explicitly parenthesized so patterns never need a precedence table:
 
-```zed
-classify(n: int) = match n { (0..=9) -> #digit, (-1 | 10) -> #edge, _ -> #other };
-```
+<pre><code>classify(n: <b>int</b>) = <b>match</b> n { (0..=9) -&gt; <b>#digit</b>, (-1 | 10) -&gt; <b>#edge</b>, _ -&gt; <b>#other</b> };</code></pre>
 
 ---
 
@@ -196,12 +174,10 @@ classify(n: int) = match n { (0..=9) -> #digit, (-1 | 10) -> #edge, _ -> #other 
 
 Loose failure atoms propagate through `?.` and arithmetic until handled explicitly in a single `else` clause (`else #atom -> fallback`, `else (#a | #b) -> fallback`, multi-arm `else #a -> x, #b -> y`, explicit wildcard `else #_ -> fallback` / `else _ -> fallback`) or `match`. Bare `else` without a pattern + `->` (`E_SYN_BARE_ELSE`) and chained `else ... else ...` (`E_SYNTAX_CHAINED_ELSE`) are forbidden.
 
-```zed
-priceOf(items, id) = items[id]?.price * (1.0 + taxRate);  // inferred: f64 | #notFound
+<pre><code>priceOf(items, id) = items[id]?.price * (1.0 + taxRate);  <i>// inferred: f64 | #notFound</i>
 
-// Caller narrows #notFound explicitly:
-total = priceOf(catalog, sku) else #notFound -> 0.0;
-```
+<i>// Caller narrows #notFound explicitly:</i>
+total = priceOf(catalog, sku) <b>else</b> <b>#notFound</b> -&gt; 0.0;</code></pre>
 
 ---
 
@@ -209,119 +185,117 @@ total = priceOf(catalog, sku) else #notFound -> 0.0;
 
 Each numbered snippet below is self-contained (free identifiers represent typed inputs) and illustrates a capability that falls directly out of Zed's core design.
 
-```zed
-// 1 — Deterministic parallel float sum: bit-identical at any core count.
-total = readings >< (+);
+<pre><code><i>// 1 — Deterministic parallel float sum: bit-identical at any core count.</i>
+total = readings &gt;&lt; (+);
 
-// 2 — Scatter and gather share one kernel normal form; the planner picks the strategy.
-histA = words.group(w -> w.len).count;
+<i>// 2 — Scatter and gather share one kernel normal form; the planner picks the strategy.</i>
+histA = words.group(w -&gt; w.len).count;
 
-histB = for n in 0..=maxLen { words.where(w -> w.len == n).count };
+histB = <b>for</b> n <b>in</b> 0..=maxLen { words.where(w -&gt; w.len == n).count };
 
-// 3 — Edit distance: one recurrence executes as memoized pull or wavefront push by demand.
+<i>// 3 — Edit distance: one recurrence executes as memoized pull or wavefront push by demand.</i>
 d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost(a[i], b[j]))
-  with d[-1][j in -1..<b::len] = j + 1, d[i in 0..][-1] = i + 1;
+  <b>with</b> d[-1][j <b>in</b> -1..&lt;b::len] = j + 1, d[i <b>in</b> 0..][-1] = i + 1;
 
-// 4 — Finite-state text scan automatically parallelized via transition-table prefix scan.
-state[i] = csvStep(state[i - 1], text::codepoints[i]) with state[-1] = #outsideQuotes;
+<i>// 4 — Finite-state text scan automatically parallelized via transition-table prefix scan.</i>
+state[i] = csvStep(state[i - 1], text::codepoints[i]) <b>with</b> state[-1] = <b>#outsideQuotes</b>;
 
-// 5 — Speculative parallel search with automatic cancellation on first lower-key hit.
-firstPrime = (for i in n.. { i }).where(isPrime).first;
+<i>// 5 — Speculative parallel search with automatic cancellation on first lower-key hit.</i>
+firstPrime = (<b>for</b> i <b>in</b> n.. { i }).where(isPrime).first;
 
-// 6 — Non-empty chunks eliminate the empty-group / flush-last-group bug statically.
-sessions = clicks.chunkBy(c -> c.userId).map(s -> Session(start: s.first.time, count: s.count));
+<i>// 6 — Non-empty chunks eliminate the empty-group / flush-last-group bug statically.</i>
+sessions = clicks.chunkBy(c -&gt; c.userId).map(s -&gt; Session(start: s.first.time, count: s.count));
 
-// 7 — Time travel and undo are plain field reads over ::frames (retained only if demanded).
-run = loop t {
-  while t < edits::len && !closed;
-  initial .doc = empty;
+<i>// 7 — Time travel and undo are plain field reads over ::frames (retained only if demanded).</i>
+run = <b>loop</b> t {
+  <b>while</b> t &lt; edits::len &amp;&amp; !closed;
+  <b>initial</b> .doc = empty;
   doc' = doc.patch(edits[t]);
 };
 
-past = run::frames[run::len - 2].doc else #outOfBounds -> empty;
+past = run::frames[run::len - 2].doc <b>else</b> <b>#outOfBounds</b> -&gt; empty;
 
-// 8 — Spreadsheet incrementality: editing one input row recomputes only the dirty cone.
-@memoized
+<i>// 8 — Spreadsheet incrementality: editing one input row recomputes only the dirty cone.</i>
+<b><i>@memoized</i></b>
 report = sales
-  .join(costs, on: #sku)
-  .group(((s, c)) -> s.region)
-  .map(rows -> rows.map(((s, c)) -> margin(s, c)).sum);
+  .join(costs, on: <b>#sku</b>)
+  .group(((s, c)) -&gt; s.region)
+  .map(rows -&gt; rows.map(((s, c)) -&gt; margin(s, c)).sum);
 
-// 9 — Injection flaws rejected statically by taint facets; sanitizers are auditable.
-// Rejected: `rows = exec(db, "SELECT * WHERE name = " ++ userName);` (untrusted taint)
-rows = exec(db, "SELECT * WHERE name = " ++ sanitize(userName));  // clean
+<i>// 9 — Injection flaws rejected statically by taint facets; sanitizers are auditable.</i>
+<i>// Rejected: `rows = exec(db, "SELECT * WHERE name = " ++ userName);` (untrusted taint)</i>
+rows = exec(db, "SELECT * WHERE name = " ++ sanitize(userName));  <i>// clean</i>
 
-// 10 — Dimensional analysis checked statically with lossless unit algebra.
-energy = m * v * v / 2;  // energy::units == "J" (kg m^2/s^2)
-// Rejected: `bad = energy + force;` (incompatible units: J vs N)
+<i>// 10 — Dimensional analysis checked statically with lossless unit algebra.</i>
+energy = m * v * v / 2;  <i>// energy::units == "J" (kg m^2/s^2)</i>
+<i>// Rejected: `bad = energy + force;` (incompatible units: J vs N)</i>
 
-// 11 — Embedded grammar: one declaration yields type, parser, and canonical serializer.
-// Binary bit-packed protocols (RFC 791/793 TCP/IP): see `02-02 §7.1` & `zed/lib/net/tcp_ip_stack.zed`.
-struct Vec3 grammar { "(" x: f64 "," y: f64 "," z: f64 ")" }
+<i>// 11 — Embedded grammar: one declaration yields type, parser, and canonical serializer.</i>
+<i>// Binary bit-packed protocols (RFC 791/793 TCP/IP): see `02-02 §7.1` &amp; `zed/lib/net/tcp_ip_stack.zed`.</i>
+<b>struct</b> Vec3 <b>grammar</b> { "(" x: <b>f64</b> "," y: <b>f64</b> "," z: <b>f64</b> ")" }
 
-v = Vec3.parseText("(1.0, 2.0, 3.0)") else #syntaxError -> Vec3(x: 0.0, y: 0.0, z: 0.0);
+v = Vec3.parseText("(1.0, 2.0, 3.0)") <b>else</b> <b>#syntaxError</b> -&gt; Vec3(x: 0.0, y: 0.0, z: 0.0);
 
-s = v.serializeText;  // parseText(serializeText(v)) == v
+s = v.serializeText;  <i>// parseText(serializeText(v)) == v</i>
 
-// 12 — Demand-pruned multi-output computation: unreferenced fields never execute.
-stats(data: [f64]) {
-  n = f64(data::len);
+<i>// 12 — Demand-pruned multi-output computation: unreferenced fields never execute.</i>
+stats(data: [<b>f64</b>]) {
+  n = <b>f64</b>(data::len);
   .mean = data.sum / n;
-  .sd = (data.map(x -> (x - mean)^2).sum / n).sqrt;
+  .sd = (data.map(x -&gt; (x - mean)^2).sum / n).sqrt;
 }
 
-m = stats(xs).mean;  // sd subgraph is pruned statically
+m = stats(xs).mean;  <i>// sd subgraph is pruned statically</i>
 
-// 13 — Invert any finite map in one keyspace remap; grouping is reflected in the type.
-whoTeaches = teacherOf as (teacher -> course) into (course -> teacher -> _);
+<i>// 13 — Invert any finite map in one keyspace remap; grouping is reflected in the type.</i>
+whoTeaches = teacherOf <b>as</b> (teacher -&gt; course) <b>into</b> (course -&gt; teacher -&gt; _);
 
-// 14 — Port-isolated service: splitting client/server is a deployment cut, not RPC glue.
-main(m: MainArgs) {
-  m.stdout <- m.stdin.map(q -> lookup(db, q) else #notFound -> #unknown);
+<i>// 14 — Port-isolated service: splitting client/server is a deployment cut, not RPC glue.</i>
+main(m: <b>MainArgs</b>) {
+  m.stdout &lt;- m.stdin.map(q -&gt; lookup(db, q) <b>else</b> <b>#notFound</b> -&gt; <b>#unknown</b>);
 }
 
-// 15 — Exhaustive compile-time checking over small finite domains.
-@exhaustive
-romanDigit(n: int[1..=9]) -> Utf8String {
-  match n {
-    1 -> "I",
-    2 -> "II",
-    3 -> "III",
-    4 -> "IV",
-    5 -> "V",
-    6 -> "VI",
-    7 -> "VII",
-    8 -> "VIII",
-    9 -> "IX",
+<i>// 15 — Exhaustive compile-time checking over small finite domains.</i>
+<b><i>@exhaustive</i></b>
+romanDigit(n: <b>int</b>[1..=9]) -&gt; <b>Utf8String</b> {
+  <b>match</b> n {
+    1 -&gt; "I",
+    2 -&gt; "II",
+    3 -&gt; "III",
+    4 -&gt; "IV",
+    5 -&gt; "V",
+    6 -&gt; "VI",
+    7 -&gt; "VII",
+    8 -&gt; "VIII",
+    9 -&gt; "IX",
   }
-} test { 1 -> "I", 4 -> "IV", 9 -> "IX" }
+} <b>test</b> { 1 -&gt; "I", 4 -&gt; "IV", 9 -&gt; "IX" }
 
-// 16 — Resilient batch pipelines preserve structured per-item failure provenance.
+<i>// 16 — Resilient batch pipelines preserve structured per-item failure provenance.</i>
 out = files.map(read).map(parse).map(transform);
 
-bad = out.where(r -> r is not Row);
+bad = out.where(r -&gt; r <b>is</b> not Row);
 
-// 17 — Window-2 recurrence compiles to a two-slot ring when ::frames is not demanded.
-pos[i in 0..<n] = 2 * pos[i - 1] - pos[i - 2] + accel(pos[i - 1]) * dt^2
-  with pos[-1] = p0, pos[-2] = p0 - v0 * dt;
+<i>// 17 — Window-2 recurrence compiles to a two-slot ring when ::frames is not demanded.</i>
+pos[i <b>in</b> 0..&lt;n] = 2 * pos[i - 1] - pos[i - 2] + accel(pos[i - 1]) * dt^2
+  <b>with</b> pos[-1] = p0, pos[-2] = p0 - v0 * dt;
 
-last = pos[n - 1] else #outOfBounds -> p0;
+last = pos[n - 1] <b>else</b> <b>#outOfBounds</b> -&gt; p0;
 
-// 18 — Demand-driven indexes: scan-only maps compile to flat arrays with no index built.
+<i>// 18 — Demand-driven indexes: scan-only maps compile to flat arrays with no index built.</i>
 report = logs.map(rowCost).sum;
 
-// 19 — Non-associative recurrence (Kadane) parallelized via (max, +) affine composition.
-cur[i] = max(xs[i], cur[i - 1] + xs[i]) with cur[-1] = 0;
+<i>// 19 — Non-associative recurrence (Kadane) parallelized via (max, +) affine composition.</i>
+cur[i] = max(xs[i], cur[i - 1] + xs[i]) <b>with</b> cur[-1] = 0;
 
-best = cur >< max else #empty -> 0;
+best = cur &gt;&lt; max <b>else</b> <b>#empty</b> -&gt; 0;
 
-// 20 — Generic JSON decoder specialized at compile time via partial evaluation (mix).
-struct User { id: int, name: Utf8String }
+<i>// 20 — Generic JSON decoder specialized at compile time via partial evaluation (mix).</i>
+<b>struct</b> User { id: <b>int</b>, name: <b>Utf8String</b> }
 
-u: User | #parseError(..) = Json.decode(text);
+u: User | <b>#parseError</b>(..) = Json.decode(text);
 
-ok: User | #parseError(..) = Json.decode("{\"id\": 5, \"name\": \"John\"}");
-```
+ok: User | <b>#parseError</b>(..) = Json.decode("{\"id\": 5, \"name\": \"John\"}");</code></pre>
 
 ---
 

@@ -22,29 +22,27 @@ failure atoms have fixed prelude payload types:
 propagated across arbitrarily deep stacks so a failure in layer 4 reports the
 exact byte offset in the underlying input.
 
-```zed
-type LossyCodec(W, V) = {
-  name: Utf8String,
-  decode: Stream(W | #badEncoding(..) | #syntaxError(..) | #parseError(..)) -> Stream(
-    V | #badEncoding(..) | #syntaxError(..) | #parseError(..),
+<pre><code><b>type</b> LossyCodec(W, V) = {
+  name: <b>Utf8String</b>,
+  decode: Stream(W | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..)) -&gt; Stream(
+    V | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..),
   ),
-  encode: Stream(V) -> Stream(W),
+  encode: Stream(V) -&gt; Stream(W),
 };
 
 interface Codec(W, V) {
-  name: Utf8String,
-  decode: Stream(W | #badEncoding(..) | #syntaxError(..) | #parseError(..)) -> Stream(
-    V | #badEncoding(..) | #syntaxError(..) | #parseError(..),
+  name: <b>Utf8String</b>,
+  decode: Stream(W | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..)) -&gt; Stream(
+    V | <b>#badEncoding</b>(..) | <b>#syntaxError</b>(..) | <b>#parseError</b>(..),
   ),
-  encode: Stream(V) -> Stream(W),
+  encode: Stream(V) -&gt; Stream(W),
   law roundTrip(vs: Stream(V)) = decode(encode(vs)) == vs,
 }
 
 interface CanonicalCodec(W, V) {
-  import Codec(W, V),
+  <b>import</b> Codec(W, V),
   law canonical(ws: Stream(W), vs: Stream(V)) = (decode(ws) == vs).implies(encode(vs) == ws),
-}
-```
+}</code></pre>
 
 ### Robustness Principle for Codecs (Liberal Accept, Strict Canonical Emit)
 
@@ -82,15 +80,13 @@ Every general-purpose Zed `Codec` follows the robustness principle (**be liberal
 
 ### `Lines` and Standard Prelude/Library Layers
 
-```zed
-type Line = (s: Utf8String where !s.contains("\n") && !s.contains("\r"));
+<pre><code><b>type</b> Line = (s: <b>Utf8String</b> <b>where</b> !s.contains("\n") &amp;&amp; !s.contains("\r"));
 
-type RawLine = (s: Utf8String where !s.contains("\n"));
+<b>type</b> RawLine = (s: <b>Utf8String</b> <b>where</b> !s.contains("\n"));
 
-type Lines = Stream(Utf8String);
+<b>type</b> Lines = Stream(<b>Utf8String</b>);
 
-textLines = utf8Text().then(lines());
-```
+textLines = utf8Text().then(lines());</code></pre>
 
 | Layer | Type | Class | Semantics |
 |---|---|---|---|

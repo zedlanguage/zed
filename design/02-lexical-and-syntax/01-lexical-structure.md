@@ -180,9 +180,7 @@ An unescaped `${` opens an interpolation hole whose contents are lexed and parse
 
 **Normative Desugaring:** `"a${e1}b${e2}c"` desugars identically to:
 
-```zed
-"a" ++ Utf8String(e1) ++ "b" ++ Utf8String(e2) ++ "c"
-```
+<pre><code>"a" ++ <b>Utf8String</b>(e1) ++ "b" ++ <b>Utf8String</b>(e2) ++ "c"</code></pre>
 
 Because interpolation expands to ordinary `Utf8String(...)` conversion and `++`, every facet — including taint labels and physical units — propagates through interpolation with zero bypasses. Interpolating a type without a `Utf8String` conversion arrow is an ordinary missing-overload type error.
 

@@ -209,12 +209,10 @@ Every emitted `ParFork` and `DagSchedule` MUST satisfy five static invariants ve
 
 **Normative:** Both pure functions and collection family bindings may carry `@memoized`:
 
-```zed
-@memoized
-fib: (n: i64[0..]) -> int = match n { 0 -> 0, 1 -> 1, k -> fib(k - 1) + fib(k - 2) };
+<pre><code><b><i>@memoized</i></b>
+fib: (n: <b>i64</b>[0..]) -&gt; <b>int</b> = <b>match</b> n { 0 -&gt; 0, 1 -&gt; 1, k -&gt; fib(k - 1) + fib(k - 2) };
 
-table = @memoized for i in 0..<N { expensive(i) };
-```
+table = <b><i>@memoized</i></b> <b>for</b> i <b>in</b> 0..&lt;N { expensive(i) };</code></pre>
 
 1. **Key equality and hashing:**
    - Float keys follow IEEE 754 `totalOrder` with **canonical quiet NaN** (`{NaN -> 1} == {NaN -> 1}` is `true`; `-0.0 < +0.0` remain distinct keys so `{-0.0 -> 1} == {0.0 -> 1}` is `false`).

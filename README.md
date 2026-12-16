@@ -39,29 +39,28 @@ Zed ships a self-hosted compiler (`zedc`), pure-Zed standard library ([`ZedPL/li
 
 ## Idiomatic `DotAssign` Showcase
 
-```zed
-// Bounded domains, single-`else` multi-arm atoms, units, built-in AD, `@cryptosafe`, and morphisms.
-type Nibble = int[0..=15];
+<pre><code><i>// Bounded domains, single-`else` multi-arm atoms, units, built-in AD, `@cryptosafe`, and morphisms.</i>
+<b>type</b> Nibble = <b>int</b>[0..=15];
 
-hex_digit(n: Nibble) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
+hex_digit(n: Nibble) -&gt; <b>Utf8String</b> = from_codepoint(<b>if</b> n &lt; 10 <b>then</b> 48 + n <b>else</b> 87 + n);
 
-compute_rate(divisors: [int], slot: int) -> int | #outOfBounds | #divByZero {
+compute_rate(divisors: [<b>int</b>], slot: <b>int</b>) -&gt; <b>int</b> | <b>#outOfBounds</b> | <b>#divByZero</b> {
   d = divisors[slot];
-  120 div d
+  120 <b>div</b> d
 }
 
-// Single `else` clause handles multiple failure atoms; `_` catches any remaining failure atom.
-rate_or_code(divisors: [int], slot: int, stale: bool) -> int {
-  raw = if stale { #staleSlot } else { compute_rate(divisors, slot) };
-  raw else #outOfBounds -> -1, #divByZero -> 0, _ -> -2
+<i>// Single `else` clause handles multiple failure atoms; `_` catches any remaining failure atom.</i>
+rate_or_code(divisors: [<b>int</b>], slot: <b>int</b>, stale: <b>bool</b>) -&gt; <b>int</b> {
+  raw = <b>if</b> stale { <b>#staleSlot</b> } <b>else</b> { compute_rate(divisors, slot) };
+  raw <b>else</b> <b>#outOfBounds</b> -&gt; -1, <b>#divByZero</b> -&gt; 0, _ -&gt; -2
 }
 
-// Zero-cost affine & SI physical units (`degC - degC -> K`, erased at S0 before codegen).
-temp_delta(t1: f64 with units("degC"), t0: f64 with units("degC")) -> f64 with units("K") = t1 - t0;
+<i>// Zero-cost affine &amp; SI physical units (`degC - degC -&gt; K`, erased at S0 before codegen).</i>
+temp_delta(t1: <b>f64</b> <b>with</b> <b>units</b>("degC"), t0: <b>f64</b> <b>with</b> <b>units</b>("degC")) -&gt; <b>f64</b> <b>with</b> <b>units</b>("K") = t1 - t0;
 
-// End-to-end `@cryptosafe` constant-time secret byte equality (branchless + return wiping).
-@cryptosafe
-ct_eq_byte(x: int[0..=255] with taint(#secret), y: int[0..=255] with taint(#secret)) -> int {
+<i>// End-to-end `@cryptosafe` constant-time secret byte equality (branchless + return wiping).</i>
+<b><i>@cryptosafe</i></b>
+ct_eq_byte(x: <b>int</b>[0..=255] <b>with</b> <b>taint</b>(<b>#secret</b>), y: <b>int</b>[0..=255] <b>with</b> <b>taint</b>(<b>#secret</b>)) -&gt; <b>int</b> {
   d = bitXor(x, y);
   d1 = bitOr(d, shr(d, 4));
   d2 = bitOr(d1, shr(d1, 2));
@@ -69,14 +68,14 @@ ct_eq_byte(x: int[0..=255] with taint(#secret), y: int[0..=255] with taint(#secr
   bitXor(bitAnd(d3, 1), 1)
 }
 
-// Algebraic morphisms (`><` parallel tree reduction, `.scan`) + DotAssign primed-update loop.
-summarize(xs: [int]) {
-  par_sum = xs >< (+) else #empty -> 0;
-  prefixes = xs.scan(0, (a, b) -> a + b);
-  loop_sum = loop i {
-    initial acc = 0;
-    while i < xs.len;
-    v = xs[i] else #outOfBounds -> 0;
+<i>// Algebraic morphisms (`&gt;&lt;` parallel tree reduction, `.scan`) + DotAssign primed-update loop.</i>
+summarize(xs: [<b>int</b>]) {
+  par_sum = xs &gt;&lt; (+) <b>else</b> <b>#empty</b> -&gt; 0;
+  prefixes = xs.scan(0, (a, b) -&gt; a + b);
+  loop_sum = <b>loop</b> i {
+    <b>initial</b> acc = 0;
+    <b>while</b> i &lt; xs.len;
+    v = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;
     acc' = acc + v;
     acc'
   };
@@ -84,22 +83,20 @@ summarize(xs: [int]) {
   .sum = par_sum + loop_sum;
 }
 
-main() -> int {
-  dt = temp_delta(25.0 with units("degC"), 20.0 with units("degC")) without units("K");
+main() -&gt; <b>int</b> {
+  dt = temp_delta(25.0 <b>with</b> <b>units</b>("degC"), 20.0 <b>with</b> <b>units</b>("degC")) <b>without</b> <b>units</b>("K");
   stats = summarize([1, 2, 3, 4]);
   _ = hex_digit(10);
   _ = dt;
-  stats.count + stats.sum + rate_or_code([6, 0], 0, false) + ct_eq_byte(42, 42)
-}
-```
+  stats.count + stats.sum + rate_or_code([6, 0], 0, <b>false</b>) + ct_eq_byte(42, 42)
+}</code></pre>
 
 Built-in forward and reverse automatic differentiation (`grad`, `jvp`, `vjp`, `hvp`) differentiate Zed functions directly with functorial unit propagation:
 
-```zed
-// Built-in forward & reverse automatic differentiation (`grad`, `jvp`, `vjp`, `hvp`).
-cubic(x: f64) -> f64 = x * x * x - 3.0 * x;
+<pre><code><i>// Built-in forward &amp; reverse automatic differentiation (`grad`, `jvp`, `vjp`, `hvp`).</i>
+cubic(x: <b>f64</b>) -&gt; <b>f64</b> = x * x * x - 3.0 * x;
 
-ad_totals(x: f64) -> f64 {
+ad_totals(x: <b>f64</b>) -&gt; <b>f64</b> {
   g = grad(cubic, x);
   (_, dy_fwd) = jvp(cubic, x, 1.0);
   (y_rev, pullback) = vjp(cubic, x);
@@ -107,8 +104,7 @@ ad_totals(x: f64) -> f64 {
   g + dy_fwd + y_rev + pullback(1.0) + h
 }
 
-main() -> bool = ad_totals(2.0) == 41.0;
-```
+main() -&gt; <b>bool</b> = ad_totals(2.0) == 41.0;</code></pre>
 
 ---
 

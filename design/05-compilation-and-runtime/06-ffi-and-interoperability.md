@@ -10,10 +10,8 @@ This chapter specifies Zed's **bidirectional interoperability with C and native 
 
 **Normative:** Foreign functions are declared explicitly with their library name, C symbol, and full Zed type signature (including ownership facets and failure atoms):
 
-```zed
-@foreign("sqlite3", "sqlite3_open")
-sqliteOpen: (path: Utf8String, out: Ptr(Ptr(Db))) -> i32 | #lost;
-```
+<pre><code><b><i>@foreign</i></b>("sqlite3", "sqlite3_open")
+sqliteOpen: (path: <b>Utf8String</b>, out: Ptr(Ptr(Db))) -&gt; <b>i32</b> | <b>#lost</b>;</code></pre>
 
 1. **Foreign calls are port operations:** Every `@foreign` call requires linear state-token ordering (and capability permission) unless explicitly marked `with commutes(#all)` for pure, stateless, thread-safe C functions (such as `libm` math helpers or pure hash functions).
 2. **Where a foreign operation runs:** A call executes on the thread or process dictated by its library binding:
@@ -70,39 +68,37 @@ sqliteOpen: (path: Utf8String, out: Ptr(Ptr(Db))) -> i32 | #lost;
 
 ### 3.1 Example: `io_uring` Pinned-Page Lifecycle
 
-```zed
-@foreign
-struct Ring {}
+<pre><code><b><i>@foreign</i></b>
+<b>struct</b> Ring {}
 
-@foreign
-struct Page { bytes: [u8] with length(4096) }
+<b><i>@foreign</i></b>
+<b>struct</b> Page { bytes: [<b>u8</b>] <b>with</b> length(4096) }
 
-@foreign("uringshim", "ring_exit")
-ringExit: (ring: Ptr(Ring) with consumes()) -> #ok | #lost;
+<b><i>@foreign</i></b>("uringshim", "ring_exit")
+ringExit: (ring: Ptr(Ring) <b>with</b> consumes()) -&gt; <b>#ok</b> | <b>#lost</b>;
 
-@foreign("uringshim", "ring_cancel_all")
-cancelAll: (ring: Ptr(Ring)) -> i32 | #lost;
+<b><i>@foreign</i></b>("uringshim", "ring_cancel_all")
+cancelAll: (ring: Ptr(Ring)) -&gt; <b>i32</b> | <b>#lost</b>;
 
-@foreign("uringshim", "ring_init")
-ringInit: (entries: u32) -> Ptr(Ring) | #none with release(
-  ring -> {
-    n = cancelAll(ring) else #lost -> 0;
-    @after(n)
-    _ = ringExit(ring) else #lost -> #ok;
-    #ok
+<b><i>@foreign</i></b>("uringshim", "ring_init")
+ringInit: (entries: <b>u32</b>) -&gt; Ptr(Ring) | <b>#none</b> <b>with</b> release(
+  ring -&gt; {
+    n = cancelAll(ring) <b>else</b> <b>#lost</b> -&gt; 0;
+    <b><i>@after</i></b>(n)
+    _ = ringExit(ring) <b>else</b> <b>#lost</b> -&gt; <b>#ok</b>;
+    <b>#ok</b>
   },
 );
 
-@foreign("uringshim", "submit_read")
-submitRead: (ring: Ptr(Ring), fd: i32, offset: u64, page: Ptr(Page) with held(by: ring, aligned: 4096)) -> i32
-  | #lost;
+<b><i>@foreign</i></b>("uringshim", "submit_read")
+submitRead: (ring: Ptr(Ring), fd: <b>i32</b>, offset: <b>u64</b>, page: Ptr(Page) <b>with</b> held(by: ring, aligned: 4096)) -&gt; <b>i32</b>
+  | <b>#lost</b>;
 
-@foreign("uringshim", "wait_read")
-waitRead: (ring: Ptr(Ring)) -> (i32, Ptr(Page) | #none with arg(1) with handedBack()) | #lost;
+<b><i>@foreign</i></b>("uringshim", "wait_read")
+waitRead: (ring: Ptr(Ring)) -&gt; (<b>i32</b>, Ptr(Page) | <b>#none</b> <b>with</b> arg(1) <b>with</b> handedBack()) | <b>#lost</b>;
 
-@foreign("uringshim", "unregister_pages")
-unregisterPages: (ring: Ptr(Ring) with dropsHeld()) -> i32 | #lost;
-```
+<b><i>@foreign</i></b>("uringshim", "unregister_pages")
+unregisterPages: (ring: Ptr(Ring) <b>with</b> dropsHeld()) -&gt; <b>i32</b> | <b>#lost</b>;</code></pre>
 
 After `rc = submitRead(ring:, fd:, offset: 0, page:)`, the binding `page` ends immediately (preventing use-after-submit). A matching `waitRead(ring:)` hands the `Page` back to Zed ownership; any page whose completion is never waited for is freed strictly **after** `ring`'s release runs `cancelAll(ring)` and `ringExit(ring)`.
 

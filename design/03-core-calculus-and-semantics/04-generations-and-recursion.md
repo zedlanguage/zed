@@ -15,15 +15,13 @@ over time is a morphism from generation index to value (`Gen -> T`)**.
 Assignment does not overwrite a shared memory cell; it defines the next
 generation `t` from committed earlier generations.
 
-```zed
-sim = loop {
-  initial .pos = p0;  // sentinel value at frame -1
-  initial .vel = v0;
-  pos' = pos + vel * dt;  // x' builds frame t; bare x reads frame t - 1
+<pre><code>sim = <b>loop</b> {
+  <b>initial</b> .pos = p0;  <i>// sentinel value at frame -1</i>
+  <b>initial</b> .vel = v0;
+  pos' = pos + vel * dt;  <i>// x' builds frame t; bare x reads frame t - 1</i>
   vel' = vel + accel(pos) * dt;
-  until pos'.x > bound;
-};
-```
+  <b>until</b> pos'.x &gt; bound;
+};</code></pre>
 
 ### Naming Rules and Step Clock
 
@@ -250,22 +248,20 @@ than falling back to source statement order.
 #### Worked Checkpoint Examples
 
 - **Independent breaks (parallel-safe):**
-  ```zed
-  r = loop i {
-    while i < n;
-    initial .s = 0;
-    a = xs[i];
-    b = ys[i];
-    if a < 0 {
-      break;
-    };  // b1: level 1
-    if b < 0 {
-      break;
-    };  // b2: level 1
-    na = a * 2;  // outside U_1
-    s' = s + a + b;  // outside U_1 (never commits on break)
-  };
-  ```
+  <pre><code>r = <b>loop</b> i {
+  <b>while</b> i &lt; n;
+  <b>initial</b> .s = 0;
+  a = xs[i];
+  b = ys[i];
+  <b>if</b> a &lt; 0 {
+    <b>break</b>;
+  };  <i>// b1: level 1</i>
+  <b>if</b> b &lt; 0 {
+    <b>break</b>;
+  };  <i>// b2: level 1</i>
+  na = a * 2;  <i>// outside U_1</i>
+  s' = s + a + b;  <i>// outside U_1 (never commits on break)</i>
+};</code></pre>
   Both `b1` and `b2` share checkpoint 1 with `U_1 = { a, b }`. Whether `b1`,
   `b2`, or both fire, `a` and `b` are present, `na` is `#skippedByBreak`, and
   `r.s` retains frame `i - 1`'s value identically regardless of worker order.
@@ -293,9 +289,7 @@ than falling back to source statement order.
 - **Demanded history rule:** Reading `sim::frames` in runtime code on a loop
   with no proven upper step bound is a **compile-time error** unless the read
   writes an explicit history bound:
-  ```zed
-  recent = sim::frames with bound(4);  // retains last min(sim::len, 4) frames
-  ```
+  <pre><code>recent = sim::frames <b>with</b> bound(4);  <i>// retains last min(sim::len, 4) frames</i></code></pre>
   `with bound(n)` (`n >= 0` compile-time integer) retains the last `n` frames
   at their absolute step numbers and accepts no `overflow:` argument.
 - **Ghost laws are not runtime reads:** References to `::frames` appearing only
@@ -347,9 +341,7 @@ prior snapshot `x` forward automatically otherwise (writing an explicit
 **Normative.** Collections are updated in whole atomic waves using two
 complementary edit operations built over a shared edit algebra:
 
-```zed
-type Edit(V) = #set(V) | #insert(V) | #delete | #update(V -> V);
-```
+<pre><code><b>type</b> Edit(V) = <b>#set</b>(V) | <b>#insert</b>(V) | <b>#delete</b> | <b>#update</b>(V -&gt; V);</code></pre>
 
 ### Keyed Edits: `m.patch(delta)`
 

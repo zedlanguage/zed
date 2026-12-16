@@ -79,11 +79,9 @@ with a closed repair menu:
 
 **Normative.** Grouping is the **Widen** move:
 
-```zed
-// - `m : K1 ->? V`
-// - `m.group(f) : K2 ->? (K1 ->? V)`
-byDept = employees.group(e -> e.dept);
-```
+<pre><code><i>// - `m : K1 -&gt;? V`</i>
+<i>// - `m.group(f) : K2 -&gt;? (K1 -&gt;? V)`</i>
+byDept = employees.group(e -&gt; e.dept);</code></pre>
 
 Because `byDept[d]` retains the original employee key `k1`, no provenance is
 lost, lookups remain addressable by `(dept, empId)`, and subsequent reductions
@@ -239,13 +237,11 @@ over loose failure atoms. If `m : K ->? (V | #err)` contains failure atoms and
 - To reduce valid entries while preserving failures as inspectable data, split
   the family explicitly:
 
-```zed
-good = xs.where(v -> !(v is #atom));
+<pre><code>good = xs.where(v -&gt; !(v <b>is</b> <b>#atom</b>));
 
-bad = xs.where(v -> v is #atom);
+bad = xs.where(v -&gt; v <b>is</b> <b>#atom</b>);
 
-total = good >< ((+), 0);
-```
+total = good &gt;&lt; ((+), 0);</code></pre>
 
 Complementary `where` filters over the same source fuse in `zed-opt` into a
 single traversal with two builders, paying one pass while keeping failure

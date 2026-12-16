@@ -25,13 +25,11 @@ channels**. Every runtime failure is an ordinary tagged atom value (such as
 **Normative.** Recovery from loose failure atoms uses `else` with an **explicit
 atom pattern list**:
 
-```zed
-// Single atom recovery
-rate = total / count else #divByZero -> 0r;
+<pre><code><i>// Single atom recovery</i>
+rate = total / count <b>else</b> <b>#divByZero</b> -&gt; 0r;
 
-// Multiple atom recovery
-cfg = main::files["app.json"] else (#notFound | #ioError | #badEncoding) -> "{}";
-```
+<i>// Multiple atom recovery</i>
+cfg = main::files["app.json"] <b>else</b> (<b>#notFound</b> | <b>#ioError</b> | <b>#badEncoding</b>) -&gt; "{}";</code></pre>
 
 - Writing bare `e else d` without a pattern + `->` is a fail-closed parse
   error (`E_SYN_BARE_ELSE`), and chaining `e else ... else ...` is rejected
@@ -108,11 +106,9 @@ fail:
 
 **Normative.** Whereas `&&` and `||` serialize operands in strict left-to-right source order, Zed provides parallel **temporal short-circuit** Boolean operators **`&&&`** (parallel AND) and **`|||`** (parallel OR):
 
-```zed
-ok = checkFast(x) &&& checkHeavyA(x) &&& checkHeavyB(x);
+<pre><code>ok = checkFast(x) &amp;&amp;&amp; checkHeavyA(x) &amp;&amp;&amp; checkHeavyB(x);
 
-found = searchIndexA(q) ||| searchIndexB(q) ||| searchIndexC(q);
-```
+found = searchIndexA(q) ||| searchIndexB(q) ||| searchIndexC(q);</code></pre>
 
 1. **Flat N-ary parallel eligibility, cost-gated splitting, and temporal cancellation:**
    - A homogeneous chain `e_1 &&& e_2 &&& ... &&& e_k` (`k >= 2`) flattens into a single N-ary unordered conjunction (`ParAnd`), and `e_1 ||| e_2 ||| ... ||| e_k` flattens into a single N-ary unordered disjunction (`ParOr`).
@@ -120,15 +116,13 @@ found = searchIndexA(q) ||| searchIndexB(q) ||| searchIndexC(q);
    - **Temporal short-circuiting:** When nontrivial operands execute concurrently under a `CancelGroup`, as soon as **any** operand finishes with the absorbing value (`false` for `&&&`, `true` for `|||`), the group immediately cancels/kills all remaining sibling tasks (recursively cancelling nested parallel tasks) because those branches can no longer change the Boolean outcome, waits for structured teardown so all Perceus reference counts drain cleanly (`live_objects() == 0`), and returns that absorbing Boolean. If no operand produces the absorbing value, the expression returns `true` (for `&&&`) or `false` (for `|||`) once all `k` operands complete.
 2. **Strict static effect and port-order restrictions via backward demand-cone tracing (checked post-specialization):**
    - **General concurrent-operand rule vs. cancellable `&&&`/`|||` (Normative):** Because Zed evaluates expressions and statements in **data-dependency / demand-driven (lazy / pull) order** rather than textual line order and is free to parallelize across **any** operator (`x + y`, `f(x, y)`, `(x, y)`, `[x, y]`), **two unordered sibling demand cones** anywhere in Zed **MUST NOT** both carry `writesExternal`, both carry `readsOrderDependentExternal`, or mix a write with an order-dependent read (`E_CONCURRENT_EXTERNAL_EFFECT`; see [Section 6.1](./06-ports-capabilities-and-units.md#implicit-external-effect-facts-readsexternal-and-writesexternal)):
-     ```zed
-     x = readPort();
+     <pre><code>x = readPort();
 
-     y = readPort();
+y = readPort();
 
-     z1 = x + y;  // REJECTED (E_CONCURRENT_EXTERNAL_EFFECT): x and y are unordered lazy reads!
+z1 = x + y;  <i>// REJECTED (E_CONCURRENT_EXTERNAL_EFFECT): x and y are unordered lazy reads!</i>
 
-     z2 = f(x) &&& f(y);  // REJECTED (E_PAR_BOOL_ORDER_DEPENDENT_READ): same race + cancellation hazard!
-     ```
+z2 = f(x) &amp;&amp;&amp; f(y);  <i>// REJECTED (E_PAR_BOOL_ORDER_DEPENDENT_READ): same race + cancellation hazard!</i></code></pre>
      For non-cancelling operators like `+`, sequencing `y = @after(x) readPort();` establishes a strict order `x ≺ y` so `z1 = x + y;` becomes valid (both operands execute unconditionally without cancellation). For **cancellable** `&&&` and `|||`, a sibling short-circuiting can kill an unforced read or write before or mid-flight, so **even a single** unforced `writesExternal` or `readsOrderDependentExternal` anywhere in $`\text{DemandCone}(e_i)`$ is forbidden — backward demand tracing (`O(V + E)` memoized) stops **only** at strict pre-evaluation boundaries: strict function/wave/generation inputs, or bindings explicitly sequenced and forced **prior to the `&&&`/`|||` expression itself** via `@after(...)` (`x = readPort(); y = @after(x) readPort(); @after(y) (f(x) &&& f(y))`). Every expression and unforced binding in $`\text{DemandCone}(e_i)`$ **MUST** satisfy both rules below:
    - **No external writes (`E_PAR_BOOL_WRITES_EXTERNAL`):** Nothing in $`\text{DemandCone}(e_i)`$ **MAY** carry `writesExternal`. Because operands run concurrently and may be cancelled at arbitrary points when a sibling short-circuits, external writes would cause unpredictable, schedule-dependent side effects. The error diagnostic **MUST** explain this reason explicitly, render the demand trace chain (`operand -> binding -> callee -> write site`), and offer replacing `&&&`/`|||` with sequential `&&`/`||`.
    - **No order-dependent external reads (`E_PAR_BOOL_ORDER_DEPENDENT_READ`):** Nothing in $`\text{DemandCone}(e_i)`$ **MAY** carry `readsExternal` **unless** every reachable external read is statically classified as **order-independent** (`orderIndependentRead`, e.g., OS entropy `randomBytes`, immutable `main::args`, snapshot `m.env`, or a read-only port explicitly declared `with orderIndependent()` / `commutes(#interchangeable)` excluding clocks; see [Section 6.1](./06-ports-capabilities-and-units.md#implicit-external-effect-facts-readsexternal-and-writesexternal)). Order-dependent ports (`m.stdin`, `main::files`, `fs::dir`, stores, clocks `now()`/`wallTime()`/`systemZone()`, sockets, child process streams, unannotated `@foreign`) are statically rejected — even when written in earlier unforced bindings (`x = readPort(); y = readPort(); f(x) &&& f(y)`) — because under lazy/pull evaluation concurrent branches can still demand reads from the same port in a race-condition-dependent order (or cancel a branch before/during a read), causing downstream logic to behave indeterminately. The error diagnostic **MUST** explain this reason explicitly (including why an unforced earlier binding does not serialize lazy reads), render the demand trace chain (`operand -> unforced binding -> port read`), and offer **sound** repairs: replacing `&&&`/`|||` with sequential `&&`/`||`, or explicitly pre-sequencing and forcing the reads before the parallel Boolean expression with `@after(...)` (never merely hoisting into a plain unforced binding!).
@@ -184,29 +178,27 @@ writable:
 process exit statuses (`#signal(Signal)`) and `main` signal handlers
 (`with handles(#sigint)`) — by the closed prelude union `Signal`:
 
-```zed
-type Signal = #sigint
-  | #sigterm
-  | #sighup
-  | #sigkill
-  | #sigquit
-  | #sigpipe
-  | #sigabrt
-  | #sigsegv
-  | #sigfpe
-  | #sigill
-  | #sigbus
-  | #sigalrm
-  | #sigusr1
-  | #sigusr2
-  | #sigchld
-  | #sigstop
-  | #sigtstp
-  | #sigcont
-  | #sigxcpu
-  | #sigxfsz
-  | #other(number: int);
-```
+<pre><code><b>type</b> Signal = <b>#sigint</b>
+  | <b>#sigterm</b>
+  | <b>#sighup</b>
+  | <b>#sigkill</b>
+  | <b>#sigquit</b>
+  | <b>#sigpipe</b>
+  | <b>#sigabrt</b>
+  | <b>#sigsegv</b>
+  | <b>#sigfpe</b>
+  | <b>#sigill</b>
+  | <b>#sigbus</b>
+  | <b>#sigalrm</b>
+  | <b>#sigusr1</b>
+  | <b>#sigusr2</b>
+  | <b>#sigchld</b>
+  | <b>#sigstop</b>
+  | <b>#sigtstp</b>
+  | <b>#sigcont</b>
+  | <b>#sigxcpu</b>
+  | <b>#sigxfsz</b>
+  | <b>#other</b>(number: <b>int</b>);</code></pre>
 
 Because `Signal` is a named atom family, programs inspect it with exhaustive
 `match` without coupling to platform-specific signal numbers (only `#other(number:)`

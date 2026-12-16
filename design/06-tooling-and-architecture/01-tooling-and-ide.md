@@ -26,7 +26,7 @@ The `zedc` driver SHALL expose a deterministic, scriptable command surface whose
 | `zedc live-debug` | Run time-travel checkpoint inspection, `Replay`/`Continue` live-evolution resume verification, and `--debug-nan-origin` divergence localization (§1.4). |
 | `zedc doc` | Compile structured `ZedDoc` API documentation (`--out <dir>`, `--test`, `--json`, `--document-private`, `--strict-links`, `--dot-assign`) honoring `@docHidden` (omitting internal helpers from public docs without altering visibility rules); `--test` and `--strict-links` verify `[sym]`/`[param]`/`[field]` cross-links, checked doc directives (`{@link}`, `{@type}`, `{@sig}`, `{@source}`, `{@eval}`), and executable Zed fences (§1.2). |
 | `zedc inspect --emit clif\|vcode` | Read-only compiler-side inspection returning deterministic per-function lowered CLIF IR or native target disassembly (`vcode`), code-byte sizes, and optimization stats (`[--fn <name>] [--json]`; never exposed to user runtime semantics). |
-| `zedc explain [--json] <rule-id>` | Offline `O(1)` lookup across the complete **`387`-code** permanent diagnostic rule catalog (`crates/zed-diag/src/diag_catalog*.rs`), returning rule title, severity, summary, spec reference, bad/good examples, and `RepairSafety` tier without triggering a build. |
+| `zedc explain [--json] <rule-id>` | Offline `O(1)` lookup across the complete **`393`-code** permanent diagnostic rule catalog (`crates/zed-diag/src/diag_catalog*.rs`), returning rule title, severity, summary, spec reference, bad/good examples, and `RepairSafety` tier without triggering a build. |
 | `zedc skill [--full] [--json]` | Print the version-pinned summary or complete verbatim [`design/ZED_AUTHORING_PROMPT.md`](../ZED_AUTHORING_PROMPT.md) embedded directly in `zedc` (`schema: zedc.skill.v1`, zero prompt/toolchain drift). |
 | `zedc skills [get <topic> [--section <prefix>]]` | Serve version-locked, topic-sliced embedded agent documentation (`core`, `types`, `collections`, `diagnostics`, `cli`, `prelude`) directly from the installed compiler. |
 | `zedc spec <file> [--dot-assign] [--json]` | Extract compiler-verified function signatures, inferred effects, capabilities, contracts, `idempotent_write`, foreign calls, `@assume` waivers, and `#bug` markers (`schema: zedc.spec.v1`). |
@@ -83,9 +83,7 @@ For compiler verification, runtime auditing, and memory-safety regression testin
 
 Unit tests in Zed attach directly to the definitions they verify as structured `test { ... }` trailer tables rather than imperative scripts:
 
-```zed
-clampUnit(x: int) -> int = if x < 0 { 0 } else if x > 10 { 10 } else { x } test { -5 -> 0, 4 -> 4, 99 -> 10 }
-```
+<pre><code>clampUnit(x: <b>int</b>) -&gt; <b>int</b> = <b>if</b> x &lt; 0 { 0 } <b>else</b> <b>if</b> x &gt; 10 { 10 } <b>else</b> { x } <b>test</b> { -5 -&gt; 0, 4 -&gt; 4, 99 -&gt; 10 }</code></pre>
 
 **Normative:**
 
@@ -241,7 +239,7 @@ The IDE integration (VS Code extension in `zed/tooling/vscode_ext/`, publisher `
 
 ### Agent JSON API, `zedc mcp`, Semantic Diff, and Command Contracts
 
-To support automated refactoring tools, proof assistants, and code-generation agents without brittle text scraping, `zedc` exposes a deterministic, schema-versioned JSON surface pairing four RPC queries with stateless CLI commands (`zedc dev --json`, `zedc explain --json` [387-code catalog], `zedc skill --full`, `zedc skills`, `zedc spec --json`, `zedc context --budget`, `zedc check-exe --json`, `zedc view`/`query` [`--holes --json`]/`edit`/`rewrite`/`diff` [`--dry-run` + `capability_escalation`], `zedc test` [`--distrust`/`--hostile`/`--fault-all`/`--bench`], `zedc bench --require-pmu`, `zedc check --fix-plan --json`, `zedc mem --json`, `zedc size --json`, `zedc targets --json`, `zedc abi dump --json`), plus a thin stdio **`zedc mcp`** facade wired directly to the live incremental `CompileDag`/LSP server (eliminating cold-start overhead) and an optional Git 3-way semantic **`zedc merge-driver`** (`.gitattributes` `merge=zed`) performing canonical declaration-level merges on plain `.zed` files while keeping Git authoritative:
+To support automated refactoring tools, proof assistants, and code-generation agents without brittle text scraping, `zedc` exposes a deterministic, schema-versioned JSON surface pairing four RPC queries with stateless CLI commands (`zedc dev --json`, `zedc explain --json` [393-code catalog], `zedc skill --full`, `zedc skills`, `zedc spec --json`, `zedc context --budget`, `zedc check-exe --json`, `zedc view`/`query` [`--holes --json`]/`edit`/`rewrite`/`diff` [`--dry-run` + `capability_escalation`], `zedc test` [`--distrust`/`--hostile`/`--fault-all`/`--bench`], `zedc bench --require-pmu`, `zedc check --fix-plan --json`, `zedc mem --json`, `zedc size --json`, `zedc targets --json`, `zedc abi dump --json`), plus a thin stdio **`zedc mcp`** facade wired directly to the live incremental `CompileDag`/LSP server (eliminating cold-start overhead) and an optional Git 3-way semantic **`zedc merge-driver`** (`.gitattributes` `merge=zed`) performing canonical declaration-level merges on plain `.zed` files while keeping Git authoritative:
 
 | Endpoint | Input | Output |
 | --- | --- | --- |

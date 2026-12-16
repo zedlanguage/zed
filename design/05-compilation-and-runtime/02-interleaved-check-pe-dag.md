@@ -239,14 +239,12 @@ When a value `x` is `Dynamic` at binding-time analysis, but `zed-domains` proves
 
 - `mix` applies **Jones's "The Trick"**: it wraps the consuming static computation `f(x, y)` in a finite dispatch:
 
-```zed
-match x {
-  v_1 -> mix(f, v_1, y),
-  v_2 -> mix(f, v_2, y),
-  // ...
-  v_k -> mix(f, v_k, y),
-}
-```
+<pre><code><b>match</b> x {
+  v_1 -&gt; mix(f, v_1, y),
+  v_2 -&gt; mix(f, v_2, y),
+  <i>// ...</i>
+  v_k -&gt; mix(f, v_k, y),
+}</code></pre>
 
 - Inside each arm, `x` is promoted to `Static`, unlocking constant folding, branch elimination, and layout specialization across dynamic dispatch boundaries while staying within `StageLimits(W, M)`.
 

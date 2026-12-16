@@ -181,13 +181,11 @@ Declaration order NEVER ranks overloads (within a unit or across units):
 
 Three import forms are legal in any block or unit top level (no wildcard imports):
 
-```zed
-import geometry.shapes;  // qualified: shapes.area(...)
+<pre><code><b>import</b> geometry.shapes;  <i>// qualified: shapes.area(...)</i>
 
-import geometry.shapes as g;  // aliased:   g.area(...)
+<b>import</b> geometry.shapes <b>as</b> g;  <i>// aliased:   g.area(...)</i>
 
-import geometry.shapes.{area, Rect};  // selective: area(...), Rect(...)
-```
+<b>import</b> geometry.shapes.{area, Rect};  <i>// selective: area(...), Rect(...)</i></code></pre>
 
 1. **Four-tier resolution order:** (1) enclosing block scopes (innermost outward, including block-scoped imports), (2) unit top level (including `local`), (3) top-level selective imports, (4) manifest `prelude` unit.
    - **Function overload merging:** When a bare name resolves to functions, arrows across tiers (2)–(4) merge into one overload set governed by `§4.3`. Non-function bindings stop search at the first hit.

@@ -137,15 +137,13 @@ The following settled corner cases are normative across all implementations:
 17. **Shadowing vs. reassignment:** Rebinding a name in a nested scope shadows the outer binding; same-scope reassignment is forbidden (generations with `x'` are the sole indexed state-transition form).
 18. **Unused block bindings emit `W_UNUSED_VALUE` (fatal under `--deny-warnings`):** Every bare block-local `x = e` binding in a block, function body, or loop step MUST be read on at least one reachable branch in its scope; otherwise the compiler emits `W_UNUSED_VALUE` (with a closed repair to discard via `_ = e;` or remove the dead binding; promoted to a fatal error under `--deny-warnings`, see [Default-Local & Dot-Exposed Blocks](../03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks.md)). Explicitly discarding a value requires `_ = e;` (or a `_`-prefixed name), which still MUST handle any loose failure atom (`else #atom -> ...` or `match`) or propagate it into the enclosing block's result type, because `_` never drops failures. Exempt: function/lambda parameters, top-level declarations, generation variables, and dot-exposed `.x = e;` Form 2 record/loop fields.
 
-```zed
-total(xs: [int]) -> int {
+<pre><code>total(xs: [<b>int</b>]) -&gt; <b>int</b> {
   s = xs.sum;
-  t = xs.map(x -> x * 2).sum;
+  t = xs.map(x -&gt; x * 2).sum;
   s + t
-  // Replacing the bare tail expression above with:
-  // s  // ✗ Block binding that nothing reads: t is unused
-}
-```
+  <i>// Replacing the bare tail expression above with:</i>
+  <i>// s  // ✗ Block binding that nothing reads: t is unused</i>
+}</code></pre>
 
 19. **Structural morphism equality:** `==` on finite morphisms compares domains and values pointwise; internal content hashes are never observable via `==`.
 20. **Semantic truncation pruning:** `(... -> _)` semantically eliminates computation of discarded subtrees unless demanded by another live path.
