@@ -2,9 +2,11 @@
 //!
 //! Mirrors: crates/zed-stage/src/eval_r1.rs (`PureFnTable`, `EvalBudget`).
 
-import intern.interner.{SymId};
+import intern.interner.{StringInterner, SymId, interner_resolve};
 
 import num.int.{DEFAULT_POW_MAX_BITS};
+
+import resolve.model.{DefId};
 
 import syntax.ast.{AstArena, arena_decl};
 
@@ -16,9 +18,22 @@ import zir.ir_ops.{ConstVal};
 
 import stage.eval_cache.{ResidualReason};
 
-import stage.p2_core.ast_util.{StageResolvedView, is_expr_syntactically_pure, unwrap_decl_id};
+import stage.p2_core.ast_util.{
+  StageResolvedView,
+  collect_expr_def_refs,
+  is_expr_syntactically_pure,
+  unwrap_decl_id,
+};
 
 import stage.p2_core.limits.{StageLimits};
+
+/// Budget arithmetic constants for `EvalBudget` power-bit and kernel delegation limits.
+local EVAL_BUDGET_CFG = {
+  #powHeaderBytes -> 16,
+  #bitsPerByte -> 8,
+  #kernelStepScale -> 8,
+  #kernelMinWork -> 8,
+};
 
 /// Pure function entry `(decl_id, param_names, body_expr)` stored in [PureFnTable].
 struct PureFnEntry { decl_id: DeclId, param_names: [SymId], body: ExprId }
@@ -30,10 +45,53 @@ struct PureFnTable {
   funcs: Map(int, PureFnEntry),
   purity: Map(int, Purity),
   settled_zero_arg: Map(int, ConstVal),
+  raw_annotated_decls: Map(int, DeclId),
 }
 
 /// Creates an empty [PureFnTable].
-pure_fn_table_new() -> PureFnTable = PureFnTable(funcs: Map(), purity: Map(), settled_zero_arg: Map());
+pure_fn_table_new() -> PureFnTable = PureFnTable(
+  funcs: Map(),
+  purity: Map(),
+  settled_zero_arg: Map(),
+  raw_annotated_decls: Map(),
+);
+
+/// Returns `true` iff any outer `@fuel` or `@cryptosafe` annotation wraps [decl_id]
+/// (`decl_has_pe_barrier_annot`).
+eval_r1_decl_has_pe_barrier_annot(ast: AstArena, interner: StringInterner, decl_id: DeclId) -> bool {
+  loop {
+    initial cur = decl_id;
+    initial .hit = false;
+    initial done = false;
+    while !done && !hit;
+    match arena_decl(ast, cur) {
+      #annotated(a) -> {
+        found = loop i {
+          initial .ok = false;
+          while i < a.annots.len && !ok;
+          is_b = match a.annots[i] {
+            #outOfBounds -> false,
+            an -> match interner_resolve(interner, an.name) {
+              #none -> false,
+              s -> s == "fuel" || s == "cryptosafe",
+            },
+          };
+          if is_b {
+            ok' = true;
+          };
+        }.ok;
+        if found {
+          hit' = true;
+        } else {
+          cur' = a.decl;
+        };
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.hit
+}
 
 /// Registers a top-level callable declaration [decl_id] into [tbl] if its body is syntactically pure.
 ///
@@ -47,37 +105,123 @@ pure_fn_table_register_decl(
   cur = unwrap_decl_id(ast, decl_id);
   match resolved.decl_defs.get(cur) {
     #notFound -> tbl,
-    def_id -> match arena_decl(ast, cur) {
-      #function(f) -> {
-        body_pure = is_expr_syntactically_pure(ast, f.body);
-        defs_pure = loop i {
-          initial .ok = body_pure;
-          while i < f.params.len && ok;
-          p_ok = match f.params[i] {
-            #outOfBounds -> true,
-            p -> match p.default { #none -> true, d -> is_expr_syntactically_pure(ast, d) },
-          };
-          if !p_ok {
-            ok' = false;
-          };
-        }.ok;
-        p_grade: Purity = if defs_pure then #pure else #impure;
-        pnames = loop i {
-          initial .out: [SymId] = [];
-          while i < f.params.len;
-          out' = match f.params[i] { #outOfBounds -> out, p -> out.push(p.name) };
-        }.out;
-        if defs_pure {
-          tbl with {
-            purity = tbl.purity.set(def_id.raw, p_grade),
-            funcs = tbl.funcs.set(def_id.raw, PureFnEntry(decl_id: cur, param_names: pnames, body: f.body)),
-          }
-        } else { tbl with { purity = tbl.purity.set(def_id.raw, p_grade) } }
-      },
-      #method(_) -> tbl with { purity = tbl.purity.set(def_id.raw, #impure) },
-      _ -> tbl,
+    def_id -> {
+      raw_ann = if cur != decl_id { tbl.raw_annotated_decls.set(def_id.raw, decl_id) } else {
+        tbl.raw_annotated_decls
+      };
+      tbl0 = tbl with { raw_annotated_decls = raw_ann };
+      match arena_decl(ast, cur) {
+        #function(f) -> {
+          body_pure = is_expr_syntactically_pure(ast, f.body);
+          defs_pure = loop i {
+            initial .ok = body_pure;
+            while i < f.params.len && ok;
+            p_ok = match f.params[i] {
+              #outOfBounds -> true,
+              p -> match p.default { #none -> true, d -> is_expr_syntactically_pure(ast, d) },
+            };
+            if !p_ok {
+              ok' = false;
+            };
+          }.ok;
+          p_grade: Purity = if defs_pure then #pure else #impure;
+          pnames = loop i {
+            initial .out: [SymId] = [];
+            while i < f.params.len;
+            out' = match f.params[i] { #outOfBounds -> out, p -> out.push(p.name) };
+          }.out;
+          if defs_pure {
+            tbl0 with {
+              purity = tbl0.purity.set(def_id.raw, p_grade),
+              funcs = tbl0.funcs.set(
+                def_id.raw,
+                PureFnEntry(decl_id: cur, param_names: pnames, body: f.body),
+              ),
+            }
+          } else { tbl0 with { purity = tbl0.purity.set(def_id.raw, p_grade) } }
+        },
+        #method(_) -> tbl0 with { purity = tbl0.purity.set(def_id.raw, #impure) },
+        _ -> tbl0,
+      }
     },
   }
+}
+
+/// Propagates `@fuel`/`@cryptosafe` PE barriers and transitive impurity across registered call edges in
+/// `O(V + E)` (`PureFnTable::finalize_transitive_purity`).
+pure_fn_table_finalize_transitive_purity(
+  tbl0: PureFnTable,
+  ast: AstArena,
+  resolved: StageResolvedView,
+  interner: StringInterner,
+) -> PureFnTable {
+  ann_keys = tbl0.raw_annotated_decls.keys;
+  barrier_pass = loop i {
+    initial .fs = tbl0.funcs;
+    initial .ps = tbl0.purity;
+    while i < ann_keys.len;
+    did = ann_keys[i] else #outOfBounds -> -1;
+    raw_did = tbl0.raw_annotated_decls.get(did) else #notFound -> -1;
+    if raw_did >= 0 && eval_r1_decl_has_pe_barrier_annot(ast, interner, raw_did) {
+      fs' = fs.remove(did);
+      ps' = ps.set(did, #impure);
+    };
+  };
+  fkeys = barrier_pass.fs.keys;
+  graph = loop i {
+    initial .rev: Map(int, [int]) = Map();
+    initial .impure_work: [int] = [];
+    while i < fkeys.len;
+    caller = fkeys[i] else #outOfBounds -> -1;
+    (rev', impure_work') = match barrier_pass.fs.get(caller) {
+      #notFound -> (rev, impure_work),
+      entry -> {
+        refs = collect_expr_def_refs(ast, resolved, entry.body);
+        step = loop j {
+          initial .r = rev;
+          initial .tainted = false;
+          while j < refs.len;
+          callee = (refs[j] else #outOfBounds -> DefId(raw: -1)).raw;
+          is_known_impure = match barrier_pass.ps.get(callee) { #impure -> true, _ -> false };
+          if is_known_impure {
+            tainted' = true;
+          } else if barrier_pass.fs.contains(callee) {
+            empty_cs: [int] = [];
+            prev_cs = r.get(callee) else #notFound -> empty_cs;
+            r' = r.set(callee, prev_cs.push(caller));
+          };
+        };
+        (step.r, if step.tainted then impure_work.push(caller) else impure_work)
+      },
+    };
+  };
+  settled = loop {
+    initial stk = graph.impure_work;
+    initial .fs = barrier_pass.fs;
+    initial .ps = barrier_pass.ps;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, bad) -> {
+        if fs.contains(bad) {
+          fs' = fs.remove(bad);
+          ps' = ps.set(bad, #impure);
+          empty_cs: [int] = [];
+          callers = graph.rev.get(bad) else #notFound -> empty_cs;
+          stk' = loop j {
+            initial .acc = rest;
+            while j < callers.len;
+            acc' = acc.push(callers[j] else #outOfBounds -> -1);
+          }.acc;
+        } else {
+          stk' = rest;
+        };
+      },
+    };
+  };
+  tbl0 with { funcs = settled.fs, purity = settled.ps }
 }
 
 /// Metered evaluation budget enforcing `(StageLimits.work_limit, StageLimits.mem_limit_bytes)`.
@@ -112,15 +256,17 @@ eval_budget_release(b: EvalBudget, bytes: int) -> EvalBudget {
 /// Computes remaining maximum exponent bit budget from [b].
 eval_budget_max_pow_bits(b: EvalBudget) -> int {
   rem = b.mem_limit - b.mem_used;
-  payload = if rem > 16 then rem - 16 else 0;
-  bits = payload * 8;
+  hdr = EVAL_BUDGET_CFG[#powHeaderBytes];
+  payload = if rem > hdr then rem - hdr else 0;
+  bits = payload * EVAL_BUDGET_CFG[#bitsPerByte];
   if bits < DEFAULT_POW_MAX_BITS then bits else DEFAULT_POW_MAX_BITS
 }
 
 /// Computes remaining `StageLimits` `(W, M)` for metered kernel delegation (`remaining_kernel_limits`).
 eval_budget_remaining_kernel_limits(b: EvalBudget) -> StageLimits {
   rem_steps = if b.work_limit > b.steps_used then b.work_limit - b.steps_used else 0;
-  wl = rem_steps * 8;
+  wl = rem_steps * EVAL_BUDGET_CFG[#kernelStepScale];
+  min_w = EVAL_BUDGET_CFG[#kernelMinWork];
   rem_mem = if b.mem_limit > b.mem_used then b.mem_limit - b.mem_used else 0;
-  StageLimits(work_limit: if wl > 8 then wl else 8, mem_limit_bytes: rem_mem)
+  StageLimits(work_limit: if wl > min_w then wl else min_w, mem_limit_bytes: rem_mem)
 }

@@ -1,0 +1,349 @@
+//! Focused differential & edge-case probe suite for Stage/Opt/Kernel parity upgraded modules across
+//! `kernel.eval_fuel_gen`, `resolve.prelude_interface_enc`, `stage.eval_r1_table`,
+//! `stage.rt_compile.cache_buckets`, `stage.spec.crypto_facets`, `stage.residual_topo_kahn`,
+//! `stage.p2_core.limits`, and `opt.rec_fuse.types`.
+//!
+//! Mirrors: crates/zed-stage/src/eval_r1.rs
+
+import ds.id.{fill_ints};
+
+import hash.digest.{Digest, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{interner_intern, interner_new};
+
+import kernel.error.{builtin_atoms_from_interner};
+
+import kernel.eval_fuel_gen.{
+  session_any_fuel_scope_tripped,
+  session_charge_gen_step,
+  session_tripped_fuel_atom,
+  session_with_func_fuel,
+};
+
+import kernel.eval_state.{eval_session_new};
+
+import kernel.eval_types.{ActiveFuelScope, OptFuncFuel, eval_config_default, func_fuel_table_new};
+
+import kernel.port.{memory_ports_new};
+
+import kernel.term.{term_arena_new};
+
+import kernel.value_types.{TermId, val_arena_new};
+
+import opt.rec_fuse.types.{rec_fuse_config_debug, rec_fuse_config_release, rec_fuse_stats_empty};
+
+import resolve.model.{DefId};
+
+import resolve.prelude_interface_enc.{
+  compute_interface_integrity_digest,
+  encode_interface,
+  encoded_interface_len,
+  encoded_str_vec_len,
+};
+
+import resolve.prelude_interface_types.{
+  PreludeDeclInterface,
+  PreludeUnitInterface,
+  prelude_interface_assemble,
+  prelude_interface_version,
+};
+
+import span.types.{span_synthetic};
+
+import stage.eval_r1_table.{
+  eval_budget_charge,
+  eval_budget_max_pow_bits,
+  eval_budget_new,
+  eval_budget_release,
+  eval_budget_remaining_kernel_limits,
+  eval_budget_tick,
+  eval_r1_decl_has_pe_barrier_annot,
+  pure_fn_table_finalize_transitive_purity,
+  pure_fn_table_new,
+  pure_fn_table_register_decl,
+};
+
+import stage.p2_core.ast_util.{stage_resolved_view_empty};
+
+import stage.p2_core.limits.{StageLimits, default_mem_limit_bytes, default_work_limit};
+
+import stage.residual_topo_kahn.{kahn_sort_slot_graph};
+
+import stage.rt_compile.cache_buckets.{
+  bucket_del_slot,
+  bucket_next_cap,
+  bucket_put_slot,
+  digest_eq_fast,
+  digest_hash56,
+};
+
+import stage.spec.crypto_facets.{cf_annots_has, cf_ast_type_is_secret, cf_facet_is_secret};
+
+import syntax.ast.{arena_alloc_decl, arena_alloc_expr, arena_alloc_type, arena_new};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{DeclAnnotated, DeclFunction};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ty_pat.{TypeFacet};
+
+/// Constants for Stage/Opt/Kernel parity probe assertions.
+local PROBE_CFG = {
+  #genTid -> 7,
+  #sccId -> 3,
+  #slotA -> 5,
+  #slotB -> 9,
+  #bucketCap16 -> 16,
+  #bucketCap64 -> 64,
+  #bucketTarget10 -> 10,
+  #workCap -> 2,
+  #memCap -> 64,
+  #memStep -> 40,
+  #memRelease -> 16,
+  #declSpanEnd -> 12,
+  #defCallee -> 10,
+  #defCaller -> 11,
+  #defPure -> 12,
+};
+
+/// Probes `kernel.eval_fuel_gen` (`session_with_func_fuel`, `session_any_fuel_scope_tripped`,
+/// `session_charge_gen_step`, `session_tripped_fuel_atom`).
+probe_kernel_fuel_gen() -> bool {
+  (it0, sym_ex) = interner_intern(interner_new(), "fuelExhausted");
+  (_, atoms) = builtin_atoms_from_interner(it0);
+  s0 = eval_session_new(
+    term_arena_new(),
+    val_arena_new(),
+    Map(),
+    memory_ports_new(),
+    atoms,
+    eval_config_default(),
+  );
+  s_empty = session_with_func_fuel(s0, func_fuel_table_new());
+  empty_inactive = !s_empty.func_fuel.active && !session_any_fuel_scope_tripped(s_empty);
+  gen_id = PROBE_CFG[#genTid];
+  scc_id = PROBE_CFG[#sccId];
+  tbl0 = func_fuel_table_new();
+  tbl = tbl0 with { gen_terms = tbl0.gen_terms.set(gen_id, scc_id) };
+  s1 = session_with_func_fuel(s0, tbl);
+  st1 = s1.func_fuel.state with {
+    scopes = [ActiveFuelScope(scc_id:, rem: 1, tripped: false, exhaust_atom: sym_ex)],
+    scope_idx = Map().set(scc_id, 0),
+    has_current_scc = true,
+    current_scc = scc_id,
+  };
+  s2 = s1 with { func_fuel = OptFuncFuel(active: true, state: st1) };
+  before_ok = s2.func_fuel.active && !session_any_fuel_scope_tripped(s2);
+  (ok1, s_step1) = match session_charge_gen_step(s2, TermId(raw: gen_id)) {
+    #ok(sn) -> (true, sn),
+    #brk(sn, _) -> (false, sn),
+  };
+  (ok2, s_step2) = match session_charge_gen_step(s_step1, TermId(raw: gen_id)) {
+    #ok(sn) -> (false, sn),
+    #brk(sn, _) -> (true, sn),
+  };
+  (_, ov) = session_tripped_fuel_atom(s_step2);
+  empty_inactive
+    && before_ok
+    && ok1
+    && !session_any_fuel_scope_tripped(s_step1)
+    && ok2
+    && session_any_fuel_scope_tripped(s_step2)
+    && ov.valid
+}
+
+/// Probes `resolve.prelude_interface_enc` (`encoded_str_vec_len`, `encoded_interface_len`,
+/// `encode_interface`, `compute_interface_integrity_digest`).
+probe_prelude_interface_enc() -> bool {
+  z = digest_zero();
+  empty_if = prelude_interface_assemble(prelude_interface_version(), z, [], []);
+  empty_bytes = encode_interface(empty_if);
+  empty_len_ok = encoded_interface_len(empty_if) == empty_bytes.len;
+  u0 = PreludeUnitInterface(
+    path: ["std", "math"],
+    dotted: "std.math",
+    source_hash: z,
+    export_address: z,
+    public_values: ["abs", "min"],
+    public_types: ["Num"],
+    public_structs: [],
+    unary_funcs: ["abs"],
+    local_values: ["helper"],
+    local_types: [],
+  );
+  d0 = PreludeDeclInterface(
+    unit_idx: 0,
+    name: "abs",
+    kind: #pdkValue,
+    is_local: false,
+    is_unary: true,
+    span_start: 0,
+    span_end: PROBE_CFG[#declSpanEnd],
+    deps: [0],
+  );
+  full_if = prelude_interface_assemble(prelude_interface_version(), z, [u0], [d0]);
+  full_bytes = encode_interface(full_if);
+  full_len_ok = encoded_interface_len(full_if) == full_bytes.len;
+  vec_len_ok = encoded_str_vec_len(["ab", "cde"]) == 4 + (4 + 2) + (4 + 3);
+  h1 = compute_interface_integrity_digest(full_bytes);
+  h2 = compute_interface_integrity_digest(full_bytes);
+  h3 = compute_interface_integrity_digest(empty_bytes);
+  empty_len_ok && full_len_ok && vec_len_ok && digest_eq_fast(h1, h2) && !digest_eq_fast(h1, h3)
+}
+
+/// Probes `stage.eval_r1_table` PE-barrier detection, `O(V + E)` transitive impurity propagation, and
+/// `EvalBudget` resource limits.
+probe_eval_r1_table_and_budget() -> bool {
+  sp = span_synthetic();
+  (it0, s_fuel) = interner_intern(interner_new(), "fuel");
+  (it1, s_inline) = interner_intern(it0, "inline");
+  (it2, s_f1) = interner_intern(it1, "f1");
+  (it3, s_f2) = interner_intern(it2, "f2");
+  (it4, s_f3) = interner_intern(it3, "f3");
+  (a0, e_lit) = arena_alloc_expr(arena_new(), #int(s_f1), sp);
+  (a1, e_ref_f1) = arena_alloc_expr(a0, #name(s_f1), sp);
+  (a2, d_f1_inner) = arena_alloc_decl(
+    a1,
+    #function(DeclFunction(is_local: false, name: s_f1, params: [], ret_ty: #none, body: e_lit, tests: [])),
+    sp,
+  );
+  (a3, d_f1) = arena_alloc_decl(
+    a2,
+    #annotated(
+      DeclAnnotated(annots: [Annot(name: s_fuel, args: [], has_parens: false, span: sp)], decl: d_f1_inner),
+    ),
+    sp,
+  );
+  (a4, d_f2) = arena_alloc_decl(
+    a3,
+    #function(
+      DeclFunction(is_local: false, name: s_f2, params: [], ret_ty: #none, body: e_ref_f1, tests: []),
+    ),
+    sp,
+  );
+  (a5, d_f3_inner) = arena_alloc_decl(
+    a4,
+    #function(DeclFunction(is_local: false, name: s_f3, params: [], ret_ty: #none, body: e_lit, tests: [])),
+    sp,
+  );
+  (a6, d_f3) = arena_alloc_decl(
+    a5,
+    #annotated(
+      DeclAnnotated(annots: [Annot(name: s_inline, args: [], has_parens: false, span: sp)], decl: d_f3_inner),
+    ),
+    sp,
+  );
+  def1 = DefId(raw: PROBE_CFG[#defCallee]);
+  def2 = DefId(raw: PROBE_CFG[#defCaller]);
+  def3 = DefId(raw: PROBE_CFG[#defPure]);
+  rv0 = stage_resolved_view_empty();
+  rv = rv0 with {
+    decl_defs = rv0.decl_defs.set(d_f1_inner, def1).set(d_f2, def2).set(d_f3_inner, def3),
+    expr_defs = rv0.expr_defs.set(e_ref_f1, def1),
+  };
+  bar_ok = eval_r1_decl_has_pe_barrier_annot(a6, it4, d_f1)
+    && !eval_r1_decl_has_pe_barrier_annot(a6, it4, d_f3);
+  t0 = pure_fn_table_register_decl(pure_fn_table_new(), a6, rv, d_f1);
+  t1 = pure_fn_table_register_decl(t0, a6, rv, d_f2);
+  t2 = pure_fn_table_register_decl(t1, a6, rv, d_f3);
+  t3 = pure_fn_table_finalize_transitive_purity(t2, a6, rv, it4);
+  prop_ok = !t3.funcs.contains(def1.raw) && !t3.funcs.contains(def2.raw) && t3.funcs.contains(def3.raw);
+  b0 = eval_budget_new(StageLimits(work_limit: PROBE_CFG[#workCap], mem_limit_bytes: PROBE_CFG[#memCap]));
+  tick_err = match eval_budget_tick(b0) {
+    #err(_) -> false,
+    #ok(b1) -> match eval_budget_tick(b1) {
+      #err(_) -> false,
+      #ok(b2) -> match eval_budget_tick(b2) { #err(#workLimitExceeded) -> true, _ -> false },
+    },
+  };
+  mem_ok = match eval_budget_charge(b0, PROBE_CFG[#memStep]) {
+    #err(_) -> false,
+    #ok(bm1) -> match eval_budget_charge(bm1, PROBE_CFG[#memStep]) {
+      #err(#memoryLimitExceeded) -> {
+        bm2 = eval_budget_release(bm1, PROBE_CFG[#memRelease]);
+        eval_budget_max_pow_bits(bm2) > 0 && eval_budget_remaining_kernel_limits(bm2).work_limit > 0
+      },
+      _ -> false,
+    },
+  };
+  bar_ok && prop_ok && tick_err && mem_ok
+}
+
+/// Probes `stage.rt_compile.cache_buckets` (`digest_hash56`, `digest_eq_fast`, `bucket_next_cap`,
+/// `bucket_put_slot`, `bucket_del_slot`).
+probe_cache_buckets() -> bool {
+  d1 = hasher_new(#zir).write_str("wave-sh-parity8-a").finish;
+  d2 = hasher_new(#zir).write_str("wave-sh-parity8-b").finish;
+  cap_ok = bucket_next_cap(1) == PROBE_CFG[#bucketCap16]
+    && bucket_next_cap(PROBE_CFG[#bucketTarget10]) == PROBE_CFG[#bucketCap64];
+  eq_ok = digest_eq_fast(d1, d1) && !digest_eq_fast(d1, d2) && digest_hash56(d1) >= 0;
+  bs0 = fill_ints(PROBE_CFG[#bucketCap16], -1);
+  (bs1, fl1) = bucket_put_slot(bs0, 0, d1, PROBE_CFG[#slotA]);
+  bs2 = bucket_del_slot(bs1, d1, PROBE_CFG[#slotA]);
+  (bs3, fl2) = bucket_put_slot(bs2, fl1, d1, PROBE_CFG[#slotB]);
+  tomb_reused = fl1 == 1 && fl2 == 1 && bs3.len == PROBE_CFG[#bucketCap16];
+  cap_ok && eq_ok && tomb_reused
+}
+
+/// Probes `stage.spec.crypto_facets` (`cf_annots_has`, `cf_facet_is_secret`, `cf_ast_type_is_secret`).
+probe_crypto_facets() -> bool {
+  sp = span_synthetic();
+  (it0, s_cs) = interner_intern(interner_new(), "cryptosafe");
+  (it1, s_taint) = interner_intern(it0, "taint");
+  (it2, s_untr) = interner_intern(it1, "untrusted");
+  (it3, s_pub) = interner_intern(it2, "public");
+  ann_ok = cf_annots_has([Annot(name: s_cs, args: [], has_parens: false, span: sp)], it3, "cryptosafe")
+    && !cf_annots_has([Annot(name: s_pub, args: [], has_parens: false, span: sp)], it3, "cryptosafe");
+  (a0, e_untr) = arena_alloc_expr(arena_new(), #atom(s_untr), sp);
+  (a1, t_leaf) = arena_alloc_type(a0, #name([s_pub]), sp);
+  (a2, t_arr) = arena_alloc_type(a1, #array(t_leaf), sp);
+  t_arg = [CallArg(label: #none, value: e_untr, span: sp)];
+  f_ok = cf_facet_is_secret(a2, s_taint, t_arg, it3) && !cf_facet_is_secret(a2, s_pub, [], it3);
+  a3 = a2 with {
+    type_facets = a2.type_facets.set(t_leaf, [TypeFacet(facet: s_taint, args: t_arg, span: sp)]),
+  };
+  ty_ok = cf_ast_type_is_secret(a3, t_arr, it3) && !cf_ast_type_is_secret(a2, t_arr, it3);
+  ann_ok && f_ok && ty_ok
+}
+
+/// Probes `stage.residual_topo_kahn`, `stage.p2_core.limits`, and `opt.rec_fuse.types`.
+probe_kahn_limits_and_opt() -> bool {
+  dag_ord = kahn_sort_slot_graph([10, 20, 30, 40], [[], [0], [0], [1, 2]]);
+  dag_ok = dag_ord.len == 4
+    && (dag_ord[0] else #outOfBounds -> -1) == 10
+    && (dag_ord[1] else #outOfBounds -> -1) == 20
+    && (dag_ord[2] else #outOfBounds -> -1) == 30
+    && (dag_ord[3] else #outOfBounds -> -1) == 40;
+  cyc_ord = kahn_sort_slot_graph([100, 200], [[1], [0]]);
+  cyc_ok = cyc_ord.len == 2
+    && (cyc_ord[0] else #outOfBounds -> -1) == 100
+    && (cyc_ord[1] else #outOfBounds -> -1) == 200;
+  lim_ok = default_work_limit() > 0 && default_mem_limit_bytes() > 0;
+  rf_ok = rec_fuse_config_release().enable_deforest
+    && !rec_fuse_config_debug().enable_deforest
+    && rec_fuse_stats_empty().steps_applied == 0;
+  dag_ok && cyc_ok && lim_ok && rf_ok
+}
+
+/// Pure-Zed unit test verifying all Stage/Opt/Kernel parity upgraded & audited modules.
+test_stage_opt_kernel_parity_all() -> bool = probe_kernel_fuel_gen()
+  && probe_prelude_interface_enc()
+  && probe_eval_r1_table_and_budget()
+  && probe_cache_buckets()
+  && probe_crypto_facets()
+  && probe_kahn_limits_and_opt();
+
+/// Entry point returning `0` when all 6 Stage/Opt/Kernel parity probes pass (non-zero bitmask on failure).
+main() -> int {
+  b0 = if probe_kernel_fuel_gen() then 0 else 1;
+  b1 = if probe_prelude_interface_enc() then 0 else 2;
+  b2 = if probe_eval_r1_table_and_budget() then 0 else 4;
+  b3 = if probe_cache_buckets() then 0 else 8;
+  b4 = if probe_crypto_facets() then 0 else 16;
+  b5 = if probe_kahn_limits_and_opt() then 0 else 32;
+  b0 + b1 + b2 + b3 + b4 + b5
+}

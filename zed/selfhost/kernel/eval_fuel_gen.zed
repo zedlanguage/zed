@@ -13,9 +13,40 @@ import kernel.eval_hooks.{EvalBreakUnitRes};
 
 import kernel.eval_state.{EvalSession, session_alloc_val};
 
-import kernel.eval_types.{Frame, OptFuncFuel};
+import kernel.eval_types.{Frame, FuncFuelTable, OptFuncFuel, func_fuel_state_new, func_fuel_table_is_empty};
 
 import kernel.value_types.{TermId};
+
+/// Attaches per-function/SCC `@fuel(n)` runtime budgets to [s] (`EvalSession::with_func_fuel`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+/// - [table]: [FuncFuelTable].
+///
+/// ## Returns
+/// Updated [EvalSession] with `func_fuel` enabled when [table] is non-empty.
+session_with_func_fuel(s: EvalSession, table: FuncFuelTable) -> EvalSession = if func_fuel_table_is_empty(
+  table,
+) { s } else { s with { func_fuel = OptFuncFuel(active: true, state: func_fuel_state_new(table)) } };
+
+/// Returns `true` if any active `@fuel(n)` SCC scope on the call stack has tripped
+/// (`EvalSession::any_fuel_scope_tripped`).
+///
+/// ## Params
+/// - [s]: [EvalSession].
+///
+/// ## Returns
+/// `true` iff `s.func_fuel` is active and at least one active scope has `tripped == true`.
+session_any_fuel_scope_tripped(s: EvalSession) -> bool = if !s.func_fuel.active { false } else {
+  scopes = s.func_fuel.state.scopes;
+  loop i {
+    initial .hit = false;
+    while i < scopes.len && !hit;
+    if (scopes[i] else #outOfBounds -> dummy_fuel_scope()).tripped {
+      hit' = true;
+    };
+  }.hit
+};
 
 /// Charges one step against the active fueled SCC when stepping a `Term::Gen` (`charge_active_scc_gen_step`).
 ///

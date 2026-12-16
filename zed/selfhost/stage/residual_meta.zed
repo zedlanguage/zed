@@ -39,11 +39,11 @@ local copy_rw_keypaths(rw0: ResidualRewriter) -> ResidualRewriter {
             #none -> (true, #none, kp.transform),
             #some(sv) -> {
               ms = get_int(rw.val_map, sv, -1);
-              if ms < 0 then (false, #none, kp.transform) else if ms == nv then (true, #none, #root) else (
-                true,
-                #some(ms),
-                kp.transform,
-              )
+              match (ms < 0, ms == nv) {
+                (true, _) -> (false, #none, kp.transform),
+                (_, true) -> (true, #none, #root),
+                _ -> (true, #some(ms), kp.transform),
+              }
             },
           };
           step_res = loop j {
@@ -90,23 +90,28 @@ local copy_rw_keypaths(rw0: ResidualRewriter) -> ResidualRewriter {
 ///
 /// Mirrors `ResidualRewriter::copy_metadata`.
 rw_copy_metadata(rw0: ResidualRewriter) -> ResidualRewriter {
+  f_len = rw0.func_map.len;
   b1 = loop i {
     initial .b = rw0.builder;
     while i < rw0.src.intrinsics.len;
     b' = match rw0.src.intrinsics[i] {
       #outOfBounds -> b,
-      tag -> builder_record_intrinsic(b, get_int(rw0.func_map, tag.func, tag.func), tag.id),
+      tag -> if tag.func >= 0 && tag.func < f_len {
+        builder_record_intrinsic(b, get_int(rw0.func_map, tag.func, tag.func), tag.id)
+      } else { b },
     };
   }.b;
   b2 = loop i {
     initial .b = b1;
     while i < rw0.src.cryptosafe_funcs.len;
     fid = get_int(rw0.src.cryptosafe_funcs, i, -1);
-    b' = if fid >= 0 then builder_record_cryptosafe(b, get_int(rw0.func_map, fid, fid)) else b;
+    b' = if fid >= 0 && fid < f_len { builder_record_cryptosafe(b, get_int(rw0.func_map, fid, fid)) } else {
+      b
+    };
   }.b;
   f_opt_map = loop i {
     initial .out: [OptInt] = [];
-    while i < rw0.func_map.len;
+    while i < f_len;
     out' = out.push(#some(get_int(rw0.func_map, i, i)));
   }.out;
   b3 = builder_copy_ffi_metadata_from(b2, rw0.src, f_opt_map);
@@ -114,7 +119,9 @@ rw_copy_metadata(rw0: ResidualRewriter) -> ResidualRewriter {
     initial .b = b3;
     while i < rw0.src.memoized_funcs.len;
     fid = get_int(rw0.src.memoized_funcs, i, -1);
-    b' = if fid >= 0 then builder_record_memoized(b, get_int(rw0.func_map, fid, fid)) else b;
+    b' = if fid >= 0 && fid < f_len { builder_record_memoized(b, get_int(rw0.func_map, fid, fid)) } else {
+      b
+    };
   }.b;
   b5 = builder_copy_linalg_ad_metadata(b4, rw0.src, rw0.func_map);
   rw1 = loop i {

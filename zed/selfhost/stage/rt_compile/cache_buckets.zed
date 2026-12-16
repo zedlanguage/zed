@@ -32,6 +32,18 @@ local MIN_BUCKETS = 16;
 /// Target bucket-to-entry multiplier (`<= 25%` load factor).
 local LOAD_FACTOR = 4;
 
+/// Sentinel value marking an unoccupied open-addressed bucket slot.
+local BUCKET_EMPTY = -1;
+
+/// Sentinel value marking a tombstoned (deleted) open-addressed bucket slot.
+local BUCKET_TOMBSTONE = -2;
+
+/// Distinct out-of-bounds sentinel for the left digest in [digest_eq_from].
+local DIGEST_MISS_A = -1;
+
+/// Distinct out-of-bounds sentinel for the right digest in [digest_eq_from].
+local DIGEST_MISS_B = -2;
+
 /// Packs the first 7 bytes (56 bits) of [d] into a non-negative scalar `int` hash (`O(1)`, zero alloc).
 digest_hash56(d: Digest) -> int {
   b0 = d.bytes[0] else #outOfBounds -> 0;
@@ -49,8 +61,8 @@ digest_hash56(d: Digest) -> int {
 /// Tail-recursive zero-allocation equality on 32-byte digest arrays (`rem` descends `32 -> 0`).
 local digest_eq_from(ab: [int], bb: [int], rem: int[0..=32]) -> bool = if rem <= 0 { true } else {
   idx = rem - 1;
-  va = ab[idx] else #outOfBounds -> -1;
-  vb = bb[idx] else #outOfBounds -> -2;
+  va = ab[idx] else #outOfBounds -> DIGEST_MISS_A;
+  vb = bb[idx] else #outOfBounds -> DIGEST_MISS_B;
   va == vb && digest_eq_from(ab, bb, idx)
 };
 
@@ -77,17 +89,17 @@ bucket_put_slot(buckets: [int], filled: int, d: Digest, slot_idx: int) -> ([int]
     initial done = false;
     while step < cap && !done;
     idx = bitAnd(start + step, mask);
-    b = bs[idx] else #outOfBounds -> -1;
+    b = bs[idx] else #outOfBounds -> BUCKET_EMPTY;
     if b < 0 {
       bs' = set_int(bs, idx, slot_idx);
-      fl' = if b == -1 then fl + 1 else fl;
+      fl' = if b == BUCKET_EMPTY then fl + 1 else fl;
       done' = true;
     };
   };
   (res.bs, res.fl)
 }
 
-/// Marks [slot_idx] as a tombstone (`-2`) inside open-addressed [buckets] for digest [d].
+/// Marks [slot_idx] as a tombstone (`BUCKET_TOMBSTONE`) inside open-addressed [buckets] for digest [d].
 bucket_del_slot(buckets: [int], d: Digest, slot_idx: int) -> [int] {
   cap = buckets.len;
   if cap == 0 { buckets } else {
@@ -98,11 +110,11 @@ bucket_del_slot(buckets: [int], d: Digest, slot_idx: int) -> [int] {
       initial done = false;
       while step < cap && !done;
       idx = bitAnd(start + step, mask);
-      b = bs[idx] else #outOfBounds -> -1;
-      if b == -1 {
+      b = bs[idx] else #outOfBounds -> BUCKET_EMPTY;
+      if b == BUCKET_EMPTY {
         done' = true;
       } else if b == slot_idx {
-        bs' = set_int(bs, idx, -2);
+        bs' = set_int(bs, idx, BUCKET_TOMBSTONE);
         done' = true;
       };
     }.bs

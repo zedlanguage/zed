@@ -66,6 +66,55 @@ cf_facet_is_taint(
   }
 }
 
+/// Returns `true` iff facet clause `(facet, args)` marks `#secret` or `#untrusted` taint (`facet_is_secret`).
+cf_facet_is_secret(
+  ast: AstArena,
+  facet: SymId,
+  args: [CallArg],
+  interner: StringInterner,
+) -> bool = cf_facet_is_taint(ast, facet, args, interner, "secret")
+  || cf_facet_is_taint(ast, facet, args, interner, "untrusted");
+
+/// Pushes child `TypeId` nodes of [tid] onto [rest] for iterative AST type traversal.
+local push_ty_children(ast: AstArena, tid: TypeId, rest: [TypeId]) -> [TypeId] = match arena_ty(ast, tid) {
+  #arrow(ar) -> rest.push(ar.ret),
+  #tuple(xs) -> loop j {
+    initial .acc = rest;
+    while j < xs.len;
+    acc' = acc.push(xs[j] else #outOfBounds -> -1);
+  }.acc,
+  #and(xs) -> loop j {
+    initial .acc = rest;
+    while j < xs.len;
+    acc' = acc.push(xs[j] else #outOfBounds -> -1);
+  }.acc,
+  #or(xs) -> loop j {
+    initial .acc = rest;
+    while j < xs.len;
+    acc' = acc.push(xs[j] else #outOfBounds -> -1);
+  }.acc,
+  #diff(df) -> rest.push(df.base).push(df.without_ty),
+  #array(t) -> rest.push(t),
+  #not(t) -> rest.push(t),
+  #range(r) -> rest.push(r.base),
+  #record(fs) -> loop j {
+    initial .acc = rest;
+    while j < fs.len;
+    acc' = match fs[j] { #outOfBounds -> acc, f -> acc.push(f.ty) };
+  }.acc,
+  #apply(ap) -> loop j {
+    initial .acc = rest;
+    while j < ap.args.len;
+    acc' = match ap.args[j] { #outOfBounds -> acc, a -> acc.push(a.ty) };
+  }.acc,
+  #atomApply(ap) -> loop j {
+    initial .acc = rest;
+    while j < ap.args.len;
+    acc' = match ap.args[j] { #outOfBounds -> acc, a -> acc.push(a.ty) };
+  }.acc,
+  _ -> rest,
+};
+
 /// Iteratively checks whether AST type [root] carries a taint facet matching [tag] anywhere in its structure.
 cf_ast_type_has_taint(ast: AstArena, root: TypeId, interner: StringInterner, tag: Utf8String) -> bool {
   loop {
@@ -95,44 +144,44 @@ cf_ast_type_has_taint(ast: AstArena, root: TypeId, interner: StringInterner, tag
           hit' = true;
           stk' = [];
         } else {
-          stk' = match arena_ty(ast, tid) {
-            #arrow(ar) -> rest.push(ar.ret),
-            #tuple(xs) -> loop j {
-              initial .acc = rest;
-              while j < xs.len;
-              acc' = acc.push(xs[j] else #outOfBounds -> -1);
-            }.acc,
-            #and(xs) -> loop j {
-              initial .acc = rest;
-              while j < xs.len;
-              acc' = acc.push(xs[j] else #outOfBounds -> -1);
-            }.acc,
-            #or(xs) -> loop j {
-              initial .acc = rest;
-              while j < xs.len;
-              acc' = acc.push(xs[j] else #outOfBounds -> -1);
-            }.acc,
-            #diff(df) -> rest.push(df.base).push(df.without_ty),
-            #array(t) -> rest.push(t),
-            #not(t) -> rest.push(t),
-            #range(r) -> rest.push(r.base),
-            #record(fs) -> loop j {
-              initial .acc = rest;
-              while j < fs.len;
-              acc' = match fs[j] { #outOfBounds -> acc, f -> acc.push(f.ty) };
-            }.acc,
-            #apply(ap) -> loop j {
-              initial .acc = rest;
-              while j < ap.args.len;
-              acc' = match ap.args[j] { #outOfBounds -> acc, a -> acc.push(a.ty) };
-            }.acc,
-            #atomApply(ap) -> loop j {
-              initial .acc = rest;
-              while j < ap.args.len;
-              acc' = match ap.args[j] { #outOfBounds -> acc, a -> acc.push(a.ty) };
-            }.acc,
-            _ -> rest,
-          };
+          stk' = push_ty_children(ast, tid, rest);
+        };
+      },
+    };
+  }.hit
+}
+
+/// Single-pass iterative check whether AST type [root] carries `#secret` or `#untrusted` taint anywhere in
+/// its structure (`ast_type_is_secret`).
+cf_ast_type_is_secret(ast: AstArena, root: TypeId, interner: StringInterner) -> bool {
+  loop {
+    initial stk: [TypeId] = [root];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, tid) -> {
+        f_hit = match ast.type_facets.get(tid) {
+          #notFound -> false,
+          fs -> loop i {
+            initial .fh = false;
+            while i < fs.len && !fh;
+            is_s = match fs[i] {
+              #outOfBounds -> false,
+              f -> cf_facet_is_secret(ast, f.facet, f.args, interner),
+            };
+            if is_s {
+              fh' = true;
+            };
+          }.fh,
+        };
+        if f_hit {
+          hit' = true;
+          stk' = [];
+        } else {
+          stk' = push_ty_children(ast, tid, rest);
         };
       },
     };

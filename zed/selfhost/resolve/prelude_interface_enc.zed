@@ -21,13 +21,62 @@ import resolve.prelude_interface_types.{
   prelude_unit_interface_empty,
 };
 
+/// Bitmask isolating the low 8 bits of an integer byte value.
 local PIE_BYTE_MASK = 255;
 
+/// Right-shift width for byte 1 of a little-endian integer.
 local PIE_SHIFT_8 = 8;
 
+/// Right-shift width for byte 2 of a little-endian 32-bit integer.
 local PIE_SHIFT_16 = 16;
 
+/// Right-shift width for byte 3 of a little-endian 32-bit integer.
 local PIE_SHIFT_24 = 24;
+
+/// Fixed byte widths for framed `PreludeInterface` binary layout (`encoded_interface_len`).
+local PIE_LEN = {
+  #u16Bytes -> 2,
+  #u32Bytes -> 4,
+  #digestBytes -> 32,
+  #headerAndTrailer -> 84,
+  #declFixedBytes -> 21,
+};
+
+/// Computes the exact serialized byte length of a length-prefixed string vector [items]
+/// (`encoded_str_vec_len`).
+encoded_str_vec_len(items: [Utf8String]) -> int = loop i {
+  initial .n = PIE_LEN[#u32Bytes];
+  while i < items.len;
+  s = items[i] else #outOfBounds -> "";
+  n' = n + PIE_LEN[#u32Bytes] + s.byte_len;
+}.n;
+
+/// Computes the exact serialized byte length of [iface] including header, payload, and 32-byte integrity
+/// digest (`encoded_interface_len`).
+encoded_interface_len(iface: PreludeInterface) -> int {
+  u_bytes = loop i {
+    initial .n = PIE_LEN[#headerAndTrailer];
+    while i < iface.units.len;
+    u = iface.units[i] else #outOfBounds -> prelude_unit_interface_empty();
+    n' = n
+      + encoded_str_vec_len(u.path)
+      + PIE_LEN[#u32Bytes]
+      + u.dotted.byte_len
+      + PIE_LEN[#digestBytes] * 2
+      + encoded_str_vec_len(u.public_values)
+      + encoded_str_vec_len(u.public_types)
+      + encoded_str_vec_len(u.public_structs)
+      + encoded_str_vec_len(u.unary_funcs)
+      + encoded_str_vec_len(u.local_values)
+      + encoded_str_vec_len(u.local_types);
+  }.n;
+  loop i {
+    initial .n = u_bytes;
+    while i < iface.decls.len;
+    d = iface.decls[i] else #outOfBounds -> prelude_decl_interface_empty();
+    n' = n + PIE_LEN[#declFixedBytes] + d.name.byte_len + d.deps.len * PIE_LEN[#u32Bytes];
+  }.n
+}
 
 /// Computes the framed BLAKE3-256 (`Domain::Module`) integrity digest over serialized payload bytes.
 compute_interface_integrity_digest(payload: [int]) -> Digest {
