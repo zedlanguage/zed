@@ -149,3 +149,9 @@ fn compress_block(state: &mut [u32; 8], chunk: &[u8; 64]) {
         *s = s.wrapping_add(v);
     }
 }
+
+/// Computes SHA-256 hex digest of newline-joined lines.
+#[must_use]
+pub(crate) fn sha256_lines<'a>(it: impl Iterator<Item = &'a str>) -> String {
+    sha256_hex(it.collect::<Vec<_>>().join("\n").as_bytes())
+}

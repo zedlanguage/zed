@@ -20,12 +20,15 @@ mod hygiene;
 mod hygiene_docs;
 mod hygiene_prose;
 mod lean_gate;
+mod lean_gate_lex;
 mod lean_gate_sha256;
 mod mathjax;
 mod mathjax_gfm;
 mod plan_dag;
 mod plan_dag_validate;
 
+#[cfg(test)]
+mod audit_tests;
 #[cfg(test)]
 mod cov_tests;
 #[cfg(test)]
@@ -38,6 +41,8 @@ mod main_tests;
 mod mathjax_tests;
 #[cfg(test)]
 mod plan_dag_tests;
+#[cfg(test)]
+mod pmu_scaling_tests;
 
 use cov::{CovExecutor, SystemExecutor, run_cov};
 use plan_dag::check_plan_dag;

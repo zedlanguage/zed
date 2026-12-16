@@ -7,6 +7,8 @@
 //!   because GFM splits table cells on unescaped `|` *before* parsing inline code spans.
 //! - Inline/display MathJax delimiters must satisfy GitHub's GFM-vs-MathJax rules.
 
+use std::collections::BTreeSet;
+
 fn has_gfm_backslash_escape(expr: &str) -> bool {
     let bytes = expr.as_bytes();
     let mut i = 0usize;
@@ -103,7 +105,7 @@ fn strip_blockquote_prefix(line: &str) -> (usize, &str) {
     (depth, rest)
 }
 
-fn fence_marker(trimmed: &str) -> Option<(u8, usize, &str)> {
+pub(crate) fn fence_marker(trimmed: &str) -> Option<(u8, usize, &str)> {
     let bytes = trimmed.as_bytes();
     let ch = *bytes.first()?;
     if ch != b'`' && ch != b'~' {
@@ -201,10 +203,14 @@ fn is_heading_or_rule(trimmed: &str) -> bool {
 }
 
 /// Validates every GFM Markdown table in `text` for uniform column counts and properly
-/// escaped literal `|` characters (including inside inline backtick code spans).
-pub(crate) fn validate_markdown_tables(label: &str, text: &str) -> Result<usize, String> {
+/// escaped literal `|` characters, returning `(table_count, table_row_1based_lines)`.
+pub(crate) fn validate_markdown_tables(
+    label: &str,
+    text: &str,
+) -> Result<(usize, BTreeSet<usize>), String> {
     let lines: Vec<&str> = text.lines().collect();
     let (mut i, mut tables) = (0usize, 0usize);
+    let mut table_lines = BTreeSet::new();
     let mut fence: Option<(u8, usize)> = None;
     while i < lines.len() {
         let (bq, trimmed) = strip_blockquote_prefix(lines[i]);
@@ -224,14 +230,22 @@ pub(crate) fn validate_markdown_tables(label: &str, text: &str) -> Result<usize,
         if i + 1 < lines.len() && count_unescaped_pipes(trimmed) > 0 {
             let (next_bq, next_trimmed) = strip_blockquote_prefix(lines[i + 1]);
             if next_bq == bq && is_delimiter_row(next_trimmed) {
-                i = validate_single_table(label, &lines, i, bq, trimmed, next_trimmed)?;
+                i = validate_single_table(
+                    label,
+                    &lines,
+                    i,
+                    bq,
+                    trimmed,
+                    next_trimmed,
+                    &mut table_lines,
+                )?;
                 tables += 1;
                 continue;
             }
         }
         i += 1;
     }
-    Ok(tables)
+    Ok((tables, table_lines))
 }
 
 fn validate_single_table(
@@ -241,6 +255,7 @@ fn validate_single_table(
     bq: usize,
     hdr: &str,
     delim: &str,
+    table_lines: &mut BTreeSet<usize>,
 ) -> Result<usize, String> {
     let hdr_cols = count_gfm_columns(hdr);
     let delim_cols = count_gfm_columns(delim);
@@ -256,6 +271,7 @@ fn validate_single_table(
             hdr_idx + 1
         ));
     }
+    table_lines.insert(hdr_idx + 1);
     let mut r = hdr_idx + 2;
     while r < lines.len() {
         let (rbq, rtrim) = strip_blockquote_prefix(lines[r]);
@@ -280,6 +296,7 @@ fn validate_single_table(
                 r + 1
             ));
         }
+        table_lines.insert(r + 1);
         r += 1;
     }
     Ok(r)

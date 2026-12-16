@@ -48,10 +48,17 @@ fn collect_md_files(dir: &Path) -> Result<Vec<PathBuf>> {
         let Ok(rd) = std::fs::read_dir(&cur) else {
             bail!("failed to read directory {}", cur.display());
         };
-        let mut entries: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        let mut entries = Vec::new();
+        for entry in rd {
+            let entry = entry.context("failed to read directory entry")?;
+            let ft = entry
+                .file_type()
+                .context("failed to stat directory entry")?;
+            entries.push((entry.path(), ft.is_dir()));
+        }
         entries.sort();
-        for path in entries {
-            if path.is_dir() {
+        for (path, is_dir) in entries {
+            if is_dir {
                 stack.push(path);
             } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
                 out.push(path);
