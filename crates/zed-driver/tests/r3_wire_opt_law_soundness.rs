@@ -430,7 +430,7 @@ fn surface_reduce_operator_four_way_parity_and_type_errors() -> TestRes {
     )?;
     assert_four_way_all_levels(
         "red_nonassoc_sub",
-        "main() -> int = [10, 3, 2] >< (-);\n",
+        "main() -> int = [10, 3, 2] >< ((a, b) -> a - b);\n",
         "int:5",
     )?;
     assert_four_way_all_levels(
@@ -458,7 +458,7 @@ fn surface_reduce_operator_four_way_parity_and_type_errors() -> TestRes {
          pick_atom_lhs(flag: bool) -> int = (if flag { [4, 5] } else { #none }) >< (+) else #none -> -1;\n\
          pick_atom_rhs(flag: bool) -> int = [4, 5] >< (if flag { ((a, b) -> a + b) } else { #none }) else #none -> -3;\n\
          div_reduce(xs: Vec(int)) -> int = (xs >< ((a, b) -> a / b) else #divByZero -> -4) else #empty -> -5;\n\
-         fdiv_reduce() -> f64 = [8.0, 2.0, 2.0] >< (/);\n\
+         fdiv_reduce() -> f64 = [8.0, 2.0, 2.0] >< ((a, b) -> a / b);\n\
          main() -> (int, int, int, int, int, int, int, int, int, f64) = (\n\
          \x20   (1..<4) >< (+),\n\
          \x20   (4..=1) >< (+) else #empty -> 77,\n\
@@ -478,7 +478,7 @@ fn surface_reduce_operator_four_way_parity_and_type_errors() -> TestRes {
     // `BoolLit`, annotated/dynamic ranges, open records, empty union, and `any` receiver).
     assert_four_way_all_levels(
         "red_f32_bool_ann_rec",
-        "fdiv32(xs: Vec(f32)) -> f32 = xs >< (/) else #empty -> 0.0f32;\n\
+        "fdiv32(xs: Vec(f32)) -> f32 = xs >< ((a, b) -> a / b) else #empty -> 0.0f32;\n\
          rng_ab(a: int, b: int) -> int = (a..=b) >< (+) else #empty -> 0;\n\
          rng_var(a: int, b: int) -> int = { r = a..=b; r >< (+) else #empty -> 0 };\n\
          empty_u(flag: bool) -> int = (if flag { [] } else { Set() }) >< (+) else #empty -> 42;\n\
@@ -496,7 +496,7 @@ fn surface_reduce_operator_four_way_parity_and_type_errors() -> TestRes {
     )?;
     let rat_unit = compile_source(
         "red_rat_div.zed",
-        "fdiv_rat(xs: Vec(rat)) -> rat | #divByZero = xs >< (/) else #empty -> 0r;\nmain() -> int = 0;\n",
+        "fdiv_rat(xs: Vec(rat)) -> rat | #divByZero = xs >< ((a, b) -> a / b) else #empty -> 0r;\nmain() -> int = 0;\n",
         CompileConfig::default(),
     )?;
     assert!(
@@ -532,6 +532,14 @@ fn surface_reduce_operator_four_way_parity_and_type_errors() -> TestRes {
             "f_any(x: Any) -> Any = x >< (+) else #empty -> 0;\nmain() -> int = 0;\n",
         ),
         ("red_bad_op.zed", "main() -> int = [1, 2] >< (==);\n"),
+        (
+            "red_bad_nonassoc_sub.zed",
+            "main() -> int = [10, 3, 2] >< (-);\n",
+        ),
+        (
+            "red_bad_nonassoc_div.zed",
+            "main() -> f64 = [8.0, 2.0] >< (/);\n",
+        ),
         (
             "red_bad_empty_op.zed",
             "main() -> int = [] >< (==) else #empty -> 0;\n",

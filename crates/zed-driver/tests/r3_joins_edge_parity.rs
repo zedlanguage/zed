@@ -128,6 +128,7 @@ main() -> int = {
 #[test]
 fn r3_free_joins_2arg_handlers_assert_empty_and_interval_ties_4way_parity() -> TestRes {
     let src = r#"
+dyn_m(m: Map(int, int)) -> Map(int, int) = m;
 main() -> int = {
     a = Map((1, 10), (2, 20));
     b = Map((2, 200), (3, 300));
@@ -136,12 +137,14 @@ main() -> int = {
     j_free = join3(a, b, #keep, #keep, #keep, (k, va) -> k + va, (va, vb) -> va + vb, (k, vb) -> k + vb);
     j_ae = join3(m1, m2, #assertEmpty, #keep, #assertEmpty, _l -> 0, (va, vb) -> va + vb, _r -> 0)
         else #assertEmpty -> Map((1, 0));
-    j_ae_trap = join3(a, b, #assertEmpty, #keep, #drop, _l -> 0, (va, vb) -> va + vb, _r -> 0)
+    a_dyn = dyn_m(a);
+    b_dyn = dyn_m(b);
+    j_ae_trap = join3(a_dyn, b_dyn, #assertEmpty, #keep, #drop, _l -> 0, (va, vb) -> va + vb, _r -> 0)
         else #assertEmpty -> Map((0, 77));
 
     d_free = diff(a, b, #symmetric);
     d_set = diff(Set(1, 2), Set(2, 3), #symmetric);
-    z_trap = zipN(a, b) else #assertEmpty -> Map((0, (9, 9)));
+    z_trap = zipN(a_dyn, b_dyn) else #assertEmpty -> Map((0, (9, 9)));
 
     iv_l = Seq((1, 5, 10), (1, 3, 20), (1, 3, 15), (6, 9, 30));
     iv_r = Seq((5, 8, 100), (1, 2, 200), (1, 2, 150));

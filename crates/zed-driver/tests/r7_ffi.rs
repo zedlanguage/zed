@@ -375,6 +375,13 @@ fn build_comprehensive_export_module(
     )
 }
 
+fn compiler_available(name: &str) -> bool {
+    Command::new(name)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 fn compile_and_run_tu(
     compiler: &str,
     std_flag: &str,
@@ -479,7 +486,11 @@ fn c11_and_cpp11_real_compiler_static_asserts_and_negative_controls() -> TestRes
     );
     fs::write(&c_src_path, &c_driver)?;
 
-    for compiler in ["cc", "clang"] {
+    let mut c_compilers = vec!["cc"];
+    if compiler_available("clang") {
+        c_compilers.push("clang");
+    }
+    for compiler in c_compilers {
         let bin = tmp.path().join(format!("verify_c11_{compiler}"));
         compile_and_run_tu(compiler, "-std=c11", &c_src_path, &bin, true)?;
     }
@@ -529,7 +540,11 @@ fn c11_and_cpp11_real_compiler_static_asserts_and_negative_controls() -> TestRes
     );
     fs::write(&cpp_src_path, &cpp_driver)?;
 
-    for compiler in ["c++", "clang++"] {
+    let mut cpp_compilers = vec!["c++"];
+    if compiler_available("clang++") {
+        cpp_compilers.push("clang++");
+    }
+    for compiler in cpp_compilers {
         let bin = tmp.path().join(format!("verify_cpp11_{compiler}"));
         compile_and_run_tu(compiler, "-std=c++11", &cpp_src_path, &bin, true)?;
     }
@@ -569,8 +584,13 @@ fn c11_and_cpp11_real_compiler_static_asserts_and_negative_controls() -> TestRes
         &bad_off_c,
         "#include \"bad_off.h\"\nint main(void){return 0;}\n",
     )?;
+    let off_cc = if compiler_available("clang") {
+        "clang"
+    } else {
+        "cc"
+    };
     compile_and_run_tu(
-        "clang",
+        off_cc,
         "-std=c11",
         &bad_off_c,
         &tmp.path().join("bad_off"),

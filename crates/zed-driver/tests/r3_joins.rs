@@ -608,6 +608,7 @@ fn push_node_val(
 #[test]
 fn r3_binary_3region_joins_and_custom_join3_4way_parity() -> TestRes {
     let src = r#"
+dyn_m(m: Map(int, int)) -> Map(int, int) = m;
 main() -> int = {
     a = Map((1, 10), (2, 20));
     b = Map((2, 200), (3, 300));
@@ -618,9 +619,9 @@ main() -> int = {
     j_in = a.join(b);
     j_in2 = a.innerJoin(b);
     j_zip = a.zip(b_same) else #assertEmpty -> Map();
-    j_zip_fail = a.zip(b) else #assertEmpty -> Map((99, (0, 0)));
+    j_zip_fail = dyn_m(a).zip(dyn_m(b)) else #assertEmpty -> Map((99, (0, 0)));
     j_fk = a.foreignKeyJoin(b_same) else #assertEmpty -> Map();
-    j_fk_fail = a.foreignKeyJoin(b) else #assertEmpty -> Map((99, (0, 0)));
+    j_fk_fail = dyn_m(a).foreignKeyJoin(dyn_m(b)) else #assertEmpty -> Map((99, (0, 0)));
     j_rfk = b_same.rightForeignKeyJoin(b_sub) else #assertEmpty -> Map();
     j_left = a.leftJoin(b);
     j_aleft = b_same.assertedLeftJoin(b_sub) else #assertEmpty -> Map();
@@ -633,7 +634,7 @@ main() -> int = {
     j_rdiff = b_sub.rightDiffSubset(b_same) else #assertEmpty -> Map();
     j_sym = a.symmetricDiff(b);
     j_disj = a.disjointUnion(c_disj);
-    j_disj_fail = a.disjointUnion(b) else #assertEmpty -> Map((99, #left(0)));
+    j_disj_fail = dyn_m(a).disjointUnion(dyn_m(b)) else #assertEmpty -> Map((99, #left(0)));
     j_semi = a.leftSemiJoin(b);
 
     // Absence sentinel discrimination: stored `#none` forces `#notFound` for missing right values
@@ -673,6 +674,7 @@ main() -> int = {
 #[test]
 fn r3_diff_nway_interval_range_and_negative_controls_4way_parity() -> TestRes {
     let src = r#"
+dyn_m(m: Map(int, int)) -> Map(int, int) = m;
 main() -> int = {
     m0 = Map((1, 10), (2, 20), (3, 30));
     m1 = m0.set(2, 25).set(4, 40).remove(1);
@@ -690,7 +692,7 @@ main() -> int = {
     jn = joinN(n1, n2, n3);
     zn_ok = zipN(Map((1, 1), (2, 2)), Map((1, 10), (2, 20)), Map((1, 100), (2, 200)))
         else #assertEmpty -> Map();
-    zn_fail = zipN(n1, n2, n3) else #assertEmpty -> Map((99, (0, 0, 0)));
+    zn_fail = zipN(dyn_m(n1), dyn_m(n2), dyn_m(n3)) else #assertEmpty -> Map((99, (0, 0, 0)));
 
     // Interval overlap join: #closed vs #halfOpen touching endpoint at 3
     iv_a = [(1, 3, 10), (10, 12, 20)];
@@ -742,6 +744,7 @@ main() -> int = {
         "main() -> int = { _ = Map((1, 2)).diff(Map((1, 2)), #bogus); 0 };\n",
         "main() -> int = { _ = intervalJoin([(1, 2)], [(1, 2)]); 0 };\n",
         "main() -> int = { _ = Map((1, 2)).join3(Map((1, 2)), #bogus, #keep, #drop); 0 };\n",
+        "main() -> int = { _ = Map((1, 10), (2, 20)).zip(Map((2, 200), (3, 300))) else #assertEmpty -> Map(); 0 };\n",
     ] {
         let compiled = compile_source("<bad>", bad, CompileConfig::default())?;
         assert!(

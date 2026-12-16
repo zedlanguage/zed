@@ -452,6 +452,19 @@ int main(int argc, char **argv) {
 }
 "#;
 
+fn pick_host_compiler(candidates: &[&'static str]) -> Result<&'static str, Box<dyn Error>> {
+    for &name in candidates {
+        if Command::new(name)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return Ok(name);
+        }
+    }
+    Err(format!("none of {candidates:?} found on PATH").into())
+}
+
 #[test]
 fn asan_ubsan_c11_and_cpp11_interop_harness_zero_errors() -> TestRes {
     let tmp = TempDirGuard::new("asan_ubsan")?;
@@ -483,7 +496,8 @@ fn asan_ubsan_c11_and_cpp11_interop_harness_zero_errors() -> TestRes {
     let c_src = tmp.path().join("driver_c11.c");
     fs::write(&c_src, ASAN_C11_DRIVER)?;
     let c_bin = tmp.path().join("driver_c11_asan");
-    let cc_out = Command::new("clang")
+    let c_compiler = pick_host_compiler(&["clang", "gcc", "cc"])?;
+    let cc_out = Command::new(c_compiler)
         .args([
             "-std=c11",
             "-Wall",
@@ -503,7 +517,7 @@ fn asan_ubsan_c11_and_cpp11_interop_harness_zero_errors() -> TestRes {
         .output()?;
     assert!(
         cc_out.status.success(),
-        "clang ASan+UBSan C11 build failed:\n{}",
+        "{c_compiler} ASan+UBSan C11 build failed:\n{}",
         String::from_utf8_lossy(&cc_out.stderr)
     );
     let run_c = Command::new(&c_bin)
@@ -544,7 +558,8 @@ fn asan_ubsan_c11_and_cpp11_interop_harness_zero_errors() -> TestRes {
          }\n",
     )?;
     let cpp_bin = tmp.path().join("driver_cpp11_asan");
-    let cxx_out = Command::new("clang++")
+    let cpp_compiler = pick_host_compiler(&["clang++", "g++", "c++"])?;
+    let cxx_out = Command::new(cpp_compiler)
         .args([
             "-std=c++11",
             "-Wall",
@@ -561,7 +576,7 @@ fn asan_ubsan_c11_and_cpp11_interop_harness_zero_errors() -> TestRes {
         .output()?;
     assert!(
         cxx_out.status.success(),
-        "clang++ ASan+UBSan C++11 build failed:\n{}",
+        "{cpp_compiler} ASan+UBSan C++11 build failed:\n{}",
         String::from_utf8_lossy(&cxx_out.stderr)
     );
     let run_cpp = Command::new(&cpp_bin)
