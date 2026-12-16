@@ -95,16 +95,32 @@ pub(crate) fn parse_plan_status(title: &str) -> PlanStatus {
 fn split_unescaped_pipes(line: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' && chars.peek() == Some(&'|') {
-            let _ = chars.next();
+    let mut bs = 0usize;
+    for ch in line.chars() {
+        if ch == '\\' {
+            bs += 1;
+            continue;
+        }
+        if ch == '|' && bs % 2 == 1 {
+            for _ in 0..bs / 2 {
+                cur.push('\\');
+            }
             cur.push('|');
-        } else if ch == '|' {
+            bs = 0;
+            continue;
+        }
+        for _ in 0..bs {
+            cur.push('\\');
+        }
+        bs = 0;
+        if ch == '|' {
             parts.push(std::mem::take(&mut cur));
         } else {
             cur.push(ch);
         }
+    }
+    for _ in 0..bs {
+        cur.push('\\');
     }
     parts.push(cur);
     parts

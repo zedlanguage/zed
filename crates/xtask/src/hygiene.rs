@@ -42,12 +42,18 @@ pub(crate) fn check_interior_mutability(members: &[(String, PathBuf)]) -> Result
 fn collect_prod_rs_files(src_dir: &Path) -> Result<Vec<PathBuf>> {
     let (mut out, mut stack) = (Vec::new(), vec![src_dir.to_path_buf()]);
     while let Some(dir) = stack.pop() {
-        let rd = std::fs::read_dir(&dir)
-            .with_context(|| format!("failed to read directory {}", dir.display()))?;
-        let mut entries: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        let rd = std::fs::read_dir(&dir).context("failed to read source directory")?;
+        let mut entries = Vec::new();
+        for entry in rd {
+            let entry = entry.context("failed to read directory entry")?;
+            let ft = entry
+                .file_type()
+                .context("failed to stat directory entry")?;
+            entries.push((entry.path(), ft.is_dir()));
+        }
         entries.sort();
-        for path in entries {
-            if path.is_dir() {
+        for (path, is_dir) in entries {
+            if is_dir {
                 stack.push(path);
             } else if is_prod_rs_file(&path) {
                 out.push(path);
@@ -409,7 +415,7 @@ fn skip_raw_string(bytes: &[u8], i: usize) -> (usize, usize) {
     (j, lines)
 }
 
-fn skip_char_or_lifetime(src: &str, i: usize) -> usize {
+pub(crate) fn skip_char_or_lifetime(src: &str, i: usize) -> usize {
     let bytes = src.as_bytes();
     if bytes.get(i + 1) == Some(&b'\\') {
         let mut j = i + 3;

@@ -229,3 +229,15 @@ fn xt_b_01_self_exemption_requires_exact_crate_relative_path() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn bug5_catches_raw_ident_and_whitespace_test_attr_bypasses() {
+    assert_eq!(
+        find_banned_prose("#[test]\nfn r#golden() {}\n"),
+        Some((2, "golden"))
+    );
+    assert_eq!(
+        find_banned_prose("# [test]\nfn golden_title() {}\n"),
+        Some((2, "golden"))
+    );
+}

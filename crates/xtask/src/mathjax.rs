@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::mathjax_gfm::{
-    check_gfm_backtick_inline, check_gfm_dollar_display, check_gfm_plain_inline,
+    check_gfm_backtick_inline, check_gfm_dollar_display, check_gfm_plain_inline, fence_marker,
     validate_markdown_tables,
 };
 
@@ -24,13 +24,19 @@ pub(crate) struct MathjaxSummary {
     pub(crate) tables_checked: usize,
 }
 
+fn io_err(e: std::io::Error) -> String {
+    format!("io error: {e}")
+}
+
 fn collect_md_rec(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    for entry in fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
-        let path = entry.map_err(|e| format!("entry: {e}"))?.path();
+    for entry in fs::read_dir(dir).map_err(io_err)? {
+        let entry = entry.map_err(io_err)?;
+        let ft = entry.file_type().map_err(io_err)?;
+        let path = entry.path();
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if path.is_dir() && !matches!(name, ".git" | "build" | "target" | "node_modules") {
+        if ft.is_dir() && !matches!(name, ".git" | "build" | "target" | "node_modules") {
             collect_md_rec(&path, out)?;
-        } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
+        } else if !ft.is_dir() && path.extension().and_then(|s| s.to_str()) == Some("md") {
             out.push(path);
         }
     }
@@ -195,8 +201,7 @@ fn parse_env_arg<'a>(
 
 struct MdMathState {
     count: usize,
-    in_code: bool,
-    in_math_fence: bool,
+    fence: Option<(u8, usize, bool)>,
     in_display: bool,
     fence_line: usize,
     display_line: usize,
@@ -210,8 +215,7 @@ impl MdMathState {
     fn new() -> Self {
         Self {
             count: 0,
-            in_code: false,
-            in_math_fence: false,
+            fence: None,
             in_display: false,
             fence_line: 0,
             display_line: 0,
@@ -222,25 +226,31 @@ impl MdMathState {
         }
     }
 
-    fn step_fence(&mut self, label: &str, ln: usize, trimmed: &str) -> Result<(), String> {
-        let lang = trimmed.trim_start_matches('`').trim();
-        if self.in_math_fence {
-            validate_tex_expr(label, self.fence_line, &self.buf)?;
-            self.buf.clear();
-            self.count += 1;
-            self.in_math_fence = false;
-        } else if self.in_code {
-            self.in_code = false;
-        } else if lang == "math" {
-            self.in_math_fence = true;
-            self.fence_line = ln;
-            self.buf.clear();
+    fn step_fence(
+        &mut self,
+        label: &str,
+        ln: usize,
+        ch: u8,
+        len: usize,
+        rest: &str,
+    ) -> Result<bool, String> {
+        if let Some((fch, flen, is_math)) = self.fence {
+            if fch != ch || len < flen || !rest.is_empty() {
+                return Ok(false);
+            }
+            if is_math {
+                validate_tex_expr(label, self.fence_line, &self.buf)?;
+                self.buf.clear();
+                self.count += 1;
+            }
+            self.fence = None;
         } else {
-            self.in_code = true;
+            self.fence = Some((ch, len, rest == "math"));
             self.fence_line = ln;
+            self.buf.clear();
         }
         self.prev_blank = false;
-        Ok(())
+        Ok(true)
     }
 
     fn step_display(
@@ -278,18 +288,29 @@ impl MdMathState {
 
 /// Validates all math expressions and GFM tables in a single Markdown document,
 /// returning the number of math expressions checked.
+#[cfg(test)]
 pub(crate) fn validate_markdown_mathjax(label: &str, text: &str) -> Result<usize, String> {
-    let _tables = validate_markdown_tables(label, text)?;
+    validate_markdown_mathjax_with_tables(label, text).map(|(exprs, _)| exprs)
+}
+
+fn validate_markdown_mathjax_with_tables(
+    label: &str,
+    text: &str,
+) -> Result<(usize, usize), String> {
+    let (tables, table_lines) = validate_markdown_tables(label, text)?;
     let mut st = MdMathState::new();
     for (idx, line) in text.lines().enumerate() {
         let ln = idx + 1;
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") && st.code_ticks == 0 {
-            st.step_fence(label, ln, trimmed)?;
+        if !st.in_display
+            && st.code_ticks == 0
+            && let Some((ch, len, rest)) = fence_marker(trimmed)
+            && st.step_fence(label, ln, ch, len, rest)?
+        {
             continue;
         }
-        if st.in_math_fence || st.in_display {
-            if st.in_display && trimmed == "$$" && st.code_ticks == 0 {
+        if st.fence.is_some_and(|(_, _, is_math)| is_math) || st.in_display {
+            if st.in_display && trimmed.trim_end() == "$$" && st.code_ticks == 0 {
                 st.step_display(label, ln, line, trimmed)?;
             } else {
                 st.buf.push_str(line);
@@ -297,10 +318,10 @@ pub(crate) fn validate_markdown_mathjax(label: &str, text: &str) -> Result<usize
             }
             continue;
         }
-        if st.in_code {
+        if st.fence.is_some() {
             continue;
         }
-        if trimmed == "$$" && st.code_ticks == 0 {
+        if trimmed.trim_end() == "$$" && st.code_ticks == 0 {
             st.step_display(label, ln, line, trimmed)?;
             continue;
         }
@@ -314,13 +335,13 @@ pub(crate) fn validate_markdown_mathjax(label: &str, text: &str) -> Result<usize
             label,
             ln,
             line,
-            trimmed.starts_with('|'),
+            trimmed.starts_with('|') || table_lines.contains(&ln),
             &mut st.code_ticks,
             &mut st.code_line,
         )?;
         st.prev_blank = trimmed.is_empty();
     }
-    if st.in_code || st.in_math_fence {
+    if st.fence.is_some() {
         return Err(format!(
             "{label}:{}: unclosed fenced code block",
             st.fence_line
@@ -338,7 +359,7 @@ pub(crate) fn validate_markdown_mathjax(label: &str, text: &str) -> Result<usize
             st.code_line
         ));
     }
-    Ok(st.count)
+    Ok((st.count, tables))
 }
 
 fn scan_line_math(
@@ -440,8 +461,9 @@ pub(crate) fn check_repo_mathjax(root: &Path) -> Result<MathjaxSummary, String> 
             .display()
             .to_string();
         let text = fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", rel))?;
-        tables_checked += validate_markdown_tables(&rel, &text)?;
-        expressions_checked += validate_markdown_mathjax(&rel, &text)?;
+        let (exprs, tables) = validate_markdown_mathjax_with_tables(&rel, &text)?;
+        expressions_checked += exprs;
+        tables_checked += tables;
     }
     Ok(MathjaxSummary {
         files_checked: files.len(),

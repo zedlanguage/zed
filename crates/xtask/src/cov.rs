@@ -172,8 +172,12 @@ fn collect_src_prod_files(root: &Path, src_dir: PathBuf, files: &mut Vec<PathBuf
     let mut stack = vec![src_dir];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).context("failed to read crate src directory")? {
-            let path = entry?.path();
-            if path.is_dir() {
+            let entry = entry.context("failed to read crate src entry")?;
+            let ft = entry
+                .file_type()
+                .context("failed to stat crate src entry")?;
+            let path = entry.path();
+            if ft.is_dir() {
                 stack.push(path);
             } else if path.extension().is_some_and(|e| e == "rs") && !is_test_only_source(&path) {
                 let text =
@@ -274,7 +278,8 @@ pub(crate) fn enforce_coverage_report(
 pub(crate) fn find_llvm_tools_in(lib_dir: &Path) -> Result<CovTools> {
     let entries = std::fs::read_dir(lib_dir)
         .with_context(|| format!("failed to scan {}", lib_dir.display()))?;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.context("failed to read llvm-tools directory entry")?;
         let bin_dir = entry.path().join("bin");
         let profdata = bin_dir.join("llvm-profdata");
         let cov = bin_dir.join("llvm-cov");
@@ -397,7 +402,8 @@ pub(crate) fn run_cov_with(
 
     let mut merge_args = vec!["merge".to_owned(), "-sparse".to_owned()];
     let mut raw_count = 0usize;
-    for entry in std::fs::read_dir(&prof_dir)?.flatten() {
+    for entry in std::fs::read_dir(&prof_dir)? {
+        let entry = entry?;
         let p = entry.path();
         if p.extension().is_some_and(|e| e == "profraw") {
             merge_args.push(p.to_string_lossy().into_owned());

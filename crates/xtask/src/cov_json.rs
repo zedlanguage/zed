@@ -105,6 +105,8 @@ impl<'a> JsonParser<'a> {
                     b'\\' => out.push('\\'),
                     b'/' => out.push('/'),
                     b'n' => out.push('\n'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
                     b'u' => {
@@ -249,6 +251,10 @@ fn extract_metric(summary: &BTreeMap<String, JsonVal>, metric: &str) -> Result<M
 pub(crate) fn parse_llvm_cov_export(json: &str) -> Result<Vec<FileCoverage>> {
     let mut parser = JsonParser::new(json);
     let root = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        bail!("unexpected trailing JSON content at offset {}", parser.pos);
+    }
     let root_obj = expect_obj(&root, "root")?;
     let Some(JsonVal::Array(data_entries)) = root_obj.get("data") else {
         bail!("llvm-cov export missing `data` array");

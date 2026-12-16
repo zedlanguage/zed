@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::hygiene::skip_char_or_lifetime;
 use crate::hygiene_docs::is_banned_model_token;
 
 /// Scans all workspace crates' Rust source files and rejects banned prose terms
@@ -58,10 +59,14 @@ fn collect_crate_rs_files(crate_dir: &Path) -> Result<Vec<PathBuf>> {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             bail!("failed to read directory {}", dir.display());
         };
-        let mut entries: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        let mut entries = Vec::new();
+        for e in rd {
+            let e = e?;
+            entries.push((e.path(), e.file_type()?.is_dir()));
+        }
         entries.sort();
-        for path in entries {
-            if path.is_dir() {
+        for (path, is_dir) in entries {
+            if is_dir {
                 stack.push(path);
             } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
                 out.push(path);
@@ -129,13 +134,12 @@ impl ScanState<'_> {
                 self.comment_tokens.clear();
                 self.i = skip_char_or_lifetime(self.src, i);
             }
-            b'#' if self.bytes.get(i + 1) == Some(&b'[') => {
+            b'#' if let Some((b_idx, ws_nl)) = skip_hash_to_bracket(self.bytes, i + 1) => {
                 self.comment_tokens.clear();
-                let (end, added, attr_hit, is_test) = scan_attribute(self.src, i + 2, self.line);
-                (self.i, self.line) = (end, self.line + added);
-                if is_test {
-                    self.saw_test_attr = true;
-                }
+                let (end, added, attr_hit, is_test) =
+                    scan_attribute(self.src, b_idx + 1, self.line + ws_nl);
+                (self.i, self.line) = (end, self.line + ws_nl + added);
+                self.saw_test_attr |= is_test;
                 return attr_hit;
             }
             _ => return self.scan_code_char(),
@@ -217,11 +221,11 @@ fn read_next_ident(src: &str, mut i: usize, mut line: usize) -> Option<(&str, us
             _ => break,
         }
     }
-    let ch = src[i..].chars().next()?;
-    if !is_ident_start(ch) {
-        return None;
+    if bytes.get(i..i + 2) == Some(b"r#") {
+        i += 2;
     }
-    let end = scan_ident_end(src, i + ch.len_utf8());
+    let ch = src[i..].chars().next()?;
+    let end = is_ident_start(ch).then(|| scan_ident_end(src, i + ch.len_utf8()))?;
     Some((&src[i..end], line, end))
 }
 
@@ -461,27 +465,14 @@ fn scan_raw_string(src: &str, i: usize) -> (usize, usize, &str) {
     (j, lines, &src[start..j])
 }
 
-fn skip_char_or_lifetime(src: &str, i: usize) -> usize {
-    let bytes = src.as_bytes();
-    if bytes.get(i + 1) == Some(&b'\\') {
-        let mut j = i + 3;
-        while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
-            j += 1;
-        }
-        return (j + 1).min(bytes.len());
+fn skip_hash_to_bracket(bytes: &[u8], mut j: usize) -> Option<(usize, usize)> {
+    let mut nl = 0usize;
+    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        nl += usize::from(bytes[j] == b'\n');
+        j += 1;
     }
-    if let Some(ch) = src[i + 1..].chars().next() {
-        let after_ch = i + 1 + ch.len_utf8();
-        if ch != '\'' && ch != '\n' && bytes.get(after_ch) == Some(&b'\'') {
-            return after_ch + 1;
-        }
-        if is_ident_start(ch) {
-            return scan_ident_end(src, after_ch);
-        }
-    }
-    i + 1
+    (bytes.get(j) == Some(&b'[')).then_some((j, nl))
 }
-
 fn is_ident_start(ch: char) -> bool {
     ch.is_alphabetic() || ch == '_'
 }

@@ -950,6 +950,7 @@ dependencies = [
  "serde",
  "toml",
  "unicode-ident",
+ "zed-benchkit",
 ]
 
 [[package]]

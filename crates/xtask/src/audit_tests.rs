@@ -1,0 +1,204 @@
+//! Failing-first adversarial regression tests for `crates/xtask/` audit findings.
+
+use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::cov::discover_expected_prod_files;
+use crate::cov_json::parse_llvm_cov_export;
+use crate::hygiene::check_interior_mutability;
+use crate::hygiene_docs::check_docs_model_names;
+use crate::hygiene_prose::check_banned_prose;
+use crate::lean_gate::compute_lean_baseline;
+use crate::mathjax::{check_repo_mathjax, validate_markdown_mathjax};
+use crate::plan_dag::parse_sub_plan_dag;
+
+static AUDIT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn audit_tmp(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "zed_xtask_audit_{tag}_{}_{}",
+        std::process::id(),
+        AUDIT_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn bug1_mathjax_handles_tilde_fences_and_commonmark_fence_length_rules() {
+    // 1a: tilde code fence must ignore unclosed `$` inside code.
+    let tilde_code = "~~~rust\nlet cost = \"$unclosed\";\n~~~\n";
+    assert_eq!(
+        validate_markdown_mathjax("tilde.md", tilde_code).unwrap(),
+        0
+    );
+
+    // 1b: tilde `~~~math` fence must actually validate its TeX body (not skip it).
+    let bad_tilde_math = "~~~math\n\\begin{aligned}\nx + y\n~~~\n";
+    assert!(
+        validate_markdown_mathjax("tilde_math.md", bad_tilde_math)
+            .unwrap_err()
+            .contains("unclosed `\\begin{aligned}`")
+    );
+
+    // 1c: 4-backtick outer fence must NOT be closed by a 3-backtick inner line.
+    let nested_code = "````markdown\n```\n$unclosed\n```\n````\n";
+    assert_eq!(
+        validate_markdown_mathjax("nested.md", nested_code).unwrap(),
+        0
+    );
+
+    // 1d: closing fence with trailing info string must NOT close a math fence.
+    let bad_close = "```math\nx + y\n```not_a_close\n";
+    assert!(
+        validate_markdown_mathjax("bad_close.md", bad_close)
+            .unwrap_err()
+            .contains("unclosed fenced")
+    );
+}
+
+#[test]
+fn bug2_mathjax_handles_trailing_ws_display_and_outer_pipeless_table_math() {
+    // 2a: display math closing `$$   ` with trailing spaces closes cleanly.
+    let trailing_ws = "\n$$\nx + y = z\n$$   \n";
+    assert_eq!(
+        validate_markdown_mathjax("ws_disp.md", trailing_ws).unwrap(),
+        1
+    );
+
+    // 2b: outer-pipe-less GFM table row must still reject raw `|` inside inline math.
+    let pipeless_tbl = "Col A | Col B | Col C\n--- | --- | ---\n$O(|x|)$\n";
+    assert!(
+        validate_markdown_mathjax("pipeless.md", pipeless_tbl)
+            .unwrap_err()
+            .contains("splits GFM cell")
+    );
+    let pipeless_bt = "Col A | Col B | Col C\n--- | --- | ---\n$`O(|x|)`$\n";
+    assert!(
+        validate_markdown_mathjax("pipeless_bt.md", pipeless_bt)
+            .unwrap_err()
+            .contains("unescaped `|` inside inline code span")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bug3_directory_walkers_do_not_follow_cyclic_dir_symlinks() {
+    let dir = audit_tmp("symlink_loop");
+    fs::create_dir_all(dir.join("docs")).unwrap();
+    fs::write(dir.join("docs/ok.md"), "Clean $x + y = z$\n").unwrap();
+    std::os::unix::fs::symlink(&dir, dir.join("docs/loop")).unwrap();
+
+    // mathjax walker
+    let mj = check_repo_mathjax(&dir).unwrap();
+    assert_eq!(mj.files_checked, 1);
+
+    // hygiene_docs walker
+    check_docs_model_names(&dir).unwrap();
+
+    // hygiene & hygiene_prose & cov walkers
+    let crate_dir = dir.join("crates/demo");
+    fs::create_dir_all(crate_dir.join("src")).unwrap();
+    fs::write(crate_dir.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+    std::os::unix::fs::symlink(&crate_dir, crate_dir.join("src/loop")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/demo\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    let members = vec![("demo".to_owned(), crate_dir)];
+    check_interior_mutability(&members).unwrap();
+    check_banned_prose(&members).unwrap();
+    let expected = discover_expected_prod_files(&dir).unwrap();
+    assert_eq!(expected.len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bug4_lean_verifier_rejects_interpolated_string_and_multiline_guard_msgs() {
+    // 4a: Lean 4 `s!"... {sorry} ..."` evaluates `{sorry}` as code, NOT a literal string.
+    let interp_bypass = "\
+theorem ok : True := trivial
+def leak : String := s!\"prefix {sorry} suffix\"
+#print axioms ok
+";
+    let err = compute_lean_baseline(interp_bypass).unwrap_err();
+    assert!(
+        err.contains("sorry"),
+        "expected `sorry` inside s!\"...\" interpolation to be caught, got: {err}"
+    );
+
+    // 4b: Multiline `#guard_msgs` axiom list wrapping `[propext, sorryAx]` onto next line.
+    let multiline_guard = "\
+/--
+info: 'ok' depends on axioms:
+[propext, sorryAx]
+-/
+#guard_msgs in
+theorem ok : True := trivial
+#print axioms ok
+";
+    let err2 = compute_lean_baseline(multiline_guard).unwrap_err();
+    assert!(
+        err2.contains("sorryAx"),
+        "expected multiline `#guard_msgs` sorryAx to be caught, got: {err2}"
+    );
+
+    // 4c: Benign interpolated string without forbidden tokens still passes.
+    let benign_interp = "\
+def greet (n : Nat) : String := s!\"sorry literal { { n + 1 } }\"
+theorem ok : True := trivial
+#print axioms ok
+";
+    assert!(compute_lean_baseline(benign_interp).is_ok());
+
+    // 4d: `attribute\n[extern ...]` reports exact line of `extern`.
+    let attr_nl = "\
+theorem ok : True := trivial
+attribute
+[extern \"c_fn\"] def bad : Nat := 0
+";
+    let err3 = compute_lean_baseline(attr_nl).unwrap_err();
+    assert!(
+        err3.contains("line 3"),
+        "expected line 3 for newline-separated attribute [extern], got: {err3}"
+    );
+}
+
+#[test]
+fn bug6_plan_dag_split_unescaped_pipes_handles_escaped_backslash_before_pipe() {
+    let md = "\
+## Module sub-DAGs
+| Parent | Id | Title | Needs | Files |
+|---|---|---|---|---|
+| R0-01 | a | Done: trailing \\\\| none | `a.rs` |
+";
+    let subs = parse_sub_plan_dag(md).unwrap();
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].title, "Done: trailing \\\\");
+    assert!(subs[0].needs.is_empty());
+}
+
+#[test]
+fn bug7_cov_json_rejects_trailing_garbage_and_accepts_bf_escapes() {
+    // 7a: Trailing garbage after valid root JSON must fail closed.
+    let trailing = r#"{"data":[]} GARBAGE"#;
+    assert!(
+        parse_llvm_cov_export(trailing).is_err(),
+        "trailing garbage after root JSON object must be rejected"
+    );
+
+    // 7b: RFC 8259 `\b` and `\f` string escapes must parse cleanly.
+    let with_bf = r#"{"data":[{"files":[{"filename":"a\b\f.rs","summary":{"regions":{"count":1,"covered":1},"functions":{"count":1,"covered":1},"lines":{"count":1,"covered":1}}}]}]}"#;
+    let parsed = parse_llvm_cov_export(with_bf).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].filename, "a\u{0008}\u{000C}.rs");
+}
