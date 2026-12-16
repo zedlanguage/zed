@@ -81,14 +81,14 @@ dijkstra_dense(n: int[1..=16], adj: [int], src: int[0..=15]) -> [int] {
     };
     u = pick.best;
     if u >= 0 {
-      vis' = vis.set(u, true) else #outOfBounds -> vis;
+      vis' = vis.set(u, true) else #outOfBounds -> [];
       du = dist[u] else #outOfBounds -> inf;
       dist' = loop v {
         initial d = dist;
         while v < n;
         w = adj[u * n + v] else #outOfBounds -> -1;
         dv = d[v] else #outOfBounds -> inf;
-        d' = if w >= 0 && du + w < dv { d.set(v, du + w) else #outOfBounds -> d } else { d };
+        d' = if w >= 0 && du + w < dv { d.set(v, du + w) else #outOfBounds -> [] } else { d };
         d'
       };
     };
@@ -128,7 +128,7 @@ wavefront_grid_paths(rows: int[1..=12], cols: int[1..=12]) -> int {
       cur' = if c == 0 { cur } else {
         up = cur[c] else #outOfBounds -> 0;
         left = cur[c - 1] else #outOfBounds -> 0;
-        cur.set(c, up + left) else #outOfBounds -> cur
+        cur.set(c, up + left) else #outOfBounds -> []
       };
       cur'
     };

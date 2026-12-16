@@ -215,23 +215,49 @@ local ea_is_0f_invalid(
   op2: int[0..=255],
 ) -> bool = op2 is int[4, 10, 12, 14..=15, 36..=39, 54..=55, 57, 59..=63, 166..=167];
 
+/// Named x86-64 `0x0F` escape opcode and decode-kind constants for [ea_decode_0f].
+local EA_0F_PREFIX = 0x0F00;
+
+local EA_OP_UD2 = 0x0B;
+
+local EA_OP_0F38 = 0x38;
+
+local EA_OP_0F3A = 0x3A;
+
+local EA_KIND_NORM = 0;
+
+local EA_KIND_TERM = 2;
+
+local EA_KIND_BRANCH = 3;
+
+local EA_KIND_FORBIDDEN = 6;
+
+local EA_KIND_ERR = 7;
+
 /// Decodes two-byte `0x0F` escape opcode at [pos] in [code], returning `(next, kind, branch_rel, bad_op)`.
 local ea_decode_0f(code: Bytes, pos: int) -> (int, int, int, int) = if pos >= code.len {
-  (-1, 7, 0, 0)
+  (-1, EA_KIND_ERR, 0, 0)
 } else {
   op2 = ea_gb(code, pos);
-  if ea_is_0f_forbidden(op2) { (pos + 1, 6, 0, 3840 + op2) } else if ea_is_0f_invalid(op2) {
-    (-1, 7, 0, 0)
-  } else if op2 == 11 { (pos + 1, 2, 0, 0) } else if op2 is int[128..=143] {
-    if pos + 5 > code.len then (-1, 7, 0, 0) else (pos + 5, 3, ea_i32(code, pos + 1), 0)
-  } else if op2 == 56 {
-    ml = ea_modrm_len(code, pos + 2);
-    if pos + 2 >= code.len || ml < 0 then (-1, 7, 0, 0) else (pos + 2 + ml, 0, 0, 0)
-  } else if op2 == 58 {
-    ml = ea_modrm_len(code, pos + 2);
-    if pos + 2 >= code.len || ml < 0 || pos + 3 + ml > code.len then (-1, 7, 0, 0) else (
-      pos + 3 + ml,
+  if ea_is_0f_forbidden(op2) { (pos + 1, EA_KIND_FORBIDDEN, 0, EA_0F_PREFIX + op2) } else if ea_is_0f_invalid(
+    op2,
+  ) { (-1, EA_KIND_ERR, 0, 0) } else if op2 == EA_OP_UD2 {
+    (pos + 1, EA_KIND_TERM, 0, 0)
+  } else if op2 is int[128..=143] {
+    if pos + 5 > code.len then (-1, EA_KIND_ERR, 0, 0) else (
+      pos + 5,
+      EA_KIND_BRANCH,
+      ea_i32(code, pos + 1),
       0,
+    )
+  } else if op2 == EA_OP_0F38 {
+    ml = ea_modrm_len(code, pos + 2);
+    if pos + 2 >= code.len || ml < 0 then (-1, EA_KIND_ERR, 0, 0) else (pos + 2 + ml, EA_KIND_NORM, 0, 0)
+  } else if op2 == EA_OP_0F3A {
+    ml = ea_modrm_len(code, pos + 2);
+    if pos + 2 >= code.len || ml < 0 || pos + 3 + ml > code.len then (-1, EA_KIND_ERR, 0, 0) else (
+      pos + 3 + ml,
+      EA_KIND_NORM,
       0,
       0,
     )

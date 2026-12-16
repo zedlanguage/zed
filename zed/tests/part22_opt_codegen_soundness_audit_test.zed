@@ -42,7 +42,7 @@ cow_handler_alias(xs: [int]) -> int {
     initial .saved: [int] = [];
     while i < 4;
     (na, ns) = if i == 1 { #outOfBounds } else {
-      a2 = a.set(0, 100 + i) else #outOfBounds -> a;
+      a2 = a.set(0, 100 + i) else #outOfBounds -> [];
       (a2, saved)
     }
       else #outOfBounds -> (a, a);

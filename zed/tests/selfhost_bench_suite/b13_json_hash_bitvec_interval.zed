@@ -60,7 +60,7 @@ bench_alloc_word_freq_hash_perceus(n: int) -> int {
     initial .arr = init_buckets;
     while k < 64;
     cur = arr[k] else #outOfBounds -> 0;
-    arr' = arr.set(k, cur) else #outOfBounds -> arr;
+    arr' = arr.set(k, cur) else #outOfBounds -> [];
   }.arr;
   loop k {
     initial .total = 0;

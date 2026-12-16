@@ -222,11 +222,11 @@ local slab_dec_rc(slab: SlabState, raw: int) -> SlabState = if is_sentinel(raw) 
       idx = item div 8 - 1;
       slot = cur.slots[idx] else #outOfBounds -> SlabNode(rc: 0, left: 0, right: 0);
       if slot.rc <= 0 { (cur, rest) } else if slot.rc > 1 {
-        s1 = cur.slots.set(idx, slot with { rc = slot.rc - 1 }) else #outOfBounds -> cur.slots;
+        s1 = cur.slots.set(idx, slot with { rc = slot.rc - 1 }) else #outOfBounds -> [];
         (cur with { slots = s1 }, rest)
       } else {
         dead = SlabNode(rc: 0, left: 0, right: 0);
-        s1 = cur.slots.set(idx, dead) else #outOfBounds -> cur.slots;
+        s1 = cur.slots.set(idx, dead) else #outOfBounds -> [];
         n_slab = cur with {
           slots = s1,
           free_list = cur.free_list.push(idx),

@@ -107,7 +107,7 @@ local mutate_vec_inplace(xs: [int]) -> [int] = loop i {
   initial .arr = xs;
   while i < arr.len;
   v = arr[i] else #outOfBounds -> 0;
-  arr' = arr.set(i, v * 2 + 1) else #outOfBounds -> arr;
+  arr' = arr.set(i, v * 2 + 1) else #outOfBounds -> [];
 }.arr;
 
 /// 2. `FlatVec` / `[int]` / `[f64]` `.push`/`.set`, record-field flat loads, & aliased COW control.

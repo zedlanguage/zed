@@ -34,13 +34,17 @@ mutate_vec_branch(xs: [int], steps: int, bias: int) -> [int] = loop k {
   while k < steps;
   slot = k mod 6;
   old = cur[slot] else #outOfBounds -> 0;
-  cur' = cur.set(slot, old + bias + k) else #outOfBounds -> cur;
+  cur' = if slot >= 0 && slot < cur.len { cur.set(slot, old + bias + k) else #outOfBounds -> [] } else {
+    cur
+  };
 }.cur;
 
 /// Updates a `LedgerNode` functionally without mutating any shared parent snapshot.
 apply_ledger_tx(node: LedgerNode, slot: int, delta: int, tag: Utf8String) -> LedgerNode {
   old_b = node.balances[slot] else #outOfBounds -> 0;
-  next_b = node.balances.set(slot, old_b + delta) else #outOfBounds -> node.balances;
+  next_b = if slot >= 0 && slot < node.balances.len {
+    node.balances.set(slot, old_b + delta) else #outOfBounds -> []
+  } else { node.balances };
   next_idx = node.index.set(tag, old_b + delta);
   node with { balances = next_b, index = next_idx }
 }

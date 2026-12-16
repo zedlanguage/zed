@@ -27,13 +27,13 @@ update_unique_chain(xs: [int], steps: int, delta: int) -> [int] = loop k {
   while k < steps;
   slot = k mod 4;
   old = cur[slot] else #outOfBounds -> 0;
-  cur' = cur.set(slot, old + delta + k) else #outOfBounds -> cur;
+  cur' = cur.set(slot, old + delta + k) else #outOfBounds -> [];
 }.cur;
 
 /// Updates a [StateBox] functionally without mutating any aliased parent snapshot.
 update_state_box(b: StateBox, slot: int, delta: int, key: Utf8String) -> StateBox {
   old = b.vals[slot] else #outOfBounds -> 0;
-  nv = b.vals.set(slot, old + delta) else #outOfBounds -> b.vals;
+  nv = b.vals.set(slot, old + delta) else #outOfBounds -> [];
   nm = b.meta.set(key, old + delta);
   b with { vals = nv, meta = nm }
 }

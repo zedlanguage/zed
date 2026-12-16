@@ -62,7 +62,7 @@ local scan_tok(pos: int, limit: int, h: int, acc: int, tbl: [int]) -> int = if p
 local probe_tbl(pos: int, limit: int, slot: int, h: int, acc: int, tbl: [int]) -> int {
   cur = tbl[slot] else #outOfBounds -> 0;
   if cur == 0 || cur == h {
-    nt = tbl.set(slot, h) else #outOfBounds -> tbl;
+    nt = tbl.set(slot, h) else #outOfBounds -> [];
     scan_tok(pos, limit, 0, acc + slot + cur mod 13, nt)
   } else { probe_tbl(pos, limit, (slot + 1) mod 8, h, acc + 1, tbl) }
 }

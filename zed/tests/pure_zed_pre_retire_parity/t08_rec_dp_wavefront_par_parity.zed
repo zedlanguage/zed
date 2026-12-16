@@ -32,7 +32,7 @@ local grid_paths_dp(r: int, c: int) -> int {
       initial .cur = row;
       while j <= c;
       val = if j == 0 { 1 } else { (cur[j] else #outOfBounds -> 0) + (cur[j - 1] else #outOfBounds -> 0) };
-      cur' = cur.set(j, val) else #outOfBounds -> cur;
+      cur' = cur.set(j, val) else #outOfBounds -> [];
     }.cur;
   }.row;
   final_row[c] else #outOfBounds -> 0
@@ -100,7 +100,7 @@ local wavefront_seq(rows: int, cols: int) -> [int] {
       left = if c == 0 then 0 else (g[r * cols + c - 1] else #outOfBounds -> 0);
       w = (r * 3 + c * 5 + 1) mod 7;
       val = (if up > left then up else left) + w;
-      g' = g.set(r * cols + c, val) else #outOfBounds -> g;
+      g' = g.set(r * cols + c, val) else #outOfBounds -> [];
     }.g;
   }.grid
 }
@@ -123,7 +123,7 @@ local wavefront_antidiag(rows: int, cols: int) -> [int] {
       left = if c == 0 then 0 else (g[r * cols + c - 1] else #outOfBounds -> 0);
       w = (r * 3 + c * 5 + 1) mod 7;
       val = (if up > left then up else left) + w;
-      g' = g.set(r * cols + c, val) else #outOfBounds -> g;
+      g' = g.set(r * cols + c, val) else #outOfBounds -> [];
     }.g;
   }.grid
 }

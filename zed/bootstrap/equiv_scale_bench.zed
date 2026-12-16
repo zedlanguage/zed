@@ -469,11 +469,12 @@ esb_self_check() -> (bool, int, int, int, int) {
   p = (c: int, r: int, s: int) -> esb_pt(c, r, s, 70, 1, 2, 3, 4);
   pts = [p(1, 1600, 1600), p(2, 850, 860), p(4, 460, 470), p(8, 270, 280), p(16, 200, 200)];
   sc = esb_analyze_core_scaling(pts);
-  sp = (i: int, x: CoreScalePoint) -> esb_analyze_core_scaling(pts.set(i, x) else #outOfBounds -> pts);
+  sp = (i: int, x: CoreScalePoint) -> esb_analyze_core_scaling(pts.set(i, x) else #outOfBounds -> []);
   bd = sp(4, esb_pt(16, 200, 200, 70, 1, 2, 3, 5));
   tbl = esb_build_equiv_table(8);
   s3 = tbl.self_d3;
-  t_bad = tbl with { self_d3 = s3.set(3, esb_g(s3, 3) + 1) else #outOfBounds -> s3 };
+  s3_bad = if s3.len > 3 { s3.set(3, esb_g(s3, 3) + 1) else #outOfBounds -> [] } else { s3 };
+  t_bad = tbl with { self_d3 = s3_bad };
   m = 9223372036854775807;
   k1 = !e_d3.ok && e_d3.error_code == 4 && e_d3.first_divergence_id == 1 && !e_dd.ok && e_dd.error_code == 4;
   k2 = e_dd.first_divergence_id == 0 && !e_ng.ok && e_ng.has_divergence && e_ng.error_code == 1;

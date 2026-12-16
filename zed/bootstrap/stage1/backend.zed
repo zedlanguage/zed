@@ -66,7 +66,9 @@ local mm(m: Map(int, int), k: int) -> int = m[k] else #notFound -> -1;
 local mv(m: Map(int, int), k: int) -> int = m[k] else #notFound -> 0;
 
 /// Safe ZIR node array update returning [a] unchanged on `#outOfBounds`.
-local set_node(a: [S1ZirNode], i: int, v: S1ZirNode) -> [S1ZirNode] = a.set(i, v) else #outOfBounds -> a;
+local set_node(a: [S1ZirNode], i: int, v: S1ZirNode) -> [S1ZirNode] = if i >= 0 && i < a.len {
+  a.set(i, v) else #outOfBounds -> []
+} else { a };
 
 /// Returns a sentinel invalid [S1ZirNode] fallback.
 local s1_zero_node() -> S1ZirNode = S1ZirNode(func_id: -1, op: 0, ty: 0, imm: 0, in0: -1, in1: -1, in2: -1);

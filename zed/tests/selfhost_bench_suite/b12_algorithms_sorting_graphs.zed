@@ -10,7 +10,7 @@ local sieve_mark(flags: [int], p: int, limit: int) -> [int] = loop {
   initial .arr = flags;
   initial .m = p * p;
   while m <= limit;
-  arr' = arr.set(m, 0) else #outOfBounds -> arr;
+  arr' = arr.set(m, 0) else #outOfBounds -> [];
   m' = m + p;
 }.arr;
 
@@ -111,19 +111,19 @@ bench_alloc_graph_dijkstra(n: int) -> int {
   nv = if n < 2 then 2 else n;
   inf = 1000000000;
   init_d = for i in 0..<nv { if i == 0 then 0 else inf };
-  dist = loop u {
+  dist: [int] = loop u {
     initial .d = init_d;
     while u < nv;
     du = d[u] else #outOfBounds -> inf;
     w1 = u mod 7 + 1;
     w2 = u * 3 mod 11 + 2;
-    d1 = if u + 1 < nv {
+    d1: [int] = if u + 1 < nv {
       cur1 = d[u + 1] else #outOfBounds -> inf;
-      if du + w1 < cur1 then (d.set(u + 1, du + w1) else #outOfBounds -> d) else d
+      if du + w1 < cur1 then (d.set(u + 1, du + w1) else #outOfBounds -> []) else d
     } else { d };
     d' = if u + 2 < nv {
       cur2 = d1[u + 2] else #outOfBounds -> inf;
-      if du + w2 < cur2 then (d1.set(u + 2, du + w2) else #outOfBounds -> d1) else d1
+      if du + w2 < cur2 then (d1.set(u + 2, du + w2) else #outOfBounds -> []) else d1
     } else { d1 };
   }.d;
   dist[nv - 1] else #outOfBounds -> -1

@@ -23,7 +23,7 @@ struct Packet { tag: Utf8String, vals: [int], meta: (int, Utf8String) }
 /// Updated vector after [n] steps.
 loop_vec(n: int, xs: [int]) -> [int] = if n <= 0 { xs } else {
   idx = n mod 8;
-  xs2 = xs.set(idx, n * 10) else #outOfBounds -> xs;
+  xs2 = if idx >= 0 && idx < xs.len { xs.set(idx, n * 10) else #outOfBounds -> [] } else { xs };
   loop_vec(n - 1, xs2)
 };
 
@@ -141,7 +141,7 @@ test_unique_push_and_inplace_set_chain() -> bool {
     initial .v = xs;
     while i < 128;
     cur = v[i] else #outOfBounds -> 0;
-    v' = v.set(i, cur * 2 + 1) else #outOfBounds -> v;
+    v' = v.set(i, cur * 2 + 1) else #outOfBounds -> [];
   }.v;
   total = ys.foldl(0, (a, b) -> a + b);
   ys.len == 128 && total == 128 * 128

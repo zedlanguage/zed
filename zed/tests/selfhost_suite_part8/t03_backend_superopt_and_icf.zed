@@ -211,7 +211,7 @@ local run_safe_icf(atoms: [TextAtom]) -> [int] {
           };
           found'
         };
-        nc' = nc.set(i, match_id) else #outOfBounds -> nc;
+        nc' = nc.set(i, match_id) else #outOfBounds -> [];
       };
       nc'
     };

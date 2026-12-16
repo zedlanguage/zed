@@ -31,11 +31,11 @@ local outer_recover(code: int) -> int = inner_step(code) else #notFound -> -1, #
 /// Verifies Perceus RC uniqueness (`rc == 1` in-place chain) and COW snapshot preservation when aliased.
 test_perceus_rc_uniqueness_and_cow() -> bool {
   // Unique chain (rc == 1 at every step)
-  u = loop i {
+  u: [int] = loop i {
     initial .arr = [10, 20, 30, 40];
     while i < 4;
     cur = arr[i] else #outOfBounds -> 0;
-    arr' = arr.set(i, cur + 5) else #outOfBounds -> arr;
+    arr' = arr.set(i, cur + 5) else #outOfBounds -> [];
   }.arr;
 
   // Aliased COW preservation: `snap` must stay untouched while `mut_v` diverges.

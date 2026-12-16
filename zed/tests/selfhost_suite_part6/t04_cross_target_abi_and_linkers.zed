@@ -162,7 +162,7 @@ local exec_moves(regs: [int], moves: [(int, int)]) -> [int] = loop i {
   while i < moves.len;
   (dst, src) = moves[i] else #outOfBounds -> (0, 0);
   v = r[src] else #outOfBounds -> 0;
-  r' = r.set(dst, v) else #outOfBounds -> r;
+  r' = r.set(dst, v) else #outOfBounds -> [];
   r'
 };
 

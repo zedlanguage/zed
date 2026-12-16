@@ -22,7 +22,9 @@ local gm(a: [int], i: int) -> int = a[i] else #outOfBounds -> -1;
 local gb(s: Bytes, i: int) -> int[0..=255] = s[i] else #outOfBounds -> 0;
 
 /// Safe integer array update returning [a] unchanged on `#outOfBounds`.
-local si(a: [int], i: int, v: int) -> [int] = a.set(i, v) else #outOfBounds -> a;
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len {
+  a.set(i, v) else #outOfBounds -> []
+} else { a };
 
 /// Maps single-byte punctuation/operator [b] to token kind (`0` if unrecognized).
 local s1_op1(b: int[0..=255]) -> int[0..=28] = match b {

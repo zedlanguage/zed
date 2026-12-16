@@ -32,7 +32,7 @@ bfs_distances(n: int[1..=16], edges: [(int, int)], src: int[0..=15]) -> [int] {
       while i < edges.len;
       (eu, ev) = edges[i] else #outOfBounds -> (-1, -1);
       add = eu == u && ev >= 0 && ev < n && (d[ev] else #outOfBounds -> 0) == -1;
-      d' = if add then (d.set(ev, du + 1) else #outOfBounds -> d) else d;
+      d' = if add then (d.set(ev, du + 1) else #outOfBounds -> []) else d;
       q' = if add then q.push(ev) else q;
     };
     dist' = step.d;
@@ -110,7 +110,7 @@ uf_find(parent: [int], x: int) -> int = loop {
 uf_union(parent: [int], a: int, b: int) -> [int] {
   ra = uf_find(parent, a);
   rb = uf_find(parent, b);
-  if ra == rb then parent else (parent.set(rb, ra) else #outOfBounds -> parent)
+  if ra == rb then parent else (parent.set(rb, ra) else #outOfBounds -> [])
 }
 
 /// Adds [delta] to 1-indexed position [idx] in a Fenwick tree (BIT) [bit].
@@ -127,7 +127,7 @@ bit_add(bit: [int], idx: int[1..], delta: int) -> [int] = loop {
   initial .i = idx;
   while i < t.len;
   cur = t[i] else #outOfBounds -> 0;
-  t' = t.set(i, cur + delta) else #outOfBounds -> t;
+  t' = t.set(i, cur + delta) else #outOfBounds -> [];
   i' = i + bitAnd(i, -i);
 }.t;
 
@@ -163,8 +163,8 @@ heap_push(heap: [int], val: int) -> [int] = loop {
   vi = h[i] else #outOfBounds -> 0;
   vp = h[p] else #outOfBounds -> 0;
   swap = vi < vp;
-  h1 = h.set(i, vp) else #outOfBounds -> h;
-  h2 = h1.set(p, vi) else #outOfBounds -> h1;
+  h1: [int] = h.set(i, vp) else #outOfBounds -> [];
+  h2 = h1.set(p, vi) else #outOfBounds -> [];
   h' = if swap then h2 else h;
   i' = if swap then p else 0;
 }.h;
@@ -198,8 +198,8 @@ heap_pop(heap: [int]) -> (int, [int]) | #empty {
       vbl = h[best_l] else #outOfBounds -> vi;
       best = if r < h.len && vr < vbl then r else best_l;
       vb = h[best] else #outOfBounds -> vi;
-      h1 = h.set(i, vb) else #outOfBounds -> h;
-      h2 = h1.set(best, vi) else #outOfBounds -> h1;
+      h1: [int] = h.set(i, vb) else #outOfBounds -> [];
+      h2 = h1.set(best, vi) else #outOfBounds -> [];
       h' = if best != i then h2 else h;
       i' = best;
       done' = best == i;

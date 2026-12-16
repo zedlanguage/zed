@@ -126,7 +126,7 @@ wavefront_diagonal(rows: int[1..=32], cols: int[1..=32]) -> [int] {
         w = (r * 7 + c * 13 + 1) mod 17;
         up = if r == 0 then 0 else (cur[(r - 1) * cols + c] else #outOfBounds -> 0);
         left = if c == 0 then 0 else (cur[r * cols + (c - 1)] else #outOfBounds -> 0);
-        cur' = cur.set(r * cols + c, up + left + w) else #outOfBounds -> cur;
+        cur' = cur.set(r * cols + c, up + left + w) else #outOfBounds -> [];
       };
     }.cur;
     g' = diag;

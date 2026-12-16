@@ -143,8 +143,8 @@ word_freq_total(n: int[0..=1000], vocab: int[1..=32]) -> int {
       found' = if k == -1 || k == tok then idx else -1;
     }.found;
     cur = vs[slot] else #outOfBounds -> 0;
-    ks' = ks.set(slot, tok) else #outOfBounds -> ks;
-    vs' = vs.set(slot, cur + 1) else #outOfBounds -> vs;
+    ks' = ks.set(slot, tok) else #outOfBounds -> [];
+    vs' = vs.set(slot, cur + 1) else #outOfBounds -> [];
   };
   sum_list(final_state.vs)
 } test { (0, 8) -> 0, (100, 16) -> 100, (500, 29) -> 500 }

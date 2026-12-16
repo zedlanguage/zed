@@ -75,7 +75,7 @@ local alias_increment_all(xs: [int]) -> [int] = loop i {
   initial .ys: [int] = xs;
   while i < ys.len;
   v = ys[i] else #outOfBounds -> 0;
-  ys' = ys.set(i, v + 1) else #outOfBounds -> ys;
+  ys' = ys.set(i, v + 1) else #outOfBounds -> [];
 }.ys;
 
 /// Inserts keys `0..<n` into a map with value `k * k`, then reads every key back.

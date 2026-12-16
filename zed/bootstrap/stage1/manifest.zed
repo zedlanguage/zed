@@ -6,8 +6,6 @@
 //!    ([s1_audit_runtime_symbols])
 //! 5. Pure `O(1)` zero-allocation [Stage1DigestTable] slot lookup ([s1_o1_lookup_unit_digest])
 
-// --- 1. Official Single-Chunk & Multi-Chunk Merkle-Tree BLAKE3-256 ---
-
 /// Auto-total map of BLAKE3-256 bitmasks, shifts, block/chunk sizes, and domain flags.
 local B3_C = {
   #u32Mask -> 4294967295,
@@ -28,12 +26,13 @@ local B3_C = {
 local mg(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
 
 /// Safe integer array update returning [a] unchanged on `#outOfBounds`.
-local ms(a: [int], i: int, v: int) -> [int] = a.set(i, v) else #outOfBounds -> a;
+local ms(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len {
+  a.set(i, v) else #outOfBounds -> []
+} else { a };
 
 /// Safe byte lookup returning `0` on `#outOfBounds`.
 local mb(s: Bytes, i: int) -> int[0..=255] = s[i] else #outOfBounds -> 0;
 
-/// Returns the eight canonical BLAKE3-256 initialization vector words.
 local s1_b3_iv() -> [int] = [
   1779033703,
   3144134277,
@@ -206,8 +205,6 @@ s1_is_valid_hex64(s: Bytes) -> bool = if s.len != 64 then false else loop i {
   ok' = ok && mb(s, i) is int[48..=57, 97..=102];
 }.ok;
 
-// --- 2. Sealed 25-Unit Compiler + 14-Unit `libzed` Bootstrap Catalog & `O(V + E)` Validator ---
-
 /// Returns the sealed compiler unit count (`25`) in the Stage-1 bootstrap DAG.
 s1_compiler_unit_count() -> int = 25;
 
@@ -294,8 +291,11 @@ local s1_build_unit_adj(num_units: int, layers: [int], edges: [(int, int)]) -> (
       dup = in_rng && key in seen;
       l_ok = in_rng && mg(layers, dep) <= mg(layers, imp);
       valid = in_rng && !dup && l_ok;
-      cur_r = if valid then (rev_adj[dep] else #outOfBounds -> empty_l) else empty_l;
-      rev_adj' = if valid then (rev_adj.set(dep, cur_r.push(imp)) else #outOfBounds -> rev_adj) else rev_adj;
+      rev_adj' = if valid {
+        cur_r = rev_adj[dep] else #outOfBounds -> empty_l;
+        ra0: [[int]] = rev_adj.set(dep, empty_l) else #outOfBounds -> [];
+        ra0.set(dep, cur_r.push(imp)) else #outOfBounds -> []
+      } else { rev_adj };
       indeg' = if valid then ms(indeg, imp, mg(indeg, imp) + 1) else indeg;
       seen' = if valid then seen.set(key, true) else seen;
       ok' = ok && valid;
@@ -340,8 +340,6 @@ s1_validate_unit_graph(num_units: int, layers: [int], edges: [(int, int)]) -> S1
     if kahn.topo.len == num_units then #s1GraphOk(kahn.topo) else #s1GraphInvalid(num_units - kahn.topo.len)
   }
 };
-
-// --- 3. Deterministic Source-File BLAKE3 Manifest Hashing & Tamper Detection ---
 
 /// Per-unit expected vs actual source digest record verified by [s1_compute_source_manifest].
 struct S1UnitDigest { unit_id: int, layer: int, loc: int, expected_hex: Bytes, actual_hex: Bytes }
@@ -400,8 +398,6 @@ s1_compute_source_manifest(units: [S1UnitDigest], libzed_hex: Bytes) -> S1Manife
     s1_b3_words_to_hex_bytes(s1_b3_hash_bytes(scan.buf)),
   )
 };
-
-// --- 4. Case-Insensitive 16-Pattern `COMPILER_SYMBOL_DENYLIST` Runtime Archive Scanner ---
 
 /// Case-insensitive substring probe matching slice `[n_lo, n_lo + n_len)` of [blob] inside [hay].
 local s1_contains_ci_span(hay: Bytes, blob: Bytes, n_lo: int, n_len: int) -> bool = if n_len <= 0
@@ -472,8 +468,6 @@ s1_audit_runtime_symbols(syms: [Bytes]) -> int {
     leaks' = leaks + (if hit.bad then 1 else 0);
   }.leaks
 }
-
-// --- 5. Pure `O(1)` Zero-Allocation SoA Artifact Digest & Unit-Slot Lookup ---
 
 /// Structure-of-Arrays unit metadata and digest table enabling `O(1)` zero-allocation lookups.
 struct Stage1DigestTable { unit_count: int, meta: [int], digest: [int] }
