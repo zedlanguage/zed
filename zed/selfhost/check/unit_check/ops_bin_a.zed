@@ -323,7 +323,6 @@ check_log_binary(
     #minMax -> check_log_op(#minMax, lu, opt_unit_some(ru)),
     #mul -> check_log_mul(lhs, rhs, lu, ru),
     #div -> check_log_div(rhs, lu, ru),
-    #intDiv -> check_log_div(rhs, lu, ru),
     #pow -> check_log_pow(lhs, lu, ru),
     _ -> check_log_op(#pow, if unit_is_log(lu) then lu else ru, opt_unit_none()),
   };

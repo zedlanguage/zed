@@ -112,7 +112,10 @@ pub fn check_arg_rescale(
         ))
     })?;
 
-    let scaled_bounds = rescale_int_bounds(arg.int_bounds.as_ref(), &plan.conversion.transform);
+    let scaled_bounds = match &plan.folded_const {
+        Some(zed_domains::ConstNumericVal::Int(n)) => Some((n.clone(), n.clone())),
+        _ => rescale_int_bounds(arg.int_bounds.as_ref(), &plan.conversion.transform),
+    };
     let mut result = QuantityType {
         numeric: target_numeric,
         unit: Some(GradedUnit::strict(dst_graded.unit.clone())),

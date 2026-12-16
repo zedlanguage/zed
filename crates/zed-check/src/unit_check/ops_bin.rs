@@ -233,7 +233,7 @@ fn check_log_binary(
         BinaryUnitOp::Sub => check_log_op(&LogUnitOp::Sub, lu, Some(ru)),
         BinaryUnitOp::MinMax => check_log_op(&LogUnitOp::MinMax, lu, Some(ru)),
         BinaryUnitOp::Mul => check_log_mul(lhs, rhs, lu, ru),
-        BinaryUnitOp::Div | BinaryUnitOp::IntDiv => check_log_div(rhs, lu, ru),
+        BinaryUnitOp::Div => check_log_div(rhs, lu, ru),
         BinaryUnitOp::Pow => check_log_pow(lhs, lu, ru),
         _ => check_log_op(&LogUnitOp::Pow, if lu.is_log() { lu } else { ru }, None),
     }

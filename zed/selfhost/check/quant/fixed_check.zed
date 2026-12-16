@@ -102,31 +102,35 @@ float_domain_to_fixed_bounds(fd: FloatDomain) -> (Rat, Rat) | #none {
 ///
 /// ## Returns
 /// Minimum `m` or `#none` when negative on unsigned or exceeding `128` total bits.
-derive_required_int_bits(lo: Rat, hi: Rat, frac_bits: int, signed: bool) -> int | #none = if crat_lt(hi, lo)
-  || !signed && rat_is_negative(lo) { #none } else {
-  scale = rat_from_int(pow2(frac_bits));
-  ql = rat_floor(rat_mul(lo, scale));
-  qh = rat_ceil(rat_mul(hi, scale));
+derive_required_int_bits(lo: Rat, hi: Rat, frac_bits: int, signed: bool) -> int | #none {
   max_bits = max_fixed_total_bits();
-  start = if signed then 1 else 0;
-  loop {
-    initial m = start;
-    initial .found: int | #none = #none;
-    while m <= max_bits && found is #none;
-    tot = m + frac_bits;
-    if tot > 0 && tot <= max_bits {
-      match fixed_spec_new(m, frac_bits, signed) {
-        #ok(spec) -> if fixed_spec_contains_raw(spec, ql) && fixed_spec_contains_raw(spec, qh) {
-          found' = m;
-        },
-        #err(_) -> {
-          found' = #none;
-        },
+  if crat_lt(hi, lo)
+    || !signed && rat_is_negative(lo)
+    || frac_bits > max_bits
+    || signed && frac_bits == max_bits { #none } else {
+    scale = rat_from_int(pow2(frac_bits));
+    ql = rat_floor(rat_mul(lo, scale));
+    qh = rat_ceil(rat_mul(hi, scale));
+    start = if signed then 1 else 0;
+    loop {
+      initial m = start;
+      initial .found: int | #none = #none;
+      while m <= max_bits && found is #none;
+      tot = m + frac_bits;
+      if tot > 0 && tot <= max_bits {
+        match fixed_spec_new(m, frac_bits, signed) {
+          #ok(spec) -> if fixed_spec_contains_raw(spec, ql) && fixed_spec_contains_raw(spec, qh) {
+            found' = m;
+          },
+          #err(_) -> {
+            found' = #none;
+          },
+        };
       };
-    };
-    m' = m + 1;
-  }.found
-};
+      m' = m + 1;
+    }.found
+  }
+}
 
 /// Computes total bits `m + frac` needed for interval `[lo, hi]`, saturating to `max_fixed_total_bits() + 1`.
 ///

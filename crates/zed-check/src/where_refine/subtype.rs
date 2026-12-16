@@ -15,12 +15,13 @@ use zed_types::{TypeArena, TypeId, TypeRefusal, format_type, is_disjoint, is_emp
 use crate::env::TypeEnv;
 use crate::infer::CheckInputs;
 
+use super::container::eval_static_card;
 use super::contract::eval_const_where_clause;
 use super::normalize::RefinedType;
 use super::normalize_cmp::extra_implies_scalar;
 use super::normalize_float::eval_static_rat;
 use super::opaque::{ImplicationStore, record_lit_field_proves};
-use super::predicate::{eval_static_card, eval_static_len};
+use super::predicate::eval_static_len;
 use super::{E_WHERE_REFINEMENT_UNPROVED, ExtraRefinement};
 
 /// Actionable repair strategy offered whenever a refined subtype check cannot
@@ -380,7 +381,7 @@ pub(super) fn check_extra_refinement_src(
             .and_then(|a| a.card_domain.as_ref())
             .is_some_and(|d| d.is_subset_of(exp_card))
             || val_expr
-                .and_then(|e| eval_static_card(inputs.ast, e))
+                .and_then(|e| eval_static_card(inputs, e))
                 .is_some_and(|n| exp_card.contains(&Int::from(n)));
         if !proved {
             push_unproved_extra(

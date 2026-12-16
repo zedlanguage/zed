@@ -444,7 +444,7 @@ pub(super) fn extra_proved_by_expr_quiet(
     let card_stat = expected
         .card_domain
         .as_ref()
-        .and_then(|_| super::predicate::eval_static_card(inputs.ast, val_expr).map(Int::from));
+        .and_then(|_| super::container::eval_static_card(inputs, val_expr).map(Int::from));
     let lit_rat = (expected.num_domain.is_some() || expected.den_domain.is_some())
         .then(|| super::normalize_float::eval_static_rat(inputs, val_expr))
         .flatten();

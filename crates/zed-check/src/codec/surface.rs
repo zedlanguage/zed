@@ -52,7 +52,7 @@ fn constructor(
     sym: zed_intern::SymId,
     span: Span,
 ) -> Option<CodecSpec> {
-    use CodecClass::{CanonicalCodec as Canon, Codec as Lossless};
+    use CodecClass::{CanonicalCodec as Canon, Codec as Lossless, LossyCodec as Lossy};
     let a = &mut env.arena;
     let (b, i, f, s) = (a.bytes_ty, a.int_ty, a.f64_ty, a.str_ty);
     let (wire, val, class) = match name {
@@ -63,7 +63,8 @@ fn constructor(
             (b, b, Canon)
         }
         "utf8Text" => (b, s, Canon),
-        "utf8TextReplace" | "utf16Text" | "utf32Text" => (b, s, Lossless),
+        "utf8TextReplace" => (b, s, Lossy),
+        "utf16Text" | "utf32Text" => (b, s, Lossless),
         "utf16Units" => (a.array(i), s, Canon),
         "escaped" => (s, s, Canon),
         "lines" | "linesCrlf" | "rawLines" | "textDelimited" => (s, a.array(s), Lossless),

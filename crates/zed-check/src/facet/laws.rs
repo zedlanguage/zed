@@ -12,7 +12,8 @@ use zed_types::{
 };
 
 use super::laws_sound::{
-    check_meet_and_shares_sound, check_project_sound, check_top_sound, check_transfer_sound,
+    check_holds_mono, check_meet_and_shares_sound, check_project_sound, check_top_sound,
+    check_transfer_sound,
 };
 use super::{E_FACET_LAW_VIOLATION, ProofGrade};
 
@@ -31,6 +32,8 @@ pub enum FacetLawKind {
     ProjectMono2,
     /// `holds(lattice.top, x)` for all `x: V`.
     TopSound,
+    /// `le(a, b) && holds(a, x) => holds(b, x)` for all `a, b: E, x: V`.
+    HoldsMono,
     /// `holds(a, x) => holds(transfer(op, a), evalUnary(op, x))`.
     TransferSound1,
     /// `holds(a, x) && holds(b, y) => holds(transfer(op, a, b), evalBinary(op, x, y))`.
@@ -188,6 +191,7 @@ pub fn verify_facet_laws<V: PartialEq + Display>(
             });
         }
         check_top_sound(spec, holds)?;
+        check_holds_mono(spec, holds)?;
         check_transfer_sound(spec, holds)?;
         check_project_sound(spec, holds)?;
         check_meet_and_shares_sound(spec, holds)?;

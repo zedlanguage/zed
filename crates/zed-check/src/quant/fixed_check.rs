@@ -99,7 +99,11 @@ pub fn float_domain_to_fixed_bounds(fd: FloatDomain) -> Option<(Rat, Rat)> {
 /// or negative value in unsigned `UFixed`).
 #[must_use]
 pub fn derive_required_int_bits(lo: &Rat, hi: &Rat, frac_bits: u16, signed: bool) -> Option<u16> {
-    if lo > hi || (!signed && lo.is_negative()) {
+    if lo > hi
+        || (!signed && lo.is_negative())
+        || frac_bits > MAX_FIXED_TOTAL_BITS
+        || (signed && frac_bits == MAX_FIXED_TOTAL_BITS)
+    {
         return None;
     }
     let scale = Rat::from_int(Int::pow2(frac_bits));

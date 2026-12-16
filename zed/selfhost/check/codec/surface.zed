@@ -132,7 +132,8 @@ local codec_ctor_shape(ar0: TypeArena, name: Utf8String) -> #ok((TypeArena, Type
       (ar0, b, b, #canonicalCodec),
     ),
     "utf8Text" -> #ok((ar0, b, s, #canonicalCodec)),
-    ("utf8TextReplace" | "utf16Text" | "utf32Text") -> #ok((ar0, b, s, #codec)),
+    "utf8TextReplace" -> #ok((ar0, b, s, #lossyCodec)),
+    ("utf16Text" | "utf32Text") -> #ok((ar0, b, s, #codec)),
     "utf16Units" -> {
       ai = arena_array(ar0, i);
       #ok((ai.arena, ai.id, s, #canonicalCodec))

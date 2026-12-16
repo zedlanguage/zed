@@ -36,8 +36,13 @@ pub(crate) fn extract_port_spec_from_facets(
         is_log: interner.resolve(name) == Some("log"),
         span: ast.expr_span(root).unwrap_or_else(Span::synthetic),
     };
+    let mut chain = Vec::new();
     while let Some(Expr::WithFacet { base, facet, args }) = ast.expr(cur) {
-        let fname = interner.resolve(*facet).unwrap_or("");
+        chain.push((*facet, args.as_slice()));
+        cur = *base;
+    }
+    for (facet, args) in chain.into_iter().rev() {
+        let fname = interner.resolve(facet).unwrap_or("");
         let first_atom = args
             .first()
             .and_then(|a| a.value)
@@ -55,7 +60,6 @@ pub(crate) fn extract_port_spec_from_facets(
             &mut saw_port,
             &mut has_retry,
         );
-        cur = *base;
     }
     saw_port.then_some((spec, has_retry))
 }
@@ -96,10 +100,11 @@ fn apply_port_facet(
             };
         }
         "bound" => {
+            *saw_port = true;
             if let Some(e) = args.first().and_then(|a| a.value)
                 && let Some(n) = crate::descent::annots::const_eval_int(ast, interner, e)
             {
-                spec.bound = n.to_u64();
+                spec.bound = Some(n.to_u64().unwrap_or(0));
             }
         }
         "coalesce" => {

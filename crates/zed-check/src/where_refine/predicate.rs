@@ -460,15 +460,6 @@ pub(super) fn eval_static_len(inputs: &crate::infer::CheckInputs<'_>, expr: Expr
     }
 }
 
-pub(super) fn eval_static_card(ast: &AstArena, expr: ExprId) -> Option<u64> {
-    use zed_syntax::ast::DisplayExpr;
-    match ast.expr(unwrap_annot_or_block(ast, expr))? {
-        Expr::Display(DisplayExpr::Set(items)) => u64::try_from(items.len()).ok(),
-        Expr::Display(DisplayExpr::Map(entries)) => u64::try_from(entries.len()).ok(),
-        _ => None,
-    }
-}
-
 pub(crate) fn record_bind_refinement(
     env: &mut TypeEnv,
     tid: zed_syntax::ast::TypeId,

@@ -114,7 +114,18 @@ local check_poly_kind(
   span: Span,
 ) -> #ok(Map(int, SymId | #none)) | #err(DiagDoc) = match fixed_kind {
   #none -> match single_var {
-    #none -> #ok(kind_bindings),
+    #none -> match arg_u.kind {
+      #none -> #ok(kind_bindings),
+      _ -> #err(
+        diag_error(
+          e_unit_polymorphic_error(),
+          span,
+          "polymorphic compound unit parameter cannot accept kinded unit `"
+            ++ unit_env_format_diag(env, arg_u, interner)
+            ++ "` (use explicit `.to(...)`)",
+        ),
+      ),
+    },
     v -> match kind_bindings.get(v.raw) {
       #notFound -> #ok(kind_bindings.set(v.raw, arg_u.kind)),
       prev_k -> if !opt_sym_eq(prev_k, arg_u.kind) {

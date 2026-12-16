@@ -5,6 +5,13 @@
 
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::Interner;
+use zed_span::Span;
+
+use crate::calls::ResolvedCallArg;
+use crate::coll_seq::split_arg;
+use crate::diag::invalid_op_diag;
+use crate::diag_constraints::push_constrained_diag;
+use crate::env::TypeEnv;
 use zed_syntax::ast::ExprId;
 use zed_types::{TypeArena, TypeId, TypeNode};
 
@@ -199,10 +206,98 @@ pub(crate) fn window_out_ty(arena: &mut TypeArena) -> TypeId {
     arena.array(win)
 }
 
+pub(crate) const MAX_DELAY_DEPTH: i64 = 65_536;
+pub(crate) const MAX_SLIDING_WINDOW_OVERLAP: i64 = 1_024;
+
 pub(crate) fn is_zset_entry_tuple(arena: &TypeArena, ty: TypeId) -> bool {
     ty == arena.any
         || ty == arena.never
         || matches!(arena.get(ty), Some(TypeNode::Tuple(ts)) if ts.len() == 3)
+}
+
+pub(crate) fn const_i64_of(arena: &TypeArena, ty: TypeId) -> Option<i64> {
+    if !zed_types::is_subtype(arena, ty, arena.int_ty).unwrap_or(false) {
+        return None;
+    }
+    match arena.get(ty) {
+        Some(TypeNode::Int(dom)) => dom.interval().as_singleton().and_then(|n| n.to_i64()),
+        _ => None,
+    }
+}
+
+pub(crate) fn const_int_sign(arena: &TypeArena, ty: TypeId) -> Option<i8> {
+    if !zed_types::is_subtype(arena, ty, arena.int_ty).unwrap_or(false) {
+        return None;
+    }
+    match arena.get(ty) {
+        Some(TypeNode::Int(dom)) => dom.interval().as_singleton().map(|n| {
+            if n.is_negative() {
+                -1
+            } else if n.is_zero() {
+                0
+            } else {
+                1
+            }
+        }),
+        _ => None,
+    }
+}
+
+/// Lowers `Map(K, V)` or `ZSet(K, V)` type application into `env.arena`.
+pub(crate) fn lower_zset_or_map(
+    env: &mut TypeEnv,
+    interner: &Interner,
+    key: TypeId,
+    val: TypeId,
+    is_zset: bool,
+    span: Span,
+) -> TypeId {
+    if is_zset {
+        let t = env.arena.tuple([key, val, env.arena.int_ty]);
+        env.arena.array(t)
+    } else {
+        crate::coll_ops::check_annotation_key_type(env, interner, key, span);
+        env.arena.map(key, val)
+    }
+}
+
+pub(crate) fn emit_stream_err(
+    env: &mut TypeEnv,
+    it: &Interner,
+    sp: Span,
+    op: &str,
+    ty: TypeId,
+    msg: &str,
+) {
+    let d = invalid_op_diag(&env.arena, it, sp, op, &[ty], msg);
+    push_constrained_diag(env, it, d);
+}
+
+pub(crate) fn req_arr(
+    env: &mut TypeEnv,
+    it: &Interner,
+    op: &str,
+    arg: &ResolvedCallArg,
+    msg: &str,
+) {
+    let (_, pure) = split_arg(env, arg.ty);
+    if !is_stream_array_receiver(&env.arena, pure) {
+        emit_stream_err(env, it, arg.span, op, pure, msg);
+    }
+}
+
+pub(crate) fn req_zset_entry(env: &mut TypeEnv, it: &Interner, op: &str, arg: &ResolvedCallArg) {
+    let (_, p) = split_arg(env, arg.ty);
+    if !is_zset_entry_tuple(&env.arena, p) {
+        emit_stream_err(
+            env,
+            it,
+            arg.span,
+            op,
+            p,
+            "expected `(key, value, weight)` 3-tuple entry",
+        );
+    }
 }
 
 #[cfg(test)]

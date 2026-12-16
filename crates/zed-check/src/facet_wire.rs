@@ -89,7 +89,9 @@ fn note_facet(name: Option<&str>, used: &mut FacetUse) {
     match name {
         Some("units" | "assumedUnits") => used.units = true,
         Some("taint" | "secret") => used.taint = true,
-        Some("order" | "nonblocking" | "pure" | "cryptosafe" | "port") => used.order = true,
+        Some("order" | "nonblocking" | "pure" | "cryptosafe" | "port" | "stateless") => {
+            used.order = true;
+        }
         Some("inexact" | "precision") => used.precision = true,
         Some("approx") => used.approx = true,
         Some("layout") => used.layout = true,

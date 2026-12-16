@@ -337,6 +337,15 @@ fn check_poly_kind(
         } else {
             kind_bindings.insert(v, arg_u.kind);
         }
+    } else if arg_u.kind.is_some() {
+        return Err(Box::new(DiagDoc::error(
+            E_UNIT_POLYMORPHIC_ERROR,
+            span,
+            format!(
+                "polymorphic compound unit parameter cannot accept kinded unit `{}` (use explicit `.to(...)`)",
+                env.format_unit_diag(arg_u, interner),
+            ),
+        )));
     }
     Ok(())
 }

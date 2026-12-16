@@ -232,6 +232,57 @@ fn encode_single_expr(
     }
 }
 
+struct ItemFacetAttrs<'a> {
+    endian: u8,
+    len_sym: u32,
+    tag_sym: u32,
+    tag_vals: Option<&'a [i64]>,
+    bits: u8,
+    bitorder_lsb: bool,
+}
+
+fn collect_item_facets<'a>(
+    spec: &'a UserGrammarSpec,
+    facets_start: u32,
+    facets_len: u32,
+    unit_interner: &Interner,
+    buf: &mut Zug1Buf,
+) -> ItemFacetAttrs<'a> {
+    let mut out = ItemFacetAttrs {
+        endian: 0,
+        len_sym: u32::MAX,
+        tag_sym: u32::MAX,
+        tag_vals: None,
+        bits: 0,
+        bitorder_lsb: false,
+    };
+    for facet in spec.item_facets(facets_start, facets_len) {
+        match facet {
+            GrammarFacet::Endian(Endianness::Big) => out.endian = 1,
+            GrammarFacet::Endian(Endianness::Little) => out.endian = 2,
+            GrammarFacet::Bits(b) => match u8::try_from(*b) {
+                Ok(v) => out.bits = v,
+                Err(_) => buf.failed = true,
+            },
+            GrammarFacet::BitOrder(BitOrder::Msb) => out.bitorder_lsb = false,
+            GrammarFacet::BitOrder(BitOrder::Lsb) => out.bitorder_lsb = true,
+            GrammarFacet::Length(sym) => {
+                out.len_sym = unit_interner
+                    .get(spec.sym_str(*sym))
+                    .map_or(u32::MAX, |s| s.0);
+            }
+            GrammarFacet::Tagged { tag_field, tags } => {
+                out.tag_sym = unit_interner
+                    .get(spec.sym_str(*tag_field))
+                    .map_or(u32::MAX, |s| s.0);
+                out.tag_vals = Some(tags.as_slice());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn encode_item(
     spec: &UserGrammarSpec,
     parts: (
@@ -250,53 +301,29 @@ fn encode_item(
     let cap_u32 = capture
         .and_then(|s| unit_interner.get(spec.sym_str(s)))
         .map_or(u32::MAX, |s| s.0);
-    let mut endian = 0u8;
-    let mut len_sym = u32::MAX;
-    let mut tag_sym = u32::MAX;
-    let mut tags_start = 0usize;
-    let mut tags_len = 0usize;
-    let mut bits = 0u8;
-    let mut bitorder_lsb = false;
-    for facet in spec.item_facets(facets_start, facets_len) {
-        match facet {
-            GrammarFacet::Endian(Endianness::Big) => endian = 1,
-            GrammarFacet::Endian(Endianness::Little) => endian = 2,
-            GrammarFacet::Bits(b) => match u8::try_from(*b) {
-                Ok(v) => bits = v,
-                Err(_) => buf.failed = true,
-            },
-            GrammarFacet::BitOrder(BitOrder::Msb) => bitorder_lsb = false,
-            GrammarFacet::BitOrder(BitOrder::Lsb) => bitorder_lsb = true,
-            GrammarFacet::Length(sym) => {
-                len_sym = unit_interner
-                    .get(spec.sym_str(*sym))
-                    .map_or(u32::MAX, |s| s.0);
-            }
-            GrammarFacet::Tagged {
-                tag_field,
-                tags: ts,
-            } => {
-                tag_sym = unit_interner
-                    .get(spec.sym_str(*tag_field))
-                    .map_or(u32::MAX, |s| s.0);
-                tags_start = tags.len();
-                tags_len = ts.len();
-                tags.extend_from_slice(ts);
-            }
-            _ => {}
-        }
-    }
-    if bits > 0
+    let attrs = collect_item_facets(spec, facets_start, facets_len, unit_interner, buf);
+    if attrs.bits > 0
         && repeat == RepeatKind::One
-        && let GExpr::Scalar(sc) = spec.exprs[primary.0 as usize]
+        && attrs.endian == 0
+        && attrs.len_sym == u32::MAX
+        && attrs.tag_sym == u32::MAX
+        && let Some(&GExpr::Scalar(sc)) = spec.exprs.get(primary.0 as usize)
     {
         buf.push(8);
         buf.push_u32(cap_u32);
         buf.push(encode_scalar(sc));
-        buf.push(bits);
-        buf.push(u8::from(bitorder_lsb));
+        buf.push(attrs.bits);
+        buf.push(u8::from(attrs.bitorder_lsb));
         return;
     }
+    let (tags_start, tags_len) = match attrs.tag_vals {
+        Some(ts) => {
+            let start = tags.len();
+            tags.extend_from_slice(ts);
+            (start, ts.len())
+        }
+        None => (0, 0),
+    };
     buf.push(7);
     buf.push_u32(cap_u32);
     buf.push_u32(primary.0);
@@ -307,9 +334,9 @@ fn encode_item(
         RepeatKind::Optional => 3,
     });
     buf.push_u32(sep.map_or(u32::MAX, |id| id.0));
-    buf.push(endian);
-    buf.push_u32(len_sym);
-    buf.push_u32(tag_sym);
+    buf.push(attrs.endian);
+    buf.push_u32(attrs.len_sym);
+    buf.push_u32(attrs.tag_sym);
     buf.push_u32_len(tags_start);
     buf.push_u16_len(tags_len);
 }

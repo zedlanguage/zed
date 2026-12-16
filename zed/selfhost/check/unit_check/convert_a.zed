@@ -419,7 +419,12 @@ check_arg_rescale(
       ) {
         #err(err) -> #err(affine_error_to_diag(e_unit_rescale_rejected(), err, span)),
         #ok(plan) -> {
-          scaled_bounds = rescale_int_bounds(arg.int_bounds, plan.conversion.transform);
+          scaled_bounds = if plan.folded_const.has {
+            match plan.folded_const.val {
+              #int(n) -> (n, n),
+              _ -> rescale_int_bounds(arg.int_bounds, plan.conversion.transform),
+            }
+          } else { rescale_int_bounds(arg.int_bounds, plan.conversion.transform) };
           fc = if qty_is_unitless(arg) && dst_graded.assumed { arg.const_val } else if plan.folded_const.has {
             plan.folded_const.val
           } else { #none };

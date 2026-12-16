@@ -415,30 +415,8 @@ pub(crate) fn check_call_and_ctor_refinements(
     let Some(sig) = env.fn_sigs.get(&callee_def).cloned() else {
         return;
     };
-    let mut entries: Vec<(
-        Option<SymId>,
-        super::subtype::RefineValSource,
-        zed_span::Span,
-    )> = Vec::new();
-    if let Some(r) = recv_expr {
-        let rsp = inputs
-            .ast
-            .expr_span(r)
-            .unwrap_or_else(zed_span::Span::synthetic);
-        entries.push((None, super::subtype::RefineValSource::Expr(r), rsp));
-    }
-    for (idx, a) in call_args.iter().enumerate() {
-        if let Some(v) = a.value {
-            entries.push((a.label, super::subtype::RefineValSource::Expr(v), a.span));
-        } else if let Some(lbl) = a.label {
-            let pdef = super::opaque::resolve_pun_arg_def(env, call_id, idx, lbl);
-            entries.push((
-                Some(lbl),
-                super::subtype::RefineValSource::PunDef(pdef),
-                a.span,
-            ));
-        }
-    }
+    let entries =
+        super::container::collect_call_refine_entries(env, inputs, call_id, recv_expr, call_args);
     let resolved_args: Vec<crate::calls::ResolvedCallArg> = entries
         .iter()
         .enumerate()

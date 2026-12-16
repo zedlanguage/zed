@@ -73,12 +73,26 @@ pub fn parse_must_consume_facet(
         let span = arena.expr_span(cur).unwrap_or_else(Span::synthetic);
         match interner.resolve(*facet).unwrap_or("") {
             "mustConsume" => {
+                if consumers.is_some() {
+                    return Err(mc_err(
+                        span,
+                        "duplicate `with mustConsume(...)` facet on the same resource",
+                    ));
+                }
                 facet_span = Some(span);
                 let (by_list, msg) = extract_must_consume_args(arena, args, span, interner)?;
                 consumers = Some(by_list);
                 else_msg = Some(msg);
             }
-            "onAbort" => on_abort = Some((extract_on_abort_arg(arena, args, span)?, span)),
+            "onAbort" => {
+                if on_abort.is_some() {
+                    return Err(mc_err(
+                        span,
+                        "duplicate `with onAbort(...)` facet on the same resource",
+                    ));
+                }
+                on_abort = Some((extract_on_abort_arg(arena, args, span)?, span));
+            }
             _ => {}
         }
         cur = *base;

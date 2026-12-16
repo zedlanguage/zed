@@ -29,6 +29,33 @@ pub(super) fn check_top_sound<V: Display>(
     Ok(())
 }
 
+pub(super) fn check_holds_mono<V: Display>(
+    spec: &FiniteFacetSpec<V>,
+    holds: &HoldsFn<V>,
+) -> Result<(), LawCounterexample> {
+    let lat = &spec.def.lattice;
+    let n = lat.len() as u16;
+    for a in 0..n {
+        for b in 0..n {
+            if !lat.le(a, b) {
+                continue;
+            }
+            for x in &spec.values {
+                if holds(a, x) && !holds(b, x) {
+                    return Err(LawCounterexample {
+                        law: FacetLawKind::HoldsMono,
+                        op: None,
+                        elements: vec![a, b],
+                        values: vec![x.to_string()],
+                        detail: format!("le({a}, {b}) and holds({a}, {x}) but !holds({b}, {x})"),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check_transfer_sound<V: Display>(
     spec: &FiniteFacetSpec<V>,
     holds: &HoldsFn<V>,

@@ -61,6 +61,7 @@ local note_facet(name: Utf8String, u: FacetUse) -> FacetUse = match name {
   "pure" -> u with { order = true },
   "cryptosafe" -> u with { order = true },
   "port" -> u with { order = true },
+  "stateless" -> u with { order = true },
   "inexact" -> u with { precision = true },
   "precision" -> u with { precision = true },
   "approx" -> u with { approx = true },

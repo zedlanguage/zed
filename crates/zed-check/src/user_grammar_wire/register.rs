@@ -219,8 +219,8 @@ fn populate_grammar_types(
             rule_tys[idx] = env.arena.str_ty;
         }
     }
-    for _pass in 0..2 {
-        update_rule_types_pass(
+    for _pass in 0..spec.rules.len().max(1) {
+        if !update_rule_types_pass(
             env,
             inputs.interner,
             spec,
@@ -228,7 +228,9 @@ fn populate_grammar_types(
             &raw_by_name,
             &idx_by_name,
             &mut rule_tys,
-        );
+        ) {
+            break;
+        }
     }
     let err_rec = env.arena.record([
         (env.r7.pos_sym, env.arena.int_ty),
@@ -247,7 +249,7 @@ fn populate_grammar_types(
         let Some(raw) = raw_by_name.get(spec.sym_str(r.name)) else {
             continue;
         };
-        let rule_idx = idx as u32;
+        let rule_idx = table.rules.len() as u32;
         table.by_name.insert(raw.name, rule_idx);
         if let Some(def_id) = raw.def_id {
             table.by_def.insert(def_id, rule_idx);
@@ -274,8 +276,10 @@ fn update_rule_types_pass(
     raw_by_name: &FastHashMap<&str, &RawGrammarDecl>,
     idx_by_name: &FastHashMap<&str, usize>,
     rule_tys: &mut [TypeId],
-) {
+) -> bool {
+    let mut changed = false;
     for (idx, r) in spec.rules.iter().enumerate() {
+        let prev_ty = rule_tys[idx];
         let rname = spec.sym_str(r.name);
         let raw_opt = raw_by_name.get(rname).copied();
         match report.rules[idx].kind {
@@ -326,7 +330,11 @@ fn update_rule_types_pass(
                 }
             }
         }
+        if rule_tys[idx] != prev_ty {
+            changed = true;
+        }
     }
+    changed
 }
 
 fn infer_struct_fields(
