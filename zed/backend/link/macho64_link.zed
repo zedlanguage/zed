@@ -229,7 +229,7 @@ local macho_plan(img: UnitImage, gc: GcResult, ident: Utf8String) -> MachoLayout
   text_seg = align_up(const_off + ro.size, MACHO_PAGE);
   got_va = MACHO_BASE + text_seg;
   gp = plan_local_got(img, gc);
-  dc_size = align_up(8 * (nimp + gp.count) + 1, MACHO_PAGE);
+  dc_size = if nimp + gp.count == 0 then MACHO_PAGE else align_up(8 * (nimp + gp.count), MACHO_PAGE);
   d_va = got_va + dc_size;
   dl = ui_layout_section(img, gc, SEC_DATA, d_va, ro.addr);
   bss_va = align_up(d_va + dl.size, 16);

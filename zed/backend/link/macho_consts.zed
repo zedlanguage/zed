@@ -30,6 +30,9 @@ MACHO64_LC_HDR_SIZE = 8;
 /// Byte offset of `cmdsize` inside `load_command`.
 MACHO64_LC_CMDSIZE_OFF = 4;
 
+/// Minimum byte size of `routines_command_64` header + `init_address` field (`8 + 8`).
+MACHO64_ROUTINES_MIN_SIZE = 16;
+
 /// Size of `segment_command_64` header (without `section_64` records).
 MACHO64_SEG_CMD_SIZE = 72;
 
@@ -83,6 +86,9 @@ LC_LOAD_DYLINKER = 0x0E;
 
 /// 64-bit segment load command (`LC_SEGMENT_64`).
 LC_SEGMENT_64 = 0x19;
+
+/// 64-bit module initialization routine load command (`LC_ROUTINES_64`).
+LC_ROUTINES_64 = 0x1A;
 
 /// UUID load command (`LC_UUID`).
 LC_UUID = 0x1B;

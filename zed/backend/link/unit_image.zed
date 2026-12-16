@@ -287,7 +287,13 @@ ui_validate(img: UnitImage) -> #ok | #invalidImage {
     p = gb(img.unw_prolog, u);
     ok' = a >= 0 && a < na && gb(img.atom_sect, a) == SEC_TEXT && p >= 0 && p <= gb(img.atom_size, a);
   }.ok;
-  if unw_ok then #ok else #invalidImage
+  roots_ok = loop k {
+    initial .ok = unw_ok;
+    while k < img.roots.len && ok;
+    r = gb(img.roots, k);
+    ok' = r >= 0 && r < na;
+  }.ok;
+  if roots_ok then #ok else #invalidImage
 }
 
 /// Deterministic `--gc-sections` mark-sweep from the entry and every export over atom-to-atom relocations.

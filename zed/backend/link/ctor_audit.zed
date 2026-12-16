@@ -46,12 +46,14 @@ import elf_consts.{
 import link_bytes.{gb, push_u16, push_u32, push_u64, push_zeros};
 
 import macho_consts.{
+  LC_ROUTINES_64,
   LC_SEGMENT_64,
   LC_UUID,
   MACHO64_HDR_NCMDS_OFF,
   MACHO64_HDR_SIZE,
   MACHO64_LC_CMDSIZE_OFF,
   MACHO64_LC_HDR_SIZE,
+  MACHO64_ROUTINES_MIN_SIZE,
   MACHO64_NAME_LEN,
   MACHO64_SECT_FLAGS_OFF,
   MACHO64_SECT_SEGNAME_OFF,
@@ -108,25 +110,20 @@ import wasm_link_consts.{ASCII_MASK};
 /// - `#malformed`: Fail-closed rejection on unrecognized or truncated binary bytes.
 type CtorAuditOutcome = #clean | #waived(int) | #rejected(Utf8String) | #malformed(Utf8String);
 
-/// Reads an unsigned 16-bit integer from [bs] at [off] in little-endian (`le == true`) or big-endian.
-local rd_u16(bs: [int], off: int, le: bool) -> int {
-  b0 = gb(bs, off);
-  b1 = gb(bs, off + 1);
-  if le then bitOr(b0, shl(b1, 8)) else bitOr(shl(b0, 8), b1)
-}
+/// Reads an unsigned 16-bit integer from [bs] at [off] in little-endian (`le`) or big-endian order.
+local rd_u16(bs: [int], off: int, le: bool) -> int = if le then bitOr(
+  gb(bs, off),
+  shl(gb(bs, off + 1), 8),
+) else bitOr(shl(gb(bs, off), 8), gb(bs, off + 1));
 
-/// Reads an unsigned 32-bit integer from [bs] at [off] in little-endian (`le == true`) or big-endian.
+/// Reads an unsigned 32-bit integer from [bs] at [off] in little-endian (`le`) or big-endian order.
 local rd_u32(bs: [int], off: int, le: bool) -> int {
-  b0 = gb(bs, off);
-  b1 = gb(bs, off + 1);
-  b2 = gb(bs, off + 2);
-  b3 = gb(bs, off + 3);
-  if le { bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))) } else {
-    bitOr(bitOr(shl(b0, 24), shl(b1, 16)), bitOr(shl(b2, 8), b3))
-  }
+  lo = rd_u16(bs, off, le);
+  hi = rd_u16(bs, off + 2, le);
+  if le then bitOr(lo, shl(hi, 16)) else bitOr(shl(lo, 16), hi)
 }
 
-/// Reads an unsigned 64-bit integer from [bs] at [off] in little-endian (`le == true`) or big-endian.
+/// Reads an unsigned 64-bit integer from [bs] at [off] in little-endian (`le`) or big-endian order.
 local rd_u64(bs: [int], off: int, le: bool) -> int {
   lo = rd_u32(bs, off, le);
   hi = rd_u32(bs, off + 4, le);
@@ -202,6 +199,8 @@ local scan_elf64(bs: [int]) -> [Utf8String] | #malformed(Utf8String) {
     e_shstrndx = rd_u16(bs, ELF64_EHDR_SHSTRNDX_OFF, le);
     if e_shoff == 0 || e_shnum == 0 { [] } else if e_shentsize < ELF64_SHDR_SIZE {
       #malformed("invalid ELF64 section header size")
+    } else if e_shoff < 0 || e_shoff + e_shnum * e_shentsize > bs.len {
+      #malformed("truncated ELF64 section header table")
     } else {
       str_off = if e_shstrndx < e_shnum {
         rd_u64(bs, e_shoff + e_shstrndx * e_shentsize + ELF64_SHDR_OFFSET_OFF, le)
@@ -209,23 +208,35 @@ local scan_elf64(bs: [int]) -> [Utf8String] | #malformed(Utf8String) {
       str_sz = if e_shstrndx < e_shnum {
         rd_u64(bs, e_shoff + e_shstrndx * e_shentsize + ELF64_SHDR_SIZE_OFF, le)
       } else { 0 };
-      loop i {
-        initial .hits: [Utf8String] = [];
-        while i < e_shnum;
-        sh = e_shoff + i * e_shentsize;
-        sh_name = rd_u32(bs, sh, le);
-        sh_type = rd_u32(bs, sh + ELF64_SHDR_TYPE_OFF, le);
-        sh_off = rd_u64(bs, sh + ELF64_SHDR_OFFSET_OFF, le);
-        sh_sz = rd_u64(bs, sh + ELF64_SHDR_SIZE_OFF, le);
-        name = if str_sz > sh_name then rd_cstr(bs, str_off + sh_name, str_sz - sh_name) else "";
-        is_ctor_ty = sh_type == SHT_INIT_ARRAY || sh_type == SHT_FINI_ARRAY || sh_type == SHT_PREINIT_ARRAY;
-        h1 = if sh_sz > 0 && (is_ctor_ty || is_elf_ctor_name(name)) {
-          hits.push(if name != "" then name else "SHT_INIT_OR_FINI")
-        } else { hits };
-        hits' = if sh_type == SHT_DYNAMIC && sh_sz > 0 { scan_elf64_dyn(bs, sh_off, sh_sz, le, h1) } else {
-          h1
+      if str_off < 0 || str_sz < 0 || str_off + str_sz > bs.len {
+        #malformed("truncated ELF64 string table")
+      } else {
+        st = loop i {
+          initial .hits: [Utf8String] = [];
+          initial .ok = true;
+          while i < e_shnum && ok;
+          sh = e_shoff + i * e_shentsize;
+          sh_name = rd_u32(bs, sh, le);
+          sh_type = rd_u32(bs, sh + ELF64_SHDR_TYPE_OFF, le);
+          sh_off = rd_u64(bs, sh + ELF64_SHDR_OFFSET_OFF, le);
+          sh_sz = rd_u64(bs, sh + ELF64_SHDR_SIZE_OFF, le);
+          name = if str_sz > sh_name then rd_cstr(bs, str_off + sh_name, str_sz - sh_name) else "";
+          is_ctor_ty = sh_type == SHT_INIT_ARRAY || sh_type == SHT_FINI_ARRAY || sh_type == SHT_PREINIT_ARRAY;
+          h1 = if sh_sz > 0 && (is_ctor_ty || is_elf_ctor_name(name)) {
+            hits.push(if name != "" then name else "SHT_INIT_OR_FINI")
+          } else { hits };
+          if sh_type == SHT_DYNAMIC && sh_sz > 0 {
+            if sh_off < 0 || sh_off + sh_sz > bs.len {
+              ok' = false;
+            } else {
+              hits' = scan_elf64_dyn(bs, sh_off, sh_sz, le, h1);
+            };
+          } else {
+            hits' = h1;
+          };
         };
-      }.hits
+        if st.ok then st.hits else #malformed("truncated ELF64 dynamic table")
+      }
     }
   }
 }
@@ -273,10 +284,23 @@ local scan_macho64(bs: [int]) -> [Utf8String] | #malformed(Utf8String) {
         if cmdsize < MACHO64_LC_HDR_SIZE || off + cmdsize > bs.len {
           ok' = false;
         } else {
-          if cmd == LC_SEGMENT_64 && cmdsize >= MACHO64_SEG_CMD_SIZE {
-            hits' = scan_macho64_seg(bs, off, cmdsize, le, hits);
-          } else if cmd == LC_UUID && cmdsize >= 16 && rd_u64(bs, off + MACHO64_LC_HDR_SIZE, le) != 0 {
-            hits' = hits.push("LC_ROUTINES_64");
+          if cmd == LC_SEGMENT_64 {
+            if cmdsize < MACHO64_SEG_CMD_SIZE {
+              ok' = false;
+            } else {
+              nsects = rd_u32(bs, off + MACHO64_SEG_NSECTS_OFF, le);
+              if MACHO64_SEG_CMD_SIZE + nsects * MACHO64_SECT_SIZE > cmdsize {
+                ok' = false;
+              } else {
+                hits' = scan_macho64_seg(bs, off, cmdsize, le, hits);
+              };
+            };
+          } else if cmd == LC_ROUTINES_64 {
+            if cmdsize < MACHO64_ROUTINES_MIN_SIZE {
+              ok' = false;
+            } else if rd_u64(bs, off + MACHO64_LC_HDR_SIZE, le) != 0 {
+              hits' = hits.push("LC_ROUTINES_64");
+            };
           };
           off' = off + cmdsize;
         };
@@ -314,37 +338,39 @@ local scan_pe_coff(bs: [int]) -> [Utf8String] | #malformed(Utf8String) {
     nsects = rd_u16(bs, coff_off + COFF_NSEC_OFF, true);
     opt_sz = rd_u16(bs, coff_off + COFF_OPTSZ_OFF, true);
     opt_off = coff_off + COFF_HDR_SIZE;
-    tls_hits: [Utf8String] = if opt_sz >= 2 && opt_off + opt_sz <= bs.len {
-      magic = rd_u16(bs, opt_off, true);
-      (cnt_rel, dd_rel) = if magic == PE32_MAGIC { (PE32_DD_CNT_OFF, PE32_DD_OFF) } else if magic
-        == PE32PLUS_MAGIC { (PE32PLUS_DD_CNT_OFF, PE32PLUS_DD_OFF) } else { (0, 0) };
-      tls_end = dd_rel + (IMAGE_DIR_TLS + 1) * IMAGE_DIR_ENTRY_SIZE;
-      if dd_rel > 0 && opt_sz >= tls_end && rd_u32(bs, opt_off + cnt_rel, true) > IMAGE_DIR_TLS {
-        tls_off = opt_off + dd_rel + IMAGE_DIR_TLS * IMAGE_DIR_ENTRY_SIZE;
-        if rd_u32(bs, tls_off, true) != 0 && rd_u32(bs, tls_off + 4, true) > 0 {
-          ["IMAGE_DIRECTORY_ENTRY_TLS"]
+    if opt_off + opt_sz > bs.len { #malformed("truncated PE optional header") } else {
+      tls_hits: [Utf8String] = if opt_sz >= 2 {
+        magic = rd_u16(bs, opt_off, true);
+        (cnt_rel, dd_rel) = if magic == PE32_MAGIC { (PE32_DD_CNT_OFF, PE32_DD_OFF) } else if magic
+          == PE32PLUS_MAGIC { (PE32PLUS_DD_CNT_OFF, PE32PLUS_DD_OFF) } else { (0, 0) };
+        tls_end = dd_rel + (IMAGE_DIR_TLS + 1) * IMAGE_DIR_ENTRY_SIZE;
+        if dd_rel > 0 && opt_sz >= tls_end && rd_u32(bs, opt_off + cnt_rel, true) > IMAGE_DIR_TLS {
+          tls_off = opt_off + dd_rel + IMAGE_DIR_TLS * IMAGE_DIR_ENTRY_SIZE;
+          if rd_u32(bs, tls_off, true) != 0 && rd_u32(bs, tls_off + 4, true) > 0 {
+            ["IMAGE_DIRECTORY_ENTRY_TLS"]
+          } else { [] }
         } else { [] }
-      } else { [] }
-    } else { [] };
-    sec_base = opt_off + opt_sz;
-    if sec_base + nsects * PE_SHDR_SIZE > bs.len { #malformed("truncated PE/COFF section headers") } else {
-      loop i {
-        initial .hits = tls_hits;
-        while i < nsects;
-        s_off = sec_base + i * PE_SHDR_SIZE;
-        name = rd_cstr(bs, s_off, PE_SHDR_NAME_LEN);
-        vsz = rd_u32(bs, s_off + PE_SHDR_VSIZE_OFF, true);
-        rsz = rd_u32(bs, s_off + PE_SHDR_RAWSZ_OFF, true);
-        eff = if vsz > rsz then vsz else rsz;
-        is_ctor = str_starts_with(name, ".CRT$XC")
-          || str_starts_with(name, ".CRT$XI")
-          || name == ".ctors"
-          || name == ".dtors"
-          || name == ".tls";
-        if eff > 0 && is_ctor {
-          hits' = hits.push(name);
-        };
-      }.hits
+      } else { [] };
+      sec_base = opt_off + opt_sz;
+      if sec_base + nsects * PE_SHDR_SIZE > bs.len { #malformed("truncated PE/COFF section headers") } else {
+        loop i {
+          initial .hits = tls_hits;
+          while i < nsects;
+          s_off = sec_base + i * PE_SHDR_SIZE;
+          name = rd_cstr(bs, s_off, PE_SHDR_NAME_LEN);
+          vsz = rd_u32(bs, s_off + PE_SHDR_VSIZE_OFF, true);
+          rsz = rd_u32(bs, s_off + PE_SHDR_RAWSZ_OFF, true);
+          eff = if vsz > rsz then vsz else rsz;
+          is_ctor = str_starts_with(name, ".CRT$XC")
+            || str_starts_with(name, ".CRT$XI")
+            || name == ".ctors"
+            || name == ".dtors"
+            || name == ".tls";
+          if eff > 0 && is_ctor {
+            hits' = hits.push(name);
+          };
+        }.hits
+      }
     }
   }
 }
@@ -358,15 +384,13 @@ audit_binary_ctors(bs: [int], isolated: bool, waived: bool) -> CtorAuditOutcome 
     && gb(bs, 1) == ELF_MAG1
     && gb(bs, 2) == ELF_MAG2
     && gb(bs, 3) == ELF_MAG3;
+  b0 = gb(bs, 0);
+  b1 = gb(bs, 1);
+  b2 = gb(bs, 2);
+  b3 = gb(bs, 3);
   is_macho = bs.len >= 4
-    && (gb(bs, 0) == MH_MAG64_LE0
-      && gb(bs, 1) == MH_MAG64_LE1
-      && gb(bs, 2) == MH_MAG64_LE2
-      && gb(bs, 3) == MH_MAG64_LE3
-      || gb(bs, 0) == MH_MAG64_LE3
-        && gb(bs, 1) == MH_MAG64_LE2
-        && gb(bs, 2) == MH_MAG64_LE1
-        && gb(bs, 3) == MH_MAG64_LE0);
+    && (b0 == MH_MAG64_LE0 && b1 == MH_MAG64_LE1 && b2 == MH_MAG64_LE2 && b3 == MH_MAG64_LE3
+      || b0 == MH_MAG64_LE3 && b1 == MH_MAG64_LE2 && b2 == MH_MAG64_LE1 && b3 == MH_MAG64_LE0);
   res: [Utf8String] | #malformed(Utf8String) = if is_elf { scan_elf64(bs) } else if is_macho {
     scan_macho64(bs)
   } else if is_pe_coff(bs) { scan_pe_coff(bs) } else { #malformed("unrecognized native binary format") };
@@ -398,28 +422,26 @@ local synth_test_elf64(sec_name: Utf8String, sec_type: int, sec_sz: int) -> [int
   h2 = push_u64(h1, shoff);
   h3 = push_zeros(h2, 10);
   h4 = push_u16(push_u16(push_u16(h3, ELF64_SHDR_SIZE), 3), 2);
-  b1 = push_zeros(h4, sec_sz);
   b2 = loop i {
-    initial .out = b1;
+    initial .out = push_zeros(h4, sec_sz);
     while i < strtab.len;
     out' = out.push(gb(strtab, i));
   }.out;
-  sh_null = push_zeros(b2, ELF64_SHDR_SIZE);
-  sh_s1 = push_zeros(
-    push_u64(push_u64(push_zeros(push_u32(push_u32(sh_null, 1), sec_type), 16), ELF64_EHDR_SIZE), sec_sz),
-    24,
-  );
-  shstr_name_off = sec_name.byte_len + 2;
-  push_zeros(
+  s1 = push_u64(
     push_u64(
-      push_u64(
-        push_zeros(push_u32(push_u32(sh_s1, shstr_name_off), SHT_STRTAB), 16),
-        ELF64_EHDR_SIZE + sec_sz,
-      ),
-      strtab.len,
+      push_zeros(push_u32(push_u32(push_zeros(b2, ELF64_SHDR_SIZE), 1), sec_type), 16),
+      ELF64_EHDR_SIZE,
     ),
-    24,
-  )
+    sec_sz,
+  );
+  s2 = push_u64(
+    push_u64(
+      push_zeros(push_u32(push_u32(push_zeros(s1, 24), sec_name.byte_len + 2), SHT_STRTAB), 16),
+      ELF64_EHDR_SIZE + sec_sz,
+    ),
+    strtab.len,
+  );
+  push_zeros(s2, 24)
 }
 
 /// Builds a minimal synthetic Mach-O 64 binary with one `(seg, sect)` section of size [sz].
@@ -443,22 +465,35 @@ local synth_test_coff(name: Utf8String, sz: int) -> [int] {
   push_zeros(push_u32(push_zeros(push_u32(s1, sz), 4), sz), 20)
 }
 
-/// Verifies ELF64, Mach-O 64, and PE/COFF static constructor ban, isolation waiver, and clean pass.
+/// Builds a minimal synthetic Mach-O 64 binary with one load command [cmd] of size [cmdsize] and u64 [val].
+local synth_test_macho64_lc(cmd: int, cmdsize: int, val: int) -> [int] {
+  hdr = push_zeros(
+    push_u32(push_u32(push_zeros([MH_MAG64_LE0, MH_MAG64_LE1, MH_MAG64_LE2, MH_MAG64_LE3], 12), 1), cmdsize),
+    8,
+  );
+  push_zeros(push_u64(push_u32(push_u32(hdr, cmd), cmdsize), val), cmdsize - MACHO64_ROUTINES_MIN_SIZE)
+}
+
+/// Verifies ELF64, Mach-O 64 (`LC_UUID`, `LC_ROUTINES_64`), PE/COFF, waivers, and truncation fail-closed.
 ctor_audit_self_test() -> bool {
   elf_bad = synth_test_elf64(".init_array", SHT_INIT_ARRAY, 8);
   elf_ok = synth_test_elf64(".text", SHT_PROGBITS, 8);
-  macho_bad = synth_test_macho64("__DATA_CONST", "__mod_init_func", 8, S_MOD_INIT_FUNC_POINTERS);
-  macho_ok = synth_test_macho64("__TEXT", "__text", 8, S_REGULAR);
   coff_bad = synth_test_coff(".CRT$XCU", 8);
-  coff_ok = synth_test_coff(".text", 8);
-  r1 = audit_binary_ctors(elf_bad, false, false) is #rejected(_);
-  r2 = audit_binary_ctors(elf_bad, true, false) is #waived(_);
-  r3 = audit_binary_ctors(elf_ok, false, false) is #clean;
-  r4 = audit_binary_ctors(macho_bad, false, false) is #rejected(_);
-  r5 = audit_binary_ctors(macho_ok, false, false) is #clean;
-  r6 = audit_binary_ctors(coff_bad, false, false) is #rejected(_);
-  r7 = audit_binary_ctors(coff_bad, false, true) is #waived(_);
-  r8 = audit_binary_ctors(coff_ok, false, false) is #clean;
-  r9 = audit_binary_ctors([1, 2, 3, 4], false, false) is #malformed(_);
-  r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9
+  r1 = audit_binary_ctors(elf_bad, false, false) is #rejected(_)
+    && audit_binary_ctors(elf_bad, true, false) is #waived(_)
+    && audit_binary_ctors(elf_ok, false, false) is #clean;
+  r2 = audit_binary_ctors(
+    synth_test_macho64("__DATA_CONST", "__mod_init_func", 8, S_MOD_INIT_FUNC_POINTERS),
+    false,
+    false,
+  ) is #rejected(_)
+    && audit_binary_ctors(synth_test_macho64("__TEXT", "__text", 8, S_REGULAR), false, false) is #clean
+    && audit_binary_ctors(synth_test_macho64_lc(LC_UUID, 24, 1), false, false) is #clean
+    && audit_binary_ctors(synth_test_macho64_lc(LC_ROUTINES_64, 72, 4096), false, false) is #rejected(_)
+    && audit_binary_ctors(synth_test_macho64_lc(LC_SEGMENT_64, 16, 0), false, false) is #malformed(_);
+  r3 = audit_binary_ctors(coff_bad, false, false) is #rejected(_)
+    && audit_binary_ctors(coff_bad, false, true) is #waived(_)
+    && audit_binary_ctors(synth_test_coff(".text", 8), false, false) is #clean
+    && audit_binary_ctors([1, 2, 3, 4], false, false) is #malformed(_);
+  r1 && r2 && r3
 } test { ctor_audit_self_test() -> true }

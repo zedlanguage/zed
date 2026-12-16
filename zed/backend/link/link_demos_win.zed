@@ -39,9 +39,6 @@ import unit_image.{
 
 /// Standard OS DLL imports shared by both Windows demos (`#0..#2` kernel32, `#3` ws2_32, `#4` bcrypt, `#5`
 /// ntdll, `#6` dead kernel32 `Sleep`).
-///
-/// ## Params
-/// - [img]: Image under construction.
 local add_windows_imports(img: UnitImage) -> UnitImage {
   libs = [LIB_KERNEL32, LIB_KERNEL32, LIB_KERNEL32, LIB_WS2_32, LIB_BCRYPT, LIB_NTDLL, LIB_KERNEL32];
   names = [
@@ -60,11 +57,14 @@ local add_windows_imports(img: UnitImage) -> UnitImage {
   }.cur
 }
 
+/// Appends [b] onto [a].
+local cat_bytes(a: [int], b: [int]) -> [int] = loop i {
+  initial .out = a;
+  while i < b.len;
+  out' = out.push(gb(b, i));
+}.out;
+
 /// Appends a flat stride-6 relocation table `[atom, off, kind, tgt, tgt_kind, addend, ...]` onto [img].
-///
-/// ## Params
-/// - [img]: Image under construction.
-/// - [rs]: Flat relocation descriptors.
 local add_relocs(img: UnitImage, rs: [int]) -> UnitImage = loop i {
   initial .cur = img;
   while i * 6 + 5 < rs.len;
@@ -80,144 +80,235 @@ local add_relocs(img: UnitImage, rs: [int]) -> UnitImage = loop i {
   );
 }.cur;
 
+/// Appends a flat stride-5 zero-addend relocation table `[atom, off, kind, tgt, tgt_kind, ...]` onto [img].
+local add_relocs0(img: UnitImage, rs: [int]) -> UnitImage = loop i {
+  initial .cur = img;
+  while i * 5 + 4 < rs.len;
+  b = i * 5;
+  cur' = ui_add_reloc(cur, gb(rs, b), gb(rs, b + 1), gb(rs, b + 2), gb(rs, b + 3), gb(rs, b + 4), 0);
+}.cur;
+
+/// First half of `x86_64-windows` `main` (prologue through `WriteFile` argument setup).
+local x64_win_main_head() -> [int] = [
+  85,
+  72,
+  137,
+  229,
+  72,
+  131,
+  236,
+  48,
+  185,
+  245,
+  255,
+  255,
+  255,
+  255,
+  21,
+  0,
+  0,
+  0,
+  0,
+  72,
+  137,
+  193,
+  72,
+  141,
+  21,
+  0,
+  0,
+  0,
+  0,
+  76,
+  139,
+  13,
+  0,
+  0,
+  0,
+  0,
+  69,
+  139,
+  1,
+  76,
+  141,
+  76,
+  36,
+  40,
+  72,
+  199,
+  68,
+  36,
+  32,
+  0,
+  0,
+  0,
+  0,
+];
+
+/// Second half of `x86_64-windows` `main` (`WriteFile` call, consistency check, `ExitProcess`).
+local x64_win_main_tail() -> [int] = [
+  255,
+  21,
+  0,
+  0,
+  0,
+  0,
+  72,
+  139,
+  5,
+  0,
+  0,
+  0,
+  0,
+  72,
+  141,
+  13,
+  0,
+  0,
+  0,
+  0,
+  72,
+  57,
+  200,
+  185,
+  42,
+  0,
+  0,
+  0,
+  186,
+  1,
+  0,
+  0,
+  0,
+  15,
+  69,
+  202,
+  232,
+  0,
+  0,
+  0,
+  0,
+  204,
+];
+
+/// Encoded `x86_64-windows` `helper` atom body (`WSAStartup`, `BCryptGenRandom`, `RtlGetVersion`).
+local x64_win_helper_bytes() -> [int] = [
+  72,
+  131,
+  236,
+  40,
+  255,
+  21,
+  0,
+  0,
+  0,
+  0,
+  255,
+  21,
+  0,
+  0,
+  0,
+  0,
+  255,
+  21,
+  0,
+  0,
+  0,
+  0,
+  72,
+  131,
+  196,
+  40,
+  195,
+];
+
+/// Main-atom relocations for `demo_x64_windows`.
+local x64_win_main_relocs() -> [int] = [
+  0,
+  15,
+  R_X64_PC32,
+  0,
+  TGT_IMPORT,
+  -4,
+  0,
+  25,
+  R_X64_PC32,
+  1,
+  TGT_ATOM,
+  -4,
+  0,
+  32,
+  R_X64_GOTPCREL,
+  2,
+  TGT_ATOM,
+  -4,
+  0,
+  55,
+  R_X64_PC32,
+  1,
+  TGT_IMPORT,
+  -4,
+  0,
+  62,
+  R_X64_PC32,
+  3,
+  TGT_ATOM,
+  -4,
+  0,
+  69,
+  R_X64_PC32,
+  1,
+  TGT_ATOM,
+  -4,
+  0,
+  90,
+  R_X64_PLT32,
+  2,
+  TGT_IMPORT,
+  -4,
+];
+
+/// Helper, `fn_table`, and dead-code relocations for `demo_x64_windows`.
+local x64_win_aux_relocs() -> [int] = [
+  5,
+  6,
+  R_X64_PC32,
+  3,
+  TGT_IMPORT,
+  -4,
+  5,
+  12,
+  R_X64_PC32,
+  4,
+  TGT_IMPORT,
+  -4,
+  5,
+  18,
+  R_X64_PC32,
+  5,
+  TGT_IMPORT,
+  -4,
+  6,
+  0,
+  R_X64_ABS64,
+  5,
+  TGT_ATOM,
+  0,
+  7,
+  2,
+  R_X64_PC32,
+  6,
+  TGT_IMPORT,
+  -4,
+];
+
 /// `x86_64-windows` program: `GetStdHandle` + `WriteFile` via `call [rip + IAT]`, `ExitProcess` via a thunk.
 demo_x64_windows() -> UnitImage {
-  // main: push rbp; mov rbp, rsp; sub rsp, 48; mov ecx, -11; call [GetStdHandle]; mov rcx, rax; lea rdx,
-  // [msg]; mov r9, [msg_len@GOT]; mov r8d, [r9]; lea r9, [rsp+40]; mov qword [rsp+32], 0; call [WriteFile];
-  // mov rax, [ptr_table]; lea rcx, [msg]; cmp rax, rcx; mov ecx, 42; mov edx, 1; cmovne ecx, edx; call
-  // ExitProcess; int3
-  main = [
-    85,
-    72,
-    137,
-    229,
-    72,
-    131,
-    236,
-    48,
-    185,
-    245,
-    255,
-    255,
-    255,
-    255,
-    21,
-    0,
-    0,
-    0,
-    0,
-    72,
-    137,
-    193,
-    72,
-    141,
-    21,
-    0,
-    0,
-    0,
-    0,
-    76,
-    139,
-    13,
-    0,
-    0,
-    0,
-    0,
-    69,
-    139,
-    1,
-    76,
-    141,
-    76,
-    36,
-    40,
-    72,
-    199,
-    68,
-    36,
-    32,
-    0,
-    0,
-    0,
-    0,
-    255,
-    21,
-    0,
-    0,
-    0,
-    0,
-    72,
-    139,
-    5,
-    0,
-    0,
-    0,
-    0,
-    72,
-    141,
-    13,
-    0,
-    0,
-    0,
-    0,
-    72,
-    57,
-    200,
-    185,
-    42,
-    0,
-    0,
-    0,
-    186,
-    1,
-    0,
-    0,
-    0,
-    15,
-    69,
-    202,
-    232,
-    0,
-    0,
-    0,
-    0,
-    204,
-  ];
+  main = cat_bytes(x64_win_main_head(), x64_win_main_tail());
   i0 = ui_add_atom(unit_image_new(#x86_64), "main", SEC_TEXT, main, 16, 0);
   i1 = add_windows_imports(add_common_data(i0, "x86_64-windows", R_X64_ABS64));
-  // helper (live through `fn_table`): sub rsp, 40; call [WSAStartup]; call [BCryptGenRandom]; call
-  // [RtlGetVersion]; add rsp, 40; ret
-  helper = [
-    72,
-    131,
-    236,
-    40,
-    255,
-    21,
-    0,
-    0,
-    0,
-    0,
-    255,
-    21,
-    0,
-    0,
-    0,
-    0,
-    255,
-    21,
-    0,
-    0,
-    0,
-    0,
-    72,
-    131,
-    196,
-    40,
-    195,
-  ];
   i2 = ui_add_atom(
-    ui_add_atom(i1, "helper", SEC_TEXT, helper, 16, 0),
+    ui_add_atom(i1, "helper", SEC_TEXT, x64_win_helper_bytes(), 16, 0),
     "fn_table",
     SEC_DATA,
     push_u64([], 0),
@@ -225,92 +316,12 @@ demo_x64_windows() -> UnitImage {
     0,
   );
   i3 = ui_add_atom(i2, "unused_fn", SEC_TEXT, [255, 21, 0, 0, 0, 0, 195], 16, 0);
-  r5 = add_relocs(
-    i3,
-    [
-      0,
-      15,
-      R_X64_PC32,
-      0,
-      TGT_IMPORT,
-      -4,
-      0,
-      25,
-      R_X64_PC32,
-      1,
-      TGT_ATOM,
-      -4,
-      0,
-      32,
-      R_X64_GOTPCREL,
-      2,
-      TGT_ATOM,
-      -4,
-      0,
-      55,
-      R_X64_PC32,
-      1,
-      TGT_IMPORT,
-      -4,
-      0,
-      62,
-      R_X64_PC32,
-      3,
-      TGT_ATOM,
-      -4,
-      0,
-      69,
-      R_X64_PC32,
-      1,
-      TGT_ATOM,
-      -4,
-      0,
-      90,
-      R_X64_PLT32,
-      2,
-      TGT_IMPORT,
-      -4,
-      5,
-      6,
-      R_X64_PC32,
-      3,
-      TGT_IMPORT,
-      -4,
-      5,
-      12,
-      R_X64_PC32,
-      4,
-      TGT_IMPORT,
-      -4,
-      5,
-      18,
-      R_X64_PC32,
-      5,
-      TGT_IMPORT,
-      -4,
-      6,
-      0,
-      R_X64_ABS64,
-      5,
-      TGT_ATOM,
-      0,
-      7,
-      2,
-      R_X64_PC32,
-      6,
-      TGT_IMPORT,
-      -4,
-    ],
-  );
+  r5 = add_relocs(add_relocs(i3, x64_win_main_relocs()), x64_win_aux_relocs());
   ui_set_entry(ui_add_root(ui_add_unwind(ui_add_unwind(r5, 0, 8, 48, 1), 5, 4, 40, 0), 6), 0)
 }
 
-/// `aarch64-windows` program: `adrp/ldr/blr x16` IAT calls, `bl` through IAT thunks, and SEH `.xdata`.
-demo_a64_windows() -> UnitImage {
-  // main: stp; mov x29, sp; sub sp, sp, #32; mov w0, #-11; adrp/ldr/blr GetStdHandle; adrp/add x1 = msg;
-  // adrp/ldr x9 = msg_len@GOT; ldr w2, [x9]; add x3, sp, #16; mov x4, #0; bl WriteFile; adrp/ldr x10 =
-  // ptr_table[0]; adrp/add x11 = msg; cmp; mov x0, #42; mov x12, #1; csel; bl ExitProcess; mov sp, x29; ldp;
-  // ret
+/// Encoded `aarch64-windows` `main` and `helper` instruction bytes.
+local a64_win_code() -> ([int], [int]) {
   main = words_le(
     [
       2847898621,
@@ -342,10 +353,6 @@ demo_a64_windows() -> UnitImage {
       3596551104,
     ],
   );
-  i0 = ui_add_atom(unit_image_new(#aarch64), "main", SEC_TEXT, main, 16, 0);
-  i1 = add_windows_imports(add_common_data(i0, "aarch64-windows", R_A64_ABS64));
-  // helper: stp; mov x29, sp; adrp/ldr/blr WSAStartup; adrp/ldr/blr BCryptGenRandom; bl RtlGetVersion; ldp;
-  // ret
   helper = words_le(
     [
       2847898621,
@@ -361,6 +368,117 @@ demo_a64_windows() -> UnitImage {
       3596551104,
     ],
   );
+  (main, helper)
+}
+
+/// Main-atom relocations for `demo_a64_windows`.
+local a64_win_main_relocs() -> [int] = [
+  0,
+  16,
+  R_A64_PAGE21,
+  0,
+  TGT_IMPORT,
+  0,
+  20,
+  R_A64_LDST64_LO12,
+  0,
+  TGT_IMPORT,
+  0,
+  28,
+  R_A64_PAGE21,
+  1,
+  TGT_ATOM,
+  0,
+  32,
+  R_A64_PAGEOFF12,
+  1,
+  TGT_ATOM,
+  0,
+  36,
+  R_A64_GOTPAGE21,
+  2,
+  TGT_ATOM,
+  0,
+  40,
+  R_A64_GOTPAGEOFF12,
+  2,
+  TGT_ATOM,
+  0,
+  56,
+  R_A64_CALL26,
+  1,
+  TGT_IMPORT,
+  0,
+  60,
+  R_A64_PAGE21,
+  3,
+  TGT_ATOM,
+  0,
+  64,
+  R_A64_LDST64_LO12,
+  3,
+  TGT_ATOM,
+  0,
+  68,
+  R_A64_PAGE21,
+  1,
+  TGT_ATOM,
+  0,
+  72,
+  R_A64_PAGEOFF12,
+  1,
+  TGT_ATOM,
+  0,
+  92,
+  R_A64_CALL26,
+  2,
+  TGT_IMPORT,
+];
+
+/// Helper, `fn_table`, and dead-code relocations for `demo_a64_windows`.
+local a64_win_aux_relocs() -> [int] = [
+  5,
+  8,
+  R_A64_PAGE21,
+  3,
+  TGT_IMPORT,
+  5,
+  12,
+  R_A64_LDST64_LO12,
+  3,
+  TGT_IMPORT,
+  5,
+  20,
+  R_A64_PAGE21,
+  4,
+  TGT_IMPORT,
+  5,
+  24,
+  R_A64_LDST64_LO12,
+  4,
+  TGT_IMPORT,
+  5,
+  32,
+  R_A64_CALL26,
+  5,
+  TGT_IMPORT,
+  6,
+  0,
+  R_A64_ABS64,
+  5,
+  TGT_ATOM,
+  7,
+  0,
+  R_A64_CALL26,
+  6,
+  TGT_IMPORT,
+];
+
+/// `aarch64-windows` program: `adrp/ldr/blr x16` IAT calls, `bl` through IAT thunks, and SEH `.xdata`.
+demo_a64_windows() -> UnitImage {
+  (main, helper) = a64_win_code();
+  i0 = ui_add_atom(unit_image_new(#aarch64), "main", SEC_TEXT, main, 16, 0);
+  i1 = add_windows_imports(add_common_data(i0, "aarch64-windows", R_A64_ABS64));
   i2 = ui_add_atom(
     ui_add_atom(i1, "helper", SEC_TEXT, helper, 16, 0),
     "fn_table",
@@ -370,87 +488,6 @@ demo_a64_windows() -> UnitImage {
     0,
   );
   i3 = ui_add_atom(i2, "unused_fn", SEC_TEXT, words_le([2483027968, 3596551104]), 16, 0);
-  r0 = ui_add_reloc(
-    ui_add_reloc(i3, 0, 16, R_A64_PAGE21, 0, TGT_IMPORT, 0),
-    0,
-    20,
-    R_A64_LDST64_LO12,
-    0,
-    TGT_IMPORT,
-    0,
-  );
-  r1 = ui_add_reloc(
-    ui_add_reloc(r0, 0, 28, R_A64_PAGE21, 1, TGT_ATOM, 0),
-    0,
-    32,
-    R_A64_PAGEOFF12,
-    1,
-    TGT_ATOM,
-    0,
-  );
-  r2 = ui_add_reloc(
-    ui_add_reloc(r1, 0, 36, R_A64_GOTPAGE21, 2, TGT_ATOM, 0),
-    0,
-    40,
-    R_A64_GOTPAGEOFF12,
-    2,
-    TGT_ATOM,
-    0,
-  );
-  r3 = ui_add_reloc(
-    ui_add_reloc(r2, 0, 56, R_A64_CALL26, 1, TGT_IMPORT, 0),
-    0,
-    60,
-    R_A64_PAGE21,
-    3,
-    TGT_ATOM,
-    0,
-  );
-  r4 = ui_add_reloc(
-    ui_add_reloc(r3, 0, 64, R_A64_LDST64_LO12, 3, TGT_ATOM, 0),
-    0,
-    68,
-    R_A64_PAGE21,
-    1,
-    TGT_ATOM,
-    0,
-  );
-  r5 = ui_add_reloc(
-    ui_add_reloc(r4, 0, 72, R_A64_PAGEOFF12, 1, TGT_ATOM, 0),
-    0,
-    92,
-    R_A64_CALL26,
-    2,
-    TGT_IMPORT,
-    0,
-  );
-  r6 = ui_add_reloc(
-    ui_add_reloc(r5, 5, 8, R_A64_PAGE21, 3, TGT_IMPORT, 0),
-    5,
-    12,
-    R_A64_LDST64_LO12,
-    3,
-    TGT_IMPORT,
-    0,
-  );
-  r7 = ui_add_reloc(
-    ui_add_reloc(r6, 5, 20, R_A64_PAGE21, 4, TGT_IMPORT, 0),
-    5,
-    24,
-    R_A64_LDST64_LO12,
-    4,
-    TGT_IMPORT,
-    0,
-  );
-  r8 = ui_add_reloc(
-    ui_add_reloc(r7, 5, 32, R_A64_CALL26, 5, TGT_IMPORT, 0),
-    6,
-    0,
-    R_A64_ABS64,
-    5,
-    TGT_ATOM,
-    0,
-  );
-  r9 = ui_add_reloc(r8, 7, 0, R_A64_CALL26, 6, TGT_IMPORT, 0);
+  r9 = add_relocs0(add_relocs0(i3, a64_win_main_relocs()), a64_win_aux_relocs());
   ui_set_entry(ui_add_root(ui_add_unwind(ui_add_unwind(r9, 0, 12, 48, 1), 5, 8, 16, 1), 6), 0)
 }

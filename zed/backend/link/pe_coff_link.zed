@@ -190,7 +190,7 @@ local pe_addrs(img: UnitImage, gc: GcResult) -> PeAddrs {
   uw = pe_unwind(img, gc, tl.addr, PE_BASE + rdata_rva + xdata_in);
   idt_in = align_up(xdata_in + uw.xdata.len, 4);
   it = pe_import_tables(img, io, rdata_rva, rdata_rva + idt_in);
-  pdata_rva = align_up(rdata_rva + idt_in + it.idt.len + it.ilt.len + it.names.len, PE_SECT_ALIGN);
+  pdata_rva = align_up(rdata_rva + vsize(idt_in + it.idt.len + it.ilt.len + it.names.len), PE_SECT_ALIGN);
   data_rva = align_up(pdata_rva + vsize(uw.begin.len * pdata_sz), PE_SECT_ALIGN);
   dl = ui_layout_section(img, gc, SEC_DATA, PE_BASE + data_rva, ro.addr);
   gp = plan_local_got(img, gc);

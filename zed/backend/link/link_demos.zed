@@ -68,83 +68,82 @@ add_common_data(img: UnitImage, target: Utf8String, abs_kind: int) -> UnitImage 
   ui_add_reloc(ui_add_reloc(i4, 3, 0, abs_kind, 1, TGT_ATOM, 0), 3, 8, abs_kind, 4, TGT_ATOM, 0)
 }
 
+/// Encoded `x86_64-linux` `main` body (`write` banner via syscall, verify GOT/ABS64/PC32, return `42`).
+local x64_linux_main_bytes() -> [int] = [
+  85,
+  72,
+  137,
+  229,
+  184,
+  1,
+  0,
+  0,
+  0,
+  191,
+  1,
+  0,
+  0,
+  0,
+  72,
+  141,
+  53,
+  0,
+  0,
+  0,
+  0,
+  72,
+  139,
+  13,
+  0,
+  0,
+  0,
+  0,
+  72,
+  139,
+  17,
+  15,
+  5,
+  72,
+  139,
+  5,
+  0,
+  0,
+  0,
+  0,
+  72,
+  141,
+  13,
+  0,
+  0,
+  0,
+  0,
+  72,
+  57,
+  200,
+  184,
+  42,
+  0,
+  0,
+  0,
+  186,
+  1,
+  0,
+  0,
+  0,
+  15,
+  69,
+  194,
+  93,
+  195,
+];
+
 /// `x86_64-linux` program: `_start` calls `main`, which `write`s the banner and returns `42` iff consistent.
 demo_x64_linux() -> UnitImage {
   // _start: call main; mov edi, eax; mov eax, 231 (exit_group); syscall
   start = [232, 0, 0, 0, 0, 137, 199, 184, 231, 0, 0, 0, 15, 5];
   i0 = ui_add_atom(unit_image_new(#x86_64), "_start", SEC_TEXT, start, 16, 0);
   i1 = add_common_data(i0, "x86_64-linux", R_X64_ABS64);
-  // main: push rbp; mov rbp, rsp; mov eax, 1; mov edi, 1; lea rsi, [msg]; mov rcx, [msg_len@GOT]; mov rdx,
-  // [rcx]; syscall; mov rax, [ptr_table]; lea rcx, [msg]; cmp rax, rcx; mov eax, 42; mov edx, 1; cmovne eax,
-  // edx; pop rbp; ret
-  main = [
-    85,
-    72,
-    137,
-    229,
-    184,
-    1,
-    0,
-    0,
-    0,
-    191,
-    1,
-    0,
-    0,
-    0,
-    72,
-    141,
-    53,
-    0,
-    0,
-    0,
-    0,
-    72,
-    139,
-    13,
-    0,
-    0,
-    0,
-    0,
-    72,
-    139,
-    17,
-    15,
-    5,
-    72,
-    139,
-    5,
-    0,
-    0,
-    0,
-    0,
-    72,
-    141,
-    13,
-    0,
-    0,
-    0,
-    0,
-    72,
-    57,
-    200,
-    184,
-    42,
-    0,
-    0,
-    0,
-    186,
-    1,
-    0,
-    0,
-    0,
-    15,
-    69,
-    194,
-    93,
-    195,
-  ];
-  i2 = ui_add_atom(i1, "main", SEC_TEXT, main, 16, 0);
+  i2 = ui_add_atom(i1, "main", SEC_TEXT, x64_linux_main_bytes(), 16, 0);
   i3 = ui_add_atom(i2, "unused_fn", SEC_TEXT, [204, 204, 204, 195], 16, 0);
   r0 = ui_add_reloc(i3, 0, 1, R_X64_PLT32, 5, TGT_ATOM, -4);
   r1 = ui_add_reloc(
@@ -160,15 +159,8 @@ demo_x64_linux() -> UnitImage {
   ui_set_entry(ui_add_unwind(r2, 5, 4, 0, 1), 0)
 }
 
-/// `aarch64-linux` program: `_start` `bl main`; `main` writes the banner and tail-checks via `helper`.
-demo_a64_linux() -> UnitImage {
-  // _start: bl main; movz x8, #94 (exit_group); svc #0
-  start = words_le([2483027968, 3531606984, 3556769793]);
-  i0 = ui_add_atom(unit_image_new(#aarch64), "_start", SEC_TEXT, start, 16, 0);
-  i1 = add_common_data(i0, "aarch64-linux", R_A64_ABS64);
-  // main: stp x29, x30, [sp, #-16]!; mov x29, sp; mov x0, #1; adrp x1, msg; add x1, x1, :lo12:msg; adrp x9,
-  // :got:msg_len; ldr x9, [x9, :got_lo12:msg_len]; ldr x2, [x9]; mov x8, #64; svc #0; bl helper; ldp x29,
-  // x30, [sp], #16; ret
+/// Encoded `aarch64-linux` `main` and `helper` instruction bytes.
+local a64_linux_code() -> ([int], [int]) {
   main = words_le(
     [
       2847898621,
@@ -186,8 +178,6 @@ demo_a64_linux() -> UnitImage {
       3596551104,
     ],
   );
-  // helper: adrp x9, ptr_table; ldr x10, [x9, :lo12:]; adrp x11, msg; add x11, x11, :lo12:msg; cmp x10, x11;
-  // mov x0, #42; mov x12, #1; csel x0, x0, x12, eq; ret
   helper = words_le(
     [
       2415919113,
@@ -201,6 +191,16 @@ demo_a64_linux() -> UnitImage {
       3596551104,
     ],
   );
+  (main, helper)
+}
+
+/// `aarch64-linux` program: `_start` `bl main`; `main` writes the banner and tail-checks via `helper`.
+demo_a64_linux() -> UnitImage {
+  // _start: bl main; movz x8, #94 (exit_group); svc #0
+  start = words_le([2483027968, 3531606984, 3556769793]);
+  i0 = ui_add_atom(unit_image_new(#aarch64), "_start", SEC_TEXT, start, 16, 0);
+  i1 = add_common_data(i0, "aarch64-linux", R_A64_ABS64);
+  (main, helper) = a64_linux_code();
   i2 = ui_add_atom(ui_add_atom(i1, "main", SEC_TEXT, main, 16, 0), "helper", SEC_TEXT, helper, 16, 0);
   i3 = ui_add_atom(i2, "unused_fn", SEC_TEXT, words_le([3596551104]), 16, 0);
   r0 = ui_add_reloc(
@@ -251,77 +251,76 @@ demo_a64_linux() -> UnitImage {
   ui_set_entry(ui_add_unwind(r4, 5, 8, 16, 1), 0)
 }
 
+/// Encoded `x86_64-macos` `_main` body (calls `_write` via stub + chained `__got` and returns `42`).
+local x64_macos_main_bytes() -> [int] = [
+  85,
+  72,
+  137,
+  229,
+  191,
+  1,
+  0,
+  0,
+  0,
+  72,
+  141,
+  53,
+  0,
+  0,
+  0,
+  0,
+  72,
+  139,
+  13,
+  0,
+  0,
+  0,
+  0,
+  72,
+  139,
+  17,
+  232,
+  0,
+  0,
+  0,
+  0,
+  72,
+  139,
+  5,
+  0,
+  0,
+  0,
+  0,
+  72,
+  141,
+  13,
+  0,
+  0,
+  0,
+  0,
+  72,
+  57,
+  200,
+  184,
+  42,
+  0,
+  0,
+  0,
+  186,
+  1,
+  0,
+  0,
+  0,
+  15,
+  69,
+  194,
+  93,
+  195,
+];
+
 /// `x86_64-macos` program: `_main` calls `_write` through `__stubs` + chained-bind `__got` and returns `42`.
 demo_x64_macos() -> UnitImage {
-  // _main: push rbp; mov rbp, rsp; mov edi, 1; lea rsi, [msg]; mov rcx, [msg_len@GOT]; mov rdx, [rcx]; call
-  // _write; mov rax, [ptr_table]; lea rcx, [msg]; cmp rax, rcx; mov eax, 42; mov edx, 1; cmovne eax, edx; pop
-  // rbp; ret
-  main = [
-    85,
-    72,
-    137,
-    229,
-    191,
-    1,
-    0,
-    0,
-    0,
-    72,
-    141,
-    53,
-    0,
-    0,
-    0,
-    0,
-    72,
-    139,
-    13,
-    0,
-    0,
-    0,
-    0,
-    72,
-    139,
-    17,
-    232,
-    0,
-    0,
-    0,
-    0,
-    72,
-    139,
-    5,
-    0,
-    0,
-    0,
-    0,
-    72,
-    141,
-    13,
-    0,
-    0,
-    0,
-    0,
-    72,
-    57,
-    200,
-    184,
-    42,
-    0,
-    0,
-    0,
-    186,
-    1,
-    0,
-    0,
-    0,
-    15,
-    69,
-    194,
-    93,
-    195,
-  ];
-  i0 = ui_add_atom(unit_image_new(#x86_64), "main", SEC_TEXT, main, 16, 0);
+  i0 = ui_add_atom(unit_image_new(#x86_64), "main", SEC_TEXT, x64_macos_main_bytes(), 16, 0);
   i1 = add_common_data(i0, "x86_64-macos", R_X64_ABS64);
   i2 = ui_add_import(ui_add_import(i1, LIB_LIBSYSTEM, "write", 0), LIB_LIBSYSTEM, "abort", 0);
   // Dead `unused_fn` (call _abort) is swept by `--gc-sections`, so `_abort` never reaches the import table.
