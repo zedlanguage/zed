@@ -14,6 +14,9 @@ use crate::rt_linalg_buf::{
 };
 use crate::rt_shims::{atoms_ref, ctx_mut};
 
+#[path = "rt_linalg_ml.rs"]
+mod rt_linalg_ml;
+
 /// Static-shape 3-register Cranelift linalg kernel C-ABI function pointer.
 type StaticLinalgFn = extern "C" fn(*const f64, *const f64, *mut f64) -> i64;
 /// Compiled GF(2) XOR swizzle address evaluator `(r, c) -> phys_elem_offset`.
@@ -34,6 +37,15 @@ pub(crate) mod op_tag {
     pub(crate) const CROSS7: u32 = 11;
     pub(crate) const DYN_SOLVE: u32 = 12;
     pub(crate) const DYN_INV: u32 = 13;
+    pub(crate) const ML_Q4_Q8_GEMV: u32 = 20;
+    pub(crate) const ML_LINEAR_FWD: u32 = 21;
+    pub(crate) const ML_LINEAR_DW: u32 = 22;
+    pub(crate) const ML_LINEAR_DX: u32 = 23;
+    pub(crate) const ML_LINEAR_DB: u32 = 24;
+    pub(crate) const ML_RMS_NORM: u32 = 25;
+    pub(crate) const ML_ADAMW: u32 = 26;
+    pub(crate) const ML_ELEM_MAP: u32 = 27;
+    pub(crate) const ML_MHA_ATTN: u32 = 28;
 }
 
 /// Dispatches a dynamic-dimension native Cranelift linalg kernel.
@@ -60,6 +72,13 @@ pub(crate) unsafe extern "C" fn zed_jit_linalg_dyn_f64(
         let (Some(c), at) = (ctx_mut(ctx), atoms_ref(atoms)) else {
             return Word::atom(builtin_atom::TYPE_MISMATCH);
         };
+        if kernel_fn == 0 {
+            return Word::atom(at.type_mismatch);
+        }
+        let kfn: DynLinalgFn = std::mem::transmute(kernel_fn);
+        if op >= op_tag::ML_Q4_Q8_GEMV {
+            return rt_linalg_ml::dispatch_ml_op(c, at, kfn, op, (a_tag, a_pay), (b_tag, b_pay));
+        }
         let wa = Word::from_raw_parts(a_tag, a_pay);
         let wb = Word::from_raw_parts(b_tag, b_pay);
         let inputs = if op == op_tag::DYN_INV {
@@ -70,10 +89,6 @@ pub(crate) unsafe extern "C" fn zed_jit_linalg_dyn_f64(
         if let Some(err) = propagate_borrowed_atoms(c, at, inputs) {
             return err;
         }
-        if kernel_fn == 0 {
-            return Word::atom(at.type_mismatch);
-        }
-        let kfn: DynLinalgFn = std::mem::transmute(kernel_fn);
         dispatch_dyn_op(c, at, kfn, op, (dim_atom, sing_atom), (wa, wb))
     }
 }

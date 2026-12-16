@@ -316,7 +316,7 @@ pub(crate) fn try_define_linalg_func<M: Module>(
     fb_ctx: &mut FunctionBuilderContext,
 ) -> Result<bool, CodegenError> {
     let Some(tag) = mctx.zir.linalg_tag_of(meta.zir_id).cloned() else {
-        return Ok(false);
+        return super::ml_bridge::try_define_ml_func(mctx, meta, fb_ctx);
     };
     let (sig, fuel_worker) = top_func_signature(mctx, meta);
     if fuel_worker.is_some() {

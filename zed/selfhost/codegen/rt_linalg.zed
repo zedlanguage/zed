@@ -1,6 +1,10 @@
 //! C-ABI runtime marshaling shims bridging Zed `PVec` / `Record` `Word` values to linalg kernels (`R6-02a`).
 //!
 //! Mirrors: crates/zed-codegen/src/rt_linalg.rs
+//!
+//! Mirrors: crates/zed-codegen/src/rt_linalg_ml.rs
+//!
+//! Mirrors: crates/zed-codegen/src/rt_linalg_ml_ext.rs
 
 import codegen.rt_coll.{propagate_borrowed_atoms};
 
@@ -62,6 +66,33 @@ OP_LINALG_DYN_SOLVE = 12;
 
 /// Operation tag: dense matrix inverse (`13`).
 OP_LINALG_DYN_INV = 13;
+
+/// Operation tag: Q4_0 x Q8_0 quantized GEMV (`20`).
+OP_LINALG_ML_Q4_Q8_GEMV = 20;
+
+/// Operation tag: dense flat linear forward (`21`).
+OP_LINALG_ML_LINEAR_FWD = 21;
+
+/// Operation tag: dense flat linear weight gradient (`22`).
+OP_LINALG_ML_LINEAR_DW = 22;
+
+/// Operation tag: dense flat linear input gradient (`23`).
+OP_LINALG_ML_LINEAR_DX = 23;
+
+/// Operation tag: dense flat linear bias gradient (`24`).
+OP_LINALG_ML_LINEAR_DB = 24;
+
+/// Operation tag: two-pass RMSNorm (`25`).
+OP_LINALG_ML_RMS_NORM = 25;
+
+/// Operation tag: fused 3-output AdamW (`26`).
+OP_LINALG_ML_ADAMW = 26;
+
+/// Operation tag: elementwise `f64` vector map (`27`).
+OP_LINALG_ML_ELEM_MAP = 27;
+
+/// Operation tag: multi-head causal attention (`28`).
+OP_LINALG_ML_MHA_ATTN = 28;
 
 /// Evaluates strict left-to-right IEEE-754 dense `f64` GEMM `(m, k) * (k, n) -> (m, n)`.
 eval_dyn_gemm_f64(a: [f64], b: [f64], m: int, k: int, n: int) -> [f64] = loop r {

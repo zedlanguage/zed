@@ -56,6 +56,8 @@ import codegen.linalg.tiling.{
   verify_tiled_layout_partition,
 };
 
+import codegen.linalg.ml_pushdown.{encode_ml_dim, eval_ml_rms_norm_ref, is_ml_pushdown_op, ml_pushdown_smoke};
+
 /// Smoke-checks dense GEMM planning, CLIF dump, and reference evaluation end-to-end.
 linalg_module_smoke() -> #ok(Utf8String) | #err(LinalgLowerError) {
   a = dense_mat_row_major(2, 2, #f64);
