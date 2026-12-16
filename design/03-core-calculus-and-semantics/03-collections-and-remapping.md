@@ -332,16 +332,30 @@ Universal PE (`S0`).
      `m.topK(k, by: f)` / `m.bottomK(k, by: f)` complete extrema selection
      (alongside `.fold(init, f)`, `.foldr(init, f)`, `.reduce(op, init)`, and
      `.toArray`).
-3. **Pattern-Driven Collection, Complement-Narrowed Partitioning & Sequence Queries:**
-   - `m.whereMap(f)` drops `#none` results in one fused pass. First-class
-     pattern collection `m.collect { Pat [where guard] -> expr, ... }`
-     implicitly discards non-matching entries, narrows arm bindings, and fuses
-     without intermediate allocation.
+3. **Pattern-Driven `for ... where match`, Complement-Narrowed Partitioning & Sequence Queries:**
+   - `m.whereMap(f)` drops `#none` results in one fused pass (pure stdlib-pushable
+     combinator for passing first-class functions `V -> W | #none`).
+   - First-class **`for <gens> where match [scrutinee] { Pat [where guard] -> expr, ... }`**
+     evolves Zed's `for ... where` comprehension into a zero-sentinel-ambiguity
+     pattern filter and projection: non-matching elements are discarded
+     structurally (allowing `#none` as an ordinary arm result), plain `match`
+     remains 100% exhaustive everywhere, and the checker flags unreachable arms
+     and always-empty `where match` (while preserving exact `L` / `len` when
+     unguarded arms cover 100% of the scrutinee's type). Both the **implicit
+     single-generator shorthand** (`for e in events where match { ... }`,
+     targeting `e` or `v` in `k -> v in m`; rejected on multi-generator heads
+     with a tuple hint) and the **explicit scrutinee form** (`where match e.kind { ... }`,
+     `where match (a, b) { ... }`) are supported; desugars in front-end
+     elaboration into core `discard`/`fam` + `Gamma` match with zero new ZIR
+     nodes and full `cross_fn_fuse` zero-RAM deforestation.
    - `m.partition(p)` splits in a single fused pass and **complement-narrows**
      type predicates (`m.partition(v -> v is T)` yields
      `(Coll(V & T), Coll(V \ T))`). `m.partitionMap(f)` splits a closed atom
-     union into per-tag narrowed collections. `.where(p)` is the canonical
-     morphism/sequence filter (with `.filter(p)` as a sequence alias).
+     union into per-tag narrowed collections.
+   - **Canonical `.where(p)` (`.filter` deprecated):** `.where(p)` is the sole
+     canonical Zed filter across arrays, sets, maps, and ranges (preserving
+     morphism keys and `OrderTable` subsequence facts). Legacy `.filter(p)` is
+     deprecated with a warning and machine-applicable repair to `.where(p)`.
    - Order-sensitive slicing, runs, windows & dedup: `xs.takeWhile(p)`,
      `xs.dropWhile(p)`, `xs.span(p)`, `xs.splitWhen(p)`, `xs.splitBy(sep)`,
      $O(n + m)$ Two-Way/KMP `startsWith`/`endsWith`/`containsSubseq`/`indexOfSubseq`
@@ -355,8 +369,13 @@ Universal PE (`S0`).
 <pre><code><i>// Complement-narrowed single-pass split (zero intermediate allocation):</i>
 (good, bad) = results.partition(v -&gt; !(v <b>is</b> <b>#atom</b>));
 
-<i>// Pattern-driven fused filter + projection:</i>
-bigErrs = events.collect { <b>#timeout</b>(ms:) <b>where</b> ms &gt; 500 -&gt; ms };
+<i>// Implicit &amp; explicit `for ... where match` (zero `#none` sentinel ambiguity):</i>
+bigErrs = <b>for</b> e <b>in</b> events <b>where</b> <b>match</b> {
+  <b>#timeout</b>(ms:) <b>where</b> ms &gt; 500 -&gt; ms * 2,
+  <b>#ioError</b>(code:) -&gt; code,
+};
+
+okKinds = <b>for</b> e <b>in</b> events <b>where</b> <b>match</b> e.kind { <b>#ok</b>(v) -&gt; v };
 
 <i>// Parallel temporal short-circuit quantifiers with element narrowing:</i>
 ok = records.all(r -&gt; r.checksum_ok()) &amp;&amp;&amp; records.none(r -&gt; r.data <b>is</b> <b>#corrupt</b>);</code></pre>
