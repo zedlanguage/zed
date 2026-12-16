@@ -40,17 +40,25 @@ Unannotated numeric literals and unitless values carry no unit fact; they act as
 
 The argument to `units(...)`, `assumedUnits(...)`, and `.to(...)` must be a compile-time string matching the `UnitText` grammar:
 
-<pre><code><b>type</b> NonzeroDigit = <b>Utf8String</b> matching <b>grammar</b> { "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" };
+<pre><code><b>type</b> LowNz = <b>Utf8String</b> matching <b>grammar</b> { "1" | "2" | "3" | "4" | "5" };
+
+<b>type</b> HighNz = <b>Utf8String</b> matching <b>grammar</b> { "6" | "7" | "8" | "9" };
+
+<b>type</b> NonzeroDigit = <b>Utf8String</b> matching <b>grammar</b> { LowNz | HighNz };
 
 <b>type</b> Nonzero = <b>Utf8String</b> matching <b>grammar</b> { "0"* NonzeroDigit digit* };
 
-<b>type</b> UnitSym = <b>Utf8String</b> matching <b>grammar</b> { "°" alpha* | "%" | "℃" | "′" | "″" | "'" | "\"" };
+<b>type</b> UnitQuote = <b>Utf8String</b> matching <b>grammar</b> { "′" | "″" | "'" | "\"" };
+
+<b>type</b> UnitSym = <b>Utf8String</b> matching <b>grammar</b> { "°" alpha* | "%" | "℃" | UnitQuote };
 
 <b>type</b> UnitName = <b>Utf8String</b> matching <b>grammar</b> { alpha (alpha | digit | "_")* | UnitSym };
 
 <b>type</b> UnitKind = <b>Utf8String</b> matching <b>grammar</b> { "#" alpha (alpha | digit | "_")* };
 
-<b>type</b> UnitPower = <b>Utf8String</b> matching <b>grammar</b> { "-"? digit+ | "(" "-"? digit+ "/" Nonzero ")" };
+<b>type</b> SignedInt = <b>Utf8String</b> matching <b>grammar</b> { "-"? digit+ };
+
+<b>type</b> UnitPower = <b>Utf8String</b> matching <b>grammar</b> { SignedInt | "(" SignedInt "/" Nonzero ")" };
 
 <b>type</b> UnitFactor = <b>Utf8String</b> matching <b>grammar</b> { UnitName ("^" UnitPower)? };
 
@@ -60,9 +68,13 @@ The argument to `units(...)`, `assumedUnits(...)`, and `.to(...)` must be a comp
 
 <b>type</b> UnitLinear = <b>Utf8String</b> matching <b>grammar</b> { (UnitProduct | "1") ("/" UnitDenom)? };
 
-<b>type</b> UnitLog = <b>Utf8String</b> matching <b>grammar</b> { ("log10" | "log2" | "log") "(" UnitLinear ")" };
+<b>type</b> LogOp = <b>Utf8String</b> matching <b>grammar</b> { "log10" | "log2" | "log" };
 
-<b>type</b> UnitText = <b>Utf8String</b> matching <b>grammar</b> { UnitLog | UnitLinear (" " UnitKind)? | UnitKind | "" };</code></pre>
+<b>type</b> UnitLog = <b>Utf8String</b> matching <b>grammar</b> { LogOp "(" UnitLinear ")" };
+
+<b>type</b> UnitTagged = <b>Utf8String</b> matching <b>grammar</b> { UnitLinear (" " UnitKind)? };
+
+<b>type</b> UnitText = <b>Utf8String</b> matching <b>grammar</b> { UnitLog | UnitTagged | UnitKind | "" };</code></pre>
 
 *Normative grammar constraints:*
 - Accepted examples: `"m^2 s^-1"`, `"kg m/s^2"`, `"J/(kg K)"`, `"m^(3/2)"`, `"1/s"`, `""`, `"μm"`, `"Å"`, `"kΩ"`, `"%"`, `"°C"`, `"N m #torque"`, `"#ratio"`, `"log(m)"`, `"log10(mol/L)"`, `"log2(1/s)"`, `"log(1)"`, `"char16"`.

@@ -91,11 +91,16 @@ ringInit: (entries: <b>u32</b>) -&gt; Ptr(Ring) | <b>#none</b> <b>with</b> relea
 );
 
 <b><i>@foreign</i></b>("uringshim", "submit_read")
-submitRead: (ring: Ptr(Ring), fd: <b>i32</b>, offset: <b>u64</b>, page: Ptr(Page) <b>with</b> held(by: ring, aligned: 4096)) -&gt; <b>i32</b>
-  | <b>#lost</b>;
+submitRead: (
+  ring: Ptr(Ring),
+  fd: <b>i32</b>,
+  offset: <b>u64</b>,
+  page: Ptr(Page) <b>with</b> held(by: ring, aligned: 4096),
+) -&gt; <b>i32</b> | <b>#lost</b>;
 
 <b><i>@foreign</i></b>("uringshim", "wait_read")
-waitRead: (ring: Ptr(Ring)) -&gt; (<b>i32</b>, Ptr(Page) | <b>#none</b> <b>with</b> arg(1) <b>with</b> handedBack()) | <b>#lost</b>;
+waitRead: (ring: Ptr(Ring)) -&gt; (<b>i32</b>, Ptr(Page) | <b>#none</b> <b>with</b> arg(1) <b>with</b> handedBack())
+  | <b>#lost</b>;
 
 <b><i>@foreign</i></b>("uringshim", "unregister_pages")
 unregisterPages: (ring: Ptr(Ring) <b>with</b> dropsHeld()) -&gt; <b>i32</b> | <b>#lost</b>;</code></pre>

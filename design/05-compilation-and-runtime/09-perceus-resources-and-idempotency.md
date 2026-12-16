@@ -14,7 +14,8 @@ Any built-in or user-defined resource type `R` participates in Perceus resource 
 
 <pre><code>interface ResourceSpec(R, Cfg, E) {
   init: (cfg: Cfg) -&gt; R | E,
-  onError: (r: R, err: FailureAtom) -&gt; (),  <i>// optional (`@borrowed` r); default: no-op (does NOT close!)</i>
+  <i>// optional (`@borrowed` r); default: no-op (does NOT close!)</i>
+  onError: (r: R, err: FailureAtom) -&gt; (),
   close: (r: R) -&gt; (),  <i>// idempotentWrite: true by default!</i>
 }</code></pre>
 

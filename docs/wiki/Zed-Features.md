@@ -84,7 +84,7 @@ Modern RAM access is orders of magnitude slower than CPU registers. In Zed, all 
 - **Spreadsheet-style incrementality (`@memoized` / DBSP) with early cutoff:** Annotating a derived query `@memoized` compiles it into an incremental DBSP Z-set dataflow graph. Editing a single input row propagates only the $O(|\Delta|)$ dirty cone and cuts off early whenever an intermediate aggregate value is unchanged.
 
 <pre><code><i>// 1. Cross-function producer -&gt; consumer: `.where`/`.map` pipelines and 2-input zipped</i>
-<i>//    producers fuse into `&gt;&lt; (+)` consumers in CPU registers with 0 B intermediate heap RAM.</i>
+<i>//    producers fuse into `&gt;&lt; (+)` consumers in CPU registers (0 B intermediate heap RAM).</i>
 active_scores(xs: [<b>int</b>], cutoff: <b>int</b>) -&gt; [<b>int</b>] =
   xs.where(x -&gt; x &gt;= cutoff).map(x -&gt; x * 2).orderedValues;
 
@@ -97,15 +97,16 @@ zip_products(xs: [<b>int</b>], ys: [<b>int</b>]) -&gt; [<b>int</b>] =
 
 sum_all(ys: [<b>int</b>]) -&gt; <b>int</b> = ys &gt;&lt; (+) <b>else</b> <b>#empty</b> -&gt; 0;
 
+<i>// 0 B intermediate heap allocation across both fused pipelines</i>
 fused_total(xs: [<b>int</b>], ys: [<b>int</b>]) -&gt; <b>int</b> =
-  sum_all(active_scores(xs, 10)) + sum_all(zip_products(xs, ys));  <i>// 0 B intermediate heap allocation</i>
+  sum_all(active_scores(xs, 10)) + sum_all(zip_products(xs, ys));
 
 <i>// 2. Perceus RC == 1 in-place mutation: non-aliasing fallback keeps `xs` uniquely owned</i>
 <i>//    (`RC == 1`) so `.set` updates the backing buffer in O(1) with zero array copies.</i>
 set_in_place(xs: [<b>int</b>], idx: <b>int</b>, val: <b>int</b>) -&gt; [<b>int</b>] =
   xs.set(idx, val) <b>else</b> <b>#outOfBounds</b> -&gt; [];
 
-<i>// 3. Speculative parallel search &amp; parallel short-circuiting boolean (cancels loser automatically)</i>
+<i>// 3. Speculative parallel search &amp; parallel short-circuiting boolean (auto-cancels loser)</i>
 both_ok(a: Data, b: Data) -&gt; <b>bool</b> = heavy_check(a) &amp;&amp;&amp; heavy_check(b);
 first_prime_from(n: <b>int</b>) -&gt; <b>int</b> | <b>#notFound</b> = (<b>for</b> i <b>in</b> n.. { i }).where(is_prime).first;
 
@@ -160,12 +161,12 @@ Beyond explicit recurrences, `zed-opt` automatically transforms general loops, f
   - Matching left/right folds (Third Homomorphism Theorem / AUX-homsynth) $\to$ synthesized parallel list homomorphism.
   - Monotone relational `fix` $\to$ semi-naive delta fixpoints; closed-semiring graph closure $\to$ Tarjan-SCC block-triangular Bellman closure; selective + superior semirings (shortest paths, Viterbi) $\to$ $O((V + E) \log V)$ Knuth–Dijkstra best-first fixpoint; unbalanced tree folds $\to$ $O(\log^2 n)$-span rake-compress contraction; CALM-monotone subgraphs $\to$ coordination-free parallel execution; exact `int`/`rat` discrete convolutions $\to$ exact $O(n \log n)$ NTT + CRT.
 
-<pre><code><i>// 1. Naive recursive Fibonacci -&gt; automatically lowered to O(log n) companion-matrix squaring</i>
+<pre><code><i>// 1. Naive recursive Fibonacci -&gt; automatically lowered to O(log n) matrix squaring</i>
 <i>//    (exact arbitrary-precision BigInt, zero exponential recursion).</i>
 fib(n: <b>int</b>) -&gt; <b>int</b> = <b>if</b> n &lt;= 1 { n } <b>else</b> { fib(n - 1) + fib(n - 2) };
 
 <i>// 2. Naive recursive Levenshtein -&gt; automatically lowered to tiled 2D affine wavefront</i>
-<i>//    with O(min(m, n)) frontier ring, SIMD anti-diagonal strips, and multicore tile dispatch.</i>
+<i>//    with O(min(m, n)) frontier ring, SIMD anti-diagonal strips, and multicore tiles.</i>
 lev(i: <b>int</b>, j: <b>int</b>, a: [<b>int</b>], b: [<b>int</b>]) -&gt; <b>int</b> =
   <b>if</b> i &lt;= 0 { j }
   <b>else</b> <b>if</b> j &lt;= 0 { i }
@@ -180,14 +181,14 @@ lev(i: <b>int</b>, j: <b>int</b>, a: [<b>int</b>], b: [<b>int</b>]) -&gt; <b>int
     }
   };
 
-<i>// 3. Array-builder recurrence -&gt; identical scalar ring (1D) or affine wavefront (d-D) lowering.</i>
+<i>// 3. Array-builder recurrence -&gt; identical 1D scalar ring or d-D affine wavefront lowering.</i>
 fib_builder(n: <b>int</b>[0..=16384]) -&gt; <b>int</b> {
   f[i <b>in</b> 2..=n] = f[i - 1] + f[i - 2] <b>with</b> f[0] = 0, f[1] = 1;
   f[n] <b>else</b> <b>#notFound</b> -&gt; 0
 }
 
-<i>// 4. Nested loop: inner invariant reduction hoisted O(N^2) -&gt; O(N), `j mod u` strength-reduced</i>
-<i>//    to zero-idiv wraparound SIMD, and outer independent updates auto-vectorized/parallelized.</i>
+<i>// 4. Nested loop: invariant reduction hoisted O(N^2) -&gt; O(N), `j mod u` strength-reduced</i>
+<i>//    to zero-idiv wraparound SIMD, and outer independent updates auto-vectorized/parallel.</i>
 nested_sum(n: <b>int</b>[1..=10000], u: <b>int</b>[1..], r: <b>int</b>[0..&lt;10000]) -&gt; <b>int</b> {
   a = <b>for</b> i <b>in</b> 0..&lt;n {
     inner = <b>loop</b> j {
@@ -310,12 +311,12 @@ One single variance law governs functions, arrays, tensors, strings, maps, sets,
 - **Single-origin loop generations (`acc` vs. `acc'`):** Inside a loop body, `acc` *always* means the value entering the current iteration, and `acc'` *always* means the updated value for the next iteration (DAG-scheduled after `acc' = ...` computes). Ending a Form 3 loop with `acc'` returns the final updated value (while ending with `acc` returns the penultimate value); Form 2 loops may also dot-expose `.acc'` and read `loop { ... }.acc'` on exit.
 - **Uniform syntax & single-`else` multi-arm failure handling:** Zero implicit numeric conversions, zero null, zero exceptions. Fallible expressions handle errors in **one single `else` clause** — comma-separated `expr else #outOfBounds -> -1, #divByZero -> 0, _ -> -2` (or braced `else { #a -> x, #b -> y }` or `else (#a | #b) -> x`), where wildcard `_ -> ...` (or `#_ -> ...`) matches any remaining failure atom from `expr` without re-catching atoms produced by earlier arms; bare `else val` (`E_SYN_BARE_ELSE`) and chained `else ... else ...` (`E_SYNTAX_CHAINED_ELSE`) are rejected fail-closed at parse. Also features UFCS (`x.f(a)`), canonical punning (`x:`), named & default parameters, partial currying via `...`, infix calls via `~name~` (zero custom precedence tables), and explicitly parenthesized operator patterns `(0..=9)` / `(-1 | 10)`.
 
-<pre><code><i>// Predicate `where` refinements &amp; coalesced IntervalSet type test (branchless bitmask / range check)</i>
+<pre><code><i>// Predicate `where` refinements &amp; coalesced IntervalSet test (branchless bitmask / range)</i>
 <b>type</b> EvenByte = (b: <b>int</b>[0..=255] <b>where</b> b <b>mod</b> 2 == 0);
 <b>type</b> EscapeCp = <b>int</b>[0..&lt;32, 92, 127..=159, 8234..=8238];
 needs_escape(cp: <b>int</b>) -&gt; <b>bool</b> = cp <b>is</b> EscapeCp;
 
-<i>// Single-`else` multi-arm failure handling (`_` catches remaining atoms without re-catching arms;</i>
+<i>// Single-`else` multi-arm failure handling (`_` catches remaining atoms cleanly;</i>
 <i>// bare `else` and chained `else ... else ...` are rejected at parse)</i>
 compute_rate(divisors: [<b>int</b>], slot: <b>int</b>) -&gt; <b>int</b> | <b>#outOfBounds</b> | <b>#divByZero</b> {
   d = divisors[slot];
@@ -334,7 +335,7 @@ prefix_and_total(xs: [EvenByte]) -&gt; ([<b>int</b>], <b>int</b>, <b>int</b>) {
   (ps, sum_par, sum_seq)
 }
 
-<i>// Named atom family + exact lookup map (`&lt;-&gt;` bijective map with `.inv` planned post-v0.0.1)</i>
+<i>// Named atom family + exact lookup map (`&lt;-&gt;` bijective map with `.inv` planned soon)</i>
 <b>type</b> JoinKind = <b>#inner</b> | <b>#left</b> | <b>#right</b> | <b>#outer</b>;
 JOIN_CODE: JoinKind -&gt;? <b>int</b> = { <b>#inner</b> -&gt; 0, <b>#left</b> -&gt; 1, <b>#right</b> -&gt; 2, <b>#outer</b> -&gt; 3 };
 encode_join(kind: JoinKind) -&gt; <b>int</b> | <b>#notFound</b> = JOIN_CODE[kind];
@@ -396,7 +397,8 @@ Zed has no global type-class instance table or orphan-rule diamond problems:
 - **Rejected leakage vectors:** Secret-indexed array/map lookups, secret-sized allocations, variable-width UTF-8/UTF-16 secret strings, non-constant `div`/`mod`, floats, `rat`, and `int` outside 128 bits are rejected statically with exact constant-time repairs (explicit scan or `ctDivRem`; fixed-layout binary grammars over full-width integers are permitted).
 - **Backend preservation, DIT hardware, & return wiping:** Secret bits persist through every ZIR pass (re-verified after each pass), lowering to GPR `cmov`/`csel` (`select_spectre_guard`), `i8x16` `bitselect`, and constant-time Barrett/GM division. A post-emit machine-code verifier audits the final instructions, AArch64 enables `PSTATE.DIT` (x86-64 probes Intel `DOIT`), and every secret register, stack slot, and heap buffer is automatically wiped on return.
 
-<pre><code><i>// Structural algebraic theory (interface + law) with explicit model value (zero global coherence search)</i>
+<pre><code><i>// Structural algebraic theory (interface + law) with explicit model value</i>
+<i>// (zero global coherence search)</i>
 interface Monoid(T) {
   zero: T,
   combine: (T, T) -&gt; T,
@@ -409,12 +411,16 @@ sanitize_param(raw: <b>Utf8String</b> <b>with</b> <b>taint</b>(<b>#untrusted</b>
   <b>if</b> raw.len == 0 <b>then</b> "none" <b>else</b> "safe_${raw.trim}";
 
 <i>// Linear mustConsume resource protocol (zero move/lifetime sigils)</i>
-<b>type</b> OpenTx = TxHandle <b>with</b> mustConsume(by: [commit, rollback], <b>else</b>: "commit or rollback tx");
+<b>type</b> OpenTx = TxHandle <b>with</b> mustConsume(
+  by: [commit, rollback],
+  <b>else</b>: "commit or rollback tx",
+);
 
 <i>// End-to-end constant-time comparison with automatic ctselect &amp; return wiping</i>
 <b><i>@cryptosafe</i></b>(<b>#secret</b>)
 ct_mac_equal(expected: <b>Bytes</b> <b>with</b> <b>taint</b>(<b>#secret</b>), actual: <b>Bytes</b>) -&gt; <b>bool</b> =
-  expected == actual;  <i>// lowered automatically to constant-time full scan + register/stack wipe</i></code></pre>
+  <i>// lowered automatically to constant-time full scan + register/stack wipe</i>
+  expected == actual;</code></pre>
 
 ---
 
@@ -448,20 +454,21 @@ Any pure lambda's hash-consed IR (`((x: f64) -> ...)::zir`) is directly transfor
 - **Automatic differentiation (`grad`, `jvp`, `vjp`, `hvp`):** `jvp` (forward mode), `vjp` and `grad` / `gradient` (reverse mode via `jvp` $\to$ PE unzip $\to$ linear transpose, using linear tape or **Revolve binomial checkpointing**), and $O(\text{work}(f))$ forward-over-reverse `hvp`. At non-differentiable kinks/ties (`abs`, `min`, `max`), derivatives fail cleanly with `#notDifferentiable(at: site)`.
 
 <pre><code><i>// 15-float (`f4e2m1`..`f128`, `bf16`, `e8m0`) &amp; sub-byte integer (`i4`, `t1_58`) carriers</i>
-<i>// with deterministic CPU and GPU emulation fallbacks when native ISA instructions are absent</i>
+<i>// with deterministic CPU and GPU emulation fallbacks when native ISA ops are absent</i>
 <b>struct</b> QuantTile { w_fp4: [<b>f4e2m1</b>; 32], scale: <b>e8m0</b>, bias: <b>bf16</b>, mask: <b>u4</b>, tern: <b>t1_58</b> }
 
 <i>// Affine point unit algebra (`degC` / `°C`) + exact cross-unit comparison</i>
-dt: <b>f64</b> <b>with</b> <b>units</b>("K") = (25.0 <b>with</b> <b>units</b>("degC")) - (20.0 <b>with</b> <b>units</b>("degC"));      <i>// 5.0 K</i>
-warmed: <b>f64</b> <b>with</b> <b>units</b>("degC") = (20.0 <b>with</b> <b>units</b>("degC")) + (5.0 <b>with</b> <b>units</b>("K"));  <i>// 25.0 degC</i>
-fits: <b>bool</b> = (7 <b>with</b> <b>units</b>("bit")) &lt; (1 <b>with</b> <b>units</b>("B"));                             <i>// true (exact!)</i>
+dt: <b>f64</b> <b>with</b> <b>units</b>("K") = (25.0 <b>with</b> <b>units</b>("degC")) - (20.0 <b>with</b> <b>units</b>("degC"));    <i>// 5.0 K</i>
+warmed: <b>f64</b> <b>with</b> <b>units</b>("degC") =
+  (20.0 <b>with</b> <b>units</b>("degC")) + (5.0 <b>with</b> <b>units</b>("K"));  <i>// 25.0 degC</i>
+fits: <b>bool</b> = (7 <b>with</b> <b>units</b>("bit")) &lt; (1 <b>with</b> <b>units</b>("B"));  <i>// true (exact!)</i>
 
-<i>// Symbolic calculus &amp; built-in AD (`grad`, `jvp`, `vjp`, `hvp`) with functorial SI unit propagation</i>
+<i>// Symbolic calculus &amp; built-in AD (`grad`, `jvp`, `vjp`, `hvp`) with SI unit propagation</i>
 pos(t: <b>f64</b> <b>with</b> <b>units</b>("s")) -&gt; <b>f64</b> <b>with</b> <b>units</b>("m") =
   0.5 * (9.81 <b>with</b> <b>units</b>("m s^-2")) * t * t;
 
-vel = derivative(pos);              <i>// inferred: (f64 with units("s")) -&gt; f64 with units("m s^-1")</i>
-acc = derivative(vel);              <i>// inferred: (f64 with units("s")) -&gt; f64 with units("m s^-2")</i>
+vel = derivative(pos);              <i>// (f64 with units("s")) -&gt; f64 with units("m s^-1")</i>
+acc = derivative(vel);              <i>// (f64 with units("s")) -&gt; f64 with units("m s^-2")</i>
 v3 = vel(3000.0 <b>with</b> <b>units</b>("ms"));  <i>// lossless rescaling ms -&gt; s; evaluates to 29.43 m s^-1</i>
 
 cubic(x: <b>f64</b>) -&gt; <b>f64</b> = x * x * x - 3.0 * x;

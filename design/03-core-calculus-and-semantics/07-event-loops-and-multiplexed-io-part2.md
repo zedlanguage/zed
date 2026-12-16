@@ -95,18 +95,31 @@ main(m: <b>MainArgs</b>) -&gt; <b>int</b> <b>with</b> handles(<b>#sigint</b>, <b
     liveness: <b>#none</b>,
   );
 
-  cfg = LoopConfig(dispatch: <b>#serial</b>, bounds: LoopBounds.defaults(), onEmpty: <b>#terminate</b>(exit: 0));
+  cfg = LoopConfig(
+    dispatch: <b>#serial</b>,
+    bounds: LoopBounds.defaults(),
+    onEmpty: <b>#terminate</b>(exit: 0),
+  );
 
   EventLoop.run(
     cfg,
     [upstream_spec, cfg_spec, sig_spec],
     SvcState(upstream_ready: <b>false</b>, config_rev: 0),
     (st, env) -&gt; <b>match</b> env.event {
-      <b>#liveness</b>(<b>#portAvailable</b>(_, <b>#upstream</b>, _)) -&gt; <b>#continue</b>(st <b>with</b> { upstream_ready = <b>true</b> }),
-      <b>#liveness</b>(<b>#portUnavailable</b>(_, <b>#upstream</b>, _)) -&gt; <b>#continue</b>(st <b>with</b> { upstream_ready = <b>false</b> }),
+      <b>#liveness</b>(<b>#portAvailable</b>(_, <b>#upstream</b>, _)) -&gt; <b>#continue</b>(
+        st <b>with</b> { upstream_ready = <b>true</b> },
+      ),
+      <b>#liveness</b>(<b>#portUnavailable</b>(_, <b>#upstream</b>, _)) -&gt; <b>#continue</b>(
+        st <b>with</b> { upstream_ready = <b>false</b> },
+      ),
       <b>#liveness</b>(_) -&gt; <b>#continue</b>(st),
-      <b>#data</b>(<b>#config</b>, _, <b>#configChanged</b>(_)) -&gt; <b>#continue</b>(st <b>with</b> { config_rev = st.config_rev + 1 }),
-      <b>#data</b>(<b>#sig</b>, _, <b>#signal</b>(<b>#sigterm</b> | <b>#sigint</b>)) -&gt; <b>#stop</b>(exit: 0, drainGrace: 5 <b>with</b> <b>units</b>("s")),
+      <b>#data</b>(<b>#config</b>, _, <b>#configChanged</b>(_)) -&gt; <b>#continue</b>(
+        st <b>with</b> { config_rev = st.config_rev + 1 },
+      ),
+      <b>#data</b>(<b>#sig</b>, _, <b>#signal</b>(<b>#sigterm</b> | <b>#sigint</b>)) -&gt; <b>#stop</b>(
+        exit: 0,
+        drainGrace: 5 <b>with</b> <b>units</b>("s"),
+      ),
       <b>#data</b>(<b>#upstream</b>, _, <b>#msg</b>(payload)) -&gt; {
         _ = handle_message(st, payload);
         <b>#continue</b>(st)
@@ -120,8 +133,8 @@ main(m: <b>MainArgs</b>) -&gt; <b>int</b> <b>with</b> handles(<b>#sigint</b>, <b
 
 Zed's live web server engine builds **directly** atop `EventLoop` + the existing pure-Zed protocol stack in [`zed/lib/net/`](../../zed/lib/net/) (`http1.zed`, `http2.zed`, `http3.zed`, `tls13.zed`, `websocket.zed`, `grpc.zed`, `router.zed`, `http_arena.zed`):
 
-<pre><code><i>// Thread-per-core share-nothing HTTP/1.1 + HTTP/2 server using keyed per-connection pipelining and zero-copy</i>
-<i>// Perceus rc == 1 buffer reuse.</i>
+<pre><code><i>// Thread-per-core share-nothing HTTP/1.1 + HTTP/2 server using keyed per-connection</i>
+<i>// pipelining and zero-copy Perceus rc == 1 buffer reuse.</i>
 serve_http(addr: <b>Utf8String</b>, routes: Router, signals: Stream(Signal)) -&gt; <b>int</b> {
   listener = SourceSpec.listen(
     tag: <b>#accept</b>,
@@ -197,7 +210,10 @@ serve_http(addr: <b>Utf8String</b>, routes: Router, signals: Stream(Signal)) -&g
           <b>#batch</b>(conn_st, [<b>#send</b>(req.reply_port, resp), <b>#detach</b>(sid, drain: <b>true</b>)])
         } <b>else</b> { <b>#batch</b>(conn_st, [<b>#send</b>(req.reply_port, resp)]) }
       },
-      <b>#data</b>(<b>#sig</b>, _, <b>#signal</b>(<b>#sigterm</b> | <b>#sigint</b>)) -&gt; <b>#stop</b>(exit: 0, drainGrace: 10 <b>with</b> <b>units</b>("s")),
+      <b>#data</b>(<b>#sig</b>, _, <b>#signal</b>(<b>#sigterm</b> | <b>#sigint</b>)) -&gt; <b>#stop</b>(
+        exit: 0,
+        drainGrace: 10 <b>with</b> <b>units</b>("s"),
+      ),
       _ -&gt; <b>#continue</b>(conn_st),
     },
   )
@@ -205,10 +221,15 @@ serve_http(addr: <b>Utf8String</b>, routes: Router, signals: Stream(Signal)) -&g
 
 ### Example 3 — Multi-Loop Concurrent Network (`BiChannel` Ingress <-> DB Writer + Broadcast Config Reloader)
 
-<pre><code><i>// Three concurrent event loops with isolated capabilities, supervised channel handover, and provably</i>
-<i>// deadlock-free bidirectional + broadcast communication.</i>
-run_service(addr: <b>Utf8String</b>, cfg_path: Path, db_url: <b>Utf8String</b>, signals: Stream(Signal)) -&gt; <b>int</b> {
-  <i>// 1. Pre-allocate typed bounded channels before spawning any loop (zero start-order races).</i>
+<pre><code><i>// Three concurrent event loops with isolated capabilities, supervised channel handover, and</i>
+<i>// provably deadlock-free bidirectional + broadcast communication.</i>
+run_service(
+  addr: <b>Utf8String</b>,
+  cfg_path: Path,
+  db_url: <b>Utf8String</b>,
+  signals: Stream(Signal),
+) -&gt; <b>int</b> {
+  <i>// 1. Pre-allocate typed bounded channels before spawning loops (zero start-order races).</i>
   (cfg_tx, cfg_subs): (Sink(ConfigDelta), [Stream(ConfigDelta)]) = channel(
     ChannelPolicy(
       topology: <b>#broadcast</b>(subscribers: 2),
@@ -272,11 +293,15 @@ run_service(addr: <b>Utf8String</b>, cfg_path: Path, db_url: <b>Utf8String</b>, 
         init: () -&gt; (),
         step: (st, env) -&gt; <b>match</b> env.event {
           <b>#data</b>(<b>#cfg</b>, _, delta) -&gt; <b>#batch</b>(st, [<b>#send</b>(cfg_tx, delta)]),
-          <b>#data</b>(<b>#sig</b>, _, <b>#signal</b>(<b>#sigterm</b> | <b>#sigint</b>)) -&gt; <b>#stop</b>(exit: 0, drainGrace: 2 <b>with</b> <b>units</b>("s")),
+          <b>#data</b>(<b>#sig</b>, _, <b>#signal</b>(<b>#sigterm</b> | <b>#sigint</b>)) -&gt; <b>#stop</b>(
+            exit: 0,
+            drainGrace: 2 <b>with</b> <b>units</b>("s"),
+          ),
           _ -&gt; <b>#continue</b>(st),
         },
       ),
-      <i>// Loop 2: DB writer (holds ONLY DB socket + db_peer + cfg_subs[0]; supervised channel handover).</i>
+      <i>// Loop 2: DB writer (holds ONLY DB socket + db_peer + cfg_subs[0]; supervised channel</i>
+      <i>// handover).</i>
       LoopSpec(
         name: "db-writer",
         config: LoopConfig.serial(),
@@ -298,7 +323,8 @@ run_service(addr: <b>Utf8String</b>, cfg_path: Path, db_url: <b>Utf8String</b>, 
             resetAfter: 60 <b>with</b> <b>units</b>("s"),
             retryOn: <b>#anyFailure</b>,
           ),
-          handover: <b>#keepChannels</b>,  <i>// ingress_peer stays open &amp; buffered while db-writer restarts!</i>
+          <i>// ingress_peer stays open &amp; buffered while db-writer restarts!</i>
+          handover: <b>#keepChannels</b>,
         ),
         drainGrace: 5 <b>with</b> <b>units</b>("s"),
         init: () -&gt; DbState.connect(db_url),
@@ -308,7 +334,10 @@ run_service(addr: <b>Utf8String</b>, cfg_path: Path, db_url: <b>Utf8String</b>, 
             <b>#batch</b>(st2, [<b>#send</b>(db_peer.tx, resp)])
           },
           <b>#data</b>(<b>#cfg</b>, _, delta) -&gt; <b>#continue</b>(st.reconfigure(delta)),
-          <b>#liveness</b>(<b>#portUnavailable</b>(<b>#req</b>, _, <b>#peerClosed</b>)) -&gt; <b>#stop</b>(exit: 0, drainGrace: 2 <b>with</b> <b>units</b>("s")),
+          <b>#liveness</b>(<b>#portUnavailable</b>(<b>#req</b>, _, <b>#peerClosed</b>)) -&gt; <b>#stop</b>(
+            exit: 0,
+            drainGrace: 2 <b>with</b> <b>units</b>("s"),
+          ),
           _ -&gt; <b>#continue</b>(st),
         },
       ),
@@ -329,7 +358,10 @@ run_service(addr: <b>Utf8String</b>, cfg_path: Path, db_url: <b>Utf8String</b>, 
         step: (st, env) -&gt; <b>match</b> env.event {
           <b>#data</b>(<b>#dbResp</b>, _, resp) -&gt; finish_http_request(st, resp),
           <b>#data</b>(<b>#cfg</b>, _, delta) -&gt; <b>#continue</b>(st.update_routes(delta)),
-          <b>#data</b>(<b>#sig</b>, _, <b>#signal</b>(<b>#sigterm</b> | <b>#sigint</b>)) -&gt; <b>#stop</b>(exit: 0, drainGrace: 10 <b>with</b> <b>units</b>("s")),
+          <b>#data</b>(<b>#sig</b>, _, <b>#signal</b>(<b>#sigterm</b> | <b>#sigint</b>)) -&gt; <b>#stop</b>(
+            exit: 0,
+            drainGrace: 10 <b>with</b> <b>units</b>("s"),
+          ),
           _ -&gt; handle_ingress_io(st, env, ingress_peer.tx),
         },
       ),

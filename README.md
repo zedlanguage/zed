@@ -39,7 +39,7 @@ Zed ships a self-hosted compiler (`zedc`), pure-Zed standard library ([`ZedPL/li
 
 ## Idiomatic `DotAssign` Showcase
 
-<pre><code><i>// Bounded domains, single-`else` multi-arm atoms, units, built-in AD, `@cryptosafe`, and morphisms.</i>
+<pre><code><i>// Bounded domains, single-`else` atoms, units, AD, `@cryptosafe`, and morphisms.</i>
 <b>type</b> Nibble = <b>int</b>[0..=15];
 
 hex_digit(n: Nibble) -&gt; <b>Utf8String</b> = from_codepoint(<b>if</b> n &lt; 10 <b>then</b> 48 + n <b>else</b> 87 + n);
@@ -49,18 +49,23 @@ compute_rate(divisors: [<b>int</b>], slot: <b>int</b>) -&gt; <b>int</b> | <b>#ou
   120 <b>div</b> d
 }
 
-<i>// Single `else` clause handles multiple failure atoms; `_` catches any remaining failure atom.</i>
+<i>// Single `else` handles multiple failure atoms; `_` catches any remaining failure atom.</i>
 rate_or_code(divisors: [<b>int</b>], slot: <b>int</b>, stale: <b>bool</b>) -&gt; <b>int</b> {
   raw = <b>if</b> stale { <b>#staleSlot</b> } <b>else</b> { compute_rate(divisors, slot) };
   raw <b>else</b> <b>#outOfBounds</b> -&gt; -1, <b>#divByZero</b> -&gt; 0, _ -&gt; -2
 }
 
 <i>// Zero-cost affine &amp; SI physical units (`degC - degC -&gt; K`, erased at S0 before codegen).</i>
-temp_delta(t1: <b>f64</b> <b>with</b> <b>units</b>("degC"), t0: <b>f64</b> <b>with</b> <b>units</b>("degC")) -&gt; <b>f64</b> <b>with</b> <b>units</b>("K") = t1 - t0;
+temp_delta(t1: <b>f64</b> <b>with</b> <b>units</b>("degC"), t0: <b>f64</b> <b>with</b> <b>units</b>("degC")) -&gt; <b>f64</b> <b>with</b> <b>units</b>(
+  "K",
+) = t1 - t0;
 
 <i>// End-to-end `@cryptosafe` constant-time secret byte equality (branchless + return wiping).</i>
 <b><i>@cryptosafe</i></b>
-ct_eq_byte(x: <b>int</b>[0..=255] <b>with</b> <b>taint</b>(<b>#secret</b>), y: <b>int</b>[0..=255] <b>with</b> <b>taint</b>(<b>#secret</b>)) -&gt; <b>int</b> {
+ct_eq_byte(
+  x: <b>int</b>[0..=255] <b>with</b> <b>taint</b>(<b>#secret</b>),
+  y: <b>int</b>[0..=255] <b>with</b> <b>taint</b>(<b>#secret</b>),
+) -&gt; <b>int</b> {
   d = bitXor(x, y);
   d1 = bitOr(d, shr(d, 4));
   d2 = bitOr(d1, shr(d1, 2));
@@ -68,7 +73,7 @@ ct_eq_byte(x: <b>int</b>[0..=255] <b>with</b> <b>taint</b>(<b>#secret</b>), y: <
   bitXor(bitAnd(d3, 1), 1)
 }
 
-<i>// Algebraic morphisms (`&gt;&lt;` parallel tree reduction, `.scan`) + DotAssign primed-update loop.</i>
+<i>// Algebraic morphisms (`&gt;&lt;` parallel tree reduction, `.scan`) + primed-update loop.</i>
 summarize(xs: [<b>int</b>]) {
   par_sum = xs &gt;&lt; (+) <b>else</b> <b>#empty</b> -&gt; 0;
   prefixes = xs.scan(0, (a, b) -&gt; a + b);

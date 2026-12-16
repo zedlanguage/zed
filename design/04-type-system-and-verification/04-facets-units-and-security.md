@@ -55,7 +55,9 @@ A user-defined facet is an ordinary compile-time value of the prelude struct `Fa
     },
   },
   law widenAbove(a: E, b: E) = le(a, widen(a, b)) &amp;&amp; le(b, widen(a, b)),
-  law narrowBetween(a: E, b: E) = le(b, a).implies(le(b, narrow(a, b)) &amp;&amp; le(narrow(a, b), a)),
+  law narrowBetween(a: E, b: E) = le(b, a).implies(
+    le(b, narrow(a, b)) &amp;&amp; le(narrow(a, b), a),
+  ),
 }
 
 <b>type</b> UnaryOp = <b>#neg</b> | <b>#abs</b> | <b>#not</b>;
@@ -70,9 +72,9 @@ A user-defined facet is an ordinary compile-time value of the prelude struct `Fa
   evalBinary: (BinaryOp, V, V) -&gt; V,
   transfer: ((UnaryOp, (E,)) -&gt; E) | ((BinaryOp, (E, E)) -&gt; E),
   abstract: ((Zir, Zir, Zir -&gt; E) -&gt; E) | <b>#none</b> = <b>#none</b>,
-  project1: (UnaryOp, (E, E), <b>int</b>[0..=1]) -&gt; E = (op, (a, _), i) -&gt; <b>if</b> i == 1 { transfer(op, (a,)) } <b>else</b> {
-    lattice.top
-  },
+  project1: (UnaryOp, (E, E), <b>int</b>[0..=1]) -&gt; E = (op, (a, _), i) -&gt; <b>if</b> i == 1 {
+    transfer(op, (a,))
+  } <b>else</b> { lattice.top },
   project2: (BinaryOp, (E, E, E), <b>int</b>[0..=2]) -&gt; E = (op, (a, b, _), i) -&gt; <b>if</b> i == 2 {
     transfer(op, (a, b))
   } <b>else</b> { lattice.top },
@@ -86,16 +88,18 @@ A user-defined facet is an ordinary compile-time value of the prelude struct `Fa
   law transferMono1(op: UnaryOp, a: E, c: E) = lattice
     .le(a, c)
     .implies(lattice.le(transfer(op, (a,)), transfer(op, (c,)))),
-  law transferMono2(op: BinaryOp, a: E, b: E, c: E, d: E) = (lattice.le(a, c) &amp;&amp; lattice.le(b, d)).implies(
-    lattice.le(transfer(op, (a, b)), transfer(op, (c, d))),
-  ),
+  law transferMono2(op: BinaryOp, a: E, b: E, c: E, d: E) = (lattice.le(a, c)
+    &amp;&amp; lattice.le(b, d)).implies(lattice.le(transfer(op, (a, b)), transfer(op, (c, d)))),
   law projectMono1(op: UnaryOp, a: E, r: E, c: E, s: E, i: <b>int</b>[0..=1]) = {
     le = lattice.le;
     (le(a, c) &amp;&amp; le(r, s)).implies(le(project1(op, (a, r), i), project1(op, (c, s), i)))
   },
-  law projectMono2(op: BinaryOp, a: E, b: E, r: E, c: E, d: E, s: E, i: <b>int</b>[0..=2]) = (lattice.le(a, c)
-    &amp;&amp; lattice.le(b, d)
-    &amp;&amp; lattice.le(r, s)).implies(lattice.le(project2(op, (a, b, r), i), project2(op, (c, d, s), i))),
+  law projectMono2(op: BinaryOp, a: E, b: E, r: E, c: E, d: E, s: E, i: <b>int</b>[0..=2]) = {
+    le = lattice.le;
+    (le(a, c) &amp;&amp; le(b, d) &amp;&amp; le(r, s)).implies(
+      le(project2(op, (a, b, r), i), project2(op, (c, d, s), i)),
+    )
+  },
   law topSound(x: V) = <b>match</b> holds { <b>#none</b> -&gt; <b>true</b>, h -&gt; h(lattice.top, x) },
   law transferSound1(op: UnaryOp, a: E, x: V) = <b>match</b> holds {
     <b>#none</b> -&gt; <b>true</b>,
@@ -135,9 +139,8 @@ A user-defined facet is an ordinary compile-time value of the prelude struct `Fa
   of: <b>Facet</b>(E, V),
   from: <b>Facet</b>(R, V),
   reduce: (E, R) -&gt; E,
-  law reduceMono(e: E, e2: E, r: R, r2: R) = (of.lattice.le(e, e2) &amp;&amp; from.lattice.le(r, r2)).implies(
-    of.lattice.le(reduce(e, r), reduce(e2, r2)),
-  ),
+  law reduceMono(e: E, e2: E, r: R, r2: R) = (of.lattice.le(e, e2)
+    &amp;&amp; from.lattice.le(r, r2)).implies(of.lattice.le(reduce(e, r), reduce(e2, r2))),
   law reduceSound(e: E, r: R, x: V) = <b>match</b> (of.holds, from.holds) {
     (<b>#none</b>, _) -&gt; <b>true</b>,
     (_, <b>#none</b>) -&gt; <b>true</b>,
@@ -157,10 +160,12 @@ parity: <b>Facet</b>(Parity, <b>int</b>) = <b>Facet</b>(
   holds: (p, x) -&gt; <b>match</b> p { <b>#even</b> -&gt; x <b>mod</b> 2 == 0, <b>#odd</b> -&gt; x <b>mod</b> 2 == 1, <b>#either</b> -&gt; <b>true</b> },
   transfer: (op, es) -&gt; <b>match</b> (op, es) {
     (<b>#neg</b>, (a,)) -&gt; a,
-    (<b>#add</b>, (a, b)) -&gt; <b>if</b> a == <b>#either</b> || b == <b>#either</b> { <b>#either</b> } <b>else</b> <b>if</b> a == b { <b>#even</b> } <b>else</b> { <b>#odd</b> },
-    (<b>#mul</b>, (a, b)) -&gt; <b>if</b> a == <b>#even</b> || b == <b>#even</b> { <b>#even</b> } <b>else</b> <b>if</b> a == <b>#odd</b> &amp;&amp; b == <b>#odd</b> { <b>#odd</b> } <b>else</b> {
-      <b>#either</b>
-    },
+    (<b>#add</b>, (a, b)) -&gt; <b>if</b> a == <b>#either</b> || b == <b>#either</b> { <b>#either</b> } <b>else</b> <b>if</b> a == b {
+      <b>#even</b>
+    } <b>else</b> { <b>#odd</b> },
+    (<b>#mul</b>, (a, b)) -&gt; <b>if</b> a == <b>#even</b> || b == <b>#even</b> { <b>#even</b> } <b>else</b> <b>if</b> a == <b>#odd</b> &amp;&amp; b == <b>#odd</b> {
+      <b>#odd</b>
+    } <b>else</b> { <b>#either</b> },
     _ -&gt; <b>#either</b>,
   },
 );

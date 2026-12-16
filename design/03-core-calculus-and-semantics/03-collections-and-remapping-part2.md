@@ -41,7 +41,9 @@ interface Codec(W, V) {
 
 interface CanonicalCodec(W, V) {
   <b>import</b> Codec(W, V),
-  law canonical(ws: Stream(W), vs: Stream(V)) = (decode(ws) == vs).implies(encode(vs) == ws),
+  law canonical(ws: Stream(W), vs: Stream(V)) = (decode(ws) == vs).implies(
+    encode(vs) == ws,
+  ),
 }</code></pre>
 
 ### Robustness Principle for Codecs (Liberal Accept, Strict Canonical Emit)

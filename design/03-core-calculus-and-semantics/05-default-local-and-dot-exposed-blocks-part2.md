@@ -96,9 +96,9 @@ outer binding**, NOT a new exposed block binding. Therefore:
    (where it satisfies the observable loop-effect requirement).
 3. In particular, **all** of the following patterns are **VALID**:
 
-<pre><code><i>// (a) Form 3 bare-return `loop`: `initial acc` is loop-local, `acc' = ...` updates it, and the bare final</i>
-<i>// expression `acc'` returns the final updated sum (bare `acc` always holds the pre-update value of step `i`</i>
-<i>// and would return the penultimate sum!).</i>
+<pre><code><i>// (a) Form 3 bare-return `loop`: `initial acc` is loop-local, `acc' = ...` updates it, and</i>
+<i>// the bare final `acc'` returns the final updated sum (bare `acc` always holds the</i>
+<i>// pre-update value of step `i` and would return the penultimate sum!).</i>
 sum_positive(xs: [<b>int</b>]) -&gt; <b>int</b> = <b>loop</b> i {
   <b>initial</b> acc = 0;
   <b>while</b> i &lt; xs.len();
@@ -107,8 +107,8 @@ sum_positive(xs: [<b>int</b>]) -&gt; <b>int</b> = <b>loop</b> i {
   acc'
 };
 
-<i>// (b) Form 3 bare-return `if..else` inside a `loop` updating outer `acc'` on one branch only (automatic</i>
-<i>// carry-forward: unwritten `acc'` on `else` implicitly carries `acc' = acc`!):</i>
+<i>// (b) Form 3 bare-return `if..else` inside a `loop` updating outer `acc'` on one branch</i>
+<i>// only (automatic carry-forward: unwritten `acc'` on `else` carries `acc' = acc`!):</i>
 step_sum(xs: [<b>int</b>]) -&gt; <b>int</b> = <b>loop</b> i {
   <b>initial</b> acc = 0;
   <b>while</b> i &lt; xs.len();
@@ -122,7 +122,8 @@ step_sum(xs: [<b>int</b>]) -&gt; <b>int</b> = <b>loop</b> i {
   acc' + bonus
 };
 
-<i>// (c) Form 2 exposed-record `if..else` inside a `loop` updating outer `total'` on one branch only:</i>
+<i>// (c) Form 2 exposed-record `if..else` inside a `loop` updating outer `total'` on one</i>
+<i>// branch only:</i>
 run_trace(xs: [<b>int</b>]) -&gt; { total: <b>int</b>, last_tag: <b>int</b> } = <b>loop</b> i {
   <b>initial</b> .total = 0;
   <b>while</b> i &lt; xs.len();
@@ -136,8 +137,8 @@ run_trace(xs: [<b>int</b>]) -&gt; { total: <b>int</b>, last_tag: <b>int</b> } = 
   .last_tag = step.tag;
 };
 
-<i>// (d) Form 0 `match` inside a `loop` updating different subsets of loop variables per arm (outer-scope `x'`</i>
-<i>// mutations do NOT need to match across arms; unwritten vars carry forward):</i>
+<i>// (d) Form 0 `match` inside a `loop` updating different subsets of loop variables per arm</i>
+<i>// (outer-scope `x'` mutations need not match across arms; unwritten vars carry):</i>
 <i>// - `#badZip -&gt; { err' = 1; i' = i + 1; },` (`p` and `recs` carry forward implicitly)</i>
 <i>// - `#encryptedArchive -&gt; { err' = 2; i' = i + 1; },` (writing `p' = p;` triggers</i>
 <i>//   `W_REDUNDANT_SELF_NEXT_ASSIGN`)</i></code></pre>

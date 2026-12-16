@@ -192,7 +192,7 @@ runtime rule  -->  separate custom bytecode VM or ad-hoc JIT engine
 **After (Zed — one pure interpreter specialized at `S0` via `mix` or at runtime via `compile`):**
 
 <pre><code><i>// 1. Build-time Futamura 1st projection: declarative pure-Zed grammar derives both</i>
-<i>//    parser and serializer, specialized at S0 into zero-allocation native byte loads/stores.</i>
+<i>//    parser and serializer, specialized at S0 into zero-alloc native byte loads/stores.</i>
 <b>struct</b> GgufHeader <b>grammar</b> {
   bytes(0x47, 0x47, 0x55, 0x46)
   version: <b>u32</b> <b>with</b> endian(<b>#little</b>)

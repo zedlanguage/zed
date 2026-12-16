@@ -66,15 +66,25 @@ Every capability-gated I/O primitive in Zed integrates directly into `EventLoop`
 Wait, keep-alive, supervision, and queue bounds may be attached either as `with ...` port facets on a binding or inside a `SourceSpec` record:
 
 <pre><code><i>// Facet syntax (statically specialized by S0 mix)</i>
-cfg_watch = watchFile("config/routes.toml") <b>with</b> wait(<b>#registered</b>(trigger: <b>#level</b>)) <b>with</b> liveness(
-  <b>#all</b>,
-) <b>with</b> onClose(
-  <b>#reopen</b>(ReopenPolicy.exponential(initialDelay: 100 <b>with</b> <b>units</b>("ms"), maxDelay: 10 <b>with</b> <b>units</b>("s"))),
+cfg_watch = watchFile("config/routes.toml") <b>with</b> wait(
+  <b>#registered</b>(trigger: <b>#level</b>),
+) <b>with</b> liveness(<b>#all</b>) <b>with</b> onClose(
+  <b>#reopen</b>(
+    ReopenPolicy.exponential(
+      initialDelay: 100 <b>with</b> <b>units</b>("ms"),
+      maxDelay: 10 <b>with</b> <b>units</b>("s"),
+    ),
+  ),
 );
 
 legacy_dev = openSerial("/dev/ttyUSB0") <b>with</b> wait(
   <b>#blocking</b>(workers: 1, readTimeout: 5 <b>with</b> <b>units</b>("s")),
-) <b>with</b> queue(highWater: 256, lowWater: 128, maxBytes: 1 <b>with</b> <b>units</b>("MiB"), overflow: <b>#block</b>);</code></pre>
+) <b>with</b> queue(
+  highWater: 256,
+  lowWater: 128,
+  maxBytes: 1 <b>with</b> <b>units</b>("MiB"),
+  overflow: <b>#block</b>,
+);</code></pre>
 
 ---
 
@@ -90,7 +100,7 @@ Every event ingested from any source receives an immutable `ArrivalStamp` assign
 
 <b>struct</b> ArrivalStamp {
   at: Instant,  <i>// monotonic CLOCK_BOOTTIME / CLOCK_MONOTONIC timestamp</i>
-  seq: <b>int</b>[0..],  <i>// strictly increasing reactor-assigned sequence number (fail-closed on overflow)</i>
+  seq: <b>int</b>[0..],  <i>// strictly increasing reactor sequence number (fail-closed on overflow)</i>
   priority: <b>int</b>,  <i>// source priority class (higher dispatches first on equal (at, seq))</i>
   source: SourceId,  <i>// deterministic registration order tie-breaker</i>
 }
@@ -135,7 +145,7 @@ All `#attach` / `#detach` commands commit atomically in `cmds` order at the hand
 
 **Normative.** Any port attached to an `EventLoop` MAY declare a `KeepAlivePolicy` to detect silent peer death, half-open TCP connections, NAT idle timeouts, or stalled application streams:
 
-<pre><code><i>// Modes: #transport (OS SO_KEEPALIVE), #protocol (app-level PING), or #emit (#keepAliveDue).</i>
+<pre><code><i>// Modes: #transport (OS SO_KEEPALIVE), #protocol (app PING), or #emit (#keepAliveDue).</i>
 <b>type</b> KeepAliveMode(P) = <b>#transport</b>
   | <b>#protocol</b>(probe: (<b>port</b>: P) -&gt; <b>#ok</b> | FailureAtom, timeout: Duration)
   | <b>#emit</b>;
@@ -143,7 +153,7 @@ All `#attach` / `#detach` commands commit atomically in `cmds` order at the hand
 <b>struct</b> KeepAlivePolicy(P) {
   idle: Duration,  <i>// start probing after this much inbound silence (MUST be &gt; 0 s)</i>
   interval: Duration,  <i>// cadence between consecutive probes (MUST be &gt; 0 s)</i>
-  maxMissed: <b>int</b>[1..=1024],  <i>// consecutive misses before closing port with #keepAliveTimeout</i>
+  maxMissed: <b>int</b>[1..=1024],  <i>// consecutive misses before closing (#keepAliveTimeout)</i>
   mode: KeepAliveMode(P),
 }</code></pre>
 
@@ -171,7 +181,12 @@ All `#attach` / `#detach` commands commit atomically in `cmds` order at the hand
 
 <b>type</b> BackoffPolicy = <b>#fixed</b>(delay: Duration)
   | <b>#linear</b>(initialDelay: Duration, step: Duration, maxDelay: Duration)
-  | <b>#exponential</b>(initialDelay: Duration, factor: <b>f64</b>, maxDelay: Duration, jitter: JitterKind);
+  | <b>#exponential</b>(
+    initialDelay: Duration,
+    factor: <b>f64</b>,
+    maxDelay: Duration,
+    jitter: JitterKind,
+  );
 
 <b>struct</b> ReopenFrequencyCap {
   maxReopens: <b>int</b>[1..],
@@ -181,11 +196,12 @@ All `#attach` / `#detach` commands commit atomically in `cmds` order at the hand
 <i>// On #emit, the port stays in #exhausted state until a handler issues #reopenNow.</i>
 <b>type</b> ExhaustedAction = <b>#removePort</b> | <b>#terminateLoop</b>(exit: <b>int</b>) | <b>#emit</b>;
 
-<i>// #transientOnly retries #busy, #limit, #refused, #unreachable, #lost, and #keepAliveTimeout.</i>
+<i>// #transientOnly retries #busy, #limit, #refused, #unreachable, #lost, #keepAliveTimeout.</i>
 <b>type</b> RetryFilter = <b>#transientOnly</b> | <b>#all</b> | <b>#custom</b>(pred: (reason: CloseReason) -&gt; <b>bool</b>);
 
 <b>struct</b> ReopenPolicy(P) {
-  opener: () -&gt; P | <b>#ioError</b>(op: <b>Utf8String</b>, path: <b>Utf8String</b>, why: IoReason, text: <b>Utf8String</b>),
+  opener: () -&gt; P
+    | <b>#ioError</b>(op: <b>Utf8String</b>, path: <b>Utf8String</b>, why: IoReason, text: <b>Utf8String</b>),
   maxAttempts: <b>int</b>[0..] | <b>#forever</b>,
   backoff: BackoffPolicy,
   frequencyCap: ReopenFrequencyCap | <b>#none</b>,
@@ -194,8 +210,10 @@ All `#attach` / `#detach` commands commit atomically in `cmds` order at the hand
   onExhausted: ExhaustedAction,
 }
 
-<i>// Per-port closure supervision: stop the loop, detach just this port, or reopen with backoff.</i>
-<b>type</b> ClosePolicy(P) = <b>#terminateLoop</b>(exit: <b>int</b>) | <b>#removePort</b> | <b>#reopen</b>(policy: ReopenPolicy(P));</code></pre>
+<i>// Per-port closure supervision: stop loop, detach this port, or reopen with backoff.</i>
+<b>type</b> ClosePolicy(P) = <b>#terminateLoop</b>(exit: <b>int</b>)
+  | <b>#removePort</b>
+  | <b>#reopen</b>(policy: ReopenPolicy(P));</code></pre>
 
 ### Supervision Semantics and Safety Guarantees
 
@@ -253,9 +271,20 @@ All `#attach` / `#detach` commands commit atomically in `cmds` order at the hand
 
 <b>type</b> LivenessEvent(Tag) = <b>#portAvailable</b>(source: SourceId, tag: Tag, reopenCount: <b>int</b>[0..])
   | <b>#portUnavailable</b>(source: SourceId, tag: Tag, reason: CloseReason)
-  | <b>#portStateChanged</b>(source: SourceId, tag: Tag, from: PortState, to: PortState, reason: CloseReason | <b>#ok</b>)
+  | <b>#portStateChanged</b>(
+    source: SourceId,
+    tag: Tag,
+    from: PortState,
+    to: PortState,
+    reason: CloseReason | <b>#ok</b>,
+  )
   | <b>#portReopenScheduled</b>(source: SourceId, tag: Tag, attempt: <b>int</b>[1..], delay: Duration)
-  | <b>#portReopenExhausted</b>(source: SourceId, tag: Tag, attempts: <b>int</b>[0..], lastReason: CloseReason)
+  | <b>#portReopenExhausted</b>(
+    source: SourceId,
+    tag: Tag,
+    attempts: <b>int</b>[0..],
+    lastReason: CloseReason,
+  )
   | <b>#portBackpressured</b>(source: SourceId, tag: Tag, depth: <b>int</b>[0..], highWater: <b>int</b>[1..])
   | <b>#portResumed</b>(source: SourceId, tag: Tag, depth: <b>int</b>[0..], lowWater: <b>int</b>[0..]);</code></pre>
 
@@ -273,7 +302,7 @@ All `#attach` / `#detach` commands commit atomically in `cmds` order at the hand
 
 <pre><code><b>type</b> OutputOrder = <b>#arrival</b> | <b>#keypath</b> | <b>#wave</b>;
 
-<i>// In #keyed dispatch, key: (ev: E) -&gt; K MUST be pure (@pure, !readsExternal &amp;&amp; !writesExternal).</i>
+<i>// In #keyed dispatch, `key: (ev: E) -&gt; K` MUST be pure (@pure, no external I/O).</i>
 <b>type</b> DispatchMode(E, K) = <b>#serial</b>
   | <b>#concurrent</b>(maxInFlight: <b>int</b>[1..=1_048_576], outputOrder: OutputOrder)
   | <b>#keyed</b>(
@@ -354,18 +383,20 @@ When an `EventLoop` attaches a listener with `reusePort: true` and `shards: #per
 
 Channels unify seamlessly with `EventLoop`: every channel read end **is** a first-class `Stream(T)` attachable via `SourceSpec.stream(...)` (participating in chronological `(at, seq)` merging, priority, backpressure, and `ZEDRLOG3` replay), and every write end is a typed `Sink(T)` driven via loop actions (`#send(tx, msg)`) or non-blocking/async send helpers.
 
-<pre><code><i>// Topologies: #spsc (single-writer ring), #mpsc (cloneable Sinks), or #broadcast (1-to-N cursors).</i>
+<pre><code><i>// Topologies: #spsc (single-writer), #mpsc (cloneable Sinks), or #broadcast (1-to-N).</i>
 <b>type</b> ChannelTopology = <b>#spsc</b> | <b>#mpsc</b> | <b>#broadcast</b>(subscribers: <b>int</b>[1..=4096]);
 
-<i>// Startup skew policy: buffer up to highWater before reader attaches, or hold until peer attaches.</i>
-<b>type</b> StartPolicy = <b>#buffer</b>(connectTimeout: Duration | <b>#none</b>) | <b>#waitForPeer</b>(timeout: Duration | <b>#none</b>);
+<i>// Startup skew: buffer up to highWater before reader attaches, or wait for peer.</i>
+<b>type</b> StartPolicy = <b>#buffer</b>(connectTimeout: Duration | <b>#none</b>)
+  | <b>#waitForPeer</b>(timeout: Duration | <b>#none</b>);
 
-<i>// Teardown policy: deliver all buffered items before #eof (#drainBuffered) or drop on peer abort.</i>
+<i>// Teardown: deliver buffered items before #eof (#drainBuffered) or drop on abort.</i>
 <b>type</b> CloseDrainPolicy = <b>#drainBuffered</b> | <b>#discardOnAbort</b>;
 
 <b>struct</b> ChannelPolicy {
   topology: ChannelTopology,  <i>// default: #spsc</i>
-  queue: QueueBounds,  <i>// default: highWater=4096, lowWater=2048, maxBytes=16 MiB, overflow=#block</i>
+  <i>// default: highWater=4096, lowWater=2048, maxBytes=16 MiB, overflow=#block</i>
+  queue: QueueBounds,
   start: StartPolicy,  <i>// default: #buffer(connectTimeout: #none)</i>
   closeDrain: CloseDrainPolicy,  <i>// default: #drainBuffered</i>
   liveness: LivenessMask,  <i>// default: #availability</i>
@@ -418,10 +449,10 @@ Every asymmetric lifecycle edge case has a single deterministic behavior:
 
 Concurrent event loops are declared inside a structured **`LoopGroup`** scope (never detached fire-and-forget daemon threads). Channels are created **before** loops start, and each `LoopSpec` receives **only** the channel endpoints and OS capabilities it explicitly needs:
 
-<pre><code><i>// Group exit policy: wait for all loops, cancel siblings on error (default), or cancel on any exit.</i>
+<pre><code><i>// Group exit: wait for all loops, cancel siblings on error (default), or cancel on exit.</i>
 <b>type</b> GroupExitPolicy = <b>#waitAll</b> | <b>#cancelSiblingsOnError</b> | <b>#cancelAllOnAnyExit</b>;
 
-<i>// Per-loop supervision inside LoopGroup (#never by default, or restart with channel handover).</i>
+<i>// Per-loop supervision in LoopGroup (#never by default, or restart + channel handover).</i>
 <b>type</b> RestartPolicy = <b>#never</b>
   | <b>#onError</b>(reopen: ReopenPolicy, handover: <b>#keepChannels</b> | <b>#dropOnRestart</b>)
   | <b>#always</b>(reopen: ReopenPolicy, handover: <b>#keepChannels</b> | <b>#dropOnRestart</b>);
@@ -430,7 +461,8 @@ Concurrent event loops are declared inside a structured **`LoopGroup`** scope (n
   name: <b>Utf8String</b>,
   config: LoopConfig,
   sources: [SourceSpec],  <i>// external ports + incoming Stream(T) / Peer.rx channels</i>
-  sinks: [SinkRef],  <i>// outgoing Sink(T) / Peer.tx channels tracked for backpressure &amp; liveness</i>
+  <i>// outgoing Sink(T) / Peer.tx channels tracked for backpressure &amp; liveness</i>
+  sinks: [SinkRef],
   restart: RestartPolicy,
   drainGrace: Duration,  <i>// default: 5 s</i>
   init: () -&gt; S,

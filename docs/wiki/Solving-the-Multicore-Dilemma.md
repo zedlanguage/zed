@@ -14,7 +14,8 @@ The languages most people use have not kept up. For parallel work, today's mains
 
 In Zed, the line below sums every row of a table, and the rows run on as many cores as there are, with no thread, lock or parallel library written:
 
-<pre><code>sums = rows.map(row -&gt; row &gt;&lt; (+));   <i>// no row's sum depends on another's, so they run in parallel</i></code></pre>
+<pre><code><i>// No row's sum depends on another's, so they run in parallel</i>
+sums = rows.map(row -&gt; row &gt;&lt; (+));</code></pre>
 
 Paul Graham described the problem in 2012:
 
@@ -38,7 +39,8 @@ This page argues two things. The sufficiently smart compiler can be built if a l
 
 Goals 1, 2, 4 and 5 were the goals of Flow in 2010, and the 2010 article also described the idea behind goal 3. Goals 6 and 7 came later. As the sections below show, they follow from the same design decision. You can use Zed without knowing any of this theory. Goal 2, for example, means that where an index may fall outside an array, the code must say what to do:
 
-<pre><code>x = a[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;   <i>// a[i] may be #outOfBounds and must be handled; here it becomes 0</i></code></pre>
+<pre><code><i>// a[i] may be #outOfBounds and must be handled; here it becomes 0</i>
+x = a[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;</code></pre>
 
 ## Why functional programs are easier to parallelize than imperative ones
 
@@ -122,7 +124,8 @@ Nothing orders `b`, `c` and `d` relative to one another, nor `d` relative to `e`
 
 When you write a program as a sequence of lines, you perform a topological sort in your head. The compiler must then work to rediscover which orderings mattered. The 2010 article concluded that statements should be writable in any order. Zed does not do that. Within a block, a name must be defined above every line that uses it, so a reader never meets a name before it is introduced. But that order is for the reader only. It does not constrain evaluation, and lines with no dependency path between them may run at the same time whatever their position. Top-level declarations may appear in any order:
 
-<pre><code>area(r: Rect) -&gt; <b>int</b> = r.w * r.h;   <i>// Rect is declared below it, which is allowed at the top level</i>
+<pre><code><i>// Rect is declared below it, which is allowed at the top level</i>
+area(r: Rect) -&gt; <b>int</b> = r.w * r.h;
 <b>struct</b> Rect { w: <b>int</b>, h: <b>int</b> }</code></pre>
 
 An editor can still show the same program as a graph; the text is one topological sort of that graph.
@@ -186,7 +189,8 @@ In Zed, a reference to a value is the only thing that orders computation:
 
 <pre><code>lo = xs &gt;&lt; min <b>else</b> <b>#empty</b> -&gt; 0;
 hi = xs &gt;&lt; max <b>else</b> <b>#empty</b> -&gt; 0;
-span = hi - lo;   <i>// lo and hi have no path between them, so they run in parallel; span waits for both</i></code></pre>
+<i>// lo and hi have no path between them, so they run in parallel; span waits for both</i>
+span = hi - lo;</code></pre>
 
 Many properties follow from that:
 
@@ -213,7 +217,8 @@ In each of these, the programmer builds the graph through a library interface, a
 
 Functional programs gather values into function calls; imperative programs also scatter values to places. In Zed, push and pull are two directions of the same edge in the value graph, and the compiler converts between them. The push histogram and `group` followed by `count` become the same internal form. So you write whichever is clearer:
 
-<pre><code>hist = words.group(w -&gt; w.len).count;   <i>// pull: the same internal form as the push histogram above</i></code></pre>
+<pre><code><i>// pull: the same internal form as the push histogram above</i>
+hist = words.group(w -&gt; w.len).count;</code></pre>
 
 The compiler then chooses whether to evaluate each edge by push or by pull:
 
@@ -284,7 +289,8 @@ Every value computed inside the program is immutable and can be recomputed from 
 
 <pre><code>sq = <b>for</b> i <b>in</b> 0..&lt;n { i * i };
 hi = sq &gt;&lt; max <b>else</b> <b>#empty</b> -&gt; 0;
-hits = sq.where(x -&gt; x == hi).count;   <i>// the scheduler keeps sq for this pass, or recomputes it, by cost</i></code></pre>
+<i>// the scheduler keeps sq for this pass, or recomputes it, by cost</i>
+hits = sq.where(x -&gt; x == hi).count;</code></pre>
 
 ## Optimizing the parallel plan
 
@@ -309,7 +315,8 @@ The 2012 reply, that blocking is needed only where paths converge, answered only
 
 <pre><code>b = xs.map(f);
 c = xs.map(g);
-e = b.zip(c);   <i>// pairs b[k] with c[k] by the key k, never by the order in which they arrive</i></code></pre>
+<i>// pairs b[k] with c[k] by key k, never by the order in which they arrive</i>
+e = b.zip(c);</code></pre>
 
 Inputs that enter the program together form a *wave*. Inside the program, each wave's results are committed together, so no reader sees a mix of old and new values. What a reader outside the program sees of a failed wave depends on the output port: a transactional port hides it, while a terminal or a socket may already show part of it. This gives three properties:
 
@@ -322,7 +329,7 @@ Inputs that enter the program together form a *wave*. Inside the program, each w
 *The Future of Computing Performance* (p. 82) lists five challenges: finding independent operations, communicating between them, preserving locality, synchronizing them, and balancing the load. Zed answers the first and fourth directly. Independent operations are those with no directed path between them, and synchronization happens only where paths converge. (In the 2012 reply to Dan Pologea: blocking happens "vertically" in the DAG, at points of convergence, and no locking is needed "in the horizontal direction.")
 
 <pre><code>parts = chunks.map(c -&gt; c &gt;&lt; (+));   <i>// independent: no synchronization</i>
-total = parts &gt;&lt; (+);                <i>// the only synchronization is here, where the paths converge</i></code></pre>
+total = parts &gt;&lt; (+);                <i>// synchronization occurs only where paths converge</i></code></pre>
 
 The other three, communication, locality and load balancing, remain scheduling problems. But the compiler has more to work with: where it can, it derives the cost of nodes and edges as functions of input sizes, and the algebra of the operators says which regroupings are allowed.
 

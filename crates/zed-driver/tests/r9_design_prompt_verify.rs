@@ -18,7 +18,7 @@ use zed_driver::{
 use zed_intern::Interner;
 use zed_resolve::{Capability, builtin_call_capability};
 use zed_span::FileId;
-use zed_syntax::format::{CANON_LINE_WIDTH, format_source_canonical_with_mode};
+use zed_syntax::format::{FormatOptions, format_source_canonical_with_options};
 use zed_syntax::{SyntaxMode, format_module_with_mode, parse_module_with_mode};
 use zed_types::{language_defined_facts, prelude_facet_defs};
 use zed_zir::cpu_feat;
@@ -177,14 +177,20 @@ fn max_line_cols(text: &str) -> (usize, usize) {
     (worst_line, worst_cols)
 }
 
+const DOC_CANON_LINE_WIDTH: usize = 92;
+
 fn check_canon_dot_zero_drift(label: &str, src: &str) -> TestRes {
     let (ln, cols) = max_line_cols(src);
-    if cols > CANON_LINE_WIDTH {
+    if cols > DOC_CANON_LINE_WIDTH {
         return Err(format!(
-            "{label}: line {ln} has {cols} cols (> {CANON_LINE_WIDTH})"
+            "{label}: line {ln} has {cols} cols (> {DOC_CANON_LINE_WIDTH})"
         ));
     }
-    let out = format_source_canonical_with_mode(FileId(0), src, SyntaxMode::DotAssign)
+    let opts = FormatOptions {
+        mode: SyntaxMode::DotAssign,
+        line_width: DOC_CANON_LINE_WIDTH,
+    };
+    let out = format_source_canonical_with_options(FileId(0), src, opts)
         .map_err(|e| format!("{label}: CanonFmt(DotAssign) error: {e:?}"))?;
     if out.changed || out.formatted != src {
         return Err(format!(
@@ -192,7 +198,7 @@ fn check_canon_dot_zero_drift(label: &str, src: &str) -> TestRes {
             out.formatted
         ));
     }
-    let out2 = format_source_canonical_with_mode(FileId(0), &out.formatted, SyntaxMode::DotAssign)
+    let out2 = format_source_canonical_with_options(FileId(0), &out.formatted, opts)
         .map_err(|e| format!("{label}: CanonFmt(DotAssign) reformat error: {e:?}"))?;
     if out2.formatted != out.formatted {
         return Err(format!("{label}: CanonFmt(DotAssign) not idempotent"));
@@ -876,9 +882,9 @@ fn t04_all_doc_zed_fences_dot_assign_110_col_and_canon_fmt() -> TestRes {
             total_fences += 1;
             let lbl = format!("{rel}:L{start}");
             let (ln, cols) = max_line_cols(&body);
-            if cols > CANON_LINE_WIDTH {
+            if cols > DOC_CANON_LINE_WIDTH {
                 errs.push(format!(
-                    "{lbl}: line {ln} has {cols} cols (> {CANON_LINE_WIDTH})"
+                    "{lbl}: line {ln} has {cols} cols (> {DOC_CANON_LINE_WIDTH})"
                 ));
             }
             if is_neg {
@@ -932,7 +938,7 @@ fn t04_all_doc_zed_fences_dot_assign_110_col_and_canon_fmt() -> TestRes {
         return Err("negative control: block-local detector misclassified input".to_owned());
     }
     eprintln!(
-        "[r9_design_prompt_verify] verified {canon_checked}/{total_fences} parseable `zed` fences at 0-drift CanonFmt(DotAssign) <= {CANON_LINE_WIDTH} cols"
+        "[r9_design_prompt_verify] verified {canon_checked}/{total_fences} parseable `zed` fences at 0-drift CanonFmt(DotAssign) <= {DOC_CANON_LINE_WIDTH} cols"
     );
     Ok(())
 }

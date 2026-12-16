@@ -276,7 +276,17 @@ Packet framing, RFC 1071 ones'-complement checksum verification, a stateless/rea
 
 services = { 13 -&gt; daytime_receive };
 
-syn_pkt = encode_tcp_ip_packet(client_ip, server_ip, 49152, 13, 1000, 0, TCP_SYN, 65535, <b>Bytes</b>());
+syn_pkt = encode_tcp_ip_packet(
+  client_ip,
+  server_ip,
+  49152,
+  13,
+  1000,
+  0,
+  TCP_SYN,
+  65535,
+  <b>Bytes</b>(),
+);
 
 syn_ack = tcp_ip_step(services, syn_pkt);  <i>// SYN|ACK (controlBits == 18)</i></code></pre>
 

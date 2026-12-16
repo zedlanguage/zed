@@ -204,7 +204,9 @@ state[i] = csvStep(state[i - 1], text::codepoints[i]) <b>with</b> state[-1] = <b
 firstPrime = (<b>for</b> i <b>in</b> n.. { i }).where(isPrime).first;
 
 <i>// 6 — Non-empty chunks eliminate the empty-group / flush-last-group bug statically.</i>
-sessions = clicks.chunkBy(c -&gt; c.userId).map(s -&gt; Session(start: s.first.time, count: s.count));
+sessions = clicks
+  .chunkBy(c -&gt; c.userId)
+  .map(s -&gt; Session(start: s.first.time, count: s.count));
 
 <i>// 7 — Time travel and undo are plain field reads over ::frames (retained only if demanded).</i>
 run = <b>loop</b> t {
@@ -231,7 +233,7 @@ energy = m * v * v / 2;  <i>// energy::units == "J" (kg m^2/s^2)</i>
 <i>// Rejected: `bad = energy + force;` (incompatible units: J vs N)</i>
 
 <i>// 11 — Embedded grammar: one declaration yields type, parser, and canonical serializer.</i>
-<i>// Binary bit-packed protocols (RFC 791/793 TCP/IP): see `02-02 §7.1` &amp; `zed/lib/net/tcp_ip_stack.zed`.</i>
+<i>// Bit-packed protocols (TCP/IP): see `02-02 §7.1` &amp; `zed/lib/net/tcp_ip_stack.zed`.</i>
 <b>struct</b> Vec3 <b>grammar</b> { "(" x: <b>f64</b> "," y: <b>f64</b> "," z: <b>f64</b> ")" }
 
 v = Vec3.parseText("(1.0, 2.0, 3.0)") <b>else</b> <b>#syntaxError</b> -&gt; Vec3(x: 0.0, y: 0.0, z: 0.0);

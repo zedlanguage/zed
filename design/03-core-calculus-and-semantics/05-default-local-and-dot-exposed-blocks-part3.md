@@ -200,12 +200,12 @@ res = <b>if</b> c1 {
   .b = 8;  <i>// exposed</i>
 };
 
-<i>// Every reachable leaf exposes the exact set {a, b}. Inner `if c2` lifts Exposed({a, b}) -&gt; outer `then`</i>
-<i>// block lifts Exposed({a, b}) -&gt; outer `if c1` lifts Exposed({a, b}) directly into `res`! `res.a` and `res.b`</i>
-<i>// are flat fields; `scale` and `tmp` are completely private.</i>
+<i>// Every reachable leaf exposes the exact set {a, b}. Inner `if c2` lifts Exposed({a, b}) -&gt;</i>
+<i>// outer `then` block -&gt; outer `if c1` directly into `res`! `res.a` and `res.b` are flat</i>
+<i>// fields; `scale` and `tmp` are completely private.</i>
 
-<i>// Example B — Branch Form 3: deep nested `if..else` returning union `int | Utf8String | bool` with bare</i>
-<i>// locals AND outer-scope `acc' = ...` mutation inside a leaf!</i>
+<i>// Example B — Branch Form 3: deep nested `if..else` returning `int | Utf8String | bool`</i>
+<i>// with bare locals AND outer-scope `acc' = ...` mutation inside a leaf!</i>
 classify_step(xs: [<b>int</b>]) -&gt; <b>int</b> | <b>Utf8String</b> | <b>bool</b> = <b>loop</b> i {
   <b>initial</b> acc = 0;
   <b>while</b> i &lt; xs.len();

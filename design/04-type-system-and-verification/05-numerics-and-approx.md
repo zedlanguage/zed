@@ -100,7 +100,8 @@ The boolean facet `inexact(b)` (`inexact()` short for `inexact(true)`) is a stri
 `@approx(relErr: e)` and `@approx(absErr: e)` (with optional `prefer:` and `strategy:` hints that **never weaken** the stated error contract) permit target-specific fast numerical approximations on any pure numeric expression, reduction, or linear-algebra call.
 
 <pre><code><i>// General non-matmul fast approximation (verified &lt;= 1e-4 relative error on [-10.0, 10.0]):</i>
-sigmoidApprox(x: <b>f32</b>[-10.0..=10.0]) -&gt; <b>f32</b> = <b><i>@approx</i></b>(relErr: 1e-4) 1.0<b>f32</b> / (1.0<b>f32</b> + exp(-x));
+sigmoidApprox(x: <b>f32</b>[-10.0..=10.0]) -&gt; <b>f32</b> = <b><i>@approx</i></b>(relErr: 1e-4) 1.0<b>f32</b>
+  / (1.0<b>f32</b> + exp(-x));
 
 <i>// Provably overflow-free auto-integerization to Q-format fixed-point:</i>
 biquadStep(x: <b>f32</b>[-1.0..=1.0], a1: <b>f32</b>[-2.0..=2.0], s1: <b>f32</b>[-4.0..=4.0]) -&gt; <b>f32</b> = <b><i>@approx</i></b>(
@@ -161,7 +162,10 @@ For workloads that store and compute directly on quantized tensors (ML weights, 
 
 <pre><code><b>type</b> WeightInt8 = Quant(elem: <b>#i8</b>, scale: <b>#perChannel</b>(axis: 0, scaleType: <b>f32</b>));
 
-<b>type</b> WeightInt4 = Quant(elem: <b>#i4</b>, scale: <b>#group</b>(size: 128, scaleType: <b>f16</b>, zeroPoint: <b>#symmetric</b>));
+<b>type</b> WeightInt4 = Quant(
+  elem: <b>#i4</b>,
+  scale: <b>#group</b>(size: 128, scaleType: <b>f16</b>, zeroPoint: <b>#symmetric</b>),
+);
 
 <b>type</b> WeightBitNet = Quant(elem: <b>#t1_58</b>, scale: <b>#perTensor</b>(scaleType: <b>f32</b>));
 
@@ -173,7 +177,10 @@ For workloads that store and compute directly on quantized tensors (ML weights, 
 
 <b>type</b> BlockMxFp8 = Quant(elem: <b>#fp8_e4m3</b>, scale: <b>#mx</b>(block: 32, scaleType: <b>#e8m0</b>));
 
-<b>type</b> BlockNvFp4 = Quant(elem: <b>#fp4_e2m1</b>, scale: <b>#nvfp4</b>(block: 16, scaleType: <b>#fp8_e4m3</b>, outer: <b>f32</b>));
+<b>type</b> BlockNvFp4 = Quant(
+  elem: <b>#fp4_e2m1</b>,
+  scale: <b>#nvfp4</b>(block: 16, scaleType: <b>#fp8_e4m3</b>, outer: <b>f32</b>),
+);
 
 quantizeWeights(w: [<b>f32</b>; m, n], seed: <b>u64</b>) -&gt; [BlockNvFp4; m, n] = w.quantize(
   to: BlockNvFp4,
@@ -229,14 +236,16 @@ To avoid ambiguous informal naming (`"bf8"`), Zed names every floating-point car
 On AI-focused GPUs where native `fp64` throughput is severely cut or absent (NVIDIA Blackwell B300 / RTX PRO 6000, AMD CDNA4/RDNA4, Apple Metal, WebGPU), Zed supports opt-in high-precision `fp64` matrix multiplication via **Generalized Ozaki Scheme II** (Chinese Remainder Theorem over low-precision integer/float matrix units, Mazumder–Calotoiu–Hoefler, `arXiv:2609.37693`):
 
 <pre><code><i>// Standard opt-in Ozaki II fp64 emulation:</i>
-fastDgemm(a: [<b>f64</b>; m, k], b: [<b>f64</b>; k, n]) -&gt; [<b>f64</b>; m, n] = <b><i>@approx</i></b>(relErr: 1e-12, strategy: <b>#ozaki2</b>) a.matmul(
-  b,
-);
+fastDgemm(a: [<b>f64</b>; m, k], b: [<b>f64</b>; k, n]) -&gt; [<b>f64</b>; m, n] = <b><i>@approx</i></b>(
+  relErr: 1e-12,
+  strategy: <b>#ozaki2</b>,
+) a.matmul(b);
 
 <i>// Bitwise-exact fl(AB) when zed-domains proves row/column dynamic range &lt;= 2^d:</i>
-exactDgemm(a: [<b>f64</b>[1.0..=65536.0]; m, k], b: [<b>f64</b>[1.0..=65536.0]; k, n]) -&gt; [<b>f64</b>; m, n] = <b><i>@exactEmulate</i></b>(
-  <b>#ozaki2</b>,
-) a.matmul(b);</code></pre>
+exactDgemm(
+  a: [<b>f64</b>[1.0..=65536.0]; m, k],
+  b: [<b>f64</b>[1.0..=65536.0]; k, n],
+) -&gt; [<b>f64</b>; m, n] = <b><i>@exactEmulate</i></b>(<b>#ozaki2</b>) a.matmul(b);</code></pre>
 
 ### 7.1 Algorithm and Optimal GEMM Counts ($`Q`$)
 

@@ -427,7 +427,7 @@ In addition to braced block-form conditionals (`if cond { ... } else { ... }`),
 whenever both branches are single expressions, an `if` expression **MAY** be
 written without braces using the position-sensitive word `then`:
 
-<pre><code><i>// Equivalent single-expression forms (both valid; brace-less is cleaner for expression-ifs):</i>
+<pre><code><i>// Equivalent single-expression forms (brace-less is cleaner for expression-ifs):</i>
 sign_a = <b>if</b> x &lt; 0 <b>then</b> -1 <b>else</b> <b>if</b> x &gt; 0 <b>then</b> 1 <b>else</b> 0;
 
 sign_b = <b>if</b> x &lt; 0 { -1 } <b>else</b> <b>if</b> x &gt; 0 { 1 } <b>else</b> { 0 };</code></pre>
