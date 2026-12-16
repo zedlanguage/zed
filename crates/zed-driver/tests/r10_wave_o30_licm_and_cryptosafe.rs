@@ -389,11 +389,11 @@ fn wave_o30_fix_fusion_skips_cryptosafe_fuses_public_and_compacts_6_tables() -> 
 fn selfhost_hoist_check_runtime_parity() -> TestRes {
     let glue = r#"
 import verify.hoist_check.{hoist_cert_hash_tag};
-main() -> int = hoist_cert_hash_tag().byteLen;
+main() -> int = if hoist_cert_hash_tag() == "zed.verify.hoist_cert.v1" then 1 else 0;
 "#;
     assert_eq!(
         opt_helpers::run_staged_jit("hoist_check_selfhost", glue)?,
-        "23"
+        "1"
     );
     Ok(())
 }
