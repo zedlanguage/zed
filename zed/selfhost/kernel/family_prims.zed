@@ -25,6 +25,8 @@ import kernel.eval_state.{EvalSession, session_alloc_val, session_with_va};
 
 import kernel.family.{family_ensure_id, family_get, family_is_family_value};
 
+import kernel.family_demand_ops.{try_range_domain};
+
 import kernel.family_mat.{normalize_key_if_lazy};
 
 import kernel.family_ops.{disjoint_union_maps, is_contiguous_int_interval};
@@ -150,12 +152,16 @@ local eval_prim_contains_key(s: EvalSession, h: EvalHooks, args: [ValId]) -> Eva
           #ok(s2, #value(bv))
         },
         #lazy(fid) -> if family_is_family_value(s1.families, s1.store.vals, fam_val) {
-          match call_family_contains_key(s1, h, fid, key) {
-            #brk(s2, b) -> #brk(s2, b),
-            #ok(s2, b) -> {
-              (s3, bv) = session_alloc_val(s2, #bool(b));
-              #ok(s3, #value(bv))
-            },
+          if val_is_atom(s1.store.vals, key) && try_range_domain(s1, fid).valid {
+            #ok(s1, #value(key))
+          } else {
+            match call_family_contains_key(s1, h, fid, key) {
+              #brk(s2, b) -> #brk(s2, b),
+              #ok(s2, b) -> {
+                (s3, bv) = session_alloc_val(s2, #bool(b));
+                #ok(s3, #value(bv))
+              },
+            }
           }
         } else { #brk(s1, #err(#typeMismatch(#containsKey))) },
         _ -> #brk(s1, #err(#typeMismatch(#containsKey))),

@@ -8,13 +8,23 @@
 
 import kernel.coll_store.{CollRes, CollStore, ValidatedArg, coll_propagate_args};
 
-import kernel.error.{BuiltinAtoms, KernelError, OptInterner, OptVal, opt_val_none, opt_val_some};
+import intern.interner.{interner_new};
+
+import kernel.error.{
+  BuiltinAtoms,
+  KernelError,
+  OptInterner,
+  OptVal,
+  builtin_atoms_from_interner,
+  opt_val_none,
+  opt_val_some,
+};
 
 import kernel.prim_str_ext.{store_pvec_vals};
 
 import kernel.scan_prims.{expect_i64};
 
-import kernel.seq_prims.{eval_seq_reverse_only, extract_ordered_kv, is_sliceable};
+import kernel.seq_prims.{eval_seq_reverse_only, extract_ordered_kv, is_ordered_coll, is_sliceable};
 
 import kernel.term_prim.{Prim};
 
@@ -153,6 +163,28 @@ eval_seq_sort_with(
   interner: OptInterner,
   key_cb: (CollStore, ValId, ValId, ValId) -> CollRes,
 ) -> CollRes {
+  (_, atoms) = builtin_atoms_from_interner(if interner.has then interner.it else interner_new());
+  eval_seq_sort_with_atoms(store, args, atoms, interner, key_cb)
+}
+
+/// Evaluates `SeqSort(coll, flags [, key_fn])` with explicit [atoms] for sibling atom merging.
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [args]: Array of [ValId].
+/// - [atoms]: [BuiltinAtoms].
+/// - [interner]: [OptInterner].
+/// - [key_cb]: `(CollStore, ValId, ValId, ValId) -> CollRes`.
+///
+/// ## Returns
+/// [CollRes] result.
+eval_seq_sort_with_atoms(
+  store: CollStore,
+  args: [ValId],
+  atoms: BuiltinAtoms,
+  interner: OptInterner,
+  key_cb: (CollStore, ValId, ValId, ValId) -> CollRes,
+) -> CollRes {
   prim: Prim = #seqSort;
   if args.len < SORT_MIN_ARITY || args.len > SORT_MAX_ARITY { #err(#typeMismatch(prim)) } else {
     coll = args[0] else #outOfBounds -> ValId(raw: 0);
@@ -162,13 +194,24 @@ eval_seq_sort_with(
     ) else opt_val_none();
     match expect_i64(store.vals, fv, prim) {
       #err(e) -> #err(e),
-      #ok(flags) -> if bitAnd(flags, SORT_FLAG_ELIDE_NOOP) != 0 || val_is_atom(store.vals, coll) {
-        #ok(store, coll)
-      } else if kf_opt.valid && val_is_atom(store.vals, kf_opt.val) { #ok(store, kf_opt.val) } else if bitAnd(
-        flags,
-        SORT_FLAG_REVERSE_ONLY,
+      #ok(flags) -> if bitAnd(flags, SORT_FLAG_ELIDE_NOOP) != 0 { #ok(store, coll) } else if val_is_atom(
+        store.vals,
+        coll,
       )
-        != 0 { eval_seq_reverse_only(store, prim, coll, interner) } else {
+        || kf_opt.valid && val_is_atom(store.vals, kf_opt.val) {
+        coll_ok = if bitAnd(flags, SORT_FLAG_REVERSE_ONLY) != 0 then is_sliceable(
+          store,
+          coll,
+        ) else is_ordered_coll(store, coll);
+        v0 = [ValidatedArg(val: coll, valid_carrier: coll_ok)];
+        v1 = if kf_opt.valid {
+          is_cl = match val_get(store.vals, kf_opt.val) { #closure(_) -> true, _ -> false };
+          v0.push(ValidatedArg(val: kf_opt.val, valid_carrier: is_cl))
+        } else { v0 };
+        coll_propagate_args(store, prim, v1, atoms)
+      } else if bitAnd(flags, SORT_FLAG_REVERSE_ONLY) != 0 {
+        eval_seq_reverse_only(store, prim, coll, interner)
+      } else {
         eval_seq_sort_body(
           store,
           coll,
@@ -353,7 +396,7 @@ eval_seq_chunk_by_with(
         store,
         prim,
         [
-          ValidatedArg(val: coll, valid_carrier: is_sliceable(store, coll)),
+          ValidatedArg(val: coll, valid_carrier: is_ordered_coll(store, coll)),
           ValidatedArg(val: kf, valid_carrier: is_cl),
         ],
         atoms,

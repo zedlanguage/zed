@@ -326,7 +326,7 @@ extract_callable_call_facts(
           lbs' = loop i {
             initial .m = lbs;
             while i < saved.len;
-            (v, prev) = saved[i] else #outOfBounds -> (-1, #none);
+            (v, prev) = saved[saved.len - 1 - i] else #outOfBounds -> (-1, #none);
             m' = match prev { #none -> m.remove(v), pv -> m.set(v, pv) };
           }.m;
           stk' = rest;

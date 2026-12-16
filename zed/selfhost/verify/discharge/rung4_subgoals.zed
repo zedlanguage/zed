@@ -26,6 +26,7 @@ import verify.discharge.rung4_util.{
   split_premises,
   subst_all,
   widen_int_range_lo,
+  widen_var_to_int,
 };
 
 import verify.discharge.types.{InductionHint, ObligationBinder};
@@ -153,7 +154,8 @@ local build_reach_subgoals(
       p: ProofExpr = other_dep[i] else #outOfBounds -> default_proof_expr();
       acc' = acc.push(subst_expr(p, ss));
     }.acc;
-    ih = if other_dep.len == 0 || proves_all(ctx.binders, sp2, other_dep, ctx.config) { ctx.goal } else {
+    step_binders = widen_var_to_int(ctx.binders, state_var);
+    ih = if other_dep.len == 0 || proves_all(step_binders, sp2, other_dep, ctx.config) { ctx.goal } else {
       combine_premises_goal(other_dep, ctx.goal)
     };
     #isgSome(
@@ -161,7 +163,7 @@ local build_reach_subgoals(
         base_binders: ctx.binders,
         base_premises: subst_all(ctx.premises, sb),
         base_goal: subst_expr(ctx.goal, sb),
-        step_binders: ctx.binders,
+        step_binders:,
         step_premises: sp2.push(ih),
         step_goal: subst_expr(ctx.goal, ss),
       ),
@@ -191,7 +193,7 @@ local build_functional_subgoals(
     match extract_lower_bound_from_base(var, base_cond) {
       #lbNone -> #isgNone,
       #lbSome(lb) -> {
-        wf_binders = widen_int_range_lo(ctx.binders, var, lb);
+        wf_binders = widen_var_to_int(ctx.binders, var);
         not_base = negate_cond(base_cond);
         strict_dec = pe_binary(#lt, rec_arg, pe_var(var));
         wf_assump = ctx.premises.push(not_base);

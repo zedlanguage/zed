@@ -33,7 +33,7 @@ local type OptExprPair = #opNone | #opSome(ProofExpr, ProofExpr);
 /// ## Variants
 /// - [#idNone]: expression did not match `op(e, v) == v` or `op(v, e) == v`.
 /// - [#idSome(ProofExpr, SymId)]: matched identity constant expression and variable `SymId`.
-local type OptIdentMatch = #idNone | #idSome(ProofExpr, SymId);
+local type OptIdentMatch = #idNone | #idSome(ProofExpr, SymId, bool);
 
 /// Compares two [DecisionClause] values by `(key_rank, outcome)` ascending.
 ///
@@ -233,9 +233,9 @@ local match_identity_eq(expr: ProofExpr, op: SymId) -> OptIdentMatch = match as_
         b_is_val = match b { #val(_) -> true, _ -> false };
         b_is_rv = match b { #var(bv) -> bv.raw == rv.raw, _ -> false };
         a_is_rv = match a { #var(av) -> av.raw == rv.raw, _ -> false };
-        if b_is_rv && a_is_val { #idSome(a, rv) } else if a_is_rv && b_is_val { #idSome(b, rv) } else {
-          #idNone
-        }
+        if b_is_rv && a_is_val { #idSome(a, rv, true) } else if a_is_rv && b_is_val {
+          #idSome(b, rv, false)
+        } else { #idNone }
       },
     },
     _ -> #idNone,
@@ -362,15 +362,15 @@ local goal_matches_claim(goal: ProofExpr, op: SymId, claim: DecisionListClaim) -
   #dlcIdentity(_) -> match goal {
     #binary(b) -> match b.op {
       #and -> match match_identity_eq(b.lhs, op) {
-        #idSome(e1, v1) -> match match_identity_eq(b.rhs, op) {
-          #idSome(e2, v2) -> proof_expr_eq(e1, e2) && v1.raw == v2.raw,
+        #idSome(e1, v1, s1) -> match match_identity_eq(b.rhs, op) {
+          #idSome(e2, v2, s2) -> proof_expr_eq(e1, e2) && v1.raw == v2.raw && s1 != s2,
           #idNone -> false,
         },
         #idNone -> false,
       },
-      _ -> match match_identity_eq(goal, op) { #idSome(_, _) -> true, #idNone -> false },
+      _ -> match match_identity_eq(goal, op) { #idSome(_, _, _) -> true, #idNone -> false },
     },
-    _ -> match match_identity_eq(goal, op) { #idSome(_, _) -> true, #idNone -> false },
+    _ -> match match_identity_eq(goal, op) { #idSome(_, _, _) -> true, #idNone -> false },
   },
 };
 

@@ -155,29 +155,23 @@ pub fn verify_contify_scc_cert(
 
     let actual_before = alpha_hash_module(before, interner)?;
     if cert.before_digest != actual_before {
-        return Err(ContifySccCheckError::CertMismatch {
-            reason: "before_digest does not match input module",
-        });
+        return Err(cert_err("before_digest does not match input module"));
     }
     let actual_after = alpha_hash_module(after, interner)?;
     if cert.after_digest != actual_after {
-        return Err(ContifySccCheckError::CertMismatch {
-            reason: "after_digest does not match contified module",
-        });
+        return Err(cert_err("after_digest does not match contified module"));
     }
     let expected_digest =
         compute_contify_scc_cert_digest(cert.before_digest, cert.after_digest, &cert.groups);
     if cert.cert_digest != expected_digest {
-        return Err(ContifySccCheckError::CertMismatch {
-            reason: "cert_digest commitment mismatch",
-        });
+        return Err(cert_err("cert_digest commitment mismatch"));
     }
 
     if cert.groups.is_empty() {
         if actual_before != actual_after {
-            return Err(ContifySccCheckError::TransitionMismatch {
-                reason: "empty contify-scc cert but module digest changed",
-            });
+            return Err(trans_err(
+                "empty contify-scc cert but module digest changed",
+            ));
         }
         return Ok(ContifySccAuditReport {
             groups_verified: 0,
@@ -189,12 +183,11 @@ pub fn verify_contify_scc_cert(
     }
 
     let mut seen_global = FastHashSet::default();
-    let mut funcs_fused = 0usize;
-    let mut chain_cycles = 0usize;
-    let mut state_machines = 0usize;
+    let mut seen_fused = FastHashSet::default();
+    let (mut funcs_fused, mut chain_cycles, mut state_machines) = (0usize, 0usize, 0usize);
 
     for group in &cert.groups {
-        verify_group(before, after, group, &mut seen_global)?;
+        verify_group(before, after, group, &mut seen_global, &mut seen_fused)?;
         funcs_fused += group.members.len();
         match group.kind {
             ContifySccKind::DeterministicChain => chain_cycles += 1,
@@ -217,38 +210,33 @@ fn verify_group(
     after: &ZirModule,
     group: &ContifySccGroupCert,
     seen_global: &mut FastHashSet<FuncId>,
+    seen_fused: &mut FastHashSet<FuncId>,
 ) -> Result<(), ContifySccCheckError> {
     if group.members.len() < 2 {
-        return Err(ContifySccCheckError::CertMismatch {
-            reason: "SCC group must contain at least 2 functions",
-        });
+        return Err(cert_err("SCC group must contain at least 2 functions"));
     }
     if !group.members.contains(&group.entry_func) {
-        return Err(ContifySccCheckError::CertMismatch {
-            reason: "entry_func is not a member of the SCC group",
-        });
+        return Err(cert_err("entry_func is not a member of the SCC group"));
     }
     let mut member_set = FastHashSet::default();
     for &fid in &group.members {
         if !member_set.insert(fid) || !seen_global.insert(fid) {
-            return Err(ContifySccCheckError::CertMismatch {
-                reason: "duplicate FuncId in contify-scc certificate",
-            });
+            return Err(cert_err("duplicate FuncId in contify-scc certificate"));
         }
         if before.funcs.get(fid).is_none() || after.funcs.get(fid).is_none() {
-            return Err(ContifySccCheckError::TransitionMismatch {
-                reason: "SCC member FuncId missing in before or after module",
-            });
+            return Err(trans_err(
+                "SCC member FuncId missing in before or after module",
+            ));
         }
         if before.is_cryptosafe_func(fid) || before.is_memoized_func(fid) {
-            return Err(ContifySccCheckError::TransitionMismatch {
-                reason: "cryptosafe or memoized function must not be contified",
-            });
+            return Err(trans_err(
+                "cryptosafe or memoized function must not be contified",
+            ));
         }
     }
 
     verify_before_scc_connectivity(before, group, &member_set)?;
-    verify_after_fused_structure(before, after, group, &member_set)
+    verify_after_fused_structure(before, after, group, &member_set, seen_fused)
 }
 
 fn func_body_region<'a>(
@@ -289,9 +277,9 @@ fn verify_before_scc_connectivity(
         let (body_id, reg) =
             func_body_region(before, fid, "missing function body region in before module")?;
         if reg.results.len() != group.result_count as usize {
-            return Err(ContifySccCheckError::CertMismatch {
-                reason: "SCC member result arity disagrees with cert.result_count",
-            });
+            return Err(cert_err(
+                "SCC member result arity disagrees with cert.result_count",
+            ));
         }
         let callees = collect_tail_direct_callees(before, body_id);
         for callee in callees {
@@ -307,9 +295,9 @@ fn verify_before_scc_connectivity(
     }
     let sccs = tarjan_scc(&gb.build());
     if sccs.components.len() != 1 || sccs.components[0].len() != k {
-        return Err(ContifySccCheckError::TransitionMismatch {
-            reason: "certified group is not a strongly connected tail-call SCC in before",
-        });
+        return Err(trans_err(
+            "certified group is not a strongly connected tail-call SCC in before",
+        ));
     }
     Ok(())
 }
@@ -319,36 +307,44 @@ fn verify_after_fused_structure(
     after: &ZirModule,
     group: &ContifySccGroupCert,
     member_set: &FastHashSet<FuncId>,
+    seen_fused: &mut FastHashSet<FuncId>,
 ) -> Result<(), ContifySccCheckError> {
+    if !seen_fused.insert(group.fused_func) {
+        return Err(cert_err("duplicate fused_func across contify-scc groups"));
+    }
+    if !member_set.contains(&group.fused_func) && before.funcs.get(group.fused_func).is_some() {
+        return Err(trans_err(
+            "fused_func points to an unrelated pre-existing function",
+        ));
+    }
+    let mut non_fused = member_set.clone();
+    non_fused.remove(&group.fused_func);
     for &fid in &group.members {
-        let (br, ar) = func_body_pair(
-            before,
-            after,
-            fid,
-            "missing body region when checking arity",
-        )?;
-        if br.params.len() != ar.params.len() || br.results.len() != ar.results.len() {
-            return Err(ContifySccCheckError::TransitionMismatch {
-                reason: "SCC member signature arity changed in after module",
-            });
+        let (br, ar) = func_body_pair(before, after, fid, "missing body region")?;
+        if let (Some(bf), Some(af)) = (before.funcs.get(fid), after.funcs.get(fid)) {
+            if bf.name != af.name
+                || bf.exported != af.exported
+                || br.params.len() != ar.params.len()
+                || br.results.len() != ar.results.len()
+            {
+                return Err(trans_err("SCC member signature or export changed"));
+            }
+            if scan_region_tree(after, af.body, &non_fused).1 > 0 {
+                return Err(trans_err("intra-SCC Apply remains in SCC member"));
+            }
         }
     }
-
     let Some(fused_def) = after.funcs.get(group.fused_func) else {
-        return Err(ContifySccCheckError::TransitionMismatch {
-            reason: "fused_func missing in after module",
-        });
+        return Err(trans_err("fused_func missing in after module"));
     };
     let (theta_count, intra_scc_applies) = scan_region_tree(after, fused_def.body, member_set);
     if theta_count == 0 {
-        return Err(ContifySccCheckError::TransitionMismatch {
-            reason: "fused_func does not contain a synthesized Theta loop",
-        });
+        return Err(trans_err(
+            "fused_func does not contain a synthesized Theta loop",
+        ));
     }
     if intra_scc_applies > 0 {
-        return Err(ContifySccCheckError::TransitionMismatch {
-            reason: "intra-SCC Apply nodes remain inside fused_func",
-        });
+        return Err(trans_err("intra-SCC Apply nodes remain inside fused_func"));
     }
     Ok(())
 }
@@ -458,14 +454,12 @@ fn verify_module_preservation(
         || before.cryptosafe_funcs != after.cryptosafe_funcs
         || before.memoized_funcs != after.memoized_funcs
     {
-        return Err(ContifySccCheckError::TransitionMismatch {
-            reason: "module entry or security/memo metadata changed during contify-scc",
-        });
+        return Err(trans_err(
+            "module entry or security/memo metadata changed during contify-scc",
+        ));
     }
     if after.funcs.len() < before.funcs.len() {
-        return Err(ContifySccCheckError::TransitionMismatch {
-            reason: "functions dropped during contify-scc",
-        });
+        return Err(trans_err("functions dropped during contify-scc"));
     }
     let mut scratch = RegionEquivScratch::new(before.values.len());
     for ((fid, bf), (_, af)) in before
@@ -482,11 +476,19 @@ fn verify_module_preservation(
             || breg.params.len() != areg.params.len()
             || breg.results.len() != areg.results.len()
         {
-            return Err(ContifySccCheckError::TransitionMismatch {
-                reason: "non-SCC function signature or export changed during contify-scc",
-            });
+            return Err(trans_err(
+                "non-SCC function signature or export changed during contify-scc",
+            ));
         }
         verify_region_equiv(before, after, bf.body, af.body, &mut scratch)?;
     }
     Ok(())
+}
+
+fn trans_err(reason: &'static str) -> ContifySccCheckError {
+    ContifySccCheckError::TransitionMismatch { reason }
+}
+
+fn cert_err(reason: &'static str) -> ContifySccCheckError {
+    ContifySccCheckError::CertMismatch { reason }
 }

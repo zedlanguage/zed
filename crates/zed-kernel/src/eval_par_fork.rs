@@ -287,15 +287,22 @@ pub(crate) fn hash_par_term(
         Term::DagSchedule { chunks, outputs } => {
             h.write_tag(26);
             h.write_u32(chunks.len() as u32);
-            for ch in chunks {
-                hash_sym_pub(&mut h, ch.bind, interner);
-            }
             h.write_u32(outputs.len() as u32);
             for &sym in outputs {
-                hash_sym_pub(&mut h, sym, interner);
+                if let Some(idx) = chunks.iter().rposition(|ch| ch.bind == sym) {
+                    h.write_tag(0);
+                    h.write_u32(idx as u32);
+                } else {
+                    h.write_tag(1);
+                    hash_sym_pub(&mut h, sym, interner);
+                }
             }
             finish_term_pub(tid, h, chunks.len(), entry_depth, work);
+            if !chunks.is_empty() {
+                work.push(TermWork::PopBinds(chunks.len()));
+            }
             for ch in chunks.iter().rev() {
+                work.push(TermWork::PushBind(ch.bind));
                 work.push(TermWork::Enter(ch.body));
             }
         }

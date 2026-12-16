@@ -69,6 +69,22 @@ is_sliceable(store: CollStore, vid: ValId) -> bool = match val_get(store.vals, v
   _ -> false,
 };
 
+/// Returns `true` when [vid] is an ordered non-byte collection carrier in [store].
+///
+/// ## Params
+/// - [store]: [CollStore].
+/// - [vid]: [ValId].
+///
+/// ## Returns
+/// `bool` result.
+is_ordered_coll(store: CollStore, vid: ValId) -> bool = match val_get(store.vals, vid) {
+  #tuple(_) -> true,
+  #range(_) -> true,
+  #family(_) -> true,
+  #lazy(_) -> coll_store_is_pvec(store, vid) || coll_store_is_pmap(store, vid),
+  _ -> false,
+};
+
 /// Extracts canonical ordered `(key, value)` entries from [val] (`seq_prims.rs::extract_ordered_kv`).
 ///
 /// ## Params
@@ -231,13 +247,14 @@ propagate_seq_slice_args(
   atoms: BuiltinAtoms,
 ) -> CollRes {
   va = store.vals;
+  seq_ok = match prim { #seqRangeSummary -> is_ordered_coll(store, seq), _ -> is_sliceable(store, seq) };
   a1_ok = match val_get(va, a1) { #int(_) -> true, #range(_) -> true, _ -> false };
   a2_ok = match val_get(va, a2) { #int(_) -> true, #unit -> true, _ -> false };
   coll_propagate_args(
     store,
     prim,
     [
-      ValidatedArg(val: seq, valid_carrier: is_sliceable(store, seq)),
+      ValidatedArg(val: seq, valid_carrier: seq_ok),
       ValidatedArg(val: a1, valid_carrier: a1_ok),
       ValidatedArg(val: a2, valid_carrier: a2_ok),
     ],

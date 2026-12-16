@@ -34,8 +34,8 @@ import verify.termination_zir_callees.{
   ParamBoundReq,
   VerifiedCalleeContext,
   name_slot_lookup,
-  verified_callee_ctx_lookup,
-  verified_callee_ctx_lookup_bounds,
+  verified_callee_ctx_lookup_bounds_scoped,
+  verified_callee_ctx_lookup_scoped,
 };
 
 import verify.termination_zir_euler.{is_verified_euler_driver};
@@ -120,10 +120,11 @@ local ext_name_lookup(entries: [ExtFidName], fid: int) -> OptStr {
 local verify_external_callee_against_context(
   ext_fid: int,
   ext_name: Utf8String,
+  allow_name: bool,
   ext_ob: ExternalCalleeObligation,
   ctx: VerifiedCalleeContext,
 ) -> #ok | #err(TerminationVerifyError) {
-  actual = verified_callee_ctx_lookup(ctx, ext_fid, ext_name);
+  actual = verified_callee_ctx_lookup_scoped(ctx, ext_fid, ext_name, allow_name);
   if !actual.has {
     #err(#zirBindingMismatch("external callee lacks verified certificate in callee context"))
   } else if ext_ob.is_proved_total && !actual.val.is_proved_total {
@@ -275,10 +276,11 @@ local check_one_ext_callee(
     match resolved {
       #none -> #err(#zirBindingMismatch("ZIR external callee has unresolved symbol name")),
       ext_name -> {
-        is_dup = if reject_ambiguous_ext_names {
-          ns = name_slot_lookup(by_name, ext_name);
-          ns.has && match ns.val { #nsDuplicate -> true, _ -> false }
-        } else { false };
+        ns_ext = name_slot_lookup(by_name, ext_name);
+        is_dup = reject_ambiguous_ext_names
+          && ns_ext.has
+          && match ns_ext.val { #nsDuplicate -> true, _ -> false };
+        allow_name = ns_ext.has && match ns_ext.val { #nsUnique(_, _) -> true, _ -> false };
         if is_dup { #err(#zirBindingMismatch("ZIR external callee name is duplicated in module")) } else {
           obs = matching_declared_exts(m.external_callees, ext_name);
           if obs.len == 0 {
@@ -294,7 +296,7 @@ local check_one_ext_callee(
                 initial .err: #ok | #err(TerminationVerifyError) = #ok;
                 while j < obs.len && match err { #ok -> true, _ -> false };
                 ob = obs[j] else #outOfBounds -> def_ob;
-                err' = verify_external_callee_against_context(ext_fid, ext_name, ob, callees.val);
+                err' = verify_external_callee_against_context(ext_fid, ext_name, allow_name, ob, callees.val);
               }.err
             } else { #ok };
             match ctx_err {
@@ -388,7 +390,15 @@ verify_member_ext_callees(
         site = f.ext_calls[i] else #outOfBounds -> def_s;
         oname = ext_name_lookup(st.ext_names, site.callee);
         if oname.has {
-          reqs = verified_callee_ctx_lookup_bounds(callees.val, site.callee, oname.val);
+          reqs = verified_callee_ctx_lookup_bounds_scoped(
+            callees.val,
+            site.callee,
+            oname.val,
+            {
+              ns_c = name_slot_lookup(by_name, oname.val);
+              oname.has && ns_c.has && match ns_c.val { #nsUnique(_, _) -> true, _ -> false }
+            },
+          );
           chk = check_ext_call_bounds(u, site, reqs, bounds);
           if !chk.satisfied {
             err' = #err(

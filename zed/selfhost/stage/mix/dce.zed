@@ -11,7 +11,12 @@ import span.types.{Span, span_synthetic};
 
 import stage.core_arr.{get_bool_or, get_int_or};
 
-import stage.core_topo.{param_specs_for};
+import stage.core_topo.{
+  ModuleTopoDeps,
+  module_topo_deps_build,
+  param_specs_for,
+  topo_order_region_nodes_with_deps,
+};
 
 import stage.interval_set_pe_rewrite.{IntervalSetRewrite};
 
@@ -21,10 +26,11 @@ import stage.mix.dce_par.{
   StructuredDcePayload,
   build_par_dce_payload,
   emit_structured_dce_payload,
+  dce_bind_params,
+  dce_id_remap,
+  dce_out_facts,
   par_node_old_branches,
 };
-
-import zir.arr.{OptInt};
 
 import zir.builder.{
   ModuleBuilder,
@@ -59,7 +65,6 @@ import zir.ir.{
   Region,
   RegionKind,
   ZirModule,
-  zir_edge_fact,
   zir_else_arms,
   zir_has_attached_plans,
   zir_node_inputs,
@@ -74,7 +79,14 @@ import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId};
 
 /// Compacts unreachable pure leaf nodes out of [m] in $O(V + E)$ time.
 compact_dead_pure_nodes(m: ZirModule) -> #ok(ZirModule) | #err(ZirError) {
-  has_meta = m.keypaths.len > 0 || m.remaps.len > 0 || m.ddg_ranks.len > 0 || zir_has_attached_plans(m);
+  has_meta = m.keypaths.len > 0
+    || m.remaps.len > 0
+    || m.ddg_ranks.len > 0
+    || m.linalg_tags.len > 0
+    || m.ad_sites.len > 0
+    || m.cpu_tiers.len > 0
+    || m.tier_variants.len > 0
+    || zir_has_attached_plans(m);
   if has_meta { #ok(m) } else {
     live = compute_live_nodes(m);
     all_live = loop i {
@@ -92,12 +104,13 @@ compact_dead_pure_nodes(m: ZirModule) -> #ok(ZirModule) | #err(ZirError) {
 }
 
 /// Work item on the compactor explicit stack.
-local type CompactWork = #regionWork(RegionId, RegionId, int)
+local type CompactWork = #regionWork(RegionId, RegionId, [NodeId], int)
   | #finishWork(RegionId, StructuredDcePayload, [ValueId], [EdgeFact], Span);
 
 /// Mutable compactor state.
 local struct Compactor {
   builder: ModuleBuilder,
+  topo_deps: ModuleTopoDeps,
   val_map: [int],
   stack: [CompactWork],
   first_err: ZirError | #none,
@@ -111,7 +124,13 @@ rebuild_live_module_with_rewrites(
 ) -> #ok(ZirModule) | #err(ZirError) {
   def_f = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
   def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
-  c0 = Compactor(builder: builder_new(), val_map: fill_ints(src.values.len, -1), stack: [], first_err: #none);
+  c0 = Compactor(
+    builder: builder_new(),
+    topo_deps: module_topo_deps_build(src),
+    val_map: fill_ints(src.values.len, -1),
+    stack: [],
+    first_err: #none,
+  );
   init = loop fid {
     initial .c = c0;
     initial .roots: [(RegionId, RegionId)] = [];
@@ -128,7 +147,7 @@ rebuild_live_module_with_rewrites(
           err' = e;
         },
         (b2, _, new_body, new_params) -> {
-          vm2 = bind_params(c.val_map, old_reg.params, new_params);
+          vm2 = dce_bind_params(c.val_map, old_reg.params, new_params);
           c' = c with { builder = b2, val_map = vm2 };
           roots' = roots.push((fdef.body, new_body));
         },
@@ -142,15 +161,20 @@ rebuild_live_module_with_rewrites(
         initial .c = init.c with { builder = b_ent };
         while i < init.roots.len;
         (ob, nb) = init.roots[i] else #outOfBounds -> (0, 0);
-        c' = drain_compactor(c with { stack = c.stack.push(#regionWork(ob, nb, 0)) }, src, live, rewrites);
+        c' = drain_compactor(
+          c with {
+            stack = c.stack.push(
+              #regionWork(ob, nb, topo_order_region_nodes_with_deps(src, ob, c.topo_deps), 0),
+            ),
+          },
+          src,
+          live,
+          rewrites,
+        );
       }.c;
       match c_run.first_err {
         #none -> {
-          id_remap = loop i {
-            initial .out: [OptInt] = [];
-            while i < src.funcs.len;
-            out' = out.push(#some(i));
-          }.out;
+          id_remap = dce_id_remap(src.funcs.len);
           m_raw = builder_finish(builder_copy_ffi_metadata_from(c_run.builder, src, id_remap));
           #ok(
             m_raw with {
@@ -167,23 +191,18 @@ rebuild_live_module_with_rewrites(
   }
 }
 
-/// Maps `old_params[i] -> new_params[i]` into [val_map].
-local bind_params(val_map: [int], old_params: [ValueId], new_params: [ValueId]) -> [int] {
-  loop i {
-    initial .vm = val_map;
-    while i < old_params.len && i < new_params.len;
-    vm' = set_int(vm, old_params[i] else #outOfBounds -> -1, new_params[i] else #outOfBounds -> 0);
-  }.vm
-}
-
-/// Maps `[ValueId]` through [val_map].
-local map_vals(val_map: [int], old_vals: [ValueId]) -> [ValueId] {
-  loop i {
+/// Maps `[ValueId]` through `c0.val_map`, latching `ValueOutOfBounds` on unmapped IDs.
+local map_vals(c0: Compactor, src: ZirModule, old_vals: [ValueId]) -> (Compactor, [ValueId]) {
+  res = loop i {
+    initial .c = c0;
     initial .out: [ValueId] = [];
     while i < old_vals.len;
-    mv = get_int_or(val_map, old_vals[i] else #outOfBounds -> -1, 0);
+    ov = old_vals[i] else #outOfBounds -> -1;
+    mv = get_int_or(c.val_map, ov, -1);
+    c' = if mv >= 0 then c else latch_err(c, #valueOutOfBounds(ov, src.values.len));
     out' = out.push(if mv >= 0 then mv else 0);
-  }.out
+  };
+  (res.c, res.out)
 }
 
 /// Creates a mapped child region mirroring [old_rid]'s parameters.
@@ -199,7 +218,7 @@ local create_child_region(c: Compactor, src: ZirModule, kind: RegionKind, old_ri
   match builder_create_region(c.builder, kind, specs) {
     #err(e) -> (latch_err(c, e), 0),
     (b2, new_rid, new_params) -> (
-      c with { builder = b2, val_map = bind_params(c.val_map, params, new_params) },
+      c with { builder = b2, val_map = dce_bind_params(c.val_map, params, new_params) },
       new_rid,
     ),
   }
@@ -220,28 +239,29 @@ local drain_compactor(
 ) -> Compactor {
   def_reg: Region = Region(kind: #function, params: [], nodes: [], results: []);
   empty_stk: [CompactWork] = [];
+  empty_nodes: [NodeId] = [];
   loop {
     initial .c = c0;
     while c.stack.len > 0;
-    (s_rest, item) = c.stack.pop() else #empty -> (empty_stk, #regionWork(-1, -1, 0));
+    (s_rest, item) = c.stack.pop() else #empty -> (empty_stk, #regionWork(-1, -1, empty_nodes, 0));
     c1 = c with { stack = s_rest };
     c' = match item {
-      #regionWork(old_rid, new_rid, cur0) -> if old_rid < 0 || old_rid >= src.regions.len { c1 } else {
+      #regionWork(old_rid, new_rid, nodes, cur0) -> if old_rid < 0 || old_rid >= src.regions.len { c1 } else {
         old_reg = src.regions[old_rid] else #outOfBounds -> def_reg;
         cur = loop {
           initial .k = cur0;
-          while k < old_reg.nodes.len && !get_bool_or(live, old_reg.nodes[k] else #outOfBounds -> -1, false);
+          while k < nodes.len && !get_bool_or(live, nodes[k] else #outOfBounds -> -1, false);
           k' = k + 1;
         }.k;
-        if cur < old_reg.nodes.len {
-          nid = old_reg.nodes[cur] else #outOfBounds -> 0;
-          c2 = c1 with { stack = c1.stack.push(#regionWork(old_rid, new_rid, cur + 1)) };
+        if cur < nodes.len {
+          nid = nodes[cur] else #outOfBounds -> 0;
+          c2 = c1 with { stack = c1.stack.push(#regionWork(old_rid, new_rid, nodes, cur + 1)) };
           emit_live_node(c2, src, new_rid, nid, rewrites)
         } else {
-          mapped = map_vals(c1.val_map, old_reg.results);
-          match builder_set_region_results(c1.builder, new_rid, mapped) {
-            #err(e) -> latch_err(c1, e),
-            b2 -> c1 with { builder = b2 },
+          (c2, mapped) = map_vals(c1, src, old_reg.results);
+          match builder_set_region_results(c2.builder, new_rid, mapped) {
+            #err(e) -> latch_err(c2, e),
+            b2 -> c2 with { builder = b2 },
           }
         }
       },
@@ -279,7 +299,7 @@ local emit_live_node(
     match rewrites.get(nid) {
       #notFound -> emit_normal_live_node(c, src, dst, nid, nd.kind, old_ins, old_outs, sp),
       rw -> {
-        out0 = if old_outs.len > 0 then (old_outs[0] else #outOfBounds -> -1) else -1;
+        out0 = old_outs[0] else #outOfBounds -> -1;
         match rw {
           #testRewrite(spec, scrut) -> {
             ms = get_int_or(c.val_map, scrut, 0);
@@ -309,53 +329,43 @@ local emit_normal_live_node(
   old_outs: [ValueId],
   sp: Span,
 ) -> Compactor {
-  out_facts = loop i {
-    initial .fs: [EdgeFact] = [];
-    while i < old_outs.len;
-    f = match zir_edge_fact(src, old_outs[i] else #outOfBounds -> -1) {
-      #none -> edge_fact_unknown(),
-      #some(ef) -> ef,
-    };
-    fs' = fs.push(f);
-  }.fs;
-  f0 = if out_facts.len > 0 { out_facts[0] else #outOfBounds -> edge_fact_unknown() } else {
-    edge_fact_unknown()
-  };
-  out0 = if old_outs.len > 0 then (old_outs[0] else #outOfBounds -> -1) else -1;
-  ins = map_vals(c.val_map, old_ins);
+  out_facts = dce_out_facts(src, old_outs);
+  f0 = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+  out0 = old_outs[0] else #outOfBounds -> -1;
+  (c_m, ins) = map_vals(c, src, old_ins);
   match kind {
     #constVal(cid) -> if cid >= 0 && cid < src.consts.len {
       cv = src.consts[cid] else #outOfBounds -> #unit;
-      match builder_emit_const(c.builder, dst, cv, f0, sp) {
-        #err(e) -> latch_err(c, e),
-        (b2, _, nv) -> c with { builder = b2, val_map = set_int(c.val_map, out0, nv) },
+      match builder_emit_const(c_m.builder, dst, cv, f0, sp) {
+        #err(e) -> latch_err(c_m, e),
+        (b2, _, nv) -> c_m with { builder = b2, val_map = set_int(c_m.val_map, out0, nv) },
       }
-    } else { c },
-    #loadParam(index) -> match builder_emit_load_param(c.builder, dst, index, f0, sp) {
-      #err(e) -> latch_err(c, e),
-      (b2, _, nv) -> c with { builder = b2, val_map = set_int(c.val_map, out0, nv) },
+    } else { c_m },
+    #loadParam(index) -> match builder_emit_load_param(c_m.builder, dst, index, f0, sp) {
+      #err(e) -> latch_err(c_m, e),
+      (b2, _, nv) -> c_m with { builder = b2, val_map = set_int(c_m.val_map, out0, nv) },
     },
-    #prim(op) -> match builder_emit_prim(c.builder, dst, op, ins, f0, sp) {
-      #err(e) -> latch_err(c, e),
-      (b2, _, nv) -> c with { builder = b2, val_map = set_int(c.val_map, out0, nv) },
+    #prim(op) -> match builder_emit_prim(c_m.builder, dst, op, ins, f0, sp) {
+      #err(e) -> latch_err(c_m, e),
+      (b2, _, nv) -> c_m with { builder = b2, val_map = set_int(c_m.val_map, out0, nv) },
     },
-    #apply(target) -> match builder_emit_apply(c.builder, dst, target, ins, out_facts, sp) {
-      #err(e) -> latch_err(c, e),
-      (b2, _, outs) -> c with { builder = b2, val_map = bind_params(c.val_map, old_outs, outs) },
+    #apply(target) -> match builder_emit_apply(c_m.builder, dst, target, ins, out_facts, sp) {
+      #err(e) -> latch_err(c_m, e),
+      (b2, _, outs) -> c_m with { builder = b2, val_map = dce_bind_params(c_m.val_map, old_outs, outs) },
     },
-    #portCall(port, op) -> match builder_emit_port_call(c.builder, dst, port, op, ins, out_facts, sp) {
-      #err(e) -> latch_err(c, e),
-      (b2, _, outs) -> c with { builder = b2, val_map = bind_params(c.val_map, old_outs, outs) },
+    #portCall(port, op) -> match builder_emit_port_call(c_m.builder, dst, port, op, ins, out_facts, sp) {
+      #err(e) -> latch_err(c_m, e),
+      (b2, _, outs) -> c_m with { builder = b2, val_map = dce_bind_params(c_m.val_map, old_outs, outs) },
     },
-    #returnNode -> match builder_emit_return(c.builder, dst, ins, sp) {
-      #err(e) -> latch_err(c, e),
-      (b2, _) -> c with { builder = b2 },
+    #returnNode -> match builder_emit_return(c_m.builder, dst, ins, sp) {
+      #err(e) -> latch_err(c_m, e),
+      (b2, _) -> c_m with { builder = b2 },
     },
-    _ -> enter_structured(c, src, dst, nid, kind, ins, old_outs, out_facts, sp),
+    _ -> enter_structured(c_m, src, dst, nid, kind, ins, old_outs, out_facts, sp),
   }
 }
 
-/// Maps a list of branch regions onto fresh child regions, returning `(compactor, new_brs, children)`.
+/// Maps branch regions onto fresh child regions.
 local map_branch_regions(c0: Compactor, src: ZirModule, rkind: RegionKind, old_brs: [RegionId]) -> (
   Compactor,
   [RegionId],
@@ -375,7 +385,7 @@ local map_branch_regions(c0: Compactor, src: ZirModule, rkind: RegionKind, old_b
   (res.c, res.nbrs, res.kids)
 }
 
-/// Queues child regions and deferred structured-node finish frame onto [c0].
+/// Queues child regions and deferred structured-node finish frame.
 local enter_structured(
   c0: Compactor,
   src: ZirModule,
@@ -428,7 +438,7 @@ local enter_structured(
         initial .s = stk1;
         while i < kids.len;
         (orid, nrid) = kids[kids.len - 1 - i] else #outOfBounds -> (0, 0);
-        s' = s.push(#regionWork(orid, nrid, 0));
+        s' = s.push(#regionWork(orid, nrid, topo_order_region_nodes_with_deps(src, orid, c1.topo_deps), 0));
       }.s;
       c1 with { stack = stk2 }
     },
@@ -466,7 +476,7 @@ local build_else_payload(
   }
 }
 
-/// Emits the finished structured node after all child regions have been compacted.
+/// Emits the finished structured node after child regions compact.
 local finish_structured(
   c: Compactor,
   dst: RegionId,
@@ -477,6 +487,6 @@ local finish_structured(
 ) -> Compactor {
   match emit_structured_dce_payload(c.builder, dst, payload, out_facts, sp) {
     #err(e) -> latch_err(c, e),
-    (b2, outs) -> c with { builder = b2, val_map = bind_params(c.val_map, old_outs, outs) },
+    (b2, outs) -> c with { builder = b2, val_map = dce_bind_params(c.val_map, old_outs, outs) },
   }
 }

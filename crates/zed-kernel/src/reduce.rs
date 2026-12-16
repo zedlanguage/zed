@@ -151,10 +151,12 @@ const fn is_associative_fold_prim(prim: Prim) -> bool {
 /// Validates that `prim` is an associative reduction operator and validates
 /// EVERY non-atom element against `prim`'s carrier before merging failure atoms
 /// so sibling type errors are never swallowed.
-pub fn fold_values_prim(
+/// Folds a borrowed slice of values with an associative primitive without
+/// dropping caller-owned inputs.
+pub fn fold_values_prim_slice(
     prim: Prim,
-    values: Vec<Value>,
-    identity: Option<Value>,
+    values: &[Value],
+    identity: Option<&Value>,
     policy: FoldPolicy,
     atoms: BuiltinAtoms,
 ) -> Result<Value, KernelError> {
@@ -166,7 +168,7 @@ pub fn fold_values_prim(
     }
     let mut found_atoms = Vec::new();
     let mut expected_kind: Option<CarrierKind> = None;
-    if let Some(ref id_val) = identity {
+    if let Some(id_val) = identity {
         if id_val.is_atom() {
             found_atoms.push(id_val.clone());
         } else {
@@ -179,7 +181,7 @@ pub fn fold_values_prim(
             expected_kind = Some(id_kind);
         }
     }
-    for val in &values {
+    for val in values {
         if val.is_atom() {
             found_atoms.push(val.clone());
             continue;
@@ -196,9 +198,8 @@ pub fn fold_values_prim(
     if !found_atoms.is_empty() {
         return Ok(merge_failure_atoms(found_atoms, atoms));
     }
-
     if values.is_empty() {
-        return Ok(identity.unwrap_or_else(|| {
+        return Ok(identity.cloned().unwrap_or_else(|| {
             if matches!(policy, FoldPolicy::Compensated | FoldPolicy::Exact) {
                 Value::F64(CanonF64::new(-0.0))
             } else {
@@ -206,28 +207,35 @@ pub fn fold_values_prim(
             }
         }));
     }
-    if prim == Prim::Concat && matches!(expected_kind, Some(CarrierKind::Str)) {
-        return Ok(fold_concat_strings(&values));
-    }
-
-    let mut iter = values.into_iter();
-    let first = iter.next().ok_or(KernelError::TypeMismatch { prim })?;
 
     if matches!(expected_kind, Some(CarrierKind::F64)) {
-        return fold_f64_values(prim, std::iter::once(first).chain(iter), policy, atoms);
+        return fold_f64_values(prim, values.iter().cloned(), policy, atoms);
     }
     if matches!(policy, FoldPolicy::Compensated | FoldPolicy::Exact) {
         return Err(KernelError::TypeMismatch { prim });
     }
-    if matches!(policy, FoldPolicy::CanonicalTree) {
-        return fold_canonical_tree(prim, std::iter::once(first).chain(iter), atoms);
+    if prim == Prim::Concat && matches!(expected_kind, Some(CarrierKind::Str)) {
+        return Ok(fold_concat_strings(values));
     }
-
-    let mut acc = first;
-    for next in iter {
-        acc = eval_prim_scalar(prim, &[acc, next], atoms)?;
+    if matches!(policy, FoldPolicy::CanonicalTree) {
+        return fold_canonical_tree(prim, values.iter().cloned(), atoms);
+    }
+    let mut acc = values[0].clone();
+    for next in &values[1..] {
+        acc = eval_prim_scalar(prim, &[acc, next.clone()], atoms)?;
     }
     Ok(acc)
+}
+
+/// Folds an owned vector of values with an associative primitive.
+pub fn fold_values_prim(
+    prim: Prim,
+    values: Vec<Value>,
+    identity: Option<Value>,
+    policy: FoldPolicy,
+    atoms: BuiltinAtoms,
+) -> Result<Value, KernelError> {
+    fold_values_prim_slice(prim, &values, identity.as_ref(), policy, atoms)
 }
 
 fn fold_canonical_tree(

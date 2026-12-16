@@ -16,28 +16,28 @@ use crate::termination_zir_euler::is_verified_euler_driver;
 use crate::termination_zir_ineq::FlatArg;
 use crate::termination_zir_walk::{ZirExtCallSite, ZirMemberFacts};
 
-pub(super) fn eval_arg_lb(
+fn eval_arg_bound(
     arg: &FlatArg,
-    lbs: &FastHashMap<u32, Int>,
-    ubs: &FastHashMap<u32, Int>,
-    cand_ret_lo: &FastHashMap<u32, Int>,
+    primary: &FastHashMap<u32, Int>,
+    secondary: &FastHashMap<u32, Int>,
+    cand_ret_lo: Option<&FastHashMap<u32, Int>>,
 ) -> Option<Int> {
     match arg {
-        FlatArg::Param(p) => lbs.get(p).cloned(),
-        FlatArg::CallResult(callee) => cand_ret_lo.get(callee).cloned(),
+        FlatArg::Param(p) => primary.get(p).cloned(),
+        FlatArg::CallResult(callee) => cand_ret_lo.and_then(|m| m.get(callee).cloned()),
         FlatArg::DivParam { param, divisor } if *divisor >= 2 => {
-            let lb = lbs.get(param)?;
-            (*lb >= Int::zero())
-                .then(|| lb.div_euclid(&Int::from(*divisor)).ok())
+            let b = primary.get(param)?;
+            (*b >= Int::zero())
+                .then(|| b.div_euclid(&Int::from(*divisor)).ok())
                 .flatten()
         }
         FlatArg::Affine(map, c) => {
             let mut sum = c.clone();
             for (var, coeff) in map {
                 let bound = if *coeff > Int::zero() {
-                    lbs.get(var)?
+                    primary.get(var)?
                 } else {
-                    ubs.get(var)?
+                    secondary.get(var)?
                 };
                 sum = sum.add(&coeff.mul(bound));
             }
@@ -47,33 +47,21 @@ pub(super) fn eval_arg_lb(
     }
 }
 
+pub(super) fn eval_arg_lb(
+    arg: &FlatArg,
+    lbs: &FastHashMap<u32, Int>,
+    ubs: &FastHashMap<u32, Int>,
+    cand_ret_lo: &FastHashMap<u32, Int>,
+) -> Option<Int> {
+    eval_arg_bound(arg, lbs, ubs, Some(cand_ret_lo))
+}
+
 pub(super) fn eval_arg_ub(
     arg: &FlatArg,
     lbs: &FastHashMap<u32, Int>,
     ubs: &FastHashMap<u32, Int>,
 ) -> Option<Int> {
-    match arg {
-        FlatArg::Param(p) => ubs.get(p).cloned(),
-        FlatArg::DivParam { param, divisor } if *divisor >= 2 => {
-            let ub = ubs.get(param)?;
-            (*ub >= Int::zero())
-                .then(|| ub.div_euclid(&Int::from(*divisor)).ok())
-                .flatten()
-        }
-        FlatArg::Affine(map, c) => {
-            let mut sum = c.clone();
-            for (var, coeff) in map {
-                let bound = if *coeff > Int::zero() {
-                    ubs.get(var)?
-                } else {
-                    lbs.get(var)?
-                };
-                sum = sum.add(&coeff.mul(bound));
-            }
-            Some(sum)
-        }
-        _ => None,
-    }
+    eval_arg_bound(arg, ubs, lbs, None)
 }
 
 /// Proved parameter lower/upper bound required at every external call site.
@@ -128,25 +116,22 @@ pub(crate) fn verify_member_ext_callees(
             .get(ext_fid)
             .and_then(|fn_def| interner.resolve(fn_def.name))
         else {
-            return Err(TerminationVerifyError::ZirBindingMismatch {
-                detail: "ZIR external callee has unresolved symbol name",
-            });
+            return Err(zir_err("ZIR external callee has unresolved symbol name"));
         };
         if reject_ambiguous_ext_names && matches!(by_name.get(ext_name), Some(NameSlot::Duplicate))
         {
-            return Err(TerminationVerifyError::ZirBindingMismatch {
-                detail: "ZIR external callee name is duplicated in module",
-            });
+            return Err(zir_err("ZIR external callee name is duplicated in module"));
         }
         let Some(ext_obs) = declared_exts.get(ext_name) else {
-            return Err(TerminationVerifyError::ZirBindingMismatch {
-                detail: "ZIR invokes external callee omitted by certificate",
-            });
+            return Err(zir_err(
+                "ZIR invokes external callee omitted by certificate",
+            ));
         };
         ext_names.insert(ext_fid, ext_name);
+        let uniq = matches!(by_name.get(ext_name), Some(NameSlot::Unique(..)));
         if let Some(ctx) = callees {
             for ext_ob in ext_obs {
-                verify_external_callee_against_context(ext_fid, ext_name, ext_ob, ctx)?;
+                verify_external_callee_against_context(ext_fid, ext_name, uniq, ext_ob, ctx)?;
             }
         }
     }
@@ -157,14 +142,18 @@ pub(crate) fn verify_member_ext_callees(
                 && !check_ext_call_bounds(
                     u,
                     site,
-                    ctx.lookup_bounds(site.callee, ext_name),
+                    ctx.lookup_bounds(
+                        site.callee,
+                        ext_name,
+                        matches!(by_name.get(ext_name), Some(NameSlot::Unique(..))),
+                    ),
                     bounds,
                     &mut used_b,
                 )
             {
-                return Err(TerminationVerifyError::ZirBindingMismatch {
-                    detail: "external call argument does not satisfy callee's proved parameter bounds",
-                });
+                return Err(zir_err(
+                    "external call argument does not satisfy callee's proved parameter bounds",
+                ));
             }
         }
     }
@@ -174,25 +163,26 @@ pub(crate) fn verify_member_ext_callees(
 fn verify_external_callee_against_context(
     ext_fid: FuncId,
     ext_name: &str,
+    allow_name_fallback: bool,
     ext_ob: &ExternalCalleeObligation,
     ctx: &VerifiedCalleeContext,
 ) -> Result<(), TerminationVerifyError> {
-    let Some(actual) = ctx.lookup(ext_fid, ext_name) else {
-        return Err(TerminationVerifyError::ZirBindingMismatch {
-            detail: "external callee lacks verified certificate in callee context",
-        });
+    let Some(actual) = ctx.lookup(ext_fid, ext_name, allow_name_fallback) else {
+        return Err(zir_err(
+            "external callee lacks verified certificate in callee context",
+        ));
     };
     if ext_ob.is_proved_total && !actual.is_proved_total {
-        return Err(TerminationVerifyError::ZirBindingMismatch {
-            detail: "certificate claims external callee is total, but callee is unproved",
-        });
+        return Err(zir_err(
+            "certificate claims external callee is total, but callee is unproved",
+        ));
     }
     if let Some(claimed_b) = ext_ob.static_bytes
         && !actual.static_bytes.is_some_and(|ab| claimed_b >= ab)
     {
-        return Err(TerminationVerifyError::ZirBindingMismatch {
-            detail: "certificate external callee static_bytes disagrees with verified callee",
-        });
+        return Err(zir_err(
+            "certificate external callee static_bytes disagrees with verified callee",
+        ));
     }
     Ok(())
 }
@@ -289,6 +279,7 @@ pub(crate) fn collect_member_required_bounds(
 pub(crate) fn find_uncertified_bound_violations(
     module: &ZirModule,
     interner: &Interner,
+    by_name: &FastHashMap<&str, NameSlot>,
     certified_fids: &FastHashSet<FuncId>,
     callees: &VerifiedCalleeContext,
 ) -> FastHashSet<FuncId> {
@@ -328,16 +319,27 @@ pub(crate) fn find_uncertified_bound_violations(
     let graph = builder.build();
     let sccs = tarjan_scc(&graph);
 
-    let mut state = UncertBoundState::new(uncert_fids.len());
+    let uctx = UncertCtx {
+        module,
+        interner,
+        by_name,
+        callees,
+        uncert_idx: &uncert_idx,
+    };
+    let n = uncert_fids.len();
+    let mut state = UncertBoundState {
+        prop_reqs: vec![Vec::new(); n],
+        req_deps: vec![Vec::new(); n],
+        violated_cert: FastHashSet::default(),
+        bad_uncert: Vec::new(),
+    };
     for comp in &sccs.components {
         let is_acyclic = comp.len() == 1 && !graph.successors(comp[0]).contains(&comp[0]);
         for &node in comp {
             let pos = node.index();
             check_uncertified_func_sites(
-                module,
-                interner,
-                callees,
-                &uncert_idx,
+                &uctx,
+                uncert_fids[pos],
                 pos,
                 &uncert_facts[pos],
                 is_acyclic,
@@ -361,38 +363,37 @@ enum BoundDepTarget {
     Uncert(usize),
 }
 
-impl UncertBoundState {
-    fn new(n_uncert: usize) -> Self {
-        Self {
-            prop_reqs: vec![Vec::new(); n_uncert],
-            req_deps: vec![Vec::new(); n_uncert],
-            violated_cert: FastHashSet::default(),
-            bad_uncert: Vec::new(),
-        }
-    }
+struct UncertCtx<'a> {
+    module: &'a ZirModule,
+    interner: &'a Interner,
+    by_name: &'a FastHashMap<&'a str, NameSlot>,
+    callees: &'a VerifiedCalleeContext,
+    uncert_idx: &'a FastHashMap<FuncId, usize>,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "uncertified call-site bound checker threads module, interner, callee context, index maps, facts, and accumulator"
-)]
 fn check_uncertified_func_sites(
-    module: &ZirModule,
-    interner: &Interner,
-    callees: &VerifiedCalleeContext,
-    uncert_idx: &FastHashMap<FuncId, usize>,
+    uctx: &UncertCtx<'_>,
+    fid: FuncId,
     pos: usize,
     facts: &ZirMemberFacts,
     is_acyclic: bool,
     state: &mut UncertBoundState,
 ) {
+    let (module, interner, by_name, callees, uncert_idx) = (
+        uctx.module,
+        uctx.interner,
+        uctx.by_name,
+        uctx.callees,
+        uctx.uncert_idx,
+    );
     let empty_cand: BTreeMap<u32, Int> = BTreeMap::new();
     let empty_ret: FastHashMap<u32, Int> = FastHashMap::default();
-    let (own_lo, own_hi) = if is_acyclic {
-        build_uncert_own_cands(facts)
-    } else {
-        (BTreeMap::new(), BTreeMap::new())
-    };
+    let mut own_lo = BTreeMap::new();
+    let mut own_hi = BTreeMap::new();
+    if is_acyclic {
+        own_lo.extend(facts.param_cand_lo.iter().map(|(&p, v)| (p, v.clone())));
+        own_hi.extend(facts.param_cand_hi.iter().map(|(&p, v)| (p, v.clone())));
+    }
     let mut relied_on_own = false;
     for site in &facts.ext_calls {
         let (reqs, target) = if let Some(&v_pos) = uncert_idx.get(&site.callee) {
@@ -407,7 +408,11 @@ fn check_uncertified_func_sites(
                 .and_then(|f| interner.resolve(f.name))
                 .unwrap_or("");
             (
-                callees.lookup_bounds(site.callee, ext_name),
+                callees.lookup_bounds(
+                    site.callee,
+                    ext_name,
+                    matches!(by_name.get(ext_name), Some(NameSlot::Unique(..))),
+                ),
                 BoundDepTarget::Cert(site.callee),
             )
         };
@@ -434,21 +439,10 @@ fn check_uncertified_func_sites(
     }
     if relied_on_own {
         state.prop_reqs[pos] = collect_uncert_param_reqs(facts);
+        if module.entry == Some(fid) || module.c_exports.iter().any(|e| e.func == fid) {
+            state.bad_uncert.push(pos);
+        }
     }
-}
-
-type BoundCandMap = BTreeMap<u32, Int>;
-
-fn build_uncert_own_cands(facts: &ZirMemberFacts) -> (BoundCandMap, BoundCandMap) {
-    let mut lo: BoundCandMap = BTreeMap::new();
-    let mut hi: BoundCandMap = BTreeMap::new();
-    for (&p, v) in &facts.param_cand_lo {
-        lo.insert(p, v.clone());
-    }
-    for (&p, v) in &facts.param_cand_hi {
-        hi.insert(p, v.clone());
-    }
-    (lo, hi)
 }
 
 fn collect_uncert_param_reqs(facts: &ZirMemberFacts) -> Vec<ParamBoundReq> {
@@ -490,4 +484,8 @@ fn propagate_violated_uncert_deps(state: &UncertBoundState) -> FastHashSet<FuncI
         }
     }
     violated
+}
+
+fn zir_err(detail: &'static str) -> TerminationVerifyError {
+    TerminationVerifyError::ZirBindingMismatch { detail }
 }

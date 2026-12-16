@@ -152,6 +152,20 @@ struct IndSubgoals {
     step_goal: ProofExpr,
 }
 
+fn widen_var_to_int(binders: &[ObligationBinder], var: SymId) -> Vec<ObligationBinder> {
+    binders
+        .iter()
+        .map(|b| {
+            if b.var == var && matches!(b.domain, BinderDomain::IntRange { .. }) {
+                let mut widened = b.clone();
+                widened.domain = BinderDomain::Int;
+                return widened;
+            }
+            b.clone()
+        })
+        .collect()
+}
+
 fn widen_int_range_lo(
     binders: &[ObligationBinder],
     var: SymId,
@@ -298,7 +312,8 @@ fn build_reach_subgoals(
     for p in &other_dep {
         sp.push(subst_expr(p, &ss));
     }
-    let ih = if other_dep.is_empty() || proves_all(ctx.binders, &sp, &other_dep, ctx.config) {
+    let step_binders = widen_var_to_int(ctx.binders, state_var);
+    let ih = if other_dep.is_empty() || proves_all(&step_binders, &sp, &other_dep, ctx.config) {
         ctx.goal.clone()
     } else {
         combine_premises_goal(&other_dep, ctx.goal)
@@ -308,7 +323,7 @@ fn build_reach_subgoals(
         base_binders: ctx.binders.to_vec(),
         base_premises: ctx.premises.iter().map(|p| subst_expr(p, &sb)).collect(),
         base_goal: subst_expr(ctx.goal, &sb),
-        step_binders: ctx.binders.to_vec(),
+        step_binders,
         step_premises: sp,
         step_goal: subst_expr(ctx.goal, &ss),
     })
@@ -324,7 +339,7 @@ fn build_functional_subgoals(
         return None;
     }
     let lb = extract_lower_bound_from_base(var, base_cond)?;
-    let wf_binders = widen_int_range_lo(ctx.binders, var, &lb);
+    let wf_binders = widen_var_to_int(ctx.binders, var);
     let not_base = negate_cond(base_cond);
     let strict_dec = ProofExpr::binary(BinOp::Lt, rec_arg.clone(), ProofExpr::Var(var));
     let mut wf_assump = ctx.premises.to_vec();

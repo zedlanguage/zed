@@ -3,7 +3,11 @@
 //!
 //! Mirrors: crates/zed-stage/src/mix/dce_par.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
+import ds.id.{set_int};
+
 import span.types.{Span};
+
+import zir.arr.{OptInt};
 
 import zir.builder.{ModuleBuilder};
 
@@ -21,7 +25,7 @@ import zir.error.{ZirError};
 
 import zir.facts.{EdgeFact, edge_fact_unknown};
 
-import zir.ir.{ZirModule, zir_dag_schedule_plan, zir_par_fork_plan_for, zir_region_pool_slice};
+import zir.ir.{zir_edge_fact, ZirModule, zir_dag_schedule_plan, zir_par_fork_plan_for, zir_region_pool_slice};
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
@@ -246,4 +250,35 @@ emit_structured_dce_payload(
     },
     #parP(p) -> emit_par_dce_payload(builder, dst, p, out_facts, sp),
   }
+}
+
+/// Maps `old_params[i] -> new_params[i]` into [val_map].
+dce_bind_params(val_map: [int], old_params: [ValueId], new_params: [ValueId]) -> [int] {
+  loop i {
+    initial .vm = val_map;
+    while i < old_params.len && i < new_params.len;
+    vm' = set_int(vm, old_params[i] else #outOfBounds -> -1, new_params[i] else #outOfBounds -> 0);
+  }.vm
+}
+
+/// Collects edge facts for [old_outs] from [src].
+dce_out_facts(src: ZirModule, old_outs: [ValueId]) -> [EdgeFact] {
+  loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < old_outs.len;
+    f = match zir_edge_fact(src, old_outs[i] else #outOfBounds -> -1) {
+      #none -> edge_fact_unknown(),
+      #some(ef) -> ef,
+    };
+    fs' = fs.push(f);
+  }.fs
+}
+
+/// Builds identity `[#some(0), ..., #some(n - 1)]` function remap array.
+dce_id_remap(n: int) -> [OptInt] {
+  loop i {
+    initial .out: [OptInt] = [];
+    while i < n;
+    out' = out.push(#some(i));
+  }.out
 }

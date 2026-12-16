@@ -13,7 +13,15 @@ import hash.hasher.{hasher_new};
 
 import intern.interner.{StringInterner};
 
-import verify.contify_scc_preserve.{func_list_eq, verify_non_scc_func_ok};
+import verify.contify_scc_preserve.{
+  find_tail_producer,
+  push_branch_span,
+  func_list_contains,
+  func_list_eq,
+  func_list_pos,
+  val_slices_eq,
+  verify_non_scc_func_ok,
+};
 
 import verify.grade.{Grade};
 
@@ -40,10 +48,6 @@ import zir.validate.{validate_module};
 contify_scc_cert_hash_tag() -> Utf8String = "zed.opt.contify_scc_cert.v1";
 
 /// Lowering strategy applied to a mutually tail-recursive SCC (`zed_verify::ContifySccKind`).
-///
-/// ## Variants
-/// - [#deterministicChain]: Unconditional cycle fused into one straight-line `Theta` with zero state tag.
-/// - [#stateMachine]: General branching mutual-SCC fused into one `Theta` with `Gamma` state dispatch.
 type ContifySccKind = #deterministicChain | #stateMachine;
 
 /// Stable single-byte discriminant for framed BLAKE3 hashing.
@@ -90,18 +94,23 @@ compute_contify_scc_cert_digest(
   after_digest: Digest,
   groups: [ContifySccGroupCert],
 ) -> Digest {
-  h0 = hasher_new(#zir).write_str(contify_scc_cert_hash_tag());
-  h1 = h0.write_bytes(before_digest.as_bytes).write_bytes(after_digest.as_bytes);
-  h2 = h1.write_u64(groups.len);
   h_end = loop i {
-    initial .h = h2;
+    initial .h = hasher_new(#zir)
+      .write_str(contify_scc_cert_hash_tag())
+      .write_bytes(before_digest.as_bytes)
+      .write_bytes(after_digest.as_bytes)
+      .write_u64(groups.len);
     while i < groups.len;
     h' = match groups[i] {
       #outOfBounds -> h,
       g -> {
-        hg0 = h.write_bytes([contify_scc_kind_tag_byte(g.kind)]);
-        hg1 = hg0.write_u32(g.entry_func).write_u32(g.fused_func);
-        hg2 = hg1.write_u32(g.shared_slot_count).write_u32(g.result_count).write_u64(g.members.len);
+        hg2 = h
+          .write_bytes([contify_scc_kind_tag_byte(g.kind)])
+          .write_u32(g.entry_func)
+          .write_u32(g.fused_func)
+          .write_u32(g.shared_slot_count)
+          .write_u32(g.result_count)
+          .write_u64(g.members.len);
         loop j {
           initial .hm = hg2;
           while j < g.members.len;
@@ -113,52 +122,7 @@ compute_contify_scc_cert_digest(
   h_end.finish
 }
 
-/// Returns `true` iff `xs` contains `target`.
-local func_list_contains(xs: [FuncId], target: FuncId) -> bool {
-  loop i {
-    initial .found = false;
-    while i < xs.len && !found;
-    found' = match xs[i] { #outOfBounds -> false, x -> x == target };
-  }.found
-}
-
-/// Returns the index of `target` in `xs`, or `-1` if absent.
-local func_list_pos(xs: [FuncId], target: FuncId) -> int {
-  loop i {
-    initial .pos = -1;
-    while i < xs.len && pos < 0;
-    pos' = match xs[i] { #outOfBounds -> -1, x -> if x == target then i else -1 };
-  }.pos
-}
-
-/// Returns `true` iff two `[ValueId]` slices are element-wise equal.
-local val_slices_eq(a: [ValueId], b: [ValueId]) -> bool = if a.len != b.len { false } else {
-  loop i {
-    initial .eq = true;
-    while i < a.len && eq;
-    eq' = match a[i] { #outOfBounds -> false, va -> match b[i] { #outOfBounds -> false, vb -> va == vb } };
-  }.eq
-};
-
-/// Returns the producing `NodeId` if `results` are the exact outputs of one node in `rid`.
-local find_tail_producer(m: ZirModule, rid: RegionId, results: [ValueId]) -> #none
-  | #some(NodeId) = match results[0] {
-  #outOfBounds -> #none,
-  first -> match m.values[first] {
-    #outOfBounds -> #none,
-    vdef -> if vdef.region != rid { #none } else {
-      match vdef.origin {
-        #regionParam(_, _) -> #none,
-        #nodeOutput(nid, _) -> match zir_node_outputs(m, nid) {
-          #none -> #none,
-          #some(outs) -> if val_slices_eq(outs, results) then #some(nid) else #none,
-        },
-      }
-    },
-  },
-};
-
-/// Collects direct tail-position callees reachable through tail `Gamma` branches from `root`.
+/// Collects direct tail-callee `FuncId`s reachable from [root].
 local collect_tail_direct_callees(m: ZirModule, root: RegionId) -> [FuncId] {
   loop {
     initial stack: [RegionId] = [root];
@@ -188,14 +152,7 @@ local collect_tail_direct_callees(m: ZirModule, root: RegionId) -> [FuncId] {
   }.out
 }
 
-/// Appends all child regions in `brs` onto `st`.
-local push_branch_span(m: ZirModule, brs: IdSpan, st: [RegionId], th: int, ia: int) -> (
-  [RegionId],
-  int,
-  int,
-) = match zir_region_pool_slice(m, brs) { #none -> (st, th, ia), #some(bs) -> (st.concat(bs), th, ia) };
-
-/// Counts `(theta_count, intra_scc_apply_count)` across the entire region tree rooted at `root`.
+/// Counts `Theta` nodes and intra-SCC `Apply` nodes in [root].
 local scan_region_tree(m: ZirModule, root: RegionId, members: [FuncId]) -> (int, int) {
   step = loop {
     initial stack: [RegionId] = [root];
@@ -252,7 +209,7 @@ local scan_region_tree(m: ZirModule, root: RegionId, members: [FuncId]) -> (int,
   (step.thetas, step.intra)
 }
 
-/// Verifies strong connectivity of `group.members` in `before`.
+/// Verifies that `group.members` form a valid tail-recursive SCC in [before].
 local verify_before_scc(before: ZirModule, group: ContifySccGroupCert) -> #ok | #err(ContifySccCheckError) {
   k = group.members.len;
   built = loop i {
@@ -306,50 +263,75 @@ local verify_before_scc(before: ZirModule, group: ContifySccGroupCert) -> #ok | 
   }
 }
 
-/// Verifies member arities, fused `Theta` presence, and zero intra-SCC `Apply` in `after`.
-local verify_after_group(before: ZirModule, after: ZirModule, group: ContifySccGroupCert) -> #ok
-  | #err(ContifySccCheckError) {
-  arity_err = loop i {
-    initial .err: #none | #some(ContifySccCheckError) = #none;
-    while i < group.members.len && match err { #none -> true, #some(_) -> false };
-    err' = match group.members[i] {
-      #outOfBounds -> #some(#certMismatch("member index out of bounds")),
-      fid -> match before.funcs[fid] {
-        #outOfBounds -> #some(#transitionMismatch("missing before func")),
-        bf -> match after.funcs[fid] {
-          #outOfBounds -> #some(#transitionMismatch("missing after func")),
-          af -> match before.regions[bf.body] {
-            #outOfBounds -> #some(#transitionMismatch("missing before region")),
-            br -> match after.regions[af.body] {
-              #outOfBounds -> #some(#transitionMismatch("missing after region")),
-              ar -> if br.params.len != ar.params.len || br.results.len != ar.results.len {
-                #some(#transitionMismatch("SCC member signature arity changed in after"))
-              } else { #none },
+/// Verifies post-contification group invariants in [after].
+local verify_after_group(
+  before: ZirModule,
+  after: ZirModule,
+  group: ContifySccGroupCert,
+  seen_fused: [FuncId],
+) -> #ok | #err(ContifySccCheckError) {
+  if func_list_contains(seen_fused, group.fused_func) {
+    #err(#certMismatch("duplicate fused_func across groups"))
+  } else if !func_list_contains(group.members, group.fused_func) && group.fused_func < before.funcs.len {
+    #err(#transitionMismatch("fused_func is unrelated pre-existing func"))
+  } else {
+    non_fused = loop i {
+      initial .nf: [FuncId] = [];
+      while i < group.members.len;
+      fid = group.members[i] else #outOfBounds -> -1;
+      nf' = if fid < 0 || fid == group.fused_func then nf else nf.push(fid);
+    }.nf;
+    arity_err = loop i {
+      initial .err: #none | #some(ContifySccCheckError) = #none;
+      while i < group.members.len && match err { #none -> true, #some(_) -> false };
+      err' = match group.members[i] {
+        #outOfBounds -> #some(#certMismatch("member index out of bounds")),
+        fid -> match before.funcs[fid] {
+          #outOfBounds -> #some(#transitionMismatch("missing before func")),
+          bf -> match after.funcs[fid] {
+            #outOfBounds -> #some(#transitionMismatch("missing after func")),
+            af -> match before.regions[bf.body] {
+              #outOfBounds -> #some(#transitionMismatch("missing before region")),
+              br -> match after.regions[af.body] {
+                #outOfBounds -> #some(#transitionMismatch("missing after region")),
+                ar -> if bf.name.raw != af.name.raw
+                  || bf.exported != af.exported
+                  || br.params.len != ar.params.len
+                  || br.results.len != ar.results.len {
+                  #some(#transitionMismatch("SCC member signature or export changed"))
+                } else if scan_region_tree(after, af.body, non_fused)[1] > 0 {
+                  #some(#transitionMismatch("intra-SCC Apply remains in SCC member"))
+                } else { #none },
+              },
             },
           },
         },
+      };
+    }.err;
+    match arity_err {
+      #some(e) -> #err(e),
+      #none -> match after.funcs[group.fused_func] {
+        #outOfBounds -> #err(#transitionMismatch("fused_func missing in after")),
+        ff -> {
+          (thetas, intra) = scan_region_tree(after, ff.body, group.members);
+          if thetas == 0 then #err(
+            #transitionMismatch("fused_func has no synthesized Theta loop"),
+          ) else if intra > 0 then #err(
+            #transitionMismatch("intra-SCC Apply nodes remain inside fused_func"),
+          ) else #ok
+        },
       },
-    };
-  }.err;
-  match arity_err {
-    #some(e) -> #err(e),
-    #none -> match after.funcs[group.fused_func] {
-      #outOfBounds -> #err(#transitionMismatch("fused_func missing in after")),
-      ff -> {
-        (thetas, intra) = scan_region_tree(after, ff.body, group.members);
-        if thetas == 0 { #err(#transitionMismatch("fused_func has no synthesized Theta loop")) } else if intra
-          > 0 { #err(#transitionMismatch("intra-SCC Apply nodes remain inside fused_func")) } else { #ok }
-      },
-    },
+    }
   }
 }
 
-/// Verifies a single [ContifySccGroupCert] and returns updated `seen_global`.
+/// Verifies one `ContifySccGroupCert` against `(before -> after)`.
 local verify_one_group(
   before: ZirModule,
   after: ZirModule,
   group: ContifySccGroupCert,
   seen_global: [FuncId],
+  seen_fused: [FuncId],
 ) -> #ok([FuncId]) | #err(ContifySccCheckError) = if group.members.len < 2 {
   #err(#certMismatch("SCC group must contain at least 2 functions"))
 } else if !func_list_contains(group.members, group.entry_func) {
@@ -372,7 +354,10 @@ local verify_one_group(
     #some(e) -> #err(e),
     #none -> match verify_before_scc(before, group) {
       #err(e) -> #err(e),
-      #ok -> match verify_after_group(before, after, group) { #err(e) -> #err(e), #ok -> #ok(mem_chk.seen) },
+      #ok -> match verify_after_group(before, after, group, seen_fused) {
+        #err(e) -> #err(e),
+        #ok -> #ok(mem_chk.seen),
+      },
     },
   }
 };
@@ -417,18 +402,33 @@ verify_contify_scc_cert(
             } else {
               res = loop i {
                 initial .seen: [FuncId] = [];
+                initial .sfused: [FuncId] = [];
                 initial .funcs = 0;
                 initial .chains = 0;
                 initial .sms = 0;
                 initial .err: #none | #some(ContifySccCheckError) = #none;
                 while i < cert.groups.len && match err { #none -> true, #some(_) -> false };
-                (seen', funcs', chains', sms', err') = match cert.groups[i] {
-                  #outOfBounds -> (seen, funcs, chains, sms, #some(#certMismatch("group oob"))),
-                  g -> match verify_one_group(before, after, g, seen) {
-                    #err(e) -> (seen, funcs, chains, sms, #some(e)),
+                (seen', sfused', funcs', chains', sms', err') = match cert.groups[i] {
+                  #outOfBounds -> (seen, sfused, funcs, chains, sms, #some(#certMismatch("group oob"))),
+                  g -> match verify_one_group(before, after, g, seen, sfused) {
+                    #err(e) -> (seen, sfused, funcs, chains, sms, #some(e)),
                     #ok(next_seen) -> match g.kind {
-                      #deterministicChain -> (next_seen, funcs + g.members.len, chains + 1, sms, #none),
-                      #stateMachine -> (next_seen, funcs + g.members.len, chains, sms + 1, #none),
+                      #deterministicChain -> (
+                        next_seen,
+                        sfused.push(g.fused_func),
+                        funcs + g.members.len,
+                        chains + 1,
+                        sms,
+                        #none,
+                      ),
+                      #stateMachine -> (
+                        next_seen,
+                        sfused.push(g.fused_func),
+                        funcs + g.members.len,
+                        chains,
+                        sms + 1,
+                        #none,
+                      ),
                     },
                   },
                 };
@@ -456,7 +456,7 @@ verify_contify_scc_cert(
   },
 };
 
-/// Verifies `entry`, `cryptosafe_funcs`, `memoized_funcs`, and non-SCC signatures are preserved.
+/// Verifies non-SCC functions and module metadata are preserved across contification.
 local verify_module_preservation(before: ZirModule, after: ZirModule, seen: [FuncId]) -> #ok
   | #err(ContifySccCheckError) {
   entry_ok = match (before.entry, after.entry) {

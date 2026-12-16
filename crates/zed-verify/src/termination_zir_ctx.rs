@@ -58,17 +58,28 @@ impl VerifiedCalleeContext {
         self.by_name.insert(name.into(), info);
     }
 
-    pub(crate) fn lookup(&self, fid: FuncId, name: &str) -> Option<VerifiedCalleeInfo> {
-        self.by_func
-            .get(&fid)
-            .copied()
-            .or_else(|| self.by_name.get(name).copied())
+    pub(crate) fn lookup(
+        &self,
+        fid: FuncId,
+        name: &str,
+        allow_name: bool,
+    ) -> Option<VerifiedCalleeInfo> {
+        self.by_func.get(&fid).copied().or_else(|| {
+            allow_name
+                .then(|| self.by_name.get(name).copied())
+                .flatten()
+        })
     }
 
-    pub(crate) fn lookup_bounds(&self, fid: FuncId, name: &str) -> &[ParamBoundReq] {
+    pub(crate) fn lookup_bounds(
+        &self,
+        fid: FuncId,
+        name: &str,
+        allow_name: bool,
+    ) -> &[ParamBoundReq] {
         self.bounds_by_func
             .get(&fid)
-            .or_else(|| self.bounds_by_name.get(name))
+            .or_else(|| allow_name.then(|| self.bounds_by_name.get(name)).flatten())
             .map_or(&[][..], Vec::as_slice)
     }
 
@@ -254,7 +265,13 @@ impl<'a> ZirTerminationContext<'a> {
         certified_fids: &FastHashSet<FuncId>,
         callees: &VerifiedCalleeContext,
     ) -> FastHashSet<FuncId> {
-        find_uncertified_bound_violations(self.module, self.interner, certified_fids, callees)
+        find_uncertified_bound_violations(
+            self.module,
+            self.interner,
+            &self.by_name,
+            certified_fids,
+            callees,
+        )
     }
 
     fn verify_cert_internal(
@@ -305,14 +322,10 @@ impl<'a> ZirTerminationContext<'a> {
             let (fid, body) = match self.by_name.get(m.name.as_str()).copied() {
                 Some(NameSlot::Unique(fid, body)) => (fid, body),
                 Some(NameSlot::Duplicate) => {
-                    return Err(TerminationVerifyError::ZirBindingMismatch {
-                        detail: "ZIR module contains duplicate function name",
-                    });
+                    return Err(zir_err("ZIR module contains duplicate function name"));
                 }
                 None => {
-                    return Err(TerminationVerifyError::ZirBindingMismatch {
-                        detail: "SCC member function not found in ZIR module",
-                    });
+                    return Err(zir_err("SCC member function not found in ZIR module"));
                 }
             };
             self.check_member_arity(body, m.param_count)?;
@@ -328,33 +341,27 @@ impl<'a> ZirTerminationContext<'a> {
         member_fids: &[FuncId],
     ) -> Result<(Vec<RegionId>, FastHashMap<FuncId, u32>), TerminationVerifyError> {
         if member_fids.len() != scc.members.len() {
-            return Err(TerminationVerifyError::ZirBindingMismatch {
-                detail: "explicit FuncId slice length disagrees with SCC member count",
-            });
+            return Err(zir_err(
+                "explicit FuncId slice length disagrees with SCC member count",
+            ));
         }
         let mut member_bodies = Vec::with_capacity(scc.members.len());
         let mut func_to_member = FastHashMap::default();
         for (idx, (m, &fid)) in scc.members.iter().zip(member_fids.iter()).enumerate() {
             let Some(func) = self.module.funcs.get(fid) else {
-                return Err(TerminationVerifyError::ZirBindingMismatch {
-                    detail: "SCC member FuncId not found in ZIR module",
-                });
+                return Err(zir_err("SCC member FuncId not found in ZIR module"));
             };
             let Some(resolved_name) = self.interner.resolve(func.name) else {
-                return Err(TerminationVerifyError::ZirBindingMismatch {
-                    detail: "SCC member ZIR function has unresolved symbol name",
-                });
+                return Err(zir_err(
+                    "SCC member ZIR function has unresolved symbol name",
+                ));
             };
             if resolved_name != m.name.as_str() {
-                return Err(TerminationVerifyError::ZirBindingMismatch {
-                    detail: "SCC member name disagrees with ZIR FuncDef name",
-                });
+                return Err(zir_err("SCC member name disagrees with ZIR FuncDef name"));
             }
             self.check_member_arity(func.body, m.param_count)?;
             if func_to_member.insert(fid, idx as u32).is_some() {
-                return Err(TerminationVerifyError::ZirBindingMismatch {
-                    detail: "duplicate FuncId bound to multiple SCC members",
-                });
+                return Err(zir_err("duplicate FuncId bound to multiple SCC members"));
             }
             member_bodies.push(func.body);
         }
@@ -368,9 +375,9 @@ impl<'a> ZirTerminationContext<'a> {
     ) -> Result<(), TerminationVerifyError> {
         let arity = self.module.regions.get(body).map(|r| r.params.len());
         if arity != Some(expected as usize) {
-            return Err(TerminationVerifyError::ZirBindingMismatch {
-                detail: "SCC member param_count disagrees with ZIR region arity",
-            });
+            return Err(zir_err(
+                "SCC member param_count disagrees with ZIR region arity",
+            ));
         }
         Ok(())
     }
@@ -393,14 +400,12 @@ impl<'a> ZirTerminationContext<'a> {
         );
         for (u, (m, f)) in scc.members.iter().zip(facts.iter()).enumerate() {
             if f.has_indirect_call && !m.has_indirect_call {
-                return Err(TerminationVerifyError::ZirBindingMismatch {
-                    detail: "ZIR contains indirect call omitted by certificate",
-                });
+                return Err(zir_err("ZIR contains indirect call omitted by certificate"));
             }
             if scc.claim_preallocated && (f.has_heap_alloc || f.has_bigint_arith_alloc) {
-                return Err(TerminationVerifyError::ZirBindingMismatch {
-                    detail: "ZIR performs heap or unbounded exact-Int allocation under @preallocated",
-                });
+                return Err(zir_err(
+                    "ZIR performs heap or unbounded exact-Int allocation under @preallocated",
+                ));
             }
             let (e_cnt, used_b) = verify_member_ext_callees(
                 self.module,
@@ -479,9 +484,13 @@ pub fn verify_termination_certs_against_zir(
         .find_uncertified_caller_bound_violations(&certified_fids, &callees)
         .is_empty()
     {
-        return Err(TerminationVerifyError::ZirBindingMismatch {
-            detail: "uncertified caller argument does not satisfy callee's proved parameter bounds",
-        });
+        return Err(zir_err(
+            "uncertified caller argument does not satisfy callee's proved parameter bounds",
+        ));
     }
     Ok(reports)
+}
+
+fn zir_err(detail: &'static str) -> TerminationVerifyError {
+    TerminationVerifyError::ZirBindingMismatch { detail }
 }

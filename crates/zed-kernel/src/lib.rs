@@ -107,7 +107,9 @@ pub use crate::prim::{eval_prim_scalar, f64_pow_int};
 pub use crate::prim_cast::eval_prim_cast;
 pub use crate::prim_str::eval_prim_str;
 pub use crate::prim_str_ext::eval_prim_str_ext;
-pub use crate::reduce::{CanonicalTreeFold, CompensatedSum, fold_values_prim};
+pub use crate::reduce::{
+    CanonicalTreeFold, CompensatedSum, fold_values_prim, fold_values_prim_slice,
+};
 pub use crate::reduce_exact::ExactSum;
 pub use crate::term::{
     ClassesMode, DiscardMode, FixKind, FoldOp, FoldPolicy, GrammarEvaluator, GuardPos,

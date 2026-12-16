@@ -159,17 +159,17 @@ fn as_bin_op_call(expr: &ProofExpr, op: SymId) -> Option<(&ProofExpr, &ProofExpr
     }
 }
 
-fn match_identity_eq(expr: &ProofExpr, op: SymId) -> Option<(ProofExpr, SymId)> {
+fn match_identity_eq(expr: &ProofExpr, op: SymId) -> Option<(ProofExpr, SymId, bool)> {
     let (lhs, rhs) = as_eq(expr)?;
     let (a, b) = as_bin_op_call(lhs, op)?;
     let ProofExpr::Var(rv) = rhs else {
         return None;
     };
     if matches!(b, ProofExpr::Var(bv) if bv == rv) && matches!(a, ProofExpr::Val(_)) {
-        return Some((a.clone(), *rv));
+        return Some((a.clone(), *rv, true));
     }
     if matches!(a, ProofExpr::Var(av) if av == rv) && matches!(b, ProofExpr::Val(_)) {
-        return Some((b.clone(), *rv));
+        return Some((b.clone(), *rv, false));
     }
     None
 }
@@ -235,7 +235,7 @@ fn goal_matches_claim(goal: &ProofExpr, op: SymId, claim: DecisionListClaim) -> 
                 rhs,
             } => matches!(
                 (match_identity_eq(lhs, op), match_identity_eq(rhs, op)),
-                (Some((e1, v1)), Some((e2, v2))) if e1 == e2 && v1 == v2
+                (Some((e1, v1, s1)), Some((e2, v2, s2))) if e1 == e2 && v1 == v2 && s1 != s2
             ),
             _ => match_identity_eq(goal, op).is_some(),
         },

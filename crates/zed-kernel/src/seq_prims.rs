@@ -159,7 +159,7 @@ impl EvalSession<'_, '_> {
         let prim = Prim::SeqSlice;
         let [seq, a1, a2] = take_n::<3>(args, prim)?;
         if seq.is_atom() || a1.is_atom() || a2.is_atom() {
-            let seq_ok = is_sliceable(&self.families, &seq);
+            let seq_ok = is_ordered_coll(&self.families, &seq);
             let a1_ok = matches!(a1, Value::Int(_) | Value::Range(_));
             let a2_ok = matches!(a2, Value::Int(_) | Value::Unit);
             return propagate_args(
@@ -170,8 +170,9 @@ impl EvalSession<'_, '_> {
             .map_err(EvalBreak::Err);
         }
         let (lo_val, hi_val) = resolve_positional_bounds(prim, a1, a2)?;
-        if matches!(seq, Value::Range(_)) {
-            return eval_range_slice(vec![seq, lo_val, hi_val], self.atoms).map_err(EvalBreak::Err);
+        if let Some(rng) = self.as_range_val(&seq) {
+            return eval_range_slice(vec![Value::Range(rng), lo_val, hi_val], self.atoms)
+                .map_err(EvalBreak::Err);
         }
         if matches!(seq, Value::Bytes(_))
             || matches!(seq, Value::Lazy(fid) if self.families.pbytes_root(fid).is_some())
@@ -258,13 +259,19 @@ impl EvalSession<'_, '_> {
         if (flags & SORT_FLAG_ELIDE_NOOP) != 0 {
             return Ok(EvalOutcome::Value(coll));
         }
-        if coll.is_atom() {
-            return Ok(EvalOutcome::Value(coll));
-        }
-        if let Some(ref kf) = key_fn
-            && kf.is_atom()
-        {
-            return Ok(EvalOutcome::Value(kf.clone()));
+        if coll.is_atom() || key_fn.as_ref().is_some_and(Value::is_atom) {
+            let coll_ok = if (flags & SORT_FLAG_REVERSE_ONLY) != 0 {
+                is_sliceable(&self.families, &coll)
+            } else {
+                is_ordered_coll(&self.families, &coll)
+            };
+            let mut pairs: Vec<(&Value, bool)> = vec![(&coll, coll_ok)];
+            if let Some(ref kf) = key_fn {
+                pairs.push((kf, matches!(kf, Value::Closure(_))));
+            }
+            return propagate_args(prim, &pairs, self.atoms)
+                .map(EvalOutcome::Value)
+                .map_err(EvalBreak::Err);
         }
         if (flags & SORT_FLAG_REVERSE_ONLY) != 0 {
             return self
@@ -336,7 +343,7 @@ impl EvalSession<'_, '_> {
         let prim = Prim::SeqChunkBy;
         let [coll, key_fn] = take_n::<2>(args, prim)?;
         if coll.is_atom() || key_fn.is_atom() {
-            let coll_ok = is_sliceable(&self.families, &coll);
+            let coll_ok = is_ordered_coll(&self.families, &coll);
             return propagate_args(
                 prim,
                 &[
@@ -453,4 +460,12 @@ fn is_sliceable(families: &crate::family::FamilyArena, val: &Value) -> bool {
         val,
         Value::Tuple(_) | Value::Bytes(_) | Value::Range(_) | Value::Family(_)
     ) || matches!(val, Value::Lazy(fid) if families.get(*fid).is_some())
+}
+
+fn is_ordered_coll(families: &crate::family::FamilyArena, val: &Value) -> bool {
+    matches!(val, Value::Tuple(_) | Value::Range(_) | Value::Family(_))
+        || matches!(
+            val,
+            Value::Lazy(fid) if families.get(*fid).is_some() && families.pbytes_root(*fid).is_none()
+        )
 }

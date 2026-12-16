@@ -1,10 +1,7 @@
 //! Strictly iterative `O(V + E)` pure dead-leaf-node compaction for post-`mix`
 //! residual [`ZirModule`]s (`R7-01/mix-eval`).
 //!
-//! Eliminates pure leaf nodes (`Const`, `LoadParam`, non-trapping pure `Prim`s)
-//! rendered unreachable after constant folding, algebraic identities, CSE, or
-//! branch pruning, while preserving all function IDs, control regions, effects,
-//! and potential traps verbatim.
+//! Eliminates unreachable pure leaf nodes while preserving IDs, regions, effects, and traps.
 
 #![forbid(unsafe_code)]
 
@@ -19,17 +16,19 @@ use zed_zir::{
 use crate::interval_set_pe::IntervalSetRewrite;
 use crate::mix::dce_live::compute_live_nodes;
 use crate::mix::dce_par::ParDcePayload;
-use crate::residual_topo::param_specs_for;
+use crate::residual_topo::{ModuleTopoDeps, param_specs_for, topo_order_region_nodes_with_deps};
 
 /// Compacts unreachable pure leaf nodes out of `module` in `O(V + E)` time.
 ///
-/// Returns `module` unchanged with zero rebuild cost when all nodes are live or
-/// when side metadata tables (`keypaths`, `remaps`, `ddg_ranks`, attached plans)
-/// require stable pre-compaction `ValueId`/`NodeId` numbering.
+/// Skips rebuild when all nodes are live or side metadata/plans require stable IDs.
 pub(crate) fn compact_dead_pure_nodes(module: ZirModule) -> Result<ZirModule, ZirError> {
     if !module.keypaths.is_empty()
         || !module.remaps.is_empty()
         || !module.ddg_ranks.is_empty()
+        || !module.linalg_tags.is_empty()
+        || !module.ad_sites.is_empty()
+        || !module.cpu_tiers.is_empty()
+        || !module.tier_variants.is_empty()
         || module.has_attached_plans()
     {
         return Ok(module);
@@ -42,11 +41,7 @@ pub(crate) fn compact_dead_pure_nodes(module: ZirModule) -> Result<ZirModule, Zi
 }
 
 enum CompactWork {
-    Region {
-        old_rid: RegionId,
-        new_rid: RegionId,
-        cursor: usize,
-    },
+    Region(RegionId, RegionId, Vec<NodeId>, usize),
     FinishStructured {
         dst_region: RegionId,
         kind: StructuredPayload,
@@ -86,6 +81,7 @@ pub(super) struct Compactor<'a> {
     live: &'a [bool],
     rewrites: &'a FastHashMap<NodeId, IntervalSetRewrite>,
     pub(super) builder: ModuleBuilder,
+    topo_deps: ModuleTopoDeps,
     val_map: Vec<Option<ValueId>>,
     stack: Vec<CompactWork>,
     first_err: Option<ZirError>,
@@ -105,16 +101,18 @@ pub(crate) fn rebuild_live_module_with_rewrites(
         live,
         rewrites,
         builder: ModuleBuilder::new(),
+        topo_deps: ModuleTopoDeps::build(src),
         val_map: vec![None; src.values.len()],
         stack: Vec::new(),
         first_err: None,
     };
     let mut roots = Vec::with_capacity(src.funcs.len());
     for (_, fdef) in src.funcs.iter_enumerated() {
+        let count = src.regions.len();
         let Some(old_reg) = src.regions.get(fdef.body) else {
             return Err(ZirError::RegionOutOfBounds {
                 region: fdef.body,
-                count: src.regions.len(),
+                count,
             });
         };
         let specs = param_specs_for(src, &old_reg.params);
@@ -129,11 +127,7 @@ pub(crate) fn rebuild_live_module_with_rewrites(
         c.builder.set_entry(entry);
     }
     for (old_body, new_body) in roots {
-        c.stack.push(CompactWork::Region {
-            old_rid: old_body,
-            new_rid: new_body,
-            cursor: 0,
-        });
+        c.push_region(old_body, new_body);
         c.drain();
     }
     if let Some(err) = c.first_err {
@@ -163,17 +157,31 @@ impl Compactor<'_> {
         }
     }
 
+    fn push_region(&mut self, old_rid: RegionId, new_rid: RegionId) {
+        let nodes = topo_order_region_nodes_with_deps(self.src, old_rid, &self.topo_deps);
+        self.stack
+            .push(CompactWork::Region(old_rid, new_rid, nodes, 0));
+    }
+
     fn bind_params(&mut self, old_params: &[ValueId], new_params: &[ValueId]) {
         for (&o, &n) in old_params.iter().zip(new_params.iter()) {
             self.val_map[o.index()] = Some(n);
         }
     }
 
-    fn map_vals(&self, old_vals: &[ValueId]) -> Vec<ValueId> {
-        old_vals
-            .iter()
-            .map(|&v| self.val_map[v.index()].unwrap_or(ValueId(0)))
-            .collect()
+    fn map_vals(&mut self, old_vals: &[ValueId]) -> Vec<ValueId> {
+        let mut out = Vec::with_capacity(old_vals.len());
+        let count = self.src.values.len();
+        for &v in old_vals {
+            if let Some(m) = self.val_map.get(v.index()).copied().flatten() {
+                out.push(m);
+            } else {
+                self.first_err
+                    .get_or_insert(ZirError::ValueOutOfBounds { value: v, count });
+                out.push(ValueId(0));
+            }
+        }
+        out
     }
 
     fn create_child_region(&mut self, kind: RegionKind, old_rid: RegionId) -> RegionId {
@@ -193,27 +201,16 @@ impl Compactor<'_> {
     fn drain(&mut self) {
         while let Some(item) = self.stack.pop() {
             match item {
-                CompactWork::Region {
-                    old_rid,
-                    new_rid,
-                    mut cursor,
-                } => {
-                    let Some(old_reg) = self.src.regions.get(old_rid) else {
-                        continue;
-                    };
-                    while cursor < old_reg.nodes.len() && !self.live[old_reg.nodes[cursor].index()]
-                    {
+                CompactWork::Region(old_rid, new_rid, nodes, mut cursor) => {
+                    while cursor < nodes.len() && !self.live[nodes[cursor].index()] {
                         cursor += 1;
                     }
-                    if cursor < old_reg.nodes.len() {
-                        let nid = old_reg.nodes[cursor];
-                        self.stack.push(CompactWork::Region {
-                            old_rid,
-                            new_rid,
-                            cursor: cursor + 1,
-                        });
+                    if cursor < nodes.len() {
+                        let nid = nodes[cursor];
+                        self.stack
+                            .push(CompactWork::Region(old_rid, new_rid, nodes, cursor + 1));
                         self.emit_live_node(new_rid, nid);
-                    } else {
+                    } else if let Some(old_reg) = self.src.regions.get(old_rid) {
                         let mapped = self.map_vals(&old_reg.results);
                         let res = self.builder.set_region_results(new_rid, &mapped);
                         self.track(res, ());
@@ -373,11 +370,7 @@ impl Compactor<'_> {
             span,
         });
         for (old_r, new_r) in children.into_iter().rev() {
-            self.stack.push(CompactWork::Region {
-                old_rid: old_r,
-                new_rid: new_r,
-                cursor: 0,
-            });
+            self.push_region(old_r, new_r);
         }
     }
 

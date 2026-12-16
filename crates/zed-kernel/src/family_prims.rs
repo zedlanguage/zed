@@ -115,9 +115,13 @@ impl EvalSession<'_, '_> {
                 );
                 Ok(EvalOutcome::Value(Value::Bool(hit)))
             }
-            Value::Lazy(fid) if self.families.is_family_value(&fam_val) => self
-                .family_contains_key(*fid, &key)
-                .map(|b| EvalOutcome::Value(Value::Bool(b))),
+            Value::Lazy(fid) if self.families.is_family_value(&fam_val) => {
+                if key.is_atom() && self.try_range_domain(*fid).is_some() {
+                    return Ok(EvalOutcome::Value(key));
+                }
+                self.family_contains_key(*fid, &key)
+                    .map(|b| EvalOutcome::Value(Value::Bool(b)))
+            }
             _ => Err(KernelError::TypeMismatch {
                 prim: Prim::ContainsKey,
             }
@@ -380,6 +384,14 @@ impl EvalSession<'_, '_> {
             _ => return Err(KernelError::TypeMismatch { prim: Prim::Sum }.into()),
         };
         if fam_val.is_atom() {
+            if let Some(ref id) = identity
+                && id.is_atom()
+            {
+                return Ok(EvalOutcome::Value(merge_failure_atoms(
+                    vec![fam_val.clone(), id.clone()],
+                    self.atoms,
+                )));
+            }
             return Ok(EvalOutcome::Value(fam_val.clone()));
         }
         let res = self.eval_fold_prim(

@@ -303,6 +303,7 @@ local check_uncertified_func_sites(
   interner: StringInterner,
   callees: VerifiedCalleeContext,
   idx: IntMap,
+  fid: int,
   pos: int,
   facts: ZirMemberFacts,
   is_acyclic: bool,
@@ -336,10 +337,17 @@ local check_uncertified_func_sites(
     };
   };
   if st.relied && pos >= 0 && pos < st.s.prop_reqs.len {
-    // The wrapper's own bounds become requirements on its callers.
+    // The wrapper's own bounds become requirements on its callers; exported/entry wrappers fail closed.
     reqs = collect_uncert_param_reqs(facts);
     empty_reqs: [[ParamBoundReq]] = [];
-    st.s with { prop_reqs = st.s.prop_reqs.set(pos, reqs) else #outOfBounds -> empty_reqs }
+    s1 = st.s with { prop_reqs = st.s.prop_reqs.set(pos, reqs) else #outOfBounds -> empty_reqs };
+    is_entry = match module.entry { #none -> false, #some(ef) -> ef == fid };
+    is_c_exp = loop ci {
+      initial .hit = false;
+      while ci < module.c_exports.len && !hit;
+      hit' = match module.c_exports[ci] { #outOfBounds -> false, ce -> ce.func == fid };
+    }.hit;
+    if is_entry || is_c_exp { s1 with { bad_uncert = s1.bad_uncert.push(pos) } } else { s1 }
   } else { st.s }
 }
 
@@ -454,7 +462,8 @@ find_uncertified_bound_violations(
           while j < comp.len;
           p = (comp[j] else #outOfBounds -> node_id(0)).raw;
           f = ix.facts[p] else #outOfBounds -> def_f;
-          ss' = check_uncertified_func_sites(module, interner, callees, ix.idx, p, f, is_acyclic, ss);
+          fid = ix.fids[p] else #outOfBounds -> -1;
+          ss' = check_uncertified_func_sites(module, interner, callees, ix.idx, fid, p, f, is_acyclic, ss);
         }.ss;
       }.s;
       propagate_violated_uncert_deps(state)

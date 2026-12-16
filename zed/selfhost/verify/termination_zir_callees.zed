@@ -294,7 +294,19 @@ verified_callee_ctx_insert_name_bounds(
 ///
 /// ## Returns
 /// [OptVerifiedCalleeInfo] carrying the matching summary, or `has: false`.
-verified_callee_ctx_lookup(ctx: VerifiedCalleeContext, fid: int, name: Utf8String) -> OptVerifiedCalleeInfo {
+verified_callee_ctx_lookup(
+  ctx: VerifiedCalleeContext,
+  fid: int,
+  name: Utf8String,
+) -> OptVerifiedCalleeInfo = verified_callee_ctx_lookup_scoped(ctx, fid, name, true);
+
+/// Looks up a verified callee summary by `FuncId`, falling back to [name] only when [allow_name] is `true`.
+verified_callee_ctx_lookup_scoped(
+  ctx: VerifiedCalleeContext,
+  fid: int,
+  name: Utf8String,
+  allow_name: bool,
+) -> OptVerifiedCalleeInfo {
   def_i = verified_callee_info_default();
   def_fe = FuncCalleeEntry(fid: -1, info: def_i);
   f_st = loop i {
@@ -307,7 +319,9 @@ verified_callee_ctx_lookup(ctx: VerifiedCalleeContext, fid: int, name: Utf8Strin
       val' = e.info;
     };
   };
-  if f_st.found { OptVerifiedCalleeInfo(has: true, val: f_st.val) } else {
+  if f_st.found { OptVerifiedCalleeInfo(has: true, val: f_st.val) } else if !allow_name {
+    OptVerifiedCalleeInfo(has: false, val: def_i)
+  } else {
     def_ne = NameCalleeEntry(name: "", info: def_i);
     n_st = loop i {
       initial .found = false;
@@ -334,7 +348,19 @@ verified_callee_ctx_lookup(ctx: VerifiedCalleeContext, fid: int, name: Utf8Strin
 ///
 /// ## Returns
 /// Array of [ParamBoundReq] (empty when none are recorded).
-verified_callee_ctx_lookup_bounds(ctx: VerifiedCalleeContext, fid: int, name: Utf8String) -> [ParamBoundReq] {
+verified_callee_ctx_lookup_bounds(
+  ctx: VerifiedCalleeContext,
+  fid: int,
+  name: Utf8String,
+) -> [ParamBoundReq] = verified_callee_ctx_lookup_bounds_scoped(ctx, fid, name, true);
+
+/// Looks up parameter bounds by `FuncId`, falling back to [name] only when [allow_name] is `true`.
+verified_callee_ctx_lookup_bounds_scoped(
+  ctx: VerifiedCalleeContext,
+  fid: int,
+  name: Utf8String,
+  allow_name: bool,
+) -> [ParamBoundReq] {
   def_fe = FuncBoundsEntry(fid: -1, reqs: []);
   f_st = loop i {
     initial .found = false;
@@ -346,7 +372,7 @@ verified_callee_ctx_lookup_bounds(ctx: VerifiedCalleeContext, fid: int, name: Ut
       val' = e.reqs;
     };
   };
-  if f_st.found { f_st.val } else {
+  if f_st.found { f_st.val } else if !allow_name { [] } else {
     def_ne = NameBoundsEntry(name: "", reqs: []);
     loop i {
       initial .found = false;

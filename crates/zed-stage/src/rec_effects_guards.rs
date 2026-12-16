@@ -73,7 +73,7 @@ pub(crate) fn extract_callable_call_facts(
                 saved_lbs,
             } => {
                 guards.truncate(guard_len);
-                for (var, prev) in saved_lbs {
+                for (var, prev) in saved_lbs.into_iter().rev() {
                     match prev {
                         Some(v) => {
                             param_lbs.insert(var, v);
@@ -424,5 +424,57 @@ fn measure_ge(m: &AffineMeasure, min_val: Int) -> LinearIneq {
             })
             .collect(),
         bound: min_val.neg(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rec_effects_ast::scan_callable_decls;
+    use zed_check::{check_unit, standard_prelude_with_collections};
+    use zed_resolve::resolve_unit;
+    use zed_span::FileId;
+    use zed_syntax::parse_module;
+
+    #[test]
+    fn pop_restores_multiple_tightened_lower_bounds_in_reverse_order() {
+        let src = "f(n: int) -> int = if n > 5 && n > 0 { 0 } else { f(n - 1) };";
+        let mut interner = Interner::new();
+        let parsed = parse_module(FileId(1), src, &mut interner);
+        let prelude = standard_prelude_with_collections(&mut interner);
+        let resolved = resolve_unit(&parsed.arena, &parsed.top_decls, &interner, &prelude);
+        let typed = check_unit(
+            &parsed.arena,
+            &parsed.top_decls,
+            &resolved,
+            &mut interner,
+            Some(src),
+        );
+        let infos = scan_callable_decls(
+            &parsed.arena,
+            &parsed.top_decls,
+            &resolved,
+            &typed,
+            &interner,
+        );
+        let (def_id, info) = infos.into_iter().next().expect("f info");
+        let mut calls = FastHashSet::default();
+        for raw in 0u32.. {
+            let eid = ExprId(raw);
+            let Some(e) = parsed.arena.expr(eid) else {
+                break;
+            };
+            if matches!(e, Expr::Call { .. }) {
+                calls.insert(eid);
+            }
+        }
+        let facts =
+            extract_callable_call_facts(&parsed.arena, &typed, &interner, def_id, &info, &calls);
+        let call_facts = facts.values().next().expect("call facts");
+        assert!(
+            !call_facts.param_lbs.contains_key(&0),
+            "then-branch lower bound n >= 1 must not leak into else branch: {:?}",
+            call_facts.param_lbs
+        );
     }
 }

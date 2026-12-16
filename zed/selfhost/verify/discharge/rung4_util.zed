@@ -52,6 +52,20 @@ struct IndSubgoals {
   step_goal: ProofExpr,
 }
 
+/// Widens `var`'s `#bdIntRange` domain to `#bdInt` so inductive subgoals cannot exploit narrow range bounds.
+widen_var_to_int(binders: [ObligationBinder], var: SymId) -> [ObligationBinder] {
+  def_b = ObligationBinder(var: sym_id(0), domain: #bdBool, explicit_bmc_bound: #bmcNone);
+  loop i {
+    initial .out: [ObligationBinder] = [];
+    while i < binders.len;
+    b = binders[i] else #outOfBounds -> def_b;
+    nb = if b.var.raw == var.raw {
+      match b.domain { #bdIntRange(_) -> b with { domain = #bdInt }, _ -> b }
+    } else { b };
+    out' = out.push(nb);
+  }.out
+}
+
 /// Widens `var`'s `#bdIntRange` lower bound down to `target_lo` when `target_lo < r.lo` so inductive subgoals
 /// cannot skip integers between `target_lo` and `r.lo`.
 widen_int_range_lo(binders: [ObligationBinder], var: SymId, target_lo: int) -> [ObligationBinder] {

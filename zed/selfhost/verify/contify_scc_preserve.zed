@@ -305,3 +305,46 @@ func_list_eq(a: [FuncId], b: [FuncId]) -> bool = a.len == b.len
     while i < a.len && ok;
     ok' = (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
   }.ok;
+
+/// Returns the first index of [target] in [xs], or `-1` when absent.
+func_list_pos(xs: [FuncId], target: FuncId) -> int = loop i {
+  initial .pos = -1;
+  while i < xs.len && pos < 0;
+  pos' = match xs[i] { #outOfBounds -> -1, x -> if x == target then i else -1 };
+}.pos;
+
+/// Returns `true` when [target] appears in [xs].
+func_list_contains(xs: [FuncId], target: FuncId) -> bool = func_list_pos(xs, target) >= 0;
+
+/// Returns `true` when two `ValueId` arrays are elementwise identical.
+val_slices_eq(a: [ValueId], b: [ValueId]) -> bool = a.len == b.len
+  && loop i {
+    initial .eq = true;
+    while i < a.len && eq;
+    eq' = (a[i] else #outOfBounds -> -1) == (b[i] else #outOfBounds -> -2);
+  }.eq;
+
+/// Finds the producing `NodeId` of tail region [rid]'s results.
+find_tail_producer(m: ZirModule, rid: RegionId, results: [ValueId]) -> #none
+  | #some(NodeId) = match results[0] {
+  #outOfBounds -> #none,
+  first -> match m.values[first] {
+    #outOfBounds -> #none,
+    vdef -> if vdef.region != rid { #none } else {
+      match vdef.origin {
+        #regionParam(_, _) -> #none,
+        #nodeOutput(nid, _) -> match zir_node_outputs(m, nid) {
+          #none -> #none,
+          #some(outs) -> if val_slices_eq(outs, results) then #some(nid) else #none,
+        },
+      }
+    },
+  },
+};
+
+/// Pushes all branch `RegionId`s in [brs] onto [st].
+push_branch_span(m: ZirModule, brs: IdSpan, st: [RegionId], th: int, ia: int) -> (
+  [RegionId],
+  int,
+  int,
+) = match zir_region_pool_slice(m, brs) { #none -> (st, th, ia), #some(bs) -> (st.concat(bs), th, ia) };

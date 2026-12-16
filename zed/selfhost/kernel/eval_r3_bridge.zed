@@ -68,7 +68,7 @@ import kernel.seq_slice_key.{
   parse_key_slice_args,
 };
 
-import kernel.seq_sort_prims.{eval_seq_chunk_by_with, eval_seq_sort_with};
+import kernel.seq_sort_prims.{eval_seq_chunk_by_with, eval_seq_sort_with_atoms};
 
 import kernel.term_prim.{Prim, prim_is_coll_prim};
 
@@ -446,7 +446,10 @@ eval_prim_coll_r3(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> Ev
       #seqSliceByKey -> eval_r3_slice_by_key(s, h, args),
       #seqSort -> match prepare_lazy_args(s, h, args, "sort") {
         #brk(s1, b) -> #brk(s1, b),
-        #ok(s1, a1) -> finish_coll_res(s1, eval_seq_sort_with(s1.store, a1, s1.interner, make_key_cb(s1, h))),
+        #ok(s1, a1) -> finish_coll_res(
+          s1,
+          eval_seq_sort_with_atoms(s1.store, a1, s1.atoms, s1.interner, make_key_cb(s1, h)),
+        ),
       },
       #seqChunkBy -> match prepare_lazy_args(s, h, args, "chunkBy") {
         #brk(s1, b) -> #brk(s1, b),

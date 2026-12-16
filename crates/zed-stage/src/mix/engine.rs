@@ -199,26 +199,42 @@ pub(crate) fn run_mix_pass(
     stats.work_used = engine.budget.work_used;
     stats.mem_used = engine.budget.mem_used;
     stats.residualized_on_limit = engine.budget.limit_hit;
+    let n_src = src.funcs.len();
+    let root_fids: Vec<FuncId> = (0..n_src).map(|i| FuncId(i as u32)).collect();
     for tag in &src.intrinsics {
-        if let Some(&new_fid) = engine.base_fids.get(tag.func.0 as usize) {
-            engine.builder.record_intrinsic(new_fid, tag.id);
+        if (tag.func.0 as usize) < n_src {
+            engine.builder.record_intrinsic(tag.func, tag.id);
         }
     }
     for &fid in &src.cryptosafe_funcs {
-        if let Some(&new_fid) = engine.base_fids.get(fid.0 as usize) {
-            engine.builder.record_cryptosafe(new_fid);
+        if (fid.0 as usize) < n_src {
+            engine.builder.record_cryptosafe(fid);
+            if let Some(&fb) = engine.base_fids.get(fid.0 as usize)
+                && fb != fid
+            {
+                engine.builder.record_cryptosafe(fb);
+            }
         }
     }
     for &fid in &src.memoized_funcs {
-        if let Some(&new_fid) = engine.base_fids.get(fid.0 as usize) {
-            engine.builder.record_memoized(new_fid);
+        if (fid.0 as usize) < n_src {
+            engine.builder.record_memoized(fid);
+            if let Some(&fb) = engine.base_fids.get(fid.0 as usize)
+                && fb != fid
+            {
+                engine.builder.record_memoized(fb);
+            }
         }
     }
     engine
         .builder
-        .copy_ffi_metadata_from(src, |fid| engine.base_fids.get(fid.0 as usize).copied());
+        .copy_ffi_metadata_from(src, |fid| ((fid.0 as usize) < n_src).then_some(fid));
+    engine.builder.copy_linalg_ad_metadata(src, &root_fids);
+    let mut module = engine.builder.finish();
+    module.cpu_tiers = src.cpu_tiers.clone();
+    module.tier_variants = src.tier_variants.clone();
     Ok(MixRunRaw {
-        module: engine.builder.finish(),
+        module,
         side_table: engine.side_table,
         stats,
     })

@@ -172,24 +172,30 @@ enter_term_hash_par(
   },
   #dagSchedule(chunks, outputs) -> {
     d = KernelDagChunk(bind: SymId(raw: 0), body: TermId(raw: 0));
-    h1 = loop i {
-      initial .ch_h = h.write_tag(26).write_u32(chunks.len);
-      while i < chunks.len;
-      ch = chunks[i] else #outOfBounds -> d;
-      ch_h' = hash_term_sym(ch_h, ch.bind, interner);
-    }.ch_h;
+    h1 = h.write_tag(26).write_u32(chunks.len).write_u32(outputs.len);
     h2 = loop i {
-      initial .o_h = h1.write_u32(outputs.len);
+      initial .o_h = h1;
       while i < outputs.len;
       sym = outputs[i] else #outOfBounds -> SymId(raw: 0);
-      o_h' = hash_term_sym(o_h, sym, interner);
+      found_idx = loop j {
+        initial .pos = -1;
+        while j < chunks.len;
+        ch = chunks[j] else #outOfBounds -> d;
+        pos' = if ch.bind.raw == sym.raw then j else pos;
+      }.pos;
+      o_h' = if found_idx >= 0 then o_h.write_tag(0).write_u32(found_idx) else hash_term_sym(
+        o_h.write_tag(1),
+        sym,
+        interner,
+      );
     }.o_h;
     w0 = push_finish_term(tid, h2, chunks.len, entry_depth, work);
+    w1: [TermWork] = if chunks.len > 0 then w0.push(#popBinds(chunks.len)) else w0;
     loop i {
-      initial .w = w0;
+      initial .w: [TermWork] = w1;
       while i < chunks.len;
       ch = chunks[chunks.len - 1 - i] else #outOfBounds -> d;
-      w' = w.push(#enter(ch.body));
+      w' = w.push(#pushBind(ch.bind)).push(#enter(ch.body));
     }.w
   },
   _ -> work,

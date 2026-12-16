@@ -83,6 +83,8 @@ import zir.facts.{EdgeFact, edge_fact_unknown};
 
 import zir.ffi_meta_mod.{builder_copy_ffi_metadata_from};
 
+import zir.linalg_ad_meta_mod.{builder_copy_linalg_ad_metadata};
+
 import zir.ir.{
   Node,
   Region,
@@ -166,14 +168,23 @@ run_mix_pass(
           };
           ffi_remap = loop i {
             initial .out: [OptInt] = [];
-            while i < ef.base_fids.len;
-            out' = out.push(#some(ef.base_fids[i] else #outOfBounds -> 0));
+            while i < src.funcs.len;
+            out' = out.push(#some(i));
+          }.out;
+          root_fids = loop i {
+            initial .out: [FuncId] = [];
+            while i < src.funcs.len;
+            out' = out.push(i);
           }.out;
           b_meta = copy_stage_meta(ef.builder, src, ef.base_fids);
-          b_final = builder_copy_ffi_metadata_from(b_meta, src, ffi_remap);
+          b_la = builder_copy_linalg_ad_metadata(b_meta, src, root_fids);
+          b_final = builder_copy_ffi_metadata_from(b_la, src, ffi_remap);
           #ok(
             MixRunRaw(
-              module: builder_finish(b_final),
+              module: builder_finish(b_final) with {
+                cpu_tiers = src.cpu_tiers,
+                tier_variants = src.tier_variants,
+              },
               side_table: ef.side_table,
               stats:,
               interner: ef.interner,
@@ -189,28 +200,38 @@ run_mix_pass(
 
 /// Preserves module-level intrinsic, `@cryptosafe`, and `@memoized` function tags across mix.
 local copy_stage_meta(b0: ModuleBuilder, src: ZirModule, base_fids: [FuncId]) -> ModuleBuilder {
+  n_src = src.funcs.len;
   b_intr = loop i {
     initial .b = b0;
     while i < src.intrinsics.len;
     b' = match src.intrinsics[i] {
       #outOfBounds -> b,
-      tag -> match base_fids[tag.func] {
-        #outOfBounds -> b,
-        nfid -> builder_record_intrinsic(b, nfid, tag.id),
-      },
+      tag -> if tag.func >= 0 && tag.func < n_src then builder_record_intrinsic(b, tag.func, tag.id) else b,
     };
   }.b;
   b_cs = loop i {
     initial .b = b_intr;
     while i < src.cryptosafe_funcs.len;
     fid = src.cryptosafe_funcs[i] else #outOfBounds -> -1;
-    b' = match base_fids[fid] { #outOfBounds -> b, nfid -> builder_record_cryptosafe(b, nfid) };
+    b' = if fid >= 0 && fid < n_src {
+      b1 = builder_record_cryptosafe(b, fid);
+      match base_fids[fid] {
+        #outOfBounds -> b1,
+        fb -> if fb != fid then builder_record_cryptosafe(b1, fb) else b1,
+      }
+    } else { b };
   }.b;
   loop i {
     initial .b = b_cs;
     while i < src.memoized_funcs.len;
     fid = src.memoized_funcs[i] else #outOfBounds -> -1;
-    b' = match base_fids[fid] { #outOfBounds -> b, nfid -> builder_record_memoized(b, nfid) };
+    b' = if fid >= 0 && fid < n_src {
+      b1 = builder_record_memoized(b, fid);
+      match base_fids[fid] {
+        #outOfBounds -> b1,
+        fb -> if fb != fid then builder_record_memoized(b1, fb) else b1,
+      }
+    } else { b };
   }.b
 }
 
