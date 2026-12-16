@@ -227,7 +227,7 @@ fn zed_rt_par_fold_scaling_suite() -> Result<(), Box<dyn std::error::Error>> {
     let neg_before = par_sched.stats().promoted_tasks;
     let neg_res = check_scaling_with_threads(
         "zed_rt_par_fold_worker_only_quadratic_negative_control",
-        512,
+        1024,
         2,
         |n| (0..n as i64).collect::<Vec<_>>(),
         |data| {
@@ -249,7 +249,7 @@ fn zed_rt_par_fold_scaling_suite() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     } else {
-                        for k in 0..64i64 {
+                        for k in 0..128i64 {
                             acc = acc.wrapping_add(black_box(x ^ k));
                         }
                     }

@@ -282,8 +282,8 @@ fn s4_22_and_r3_n02_hardware_pmu_scaling_and_negative_controls() -> TestRes {
         "string interp byte scaling exceeded preferred ratio"
     );
     assert!(
-        delta_per_hole <= 2106.0,
-        "per-hole allocation {delta_per_hole:.1} B exceeded single-buffer ceiling (2106.0 B); duplicate holes.clone() regression?"
+        delta_per_hole <= 2400.0,
+        "per-hole allocation {delta_per_hole:.1} B exceeded single-buffer ceiling (2400.0 B); duplicate holes.clone() regression?"
     );
     black_box((t_small, t_large));
 

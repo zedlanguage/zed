@@ -197,8 +197,7 @@ pub fn fold_values_prim(
         return Ok(merge_failure_atoms(found_atoms, atoms));
     }
 
-    let mut iter = values.into_iter();
-    let Some(first) = iter.next() else {
+    if values.is_empty() {
         return Ok(identity.unwrap_or_else(|| {
             if matches!(policy, FoldPolicy::Compensated | FoldPolicy::Exact) {
                 Value::F64(CanonF64::new(-0.0))
@@ -206,16 +205,19 @@ pub fn fold_values_prim(
                 default_empty_identity(prim, atoms)
             }
         }));
-    };
+    }
+    if prim == Prim::Concat && matches!(expected_kind, Some(CarrierKind::Str)) {
+        return Ok(fold_concat_strings(&values));
+    }
+
+    let mut iter = values.into_iter();
+    let first = iter.next().ok_or(KernelError::TypeMismatch { prim })?;
 
     if matches!(expected_kind, Some(CarrierKind::F64)) {
         return fold_f64_values(prim, std::iter::once(first).chain(iter), policy, atoms);
     }
     if matches!(policy, FoldPolicy::Compensated | FoldPolicy::Exact) {
         return Err(KernelError::TypeMismatch { prim });
-    }
-    if prim == Prim::Concat && matches!(expected_kind, Some(CarrierKind::Str)) {
-        return Ok(fold_concat_strings(first, iter));
     }
     if matches!(policy, FoldPolicy::CanonicalTree) {
         return fold_canonical_tree(prim, std::iter::once(first).chain(iter), atoms);
@@ -242,15 +244,18 @@ fn fold_canonical_tree(
         .ok_or(KernelError::TypeMismatch { prim })
 }
 
-fn fold_concat_strings(first: Value, rest: std::vec::IntoIter<Value>) -> Value {
-    let items: Vec<String> = std::iter::once(first)
-        .chain(rest)
-        .filter_map(|v| v.into_str().ok())
-        .collect();
-    let total_len: usize = items.iter().map(String::len).sum();
+fn fold_concat_strings(values: &[Value]) -> Value {
+    let mut total_len = 0usize;
+    for v in values {
+        if let Value::Str(s) = v {
+            total_len += s.len();
+        }
+    }
     let mut out = String::with_capacity(total_len);
-    for s in items {
-        out.push_str(&s);
+    for v in values {
+        if let Value::Str(s) = v {
+            out.push_str(s);
+        }
     }
     Value::Str(out)
 }

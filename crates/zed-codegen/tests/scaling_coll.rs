@@ -468,6 +468,32 @@ fn r3_collections_perceus_reuse_and_zero_copy_scaling_suite() -> TestRes {
         rt_l.heap.dec_rc(large_buf)?;
         assert_eq!(rt_s.heap.live_objects(), 0);
         assert_eq!(rt_l.heap.live_objects(), 0);
+        let q = zed_benchkit::check_scaling(
+            "coll_neg_quad",
+            64,
+            2,
+            |n| n,
+            |&n| {
+                (0..n).fold(0u64, |a, i| {
+                    (0..n).fold(a, |b, j| b.wrapping_add((i ^ j) as u64))
+                })
+            },
+        );
+        assert!(matches!(
+            q,
+            Err(zed_benchkit::BenchError::WorkLimitExceeded { .. })
+        ));
+        let a = zed_benchkit::check_scaling(
+            "coll_neg_alloc",
+            64,
+            2,
+            |n| n,
+            |&n| std::hint::black_box(vec![1u8; n * 32].len()),
+        )?;
+        assert!(matches!(
+            a.assert_bytes(BytesExpectation::ExpectZero),
+            Err(zed_benchkit::BenchError::UnexpectedAllocation { .. })
+        ));
         Ok(())
     }
 }

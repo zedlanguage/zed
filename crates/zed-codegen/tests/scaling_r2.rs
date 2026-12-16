@@ -5,8 +5,8 @@
 use std::error::Error;
 
 use zed_benchkit::{
-    BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, check_scaling_allocating,
-    check_scaling_fresh,
+    BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, black_box,
+    check_scaling, check_scaling_allocating, check_scaling_fresh,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_intern::Interner;
@@ -268,18 +268,18 @@ fn r2_switch_compile_dispatch_and_record_ops_scale_cleanly() -> Result<(), Box<d
             sw_dispatch.work_ratio
         );
 
-        // 3. Record update ops (128 -> 1_024 updates) with pre-compiled JIT modules and
-        //    RtContext built outside the timed window (eliminating tiny-n dilution and
-        //    enforcing black_box on the verified return word).
-        let (rec_jit_s, rec_fid_s) = try_build_record_update_module(128)?;
-        let (rec_jit_l, rec_fid_l) = try_build_record_update_module(1_024)?;
+        // 3. Record update ops (64 -> 512 updates, staying within the inline fast-path
+        //    module node cap at both 1x and 8x) with pre-compiled JIT modules and
+        //    RtContext built outside the timed window.
+        let (rec_jit_s, rec_fid_s) = try_build_record_update_module(64)?;
+        let (rec_jit_l, rec_fid_l) = try_build_record_update_module(512)?;
         let rec_ops = check_scaling_fresh(
             "zed_codegen_record_ops",
-            128,
+            64,
             5,
             |n| (n, RtContext::default()),
             |(n, mut rt)| {
-                let (jit, fid) = if n == 128 {
+                let (jit, fid) = if n == 64 {
                     (&rec_jit_s, rec_fid_s)
                 } else {
                     (&rec_jit_l, rec_fid_l)
@@ -296,6 +296,45 @@ fn r2_switch_compile_dispatch_and_record_ops_scale_cleanly() -> Result<(), Box<d
             },
         )?;
         assert_scaling(&rec_ops, BytesExpectation::MustAllocate);
+
+        // 4. Negative controls proving the harness catches both quadratic work and
+        //    unexpected heap allocations on a zero-alloc expectation.
+        let neg_quad = check_scaling(
+            "zed_codegen_r2_neg_ctrl_quadratic",
+            64,
+            2,
+            |n| n,
+            |&n| {
+                let mut acc = 0_u64;
+                for i in 0..n as u64 {
+                    for j in 0..n as u64 {
+                        acc = acc.wrapping_add(black_box(i ^ j));
+                    }
+                }
+                black_box(acc)
+            },
+        );
+        assert!(
+            matches!(neg_quad, Err(BenchError::WorkLimitExceeded { .. })),
+            "expected quadratic negative control to fail WorkLimitExceeded, got {neg_quad:?}"
+        );
+        let neg_alloc = check_scaling(
+            "zed_codegen_r2_neg_ctrl_unexpected_alloc",
+            64,
+            2,
+            |n| n,
+            |&n| {
+                let buf: Vec<u64> = (0..n as u64).collect();
+                black_box(buf.len())
+            },
+        )?;
+        assert!(
+            matches!(
+                neg_alloc.assert_bytes(BytesExpectation::ExpectZero),
+                Err(BenchError::UnexpectedAllocation { .. })
+            ),
+            "expected allocating closure to fail ExpectZero"
+        );
         Ok(())
     }
 }

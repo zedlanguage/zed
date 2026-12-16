@@ -323,3 +323,47 @@ fn match_exhaust_o_n_log_n_scaling_suite() -> Result<(), Box<dyn Error>> {
     assert_scaling(&guarded_or_rep)?;
     Ok(())
 }
+
+#[test]
+fn scaling_negative_controls_prove_harness_can_fail() -> Result<(), Box<dyn std::error::Error>> {
+    let neg_quad = zed_benchkit::check_scaling(
+        "neg_ctrl_quadratic_work",
+        64,
+        2,
+        |n| n,
+        |&n| {
+            let mut acc = 0_u64;
+            for i in 0..n as u64 {
+                for j in 0..n as u64 {
+                    acc = acc.wrapping_add(zed_benchkit::black_box(i ^ j));
+                }
+            }
+            zed_benchkit::black_box(acc)
+        },
+    );
+    assert!(
+        matches!(
+            neg_quad,
+            Err(zed_benchkit::BenchError::WorkLimitExceeded { .. })
+        ),
+        "expected quadratic negative control to fail WorkLimitExceeded, got {neg_quad:?}"
+    );
+    let neg_alloc = zed_benchkit::check_scaling(
+        "neg_ctrl_unexpected_alloc",
+        64,
+        2,
+        |n| n,
+        |&n| {
+            let buf: Vec<u64> = (0..n as u64).collect();
+            zed_benchkit::black_box(buf.len())
+        },
+    )?;
+    assert!(
+        matches!(
+            neg_alloc.assert_bytes(zed_benchkit::BytesExpectation::ExpectZero),
+            Err(zed_benchkit::BenchError::UnexpectedAllocation { .. })
+        ),
+        "expected allocating closure to fail ExpectZero"
+    );
+    Ok(())
+}

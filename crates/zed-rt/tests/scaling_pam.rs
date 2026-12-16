@@ -469,5 +469,31 @@ fn assert_sublinear_suite() -> Result<(), Box<dyn std::error::Error>> {
         PREFERRED_RATIO,
         PREFERRED_RATIO,
     );
+    let q = zed_benchkit::check_scaling(
+        "pam_neg_quad",
+        64,
+        2,
+        |n| n,
+        |&n| {
+            (0..n).fold(0u64, |a, i| {
+                (0..n).fold(a, |b, j| b.wrapping_add((i ^ j) as u64))
+            })
+        },
+    );
+    assert!(matches!(
+        q,
+        Err(zed_benchkit::BenchError::WorkLimitExceeded { .. })
+    ));
+    let a = zed_benchkit::check_scaling(
+        "pam_neg_alloc",
+        64,
+        2,
+        |n| n,
+        |&n| std::hint::black_box(vec![1u8; n * 32].len()),
+    )?;
+    assert!(matches!(
+        a.assert_bytes(BytesExpectation::ExpectZero),
+        Err(zed_benchkit::BenchError::UnexpectedAllocation { .. })
+    ));
     Ok(())
 }

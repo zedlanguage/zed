@@ -43,6 +43,10 @@ fn assert_preferred(rep: &ScalingReport) {
         rep.name, PREFERRED_RATIO, rep.work_ratio, rep.bytes_ratio
     );
     assert!(rep.work_ratio <= PREFERRED_RATIO);
+    assert!(
+        rep.assert_bytes(zed_benchkit::BytesExpectation::MustAllocate)
+            .is_ok()
+    );
     assert!(rep.bytes_ratio.is_some_and(|r| r <= PREFERRED_RATIO));
 }
 
@@ -444,5 +448,41 @@ fn record_with_chain_erased_types_pure_chain_and_missing_hop_field() -> TestRes 
     let plan = plan_module_rc(&m)?;
     verify_rc_balance(&m, &plan)?;
     assert_eq!(plan.dismantle_take_count(), 2);
+    Ok(())
+}
+
+#[test]
+fn scaling_negative_controls_prove_harness_can_fail() -> Result<(), Box<dyn std::error::Error>> {
+    use zed_benchkit::{BenchError, BytesExpectation, black_box, check_scaling};
+    let neg_quad = check_scaling(
+        "neg_ctrl_quadratic",
+        64,
+        2,
+        |n| n,
+        |&n| {
+            let mut acc = 0_u64;
+            for i in 0..n as u64 {
+                for j in 0..n as u64 {
+                    acc = acc.wrapping_add(black_box(i ^ j));
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(matches!(
+        neg_quad,
+        Err(BenchError::WorkLimitExceeded { .. })
+    ));
+    let neg_alloc = check_scaling(
+        "neg_ctrl_alloc",
+        64,
+        2,
+        |n| n,
+        |&n| black_box((0..n as u64).collect::<Vec<_>>().len()),
+    )?;
+    assert!(matches!(
+        neg_alloc.assert_bytes(BytesExpectation::ExpectZero),
+        Err(BenchError::UnexpectedAllocation { .. })
+    ));
     Ok(())
 }

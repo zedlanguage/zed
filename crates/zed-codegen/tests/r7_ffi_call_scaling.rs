@@ -241,14 +241,10 @@ fn r7_ffi_call_hardware_pmu_scaling_suite() -> BenchRes {
         3,
         build_lower_batch,
         |fx| {
-            let mut caches = [
-                LayoutCache::new(CAbiTarget::SysVAmd64, AbiStandard::C11),
-                LayoutCache::new(CAbiTarget::Aarch64Aapcs64, AbiStandard::C11),
-                LayoutCache::new(CAbiTarget::Win64, AbiStandard::C11),
-                LayoutCache::new(CAbiTarget::Wasm32, AbiStandard::C11),
-                LayoutCache::new(CAbiTarget::Rv32Im, AbiStandard::C11),
-                LayoutCache::new(CAbiTarget::CortexM, AbiStandard::C11),
-            ];
+            let mut caches: Vec<LayoutCache> = ALL_C_ABI_TARGETS
+                .iter()
+                .map(|&t| LayoutCache::new(t, AbiStandard::C11))
+                .collect();
             let mut plan_cache = ForeignCallPlanCache::new();
             for (target, decl) in &fx.decls {
                 let cidx = usize::from(target.tag() - 1);

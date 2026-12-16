@@ -439,3 +439,38 @@ fn zed_check_o_n_log_n_scaling_suite() {
     .unwrap();
     assert_scaling(&nested_if_rep);
 }
+
+#[test]
+fn zed_check_scaling_negative_controls() {
+    let quad = check_scaling(
+        "zed_check_neg_quadratic",
+        64,
+        2,
+        |n| n,
+        |&n| {
+            let mut acc = 0u64;
+            for i in 0..n {
+                for j in 0..n {
+                    acc = acc.wrapping_add((i ^ j) as u64);
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(matches!(
+        quad,
+        Err(zed_benchkit::BenchError::WorkLimitExceeded { .. })
+    ));
+    let alloc = check_scaling(
+        "zed_check_neg_unexpected_alloc",
+        64,
+        2,
+        |n| n,
+        |&n| black_box(vec![1u8; n * 32].len()),
+    )
+    .expect("alloc negative control must measure");
+    assert!(matches!(
+        alloc.assert_bytes(zed_benchkit::BytesExpectation::ExpectZero),
+        Err(zed_benchkit::BenchError::UnexpectedAllocation { .. })
+    ));
+}

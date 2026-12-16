@@ -207,3 +207,38 @@ fn zed_driver_end_to_end_scaling_suite() -> Result<(), Box<dyn Error>> {
 
     Ok(())
 }
+
+#[test]
+fn zed_driver_scaling_negative_controls() -> Result<(), Box<dyn Error>> {
+    let quad = zed_benchkit::check_scaling(
+        "zed_driver_neg_quadratic",
+        64,
+        2,
+        |n| n,
+        |&n| {
+            let mut acc = 0u64;
+            for i in 0..n {
+                for j in 0..n {
+                    acc = acc.wrapping_add((i ^ j) as u64);
+                }
+            }
+            std::hint::black_box(acc)
+        },
+    );
+    assert!(matches!(
+        quad,
+        Err(zed_benchkit::BenchError::WorkLimitExceeded { .. })
+    ));
+    let alloc = zed_benchkit::check_scaling(
+        "zed_driver_neg_unexpected_alloc",
+        64,
+        2,
+        |n| n,
+        |&n| std::hint::black_box(vec![1u8; n * 32].len()),
+    )?;
+    assert!(matches!(
+        alloc.assert_bytes(BytesExpectation::ExpectZero),
+        Err(zed_benchkit::BenchError::UnexpectedAllocation { .. })
+    ));
+    Ok(())
+}

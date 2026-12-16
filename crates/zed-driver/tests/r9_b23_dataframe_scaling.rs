@@ -10,8 +10,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use zed_benchkit::{
-    BenchError, BytesExpectation, CountingAllocator, ScalingReport, WorkExpectation, WorkMetric,
-    black_box, check_scaling,
+    BenchError, BytesExpectation, CountingAllocator, HARD_LIMIT_RATIO, ScalingReport,
+    WorkExpectation, WorkMetric, black_box, check_scaling,
 };
 use zed_codegen::{AtomTable, JitConfig, JitModule, OptLevel};
 use zed_driver::{
@@ -134,7 +134,9 @@ fn verify_insertion_sort_neg_ctrl() -> BenchRes {
         Err(BenchError::WorkLimitExceeded { .. }) => Ok(()),
         Ok(r) => {
             assert!(matches!(
-                r.assert_work(WorkExpectation::Sublinear { max_ratio: 12.0 }),
+                r.assert_work(WorkExpectation::Sublinear {
+                    max_ratio: HARD_LIMIT_RATIO
+                }),
                 Err(BenchError::SublinearLimitExceeded { .. })
             ));
             Ok(())
@@ -202,7 +204,9 @@ main() -> int = 0;
     }
     log_rep(&rep);
     assert!(matches!(rep.metric, WorkMetric::RetiredInstructions));
-    rep.assert_work(WorkExpectation::Sublinear { max_ratio: 12.0 })?;
+    rep.assert_work(WorkExpectation::Sublinear {
+        max_ratio: HARD_LIMIT_RATIO,
+    })?;
     rep.assert_bytes(BytesExpectation::MustAllocate)?;
     assert_eq!(ctx.heap.live_objects(), 0);
     verify_insertion_sort_neg_ctrl()

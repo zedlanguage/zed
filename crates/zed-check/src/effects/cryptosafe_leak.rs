@@ -156,7 +156,7 @@ pub(super) fn record_expr_crypto_sites(
                     g.iter,
                     None,
                     Some(g.span),
-                    &[],
+                    None,
                     None,
                     scan,
                 );

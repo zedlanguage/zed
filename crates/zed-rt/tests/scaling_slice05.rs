@@ -15,12 +15,12 @@ use zed_benchkit::{
     BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport, WorkExpectation,
     check_scaling, check_scaling_allocating, check_scaling_fresh,
 };
-use zed_rt::{PamBudget, PamError, PamTree, RtError, RtHeap, SumI64, Word};
+use zed_rt::{PamBudget, PamTree, RtHeap, SumI64, Word};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
 
-type SumTree = PamTree<i64, i64, SumI64>;
+pub(crate) type SumTree = PamTree<i64, i64, SumI64>;
 
 fn assert_scaling(
     report: &ScalingReport,
@@ -66,243 +66,9 @@ fn assert_scaling(
     }
 }
 
-fn build_sum_tree(n: usize) -> Result<SumTree, PamError> {
-    PamTree::from_sorted((0..n).map(|i| (i as i64, i as i64 + 1)))
-}
-
-fn build_utf8_text(target_bytes: usize) -> String {
-    let unit = "alpha-\u{00E9}-\u{20AC}-\u{1F600}-";
-    let mut s = String::with_capacity(target_bytes + unit.len());
-    while s.len() < target_bytes {
-        s.push_str(unit);
-    }
-    s
-}
-
-struct RopeFixture {
-    heap: RtHeap,
-    rope: Word,
-    chars: u64,
-    total_bytes: u64,
-    boundaries: Vec<u64>,
-    text_bytes: Vec<u8>,
-    produced: Vec<Word>,
-}
-
-impl RopeFixture {
-    #[expect(
-        unsafe_code,
-        reason = "benchmark fixture queries raw rope Word on own RtHeap"
-    )]
-    fn new(target_bytes: usize, reserve_produced: usize) -> Result<Self, RtError> {
-        let text = build_utf8_text(target_bytes);
-        let mut boundaries = Vec::new();
-        for (idx, _) in text.char_indices() {
-            if idx > 0 && idx < text.len() {
-                boundaries.push(idx as u64);
-            }
-        }
-        let mut heap = RtHeap::new();
-        let rope = heap.alloc_rope_str(&text)?;
-        // SAFETY: `rope` was just allocated in `heap`.
-        let chars = unsafe { heap.rope_char_len(rope)? };
-        assert!(chars > 0);
-        let total_bytes = text.len() as u64;
-        Ok(Self {
-            heap,
-            rope,
-            chars,
-            total_bytes,
-            boundaries,
-            text_bytes: text.into_bytes(),
-            produced: Vec::with_capacity(reserve_produced),
-        })
-    }
-}
-
-impl Drop for RopeFixture {
-    #[expect(
-        unsafe_code,
-        reason = "benchmark fixture releases own raw rope Words on Drop"
-    )]
-    fn drop(&mut self) {
-        // SAFETY: Every produced Word and `self.rope` belong to `self.heap` and are released once.
-        unsafe {
-            for w in self.produced.drain(..) {
-                assert_eq!(self.heap.dec_rc(w), Ok(()));
-            }
-            if !self.rope.is_unit() {
-                assert_eq!(self.heap.dec_rc(self.rope), Ok(()));
-            }
-        }
-        assert_eq!(self.heap.live_objects(), 0);
-    }
-}
-
-struct BytesPairFixture {
-    heap: RtHeap,
-    wa: Word,
-    wb: Word,
-    len: usize,
-    produced: Vec<Word>,
-}
-
-impl BytesPairFixture {
-    fn new(len: usize) -> Result<Self, RtError> {
-        let mut heap = RtHeap::new();
-        let wa = heap.alloc_bytes(&vec![0x5Au8; len])?;
-        let wb = heap.alloc_bytes(&vec![0xA5u8; len])?;
-        Ok(Self {
-            heap,
-            wa,
-            wb,
-            len,
-            produced: Vec::with_capacity(32),
-        })
-    }
-}
-
-impl Drop for BytesPairFixture {
-    #[expect(
-        unsafe_code,
-        reason = "benchmark fixture releases own raw Bytes Words on Drop"
-    )]
-    fn drop(&mut self) {
-        // SAFETY: Every Word belongs to `self.heap` and is released once on Drop.
-        unsafe {
-            for w in self.produced.drain(..) {
-                assert_eq!(self.heap.dec_rc(w), Ok(()));
-            }
-            for w in [self.wa, self.wb] {
-                if !w.is_unit() {
-                    assert_eq!(self.heap.dec_rc(w), Ok(()));
-                }
-            }
-        }
-        assert_eq!(self.heap.live_objects(), 0);
-    }
-}
-
-struct RecordFixture {
-    heap: RtHeap,
-    rec: Word,
-    ops: usize,
-}
-
-impl RecordFixture {
-    #[expect(
-        unsafe_code,
-        reason = "benchmark fixture builds unique Record Word on own RtHeap"
-    )]
-    fn new(ops: usize) -> Result<Self, RtError> {
-        let mut heap = RtHeap::new();
-        let fields: Vec<(u32, Word)> = (0..16u32)
-            .map(|k| (k * 3, Word::int(i64::from(k))))
-            .collect();
-        // SAFETY: All Words belong exclusively to `heap` and `tmp` is released immediately.
-        let rec = unsafe {
-            let tmp = heap.alloc_tuple(&[])?;
-            heap.dec_rc(tmp)?;
-            heap.alloc_record(&fields)?
-        };
-        Ok(Self { heap, rec, ops })
-    }
-}
-
-impl Drop for RecordFixture {
-    #[expect(
-        unsafe_code,
-        reason = "benchmark fixture releases own raw Record Word on Drop"
-    )]
-    fn drop(&mut self) {
-        // SAFETY: `self.rec` belongs to `self.heap` and is released once on Drop.
-        unsafe {
-            if !self.rec.is_unit() {
-                assert_eq!(self.heap.dec_rc(self.rec), Ok(()));
-            }
-        }
-        assert_eq!(self.heap.live_objects(), 0);
-    }
-}
-
-struct SharedChainFixture {
-    heap: RtHeap,
-    dag_a: Word,
-    dag_b: Word,
-    rep_a: Word,
-    rep_b: Word,
-}
-
-impl SharedChainFixture {
-    #[expect(
-        unsafe_code,
-        reason = "benchmark fixture builds two independently allocated equal DAGs on own RtHeap"
-    )]
-    fn build_binary_dag(heap: &mut RtHeap, depth: usize) -> Result<Word, RtError> {
-        // SAFETY: All tuples belong exclusively to `heap`; previous handles are decremented once retained.
-        unsafe {
-            let mut cur = heap.alloc_tuple(&[Word::int(17), Word::int(42)])?;
-            for _ in 1..depth {
-                let next = heap.alloc_tuple(&[cur, cur])?;
-                heap.dec_rc(cur)?;
-                cur = next;
-            }
-            Ok(cur)
-        }
-    }
-
-    #[expect(
-        unsafe_code,
-        reason = "benchmark fixture builds two independently allocated equal DAGs on own RtHeap"
-    )]
-    fn new(n: usize) -> Result<Self, RtError> {
-        let mut heap = RtHeap::new();
-        // SAFETY: All tuples and arrays are allocated and released exclusively within `heap`.
-        unsafe {
-            let dag_a = Self::build_binary_dag(&mut heap, n)?;
-            let dag_b = Self::build_binary_dag(&mut heap, n)?;
-            assert_ne!(
-                dag_a, dag_b,
-                "independent equal binary DAG roots must have distinct addresses"
-            );
-
-            let row: Vec<Word> = (0..n as i64).map(Word::int).collect();
-            let x_a = heap.alloc_array(&row)?;
-            let x_b = heap.alloc_array(&row)?;
-            assert_ne!(
-                x_a, x_b,
-                "independent repeated payload arrays must have distinct addresses"
-            );
-            let rep_a = heap.alloc_array(&vec![x_a; n])?;
-            let rep_b = heap.alloc_array(&vec![x_b; n])?;
-            heap.dec_rc(x_a)?;
-            heap.dec_rc(x_b)?;
-            Ok(Self {
-                heap,
-                dag_a,
-                dag_b,
-                rep_a,
-                rep_b,
-            })
-        }
-    }
-}
-
-impl Drop for SharedChainFixture {
-    #[expect(
-        unsafe_code,
-        reason = "benchmark fixture releases own raw DAG Words on Drop"
-    )]
-    fn drop(&mut self) {
-        // SAFETY: All four root Words belong to `self.heap` and are released once on Drop.
-        unsafe {
-            for w in [self.dag_a, self.dag_b, self.rep_a, self.rep_b] {
-                assert_eq!(self.heap.dec_rc(w), Ok(()));
-            }
-        }
-        assert_eq!(self.heap.live_objects(), 0);
-    }
-}
+#[path = "scaling_slice05/fixtures.rs"]
+mod fixtures;
+use fixtures::{BytesPairFixture, RecordFixture, RopeFixture, SharedChainFixture, build_sum_tree};
 
 #[test]
 #[expect(unsafe_code, reason = "test exercises unsafe raw-Word RtHeap/JIT APIs")]
@@ -607,5 +373,41 @@ fn slice05_scaling_suite() -> Result<(), Box<dyn Error>> {
             PREFERRED_RATIO,
         );
     }
+    Ok(())
+}
+
+#[test]
+fn scaling_negative_controls_prove_harness_can_fail() -> Result<(), Box<dyn std::error::Error>> {
+    use zed_benchkit::{BenchError, BytesExpectation, black_box, check_scaling};
+    let neg_quad = check_scaling(
+        "neg_ctrl_quadratic",
+        64,
+        2,
+        |n| n,
+        |&n| {
+            let mut acc = 0_u64;
+            for i in 0..n as u64 {
+                for j in 0..n as u64 {
+                    acc = acc.wrapping_add(black_box(i ^ j));
+                }
+            }
+            black_box(acc)
+        },
+    );
+    assert!(matches!(
+        neg_quad,
+        Err(BenchError::WorkLimitExceeded { .. })
+    ));
+    let neg_alloc = check_scaling(
+        "neg_ctrl_alloc",
+        64,
+        2,
+        |n| n,
+        |&n| black_box((0..n as u64).collect::<Vec<_>>().len()),
+    )?;
+    assert!(matches!(
+        neg_alloc.assert_bytes(BytesExpectation::ExpectZero),
+        Err(BenchError::UnexpectedAllocation { .. })
+    ));
     Ok(())
 }
