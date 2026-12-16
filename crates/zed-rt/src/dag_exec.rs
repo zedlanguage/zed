@@ -6,6 +6,7 @@
 
 pub mod par_fork;
 pub mod schedule;
+mod schedule_par;
 
 use std::fmt;
 

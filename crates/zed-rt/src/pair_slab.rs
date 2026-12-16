@@ -413,7 +413,15 @@ impl RtHeap {
         self.ensure_heap_id();
         let size_u64 = TUPLE2_SLOT_BYTES as u64;
         let cur_live = self.budget_check_with_retire_relief(TUPLE2_SLOT_BYTES)?;
-        let ptr = self.ensure_pair_slab().pop_tuple2()?;
+        let ptr = match self.ensure_pair_slab().pop_tuple2() {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(sb) = &self.shared_budget {
+                    sb.credit(size_u64);
+                }
+                return Err(err);
+            }
+        };
         let hdr = RcHeader {
             refcount: AtomicU64::new(1),
             tag: ObjTag::Tuple,

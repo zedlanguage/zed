@@ -229,9 +229,9 @@ heap_inc_rc(heap: RtHeap, w: Word) -> RtHeap | RtError = if word_is_scalar(w) { 
           heap_inc_rc_atomic_ptr(heap, addr)
         } else if rc_count_of(raw) == 0 {
           rt_err_ref_count("incremented object with zero refcount")
-        } else if raw >= rc_count_mask() { rt_err_ref_count("reference count overflowed u64::MAX") } else {
-          heap_slot_set(heap, addr, slot with { hdr = slot.hdr with { refcount = raw + 1 } })
-        }
+        } else if raw >= rc_count_mask() - 1 {
+          rt_err_ref_count("reference count overflowed u64::MAX")
+        } else { heap_slot_set(heap, addr, slot with { hdr = slot.hdr with { refcount = raw + 1 } }) }
       },
     },
   }

@@ -34,7 +34,7 @@ impl ConcurrentMemoArena {
         }
         let cap = self
             .base_cap
-            .checked_shl(u32::try_from(lvl).unwrap_or(u32::MAX))
+            .checked_mul(1usize << lvl)
             .ok_or(MemoError::CapacityOverflow)?;
         let level_bytes = cap
             .checked_mul(AtomicSlot::byte_size())

@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 use super::test_clock_rt::TestClockRt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::{CancelGroup, CancelToken};
 use crate::heap::RtHeap;
 use crate::heartbeat::{HeartbeatScheduler, WorkerCtx};
@@ -203,6 +205,8 @@ fn race_parallel_dyn<T: Send, E: Send>(
     if group.is_cancelled() {
         return RaceOutcome::Cancelled;
     }
+    let n = group.lane_count();
+    let earliest_zero = AtomicUsize::new(n);
     let raw = group.run_parallel(sched, |idx, tok, wctx| {
         let res = branch_fn(idx, tok, wctx);
         if matches!(
@@ -212,7 +216,11 @@ fn race_parallel_dyn<T: Send, E: Send>(
                 ..
             }
         ) {
-            let _ = group.claim_winner(idx);
+            let prev = earliest_zero.fetch_min(idx, Ordering::AcqRel);
+            let limit = prev.min(n);
+            for j in (idx + 1).min(limit)..limit {
+                let _ = group.cancel_lane(j);
+            }
         }
         res
     });

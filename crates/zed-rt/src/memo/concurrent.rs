@@ -74,7 +74,10 @@ impl ConcurrentMemoArena {
         limits: MemoLimits,
         policy: ArenaPolicy,
     ) -> Self {
-        let base_cap = initial_cap.max(BASE_LEVEL_CAP).next_power_of_two();
+        let base_cap = initial_cap
+            .max(BASE_LEVEL_CAP)
+            .checked_next_power_of_two()
+            .unwrap_or(1usize << (usize::BITS - 1));
         Self {
             levels: std::array::from_fn(|_| OnceLock::new()),
             init_lock: Mutex::new(()),

@@ -228,11 +228,16 @@ impl RtHeap {
     ) -> Result<ExitReclaimReport, ExitReclaimError> {
         let mut rq = std::mem::take(&mut self.retire);
         let saved_quantum = std::mem::replace(&mut self.retire_quantum, 0);
-        // SAFETY: Caller upholds the `exit_reclaim_raw` raw-Word ownership contract for `pure_roots`.
-        let res = unsafe { exit_reclaim_raw(self, &mut rq, resources, ctx, pure_roots, policy) };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Caller upholds the `exit_reclaim_raw` raw-Word ownership contract.
+            unsafe { exit_reclaim_raw(self, &mut rq, resources, ctx, pure_roots, policy) }
+        }));
         self.retire = rq;
         self.retire_quantum = saved_quantum;
-        res
+        match outcome {
+            Ok(res) => res,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     /// Safe linear-handle counterpart to [`Self::exit_reclaim_raw_roots`] operating on
@@ -246,9 +251,14 @@ impl RtHeap {
     ) -> Result<ExitReclaimReport, ExitReclaimError> {
         let mut rq = std::mem::take(&mut self.retire);
         let saved_quantum = std::mem::replace(&mut self.retire_quantum, 0);
-        let res = exit_reclaim_owned(self, &mut rq, resources, ctx, pure_roots, policy);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            exit_reclaim_owned(self, &mut rq, resources, ctx, pure_roots, policy)
+        }));
         self.retire = rq;
         self.retire_quantum = saved_quantum;
-        res
+        match outcome {
+            Ok(res) => res,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 }

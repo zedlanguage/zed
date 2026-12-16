@@ -45,17 +45,18 @@ fn niched_pair_atomic_cas_retry_saturation_and_immortal_edges() {
     unsafe {
         let rc_ref = &ptr.as_ref().refcount;
 
-        // Non-atomic boundary: `RC_COUNT_MASK - 1 -> RC_COUNT_MASK` succeeds, next overflows.
-        rc_ref.store(RC_COUNT_MASK - 1, Ordering::Relaxed);
+        // Non-atomic boundary: `RC_COUNT_MASK - 2 -> RC_COUNT_MASK - 1` succeeds, next overflows
+        // so atomic promotion (`| RC_ATOMIC_BIT`) can never collide with `RC_FRAME_IMMORTAL`.
+        rc_ref.store(RC_COUNT_MASK - 2, Ordering::Relaxed);
         assert_eq!(heap.inc_rc_niched_pair(raw), Ok(()));
-        assert_eq!(rc_ref.load(Ordering::Relaxed), RC_COUNT_MASK);
+        assert_eq!(rc_ref.load(Ordering::Relaxed), RC_COUNT_MASK - 1);
         assert_eq!(
             heap.inc_rc_niched_pair(raw),
             Err(RtError::RefCount {
                 reason: "niched pair refcount overflowed",
             })
         );
-        assert_eq!(rc_ref.load(Ordering::Relaxed), RC_COUNT_MASK);
+        assert_eq!(rc_ref.load(Ordering::Relaxed), RC_COUNT_MASK - 1);
 
         // `RC_FRAME_IMMORTAL` (`u64::MAX`) rejects `inc_rc_niched_pair` without wrapping.
         rc_ref.store(RC_FRAME_IMMORTAL, Ordering::Relaxed);

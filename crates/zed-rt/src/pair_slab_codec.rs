@@ -55,7 +55,15 @@ impl RtHeap {
                     if niched_raw_is_sentinel(cur) {
                         vals.push(decode_niched_sentinel(cur, sentinel_atom_id));
                     } else {
-                        let l = self.niched_pair_get(cur, 0)?;
+                        let l = match self.niched_pair_get(cur, 0) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                for w in vals {
+                                    self.release_live(w);
+                                }
+                                return Err(err);
+                            }
+                        };
                         let r = self.niched_pair_get(cur, 1)?;
                         stack.push(Step::Build);
                         stack.push(Step::Visit(r));
@@ -79,7 +87,8 @@ impl RtHeap {
                 }
             }
         }
-        Ok(vals.pop().unwrap_or_else(|| Word::atom(sentinel_atom_id)))
+        let fallback = Word::atom(sentinel_atom_id);
+        Ok(vals.pop().unwrap_or(fallback))
     }
 
     /// Converts a canonical [`Word`] tree (`Word::atom(...)` or 2-element `ObjTag::Tuple`)
@@ -104,7 +113,15 @@ impl RtHeap {
                     if let Some(aid) = cur.as_atom() {
                         vals.push(encode_niched_atom(aid, sentinel_atom_id));
                     } else {
-                        let items = self.tuple_items_inner(cur)?;
+                        let items = match self.tuple_items_inner(cur) {
+                            Ok(it) => it,
+                            Err(err) => {
+                                for v in vals {
+                                    let _ = self.dec_rc_niched_pair(v);
+                                }
+                                return Err(err);
+                            }
+                        };
                         let len = items.len();
                         if len != 2 {
                             for v in vals {

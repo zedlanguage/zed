@@ -485,6 +485,9 @@ fn finalize_dag_outputs(
             materialize_outputs_atomic(&mut parent.heap, vals, out_slice)
         }
         Err(DagExecFailure::Chunk(err_cw)) => {
+            for slot in chunk_slots {
+                *lock_unpoison(slot) = None;
+            }
             out_slice.fill(Word::unit());
             materialize_word(&mut parent.heap, err_cw)
         }

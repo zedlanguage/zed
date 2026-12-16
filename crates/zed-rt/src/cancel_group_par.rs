@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::SerialScheduler;
@@ -181,9 +181,11 @@ where
     if group.lane_count() == 0 {
         return ParBoolOutcome::Bool(op.identity());
     }
+    let n = group.lane_count();
+    let earliest_term = AtomicUsize::new(n);
     let raw = group.run_parallel(sched, |idx, tok, ctx| {
         let res = lane_fn(idx, tok, ctx);
-        maybe_claim_winner(op, full_scan, group, idx, &res);
+        maybe_claim_or_cancel_tail(op, full_scan, group, &earliest_term, idx, &res);
         res
     });
     reduce_par_bool_results(op, full_scan, group, raw)
@@ -223,29 +225,43 @@ where
         return ParBoolOutcome::Bool(op.identity());
     }
     let group = CancelGroup::new(lane_count);
+    let earliest_term = AtomicUsize::new(lane_count);
     let raw = group.run_serial(sched, |idx, tok| {
         let res = lane_fn(idx, tok);
-        maybe_claim_winner(op, full_scan, &group, idx, &res);
+        maybe_claim_or_cancel_tail(op, full_scan, &group, &earliest_term, idx, &res);
         res
     });
     reduce_par_bool_results(op, full_scan, &group, raw)
 }
 
-fn maybe_claim_winner<E>(
+fn maybe_claim_or_cancel_tail<E>(
     op: RtParBoolOp,
     full_scan: bool,
     group: &CancelGroup,
+    earliest_err: &AtomicUsize,
     idx: usize,
     res: &ParBoolLaneResult<E>,
 ) {
-    if !full_scan
-        && match res {
-            ParBoolLaneResult::Bool(b) => *b == op.absorbing(),
-            ParBoolLaneResult::Failure(_) => true,
-            ParBoolLaneResult::Cancelled => false,
+    if full_scan {
+        return;
+    }
+    match res {
+        ParBoolLaneResult::Bool(b) if *b == op.absorbing() => {
+            // Absorbing boolean short-circuit cancels all sibling lanes immediately.
+            let _ = group.claim_winner(idx);
         }
-    {
-        let _ = group.claim_winner(idx);
+        ParBoolLaneResult::Failure(_) => {
+            // Failure only cancels higher-index lanes so earlier lanes can still report
+            // deterministic leftmost errors (matching serial left-to-right order).
+            let prev = earliest_err.fetch_min(idx, Ordering::AcqRel);
+            if idx < prev {
+                let stop = prev.min(group.lane_count());
+                for j in (idx + 1)..stop {
+                    group.cancel_lane(j);
+                }
+            }
+        }
+        ParBoolLaneResult::Bool(_) | ParBoolLaneResult::Cancelled => {}
     }
 }
 
@@ -253,18 +269,8 @@ fn reduce_par_bool_results<E>(
     op: RtParBoolOp,
     full_scan: bool,
     group: &CancelGroup,
-    mut raw: Vec<Option<ParBoolLaneResult<E>>>,
+    raw: Vec<Option<ParBoolLaneResult<E>>>,
 ) -> ParBoolOutcome<E> {
-    if !full_scan
-        && let Some(win_idx) = group.winner()
-        && let Some(Some(win_res)) = raw.get_mut(win_idx).map(Option::take)
-    {
-        return match win_res {
-            ParBoolLaneResult::Bool(b) => ParBoolOutcome::Bool(b),
-            ParBoolLaneResult::Failure(e) => ParBoolOutcome::Failure(e),
-            ParBoolLaneResult::Cancelled => ParBoolOutcome::Cancelled,
-        };
-    }
     let mut acc = op.identity();
     let mut first_err: Option<E> = None;
     let mut saw_cancelled = false;
@@ -272,12 +278,18 @@ fn reduce_par_bool_results<E>(
     for slot in raw {
         match slot {
             Some(ParBoolLaneResult::Bool(b)) => {
+                if !full_scan && b == op.absorbing() {
+                    return ParBoolOutcome::Bool(b);
+                }
                 acc = match op {
                     RtParBoolOp::And => acc && b,
                     RtParBoolOp::Or => acc || b,
                 };
             }
             Some(ParBoolLaneResult::Failure(e)) => {
+                if !full_scan {
+                    return ParBoolOutcome::Failure(e);
+                }
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -290,11 +302,11 @@ fn reduce_par_bool_results<E>(
             }
         }
     }
-    if let Some(e) = first_err {
-        ParBoolOutcome::Failure(e)
-    } else if (saw_cancelled || saw_none) && group.is_cancelled() {
-        ParBoolOutcome::Cancelled
-    } else {
-        ParBoolOutcome::Bool(acc)
+    if let Some(err) = first_err {
+        return ParBoolOutcome::Failure(err);
     }
+    if saw_cancelled || (saw_none && (group.is_cancelled() || group.winner().is_none())) {
+        return ParBoolOutcome::Cancelled;
+    }
+    ParBoolOutcome::Bool(acc)
 }

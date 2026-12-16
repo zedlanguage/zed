@@ -3,13 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-
-use crate::cancel_group::{CancelToken, TaskPriority, lock_unpoison};
-use crate::heartbeat::HeartbeatScheduler;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::DagExecError;
+pub use super::schedule_par::execute_dag_parallel;
 
 /// Outcome of executing a single DAG chunk.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,15 +31,15 @@ pub enum DagExecFailure<E> {
 /// Pre-compiled CSR partial-order execution plan for a `NodeKind::DagSchedule`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DagExecPlan {
-    chunk_count: usize,
-    heft_ranks: Vec<u64>,
+    pub(super) chunk_count: usize,
+    pub(super) heft_ranks: Vec<u64>,
     succ_offsets: Vec<usize>,
     succ_flat: Vec<usize>,
     pred_offsets: Vec<usize>,
     pred_flat: Vec<usize>,
-    init_in_degree: Vec<u32>,
-    init_consumers: Vec<u32>,
-    initial_ready: Vec<usize>,
+    pub(super) init_in_degree: Vec<u32>,
+    pub(super) init_consumers: Vec<u32>,
+    pub(super) initial_ready: Vec<usize>,
     output_chunks: Vec<usize>,
 }
 
@@ -256,146 +253,6 @@ pub fn execute_dag_serial<E>(
     execute_dag_serial_with_scratch(plan, &mut scratch, run_chunk, on_reclaim)
 }
 
-struct ParDagShared<'a, E> {
-    plan: &'a DagExecPlan,
-    remaining_preds: Vec<AtomicU32>,
-    remaining_consumers: Vec<AtomicU32>,
-    ready_q: Mutex<Vec<usize>>,
-    completed: AtomicUsize,
-    failed: AtomicBool,
-    cancelled: AtomicBool,
-    first_err: Mutex<Option<(usize, E)>>,
-    tok: CancelToken,
-}
-
-impl<'a, E> ParDagShared<'a, E> {
-    fn new(plan: &'a DagExecPlan, parent_tok: Option<&CancelToken>) -> Self {
-        let mut init_heap = Vec::with_capacity(plan.chunk_count);
-        for &r in &plan.initial_ready {
-            heap_push(&mut init_heap, r, &plan.heft_ranks);
-        }
-        Self {
-            plan,
-            remaining_preds: plan
-                .init_in_degree
-                .iter()
-                .map(|&d| AtomicU32::new(d))
-                .collect(),
-            remaining_consumers: plan
-                .init_consumers
-                .iter()
-                .map(|&c| AtomicU32::new(c))
-                .collect(),
-            ready_q: Mutex::new(init_heap),
-            completed: AtomicUsize::new(0),
-            failed: AtomicBool::new(false),
-            cancelled: AtomicBool::new(false),
-            first_err: Mutex::new(None),
-            tok: parent_tok.map_or_else(CancelToken::new, CancelToken::child),
-        }
-    }
-
-    fn on_chunk_ok(&self, u: usize, on_reclaim: &(impl Fn(usize) + Sync)) {
-        for &p in self.plan.predecessors(u) {
-            if self.remaining_consumers[p].fetch_sub(1, Ordering::AcqRel) == 1 {
-                on_reclaim(p);
-            }
-        }
-        if self.plan.init_consumers[u] == 0 {
-            on_reclaim(u);
-        }
-        let mut newly_ready = Vec::new();
-        for &v in self.plan.successors(u) {
-            if self.remaining_preds[v].fetch_sub(1, Ordering::AcqRel) == 1 {
-                newly_ready.push(v);
-            }
-        }
-        if !newly_ready.is_empty() {
-            let mut q = lock_unpoison(&self.ready_q);
-            for v in newly_ready {
-                heap_push(&mut q, v, &self.plan.heft_ranks);
-            }
-        }
-        self.completed.fetch_add(1, Ordering::Release);
-    }
-
-    fn on_chunk_err(&self, u: usize, err: E) {
-        self.failed.store(true, Ordering::Release);
-        self.tok.cancel();
-        let mut slot = lock_unpoison(&self.first_err);
-        if slot.as_ref().is_none_or(|(prev_u, _)| u < *prev_u) {
-            *slot = Some((u, err));
-        }
-        self.completed.fetch_add(1, Ordering::Release);
-    }
-
-    fn on_chunk_cancelled(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.failed.store(true, Ordering::Release);
-        self.tok.cancel();
-        self.completed.fetch_add(1, Ordering::Release);
-    }
-}
-
-/// Parallel readiness-counter partial-order DAG executor over [`HeartbeatScheduler`].
-pub fn execute_dag_parallel<E, F, R>(
-    plan: &DagExecPlan,
-    sched: &HeartbeatScheduler,
-    parent_tok: Option<&CancelToken>,
-    run_chunk: F,
-    on_reclaim: R,
-) -> Result<(), DagExecFailure<E>>
-where
-    E: Send,
-    F: Fn(usize, &CancelToken) -> DagChunkOutcome<E> + Sync,
-    R: Fn(usize) + Sync,
-{
-    let n = plan.chunk_count;
-    let shared = ParDagShared::new(plan, parent_tok);
-    let workers = sched.worker_count().min(n).max(1);
-
-    sched.scope(|ctx| {
-        ctx.run_driver_swarm(workers, TaskPriority::Mandatory, &|_wctx| loop {
-            if shared.tok.is_cancelled() || shared.failed.load(Ordering::Acquire) {
-                break;
-            }
-            let next = {
-                let mut q = lock_unpoison(&shared.ready_q);
-                heap_pop(&mut q, &plan.heft_ranks)
-            };
-            let Some(u) = next else {
-                if shared.completed.load(Ordering::Acquire) >= n {
-                    break;
-                }
-                std::thread::yield_now();
-                continue;
-            };
-            match run_chunk(u, &shared.tok) {
-                DagChunkOutcome::Ok => shared.on_chunk_ok(u, &on_reclaim),
-                DagChunkOutcome::Err(e) => {
-                    shared.on_chunk_err(u, e);
-                    break;
-                }
-                DagChunkOutcome::Cancelled => {
-                    shared.on_chunk_cancelled();
-                    break;
-                }
-            }
-        });
-    });
-
-    if let Some((_, err)) = lock_unpoison(&shared.first_err).take() {
-        Err(DagExecFailure::Chunk(err))
-    } else if shared.cancelled.load(Ordering::Acquire)
-        || shared.tok.is_cancelled()
-        || shared.completed.load(Ordering::Acquire) < n
-    {
-        Err(DagExecFailure::Cancelled)
-    } else {
-        Ok(())
-    }
-}
-
 fn build_csr(
     n: usize,
     counts: &[usize],
@@ -451,7 +308,7 @@ fn verify_acyclic(
 /// Binary max-heap push ordered by `(heft_ranks[u] DESC, u ASC)` — zero allocations
 /// when `heap` has sufficient capacity.
 #[inline]
-fn heap_push(heap: &mut Vec<usize>, item: usize, ranks: &[u64]) {
+pub(super) fn heap_push(heap: &mut Vec<usize>, item: usize, ranks: &[u64]) {
     let mut idx = heap.len();
     heap.push(item);
     while idx > 0 {
@@ -466,7 +323,7 @@ fn heap_push(heap: &mut Vec<usize>, item: usize, ranks: &[u64]) {
 }
 
 #[inline]
-fn heap_pop(heap: &mut Vec<usize>, ranks: &[u64]) -> Option<usize> {
+pub(super) fn heap_pop(heap: &mut Vec<usize>, ranks: &[u64]) -> Option<usize> {
     if heap.is_empty() {
         return None;
     }

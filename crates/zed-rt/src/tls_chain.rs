@@ -16,6 +16,7 @@ mod ext;
 pub mod hostname;
 mod parse;
 pub mod sig;
+mod sig_mont;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;

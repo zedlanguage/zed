@@ -340,7 +340,7 @@ impl RtHeap {
         let hdr = unsafe { ptr.as_ref() };
         let rc = hdr.refcount.load(Ordering::Relaxed);
         check_rc_live(rc, "incremented object with zero refcount")?;
-        if rc >= RC_COUNT_MASK {
+        if rc >= RC_COUNT_MASK - 1 {
             return Err(RtError::RefCount {
                 reason: "reference count overflowed u64::MAX",
             });

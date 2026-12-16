@@ -5,7 +5,9 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::heap::{RtError, RtHeap};
-use crate::heap_atomic::{RC_COUNT_MASK, check_rc_live, rc_count_of, rc_is_atomic};
+use crate::heap_atomic::{
+    RC_COUNT_MASK, RC_FRAME_IMMORTAL, check_rc_live, rc_count_of, rc_is_atomic,
+};
 use crate::pair_slab::{
     NICHED_PAIR_NODE_BYTES, NichedPairNode, niched_ptr_of, niched_raw_from_ptr,
     niched_raw_is_sentinel, pop_niched_free, push_niched_free,
@@ -30,7 +32,15 @@ impl RtHeap {
         } else {
             self.alloc_niched_budget_slow()?
         };
-        let ptr = self.ensure_pair_slab().pop_niched()?;
+        let ptr = match self.ensure_pair_slab().pop_niched() {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(sb) = &self.shared_budget {
+                    sb.credit(size_u64);
+                }
+                return Err(err);
+            }
+        };
         #[expect(
             unsafe_code,
             reason = "initializing freshly popped 24-byte NichedPairNode"
@@ -77,7 +87,10 @@ impl RtHeap {
             }
         }
         let fresh = self.alloc_niched_pair(left, right)?;
-        self.dec_rc_niched_pair(old)?;
+        if let Err(err) = self.dec_rc_niched_pair(old) {
+            let _ = self.dec_rc_niched_pair(fresh);
+            return Err(err);
+        }
         Ok(fresh)
     }
 
@@ -113,7 +126,7 @@ impl RtHeap {
                 }
             }
         }
-        if rc >= RC_COUNT_MASK {
+        if rc >= RC_COUNT_MASK - 1 {
             return Err(RtError::RefCount {
                 reason: "niched pair refcount overflowed",
             });
@@ -259,6 +272,9 @@ fn dec_niched_to_dead_fast(ptr: NonNull<NichedPairNode>) -> Result<bool, RtError
     // SAFETY: `ptr` is a live `NichedPairNode`.
     let node = unsafe { ptr.as_ref() };
     let rc = node.refcount.load(Ordering::Relaxed);
+    if rc == RC_FRAME_IMMORTAL {
+        return Ok(false);
+    }
     if rc == 1 {
         return Ok(true);
     }

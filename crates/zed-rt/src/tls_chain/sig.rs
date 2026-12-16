@@ -5,11 +5,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::cmp::Ordering;
-
 use crate::codec_archive::sha256;
 use crate::tls_chain::TlsChainError;
 use crate::tls_chain::der::{der_int_unsigned, der_seq, der_tag, read_der_elem};
+pub(crate) use crate::tls_chain::sig_mont::pow_mod_be;
+use crate::tls_chain::sig_mont::{pow_mod_be_ct, strip_leading_zeros};
 
 /// OID `1.2.840.113549.1.1.1` (`rsaEncryption`).
 pub(crate) const OID_RSA_ENCRYPTION: &[u8] = &[42, 134, 72, 134, 247, 13, 1, 1, 1];
@@ -177,156 +177,6 @@ pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn strip_leading_zeros(bytes: &[u8]) -> &[u8] {
-    match bytes.iter().position(|&b| b != 0) {
-        Some(idx) => &bytes[idx..],
-        None => &[],
-    }
-}
-
-fn bytes_be_to_limbs(be: &[u8], min_limbs: usize) -> Vec<u64> {
-    let trimmed = strip_leading_zeros(be);
-    let needed = trimmed.len().div_ceil(8).max(min_limbs).max(1);
-    let mut limbs = vec![0u64; needed];
-    for (i, &b) in trimmed.iter().rev().enumerate() {
-        limbs[i / 8] |= u64::from(b) << ((i % 8) * 8);
-    }
-    limbs
-}
-
-fn limbs_to_bytes_be(limbs: &[u64], width: usize) -> Vec<u8> {
-    let mut out = vec![0u8; width];
-    for i in 0..width {
-        let byte = limbs
-            .get(i / 8)
-            .map_or(0, |&w| ((w >> ((i % 8) * 8)) & 0xff) as u8);
-        out[width - 1 - i] = byte;
-    }
-    out
-}
-
-fn cmp_limbs(a: &[u64], b: &[u64]) -> Ordering {
-    let len = a.len().max(b.len());
-    for i in (0..len).rev() {
-        let av = a.get(i).copied().unwrap_or(0);
-        let bv = b.get(i).copied().unwrap_or(0);
-        let ord = av.cmp(&bv);
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    Ordering::Equal
-}
-
-fn sub_limbs_in_place(a: &mut [u64], b: &[u64]) {
-    let mut borrow = 0u64;
-    for (ai, &bi) in a.iter_mut().zip(b.iter()) {
-        let (d1, b1) = ai.overflowing_sub(bi);
-        let (d2, b2) = d1.overflowing_sub(borrow);
-        *ai = d2;
-        borrow = u64::from(b1) + u64::from(b2);
-    }
-}
-
-fn mont_n0_inv(m0: u64) -> u64 {
-    let mut inv = 1u64;
-    for _ in 0..6 {
-        inv = inv.wrapping_mul(2u64.wrapping_sub(m0.wrapping_mul(inv)));
-    }
-    inv.wrapping_neg()
-}
-
-fn mont_r2(m: &[u64]) -> Vec<u64> {
-    let n = m.len();
-    let mut cur = vec![0u64; n];
-    cur[0] = 1;
-    for _ in 0..(n * 128) {
-        let mut carry = 0u64;
-        for slot in &mut cur {
-            let next = *slot >> 63;
-            *slot = (*slot << 1) | carry;
-            carry = next;
-        }
-        if carry != 0 || cmp_limbs(&cur, m) != Ordering::Less {
-            sub_limbs_in_place(&mut cur, m);
-        }
-    }
-    cur
-}
-
-fn mont_mul(a: &[u64], b: &[u64], m: &[u64], n0_inv: u64) -> Vec<u64> {
-    let n = m.len();
-    let mut t = vec![0u64; n + 2];
-    for &ai in a.iter().take(n) {
-        let mut carry = 0u128;
-        for (tj, &bj) in t[..n].iter_mut().zip(b.iter()) {
-            let prod = u128::from(*tj) + u128::from(ai) * u128::from(bj) + carry;
-            *tj = prod as u64;
-            carry = prod >> 64;
-        }
-        let sum = u128::from(t[n]) + carry;
-        t[n] = sum as u64;
-        t[n + 1] = (sum >> 64) as u64;
-
-        let u = t[0].wrapping_mul(n0_inv);
-        let first = u128::from(t[0]) + u128::from(u) * u128::from(m[0]);
-        let mut red_carry = first >> 64;
-        for j in 1..n {
-            let prod = u128::from(t[j]) + u128::from(u) * u128::from(m[j]) + red_carry;
-            t[j - 1] = prod as u64;
-            red_carry = prod >> 64;
-        }
-        let sum_n = u128::from(t[n]) + red_carry;
-        t[n - 1] = sum_n as u64;
-        t[n] = t[n + 1].wrapping_add((sum_n >> 64) as u64);
-        t[n + 1] = 0;
-    }
-    if t[n] != 0 || cmp_limbs(&t[..n], m) != Ordering::Less {
-        sub_limbs_in_place(&mut t[..n], m);
-    }
-    t.truncate(n);
-    t
-}
-
-/// Computes `base^exp mod modulus` in big-endian bytes of exact length `modulus_be.len()`.
-/// Returns `None` if `base >= modulus` or `modulus` is even.
-pub(crate) fn pow_mod_be(base_be: &[u8], exp_be: &[u8], modulus_be: &[u8]) -> Option<Vec<u8>> {
-    let m = bytes_be_to_limbs(modulus_be, 0);
-    if m.is_empty() || (m[0] & 1) == 0 {
-        return None;
-    }
-    let n = m.len();
-    let base = bytes_be_to_limbs(base_be, n);
-    if cmp_limbs(&base, &m) != Ordering::Less {
-        return None;
-    }
-    let exp = bytes_be_to_limbs(exp_be, 1);
-    let n0_inv = mont_n0_inv(m[0]);
-    let r2 = mont_r2(&m);
-    let mut one = vec![0u64; n];
-    one[0] = 1;
-    let mut acc = mont_mul(&one, &r2, &m, n0_inv);
-    let cur = mont_mul(&base, &r2, &m, n0_inv);
-    let mut started = false;
-    for &w in exp.iter().rev() {
-        for bit in (0..64).rev() {
-            let set = ((w >> bit) & 1) != 0;
-            if !started {
-                if !set {
-                    continue;
-                }
-                started = true;
-            }
-            acc = mont_mul(&acc, &acc, &m, n0_inv);
-            if set {
-                acc = mont_mul(&acc, &cur, &m, n0_inv);
-            }
-        }
-    }
-    let out = mont_mul(&acc, &one, &m, n0_inv);
-    Some(limbs_to_bytes_be(&out, modulus_be.len()))
-}
-
 fn mgf1_sha256(seed: &[u8], len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
     let mut buf = Vec::with_capacity(seed.len() + 4);
@@ -406,7 +256,7 @@ pub fn rsa_pss_sha256_sign(
     em[0] &= 0x7f;
     em.extend_from_slice(&h);
     em.push(0xbc);
-    pow_mod_be(&em, &key.d_be, key.public.modulus_be()).ok_or(TlsChainError::InvalidSignature)
+    pow_mod_be_ct(&em, &key.d_be, key.public.modulus_be()).ok_or(TlsChainError::InvalidSignature)
 }
 
 /// Verifies an RFC 8017 RSASSA-PKCS1-v1_5 SHA-256 signature.
@@ -430,7 +280,7 @@ pub fn rsa_pkcs1_sha256_sign(
 ) -> Result<Vec<u8>, TlsChainError> {
     let width = key.public.modulus_len();
     let em = pkcs1_sha256_em(message, width);
-    pow_mod_be(&em, &key.d_be, key.public.modulus_be()).ok_or(TlsChainError::InvalidSignature)
+    pow_mod_be_ct(&em, &key.d_be, key.public.modulus_be()).ok_or(TlsChainError::InvalidSignature)
 }
 
 fn pkcs1_sha256_em(message: &[u8], width: usize) -> Vec<u8> {

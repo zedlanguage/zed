@@ -252,18 +252,18 @@ pub(super) fn remaining_poll_ms(deadline_ns: u64) -> Option<c_int> {
 }
 
 fn poll_single_fd(fd: RawFd, events: c_short, deadline_ns: u64) -> io::Result<c_short> {
-    let Some(timeout_ms) = remaining_poll_ms(deadline_ns) else {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "IPC deadline expired",
-        ));
-    };
     let mut pfd = PollFd {
         fd,
         events,
         revents: 0,
     };
     let n = retry_on_eintr(|| {
+        let Some(timeout_ms) = remaining_poll_ms(deadline_ns) else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "IPC deadline expired",
+            ));
+        };
         #[expect(
             unsafe_code,
             reason = "polling single IPC pipe fd with monotonic deadline"

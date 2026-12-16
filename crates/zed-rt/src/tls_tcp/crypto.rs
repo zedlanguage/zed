@@ -16,6 +16,18 @@ pub fn wipe_bytes(buf: &mut [u8]) {
     std::hint::black_box(buf);
 }
 
+#[inline]
+fn wipe_u32s(buf: &mut [u32]) {
+    buf.fill(0);
+    std::hint::black_box(buf);
+}
+
+#[inline]
+fn wipe_u64s(buf: &mut [u64]) {
+    buf.fill(0);
+    std::hint::black_box(buf);
+}
+
 /// Computes RFC 2104 / RFC 4231 HMAC-SHA256.
 #[must_use]
 pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
@@ -37,6 +49,7 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     }
     outer[64..96].copy_from_slice(&inner_hash);
     let mac = sha256(&outer);
+    wipe_bytes(&mut inner);
     wipe_bytes(&mut block_key);
     wipe_bytes(&mut outer);
     mac
@@ -76,6 +89,7 @@ pub fn hkdf_expand(prk: &[u8; 32], info: &[u8], out: &mut [u8]) -> bool {
         written += take;
         ctr = ctr.wrapping_add(1);
     }
+    wipe_bytes(&mut inp);
     wipe_bytes(&mut prev);
     true
 }
@@ -138,7 +152,7 @@ fn read_u32_le(src: &[u8], off: usize) -> u32 {
 /// Generates one 64-byte RFC 8439 §2.3 ChaCha20 keystream block.
 #[must_use]
 pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
-    let init: [u32; 16] = [
+    let mut init: [u32; 16] = [
         0x6170_7865,
         0x3320_646e,
         0x7962_2d32,
@@ -172,6 +186,8 @@ pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64
         let w = s.wrapping_add(iv);
         out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
+    wipe_u32s(&mut st);
+    wipe_u32s(&mut init);
     out
 }
 
@@ -259,7 +275,7 @@ pub fn poly1305_mac(otk: &[u8; 32], msg: &[u8]) -> [u8; 16] {
     for idx in [4usize, 8, 12] {
         clamped[idx] &= 0xfc;
     }
-    let r = poly_limbs_16(&clamped);
+    let mut r = poly_limbs_16(&clamped);
     let mut h = [0u64; 5];
     for chunk in msg.chunks(16) {
         let mut blk = [0u8; 16];
@@ -312,6 +328,9 @@ pub fn poly1305_mac(otk: &[u8; 32], msg: &[u8]) -> [u8; 16] {
         tag[i * 4..i * 4 + 4].copy_from_slice(&(sum as u32).to_le_bytes());
         carry = sum >> 32;
     }
+    wipe_bytes(&mut clamped);
+    wipe_u64s(&mut r);
+    wipe_u64s(&mut h);
     tag
 }
 
