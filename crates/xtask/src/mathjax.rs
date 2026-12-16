@@ -11,6 +11,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::gfm_width::validate_markdown_zed_line_widths;
 use crate::mathjax_gfm::{
     check_gfm_backtick_inline, check_gfm_dollar_display, check_gfm_plain_inline, fence_marker,
     validate_markdown_tables,
@@ -477,6 +478,7 @@ pub(crate) fn check_repo_mathjax(root: &Path) -> Result<MathjaxSummary, String> 
             .to_string();
         let text = fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", rel))?;
         let (exprs, tables) = validate_markdown_mathjax_with_tables(&rel, &text)?;
+        validate_markdown_zed_line_widths(&rel, &text)?;
         expressions_checked += exprs;
         tables_checked += tables;
     }

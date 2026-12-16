@@ -5,7 +5,10 @@
 use crate::gfm_highlight::{
     convert_markdown_zed_blocks, format_zed_gfm_block, highlight_zed_gfm_inner, run_highlight_gfm,
 };
-use crate::mathjax::validate_markdown_mathjax;
+use crate::gfm_width::{
+    MAX_GFM_ZED_LINE_WIDTH, validate_markdown_zed_line_widths, visible_gfm_html_width,
+};
+use crate::mathjax::{check_repo_mathjax, validate_markdown_mathjax};
 
 #[test]
 fn highlights_keywords_types_atoms_annotations_comments_and_escapes() {
@@ -178,6 +181,135 @@ fn run_highlight_gfm_writes_checks_and_skips_prompt_and_skill_files() {
     let bad_utf8 = tmp.join("bad_utf8.md");
     std::fs::write(&bad_utf8, [0xffu8, 0xfe, 0xfd]).unwrap();
     assert!(run_highlight_gfm(&tmp, &[bad_utf8], true).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn gfm_width_92_col_passes_with_utf8_html_tags_and_entities_and_93_col_fails_closed() {
+    assert_eq!(MAX_GFM_ZED_LINE_WIDTH, 92);
+
+    // Exact 92-col `<pre><code>` line combining `<b>`/`<i>`, `&lt;`/`&gt;`/`&quot;`/`&amp;`,
+    // `&amp;lt;` (must count as 4 visible chars: `&lt;`), and multi-byte UTF-8 (`→`, `α`).
+    let html_92 = format!(
+        "<b>if</b> x &lt; y &amp;&amp; z &gt; &quot;α→&quot; &amp;lt; <i>// {}</i>",
+        "a".repeat(63)
+    );
+    assert_eq!(visible_gfm_html_width(&html_92), 92);
+
+    // Single-line and multi-line `<pre><code>` + raw ` ```zed ` + `~~~zed` + indented fence at 92 cols.
+    let raw_92 = format!("x = \"{}\";", "β".repeat(85));
+    assert_eq!(raw_92.chars().count(), 92);
+    let non_zed_120 = "x".repeat(120);
+    let md_ok = format!(
+        "# OK\n\n<pre><code>{html_92}</code></pre>\n\n         <pre><code>{html_92}\n{html_92}\n{html_92}</code></pre>\n\n         ```zed\n{raw_92}\n```\n\n         1. Indented:\n\n   ~~~zed,no-run\n   {raw_92}\n   ~~~\n\n         ```rust\n{non_zed_120}\n```\n"
+    );
+    assert_eq!(
+        validate_markdown_zed_line_widths("ok.md", &md_ok).unwrap(),
+        6
+    );
+
+    // Negative controls: 93-col line must fail closed with exact `file:line` and width.
+    let html_93 = format!("{html_92}x");
+    assert_eq!(visible_gfm_html_width(&html_93), 93);
+
+    let err_single = validate_markdown_zed_line_widths(
+        "single.md",
+        &format!("# H\n<pre><code>{html_93}</code></pre>\n"),
+    )
+    .unwrap_err();
+    assert!(
+        err_single.contains("single.md:2:") && err_single.contains("93 visible columns (max 92)")
+    );
+
+    let err_multi_open = validate_markdown_zed_line_widths(
+        "multi1.md",
+        &format!("# H\n<pre><code>{html_93}\nok</code></pre>\n"),
+    )
+    .unwrap_err();
+    assert!(err_multi_open.contains("multi1.md:2:") && err_multi_open.contains("93"));
+
+    let err_multi_mid = validate_markdown_zed_line_widths(
+        "multi2.md",
+        &format!("# H\n<pre><code>ok\n{html_93}\nok</code></pre>\n"),
+    )
+    .unwrap_err();
+    assert!(err_multi_mid.contains("multi2.md:3:") && err_multi_mid.contains("93"));
+
+    let err_multi_end = validate_markdown_zed_line_widths(
+        "multi3.md",
+        &format!("# H\n<pre><code>ok\n{html_93}</code></pre>\n"),
+    )
+    .unwrap_err();
+    assert!(err_multi_end.contains("multi3.md:3:") && err_multi_end.contains("93"));
+
+    let raw_93 = format!("{raw_92}!");
+    let err_fenced =
+        validate_markdown_zed_line_widths("fenced.md", &format!("# H\n```zed\n{raw_93}\n```\n"))
+            .unwrap_err();
+    assert!(
+        err_fenced.contains("fenced.md:3:") && err_fenced.contains("93 visible columns (max 92)")
+    );
+}
+
+#[test]
+fn highlight_gfm_check_and_check_mathjax_enforce_92_col_including_authoring_prompt() {
+    let tmp = std::env::temp_dir().join("zed_gfm_width_gate_unit_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("design")).unwrap();
+
+    let line_92 = "a".repeat(92);
+    let line_93 = "a".repeat(93);
+
+    // 92-col README `<pre><code>` and 92-col `design/ZED_AUTHORING_PROMPT.md` ```zed both pass.
+    std::fs::write(
+        tmp.join("README.md"),
+        format!("<pre><code>{line_92}</code></pre>\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("design/ZED_AUTHORING_PROMPT.md"),
+        format!("```zed\n{line_92}\n```\n"),
+    )
+    .unwrap();
+    assert!(run_highlight_gfm(&tmp, &[], true).is_ok());
+    assert!(check_repo_mathjax(&tmp).is_ok());
+
+    // 93-col raw ```zed inside `design/ZED_AUTHORING_PROMPT.md` must fail BOTH gates!
+    std::fs::write(
+        tmp.join("design/ZED_AUTHORING_PROMPT.md"),
+        format!("```zed\n{line_93}\n```\n"),
+    )
+    .unwrap();
+    let hl_err = run_highlight_gfm(&tmp, &[], true).unwrap_err();
+    assert!(hl_err.contains("design/ZED_AUTHORING_PROMPT.md:2:") && hl_err.contains("93"));
+    let mj_err = check_repo_mathjax(&tmp).unwrap_err();
+    assert!(mj_err.contains("design/ZED_AUTHORING_PROMPT.md:2:") && mj_err.contains("93"));
+
+    // 93-col `<pre><code>` inside `README.md` must fail BOTH gates!
+    std::fs::write(
+        tmp.join("design/ZED_AUTHORING_PROMPT.md"),
+        format!("```zed\n{line_92}\n```\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("README.md"),
+        format!("<pre><code><b>{line_93}</b></code></pre>\n"),
+    )
+    .unwrap();
+    let hl_err2 = run_highlight_gfm(&tmp, &[], true).unwrap_err();
+    assert!(hl_err2.contains("README.md:1:") && hl_err2.contains("93"));
+    let mj_err2 = check_repo_mathjax(&tmp).unwrap_err();
+    assert!(mj_err2.contains("README.md:1:") && mj_err2.contains("93"));
+
+    // Invalid UTF-8 in width-only file fails closed in `run_highlight_gfm(..., true)`.
+    std::fs::write(
+        tmp.join("README.md"),
+        format!("<pre><code>{line_92}</code></pre>\n"),
+    )
+    .unwrap();
+    std::fs::write(tmp.join("design/ZED_AUTHORING_PROMPT.md"), [0xffu8, 0xfe]).unwrap();
+    assert!(run_highlight_gfm(&tmp, &[], true).is_err());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -12,6 +12,7 @@ use zed_benchkit::{
 
 use crate::cov::meets_min_coverage;
 use crate::cov_json::parse_llvm_cov_export;
+use crate::gfm_width::validate_markdown_zed_line_widths;
 use crate::hygiene::find_forbidden_interior_mutability;
 use crate::hygiene_docs::is_banned_model_token;
 use crate::lean_gate::compute_lean_baseline;
@@ -85,6 +86,26 @@ fn gen_rust_src(n: usize) -> String {
     s
 }
 
+fn gen_gfm_zed_doc(n: usize) -> String {
+    let mut s = String::with_capacity(n * 140);
+    s.push_str("# Width Scaling\n\n<pre><code>");
+    for i in 0..n {
+        if i > 0 {
+            s.push('\n');
+        }
+        let _ = write!(
+            s,
+            "<b>if</b> x_{i} &lt; 10 &amp;&amp; y &gt; 0 {{ <b>int</b> }} <i>// ok</i>"
+        );
+    }
+    s.push_str("</code></pre>\n\n```zed\n");
+    for i in 0..n {
+        let _ = writeln!(s, "f_{i}(x: int) -> int = x + {i};");
+    }
+    s.push_str("```\n");
+    s
+}
+
 fn gen_cov_json(n: usize) -> String {
     let mut s = String::with_capacity(n * 128);
     s.push_str("{\"data\":[{\"files\":[");
@@ -134,6 +155,16 @@ fn xtask_pmu_scaling_linear_and_o1_scanners() {
     })
     .unwrap();
     assert_linear(&rep_js, BytesExpectation::MustAllocate);
+
+    let rep_width = check_scaling(
+        "xtask_gfm_width_linear_zero_alloc",
+        64,
+        512,
+        gen_gfm_zed_doc,
+        |md| black_box(validate_markdown_zed_line_widths("doc.md", black_box(md)).unwrap()),
+    )
+    .unwrap();
+    assert_linear(&rep_width, BytesExpectation::ExpectZero);
 
     let rep_o1 = check_scaling(
         "xtask_o1_predicates_zero_alloc",

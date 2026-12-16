@@ -16,6 +16,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::gfm_width::validate_markdown_zed_line_widths;
 use crate::mathjax_gfm::fence_marker;
 
 const ZED_KEYWORDS: &[&str] = &[
@@ -353,7 +354,11 @@ fn io_err(action: &str, path: &Path, err: std::io::Error) -> String {
     format!("failed {action} {}: {err}", path.display())
 }
 
-fn collect_md_targets(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_md_targets(
+    path: &Path,
+    out: &mut Vec<PathBuf>,
+    width_only: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) => return Err(io_err("reading metadata for", path, e)),
@@ -362,8 +367,12 @@ fn collect_md_targets(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String>
         return Ok(());
     }
     if meta.is_file() {
-        if path.extension().and_then(|e| e.to_str()) == Some("md") && !should_skip_path(path) {
-            out.push(path.to_path_buf());
+        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            if should_skip_path(path) {
+                width_only.push(path.to_path_buf());
+            } else {
+                out.push(path.to_path_buf());
+            }
         }
         return Ok(());
     }
@@ -384,7 +393,7 @@ fn collect_md_targets(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String>
         ) {
             continue;
         }
-        collect_md_targets(&entry, out)?;
+        collect_md_targets(&entry, out, width_only)?;
     }
     Ok(())
 }
@@ -395,12 +404,12 @@ pub(crate) fn run_highlight_gfm(
     targets: &[PathBuf],
     check_only: bool,
 ) -> Result<GfmHighlightSummary, String> {
-    let mut files = Vec::new();
+    let (mut files, mut width_only) = (Vec::new(), Vec::new());
     if targets.is_empty() {
         for rel in ["README.md", "docs", "design"] {
             let p = root.join(rel);
             if p.exists() {
-                collect_md_targets(&p, &mut files)?;
+                collect_md_targets(&p, &mut files, &mut width_only)?;
             }
         }
     } else {
@@ -410,11 +419,13 @@ pub(crate) fn run_highlight_gfm(
             } else {
                 root.join(t)
             };
-            collect_md_targets(&p, &mut files)?;
+            collect_md_targets(&p, &mut files, &mut width_only)?;
         }
     }
     files.sort();
     files.dedup();
+    width_only.sort();
+    width_only.dedup();
     let (mut changed, mut blocks) = (0usize, 0usize);
     let mut dirty = Vec::new();
     for file in &files {
@@ -422,6 +433,14 @@ pub(crate) fn run_highlight_gfm(
             Ok(s) => s,
             Err(e) => return Err(io_err("reading", file, e)),
         };
+        if check_only {
+            let rel = file
+                .strip_prefix(root)
+                .unwrap_or(file)
+                .display()
+                .to_string();
+            validate_markdown_zed_line_widths(&rel, &src)?;
+        }
         let (converted, count) = convert_markdown_zed_blocks(&src);
         if count > 0 && converted != src {
             changed += 1;
@@ -431,6 +450,20 @@ pub(crate) fn run_highlight_gfm(
             } else if let Err(e) = fs::write(file, converted) {
                 return Err(io_err("writing", file, e));
             }
+        }
+    }
+    if check_only {
+        for file in &width_only {
+            let src = match fs::read_to_string(file) {
+                Ok(s) => s,
+                Err(e) => return Err(io_err("reading", file, e)),
+            };
+            let rel = file
+                .strip_prefix(root)
+                .unwrap_or(file)
+                .display()
+                .to_string();
+            validate_markdown_zed_line_widths(&rel, &src)?;
         }
     }
     if check_only && !dirty.is_empty() {

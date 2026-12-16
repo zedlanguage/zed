@@ -17,6 +17,7 @@ mod cov;
 mod cov_json;
 mod cov_standalone;
 mod gfm_highlight;
+mod gfm_width;
 mod hygiene;
 mod hygiene_docs;
 mod hygiene_prose;
