@@ -35,6 +35,9 @@ import syntax.ast.expr_ops.{Param};
 
 import syntax.ast.ids.{ExprId};
 
+/// ASCII delimiter byte constants for method dot and parameter list closing parenthesis.
+local ASCII_SYNTAX = { #rparen -> 41, #dot -> 46 };
+
 /// Selected call resolution state for an expression during local/workspace edit planning.
 ///
 /// Mirrors `agent_edit_ops::SelectedCallState`.
@@ -123,7 +126,7 @@ find_method_def_ident_span(source: Utf8String, sp: Span, method: Utf8String) -> 
   e = sp.end.raw;
   if sp.is_synthetic || e > source.byte_len || s >= e { #none } else {
     slice = str_slice_byte(source, s, e);
-    dot = bytes_find_byte_from(slice.bytes(), 46, 0);
+    dot = bytes_find_byte_from(slice.bytes(), ASCII_SYNTAX[#dot], 0);
     if dot < 0 { #none } else {
       tail = str_slice_byte(slice, dot + 1, slice.byte_len);
       match find_ident_offset(tail, method) {
@@ -145,7 +148,7 @@ find_closing_paren(source: Utf8String, sp: Span) -> int | #none {
   e = if sp.end.raw < source.byte_len then sp.end.raw else source.byte_len;
   if s < 0 || e <= s { #none } else {
     slice = str_slice_byte(source, s, e);
-    rel = bytes_rfind_byte(slice.bytes(), 41);
+    rel = bytes_rfind_byte(slice.bytes(), ASCII_SYNTAX[#rparen]);
     if rel < 0 then #none else s + rel
   }
 }
@@ -166,7 +169,7 @@ find_param_list_close(source: Utf8String, decl_span: Span, fn_name: Utf8String, 
     } else { match find_ident_offset(slice, fn_name) { #none -> 0, rel -> rel + fn_name.byte_len } };
     if search_from > slice.byte_len { #err(rt_err("invalid span for `" ++ fn_name ++ "`")) } else {
       tail = str_slice_byte(slice, search_from, slice.byte_len);
-      rel_close = bytes_find_byte_from(tail.bytes(), 41, 0);
+      rel_close = bytes_find_byte_from(tail.bytes(), ASCII_SYNTAX[#rparen], 0);
       if rel_close < 0 then #err(rt_err("missing `)` in `" ++ fn_name ++ "`")) else #ok(
         start + search_from + rel_close,
       )

@@ -8,7 +8,14 @@
 
 import resolve.deps.sort.{binary_search_str_contains};
 
-import resolve.deps.text.{is_ascii_alnum, is_ascii_alpha, str_byte, str_slice_bytes, str_strip_prefix};
+import resolve.deps.text.{
+  is_ascii_alnum,
+  is_ascii_alpha,
+  str_byte,
+  str_slice_bytes,
+  str_strip_prefix,
+  str_trim,
+};
 
 import resolve.prelude_names.{embedded_prelude_export_names};
 
@@ -131,21 +138,27 @@ scan_code_ident_tokens(source: Utf8String) -> [ScannedIdent] {
     while i < n;
     b = str_byte(source, i);
     if ist.len > 0 {
-      empty_ist: [InterpFrame] = [];
-      (rest, top) = ist.pop() else #empty -> (empty_ist, InterpFrame(brace_depth: 0, triple: false));
+      def_top = InterpFrame(brace_depth: 0, triple: false);
+      top = ist[ist.len - 1] else #outOfBounds -> def_top;
       if !top.triple && b == SCAN_BYTE[#lf] {
+        empty_ist: [InterpFrame] = [];
+        (rest, _) = ist.pop() else #empty -> (empty_ist, def_top);
         ist' = rest;
         i' = i + 1;
       } else if b == SCAN_BYTE[#lbrace] {
-        ist' = rest.push(top with { brace_depth = top.brace_depth + 1 });
+        empty_ist: [InterpFrame] = [];
+        (rest, popped) = ist.pop() else #empty -> (empty_ist, def_top);
+        ist' = rest.push(popped with { brace_depth = popped.brace_depth + 1 });
         i' = i + 1;
       } else if b == SCAN_BYTE[#rbrace] {
-        if top.brace_depth <= 1 {
-          (i2, ist2) = scan_string_body(source, i + 1, top.triple, rest);
+        empty_ist: [InterpFrame] = [];
+        (rest, popped) = ist.pop() else #empty -> (empty_ist, def_top);
+        if popped.brace_depth <= 1 {
+          (i2, ist2) = scan_string_body(source, i + 1, popped.triple, rest);
           ist' = ist2;
           i' = i2;
         } else {
-          ist' = rest.push(top with { brace_depth = top.brace_depth - 1 });
+          ist' = rest.push(popped with { brace_depth = popped.brace_depth - 1 });
           i' = i + 1;
         };
       } else {
@@ -233,18 +246,8 @@ slice_span(source: Utf8String, sp: Span) -> Utf8String = str_slice_bytes(source,
 /// ## Returns
 /// Hygienically rewritten declaration text.
 rewrite_prelude_decl(raw: Utf8String, mangled_names: Set(Utf8String)) -> Utf8String {
-  start = loop {
-    initial .i = 0;
-    while i < raw.byte_len;
-    b = str_byte(raw, i);
-    if b is int[9..=10, 13, 32] {
-      i' = i + 1;
-    } else {
-      break;
-    };
-  }.i;
-  trimmed = str_slice_bytes(raw, start, raw.byte_len);
-  stripped = match str_strip_prefix(trimmed, "local ") { #none -> trimmed, rest -> rest };
+  trimmed = str_trim(raw);
+  stripped = str_trim(match str_strip_prefix(trimmed, "local ") { #none -> trimmed, rest -> rest });
   if mangled_names.len == 0 { stripped } else {
     toks = scan_code_ident_tokens(stripped);
     st = loop i {

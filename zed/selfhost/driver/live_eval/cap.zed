@@ -200,6 +200,9 @@ eval_cap_with_source_taint(cap: EvalCap, taint: InputTaint) -> EvalCap = cap wit
 /// Permanently revokes [cap].
 eval_cap_revoke(cap: EvalCap) -> EvalCap = cap with { revoked = true };
 
+/// Named constant `CAP_ASCII`.
+local CAP_ASCII = { #space -> 32, #del -> 127 };
+
 /// Checks that issuer string is non-empty and free of ASCII control bytes.
 local valid_issuer(issuer: Utf8String) -> bool {
   if str_trim(issuer).byte_len == 0 { false } else {
@@ -208,7 +211,7 @@ local valid_issuer(issuer: Utf8String) -> bool {
       initial .ok = true;
       while i < bs.len && ok;
       b = bs[i] else #outOfBounds -> 0;
-      if b < 32 || b == 127 {
+      if b < CAP_ASCII[#space] || b == CAP_ASCII[#del] {
         ok' = false;
       };
     }.ok

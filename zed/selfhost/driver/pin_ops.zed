@@ -23,11 +23,14 @@ import resolve.pins.{pin_file_index, pin_file_new, pin_file_parse, pin_index_con
 
 import resolve.pins_hash.{PackageByteEntry, hash_package_byte_entries};
 
-import resolve.pins_model.{PinEntry, PinFile, PinMismatch, parse_strict_lowercase_hex};
+import resolve.pins_model.{PinEntry, PinFile, PinKind, PinMismatch, PinSource, parse_strict_lowercase_hex};
 
 import span.types.{BytePos, FileId, Span, span_new, span_synthetic};
 
 import zir.arr.{get_str};
+
+/// ASCII delimiter bytes for inline `@hash` and dotted unit key scanning.
+local PIN_ASCII = { #quote -> 34, #dot -> 46, #semi -> 59, #at -> 64 };
 
 /// Summary produced by workspace pinning (`zed_driver::PinReport`).
 struct PinReport {
@@ -56,11 +59,11 @@ compute_package_bytes_digest(entries: [PackageByteEntry]) -> Digest = hash_packa
 
 /// Locates the quoted `"..."` byte range `(abs_start, abs_end)` inside an import's `@hash("...")` clause.
 find_hash_literal_span(import_slice: Utf8String, base_offset: int) -> #none | #some((int, int)) {
-  at_pos = str_rfind_byte(import_slice, 64);
+  at_pos = str_rfind_byte(import_slice, PIN_ASCII[#at]);
   if at_pos < 0 { #none } else {
-    q1 = str_find_byte_from(import_slice, at_pos, 34);
+    q1 = str_find_byte_from(import_slice, at_pos, PIN_ASCII[#quote]);
     if q1 < 0 { #none } else {
-      q2 = str_find_byte_from(import_slice, q1 + 1, 34);
+      q2 = str_find_byte_from(import_slice, q1 + 1, PIN_ASCII[#quote]);
       if q2 < 0 { #none } else { #some((base_offset + q1, base_offset + q2 + 1)) }
     }
   }
@@ -89,7 +92,7 @@ splice_inline_hash_pins(
             hex = digest.to_hex;
             match spec.pin_literal {
               #none -> {
-                semi_rel = str_rfind_byte(slice, 59);
+                semi_rel = str_rfind_byte(slice, PIN_ASCII[#semi]);
                 if semi_rel >= 0 {
                   pos = s + semi_rel;
                   out.push(TextSpanEdit(start: pos, end: pos, replacement: " @hash(\"" ++ hex ++ "\")"))
@@ -128,7 +131,7 @@ is_under_tampered_dep(unit_key: Utf8String, tampered_deps: Set(Utf8String)) -> b
     loop i {
       initial .hit = false;
       while i < unit_key.byte_len && !hit;
-      if str_byte(unit_key, i) == 46 {
+      if str_byte(unit_key, i) == PIN_ASCII[#dot] {
         pref = str_slice_bytes(unit_key, 0, i);
         if tampered_deps.contains(pref) {
           hit' = true;
@@ -251,6 +254,38 @@ verify_pin_file_entries(
   [],
 );
 
+/// Helper `missing_pin_mismatch`.
+local missing_pin_mismatch(
+  kind: PinKind,
+  key: Utf8String,
+  actual: Digest,
+  span: Span,
+  source: PinSource,
+) -> PinMismatch = PinMismatch(
+  kind:,
+  key:,
+  has_expected: false,
+  expected: digest_zero(),
+  actual:,
+  span:,
+  source:,
+);
+
+/// Helper `inline_pin_span`.
+local inline_pin_span(u: UnitPinMeta, spec: UnitImportPinSite) -> Span {
+  s = spec.span.start.raw;
+  e = spec.span.end.raw;
+  if s >= 0 && e >= s && e <= u.source.byte_len {
+    match find_hash_literal_span(str_slice_bytes(u.source, s, e), s) {
+      #none -> spec.span,
+      #some(pair) -> {
+        (ls, le) = pair;
+        span_new(u.file_id, BytePos(raw: ls), BytePos(raw: le))
+      },
+    }
+  } else { spec.span }
+}
+
 /// Checks missing strict lockfile entries across dependencies, prelude, and units.
 check_missing_strict_entries(
   pf: PinFile,
@@ -267,17 +302,7 @@ check_missing_strict_entries(
     out' = match dep_byte_hashes.get(dk) {
       #notFound -> out,
       actual -> if pin_index_contains(idx, #pinBytes, dk) { out } else {
-        out.push(
-          PinMismatch(
-            kind: #pinBytes,
-            key: dk,
-            has_expected: false,
-            expected: digest_zero(),
-            actual:,
-            span: span_synthetic(),
-            source: #pinSourceFile,
-          ),
-        )
+        out.push(missing_pin_mismatch(#pinBytes, dk, actual, span_synthetic(), #pinSourceFile))
       },
     };
   }.out;
@@ -286,17 +311,7 @@ check_missing_strict_entries(
     #some(pp) -> {
       (pkey, actual) = pp;
       if pin_index_contains(idx, #pinPrelude, pkey) { m1 } else {
-        m1.push(
-          PinMismatch(
-            kind: #pinPrelude,
-            key: pkey,
-            has_expected: false,
-            expected: digest_zero(),
-            actual:,
-            span: span_synthetic(),
-            source: #pinSourceFile,
-          ),
-        )
+        m1.push(missing_pin_mismatch(#pinPrelude, pkey, actual, span_synthetic(), #pinSourceFile))
       }
     },
   };
@@ -315,17 +330,7 @@ check_missing_strict_entries(
     out' = if uk == p_name || pin_index_contains(idx, #pinUnit, uk) { out } else {
       match hash_by_unit.get(uk) {
         #notFound -> out,
-        actual -> out.push(
-          PinMismatch(
-            kind: #pinUnit,
-            key: uk,
-            has_expected: false,
-            expected: digest_zero(),
-            actual:,
-            span: span_synthetic(),
-            source: #pinSourceFile,
-          ),
-        ),
+        actual -> out.push(missing_pin_mismatch(#pinUnit, uk, actual, span_synthetic(), #pinSourceFile)),
       }
     };
   }.out
@@ -345,60 +350,57 @@ verify_unit_inline_pins(
     (nm, nd) = match u.imports[i] {
       #outOfBounds -> (mms, ds),
       spec -> if is_under_tampered_dep(spec.dotted, tampered_deps) { (mms, ds) } else {
-        match hash_by_unit.get(spec.dotted) {
-          #notFound -> (mms, ds),
-          actual -> match spec.pin_literal {
-            #none -> if strict_verify_pins {
-              mm = PinMismatch(
-                kind: #pinUnit,
-                key: spec.dotted,
-                has_expected: false,
-                expected: digest_zero(),
-                actual:,
-                span: spec.span,
-                source: #pinSourceInline,
-              );
-              (mms.push(mm), ds)
-            } else { (mms, ds) },
-            raw -> {
-              s = spec.span.start.raw;
-              e = spec.span.end.raw;
-              lit_sp = if s >= 0 && e >= s && e <= u.source.byte_len {
-                match find_hash_literal_span(str_slice_bytes(u.source, s, e), s) {
-                  #none -> spec.span,
-                  #some(pair) -> {
-                    (ls, le) = pair;
-                    span_new(u.file_id, BytePos(raw: ls), BytePos(raw: le))
-                  },
-                }
-              } else { spec.span };
-              parsed = match unescape_zed_string(raw) {
-                #strErr(_) -> #hexErr,
-                #strOk(un) -> parse_strict_lowercase_hex(un),
-              };
-              match parsed {
-                #hexErr -> {
-                  msg = "malformed `@hash` digest "
-                    ++ raw
-                    ++ " on `import "
-                    ++ spec.dotted
-                    ++ "` (expected 64 lowercase hex digits)";
-                  (mms, ds.push(diag_error("E_PIN_DIGEST", lit_sp, msg)))
+        match spec.pin_literal {
+          #none -> if !strict_verify_pins { (mms, ds) } else {
+            match hash_by_unit.get(spec.dotted) {
+              #notFound -> (mms, ds),
+              actual -> (
+                mms.push(missing_pin_mismatch(#pinUnit, spec.dotted, actual, spec.span, #pinSourceInline)),
+                ds,
+              ),
+            }
+          },
+          raw -> {
+            lit_sp = inline_pin_span(u, spec);
+            parsed = match unescape_zed_string(raw) {
+              #strErr(_) -> #hexErr,
+              #strOk(un) -> parse_strict_lowercase_hex(un),
+            };
+            match parsed {
+              #hexErr -> (
+                mms,
+                ds.push(
+                  diag_error(
+                    "E_PIN_DIGEST",
+                    lit_sp,
+                    "malformed `@hash` digest "
+                      ++ raw
+                      ++ " on `import "
+                      ++ spec.dotted
+                      ++ "` (expected 64 lowercase hex digits)",
+                  ),
+                ),
+              ),
+              #hexOk(expected) -> match hash_by_unit.get(spec.dotted) {
+                #notFound -> (mms, ds),
+                actual -> if digest_eq(expected, actual) { (mms, ds) } else {
+                  (
+                    mms.push(
+                      PinMismatch(
+                        kind: #pinUnit,
+                        key: spec.dotted,
+                        has_expected: true,
+                        expected:,
+                        actual:,
+                        span: lit_sp,
+                        source: #pinSourceInline,
+                      ),
+                    ),
+                    ds,
+                  )
                 },
-                #hexOk(expected) -> if digest_eq(expected, actual) { (mms, ds) } else {
-                  mm = PinMismatch(
-                    kind: #pinUnit,
-                    key: spec.dotted,
-                    has_expected: true,
-                    expected:,
-                    actual:,
-                    span: lit_sp,
-                    source: #pinSourceInline,
-                  );
-                  (mms.push(mm), ds)
-                },
-              }
-            },
+              },
+            }
           },
         }
       },

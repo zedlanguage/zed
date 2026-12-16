@@ -6,12 +6,22 @@ import driver.s1_core.error.{DriverError, rt_err};
 
 import driver.s1_core.sort.{sort_dedup_strs};
 
-import driver.s1_core.text.{str_cmp, str_starts_with};
+import driver.s1_core.text.{str_cmp, str_contains, str_starts_with, str_to_lower_ascii};
 
 import driver.s1_core.types.{max_standalone_aot_bytes};
 
 /// ELF64 magic bytes (`\x7fELF`) and identification header offsets.
-local ELF_MAGIC = { #len -> 4, #b0 -> 127, #b1 -> 69, #b2 -> 76, #b3 -> 70, #class_off -> 4, #data_off -> 5 };
+local ELF_MAGIC = {
+  #len -> 4,
+  #b0 -> 127,
+  #b1 -> 69,
+  #b2 -> 76,
+  #b3 -> 70,
+  #class_off -> 4,
+  #data_off -> 5,
+  #class64 -> 2,
+  #data_lsb -> 1,
+};
 
 /// Little-endian integer decoding shifts and byte offsets.
 local LE_SHIFT = { #b1 -> 8, #b2 -> 16, #b3 -> 24, #hi32 -> 32, #u32_bytes -> 4, #b3_off -> 3 };
@@ -37,31 +47,23 @@ local ELF64_SYM_SIZE = 24;
 local ELF64_SYM = { #info_off -> 4, #shndx_off -> 6, #size_off -> 16, #type_mask -> 15 };
 
 /// ELF64 section types (`SHT_SYMTAB`, `SHT_NOBITS`, `SHT_DYNSYM`) and `SHF_EXECINSTR`.
-local ELF_SHT = { #symtab -> 2, #nobits -> 8, #dynsym -> 11, #shf_exec -> 4 };
+local ELF_SHT = {
+  #symtab -> 2,
+  #nobits -> 8,
+  #dynsym -> 11,
+  #shf_write -> 1,
+  #shf_alloc -> 2,
+  #shf_exec -> 4,
+};
 
 /// Single defined symbol extracted from an ELF64 `.symtab` or `.dynsym` table.
 ///
 /// Mirrors `agent_elf::ElfSymEntry`.
-///
-/// ## Fields
-/// - [name]: Raw symbol name.
-/// - [size]: Symbol size in bytes (`st_size`).
-/// - [sym_type]: ELF symbol type nibble (`STT_FUNC == 2`, `STT_OBJECT == 1`, etc.).
-/// - [section]: Owning section name, if available.
 struct ElfSymEntry { name: Utf8String, size: int, sym_type: int, section: Utf8String }
 
 /// Section-level and symbol-level summary extracted from an ELF64 image.
 ///
 /// Mirrors `agent_elf::ElfInspect`.
-///
-/// ## Fields
-/// - [total_bytes]: Total file size in bytes.
-/// - [text_bytes]: Bytes across executable `.text*` sections.
-/// - [rodata_bytes]: Bytes across read-only alloc sections (`.rodata*`).
-/// - [data_bytes]: Bytes across writable alloc data sections (`.data*`, `.got*`).
-/// - [debug_bytes]: Bytes across DWARF `.debug_*` sections.
-/// - [defined]: Defined non-empty symbols sorted by `(size desc, name asc, section asc)`.
-/// - [undefined]: Sorted deduplicated undefined imported symbol names (`SHN_UNDEF`).
 struct ElfInspect {
   total_bytes: int,
   text_bytes: int,
@@ -86,12 +88,6 @@ local struct SectionHdr {
 /// Returns `true` when [bytes] begins with the 4-byte `\x7fELF` magic header.
 ///
 /// Mirrors `agent_elf::is_elf_magic`.
-///
-/// ## Params
-/// - [bytes]: Raw image bytes (`0..=255` each).
-///
-/// ## Returns
-/// `true` iff `bytes[0..4] == [127, 69, 76, 70]`.
 is_elf_magic(bytes: [int]) -> bool = bytes.len >= ELF_MAGIC[#len]
   && (bytes[0] else #outOfBounds -> 0) == ELF_MAGIC[#b0]
   && (bytes[1] else #outOfBounds -> 0) == ELF_MAGIC[#b1]
@@ -124,7 +120,8 @@ local elf_err() -> DriverError = rt_err("malformed or truncated ELF64 image");
 /// Validates that section [sec] lies wholly inside [bytes] and returns `(offset, end)` or `#none`.
 local section_range(bytes: [int], sec: SectionHdr) -> (int, int) | #none = if sec.offset < 0
   || sec.size < 0
-  || sec.offset + sec.size > bytes.len then #none else (sec.offset, sec.offset + sec.size);
+  || sec.offset > bytes.len
+  || sec.size > bytes.len - sec.offset then #none else (sec.offset, sec.offset + sec.size);
 
 /// Reads a NUL-terminated UTF-8 string from `[tab_lo..tab_hi)` inside [bytes] starting at relative [off].
 local read_cstr(bytes: [int], tab_lo: int, tab_hi: int, off: int) -> Utf8String {
@@ -153,7 +150,7 @@ local read_cstr(bytes: [int], tab_lo: int, tab_hi: int, off: int) -> Utf8String 
 local parse_section_headers(bytes: [int], shoff: int, shentsize: int, shnum: int) -> #ok([SectionHdr])
   | #err(DriverError) {
   total = shnum * shentsize;
-  if shoff < 0 || total < 0 || shoff + total > bytes.len { #err(elf_err()) } else {
+  if shoff < 0 || total < 0 || shoff > bytes.len || total > bytes.len - shoff { #err(elf_err()) } else {
     hdrs = loop idx {
       initial out: [SectionHdr] = [];
       while idx < shnum;
@@ -313,10 +310,10 @@ local collect_elf_sections_and_syms(bytes: [int], sections: [SectionHdr], sec_na
     nm = sec_names[idx] else #outOfBounds -> "";
     if str_starts_with(nm, ".debug_") {
       debug_b' = debug_b + sec.size;
-    } else if sec.sh_type != ELF_SHT[#nobits] && bitAnd(sec.flags, 2) != 0 {
+    } else if sec.sh_type != ELF_SHT[#nobits] && bitAnd(sec.flags, ELF_SHT[#shf_alloc]) != 0 {
       if bitAnd(sec.flags, ELF_SHT[#shf_exec]) != 0 {
         text_b' = text_b + sec.size;
-      } else if bitAnd(sec.flags, 1) != 0 {
+      } else if bitAnd(sec.flags, ELF_SHT[#shf_write]) != 0 {
         data_b' = data_b + sec.size;
       } else {
         rodata_b' = rodata_b + sec.size;
@@ -365,17 +362,11 @@ local collect_elf_sections_and_syms(bytes: [int], sections: [SectionHdr], sec_na
 /// Parses an ELF64 little-endian relocatable object or executable cleanly in pure Zed.
 ///
 /// Mirrors `agent_elf::inspect_elf64`.
-///
-/// ## Params
-/// - [bytes]: Raw ELF64 image bytes (`0..=255` each).
-///
-/// ## Returns
-/// `#ok(ElfInspect)` or `#err(DriverError)` on malformed/truncated inputs.
 inspect_elf64(bytes: [int]) -> #ok(ElfInspect) | #err(DriverError) {
   if bytes.len < ELF64_HDR[#size] || !is_elf_magic(bytes) {
     #err(rt_err("input is not a valid ELF file"))
-  } else if (bytes[ELF_MAGIC[#class_off]] else #outOfBounds -> 0) != 2
-    || (bytes[ELF_MAGIC[#data_off]] else #outOfBounds -> 0) != 1 {
+  } else if (bytes[ELF_MAGIC[#class_off]] else #outOfBounds -> 0) != ELF_MAGIC[#class64]
+    || (bytes[ELF_MAGIC[#data_off]] else #outOfBounds -> 0) != ELF_MAGIC[#data_lsb] {
     #err(rt_err("only little-endian ELF64 images are supported"))
   } else {
     shoff = le_u64(bytes, ELF64_HDR[#shoff]);
@@ -429,15 +420,6 @@ local finish_elf64(bytes: [int], sections: [SectionHdr], shnum: int, shstrndx: i
 /// Verifies standalone AOT ELF hygiene against a symbol denylist and optional 1 MiB budget.
 ///
 /// Mirrors `agent_elf::verify_standalone_aot_hygiene` on in-memory byte images (`PortCaps = []`).
-///
-/// ## Params
-/// - [obj_bytes]: Relocatable object bytes.
-/// - [linked_bytes]: Final linked standalone binary bytes.
-/// - [denylist]: Forbidden compiler/kernel symbol substrings.
-/// - [enforce_1mb_budget]: When `true`, enforces `linked_bytes.len < MAX_STANDALONE_AOT_BYTES`.
-///
-/// ## Returns
-/// `#ok` when clean, or `#err(DriverError)` on violation.
 verify_standalone_aot_hygiene_bytes(
   obj_bytes: [int],
   linked_bytes: [int],
@@ -458,29 +440,50 @@ local check_elf_denylist(bytes: [int], denylist: [Utf8String], max_bytes: int | 
   #ok(elf) -> {
     over = match max_bytes { #none -> false, lim -> elf.total_bytes > lim };
     if over { #err(rt_err("standalone ELF exceeds size budget")) } else {
-      bad = find_denied_symbol(elf.defined, denylist);
+      lower_deny = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < denylist.len;
+        acc' = acc.push(str_to_lower_ascii(denylist[i] else #outOfBounds -> ""));
+      }.acc;
+      bad = find_denied_in_elf(elf, lower_deny);
       match bad { #none -> #ok, sym -> #err(rt_err("forbidden compiler symbol in standalone ELF: " ++ sym)) }
     }
   },
 };
 
-/// Returns the first defined symbol matching any prefix/substring in [denylist], or `#none`.
-local find_denied_symbol(syms: [ElfSymEntry], denylist: [Utf8String]) -> Utf8String | #none {
+/// Returns `true` when [name] contains any lowercased substring in [lower_deny] (case-insensitive).
+local matches_denylist(name: Utf8String, lower_deny: [Utf8String]) -> bool {
+  lower = str_to_lower_ascii(name);
+  loop j {
+    initial .found = false;
+    while j < lower_deny.len && !found;
+    d = lower_deny[j] else #outOfBounds -> "";
+    if d.byte_len > 0 && str_contains(lower, d) {
+      found' = true;
+    };
+  }.found
+}
+
+/// Returns the first defined or undefined symbol in [elf] matching [lower_deny], or `#none`.
+local find_denied_in_elf(elf: ElfInspect, lower_deny: [Utf8String]) -> Utf8String | #none {
   def_s = ElfSymEntry(name: "", size: 0, sym_type: 0, section: "");
-  loop i {
+  d_hit = loop i {
     initial .hit: Utf8String | #none = #none;
-    while i < syms.len && hit == #none;
-    s = syms[i] else #outOfBounds -> def_s;
-    matched = loop j {
-      initial .found = false;
-      while j < denylist.len && !found;
-      d = denylist[j] else #outOfBounds -> "";
-      if str_starts_with(s.name, d) {
-        found' = true;
-      };
-    }.found;
-    if matched {
+    while i < elf.defined.len && hit == #none;
+    s = elf.defined[i] else #outOfBounds -> def_s;
+    if matches_denylist(s.name, lower_deny) {
       hit' = s.name;
     };
-  }.hit
+  }.hit;
+  match d_hit {
+    #none -> loop i {
+      initial .hit: Utf8String | #none = #none;
+      while i < elf.undefined.len && hit == #none;
+      nm = elf.undefined[i] else #outOfBounds -> "";
+      if matches_denylist(nm, lower_deny) {
+        hit' = nm;
+      };
+    }.hit,
+    sym -> sym,
+  }
 }

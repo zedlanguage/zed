@@ -57,12 +57,15 @@ struct RpcSanitizedRequest {
   sanitized_taint: RpcTaintLabel,
 }
 
+/// Named constant `SANITIZE_ASCII`.
+local SANITIZE_ASCII = { #space -> 32, #del -> 127 };
+
 /// Returns `true` iff [s] contains any ASCII control byte (`< 0x20` or `0x7F`).
 local has_ascii_ctrl(s: Utf8String) -> bool = loop i {
   initial .bad = false;
   while i < s.byte_len && !bad;
   b = str_byte(s, i);
-  if b < 32 || b == 127 {
+  if b < SANITIZE_ASCII[#space] || b == SANITIZE_ASCII[#del] {
     bad' = true;
   };
 }.bad;

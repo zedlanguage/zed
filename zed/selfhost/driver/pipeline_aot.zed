@@ -324,6 +324,14 @@ type CachedBinaryState = #absent | #verified | #invalid(Utf8String);
 /// Companion `.blake3` digest file path.
 binary_sidecar_path(bin_path: Utf8String) -> Utf8String = bin_path ++ ".blake3";
 
+/// Named constant `PRIVATE_DIR_CONSTS`.
+local PRIVATE_DIR_CONSTS = {
+  #group_world_write -> 18,
+  #exec_bits -> 73,
+  #blake3_hex_len -> 64,
+  #slash -> 47,
+};
+
 /// Returns `true` iff Unix permission [mode] clears all group and world write bits (`0o022`).
 ///
 /// ## Params
@@ -331,7 +339,7 @@ binary_sidecar_path(bin_path: Utf8String) -> Utf8String = bin_path ++ ".blake3";
 ///
 /// ## Returns
 /// `true` when `(mode & 0o022) == 0`.
-is_private_dir_mode_valid(mode: int) -> bool = bitAnd(mode, 18) == 0;
+is_private_dir_mode_valid(mode: int) -> bool = bitAnd(mode, PRIVATE_DIR_CONSTS[#group_world_write]) == 0;
 
 /// Returns `true` iff Unix file permission [mode] clears group/world write bits and satisfies [require_exec].
 ///
@@ -341,8 +349,12 @@ is_private_dir_mode_valid(mode: int) -> bool = bitAnd(mode, 18) == 0;
 ///
 /// ## Returns
 /// `true` when [mode] is owner-confined and executable when required.
-is_private_file_mode_valid(mode: int, require_exec: bool) -> bool = bitAnd(mode, 18) == 0
-  && (!require_exec || bitAnd(mode, 73) != 0);
+is_private_file_mode_valid(mode: int, require_exec: bool) -> bool = bitAnd(
+  mode,
+  PRIVATE_DIR_CONSTS[#group_world_write],
+)
+  == 0
+  && (!require_exec || bitAnd(mode, PRIVATE_DIR_CONSTS[#exec_bits]) != 0);
 
 /// Verifies a 64-hex BLAKE3 digest [expected_hex] against computed [actual_hex] for [bin_path].
 ///
@@ -357,12 +369,13 @@ verify_cached_binary_digest(
   expected_hex: Utf8String,
   actual_hex: Utf8String,
   bin_path: Utf8String,
-) -> CachedBinaryState = if expected_hex.byte_len != 64 || actual_hex != expected_hex {
+) -> CachedBinaryState = if expected_hex.byte_len != PRIVATE_DIR_CONSTS[#blake3_hex_len]
+  || actual_hex != expected_hex {
   #invalid("BLAKE3 digest mismatch for cached binary `" ++ bin_path ++ "`")
 } else { #verified };
 
-/// Returns `true` iff [s] is a non-empty POSIX absolute path starting with `'/'` (`47`).
-local is_abs_dir(s: Utf8String) -> bool = s.byte_len > 0 && str_byte(s, 0) == 47;
+/// Returns `true` iff [s] is a non-empty POSIX absolute path starting with `'/'`.
+local is_abs_dir(s: Utf8String) -> bool = s.byte_len > 0 && str_byte(s, 0) == PRIVATE_DIR_CONSTS[#slash];
 
 /// Resolves the canonical per-user private directory path following XDG precedence
 /// (`resolve_default_private_dir_from`).

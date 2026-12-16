@@ -263,7 +263,10 @@ hash_probe_expr_alpha(arena: AstArena, root: ExprId, interner: StringInterner) -
 /// - [raw]: Integer literal spelling.
 ///
 /// ## Returns
-/// `#ok(int)` or `#err(Utf8String)`.
+/// `#ok(int)` or `#err(Utf8String)`. ASCII byte constants for decimal integer literal parsing.
+local ASCII_INT = { #zero -> 48, #nine -> 57, #underscore -> 95, #dec_base -> 10 };
+
+/// Helper `parse_probe_int_lit`.
 parse_probe_int_lit(raw: Utf8String) -> #ok(int) | #err(Utf8String) {
   bs = raw.bytes();
   st = loop i {
@@ -272,10 +275,10 @@ parse_probe_int_lit(raw: Utf8String) -> #ok(int) | #err(Utf8String) {
     initial .ok = true;
     while i < bs.len && ok;
     b = bs[i] else #outOfBounds -> 0;
-    if b >= 48 && b <= 57 {
-      acc' = acc * 10 + (b - 48);
+    if b >= ASCII_INT[#zero] && b <= ASCII_INT[#nine] {
+      acc' = acc * ASCII_INT[#dec_base] + (b - ASCII_INT[#zero]);
       digits' = digits + 1;
-    } else if b != 95 {
+    } else if b != ASCII_INT[#underscore] {
       ok' = false;
     };
   };

@@ -9,7 +9,7 @@ import driver.s1_core.error.{DriverError, rt_err};
 
 import driver.s1_core.text.{
   dec_str,
-  is_ascii_digit,
+  is_ascii_hex,
   str_cmp,
   str_slice_byte,
   str_starts_with,
@@ -90,7 +90,7 @@ query_by_hash_entries(entries: [DeclAlphaHash], raw_prefix: Utf8String) -> #ok([
       initial .ok = true;
       while i < pb.len && ok;
       b = pb[i] else #outOfBounds -> 0;
-      if !(is_ascii_digit(b) || b >= 97 && b <= 102) {
+      if !is_ascii_hex(b) {
         ok' = false;
       };
     }.ok;

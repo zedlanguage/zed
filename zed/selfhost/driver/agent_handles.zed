@@ -36,6 +36,9 @@ import syntax.ast.ids.{DeclId};
 
 import syntax.format.{format_module};
 
+/// ASCII control byte constants for NUL-framed keys and LF/CR line splitting.
+local ASCII_CTRL = { #nul -> 0, #lf -> 10, #cr -> 13 };
+
 /// Minimum lowercase hex prefix length displayed for structural handles (`#a3f1`).
 ///
 /// Mirrors `agent_handles::MIN_HANDLE_HEX_LEN`.
@@ -270,7 +273,7 @@ local split_nul(s: Utf8String) -> (Utf8String, Utf8String) {
   bs = s.bytes();
   pos = loop {
     initial .i = 0;
-    while i < bs.len && (bs[i] else #outOfBounds -> 0) != 0;
+    while i < bs.len && (bs[i] else #outOfBounds -> 0) != ASCII_CTRL[#nul];
     i' = i + 1;
   }.i;
   if pos >= bs.len then (s, "") else (str_slice_byte(s, 0, pos), str_slice_byte(s, pos + 1, bs.len))
@@ -284,8 +287,8 @@ local split_source_lines(text: Utf8String) -> [Utf8String] {
     initial .start = 0;
     initial .out: [Utf8String] = [];
     while i < bs.len;
-    if (bs[i] else #outOfBounds -> 0) == 10 {
-      end = if i > start && (bs[i - 1] else #outOfBounds -> 0) == 13 then i - 1 else i;
+    if (bs[i] else #outOfBounds -> 0) == ASCII_CTRL[#lf] {
+      end = if i > start && (bs[i - 1] else #outOfBounds -> 0) == ASCII_CTRL[#cr] then i - 1 else i;
       out' = out.push(str_slice_byte(text, start, end));
       start' = i + 1;
     };

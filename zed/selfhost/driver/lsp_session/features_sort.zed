@@ -3,6 +3,9 @@
 //!
 //! Mirrors: crates/zed-driver/src/lsp_session/features.rs
 
+/// ASCII and UTF-8 byte constants for scalar counting and line/column offset mapping.
+local TEXT_BYTE = { #lf -> 10, #cr -> 13, #utf8AsciiLimit -> 128, #utf8LeadMin -> 192 };
+
 /// Indexed source span fact used for `O(log M)` hover and go-to-definition queries.
 ///
 /// Mirrors `lsp_session::features::SpanFactEntry`.
@@ -128,7 +131,7 @@ count_str_scalars(s: Utf8String) -> int {
     initial .cnt = 0;
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
-    if b < 128 || b >= 192 {
+    if b < TEXT_BYTE[#utf8AsciiLimit] || b >= TEXT_BYTE[#utf8LeadMin] {
       cnt' = cnt + 1;
     };
   }.cnt
@@ -325,7 +328,7 @@ line_col_to_byte_offset_impl(source: Utf8String, target_line: int, target_col: i
     initial .line = 0;
     initial .start = 0;
     while i < n && line < target_line;
-    if (bs[i] else #outOfBounds -> 0) == 10 {
+    if (bs[i] else #outOfBounds -> 0) == TEXT_BYTE[#lf] {
       line' = line + 1;
       start' = i + 1;
     };
@@ -333,10 +336,10 @@ line_col_to_byte_offset_impl(source: Utf8String, target_line: int, target_col: i
   if loc.line < target_line { n } else {
     nl = loop {
       initial .j = loc.start;
-      while j < n && (bs[j] else #outOfBounds -> 0) != 10;
+      while j < n && (bs[j] else #outOfBounds -> 0) != TEXT_BYTE[#lf];
       j' = j + 1;
     }.j;
-    line_end = if nl > loc.start && (bs[nl - 1] else #outOfBounds -> 0) == 13 then nl - 1 else nl;
+    line_end = if nl > loc.start && (bs[nl - 1] else #outOfBounds -> 0) == TEXT_BYTE[#cr] then nl - 1 else nl;
     loop {
       initial pos = loc.start;
       initial col = 0;
@@ -344,7 +347,7 @@ line_col_to_byte_offset_impl(source: Utf8String, target_line: int, target_col: i
       initial found = false;
       while pos < line_end && !found;
       b = bs[pos] else #outOfBounds -> 0;
-      if b < 128 || b >= 192 {
+      if b < TEXT_BYTE[#utf8AsciiLimit] || b >= TEXT_BYTE[#utf8LeadMin] {
         if col == target_col {
           res' = pos;
           found' = true;

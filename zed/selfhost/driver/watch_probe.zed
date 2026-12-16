@@ -148,7 +148,10 @@ evaluate_watch_probes_on_zir(
 /// - [source]: Full `.zed` source text.
 ///
 /// ## Returns
-/// Extracted [WatchProbeSite] records in source order.
+/// Extracted [WatchProbeSite] records in source order. ASCII newline byte constants for line scanning.
+local ASCII_NL = { #lf -> 10, #cr -> 13 };
+
+/// Helper `extract_watch_probes`.
 extract_watch_probes(source: Utf8String) -> [WatchProbeSite] {
   bs = source.bytes();
   n = bs.len;
@@ -161,13 +164,15 @@ extract_watch_probes(source: Utf8String) -> [WatchProbeSite] {
     while pos < n;
     nl = loop {
       initial .j = pos;
-      while j < n && (bs[j] else #outOfBounds -> 0) != 10;
+      while j < n && (bs[j] else #outOfBounds -> 0) != ASCII_NL[#lf];
       j' = j + 1;
     }.j;
     line_end = if nl < n then nl + 1 else n;
     trim_end = loop {
       initial .e = nl;
-      while e > pos && ((bs[e - 1] else #outOfBounds -> 0) == 10 || (bs[e - 1] else #outOfBounds -> 0) == 13);
+      while e > pos
+        && ((bs[e - 1] else #outOfBounds -> 0) == ASCII_NL[#lf]
+          || (bs[e - 1] else #outOfBounds -> 0) == ASCII_NL[#cr]);
       e' = e - 1;
     }.e;
     line = bytes_slice_str(bs, pos, trim_end);

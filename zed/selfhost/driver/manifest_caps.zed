@@ -21,6 +21,9 @@ import rt.word_atoms.{u32_max, u64_max};
 
 import zir.arr.{get_str};
 
+/// Port range and nanosecond scaling constants for manifest capability derivation.
+local CAP_LIMITS = { #max_port -> 65535, #ns_per_ms -> 1000000 };
+
 /// Explicit per-invocation resource bounds for a Zed program (`zed_rt::MainLimits`).
 ///
 /// ## Fields
@@ -195,8 +198,8 @@ local apply_capability_grant(
       (caps with { read_paths = rp, write_paths = wp }, pmu_enabled)
     }
   } else if kind == "Socket" {
-    v4 = NetGrant(host: "127.0.0.1", port_start: 0, port_end: 65535);
-    v6 = NetGrant(host: "::1", port_start: 0, port_end: 65535);
+    v4 = NetGrant(host: "127.0.0.1", port_start: 0, port_end: CAP_LIMITS[#max_port]);
+    v6 = NetGrant(host: "::1", port_start: 0, port_end: CAP_LIMITS[#max_port]);
     nc = push_dedup_net(push_dedup_net(caps.net_connect, v4), v6);
     nl = push_dedup_net(push_dedup_net(caps.net_listen, v4), v6);
     (caps with { net_connect = nc, net_listen = nl }, pmu_enabled)
@@ -243,8 +246,8 @@ parse_manifest_limits(options: [Utf8String]) -> MainLimits = loop i {
       raw -> match parse_dec_uint(raw) {
         #none -> lim,
         #some(n) -> if n <= u64_max() {
-          scaled = n * 1000000;
-          ns = if scaled > u64_max() then u64_max() else scaled;
+          ns_per_ms = CAP_LIMITS[#ns_per_ms];
+          ns = if n > u64_max() div ns_per_ms then u64_max() else n * ns_per_ms;
           main_limits_with_wall_ns(lim, ns)
         } else { lim },
       },

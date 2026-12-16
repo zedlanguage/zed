@@ -14,6 +14,9 @@ import resolve.deps.text.{int_to_str, str_join, str_slice_bytes};
 
 import zir.arr.{get_int, get_str};
 
+/// Path delimiter, hex width, and temp-file retry constants for atomic writes.
+local ATOMIC_CONST = { #hex_pad -> 16, #slash -> 47, #temp_attempts -> 1024 };
+
 /// One file write specification `(dest_path, bytes)` for atomic batch publishing.
 ///
 /// ## Fields
@@ -51,6 +54,27 @@ struct VirtualFsState { files: Map(Utf8String, [int]), dirs: Set(Utf8String), ne
 /// Empty virtual filesystem state.
 virtual_fs_new() -> VirtualFsState = VirtualFsState(files: Map(), dirs: Set(), next_seq: 0);
 
+/// Sets [path] -> [data] inside [fs] while keeping `fs.files` uniquely owned (RC=1).
+local fs_set_file(fs: VirtualFsState, path: Utf8String, data: [int]) -> VirtualFsState {
+  files = fs.files;
+  fs0 = fs with { files = Map() };
+  fs0 with { files = files.set(path, data) }
+}
+
+/// Removes [path] from [fs] while keeping `fs.files` uniquely owned (RC=1).
+local fs_remove_file(fs: VirtualFsState, path: Utf8String) -> VirtualFsState {
+  files = fs.files;
+  fs0 = fs with { files = Map() };
+  fs0 with { files = files.remove(path) }
+}
+
+/// Replaces [dst] with [data] and removes [src] in [fs] at RC=1.
+local fs_move_file(fs: VirtualFsState, src: Utf8String, dst: Utf8String, data: [int]) -> VirtualFsState {
+  files = fs.files;
+  fs0 = fs with { files = Map() };
+  fs0 with { files = files.remove(src).set(dst, data) }
+}
+
 /// Returns the parent directory prefix of [path] (or `"."` when no `'/'` exists).
 ///
 /// ## Params
@@ -59,7 +83,7 @@ virtual_fs_new() -> VirtualFsState = VirtualFsState(files: Map(), dirs: Set(), n
 /// ## Returns
 /// Parent directory path.
 temp_parent_dir(path: Utf8String) -> Utf8String {
-  idx = str_rfind_byte(path, 47);
+  idx = str_rfind_byte(path, ATOMIC_CONST[#slash]);
   if idx < 0 { "." } else if idx == 0 { "/" } else { str_slice_bytes(path, 0, idx) }
 }
 
@@ -75,7 +99,7 @@ temp_parent_dir(path: Utf8String) -> Utf8String {
 /// Bounded-length sibling temporary path.
 format_sibling_temp_path(dest: Utf8String, prefix: Utf8String, pid: int, seq: int) -> Utf8String {
   dir = temp_parent_dir(dest);
-  name = prefix ++ int_to_str(pid) ++ "-" ++ uint_to_hex_padded(seq, 16) ++ ".tmp";
+  name = prefix ++ int_to_str(pid) ++ "-" ++ uint_to_hex_padded(seq, ATOMIC_CONST[#hex_pad]) ++ ".tmp";
   if dir == "/" { "/" ++ name } else { dir ++ "/" ++ name }
 }
 
@@ -154,11 +178,11 @@ local stage_batch(fs: VirtualFsState, specs: [FileWriteSpec], pid: int) -> #ok(
       } else {
         bak_res = match cur.files.get(sp.dest) {
           #notFound -> #ok((cur, #none)),
-          orig -> match allocate_unique_temp(cur, sp.dest, ".zedc-bak-", pid, 1024) {
+          orig -> match allocate_unique_temp(cur, sp.dest, ".zedc-bak-", pid, ATOMIC_CONST[#temp_attempts]) {
             #err(e) -> #err(e),
             #ok(p) -> {
               (c1, bp) = p;
-              #ok((c1 with { files = c1.files.set(bp, orig) }, bp))
+              #ok((fs_set_file(c1, bp, orig), bp))
             },
           },
         };
@@ -166,11 +190,11 @@ local stage_batch(fs: VirtualFsState, specs: [FileWriteSpec], pid: int) -> #ok(
           #err(e) -> (cur, out, e),
           #ok(bp_pair) -> {
             (c2, bak_opt) = bp_pair;
-            match allocate_unique_temp(c2, sp.dest, ".zedc-tmp-", pid, 1024) {
+            match allocate_unique_temp(c2, sp.dest, ".zedc-tmp-", pid, ATOMIC_CONST[#temp_attempts]) {
               #err(e) -> (c2, out, e),
               #ok(tp_pair) -> {
                 (c3, tp) = tp_pair;
-                c4 = c3 with { files = c3.files.set(tp, sp.bytes) };
+                c4 = fs_set_file(c3, tp, sp.bytes);
                 entry = StagedWriteEntry(
                   dest: sp.dest,
                   staged_path: tp,
@@ -199,9 +223,8 @@ local cleanup_armed_temps(fs: VirtualFsState, entries: [StagedWriteEntry]) -> Vi
   cur' = match entries[i] {
     #outOfBounds -> cur,
     e -> {
-      f1 = if e.staged_armed then cur.files.remove(e.staged_path) else cur.files;
-      f2 = if e.backup_armed { match e.backup_path { #none -> f1, bp -> f1.remove(bp) } } else { f1 };
-      cur with { files = f2 }
+      c1 = if e.staged_armed then fs_remove_file(cur, e.staged_path) else cur;
+      if e.backup_armed { match e.backup_path { #none -> c1, bp -> fs_remove_file(c1, bp) } } else { c1 }
     },
   };
 }.cur;
@@ -242,12 +265,9 @@ atomic_write_batch_virtual(
               (cur, entries, published, #errIo("injected publish failure"))
             } else {
               bytes = cur.files.get(item.staged_path) else #notFound -> [];
-              f2 = cur.files.remove(item.staged_path).set(item.dest, bytes);
               disarmed = item with { staged_armed = false };
-              e2 = if i >= 0 && i < entries.len { entries.set(i, disarmed) else #outOfBounds -> [] } else {
-                entries
-              };
-              (cur with { files = f2 }, e2, published.push(i), err)
+              e2 = entries.set(i, disarmed) else #outOfBounds -> [];
+              (fs_move_file(cur, item.staged_path, item.dest, bytes), e2, published.push(i), err)
             },
           };
           cur' = nc;
@@ -290,20 +310,17 @@ local rollback_published_virtual(fs: VirtualFsState, entries: [StagedWriteEntry]
       item -> match item.backup_path {
         #none -> if cur.dirs.contains(item.dest) {
           (cur, ents, fails.push("rollback failed to remove new file `" ++ item.dest ++ "`"))
-        } else { (cur with { files = cur.files.remove(item.dest) }, ents, fails) },
+        } else { (fs_remove_file(cur, item.dest), ents, fails) },
         bp -> if cur.dirs.contains(item.dest) {
           kept = item with { backup_armed = false };
-          e2 = if idx >= 0 && idx < ents.len { ents.set(idx, kept) else #outOfBounds -> [] } else { ents };
+          e2 = ents.set(idx, kept) else #outOfBounds -> [];
           msg = "rollback failed for `" ++ item.dest ++ "`; backup preserved at `" ++ bp ++ "`";
           (cur, e2, fails.push(msg))
         } else {
           orig = cur.files.get(bp) else #notFound -> [];
-          f2 = cur.files.remove(bp).set(item.dest, orig);
           disarmed = item with { backup_armed = false };
-          e2 = if idx >= 0 && idx < ents.len { ents.set(idx, disarmed) else #outOfBounds -> [] } else {
-            ents
-          };
-          (cur with { files = f2 }, e2, fails)
+          e2 = ents.set(idx, disarmed) else #outOfBounds -> [];
+          (fs_move_file(cur, bp, item.dest, orig), e2, fails)
         },
       },
     };

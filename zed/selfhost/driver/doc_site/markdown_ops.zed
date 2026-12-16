@@ -28,7 +28,21 @@ local MAX_HEADING_LEVEL = 6;
 local MAX_OL_DIGITS = 9;
 
 /// ASCII byte constants for Markdown block scanning.
-local BLK_BYTE = { #space -> 32, #hash -> 35, #minus -> 45, #colon -> 58, #tick -> 96, #tilde -> 126 };
+local BLK_BYTE = {
+  #tab -> 9,
+  #space -> 32,
+  #hash -> 35,
+  #rparen -> 41,
+  #star -> 42,
+  #plus -> 43,
+  #comma -> 44,
+  #minus -> 45,
+  #dot -> 46,
+  #colon -> 58,
+  #under -> 95,
+  #tick -> 96,
+  #tilde -> 126,
+};
 
 /// Column alignment in a GFM Markdown table.
 ///
@@ -111,15 +125,15 @@ local parse_fence_info(info: Utf8String) -> (Utf8String, [Utf8String]) {
       initial .acc: [Utf8String] = [];
       while i < bs.len;
       b = bs[i] else #outOfBounds -> 0;
-      if b is int[9, 32, 44] {
+      if b == BLK_BYTE[#tab] || b == BLK_BYTE[#space] || b == BLK_BYTE[#comma] {
         i' = i + 1;
       } else {
         end = loop {
           initial .p = i;
           while p < bs.len
-            && (bs[p] else #outOfBounds -> 0) != 44
-            && (bs[p] else #outOfBounds -> 0) != 32
-            && (bs[p] else #outOfBounds -> 0) != 9;
+            && (bs[p] else #outOfBounds -> 0) != BLK_BYTE[#comma]
+            && (bs[p] else #outOfBounds -> 0) != BLK_BYTE[#space]
+            && (bs[p] else #outOfBounds -> 0) != BLK_BYTE[#tab];
           p' = p + 1;
         }.p;
         acc' = acc.push(str_to_lower_ascii(str_slice_byte(info, i, end)));
@@ -183,8 +197,8 @@ is_thematic_break(trimmed: Utf8String) -> bool {
     initial .ok = true;
     while i < bs.len && ok;
     b = bs[i] else #outOfBounds -> 0;
-    if !(b is int[9, 32]) {
-      if b is int[42, 45, 95] {
+    if b != BLK_BYTE[#tab] && b != BLK_BYTE[#space] {
+      if b == BLK_BYTE[#star] || b == BLK_BYTE[#minus] || b == BLK_BYTE[#under] {
         if marker == 0 {
           marker' = b;
           count' = count + 1;
@@ -207,7 +221,8 @@ try_atx_heading(trimmed: Utf8String) -> MdBlock | #none {
   if level < 1 || level > MAX_HEADING_LEVEL { #none } else {
     rest = str_slice_byte(trimmed, level, trimmed.byte_len);
     rb = rest.bytes();
-    if rb.len > 0 && !((rb[0] else #outOfBounds -> 0) is int[9, 32]) { #none } else {
+    b0 = rb[0] else #outOfBounds -> 0;
+    if rb.len > 0 && b0 != BLK_BYTE[#tab] && b0 != BLK_BYTE[#space] { #none } else {
       t1 = str_trim(rest);
       end_no_hash = loop {
         initial .p = t1.byte_len;
@@ -344,9 +359,11 @@ detect_list_marker(line: Utf8String) -> ListMarker | #none {
   indent = count_leading_byte(line, BLK_BYTE[#space]);
   rest = str_slice_byte(line, indent, line.byte_len);
   bs = rest.bytes();
+  b0 = bs[0] else #outOfBounds -> 0;
+  b1 = bs[1] else #outOfBounds -> 0;
   if bs.len >= 2
-    && (bs[0] else #outOfBounds -> 0) is int[42, 43, 45]
-    && (bs[1] else #outOfBounds -> 0) is int[9, 32] {
+    && (b0 == BLK_BYTE[#star] || b0 == BLK_BYTE[#plus] || b0 == BLK_BYTE[#minus])
+    && (b1 == BLK_BYTE[#tab] || b1 == BLK_BYTE[#space]) {
     ListMarker(indent:, ordered: false, start: 1, content_col: indent + 2)
   } else {
     digits = loop {
@@ -357,8 +374,10 @@ detect_list_marker(line: Utf8String) -> ListMarker | #none {
     if digits > 0
       && digits <= MAX_OL_DIGITS
       && digits + 1 < bs.len
-      && ((bs[digits] else #outOfBounds -> 0) == 46 || (bs[digits] else #outOfBounds -> 0) == 41)
-      && ((bs[digits + 1] else #outOfBounds -> 0) == 32 || (bs[digits + 1] else #outOfBounds -> 0) == 9) {
+      && ((bs[digits] else #outOfBounds -> 0) == BLK_BYTE[#dot]
+        || (bs[digits] else #outOfBounds -> 0) == BLK_BYTE[#rparen])
+      && ((bs[digits + 1] else #outOfBounds -> 0) == BLK_BYTE[#space]
+        || (bs[digits + 1] else #outOfBounds -> 0) == BLK_BYTE[#tab]) {
       st_num = match parse_uint_ascii(str_slice_byte(rest, 0, digits)) { #none -> 1, n -> n };
       ListMarker(indent:, ordered: true, start: st_num, content_col: indent + digits + 2)
     } else { #none }

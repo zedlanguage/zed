@@ -188,22 +188,33 @@ filter_completions_by_prefix(
 local item_ranks_before(a: LspCompletionItem, b: LspCompletionItem) -> bool = if a.sort_priority
   != b.sort_priority { a.sort_priority < b.sort_priority } else { a.label < b.label };
 
+/// Sentinel [LspCompletionItem] for unreachable array-index fallbacks.
+local completion_item_sentinel() -> LspCompletionItem = LspCompletionItem(
+  label: "",
+  kind: #compVariable,
+  detail: "",
+  type_matches_expected: false,
+  sort_priority: 0,
+);
+
+/// Returns `true` iff [a] orders `<=` [b] by `(sort_priority, label)`.
+local item_ranks_le(a: LspCompletionItem, b: LspCompletionItem) -> bool = if a.sort_priority
+  != b.sort_priority { a.sort_priority < b.sort_priority } else { a.label <= b.label };
+
 /// Deduplicates completion candidates by `label` (keeping best `sort_priority`) and sorts deterministically.
 dedup_and_rank_completions(items: [LspCompletionItem]) -> [LspCompletionItem] {
   dedup = loop i {
     initial .best: Map(Utf8String, LspCompletionItem) = Map();
     initial .keys: [Utf8String] = [];
     while i < items.len;
-    best' = match items[i] {
-      #outOfBounds -> best,
-      it -> match best[it.label] {
+    it = items[i];
+    if it is LspCompletionItem {
+      existing = best[it.label];
+      keys' = match existing { #notFound -> keys.push(it.label), _ -> keys };
+      best' = match existing {
         #notFound -> best.set(it.label, it),
         prev -> if item_ranks_before(it, prev) { best.set(it.label, it) } else { best },
-      },
-    };
-    keys' = match items[i] {
-      #outOfBounds -> keys,
-      it -> match best[it.label] { #notFound -> keys.push(it.label), _ -> keys },
+      };
     };
   };
   collected = loop i {
@@ -214,34 +225,64 @@ dedup_and_rank_completions(items: [LspCompletionItem]) -> [LspCompletionItem] {
       k -> match dedup.best[k] { #notFound -> arr, it -> arr.push(it) },
     };
   };
-  insert_sort_completions(collected.arr)
+  sort_completions(collected.arr)
 }
 
-/// Stable insertion sort over completion items by [item_ranks_before].
-local insert_sort_completions(xs: [LspCompletionItem]) -> [LspCompletionItem] {
-  fin = loop i {
-    initial .sorted: [LspCompletionItem] = [];
-    while i < xs.len;
-    sorted' = match xs[i] { #outOfBounds -> sorted, it -> insert_one_completion(sorted, it) };
-  };
-  fin.sorted
-}
-
-/// Inserts [item] into already-sorted [xs] in deterministic rank order.
-local insert_one_completion(xs: [LspCompletionItem], item: LspCompletionItem) -> [LspCompletionItem] {
-  fin = loop i {
-    initial .out: [LspCompletionItem] = [];
-    initial .placed = false;
-    while i < xs.len;
-    cur_opt = xs[i] else #outOfBounds -> item;
-    if !placed && item_ranks_before(item, cur_opt) {
-      out' = out.push(item).push(cur_opt);
-      placed' = true;
+/// Merges two adjacent sorted runs `[lo, mid)` and `[mid, hi)` of [src] into [dst].
+local merge_completion_run(
+  src: [LspCompletionItem],
+  lo: int,
+  mid: int,
+  hi: int,
+  dst: [LspCompletionItem],
+) -> [LspCompletionItem] {
+  def_c = completion_item_sentinel();
+  loop {
+    initial i = lo;
+    initial j = mid;
+    initial .out = dst;
+    while i < mid || j < hi;
+    if i < mid && j < hi {
+      a = src[i] else #outOfBounds -> def_c;
+      b = src[j] else #outOfBounds -> def_c;
+      if item_ranks_le(a, b) {
+        out' = out.push(a);
+        i' = i + 1;
+      } else {
+        out' = out.push(b);
+        j' = j + 1;
+      };
+    } else if i < mid {
+      out' = out.push(src[i] else #outOfBounds -> def_c);
+      i' = i + 1;
     } else {
-      out' = out.push(cur_opt);
+      out' = out.push(src[j] else #outOfBounds -> def_c);
+      j' = j + 1;
     };
-  };
-  if fin.placed { fin.out } else { fin.out.push(item) }
+  }.out
+}
+
+/// Stable iterative `O(n log n)` bottom-up merge sort over completion items by `(sort_priority, label)`.
+local sort_completions(xs: [LspCompletionItem]) -> [LspCompletionItem] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .dst: [LspCompletionItem] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        dst' = merge_completion_run(cur, lo, mid, hi, dst);
+        lo' = hi;
+      }.dst;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
 }
 
 /// Builds deduplicated, type-ranked lexical scope completions matching [prefix] and [expected_type].

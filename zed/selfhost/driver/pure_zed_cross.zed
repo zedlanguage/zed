@@ -73,19 +73,19 @@ cross_build_config_for_triple(triple: ReleaseTargetTriple) -> CrossBuildConfig =
 );
 
 /// Reads a single byte from [bytes] at [i], or `0` when out of bounds.
-local byte_at(bytes: [int], i: int) -> int = bytes[i] else #outOfBounds -> 0;
+local read_byte(bytes: [int], i: int) -> int = bytes[i] else #outOfBounds -> 0;
 
 /// Reads a little-endian 16-bit unsigned integer at [off].
-local u16_le(bytes: [int], off: int) -> int = byte_at(bytes, off) + byte_at(bytes, off + 1) * 256;
+local u16_le(bytes: [int], off: int) -> int = read_byte(bytes, off) + read_byte(bytes, off + 1) * 256;
 
 /// Reads a little-endian 32-bit unsigned integer at [off].
 local u32_le(bytes: [int], off: int) -> int = u16_le(bytes, off) + u16_le(bytes, off + 2) * 65536;
 
 /// Reads a big-endian 32-bit unsigned integer at [off].
-local u32_be(bytes: [int], off: int) -> int = byte_at(bytes, off) * 16777216
-  + byte_at(bytes, off + 1) * 65536
-  + byte_at(bytes, off + 2) * 256
-  + byte_at(bytes, off + 3);
+local u32_be(bytes: [int], off: int) -> int = read_byte(bytes, off) * 16777216
+  + read_byte(bytes, off + 1) * 65536
+  + read_byte(bytes, off + 2) * 256
+  + read_byte(bytes, off + 3);
 
 /// Returns `true` iff [bytes] contains big-endian 32-bit [magic].
 local contains_u32_be(bytes: [int], magic: int) -> bool = loop i {
@@ -96,50 +96,86 @@ local contains_u32_be(bytes: [int], magic: int) -> bool = loop i {
   };
 }.hit;
 
+/// Named constant `BIN_HDR`.
+local BIN_HDR = {
+  #elf_min_len -> 64,
+  #elf_mag0 -> 127,
+  #elf_mag1 -> 69,
+  #elf_mag2 -> 76,
+  #elf_mag3 -> 70,
+  #elf_class64 -> 2,
+  #elf_mach_off -> 18,
+  #elf_em_x86_64 -> 62,
+  #elf_em_aarch64 -> 183,
+  #macho_min_len -> 32,
+  #macho_magic64 -> 4277009103,
+  #macho_csmagic_sig -> 4208856256,
+  #macho_csmagic_dir -> 4208856066,
+  #macho_cpu_x86_64 -> 16777223,
+  #macho_cpu_arm64 -> 16777228,
+  #pe_min_len -> 64,
+  #pe_mz0 -> 77,
+  #pe_mz1 -> 90,
+  #pe_lfanew_off -> 60,
+  #pe_sig0 -> 80,
+  #pe_sig1 -> 69,
+  #pe_opt_magic_pe32p -> 523,
+  #pe_mach_amd64 -> 34404,
+  #pe_mach_arm64 -> 43620,
+  #wasm_min_len -> 8,
+  #wasm_a -> 97,
+  #wasm_s -> 115,
+  #wasm_m -> 109,
+  #wasm_ver -> 1,
+};
+
 /// Validates an ELF64 header against expected `e_machine` [want_mach].
 local audit_elf_hdr(bytes: [int], want_mach: int) -> #ok | #err(Utf8String) {
-  ok = bytes.len >= 64
-    && byte_at(bytes, 0) == 127
-    && byte_at(bytes, 1) == 69
-    && byte_at(bytes, 2) == 76
-    && byte_at(bytes, 3) == 70
-    && byte_at(bytes, 4) == 2
-    && u16_le(bytes, 18) == want_mach;
+  ok = bytes.len >= BIN_HDR[#elf_min_len]
+    && read_byte(bytes, 0) == BIN_HDR[#elf_mag0]
+    && read_byte(bytes, 1) == BIN_HDR[#elf_mag1]
+    && read_byte(bytes, 2) == BIN_HDR[#elf_mag2]
+    && read_byte(bytes, 3) == BIN_HDR[#elf_mag3]
+    && read_byte(bytes, 4) == BIN_HDR[#elf_class64]
+    && u16_le(bytes, BIN_HDR[#elf_mach_off]) == want_mach;
   if ok then #ok else #err("cross-target ELF64 header/machine check failed")
 }
 
 /// Validates a Mach-O 64 header, [want_cpu], and ad-hoc `LC_CODE_SIGNATURE` magic.
 local audit_macho_hdr(bytes: [int], want_cpu: int) -> #ok | #err(Utf8String) {
-  hdr_ok = bytes.len >= 32 && u32_le(bytes, 0) == 4277009103 && u32_le(bytes, 4) == want_cpu;
-  sig_ok = contains_u32_be(bytes, 4208856256) && contains_u32_be(bytes, 4208856066);
+  hdr_ok = bytes.len >= BIN_HDR[#macho_min_len]
+    && u32_le(bytes, 0) == BIN_HDR[#macho_magic64]
+    && u32_le(bytes, 4) == want_cpu;
+  sig_ok = contains_u32_be(bytes, BIN_HDR[#macho_csmagic_sig])
+    && contains_u32_be(bytes, BIN_HDR[#macho_csmagic_dir]);
   if hdr_ok && sig_ok then #ok else #err("cross-target Mach-O 64 header/signature check failed")
 }
 
 /// Validates a PE32+ header (`MZ`, `PE\0\0`, [want_mach], `0x020B`).
 local audit_pe_hdr(bytes: [int], want_mach: int) -> #ok | #err(Utf8String) {
-  if bytes.len < 64 || byte_at(bytes, 0) != 77 || byte_at(bytes, 1) != 90 {
-    #err("cross-target PE32+ missing MZ header")
-  } else {
-    off = u32_le(bytes, 60);
+  if bytes.len < BIN_HDR[#pe_min_len]
+    || read_byte(bytes, 0) != BIN_HDR[#pe_mz0]
+    || read_byte(bytes, 1) != BIN_HDR[#pe_mz1] { #err("cross-target PE32+ missing MZ header") } else {
+    off = u32_le(bytes, BIN_HDR[#pe_lfanew_off]);
     ok = off + 26 <= bytes.len
-      && byte_at(bytes, off) == 80
-      && byte_at(bytes, off + 1) == 69
-      && byte_at(bytes, off + 2) == 0
-      && byte_at(bytes, off + 3) == 0
+      && read_byte(bytes, off) == BIN_HDR[#pe_sig0]
+      && read_byte(bytes, off + 1) == BIN_HDR[#pe_sig1]
+      && read_byte(bytes, off + 2) == 0
+      && read_byte(bytes, off + 3) == 0
       && u16_le(bytes, off + 4) == want_mach
-      && u16_le(bytes, off + 24) == 523;
+      && u16_le(bytes, off + 24) == BIN_HDR[#pe_opt_magic_pe32p];
     if ok then #ok else #err("cross-target PE32+ signature/machine mismatch")
   }
 }
 
 /// Validates a Wasm32 binary header (`\0asm\x01\0\0\0`).
 local audit_wasm_hdr(bytes: [int]) -> #ok | #err(Utf8String) {
-  ok = bytes.len >= 8
-    && byte_at(bytes, 0) == 0
-    && byte_at(bytes, 1) == 97
-    && byte_at(bytes, 2) == 115
-    && byte_at(bytes, 3) == 109
-    && u32_le(bytes, 4) == 1;
+  ok = bytes.len >= BIN_HDR[#wasm_min_len]
+    && read_byte(bytes, 0) == 0
+    && read_byte(bytes, 1) == BIN_HDR[#wasm_a]
+    && read_byte(bytes, 2) == BIN_HDR[#wasm_s]
+    && read_byte(bytes, 3) == BIN_HDR[#wasm_m]
+    && u32_le(bytes, 4) == BIN_HDR[#wasm_ver];
   if ok then #ok else #err("cross-target wasm32-wasi invalid header")
 }
 
@@ -147,12 +183,12 @@ local audit_wasm_hdr(bytes: [int]) -> #ok | #err(Utf8String) {
 ///
 /// Mirrors `pure_zed_be::cross::audit_cross_binary`.
 audit_cross_binary(triple: ReleaseTargetTriple, bytes: [int]) -> #ok | #err(Utf8String) = match triple {
-  #x86_64Linux -> audit_elf_hdr(bytes, 62),
-  #aarch64Linux -> audit_elf_hdr(bytes, 183),
-  #x86_64Macos -> audit_macho_hdr(bytes, 16777223),
-  #aarch64Macos -> audit_macho_hdr(bytes, 16777228),
-  #x86_64Windows -> audit_pe_hdr(bytes, 34404),
-  #aarch64Windows -> audit_pe_hdr(bytes, 43620),
+  #x86_64Linux -> audit_elf_hdr(bytes, BIN_HDR[#elf_em_x86_64]),
+  #aarch64Linux -> audit_elf_hdr(bytes, BIN_HDR[#elf_em_aarch64]),
+  #x86_64Macos -> audit_macho_hdr(bytes, BIN_HDR[#macho_cpu_x86_64]),
+  #aarch64Macos -> audit_macho_hdr(bytes, BIN_HDR[#macho_cpu_arm64]),
+  #x86_64Windows -> audit_pe_hdr(bytes, BIN_HDR[#pe_mach_amd64]),
+  #aarch64Windows -> audit_pe_hdr(bytes, BIN_HDR[#pe_mach_arm64]),
   #wasm32Wasi -> audit_wasm_hdr(bytes),
 };
 

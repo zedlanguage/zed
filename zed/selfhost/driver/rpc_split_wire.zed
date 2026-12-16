@@ -318,10 +318,13 @@ snapshot_corpus_30_store(srv: WiredServerState) -> WiredServerSnapshot {
   )
 }
 
+/// Named constant `WIRE_BYTE_LF`.
+local WIRE_BYTE_LF = 10;
+
 /// Splits [input] into lines matching Rust `str::lines()`.
 local split_wire_lines(input: Utf8String) -> [Utf8String] = if input.byte_len == 0 { [] } else {
-  raw = str_split_byte(input, 10);
-  ends_nl = str_byte(input, input.byte_len - 1) == 10;
+  raw = str_split_byte(input, WIRE_BYTE_LF);
+  ends_nl = str_byte(input, input.byte_len - 1) == WIRE_BYTE_LF;
   lim = if ends_nl then raw.len - 1 else raw.len;
   loop i {
     initial .out: [Utf8String] = [];

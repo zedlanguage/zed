@@ -6,7 +6,7 @@ import intern.interner.{StringInterner, interner_resolve};
 
 import resolve.deps.text.{int_to_str, str_join, str_strip_prefix};
 
-import syntax.ast.{AstArena, arena_decl, arena_expr};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr};
 
 import syntax.ast.decl_item.{TestCase};
 
@@ -17,6 +17,9 @@ import syntax.ast.ids.{DeclId, ExprId};
 import syntax.format.{format_expr_with_mode};
 
 import zir.arr.{get_int, get_str};
+
+/// ASCII line-feed (`\n`) byte value.
+local ASCII_LF = 10;
 
 /// Outcome of executing a single Zed test case (`zed_driver::TestCaseOutcome`).
 ///
@@ -147,41 +150,41 @@ build_test_harness(source: Utf8String, decls: [TestDeclSpec], existing_syms: Set
   Utf8String,
   [PlannedTest],
 ) {
-  base = if source.byte_len > 0 && (source.byte_at(source.byte_len - 1) else #outOfBounds -> 0) == 10 {
+  base = if source.byte_len > 0 && (source.byte_at(source.byte_len - 1) else #outOfBounds -> 0) == ASCII_LF {
     source
   } else { source ++ "\n" };
   st = loop i {
-    initial .h = base;
+    initial .chunks: [Utf8String] = [base];
     initial .planned: [PlannedTest] = [];
     initial idx = 0;
     while i < decls.len;
-    (nh, np, nidx) = match decls[i] {
-      #outOfBounds -> (h, planned, idx),
-      d -> append_decl_test_wrappers(d, existing_syms, h, planned, idx),
+    (nc, np, nidx) = match decls[i] {
+      #outOfBounds -> (chunks, planned, idx),
+      d -> append_decl_test_wrappers(d, existing_syms, chunks, planned, idx),
     };
-    h' = nh;
+    chunks' = nc;
     planned' = np;
     idx' = nidx;
   };
-  (st.h, st.planned)
+  (str_join(st.chunks, ""), st.planned)
 }
 
 /// Appends wrapper declarations for one function or method [d].
 local append_decl_test_wrappers(
   d: TestDeclSpec,
   existing_syms: Set(Utf8String),
-  harness: Utf8String,
+  chunks: [Utf8String],
   planned: [PlannedTest],
   start_idx: int,
-) -> (Utf8String, [PlannedTest], int) = match d.receiver_name {
+) -> ([Utf8String], [PlannedTest], int) = match d.receiver_name {
   #none -> if d.rows.len > 0 {
     st = loop r {
-      initial .h = harness;
+      initial .ch = chunks;
       initial .pl = planned;
       initial .idx = start_idx;
       while r < d.rows.len;
-      (nh, npl, nidx) = match d.rows[r] {
-        #outOfBounds -> (h, pl, idx),
+      (nch, npl, nidx) = match d.rows[r] {
+        #outOfBounds -> (ch, pl, idx),
         row -> {
           args = format_test_args(row.input_items, d.param_count);
           (afn, efn, nx) = next_fresh_test_pair(existing_syms, idx);
@@ -196,45 +199,45 @@ local append_decl_test_wrappers(
             ++ row.expected_expr
             ++ ";\n";
           pt = PlannedTest(label: d.name ++ "[" ++ int_to_str(r) ++ "]", actual_fn: afn, expect_fn: efn);
-          (h ++ add, pl.push(pt), nx)
+          (ch.push(add), pl.push(pt), nx)
         },
       };
-      h' = nh;
+      ch' = nch;
       pl' = npl;
       idx' = nidx;
     };
-    (st.h, st.pl, st.idx)
+    (st.ch, st.pl, st.idx)
   } else {
     is_test_fn = d.param_count == 0 && match str_strip_prefix(d.name, "test_") { #none -> false, _ -> true };
     if is_test_fn {
       (afn, efn, nx) = next_fresh_test_pair(existing_syms, start_idx);
       add = afn ++ "() = " ++ d.name ++ "();\n" ++ efn ++ "() = true;\n";
       pt = PlannedTest(label: d.name, actual_fn: afn, expect_fn: efn);
-      (harness ++ add, planned.push(pt), nx)
-    } else { (harness, planned, start_idx) }
+      (chunks.push(add), planned.push(pt), nx)
+    } else { (chunks, planned, start_idx) }
   },
-  rname -> if d.rows.len == 0 { (harness, planned, start_idx) } else {
+  rname -> if d.rows.len == 0 { (chunks, planned, start_idx) } else {
     st = loop r {
-      initial .h = harness;
+      initial .ch = chunks;
       initial .pl = planned;
       initial .idx = start_idx;
       while r < d.rows.len;
-      (nh, npl, nidx) = match d.rows[r] {
-        #outOfBounds -> (h, pl, idx),
+      (nch, npl, nidx) = match d.rows[r] {
+        #outOfBounds -> (ch, pl, idx),
         row -> {
           call_e = format_method_test_call(d.name, row.input_items, d.param_count);
           (afn, efn, nx) = next_fresh_test_pair(existing_syms, idx);
           add = afn ++ "() = " ++ call_e ++ ";\n" ++ efn ++ "() = " ++ row.expected_expr ++ ";\n";
           lbl = rname ++ "." ++ d.name ++ "[" ++ int_to_str(r) ++ "]";
           pt = PlannedTest(label: lbl, actual_fn: afn, expect_fn: efn);
-          (h ++ add, pl.push(pt), nx)
+          (ch.push(add), pl.push(pt), nx)
         },
       };
-      h' = nh;
+      ch' = nch;
       pl' = npl;
       idx' = nidx;
     };
-    (st.h, st.pl, st.idx)
+    (st.ch, st.pl, st.idx)
   },
 };
 
@@ -457,6 +460,15 @@ build_test_harness_with_mode(
     while i < interner.strings.len;
     s' = s.insert(get_str(interner.strings, i, ""));
   }.s;
-  decls = extract_test_decls_with_mode(arena, top_decls, interner, mode);
+  user_decls = loop i {
+    initial .out: [DeclId] = [];
+    while i < top_decls.len;
+    raw_id = get_int(top_decls, i, -1);
+    in_user = match arena_decl_span(arena, raw_id) { #none -> true, sp -> sp.start.raw < source.byte_len };
+    if in_user {
+      out' = out.push(raw_id);
+    };
+  }.out;
+  decls = extract_test_decls_with_mode(arena, user_decls, interner, mode);
   build_test_harness(source, decls, existing)
 }

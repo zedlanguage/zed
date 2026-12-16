@@ -15,6 +15,8 @@ import driver.live_eval.interp_cast_str.{
 
 import driver.s1_core.text.{dec_str};
 
+import zir.bytes.{byte_list_to_str};
+
 import zir.ir_ops.{PrimOp};
 
 /// Checks [needed] bytes against [remaining] memory budget.
@@ -376,19 +378,9 @@ local eval_str_slice_bytes_prim(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, r
       #vAtom(_) -> #ok(v),
       #vBytes(raw) -> match check_prim_mem(raw.len, rem) {
         #err(e) -> #err(e),
-        #ok -> {
-          st = loop i {
-            initial .acc = "";
-            initial .bad = false;
-            while i < raw.len && !bad;
-            b = raw[i] else #outOfBounds -> -1;
-            if b >= 0 && b <= 127 {
-              acc' = acc ++ from_codepoint(b);
-            } else {
-              bad' = true;
-            };
-          };
-          if st.bad then #ok(live_val_atom(atoms.bad_encoding)) else #ok(#vStr(st.acc))
+        #ok -> match byte_list_to_str(raw) {
+          #badEncoding -> #ok(live_val_atom(atoms.bad_encoding)),
+          s -> #ok(#vStr(s)),
         },
       },
       _ -> #err(#runtimeError("StrFromBytes expects Bytes")),

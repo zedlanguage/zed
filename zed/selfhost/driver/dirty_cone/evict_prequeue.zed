@@ -1,0 +1,291 @@
+//! Full eviction-aware dirty-cone pre-queuing (`scan_evicted_forward`, `scan_active_cached_preds`,
+//! `push_evicted_derived_preds`, `push_restorable_evicted_preds`, and `pending` drain) for `DirtyConeEngine`.
+//!
+//! Mirrors: crates/zed-driver/src/dirty_cone/evict.rs
+
+import driver.dirty_cone.{ConeNodeId, cone_node_id, cone_node_spec_sentinel};
+
+import driver.dirty_cone.evict.{
+  EvictState,
+  evict_find_missing_input_root_memo,
+  evict_rebuild_ancestors,
+  push_cone_ids,
+};
+
+import driver.dirty_cone.graph.{DirtyConeGraph, graph_preds};
+
+import driver.dirty_cone.stage.{QueueItem, WaveCtx, wave_queue_push};
+
+import ds.id.{set_int};
+
+import rt.memo.{fact_addr_zero};
+
+/// Bundled stamp and eviction state threaded through [evict_prequeue_cones].
+struct PrequeueState {
+  evict: EvictState,
+  evict_scan_stamp: [int],
+  active_scan_stamp: [int],
+  propagate_stamp: [int],
+  queued_stamp: [int],
+  ctx: WaveCtx,
+}
+
+/// Returns `true` iff [node] is currently evicted and not re-staged in this wave.
+local is_evicted_node(
+  ev: EvictState,
+  staged_stamp: [int],
+  node: ConeNodeId,
+  stamp: int,
+) -> bool = (staged_stamp[node.raw] else #outOfBounds -> 0) != stamp && ev.evicted_nodes.contains(node.raw);
+
+/// Pushes all evicted derived direct predecessors of [node] onto [pending].
+///
+/// Mirrors `DirtyConeEngine::push_evicted_derived_preds`.
+local push_evicted_derived_preds(
+  g: DirtyConeGraph,
+  ev: EvictState,
+  staged_stamp: [int],
+  node: ConeNodeId,
+  stamp: int,
+  pending: [ConeNodeId],
+) -> [ConeNodeId] {
+  if (ev.evicted_derived_preds[node.raw] else #outOfBounds -> 0) == 0 { pending } else {
+    preds = graph_preds(g, node);
+    loop i {
+      initial .pnd = pending;
+      while i < preds.len;
+      pr = preds[i] else #outOfBounds -> cone_node_id(0);
+      if graph_preds(g, pr).len > 0 && is_evicted_node(ev, staged_stamp, pr, stamp) {
+        pnd' = pnd.push(pr);
+      };
+    }.pnd
+  }
+}
+
+/// Pushes evicted derived direct predecessors of cached active consumer [node] whose input roots are all
+/// present, threading [memo0] across calls for `O(|evicted_ancestors|)` total work.
+///
+/// Mirrors `DirtyConeEngine::push_restorable_evicted_preds`.
+local push_restorable_evicted_preds(
+  g: DirtyConeGraph,
+  ev: EvictState,
+  staged_stamp: [int],
+  cached_present: [bool],
+  node: ConeNodeId,
+  stamp: int,
+  pending: [ConeNodeId],
+  memo0: int ->? ConeNodeId | #none,
+) -> ([ConeNodeId], int ->? ConeNodeId | #none) {
+  if (ev.evicted_derived_preds[node.raw] else #outOfBounds -> 0) == 0 { (pending, memo0) } else {
+    preds = graph_preds(g, node);
+    st = loop i {
+      initial .pnd = pending;
+      initial .memo = memo0;
+      while i < preds.len;
+      pr = preds[i] else #outOfBounds -> cone_node_id(0);
+      if graph_preds(g, pr).len > 0 && is_evicted_node(ev, staged_stamp, pr, stamp) {
+        (miss, next_memo) = evict_find_missing_input_root_memo(
+          g,
+          pr,
+          stamp,
+          staged_stamp,
+          cached_present,
+          memo,
+        );
+        memo' = next_memo;
+        if miss is #none {
+          pnd' = pnd.push(pr);
+        };
+      };
+    };
+    (st.pnd, st.memo)
+  }
+}
+
+/// Forward-scans evicted descendants reachable from wave inputs, queuing them for propagation and collecting
+/// their evicted derived predecessors into `ctx.pending`.
+///
+/// Mirrors `DirtyConeEngine::scan_evicted_forward`.
+local scan_evicted_forward(g: DirtyConeGraph, staged_stamp: [int], st0: PrequeueState) -> (
+  PrequeueState,
+  [ConeNodeId],
+) {
+  ev = st0.evict;
+  cur_gen = ev.evict_gen;
+  def_n = cone_node_spec_sentinel();
+  empty_ns: [ConeNodeId] = [];
+  seed = loop i {
+    initial .w: [ConeNodeId] = [];
+    while i < st0.ctx.input_digests.len;
+    (in_id, _) = st0.ctx.input_digests[i] else #outOfBounds -> (cone_node_id(0), fact_addr_zero());
+    w' = push_cone_ids(w, ev.evicted_succs.get(in_id.raw) else #notFound -> empty_ns);
+  }.w;
+  fin = loop {
+    initial .ev_scan = st0.evict_scan_stamp;
+    initial .ps = st0.propagate_stamp;
+    initial .qs = st0.queued_stamp;
+    initial .ctx = st0.ctx;
+    initial .ev_prop: [ConeNodeId] = [];
+    initial work = seed;
+    while work.len > 0;
+    match work.pop() {
+      #empty -> {
+        work' = [];
+      },
+      (rest, node) -> {
+        idx = node.raw;
+        if (ev.evicted_ancestors_gen[idx] else #outOfBounds -> 0) != cur_gen
+          || (ev_scan[idx] else #outOfBounds -> 0) == ctx.stamp {
+          work' = rest;
+        } else {
+          ev_scan' = set_int(ev_scan, idx, ctx.stamp);
+          if is_evicted_node(ev, staged_stamp, node, ctx.stamp) {
+            ps' = set_int(ps, idx, ctx.stamp);
+            ev_prop' = ev_prop.push(node);
+            (qs1, q1) = if (qs[idx] else #outOfBounds -> 0) != ctx.stamp {
+              rk = (g.nodes[idx] else #outOfBounds -> def_n).rank;
+              (set_int(qs, idx, ctx.stamp), wave_queue_push(ctx.heap_q, QueueItem(rank: rk, id: node)))
+            } else { (qs, ctx.heap_q) };
+            qs' = qs1;
+            pnd1 = push_evicted_derived_preds(g, ev, staged_stamp, node, ctx.stamp, ctx.pending);
+            ctx' = ctx with { heap_q = q1, pending = pnd1 };
+          };
+          work' = push_cone_ids(rest, ev.evicted_succs.get(idx) else #notFound -> empty_ns);
+        };
+      },
+    };
+  };
+  (
+    st0 with {
+      evict_scan_stamp = fin.ev_scan,
+      propagate_stamp = fin.ps,
+      queued_stamp = fin.qs,
+      ctx = fin.ctx,
+    },
+    fin.ev_prop,
+  )
+}
+
+/// Scans cached active consumers downstream of updated inputs and propagating evicted nodes to restore their
+/// evicted derived predecessors before propagation starts.
+///
+/// Mirrors `DirtyConeEngine::scan_active_cached_preds`.
+local scan_active_cached_preds(
+  g: DirtyConeGraph,
+  staged_stamp: [int],
+  cached_present: [bool],
+  ev_prop: [ConeNodeId],
+  st0: PrequeueState,
+) -> PrequeueState {
+  if st0.ctx.updated_inputs.len == 0 && ev_prop.len == 0 { st0 } else {
+    ev = st0.evict;
+    cur_gen = ev.evict_gen;
+    empty_ns: [ConeNodeId] = [];
+    w0 = loop i {
+      initial .w: [ConeNodeId] = [];
+      while i < st0.ctx.updated_inputs.len;
+      src = st0.ctx.updated_inputs[i] else #outOfBounds -> cone_node_id(0);
+      w' = push_cone_ids(w, ev.evicted_succs.get(src.raw) else #notFound -> empty_ns);
+    }.w;
+    seed = loop i {
+      initial .w = w0;
+      while i < ev_prop.len;
+      src = ev_prop[i] else #outOfBounds -> cone_node_id(0);
+      w' = push_cone_ids(w, ev.evicted_succs.get(src.raw) else #notFound -> empty_ns);
+    }.w;
+    fin = loop {
+      initial .act_scan = st0.active_scan_stamp;
+      initial .ctx = st0.ctx;
+      initial memo: int ->? ConeNodeId | #none = Map();
+      initial work = seed;
+      while work.len > 0;
+      match work.pop() {
+        #empty -> {
+          work' = [];
+        },
+        (rest, node) -> {
+          idx = node.raw;
+          if (ev.evicted_ancestors_gen[idx] else #outOfBounds -> 0) != cur_gen
+            || (act_scan[idx] else #outOfBounds -> 0) == ctx.stamp {
+            work' = rest;
+          } else {
+            act_scan' = set_int(act_scan, idx, ctx.stamp);
+            if !is_evicted_node(ev, staged_stamp, node, ctx.stamp) {
+              if (st0.queued_stamp[idx] else #outOfBounds -> 0) == ctx.stamp {
+                pnd1 = push_evicted_derived_preds(g, ev, staged_stamp, node, ctx.stamp, ctx.pending);
+                ctx' = ctx with { pending = pnd1 };
+              } else {
+                (pnd1, memo1) = push_restorable_evicted_preds(
+                  g,
+                  ev,
+                  staged_stamp,
+                  cached_present,
+                  node,
+                  ctx.stamp,
+                  ctx.pending,
+                  memo,
+                );
+                memo' = memo1;
+                ctx' = ctx with { pending = pnd1 };
+              };
+            };
+            work' = push_cone_ids(rest, ev.evicted_succs.get(idx) else #notFound -> empty_ns);
+          };
+        },
+      };
+    };
+    st0 with { active_scan_stamp = fin.act_scan, ctx = fin.ctx }
+  }
+}
+
+/// Pre-queues evicted descendants and restores evicted derived predecessors of both evicted and cached active
+/// consumers before `propagate_dirty_cone` starts.
+///
+/// Mirrors `DirtyConeEngine::prequeue_evicted_cones`.
+evict_prequeue_cones(
+  g: DirtyConeGraph,
+  staged_stamp: [int],
+  cached_present: [bool],
+  st0: PrequeueState,
+) -> PrequeueState {
+  if st0.evict.evicted_nodes.len == 0 { st0 } else {
+    ev1 = if st0.evict.evicted_ancestors_dirty { evict_rebuild_ancestors(st0.evict, g) } else { st0.evict };
+    cur_gen = ev1.evict_gen;
+    has_hit = loop i {
+      initial .hit = false;
+      while i < st0.ctx.input_digests.len && !hit;
+      (in_id, _) = st0.ctx.input_digests[i] else #outOfBounds -> (cone_node_id(0), fact_addr_zero());
+      if (ev1.evicted_ancestors_gen[in_id.raw] else #outOfBounds -> 0) == cur_gen {
+        hit' = true;
+      };
+    }.hit;
+    if !has_hit { st0 with { evict = ev1 } } else {
+      (st1, ev_prop) = scan_evicted_forward(g, staged_stamp, st0 with { evict = ev1 });
+      st2 = scan_active_cached_preds(g, staged_stamp, cached_present, ev_prop, st1);
+      def_n = cone_node_spec_sentinel();
+      fin = loop {
+        initial .qs = st2.queued_stamp;
+        initial .ctx = st2.ctx;
+        while ctx.pending.len > 0;
+        match ctx.pending.pop() {
+          #empty -> {
+            ctx' = ctx with { pending = [] };
+          },
+          (rest, pred) -> {
+            idx = pred.raw;
+            if (qs[idx] else #outOfBounds -> 0) == ctx.stamp {
+              ctx' = ctx with { pending = rest };
+            } else {
+              qs' = set_int(qs, idx, ctx.stamp);
+              rk = (g.nodes[idx] else #outOfBounds -> def_n).rank;
+              q1 = wave_queue_push(ctx.heap_q, QueueItem(rank: rk, id: pred));
+              pnd1 = push_evicted_derived_preds(g, ev1, staged_stamp, pred, ctx.stamp, rest);
+              ctx' = ctx with { heap_q = q1, pending = pnd1 };
+            };
+          },
+        };
+      };
+      st2 with { queued_stamp = fin.qs, ctx = fin.ctx }
+    }
+  }
+}

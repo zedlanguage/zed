@@ -8,6 +8,12 @@ import driver.agent_query_ast_hash.{alpha_hash_ast_decl_iter};
 
 import driver.dbsp_eval.{eval_dbsp_value};
 
+import driver.driver_deep_parity_test.{test_manifest_caps_saturating_mul_overflow};
+
+import driver.driver_parity_driver.{driver_parity_checksum};
+
+import driver.driver_pmu_bench.{bench_o1_seq_heap_tag};
+
 import driver.gardel.{gardel_driver_smoke};
 
 import driver.intrinsics_driver.{compile_source_with_cpu_tiers_with_mode};
@@ -151,3 +157,8 @@ probe_pass_cert_and_fixpoint() -> bool {
     && fixpoint_sidecar_text("abc", "abc", 42, 42).len > 0;
   ok_cert && ok_fp
 }
+
+/// Keeps the deep parity test, differential parity driver, and PMU benchmark reachable in the driver graph.
+probe_deep_audit_wiring() -> bool = test_manifest_caps_saturating_mul_overflow()
+  && driver_parity_checksum() == 31
+  && bench_o1_seq_heap_tag(64) == 1;

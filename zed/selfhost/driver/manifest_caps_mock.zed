@@ -21,6 +21,27 @@ import rt.word_atoms.{u64_max};
 
 import zir.arr.{get_str};
 
+/// ASCII delimiter and escape byte constants for mock port fixture specs.
+local MOCK_ASCII = {
+  #lf -> 10,
+  #hash -> 35,
+  #comma -> 44,
+  #eq -> 61,
+  #bslash -> 92,
+  #lower_n -> 110,
+  #pipe -> 124,
+};
+
+/// Default virtual clock and i32 exit-status bounds for mock port fixtures.
+local MOCK_LIMITS = {
+  #clock_parts -> 3,
+  #default_wall_ns -> 1700000000000000000,
+  #default_mono_ns -> 1000000,
+  #default_step_ns -> 1000,
+  #i32_min -> -2147483648,
+  #i32_max -> 2147483647,
+};
+
 /// One scripted process execution outcome inside a deterministic [MockPortSpec].
 ///
 /// ## Fields
@@ -65,7 +86,7 @@ local unescape_nl(s: Utf8String) -> Utf8String {
     initial .out = "";
     while i < n;
     b0 = str_byte(s, i);
-    if b0 == 92 && i + 1 < n && str_byte(s, i + 1) == 110 {
+    if b0 == MOCK_ASCII[#bslash] && i + 1 < n && str_byte(s, i + 1) == MOCK_ASCII[#lower_n] {
       out' = out ++ "\n";
       i' = i + 2;
     } else {
@@ -78,8 +99,8 @@ local unescape_nl(s: Utf8String) -> Utf8String {
 
 /// Parses a `clock=wall,mono,step` mock fixture value.
 local apply_mock_clock(host: MockPortSpec, val: Utf8String) -> #ok(MockPortSpec) | #err(DriverError) {
-  parts = str_split_byte(val, 44);
-  if parts.len != 3 {
+  parts = str_split_byte(val, MOCK_ASCII[#comma]);
+  if parts.len != MOCK_LIMITS[#clock_parts] {
     #err(#errRuntime("invalid mock clock spec `" ++ val ++ "` (expected wall,mono,step)"))
   } else {
     p0 = get_str(parts, 0, "");
@@ -105,23 +126,27 @@ local apply_mock_proc(host: MockPortSpec, proc_spec: Utf8String, val: Utf8String
   MockPortSpec,
 )
   | #err(DriverError) {
-  p_pipe = str_find_byte_from(proc_spec, 0, 124);
+  p_pipe = str_find_byte_from(proc_spec, 0, MOCK_ASCII[#pipe]);
   exe = if p_pipe < 0 then proc_spec else str_slice_bytes(proc_spec, 0, p_pipe);
   args: [Utf8String] = if p_pipe < 0 { [] } else {
-    raw_args = str_slice_bytes(proc_spec, p_pipe + 1, proc_spec.byte_len);
-    if raw_args.byte_len == 0 then [] else str_split_byte(raw_args, 44)
+    p_pipe2 = str_find_byte_from(proc_spec, p_pipe + 1, MOCK_ASCII[#pipe]);
+    arg_end = if p_pipe2 < 0 then proc_spec.byte_len else p_pipe2;
+    raw_args = str_slice_bytes(proc_spec, p_pipe + 1, arg_end);
+    if raw_args.byte_len == 0 then [] else str_split_byte(raw_args, MOCK_ASCII[#comma])
   };
-  v_p1 = str_find_byte_from(val, 0, 124);
+  v_p1 = str_find_byte_from(val, 0, MOCK_ASCII[#pipe]);
   status_s = if v_p1 < 0 then val else str_slice_bytes(val, 0, v_p1);
   (out_s, err_s) = if v_p1 < 0 { ("", "") } else {
-    v_p2 = str_find_byte_from(val, v_p1 + 1, 124);
+    v_p2 = str_find_byte_from(val, v_p1 + 1, MOCK_ASCII[#pipe]);
     if v_p2 < 0 { (str_slice_bytes(val, v_p1 + 1, val.byte_len), "") } else {
       (str_slice_bytes(val, v_p1 + 1, v_p2), str_slice_bytes(val, v_p2 + 1, val.byte_len))
     }
   };
   match parse_dec_int(status_s) {
     #none -> #err(#errRuntime("invalid proc status in `" ++ line ++ "`")),
-    #some(code) -> {
+    #some(code) -> if code < MOCK_LIMITS[#i32_min] || code > MOCK_LIMITS[#i32_max] {
+      #err(#errRuntime("invalid proc status in `" ++ line ++ "`"))
+    } else {
       entry = MockProcScript(
         executable: exe,
         args:,
@@ -136,7 +161,7 @@ local apply_mock_proc(host: MockPortSpec, proc_spec: Utf8String, val: Utf8String
 
 /// Applies one non-empty, non-comment mock port spec line (`key=value`) to [host].
 local apply_mock_spec_line(host: MockPortSpec, line: Utf8String) -> #ok(MockPortSpec) | #err(DriverError) {
-  eq_pos = str_find_byte_from(line, 0, 61);
+  eq_pos = str_find_byte_from(line, 0, MOCK_ASCII[#eq]);
   if eq_pos < 0 {
     #err(#errRuntime("invalid mock port spec line (expected key=value): `" ++ line ++ "`"))
   } else {
@@ -154,7 +179,9 @@ local apply_mock_spec_line(host: MockPortSpec, line: Utf8String) -> #ok(MockPort
           #err(#errRuntime("empty mock file path in `" ++ line ++ "`"))
         } else {
           content = unescape_nl(val);
-          #ok(host with { files = host.files.set(fpath, str_to_byte_list(content)) })
+          files0 = host.files;
+          h0 = host with { files = Map() };
+          #ok(h0 with { files = files0.set(fpath, str_to_byte_list(content)) })
         },
       }
     }
@@ -182,9 +209,9 @@ build_mock_port_host_spec(caps: PortCaps, spec_text: Utf8String | #none) -> #ok(
   );
   base = MockPortSpec(
     caps:,
-    clock_wall_ns: 1700000000000000000,
-    clock_mono_ns: 1000000,
-    clock_step_ns: 1000,
+    clock_wall_ns: MOCK_LIMITS[#default_wall_ns],
+    clock_mono_ns: MOCK_LIMITS[#default_mono_ns],
+    clock_step_ns: MOCK_LIMITS[#default_step_ns],
     stdin_text: "mock-line-1\nmock-line-2\n",
     files: Map(),
     procs: [default_echo],
@@ -192,13 +219,13 @@ build_mock_port_host_spec(caps: PortCaps, spec_text: Utf8String | #none) -> #ok(
   match spec_text {
     #none -> #ok(base),
     raw -> {
-      lines = str_split_byte(raw, 10);
+      lines = str_split_byte(raw, MOCK_ASCII[#lf]);
       st = loop i {
         initial .cur = base;
         initial .err: DriverError | #none = #none;
         while i < lines.len && match err { #none -> true, _ -> false };
         trimmed = str_trim(str_strip_trailing_cr(get_str(lines, i, "")));
-        if trimmed.byte_len > 0 && str_byte(trimmed, 0) != 35 {
+        if trimmed.byte_len > 0 && str_byte(trimmed, 0) != MOCK_ASCII[#hash] {
           match apply_mock_spec_line(cur, trimmed) {
             #ok(nxt) -> {
               cur' = nxt;

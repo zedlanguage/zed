@@ -259,18 +259,16 @@ middle_end_report_display(rep: MiddleEndReport) -> Utf8String {
 local all_funcs_cryptosafe(m: ZirModule) -> bool {
   n = m.funcs.len;
   if n == 0 || m.cryptosafe_funcs.len < n { false } else {
+    cset = loop ci {
+      initial .s: Set(int) = Set();
+      while ci < m.cryptosafe_funcs.len;
+      cf = m.cryptosafe_funcs[ci] else #outOfBounds -> -1;
+      s' = s.insert(cf);
+    }.s;
     loop fid {
       initial .all_ok = true;
       while fid < n && all_ok;
-      found = loop ci {
-        initial .hit = false;
-        while ci < m.cryptosafe_funcs.len && !hit;
-        cf = m.cryptosafe_funcs[ci] else #outOfBounds -> -1;
-        if cf == fid {
-          hit' = true;
-        };
-      }.hit;
-      if !found {
+      if !cset.contains(fid) {
         all_ok' = false;
       };
     }.all_ok

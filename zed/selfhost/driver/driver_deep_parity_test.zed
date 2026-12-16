@@ -1,0 +1,165 @@
+//! Executable pure-Zed regression & negative-control test suite for the deep `zed/selfhost/driver/**`
+//! Rust-vs-Zed parity, Perceus-RC, and complexity audit.
+
+import driver.agent_elf.{inspect_elf64, is_elf_magic};
+
+import driver.gardel.trace_replay.{CanonicalTrace, TraceEventRecord};
+
+import driver.gardel.trace_replay_codec.{encode_trace_jsonl, flat_json_get, parse_flat_json_obj};
+
+import driver.lsp_session.completion.{LspCompletionItem, dedup_and_rank_completions};
+
+import driver.manifest_caps.{default_cli_caps, parse_manifest_limits};
+
+import driver.manifest_caps_mock.{build_mock_port_host_spec};
+
+import driver.pure_zed_cross.{audit_cross_binary};
+
+import driver.value_codec.{is_seq_heap_tag};
+
+import resolve.deps.text.{int_to_str};
+
+import rt.heap_tags.{
+  obj_tag_array,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
+  obj_tag_pam_seq,
+  obj_tag_pvec_root,
+  obj_tag_record,
+  obj_tag_tuple,
+};
+
+/// Unwraps an optional integer limit to `0` when `#none`.
+local unwrap_opt_int(x: int | #none) -> int = match x { #none -> 0, v -> v };
+
+/// Verifies `manifest_caps.parse_manifest_limits` saturates `max_wall_ms_` instead of overflowing.
+test_manifest_caps_saturating_mul_overflow() -> bool {
+  huge = parse_manifest_limits(["max_wall_ms_9223372036854775", "max_steps_1000"]);
+  normal = parse_manifest_limits(["max_wall_ms_5", "max_heap_bytes_4096"]);
+  unwrap_opt_int(huge.max_wall_ns) > 0
+    && unwrap_opt_int(huge.max_steps) == 1000
+    && unwrap_opt_int(normal.max_wall_ns) == 5000000
+    && unwrap_opt_int(normal.max_heap_bytes) == 4096
+}
+
+/// Verifies `manifest_caps_mock` stops `proc:` args at second `|` and enforces `i32` status bounds.
+test_manifest_caps_mock_proc_delim_and_i32_bounds() -> bool {
+  caps = default_cli_caps();
+  ok_spec = build_mock_port_host_spec(caps, "proc:echo|hello=0|stdout_line\n");
+  bad_spec = build_mock_port_host_spec(caps, "proc:echo|hello=2147483648|overflow\n");
+  ok1 = match ok_spec { #ok(m) -> m.procs.len == 2, #err(_) -> false };
+  ok2 = match bad_spec { #ok(_) -> false, #err(_) -> true };
+  ok1 && ok2
+}
+
+/// Verifies `agent_elf.inspect_elf64` fails closed on truncated / malformed ELF headers.
+test_agent_elf_overflow_and_invalid_negative_control() -> bool {
+  bad_magic = [0, 1, 2, 3];
+  elf_trunc = [127, 69, 76, 70, 2, 1, 1, 0];
+  ok1 = !is_elf_magic(bad_magic) && is_elf_magic(elf_trunc);
+  ok2 = match inspect_elf64(elf_trunc) { #ok(_) -> false, #err(_) -> true };
+  ok1 && ok2
+}
+
+/// Verifies `lsp_session.completion.dedup_and_rank_completions` deterministically ranks & deduplicates via
+/// `O(n log n)` merge sort.
+test_lsp_completion_mergesort_and_dedup_rank() -> bool {
+  a = LspCompletionItem(
+    label: "zeta",
+    kind: #compFunction,
+    detail: "fn",
+    type_matches_expected: false,
+    sort_priority: 20,
+  );
+  b = LspCompletionItem(
+    label: "alpha",
+    kind: #compFunction,
+    detail: "fn",
+    type_matches_expected: true,
+    sort_priority: 5,
+  );
+  b_worse = LspCompletionItem(
+    label: "alpha",
+    kind: #compVariable,
+    detail: "var",
+    type_matches_expected: false,
+    sort_priority: 50,
+  );
+  c = LspCompletionItem(
+    label: "beta",
+    kind: #compVariable,
+    detail: "var",
+    type_matches_expected: true,
+    sort_priority: 10,
+  );
+  out = dedup_and_rank_completions([a, b_worse, c, b]);
+  if out.len != 3 { false } else {
+    l0 = match out[0] { #outOfBounds -> "", it -> it.label };
+    l1 = match out[1] { #outOfBounds -> "", it -> it.label };
+    l2 = match out[2] { #outOfBounds -> "", it -> it.label };
+    l0 == "alpha" && l1 == "beta" && l2 == "zeta"
+  }
+}
+
+/// Verifies `gardel.trace_replay_codec` LF termination in `parse_flat_json_obj` and `O(N)` JSONL encoding.
+test_trace_replay_codec_lf_and_jsonl_roundtrip() -> bool {
+  parsed = parse_flat_json_obj("{\"seq\":42\n}");
+  ok_lf = parsed.ok && match flat_json_get(parsed.fields, "seq") { #none -> false, s -> s == "42" };
+  evs = loop i {
+    initial .acc: [TraceEventRecord] = [];
+    while i < 8;
+    ev = TraceEventRecord(
+      seq: i,
+      port: "stdout",
+      op: "write",
+      detail: "d" ++ int_to_str(i),
+      step_hash: "h" ++ int_to_str(i),
+    );
+    acc' = acc.push(ev);
+  }.acc;
+  tr = CanonicalTrace(
+    source_hash: "src0",
+    has_initial_mono: false,
+    initial_monotonic_ns: 0,
+    return_surface: "0",
+    return_canonical: "int:0",
+    stdout_text: "",
+    stderr_text: "",
+    live_objects: 0,
+    merkle_root: "m0",
+    chain_tip: "c0",
+    events: evs,
+    trace_digest: "t0",
+  );
+  jsonl = encode_trace_jsonl(tr);
+  ok_lf && jsonl.byte_len > 100
+}
+
+/// Verifies `value_codec.is_seq_heap_tag` accepts all 6 sequence tags and rejects non-sequence tags.
+test_value_codec_seq_heap_tags_parity() -> bool {
+  is_seq_heap_tag(obj_tag_tuple())
+    && is_seq_heap_tag(obj_tag_array())
+    && is_seq_heap_tag(obj_tag_pvec_root())
+    && is_seq_heap_tag(obj_tag_pam_seq())
+    && is_seq_heap_tag(obj_tag_flat_i64())
+    && is_seq_heap_tag(obj_tag_flat_f64())
+    && !is_seq_heap_tag(obj_tag_record())
+}
+
+/// Verifies `pure_zed_cross.audit_cross_binary` accepts valid Wasm32 magic and rejects corrupted headers.
+test_pure_zed_cross_header_audit_and_negative_controls() -> bool {
+  wasm_ok = [0, 97, 115, 109, 1, 0, 0, 0];
+  wasm_bad = [0, 97, 115, 0, 1, 0, 0, 0];
+  ok1 = match audit_cross_binary(#wasm32Wasi, wasm_ok) { #ok -> true, #err(_) -> false };
+  ok2 = match audit_cross_binary(#wasm32Wasi, wasm_bad) { #ok -> false, #err(_) -> true };
+  ok1 && ok2
+}
+
+/// Entry point required by workspace loader.
+main() -> int = if test_manifest_caps_saturating_mul_overflow()
+  && test_manifest_caps_mock_proc_delim_and_i32_bounds()
+  && test_agent_elf_overflow_and_invalid_negative_control()
+  && test_lsp_completion_mergesort_and_dedup_rank()
+  && test_trace_replay_codec_lf_and_jsonl_roundtrip()
+  && test_value_codec_seq_heap_tags_parity()
+  && test_pure_zed_cross_header_audit_and_negative_controls() { 7 } else { 0 };

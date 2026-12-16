@@ -37,6 +37,17 @@ import zir.ir.{ZirModule};
 
 import zir.ir_ids.{FuncId};
 
+/// ASCII byte bounds for identifier scanning.
+local ASCII_ID = {
+  #zero -> 48,
+  #nine -> 57,
+  #upper_a -> 65,
+  #upper_z -> 90,
+  #under -> 95,
+  #lower_a -> 97,
+  #lower_z -> 122,
+};
+
 /// Returns `true` if [expr] mentions any impure function name in [names].
 ///
 /// ## Params
@@ -52,12 +63,17 @@ site_calls_any_impure(expr: Utf8String, names: Set(Utf8String)) -> bool {
     initial .hit = false;
     while i < bs.len && !hit;
     b = bs[i] else #outOfBounds -> 0;
-    if b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95 {
+    if b >= ASCII_ID[#upper_a] && b <= ASCII_ID[#upper_z]
+      || b >= ASCII_ID[#lower_a] && b <= ASCII_ID[#lower_z]
+      || b == ASCII_ID[#under] {
       end = loop {
         initial .j = i + 1;
         while j < bs.len;
         c = bs[j] else #outOfBounds -> 0;
-        if c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95 {
+        if c >= ASCII_ID[#upper_a] && c <= ASCII_ID[#upper_z]
+          || c >= ASCII_ID[#lower_a] && c <= ASCII_ID[#lower_z]
+          || c >= ASCII_ID[#zero] && c <= ASCII_ID[#nine]
+          || c == ASCII_ID[#under] {
           j' = j + 1;
         } else {
           break;

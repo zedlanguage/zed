@@ -20,6 +20,9 @@ import syntax.ast.{AstArena, arena_expr, arena_expr_span, arena_pat, arena_ty};
 
 import syntax.ast.ids.{ExprId, PatId, TypeId};
 
+/// ASCII `(` byte constant for path header termination.
+local ASCII_LPAREN = 40;
+
 /// Metadata for one planned rename edit tracked through rewrite verification.
 ///
 /// Mirrors `agent_edit_verify::RenameSite`.
@@ -303,28 +306,30 @@ local member_ident_span(
 ///
 /// Mirrors `agent_edit_verify::last_path_ident_span`.
 last_path_ident_span(source: Utf8String, start: int, end: int, ident: Utf8String) -> (int, int) | #none {
-  slice = str_slice_byte(source, start, end);
-  ppos = bytes_find_byte_from(slice.bytes(), 40, 0);
-  head = if ppos >= 0 then str_slice_byte(slice, 0, ppos) else slice;
   ilen = ident.byte_len;
-  st = loop {
-    initial off = 0;
-    initial .last: (int, int) | #none = #none;
-    initial done = false;
-    while !done && off < head.byte_len;
-    tail = str_slice_byte(head, off, head.byte_len);
-    match find_ident_offset(tail, ident) {
-      #none -> {
-        done' = true;
-      },
-      rel -> {
-        pos = off + rel;
-        last' = (start + pos, start + pos + ilen);
-        off' = pos + ilen;
-      },
+  if ilen == 0 { #none } else {
+    slice = str_slice_byte(source, start, end);
+    ppos = bytes_find_byte_from(slice.bytes(), ASCII_LPAREN, 0);
+    head = if ppos >= 0 then str_slice_byte(slice, 0, ppos) else slice;
+    st = loop {
+      initial off = 0;
+      initial .last: (int, int) | #none = #none;
+      initial done = false;
+      while !done && off < head.byte_len;
+      tail = str_slice_byte(head, off, head.byte_len);
+      match find_ident_offset(tail, ident) {
+        #none -> {
+          done' = true;
+        },
+        rel -> {
+          pos = off + rel;
+          last' = (start + pos, start + pos + ilen);
+          off' = pos + ilen;
+        },
+      };
     };
-  };
-  st.last
+    st.last
+  }
 }
 
 /// Returns `true` when type [tid] is a path ending in [ident].

@@ -25,7 +25,7 @@ import driver.lsp_session.features_sort.{
 
 import driver.lsp_session.watch.{WatchProbeResult};
 
-import driver.s1_core.text.{dec_str, str_join, str_slice_byte, str_trim_end};
+import driver.s1_core.text.{dec_str, is_ascii_alpha, is_ascii_digit, str_join, str_slice_byte, str_trim_end};
 
 import intern.interner.{StringInterner, interner_resolve_or_empty};
 
@@ -91,11 +91,11 @@ local code_tier_debug_str(tier: CodeTier) -> Utf8String = match tier {
 /// - [b]: Unsigned byte value.
 ///
 /// ## Returns
-/// `true` iff `[0-9A-Za-z_]`.
-local is_atom_ident_byte(b: int) -> bool = b >= 48 && b <= 57
-  || b >= 65 && b <= 90
-  || b >= 97 && b <= 122
-  || b == 95;
+/// `true` iff `[0-9A-Za-z_]`. Byte constants and lookup window sizes for span and inlay indexing.
+local FEAT_CONST = { #hash -> 35, #under -> 95, #spanLookback -> 16, #watchPrefixLen -> 4 };
+
+/// Helper `is_atom_ident_byte`.
+local is_atom_ident_byte(b: int) -> bool = is_ascii_alpha(b) || is_ascii_digit(b) || b == FEAT_CONST[#under];
 
 /// Extracts unique failure atoms (`#divByZero`, `#notFound`, ...) appearing in type string [ty] in `O(|ty|)`.
 ///
@@ -113,7 +113,7 @@ extract_failure_atoms_from_type_str(ty: Utf8String) -> [Utf8String] {
     initial .atoms: [Utf8String] = [];
     initial seen: Set(Utf8String) = Set();
     while i < bs.len;
-    if (bs[i] else #outOfBounds -> 0) == 35 {
+    if (bs[i] else #outOfBounds -> 0) == FEAT_CONST[#hash] {
       start = i;
       end = loop {
         initial .j = i + 1;
@@ -322,7 +322,7 @@ lookup_span_at(entries: [SpanFactEntry], byte_offset: int) -> SpanFactEntry | #n
       hi' = mid;
     };
   }.lo;
-  scan_lo = if idx > 16 then idx - 16 else 0;
+  scan_lo = if idx > FEAT_CONST[#spanLookback] then idx - FEAT_CONST[#spanLookback] else 0;
   loop {
     initial k = idx - 1;
     initial .best: SpanFactEntry | #none = #none;
@@ -475,7 +475,14 @@ collect_inlay_facts(
           #rejectedImpure(reason) -> "=> [rejected: " ++ reason ++ "]",
           #evalError(reason) -> "=> [error: " ++ reason ++ "]",
         };
-        acc.push(InlayFact(line: wp.line, col: 4 + count_str_scalars(wp.expr), kind: #watchProbe, label:))
+        acc.push(
+          InlayFact(
+            line: wp.line,
+            col: FEAT_CONST[#watchPrefixLen] + count_str_scalars(wp.expr),
+            kind: #watchProbe,
+            label:,
+          ),
+        )
       },
     };
   }.acc;

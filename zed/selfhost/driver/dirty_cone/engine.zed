@@ -19,13 +19,13 @@ import driver.dirty_cone.evict.{
   evict_enqueue_succs,
   evict_find_missing_input_root,
   evict_mark_restored,
-  evict_rebuild_ancestors,
   evict_state_clear,
   evict_state_new,
   evict_sweep_older_epochs,
-  push_cone_ids,
   evict_sync_missing,
 };
+
+import driver.dirty_cone.evict_prequeue.{PrequeueState, evict_prequeue_cones};
 
 import driver.dirty_cone.graph.{DirtyConeGraph, graph_is_sink, graph_preds};
 
@@ -261,63 +261,32 @@ local stage_wave_deltas(eng0: DirtyConeEngine, deltas: [(ConeNodeId, int)], ctx0
   match st.err { #none -> #ok((st.eng, st.ctx)), e -> #err(e) }
 }
 
-/// Pre-queues evicted descendants in the active wave's forward cone.
+/// Pre-queues evicted descendants and restores evicted derived predecessors of both evicted and cached active
+/// consumers before `propagate_dirty_cone` starts.
 local prequeue_evicted_cones(eng0: DirtyConeEngine, ctx0: WaveCtx) -> (DirtyConeEngine, WaveCtx) {
-  if eng0.evict.evicted_nodes.len == 0 { (eng0, ctx0) } else {
-    ev1 = if eng0.evict.evicted_ancestors_dirty { evict_rebuild_ancestors(eng0.evict, eng0.graph) } else {
-      eng0.evict
-    };
-    eng1 = eng0 with { evict = ev1 };
-    cur_gen = ev1.evict_gen;
-    def_n = cone_node_spec_sentinel();
-    empty_ns: [ConeNodeId] = [];
-    seed = loop i {
-      initial .w: [ConeNodeId] = [];
-      while i < ctx0.input_digests.len;
-      (in_id, _) = ctx0.input_digests[i] else #outOfBounds -> (cone_node_id(0), fact_addr_zero());
-      if (ev1.evicted_ancestors_gen[in_id.raw] else #outOfBounds -> 0) == cur_gen {
-        w' = push_cone_ids(w, ev1.evicted_succs.get(in_id.raw) else #notFound -> empty_ns);
-      };
-    }.w;
-    st = loop {
-      initial .eng = eng1;
-      initial .ctx = ctx0;
-      initial work = seed;
-      while work.len > 0;
-      popped = work.pop();
-      match popped {
-        #empty -> {
-          work' = [];
-        },
-        (rest, node) -> {
-          idx = node.raw;
-          if (ev1.evicted_ancestors_gen[idx] else #outOfBounds -> 0) != cur_gen
-            || (eng.evict_scan_stamp[idx] else #outOfBounds -> 0) == ctx.stamp {
-            work' = rest;
-          } else {
-            e1 = eng with { evict_scan_stamp = set_int(eng.evict_scan_stamp, idx, ctx.stamp) };
-            is_ev = (e1.staged_stamp[idx] else #outOfBounds -> 0) != ctx.stamp
-              && e1.evict.evicted_nodes.contains(idx);
-            (e2, c2) = if is_ev {
-              ps = set_int(e1.propagate_stamp, idx, ctx.stamp);
-              if (e1.queued_stamp[idx] else #outOfBounds -> 0) != ctx.stamp {
-                qs = set_int(e1.queued_stamp, idx, ctx.stamp);
-                rk = (e1.graph.nodes[idx] else #outOfBounds -> def_n).rank;
-                (
-                  e1 with { propagate_stamp = ps, queued_stamp = qs },
-                  ctx with { heap_q = wave_queue_push(ctx.heap_q, QueueItem(rank: rk, id: node)) },
-                )
-              } else { (e1 with { propagate_stamp = ps }, ctx) }
-            } else { (e1, ctx) };
-            eng' = e2;
-            ctx' = c2;
-            work' = push_cone_ids(rest, ev1.evicted_succs.get(idx) else #notFound -> empty_ns);
-          };
-        },
-      };
-    };
-    (st.eng, st.ctx)
-  }
+  pq = evict_prequeue_cones(
+    eng0.graph,
+    eng0.staged_stamp,
+    eng0.cached_present,
+    PrequeueState(
+      evict: eng0.evict,
+      evict_scan_stamp: eng0.evict_scan_stamp,
+      active_scan_stamp: eng0.active_scan_stamp,
+      propagate_stamp: eng0.propagate_stamp,
+      queued_stamp: eng0.queued_stamp,
+      ctx: ctx0,
+    ),
+  );
+  (
+    eng0 with {
+      evict = pq.evict,
+      evict_scan_stamp = pq.evict_scan_stamp,
+      active_scan_stamp = pq.active_scan_stamp,
+      propagate_stamp = pq.propagate_stamp,
+      queued_stamp = pq.queued_stamp,
+    },
+    pq.ctx,
+  )
 }
 
 /// Propagates the dirty cone in strict ascending `(VersionRank, ConeNodeId)` order.

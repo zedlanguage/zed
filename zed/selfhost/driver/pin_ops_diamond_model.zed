@@ -21,8 +21,21 @@ import resolve.pins_hash.{PackageByteEntry, hash_package_byte_entries};
 
 import resolve.pins_model.{PinFile, PinParseError};
 
-/// ASCII underscore (`'_'`) and hyphen (`'-'`) bytes allowed in identifier slugs.
-local SLUG_BYTE = { #underscore -> 95, #hyphen -> 45 };
+/// ASCII and hex constants for `<pkg>@<hash8>` parsing and prefix checks.
+local SLUG_BYTE = {
+  #hyphen -> 45,
+  #dot -> 46,
+  #digit_0 -> 48,
+  #at -> 64,
+  #hex_alpha_base -> 87,
+  #underscore -> 95,
+  #hex_a -> 97,
+  #hex_f -> 102,
+  #dec_base -> 10,
+  #prefix_bytes -> 4,
+  #nibble_bits -> 4,
+  #nibble_mask -> 15,
+};
 
 /// Exact lowercase hexadecimal prefix length required in `<pkg>@<hash8>` keys (`8`).
 ///
@@ -161,7 +174,7 @@ validate_package_name(pkg: Utf8String, full_key: Utf8String) -> #ok | #err(Diamo
       initial .seg_len = 0;
       while i < pkg.byte_len && ok;
       b = str_byte(pkg, i);
-      if b == 46 {
+      if b == SLUG_BYTE[#dot] {
         if seg_len == 0 {
           ok' = false;
         } else {
@@ -195,7 +208,7 @@ local validate_hash8(hash8: Utf8String, full_key: Utf8String) -> #ok | #err(Diam
       initial .valid = true;
       while i < hash8.byte_len && valid;
       b = str_byte(hash8, i);
-      if !(is_ascii_digit(b) || b >= 97 && b <= 102) {
+      if !(is_ascii_digit(b) || b >= SLUG_BYTE[#hex_a] && b <= SLUG_BYTE[#hex_f]) {
         valid' = false;
       };
     }.valid;
@@ -212,7 +225,7 @@ local validate_hash8(hash8: Utf8String, full_key: Utf8String) -> #ok | #err(Diam
 /// 8-character lowercase hex prefix string.
 digest_prefix8(digest: Digest) -> Utf8String = loop i {
   initial .out = "";
-  while i < 4;
+  while i < SLUG_BYTE[#prefix_bytes];
   out' = out ++ byte_hex(digest.bytes[i] else #outOfBounds -> 0);
 }.out;
 
@@ -224,11 +237,11 @@ digest_prefix8(digest: Digest) -> Utf8String = loop i {
 /// ## Returns
 /// `#ok(HashScopedPinKey)` or `#err(DiamondPinError)`.
 hash_scoped_pin_key_parse(raw: Utf8String) -> #ok(HashScopedPinKey) | #err(DiamondPinError) {
-  match str_split_once_byte(raw, 64) {
+  match str_split_once_byte(raw, SLUG_BYTE[#at]) {
     #none -> #err(invalid_qual(raw, "missing `@<hash8>` qualifier")),
     pair -> {
       (pkg, hash8) = pair;
-      if str_find_byte_from(hash8, 0, 64) >= 0 {
+      if str_find_byte_from(hash8, 0, SLUG_BYTE[#at]) >= 0 {
         #err(invalid_qual(raw, "multiple `@` separators not permitted"))
       } else {
         match validate_package_name(pkg, raw) {
@@ -273,7 +286,8 @@ hash_scoped_pin_key_canonical(k: HashScopedPinKey) -> Utf8String = k.package ++ 
 ///
 /// ## Returns
 /// Lowercase ASCII hex byte.
-local nibble_hex_byte(n: int) -> int = if n < 10 then 48 + n else 87 + n;
+local nibble_hex_byte(n: int) -> int = if n < SLUG_BYTE[#dec_base] then SLUG_BYTE[#digit_0]
+  + n else SLUG_BYTE[#hex_alpha_base] + n;
 
 /// Zero-allocation `O(1)` check that `k.hash8` matches the leading 8 lowercase hex digits of [digest].
 ///
@@ -287,10 +301,10 @@ hash_scoped_pin_key_matches_digest(k: HashScopedPinKey, digest: Digest) -> bool 
   if k.hash8.byte_len != hash_qualifier_len() { false } else {
     loop i {
       initial .ok = true;
-      while i < 4 && ok;
+      while i < SLUG_BYTE[#prefix_bytes] && ok;
       b = digest.bytes[i] else #outOfBounds -> 0;
-      hi = nibble_hex_byte(bitAnd(shr(b, 4), 15));
-      lo = nibble_hex_byte(bitAnd(b, 15));
+      hi = nibble_hex_byte(bitAnd(shr(b, SLUG_BYTE[#nibble_bits]), SLUG_BYTE[#nibble_mask]));
+      lo = nibble_hex_byte(bitAnd(b, SLUG_BYTE[#nibble_mask]));
       if str_byte(k.hash8, i * 2) != hi || str_byte(k.hash8, i * 2 + 1) != lo {
         ok' = false;
       };

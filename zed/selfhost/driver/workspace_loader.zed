@@ -63,6 +63,9 @@ import syntax.ast.dot_assign as ast_da;
 
 import zir.arr.{get_str};
 
+/// Synthetic virtual `FileId` bases for in-memory `zed.manifest` and `zed.pins` files.
+local VIRTUAL_FILE_ID = { #manifest -> 10000, #pins -> 10001 };
+
 /// Configuration controlling multi-unit loading, capability grants, and pin checks (`PackageConfig`).
 ///
 /// ## Fields
@@ -243,7 +246,14 @@ precheck_tampered_dep_bytes(
 ) -> Set(Utf8String) = match pins_text {
   #none -> Set(),
   #some(txt) -> match pin_file_parse(pins_file_id, txt) {
-    #pinsErr(_) -> Set(),
+    #pinsErr(_) -> {
+      dks = dep_byte_hashes.keys();
+      loop i {
+        initial .acc: Set(Utf8String) = Set();
+        while i < dks.len;
+        acc' = acc.insert(get_str(dks, i, ""));
+      }.acc
+    },
     #pinsOk(pf) -> {
       (t0, _, _) = verify_hash_scoped_lockfile_entries(pf, dep_byte_hashes, Set(), [], []);
       (tamp, _) = verify_pin_file_entries(pf, Map(), #none, dep_byte_hashes);
@@ -289,11 +299,15 @@ load_virtual_workspace(
 ) -> LoadedWorkspace {
   pkg_root = discover_package_root_virtual(entry_file, false, manifest_dirs);
   entry_dotted = join_unit_path(compute_entry_unit_path(pkg_root, entry_file));
-  (manifest, bag0) = load_root_manifest_text(manifest_text, FileId(raw: 10000), diag_bag_new());
+  (manifest, bag0) = load_root_manifest_text(
+    manifest_text,
+    FileId(raw: VIRTUAL_FILE_ID[#manifest]),
+    diag_bag_new(),
+  );
   eff_dep_hashes: Map(Utf8String, Digest) = if should_hash_dep_bytes(pins_text, cfg.verify_pins) {
     dep_byte_hashes
   } else { Map() };
-  tampered_deps = precheck_tampered_dep_bytes(pins_text, FileId(raw: 10001), eff_dep_hashes);
+  tampered_deps = precheck_tampered_dep_bytes(pins_text, FileId(raw: VIRTUAL_FILE_ID[#pins]), eff_dep_hashes);
   active_units = filter_untampered_units(units, tampered_deps);
   loaded_set = loop i {
     initial .s: Set(Utf8String) = Set();
@@ -319,7 +333,7 @@ load_virtual_workspace(
   );
   (mismatches, pin_diags) = verify_workspace_pins_pure(
     pins_text,
-    FileId(raw: 10001),
+    FileId(raw: VIRTUAL_FILE_ID[#pins]),
     units_to_pin_metas(active_units),
     eff_dep_hashes,
     cfg.verify_pins,

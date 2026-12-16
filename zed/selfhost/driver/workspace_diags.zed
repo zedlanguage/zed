@@ -35,6 +35,9 @@ import syntax.ast.{AstArena};
 
 import zir.arr.{get_str};
 
+/// Typo suggestion limit and newline byte constant for workspace diagnostics.
+local DIAG_CONST = { #max_typos -> 3, #lf -> 10 };
+
 /// Compiler-reserved internal identifier prefix rejected in user declarations (`"__zed_"`).
 ///
 /// ## Returns
@@ -140,7 +143,7 @@ missing_unit_file_doc(
       intr' = intr1;
       idx' = idx1;
     };
-    sugs = spelling_index_suggest_typos(built.idx, built.intr, dotted_import, 3);
+    sugs = spelling_index_suggest_typos(built.idx, built.intr, dotted_import, DIAG_CONST[#max_typos]);
     is_synth = sp.file.raw == file_id_synthetic().raw;
     loop i {
       initial .doc = d0;
@@ -254,7 +257,8 @@ grant_violation_to_doc(
             #none -> {
               end_pos = BytePos(raw: msrc.byte_len);
               ins_sp = span_new(mfile, end_pos, end_pos);
-              prefix = if msrc.byte_len == 0 || str_byte(msrc, msrc.byte_len - 1) == 10 then "" else "\n";
+              prefix = if msrc.byte_len == 0
+                || str_byte(msrc, msrc.byte_len - 1) == DIAG_CONST[#lf] then "" else "\n";
               rep = repair_with_safety(
                 repair_single(
                   ins_sp,

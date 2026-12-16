@@ -49,6 +49,9 @@ import span.source.{source_map_new};
 
 import span.types.{span_synthetic};
 
+/// ASCII `_` byte constant for target slug normalization.
+local ASCII_UNDERSCORE = 95;
+
 /// Authoritative 7-target matrix from `design/05-04 §5`.
 ///
 /// Mirrors `agent_targets::SEVEN_TARGETS`.
@@ -67,7 +70,7 @@ local replace_underscore_dash(s: Utf8String) -> Utf8String {
     initial .start = 0;
     initial .acc = "";
     while i < bs.len;
-    if (bs[i] else #outOfBounds -> 0) == 95 {
+    if (bs[i] else #outOfBounds -> 0) == ASCII_UNDERSCORE {
       acc' = acc ++ bytes_slice_str(bs, start, i) ++ "-";
       start' = i + 1;
     };

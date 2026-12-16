@@ -122,6 +122,9 @@ linked_span_map_remap_span(map: LinkedSpanMap, sp: Span, linked_file: FileId) ->
   }
 }
 
+/// Named constant `LINKER_BYTE_UNDERSCORE`.
+local LINKER_BYTE_UNDERSCORE = 95;
+
 /// Checks if [text] at byte offset [pos] starts with `__zed_u<digits>_(pub|loc)_` or `__zed_ov<digits>_`,
 /// returning the prefix byte length to strip or `0`.
 local match_linker_prefix_at(text: Utf8String, pos: int) -> int {
@@ -135,7 +138,7 @@ local match_linker_prefix_at(text: Utf8String, pos: int) -> int {
           while i < rest.byte_len && is_ascii_digit(str_byte(rest, i));
           c' = c + 1;
         }.c;
-        if digits > 0 && str_byte(rest, digits) == 95 then 8 + digits + 1 else 0
+        if digits > 0 && str_byte(rest, digits) == LINKER_BYTE_UNDERSCORE then 8 + digits + 1 else 0
       },
     },
     rest -> {

@@ -51,6 +51,9 @@ import syntax.ast.{
 
 import syntax.ast.ids.{DeclId, ExprId};
 
+/// ASCII `{` byte constant for locating selective import lists.
+local ASCII_LBRACE = 123;
+
 /// Pre-resolved sibling-unit planning context (`PortCaps = []`).
 struct SiblingPlanCtx {
   sib_source: Utf8String,
@@ -183,7 +186,7 @@ local collect_selective_import_renames(
               #none -> (edits, seen),
               sp -> {
                 sl = str_slice_byte(sctx.sib_source, sp.start.raw, sp.end.raw);
-                br = bytes_find_byte_from(sl.bytes(), 123, 0);
+                br = bytes_find_byte_from(sl.bytes(), ASCII_LBRACE, 0);
                 if br >= 0 {
                   tail = str_slice_byte(sl, br, sl.byte_len);
                   match find_ident_offset(tail, old_ident) {

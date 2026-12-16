@@ -56,10 +56,14 @@ struct HeartbeatConeRunner { worker_count: int, ticks_per_pulse: int }
 
 /// Creates a validated [HeartbeatConeRunner] (`worker_count >= 1`).
 ///
-/// Mirrors `HeartbeatConeRunner::new`.
+/// Mirrors `HeartbeatConeRunner::new`. Maximum deterministic worker concurrency accepted by
+/// [heartbeat_cone_runner_new].
+local MAX_WORKER_COUNT = 256;
+
+/// Helper `heartbeat_cone_runner_new`.
 heartbeat_cone_runner_new(worker_count: int) -> #ok(HeartbeatConeRunner) | #err(DriverError) = if worker_count
   < 1
-  || worker_count > 256 { #err(rt_err("worker_count must lie in 1..=256")) } else {
+  || worker_count > MAX_WORKER_COUNT { #err(rt_err("worker_count must lie in 1..=256")) } else {
   #ok(HeartbeatConeRunner(worker_count:, ticks_per_pulse: 1))
 };
 
@@ -192,12 +196,15 @@ local build_unit_dep_graph(n: int, id_to_idx: int ->? int, deps: [(int, int)]) -
   st = loop i {
     initial .indeg = fill_ints(n, 0);
     initial .adj = empty_adj;
+    initial seen_edges: Set(int) = Set();
     while i < deps.len;
     (su, du) = deps[i] else #outOfBounds -> (-1, -1);
     if id_to_idx.contains(su) && id_to_idx.contains(du) {
       si = id_to_idx.get(su) else #notFound -> -1;
       di = id_to_idx.get(du) else #notFound -> -1;
-      if si >= 0 && si < n && di >= 0 && di < n {
+      edge_key = si * n + di;
+      if si >= 0 && si < n && di >= 0 && di < n && !seen_edges.contains(edge_key) {
+        seen_edges' = seen_edges.insert(edge_key);
         cur_list: [int] = adj[si] else #outOfBounds -> empty_row;
         adj' = adj.set(si, cur_list.push(di)) else #outOfBounds -> [];
         indeg' = set_int(indeg, di, (indeg[di] else #outOfBounds -> 0) + 1);
@@ -355,14 +362,18 @@ local build_fact_topology(
       FactConeNode(scc_id: i, rank: ranks[i] else #outOfBounds -> 0, digest: dig, members: [#base(i)]),
     );
   }.acc;
+  n = units.len;
   edges = loop i {
     initial .acc: [FactConeEdge] = [];
+    initial seen_edges: Set(int) = Set();
     while i < deps.len;
     (su, du) = deps[i] else #outOfBounds -> (-1, -1);
     if id_to_idx.contains(su) && id_to_idx.contains(du) {
       si = id_to_idx.get(su) else #notFound -> -1;
       di = id_to_idx.get(du) else #notFound -> -1;
-      if si >= 0 && di >= 0 && si != di {
+      edge_key = si * n + di;
+      if si >= 0 && di >= 0 && si != di && !seen_edges.contains(edge_key) {
+        seen_edges' = seen_edges.insert(edge_key);
         acc' = acc.push(FactConeEdge(src: si, dst: di));
       };
     };

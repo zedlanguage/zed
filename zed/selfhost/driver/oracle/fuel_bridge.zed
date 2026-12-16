@@ -20,7 +20,7 @@ import num.int.{int_as_small};
 
 import zir.arr.{get_int};
 
-import zir.ir.{ZirModule, zir_region_pool_slice};
+import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
 
 import zir.ir_ids.{FuncId, RegionId};
 
@@ -157,10 +157,18 @@ local scan_region_calls(
           #none -> (w, es),
           #some(rs) -> (push_all_regions(w, rs), es),
         },
-        #elseHandle(b, _, def_r) -> {
+        #elseHandle(b, arms, def_r) -> {
           w1 = w.push(b);
-          w2 = match def_r { #none -> w1, #some(d) -> w1.push(d) };
-          (w2, es)
+          w2 = match zir_else_arms(zir_mod, arms) {
+            #none -> w1,
+            #some(as_) -> loop ai {
+              initial .rw = w1;
+              while ai < as_.len;
+              rw' = match as_[ai] { #outOfBounds -> rw, arm -> rw.push(arm.handler) };
+            }.rw,
+          };
+          w3 = match def_r { #none -> w2, #some(d) -> w2.push(d) };
+          (w3, es)
         },
         _ -> (w, es),
       },
@@ -224,26 +232,33 @@ build_scc_fuel_limits(zir_mod: ZirModule, raw: FuelLimits) -> FuelLimits {
 /// ## Returns
 /// Remapped [FuelLimits].
 fuel_limits_remap(fl: FuelLimits, remap: [#none | #some(int)]) -> FuelLimits {
-  if fl.limits.len == 0 { fl } else {
+  if fl.limits.len == 0 && fl.scc_of.len == 0 { fl } else {
     ks = fl.limits.keys();
-    st = loop i {
+    nl_done = loop i {
       initial .nl: Map(int, int) = Map();
-      initial .ns: Map(int, int) = Map();
       while i < ks.len;
       old_f = get_int(ks, i, -1);
-      (nl2, ns2) = match remap[old_f] {
-        #outOfBounds -> (nl, ns),
-        #none -> (nl, ns),
+      nl' = match remap[old_f] {
+        #outOfBounds -> nl,
+        #none -> nl,
         #some(new_f) -> {
           lim = fl.limits.get(old_f) else #notFound -> 0;
-          ns1 = match fl.scc_of.get(old_f) { #notFound -> ns, cid -> ns.set(new_f, cid) };
-          (nl.set(new_f, lim), ns1)
+          nl.set(new_f, lim)
         },
       };
-      nl' = nl2;
-      ns' = ns2;
-    };
-    fl with { limits = st.nl, scc_of = st.ns }
+    }.nl;
+    sks = fl.scc_of.keys();
+    ns_done = loop i {
+      initial .ns: Map(int, int) = Map();
+      while i < sks.len;
+      old_f = get_int(sks, i, -1);
+      ns' = match remap[old_f] {
+        #outOfBounds -> ns,
+        #none -> ns,
+        #some(new_f) -> match fl.scc_of.get(old_f) { #notFound -> ns, cid -> ns.set(new_f, cid) },
+      };
+    }.ns;
+    fl with { limits = nl_done, scc_of = ns_done }
   }
 }
 

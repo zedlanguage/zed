@@ -7,6 +7,29 @@ import driver.s1_core.text.{bytes_slice_str, is_ascii_alpha, is_ascii_digit, is_
 
 import syntax.lexer.scanner.{utf8_char_at};
 
+/// ASCII byte constants for LaTeX math tokenization.
+local LATEX_BYTE = {
+  #amp -> 38,
+  #dot -> 46,
+  #lBracket -> 91,
+  #backslash -> 92,
+  #rBracket -> 93,
+  #caret -> 94,
+  #under -> 95,
+  #lBrace -> 123,
+  #rBrace -> 125,
+};
+
+/// Unicode scalar bounds for Latin, Greek, and Cyrillic math letters.
+local MATH_LETTER_RANGE = {
+  #latinMin -> 192,
+  #latinMax -> 687,
+  #greekMin -> 880,
+  #greekMax -> 1023,
+  #cyrillicMin -> 1024,
+  #cyrillicMax -> 1279,
+};
+
 /// Token emitted by [tokenize_latex].
 ///
 /// Mirrors `doc_site::latex_tables::Tok`.
@@ -301,9 +324,9 @@ push_xml_escaped(out: Utf8String, s: Utf8String) -> Utf8String = out ++ xml_esca
 
 /// Returns `true` when Unicode scalar [cp] is an ASCII or Latin/Greek/letter alphabetic scalar.
 local is_math_letter(cp: int) -> bool = is_ascii_alpha(cp)
-  || cp >= 192 && cp <= 687
-  || cp >= 880 && cp <= 1023
-  || cp >= 1024 && cp <= 1279;
+  || cp >= MATH_LETTER_RANGE[#latinMin] && cp <= MATH_LETTER_RANGE[#latinMax]
+  || cp >= MATH_LETTER_RANGE[#greekMin] && cp <= MATH_LETTER_RANGE[#greekMax]
+  || cp >= MATH_LETTER_RANGE[#cyrillicMin] && cp <= MATH_LETTER_RANGE[#cyrillicMax];
 
 /// Tokenizes a LaTeX math string in strictly `O(N)` single-pass linear time.
 ///
@@ -318,11 +341,11 @@ tokenize_latex(src: Utf8String) -> [LatexTok] {
     b = bs[i] else #outOfBounds -> 0;
     if is_ascii_ws(b) {
       i' = i + 1;
-    } else if b == 92 {
+    } else if b == LATEX_BYTE[#backslash] {
       nxt = i + 1;
       if nxt >= n {
         i' = nxt;
-      } else if (bs[nxt] else #outOfBounds -> 0) == 92 {
+      } else if (bs[nxt] else #outOfBounds -> 0) == LATEX_BYTE[#backslash] {
         out' = out.push(#rowBreak);
         i' = nxt + 1;
       } else if is_ascii_alpha(bs[nxt] else #outOfBounds -> 0) {
@@ -339,31 +362,33 @@ tokenize_latex(src: Utf8String) -> [LatexTok] {
         out' = out.push(#cmd(bytes_slice_str(bs, nxt, nxt + step)));
         i' = nxt + step;
       };
-    } else if b == 123 {
+    } else if b == LATEX_BYTE[#lBrace] {
       out' = out.push(#lBrace);
       i' = i + 1;
-    } else if b == 125 {
+    } else if b == LATEX_BYTE[#rBrace] {
       out' = out.push(#rBrace);
       i' = i + 1;
-    } else if b == 91 {
+    } else if b == LATEX_BYTE[#lBracket] {
       out' = out.push(#lBracket);
       i' = i + 1;
-    } else if b == 93 {
+    } else if b == LATEX_BYTE[#rBracket] {
       out' = out.push(#rBracket);
       i' = i + 1;
-    } else if b == 94 {
+    } else if b == LATEX_BYTE[#caret] {
       out' = out.push(#caret);
       i' = i + 1;
-    } else if b == 95 {
+    } else if b == LATEX_BYTE[#under] {
       out' = out.push(#under);
       i' = i + 1;
-    } else if b == 38 {
+    } else if b == LATEX_BYTE[#amp] {
       out' = out.push(#amp);
       i' = i + 1;
     } else if is_ascii_digit(b) {
       end = loop {
         initial .p = i;
-        while p < n && (is_ascii_digit(bs[p] else #outOfBounds -> 0) || (bs[p] else #outOfBounds -> 0) == 46);
+        while p < n
+          && (is_ascii_digit(bs[p] else #outOfBounds -> 0)
+            || (bs[p] else #outOfBounds -> 0) == LATEX_BYTE[#dot]);
         p' = p + 1;
       }.p;
       out' = out.push(#number(bytes_slice_str(bs, i, end)));

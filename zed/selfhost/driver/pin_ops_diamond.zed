@@ -40,6 +40,12 @@ import resolve.pins_model.{PinEntry, PinFile, PinKind, PinMismatch};
 
 import span.types.{FileId};
 
+/// ASCII `'@'` separator byte for `<pkg>@<hash8>` keys.
+local ASCII_AT = 64;
+
+/// Per-package verification state across coexisting `<pkg>@<hash8>` lockfile entries.
+local struct PkgHashStatus { actual: Digest, matched_any: bool, first_unmatched: PinEntry | #none }
+
 /// Validates a single `PinEntry` if its key contains `'@'`.
 ///
 /// ## Params
@@ -48,7 +54,7 @@ import span.types.{FileId};
 /// ## Returns
 /// `#ok(HashScopedPinKey | #none)` or `#err(DiamondPinError)`.
 validate_hash_scoped_entry(entry: PinEntry) -> #ok(HashScopedPinKey | #none) | #err(DiamondPinError) {
-  if str_find_byte_from(entry.key, 0, 64) < 0 { #ok(#none) } else {
+  if str_find_byte_from(entry.key, 0, ASCII_AT) < 0 { #ok(#none) } else {
     match hash_scoped_pin_key_parse(entry.key) {
       #err(e) -> #err(e),
       #ok(scoped) -> if !hash_scoped_pin_key_matches_digest(scoped, entry.digest) {
@@ -270,37 +276,34 @@ verify_hash_scoped_lockfile_entries(
   mismatches: [PinMismatch],
   diags: [DiagDoc],
 ) -> (Set(Utf8String), [PinMismatch], [DiagDoc]) {
-  st = loop i {
-    initial .tamp = tampered_deps;
-    initial .mms = mismatches;
+  scan = loop i {
+    initial .status: Map(Utf8String, PkgHashStatus) = Map();
     initial .ds = diags;
     while i < pf.entries.len;
-    (nt, nm, nd) = match pf.entries[i] {
-      #outOfBounds -> (tamp, mms, ds),
-      entry -> if !(entry.kind is #pinBytes) || str_find_byte_from(entry.key, 0, 64) < 0 {
-        (tamp, mms, ds)
+    (ns, nd) = match pf.entries[i] {
+      #outOfBounds -> (status, ds),
+      entry -> if !(entry.kind is #pinBytes) || str_find_byte_from(entry.key, 0, ASCII_AT) < 0 {
+        (status, ds)
       } else {
         match validate_hash_scoped_entry(entry) {
           #err(err) -> {
             doc = diag_error("E_PIN_DIGEST", entry.span, diamond_pin_error_display(err));
-            (tamp, mms, ds.push(doc))
+            (status, ds.push(doc))
           },
           #ok(scoped_opt) -> match scoped_opt {
-            #none -> (tamp, mms, ds),
-            scoped -> if dep_byte_hashes.contains(entry.key) { (tamp, mms, ds) } else {
+            #none -> (status, ds),
+            scoped -> if dep_byte_hashes.contains(entry.key) { (status, ds) } else {
               match dep_byte_hashes.get(scoped.package) {
-                #notFound -> (tamp, mms, ds),
-                actual -> if digest_eq(actual, entry.digest) { (tamp, mms, ds) } else {
-                  mm = PinMismatch(
-                    kind: #pinBytes,
-                    key: entry.key,
-                    has_expected: true,
-                    expected: entry.digest,
-                    actual:,
-                    span: entry.span,
-                    source: #pinSourceFile,
-                  );
-                  (tamp.insert(scoped.package), mms.push(mm), ds)
+                #notFound -> (status, ds),
+                actual -> {
+                  prev = status.get(scoped.package)
+                    else #notFound -> PkgHashStatus(actual:, matched_any: false, first_unmatched: #none);
+                  next_st = if digest_eq(actual, entry.digest) {
+                    prev with { matched_any = true }
+                  } else if prev.first_unmatched is #none { prev with { first_unmatched = entry } } else {
+                    prev
+                  };
+                  (status.set(scoped.package, next_st), ds)
                 },
               }
             },
@@ -308,11 +311,39 @@ verify_hash_scoped_lockfile_entries(
         }
       },
     };
-    tamp' = nt;
-    mms' = nm;
+    status' = ns;
     ds' = nd;
   };
-  (st.tamp, st.mms, st.ds)
+  pkgs = sort_str_list(scan.status.keys());
+  fin = loop i {
+    initial .tamp = tampered_deps;
+    initial .mms = mismatches;
+    while i < pkgs.len;
+    pkg = pkgs[i] else #outOfBounds -> "";
+    (nt, nm) = match scan.status.get(pkg) {
+      #notFound -> (tamp, mms),
+      st -> if st.matched_any { (tamp, mms) } else {
+        match st.first_unmatched {
+          #none -> (tamp, mms),
+          entry -> {
+            mm = PinMismatch(
+              kind: #pinBytes,
+              key: entry.key,
+              has_expected: true,
+              expected: entry.digest,
+              actual: st.actual,
+              span: entry.span,
+              source: #pinSourceFile,
+            );
+            (tamp.insert(pkg), mms.push(mm))
+          },
+        }
+      },
+    };
+    tamp' = nt;
+    mms' = nm;
+  };
+  (fin.tamp, fin.mms, scan.ds)
 }
 
 /// Appends every `PinMismatch` in [src] onto [dst] element-by-element.

@@ -248,7 +248,11 @@ local match_non_union_step(val: LiveVal, ty: ZirType, rest: [(LiveVal, ZirType)]
   },
   #vRecord(fs) -> match ty {
     #record(ets) -> if fs.len != ets.len { #none } else {
-      def_f = LiveRecField(sym_raw: -1, val: #vUnit);
+      by_sym = loop j {
+        initial .m: Map(int, LiveVal) = Map();
+        while j < fs.len;
+        m' = match fs[j] { #outOfBounds -> m, f -> m.set(f.sym_raw, f.val) };
+      }.m;
       st = loop i {
         initial .w = rest;
         initial .ok = true;
@@ -257,20 +261,13 @@ local match_non_union_step(val: LiveVal, ty: ZirType, rest: [(LiveVal, ZirType)]
           #outOfBounds -> {
             ok' = false;
           },
-          rf -> {
-            hit = loop j {
-              initial .idx = -1;
-              while j < fs.len && idx < 0;
-              if (fs[j] else #outOfBounds -> def_f).sym_raw == rf.field.raw {
-                idx' = j;
-              };
-            }.idx;
-            if hit < 0 {
+          rf -> match by_sym.get(rf.field.raw) {
+            #notFound -> {
               ok' = false;
-            } else {
-              fv = (fs[hit] else #outOfBounds -> def_f).val;
+            },
+            fv -> {
               w' = w.push((fv, rf.ty));
-            };
+            },
           },
         };
       };

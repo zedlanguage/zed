@@ -6,6 +6,8 @@ import diag.text_util.{diag_int_dec, json_quote_str};
 
 import driver.gardel.trace_replay.{CanonicalTrace, TraceEventRecord, compute_trace_digest};
 
+import resolve.deps.text.{str_join};
+
 /// Module constant/helper `ASCII_TAB`.
 local ASCII_TAB = 9;
 
@@ -65,6 +67,9 @@ local ASCII_LBRACE = 123;
 
 /// Module constant/helper `ASCII_RBRACE`.
 local ASCII_RBRACE = 125;
+
+/// Module constant/helper `ASCII_MAX`.
+local ASCII_MAX = 127;
 
 /// Module constant/helper `HEX_ALPHA_OFFSET`.
 local HEX_ALPHA_OFFSET = 10;
@@ -154,12 +159,13 @@ encode_trace_header_line(tr: CanonicalTrace) -> Utf8String = "{\"kind\":\"header
 /// Encodes a complete [CanonicalTrace] as newline-delimited canonical JSONL.
 encode_trace_jsonl(tr: CanonicalTrace) -> Utf8String {
   digest = if tr.trace_digest.len() == 0 { compute_trace_digest(tr) } else { tr.trace_digest };
-  fin = loop i {
-    initial .out = encode_trace_header_line(tr) ++ "\n";
+  lines0 = loop i {
+    initial .out: [Utf8String] = [encode_trace_header_line(tr)];
     while i < tr.events.len;
-    out' = match tr.events[i] { #outOfBounds -> out, ev -> out ++ encode_trace_event_line(ev) ++ "\n" };
-  };
-  fin.out ++ encode_trace_footer_line(tr.events.len, tr.merkle_root, digest) ++ "\n"
+    out' = match tr.events[i] { #outOfBounds -> out, ev -> out.push(encode_trace_event_line(ev)) };
+  }.out;
+  lines1 = lines0.push(encode_trace_footer_line(tr.events.len, tr.merkle_root, digest));
+  str_join(lines1, "\n") ++ "\n"
 }
 
 /// Decodes one ASCII hex nibble (`0..=15`) or returns `-1` if invalid.
@@ -229,11 +235,11 @@ local parse_json_str(s: Utf8String, start: int) -> StrParseOut {
         ch = if esc == ASCII_LOWER_N { "\n" } else if esc == ASCII_LOWER_R { "\r" } else if esc
           == ASCII_LOWER_T { "\t" } else if esc == ASCII_QUOTE { "\"" } else if esc == ASCII_BACKSLASH {
           "\\"
-        } else { from_codepoint(if esc >= 0 && esc <= 127 { esc } else { ASCII_SPACE }) };
+        } else { from_codepoint(if esc >= 0 && esc <= ASCII_MAX { esc } else { ASCII_SPACE }) };
         acc' = acc ++ ch;
         pos' = pos + 2;
       } else {
-        c = if b >= 0 && b <= 127 { b } else { ASCII_SPACE };
+        c = if b >= 0 && b <= ASCII_MAX { b } else { ASCII_SPACE };
         acc' = acc ++ from_codepoint(c);
         pos' = pos + 1;
       };
@@ -251,10 +257,15 @@ local parse_json_bare(s: Utf8String, start: int) -> StrParseOut {
     initial done = false;
     while !done && pos < n && step < n;
     b = s.byte_at(pos) else #outOfBounds -> 0;
-    if b == ASCII_COMMA || b == ASCII_RBRACE || b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_CR {
+    if b == ASCII_COMMA
+      || b == ASCII_RBRACE
+      || b == ASCII_SPACE
+      || b == ASCII_TAB
+      || b == ASCII_CR
+      || b == ASCII_LF {
       done' = true;
     } else {
-      c = if b >= 0 && b <= 127 { b } else { ASCII_SPACE };
+      c = if b >= 0 && b <= ASCII_MAX { b } else { ASCII_SPACE };
       acc' = acc ++ from_codepoint(c);
       pos' = pos + 1;
     };

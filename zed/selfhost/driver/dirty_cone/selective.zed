@@ -23,29 +23,82 @@ struct SelectiveNodeSpec {
   all_succs: [int],
 }
 
+/// Merges two adjacent sorted integer runs `[lo, mid)` and `[mid, hi)` of [src] into [dst].
+local merge_int_run(src: [int], lo: int, mid: int, hi: int, dst: [int]) -> [int] = loop {
+  initial i = lo;
+  initial j = mid;
+  initial .out = dst;
+  while i < mid || j < hi;
+  if i < mid && j < hi {
+    a = src[i] else #outOfBounds -> 0;
+    b = src[j] else #outOfBounds -> 0;
+    if a <= b {
+      out' = out.push(a);
+      i' = i + 1;
+    } else {
+      out' = out.push(b);
+      j' = j + 1;
+    };
+  } else if i < mid {
+    out' = out.push(src[i] else #outOfBounds -> 0);
+    i' = i + 1;
+  } else {
+    out' = out.push(src[j] else #outOfBounds -> 0);
+    j' = j + 1;
+  };
+}.out;
+
+/// Iterative `O(n log n)` bottom-up merge sort over integers in ascending order.
+local sort_ints_asc(xs: [int]) -> [int] {
+  n = xs.len;
+  if n <= 1 { xs } else {
+    loop {
+      initial .cur = xs;
+      initial width = 1;
+      while width < n;
+      next = loop {
+        initial lo = 0;
+        initial .dst: [int] = [];
+        while lo < n;
+        mid = if lo + width < n then lo + width else n;
+        hi = if lo + width * 2 < n then lo + width * 2 else n;
+        dst' = merge_int_run(cur, lo, mid, hi, dst);
+        lo' = hi;
+      }.dst;
+      cur' = next;
+      width' = width * 2;
+    }.cur
+  }
+}
+
 /// Filters downstream subscriber node indices to only those subscribing to at least one symbol key present in
 /// [changed_keys], preserving deterministic ascending order.
 select_affected_subscribers(changed_keys: [Utf8String], subscribers: Map(Utf8String, [int])) -> [ConeNodeId] {
   st = loop i {
     initial .seen: Set(int) = Set();
-    initial .out: [ConeNodeId] = [];
+    initial .raw_ids: [int] = [];
     while i < changed_keys.len;
     key = changed_keys[i] else #outOfBounds -> "";
     subs: [int] = subscribers[key] else #notFound -> [];
     inner = loop j {
       initial .s = seen;
-      initial .acc = out;
+      initial .acc = raw_ids;
       while j < subs.len;
       nid = subs[j] else #outOfBounds -> INVALID_NODE;
       if nid >= 0 && !s.contains(nid) {
         s' = s.insert(nid);
-        acc' = acc.push(cone_node_id(nid));
+        acc' = acc.push(nid);
       };
     };
     seen' = inner.s;
-    out' = inner.acc;
+    raw_ids' = inner.acc;
   };
-  st.out
+  sorted = sort_ints_asc(st.raw_ids);
+  loop i {
+    initial .out: [ConeNodeId] = [];
+    while i < sorted.len;
+    out' = out.push(cone_node_id(sorted[i] else #outOfBounds -> 0));
+  }.out
 }
 
 /// Computes the count of cut-off downstream nodes given total direct dependents and the selectively affected

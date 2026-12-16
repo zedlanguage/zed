@@ -281,19 +281,21 @@ evict_enqueue_succs(
   (st.ps, st.qs, st.c)
 }
 
-/// Iteratively checks whether recomputing [start] requires any un-staged, un-cached graph input root.
+/// Memoized iterative check for whether recomputing [start] requires any un-staged, un-cached graph input
+/// root, returning `(missing_root, updated_memo)`.
 ///
 /// Mirrors `DirtyConeEngine::find_missing_input_root`.
-evict_find_missing_input_root(
+evict_find_missing_input_root_memo(
   g: DirtyConeGraph,
   start: ConeNodeId,
   stamp: int,
   staged_stamp: [int],
   cached_present: [bool],
-) -> ConeNodeId | #none {
+  memo0: int ->? ConeNodeId | #none,
+) -> (ConeNodeId | #none, int ->? ConeNodeId | #none) {
   st = loop {
     initial stk: [(ConeNodeId, bool)] = [(start, false)];
-    initial .memo: int ->? ConeNodeId | #none = Map();
+    initial .memo: int ->? ConeNodeId | #none = memo0;
     while stk.len > 0;
     popped = stk.pop();
     match popped {
@@ -342,7 +344,21 @@ evict_find_missing_input_root(
       },
     };
   };
-  st.memo.get(start.raw) else #notFound -> #none
+  (st.memo.get(start.raw) else #notFound -> #none, st.memo)
+}
+
+/// Iteratively checks whether recomputing [start] requires any un-staged, un-cached graph input root.
+///
+/// Mirrors `DirtyConeEngine::find_missing_input_root`.
+evict_find_missing_input_root(
+  g: DirtyConeGraph,
+  start: ConeNodeId,
+  stamp: int,
+  staged_stamp: [int],
+  cached_present: [bool],
+) -> ConeNodeId | #none {
+  (hit, _) = evict_find_missing_input_root_memo(g, start, stamp, staged_stamp, cached_present, Map());
+  hit
 }
 
 /// Clears every live cache bit whose `last_accessed_epoch < min_epoch` and returns `(next_present, removed)`.

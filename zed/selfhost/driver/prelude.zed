@@ -26,6 +26,9 @@ import resolve.prelude_names.{embedded_prelude_export_names};
 
 import zir.arr.{get_int, get_str};
 
+/// ASCII newline byte (`'\n'`) used to preserve user byte offsets when appending prelude.
+local ASCII_LF = 10;
+
 /// Result of preparing a Zed source string with the embedded standard prelude (`PreparedPreludeSource`).
 ///
 /// ## Fields
@@ -275,9 +278,8 @@ prepare_source_with_prelude_items(
     if count == 0 {
       PreparedPreludeSource(source:, prelude_used: false, included_decls: 0, trusted_prelude_start: #none)
     } else {
-      nl = if source.byte_len > 0 && (source.byte_at(source.byte_len - 1) else #outOfBounds -> 0) == 10 {
-        "\n"
-      } else { "\n\n" };
+      nl = if source.byte_len > 0
+        && (source.byte_at(source.byte_len - 1) else #outOfBounds -> 0) == ASCII_LF { "\n" } else { "\n\n" };
       PreparedPreludeSource(
         source: source ++ nl ++ emitted,
         prelude_used: true,

@@ -62,14 +62,18 @@ struct IncrementalSessionConfig {
   arena_policy: ArenaPolicy,
 }
 
-/// Returns default [IncrementalSessionConfig] (`#legacy`, `#exportAddress`, unbounded limits, `#standard`).
+/// ASCII dot separator byte (`'.'`).
+local ASCII_DOT = 46;
+
+/// Returns default [IncrementalSessionConfig] (`#dotAssign`, `#exportAddress`, unbounded limits,
+/// `#standard`).
 ///
 /// Mirrors `Default for IncrementalSessionConfig`.
 ///
 /// ## Returns
 /// Default [IncrementalSessionConfig].
 incremental_session_config_default() -> IncrementalSessionConfig = IncrementalSessionConfig(
-  syntax_mode: #legacy,
+  syntax_mode: #dotAssign,
   cutoff: #exportAddress,
   memo_limits: memo_limits_unbounded(),
   arena_policy: #standard,
@@ -442,7 +446,7 @@ local split_dotted_segs(dotted: Utf8String) -> [Utf8String] {
     while pos <= bs.len;
     dot = loop {
       initial .j = pos;
-      while j < bs.len && (bs[j] else #outOfBounds -> 0) != 46;
+      while j < bs.len && (bs[j] else #outOfBounds -> 0) != ASCII_DOT;
       j' = j + 1;
     }.j;
     seg = str_slice_byte(dotted, pos, dot);

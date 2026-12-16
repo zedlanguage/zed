@@ -32,6 +32,9 @@ import resolve.deps.text.{
 
 import zir.arr.{get_str};
 
+/// ASCII byte constants for Markdown line and heading scanning.
+local ASCII_MD = { #lf -> 10, #space -> 32, #hash -> 35 };
+
 /// Active compiler ring served by embedded skills (`"R3"`).
 active_ring() -> Utf8String = "R3";
 
@@ -100,8 +103,8 @@ embedded_skills() -> [SkillTopic] = [
 /// Splits [text] into lines (stripping trailing `\r` and omitting trailing empty line after `\n`).
 local md_lines(text: Utf8String) -> [Utf8String] {
   if text.byte_len == 0 { [] } else {
-    raw = str_split_byte(text, 10);
-    lim = if str_byte(text, text.byte_len - 1) == 10 then raw.len - 1 else raw.len;
+    raw = str_split_byte(text, ASCII_MD[#lf]);
+    lim = if str_byte(text, text.byte_len - 1) == ASCII_MD[#lf] then raw.len - 1 else raw.len;
     loop i {
       initial .out: [Utf8String] = [];
       while i < lim;
@@ -154,10 +157,10 @@ find_skill_topic(topic: Utf8String) -> SkillTopic | #none {
 local parse_heading(line: Utf8String) -> #none | #some((int, Utf8String)) {
   hashes = loop i {
     initial .c = 0;
-    while i < line.byte_len && str_byte(line, i) == 35;
+    while i < line.byte_len && str_byte(line, i) == ASCII_MD[#hash];
     c' = c + 1;
   }.c;
-  if hashes >= 2 && hashes <= 4 && str_byte(line, hashes) == 32 {
+  if hashes >= 2 && hashes <= 4 && str_byte(line, hashes) == ASCII_MD[#space] {
     #some((hashes, str_trim(str_slice_bytes(line, hashes + 1, line.byte_len))))
   } else { #none }
 }

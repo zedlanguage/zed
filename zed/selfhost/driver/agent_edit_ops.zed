@@ -3,8 +3,6 @@
 //!
 //! Mirrors: crates/zed-driver/src/agent_edit_ops.rs
 
-import driver.agent_ast_walk.{collect_decl_exprs_iter};
-
 import driver.agent_edit_param.{
   EditPlanCtx,
   ctx_selected_call_state,
@@ -44,6 +42,9 @@ import resolve.model.{Resolution};
 import syntax.ast.{arena_decl, arena_decl_span, arena_expr, arena_pat_span, arena_type_span};
 
 import syntax.ast.ids.{ExprId};
+
+/// ASCII `.` byte constant for method receiver splitting.
+local ASCII_DOT = 46;
 
 /// Plans a single declaration-replacement byte edit for [selector].
 ///
@@ -305,14 +306,13 @@ local collect_method_receiver_renames(
       while di < ctx.decls.len;
       d = ctx.decls[di] else #outOfBounds -> def_e;
       inner = unwrap_annotated(ctx.arena, d.decl_id);
-      _exprs = collect_decl_exprs_iter(ctx.arena, d.decl_id);
       (edits', sites', seen') = match arena_decl(ctx.arena, inner) {
         #method(m) -> if interner_resolve_or_empty(ctx.interner, m.receiver) == old_ident {
           match arena_decl_span(ctx.arena, inner) {
             #none -> (edits, sites, seen),
             sp -> {
               slice = str_slice_byte(ctx.source, sp.start.raw, sp.end.raw);
-              dot = bytes_find_byte_from(slice.bytes(), 46, 0);
+              dot = bytes_find_byte_from(slice.bytes(), ASCII_DOT, 0);
               if dot > 0 {
                 head = str_slice_byte(slice, 0, dot);
                 match find_ident_offset(head, old_ident) {

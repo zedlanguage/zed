@@ -68,7 +68,11 @@ import zir.ir.{ZirModule};
 /// - [cutoff_units]: Names of units (or source feeders) whose early-cutoff check matched.
 /// - [calm_barriers_fired]: Names of sink/entry CALM barrier units fired in this wave.
 /// - [total_syntax_errors]: Incremental workspace-wide syntax error count (`O(1)` maintained).
-/// - [wave_report]: Underlying [WaveReport] from `DirtyConeEngine`.
+/// - [wave_report]: Underlying [WaveReport] from `DirtyConeEngine`. Sentinel `u32::MAX` node ID for
+///   unknown-unit diagnostics.
+local U32_MAX = 4294967295;
+
+/// Structured record `IncrementalWaveSummary`.
 struct IncrementalWaveSummary {
   epoch: int,
   dirty_cone_size: int,
@@ -317,7 +321,7 @@ incremental_session_apply_edits(sess: IncrementalWorkspaceSession, edits: [(Utf8
     match sess.name_to_idx.get(name) {
       #notFound -> {
         err' = #evalFailed(
-          ConeEvalErr(id: cone_node_id(4294967295), detail: "unknown workspace unit `" ++ name ++ "`"),
+          ConeEvalErr(id: cone_node_id(U32_MAX), detail: "unknown workspace unit `" ++ name ++ "`"),
         );
       },
       idx -> if seen.contains(idx) {

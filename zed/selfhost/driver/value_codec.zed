@@ -106,9 +106,7 @@ is_seq_heap_tag(tag: int) -> bool = tag == obj_tag_tuple()
   || tag == obj_tag_flat_i64()
   || tag == obj_tag_flat_f64()
   || tag == obj_tag_pvec_root()
-  || tag == obj_tag_pam_seq()
-  || tag == obj_tag_flat_i64()
-  || tag == obj_tag_flat_f64();
+  || tag == obj_tag_pam_seq();
 
 /// Formats an atom name via [interner] (`#name` or `#<id>` fallback).
 ///
@@ -145,27 +143,33 @@ format_val_canonical(va: ValArena, root: ValId) -> Utf8String {
     (rest, step) = stack.pop() else #empty -> ([], #fsText(""));
     (ns, nout) = match step {
       #fsText(t) -> (rest, out ++ t),
-      #fsVal(vid) -> match val_get(va, vid) {
-        #unit -> (rest, out ++ "unit"),
-        #bool(b) -> (rest, out ++ (if b then "bool:true" else "bool:false")),
-        #int(n) -> (rest, out ++ "int:" ++ int_to_string(n)),
-        #rat(r) -> (rest, out ++ "rat:" ++ int_to_string(rat_num(r)) ++ "/" ++ int_to_string(rat_den(r))),
-        #f64(f) -> (rest, out ++ "f64:0x" ++ uint_to_hex_padded(canon_f64_to_bits(f), 16)),
-        #str(s) -> (rest, out ++ "str:" ++ json_quote_str(s)),
-        #bytes(bs) -> (rest, out ++ "bytes:" ++ format_hex_bytes(bs)),
-        #atom(name, payload) -> push_canon_atom(rest, out, name.raw, payload),
-        #tuple(xs) -> (push_delimited_vals(rest, xs, ")", ","), out ++ "tuple:("),
-        #record(fs) -> (push_canon_record(rest, fs), out ++ "record:{"),
-        #family(es) -> (push_canon_map(rest, es), out ++ "map:{"),
-        #range(r) -> (rest, out ++ "range:" ++ format_int_range_canon(r)),
-        #intervalSet(ivs) -> (rest, out ++ "interval_set:[" ++ format_ivs_canon(ivs) ++ "]"),
-        _ -> (rest, out ++ "<fn>"),
-      },
+      #fsVal(vid) -> step_canon_val(va, vid, rest, out),
     };
     stack' = ns;
     out' = nout;
   }.out
 }
+
+/// Evaluates one canonical wire formatting step for value [vid].
+local step_canon_val(va: ValArena, vid: ValId, rest: [FmtStep], out: Utf8String) -> (
+  [FmtStep],
+  Utf8String,
+) = match val_get(va, vid) {
+  #unit -> (rest, out ++ "unit"),
+  #bool(b) -> (rest, out ++ (if b then "bool:true" else "bool:false")),
+  #int(n) -> (rest, out ++ "int:" ++ int_to_string(n)),
+  #rat(r) -> (rest, out ++ "rat:" ++ int_to_string(rat_num(r)) ++ "/" ++ int_to_string(rat_den(r))),
+  #f64(f) -> (rest, out ++ "f64:0x" ++ uint_to_hex_padded(canon_f64_to_bits(f), 16)),
+  #str(s) -> (rest, out ++ "str:" ++ json_quote_str(s)),
+  #bytes(bs) -> (rest, out ++ "bytes:" ++ format_hex_bytes(bs)),
+  #atom(name, payload) -> push_canon_atom(rest, out, name.raw, payload),
+  #tuple(xs) -> (push_delimited_vals(rest, xs, ")", ","), out ++ "tuple:("),
+  #record(fs) -> push_canon_record(rest, out, fs),
+  #family(es) -> push_canon_map(rest, out, es),
+  #range(r) -> (rest, out ++ "range:" ++ format_int_range_canon(r)),
+  #intervalSet(ivs) -> (rest, out ++ "interval_set:[" ++ format_ivs_canon(ivs) ++ "]"),
+  _ -> (rest, out ++ "<fn>"),
+};
 
 /// Formats raw unsigned bytes as lowercase hex pairs.
 local format_hex_bytes(bs: [int]) -> Utf8String = loop i {
@@ -212,32 +216,34 @@ local push_delimited_vals(stack: [FmtStep], xs: [ValId], close: Utf8String, sep:
   }.s
 }
 
-/// Pushes canonical record field steps `id=val,...}` onto [stack].
-local push_canon_record(stack: [FmtStep], fs: [RecordEntry]) -> [FmtStep] {
+/// Pushes canonical record field steps `id=val,...}` onto [stack] and appends the opening prefix.
+local push_canon_record(stack: [FmtStep], out: Utf8String, fs: [RecordEntry]) -> ([FmtStep], Utf8String) {
   s0 = stack.push(#fsText("}"));
-  loop {
+  s1 = loop {
     initial i = fs.len - 1;
     initial .s = s0;
     while i >= 0;
     e = fs[i] else #outOfBounds -> RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
-    s1 = s.push(#fsVal(e.val)).push(#fsText(int_to_str(e.key.raw) ++ "="));
-    s' = if i > 0 then s1.push(#fsText(",")) else s1;
+    s2 = s.push(#fsVal(e.val)).push(#fsText(int_to_str(e.key.raw) ++ "="));
+    s' = if i > 0 then s2.push(#fsText(",")) else s2;
     i' = i - 1;
-  }.s
+  }.s;
+  (s1, out ++ "record:{")
 }
 
-/// Pushes canonical map entries `k=>v,...}` onto [stack].
-local push_canon_map(stack: [FmtStep], es: [FamilyEntry]) -> [FmtStep] {
+/// Pushes canonical map entries `k=>v,...}` onto [stack] and appends the opening prefix.
+local push_canon_map(stack: [FmtStep], out: Utf8String, es: [FamilyEntry]) -> ([FmtStep], Utf8String) {
   s0 = stack.push(#fsText("}"));
-  loop {
+  s1 = loop {
     initial i = es.len - 1;
     initial .s = s0;
     while i >= 0;
     e = es[i] else #outOfBounds -> FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
-    s1 = s.push(#fsVal(e.val)).push(#fsText("=>")).push(#fsVal(e.key));
-    s' = if i > 0 then s1.push(#fsText(",")) else s1;
+    s2 = s.push(#fsVal(e.val)).push(#fsText("=>")).push(#fsVal(e.key));
+    s' = if i > 0 then s2.push(#fsText(",")) else s2;
     i' = i - 1;
-  }.s
+  }.s;
+  (s1, out ++ "map:{")
 }
 
 /// Formats a `ValArena` value [root] in human-readable Zed surface syntax using [interner].

@@ -23,11 +23,15 @@ type SurfaceStaticLit = #slBool(bool) | #slInt(int) | #slStr(Utf8String);
 /// - [static_lits]: Ordered positional static literal arguments.
 struct SurfaceProjection { target_name: Utf8String, static_lits: [SurfaceStaticLit] }
 
+/// Named constant `SURFACE_ASCII`.
+local SURFACE_ASCII = { #quote -> 34, #rparen -> 41, #comma -> 44, #colon -> 58 };
+
 /// Parses one positional static literal token (`true`/`false`, signed integer, or `"..."`), failing closed on
 /// named arguments or dynamic expressions.
 local parse_surface_lit(raw: Utf8String) -> #ok(SurfaceStaticLit) | #err(Utf8String) {
   t = str_trim(raw);
-  if str_find_byte_from(t, 0, 58) >= 0 && !(t.byte_len >= 2 && (t.byte_at(0) else #outOfBounds -> 0) == 34) {
+  if str_find_byte_from(t, 0, SURFACE_ASCII[#colon]) >= 0
+    && !(t.byte_len >= 2 && (t.byte_at(0) else #outOfBounds -> 0) == SURFACE_ASCII[#quote]) {
     #err("expected a positional static literal")
   } else if t == "true" { #ok(#slBool(true)) } else if t == "false" { #ok(#slBool(false)) } else {
     match str_strip_prefix(t, "\"") {
@@ -71,15 +75,15 @@ parse_and_admit_compile_expr(
     match str_strip_prefix(trimmed, "compile(") {
       #none -> #err("expected compile(function, static arguments...)"),
       rest -> {
-        close_idx = str_rfind_byte(rest, 41);
+        close_idx = str_rfind_byte(rest, SURFACE_ASCII[#rparen]);
         if close_idx < 0 || close_idx + 1 != rest.byte_len {
           #err("expected compile(function, static arguments...)")
         } else {
           inner = str_trim(str_slice_bytes(rest, 0, close_idx));
           if inner.byte_len == 0 { #err("compile requires a declared function") } else {
-            parts = str_split_byte(inner, 44);
+            parts = str_split_byte(inner, SURFACE_ASCII[#comma]);
             fn_name = str_trim(get_str(parts, 0, ""));
-            if str_find_byte_from(fn_name, 0, 58) >= 0 {
+            if str_find_byte_from(fn_name, 0, SURFACE_ASCII[#colon]) >= 0 {
               #err("expected compile with a positional function argument")
             } else if !exported_funcs.contains(fn_name) {
               #err("target must be an unambiguous exported function")

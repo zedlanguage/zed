@@ -195,12 +195,23 @@ local push_typo_repairs(
   };
 }.cur;
 
+/// Returns a Zed-specific guidance note when [ident] is a foreign language keyword (`fn`/`def`/`let`/`mut`).
+local foreign_keyword_hint(ident: Utf8String) -> Utf8String | #none = if ident == "fn" || ident == "def" {
+  "Zed declares functions without a keyword: write `name(params) -> ReturnType = expr;`"
+} else if ident == "let" || ident == "mut" {
+  "Zed binds locals directly with `x = expr;` "
+    ++ "(next-state loop updates use `x' = ...` or `--dot-assign` `.x = ...`)"
+} else { #none };
+
 /// Converts one `ResolveError` into a structured `DiagDoc`.
 local resolve_error_to_doc(err: ResolveError, interner: StringInterner) -> DiagDoc = match err {
   #errUnresolvedName(e) -> {
     n = sym_str(interner, e.name.raw);
     base = diag_error("E_RES_UNRESOLVED", e.span, "unresolved " ++ ns_str(e.namespace) ++ " `" ++ n ++ "`");
-    push_typo_repairs(base, e.span, e.suggestions, interner)
+    match foreign_keyword_hint(n) {
+      #none -> push_typo_repairs(base, e.span, e.suggestions, interner),
+      hint -> diag_with_note(base, hint),
+    }
   },
   #errDuplicateDef(e) -> {
     n = sym_str(interner, e.name.raw);

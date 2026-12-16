@@ -1,0 +1,66 @@
+//! Compact 4-way differential parity and `< 1 MB` stripped AOT ELF driver for the deep
+//! `zed/selfhost/driver/**` audit (`manifest_caps`, `lsp_session/completion`, `gardel/trace_replay_codec`,
+//! and `pure_zed_cross`).
+
+import driver.gardel.trace_replay.{CanonicalTrace, TraceEventRecord};
+
+import driver.gardel.trace_replay_codec.{encode_trace_jsonl, flat_json_get, parse_flat_json_obj};
+
+import driver.lsp_session.completion.{LspCompletionItem, dedup_and_rank_completions};
+
+import driver.manifest_caps.{parse_manifest_limits};
+
+import driver.pure_zed_cross.{audit_cross_binary};
+
+import resolve.deps.text.{int_to_str};
+
+/// Unwraps an optional integer limit to `0` when `#none`.
+local unwrap_opt_int(x: int | #none) -> int = match x { #none -> 0, v -> v };
+
+/// Computes a deterministic checksum across all audited driver subsystems for 4-way parity.
+driver_parity_checksum() -> int {
+  lim = parse_manifest_limits(["max_wall_ms_9223372036854775", "max_steps_500"]);
+  c1 = if unwrap_opt_int(lim.max_wall_ns) > 0 && unwrap_opt_int(lim.max_steps) == 500 then 1 else 0;
+  a = LspCompletionItem(
+    label: "z",
+    kind: #compFunction,
+    detail: "fn",
+    type_matches_expected: false,
+    sort_priority: 20,
+  );
+  b = LspCompletionItem(
+    label: "a",
+    kind: #compFunction,
+    detail: "fn",
+    type_matches_expected: true,
+    sort_priority: 5,
+  );
+  ranked = dedup_and_rank_completions([a, b, a]);
+  c2 = if ranked.len == 2 then 2 else 0;
+  parsed = parse_flat_json_obj("{\"seq\":7\n}");
+  c3 = if parsed.ok {
+    match flat_json_get(parsed.fields, "seq") { #none -> 0, s -> if s == "7" then 4 else 0 }
+  } else { 0 };
+  ev = TraceEventRecord(seq: 0, port: "stdout", op: "write", detail: int_to_str(42), step_hash: "h0");
+  tr = CanonicalTrace(
+    source_hash: "s0",
+    has_initial_mono: false,
+    initial_monotonic_ns: 0,
+    return_surface: "0",
+    return_canonical: "int:0",
+    stdout_text: "",
+    stderr_text: "",
+    live_objects: 0,
+    merkle_root: "m0",
+    chain_tip: "c0",
+    events: [ev],
+    trace_digest: "t0",
+  );
+  c4 = if encode_trace_jsonl(tr).byte_len > 50 then 8 else 0;
+  wasm_ok = [0, 97, 115, 109, 1, 0, 0, 0];
+  c5 = match audit_cross_binary(#wasm32Wasi, wasm_ok) { #ok -> 16, #err(_) -> 0 };
+  c1 + c2 + c3 + c4 + c5
+}
+
+/// Standalone 4-way differential parity entrypoint (`--interp == --opt off == --opt release == AOT ELF`).
+main() -> int = driver_parity_checksum();

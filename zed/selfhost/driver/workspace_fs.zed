@@ -30,6 +30,9 @@ import syntax.parser.{ParseOutput, parse_module_with_mode};
 
 import zir.arr.{get_str};
 
+/// ASCII delimiter and lockfile hash-prefix length constants.
+local FS_CONST = { #lock_hex_len -> 32, #slash -> 47, #underscore -> 95 };
+
 /// One byte-span text replacement `(start, end, replacement)`.
 ///
 /// ## Fields
@@ -47,7 +50,7 @@ struct TextSpanEdit { start: int, end: int, replacement: Utf8String }
 ///
 /// ## Returns
 /// `true` iff [b] is ASCII alphanumeric or `'_'`.
-is_ident_byte(b: int) -> bool = is_ascii_alnum(b) || b == 95;
+is_ident_byte(b: int) -> bool = is_ascii_alnum(b) || b == FS_CONST[#underscore];
 
 /// Finds the first standalone whole-identifier occurrence of [ident] in [slice], or `#none`.
 ///
@@ -219,7 +222,7 @@ unit_path_from_file(root: Utf8String, file: Utf8String) -> #ok([Utf8String]) | #
   match rel_opt {
     #none -> #err("`" ++ file ++ "` is outside package root `" ++ root ++ "`"),
     rel -> if rel.byte_len == 0 { #err("empty unit path for `" ++ file ++ "`") } else {
-      comps = str_split_byte(rel, 47);
+      comps = str_split_byte(rel, FS_CONST[#slash]);
       st = loop i {
         initial .segs: [Utf8String] = [];
         initial .err: Utf8String | #none = #none;
@@ -255,7 +258,7 @@ discover_package_root_virtual(start: Utf8String, is_dir: bool, manifest_dirs: Se
   init_dir = if is_dir {
     if start == "/" { "/" } else { match str_strip_suffix(start, "/") { #none -> start, r -> r } }
   } else {
-    idx = str_rfind_byte(start, 47);
+    idx = str_rfind_byte(start, FS_CONST[#slash]);
     if idx < 0 then "" else if idx == 0 then "/" else str_slice_bytes(start, 0, idx)
   };
   loop {
@@ -268,7 +271,7 @@ discover_package_root_virtual(start: Utf8String, is_dir: bool, manifest_dirs: Se
     } else if cur.byte_len == 0 || cur == "/" {
       done' = true;
     } else {
-      idx = str_rfind_byte(cur, 47);
+      idx = str_rfind_byte(cur, FS_CONST[#slash]);
       cur' = if idx < 0 then "" else if idx == 0 then "/" else str_slice_bytes(cur, 0, idx);
     };
   }.hit
@@ -285,11 +288,11 @@ discover_package_root_virtual(start: Utf8String, is_dir: bool, manifest_dirs: Se
 /// Lockfile basename string.
 compute_path_lock_name(path_key: Utf8String) -> Utf8String {
   hex = hasher_new(#source).write_str("zedc_path_lock_v1").write_str(path_key).finish.to_hex;
-  "zedc-lock-" ++ str_slice_bytes(hex, 0, 32) ++ ".lock"
+  "zedc-lock-" ++ str_slice_bytes(hex, 0, FS_CONST[#lock_hex_len]) ++ ".lock"
 }
 
 /// Returns `true` when [dir] is a non-empty absolute slash-prefixed path.
-local is_abs_dir_opt(dir: Utf8String) -> bool = dir.byte_len > 0 && str_byte(dir, 0) == 47;
+local is_abs_dir_opt(dir: Utf8String) -> bool = dir.byte_len > 0 && str_byte(dir, 0) == FS_CONST[#slash];
 
 /// Trims a trailing `'/'` from [dir] unless [dir] is `"/"`.
 local strip_trailing_slash(dir: Utf8String) -> Utf8String = if dir == "/" { "/" } else {
@@ -356,7 +359,7 @@ compute_entry_unit_path(
 
 /// Extracts the filename stem of [path] (without `.zed`), defaulting to `"main"`.
 local file_stem_or_main(path: Utf8String) -> Utf8String {
-  idx = str_rfind_byte(path, 47);
+  idx = str_rfind_byte(path, FS_CONST[#slash]);
   base = if idx < 0 then path else str_slice_bytes(path, idx + 1, path.byte_len);
   stem = match str_strip_suffix(base, ".zed") { #none -> base, s -> s };
   if stem.byte_len == 0 then "main" else stem
