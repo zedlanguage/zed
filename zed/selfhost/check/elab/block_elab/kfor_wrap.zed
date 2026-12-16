@@ -1,14 +1,97 @@
-//! Kernel-bridge `for`-comprehension `where` discard and `Term::Fam` wrapper builders.
+//! Iterative segment folding, guarded binding/discard wrappers, and outer Z-combinator packaging backing
+//! `block_elab.kfor`.
 //!
 //! Mirrors: crates/zed-check/src/elab/block_elab/kfor_wrap.rs
 
 import intern.interner.{SymId};
 
-import kernel.value_types.{TermId};
+import kernel.term.{MatchArm, pat_alloc};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId, val_bool, val_int, val_unit};
+
+import num.int.{int_from_zed};
 
 import span.types.{Span};
 
-import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.block_plan.{expr_has_loose_atoms, wild_tuple_atom_slots};
+
+/// Allocates a kernel `#lit(val_int(n))` term.
+kfor_int(ctx: KernelLowerer, n: int, span: Span) -> (KernelLowerer, TermId) {
+  (va1, vid) = val_int(ctx.va, int_from_zed(n));
+  kalloc(ctx with { va = va1 }, #lit(vid), span)
+}
+
+/// Allocates a kernel `#var(sym)` term.
+kfor_var(ctx: KernelLowerer, sym: SymId, span: Span) -> (KernelLowerer, TermId) = kalloc(
+  ctx,
+  #var(sym),
+  span,
+);
+
+/// Allocates a kernel `#letBind(name, value, body)` term.
+kfor_let(ctx: KernelLowerer, name: SymId, value: TermId, body: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = kalloc(ctx, #letBind(name, value, body), span);
+
+/// Allocates a kernel `#prim(prim, args)` term.
+kfor_prim(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (KernelLowerer, TermId) = kalloc(
+  ctx,
+  #prim(prim, args),
+  span,
+);
+
+/// Projects tuple slot [idx] from [tup_t].
+kfor_tuple_get(ctx: KernelLowerer, tup_t: TermId, idx: int, span: Span) -> (KernelLowerer, TermId) {
+  (c1, idx_t) = kfor_int(ctx, idx, span);
+  kfor_prim(c1, #tupleGet, [tup_t, idx_t], span)
+}
+
+import check.elab.kernel_bridge_rec.{wrap_z_combinator};
+
+import check.elab.kernel_bridge_step.{
+  KBlockItem,
+  KernelLowerer,
+  kalloc,
+  kbind_scope,
+  kbinder_or_fresh,
+  kfresh_sym,
+};
+
+import check.elab.lower_ty.{lower_type_to_edge_fact};
+
+import check.s4_core.typed_unit.{typed_expr_type};
+
+/// Number of parameters on the Z-combinator step lambda `(i, acc)`.
+local KFOR_STEP_ARITY = 2;
+
+/// Tuple index for the accumulator slot in a `for`-step result triple `(acc, stopped, err)`.
+local TRIPLE_ACC_IDX = 0;
+
+/// Tuple index for the propagated error slot in a `for`-step result triple `(acc, stopped, err)`.
+local TRIPLE_ERR_IDX = 2;
+
+/// Initial zero loop index for starting a `for` Z-combinator step function.
+local ZERO_INDEX = 0;
+
+/// One lowered statement item inside a [KForSegment].
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_wrap.rs::KForItem`.
+type KForItem = #klet(SymId, TermId)
+  | #defLet(SymId, TermId, Span)
+  | #discardGuard(TermId, Span)
+  | #tupleBind([(int, SymId)], [int], TermId, Span);
+
+/// One straight-line statement segment ending at an optional `break` condition, folded back to front.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_wrap.rs::KForSegment`.
+struct KForSegment { items: [KForItem], break_cond: TermId | #none }
 
 /// Wraps a kernel domain term [dom_t] with an optional `where` filter [guard_opt] using `Term::Discard`.
 ///
@@ -31,3 +114,382 @@ wrap_kfor_fam(ctx: KernelLowerer, dom_t: TermId, key_sym: SymId, body_t: TermId,
   KernelLowerer,
   TermId,
 ) = kalloc(ctx, #fam(dom_t, key_sym, body_t), span);
+
+/// Constructs the 3-tuple `(acc, stopped, err)` carrying `for`-loop step state.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_wrap.rs::kfor_triple`.
+kfor_triple(ctx: KernelLowerer, acc: TermId, stopped: bool, err: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (va1, bv) = val_bool(ctx.va, stopped);
+  (c1, st_t) = kalloc(ctx with { va = va1 }, #lit(bv), span);
+  kalloc(c1, #tuple([acc, st_t, err]), span)
+}
+
+/// Wraps [body] in nested `Term::Let` bindings from [lets] back to front.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_wrap.rs::wrap_kfor_lets`.
+wrap_kfor_lets(ctx: KernelLowerer, lets: [(SymId, TermId)], body: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  n = lets.len;
+  st = loop i {
+    initial .c = ctx;
+    initial .cur = body;
+    while i < n;
+    idx = n - 1 - i;
+    (c1, cur1) = match lets[idx] { #outOfBounds -> (c, cur), (sym, vt) -> kfor_let(c, sym, vt, cur, span) };
+    c' = c1;
+    cur' = cur1;
+  };
+  (st.c, st.cur)
+}
+
+/// Allocates a `#matchExpr` matching `#anyAtom(#none)` -> [atom_body] and `#wildcard` -> [ok_body].
+local emit_any_atom_match(
+  ctx: KernelLowerer,
+  scrut: TermId,
+  atom_body: TermId,
+  ok_body: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (ta1, p_atom) = pat_alloc(ctx.arena, #anyAtom(#none));
+  (ta2, p_wild) = pat_alloc(ta1, #wildcard);
+  arms = [MatchArm(pattern: p_atom, body: atom_body), MatchArm(pattern: p_wild, body: ok_body)];
+  kalloc(ctx with { arena = ta2 }, #matchExpr(scrut, arms), span)
+}
+
+/// Guards [val_sym] against loose atoms, short-circuiting with `(acc, true, val)` on an atom.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_wrap.rs::wrap_kfor_atom_guard`.
+wrap_kfor_atom_guard(ctx: KernelLowerer, val_sym: SymId, acc_sym: SymId, ok_body: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, av) = kfor_var(ctx, acc_sym, span);
+  (c2, ev) = kfor_var(c1, val_sym, span);
+  (c3, err_tup) = kfor_triple(c2, av, true, ev, span);
+  (c4, scrut) = kfor_var(c3, val_sym, span);
+  emit_any_atom_match(c4, scrut, err_tup, ok_body, span)
+}
+
+/// Resolves a binder symbol in `for`-body statements (either prebound or freshly bound).
+local resolve_kfor_target_sym(ctx: KernelLowerer, sym: SymId, span: Span, prebound: bool) -> (
+  KernelLowerer,
+  SymId,
+) = if prebound {
+  match ctx.scope_syms.get(sym.raw) { #notFound -> kbinder_or_fresh(ctx, sym, span), s -> (ctx, s) }
+} else {
+  (c1, synth) = kbinder_or_fresh(ctx, sym, span);
+  (kbind_scope(c1, sym, synth), synth)
+};
+
+/// Captures resolved bindings and loose-atom discard guards for a `BindTarget` list.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_wrap.rs::capture_kfor_targets`.
+capture_kfor_targets(
+  ctx: KernelLowerer,
+  targets: [BindTarget],
+  wild_slots: [int],
+  single_wild_guard: bool,
+  val: TermId,
+  span: Span,
+  prebound: bool,
+) -> (KernelLowerer, KForItem) = if targets.len == 1 {
+  match targets[0] {
+    #outOfBounds -> {
+      (c1, fs) = kfresh_sym(ctx);
+      (c1, #klet(fs, val))
+    },
+    #name(sym) -> {
+      (c1, s) = resolve_kfor_target_sym(ctx, sym, span, prebound);
+      (c1, #klet(s, val))
+    },
+    #wild -> if single_wild_guard { (ctx, #discardGuard(val, span)) } else {
+      (c1, fs) = kfresh_sym(ctx);
+      (c1, #klet(fs, val))
+    },
+  }
+} else {
+  st = loop i {
+    initial .c = ctx;
+    initial .named: [(int, SymId)] = [];
+    while i < targets.len;
+    (c1, n1) = match targets[i] {
+      #name(sym) -> {
+        (cn, s) = resolve_kfor_target_sym(c, sym, span, prebound);
+        (cn, named.push((i, s)))
+      },
+      _ -> (c, named),
+    };
+    c' = c1;
+    named' = n1;
+  };
+  (st.c, #tupleBind(st.named, wild_slots, val, span))
+};
+
+/// Captures resolved bindings and loose-atom discard guards for `Stmt::Bind` right after its RHS lowers.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_wrap.rs::capture_kfor_bind`.
+capture_kfor_bind(ctx: KernelLowerer, targets: [BindTarget], value_expr: ExprId, val: TermId, span: Span) -> (
+  KernelLowerer,
+  KForItem,
+) {
+  single_wild_guard = targets.len == 1
+    && match targets[0] { #wild -> true, _ -> false }
+    && expr_has_loose_atoms(ctx.typed, value_expr);
+  wild_slots: [int] = match wild_tuple_atom_slots(ctx.typed, value_expr, targets) {
+    #none -> [],
+    slots -> slots,
+  };
+  capture_kfor_targets(ctx, targets, wild_slots, single_wild_guard, val, span, false)
+}
+
+/// Converts [KBlockItem]s from local declarations into [KForItem]s.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_wrap.rs::capture_kfor_decl_items`.
+capture_kfor_decl_items(ctx: KernelLowerer, decl_items: [KBlockItem]) -> (KernelLowerer, [KForItem]) {
+  st = loop i {
+    initial .c = ctx;
+    initial .out: [KForItem] = [];
+    while i < decl_items.len;
+    (c1, o1) = match decl_items[i] {
+      #outOfBounds -> (c, out),
+      #bind(targets, val, sp) -> {
+        (cn, item) = capture_kfor_targets(c, targets, [], false, val, sp, true);
+        (cn, out.push(item))
+      },
+      #discard(val, sp) -> (c, out.push(#discardGuard(val, sp))),
+    };
+    c' = c1;
+    out' = o1;
+  };
+  (st.c, st.out)
+}
+
+/// Wraps a single [KForItem] around [body].
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_wrap.rs::wrap_kfor_item`.
+wrap_kfor_item(ctx: KernelLowerer, item: KForItem, acc_sym: SymId, body: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = match item {
+  #klet(sym, val) -> kfor_let(ctx, sym, val, body, span),
+  #defLet(sym, val, dspan) -> kfor_let(ctx, sym, val, body, dspan),
+  #discardGuard(val, gspan) -> {
+    (c1, tmp) = kfresh_sym(ctx);
+    (c2, guarded) = wrap_kfor_atom_guard(c1, tmp, acc_sym, body, gspan);
+    kfor_let(c2, tmp, val, guarded, gspan)
+  },
+  #tupleBind(named, wild_slots, val, bspan) -> {
+    (c0, tmp) = kfresh_sym(ctx);
+    nn = named.len;
+    st1 = loop i {
+      initial .c = c0;
+      initial .cur = body;
+      while i < nn;
+      (c1, cur1) = match named[nn - 1 - i] {
+        #outOfBounds -> (c, cur),
+        (slot, synth) -> {
+          (ca, tv) = kfor_var(c, tmp, bspan);
+          (cb, elem) = kfor_tuple_get(ca, tv, slot, bspan);
+          kfor_let(cb, synth, elem, cur, bspan)
+        },
+      };
+      c' = c1;
+      cur' = cur1;
+    };
+    nw = wild_slots.len;
+    st2 = loop j {
+      initial .c = st1.c;
+      initial .cur = st1.cur;
+      while j < nw;
+      (c1, cur1) = match wild_slots[nw - 1 - j] {
+        #outOfBounds -> (c, cur),
+        slot -> {
+          (ca, w) = kfresh_sym(c);
+          (cb, tv) = kfor_var(ca, tmp, bspan);
+          (cc, elem) = kfor_tuple_get(cb, tv, slot, bspan);
+          (cd, guarded) = wrap_kfor_atom_guard(cc, w, acc_sym, cur, bspan);
+          kfor_let(cd, w, elem, guarded, bspan)
+        },
+      };
+      c' = c1;
+      cur' = cur1;
+    };
+    kfor_let(st2.c, tmp, val, st2.cur, bspan)
+  },
+};
+
+/// Iteratively folds [seg_stack] from back to front around [tail_term].
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_wrap.rs::fold_kfor_segments`.
+fold_kfor_segments(
+  ctx: KernelLowerer,
+  seg_stack: [KForSegment],
+  acc_sym: SymId,
+  stop_tup: TermId,
+  tail_term: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  ns = seg_stack.len;
+  st = loop i {
+    initial .c = ctx;
+    initial .cur = tail_term;
+    while i < ns;
+    (c_next, cur_next) = match seg_stack[ns - 1 - i] {
+      #outOfBounds -> (c, cur),
+      seg -> {
+        (c1, cur1) = match seg.break_cond {
+          #none -> (c, cur),
+          brk_cond -> kalloc(c, #ifExpr(brk_cond, stop_tup, cur), span),
+        };
+        ni = seg.items.len;
+        inner = loop j {
+          initial .ci = c1;
+          initial .bi = cur1;
+          while j < ni;
+          (ci1, bi1) = match seg.items[ni - 1 - j] {
+            #outOfBounds -> (ci, bi),
+            it -> wrap_kfor_item(ci, it, acc_sym, bi, span),
+          };
+          ci' = ci1;
+          bi' = bi1;
+        };
+        (inner.ci, inner.bi)
+      },
+    };
+    c' = c_next;
+    cur' = cur_next;
+  };
+  (st.c, st.cur)
+}
+
+/// Wraps [conds] (`while`, `until`, or `where`) back-to-front with loose-atom guards when non-bool.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_wrap.rs::wrap_kfor_cond_terms`.
+wrap_kfor_cond_terms(
+  ctx: KernelLowerer,
+  conds: [(ExprId, TermId)],
+  stop_on_true: bool,
+  acc_sym: SymId,
+  cont_term: TermId,
+  stop_term: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  nc = conds.len;
+  st = loop i {
+    initial .c = ctx;
+    initial .cur = cont_term;
+    while i < nc;
+    (c_next, cur_next) = match conds[nc - 1 - i] {
+      #outOfBounds -> (c, cur),
+      (c_expr, c_term) -> {
+        (c1, cs) = kfresh_sym(c);
+        is_pure_bool = match typed_expr_type(c1.typed, c_expr) {
+          #none -> false,
+          ty -> lower_type_to_edge_fact(c1.typed.arena, ty).ty is #bool,
+        };
+        (c2, cond_v) = kfor_var(c1, cs, span);
+        then_br = if stop_on_true then stop_term else cur;
+        else_br = if stop_on_true then cur else stop_term;
+        (c3, bool_if) = kalloc(c2, #ifExpr(cond_v, then_br, else_br), span);
+        (c4, body) = if is_pure_bool { (c3, bool_if) } else {
+          wrap_kfor_atom_guard(c3, cs, acc_sym, bool_if, span)
+        };
+        kfor_let(c4, cs, c_term, body, span)
+      },
+    };
+    c' = c_next;
+    cur' = cur_next;
+  };
+  (st.c, st.cur)
+}
+
+/// Guards an iterable expression that may evaluate to a loose atom before entering the `for` loop.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_wrap.rs::wrap_kfor_iter_atom_guard`.
+local wrap_kfor_iter_atom_guard(
+  ctx: KernelLowerer,
+  raw_sym: SymId,
+  inherited_acc: SymId | #none,
+  ok_body: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, err_out) = match inherited_acc {
+    #none -> kfor_var(ctx, raw_sym, span),
+    acc_sym -> {
+      (ca, av) = kfor_var(ctx, acc_sym, span);
+      (cb, rv) = kfor_var(ca, raw_sym, span);
+      kfor_triple(cb, av, true, rv, span)
+    },
+  };
+  (c2, scrut) = kfor_var(c1, raw_sym, span);
+  emit_any_atom_match(c2, scrut, err_out, ok_body, span)
+}
+
+/// Unwraps the top-level `(acc, stopped, err)` triple, propagating `err` if it is an atom else `acc`.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_wrap.rs::unwrap_kfor_top_result`.
+local unwrap_kfor_top_result(ctx: KernelLowerer, call_t: TermId, span: Span) -> (KernelLowerer, TermId) {
+  (c1, res_sym) = kfresh_sym(ctx);
+  (c2, err_sym) = kfresh_sym(c1);
+  (c3, r0) = kfor_var(c2, res_sym, span);
+  (c4, acc_v) = kfor_tuple_get(c3, r0, TRIPLE_ACC_IDX, span);
+  (c5, r2) = kfor_var(c4, res_sym, span);
+  (c6, err_v) = kfor_tuple_get(c5, r2, TRIPLE_ERR_IDX, span);
+  (c7, scrut) = kfor_var(c6, err_sym, span);
+  (c8, err_ret) = kfor_var(c7, err_sym, span);
+  (c9, pick) = emit_any_atom_match(c8, scrut, err_ret, acc_v, span);
+  (c10, inner) = kfor_let(c9, err_sym, err_v, pick, span);
+  kfor_let(c10, res_sym, call_t, inner, span)
+}
+
+/// Packages a completed step body into its bounds-checked Z-combinator loop, top-level error unwrapping,
+/// iterator lets, and optional iterator atom guard.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_wrap.rs::finalize_kfor_outer`.
+finalize_kfor_outer(
+  ctx: KernelLowerer,
+  syms: (SymId, TermId, SymId, SymId, SymId, SymId),
+  flags: (SymId | #none, bool, bool),
+  iter_lets: [(SymId, TermId)],
+  elem_lets: [(SymId, TermId)],
+  body_term: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (raw_sym, raw_term, step_sym, i_sym, len_sym, acc_sym) = syms;
+  (inherited_acc, is_empty_body, iter_can_atom) = flags;
+  (c1, iv) = kfor_var(ctx, i_sym, span);
+  (c2, lv) = kfor_var(c1, len_sym, span);
+  (c3, in_bounds) = kfor_prim(c2, #lt, [iv, lv], span);
+  (c4, acc_v) = kfor_var(c3, acc_sym, span);
+  (va1, uv) = val_unit(c4.va);
+  (c5, unit_v) = kalloc(c4 with { va = va1 }, #lit(uv), span);
+  (c6, done_tup) = kfor_triple(c5, acc_v, false, unit_v, span);
+  (c7, iter_body) = wrap_kfor_lets(c6, elem_lets, body_term, span);
+  (c8, step_body) = kalloc(c7, #ifExpr(in_bounds, iter_body, done_tup), span);
+  (c9, step_lam) = kalloc(c8, #lambda([i_sym, acc_sym], step_body), span);
+  (c10, step_rec) = wrap_z_combinator(c9, step_sym, KFOR_STEP_ARITY, step_lam, span);
+  all_iter_lets = iter_lets.push((step_sym, step_rec));
+  (c11, init_acc) = match inherited_acc {
+    #none -> if is_empty_body {
+      (va2, uv2) = val_unit(c10.va);
+      kalloc(c10 with { va = va2 }, #lit(uv2), span)
+    } else { kfor_prim(c10, #seqMake, [], span) },
+    sym -> kfor_var(c10, sym, span),
+  };
+  (c12, callee) = kfor_var(c11, step_sym, span);
+  (c13, z0) = kfor_int(c12, ZERO_INDEX, span);
+  (c14, start_call) = kalloc(c13, #app(callee, [z0, init_acc]), span);
+  (c15, out) = if inherited_acc is not #none { (c14, start_call) } else {
+    unwrap_kfor_top_result(c14, start_call, span)
+  };
+  (c16, core) = wrap_kfor_lets(c15, all_iter_lets, out, span);
+  (c17, guarded) = if iter_can_atom {
+    wrap_kfor_iter_atom_guard(c16, raw_sym, inherited_acc, core, span)
+  } else { (c16, core) };
+  kfor_let(c17, raw_sym, raw_term, guarded, span)
+}

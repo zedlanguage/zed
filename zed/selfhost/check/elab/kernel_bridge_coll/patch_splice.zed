@@ -1,45 +1,342 @@
-//! Kernel-bridge lowering for batch array `.patch` and index-edit `.splice` waves (`design/03-04 §4.5`).
+//! Exact `zed-kernel` lowering for dynamic indexed `xs.splice(delta)` (`ArraySplice`) and `xs.patch(delta)`
+//! (`ArrayPatch`) matching ZIR gap-before-entry and `#outOfBounds` lowering.
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_coll/patch_splice.rs
 
-import kernel.value_types.{TermId, val_int};
+import intern.interner.{SymId};
 
-import num.int.{int_from_zed};
+import kernel.term.{MatchArm, pat_alloc};
+
+import kernel.value_types.{TermId};
 
 import span.types.{Span};
 
+import check.elab.kernel_bridge_coll.patch.{
+  KPatchAtoms,
+  emit_kcounted_gen,
+  kpatch_app1,
+  kpatch_atoms_lookup,
+  kpatch_let,
+  kpatch_lit_atom,
+  kpatch_lit_bool,
+  kpatch_lit_int,
+  kpatch_prim,
+  kpatch_prim1,
+  kpatch_prim2_vars,
+  kpatch_tuple2,
+  kpatch_var,
+};
+
+import check.elab.kernel_bridge_coll.patch_fn.{emit_karray_patch_full};
+
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+
+/// Tuple index `0` for the alive flag in an entry-phase state pair `(alive, cur)`.
+local PAIR_ALIVE_IDX = 0;
+
+/// Tuple index `1` for the current value in an entry-phase state pair `(alive, cur)`.
+local PAIR_VAL_IDX = 1;
+
+/// Lower index bound `0` for splice OOB validation.
+local ZERO_BOUND = 0;
+
+/// Increment constant `1` for computing `len + 1` gap positions.
+local GAP_EXTRA_SLOT = 1;
+
+/// Normalizes a delta slot value into an ordered array of edit atoms.
+local kmaterialize_edits(ctx: KernelLowerer, raw_e: TermId, ranked: bool, array_edits: bool, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = if ranked { kpatch_prim(ctx, #mapValues, [raw_e], span) } else if array_edits { (ctx, raw_e) } else {
+  kpatch_prim(ctx, #seqMake, [raw_e], span)
+};
+
+/// Validates that all splice delta keys lie in `0..=len` and any edits at `len` are `#insert`.
+local emit_ksplice_oob_check(
+  ctx: KernelLowerer,
+  d_s: SymId,
+  len_s: SymId,
+  ranked: bool,
+  array_edits: bool,
+  atoms: KPatchAtoms,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, ks_s) = kfresh_sym(ctx);
+  (c2, keys_t) = kpatch_prim1(c1, #mapKeys, d_s, span);
+  (c3, n_keys) = kpatch_prim1(c2, #arrayLen, ks_s, span);
+  (c4, init_ok) = kpatch_lit_bool(c3, true, span);
+  (c5, check_loop) = emit_kcounted_gen(
+    c4,
+    n_keys,
+    init_ok,
+    span,
+    (c, idx, ok) -> {
+      (ca, k_s) = kfresh_sym(c);
+      (cb, ksv) = kpatch_var(ca, ks_s, span);
+      (cc, k_t) = kpatch_prim(cb, #tupleGet, [ksv, idx], span);
+      (cd, kv0) = kpatch_var(cc, k_s, span);
+      (ce, z0) = kpatch_lit_int(cd, ZERO_BOUND, span);
+      (cf, ge0) = kpatch_prim(ce, #ge, [kv0, z0], span);
+      (cg, len_le) = kpatch_prim2_vars(cf, #le, k_s, len_s, span);
+      (ch, in_b) = kpatch_prim(cg, #and, [ge0, len_le], span);
+      (ci, is_end) = kpatch_prim2_vars(ch, #eq, k_s, len_s, span);
+      (cj, es_s) = kfresh_sym(ci);
+      (ck, raw_e) = kpatch_prim2_vars(cj, #mapGet, d_s, k_s, span);
+      (cl, edits_t) = kmaterialize_edits(ck, raw_e, ranked, array_edits, span);
+      (cm, n_ed) = kpatch_prim1(cl, #arrayLen, es_s, span);
+      (cn, end_ok) = emit_kcounted_gen(
+        cm,
+        n_ed,
+        in_b,
+        span,
+        (c2, eidx, a) -> {
+          (q1, esv) = kpatch_var(c2, es_s, span);
+          (q2, ed) = kpatch_prim(q1, #tupleGet, [esv, eidx], span);
+          (q3, t_b) = kpatch_lit_bool(q2, true, span);
+          (q4, f_b) = kpatch_lit_bool(q3, false, span);
+          (ta1, pw0) = pat_alloc(q4.arena, #wildcard);
+          (ta2, p_ins) = pat_alloc(ta1, #atom(atoms.insert_sym, [pw0]));
+          (ta3, pw1) = pat_alloc(ta2, #wildcard);
+          arms = [MatchArm(pattern: p_ins, body: t_b), MatchArm(pattern: pw1, body: f_b)];
+          (q5, is_ins) = kalloc(q4 with { arena = ta3 }, #matchExpr(ed, arms), span);
+          kpatch_prim(q5, #and, [a, is_ins], span)
+        },
+      );
+      (co, end_br) = kpatch_let(cn, es_s, edits_t, end_ok, span);
+      (cp, kv_e) = kpatch_var(co, k_s, span);
+      (cq, z_e) = kpatch_lit_int(cp, ZERO_BOUND, span);
+      (cr, ge0_e) = kpatch_prim(cq, #ge, [kv_e, z_e], span);
+      (cs, le_e) = kpatch_prim2_vars(cr, #le, k_s, len_s, span);
+      (ct, in_b_else) = kpatch_prim(cs, #and, [ge0_e, le_e], span);
+      (cu, step_ok) = kalloc(ct, #ifExpr(is_end, end_br, in_b_else), span);
+      (cv, next_ok) = kpatch_prim(cu, #and, [ok, step_ok], span);
+      kpatch_let(cv, k_s, k_t, next_ok, span)
+    },
+  );
+  kpatch_let(c5, ks_s, keys_t, check_loop, span)
+}
+
+/// Appends all `#insert(v)` edits targeting the gap before slot `i`.
+local emit_ksplice_gap_inserts(
+  ctx: KernelLowerer,
+  init_out: TermId,
+  es_s: SymId,
+  atoms: KPatchAtoms,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, n_ed) = kpatch_prim1(ctx, #arrayLen, es_s, span);
+  emit_kcounted_gen(
+    c1,
+    n_ed,
+    init_out,
+    span,
+    (c, eidx, acc) -> {
+      (q1, a_s) = kfresh_sym(c);
+      (q2, iv_s) = kfresh_sym(q1);
+      (q3, esv) = kpatch_var(q2, es_s, span);
+      (q4, ed) = kpatch_prim(q3, #tupleGet, [esv, eidx], span);
+      (q5, pushed) = kpatch_prim2_vars(q4, #arrayPush, a_s, iv_s, span);
+      (q6, keep) = kpatch_var(q5, a_s, span);
+      (ta1, piv) = pat_alloc(q6.arena, #bind(iv_s));
+      (ta2, p_ins) = pat_alloc(ta1, #atom(atoms.insert_sym, [piv]));
+      (ta3, p_w) = pat_alloc(ta2, #wildcard);
+      arms = [MatchArm(pattern: p_ins, body: pushed), MatchArm(pattern: p_w, body: keep)];
+      (q7, m_t) = kalloc(q6 with { arena = ta3 }, #matchExpr(ed, arms), span);
+      kpatch_let(q7, a_s, acc, m_t, span)
+    },
+  )
+}
+
+/// Dispatches one entry-phase edit (`#set`, `#delete`, `#update`) onto `(alive, cur)`.
+local emit_ksplice_edit_match(
+  ctx: KernelLowerer,
+  ed: TermId,
+  p_s: SymId,
+  al_s: SymId,
+  cu_s: SymId,
+  atoms: KPatchAtoms,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, v_s) = kfresh_sym(ctx);
+  (c2, f_s) = kfresh_sym(c1);
+  (c3, t_set) = kpatch_lit_bool(c2, true, span);
+  (c4, vv) = kpatch_var(c3, v_s, span);
+  (c5, set_pair) = kpatch_tuple2(c4, t_set, vv, span);
+  (c6, f_del) = kpatch_lit_bool(c5, false, span);
+  (c7, cuv_d) = kpatch_var(c6, cu_s, span);
+  (c8, del_pair) = kpatch_tuple2(c7, f_del, cuv_d, span);
+  (c9, call_t) = kpatch_app1(c8, f_s, cu_s, span);
+  (c10, t_upd) = kpatch_lit_bool(c9, true, span);
+  (c11, upd_ok) = kpatch_tuple2(c10, t_upd, call_t, span);
+  (c12, cond_u) = kpatch_var(c11, al_s, span);
+  (c13, keep_u) = kpatch_var(c12, p_s, span);
+  (c14, upd_body) = kalloc(c13, #ifExpr(cond_u, upd_ok, keep_u), span);
+  (c15, keep_m) = kpatch_var(c14, p_s, span);
+  (ta1, pv) = pat_alloc(c15.arena, #bind(v_s));
+  (ta2, p_set) = pat_alloc(ta1, #atom(atoms.set_sym, [pv]));
+  (ta3, p_del) = pat_alloc(ta2, #atom(atoms.delete_sym, []));
+  (ta4, pf) = pat_alloc(ta3, #bind(f_s));
+  (ta5, p_upd) = pat_alloc(ta4, #atom(atoms.update_sym, [pf]));
+  (ta6, p_w) = pat_alloc(ta5, #wildcard);
+  arms = [
+    MatchArm(pattern: p_set, body: set_pair),
+    MatchArm(pattern: p_del, body: del_pair),
+    MatchArm(pattern: p_upd, body: upd_body),
+    MatchArm(pattern: p_w, body: keep_m),
+  ];
+  kalloc(c15 with { arena = ta6 }, #matchExpr(ed, arms), span)
+}
+
+/// Evaluates one step of the entry-phase fold over edits at slot `i`.
+local emit_ksplice_entry_step(
+  ctx: KernelLowerer,
+  es_s: SymId,
+  eidx: TermId,
+  pair: TermId,
+  atoms: KPatchAtoms,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, p_s) = kfresh_sym(ctx);
+  (c2, al_s) = kfresh_sym(c1);
+  (c3, cu_s) = kfresh_sym(c2);
+  (c4, esv) = kpatch_var(c3, es_s, span);
+  (c5, ed) = kpatch_prim(c4, #tupleGet, [esv, eidx], span);
+  (c6, pv0) = kpatch_var(c5, p_s, span);
+  (c7, i0) = kpatch_lit_int(c6, PAIR_ALIVE_IDX, span);
+  (c8, alive) = kpatch_prim(c7, #tupleGet, [pv0, i0], span);
+  (c9, pv1) = kpatch_var(c8, p_s, span);
+  (c10, i1) = kpatch_lit_int(c9, PAIR_VAL_IDX, span);
+  (c11, cur) = kpatch_prim(c10, #tupleGet, [pv1, i1], span);
+  (c12, m_t) = emit_ksplice_edit_match(c11, ed, p_s, al_s, cu_s, atoms, span);
+  (c13, b1) = kpatch_let(c12, cu_s, cur, m_t, span);
+  (c14, b2) = kpatch_let(c13, al_s, alive, b1, span);
+  kpatch_let(c14, p_s, pair, b2, span)
+}
+
+/// Runs the entry phase for slot `i < len`, pushing the final element iff it remains alive.
+local emit_ksplice_entry_phase(
+  ctx: KernelLowerer,
+  xs_s: SymId,
+  i_s: SymId,
+  out_s: SymId,
+  es_s: SymId,
+  atoms: KPatchAtoms,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, orig) = kpatch_prim2_vars(ctx, #tupleGet, xs_s, i_s, span);
+  (c2, t_init) = kpatch_lit_bool(c1, true, span);
+  (c3, init_pair) = kpatch_tuple2(c2, t_init, orig, span);
+  (c4, n_ed) = kpatch_prim1(c3, #arrayLen, es_s, span);
+  (c5, fin_pair) = emit_kcounted_gen(
+    c4,
+    n_ed,
+    init_pair,
+    span,
+    (c, eidx, pair) -> emit_ksplice_entry_step(c, es_s, eidx, pair, atoms, span),
+  );
+  (c6, fp_s) = kfresh_sym(c5);
+  (c7, fp0) = kpatch_var(c6, fp_s, span);
+  (c8, i0) = kpatch_lit_int(c7, PAIR_ALIVE_IDX, span);
+  (c9, fin_al) = kpatch_prim(c8, #tupleGet, [fp0, i0], span);
+  (c10, fp1) = kpatch_var(c9, fp_s, span);
+  (c11, i1) = kpatch_lit_int(c10, PAIR_VAL_IDX, span);
+  (c12, fin_v) = kpatch_prim(c11, #tupleGet, [fp1, i1], span);
+  (c13, ov_p) = kpatch_var(c12, out_s, span);
+  (c14, pushed) = kpatch_prim(c13, #arrayPush, [ov_p, fin_v], span);
+  (c15, ov_e) = kpatch_var(c14, out_s, span);
+  (c16, cond_push) = kalloc(c15, #ifExpr(fin_al, pushed, ov_e), span);
+  kpatch_let(c16, fp_s, fin_pair, cond_push, span)
+}
+
+/// Builds the spliced output array iterating `i` across `0..=len` (gap-before-entry semantics).
+local emit_ksplice_build(
+  ctx: KernelLowerer,
+  xs_s: SymId,
+  d_s: SymId,
+  len_s: SymId,
+  ranked: bool,
+  array_edits: bool,
+  atoms: KPatchAtoms,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, lv) = kpatch_var(ctx, len_s, span);
+  (c2, one) = kpatch_lit_int(c1, GAP_EXTRA_SLOT, span);
+  (c3, limit) = kpatch_prim(c2, #add, [lv, one], span);
+  (c4, init_out) = kpatch_prim(c3, #seqMake, [], span);
+  emit_kcounted_gen(
+    c4,
+    limit,
+    init_out,
+    span,
+    (c, idx, out) -> {
+      (q1, i_s) = kfresh_sym(c);
+      (q2, o_s) = kfresh_sym(q1);
+      (q3, has_d) = kpatch_prim2_vars(q2, #containsKey, i_s, d_s, span);
+      (q4, in_len_p) = kpatch_prim2_vars(q3, #lt, i_s, len_s, span);
+      (q5, copy_elem) = kpatch_prim2_vars(q4, #tupleGet, xs_s, i_s, span);
+      (q6, ov_p) = kpatch_var(q5, o_s, span);
+      (q7, pushed_plain) = kpatch_prim(q6, #arrayPush, [ov_p, copy_elem], span);
+      (q8, ov_else) = kpatch_var(q7, o_s, span);
+      (q9, plain_br) = kalloc(q8, #ifExpr(in_len_p, pushed_plain, ov_else), span);
+      (q10, es_s) = kfresh_sym(q9);
+      (q11, raw_e) = kpatch_prim2_vars(q10, #mapGet, d_s, i_s, span);
+      (q12, edits_t) = kmaterialize_edits(q11, raw_e, ranked, array_edits, span);
+      (q13, after_ins_s) = kfresh_sym(q12);
+      (q14, ov_ins) = kpatch_var(q13, o_s, span);
+      (q15, after_ins) = emit_ksplice_gap_inserts(q14, ov_ins, es_s, atoms, span);
+      (q16, in_len_e) = kpatch_prim2_vars(q15, #lt, i_s, len_s, span);
+      (q17, entry_br) = emit_ksplice_entry_phase(q16, xs_s, i_s, after_ins_s, es_s, atoms, span);
+      (q18, av_else) = kpatch_var(q17, after_ins_s, span);
+      (q19, edit_inner) = kalloc(q18, #ifExpr(in_len_e, entry_br, av_else), span);
+      (q20, edit_b1) = kpatch_let(q19, after_ins_s, after_ins, edit_inner, span);
+      (q21, edit_br) = kpatch_let(q20, es_s, edits_t, edit_b1, span);
+      (q22, body) = kalloc(q21, #ifExpr(has_d, edit_br, plain_br), span);
+      (q23, step1) = kpatch_let(q22, o_s, out, body, span);
+      kpatch_let(q23, i_s, idx, step1, span)
+    },
+  )
+}
+
+/// Emits kernel term for dynamic `xs.splice(delta)` (`ArraySplice`) with ranked/array/OOB flags.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_coll/patch_splice.rs::emit_karray_splice`.
+emit_karray_splice_full(
+  ctx: KernelLowerer,
+  arr_t: TermId,
+  delta_t: TermId,
+  ranked: bool,
+  array_edits: bool,
+  check_oob: bool,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  atoms = kpatch_atoms_lookup(ctx);
+  (c1, xs_s) = kfresh_sym(ctx);
+  (c2, d_s) = kfresh_sym(c1);
+  (c3, len_s) = kfresh_sym(c2);
+  (c4, len_t) = kpatch_prim1(c3, #arrayLen, xs_s, span);
+  (c5, build) = emit_ksplice_build(c4, xs_s, d_s, len_s, ranked, array_edits, atoms, span);
+  (c6, core) = if check_oob {
+    (o1, all_ok) = emit_ksplice_oob_check(c5, d_s, len_s, ranked, array_edits, atoms, span);
+    (o2, oob) = kpatch_lit_atom(o1, atoms.oob_sym, span);
+    kalloc(o2, #ifExpr(all_ok, build, oob), span)
+  } else { (c5, build) };
+  (c7, b0) = kpatch_let(c6, len_s, len_t, core, span);
+  (c8, b1) = kpatch_let(c7, d_s, delta_t, b0, span);
+  kpatch_let(c8, xs_s, arr_t, b1, span)
+}
 
 /// Emits a kernel `Term::Gen` wave applying array `.patch(delta)` edits onto `arr_t`.
 ///
-/// Mirrors `crates/zed-check/src/elab/kernel_bridge_coll/patch_splice.rs::emit_karray_patch`.
-emit_karray_patch(ctx: KernelLowerer, arr_t: TermId, delta_t: TermId, span: Span) -> (KernelLowerer, TermId) {
-  (c1, st_sym) = kfresh_sym(ctx);
-  (c2, idx_sym) = kfresh_sym(c1);
-  (c3, keys_t) = kalloc(c2, #prim(#mapKeys, [delta_t]), span);
-  (c4, len_t) = kalloc(c3, #prim(#arrayLen, [keys_t]), span);
-  (va1, z0) = val_int(c4.va, int_from_zed(0));
-  (c5, z_t) = kalloc(c4 with { va = va1 }, #lit(z0), span);
-  (c6, init_t) = kalloc(c5, #tuple([z_t, arr_t]), span);
-  (c7, idx_v) = kalloc(c6, #var(idx_sym), span);
-  (c8, guard_t) = kalloc(c7, #prim(#lt, [idx_v, len_t]), span);
-  (c9, st_v) = kalloc(c8, #var(st_sym), span);
-  (va2, one_v) = val_int(c9.va, int_from_zed(1));
-  (c10, one_t) = kalloc(c9 with { va = va2 }, #lit(one_v), span);
-  (c11, cur_a) = kalloc(c10, #prim(#tupleGet, [st_v, one_t]), span);
-  (c12, k_t) = kalloc(c11, #prim(#at, [keys_t, idx_v]), span);
-  (c13, ed_t) = kalloc(c12, #prim(#mapGet, [delta_t, k_t]), span);
-  (c14, next_a) = kalloc(c13, #prim(#arraySet, [cur_a, k_t, ed_t]), span);
-  (c15, next_i) = kalloc(c14, #prim(#add, [idx_v, one_t]), span);
-  (c16, step_t) = kalloc(c15, #tuple([next_i, next_a]), span);
-  (c17, gen_t) = kalloc(c16, #gen(st_sym, idx_sym, init_t, step_t, guard_t, #before), span);
-  kalloc(c17, #prim(#tupleGet, [gen_t, one_t]), span)
-}
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_coll/patch_fn.rs::emit_karray_patch`.
+emit_karray_patch(ctx: KernelLowerer, arr_t: TermId, delta_t: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = emit_karray_patch_full(ctx, arr_t, delta_t, false, true, span);
 
-/// Emits a kernel wave for array `.splice(delta)` without mid-wave index shifting.
+/// Emits a kernel wave for array `.splice(delta)` with gap-before-entry and `#outOfBounds` checking.
 ///
-/// Mirrors `emit_karray_splice`.
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_coll/patch_splice.rs::emit_karray_splice`.
 emit_karray_splice(ctx: KernelLowerer, arr_t: TermId, delta_t: TermId, span: Span) -> (
   KernelLowerer,
   TermId,
-) = emit_karray_patch(ctx, arr_t, delta_t, span);
+) = emit_karray_splice_full(ctx, arr_t, delta_t, false, false, true, span);

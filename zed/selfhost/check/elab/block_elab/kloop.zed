@@ -1,13 +1,21 @@
-//! Uniform four-form kernel `loop` result synthesis (Form 0 unit, Form 2 exposed record, Form 1/3 bare tail
-//! expression).
+//! Uniform four-form `Expr::Loop` helpers for `KernelLowerer`: Form 0 unit, Form 1/3 post-`Theta` and
+//! per-step bare expressions, Form 2 exposed records, and depth-aware bare-site tainting.
 //!
 //! Mirrors: crates/zed-check/src/elab/block_elab/kloop.rs
 
 import intern.interner.{SymId};
 
-import kernel.value_types.{TermId};
+import kernel.value_types.{TermId, val_atom};
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_def};
+
+import resolve.model.{DefId};
 
 import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg, RecordField};
 
 import syntax.ast.ids.{ExprId};
 
@@ -16,6 +24,13 @@ import check.elab.block_elab.{emit_kernel_form2_record};
 import check.elab.block_elab.zloop.{LoopBodyMode};
 
 import check.elab.kernel_bridge_step.{KernelLowerer, emit_kunit, kalloc};
+
+import check.elab.lower_gen.finish_ops.{BareEvalSite};
+
+import check.s4_core.plan_types.{GenLoopPlan};
+
+/// Zero loop nesting depth for top-level bare-site taint queries.
+local ZERO_LOOP_DEPTH = 0;
 
 /// Context for evaluating a Form 1 / Form 3 bare tail expression after a kernel `Term::Gen` completes.
 ///
@@ -27,6 +42,298 @@ import check.elab.kernel_bridge_step.{KernelLowerer, emit_kunit, kalloc};
 /// - [gen_syms]: Committed generation variable synthetic symbols.
 /// - [span]: Loop source span.
 struct BareSiteCtx { loop_expr: ExprId, mode: LoopBodyMode, gen_syms: [SymId], span: Span }
+
+/// Depth-aware taint index deciding whether a Form 1/3 bare expression depends on per-step state.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kloop.rs::BareSiteCtx`.
+struct BareTaintIndex {
+  loop_name: SymId | #none,
+  loop_span: Span,
+  step_defs: Map(int, bool),
+  step_names: Map(int, bool),
+  gen_defs: Map(int, bool),
+  gen_names: Map(int, bool),
+}
+
+/// Kernel-lowering bundle pairing a loop's [LoopBodyMode] with its optional shared post-`Theta`
+/// bare-expression closure symbol.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kloop.rs::KLoopMode`.
+struct KLoopMode { mode: LoopBodyMode, site: BareEvalSite, exit_bare_fn: SymId | #none }
+
+/// Source of step-local values when synthesizing a `zed-kernel` loop record.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kloop.rs::KStepLocalsSource`.
+type KStepLocalsSource = #zeroSteps | #allComputed([SymId]) | #partial([SymId], [bool]);
+
+/// Allocates a kernel `#lit(val_atom(sym))` term in `ctx`.
+local emit_katom_lit(ctx: KernelLowerer, atom_sym: SymId, span: Span) -> (KernelLowerer, TermId) {
+  (va1, vid) = val_atom(ctx.va, atom_sym);
+  kalloc(ctx with { va = va1 }, #lit(vid), span)
+}
+
+/// Applies a post-`Theta` exit closure [fn_sym] to committed [gv_syms].
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kloop.rs::call_kexit_bare`.
+call_kexit_bare(ctx: KernelLowerer, fn_sym: SymId, gv_syms: [SymId], span: Span) -> (KernelLowerer, TermId) {
+  (c1, args) = if gv_syms.len == 0 {
+    (cu, u_t) = emit_kunit(ctx, span);
+    (cu, [u_t])
+  } else {
+    st = loop i {
+      initial .c = ctx;
+      initial .out: [TermId] = [];
+      while i < gv_syms.len;
+      gs = gv_syms[i] else #outOfBounds -> SymId(raw: 0);
+      (cn, vt) = kalloc(c, #var(gs), span);
+      c' = cn;
+      out' = out.push(vt);
+    };
+    (st.c, st.out)
+  };
+  (c2, callee) = kalloc(c1, #var(fn_sym), span);
+  kalloc(c2, #app(callee, args), span)
+}
+
+/// Builds a closed Form 2 kernel `Term::Record` matching ZIR's `build_frame_record` layout.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kloop.rs::build_kloop_record`.
+build_kloop_record(
+  ctx: KernelLowerer,
+  plan: GenLoopPlan,
+  gv_syms: [SymId],
+  locals_src: KStepLocalsSource,
+  oob_atom: SymId,
+  skipped_atom: SymId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  st_gv = loop i {
+    initial .c = ctx;
+    initial .fields: [(SymId, TermId)] = [];
+    while i < plan.gen_vars.len;
+    (c1, f1) = match plan.gen_vars[i] {
+      #outOfBounds -> (c, fields),
+      gv -> if gv.is_local { (c, fields) } else {
+        gs = gv_syms[i] else #outOfBounds -> SymId(raw: 0);
+        (cn, vt) = kalloc(c, #var(gs), span);
+        (cn, fields.push((gv.name, vt)))
+      },
+    };
+    c' = c1;
+    fields' = f1;
+  };
+  st_sl = loop j {
+    initial .c = st_gv.c;
+    initial .fields = st_gv.fields;
+    while j < plan.step_locals.len;
+    (cn, fn_fields) = match plan.step_locals[j] {
+      #outOfBounds -> (c, fields),
+      sl -> if sl.is_local { (c, fields) } else {
+        (c1, val_t) = match locals_src {
+          #zeroSteps -> emit_katom_lit(c, oob_atom, span),
+          #allComputed(sl_syms) -> {
+            ss = sl_syms[j] else #outOfBounds -> SymId(raw: 0);
+            kalloc(c, #var(ss), span)
+          },
+          #partial(sl_syms, computed) -> {
+            done = computed[j] else #outOfBounds -> false;
+            if done {
+              ss = sl_syms[j] else #outOfBounds -> SymId(raw: 0);
+              kalloc(c, #var(ss), span)
+            } else { emit_katom_lit(c, skipped_atom, span) }
+          },
+        };
+        (c1, fields.push((sl.name, val_t)))
+      },
+    };
+    c' = cn;
+    fields' = fn_fields;
+  };
+  (ta1, rec_t) = emit_kernel_form2_record(st_sl.c.arena, st_sl.fields, span);
+  (st_sl.c with { arena = ta1 }, rec_t)
+}
+
+/// Builds the step frame or final exported loop value in `zed-kernel` across all four block forms.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kloop.rs::build_kloop_value`.
+build_kloop_value(
+  ctx: KernelLowerer,
+  plan: GenLoopPlan,
+  kmode: KLoopMode,
+  gv_syms: [SymId],
+  locals_src: KStepLocalsSource,
+  bare_sym: SymId | #none,
+  oob_atom: SymId,
+  skipped_atom: SymId,
+  span: Span,
+) -> (KernelLowerer, TermId) = match kmode.mode {
+  #emptyEffect -> emit_kunit(ctx, span),
+  #bareExpr(_) -> match bare_sym {
+    #none -> match kmode.exit_bare_fn {
+      #none -> {
+        atom = if locals_src is #partial(_, _) then skipped_atom else oob_atom;
+        emit_katom_lit(ctx, atom, span)
+      },
+      fn_sym -> if kmode.site is #postTheta { call_kexit_bare(ctx, fn_sym, gv_syms, span) } else {
+        atom = if locals_src is #partial(_, _) then skipped_atom else oob_atom;
+        emit_katom_lit(ctx, atom, span)
+      },
+    },
+    s -> kalloc(ctx, #var(s), span),
+  },
+  #exposedRecord -> build_kloop_record(ctx, plan, gv_syms, locals_src, oob_atom, skipped_atom, span),
+};
+
+/// Builds a [BareTaintIndex] from a checked [plan] and loop binding metadata.
+///
+/// Mirrors `BareSiteCtx::new` in `kloop.rs`.
+bare_taint_index_new(
+  plan: GenLoopPlan,
+  loop_span: Span,
+  step_def_ids: [DefId],
+  gen_def_ids: [DefId],
+) -> BareTaintIndex {
+  s_names0 = match plan.step_var { #none -> Map(), sv -> Map().set(sv.raw, true) };
+  s_names = loop i {
+    initial .acc = s_names0;
+    while i < plan.step_locals.len;
+    acc' = match plan.step_locals[i] { #outOfBounds -> acc, sl -> acc.set(sl.name.raw, true) };
+  }.acc;
+  g_names = loop j {
+    initial .acc: Map(int, bool) = Map();
+    while j < plan.gen_vars.len;
+    acc' = match plan.gen_vars[j] { #outOfBounds -> acc, gv -> acc.set(gv.name.raw, true) };
+  }.acc;
+  s_defs = loop k {
+    initial .acc: Map(int, bool) = Map();
+    while k < step_def_ids.len;
+    acc' = match step_def_ids[k] { #outOfBounds -> acc, d -> acc.set(d.raw, true) };
+  }.acc;
+  g_defs = loop m {
+    initial .acc: Map(int, bool) = Map();
+    while m < gen_def_ids.len;
+    acc' = match gen_def_ids[m] { #outOfBounds -> acc, d -> acc.set(d.raw, true) };
+  }.acc;
+  BareTaintIndex(
+    loop_name: plan.loop_name,
+    loop_span:,
+    step_defs: s_defs,
+    step_names: s_names,
+    gen_defs: g_defs,
+    gen_names: g_names,
+  )
+}
+
+/// Checks whether a single resolved definition triggers `(step_taint, gen_taint)`.
+local res_taints(idx: BareTaintIndex, resolved: ResolvedUnit, def_opt: DefId | #none) -> (
+  bool,
+  bool,
+) = match def_opt {
+  #none -> (false, false),
+  d -> if idx.step_defs.contains(d.raw) { (true, false) } else if idx.gen_defs.contains(d.raw) {
+    (false, true)
+  } else {
+    is_self = match idx.loop_name {
+      #none -> false,
+      lname -> match resolved_unit_def(resolved, d) {
+        #none -> false,
+        info -> info.name.raw == lname.raw
+          && info.span.file.raw == idx.loop_span.file.raw
+          && info.span.start.raw <= idx.loop_span.start.raw
+          && info.span.end.raw >= idx.loop_span.end.raw,
+      },
+    };
+    (is_self, false)
+  },
+};
+
+/// Checks symbol-level fallback taint at [loop_depth].
+local sym_taints(
+  idx: BareTaintIndex,
+  resolved: ResolvedUnit,
+  sym: SymId,
+  def_opt: DefId | #none,
+  loop_depth: int,
+) -> (bool, bool) {
+  (st, ug) = res_taints(idx, resolved, def_opt);
+  if st || ug { (st, ug) } else if loop_depth == ZERO_LOOP_DEPTH && def_opt is #none {
+    is_lname = match idx.loop_name { #none -> false, ln -> ln.raw == sym.raw };
+    (is_lname || idx.step_names.contains(sym.raw), idx.gen_names.contains(sym.raw))
+  } else { (false, false) }
+}
+
+/// Inspects punned call arguments for step/generation taint.
+local call_puns_taint(idx: BareTaintIndex, resolved: ResolvedUnit, args: [CallArg], loop_depth: int) -> (
+  bool,
+  bool,
+) {
+  res = loop i {
+    initial .st = false;
+    initial .ug = false;
+    while i < args.len;
+    (t0, t1) = match args[i] {
+      #outOfBounds -> (false, false),
+      a -> if a.value is #none {
+        match a.label { #none -> (false, false), lbl -> sym_taints(idx, resolved, lbl, #none, loop_depth) }
+      } else { (false, false) },
+    };
+    st' = st || t0;
+    ug' = ug || t1;
+  };
+  (res.st, res.ug)
+}
+
+/// Inspects punned record fields for step/generation taint.
+local record_puns_taint(
+  idx: BareTaintIndex,
+  resolved: ResolvedUnit,
+  fields: [RecordField],
+  loop_depth: int,
+) -> (bool, bool) {
+  res = loop i {
+    initial .st = false;
+    initial .ug = false;
+    while i < fields.len;
+    (t0, t1) = match fields[i] {
+      #outOfBounds -> (false, false),
+      rf -> if rf.value is #none { sym_taints(idx, resolved, rf.name, #none, loop_depth) } else {
+        (false, false)
+      },
+    };
+    st' = st || t0;
+    ug' = ug || t1;
+  };
+  (res.st, res.ug)
+}
+
+/// Computes `(step_taint, gen_taint)` for expression [eid] at nesting depth [loop_depth].
+///
+/// Mirrors `BareSiteCtx::node_taints_split` in `kloop.rs`.
+bare_node_taints_split(
+  idx: BareTaintIndex,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  eid: ExprId,
+  loop_depth: int,
+) -> (bool, bool) {
+  def_opt: DefId | #none = match resolved.tables.expr_res[eid] { #resSingle(d) -> d, _ -> #none };
+  (b0, b1) = res_taints(idx, resolved, def_opt);
+  if b0 { (b0, b1) } else {
+    (e0, e1) = match arena_expr(ast, eid) {
+      #name(sym) -> sym_taints(idx, resolved, sym, def_opt, loop_depth),
+      #mutMethodCall(mc) -> {
+        (p0, p1) = call_puns_taint(idx, resolved, mc.args, loop_depth);
+        (loop_depth == ZERO_LOOP_DEPTH || p0, p1)
+      },
+      #call(c) -> call_puns_taint(idx, resolved, c.args, loop_depth),
+      #methodCall(mc) -> call_puns_taint(idx, resolved, mc.args, loop_depth),
+      #withFacet(wf) -> call_puns_taint(idx, resolved, wf.args, loop_depth),
+      #record(fields) -> record_puns_taint(idx, resolved, fields, loop_depth),
+      _ -> (false, false),
+    };
+    (b0 || e0, b1 || e1)
+  }
+}
 
 /// Emits the final kernel result term for a completed generation loop according to [mode].
 ///

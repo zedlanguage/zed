@@ -1,12 +1,29 @@
-//! Inline local-helper call detection inside named kernel generation loops for `::frames` lookbacks.
+//! Inline local-helper call detection, parameter let-wrapping with atom-bubble guards, and
+//! `walk::frames[...]` active self-lookback `zed-kernel` emitters backing `gen_loop`.
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_inline.rs
 
 import intern.interner.{SymId};
 
+import kernel.term.{MatchArm, pat_alloc};
+
+import kernel.value_types.{TermId, val_atom};
+
 import resolve.model.{DefId};
 
-import check.elab.kernel_bridge_step.{KernelLowerer};
+import span.types.{Span};
+
+import check.elab.kernel_bridge_flow.gen_loop.{KActiveLoop, KGenState, kint, klet, kprim, kvar};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+
+import check.s4_core.check_types.{AtomBubblePolicy};
+
+/// Zero integer constant for negative-index and fallback checks.
+local ZERO_INT = 0;
+
+/// One integer constant for reverse-index stepping.
+local ONE_INT = 1;
 
 /// Descriptor for an inlineable local helper call inside a named kernel generation loop.
 struct KInlineLoopCall { callee_def: DefId, loop_name: SymId }
@@ -26,3 +43,198 @@ try_match_kinline_loop_call(
     info -> if !info.is_method then KInlineLoopCall(callee_def:, loop_name: lname) else #none,
   },
 };
+
+/// Wraps [body] in parameter `let` bindings for an inlined faceted-loop callee, propagating bare atoms as
+/// `(err_atom, 0, Map())` whenever [bubbles] marks a slot active.
+///
+/// Mirrors `wrap_inlined_param_lets` in `gen_loop_inline.rs`.
+wrap_inlined_param_lets(
+  ctx: KernelLowerer,
+  param_syms: [SymId],
+  arg_terms: [TermId],
+  bubbles: [AtomBubblePolicy] | #none,
+  body: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, empty_map) = kprim(ctx, #mapMake, [], span);
+  (c2, zero_t) = kint(c1, ZERO_INT, span);
+  pair_len = if param_syms.len < arg_terms.len then param_syms.len else arg_terms.len;
+  res = loop k {
+    initial .c = c2;
+    initial .cur = body;
+    while k < pair_len;
+    idx = pair_len - ONE_INT - k;
+    psym = param_syms[idx] else #outOfBounds -> SymId(raw: 0);
+    aterm = arg_terms[idx] else #outOfBounds -> TermId(raw: 0);
+    should_guard = match bubbles {
+      #none -> false,
+      bs -> match bs[idx] { #outOfBounds -> false, #none -> false, _ -> true },
+    };
+    (c_g, guarded) = if should_guard {
+      (ca, pv_err) = kvar(c, psym, span);
+      (cb, err_tup) = kalloc(ca, #tuple([pv_err, zero_t, empty_map]), span);
+      (cc, pv_sc) = kvar(cb, psym, span);
+      (ar1, pa) = pat_alloc(cc.arena, #anyAtom(#none));
+      (ar2, pw) = pat_alloc(ar1, #wildcard);
+      arms: [MatchArm] = [MatchArm(pattern: pa, body: err_tup), MatchArm(pattern: pw, body: cur)];
+      kalloc(cc with { arena = ar2 }, #matchExpr(pv_sc, arms), span)
+    } else { (c, cur) };
+    (c_next, wrapped) = klet(c_g, psym, aterm, guarded, span);
+    c' = c_next;
+    cur' = wrapped;
+  };
+  (res.c, res.cur)
+}
+
+/// Finds the innermost active loop named [loop_name] in [gs].
+local find_active_loop(gs: KGenState, loop_name: SymId) -> KActiveLoop | #none = loop i {
+  initial .found: KActiveLoop | #none = #none;
+  while i < gs.active_loops.len;
+  idx = gs.active_loops.len - ONE_INT - i;
+  found' = match found {
+    #none -> match gs.active_loops[idx] {
+      #outOfBounds -> #none,
+      a -> if a.loop_name.raw == loop_name.raw then a else #none,
+    },
+    f -> f,
+  };
+}.found;
+
+/// Emits a `walk::frames[idx_v].field` active self-lookback expression with negative-boundary support.
+///
+/// Mirrors `emit_kself_lookback_field` in `gen_loop_inline.rs`.
+emit_kself_lookback_field(
+  ctx: KernelLowerer,
+  gs: KGenState,
+  loop_name: SymId,
+  gv_idx: int,
+  field: SymId,
+  idx_v: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  match find_active_loop(gs, loop_name) {
+    #none -> kint(ctx, ZERO_INT, span),
+    act -> {
+      (c1, i_s) = kfresh_sym(ctx);
+      (va1, oob_v) = val_atom(c1.va, act.oob_atom);
+      (c2, oob) = kalloc(c1 with { va = va1 }, #lit(oob_v), span);
+      (c3, iv0) = kvar(c2, i_s, span);
+      (c4, z0) = kint(c3, ZERO_INT, span);
+      (c5, lt_zero) = kprim(c4, #lt, [iv0, z0], span);
+      neg_opt = act.neg_map_syms[gv_idx] else #outOfBounds -> #none;
+      (c6, neg_br) = emit_kneg_lookback_branch(c5, neg_opt, i_s, oob, span);
+      (c7, iv1) = kvar(c6, i_s, span);
+      (c8, tv) = kvar(c7, act.step_sym, span);
+      (c9, lt_t) = kprim(c8, #lt, [iv1, tv], span);
+      (c10, iv2) = kvar(c9, i_s, span);
+      (c11, fv0) = kvar(c10, act.frames_sym, span);
+      (c12, has_f) = kprim(c11, #containsKey, [iv2, fv0], span);
+      (c13, ok_f) = kprim(c12, #and, [lt_t, has_f], span);
+      (c14, fv1) = kvar(c13, act.frames_sym, span);
+      (c15, iv3) = kvar(c14, i_s, span);
+      (c16, fr) = kprim(c15, #mapGet, [fv1, iv3], span);
+      (c17, fval) = kalloc(c16, #field(fr, field), span);
+      (c18, pos_br) = kalloc(c17, #ifExpr(ok_f, fval, oob), span);
+      (c19, full) = kalloc(c18, #ifExpr(lt_zero, neg_br, pos_br), span);
+      klet(c19, i_s, idx_v, full, span)
+    },
+  }
+}
+
+/// Emits the negative-step lookup branch against an optional negative-boundary map [neg_map_opt].
+///
+/// Mirrors `emit_kneg_lookback_branch` in `gen_loop_inline.rs`.
+local emit_kneg_lookback_branch(
+  ctx: KernelLowerer,
+  neg_map_opt: SymId | #none,
+  i_s: SymId,
+  oob: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) = match neg_map_opt {
+  #none -> (ctx, oob),
+  nm -> {
+    (c1, iv0) = kvar(ctx, i_s, span);
+    (c2, nm0) = kvar(c1, nm, span);
+    (c3, has) = kprim(c2, #containsKey, [iv0, nm0], span);
+    (c4, nm1) = kvar(c3, nm, span);
+    (c5, iv1) = kvar(c4, i_s, span);
+    (c6, get) = kprim(c5, #mapGet, [nm1, iv1], span);
+    kalloc(c6, #ifExpr(has, get, oob), span)
+  },
+};
+
+/// Emits a whole-frame `walk::frames[idx_v]` active self-lookback expression with negative-frame synthesis.
+///
+/// Mirrors `emit_kself_lookback_frame` in `gen_loop_inline.rs`.
+emit_kself_lookback_frame(ctx: KernelLowerer, gs: KGenState, loop_name: SymId, idx_v: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  match find_active_loop(gs, loop_name) {
+    #none -> kint(ctx, ZERO_INT, span),
+    act -> {
+      (c1, i_s) = kfresh_sym(ctx);
+      (va1, oob_v) = val_atom(c1.va, act.oob_atom);
+      (c2, oob) = kalloc(c1 with { va = va1 }, #lit(oob_v), span);
+      (c3, iv0) = kvar(c2, i_s, span);
+      (c4, z0) = kint(c3, ZERO_INT, span);
+      (c5, lt_zero) = kprim(c4, #lt, [iv0, z0], span);
+      (c6, neg_br) = emit_kneg_frame_record(c5, act, i_s, oob, span);
+      (c7, iv1) = kvar(c6, i_s, span);
+      (c8, tv) = kvar(c7, act.step_sym, span);
+      (c9, lt_t) = kprim(c8, #lt, [iv1, tv], span);
+      (c10, iv2) = kvar(c9, i_s, span);
+      (c11, fv0) = kvar(c10, act.frames_sym, span);
+      (c12, has_f) = kprim(c11, #containsKey, [iv2, fv0], span);
+      (c13, ok) = kprim(c12, #and, [lt_t, has_f], span);
+      (c14, fv1) = kvar(c13, act.frames_sym, span);
+      (c15, iv3) = kvar(c14, i_s, span);
+      (c16, fr) = kprim(c15, #mapGet, [fv1, iv3], span);
+      (c17, pos_br) = kalloc(c16, #ifExpr(ok, fr, oob), span);
+      (c18, br) = kalloc(c17, #ifExpr(lt_zero, neg_br, pos_br), span);
+      klet(c18, i_s, idx_v, br, span)
+    },
+  }
+}
+
+/// Synthesizes a record of negative-boundary generation variable values at index [i_s] or returns [oob].
+///
+/// Mirrors `emit_kneg_frame_record` in `gen_loop_inline.rs`.
+local emit_kneg_frame_record(ctx: KernelLowerer, act: KActiveLoop, i_s: SymId, oob: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  ks = act.gen_var_idx.keys();
+  st = loop i {
+    initial .c = ctx;
+    initial .fields: [{ name: SymId, term: TermId }] = [];
+    initial .cond_opt: TermId | #none = #none;
+    while i < ks.len;
+    gv_raw = ks[i] else #outOfBounds -> ZERO_INT;
+    gv_idx = act.gen_var_idx.get(gv_raw) else #notFound -> -1;
+    nm_opt = if gv_idx >= ZERO_INT { act.neg_map_syms[gv_idx] else #outOfBounds -> #none } else { #none };
+    (c_n, f_n, co_n) = match nm_opt {
+      #none -> (c, fields, cond_opt),
+      nm -> {
+        (c1, iv0) = kvar(c, i_s, span);
+        (c2, nm0) = kvar(c1, nm, span);
+        (c3, has) = kprim(c2, #containsKey, [iv0, nm0], span);
+        (c4, next_cond) = match cond_opt { #none -> (c3, has), prev -> kprim(c3, #and, [prev, has], span) };
+        (c5, nm1) = kvar(c4, nm, span);
+        (c6, iv1) = kvar(c5, i_s, span);
+        (c7, v) = kprim(c6, #mapGet, [nm1, iv1], span);
+        (c7, fields.push({ name: SymId(raw: gv_raw), term: v }), next_cond)
+      },
+    };
+    c' = c_n;
+    fields' = f_n;
+    cond_opt' = co_n;
+  };
+  match st.cond_opt {
+    #none -> (st.c, oob),
+    cond -> {
+      (c1, rec) = kalloc(st.c, #record(st.fields), span);
+      kalloc(c1, #ifExpr(cond, rec, oob), span)
+    },
+  }
+}

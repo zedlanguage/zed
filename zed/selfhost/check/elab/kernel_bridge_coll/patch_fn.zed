@@ -1,12 +1,327 @@
-//! Kernel-bridge lowering for functional `.patch` overlays on closures (`fn.patch(delta)`).
+//! Exact `zed-kernel` lowering for dynamic `xs.patch(delta)` (`ArrayPatch`) and `f.patch(delta)` (`FnPatch`)
+//! (`design/03-04 §4.5`, `R5-03/ddg-static-gen-b`, `F-12`).
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_coll/patch_fn.rs
+
+import intern.interner.{SymId};
+
+import kernel.term.{MatchArm, pat_alloc};
 
 import kernel.value_types.{TermId};
 
 import span.types.{Span};
 
+import check.elab.kernel_bridge_coll.patch.{
+  KPatchAtoms,
+  emit_kcounted_gen,
+  kmatch_patch_failure,
+  kpatch_app1,
+  kpatch_atoms_lookup,
+  kpatch_let,
+  kpatch_lit_atom,
+  kpatch_lit_bool,
+  kpatch_lit_int,
+  kpatch_prim,
+  kpatch_prim1,
+  kpatch_prim2_vars,
+  kpatch_prim3_vv,
+  kpatch_var,
+};
+
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+
+/// Zero bound constant for OOB and non-empty edit checks.
+local ZERO_INT = 0;
+
+/// Step offset `1` for ranked function-patch lazy tail iteration.
+local ONE_INT = 1;
+
+/// Dispatches one array edit atom (`#set`, `#update`) onto array accumulator [acc].
+local emit_karray_edit(
+  ctx: KernelLowerer,
+  acc: TermId,
+  key: TermId,
+  edit: TermId,
+  atoms: KPatchAtoms,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, a_s) = kfresh_sym(ctx);
+  (c2, k_s) = kfresh_sym(c1);
+  (c3, v_s) = kfresh_sym(c2);
+  (c4, f_s) = kfresh_sym(c3);
+  (c5, old_s) = kfresh_sym(c4);
+  (c6, vv) = kpatch_var(c5, v_s, span);
+  (c7, set_body) = kpatch_prim3_vv(c6, #arraySet, a_s, k_s, vv, span);
+  (c8, old) = kpatch_prim2_vars(c7, #tupleGet, a_s, k_s, span);
+  (c9, call_t) = kpatch_app1(c8, f_s, old_s, span);
+  (c10, set_u) = kpatch_prim3_vv(c9, #arraySet, a_s, k_s, call_t, span);
+  (c11, upd_body) = kpatch_let(c10, old_s, old, set_u, span);
+  (c12, keep_m) = kpatch_var(c11, a_s, span);
+  (ta1, pv) = pat_alloc(c12.arena, #bind(v_s));
+  (ta2, p_set) = pat_alloc(ta1, #atom(atoms.set_sym, [pv]));
+  (ta3, pf) = pat_alloc(ta2, #bind(f_s));
+  (ta4, p_upd) = pat_alloc(ta3, #atom(atoms.update_sym, [pf]));
+  (ta5, p_w) = pat_alloc(ta4, #wildcard);
+  arms = [
+    MatchArm(pattern: p_set, body: set_body),
+    MatchArm(pattern: p_upd, body: upd_body),
+    MatchArm(pattern: p_w, body: keep_m),
+  ];
+  (c13, m_t) = kalloc(c12 with { arena = ta5 }, #matchExpr(edit, arms), span);
+  (c14, inner) = kpatch_let(c13, k_s, key, m_t, span);
+  kpatch_let(c14, a_s, acc, inner, span)
+}
+
+/// Emits the counted `Term::Gen` loop applying array patch keys in ascending key order.
+local emit_karray_patch_loop(
+  ctx: KernelLowerer,
+  xs_s: SymId,
+  d_s: SymId,
+  ks_s: SymId,
+  ranked: bool,
+  atoms: KPatchAtoms,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, n_keys) = kpatch_prim1(ctx, #arrayLen, ks_s, span);
+  (c2, init) = kpatch_var(c1, xs_s, span);
+  emit_kcounted_gen(
+    c2,
+    n_keys,
+    init,
+    span,
+    (c, idx, acc) -> {
+      (ca, k_s) = kfresh_sym(c);
+      (cb, ksv) = kpatch_var(ca, ks_s, span);
+      (cc, k_t) = kpatch_prim(cb, #tupleGet, [ksv, idx], span);
+      (cd, raw_e) = kpatch_prim2_vars(cc, #mapGet, d_s, k_s, span);
+      (ce, body) = if ranked {
+        (r1, es_s) = kfresh_sym(cd);
+        (r2, edits_t) = kpatch_prim(r1, #mapValues, [raw_e], span);
+        (r3, n_ed) = kpatch_prim1(r2, #arrayLen, es_s, span);
+        (r4, inner) = emit_kcounted_gen(
+          r3,
+          n_ed,
+          acc,
+          span,
+          (c2, eidx, acc2) -> {
+            (q1, esv) = kpatch_var(c2, es_s, span);
+            (q2, ed) = kpatch_prim(q1, #tupleGet, [esv, eidx], span);
+            (q3, kv) = kpatch_var(q2, k_s, span);
+            emit_karray_edit(q3, acc2, kv, ed, atoms, span)
+          },
+        );
+        kpatch_let(r4, es_s, edits_t, inner, span)
+      } else {
+        (u1, kv) = kpatch_var(cd, k_s, span);
+        emit_karray_edit(u1, acc, kv, raw_e, atoms, span)
+      };
+      kpatch_let(ce, k_s, k_t, body, span)
+    },
+  )
+}
+
+/// Emits kernel term for dynamic rank-level array `xs.patch(delta)` with ranked and OOB flags.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_coll/patch_fn.rs::emit_karray_patch`.
+emit_karray_patch_full(
+  ctx: KernelLowerer,
+  arr_t: TermId,
+  delta_t: TermId,
+  ranked: bool,
+  check_oob: bool,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  atoms = kpatch_atoms_lookup(ctx);
+  (c1, xs_s) = kfresh_sym(ctx);
+  (c2, d_s) = kfresh_sym(c1);
+  (c3, ks_s) = kfresh_sym(c2);
+  (c4, len_s) = kfresh_sym(c3);
+  (c5, keys_t) = kpatch_prim1(c4, #mapKeys, d_s, span);
+  (c6, len_t) = kpatch_prim1(c5, #arrayLen, xs_s, span);
+  (c7, patch_body) = emit_karray_patch_loop(c6, xs_s, d_s, ks_s, ranked, atoms, span);
+  (c8, core) = if check_oob {
+    (o1, n_keys) = kpatch_prim1(c7, #arrayLen, ks_s, span);
+    (o2, init_ok) = kpatch_lit_bool(o1, true, span);
+    (o3, all_ok) = emit_kcounted_gen(
+      o2,
+      n_keys,
+      init_ok,
+      span,
+      (c, idx, ok) -> {
+        (ca, k_s) = kfresh_sym(c);
+        (cb, ksv) = kpatch_var(ca, ks_s, span);
+        (cc, k_t) = kpatch_prim(cb, #tupleGet, [ksv, idx], span);
+        (cd, kv0) = kpatch_var(cc, k_s, span);
+        (ce, z) = kpatch_lit_int(cd, ZERO_INT, span);
+        (cf, ge0) = kpatch_prim(ce, #ge, [kv0, z], span);
+        (cg, ltn) = kpatch_prim2_vars(cf, #lt, k_s, len_s, span);
+        (ch, in_b) = kpatch_prim(cg, #and, [ge0, ltn], span);
+        (ci, res) = kpatch_prim(ch, #and, [ok, in_b], span);
+        kpatch_let(ci, k_s, k_t, res, span)
+      },
+    );
+    (o4, oob) = kpatch_lit_atom(o3, atoms.oob_sym, span);
+    kalloc(o4, #ifExpr(all_ok, patch_body, oob), span)
+  } else { (c7, patch_body) };
+  (c9, b0) = kpatch_let(c8, len_s, len_t, core, span);
+  (c10, b1) = kpatch_let(c9, ks_s, keys_t, b0, span);
+  (c11, b2) = kpatch_let(c10, d_s, delta_t, b1, span);
+  kpatch_let(c11, xs_s, arr_t, b2, span)
+}
+
+/// Guards a function-patch edit against sticky `#exists` / `#missing` failure atoms.
+local kguard_sticky_fn(ctx: KernelLowerer, c_s: SymId, normal: TermId, atoms: KPatchAtoms, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, scr) = kpatch_var(ctx, c_s, span);
+  (c2, keep) = kpatch_var(c1, c_s, span);
+  kmatch_patch_failure(c2, scr, keep, #wildcard, normal, atoms, span)
+}
+
+/// Applies one function-patch edit atom (`#set`, `#update`, `#insert`, `#delete`) to current value [cur].
+local emit_kfn_edit(ctx: KernelLowerer, cur: TermId, edit: TermId, atoms: KPatchAtoms, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, c_s) = kfresh_sym(ctx);
+  (c2, v_s) = kfresh_sym(c1);
+  (c3, f_s) = kfresh_sym(c2);
+  (c4, iv_s) = kfresh_sym(c3);
+  (c5, upd_call) = kpatch_app1(c4, f_s, c_s, span);
+  (c6, upd_body) = kguard_sticky_fn(c5, c_s, upd_call, atoms, span);
+  (c7, ex) = kpatch_lit_atom(c6, atoms.exists_sym, span);
+  (c8, ins_body) = kguard_sticky_fn(c7, c_s, ex, atoms, span);
+  (c9, ms) = kpatch_lit_atom(c8, atoms.missing_sym, span);
+  (c10, del_body) = kguard_sticky_fn(c9, c_s, ms, atoms, span);
+  (c11, set_body) = kpatch_var(c10, v_s, span);
+  (c12, keep_m) = kpatch_var(c11, c_s, span);
+  (ta1, pv) = pat_alloc(c12.arena, #bind(v_s));
+  (ta2, p_set) = pat_alloc(ta1, #atom(atoms.set_sym, [pv]));
+  (ta3, pf) = pat_alloc(ta2, #bind(f_s));
+  (ta4, p_upd) = pat_alloc(ta3, #atom(atoms.update_sym, [pf]));
+  (ta5, piv) = pat_alloc(ta4, #bind(iv_s));
+  (ta6, p_ins) = pat_alloc(ta5, #atom(atoms.insert_sym, [piv]));
+  (ta7, p_del) = pat_alloc(ta6, #atom(atoms.delete_sym, []));
+  (ta8, p_w) = pat_alloc(ta7, #wildcard);
+  arms = [
+    MatchArm(pattern: p_set, body: set_body),
+    MatchArm(pattern: p_upd, body: upd_body),
+    MatchArm(pattern: p_ins, body: ins_body),
+    MatchArm(pattern: p_del, body: del_body),
+    MatchArm(pattern: p_w, body: keep_m),
+  ];
+  (c13, m_t) = kalloc(c12 with { arena = ta8 }, #matchExpr(edit, arms), span);
+  kpatch_let(c13, c_s, cur, m_t, span)
+}
+
+/// Emits unranked hit branch for `f.patch(delta)`, short-circuiting `#set(v)` without invoking `f(x)`.
+local emit_kunranked_fn_hit(
+  ctx: KernelLowerer,
+  f_s: SymId,
+  x_s: SymId,
+  raw_e: TermId,
+  atoms: KPatchAtoms,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, e_s) = kfresh_sym(ctx);
+  (c2, v_s) = kfresh_sym(c1);
+  (c3, set_v) = kpatch_var(c2, v_s, span);
+  (c4, init_v) = kpatch_app1(c3, f_s, x_s, span);
+  (c5, ev) = kpatch_var(c4, e_s, span);
+  (c6, other_v) = emit_kfn_edit(c5, init_v, ev, atoms, span);
+  (c7, scr) = kpatch_var(c6, e_s, span);
+  (ta1, pv) = pat_alloc(c7.arena, #bind(v_s));
+  (ta2, p_set) = pat_alloc(ta1, #atom(atoms.set_sym, [pv]));
+  (ta3, p_w) = pat_alloc(ta2, #wildcard);
+  arms = [MatchArm(pattern: p_set, body: set_v), MatchArm(pattern: p_w, body: other_v)];
+  (c8, m_t) = kalloc(c7 with { arena = ta3 }, #matchExpr(scr, arms), span);
+  kpatch_let(c8, e_s, raw_e, m_t, span)
+}
+
+/// Emits ranked hit branch for `f.patch(delta)` with lazy first-`#set` evaluation.
+local emit_kranked_fn_hit(
+  ctx: KernelLowerer,
+  f_s: SymId,
+  x_s: SymId,
+  raw_e: TermId,
+  atoms: KPatchAtoms,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, es_s) = kfresh_sym(ctx);
+  (c2, n_s) = kfresh_sym(c1);
+  (c3, v_s) = kfresh_sym(c2);
+  (c4, edits_t) = kpatch_prim(c3, #mapValues, [raw_e], span);
+  (c5, n_ed) = kpatch_prim1(c4, #arrayLen, es_s, span);
+  (c6, z0) = kpatch_lit_int(c5, ZERO_INT, span);
+  (c7, nv) = kpatch_var(c6, n_s, span);
+  (c8, has_ed) = kpatch_prim(c7, #lt, [z0, nv], span);
+  (c9, empty_br) = kpatch_app1(c8, f_s, x_s, span);
+  (c10, esv0) = kpatch_var(c9, es_s, span);
+  (c11, idx0) = kpatch_lit_int(c10, ZERO_INT, span);
+  (c12, first) = kpatch_prim(c11, #tupleGet, [esv0, idx0], span);
+  (c13, nv1) = kpatch_var(c12, n_s, span);
+  (c14, one1) = kpatch_lit_int(c13, ONE_INT, span);
+  (c15, rem) = kpatch_prim(c14, #sub, [nv1, one1], span);
+  (c16, init_set) = kpatch_var(c15, v_s, span);
+  (c17, lazy_br) = emit_kcounted_gen(
+    c16,
+    rem,
+    init_set,
+    span,
+    (c, k, cur) -> {
+      (q1, one_t) = kpatch_lit_int(c, ONE_INT, span);
+      (q2, eidx) = kpatch_prim(q1, #add, [k, one_t], span);
+      (q3, esv) = kpatch_var(q2, es_s, span);
+      (q4, ed) = kpatch_prim(q3, #tupleGet, [esv, eidx], span);
+      emit_kfn_edit(q4, cur, ed, atoms, span)
+    },
+  );
+  (c18, nv2) = kpatch_var(c17, n_s, span);
+  (c19, init_v) = kpatch_app1(c18, f_s, x_s, span);
+  (c20, eager_br) = emit_kcounted_gen(
+    c19,
+    nv2,
+    init_v,
+    span,
+    (c, eidx, cur) -> {
+      (q1, esv) = kpatch_var(c, es_s, span);
+      (q2, ed) = kpatch_prim(q1, #tupleGet, [esv, eidx], span);
+      emit_kfn_edit(q2, cur, ed, atoms, span)
+    },
+  );
+  (ta1, pv) = pat_alloc(c20.arena, #bind(v_s));
+  (ta2, p_set) = pat_alloc(ta1, #atom(atoms.set_sym, [pv]));
+  (ta3, p_w) = pat_alloc(ta2, #wildcard);
+  arms = [MatchArm(pattern: p_set, body: lazy_br), MatchArm(pattern: p_w, body: eager_br)];
+  (c21, non_empty) = kalloc(c20 with { arena = ta3 }, #matchExpr(first, arms), span);
+  (c22, branched) = kalloc(c21, #ifExpr(has_ed, non_empty, empty_br), span);
+  (c23, b1) = kpatch_let(c22, n_s, n_ed, branched, span);
+  kpatch_let(c23, es_s, edits_t, b1, span)
+}
+
+/// Emits kernel closure for `f.patch(delta)` (`FnPatch`) supporting both unranked and ranked deltas.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_coll/patch_fn.rs::emit_kfn_patch`.
+emit_kfn_patch_full(ctx: KernelLowerer, fn_t: TermId, delta_t: TermId, ranked: bool, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  atoms = kpatch_atoms_lookup(ctx);
+  (c1, f_s) = kfresh_sym(ctx);
+  (c2, d_s) = kfresh_sym(c1);
+  (c3, x_s) = kfresh_sym(c2);
+  (c4, has_k) = kpatch_prim2_vars(c3, #containsKey, x_s, d_s, span);
+  (c5, base_miss) = kpatch_app1(c4, f_s, x_s, span);
+  (c6, raw_e) = kpatch_prim2_vars(c5, #mapGet, d_s, x_s, span);
+  (c7, hit) = if ranked { emit_kranked_fn_hit(c6, f_s, x_s, raw_e, atoms, span) } else {
+    emit_kunranked_fn_hit(c6, f_s, x_s, raw_e, atoms, span)
+  };
+  (c8, lam_body) = kalloc(c7, #ifExpr(has_k, hit, base_miss), span);
+  (c9, lam) = kalloc(c8, #lambda([x_s], lam_body), span);
+  (c10, b1) = kpatch_let(c9, d_s, delta_t, lam, span);
+  kpatch_let(c10, f_s, fn_t, b1, span)
+}
 
 /// Lowers `base_fn.patch(delta_map)` into a kernel `#lambda` checking `delta_map.contains(k)` before invoking
 /// `base_fn(k)`.
@@ -15,12 +330,4 @@ import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
 emit_kfn_patch(ctx: KernelLowerer, base_fn: TermId, delta_map: TermId, span: Span) -> (
   KernelLowerer,
   TermId,
-) {
-  (c1, k_sym) = kfresh_sym(ctx);
-  (c2, k_var) = kalloc(c1, #var(k_sym), span);
-  (c3, has_k) = kalloc(c2, #prim(#containsKey, [delta_map, k_var]), span);
-  (c4, hit_v) = kalloc(c3, #prim(#mapGet, [delta_map, k_var]), span);
-  (c5, miss_v) = kalloc(c4, #app(base_fn, [k_var]), span);
-  (c6, body_t) = kalloc(c5, #ifExpr(has_k, hit_v, miss_v), span);
-  kalloc(c6, #lambda([k_sym], body_t), span)
-}
+) = emit_kfn_patch_full(ctx, base_fn, delta_map, false, span);

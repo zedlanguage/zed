@@ -1,21 +1,87 @@
-//! Kernel-bridge `for`-comprehension driver assembling `Term::Fam`, `Term::Discard`, and ordered `Term::Gen`
-//! loops (`design/03-01 §1.3`).
+//! Strictly iterative, tail-recursive Z-combinator kernel elaboration for `Expr::For` loops plus direct
+//! `Term::Fam` / `Term::Discard` comprehension assembly.
 //!
 //! Mirrors: crates/zed-check/src/elab/block_elab/kfor.rs
 
-import kernel.value_types.{TermId};
+import intern.interner.{SymId};
+
+import kernel.value_types.{TermId, val_unit};
 
 import span.types.{Span};
+
+import syntax.ast.decl_annot.{BindTarget};
 
 import syntax.ast.expr.{ForGen};
 
 import syntax.ast.ids.{ExprId};
 
-import check.elab.block_elab.kfor_ops.{KForState, bind_kfor_name, kfor_state_new};
+import check.elab.block_elab.{emit_kernel_form2_record};
 
-import check.elab.block_elab.kfor_wrap.{wrap_kfor_fam, wrap_kfor_guard};
+import check.elab.block_plan.{expr_has_loose_atoms};
 
-import check.elab.kernel_bridge_step.{KernelLowerer, kfresh_sym, krollback_scope};
+import check.elab.block_elab.kfor_ops.{
+  KForInnerFold,
+  KForState,
+  bind_kfor_elem,
+  bind_kfor_name,
+  build_kfor_nested_step_body,
+  finish_kfor_inner_step,
+  kfor_state_new,
+  prepare_kfor_iter_src,
+};
+
+import check.elab.block_elab.kfor_wrap.{
+  KForItem,
+  KForSegment,
+  capture_kfor_bind,
+  capture_kfor_decl_items,
+  finalize_kfor_outer,
+  wrap_kfor_fam,
+  kfor_prim,
+  kfor_var,
+  wrap_kfor_guard,
+};
+
+import check.elab.kernel_bridge_step.{KBlockItem, KernelLowerer, kalloc, kfresh_sym, krollback_scope};
+
+import check.elab.lower_gen_for_ops.{ForIterKind, classify_for_iter_fact};
+
+import check.elab.lower_ty.{lower_type_to_edge_fact};
+
+import check.s4_core.typed_unit.{typed_expr_type};
+
+/// Executable multi-stage lowering state for one Z-combinator `for` generator level.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_ops.rs::KForState` and `kfor.rs`.
+struct KForLoopCtx {
+  gen_clause: ForGen,
+  remaining_gens: [ForGen],
+  guard: ExprId | #none,
+  body: ExprId,
+  inherited_acc: SymId | #none,
+  is_empty_body: bool,
+  iter_kind: ForIterKind,
+  iter_can_atom: bool,
+  span: Span,
+  raw_sym: SymId,
+  raw_term: TermId,
+  iter_lets: [(SymId, TermId)],
+  step_sym: SymId,
+  i_sym: SymId,
+  len_sym: SymId,
+  acc_sym: SymId,
+  outer_mark: int,
+  elem_lets: [(SymId, TermId)],
+  where_term: (ExprId, TermId) | #none,
+  while_terms: [(ExprId, TermId)],
+  until_terms: [(ExprId, TermId)],
+  body_mark: int,
+  seg_stack: [KForSegment],
+  cur_items: [KForItem],
+  bare_val_sym: SymId | #none,
+  next_acc: (SymId, TermId) | #none,
+  ended_with_bare_break: bool,
+}
 
 /// Enters kernel lowering for a `for` comprehension, binding the first generator's binder symbol into scope.
 ///
@@ -56,4 +122,166 @@ finish_kfor(ctx: KernelLowerer, st: KForState, dom_t: TermId, guard_t: TermId | 
   (c2, filtered_dom) = wrap_kfor_guard(c1, dom_t, key_sym, guard_t, st.span);
   (c3, fam_t) = wrap_kfor_fam(c2, filtered_dom, key_sym, body_t, st.span);
   (krollback_scope(c3, st.scope_mark), fam_t)
+}
+
+/// Initializes a Z-combinator [KForLoopCtx] after the iterable expression lowers to [raw_term].
+///
+/// Mirrors `handle_after_iter` in `kfor.rs`.
+enter_kfor_loop_iter(
+  ctx: KernelLowerer,
+  gen_clause: ForGen,
+  remaining_gens: [ForGen],
+  guard: ExprId | #none,
+  body: ExprId,
+  inherited_acc: SymId | #none,
+  is_empty_body: bool,
+  raw_term: TermId,
+  span: Span,
+) -> (KernelLowerer, KForLoopCtx) {
+  (iter_kind, iter_can_atom) = match typed_expr_type(ctx.typed, gen_clause.iter) {
+    #none -> (#array, false),
+    ty -> {
+      ef = lower_type_to_edge_fact(ctx.typed.arena, ty);
+      (classify_for_iter_fact(ef), expr_has_loose_atoms(ctx.typed, gen_clause.iter))
+    },
+  };
+  (c1, raw_sym) = kfresh_sym(ctx);
+  (c2, src_sym, len_sym, iter_lets) = prepare_kfor_iter_src(c1, raw_sym, iter_kind, span, []);
+  (c3, step_sym) = kfresh_sym(c2);
+  (c4, i_sym) = kfresh_sym(c3);
+  (c5, acc_sym) = kfresh_sym(c4);
+  outer_mark = c5.sym_undo.len;
+  (c6, elem_lets) = bind_kfor_elem(c5, gen_clause, iter_kind, src_sym, i_sym, span, []);
+  st = KForLoopCtx(
+    gen_clause:,
+    remaining_gens:,
+    guard:,
+    body:,
+    inherited_acc:,
+    is_empty_body:,
+    iter_kind:,
+    iter_can_atom:,
+    span:,
+    raw_sym:,
+    raw_term:,
+    iter_lets:,
+    step_sym:,
+    i_sym:,
+    len_sym:,
+    acc_sym:,
+    outer_mark:,
+    elem_lets:,
+    where_term: #none,
+    while_terms: [],
+    until_terms: [],
+    body_mark: c6.sym_undo.len,
+    seg_stack: [],
+    cur_items: [],
+    bare_val_sym: #none,
+    next_acc: #none,
+    ended_with_bare_break: false,
+  );
+  (c6, st)
+}
+
+/// Records a lowered `Stmt::Bind` inside the active `for`-loop segment.
+record_kfor_bind(
+  ctx: KernelLowerer,
+  st: KForLoopCtx,
+  targets: [BindTarget],
+  value_expr: ExprId,
+  val: TermId,
+  span: Span,
+) -> (KernelLowerer, KForLoopCtx) {
+  (c1, item) = capture_kfor_bind(ctx, targets, value_expr, val, span);
+  (c1, st with { cur_items = st.cur_items.push(item) })
+}
+
+/// Records a lowered discarded expression statement or post-effect in the active segment.
+record_kfor_discard(ctx: KernelLowerer, st: KForLoopCtx, val: TermId, check_atom: bool, span: Span) -> (
+  KernelLowerer,
+  KForLoopCtx,
+) = if check_atom { (ctx, st with { cur_items = st.cur_items.push(#discardGuard(val, span)) }) } else {
+  (c1, sym) = kfresh_sym(ctx);
+  (c1, st with { cur_items = st.cur_items.push(#klet(sym, val)) })
+};
+
+/// Records lowered local declarations into the active `for`-loop segment.
+record_kfor_decls(ctx: KernelLowerer, st: KForLoopCtx, decl_items: [KBlockItem]) -> (
+  KernelLowerer,
+  KForLoopCtx,
+) {
+  (c1, items) = capture_kfor_decl_items(ctx, decl_items);
+  merged = loop i {
+    initial .acc = st.cur_items;
+    while i < items.len;
+    acc' = match items[i] { #outOfBounds -> acc, it -> acc.push(it) };
+  }.acc;
+  (c1, st with { cur_items = merged })
+}
+
+/// Closes the current segment on a conditional `break` guard [brk_cond].
+push_kfor_break_segment(st: KForLoopCtx, brk_cond: TermId) -> KForLoopCtx {
+  seg = KForSegment(items: st.cur_items, break_cond: brk_cond);
+  st with { seg_stack = st.seg_stack.push(seg), cur_items = [] }
+}
+
+/// Computes the next-accumulator let binding for an innermost `for` step (Form 0/1/2).
+///
+/// Mirrors `start_kfor_acc_and_until` in `kfor.rs`.
+prepare_kfor_next_acc(ctx: KernelLowerer, st: KForLoopCtx, exposed_fields: [(SymId, TermId)]) -> (
+  KernelLowerer,
+  KForLoopCtx,
+) {
+  (c1, next_acc_term) = if st.is_empty_body { kfor_var(ctx, st.acc_sym, st.span) } else {
+    (ca, iter_val) = match st.bare_val_sym {
+      #none -> if exposed_fields.len > 0 {
+        (ta1, rec_t) = emit_kernel_form2_record(ctx.arena, exposed_fields, st.span);
+        (ctx with { arena = ta1 }, rec_t)
+      } else {
+        (va1, uv) = val_unit(ctx.va);
+        kalloc(ctx with { va = va1 }, #lit(uv), st.span)
+      },
+      s -> kfor_var(ctx, s, st.span),
+    };
+    (cb, av) = kfor_var(ca, st.acc_sym, st.span);
+    kfor_prim(cb, #arrayPush, [av, iter_val], st.span)
+  };
+  (c2, next_acc_sym) = kfresh_sym(c1);
+  (c2, st with { next_acc = (next_acc_sym, next_acc_term) })
+}
+
+/// Finishes a nested generator level once its child generator has lowered to [nested_term].
+///
+/// Mirrors `handle_after_nested_gen` in `kfor.rs`.
+finish_kfor_nested_gen(ctx: KernelLowerer, st: KForLoopCtx, nested_term: TermId) -> (KernelLowerer, TermId) {
+  (c1, body_term) = build_kfor_nested_step_body(ctx, nested_term, st.step_sym, st.i_sym, st.span);
+  c2 = krollback_scope(c1, st.outer_mark);
+  syms = (st.raw_sym, st.raw_term, st.step_sym, st.i_sym, st.len_sym, st.acc_sym);
+  flags = (st.inherited_acc, st.is_empty_body, st.iter_can_atom);
+  finalize_kfor_outer(c2, syms, flags, st.iter_lets, st.elem_lets, body_term, st.span)
+}
+
+/// Finishes an innermost `for` generator level into its Z-combinator kernel term.
+///
+/// Mirrors `finalize_kfor_innermost` in `kfor.rs`.
+finish_kfor_innermost(ctx: KernelLowerer, st: KForLoopCtx) -> (KernelLowerer, TermId) {
+  c1 = krollback_scope(ctx, st.body_mark);
+  seg_stack = st.seg_stack.push(KForSegment(items: st.cur_items, break_cond: #none));
+  c2 = krollback_scope(c1, st.outer_mark);
+  syms = (st.raw_sym, st.raw_term, st.step_sym, st.i_sym, st.len_sym, st.acc_sym);
+  fold = KForInnerFold(
+    step_sym: st.step_sym,
+    i_sym: st.i_sym,
+    acc_sym: st.acc_sym,
+    ended_with_bare_break: st.ended_with_bare_break,
+    next_acc: st.next_acc,
+    until_terms: st.until_terms,
+    while_terms: st.while_terms,
+    where_term: st.where_term,
+    seg_stack:,
+    span: st.span,
+  );
+  flags = (st.inherited_acc, st.is_empty_body, st.iter_can_atom);
+  finish_kfor_inner_step(c2, fold, syms, flags, st.iter_lets, st.elem_lets)
 }

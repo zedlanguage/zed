@@ -1,0 +1,178 @@
+//! Executable pure-Zed parity & PMU scaling tests for upgraded `check/elab` kernel bridge modules.
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_bridge_r3.rs.
+
+import check.elab.kernel_bridge_r3.{encode_kslice_key_flags, encode_ksort_flags};
+
+import check.elab.kernel_bridge_reduce.{concat_prim_for_elem, resolve_kfold_policy};
+
+import check.elab.kernel_bridge_remap.{remap_plan_kernel_witness};
+
+import check.s4_core.plan_types.{
+  InjectivityCertificate,
+  RemapPlan,
+  build_widen_certificate,
+  hash_witness_with_tables,
+  synthesize_identity_cert,
+};
+
+import domains.injective.types.{InjectivityWitness, catalog_entry_number};
+
+import types.arena.{ty_arena_new, ty_array, ty_intern};
+
+import types.arena_node.{TypeId};
+
+local EXPECTED_SORT_NONE = 0;
+
+local EXPECTED_SORT_DESC = 1;
+
+local EXPECTED_SORT_KEY = 2;
+
+local EXPECTED_SORT_REV = 4;
+
+local EXPECTED_SORT_ALL = 7;
+
+local EXPECTED_SLICE_NONE = 0;
+
+local EXPECTED_SLICE_DESC = 1;
+
+local EXPECTED_SLICE_INC = 2;
+
+local EXPECTED_SLICE_RANGE = 4;
+
+local EXPECTED_SLICE_KEY = 8;
+
+local EXPECTED_SLICE_ALL = 15;
+
+local CATALOG_VERSION_V2 = 2;
+
+local WIDEN_ARITY_TWO = 2;
+
+local AFFINE_SLOPE_ONE = 1;
+
+local AFFINE_OFFSET_ZERO = 0;
+
+local MOD_TWO = 2;
+
+local MOD_THREE = 3;
+
+local MOD_FIVE = 5;
+
+local MOD_SEVEN = 7;
+
+local EXPECTED_CHECKSUM = 7;
+
+/// Verifies `encode_ksort_flags` and `encode_kslice_key_flags` bitmask parity with Rust.
+test_r3_flag_encoding() -> bool {
+  s0 = encode_ksort_flags(false, false, false) == EXPECTED_SORT_NONE;
+  s1 = encode_ksort_flags(true, false, false) == EXPECTED_SORT_DESC;
+  s2 = encode_ksort_flags(false, true, false) == EXPECTED_SORT_KEY;
+  s3 = encode_ksort_flags(false, false, true) == EXPECTED_SORT_REV;
+  s4 = encode_ksort_flags(true, true, true) == EXPECTED_SORT_ALL;
+  k0 = encode_kslice_key_flags(false, false, false, false) == EXPECTED_SLICE_NONE;
+  k1 = encode_kslice_key_flags(true, false, false, false) == EXPECTED_SLICE_DESC;
+  k2 = encode_kslice_key_flags(false, true, false, false) == EXPECTED_SLICE_INC;
+  k3 = encode_kslice_key_flags(false, false, true, false) == EXPECTED_SLICE_RANGE;
+  k4 = encode_kslice_key_flags(false, false, false, true) == EXPECTED_SLICE_KEY;
+  k5 = encode_kslice_key_flags(true, true, true, true) == EXPECTED_SLICE_ALL;
+  s0 && s1 && s2 && s3 && s4 && k0 && k1 && k2 && k3 && k4 && k5
+} test { () -> true }
+
+/// Verifies `resolve_kfold_policy` and all 3 arms of `concat_prim_for_elem` match Rust 1-to-1.
+test_reduce_policy_and_concat() -> bool {
+  p_comp = resolve_kfold_policy(#compensated, false) is #compensated;
+  p_exact = resolve_kfold_policy(#exact, false) is #exact;
+  p_tree = resolve_kfold_policy(#canonicalTree, false) is #canonicalTree;
+  p_def_assoc = resolve_kfold_policy(#default, true) is #canonicalTree;
+  p_def_unord = resolve_kfold_policy(#default, false) is #unordered;
+
+  ta0 = ty_arena_new();
+  r_arr_int = ty_array(ta0, ta0.int_ty);
+  r_arr_str = ty_array(r_arr_int.arena, r_arr_int.arena.str_ty);
+  r_arr_union = ty_intern(r_arr_str.arena, #union([r_arr_int.id, r_arr_str.id]));
+  ta = r_arr_union.arena;
+
+  c_bytes = concat_prim_for_elem(ta, ta.bytes_ty) is #bytesConcat;
+  c_arr = concat_prim_for_elem(ta, r_arr_int.id) is #seqConcat;
+  c_arr_union = concat_prim_for_elem(ta, r_arr_union.id) is #seqConcat;
+  c_str = concat_prim_for_elem(ta, ta.str_ty) is #concat;
+  c_int = concat_prim_for_elem(ta, ta.int_ty) is #concat;
+
+  p_comp
+    && p_exact
+    && p_tree
+    && p_def_assoc
+    && p_def_unord
+    && c_bytes
+    && c_arr
+    && c_arr_union
+    && c_str
+    && c_int
+} test { () -> true }
+
+/// Builds a valid `RemapPlan` with the given optional certificate for witness dispatch testing.
+local make_test_remap_plan(t_int: TypeId, cert: InjectivityCertificate | #none) -> RemapPlan = RemapPlan(
+  op: #inverse,
+  cert:,
+  lineage: #preserve,
+  empty_level_policy: #preserveEmpty,
+  may_collide: false,
+  source_key_ty: t_int,
+  target_key_ty: t_int,
+  val_ty: t_int,
+);
+
+/// Verifies all 4 arms of `remap_plan_kernel_witness` (`#none`, `#dIdentity`, `#wideningResidue`,
+/// `#catalog`).
+test_remap_plan_witness_all_arms() -> bool {
+  ta0 = ty_arena_new();
+  t_int = ta0.int_ty;
+  ok_none = remap_plan_kernel_witness(make_test_remap_plan(t_int, #none)) is #residue;
+  ok_id = remap_plan_kernel_witness(make_test_remap_plan(t_int, synthesize_identity_cert())) is #identity;
+  ok_widen = remap_plan_kernel_witness(
+    make_test_remap_plan(t_int, build_widen_certificate(WIDEN_ARITY_TWO)),
+  ) is #residue;
+
+  w_cat = InjectivityWitness(
+    catalog_version: CATALOG_VERSION_V2,
+    entry: #strictMonotone,
+    invertibility: #bijective,
+    requires_collision_atom: false,
+    sub_witnesses: [],
+    detail: #dMonotoneIntAffine(AFFINE_SLOPE_ONE, AFFINE_OFFSET_ZERO),
+  );
+  cat_cert = InjectivityCertificate(
+    witness: w_cat,
+    digest: hash_witness_with_tables(w_cat, [], []),
+    canonical_syms: [],
+    canonical_targets: [],
+  );
+  expected_num = catalog_entry_number(#strictMonotone);
+  ok_cat = match remap_plan_kernel_witness(make_test_remap_plan(t_int, cat_cert)) {
+    #catalog(sym) -> sym.raw == expected_num,
+    _ -> false,
+  };
+  ok_none && ok_id && ok_widen && ok_cat
+} test { () -> true }
+
+/// Linear `O(n)` PMU scaling probe over upgraded `encode_ksort_flags` and `encode_kslice_key_flags`.
+bench_r3_flag_encoding(n: int) -> int = loop {
+  initial .i = 0;
+  initial .acc = 0;
+  while i < n;
+  sf = encode_ksort_flags(i mod MOD_TWO == 0, i mod MOD_THREE == 0, i mod MOD_FIVE == 0);
+  kf = encode_kslice_key_flags(
+    i mod MOD_TWO == 0,
+    i mod MOD_THREE == 0,
+    i mod MOD_FIVE == 0,
+    i mod MOD_SEVEN == 0,
+  );
+  acc' = acc + sf + kf;
+  i' = i + 1;
+}.acc;
+
+/// Runs all pure-Zed kernel bridge parity checks and returns a deterministic checksum.
+kernel_bridge_parity_checksum() -> int {
+  ok = test_r3_flag_encoding() && test_reduce_policy_and_concat() && test_remap_plan_witness_all_arms();
+  if ok then EXPECTED_CHECKSUM else 0
+} test { () -> 7 }

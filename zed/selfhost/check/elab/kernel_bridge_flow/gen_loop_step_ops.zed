@@ -1,21 +1,56 @@
-//! Generation-variable slot binding and state-tuple projection helpers for kernel `Term::Gen` steps.
+//! Generation-variable slot binding, guard chains, checkpoint break disjunctions, `DefId` rebind indices, and
+//! frame/record exit tuple constructors backing `gen_loop_step`.
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_step_ops.rs
 
-import intern.interner.{SymId};
+import intern.interner.{SymId, interner_get, interner_resolve};
 
-import kernel.value_types.{TermId, val_int};
+import kernel.term.{MatchArm, pat_alloc};
 
-import num.int.{int_from_zed};
+import kernel.value_types.{TermId, val_bool};
+
+import resolve.model.{DefId};
 
 import span.types.{Span};
 
+import syntax.ast.{arena_expr, arena_stmt, arena_stmt_span};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.block_elab.kloop.{KLoopMode, build_kloop_value, call_kexit_bare};
+
+import check.elab.kernel_bridge_flow.gen_loop.{
+  KActiveLoop,
+  KGenState,
+  kgen_rebind_def,
+  kint,
+  klet,
+  kprim,
+  kvar,
+};
+
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kbind_scope, kfresh_sym};
 
-/// Ordered synthetic symbols representing generation-variable slots inside one kernel `Term::Gen` step.
+import check.s4_core.plan_types.{GenLoopPlan};
+
+/// Zero integer constant.
+local ZERO_INT = 0;
+
+/// One integer constant for step increments and slot offsets.
+local ONE_INT = 1;
+
+/// Ordered synthetic symbols and resolved `DefId` metadata for one kernel `Term::Gen` step.
 ///
 /// Mirrors `crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_step_ops.rs::LoopDefs`.
-struct LoopDefs { state_sym: SymId, step_sym: SymId, var_syms: [(SymId, SymId)] }
+struct LoopDefs {
+  state_sym: SymId,
+  step_sym: SymId,
+  var_syms: [(SymId, SymId)],
+  step_var_def: DefId | #none,
+  gen_var_defs: [[DefId]],
+  primed_gen_vars: [(SymId, DefId) | #none],
+  step_local_defs: [DefId | #none],
+}
 
 /// Binds generation variables from [var_names] into `ctx.scope_syms` as tuple projections wrapped via nested
 /// `Term::Let` around [body_term].
@@ -42,15 +77,346 @@ bind_kloop_gen_vars(
     initial .c = st.c;
     initial .cur = body_term;
     while k < st.pairs.len;
-    idx = st.pairs.len - 1 - k;
+    idx = st.pairs.len - ONE_INT - k;
     (_, synth) = st.pairs[idx] else #outOfBounds -> (SymId(raw: 0), SymId(raw: 0));
-    (va1, iv) = val_int(c.va, int_from_zed(idx + 1));
-    (c1, it) = kalloc(c with { va = va1 }, #lit(iv), span);
-    (c2, sv) = kalloc(c1, #var(state_sym), span);
-    (c3, proj) = kalloc(c2, #prim(#tupleGet, [sv, it]), span);
-    (c4, nxt) = kalloc(c3, #letBind(synth, proj, cur), span);
+    (c1, it) = kint(c, idx + ONE_INT, span);
+    (c2, sv) = kvar(c1, state_sym, span);
+    (c3, proj) = kprim(c2, #tupleGet, [sv, it], span);
+    (c4, nxt) = klet(c3, synth, proj, cur, span);
     c' = c4;
     cur' = nxt;
   };
-  (wrapped.c, LoopDefs(state_sym:, step_sym:, var_syms: st.pairs), wrapped.cur)
+  defs = LoopDefs(
+    state_sym:,
+    step_sym:,
+    var_syms: st.pairs,
+    step_var_def: #none,
+    gen_var_defs: [],
+    primed_gen_vars: [],
+    step_local_defs: [],
+  );
+  (wrapped.c, defs, wrapped.cur)
+}
+
+/// Looks up a binder `DefId` in `ctx.binder_defs` for symbol [sym] at [span].
+local lookup_binder_def(ctx: KernelLowerer, sym: SymId, span: Span) -> DefId | #none = ctx.binder_defs.get(
+  (sym.raw, span.file.raw, span.start.raw, span.end.raw),
+)
+  else #notFound -> #none;
+
+/// Collects `DefId` metadata for step variable, generation variables, primed names, and step locals.
+///
+/// Mirrors `collect_loop_defs` in `gen_loop_step_ops.rs`.
+collect_loop_defs(
+  ctx: KernelLowerer,
+  plan: GenLoopPlan,
+  body: ExprId,
+  loop_span: Span,
+  gen_var_idx: Map(int, int),
+) -> LoopDefs {
+  step_var_def = match plan.step_var { #none -> #none, sv -> lookup_binder_def(ctx, sv, loop_span) };
+  empty_gvs = loop i {
+    initial .out: [[DefId]] = [];
+    while i < plan.gen_vars.len;
+    out' = out.push([]);
+  }.out;
+  gen_var_defs = match arena_expr(ctx.ast, body) {
+    #block(eb) -> collect_init_gv_defs(ctx, eb.stmts, loop_span, gen_var_idx, empty_gvs),
+    _ -> empty_gvs,
+  };
+  primed_gen_vars = loop i {
+    initial .out: [(SymId, DefId) | #none] = [];
+    while i < plan.gen_vars.len;
+    entry: (SymId, DefId) | #none = match plan.gen_vars[i] {
+      #outOfBounds -> #none,
+      gv -> match interner_resolve(ctx.interner, gv.name) {
+        #none -> #none,
+        base -> match interner_get(ctx.interner, base ++ "'") {
+          #none -> #none,
+          psym -> match lookup_binder_def(ctx, psym, loop_span) { #none -> #none, pdef -> (psym, pdef) },
+        },
+      },
+    };
+    out' = out.push(entry);
+  }.out;
+  step_local_defs = loop i {
+    initial .out: [DefId | #none] = [];
+    while i < plan.step_locals.len;
+    out' = out.push(#none);
+  }.out;
+  LoopDefs(
+    state_sym: SymId(raw: ZERO_INT),
+    step_sym: SymId(raw: ZERO_INT),
+    var_syms: [],
+    step_var_def:,
+    gen_var_defs:,
+    primed_gen_vars:,
+    step_local_defs:,
+  )
+}
+
+/// Scans `initial` statements in [stmts] to populate per-slot `DefId` lists.
+local collect_init_gv_defs(
+  ctx: KernelLowerer,
+  stmts: [int],
+  loop_span: Span,
+  gen_var_idx: Map(int, int),
+  init_defs: [[DefId]],
+) -> [[DefId]] = loop i {
+  initial .gvs = init_defs;
+  while i < stmts.len;
+  sid = stmts[i] else #outOfBounds -> -1;
+  sspan = arena_stmt_span(ctx.ast, sid) else #none -> loop_span;
+  gvs' = match arena_stmt(ctx.ast, sid) {
+    #initial(si) -> match si.target {
+      #typed(ti) -> push_gv_def(ctx, ti.name, sspan, gen_var_idx, gvs),
+      #frameBoundary(fb) -> push_gv_def(ctx, fb.field, sspan, gen_var_idx, gvs),
+      #indexed(ix) -> push_gv_def(ctx, ix.name, sspan, gen_var_idx, gvs),
+      #names(ns) -> loop j {
+        initial .g = gvs;
+        while j < ns.len;
+        nm = ns[j] else #outOfBounds -> SymId(raw: ZERO_INT);
+        g' = push_gv_def(ctx, nm, sspan, gen_var_idx, g);
+      }.g,
+    },
+    _ -> gvs,
+  };
+}.gvs;
+
+/// Appends the `DefId` of [sym] at [sspan] into its generation-variable slot in [gvs] if absent.
+local push_gv_def(
+  ctx: KernelLowerer,
+  sym: SymId,
+  sspan: Span,
+  gen_var_idx: Map(int, int),
+  gvs: [[DefId]],
+) -> [[DefId]] = match gen_var_idx.get(sym.raw) {
+  #notFound -> gvs,
+  idx -> match lookup_binder_def(ctx, sym, sspan) {
+    #none -> gvs,
+    d -> {
+      cur: [DefId] = gvs[idx] else #outOfBounds -> [];
+      dup = loop i {
+        initial .f = false;
+        while i < cur.len;
+        f' = match cur[i] { #outOfBounds -> f, x -> f || x.raw == d.raw };
+      }.f;
+      if dup then gvs else (gvs.set(idx, cur.push(d)) else #outOfBounds -> gvs)
+    },
+  },
+};
+
+/// Combines lowered break-condition terms [terms] into a short-circuiting boolean disjunction.
+///
+/// Mirrors the disjunction tail of `eval_klevel_breaks` in `gen_loop_step_ops.rs`.
+or_kbreak_terms(ctx: KernelLowerer, terms: [TermId], span: Span) -> (KernelLowerer, TermId) {
+  if terms.len == ZERO_INT {
+    (va1, fv) = val_bool(ctx.va, false);
+    kalloc(ctx with { va = va1 }, #lit(fv), span)
+  } else {
+    first = terms[ZERO_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+    res = loop i {
+      initial .c = ctx;
+      initial .acc = first;
+      while i + ONE_INT < terms.len;
+      t = terms[i + ONE_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+      (va1, tv) = val_bool(c.va, true);
+      (c1, t_lit) = kalloc(c with { va = va1 }, #lit(tv), span);
+      (c2, nxt) = kalloc(c1, #ifExpr(acc, t_lit, t), span);
+      c' = c2;
+      acc' = nxt;
+    };
+    (res.c, res.acc)
+  }
+}
+
+/// Emits a lazy left-to-right `while` or `until` guard chain with immediate bare-atom failure exit.
+///
+/// Mirrors `emit_klazy_guards` in `gen_loop_step_ops.rs`.
+emit_klazy_guards_from_terms(
+  ctx: KernelLowerer,
+  cond_terms: [TermId],
+  is_until: bool,
+  cont_term: TermId,
+  stop_tup: TermId,
+  steps_term: TermId,
+  frames_term: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  res = loop k {
+    initial .c = ctx;
+    initial .cur = cont_term;
+    while k < cond_terms.len;
+    idx = cond_terms.len - ONE_INT - k;
+    gterm = cond_terms[idx] else #outOfBounds -> TermId(raw: ZERO_INT);
+    (c1, gs) = kfresh_sym(c);
+    (c2, gv_err) = kvar(c1, gs, span);
+    (c3, err_tup) = kalloc(c2, #tuple([gv_err, steps_term, frames_term]), span);
+    (c4, gv_cond) = kvar(c3, gs, span);
+    (c5, bool_br) = if is_until { kalloc(c4, #ifExpr(gv_cond, stop_tup, cur), span) } else {
+      kalloc(c4, #ifExpr(gv_cond, cur, stop_tup), span)
+    };
+    (c6, gv_sc) = kvar(c5, gs, span);
+    (ar1, pa) = pat_alloc(c6.arena, #anyAtom(#none));
+    (ar2, pw) = pat_alloc(ar1, #wildcard);
+    arms: [MatchArm] = [MatchArm(pattern: pa, body: err_tup), MatchArm(pattern: pw, body: bool_br)];
+    (c7, matched) = kalloc(c6 with { arena = ar2 }, #matchExpr(gv_sc, arms), span);
+    (c8, next_cur) = klet(c7, gs, gterm, matched, span);
+    c' = c8;
+    cur' = next_cur;
+  };
+  (res.c, res.cur)
+}
+
+/// Builds the 3-tuple `(rec, t + 1, frames[t <- broken_frame])` returned when a checkpoint `break` fires.
+///
+/// Mirrors `build_kbroken_exit_tuple` in `gen_loop_step_ops.rs`.
+build_kbroken_exit_tuple(
+  ctx: KernelLowerer,
+  plan: GenLoopPlan,
+  kmode: KLoopMode,
+  t_sym: SymId,
+  gv_syms: [SymId],
+  fr_sym: SymId,
+  sl_syms: [SymId],
+  computed: [bool],
+  oob_atom: SymId,
+  skipped_atom: SymId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, tv0) = kvar(ctx, t_sym, span);
+  (c2, one_t) = kint(c1, ONE_INT, span);
+  (c3, steps) = kprim(c2, #add, [tv0, one_t], span);
+  src = #partial(sl_syms, computed);
+  (c4, brk_bare_sym, brk_bare_val) = match kmode.exit_bare_fn {
+    #none -> (c3, #none, #none),
+    fn_sym -> {
+      (ca, bs) = kfresh_sym(c3);
+      (cb, bv) = call_kexit_bare(ca, fn_sym, gv_syms, span);
+      (cb, bs, bv)
+    },
+  };
+  (c5, broken_frame) = build_kloop_value(
+    c4,
+    plan,
+    kmode,
+    gv_syms,
+    src,
+    brk_bare_sym,
+    oob_atom,
+    skipped_atom,
+    span,
+  );
+  (c6, fr_v) = kvar(c5, fr_sym, span);
+  (c7, tv1) = kvar(c6, t_sym, span);
+  (c8, frames1) = kprim(c7, #mapSet, [fr_v, tv1, broken_frame], span);
+  (c9, rec) = build_kloop_value(c8, plan, kmode, gv_syms, src, brk_bare_sym, oob_atom, skipped_atom, span);
+  (c10, tup) = kalloc(c9, #tuple([rec, steps, frames1]), span);
+  match brk_bare_sym {
+    #none -> (c10, tup),
+    bs -> match brk_bare_val { #none -> (c10, tup), bv -> klet(c10, bs, bv, tup, span) },
+  }
+}
+
+/// Binds primed generation variable names in scope and in [gs] to [gv_syms].
+///
+/// Mirrors `bind_kloop_primed_vars` in `gen_loop_step_ops.rs`.
+bind_kloop_primed_vars(ctx: KernelLowerer, gs: KGenState, loop_defs: LoopDefs, gv_syms: [SymId]) -> (
+  KernelLowerer,
+  KGenState,
+) {
+  res = loop i {
+    initial .c = ctx;
+    initial .g = gs;
+    while i < loop_defs.primed_gen_vars.len;
+    (c1, g1) = match loop_defs.primed_gen_vars[i] {
+      #outOfBounds -> (c, g),
+      #none -> (c, g),
+      (psym, pdef) -> match gv_syms[i] {
+        #outOfBounds -> (c, g),
+        val_sym -> (kbind_scope(c, psym, val_sym), kgen_rebind_def(g, pdef, val_sym)),
+      },
+    };
+    c' = c1;
+    g' = g1;
+  };
+  (res.c, res.g)
+}
+
+/// Binds step variable and generation variables in scope and in [gs].
+///
+/// Mirrors `bind_kloop_vars` in `gen_loop_step_ops.rs`.
+bind_kloop_vars(
+  ctx: KernelLowerer,
+  gs: KGenState,
+  plan: GenLoopPlan,
+  loop_defs: LoopDefs,
+  t_sym: SymId,
+  gv_syms: [SymId],
+) -> (KernelLowerer, KGenState) {
+  c0 = match plan.step_var { #none -> ctx, sv -> kbind_scope(ctx, sv, t_sym) };
+  g0 = match loop_defs.step_var_def { #none -> gs, svd -> kgen_rebind_def(gs, svd, t_sym) };
+  res = loop i {
+    initial .c = c0;
+    initial .g = g0;
+    while i < plan.gen_vars.len;
+    gv_sym = gv_syms[i] else #outOfBounds -> SymId(raw: ZERO_INT);
+    c1 = match plan.gen_vars[i] { #outOfBounds -> c, gv -> kbind_scope(c, gv.name, gv_sym) };
+    ds: [DefId] = loop_defs.gen_var_defs[i] else #outOfBounds -> [];
+    g1 = loop j {
+      initial .gg = g;
+      while j < ds.len;
+      gg' = match ds[j] { #outOfBounds -> gg, d -> kgen_rebind_def(gg, d, gv_sym) };
+    }.gg;
+    c' = c1;
+    g' = g1;
+  };
+  (res.c, res.g)
+}
+
+/// Pushes an active named loop context onto [gs] when [loop_name] is present.
+///
+/// Mirrors `push_kactive_loop` in `gen_loop_step_ops.rs`.
+push_kactive_loop(
+  gs: KGenState,
+  loop_name: SymId | #none,
+  cur_t_sym: SymId,
+  frames_sym: SymId,
+  neg_map_syms: [SymId | #none],
+  gen_var_idx: Map(int, int),
+  oob_atom: SymId,
+) -> (KGenState, bool) = match loop_name {
+  #none -> (gs, false),
+  name -> {
+    act = KActiveLoop(
+      loop_name: name,
+      state_sym: cur_t_sym,
+      step_sym: cur_t_sym,
+      frames_sym:,
+      neg_map_syms:,
+      gen_var_idx:,
+      oob_atom:,
+    );
+    (gs with { active_loops = gs.active_loops.push(act) }, true)
+  },
+};
+
+/// Wraps [body] in nested `Term::Let` bindings for [binds] from innermost to outermost.
+///
+/// Mirrors `wrap_klets` in `gen_loop_step_ops.rs`.
+wrap_klets(ctx: KernelLowerer, binds: [(SymId, TermId)], body: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  res = loop k {
+    initial .c = ctx;
+    initial .cur = body;
+    while k < binds.len;
+    idx = binds.len - ONE_INT - k;
+    (s, vt) = binds[idx] else #outOfBounds -> (SymId(raw: ZERO_INT), TermId(raw: ZERO_INT));
+    (c1, nxt) = klet(c, s, vt, cur, span);
+    c' = c1;
+    cur' = nxt;
+  };
+  (res.c, res.cur)
 }

@@ -1,10 +1,10 @@
-//! Kernel-bridge `for`-comprehension generator binder state and variable scoping helpers.
+//! Generator iterator preparation, element binding, and step-body finalizers backing `block_elab.kfor`.
 //!
 //! Mirrors: crates/zed-check/src/elab/block_elab/kfor_ops.rs
 
 import intern.interner.{SymId};
 
-import kernel.value_types.{TermId};
+import kernel.value_types.{TermId, val_unit};
 
 import span.types.{Span};
 
@@ -12,7 +12,31 @@ import syntax.ast.expr.{ForGen};
 
 import syntax.ast.ids.{ExprId};
 
-import check.elab.kernel_bridge_step.{KernelLowerer, kbind_scope, kbinder_or_fresh};
+import check.elab.block_elab.kfor_wrap.{
+  KForSegment,
+  finalize_kfor_outer,
+  fold_kfor_segments,
+  kfor_int,
+  kfor_let,
+  kfor_prim,
+  kfor_triple,
+  kfor_tuple_get,
+  kfor_var,
+  wrap_kfor_cond_terms,
+};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kbind_scope, kbinder_or_fresh, kfresh_sym};
+
+import check.elab.lower_gen_for_ops.{ForIterKind};
+
+/// Increment constant `1` for advancing `for`-loop indices.
+local STEP_INC = 1;
+
+/// Tuple index `0` for key arrays in prepared map iterators and accumulator in step triples.
+local SLOT_ZERO = 0;
+
+/// Tuple index `1` for value arrays in prepared map iterators and stop flag in step triples.
+local SLOT_ONE = 1;
 
 /// Active state for lowering one `for` comprehension into kernel `Term::Fam` / `Term::Gen`.
 ///
@@ -25,6 +49,22 @@ struct KForState {
   iter_terms: [TermId],
   bound_syms: [SymId],
   scope_mark: int,
+  span: Span,
+}
+
+/// Inputs for folding an innermost `for` step body around its `until`/`while`/`where` guards.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_ops.rs::KForInnerFold`.
+struct KForInnerFold {
+  step_sym: SymId,
+  i_sym: SymId,
+  acc_sym: SymId,
+  ended_with_bare_break: bool,
+  next_acc: (SymId, TermId) | #none,
+  until_terms: [(ExprId, TermId)],
+  while_terms: [(ExprId, TermId)],
+  where_term: (ExprId, TermId) | #none,
+  seg_stack: [KForSegment],
   span: Span,
 }
 
@@ -53,4 +93,244 @@ kfor_state_new(
 bind_kfor_name(ctx: KernelLowerer, sym: SymId, span: Span) -> (KernelLowerer, SymId) {
   (c1, synth) = kbinder_or_fresh(ctx, sym, span);
   (kbind_scope(c1, sym, synth), synth)
+}
+
+/// Prepares the normalized `(src_sym, len_sym)` pair and prologue let-bindings for a `for` iterable.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_ops.rs::prepare_kfor_iter_src`.
+prepare_kfor_iter_src(
+  ctx: KernelLowerer,
+  raw_sym: SymId,
+  kind: ForIterKind,
+  span: Span,
+  lets: [(SymId, TermId)],
+) -> (KernelLowerer, SymId, SymId, [(SymId, TermId)]) {
+  (c1, len_sym) = kfresh_sym(ctx);
+  match kind {
+    #intRange -> {
+      (c2, rv) = kfor_var(c1, raw_sym, span);
+      (c3, len_t) = kfor_prim(c2, #count, [rv], span);
+      (c3, raw_sym, len_sym, lets.push((len_sym, len_t)))
+    },
+    #array -> {
+      (c2, rv) = kfor_var(c1, raw_sym, span);
+      (c3, len_t) = kfor_prim(c2, #arrayLen, [rv], span);
+      (c3, raw_sym, len_sym, lets.push((len_sym, len_t)))
+    },
+    #set -> {
+      (c2, src) = kfresh_sym(c1);
+      (c3, rv) = kfor_var(c2, raw_sym, span);
+      (c4, ordered) = kfor_prim(c3, #orderedValues, [rv], span);
+      lets1 = lets.push((src, ordered));
+      (c5, sv) = kfor_var(c4, src, span);
+      (c6, len_t) = kfor_prim(c5, #arrayLen, [sv], span);
+      (c6, src, len_sym, lets1.push((len_sym, len_t)))
+    },
+    #map -> {
+      (c2, ks) = kfresh_sym(c1);
+      (c3, vs) = kfresh_sym(c2);
+      (c4, src) = kfresh_sym(c3);
+      (c5, rv1) = kfor_var(c4, raw_sym, span);
+      (c6, mk) = kfor_prim(c5, #mapKeys, [rv1], span);
+      lets1 = lets.push((ks, mk));
+      (c7, rv2) = kfor_var(c6, raw_sym, span);
+      (c8, mv) = kfor_prim(c7, #mapValues, [rv2], span);
+      lets2 = lets1.push((vs, mv));
+      (c9, ksv) = kfor_var(c8, ks, span);
+      (c10, vsv) = kfor_var(c9, vs, span);
+      (c11, pair) = kalloc(c10, #tuple([ksv, vsv]), span);
+      lets3 = lets2.push((src, pair));
+      (c12, ksv2) = kfor_var(c11, ks, span);
+      (c13, len_t) = kfor_prim(c12, #arrayLen, [ksv2], span);
+      (c13, src, len_sym, lets3.push((len_sym, len_t)))
+    },
+  }
+}
+
+/// Extracts `(key_term, val_term)` and binds generator clause binders into `ctx` and [lets].
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_ops.rs::bind_kfor_elem`.
+bind_kfor_elem(
+  ctx: KernelLowerer,
+  gen_clause: ForGen,
+  kind: ForIterKind,
+  src_sym: SymId,
+  i_sym: SymId,
+  span: Span,
+  lets: [(SymId, TermId)],
+) -> (KernelLowerer, [(SymId, TermId)]) {
+  (c1, key_t, val_t, lets1) = match kind {
+    #intRange -> {
+      (ca, kt) = kfor_var(ctx, i_sym, span);
+      (cb, sv) = kfor_var(ca, src_sym, span);
+      (cc, iv) = kfor_var(cb, i_sym, span);
+      (cd, vt) = kfor_prim(cc, #rangeGet, [sv, iv], span);
+      (cd, kt, vt, lets)
+    },
+    #array -> {
+      (ca, kt) = kfor_var(ctx, i_sym, span);
+      (cb, sv) = kfor_var(ca, src_sym, span);
+      (cc, iv) = kfor_var(cb, i_sym, span);
+      (cd, vt) = kfor_prim(cc, #tupleGet, [sv, iv], span);
+      (cd, kt, vt, lets)
+    },
+    #set -> {
+      (ca, sv) = kfor_var(ctx, src_sym, span);
+      (cb, iv) = kfor_var(ca, i_sym, span);
+      (cc, elem) = kfor_prim(cb, #tupleGet, [sv, iv], span);
+      (cd, tmp) = kfresh_sym(cc);
+      (ce, t1) = kfor_var(cd, tmp, span);
+      (cf, t2) = kfor_var(ce, tmp, span);
+      (cf, t1, t2, lets.push((tmp, elem)))
+    },
+    #map -> {
+      (ca, sv1) = kfor_var(ctx, src_sym, span);
+      (cb, ks) = kfor_tuple_get(ca, sv1, SLOT_ZERO, span);
+      (cc, sv2) = kfor_var(cb, src_sym, span);
+      (cd, vs) = kfor_tuple_get(cc, sv2, SLOT_ONE, span);
+      (ce, iv1) = kfor_var(cd, i_sym, span);
+      (cf, kt) = kfor_prim(ce, #tupleGet, [ks, iv1], span);
+      (cg, iv2) = kfor_var(cf, i_sym, span);
+      (ch, vt) = kfor_prim(cg, #tupleGet, [vs, iv2], span);
+      (ch, kt, vt, lets)
+    },
+  };
+  if gen_clause.binders.len >= 2 {
+    (c2, lets2) = match gen_clause.binders[0] {
+      #name(sym) -> {
+        (cn, s) = bind_kfor_name(c1, sym, gen_clause.span);
+        (cn, lets1.push((s, key_t)))
+      },
+      _ -> (c1, lets1),
+    };
+    match gen_clause.binders[1] {
+      #name(sym) -> {
+        (cn, s) = bind_kfor_name(c2, sym, gen_clause.span);
+        (cn, lets2.push((s, val_t)))
+      },
+      _ -> (c2, lets2),
+    }
+  } else if gen_clause.binders.len == 1 {
+    match gen_clause.binders[0] {
+      #name(sym) -> {
+        (cn, s) = bind_kfor_name(c1, sym, gen_clause.span);
+        (cn, lets1.push((s, val_t)))
+      },
+      _ -> (c1, lets1),
+    }
+  } else { (c1, lets1) }
+}
+
+/// Builds the nested-generator step body after the child generator finishes.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_ops.rs::build_kfor_nested_step_body`.
+build_kfor_nested_step_body(
+  ctx: KernelLowerer,
+  nested: TermId,
+  step_sym: SymId,
+  i_sym: SymId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, iv2) = kfor_var(ctx, i_sym, span);
+  (c2, one) = kfor_int(c1, STEP_INC, span);
+  (c3, next_i) = kfor_prim(c2, #add, [iv2, one], span);
+  (c4, res_sym) = kfresh_sym(c3);
+  (c5, rv0) = kfor_var(c4, res_sym, span);
+  (c6, next_acc) = kfor_tuple_get(c5, rv0, SLOT_ZERO, span);
+  (c7, rv1) = kfor_var(c6, res_sym, span);
+  (c8, stopped) = kfor_tuple_get(c7, rv1, SLOT_ONE, span);
+  (c9, callee) = kfor_var(c8, step_sym, span);
+  (c10, cont_call) = kalloc(c9, #app(callee, [next_i, next_acc]), span);
+  (c11, rv_ret) = kfor_var(c10, res_sym, span);
+  (c12, br) = kalloc(c11, #ifExpr(stopped, rv_ret, cont_call), span);
+  kfor_let(c12, res_sym, nested, br, span)
+}
+
+/// Builds the tail continuation of an innermost `for` step (handling bare `break` and `until`).
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_ops.rs::build_kfor_inner_tail`.
+local build_kfor_inner_tail(
+  ctx: KernelLowerer,
+  step_sym: SymId,
+  next_i: TermId,
+  stop_tup: TermId,
+  ended_with_bare_break: bool,
+  next_acc: (SymId, TermId) | #none,
+  until_terms: [(ExprId, TermId)],
+  span: Span,
+) -> (KernelLowerer, TermId) = if ended_with_bare_break { (ctx, stop_tup) } else {
+  match next_acc {
+    #none -> (ctx, stop_tup),
+    (next_acc_sym, next_acc_term) -> {
+      (c1, callee) = kfor_var(ctx, step_sym, span);
+      (c2, nav1) = kfor_var(c1, next_acc_sym, span);
+      (c3, cont_call) = kalloc(c2, #app(callee, [next_i, nav1]), span);
+      (c4, nav2) = kfor_var(c3, next_acc_sym, span);
+      (va1, uv) = val_unit(c4.va);
+      (c5, unit2) = kalloc(c4 with { va = va1 }, #lit(uv), span);
+      (c6, done_until) = kfor_triple(c5, nav2, true, unit2, span);
+      (c7, after_until) = wrap_kfor_cond_terms(
+        c6,
+        until_terms,
+        true,
+        next_acc_sym,
+        cont_call,
+        done_until,
+        span,
+      );
+      kfor_let(c7, next_acc_sym, next_acc_term, after_until, span)
+    },
+  }
+};
+
+/// Folds the innermost step body segments and guard chains into a single step body term and packages the
+/// outer Z-combinator wrapper.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/kfor_ops.rs::finish_kfor_inner_step`.
+finish_kfor_inner_step(
+  ctx: KernelLowerer,
+  fold: KForInnerFold,
+  outer_syms: (SymId, TermId, SymId, SymId, SymId, SymId),
+  outer_flags: (SymId | #none, bool, bool),
+  iter_lets: [(SymId, TermId)],
+  elem_lets: [(SymId, TermId)],
+) -> (KernelLowerer, TermId) {
+  span = fold.span;
+  (c1, iv2) = kfor_var(ctx, fold.i_sym, span);
+  (c2, one) = kfor_int(c1, STEP_INC, span);
+  (c3, next_i) = kfor_prim(c2, #add, [iv2, one], span);
+  (c4, av) = kfor_var(c3, fold.acc_sym, span);
+  (va1, uv) = val_unit(c4.va);
+  (c5, unit_v) = kalloc(c4 with { va = va1 }, #lit(uv), span);
+  (c6, stop_tup) = kfor_triple(c5, av, true, unit_v, span);
+  (c7, tail_term) = build_kfor_inner_tail(
+    c6,
+    fold.step_sym,
+    next_i,
+    stop_tup,
+    fold.ended_with_bare_break,
+    fold.next_acc,
+    fold.until_terms,
+    span,
+  );
+  (c8, after_body) = fold_kfor_segments(c7, fold.seg_stack, fold.acc_sym, stop_tup, tail_term, span);
+  (c9, with_whiles) = wrap_kfor_cond_terms(
+    c8,
+    fold.while_terms,
+    false,
+    fold.acc_sym,
+    after_body,
+    stop_tup,
+    span,
+  );
+  (c10, body_term) = match fold.where_term {
+    #none -> (c9, with_whiles),
+    wt -> {
+      (ca, callee) = kfor_var(c9, fold.step_sym, span);
+      (cb, av_skip) = kfor_var(ca, fold.acc_sym, span);
+      (cc, skip_call) = kalloc(cb, #app(callee, [next_i, av_skip]), span);
+      wrap_kfor_cond_terms(cc, [wt], false, fold.acc_sym, with_whiles, skip_call, span)
+    },
+  };
+  finalize_kfor_outer(c10, outer_syms, outer_flags, iter_lets, elem_lets, body_term, span)
 }

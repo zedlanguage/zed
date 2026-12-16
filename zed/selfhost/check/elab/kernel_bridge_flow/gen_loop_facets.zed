@@ -1,20 +1,58 @@
-//! Kernel-bridge facet projection helpers (`loop::len`, `loop::frames`, `with bound(n)`) for generation loops
+//! Kernel-bridge facet projection helpers (`loop::len`, `loop::frames`, `with bound(k)`), `#outOfBounds`
+//! contiguous-interval `MapGet` lowering, callee-loop detection, and callee-first function ordering
 //! (`design/03-04 §4.4`).
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_facets.rs
 
-import intern.interner.{StringInterner, SymId, interner_resolve};
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve};
 
-import kernel.value_types.{TermId, val_int};
+import kernel.term.{MatchArm, pat_alloc};
 
-import num.int.{int_from_zed};
+import kernel.value_types.{TermId, val_atom};
+
+import resolve.model.{DefId};
 
 import span.types.{Span};
 
-import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+import syntax.ast.{arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import check.elab.kernel_bridge_flow.gen_loop.{
+  KActiveLoop,
+  KGenFrame,
+  KGenState,
+  kint,
+  klet,
+  kprim,
+  ktuple_get,
+  kvar,
+};
+
+import check.elab.kernel_bridge_rec.{wrap_z_combinator};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+
+import check.elab.lower_gen_break.{unwrap_tail_loop_expr};
+
+/// Integer zero constant for trim loop start and bound threshold.
+local ZERO_INT = 0;
+
+/// Integer one constant for trim loop increment.
+local ONE_INT = 1;
+
+/// Arity of the Z-combinator `with bound(k)` trim function `(i, cur_map)`.
+local TRIM_ARITY = 2;
 
 /// Classification of a generation-loop facet read (`loop::len`, `loop::frames`).
 type LoopFacetKind = #lenFacet | #framesFacet | #otherFacet;
+
+/// Result of resolving a call expression whose callee returns a tail generation loop.
+struct CalleeLoopMatch { callee_def: DefId, receiver: ExprId | #none, args: [CallArg], loop_eid: ExprId }
 
 /// Classifies facet symbol [facet] on a loop binding receiver.
 ///
@@ -24,12 +62,400 @@ classify_kloop_facet(interner: StringInterner, facet: SymId) -> LoopFacetKind {
   if nm == "len" then #lenFacet else if nm == "frames" then #framesFacet else #otherFacet
 }
 
-/// Projects the `::len` slot (slot `0`) or `::frames` map slot (`slot_idx`) from a kernel loop state tuple.
+/// Projects the `::len` slot (slot `1`) or `::frames` map slot (`2`) from a kernel loop state tuple.
 emit_kloop_facet_proj(ctx: KernelLowerer, loop_tup_t: TermId, slot_idx: int, span: Span) -> (
   KernelLowerer,
   TermId,
+) = ktuple_get(ctx, loop_tup_t, slot_idx, span);
+
+/// Detects whether call expression [call_eid] targets a known function whose body evaluates to a tail loop.
+///
+/// Mirrors `find_kcallee_loop` in `gen_loop_facets.rs`.
+find_kcallee_loop(ctx: KernelLowerer, call_eid: ExprId) -> CalleeLoopMatch | #none = match arena_expr(
+  ctx.ast,
+  call_eid,
 ) {
-  (va1, iv) = val_int(ctx.va, int_from_zed(slot_idx));
-  (c1, it) = kalloc(ctx with { va = va1 }, #lit(iv), span);
-  kalloc(c1, #prim(#tupleGet, [loop_tup_t, it]), span)
+  #call(ec) -> find_kcallee_loop_with_args(ctx, call_eid, #none, ec.args),
+  #methodCall(em) -> find_kcallee_loop_with_args(ctx, call_eid, em.receiver, em.args),
+  _ -> #none,
+};
+
+/// Resolves callee function info and tail-loop body for a call or method call.
+local find_kcallee_loop_with_args(
+  ctx: KernelLowerer,
+  call_eid: ExprId,
+  recv: ExprId | #none,
+  args: [CallArg],
+) -> CalleeLoopMatch | #none = match ctx.typed.selected_calls.get(call_eid) {
+  #notFound -> #none,
+  callee_def -> match ctx.func_infos.get(callee_def.raw) {
+    #notFound -> #none,
+    info -> match unwrap_fn_body_loop(ctx, info.body) {
+      #none -> #none,
+      loop_eid -> CalleeLoopMatch(callee_def:, receiver: recv, args:, loop_eid:),
+    },
+  },
+};
+
+/// Unwraps a function body to its tail `Expr::Loop`, including `{ b = loop { ... }; b }`.
+///
+/// Mirrors `unwrap_fn_body_loop` in `gen_loop_facets.rs`.
+unwrap_fn_body_loop(ctx: KernelLowerer, body: ExprId) -> ExprId | #none = match unwrap_tail_loop_expr(
+  ctx.ast,
+  body,
+) {
+  #none -> match arena_expr(ctx.ast, body) {
+    #block(eb) -> match eb.tail {
+      #none -> #none,
+      tid -> match arena_expr(ctx.ast, tid) {
+        #name(tname) -> loop i {
+          initial .found: ExprId | #none = #none;
+          while i < eb.stmts.len;
+          sid = eb.stmts[eb.stmts.len - ONE_INT - i] else #outOfBounds -> -1;
+          found' = match found {
+            #none -> match arena_stmt(ctx.ast, sid) {
+              #bind(sb) -> if sb.targets.len == ONE_INT {
+                match sb.targets[ZERO_INT] {
+                  #name(bname) -> if bname.raw == tname.raw {
+                    unwrap_tail_loop_expr(ctx.ast, sb.value)
+                  } else { #none },
+                  _ -> #none,
+                }
+              } else { #none },
+              _ -> #none,
+            },
+            f -> f,
+          };
+        }.found,
+        _ -> #none,
+      },
+    },
+    _ -> #none,
+  },
+  le -> le,
+};
+
+/// Orders `ctx.func_order` so callees precede callers using iterative post-order DFS.
+///
+/// Mirrors `order_gen_callees_first` in `gen_loop_facets.rs`.
+order_gen_callees_first(ctx: KernelLowerer) -> KernelLowerer {
+  if ctx.func_order.len <= ONE_INT {
+    return ctx;
+  };
+  known = loop i {
+    initial .s: Set(int) = Set();
+    while i < ctx.func_order.len;
+    d = ctx.func_order[i] else #outOfBounds -> DefId(raw: 0);
+    s' = s.insert(d.raw);
+  }.s;
+  deps = build_func_dep_map(ctx, known);
+  ordered = dfs_order_all_funcs(ctx.func_order, deps);
+  ctx with { func_order = ordered }
+}
+
+/// Builds a map from each function `DefId.raw` to its direct callee `DefId` list.
+local build_func_dep_map(ctx: KernelLowerer, known: Set(int)) -> Map(int, [DefId]) = loop i {
+  initial .m: Map(int, [DefId]) = Map();
+  while i < ctx.func_order.len;
+  fdef = ctx.func_order[i] else #outOfBounds -> DefId(raw: 0);
+  fdeps = match ctx.func_infos.get(fdef.raw) {
+    #notFound -> [],
+    info -> collect_direct_callees(ctx, fdef, info.body, known),
+  };
+  m' = m.set(fdef.raw, fdeps);
+}.m;
+
+/// Collects direct callees of [fdef] referenced in [body] that belong to [known].
+local collect_direct_callees(ctx: KernelLowerer, fdef: DefId, body: ExprId, known: Set(int)) -> [DefId] {
+  res = loop {
+    initial .stack: [ExprId] = [body];
+    initial .seen_e: Set(ExprId) = Set();
+    initial .seen_d: Set(int) = Set();
+    initial .out: [DefId] = [];
+    while stack.len > ZERO_INT;
+    (st1, eid) = match stack.pop() { #empty -> (stack, -1), (rest, top) -> (rest, top) };
+    if eid < ZERO_INT || seen_e.contains(eid) {
+      stack' = st1;
+    } else {
+      seen_e' = seen_e.insert(eid);
+      (sd1, out1) = maybe_push_callee(ctx, fdef, eid, known, seen_d, out);
+      seen_d' = sd1;
+      out' = out1;
+      stack' = push_expr_children_simple(ctx, eid, st1);
+    };
+  };
+  res.out
+}
+
+/// Adds selected/resolved callee at [eid] into [out] if it is in [known] and distinct from [fdef].
+local maybe_push_callee(
+  ctx: KernelLowerer,
+  fdef: DefId,
+  eid: ExprId,
+  known: Set(int),
+  seen_d: Set(int),
+  out: [DefId],
+) -> (Set(int), [DefId]) {
+  (s1, o1) = match ctx.typed.selected_calls.get(eid) {
+    #notFound -> (seen_d, out),
+    cd -> if cd.raw != fdef.raw && known.contains(cd.raw) && !seen_d.contains(cd.raw) {
+      (seen_d.insert(cd.raw), out.push(cd))
+    } else { (seen_d, out) },
+  };
+  match ctx.resolved.tables.expr_res.get(eid) {
+    #notFound -> (s1, o1),
+    #resSingle(cd) -> if cd.raw != fdef.raw && known.contains(cd.raw) && !s1.contains(cd.raw) {
+      (s1.insert(cd.raw), o1.push(cd))
+    } else { (s1, o1) },
+    _ -> (s1, o1),
+  }
+}
+
+/// Pushes immediate child expression IDs of [eid] onto [stack].
+local push_expr_children_simple(
+  ctx: KernelLowerer,
+  eid: ExprId,
+  stack: [ExprId],
+) -> [ExprId] = match arena_expr(ctx.ast, eid) {
+  #call(ec) -> push_call_args_exprs(ec.args, stack.push(ec.callee)),
+  #methodCall(em) -> push_call_args_exprs(em.args, stack.push(em.receiver)),
+  #block(eb) -> {
+    s1 = match eb.tail { #none -> stack, t -> stack.push(t) };
+    loop i {
+      initial .s = s1;
+      while i < eb.stmts.len;
+      sid = eb.stmts[i] else #outOfBounds -> -1;
+      s' = match arena_stmt(ctx.ast, sid) {
+        #bind(sb) -> s.push(sb.value),
+        #expr(e) -> s.push(e),
+        #while(e) -> s.push(e),
+        #until(e) -> s.push(e),
+        _ -> s,
+      };
+    }.s
+  },
+  #if(ei) -> {
+    s1 = stack.push(ei.cond).push(ei.then_branch);
+    match ei.else_branch { #none -> s1, e -> s1.push(e) }
+  },
+  #binary(eb) -> stack.push(eb.lhs).push(eb.rhs),
+  #unary(eu) -> stack.push(eu.operand),
+  #loop(el) -> stack.push(el.body),
+  _ -> stack,
+};
+
+/// Pushes value expressions of [args] onto [stack].
+local push_call_args_exprs(args: [CallArg], stack: [ExprId]) -> [ExprId] = loop i {
+  initial .s = stack;
+  while i < args.len;
+  s' = match args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, e -> s.push(e) } };
+}.s;
+
+/// Performs iterative post-order DFS over [roots] using [deps].
+local dfs_order_all_funcs(roots: [DefId], deps: Map(int, [DefId])) -> [DefId] {
+  res = loop ri {
+    initial .visited: Set(int) = Set();
+    initial .out: [DefId] = [];
+    while ri < roots.len;
+    root = roots[ri] else #outOfBounds -> DefId(raw: 0);
+    if !visited.contains(root.raw) {
+      walk = loop {
+        initial .st: [(DefId, bool)] = [(root, false)];
+        initial .vis = visited;
+        initial .acc = out;
+        while st.len > ZERO_INT;
+        (st1, item) = match st.pop() { #empty -> (st, (DefId(raw: 0), true)), (rest, top) -> (rest, top) };
+        (cur, post) = item;
+        if post {
+          st' = st1;
+          acc' = acc.push(cur);
+        } else if vis.contains(cur.raw) {
+          st' = st1;
+        } else {
+          vis' = vis.insert(cur.raw);
+          cs: [DefId] = deps.get(cur.raw) else #notFound -> [];
+          st2 = st1.push((cur, true));
+          st' = loop ci {
+            initial .s = st2;
+            while ci < cs.len;
+            c = cs[cs.len - ONE_INT - ci] else #outOfBounds -> DefId(raw: 0);
+            s' = if vis'.contains(c.raw) then s else s.push((c, false));
+          }.s;
+        };
+      };
+      visited' = walk.vis;
+      out' = walk.acc;
+    };
+  };
+  res.out
+}
+
+/// Checks whether [idx_eid] is an active self-lookback `loop_name::frames[index]`.
+///
+/// Mirrors `match_active_self_frames` in `gen_loop_facets.rs`.
+match_active_self_frames(ctx: KernelLowerer, gs: KGenState, idx_eid: ExprId) -> (SymId, ExprId)
+  | #none = match interner_get(ctx.interner, "frames") {
+  #none -> #none,
+  frames_sym -> match arena_expr(ctx.ast, idx_eid) {
+    #index(ei) -> match arena_expr(ctx.ast, ei.receiver) {
+      #readFacet(rf) -> if rf.facet.raw == frames_sym.raw {
+        match arena_expr(ctx.ast, rf.receiver) {
+          #name(sym) -> {
+            active = loop i {
+              initial .found = false;
+              while i < gs.active_loops.len;
+              found' = match gs.active_loops[i] {
+                #outOfBounds -> found,
+                a -> found || a.loop_name.raw == sym.raw,
+              };
+            }.found;
+            if active then (sym, ei.index) else #none
+          },
+          _ -> #none,
+        }
+      } else { #none },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+};
+
+/// Checks whether [ty] in [arena] contains atom [target] directly or in a union.
+///
+/// Mirrors `type_has_atom` in `gen_loop_facets.rs`.
+type_has_atom(arena: TypeArena, ty: TypeId, target: SymId) -> bool {
+  loop {
+    initial .stack: [TypeId] = [ty];
+    initial .found = false;
+    while !found && stack.len > ZERO_INT;
+    (st1, cur) = match stack.pop() { #empty -> (stack, TypeId(raw: 0)), (rest, top) -> (rest, top) };
+    (f1, st2) = match arena_get(arena, cur) {
+      #atom(s) -> (s == target.raw, st1),
+      #union(xs) -> (
+        false,
+        loop i {
+          initial .s = st1;
+          while i < xs.len;
+          x = xs[i] else #outOfBounds -> TypeId(raw: 0);
+          s' = s.push(x);
+        }.s,
+      ),
+      _ -> (false, st1),
+    };
+    found' = f1;
+    stack' = st2;
+  }.found
+}
+
+/// Returns true when index expression [eid] is a contiguous-interval `MapGet` returning `#outOfBounds`.
+///
+/// Mirrors `is_koob_map_get` in `gen_loop_facets.rs`.
+is_koob_map_get(ctx: KernelLowerer, eid: ExprId, receiver: ExprId) -> bool {
+  is_mget = match ctx.typed.coll_ops.get(eid) { #notFound -> false, op -> op == #mapGet };
+  if !is_mget { false } else {
+    match interner_get(ctx.interner, "outOfBounds") {
+      #none -> false,
+      oob_sym -> match ctx.typed.expr_types.get(eid) {
+        #notFound -> false,
+        out_ty -> {
+          nf_sym = interner_get(ctx.interner, "notFound");
+          recv_has_oob = match ctx.typed.expr_types.get(receiver) {
+            #notFound -> false,
+            rt -> type_has_atom(ctx.typed.arena, rt, oob_sym),
+          };
+          no_nf = match nf_sym { #none -> true, nf -> !type_has_atom(ctx.typed.arena, out_ty, nf) };
+          type_has_atom(ctx.typed.arena, out_ty, oob_sym) && !recv_has_oob && no_nf
+        },
+      },
+    }
+  }
+}
+
+/// Emits a `with bound(k)` trimming wrapper over [base_map] keeping at most [k_val] newest entries.
+///
+/// Mirrors `emit_kbound_frames_map` in `gen_loop_facets.rs`.
+emit_kbound_frames_map(ctx: KernelLowerer, base_map: TermId, k_val: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, m_s) = kfresh_sym(ctx);
+  (c2, k_s) = kfresh_sym(c1);
+  (c3, ks_s) = kfresh_sym(c2);
+  (c4, trim_s) = kfresh_sym(c3);
+  (c5, drop_s) = kfresh_sym(c4);
+  (c6, fixed_trim) = build_kbound_trim_fn(c5, trim_s, ks_s, drop_s, span);
+  (c7, trim_c) = kvar(c6, trim_s, span);
+  (c8, z0) = kint(c7, ZERO_INT, span);
+  (c9, m_v) = kvar(c8, m_s, span);
+  (c10, start_trim) = kalloc(c9, #app(trim_c, [z0, m_v]), span);
+  (c11, with_trim) = klet(c10, trim_s, fixed_trim, start_trim, span);
+  (c12, ks_v) = kvar(c11, ks_s, span);
+  (c13, klen) = kprim(c12, #arrayLen, [ks_v], span);
+  (c14, kv1) = kvar(c13, k_s, span);
+  (c15, drop_cnt) = kprim(c14, #sub, [klen, kv1], span);
+  (c16, with_drop) = klet(c15, drop_s, drop_cnt, with_trim, span);
+  (c17, kv2) = kvar(c16, k_s, span);
+  (c18, z1) = kint(c17, ZERO_INT, span);
+  (c19, le_zero) = kprim(c18, #le, [kv2, z1], span);
+  (c20, empty_m) = kprim(c19, #mapMake, [], span);
+  (c21, check_pos) = kalloc(c20, #ifExpr(le_zero, empty_m, with_drop), span);
+  (c22, m_v2) = kvar(c21, m_s, span);
+  (c23, ks_val) = kprim(c22, #mapKeys, [m_v2], span);
+  (c24, b2) = klet(c23, ks_s, ks_val, check_pos, span);
+  (c25, b1) = klet(c24, k_s, k_val, b2, span);
+  klet(c25, m_s, base_map, b1, span)
+}
+
+/// Builds the Z-combinator recursive trimming function removing the oldest [drop_s] keys from [ks_s].
+///
+/// Mirrors `build_kbound_trim_fn` in `gen_loop_facets.rs`.
+local build_kbound_trim_fn(ctx: KernelLowerer, trim_s: SymId, ks_s: SymId, drop_s: SymId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, i_s) = kfresh_sym(ctx);
+  (c2, cur_s) = kfresh_sym(c1);
+  (c3, iv0) = kvar(c2, i_s, span);
+  (c4, dv) = kvar(c3, drop_s, span);
+  (c5, done_cond) = kprim(c4, #ge, [iv0, dv], span);
+  (c6, ksv) = kvar(c5, ks_s, span);
+  (c7, iv1) = kvar(c6, i_s, span);
+  (c8, key_i) = kprim(c7, #tupleGet, [ksv, iv1], span);
+  (c9, curv0) = kvar(c8, cur_s, span);
+  (c10, m_rem) = kprim(c9, #mapRemove, [curv0, key_i], span);
+  (c11, iv2) = kvar(c10, i_s, span);
+  (c12, one_t) = kint(c11, ONE_INT, span);
+  (c13, i_next) = kprim(c12, #add, [iv2, one_t], span);
+  (c14, trim_v) = kvar(c13, trim_s, span);
+  (c15, rec_call) = kalloc(c14, #app(trim_v, [i_next, m_rem]), span);
+  (c16, curv1) = kvar(c15, cur_s, span);
+  (c17, trim_body) = kalloc(c16, #ifExpr(done_cond, curv1, rec_call), span);
+  (c18, trim_lam) = kalloc(c17, #lambda([i_s, cur_s], trim_body), span);
+  wrap_z_combinator(c18, trim_s, TRIM_ARITY, trim_lam, span)
+}
+
+/// Emits a contiguous-interval `#outOfBounds` guarded `MapGet` over [map_v] at [idx_v].
+///
+/// Mirrors `emit_koob_map_get` in `gen_loop_facets.rs`.
+emit_koob_map_get(ctx: KernelLowerer, map_v: TermId, idx_v: TermId, span: Span) -> (KernelLowerer, TermId) {
+  (c1, m_s) = kfresh_sym(ctx);
+  (c2, i_s) = kfresh_sym(c1);
+  oob_sym = match interner_get(c2.interner, "outOfBounds") { #none -> SymId(raw: 0), s -> s };
+  (va1, oob_v) = val_atom(c2.va, oob_sym);
+  (c3, oob) = kalloc(c2 with { va = va1 }, #lit(oob_v), span);
+  (c4, iv0) = kvar(c3, i_s, span);
+  (c5, mv0) = kvar(c4, m_s, span);
+  (c6, has) = kprim(c5, #containsKey, [iv0, mv0], span);
+  (c7, mv1) = kvar(c6, m_s, span);
+  (c8, iv1) = kvar(c7, i_s, span);
+  (c9, get) = kprim(c8, #mapGet, [mv1, iv1], span);
+  (c10, br) = kalloc(c9, #ifExpr(has, get, oob), span);
+  (c11, m_err) = kvar(c10, m_s, span);
+  (c12, m_sc) = kvar(c11, m_s, span);
+  (ar1, pa) = pat_alloc(c12.arena, #anyAtom(#none));
+  (ar2, pw) = pat_alloc(ar1, #wildcard);
+  arms: [MatchArm] = [MatchArm(pattern: pa, body: m_err), MatchArm(pattern: pw, body: br)];
+  (c15, guarded) = kalloc(c12 with { arena = ar2 }, #matchExpr(m_sc, arms), span);
+  (c16, b1) = klet(c15, i_s, idx_v, guarded, span);
+  klet(c16, m_s, map_v, b1, span)
 }

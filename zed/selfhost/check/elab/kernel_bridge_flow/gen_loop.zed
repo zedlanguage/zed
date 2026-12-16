@@ -1,48 +1,276 @@
 //! Core kernel generation-loop builders (`kint`, `kvar`, `klet`, `kprim`, `ktuple_get`, `KGenFrame`,
-//! `KGenState`) shared across `kernel_bridge_flow`.
+//! `KGenState`, facet-key scope bindings, and faceted loop RHS helpers) shared across `kernel_bridge_flow`.
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop.rs
 
-import intern.interner.{SymId};
+import intern.interner.{SymId, interner_resolve};
 
 import kernel.term_prim.{Prim};
 
-import kernel.value_types.{TermId, val_int};
+import kernel.value_types.{TermId, val_int, val_unit};
 
 import num.int.{int_from_zed};
 
+import resolve.model.{DefId};
+
 import span.types.{Span};
+
+import syntax.ast.{arena_decl, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.{ArgSource, KernelPreambleEntry};
 
 import check.elab.block_elab.kfor_ops.{KForState};
 
-import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+import check.elab.kernel_bridge_step.{
+  KBlockItem,
+  KStep,
+  KTopBind,
+  KernelLowerer,
+  def_sym,
+  kalloc,
+  kbind_scope,
+  kfresh_sym,
+};
+
+import check.elab.lower_gen_break.{unwrap_tail_loop_expr};
+
+/// Bitmask prefix tagging synthetic `::len` facet scope keys.
+local FACET_LEN_KEY_PREFIX = 2684354560;
+
+/// Bitmask prefix tagging synthetic `::frames` facet scope keys.
+local FACET_FRAMES_KEY_PREFIX = 2952790016;
+
+/// Mask retaining the lower 29 bits of a surface symbol raw ID.
+local FACET_SYM_MOD = 536870912;
+
+/// Tuple slot index for the loop result record in a faceted loop 3-tuple.
+local FACET_SLOT_REC = 0;
+
+/// Tuple slot index for `::len` in a faceted loop 3-tuple.
+local FACET_SLOT_LEN = 1;
+
+/// Tuple slot index for `::frames` in a faceted loop 3-tuple.
+local FACET_SLOT_FRAMES = 2;
+
+/// Zero integer constant used for empty loop fallback counts.
+local ZERO_INT = 0;
 
 /// Active named kernel generation loop context (`walk = loop t { ... }`).
 ///
-/// Mirrors `KActiveLoop`.
-struct KActiveLoop { loop_name: SymId, state_sym: SymId, step_sym: SymId }
+/// Mirrors `KActiveLoop` in `gen_loop.rs`.
+struct KActiveLoop {
+  loop_name: SymId,
+  state_sym: SymId,
+  step_sym: SymId,
+  frames_sym: SymId,
+  neg_map_syms: [SymId | #none],
+  gen_var_idx: Map(int, int),
+  oob_atom: SymId,
+}
 
 /// Suspended kernel generation/comprehension frame kind.
 ///
-/// Mirrors `KGenFrameKind`.
-type KGenFrameKind = #forFrame(KForState) | #loopFrame(KActiveLoop);
+/// Mirrors `KGenFrameKind` in `gen_loop.rs`.
+type KGenFrameKind = #forFrame(KForState)
+  | #loopFrame(KActiveLoop)
+  | #recFoldOrMap(ExprId, int, Span)
+  | #withBound(Span)
+  | #oobMapIndex(Span)
+  | #selfLookbackField(SymId, int, SymId, Span)
+  | #selfLookbackFrame(SymId, Span);
 
 /// Suspended kernel generation frame pushed on `KGenState`.
 ///
-/// Mirrors `KGenFrame`.
-struct KGenFrame { kind: KGenFrameKind }
+/// Mirrors `KGenFrame` in `gen_loop.rs`.
+struct KGenFrame { resume_at: int, kind: KGenFrameKind }
 
-/// Per-lowerer kernel generation stack state.
+/// Per-lowerer kernel generation stack and faceted-binding state.
 ///
-/// Mirrors `KGenState`.
-struct KGenState { frames: [KGenFrame], active_loops: [KActiveLoop] }
+/// Mirrors `KGenState` in `gen_loop.rs`.
+struct KGenState {
+  frames: [KGenFrame],
+  active_loops: [KActiveLoop],
+  faceted_rhs: Map(ExprId, SymId),
+  def_rebinds: Map(int, SymId),
+  rebind_undo: [(int, SymId | #none)],
+  saved_block_vars: [(ExprId, SymId)],
+}
 
 /// Creates an empty [KGenState].
-kgen_state_new() -> KGenState = KGenState(frames: [], active_loops: []);
+kgen_state_new() -> KGenState = KGenState(
+  frames: [],
+  active_loops: [],
+  faceted_rhs: Map(),
+  def_rebinds: Map(),
+  rebind_undo: [],
+  saved_block_vars: [],
+);
+
+/// Records a temporary `DefId -> SymId` rebinding in [gs] with an undo log entry.
+///
+/// Mirrors `KGenState::rebind_def`.
+kgen_rebind_def(gs: KGenState, def_id: DefId, sym: SymId) -> KGenState {
+  prev = gs.def_rebinds.get(def_id.raw) else #notFound -> #none;
+  gs with {
+    def_rebinds = gs.def_rebinds.set(def_id.raw, sym),
+    rebind_undo = gs.rebind_undo.push((def_id.raw, prev)),
+  }
+}
+
+/// Rolls back `DefId` rebindings in [gs] to undo watermark [mark].
+///
+/// Mirrors `KGenState::rollback_rebinds`.
+kgen_rollback_rebinds(gs: KGenState, mark: int) -> KGenState {
+  st = loop {
+    initial .m = gs.def_rebinds;
+    initial .u = gs.rebind_undo;
+    while u.len > mark;
+    (u1, entry) = match u.pop() { #empty -> (u, (-1, #none)), (rest, item) -> (rest, item) };
+    (did, prev) = entry;
+    m' = if did < ZERO_INT then m else match prev { #none -> m.remove(did), old -> m.set(did, old) };
+    u' = u1;
+  };
+  gs with { def_rebinds = st.m, rebind_undo = st.u }
+}
+
+/// Synthesizes the scope key for a loop binding's `::len` facet.
+///
+/// Mirrors `facet_len_key` in `gen_loop.rs`.
+facet_len_key(sym: SymId) -> SymId = SymId(raw: FACET_LEN_KEY_PREFIX + sym.raw mod FACET_SYM_MOD);
+
+/// Synthesizes the scope key for a loop binding's `::frames` facet.
+///
+/// Mirrors `facet_frames_key` in `gen_loop.rs`.
+facet_frames_key(sym: SymId) -> SymId = SymId(raw: FACET_FRAMES_KEY_PREFIX + sym.raw mod FACET_SYM_MOD);
+
+/// Binds synthetic `::len` and `::frames` facet symbols for loop binding [sym] in [ctx].
+///
+/// Mirrors `bind_kfacet_scope` in `gen_loop.rs`.
+bind_kfacet_scope(ctx: KernelLowerer, sym: SymId, len_sym: SymId, frames_sym: SymId) -> KernelLowerer {
+  c1 = kbind_scope(ctx, facet_len_key(sym), len_sym);
+  kbind_scope(c1, facet_frames_key(sym), frames_sym)
+}
+
+/// Returns true when [value] unwraps directly to a tail `Expr::Loop` eligible for faceted binding.
+///
+/// Mirrors `is_faceted_bind_rhs` (direct loop branch) in `gen_loop.rs`.
+is_direct_faceted_loop_rhs(ctx: KernelLowerer, value: ExprId) -> bool = match unwrap_tail_loop_expr(
+  ctx.ast,
+  value,
+) {
+  #none -> false,
+  _ -> true,
+};
+
+/// Emits top-level faceted binding preamble entries `(tup, rec, len, frames)` for a lowered 3-tuple [tup_t].
+///
+/// Mirrors `try_emit_top_faceted_bind` in `gen_loop.rs`.
+emit_top_faceted_bind_tuple(ctx: KernelLowerer, b: KTopBind, tup_t: TermId) -> (KernelLowerer, bool) {
+  if b.targets.len != 1 {
+    return (ctx, false);
+  };
+  match b.targets[0] {
+    #name(sym) -> match ctx.resolved.tables.decl_defs.get(b.decl_id) {
+      #notFound -> (ctx, true),
+      d -> {
+        (c1, tup_s) = kfresh_sym(ctx);
+        s = def_sym(d);
+        (c2, ls) = kfresh_sym(c1);
+        (c3, fs) = kfresh_sym(c2);
+        (c4, tv0) = kvar(c3, tup_s, b.span);
+        (c5, rec_t) = ktuple_get(c4, tv0, FACET_SLOT_REC, b.span);
+        (c6, tv1) = kvar(c5, tup_s, b.span);
+        (c7, len_t) = ktuple_get(c6, tv1, FACET_SLOT_LEN, b.span);
+        (c8, tv2) = kvar(c7, tup_s, b.span);
+        (c9, fr_t) = ktuple_get(c8, tv2, FACET_SLOT_FRAMES, b.span);
+        pre1 = c9.preamble
+          .push(KernelPreambleEntry(sym: tup_s, value: tup_t))
+          .push(KernelPreambleEntry(sym: s, value: rec_t))
+          .push(KernelPreambleEntry(sym: ls, value: len_t))
+          .push(KernelPreambleEntry(sym: fs, value: fr_t));
+        c10 = c9 with { preamble = pre1, def_terms = c9.def_terms.set(d.raw, rec_t) };
+        c11 = kbind_scope(c10, sym, s);
+        (bind_kfacet_scope(c11, sym, ls, fs), true)
+      },
+    },
+    _ -> (ctx, false),
+  }
+}
+
+/// Emits a unit-typed preamble entry for a top-level facet-typed declaration if present.
+emit_top_unit_facet_decl(ctx: KernelLowerer, b: KTopBind) -> KernelLowerer = match arena_decl(
+  ctx.ast,
+  b.decl_id,
+) {
+  #bind(_) -> match ctx.resolved.tables.decl_defs.get(b.decl_id) {
+    #notFound -> ctx,
+    d -> {
+      (va1, uv) = val_unit(ctx.va);
+      (c1, unit_t) = kalloc(ctx with { va = va1 }, #lit(uv), b.span);
+      c1 with {
+        preamble = c1.preamble.push(KernelPreambleEntry(sym: def_sym(d), value: unit_t)),
+        def_terms = c1.def_terms.set(d.raw, unit_t),
+      }
+    },
+  },
+  _ -> ctx,
+};
+
+/// Records a local faceted-loop bind `(tup, synth, len, frames)` into [gs] and [items].
+///
+/// Mirrors `try_push_local_faceted_bind` in `gen_loop.rs`.
+push_local_faceted_bind(
+  ctx: KernelLowerer,
+  gs: KGenState,
+  sym: SymId,
+  value: ExprId,
+  sspan: Span,
+  items: [KBlockItem],
+) -> (KernelLowerer, KGenState, [KBlockItem], [KStep]) {
+  (c1, tup_sym) = kfresh_sym(ctx);
+  (c2, synth) = kfresh_sym(c1);
+  (c3, ls) = kfresh_sym(c2);
+  (c4, fs) = kfresh_sym(c3);
+  c5 = kbind_scope(c4, sym, synth);
+  c6 = bind_kfacet_scope(c5, sym, ls, fs);
+  gs1 = gs with { faceted_rhs = gs.faceted_rhs.set(value, tup_sym) };
+  (c7, tv0) = kvar(c6, tup_sym, sspan);
+  (c8, g0) = ktuple_get(c7, tv0, FACET_SLOT_REC, sspan);
+  (c9, tv1) = kvar(c8, tup_sym, sspan);
+  (c10, g1) = ktuple_get(c9, tv1, FACET_SLOT_LEN, sspan);
+  (c11, tv2) = kvar(c10, tup_sym, sspan);
+  (c12, g2) = ktuple_get(c11, tv2, FACET_SLOT_FRAMES, sspan);
+  items1 = items
+    .push(#bind([#name(tup_sym)], tv0, sspan))
+    .push(#bind([#name(synth)], g0, sspan))
+    .push(#bind([#name(ls)], g1, sspan))
+    .push(#bind([#name(fs)], g2, sspan));
+  steps: [KStep] = [#popNonTail, #enterExpr(value), #pushNonTail];
+  (c12, gs1, items1, steps)
+}
+
+/// Lowers a `receiver::len` or `receiver::frames` read from scope bindings or fallback constants.
+///
+/// Mirrors `lower_kread_facet` in `gen_loop.rs`.
+lower_kread_facet(ctx: KernelLowerer, receiver: ExprId, facet: SymId, span: Span) -> (KernelLowerer, TermId) {
+  is_len = match interner_resolve(ctx.interner, facet) { #none -> false, s -> s == "len" };
+  match arena_expr(ctx.ast, receiver) {
+    #name(sym) -> {
+      key = if is_len then facet_len_key(sym) else facet_frames_key(sym);
+      match ctx.scope_syms.get(key.raw) {
+        #notFound -> if is_len { kint(ctx, ZERO_INT, span) } else { kprim(ctx, #mapMake, [], span) },
+        fsym -> kvar(ctx, fsym, span),
+      }
+    },
+    _ -> if is_len { kint(ctx, ZERO_INT, span) } else { kprim(ctx, #mapMake, [], span) },
+  }
+}
 
 /// Allocates a kernel integer literal term for [n].
 ///
-/// Mirrors `kint`.
+/// Mirrors `kint` in `gen_loop.rs`.
 kint(ctx: KernelLowerer, n: int, span: Span) -> (KernelLowerer, TermId) {
   (va1, iv) = val_int(ctx.va, int_from_zed(n));
   kalloc(ctx with { va = va1 }, #lit(iv), span)
@@ -50,12 +278,12 @@ kint(ctx: KernelLowerer, n: int, span: Span) -> (KernelLowerer, TermId) {
 
 /// Allocates a kernel variable reference `#var(sym)`.
 ///
-/// Mirrors `kvar`.
+/// Mirrors `kvar` in `gen_loop.rs`.
 kvar(ctx: KernelLowerer, sym: SymId, span: Span) -> (KernelLowerer, TermId) = kalloc(ctx, #var(sym), span);
 
 /// Allocates a kernel `#letBind(name, value, body)`.
 ///
-/// Mirrors `klet`.
+/// Mirrors `klet` in `gen_loop.rs`.
 klet(ctx: KernelLowerer, name: SymId, value: TermId, body: TermId, span: Span) -> (
   KernelLowerer,
   TermId,
@@ -63,7 +291,7 @@ klet(ctx: KernelLowerer, name: SymId, value: TermId, body: TermId, span: Span) -
 
 /// Allocates a kernel `#prim(prim, args)`.
 ///
-/// Mirrors `kprim`.
+/// Mirrors `kprim` in `gen_loop.rs`.
 kprim(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (KernelLowerer, TermId) = kalloc(
   ctx,
   #prim(prim, args),
@@ -72,8 +300,25 @@ kprim(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (KernelLowe
 
 /// Allocates a kernel tuple projection `#prim(#tupleGet, [tup_t, kint(idx)])`.
 ///
-/// Mirrors `ktuple_get`.
+/// Mirrors `ktuple_get` in `gen_loop.rs`.
 ktuple_get(ctx: KernelLowerer, tup_t: TermId, idx: int, span: Span) -> (KernelLowerer, TermId) {
   (c1, it) = kint(ctx, idx, span);
   kprim(c1, #tupleGet, [tup_t, it], span)
 }
+
+/// Evaluates one [ArgSource] onto [work] or directly onto [vals] for punned arguments.
+///
+/// Mirrors `eval_karg` in `gen_loop.rs`.
+eval_karg_gen(ctx: KernelLowerer, src: ArgSource, work: [KStep], vals: [TermId]) -> (
+  KernelLowerer,
+  [KStep],
+  [TermId],
+) = match src {
+  #expr(eid) -> (ctx, work.push(#enterExpr(eid)), vals),
+  #default(eid) -> (ctx, work.push(#enterExpr(eid)), vals),
+  #pun(p) -> {
+    synth = ctx.scope_syms.get(p.sym.raw) else #notFound -> p.sym;
+    (c1, vt) = kvar(ctx, synth, p.span);
+    (c1, work, vals.push(vt))
+  },
+};

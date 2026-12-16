@@ -1,20 +1,245 @@
-//! Kernel-bridge lowering for deterministic parallel reductions (`xs >< op`) into `Term::Fold`.
+//! Kernel-bridge lowering for deterministic parallel reductions (`xs >< op`) into
+//! `SeqOrderedValues -> ArrayToFamily -> Term::Fold` with policy-aware empty guards.
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_reduce.rs
 
-import kernel.term.{FoldOp};
+import intern.interner.{interner_intern};
 
-import kernel.value_types.{TermId};
+import kernel.term.{FoldOp, FoldPolicy};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId, val_atom, val_i64};
 
 import span.types.{Span};
 
+import syntax.ast.expr_ops.{BinOp};
+
 import syntax.ast.ids.{ExprId};
 
-import check.elab.kernel_bridge_step.{KernelLowerer, binop_to_kprim, drain_terms, kalloc};
+import types.arena.{ty_arena_get};
+
+import types.arena_node.{TypeArena, TypeId, arena_carriers};
+
+import types.carrier.{carrier_mask, carrier_mask_diff, carrier_mask_is_empty};
+
+import check.elab.kernel_bridge_step.{
+  KStep,
+  KernelLowerer,
+  binop_to_kprim,
+  drain_terms,
+  kalloc,
+  kfresh_sym,
+  pop_term,
+};
 
 import check.elab.lower_reduce.{unwrap_op_func};
 
-/// Lowers `lhs >< rhs` into a kernel `Term::Fold` with `#default` canonical balanced tree policy.
+/// Zero integer constant for empty-sequence length comparisons.
+local ZERO_INT = 0;
+
+/// Canonical fold depth (`1`) for flat ordered sequence reductions.
+local FOLD_DEPTH_FLAT = 1;
+
+/// Atom name returned when a `#compensated` or `#exact` reduction runs on an empty sequence.
+local EMPTY_ATOM_NAME = "empty";
+
+/// Surface fold policy selected for `lhs >< rhs`.
+///
+/// Mirrors `reduce_plan::SurfaceFoldPolicy`.
+type KSurfaceFoldPolicy = #default | #canonicalTree | #compensated | #exact;
+
+/// Worklist completion frame for kernel lowering of `lhs >< rhs`.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_bridge_reduce.rs::KReduceStep`.
+struct KReduceStep { op_func: BinOp | #none, policy: FoldPolicy, concat_prim: Prim, span: Span }
+
+/// Enqueues kernel lowering frames for a binary expression `lhs op rhs`.
+///
+/// Mirrors `enter_kernel_binary` in `kernel_bridge_reduce.rs`.
+enter_kernel_binary(ctx: KernelLowerer, op: BinOp, lhs: ExprId, rhs: ExprId, span: Span, work: [KStep]) -> (
+  KernelLowerer,
+  [KStep],
+) = match op {
+  #and -> (
+    ctx,
+    work
+      .push(#finishShortCircuit(true, span))
+      .push(#popNonTail)
+      .push(#enterExpr(rhs))
+      .push(#enterExpr(lhs))
+      .push(#pushNonTail),
+  ),
+  #or -> (
+    ctx,
+    work
+      .push(#finishShortCircuit(false, span))
+      .push(#popNonTail)
+      .push(#enterExpr(rhs))
+      .push(#enterExpr(lhs))
+      .push(#pushNonTail),
+  ),
+  #reduce -> enter_kernel_reduce(ctx, lhs, rhs, span, work),
+  _ -> (
+    ctx,
+    work
+      .push(#finishBinary(op, span))
+      .push(#popNonTail)
+      .push(#enterExpr(rhs))
+      .push(#enterExpr(lhs))
+      .push(#pushNonTail),
+  ),
+};
+
+/// Enqueues kernel lowering frames for `lhs >< rhs` using default policy.
+///
+/// Mirrors `enter_kernel_reduce` in `kernel_bridge_reduce.rs`.
+enter_kernel_reduce(ctx: KernelLowerer, lhs: ExprId, rhs: ExprId, span: Span, work: [KStep]) -> (
+  KernelLowerer,
+  [KStep],
+) {
+  skip_rhs = match unwrap_op_func(ctx.ast, rhs) { #none -> false, _ -> true };
+  w0 = work.push(#finishReduce(rhs, span)).push(#popNonTail);
+  w1 = if skip_rhs then w0 else w0.push(#enterExpr(rhs));
+  (ctx, w1.push(#enterExpr(lhs)).push(#pushNonTail))
+}
+
+/// Maps a surface fold policy and associativity flag to a kernel `FoldPolicy`.
+resolve_kfold_policy(
+  surface_policy: KSurfaceFoldPolicy,
+  is_assoc: bool,
+) -> FoldPolicy = match surface_policy {
+  #compensated -> #compensated,
+  #exact -> #exact,
+  #canonicalTree -> #canonicalTree,
+  #default -> if is_assoc then #canonicalTree else #unordered,
+};
+
+/// Selects the element-specific concatenation primitive (`#bytesConcat`, `#seqConcat`, or `#concat`).
+///
+/// Mirrors `concat_prim_for_elem` in `kernel_bridge_reduce.rs`.
+concat_prim_for_elem(arena: TypeArena, elem_ty: TypeId) -> Prim {
+  cs = arena_carriers(arena, elem_ty);
+  is_bytes = !carrier_mask_is_empty(cs) && carrier_mask_is_empty(carrier_mask_diff(cs, carrier_mask(#bytes)));
+  if is_bytes { #bytesConcat } else {
+    all_arrays = loop {
+      initial .stack = [elem_ty];
+      initial .ok = true;
+      while ok && stack.len > ZERO_INT;
+      (rest, top) = stack.pop() else #empty -> ([], elem_ty);
+      (nxt_stack, nxt_ok) = match ty_arena_get(arena, top) {
+        #array(_, _) -> (rest, true),
+        #union(ms) -> (rest ++ ms, true),
+        _ -> (rest, false),
+      };
+      stack' = nxt_stack;
+      ok' = nxt_ok;
+    }.ok;
+    if all_arrays then #seqConcat else #concat
+  }
+}
+
+/// Synthesizes a 2-argument kernel lambda `(a, b) -> prim(a, b)`.
+///
+/// Mirrors `emit_prim_klambda` in `kernel_bridge_reduce.rs`.
+emit_prim_klambda(ctx: KernelLowerer, prim: Prim, span: Span) -> (KernelLowerer, TermId) {
+  (c1, a_sym) = kfresh_sym(ctx);
+  (c2, b_sym) = kfresh_sym(c1);
+  (c3, a_var) = kalloc(c2, #var(a_sym), span);
+  (c4, b_var) = kalloc(c3, #var(b_sym), span);
+  (c5, body) = kalloc(c4, #prim(prim, [a_var, b_var]), span);
+  kalloc(c5, #lambda([a_sym, b_sym], body), span)
+}
+
+/// Synthesizes a 2-argument kernel lambda for operator function `op` (handling `#and`, `#or`, and `#concat`).
+///
+/// Mirrors `emit_op_func_klambda` in `kernel_bridge_reduce.rs`.
+emit_op_func_klambda(ctx: KernelLowerer, op: BinOp, concat_prim: Prim, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = match op {
+  #and -> {
+    (c1, a_sym) = kfresh_sym(ctx);
+    (c2, b_sym) = kfresh_sym(c1);
+    (c3, a_var) = kalloc(c2, #var(a_sym), span);
+    (c4, b_var) = kalloc(c3, #var(b_sym), span);
+    (c5, a_var2) = kalloc(c4, #var(a_sym), span);
+    (c6, body) = kalloc(c5, #ifExpr(a_var, b_var, a_var2), span);
+    kalloc(c6, #lambda([a_sym, b_sym], body), span)
+  },
+  #or -> {
+    (c1, a_sym) = kfresh_sym(ctx);
+    (c2, b_sym) = kfresh_sym(c1);
+    (c3, a_var) = kalloc(c2, #var(a_sym), span);
+    (c4, a_var2) = kalloc(c3, #var(a_sym), span);
+    (c5, b_var) = kalloc(c4, #var(b_sym), span);
+    (c6, body) = kalloc(c5, #ifExpr(a_var, a_var2, b_var), span);
+    kalloc(c6, #lambda([a_sym, b_sym], body), span)
+  },
+  #concat -> emit_prim_klambda(ctx, concat_prim, span),
+  _ -> {
+    kp = match binop_to_kprim(op) { #none -> #add, p -> p };
+    emit_prim_klambda(ctx, kp, span)
+  },
+};
+
+/// Wraps a `#compensated` or `#exact` fold in an empty-sequence guard returning `#empty` on zero-length
+/// inputs.
+///
+/// Mirrors `emit_empty_guarded_special_fold` in `kernel_bridge_reduce.rs`.
+emit_empty_guarded_special_fold(
+  ctx: KernelLowerer,
+  ordered: TermId,
+  fn_term: TermId,
+  policy: FoldPolicy,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, ord_sym) = kfresh_sym(ctx);
+  (c2, ord_v1) = kalloc(c1, #var(ord_sym), span);
+  (c3, ord_v2) = kalloc(c2, #var(ord_sym), span);
+  (c4, len_t) = kalloc(c3, #prim(#arrayLen, [ord_v1]), span);
+  (va1, zv) = val_i64(c4.va, ZERO_INT);
+  (c5, zero_t) = kalloc(c4 with { va = va1 }, #lit(zv), span);
+  (c6, is_empty) = kalloc(c5, #prim(#eq, [len_t, zero_t]), span);
+  (in1, empty_sym) = interner_intern(c6.interner, EMPTY_ATOM_NAME);
+  (va2, av) = val_atom(c6.va, empty_sym);
+  (c7, empty_atom) = kalloc(c6 with { interner = in1, va = va2 }, #lit(av), span);
+  (c8, family) = kalloc(c7, #prim(#arrayToFamily, [ord_v2]), span);
+  fop: FoldOp = #func(fn_term, false);
+  (c9, fold) = kalloc(c8, #fold(family, fop, #none, FOLD_DEPTH_FLAT, policy), span);
+  (c10, cond) = kalloc(c9, #ifExpr(is_empty, empty_atom, fold), span);
+  kalloc(c10, #letBind(ord_sym, ordered, cond), span)
+}
+
+/// Executes a full `KReduceStep`, emitting `SeqOrderedValues -> ArrayToFamily -> Term::Fold`.
+///
+/// Mirrors `run_kernel_reduce` in `kernel_bridge_reduce.rs`.
+run_kernel_reduce(ctx: KernelLowerer, st: KReduceStep, vals: [TermId]) -> (KernelLowerer, [TermId]) {
+  (c1, v1, fn_term) = match st.op_func {
+    #none -> {
+      (vr, ft) = pop_term(vals);
+      (ctx, vr, ft)
+    },
+    op -> {
+      (ca, lam) = emit_op_func_klambda(ctx, op, st.concat_prim, st.span);
+      (ca, vals, lam)
+    },
+  };
+  (v2, lhs_term) = pop_term(v1);
+  (c2, ordered) = kalloc(c1, #prim(#seqOrderedValues, [lhs_term]), st.span);
+  is_special = match st.policy { #compensated -> true, #exact -> true, _ -> false };
+  if is_special {
+    (c3, guarded) = emit_empty_guarded_special_fold(c2, ordered, fn_term, st.policy, st.span);
+    (c3, v2.push(guarded))
+  } else {
+    (c3, family) = kalloc(c2, #prim(#arrayToFamily, [ordered]), st.span);
+    fop: FoldOp = #func(fn_term, false);
+    (c4, fold) = kalloc(c3, #fold(family, fop, #none, FOLD_DEPTH_FLAT, st.policy), st.span);
+    (c4, v2.push(fold))
+  }
+}
+
+/// Lowers `lhs >< rhs` into `SeqOrderedValues -> ArrayToFamily -> Term::Fold`.
 ///
 /// Mirrors `crates/zed-check/src/elab/kernel_bridge_reduce.rs::finish_kreduce`.
 finish_kreduce(ctx: KernelLowerer, rhs_expr: ExprId, span: Span, vals: [TermId]) -> (
@@ -23,17 +248,22 @@ finish_kreduce(ctx: KernelLowerer, rhs_expr: ExprId, span: Span, vals: [TermId])
 ) = match unwrap_op_func(ctx.ast, rhs_expr) {
   #none -> {
     (v_rest, pair) = drain_terms(vals, 2);
-    lhs_t = pair[0] else #outOfBounds -> TermId(raw: 0);
-    fn_t = pair[1] else #outOfBounds -> TermId(raw: 0);
+    lhs_t = pair[ZERO_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+    fn_t = pair[1] else #outOfBounds -> TermId(raw: ZERO_INT);
+    (c1, ordered) = kalloc(ctx, #prim(#seqOrderedValues, [lhs_t]), span);
+    (c2, family) = kalloc(c1, #prim(#arrayToFamily, [ordered]), span);
     fop: FoldOp = #func(fn_t, false);
-    (c1, ft) = kalloc(ctx, #fold(lhs_t, fop, #none, 0, #default), span);
-    (c1, v_rest.push(ft))
+    (c3, ft) = kalloc(c2, #fold(family, fop, #none, FOLD_DEPTH_FLAT, #canonicalTree), span);
+    (c3, v_rest.push(ft))
   },
   bop -> {
     (v_rest, pair) = drain_terms(vals, 1);
-    lhs_t = pair[0] else #outOfBounds -> TermId(raw: 0);
-    kp = match binop_to_kprim(bop) { #none -> #add, p -> p };
-    (c1, ft) = kalloc(ctx, #fold(lhs_t, #prim(kp), #none, 0, #default), span);
-    (c1, v_rest.push(ft))
+    lhs_t = pair[ZERO_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+    (c1, ordered) = kalloc(ctx, #prim(#seqOrderedValues, [lhs_t]), span);
+    (c2, family) = kalloc(c1, #prim(#arrayToFamily, [ordered]), span);
+    (c3, lam) = emit_op_func_klambda(c2, bop, #concat, span);
+    fop: FoldOp = #func(lam, false);
+    (c4, ft) = kalloc(c3, #fold(family, fop, #none, FOLD_DEPTH_FLAT, #canonicalTree), span);
+    (c4, v_rest.push(ft))
   },
 };

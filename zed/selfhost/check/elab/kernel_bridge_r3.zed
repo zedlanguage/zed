@@ -13,6 +13,8 @@ import syntax.ast.ids.{ExprId};
 
 import check.elab.{ArgSource};
 
+import check.elab.call_reorder.{written_index_for_slot};
+
 import check.elab.kernel_bridge_r3_ops.{emit_kjoin_op, emit_korder_op, emit_kscan_op};
 
 import check.elab.kernel_bridge_step.{KR3Step, KStep, KernelLowerer, drain_terms};
@@ -21,7 +23,68 @@ import check.elab.lower_local_decl.order.kernel_order.{raw_karg_sources};
 
 import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan};
 
-/// Schedules kernel lowering for a checked `CheckedOrderPlan` call onto [work].
+/// Sentinel expression ID used on impossible out-of-bounds fallback paths.
+local INVALID_EXPR_ID = -1;
+
+/// Minimum argument count for a two-argument `.scan(init, step)` call.
+local SCAN_TWO_ARG_LEN = 2;
+
+/// Minimum argument count for a 3-region join carrying all 3 custom region handlers.
+local JOIN3_FULL_HANDLER_ARGS = 8;
+
+/// Argument index for the left-only handler in an 8-arg `join3` call.
+local JOIN3_LEFT_HANDLER_IDX = 5;
+
+/// Argument index for the both-regions handler in an 8-arg `join3` call.
+local JOIN3_BOTH_HANDLER_IDX = 6;
+
+/// Argument index for the right-only handler in an 8-arg `join3` call.
+local JOIN3_RIGHT_HANDLER_IDX = 7;
+
+/// Bit flag for descending sort direction.
+local SORT_FLAG_DESC = 1;
+
+/// Bit flag indicating a key-projection function is present on `.sort`.
+local SORT_FLAG_HAS_KEY_FN = 2;
+
+/// Bit flag indicating reverse-only pruning on an already-sorted input.
+local SORT_FLAG_REVERSE_ONLY = 4;
+
+/// Bit flag for descending key order on `.sliceByKey`.
+local SLICE_KEY_FLAG_DESC = 1;
+
+/// Bit flag indicating an inclusive upper bound on `.sliceByKey`.
+local SLICE_KEY_FLAG_INCLUSIVE_HI = 2;
+
+/// Bit flag indicating a range argument on `.sliceByKey`.
+local SLICE_KEY_FLAG_RANGE_ARG = 4;
+
+/// Bit flag indicating a key-projection function on `.sliceByKey`.
+local SLICE_KEY_FLAG_HAS_KEY_FN = 8;
+
+/// Encodes `.sort` execution flags (`desc | has_key_fn | reverse_only`).
+///
+/// Mirrors `SORT_FLAG_*` bitmask encoding in `kernel_bridge_r3.rs`.
+encode_ksort_flags(is_desc: bool, has_key_fn: bool, reverse_only: bool) -> int {
+  f0 = if is_desc then SORT_FLAG_DESC else 0;
+  f1 = if has_key_fn then bitOr(f0, SORT_FLAG_HAS_KEY_FN) else f0;
+  if reverse_only then bitOr(f1, SORT_FLAG_REVERSE_ONLY) else f1
+}
+
+/// Encodes `.sliceByKey` execution flags.
+///
+/// Mirrors `SLICE_KEY_FLAG_*` bitmask encoding in `kernel_bridge_r3.rs`.
+encode_kslice_key_flags(is_desc: bool, inclusive_hi: bool, is_range_arg: bool, has_key_fn: bool) -> int {
+  f0 = if is_desc then SLICE_KEY_FLAG_DESC else 0;
+  f1 = if inclusive_hi then bitOr(f0, SLICE_KEY_FLAG_INCLUSIVE_HI) else f0;
+  f2 = if is_range_arg then bitOr(f1, SLICE_KEY_FLAG_RANGE_ARG) else f1;
+  if has_key_fn then bitOr(f2, SLICE_KEY_FLAG_HAS_KEY_FN) else f2
+}
+
+/// Schedules kernel lowering for a checked `CheckedOrderPlan` call onto [work], bracketing operand evaluation
+/// in `#pushNonTail` / `#popNonTail`.
+///
+/// Mirrors `enter_kr3_order` in `kernel_bridge_r3.rs`.
 enter_kr3_order(
   ctx: KernelLowerer,
   call_id: ExprId,
@@ -32,10 +95,14 @@ enter_kr3_order(
   work: [KStep],
 ) -> (KernelLowerer, [KStep]) {
   srcs = raw_karg_sources(call_id, receiver, args);
-  (ctx, push_ksrcs_rev(work.push(#r3(#order(call_id, plan, srcs.len, span))), srcs))
+  w1 = push_keval_args(work, #r3(#order(call_id, plan, srcs.len, span)), srcs);
+  (ctx, w1)
 }
 
-/// Schedules kernel lowering for a checked `CheckedScanPlan` call onto [work].
+/// Schedules kernel lowering for a checked `CheckedScanPlan` call onto [work], respecting reordered named
+/// arguments when present.
+///
+/// Mirrors `enter_kr3_scan` in `kernel_bridge_r3.rs`.
 enter_kr3_scan(
   ctx: KernelLowerer,
   call_id: ExprId,
@@ -45,11 +112,17 @@ enter_kr3_scan(
   span: Span,
   work: [KStep],
 ) -> (KernelLowerer, [KStep]) {
-  srcs = raw_karg_sources(call_id, receiver, args);
-  (ctx, push_ksrcs_rev(work.push(#r3(#scan(call_id, plan, srcs.len, span))), srcs))
+  raw = raw_karg_sources(call_id, receiver, args);
+  perm = ctx.typed.indirect_call_arg_order.get(call_id) else #notFound -> #none;
+  srcs = reorder_scan_sources(raw, receiver, args.len, perm);
+  w1 = push_keval_args(work, #r3(#scan(call_id, plan, srcs.len, span)), srcs);
+  (ctx, w1)
 }
 
-/// Schedules kernel lowering for a checked `CheckedJoinPlan` call onto [work].
+/// Schedules kernel lowering for a checked `CheckedJoinPlan` call onto [work], forwarding 3-region handlers
+/// when present.
+///
+/// Mirrors `enter_kr3_join` in `kernel_bridge_r3.rs`.
 enter_kr3_join(
   ctx: KernelLowerer,
   call_id: ExprId,
@@ -59,8 +132,10 @@ enter_kr3_join(
   span: Span,
   work: [KStep],
 ) -> (KernelLowerer, [KStep]) {
-  srcs = raw_karg_sources(call_id, receiver, args);
-  (ctx, push_ksrcs_rev(work.push(#r3(#join(call_id, plan, srcs.len, span))), srcs))
+  all = raw_karg_sources(call_id, receiver, args);
+  srcs = select_join_sources(plan, all);
+  w1 = push_keval_args(work, #r3(#join(call_id, plan, srcs.len, span)), srcs);
+  (ctx, w1)
 }
 
 /// Finalizes one `KR3Step` after operand terms have been evaluated onto [vals].
@@ -84,10 +159,48 @@ run_kr3_step(ctx: KernelLowerer, step: KR3Step, vals: [TermId]) -> (KernelLowere
   },
 };
 
-/// Pushes `[ArgSource]` in reverse order onto [work].
-local push_ksrcs_rev(work: [KStep], srcs: [ArgSource]) -> [KStep] = loop i {
-  initial .w = work;
-  while i < srcs.len;
-  s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(-1);
-  w' = w.push(#evalArg(s));
-}.w;
+/// Reorders `[receiver, arg0, arg1]` for `.scan(init:, step:)` when a named-argument permutation exists.
+local reorder_scan_sources(
+  raw: [ArgSource],
+  receiver: ExprId | #none,
+  arg_len: int,
+  perm: [int] | #none,
+) -> [ArgSource] = match perm {
+  #none -> raw,
+  p -> if arg_len != SCAN_TWO_ARG_LEN { raw } else {
+    has_recv = match receiver { #none -> false, _ -> true };
+    off = if has_recv then 1 else 0;
+    init_idx = off + written_index_for_slot(p, 0);
+    step_idx = off + written_index_for_slot(p, 1);
+    init_s = raw[init_idx] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+    step_s = raw[step_idx] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+    if has_recv {
+      r0 = raw[0] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+      [r0, init_s, step_s]
+    } else { [init_s, step_s] }
+  },
+};
+
+/// Selects the evaluated operand sources for a 3-region or N-way join call.
+local select_join_sources(plan: CheckedJoinPlan, all: [ArgSource]) -> [ArgSource] {
+  if plan.is_nway { all } else if all.len >= JOIN3_FULL_HANDLER_ARGS {
+    a0 = all[0] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+    a1 = all[1] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+    h0 = all[JOIN3_LEFT_HANDLER_IDX] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+    h1 = all[JOIN3_BOTH_HANDLER_IDX] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+    h2 = all[JOIN3_RIGHT_HANDLER_IDX] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+    [a0, a1, h0, h1, h2]
+  } else { all }
+}
+
+/// Pushes [finish] followed by `#popNonTail`, reversed `[ArgSource]` evaluations, and `#pushNonTail`.
+local push_keval_args(work: [KStep], finish: KStep, srcs: [ArgSource]) -> [KStep] {
+  w0 = work.push(finish).push(#popNonTail);
+  w1 = loop i {
+    initial .w = w0;
+    while i < srcs.len;
+    s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(INVALID_EXPR_ID);
+    w' = w.push(#evalArg(s));
+  }.w;
+  w1.push(#pushNonTail)
+}

@@ -1,5 +1,5 @@
-//! Kernel `Term::Gen` step-tuple assembly (`(t + 1, next_gv_0, ...)`) and guard placement (`while` vs
-//! `until`).
+//! Kernel `Term::Gen` step-tuple assembly, tail-recursive Z-combinator loop step assembly, checkpoint barrier
+//! folding (`1..=K`), and end-of-step `until`/`while` guard chaining.
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_step.rs
 
@@ -7,13 +7,34 @@ import intern.interner.{SymId};
 
 import kernel.term.{GuardPos};
 
-import kernel.value_types.{TermId, val_int};
-
-import num.int.{int_from_zed};
+import kernel.value_types.{TermId};
 
 import span.types.{Span};
 
+import check.elab.block_elab.kloop.{KLoopMode, build_kloop_value};
+
+import check.elab.kernel_bridge_flow.gen_loop.{kint, kprim, kvar};
+
+import check.elab.kernel_bridge_flow.gen_loop_init.{append_kloop_step_frame};
+
+import check.elab.kernel_bridge_flow.gen_loop_step_ops.{emit_klazy_guards_from_terms, wrap_klets};
+
+import check.elab.kernel_bridge_rec.{wrap_z_combinator};
+
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+
+import check.s4_core.plan_types.{GenLoopPlan};
+
+/// Zero integer constant for step clock start and slot 0.
+local ZERO_INT = 0;
+
+/// One integer constant for step clock increment and reverse indexing.
+local ONE_INT = 1;
+
+/// One checkpoint barrier level `(step_let_binds, break_cond, break_exit_tuple)`.
+///
+/// Mirrors `KLevelChunk` in `gen_loop_step.rs`.
+struct KLevelChunk { sl_binds: [(SymId, TermId)], broke_cond: TermId, break_tup: TermId }
 
 /// Assembles a kernel `Term::Gen` node from initial tuple [init_t], step-state variable [state_sym], optional
 /// step clock [step_sym], next-state tuple `step_t`, and guard [guard_t] at [pos].
@@ -29,18 +50,163 @@ lower_kloop_tuple(
   pos: GuardPos,
   span: Span,
 ) -> (KernelLowerer, TermId) {
-  (va1, z0) = val_int(ctx.va, int_from_zed(0));
-  (va2, one_v) = val_int(va1, int_from_zed(1));
-  (c1, z_t) = kalloc(ctx with { va = va2 }, #lit(z0), span);
-  (c2, one_t) = kalloc(c1, #lit(one_v), span);
-  (c3, st_v) = kalloc(c2, #var(state_sym), span);
-  (c4, cur_t) = kalloc(c3, #prim(#tupleGet, [st_v, z_t]), span);
-  (c5, next_t) = kalloc(c4, #prim(#add, [cur_t, one_t]), span);
+  (c1, z_t) = kint(ctx, ZERO_INT, span);
+  (c2, one_t) = kint(c1, ONE_INT, span);
+  (c3, st_v) = kvar(c2, state_sym, span);
+  (c4, cur_t) = kprim(c3, #tupleGet, [st_v, z_t], span);
+  (c5, next_t) = kprim(c4, #add, [cur_t, one_t], span);
   elems = loop i {
     initial .out: [TermId] = [next_t];
     while i < next_gvs.len;
-    out' = out.push(next_gvs[i] else #outOfBounds -> TermId(raw: 0));
+    out' = out.push(next_gvs[i] else #outOfBounds -> TermId(raw: ZERO_INT));
   }.out;
   (c6, step_tup) = kalloc(c5, #tuple(elems), span);
   kalloc(c6, #gen(state_sym, step_sym, init_t, step_tup, guard_t, pos), span)
+}
+
+/// Builds the loop entry expression calling [step_fn_sym] at `(0, init_gvs..., frames0)`, wrapped with lazy
+/// initial `while` guards [while_terms] returning the zero-step 3-tuple on false.
+///
+/// Mirrors `build_kloop_entry_core` in `gen_loop_step.rs`.
+build_kloop_entry_core(
+  ctx: KernelLowerer,
+  plan: GenLoopPlan,
+  kmode: KLoopMode,
+  step_fn_sym: SymId,
+  frames0_sym: SymId,
+  init_gv_syms: [SymId],
+  while_terms: [TermId],
+  oob_atom: SymId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c0, z0) = kint(ctx, ZERO_INT, span);
+  arg_st = loop i {
+    initial .c = c0;
+    initial .args: [TermId] = [z0];
+    while i < init_gv_syms.len;
+    gs = init_gv_syms[i] else #outOfBounds -> SymId(raw: ZERO_INT);
+    (c1, gv) = kvar(c, gs, span);
+    c' = c1;
+    args' = args.push(gv);
+  };
+  (c1, f0_v) = kvar(arg_st.c, frames0_sym, span);
+  call_args = arg_st.args.push(f0_v);
+  (c2, callee) = kvar(c1, step_fn_sym, span);
+  (c3, enter_step) = kalloc(c2, #app(callee, call_args), span);
+  if while_terms.len == ZERO_INT {
+    return (c3, enter_step);
+  };
+  (c4, zero_rec) = build_kloop_value(
+    c3,
+    plan,
+    kmode,
+    init_gv_syms,
+    #zeroSteps,
+    #none,
+    oob_atom,
+    oob_atom,
+    span,
+  );
+  (c5, z_steps) = kint(c4, ZERO_INT, span);
+  (c6, f0_v2) = kvar(c5, frames0_sym, span);
+  (c7, zero_tup) = kalloc(c6, #tuple([zero_rec, z_steps, f0_v2]), span);
+  emit_klazy_guards_from_terms(c7, while_terms, false, enter_step, zero_tup, z_steps, f0_v2, span)
+}
+
+/// Folds checkpoint levels [level_chunks] around [cont_no_break] and wraps the resulting step body in a
+/// Z-combinator lambda `(t_sym, gv_syms..., fr_sym) -> body`.
+///
+/// Mirrors `build_kloop_step_fn` in `gen_loop_step.rs`.
+build_kloop_step_fn(
+  ctx: KernelLowerer,
+  step_fn_sym: SymId,
+  t_sym: SymId,
+  gv_syms: [SymId],
+  fr_sym: SymId,
+  level_chunks: [KLevelChunk],
+  cont_no_break: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  folded = loop k {
+    initial .c = ctx;
+    initial .body = cont_no_break;
+    while k < level_chunks.len;
+    idx = level_chunks.len - ONE_INT - k;
+    (c_n, b_n) = match level_chunks[idx] {
+      #outOfBounds -> (c, body),
+      chunk -> {
+        (c1, br) = kalloc(c, #ifExpr(chunk.broke_cond, chunk.break_tup, body), span);
+        wrap_klets(c1, chunk.sl_binds, br, span)
+      },
+    };
+    c' = c_n;
+    body' = b_n;
+  };
+  params0: [SymId] = [t_sym];
+  params1 = loop i {
+    initial .ps = params0;
+    while i < gv_syms.len;
+    ps' = ps.push(gv_syms[i] else #outOfBounds -> SymId(raw: ZERO_INT));
+  }.ps;
+  params = params1.push(fr_sym);
+  (c1, lam) = kalloc(folded.c, #lambda(params, folded.body), span);
+  wrap_z_combinator(c1, step_fn_sym, params.len, lam, span)
+}
+
+/// Builds the post-checkpoint tail of a loop step: appends the step frame record, chains `until` and
+/// next-step `while` guards around the tail recursive call, and wraps [post_binds].
+///
+/// Mirrors `build_kpost_checkpoint_tail` and `finish_kstep_guards` in `gen_loop_step.rs`.
+build_kpost_checkpoint_tail(
+  ctx: KernelLowerer,
+  plan: GenLoopPlan,
+  kmode: KLoopMode,
+  step_fn_sym: SymId,
+  t_sym: SymId,
+  fr_sym: SymId,
+  next_gv_syms: [SymId],
+  sl_syms: [SymId],
+  bare_sym: SymId | #none,
+  post_binds: [(SymId, TermId)],
+  until_terms: [TermId],
+  next_while_terms: [TermId],
+  oob_atom: SymId,
+  skipped_atom: SymId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, next_t_sym, next_fr_sym, done_rec, binds1) = append_kloop_step_frame(
+    ctx,
+    plan,
+    kmode,
+    t_sym,
+    fr_sym,
+    next_gv_syms,
+    sl_syms,
+    bare_sym,
+    oob_atom,
+    skipped_atom,
+    post_binds,
+    span,
+  );
+  (c2, nt_v) = kvar(c1, next_t_sym, span);
+  rec_st = loop i {
+    initial .c = c2;
+    initial .args: [TermId] = [nt_v];
+    while i < next_gv_syms.len;
+    ngs = next_gv_syms[i] else #outOfBounds -> SymId(raw: ZERO_INT);
+    (ca, nv) = kvar(c, ngs, span);
+    c' = ca;
+    args' = args.push(nv);
+  };
+  (c3, nf_v) = kvar(rec_st.c, next_fr_sym, span);
+  (c4, callee) = kvar(c3, step_fn_sym, span);
+  (c5, next_call) = kalloc(c4, #app(callee, rec_st.args.push(nf_v)), span);
+  (c6, done_tup) = kalloc(c5, #tuple([done_rec, nt_v, nf_v]), span);
+  (c7, after_while) = if next_while_terms.len == ZERO_INT { (c6, next_call) } else {
+    emit_klazy_guards_from_terms(c6, next_while_terms, false, next_call, done_tup, nt_v, nf_v, span)
+  };
+  (c8, after_until) = if until_terms.len == ZERO_INT { (c7, after_while) } else {
+    emit_klazy_guards_from_terms(c7, until_terms, true, after_while, done_tup, nt_v, nf_v, span)
+  };
+  wrap_klets(c8, binds1, after_until, span)
 }

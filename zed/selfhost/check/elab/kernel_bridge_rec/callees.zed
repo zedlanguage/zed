@@ -1,29 +1,49 @@
-//! Direct callee and binding dependency extraction for Tarjan SCC ordering of top-level kernel items.
+//! Exhaustive, strictly iterative AST callee dependency collector for Tarjan SCC ordering of top-level kernel
+//! items (`O(V + E)`).
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_rec/callees.rs
 
+import intern.interner.{SymId};
+
 import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_expr_resolution};
 
 import resolve.model.{DefId};
 
-import syntax.ast.{AstArena};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
 
-import syntax.ast.ids.{ExprId};
+import syntax.ast.expr_ops.{CallArg, RecordField};
 
-import check.elab.lower_local_decl.order.def_refs.{visit_expr_def_refs};
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import check.elab.{unwrap_annotated};
+
+import check.s4_core.ast_walk.{push_expr_children};
 
 import check.s4_core.typed_unit.{TypedUnit};
+
+/// Sentinel raw `DefId` value used on impossible out-of-bounds paths.
+local INVALID_DEF_RAW = -1;
+
+/// Sentinel AST node ID used on impossible pop fallbacks.
+local INVALID_NODE_ID = -1;
 
 /// Direct dependency summary collected for one top-level function or binding expression.
 ///
 /// Mirrors `crates/zed-check/src/elab/kernel_bridge_rec/callees.rs::CalleeDeps`.
 ///
 /// ## Fields
-/// - [callees]: Sorted deduplicated `DefId`s referenced directly inside the item body.
+/// - [callees]: Deduplicated `DefId`s referenced directly inside the item body.
 /// - [self_recursive]: `true` when the owning function def appears in [callees].
 struct CalleeDeps { callees: [DefId], self_recursive: bool }
 
-/// Collects all direct `DefId` dependencies referenced inside expression [body] in `O(|body| log |refs|)`.
+/// Extended dependency summary including punned `SymId` references from call arguments and records.
+struct FullCalleeDeps { deps: CalleeDeps, pun_syms: [SymId] }
+
+/// Collects all direct `DefId` dependencies referenced inside expression [body] in `O(|body|)`.
 ///
 /// Mirrors `crates/zed-check/src/elab/kernel_bridge_rec/callees.rs::collect_direct_callees`.
 collect_direct_callees(
@@ -32,18 +52,254 @@ collect_direct_callees(
   typed: TypedUnit,
   owner_def: DefId | #none,
   body: ExprId,
-) -> CalleeDeps {
-  refs = visit_expr_def_refs(ast, resolved, typed, body);
-  self_rec = match owner_def {
-    #none -> false,
-    od -> loop i {
-      initial .hit = false;
-      while i < refs.len && !hit;
-      d = refs[i] else #outOfBounds -> DefId(raw: -1);
-      if d.raw == od.raw {
-        hit' = true;
-      };
-    }.hit,
+) -> CalleeDeps = collect_direct_callees_full(ast, resolved, typed, owner_def, body).deps;
+
+/// Collects both direct `DefId` dependencies and punned `SymId` references inside [body].
+///
+/// Mirrors `collect_direct_callees` in `kernel_bridge_rec/callees.rs`.
+collect_direct_callees_full(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  owner_def: DefId | #none,
+  body: ExprId,
+) -> FullCalleeDeps {
+  empty_e: [ExprId] = [];
+  empty_s: [StmtId] = [];
+  walk = loop {
+    initial .ew: [ExprId] = [body];
+    initial .sw: [StmtId] = [];
+    initial .defs: [DefId] = [];
+    initial .seen: Map(int, bool) = Map();
+    initial .puns: [SymId] = [];
+    while ew.len > 0 || sw.len > 0;
+    if sw.len > 0 {
+      (s_rest, sid) = sw.pop() else #empty -> (empty_s, INVALID_NODE_ID);
+      sw' = s_rest;
+      ew' = push_stmt_children_ex(ast, sid, ew);
+    } else {
+      (e_rest, eid) = ew.pop() else #empty -> (empty_e, INVALID_NODE_ID);
+      (defs1, seen1, ew1) = collect_expr_resolutions(typed, resolved, eid, defs, seen, e_rest);
+      puns1 = collect_expr_puns(ast, eid, puns);
+      (ew2, sw2) = push_expr_walk_children(ast, eid, ew1, sw);
+      ew' = ew2;
+      sw' = sw2;
+      defs' = defs1;
+      seen' = seen1;
+      puns' = puns1;
+    };
   };
-  CalleeDeps(callees: refs, self_recursive: self_rec)
+  self_rec = match owner_def { #none -> false, od -> walk.seen.contains(od.raw) };
+  FullCalleeDeps(deps: CalleeDeps(callees: walk.defs, self_recursive: self_rec), pun_syms: walk.puns)
+}
+
+/// Records `selected_call`, struct-field defaults, `interp_holes` callees, and `expr_resolution` for [eid].
+local collect_expr_resolutions(
+  typed: TypedUnit,
+  resolved: ResolvedUnit,
+  eid: ExprId,
+  defs: [DefId],
+  seen: Map(int, bool),
+  ew: [ExprId],
+) -> ([DefId], Map(int, bool), [ExprId]) {
+  (d1, s1, ew1) = match typed.selected_calls.get(eid) {
+    #notFound -> (defs, seen, ew),
+    did -> {
+      (da, sa) = push_unique_def(defs, seen, did);
+      ewa = match typed.structs.get(did.raw) {
+        #notFound -> ew,
+        sinfo -> loop i {
+          initial .q = ew;
+          while i < sinfo.fields.len;
+          q' = match sinfo.fields[i] {
+            #outOfBounds -> q,
+            f -> match f.default { #none -> q, def_e -> q.push(def_e) },
+          };
+        }.q,
+      };
+      (da, sa, ewa)
+    },
+  };
+  (d2, s2) = match typed.interp_holes.get(eid) {
+    #notFound -> (d1, s1),
+    plans -> {
+      st = loop i {
+        initial .ds = d1;
+        initial .sn = s1;
+        while i < plans.len;
+        (dn, snn) = match plans[i] {
+          #outOfBounds -> (ds, sn),
+          pl -> match pl.callee { #none -> (ds, sn), cd -> push_unique_def(ds, sn, cd) },
+        };
+        ds' = dn;
+        sn' = snn;
+      };
+      (st.ds, st.sn)
+    },
+  };
+  (d3, s3) = match lookup_expr_resolution(resolved.tables, eid) {
+    #resSingle(did) -> push_unique_def(d2, s2, did),
+    _ -> (d2, s2),
+  };
+  (d3, s3, ew1)
+}
+
+/// Collects punned `SymId`s from call arguments and record fields on [eid].
+local collect_expr_puns(ast: AstArena, eid: ExprId, puns: [SymId]) -> [SymId] = match arena_expr(ast, eid) {
+  #call(ec) -> push_call_arg_puns(ec.args, puns),
+  #methodCall(em) -> push_call_arg_puns(em.args, puns),
+  #mutMethodCall(em) -> push_call_arg_puns(em.args, puns),
+  #record(fields) -> push_record_puns(fields, puns),
+  _ -> puns,
+};
+
+/// Appends punned labels from [args] onto [puns].
+local push_call_arg_puns(args: [CallArg], puns: [SymId]) -> [SymId] = loop i {
+  initial .ps = puns;
+  while i < args.len;
+  ps' = match args[i] {
+    #outOfBounds -> ps,
+    a -> match a.value { #none -> match a.label { #none -> ps, sym -> ps.push(sym) }, _ -> ps },
+  };
+}.ps;
+
+/// Appends punned field names from [fields] onto [puns].
+local push_record_puns(fields: [RecordField], puns: [SymId]) -> [SymId] = loop i {
+  initial .ps = puns;
+  while i < fields.len;
+  ps' = match fields[i] { #outOfBounds -> ps, f -> match f.value { #none -> ps.push(f.name), _ -> ps } };
+}.ps;
+
+/// Pushes child expressions and block statements of [eid] onto `(ew, sw)`.
+local push_expr_walk_children(ast: AstArena, eid: ExprId, ew: [ExprId], sw: [StmtId]) -> (
+  [ExprId],
+  [StmtId],
+) = match arena_expr(ast, eid) {
+  #block(eb) -> {
+    ew1 = match eb.tail { #none -> ew, t -> ew.push(t) };
+    sw1 = loop i {
+      initial .s = sw;
+      while i < eb.stmts.len;
+      s' = match eb.stmts[i] { #outOfBounds -> s, sid -> s.push(sid) };
+    }.s;
+    (ew1, sw1)
+  },
+  #loop(el) -> (ew.push(el.body), sw),
+  #for(ef) -> {
+    ew1 = loop i {
+      initial .q = ew;
+      while i < ef.gens.len;
+      q' = match ef.gens[i] { #outOfBounds -> q, g -> q.push(g.iter) };
+    }.q;
+    ew2 = match ef.guard { #none -> ew1, g -> ew1.push(g) };
+    (ew2.push(ef.body), sw)
+  },
+  _ -> (push_expr_children(ast, eid, ew), sw),
+};
+
+/// Pushes all child expressions referenced inside statement [sid] onto [ew].
+local push_stmt_children_ex(ast: AstArena, sid: StmtId, ew: [ExprId]) -> [ExprId] = match arena_stmt(
+  ast,
+  sid,
+) {
+  #none -> ew,
+  #bind(sb) -> ew.push(sb.value),
+  #while(val) -> ew.push(val),
+  #until(val) -> ew.push(val),
+  #expr(val) -> ew.push(val),
+  #emit(se) -> {
+    ew1 = match se.target {
+      #none -> ew,
+      t -> loop i {
+        initial .q = ew;
+        while i < t.keys.len;
+        q' = match t.keys[i] { #outOfBounds -> q, k -> q.push(k) };
+      }.q,
+    };
+    ew1.push(se.value)
+  },
+  #push(sp) -> {
+    ew1 = loop i {
+      initial .q = ew;
+      while i < sp.target.keys.len;
+      q' = match sp.target.keys[i] { #outOfBounds -> q, k -> q.push(k) };
+    }.q;
+    ew1.push(sp.value)
+  },
+  #initial(si) -> {
+    ew1 = match si.target {
+      #frameBoundary(fb) -> push_index_keys_ex(fb.keys, ew),
+      #indexed(ix) -> push_index_keys_ex(ix.keys, ew),
+      _ -> ew,
+    };
+    ew1.push(si.value)
+  },
+  #indexedDef(sd) -> push_indexed_def_ex(sd.keys, sd.value, sd.boundaries, ew),
+  #return(es) -> loop i {
+    initial .q = ew;
+    while i < es.len;
+    q' = match es[i] { #outOfBounds -> q, e -> q.push(e) };
+  }.q,
+  #decl(did) -> push_nested_decl_ex(ast, did, ew),
+  #break -> ew,
+  #error -> ew,
+};
+
+/// Pushes child expressions of a nested declaration [raw_id] onto [ew].
+local push_nested_decl_ex(ast: AstArena, raw_id: DeclId, ew: [ExprId]) -> [ExprId] {
+  did = unwrap_annotated(ast, raw_id);
+  match arena_decl(ast, did) {
+    #function(df) -> {
+      ew1 = loop i {
+        initial .q = ew;
+        while i < df.params.len;
+        q' = match df.params[i] { #outOfBounds -> q, p -> match p.default { #none -> q, de -> q.push(de) } };
+      }.q;
+      ew1.push(df.body)
+    },
+    #method(dm) -> {
+      ew1 = loop i {
+        initial .q = ew;
+        while i < dm.params.len;
+        q' = match dm.params[i] { #outOfBounds -> q, p -> match p.default { #none -> q, de -> q.push(de) } };
+      }.q;
+      ew1.push(dm.body)
+    },
+    #bind(db) -> ew.push(db.value),
+    #expr(e) -> ew.push(e),
+    #push(dp) -> {
+      ew1 = loop i {
+        initial .q = ew;
+        while i < dp.target.keys.len;
+        q' = match dp.target.keys[i] { #outOfBounds -> q, k -> q.push(k) };
+      }.q;
+      ew1.push(dp.value)
+    },
+    #indexedDef(di) -> push_indexed_def_ex(di.keys, di.value, di.boundaries, ew),
+    _ -> ew,
+  }
+}
+
+/// Pushes expressions inside indexed-definition keys, value, and boundary clauses onto [ew].
+local push_indexed_def_ex(keys: [IndexKey], val: ExprId, bounds: [BoundaryItem], ew: [ExprId]) -> [ExprId] {
+  ew1 = push_index_keys_ex(keys, ew).push(val);
+  loop i {
+    initial .q = ew1;
+    while i < bounds.len;
+    q' = match bounds[i] { #outOfBounds -> q, b -> push_index_keys_ex(b.keys, q).push(b.value) };
+  }.q
+}
+
+/// Pushes bound-iterator and expression keys from [keys] onto [ew].
+local push_index_keys_ex(keys: [IndexKey], ew: [ExprId]) -> [ExprId] = loop i {
+  initial .q = ew;
+  while i < keys.len;
+  q' = match keys[i] { #outOfBounds -> q, #bound(kb) -> q.push(kb.iter), #expr(ke) -> q.push(ke.expr) };
+}.q;
+
+/// Appends [did] to [defs] if its raw ID is not yet in [seen].
+local push_unique_def(defs: [DefId], seen: Map(int, bool), did: DefId) -> ([DefId], Map(int, bool)) {
+  if did.raw == INVALID_DEF_RAW || seen.contains(did.raw) { (defs, seen) } else {
+    (defs.push(did), seen.set(did.raw, true))
+  }
 }

@@ -1,22 +1,45 @@
-//! Uniform four-form loop and `for`-body classification and bare-expression loop completion for ZIR.
+//! Uniform four-form `Expr::Loop` and `Expr::For` body classification, discard-guard planning, and ZIR
+//! lowering helpers (`design/03-04 §4.4`).
 //!
 //! Mirrors: crates/zed-check/src/elab/block_elab/zloop.rs
 
-import span.types.{Span};
+import resolve.lookup.{ResolvedUnit};
 
-import syntax.ast.{AstArena, arena_expr, arena_stmt};
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.decl.{PushTarget};
+
+import syntax.ast.gen.{primed_base_name};
 
 import syntax.ast.ids.{ExprId, StmtId};
 
-import zir.facts.{edge_fact_typed};
+import intern.interner.{StringInterner, SymId};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
 
 import zir.ir_ids.{ValueId};
 
-import check.elab.block_plan.{expr_has_loose_atoms};
+import check.elab.{unwrap_annotated};
 
-import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const};
+import check.elab.block_elab.{emit_zir_form2_record};
+
+import check.elab.block_elab.block_norm.{is_stmt_only_expr};
+
+import check.elab.block_plan.{expr_has_loose_atoms, wild_tuple_atom_slots};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
 
 import check.s4_core.typed_unit.{TypedUnit, typed_block_form};
+
+/// Sentinel invalid AST node handle.
+local INVALID_NODE_ID = -1;
+
+/// Single-target bind arity.
+local SINGLE_TARGET_ARITY = 1;
 
 /// Uniform block value mode of a `loop` or `for` body (`design/03-04 §4.4`).
 ///
@@ -27,6 +50,60 @@ import check.s4_core.typed_unit.{TypedUnit, typed_block_form};
 /// - [#exposedRecord]: Form 2 exposed-fields loop body returning a structural record.
 /// - [#bareExpr]: Form 1 / Form 3 loop body yielding one bare expression value.
 type LoopBodyMode = #emptyEffect | #exposedRecord | #bareExpr(ExprId);
+
+/// Individual statement item inside a split `for` body.
+///
+/// Mirrors `ForBodyItem`.
+type ForBodyItem = #stmt(StmtId) | #bareBreak | #breakExpr(ExprId);
+
+/// Uniform split representation of an `Expr::For` body shared by ZIR and `zed-kernel`.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/zloop.rs::UniformForBodySplit`.
+struct UniformForBodySplit {
+  while_conds: [ExprId],
+  body_items: [ForBodyItem],
+  post_items: [ForBodyItem],
+  until_conds: [ExprId],
+  body_tail: ExprId | #none,
+  post_effect: ExprId | #none,
+}
+
+/// Discard-guard plan for a fallible statement inside an `Expr::For` body.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/zloop.rs::ForDiscardPlan`.
+type ForDiscardPlan = #single(ExprId, Span) | #tupleBind([BindTarget], ExprId, [int], Span);
+
+/// Finds the unique bare value expression inside a Form 1/3 block or loop body [block_eid].
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/zloop.rs::find_bare_value_expr`.
+find_bare_value_expr(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  block_eid: ExprId,
+) -> ExprId | #none = match arena_expr(ast, block_eid) {
+  #block(b) -> {
+    tail_hit: ExprId | #none = match b.tail {
+      #none -> #none,
+      t -> if is_stmt_only_expr(ast, resolved, typed, interner, t) then #none else t,
+    };
+    match tail_hit {
+      #none -> loop i {
+        initial .found: ExprId | #none = #none;
+        while i < b.stmts.len && found is #none;
+        idx = b.stmts.len - 1 - i;
+        sid = b.stmts[idx] else #outOfBounds -> INVALID_NODE_ID;
+        found' = match arena_stmt(ast, sid) {
+          #expr(e) -> if is_stmt_only_expr(ast, resolved, typed, interner, e) then #none else e,
+          _ -> #none,
+        };
+      }.found,
+      t -> t,
+    }
+  },
+  _ -> block_eid,
+};
 
 /// Classifies a `loop` or `for` body expression [body_expr] into its [LoopBodyMode].
 ///
@@ -42,26 +119,173 @@ classify_loop_body_mode(ast: AstArena, typed: TypedUnit, body_expr: ExprId) -> L
   }
 }
 
-/// Returns `true` when any statement inside `for` body [body_expr] discards a fallible expression.
+/// Full uniform four-form classifier resolving Form 1/3 semicoloned bare expressions via
+/// [find_bare_value_expr].
 ///
-/// Mirrors `for_body_has_fallible_discard`.
-for_body_has_fallible_discard(ast: AstArena, typed: TypedUnit, body_expr: ExprId) -> bool = match arena_expr(
-  ast,
-  body_expr,
-) {
-  #block(b) -> loop i {
+/// Mirrors `crates/zed-check/src/elab/block_elab/zloop.rs::classify_loop_body_mode`.
+classify_loop_body_mode_full(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  loop_eid: ExprId,
+  body_eid: ExprId,
+) -> LoopBodyMode = match typed_block_form(typed, loop_eid) {
+  #empty -> #emptyEffect,
+  #bareExpr -> match find_bare_value_expr(ast, resolved, typed, interner, body_eid) {
+    #none -> #exposedRecord,
+    e -> #bareExpr(e),
+  },
+  #maskedBareExpr -> match find_bare_value_expr(ast, resolved, typed, interner, body_eid) {
+    #none -> #exposedRecord,
+    e -> #bareExpr(e),
+  },
+  _ -> #exposedRecord,
+};
+
+/// Returns `true` iff [target] inside a `loop` body is a non-primed port push target.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/zloop.rs::is_loop_push_target`.
+is_loop_push_target(interner: StringInterner, target: PushTarget) -> bool = match target.path[0] {
+  #outOfBounds -> true,
+  s -> primed_base_name(interner, s) is #none,
+};
+
+/// Checks whether expression [root] contains a `break` statement in its immediate control spine.
+local expr_has_break(ast: AstArena, root: ExprId) -> bool {
+  loop {
+    initial .stack: [ExprId] = [root];
     initial .hit = false;
-    while i < b.stmts.len && !hit;
-    sid = b.stmts[i] else #outOfBounds -> -1;
-    hit' = match arena_stmt(ast, sid) {
-      #expr(e) -> expr_has_loose_atoms(typed, e),
-      #bind(bd) -> bd.targets.len == 1
-        && (bd.targets[0] else #outOfBounds -> #wild) is #wild
-        && expr_has_loose_atoms(typed, bd.value),
-      _ -> false,
+    while stack.len > 0 && !hit;
+    last = stack.len - 1;
+    eid = stack[last] else #outOfBounds -> INVALID_NODE_ID;
+    rest = stack.slice(0, last);
+    (next_stack, found) = match arena_expr(ast, eid) {
+      #if(ie) -> {
+        s1 = rest.push(ie.then_branch);
+        s2 = match ie.else_branch { #none -> s1, eb -> s1.push(eb) };
+        (s2, false)
+      },
+      #block(b) -> {
+        st = loop j {
+          initial .acc = rest;
+          initial .brk = false;
+          while j < b.stmts.len && !brk;
+          sid = b.stmts[j] else #outOfBounds -> INVALID_NODE_ID;
+          (a1, bk) = match arena_stmt(ast, sid) {
+            #break -> (acc, true),
+            #expr(e) -> (acc.push(e), false),
+            _ -> (acc, false),
+          };
+          acc' = a1;
+          brk' = bk;
+        };
+        s_out = match b.tail { #none -> st.acc, t -> st.acc.push(t) };
+        (s_out, st.brk)
+      },
+      _ -> (rest, false),
     };
-  }.hit,
-  _ -> false,
+    stack' = next_stack;
+    hit' = found;
+  }.hit
+}
+
+/// Finds and promotes the first non-statement-only expression item in a `for` body.
+///
+/// Mirrors the bare-expression promotion loop in `zloop.rs::split_for_body_uniform`.
+local promote_bare_for_item(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  items: [ForBodyItem],
+  body_tail0: ExprId | #none,
+) -> ([ForBodyItem], [ForBodyItem], ExprId | #none) {
+  bare_pos = loop j {
+    initial .idx = INVALID_NODE_ID;
+    initial .expr: ExprId | #none = #none;
+    while j < items.len && idx == INVALID_NODE_ID;
+    item = items[j] else #outOfBounds -> #bareBreak;
+    (ni, ne) = match item {
+      #stmt(sid) -> match arena_stmt(ast, sid) {
+        #expr(e) -> if !is_stmt_only_expr(ast, resolved, typed, interner, e) { (j, e) } else { (idx, expr) },
+        _ -> (idx, expr),
+      },
+      _ -> (idx, expr),
+    };
+    idx' = ni;
+    expr' = ne;
+  };
+  if bare_pos.idx >= 0 {
+    (items.slice(0, bare_pos.idx), items.slice(bare_pos.idx + 1, items.len), bare_pos.expr)
+  } else { (items, [], body_tail0) }
+}
+
+/// Splits an `Expr::For` body identically for ZIR and `zed-kernel`, promoting Form 1/3 and collapsed Form 2
+/// bare expressions and routing Form 0 trailing effects into `post_effect`.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/zloop.rs::split_for_body_uniform`.
+split_for_body_full(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  interner: StringInterner,
+  body: ExprId,
+) -> UniformForBodySplit = match arena_expr(ast, body) {
+  #block(b) -> {
+    has_form = typed_block_form(typed, body) is not #none;
+    (body_tail0, post_effect0) = match b.tail {
+      #none -> (#none, #none),
+      t -> if has_form && is_stmt_only_expr(ast, resolved, typed, interner, t) { (#none, t) } else {
+        (t, #none)
+      },
+    };
+    st = loop i {
+      initial .whiles: [ExprId] = [];
+      initial .items: [ForBodyItem] = [];
+      initial .untils: [ExprId] = [];
+      while i < b.stmts.len;
+      sid = b.stmts[i] else #outOfBounds -> INVALID_NODE_ID;
+      (w1, it1, u1) = match arena_stmt(ast, sid) {
+        #while(c) -> (whiles.push(c), items, untils),
+        #until(c) -> (whiles, items, untils.push(c)),
+        #break -> (whiles, items.push(#bareBreak), untils),
+        #expr(e) -> if expr_has_break(ast, e) { (whiles, items.push(#breakExpr(e)), untils) } else {
+          (whiles, items.push(#stmt(sid)), untils)
+        },
+        _ -> (whiles, items.push(#stmt(sid)), untils),
+      };
+      whiles' = w1;
+      items' = it1;
+      untils' = u1;
+    };
+    promote_bare = body_tail0 is #none
+      && match typed_block_form(typed, body) {
+        #bareExpr -> true,
+        #maskedBareExpr -> true,
+        #exposedRecord -> true,
+        _ -> false,
+      };
+    (items_f, post_f, tail_f) = if promote_bare {
+      promote_bare_for_item(ast, resolved, typed, interner, st.items, body_tail0)
+    } else { (st.items, [], body_tail0) };
+    UniformForBodySplit(
+      while_conds: st.whiles,
+      body_items: items_f,
+      post_items: post_f,
+      until_conds: st.untils,
+      body_tail: tail_f,
+      post_effect: post_effect0,
+    )
+  },
+  _ -> UniformForBodySplit(
+    while_conds: [],
+    body_items: [],
+    post_items: [],
+    until_conds: [],
+    body_tail: body,
+    post_effect: #none,
+  ),
 };
 
 /// Splits a `for` body block into `(prefix_stmts, optional_yield_expr)` under uniform four-form rules.
@@ -74,6 +298,133 @@ split_for_body_uniform(ast: AstArena, body_expr: ExprId) -> ([StmtId], ExprId | 
   #block(b) -> (b.stmts, b.tail),
   _ -> ([], body_expr),
 };
+
+/// Classifies loose-atom discard requirements on a `Stmt::Bind` / `Decl::Bind` target list.
+///
+/// Mirrors `classify_for_bind_discard`.
+classify_for_bind_discard(
+  typed: TypedUnit,
+  targets: [BindTarget],
+  value: ExprId,
+  span: Span,
+) -> ForDiscardPlan | #none {
+  if targets.len == SINGLE_TARGET_ARITY {
+    first = targets[0] else #outOfBounds -> #wild;
+    if first is #wild && expr_has_loose_atoms(typed, value) { #single(value, span) } else { #none }
+  } else {
+    match wild_tuple_atom_slots(typed, value, targets) {
+      #none -> #none,
+      slots -> if slots.len == 0 then #none else #tupleBind(targets, value, slots, span),
+    }
+  }
+}
+
+/// Classifies a `ForBodyItem::Stmt` that needs loose-atom discard guarding.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/zloop.rs::classify_for_stmt_discard`.
+classify_for_stmt_discard(ast: AstArena, typed: TypedUnit, sid: StmtId) -> ForDiscardPlan | #none {
+  sp = ast.stmt_spans[sid] else #outOfBounds -> span_synthetic();
+  match arena_stmt(ast, sid) {
+    #expr(e) -> if expr_has_loose_atoms(typed, e) then #single(e, sp) else #none,
+    #bind(bd) -> classify_for_bind_discard(typed, bd.targets, bd.value, sp),
+    #decl(raw_did) -> {
+      did = unwrap_annotated(ast, raw_did);
+      dsp = ast.decl_spans[did] else #outOfBounds -> sp;
+      match arena_decl(ast, did) {
+        #bind(bd) -> classify_for_bind_discard(typed, bd.targets, bd.value, dsp),
+        #expr(e) -> if expr_has_loose_atoms(typed, e) then #single(e, dsp) else #none,
+        _ -> #none,
+      }
+    },
+    _ -> #none,
+  }
+}
+
+/// Returns `true` when any item in [items] is a fallible discard statement.
+local items_have_fallible_discard(ast: AstArena, typed: TypedUnit, items: [ForBodyItem]) -> bool = loop i {
+  initial .hit = false;
+  while i < items.len && !hit;
+  item = items[i] else #outOfBounds -> #bareBreak;
+  hit' = match item { #stmt(sid) -> classify_for_stmt_discard(ast, typed, sid) is not #none, _ -> false };
+}.hit;
+
+/// Returns `true` when any discarded statement or `post_effect` in [split] can produce a loose atom.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/zloop.rs::for_body_has_fallible_discard`.
+for_split_has_fallible_discard(ast: AstArena, typed: TypedUnit, split: UniformForBodySplit) -> bool {
+  post_hit = match split.post_effect { #none -> false, e -> expr_has_loose_atoms(typed, e) };
+  post_hit
+    || items_have_fallible_discard(ast, typed, split.body_items)
+    || items_have_fallible_discard(ast, typed, split.post_items)
+}
+
+/// Returns `true` when any statement inside `for` body [body_expr] discards a fallible expression.
+///
+/// Mirrors `for_body_has_fallible_discard`.
+for_body_has_fallible_discard(ast: AstArena, typed: TypedUnit, body_expr: ExprId) -> bool = match arena_expr(
+  ast,
+  body_expr,
+) {
+  #block(b) -> loop i {
+    initial .hit = false;
+    while i < b.stmts.len && !hit;
+    sid = b.stmts[i] else #outOfBounds -> INVALID_NODE_ID;
+    hit' = classify_for_stmt_discard(ast, typed, sid) is not #none;
+  }.hit,
+  _ -> false,
+};
+
+/// Computes the per-iteration value for a non-empty `Expr::For` body in ZIR (Form 1/3 bare tail, Form 2
+/// exposed-bindings record, or `Unit`).
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/zloop.rs::emit_zir_for_body_val`.
+emit_zir_for_body_val(
+  ctx: ZirLowerer,
+  saved_body_val: ValueId | #none,
+  popped_tail: ValueId | #none,
+  exposed_fields: [(SymId, ValueId, EdgeFact)],
+  span: Span,
+) -> (ZirLowerer, ValueId) = match saved_body_val {
+  #none -> match popped_tail {
+    #none -> if exposed_fields.len > 0 {
+      match emit_zir_form2_record(ctx.builder, ctx.cur_region, exposed_fields, span) {
+        #err(_) -> zir_emit_const(ctx, ctx.cur_region, #unit, edge_fact_typed(#unit), span),
+        (b1, rec_v) -> (ctx with { builder = b1 }, rec_v),
+      }
+    } else { zir_emit_const(ctx, ctx.cur_region, #unit, edge_fact_typed(#unit), span) },
+    tv -> (ctx, tv),
+  },
+  sv -> (ctx, sv),
+};
+
+/// Emits `IsAnyAtom` guard predicate(s) for a fallible discarded statement or tuple bind in ZIR.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/zloop.rs::apply_zir_for_discard_guard`.
+emit_zir_for_discard_guards(ctx: ZirLowerer, plan: ForDiscardPlan, val: ValueId) -> (
+  ZirLowerer,
+  [(ValueId, ValueId)],
+) {
+  bool_f = edge_fact_typed(#bool);
+  match plan {
+    #single(_, sp) -> {
+      (c1, is_atom) = zir_emit_prim(ctx, ctx.cur_region, #isAnyAtom, [val], bool_f, sp);
+      (c1, [(is_atom, val)])
+    },
+    #tupleBind(_, _, wild_slots, sp) -> {
+      st = loop i {
+        initial .c = ctx;
+        initial .out: [(ValueId, ValueId)] = [];
+        while i < wild_slots.len;
+        slot = wild_slots[i] else #outOfBounds -> 0;
+        (c1, elem) = zir_emit_prim(c, c.cur_region, #tupleGet(slot), [val], edge_fact_unknown(), sp);
+        (c2, is_atom) = zir_emit_prim(c1, c1.cur_region, #isAnyAtom, [elem], bool_f, sp);
+        c' = c2;
+        out' = out.push((is_atom, elem));
+      };
+      (st.c, st.out)
+    },
+  }
+}
 
 /// Emits the final value of a Form 1 / Form 3 bare-expression `loop` (or `()` for Form 0).
 ///

@@ -1,11 +1,12 @@
-//! Extended pattern obligation compiler (`#record`, `#ctor`, `#list`, `#range`, `#is`, `where` guards) for
-//! `KernelLowerer`.
+//! Extended `zed-kernel` pattern lowering for R2 patterns (`Record`, `Ctor`, `Range`, `Is`, `Rat`,
+//! named-field `Atom`, nested `Or`, and binder-carrying `Or`) using `Term::If`, `Term::Match`, `Term::Field`,
+//! and `Term::Let`.
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_pat_ext.rs
 
 import intern.interner.{SymId, interner_resolve};
 
-import kernel.value_types.{TermId, val_int};
+import kernel.value_types.{TermId, val_bool, val_int, val_unit};
 
 import num.int.{int_from_zed};
 
@@ -17,30 +18,96 @@ import syntax.ast.expr_ops.{RangeKind};
 
 import syntax.ast.ids.{PatId};
 
-import check.elab.kernel_bridge_pat_cond.{WrapFrame, apply_wrap_frames};
+import check.elab.{ElabError};
 
-import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+import check.elab.kernel_bridge_pat_cond.{
+  WrapFrame,
+  apply_wrap_frames,
+  emit_kis_pat_cond,
+  emit_krange_cond,
+  scalar_pat_kvalue,
+};
+
+import check.elab.kernel_bridge_pat_or.{
+  FullPatOb,
+  collect_kpat_binders,
+  flatten_or_pat,
+  push_field_obs,
+  push_tuple_obs,
+  resolve_ksym,
+  unpack_nested_or_binders,
+};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
 
 import check.s4_core.util.{parse_int_lexeme};
 
-/// Single structural pattern check or binder obligation produced by `compile_pat_obligations`.
+/// Single structural pattern check or binder obligation produced by `compile_range_pat_obligations`.
 ///
 /// Mirrors `crates/zed-check/src/elab/kernel_bridge_pat_ext.rs::PatObligation`.
 type PatObligation = #bindVar(SymId, TermId) | #checkCond(TermId);
 
 /// Returns `true` when pattern [pid] requires decision-tree lowering (`#record`, `#ctor`, `#list`, `#range`,
-/// `#is`, `#or`) rather than a direct kernel `PatNode`.
+/// `#is`, `#rat`, named-field `#atom`, or nested `#or`) rather than a flat kernel `PatNode`.
 ///
-/// Mirrors `pat_needs_decision_lowering`.
-pat_needs_decision_lowering(ast: AstArena, pid: PatId) -> bool = match arena_pat(ast, pid) {
-  #record(_) -> true,
-  #ctor(_) -> true,
-  #list(_) -> true,
-  #range(_) -> true,
-  #is(_) -> true,
-  #or(_) -> true,
-  _ -> false,
-};
+/// Mirrors `pat_needs_decision_lowering` in `kernel_bridge_pat_ext.rs`.
+pat_needs_decision_lowering(ast: AstArena, pid: PatId) -> bool {
+  empty_s: [(PatId, bool)] = [];
+  st = loop {
+    initial .stack: [(PatId, bool)] = [(pid, false)];
+    initial .hit = false;
+    while stack.len > 0 && !hit;
+    (rest, top) = stack.pop() else #empty -> (empty_s, (-1, false));
+    (cur, under_compound) = top;
+    (h1, st1) = match arena_pat(ast, cur) {
+      #record(_) -> (true, rest),
+      #ctor(_) -> (true, rest),
+      #list(_) -> (true, rest),
+      #range(_) -> (true, rest),
+      #is(_) -> (true, rest),
+      #rat(_) -> (true, rest),
+      #atom(pa) -> if pa.fields.len > 0 { (true, rest) } else {
+        ns = loop i {
+          initial .s = rest;
+          while i < pa.ordered.len;
+          s' = match pa.ordered[i] { #outOfBounds -> s, sub -> s.push((sub, true)) };
+        }.s;
+        (false, ns)
+      },
+      #tuple(items) -> {
+        ns = loop i {
+          initial .s = rest;
+          while i < items.len;
+          s' = match items[i] { #outOfBounds -> s, sub -> s.push((sub, true)) };
+        }.s;
+        (false, ns)
+      },
+      #or(alts) -> if under_compound { (true, rest) } else {
+        ns = loop i {
+          initial .s = rest;
+          while i < alts.len;
+          s' = match alts[i] { #outOfBounds -> s, a -> s.push((a, false)) };
+        }.s;
+        (false, ns)
+      },
+      _ -> (false, rest),
+    };
+    hit' = h1;
+    stack' = st1;
+  };
+  st.hit
+}
+
+/// Allocates a nullary thunk `() -> body` and a call `sym()` to avoid code duplication on fallback paths.
+///
+/// Mirrors `make_nullary_thunk` in `kernel_bridge_pat_ext.rs`.
+make_nullary_thunk(ctx: KernelLowerer, body: TermId, span: Span) -> (KernelLowerer, SymId, TermId, TermId) {
+  (c1, sym) = kfresh_sym(ctx);
+  (c2, thunk) = kalloc(c1, #lambda([], body), span);
+  (c3, v) = kalloc(c2, #var(sym), span);
+  (c4, call_t) = kalloc(c3, #app(v, []), span);
+  (c4, sym, thunk, call_t)
+}
 
 /// Compiles structural obligations for range pattern `(low ..< high)` / `(low ..= high)` over [scrut_t].
 ///
@@ -89,6 +156,298 @@ lower_karm_decision(
     out' = out.push(fr);
   }.out;
   apply_wrap_frames(ctx, frames, arm_body, fallback, span)
+}
+
+/// Compiles a single pattern [root_pat] over [root_val] into nested `Let`/`If`/`Match` frames.
+///
+/// Mirrors `compile_pat_obligations` in `kernel_bridge_pat_ext.rs`.
+compile_kpat_obligations(
+  ctx: KernelLowerer,
+  root_val: TermId,
+  root_pat: PatId,
+  on_ok: TermId,
+  fail_call: TermId,
+  sym_map: Map(int, SymId),
+  span: Span,
+) -> (KernelLowerer, TermId) | #err(ElabError) {
+  empty_q: [FullPatOb] = [];
+  walk = loop {
+    initial .c = ctx;
+    initial .q: [FullPatOb] = [#sub(root_pat, root_val)];
+    initial .ws: [WrapFrame] = [];
+    initial .err: ElabError | #none = #none;
+    while q.len > 0 && err is #none;
+    (rest, ob) = q.pop() else #empty -> (empty_q, #sub(-1, root_val));
+    (c1, q1, w1, e1) = match ob {
+      #bind(dsym, val) -> (c, rest, ws.push(#letBind(dsym, val)), #none),
+      #sub(pid, val) -> step_one_ob(c, pid, val, fail_call, sym_map, span, rest, ws),
+    };
+    c' = c1;
+    q' = q1;
+    ws' = w1;
+    err' = e1;
+  };
+  match walk.err { #none -> apply_wrap_frames(walk.c, walk.ws, on_ok, fail_call, span), e -> #err(e) }
+}
+
+/// Processes one pattern obligation step inside [compile_kpat_obligations].
+local step_one_ob(
+  ctx: KernelLowerer,
+  pid: PatId,
+  val: TermId,
+  fail_call: TermId,
+  sym_map: Map(int, SymId),
+  span: Span,
+  q: [FullPatOb],
+  ws: [WrapFrame],
+) -> (KernelLowerer, [FullPatOb], [WrapFrame], ElabError | #none) = match arena_pat(ctx.ast, pid) {
+  #wild -> (ctx, q, ws, #none),
+  #name(sym) -> match resolve_ksym(sym, sym_map) {
+    #none -> (ctx, q, ws, #none),
+    dsym -> (ctx, q, ws.push(#letBind(dsym, val)), #none),
+  },
+  #range(pr) -> match emit_krange_cond(ctx, val, pr.low, pr.kind, pr.high, span) {
+    #err(e) -> (ctx, q, ws, e),
+    (c1, cond) -> (c1, q, ws.push(#guardIf(cond)), #none),
+  },
+  #is(pi) -> match emit_kis_pat_cond(ctx, val, pi.ty, span) {
+    #err(e) -> (ctx, q, ws, e),
+    (c1, cond) -> {
+      w1 = ws.push(#guardIf(cond));
+      w2 = match pi.binder {
+        #none -> w1,
+        sym -> match resolve_ksym(sym, sym_map) { #none -> w1, dsym -> w1.push(#letBind(dsym, val)) },
+      };
+      (c1, q, w2, #none)
+    },
+  },
+  #tuple(items) -> if items.len == 0 {
+    (c1, lv) = scalar_pat_kvalue(ctx, pid);
+    match lv { #none -> (c1, q, ws, #none), lit -> (c1, q, ws.push(#matchLit(val, lit, fail_call)), #none) }
+  } else {
+    (c1, q1) = push_tuple_obs(ctx, items, val, span, q);
+    (c1, q1, ws, #none)
+  },
+  #record(fields) -> {
+    (c1, q1) = push_field_obs(ctx, fields, val, sym_map, q);
+    (c1, q1, ws, #none)
+  },
+  #ctor(pc) -> {
+    (c1, q1) = push_field_obs(ctx, pc.fields, val, sym_map, q);
+    (c1, q1, ws, #none)
+  },
+  #atom(pa) -> if pa.ordered.len == 0 && pa.fields.len == 0 {
+    (ctx, q, ws.push(#matchAtom(val, pa.name, #none, fail_call)), #none)
+  } else {
+    (c1, pay_sym) = kfresh_sym(ctx);
+    (c2, pay_var) = kalloc(c1, #var(pay_sym), span);
+    w1 = ws.push(#matchAtom(val, pa.name, pay_sym, fail_call));
+    if pa.fields.len > 0 {
+      (c3, q1) = push_field_obs(c2, pa.fields, pay_var, sym_map, q);
+      (c3, q1, w1, #none)
+    } else if pa.ordered.len == 1 {
+      sub0 = pa.ordered[0] else #outOfBounds -> -1;
+      (c2, q.push(#sub(sub0, pay_var)), w1, #none)
+    } else {
+      (c3, q1) = push_tuple_obs(c2, pa.ordered, pay_var, span, q);
+      (c3, q1, w1, #none)
+    }
+  },
+  #or(alts) -> if alts.len == 0 { (ctx, q, ws, #unsupportedExpr("empty or pattern", span)) } else {
+    match lower_nested_or_inline(ctx, alts, val, fail_call, sym_map, span, ws) {
+      #err(e) -> (ctx, q, ws, e),
+      (c1, w1) -> (c1, q, w1, #none),
+    }
+  },
+  _ -> {
+    (c1, lv) = scalar_pat_kvalue(ctx, pid);
+    match lv {
+      #none -> (c1, q, ws, #unsupportedExpr("unsupported match pattern", span)),
+      lit -> (c1, q, ws.push(#matchLit(val, lit, fail_call)), #none),
+    }
+  },
+};
+
+/// Lowers a nested `Pat::Or` inside a compound pattern by packing matched bindings into `(true, vals)`.
+local lower_nested_or_inline(
+  ctx: KernelLowerer,
+  alts: [PatId],
+  val: TermId,
+  fail_call: TermId,
+  sym_map: Map(int, SymId),
+  span: Span,
+  ws: [WrapFrame],
+) -> (KernelLowerer, [WrapFrame]) | #err(ElabError) {
+  (c1, v_sym) = kfresh_sym(ctx);
+  w1 = ws.push(#letBind(v_sym, val));
+  (c2, v_var) = kalloc(c1, #var(v_sym), span);
+  empty_b: [(SymId, SymId)] = [];
+  raw_binders: [(SymId, SymId)] = match alts[0] {
+    #outOfBounds -> empty_b,
+    first -> collect_kpat_binders(c2, first),
+  };
+  nested_binders = loop i {
+    initial .out: [(SymId, SymId)] = [];
+    while i < raw_binders.len;
+    out' = match raw_binders[i] {
+      #outOfBounds -> out,
+      (surf, ddef) -> {
+        dsym = resolve_ksym(surf, sym_map) else #none -> ddef;
+        out.push((surf, dsym))
+      },
+    };
+  }.out;
+  if nested_binders.len == 0 {
+    (va1, tv) = val_bool(c2.va, true);
+    (va2, fv) = val_bool(va1, false);
+    (c3, t_lit) = kalloc(c2 with { va = va2 }, #lit(tv), span);
+    (c4, f_lit) = kalloc(c3, #lit(fv), span);
+    empty_m: Map(int, SymId) = Map();
+    match build_or_chain(c4, alts, v_var, t_lit, f_lit, empty_m, span) {
+      #err(e) -> #err(e),
+      (c5, cond) -> (c5, w1.push(#guardIf(cond))),
+    }
+  } else {
+    local_map = loop i {
+      initial .m: Map(int, SymId) = Map();
+      while i < nested_binders.len;
+      m' = match nested_binders[i] { #outOfBounds -> m, (surf, dsym) -> m.set(surf.raw, dsym) };
+    }.m;
+    (va1, tv) = val_bool(c2.va, true);
+    (c3, t_lit) = kalloc(c2 with { va = va1 }, #lit(tv), span);
+    (c4, ok_pay) = if nested_binders.len == 1 {
+      ds0 = match nested_binders[0] { #outOfBounds -> SymId(raw: 0), (_, d) -> d };
+      kalloc(c3, #var(ds0), span)
+    } else {
+      st = loop i {
+        initial .c = c3;
+        initial .vs: [TermId] = [];
+        while i < nested_binders.len;
+        (cn, vsn) = match nested_binders[i] {
+          #outOfBounds -> (c, vs),
+          (_, dsym) -> {
+            (ca, vt) = kalloc(c, #var(dsym), span);
+            (ca, vs.push(vt))
+          },
+        };
+        c' = cn;
+        vs' = vsn;
+      };
+      kalloc(st.c, #tuple(st.vs), span)
+    };
+    (c5, ok_pack) = kalloc(c4, #tuple([t_lit, ok_pay]), span);
+    (va2, fv) = val_bool(c5.va, false);
+    (va3, uv) = val_unit(va2);
+    (c6, f_lit) = kalloc(c5 with { va = va3 }, #lit(fv), span);
+    (c7, u_lit) = kalloc(c6, #lit(uv), span);
+    (c8, miss_pack) = kalloc(c7, #tuple([f_lit, u_lit]), span);
+    match build_or_chain(c8, alts, v_var, ok_pack, miss_pack, local_map, span) {
+      #err(e) -> #err(e),
+      (c9, decision) -> unpack_nested_or_binders(c9, decision, nested_binders, fail_call, span, w1),
+    }
+  }
+}
+
+/// Builds a linear-size thunked decision chain across `Pat::Or` alternatives.
+local build_or_chain(
+  ctx: KernelLowerer,
+  alts: [PatId],
+  v_var: TermId,
+  on_ok: TermId,
+  on_miss: TermId,
+  sym_map: Map(int, SymId),
+  span: Span,
+) -> (KernelLowerer, TermId) | #err(ElabError) {
+  na = alts.len;
+  st = loop i {
+    initial .c = ctx;
+    initial .cur = on_miss;
+    initial .err: ElabError | #none = #none;
+    while i < na && err is #none;
+    alt = alts[na - 1 - i] else #outOfBounds -> -1;
+    (c1, cur1, e1) = if i == 0 {
+      match compile_kpat_obligations(c, v_var, alt, on_ok, cur, sym_map, span) {
+        #err(e) -> (c, cur, e),
+        (cn, t) -> (cn, t, #none),
+      }
+    } else {
+      (ca, nsym, nthunk, ncall) = make_nullary_thunk(c, cur, span);
+      match compile_kpat_obligations(ca, v_var, alt, on_ok, ncall, sym_map, span) {
+        #err(e) -> (ca, cur, e),
+        (cb, tried) -> {
+          (cc, lt) = kalloc(cb, #letBind(nsym, nthunk, tried), span);
+          (cc, lt, #none)
+        },
+      }
+    };
+    c' = c1;
+    cur' = cur1;
+    err' = e1;
+  };
+  match st.err { #none -> (st.c, st.cur), e -> #err(e) }
+}
+
+/// Lowers one `match` arm with full R2 decision-tree lowering over scrutinee symbol [s_sym].
+///
+/// Mirrors `lower_karm_decision` in `kernel_bridge_pat_ext.rs`.
+lower_karm_full(
+  ctx: KernelLowerer,
+  s_sym: SymId,
+  pat_pid: PatId,
+  guard_opt: TermId | #none,
+  body: TermId,
+  rest: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) | #err(ElabError) {
+  (c1, fail_sym, fail_thunk, fail_call) = make_nullary_thunk(ctx, rest, span);
+  (c2, success_body) = match guard_opt {
+    #none -> (c1, body),
+    g_term -> kalloc(c1, #ifExpr(g_term, body, fail_call), span),
+  };
+  binders = collect_kpat_binders(c2, pat_pid);
+  sym_map = loop i {
+    initial .m: Map(int, SymId) = Map();
+    while i < binders.len;
+    m' = match binders[i] { #outOfBounds -> m, (surf, dsym) -> m.set(surf.raw, dsym) };
+  }.m;
+  (c3, s_var) = kalloc(c2, #var(s_sym), span);
+  top_leaves = flatten_or_pat(c3.ast, pat_pid);
+  res = if top_leaves.len == 1 {
+    leaf0 = top_leaves[0] else #outOfBounds -> pat_pid;
+    compile_kpat_obligations(c3, s_var, leaf0, success_body, fail_call, sym_map, span)
+  } else {
+    ok_params = loop i {
+      initial .ps: [SymId] = [];
+      while i < binders.len;
+      ps' = match binders[i] { #outOfBounds -> ps, (_, dsym) -> ps.push(dsym) };
+    }.ps;
+    (ca, ok_sym) = kfresh_sym(c3);
+    (cb, ok_lam) = kalloc(ca, #lambda(ok_params, success_body), span);
+    (cc, ok_var) = kalloc(cb, #var(ok_sym), span);
+    arg_st = loop j {
+      initial .c = cc;
+      initial .args: [TermId] = [];
+      while j < ok_params.len;
+      (cn, an) = match ok_params[j] {
+        #outOfBounds -> (c, args),
+        p -> {
+          (cx, pv) = kalloc(c, #var(p), span);
+          (cx, args.push(pv))
+        },
+      };
+      c' = cn;
+      args' = an;
+    };
+    (cd, ok_call) = kalloc(arg_st.c, #app(ok_var, arg_st.args), span);
+    match build_or_chain(cd, top_leaves, s_var, ok_call, fail_call, sym_map, span) {
+      #err(e) -> #err(e),
+      (ce, chain) -> kalloc(ce, #letBind(ok_sym, ok_lam, chain), span),
+    }
+  };
+  match res {
+    #err(e) -> #err(e),
+    (cf, decision) -> kalloc(cf, #letBind(fail_sym, fail_thunk, decision), span),
+  }
 }
 
 /// Decodes integer literal pattern [pid] or returns `0`.

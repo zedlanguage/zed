@@ -2,19 +2,210 @@
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_r3_ops.rs
 
+import intern.interner.{SymId};
+
+import kernel.term.{MatchArm, PatNode, pat_alloc};
+
 import kernel.term_prim.{Prim};
 
-import kernel.value_types.{TermId, val_int};
+import kernel.value_types.{
+  TermId,
+  val_bool,
+  val_bytes,
+  val_f64,
+  val_i64,
+  val_int,
+  val_rat,
+  val_str,
+  val_unit,
+};
+
+import num.float.{canon_f64_from_bits};
 
 import num.int.{int_from_zed};
 
+import num.rat.{rat_from_int};
+
 import span.types.{Span};
 
-import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+import zir.scan_plan.{ScanIdentity};
 
-import check.elab.r3_plan_flags.{encode_join_policy_flags, encode_scan_flags, scan_identity_tag};
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+
+import check.elab.r3_plan_flags.{
+  encode_join_policy_flags,
+  encode_scan_flags,
+  order_plan_is_descending,
+  scan_identity_tag,
+};
 
 import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan};
+
+/// Sort flag bit indicating descending order (`1`).
+local SORT_FLAG_DESC = 1;
+
+/// Sort flag bit indicating a user key-projection function is supplied (`2`).
+local SORT_FLAG_HAS_KEY_FN = 2;
+
+/// IEEE-754 bit pattern for `-0.0`.
+local F64_BITS_NEG_ZERO = -9223372036854775808;
+
+/// IEEE-754 bit pattern for `+1.0`.
+local F64_BITS_ONE = 4607182418800017408;
+
+/// IEEE-754 bit pattern for `+inf`.
+local F64_BITS_POS_INF = 9218868437227405312;
+
+/// IEEE-754 bit pattern for `-inf`.
+local F64_BITS_NEG_INF = -4503599627370496;
+
+/// Maximum signed 64-bit integer sentinel used for unbounded `SeqSlice` drop end.
+local I64_MAX_SENTINEL = 9223372036854775807;
+
+/// Minimum argument count for a sort with a key function (`[src, key_fn]`).
+local SORT_KEY_FN_MIN_ARGS = 2;
+
+/// Minimum argument count for a 3-region join with custom region handlers (`[l, r, h_l, h_b, h_r]`).
+local JOIN3_HANDLER_ARG_COUNT = 5;
+
+/// Zero integer constant for `SeqSlice` take start and numeric identities.
+local ZERO_INT = 0;
+
+/// One integer constant for numeric identities and argument offsets.
+local ONE_INT = 1;
+
+/// Minus-one integer constant for `#intMinusOne` scan identity.
+local MINUS_ONE_INT = -1;
+
+/// Sequence slice mode mirrored from `lower_r3_ops::SeqSliceMode`.
+type KSeqSliceMode = #take | #drop | #rangeArg;
+
+/// Allocates an integer literal `TermId` in [ctx].
+local k_i64(ctx: KernelLowerer, n: int, span: Span) -> (KernelLowerer, TermId) {
+  (va1, iv) = val_i64(ctx.va, n);
+  kalloc(ctx with { va = va1 }, #lit(iv), span)
+}
+
+/// Allocates a `Term::Prim` node in [ctx].
+local k_prim(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (KernelLowerer, TermId) = kalloc(
+  ctx,
+  #prim(prim, args),
+  span,
+);
+
+/// Synthesizes the kernel identity `TermId` for a `ScanIdentity` variant.
+///
+/// Mirrors `k_scan_identity` in `kernel_bridge_r3_ops.rs`.
+k_scan_identity(ctx: KernelLowerer, id: ScanIdentity, span: Span) -> (KernelLowerer, TermId) = match id {
+  #intZero -> k_i64(ctx, ZERO_INT, span),
+  #intOne -> k_i64(ctx, ONE_INT, span),
+  #intMinusOne -> k_i64(ctx, MINUS_ONE_INT, span),
+  #ratZero -> {
+    (va1, rv) = val_rat(ctx.va, rat_from_int(int_from_zed(ZERO_INT)));
+    kalloc(ctx with { va = va1 }, #lit(rv), span)
+  },
+  #ratOne -> {
+    (va1, rv) = val_rat(ctx.va, rat_from_int(int_from_zed(ONE_INT)));
+    kalloc(ctx with { va = va1 }, #lit(rv), span)
+  },
+  #boolTrue -> {
+    (va1, bv) = val_bool(ctx.va, true);
+    kalloc(ctx with { va = va1 }, #lit(bv), span)
+  },
+  #boolFalse -> {
+    (va1, bv) = val_bool(ctx.va, false);
+    kalloc(ctx with { va = va1 }, #lit(bv), span)
+  },
+  #floatNegZero -> {
+    (va1, fv) = val_f64(ctx.va, canon_f64_from_bits(F64_BITS_NEG_ZERO));
+    kalloc(ctx with { va = va1 }, #lit(fv), span)
+  },
+  #floatOne -> {
+    (va1, fv) = val_f64(ctx.va, canon_f64_from_bits(F64_BITS_ONE));
+    kalloc(ctx with { va = va1 }, #lit(fv), span)
+  },
+  #floatPosInf -> {
+    (va1, fv) = val_f64(ctx.va, canon_f64_from_bits(F64_BITS_POS_INF));
+    kalloc(ctx with { va = va1 }, #lit(fv), span)
+  },
+  #floatNegInf -> {
+    (va1, fv) = val_f64(ctx.va, canon_f64_from_bits(F64_BITS_NEG_INF));
+    kalloc(ctx with { va = va1 }, #lit(fv), span)
+  },
+  #emptyStr -> {
+    (va1, sv) = val_str(ctx.va, "");
+    kalloc(ctx with { va = va1 }, #lit(sv), span)
+  },
+  #emptyBytes -> {
+    (va1, bv) = val_bytes(ctx.va, []);
+    kalloc(ctx with { va = va1 }, #lit(bv), span)
+  },
+  #emptyArray -> k_prim(ctx, #seqMake, [], span),
+  _ -> {
+    (va1, uv) = val_unit(ctx.va);
+    kalloc(ctx with { va = va1 }, #lit(uv), span)
+  },
+};
+
+/// Emits kernel `SeqSlice` for take, drop, or range-argument slice modes.
+///
+/// Mirrors `SeqSlice` lowering in `kernel_bridge_r3_ops.rs`.
+emit_kseq_slice(ctx: KernelLowerer, mode: KSeqSliceMode, src: TermId, arg: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = match mode {
+  #take -> {
+    (c1, z) = k_i64(ctx, ZERO_INT, span);
+    k_prim(c1, #seqSlice, [src, z, arg], span)
+  },
+  #drop -> {
+    (c1, mx) = k_i64(ctx, I64_MAX_SENTINEL, span);
+    k_prim(c1, #seqSlice, [src, arg, mx], span)
+  },
+  #rangeArg -> {
+    (va1, uv) = val_unit(ctx.va);
+    (c1, ut) = kalloc(ctx with { va = va1 }, #lit(uv), span);
+    k_prim(c1, #seqSlice, [src, arg, ut], span)
+  },
+};
+
+/// Emits atom-guarded `Term::Discard` for `.filter(pred)` on arrays or sets.
+///
+/// Mirrors `emit_kseq_filter` in `kernel_bridge_r3_ops.rs`.
+emit_kseq_filter(
+  ctx: KernelLowerer,
+  src_term: TermId,
+  pred_term: TermId,
+  is_set: bool,
+  two_arg: bool,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, source) = if is_set { (ctx, src_term) } else { k_prim(ctx, #arrayToFamily, [src_term], span) };
+  (c2, pred_sym) = kfresh_sym(c1);
+  (c3, key_var) = kfresh_sym(c2);
+  (c4, val_var) = kfresh_sym(c3);
+  (c5, callee) = kalloc(c4, #var(pred_sym), span);
+  (c6, call_args) = if two_arg {
+    (ca, kv) = kalloc(c5, #var(key_var), span);
+    (cb, vv) = kalloc(ca, #var(val_var), span);
+    (cb, [kv, vv])
+  } else {
+    (ca, vv) = kalloc(c5, #var(val_var), span);
+    (ca, [vv])
+  };
+  (c7, pred_call) = kalloc(c6, #app(callee, call_args), span);
+  (c8, keep_t) = kalloc(c7, #prim(#not, [pred_call]), span);
+  (c9, disc) = kalloc(c8, #discard(source, key_var, val_var, keep_t, #shallow), span);
+  (c10, atom_sym) = kfresh_sym(c9);
+  (c11, scrut) = kalloc(c10, #var(pred_sym), span);
+  (c12, ret_atom) = kalloc(c11, #var(atom_sym), span);
+  (ta1, p_atom) = pat_alloc(c12.arena, #anyAtom(atom_sym));
+  (ta2, p_wild) = pat_alloc(ta1, #wildcard);
+  arm1 = MatchArm(pattern: p_atom, body: ret_atom);
+  arm2 = MatchArm(pattern: p_wild, body: disc);
+  (c13, guarded) = kalloc(c12 with { arena = ta2 }, #matchExpr(scrut, [arm1, arm2]), span);
+  kalloc(c13, #letBind(pred_sym, pred_term, guarded), span)
+}
 
 /// Emits the kernel primitive for a checked `CheckedOrderPlan`.
 ///
@@ -22,24 +213,33 @@ import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanP
 emit_korder_op(ctx: KernelLowerer, plan: CheckedOrderPlan, args: [TermId], span: Span) -> (
   KernelLowerer,
   TermId,
-) {
-  prim: Prim = match plan.op {
-    #orderedValues -> #seqOrderedValues,
-    #sort(_) -> #seqSort,
-    #chunkBy -> #seqChunkBy,
-    #seqSlice -> #seqSlice,
-    #seqSliceByKey -> #seqSliceByKey,
-    #first -> #first,
-    #last -> #last,
-    #minBy -> #seqSort,
-    #maxBy -> #seqSort,
-  };
-  kalloc(ctx, #prim(prim, args), span)
-}
+) = match plan.op {
+  #orderedValues -> k_prim(ctx, #seqOrderedValues, args, span),
+  #sort(_) -> {
+    src = args[ZERO_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+    has_kf = args.len >= SORT_KEY_FN_MIN_ARGS;
+    f0 = if order_plan_is_descending(plan) then SORT_FLAG_DESC else ZERO_INT;
+    flags = if has_kf then bitOr(f0, SORT_FLAG_HAS_KEY_FN) else f0;
+    (c1, fv) = k_i64(ctx, flags, span);
+    op_args = if has_kf {
+      kf = args[ONE_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+      [src, fv, kf]
+    } else { [src, fv] };
+    k_prim(c1, #seqSort, op_args, span)
+  },
+  #chunkBy -> k_prim(ctx, #seqChunkBy, args, span),
+  #seqSlice -> k_prim(ctx, #seqSlice, args, span),
+  #seqSliceByKey -> k_prim(ctx, #seqSliceByKey, args, span),
+  #first -> k_prim(ctx, #first, args, span),
+  #last -> k_prim(ctx, #last, args, span),
+  #minBy -> k_prim(ctx, #seqSort, args, span),
+  #maxBy -> k_prim(ctx, #seqSort, args, span),
+};
 
-/// Emits kernel `#prefixScan` with encoded scan-mode and identity flag literals.
+/// Emits kernel `#prefixScan` with encoded scan-mode flags, identity tag, and synthesized identity term when
+/// applicable.
 ///
-/// Mirrors `emit_kscan_op`.
+/// Mirrors `emit_kscan_op` in `kernel_bridge_r3_ops.rs`.
 emit_kscan_op(ctx: KernelLowerer, plan: CheckedScanPlan, args: [TermId], span: Span) -> (
   KernelLowerer,
   TermId,
@@ -48,18 +248,51 @@ emit_kscan_op(ctx: KernelLowerer, plan: CheckedScanPlan, args: [TermId], span: S
   (va2, iv) = val_int(va1, int_from_zed(scan_identity_tag(plan.identity)));
   (c1, ft) = kalloc(ctx with { va = va2 }, #lit(fv), span);
   (c2, it) = kalloc(c1, #lit(iv), span);
-  kalloc(c2, #prim(#prefixScan, args.push(ft).push(it)), span)
+  op_args0 = args.push(ft).push(it);
+  (c3, op_args1) = match plan.identity {
+    #noIdentity -> (c2, op_args0),
+    id -> {
+      (ca, synth) = k_scan_identity(c2, id, span);
+      (ca, op_args0.push(synth))
+    },
+  };
+  k_prim(c3, #prefixScan, op_args1, span)
 }
 
-/// Emits kernel `#join3` or `#joinNWay` with encoded Venn region policy flags.
+/// Emits kernel `#join3`, `#joinDiff`, or `#joinNWay` with encoded Venn region policy flags.
 ///
-/// Mirrors `emit_kjoin_op`.
+/// Mirrors `emit_kjoin_op` in `kernel_bridge_r3_ops.rs`.
 emit_kjoin_op(ctx: KernelLowerer, plan: CheckedJoinPlan, args: [TermId], span: Span) -> (
   KernelLowerer,
   TermId,
 ) {
   (va1, fv) = val_int(ctx.va, int_from_zed(encode_join_policy_flags(plan)));
   (c1, ft) = kalloc(ctx with { va = va1 }, #lit(fv), span);
-  prim: Prim = if plan.is_nway then #joinNWay else #join3;
-  kalloc(c1, #prim(prim, args.push(ft)), span)
+  if plan.is_nway {
+    nway_args = loop i {
+      initial .out: [TermId] = [ft];
+      while i < args.len;
+      a = args[i] else #outOfBounds -> TermId(raw: ZERO_INT);
+      out' = out.push(a);
+    }.out;
+    k_prim(c1, #joinNWay, nway_args, span)
+  } else if args.len >= JOIN3_HANDLER_ARG_COUNT {
+    l = args[ZERO_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+    r = args[ONE_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+    h0 = args[SORT_KEY_FN_MIN_ARGS] else #outOfBounds -> TermId(raw: ZERO_INT);
+    h1 = args[SORT_KEY_FN_MIN_ARGS + ONE_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+    h2 = args[JOIN3_HANDLER_ARG_COUNT - ONE_INT] else #outOfBounds -> TermId(raw: ZERO_INT);
+    k_prim(c1, #join3, [l, r, ft, h0, h1, h2], span)
+  } else { k_prim(c1, #join3, args.push(ft), span) }
+}
+
+/// Emits kernel `#joinDiff` with mode flag [mode].
+///
+/// Mirrors `JoinDiff` lowering in `kernel_bridge_r3_ops.rs`.
+emit_kjoin_diff(ctx: KernelLowerer, lhs: TermId, rhs: TermId, mode: int, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, mv) = k_i64(ctx, mode, span);
+  k_prim(c1, #joinDiff, [lhs, rhs, mv], span)
 }

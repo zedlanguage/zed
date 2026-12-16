@@ -1,17 +1,72 @@
 //! Two-phase kernel call-argument evaluation preserving strict written evaluation order before scattering
-//! into formal parameter slots (`R9-04c`).
+//! into formal parameter slots and evaluating dependent sibling parameter defaults (`R9-04c/A8`).
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_call_args.rs
 
+import intern.interner.{SymId};
+
+import kernel.value_types.{TermId, val_bool};
+
 import span.types.{Span};
+
+import syntax.ast.expr_ops.{CallArg, Param};
 
 import syntax.ast.ids.{ExprId};
 
 import check.elab.{ArgSource};
 
-import check.elab.kernel_bridge_step.{KCallKind, KStep, KernelLowerer};
+import check.elab.call_reorder.{reorder_bubbles_to_written, reorder_kernel_terms};
 
-/// Schedules two-phase kernel argument evaluation for call [call_id] onto [work].
+import check.elab.corpus_khelpers.{emit_kernel_atom_wrap};
+
+import check.elab.kernel_bridge_record.{wrap_kcall_atom_bubbles};
+
+import check.elab.kernel_bridge_step.{
+  KCallKind,
+  KStep,
+  KernelLowerer,
+  drain_terms,
+  emit_kprelude,
+  kalloc,
+  kbind_scope,
+  kernel_this_sym,
+  kfresh_sym,
+  krollback_scope,
+  pop_term,
+};
+
+import check.elab.lower_call_args.{collect_default_dep_slots, plan_two_phase_call_args};
+
+import check.s4_core.check_types.{AtomBubblePolicy, atom_bubble_is_none};
+
+/// Sentinel expression ID used on impossible out-of-bounds fallback paths.
+local INVALID_EXPR_ID = -1;
+
+/// Zero index constant for receiver slot lookups.
+local RECV_SLOT_IDX = 0;
+
+/// Iterative `zed-kernel` state for Option 2 two-phase call-argument lowering.
+///
+/// Mirrors `crates/zed-check/src/elab/kernel_call_args.rs::KCallArgsState`.
+struct KCallArgsState {
+  call_id: ExprId,
+  kind: KCallKind,
+  params: [Param],
+  is_method: bool,
+  param_offset: int,
+  explicit_slot_ids: [int],
+  default_slots: [(int, int, ExprId)],
+  needs_reorder: bool,
+  slots: [TermId | #none],
+  slot_syms: [SymId | #none],
+  phase1_lets: [(SymId, TermId)],
+  phase2_lets: [(SymId, TermId)],
+  sym_mark: int | #none,
+  span: Span,
+}
+
+/// Schedules two-phase kernel argument evaluation for call [call_id] onto [work], bracketing operand
+/// evaluation in `#pushNonTail` / `#popNonTail`.
 ///
 /// Mirrors `crates/zed-check/src/elab/kernel_call_args.rs::enter_kernel_two_phase_call`.
 enter_kernel_two_phase_call(
@@ -22,12 +77,293 @@ enter_kernel_two_phase_call(
   span: Span,
   work: [KStep],
 ) -> (KernelLowerer, [KStep]) {
-  w0 = work.push(#finishCall(call_id, kind, sources.len, span));
+  w0 = work.push(#finishCall(call_id, kind, sources.len, span)).push(#popNonTail);
   w1 = loop i {
     initial .w = w0;
     while i < sources.len;
-    src = sources[sources.len - 1 - i] else #outOfBounds -> #expr(-1);
+    src = sources[sources.len - 1 - i] else #outOfBounds -> #expr(INVALID_EXPR_ID);
     w' = w.push(#evalArg(src));
   }.w;
-  (ctx, w1)
+  (ctx, w1.push(#pushNonTail))
+}
+
+/// Constructs an initial [KCallArgsState] and written-order `[ArgSource]` list from formal [params] and
+/// surface [args].
+///
+/// Mirrors `plan_two_phase_call_args` setup in `enter_kernel_two_phase_call`.
+init_kcall_args_state(
+  call_id: ExprId,
+  kind: KCallKind,
+  params: [Param],
+  is_method: bool,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  span: Span,
+) -> (KCallArgsState, [ArgSource]) {
+  plan = plan_two_phase_call_args(call_id, params, is_method, receiver, args);
+  param_offset = match receiver { #none -> 0, _ -> 1 };
+  total_slots = param_offset + params.len;
+  default_slots = loop i {
+    initial .out: [(int, int, ExprId)] = [];
+    while i < plan.default_slots.len;
+    slot = plan.default_slots[i] else #outOfBounds -> -1;
+    p_idx = slot - param_offset;
+    out' = match params[p_idx] {
+      #outOfBounds -> out,
+      p -> match p.default { #none -> out, de -> out.push((slot, p_idx, de)) },
+    };
+  }.out;
+  needs_reorder = loop i {
+    initial .reord = false;
+    while i < plan.written_slots.len && !reord;
+    ws = plan.written_slots[i] else #outOfBounds -> i;
+    if ws != i {
+      reord' = true;
+    };
+  }.reord;
+  init_slots: [TermId | #none] = for _i in 0..<total_slots { #none };
+  init_syms: [SymId | #none] = for _i in 0..<total_slots { #none };
+  st = KCallArgsState(
+    call_id:,
+    kind:,
+    params:,
+    is_method:,
+    param_offset:,
+    explicit_slot_ids: plan.written_slots,
+    default_slots:,
+    needs_reorder:,
+    slots: init_slots,
+    slot_syms: init_syms,
+    phase1_lets: [],
+    phase2_lets: [],
+    sym_mark: #none,
+    span:,
+  );
+  (st, plan.written_sources)
+}
+
+/// Splits formal-slot atom bubbling policies into Phase-1 pre-default guards and Phase-2 post-default
+/// policies so formal-slot bubbling priority matches direct calls without defaults.
+///
+/// Mirrors `split_kernel_phase_bubbles` in `kernel_call_args.rs`.
+split_kernel_phase_bubbles(
+  slots: [TermId | #none],
+  explicit_slot_ids: [int],
+  dep_slots: Map(int, bool),
+  orig: [AtomBubblePolicy] | #none,
+) -> ([TermId], [AtomBubblePolicy], [AtomBubblePolicy] | #none) = match orig {
+  #none -> ([], [], #none),
+  policies -> if dep_slots.len == 0 { ([], [], #none) } else {
+    expl_set = loop i {
+      initial .m: Map(int, bool) = Map();
+      while i < explicit_slot_ids.len;
+      s = explicit_slot_ids[i] else #outOfBounds -> -1;
+      m' = m.set(s, true);
+    }.m;
+    st = loop slot {
+      initial .pre_a: [TermId] = [];
+      initial .pre_p: [AtomBubblePolicy] = [];
+      initial .post_p = policies;
+      while slot < slots.len;
+      if expl_set.contains(slot) {
+        mt = slots[slot] else #outOfBounds -> #none;
+        pol = policies[slot] else #outOfBounds -> #none;
+        (pa1, pp1, po1) = match mt {
+          #none -> (pre_a, pre_p, post_p),
+          t -> if !atom_bubble_is_none(pol) {
+            (pre_a.push(t), pre_p.push(pol), post_p.set(slot, #none) else #outOfBounds -> post_p)
+          } else { (pre_a, pre_p, post_p) },
+        };
+        pre_a' = pa1;
+        pre_p' = pp1;
+        post_p' = po1;
+      };
+    };
+    if st.pre_a.len == 0 { ([], [], #none) } else { (st.pre_a, st.pre_p, st.post_p) }
+  },
+};
+
+/// Finalizes a two-phase call state [st] once all Phase-1 explicit arguments and Phase-2 defaults have been
+/// bound, rolling back any temporary parameter scope.
+///
+/// Mirrors `finish_kernel_two_phase_term` in `kernel_call_args.rs`.
+finish_kernel_two_phase_term(ctx: KernelLowerer, st: KCallArgsState, vals: [TermId]) -> (
+  KernelLowerer,
+  [TermId],
+) {
+  c0 = match st.sym_mark { #none -> ctx, sm -> krollback_scope(ctx, sm) };
+  ordered = loop i {
+    initial .out: [TermId] = [];
+    while i < st.slots.len;
+    out' = match st.slots[i] { #outOfBounds -> out, #none -> out, t -> out.push(t) };
+  }.out;
+  has_defaults = st.default_slots.len > 0;
+  orig_bubbles = c0.typed.call_arg_bubbles.get(st.call_id) else #notFound -> #none;
+  (pre_args, pre_pols, post_pols) = if has_defaults {
+    dep_map = loop i {
+      initial .dm: Map(int, bool) = Map();
+      while i < st.default_slots.len;
+      dm' = match st.default_slots[i] {
+        #outOfBounds -> dm,
+        (_, _, def_expr) -> {
+          ds = collect_default_dep_slots(c0.ast, st.params, def_expr);
+          loop j {
+            initial .m = dm;
+            while j < ds.len;
+            s = ds[j] else #outOfBounds -> -1;
+            m' = m.set(s + st.param_offset, true);
+          }.m
+        },
+      };
+    }.dm;
+    split_kernel_phase_bubbles(st.slots, st.explicit_slot_ids, dep_map, orig_bubbles)
+  } else { ([], [], #none) };
+  (c1, v1) = finish_kcall_with_args(c0, st.call_id, st.kind, ordered, post_pols, st.span, vals);
+  (v2, body0) = pop_term(v1);
+  (c2, body1) = wrap_let_pairs_rev(c1, st.phase2_lets, body0, st.span);
+  (c3, body2) = if has_defaults && st.is_method {
+    match st.slots[RECV_SLOT_IDX] {
+      #outOfBounds -> (c2, body1),
+      #none -> (c2, body1),
+      recv_t -> kalloc(c2, #letBind(kernel_this_sym(), recv_t, body1), st.span),
+    }
+  } else { (c2, body1) };
+  (c4, body3) = if pre_args.len > 0 { wrap_kcall_atom_bubbles(c3, pre_args, pre_pols, body2, st.span) } else {
+    (c3, body2)
+  };
+  (c5, body4) = wrap_let_pairs_rev(c4, st.phase1_lets, body3, st.span);
+  (c5, v2.push(body4))
+}
+
+/// Drains [arg_count] argument terms and completes the call via [finish_kcall_with_args].
+///
+/// Mirrors `finish_kcall` in `kernel_call_args.rs`.
+finish_kcall(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  kind: KCallKind,
+  arg_count: int,
+  span: Span,
+  vals: [TermId],
+) -> (KernelLowerer, [TermId]) {
+  (v_rest, args) = drain_terms(vals, arg_count);
+  finish_kcall_with_args(ctx, call_id, kind, args, #none, span, v_rest)
+}
+
+/// Completes a kernel call for [kind] with evaluated [args] and optional [bubbles_override].
+///
+/// Mirrors `finish_kcall_with_args` in `kernel_call_args.rs`.
+finish_kcall_with_args(
+  ctx: KernelLowerer,
+  call_id: ExprId,
+  kind: KCallKind,
+  args: [TermId],
+  bubbles_override: [AtomBubblePolicy] | #none,
+  span: Span,
+  vals: [TermId],
+) -> (KernelLowerer, [TermId]) {
+  bubbles: [AtomBubblePolicy] | #none = match bubbles_override {
+    #none -> ctx.typed.call_arg_bubbles.get(call_id) else #notFound -> #none,
+    b -> b,
+  };
+  b_arr: [AtomBubblePolicy] = match bubbles { #none -> [], b -> b };
+  match kind {
+    #direct(sym) -> {
+      (c1, callee) = kalloc(ctx, #var(sym), span);
+      (c2, app_t) = kalloc(c1, #app(callee, args), span);
+      (c3, out_t) = wrap_kcall_atom_bubbles(c2, args, b_arr, app_t, span);
+      (c3, vals.push(out_t))
+    },
+    #indirect -> {
+      (v_rest, callee) = pop_term(vals);
+      perm = ctx.typed.indirect_call_arg_order.get(call_id) else #notFound -> #none;
+      (c_out, out_t) = match perm {
+        #none -> {
+          (c1, app_t) = kalloc(ctx, #app(callee, args), span);
+          wrap_kcall_atom_bubbles(c1, args, b_arr, app_t, span)
+        },
+        p -> if p.len == args.len {
+          emit_reordered_kindirect_call(ctx, callee, args, p, bubbles, span)
+        } else {
+          (c1, app_t) = kalloc(ctx, #app(callee, args), span);
+          wrap_kcall_atom_bubbles(c1, args, b_arr, app_t, span)
+        },
+      };
+      (c_out, v_rest.push(out_t))
+    },
+    #targetHasIntrinsic -> {
+      (va1, fv) = val_bool(ctx.va, false);
+      (c1, lit_t) = kalloc(ctx with { va = va1 }, #lit(fv), span);
+      (c1, vals.push(lit_t))
+    },
+    #atomWrap(name) -> {
+      perm = ctx.typed.indirect_call_arg_order.get(call_id) else #notFound -> #none;
+      (c1, out_t) = emit_kernel_atom_wrap(ctx, name, args, perm, span);
+      (c1, vals.push(out_t))
+    },
+    #prelude(name, cast_kind) -> {
+      (c1, pt) = emit_kprelude(ctx, name, cast_kind, args, span);
+      (c2, out_t) = wrap_kcall_atom_bubbles(c1, args, b_arr, pt, span);
+      (c2, vals.push(out_t))
+    },
+  }
+}
+
+/// Emits strict written-order `let` bindings before reordering indirect call arguments into formal slot
+/// order.
+///
+/// Mirrors `emit_reordered_kindirect_call` in `kernel_call_args.rs`.
+emit_reordered_kindirect_call(
+  ctx: KernelLowerer,
+  callee: TermId,
+  args: [TermId],
+  arg_to_slot: [int],
+  bubbles: [AtomBubblePolicy] | #none,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  st = loop i {
+    initial .c = ctx;
+    initial .lets: [(SymId, TermId)] = [];
+    initial .wvars: [TermId] = [];
+    while i < args.len;
+    t = args[i] else #outOfBounds -> TermId(raw: RECV_SLOT_IDX);
+    (c1, fresh) = kfresh_sym(c);
+    (c2, vt) = kalloc(c1, #var(fresh), span);
+    c' = c2;
+    lets' = lets.push((fresh, t));
+    wvars' = wvars.push(vt);
+  };
+  written_b = reorder_bubbles_to_written(arg_to_slot, bubbles);
+  b_arr: [AtomBubblePolicy] = match written_b { #none -> match bubbles { #none -> [], b -> b }, wb -> wb };
+  ordered = reorder_kernel_terms(arg_to_slot, st.wvars);
+  (c1, app_t) = kalloc(st.c, #app(callee, ordered), span);
+  (c2, guarded) = wrap_kcall_atom_bubbles(c1, st.wvars, b_arr, app_t, span);
+  wrap_let_pairs_rev(c2, st.lets, guarded, span)
+}
+
+/// Binds parameter [p] to synthetic symbol [sym] inside `ctx.scope_syms`.
+bind_kernel_param_sym(ctx: KernelLowerer, p: Param, sym: SymId) -> KernelLowerer = kbind_scope(
+  ctx,
+  p.name,
+  sym,
+);
+
+/// Wraps [body] in nested `Term::Let` bindings for [lets] in reverse order.
+local wrap_let_pairs_rev(ctx: KernelLowerer, lets: [(SymId, TermId)], body: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  n = lets.len;
+  st = loop i {
+    initial .c = ctx;
+    initial .cur = body;
+    while i < n;
+    (c1, cur1) = match lets[n - 1 - i] {
+      #outOfBounds -> (c, cur),
+      (nm, val) -> kalloc(c, #letBind(nm, val, cur), span),
+    };
+    c' = c1;
+    cur' = cur1;
+  };
+  (st.c, st.cur)
 }

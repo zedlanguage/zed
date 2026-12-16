@@ -1,19 +1,75 @@
-//! Worklist stack-frame helper operations for constant-stack recursive `.fold`/`.map` kernel lowering
-//! (`design/04-01 §5.3`).
+//! Worklist stack-frame helper operations, contraction, algebra dispatch, container-collection, and mid-tour
+//! abort phases backing constant-stack recursive `.fold`/`.map` kernel lowering (`design/04-01 §5.3`).
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/rec_kernel_ops.rs
 
-import kernel.value_types.{TermId};
+import intern.interner.{SymId};
+
+import kernel.term.{MatchArm, pat_alloc};
+
+import kernel.value_types.{TermId, val_int, val_unit};
+
+import num.int.{int_from_zed};
 
 import span.types.{Span};
 
-import check.elab.kernel_bridge_flow.gen_loop.{kint, kprim};
+import check.elab.kernel_bridge_flow.gen_loop.{kint, klet, kprim, ktuple_get, kvar};
 
-import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+
+import check.s4_core.plan_types.{AbortAtomCheck, RecShapeGraph, ShapeNode};
+
+/// Worklist opcode: enter a shape node.
+OP_ENTER = 0;
+
+/// Worklist opcode: rebuild a composite node after descending into children.
+OP_REBUILD = 1;
+
+/// Worklist opcode: apply a fold algebra callback to a contracted member value.
+OP_APPLY_ALG = 2;
+
+/// Worklist opcode: collect mapped/folded elements of an array container.
+OP_ARR_COLLECT = 3;
+
+/// Worklist opcode: collect mapped/folded values of a map container.
+OP_MAP_COLLECT = 4;
+
+/// Zero integer constant for tuple slot 0.
+local ZERO_INT = 0;
+
+/// One integer constant for tuple slot 1 and index increments.
+local ONE_INT = 1;
+
+/// Two integer constant for tuple slot 2.
+local TWO_INT = 2;
+
+/// Six synthetic symbols threaded through one step of the Z-combinator worklist driver.
+///
+/// Mirrors `StepSyms` in `rec_kernel.rs`.
+struct RecStepSyms {
+  step_sym: SymId,
+  wr_sym: SymId,
+  r_sym: SymId,
+  id_sym: SymId,
+  val_sym: SymId,
+  aux_sym: SymId,
+}
+
+/// Allocates a 4-tuple worklist frame `(op, id, val, aux)`.
+///
+/// Mirrors `kframe` in `rec_kernel_ops.rs`.
+kframe4(ctx: KernelLowerer, op: int, id: int, val_t: TermId, aux_t: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, op_t) = kint(ctx, op, span);
+  (c2, id_t) = kint(c1, id, span);
+  kalloc(c2, #tuple([op_t, id_t, val_t, aux_t]), span)
+}
 
 /// Pushes a 3-tuple worklist frame `(op_tag, node_idx, payload)` onto kernel stack term [stack_t].
 ///
-/// Mirrors `kpush_frame`.
+/// Mirrors `kpush_frame` (3-tuple form used by `rec_kernel_enter.zed`).
 kpush_frame(
   ctx: KernelLowerer,
   stack_t: TermId,
@@ -28,11 +84,350 @@ kpush_frame(
   kprim(c3, #arrayPush, [stack_t, fr_t], span)
 }
 
+/// Pushes a 4-tuple worklist frame `(op, id, val, aux)` onto kernel work stack [work_t].
+///
+/// Mirrors `kpush_frame` in `rec_kernel_ops.rs`.
+kpush_frame4(
+  ctx: KernelLowerer,
+  work_t: TermId,
+  op: int,
+  id: int,
+  val_t: TermId,
+  aux_t: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, fr_t) = kframe4(ctx, op, id, val_t, aux_t, span);
+  kprim(c1, #arrayPush, [work_t, fr_t], span)
+}
+
 /// Builds the next `(work_stack, val_stack)` pair returned by one step of a kernel worklist `Term::Gen`.
 ///
-/// Mirrors `tail_step`.
+/// Mirrors `tail_step` (tuple form used by `rec_kernel_enter.zed`).
 tail_step(ctx: KernelLowerer, work_t: TermId, val_t: TermId, span: Span) -> (KernelLowerer, TermId) = kalloc(
   ctx,
   #tuple([work_t, val_t]),
   span,
 );
+
+/// Emits a tail call `step_sym(w, r)` continuing the Z-combinator worklist loop.
+///
+/// Mirrors `tail_step` in `rec_kernel_ops.rs`.
+tail_step_call(ctx: KernelLowerer, step_sym: SymId, w_t: TermId, r_t: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, callee) = kvar(ctx, step_sym, span);
+  kalloc(c1, #app(callee, [w_t, r_t]), span)
+}
+
+/// Constructs a `MatchArm` matching integer literal [n] with body [body].
+///
+/// Mirrors `int_arm` in `rec_kernel_ops.rs`.
+int_arm(ctx: KernelLowerer, n: int, body: TermId) -> (KernelLowerer, MatchArm) {
+  (va1, iv) = val_int(ctx.va, int_from_zed(n));
+  (ar1, pat) = pat_alloc(ctx.arena, #lit(iv));
+  (ctx with { va = va1, arena = ar1 }, MatchArm(pattern: pat, body:))
+}
+
+/// Wraps [ok_cont] with a mid-tour abort check returning [out_sym] immediately when it matches [chk].
+///
+/// Mirrors `wrap_kabort_check` in `rec_kernel_ops.rs`.
+wrap_kabort_check(ctx: KernelLowerer, out_sym: SymId, chk: AbortAtomCheck, ok_cont: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, abort_ret) = kvar(ctx, out_sym, span);
+  (c2, arms0) = match chk {
+    #anyAtom -> {
+      (ar1, pa) = pat_alloc(c1.arena, #anyAtom(#none));
+      base_arms: [MatchArm] = [MatchArm(pattern: pa, body: abort_ret)];
+      (c1 with { arena = ar1 }, base_arms)
+    },
+    #specificAtoms(tags) -> {
+      st = loop i {
+        initial .c = c1;
+        initial .arms: [MatchArm] = [];
+        while i < tags.len;
+        tag = tags[i] else #outOfBounds -> SymId(raw: ZERO_INT);
+        (ar1, p0) = pat_alloc(c.arena, #atom(tag, []));
+        (ar2, pw_in) = pat_alloc(ar1, #wildcard);
+        (ar3, p1) = pat_alloc(ar2, #atom(tag, [pw_in]));
+        c' = c with { arena = ar3 };
+        arms' = arms
+          .push(MatchArm(pattern: p0, body: abort_ret))
+          .push(MatchArm(pattern: p1, body: abort_ret));
+      };
+      (st.c, st.arms)
+    },
+  };
+  (ar_w, pw) = pat_alloc(c2.arena, #wildcard);
+  arms = arms0.push(MatchArm(pattern: pw, body: ok_cont));
+  (c3, scrut) = kvar(c2 with { arena = ar_w }, out_sym, span);
+  kalloc(c3, #matchExpr(scrut, arms), span)
+}
+
+/// Pop descriptor `(p_sym, p_term, next_r_sym, item_sym)` for one `ArrayPop` off the result stack.
+struct PopResBind { p_sym: SymId, p_term: TermId, next_r: SymId, item_sym: SymId }
+
+/// Prepares [k] `ArrayPop` bindings off result stack [r_sym], returning
+/// `(ctx, cur_r_term, item_terms, binds)`.
+///
+/// Mirrors the setup phase of `pop_k_res_and` in `rec_kernel_ops.rs`.
+pop_k_res_prep(ctx: KernelLowerer, r_sym: SymId, k: int, span: Span) -> (
+  KernelLowerer,
+  TermId,
+  [TermId],
+  [PopResBind],
+) {
+  st = loop i {
+    initial .c = ctx;
+    initial .cur_r = r_sym;
+    initial .binds: [PopResBind] = [];
+    initial .rev_syms: [SymId] = [];
+    while i < k;
+    (c1, p_sym) = kfresh_sym(c);
+    (c2, next_r) = kfresh_sym(c1);
+    (c3, item_sym) = kfresh_sym(c2);
+    (c4, rv) = kvar(c3, cur_r, span);
+    (c5, p_term) = kprim(c4, #arrayPop, [rv], span);
+    c' = c5;
+    cur_r' = next_r;
+    binds' = binds.push(PopResBind(p_sym:, p_term:, next_r:, item_sym:));
+    rev_syms' = rev_syms.push(item_sym);
+  };
+  items_st = loop j {
+    initial .c = st.c;
+    initial .out: [TermId] = [];
+    while j < st.rev_syms.len;
+    idx = st.rev_syms.len - ONE_INT - j;
+    s = st.rev_syms[idx] else #outOfBounds -> SymId(raw: ZERO_INT);
+    (c1, sv) = kvar(c, s, span);
+    c' = c1;
+    out' = out.push(sv);
+  };
+  (c_end, cur_r_t) = kvar(items_st.c, st.cur_r, span);
+  (c_end, cur_r_t, items_st.out, st.binds)
+}
+
+/// Wraps [body] with the nested `let` bindings recorded by [pop_k_res_prep].
+pop_k_res_wrap(ctx: KernelLowerer, binds: [PopResBind], body: TermId, span: Span) -> (KernelLowerer, TermId) {
+  res = loop k {
+    initial .c = ctx;
+    initial .cur = body;
+    while k < binds.len;
+    idx = binds.len - ONE_INT - k;
+    (c_n, cur_n) = match binds[idx] {
+      #outOfBounds -> (c, cur),
+      b -> {
+        (c1, pv1) = kvar(c, b.p_sym, span);
+        (c2, g1) = ktuple_get(c1, pv1, ONE_INT, span);
+        (c3, b2) = klet(c2, b.item_sym, g1, cur, span);
+        (c4, pv0) = kvar(c3, b.p_sym, span);
+        (c5, g0) = ktuple_get(c4, pv0, ZERO_INT, span);
+        (c6, b1) = klet(c5, b.next_r, g0, b2, span);
+        klet(c6, b.p_sym, b.p_term, b1, span)
+      },
+    };
+    c' = c_n;
+    cur' = cur_n;
+  };
+  (res.c, res.cur)
+}
+
+/// Emits the `OP_REBUILD` dispatch `Match` over all node IDs in [shape].
+///
+/// Mirrors `build_krebuild_dispatch` in `rec_kernel_ops.rs`.
+build_krebuild_dispatch(ctx: KernelLowerer, shape: RecShapeGraph, ssyms: RecStepSyms, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  st = loop nid {
+    initial .c = ctx;
+    initial .arms: [MatchArm] = [];
+    while nid < shape.nodes.len;
+    nd = shape.nodes[nid] else #outOfBounds -> #passThrough;
+    (c1, body) = emit_krebuild_node(c, nd, ssyms, span);
+    (c2, arm) = int_arm(c1, nid, body);
+    c' = c2;
+    arms' = arms.push(arm);
+  };
+  (c1, wr_v) = kvar(st.c, ssyms.wr_sym, span);
+  (c2, r_v) = kvar(c1, ssyms.r_sym, span);
+  (c3, fallback) = tail_step_call(c2, ssyms.step_sym, wr_v, r_v, span);
+  (ar1, pw) = pat_alloc(c3.arena, #wildcard);
+  arms = st.arms.push(MatchArm(pattern: pw, body: fallback));
+  (c4, scrut) = kvar(c3 with { arena = ar1 }, ssyms.id_sym, span);
+  kalloc(c4, #matchExpr(scrut, arms), span)
+}
+
+/// Emits the rebuild body for one [snode] (`#atom`, `#tuple`, `#record`, or passthrough).
+///
+/// Mirrors `emit_krebuild_node` in `rec_kernel_ops.rs`.
+local emit_krebuild_node(ctx: KernelLowerer, snode: ShapeNode, ssyms: RecStepSyms, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = match snode {
+  #atom(tag, slots) -> {
+    (c1, cur_r, items, binds) = pop_k_res_prep(ctx, ssyms.r_sym, slots.len, span);
+    (c2, built) = kalloc(c1, #atom(tag, items), span);
+    (c3, r1) = kprim(c2, #arrayPush, [cur_r, built], span);
+    (c4, wr_v) = kvar(c3, ssyms.wr_sym, span);
+    (c5, body) = tail_step_call(c4, ssyms.step_sym, wr_v, r1, span);
+    pop_k_res_wrap(c5, binds, body, span)
+  },
+  #tuple(elems) -> {
+    (c1, cur_r, items, binds) = pop_k_res_prep(ctx, ssyms.r_sym, elems.len, span);
+    (c2, built) = kalloc(c1, #tuple(items), span);
+    (c3, r1) = kprim(c2, #arrayPush, [cur_r, built], span);
+    (c4, wr_v) = kvar(c3, ssyms.wr_sym, span);
+    (c5, body) = tail_step_call(c4, ssyms.step_sym, wr_v, r1, span);
+    pop_k_res_wrap(c5, binds, body, span)
+  },
+  #record(fields) -> {
+    (c1, cur_r, items, binds) = pop_k_res_prep(ctx, ssyms.r_sym, fields.len, span);
+    pairs = loop i {
+      initial .out: [{ name: SymId, term: TermId }] = [];
+      while i < fields.len;
+      (fname, _) = fields[i] else #outOfBounds -> (SymId(raw: ZERO_INT), ZERO_INT);
+      it = items[i] else #outOfBounds -> TermId(raw: ZERO_INT);
+      out' = out.push({ name: fname, term: it });
+    }.out;
+    (c2, built) = kalloc(c1, #record(pairs), span);
+    (c3, r1) = kprim(c2, #arrayPush, [cur_r, built], span);
+    (c4, wr_v) = kvar(c3, ssyms.wr_sym, span);
+    (c5, body) = tail_step_call(c4, ssyms.step_sym, wr_v, r1, span);
+    pop_k_res_wrap(c5, binds, body, span)
+  },
+  _ -> {
+    (c1, wr_v) = kvar(ctx, ssyms.wr_sym, span);
+    (c2, r_v) = kvar(c1, ssyms.r_sym, span);
+    tail_step_call(c2, ssyms.step_sym, wr_v, r_v, span)
+  },
+};
+
+/// Emits the `OP_APPLY_ALG` dispatch `Match` invoking each SCC member's algebra callback.
+///
+/// Mirrors `build_kalg_dispatch` in `rec_kernel_ops.rs`.
+build_kalg_dispatch(
+  ctx: KernelLowerer,
+  shape: RecShapeGraph,
+  ssyms: RecStepSyms,
+  cb_syms: [SymId],
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  st = loop m_idx {
+    initial .c = ctx;
+    initial .arms: [MatchArm] = [];
+    while m_idx < shape.members.len;
+    alg_s = cb_syms[m_idx] else #outOfBounds -> ssyms.r_sym;
+    (c1, cur_r, items, binds) = pop_k_res_prep(c, ssyms.r_sym, ONE_INT, span);
+    lv = items[ZERO_INT] else #outOfBounds -> cur_r;
+    (c2, out_s) = kfresh_sym(c1);
+    (c3, callee) = kvar(c2, alg_s, span);
+    (c4, app_t) = kalloc(c3, #app(callee, [lv]), span);
+    (c5, ov) = kvar(c4, out_s, span);
+    (c6, r1) = kprim(c5, #arrayPush, [cur_r, ov], span);
+    (c7, wr_v) = kvar(c6, ssyms.wr_sym, span);
+    (c8, cont0) = tail_step_call(c7, ssyms.step_sym, wr_v, r1, span);
+    (c9, cont1) = match shape.members[m_idx] {
+      #outOfBounds -> (c8, cont0),
+      mem -> match mem.abort_atoms {
+        #none -> (c8, cont0),
+        chk -> wrap_kabort_check(c8, out_s, chk, cont0, span),
+      },
+    };
+    (c10, body0) = klet(c9, out_s, app_t, cont1, span);
+    (c11, body) = pop_k_res_wrap(c10, binds, body0, span);
+    (c12, arm) = int_arm(c11, m_idx, body);
+    c' = c12;
+    arms' = arms.push(arm);
+  };
+  (c1, wr_v) = kvar(st.c, ssyms.wr_sym, span);
+  (c2, r_v) = kvar(c1, ssyms.r_sym, span);
+  (c3, fallback) = tail_step_call(c2, ssyms.step_sym, wr_v, r_v, span);
+  (ar1, pw) = pat_alloc(c3.arena, #wildcard);
+  arms = st.arms.push(MatchArm(pattern: pw, body: fallback));
+  (c4, scrut) = kvar(c3 with { arena = ar1 }, ssyms.id_sym, span);
+  kalloc(c4, #matchExpr(scrut, arms), span)
+}
+
+/// Emits the `OP_ARR_COLLECT` arm accumulating mapped/folded array elements one step at a time.
+///
+/// Mirrors `build_karr_collect_arm` in `rec_kernel_ops.rs`.
+build_karr_collect_arm(ctx: KernelLowerer, ssyms: RecStepSyms, span: Span) -> (KernelLowerer, TermId) {
+  (c1, cur_r, items, binds) = pop_k_res_prep(ctx, ssyms.r_sym, ONE_INT, span);
+  item_r = items[ZERO_INT] else #outOfBounds -> cur_r;
+  (c2, acc_s) = kfresh_sym(c1);
+  (c3, vv0) = kvar(c2, ssyms.val_sym, span);
+  (c4, arr_v) = ktuple_get(c3, vv0, ZERO_INT, span);
+  (c5, vv1) = kvar(c4, ssyms.val_sym, span);
+  (c6, idx) = ktuple_get(c5, vv1, ONE_INT, span);
+  (c7, len) = kprim(c6, #arrayLen, [arr_v], span);
+  (c8, more) = kprim(c7, #lt, [idx, len], span);
+  (va1, uv) = val_unit(c8.va);
+  (c9, unit_t) = kalloc(c8 with { va = va1 }, #lit(uv), span);
+  (c10, one_t) = kint(c9, ONE_INT, span);
+  (c11, idx1) = kprim(c10, #add, [idx, one_t], span);
+  (c12, st1) = kalloc(c11, #tuple([arr_v, idx1]), span);
+  (c13, c_op) = kint(c12, OP_ARR_COLLECT, span);
+  (c14, id_v) = kvar(c13, ssyms.id_sym, span);
+  (c15, acc_v) = kvar(c14, acc_s, span);
+  (c16, fr_c) = kalloc(c15, #tuple([c_op, id_v, st1, acc_v]), span);
+  (c17, wr_v) = kvar(c16, ssyms.wr_sym, span);
+  (c18, w1) = kprim(c17, #arrayPush, [wr_v, fr_c], span);
+  (c19, next_it) = kprim(c18, #tupleGet, [arr_v, idx], span);
+  (c20, e_op) = kint(c19, OP_ENTER, span);
+  (c21, fr_e) = kalloc(c20, #tuple([e_op, id_v, next_it, unit_t]), span);
+  (c22, w2) = kprim(c21, #arrayPush, [w1, fr_e], span);
+  (c23, then_br) = tail_step_call(c22, ssyms.step_sym, w2, cur_r, span);
+  (c24, pushed_acc) = kprim(c23, #arrayPush, [cur_r, acc_v], span);
+  (c25, else_br) = tail_step_call(c24, ssyms.step_sym, wr_v, pushed_acc, span);
+  (c26, br) = kalloc(c25, #ifExpr(more, then_br, else_br), span);
+  (c27, aux_v) = kvar(c26, ssyms.aux_sym, span);
+  (c28, acc_next) = kprim(c27, #arrayPush, [aux_v, item_r], span);
+  (c29, body) = klet(c28, acc_s, acc_next, br, span);
+  pop_k_res_wrap(c29, binds, body, span)
+}
+
+/// Emits the `OP_MAP_COLLECT` arm inserting mapped/folded map entries one step at a time.
+///
+/// Mirrors `build_kmap_collect_arm` in `rec_kernel_ops.rs`.
+build_kmap_collect_arm(ctx: KernelLowerer, ssyms: RecStepSyms, span: Span) -> (KernelLowerer, TermId) {
+  (c1, cur_r, items, binds) = pop_k_res_prep(ctx, ssyms.r_sym, ONE_INT, span);
+  val_r = items[ZERO_INT] else #outOfBounds -> cur_r;
+  (c2, map_s) = kfresh_sym(c1);
+  (c3, vv0) = kvar(c2, ssyms.val_sym, span);
+  (c4, keys) = ktuple_get(c3, vv0, ZERO_INT, span);
+  (c5, vv1) = kvar(c4, ssyms.val_sym, span);
+  (c6, mvals) = ktuple_get(c5, vv1, ONE_INT, span);
+  (c7, vv2) = kvar(c6, ssyms.val_sym, span);
+  (c8, idx) = ktuple_get(c7, vv2, TWO_INT, span);
+  (c9, one_a) = kint(c8, ONE_INT, span);
+  (c10, prev_i) = kprim(c9, #sub, [idx, one_a], span);
+  (c11, key_v) = kprim(c10, #tupleGet, [keys, prev_i], span);
+  (c12, len) = kprim(c11, #arrayLen, [keys], span);
+  (c13, more) = kprim(c12, #lt, [idx, len], span);
+  (va1, uv) = val_unit(c13.va);
+  (c14, unit_t) = kalloc(c13 with { va = va1 }, #lit(uv), span);
+  (c15, one_b) = kint(c14, ONE_INT, span);
+  (c16, idx1) = kprim(c15, #add, [idx, one_b], span);
+  (c17, st1) = kalloc(c16, #tuple([keys, mvals, idx1]), span);
+  (c18, c_op) = kint(c17, OP_MAP_COLLECT, span);
+  (c19, id_v) = kvar(c18, ssyms.id_sym, span);
+  (c20, map_v) = kvar(c19, map_s, span);
+  (c21, fr_c) = kalloc(c20, #tuple([c_op, id_v, st1, map_v]), span);
+  (c22, wr_v) = kvar(c21, ssyms.wr_sym, span);
+  (c23, w1) = kprim(c22, #arrayPush, [wr_v, fr_c], span);
+  (c24, next_v) = kprim(c23, #tupleGet, [mvals, idx], span);
+  (c25, e_op) = kint(c24, OP_ENTER, span);
+  (c26, fr_e) = kalloc(c25, #tuple([e_op, id_v, next_v, unit_t]), span);
+  (c27, w2) = kprim(c26, #arrayPush, [w1, fr_e], span);
+  (c28, then_br) = tail_step_call(c27, ssyms.step_sym, w2, cur_r, span);
+  (c29, pushed_m) = kprim(c28, #arrayPush, [cur_r, map_v], span);
+  (c30, else_br) = tail_step_call(c29, ssyms.step_sym, wr_v, pushed_m, span);
+  (c31, br) = kalloc(c30, #ifExpr(more, then_br, else_br), span);
+  (c32, aux_v) = kvar(c31, ssyms.aux_sym, span);
+  (c33, map_next) = kprim(c32, #mapSet, [aux_v, key_v, val_r], span);
+  (c34, body) = klet(c33, map_s, map_next, br, span);
+  pop_k_res_wrap(c34, binds, body, span)
+}

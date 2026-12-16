@@ -1,24 +1,60 @@
-//! Condition and let-binding wrapper frames for kernel decision-tree pattern lowering.
+//! Kernel pattern condition, scalar literal decoding, wrap-frame, and `is` / range test emitters backing
+//! `kernel_bridge_pat_ext`.
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_pat_cond.rs
 
-import intern.interner.{SymId};
+import intern.interner.{SymId, interner_resolve};
 
-import kernel.value_types.{TermId};
+import kernel.term.{MatchArm, PatNode, pat_alloc};
+
+import kernel.value_types.{TermId, ValId, val_atom, val_bool, val_f64, val_int, val_rat, val_str, val_unit};
+
+import num.int.{int_from_zed};
 
 import span.types.{Span};
 
+import syntax.ast.{arena_pat, arena_ty};
+
+import syntax.ast.expr_ops.{RangeKind};
+
+import syntax.ast.ids.{PatId, TypeId};
+
+import check.elab.{ElabError};
+
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc};
 
+import check.s4_core.util.{parse_float_lexeme, parse_int_lexeme, parse_rat_lit, unescape_string_lit};
+
+/// Default zero fallback for malformed integer literal patterns.
+local ZERO_INT = 0;
+
 /// Wrapper frame applied inside-out around a match arm body when lowering complex patterns (`#record`,
-/// `#range`, `#list`, `#is`, `where` guards).
+/// `#range`, `#list`, `#is`, `where` guards, nested `#or`).
 ///
 /// Mirrors `crates/zed-check/src/elab/kernel_bridge_pat_cond.rs::WrapFrame`.
+type WrapFrame = #letBind(SymId, TermId)
+  | #guardIf(TermId)
+  | #matchLit(TermId, ValId, TermId)
+  | #matchAtom(TermId, SymId, SymId | #none, TermId)
+  | #notAtom(TermId, TermId);
+
+/// Allocates a two-arm kernel `#matchExpr` matching [first_pat] -> [first_body] and `#wildcard` ->
+/// [else_body].
 ///
-/// ## Variants
-/// - [#letBind]: Wraps body in `Term::Let { name, value, body }`.
-/// - [#guardIf]: Wraps body in `Term::If { cond, then: body, else: fallback }`.
-type WrapFrame = #letBind(SymId, TermId) | #guardIf(TermId);
+/// Mirrors `alloc_two_arm_match` in `kernel_bridge_pat_cond.rs`.
+alloc_two_arm_match(
+  ctx: KernelLowerer,
+  scrutinee: TermId,
+  first_pat: PatNode,
+  first_body: TermId,
+  else_body: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (ta1, p1) = pat_alloc(ctx.arena, first_pat);
+  (ta2, pw) = pat_alloc(ta1, #wildcard);
+  arms = [MatchArm(pattern: p1, body: first_body), MatchArm(pattern: pw, body: else_body)];
+  kalloc(ctx with { arena = ta2 }, #matchExpr(scrutinee, arms), span)
+}
 
 /// Applies [frames] in reverse order around [arm_body], falling back to [fallback] whenever a `#guardIf`
 /// condition evaluates to `false`.
@@ -31,17 +67,179 @@ apply_wrap_frames(
   fallback: TermId,
   span: Span,
 ) -> (KernelLowerer, TermId) {
+  nf = frames.len;
   st = loop i {
     initial .c = ctx;
     initial .cur = arm_body;
-    while i < frames.len;
-    fr = frames[frames.len - 1 - i] else #outOfBounds -> #guardIf(TermId(raw: 0));
-    (c1, nxt) = match fr {
+    while i < nf;
+    (c1, nxt) = match frames[nf - 1 - i] {
+      #outOfBounds -> (c, cur),
       #letBind(sym, val_t) -> kalloc(c, #letBind(sym, val_t, cur), span),
       #guardIf(cond_t) -> kalloc(c, #ifExpr(cond_t, cur, fallback), span),
+      #matchLit(scrut, lit_v, fail_t) -> alloc_two_arm_match(c, scrut, #lit(lit_v), cur, fail_t, span),
+      #matchAtom(scrut, name, pay_sym, fail_t) -> match pay_sym {
+        #none -> alloc_two_arm_match(c, scrut, #atom(name, []), cur, fail_t, span),
+        ps -> {
+          (ta1, bp) = pat_alloc(c.arena, #bind(ps));
+          alloc_two_arm_match(c with { arena = ta1 }, scrut, #atom(name, [bp]), cur, fail_t, span)
+        },
+      },
+      #notAtom(scrut, fail_t) -> alloc_two_arm_match(c, scrut, #anyAtom(#none), fail_t, cur, span),
     };
     c' = c1;
     cur' = nxt;
   };
   (st.c, st.cur)
 }
+
+/// Decodes a scalar literal pattern [pid] into a kernel `ValId`, or `#none` for non-scalar patterns.
+///
+/// Mirrors `scalar_pat_kvalue` in `kernel_bridge_pat_cond.rs`.
+scalar_pat_kvalue(ctx: KernelLowerer, pid: PatId) -> (KernelLowerer, ValId | #none) = match arena_pat(
+  ctx.ast,
+  pid,
+) {
+  #bool(v) -> {
+    (va1, vid) = val_bool(ctx.va, v);
+    (ctx with { va = va1 }, vid)
+  },
+  #int(pi) -> {
+    txt = interner_resolve(ctx.interner, pi.text) else #none -> "0";
+    n = parse_int_lexeme(txt, pi.neg) else #none -> ZERO_INT;
+    (va1, vid) = val_int(ctx.va, int_from_zed(n));
+    (ctx with { va = va1 }, vid)
+  },
+  #rat(pr) -> {
+    raw = interner_resolve(ctx.interner, pr.text) else #none -> "0r";
+    full = if pr.neg then "-" ++ raw else raw;
+    match parse_rat_lit(full) {
+      #none -> (ctx, #none),
+      r -> {
+        (va1, vid) = val_rat(ctx.va, r);
+        (ctx with { va = va1 }, vid)
+      },
+    }
+  },
+  #float(pf) -> {
+    txt = interner_resolve(ctx.interner, pf.text) else #none -> "0.0";
+    match parse_float_lexeme(txt, pf.neg) {
+      #none -> (ctx, #none),
+      (fv, _) -> {
+        (va1, vid) = val_f64(ctx.va, fv);
+        (ctx with { va = va1 }, vid)
+      },
+    }
+  },
+  #string(sym) -> {
+    raw = interner_resolve(ctx.interner, sym) else #none -> "";
+    s = unescape_string_lit(raw) else #none -> raw;
+    (va1, vid) = val_str(ctx.va, s);
+    (ctx with { va = va1 }, vid)
+  },
+  #tuple(items) -> if items.len == 0 {
+    (va1, vid) = val_unit(ctx.va);
+    (ctx with { va = va1 }, vid)
+  } else { (ctx, #none) },
+  _ -> (ctx, #none),
+};
+
+/// Decodes a range-pattern bound [pid] as an integer, returning `#err` on non-integer bounds.
+local kpat_int_bound(ctx: KernelLowerer, pid: PatId, span: Span) -> int | #err(ElabError) = match arena_pat(
+  ctx.ast,
+  pid,
+) {
+  #int(pi) -> match interner_resolve(ctx.interner, pi.text) {
+    #none -> #err(#unsupportedExpr("non-integer range pattern bound", span)),
+    raw -> match parse_int_lexeme(raw, pi.neg) {
+      #none -> #err(#unsupportedExpr("non-integer range pattern bound", span)),
+      n -> n,
+    },
+  },
+  _ -> #err(#unsupportedExpr("non-integer range pattern bound", span)),
+};
+
+/// Emits a boolean kernel condition testing `val in low ..< high` or `low ..= high` (or `low..`).
+///
+/// Mirrors `emit_krange_cond` in `kernel_bridge_pat_cond.rs`.
+emit_krange_cond(
+  ctx: KernelLowerer,
+  val: TermId,
+  low: PatId,
+  kind: RangeKind,
+  high: PatId | #none,
+  span: Span,
+) -> (KernelLowerer, TermId) | #err(ElabError) = match kpat_int_bound(ctx, low, span) {
+  #err(e) -> #err(e),
+  lo_n -> {
+    (va1, lo_v) = val_int(ctx.va, int_from_zed(lo_n));
+    (c1, lo_t) = kalloc(ctx with { va = va1 }, #lit(lo_v), span);
+    (c2, ge_lo) = kalloc(c1, #prim(#ge, [val, lo_t]), span);
+    match high {
+      #none -> (c2, ge_lo),
+      hi_pid -> match kpat_int_bound(c2, hi_pid, span) {
+        #err(e) -> #err(e),
+        hi_n -> {
+          (va2, hi_v) = val_int(c2.va, int_from_zed(hi_n));
+          (c3, hi_t) = kalloc(c2 with { va = va2 }, #lit(hi_v), span);
+          op = match kind { #below -> #lt, _ -> #le };
+          (c4, hi_cmp) = kalloc(c3, #prim(op, [val, hi_t]), span);
+          (va3, fv) = val_bool(c4.va, false);
+          (c5, f_lit) = kalloc(c4 with { va = va3 }, #lit(fv), span);
+          kalloc(c5, #ifExpr(ge_lo, hi_cmp, f_lit), span)
+        },
+      },
+    }
+  },
+};
+
+/// Emits a boolean kernel condition testing `val is ast_ty` for atom, any-atom, literal, and scalar carrier
+/// patterns.
+///
+/// Mirrors `emit_kis_pat_cond` in `kernel_bridge_pat_cond.rs`.
+emit_kis_pat_cond(ctx: KernelLowerer, val: TermId, ast_ty: TypeId, span: Span) -> (KernelLowerer, TermId)
+  | #err(ElabError) = match arena_ty(ctx.ast, ast_ty) {
+  #atom(sym) -> {
+    (va1, av) = val_atom(ctx.va, sym);
+    (c1, tag_lit) = kalloc(ctx with { va = va1 }, #lit(av), span);
+    kalloc(c1, #prim(#isAtom, [val, tag_lit]), span)
+  },
+  #anyAtom -> {
+    (va1, tv) = val_bool(ctx.va, true);
+    (va2, fv) = val_bool(va1, false);
+    (c1, t_lit) = kalloc(ctx with { va = va2 }, #lit(tv), span);
+    (c2, f_lit) = kalloc(c1, #lit(fv), span);
+    alloc_two_arm_match(c2, val, #anyAtom(#none), t_lit, f_lit, span)
+  },
+  #litBool(b) -> {
+    (va1, bv) = val_bool(ctx.va, b);
+    (c1, lit_t) = kalloc(ctx with { va = va1 }, #lit(bv), span);
+    kalloc(c1, #prim(#eq, [val, lit_t]), span)
+  },
+  #litInt(li) -> {
+    txt = interner_resolve(ctx.interner, li.text) else #none -> "0";
+    n = parse_int_lexeme(txt, li.neg) else #none -> ZERO_INT;
+    (va1, iv) = val_int(ctx.va, int_from_zed(n));
+    (c1, lit_t) = kalloc(ctx with { va = va1 }, #lit(iv), span);
+    kalloc(c1, #prim(#eq, [val, lit_t]), span)
+  },
+  #name(path) -> if path.len == 1 {
+    nm = match path[0] { #outOfBounds -> "", s -> interner_resolve(ctx.interner, s) else #none -> "" };
+    is_scalar = nm == "int"
+      || nm == "bool"
+      || nm == "f64"
+      || nm == "f32"
+      || nm == "rat"
+      || nm == "Utf8String"
+      || nm == "String"
+      || nm == "Bytes"
+      || nm == "Unit";
+    if is_scalar {
+      (va1, fv) = val_bool(ctx.va, false);
+      (va2, tv) = val_bool(va1, true);
+      (c1, f_lit) = kalloc(ctx with { va = va2 }, #lit(fv), span);
+      (c2, t_lit) = kalloc(c1, #lit(tv), span);
+      alloc_two_arm_match(c2, val, #anyAtom(#none), f_lit, t_lit, span)
+    } else { #err(#unsupportedExpr("dynamic non-atom `is` match pattern", span)) }
+  } else { #err(#unsupportedExpr("dynamic non-atom `is` match pattern", span)) },
+  _ -> #err(#unsupportedExpr("dynamic non-atom `is` match pattern", span)),
+};

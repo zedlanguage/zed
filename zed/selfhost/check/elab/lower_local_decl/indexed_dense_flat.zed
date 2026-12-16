@@ -127,7 +127,7 @@ local lower_flat_clause(
   lower_flat_steps(ctx, name, buf_fact, geo, keys, sched, 0, value, kvals, buf, span)
 }
 
-/// Collects binder symbols from [keys] (using placeholder `0` for expression keys).
+/// Collects binder symbols from `keys` (using sentinel `0` for expression keys).
 local collect_bound_key_syms(keys: [IndexKey]) -> [SymId] = loop i {
   initial .out: [SymId] = [];
   while i < keys.len;

@@ -3,9 +3,13 @@
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_remap.rs
 
-import kernel.term.{DiscardMode, ReindexWitness};
+import domains.injective.types.{catalog_entry_number};
 
-import kernel.term_prim.{ClassesMode};
+import intern.interner.{SymId};
+
+import kernel.term.{DiscardMode, MatchArm, ReindexWitness, pat_alloc};
+
+import kernel.term_prim.{ClassesMode, Prim};
 
 import kernel.value_types.{TermId};
 
@@ -17,15 +21,33 @@ import syntax.ast.ids.{ExprId};
 
 import zir.remap.{ZirClassesMode};
 
+import check.elab.{ArgSource};
+
 import check.elab.kernel_bridge_step.{KRemapStep, KStep, KernelLowerer, drain_terms, kalloc, kfresh_sym};
 
 import check.elab.lower_local_decl.order.kernel_order.{raw_karg_sources};
 
 import check.s4_core.plan_types.{RemapPlan};
 
-/// Schedules kernel lowering for a checked `RemapPlan` operation onto [work].
+/// Sentinel expression ID used on impossible out-of-bounds fallback paths.
+local INVALID_EXPR_ID = -1;
+
+/// Zero index for source operand in drained remap arguments.
+local ARG_SRC_IDX = 0;
+
+/// Index `1` for primary key/predicate/value function operand.
+local ARG_FN1_IDX = 1;
+
+/// Index `2` for optional secondary value-transform function operand.
+local ARG_FN2_IDX = 2;
+
+/// Minimum argument count when a secondary value-transform function is present.
+local REKEY_WITH_VAL_FN_ARGS = 3;
+
+/// Schedules kernel lowering for a checked `RemapPlan` operation onto [work], bracketing operands in
+/// `#pushNonTail` / `#popNonTail`.
 ///
-/// Mirrors `enter_kremap_op`.
+/// Mirrors `enter_kremap_op` in `kernel_bridge_remap.rs`.
 enter_kremap_op(
   ctx: KernelLowerer,
   call_id: ExprId,
@@ -36,52 +58,237 @@ enter_kremap_op(
   work: [KStep],
 ) -> (KernelLowerer, [KStep]) {
   srcs = raw_karg_sources(call_id, receiver, args);
-  w0 = work.push(#remap(KRemapStep(plan:, count: srcs.len, span:)));
+  w0 = work.push(#remap(KRemapStep(plan:, count: srcs.len, span:))).push(#popNonTail);
   w1 = loop i {
     initial .w = w0;
     while i < srcs.len;
-    s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(-1);
+    s = srcs[srcs.len - 1 - i] else #outOfBounds -> #expr(INVALID_EXPR_ID);
     w' = w.push(#evalArg(s));
   }.w;
-  (ctx, w1)
+  (ctx, w1.push(#pushNonTail))
 }
 
-/// Finalizes one `KRemapStep` into its corresponding 7-generator kernel term.
+/// Finalizes one `KRemapStep` into its corresponding 7-generator kernel term with array wrapping, collision
+/// checks, and atom-operand passthrough guards.
 ///
-/// Mirrors `run_kremap_step`.
+/// Mirrors `run_kremap_step` in `kernel_bridge_remap.rs`.
 run_kremap_step(ctx: KernelLowerer, step: KRemapStep, vals: [TermId]) -> (KernelLowerer, [TermId]) {
   (v_rest, args) = drain_terms(vals, step.count);
-  src_t = args[0] else #outOfBounds -> TermId(raw: 0);
-  fn_t = args[1] else #outOfBounds -> TermId(raw: 0);
   sp = step.span;
   (c_out, out_t) = match step.plan.op {
-    #rekey(rk) -> {
-      (c1, k_sym) = kfresh_sym(ctx);
-      (c2, v_sym) = kfresh_sym(c1);
-      (c3, k_var) = kalloc(c2, #var(k_sym), sp);
-      (c4, v_var) = kalloc(c3, #var(v_sym), sp);
-      (c5, call_t) = kalloc(c4, #app(fn_t, if rk.key_two_arg then [k_var, v_var] else [v_var]), sp);
-      wit: ReindexWitness = match rk.move_kind { #widen -> #residue, _ -> #identity };
-      if rk.value_only { kalloc(c5, #reindex(src_t, k_sym, v_sym, k_var, call_t, #identity), sp) } else {
-        kalloc(c5, #reindex(src_t, k_sym, v_sym, call_t, v_var, wit), sp)
-      }
+    #rekey(rk) -> emit_krekey(
+      ctx,
+      args,
+      step.plan,
+      rk.key_two_arg,
+      rk.val_two_arg,
+      rk.value_only,
+      rk.is_array_src,
+      sp,
+    ),
+    #group(_, _) -> {
+      src_t = args[ARG_SRC_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+      kf_t = args[ARG_FN1_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+      kalloc(ctx, #prim(#group, [src_t, kf_t]), sp)
     },
-    #group(_, _) -> kalloc(ctx, #prim(#group, [src_t, fn_t]), sp),
-    #discard(td, two_arg, _) -> {
-      (c1, k_sym) = kfresh_sym(ctx);
-      (c2, v_sym) = kfresh_sym(c1);
-      (c3, k_var) = kalloc(c2, #var(k_sym), sp);
-      (c4, v_var) = kalloc(c3, #var(v_sym), sp);
-      (c5, pred_t) = kalloc(c4, #app(fn_t, if two_arg then [k_var, v_var] else [v_var]), sp);
-      dm: DiscardMode = if td then #topDown else #shallow;
-      kalloc(c5, #discard(src_t, k_sym, v_sym, pred_t, dm), sp)
-    },
-    #inverse -> kalloc(ctx, #prim(#mapInverse, [src_t]), sp),
-    #image -> kalloc(ctx, #prim(#mapImage, [src_t]), sp),
-    #classes(mode) -> kalloc(ctx, #prim(#classes(zir_to_kernel_classes_mode(mode)), [src_t]), sp),
+    #discard(td, two_arg, is_arr) -> emit_kdiscard(ctx, args, td, two_arg, is_arr, sp),
+    #inverse -> emit_kunary(ctx, #mapInverse, args, sp),
+    #image -> emit_kunary(ctx, #mapImage, args, sp),
+    #classes(mode) -> emit_kunary(ctx, #classes(zir_to_kernel_classes_mode(mode)), args, sp),
   };
   (c_out, v_rest.push(out_t))
 }
+
+/// Lowers `#rekey` into `Term::Reindex` with single-eval `let` bindings, atom guards, optional secondary
+/// value transform, and `MapInverse` collision check when `plan.may_collide`.
+///
+/// Mirrors `emit_krekey` in `kernel_bridge_remap.rs`.
+local emit_krekey(
+  ctx: KernelLowerer,
+  args: [TermId],
+  plan: RemapPlan,
+  key_two_arg: bool,
+  val_two_arg: bool,
+  value_only: bool,
+  is_array_src: bool,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  raw_src = args[ARG_SRC_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+  (c1, source) = maybe_wrap_array_src(ctx, raw_src, is_array_src, span);
+  if value_only {
+    vf_term = args[ARG_FN1_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+    emit_krekey_value_only(c1, source, vf_term, val_two_arg, span)
+  } else {
+    (c2, key_var) = kfresh_sym(c1);
+    (c3, val_var) = kfresh_sym(c2);
+    kf_term = args[ARG_FN1_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+    (c4, kf_sym) = kfresh_sym(c3);
+    (c5, new_key) = make_closure_call(c4, kf_sym, key_var, val_var, key_two_arg, true, span);
+    witness = remap_plan_kernel_witness(plan);
+    (c6, new_val, vf_bind) = if args.len >= REKEY_WITH_VAL_FN_ARGS {
+      vf_term = args[ARG_FN2_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+      (ca, vf_sym) = kfresh_sym(c5);
+      (cb, nv) = make_closure_call(ca, vf_sym, key_var, val_var, val_two_arg, false, span);
+      (cb, nv, (vf_sym, vf_term))
+    } else { (c5, #none, #none) };
+    (c7, reindex_src, src_sym) = if plan.may_collide {
+      (ca, s) = kfresh_sym(c6);
+      (cb, sv) = kalloc(ca, #var(s), span);
+      (cb, sv, s)
+    } else { (c6, source, #none) };
+    (c8, body0) = kalloc(c7, #reindex(reindex_src, key_var, val_var, new_key, new_val, witness), span);
+    (c9, body1) = match src_sym {
+      #none -> (c8, body0),
+      s -> wrap_may_collide_check(c8, source, s, kf_sym, key_two_arg, body0, span),
+    };
+    (c10, body2) = match vf_bind {
+      #none -> (c9, body1),
+      (vf_sym, vf_term) -> {
+        (ca, g) = guard_atom_operand(c9, vf_sym, body1, span);
+        kalloc(ca, #letBind(vf_sym, vf_term, g), span)
+      },
+    };
+    (c11, body3) = guard_atom_operand(c10, kf_sym, body2, span);
+    kalloc(c11, #letBind(kf_sym, kf_term, body3), span)
+  }
+}
+
+/// Wraps a potentially colliding rekey in a `MapInverse` uniqueness check before running [reindex_body].
+///
+/// Mirrors `wrap_may_collide_check` in `kernel_bridge_remap.rs`.
+local wrap_may_collide_check(
+  ctx: KernelLowerer,
+  source: TermId,
+  src_sym: SymId,
+  kf_sym: SymId,
+  key_two_arg: bool,
+  reindex_body: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, ck) = kfresh_sym(ctx);
+  (c2, cv) = kfresh_sym(c1);
+  (c3, check_src) = kalloc(c2, #var(src_sym), span);
+  (c4, check_nk) = kalloc(c3, #var(ck), span);
+  (c5, check_nv) = make_closure_call(c4, kf_sym, ck, cv, key_two_arg, true, span);
+  (c6, key_map) = kalloc(c5, #reindex(check_src, ck, cv, check_nk, check_nv, #identity), span);
+  (c7, inv) = kalloc(c6, #prim(#mapInverse, [key_map]), span);
+  (c8, inv_sym) = kfresh_sym(c7);
+  (c9, guarded) = guard_atom_operand(c8, inv_sym, reindex_body, span);
+  (c10, with_inv) = kalloc(c9, #letBind(inv_sym, inv, guarded), span);
+  kalloc(c10, #letBind(src_sym, source, with_inv), span)
+}
+
+/// Lowers value-only `.map` / `.rekey` preserving keys with identity witness.
+///
+/// Mirrors `emit_krekey_value_only` in `kernel_bridge_remap.rs`.
+local emit_krekey_value_only(
+  ctx: KernelLowerer,
+  source: TermId,
+  vf_term: TermId,
+  val_two_arg: bool,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, key_var) = kfresh_sym(ctx);
+  (c2, val_var) = kfresh_sym(c1);
+  (c3, vf_sym) = kfresh_sym(c2);
+  (c4, new_key) = kalloc(c3, #var(key_var), span);
+  (c5, new_val) = make_closure_call(c4, vf_sym, key_var, val_var, val_two_arg, false, span);
+  (c6, reindex) = kalloc(c5, #reindex(source, key_var, val_var, new_key, new_val, #identity), span);
+  (c7, guarded) = guard_atom_operand(c6, vf_sym, reindex, span);
+  kalloc(c7, #letBind(vf_sym, vf_term, guarded), span)
+}
+
+/// Lowers `#discard` into atom-guarded `Term::Discard`.
+///
+/// Mirrors `emit_kdiscard` in `kernel_bridge_remap.rs`.
+local emit_kdiscard(
+  ctx: KernelLowerer,
+  args: [TermId],
+  top_down: bool,
+  two_arg: bool,
+  is_array_src: bool,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  raw_src = args[ARG_SRC_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+  (c1, source) = maybe_wrap_array_src(ctx, raw_src, is_array_src, span);
+  pred_term = args[ARG_FN1_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+  (c2, pred_sym) = kfresh_sym(c1);
+  (c3, key_var) = kfresh_sym(c2);
+  (c4, val_var) = kfresh_sym(c3);
+  (c5, pred) = make_closure_call(c4, pred_sym, key_var, val_var, two_arg, false, span);
+  mode: DiscardMode = if top_down then #topDown else #shallow;
+  (c6, disc) = kalloc(c5, #discard(source, key_var, val_var, pred, mode), span);
+  (c7, guarded) = guard_atom_operand(c6, pred_sym, disc, span);
+  kalloc(c7, #letBind(pred_sym, pred_term, guarded), span)
+}
+
+/// Guards [body] so that if [op_sym] evaluated to any atom, that atom is returned immediately.
+///
+/// Mirrors `guard_atom_operand` in `kernel_bridge_remap.rs`.
+local guard_atom_operand(ctx: KernelLowerer, op_sym: SymId, body: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, scrut) = kalloc(ctx, #var(op_sym), span);
+  (c2, atom_sym) = kfresh_sym(c1);
+  (c3, ret_atom) = kalloc(c2, #var(atom_sym), span);
+  (ta1, p_atom) = pat_alloc(c3.arena, #anyAtom(atom_sym));
+  (ta2, p_wild) = pat_alloc(ta1, #wildcard);
+  arm1 = MatchArm(pattern: p_atom, body: ret_atom);
+  arm2 = MatchArm(pattern: p_wild, body:);
+  kalloc(c3 with { arena = ta2 }, #matchExpr(scrut, [arm1, arm2]), span)
+}
+
+/// Emits a unary kernel primitive over `args[0]`.
+local emit_kunary(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (KernelLowerer, TermId) {
+  input = args[ARG_SRC_IDX] else #outOfBounds -> TermId(raw: ARG_SRC_IDX);
+  kalloc(ctx, #prim(prim, [input]), span)
+}
+
+/// Wraps [src] in `Prim::ArrayToFamily` when [is_array_src] is `true`.
+local maybe_wrap_array_src(ctx: KernelLowerer, src: TermId, is_array_src: bool, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = if is_array_src { kalloc(ctx, #prim(#arrayToFamily, [src]), span) } else { (ctx, src) };
+
+/// Builds a closure application `fn_sym(k, v)`, `fn_sym(k)`, or `fn_sym(v)`.
+local make_closure_call(
+  ctx: KernelLowerer,
+  fn_sym: SymId,
+  key_var: SymId,
+  val_var: SymId,
+  two_arg: bool,
+  unary_takes_key: bool,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, callee) = kalloc(ctx, #var(fn_sym), span);
+  (c2, call_args) = if two_arg {
+    (ca, kv) = kalloc(c1, #var(key_var), span);
+    (cb, vv) = kalloc(ca, #var(val_var), span);
+    (cb, [kv, vv])
+  } else if unary_takes_key {
+    (ca, kv) = kalloc(c1, #var(key_var), span);
+    (ca, [kv])
+  } else {
+    (ca, vv) = kalloc(c1, #var(val_var), span);
+    (ca, [vv])
+  };
+  kalloc(c2, #app(callee, call_args), span)
+}
+
+/// Extracts the kernel `ReindexWitness` from [plan]'s injectivity certificate.
+///
+/// Mirrors `remap_plan_kernel_witness` in `kernel_bridge_remap.rs`.
+remap_plan_kernel_witness(plan: RemapPlan) -> ReindexWitness = match plan.cert {
+  #none -> #residue,
+  c -> match c.witness.detail {
+    #dIdentity -> #identity,
+    _ -> match c.witness.entry {
+      #wideningResidue -> #residue,
+      entry -> #catalog(SymId(raw: catalog_entry_number(entry))),
+    },
+  },
+};
 
 /// Maps ZIR `ZirClassesMode` to kernel `ClassesMode`.
 local zir_to_kernel_classes_mode(m: ZirClassesMode) -> ClassesMode = match m {

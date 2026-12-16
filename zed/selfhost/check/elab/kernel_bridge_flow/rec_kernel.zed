@@ -1,58 +1,450 @@
-//! Constant-stack `Term::Gen` driver lowering for recursive `.fold` and `.map` calls in `zed-kernel`.
+//! Constant-stack Z-combinator worklist driver lowering for recursive `.fold` and regular parameterized
+//! `.map` method calls in `zed-kernel`.
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_bridge_flow/rec_kernel.rs
 
 import intern.interner.{SymId};
 
-import kernel.value_types.{TermId};
+import kernel.term.{MatchArm, pat_alloc};
+
+import kernel.value_types.{PatId, TermId, val_unit};
 
 import span.types.{Span};
 
-import check.elab.kernel_bridge_flow.gen_loop.{kint, kprim, ktuple_get, kvar};
+import check.elab.kernel_bridge_flow.gen_loop.{kint, klet, kprim, ktuple_get, kvar};
 
-import check.elab.kernel_bridge_flow.rec_kernel_enter.{emit_kenter_array, emit_kenter_map, emit_kenter_union};
+import check.elab.kernel_bridge_flow.rec_kernel_ops.{
+  OP_APPLY_ALG,
+  OP_ARR_COLLECT,
+  OP_ENTER,
+  OP_MAP_COLLECT,
+  OP_REBUILD,
+  RecStepSyms,
+  build_kalg_dispatch,
+  build_karr_collect_arm,
+  build_kmap_collect_arm,
+  build_krebuild_dispatch,
+  int_arm,
+  kframe4,
+  kpush_frame4,
+  tail_step_call,
+  wrap_kabort_check,
+};
 
-import check.elab.kernel_bridge_flow.rec_kernel_ops.{kpush_frame};
+import check.elab.kernel_bridge_rec.{wrap_z_combinator};
 
 import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
 
 import check.s4_core.plan_types.{RecShapeGraph, ShapeNode};
 
-/// Synthetic variable symbols threaded through one step of the kernel recursive worklist `Term::Gen`.
+/// Zero integer constant for empty worklist checks and slot 0.
+local ZERO_INT = 0;
+
+/// One integer constant for tuple slot 1 and reverse indexing.
+local ONE_INT = 1;
+
+/// Two integer constant for Z-combinator step arity `(work, res)` and slot 2.
+local TWO_INT = 2;
+
+/// Three integer constant for frame aux slot 3.
+local THREE_INT = 3;
+
+/// Synthetic variable symbols threaded through one step of the kernel recursive worklist driver.
 ///
 /// Mirrors `StepSyms`.
 struct StepSyms { state_sym: SymId, work_sym: SymId, val_sym: SymId }
 
-/// Emits a constant-stack kernel `Term::Gen` driver for recursive `.fold` or `.map` over [recv_t].
+/// Emits a constant-stack kernel worklist driver for recursive `.fold` or `.map` over [recv_t].
 ///
-/// Mirrors `finish_krec_fold_or_map` / `try_enter_krec_fold_or_map`.
+/// Mirrors `finish_krec_fold_or_map` in `rec_kernel.rs`.
 finish_krec_fold_or_map(ctx: KernelLowerer, shape: RecShapeGraph, recv_t: TermId, span: Span) -> (
   KernelLowerer,
   TermId,
-) {
-  (c1, st_sym) = kfresh_sym(ctx);
-  (c2, empty_w) = kalloc(c1, #tuple([]), span);
-  (c3, empty_v) = kalloc(c2, #tuple([]), span);
-  root_nd = match shape.members[shape.root_member] { #outOfBounds -> 0, m -> m.root_node };
-  (c4, init_w) = kpush_frame(c3, empty_w, 0, root_nd, recv_t, span);
-  (c5, init_t) = kalloc(c4, #tuple([init_w, empty_v]), span);
-  (c6, st_v) = kvar(c5, st_sym, span);
-  (c7, ws_t) = ktuple_get(c6, st_v, 0, span);
-  (c8, vs_t) = ktuple_get(c7, st_v, 1, span);
-  (c9, len_t) = kprim(c8, #arrayLen, [ws_t], span);
-  (c10, z_t) = kint(c9, 0, span);
-  (c11, guard_t) = kprim(c10, #gt, [len_t, z_t], span);
-  (c12, pop_t) = kprim(c11, #arrayPop, [ws_t], span);
-  (c13, ws_rest) = ktuple_get(c12, pop_t, 0, span);
-  (c14, top_fr) = ktuple_get(c13, pop_t, 1, span);
-  (c15, pay_t) = ktuple_get(c14, top_fr, 2, span);
-  nd: ShapeNode = shape.nodes[root_nd] else #outOfBounds -> #passThrough;
-  (c16, step_t) = match nd {
-    #array(_) -> emit_kenter_array(c15, root_nd, pay_t, ws_rest, vs_t, span),
-    #mapVal(_) -> emit_kenter_map(c15, root_nd, pay_t, ws_rest, vs_t, span),
-    _ -> emit_kenter_union(c15, pay_t, ws_rest, vs_t, span),
+) = finish_krec_fold_or_map_full(ctx, shape, recv_t, [], span);
+
+/// Emits a full constant-stack Z-combinator driver for recursive `.fold`/`.map` with callback terms
+/// [cb_terms], callback atom-bubble guards, and loose-atom receiver guards.
+///
+/// Mirrors `finish_krec_fold_or_map` in `rec_kernel.rs`.
+finish_krec_fold_or_map_full(
+  ctx: KernelLowerer,
+  shape: RecShapeGraph,
+  recv_t: TermId,
+  cb_terms: [TermId],
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, recv_sym) = kfresh_sym(ctx);
+  cb_st = loop i {
+    initial .c = c1;
+    initial .syms: [SymId] = [];
+    while i < cb_terms.len;
+    (ca, cs) = kfresh_sym(c);
+    c' = ca;
+    syms' = syms.push(cs);
   };
-  (c17, gen_t) = kalloc(c16, #gen(st_sym, #none, init_t, step_t, guard_t, #before), span);
-  (c18, out_vs) = ktuple_get(c17, gen_t, 1, span);
-  ktuple_get(c18, out_vs, 0, span)
+  (c2, body0) = emit_kdriver_body(cb_st.c, shape, recv_sym, cb_st.syms, span);
+  guarded_cbs = loop k {
+    initial .c = c2;
+    initial .body = body0;
+    while k < cb_st.syms.len;
+    idx = cb_st.syms.len - ONE_INT - k;
+    cs = cb_st.syms[idx] else #outOfBounds -> SymId(raw: ZERO_INT);
+    (ca, cv) = kvar(c, cs, span);
+    (cb, cs_v) = kvar(ca, cs, span);
+    (ar1, pa) = pat_alloc(cb.arena, #anyAtom(#none));
+    (ar2, pw) = pat_alloc(ar1, #wildcard);
+    arms: [MatchArm] = [MatchArm(pattern: pa, body: cs_v), MatchArm(pattern: pw, body:)];
+    (cc, nxt) = kalloc(cb with { arena = ar2 }, #matchExpr(cv, arms), span);
+    c' = cc;
+    body' = nxt;
+  };
+  (c3, body1) = if shape.recv_has_loose_atoms {
+    wrap_krecv_loose_atom_guard(guarded_cbs.c, recv_sym, shape.recv_valid_atom_tags, guarded_cbs.body, span)
+  } else { (guarded_cbs.c, guarded_cbs.body) };
+  bound_cbs = loop k {
+    initial .c = c3;
+    initial .body = body1;
+    while k < cb_st.syms.len;
+    idx = cb_st.syms.len - ONE_INT - k;
+    cs = cb_st.syms[idx] else #outOfBounds -> SymId(raw: ZERO_INT);
+    ct = cb_terms[idx] else #outOfBounds -> TermId(raw: ZERO_INT);
+    (ca, nxt) = klet(c, cs, ct, body, span);
+    c' = ca;
+    body' = nxt;
+  };
+  klet(bound_cbs.c, recv_sym, recv_t, bound_cbs.body, span)
+}
+
+/// Wraps [ok_body] so any loose atom on [recv_sym] not in [valid_tags] propagates immediately.
+///
+/// Mirrors `wrap_krecv_loose_atom_guard` in `rec_kernel.rs`.
+wrap_krecv_loose_atom_guard(
+  ctx: KernelLowerer,
+  recv_sym: SymId,
+  valid_tags: [SymId],
+  ok_body: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  st = loop i {
+    initial .c = ctx;
+    initial .arms: [MatchArm] = [];
+    while i < valid_tags.len;
+    tag = valid_tags[i] else #outOfBounds -> SymId(raw: ZERO_INT);
+    (ar1, p0) = pat_alloc(c.arena, #atom(tag, []));
+    (ar2, pw_in) = pat_alloc(ar1, #wildcard);
+    (ar3, p1) = pat_alloc(ar2, #atom(tag, [pw_in]));
+    c' = c with { arena = ar3 };
+    arms' = arms.push(MatchArm(pattern: p0, body: ok_body)).push(MatchArm(pattern: p1, body: ok_body));
+  };
+  (c1, rv_err) = kvar(st.c, recv_sym, span);
+  (ar1, pa) = pat_alloc(c1.arena, #anyAtom(#none));
+  (ar2, pw) = pat_alloc(ar1, #wildcard);
+  arms = st.arms.push(MatchArm(pattern: pa, body: rv_err)).push(MatchArm(pattern: pw, body: ok_body));
+  (c2, rv_scrut) = kvar(c1 with { arena = ar2 }, recv_sym, span);
+  kalloc(c2, #matchExpr(rv_scrut, arms), span)
+}
+
+/// Emits the Z-combinator recursive driver `(work_stack, res_stack) -> final_val` for [shape].
+///
+/// Mirrors `emit_kdriver_body` in `rec_kernel.rs`.
+emit_kdriver_body(
+  ctx: KernelLowerer,
+  shape: RecShapeGraph,
+  recv_sym: SymId,
+  cb_syms: [SymId],
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, step_sym) = kfresh_sym(ctx);
+  (c2, w_sym) = kfresh_sym(c1);
+  (c3, r_sym) = kfresh_sym(c2);
+  (c4, wv0) = kvar(c3, w_sym, span);
+  (c5, w_len) = kprim(c4, #arrayLen, [wv0], span);
+  (c6, z0) = kint(c5, ZERO_INT, span);
+  (c7, is_done) = kprim(c6, #eq, [w_len, z0], span);
+  (c8, rv0) = kvar(c7, r_sym, span);
+  (c9, popped_res) = kprim(c8, #arrayPop, [rv0], span);
+  (c10, done_val) = ktuple_get(c9, popped_res, ONE_INT, span);
+  (c11, step_non_empty) = build_kstep_non_empty(c10, shape, step_sym, w_sym, r_sym, cb_syms, span);
+  (c12, step_body) = kalloc(c11, #ifExpr(is_done, done_val, step_non_empty), span);
+  (c13, step_lam) = kalloc(c12, #lambda([w_sym, r_sym], step_body), span);
+  (c14, fixed_step) = wrap_z_combinator(c13, step_sym, TWO_INT, step_lam, span);
+  root_node = match shape.members[shape.root_member] { #outOfBounds -> ZERO_INT, m -> m.root_node };
+  (va1, uv) = val_unit(c14.va);
+  (c15, unit_t) = kalloc(c14 with { va = va1 }, #lit(uv), span);
+  (c16, rv) = kvar(c15, recv_sym, span);
+  (c17, enter_fr) = kframe4(c16, OP_ENTER, root_node, rv, unit_t, span);
+  (c18, work0) = if shape.is_fold {
+    (ca, alg_fr) = kframe4(c17, OP_APPLY_ALG, shape.root_member, unit_t, unit_t, span);
+    kprim(ca, #seqMake, [alg_fr, enter_fr], span)
+  } else { kprim(c17, #seqMake, [enter_fr], span) };
+  (c19, res0) = kprim(c18, #seqMake, [], span);
+  (c20, callee) = kvar(c19, step_sym, span);
+  (c21, call_t) = kalloc(c20, #app(callee, [work0, res0]), span);
+  klet(c21, step_sym, fixed_step, call_t, span)
+}
+
+/// Emits the non-empty worklist step popping `(op, id, val, aux)` and dispatching on `op`.
+///
+/// Mirrors `build_kstep_non_empty` in `rec_kernel.rs`.
+local build_kstep_non_empty(
+  ctx: KernelLowerer,
+  shape: RecShapeGraph,
+  step_sym: SymId,
+  w_sym: SymId,
+  r_sym: SymId,
+  cb_syms: [SymId],
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, pop_sym) = kfresh_sym(ctx);
+  (c2, wr_sym) = kfresh_sym(c1);
+  (c3, fr_sym) = kfresh_sym(c2);
+  (c4, op_sym) = kfresh_sym(c3);
+  (c5, id_sym) = kfresh_sym(c4);
+  (c6, val_sym) = kfresh_sym(c5);
+  (c7, aux_sym) = kfresh_sym(c6);
+  ssyms = RecStepSyms(step_sym:, wr_sym:, r_sym:, id_sym:, val_sym:, aux_sym:);
+  (c8, enter_arm) = build_kenter_dispatch(c7, shape, ssyms, cb_syms, span);
+  (c9, rebuild_arm) = build_krebuild_dispatch(c8, shape, ssyms, span);
+  (c10, alg_arm) = build_kalg_dispatch(c9, shape, ssyms, cb_syms, span);
+  (c11, arr_arm) = build_karr_collect_arm(c10, ssyms, span);
+  (c12, map_arm) = build_kmap_collect_arm(c11, ssyms, span);
+  (c13, a0) = int_arm(c12, OP_ENTER, enter_arm);
+  (c14, a1) = int_arm(c13, OP_REBUILD, rebuild_arm);
+  (c15, a2) = int_arm(c14, OP_APPLY_ALG, alg_arm);
+  (c16, a3) = int_arm(c15, OP_ARR_COLLECT, arr_arm);
+  (ar1, pw) = pat_alloc(c16.arena, #wildcard);
+  arms: [MatchArm] = [a0, a1, a2, a3, MatchArm(pattern: pw, body: map_arm)];
+  (c17, op_v) = kvar(c16 with { arena = ar1 }, op_sym, span);
+  (c18, dispatch) = kalloc(c17, #matchExpr(op_v, arms), span);
+  (c19, fv3) = kvar(c18, fr_sym, span);
+  (c20, g3) = ktuple_get(c19, fv3, THREE_INT, span);
+  (c21, b6) = klet(c20, aux_sym, g3, dispatch, span);
+  (c22, fv2) = kvar(c21, fr_sym, span);
+  (c23, g2) = ktuple_get(c22, fv2, TWO_INT, span);
+  (c24, b5) = klet(c23, val_sym, g2, b6, span);
+  (c25, fv1) = kvar(c24, fr_sym, span);
+  (c26, g1) = ktuple_get(c25, fv1, ONE_INT, span);
+  (c27, b4) = klet(c26, id_sym, g1, b5, span);
+  (c28, fv0) = kvar(c27, fr_sym, span);
+  (c29, g0) = ktuple_get(c28, fv0, ZERO_INT, span);
+  (c30, b3) = klet(c29, op_sym, g0, b4, span);
+  (c31, pv1) = kvar(c30, pop_sym, span);
+  (c32, p1) = ktuple_get(c31, pv1, ONE_INT, span);
+  (c33, b2) = klet(c32, fr_sym, p1, b3, span);
+  (c34, pv0) = kvar(c33, pop_sym, span);
+  (c35, p0) = ktuple_get(c34, pv0, ZERO_INT, span);
+  (c36, b1) = klet(c35, wr_sym, p0, b2, span);
+  (c37, wv) = kvar(c36, w_sym, span);
+  (c38, popped) = kprim(c37, #arrayPop, [wv], span);
+  klet(c38, pop_sym, popped, b1, span)
+}
+
+/// Emits the `OP_ENTER` dispatch `Match` over all shape node IDs in [shape].
+///
+/// Mirrors `build_kenter_dispatch` in `rec_kernel.rs`.
+local build_kenter_dispatch(
+  ctx: KernelLowerer,
+  shape: RecShapeGraph,
+  ssyms: RecStepSyms,
+  cb_syms: [SymId],
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  st = loop nid {
+    initial .c = ctx;
+    initial .arms: [MatchArm] = [];
+    while nid < shape.nodes.len;
+    nd = shape.nodes[nid] else #outOfBounds -> #passThrough;
+    (c1, body) = emit_kenter_node(c, shape, nid, nd, ssyms, cb_syms, span);
+    (c2, arm) = int_arm(c1, nid, body);
+    c' = c2;
+    arms' = arms.push(arm);
+  };
+  (c1, wr_v) = kvar(st.c, ssyms.wr_sym, span);
+  (c2, r_v) = kvar(c1, ssyms.r_sym, span);
+  (c3, fallback) = tail_step_call(c2, ssyms.step_sym, wr_v, r_v, span);
+  (ar1, pw) = pat_alloc(c3.arena, #wildcard);
+  arms = st.arms.push(MatchArm(pattern: pw, body: fallback));
+  (c4, scrut) = kvar(c3 with { arena = ar1 }, ssyms.id_sym, span);
+  kalloc(c4, #matchExpr(scrut, arms), span)
+}
+
+/// Emits the `OP_ENTER` transition for one [snode] in [shape].
+///
+/// Mirrors `emit_kenter_node` in `rec_kernel.rs`.
+local emit_kenter_node(
+  ctx: KernelLowerer,
+  shape: RecShapeGraph,
+  nid: int,
+  snode: ShapeNode,
+  ssyms: RecStepSyms,
+  cb_syms: [SymId],
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (va1, uv) = val_unit(ctx.va);
+  (c1, unit_t) = kalloc(ctx with { va = va1 }, #lit(uv), span);
+  (c2, wr) = kvar(c1, ssyms.wr_sym, span);
+  (c3, res) = kvar(c2, ssyms.r_sym, span);
+  (c4, val_t) = kvar(c3, ssyms.val_sym, span);
+  match snode {
+    #passThrough -> {
+      (c5, r1) = kprim(c4, #arrayPush, [res, val_t], span);
+      tail_step_call(c5, ssyms.step_sym, wr, r1, span)
+    },
+    #memberRef(m) -> {
+      root_m = match shape.members[m] { #outOfBounds -> ZERO_INT, ms -> ms.root_node };
+      (c5, w0) = if shape.is_fold { kpush_frame4(c4, wr, OP_APPLY_ALG, m, unit_t, unit_t, span) } else {
+        (c4, wr)
+      };
+      (c6, w1) = kpush_frame4(c5, w0, OP_ENTER, root_m, val_t, unit_t, span);
+      tail_step_call(c6, ssyms.step_sym, w1, res, span)
+    },
+    #mappedParam(idx) -> {
+      cb_s = cb_syms[idx] else #outOfBounds -> ssyms.val_sym;
+      (c5, out_s) = kfresh_sym(c4);
+      (c6, callee) = kvar(c5, cb_s, span);
+      (c7, app_t) = kalloc(c6, #app(callee, [val_t]), span);
+      (c8, ov) = kvar(c7, out_s, span);
+      (c9, r1) = kprim(c8, #arrayPush, [res, ov], span);
+      (c10, cont0) = tail_step_call(c9, ssyms.step_sym, wr, r1, span);
+      (c11, cont1) = match shape.mapper_aborts[idx] {
+        #outOfBounds -> (c10, cont0),
+        #none -> (c10, cont0),
+        chk -> wrap_kabort_check(c10, out_s, chk, cont0, span),
+      };
+      klet(c11, out_s, app_t, cont1, span)
+    },
+    #atom(tag, slots) -> emit_kenter_atom(c4, nid, tag, slots, ssyms, span),
+    #tuple(elems) -> emit_kenter_tuple(c4, nid, elems, wr, res, val_t, unit_t, ssyms.step_sym, span),
+    #record(fields) -> emit_kenter_record(c4, nid, fields, wr, res, val_t, unit_t, ssyms.step_sym, span),
+    #array(elem) -> {
+      (c5, w1) = kpush_frame4(c4, wr, OP_ARR_COLLECT, elem, val_t, unit_t, span);
+      tail_step_call(c5, ssyms.step_sym, w1, res, span)
+    },
+    #mapVal(vnode) -> {
+      (c5, w1) = kpush_frame4(c4, wr, OP_MAP_COLLECT, vnode, val_t, unit_t, span);
+      tail_step_call(c5, ssyms.step_sym, w1, res, span)
+    },
+    #union(_) -> {
+      (c5, r1) = kprim(c4, #arrayPush, [res, val_t], span);
+      tail_step_call(c5, ssyms.step_sym, wr, r1, span)
+    },
+  }
+}
+
+/// Emits the `OP_ENTER` transition for a tuple shape node.
+local emit_kenter_tuple(
+  ctx: KernelLowerer,
+  nid: int,
+  elems: [int],
+  wr: TermId,
+  res: TermId,
+  val_t: TermId,
+  unit_t: TermId,
+  step_sym: SymId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c5, w0) = kpush_frame4(ctx, wr, OP_REBUILD, nid, unit_t, unit_t, span);
+  st = loop k {
+    initial .c = c5;
+    initial .w = w0;
+    while k < elems.len;
+    j = elems.len - ONE_INT - k;
+    eid = elems[j] else #outOfBounds -> ZERO_INT;
+    (ca, ej) = ktuple_get(c, val_t, j, span);
+    (cb, wn) = kpush_frame4(ca, w, OP_ENTER, eid, ej, unit_t, span);
+    c' = cb;
+    w' = wn;
+  };
+  tail_step_call(st.c, step_sym, st.w, res, span)
+}
+
+/// Emits the `OP_ENTER` transition for a record shape node.
+local emit_kenter_record(
+  ctx: KernelLowerer,
+  nid: int,
+  fields: [(SymId, int)],
+  wr: TermId,
+  res: TermId,
+  val_t: TermId,
+  unit_t: TermId,
+  step_sym: SymId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c5, w0) = kpush_frame4(ctx, wr, OP_REBUILD, nid, unit_t, unit_t, span);
+  st = loop k {
+    initial .c = c5;
+    initial .w = w0;
+    while k < fields.len;
+    j = fields.len - ONE_INT - k;
+    (fname, fid) = fields[j] else #outOfBounds -> (SymId(raw: ZERO_INT), ZERO_INT);
+    (ca, fv) = kalloc(c, #field(val_t, fname), span);
+    (cb, wn) = kpush_frame4(ca, w, OP_ENTER, fid, fv, unit_t, span);
+    c' = cb;
+    w' = wn;
+  };
+  tail_step_call(st.c, step_sym, st.w, res, span)
+}
+
+/// Emits the `OP_ENTER` transition destructuring a tagged atom node with [slots].
+///
+/// Mirrors `emit_kenter_atom` in `rec_kernel.rs`.
+local emit_kenter_atom(
+  ctx: KernelLowerer,
+  nid: int,
+  tag: SymId,
+  slots: [int],
+  ssyms: RecStepSyms,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, wr) = kvar(ctx, ssyms.wr_sym, span);
+  (c2, res) = kvar(c1, ssyms.r_sym, span);
+  (c3, val_t) = kvar(c2, ssyms.val_sym, span);
+  if slots.len == ZERO_INT {
+    (c4, r1) = kprim(c3, #arrayPush, [res, val_t], span);
+    tail_step_call(c4, ssyms.step_sym, wr, r1, span)
+  } else {
+    (va1, uv) = val_unit(c3.va);
+    (c4, unit_t) = kalloc(c3 with { va = va1 }, #lit(uv), span);
+    pst = loop i {
+      initial .c = c4;
+      initial .ps: [SymId] = [];
+      while i < slots.len;
+      (ca, psym) = kfresh_sym(c);
+      c' = ca;
+      ps' = ps.push(psym);
+    };
+    (c5, w0) = kpush_frame4(pst.c, wr, OP_REBUILD, nid, unit_t, unit_t, span);
+    wst = loop k {
+      initial .c = c5;
+      initial .w = w0;
+      while k < slots.len;
+      idx = slots.len - ONE_INT - k;
+      sid = slots[idx] else #outOfBounds -> ZERO_INT;
+      ps = pst.ps[idx] else #outOfBounds -> SymId(raw: ZERO_INT);
+      (ca, pv) = kvar(c, ps, span);
+      (cb, wn) = kpush_frame4(ca, w, OP_ENTER, sid, pv, unit_t, span);
+      c' = cb;
+      w' = wn;
+    };
+    (c6, body) = tail_step_call(wst.c, ssyms.step_sym, wst.w, res, span);
+    (ar_f, payload_pats) = if pst.ps.len == ONE_INT {
+      p0 = pst.ps[ZERO_INT] else #outOfBounds -> SymId(raw: ZERO_INT);
+      (ar1, bp) = pat_alloc(c6.arena, #bind(p0));
+      (ar1, [bp])
+    } else {
+      bp_st = loop i {
+        initial .ar = c6.arena;
+        initial .bps: [PatId] = [];
+        while i < pst.ps.len;
+        p = pst.ps[i] else #outOfBounds -> SymId(raw: ZERO_INT);
+        (ar1, bp) = pat_alloc(ar, #bind(p));
+        ar' = ar1;
+        bps' = bps.push(bp);
+      };
+      (ar2, tp) = pat_alloc(bp_st.ar, #tuple(bp_st.bps));
+      (ar2, [tp])
+    };
+    (ar_a, ap) = pat_alloc(ar_f, #atom(tag, payload_pats));
+    kalloc(c6 with { arena = ar_a }, #matchExpr(val_t, [MatchArm(pattern: ap, body:)]), span)
+  }
 }

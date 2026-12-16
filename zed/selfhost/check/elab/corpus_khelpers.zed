@@ -1,5 +1,6 @@
 //! `zed-kernel` lowering helpers for corpus-driven surface constructs (`is #_`, named-field atom
-//! constructors, `char32` Unicode scalar validation, first-class prelude function eta-wrapping).
+//! constructors, `char32` Unicode scalar validation, first-class prelude function eta-wrapping, and
+//! destructuring `TupleParam` / `Record` lambda parameters).
 //!
 //! Mirrors: crates/zed-check/src/elab/corpus_khelpers.rs
 
@@ -13,9 +14,54 @@ import kernel.value_types.{TermId, val_bool, val_int};
 
 import num.int.{int_from_zed};
 
-import span.types.{Span};
+import resolve.lookup_tables.{lookup_pat_resolution};
 
-import check.elab.kernel_bridge_step.{KernelLowerer, kfresh_sym};
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_pat, arena_pat_span};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.ty_pat.{PatField};
+
+import check.elab.kernel_bridge_step.{
+  KernelLowerer,
+  def_sym,
+  kalloc,
+  kbind_scope,
+  kbinder_or_fresh,
+  kfresh_sym,
+};
+
+/// Lower bound of valid Unicode scalar values (`0`).
+local UNICODE_MIN_SCALAR = 0;
+
+/// Expected single-codepoint length for `char32(str)`.
+local SINGLE_CODEPOINT_LEN = 1;
+
+/// First tuple/array index for single-codepoint extraction.
+local FIRST_CODEPOINT_IDX = 0;
+
+/// Highest scalar value below the UTF-16 surrogate gap (`0xD7FF`).
+local UNICODE_SURROGATE_LO_END = 0xD7FF;
+
+/// Lowest scalar value above the UTF-16 surrogate gap (`0xE000`).
+local UNICODE_SURROGATE_HI_START = 0xE000;
+
+/// Maximum valid Unicode scalar value (`0x10_FFFF`).
+local UNICODE_MAX_SCALAR = 0x10_FFFF;
+
+/// Allocates a kernel `#lit(val_int(n))` term.
+local klit_int(ctx: KernelLowerer, n: int, span: Span) -> (KernelLowerer, TermId) {
+  (va1, v) = val_int(ctx.va, int_from_zed(n));
+  kalloc(ctx with { va = va1 }, #lit(v), span)
+}
+
+/// Allocates a kernel `#letBind(name, value, body)` term.
+local klet(ctx: KernelLowerer, name: SymId, value: TermId, body: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = kalloc(ctx, #letBind(name, value, body), span);
 
 /// Emits kernel `Match` testing `#anyAtom(#none)` (optionally inverted) for `x is #_`.
 ///
@@ -60,42 +106,46 @@ emit_kernel_atom_wrap(ctx: KernelLowerer, tag: SymId, args: [TermId], perm: [int
   (ctx with { arena = ar1 }, at)
 }
 
-/// Emits kernel `char32(x)` validation over `Utf8String` or `int`, returning `#invalid` out of range.
+/// Emits kernel `char32(x)` validation over `Utf8String` or `int`, evaluating [x] once and returning
+/// `#invalid` when out of range or not a single codepoint.
 ///
 /// Mirrors `crates/zed-check/src/elab/corpus_khelpers.rs::emit_kernel_char32`.
 emit_kernel_char32(ctx: KernelLowerer, x: TermId, arg_is_str: bool, span: Span) -> (KernelLowerer, TermId) {
-  inv_sym = match interner_get(ctx.interner, "invalid") { #none -> SymId(raw: 0), s -> s };
-  (ar0, inv_t) = term_alloc_spanned(ctx.arena, #atom(inv_sym, []), span);
-  if arg_is_str {
-    (va1, v0) = val_int(ctx.va, int_from_zed(0));
-    (va2, v1) = val_int(va1, int_from_zed(1));
-    (ar1, t0) = term_alloc_spanned(ar0, #lit(v0), span);
-    (ar2, t1) = term_alloc_spanned(ar1, #lit(v1), span);
-    (ar3, cps) = term_alloc_spanned(ar2, #prim(#strCodepoints, [x]), span);
-    (ar4, ln) = term_alloc_spanned(ar3, #prim(#arrayLen, [cps]), span);
-    (ar5, ok) = term_alloc_spanned(ar4, #prim(#eq, [ln, t1]), span);
-    (ar6, ch) = term_alloc_spanned(ar5, #prim(#tupleGet, [cps, t0]), span);
-    (ar7, ift) = term_alloc_spanned(ar6, #ifExpr(ok, ch, inv_t), span);
-    (ctx with { va = va2, arena = ar7 }, ift)
+  (c0, x_sym) = kfresh_sym(ctx);
+  (c1, xv) = kalloc(c0, #var(x_sym), span);
+  inv_sym = match interner_get(c1.interner, "invalid") { #none -> SymId(raw: 0), s -> s };
+  (c2, inv_t) = kalloc(c1, #atom(inv_sym, []), span);
+  (c_fin, body) = if arg_is_str {
+    (ca, cps_sym) = kfresh_sym(c2);
+    (cb, cps) = kalloc(ca, #prim(#strCodepoints, [xv]), span);
+    (cc, cv1) = kalloc(cb, #var(cps_sym), span);
+    (cd, cv2) = kalloc(cc, #var(cps_sym), span);
+    (ce, ln) = kalloc(cd, #prim(#arrayLen, [cv1]), span);
+    (cf, t1) = klit_int(ce, SINGLE_CODEPOINT_LEN, span);
+    (cg, t0) = klit_int(cf, FIRST_CODEPOINT_IDX, span);
+    (ch, cond) = kalloc(cg, #prim(#eq, [ln, t1]), span);
+    (ci, ch_t) = kalloc(ch, #prim(#tupleGet, [cv2, t0]), span);
+    (cj, br) = kalloc(ci, #ifExpr(cond, ch_t, inv_t), span);
+    klet(cj, cps_sym, cps, br, span)
   } else {
-    (va1, v0) = val_int(ctx.va, int_from_zed(0));
-    (va2, v_d7ff) = val_int(va1, int_from_zed(55295));
-    (va3, v_e000) = val_int(va2, int_from_zed(57344));
-    (va4, v_max) = val_int(va3, int_from_zed(1114111));
-    (ar1, c0) = term_alloc_spanned(ar0, #lit(v0), span);
-    (ar2, c_lo) = term_alloc_spanned(ar1, #lit(v_d7ff), span);
-    (ar3, c_hi) = term_alloc_spanned(ar2, #lit(v_e000), span);
-    (ar4, c_mx) = term_alloc_spanned(ar3, #lit(v_max), span);
-    (ar5, ge0) = term_alloc_spanned(ar4, #prim(#ge, [x, c0]), span);
-    (ar6, le_lo) = term_alloc_spanned(ar5, #prim(#le, [x, c_lo]), span);
-    (ar7, lo_ok) = term_alloc_spanned(ar6, #prim(#and, [ge0, le_lo]), span);
-    (ar8, ge_hi) = term_alloc_spanned(ar7, #prim(#ge, [x, c_hi]), span);
-    (ar9, le_hi) = term_alloc_spanned(ar8, #prim(#le, [x, c_mx]), span);
-    (ar10, hi_ok) = term_alloc_spanned(ar9, #prim(#and, [ge_hi, le_hi]), span);
-    (ar11, ok) = term_alloc_spanned(ar10, #prim(#or, [lo_ok, hi_ok]), span);
-    (ar12, ift) = term_alloc_spanned(ar11, #ifExpr(ok, x, inv_t), span);
-    (ctx with { va = va4, arena = ar12 }, ift)
-  }
+    (ca, xv2) = kalloc(c2, #var(x_sym), span);
+    (cb, xv3) = kalloc(ca, #var(x_sym), span);
+    (cc, xv4) = kalloc(cb, #var(x_sym), span);
+    (cd, xv5) = kalloc(cc, #var(x_sym), span);
+    (ce, t_min) = klit_int(cd, UNICODE_MIN_SCALAR, span);
+    (cf, t_lo) = klit_int(ce, UNICODE_SURROGATE_LO_END, span);
+    (cg, t_hi) = klit_int(cf, UNICODE_SURROGATE_HI_START, span);
+    (ch, t_max) = klit_int(cg, UNICODE_MAX_SCALAR, span);
+    (ci, ge0) = kalloc(ch, #prim(#ge, [xv, t_min]), span);
+    (cj, le_lo) = kalloc(ci, #prim(#le, [xv2, t_lo]), span);
+    (ck, lo_ok) = kalloc(cj, #prim(#and, [ge0, le_lo]), span);
+    (cl, ge_hi) = kalloc(ck, #prim(#ge, [xv3, t_hi]), span);
+    (cm, le_mx) = kalloc(cl, #prim(#le, [xv4, t_max]), span);
+    (cn, hi_ok) = kalloc(cm, #prim(#and, [ge_hi, le_mx]), span);
+    (co, ok) = kalloc(cn, #prim(#or, [lo_ok, hi_ok]), span);
+    kalloc(co, #ifExpr(ok, xv5, inv_t), span)
+  };
+  klet(c_fin, x_sym, x, body, span)
 }
 
 /// Eta-wraps a first-class prelude function (`abs`, `min`, `max`, bitwise ops) into a kernel `Term::Lambda`.
@@ -105,10 +155,9 @@ try_eta_wrap_kprelude(ctx: KernelLowerer, sym: SymId, span: Span) -> (KernelLowe
   nm = interner_resolve(ctx.interner, sym) else #none -> "";
   if nm == "abs" {
     (c1, p0) = kfresh_sym(ctx);
-    (ar1, v0) = term_alloc_spanned(c1.arena, #var(p0), span);
-    (ar2, b) = term_alloc_spanned(ar1, #prim(#abs, [v0]), span);
-    (ar3, lm) = term_alloc_spanned(ar2, #lambda([p0], b), span);
-    (c1 with { arena = ar3 }, lm)
+    (c2, v0) = kalloc(c1, #var(p0), span);
+    (c3, b) = kalloc(c2, #prim(#abs, [v0]), span);
+    kalloc(c3, #lambda([p0], b), span)
   } else {
     prim_opt: Prim | #none = match nm {
       "min" -> #min,
@@ -123,12 +172,220 @@ try_eta_wrap_kprelude(ctx: KernelLowerer, sym: SymId, span: Span) -> (KernelLowe
       pr -> {
         (c1, p0) = kfresh_sym(ctx);
         (c2, p1) = kfresh_sym(c1);
-        (ar1, v0) = term_alloc_spanned(c2.arena, #var(p0), span);
-        (ar2, v1) = term_alloc_spanned(ar1, #var(p1), span);
-        (ar3, b) = term_alloc_spanned(ar2, #prim(pr, [v0, v1]), span);
-        (ar4, lm) = term_alloc_spanned(ar3, #lambda([p0, p1], b), span);
-        (c2 with { arena = ar4 }, lm)
+        (c3, v0) = kalloc(c2, #var(p0), span);
+        (c4, v1) = kalloc(c3, #var(p1), span);
+        (c5, b) = kalloc(c4, #prim(pr, [v0, v1]), span);
+        kalloc(c5, #lambda([p0, p1], b), span)
       },
     }
   }
 }
+
+/// Resolves the synthetic kernel variable symbol for a pattern binder [pid].
+local resolve_kpat_binder(ctx: KernelLowerer, pid: PatId, sym: SymId, sp: Span) -> (
+  KernelLowerer,
+  SymId,
+) = match lookup_pat_resolution(ctx.resolved.tables, pid) {
+  #resSingle(d) -> (ctx, def_sym(d)),
+  _ -> kbinder_or_fresh(ctx, sym, sp),
+};
+
+/// Binds every name inside destructuring parameter pattern [root] into `ctx.scope_syms` iteratively.
+///
+/// Mirrors `crates/zed-check/src/elab/corpus_khelpers.rs::bind_kparam_pat_scope`.
+bind_kparam_pat_scope(ctx: KernelLowerer, root: PatId) -> KernelLowerer {
+  st = loop {
+    initial .c = ctx;
+    initial .stack: [PatId] = [root];
+    while stack.len > 0;
+    empty_s: [PatId] = [];
+    (rest, pid) = stack.pop() else #empty -> (empty_s, root);
+    sp = arena_pat_span(c.ast, pid) else #none -> span_synthetic();
+    (c1, st1) = match arena_pat(c.ast, pid) {
+      #name(sym) -> {
+        (cn, s) = resolve_kpat_binder(c, pid, sym, sp);
+        (kbind_scope(cn, sym, s), rest)
+      },
+      #tuple(items) -> {
+        n = items.len;
+        ns = loop j {
+          initial .acc = rest;
+          while j < n;
+          acc' = match items[n - 1 - j] { #outOfBounds -> acc, sub -> acc.push(sub) };
+        }.acc;
+        (c, ns)
+      },
+      #record(fields) -> {
+        n = fields.len;
+        rf_st = loop j {
+          initial .cr = c;
+          initial .acc = rest;
+          while j < n;
+          (cr1, acc1) = match fields[n - 1 - j] {
+            #outOfBounds -> (cr, acc),
+            f -> match f.pat {
+              #none -> {
+                (cn, s) = kbinder_or_fresh(cr, f.name, f.span);
+                (kbind_scope(cn, f.name, s), acc)
+              },
+              sub -> (cr, acc.push(sub)),
+            },
+          };
+          cr' = cr1;
+          acc' = acc1;
+        };
+        (rf_st.cr, rf_st.acc)
+      },
+      _ -> (c, rest),
+    };
+    c' = c1;
+    stack' = st1;
+  };
+  st.c
+}
+
+/// Emits tuple element projection lets for a destructuring tuple parameter.
+local destruct_ktuple_param(
+  ctx: KernelLowerer,
+  src_sym: SymId,
+  items: [PatId],
+  sp: Span,
+  lets: [(SymId, TermId)],
+) -> (KernelLowerer, [(SymId, TermId)], [(PatId, SymId)]) {
+  st = loop i {
+    initial .c = ctx;
+    initial .ls = lets;
+    initial .next: [(PatId, SymId)] = [];
+    while i < items.len;
+    (c1, ls1, nx1) = match items[i] {
+      #outOfBounds -> (c, ls, next),
+      sub -> match arena_pat(c.ast, sub) {
+        #wild -> (c, ls, next),
+        #error -> (c, ls, next),
+        #name(sym) -> {
+          (ca, sv) = kalloc(c, #var(src_sym), sp);
+          (cb, idx_t) = klit_int(ca, i, sp);
+          (cc, proj) = kalloc(cb, #prim(#tupleGet, [sv, idx_t]), sp);
+          (cd, dsym) = resolve_kpat_binder(cc, sub, sym, sp);
+          (cd, ls.push((dsym, proj)), next)
+        },
+        _ -> {
+          (ca, sv) = kalloc(c, #var(src_sym), sp);
+          (cb, idx_t) = klit_int(ca, i, sp);
+          (cc, proj) = kalloc(cb, #prim(#tupleGet, [sv, idx_t]), sp);
+          (cd, tmp) = kfresh_sym(cc);
+          (cd, ls.push((tmp, proj)), next.push((sub, tmp)))
+        },
+      },
+    };
+    c' = c1;
+    ls' = ls1;
+    next' = nx1;
+  };
+  (st.c, st.ls, st.next)
+}
+
+/// Emits record field projection lets for a destructuring record parameter.
+local destruct_krecord_param(
+  ctx: KernelLowerer,
+  src_sym: SymId,
+  fields: [PatField],
+  lets: [(SymId, TermId)],
+) -> (KernelLowerer, [(SymId, TermId)], [(PatId, SymId)]) {
+  st = loop i {
+    initial .c = ctx;
+    initial .ls = lets;
+    initial .next: [(PatId, SymId)] = [];
+    while i < fields.len;
+    (c1, ls1, nx1) = match fields[i] {
+      #outOfBounds -> (c, ls, next),
+      f -> {
+        (ca, sv) = kalloc(c, #var(src_sym), f.span);
+        (cb, fv) = kalloc(ca, #field(sv, f.name), f.span);
+        match f.pat {
+          #none -> {
+            (cc, dsym) = kbinder_or_fresh(cb, f.name, f.span);
+            (cc, ls.push((dsym, fv)), next)
+          },
+          sub -> {
+            (cc, tmp) = kfresh_sym(cb);
+            (cc, ls.push((tmp, fv)), next.push((sub, tmp)))
+          },
+        }
+      },
+    };
+    c' = c1;
+    ls' = ls1;
+    next' = nx1;
+  };
+  (st.c, st.ls, st.next)
+}
+
+/// Wraps a kernel lambda [body] with nested `Term::Let` destructuring bindings for [pat_slots].
+///
+/// Mirrors `crates/zed-check/src/elab/corpus_khelpers.rs::wrap_kparam_pats`.
+wrap_kparam_pats(ctx: KernelLowerer, pat_slots: [(PatId, SymId)], body: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = if pat_slots.len == 0 { (ctx, body) } else {
+  ns = pat_slots.len;
+  init_stack = loop i {
+    initial .acc: [(PatId, SymId)] = [];
+    while i < ns;
+    acc' = match pat_slots[ns - 1 - i] { #outOfBounds -> acc, pair -> acc.push(pair) };
+  }.acc;
+  walk = loop {
+    initial .c = ctx;
+    initial .lets: [(SymId, TermId)] = [];
+    initial .stack = init_stack;
+    while stack.len > 0;
+    empty_s: [(PatId, SymId)] = [];
+    (rest, top) = stack.pop() else #empty -> (empty_s, (0, SymId(raw: 0)));
+    (pid, src_sym) = top;
+    sp = arena_pat_span(c.ast, pid) else #none -> span;
+    (c1, ls1, st1) = match arena_pat(c.ast, pid) {
+      #name(sym) -> {
+        (ca, dsym) = resolve_kpat_binder(c, pid, sym, sp);
+        (cb, v) = kalloc(ca, #var(src_sym), sp);
+        (cb, lets.push((dsym, v)), rest)
+      },
+      #tuple(items) -> {
+        (ca, lsa, nxt) = destruct_ktuple_param(c, src_sym, items, sp, lets);
+        nn = nxt.len;
+        ns2 = loop j {
+          initial .acc = rest;
+          while j < nn;
+          acc' = match nxt[nn - 1 - j] { #outOfBounds -> acc, pr -> acc.push(pr) };
+        }.acc;
+        (ca, lsa, ns2)
+      },
+      #record(fields) -> {
+        (ca, lsa, nxt) = destruct_krecord_param(c, src_sym, fields, lets);
+        nn = nxt.len;
+        ns2 = loop j {
+          initial .acc = rest;
+          while j < nn;
+          acc' = match nxt[nn - 1 - j] { #outOfBounds -> acc, pr -> acc.push(pr) };
+        }.acc;
+        (ca, lsa, ns2)
+      },
+      _ -> (c, lets, rest),
+    };
+    c' = c1;
+    lets' = ls1;
+    stack' = st1;
+  };
+  nl = walk.lets.len;
+  folded = loop k {
+    initial .c = walk.c;
+    initial .cur = body;
+    while k < nl;
+    (c1, cur1) = match walk.lets[nl - 1 - k] {
+      #outOfBounds -> (c, cur),
+      (nm, vt) -> klet(c, nm, vt, cur, span),
+    };
+    c' = c1;
+    cur' = cur1;
+  };
+  (folded.c, folded.cur)
+};
