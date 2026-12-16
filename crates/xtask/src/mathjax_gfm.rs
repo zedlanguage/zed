@@ -212,8 +212,25 @@ pub(crate) fn validate_markdown_tables(
     let (mut i, mut tables) = (0usize, 0usize);
     let mut table_lines = BTreeSet::new();
     let mut fence: Option<(u8, usize)> = None;
+    let mut in_html_pre = false;
     while i < lines.len() {
         let (bq, trimmed) = strip_blockquote_prefix(lines[i]);
+        if fence.is_none() {
+            if !in_html_pre && (trimmed.starts_with("<pre>") || trimmed.starts_with("<pre ")) {
+                if !trimmed.contains("</pre>") {
+                    in_html_pre = true;
+                }
+                i += 1;
+                continue;
+            }
+            if in_html_pre {
+                if trimmed.contains("</pre>") {
+                    in_html_pre = false;
+                }
+                i += 1;
+                continue;
+            }
+        }
         if let Some((ch, len, rest)) = fence_marker(trimmed) {
             match fence {
                 None => fence = Some((ch, len)),

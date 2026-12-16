@@ -202,3 +202,34 @@ fn bug7_cov_json_rejects_trailing_garbage_and_accepts_bf_escapes() {
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].filename, "a\u{0008}\u{000C}.rs");
 }
+
+#[test]
+fn check_dag_catches_renamed_build_and_target_workspace_deps() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut internal = BTreeSet::new();
+    internal.insert("zed-span".to_owned());
+    internal.insert("zed-opt".to_owned());
+
+    for (label, manifest) in [
+        (
+            "renamed",
+            "[package]\nname = \"zed-span\"\n[dependencies]\nopt_alias = { package = \"zed-opt\", path = \"../zed-opt\" }\n",
+        ),
+        (
+            "build-dep",
+            "[package]\nname = \"zed-span\"\n[build-dependencies]\nzed-opt = { path = \"../zed-opt\" }\n",
+        ),
+        (
+            "target-dep",
+            "[package]\nname = \"zed-span\"\n[target.'cfg(unix)'.dependencies]\nzed-opt = { path = \"../zed-opt\" }\n",
+        ),
+    ] {
+        let parsed: crate::CrateManifest = toml::from_str(manifest).unwrap();
+        let mut manifests = BTreeMap::new();
+        manifests.insert("zed-span".to_owned(), parsed);
+        assert!(
+            crate::build_validated_crate_edges(&internal, &manifests).is_err(),
+            "{label} workspace dependency must trigger layer violation"
+        );
+    }
+}

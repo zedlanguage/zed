@@ -16,6 +16,7 @@ use serde::Deserialize;
 mod cov;
 mod cov_json;
 mod cov_standalone;
+mod gfm_highlight;
 mod hygiene;
 mod hygiene_docs;
 mod hygiene_prose;
@@ -31,6 +32,8 @@ mod plan_dag_validate;
 mod audit_tests;
 #[cfg(test)]
 mod cov_tests;
+#[cfg(test)]
+mod gfm_highlight_tests;
 #[cfg(test)]
 mod hygiene_prose_tests;
 #[cfg(test)]
@@ -72,6 +75,14 @@ pub(crate) enum Task {
     CheckMathjax {
         /// Optional root directory to scan (defaults to the workspace root).
         dir: Option<PathBuf>,
+    },
+    /// Convert ```` ```zed ```` Markdown blocks into GFM-safe `<pre><code>` `<b>`/`<i>` HTML.
+    HighlightGfm {
+        /// Check only without modifying files (exit non-zero if any unconverted block remains).
+        #[arg(long)]
+        check: bool,
+        /// Optional Markdown files or directories (defaults to `README.md`, `docs/`, `design/`).
+        paths: Vec<PathBuf>,
     },
 }
 
@@ -417,6 +428,14 @@ pub(crate) fn run_task_with(
                 summary.files_checked, summary.expressions_checked, summary.tables_checked
             );
         }
+        Task::HighlightGfm { check, paths } => {
+            let summary = gfm_highlight::run_highlight_gfm(root, &paths, check)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "xtask highlight-gfm OK (files={}, changed={}, blocks={})",
+                summary.files_scanned, summary.files_changed, summary.blocks_converted
+            );
+        }
     }
     Ok(())
 }
@@ -441,58 +460,6 @@ fn run_cli_dispatches_parsed_subcommand() {
     assert!(run_cli(&workspace_root(), parsed).is_ok());
     let mj = Cli::try_parse_from(["xtask", "check-mathjax"]).unwrap();
     assert!(run_cli(&workspace_root(), mj).is_ok());
-}
-
-#[cfg(test)]
-#[test]
-fn check_dag_catches_renamed_build_and_target_workspace_deps() {
-    let mut internal = BTreeSet::new();
-    internal.insert("zed-span".to_owned());
-    internal.insert("zed-opt".to_owned());
-
-    let renamed: CrateManifest = toml::from_str(
-        r#"
-[package]
-name = "zed-span"
-[dependencies]
-opt_alias = { package = "zed-opt", path = "../zed-opt" }
-"#,
-    )
-    .unwrap();
-    let mut manifests = BTreeMap::new();
-    manifests.insert("zed-span".to_owned(), renamed);
-    assert!(
-        build_validated_crate_edges(&internal, &manifests).is_err(),
-        "renamed workspace dependency must trigger layer violation"
-    );
-
-    let build_dep: CrateManifest = toml::from_str(
-        r#"
-[package]
-name = "zed-span"
-[build-dependencies]
-zed-opt = { path = "../zed-opt" }
-"#,
-    )
-    .unwrap();
-    manifests.insert("zed-span".to_owned(), build_dep);
-    assert!(
-        build_validated_crate_edges(&internal, &manifests).is_err(),
-        "build-dependency on higher layer must trigger layer violation"
-    );
-
-    let target_dep: CrateManifest = toml::from_str(
-        r#"
-[package]
-name = "zed-span"
-[target.'cfg(unix)'.dependencies]
-zed-opt = { path = "../zed-opt" }
-"#,
-    )
-    .unwrap();
-    manifests.insert("zed-span".to_owned(), target_dep);
-    assert!(
-        build_validated_crate_edges(&internal, &manifests).is_err(),
-        "target-specific dependency on higher layer must trigger layer violation"
-    );
+    let hl = Cli::try_parse_from(["xtask", "highlight-gfm", "--check", "docs/wiki/Home.md"]);
+    assert!(hl.is_ok());
 }

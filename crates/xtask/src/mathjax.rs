@@ -299,9 +299,24 @@ fn validate_markdown_mathjax_with_tables(
 ) -> Result<(usize, usize), String> {
     let (tables, table_lines) = validate_markdown_tables(label, text)?;
     let mut st = MdMathState::new();
+    let mut in_html_pre = false;
     for (idx, line) in text.lines().enumerate() {
         let ln = idx + 1;
         let trimmed = line.trim_start();
+        if st.fence.is_none() && !st.in_display && st.code_ticks == 0 {
+            if !in_html_pre && (trimmed.starts_with("<pre>") || trimmed.starts_with("<pre ")) {
+                if !trimmed.contains("</pre>") {
+                    in_html_pre = true;
+                }
+                continue;
+            }
+            if in_html_pre {
+                if trimmed.contains("</pre>") {
+                    in_html_pre = false;
+                }
+                continue;
+            }
+        }
         if !st.in_display
             && st.code_ticks == 0
             && let Some((ch, len, rest)) = fence_marker(trimmed)
