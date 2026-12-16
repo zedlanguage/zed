@@ -102,14 +102,17 @@ analyze_share(m: ZirModule, roots: ShareRoots) -> #ok(SharePlan) | #err(ShareErr
 /// ## Returns
 /// Updated solver state.
 local seed_roots(s: ShareSolver) -> ShareSolver {
+  m = s.m;
+  func_is_parallel_entry = s.meta.func_is_parallel_entry;
   regions = share_id_set_sorted(s.roots.parallel_regions);
   nodes = share_id_set_sorted(s.roots.parallel_nodes);
-  s1 = share_seed_all(s, share_id_set_sorted(s.roots.shared_values));
+  shared_vals = share_id_set_sorted(s.roots.shared_values);
+  s1 = share_seed_all(s, shared_vals);
   s2 = loop fid {
     initial acc = s1;
-    while fid < s.m.funcs.len;
-    entry = get_bool(s.meta.func_is_parallel_entry, fid, false);
-    acc' = match s.m.funcs[fid] {
+    while fid < m.funcs.len;
+    entry = get_bool(func_is_parallel_entry, fid, false);
+    acc' = match m.funcs[fid] {
       #outOfBounds -> acc,
       f -> if entry then seed_region_boundary(acc, f.body) else acc,
     };
@@ -126,8 +129,8 @@ local seed_roots(s: ShareSolver) -> ShareSolver {
     initial acc = s3;
     while i < nodes.len;
     nid = get_int(nodes, i, -1);
-    ins = match zir_node_inputs(s.m, nid) { #some(xs) -> xs, #none -> empty_v };
-    outs = match zir_node_outputs(s.m, nid) { #some(xs) -> xs, #none -> empty_v };
+    ins = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
+    outs = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> empty_v };
     acc' = share_seed_all(share_seed_all(acc, ins), outs);
     acc'
   }

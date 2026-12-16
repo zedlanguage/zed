@@ -209,7 +209,7 @@ fn build_full_type_test_spec() -> TypeTestSpec {
 #[test]
 fn differential_par_fold_flags_prims_and_cpu_tiers() -> TestRes {
     let mut rust_pf_sum: i64 = 0;
-    for o in pf_op::ADD..=pf_op::BIT_XOR {
+    for o in pf_op::ADD..=pf_op::PAR_OR {
         for p in pf_pol::CANONICAL_TREE..=pf_pol::EXACT_F64 {
             for c in pf_carrier::AUTO..=pf_carrier::BOOL {
                 for empty in [false, true] {
@@ -229,7 +229,7 @@ fn differential_par_fold_flags_prims_and_cpu_tiers() -> TestRes {
     assert_eq!(ParFoldFlags::decode(-1), None);
     assert_eq!(ParFoldFlags::decode(0), None);
     assert_eq!(ParFoldFlags::decode(0x200), None);
-    assert_eq!(ParFoldFlags::decode(10), None);
+    assert_eq!(ParFoldFlags::decode(12), None);
     assert_eq!(ParFoldFlags::decode((3 << 4) | i64::from(pf_op::ADD)), None);
 
     let v2p = CpuTierSpec::from_name("v2+", TargetArch::X86_64)?;
@@ -251,7 +251,7 @@ import zir.share_prim.{prim_aliases_slot};
 main() -> (int, int, bool, int, int, int) {
   pf_sum = loop o {
     initial .acc = 0;
-    while o < 9;
+    while o < 11;
     acc' = loop p {
       initial .a1 = acc;
       while p < 3;
@@ -271,7 +271,7 @@ main() -> (int, int, bool, int, int, int) {
   neg_ok = match par_fold_flags_decode(-1) { #none -> true, #some(_) -> false }
     && match par_fold_flags_decode(0) { #none -> true, #some(_) -> false }
     && match par_fold_flags_decode(512) { #none -> true, #some(_) -> false }
-    && match par_fold_flags_decode(10) { #none -> true, #some(_) -> false }
+    && match par_fold_flags_decode(12) { #none -> true, #some(_) -> false }
     && match par_fold_flags_decode(49) { #none -> true, #some(_) -> false };
 
   // Verify all 14 newly synced PrimOp tags 109..=122 round-trip tag <-> op <-> text name.

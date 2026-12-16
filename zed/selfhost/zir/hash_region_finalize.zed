@@ -228,14 +228,17 @@ local hash_region_param_facts(rh: RegionHasher, h: FramedHasher, params: [ValueI
         err_v' = #some(e);
         ok' = false;
       },
-      fact -> match hash_opt_keypath(rh, hash_edge_fact(hh, fact, rh.interner, rh.region_depths), param) {
-        #err(e) -> {
-          err_v' = #some(e);
-          ok' = false;
-        },
-        h2 -> {
-          hh' = h2;
-        },
+      fact -> {
+        h1 = hash_edge_fact(hh, fact, rh.interner, rh.region_depths);
+        match hash_opt_keypath(rh, h1, param) {
+          #err(e) -> {
+            err_v' = #some(e);
+            ok' = false;
+          },
+          h2 -> {
+            hh' = h2;
+          },
+        }
       },
     };
   };

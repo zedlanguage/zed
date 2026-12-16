@@ -66,7 +66,8 @@ local bump_counts(counts: [int], vs: [ValueId]) -> [int] {
     initial .c = counts;
     while k < vs.len;
     v = vid_idx(vs[k] else #outOfBounds -> -1);
-    c' = set_int(c, v, (c[v] else #outOfBounds -> 0) + 1);
+    next_c = (c[v] else #outOfBounds -> 0) + 1;
+    c' = set_int(c, v, next_c);
   }.c
 }
 

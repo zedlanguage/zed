@@ -142,7 +142,10 @@ local drop_partial_chain(cells: [ValueHoleNode], head: int, unique: bool) -> (
 /// Arena and index of the new output tail.
 local write_or_alloc_cell(cells: [ValueHoleNode], idx: int, reuse: bool, y: int) -> ([ValueHoleNode], int) {
   node = ValueHoleNode(head: y, tail: #none, rc: 1);
-  if reuse { (cells.set(idx, node) else #outOfBounds -> [], idx) } else { (cells.push(node), cells.len) }
+  if reuse { (cells.set(idx, node) else #outOfBounds -> [], idx) } else {
+    next_idx = cells.len;
+    (cells.push(node), next_idx)
+  }
 }
 
 /// Executes a constructor chain without a native recursive call.

@@ -20,6 +20,12 @@ local PFF_OP_BIT_OR = 8;
 /// Named constant `PFF_OP_BIT_XOR`.
 local PFF_OP_BIT_XOR = 9;
 
+/// Named constant `PFF_OP_PAR_AND`.
+local PFF_OP_PAR_AND = 10;
+
+/// Named constant `PFF_OP_PAR_OR`.
+local PFF_OP_PAR_OR = 11;
+
 /// Named constant `PFF_FLAG_EMPTY_ATOM`.
 local PFF_FLAG_EMPTY_ATOM = 256;
 
@@ -62,6 +68,12 @@ par_fold_op_bit_or() -> int = PFF_OP_BIT_OR;
 /// Combiner opcode for bitwise XOR (`9`).
 par_fold_op_bit_xor() -> int = PFF_OP_BIT_XOR;
 
+/// Combiner opcode for parallel boolean conjunction (`&&&`, `10`).
+par_fold_op_par_and() -> int = PFF_OP_PAR_AND;
+
+/// Combiner opcode for parallel boolean disjunction (`|||`, `11`).
+par_fold_op_par_or() -> int = PFF_OP_PAR_OR;
+
 /// Evaluation policy: canonical balanced binary-decomposition tree (`0`).
 par_fold_policy_canonical_tree() -> int = 0;
 
@@ -89,7 +101,7 @@ flag_empty_atom() -> int = PFF_FLAG_EMPTY_ATOM;
 /// Decoded `#parFold` descriptor carried in operand `1`.
 ///
 /// ## Fields
-/// - [op]: Combiner opcode (`1..=9`).
+/// - [op]: Combiner opcode (`1..=11`).
 /// - [policy]: Floating-point reduction policy (`0..=2`).
 /// - [carrier]: Element carrier hint (`0..=3`).
 /// - [empty_returns_atom]: `true` when empty input produces `#empty` instead of an identity.
@@ -128,10 +140,10 @@ par_fold_flags_decode(raw: int) -> #none | #some(ParFoldFlags) {
   // Reject negative integers or bits above bit 8 (`0x1ff = 511`).
   if raw < 0 || raw > PFF_RAW_MAX { #none } else {
     op = bitAnd(raw, PFF_OP_MASK);
-    policy = bitAnd(shr(raw, PFF_POLICY_SHIFT), 3);
-    carrier = bitAnd(shr(raw, PFF_CARRIER_SHIFT), 3);
-    // Reject unknown combiner opcodes (`0`, `10..=15`) and reserved policy `3`.
-    if op < par_fold_op_add() || op > par_fold_op_bit_xor() || policy > par_fold_policy_exact_f64() {
+    policy = bitAnd(shr(raw, PFF_POLICY_SHIFT), PFF_TWO_BIT_MASK);
+    carrier = bitAnd(shr(raw, PFF_CARRIER_SHIFT), PFF_TWO_BIT_MASK);
+    // Reject unknown combiner opcodes (`0`, `12..=15`) and reserved policy `3`.
+    if op < par_fold_op_add() || op > par_fold_op_par_or() || policy > par_fold_policy_exact_f64() {
       #none
     } else {
       #some(ParFoldFlags(op:, policy:, carrier:, empty_returns_atom: bitAnd(raw, flag_empty_atom()) != 0))

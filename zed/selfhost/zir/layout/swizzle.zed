@@ -115,17 +115,19 @@ swizzle_spec_new(bits: int, base: int, shift: int, width_bits: int) -> SwizzleSp
 /// Column basis mask array of length `sp.width_bits`.
 swizzle_spec_basis_masks(sp: SwizzleSpec) -> [int] {
   // Compute destination field mask inside the `width_bits` domain, then transform each basis vector.
-  wmask = width_mask(sp.width_bits);
+  max_bits = max_layout_swizzle_bits();
+  width = if sp.width_bits > max_bits then max_bits else sp.width_bits;
+  wmask = width_mask(width);
   b_raw = sp.base;
   s_raw = sp.shift;
   base_s = if b_raw < 0 then 0 else b_raw;
   shift_s = if s_raw < 0 then 0 else s_raw;
-  field_mask = bitAnd(shl(width_mask(sp.bits), base_s), wmask);
+  field_mask = if base_s < max_bits then bitAnd(shl(width_mask(sp.bits), base_s), wmask) else 0;
   loop j {
     initial .out: [int] = [];
-    while j < sp.width_bits;
+    while j < width;
     x = shl(1, j);
-    shifted = if shift_s < 64 then shr(x, shift_s) else 0;
+    shifted = if shift_s < max_bits then shr(x, shift_s) else 0;
     out' = out.push(bitAnd(bitXor(x, bitAnd(shifted, field_mask)), wmask));
   }.out
 }

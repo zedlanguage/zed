@@ -247,14 +247,17 @@ local hash_node_output_facts(rh: RegionHasher, h: FramedHasher, outputs: [ValueI
         ok' = false;
         err_v' = e;
       },
-      fact -> match hash_opt_keypath(rh, hash_edge_fact(hh, fact, rh.interner, rh.region_depths), out_vid) {
-        #err(e) -> {
-          ok' = false;
-          err_v' = e;
-        },
-        h2 -> {
-          hh' = h2;
-        },
+      fact -> {
+        h1 = hash_edge_fact(hh, fact, rh.interner, rh.region_depths);
+        match hash_opt_keypath(rh, h1, out_vid) {
+          #err(e) -> {
+            ok' = false;
+            err_v' = e;
+          },
+          h2 -> {
+            hh' = h2;
+          },
+        }
       },
     };
   };

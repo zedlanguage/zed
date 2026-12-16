@@ -135,7 +135,8 @@ flow_state_new(m: ZirModule, lambdas: [LambdaInfo], uses: UseGraph) -> FlowState
     initial .s = st3;
     while k < dyn_vs.len;
     vi = vid_idx(dyn_vs[k] else #outOfBounds -> -1);
-    s' = flow_state_escape_if_lambda(s, s.val_flow[vi] else #outOfBounds -> def_vf);
+    vf = s.val_flow[vi] else #outOfBounds -> def_vf;
+    s' = flow_state_escape_if_lambda(s, vf);
   }.s
 }
 
@@ -228,6 +229,7 @@ flow_state_propagate_escape(st: FlowState, m: ZirModule, lam: LambdaInfo) -> Flo
     initial .s = st1;
     while k < caps.len;
     cap = vid_idx(caps[k] else #outOfBounds -> -1);
-    s' = flow_state_escape_if_lambda(s, s.val_flow[cap] else #outOfBounds -> def_vf);
+    vf = s.val_flow[cap] else #outOfBounds -> def_vf;
+    s' = flow_state_escape_if_lambda(s, vf);
   }.s
 }

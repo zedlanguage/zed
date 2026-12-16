@@ -7,6 +7,8 @@
 //!
 //! Mirrors: crates/zed-zir/src/theta_lower.rs
 
+import zir.arr.{concat_ints};
+
 import zir.builder.{ParamSpec};
 
 import zir.error.{ZirError};
@@ -169,14 +171,11 @@ push_value(a: ZirAppender, def: ValueDef, fact: EdgeFact) -> (ZirAppender, Value
 /// ## Returns
 /// Tuple `(updated_appender, IdSpan)`.
 push_val_pool(a: ZirAppender, items: [ValueId]) -> (ZirAppender, IdSpan) {
-  (a1, start) = checked_u32(a, a.module.value_pool.len, "value_pool");
+  start_len = a.module.value_pool.len;
+  (a1, start) = checked_u32(a, start_len, "value_pool");
   (a2, len) = checked_u32(a1, items.len, "value_pool");
   m = a2.module;
-  pool = loop i {
-    initial .acc = m.value_pool;
-    while i < items.len;
-    acc' = acc.push(items[i] else #outOfBounds -> 0);
-  }.acc;
+  pool = concat_ints(m.value_pool, items);
   (a2 with { module = m with { value_pool = pool } }, id_span_new(start, len))
 }
 
@@ -189,14 +188,11 @@ push_val_pool(a: ZirAppender, items: [ValueId]) -> (ZirAppender, IdSpan) {
 /// ## Returns
 /// Tuple `(updated_appender, IdSpan)`.
 push_region_pool(a: ZirAppender, items: [RegionId]) -> (ZirAppender, IdSpan) {
-  (a1, start) = checked_u32(a, a.module.region_pool.len, "region_pool");
+  start_len = a.module.region_pool.len;
+  (a1, start) = checked_u32(a, start_len, "region_pool");
   (a2, len) = checked_u32(a1, items.len, "region_pool");
   m = a2.module;
-  pool = loop i {
-    initial .acc = m.region_pool;
-    while i < items.len;
-    acc' = acc.push(items[i] else #outOfBounds -> 0);
-  }.acc;
+  pool = concat_ints(m.region_pool, items);
   (a2 with { module = m with { region_pool = pool } }, id_span_new(start, len))
 }
 
@@ -312,7 +308,8 @@ emit_node(
   span: Span,
 ) -> (ZirAppender, NodeId, [ValueId]) {
   (a1, in_span) = push_val_pool(a, inputs);
-  (a2, nid) = checked_u32(a1, a1.module.nodes.len, "nodes");
+  next_nid = a1.module.nodes.len;
+  (a2, nid) = checked_u32(a1, next_nid, "nodes");
   (a3, out_ids) = loop i {
     initial cur = a2;
     initial ids: [ValueId] = [];

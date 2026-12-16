@@ -410,7 +410,8 @@ local classify_region_calls(
     if t_idx >= 0 {
       outputs = vals_or_empty(zir_node_outputs(m, nid));
       target = lambdas[t_idx] else #outOfBounds -> def_lam;
-      cnt' = set_int(cnt, t_idx, (cnt[t_idx] else #outOfBounds -> 0) + 1);
+      next_cnt = (cnt[t_idx] else #outOfBounds -> 0) + 1;
+      cnt' = set_int(cnt, t_idx, next_cnt);
       saturated = inputs.len - 1 == target.param_count && outputs.len == target.result_count;
       if !saturated {
         s' = s.set(t_idx, #some(#unsaturatedCall)) else #outOfBounds -> empty_sk;

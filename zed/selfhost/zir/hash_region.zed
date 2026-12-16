@@ -120,10 +120,8 @@ local step_top_frame(rh: RegionHasher, stack: [HashFrame], args: TreeHashArgs) -
 /// - `#regionOutOfBounds`, `#regionCycle`, `#scopeViolation`, and any node or fact hashing error.
 hash_region_tree_impl(rh: RegionHasher, root: RegionId, args: TreeHashArgs) -> (RegionHasher, Digest)
   | #err(ZirError) {
-  if rh.region_digests.contains(root) {
-    (rh, rh.region_digests.get(root) else #notFound -> digest_zero())
-  } else {
-    match push_region_frame(rh, root, 0, []) {
+  match rh.region_digests.get(root) {
+    #notFound -> match push_region_frame(rh, root, 0, []) {
       #err(e) -> #err(e),
       (rh0, stk0) -> {
         walk = loop {
@@ -150,12 +148,17 @@ hash_region_tree_impl(rh: RegionHasher, root: RegionId, args: TreeHashArgs) -> (
         };
         match walk.err_v {
           #some(e) -> #err(e),
-          #none -> if walk.st.region_digests.contains(root) {
-            (walk.st, walk.st.region_digests.get(root) else #notFound -> digest_zero())
-          } else { #err(#regionOutOfBounds(root, walk.st.module.regions.len)) },
+          #none -> {
+            st = walk.st;
+            match st.region_digests.get(root) {
+              #notFound -> #err(#regionOutOfBounds(root, st.module.regions.len)),
+              d -> (st, d),
+            }
+          },
         }
       },
-    }
+    },
+    d -> (rh, d),
   }
 }
 

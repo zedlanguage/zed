@@ -111,7 +111,8 @@ compute_stage_alpha_digests(plan: StreamPlan) -> [Digest] {
     if in0 >= 0 && in0 >= idx || in1 >= 0 && in1 >= idx {
       back' = true;
     } else {
-      acc' = acc.push(ops_hash_acyclic_stage(st, acc));
+      h = ops_hash_acyclic_stage(st, acc);
+      acc' = acc.push(h);
     };
     (back', acc')
   };

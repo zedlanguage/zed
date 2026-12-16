@@ -301,7 +301,8 @@ local compute_sccs_and_places(flow: FlowAnalysis, skip_reason: [OptSkipReason]) 
     while i < flow.tail_calls.len;
     c = flow.tail_calls[i] else #outOfBounds -> def_call;
     if opt_skip_is_none(skip_reason[c.target] else #outOfBounds -> def_sr) {
-      tot' = set_int(tot, c.target, (tot[c.target] else #outOfBounds -> 0) + 1);
+      next_tot = (tot[c.target] else #outOfBounds -> 0) + 1;
+      tot' = set_int(tot, c.target, next_tot);
       c_idx = match c.caller { #lambda(cid) -> cid, #func(_) -> -1 };
       if c_idx >= 0 && opt_skip_is_none(skip_reason[c_idx] else #outOfBounds -> def_sr) {
         gb' = digraph_builder_add_edge(gb, node_id(c_idx), node_id(c.target));

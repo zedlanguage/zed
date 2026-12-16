@@ -340,7 +340,8 @@ local visit_node(c: LiveCollector, nid: NodeId) -> LiveCollector {
     no_vals: [ValueId] = [];
     c4 = if c3.has_keypaths {
       outs = match zir_node_outputs(m, nid) { #none -> no_vals, #some(vs) -> vs };
-      push_values_rev(c3, outputs_keypath_deps(m, c3.keypath_index, outs))
+      deps = outputs_keypath_deps(m, c3.keypath_index, outs);
+      push_values_rev(c3, deps)
     } else { c3 };
     push_values_rev(c4, match zir_node_inputs(m, nid) { #none -> no_vals, #some(vs) -> vs })
   }

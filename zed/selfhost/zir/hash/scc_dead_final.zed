@@ -178,8 +178,8 @@ local aggregate_dead_edges(xs: [DeadEdge]) -> [DeadEdge] {
     last = out[out.len - 1] else #outOfBounds -> DeadEdge(peer: -1, sig: -1, count: 0);
     if last.peer == e.peer && last.sig == e.sig {
       empty_edges: [DeadEdge] = [];
-      out' = out.set(out.len - 1, last with { count = last.count + e.count })
-        else #outOfBounds -> empty_edges;
+      last_idx = out.len - 1;
+      out' = out.set(last_idx, last with { count = last.count + e.count }) else #outOfBounds -> empty_edges;
     } else {
       out' = out.push(e);
     };
